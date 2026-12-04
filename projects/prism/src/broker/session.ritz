@@ -20,7 +20,7 @@ import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Span, span_empty, span_from_ptr }
+import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
@@ -179,8 +179,7 @@ impl<I: BrokerIo> Session<I>
         let request: ControlRequest = match parse_control_request(text)
             Ok(r) => r
             Err(e) => return Err(LaunchError.BadRequest(e))
-        let plan: Plan = self.resolve(request)?
-        let pid: i32 = self.launch_plan(plan)?
+        let pid: i32 = self.dispatch(request)?
         self.next_request += 1
         Ok(LaunchReply { request: self.next_request, pid: pid })
 
@@ -210,7 +209,7 @@ impl<I: BrokerIo> Session<I>
         let entry: @AppEntry = match self.registry.find(id)
             Some(e) => e
             None => return Err(LaunchError.UnknownApp(String.from(id)))
-        self.launch_plan(plan_for(entry))
+        self.launch_plan(plan_for(entry), None)
 
     # A child exited on its own: revoke what it held, reap it and forget it.
     pub fn child_exited(self: @&Session<I>, pid: i32) -> Result<(), SessionError>
@@ -310,14 +309,18 @@ impl<I: BrokerIo> Session<I>
                     Errno.Child => None
                     _ => Some(SessionError.Reap(e))
 
-    fn resolve(self: @&Session<I>, request: ControlRequest) -> Result<Plan, LaunchError>
+    # Start what `request` asks for. An opened file is the app's last
+    # argument; the request owns its text until the spawn has copied it.
+    fn dispatch(self: @&Session<I>, request: ControlRequest) -> Result<i32, LaunchError>
         match request
             ControlRequest.Launch { app } =>
-                self.plan_for_id(app)
+                let plan: Plan = self.plan_for_id(app)?
+                self.launch_plan(plan, None)
             ControlRequest.Open { path, app } =>
-                match app
-                    Some(id) => self.plan_for_id(id)
-                    None => self.plan_for_path(path)
+                let plan: Plan = match app
+                    Some(id) => self.plan_for_id(id)?
+                    None => self.plan_for_path(path.as_view())?
+                self.launch_plan(plan, Some(path.as_view()))
 
     # The plan for the registered app `id`.
     fn plan_for_id(self: @&Session<I>, id: String) -> Result<Plan, LaunchError>
@@ -325,25 +328,34 @@ impl<I: BrokerIo> Session<I>
             Some(entry) => Ok(plan_for(entry))
             None => Err(LaunchError.UnknownApp(id))
 
-    # The plan for the app that accepts `path`'s extension.
-    fn plan_for_path(self: @&Session<I>, path: String) -> Result<Plan, LaunchError>
-        match self.registry.handler_for(path.as_view())
+    # The plan for the app that opens `path` by default.
+    fn plan_for_path(self: @&Session<I>, path: StrView) -> Result<Plan, LaunchError>
+        match self.registry.handler_for(path)
             Some(entry) => Ok(plan_for(entry))
-            None => Err(LaunchError.NoHandler(path))
+            None => Err(LaunchError.NoHandler(String.from(path)))
 
-    fn launch_plan(self: @&Session<I>, plan: Plan) -> Result<i32, LaunchError>
+    fn launch_plan(
+        self: @&Session<I>,
+        plan: Plan,
+        file: Option<StrView>
+    ) -> Result<i32, LaunchError>
         let terminal: bool = plan.bundle.is_terminal()
         let access: DisplayAccess = plan.bundle.access()
-        var pid: i32 = -1
+        # A terminal app runs as `prismterm -e EXEC [FILE]`, anything else
+        # as `EXEC [FILE]`.
+        var args: Vec<StrView> = vec_new<StrView>()
+        let program: StrView = if terminal then TERMINAL_PROGRAM else plan.exec.as_view()
         if terminal
-            var argv: [2]StrView = ["-e", plan.exec.as_view()]
-            match self.io.spawn(TERMINAL_PROGRAM, span_from_ptr<StrView>(@argv[0], 2))
-                Ok(p) => pid = p
-                Err(e) => return Err(LaunchError.Spawn(e))
-        else
-            match self.io.spawn(plan.exec.as_view(), span_empty<StrView>())
-                Ok(p) => pid = p
-                Err(e) => return Err(LaunchError.Spawn(e))
+            if not (args.push("-e") and args.push(plan.exec.as_view()))
+                return Err(LaunchError.Spawn(Errno.NoMem))
+        match file
+            Some(f) =>
+                if not args.push(f)
+                    return Err(LaunchError.Spawn(Errno.NoMem))
+            None => pass
+        let pid: i32 = match self.io.spawn(program, span_from_vec(@args))
+            Ok(p) => p
+            Err(e) => return Err(LaunchError.Spawn(e))
         var connection: Option<i64> = None
         match self.io.connect_display(pid, @access)
             Ok(conn) => connection = Some(conn)

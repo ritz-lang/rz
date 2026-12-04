@@ -1,0 +1,93 @@
+# open/client: prism-open, the one way to open a file.
+#
+# `open FILE` finds FILE's default handler in the app registry and asks
+# prism-session to start it on the file; when no app is registered for it,
+# nothing is sent and the caller shows the "Open with" chooser
+# (`Registry.chooser`). `open --with APP FILE` names the app and skips the
+# registry: the session, which owns the registry and the spawn authority,
+# checks the app. prism-open holds no authority of its own; it speaks to
+# the session over the session-control endpoint every terminal is spawned
+# with, in the line `broker.request` defines.
+
+import ritzlib.argspec { ArgError, ArgErrorKind, ArgSpec, ParsedArgs, argspec_new }
+import ritzlib.errno { Errno }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import broker.registry { Registry }
+import broker.request { ControlRequest, RequestError }
+import protocol.event { Modifiers }
+
+const WITH_OPTION: StrView = "with"
+
+# What `open` was asked to open, and with what. Views main's arguments.
+pub struct OpenArgs
+    path: StrView
+    app: Option<StrView>        # `--with APP`; None: the registry decides
+
+# The command line `open` takes: `[--with APP] [--] FILE`.
+pub fn open_spec() -> ArgSpec
+    var spec: ArgSpec = argspec_new("open", "Open a file in the app registered for it")
+    spec.option(0, WITH_OPTION, "APP", "open it in APP, skipping the registry", None)
+    spec.positionals("FILE", "the file to open", 1, 1)
+    spec
+
+# The file and app the arguments (without the program name) name. Both
+# the result and an error view `args` or `open_spec`'s literals; report an
+# error with `open_spec().error_print(@e)`.
+pub fn parse_open_args(args: [StrView]) -> Result<OpenArgs, ArgError>
+    let spec: ArgSpec = open_spec()
+    let parsed: ParsedArgs = spec.parse(args)?
+    match parsed.positional(0)
+        Some(path) => Ok(OpenArgs { path: path, app: parsed.value(WITH_OPTION) })
+        None =>
+            Err(ArgError { kind: ArgErrorKind.MissingPositional, text: "FILE", limit: 1, dashes: "" })
+
+# The session-control endpoint. The Harland adapter sends on the channel a
+# session process is spawned with; a test keeps what was sent.
+pub trait SessionControl
+    fn send(self: @&Self, message: StrView) -> Result<(), Errno>
+
+# What prism-open did.
+pub enum Opened
+    Sent(StrView)               # the session was asked to open the file in this app
+    Ask                         # no app is registered for it: show the chooser
+
+# Why the session was not asked.
+pub enum OpenError
+    BadRequest(RequestError)    # the session would refuse it: a relative path, a bad id
+    Unreachable(Errno)          # the endpoint refused the message
+
+# Open `args.path`, which must be absolute, through the session: in
+# `args.app` when one is named, else in its default handler in `registry`.
+# Sends nothing and answers Ask when no app is registered for the file.
+# The app id in Sent views `args` or `registry`.
+pub fn open_path<C: SessionControl>(
+    registry: @Registry,
+    args: @OpenArgs,
+    control: @&C
+) -> Result<Opened, OpenError>
+    let app: StrView = match args.app
+        Some(named) => named
+        None =>
+            match registry.handler_for(args.path)
+                Some(entry) => entry.id.as_view()
+                None => return Ok(Opened.Ask)
+    let request: ControlRequest = match ControlRequest.open(args.path, Some(app))
+        Ok(r) => r
+        Err(e) => return Err(OpenError.BadRequest(e))
+    let message: String = request.encode()
+    match control.send(message.as_view())
+        Ok(_) => Ok(Opened.Sent(app))
+        Err(e) => Err(OpenError.Unreachable(e))
+
+# What the launcher does with a file result.
+pub enum FileAction
+    OpenDefault                 # Enter: prism-open the file
+    Choose                      # Ctrl+Enter: the "Open with" chooser
+
+# The launcher's action for Enter on a file, given the held modifiers.
+pub fn file_action(mods: Modifiers) -> FileAction
+    if mods.ctrl then FileAction.Choose else FileAction.OpenDefault

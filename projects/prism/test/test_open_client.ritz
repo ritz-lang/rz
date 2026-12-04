@@ -1,0 +1,300 @@
+# prism-open: `open [--with APP] FILE`, what it sends the session, and the
+# launcher's Enter and Ctrl+Enter on a file.
+
+import ritzlib.argspec { ArgError, ArgErrorKind }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import broker.registry { AppEntry, Registry, builtin_registry, parse_registry }
+import broker.request { ControlRequest, RequestError, parse_control_request }
+import open.client {
+    FileAction, OpenArgs, OpenError, Opened, SessionControl,
+    file_action, open_path, open_spec, parse_open_args,
+}
+import protocol.event { Modifiers }
+
+# A session-control endpoint that keeps the last message it was sent, or
+# refuses every send as one whose session has gone.
+struct FakeControl
+    last: String
+    sent: i64
+    refuse: bool
+
+fn fake() -> FakeControl
+    FakeControl { last: string_new(), sent: 0, refuse: false }
+
+impl SessionControl for FakeControl
+    fn send(self: @&FakeControl, message: StrView) -> Result<(), Errno>
+        if self.refuse
+            return Err(Errno.Pipe)
+        self.last = String.from(message)
+        self.sent += 1
+        Ok(())
+
+[[test_helper]]
+fn builtins() -> Registry
+    match builtin_registry()
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the built-in registry parses"
+            Registry { entries: vec_new<AppEntry>() }
+
+# The arguments `args` parse to. Fails the calling test otherwise.
+[[test_helper]]
+fn args_of(args: [StrView]) -> OpenArgs
+    match parse_open_args(args)
+        Ok(a) => a
+        Err(_) =>
+            assert false, "the arguments parse"
+            OpenArgs { path: "", app: None }
+
+# The error `args` are refused with. Fails the calling test if they parse.
+[[test_helper]]
+fn args_refused(args: [StrView]) -> ArgError
+    match parse_open_args(args)
+        Ok(_) =>
+            assert false, "the arguments are refused"
+            ArgError { kind: ArgErrorKind.NotSet, text: "", limit: 0, dashes: "" }
+        Err(e) => e
+
+# The app open_path asked the session for. Fails the calling test otherwise.
+[[test_helper]]
+fn sent_app(r: Result<Opened, OpenError>) -> StrView
+    match r
+        Ok(o) =>
+            match o
+                Opened.Sent(app) => app
+                Opened.Ask =>
+                    assert false, "a handler was found"
+                    ""
+        Err(_) =>
+            assert false, "the open is sent"
+            ""
+
+# ============================================================================
+# Arguments
+# ============================================================================
+
+[[test]]
+fn test_open_args_take_a_path() -> i32
+    var argv: [1]StrView = ["/home/a/notes.txt"]
+    let a = args_of(@argv)
+    assert a.path.eq("/home/a/notes.txt"), "the path"
+    assert a.app.is_none(), "no app: the registry decides"
+    0
+
+[[test]]
+fn test_open_args_with_names_the_app() -> i32
+    var argv: [3]StrView = ["--with", "doom", "/var/e1m1.wad"]
+    let a = args_of(@argv)
+    assert a.path.eq("/var/e1m1.wad"), "the path"
+    assert a.app.unwrap_or("").eq("doom"), "the app"
+    0
+
+[[test]]
+fn test_open_args_double_dash_ends_the_options() -> i32
+    var argv: [2]StrView = ["--", "--with"]
+    let a = args_of(@argv)
+    assert a.path.eq("--with"), "a file named --with"
+    assert a.app.is_none(), "no app"
+    0
+
+[[test]]
+fn test_open_args_refuse_each_malformed_line() -> i32
+    var none: [0]StrView = []
+    let no_path = args_refused(@none)
+    assert no_path.kind == ArgErrorKind.MissingPositional, "no file"
+    var dangling: [1]StrView = ["--with"]
+    let no_app = args_refused(@dangling)
+    assert no_app.kind == ArgErrorKind.MissingValue, "--with and nothing after"
+    assert no_app.text.eq("with"), "the option named"
+    var with_only: [2]StrView = ["--with", "doom"]
+    assert args_refused(@with_only).kind == ArgErrorKind.MissingPositional, "an app and no file"
+    var unknown: [2]StrView = ["--wth", "/a"]
+    let typo = args_refused(@unknown)
+    assert typo.kind == ArgErrorKind.UnknownOption, "an unknown option"
+    assert typo.text.eq("wth"), "the option named"
+    var extra: [2]StrView = ["/a", "/b"]
+    let surplus = args_refused(@extra)
+    assert surplus.kind == ArgErrorKind.TooManyPositionals, "one file only"
+    assert surplus.text.eq("/b"), "the extra named"
+    0
+
+[[test]]
+fn test_open_spec_names_the_with_option() -> i32
+    let spec = open_spec()
+    assert spec.find("with").is_some(), "--with"
+    assert spec.find("w").is_none(), "no short form"
+    0
+
+# ============================================================================
+# open_path
+# ============================================================================
+
+[[test]]
+fn test_open_path_sends_ritz_source_to_buddhafinger() -> i32
+    let reg = builtins()
+    var control = fake()
+    let args = OpenArgs { path: "/home/aaron/hello.rz", app: None }
+    assert sent_app(open_path(@reg, @args, @&control)).eq("buddhafinger"), "the default"
+    assert control.sent == 1, "one message"
+    assert control.last.eq("open --with buddhafinger /home/aaron/hello.rz"), "the line"
+    0
+
+[[test]]
+fn test_open_path_sends_a_wad_to_doom_when_registered() -> i32
+    let reg = builtins()
+    var control = fake()
+    let args = OpenArgs { path: "/var/doom1.wad", app: None }
+    assert sent_app(open_path(@reg, @args, @&control)).eq("doom"), "doom takes a wad"
+    assert control.last.eq("open --with doom /var/doom1.wad"), "the line"
+    let bare: Registry = match parse_registry("ed | Ed | /bin/ed | rz | terminal\n")
+        Ok(r) => r
+        Err(_) => return 1
+    var quiet = fake()
+    match open_path(@bare, @args, @&quiet)
+        Ok(o) =>
+            match o
+                Opened.Ask => pass
+                Opened.Sent(_) =>
+                    assert false, "without doom, a wad has no handler"
+        Err(_) =>
+            assert false, "asking is not an error"
+    0
+
+[[test]]
+fn test_open_path_asks_and_sends_nothing_when_nothing_matches() -> i32
+    let reg = builtins()
+    var control = fake()
+    let args = OpenArgs { path: "/var/blob.bin", app: None }
+    match open_path(@reg, @args, @&control)
+        Ok(o) =>
+            match o
+                Opened.Ask => pass
+                Opened.Sent(_) =>
+                    assert false, "no app takes .bin"
+        Err(_) =>
+            assert false, "asking is not an error"
+    assert control.sent == 0, "the chooser is the caller's"
+    0
+
+[[test]]
+fn test_open_path_with_skips_the_registry() -> i32
+    let reg: Registry = match parse_registry("")
+        Ok(r) => r
+        Err(_) => return 1
+    var control = fake()
+    let args = OpenArgs { path: "/var/blob.bin", app: Some("hexview") }
+    assert sent_app(open_path(@reg, @args, @&control)).eq("hexview"), "registered or not"
+    assert control.last.eq("open --with hexview /var/blob.bin"), "the session checks the app"
+    0
+
+[[test]]
+fn test_open_path_refuses_what_the_session_would_refuse() -> i32
+    let reg = builtins()
+    var control = fake()
+    let relative = OpenArgs { path: "notes.rz", app: None }
+    match open_path(@reg, @relative, @&control)
+        Ok(_) =>
+            assert false, "a relative path names the session's file, not ours"
+        Err(e) =>
+            match e
+                OpenError.BadRequest(r) =>
+                    match r
+                        RelativePath(_) => pass
+                        _ =>
+                            assert false, "a relative path"
+                OpenError.Unreachable(_) =>
+                    assert false, "nothing was sent"
+    let spaced = OpenArgs { path: "/home/a/my notes.rz", app: None }
+    match open_path(@reg, @spaced, @&control)
+        Ok(_) =>
+            assert false, "a blank would split the path on the wire"
+        Err(e) =>
+            match e
+                OpenError.BadRequest(r) =>
+                    match r
+                        BlankInPath(p) =>
+                            assert p.eq("/home/a/my notes.rz"), "the path named"
+                        _ =>
+                            assert false, "a blank in the path"
+                OpenError.Unreachable(_) =>
+                    assert false, "nothing was sent"
+    let bad_id = OpenArgs { path: "/a.rz", app: Some("no/such") }
+    match open_path(@reg, @bad_id, @&control)
+        Ok(_) =>
+            assert false, "an id the session cannot hold"
+        Err(e) =>
+            match e
+                OpenError.BadRequest(r) =>
+                    match r
+                        BadAppId(_) => pass
+                        _ =>
+                            assert false, "a bad id"
+                OpenError.Unreachable(_) =>
+                    assert false, "nothing was sent"
+    assert control.sent == 0, "nothing was sent"
+    0
+
+[[test]]
+fn test_open_path_reports_an_unreachable_session() -> i32
+    let reg = builtins()
+    var control = fake()
+    control.refuse = true
+    let args = OpenArgs { path: "/a.rz", app: None }
+    match open_path(@reg, @args, @&control)
+        Ok(_) =>
+            assert false, "nothing was delivered"
+        Err(e) =>
+            match e
+                OpenError.Unreachable(errno) =>
+                    assert errno.code() == 32, "the endpoint's error"
+                OpenError.BadRequest(_) =>
+                    assert false, "the request is good"
+    0
+
+[[test]]
+fn test_open_path_message_is_what_the_session_parses() -> i32
+    let reg = builtins()
+    var control = fake()
+    let args = OpenArgs { path: "/src/main.rz", app: None }
+    let _app: StrView = sent_app(open_path(@reg, @args, @&control))
+    match parse_control_request(control.last.as_view())
+        Ok(r) =>
+            match r
+                ControlRequest.Open { path, app } =>
+                    assert path.eq("/src/main.rz"), "the path"
+                    match app
+                        Some(id) =>
+                            assert id.eq("buddhafinger"), "the app"
+                        None =>
+                            assert false, "prism-open names the app it chose"
+                ControlRequest.Launch { app } =>
+                    assert false, "an open"
+        Err(_) =>
+            assert false, "the session parses it"
+    0
+
+# ============================================================================
+# The launcher's file action
+# ============================================================================
+
+[[test]]
+fn test_file_action_ctrl_enter_opens_the_chooser() -> i32
+    match file_action(Modifiers.none())
+        FileAction.OpenDefault => pass
+        FileAction.Choose =>
+            assert false, "Enter opens the default"
+    match file_action(Modifiers.none().with_ctrl())
+        FileAction.Choose => pass
+        FileAction.OpenDefault =>
+            assert false, "Ctrl+Enter chooses"
+    match file_action(Modifiers.none().with_shift())
+        FileAction.OpenDefault => pass
+        FileAction.Choose =>
+            assert false, "Shift is not Ctrl"
+    0

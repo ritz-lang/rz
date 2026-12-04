@@ -354,16 +354,22 @@ extension first, then every registered app.
 `prism-open PATH` is the single entry point for "open this file":
 
 1. read the handler registry (`/etc/prism/apps.conf`, line-oriented:
-   `id | name | exec | accepts | role`);
-2. match the path's extension to a handler (exact extension, then a
-   wildcard `*`, then ask);
-3. send `OpenRequest { path, app }` to `prism-session`;
-4. the session spawns the handler with the right capability bundle.
+   `id | name | exec | accepts | role`; `broker/registry.ritz`);
+2. match the path's extension to a handler: the first app registered for
+   the exact extension, else the first that takes any file (`*`), else
+   ask: nothing is sent and the caller shows the chooser
+   (`Registry.handler_for`, `Registry.chooser`);
+3. send the session-control line `open --with APP PATH` to
+   `prism-session` (`broker/request.ritz`; the client is
+   `open/client.ritz`);
+4. the session spawns the handler on the file with the right capability
+   bundle: `EXEC PATH`, or `prismterm -e EXEC PATH` for a terminal app.
 
 `prism-open` holds no authority. From a shell, `open FILE` (an rzsh
 builtin or a `/bin/open` wrapper) reaches the same path through the
 session-control endpoint every terminal is spawned with. `open --with APP
-FILE` skips the registry.
+FILE` skips the registry; the session checks the app. The line splits on
+blanks, so a path with a space or tab in it is refused before it is sent.
 
 Defaults: source and text files → `buddhafinger`; directories → a
 terminal at that directory; unknown → the chooser.
