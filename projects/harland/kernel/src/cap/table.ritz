@@ -393,6 +393,24 @@ pub fn cap_grant(from_table: *CapTable, handle: CapHandle, to_table: *CapTable, 
     # Insert into recipient's table
     return cap_table_insert(to_table, (*entry).cap_type, effective_rights, (*entry).object_id)
 
+# Seed a child's table with a copy of `handle` before it runs: the spawn's
+# explicit capability list. The copy keeps the source entry's rights and
+# object, never more. Invalid when the parent does not hold the handle, holds
+# it without CAP_RIGHT_GRANT, or the handle names a device capability, which
+# only the kernel grants. The child's table is fresh, so insertion order
+# fixes the seed indices.
+pub fn cap_seed(from_table: *CapTable, handle: CapHandle, to_table: *CapTable) -> CapHandle
+    if from_table == 0 as *CapTable or to_table == 0 as *CapTable
+        return cap_handle_invalid()
+    let entry: *CapEntry = cap_table_lookup(from_table, handle)
+    if entry == 0 as *CapEntry
+        return cap_handle_invalid()
+    if cap_type_is_device(entry.cap_type)
+        return cap_handle_invalid()
+    if (entry.rights & CAP_RIGHT_GRANT) == 0
+        return cap_handle_invalid()
+    return cap_table_insert(to_table, entry.cap_type, entry.rights, entry.object_id)
+
 # ============================================================================
 # Query Operations
 # ============================================================================
@@ -540,13 +558,14 @@ pub fn cap_table_free_pid(pid: u32) -> i32
 # Give init (pid 1) the capabilities the kernel reserves for the first
 # process: power off the machine, map the display, use the ambient IPC,
 # filesystem and resolver facilities every process starts with, and read the
-# input device. A spawned child inherits the four ambient facilities (see
-# cap_inherit_ambient); POWER and INPUT are init's alone until init grants
-# INPUT to the display server.
+# input device. A spawned child inherits the three ambient facilities (see
+# cap_inherit_ambient); POWER, DISPLAY and INPUT are init's to grant
+# explicitly.
 #
-# The insertion order is part of the contract with init: it passes its
-# INPUT handle (index 5, generation 6) to the display server, and
-# projects/indium/user/init_modes.ritz names that packed handle.
+# The insertion order is part of the contract with init: it seeds its
+# DISPLAY handle (index 1, generation 2) and INPUT handle (index 5,
+# generation 6) into the display server, and
+# projects/indium/user/init_modes.ritz names those packed handles.
 pub fn cap_init_bootstrap() -> i32
     let table: *CapTable = cap_table_alloc(1)
     if table == 0 as *CapTable
@@ -587,29 +606,27 @@ fn cap_inherit_type(from: *CapTable, to: *CapTable, cap_type: u8) -> i32
         i = i + 1
     return 0
 
-# Give a new child the capabilities its parent passes on implicitly: DISPLAY
-# (a compositor's client runs with its parent's framebuffer access), CHANNEL
+# Give a new child the capabilities its parent passes on implicitly: CHANNEL
 # (IPC), NAMESPACE (the filesystem) and RESOLVER (name lookups through
 # resolvd, with the parent's profile). Rights are copied, never widened.
-# POWER is never inherited - only init has it, so no child can power the
-# machine off. INPUT is never inherited either: the input device belongs to
-# one display server, which init grants it to explicitly.
+# POWER and DISPLAY are never inherited - only init has them, and a child
+# gets display access only when the spawn names the handle in its SpawnCaps
+# list (cap_seed). INPUT is never inherited either: the input device belongs
+# to one display server, which init grants it to explicitly. NAMESPACE and
+# RESOLVER stay ambient until a namespace service exists.
 #
-# The insertion order is part of the boot-gate contract: a child's inherited
-# handles are DISPLAY=index 0, CHANNEL=index 1, NAMESPACE=index 2,
-# RESOLVER=index 3 (each with
-# generation i+1), which is how projects/indium/user/cap_*_child.ritz
-# revokes the capability it is testing. Explicitly granted capabilities are
-# the other route: SYS_CAP_GRANT copies an entry from a holder with
+# The insertion order is part of the boot-gate contract: with no seeded
+# capabilities a child's inherited handles are CHANNEL=index 0,
+# NAMESPACE=index 1, RESOLVER=index 2 (each with generation i+1), which is
+# how projects/indium/user/cap_*_child.ritz revokes the capability it is
+# testing. Seeded capabilities take the indices before these (spawn inserts
+# them first), and SYS_CAP_GRANT copies an entry from a holder with
 # CAP_RIGHT_GRANT, intersected with the requested rights (cap_grant).
 pub fn cap_inherit_ambient(parent_pid: u32, child_pid: u32) -> i32
     let from: *CapTable = cap_table_get(parent_pid)
     let to: *CapTable = cap_table_get(child_pid)
     if from == 0 as *CapTable or to == 0 as *CapTable
         return -1
-    let display: i32 = cap_inherit_type(from, to, CAP_TYPE_DISPLAY)
-    if display != 0
-        return display
     let channel: i32 = cap_inherit_type(from, to, CAP_TYPE_CHANNEL)
     if channel != 0
         return channel

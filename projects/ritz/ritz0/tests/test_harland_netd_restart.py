@@ -110,7 +110,8 @@ def test_a_respawn_takes_no_stdio_from_the_dying_netd():
     for name in ("process_spawn_program", "process_spawn_program_on", "spawn_image"):
         body = _fn_body(_code(PROCESS), name)
         assert "spawn_stdio_inherit()" not in body, name
-        assert re.search(r"spawn_(?:process|child_begin)\(.*\bNone\)", body), name
+        assert re.search(
+            r"spawn_(?:process|child_begin)\(.*\bNone(?:, spawn_caps_empty\(\))?\)", body), name
     begin = _fn_body(_code(PROCESS), "spawn_child_begin")
     assert "stdio: Option<SpawnStdio>" in begin
     _in_order(begin, "match stdio", "Some(map)", "fs_process_give_stdio(child_pid, map)")

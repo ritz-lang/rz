@@ -25,7 +25,9 @@ import boot_mode { RunCommand }
 # order. A handle packs index | generation << 32: DISPLAY is the second
 # insert (index 1, generation 2) and INPUT the sixth (index 5, generation
 # 6) (harland kernel cap/table.ritz, and the boot-gate test
-# test_cap_policy.ritz holds the same contract).
+# test_cap_policy.ritz holds the same contract). Spawn inherits neither, so
+# init seeds them into the one process that maps the frame and reads the
+# keyboard.
 const INIT_INPUT_HANDLE: u64 = (6 << 32) | 5
 const INIT_DISPLAY_HANDLE: u64 = (2 << 32) | 1
 const CAP_RIGHT_READ: u32 = 1
@@ -38,6 +40,11 @@ const CAP_RIGHT_WRITE: u32 = 2
 # init falls back to the v1 session rather than hang.
 const READY_WAIT_MS: i64 = 700
 const READY_POLL_MS: i64 = 10
+
+# Seed init's DISPLAY handle into `cmd`'s child at seed index 0.
+fn seed_display(cmd: @&Command) -> Result<(), Errno>
+    let display: CapHandle = CapHandle.from_packed(INIT_DISPLAY_HANDLE)
+    cmd.seed_cap(@display)
 
 # Spawn `path` with `args` (args[0] is the program's name) and wait for it.
 fn spawn_and_wait(path: StrView, args: Span<StrView>) -> Result<i32, Errno>
@@ -100,18 +107,27 @@ fn wait_ready(server: @&Child) -> bool
         waited += READY_POLL_MS
     true
 
-# Start the display server and give it the input device. It is the one
-# process besides init that reads the keyboard, so init passes the bootstrap
-# INPUT capability here; ambient inheritance deliberately omits it and no
-# other child gets it. The server opens the frame before its first poll, and
-# init's grant follows the spawn on the same CPU.
+# Spawn `path` with no arguments and wait for it, with init's DISPLAY seeded
+# at index 0: a program that maps the frame (the graphics demo) is given it
+# explicitly.
+pub fn run_with_display(path: StrView) -> Result<i32, Errno>
+    let args: [1]StrView = [path]
+    var cmd: Command = command(path, @args)
+    seed_display(@&cmd)?
+    var child: Child = cmd.spawn()?
+    child.wait()
+
+# Start the display server with the frame and the input device: init seeds
+# DISPLAY at index 0 and INPUT at index 1, the two capabilities the kernel
+# deliberately does not inherit. It is the one process besides init that
+# reads the keyboard, and no other child gets either handle.
 fn start_display_server(path: StrView) -> Result<Child, Errno>
     let args: [1]StrView = [path]
-    let cmd: Command = command(path, @args)
-    let child: Child = cmd.spawn()?
+    var cmd: Command = command(path, @args)
+    seed_display(@&cmd)?
     let input: CapHandle = CapHandle.from_packed(INIT_INPUT_HANDLE)
-    let _ = grant(input, child.pid(), CAP_RIGHT_READ, "input")
-    Ok(child)
+    cmd.seed_cap(@input)?
+    cmd.spawn()
 
 # mode=shell: the graphics demo, resolvd, then rzsh on the console. init
 # returns rzsh's status when it exits, which powers the machine off.
@@ -119,7 +135,7 @@ pub fn shell_mode() -> i32
     print("\n========================================\n  Harland Interactive Mode\n========================================\n\n")
 
     print("[init] Starting hello_gfx...\n")
-    match run_alone("/test/hello_gfx")
+    match run_with_display("/test/hello_gfx")
         Ok(_) => print("[init] hello_gfx completed\n")
         Err(_) => print("[init] hello_gfx not found, continuing...\n")
 

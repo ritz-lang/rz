@@ -232,10 +232,15 @@ def test_init_prism_starts_the_split_session_and_never_rzsh():
     assert '"/bin/prismterm"' in module, module
     assert "run_session()" in source, "the v1 session is the fallback"
     assert '"/bin/prism_session"' in module, module
-    # The display server is the one process with the input device: init
-    # grants its bootstrap INPUT handle after the spawn, and DISPLAY to
-    # prismd explicitly.
-    assert ".grant(" in module and "INIT_INPUT_HANDLE" in module, module
+    # The display server is the one process with the input device and the
+    # frame: init seeds its bootstrap DISPLAY and INPUT handles into the
+    # spawn, which inherits neither (AGAST #5550). prismd, the split
+    # session's server, gets DISPLAY by an explicit grant instead.
+    assert "seed_display" in module, module
+    assert ".seed_cap(" in module, module
+    assert "SYS_CAP_GRANT" not in module, module
+    assert ".grant(" in module, module
+    assert "INIT_INPUT_HANDLE" in module, module
     assert "INIT_DISPLAY_HANDLE" in module, module
     assert "start_display_server(" in module, module
     # A Harland process start goes through ritzlib.command's StrView API
@@ -506,9 +511,9 @@ def test_prism_session_runs_one_interactive_shell_on_a_pty():
     """AGAST #5303: the session starts `/bin/rzsh` with no `-c`, on a pty
     sized to the grid, with the console raw and the master read without
     blocking. It must not spawn a shell per line. PT6 keeps the spawn in
-    session/terminal.ritz, one interactive shell per pane."""
+    term/terminal.ritz, one interactive shell per pane."""
     boot = (PROJECTS / "prism" / "src" / "boot.ritz").read_text()
-    terminal = (PROJECTS / "prism" / "src" / "session" / "terminal.ritz").read_text()
+    terminal = (PROJECTS / "prism" / "src" / "term" / "terminal.ritz").read_text()
     workspace = (PROJECTS / "prism" / "src" / "session" / "workspace.ritz").read_text()
     assert 'const RZSH: StrView = "/bin/rzsh"' in terminal, terminal
     assert "shell_start" in terminal and "pty_open()" in terminal, terminal
