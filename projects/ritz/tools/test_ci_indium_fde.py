@@ -333,7 +333,9 @@ def test_make_fde_and_fde_test_share_one_recipe():
 
 @pytest.mark.integration
 def test_the_default_developer_image_stays_unencrypted():
-    recipe = _make_n("shell-image", "RITZ1_BIN=/nonexistent/ritz1")
+    # -B: a shell-storage.qcow2 left in build/ by an earlier `make
+    # shell-image` or boot smoke would otherwise drop the disk's recipe.
+    recipe = _make_n("shell-image", "RITZ1_BIN=/nonexistent/ritz1", force=True)
     assert "fde_image.py" not in recipe, recipe
     assert "qemu-img create -f qcow2" in recipe, recipe
     assert "storage.qcow2" in recipe, recipe
