@@ -89,6 +89,31 @@ ROWS = {
         "    match run()\n"
         "        Ok(_) => 1\n"
         "        Err(e) => e\n"), 3),
+    # `V` inferred as `()`, the payload re-wrapped by `Ok(v) => Ok(v)` into
+    # a Result whose error is an enum carrying the inner one (AGAST #5524).
+    # The explicit import is part of the case: without it the `Ok(v)` bind
+    # lowers by another path.
+    "rewrap_into_enum_error": ((
+        "import ritzlib.result { Result }\n\n"
+        "enum Inner\n    A\n\n"
+        "enum Outer\n    Wrapped(Inner)\n\n"
+        "fn wrap<V>(r: Result<V, Inner>) -> Result<V, Outer>\n"
+        "    match r\n"
+        "        Ok(v) => Ok(v)\n"
+        "        Err(e) => Err(Outer.Wrapped(e))\n\n"
+        "fn unit_ok() -> Result<(), Inner>\n"
+        "    Ok(())\n\n"
+        "fn unit_err() -> Result<(), Inner>\n"
+        "    Err(Inner.A)\n\n"
+        "fn main() -> i32\n"
+        "    var t: i32 = 0\n"
+        "    match wrap(unit_ok())\n"
+        "        Ok(_) => t = t + 2\n"
+        "        Err(_) => t = t + 100\n"
+        "    match wrap(unit_err())\n"
+        "        Ok(_) => t = t + 100\n"
+        "        Err(_) => t = t + 9\n"
+        "    t\n"), 11),
     # `unwrap_or(())` over a `()` payload selects between two unit values,
     # and `Err(())` carries one.
     "unwrap_or_unit": ((
