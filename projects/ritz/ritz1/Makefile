@@ -411,12 +411,63 @@ $(BUILD_DIR)/%_sh.o: $(BUILD_DIR)/%_sh.ll
 	@echo "Compiling $< → $@"
 	$(CLANG_OBJ) -c -O2 $< -o $@
 
-$(RITZ1_SELFHOSTED): $(SELFHOSTED_OBJ) $(RITZLIB_OBJ) $(RUNTIME)
+# ritzlib for the self-hosted link, compiled by the same compiler that
+# compiles the `_sh` half.  A method's symbol carries its type declaration's
+# key (AGAST #5484); a published seed may predate the key, so the seed-built
+# RITZLIB_OBJ has unkeyed definitions while stage 1 emits keyed calls.  Both
+# sides of the self-hosted link must come from one compiler (AGAST #5633).
+SELFHOSTED_RITZLIB_OBJ = $(patsubst %,$(BUILD_DIR)/ritzlib_%_sh.o,$(RITZLIB_MODULES))
+
+$(BUILD_DIR)/ritzlib_%_sh.o: $(RITZLIB_DIR)/%.ritz $(RITZ1) | $(BUILD_DIR)
+	@echo "Self-compiling ritzlib/$*.ritz → $@"
+	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_$*_sh.d.tmp && mv $(BUILD_DIR)/ritzlib_$*_sh.d.tmp $(BUILD_DIR)/ritzlib_$*_sh.d
+	$(RITZ1) $< -o $(BUILD_DIR)/ritzlib_$*_sh.ll
+	$(CLANG_OBJ) -c -O2 $(BUILD_DIR)/ritzlib_$*_sh.ll -o $@
+
+# Nested ritzlib modules: the pattern above only reaches top-level
+# ritzlib/*.ritz, as it does for RITZLIB_OBJ.
+$(BUILD_DIR)/ritzlib_os_env_sh.o: $(RITZLIB_DIR)/os/env.ritz $(RITZ1) | $(BUILD_DIR)
+	@echo "Self-compiling ritzlib/os/env.ritz → $@"
+	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_os_env_sh.d.tmp && mv $(BUILD_DIR)/ritzlib_os_env_sh.d.tmp $(BUILD_DIR)/ritzlib_os_env_sh.d
+	$(RITZ1) $< -o $(BUILD_DIR)/ritzlib_os_env_sh.ll
+	$(CLANG_OBJ) -c -O2 $(BUILD_DIR)/ritzlib_os_env_sh.ll -o $@
+
+$(BUILD_DIR)/ritzlib_fmt_digits_sh.o: $(RITZLIB_DIR)/fmt/digits.ritz $(RITZ1) | $(BUILD_DIR)
+	@echo "Self-compiling ritzlib/fmt/digits.ritz → $@"
+	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_fmt_digits_sh.d.tmp && mv $(BUILD_DIR)/ritzlib_fmt_digits_sh.d.tmp $(BUILD_DIR)/ritzlib_fmt_digits_sh.d
+	$(RITZ1) $< -o $(BUILD_DIR)/ritzlib_fmt_digits_sh.ll
+	$(CLANG_OBJ) -c -O2 $(BUILD_DIR)/ritzlib_fmt_digits_sh.ll -o $@
+
+$(BUILD_DIR)/ritzlib_fmt_display_sh.o: $(RITZLIB_DIR)/fmt/display.ritz $(RITZ1) | $(BUILD_DIR)
+	@echo "Self-compiling ritzlib/fmt/display.ritz → $@"
+	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_fmt_display_sh.d.tmp && mv $(BUILD_DIR)/ritzlib_fmt_display_sh.d.tmp $(BUILD_DIR)/ritzlib_fmt_display_sh.d
+	$(RITZ1) $< -o $(BUILD_DIR)/ritzlib_fmt_display_sh.ll
+	$(CLANG_OBJ) -c -O2 $(BUILD_DIR)/ritzlib_fmt_display_sh.ll -o $@
+
+$(BUILD_DIR)/ritzlib_fmt_impls_sh.o: $(RITZLIB_DIR)/fmt/impls.ritz $(RITZ1) | $(BUILD_DIR)
+	@echo "Self-compiling ritzlib/fmt/impls.ritz → $@"
+	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_fmt_impls_sh.d.tmp && mv $(BUILD_DIR)/ritzlib_fmt_impls_sh.d.tmp $(BUILD_DIR)/ritzlib_fmt_impls_sh.d
+	$(RITZ1) $< -o $(BUILD_DIR)/ritzlib_fmt_impls_sh.ll
+	$(CLANG_OBJ) -c -O2 $(BUILD_DIR)/ritzlib_fmt_impls_sh.ll -o $@
+
+$(BUILD_DIR)/ritzlib_fmt_writer_sh.o: $(RITZLIB_DIR)/fmt/writer.ritz $(RITZ1) | $(BUILD_DIR)
+	@echo "Self-compiling ritzlib/fmt/writer.ritz → $@"
+	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_fmt_writer_sh.d.tmp && mv $(BUILD_DIR)/ritzlib_fmt_writer_sh.d.tmp $(BUILD_DIR)/ritzlib_fmt_writer_sh.d
+	$(RITZ1) $< -o $(BUILD_DIR)/ritzlib_fmt_writer_sh.ll
+	$(CLANG_OBJ) -c -O2 $(BUILD_DIR)/ritzlib_fmt_writer_sh.ll -o $@
+
+$(BUILD_DIR)/ritzlib_fmt_spec_sh.o: $(RITZLIB_DIR)/fmt/spec.ritz $(RITZ1) | $(BUILD_DIR)
+	@echo "Self-compiling ritzlib/fmt/spec.ritz → $@"
+	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_fmt_spec_sh.d.tmp && mv $(BUILD_DIR)/ritzlib_fmt_spec_sh.d.tmp $(BUILD_DIR)/ritzlib_fmt_spec_sh.d
+	$(RITZ1) $< -o $(BUILD_DIR)/ritzlib_fmt_spec_sh.ll
+	$(CLANG_OBJ) -c -O2 $(BUILD_DIR)/ritzlib_fmt_spec_sh.ll -o $@
+
+$(RITZ1_SELFHOSTED): $(SELFHOSTED_OBJ) $(SELFHOSTED_RITZLIB_OBJ) $(RUNTIME)
 	@echo "=== Linking self-hosted ritz1 ==="
-	# Link ritzlib_*.o FIRST so its strong symbols (T) win over the
+	# Link ritzlib_*_sh.o FIRST so its strong symbols (T) win over the
 	# ritz1-compiled weak_odr (W) duplicates in $(SELFHOSTED_OBJ).
 	# Without this, buggy ritz1-emitted malloc/realloc/etc. are used.
-	$(call atomic_link,$(RUNTIME) $(RITZLIB_OBJ) $(SELFHOSTED_OBJ))
+	$(call atomic_link,$(RUNTIME) $(SELFHOSTED_RITZLIB_OBJ) $(SELFHOSTED_OBJ))
 	@echo "✓ Self-hosted binary created: $(RITZ1_SELFHOSTED)"
 	@ls -lh $@
 
