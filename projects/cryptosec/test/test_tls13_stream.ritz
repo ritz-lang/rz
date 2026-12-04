@@ -13,7 +13,7 @@ import ritzlib.net { Socket, socket_tcp }
 import ritzlib.process { Process, find_command, spawn }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_empty, span_from_ptr }
-import ritzlib.string { String, string_from, string_from_i64 }
+import ritzlib.string { String, string_from, string_from_i64, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { exec_capture, sandbox_path }
 import ritzlib.time { sleep_ms }
@@ -27,6 +27,13 @@ const CONNECT_ATTEMPTS: i64 = 250
 const CONNECT_POLL_MS: i64 = 20
 const READ_PIECE: i64 = 4096
 const PAYLOAD_LEN: i64 = 100000
+
+# A stalled peer fails the read with a named errno after this long, well
+# inside the harness's per-case alarm.
+const IO_TIMEOUT_MS: i32 = 5000
+
+# Room for the status line and headers `s_server -WWW` puts before a file.
+const HTTP_HEADER_ROOM: i64 = 256
 
 # ============================================================================
 # A stream with no peer: it fails the way the test asks.
@@ -61,6 +68,11 @@ impl TcpConnection
     fn open(port: i32) -> Result<TcpConnection, Errno>
         var sock: Socket = socket_tcp()?
         match sock.connect_timeout("127.0.0.1", port, 1000)
+            Ok(_) => pass
+            Err(e) =>
+                sock.close()
+                return Err(e)
+        match sock.set_io_timeout(IO_TIMEOUT_MS)
             Ok(_) => pass
             Err(e) =>
                 sock.close()
@@ -281,8 +293,14 @@ impl Drop for TestServer
     fn drop(self: @&TestServer)
         self.proc.cleanup()
 
-# An openssl s_server on the loopback, serving `payload` from stdin. `extra`
-# selects the mode ("-rev", "-www"), empty for plain.
+# An openssl s_server on the loopback, serving `payload` from stdin, in the
+# payload's directory. `extra` selects the mode ("-www", or "-WWW" to serve
+# files by name), empty for plain.
+#
+# Plain mode suits a payload of at most one 16 KiB stdin read. When the
+# ClientHello is already queued at the server's first select, s_server pumps
+# one stdin chunk and then blocks reading the socket, and a larger payload
+# never finishes; a large payload goes through -WWW instead.
 [[test_helper]]
 fn start_server(
     bin: StrView, cert: @ServerCertificate, payload: StrView, extra: StrView
@@ -300,7 +318,7 @@ fn start_server(
     var n: i64 = 0
     args[n] = "-c"
     n += 1
-    args[n] = "p=\"$0\"; exec \"$@\" < \"$p\""
+    args[n] = "p=\"$0\"; cd \"${p%/*}\" && exec \"$@\" < \"$p\""
     n += 1
     args[n] = payload
     n += 1
@@ -360,8 +378,9 @@ fn load_roots(path: StrView) -> CaStore
             assert false, "the throwaway CA loads"
     store
 
-# Read until the clean end of stream, into `out` in pieces no larger than a
-# caller's buffer. Returns the byte count.
+# Read until the clean end of stream or a full `out`, in pieces no larger
+# than a caller's buffer. Returns the byte count; a failed read fails the
+# case, naming why, and ends the loop.
 [[test_helper]]
 fn read_to_close<S: Read + Write>(stream: @&TlsStream<S>, out: [u8]) -> i64
     var total: i64 = 0
@@ -371,14 +390,16 @@ fn read_to_close<S: Read + Write>(stream: @&TlsStream<S>, out: [u8]) -> i64
             break
         if room > READ_PIECE
             room = READ_PIECE
-        let n: i64 = match stream.read(span_from_ptr<u8>(out.ptr + total, room))
-            Ok(n) => n
-            Err(_) =>
+        match stream.read(span_from_ptr<u8>(out.ptr + total, room))
+            Ok(n) =>
+                if n == 0
+                    break
+                total += n
+            Err(e) =>
+                let why: String = e.describe()
+                eprintln("read failed after {total} bytes: {why}")
                 assert false, "the read succeeds"
-                -1
-        if n == 0
-            break
-        total += n
+                break
     total
 
 # ============================================================================
@@ -568,7 +589,7 @@ fn test_tls_stream_reads_a_large_transfer_across_records() -> i32
         filled += n
     write_file_bytes(payload_path.as_view(), @payload)
 
-    let server: TestServer = start_server(bin.as_view(), @cert, payload_path.as_view(), "")
+    let server: TestServer = start_server(bin.as_view(), @cert, payload_path.as_view(), "-WWW")
     let conn: TcpConnection = match connect_to(server.port)
         Ok(c) => c
         Err(_) =>
@@ -580,10 +601,23 @@ fn test_tls_stream_reads_a_large_transfer_across_records() -> i32
             assert false, "a trusted chain connects"
             return 1
 
-    var got: [PAYLOAD_LEN]u8
+    let path: StrView = payload_path.as_view()
+    let name: StrView = path.skip(path.rfind("/") + 1)
+    var request: String = string_new()
+    format_into(@&request, "GET /{name} HTTP/1.0\r\n\r\n")
+    match stream.write(request.as_view().as_bytes())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the request is written"
+            return 1
+
+    var got: [PAYLOAD_LEN + HTTP_HEADER_ROOM]u8
     let n: i64 = read_to_close<TcpConnection>(@&stream, @got)
-    assert n == PAYLOAD_LEN, "every byte of the payload arrives"
-    assert mem_eq(@got[0], @payload[0], PAYLOAD_LEN) == 1, "the payload is intact across records"
+    let reply: StrView = StrView { ptr: @got[0], len: n }
+    let body: i64 = reply.find("\r\n\r\n") + 4
+    assert body <= n, "the reply's headers end"
+    assert n - body == PAYLOAD_LEN, "every byte of the payload arrives"
+    assert mem_eq(@got[body], @payload[0], PAYLOAD_LEN) == 1, "the payload is intact across records"
     0
 
 [[test]]
