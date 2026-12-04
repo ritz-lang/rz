@@ -27,18 +27,24 @@ PRISM = os.path.dirname(HERE)
 OUTPUT = os.path.join(PRISM, "output")
 
 
-def read_source(name):
-    with open(os.path.join(PRISM, "src", "session", name), encoding="utf-8") as f:
+def read_source(name, subdir="session"):
+    with open(os.path.join(PRISM, "src", subdir, name), encoding="utf-8") as f:
         return f.read()
 
 
-def constants(text):
-    """Every ``pub const NAME: TYPE = value`` in a Ritz source, as ints."""
+def constants(text, known=None):
+    """Every ``pub const NAME: TYPE = value`` in a Ritz source, as ints. A
+    value that names a constant in ``known`` (tile.ritz's ``TILE_BG =
+    TERM_BACKGROUND``) takes that constant's value."""
+    known = dict(known or {})
     found = {}
     for name, value in re.findall(
-        r"pub const (\w+):\s*(?:u\d+|i\d+)\s*=\s*(0x[0-9A-Fa-f]+|\d+)", text
+        r"pub const (\w+):\s*(?:u\d+|i\d+)\s*=\s*(0x[0-9A-Fa-f]+|\d+|[A-Z_][A-Z0-9_]*)\b", text
     ):
-        found[name] = int(value, 0)
+        if value[0].isdigit():
+            found[name] = int(value, 0)
+        elif value in found or value in known:
+            found[name] = found.get(value, known.get(value))
     return found
 
 
@@ -62,11 +68,12 @@ class Session:
     def __init__(self, width, height):
         tile = read_source("tile.ritz")
         desk = read_source("desk.ritz")
-        font = read_source("font.ritz")
-        font_data = read_source("font_data.ritz")
+        font = read_source("font.ritz", "term")
+        font_data = read_source("font_data.ritz", "term")
 
-        c = constants(tile)
-        c.update(constants(desk))
+        theme = constants(read_source("theme.ritz", "term"))
+        c = constants(tile, theme)
+        c.update(constants(desk, theme))
         c.update({k: v for k, v in constants(font).items() if k.startswith("FONT_")})
         c.update(constants(font_data))
 

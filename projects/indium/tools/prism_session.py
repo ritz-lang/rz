@@ -86,6 +86,7 @@ FBCON_TOOLS = HERE.parents[1] / "harland" / "tools"
 FONT_SRC = ROOT / "projects" / "prism" / "src" / "term" / "font.ritz"
 FONT_DATA_SRC = ROOT / "projects" / "prism" / "src" / "term" / "font_data.ritz"
 TILE_SRC = ROOT / "projects" / "prism" / "src" / "session" / "tile.ritz"
+THEME_SRC = ROOT / "projects" / "prism" / "src" / "term" / "theme.ritz"
 LAUNCHER_SRC = ROOT / "projects" / "prism" / "src" / "wm" / "launcher.ritz"
 sys.path.insert(0, str(FBCON_TOOLS))
 
@@ -351,6 +352,24 @@ def _rgb(hex6: str) -> tuple[int, int, int]:
     return (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF
 
 
+def colour_const(name: str, text: str, *more: Path) -> tuple[int, int, int]:
+    """`pub const <name>: u32` as RGB, whether it is written `0x00RRGGBB` or
+    names another colour constant in `text` or one of the `more` sources
+    (tile.ritz's TILE_BG is term.theme's TERM_BACKGROUND)."""
+    sources = [text, *(path.read_text() for path in more)]
+    for _ in range(8):
+        for src in sources:
+            m = re.search(rf"pub const {name}: u32 = (0x00([0-9A-Fa-f]{{6}})|[A-Z_][A-Z0-9_]*)\b", src)
+            if m is not None:
+                break
+        else:
+            raise ValueError(f"no `pub const {name}: u32` in the colour sources")
+        if m.group(2) is not None:
+            return _rgb(m.group(2))
+        name = m.group(1)
+    raise ValueError(f"colour constant {name} names itself in a cycle")
+
+
 def load_tile(
     src: Path = TILE_SRC,
 ) -> tuple[int, int, int, tuple[int, int, int], tuple[int, int, int]]:
@@ -359,12 +378,8 @@ def load_tile(
     margin = int(re.search(r"pub const MARGIN: i64 = (\d+)", text).group(1))
     pad = int(re.search(r"pub const PAD: i64 = (\d+)", text).group(1))
     gap = int(re.search(r"pub const GAP: i64 = (\d+)", text).group(1))
-    tile_bg = _rgb(
-        re.search(r"pub const TILE_BG: u32 = 0x00([0-9A-Fa-f]{6})", text).group(1)
-    )
-    border = _rgb(
-        re.search(r"pub const TILE_BORDER: u32 = 0x00([0-9A-Fa-f]{6})", text).group(1)
-    )
+    tile_bg = colour_const("TILE_BG", text, THEME_SRC)
+    border = colour_const("TILE_BORDER", text, THEME_SRC)
     return margin, pad, gap, tile_bg, border
 
 
@@ -376,9 +391,7 @@ def load_dots(src: Path = TILE_SRC) -> tuple[int, int, tuple[int, int, int]]:
     text = src.read_text()
     dot = int(re.search(r"pub const DOT: i64 = (\d+)", text).group(1))
     step = int(re.search(r"pub const DOT_STEP: i64 = (\d+)", text).group(1))
-    occupied = _rgb(
-        re.search(r"pub const DOT_OCCUPIED: u32 = 0x00([0-9A-Fa-f]{6})", text).group(1)
-    )
+    occupied = colour_const("DOT_OCCUPIED", text, THEME_SRC)
     return dot, step, occupied
 
 
@@ -390,8 +403,8 @@ def load_launcher(src: Path = LAUNCHER_SRC) -> tuple[int, int, tuple[int, int, i
     text = src.read_text()
     max_w = int(re.search(r"const PANEL_MAX_W: i64 = (\d+)", text).group(1))
     margin = int(re.search(r"const SCREEN_MARGIN: i64 = (\d+)", text).group(1))
-    field = _rgb(re.search(r"pub const LAUNCHER_FIELD: u32 = 0x00([0-9A-Fa-f]{6})", text).group(1))
-    border = _rgb(re.search(r"pub const LAUNCHER_BORDER: u32 = 0x00([0-9A-Fa-f]{6})", text).group(1))
+    field = colour_const("LAUNCHER_FIELD", text, THEME_SRC)
+    border = colour_const("LAUNCHER_BORDER", text, THEME_SRC)
     return max_w, margin, field, border
 
 
