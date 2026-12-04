@@ -1,0 +1,412 @@
+# chunk_bitmap: the free-space bitmap of one chunk (docs/GOLIATH2_FORMAT.md 3)
+#
+# Bit b is block b of the chunk, set when the block is allocated. The
+# chunk's first blocks hold the bitmap itself, twice: slot A is blocks
+# [0, pages) and slot B is blocks [pages, 2 * pages). Those header blocks
+# are always allocated, so recording an allocation never needs one.
+#
+# A page is one block of bits, least significant bit first: block b is bit
+# b % 8 of byte b / 8 of page b / BITS_PER_PAGE. Bits past the chunk's last
+# block are zero.
+#
+# A commit writes each changed page into the slot the chunk item does not
+# name and records that page's txg and pool hash (BLAKE3-256) in the item.
+# A load believes a slot only when its hash is the one the item holds; when
+# no slot matches, the chunk's bitmap is rebuilt from the runs the trees
+# reach, and `check` compares a bitmap with those runs.
+#
+# A free here is immediate. Deferring it three groups (invariant I1) is the
+# commit's job: it frees a run when the group three after the free commits.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.endian { endian_read_u64_le, endian_write_u64_le }
+import cryptosec.hash { HashError, hash_256 }
+import goliath.format { BLOCK_SIZE, HASH_LEN, Hash256, hash256_zero }
+import goliath.chunk { ChunkItem, BitmapPage, MAX_BITMAP_PAGES }
+import goliath.ref { HASH_ALG_DEFAULT }
+
+pub const BITS_PER_PAGE: i64 = BLOCK_SIZE * 8
+pub const MAX_CHUNK_BLOCKS: i64 = MAX_BITMAP_PAGES * BITS_PER_PAGE
+
+const WORD_BITS: i64 = 64
+const WORD_BYTES: i64 = 8
+const WORDS_PER_PAGE: i64 = BITS_PER_PAGE / WORD_BITS
+
+# Which of a page's two copies a header block holds.
+pub enum BitmapSlot
+    A
+    B
+
+# Why a bitmap operation was refused. A block or a start is chunk-relative.
+pub enum SpaceError
+    BadSize(i64)            # a chunk of this many blocks has no bitmap layout
+    BadRun(i64)             # a run of this many blocks: not positive
+    NoSpace                 # no free run is long enough
+    NoMemory                # the bitmap's words could not be allocated
+    OutOfRange(i64)         # the run starting here leaves the chunk
+    Header(i64)             # the run starting here covers the bitmap's own blocks
+    NotAllocated(i64)       # this block of a run being freed is already free
+    Overlap(i64)            # two reachable runs both hold this block
+    NoPage(i64)             # the chunk has no such page
+    BadBuffer(i64)          # a buffer of this length is not the size required
+    Stale(i64)              # neither slot of this page hashes to the item's
+    Summary                 # the item's counts disagree with its pages
+    Leaked(i64)             # allocated in the bitmap, reached by no run
+    Unrecorded(i64)         # reached by a run, free in the bitmap
+    Hash(HashError)         # the hash API refused the page
+
+# A run of blocks in one chunk.
+pub struct BlockRun
+    start: i64              # the first block, chunk-relative
+    count: i64
+
+impl BitmapSlot
+    # The chunk-relative block that holds `page` in this slot, for a bitmap
+    # of `pages` pages.
+    pub fn block(self: BitmapSlot, page: i64, pages: i64) -> i64
+        match self
+            A => page
+            B => pages + page
+
+    # The slot a commit writes when this one holds the current page.
+    pub fn other(self: BitmapSlot) -> BitmapSlot
+        match self
+            A => BitmapSlot.B
+            B => BitmapSlot.A
+
+# The pages a chunk of `blocks` blocks needs; none for a non-positive count.
+pub fn bitmap_pages_for(blocks: i64) -> i64
+    if blocks <= 0
+        return 0
+    (blocks + BITS_PER_PAGE - 1) / BITS_PER_PAGE
+
+# The blocks at the front of a chunk that hold both slots of its bitmap.
+pub fn bitmap_header_blocks(blocks: i64) -> i64
+    2 * bitmap_pages_for(blocks)
+
+fn bit_of(b: i64) -> u64
+    let one: u64 = 1
+    one << (b % WORD_BITS)
+
+fn page_hash(bytes: [u8]) -> Result<Hash256, SpaceError>
+    var digest: Hash256 = hash256_zero()
+    let out: [u8] = @digest.bytes
+    match hash_256(HASH_ALG_DEFAULT, bytes, out)
+        Ok(_) => Ok(digest)
+        Err(why) => Err(SpaceError.Hash(why))
+
+fn hash_equal(a: @Hash256, b: @Hash256) -> bool
+    for i in 0..HASH_LEN
+        if a.bytes[i] != b.bytes[i]
+            return false
+    true
+
+# The allocation state of one chunk, in memory, and which of its pages a
+# commit has yet to write.
+pub struct ChunkBitmap
+    blocks: i64             # blocks in the chunk, the header included
+    pages: i64
+    words: Vec<u64>         # bit b % 64 of word b / 64: block b allocated
+    free: i64               # free blocks, kept as bits change
+    dirty: [4]bool          # the page changed since it was last committed
+    next: [4]BitmapSlot     # the slot the page's next commit writes
+
+# The free runs of a bitmap, lowest first. It borrows the bitmap: finish the
+# walk before changing it.
+struct FreeRuns
+    bm: @ChunkBitmap
+    at: i64                 # where the search for the next run starts
+
+impl FreeRuns
+    fn next(self: @&FreeRuns) -> Option<BlockRun>
+        let start: i64 = self.bm.next_free(self.at)
+        if start >= self.bm.blocks
+            return None
+        let used: i64 = self.bm.next_used(start)
+        let end: i64 = if used < self.bm.blocks then used else self.bm.blocks
+        self.at = end
+        Some(BlockRun { start: start, count: end - start })
+
+impl ChunkBitmap
+    # A fresh chunk: only its header allocated, every page still to write.
+    pub fn new(blocks: i64) -> Result<ChunkBitmap, SpaceError>
+        var bm = ChunkBitmap.blank(blocks)?
+        bm.mark_header()
+        Ok(bm)
+
+    # The bitmap a commit left in `header`, the chunk's first
+    # bitmap_header_blocks(blocks) blocks, believed only where a slot hashes
+    # to what `item` records and only when `item`'s counts describe it.
+    # Stale names a page to rebuild from the trees.
+    pub fn load(
+        blocks: i64,
+        item: @ChunkItem,
+        header: [u8],
+    ) -> Result<ChunkBitmap, SpaceError>
+        var bm = ChunkBitmap.blank(blocks)?
+        if header.len != bitmap_header_blocks(blocks) * BLOCK_SIZE
+            return Err(SpaceError.BadBuffer(header.len))
+        if item.bitmap_page_count as i64 != bm.pages
+            return Err(SpaceError.Summary)
+        for p in 0..bm.pages
+            let slot: BitmapSlot = match bm.matching_slot(item, header, p)?
+                Some(s) => s
+                None => return Err(SpaceError.Stale(p))
+            let at: i64 = slot.block(p, bm.pages) * BLOCK_SIZE
+            for w in 0..WORDS_PER_PAGE
+                let word: u64 = endian_read_u64_le(header, at + w * WORD_BYTES)
+                bm.words.set(p * WORDS_PER_PAGE + w, word)
+            bm.next[p] = slot.other()
+            bm.dirty[p] = false
+        bm.free = bm.count_free()
+        if not bm.header_is_allocated() or bm.has_pad_bits()
+            return Err(SpaceError.Summary)
+        let largest: i64 = bm.largest_free_run()
+        if item.free_blocks != bm.free as u64 or item.largest_free_run != largest as u64
+            return Err(SpaceError.Summary)
+        Ok(bm)
+
+    # The bitmap the trees imply: the header and every run in `runs`, each
+    # page to be written at the next commit into the slot `item` does not
+    # name in `header`, so the state it names survives until that commit.
+    pub fn rebuild(
+        blocks: i64,
+        item: @ChunkItem,
+        header: [u8],
+        runs: [BlockRun],
+    ) -> Result<ChunkBitmap, SpaceError>
+        var bm = ChunkBitmap.from_runs(blocks, runs)?
+        if header.len != bitmap_header_blocks(blocks) * BLOCK_SIZE
+            return Err(SpaceError.BadBuffer(header.len))
+        for p in 0..bm.pages
+            match bm.matching_slot(item, header, p)?
+                Some(s) => bm.next[p] = s.other()
+                None => pass
+        Ok(bm)
+
+    # Blocks in the chunk, the header included.
+    pub fn block_count(self: @ChunkBitmap) -> i64
+        self.blocks
+
+    # Pages in one slot of the bitmap.
+    pub fn page_count(self: @ChunkBitmap) -> i64
+        self.pages
+
+    # Blocks no one holds.
+    pub fn free_blocks(self: @ChunkBitmap) -> i64
+        self.free
+
+    # True for an allocated block; a block outside the chunk is not.
+    pub fn is_allocated(self: @ChunkBitmap, b: i64) -> bool
+        if b < 0 or b >= self.blocks
+            return false
+        (self.words.get(b / WORD_BITS) & bit_of(b)) != 0
+
+    # True when `page` changed since its last commit.
+    pub fn is_dirty(self: @ChunkBitmap, page: i64) -> bool
+        page >= 0 and page < self.pages and self.dirty[page]
+
+    # The longest run of free blocks.
+    pub fn largest_free_run(self: @ChunkBitmap) -> i64
+        var best: i64 = 0
+        var runs = self.free_runs()
+        loop
+            match runs.next()
+                Some(run) =>
+                    if run.count > best
+                        best = run.count
+                None => return best
+
+    # The first block of the lowest free run of `count` blocks, now allocated.
+    pub fn alloc(self: @&ChunkBitmap, count: i64) -> Result<i64, SpaceError>
+        if count <= 0
+            return Err(SpaceError.BadRun(count))
+        let start: i64 = self.first_fit(count)?
+        self.mark_run(start, count)
+        Ok(start)
+
+    # Return a run to the free space. Every block of it must be allocated
+    # and outside the header; otherwise nothing changes.
+    pub fn free(self: @&ChunkBitmap, start: i64, count: i64) -> Result<(), SpaceError>
+        self.check_run(start, count)?
+        for b in start..start + count
+            if not self.is_allocated(b)
+                return Err(SpaceError.NotAllocated(b))
+        self.clear_run(start, count)
+        Ok(())
+
+    # Encode `page` into `out`, one block, and record it in `item`: the
+    # page's txg and hash, and the chunk's page count and free summary. The
+    # result is the chunk-relative block `out` must be written to before the
+    # uberblock naming `item` is.
+    pub fn commit_page(
+        self: @&ChunkBitmap,
+        page: i64,
+        txg: u64,
+        item: @&ChunkItem,
+        out: [u8],
+    ) -> Result<i64, SpaceError>
+        if page < 0 or page >= self.pages
+            return Err(SpaceError.NoPage(page))
+        if out.len != BLOCK_SIZE
+            return Err(SpaceError.BadBuffer(out.len))
+        for w in 0..WORDS_PER_PAGE
+            endian_write_u64_le(out, w * WORD_BYTES, self.words.get(page * WORDS_PER_PAGE + w))
+        item.bitmap_pages[page] = BitmapPage { txg: txg, hash: page_hash(out)? }
+        item.bitmap_page_count = self.pages as u16
+        item.free_blocks = self.free as u64
+        item.largest_free_run = self.largest_free_run() as u64
+        let slot: BitmapSlot = self.next[page]
+        self.next[page] = slot.other()
+        self.dirty[page] = false
+        Ok(slot.block(page, self.pages))
+
+    # Ok when the allocated blocks are exactly the header and `runs`, the
+    # runs the trees reach (deferred frees included). Otherwise the lowest
+    # block that differs: Leaked when only the bitmap holds it, Unrecorded
+    # when only a run does.
+    pub fn check(self: @ChunkBitmap, runs: [BlockRun]) -> Result<(), SpaceError>
+        let truth = ChunkBitmap.from_runs(self.blocks, runs)?
+        for w in 0..self.words.len()
+            let mine: u64 = self.words.get(w)
+            let diff: u64 = mine ^ truth.words.get(w)
+            if diff != 0
+                let b: i64 = w * WORD_BITS + (diff.ctz() as i64)
+                if (mine & bit_of(b)) != 0
+                    return Err(SpaceError.Leaked(b))
+                return Err(SpaceError.Unrecorded(b))
+        Ok(())
+
+    # Every page dirty, writing slot A next, no block allocated.
+    fn blank(blocks: i64) -> Result<ChunkBitmap, SpaceError>
+        let pages: i64 = bitmap_pages_for(blocks)
+        if blocks <= 0 or blocks > MAX_CHUNK_BLOCKS or blocks <= 2 * pages
+            return Err(SpaceError.BadSize(blocks))
+        let words = vec_zeroed<u64>(pages * WORDS_PER_PAGE)
+        if words.len() != pages * WORDS_PER_PAGE
+            return Err(SpaceError.NoMemory)
+        Ok(ChunkBitmap {
+            blocks: blocks,
+            pages: pages,
+            words: words,
+            free: blocks,
+            dirty: [true, true, true, true],
+            next: [BitmapSlot.A, BitmapSlot.A, BitmapSlot.A, BitmapSlot.A],
+        })
+
+    fn from_runs(blocks: i64, runs: [BlockRun]) -> Result<ChunkBitmap, SpaceError>
+        var bm = ChunkBitmap.blank(blocks)?
+        bm.mark_header()
+        for run in runs
+            bm.check_run(run.start, run.count)?
+            for b in run.start..run.start + run.count
+                if bm.is_allocated(b)
+                    return Err(SpaceError.Overlap(b))
+            bm.mark_run(run.start, run.count)
+        Ok(bm)
+
+    fn free_runs(self: @ChunkBitmap) -> FreeRuns
+        FreeRuns { bm: self, at: 0 }
+
+    fn first_fit(self: @ChunkBitmap, count: i64) -> Result<i64, SpaceError>
+        var runs = self.free_runs()
+        loop
+            match runs.next()
+                Some(run) =>
+                    if run.count >= count
+                        return Ok(run.start)
+                None => return Err(SpaceError.NoSpace)
+
+    fn count_free(self: @ChunkBitmap) -> i64
+        var n: i64 = 0
+        var runs = self.free_runs()
+        loop
+            match runs.next()
+                Some(run) =>
+                    n += run.count
+                None => return n
+
+    fn mark_header(self: @&ChunkBitmap)
+        self.mark_run(0, 2 * self.pages)
+
+    fn header_is_allocated(self: @ChunkBitmap) -> bool
+        self.next_free(0) >= 2 * self.pages
+
+    fn has_pad_bits(self: @ChunkBitmap) -> bool
+        self.next_used(self.blocks) < self.pages * BITS_PER_PAGE
+
+    # Refuse a run that is empty, leaves the chunk or touches the header.
+    fn check_run(self: @ChunkBitmap, start: i64, count: i64) -> Result<(), SpaceError>
+        if count <= 0
+            return Err(SpaceError.BadRun(count))
+        if start < 0 or start > self.blocks - count
+            return Err(SpaceError.OutOfRange(start))
+        if start < 2 * self.pages
+            return Err(SpaceError.Header(start))
+        Ok(())
+
+    # Allocate a checked run of free blocks.
+    fn mark_run(self: @&ChunkBitmap, start: i64, count: i64)
+        for b in start..start + count
+            let w: i64 = b / WORD_BITS
+            self.words.set(w, self.words.get(w) | bit_of(b))
+        self.free -= count
+        self.dirty_pages(start, count)
+
+    # Free a checked run of allocated blocks.
+    fn clear_run(self: @&ChunkBitmap, start: i64, count: i64)
+        for b in start..start + count
+            let w: i64 = b / WORD_BITS
+            self.words.set(w, self.words.get(w) & ~bit_of(b))
+        self.free += count
+        self.dirty_pages(start, count)
+
+    fn dirty_pages(self: @&ChunkBitmap, start: i64, count: i64)
+        for p in start / BITS_PER_PAGE..(start + count - 1) / BITS_PER_PAGE + 1
+            self.dirty[p] = true
+
+    # The first clear bit at or after `from`. Past the chunk every pad bit is
+    # clear, so an answer of at least the block count means no free block.
+    fn next_free(self: @ChunkBitmap, from: i64) -> i64
+        self.scan(from, ~(0 as u64))
+
+    # The first allocated bit at or after `from`, or the bitmap's bit count.
+    # Past the chunk this finds pad bits, which a valid bitmap does not have.
+    fn next_used(self: @ChunkBitmap, from: i64) -> i64
+        self.scan(from, 0)
+
+    # The first bit at or after `from` that is set once its word is XORed
+    # with `flip`, a word at a time; the bitmap's bit count when none is.
+    fn scan(self: @ChunkBitmap, from: i64, flip: u64) -> i64
+        let bits: i64 = self.pages * BITS_PER_PAGE
+        if from >= bits
+            return bits
+        let all: u64 = ~(0 as u64)
+        var w: i64 = from / WORD_BITS
+        var word: u64 = (self.words.get(w) ^ flip) & (all << (from % WORD_BITS))
+        while word == 0
+            w += 1
+            if w >= self.words.len()
+                return bits
+            word = self.words.get(w) ^ flip
+        w * WORD_BITS + (word.ctz() as i64)
+
+    # The slot of `page` whose bytes hash to what `item` records, if either.
+    fn matching_slot(
+        self: @ChunkBitmap,
+        item: @ChunkItem,
+        header: [u8],
+        page: i64,
+    ) -> Result<Option<BitmapSlot>, SpaceError>
+        if page >= item.bitmap_page_count as i64
+            return Ok(None)
+        let want: Hash256 = item.bitmap_pages[page].hash
+        let slots: [2]BitmapSlot = [BitmapSlot.A, BitmapSlot.B]
+        for slot in slots
+            let at: i64 = slot.block(page, self.pages) * BLOCK_SIZE
+            let got: Hash256 = page_hash(header.slice(at, at + BLOCK_SIZE))?
+            if hash_equal(@got, @want)
+                return Ok(Some(slot))
+        Ok(None)
