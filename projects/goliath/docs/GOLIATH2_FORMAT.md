@@ -151,6 +151,19 @@ believed only when a slot matches the item exactly, which authenticates
 them through the root hash. A stale or rotted slot is ignored and that
 chunk's bitmap is rebuilt from the trees.
 
+**Bitmap pages** (`src/chunk_bitmap.ritz`). Bit b is block b of the
+chunk, set when the block is allocated. A page is one block of bits, least
+significant bit first: block b is bit `b % 8` of byte `b / 8` of page
+`b / 32768`, so a chunk has at most 4 pages (131,072 blocks). Bits past the
+chunk's last block are zero. The chunk's first blocks hold the bitmap
+twice: slot A is blocks `[0, pages)` and slot B is blocks
+`[pages, 2 · pages)`. Those blocks are always allocated, so recording an
+allocation never needs one. A commit writes a changed page into the slot
+the current item does not name and records the page's txg and its pool
+hash over the whole block. A load refuses a page whose hash matches
+neither slot, a header block marked free, a pad bit set, and free and
+largest-run counts that disagree with the pages.
+
 ## 4. Pointers: Ref and Place
 
 Every pointer to a tree node or a data record has two parts.

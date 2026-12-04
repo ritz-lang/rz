@@ -156,6 +156,8 @@ closure_walk() {
         return 0
     fi
     while read -r dep; do
+        # cryptosec names its siblings bare (`import blake2`)
+        case $mod:$dep in cryptosec.*:*.*) ;; cryptosec.*:?*) dep=cryptosec.$dep ;; esac
         [ -n "$dep" ] && closure_walk "$dep" "$mod"
     done < <(sed -nE 's/^[[:space:]]*(pub[[:space:]]+)?import[[:space:]]+([A-Za-z_][A-Za-z0-9_.]*).*/\2/p' "$file")
 }
