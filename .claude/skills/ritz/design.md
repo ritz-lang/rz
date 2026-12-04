@@ -29,9 +29,10 @@ Dependencies point down this stack, never up, and never sideways in a cycle:
 ```text
 applications        nexus, tempest, rzsh, buddhafinger
 web and network     spire, valet, zeus
-core libraries      cryptosec, squeeze, http, mausoleum, tome
+core libraries      http, mausoleum, tome
 graphics            prism, angelo, iris
 OS                  harland, goliath, indium
+freestanding libs   cryptosec, squeeze
 toolchain           ritz (compilers, ritzlib), ritzunit, razm, rld, rllvm
 ```
 

@@ -57,9 +57,11 @@ usable. This tree holds stage 0, the specification and its oracle:
   (`test/support/sim_device.ritz`). The model runs on it in
   `test/test_model_device.ritz`.
 
-There is no engine yet. The format tests and the model still hash with
-BLAKE2b, which the format records as hash algorithm 1. They move to
-BLAKE3-256 once `cryptosec` has it (AGAST #5636).
+There is no engine yet. The model volume hashes every block with
+BLAKE3-256, hash id 2, the default for a new pool (`HASH_ALG_DEFAULT` in
+`src/ref.ritz`). A Ref may also name BLAKE2b-256, hash id 1, so data
+written under it stays readable; any other id is refused. Both come
+from `cryptosec`'s hash API, keyed by the same ids.
 
 ## Goliath 1: what runs today
 
@@ -123,7 +125,8 @@ goliath = { path = "../goliath" }
 ```
 
 Goliath depends on `cryptosec`, which supplies SHA-256 for Goliath 1 and
-the block hash for Goliath 2. Goliath 2 will also import `squeeze` for LZ4.
+BLAKE3-256 (and BLAKE2b-256) for Goliath 2. Goliath 2 will also import
+`squeeze` for LZ4.
 
 ## The CLI (Goliath 1)
 

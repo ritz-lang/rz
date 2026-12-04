@@ -3,16 +3,14 @@
 Normative format for the Goliath 2 filesystem: the byte layout of every
 structure, the validation each decoder performs, the commit and mount
 rules, and the tests that hold them. Section numbers cite the design
-proposal, `goliath2.md` on the `rz-design/goliath2` branch.
+proposal, [`GOLIATH2_PROPOSAL.md`](GOLIATH2_PROPOSAL.md).
 
-**Status: the layout is fixed; fourteen decisions are not.** AGAST #5625
-consolidates them (section 15 of the proposal). Until it closes, each
-decision is at the proposal's recommended answer, and the rows below say
-which are recommendations and which are still open. The decoders in
-`src/` implement what this document says; a decision Aaron makes against
-it changes the decoder, its layout test and this page in the same commit.
-Nothing here is invented: a row marked **AWAITING (#5625)** records the
-question, not an answer.
+**Status: accepted.** The layout is fixed and the fourteen design
+decisions are answered (proposal section 15, accepted 2026-12-03); section
+11 below lists each answer and where this document applies it. The
+decoders in `src/` implement what this document says. A change to an
+answer changes the decoder, its layout test and this page in the same
+commit, and section 15 of the proposal wins over this page.
 
 The key table (encryption keyslots) is not specified in this revision; it
 is the subject of a later ticket. The Ref fields it will use are laid out
@@ -43,7 +41,7 @@ The shared vocabulary is in `src/format.ritz`:
 | `BLOCK_SIZE` | 4096 | addressable block |
 | `NODE_SIZE` | 16384 | tree node |
 | `MAX_HEIGHT` | 8 | levels in a tree |
-| `HASH_LEN` | 32 | BLAKE2b-256 |
+| `HASH_LEN` | 32 | a 256-bit digest: BLAKE3-256, or BLAKE2b-256 for older data |
 | `LABEL_SIZE` | 262144 | one pool label (256 KiB) |
 | `LABEL_GAP` | 65536 | gap before the first label |
 | `UBERBLOCK_SLOTS` | 32 | ring slots per label |
@@ -61,8 +59,15 @@ ring of 32 uberblocks of 4 KiB each. The first label's ring is at byte
 
 The pool label block is written at format time and on device change:
 magic `GOLIATH2`, format version, the three feature masks (section 9),
-pool id (128 random bits), device id, device size, chunk size and the
-hash of the block. Its byte layout is not part of this revision.
+pool id (128 random bits), the pool's hash id, device id, device size,
+chunk size and the hash of the block. Its byte layout is not part of this
+revision.
+
+**The pool hash.** A pool formatted by Goliath 2 hashes with BLAKE3-256,
+hash id 2 (`HASH_ALG_DEFAULT`): every new block, the label and the
+uberblock. BLAKE2b-256, hash id 1, stays readable, so a Ref may still name
+it for data written or imported under it. Both come from `cryptosec`'s
+hash API (`cryptosec.hash.hash_256`), keyed by the same ids.
 
 The uberblock is the root of one committed state. Its block is
 `UBERBLOCK_SIZE = 4096` bytes:
@@ -84,7 +89,7 @@ The uberblock is the root of one committed state. Its block is
 | 144 | 128 | device set | 16 × u64 |
 | 272 | 128 | bootstrap map | 8 × {device u64, block u64} |
 | 400 | 560 | reserved | zero |
-| 960 | 32 | hash | BLAKE2b-256 |
+| 960 | 32 | hash | the pool hash, BLAKE3-256 |
 | 992 | 64 | signature | optional Ed25519 over the hash |
 
 The block is zero past byte 1,056. The hash is computed over all 4,096
@@ -158,7 +163,7 @@ Every pointer to a tree node or a data record has two parts.
 | 32 | 4 | stored length, bytes on the device |
 | 36 | 4 | logical length, bytes after decompression and decryption |
 | 40 | 1 | codec: `Raw` 0, `Lz4` 1 |
-| 41 | 1 | hash algorithm: 1 = BLAKE2b-256 |
+| 41 | 1 | hash algorithm: 1 = BLAKE2b-256, 2 = BLAKE3-256 |
 | 42 | 2 | flags: bit 0 encrypted, bit 1 sealed |
 | 44 | 4 | key index, zero unless encrypted |
 | 48 | 8 | counter (nonce), zero unless encrypted |
@@ -174,8 +179,8 @@ Every pointer to a tree node or a data record has two parts.
 An **Edge** is a Ref followed by a Place, 80 bytes, the whole pointer a
 parent holds.
 
-`ref_decode` refuses an unknown codec or hash algorithm, unknown flag
-bits, a `Raw` Ref whose stored and logical lengths differ, an `Lz4` Ref
+`ref_decode` refuses an unknown codec, a hash id other than 1 or 2,
+unknown flag bits, a `Raw` Ref whose stored and logical lengths differ, an `Lz4` Ref
 whose stored length exceeds its logical length, a zero stored or logical
 length, and a key index or counter that is non-zero while the encrypted
 flag is clear. `place_decode` is structural. A wrong Place can make a read
@@ -266,13 +271,19 @@ the proposal (5.7):
 | Intent | a truncate or clone in progress |
 | Usage | per-project or per-user usage, when enabled |
 
-`Extent` is kind 5 in this revision. The numeric values of the other
-kinds are **AWAITING (#5625)**; no structure implemented here depends on
-them yet.
+`Extent` is kind 5. The other kinds take their numbers when the dataset
+tree first encodes them, and that change adds them to this table; no
+structure in this revision depends on them.
 
 The root directory is inode 1. Inode numbers come from a dataset counter
-and are never reused. A name is 1 to 255 bytes with no `/` and no NUL;
-`.` and `..` are never stored. Timestamps are signed 64-bit nanoseconds.
+and are never reused. An inode is a regular file, a directory or a
+symbolic link, and a file may have several hard links (Parent items);
+named pipes, sockets and device nodes are not stored (decision 11).
+
+A name is 1 to 255 bytes with no `/` and no NUL; `.` and `..` are never
+stored. A dataset's name policy is fixed at creation: `bytes` (any bytes;
+the server default) or `utf8-fold` (valid UTF-8, lookup ignores case
+under a pinned folding table; the desktop-home default) (decision 9). Timestamps are signed 64-bit nanoseconds.
 The change stamp is drawn from a dataset-wide counter on every change and
 never repeats; rollback restores content but keeps the change-stamp and
 inode high-water marks, so a stamp or inode number seen before a rollback
@@ -399,37 +410,38 @@ what it has been shown not to do.
   loss that discards everything not flushed. Everything is deterministic.
 - **The model on the device.** `test/support/volume.ritz` commits one
   record block and one uberblock per transaction group, with the real
-  Ref, Place and uberblock codecs and BLAKE2b-256 from `cryptosec`.
+  Ref, Place and uberblock codecs, hashing BLAKE3-256 through
+  `cryptosec.hash` and verifying each record under its Ref's hash id.
   `test/test_model_device.ritz` checks the model operations, a
   multi-commit round trip, a state too big and txg zero, a surviving
   power loss, a failed write, a torn uberblock, a rotted record falling
   back to the older txg, a lying flush followed by a power loss, and a
-  model whose snapshots and rollback round-trip through the device.
+  model whose snapshots and rollback round-trip through the device, and
+  that a committed root Ref names BLAKE3 and carries the record's
+  BLAKE3-256.
 
 A decoder verifies structure only. The hash that authenticates bytes is
 checked by the layer above, which is why the model volume, not the codec,
-owns the BLAKE2b checks.
+owns the hash checks.
 
 ## 11. Decision ledger
 
-Section 15 of the proposal. **Recommended** means the proposal states a
-recommendation and this document follows it. **AWAITING (#5625)** means
-the proposal does not settle it; the entry records the question and no
-part of this revision depends on the answer.
+The accepted answers to section 15 of the proposal, and where this
+document applies each. None is open.
 
-| # | Decision | Status | Answer used here |
+| # | Decision | Accepted answer | Applied here |
 |---:|---|---|---|
-| 1 | Addressing | Recommended | The pointer holds the address; the hash verifies. A Place is a hint, never proof. |
-| 2 | Allocation | Recommended | Free-space bitmaps with copy-on-write; every free deferred three groups. |
-| 3 | Hash | AWAITING (#5625) | Working answer: BLAKE2b-256 now, with a hash id byte in every Ref; BLAKE3 may follow. Basis of the codecs here; not a closed decision. |
-| 4 | Always a cryptographic hash on data | Recommended | Yes, no cheaper mode; every pool can be checked against a trusted root. |
-| 5 | Record model | Recommended | Fixed records, R a power of two in [4 KiB, 1 MiB]. |
-| 6 | Binding order | Recommended | A kernel library first, the service later; the core format does not change. |
-| 7 | Discretionary permissions | AWAITING (#5625) | Working: the volume enforces capabilities only; mode and owner are stored and reported, not checked. Where, if anywhere, a discretionary check sits is open. |
-| 8 | Dedup | AWAITING (#5625) | Working: opportunistic by default where enabled, a bounded lossy table, nothing global. |
-| 9 | Name policy | AWAITING (#5625) | Working: `bytes` for server datasets. Whether `utf8-fold` is the desktop-home default is open. |
-| 10 | Layering | AWAITING (#5625) | Open. Whether hashing, AEAD and LZ4 move below the OS layer, or the layering diagram changes, is not decided; this document does not depend on it. |
-| 11 | Namespace contents | Partly AWAITING (#5625) | Hard links and symbolic links are in; device nodes are out. Named pipes and sockets are open. |
-| 12 | Tunables | AWAITING (#5625) | Provisional: group interval 5 s, 3 intact states, ring 32, node 16 KiB, default record 128 KiB, inline limit 3 KiB. To confirm by measurement. |
-| 13 | First hardware target | AWAITING (#5625) | Open: one virtio or NVMe device, or mirrors from the start. |
-| 14 | A damaged newest state | Recommended | Mount the previous state read-only and wait for an explicit rollback. |
+| 1 | Addressing | The pointer holds the address; the hash verifies. A Place is a hint, never proof. | Section 4 |
+| 2 | Allocation | Free-space bitmaps with copy-on-write; every free deferred three groups. | Sections 3, 8 |
+| 3 | Hash | BLAKE3-256, hash id 2, from the first pool. BLAKE2b-256 keeps hash id 1 so existing and imported data stays readable. | Sections 1, 2, 4; `HASH_ALG_DEFAULT` |
+| 4 | Always a cryptographic hash on data | Yes, no cheaper mode; every pool can be checked against a trusted root. | Section 4 |
+| 5 | Record model | Fixed records, a size per file, R a power of two in [4 KiB, 1 MiB]. | Section 7 |
+| 6 | Binding order | A kernel library first, the filesystem service later; the format does not change between them. | Section 9 |
+| 7 | Discretionary permissions | Capabilities only. Mode and owner are stored and reported, never checked by the volume. | Section 6 (Inode) |
+| 8 | Dedup | Opportunistic and per dataset where enabled; no index spans the pool. | Section 9 (feature flag) |
+| 9 | Name policy | `utf8-fold` for a desktop home, `bytes` for server datasets. | Section 6 |
+| 10 | Layering | Goliath imports `cryptosec` (hashes, AEAD) and `squeeze` (LZ4); the layering diagram is corrected to put them below the OS layer. | Sections 2, 4 |
+| 11 | Namespace contents | Files, directories, symbolic links and hard links only. | Section 6 |
+| 12 | Tunables | Accepted: group interval 5 s, 3 intact states, ring 32, node 16 KiB, default record 128 KiB, inline limit 3 KiB. | Sections 1, 2, 5, 7, 8 |
+| 13 | First hardware target | `Mirror(2)` on two devices. | Section 3 (`Mirror`, `mirror_n` 2) |
+| 14 | A damaged newest state | Mount the previous state read-only and wait for an explicit rollback. | Section 2, rule 5 |
