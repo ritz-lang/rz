@@ -29,6 +29,7 @@ is never reported as a pass.
 from __future__ import annotations
 
 import argparse
+import grp
 import hashlib
 import json
 import os
@@ -156,7 +157,8 @@ class Sshd:
 
     @classmethod
     def start(cls, openssh: OpenSSH, workdir: Path,
-              keyboard_interactive: bool = True) -> "Sshd":
+              keyboard_interactive: bool = True,
+              permit_tty: bool = True) -> "Sshd":
         host_key = workdir / "host_ed25519"
         user_key = workdir / "user_ed25519"
         for key in (host_key, user_key):
@@ -193,6 +195,7 @@ class Sshd:
                 # Key auth as whoever runs the harness, including root: the
                 # server is loopback-only and the key is thrown away.
                 "PermitRootLogin prohibit-password\n"
+                f"PermitTTY {'yes' if permit_tty else 'no'}\n"
                 "AllowTcpForwarding yes\n"
                 "AllowAgentForwarding no\n"
                 "GatewayPorts no\n"
@@ -251,6 +254,36 @@ class Sshd:
         return "\n".join(text.splitlines()[-lines:])
 
 
+def can_give_pty() -> bool:
+    """Whether a session pty this process opens is one sshd could hand over.
+
+    OpenSSH's pty_setowner chowns the slave to the user and the ``tty`` group
+    when it is not already theirs, and a failed chown is fatal to the session.
+    A non-root sshd in a user namespace that does not map the ``tty`` group
+    fails exactly there; this is the same check, made before sshd starts.
+    """
+    try:
+        master, slave = os.openpty()
+    except OSError:
+        return False
+    try:
+        st = os.fstat(slave)
+        try:
+            gid = grp.getgrnam("tty").gr_gid
+        except KeyError:
+            gid = os.getgid()
+        if st.st_uid == os.getuid() and st.st_gid == gid:
+            return True
+        try:
+            os.fchown(slave, os.getuid(), gid)
+        except OSError:
+            return False
+        return True
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
 def serve(workdir: Path) -> int:
     """Run a hermetic sshd until SIGTERM, for a guest boot test.
 
@@ -258,7 +291,10 @@ def serve(workdir: Path) -> int:
     a generated user key, no PAM and no keyboard-interactive, so a client's
     method order is exactly publickey then password. It prints four lines --
     ``PORT``, ``KEY`` (the private key whose public half is authorized),
-    ``USER`` (the account it authenticates as) and ``READY`` -- and then
+    ``USER`` (the account it authenticates as), ``PTY yes|no`` (whether a
+    session may have a pty: ``no`` where this host cannot give one away, see
+    can_give_pty, and the server then refuses every pty request) and
+    ``READY`` -- and then
     waits. Everything is in ``workdir``; ``sshd.log`` holds the server's log.
     """
     openssh, reason = find_openssh()
@@ -266,7 +302,9 @@ def serve(workdir: Path) -> int:
         print(f"SKIP: {reason}")
         return 77
     workdir.mkdir(parents=True, exist_ok=True)
-    server = Sshd.start(openssh, workdir, keyboard_interactive=False)
+    permit_tty = can_give_pty()
+    server = Sshd.start(openssh, workdir, keyboard_interactive=False,
+                        permit_tty=permit_tty)
     stop = threading.Event()
 
     def _stop(_signum, _frame):
@@ -279,6 +317,7 @@ def serve(workdir: Path) -> int:
         print(f"PORT {server.port}", flush=True)
         print(f"KEY {workdir / 'user_ed25519'}", flush=True)
         print(f"USER {_account_name()}", flush=True)
+        print(f"PTY {'yes' if permit_tty else 'no'}", flush=True)
         print("READY", flush=True)
         while not stop.wait(1.0):
             if server.proc.poll() is not None:

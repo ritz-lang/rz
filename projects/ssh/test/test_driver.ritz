@@ -2,7 +2,8 @@
 #
 # parse_args is the grammar both binaries share; join_path and expand_home
 # build the identity-file path the client opens; auth_options reads the
-# resolved config; run_client is the loop a binary hands its platform to.
+# resolved config; run_client is the loop a binary hands its platform to,
+# and gives the console back on every path.
 
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
@@ -13,6 +14,8 @@ import ritzlib.strview { StrView }
 import cryptosec.crypto_error { CryptoError }
 
 import ssh.agent { NoAgent }
+import ssh.connection.modes { TermSize }
+import ssh.console { Console, Typed }
 import ssh.config { Config, Resolved, UserSource, config_new }
 import ssh.driver {
     DEFAULT_PORT, EXIT_FAIL, Options, auth_options, expand_home, join_path,
@@ -256,17 +259,68 @@ impl SocketStream for ClosedSocket
     fn recv_into(self: @&ClosedSocket, _buf: @&Vec<u8>, _max: i64) -> Result<i64, Errno>
         Ok(0)
 
+    fn recv_within(self: @&ClosedSocket, _buf: @&Vec<u8>, _max: i64,
+                   _wait_ms: i32) -> Result<i64, Errno>
+        Ok(0)
+
     fn send_all(self: @&ClosedSocket, data: Span<u8>) -> Result<i64, Errno>
         Ok(data.len)
 
     fn close(self: @&ClosedSocket)
         pass
 
+# A terminal that counts what the session asks of it.
+struct CountingConsole
+    raw_entries: i64
+    restores: i64
+
+impl Console for CountingConsole
+    fn enter_raw(self: @&CountingConsole) -> bool
+        self.raw_entries += 1
+        true
+
+    fn restore(self: @&CountingConsole)
+        self.restores += 1
+
+    fn read_typed(self: @&CountingConsole, _buf: @&Vec<u8>, _max: i64, _wait_ms: i32) -> Typed
+        Typed.Ended
+
+    fn size(self: @&CountingConsole) -> TermSize
+        TermSize.chars(80, 24)
+
+    fn term(self: @&CountingConsole) -> StrView
+        "vt100"
+
 [[test]]
 fn test_run_client_fails_when_the_stream_ends_before_authentication() -> i32
     var tty: SilentTty = SilentTty {}
+    var console: CountingConsole = CountingConsole { raw_entries: 0, restores: 0 }
     let code: i32 = run_client(
-        ClosedSocket{}, ZeroRng{}, @&tty, "example.test", "root", "id",
+        ClosedSocket{}, ZeroRng{}, @&tty, @&console, "example.test", "root", Some("id"),
         vec_new<AuthIdentity>(), NoAgent{}, AuthOptions.new())
     assert code == EXIT_FAIL, "a stream that ends is a failed connection"
+    0
+
+[[test]]
+fn test_run_client_restores_the_console_when_a_shell_never_starts() -> i32
+    var tty: SilentTty = SilentTty {}
+    var console: CountingConsole = CountingConsole { raw_entries: 0, restores: 0 }
+    let code: i32 = run_client(
+        ClosedSocket{}, ZeroRng{}, @&tty, @&console, "example.test", "root", None,
+        vec_new<AuthIdentity>(), NoAgent{}, AuthOptions.new())
+    assert code == EXIT_FAIL, "a stream that ends is a failed connection"
+    assert console.raw_entries == 0, "no shell ran, so the terminal stays cooked"
+    assert console.restores == 1, "the console is given back on the way out"
+    0
+
+[[test]]
+fn test_term_size_same_as_compares_every_field() -> i32
+    let base: TermSize = TermSize.chars(80, 24)
+    assert base.same_as(@base), "a size is its own"
+    let wider: TermSize = TermSize.chars(132, 24)
+    assert not base.same_as(@wider), "columns"
+    let taller: TermSize = TermSize.chars(80, 50)
+    assert not base.same_as(@taller), "rows"
+    let pixels: TermSize = TermSize { cols: 80, rows: 24, width_px: 640, height_px: 0 }
+    assert not base.same_as(@pixels), "pixels"
     0

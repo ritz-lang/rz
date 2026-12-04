@@ -9,7 +9,9 @@
 #
 # With a command it runs it on a session channel, copies its stdout and
 # stderr out, and exits with its exit code (128 + n for a signal). Standard
-# input is not forwarded: the channel gets EOF at once.
+# input is not forwarded: the channel gets EOF at once. Without one it runs
+# the login shell on a pty: the local terminal raw, what the user types
+# forwarded through the `~` escapes, and window-size changes followed.
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { fd_stderr, fd_stdout }
@@ -27,9 +29,13 @@ import ritzlib.timer { now_nanos }
 import ssh.agent { Agent }
 import ssh.client { Client, ClientError, ClientEvent, client_new }
 import ssh.connection {
-    ChannelEvent, ChannelId, Connection, ConnectionError, sends_env_by_default
+    ChannelEvent, ChannelId, Connection, ConnectionError, RequestKind,
+    sends_env_by_default
 }
 import ssh.config { Resolved }
+import ssh.connection.modes { PtyRequest, TermSize, TerminalModes }
+import ssh.console { Console, Typed }
+import ssh.escape { ESCAPE_CHAR, ESCAPE_HELP, EscapeFilter, EscapeStep }
 import ssh.keyfile { Ed25519Key, KeyFileError, parse_private }
 import ssh.secret { Secret }
 import ssh.socket { SocketStream }
@@ -44,6 +50,9 @@ pub const USAGE: StrView = "usage: ssh [-p PORT] [-i KEY] [-l USER] [-o OPTION] 
 pub const DEFAULT_PORT: i64 = 22
 pub const RECV_BYTES: i64 = 16384
 pub const RECV_TIMEOUT_MS: i32 = 15000
+# How long one wait on the socket or the keyboard lasts while a shell runs:
+# short enough that a key and the echo it brings back are not felt.
+const TYPING_WAIT_MS: i32 = 10
 const MAX_ROUNDS: i64 = 500
 
 # The command line, parsed from argv.
@@ -183,17 +192,26 @@ enum Session
     InfoNeeded(InfoRequest)      # ask the user each keyboard-interactive prompt
     Finished(i32)                # the process exit code
 
-# One remote command on a session channel, and what it has reported.
-struct ExecSession
-    command: StrView             # views argv
+# The session channel: a remote command, or the login shell on a pty, and
+# what it has reported.
+struct RemoteSession
+    command: Option<StrView>     # views argv; None runs the login shell
+    pty: Option<PtyRequest>      # asked for before the shell
+    channel: Option<ChannelId>   # once the server opened it
     exit_code: i32               # EXIT_FAIL until exit-status arrives
     methods: String              # what the server offered after a refusal
+    typing: bool                 # the shell runs: forward what the user types
+    took_terminal: bool          # enter_raw has been tried
+    escapes: bool                # the terminal is raw, so `~` escapes apply
+    escape: EscapeFilter
+    stdin_open: bool
+    size: TermSize               # the size the server was last told
 
-impl ExecSession
+impl RemoteSession
     # Act on one client event: report it, hand a question for the user back
     # to the loop, and open the session channel once authenticated. Finished
     # once the channel has closed.
-    fn on_event(self: @&ExecSession, channels: @&Connection, event: ClientEvent) -> Session
+    fn on_event(self: @&RemoteSession, channels: @&Connection, event: ClientEvent) -> Session
         match event
             ClientEvent.Banner(text) =>
                 eprint("{text.as_view()}\n")
@@ -219,10 +237,11 @@ impl ExecSession
             ClientEvent.Channel(channel_event) => self.on_channel(channels, channel_event)
 
     # Act on one channel event; Finished once the channel has closed.
-    fn on_channel(self: @&ExecSession, channels: @&Connection,
+    fn on_channel(self: @&RemoteSession, channels: @&Connection,
                   event: ChannelEvent) -> Session
         match event
             Opened(channel) =>
+                self.channel = Some(channel)
                 match self.start(channels, channel)
                     Ok(_) => Session.Waiting
                     Err(error) =>
@@ -236,28 +255,100 @@ impl ExecSession
             Stderr(_, data) =>
                 copy_out(fd_stderr().write_all(span_from_vec<u8>(@data)))
             RequestDone(channel, request, accepted) =>
-                if accepted
-                    return Session.Waiting
-                eprint("ssh: the server refused {request.name()}\n")
-                match channels.close(channel)
-                    Ok(_) => Session.Waiting
-                    Err(error) =>
-                        eprint("ssh: {error.describe()}\n")
-                        Session.Finished(EXIT_FAIL)
+                self.on_request_done(channels, channel, request, accepted)
             Exited(_, status) =>
                 self.exit_code = status.exit_code()
                 Session.Waiting
             Eof(_) => Session.Waiting
             Closed(_) => Session.Finished(self.exit_code)
 
-    # Pass LANG if it is set, run the command and end its stdin.
-    fn start(self: @&ExecSession, channels: @&Connection,
+    # A refused pty is reported and the shell runs without one, as OpenSSH;
+    # a refused shell or command closes the channel. An accepted shell starts
+    # forwarding what the user types.
+    fn on_request_done(self: @&RemoteSession, channels: @&Connection, channel: ChannelId,
+                       request: RequestKind, accepted: bool) -> Session
+        if accepted
+            match request
+                Shell => self.typing = true
+                Pty | Exec => pass
+            return Session.Waiting
+        match request
+            Pty =>
+                eprint("PTY allocation request failed on channel {channel.number()}\n")
+                return Session.Waiting
+            Shell | Exec => pass
+        eprint("ssh: the server refused {request.name()}\n")
+        match channels.close(channel)
+            Ok(_) => Session.Waiting
+            Err(error) =>
+                eprint("ssh: {error.describe()}\n")
+                Session.Finished(EXIT_FAIL)
+
+    # Pass LANG if it is set, then run the command with its stdin ended, or
+    # ask for the pty and the login shell.
+    fn start(self: @&RemoteSession, channels: @&Connection,
              channel: ChannelId) -> Result<(), ConnectionError>
         let lang: StrView = env_get_or("LANG", "")
-        if lang.len > 0 and sends_env_by_default("LANG")
-            channels.set_env(channel, "LANG", lang)?
-        channels.request_exec(channel, self.command)?
-        channels.send_eof(channel)
+        match self.command
+            Some(command) =>
+                if lang.len > 0 and sends_env_by_default("LANG")
+                    channels.set_env(channel, "LANG", lang)?
+                channels.request_exec(channel, command)?
+                channels.send_eof(channel)
+            None =>
+                match self.pty
+                    Some(pty) => channels.request_pty(channel, @pty)?
+                    None => pass
+                if lang.len > 0 and sends_env_by_default("LANG")
+                    channels.set_env(channel, "LANG", lang)?
+                channels.request_shell(channel)
+
+    # Send what the user typed, through the `~` escapes when they apply.
+    # False when `~.` asked to disconnect.
+    fn forward(self: @&RemoteSession, channels: @&Connection, typed: [u8]) -> bool
+        let channel: ChannelId = match self.channel
+            Some(value) => value
+            None => return true
+        var out: Vec<u8> = vec_new<u8>()
+        for b in typed
+            if not self.escapes
+                out.push(b)
+                continue
+            match self.escape.step(b)
+                Pass => out.push(b)
+                PassWithEscape =>
+                    out.push(ESCAPE_CHAR)
+                    out.push(b)
+                Hold => pass
+                Help => copy_out(fd_stderr().write_all(ESCAPE_HELP.as_bytes()))
+                Disconnect => return false
+        if out.len() > 0
+            # A channel the server already closed takes nothing; its Closed
+            # event ends the session.
+            ignore_channel(channels.write(channel, span_from_vec<u8>(@out)))
+        true
+
+    # The input ended: EOF on the channel, and no more reads.
+    fn end_input(self: @&RemoteSession, channels: @&Connection)
+        self.stdin_open = false
+        match self.channel
+            Some(channel) => ignore_channel(channels.send_eof(channel))
+            None => pass
+
+    # Tell the server the terminal's new size, once per change.
+    fn follow_size(self: @&RemoteSession, channels: @&Connection, now: TermSize)
+        if now.same_as(@self.size)
+            return
+        self.size = now
+        match self.channel
+            Some(channel) => ignore_channel(channels.window_change(channel, @now))
+            None => pass
+
+# A channel request the server's Closed event will explain if it fails.
+fn ignore_channel(sent: Result<(), ConnectionError>)
+    match sent
+        Ok(_) => pass
+        Err(_) => pass
 
 # A local stdout or stderr that stopped taking bytes (`| head`) ends nothing:
 # the remote command still decides the exit code, as with OpenSSH.
@@ -306,12 +397,13 @@ fn answer_info<R: Rng, A: Agent, T: Tty>(
 enum Receive
     Data                          # bytes were appended to the buffer
     End                           # the peer closed the stream
-    Quiet                         # nothing arrived yet
+    Quiet                         # nothing arrived within the wait
     Lost                          # the stream failed
 
-# Receive once; a quiet stream is a reason for the loop to try again.
-fn receive<S: SocketStream>(socket: @&S, buf: @&Vec<u8>) -> Receive
-    match socket.recv_into(buf, RECV_BYTES)
+# Receive once, waiting at most `wait_ms`; a quiet stream is a reason for
+# the loop to try again.
+fn receive<S: SocketStream>(socket: @&S, buf: @&Vec<u8>, wait_ms: i32) -> Receive
+    match socket.recv_within(buf, RECV_BYTES, wait_ms)
         Ok(read) =>
             if read == 0
                 Receive.End
@@ -340,9 +432,9 @@ fn send_pending<S: SocketStream, R: Rng, A: Agent>(
             false
 
 # Hand every event the client has produced to the session, asking the user
-# when the server wants an answer. Some(code) once the command has finished.
+# when the server wants an answer. Some(code) once the session has finished.
 fn drain_events<R: Rng, A: Agent, T: Tty>(
-        client: @&Client<R, A>, session: @&ExecSession, tty: @&T,
+        client: @&Client<R, A>, session: @&RemoteSession, tty: @&T,
         user: StrView, host: StrView) -> Option<i32>
     loop
         match client.next_event()
@@ -366,10 +458,63 @@ fn drain_events<R: Rng, A: Agent, T: Tty>(
                     Finished(code) => return Some(code)
             None => return None
 
-# Run one connection to completion. Returns the process exit code.
-pub fn run_client<S: SocketStream, R: Rng, A: Agent, T: Tty>(
-    socket: S, rng: R, tty: @&T, host: StrView, user: StrView,
-    command: StrView, identities: Vec<AuthIdentity>,
+# Feed what the socket brought to the client and act on its events.
+# Some(code) once the session has finished or the connection failed.
+fn take_in<R: Rng, A: Agent, T: Tty>(
+        client: @&Client<R, A>, session: @&RemoteSession, tty: @&T, bytes: [u8],
+        user: StrView, host: StrView) -> Option<i32>
+    client.feed(bytes)
+    match client.advance(now_nanos() / 1_000_000)
+        Ok(_) => drain_events(client, session, tty, user, host)
+        Err(error) =>
+            let text: String = error.describe()
+            eprints("ssh: {text.as_view()}\n")
+            Some(EXIT_FAIL)
+
+# Serve the local terminal once the shell runs: take it raw the first time,
+# follow its size, and forward what the user typed. Some(code) when `~.`
+# ended the session.
+fn serve_console<R: Rng, A: Agent, C: Console>(
+        client: @&Client<R, A>, session: @&RemoteSession, console: @&C,
+        host: StrView) -> Option<i32>
+    if not session.took_terminal
+        session.took_terminal = true
+        session.escapes = console.enter_raw()
+    session.follow_size(client.channels(), console.size())
+    if not session.stdin_open
+        return None
+    var typed: Vec<u8> = vec_new<u8>()
+    match console.read_typed(@&typed, RECV_BYTES, TYPING_WAIT_MS)
+        Typed.Quiet => pass
+        Typed.Ended => session.end_input(client.channels())
+        Typed.Bytes(_) =>
+            if not session.forward(client.channels(), span_from_vec<u8>(@typed))
+                # Raw mode is still on, so the line ends in CRLF.
+                eprint("\r\nConnection to {host} closed.\r\n")
+                return Some(EXIT_FAIL)
+    None
+
+# The pty a login shell is given: the console's TERM and size.
+fn pty_request<C: Console>(console: @&C) -> PtyRequest
+    PtyRequest { term: console.term(), size: console.size(), modes: TerminalModes.new() }
+
+# Run one connection to completion: `command` on a session channel, or the
+# login shell on a pty when it is None, with `console` raw for the length of
+# the shell. Returns the process exit code: the remote command's or shell's,
+# EXIT_FAIL when the connection ends without one. The console is restored on
+# every path.
+pub fn run_client<S: SocketStream, R: Rng, A: Agent, T: Tty, C: Console>(
+    socket: S, rng: R, tty: @&T, console: @&C, host: StrView, user: StrView,
+    command: Option<StrView>, identities: Vec<AuthIdentity>,
+    agent: A, options: AuthOptions) -> i32
+    let code: i32 = run_connection(socket, rng, tty, console, host, user, command,
+                                   identities, agent, options)
+    console.restore()
+    code
+
+fn run_connection<S: SocketStream, R: Rng, A: Agent, T: Tty, C: Console>(
+    socket: S, rng: R, tty: @&T, console: @&C, host: StrView, user: StrView,
+    command: Option<StrView>, identities: Vec<AuthIdentity>,
     agent: A, options: AuthOptions) -> i32
     defer socket.close()
     var client: Client<R, A> = match client_new(
@@ -380,34 +525,47 @@ pub fn run_client<S: SocketStream, R: Rng, A: Agent, T: Tty>(
             let text: String = error.describe()
             eprints("ssh: {text.as_view()}\n")
             return EXIT_FAIL
-    var session: ExecSession = ExecSession {
-        command: command, exit_code: EXIT_FAIL, methods: string_new()
+    let pty: Option<PtyRequest> = match command
+        Some(_) => None
+        None => Some(pty_request(console))
+    var session: RemoteSession = RemoteSession {
+        command: command,
+        pty: pty,
+        channel: None,
+        exit_code: EXIT_FAIL,
+        methods: string_new(),
+        typing: false,
+        took_terminal: false,
+        escapes: false,
+        escape: EscapeFilter.new(),
+        stdin_open: true,
+        size: console.size()
     }
     var rounds: i64 = 0
     while not client.is_done() and (client.in_session() or rounds < MAX_ROUNDS)
         rounds += 1
         if not send_pending(@&socket, @&client)
             return EXIT_FAIL
+        # While the shell runs, the socket and the keyboard take turns, each
+        # waited on briefly.
+        let wait_ms: i32 = if session.typing then TYPING_WAIT_MS else RECV_TIMEOUT_MS
         var buf: Vec<u8> = vec_new<u8>()
-        match receive(@&socket, @&buf)
+        match receive(@&socket, @&buf, wait_ms)
             Receive.End => break
-            Receive.Quiet => continue
+            Receive.Quiet => pass
             Receive.Lost =>
                 eprints("ssh: the connection was lost\n")
                 return EXIT_FAIL
-            Receive.Data => pass
-        client.feed(span_from_vec<u8>(@buf))
-        match client.advance(now_nanos() / 1_000_000)
-            Ok(_) => pass
-            Err(error) =>
-                let text: String = error.describe()
-                eprints("ssh: {text.as_view()}\n")
-                return EXIT_FAIL
-        match drain_events(@&client, @&session, tty, user, host)
-            Some(code) => return code
-            None => pass
+            Receive.Data =>
+                match take_in(@&client, @&session, tty, span_from_vec<u8>(@buf), user, host)
+                    Some(code) => return code
+                    None => pass
+        if session.typing
+            match serve_console(@&client, @&session, console, host)
+                Some(code) => return code
+                None => pass
     if client.authenticated()
-        eprints("ssh: the connection closed before the command finished\n")
+        eprints("ssh: the connection closed before the session finished\n")
         return EXIT_FAIL
     if session.methods.len() > 0
         eprint("Permission denied ({session.methods.as_view()}).\n")

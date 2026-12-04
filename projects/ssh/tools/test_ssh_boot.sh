@@ -23,9 +23,14 @@
 #
 #   prism  `-- mode=prism`, driven by indium's tools/prism_session.py --ssh:
 #          the login, then a prismterm runs the same /bin/ssh command and the
-#          screen must show the remote `uid=` line and `SSHOK=0`; a second
-#          login with no key reaches the password prompt, two wrong
-#          passwords are refused and Ctrl-C cancels the third, ending
+#          screen must show the remote `uid=` line and `SSHOK=0`; the same
+#          login with no command is an interactive shell on a pty: a typed
+#          `echo SHELL$((6*7)) $(tty)` must show `SHELL42 /dev/pts/N`
+#          (`SHELL42 not a tty` where the harness reports `PTY no`: a
+#          non-root sshd that cannot give a pty away refuses pty-req), and
+#          `exit` must return to rzsh with `SSHSHELL=0`; a login with no key reaches the
+#          password prompt, two wrong passwords are refused and Ctrl-C
+#          cancels the third, ending
 #          `Permission denied (...)` and `SSHFAIL=255`. The Ctrl-C is a byte
 #          to the client's raw-mode prompt, as a prismterm delivers it.
 #
@@ -121,6 +126,9 @@ fi
 SSH_PORT="$(awk '/^PORT /{print $2; exit}' "$WORK/sshd.out")"
 SSH_KEY="$(awk '/^KEY /{print $2; exit}' "$WORK/sshd.out")"
 SSH_USER="$(awk '/^USER /{print $2; exit}' "$WORK/sshd.out")"
+# Whether this host lets the non-root sshd give a session a pty; where it
+# cannot, the server refuses pty-req and the shell runs on a pipe.
+SSH_PTY="$(awk '/^PTY /{print $2; exit}' "$WORK/sshd.out")"
 [ -f "$SSH_KEY" ] || { echo "FAIL: sshd named no key file: '$SSH_KEY'"; exit 1; }
 
 # The OS image in out/<compiler>/<profile>/, built once per compiler per
@@ -189,7 +197,7 @@ if [ "$rc" -eq 0 ]; then
     echo "--- boot: prism session, /bin/ssh in the terminal"
     python3 "$PROJECTS_DIR/indium/tools/prism_session.py" watch \
         --qmp "$WORK/prism/qmp.sock" --shots "$WORK/prism" \
-        --timeout "$TIMEOUT" --ssh "$SSH_PORT" "$SSH_USER" -- \
+        --timeout "$TIMEOUT" --ssh "$SSH_PORT" "$SSH_USER" --ssh-pty "$SSH_PTY" -- \
         qemu-system-x86_64 -cpu Haswell-v1 -smp 4 -m 2G \
         -machine q35,kernel-irqchip=split -accel "$ACCEL" \
         -device intel-iommu,intremap=on,eim=on \
@@ -203,7 +211,7 @@ if [ "$rc" -eq 0 ]; then
     brc=$?
     cat "$WORK/prism.out"
     [ -s "$WORK/prism.err" ] && cat "$WORK/prism.err" >&2
-    for marker in "SSH TERMINAL" "SSH ROUNDTRIP" "SSH DENIED"; do
+    for marker in "SSH TERMINAL" "SSH ROUNDTRIP" "SSH SHELL typed" "SSH SHELL exit" "SSH DENIED"; do
         grep -qF "$marker" "$WORK/prism.out" \
             || { echo "FAIL (prism): the session did not report '$marker'" >&2; rc=1; }
     done
@@ -212,7 +220,7 @@ if [ "$rc" -eq 0 ]; then
         rc=1
     fi
     if [ "$rc" -eq 0 ]; then
-        echo "PASS (prism): a prismterm ran /bin/ssh, the command round-tripped, and Ctrl-C cancelled a refused login"
+        echo "PASS (prism): a prismterm ran /bin/ssh, the command round-tripped, an interactive shell (remote pty: $SSH_PTY) ran a typed line and exited, and Ctrl-C cancelled a refused login"
     fi
 fi
 
