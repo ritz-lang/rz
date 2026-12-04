@@ -36,6 +36,10 @@
 # client disconnects, and init's exit powers the machine off. Its transcript
 # is the prismd serial log.
 #
+# A PS/2 boot repeats the first one's session on a machine with no virtio
+# keyboard, so the login, the shell and the chords are typed on the i8042
+# keyboard alone.
+#
 # A fifth boot is the one a user gets: plain `-- mode=prism`, with COM1 in
 # a file. Until prismterm speaks prismd's protocol (AGAST #5652) the split
 # session's terminal fails, and init must say so on COM1 and run the v1
@@ -124,7 +128,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial serial vkcube fallback m1; do
+        for b in no-serial ps2 serial vkcube fallback m1; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -183,6 +187,20 @@ qemu_machine=(
 )
 if [ ${#vars[@]} -gt 0 ]; then qemu_machine+=("${vars[@]}"); fi
 
+# The same machine with no virtio keyboard: QEMU's PS/2 keyboard on the
+# i8042 is the only one, as on a bare PC or a QEMU window started without
+# one. The kernel posts each PS/2 key to the session in the order it was
+# struck, so the chords (Super+Space, Alt+Tab) must work here too.
+qemu_ps2=()
+for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
+    if [ "${qemu_machine[$i]}" = "-device" ] \
+            && [ "${qemu_machine[$((i + 1))]:-}" = "virtio-keyboard-pci,romfile=" ]; then
+        i=$((i + 1))
+        continue
+    fi
+    qemu_ps2+=("${qemu_machine[$i]}")
+done
+
 # One boot: name, then the -serial argument. Prints prism_session.py's
 # `FRAME <seconds>` when the splash is up, `LOGIN compositor surface,
 # Indium wordmark` when the login is up, and PASS when the shell has echoed
@@ -194,9 +212,11 @@ boot() {
     mkdir -p "$dir"
     local vk=()
     [ "$scenario" = "vkcube" ] && vk=(--vkcube)
+    local machine=("${qemu_machine[@]}")
+    [ "$scenario" = "ps2" ] && machine=("${qemu_ps2[@]}")
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
         --shots "$dir" --timeout "$TIMEOUT" ${vk[@]+"${vk[@]}"} -- \
-        qemu-system-x86_64 "${qemu_machine[@]}" -serial "$serial" -display none
+        qemu-system-x86_64 "${machine[@]}" -serial "$serial" -display none
 }
 
 # M1.5: the split session (prismd + one fullscreen prismterm). prism_m1.py
@@ -259,6 +279,19 @@ if [ "$rc" -eq 0 ]; then
     for marker in "ECHO before Enter" "MIDLINE insert at the caret" "CLEAR" "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen"; do
         if ! printf '%s\n' "$out_none" | grep -qF "$marker"; then
             echo "FAIL: the Prism terminal did not report '$marker' (AGAST #5474)" >&2
+            rc=1
+        fi
+    done
+fi
+
+# The PS/2 boot: the same session with no virtio keyboard. The login, the
+# shell and both chords are typed on the i8042 keyboard alone (AGAST #5653).
+out_ps2="$(boot ps2 none ps2)" || rc=1
+printf '%s\n' "$out_ps2"
+if [ "$rc" -eq 0 ]; then
+    for marker in "ECHO before Enter" "CLEAR" "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen"; do
+        if ! printf '%s\n' "$out_ps2" | grep -qF "$marker"; then
+            echo "FAIL: the PS/2-only boot did not report '$marker' (AGAST #5653)" >&2
             rc=1
         fi
     done
@@ -397,6 +430,7 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS: the login is compositor-drawn under the Indium wordmark, not a terminal tile"
     echo "PASS: the shell echoed keys before Enter, the editor inserted at the caret, and clear left only a prompt"
     echo "PASS: one Ctrl-C stopped a running ping and returned the prompt"
+    echo "PASS: over PS/2 alone, with no virtio keyboard, the login, the shell and Super+Space / Alt+Tab work"
     echo "PASS: vkcube splits the screen, resizes with the layout, and spins"
     echo "PASS: /bin/rz --version ran in the Indium image (serial log)"
     echo "PASS: prismd took a client, composited its surface, logged a frame time, and stopped"
