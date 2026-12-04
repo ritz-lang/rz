@@ -1,0 +1,184 @@
+# tree_body: the items in a Goliath 2 tree node's body (docs/GOLIATH2_FORMAT.md 5)
+#
+# The node envelope (node.ritz) leaves the item encoding to the tree. This
+# engine's items, integers little-endian:
+#
+#   leaf item      key_len u16 | value_len u16 | key | value
+#   branch item    key_len u16 | key | Ref (56 bytes)
+#
+# Items are sorted by key, compared byte by byte, so a big-endian key sorts
+# in numeric order. The envelope carries one Place per item. A branch item's
+# Place is where its child is; a leaf value holds no Ref yet, so a leaf's
+# Places are zero and a non-zero one is refused as an unknown feature.
+#
+# The decoders check every item against the body and the item limit before
+# they hand out a view, and refuse keys that do not strictly increase.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.gvec { Vec, vec_with_cap }
+import ritzlib.result { Result }
+import ritzlib.endian { endian_read_u16_le, endian_write_u16_le }
+import goliath.format { FormatError, NODE_SIZE, format_fits }
+import goliath.ref { Ref, Place, REF_SIZE, PLACE_SIZE, ref_decode, ref_encode, place_decode }
+
+# The longest key a tree item may have.
+pub const TREE_KEY_MAX: i64 = 255
+
+# The most bytes one item, with its Place, may take: a quarter of a node, so
+# that a split always leaves both halves inside a node.
+pub const TREE_ITEM_MAX: i64 = NODE_SIZE / 4
+
+pub const LEAF_ITEM_HEAD: i64 = 4
+pub const BRANCH_ITEM_HEAD: i64 = 2
+
+# Why a node body is not a sorted run of this engine's items. Each variant
+# carries the index of the item at fault.
+pub enum BodyError
+    Format(FormatError)     # a Ref or Place inside the item did not decode
+    PastBody(i64)           # the item runs past the end of the body
+    KeyTooLong(i64)
+    TooBig(i64)             # the item and its Place exceed TREE_ITEM_MAX
+    KeyOrder(i64)           # the key is not greater than the one before it
+    PlaceNotZero(i64)       # a leaf item has a Place, which needs a Ref
+    Trailing                # bytes follow the last item
+
+# One leaf item, as views into the node buffer it was decoded from.
+pub struct LeafEntry
+    key: [u8]
+    value: [u8]
+
+# One branch item: the lowest key of the child's subtree, and where the
+# child is. The key is a view into the node buffer.
+pub struct BranchEntry
+    key: [u8]
+    want: Ref
+    hint: Place
+
+# How `a` sorts against `b`: byte by byte, and a key before every longer
+# key it is a prefix of.
+pub fn key_order(a: [u8], b: [u8]) -> Ordering
+    let n: i64 = if a.len < b.len then a.len else b.len
+    for i in 0..n
+        if a[i] < b[i]
+            return Ordering.Less
+        if a[i] > b[i]
+            return Ordering.Greater
+    if a.len < b.len
+        return Ordering.Less
+    if a.len > b.len
+        return Ordering.Greater
+    Ordering.Equal
+
+# The bytes a leaf item takes in the body.
+pub fn leaf_item_len(key_len: i64, value_len: i64) -> i64
+    LEAF_ITEM_HEAD + key_len + value_len
+
+# The bytes a branch item takes in the body.
+pub fn branch_item_len(key_len: i64) -> i64
+    BRANCH_ITEM_HEAD + key_len + REF_SIZE
+
+# The longest value a leaf item with a `key_len`-byte key may hold.
+pub fn leaf_value_max(key_len: i64) -> i64
+    TREE_ITEM_MAX - PLACE_SIZE - LEAF_ITEM_HEAD - key_len
+
+# Append a leaf item to `body`. The caller has checked both lengths against
+# TREE_KEY_MAX and leaf_value_max.
+pub fn encode_leaf_item(body: @&Vec<u8>, key: [u8], value: [u8])
+    var head: [4]u8 = [0; 4]
+    endian_write_u16_le(@head, 0, key.len as u16)
+    endian_write_u16_le(@head, 2, value.len as u16)
+    body.push_span(@head)
+    body.push_span(key)
+    body.push_span(value)
+
+# Append a branch item to `body`.
+pub fn encode_branch_item(body: @&Vec<u8>, key: [u8], want: @Ref) -> Result<(), FormatError>
+    var head: [2]u8 = [0; 2]
+    endian_write_u16_le(@head, 0, key.len as u16)
+    var r: [56]u8 = [0; 56]
+    ref_encode(want, @r)?
+    body.push_span(@head)
+    body.push_span(key)
+    body.push_span(@r)
+    Ok(())
+
+# The `count` leaf items of `body`, whose Places are `places`.
+pub fn decode_leaf_body(body: [u8], places: [u8], count: i64) -> Result<Vec<LeafEntry>, BodyError>
+    var out: Vec<LeafEntry> = vec_with_cap<LeafEntry>(count)
+    var off: i64 = 0
+    for i in 0..count
+        if not format_fits(body, off, LEAF_ITEM_HEAD)
+            return Err(BodyError.PastBody(i))
+        let key_len: i64 = endian_read_u16_le(body, off) as i64
+        let value_len: i64 = endian_read_u16_le(body, off + 2) as i64
+        if key_len > TREE_KEY_MAX
+            return Err(BodyError.KeyTooLong(i))
+        if value_len > leaf_value_max(key_len)
+            return Err(BodyError.TooBig(i))
+        let len: i64 = leaf_item_len(key_len, value_len)
+        if not format_fits(body, off, len)
+            return Err(BodyError.PastBody(i))
+        let key_at: i64 = off + LEAF_ITEM_HEAD
+        let value_at: i64 = key_at + key_len
+        let entry: LeafEntry = LeafEntry {
+            key: body[key_at..value_at],
+            value: body[value_at..value_at + value_len],
+        }
+        if i > 0 and key_order(out[i - 1].key, entry.key) != Ordering.Less
+            return Err(BodyError.KeyOrder(i))
+        if not place_is_zero(places, i)?
+            return Err(BodyError.PlaceNotZero(i))
+        out.push(entry)
+        off += len
+    if off != body.len
+        return Err(BodyError.Trailing)
+    Ok(out)
+
+# The `count` branch items of `body`, each with its Place from `places`.
+pub fn decode_branch_body(
+    body: [u8],
+    places: [u8],
+    count: i64,
+) -> Result<Vec<BranchEntry>, BodyError>
+    var out: Vec<BranchEntry> = vec_with_cap<BranchEntry>(count)
+    var off: i64 = 0
+    for i in 0..count
+        if not format_fits(body, off, BRANCH_ITEM_HEAD)
+            return Err(BodyError.PastBody(i))
+        let key_len: i64 = endian_read_u16_le(body, off) as i64
+        if key_len > TREE_KEY_MAX
+            return Err(BodyError.KeyTooLong(i))
+        let len: i64 = branch_item_len(key_len)
+        if not format_fits(body, off, len)
+            return Err(BodyError.PastBody(i))
+        let key_at: i64 = off + BRANCH_ITEM_HEAD
+        let ref_at: i64 = key_at + key_len
+        let want: Ref = match ref_decode(body[ref_at..ref_at + REF_SIZE])
+            Ok(r) => r
+            Err(e) => return Err(BodyError.Format(e))
+        let hint: Place = match place_at(places, i)
+            Ok(p) => p
+            Err(e) => return Err(BodyError.Format(e))
+        let entry: BranchEntry = BranchEntry { key: body[key_at..ref_at], want: want, hint: hint }
+        if i > 0 and key_order(out[i - 1].key, entry.key) != Ordering.Less
+            return Err(BodyError.KeyOrder(i))
+        out.push(entry)
+        off += len
+    if off != body.len
+        return Err(BodyError.Trailing)
+    Ok(out)
+
+fn place_at(places: [u8], i: i64) -> Result<Place, FormatError>
+    let at: i64 = i * PLACE_SIZE
+    if not format_fits(places, at, PLACE_SIZE)
+        return Err(FormatError.Short)
+    place_decode(places[at..at + PLACE_SIZE])
+
+fn place_is_zero(places: [u8], i: i64) -> Result<bool, BodyError>
+    let at: i64 = i * PLACE_SIZE
+    if not format_fits(places, at, PLACE_SIZE)
+        return Err(BodyError.Format(FormatError.Short))
+    for j in 0..PLACE_SIZE
+        if places[at + j] != 0
+            return Ok(false)
+    Ok(true)

@@ -1,0 +1,436 @@
+# The copy-on-write tree: lookup, insert, remove and seek, splits and
+# merges, and the limits on an item (docs/GOLIATH2_FORMAT.md sections 5, 6).
+#
+# The oracle is arithmetic: key i holds value_of(i), so every lookup and
+# every step of a scan states what it must return.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import cryptosec.hash { HashId }
+import goliath.node { TreeKind }
+import goliath.tree_body { TREE_KEY_MAX, leaf_value_max, encode_leaf_item }
+import ritzlib.result { Result }
+import goliath.format { NODE_SIZE }
+import goliath.ref { Ref, Place, Edge, Laddr, Txg, Codec, PLACE_SIZE }
+import goliath.node { NodeHeader }
+import goliath.tree_block { node_seal }
+import goliath.tree {
+    Tree, Item, NodeId, TreeError, NodeStore, NODE_BLOCKS, tree_new, tree_get, tree_insert,
+    tree_remove, tree_seek, tree_write_node, tree_open
+}
+import test.support.tree_disk { TreeDisk, NODE_AREA, tree_disk_new, disk_end }
+
+const SCRAMBLE: u64 = 7919
+
+# Key i, eight bytes big-endian, so byte order is numeric order.
+fn key_of(i: u64) -> Vec<u8>
+    var k: Vec<u8> = vec_zeroed<u8>(8)
+    for b in 0..8
+        k.set(b, ((i >> ((7 - b) * 8) as u64) & 255) as u8)
+    k
+
+fn value_of(i: u64, len: i64) -> Vec<u8>
+    var v: Vec<u8> = vec_zeroed<u8>(len)
+    for j in 0..len
+        v.set(j, ((i *% 31 +% j as u64) & 255) as u8)
+    v
+
+# The n keys 0..n in an order that is not sorted: i * SCRAMBLE mod n.
+fn scrambled(i: u64, n: u64) -> u64
+    (i * SCRAMBLE) % n
+
+fn same_bytes(a: @Vec<u8>, b: @Vec<u8>) -> bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if a.get(i) != b.get(i)
+            return false
+    true
+
+# All of `v`, as the byte view the tree's functions take.
+fn view(v: @Vec<u8>) -> [u8]
+    v[0..v.len()]
+
+fn fresh() -> Tree
+    tree_new(TreeKind.Dataset, HashId.Blake3, 1)
+
+[[test_helper]]
+fn put(t: @&Tree, disk: @&TreeDisk, i: u64, len: i64)
+    let k: Vec<u8> = key_of(i)
+    let v: Vec<u8> = value_of(i, len)
+    match tree_insert(t, disk, view(@k), view(@v))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "insert"
+
+[[test_helper]]
+fn holds(t: @&Tree, disk: @&TreeDisk, i: u64, len: i64) -> bool
+    let k: Vec<u8> = key_of(i)
+    match tree_get(t, disk, view(@k))
+        Ok(found) =>
+            match found
+                Some(v) =>
+                    let want: Vec<u8> = value_of(i, len)
+                    return same_bytes(@v, @want)
+                None =>
+                    return false
+        Err(_) =>
+            assert false, "get"
+            false
+
+[[test_helper]]
+fn removed(t: @&Tree, disk: @&TreeDisk, i: u64) -> bool
+    let k: Vec<u8> = key_of(i)
+    match tree_remove(t, disk, view(@k))
+        Ok(found) => found
+        Err(_) =>
+            assert false, "remove"
+            false
+
+# Every key from a full scan, in the order the scan gave them.
+[[test_helper]]
+fn scan_keys(t: @&Tree, disk: @&TreeDisk) -> Vec<u64>
+    var out: Vec<u64> = vec_new<u64>()
+    var from: Vec<u8> = vec_new<u8>()
+    while true
+        match tree_seek(t, disk, view(@from))
+            Ok(next) =>
+                match next
+                    Some(item) =>
+                        var n: u64 = 0
+                        for b in 0..item.key.len()
+                            n = (n << 8) | item.key.get(b) as u64
+                        out.push(n)
+                        from = item.key.clone()
+                        from.push(0)
+                    None =>
+                        return out
+            Err(_) =>
+                assert false, "seek"
+                return out
+
+[[test]]
+fn test_tree_new_is_an_empty_leaf() -> i32
+    var t: Tree = fresh()
+    var disk: TreeDisk = tree_disk_new()
+    assert t.height() == 0, "a leaf root"
+    assert not holds(@&t, @&disk, 1, 10), "nothing stored"
+    let keys: Vec<u64> = scan_keys(@&t, @&disk)
+    assert keys.len() == 0, "a scan finds nothing"
+    assert not removed(@&t, @&disk, 1), "removing a missing key"
+    0
+
+[[test]]
+fn test_tree_insert_then_get_and_replace() -> i32
+    var t: Tree = fresh()
+    var disk: TreeDisk = tree_disk_new()
+    put(@&t, @&disk, 5, 10)
+    put(@&t, @&disk, 3, 20)
+    assert holds(@&t, @&disk, 5, 10), "key 5"
+    assert holds(@&t, @&disk, 3, 20), "key 3"
+    assert not holds(@&t, @&disk, 4, 10), "key 4 was never stored"
+    put(@&t, @&disk, 5, 99)
+    assert holds(@&t, @&disk, 5, 99), "the new value replaces the old"
+    let keys: Vec<u64> = scan_keys(@&t, @&disk)
+    assert keys.len() == 2, "a replace adds no item"
+    0
+
+[[test]]
+fn test_tree_splits_and_reads_back_every_key() -> i32
+    var t: Tree = fresh()
+    var disk: TreeDisk = tree_disk_new()
+    let n: u64 = 6000
+    for i in 0..n
+        put(@&t, @&disk, scrambled(i, n), 600)
+    assert t.height() >= 2, "6000 items of 600 bytes need two levels of branches"
+    for i in 0..n
+        assert holds(@&t, @&disk, i, 600), "every key reads back"
+    let keys: Vec<u64> = scan_keys(@&t, @&disk)
+    assert keys.len() == n as i64, "a scan visits every key once"
+    for i in 0..keys.len()
+        assert keys.get(i) == i as u64, "in key order"
+    0
+
+[[test]]
+fn test_tree_seek_lands_on_the_next_key() -> i32
+    var t: Tree = fresh()
+    var disk: TreeDisk = tree_disk_new()
+    for i in 0..400
+        put(@&t, @&disk, i * 10, 300)
+    let probe: Vec<u8> = key_of(1235)
+    match tree_seek(@&t, @&disk, view(@probe))
+        Ok(next) =>
+            match next
+                Some(item) =>
+                    let want: Vec<u8> = key_of(1240)
+                    assert same_bytes(@item.key, @want), "the first key not below the probe"
+                None =>
+                    assert false, "1240 is stored"
+        Err(_) =>
+            assert false, "seek"
+    let past: Vec<u8> = key_of(3991)
+    match tree_seek(@&t, @&disk, view(@past))
+        Ok(next) =>
+            assert next.is_none(), "nothing past the last key"
+        Err(_) =>
+            assert false, "seek"
+    0
+
+[[test]]
+fn test_tree_remove_merges_back_to_one_leaf() -> i32
+    var t: Tree = fresh()
+    var disk: TreeDisk = tree_disk_new()
+    let n: u64 = 2000
+    for i in 0..n
+        put(@&t, @&disk, i, 400)
+    assert t.height() >= 1, "the tree split"
+    for i in 0..n
+        let k: u64 = scrambled(i, n)
+        if k % 2 == 0
+            assert removed(@&t, @&disk, k), "an even key is removed"
+    for i in 0..n
+        assert holds(@&t, @&disk, i, 400) == (i % 2 == 1), "only the odd keys remain"
+    assert not removed(@&t, @&disk, 0), "a key already removed"
+    for i in 0..n
+        let k: u64 = scrambled(i, n)
+        if k % 2 == 1
+            assert removed(@&t, @&disk, k), "an odd key is removed"
+    assert t.height() == 0, "an emptied tree is one leaf"
+    let keys: Vec<u64> = scan_keys(@&t, @&disk)
+    assert keys.len() == 0, "nothing is left"
+    0
+
+[[test]]
+fn test_tree_keeps_order_when_a_key_sorts_below_all() -> i32
+    var t: Tree = fresh()
+    var disk: TreeDisk = tree_disk_new()
+    for i in 1000..2000
+        put(@&t, @&disk, i, 300)
+    assert t.height() >= 1, "the tree split"
+    for i in 0..10
+        put(@&t, @&disk, i, 300)
+    for i in 0..10
+        assert holds(@&t, @&disk, i, 300), "a key below every separator"
+    let keys: Vec<u64> = scan_keys(@&t, @&disk)
+    assert keys.len() == 1010, "every key"
+    assert keys.get(0) == 0, "the new lowest key first"
+    0
+
+[[test]]
+fn test_tree_refuses_an_item_over_its_limits() -> i32
+    var t: Tree = fresh()
+    var disk: TreeDisk = tree_disk_new()
+    let long_key: Vec<u8> = vec_zeroed<u8>(TREE_KEY_MAX + 1)
+    let small: Vec<u8> = vec_zeroed<u8>(4)
+    match tree_insert(@&t, @&disk, view(@long_key), view(@small))
+        Ok(_) =>
+            assert false, "a 256-byte key"
+        Err(e) =>
+            match e
+                KeyTooLong(n) =>
+                    assert n == TREE_KEY_MAX + 1, "the key's length"
+                _ =>
+                    assert false, "KeyTooLong"
+    let k: Vec<u8> = key_of(1)
+    let big: Vec<u8> = vec_zeroed<u8>(leaf_value_max(8) + 1)
+    match tree_insert(@&t, @&disk, view(@k), view(@big))
+        Ok(_) =>
+            assert false, "a value past the quarter-node limit"
+        Err(e) =>
+            match e
+                ValueTooBig(n) =>
+                    assert n == leaf_value_max(8) + 1, "the value's length"
+                _ =>
+                    assert false, "ValueTooBig"
+    let max_key: Vec<u8> = vec_zeroed<u8>(TREE_KEY_MAX)
+    let max_value: Vec<u8> = vec_zeroed<u8>(leaf_value_max(TREE_KEY_MAX))
+    match tree_insert(@&t, @&disk, view(@max_key), view(@max_value))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the largest item fits"
+    0
+
+[[test]]
+fn test_tree_copies_a_frozen_node_instead_of_changing_it() -> i32
+    var t: Tree = fresh()
+    var disk: TreeDisk = tree_disk_new()
+    put(@&t, @&disk, 1, 10)
+    let first = t.root()
+    put(@&t, @&disk, 2, 10)
+    assert t.root().index == first.index, "a node of the open group changes in place"
+    t.advance(2)
+    put(@&t, @&disk, 3, 10)
+    assert t.root().index != first.index, "a node of a closed group is copied"
+    let frozen = t.dirty_postorder(first)
+    assert frozen.len() == 1, "the closed group's root is still there to write"
+    assert holds(@&t, @&disk, 3, 10), "the copy has the change"
+    0
+
+[[test]]
+fn test_tree_remove_merges_sparse_leaves() -> i32
+    var t: Tree = fresh()
+    var disk: TreeDisk = tree_disk_new()
+    let n: u64 = 2000
+    for i in 0..n
+        put(@&t, @&disk, i, 400)
+    let before: i64 = t.dirty_postorder(t.root()).len()
+    for i in 0..n
+        if i % 50 != 0
+            assert removed(@&t, @&disk, i), "removed"
+    let after: i64 = t.dirty_postorder(t.root()).len()
+    assert before > 40, "2000 items of 400 bytes take many nodes"
+    assert after <= 6, "40 items of 400 bytes merge into a root and a few leaves"
+    for i in 0..n
+        assert holds(@&t, @&disk, i, 400) == (i % 50 == 0), "the kept keys survive the merges"
+    0
+
+# Write every dirty node of `t` children first, at successive addresses
+# from `next`, as group `txg`, and return the next free address.
+[[test_helper]]
+fn write_all(t: @&Tree, disk: @&TreeDisk, txg: u64, next: u64) -> u64
+    let dirty: Vec<NodeId> = t.dirty_postorder(t.root())
+    var at: u64 = next
+    for i in 0..dirty.len()
+        t.set_address(dirty.get(i), Laddr { block: at })
+        at += NODE_BLOCKS
+    for i in 0..dirty.len()
+        match tree_write_node(t, disk, dirty.get(i), txg)
+            Ok(e) =>
+                assert e.hint.written.raw == txg, "the Place names the group"
+            Err(_) =>
+                assert false, "write"
+    at
+
+[[test]]
+fn test_tree_written_nodes_are_retired_with_their_addresses() -> i32
+    var t: Tree = fresh()
+    var disk: TreeDisk = tree_disk_new()
+    put(@&t, @&disk, 1, 10)
+    let old_root = t.root()
+    write_all(@&t, @&disk, 1, NODE_AREA)
+    assert not t.is_dirty(old_root), "written"
+    match t.edge_of(old_root)
+        Some(e) =>
+            assert e.hint.at.block == NODE_AREA, "at the address set for it"
+        None =>
+            assert false, "a written node has an Edge"
+    t.advance(2)
+    put(@&t, @&disk, 2, 10)
+    assert t.root().index != old_root.index, "the written root was copied"
+    let none: Vec<Laddr> = t.take_retired(1)
+    assert none.len() == 0, "nothing was retired in group 1"
+    let freed: Vec<Laddr> = t.take_retired(2)
+    assert freed.len() == 1, "group 2 retired the old root"
+    assert freed.get(0).block == NODE_AREA, "with its address, to be freed"
+    0
+
+[[test]]
+fn test_tree_write_refuses_a_parent_before_its_child() -> i32
+    var t: Tree = fresh()
+    var disk: TreeDisk = tree_disk_new()
+    for i in 0..400
+        put(@&t, @&disk, i, 300)
+    assert t.height() >= 1, "a branch root"
+    t.set_address(t.root(), Laddr { block: NODE_AREA })
+    match tree_write_node(@&t, @&disk, t.root(), 1)
+        Ok(_) =>
+            assert false, "the children are not written"
+        Err(e) =>
+            match e
+                Unwritten => pass
+                _ =>
+                    assert false, "Unwritten"
+    0
+
+# Where group 1 wrote a node at `block`.
+fn written_at(block: u64) -> Place
+    Place { at: Laddr { block: block }, born: Txg { raw: 1 }, written: Txg { raw: 1 } }
+
+# Seal a node of `level` with `count` items in `body` (and zero Places)
+# onto the disk at NODE_AREA, and open it as a tree's root.
+[[test_helper]]
+fn open_sealed(disk: @&TreeDisk, level: u8, count: i64, body: @Vec<u8>) -> Result<Tree, TreeError>
+    let places: Vec<u8> = vec_zeroed<u8>(count * PLACE_SIZE)
+    var block: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
+    let at: Laddr = Laddr { block: NODE_AREA }
+    let h: NodeHeader = NodeHeader {
+        kind: TreeKind.Dataset,
+        level: level,
+        count: count as u16,
+        body_len: body.len() as u32,
+        stored_body_len: body.len() as u32,
+        codec: Codec.Raw,
+    }
+    let want: Ref = match node_seal(HashId.Blake3, @h, view(body), view(@places), at, view(@block))
+        Ok(r) => r
+        Err(_) =>
+            assert false, "seal"
+            return Err(TreeError.Unwritten)
+    match disk.write_node(at, view(@block))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+    let root: Edge = Edge { want: want, hint: written_at(NODE_AREA) }
+    tree_open(disk, TreeKind.Dataset, HashId.Blake3, root, 2)
+
+[[test]]
+fn test_tree_open_refuses_items_out_of_order() -> i32
+    var disk: TreeDisk = tree_disk_new()
+    var body: Vec<u8> = vec_new<u8>()
+    let b: Vec<u8> = key_of(2)
+    let a: Vec<u8> = key_of(1)
+    encode_leaf_item(@&body, view(@b), view(@b))
+    encode_leaf_item(@&body, view(@a), view(@a))
+    match open_sealed(@&disk, 0, 2, @body)
+        Ok(_) =>
+            assert false, "a hash-valid node with keys out of order"
+        Err(e) =>
+            match e
+                Malformed(at, why) =>
+                    assert at.block == NODE_AREA, "the node"
+                    match why
+                        KeyOrder(i) =>
+                            assert i == 1, "the second item"
+                        _ =>
+                            assert false, "KeyOrder"
+                _ =>
+                    assert false, "Malformed"
+    0
+
+[[test]]
+fn test_tree_open_refuses_an_empty_branch_root() -> i32
+    var disk: TreeDisk = tree_disk_new()
+    let body: Vec<u8> = vec_new<u8>()
+    match open_sealed(@&disk, 1, 0, @body)
+        Ok(_) =>
+            assert false, "a branch node with no children"
+        Err(e) =>
+            match e
+                Corrupt(at) =>
+                    assert at.block == NODE_AREA, "the node"
+                _ =>
+                    assert false, "Corrupt"
+    match open_sealed(@&disk, 0, 0, @body)
+        Ok(t) =>
+            assert t.height() == 0, "an empty leaf is a valid root"
+        Err(_) =>
+            assert false, "an empty tree opens"
+    0
+
+[[test]]
+fn test_tree_open_refuses_an_address_off_the_device() -> i32
+    var disk: TreeDisk = tree_disk_new()
+    let root: Edge = Edge { want: Ref { stored_len: 100 }, hint: written_at(disk_end()) }
+    match tree_open(@&disk, TreeKind.Dataset, HashId.Blake3, root, 2)
+        Ok(_) =>
+            assert false, "nothing is there"
+        Err(e) =>
+            match e
+                Store(why) =>
+                    match why
+                        OutOfRange => pass
+                        Io =>
+                            assert false, "OutOfRange"
+                _ =>
+                    assert false, "Store"
+    0
