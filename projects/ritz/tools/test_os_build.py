@@ -441,19 +441,25 @@ def test_each_boot_step_has_no_build_action():
     assert not offenders, "\n".join(offenders)
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 def test_one_os_build_step_per_compiler(compiler):
     """The OS is built once per compiler, before the boots consume it."""
-    # ritz0's image is built in build-all (the boots it feeds); the
-    # self-hosted images in bootstrap.
-    job = "build-all" if compiler == "ritz0" else "bootstrap"
-    steps = _steps(job)
+    steps = _steps("bootstrap")
     builds = [s for s in steps
               if (run := str(s.get("run", ""))) and BUILD_OS in run
               and run.split()[-1] == compiler]
     assert len(builds) == 1, [
         (s.get("name"), s.get("run")) for s in steps if BUILD_OS in str(s.get("run", ""))
     ]
+
+
+def test_build_all_builds_one_os_image_naming_no_compiler():
+    """build-all builds the image its boots feed on once, and names no
+    compiler: RZ_OS_COMPILER picks it, ritz0 unless ci_local.py finds the
+    diff cannot reach the compiler (AGAST #5656)."""
+    builds = [str(s.get("run", "")) for s in _steps("build-all")
+              if BUILD_OS in str(s.get("run", ""))]
+    assert builds == [f"bash {BUILD_OS}"], builds
 
 
 def test_os_build_steps_come_before_the_boots():
