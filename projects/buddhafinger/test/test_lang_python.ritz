@@ -1,0 +1,179 @@
+# test/test_lang_python.ritz - the Python lexer.
+#
+# Each case lexes lines in order, carrying the LineState, and compares each
+# line's "shape": the line with every byte replaced by the class of the
+# token it is in (`.` outside any token).
+#   K keyword   T type (builtin)   L literal   N number   S string
+#   E escape or f-string brace     # comment   A decorator
+
+import ritzlib.gvec
+import ritzlib.strview { StrView }
+import ritzlib.string { String, string_new }
+
+import syntax.lang_python { lex_python_line }
+import syntax.lexer { Kind, LineState, Token, line_state_new }
+
+fn letter(k: Kind) -> u8
+    match k
+        Kind.Keyword => 'K'
+        Kind.Type => 'T'
+        Kind.Literal => 'L'
+        Kind.Number => 'N'
+        Kind.String => 'S'
+        Kind.Escape => 'E'
+        Kind.Char => 'C'
+        Kind.Comment => '#'
+        Kind.Attribute => 'A'
+
+# `line`'s shape, lexed from `state`; also checks the tokens are ascending,
+# non-empty and inside the line, which the screen relies on.
+[[test_helper]]
+fn shape(line: StrView, state: @&LineState) -> String
+    var toks: Vec<Token> = vec_new<Token>()
+    lex_python_line(line, state, @&toks)
+    var out = string_new()
+    for i in 0..line.len()
+        out.push('.')
+    var end: i64 = 0
+    for i in 0..toks.len()
+        let t = toks.get(i)
+        assert t.len > 0
+        assert t.start >= end
+        assert t.start + t.len <= line.len()
+        end = t.start + t.len
+        for k in t.start..end
+            out.set_char(k, letter(t.kind))
+    out
+
+# True when `line`, lexed from `state`, has the shape `want`.
+[[test_helper]]
+fn next_is(line: StrView, state: @&LineState, want: StrView) -> bool
+    let got = shape(line, state)
+    if not got.eq(want)
+        print("lex  {line}\nwant {want}\ngot  {got.as_view()}\n")
+        return false
+    true
+
+# True when `line`, lexed on its own, has the shape `want` and opens nothing.
+[[test_helper]]
+fn shape_is(line: StrView, want: StrView) -> bool
+    var st = line_state_new()
+    let ok = next_is(line, @&st, want)
+    ok and st.mode == 0
+
+# ============================================================================
+# Words
+# ============================================================================
+
+[[test]]
+fn test_keywords_builtins_and_literals() -> i32
+    assert shape_is("def f(x): return len(x) or None", "KKK.......KKKKKK.TTT....KK.LLLL")
+    assert shape_is("raise ValueError(True)", "KKKKK.TTTTTTTTTT.LLLL.")
+    assert shape_is("async with lock: await x", "KKKKK.KKKK.......KKKKK..")
+    0
+
+[[test]]
+fn test_words_match_whole_names_and_not_attributes() -> i32
+    assert shape_is("printer = os.open(p)", "....................")
+    assert shape_is("self.len = _if", "..............")
+    0
+
+[[test]]
+fn test_match_and_case_are_keywords_only_as_statements() -> i32
+    assert shape_is("match cmd:", "KKKKK.....")
+    assert shape_is("    case [x, y]:  # pair", "....KKKK..........######")
+    assert shape_is("m = re.match(s)", "...............")
+    assert shape_is("match = 1", "........N")
+    0
+
+[[test]]
+fn test_decorators_are_attributes() -> i32
+    assert shape_is("@app.route(\"/\")", "AAAAAAAAAA.SSS.")
+    assert shape_is("    @property", "....AAAAAAAAA")
+    assert shape_is("a = b @ c", ".........")
+    0
+
+# ============================================================================
+# Numbers and comments
+# ============================================================================
+
+[[test]]
+fn test_numbers() -> i32
+    assert shape_is("0xFF 0o17 0b1_0 1_000", "NNNN.NNNN.NNNNN.NNNNN")
+    assert shape_is("3.14e-2 1E5 2j .5 1.", "NNNNNNN.NNN.NN.NN.NN")
+    assert shape_is("x1 = a2", ".......")
+    0
+
+[[test]]
+fn test_a_comment_runs_to_the_line_end() -> i32
+    assert shape_is("x = 1  # it's \"one\"", "....N..############")
+    assert shape_is("# def", "#####")
+    0
+
+# ============================================================================
+# Strings
+# ============================================================================
+
+[[test]]
+fn test_strings_with_prefixes_and_escapes() -> i32
+    assert shape_is("s = 'a\\nb' + b\"x\"", "....SSEESS...SSSS")
+    assert shape_is("\"\\x41\\u00e9\\N{DASH}\\101\\\"\"", "SEEEEEEEEEEEEEEEEEEEEEEEES")
+    assert shape_is("rb'\\d' Rb\"\\\"\" u'x' br''", "SSSSSS.SSSSSS.SSSS.SSSS")
+    0
+
+[[test]]
+fn test_a_quote_ends_at_the_line_end_when_unclosed() -> i32
+    assert shape_is("s = 'abc", "....SSSS")
+    0
+
+[[test]]
+fn test_fstring_fields_are_code() -> i32
+    assert shape_is("f'{n:>4}'", "SSE...NES")
+    assert shape_is("f\"{{x}}\"", "SSEESEES")
+    assert shape_is("f\"{d['k']}!\"", "SSE..SSS.ESS")
+    assert shape_is("f'{len(x) + 1}'", "SSETTT......NES")
+    assert shape_is("rf'\\n{x}'", "SSSSSE.ES")
+    0
+
+# ============================================================================
+# State across lines
+# ============================================================================
+
+[[test]]
+fn test_a_triple_quoted_string_spans_lines() -> i32
+    var st = line_state_new()
+    assert next_is("x = \"\"\"doc", @&st, "....SSSSSS")
+    assert st.mode != 0, "the string is open"
+    assert next_is("still # in it", @&st, "SSSSSSSSSSSSS")
+    assert next_is("", @&st, "")
+    assert next_is("end\"\"\" + 1", @&st, "SSSSSS...N")
+    assert st.mode == 0, "closed"
+    0
+
+[[test]]
+fn test_the_other_quote_does_not_close_a_triple_string() -> i32
+    var st = line_state_new()
+    assert next_is("'''", @&st, "SSS")
+    assert next_is("\"\"\" it's", @&st, "SSSSSSSS")
+    assert next_is("''' if", @&st, "SSS.KK")
+    assert st.mode == 0, "closed by '''"
+    0
+
+[[test]]
+fn test_an_open_string_keeps_its_prefix_across_lines() -> i32
+    var raw = line_state_new()
+    assert next_is("r'''", @&raw, "SSSS")
+    assert next_is("\\d'''", @&raw, "SSSSS")
+    var fmt = line_state_new()
+    assert next_is("F\"\"\"", @&fmt, "SSSS")
+    assert next_is("{x}\\t\"\"\"", @&fmt, "E.EEESSS")
+    assert fmt.mode == 0, "closed"
+    0
+
+[[test]]
+fn test_a_state_from_another_language_is_ignored() -> i32
+    var st = line_state_new()
+    st.mode = 200
+    assert next_is("x = 1", @&st, "....N")
+    assert st.mode == 0, "nothing open"
+    0
