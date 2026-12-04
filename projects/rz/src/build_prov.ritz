@@ -1,15 +1,14 @@
 # build_prov.ritz - a binary's provenance: what it was built from.
 #
-# The compiler fingerprint (`compiler_hash`), the object producers, the
-# assembler and the linker that went into a binary, and the `rllvm`/`rld`
-# binaries themselves. build_pipeline's binary_provenance and producers.py
-# are the reference. Producing a tool prints on stderr, so this runs before
-# the target's rebuild line.
+# The object producers, the assembler and the linker that went into a binary.
+# build_pipeline's binary_provenance and producers.py are the reference.
+# `build_fingerprint.ritz` computes the compiler fingerprint and
+# `build_tools.ritz` provisions the producer binaries themselves.
 
 import lib.manifest_plan { BinaryTarget }
 import lib.manifest_types { string_at }
 import ritzlib.cmp { Ordering }
-import ritzlib.fs { is_dir, is_file, path_dirname, path_join, read_file }
+import ritzlib.fs { path_dirname, path_join, read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.json { Json, json_parse }
 import ritzlib.option { Option }
@@ -19,10 +18,11 @@ import ritzlib.sha256 { sha256_hex }
 import ritzlib.span { Span }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
-import src.build_closure { ritz0_sources_hash }
 import src.build_ctx { BuildContext }
+import src.build_fingerprint { compiler_hash, sha256_file }
 import src.build_proc { first_line, run_merged }
 import src.build_step { StepError }
+import src.build_tools { ensure_tool }
 
 struct Prov
     compiler_hash: String
@@ -102,9 +102,11 @@ pub fn compute_provenance(ctx: @BuildContext, env: Span<StrView>) -> Option<Prov
                 razm_sha = razm_lib_sha(path.as_view(), ctx.root.as_view())
             Err(_) => return None
 
+    let compiler_binary: Option<StrView> = match @ctx.compiler_binary
+        Some(path) => Some(path.as_view())
+        None => None
     Some(Prov {
-        compiler_hash: compiler_hash(ctx.root.as_view(), ctx.compiler_name,
-                                     compiler_binary_view(ctx)),
+        compiler_hash: compiler_hash(ctx.root.as_view(), ctx.compiler_name, compiler_binary),
         clang_version: clang_version(env),
         objects_use_rllvm: objects_use_rllvm,
         rllvm_sha: rllvm_sha,
@@ -149,183 +151,6 @@ fn clang_version(env: Span<StrView>) -> String
             else
                 string_from("clang-missing")
         Err(_) => string_from("clang-missing")
-
-# sha256 of a file's bytes, as 64 lowercase hex digits.
-pub fn sha256_file(path: StrView) -> Result<String, String>
-    match read_file(path)
-        Ok(text) => Ok(sha256_hex(text.as_view()))
-        Err(_) =>
-            var message: String = string_new()
-            format_into(@&message, "cannot read {path}")
-            Err(message)
-
-fn append_file(buf: @&String, path: StrView) -> bool
-    match read_file(path)
-        Ok(text) =>
-            buf.push_str(text.as_view())
-            true
-        Err(_) => false
-
-# build_pipeline's compiler fingerprint: the build drivers, then (ritz0) the
-# hash of every file ritz0's entry points can import, or (ritz1) the binary.
-struct DriverFile
-    name: StrView
-    tag: StrView
-
-const DRIVER_FILES: [7]DriverFile = [
-    DriverFile { name: "build.py", tag: "build-driver" },
-    DriverFile { name: "resolve.py", tag: "build-driver-resolve" },
-    DriverFile { name: "build_pipeline.py", tag: "build-driver-pipeline" },
-    DriverFile { name: "manifest.py", tag: "build-driver-manifest" },
-    DriverFile { name: "cas.py", tag: "build-driver-cas" },
-    DriverFile { name: "packages.py", tag: "build-driver-packages" },
-    DriverFile { name: "package_link.py", tag: "build-driver-package-link" },
-]
-
-# The selected compiler's binary, borrowed; None for ritz0.
-fn compiler_binary_view(ctx: @BuildContext) -> Option<StrView>
-    match @ctx.compiler_binary
-        Some(path) => Some(path.as_view())
-        None => None
-
-pub fn compiler_hash(root: StrView, compiler_name: StrView,
-                     compiler_binary_path: Option<StrView>) -> String
-    let name: StrView = compiler_name
-    var buf: String = string_new()
-    format_into(@&buf, "compiler={name}\n")
-    for driver in DRIVER_FILES
-        let path: String = path_join(root, driver.name)
-        if is_file(path.as_view())
-            buf.push_str(driver.tag)
-            buf.push(0)
-            append_file(@&buf, path.as_view())
-    if name.eq("ritz0")
-        var ritz0_root: String = string_from(root)
-        ritz0_root.push_str("/ritz0")
-        if is_dir(ritz0_root.as_view())
-            let sources: String = ritz0_sources_hash(ritz0_root.as_view())
-            buf.push_str("ritz0-sources")
-            buf.push(0)
-            buf.push_str(sources.as_view())
-        return sha256_hex(buf.as_view())
-    let binary: StrView = match compiler_binary_path
-        Some(path) => path
-        None =>
-            var missing: String = string_from(name)
-            missing.push_str("-missing")
-            return missing
-    if not is_file(binary)
-        var missing: String = string_from(name)
-        missing.push_str("-missing")
-        return missing
-    buf.push_str(name)
-    buf.push_str("-binary")
-    buf.push(0)
-    append_file(@&buf, binary)
-    sha256_hex(buf.as_view())
-
-# =============================================================================
-# Providing the producer tools (rllvm, rld)
-# =============================================================================
-
-fn tool_env_name(name: StrView) -> String
-    var out: String = string_from("RITZ_")
-    if name.eq("rllvm")
-        out.push_str("RLLVM")
-    else if name.eq("razm")
-        out.push_str("RAZM")
-    else
-        out.push_str("RLD")
-    out
-
-fn tool_role(name: StrView) -> StrView
-    if name.eq("rllvm")
-        "the .ll producer"
-    else if name.eq("razm")
-        "the .s producer"
-    else
-        "the linker"
-
-# The rllvm, razm or rld binary to run: $RITZ_<NAME>, else this tree's
-# producer copy, else the one projects/<name> builds, else build it with
-# build.py exactly as producers.py does. The producer-build line goes to
-# stderr; a cold tree prints it once, whichever implementation gets there
-# first.
-pub fn ensure_tool(ctx: @BuildContext, name: StrView, env: Span<StrView>) -> Result<String, String>
-    let override_name: String = tool_env_name(name)
-    match env_get(override_name.as_view())
-        Some(value) =>
-            if is_file(value)
-                return Ok(string_from(value))
-            var message: String = string_new()
-            format_into(@&message, "{override_name.as_view()}={value}: not an executable file")
-            return Err(message)
-        None => pass
-
-    let root_sha: String = sha256_hex(ctx.root.as_view())
-    var tools_dir: String = string_from(ctx.root.as_view())
-    tools_dir.push_str("/build/producers/")
-    tools_dir.push_str(root_sha.as_view().take(12))
-    let dest: String = path_join(tools_dir.as_view(), name)
-    if is_file(dest.as_view())
-        return Ok(dest)
-
-    let projects: StrView = path_dirname(ctx.root.as_view())
-    let pkg: String = path_join(projects, name)
-    var built: String = string_from(pkg.as_view())
-    built.push_str("/build/debug/")
-    built.push_str(name)
-    if is_file(built.as_view())
-        return Ok(built)
-
-    eprint("  🔨 building {name} ({tool_role(name)}) from {pkg.as_view()}\n")
-    var args: Vec<StrView> = vec_new<StrView>()
-    args.push(ctx.build_py.as_view())
-    args.push("build")
-    args.push(pkg.as_view())
-    args.push("--compiler")
-    args.push("ritz0")
-    args.push("--bin")
-    args.push(name)
-    var tool_env: Vec<String> = vec_new<String>()
-    for i in 0..ctx.base_env.len
-        tool_env.push(string_from(ctx.base_env[i].as_view()))
-    tool_env.push(string_from("RITZ_OBJ_PRODUCER=clang"))
-    tool_env.push(string_from("RITZ_ASM_PRODUCER=as"))
-    tool_env.push(string_from("RITZ_LINK_PRODUCER=ld"))
-    let env_views: Vec<StrView> = as_strings(@tool_env)
-    let result = match run_merged(ctx.python.as_view(), span_from_vec<StrView>(@args),
-                                  span_from_vec<StrView>(@env_views))
-        Ok(out) => out
-        Err(e) =>
-            var message: String = string_new()
-            format_into(@&message, "cannot build {name}: {e.message().as_view()}")
-            return Err(message)
-    if result.code != 0
-        var message: String = string_new()
-        format_into(@&message, "building {name} failed (exit {result.code}):\n")
-        message.push_str(tail_lines(result.out.as_view(), 20).as_view())
-        return Err(message)
-    if is_file(built.as_view())
-        return Ok(built)
-    var message: String = string_new()
-    format_into(@&message, "building {name} produced no {built.as_view()}")
-    Err(message)
-
-# The last `lines` lines of `text`, as producers.py's failure tail.
-pub fn tail_lines(text: StrView, lines: i64) -> String
-    let body: StrView = text.trim_end()
-    var start: i64 = 0
-    var seen: i64 = 0
-    var i: i64 = body.len
-    while i > 0
-        i -= 1
-        if body.get(i) == 10
-            seen += 1
-            if seen == lines
-                start = i + 1
-                break
-    string_from(body.skip(start))
 
 # sha256 of the razm sources rllvm's manifest records (producers._razm_lib_sha),
 # or "unrecorded" when there is no readable manifest.
