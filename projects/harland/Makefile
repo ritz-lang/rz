@@ -9,7 +9,7 @@
 # ============================================================================
 
 # QEMU
-QEMU = qemu-system-x86_64
+QEMU = qemu-system-x86_64 -audio none
 
 # Output files
 BUILD_DIR = build

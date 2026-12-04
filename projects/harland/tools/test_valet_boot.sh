@@ -121,7 +121,7 @@ run_nic() {
     local url="http://127.0.0.1:$port"
 
     echo "=== Boot ($name): valet as /bin/init on $nic_dev, host port $port"
-    timeout "$(accel_timeout "${BOOT_TIMEOUT:-600}")" qemu-system-x86_64 \
+    timeout "$(accel_timeout "${BOOT_TIMEOUT:-600}")" qemu-system-x86_64 -audio none \
         -machine q35,kernel-irqchip=split -accel "$ACCEL" \
         -cpu Haswell-v1 -smp 2 -m 2G \
         -device intel-iommu,intremap=on,eim=on \

@@ -163,7 +163,7 @@ run_qemu() {
     fi
     export AHCI_WHICH="$which"
     : > "$serial"
-    timeout "$TIMEOUT" qemu-system-x86_64 -machine "$machine" "${accel[@]}" -cpu Haswell-v1 -smp 1 -m "$MEM" \
+    timeout "$TIMEOUT" qemu-system-x86_64 -audio none -machine "$machine" "${accel[@]}" -cpu Haswell-v1 -smp 1 -m "$MEM" \
         "${iommu[@]}" \
         -nodefaults -display none -vga std -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \

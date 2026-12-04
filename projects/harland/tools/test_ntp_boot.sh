@@ -85,7 +85,7 @@ if [ -n "$OVMF_VARS" ]; then
 fi
 
 echo "=== Booting netd with the SNTP fixture (time $OWNED_TIME) ==="
-timeout "$(accel_timeout "${BOOT_TIMEOUT:-300}")" qemu-system-x86_64 -machine q35,kernel-irqchip=split -accel "$ACCEL" \
+timeout "$(accel_timeout "${BOOT_TIMEOUT:-300}")" qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split -accel "$ACCEL" \
     -cpu Haswell-v1 -smp 2 -m 2G \
     -device intel-iommu,intremap=on,eim=on \
     -display none -no-reboot -monitor none \

@@ -143,7 +143,7 @@ check_failed_boot() {
     : > "$serial"
     # The serial log is only the test's stop signal (watch for the loader's
     # FATAL); the evidence is the file it leaves on the stick.
-    timeout "$TIMEOUT" qemu-system-x86_64 \
+    timeout "$TIMEOUT" qemu-system-x86_64 -audio none \
         -machine q35,i8042=off -cpu "$CPU" -smp 8 -m 4G \
         "${iommu[@]}" \
         -display none -vga std -no-reboot -monitor none \
@@ -202,7 +202,7 @@ python3 "$SCRIPT_DIR/fbcon_screen.py" watch --qmp "$WORK/qmp.sock" --shots "$WOR
     --send '(?s)rzsh> ls /\n.*\bbin\b.*\nrzsh>' 'e c h o spc h i ret' \
     --expect '(?m)^rzsh> echo hi\nhi$' \
     --absent 'KERNEL PANIC|!!! EXCEPTION !!!' -- \
-    qemu-system-x86_64 \
+    qemu-system-x86_64 -audio none \
         -machine q35,i8042=off -cpu "$CPU" -smp 8 -m 4G \
         "${iommu[@]}" \
         -display none -vga std -serial none -no-reboot -monitor none \
