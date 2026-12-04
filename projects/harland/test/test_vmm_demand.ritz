@@ -1,0 +1,163 @@
+# Harland - demand-paged anonymous memory (mm/vmm.ritz, "Demand-paged
+# anonymous memory"): a reserved leaf holds no frame until vmm_fault_in
+# gives it a zeroed one.
+#
+# RAM is g_ram, reached through vmm_set_physmap_offset, and the walk PML4 is
+# a table in it. Every leaf here is kernel-only: a PTE_USER leaf flushes the
+# TLB with invlpg, which a hosted test can't run.
+
+import ritzlib.result { Result }
+import mm.pmm {
+    PAGE_SIZE, pmm_init, pmm_irqsave, pmm_mark_region_free, pmm_alloc_page,
+    pmm_free_page, pmm_get_free_pages, pmm_fail_allocs_after, pmm_fail_allocs_off
+}
+import mm.vmm {
+    DemandError, PTE_PRESENT, PTE_WRITABLE, PTE_DEMAND, PTE_NO_EXECUTE,
+    vmm_set_physmap_offset, vmm_set_walk_pml4, vmm_reserve_demand_page,
+    vmm_is_demand_page, vmm_leaf_in_use, vmm_fault_in, vmm_unmap_page,
+    vmm_virt_to_phys, vmm_pte_in, phys_to_virt
+}
+
+# The kernel's is arch/x86_64/percpu.ritz cpu_index.
+pub fn cpu_index() -> i32
+    0
+
+# 64 frames of RAM; frame 0 is never handed out.
+const PAGES: u64 = 64
+var g_bm: [8]u8
+const RAM_BYTES: i64 = 266240   # (PAGES + 1) * PAGE_SIZE: room to align
+var g_ram: [266240]u8
+const VA: u64 = 0x80_0000_0000           # USER_MMAP_START
+const FLAGS: u64 = PTE_WRITABLE | PTE_NO_EXECUTE
+const JUNK: u64 = 0xDEAD_BEEF_DEAD_BEEF
+
+# Fresh RAM, a fresh PML4 in it, and nothing mapped.
+fn fresh() -> u64
+    pmm_irqsave(false)
+    pmm_fail_allocs_off()
+    let base: u64 = ((@g_ram[0] as u64) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
+    for i in 0..RAM_BYTES
+        g_ram[i] = 0
+    vmm_set_physmap_offset(base)
+    pmm_init(@g_bm[0], PAGES)
+    pmm_mark_region_free(0, PAGES * PAGE_SIZE)
+    let pml4: u64 = pmm_alloc_page()
+    vmm_set_walk_pml4(pml4)
+    pml4
+
+# The 64-bit word at the start of frame `phys`.
+fn first_word(phys: u64) -> u64
+    *(phys_to_virt(phys) as *u64)
+
+fn reserve(va: u64) -> bool
+    match vmm_reserve_demand_page(va, FLAGS)
+        Ok(_) => true
+        Err(_) => false
+
+[[test]]
+fn test_a_reserved_page_has_no_frame_and_is_in_use() -> i32
+    fresh()
+    let before: u64 = pmm_get_free_pages()
+    assert reserve(VA), "reserve"
+    # The PDPT, PD and PT on the way down; no frame for the page.
+    assert before - pmm_get_free_pages() == 3, "tables only"
+    assert vmm_virt_to_phys(VA) == 0, "not mapped"
+    assert vmm_is_demand_page(VA), "a demand page"
+    assert vmm_leaf_in_use(VA), "in use"
+    assert not vmm_leaf_in_use(VA + PAGE_SIZE), "its neighbour is free"
+    0
+
+[[test]]
+fn test_fault_in_maps_a_zeroed_frame_with_the_reserved_flags() -> i32
+    let pml4: u64 = fresh()
+    assert reserve(VA), "reserve"
+    # Leave junk in the frame the fault-in will be handed: the cache is LIFO.
+    let dirty: u64 = pmm_alloc_page()
+    *(phys_to_virt(dirty) as *u64) = JUNK
+    pmm_free_page(dirty)
+    let before: u64 = pmm_get_free_pages()
+    match vmm_fault_in(VA)
+        Ok(frame) =>
+            assert frame == dirty, "the recycled frame"
+            assert first_word(frame) == 0, "zeroed before it is mapped"
+            assert vmm_virt_to_phys(VA) == frame, "mapped there"
+        Err(_) =>
+            assert false, "fault-in of a reserved page"
+    assert before - pmm_get_free_pages() == 1, "one frame"
+    let pte: u64 = vmm_pte_in(pml4, VA)
+    assert (pte & PTE_DEMAND) == 0, "no longer a demand page"
+    assert (pte & (PTE_PRESENT | FLAGS)) == (PTE_PRESENT | FLAGS), "present with its flags"
+    assert not vmm_is_demand_page(VA), "not demand"
+    assert vmm_leaf_in_use(VA), "still in use"
+    0
+
+[[test]]
+fn test_fault_in_refuses_a_page_that_is_not_reserved() -> i32
+    fresh()
+    match vmm_fault_in(VA)
+        Ok(_) =>
+            assert false, "no tables at all"
+        Err(e) =>
+            assert e == DemandError.NotDemand, "NotDemand with no tables"
+    assert reserve(VA), "reserve"
+    match vmm_fault_in(VA)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "first fault-in"
+    match vmm_fault_in(VA)
+        Ok(_) =>
+            assert false, "a mapped page faults in again"
+        Err(e) =>
+            assert e == DemandError.NotDemand, "NotDemand once mapped"
+    match vmm_fault_in(VA + PAGE_SIZE)
+        Ok(_) =>
+            assert false, "an empty leaf"
+        Err(e) =>
+            assert e == DemandError.NotDemand, "NotDemand for an empty leaf"
+    0
+
+[[test]]
+fn test_fault_in_with_no_frame_left_keeps_the_reservation() -> i32
+    fresh()
+    assert reserve(VA), "reserve"
+    let before: u64 = pmm_get_free_pages()
+    pmm_fail_allocs_after(0)
+    let got: Result<u64, DemandError> = vmm_fault_in(VA)
+    pmm_fail_allocs_off()
+    match got
+        Ok(_) =>
+            assert false, "no frame to give"
+        Err(e) =>
+            assert e == DemandError.NoFrame, "NoFrame"
+    assert pmm_get_free_pages() == before, "nothing taken"
+    assert vmm_is_demand_page(VA), "still reserved"
+    0
+
+[[test]]
+fn test_reserve_with_no_table_left_is_no_table() -> i32
+    fresh()
+    pmm_fail_allocs_after(0)
+    let got: Result<(), DemandError> = vmm_reserve_demand_page(VA, FLAGS)
+    pmm_fail_allocs_off()
+    match got
+        Ok(_) =>
+            assert false, "no table to build"
+        Err(e) =>
+            assert e == DemandError.NoTable, "NoTable"
+    assert not vmm_leaf_in_use(VA), "nothing reserved"
+    0
+
+[[test]]
+fn test_unmap_clears_an_untouched_reservation() -> i32
+    fresh()
+    assert reserve(VA), "reserve"
+    let before: u64 = pmm_get_free_pages()
+    assert vmm_unmap_page(VA) == 0, "no frame to give back"
+    assert pmm_get_free_pages() == before, "nothing freed"
+    assert not vmm_leaf_in_use(VA), "the leaf is empty"
+    match vmm_fault_in(VA)
+        Ok(_) =>
+            assert false, "an unmapped reservation faulted in"
+        Err(e) =>
+            assert e == DemandError.NotDemand, "NotDemand after unmap"
+    0

@@ -88,16 +88,15 @@ fi
 # of base64 cost another 70 s.
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-1200}")
 
-# Harland's mmap commits every page it maps, so the guest pays for the address
-# space ritz1_bootstrap reserves, not the pages it touches. Compiling ritz1's
-# main.ritz with no interface cache (the guest's first step) maps 2606 MiB at
-# its peak: 1577 MiB of parser arenas, one per source, then the 1 GiB IR
-# arena; its RSS is 225 MiB. At 2G the guest ran out at 753 MiB into that, so
-# the kernel, the image held in boot memory and the other processes took up
-# to ~1.3 GiB. 6G leaves ~2 GiB above the 3.9 GiB that adds up to. The
-# kernel's page counts are printed after the boot. Back to 2G once mapping
-# stops committing (AGAST #5710).
-GUEST_MEM=6G
+# ritz1_bootstrap reserves far more address space than it touches: compiling
+# ritz1's main.ritz with no interface cache (the guest's first step) maps
+# 2606 MiB at its peak (a parser arena per source, then the 1 GiB IR arena)
+# with an RSS of 225 MiB. Harland's anonymous mmap is demand-paged, so the
+# guest pays for the touched pages only, and the dev box's 2G is enough.
+# The kernel logs the fewest free pages it had; the most the boot used at
+# once, against the free pages at boot, must stay under PEAK_BUDGET_MIB.
+GUEST_MEM=2G
+PEAK_BUDGET_MIB=768
 
 # The OS image in out/<compiler>/<profile>/, built once per compiler per
 # gate by indium/tools/build_os.sh and consumed read-only here.
@@ -164,6 +163,8 @@ wall=$(( $(date +%s) - started ))
 rc=0
 echo "guest memory: -m $GUEST_MEM; the kernel's PMM at boot:"
 grep -aE "Total pages:|Free pages:" "$LOG" | head -2 | tr -d '\r'
+boot_free=$(grep -aoE "Free pages: +[0-9]+" "$LOG" | head -1 | grep -oE "[0-9]+$")
+low_water=$(grep -aoE "\[exit\] free pages low water [0-9]+" "$LOG" | head -1 | grep -oE "[0-9]+$")
 # The b64 lines are the binary: show every other line the program wrote.
 grep -a '\[selfbuild\]' "$LOG" | grep -avF '[selfbuild] b64 ' | tr -d '\r'
 if [ "$qrc" -eq 124 ]; then
@@ -179,6 +180,17 @@ if grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$LOG"; then
 fi
 if grep -aqF "[fault]" "$LOG"; then
     echo "FAIL: a process faulted: $(grep -aF "[fault]" "$LOG" | head -1 | tr -d '\r')"
+    rc=1
+fi
+if [ -n "$boot_free" ] && [ -n "$low_water" ]; then
+    peak_mib=$(( (boot_free - low_water) * 4 / 1024 ))
+    echo "peak use: ${peak_mib} MiB of $(( boot_free * 4 / 1024 )) MiB free at boot (budget ${PEAK_BUDGET_MIB} MiB)"
+    if [ "$peak_mib" -ge "$PEAK_BUDGET_MIB" ]; then
+        echo "FAIL: the boot used ${peak_mib} MiB at its peak, over the ${PEAK_BUDGET_MIB} MiB budget"
+        rc=1
+    fi
+else
+    echo "FAIL: no \"Free pages:\" or \"[exit] free pages low water\" line on the serial console"
     rc=1
 fi
 grep -aqF "[selfbuild] ALL PASSED" "$LOG" || { echo "FAIL: selfbuild_check did not report ALL PASSED"; rc=1; }

@@ -7,6 +7,7 @@
 
 import klog { klog, klog_hex, klog_dec }
 import ritzlib.option
+import ritzlib.result { Result }
 import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_alloc_page_high, pmm_free_page, pmm_mark_region_used, pmm_get_total_pages, pmm_range_has_free, pmm_set_physmap_offset }
 import io { rdmsr, wrmsr, CpuidResult, cpuid }
 
@@ -35,6 +36,10 @@ pub const PTE_DEVICE: u64 = 512
 # (mm/shm.ritz, AGAST #4717). The ShmObject owns the frame, not the address
 # space mapping it, so vmm_free_user_pt leaves it to the object.
 pub const PTE_SHM: u64 = 1024
+# Bit 11, the OS's too, in a not-present leaf: an anonymous page reserved by
+# mmap and not yet touched (vmm_reserve_demand_page). The leaf holds the
+# flags the page will have and no frame; the first access faults one in.
+pub const PTE_DEMAND: u64 = 2048
 
 # Address masks
 # Physical address mask (bits 12-51) = 0x000FFFFFFFFFF000
@@ -156,6 +161,12 @@ pub fn vmm_pml4_phys() -> u64
 # of the walkers do. PC_ACTIVE_PML4 is untouched.
 pub fn vmm_set_walk_pml4(pml4: u64)
     pc_edit_pml4[vmm_cpu()] = pml4
+
+# Put a direct map of RAM `offset` above physical 0, as vmm_init_physmap
+# does, without building one: for the host tests of the walkers, whose RAM
+# is a buffer at `offset`.
+pub fn vmm_set_physmap_offset(offset: u64)
+    g_physmap_offset = offset
 
 # The kernel's own PML4 (the boot CR3).
 pub fn vmm_kernel_pml4() -> u64
@@ -787,70 +798,64 @@ pub fn vmm_debug_page_tables(vaddr: u64) -> i32
 # Page Mapping
 # ============================================================================
 
-# Map a single 4KB page
-# Returns 0 on success, -1 on error (e.g., out of memory for page tables)
-pub fn vmm_map_page(vaddr: u64, paddr: u64, flags: u64) -> i32
-    # Calculate indices
+# The page table holding vaddr's 4 KiB leaf in the walk PML4, built (each
+# missing level a zeroed table) as needed. A user leaf (need_user) gets
+# PTE_USER on every level above it. None when a table can't be had or a huge
+# page is on the way.
+fn vmm_leaf_table_make(vaddr: u64, need_user: u64) -> Option<u64>
     let pml4i: u64 = vmm_pml4_index(vaddr)
     let pdpti: u64 = vmm_pdpt_index(vaddr)
     let pdi: u64 = vmm_pd_index(vaddr)
-    let pti: u64 = vmm_pt_index(vaddr)
 
-    # Walk/create page tables
-    var pml4_entry: u64 = vmm_get_entry(vmm_pml4_phys(), pml4i)
+    let pml4_entry: u64 = vmm_get_entry(vmm_pml4_phys(), pml4i)
     var pdpt_phys: u64 = 0
-
-    # Check if we need to add USER bit to existing entries
-    let need_user: u64 = flags & PTE_USER
-
     if (pml4_entry & PTE_PRESENT) == 0
-        # Allocate new PDPT
         pdpt_phys = vmm_alloc_table()
         if pdpt_phys == 0
-            return -1
-        # Set PML4 entry
+            return None
         vmm_set_entry(vmm_pml4_phys(), pml4i, pdpt_phys | PTE_PRESENT | PTE_WRITABLE | PTE_USER)
     else
         pdpt_phys = pml4_entry & PTE_ADDR_MASK
-        # If mapping a user page, ensure PML4 entry has USER bit
-        if need_user != 0 && (pml4_entry & PTE_USER) == 0
+        if need_user != 0 and (pml4_entry & PTE_USER) == 0
             vmm_set_entry(vmm_pml4_phys(), pml4i, pml4_entry | PTE_USER)
 
-    var pdpt_entry: u64 = vmm_get_entry(pdpt_phys, pdpti)
+    let pdpt_entry: u64 = vmm_get_entry(pdpt_phys, pdpti)
     var pd_phys: u64 = 0
-
     if (pdpt_entry & PTE_PRESENT) == 0
-        # Allocate new PD
         pd_phys = vmm_alloc_table()
         if pd_phys == 0
-            return -1
-        # Set PDPT entry
+            return None
         vmm_set_entry(pdpt_phys, pdpti, pd_phys | PTE_PRESENT | PTE_WRITABLE | PTE_USER)
     else
         if (pdpt_entry & PTE_HUGE) != 0
-            return -1
+            return None
         pd_phys = pdpt_entry & PTE_ADDR_MASK
-        # If mapping a user page, ensure PDPT entry has USER bit
-        if need_user != 0 && (pdpt_entry & PTE_USER) == 0
+        if need_user != 0 and (pdpt_entry & PTE_USER) == 0
             vmm_set_entry(pdpt_phys, pdpti, pdpt_entry | PTE_USER)
 
-    var pd_entry: u64 = vmm_get_entry(pd_phys, pdi)
+    let pd_entry: u64 = vmm_get_entry(pd_phys, pdi)
     var pt_phys: u64 = 0
-
     if (pd_entry & PTE_PRESENT) == 0
-        # Allocate new PT
         pt_phys = vmm_alloc_table()
         if pt_phys == 0
-            return -1
-        # Set PD entry
+            return None
         vmm_set_entry(pd_phys, pdi, pt_phys | PTE_PRESENT | PTE_WRITABLE | PTE_USER)
     else
         if (pd_entry & PTE_HUGE) != 0
-            return -1
+            return None
         pt_phys = pd_entry & PTE_ADDR_MASK
-        # If mapping a user page, ensure PD entry has USER bit
-        if need_user != 0 && (pd_entry & PTE_USER) == 0
+        if need_user != 0 and (pd_entry & PTE_USER) == 0
             vmm_set_entry(pd_phys, pdi, pd_entry | PTE_USER)
+    Some(pt_phys)
+
+# Map a single 4KB page
+# Returns 0 on success, -1 on error (e.g., out of memory for page tables)
+pub fn vmm_map_page(vaddr: u64, paddr: u64, flags: u64) -> i32
+    let pti: u64 = vmm_pt_index(vaddr)
+    let need_user: u64 = flags & PTE_USER
+    let pt_phys: u64 = match vmm_leaf_table_make(vaddr, need_user)
+        Some(t) => t
+        None => return -1
 
     # Set the final page table entry
     let old_leaf: u64 = vmm_get_entry(pt_phys, pti)
@@ -868,46 +873,112 @@ pub fn vmm_map_page(vaddr: u64, paddr: u64, flags: u64) -> i32
     return 0
 
 # Unmap a single 4KB page
-# Returns the physical address that was mapped, or 0 if not mapped
+# Returns the physical address that was mapped, or 0 if not mapped. An
+# untouched demand page (PTE_DEMAND) is cleared too, and gives 0: it has no
+# frame.
 pub fn vmm_unmap_page(vaddr: u64) -> u64
-    let pml4i: u64 = vmm_pml4_index(vaddr)
-    let pdpti: u64 = vmm_pdpt_index(vaddr)
-    let pdi: u64 = vmm_pd_index(vaddr)
+    let pt_phys: u64 = match vmm_leaf_table_in(vmm_pml4_phys(), vaddr)
+        Some(t) => t
+        None => return 0
     let pti: u64 = vmm_pt_index(vaddr)
-
-    let pml4_entry: u64 = vmm_get_entry(vmm_pml4_phys(), pml4i)
-    if (pml4_entry & PTE_PRESENT) == 0
-        return 0
-
-    let pdpt_phys: u64 = pml4_entry & PTE_ADDR_MASK
-    let pdpt_entry: u64 = vmm_get_entry(pdpt_phys, pdpti)
-    if (pdpt_entry & PTE_PRESENT) == 0
-        return 0
-
-    if (pdpt_entry & PTE_HUGE) != 0
-        return 0
-
-    let pd_phys: u64 = pdpt_entry & PTE_ADDR_MASK
-    let pd_entry: u64 = vmm_get_entry(pd_phys, pdi)
-    if (pd_entry & PTE_PRESENT) == 0
-        return 0
-
-    if (pd_entry & PTE_HUGE) != 0
-        return 0
-
-    let pt_phys: u64 = pd_entry & PTE_ADDR_MASK
     let pt_entry: u64 = vmm_get_entry(pt_phys, pti)
     if (pt_entry & PTE_PRESENT) == 0
+        # Not present, so not in any TLB: no flush.
+        if (pt_entry & PTE_DEMAND) != 0
+            vmm_set_entry(pt_phys, pti, 0)
         return 0
 
-    let paddr: u64 = pt_entry & PTE_ADDR_MASK
-
-    # Clear the entry
     vmm_set_entry(pt_phys, pti, 0)
     vmm_pcid_changed(vmm_pcid_of(vmm_pml4_phys()))
     vmm_flush_tlb(vaddr)
+    return pt_entry & PTE_ADDR_MASK
 
-    return paddr
+# ============================================================================
+# Demand-paged anonymous memory
+# ============================================================================
+#
+# An anonymous mmap reserves its pages instead of committing them: each
+# leaf is written not present with PTE_DEMAND and the flags the page will
+# have. The first access faults (#PF, not present) and vmm_fault_in puts a
+# zeroed frame there; a syscall's user-pointer check does the same for a
+# buffer the process has not touched yet (mm/uptr.ritz). Pages nobody
+# touches cost their share of a page table and no frame.
+
+# Why a demand page could not be reserved or faulted in.
+pub enum DemandError
+    NoTable         # no frame for a page table on the way to the leaf
+    NoFrame         # no frame for the page itself
+    NotDemand       # vaddr holds no untouched demand page
+
+const WORDS_PER_PAGE: i64 = 512
+
+# Zero a frame through the physmap before any process can see it: a frame
+# comes back from pmm holding whatever its last owner left, often another
+# process's code or data. Writing it also drops any stale QEMU TCG
+# translation of the frame (a recycled code page).
+pub fn vmm_zero_frame(phys: u64)
+    let words: *u64 = phys_to_virt(phys) as *u64
+    for w in 0..WORDS_PER_PAGE
+        *(words + w) = 0
+
+# Reserve the 4 KiB page at vaddr in the walk PML4: a not-present leaf with
+# PTE_DEMAND and `flags` (less PTE_PRESENT), building the tables above it.
+# The leaf must be empty, as for vmm_map_page. NoTable when a table can't be
+# had or a huge page is on the way.
+pub fn vmm_reserve_demand_page(vaddr: u64, flags: u64) -> Result<(), DemandError>
+    let pt_phys: u64 = match vmm_leaf_table_make(vaddr, flags & PTE_USER)
+        Some(t) => t
+        None => return Err(DemandError.NoTable)
+    # Upper levels gaining PTE_USER is a permission change on present
+    # entries, which a TLB may hold (as vmm_map_page).
+    if (flags & PTE_USER) != 0
+        vmm_pcid_changed(vmm_pcid_of(vmm_pml4_phys()))
+        vmm_flush_tlb(vaddr)
+    let leaf: u64 = (flags & ~PTE_PRESENT & ~PTE_ADDR_MASK) | PTE_DEMAND
+    vmm_set_entry(pt_phys, vmm_pt_index(vaddr), leaf)
+    Ok(())
+
+# True when vaddr's leaf in the walk PML4 is in use: mapped, or reserved as
+# a demand page. A range of such pages is not free for a new mapping.
+pub fn vmm_leaf_in_use(vaddr: u64) -> bool
+    if vmm_virt_to_phys(vaddr) != 0
+        return true
+    vmm_is_demand_page(vaddr)
+
+# True when vaddr's leaf in the walk PML4 is an untouched demand page.
+pub fn vmm_is_demand_page(vaddr: u64) -> bool
+    let pt_phys: u64 = match vmm_leaf_table_in(vmm_pml4_phys(), vaddr)
+        Some(t) => t
+        None => return false
+    let pt_entry: u64 = vmm_get_entry(pt_phys, vmm_pt_index(vaddr))
+    (pt_entry & (PTE_PRESENT | PTE_DEMAND)) == PTE_DEMAND
+
+# Give the untouched demand page holding vaddr in the walk PML4 a zeroed
+# frame, mapped with the flags it was reserved with: the frame. Zeroed
+# through the physmap before it is mapped, so no process sees what its last
+# owner left. Two CPUs faulting the same page race on one compare-exchange
+# of the leaf: the loser frees its frame and returns the winner's.
+pub fn vmm_fault_in(vaddr: u64) -> Result<u64, DemandError>
+    let pt_phys: u64 = match vmm_leaf_table_in(vmm_pml4_phys(), vaddr)
+        Some(t) => t
+        None => return Err(DemandError.NotDemand)
+    let leaf: *u64 = phys_to_virt(pt_phys + vmm_pt_index(vaddr) * 8) as *u64
+    let reserved: u64 = atomic_load(leaf)
+    if (reserved & (PTE_PRESENT | PTE_DEMAND)) != PTE_DEMAND
+        return Err(DemandError.NotDemand)
+    let frame: u64 = pmm_alloc_page()
+    if frame == 0
+        return Err(DemandError.NoFrame)
+    vmm_zero_frame(frame)
+    # A not-present leaf is in no TLB, so the new one needs no flush.
+    let mapped: u64 = frame | (reserved & ~PTE_DEMAND) | PTE_PRESENT
+    let seen: u64 = atomic_cmpxchg(leaf, reserved, mapped)
+    if seen == reserved
+        return Ok(frame)
+    pmm_free_page(frame)
+    if (seen & PTE_PRESENT) != 0
+        return Ok(seen & PTE_ADDR_MASK)
+    Err(DemandError.NotDemand)
 
 # Replace the 2 MiB leaf at pd_phys[pdi] with a page table of 512 4 KiB pages
 # mapping the same frames with the same attributes. Returns 0, or -1 when no

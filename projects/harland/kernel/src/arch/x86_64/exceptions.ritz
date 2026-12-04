@@ -12,7 +12,8 @@ import io { halt_loop }
 import serial { StrView }
 import tty.console { tty_console_irq, tty_console_irq_kill }
 import drivers.i8042.kbd { i8042_irq, i8042_irq_eoi }
-import mm.vmm { vmm_debug_page_tables }
+import mm.vmm { vmm_debug_page_tables, vmm_fault_in }
+import mm.uptr { USER_SPACE_END }
 import drivers.msix { msix_dispatch }
 import drivers.usb.usb { usb_irq, usb_tick }
 import drivers.hda.hda { hda_irq, hda_tick }
@@ -219,6 +220,32 @@ fn read_cr2() -> u64
         movq %rax, (%rcx)
     return cr2
 
+const PF_VECTOR: u64 = 14
+# #PF error code bit 0 (P): set for a protection violation on a present
+# page, clear when the page was not present.
+const PF_ERR_PRESENT: u64 = 1
+const PAGE_OFFSET_MASK: u64 = 0xFFF
+
+# A #PF on an untouched demand page in the user half (mm/vmm.ritz,
+# "Demand-paged anonymous memory"), from the process or from the kernel
+# reaching a user buffer: the page gets its zeroed frame and the faulting
+# access is retried. False for any other fault, and when no frame is left,
+# which then takes the normal fault path (the process is killed).
+fn demand_page_fault(vector: u64, error_code: u64) -> bool
+    if vector != PF_VECTOR or (error_code & PF_ERR_PRESENT) != 0
+        return false
+    let addr: u64 = read_cr2()
+    if addr > USER_SPACE_END
+        return false
+    match vmm_fault_in(addr & ~PAGE_OFFSET_MASK)
+        Ok(_) => true
+        Err(e) =>
+            match e
+                NoFrame => klog("[fault] no free page for a demand page\n")
+                NoTable => pass
+                NotDemand => pass
+            false
+
 # The "[fault]" line for a user-mode exception. It must not print
 # "EXCEPTION" or "PANIC": the boot tests read those as a kernel failure.
 # The "sysret" boot self-test's expected fault resumes the test first
@@ -271,6 +298,9 @@ pub fn exception_handler(frame: *InterruptFrame)
     # clobber the live vector registers and resume after the INT3, so the
     # exit path's restore has to bring the process's own values back.
     if simd_trap_catch((*frame).vector, (*frame).cs)
+        return
+
+    if demand_page_fault((*frame).vector, (*frame).error_code)
         return
 
     # A #GP on the syscall exit's IRETQ to a non-canonical RIP is the

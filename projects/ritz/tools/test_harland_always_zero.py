@@ -26,6 +26,9 @@ from pathlib import Path
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from case_table import assert_rows  # noqa: E402
+
 pytestmark = pytest.mark.unit
 
 HARLAND = Path(__file__).resolve().parents[2] / "harland"
@@ -61,7 +64,7 @@ def _code_lines(path):
 # always-0 `-> i32` fns
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("src, want", [
+SCANNER_CASES = [
     ("fn f() -> i32\n    g()\n    return 0\n", ["f"]),
     ("fn f() -> i32\n    g()\n    0\n", ["f"]),
     ("fn f(x: bool) -> i32\n    if x\n        return 0\n    return 0\n", ["f"]),
@@ -71,9 +74,17 @@ def _code_lines(path):
     ("fn f() -> i64\n    return 0\n", []),             # i32 only
     ("extern fn f() -> i32\nfn h()\n    g()\n", []),
     ("pub fn f() -> i32  # note\n    return 0  # done\n", ["f"]),
-])
-def test_scanner_finds_fns_whose_every_result_is_zero(src, want):
-    assert [name for _, name in AZ.always_zero_fns(src)] == want
+    # a return in a match arm counts as one of its results
+    ("fn f() -> i32\n    let t = match g()\n        Some(t) => t\n        None => return -1\n    0\n", []),
+    ("fn f() -> i32\n    let t = match g()\n        Some(t) => t\n        None => return 0\n    0\n", ["f"]),
+]
+
+
+def test_scanner_finds_fns_whose_every_result_is_zero():
+    def check(src, want):
+        assert [name for _, name in AZ.always_zero_fns(src)] == want, src
+
+    assert_rows(check, [(src, (src, want)) for src, want in SCANNER_CASES])
 
 
 def test_always_zero_fns_are_only_the_allowed_ones():

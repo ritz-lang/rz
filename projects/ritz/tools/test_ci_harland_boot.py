@@ -306,7 +306,7 @@ BOOT_TESTS = (
     "cmdline", "vmm", "random", "crypto", "fde-layout", "fde-xts", "aes-ni", "higher-half", "heap", "ipc", "channel-close",
     "ipc-cap", "channel-debug-print",
     "munmap", "mmap-failure", "pmm-above-4g", "mmap-overlap", "mmap-cursor",
-    "mmap-driver-window",
+    "mmap-driver-window", "mmap-demand",
     "elf-loader", "clock-realtime", "sysret", "nmi-gs", "ist-nest", "nmi-nest", "cap-device", "shm-map", "shm-create", "block-key", "virtio-blk-read",
     "proc-create-init", "proc-pty-stress", "driver-enter", "driver-fault", "driver-preempt", "prof-sample", "simd-preempt", "simd-trap", "driver-reap", "drv-irq-wait", "drv-mmio-map", "drv-dma-alloc", "drv-dma-free", "console-poll", "shm-wait", "net-attach", "net-info", "shm-retire", "net-addr", "frame-ring", "spawn-pages", "drv-quiesce", "smp-user",
 )

@@ -102,8 +102,9 @@ def test_the_step_script_and_guest_keep_their_contract():
     step's timeout kills it, so the serial tail is printed.
 
     The script consumes out/ read-only, stages the dev-box inputs, boots the
-    guest program with the memory a cold ritz1 compile commits, reports what
-    the kernel had free, and decodes its log; the guest builds ritz1 with rz
+    guest program at the dev box's 2G, holds the boot's peak memory use (the
+    kernel's free pages at boot less its low water) to a budget, and decodes
+    its log; the guest builds ritz1 with rz
     and sends lines that each fit COM1's 4096-byte ring."""
     script = (REPO / SCRIPT).read_text()
     guest = GUEST.read_text()
@@ -137,7 +138,8 @@ def test_the_step_script_and_guest_keep_their_contract():
             "os_out.sh", "detect_accel", "src_layer.py", "--layer",
             ":/lib/ritz_start.o", ":/lib/linker_pie.ld",
             "run=/test/selfbuild_check", "selfbuild_copyout.py", "ritz1.harland",
-            "GUEST_MEM=6G", '-m "$GUEST_MEM"', "Free pages:", "-vga none")],
+            "GUEST_MEM=2G", '-m "$GUEST_MEM"', "Free pages:", "-vga none",
+            "[exit] free pages low water", "PEAK_BUDGET_MIB")],
         *[(f"guest {w}", (guest, w)) for w in (
             '"/bin/rz"', '"build"', '"/src/rz/projects/ritz/ritz1"',
             f"const LINE_BYTES: i64 = {LINE_BYTES}")],

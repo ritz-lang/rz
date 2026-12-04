@@ -36,7 +36,8 @@ ALLOWED = {
 }
 
 FN = re.compile(r"^(\s*)(?:pub\s+)?fn\s+(\w+)\s*\(.*\)\s*->\s*i32\s*(?:#.*)?$")
-RETURN = re.compile(r"^\s*return\b\s*(.*?)\s*(?:#.*)?$")
+# A `return` that starts a line, or ends a match arm (`None => return -1`).
+RETURN = re.compile(r"^\s*(?:\S.*=>\s*)?return\b\s*(.*?)\s*(?:#.*)?$")
 ZERO = re.compile(r"^\(?\s*0\s*\)?$")
 
 

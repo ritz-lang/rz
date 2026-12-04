@@ -7,10 +7,16 @@
 
 import klog { klog, klog_hex, klog_dec }
 import serial { StrView }
+import ritzlib.result { Result }
 import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_free_page, pmm_get_free_pages, pmm_fail_allocs_after, pmm_fail_allocs_off }
-import mm.vmm { PTE_PRESENT, PTE_WRITABLE, PTE_USER, DRV_RING_BASE, DRV_DMA_BASE, DRV_MMIO_BASE, vmm_map_page, vmm_unmap_page, vmm_virt_to_phys, vmm_nx_flag, phys_to_virt }
+import mm.vmm {
+    PTE_WRITABLE, PTE_USER, DRV_RING_BASE, DRV_DMA_BASE, DRV_MMIO_BASE,
+    DemandError, vmm_map_page, vmm_unmap_page, vmm_virt_to_phys, vmm_nx_flag,
+    vmm_zero_frame, vmm_reserve_demand_page, vmm_leaf_in_use, vmm_is_demand_page, vmm_fault_in
+}
 import fs.syscall { fs_process_pid, fs_process_mmap_next, fs_process_set_mmap_next }
 import syscall.errno { Errno }
+import mm.uptr { uptr_check_write }
 
 # ============================================================================
 # Memory Mapping (mmap/munmap)
@@ -20,8 +26,10 @@ import syscall.errno { Errno }
 #   sys_mmap(addr_hint, length, prot, flags) -> mapped_addr or -errno
 #   sys_munmap(addr, length) -> 0 or -errno
 #
-# We only support anonymous mappings (no file-backed mmap yet).
-# The kernel allocates physical pages and maps them into the process.
+# We only support anonymous mappings (no file-backed mmap yet). They are
+# demand-paged (mm/vmm.ritz, "Demand-paged anonymous memory"): mmap reserves
+# the range and each page gets a zeroed frame on its first touch, so a
+# program may reserve far more address space than it uses, as on Linux.
 
 # Protection flags (simplified - we always allow read)
 const PROT_READ: u64 = 1
@@ -87,22 +95,12 @@ fn mmap_cursor_pick(next: u64, num_pages: u64) -> u64
     while i < num_pages
         if addr >= USER_MMAP_END or num_pages > (USER_MMAP_END - addr) / PAGE_SIZE
             return addr
-        if vmm_virt_to_phys(addr + i * PAGE_SIZE) != 0
+        if vmm_leaf_in_use(addr + i * PAGE_SIZE)
             addr = addr + (i + 1) * PAGE_SIZE
             i = 0
         else
             i = i + 1
     return addr
-
-# Zero a freshly allocated frame through the physmap before any process can
-# see it: a frame comes back from pmm holding whatever its last owner left,
-# often another process's code or data (AGAST #4332).
-fn zero_user_frame(page_phys: u64)
-    let zero: *u64 = phys_to_virt(page_phys) as *u64
-    var w: i64 = 0
-    while w < 512
-        *(zero + w) = 0
-        w = w + 1
 
 # ============================================================================
 # User Stack Allocation Helper
@@ -131,7 +129,7 @@ pub fn alloc_user_stack() -> u64
             # Allocation failed - unmap what we've done so far
             unmap_user_pages(USER_STACK_BASE, i)
             return 0
-        zero_user_frame(phys_page)
+        vmm_zero_frame(phys_page)
 
         # Map page at USER_STACK_BASE + (i * PAGE_SIZE)
         let vaddr: u64 = USER_STACK_BASE + (i * PAGE_SIZE)
@@ -171,8 +169,8 @@ fn drv_window_overlaps(addr: u64, num_pages: u64) -> bool
 # mapped: the hint is then ignored, as on Linux, rather than mapped over
 # (#4114). A range outside the mmap region is left to sys_mmap_impl's
 # bounds check (NoMem), as before, and one overlapping the driver windows
-# to its window check (Inval): a hint there is refused, not moved. The PMM
-# never hands out page 0, so a 0 from vmm_virt_to_phys means unmapped.
+# to its window check (Inval): a hint there is refused, not moved. A page
+# reserved and not yet touched is taken too.
 fn mmap_hint_taken(addr: u64, num_pages: u64) -> bool
     if addr < USER_MMAP_START or addr >= USER_MMAP_END
         return false
@@ -182,16 +180,17 @@ fn mmap_hint_taken(addr: u64, num_pages: u64) -> bool
         return false
     var i: u64 = 0
     while i < num_pages
-        if vmm_virt_to_phys(addr + i * PAGE_SIZE) != 0
+        if vmm_leaf_in_use(addr + i * PAGE_SIZE)
             return true
         i = i + 1
     return false
 
-# Unmap and free `count` pages mapped at addr: a failed sys_mmap_impl's
-# rollback, so NoMem leaves no page behind (AGAST #3552), and the user
-# stack's teardown and allocation unwind. Each page was mapped to a frame
-# its caller allocated, so freeing exactly what vmm_unmap_page hands back
-# cannot free anything else. Page tables built stay, as with munmap.
+# Unmap and free `count` pages mapped or reserved at addr: a failed
+# sys_mmap_impl's rollback, so NoMem leaves no page behind (AGAST #3552),
+# and the user stack's teardown and allocation unwind. Each page was mapped
+# to a frame its caller allocated, or faulted in, so freeing exactly what
+# vmm_unmap_page hands back cannot free anything else. Page tables built
+# stay, as with munmap.
 fn unmap_user_pages(addr: u64, count: u64)
     var i: u64 = 0
     while i < count
@@ -264,7 +263,7 @@ fn sys_mmap_impl(addr_hint: u64, length: u64, prot: u64, flags: u64) -> i64
         return Errno.NoMem as i64
 
     # Compute page table flags from protection
-    var pte_flags: u64 = PTE_PRESENT | PTE_USER
+    var pte_flags: u64 = PTE_USER
     if (prot & PROT_WRITE) != 0
         pte_flags = pte_flags | PTE_WRITABLE
     if (prot & PROT_EXEC) == 0
@@ -279,28 +278,19 @@ fn sys_mmap_impl(addr_hint: u64, length: u64, prot: u64, flags: u64) -> i64
     if (flags & MAP_FIXED) != 0
         unmap_user_pages(map_addr, num_pages)
 
-    # Allocate, zero (through the physmap, before the user can see it) and
-    # map each page.
+    # Reserve each page; its frame comes on first touch. Only a page table
+    # can run out here.
     var i: u64 = 0
     while i < num_pages
-        let page_phys: u64 = pmm_alloc_page()
-        if page_phys == 0
-            klog("[mmap] ERROR: out of physical memory\n")
-            unmap_user_pages(map_addr, i)
-            return Errno.NoMem as i64
-
-        zero_user_frame(page_phys)
-
         let page_virt: u64 = map_addr + (i * PAGE_SIZE)
-        let result: i32 = vmm_map_page(page_virt, page_phys, pte_flags)
-        if result != 0
-            klog("[mmap] ERROR: failed to map page at 0x")
-            klog_hex(page_virt)
-            klog("\n")
-            pmm_free_page(page_phys)
-            unmap_user_pages(map_addr, i)
-            return Errno.NoMem as i64
-
+        match vmm_reserve_demand_page(page_virt, pte_flags)
+            Ok(_) => pass
+            Err(_) =>
+                klog("[mmap] ERROR: no page table for 0x")
+                klog_hex(page_virt)
+                klog("\n")
+                unmap_user_pages(map_addr, i)
+                return Errno.NoMem as i64
         i = i + 1
 
     if kernel_chose
@@ -352,11 +342,11 @@ fn sys_munmap_impl(addr: u64, length: u64) -> i64
         let page_virt: u64 = addr + (i * PAGE_SIZE)
 
         # vmm_unmap_page returns the physical address that WAS mapped, or 0
-        # if nothing was -- not a 0=success status. Treating it as a status
-        # (through an i32 that truncated it) meant no page was ever freed
-        # (#1443). Every page in the mmap region comes from sys_mmap_impl's
-        # pmm_alloc_page and nothing else maps it, so freeing exactly what
-        # was unmapped cannot double-free.
+        # if nothing was (an untouched demand page included) -- not a
+        # 0=success status. Treating it as a status (through an i32 that
+        # truncated it) meant no page was ever freed (#1443). Every page in
+        # the mmap region is a frame vmm_fault_in gave it and nothing else
+        # maps it, so freeing exactly what was unmapped cannot double-free.
         let unmapped_phys: u64 = vmm_unmap_page(page_virt)
         if unmapped_phys != 0
             pmm_free_page(unmapped_phys)
@@ -372,7 +362,8 @@ fn sys_munmap_impl(addr: u64, length: u64) -> i64
 # sys_munmap_impl once read vmm_unmap_page's u64 physical address into an
 # i32 and tested it as a 0=success status, so it never freed a page (except
 # one whose address truncated to 0). This maps MUNMAP_TEST_PAGES pages,
-# unmaps them and checks the PMM free count is back where it started.
+# touches each (vmm_fault_in, as the first access would), unmaps them and
+# checks the PMM free count is back where it started.
 #
 # Runs from postinit_self_tests on the kernel PML4, before any process
 # exists, with interrupts off: nothing else allocates in between, so the
@@ -381,6 +372,22 @@ fn sys_munmap_impl(addr: u64, length: u64) -> i64
 # leaf pages only), so a warm-up mmap/munmap builds them first and the
 # measured round trip allocates leaf pages only.
 const MUNMAP_TEST_PAGES: u64 = 8
+
+# Give each of `pages` demand pages at addr its frame, as the first touch
+# would: true when every one got one.
+fn fault_in_pages(addr: u64, pages: u64) -> bool
+    for i in 0..pages
+        match vmm_fault_in(addr + i * PAGE_SIZE)
+            Ok(_) => pass
+            Err(_) => return false
+    true
+
+# True when any of `pages` pages at addr is mapped or reserved.
+fn any_page_in_use(addr: u64, pages: u64) -> bool
+    for i in 0..pages
+        if vmm_leaf_in_use(addr + i * PAGE_SIZE)
+            return true
+    false
 
 # Returns true when every page came back, false (after saying why) if not.
 pub fn munmap_self_test() -> bool
@@ -399,6 +406,7 @@ pub fn munmap_self_test() -> bool
     if sys_mmap_impl(USER_MMAP_START, length, prot, flags) != USER_MMAP_START as i64
         klog("  munmap test FAILED: mmap failed\n")
         return false
+    let touched_ok: bool = fault_in_pages(USER_MMAP_START, MUNMAP_TEST_PAGES)
     let mapped: u64 = pmm_get_free_pages()
     let munmap_result: i64 = sys_munmap_impl(USER_MMAP_START, length)
     let after: u64 = pmm_get_free_pages()
@@ -411,13 +419,13 @@ pub fn munmap_self_test() -> bool
     klog_dec(after)
     klog("\n")
 
-    if before - mapped != MUNMAP_TEST_PAGES
-        klog("  munmap test FAILED: mmap did not take exactly the pages it mapped\n")
+    if not touched_ok or before - mapped != MUNMAP_TEST_PAGES
+        klog("  munmap test FAILED: touching the pages did not take exactly one frame each\n")
         return false
     if munmap_result != 0 or after != before
         klog("  munmap test FAILED: munmap did not free the pages it unmapped\n")
         return false
-    if vmm_virt_to_phys(USER_MMAP_START) != 0
+    if any_page_in_use(USER_MMAP_START, MUNMAP_TEST_PAGES)
         klog("  munmap test FAILED: page still mapped after munmap\n")
         return false
     klog("  munmap test PASSED!\n")
@@ -428,32 +436,29 @@ pub fn munmap_self_test() -> bool
 # ============================================================================
 #
 # sys_mmap_impl once returned NoMem from page i with pages 0..i-1 still
-# mapped and allocated. OOM injection (pmm_fail_allocs_after) reaches both
-# failure points; each case checks NoMem came back, the PMM free count is
-# unchanged and no page of the range is left mapped.
+# mapped and allocated. mmap allocates only page tables (each page's frame
+# comes on first touch), so the one failure point is a page table: OOM
+# injection (pmm_fail_allocs_after) reaches it, and the case checks NoMem
+# came back, the PMM free count is unchanged and no page of the range is
+# left mapped or reserved.
 #
 # Runs after munmap_self_test, on the same terms: kernel PML4, no process,
 # interrupts off. That test built the PT covering USER_MMAP_START's first
-# 2 MiB, and nothing maps the next 2 MiB, so:
-#   - data page:  8 pages at USER_MMAP_START with 5 allocations allowed:
-#                 page 5's pmm_alloc_page fails.
-#   - page table: 8 pages at USER_MMAP_START + 2 MiB - 4 pages with 5
-#                 allowed: pages 0-3 land in the existing PT, page 4's data
-#                 page is the 5th allocation and the new PT vmm_map_page
-#                 needs for it is the 6th, so vmm_map_page fails.
+# 2 MiB, and nothing maps the next 2 MiB, so 8 pages at USER_MMAP_START +
+# 2 MiB - 4 pages with no allocation allowed reserve pages 0-3 in the
+# existing PT, and page 4 needs a new one, which fails.
 const MMAP_FAIL_TEST_PAGES: u64 = 8
-const MMAP_FAIL_TEST_BUDGET: u64 = 5
 const MMAP_PT_SPAN: u64 = 0x200000     # 2 MiB: what one PT maps
 
-# One case: mmap MMAP_FAIL_TEST_PAGES at addr with MMAP_FAIL_TEST_BUDGET
-# allocations allowed. True when it failed cleanly.
+# One case: mmap MMAP_FAIL_TEST_PAGES at addr with no allocation allowed.
+# True when it failed cleanly.
 fn mmap_fail_case(name: StrView, addr: u64) -> bool
     let flags: u64 = MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED
     let prot: u64 = PROT_READ | PROT_WRITE
     let length: u64 = MMAP_FAIL_TEST_PAGES * PAGE_SIZE
 
     let before: u64 = pmm_get_free_pages()
-    pmm_fail_allocs_after(MMAP_FAIL_TEST_BUDGET)
+    pmm_fail_allocs_after(0)
     let result: i64 = sys_mmap_impl(addr, length, prot, flags)
     pmm_fail_allocs_off()
     let after: u64 = pmm_get_free_pages()
@@ -472,13 +477,7 @@ fn mmap_fail_case(name: StrView, addr: u64) -> bool
         if result == addr as i64
             sys_munmap_impl(addr, length)
         return false
-    var still_mapped: bool = false
-    var i: u64 = 0
-    while i < MMAP_FAIL_TEST_PAGES
-        if vmm_virt_to_phys(addr + i * PAGE_SIZE) != 0
-            still_mapped = true
-        i = i + 1
-    if still_mapped
+    if any_page_in_use(addr, MMAP_FAIL_TEST_PAGES)
         klog("  mmap failure test FAILED: a page is still mapped after NoMem\n")
         return false
     if after != before
@@ -486,12 +485,10 @@ fn mmap_fail_case(name: StrView, addr: u64) -> bool
         return false
     return true
 
-# Returns true when both failure points roll back, false (after saying why)
-# if not.
+# Returns true when a failed page table rolls back, false (after saying
+# why) if not.
 pub fn mmap_failure_self_test() -> bool
     klog("\nTesting mmap rollback on out-of-memory...\n")
-    if not mmap_fail_case("data page", USER_MMAP_START)
-        return false
     let pt_addr: u64 = USER_MMAP_START + MMAP_PT_SPAN - 4 * PAGE_SIZE
     if not mmap_fail_case("page table", pt_addr)
         return false
@@ -514,9 +511,12 @@ pub fn mmap_failure_self_test() -> bool
 # nothing mapped. With no process the hint's fallback has no cursor and
 # returns Srch, which takes nothing; what matters is that the live pages are
 # untouched. Both overlaps are partial: the live mapping is the last
-# MMAP_OVERLAP_LIVE pages of the MMAP_OVERLAP_PAGES-page range.
+# MMAP_OVERLAP_LIVE pages of the MMAP_OVERLAP_PAGES-page range, and only
+# its last MMAP_OVERLAP_TOUCHED pages have frames. The hint stops short of
+# those, so the live pages it overlaps are reserved and never touched.
 const MMAP_OVERLAP_PAGES: u64 = 8
 const MMAP_OVERLAP_LIVE: u64 = 4
+const MMAP_OVERLAP_TOUCHED: u64 = 2
 
 # Returns true when neither overlap leaked or clobbered a page, false
 # (after saying why) if not.
@@ -533,11 +533,16 @@ pub fn mmap_overlap_self_test() -> bool
     if sys_mmap_impl(live, MMAP_OVERLAP_LIVE * PAGE_SIZE, prot, fixed) != live as i64
         klog("  mmap overlap test FAILED: mapping the live pages failed\n")
         return false
-    let live_phys: u64 = vmm_virt_to_phys(live)
+    let touched: u64 = live + (MMAP_OVERLAP_LIVE - MMAP_OVERLAP_TOUCHED) * PAGE_SIZE
+    if not fault_in_pages(touched, MMAP_OVERLAP_TOUCHED)
+        klog("  mmap overlap test FAILED: touching the live pages failed\n")
+        return false
+    let live_phys: u64 = vmm_virt_to_phys(touched)
     let held: u64 = pmm_get_free_pages()
 
-    # Hint over the live pages: must not map at the hint.
-    let hinted: i64 = sys_mmap_impl(addr, length, prot, hint)
+    # Hint over the untouched live pages: must not map at the hint.
+    let hint_len: u64 = (MMAP_OVERLAP_PAGES - MMAP_OVERLAP_TOUCHED) * PAGE_SIZE
+    let hinted: i64 = sys_mmap_impl(addr, hint_len, prot, hint)
     let after_hint: u64 = pmm_get_free_pages()
     klog("  hint: result=0x")
     klog_hex(hinted as u64)
@@ -552,11 +557,13 @@ pub fn mmap_overlap_self_test() -> bool
     if after_hint != held
         klog("  mmap overlap test FAILED: refused hint changed the free count\n")
         return false
-    if vmm_virt_to_phys(addr) != 0 or vmm_virt_to_phys(live) != live_phys
+    let live_kept: bool = vmm_is_demand_page(live) and vmm_virt_to_phys(touched) == live_phys
+    if vmm_leaf_in_use(addr) or not live_kept
         klog("  mmap overlap test FAILED: hint touched the live mapping\n")
         return false
 
-    # MAP_FIXED over the live pages: replaces them, freeing the old ones.
+    # MAP_FIXED over the live pages: replaces them, freeing the touched ones
+    # and taking no frame for the new range.
     let replaced: i64 = sys_mmap_impl(addr, length, prot, fixed)
     let after_fixed: u64 = pmm_get_free_pages()
     klog("  MAP_FIXED: free pages base=")
@@ -567,7 +574,7 @@ pub fn mmap_overlap_self_test() -> bool
     if replaced != addr as i64
         klog("  mmap overlap test FAILED: MAP_FIXED over a live mapping failed\n")
         return false
-    if base - after_fixed != MMAP_OVERLAP_PAGES
+    if after_fixed != base
         klog("  mmap overlap test FAILED: MAP_FIXED leaked the pages it replaced\n")
         return false
 
@@ -591,7 +598,7 @@ pub fn mmap_overlap_self_test() -> bool
 # process, interrupts off, nothing mapped under USER_MMAP_START. There is no
 # process, so the test passes cursor values to mmap_cursor_pick directly.
 # The live mapping is MMAP_CURSOR_LIVE pages, MMAP_CURSOR_GAP pages past
-# USER_MMAP_START:
+# USER_MMAP_START, reserved and never touched (a demand page is in use too):
 #   - a range that fits in the gap is placed at the cursor;
 #   - a range that would overlap the live pages starts just after them;
 #   - a cursor inside the live pages moves just past them;
@@ -739,9 +746,8 @@ pub fn mmap_driver_window_self_test() -> bool
         klog("  mmap driver-window test FAILED: a range ending at the window was refused\n")
         ok = false
     if ok
-        let below_phys: u64 = vmm_virt_to_phys(below)
         ok = munmap_window_case("from below", below, MMAP_WINDOW_BELOW + 1)
-        if ok and vmm_virt_to_phys(below) != below_phys
+        if ok and not vmm_is_demand_page(below)
             klog("  mmap driver-window test FAILED: refused munmap unmapped the pages below\n")
             ok = false
         unmap_user_pages(below, MMAP_WINDOW_BELOW)
@@ -753,6 +759,123 @@ pub fn mmap_driver_window_self_test() -> bool
     if not ok
         return false
     klog("  mmap driver-window test PASSED!\n")
+    return true
+
+# ============================================================================
+# Boot self-test: anonymous mmap is demand-paged
+# ============================================================================
+#
+# mmap reserves a range; each page's frame comes on its first touch. Runs
+# after mmap_driver_window_self_test, on the same terms: kernel PML4, no
+# process, interrupts off, the PT under USER_MMAP_START built and nothing
+# mapped there.
+#   - A MMAP_DEMAND_BIG reservation in an unused GiB takes its page tables
+#     and no frame.
+#   - MMAP_DEMAND_PAGES pages at USER_MMAP_START map nothing and take no frame.
+#   - A kernel write to one and a read of another each fault and get one
+#     zeroed frame (exceptions.ritz demand_page_fault); the rest stay
+#     reserved.
+#   - A syscall's user-pointer check of an untouched page gives it its frame.
+#   - With no frame left, vmm_fault_in is NoFrame and the page stays reserved.
+#   - munmap gives back every frame and leaves nothing reserved.
+# The big reservation's page tables stay, as munmap's do.
+const MMAP_DEMAND_PAGES: u64 = 8
+const MMAP_DEMAND_BIG: u64 = 0x4000000                 # 64 MiB
+const MMAP_DEMAND_BIG_AT: u64 = USER_MMAP_START + 0x40000000   # the next GiB
+const MMAP_DEMAND_BIG_TABLES: u64 = 33                 # a PD and 32 PTs
+const MMAP_DEMAND_MARK: u64 = 0x5A5A_5A5A_5A5A_5A5A
+
+fn demand_fail(why: StrView) -> bool
+    klog("  mmap demand test FAILED: ")
+    klog(why)
+    klog("\n")
+    false
+
+# The big reservation: true when it took page tables only.
+fn demand_big_case() -> bool
+    let fixed: u64 = MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED
+    let before: u64 = pmm_get_free_pages()
+    let prot: u64 = PROT_READ | PROT_WRITE
+    if sys_mmap_impl(MMAP_DEMAND_BIG_AT, MMAP_DEMAND_BIG, prot, fixed) != MMAP_DEMAND_BIG_AT as i64
+        return demand_fail("the 64 MiB reservation failed")
+    let reserved: u64 = pmm_get_free_pages()
+    sys_munmap_impl(MMAP_DEMAND_BIG_AT, MMAP_DEMAND_BIG)
+    klog("  64 MiB reservation: free pages before=")
+    klog_dec(before)
+    klog(" reserved=")
+    klog_dec(reserved)
+    klog("\n")
+    if before - reserved > MMAP_DEMAND_BIG_TABLES
+        return demand_fail("a reservation took more than its page tables")
+    true
+
+# The small range at addr, reserved: each step of the first touch.
+fn demand_touch_cases(addr: u64) -> bool
+    let before: u64 = pmm_get_free_pages()
+    let written: u64 = addr + 2 * PAGE_SIZE
+    let read: u64 = addr + 3 * PAGE_SIZE
+    let checked: u64 = addr + 4 * PAGE_SIZE
+    let starved: u64 = addr + 5 * PAGE_SIZE
+
+    volatile_store(written as *u64, MMAP_DEMAND_MARK)
+    if volatile_load(written as *u64) != MMAP_DEMAND_MARK or vmm_virt_to_phys(written) == 0
+        return demand_fail("a kernel write did not fault its page in")
+    if volatile_load((read + PAGE_SIZE - 8) as *u64) != 0 or vmm_virt_to_phys(read) == 0
+        return demand_fail("a kernel read did not fault in a zeroed page")
+    if before - pmm_get_free_pages() != 2
+        return demand_fail("two touches did not take exactly two frames")
+    if not vmm_is_demand_page(addr) or not vmm_is_demand_page(addr + PAGE_SIZE)
+        return demand_fail("a touch mapped a page it did not touch")
+
+    if uptr_check_write(checked as *u8, PAGE_SIZE) != 0 or vmm_virt_to_phys(checked) == 0
+        return demand_fail("a user-pointer check did not fault its page in")
+
+    let held: u64 = pmm_get_free_pages()
+    pmm_fail_allocs_after(0)
+    let starved_result: Result<u64, DemandError> = vmm_fault_in(starved)
+    pmm_fail_allocs_off()
+    match starved_result
+        Ok(_) => return demand_fail("a fault-in with no frame left succeeded")
+        Err(e) =>
+            match e
+                NoFrame => pass
+                NoTable => return demand_fail("a starved fault-in was NoTable")
+                NotDemand => return demand_fail("a starved fault-in was NotDemand")
+    if pmm_get_free_pages() != held or not vmm_is_demand_page(starved)
+        return demand_fail("a starved fault-in changed the page or the free count")
+    match vmm_fault_in(written)
+        Ok(_) => return demand_fail("a mapped page faulted in again")
+        Err(_) => pass
+    true
+
+# Returns true when every case holds, false (after saying why) if not.
+pub fn mmap_demand_self_test() -> bool
+    klog("\nTesting anonymous mmap is demand-paged...\n")
+    if not demand_big_case()
+        return false
+    let fixed: u64 = MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED
+    let addr: u64 = USER_MMAP_START
+    let length: u64 = MMAP_DEMAND_PAGES * PAGE_SIZE
+    let base: u64 = pmm_get_free_pages()
+    if sys_mmap_impl(addr, length, PROT_READ | PROT_WRITE, fixed) != addr as i64
+        return demand_fail("mmap failed")
+    var ok: bool = true
+    if pmm_get_free_pages() != base
+        ok = demand_fail("mmap took a frame")
+    for i in 0..MMAP_DEMAND_PAGES
+        let page: u64 = addr + i * PAGE_SIZE
+        if ok and (vmm_virt_to_phys(page) != 0 or not vmm_is_demand_page(page))
+            ok = demand_fail("mmap mapped a page instead of reserving it")
+    if ok
+        ok = demand_touch_cases(addr)
+    sys_munmap_impl(addr, length)
+    if ok and pmm_get_free_pages() != base
+        ok = demand_fail("munmap did not give back every frame")
+    if ok and any_page_in_use(addr, MMAP_DEMAND_PAGES)
+        ok = demand_fail("munmap left a page mapped or reserved")
+    if not ok
+        return false
+    klog("  mmap demand test PASSED!\n")
     return true
 
 # ============================================================================
