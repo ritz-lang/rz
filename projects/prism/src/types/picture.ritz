@@ -18,6 +18,9 @@ const FRAC_HALF: i64 = 128
 const FRAC_MASK: i64 = 255
 # A whole weight in the bilinear sum: two weights multiply to 16 bits.
 const WEIGHT_ONE: u32 = 256
+const WEIGHT_BITS: u64 = 16
+# Where red sits in a packed red-and-blue word.
+const LANE_BITS: u64 = 32
 # Bytes per pixel of an RGBA8 image.
 const RGBA_BYTES: i64 = 4
 
@@ -33,8 +36,9 @@ impl Picture
         let w: i64 = if width < 0 then 0 else width
         let h: i64 = if height < 0 then 0 else height
         var pix: Vec<u32> = vec_zeroed<u32>(w * h)
-        for i in 0..w * h
-            pix.set(i, rgb)
+        if rgb != 0
+            for i in 0..w * h
+                pix[i] = rgb
         Picture { width: w, height: h, pix: pix }
 
     # A picture over `pix`, which holds exactly width * height pixels: None
@@ -54,7 +58,7 @@ impl Picture
             let r: u32 = rgba[at] as u32
             let g: u32 = rgba[at + 1] as u32
             let b: u32 = rgba[at + 2] as u32
-            pic.pix.set(i, (r << 16) | (g << 8) | b)
+            pic.pix[i] = (r << 16) | (g << 8) | b
         pic
 
     # A copy of the picture in a buffer of its own.
@@ -170,22 +174,46 @@ pub fn cover_picture(src: @Picture, cover: @Cover) -> Picture
     for x in 0..w
         let fx: i64 = cover.src_x_fixed(x)
         let lo: i64 = min_i64(fx >> FRAC_BITS, src.width - 1)
-        col_lo.set(x, lo)
-        col_hi.set(x, min_i64(lo + 1, src.width - 1))
-        col_frac.set(x, (fx & FRAC_MASK) as u32)
+        col_lo[x] = lo
+        col_hi[x] = min_i64(lo + 1, src.width - 1)
+        col_frac[x] = (fx & FRAC_MASK) as u32
+    # Each row blends its two source rows first, every source column at
+    # once, then each screen column blends two of those. Nothing is rounded
+    # before the final shift, so the order of the two blends doesn't change
+    # a pixel.
+    var mid_rb: Vec<u64> = vec_zeroed<u64>(src.width)
+    var mid_g: Vec<u32> = vec_zeroed<u32>(src.width)
     var pix: Vec<u32> = vec_zeroed<u32>(w * h)
+    # Views of the tables, held in registers across the loops below.
+    let lo_of: [i64] = col_lo[0..w]
+    let hi_of: [i64] = col_hi[0..w]
+    let frac_of: [u32] = col_frac[0..w]
+    let rbs: [u64] = mid_rb[0..src.width]
+    let greens: [u32] = mid_g[0..src.width]
     for y in 0..h
         let fy: i64 = cover.src_y_fixed(y)
         let top_y: i64 = min_i64(fy >> FRAC_BITS, src.height - 1)
         let top: [u32] = src.row(top_y)
         let bottom: [u32] = src.row(min_i64(top_y + 1, src.height - 1))
         let wy: u32 = (fy & FRAC_MASK) as u32
+        let iwy: u32 = WEIGHT_ONE - wy
+        for sx in 0..src.width
+            let t: u32 = top[sx]
+            let b: u32 = bottom[sx]
+            rbs[sx] = red_blue(t) * iwy as u64 + red_blue(b) * wy as u64
+            greens[sx] = green(t) * iwy + green(b) * wy
+        let out: [u32] = pix[(y * w)..((y + 1) * w)]
         for x in 0..w
-            let lo: i64 = col_lo.get(x)
-            let hi: i64 = col_hi.get(x)
-            let wx: u32 = col_frac.get(x)
-            let p: u32 = bilinear(top[lo], top[hi], bottom[lo], bottom[hi], wx, wy)
-            pix.set(y * w + x, p)
+            let lo: i64 = lo_of[x]
+            let hi: i64 = hi_of[x]
+            let wx: u32 = frac_of[x]
+            let iwx: u32 = WEIGHT_ONE - wx
+            let rb: u64 = rbs[lo] * iwx as u64 + rbs[hi] * wx as u64
+            let g: u32 = greens[lo] * iwx + greens[hi] * wx
+            let r_byte: u32 = ((rb >> (LANE_BITS + WEIGHT_BITS)) & 0xFF) as u32
+            let g_byte: u32 = (g >> WEIGHT_BITS as u32) & 0xFF
+            let b_byte: u32 = ((rb >> WEIGHT_BITS) & 0xFF) as u32
+            out[x] = (r_byte << 16) | (g_byte << 8) | b_byte
     Picture { width: w, height: h, pix: pix }
 
 # `fg` over `bg` at opacity `alpha` (0 clear, 255 opaque), both 0x00RRGGBB.
@@ -204,22 +232,14 @@ fn to_source(s: i64, num: i64, den: i64) -> i64
     let fixed: i64 = ((2 * s + 1) * den * FRAC_ONE) / (2 * num) - FRAC_HALF
     if fixed < 0 then 0 else fixed
 
-# The four neighbours weighted by the fractions toward the right (wx) and
-# the bottom (wy), each channel on its own.
-fn bilinear(tl: u32, tr: u32, bl: u32, br: u32, wx: u32, wy: u32) -> u32
-    let r: u32 = blend_channel(tl, tr, bl, br, wx, wy, 16)
-    let g: u32 = blend_channel(tl, tr, bl, br, wx, wy, 8)
-    let b: u32 = blend_channel(tl, tr, bl, br, wx, wy, 0)
-    (r << 16) | (g << 8) | b
+# A pixel's red and blue, each in a 32-bit lane of one word (red high), so
+# one multiply weights both. Each lane holds the 24 bits two weightings of
+# a byte need.
+fn red_blue(rgb: u32) -> u64
+    ((((rgb >> 16) & 0xFF) as u64) << LANE_BITS) | ((rgb & 0xFF) as u64)
 
-# One channel, at bit `shift`, of the bilinear sample: a value 0..255.
-fn blend_channel(tl: u32, tr: u32, bl: u32, br: u32, wx: u32, wy: u32, shift: u32) -> u32
-    let top: u32 = channel(tl, shift) * (WEIGHT_ONE - wx) + channel(tr, shift) * wx
-    let bottom: u32 = channel(bl, shift) * (WEIGHT_ONE - wx) + channel(br, shift) * wx
-    (top * (WEIGHT_ONE - wy) + bottom * wy) >> 16
-
-fn channel(rgb: u32, shift: u32) -> u32
-    (rgb >> shift) & 0xFF
+fn green(rgb: u32) -> u32
+    (rgb >> 8) & 0xFF
 
 fn min_i64(a: i64, b: i64) -> i64
     if a < b then a else b

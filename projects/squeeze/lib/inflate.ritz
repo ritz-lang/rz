@@ -1,29 +1,42 @@
 # lib/inflate.ritz - Deflate decompression (RFC 1951)
 #
-# Implements the INFLATE algorithm for decompressing Deflate streams.
+# A deflate stream is a run of blocks, each with a 3-bit header: BFINAL (1 if
+# this is the last block) and BTYPE (00 stored, 01 fixed Huffman, 10 dynamic
+# Huffman, 11 reserved).
 #
-# Deflate block types:
-# - Type 0: Stored (no compression)
-# - Type 1: Fixed Huffman codes
-# - Type 2: Dynamic Huffman codes
-#
-# Block header format (3 bits):
-# - BFINAL (1 bit): 1 if this is the last block
-# - BTYPE (2 bits): 00=stored, 01=fixed, 10=dynamic, 11=reserved
+# `inflate_bytes` decodes a whole stream into a `Vec<u8>` that grows in
+# place up to a caller's limit. Bits come through a 64-bit window that
+# is refilled a byte at a time, so one refill covers a whole length/distance
+# pair; each Huffman code is resolved by the 9-bit lookup of huffman.ritz and
+# only a longer code is walked bit by bit.
 #
 # API:
-# - inflate(input, input_len, output, output_cap) -> bytes written or error
+# - inflate_bytes(input, limit) -> Result<Vec<u8>, DeflateError>
+# - inflate(input, input_len, output, output_cap) -> bytes written or
+#   INFLATE_ERR_*: the fixed-buffer form the streaming readers use.
 
-import ritzlib.sys
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr }
 
-import bits
 import huffman
 
 
 # ============================================================================
-# Constants
+# Errors
 # ============================================================================
 
+# Why a deflate stream did not decode.
+pub enum DeflateError
+    InvalidBlock                # a block header names the reserved type
+    Truncated                   # the input ended before the stream did
+    NlenMismatch                # a stored block's NLEN is not ~LEN
+    OutputFull                  # the output would pass the caller's limit
+    InvalidCode                 # a Huffman table or code is invalid
+    InvalidDistance             # a back-reference points before the output
+    OutOfMemory                 # the output buffer could not be grown
+
+# The codes `inflate` returns, one per DeflateError.
 pub const INFLATE_OK: i64 = 0
 pub const INFLATE_ERR_INVALID_BLOCK: i64 = -1
 pub const INFLATE_ERR_TRUNCATED: i64 = -2
@@ -32,64 +45,60 @@ pub const INFLATE_ERR_OUTPUT_FULL: i64 = -4
 pub const INFLATE_ERR_INVALID_CODE: i64 = -5
 pub const INFLATE_ERR_INVALID_DISTANCE: i64 = -6
 
-const DEFLATE_BLOCK_STORED: i32 = 0
-const DEFLATE_BLOCK_FIXED: i32 = 1
-const DEFLATE_BLOCK_DYNAMIC: i32 = 2
+impl DeflateError
+    # The INFLATE_ERR_* code `inflate` reports for this failure. A buffer
+    # that cannot be grown is the caller's buffer being too small.
+    pub fn code(self: DeflateError) -> i64
+        match self
+            DeflateError.InvalidBlock => INFLATE_ERR_INVALID_BLOCK
+            DeflateError.Truncated => INFLATE_ERR_TRUNCATED
+            DeflateError.NlenMismatch => INFLATE_ERR_NLEN_MISMATCH
+            DeflateError.OutputFull => INFLATE_ERR_OUTPUT_FULL
+            DeflateError.InvalidCode => INFLATE_ERR_INVALID_CODE
+            DeflateError.InvalidDistance => INFLATE_ERR_INVALID_DISTANCE
+            DeflateError.OutOfMemory => INFLATE_ERR_OUTPUT_FULL
 
-# Window size for LZ77 back-references
-const WINDOW_SIZE: i32 = 32768  # 32KB
+
+# ============================================================================
+# Constants
+# ============================================================================
+
+const DEFLATE_BLOCK_STORED: u32 = 0
+const DEFLATE_BLOCK_FIXED: u32 = 1
+const DEFLATE_BLOCK_DYNAMIC: u32 = 2
+
+const END_OF_BLOCK: i32 = 256
+const FIRST_LENGTH_SYMBOL: i32 = 257
+const LENGTH_CODES: i32 = 29
+const DISTANCE_CODES: i32 = 30
+
+# The first output buffer is EXPECTED_RATIO times the input, at least
+# MIN_OUTPUT_CAPACITY bytes.
+const EXPECTED_RATIO: i64 = 4
+const MIN_OUTPUT_CAPACITY: i64 = 256
+
+# The window holds at most 64 bits; a byte is loaded while 8 more fit.
+const WINDOW_BITS: i64 = 64
+const BYTE_BITS: i64 = 8
+
+# The lookup index is the window's low HUFFMAN_LOOKUP_BITS bits.
+const LOOKUP_MASK: u64 = 511
+const ENTRY_SYMBOL_MASK: u32 = 0xFFFF
+const ENTRY_LENGTH_SHIFT: u32 = 16
+const ENTRY_LENGTH_MASK: u32 = 0xFF
 
 # Code length code order (RFC 1951 Section 3.2.7)
 const CODE_LENGTH_ORDER: [19]i32 = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
 ]
 
+# The code-length alphabet's repeat symbols (RFC 1951 Section 3.2.7).
+const REPEAT_PREVIOUS: i32 = 16             # the previous length 3-6 times
+const REPEAT_ZERO_SHORT: i32 = 17           # zero 3-10 times
+const REPEAT_ZERO_LONG: i32 = 18            # zero 11-138 times
 
-# ============================================================================
-# Huffman Table Pair (litlen + distance)
-# ============================================================================
-
-struct HuffTables
-    litlen: @HuffmanTable
-    dist: @HuffmanTable
-
-
-# ============================================================================
-# Fixed Huffman Tables (Type 1)
-# ============================================================================
-
-# Deflate fixed literal/length code lengths (RFC 1951 Section 3.2.6):
-#   0-143:   8 bits
-#   144-255: 9 bits
-#   256-279: 7 bits
-#   280-287: 8 bits
-var g_fixed_litlen_lengths: [288]u8
-var g_fixed_litlen_table: HuffmanTable
-var g_fixed_dist_lengths: [32]u8
-var g_fixed_dist_table: HuffmanTable
-var g_fixed_tables_init: i32 = 0
-
-fn init_fixed_huffman_tables()
-    if g_fixed_tables_init != 0
-        return
-
-    # Code lengths come from the one fixed-code source (huffman.ritz)
-    huffman_fixed_litlen_lengths(@g_fixed_litlen_lengths[0])
-    huffman_build_decode_table(@g_fixed_litlen_table, @g_fixed_litlen_lengths[0], 288)
-
-    huffman_fixed_dist_lengths(@g_fixed_dist_lengths[0])
-    huffman_build_decode_table(@g_fixed_dist_table, @g_fixed_dist_lengths[0], 32)
-
-    g_fixed_tables_init = 1
-    return
-
-
-# ============================================================================
-# Length and Distance Extra Bits Tables
-# ============================================================================
 
 # Length codes 257-285 map to lengths 3-258
-# Base length for each code
 const LENGTH_BASE: [29]i32 = [
     3, 4, 5, 6, 7, 8, 9, 10,      # 257-264
     11, 13, 15, 17,               # 265-268
@@ -100,8 +109,7 @@ const LENGTH_BASE: [29]i32 = [
     258                           # 285
 ]
 
-# Extra bits for length codes
-const LENGTH_EXTRA: [29]i32 = [
+const LENGTH_EXTRA: [29]i64 = [
     0, 0, 0, 0, 0, 0, 0, 0,       # 257-264
     1, 1, 1, 1,                   # 265-268
     2, 2, 2, 2,                   # 269-272
@@ -123,7 +131,7 @@ const DIST_BASE: [30]i32 = [
     16385, 24577                  # 28-29
 ]
 
-const DIST_EXTRA: [30]i32 = [
+const DIST_EXTRA: [30]i64 = [
     0, 0, 0, 0,                   # 0-3
     1, 1, 2, 2,                   # 4-7
     3, 3, 4, 4,                   # 8-11
@@ -136,359 +144,374 @@ const DIST_EXTRA: [30]i32 = [
 
 
 # ============================================================================
-# Main Inflate Function
+# Fixed Huffman Tables (Type 1)
 # ============================================================================
 
-# Decompress a raw Deflate stream (RFC 1951).
-#
-# A Deflate stream consists of one or more blocks, each with a 3-bit header:
-#   BFINAL (1 bit): 1 if this is the last block
-#   BTYPE (2 bits): Block type (00=stored, 01=fixed Huffman, 10=dynamic Huffman)
-#
-# Parameters:
-#   input      - Pointer to compressed data
-#   input_len  - Length of compressed data in bytes
-#   output     - Pointer to output buffer
-#   output_cap - Capacity of output buffer in bytes
-#
-# Returns:
-#   >= 0 : Number of bytes written to output
-#   < 0  : Error code (INFLATE_ERR_*)
-#
-# Error codes:
-#   INFLATE_ERR_INVALID_BLOCK  (-1) : Reserved block type encountered
-#   INFLATE_ERR_TRUNCATED      (-2) : Input ended unexpectedly
-#   INFLATE_ERR_NLEN_MISMATCH  (-3) : Stored block NLEN != ~LEN
-#   INFLATE_ERR_OUTPUT_FULL    (-4) : Output buffer too small
-#   INFLATE_ERR_INVALID_CODE   (-5) : Invalid Huffman code
-#   INFLATE_ERR_INVALID_DISTANCE (-6) : Invalid distance reference
-pub fn inflate(input: *u8, input_len: i64, output: *u8, output_cap: i64) -> i64
-    if input_len == 0
-        return 0
+var g_fixed_litlen_lengths: [288]u8
+var g_fixed_litlen_table: HuffmanTable
+var g_fixed_dist_lengths: [32]u8
+var g_fixed_dist_table: HuffmanTable
+var g_fixed_tables_init: bool = false
 
-    # Initialize bit reader
-    var reader: BitReader = bits_reader_init(input, input_len)
+fn init_fixed_huffman_tables()
+    if g_fixed_tables_init
+        return
+    huffman_fixed_litlen_lengths(@g_fixed_litlen_lengths[0])
+    huffman_build_decode_table(@g_fixed_litlen_table, @g_fixed_litlen_lengths[0], 288)
+    huffman_fixed_dist_lengths(@g_fixed_dist_lengths[0])
+    huffman_build_decode_table(@g_fixed_dist_table, @g_fixed_dist_lengths[0], 32)
+    g_fixed_tables_init = true
 
-    var out_pos: i64 = 0
-    var bfinal: i32 = 0
 
-    # Process blocks until BFINAL=1
-    while bfinal == 0
-        # Check we have bits for block header
-        if bits_available(@reader) < 3
-            return INFLATE_ERR_TRUNCATED
+# ============================================================================
+# Bit window
+# ============================================================================
 
-        # Read block header
-        bfinal = bits_read(@reader, 1) as i32
-        let btype: i32 = bits_read(@reader, 2) as i32
+# The input's bits, least significant first (RFC 1951 Section 3.1.1). `bits`
+# holds the next `count` bits of the stream, the next one lowest; every bit
+# above them is zero.
+struct BitWindow
+    input: [u8]
+    next: i64           # the next input byte to load
+    bits: u64
+    count: i64
 
-        if btype == DEFLATE_BLOCK_STORED
-            # Type 0: Stored block
-            let result: i64 = inflate_stored(@reader, output, output_cap, out_pos)
-            if result < 0
-                return result
-            out_pos = result
+impl BitWindow
+    fn new(input: [u8]) -> BitWindow
+        BitWindow { input: input, next: 0, bits: 0, count: 0 }
 
-        else if btype == DEFLATE_BLOCK_FIXED
-            # Type 1: Fixed Huffman
-            let result: i64 = inflate_fixed(@reader, output, output_cap, out_pos)
-            if result < 0
-                return result
-            out_pos = result
+    # Loads input bytes until the window is full or the input is spent. A
+    # full window holds at least 57 bits: a litlen code, its extra bits, a
+    # distance code and its extra bits come to at most 48.
+    [[always_inline]]
+    fn refill(self: @&BitWindow)
+        while self.count <= WINDOW_BITS - BYTE_BITS and self.next < self.input.len
+            self.bits = self.bits | ((self.input[self.next] as u64) << self.count as u64)
+            self.next += 1
+            self.count += BYTE_BITS
 
-        else if btype == DEFLATE_BLOCK_DYNAMIC
-            # Type 2: Dynamic Huffman
-            let result: i64 = inflate_dynamic(@reader, output, output_cap, out_pos)
-            if result < 0
-                return result
-            out_pos = result
+    # The next `n` (0-32) bits as a number, consumed. Truncated when the
+    # stream ends first.
+    [[always_inline]]
+    fn take(self: @&BitWindow, n: i64) -> Result<u32, DeflateError>
+        if self.count < n
+            self.refill()
+            if self.count < n
+                return Err(DeflateError.Truncated)
+        let value: u64 = self.bits & (((1 as u64) << n as u64) - 1)
+        self.drop_bits(n)
+        Ok(value as u32)
 
+    [[always_inline]]
+    fn drop_bits(self: @&BitWindow, n: i64)
+        self.bits = self.bits >> n as u64
+        self.count -= n
+
+    # Skips to the next byte boundary, as a stored block starts.
+    fn align(self: @&BitWindow)
+        self.drop_bits(self.count % BYTE_BITS)
+
+    # Bits left in the window and the input together.
+    fn remaining(self: @BitWindow) -> i64
+        self.count + (self.input.len - self.next) * BYTE_BITS
+
+    # The next symbol of `table`, consumed. Truncated when the stream ends
+    # inside the code; InvalidCode for a pattern the table does not assign.
+    [[always_inline]]
+    fn decode(self: @&BitWindow, table: @HuffmanTable) -> Result<i32, DeflateError>
+        self.refill()
+        let entry: u32 = table.lookup[(self.bits & LOOKUP_MASK) as i64]
+        if (entry & HUFFMAN_LONG_FLAG) != 0
+            return self.decode_long(table)
+        let length: i64 = ((entry >> ENTRY_LENGTH_SHIFT) & ENTRY_LENGTH_MASK) as i64
+        if length == 0
+            return Err(if self.count == 0 then DeflateError.Truncated else DeflateError.InvalidCode)
+        if length > self.count
+            return Err(DeflateError.Truncated)
+        self.drop_bits(length)
+        Ok((entry & ENTRY_SYMBOL_MASK) as i32)
+
+    # A code longer than the lookup, read from the window's bits.
+    [[always_inline]]
+    fn decode_long(self: @&BitWindow, table: @HuffmanTable) -> Result<i32, DeflateError>
+        let code: LongCode = long_code(table, self.bits, self.count)?
+        self.drop_bits(code.length)
+        Ok(code.symbol)
+
+
+# A symbol and the length of its code.
+struct LongCode
+    symbol: i32
+    length: i64
+
+# The code longer than the lookup at the bottom of `bits`, of which `count`
+# are the stream's. Codes are packed most significant bit first, so each bit
+# shifts the code left; once it falls inside one length's range of codes,
+# its offset there names the symbol. It takes the bits by value so a caller
+# that keeps its window in registers can stay there.
+fn long_code(table: @HuffmanTable, bits: u64, count: i64) -> Result<LongCode, DeflateError>
+    var code: u32 = 0
+    for length in 1..(table.max_bits as i64 + 1)
+        if length > count
+            return Err(DeflateError.Truncated)
+        code = (code << 1) | (((bits >> (length - 1) as u64) & 1) as u32)
+        let first: u32 = table.first_code[length]
+        let total: i32 = table.length_count[length]
+        if total > 0 and code >= first and code < first + total as u32
+            let index: i32 = table.first_symbol[length] + (code - first) as i32
+            return Ok(LongCode { symbol: table.symbols[index] as i32, length: length })
+    Err(DeflateError.InvalidCode)
+
+
+# ============================================================================
+# Output
+# ============================================================================
+
+# The decoded bytes. `bytes` is zero-filled past `len` to its capacity, so a
+# write needs no push; it grows by doubling and never past `limit`.
+struct Inflated
+    bytes: Vec<u8>
+    len: i64
+    limit: i64
+
+impl Inflated
+    # Room for `n` more bytes. OutputFull past the limit; OutOfMemory when
+    # the buffer cannot grow.
+    [[always_inline]]
+    fn reserve(self: @&Inflated, n: i64) -> Result<(), DeflateError>
+        if self.len + n <= self.bytes.len()
+            return Ok(())
+        self.grow(self.len + n)
+
+    fn grow(self: @&Inflated, needed: i64) -> Result<(), DeflateError>
+        if needed > self.limit
+            return Err(DeflateError.OutputFull)
+        let held: i64 = self.bytes.len()
+        var cap: i64 = if held > self.limit / 2 then self.limit else held * 2
+        if cap < needed
+            cap = needed
+        self.bytes = copy_into_new(self.bytes[0..self.len], cap)?
+        Ok(())
+
+    # Appends the `length` bytes that start `distance` back. The two runs
+    # overlap when the distance is shorter than the length (a run of one
+    # repeated byte has distance 1); then each byte must be read after it
+    # is written, so that copy goes a byte at a time, front to back.
+    [[always_inline]]
+    fn copy_back(self: @&Inflated, distance: i64, length: i64) -> Result<(), DeflateError>
+        if distance > self.len
+            return Err(DeflateError.InvalidDistance)
+        self.reserve(length)?
+        let to: i64 = self.len
+        let from: i64 = to - distance
+        let buf: [u8] = self.bytes[0..(to + length)]
+        if distance >= length
+            let dest: [u8] = buf.slice(to, to + length)
+            dest.copy_from(buf.slice(from, from + length))
         else
-            # Type 3: Reserved (invalid)
-            return INFLATE_ERR_INVALID_BLOCK
+            for i in 0..length
+                buf[to + i] = buf[from + i]
+        self.len = to + length
+        Ok(())
 
-    return out_pos
+
+# A zero-filled buffer of `cap` bytes that starts with `kept`.
+fn copy_into_new(kept: [u8], cap: i64) -> Result<Vec<u8>, DeflateError>
+    var bigger: Vec<u8> = vec_zeroed<u8>(cap)
+    if bigger.len() != cap
+        return Err(DeflateError.OutOfMemory)
+    for i in 0..kept.len
+        bigger[i] = kept[i]
+    Ok(bigger)
+
+
+# ============================================================================
+# Entry points
+# ============================================================================
+
+# Decodes the raw deflate stream in `input`. The bytes are the caller's and
+# never pass `limit`. An empty input is an empty stream.
+pub fn inflate_bytes(input: [u8], limit: i64) -> Result<Vec<u8>, DeflateError>
+    let buffer: Vec<u8> = vec_zeroed<u8>(first_capacity(input, limit))
+    var out: Inflated = Inflated { bytes: buffer, len: 0, limit: limit }
+    if input.len > 0
+        decode_blocks(@&BitWindow.new(input), @&out)?
+    out.bytes.truncate(out.len)
+    Ok(out.bytes)
+
+
+# The output buffer a stream starts with: a few times its input, which most
+# streams fit, and never past the limit. Doubling covers the rest.
+fn first_capacity(input: [u8], limit: i64) -> i64
+    var cap: i64 = if input.len > limit / EXPECTED_RATIO then limit else input.len * EXPECTED_RATIO
+    if cap < MIN_OUTPUT_CAPACITY
+        cap = MIN_OUTPUT_CAPACITY
+    if cap > limit
+        cap = limit
+    if cap < 0 then 0 else cap
+
+
+# Decompresses a raw deflate stream into `output_cap` bytes at `output`.
+# Returns the bytes written, or an INFLATE_ERR_* code.
+pub fn inflate(input: *u8, input_len: i64, output: *u8, output_cap: i64) -> i64
+    match inflate_bytes(span_from_ptr<u8>(input, input_len), output_cap)
+        Ok(out) =>
+            let dest: [u8] = span_from_ptr<u8>(output, output_cap)
+            dest.copy_from(out[0..out.len()])
+        Err(e) => e.code()
+
+
+fn decode_blocks(window: @&BitWindow, out: @&Inflated) -> Result<(), DeflateError>
+    var last: bool = false
+    while not last
+        last = window.take(1)? == 1
+        let kind: u32 = window.take(2)?
+        if kind == DEFLATE_BLOCK_STORED
+            decode_stored(window, out)?
+        else if kind == DEFLATE_BLOCK_FIXED
+            init_fixed_huffman_tables()
+            decode_huffman(window, @g_fixed_litlen_table, @g_fixed_dist_table, out)?
+        else if kind == DEFLATE_BLOCK_DYNAMIC
+            decode_dynamic(window, out)?
+        else
+            return Err(DeflateError.InvalidBlock)
+    Ok(())
 
 
 # ============================================================================
 # Type 0: Stored Block
 # ============================================================================
 
-fn inflate_stored(reader: *BitReader, output: *u8, output_cap: i64, out_pos: i64) -> i64
-    # Skip to next byte boundary
-    let bit_offset: i32 = reader.bit_pos
-    if bit_offset > 0
-        bits_skip(reader, 8 - bit_offset)
-
-    # Check we have enough bytes for LEN and NLEN
-    if bits_available(reader) < 32
-        return INFLATE_ERR_TRUNCATED
-
-    # Read LEN (2 bytes, little-endian)
-    let len_lo: u32 = bits_read(reader, 8)
-    let len_hi: u32 = bits_read(reader, 8)
-    let len: i32 = (len_lo | (len_hi << 8)) as i32
-
-    # Read NLEN (2 bytes, little-endian)
-    let nlen_lo: u32 = bits_read(reader, 8)
-    let nlen_hi: u32 = bits_read(reader, 8)
-    let nlen: i32 = (nlen_lo | (nlen_hi << 8)) as i32
-
-    # Verify NLEN is one's complement of LEN
+# LEN and NLEN, then LEN bytes as they are. Bytes still in the window are
+# taken from it; the rest are copied from the input in one run.
+fn decode_stored(window: @&BitWindow, out: @&Inflated) -> Result<(), DeflateError>
+    window.align()
+    let len: u32 = window.take(16)?
+    let nlen: u32 = window.take(16)?
     if (len ^ nlen) != 0xFFFF
-        return INFLATE_ERR_NLEN_MISMATCH
-
-    # Check we have enough input data
-    if bits_available(reader) < (len as i64 * 8)
-        return INFLATE_ERR_TRUNCATED
-
-    # Check output has enough space
-    if out_pos + len as i64 > output_cap
-        return INFLATE_ERR_OUTPUT_FULL
-
-    # Copy data directly
-    var pos: i64 = out_pos
-    for i in 0..len
-        output[pos] = bits_read(reader, 8) as u8
-        pos = pos + 1
-
-    return pos
-
-
-# ============================================================================
-# Type 1: Fixed Huffman
-# ============================================================================
-
-fn inflate_fixed(reader: *BitReader, output: *u8, output_cap: i64, out_pos: i64) -> i64
-    # Initialize fixed tables if needed
-    init_fixed_huffman_tables()
-
-    # Decode using fixed tables
-    var tables: HuffTables
-    tables.litlen = @g_fixed_litlen_table
-    tables.dist = @g_fixed_dist_table
-    return inflate_huff(reader, @tables, output, output_cap, out_pos)
+        return Err(DeflateError.NlenMismatch)
+    var left: i64 = len as i64
+    if window.remaining() < left * BYTE_BITS
+        return Err(DeflateError.Truncated)
+    out.reserve(left)?
+    while left > 0 and window.count > 0
+        out.bytes[out.len] = window.take(8)? as u8
+        out.len += 1
+        left -= 1
+    if left > 0
+        let run: [u8] = window.input.slice(window.next, window.next + left)
+        let dest: [u8] = out.bytes[out.len..out.len + left]
+        dest.copy_from(run)
+        out.len += left
+        window.next += left
+    Ok(())
 
 
 # ============================================================================
 # Type 2: Dynamic Huffman
 # ============================================================================
 
-# Read `n` extra bits, or -1 when the stream ends first. Every extra-bits
-# read goes through this so a truncated stream cannot run past its buffer.
-fn inflate_extra(reader: *BitReader, n: i32) -> i64
-    if n == 0
-        return 0
-    if bits_available(reader) < n as i64
-        return -1
-    return bits_read(reader, n) as i64
-
-
-# Read code lengths using run-length encoding (RFC 1951 Section 3.2.7)
-#
-# Code length alphabet:
-#   0-15  : Represent code lengths of 0-15
-#   16    : Copy the previous code length 3-6 times (2 extra bits)
-#   17    : Repeat a code length of 0 for 3-10 times (3 extra bits)
-#   18    : Repeat a code length of 0 for 11-138 times (7 extra bits)
-#
-# Returns 0 on success, negative error code on failure.
-fn read_code_lens(reader: *BitReader, cl: *HuffmanTable, lens: *u8, n: i32) -> i32
-    var i: i32 = 0
-
-    while i < n
-        let sym: i32 = huffman_decode(cl, reader)
-        if sym < 0
-            if bits_available(reader) <= 0
-                return INFLATE_ERR_TRUNCATED as i32
-            return INFLATE_ERR_INVALID_CODE as i32
-
-        if sym < 16
-            # Literal length value (0-15)
+# Reads `lens.len` code lengths, run-length encoded with the code-length
+# alphabet (RFC 1951 Section 3.2.7).
+fn read_code_lens(window: @&BitWindow, cl: @HuffmanTable, lens: [u8]) -> Result<(), DeflateError>
+    var i: i64 = 0
+    while i < lens.len
+        let sym: i32 = window.decode(cl)?
+        if sym < REPEAT_PREVIOUS
             lens[i] = sym as u8
-            i = i + 1
-
-        else if sym == 16
-            # Copy previous length 3-6 times (needs 2 extra bits)
+            i += 1
+            continue
+        var value: u8 = 0
+        var repeat: i64 = 0
+        if sym == REPEAT_PREVIOUS
             if i == 0
-                return INFLATE_ERR_INVALID_CODE as i32
-            let bits: i64 = inflate_extra(reader, 2)
-            if bits < 0
-                return INFLATE_ERR_TRUNCATED as i32
-            let repeat: i32 = 3 + bits as i32
-            let prev: u8 = lens[i - 1]
-            for j in 0..repeat
-                if i >= n
-                    return INFLATE_ERR_INVALID_CODE as i32
-                lens[i] = prev
-                i = i + 1
-
-        else if sym == 17
-            # Repeat zero 3-10 times (needs 3 extra bits)
-            let bits: i64 = inflate_extra(reader, 3)
-            if bits < 0
-                return INFLATE_ERR_TRUNCATED as i32
-            let repeat: i32 = 3 + bits as i32
-            for j in 0..repeat
-                if i >= n
-                    return INFLATE_ERR_INVALID_CODE as i32
-                lens[i] = 0
-                i = i + 1
-
-        else if sym == 18
-            # Repeat zero 11-138 times (needs 7 extra bits)
-            let bits: i64 = inflate_extra(reader, 7)
-            if bits < 0
-                return INFLATE_ERR_TRUNCATED as i32
-            let repeat: i32 = 11 + bits as i32
-            for j in 0..repeat
-                if i >= n
-                    return INFLATE_ERR_INVALID_CODE as i32
-                lens[i] = 0
-                i = i + 1
-
+                return Err(DeflateError.InvalidCode)
+            value = lens[i - 1]
+            repeat = 3 + window.take(2)? as i64
+        else if sym == REPEAT_ZERO_SHORT
+            repeat = 3 + window.take(3)? as i64
+        else if sym == REPEAT_ZERO_LONG
+            repeat = 11 + window.take(7)? as i64
         else
-            return INFLATE_ERR_INVALID_CODE as i32
+            return Err(DeflateError.InvalidCode)
+        if i + repeat > lens.len
+            return Err(DeflateError.InvalidCode)
+        for j in 0..repeat
+            lens[i + j] = value
+        i += repeat
+    Ok(())
 
-    return 0
 
+# A dynamic block: HLIT, HDIST and HCLEN, the code-length code, the
+# literal/length and distance code lengths it encodes, then the data.
+fn decode_dynamic(window: @&BitWindow, out: @&Inflated) -> Result<(), DeflateError>
+    let hlit: i32 = window.take(5)? as i32 + 257
+    let hdist: i32 = window.take(5)? as i32 + 1
+    let hclen: i32 = window.take(4)? as i32 + 4
 
-# Decompress a dynamic Huffman block (BTYPE=10).
-#
-# Dynamic blocks contain custom Huffman tables encoded at the start:
-# 1. Header: HLIT (5 bits), HDIST (5 bits), HCLEN (4 bits)
-# 2. Code length code lengths: HCLEN * 3 bits in permuted order
-# 3. Literal/length code lengths: HLIT values, RLE-encoded
-# 4. Distance code lengths: HDIST values, RLE-encoded
-# 5. Compressed data using the custom tables
-fn inflate_dynamic(reader: *BitReader, output: *u8, output_cap: i64, out_pos: i64) -> i64
-    # -------------------------------------------------------------------------
-    # Step 1: Read header - number of codes in each alphabet
-    # -------------------------------------------------------------------------
-    if bits_available(reader) < 14
-        return INFLATE_ERR_TRUNCATED
-
-    let hlit: i32 = (bits_read(reader, 5) as i32) + 257   # 257-286 literal/length codes
-    let hdist: i32 = (bits_read(reader, 5) as i32) + 1    # 1-32 distance codes
-    let hclen: i32 = (bits_read(reader, 4) as i32) + 4    # 4-19 code length codes
-
-    # -------------------------------------------------------------------------
-    # Step 2: Read code length code lengths (in permuted order)
-    # -------------------------------------------------------------------------
     var cl_lengths: [19]u8 = [0; 19]
     for i in 0..hclen
-        if bits_available(reader) < 3
-            return INFLATE_ERR_TRUNCATED
-        # CODE_LENGTH_ORDER gives the permuted order from RFC 1951
-        cl_lengths[CODE_LENGTH_ORDER[i] ] = bits_read(reader, 3) as u8
-
-    # Build Huffman table for code lengths
+        cl_lengths[CODE_LENGTH_ORDER[i]] = window.take(3)? as u8
     var cl_table: HuffmanTable
     huffman_build_decode_table(@cl_table, @cl_lengths[0], 19)
 
-    # -------------------------------------------------------------------------
-    # Step 3: Read literal/length and distance code lengths (RLE-encoded)
-    # -------------------------------------------------------------------------
-    var lengths: [320]u8 = [0; 320]  # Max: 286 + 32 = 318, rounded up
-    let total_codes: i32 = hlit + hdist
+    var lengths: [320]u8 = [0; 320]
+    let total: i64 = (hlit + hdist) as i64
+    let all: [u8] = @lengths
+    read_code_lens(window, @cl_table, all.slice(0, total))?
 
-    let err: i32 = read_code_lens(reader, @cl_table, @lengths[0], total_codes)
-    if err != 0
-        return err as i64
-
-    # -------------------------------------------------------------------------
-    # Step 4: Build Huffman tables and decode compressed data
-    # -------------------------------------------------------------------------
     var litlen_table: HuffmanTable
     var dist_table: HuffmanTable
-
     huffman_build_decode_table(@litlen_table, @lengths[0], hlit)
     huffman_build_decode_table(@dist_table, @lengths[hlit], hdist)
-
-    var tables: HuffTables
-    tables.litlen = @litlen_table
-    tables.dist = @dist_table
-    return inflate_huff(reader, @tables, output, output_cap, out_pos)
+    decode_huffman(window, @litlen_table, @dist_table, out)
 
 
 # ============================================================================
 # Huffman Block Decoding (shared by Type 1 and Type 2)
 # ============================================================================
 
-# Decode Huffman-compressed data from a Deflate block.
-#
-# The literal/length alphabet has 286 symbols:
-#   0-255   : Literal bytes (output directly)
-#   256     : End of block marker
-#   257-285 : Length codes (followed by distance code)
-#
-# Length codes use extra bits to encode lengths 3-258.
-# Distance codes (0-29) use extra bits to encode distances 1-32768.
-#
-# LZ77 back-references may overlap with the output (for RLE patterns),
-# so we copy byte-by-byte from the sliding window.
-fn inflate_huff(r: *BitReader, t: *HuffTables, out: *u8, cap: i64, pos: i64) -> i64
-    var cur: i64 = pos
+# Literals (0-255) and length/distance pairs (257-285) up to the end of
+# block (256). The loop works on a copy of the window, which the optimiser
+# keeps in registers: through the pointer, every byte written to the output
+# could alias it and would force it back to memory.
+fn decode_huffman(
+    window: @&BitWindow,
+    litlen: @HuffmanTable,
+    dist: @HuffmanTable,
+    out: @&Inflated,
+) -> Result<(), DeflateError>
+    var local: BitWindow = *window
+    let result: Result<(), DeflateError> = decode_symbols(@&local, litlen, dist, out)
+    *window = local
+    result
 
-    while true
-        # Decode next literal/length symbol
-        let sym: i32 = huffman_decode(t.litlen, r)
 
-        if sym < 0
-            if bits_available(r) <= 0
-                return INFLATE_ERR_TRUNCATED
-            return INFLATE_ERR_INVALID_CODE
+[[always_inline]]
+fn decode_symbols(
+    window: @&BitWindow,
+    litlen: @HuffmanTable,
+    dist: @HuffmanTable,
+    out: @&Inflated,
+) -> Result<(), DeflateError>
+    loop
+        let sym: i32 = window.decode(litlen)?
+        if sym < END_OF_BLOCK
+            if out.len >= out.bytes.len()
+                out.grow(out.len + 1)?
+            out.bytes[out.len] = sym as u8
+            out.len += 1
+            continue
+        if sym == END_OF_BLOCK
+            return Ok(())
 
-        if sym < 256
-            # ---- Literal byte: out directly ----
-            if cur >= cap
-                return INFLATE_ERR_OUTPUT_FULL
-            out[cur] = sym as u8
-            cur = cur + 1
+        let len_idx: i32 = sym - FIRST_LENGTH_SYMBOL
+        if len_idx >= LENGTH_CODES
+            return Err(DeflateError.InvalidCode)
+        let length: i64 = (LENGTH_BASE[len_idx] as i64) + window.take(LENGTH_EXTRA[len_idx])? as i64
 
-        else if sym == 256
-            # ---- End of block ----
-            return cur
-
-        else
-            # ---- Length/distance pair (LZ77 back-reference) ----
-            let len_idx: i32 = sym - 257
-            if len_idx >= 29
-                return INFLATE_ERR_INVALID_CODE
-
-            # Decode length: base value + extra bits
-            let len_extra: i64 = inflate_extra(r, LENGTH_EXTRA[len_idx])
-            if len_extra < 0
-                return INFLATE_ERR_TRUNCATED
-            let length: i32 = LENGTH_BASE[len_idx] + len_extra as i32
-
-            # Decode distance symbol
-            let dist_sym: i32 = huffman_decode(t.dist, r)
-            if dist_sym < 0
-                if bits_available(r) <= 0
-                    return INFLATE_ERR_TRUNCATED
-                return INFLATE_ERR_INVALID_CODE
-            if dist_sym >= 30
-                return INFLATE_ERR_INVALID_DISTANCE
-
-            # Decode distance: base value + extra bits
-            let dist_extra: i64 = inflate_extra(r, DIST_EXTRA[dist_sym])
-            if dist_extra < 0
-                return INFLATE_ERR_TRUNCATED
-            let distance: i32 = DIST_BASE[dist_sym] + dist_extra as i32
-
-            # Validate distance doesn't exceed already-written data
-            if distance as i64 > cur
-                return INFLATE_ERR_INVALID_DISTANCE
-
-            # Check output buffer has space
-            if cur + length as i64 > cap
-                return INFLATE_ERR_OUTPUT_FULL
-
-            # Copy bytes from sliding window
-            # Note: Must be byte-by-byte for overlapping copies (RLE patterns)
-            var src: i64 = cur - distance as i64
-            for i in 0..length
-                out[cur] = out[src]
-                cur = cur + 1
-                src = src + 1
+        let dist_sym: i32 = window.decode(dist)?
+        if dist_sym >= DISTANCE_CODES
+            return Err(DeflateError.InvalidDistance)
+        let distance: i64 = (DIST_BASE[dist_sym] as i64) + window.take(DIST_EXTRA[dist_sym])? as i64
+        out.copy_back(distance, length)?
