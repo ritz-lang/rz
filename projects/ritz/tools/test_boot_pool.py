@@ -213,6 +213,24 @@ def test_a_stalled_boot_is_a_timeout_not_a_hang():
     assert results[0].timed_out
 
 
+def test_a_timeout_prints_the_serial_tail_from_its_log_dir(capsys, tmp_path):
+    """The gate's tree is deleted after the run, so a killed boot's last
+    serial lines must reach the gate log itself."""
+    log_dir = tmp_path / "08-boot"
+    log_dir.mkdir()
+    lines = [f"line {i}" for i in range(100)] + ["rzsh> rz run hello", "  compile src.main"]
+    (log_dir / "shell.log").write_text("\r\n".join(lines) + "\r\n")
+
+    def stalled():
+        return 124
+
+    boot_pool.run_pool([boot_pool.BootJob("Boot stall", stalled, log=str(log_dir))], 1)
+    out = capsys.readouterr().out
+    assert "TIMEOUT Boot stall" in out
+    assert "shell.log" in out and "  compile src.main" in out, out
+    assert "line 0\n" not in out, "the tail is the last lines, not the whole log"
+
+
 def test_results_are_in_job_order_even_when_completion_is_not():
     import time
 

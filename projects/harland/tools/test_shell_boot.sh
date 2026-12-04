@@ -44,7 +44,7 @@
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N  seconds to wait for each prompt (default 300: OVMF
 #                        and the boot come first, under TCG)
-#        KEEP_WORK=DIR   copy the serial transcript (shell.log) into DIR
+#        KEEP_WORK=DIR   write the serial transcript (shell.log) into DIR
 #        OVMF_CODE=F     OVMF firmware to use (default: search the usual paths)
 #        SHELL_CMDLINE=S the boot command line (default `-- mode=shell`; an
 #                        empty one boots the Tier-1 suite, which never
@@ -101,7 +101,14 @@ done
 [ -d "$RITZLIB" ] || { echo "FAIL: not found: $RITZLIB"; exit 1; }
 
 WORK="$(mktemp -d)"
-trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
+trap 'rm -rf "$WORK"' EXIT
+# The transcript is written straight into KEEP_WORK, not copied there on
+# exit: the gate SIGKILLs a step at its timeout, and no trap runs then.
+SHELL_LOG="$WORK/shell.log"
+if [ -n "${KEEP_WORK:-}" ]; then
+    mkdir -p "$KEEP_WORK"
+    SHELL_LOG="$KEEP_WORK/shell.log"
+fi
 mkdir -p "$WORK/bin" "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --file "$SHIM:/lib/ritz_start.o" \
@@ -123,7 +130,7 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
 done
 
 # shell_session.py adds the serial port (a unix socket it listens on).
-python3 "$SCRIPT_DIR/shell_session.py" "$WORK/shell.log" "$TIMEOUT" -- \
+python3 "$SCRIPT_DIR/shell_session.py" "$SHELL_LOG" "$TIMEOUT" -- \
     qemu-system-x86_64 -cpu Haswell-v1 -smp 4 -m 2G \
     -display none -no-reboot -monitor none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
@@ -133,14 +140,14 @@ python3 "$SCRIPT_DIR/shell_session.py" "$WORK/shell.log" "$TIMEOUT" -- \
 rc=$?
 [ "$rc" -eq "$EXIT_SETUP" ] && setup_error "QEMU could not be started"
 
-if grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$WORK/shell.log" 2>/dev/null; then
-    sed -n '/EXCEPTION/,/CR2/p' "$WORK/shell.log" | head -20
+if grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$SHELL_LOG" 2>/dev/null; then
+    sed -n '/EXCEPTION/,/CR2/p' "$SHELL_LOG" | head -20
     echo "FAIL: kernel exception or panic on the serial console"
     rc=1
 fi
 if [ "$rc" -ne 0 ]; then
     echo "----- serial tail -----"
-    tail -c 1500 "$WORK/shell.log" 2>/dev/null | tr -d '\r'
+    tail -c 1500 "$SHELL_LOG" 2>/dev/null | tr -d '\r'
     echo
     echo "-----------------------"
 fi
