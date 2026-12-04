@@ -1,0 +1,147 @@
+# A tree node as a block: sealing gives the Ref its parent stores, and
+# opening refuses a block for each way it can differ from that Ref and its
+# Place (docs/GOLIATH2_FORMAT.md section 5).
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import cryptosec.hash { HashId, hash_256 }
+import goliath.format { NODE_SIZE, HASH_LEN }
+import goliath.ref { Ref, Laddr, Codec, PLACE_SIZE, HASH_ALG_BLAKE3 }
+import goliath.node { NodeHeader, NodeView, TreeKind, NODE_BODY_OFF, node_trailer_offset }
+import goliath.tree_block { BlockFault, node_seal, node_open }
+
+const AT: u64 = 96
+
+fn view(v: @Vec<u8>) -> [u8]
+    v[0..v.len()]
+
+fn header_of(body_len: i64, count: i64) -> NodeHeader
+    NodeHeader {
+        kind: TreeKind.Dataset,
+        level: 0,
+        count: count as u16,
+        body_len: body_len as u32,
+        stored_body_len: body_len as u32,
+        codec: Codec.Raw,
+    }
+
+# A sealed node of one 10-byte item, written for block AT.
+struct Sealed
+    block: Vec<u8>
+    want: Ref
+
+[[test_helper]]
+fn sealed() -> Sealed
+    var body: Vec<u8> = vec_zeroed<u8>(10)
+    for i in 0..10
+        body.set(i, (i + 1) as u8)
+    let places: Vec<u8> = vec_zeroed<u8>(PLACE_SIZE)
+    var block: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
+    let h: NodeHeader = header_of(10, 1)
+    let at: Laddr = Laddr { block: AT }
+    match node_seal(HashId.Blake3, @h, view(@body), view(@places), at, view(@block))
+        Ok(r) =>
+            return Sealed { block: block, want: r }
+        Err(_) =>
+            assert false, "the node seals"
+            return Sealed { block: block, want: Ref { stored_len: 0 } }
+
+[[test_helper]]
+fn refused(s: @Sealed, want: @Ref, at: u64, kind: TreeKind) -> BlockFault
+    match node_open(view(@s.block), want, Laddr { block: at }, kind)
+        Ok(_) =>
+            assert false, "the block was believed"
+            BlockFault.Hash
+        Err(f) => f
+
+[[test]]
+fn test_node_seal_gives_the_ref_of_header_and_body() -> i32
+    let s: Sealed = sealed()
+    assert s.want.stored_len == (NODE_BODY_OFF + 10) as u32, "the header and the body"
+    assert s.want.logical_len == s.want.stored_len, "raw"
+    assert s.want.hash_alg == HASH_ALG_BLAKE3, "the tree's hash id"
+    var digest: [32]u8 = [0; 32]
+    let covered: [u8] = s.block[0..NODE_BODY_OFF + 10]
+    match hash_256(HASH_ALG_BLAKE3, covered, @digest)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "hash"
+    for i in 0..HASH_LEN
+        assert s.want.hash.bytes[i] == digest[i], "the Ref's hash is BLAKE3 of the covered bytes"
+    match node_open(view(@s.block), @s.want, Laddr { block: AT }, TreeKind.Dataset)
+        Ok(v) =>
+            assert v.header.count == 1, "the node opens"
+            assert v.address == AT, "at its own address"
+        Err(_) =>
+            assert false, "a sealed node opens"
+    0
+
+[[test]]
+fn test_node_open_refuses_bytes_that_fail_the_hash() -> i32
+    var s: Sealed = sealed()
+    s.block.set(NODE_BODY_OFF + 3, 99)
+    match refused(@s, @s.want, AT, TreeKind.Dataset)
+        Hash => pass
+        _ =>
+            assert false, "Hash"
+    0
+
+[[test]]
+fn test_node_open_refuses_a_rotted_place_or_trailer() -> i32
+    var s: Sealed = sealed()
+    s.block.set(NODE_BODY_OFF + 10 + 2, 1)
+    match refused(@s, @s.want, AT, TreeKind.Dataset)
+        Trailer => pass
+        _ =>
+            assert false, "Trailer"
+    0
+
+[[test]]
+fn test_node_open_refuses_a_node_read_from_elsewhere() -> i32
+    let s: Sealed = sealed()
+    match refused(@s, @s.want, AT + 4, TreeKind.Dataset)
+        Misplaced(named) =>
+            assert named == AT, "the address the trailer names"
+        _ =>
+            assert false, "Misplaced"
+    0
+
+[[test]]
+fn test_node_open_refuses_a_node_of_another_tree() -> i32
+    let s: Sealed = sealed()
+    match refused(@s, @s.want, AT, TreeKind.Chunk)
+        Kind(k) =>
+            assert k == TreeKind.Dataset as u8, "the node's own kind"
+        _ =>
+            assert false, "Kind"
+    0
+
+[[test]]
+fn test_node_open_refuses_a_ref_it_cannot_follow() -> i32
+    let s: Sealed = sealed()
+    var long: Ref = s.want
+    long.stored_len = (NODE_SIZE + 1) as u32
+    match refused(@s, @long, AT, TreeKind.Dataset)
+        Length(n) =>
+            assert n == (NODE_SIZE + 1) as u32, "a length past the node"
+        _ =>
+            assert false, "Length"
+    var short: Ref = s.want
+    short.stored_len = s.want.stored_len - 1
+    match refused(@s, @short, AT, TreeKind.Dataset)
+        Hash => pass
+        _ =>
+            assert false, "a shorter length hashes other bytes"
+    var lz4: Ref = s.want
+    lz4.codec = Codec.Lz4
+    match refused(@s, @lz4, AT, TreeKind.Dataset)
+        Compressed => pass
+        _ =>
+            assert false, "Compressed"
+    var unknown: Ref = s.want
+    unknown.hash_alg = 9
+    match refused(@s, @unknown, AT, TreeKind.Dataset)
+        HashId(id) =>
+            assert id == 9, "the unknown id"
+        _ =>
+            assert false, "HashId"
+    0

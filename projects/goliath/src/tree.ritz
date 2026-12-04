@@ -1,0 +1,695 @@
+# tree: the copy-on-write Merkle B+tree of Goliath 2 (docs/GOLIATH2_FORMAT.md 5, 8)
+#
+# A Tree is the in-memory side of one on-disk tree: an arena of nodes named
+# by NodeId handles, a root, and the transaction group that changes go to.
+# Nodes come from a NodeStore on first use, and each is believed only after
+# its bytes hash to the Ref its parent holds, its trailer checks and its
+# level, kind and first key are what the parent expects.
+#
+# Copy on write: the first change to a node in a group copies it, and the
+# copy's parent is changed too, up to the root. A node that is clean (on
+# the device) or belongs to an earlier group is never changed in place, so
+# the tree of a quiesced group stays exactly as it was while the next group
+# works. The copied node is retired in the group that replaced it; when that
+# group syncs, its device address is handed back to be freed and its slot
+# is reused (`take_retired`).
+#
+# Writing a group is two passes over its dirty nodes (`dirty_postorder`):
+# the caller gives each one an address (`set_address`), then writes them
+# children first (`tree_write_node`), because a parent's body holds each
+# child's Ref and its Places hold each child's address.
+#
+# Lookup, insert, remove and seek are loops over a path of at most
+# MAX_HEIGHT nodes; nothing recurses over what the device supplied.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import cryptosec.hash { HashId }
+import goliath.format { FormatError, NODE_SIZE, MAX_HEIGHT }
+import goliath.ref { Ref, Place, Edge, Laddr, Txg, Codec, PLACE_SIZE, place_encode }
+import goliath.node {
+    NodeHeader, NodeView, TreeKind, NODE_HEADER_LEN, NODE_TRAILER_LEN, NODE_MAX_ITEMS
+}
+import goliath.tree_body {
+    BodyError, LeafEntry, BranchEntry, TREE_KEY_MAX, key_order, leaf_item_len, branch_item_len,
+    leaf_value_max, encode_leaf_item, encode_branch_item, decode_leaf_body, decode_branch_body
+}
+import goliath.tree_block { BlockFault, node_seal, node_open }
+
+# The blocks one node takes on the device.
+pub const NODE_BLOCKS: u64 = 4
+
+# A node below this many bytes is merged with a sibling when they fit.
+const NODE_UNDERFULL: i64 = NODE_SIZE / 4
+
+# Why the device did not read or write a node.
+pub enum StoreError
+    Io                      # the device refused the read, write or flush
+    OutOfRange              # the address lies outside the device
+
+# Where nodes live: a device, or a test's fake of one. Each call moves one
+# whole node, NODE_SIZE bytes, at a node-aligned block address.
+pub trait NodeStore
+    fn read_node(self: @&Self, at: Laddr, into: [u8]) -> Result<(), StoreError>
+    fn write_node(self: @&Self, at: Laddr, from: [u8]) -> Result<(), StoreError>
+
+# Why a tree operation did not complete.
+pub enum TreeError
+    Store(StoreError)
+    Damaged(Laddr, BlockFault)  # the block there is not the node its parent names
+    Malformed(Laddr, BodyError) # the node there has items this engine does not accept
+    Corrupt(Laddr)          # the node there has the wrong level or first key, or none
+    KeyTooLong(i64)         # the key's length
+    ValueTooBig(i64)        # the value's length
+    TooDeep                 # a split would make the tree MAX_HEIGHT levels high
+    Unwritten               # a parent was written before its child
+    Encode(FormatError)     # a child's Ref or Place did not encode
+    Seal(BlockFault)        # the node did not seal; its sizes were checked, so a bug
+
+# A node of the arena: a copy-type handle, valid until the node is retired.
+pub struct NodeId
+    index: i64
+
+# An owned key and value, as a lookup or a seek returns them.
+pub struct Item
+    key: Vec<u8>
+    value: Vec<u8>
+
+enum Child
+    Mem(NodeId)
+    Disk(Edge)
+
+struct Branch
+    first: Vec<u8>          # no key in the child's subtree sorts below this
+    child: Child
+
+struct TreeNode
+    level: u8
+    birth: u64              # the group that made this version
+    at: Laddr               # where sync put or will put it
+    written: Option<Edge>   # None while the node is dirty
+    leaves: Vec<Item>
+    branches: Vec<Branch>
+
+struct Retired
+    txg: u64
+    node: NodeId
+
+struct Step
+    node: NodeId
+    index: i64
+
+struct Frame
+    node: NodeId
+    next: i64
+
+pub struct Tree
+    kind: TreeKind
+    hash: HashId            # the algorithm new nodes are hashed with
+    nodes: Vec<TreeNode>
+    spare: Vec<i64>         # arena slots free for reuse
+    root: NodeId
+    open: u64               # the group changes go to
+    retired: Vec<Retired>
+
+fn owned_copy(src: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_with_cap<u8>(src.len)
+    out.push_span(src)
+    out
+
+# All of `v`, as a byte view.
+fn all_bytes(v: @Vec<u8>) -> [u8]
+    v[0..v.len()]
+
+fn empty_node(level: u8, birth: u64) -> TreeNode
+    TreeNode {
+        level: level,
+        birth: birth,
+        at: Laddr { block: 0 },
+        written: None,
+        leaves: vec_new<Item>(),
+        branches: vec_new<Branch>(),
+    }
+
+# A new tree holding nothing, whose first group is `txg`. The root is an
+# empty leaf that is dirty, so the first sync writes it.
+pub fn tree_new(kind: TreeKind, hash: HashId, txg: u64) -> Tree
+    var t: Tree = Tree {
+        kind: kind,
+        hash: hash,
+        nodes: vec_new<TreeNode>(),
+        spare: vec_new<i64>(),
+        root: NodeId { index: 0 },
+        open: txg,
+        retired: vec_new<Retired>(),
+    }
+    t.root = t.add_node(empty_node(0, txg))
+    t
+
+# The committed tree whose root `root` points at, taking changes in group
+# `txg`. The root node is read and verified here; the rest on first use.
+pub fn tree_open<S: NodeStore>(
+    store: @&S,
+    kind: TreeKind,
+    hash: HashId,
+    root: Edge,
+    txg: u64,
+) -> Result<Tree, TreeError>
+    var t: Tree = Tree {
+        kind: kind,
+        hash: hash,
+        nodes: vec_new<TreeNode>(),
+        spare: vec_new<i64>(),
+        root: NodeId { index: 0 },
+        open: txg,
+        retired: vec_new<Retired>(),
+    }
+    let lowest: Vec<u8> = vec_new<u8>()
+    t.root = load_node(@&t, store, root, None, all_bytes(@lowest))?
+    Ok(t)
+
+impl Tree
+    # The root of the open group's tree.
+    pub fn root(self: @Tree) -> NodeId
+        self.root
+
+    # The group changes go to.
+    pub fn open_txg(self: @Tree) -> u64
+        self.open
+
+    # Send later changes to group `txg`. Every node of an earlier group is
+    # frozen from here: the next change to one copies it.
+    pub fn advance(self: @&Tree, txg: u64)
+        self.open = txg
+
+    # The levels below the root: 0 when the root is a leaf.
+    pub fn height(self: @Tree) -> u8
+        self.nodes[self.root.index].level
+
+    # True when `node` has not been written since it last changed.
+    pub fn is_dirty(self: @Tree, node: NodeId) -> bool
+        self.nodes[node.index].written.is_none()
+
+    # Where `node` was written, once it has been.
+    pub fn edge_of(self: @Tree, node: NodeId) -> Option<Edge>
+        self.nodes[node.index].written
+
+    # Nodes in the arena, live or loaded: what the tree holds in memory.
+    pub fn resident(self: @Tree) -> i64
+        self.nodes.len() - self.spare.len()
+
+    # The dirty nodes reachable from `root`, children before parents. A
+    # clean node has no dirty descendant, since a change copies the whole
+    # path above it, so the walk stops at the first clean node.
+    pub fn dirty_postorder(self: @Tree, root: NodeId) -> Vec<NodeId>
+        var out: Vec<NodeId> = vec_new<NodeId>()
+        if not self.is_dirty(root)
+            return out
+        var stack: [9]Frame
+        var depth: i64 = 1
+        stack[0] = Frame { node: root, next: 0 }
+        while depth > 0
+            let top: Frame = stack[depth - 1]
+            let branches: i64 = self.nodes[top.node.index].branches.len()
+            if top.next < branches
+                stack[depth - 1].next = top.next + 1
+                match self.nodes[top.node.index].branches[top.next].child
+                    Mem(c) =>
+                        if self.is_dirty(c)
+                            stack[depth] = Frame { node: c, next: 0 }
+                            depth += 1
+                    Disk(_) =>
+                        pass
+            else
+                out.push(top.node)
+                depth -= 1
+        out
+
+    # Record where the next sync writes `node`.
+    pub fn set_address(self: @&Tree, node: NodeId, at: Laddr)
+        self.nodes[node.index].at = at
+
+    # The addresses of the written nodes retired in group `txg`, which that
+    # group's commit frees. Their slots are reused from here: nothing after
+    # `txg` refers to them.
+    pub fn take_retired(self: @&Tree, txg: u64) -> Vec<Laddr>
+        var freed: Vec<Laddr> = vec_new<Laddr>()
+        var i: i64 = 0
+        while i < self.retired.len()
+            let r: Retired = self.retired[i]
+            if r.txg == txg
+                match self.nodes[r.node.index].written
+                    Some(e) =>
+                        freed.push(e.hint.at)
+                    None =>
+                        pass
+                self.recycle(r.node)
+                self.retired.remove_at(i)
+            else
+                i += 1
+        freed
+
+    fn add_node(self: @&Tree, node: TreeNode) -> NodeId
+        if self.spare.len() > 0
+            let slot: i64 = self.spare.pop()
+            self.nodes.set(slot, node)
+            return NodeId { index: slot }
+        self.nodes.push(node)
+        NodeId { index: self.nodes.len() - 1 }
+
+    fn recycle(self: @&Tree, node: NodeId)
+        self.nodes.set(node.index, empty_node(0, 0))
+        self.spare.push(node.index)
+
+    # Take `node` out of the open group's tree. A node made in this group
+    # is referred to by nothing else and goes at once; any other may be in
+    # a frozen tree or on the device, so it waits for this group's sync.
+    fn retire(self: @&Tree, node: NodeId)
+        if self.is_dirty(node) and self.nodes[node.index].birth == self.open
+            self.recycle(node)
+        else
+            self.retired.push(Retired { txg: self.open, node: node })
+
+    # `node` if the open group may change it, else a dirty copy of it in the
+    # open group, with the original retired.
+    fn writable(self: @&Tree, node: NodeId) -> NodeId
+        if self.is_dirty(node) and self.nodes[node.index].birth == self.open
+            return node
+        var copy: TreeNode = empty_node(self.nodes[node.index].level, self.open)
+        let src: @TreeNode = @self.nodes[node.index]
+        for i in 0..src.leaves.len()
+            let item: @Item = @src.leaves[i]
+            copy.leaves.push(Item { key: item.key.clone(), value: item.value.clone() })
+        for i in 0..src.branches.len()
+            let branch: @Branch = @src.branches[i]
+            copy.branches.push(Branch { first: branch.first.clone(), child: branch.child })
+        let id: NodeId = self.add_node(copy)
+        self.retire(node)
+        id
+
+    # The bytes `node` takes encoded: header, body, Places and trailer.
+    fn node_bytes(self: @Tree, node: NodeId) -> i64
+        let n: @TreeNode = @self.nodes[node.index]
+        var total: i64 = NODE_HEADER_LEN + NODE_TRAILER_LEN
+        for i in 0..n.leaves.len()
+            total += leaf_item_len(n.leaves[i].key.len(), n.leaves[i].value.len()) + PLACE_SIZE
+        for i in 0..n.branches.len()
+            total += branch_item_len(n.branches[i].first.len()) + PLACE_SIZE
+        total
+
+    fn item_count(self: @Tree, node: NodeId) -> i64
+        self.nodes[node.index].leaves.len() + self.nodes[node.index].branches.len()
+
+    fn overflows(self: @Tree, node: NodeId) -> bool
+        self.node_bytes(node) > NODE_SIZE or self.item_count(node) > NODE_MAX_ITEMS
+
+    # The branch of `node` whose subtree covers `key`: the last whose first
+    # key is not above it, or the first branch for a key below them all.
+    fn branch_for(self: @Tree, node: NodeId, key: [u8]) -> i64
+        let n: @TreeNode = @self.nodes[node.index]
+        var pick: i64 = 0
+        for i in 1..n.branches.len()
+            if key_order(all_bytes(@n.branches[i].first), key) == Ordering.Greater
+                return pick
+            pick = i
+        pick
+
+    # The index of the first leaf item of `node` whose key is not below
+    # `key`, and whether it equals it.
+    fn leaf_position(self: @Tree, node: NodeId, key: [u8]) -> LeafSlot
+        let n: @TreeNode = @self.nodes[node.index]
+        for i in 0..n.leaves.len()
+            match key_order(all_bytes(@n.leaves[i].key), key)
+                Less =>
+                    pass
+                Equal =>
+                    return LeafSlot { index: i, found: true }
+                Greater =>
+                    return LeafSlot { index: i, found: false }
+        LeafSlot { index: n.leaves.len(), found: false }
+
+    # Move the upper half of the overfull `node`, by bytes, into a new node
+    # of the same level, and return it.
+    fn split(self: @&Tree, node: NodeId) -> NodeId
+        let half: i64 = (self.node_bytes(node) - NODE_HEADER_LEN - NODE_TRAILER_LEN) / 2
+        var right: TreeNode = empty_node(self.nodes[node.index].level, self.open)
+        let count: i64 = self.item_count(node)
+        var used: i64 = 0
+        var cut: i64 = 0
+        while cut < count - 1 and (cut == 0 or used < half)
+            used += self.item_bytes(node, cut)
+            cut += 1
+        if self.nodes[node.index].level == 0
+            while self.nodes[node.index].leaves.len() > cut
+                right.leaves.push(self.nodes[node.index].leaves.remove(cut))
+        else
+            while self.nodes[node.index].branches.len() > cut
+                right.branches.push(self.nodes[node.index].branches.remove(cut))
+        self.add_node(right)
+
+    fn item_bytes(self: @Tree, node: NodeId, i: i64) -> i64
+        let n: @TreeNode = @self.nodes[node.index]
+        if n.level == 0
+            return leaf_item_len(n.leaves[i].key.len(), n.leaves[i].value.len()) + PLACE_SIZE
+        branch_item_len(n.branches[i].first.len()) + PLACE_SIZE
+
+    fn first_key(self: @Tree, node: NodeId) -> Vec<u8>
+        let n: @TreeNode = @self.nodes[node.index]
+        if n.level == 0
+            return n.leaves[0].key.clone()
+        n.branches[0].first.clone()
+
+    # Split every overfull node from the leaf at the end of `path` up to the
+    # root, growing a new root when the old one splits.
+    fn settle_overflow(
+        self: @&Tree,
+        path: @[8]Step,
+        depth: i64,
+        leaf: NodeId,
+    ) -> Result<(), TreeError>
+        var node: NodeId = leaf
+        var d: i64 = depth
+        while self.overflows(node)
+            if d == 0 and self.nodes[node.index].level as i64 + 1 >= MAX_HEIGHT
+                return Err(TreeError.TooDeep)
+            let right: NodeId = self.split(node)
+            let right_first: Vec<u8> = self.first_key(right)
+            if d == 0
+                var top: TreeNode = empty_node(self.nodes[node.index].level + 1, self.open)
+                top.branches.push(Branch { first: self.first_key(node), child: Child.Mem(node) })
+                top.branches.push(Branch { first: right_first, child: Child.Mem(right) })
+                self.root = self.add_node(top)
+                return Ok(())
+            d -= 1
+            let parent: NodeId = path[d].node
+            let split_off: Branch = Branch { first: right_first, child: Child.Mem(right) }
+            self.nodes[parent.index].branches.insert(path[d].index + 1, split_off)
+            node = parent
+        Ok(())
+
+struct LeafSlot
+    index: i64
+    found: bool
+
+fn check_item(key: [u8], value: [u8]) -> Result<(), TreeError>
+    if key.len > TREE_KEY_MAX
+        return Err(TreeError.KeyTooLong(key.len))
+    if value.len > leaf_value_max(key.len)
+        return Err(TreeError.ValueTooBig(value.len))
+    Ok(())
+
+# The child of `parent` at branch `i`, read from the store the first time.
+fn child_at<S: NodeStore>(
+    t: @&Tree,
+    store: @&S,
+    parent: NodeId,
+    i: i64,
+) -> Result<NodeId, TreeError>
+    match t.nodes[parent.index].branches[i].child
+        Mem(id) =>
+            Ok(id)
+        Disk(edge) =>
+            let floor: Vec<u8> = t.nodes[parent.index].branches[i].first.clone()
+            let level: u8 = t.nodes[parent.index].level - 1
+            let id: NodeId = load_node(t, store, edge, Some(level), all_bytes(@floor))?
+            t.nodes[parent.index].branches[i].child = Child.Mem(id)
+            Ok(id)
+
+# Read the node `edge` points at and believe it only if it is what the
+# parent says (node_open), its level is `level` (any level for a root) and
+# its first key is not below `floor`. Only a root may be empty.
+fn load_node<S: NodeStore>(
+    t: @&Tree,
+    store: @&S,
+    edge: Edge,
+    level: Option<u8>,
+    floor: [u8],
+) -> Result<NodeId, TreeError>
+    let at: Laddr = edge.hint.at
+    var buf: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
+    let block: [u8] = buf[0..NODE_SIZE]
+    match store.read_node(at, block)
+        Ok(_) => pass
+        Err(e) => return Err(TreeError.Store(e))
+    let view: NodeView = match node_open(block, @edge.want, at, t.kind)
+        Ok(v) => v
+        Err(fault) => return Err(TreeError.Damaged(at, fault))
+    let h: NodeHeader = view.header
+    let empty: bool = h.count == 0
+    match level
+        Some(l) =>
+            if h.level != l or empty
+                return Err(TreeError.Corrupt(at))
+        None =>
+            if h.level > 0 and empty
+                return Err(TreeError.Corrupt(at))
+    var node: TreeNode = empty_node(h.level, edge.hint.written.raw)
+    node.at = at
+    node.written = Some(edge)
+    let count: i64 = h.count as i64
+    if h.level == 0
+        let items: Vec<LeafEntry> = match decode_leaf_body(view.body, view.places, count)
+            Ok(v) => v
+            Err(why) => return Err(TreeError.Malformed(at, why))
+        if not empty and key_order(items[0].key, floor) == Ordering.Less
+            return Err(TreeError.Corrupt(at))
+        for i in 0..items.len()
+            let entry: LeafEntry = items[i]
+            node.leaves.push(Item { key: owned_copy(entry.key), value: owned_copy(entry.value) })
+    else
+        let items: Vec<BranchEntry> = match decode_branch_body(view.body, view.places, count)
+            Ok(v) => v
+            Err(why) => return Err(TreeError.Malformed(at, why))
+        if key_order(items[0].key, floor) == Ordering.Less
+            return Err(TreeError.Corrupt(at))
+        for i in 0..items.len()
+            let child: Edge = Edge { want: items[i].want, hint: items[i].hint }
+            node.branches.push(Branch { first: owned_copy(items[i].key), child: Child.Disk(child) })
+    Ok(t.add_node(node))
+
+# The leaf whose range covers `key`, and the path of branches to it.
+fn descend<S: NodeStore>(
+    t: @&Tree,
+    store: @&S,
+    key: [u8],
+    path: @&[8]Step,
+) -> Result<Descent, TreeError>
+    var node: NodeId = t.root
+    var depth: i64 = 0
+    while t.nodes[node.index].level > 0
+        let i: i64 = t.branch_for(node, key)
+        path[depth] = Step { node: node, index: i }
+        depth += 1
+        node = child_at(t, store, node, i)?
+    Ok(Descent { leaf: node, depth: depth })
+
+struct Descent
+    leaf: NodeId
+    depth: i64
+
+# Copy the path to `key`'s leaf into the open group, root first, and return
+# the writable leaf. `path` is filled with the writable nodes.
+fn descend_writable<S: NodeStore>(
+    t: @&Tree,
+    store: @&S,
+    key: [u8],
+    path: @&[8]Step,
+) -> Result<Descent, TreeError>
+    var node: NodeId = t.writable(t.root)
+    t.root = node
+    var depth: i64 = 0
+    while t.nodes[node.index].level > 0
+        let i: i64 = t.branch_for(node, key)
+        let child: NodeId = child_at(t, store, node, i)?
+        let copy: NodeId = t.writable(child)
+        t.nodes[node.index].branches[i].child = Child.Mem(copy)
+        path[depth] = Step { node: node, index: i }
+        depth += 1
+        node = copy
+    Ok(Descent { leaf: node, depth: depth })
+
+# The value stored under `key`, or None.
+pub fn tree_get<S: NodeStore>(
+    t: @&Tree,
+    store: @&S,
+    key: [u8],
+) -> Result<Option<Vec<u8>>, TreeError>
+    var path: [8]Step
+    let d: Descent = descend(t, store, key, @&path)?
+    let slot: LeafSlot = t.leaf_position(d.leaf, key)
+    if not slot.found
+        return Ok(None)
+    Ok(Some(t.nodes[d.leaf.index].leaves[slot.index].value.clone()))
+
+# Store `value` under `key` in the open group, replacing any value there.
+pub fn tree_insert<S: NodeStore>(
+    t: @&Tree,
+    store: @&S,
+    key: [u8],
+    value: [u8],
+) -> Result<(), TreeError>
+    check_item(key, value)?
+    var path: [8]Step
+    let d: Descent = descend_writable(t, store, key, @&path)?
+    for i in 0..d.depth
+        let step: Step = path[i]
+        if step.index == 0
+            let first: [u8] = all_bytes(@t.nodes[step.node.index].branches[0].first)
+            if key_order(key, first) == Ordering.Less
+                t.nodes[step.node.index].branches[0].first = owned_copy(key)
+    let slot: LeafSlot = t.leaf_position(d.leaf, key)
+    if slot.found
+        t.nodes[d.leaf.index].leaves[slot.index].value = owned_copy(value)
+    else
+        let item: Item = Item { key: owned_copy(key), value: owned_copy(value) }
+        t.nodes[d.leaf.index].leaves.insert(slot.index, item)
+    t.settle_overflow(@path, d.depth, d.leaf)
+
+# Remove `key` in the open group. False, and nothing copied, when the key
+# is not there.
+pub fn tree_remove<S: NodeStore>(t: @&Tree, store: @&S, key: [u8]) -> Result<bool, TreeError>
+    var probe: [8]Step
+    let found: Descent = descend(t, store, key, @&probe)?
+    if not t.leaf_position(found.leaf, key).found
+        return Ok(false)
+    var path: [8]Step
+    let d: Descent = descend_writable(t, store, key, @&path)?
+    let slot: LeafSlot = t.leaf_position(d.leaf, key)
+    t.nodes[d.leaf.index].leaves.remove_at(slot.index)
+    var node: NodeId = d.leaf
+    var depth: i64 = d.depth
+    while depth > 0
+        depth -= 1
+        let parent: NodeId = path[depth].node
+        let i: i64 = path[depth].index
+        if t.item_count(node) == 0
+            t.nodes[parent.index].branches.remove_at(i)
+            t.retire(node)
+        else if t.node_bytes(node) < NODE_UNDERFULL and t.nodes[parent.index].branches.len() > 1
+            merge_with_sibling(t, store, parent, i)?
+        node = parent
+    shrink_root(t, store)?
+    Ok(true)
+
+# Merge branch `i` of `parent` with a neighbour when both fit in one node:
+# the right one's items move to the left one, and the right is retired.
+fn merge_with_sibling<S: NodeStore>(
+    t: @&Tree,
+    store: @&S,
+    parent: NodeId,
+    i: i64,
+) -> Result<(), TreeError>
+    let left_i: i64 = if i + 1 < t.nodes[parent.index].branches.len() then i else i - 1
+    let left_read: NodeId = child_at(t, store, parent, left_i)?
+    let right_read: NodeId = child_at(t, store, parent, left_i + 1)?
+    let fixed: i64 = NODE_HEADER_LEN + NODE_TRAILER_LEN
+    if t.node_bytes(left_read) + t.node_bytes(right_read) - fixed > NODE_SIZE
+        return Ok(())
+    if t.item_count(left_read) + t.item_count(right_read) > NODE_MAX_ITEMS
+        return Ok(())
+    let left: NodeId = t.writable(left_read)
+    t.nodes[parent.index].branches[left_i].child = Child.Mem(left)
+    let right: NodeId = t.writable(right_read)
+    if t.nodes[left.index].level == 0
+        while t.nodes[right.index].leaves.len() > 0
+            t.nodes[left.index].leaves.push(t.nodes[right.index].leaves.remove(0))
+    else
+        while t.nodes[right.index].branches.len() > 0
+            t.nodes[left.index].branches.push(t.nodes[right.index].branches.remove(0))
+    t.nodes[parent.index].branches.remove_at(left_i + 1)
+    t.retire(right)
+    Ok(())
+
+# While the root is a branch node with one child, the child becomes the
+# root; a branch root left with no child becomes an empty leaf.
+fn shrink_root<S: NodeStore>(t: @&Tree, store: @&S) -> Result<(), TreeError>
+    while t.nodes[t.root.index].level > 0 and t.nodes[t.root.index].branches.len() <= 1
+        let old: NodeId = t.root
+        if t.nodes[old.index].branches.len() == 0
+            t.root = t.add_node(empty_node(0, t.open))
+        else
+            t.root = child_at(t, store, old, 0)?
+        t.retire(old)
+    Ok(())
+
+# The first item whose key is not below `from`, or None past the last key.
+# For the item after a key `k`, seek from `k` with a zero byte appended.
+pub fn tree_seek<S: NodeStore>(t: @&Tree, store: @&S, from: [u8]) -> Result<Option<Item>, TreeError>
+    var path: [8]Step
+    let d: Descent = descend(t, store, from, @&path)?
+    let slot: LeafSlot = t.leaf_position(d.leaf, from)
+    if slot.index < t.nodes[d.leaf.index].leaves.len()
+        return Ok(Some(item_copy(t, d.leaf, slot.index)))
+    var depth: i64 = d.depth
+    while depth > 0
+        depth -= 1
+        let step: Step = path[depth]
+        if step.index + 1 < t.nodes[step.node.index].branches.len()
+            var node: NodeId = child_at(t, store, step.node, step.index + 1)?
+            while t.nodes[node.index].level > 0
+                node = child_at(t, store, node, 0)?
+            return Ok(Some(item_copy(t, node, 0)))
+    Ok(None)
+
+fn item_copy(t: @Tree, node: NodeId, i: i64) -> Item
+    let item: @Item = @t.nodes[node.index].leaves[i]
+    Item { key: item.key.clone(), value: item.value.clone() }
+
+# Write the dirty `node` at the address set for it, as part of group `txg`,
+# and return the Edge its parent (or the uberblock) will hold. Every child
+# must already be written.
+pub fn tree_write_node<S: NodeStore>(
+    t: @&Tree,
+    store: @&S,
+    node: NodeId,
+    txg: u64,
+) -> Result<Edge, TreeError>
+    let at: Laddr = t.nodes[node.index].at
+    var body: Vec<u8> = vec_with_cap<u8>(NODE_SIZE)
+    let count: i64 = t.item_count(node)
+    var places: Vec<u8> = vec_zeroed<u8>(count * PLACE_SIZE)
+    if t.nodes[node.index].level == 0
+        for i in 0..count
+            let item: @Item = @t.nodes[node.index].leaves[i]
+            encode_leaf_item(@&body, all_bytes(@item.key), all_bytes(@item.value))
+    else
+        for i in 0..count
+            let child: Edge = match t.nodes[node.index].branches[i].child
+                Mem(c) =>
+                    match t.nodes[c.index].written
+                        Some(e) => e
+                        None => return Err(TreeError.Unwritten)
+                Disk(e) => e
+            let first: @Vec<u8> = @t.nodes[node.index].branches[i].first
+            match encode_branch_item(@&body, all_bytes(first), @child.want)
+                Ok(_) => pass
+                Err(e) => return Err(TreeError.Encode(e))
+            match place_encode(@child.hint, places[i * PLACE_SIZE..(i + 1) * PLACE_SIZE])
+                Ok(_) => pass
+                Err(e) => return Err(TreeError.Encode(e))
+    let header: NodeHeader = NodeHeader {
+        kind: t.kind,
+        level: t.nodes[node.index].level,
+        count: count as u16,
+        body_len: body.len() as u32,
+        stored_body_len: body.len() as u32,
+        codec: Codec.Raw,
+    }
+    var out: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
+    let block: [u8] = out[0..NODE_SIZE]
+    let body_view: [u8] = all_bytes(@body)
+    let places_view: [u8] = all_bytes(@places)
+    let want: Ref = match node_seal(t.hash, @header, body_view, places_view, at, block)
+        Ok(r) => r
+        Err(fault) => return Err(TreeError.Seal(fault))
+    match store.write_node(at, block)
+        Ok(_) => pass
+        Err(e) => return Err(TreeError.Store(e))
+    let edge: Edge = Edge {
+        want: want,
+        hint: Place { at: at, born: Txg { raw: txg }, written: Txg { raw: txg } },
+    }
+    t.nodes[node.index].written = Some(edge)
+    Ok(edge)

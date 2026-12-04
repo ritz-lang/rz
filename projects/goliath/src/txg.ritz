@@ -1,0 +1,272 @@
+# txg: transaction groups, the open, quiesce and sync cycle (docs/GOLIATH2_FORMAT.md 8)
+#
+# Every change goes to the open group. `quiesce` closes it: its tree is
+# frozen as it stands and the next group opens, so new work carries on while
+# the closed group is written. `sync` writes the closed group:
+#
+#   1-2  give every dirty node an address, then write them children first
+#   4    FLUSH                      everything the group reaches is durable
+#   5    commit the root            the uberblock, through the RootSink
+#   6    FLUSH                      the group is the committed state
+#   7    queue the group's frees; apply the frees of three groups back
+#
+# Step 3 (bitmap pages) and the uberblock ring itself belong to the space
+# map and the label code; this module drives the order. A free is applied
+# FREE_DELAY groups after the group that made it, so no block the last three
+# committed roots reach is ever handed out again (I1). A failed sync leaves
+# the volume's last committed state on the device and poisons the Groups:
+# nothing more is written until the volume is opened again from the device.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import cryptosec.hash { HashId }
+import goliath.ref { Edge, Laddr }
+import goliath.node { TreeKind }
+import goliath.tree {
+    Tree, NodeId, Item, NodeStore, StoreError, TreeError, NODE_BLOCKS, tree_new, tree_open,
+    tree_get, tree_insert, tree_remove, tree_seek, tree_write_node
+}
+
+# Groups between a free and the reuse of the block.
+pub const FREE_DELAY: u64 = 3
+
+# A group closes after this long with anything dirty (decision 12).
+pub const GROUP_INTERVAL_NS: i64 = 5000000000
+
+# A group closes once this many bytes of keys and values have changed.
+pub const DIRTY_LIMIT: i64 = 64 * 1024 * 1024
+
+# Where node blocks come from and go back to: the chunk bitmaps, or a
+# test's table. `alloc` gives `blocks` contiguous free blocks or None.
+pub trait Space
+    fn alloc(self: @&Self, blocks: u64) -> Option<Laddr>
+    fn release(self: @&Self, at: Laddr, blocks: u64)
+
+# What makes a group durable: a flush, and the write of the uberblock that
+# names the group's root.
+pub trait RootSink
+    fn flush(self: @&Self) -> Result<(), StoreError>
+    fn commit_root(self: @&Self, txg: u64, root: @Edge) -> Result<(), StoreError>
+
+# Why a group operation did not complete.
+pub enum TxgError
+    Tree(TreeError)
+    Store(StoreError)       # a flush or the root commit failed
+    NoSpace                 # no free run for a dirty node
+    Busy                    # a quiesced group has not synced yet
+    Idle                    # no group is quiesced
+    Poisoned                # an earlier sync failed; open the volume again
+
+# A group that reached the device, and the root it committed.
+pub struct Committed
+    txg: u64
+    root: Edge
+
+struct Frozen
+    txg: u64
+    root: NodeId
+
+struct DeferredFree
+    txg: u64
+    at: Laddr
+
+# One tree and its groups, over a device `D` and a space map `A`.
+pub struct Groups<D, A>
+    dev: D
+    space: A
+    tree: Tree
+    frozen: Option<Frozen>
+    last: Option<Committed>
+    frees: Vec<DeferredFree>
+    dirty_bytes: i64
+    poisoned: bool
+
+# A volume with an empty tree whose first group is 1. Nothing is on the
+# device until the first sync.
+pub fn groups_create<D: NodeStore + RootSink, A: Space>(
+    dev: D,
+    space: A,
+    kind: TreeKind,
+    hash: HashId,
+) -> Groups<D, A>
+    Groups {
+        dev: dev,
+        space: space,
+        tree: tree_new(kind, hash, 1),
+        frozen: None,
+        last: None,
+        frees: vec_new<DeferredFree>(),
+        dirty_bytes: 0,
+        poisoned: false,
+    }
+
+# The volume `last` committed, taking changes in the group after it.
+pub fn groups_open<D: NodeStore + RootSink, A: Space>(
+    dev: D,
+    space: A,
+    kind: TreeKind,
+    hash: HashId,
+    last: Committed,
+) -> Result<Groups<D, A>, TxgError>
+    var device: D = dev
+    let tree: Tree = match tree_open(@&device, kind, hash, last.root, last.txg + 1)
+        Ok(t) => t
+        Err(e) => return Err(TxgError.Tree(e))
+    Ok(Groups {
+        dev: device,
+        space: space,
+        tree: tree,
+        frozen: None,
+        last: Some(last),
+        frees: vec_new<DeferredFree>(),
+        dirty_bytes: 0,
+        poisoned: false,
+    })
+
+impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
+    # The group changes go to.
+    pub fn open_txg(self: @Groups<D, A>) -> u64
+        self.tree.open_txg()
+
+    # The newest group this Groups committed or was opened at.
+    pub fn last_committed(self: @Groups<D, A>) -> Option<Committed>
+        self.last
+
+    # The quiesced group awaiting sync.
+    pub fn quiesced_txg(self: @Groups<D, A>) -> Option<u64>
+        match self.frozen
+            Some(f) => Some(f.txg)
+            None => None
+
+    # Frees made but not yet applied: they wait FREE_DELAY groups.
+    pub fn pending_frees(self: @Groups<D, A>) -> i64
+        self.frees.len()
+
+    pub fn device(self: @&Groups<D, A>) -> @&D
+        @&self.dev
+
+    pub fn space(self: @&Groups<D, A>) -> @&A
+        @&self.space
+
+    pub fn tree(self: @Groups<D, A>) -> @Tree
+        @self.tree
+
+    # True when the open group should close: it holds a change and is
+    # `age_ns` old past the interval, or its changes passed the limit.
+    pub fn close_due(self: @Groups<D, A>, age_ns: i64) -> bool
+        if not self.tree.is_dirty(self.tree.root())
+            return false
+        age_ns >= GROUP_INTERVAL_NS or self.dirty_bytes >= DIRTY_LIMIT
+
+    pub fn get(self: @&Groups<D, A>, key: [u8]) -> Result<Option<Vec<u8>>, TxgError>
+        self.check_usable()?
+        match tree_get(@&self.tree, @&self.dev, key)
+            Ok(v) => Ok(v)
+            Err(e) => Err(TxgError.Tree(e))
+
+    # The first item whose key is not below `from`.
+    pub fn seek(self: @&Groups<D, A>, from: [u8]) -> Result<Option<Item>, TxgError>
+        self.check_usable()?
+        match tree_seek(@&self.tree, @&self.dev, from)
+            Ok(v) => Ok(v)
+            Err(e) => Err(TxgError.Tree(e))
+
+    # Store `value` under `key` in the open group.
+    pub fn insert(self: @&Groups<D, A>, key: [u8], value: [u8]) -> Result<(), TxgError>
+        self.check_usable()?
+        match tree_insert(@&self.tree, @&self.dev, key, value)
+            Ok(_) => pass
+            Err(e) => return Err(TxgError.Tree(e))
+        self.dirty_bytes += key.len + value.len
+        Ok(())
+
+    # Remove `key` in the open group; false when it was not there.
+    pub fn remove(self: @&Groups<D, A>, key: [u8]) -> Result<bool, TxgError>
+        self.check_usable()?
+        match tree_remove(@&self.tree, @&self.dev, key)
+            Ok(found) =>
+                if found
+                    self.dirty_bytes += key.len
+                Ok(found)
+            Err(e) => Err(TxgError.Tree(e))
+
+    # Close the open group and open the next. The closed group's tree is
+    # frozen until `sync` writes it. Its number is returned.
+    pub fn quiesce(self: @&Groups<D, A>) -> Result<u64, TxgError>
+        self.check_usable()?
+        if self.frozen.is_some()
+            return Err(TxgError.Busy)
+        let txg: u64 = self.tree.open_txg()
+        self.frozen = Some(Frozen { txg: txg, root: self.tree.root() })
+        self.tree.advance(txg + 1)
+        self.dirty_bytes = 0
+        Ok(txg)
+
+    # Write the quiesced group and make it the committed state.
+    pub fn sync(self: @&Groups<D, A>) -> Result<Committed, TxgError>
+        self.check_usable()?
+        let frozen: Frozen = match self.frozen
+            Some(f) => f
+            None => return Err(TxgError.Idle)
+        match self.write_group(frozen)
+            Ok(c) =>
+                self.frozen = None
+                self.last = Some(c)
+                Ok(c)
+            Err(e) =>
+                self.poisoned = true
+                Err(e)
+
+    # Quiesce the open group and sync it: an explicit sync.
+    pub fn commit(self: @&Groups<D, A>) -> Result<Committed, TxgError>
+        if self.frozen.is_some()
+            self.sync()?
+        self.quiesce()?
+        self.sync()
+
+    fn check_usable(self: @Groups<D, A>) -> Result<(), TxgError>
+        if self.poisoned
+            return Err(TxgError.Poisoned)
+        Ok(())
+
+    fn write_group(self: @&Groups<D, A>, frozen: Frozen) -> Result<Committed, TxgError>
+        let dirty: Vec<NodeId> = self.tree.dirty_postorder(frozen.root)
+        for i in 0..dirty.len()
+            let at: Laddr = match self.space.alloc(NODE_BLOCKS)
+                Some(a) => a
+                None => return Err(TxgError.NoSpace)
+            self.tree.set_address(dirty[i], at)
+        for i in 0..dirty.len()
+            match tree_write_node(@&self.tree, @&self.dev, dirty[i], frozen.txg)
+                Ok(_) => pass
+                Err(e) => return Err(TxgError.Tree(e))
+        let root: Edge = match self.tree.edge_of(frozen.root)
+            Some(e) => e
+            None => return Err(TxgError.Tree(TreeError.Unwritten))
+        self.flushed()?
+        match self.dev.commit_root(frozen.txg, @root)
+            Ok(_) => pass
+            Err(e) => return Err(TxgError.Store(e))
+        self.flushed()?
+        let freed: Vec<Laddr> = self.tree.take_retired(frozen.txg)
+        for i in 0..freed.len()
+            self.frees.push(DeferredFree { txg: frozen.txg, at: freed[i] })
+        self.apply_frees(frozen.txg)
+        Ok(Committed { txg: frozen.txg, root: root })
+
+    fn flushed(self: @&Groups<D, A>) -> Result<(), TxgError>
+        match self.dev.flush()
+            Ok(_) => Ok(())
+            Err(e) => Err(TxgError.Store(e))
+
+    # Release every free made FREE_DELAY or more groups before `txg`.
+    fn apply_frees(self: @&Groups<D, A>, txg: u64)
+        var i: i64 = 0
+        while i < self.frees.len()
+            let f: DeferredFree = self.frees[i]
+            if f.txg + FREE_DELAY <= txg
+                self.space.release(f.at, NODE_BLOCKS)
+                self.frees.remove_at(i)
+            else
+                i += 1
