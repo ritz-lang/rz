@@ -227,7 +227,7 @@ def test_init_prism_starts_the_split_session_and_never_rzsh():
     module = INIT.read_text()
     # mode=prism starts prismd, then prismterm, and falls back to the v1
     # session when either is not in the image yet (M1.4).
-    assert "start_split_session()" in source, source
+    assert "run_split_session()" in source, source
     assert '"/bin/prismd"' in module, module
     assert '"/bin/prismterm"' in module, module
     assert "run_session()" in source, "the v1 session is the fallback"
@@ -251,6 +251,36 @@ def test_init_prism_starts_the_split_session_and_never_rzsh():
     assert "stay_alive" in source, source
 
 
+def _split_session() -> str:
+    """init_modes.ritz's run_split_session, from its signature to the next
+    top-level item."""
+    text = INIT.read_text()
+    start = text.index("fn run_split_session()")
+    end = text.find("\n# ", start)
+    return text[start:end if end != -1 else len(text)]
+
+
+@pytest.mark.unit
+def test_init_prism_falls_back_when_prismterm_fails():
+    """AGAST #5651: a prismterm that exits inside its start-up window, or
+    with a failure status, never gave the user a terminal. The split session
+    reports failure so prism_mode runs the v1 session, instead of leaving a
+    dead screen."""
+    source = _split_session()
+    module = INIT.read_text()
+    assert "const CLIENT_START_WAIT_MS" in module, module
+    window = source.find("exit_within(@&client, CLIENT_START_WAIT_MS)")
+    assert window != -1, "the terminal's start-up window is watched"
+    early = source[window:source.find("the split session is up", window)]
+    assert "stop(@&server)" in early and "return false" in early, early
+    wait_at = source.find("client.wait()")
+    assert wait_at > window, source
+    after = source[wait_at:]
+    assert "code == 0" in after, "only a clean exit counts as a session"
+    assert after.rstrip().endswith("clean"), after
+    assert "\n    true\n" not in after, "a failed terminal must not count as a session"
+
+
 @pytest.mark.unit
 def test_init_prism_runs_bin_rz_version_before_starting_prism():
     """AGAST #5126: the Prism image has no shell, so its init is the boot
@@ -261,7 +291,7 @@ def test_init_prism_runs_bin_rz_version_before_starting_prism():
     module = INIT.read_text()
     assert '"--version"' in module, module
     version_at = source.find("print_version()")
-    session_at = source.find("start_split_session()")
+    session_at = source.find("run_split_session()")
     assert version_at != -1 and session_at != -1, source
     assert version_at < session_at, "rz --version must finish before the session starts"
     assert "stay_alive" in source, source
@@ -322,6 +352,20 @@ def test_prism_boot_script_reads_the_first_frame_headless():
     assert IOMMU in text, text
     assert "mkinitramfs.py" in text and "harland/initramfs.tar" in text, text
     assert FRAME_TOOL.is_file()
+
+
+@pytest.mark.unit
+def test_prism_boot_script_boots_the_default_mode_to_an_echoing_terminal():
+    """AGAST #5651: the gate boots `-- mode=prism`, the mode a user gets, and
+    requires both init's fallback line on COM1 and a typed command echoed
+    in the terminal, so a dead screen fails the gate."""
+    text = BOOT_SCRIPT.read_text()
+    stage = text[text.index('"-- mode=prism" > "$WORK/esp/harland/cmdline"\nout_fb='):]
+    stage = stage[:stage.index("# M1.5")]
+    assert 'boot fallback "file:$WORK/fallback-serial.log"' in stage, stage
+    assert '"ECHO before Enter"' in stage, stage
+    assert "the split session failed; running the v1 session" in stage, stage
+    assert "the split session failed; running the v1 session" in INIT.read_text()
 
 
 @pytest.mark.unit

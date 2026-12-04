@@ -40,6 +40,11 @@ const CAP_RIGHT_WRITE: u32 = 2
 const READY_WAIT_MS: i64 = 700
 const READY_POLL_MS: i64 = 10
 
+# How long prismterm gets to open its surface before init counts the split
+# session as up. A terminal that exits inside this window, whatever its
+# status, never reached the user, and init runs the v1 session instead.
+const CLIENT_START_WAIT_MS: i64 = 3000
+
 # Spawn `path` with `args` (args[0] is the program's name) and wait for it.
 fn spawn_and_wait(path: StrView, args: Span<StrView>) -> Result<i32, Errno>
     let cmd: Command = command(path, args)
@@ -90,16 +95,23 @@ fn exit_code(child: @&Child) -> Option<i32>
 # this liveness window is the gate; the client's Welcome is the real
 # handshake once prismterm connects.
 fn wait_ready(server: @&Child) -> bool
+    match exit_within(server, READY_WAIT_MS)
+        Some(code) =>
+            print("[init_prism] prismd exited {code} before it was ready\n")
+            false
+        None => true
+
+# The child's exit code if it exits within `window_ms`; None when it is
+# still running at the end of the window.
+fn exit_within(child: @&Child, window_ms: i64) -> Option<i32>
     var waited: i64 = 0
-    while waited < READY_WAIT_MS
-        match exit_code(server)
-            Some(code) =>
-                print("[init_prism] prismd exited {code} before it was ready\n")
-                return false
+    while waited < window_ms
+        match exit_code(child)
+            Some(code) => return Some(code)
             None => pass
         sleep_ms(READY_POLL_MS)
         waited += READY_POLL_MS
-    true
+    None
 
 # Start the display server and give it the input device. It is the one
 # process besides init that reads the keyboard, so init passes the bootstrap
@@ -174,13 +186,14 @@ fn drop_pair(pair: @ChannelPair)
     let _ = pair.endpoint_a.revoke()
     let _ = pair.endpoint_b.revoke()
 
-# Start the v2 split session: prismd owns the frame and input, prismterm is
+# Run the v2 split session: prismd owns the frame and input, prismterm is
 # its one client. init brokers the channel between them because there is no
-# session broker yet (M2). False when a binary, a grant or the server's
-# start-up window is not there, so the caller runs the v1 session; every
-# child started here is stopped, and the channel dropped, before a false
-# return.
-fn start_split_session() -> bool
+# session broker yet (M2). True when the terminal came up and later exited
+# cleanly. False when a binary, a grant or the server's start-up window is
+# not there, or when the terminal exits inside its own start-up window or
+# with a failure status, so the caller runs the v1 session; every child
+# started here is stopped, and the channel dropped, before a false return.
+fn run_split_session() -> bool
     let pair: ChannelPair = match channel_create()
         Ok(p) => p
         Err(e) =>
@@ -235,22 +248,33 @@ fn start_split_session() -> bool
     # consume a message meant for the terminal and the channel closes with
     # the last of them.
     drop_pair(@pair)
-    print("[init_prism] the split session is up\n")
 
-    match client.wait()
-        Ok(code) => print("[init_prism] prismterm exited {code}\n")
-        Err(e) => print("[init_prism] lost /bin/prismterm (errno {e.code()})\n")
+    match exit_within(@&client, CLIENT_START_WAIT_MS)
+        Some(code) =>
+            print("[init_prism] prismterm exited {code} before its surface was up\n")
+            stop(@&server)
+            return false
+        None => print("[init_prism] the split session is up\n")
+
+    let clean: bool = match client.wait()
+        Ok(code) =>
+            print("[init_prism] prismterm exited {code}\n")
+            code == 0
+        Err(e) =>
+            print("[init_prism] lost /bin/prismterm (errno {e.code()})\n")
+            false
     stop(@&server)
-    true
+    clean
 
-# mode=prism: the v2 split session, with the v1 session as the fallback when
-# prismd or prismterm is not in the image yet. init stays PID 1 after the
-# session exits: its exit would power the machine off, and the console takes
-# the frame back.
+# mode=prism: the v2 split session, with the v1 session as the fallback
+# whenever the split one does not give the user a working terminal: prismd or
+# prismterm missing from the image, a refused grant, or a terminal that fails.
+# init stays PID 1 after the session exits: its exit would power the machine
+# off, and the console takes the frame back.
 pub fn prism_mode() -> i32
     print_version()
-    if not start_split_session()
-        print("[init_prism] the split session did not start; running the v1 session\n")
+    if not run_split_session()
+        print("[init_prism] the split session failed; running the v1 session\n")
         run_session()
     stay_alive()
 

@@ -36,6 +36,12 @@
 # client disconnects, and init's exit powers the machine off. Its transcript
 # is the prismd serial log.
 #
+# A fifth boot is the one a user gets: plain `-- mode=prism`, with COM1 in
+# a file. Until prismterm speaks prismd's protocol (AGAST #5652) the split
+# session's terminal fails, and init must say so on COM1 and run the v1
+# session, where a typed command echoes (AGAST #5651). A dead screen there
+# is what a user booting the default mode sees.
+#
 # The M1.5 stage (AGAST #5559) is where the split session lands: `prismd`
 # and one fullscreen `prismterm`. Its harness is prism_m1.py — ready-line
 # parsing from the serial log, a PPM framebuffer readback decoded to text,
@@ -118,7 +124,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial serial vkcube m1; do
+        for b in no-serial serial vkcube fallback m1; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -126,6 +132,9 @@ cleanup() {
         done
         if [ -e "$WORK/serial.log" ]; then
             cp "$WORK/serial.log" "$KEEP_WORK/prism-serial.log"
+        fi
+        if [ -e "$WORK/fallback-serial.log" ]; then
+            cp "$WORK/fallback-serial.log" "$KEEP_WORK/prism-fallback-serial.log"
         fi
         if [ -e "$WORK/m1-serial.log" ]; then
             cp "$WORK/m1-serial.log" "$KEEP_WORK/prism-m1-serial.log"
@@ -287,6 +296,29 @@ if [ "$rc" -eq 0 ]; then
     fi
 fi
 
+# The default mode: `-- mode=prism` must end at a terminal that echoes a
+# typed command. The split session's terminal cannot draw yet (AGAST #5652),
+# so init reports the failure on COM1 and runs the v1 session (AGAST #5651).
+printf '%s\n' "-- mode=prism" > "$WORK/esp/harland/cmdline"
+out_fb="$(boot fallback "file:$WORK/fallback-serial.log")" || rc=1
+printf '%s\n' "$out_fb"
+for marker in "ECHO before Enter" "CLEAR"; do
+    if ! printf '%s\n' "$out_fb" | grep -qF "$marker"; then
+        echo "FAIL: the mode=prism boot did not report '$marker': no usable terminal (AGAST #5651)" >&2
+        rc=1
+    fi
+done
+for marker in "[init_prism] the split session failed; running the v1 session" \
+              "[init_prism] starting Indium..."; do
+    if ! grep -aqF "$marker" "$WORK/fallback-serial.log" 2>/dev/null; then
+        echo "FAIL: the mode=prism boot did not report '$marker' (AGAST #5651)" >&2
+        if [ -f "$WORK/fallback-serial.log" ]; then
+            tail -40 "$WORK/fallback-serial.log" | sed 's/^/  fallback: /' >&2
+        fi
+        rc=1
+    fi
+done
+
 # M1.5 (AGAST #5559): a live shell in a prismterm surface. prism_m1.py's
 # harness is real and is exercised by its selftest on every boot; the live
 # phases need a v2 display server, so they run when the image's prismd
@@ -369,6 +401,7 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS: /bin/rz --version ran in the Indium image (serial log)"
     echo "PASS: prismd took a client, composited its surface, logged a frame time, and stopped"
     echo "PASS: /bin/ssh -h ran in the Indium image (serial log)"
+    echo "PASS: -- mode=prism fell back to the v1 session and a typed command echoed"
     echo "PASS: Indium renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
     if [ ! -f "$INITRAMFS_BIN/prismd.elf" ] || [ ! -f "$INITRAMFS_BIN/prismterm.elf" ] \
             || ! grep -aqF 'prismd: ready' "$INITRAMFS_BIN/prismd.elf"; then
