@@ -6,13 +6,12 @@
 #
 # The image is the real one: every Harland [[bin]] (tools/indium_build.py) with
 # indium's /bin/init, packed on the ESP as harland/initramfs.tar so
-# BOOTX64.EFI hands it to the kernel in BootInfo (AGAST #4253). The ESP's
-# harland/cmdline is `make prism`'s, `-- mode=prism`: the loader passes it in
-# BootInfo, and init, reading it at /sys/boot/cmdline, tries the split
-# /bin/prismd + /bin/prismterm session and falls back to /bin/prism_session
-# until those binaries are packed. This test does not pack them, so it boots
-# the v1 fallback; PRISM_CMDLINE='-- mode=prism-session' selects that session
-# directly. The session starts one interactive /bin/rzsh on a pseudo-terminal:
+# BOOTX64.EFI hands it to the kernel in BootInfo (AGAST #4253). The first three
+# boots run the v1 single-process session: the ESP's harland/cmdline is
+# `-- mode=prism-session`, which the loader passes in BootInfo and init runs
+# /bin/prism_session directly. The M1.5 stage below is the one that boots the
+# split session (`-- mode=prism`). The session starts one interactive /bin/rzsh
+# on a pseudo-terminal:
 # each key is forwarded as it arrives, so the shell echoes it before Enter,
 # `clear` clears the screen, and a full-screen program (buddhafinger) draws
 # into the session.
@@ -31,28 +30,35 @@
 # boots print their time-to-first-frame, so the cost of driving COM1 is
 # measured, not guessed. A third boot runs the guest-surface scenario:
 # `vkcube` splits the screen, `Ctrl-T` swaps the split and resizes the cube,
-# and the cube keeps spinning (AGAST #5465).
+# and the cube keeps spinning (AGAST #5465). A fourth boot runs `-- mode=prismd`:
+# init starts /bin/prismd and /bin/prism_client, the client creates a surface
+# on a buffer prismd grants, prismd composites it and logs a frame time, the
+# client disconnects, and init's exit powers the machine off. Its transcript
+# is the prismd serial log.
 #
 # The M1.5 stage (AGAST #5559) is where the split session lands: `prismd`
 # and one fullscreen `prismterm`. Its harness is prism_m1.py — ready-line
 # parsing from the serial log, a PPM framebuffer readback decoded to text,
 # echo/clear/tab/colour assertions and the second-connection verdict — and
-# its selftest runs on every boot. The live phases need #5557's prismterm
-# and #5558's init_prism; until those binaries are in the image the boot
-# prints `SKIP: waiting on #5557/#5558` rather than passing silently.
+# its selftest runs on every boot. The live phases need a v2 display server:
+# one that announces `prismd: ready` on the serial console, the line init
+# waits on and prism_m1.py reads. The M1.1 skeleton (#5555) speaks its own
+# single-client protocol and announces no readiness, so the stage prints
+# `SKIP: waiting on #5559` rather than boot a split that cannot reach a
+# shell.
 #
 # image-optional: /bin/prismd /bin/prismterm
-# The live phases probe the pair and skip when it is absent, so the image
-# plan is not required to ship them yet.
+# The live phases probe the pair and the ready line, so the image plan is not
+# required to ship a v2 server yet.
 #
 # Usage: tools/test_prism_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N  seconds each boot may take (default 300)
 #        KEEP_WORK=DIR   copy each boot's frame (prism-*.ppm) and decoded
 #                        screen (prism-*.txt) into DIR
-#        PRISM_CMDLINE=S the boot command line (default `-- mode=prism`,
-#                        which falls back to the v1 session in this image;
-#                        `-- mode=prism-session` selects it directly)
+#        PRISM_CMDLINE=S the session boots' command line (default
+#                        `-- mode=prism-session`, the v1 session; the M1.5
+#                        stage always boots `-- mode=prism`)
 #        OVMF_CODE=F     OVMF firmware to use (default: search the usual paths)
 #        GOP_WIDTH=W GOP_HEIGHT=H  the VGA EDID mode (default 1600x900)
 #
@@ -67,7 +73,7 @@ INDIUM_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$INDIUM_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 TIMEOUT="${BOOT_TIMEOUT:-300}"
-PRISM_CMDLINE="${PRISM_CMDLINE:--- mode=prism}"
+PRISM_CMDLINE="${PRISM_CMDLINE:--- mode=prism-session}"
 # The GOP mode QEMU advertises in EDID, the Makefile's default (AGAST #5459).
 GOP_WIDTH="${GOP_WIDTH:-1600}"
 GOP_HEIGHT="${GOP_HEIGHT:-900}"
@@ -100,7 +106,8 @@ os_out_build
 NIC_DEV="virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on"
 
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
-         "$INITRAMFS_BIN/prism_demo.elf" "$INITRAMFS_BIN/prism_session.elf"; do
+         "$INITRAMFS_BIN/prism_demo.elf" "$INITRAMFS_BIN/prism_session.elf" \
+         "$INITRAMFS_BIN/prismd.elf" "$INITRAMFS_BIN/prism_client.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -121,6 +128,9 @@ cleanup() {
         fi
         if [ -e "$WORK/m1-serial.log" ]; then
             cp "$WORK/m1-serial.log" "$KEEP_WORK/prism-m1-serial.log"
+        fi
+        if [ -e "$WORK/prismd/serial.log" ]; then
+            cp "$WORK/prismd/serial.log" "$KEEP_WORK/prismd-serial.log"
         fi
     fi
     rm -rf "$WORK"
@@ -185,6 +195,7 @@ boot() {
 boot_split() {
     local dir="$WORK/m1"
     mkdir -p "$dir"
+    printf '%s\n' "-- mode=prism" > "$WORK/esp/harland/cmdline"
     python3 "$SCRIPT_DIR/prism_m1.py" watch --qmp "$dir/qmp.sock" \
         --serial "$WORK/m1-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
         qemu-system-x86_64 "${qemu_machine[@]}" -display none
@@ -193,6 +204,32 @@ boot_split() {
 frame_time() { printf '%s\n' "$1" | awk '/^FRAME /{print $2}'; }
 # The GOP mode prism_session.py prints for the first frame, WxH.
 resolution() { printf '%s\n' "$1" | awk '/^RESOLUTION /{print $2; exit}'; }
+
+# One boot of `-- mode=prismd`: no screen reader, because init's exit powers
+# the machine off and the serial log carries what prismd and its client
+# printed. It needs no NIC: init starts no network service in this mode. The
+# cmdline is rewritten in the shared ESP; this boot runs last.
+boot_prismd() {
+    local dir="$WORK/prismd"
+    local serial="$dir/serial.log"
+    mkdir -p "$dir"
+    printf '%s\n' "-- mode=prismd" > "$WORK/esp/harland/cmdline"
+    local pvars=()
+    for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
+        if [ -f "$p" ]; then
+            cp "$p" "$WORK/prismd-vars.fd"
+            pvars=(-drive "if=pflash,format=raw,file=$WORK/prismd-vars.fd")
+            break
+        fi
+    done
+    timeout "$TIMEOUT" qemu-system-x86_64 -cpu Haswell-v1 -smp 4 -m 2G \
+        -machine q35 \
+        -device "VGA,edid=on,xres=$GOP_WIDTH,yres=$GOP_HEIGHT" \
+        -device "virtio-keyboard-pci,romfile=" \
+        -serial "file:$serial" -display none -no-reboot -monitor none \
+        -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${pvars[@]}" \
+        -drive "format=raw,file=fat:rw:$WORK/esp" >/dev/null 2>&1
+}
 
 rc=0
 out_none="$(boot no-serial none)" || rc=1
@@ -244,18 +281,19 @@ fi
 
 # M1.5 (AGAST #5559): a live shell in a prismterm surface. prism_m1.py's
 # harness is real and is exercised by its selftest on every boot; the live
-# phases need #5557's prismterm and #5558's init_prism, which are not in
-# this base image, so they print an explicit SKIP instead of passing
-# silently. Once those binaries are in the image the same script runs them.
+# phases need a v2 display server, so they run when the image's prismd
+# carries its readiness announcement and print an explicit SKIP otherwise
+# instead of passing silently.
 if ! python3 "$SCRIPT_DIR/prism_m1.py" selftest; then
     echo "FAIL: the M1.5 gate harness selftest failed (AGAST #5559)" >&2
     rc=1
 fi
 # The split session is a separate image run, so its result does not depend
-# on the legacy session phases above: once #5558 makes `mode=prism` the
-# split boot, this stage still runs even while the old checks are retuned.
+# on the legacy session phases above: this stage boots `-- mode=prism`
+# itself, even while the old checks run the v1 session.
 m1_rc=0
-if [ -f "$INITRAMFS_BIN/prismd.elf" ] && [ -f "$INITRAMFS_BIN/prismterm.elf" ]; then
+if [ -f "$INITRAMFS_BIN/prismd.elf" ] && [ -f "$INITRAMFS_BIN/prismterm.elf" ] \
+        && grep -aqF 'prismd: ready' "$INITRAMFS_BIN/prismd.elf"; then
     out_m1="$(boot_split)" || m1_rc=1
     printf '%s\n' "$out_m1"
     if [ "$m1_rc" -eq 0 ]; then
@@ -268,9 +306,9 @@ if [ -f "$INITRAMFS_BIN/prismd.elf" ] && [ -f "$INITRAMFS_BIN/prismterm.elf" ]; 
         done
     fi
 else
-    echo "SKIP: waiting on #5557/#5558: prismd ready line (no prismd.elf in the image)"
-    echo "SKIP: waiting on #5557/#5558: prismterm echo, clear, tab and colour in the framebuffer readback"
-    echo "SKIP: waiting on #5557/#5558: second client refused or queued"
+    echo "SKIP: waiting on #5559: a v2 prismd that announces 'prismd: ready'"
+    echo "SKIP: waiting on #5559: prismterm echo, clear, tab and colour in the framebuffer readback"
+    echo "SKIP: waiting on #5559: second client refused or queued"
 fi
 [ "$m1_rc" -eq 0 ] || rc=1
 
@@ -291,6 +329,29 @@ if [ "$rc" -eq 0 ]; then
     done
 fi
 
+# The display-server boot: one client creates a surface on a buffer prismd
+# grants, prismd composites it and logs a frame time, then both stop and the
+# machine powers off (AGAST #5555).
+prismd_rc=0
+boot_prismd || prismd_rc=$?
+if [ "$prismd_rc" -ne 0 ]; then
+    echo "FAIL: the mode=prismd boot did not power off (qemu $prismd_rc)" >&2
+    rc=1
+fi
+for marker in "prismd: client connected" "prismd: surface 1 64x48" \
+              "prismd: frame 1 composite" "prismd: sample at" "rgb 255 0 0" \
+              "prism_client: filled 64x48" "prism_client: frame 1 for surface 1" \
+              "[init_prismd] client exited 0" "[init_prismd] prismd exited 0"; do
+    if ! grep -aqF "$marker" "$WORK/prismd/serial.log" 2>/dev/null; then
+        echo "FAIL: the mode=prismd boot did not report '$marker' (AGAST #5555)" >&2
+        rc=1
+    fi
+done
+if [ "$rc" -ne 0 ] && [ -f "$WORK/prismd/serial.log" ]; then
+    echo "----- mode=prismd serial log (tail) -----" >&2
+    tail -40 "$WORK/prismd/serial.log" | sed 's/^/  prismd: /' >&2
+fi
+
 if [ "$rc" -eq 0 ]; then
     echo "PASS: make prism boots the Indium session, no serial console"
     echo "PASS: the login is compositor-drawn under the Indium wordmark, not a terminal tile"
@@ -298,9 +359,11 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS: one Ctrl-C stopped a running ping and returned the prompt"
     echo "PASS: vkcube splits the screen, resizes with the layout, and spins"
     echo "PASS: /bin/rz --version ran in the Indium image (serial log)"
+    echo "PASS: prismd took a client, composited its surface, logged a frame time, and stopped"
     echo "PASS: Indium renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
-    if [ ! -f "$INITRAMFS_BIN/prismd.elf" ] || [ ! -f "$INITRAMFS_BIN/prismterm.elf" ]; then
-        echo "M1.5 split-session gate staged: harness selftest green, live phases SKIP pending #5557/#5558"
+    if [ ! -f "$INITRAMFS_BIN/prismd.elf" ] || [ ! -f "$INITRAMFS_BIN/prismterm.elf" ] \
+            || ! grep -aqF 'prismd: ready' "$INITRAMFS_BIN/prismd.elf"; then
+        echo "M1.5 split-session gate staged: harness selftest green, live phases SKIP pending #5559"
     fi
     echo "Indium first frame: no serial ${t_none}s; serial file ${t_file}s"
 fi
