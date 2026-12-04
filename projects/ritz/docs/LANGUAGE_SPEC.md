@@ -7786,8 +7786,8 @@ The attributes are a closed set:
 | `[[test_helper]]` | `fn` | may `assert`; a failure reports the calling test's line ([§17.1](#171-test-attribute)) |
 | `[[fuzz]]` | `fn` | a fuzz target: one `[u8]` input, an integer or nothing ([§17.1](#171-test-attribute)) |
 | `[[bench]]` | `fn` | a benchmark: one `b: @&Bencher`, an integer or nothing ([§17.1](#171-test-attribute)) |
-| `[[target_os = "<os>"]]` | `fn`, `struct`, `const` | the item exists only when compiling for `<os>` ([§17.2](#172-target-attribute)) |
-| `[[target_arch = "<arch>"]]` | `fn`, `struct`, `const` | the item exists only when compiling for `<arch>` ([§17.2](#172-target-attribute)) |
+| `[[target_os = "<os>"]]` | `fn`, `struct`, `const`, `impl` | the item exists only when compiling for `<os>` ([§17.2](#172-target-attribute)) |
+| `[[target_arch = "<arch>"]]` | `fn`, `struct`, `const`, `impl` | the item exists only when compiling for `<arch>` ([§17.2](#172-target-attribute)) |
 | `[[packed]]` | `struct` | no padding; alignment 1 ([§17.4](#174-packed-structs)) |
 | `[[naked]]` | `fn` | no prologue or epilogue; the body is `asm` only ([§17.5](#175-naked-functions)) |
 | `[[inline]]` | `fn` | inlining hint ([§17.6](#176-inlining-attributes)) |
@@ -7811,6 +7811,35 @@ struct Header
 [[packed]]
 fn checksum() -> u8
     0
+```
+
+A method in an `impl` takes a `fn`'s attributes, written before it at the
+method's indentation, except `[[test]]`, `[[bench]]` and `[[fuzz]]` (the
+test tables list free fns) and `[[naked]]` and `[[callconv]]` (a method's
+calling convention is the compiler's):
+
+```ritz
+struct Meter
+    reading: i64
+
+impl Meter
+    [[inline]]
+    fn value(self: @Meter) -> i64
+        self.reading
+
+    [[must_use]]
+    fn doubled(self: @Meter) -> i64
+        self.reading * 2
+```
+
+```ritz expect-error="attribute 'test' applies to free fns, not methods"
+struct Meter
+    reading: i64
+
+impl Meter
+    [[test]]
+    fn test_reading() -> i32
+        0
 ```
 
 `[[a, b]]` means `[[a]]` and `[[b]]`, and a trailing comma is allowed. Each
@@ -7983,7 +8012,7 @@ fn platform_id() -> i32
     1
 ```
 
-A `fn`, `struct` or `const` may be gated to a target OS with
+A `fn`, `struct`, `const` or `impl` may be gated to a target OS with
 `[[target_os = "<os>"]]`, to a target architecture with
 `[[target_arch = "<arch>"]]`, or to both:
 
@@ -8001,6 +8030,30 @@ its target triple (`--target` in ritz0; ritz1 emits an x86_64 triple) unless
 a `--target-arch` flag overrides it. An item with no target attribute is
 always kept. An item carrying both must match both: gating to one does not
 excuse a mismatch in the other.
+
+A gate on an `impl` applies to the whole block: on another target the block
+and its methods do not exist, so a type may have one block per target. A
+method may also carry a gate of its own:
+
+```ritz
+struct Clock
+    ticks: u64
+
+[[target_os = "linux"]]
+impl Clock
+    fn source(self: @Clock) -> StrView
+        "clock_gettime"
+
+[[target_os = "harland"]]
+impl Clock
+    fn source(self: @Clock) -> StrView
+        "the kernel tick"
+
+impl Clock
+    [[target_arch = "x86_64"]]
+    fn counter(self: @Clock) -> StrView
+        "rdtsc"
+```
 
 A `fn` or `struct` name may have one variant per target. Two definitions
 gated to the same target are an error naming both
