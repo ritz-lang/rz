@@ -10,14 +10,19 @@
 
 import ritzlib.span { Span }
 
+import api.display_buffer { mix, pack_pixel, pack_rgba }
 import term.cell { ATTR_BOLD, ATTR_REVERSE, ATTR_UNDERLINE, Cell }
-import term.font { Face, blend }
+import term.font { Face }
 import term.screen { Cells, PaintPlan }
 import types.rect { Rect }
 
-# The default dark terminal theme, as 0xRRGGBB.
-pub const INK: u32 = 0x00E8EEF2
-pub const BACKGROUND: u32 = 0x001E1F22
+# The dark theme's colours, as 0xRRGGBB.
+pub const DARK_INK: u32 = 0x00E8EEF2
+pub const DARK_BACKGROUND: u32 = 0x001E1F22
+
+# How opaque the translucent theme's background is: about 88%, enough to
+# read text over any wallpaper.
+pub const GLASS_ALPHA: u8 = 0xE0
 
 # A row starts on a 64-byte boundary; api.display_buffer is the wire's
 # definition of that stride.
@@ -28,15 +33,37 @@ pub fn row_bytes(width: i64) -> i64
     let bytes: i64 = width * 4
     ((bytes + ROW_ALIGNMENT - 1) / ROW_ALIGNMENT) * ROW_ALIGNMENT
 
-# The foreground and background a terminal paints in.
+# The foreground and background a terminal paints in, as 0xRRGGBB, and how
+# opaque the background is. Only the theme's own background is translucent:
+# ink, and any cell that names its own background, is opaque.
 pub struct Theme
     fg: u32
     bg: u32
+    alpha: u8
 
 impl Theme
-    # The default dark theme.
+    # The dark theme, opaque: the compositor copies the pane.
     pub fn dark() -> Theme
-        Theme { fg: INK, bg: BACKGROUND }
+        Theme { fg: DARK_INK, bg: DARK_BACKGROUND, alpha: 255 }
+
+    # The dark theme's colours over a translucent background, the terminal's
+    # default: the compositor blends the pane over the wallpaper.
+    pub fn translucent() -> Theme
+        Theme { fg: DARK_INK, bg: DARK_BACKGROUND, alpha: GLASS_ALPHA }
+
+    # True when nothing beneath the pane can show through it.
+    pub fn is_opaque(self: @Theme) -> bool
+        self.alpha == 255
+
+    # The background as the buffer stores it, premultiplied by its alpha.
+    pub fn background(self: @Theme) -> u32
+        let rgb: u32 = self.bg
+        pack_pixel(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8,
+                   (rgb & 0xFF) as u8, self.alpha)
+
+# An opaque buffer word from a 0xRRGGBB colour.
+fn opaque(rgb: u32) -> u32
+    pack_rgba(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8, 255)
 
 # A writable pixel surface over a granted buffer.
 pub struct Surface
@@ -72,32 +99,30 @@ impl Surface
         let a: u32 = self.pixels.get(at + 3) as u32
         r | (g << 8) | (b << 16) | (a << 24)
 
-    # One opaque pixel from a 0xRRGGBB colour.
-    fn put(self: @Surface, x: i64, y: i64, rgb: u32)
+    # One premultiplied RGBA8888 word at (x, y).
+    fn put(self: @Surface, x: i64, y: i64, word: u32)
         if x < 0 or y < 0 or x >= self.width or y >= self.height
             return
-        let at: i64 = y * self.stride + x * 4
-        let row: *u8 = self.pixels.get_ptr(at)
-        *(row + 0) = ((rgb >> 16) & 0xFF) as u8
-        *(row + 1) = ((rgb >> 8) & 0xFF) as u8
-        *(row + 2) = (rgb & 0xFF) as u8
-        *(row + 3) = 255
+        self.store(y * self.stride + x * 4, word)
 
-    # Fill the w-by-h rectangle at (x, y) with an opaque colour.
-    fn fill(self: @Surface, x: i64, y: i64, w: i64, h: i64, rgb: u32)
+    # Fill the w-by-h rectangle at (x, y) with one premultiplied word.
+    fn fill(self: @Surface, x: i64, y: i64, w: i64, h: i64, word: u32)
         let x0: i64 = clamp(x, 0, self.width)
         let x1: i64 = clamp(x + w, 0, self.width)
         let y0: i64 = clamp(y, 0, self.height)
         let y1: i64 = clamp(y + h, 0, self.height)
         for yy in y0..y1
-            let base: i64 = yy * self.stride
+            let row: i64 = yy * self.stride
             for xx in x0..x1
-                let at: i64 = base + xx * 4
-                let row: *u8 = self.pixels.get_ptr(at)
-                *(row + 0) = ((rgb >> 16) & 0xFF) as u8
-                *(row + 1) = ((rgb >> 8) & 0xFF) as u8
-                *(row + 2) = (rgb & 0xFF) as u8
-                *(row + 3) = 255
+                self.store(row + xx * 4, word)
+
+    # `word` at byte `at` in the buffer's order: red first, alpha last.
+    fn store(self: @Surface, at: i64, word: u32)
+        let px: *u8 = self.pixels.get_ptr(at)
+        *(px + 0) = (word & 0xFF) as u8
+        *(px + 1) = ((word >> 8) & 0xFF) as u8
+        *(px + 2) = ((word >> 16) & 0xFF) as u8
+        *(px + 3) = (word >> 24) as u8
 
 # A face and a theme, ready to paint any grid.
 pub struct Renderer
@@ -135,10 +160,11 @@ impl Renderer
         if hi <= lo
             return None
         let grid_w: i64 = cols * cell_w
+        let paper: u32 = self.theme.background()
         if full
-            out.fill(0, 0, out.width(), out.height(), self.theme.bg)
+            out.fill(0, 0, out.width(), out.height(), paper)
         else
-            out.fill(0, lo * cell_h, grid_w, (hi - lo) * cell_h, self.theme.bg)
+            out.fill(0, lo * cell_h, grid_w, (hi - lo) * cell_h, paper)
         for row in lo..hi
             for col in 0..cols
                 let cell: Cell = cells.cell_at(row, col)
@@ -156,29 +182,37 @@ impl Renderer
         let bold: bool = (cell.attrs & ATTR_BOLD) != 0
         var fg: u32 = if cell.fg.is_default() then self.theme.fg else cell.fg.value(bold)
         var bg: u32 = if cell.bg.is_default() then self.theme.bg else cell.bg.value(false)
+        var swapped: bool = false
         if (cell.attrs & ATTR_REVERSE) != 0
             let swap: u32 = fg
             fg = bg
             bg = swap
+            swapped = not swapped
         # The cursor is the cell with its colours swapped, so a blank insert
         # point is a block and a character is carved out of one.
         if cursor
             let swap: u32 = fg
             fg = bg
             bg = swap
+            swapped = not swapped
+        # Only the theme's own background, left where it is, is translucent.
+        let glass: bool = cell.bg.is_default() and not swapped
+        let ink: u32 = opaque(fg)
+        let paper: u32 = if glass then self.theme.background() else opaque(bg)
         let cell_w: i64 = self.face.cell_w()
         let cell_h: i64 = self.face.cell_h()
         let x0: i64 = col * cell_w
         let y0: i64 = row * cell_h
-        if bg != self.theme.bg
-            out.fill(x0, y0, cell_w, cell_h, bg)
-        if cell.ch != ' ' and fg != bg
-            self.paint_glyph(cell.ch, x0, y0, bg, fg, out)
+        if paper != self.theme.background()
+            out.fill(x0, y0, cell_w, cell_h, paper)
+        if cell.ch != ' ' and ink != paper
+            self.paint_glyph(cell.ch, x0, y0, paper, ink, out)
         if (cell.attrs & ATTR_UNDERLINE) != 0
             for gx in 0..cell_w
-                out.put(x0 + gx, y0 + cell_h - 1, fg)
+                out.put(x0 + gx, y0 + cell_h - 1, ink)
 
-    # `c`'s ink over `bg`, one surface pixel per coverage level. The packed
+    # `c`'s ink over `bg`, both premultiplied words, one surface pixel per
+    # coverage level. The packed
     # table is scanned a byte at a time, so the hot path does no division.
     fn paint_glyph(
         self: @Renderer, c: u8, x0: i64, y0: i64, bg: u32, fg: u32, out: @Surface
@@ -198,7 +232,7 @@ impl Renderer
                 let level: u8 = if (at & 1) == 0 then byte >> 4 else byte & 0x0F
                 if level != 0
                     let a: u8 = level * 17
-                    let pixel: u32 = if a == 255 then fg else blend(bg, fg, a)
+                    let pixel: u32 = if a == 255 then fg else mix(bg, fg, a)
                     out.put(x0 + gx, y0 + gy, pixel)
 
 # `n` limited to lo..hi.

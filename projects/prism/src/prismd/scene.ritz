@@ -6,19 +6,25 @@
 # sampled through the inverse of its transform. The server owns the
 # surfaces' pixels; the scene holds only a view of them.
 #
+# A region is composed one scanline at a time in a row buffer: the
+# background, then each surface's span blended over it, then one write to
+# the scanout. A surface moved by whole pixels is read straight from its
+# rows; only a scaled or rotated one is sampled pixel by pixel.
+#
 # A surface the WM puts on a desktop is drawn only while that desktop is
 # shown, through the desktop's own transform and alpha: a desktop is a
 # subtree a switch moves as one. A surface on no desktop (a layer, the
 # cursor) is drawn on every desktop and never moves with one.
 
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.span { Span }
+import api.display_buffer { div255 }
 import types.rect { Rect }
 import compositor.damage { DamageTracker }
 import backend.scanout { Scanout }
 import prismd.protocol { DESKTOP_COUNT }
-import prismd.transform { Mat4, Point2 }
+import prismd.transform { Mat4, PixelShift, Point2 }
 
 # What a damaged region is repainted with before the surfaces in it.
 pub const BACKGROUND: u32 = 0x00101828
@@ -33,7 +39,7 @@ pub const ROLE_CURSOR: u32 = 5
 # One client surface: its logical size, the stride of its pixel run
 # (pixels per row, padding included), and premultiplied RGBA8888 pixels
 # with red in the low byte. Opaque surfaces are copied; the others blend.
-pub struct Surface
+pub struct SurfaceView
     width: i64
     height: i64
     stride: i64
@@ -41,13 +47,13 @@ pub struct Surface
     role: u32
     opaque: bool
 
-impl Surface
+impl SurfaceView
     # A view of `pixels`, which the caller keeps alive: the scene does not
     # own or copy them. A stride shorter than the width is a caller bug;
     # composite() checks the index it reads anyway.
     pub fn new(width: i64, height: i64, stride: i64, pixels: Span<u32>,
-               role: u32, opaque: bool) -> Surface
-        Surface {
+               role: u32, opaque: bool) -> SurfaceView
+        SurfaceView {
             width: width,
             height: height,
             stride: stride,
@@ -57,7 +63,7 @@ impl Surface
         }
 
     # The pixel at (x, y), or None outside the surface.
-    pub fn pixel(self: @Surface, x: i64, y: i64) -> Option<u32>
+    pub fn pixel(self: @SurfaceView, x: i64, y: i64) -> Option<u32>
         if x < 0 or y < 0 or x >= self.width or y >= self.height
             return None
         let idx: i64 = y * self.stride + x
@@ -69,7 +75,7 @@ impl Surface
 # belongs to (None: every desktop), and whether it takes part in the frame.
 pub struct SceneNode
     id: u64
-    surface: Surface
+    surface: SurfaceView
     transform: Mat4
     z: i64
     visible: bool
@@ -92,6 +98,14 @@ struct Placement
     transform: Mat4
     alpha: f32
 
+# A visible surface clipped to one damage region, ready to draw by rows.
+struct Layer
+    surface: SurfaceView
+    clip: Rect
+    inv: Mat4
+    shift: Option<PixelShift>   # rows are read straight from the surface
+    fade: u32                   # its desktop's strength, OPAQUE_ALPHA at rest
+
 # The screen, its surfaces and the damage pending for the next frame.
 pub struct Scene
     width: i64
@@ -102,6 +116,8 @@ pub struct Scene
     next_id: u64
     desktops: Vec<DesktopView>
     active: i64
+    line: Vec<u32>          # one scanline being composed, 0x00RRGGBB
+    layers: Vec<Layer>      # the surfaces in the region being composed
 
 impl Scene
     # An empty screen. The first composite repaints all of it.
@@ -122,6 +138,8 @@ impl Scene
             next_id: 1,
             desktops: desktops,
             active: 0,
+            line: vec_zeroed<u32>(w),
+            layers: vec_new<Layer>(),
         }
 
     pub fn width(self: @Scene) -> i64
@@ -136,7 +154,7 @@ impl Scene
     # Add `surface` with its top-left at (x, y) and its stacking at `z`;
     # the lowest z is drawn first. Returns the new surface's id and damages
     # the place it lands.
-    pub fn add_surface(self: @&Scene, surface: Surface, x: i64, y: i64, z: i64) -> u64
+    pub fn add_surface(self: @&Scene, surface: SurfaceView, x: i64, y: i64, z: i64) -> u64
         let id: u64 = self.next_id
         self.next_id = self.next_id + 1
         let transform: Mat4 = Mat4.translation(x as f32, y as f32, 0.0)
@@ -185,7 +203,7 @@ impl Scene
             Some(i) =>
                 let node: *SceneNode = self.nodes.get_ptr(i)
                 node.visible = visible
-                let surface: Surface = node.surface
+                let surface: SurfaceView = node.surface
                 let transform: Mat4 = node.transform
                 self.add_damage(node_bounds(@surface, @transform))
                 true
@@ -375,53 +393,119 @@ fn damage_rects(scene: @Scene) -> Vec<Rect>
     out
 
 fn composite_region<S: Scanout>(scene: @&Scene, out: @&S, rect: Rect)
-    if rect.is_empty()
+    let area: Rect = rect.intersection(Rect.new(0, 0, scene.width as u32, scene.height as u32))
+    if area.is_empty()
         return
-    out.fill_rect(rect.x as i64, rect.y as i64,
-                  rect.width as i64, rect.height as i64, BACKGROUND)
-    for i in 0..scene.nodes.len()
-        let node: SceneNode = scene.nodes.get(i)
-        match scene.placement(@node)
-            Some(placed) => blit_node(out, @node.surface, @placed, rect)
-            None => pass
+    collect_layers(scene, area)
+    let x0: i64 = area.x as i64
+    let line: [u32] = scene.line[0..area.width as i64]
+    for y in area.y as i64..area.bottom() as i64
+        line.fill(BACKGROUND)
+        for k in 0..scene.layers.len()
+            let layer: @Layer = @scene.layers[k]
+            draw_row(line, x0, y, layer)
+        out.write_row(x0, y, line)
 
-fn blit_node<S: Scanout>(out: @&S, surface: @Surface, placed: @Placement, rect: Rect)
-    if placed.alpha <= 0.0
+# Each visible surface that reaches `area`, bottom to top, clipped to it.
+fn collect_layers(scene: @&Scene, area: Rect)
+    scene.layers.clear()
+    for i in 0..scene.nodes.len()
+        let node: @SceneNode = @scene.nodes[i]
+        let placed: Placement = match scene.placement(node)
+            Some(p) => p
+            None => continue
+        if placed.alpha <= 0.0
+            continue
+        let clip: Rect = area.intersection(node_bounds(@node.surface, @placed.transform))
+        if clip.is_empty()
+            continue
+        match placed.transform.invert_2d()
+            Some(inv) =>
+                scene.layers.push(Layer {
+                    surface: node.surface,
+                    clip: clip,
+                    inv: inv,
+                    shift: placed.transform.pixel_shift(),
+                    fade: fade_of(placed.alpha),
+                })
+            None => continue
+
+# A desktop's alpha as the 0..255 strength its surfaces are drawn at.
+fn fade_of(alpha: f32) -> u32
+    if alpha >= 1.0 then OPAQUE_ALPHA else (alpha * 255.0) as u32
+
+# `layer`'s pixels on screen row `y` over `line`, which starts at screen x0.
+fn draw_row(line: [u32], x0: i64, y: i64, layer: @Layer)
+    let clip: Rect = layer.clip
+    if y < clip.y as i64 or y >= clip.bottom() as i64
         return
-    let bounds: Rect = node_bounds(surface, @placed.transform)
-    let clip: Rect = rect.intersection(bounds)
-    if clip.is_empty()
-        return
-    let inv: Mat4 = match placed.transform.invert_2d()
-        Some(m) => m
-        None => return
+    let from: i64 = clip.x as i64 - x0
+    let n: i64 = clip.width as i64
+    let dst: [u32] = line[from..from + n]
+    let surface: @SurfaceView = @layer.surface
+    match layer.shift
+        Some(shift) =>
+            let start: i64 = (y - shift.dy) * surface.stride + (clip.x as i64 - shift.dx)
+            if start < 0 or start + n > surface.pixels.len()
+                return
+            let src: [u32] = surface.pixels[start..start + n]
+            if layer.fade < OPAQUE_ALPHA
+                blend_faded(dst, src, layer.fade)
+            else if surface.opaque
+                copy_opaque(dst, src)
+            else
+                blend_over(dst, src)
+        None => sample_row(dst, clip.x as i64, y, layer)
+
+# A scaled or rotated layer on one screen row: each pixel centre mapped
+# back through the layer's inverse to the surface pixel under it.
+fn sample_row(dst: [u32], x: i64, y: i64, layer: @Layer)
+    let surface: @SurfaceView = @layer.surface
     let width: f32 = surface.width as f32
     let height: f32 = surface.height as f32
-    let fade: u32 = if placed.alpha >= 1.0 then OPAQUE_ALPHA else (placed.alpha * 255.0) as u32
-    let opaque: bool = surface.opaque and fade == OPAQUE_ALPHA
-    for sy in clip.y as i64..clip.bottom() as i64
-        for sx in clip.x as i64..clip.right() as i64
-            let p = inv.apply_xy(sx as f32 + 0.5, sy as f32 + 0.5)
-            if p.x < 0.0 or p.y < 0.0 or p.x >= width or p.y >= height
-                continue
-            match surface.pixel(p.x as i64, p.y as i64)
-                Some(src) => blit_pixel(out, sx, sy, faded(src, fade), opaque)
-                None => continue
+    let copy: bool = surface.opaque and layer.fade >= OPAQUE_ALPHA
+    for i in 0..dst.len()
+        let p = layer.inv.apply_xy((x + i) as f32 + 0.5, y as f32 + 0.5)
+        if p.x < 0.0 or p.y < 0.0 or p.x >= width or p.y >= height
+            continue
+        match surface.pixel(p.x as i64, p.y as i64)
+            Some(src) =>
+                dst[i] = if copy then rgb_of(src) else over(dst[i], faded(src, layer.fade))
+            None => continue
 
-# One premultiplied RGBA8888 source pixel over the scanout's pixel.
-fn blit_pixel<S: Scanout>(out: @&S, x: i64, y: i64, src: u32, opaque: bool)
-    let alpha: u32 = (src >> 24) & 0xFF
+# Premultiplied RGBA8888 `src` over the 0x00RRGGBB scanline `dst`, pixel for
+# pixel: each channel becomes src + dst * (255 - alpha) / 255, rounded and
+# held at 255 for a word whose colour exceeds its alpha.
+pub fn blend_over(dst: [u32], src: [u32])
+    let n: i64 = if src.len() < dst.len() then src.len() else dst.len()
+    for i in 0..n
+        dst[i] = over(dst[i], src[i])
+
+# `src` at `fade` out of 255 of its strength over `dst`: a desktop
+# fading in or out during a switch.
+fn blend_faded(dst: [u32], src: [u32], fade: u32)
+    let n: i64 = if src.len() < dst.len() then src.len() else dst.len()
+    for i in 0..n
+        dst[i] = over(dst[i], faded(src[i], fade))
+
+# An opaque surface's colours onto `dst`, alpha ignored: a straight copy.
+pub fn copy_opaque(dst: [u32], src: [u32])
+    let n: i64 = if src.len() < dst.len() then src.len() else dst.len()
+    for i in 0..n
+        dst[i] = rgb_of(src[i])
+
+# One premultiplied RGBA8888 word over a 0x00RRGGBB pixel.
+fn over(under: u32, src: u32) -> u32
+    let alpha: u32 = src >> 24
     if alpha == 0
-        return
-    if opaque or alpha == 255
-        out.put(x, y, rgb_of(src))
-        return
-    let bg: u32 = out.get(x, y)
+        return under
+    if alpha == 255
+        return rgb_of(src)
     let keep: u32 = 255 - alpha
-    let r: u32 = min_u32((src & 0xFF) + ((bg >> 16) & 0xFF) * keep / 255)
-    let g: u32 = min_u32(((src >> 8) & 0xFF) + ((bg >> 8) & 0xFF) * keep / 255)
-    let b: u32 = min_u32(((src >> 16) & 0xFF) + (bg & 0xFF) * keep / 255)
-    out.put(x, y, (r << 16) | (g << 8) | b)
+    let r: u32 = min_u32((src & 0xFF) + div255(((under >> 16) & 0xFF) * keep))
+    let g: u32 = min_u32(((src >> 8) & 0xFF) + div255(((under >> 8) & 0xFF) * keep))
+    let b: u32 = min_u32(((src >> 16) & 0xFF) + div255((under & 0xFF) * keep))
+    (r << 16) | (g << 8) | b
 
 # The alpha of an opaque pixel, and of a desktop not fading.
 const OPAQUE_ALPHA: u32 = 255
@@ -448,7 +532,7 @@ fn min_u32(n: u32) -> u32
     if n > 255 then 255 else n
 
 # The screen rectangle a surface's transformed corners cover.
-fn node_bounds(surface: @Surface, transform: @Mat4) -> Rect
+fn node_bounds(surface: @SurfaceView, transform: @Mat4) -> Rect
     var corners: [4]Point2 = [
         transform.apply_xy(0.0, 0.0),
         transform.apply_xy(surface.width as f32, 0.0),
