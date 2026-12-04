@@ -93,7 +93,7 @@ done
 # Harland runtime shim, the PIE linker script, and ritzlib's sources. `make
 # shell` stages the same three for the same reason.
 SHIM="$ROOT_DIR/projects/ritz/runtime/ritz_start.harland.x86_64.o"
-LINK_SCRIPT="$ROOT_DIR/projects/indium/user/linker_pie.ld"
+LINK_SCRIPT="$ROOT_DIR/projects/ritz/runtime/harland/linker_pie.ld"
 RITZLIB="$ROOT_DIR/projects/ritz/ritzlib"
 for f in "$SHIM" "$LINK_SCRIPT"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }

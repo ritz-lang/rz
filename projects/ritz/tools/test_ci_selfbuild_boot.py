@@ -44,7 +44,7 @@ REPO = ci_local.REPO_ROOT
 SCRIPT = "projects/harland/tools/test_selfbuild_boot.sh"
 SELFHOST = "projects/harland/tools/test_selfhost_boot.sh"
 COPYOUT = REPO / "projects/harland/tools/selfbuild_copyout.py"
-GUEST = REPO / "projects/indium/user/selfbuild_check.ritz"
+GUEST = REPO / "projects/harland/tier1/src/selfbuild_check.ritz"
 
 _spec = importlib.util.spec_from_file_location("selfbuild_copyout", COPYOUT)
 copyout = importlib.util.module_from_spec(_spec)

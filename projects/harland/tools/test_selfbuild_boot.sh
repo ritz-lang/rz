@@ -19,7 +19,7 @@
 # \harland\cmdline is `-- run=/test/selfbuild_check`, so init starts the
 # program, prints "[init] run /test/selfbuild_check exited N" and powers off.
 #
-# selfbuild_check (projects/indium/user/selfbuild_check.ritz) runs
+# selfbuild_check (projects/harland/tier1/src/selfbuild_check.ritz) runs
 # `rz build /src/rz/projects/ritz/ritz1`, then writes the linked
 # ritz1.harland to the console as "[selfbuild] b64" lines with its size and
 # sha256. tools/selfbuild_copyout.py decodes them into ritz1.harland and
@@ -114,7 +114,7 @@ done
 [ -f "$INITRAMFS_TEST/selfbuild_check.elf" ] \
     || { echo "FAIL: not in the packaged image: /test/selfbuild_check"; exit 1; }
 SHIM="$PROJECTS_DIR/ritz/runtime/ritz_start.harland.x86_64.o"
-LINK_SCRIPT="$PROJECTS_DIR/indium/user/linker_pie.ld"
+LINK_SCRIPT="$PROJECTS_DIR/ritz/runtime/harland/linker_pie.ld"
 [ -f "$SHIM" ] || setup_error "runtime shim not built: $SHIM (build the ritz1_bootstrap Harland ELF first)"
 [ -f "$LINK_SCRIPT" ] || setup_error "linker script not found: $LINK_SCRIPT"
 

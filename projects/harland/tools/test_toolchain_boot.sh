@@ -4,7 +4,7 @@
 # /bin/razm and /bin/rld (indium/tools/indium_build.py) and indium's toolchain_check
 # as /bin/init.
 #
-# toolchain_check (projects/indium/user/toolchain_check.ritz) writes a
+# toolchain_check (projects/harland/tier1/src/toolchain_check.ritz) writes a
 # self-contained hello.ritz under /tmp, then runs the Linux build's
 # freestanding pipeline on the guest, each as a "[toolchain_check] PASS
 # <name>" line:
@@ -98,7 +98,7 @@ done
 # What the guest link needs, at the fixed image paths toolchain_check names.
 HOST_RAZM="$PROJECTS_DIR/razm/build/debug/razm"
 SHIM="$PROJECTS_DIR/ritz/runtime/ritz_start.harland.x86_64.o"
-LINK_SCRIPT="$PROJECTS_DIR/indium/user/linker_pie.ld"
+LINK_SCRIPT="$PROJECTS_DIR/ritz/runtime/harland/linker_pie.ld"
 KERNEL_S="$PROJECTS_DIR/razm/tests/corpus/kernel/isr_stubs.s"
 RITZLIB="$PROJECTS_DIR/ritz/ritzlib"
 [ -x "$HOST_RAZM" ] || setup_error "host razm not built: build projects/razm first"

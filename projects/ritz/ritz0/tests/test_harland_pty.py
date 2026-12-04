@@ -14,7 +14,7 @@ tty/ldisc.ritz and syscall/errno.ritz and drives a pair directly:
     master is EIO, and the pair is freed when both ends are;
   * two pairs keep separate state.
 
-The kernel test is pipes' sibling: projects/indium/user/pty_test.ritz spawns
+The kernel test is pipes' sibling: projects/harland/tier1/src/pty_test.ritz spawns
 rzsh on a slave and reads its prompt and command output from the master.
 """
 

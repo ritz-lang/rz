@@ -5,7 +5,7 @@
 # fixture as the boot's one job: the ESP's harland/cmdline is
 # `-- run=/test/ritz_check` (projects/indium/docs/DISTRIBUTION.md section 7.4).
 #
-# ritz_check (projects/indium/user/ritz_check.ritz) writes a good and a bad
+# ritz_check (projects/harland/tier1/src/ritz_check.ritz) writes a good and a bad
 # Ritz file under /tmp (the kernel's RAM-only /tmp) and checks, each as a
 # "[ritz_check] PASS <name>" line:
 #

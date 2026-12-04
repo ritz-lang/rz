@@ -41,7 +41,7 @@ SRC_LAYER_DIR = $(BUILD_DIR)/src
 SRC_LAYER_TAR = $(SRC_LAYER_DIR)/src.tar
 DEVBOX_HOME = $(BUILD_DIR)/devbox-home
 RUNTIME_SHIM = $(HARLAND_DIR)/../ritz/runtime/ritz_start.harland.x86_64.o
-LINKER_PIE = user/linker_pie.ld
+LINKER_PIE = ../ritz/runtime/harland/linker_pie.ld
 # Freedoom's first map. /bin/doom opens this path.
 DOOM_WAD = $(REPO_ROOT)/projects/doom/test/fixtures/e1m1.wad
 # Prism's splash and wallpaper, which the session reads from /usr/share/indium.

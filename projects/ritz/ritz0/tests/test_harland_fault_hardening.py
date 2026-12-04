@@ -33,6 +33,7 @@ pytestmark = pytest.mark.unit
 
 HARLAND = KERNEL_SRC.parents[1]
 INDIUM = HARLAND.parent / "indium"
+TIER1 = HARLAND / "tier1"
 EXCEPTIONS = KERNEL_SRC / "arch" / "x86_64" / "exceptions.ritz"
 PROCESS = KERNEL_SRC / "syscall" / "runtime" / "process.ritz"
 FRAMEBUFFER = KERNEL_SRC / "syscall" / "runtime" / "framebuffer.ritz"
@@ -197,9 +198,9 @@ def test_init_runs_the_fault_test_and_exits_to_poweroff():
     assert suite.index("fault_child") < suite.index("rzsh --help")
     # init leaves the poweroff to the kernel's exit path
     assert "sys_acpi_poweroff" not in _fn(init, "main")
-    toml = (INDIUM / "ritz.toml").read_text()
+    toml = (TIER1 / "ritz.toml").read_text()
     assert 'name = "fault_child"\nentry = "fault_child::main"' in toml
-    assert (INDIUM / "user" / "fault_child.ritz").exists()
+    assert (TIER1 / "src" / "fault_child.ritz").exists()
 
 
 def test_tier1_boot_requires_qemu_to_power_off():

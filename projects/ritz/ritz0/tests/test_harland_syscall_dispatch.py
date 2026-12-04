@@ -546,7 +546,13 @@ def test_no_second_kernel_syscall_table():
 
 # --- indium user programs speak the same ABI (AGAST #2133) ----------------------
 
-INDIUM_USER = RITZ_ROOT.parent / "indium" / "user"
+# Indium's own programs, and harland's Tier-1 fixtures.
+USER_DIRS = (RITZ_ROOT.parent / "indium" / "user", RITZ_ROOT.parent / "harland" / "tier1" / "src")
+TIER1 = RITZ_ROOT.parent / "harland" / "tier1"
+
+
+def _user_programs():
+    return sorted(p for d in USER_DIRS for p in d.glob("*.ritz"))
 
 
 def _indium_drift():
@@ -556,7 +562,7 @@ def _indium_drift():
     another ABI and are skipped."""
     kernel = _kernel_enum()
     drift = {}
-    for path in sorted(INDIUM_USER.glob("*.ritz")):
+    for path in _user_programs():
         nums = _ritzlib_harland_numbers(path.read_text())
         wrong = {n: (v, kernel.get(_variant(n))) for n, v in nums.items()
                  if kernel.get(_variant(n)) != v}
@@ -568,8 +574,11 @@ def _indium_drift():
 def test_indium_user_sys_numbers_match_kernel():
     """Every SYS_* number an indium user program declares for harland is the
     kernel's `enum Syscall` number: a private table can't send Yield as Spawn."""
-    scanned = {p.name: _ritzlib_harland_numbers(p.read_text()) for p in INDIUM_USER.glob("*.ritz")}
+    scanned = {p.name: _ritzlib_harland_numbers(p.read_text()) for p in _user_programs()}
     # Not vacuous: the scan reaches the programs that still declare numbers.
+    # tool_io takes SYS_MKDIR and the sys_open wrapper (#1871) from
+    # ritzlib.sys; minimal_syscall, freestanding, still carries its own.
+    assert scanned["tool_io.ritz"] == {}, scanned
     assert scanned["minimal_syscall.ritz"] == {"SYS_EXIT": 20}, scanned
     drift = _indium_drift()
     assert not drift, "indium SYS_* (value, kernel Syscall value) disagree: " + repr(drift)
@@ -579,11 +588,11 @@ def test_portable_getpid_takes_its_syscalls_from_ritzlib():
     """portable_getpid is harland-only: it uses ritzlib.sys's wrappers, which the
     #2122 diff pins to the kernel, rather than its own table, and its bin is
     built for target_os harland so ritzlib selects the harland numbers."""
-    src = (INDIUM_USER / "portable_getpid.ritz").read_text()
+    src = (TIER1 / "src" / "portable_getpid.ritz").read_text()
     assert not re.search(r"^\s*(?:pub\s+)?const\s+SYS_", src, re.M), "private SYS_* table is back"
     m = re.search(r"^import ritzlib\.sys \{([^}]*)\}", src, re.M)
     assert m and {"sys_write", "sys_exit", "sys_yield", "sys_getpid"} <= \
         set(re.findall(r"\w+", m.group(1))), "portable_getpid doesn't import ritzlib.sys's wrappers"
-    toml = (RITZ_ROOT.parent / "indium" / "ritz.toml").read_text()
+    toml = (TIER1 / "ritz.toml").read_text()
     b = re.search(r'^name = "portable_getpid"\n((?:(?!\[).*\n)*)', toml, re.M)
     assert b and re.search(r'^target_os = "harland"$', b.group(1), re.M), b and b.group(1)

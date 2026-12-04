@@ -176,8 +176,12 @@ UEFI-bootable AMI with `ena_support`, and an instance booted from it.
 | `minimal_syscall` | Smallest possible syscall program |
 | `portable_getpid` | getpid through `ritzlib.sys` |
 
-All of the above appear as `*.elf` in `projects/indium/build/debug/` after
-`./rz build indium` (exit 0, measured 2026-09-12).
+The test programs above (`hello`, `true`, `false`, `exitcode`, `seq10`,
+`cat_motd`, `writefile`, `args_test`, `mmap_test`, `cwd_test`,
+`hello_tier1`, `minimal_syscall`, `portable_getpid`) are Harland's Tier-1
+fixtures: `projects/harland/tier1` builds them, and the image stages them
+under `/test`. The rest build to `projects/indium/build/debug/` with
+`./rz build indium`.
 
 Two entries that are **not** built by indium, despite earlier revisions of this
 table listing them here:

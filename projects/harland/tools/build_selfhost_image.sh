@@ -11,12 +11,12 @@
 #   /src/rz/projects/ritz/ritz1/     the compiler (ritz.toml + src/*.ritz)
 #   /src/rz/projects/ritz/ritzlib/   ritzlib's modules (tests excluded)
 #   /src/rz/projects/ritz/runtime/   the Harland _start shim's .ll
-#   /src/rz/projects/indium/user/linker_pie.ld
+#   /src/rz/projects/ritz/runtime/harland/linker_pie.ld
 #   /src/rz/MANIFEST.sha256          sha256sum lines for every file above
 #
 # tools/selfhost_src.py stages that tree and writes the manifest; the paths
 # keep the workspace's projects/ depth so ritz1/ritz.toml's
-# ../../indium/user/linker_pie.ld and RITZ_PATH resolve unchanged on the
+# ../../ritz/runtime/harland/linker_pie.ld and RITZ_PATH resolve unchanged on the
 # guest.
 #
 # The default image and its boot are unchanged: nothing here is in the

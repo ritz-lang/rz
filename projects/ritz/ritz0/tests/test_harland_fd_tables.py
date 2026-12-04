@@ -52,6 +52,7 @@ RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 PROJECTS = RITZ_ROOT.parent
 HARLAND = PROJECTS / "harland"
 INDIUM = PROJECTS / "indium"
+TIER1 = HARLAND / "tier1"
 KERNEL_SRC = HARLAND / "kernel" / "src"
 
 # The kernel is built by ritz0 (build.py --no-runtime): these rows pin kernel
@@ -1086,7 +1087,7 @@ def test_init_runs_the_fd_table_tests():
     # init is the parent and runs the child twice (a second run must get fd 3)
     steps = _fn(INDIUM / "user" / "init.ritz", "fd_isolation_steps")
     assert steps.count('spawn_and_wait(c"/test/fd_isolation_child")') == 2
-    toml = (INDIUM / "ritz.toml").read_text()
+    toml = (TIER1 / "ritz.toml").read_text()
     for name in ("fd_table_test", "fd_isolation_child", "pid_child_test"):
         assert f'name = "{name}"\nentry = "{name}::main"' in toml, name
-        assert (INDIUM / "user" / f"{name}.ritz").exists(), name
+        assert (TIER1 / "src" / f"{name}.ritz").exists(), name

@@ -189,8 +189,8 @@ the Linux one `X.linux` (coreutils, rzsh, ls); others do the reverse with
   (harland's ring-3 net tools), `dig` (projects/dns), `resolvd`,
   `resolve`, `resolvctl`, `confine` (the DNS resolver service and its
   clients, on projects/dns), `jamz` (an HDA demo);
-- the Harland linker scripts, which eleven other packages reference as
-  `../indium/user/linker_pie.ld`;
+- the Harland linker scripts, which eleven other packages referenced from
+  here (they now live in `projects/ritz/runtime/harland/`);
 - two files nothing builds or imports: `libharland.ritz`,
   `portable_hello.ritz`.
 

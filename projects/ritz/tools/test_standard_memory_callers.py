@@ -37,7 +37,10 @@ MEMORY_APIS = frozenset({
 
 PINS = {
     "cryptosec": 0,
-    "indium": 16,
+    # harland: tier1/src's mmap, heap and malloc-failure fixtures (moved from
+    # indium with their pin).
+    "harland": 13,
+    "indium": 3,
     "ritz/ritz0": 18,
     "ritz/ritz1": 511,
     # ritzlib's own tests (AGAST #4928): test_memory (100) and test_allocator

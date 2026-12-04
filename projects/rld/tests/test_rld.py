@@ -420,7 +420,7 @@ def test_freestanding_pie_relocations_match_lld(rld, tmp_path, producer):
         assert read_dynamic(got).relocs, f"{name}: pointers in writable data"
 
 
-PIE_SCRIPT = PKG.parent / "indium" / "user" / "linker_pie.ld"
+PIE_SCRIPT = PKG.parent / "ritz" / "runtime" / "harland" / "linker_pie.ld"
 
 
 def load_table(path: Path) -> list:
@@ -446,7 +446,7 @@ def load_bytes(path: Path) -> list[bytes]:
                          ids=["linker_pie", "pie_inside"])
 @pytest.mark.parametrize("producer", PRODUCERS)
 def test_scripted_pie_matches_lld(rld, tmp_path, producer, script):
-    """A pic bin's link through user/linker_pie.ld, and through a script
+    """A pic bin's link through runtime/harland/linker_pie.ld, and through a script
     that puts the GOT and .got.plt inside .data. The script fixes the
     layout, so the PT_LOAD table, every tag's value, each relocation's
     (offset, type, addend) and the loaded bytes must match ld.lld's."""

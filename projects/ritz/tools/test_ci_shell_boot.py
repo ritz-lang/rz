@@ -674,7 +674,7 @@ def _plant_image(root: Path) -> None:
     shim = root / "projects/ritz/runtime/ritz_start.harland.x86_64.o"
     shim.parent.mkdir(parents=True, exist_ok=True)
     shim.write_bytes(b"\x7fELF")
-    script = root / "projects/indium/user/linker_pie.ld"
+    script = root / "projects/ritz/runtime/harland/linker_pie.ld"
     script.parent.mkdir(parents=True, exist_ok=True)
     script.write_text("SECTIONS {}\n")
     ritzlib = root / "projects/ritz/ritzlib"

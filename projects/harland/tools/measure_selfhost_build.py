@@ -2,7 +2,7 @@
 """Measure one full ritz1 -> rllvm -> rld build on Linux (AGAST #5233).
 
 M1.6b has to know whether a full compiler build fits on the Harland guest.
-The guest reports its own free RAM and /tmp space (indium/user/src_check.ritz);
+The guest reports its own free RAM and /tmp space (harland/tier1/src/src_check.ritz);
 this measures the other half on the Linux host, where the build is the same
 pipeline: ritz1_bootstrap compiles the modules, rllvm turns each .ll into an
 object, rld links them.
