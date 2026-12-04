@@ -1,0 +1,225 @@
+# The viewport's ring of row strips: which slot holds each screen row, and
+# when a row's strip must be rasterised again.
+
+import backend.scanout { RamFrame }
+import term.cell { ATTR_BOLD, Cell, ColorSpec }
+import term.font { Face }
+import session.atlas { GlyphAtlas, Theme }
+import session.painted { Painted }
+import session.strips { CellLook, ColSpan, StripRing, paint_row_span }
+
+const BG: u32 = 0x00102030
+const FG: u32 = 0x00F0E0D0
+
+fn glyph(ch: u8) -> Cell
+    Cell { ch: ch, fg: ColorSpec.Default, bg: ColorSpec.Default, attrs: 0 }
+
+# A ring of `rows` rows, each drawn once, as a full paint leaves it.
+fn drawn_ring(cols: i64, rows: i64) -> StripRing
+    var ring: StripRing = StripRing.new(cols, rows, 2, 3, Theme.Opaque)
+    for row in 0..rows
+        ring.mark_current(row)
+    ring
+
+[[test]]
+fn test_a_fresh_ring_has_no_current_row() -> i32
+    let ring: StripRing = StripRing.new(4, 3, 2, 3, Theme.Opaque)
+    for row in 0..3
+        assert not ring.is_current(row), "nothing has been rasterised"
+    0
+
+[[test]]
+fn test_rows_map_to_slots_in_order_before_a_scroll() -> i32
+    let ring: StripRing = drawn_ring(4, 3)
+    for row in 0..3
+        assert ring.slot_of(row) == row, "row n is slot n"
+        assert ring.line_of(row) == row, "row n shows line n"
+        assert ring.is_current(row), "a drawn row is current"
+    0
+
+[[test]]
+fn test_a_scroll_rotates_the_ring_and_reuses_the_rows_still_on_screen() -> i32
+    var ring: StripRing = drawn_ring(4, 3)
+    ring.scroll(1)
+    assert ring.slot_of(0) == 1, "the old second row's slot is now on top"
+    assert ring.slot_of(1) == 2, "the old bottom row moved up one"
+    assert ring.slot_of(2) == 0, "the slot that left the top is the entering row"
+    assert ring.line_of(0) == 1, "the top row shows line 1"
+    assert ring.line_of(2) == 3, "the entering row is line 3"
+    assert ring.is_current(0), "a row still on screen keeps its strip"
+    assert ring.is_current(1), "a row still on screen keeps its strip"
+    assert not ring.is_current(2), "only the entering row is rasterised"
+    0
+
+[[test]]
+fn test_a_scroll_wraps_around_the_ring() -> i32
+    var ring: StripRing = drawn_ring(4, 3)
+    ring.scroll(2)
+    ring.mark_current(1)
+    ring.mark_current(2)
+    ring.scroll(2)
+    assert ring.slot_of(0) == 1, "head wrapped past the last slot"
+    assert ring.line_of(0) == 4, "lines count every row scrolled"
+    assert ring.is_current(0), "line 4 was drawn and is still on screen"
+    assert not ring.is_current(1), "entering"
+    assert not ring.is_current(2), "entering"
+    0
+
+[[test]]
+fn test_a_scroll_past_the_screen_invalidates_every_row() -> i32
+    var ring: StripRing = drawn_ring(4, 3)
+    ring.scroll(7)
+    for row in 0..3
+        assert not ring.is_current(row), "no row is still on screen"
+    assert ring.line_of(0) == 7, "the lines moved on by the whole scroll"
+    0
+
+[[test]]
+fn test_a_touch_bumps_the_revision_of_only_those_lines() -> i32
+    var ring: StripRing = drawn_ring(4, 4)
+    ring.touch(1, 3)
+    assert ring.is_current(0), "untouched"
+    assert not ring.is_current(1), "its line changed"
+    assert not ring.is_current(2), "its line changed"
+    assert ring.is_current(3), "untouched"
+    ring.mark_current(1)
+    assert ring.is_current(1), "rasterised at the new revision"
+    0
+
+[[test]]
+fn test_a_touch_moves_with_the_line_through_a_scroll() -> i32
+    var ring: StripRing = drawn_ring(4, 3)
+    ring.touch(2, 3)
+    ring.scroll(1)
+    assert not ring.is_current(1), "line 2 is still stale one row up"
+    assert ring.is_current(0), "line 1 was not touched"
+    0
+
+[[test]]
+fn test_forget_all_invalidates_every_row_and_cell() -> i32
+    var ring: StripRing = drawn_ring(2, 2)
+    ring.record(1, 1, Painted.new(glyph('a'), false))
+    ring.forget_all()
+    let a: Painted = Painted.new(glyph('a'), false)
+    assert not ring.is_current(0), "every row is rasterised again"
+    assert not ring.is_current(1), "every row is rasterised again"
+    assert not ring.shows(1, 1, @a), "no cell is known"
+    0
+
+[[test]]
+fn test_a_recorded_cell_shows_only_its_own_pixels() -> i32
+    var ring: StripRing = StripRing.new(3, 2, 2, 3, Theme.Opaque)
+    ring.record(1, 2, Painted.new(glyph('a'), false))
+    let same: Painted = Painted.new(glyph('a'), false)
+    let other_char: Painted = Painted.new(glyph('b'), false)
+    let with_cursor: Painted = Painted.new(glyph('a'), true)
+    var bold: Cell = glyph('a')
+    bold.attrs = ATTR_BOLD
+    let bolded: Painted = Painted.new(bold, false)
+    assert ring.shows(1, 2, @same), "the same cell is already in the strip"
+    assert not ring.shows(1, 2, @other_char), "another character paints"
+    assert not ring.shows(1, 2, @with_cursor), "the cursor arriving paints"
+    assert not ring.shows(1, 2, @bolded), "a changed attribute paints"
+    assert not ring.shows(0, 2, @same), "a neighbour is not recorded"
+    0
+
+[[test]]
+fn test_a_position_outside_the_ring_always_paints() -> i32
+    var ring: StripRing = StripRing.new(2, 2, 2, 3, Theme.Opaque)
+    let cell: Painted = Painted.new(glyph('a'), false)
+    ring.record(5, 0, Painted.new(glyph('a'), false))
+    ring.record(0, -1, Painted.new(glyph('a'), false))
+    assert not ring.shows(5, 0, @cell), "a row past the ring"
+    assert not ring.shows(0, 2, @cell), "a column past the ring"
+    assert not ring.shows(-1, 0, @cell), "a negative row"
+    0
+
+[[test]]
+fn test_cell_records_rotate_with_their_strip() -> i32
+    var ring: StripRing = drawn_ring(2, 3)
+    ring.record(1, 0, Painted.new(glyph('a'), false))
+    ring.record(2, 1, Painted.new(glyph('b'), true))
+    ring.record(0, 0, Painted.new(glyph('z'), false))
+    ring.scroll(1)
+    let a: Painted = Painted.new(glyph('a'), false)
+    let b: Painted = Painted.new(glyph('b'), true)
+    let z: Painted = Painted.new(glyph('z'), false)
+    assert ring.shows(0, 0, @a), "row 1's record is row 0's now"
+    assert ring.shows(1, 1, @b), "row 2's record is row 1's now"
+    assert not ring.shows(0, 0, @z), "the top row scrolled off"
+    assert ring.shows(2, 0, @z), "the entering row's slot still shows its old cells"
+    assert not ring.is_current(2), "so it is compared cell by cell"
+    0
+
+[[test]]
+fn test_a_strip_row_lives_in_its_slot_band() -> i32
+    var ring: StripRing = drawn_ring(2, 3)
+    ring.scroll(1)
+    # Row 2 is slot 0, so its pixels are the top band of the store.
+    assert ring.band_y(2) == 0, "slot 0 starts at pixel row 0"
+    assert ring.band_y(0) == 3, "slot 1 starts one cell height down"
+    0
+
+[[test]]
+fn test_painted_same_as_compares_everything_a_cell_paints() -> i32
+    let a: Painted = Painted.new(glyph('a'), false)
+    var red: Cell = glyph('a')
+    red.fg = ColorSpec.Palette(1)
+    assert a.same_as(@a), "a cell is the same as itself"
+    assert not a.same_as(@Painted.new(glyph('a'), true)), "the caret"
+    assert not a.same_as(@Painted.new(red, false)), "the ink colour"
+    0
+
+[[test]]
+fn test_a_col_span_grows_to_hold_each_column() -> i32
+    let none: ColSpan = ColSpan.empty()
+    assert none.is_empty(), "empty"
+    let one: ColSpan = none.with(3)
+    assert one.lo == 3 and one.hi == 4, "one column"
+    let two: ColSpan = one.with(1)
+    assert two.lo == 1 and two.hi == 4, "grown left"
+    let three: ColSpan = two.with(6)
+    assert three.lo == 1 and three.hi == 7, "grown right"
+    assert ColSpan.whole(5).hi == 5, "a whole row"
+    assert not ColSpan.whole(5).is_empty(), "a whole row is not empty"
+    0
+
+# A composed cell is its background, an underline in its ink, and nothing
+# outside the cell; after a turn, copying the row puts its band's pixels at
+# the row's place on the frame.
+[[test]]
+fn test_a_composed_cell_lands_at_its_rows_place_after_a_turn() -> i32
+    let face: Face = Face.Small
+    let cw: i64 = face.cell_w()
+    let ch: i64 = face.cell_h()
+    var atlas: GlyphAtlas = GlyphAtlas.new()
+    var ring: StripRing = StripRing.new(3, 2, cw, ch, Theme.Opaque)
+    ring.scroll(1)
+    let look = CellLook { face: face, c: ' ', fg: FG, bg: BG, underline: true }
+    ring.compose_cell(@&atlas, 1, 2, @look)
+    ring.compose_cell(@&atlas, 9, 9, @look)
+    var frame: RamFrame = RamFrame.new(3 * cw + 10, 2 * ch + 10)
+    paint_row_span(@ring, @&frame, 1, ColSpan.whole(3), 5, 7)
+    let x: i64 = 5 + 2 * cw
+    let y: i64 = 7 + ch
+    assert frame.pixel(x, y) == BG, "the cell's background"
+    assert frame.pixel(x + cw - 1, y + ch - 2) == BG, "above the underline"
+    assert frame.pixel(x, y + ch - 1) == FG, "the underline in the ink colour"
+    assert frame.pixel(x - 1, y) == 0, "the cell left of it was never composed"
+    assert frame.pixel(x, y - 1) == 0, "row 0 was not copied"
+    0
+
+[[test]]
+fn test_painting_an_empty_span_copies_nothing() -> i32
+    var atlas: GlyphAtlas = GlyphAtlas.new()
+    var ring: StripRing = StripRing.new(2, 1, 2, 2, Theme.Opaque)
+    let look = CellLook { face: Face.Small, c: ' ', fg: FG, bg: BG, underline: false }
+    ring.compose_cell(@&atlas, 0, 0, @look)
+    var frame: RamFrame = RamFrame.new(4, 2)
+    paint_row_span(@ring, @&frame, 0, ColSpan.empty(), 0, 0)
+    paint_row_span(@ring, @&frame, 5, ColSpan.whole(2), 0, 0)
+    assert frame.digest() == RamFrame.new(4, 2).digest(), "nothing was copied"
+    paint_row_span(@ring, @&frame, 0, ColSpan { lo: 0, hi: 1 }, 0, 0)
+    assert frame.pixel(1, 1) == BG, "the first cell was copied"
+    assert frame.pixel(2, 0) == 0, "the second cell was not"
+    0

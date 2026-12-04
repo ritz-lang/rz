@@ -24,14 +24,13 @@ import ritzlib.strview { StrView }
 import types.rect { Rect }
 import backend.scanout { Scanout }
 import input.keyboard { ScrollKey, SequenceMatch, scroll_sequence }
-import session.atlas {
-    GlyphAtlas, GlyphInk, RowStrip, Theme, compose_opaque, paint_strip,
-}
+import session.atlas { GlyphAtlas, Theme, compose_opaque }
 import session.counters { FrameCounters }
 import session.cube_surface { CubeSurface, cube_paint }
 import term.font { Face, face_for }
 import session.guest_osc { GuestOsc }
-import session.painted { Painted, PaintedGrid }
+import session.painted { Painted }
+import session.strips { CellLook, ColSpan, StripRing, paint_row_span }
 import session.heading { HEAD_W, HEAD_H, head_coverage }
 import session.tile {
     CANVAS, TILE_BG, TILE_BORDER, Layout, Tile, content_rect, inner_rect, split_rect,
@@ -115,22 +114,6 @@ impl Secret
         all.secure_zero()
         self.len = 0
 
-# Whether the pixels under a cell are already its surface colour. A whole
-# frame fills the surface first; an incremental paint fills each changed
-# cell's own background.
-enum Backdrop
-    Filled
-    PerCell
-
-# One cell to paint: where it is, what it holds, and what is under it.
-struct CellPaint
-    cell: Cell
-    cursor: bool
-    row: i64
-    col: i64
-    surface: u32
-    backdrop: Backdrop
-
 # The session one screen shows.
 pub struct Session
     phase: Phase
@@ -140,9 +123,8 @@ pub struct Session
     grid_x: i64             # the text grid origin: tile inner rect, or the login form
     grid_y: i64
     cells: Cells
-    painted: PaintedGrid    # what the grid has put on the frame
+    strips: StripRing       # each visible row's precomposed pixels
     atlas: GlyphAtlas       # glyph coverage, expanded once per (face, codepoint)
-    strip: RowStrip         # one cell's precomposed pixels, reused per cell
     pass: Secret
     key_buf: [8]u8          # a scroll sequence arriving from the tty
     key_len: i64
@@ -168,9 +150,8 @@ impl Session
             grid_x: 0,
             grid_y: 0,
             cells: Cells.new(1, 1),
-            painted: PaintedGrid.new(1, 1),
+            strips: StripRing.new(1, 1, 1, 1, Theme.Opaque),
             atlas: GlyphAtlas.new(),
-            strip: RowStrip.new(1, 1, Theme.Opaque),
             pass: Secret { bytes: [0; PASS_MAX], len: 0 },
             key_buf: [0; 8],
             key_len: 0,
@@ -207,7 +188,6 @@ impl Session
     # pane's content rect, and a guest tile gets a resize event with its own.
     fn reflow(self: @&Session)
         self.face = face_for(self.width)
-        self.strip = RowStrip.new(self.face.cell_w(), self.face.cell_h(), Theme.Opaque)
         let term: Rect = split_rect(self.area, 0, self.layout.panes(), self.layout.split())
         let inner: Rect = content_rect(term)
         let inner_w: i64 = inner.right() as i64 - inner.left() as i64
@@ -215,7 +195,9 @@ impl Session
         let cols: i64 = clamp(inner_w / self.face.cell_w(), 1, MAX_COLS)
         let rows: i64 = clamp(inner_h / self.face.cell_h(), 1, MAX_ROWS)
         self.cells.resize(cols, rows)
-        self.painted = PaintedGrid.new(cols, rows)
+        self.strips = StripRing.new(
+            cols, rows, self.face.cell_w(), self.face.cell_h(), Theme.Opaque
+        )
         if self.guest_on
             let guest: Rect = content_rect(
                 split_rect(self.area, 1, self.layout.panes(), self.layout.split())
@@ -440,9 +422,8 @@ impl Session
             grid_x: 0,
             grid_y: 0,
             cells: Cells.new(1, 1),
-            painted: PaintedGrid.new(1, 1),
+            strips: StripRing.new(1, 1, 1, 1, Theme.Opaque),
             atlas: GlyphAtlas.new(),
-            strip: RowStrip.new(1, 1, Theme.Opaque),
             pass: Secret { bytes: [0; PASS_MAX], len: 0 },
             key_buf: [0; 8],
             key_len: 0,
@@ -486,9 +467,11 @@ fn paint_login<S: Scanout>(s: @&Session, out: @&S)
         fill_rows(out, 0, out.height(), SPLASH)
         let word: Rect = login_word_origin(s.width, s.height)
         paint_heading_at(out, word.left() as i64, word.top() as i64)
-    # A stale login filled the whole surface with SPLASH.
-    let backdrop: Backdrop = if s.stale then Backdrop.Filled else Backdrop.PerCell
-    paint_changed(s, out, RowRange { lo: 0, hi: LOGIN_ROWS }, SPLASH, backdrop)
+        s.strips.forget_all()
+    # The login writes its cells without a paint plan, so its rows are
+    # compared cell by cell on every paint.
+    s.strips.touch(0, LOGIN_ROWS)
+    paint_rows(s, out, RowRange { lo: 0, hi: LOGIN_ROWS }, SPLASH, Turn.Still)
 
 # The product word at screen (x0, y0), one coverage pixel per screen pixel.
 fn paint_heading_at<S: Scanout>(out: @&S, x0: i64, y0: i64)
@@ -568,38 +551,32 @@ fn paint_split<S: Scanout>(s: @&Session, out: @&S)
         paint_guest(s, out, guest)
         s.guest_dirty = false
 
-# The grid on its tile when a stale paint filled the tile, grid included,
-# with TILE_BG first; otherwise each changed cell fills its own background.
+# The grid on its tile.
 fn paint_grid<S: Scanout>(s: @&Session, out: @&S)
-    let backdrop: Backdrop = if s.stale then Backdrop.Filled else Backdrop.PerCell
-    paint_plan(s, out, TILE_BG, backdrop)
+    paint_plan(s, out, TILE_BG)
 
-# Paint the grid rows the screen changed, every row when the session is
-# stale. A full-screen scroll shifts the rows already on the frame up first,
-# and the painted record with them, so only the rows it exposed and the rows
-# written since are drawn again.
-fn paint_plan<S: Scanout>(s: @&Session, out: @&S, surface: u32, backdrop: Backdrop)
+# Whether the strip ring turned under the frame since the last paint.
+enum Turn
+    Still       # every row is where the frame shows it
+    Turned      # every row's strip belongs at another place on the frame
+
+# Paint what the screen changed. A stale session rasterises every row; a
+# full-screen scroll turns the strip ring, so only the rows that entered and
+# the rows written since are rasterised, and every row's strip is copied to
+# its new place.
+fn paint_plan<S: Scanout>(s: @&Session, out: @&S, surface: u32)
     let plan: PaintPlan = s.cells.take_paint()
-    let rows: i64 = s.cells.rows()
-    var lo: i64 = plan.lo
-    var hi: i64 = plan.hi
-    if s.stale or plan.scroll >= rows or (lo == 0 and hi >= rows)
-        lo = 0
-        hi = rows
+    var turn: Turn = Turn.Still
+    if s.stale
+        s.strips.forget_all()
     else if plan.scroll > 0
-        let cell_h: i64 = s.face.cell_h()
-        out.move_rows(
-            s.grid_y,
-            s.grid_y + plan.scroll * cell_h,
-            s.grid_x,
-            s.cells.cols() * s.face.cell_w(),
-            (rows - plan.scroll) * cell_h
-        )
-        s.painted.scroll_up(plan.scroll)
-    var damaged: bool = paint_changed(s, out, RowRange { lo: lo, hi: hi }, surface, backdrop)
-    if paint_caret(s, out, plan.caret_before, Caret.Erased, surface, backdrop)
+        s.strips.scroll(plan.scroll)
+        turn = Turn.Turned
+    s.strips.touch(plan.lo, plan.hi)
+    var damaged: bool = paint_rows(s, out, RowRange { lo: 0, hi: s.cells.rows() }, surface, turn)
+    if paint_caret(s, out, plan.caret_before, Caret.Erased, surface)
         damaged = true
-    if paint_caret(s, out, plan.caret_after, Caret.Drawn, surface, backdrop)
+    if paint_caret(s, out, plan.caret_after, Caret.Drawn, surface)
         damaged = true
     # One frame composites its damage as one rectangle until the damage layer
     # (#5575) splits it into row strips and the caret's own cell.
@@ -614,57 +591,67 @@ enum Caret
 # The caret's one cell: erase where it was, or draw it where it is. True
 # when it painted the cell.
 fn paint_caret<S: Scanout>(
-    s: @&Session, out: @&S, at: Option<CellRect>, caret: Caret,
-    surface: u32, backdrop: Backdrop
+    s: @&Session, out: @&S, at: Option<CellRect>, caret: Caret, surface: u32
 ) -> bool
     match at
         Some(r) =>
             if r.row < 0 or r.row >= s.cells.rows() or r.col < 0 or r.col >= s.cells.cols()
                 return false
-            paint_cell_at(s, out, r.row, r.col, caret, surface, backdrop)
+            if not compose_cell_at(s, r.row, r.col, caret, surface)
+                return false
+            let cell = ColSpan { lo: r.col, hi: r.col + 1 }
+            paint_row_span(@s.strips, out, r.row, cell, s.grid_x, s.grid_y)
+            true
         None =>
             false
 
-# Paint the cells of `rows` that differ from what the frame shows (every
-# cell, when the session is stale) and record what each now holds. True when
-# it painted any cell.
-fn paint_changed<S: Scanout>(s: @&Session, out: @&S, rows: RowRange, surface: u32, backdrop: Backdrop) -> bool
-    let cols: i64 = s.cells.cols()
+# Bring the rows of `rows` to the frame: rasterise each row whose strip is
+# not current, cell by cell where the strip differs, and copy the cells that
+# changed, or the whole row when the ring turned. True when it put any pixel
+# on the frame.
+fn paint_rows<S: Scanout>(s: @&Session, out: @&S, rows: RowRange, surface: u32, turn: Turn) -> bool
     var damaged: bool = false
     for row in rows.lo..rows.hi
-        var strip: bool = false
-        for col in 0..cols
-            let caret: Caret = if s.cells.is_cursor(row, col) then Caret.Drawn else Caret.Erased
-            if paint_cell_at(s, out, row, col, caret, surface, backdrop)
-                strip = true
-        if strip
-            s.counters.add_strip()
+        var changed: ColSpan = ColSpan.empty()
+        if not s.strips.is_current(row)
+            changed = rasterise_row(s, row, surface)
+        let copy: ColSpan = match turn
+            Turn.Turned => ColSpan.whole(s.cells.cols())
+            Turn.Still => changed
+        if not copy.is_empty()
+            paint_row_span(@s.strips, out, row, copy, s.grid_x, s.grid_y)
             damaged = true
     damaged
 
-# Paint the cell at (row, col) when the frame does not already show it, and
-# record what it shows now. True when it painted the cell. The caller
-# guarantees the cell is on the grid.
-fn paint_cell_at<S: Scanout>(
-    s: @&Session, out: @&S, row: i64, col: i64, caret: Caret,
-    surface: u32, backdrop: Backdrop
-) -> bool
+# Bring row `row`'s strip up to its line's current revision, composing the
+# cells that differ from what the strip shows. The columns it composed.
+fn rasterise_row(s: @&Session, row: i64, surface: u32) -> ColSpan
+    var changed: ColSpan = ColSpan.empty()
+    for col in 0..s.cells.cols()
+        let caret: Caret = if s.cells.is_cursor(row, col) then Caret.Drawn else Caret.Erased
+        if compose_cell_at(s, row, col, caret, surface)
+            changed = changed.with(col)
+    if not changed.is_empty()
+        s.counters.add_strip()
+    s.strips.mark_current(row)
+    changed
+
+# Compose the cell at (row, col) into its row's strip when the strip does
+# not already show it, and record what it shows now. True when it composed
+# the cell. The caller guarantees the cell is on the grid.
+fn compose_cell_at(s: @&Session, row: i64, col: i64, caret: Caret, surface: u32) -> bool
     let cell: Cell = s.cells.cell_at(row, col)
     let cursor: bool = match caret
         Caret.Drawn => true
         Caret.Erased => false
     let now: Painted = Painted.new(cell, cursor)
-    var painted: bool = false
-    if s.stale or not s.painted.shows(row, col, @now)
-        let paint = CellPaint {
-            cell: cell, cursor: cursor, row: row, col: col,
-            surface: surface, backdrop: backdrop,
-        }
-        paint_cell(s, out, @paint)
-        s.painted.record(row, col, now)
-        s.counters.add_changed_cell()
-        painted = true
-    painted
+    if s.strips.shows(row, col, @now)
+        return false
+    let look: CellLook = cell_look(s.face, cell, cursor, surface)
+    s.strips.compose_cell(@&s.atlas, row, col, @look)
+    s.strips.record(row, col, now)
+    s.counters.add_changed_cell()
+    true
 
 # The cube in its pane's content rect: the tile fill first, so the previous
 # frame's pixels do not show around the new one.
@@ -700,8 +687,7 @@ pub fn session_paint_pane<S: Scanout>(s: @&Session, out: @&S, rim: u32)
         paint_split_pane(s, out, rim)
         s.counters.add_frame_micros(started.elapsed().as_micros())
         return
-    # A stale pane is not always one whose tile was just filled.
-    paint_plan(s, out, TILE_BG, Backdrop.PerCell)
+    paint_plan(s, out, TILE_BG)
     s.stale = false
     s.counters.add_frame_micros(started.elapsed().as_micros())
 
@@ -752,36 +738,23 @@ fn paint_corners<S: Scanout>(tile: @Tile, out: @&S, rim: u32)
             out.put(xl, yb, tile.colour_rim(xl, yb, rim))
             out.put(xr, yb, tile.colour_rim(xr, yb, rim))
 
-fn paint_cell<S: Scanout>(s: @&Session, out: @&S, p: @CellPaint)
-    let cell: Cell = p.cell
+# How `cell` looks on a `surface` background: its colours resolved, reversed
+# by its attribute and again for the caret.
+fn cell_look(face: Face, cell: Cell, cursor: bool, surface: u32) -> CellLook
     let bold: bool = (cell.attrs & ATTR_BOLD) != 0
     var fg: u32 = if cell.fg.is_default() then INK else cell.fg.value(bold)
-    var bg: u32 = if cell.bg.is_default() then p.surface else cell.bg.value(false)
+    var bg: u32 = if cell.bg.is_default() then surface else cell.bg.value(false)
     if (cell.attrs & ATTR_REVERSE) != 0
         let swap: u32 = fg
         fg = bg
         bg = swap
     # The cursor is the same cell with its colours swapped: a block on a
     # blank insert point, and the glyph carved out of it on a character.
-    if p.cursor
+    if cursor
         let swap: u32 = fg
         fg = bg
         bg = swap
-    let cw: i64 = s.face.cell_w()
-    let ch: i64 = s.face.cell_h()
-    let x0: i64 = s.grid_x + p.col * cw
-    let y0: i64 = s.grid_y + p.row * ch
-    # A glyph cell is composed into the strip, background and ink together,
-    # and copied: the paint loop blends and divides nothing. A blank or
-    # invisible cell needs only its background. A whole-frame paint already
-    # filled the grid, so it fills again only a cell that differs.
-    if cell.ch != ' ' and fg != bg
-        let ink = GlyphInk { face: s.face, c: cell.ch, x: 0, y: 0, fg: fg }
-        s.strip.clear(bg)
-        s.strip.draw_glyph(@&s.atlas, @ink)
-        paint_strip(@&s.strip, out, x0, y0)
-    else if p.backdrop == Backdrop.PerCell or bg != p.surface
-        out.fill_rect(x0, y0, cw, ch, bg)
-    if (cell.attrs & ATTR_UNDERLINE) != 0
-        for gx in 0..cw
-            out.put(x0 + gx, y0 + ch - 1, fg)
+    CellLook {
+        face: face, c: cell.ch, fg: fg, bg: bg,
+        underline: (cell.attrs & ATTR_UNDERLINE) != 0,
+    }

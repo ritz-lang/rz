@@ -1,0 +1,219 @@
+# The terminal viewport as a ring of row strips.
+#
+# Each visible text row has its own band of precomposed pixels: a slot of
+# one strip store, `rows` cell heights tall. A slot is tagged with the
+# logical line its pixels show and that line's revision, and remembers what
+# each of its cells shows. A full-screen scroll rotates the ring: the rows
+# still on screen keep their slots, pixels and records, and only the rows
+# that enter at the bottom are rasterised again: each slot's records still
+# describe its old pixels, so an entering row recomposes only the cells that
+# differ from them. No pixel of the screen moves.
+
+import ritzlib.gvec { Vec, vec_with_cap }
+import ritzlib.option { Option }
+
+import backend.scanout { Scanout }
+import session.atlas { GlyphAtlas, GlyphInk, RowStrip, Theme, paint_strip_rect }
+import session.painted { Painted }
+import term.font { Face }
+
+# What a slot's pixels show: a logical line, at one revision of it.
+struct StripTag
+    line: i64
+    revision: i64
+
+# One slot of the ring: what its pixels show, and the current revision of
+# the line it holds.
+struct Slot
+    drawn: Option<StripTag>     # None until the slot is rasterised
+    revision: i64
+
+impl Slot
+    fn blank() -> Slot
+        Slot { drawn: None, revision: 0 }
+
+    # Whether the pixels show `line` at the current revision.
+    fn shows_line(self: @Slot, line: i64) -> bool
+        match self.drawn
+            Some(tag) => tag.line == line and tag.revision == self.revision
+            None => false
+
+# A run of columns lo..hi of one row; empty when lo >= hi.
+pub struct ColSpan
+    lo: i64
+    hi: i64
+
+impl ColSpan
+    # No columns.
+    pub fn empty() -> ColSpan
+        ColSpan { lo: 0, hi: 0 }
+
+    # Every column of a `cols`-wide row.
+    pub fn whole(cols: i64) -> ColSpan
+        ColSpan { lo: 0, hi: cols }
+
+    pub fn is_empty(self: @ColSpan) -> bool
+        self.lo >= self.hi
+
+    # The smallest span holding this one and column `col`.
+    pub fn with(self: @ColSpan, col: i64) -> ColSpan
+        if self.is_empty()
+            return ColSpan { lo: col, hi: col + 1 }
+        ColSpan {
+            lo: if col < self.lo then col else self.lo,
+            hi: if col + 1 > self.hi then col + 1 else self.hi,
+        }
+
+# How one cell looks once its attributes are resolved: the glyph, its ink
+# and background colours, and whether it is underlined.
+pub struct CellLook
+    face: Face
+    c: u8
+    fg: u32
+    bg: u32
+    underline: bool
+
+# The viewport's rows, each with a strip of precomposed pixels.
+pub struct StripRing
+    cols: i64
+    rows: i64
+    cell_w: i64
+    cell_h: i64
+    head: i64               # the slot screen row 0 is in
+    top_line: i64           # the logical line screen row 0 shows
+    slots: Vec<Slot>
+    cells: Vec<Option<Painted>>     # per slot and column: what the cell shows
+    store: RowStrip         # every slot's pixels, slot s at band s
+
+impl StripRing
+    # A cols-by-rows ring of cell_w-by-cell_h cells, nothing drawn yet. A
+    # negative count is empty.
+    pub fn new(cols: i64, rows: i64, cell_w: i64, cell_h: i64, theme: Theme) -> StripRing
+        let c: i64 = if cols < 0 then 0 else cols
+        let r: i64 = if rows < 0 then 0 else rows
+        var slots: Vec<Slot> = vec_with_cap<Slot>(r)
+        for _ in 0..r
+            slots.push(Slot.blank())
+        var cells: Vec<Option<Painted>> = vec_with_cap<Option<Painted>>(c * r)
+        for _ in 0..(c * r)
+            cells.push(None)
+        StripRing {
+            cols: c,
+            rows: r,
+            cell_w: cell_w,
+            cell_h: cell_h,
+            head: 0,
+            top_line: 0,
+            slots: slots,
+            cells: cells,
+            store: RowStrip.new(c * cell_w, r * cell_h, theme),
+        }
+
+    # The slot that holds screen row `row`, 0 <= row < rows.
+    pub fn slot_of(self: @StripRing, row: i64) -> i64
+        (self.head + row) % self.rows
+
+    # The logical line screen row `row` shows: the count of full-screen
+    # scrolls since the ring was made, plus the row.
+    pub fn line_of(self: @StripRing, row: i64) -> i64
+        self.top_line + row
+
+    # The first pixel row of screen row `row`'s band in the strip store.
+    pub fn band_y(self: @StripRing, row: i64) -> i64
+        self.slot_of(row) * self.cell_h
+
+    # Whether row `row`'s strip shows its line at the line's current
+    # revision, so painting it needs no rasterisation.
+    pub fn is_current(self: @StripRing, row: i64) -> bool
+        if row < 0 or row >= self.rows
+            return false
+        self.slots[self.slot_of(row)].shows_line(self.line_of(row))
+
+    # Row `row`'s strip now shows its line at the current revision.
+    pub fn mark_current(self: @&StripRing, row: i64)
+        if row < 0 or row >= self.rows
+            return
+        let slot: i64 = self.slot_of(row)
+        let revision: i64 = self.slots[slot].revision
+        let tag = StripTag { line: self.line_of(row), revision: revision }
+        self.slots.set(slot, Slot { drawn: Some(tag), revision: revision })
+
+    # The lines of rows lo..hi changed: their strips are out of date.
+    pub fn touch(self: @&StripRing, lo: i64, hi: i64)
+        let from: i64 = if lo < 0 then 0 else lo
+        let to: i64 = if hi > self.rows then self.rows else hi
+        for row in from..to
+            let slot: i64 = self.slot_of(row)
+            let was: Slot = self.slots[slot]
+            self.slots.set(slot, Slot { drawn: was.drawn, revision: was.revision + 1 })
+
+    # Follow a viewport that scrolled up `n` full-screen rows: the ring
+    # turns, so the rows still on screen keep their strips and the `n` rows
+    # entering at the bottom, whose slots showed lines now gone, are not
+    # current. A turn of a screen or more leaves no row current.
+    pub fn scroll(self: @&StripRing, n: i64)
+        if n <= 0 or self.rows == 0
+            return
+        self.head = (self.head + n) % self.rows
+        self.top_line += n
+
+    # Every strip and cell must be rasterised again: the frame or the theme
+    # under the grid changed.
+    pub fn forget_all(self: @&StripRing)
+        for slot in 0..self.rows
+            self.slots.set(slot, Slot.blank())
+        for i in 0..self.cells.len()
+            self.cells.set(i, None)
+
+    # Whether the strip at (row, col) already shows `now`.
+    pub fn shows(self: @StripRing, row: i64, col: i64, now: @Painted) -> bool
+        match self.index(row, col)
+            Some(i) =>
+                let cell: Option<Painted> = self.cells[i]
+                match cell
+                    Some(was) => was.same_as(now)
+                    None => false
+            None => false
+
+    # Note that the strip at (row, col) now shows `now`. Outside the grid,
+    # nothing.
+    pub fn record(self: @&StripRing, row: i64, col: i64, now: Painted)
+        match self.index(row, col)
+            Some(i) => self.cells.set(i, Some(now))
+            None => pass
+
+    # Compose `look` into the cell at (row, col) of its row's strip: the
+    # background, the glyph's ink over it, and the underline. Outside the
+    # grid, nothing.
+    pub fn compose_cell(
+        self: @&StripRing, atlas: @&GlyphAtlas, row: i64, col: i64, look: @CellLook
+    )
+        if row < 0 or col < 0 or row >= self.rows or col >= self.cols
+            return
+        let x: i64 = col * self.cell_w
+        let y: i64 = self.band_y(row)
+        self.store.fill_rect(x, y, self.cell_w, self.cell_h, look.bg)
+        if look.c != ' ' and look.fg != look.bg
+            let ink = GlyphInk { face: look.face, c: look.c, x: x, y: y, fg: look.fg }
+            self.store.draw_glyph(atlas, @ink)
+        if look.underline
+            self.store.fill_rect(x, y + self.cell_h - 1, self.cell_w, 1, look.fg)
+
+    fn index(self: @StripRing, row: i64, col: i64) -> Option<i64>
+        if row < 0 or col < 0 or row >= self.rows or col >= self.cols
+            return None
+        Some(self.slot_of(row) * self.cols + col)
+
+# Copy `span` of screen row `row`'s strip to `out`, the grid's top-left at
+# (x0, y0). A free function because a Scanout is generic and a method cannot
+# carry the type parameter.
+pub fn paint_row_span<S: Scanout>(
+    ring: @StripRing, out: @&S, row: i64, span: ColSpan, x0: i64, y0: i64
+)
+    if row < 0 or row >= ring.rows or span.is_empty()
+        return
+    let x: i64 = span.lo * ring.cell_w
+    paint_strip_rect(
+        @ring.store, out, x, ring.band_y(row), (span.hi - span.lo) * ring.cell_w, ring.cell_h,
+        x0 + x, y0 + row * ring.cell_h
+    )
