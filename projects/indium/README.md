@@ -8,7 +8,7 @@ Distribution built on the Harland microkernel - userspace programs, init system,
 
 Indium is the distribution layer that builds on top of the Harland microkernel. While Harland provides only the kernel and UEFI bootloader, Indium provides everything needed for a bootable, usable system: an init process, basic Unix utilities, shell, and the tooling to build bootable ISO and disk images.
 
-This separation keeps the kernel repository clean and focused, allowing multiple distributions to potentially build on Harland in the future. Indium programs use `libharland` - a Ritz library that wraps Harland's syscall ABI into a portable interface. All userspace binaries are position-independent executables (PIE) compiled as freestanding Ritz programs that link the Harland runtime.
+This separation keeps the kernel repository clean and focused, allowing multiple distributions to potentially build on Harland in the future. Indium programs take Harland's syscalls from `ritzlib.sys`. All userspace binaries are position-independent executables (PIE) compiled as freestanding Ritz programs that link the Harland runtime.
 
 Named after Indium, a soft malleable metal - the distribution that wraps around the hard kernel.
 
@@ -17,7 +17,6 @@ Named after Indium, a soft malleable metal - the distribution that wraps around 
 - Init process (PID 1) for system initialization
 - Basic Unix utilities written in Ritz for Harland
 - rzsh shell (cross-platform, runs on both Harland and Linux)
-- libharland syscall wrapper library
 - Position-independent executable (PIE) userspace binaries
 - Bootable ISO image builder (GRUB/BIOS mode)
 - UEFI boot image builder with a QCOW2 data disk for QEMU
@@ -175,7 +174,7 @@ UEFI-bootable AMI with `ena_support`, and an instance booted from it.
 | `cwd_test` | Test working-directory syscalls |
 | `hello_tier1` | Minimal hello (tier-1 language subset) |
 | `minimal_syscall` | Smallest possible syscall program |
-| `portable_getpid` | getpid via the portable libharland interface |
+| `portable_getpid` | getpid through `ritzlib.sys` |
 
 All of the above appear as `*.elf` in `projects/indium/build/debug/` after
 `./rz build indium` (exit 0, measured 2026-09-12).

@@ -186,7 +186,9 @@ the Linux one `X.linux` (coreutils, rzsh, ls); others do the reverse with
   `toolchain_check`, `src_check`;
 - programs that belong to other projects: `cat`, `mkdir` (coreutils;
   `echo` and `ps` have moved there), `ping`, `udp-send`, `udp-recv`, `udp-echo`, `ifconfig`, `ip`
-  (harland's ring-3 net tools), `dig` (projects/dns), `jamz` (an HDA demo);
+  (harland's ring-3 net tools), `dig` (projects/dns), `resolvd`,
+  `resolve`, `resolvctl`, `confine` (the DNS resolver service and its
+  clients, on projects/dns), `jamz` (an HDA demo);
 - the Harland linker scripts, which eleven other packages reference as
   `../indium/user/linker_pie.ld`;
 - two files nothing builds or imports: `libharland.ritz`,
@@ -787,6 +789,7 @@ the plan's names with the names staged before the change.
 | `ping`, `ping_cli`, `udp_send`, `udp_recv`, `udp_echo`, `ifconfig`, `ip`, `net_addr`, `net_show`, `net_tool` | ring-3 net tools on harland's `libnet` | new package `projects/harland/nettools` (done) |
 | `net_attach`, `dig_transport` | the attach prologue and the DNS transport, shared with `init`, `resolvd` and the TCP boot tests | `libnet`, as `libnet.attach` and `libnet.dns_transport` (done) |
 | `dig`, `dig_cli` | the DNS client; its codec is `projects/dns` | `projects/dns/harland`, a package of its own beside dns's Linux `dig`, as `dig.harland`: `libnet` depends on `dns`, so `dns` cannot depend on `libnet` (done) |
+| `resolvd`, `resolvd_probe`, `resolve`, `resolvctl`, `confine`, with `dns_sys`, `sys_mount`, `resolvctl_channel`, `resolve_cli`, `confine_cli` | the DNS resolver service, its clients and its boot-test probe; the resolver core is `projects/dns` | `projects/dns`, beside `dig`. `resolvd` reads `dig_transport` and `net_attach`, so it moves once `dig` has (#5693, after #5682) |
 | `jamz` | an HDA playback demo | its own package, `projects/jamz` |
 | `linker.ld`, `linker_pie.ld`, `linker_spawned.ld`, `user.ld` | what a Harland link reads | `projects/ritz/runtime/harland/`, beside `ritz_start.harland.*` |
 | `libharland.ritz`, `portable_hello.ritz` | built and imported by nothing | deleted |
@@ -794,6 +797,19 @@ the plan's names with the names staged before the change.
 
 After the moves `projects/indium` holds its init, the image definition,
 `tools/`, `docs/`, `iac/` and its tests.
+
+What stays in `projects/indium/user`, and why:
+
+| File | Why it stays |
+|---|---|
+| `init_interactive.ritz`, `init_prism.ritz` | the distribution's inits; section 7 folds them into one `init` in `projects/indium/src/` |
+| `init_modes.ritz`, `boot_mode.ritz` | the inits' shared plumbing: the boot mode read from the command line, and what each mode starts. They go with the inits to `projects/indium/src/` |
+| `test/test_boot_mode.ritz` | the host test of `boot_mode` |
+| the resolver family above | until #5693 moves it to `projects/dns` |
+
+The Tier-1 runner, `init.ritz`, imports `init_modes` and `boot_mode` too, so
+its move to `projects/harland/tier1` (#5680) puts them where both packages
+can import them.
 
 A follow-on that shortens "adding an app" further: a Harland `[[bin]]` is
 about 12 lines because each restates the triple, `freestanding`,
@@ -1174,8 +1190,9 @@ flags and the timing prefix.
    per binary.
 6. **The Tier-1 suite's home.** `projects/harland/tier1` (recommended: it
    tests the kernel), or a test package inside indium.
-7. **Homes for the rest.** `projects/harland/nettools` for the net tools and
-   `projects/jamz` for the demo, or other names.
+7. **Homes for the rest.** Decided: `projects/harland/nettools` for the net
+   tools, `projects/jamz` for the demo and `projects/dns` for the resolver
+   family.
 8. **`cat` and `mkdir`.** Decided: coreutils' implementations take the
    names. M9 deletes indium's and drops coreutils' `ship = false` once a
    parity check passes. Filling coreutils' other gaps is #5522.

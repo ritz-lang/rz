@@ -247,7 +247,7 @@ exits 0, or the status that names the failed step.
 | `kernel/src/drivers/hda/hw.ritz` | The BAR0 register window, the DMA pages and the RIRB view: the driver's only raw access. |
 | `kernel/src/syscall/runtime/pcm.ritz` | The `PcmPlay` handler: the user range checked, the errno mapped. |
 | `projects/ritz/ritzlib/pcm.ritz` | `pcm_play`, the user-side `Result` wrapper. |
-| `projects/indium` `jamz` | The CLI player. The HDA boot's initramfs runs it as `/init`. |
+| `projects/jamz/` | The CLI player, `/bin/jamz`. The HDA boot's initramfs runs it as `/init`. |
 
 ## What a later slice adds
 
