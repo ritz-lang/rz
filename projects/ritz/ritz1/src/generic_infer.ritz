@@ -1052,6 +1052,8 @@ fn gi_walk_stmt(mono: *MonoCtx, m: *Module, s: *Stmt)
             if s.var_declared_type != TypeKind.Void and s.var_type == TypeKind.Struct
                 gi_slot(mono.pctx, m, s.var_init, s.var_type_name)
             gi_walk_expr(mono, m, s.var_init)
+            if s.var_declared_type != TypeKind.Void and s.var_type == TypeKind.Struct
+                gi_static_method(mono, m, s.var_init, s.var_type_name)
             gi_type_variant_let(mono, m, s)
             gi_note_decl(mono, m, s)
         StmtKind.Expr =>
@@ -1079,6 +1081,7 @@ fn gi_walk_stmt(mono: *MonoCtx, m: *Module, s: *Stmt)
         StmtKind.Return =>
             gi_slot(mono.pctx, m, s.return_value, g_gi_ret)
             gi_walk_expr(mono, m, s.return_value)
+            gi_static_method(mono, m, s.return_value, g_gi_ret)
         StmtKind.Assert =>
             gi_walk_expr(mono, m, s.if_cond)
         StmtKind.TupleDecl =>
@@ -1351,6 +1354,78 @@ fn gi_struct_lit_args(mono: *MonoCtx, m: *Module, e: *Expr, st: *StructDef)
         e.ident = StrView { ptr: buf, len: pos as i64 }
     gi_bind_free(@b)
 
+# ----------------------------------------------------------------------------
+# A static call `Type.m(args)` on `impl<T..> Type<T..>` spells no type
+# argument.  Its arguments bind them by the section 4.4 call rule (an integer
+# literal binds nothing here: a slot or the emitter's refusal decides), and so
+# does the slot it fills, a typed let's or the fn's return type, through m's
+# return type: `-> Result<Session<T>, E>` into a `Result<Session<i32>, E>`.
+# Bound, the receiver is renamed to the instance (`Session$i32`), which
+# monomorph lowers to a call of that instance's method.  Unbound, or bound two
+# ways, it is left as written: the emitter takes the instance of a slot it
+# names, or refuses the call at it.  Inside a generic body an argument's type
+# names the body's own params, so there it is left as written too.
+# ----------------------------------------------------------------------------
+var g_gi_generic: bool   # the walked fn is a generic one, or a generic impl's
+
+# The static method of a generic impl that `e`, a `Type.m(args)`, calls.
+fn gi_static_generic(m: *Module, e: *Expr) -> Option<GiMethod>
+    let recv: *Expr = e.left
+    if recv == null or recv.kind != ExprKind.Ident or recv.ident.ptr == null
+        return None
+    if gi_find_local(recv.ident).is_some() or si_global(m, recv.ident) != null
+        return None
+    var ib: *ImplBlock = m.impls
+    while ib != null
+        let inherent: bool = ib.trait_name.ptr == null or ib.trait_name.len == 0
+        if inherent and ib.type_params != null and ib.type_name.eq(recv.ident)
+            let f: *FnDef = impl_method_named(ib, e.ident)
+            if f != null
+                if param_is_self(f.params)
+                    return None
+                return Some(GiMethod { f: f, impl_params: ib.type_params })
+        ib = ib.next
+    None
+
+# The instance `Type$a$b` when every slot of `b` is bound once, else None.
+fn gi_bound_instance(base: StrView, b: *GiBind, n: i32) -> Option<StrView>
+    var name: StrView = base
+    for i in 0..n
+        let bn: StrView = *(b.names + i)
+        if bn.ptr == null or *(b.conflict + i) == 1
+            return None
+        name = strview_join2(strview_join2(name, "$"), bn)
+    Some(name)
+
+# Name the instance static call `e` is on, from its args and `slot` (a
+# mangled struct name, or empty for none), when they bind it.
+fn gi_static_method(mono: *MonoCtx, m: *Module, e: *Expr, slot: StrView)
+    if g_gi_generic or e == null or e.kind != ExprKind.Method
+        return
+    let sm: GiMethod = match gi_static_generic(m, e)
+        Some(x) => x
+        None => return
+    let n: i32 = count_type_params(sm.impl_params)
+    var b: GiBind
+    gi_bind_init(@b, n)
+    var p: *Param = sm.f.params
+    var arg: *Expr = e.args
+    while p != null and arg != null
+        if not gi_is_int_literal(arg)
+            match gi_value_type(mono, m, arg)
+                Some(t) => gi_unify_param(mono.pctx, m, sm.impl_params, p, t, @b)
+                None => pass
+        p = p.next
+        arg = arg.next
+    let ret: StrView = sm.f.return_type_name
+    if slot.len > 0 and sm.f.return_type == TypeKind.Struct and ret.ptr != null and ret.len > 0
+        let slot_type: GiType = gi_new(TypeKind.Struct, slot, TypeKind.Void)
+        gi_unify_named(mono.pctx, m, sm.impl_params, ret, slot_type, @b)
+    match gi_bound_instance(e.left.ident, @b, n)
+        Some(inst) => e.left.ident = inst
+        None => pass
+    gi_bind_free(@b)
+
 fn gi_walk_list(mono: *MonoCtx, m: *Module, list: *Expr)
     var cur: *Expr = list
     while cur != null
@@ -1389,6 +1464,7 @@ fn gi_walk_expr(mono: *MonoCtx, m: *Module, e: *Expr)
             gi_walk_expr(mono, m, e.left)
             gi_slot_method(mono, m, e)
             gi_walk_list(mono, m, e.args)
+            gi_static_method(mono, m, e, strview_empty())
         ExprKind.ArrayLit =>
             gi_walk_list(mono, m, e.args)
         ExprKind.Match =>
@@ -1428,6 +1504,11 @@ fn gi_walk_fn(mono: *MonoCtx, m: *Module, f: *FnDef, impl_name_sv: StrView)
         p = p.next
     gi_slot_block(mono.pctx, m, f.body, g_gi_ret)   # the tail (#3408)
     gi_walk_stmts(mono, m, f.body)
+    var tail: *Stmt = f.body
+    while tail != null and tail.next != null
+        tail = tail.next
+    if tail != null and tail.kind == StmtKind.Expr
+        gi_static_method(mono, m, tail.expr, g_gi_ret)
 
 # Fill in the type args of every `f(args)` call to a generic `f`.  Returns
 # how many calls it refused (each already reported).
@@ -1436,12 +1517,14 @@ pub fn infer_generic_calls(mono: *MonoCtx, m: *Module, input_path: StrView) -> i
     g_gi_errors = 0
     var f: *FnDef = m.functions
     while f != null
+        g_gi_generic = f.type_params != null
         gi_walk_fn(mono, m, f, strview_empty())
         f = f.next
     var ib: *ImplBlock = m.impls
     while ib != null
         var method: *FnDef = ib.methods
         while method != null
+            g_gi_generic = ib.type_params != null or method.type_params != null
             gi_walk_fn(mono, m, method, ib.type_name)
             method = method.next
         ib = ib.next

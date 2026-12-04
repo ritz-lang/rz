@@ -75,8 +75,18 @@ RUNS = {
                              "    match Some(42 as i32)\n        Some(v) => v\n        None => 3\n", 42),
 }
 
+# `-> Result<Cell<T>, E>`: its instance, inside the Result, comes from an
+# argument or a slot through the return type.
+CELL_R = ("enum E\n    Bad\nstruct Cell<T>\n    v: T\n"
+          "fn cell<T>(x: T) -> Cell<T>\n    Cell<T> { v: x }\n"
+          "impl<T> Cell<T>\n    fn mk(x: T) -> Result<Cell<T>, E>\n        Ok(cell(x))\n")
+# `r` reads a Result<Cell<i32>, E>'s payload, 2 for Err.
+R = "fn r(o: Result<Cell<i32>, E>) -> i32\n    match o\n        Ok(c) => c.v\n        Err(_) => 2\n"
+
 # name -> (program, line:col of the call)
 REFUSED = {
+    # No argument binds T (a literal binds nothing) and no slot names it.
+    "untyped_result_let": (CELL_R + "fn main() -> i32\n    let s = Cell.mk(5)\n    0\n", "11:13"),
     "untyped_let": (SLOT + "fn main() -> i32\n    let s = Slot.mk(5)\n    0\n", "8:13"),
     "scrutinee": (SLOT + "fn main() -> i32\n    match Slot.mk(5)\n"
                   "        Full(v) => 1\n        Empty => 2\n", "8:11"),
@@ -160,3 +170,56 @@ def test_ritz1_refuses_a_static_call_without_an_instance_at_it(ritz1_bin, tmp_pa
     type_name = "Cell" if "Cell" in src else "Slot"
     found = re.findall(r"main\.ritz:(\d+:\d+): (?:error: )?(.*)", out)
     assert (where, _message(type_name, "mk")) in found, f"{name}, wanted {where}:\n{out[-2000:]}"
+
+
+# AGAST #5526: ritz1 also takes the instance from the arguments, by the call
+# rule of section 4.4, and from a slot through the method's return type
+# (`Result<Cell<T>, E>` into a `Result<Cell<u8>, E>`).  name -> (program, exit code).
+RITZ1_INFERRED = {
+    # The ticket's program: T from `remote`, with and without the binding's type.
+    "ticket_session": (
+        "trait Transport\n    fn id(self: @Self) -> i32\n"
+        "struct FakeWire\n    n: i32\n"
+        "impl Transport for FakeWire\n    fn id(self: @FakeWire) -> i32\n        self.n\n"
+        "enum SessionError\n    Closed\nstruct Program\n    len: i32\n"
+        "struct Remote<T: Transport>\n    wire: T\n"
+        "struct Session<T: Transport>\n    remote: Remote<T>\n    program: Program\n"
+        "fn session<T: Transport>(remote: Remote<T>, program: Program) -> Session<T>\n"
+        "    Session<T> { remote: remote, program: program }\n"
+        "impl<T: Transport> Session<T>\n"
+        "    pub fn start(remote: Remote<T>, program: Program) -> Result<Session<T>, SessionError>\n"
+        "        Ok(session(remote, program))\n"
+        "fn program() -> Program\n    Program { len: 3 }\n"
+        "fn main() -> i32\n"
+        "    let remote: Remote<FakeWire> = Remote<FakeWire> { wire: FakeWire { n: 4 } }\n"
+        "    let s: Result<Session<FakeWire>, SessionError> = Session.start(remote, program())\n"
+        "    let again: Remote<FakeWire> = Remote<FakeWire> { wire: FakeWire { n: 5 } }\n"
+        "    let u = Session.start(again, program())\n"
+        "    var t: i32 = 0\n"
+        "    match s\n        Ok(x) => t = t + x.remote.wire.id() + x.program.len\n        Err(_) => pass\n"
+        "    match u\n        Ok(x) => t = t + x.remote.wire.id()\n        Err(_) => pass\n"
+        "    t\n", 12),
+    # An untyped let of a generic enum's static call: T from a u8 local.
+    "enum_untyped_let": (SLOT + "fn main() -> i32\n    let v: u8 = 9\n    let s = Slot.mk(v)\n"
+                         "    match s\n        Full(x) => x as i32\n        Empty => 1\n", 9),
+    # The literal binds nothing; the binding's Result<Cell<u8>, E> binds u8.
+    "result_let": (CELL_R + "fn main() -> i32\n    let a: Result<Cell<u8>, E> = Cell.mk(200)\n"
+                   "    match a\n        Ok(c) => sizeof(c.v) as i32\n        Err(_) => 2\n", 1),
+    "result_return": (CELL_R + R + "fn g() -> Result<Cell<i32>, E>\n    return Cell.mk(5)\n"
+                      "fn main() -> i32\n    r(g())\n", 5),
+    "result_tail": (CELL_R + R + "fn g() -> Result<Cell<i32>, E>\n    Cell.mk(6)\n"
+                    "fn main() -> i32\n    r(g())\n", 6),
+}
+
+
+@pytest.mark.parametrize("name", sorted(RITZ1_INFERRED))
+def test_ritz1_infers_a_static_calls_instance(ritz1_bin, tmp_path, name):
+    """The arguments, or a slot through the return type, name the instance."""
+    src, code = RITZ1_INFERRED[name]
+    comp, ll = _compile_ritz1(tmp_path, src)
+    assert comp.returncode == 0, f"ritz1 refused {name}:\n{src}\n{comp.stderr[-2000:]}"
+    exe = tmp_path / "main"
+    link = fast_link.clang(["clang", "-w", str(RITZ_START), str(ll), "-o", str(exe), "-nostdlib"],
+                           cwd=tmp_path, capture_output=True, text=True)
+    assert link.returncode == 0, link.stderr[-2000:]
+    assert subprocess.run([str(exe)], timeout=60).returncode == code, name
