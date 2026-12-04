@@ -1,0 +1,337 @@
+# Layout, round-trip and seal tests for the pool label block
+# (docs/GOLIATH2_FORMAT.md section 2).
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import ritzlib.endian { endian_write_u64_le }
+import goliath.format { FormatError, BLOCK_SIZE, HASH_LEN, MIN_DEVICE_BYTES }
+import goliath.ref { HASH_ALG_BLAKE2B, HASH_ALG_BLAKE3 }
+import goliath.label {
+    PoolLabel, LABEL_BLOCK_SIZE, LABEL_VERSION, MIN_CHUNK_BLOCKS, MAX_LABEL_CHUNK_BLOCKS,
+    LABEL_MAGIC_OFF, LABEL_VERSION_OFF, LABEL_HASH_ALG_OFF, LABEL_PAD_OFF, LABEL_COMPAT_OFF,
+    LABEL_RO_COMPAT_OFF, LABEL_INCOMPAT_OFF, LABEL_POOL_ID_OFF, LABEL_DEVICE_ID_OFF,
+    LABEL_DEVICE_BYTES_OFF, LABEL_CHUNK_BLOCKS_OFF, LABEL_HASH_OFF, LABEL_END,
+    KNOWN_INCOMPAT, label_decode, label_verify
+}
+
+const DEVICE_BYTES: u64 = 0x40000000
+
+fn sample() -> PoolLabel
+    var pool: [16]u8
+    pool[0] = 0xAB
+    pool[15] = 0xCD
+    var hb: [32]u8
+    hb[0] = 0x99
+    hb[31] = 0x77
+    PoolLabel {
+        hash_alg: HASH_ALG_BLAKE3,
+        compat: 0x0102030405060708,
+        ro_compat: 0x1112131415161718,
+        incompat: 0,
+        pool_id: pool,
+        device_id: 0x2122232425262728,
+        device_bytes: DEVICE_BYTES,
+        chunk_blocks: 65536,
+        hash: hb,
+    }
+
+# `l` encoded into `out`. Fails the calling test when it does not.
+[[test_helper]]
+fn encoded(l: @PoolLabel, out: [u8])
+    match l.encode(out)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sample label encodes"
+
+# The variant of a refusal, so a test can say which one it expects.
+fn variant(why: FormatError) -> StrView
+    match why
+        Short => "Short"
+        BadMagic => "BadMagic"
+        BadKind(_) => "BadKind"
+        BadLevel(_) => "BadLevel"
+        BadCodec(_) => "BadCodec"
+        BadHashAlg(_) => "BadHashAlg"
+        BadFlag(_) => "BadFlag"
+        BadCount(_) => "BadCount"
+        BadLength(_) => "BadLength"
+        BadVersion(_) => "BadVersion"
+        BadFeature(_) => "BadFeature"
+        BadSize(_) => "BadSize"
+        BadKey => "BadKey"
+        Reserved => "Reserved"
+        Overflow => "Overflow"
+
+# True when decoding `block` fails with a `want` refusal.
+fn refuses(block: [u8], want: StrView) -> bool
+    match label_decode(block)
+        Ok(_) => false
+        Err(why) => variant(why).eq(want)
+
+[[test]]
+fn test_label_layout_is_normative() -> i32
+    assert LABEL_BLOCK_SIZE == 4096, "a label block is one block"
+    assert LABEL_BLOCK_SIZE == BLOCK_SIZE, "and the block size"
+    assert LABEL_VERSION == 1, "version"
+    assert LABEL_MAGIC_OFF == 0, "magic"
+    assert LABEL_VERSION_OFF == 8, "version"
+    assert LABEL_HASH_ALG_OFF == 10, "hash id"
+    assert LABEL_PAD_OFF == 11, "reserved pad"
+    assert LABEL_COMPAT_OFF == 16, "compatible features"
+    assert LABEL_RO_COMPAT_OFF == 24, "read-only compatible features"
+    assert LABEL_INCOMPAT_OFF == 32, "incompatible features"
+    assert LABEL_POOL_ID_OFF == 40, "pool id"
+    assert LABEL_DEVICE_ID_OFF == 56, "device id"
+    assert LABEL_DEVICE_BYTES_OFF == 64, "device size"
+    assert LABEL_CHUNK_BLOCKS_OFF == 72, "chunk size"
+    assert LABEL_HASH_OFF == 80, "hash"
+    assert LABEL_END == 112, "the block is zero from here"
+    assert MIN_CHUNK_BLOCKS == 4096, "16 MiB"
+    assert MAX_LABEL_CHUNK_BLOCKS == 131072, "512 MiB, four bitmap pages"
+    assert KNOWN_INCOMPAT == 0, "no incompatible feature is defined"
+    0
+
+[[test]]
+fn test_label_encode_places_every_field() -> i32
+    let l = sample()
+    var out: [4096]u8
+    encoded(@l, @out)
+    assert out[LABEL_MAGIC_OFF] == 'G', "magic G"
+    assert out[LABEL_MAGIC_OFF + 7] == '2', "magic 2"
+    assert out[LABEL_VERSION_OFF] == 1, "version low"
+    assert out[LABEL_VERSION_OFF + 1] == 0, "version high"
+    assert out[LABEL_HASH_ALG_OFF] == HASH_ALG_BLAKE3, "hash id"
+    assert out[LABEL_COMPAT_OFF] == 0x08, "compatible, little-endian"
+    assert out[LABEL_COMPAT_OFF + 7] == 0x01, "compatible top byte"
+    assert out[LABEL_RO_COMPAT_OFF] == 0x18, "read-only compatible"
+    assert out[LABEL_POOL_ID_OFF] == 0xAB, "pool id"
+    assert out[LABEL_POOL_ID_OFF + 15] == 0xCD, "pool id last byte"
+    assert out[LABEL_DEVICE_ID_OFF] == 0x28, "device id"
+    assert out[LABEL_DEVICE_BYTES_OFF + 3] == 0x40, "device size"
+    assert out[LABEL_CHUNK_BLOCKS_OFF + 2] == 0x01, "chunk blocks 65536"
+    assert out[LABEL_HASH_OFF] == 0x99, "hash"
+    assert out[LABEL_HASH_OFF + HASH_LEN - 1] == 0x77, "hash last byte"
+    for i in LABEL_END..LABEL_BLOCK_SIZE
+        assert out[i] == 0, "zero past the hash"
+    0
+
+[[test]]
+fn test_label_roundtrips() -> i32
+    let l = sample()
+    var out: [4096]u8
+    encoded(@l, @out)
+    match label_decode(@out)
+        Ok(got) =>
+            assert got.hash_alg == HASH_ALG_BLAKE3, "hash id"
+            assert got.compat == 0x0102030405060708, "compatible"
+            assert got.ro_compat == 0x1112131415161718, "read-only compatible"
+            assert got.incompat == 0, "incompatible"
+            assert got.pool_id[0] == 0xAB, "pool id"
+            assert got.pool_id[15] == 0xCD, "pool id last byte"
+            assert got.device_id == 0x2122232425262728, "device id"
+            assert got.device_bytes == DEVICE_BYTES, "device size"
+            assert got.chunk_blocks == 65536, "chunk blocks"
+            assert got.hash[0] == 0x99, "hash"
+            assert got.hash[31] == 0x77, "hash last byte"
+        Err(_) =>
+            assert false, "decode"
+    0
+
+[[test]]
+fn test_label_encode_refuses_what_decode_would() -> i32
+    var out: [4096]u8
+    var l = sample()
+    l.hash_alg = 0
+    assert l.encode(@out).is_err(), "hash id 0"
+    l = sample()
+    l.incompat = 1
+    assert l.encode(@out).is_err(), "an unknown incompatible feature"
+    l = sample()
+    l.chunk_blocks = 3
+    assert l.encode(@out).is_err(), "a chunk of 3 blocks"
+    l = sample()
+    l.device_bytes = 4096
+    assert l.encode(@out).is_err(), "a device too small for four labels"
+    l = sample()
+    var small: [4095]u8
+    assert l.encode(@small).is_err(), "4095 bytes"
+    0
+
+[[test]]
+fn test_label_decode_refuses_a_short_block() -> i32
+    let l = sample()
+    var out: [4096]u8
+    encoded(@l, @out)
+    let whole: [u8] = @out
+    assert refuses(whole[0..4095], "Short"), "4095 bytes"
+    assert refuses(whole[0..0], "Short"), "no bytes"
+    0
+
+[[test]]
+fn test_label_decode_refuses_magic_version_and_hash_id() -> i32
+    let l = sample()
+    var out: [4096]u8
+    encoded(@l, @out)
+    out[LABEL_MAGIC_OFF + 7] = '1'
+    assert refuses(@out, "BadMagic"), "GOLIATH1"
+    out[LABEL_MAGIC_OFF + 7] = '2'
+    out[LABEL_VERSION_OFF] = 2
+    assert refuses(@out, "BadVersion"), "version 2"
+    out[LABEL_VERSION_OFF] = 1
+    out[LABEL_HASH_ALG_OFF] = 3
+    assert refuses(@out, "BadHashAlg"), "hash id 3"
+    out[LABEL_HASH_ALG_OFF] = HASH_ALG_BLAKE2B
+    match label_decode(@out)
+        Ok(got) =>
+            assert got.hash_alg == HASH_ALG_BLAKE2B, "a BLAKE2b pool stays readable"
+        Err(_) =>
+            assert false, "hash id 1"
+    0
+
+[[test]]
+fn test_label_decode_refuses_an_unknown_incompatible_feature() -> i32
+    let l = sample()
+    var out: [4096]u8
+    encoded(@l, @out)
+    out[LABEL_INCOMPAT_OFF + 7] = 0x80
+    assert refuses(@out, "BadFeature"), "top incompatible bit"
+    out[LABEL_INCOMPAT_OFF + 7] = 0
+    out[LABEL_COMPAT_OFF] = 0xFF
+    out[LABEL_RO_COMPAT_OFF] = 0xFF
+    assert label_decode(@out).is_ok(), "unknown compatible bits are the mount's to weigh"
+    0
+
+[[test]]
+fn test_label_decode_refuses_device_and_chunk_sizes() -> i32
+    let l = sample()
+    var out: [4096]u8
+    encoded(@l, @out)
+    let whole: [u8] = @out
+    endian_write_u64_le(whole, LABEL_DEVICE_BYTES_OFF, (MIN_DEVICE_BYTES - 1) as u64)
+    assert refuses(@out, "BadSize"), "a device one byte too small"
+    endian_write_u64_le(whole, LABEL_DEVICE_BYTES_OFF, MIN_DEVICE_BYTES as u64)
+    assert label_decode(@out).is_ok(), "the smallest device"
+    endian_write_u64_le(whole, LABEL_DEVICE_BYTES_OFF, 0x8000000000000000)
+    assert refuses(@out, "BadSize"), "a size past i64"
+    endian_write_u64_le(whole, LABEL_DEVICE_BYTES_OFF, DEVICE_BYTES)
+    endian_write_u64_le(whole, LABEL_CHUNK_BLOCKS_OFF, 6144)
+    assert refuses(@out, "BadSize"), "a chunk that is not a power of two"
+    endian_write_u64_le(whole, LABEL_CHUNK_BLOCKS_OFF, 2048)
+    assert refuses(@out, "BadSize"), "a chunk under 16 MiB"
+    endian_write_u64_le(whole, LABEL_CHUNK_BLOCKS_OFF, 262144)
+    assert refuses(@out, "BadSize"), "a chunk over four bitmap pages"
+    endian_write_u64_le(whole, LABEL_CHUNK_BLOCKS_OFF, 0)
+    assert refuses(@out, "BadSize"), "a chunk of no blocks"
+    endian_write_u64_le(whole, LABEL_CHUNK_BLOCKS_OFF, 4096)
+    assert label_decode(@out).is_ok(), "the smallest chunk"
+    endian_write_u64_le(whole, LABEL_CHUNK_BLOCKS_OFF, 131072)
+    assert label_decode(@out).is_ok(), "the largest chunk"
+    0
+
+[[test]]
+fn test_label_decode_refuses_reserved_bytes() -> i32
+    let l = sample()
+    var out: [4096]u8
+    encoded(@l, @out)
+    out[LABEL_PAD_OFF] = 1
+    assert refuses(@out, "Reserved"), "the pad after the hash id"
+    out[LABEL_PAD_OFF] = 0
+    out[LABEL_COMPAT_OFF - 1] = 1
+    assert refuses(@out, "Reserved"), "the last pad byte"
+    out[LABEL_COMPAT_OFF - 1] = 0
+    out[LABEL_END] = 1
+    assert refuses(@out, "Reserved"), "the first byte past the hash"
+    out[LABEL_END] = 0
+    out[LABEL_BLOCK_SIZE - 1] = 1
+    assert refuses(@out, "Reserved"), "the block's last byte"
+    0
+
+[[test]]
+fn test_label_seal_and_verify() -> i32
+    let l = sample()
+    var out: [4096]u8
+    match l.seal(@out)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "seal"
+    var any_set: bool = false
+    for i in 0..HASH_LEN
+        if out[LABEL_HASH_OFF + i] != 0
+            any_set = true
+    assert any_set, "seal writes a digest"
+    let kept: bool = out[LABEL_HASH_OFF] == 0x99 and out[LABEL_HASH_OFF + 31] == 0x77
+    assert not kept, "the sample's hash is replaced"
+    match label_verify(@out)
+        Some(got) =>
+            assert got.device_id == 0x2122232425262728, "the sealed label verifies"
+        None =>
+            assert false, "a sealed label verifies"
+    0
+
+[[test]]
+fn test_label_verify_refuses_a_rotted_label() -> i32
+    let l = sample()
+    var out: [4096]u8
+    match l.seal(@out)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "seal"
+    out[LABEL_DEVICE_ID_OFF] = out[LABEL_DEVICE_ID_OFF] ^ 1
+    assert label_verify(@out).is_none(), "a flipped device id bit"
+    out[LABEL_DEVICE_ID_OFF] = out[LABEL_DEVICE_ID_OFF] ^ 1
+    out[LABEL_HASH_OFF] = out[LABEL_HASH_OFF] ^ 1
+    assert label_verify(@out).is_none(), "a flipped hash bit"
+    out[LABEL_HASH_OFF] = out[LABEL_HASH_OFF] ^ 1
+    assert label_verify(@out).is_some(), "restored, it verifies again"
+    out[LABEL_MAGIC_OFF] = 0
+    assert label_verify(@out).is_none(), "a block that does not decode"
+    0
+
+[[test]]
+fn test_label_hash_follows_the_label_hash_id() -> i32
+    var l = sample()
+    var blake3: [4096]u8
+    var blake2: [4096]u8
+    match l.seal(@blake3)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "seal BLAKE3"
+    l.hash_alg = HASH_ALG_BLAKE2B
+    match l.seal(@blake2)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "seal BLAKE2b"
+    assert label_verify(@blake2).is_some(), "a BLAKE2b label verifies"
+    var same: bool = true
+    for i in 0..HASH_LEN
+        if blake3[LABEL_HASH_OFF + i] != blake2[LABEL_HASH_OFF + i]
+            same = false
+    assert not same, "the two hash ids give different digests"
+    # Under the BLAKE3 id, the BLAKE2b digest does not verify.
+    blake2[LABEL_HASH_ALG_OFF] = HASH_ALG_BLAKE3
+    assert label_verify(@blake2).is_none(), "the hash id is covered by the hash"
+    0
+
+# The sample label's digest under BLAKE2b-256, from Python's hashlib over the
+# same 4096 bytes with the hash field zero: an oracle outside this codec.
+const SAMPLE_BLAKE2B: [32]u8 = [
+    0x45, 0xC2, 0x35, 0xC0, 0x7E, 0xEA, 0x86, 0x68,
+    0xFC, 0x02, 0xEB, 0xE9, 0x5F, 0x0F, 0x6B, 0x7A,
+    0xE3, 0xB5, 0xDF, 0x0E, 0xB6, 0xB2, 0x9C, 0x48,
+    0x72, 0x66, 0x8E, 0x67, 0xD9, 0x4F, 0xF7, 0xB4
+]
+
+[[test]]
+fn test_label_seal_hashes_the_whole_block_with_the_hash_zero() -> i32
+    var l = sample()
+    l.hash_alg = HASH_ALG_BLAKE2B
+    var out: [4096]u8
+    match l.seal(@out)
+        Ok(_) =>
+            pass
+        Err(_) =>
+            assert false, "seal"
+    for i in 0..HASH_LEN
+        assert out[LABEL_HASH_OFF + i] == SAMPLE_BLAKE2B[i], "the hashlib digest"
+    0

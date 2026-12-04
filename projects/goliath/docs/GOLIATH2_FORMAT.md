@@ -48,7 +48,7 @@ The shared vocabulary is in `src/format.ritz`:
 
 `FormatError` names every refusal: `Short`, `BadMagic`, `BadKind`,
 `BadLevel`, `BadCodec`, `BadHashAlg`, `BadFlag`, `BadCount`, `BadLength`,
-`BadKey`, `Reserved`, `Overflow`.
+`BadVersion`, `BadFeature`, `BadSize`, `BadKey`, `Reserved`, `Overflow`.
 
 ## 2. Labels and the uberblock
 
@@ -60,11 +60,41 @@ placed from the device size rounded down to a whole block, so a device holds
 the four only from 65,536 + 4 × 262,144 bytes (`MIN_DEVICE_BYTES`). The
 geometry is `label_byte` and `ring_slot_byte` in `src/uberblock_ring.ritz`.
 
-The pool label block is written at format time and on device change:
-magic `GOLIATH2`, format version, the three feature masks (section 9),
-pool id (128 random bits), the pool's hash id, device id, device size,
-chunk size and the hash of the block. Its byte layout is not part of this
-revision.
+The pool label block is the first block of each label. It is written at
+format time and on device change, never per transaction group. Its block
+is `LABEL_BLOCK_SIZE = 4096` bytes (`src/label.ritz`):
+
+| Offset | Width | Field | Notes |
+|---:|---:|---|---|
+| 0 | 8 | magic | `GOLIATH2` |
+| 8 | 2 | version | 1 |
+| 10 | 1 | hash id | the pool hash: 1 or 2 |
+| 11 | 5 | reserved | zero |
+| 16 | 8 | compatible features | an older reader may ignore them |
+| 24 | 8 | read-only compatible features | an older reader may only read |
+| 32 | 8 | incompatible features | an older reader must refuse |
+| 40 | 16 | pool id | 128 random bits |
+| 56 | 8 | device id | |
+| 64 | 8 | device size | bytes |
+| 72 | 8 | chunk size | blocks |
+| 80 | 32 | hash | under the label's hash id |
+
+The block is zero past byte 112. `label_decode` refuses a short block, a
+wrong magic (`BadMagic`) or version (`BadVersion`), a hash id other than
+1 or 2, an incompatible feature bit this reader does not know
+(`BadFeature`; none is defined yet), a device smaller than
+`MIN_DEVICE_BYTES` or past `i64` and a chunk size that is not a power of
+two in [4,096, 131,072] blocks (16 MiB to the 512 MiB four bitmap pages
+map) (`BadSize`), and a non-zero reserved byte. Compatible and read-only
+compatible bits are returned, not judged: what an unknown one means for a
+mount is the mount's decision. `label_encode` refuses the same labels.
+
+The hash is computed over all 4,096 bytes with the hash field zero, under
+the hash id the label names, so a pool keeps verifying under the hash it
+was formatted with and the id itself is covered. `label_seal` encodes and
+stores the digest; `label_verify` returns the label only when it decodes
+and the digest matches, and None for a blank, torn or rotted label, since
+any of the four will do.
 
 **The pool hash.** A pool formatted by Goliath 2 hashes with BLAKE3-256,
 hash id 2 (`HASH_ALG_DEFAULT`): every new block, the label and the
@@ -189,7 +219,7 @@ Every pointer to a tree node or a data record has two parts.
 | 0 | 32 | hash of the stored bytes |
 | 32 | 4 | stored length, bytes on the device |
 | 36 | 4 | logical length, bytes after decompression and decryption |
-| 40 | 1 | codec: `Raw` 0, `Lz4` 1 |
+| 40 | 1 | codec: `Raw` 0, `Lz4` 1 (see below) |
 | 41 | 1 | hash algorithm: 1 = BLAKE2b-256, 2 = BLAKE3-256 |
 | 42 | 2 | flags: bit 0 encrypted, bit 1 sealed |
 | 44 | 4 | key index, zero unless encrypted |
@@ -213,6 +243,16 @@ length, and a key index or counter that is non-zero while the encrypted
 flag is clear. `place_decode` is structural. A wrong Place can make a read
 fail verification; it cannot make a read return wrong bytes, because
 nothing is believed until the bytes hash to the Ref.
+
+**Codec `Lz4` is an id, not a codec of stage 0.** The decoders accept
+codec 1 and check its lengths (stored no longer than logical), so the
+layout is final, but no structure in stage 0 is compressed and Goliath has
+no LZ4 encoder or decoder: LZ4 arrives with stage 3 (proposal section 14),
+from a freestanding `squeeze` (proposal section 11). Until then
+`node_open` refuses an `Lz4` node (`BlockFault.Compressed`) and nothing
+writes one. Stage 0's codec list, the structures that each have a layout
+test and a fuzz target, is: Ref, Place and Edge; the chunk item; the Extent
+key and the record; the tree node; the uberblock; the pool label.
 
 ## 5. Tree nodes
 
@@ -442,15 +482,25 @@ what it has been shown not to do.
 
 - **A layout test per codec.** `test/test_format_ref.ritz`,
   `test_format_chunk.ritz`, `test_format_record.ritz`,
-  `test_format_node.ritz` and `test_format_uberblock.ritz` assert every
+  `test_format_node.ritz`, `test_format_uberblock.ritz` and
+  `test_format_label.ritz` assert every
   size, every field offset, encode, round trip, and each refusal a decoder
   can return. A layout change without its test is a failing test.
 - **A deterministic fuzz target per decoder.** `test/test_fuzz.ritz`
   feeds each decoder bytes from a seeded LCG (`test/support/fuzz.ritz`)
   and requires Ok or `FormatError`, never a trap, and termination: 2,000
-  rounds for Ref/Place/Edge, 1,000 for chunk and record, 128 for node and
-  64 for uberblock, each followed by an all-ones buffer that must be
-  refused. A finding replays from the seed.
+  rounds for Ref/Place/Edge, 1,000 for chunk and record (the Extent key,
+  `record_check` and `record_decode`), 128 for node and 64 each for the
+  uberblock and the pool label, each followed by an all-ones buffer that
+  must be refused. A finding replays from the seed.
+- **A coverage-guided fuzz target per codec.** `fuzz/<codec>.ritz` holds
+  one `[[fuzz]]` target per decoder: `ref` (Ref, Place and Edge),
+  `chunk`, `record` (the Extent key, and `record_decode` under a Ref the
+  input chooses), `node` (the envelope, then the leaf or branch body),
+  `uberblock` (decode and verify) and `label` (decode and verify).
+  `fuzz/<codec>/corpus/` holds valid encodings as seeds and the inputs
+  campaigns kept for new coverage. `./rz fuzz goliath` runs a campaign;
+  `./rz test goliath` replays every corpus and crash file on each change.
 - **An executable specification.** `test/support/model.ritz` is a
   filesystem of plain maps: datasets, files, snapshots, clones, rollback
   and reflinks. `model_serialize` writes the whole observable state as

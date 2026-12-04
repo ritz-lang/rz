@@ -1,0 +1,192 @@
+# label: the pool label block, the first block of every label
+# (docs/GOLIATH2_FORMAT.md section 2)
+#
+# The block says which pool a device belongs to and how that pool was
+# formatted. It is written at format time and when the device set changes,
+# never per transaction group, so it carries no txg. The block is 4096
+# bytes; everything after the hash is zero:
+#
+#   0    magic             8 x u8  ("GOLIATH2")
+#   8    format version    u16     (1)
+#   10   hash id           u8      (the pool hash)
+#   11   reserved          5 x u8  (zero)
+#   16   compatible        u64     (features an older reader may ignore)
+#   24   ro compatible     u64     (features an older reader may only read)
+#   32   incompatible      u64     (features an older reader must refuse)
+#   40   pool id           16 x u8
+#   56   device id         u64
+#   64   device size       u64     (bytes)
+#   72   chunk size        u64     (blocks, a power of two)
+#   80   hash              32 x u8
+#   112  zero to 4096
+#
+# The hash is computed over the whole block with the hash field zero, under
+# the hash id the label names, so a pool keeps verifying under the hash it
+# was formatted with.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.endian {
+    endian_read_u16_le, endian_read_u64_le, endian_write_u16_le, endian_write_u64_le
+}
+import cryptosec.hash { hash_256 }
+import goliath.format {
+    FormatError, BLOCK_SIZE, HASH_LEN, MIN_DEVICE_BYTES, format_fits, format_transfer,
+    format_zero
+}
+import goliath.ref { hash_alg_known }
+import goliath.chunk_bitmap { MAX_CHUNK_BLOCKS }
+
+pub const LABEL_BLOCK_SIZE: i64 = BLOCK_SIZE
+# "GOLIATH2"
+pub const LABEL_MAGIC: [8]u8 = [0x47, 0x4F, 0x4C, 0x49, 0x41, 0x54, 0x48, 0x32]
+pub const LABEL_MAGIC_LEN: i64 = 8
+pub const LABEL_VERSION: u16 = 1
+pub const POOL_ID_LEN: i64 = 16
+
+# The incompatible features this reader understands: none yet.
+pub const KNOWN_INCOMPAT: u64 = 0
+
+# A chunk is 16 MiB to the 512 MiB four bitmap pages can map.
+pub const MIN_CHUNK_BLOCKS: i64 = 4096
+pub const MAX_LABEL_CHUNK_BLOCKS: i64 = MAX_CHUNK_BLOCKS
+
+# A device size is a byte offset, so it must fit an i64.
+pub const MAX_DEVICE_BYTES: u64 = 0x7FFFFFFFFFFFFFFF
+
+pub const LABEL_MAGIC_OFF: i64 = 0
+pub const LABEL_VERSION_OFF: i64 = 8
+pub const LABEL_HASH_ALG_OFF: i64 = 10
+pub const LABEL_PAD_OFF: i64 = 11
+pub const LABEL_COMPAT_OFF: i64 = 16
+pub const LABEL_RO_COMPAT_OFF: i64 = 24
+pub const LABEL_INCOMPAT_OFF: i64 = 32
+pub const LABEL_POOL_ID_OFF: i64 = 40
+pub const LABEL_DEVICE_ID_OFF: i64 = 56
+pub const LABEL_DEVICE_BYTES_OFF: i64 = 64
+pub const LABEL_CHUNK_BLOCKS_OFF: i64 = 72
+pub const LABEL_HASH_OFF: i64 = 80
+pub const LABEL_END: i64 = LABEL_HASH_OFF + HASH_LEN
+
+# One device's view of the pool it belongs to.
+pub struct PoolLabel
+    hash_alg: u8              # the pool hash id, for every block and this one
+    compat: u64
+    ro_compat: u64
+    incompat: u64
+    pool_id: [16]u8
+    device_id: u64
+    device_bytes: u64
+    chunk_blocks: u64
+    hash: [32]u8
+
+impl PoolLabel
+    # The checks encode and decode share, so a label made by hand is refused
+    # exactly where the same bytes from a device would be.
+    fn checked(self: @PoolLabel) -> Result<(), FormatError>
+        if not hash_alg_known(self.hash_alg)
+            return Err(FormatError.BadHashAlg(self.hash_alg))
+        let unknown: u64 = self.incompat & ~KNOWN_INCOMPAT
+        if unknown != 0
+            return Err(FormatError.BadFeature(unknown))
+        if self.device_bytes < MIN_DEVICE_BYTES as u64 or self.device_bytes > MAX_DEVICE_BYTES
+            return Err(FormatError.BadSize(self.device_bytes))
+        let chunk: u64 = self.chunk_blocks
+        let too_small: bool = chunk < MIN_CHUNK_BLOCKS as u64
+        let too_big: bool = chunk > MAX_LABEL_CHUNK_BLOCKS as u64
+        if too_small or too_big or (chunk & (chunk - 1)) != 0
+            return Err(FormatError.BadSize(chunk))
+        Ok(())
+
+    # The label encoded into the first LABEL_BLOCK_SIZE bytes of `out`, with
+    # the hash it carries. Refuses a label that would not decode.
+    pub fn encode(self: @PoolLabel, out: [u8]) -> Result<(), FormatError>
+        if not format_fits(out, 0, LABEL_BLOCK_SIZE)
+            return Err(FormatError.Short)
+        self.checked()?
+        format_zero(out, 0, LABEL_BLOCK_SIZE)?
+        for i in 0..LABEL_MAGIC_LEN
+            out[LABEL_MAGIC_OFF + i] = LABEL_MAGIC[i]
+        endian_write_u16_le(out, LABEL_VERSION_OFF, LABEL_VERSION)
+        out[LABEL_HASH_ALG_OFF] = self.hash_alg
+        endian_write_u64_le(out, LABEL_COMPAT_OFF, self.compat)
+        endian_write_u64_le(out, LABEL_RO_COMPAT_OFF, self.ro_compat)
+        endian_write_u64_le(out, LABEL_INCOMPAT_OFF, self.incompat)
+        let pool_view: [u8] = @self.pool_id
+        format_transfer(out, LABEL_POOL_ID_OFF, pool_view, 0, POOL_ID_LEN)?
+        endian_write_u64_le(out, LABEL_DEVICE_ID_OFF, self.device_id)
+        endian_write_u64_le(out, LABEL_DEVICE_BYTES_OFF, self.device_bytes)
+        endian_write_u64_le(out, LABEL_CHUNK_BLOCKS_OFF, self.chunk_blocks)
+        let hash_view: [u8] = @self.hash
+        format_transfer(out, LABEL_HASH_OFF, hash_view, 0, HASH_LEN)
+
+    # The label encoded into `out` with its hash filled in; the hash the
+    # label carries is not used.
+    pub fn seal(self: @PoolLabel, out: [u8]) -> Result<(), FormatError>
+        self.encode(out)?
+        let digest: [32]u8 = label_digest(self.hash_alg, out)?
+        format_transfer(out, LABEL_HASH_OFF, @digest, 0, HASH_LEN)
+
+fn zero_from(block: [u8], from: i64, to: i64) -> bool
+    for i in from..to
+        if block[i] != 0
+            return false
+    true
+
+# The label in the first LABEL_BLOCK_SIZE bytes of `block`. Checks the
+# structure only; label_verify checks the hash.
+pub fn label_decode(block: [u8]) -> Result<PoolLabel, FormatError>
+    if not format_fits(block, 0, LABEL_BLOCK_SIZE)
+        return Err(FormatError.Short)
+    for i in 0..LABEL_MAGIC_LEN
+        if block[LABEL_MAGIC_OFF + i] != LABEL_MAGIC[i]
+            return Err(FormatError.BadMagic)
+    let version: u16 = endian_read_u16_le(block, LABEL_VERSION_OFF)
+    if version != LABEL_VERSION
+        return Err(FormatError.BadVersion(version))
+    let pad_zero: bool = zero_from(block, LABEL_PAD_OFF, LABEL_COMPAT_OFF)
+    if not pad_zero or not zero_from(block, LABEL_END, LABEL_BLOCK_SIZE)
+        return Err(FormatError.Reserved)
+    var pool_id: [16]u8
+    format_transfer(@pool_id, 0, block, LABEL_POOL_ID_OFF, POOL_ID_LEN)?
+    var hash: [32]u8
+    format_transfer(@hash, 0, block, LABEL_HASH_OFF, HASH_LEN)?
+    let l: PoolLabel = PoolLabel {
+        hash_alg: block[LABEL_HASH_ALG_OFF],
+        compat: endian_read_u64_le(block, LABEL_COMPAT_OFF),
+        ro_compat: endian_read_u64_le(block, LABEL_RO_COMPAT_OFF),
+        incompat: endian_read_u64_le(block, LABEL_INCOMPAT_OFF),
+        pool_id: pool_id,
+        device_id: endian_read_u64_le(block, LABEL_DEVICE_ID_OFF),
+        device_bytes: endian_read_u64_le(block, LABEL_DEVICE_BYTES_OFF),
+        chunk_blocks: endian_read_u64_le(block, LABEL_CHUNK_BLOCKS_OFF),
+        hash: hash,
+    }
+    l.checked()?
+    Ok(l)
+
+# The digest of a label block under `alg`, with the hash field zero.
+fn label_digest(alg: u8, block: [u8]) -> Result<[32]u8, FormatError>
+    if not format_fits(block, 0, LABEL_BLOCK_SIZE)
+        return Err(FormatError.Short)
+    var scratch: [4096]u8
+    format_transfer(@scratch, 0, block, 0, LABEL_BLOCK_SIZE)?
+    format_zero(@scratch, LABEL_HASH_OFF, HASH_LEN)?
+    var digest: [32]u8
+    match hash_256(alg, @scratch, @digest)
+        Ok(_) => Ok(digest)
+        Err(_) => Err(FormatError.BadHashAlg(alg))
+
+# The label in `block` if it decodes and its hash verifies. None for a
+# blank, torn or rotted label: a device has four, and any one will do.
+pub fn label_verify(block: [u8]) -> Option<PoolLabel>
+    let l: PoolLabel = match label_decode(block)
+        Ok(v) => v
+        Err(_) => return None
+    let digest: [32]u8 = match label_digest(l.hash_alg, block)
+        Ok(d) => d
+        Err(_) => return None
+    for i in 0..HASH_LEN
+        if digest[i] != l.hash[i]
+            return None
+    Some(l)
