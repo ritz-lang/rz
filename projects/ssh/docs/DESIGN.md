@@ -171,7 +171,7 @@ the client does not forward the agent to the far side (§6).
 
 | Platform | SocketStream | Tty | Clock | Rng | KeyStore | Agent |
 |---|---|---|---|---|---|---|
-| Linux | `ritzlib.net` / `ritzlib.fd` | `ritzlib.term` | `ritzlib.time` | `cryptosec.random` | `~/.ssh/known_hosts` via `ritzlib.fs` | the `$SSH_AUTH_SOCK` UNIX socket |
+| Linux | none: `src/main.ritz` drives `ritzlib.net`'s `Socket` directly | `ritzlib.term` | `ritzlib.time` | `cryptosec.random` | `~/.ssh/known_hosts` via `ritzlib.fs` | the `$SSH_AUTH_SOCK` UNIX socket |
 | Harland | `libnet.TcpStream` through netd (`src/ssh_harland_net.ritz`) | the console (`src/ssh_harland_tty.ritz`) | `ritzlib.timer` | `getrandom` | none: keys come from `-i` only | none: `AgentError.Unavailable` |
 
 The test fakes are the second implementation each trait earns its place on
