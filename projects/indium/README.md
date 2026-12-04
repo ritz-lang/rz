@@ -99,7 +99,7 @@ make run-iso      # Boot in QEMU (BIOS/GRUB; no IOMMU, no ring-3 networking)
 make shell        # Boot to an rzsh prompt (UEFI + IOMMU); try: ping 10.0.2.2
 make image        # Build the one Indium image every mode boots
 make shell-image  # Build the image, the shell's boot volume and its Goliath disk
-make prism        # Boot straight into Indium: splash, compositor login, terminal; no serial console
+make prism        # Boot straight into Indium: splash, compositor login, terminal; virtio keyboard, no serial console
 make prism-image  # Build the image and Prism's boot volume (-- mode=prism)
 make test-uefi-gui # Boot with display (shows graphics)
 make debug        # Boot with GDB server on :1234 (BIOS; no ring-3 networking)
