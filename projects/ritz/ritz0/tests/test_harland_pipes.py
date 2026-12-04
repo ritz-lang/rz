@@ -448,6 +448,22 @@ def test_pipe_is_syscall_29_and_spawn_io_is_registered():
     assert re.search(rf"const SYS_SPAWN_IO: i64 = {m.group(1)}\b", sys)
 
 
+def test_spawn_io_record_is_mirrored_field_for_field():
+    # The kernel copies the caller's SpawnIo by value (sizeof in
+    # uptr_check_read) and the userland ritzlib mirror builds it, so the two
+    # definitions must have the same shape: stdio, then the cap count and
+    # eight packed handles.
+    kernel = (KERNEL_SRC / "fs" / "syscall.ritz").read_text()
+    lib = (RITZLIB / "command.ritz").read_text()
+    for name, text in (("kernel", kernel), ("ritzlib", lib)):
+        assert re.search(
+            r"struct SpawnIo\s*\n\s+stdio: SpawnStdio\s*\n\s+caps: SpawnCaps\s*\n", text), name
+        assert re.search(
+            r"struct SpawnCaps\s*\n\s+count: u32\s*\n\s+handles: \[8\]u64\s*\n", text), name
+    assert "SPAWN_CAP_MAX: i32 = 8" in kernel
+    assert "SPAWN_CAP_MAX: i32 = 8" in lib
+
+
 def test_pipe_syscalls_run_on_the_bsp():
     # The pipe pool and the BLOCK_PIPE park assume one CPU touches them: none
     # of the syscalls that reach a pipe may be marked SYS_LOCAL (an AP then
@@ -524,11 +540,12 @@ def test_every_user_spawn_hands_over_stdio():
     assert "spawn_stdio_inherit())" not in begin
     assert "Some(spawn_stdio_inherit())" in _fn(PROCESS, "spawn_and_block")
     assert "Some(spawn_stdio_inherit())" in _fn(PROCESS, "sys_spawn_bg_handler")
-    assert "Some(stdio)" in _fn(PROCESS, "sys_spawn_io_handler")
-    assert "PROC_BSP_CPU, true, None)" in _fn(PROCESS, "process_spawn_program")
+    assert "Some(rec.stdio)" in _fn(PROCESS, "sys_spawn_io_handler")
+    assert "spawn_caps_empty()" in _fn(PROCESS, "process_spawn_program")
     io = _fn(PROCESS, "sys_spawn_io_handler")
-    # the map is copied out of user memory before any page-table switch
-    assert "uptr_check_read(" in io and "SpawnStdio" in io
+    # the record (stdio and seed capabilities) is copied out of user memory
+    # before any page-table switch
+    assert "uptr_check_read(" in io and "SpawnIo" in io
 
 
 def test_init_runs_the_pipe_test():

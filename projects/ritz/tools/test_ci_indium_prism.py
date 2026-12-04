@@ -279,10 +279,15 @@ def test_init_prism_starts_the_split_session_and_never_rzsh():
     assert '"/bin/prismterm"' in module, module
     assert "run_session()" in source, "the v1 session is the fallback"
     assert '"/bin/prism_session"' in module, module
-    # The display server is the one process with the input device: init
-    # grants its bootstrap INPUT handle after the spawn, and DISPLAY to
-    # prismd explicitly.
-    assert ".grant(" in module and "INIT_INPUT_HANDLE" in module, module
+    # The display server is the one process with the input device and the
+    # frame: init seeds its bootstrap DISPLAY and INPUT handles into the
+    # spawn, which inherits neither (AGAST #5550). prismd, the split
+    # session's server, gets DISPLAY by an explicit grant instead.
+    assert "seed_display" in module, module
+    assert ".seed_cap(" in module, module
+    assert "SYS_CAP_GRANT" not in module, module
+    assert ".grant(" in module, module
+    assert "INIT_INPUT_HANDLE" in module, module
     assert "INIT_DISPLAY_HANDLE" in module, module
     assert "start_display_server(" in module, module
     # A Harland process start goes through ritzlib.command's StrView API

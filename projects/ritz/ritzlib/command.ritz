@@ -40,6 +40,10 @@
 # controlling_terminal() starts the child in a session of its own with its
 # stdin, a terminal, as its controlling terminal, as a terminal emulator or
 # a test driving a program on a pty needs; also Linux-only.
+# seed_cap(handle) puts a capability the caller holds with CAP_RIGHT_GRANT
+# into the child's table before it runs: seed i becomes the child's table
+# index i, generation i+1, ahead of the ambient capabilities it inherits.
+# Harland-only (Linux spawn is Err(NoSys) once a capability is seeded).
 #
 # The child gets exactly fds 0-2 as set, and no other fd of the caller's: on
 # Harland a spawned child has only those; on Linux ritzlib.fd's pipe() makes
@@ -74,6 +78,7 @@ pub import ritzlib.errno
 import ritzlib.os.env
 import ritzlib.fs { access, is_dir }
 import ritzlib.term { make_controlling_tty, new_session }
+import ritzlib.cap { CapHandle }
 
 # Where the child's fds 0, 1 and 2 come from: each the caller's fd it gets.
 # Also Harland's spawn_io record (the kernel's fs/syscall.ritz SpawnStdio):
@@ -83,11 +88,32 @@ struct SpawnStdio
     stdout: i32
     stderr: i32
 
+# How many capabilities a spawn may seed (the kernel's SPAWN_CAP_MAX).
+const SPAWN_CAP_MAX: i32 = 8
+
+# The packed handles Command.seed_cap collects, in the order they are
+# seeded: handle i becomes the child's table index i, generation i+1. The
+# kernel's SpawnCaps (fs/syscall.ritz) mirrored.
+struct SpawnCaps
+    count: u32
+    handles: [8]u64
+
+fn spawn_caps_empty() -> SpawnCaps
+    var handles: [8]u64 = [0; 8]
+    SpawnCaps { count: 0, handles: handles }
+
+# Harland's spawn_io/spawn_traced record: the child's stdio and the
+# capabilities seeded into its table. The kernel's SpawnIo mirrored.
+struct SpawnIo
+    stdio: SpawnStdio
+    caps: SpawnCaps
+
 # A program to start: Command.spawn starts it, as often as asked.
 pub struct Command
     path: StrView
     args: Span<StrView>
     stdio: SpawnStdio
+    caps: SpawnCaps            # seeded into the child before entry (Harland)
     memory_limit_bytes: i64    # 0: no limit (Linux only)
     env: Option<Span<StrView>> # None: the caller's environment (Linux only)
     traced: bool               # under the debug stub (Harland only)
@@ -105,6 +131,7 @@ pub fn command(path: StrView, args: Span<StrView>) -> Command
         path: path,
         args: args,
         stdio: SpawnStdio { stdin: 0, stdout: 1, stderr: 2 },
+        caps: spawn_caps_empty(),
         memory_limit_bytes: 0,
         env: None,
         traced: false,
@@ -124,6 +151,20 @@ impl Command
     # The child writes its stderr to `fd`.
     pub fn stderr_to(self: @&Command, fd: @Fd)
         self.stdio.stderr = fd.raw()
+
+    # Seed `handle` into the child's capability table at the next seed
+    # index (0 for the first): the caller must hold it with
+    # CAP_RIGHT_GRANT. Err(NoMem) when the list is full. The kernel checks
+    # the handle again when the child is spawned: a handle the caller does
+    # not hold, one without GRANT, or a device capability is Err(Perm)
+    # there, with nothing started. Harland only: spawn returns Err(NoSys)
+    # on Linux once a capability is seeded.
+    pub fn seed_cap(self: @&Command, handle: @CapHandle) -> Result<(), Errno>
+        if self.caps.count >= SPAWN_CAP_MAX as u32
+            return Err(Errno.NoMem)
+        self.caps.handles[self.caps.count as i32] = handle.packed()
+        self.caps.count = self.caps.count + 1
+        Ok(())
 
     # Cap the child's address space at `bytes` (RLIMIT_AS, soft and hard)
     # before it execs. A child that reaches the cap fails its next allocation;
@@ -167,8 +208,9 @@ impl Command
         let pathp: *u8 = path.as_ptr()
         if pathp == null
             return Err(Errno.NoMem)
-        command_start(pathp, @&argv, self.args.len, self.stdio, self.memory_limit_bytes, self.env,
-                      self.traced, self.own_terminal)
+        command_start(
+            pathp, @&argv, self.args.len, self.stdio, self.caps,
+            self.memory_limit_bytes, self.env, self.traced, self.own_terminal)
 
 impl Child
     # The child's process id.
@@ -303,6 +345,7 @@ fn command_start(
     argv: @&CStrVec,
     argc: i64,
     stdio: SpawnStdio,
+    caps: SpawnCaps,
     memory_limit_bytes: i64,
     env: Option<Span<StrView>>,
     traced: bool,
@@ -310,6 +353,8 @@ fn command_start(
 ) -> Result<Child, Errno>
     if traced
         return Err(Errno.NoSys)        # no debug stub on Linux
+    if caps.count != 0
+        return Err(Errno.NoSys)        # no capability seeding on Linux
     let acc: i32 = sys_access(path, X_OK)
     if acc < 0
         return Err(errno_from_raw(acc))
@@ -378,9 +423,10 @@ fn child_kill(pid: i32) -> Result<(), Errno>
 # Harland: spawn_io (90), spawn_traced (99)
 # ============================================================================
 
-# Harland's spawn_io(path, argv, argc, *SpawnStdio): the child's pid, its
-# fds 0-2 from ours under `stdio`. Traced, spawn_traced: the
-# same arguments, the child held for the debug stub.
+# Harland's spawn_io(path, argv, argc, *SpawnIo): the child's pid, its
+# fds 0-2 from ours under `stdio`, and its capability table seeded from
+# `caps`. Traced, spawn_traced: the same arguments, the child held for the
+# debug stub.
 #
 # standard-exempt: raw-ptr-param: harland spawn_io(2) syscall ABI: the path is a NUL-terminated C string
 [[target_os = "harland"]]
@@ -389,6 +435,7 @@ fn command_start(
     argv: @&CStrVec,
     argc: i64,
     stdio: SpawnStdio,
+    caps: SpawnCaps,
     memory_limit_bytes: i64,
     env: Option<Span<StrView>>,
     traced: bool,
@@ -398,7 +445,7 @@ fn command_start(
         return Err(Errno.NoSys)        # no setrlimit or TIOCSCTTY on Harland
     if env.is_some()
         return Err(Errno.NoSys)        # spawn_io takes no environment
-    var rec: SpawnStdio = stdio
+    var rec: SpawnIo = SpawnIo { stdio: stdio, caps: caps }
     let call: i64 = if traced then SYS_SPAWN_TRACED else SYS_SPAWN_IO
     let rc: i64 = syscall4(call, path as i64, argv.ptrs.as_ptr() as i64, argc, @rec as i64)
     if rc < 0

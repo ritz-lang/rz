@@ -1,10 +1,11 @@
-# Harland capability gate policy tests (AGAST #4472)
+# Harland capability gate policy tests.
 #
-# #1888 gave init POWER and DISPLAY and let a child inherit DISPLAY only.
-# #4472 extends the policy to the IPC and filesystem syscalls: init is
-# seeded with CHANNEL and NAMESPACE too, and a spawned child inherits the
-# ambient trio (DISPLAY, CHANNEL, NAMESPACE) with its parent's rights.
-# POWER stays init's alone.
+# Init is seeded with POWER, DISPLAY, CHANNEL, NAMESPACE, RESOLVER and
+# INPUT. A spawned child inherits the ambient capabilities (CHANNEL,
+# NAMESPACE, RESOLVER) with its parent's rights; POWER, DISPLAY and INPUT
+# are never inherited. A child gets DISPLAY only from the spawn's explicit
+# SpawnCaps list. NAMESPACE and RESOLVER stay ambient until a namespace
+# service exists.
 #
 # These tests call the table directly. They never call cap_table_init (it
 # prints through the serial port, which a hosted test does not have), so the
@@ -15,13 +16,13 @@ import ritzlib.option { Option }
 import cap.table {
     CapTable, cap_table_alloc, cap_table_get, cap_table_insert, cap_process_has,
     cap_process_has_any, cap_process_object, cap_init_bootstrap, cap_inherit_ambient,
-    cap_insert_serve, cap_inserts_served_count, cap_resolver_narrow,
+    cap_insert_serve, cap_inserts_served_count, cap_resolver_narrow, cap_seed,
 }
 import cap.types {
     CapHandle, CapEntry, CAP_TYPE_POWER, CAP_TYPE_DISPLAY, CAP_TYPE_CLOCK, CAP_TYPE_CHANNEL,
     CAP_TYPE_NAMESPACE, CAP_TYPE_RESOLVER, CAP_TYPE_INPUT, CAP_RIGHT_READ, CAP_RIGHT_GRANT,
     CAP_RIGHT_WRITE, CAP_RIGHT_EXECUTE, CAP_RIGHT_SEND, CAP_RIGHT_RECV, CAP_RIGHT_CREATE,
-    CAP_RIGHT_LIST, CAP_RIGHT_ALL, cap_type_name,
+    CAP_RIGHT_LIST, CAP_RIGHT_ALL, cap_type_name, cap_handle_init, cap_handle_pack,
 }
 
 # cap/table.ritz declares syscall/runtime/driver.ritz driver_quiesce_object
@@ -104,7 +105,8 @@ fn test_init_bootstrap_seeds_ambient_caps() -> i32
         return 15
     return 0
 
-# A spawned child inherits DISPLAY, CHANNEL and NAMESPACE, never POWER.
+# A spawned child inherits CHANNEL, NAMESPACE and RESOLVER, never POWER or
+# DISPLAY.
 [[test]]
 fn test_child_inherits_ambient_caps() -> i32
     if cap_table_alloc(50) == 0 as *CapTable
@@ -124,7 +126,7 @@ fn test_child_inherits_ambient_caps() -> i32
     if cap_inherit_ambient(50, 51) != 0
         return 7
 
-    if not cap_process_has(51, CAP_TYPE_DISPLAY, CAP_RIGHT_WRITE)
+    if cap_process_has(51, CAP_TYPE_DISPLAY, CAP_RIGHT_WRITE)
         return 8
     if not cap_process_has(51, CAP_TYPE_CHANNEL, CAP_RIGHT_SEND)
         return 9
@@ -138,17 +140,14 @@ fn test_child_inherits_ambient_caps() -> i32
         return 13
 
     # The boot-gate children revoke their inherited capabilities by handle.
-    # That only works while the insertion order is DISPLAY, CHANNEL,
-    # NAMESPACE -> child indices 0, 1, 2.
-    let display: *CapEntry = entry_at(51, 0)
-    let channel: *CapEntry = entry_at(51, 1)
-    let namespace: *CapEntry = entry_at(51, 2)
-    if display == 0 as *CapEntry or (*display).cap_type != CAP_TYPE_DISPLAY
-        return 14
+    # That only works while the insertion order is CHANNEL, NAMESPACE,
+    # RESOLVER -> child indices 0, 1, 2.
+    let channel: *CapEntry = entry_at(51, 0)
+    let namespace: *CapEntry = entry_at(51, 1)
     if channel == 0 as *CapEntry or (*channel).cap_type != CAP_TYPE_CHANNEL
-        return 15
+        return 14
     if namespace == 0 as *CapEntry or (*namespace).cap_type != CAP_TYPE_NAMESPACE
-        return 16
+        return 15
     return 0
 
 # The resolver capability is inherited with its profile and rights, after
@@ -200,7 +199,88 @@ fn test_child_does_not_inherit_input() -> i32
         return 5
     if cap_process_has(64, CAP_TYPE_INPUT, CAP_RIGHT_READ)
         return 6
-    if not cap_process_has(64, CAP_TYPE_DISPLAY, CAP_RIGHT_WRITE)
+    if cap_process_has(64, CAP_TYPE_DISPLAY, CAP_RIGHT_WRITE)
+        return 7
+    return 0
+
+# A seed capability is placed at the position it has in the spawn's list:
+# seed 0 is the child's table index 0, generation 1. Ambient inheritance
+# follows it, so its entries start at index 1.
+[[test]]
+fn test_spawn_seed_lands_at_its_list_index() -> i32
+    if cap_table_alloc(80) == 0 as *CapTable
+        return 1
+    let parent: *CapTable = cap_table_get(80)
+    let display: CapHandle = cap_table_insert(parent, CAP_TYPE_DISPLAY, CAP_RIGHT_ALL, 0)
+    if display.index == 0xFFFFFFFF
+        return 2
+    if cap_table_insert(parent, CAP_TYPE_CHANNEL, CAP_RIGHT_ALL, 0).index == 0xFFFFFFFF
+        return 3
+    if cap_table_alloc(81) == 0 as *CapTable
+        return 4
+    let child: *CapTable = cap_table_get(81)
+
+    let seeded: CapHandle = cap_seed(parent, display, child)
+    if seeded.index != 0 or seeded.generation != 1
+        return 5
+    if cap_inherit_ambient(80, 81) != 0
+        return 6
+    if not cap_process_has(81, CAP_TYPE_DISPLAY, CAP_RIGHT_WRITE)
+        return 7
+
+    # Seeds precede the ambient capabilities, so CHANNEL is index 1, not 0.
+    let channel: *CapEntry = entry_at(81, 1)
+    if channel == 0 as *CapEntry or channel.cap_type != CAP_TYPE_CHANNEL
+        return 8
+    if channel.generation != 2
+        return 9
+    return 0
+
+# The child's copy keeps the source rights, never widened.
+[[test]]
+fn test_spawn_seed_copies_the_source_rights() -> i32
+    if cap_table_alloc(82) == 0 as *CapTable
+        return 1
+    let parent: *CapTable = cap_table_get(82)
+    let display: CapHandle = cap_table_insert(
+        parent, CAP_TYPE_DISPLAY, CAP_RIGHT_WRITE | CAP_RIGHT_GRANT, 0)
+    if display.index == 0xFFFFFFFF
+        return 2
+    if cap_table_alloc(83) == 0 as *CapTable
+        return 3
+    let child: *CapTable = cap_table_get(83)
+    if cap_seed(parent, display, child).index == 0xFFFFFFFF
+        return 4
+    if not cap_process_has(83, CAP_TYPE_DISPLAY, CAP_RIGHT_WRITE)
+        return 5
+    if cap_process_has(83, CAP_TYPE_DISPLAY, CAP_RIGHT_READ)
+        return 6
+    return 0
+
+# A handle without GRANT cannot seed a child, and neither can a stale one.
+[[test]]
+fn test_spawn_seed_refuses_without_grant_and_stale_handles() -> i32
+    if cap_table_alloc(84) == 0 as *CapTable
+        return 1
+    let parent: *CapTable = cap_table_get(84)
+    let display: CapHandle = cap_table_insert(
+        parent, CAP_TYPE_DISPLAY, CAP_RIGHT_WRITE, 0)
+    if display.index == 0xFFFFFFFF
+        return 2
+    if cap_table_alloc(85) == 0 as *CapTable
+        return 3
+    let child: *CapTable = cap_table_get(85)
+    if cap_seed(parent, display, child).index != 0xFFFFFFFF
+        return 4
+
+    let granted: CapHandle = cap_table_insert(
+        parent, CAP_TYPE_DISPLAY, CAP_RIGHT_WRITE | CAP_RIGHT_GRANT, 0)
+    if granted.index == 0xFFFFFFFF
+        return 5
+    let stale: CapHandle = cap_handle_init(granted.index, granted.generation + 1)
+    if cap_seed(parent, stale, child).index != 0xFFFFFFFF
+        return 6
+    if cap_process_has(85, CAP_TYPE_DISPLAY, CAP_RIGHT_WRITE)
         return 7
     return 0
 

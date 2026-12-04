@@ -82,7 +82,8 @@ def test_netd_is_spawned_held_granted_aimed_then_started_on_its_home():
     src = _code(PROCESS)
     held = _fn_body(src, "process_spawn_program_held")
     assert "spawn_stdio_inherit()" not in held
-    assert re.search(r"spawn_process\(.*\bfalse, None\)", held), held
+    assert re.search(
+        r"spawn_process\(.*\bfalse, None(?:, spawn_caps_empty\(\))?\)", held), held
     start = _fn_body(src, "process_start_on")
     _in_order(start, "proc_set_home(", "proc_start(")
     spawn = _fn_body(src, "spawn_process")

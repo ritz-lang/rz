@@ -12,7 +12,7 @@ import ritzlib.sys {
     sys_pipe, sys_dup, sys_dup2, sys_chdir, sys_getcwd,
     O_RDONLY, O_DIRECTORY, STDIN,
     # Harland-specific (only used when target_os=harland)
-    sys_readdir, sys_spawn_args, sys_spawn_bg, sys_wait,
+    sys_readdir, sys_wait,
     sys_tty_setfg, TTY_FG_CHILDREN
 }
 
@@ -29,6 +29,7 @@ import ritzlib.os.env { env_iter }
 import ritzlib.string
 import ritzlib.strview { StrView }
 import ritzlib.fd { Fd, fd_adopt, fd_borrow, fd_open, O_WRONLY, O_CREAT, O_TRUNC, O_APPEND }
+import ritzlib.cap { CapHandle, CAP_TYPE_DISPLAY, seeded_handle }
 import ritzlib.command { Command, command }
 
 # ============================================================================
@@ -228,47 +229,13 @@ pub fn os_spawn_start(args: Span<StrView>, search: StrView, envp: **u8, backgrou
 
     return Ok(pid)
 
-# Harland: spawn `path` (`./prog`, `bin/cat` or a PATH candidate) once it
-# is resolved against the cwd; the kernel takes absolute paths only.
-# spawn_args runs the child to its exit before it returns (the console
-# handoff, os_tty_fg_children, counts on that); a background job is
-# spawn_bg's, which returns at once with both running (#3629).
-[[target_os = "harland"]]
-fn spawn_resolved(path: StrView, argv: @CArgv, argc: i32, background: bool) -> i64
-    var absolute: String = match path_absolute(path)
-        Ok(resolved) => resolved
-        Err(_) => return -1
-    let raw: *u8 = absolute.as_ptr()
-    if raw == null
-        return -1
-    if background
-        return sys_spawn_bg(raw, argv.ptrs.data, argc)
-    return sys_spawn_args(raw, argv.ptrs.data, argc)
-
-# Harland: try sys_spawn_args on each candidate until one starts. No
-# environment is passed (harland has none).
+# Harland: try each candidate until one starts, the child sharing rzsh's
+# fds 0-2 and holding the session's DISPLAY. It runs while rzsh waits in
+# os_wait (a background job is waited for later). No environment is passed
+# (harland has none).
 [[target_os = "harland"]]
 pub fn os_spawn_start(args: Span<StrView>, search: StrView, envp: **u8, background: bool) -> Result<i32, SpawnError>
-    let cmd: StrView = args[0]
-    let argv: CArgv = cargv_build(args)
-    let argc: i32 = args.len as i32
-    var path: String = string_new()
-
-    var pid: i64 = -1
-    if has_slash(cmd)
-        path.push_str(cmd)
-        pid = spawn_resolved(path.as_view(), @argv, argc, background)
-    else
-        var pos: i64 = 0
-        while pos >= 0 and pid < 0
-            pos = next_candidate(search, pos, cmd, @&path)
-            if pos >= 0
-                pid = spawn_resolved(path.as_view(), @argv, argc, background)
-
-    if pid < 0
-        not_found(cmd)
-        return Err(SpawnError.NotFound)
-    return Ok(pid as i32)
+    return os_spawn_io(args, search, 0, 1, 2)
 
 # Harland: start `args` (args[0] names it, found on `search`) with the
 # child's fds 0-2 taken from the caller's `stdin_fd`, `stdout_fd` and
@@ -306,6 +273,13 @@ fn spawn_io_path(path: StrView, args: Span<StrView>, stdin_fd: i32, stdout_fd: i
     cmd.stdin_from(@fi)
     cmd.stdout_to(@fo)
     cmd.stderr_to(@fe)
+    # The session that spawned this shell seeded DISPLAY at index 0; pass it
+    # on so a program typed at the prompt can map the frame.
+    let display: CapHandle = seeded_handle(0)
+    if display.is_type(CAP_TYPE_DISPLAY)
+        match cmd.seed_cap(@display)
+            Ok(_) => pass
+            Err(_) => return -1
     match cmd.spawn()
         Ok(child) => child.pid()
         Err(_) => -1
