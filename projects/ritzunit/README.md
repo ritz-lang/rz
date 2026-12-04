@@ -246,9 +246,13 @@ The campaign is deterministic: edge indices are a stable hash of the source
 location, so the same seed and target produce the same execution sequence,
 the same edge count and the same admitted inputs, and a finding is
 reproduced by rerunning the printed seed. Each execution runs in a forked
-child with `RLIMIT_AS` (`--mem`, default 256 MiB), a wall-clock deadline
-(`--timeout`, default 1000 ms) and a CPU backstop, so a hang or an unbounded
-allocation is a finding rather than a dead campaign.
+child with `RLIMIT_AS` (`--mem`, default 256 MiB) and a deadline, so a hang
+or an unbounded allocation is a finding rather than a dead campaign. The
+deadline (`--timeout`, default 1000 ms) is the child's CPU time, so a busy
+host cannot turn a passing input into a timeout; a child that blocks is
+stopped by a wall-clock guard at ten times it. A child killed at its deadline
+is a finding whose edges are not counted: where it stopped is not
+reproducible.
 Every finding is delta-minimised and written to `crashes/`; the name is a
 hash of the contents, so replaying a finding does not duplicate it.
 `--runs` is executions per target, `--time` is a campaign deadline in

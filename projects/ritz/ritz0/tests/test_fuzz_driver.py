@@ -247,6 +247,19 @@ def test_ritz1_campaign_counts_edges_and_keeps_them(package, capfd, ritz1_bin):
     assert sorted((pkg / "fuzz" / "branchy" / "corpus").glob("*.bin"))
 
 
+@pytest.mark.integration
+def test_campaign_counts_no_edges_from_an_execution_killed_at_its_deadline(
+        package, capfd):
+    """A killed child stops wherever the signal found it, so the edges it
+    reached are not a result the same seed reproduces."""
+    pkg = package()
+    package.add_target("boom", HANG_TARGET)
+    fuzz_runner.fuzz_project(pkg, "boom", runs=3, seed=7, timeout_ms=20)
+    out = capfd.readouterr().out
+    assert _edges(out) == 0, out
+    assert not list((pkg / "fuzz" / "boom" / "corpus").glob("*.bin"))
+
+
 # The proof target's shape: a real parser, so coverage spans an instrumented
 # dependency, not just the fuzz function (AGAST #5256).
 JSON_TARGET = """\
