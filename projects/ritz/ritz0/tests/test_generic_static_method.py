@@ -138,11 +138,11 @@ def test_static_call_without_an_instance_is_refused_at_it(tmp_path, name):
 RITZ1_RUNS = ["ticket_box_let", "enum_let", "enum_alias_let", "enum_argument", "enum_return", "struct_let_u8"]
 
 
-def _compile_ritz1(work, src):
+def _compile_ritz1(work, src, binary=RITZ1_BUILD / "ritz1_bootstrap"):
     path, ll = work / "main.ritz", work / "main.ll"
     path.write_text(src)
     env = dict(os.environ, RITZ_PATH=str(RITZ_ROOT))
-    comp = subprocess.run([str(RITZ1_BUILD / "ritz1_bootstrap"), str(path), "-o", str(ll)], cwd=work, env=env,
+    comp = subprocess.run([str(binary), str(path), "-o", str(ll)], cwd=work, env=env,
                           capture_output=True, text=True, timeout=300)
     return comp, ll
 
@@ -172,10 +172,10 @@ def test_ritz1_refuses_a_static_call_without_an_instance_at_it(ritz1_bin, tmp_pa
     assert (where, _message(type_name, "mk")) in found, f"{name}, wanted {where}:\n{out[-2000:]}"
 
 
-# AGAST #5526: ritz1 also takes the instance from the arguments, by the call
-# rule of section 4.4, and from a slot through the method's return type
-# (`Result<Cell<T>, E>` into a `Result<Cell<u8>, E>`).  name -> (program, exit code).
-RITZ1_INFERRED = {
+# The arguments bind the instance, by the call rule of section 4.4, and so
+# does a slot through the method's return type (`Result<Cell<T>, E>` into a
+# `Result<Cell<u8>, E>`), on all three compilers.  name -> (program, exit code).
+INFERRED = {
     # The ticket's program: T from `remote`, with and without the binding's type.
     "ticket_session": (
         "trait Transport\n    fn id(self: @Self) -> i32\n"
@@ -209,17 +209,35 @@ RITZ1_INFERRED = {
                       "fn main() -> i32\n    r(g())\n", 5),
     "result_tail": (CELL_R + R + "fn g() -> Result<Cell<i32>, E>\n    Cell.mk(6)\n"
                     "fn main() -> i32\n    r(g())\n", 6),
+    # In a generic body `x: T` binds the body's own T: each instance's slot decides.
+    "generic_body": (SLOT + "fn wrap<T>(x: T) -> Slot<T>\n    Slot.mk(x)\n"
+                     "fn main() -> i32\n    let v: u8 = 7\n    match wrap(v)\n"
+                     "        Full(x) => x as i32\n        Empty => 1\n", 7),
 }
 
 
-@pytest.mark.parametrize("name", sorted(RITZ1_INFERRED))
-def test_ritz1_infers_a_static_calls_instance(ritz1_bin, tmp_path, name):
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
+
+
+def _compile_with(compiler, work, src):
+    if compiler == "ritz0":
+        return _compile(work, src)
+    if compiler == "ritz1_bootstrap":
+        return _compile_ritz1(work, src)
+    return _compile_ritz1(work, src, RITZ1_BUILD / "ritz1")
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("name", sorted(INFERRED))
+def test_static_call_infers_its_instance(compiler, tmp_path, name):
     """The arguments, or a slot through the return type, name the instance."""
-    src, code = RITZ1_INFERRED[name]
-    comp, ll = _compile_ritz1(tmp_path, src)
-    assert comp.returncode == 0, f"ritz1 refused {name}:\n{src}\n{comp.stderr[-2000:]}"
+    src, code = INFERRED[name]
+    comp, ll = _compile_with(compiler, tmp_path, src)
+    out = comp.stdout + comp.stderr
+    assert comp.returncode == 0, f"{compiler} refused {name}:\n{src}\n{out[-2000:]}"
     exe = tmp_path / "main"
-    link = fast_link.clang(["clang", "-w", str(RITZ_START), str(ll), "-o", str(exe), "-nostdlib"],
+    start = [] if compiler == "ritz0" else [str(RITZ_START)]
+    link = fast_link.clang(["clang", "-w", *start, str(ll), "-o", str(exe), "-nostdlib"],
                            cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, link.stderr[-2000:]
     assert subprocess.run([str(exe)], timeout=60).returncode == code, name
