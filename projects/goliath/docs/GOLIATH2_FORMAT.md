@@ -229,7 +229,22 @@ Tree kinds: `Root` 1, `Chunk` 2, `Dataset` 3, `Refcount` 4, `Object` 5.
 The body begins at byte 32 and is `stored_body_len` bytes: sorted items.
 An internal node's item is (key, Ref); a leaf's item is (key, value), and
 a value that points at data holds a Ref. The item encoding belongs to the
-tree.
+tree; the engine's (`src/tree_body.ritz`) is, integers little-endian:
+
+| Item | Layout |
+|---|---|
+| leaf | key length u16, value length u16, key, value |
+| internal | key length u16, key, Ref (56 bytes) |
+
+Keys are at most 255 bytes and compare byte by byte, a key before every
+longer key it prefixes. An item and its Place take at most a quarter of a
+node (`TREE_ITEM_MAX`, 4,096 bytes), so a split always leaves both halves
+inside a node. An internal item's key is the separator: no key in that
+child's subtree sorts below it. A leaf value holds no Ref in this
+revision, so a leaf's Places are zero and a non-zero one is refused.
+`decode_leaf_body` and `decode_branch_body` refuse an item past the body,
+a key too long, an item too big, keys that do not strictly increase,
+bytes after the last item, and (for a leaf) a non-zero Place.
 
 The Places follow the body: `count` × 24-byte Place, one per Ref in the
 body, in order. Body and Places are written in one device write, so a
@@ -237,8 +252,10 @@ Place is always the one written with its body.
 
 The trailer begins after the Places and is 32 bytes: the node's own
 address (u64), a 128-bit check over the Places and trailer, and 8 reserved
-bytes. The parent's Ref covers the header and the body, not the Places or
-the trailer.
+bytes. The check is the first 16 bytes of the node's hash (its Ref's hash
+id) over the Places and the address field (`src/tree_block.ritz`). The parent's Ref covers the
+header and the body, not the Places or the trailer; its stored length is
+the header and stored body, `32 + stored_body_len` bytes.
 
 `decode_node_header` refuses a short block, a wrong magic, an unknown
 kind, a level of 8 or more, a count past 1024, a raw or stored body
@@ -360,6 +377,15 @@ newest valid uberblock. Cut the power anywhere and mount finds it.
 Because a Place is not hashed, step 2 is two passes: give every dirty
 block an address, then hash bottom-up and fill in Places.
 
+The engine's cycle is `src/txg.ritz` over the tree in `src/tree.ritz`.
+`quiesce` closes the open group and freezes its tree; the first change in
+the next group to a frozen or clean node copies it, and the copy's path up
+to the root, so the closed group's tree is unchanged while it syncs. A
+node replaced in group N is freed in N, and its block returns to the
+space map when N+3 commits. A sync that fails leaves the last committed
+state on the device and refuses further work until the volume is opened
+again.
+
 ### The durability contract
 
 What an application may rely on after a crash:
@@ -432,6 +458,22 @@ what it has been shown not to do.
   model whose snapshots and rollback round-trip through the device, and
   that a committed root Ref names BLAKE3 and carries the record's
   BLAKE3-256.
+
+- **The tree and its groups.** `test/test_tree_body.ritz` checks the
+  item encoding and each refusal; `test/test_tree_block.ritz` checks that
+  a sealed node's Ref is the hash of its header and body, and each way
+  `node_open` (`src/tree_block.ritz`) refuses a block: a failed hash or
+  trailer check, a misplaced or foreign node, a length, codec or hash id
+  it cannot follow. `test/test_tree.ritz` checks lookup,
+  insert, remove and seek through splits to three levels and merges back
+  to one leaf, against keys whose values are a function of the key.
+  `test/test_txg.ritz` (over `test/support/tree_disk.ritz`) checks the
+  open, quiesce and sync cycle, the order of node writes, flushes and the
+  root commit, frees held for three groups, the last three roots read
+  whole while freed blocks are reused, a failed sync leaving the previous
+  state after a power loss, a rotted node, a misdirected Place and a node
+  of the wrong tree refused, and the model's files committed as items and
+  read back from the device byte for byte.
 
 A decoder verifies structure only. The hash that authenticates bytes is
 checked by the layer above, which is why the model volume, not the codec,

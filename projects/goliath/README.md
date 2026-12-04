@@ -55,9 +55,14 @@ usable. This tree holds stage 0, the specification and its oracle:
 - a simulated device with a write cache and injected faults: torn
   sectors, lying flushes, rot and power loss
   (`test/support/sim_device.ritz`). The model runs on it in
-  `test/test_model_device.ritz`.
+  `test/test_model_device.ritz`;
+- the start of the engine (stage 1): the copy-on-write Merkle B+tree
+  (`src/tree.ritz`; its item encoding in `src/tree_body.ritz`, a node as
+  a sealed and verified block in `src/tree_block.ritz`) and the
+  transaction-group cycle that writes it (`src/txg.ritz`), tested in
+  `test/test_tree.ritz` and `test/test_txg.ritz`.
 
-There is no engine yet. The model volume hashes every block with
+The model volume hashes every block with
 BLAKE3-256, hash id 2, the default for a new pool (`HASH_ALG_DEFAULT` in
 `src/ref.ritz`). A Ref may also name BLAKE2b-256, hash id 1, so data
 written under it stays readable; any other id is refused. Both come
