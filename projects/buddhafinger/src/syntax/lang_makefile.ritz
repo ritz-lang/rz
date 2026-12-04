@@ -1,0 +1,552 @@
+# syntax/lang_makefile.ritz - lexical colors for Makefiles (GNU make).
+#
+# A Makefile line is a recipe (it starts with a tab), a comment, a directive,
+# a variable assignment or a rule (`targets: prerequisites`). A `\` ending a
+# line carries it on to the next, and the lines between `define` and `endef`
+# are a variable's value: the LineState a line leaves says which of these the
+# next line is in. In lexer.ritz's kinds:
+#
+#   Keyword    directives, function names, special targets, recipe prefixes
+#   Type       a rule's targets
+#   Literal    variable names: assigned, `$(VAR)`, `${VAR}`, `$@`, `$<`, ...
+#   Escape     `$$`, a dollar sign for the shell
+#   Comment    `#` to the end of the line
+#
+# A recipe's shell text is plain apart from make's own references.
+#
+#   var st = line_state_new()
+#   var toks: Vec<Token> = vec_new<Token>()
+#   lex_makefile_line("CC := gcc  # the compiler", @&st, @&toks)
+#   # Literal [0, 2), Comment [11, 25)
+
+import ritzlib.gvec
+import ritzlib.option
+import ritzlib.strview { StrView }
+
+import syntax.lexer { Kind, LineState, Token }
+
+# What the previous line left open, as LineState.mode holds it.
+enum MakeMode: u8
+    Fresh = 0       # nothing: the line starts a statement
+    Recipe = 1      # a recipe line ended in `\`
+    Value = 2       # a directive, assignment or rule ended in `\`
+    Comment = 3     # a comment ended in `\`
+    Define = 4      # between `define` and `endef`, LineState.depth deep
+
+# Append the tokens of `line`, one line of a Makefile, to `out` and leave in
+# `state` what the next line continues. Tokens are in order, non-empty and
+# inside the line.
+pub fn lex_makefile_line(line: StrView, state: @&LineState, out: @&Vec<Token>)
+    match MakeMode.from(state.mode).unwrap_or(MakeMode.Fresh)
+        Fresh => enter(state, statement_line(line, out))
+        Recipe => enter(state, recipe(line, 0, out))
+        Value =>
+            let commented = value(line, 0, out)
+            enter(state, carry(line, commented, MakeMode.Value))
+        Comment =>
+            if line.len > 0
+                out.push(Token { start: 0, len: line.len, kind: Kind.Comment })
+            enter(state, carry(line, true, MakeMode.Value))
+        Define =>
+            state.depth = define_body(line, state.depth, out)
+            if state.depth == 0
+                state.mode = MakeMode.Fresh as u8
+
+# Leave `state` in `mode`; a `define` it opens is one level deep.
+fn enter(state: @&LineState, mode: MakeMode)
+    state.mode = mode as u8
+    match mode
+        Define => state.depth = 1
+        _ => state.depth = 0
+
+# The mode after `line`: Fresh unless it ends in a `\`, else Comment when a
+# comment ran to its end, else `open`.
+fn carry(line: StrView, commented: bool, open: MakeMode) -> MakeMode
+    if not continues(line)
+        return MakeMode.Fresh
+    if commented then MakeMode.Comment else open
+
+# True when `line` ends in an odd run of `\`: the last one escapes the
+# newline, and `\\` is a backslash.
+fn continues(line: StrView) -> bool
+    var n: i64 = 0
+    while n < line.len and line.get(line.len - 1 - n) == '\\'
+        n += 1
+    (n & 1) == 1
+
+# ============================================================================
+# Byte classes
+# ============================================================================
+
+fn make_is_blank(c: u8) -> bool
+    c == ' ' or c == '\t'
+
+# The byte at s[i], or 0 past the end.
+fn make_at(s: StrView, i: i64) -> u8
+    if i >= 0 and i < s.len then s.get(i) else 0
+
+fn skip_blanks(line: StrView, from: i64) -> i64
+    var i: i64 = from
+    while i < line.len and make_is_blank(line.get(i))
+        i += 1
+    i
+
+# The end of the word at line[from]: the next blank, or the line's end.
+fn make_word_end(line: StrView, from: i64) -> i64
+    var i: i64 = from
+    while i < line.len and not make_is_blank(line.get(i))
+        i += 1
+    i
+
+# The end of `line[from..to]` without its trailing blanks.
+fn trim_end(line: StrView, from: i64, to: i64) -> i64
+    var i: i64 = to
+    while i > from and make_is_blank(line.get(i - 1))
+        i -= 1
+    i
+
+# ============================================================================
+# Words
+# ============================================================================
+
+fn is_directive(w: StrView) -> bool
+    match w
+        "ifeq" => true
+        "ifneq" => true
+        "ifdef" => true
+        "ifndef" => true
+        "else" => true
+        "endif" => true
+        "include" => true
+        "-include" => true
+        "sinclude" => true
+        "define" => true
+        "endef" => true
+        "undefine" => true
+        "export" => true
+        "unexport" => true
+        "override" => true
+        "private" => true
+        "vpath" => true
+        _ => false
+
+# Directives whose arguments are variable names.
+fn names_variables(w: StrView) -> bool
+    match w
+        "ifdef" => true
+        "ifndef" => true
+        "undefine" => true
+        "export" => true
+        "unexport" => true
+        _ => false
+
+# Directives followed by another statement: `else ifeq ...`,
+# `export CC = gcc`, `override define ...`.
+fn prefixes_statement(w: StrView) -> bool
+    match w
+        "else" => true
+        "export" => true
+        "unexport" => true
+        "override" => true
+        "private" => true
+        _ => false
+
+# GNU make's built-in functions, called as `$(name args)`.
+fn is_function(w: StrView) -> bool
+    match w
+        "subst" => true
+        "patsubst" => true
+        "strip" => true
+        "findstring" => true
+        "filter" => true
+        "filter-out" => true
+        "sort" => true
+        "word" => true
+        "wordlist" => true
+        "words" => true
+        "firstword" => true
+        "lastword" => true
+        "dir" => true
+        "notdir" => true
+        "suffix" => true
+        "basename" => true
+        "addsuffix" => true
+        "addprefix" => true
+        "join" => true
+        "wildcard" => true
+        "realpath" => true
+        "abspath" => true
+        "error" => true
+        "warning" => true
+        "info" => true
+        "shell" => true
+        "origin" => true
+        "flavor" => true
+        "foreach" => true
+        "if" => true
+        "or" => true
+        "and" => true
+        "intcmp" => true
+        "call" => true
+        "eval" => true
+        "file" => true
+        "value" => true
+        "let" => true
+        _ => false
+
+# The targets make gives a meaning of its own.
+fn is_special_target(w: StrView) -> bool
+    match w
+        ".PHONY" => true
+        ".SUFFIXES" => true
+        ".DEFAULT" => true
+        ".PRECIOUS" => true
+        ".INTERMEDIATE" => true
+        ".NOTINTERMEDIATE" => true
+        ".SECONDARY" => true
+        ".SECONDEXPANSION" => true
+        ".DELETE_ON_ERROR" => true
+        ".IGNORE" => true
+        ".LOW_RESOLUTION_TIME" => true
+        ".SILENT" => true
+        ".EXPORT_ALL_VARIABLES" => true
+        ".NOTPARALLEL" => true
+        ".ONESHELL" => true
+        ".POSIX" => true
+        _ => false
+
+# ============================================================================
+# References: $(VAR), ${VAR}, $@, $$, $(fn args)
+# ============================================================================
+
+# References nested deeper than this are colored as one Literal: a hostile
+# line of `$($($(...` costs no deeper recursion.
+const MAX_REF_NESTING: i64 = 16
+
+# Push the tokens of the `$` reference at line[i]; returns the index after it.
+fn reference(line: StrView, i: i64, out: @&Vec<Token>) -> i64
+    nested_reference(line, i, 0, out)
+
+# reference, `nest` references deep.
+fn nested_reference(line: StrView, i: i64, nest: i64, out: @&Vec<Token>) -> i64
+    let c = make_at(line, i + 1)
+    if c == '$'
+        out.push(Token { start: i, len: 2, kind: Kind.Escape })
+        return i + 2
+    if c == '(' or c == '{'
+        return parenthesized(line, i, nest, out)
+    if i + 1 >= line.len
+        return i + 1                    # a `$` ending the line is text
+    out.push(Token { start: i, len: 2, kind: Kind.Literal })
+    i + 2
+
+# The `$(...)` or `${...}` at line[i]. A function call colors `$(name` and
+# its `)` as keywords and the references in its arguments; a variable is one
+# Literal, or a Literal frame around the references in a computed name such
+# as `$($(ARCH)_CFLAGS)`.
+fn parenthesized(line: StrView, i: i64, nest: i64, out: @&Vec<Token>) -> i64
+    let open = line.get(i + 1)
+    let close: u8 = if open == '(' then ')' else '}'
+    let end = group_end(line, i + 2, open, close)
+    let closed = end <= line.len and make_at(line, end - 1) == close and end > i + 2
+    let inner_end = if closed then end - 1 else end
+    if nest >= MAX_REF_NESTING
+        out.push(Token { start: i, len: end - i, kind: Kind.Literal })
+        return end
+    var name_end: i64 = i + 2
+    while name_end < inner_end and not make_is_blank(line.get(name_end)) and line.get(name_end) != '$'
+        name_end += 1
+    if make_is_blank(make_at(line, name_end)) and is_function(line.slice(i + 2, name_end))
+        out.push(Token { start: i, len: name_end - i, kind: Kind.Keyword })
+        nested_refs(line, name_end, inner_end, nest + 1, out)
+        if closed
+            out.push(Token { start: inner_end, len: 1, kind: Kind.Keyword })
+        return end
+    if not has_dollar(line, i + 2, inner_end)
+        out.push(Token { start: i, len: end - i, kind: Kind.Literal })
+        return end
+    out.push(Token { start: i, len: 2, kind: Kind.Literal })
+    nested_refs(line, i + 2, inner_end, nest + 1, out)
+    if closed
+        out.push(Token { start: inner_end, len: 1, kind: Kind.Literal })
+    end
+
+# The index after the `close` matching an `open` already passed, counting
+# nested pairs from `from`; the line's end when it is unclosed.
+fn group_end(line: StrView, from: i64, open: u8, close: u8) -> i64
+    var depth: i64 = 1
+    var i: i64 = from
+    while i < line.len
+        let c = line.get(i)
+        if c == open
+            depth += 1
+        else if c == close
+            depth -= 1
+            if depth == 0
+                return i + 1
+        i += 1
+    line.len
+
+fn has_dollar(line: StrView, from: i64, to: i64) -> bool
+    for i in from..to
+        if line.get(i) == '$'
+            return true
+    false
+
+# Push the references in line[from..to] and nothing else.
+fn refs(line: StrView, from: i64, to: i64, out: @&Vec<Token>)
+    nested_refs(line, from, to, 0, out)
+
+# refs, inside `nest` references.
+fn nested_refs(line: StrView, from: i64, to: i64, nest: i64, out: @&Vec<Token>)
+    var i: i64 = from
+    while i < to
+        if line.get(i) == '$'
+            i = nested_reference(line, i, nest, out)
+        else
+            i += 1
+
+# Push the references in line[from..] up to a comment, then the comment.
+# True when a comment runs to the line's end.
+fn value(line: StrView, from: i64, out: @&Vec<Token>) -> bool
+    var i: i64 = from
+    while i < line.len
+        let c = line.get(i)
+        if c == '$'
+            i = reference(line, i, out)
+        else if c == '\\'
+            i += 2                      # `\#` is a `#`, not a comment
+        else if c == '#'
+            out.push(Token { start: i, len: line.len - i, kind: Kind.Comment })
+            return true
+        else
+            i += 1
+    false
+
+# ============================================================================
+# Statements
+# ============================================================================
+
+# A line that starts a statement.
+fn statement_line(line: StrView, out: @&Vec<Token>) -> MakeMode
+    if make_at(line, 0) == '\t'
+        return recipe(line, 1, out)
+    let start = skip_blanks(line, 0)
+    if start >= line.len
+        return MakeMode.Fresh
+    statement(line, start, out)
+
+# The statement at line[start], a non-blank byte: its directive words, each
+# of which may lead another (`else ifeq`, `override define`), then the rest.
+fn statement(line: StrView, start: i64, out: @&Vec<Token>) -> MakeMode
+    var s: i64 = start
+    loop
+        if line.get(s) == '#'
+            out.push(Token { start: s, len: line.len - s, kind: Kind.Comment })
+            return carry(line, true, MakeMode.Value)
+        let wend = make_word_end(line, s)
+        let word = line.slice(s, wend)
+        if not is_directive(word) or assigns_or_rules(line, wend)
+            return undirected(line, s, out)
+        out.push(Token { start: s, len: wend - s, kind: Kind.Keyword })
+        let rest = skip_blanks(line, wend)
+        if not leads_statement(word, line, rest)
+            return directive_args(line, word, rest, out)
+        s = rest
+
+# An assignment, a rule, or a value standing alone (`$(eval ...)`).
+fn undirected(line: StrView, start: i64, out: @&Vec<Token>) -> MakeMode
+    match make_split(line, start, false)
+        MakeSplit.Assign(at_op, len) => assignment(line, start, at_op, len, out)
+        MakeSplit.Rule(at_colon, len) => rule(line, start, at_colon, len, out)
+        MakeSplit.Neither =>
+            let commented = value(line, start, out)
+            carry(line, commented, MakeMode.Value)
+
+# True when the text after a directive's word is an assignment operator or a
+# rule's colon, which makes the word a variable or a target: `include = x`.
+fn assigns_or_rules(line: StrView, wend: i64) -> bool
+    let i = skip_blanks(line, wend)
+    let c = make_at(line, i)
+    if c == '=' or c == ':'
+        return true
+    (c == '?' or c == '+' or c == '!') and make_at(line, i + 1) == '='
+
+# True when directive `word` is followed, at line[rest], by a statement of
+# its own rather than by its arguments.
+fn leads_statement(word: StrView, line: StrView, rest: i64) -> bool
+    if not prefixes_statement(word) or rest >= line.len or line.get(rest) == '#'
+        return false
+    not names_variables(word) or starts_statement(line, rest)
+
+# The arguments of directive `word`, from line[rest].
+fn directive_args(line: StrView, word: StrView, rest: i64, out: @&Vec<Token>) -> MakeMode
+    if word.eq("define")
+        return define_head(line, rest, out)
+    if names_variables(word)
+        return variable_names(line, rest, out)
+    let commented = value(line, rest, out)
+    carry(line, commented, MakeMode.Value)
+
+# True when line[from..] is a directive or an assignment, not a list of
+# names: `export CC = gcc`, `export define X`, but not `export CC LD`.
+fn starts_statement(line: StrView, from: i64) -> bool
+    if is_directive(line.slice(from, make_word_end(line, from)))
+        return true
+    match make_split(line, from, false)
+        MakeSplit.Assign(_, _) => true
+        MakeSplit.Rule(_, _) => false
+        MakeSplit.Neither => false
+
+# `define NAME [op]`: the lines up to `endef` are its value.
+fn define_head(line: StrView, from: i64, out: @&Vec<Token>) -> MakeMode
+    let name_end = make_word_end(line, from)
+    if name_end > from
+        name(line, from, name_end, out)
+    value(line, name_end, out)
+    MakeMode.Define
+
+# A line inside `define`, `depth` deep: its references, or a nested
+# `define` or `endef`, which make counts. Returns the depth after it; 0 is
+# out of the outermost define.
+fn define_body(line: StrView, depth: u8, out: @&Vec<Token>) -> u8
+    let start = skip_blanks(line, 0)
+    let wend = make_word_end(line, start)
+    let word = line.slice(start, wend)
+    if word.eq("endef")
+        out.push(Token { start: start, len: wend - start, kind: Kind.Keyword })
+        value(line, wend, out)
+        return if depth > 1 then depth - 1 else 0
+    if word.eq("define")
+        out.push(Token { start: start, len: wend - start, kind: Kind.Keyword })
+        refs(line, wend, line.len, out)
+        return if depth < MAX_DEFINE_DEPTH then depth + 1 else depth
+    refs(line, 0, line.len, out)
+    depth
+
+# Deeper nesting than LineState.depth holds is counted as this deep.
+const MAX_DEFINE_DEPTH: u8 = 255
+
+# `ifdef NAME`, `export A B`: each word a variable name.
+fn variable_names(line: StrView, from: i64, out: @&Vec<Token>) -> MakeMode
+    var i: i64 = skip_blanks(line, from)
+    while i < line.len
+        if line.get(i) == '#' or line.get(i) == '\\'
+            let commented = value(line, i, out)
+            return carry(line, commented, MakeMode.Value)
+        let wend = make_word_end(line, i)
+        name(line, i, wend, out)
+        i = skip_blanks(line, wend)
+    MakeMode.Fresh
+
+# A variable's name at line[from..to]: a Literal, or its references when
+# it is computed (`$(ARCH)_FLAGS`).
+fn name(line: StrView, from: i64, to: i64, out: @&Vec<Token>)
+    if has_dollar(line, from, to)
+        refs(line, from, to, out)
+    else
+        out.push(Token { start: from, len: to - from, kind: Kind.Literal })
+
+# Where a statement splits: at its assignment operator, at its rule's colon,
+# or neither. `at` is the operator's index and `len` its length.
+enum MakeSplit
+    Assign(i64, i64)
+    Rule(i64, i64)
+    Neither
+
+# The first assignment operator (`=`, `:=`, `::=`, `:::=`, `?=`, `+=`, `!=`)
+# or rule colon (`:`, `::`) in line[from..] outside a reference, before any
+# comment, and before any `;` when `in_rule` (a recipe follows it).
+fn make_split(line: StrView, from: i64, in_rule: bool) -> MakeSplit
+    var i: i64 = from
+    while i < line.len
+        let c = line.get(i)
+        if c == '$'
+            let n = make_at(line, i + 1)
+            if n == '(' or n == '{'
+                let close: u8 = if n == '(' then ')' else '}'
+                i = group_end(line, i + 2, n, close)
+            else
+                i += 2
+        else if c == '#' or (c == ';' and in_rule)
+            return MakeSplit.Neither
+        else if c == '\\'
+            i += 2
+        else if c == '='
+            return MakeSplit.Assign(i, 1)
+        else if (c == '?' or c == '+' or c == '!') and make_at(line, i + 1) == '='
+            return MakeSplit.Assign(i, 2)
+        else if c == ':'
+            var n: i64 = 1
+            while make_at(line, i + n) == ':' and n < 3
+                n += 1
+            if make_at(line, i + n) == '='
+                return MakeSplit.Assign(i, n + 1)
+            if n > 2
+                return MakeSplit.Neither    # `:::` with no `=` is no operator
+            return MakeSplit.Rule(i, n)
+        else
+            i += 1
+    MakeSplit.Neither
+
+# `NAME op value`: the name before the operator at line[op..op + len].
+fn assignment(line: StrView, start: i64, op: i64, len: i64, out: @&Vec<Token>) -> MakeMode
+    let name_end = trim_end(line, start, op)
+    if name_end > start
+        name(line, start, name_end, out)
+    let commented = value(line, op + len, out)
+    carry(line, commented, MakeMode.Value)
+
+# `targets: prerequisites ; recipe`, the colon at line[colon..colon + len].
+# A target-specific assignment (`debug: CFLAGS += -g`) follows the colon.
+fn rule(line: StrView, start: i64, colon: i64, len: i64, out: @&Vec<Token>) -> MakeMode
+    targets(line, start, colon, out)
+    let rest = colon + len
+    match make_split(line, rest, true)
+        MakeSplit.Assign(at_op, n) =>
+            let from = skip_blanks(line, rest)
+            return assignment(line, from, at_op, n, out)
+        MakeSplit.Rule(_, _) => pass
+        MakeSplit.Neither => pass
+    var i: i64 = rest
+    while i < line.len
+        let c = line.get(i)
+        if c == '$'
+            i = reference(line, i, out)
+        else if c == '\\'
+            i += 2
+        else if c == '#'
+            out.push(Token { start: i, len: line.len - i, kind: Kind.Comment })
+            return carry(line, true, MakeMode.Value)
+        else if c == ';'
+            return recipe(line, i + 1, out)
+        else
+            i += 1
+    carry(line, false, MakeMode.Value)
+
+# Each target in line[from..to]: a special target is a keyword.
+fn targets(line: StrView, from: i64, to: i64, out: @&Vec<Token>)
+    var i: i64 = skip_blanks(line, from)
+    while i < to
+        var wend: i64 = make_word_end(line, i)
+        if wend > to
+            wend = to
+        if has_dollar(line, i, wend)
+            refs(line, i, wend, out)
+        else if is_special_target(line.slice(i, wend))
+            out.push(Token { start: i, len: wend - i, kind: Kind.Keyword })
+        else
+            out.push(Token { start: i, len: wend - i, kind: Kind.Type })
+        i = skip_blanks(line, wend)
+
+# A recipe from line[from]: its `@`, `-` and `+` prefixes, then shell text
+# in which only make's references are colored.
+fn recipe(line: StrView, from: i64, out: @&Vec<Token>) -> MakeMode
+    let start = skip_blanks(line, from)
+    var i: i64 = start
+    while make_at(line, i) == '@' or make_at(line, i) == '-' or make_at(line, i) == '+'
+        i += 1
+    if i > start
+        out.push(Token { start: start, len: i - start, kind: Kind.Keyword })
+    refs(line, i, line.len, out)
+    carry(line, false, MakeMode.Recipe)
