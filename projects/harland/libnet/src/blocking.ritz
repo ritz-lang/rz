@@ -1,0 +1,142 @@
+# blocking: libnet's TCP streams for a client that waits for each call.
+#
+# libnet.tcp is non-blocking: every call may answer "not yet", and the caller
+# wakes netd after publishing and parks on the exchange until it answers
+# (docs/RING2_NET.md "Ring-3 app exchange"). A command-line client wants a
+# connect, a read and a write that return when they are done, so this module
+# owns the process's one exchange and does that waiting, each wait bounded by
+# the caller's deadline. Harland only: parking is a Harland system call.
+
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
+
+import libnet.client { NetExchange }
+import libnet.error { NetError }
+import libnet.records { net_addr }
+import libnet.ring { app_req_ring, app_ev_ring }
+import libnet.session { Session, wake_exchange, park_exchange, park_writer }
+import libnet.tcp { TcpStream }
+
+# The exchange is over 1 MiB, so it lives here rather than on the stack.
+var g_exchange: NetExchange
+# The attached exchange's handle, which netd is woken and parked on.
+var g_handle: u64
+
+# One park lasts at most this long; every service event ends it sooner.
+const PARK_MS: i64 = 1000
+
+# How often, and how many times, to look for netd's lease before giving up.
+const SERVICE_POLL_MS: i32 = 10
+const SERVICE_POLLS: i64 = 12000
+
+# Lay the process's exchange over the attached region. The session (and so
+# the region) must outlive every stream opened on it.
+pub fn net_init(session: @Session)
+    g_handle = session.handle
+    g_exchange.init(app_req_ring(session.region), app_ev_ring(session.region))
+
+# False when netd has not published a configured lease within the poll window.
+pub fn wait_for_service() -> bool
+    for _ in 0..SERVICE_POLLS
+        match net_addr()
+            Ok(rec) =>
+                if rec.configured != 0
+                    return true
+            Err(_) => pass
+        sleep_ms(SERVICE_POLL_MS)
+    false
+
+# The millisecond clock reading `timeout_ms` from now; None waits forever.
+fn deadline_after(timeout_ms: Option<i64>) -> Option<i64>
+    match timeout_ms
+        Some(ms) => Some(now_millis() + ms)
+        None => None
+
+# How long to park for, or None once `deadline` has passed.
+fn park_slice(deadline: Option<i64>) -> Option<u64>
+    let limit: i64 = match deadline
+        Some(at) => at
+        None => return Some(PARK_MS as u64)
+    let left: i64 = limit - now_millis()
+    if left <= 0
+        return None
+    if left < PARK_MS
+        Some(left as u64)
+    else
+        Some(PARK_MS as u64)
+
+# Wake netd for the requests published so far.
+fn wake()
+    wake_exchange(g_handle, g_exchange.take_published())
+
+# Wake netd, then park until it answers or `deadline` passes. False when the
+# deadline has passed.
+fn wait_for_event(deadline: Option<i64>) -> bool
+    wake()
+    match park_slice(deadline)
+        Some(ms) =>
+            park_exchange(g_handle, ms)
+            true
+        None => false
+
+# Park until the request ring drains or `deadline` passes.
+fn wait_for_writer(deadline: Option<i64>) -> bool
+    match park_slice(deadline)
+        Some(ms) =>
+            park_writer(g_handle, ms)
+            true
+        None => false
+
+# A TCP stream on the process's exchange whose read and write wait for netd.
+pub struct BlockingTcp
+    stream: TcpStream
+    timeout_ms: Option<i64>          # the bound on each read and write; None waits
+
+impl BlockingTcp
+    # A stream to `addr` once the handshake completes, or Err(TimedOut) when
+    # it has not within `timeout_ms`. Every later read and write is bounded by
+    # the same timeout. net_init must have run.
+    pub fn connect(addr: SocketAddr, timeout_ms: Option<i64>) -> Result<BlockingTcp, NetError>
+        let deadline: Option<i64> = deadline_after(timeout_ms)
+        loop
+            match TcpStream.connect(@&g_exchange, addr)
+                Ok(step) =>
+                    match step
+                        Some(stream) =>
+                            return Ok(BlockingTcp { stream: stream, timeout_ms: timeout_ms })
+                        None => pass
+                Err(error) => return Err(error)
+            if not wait_for_event(deadline)
+                return Err(NetError.TimedOut)
+
+    # Read up to buf.len bytes, waiting until some arrive. Ok(0) is the end of
+    # the stream; Err(TimedOut) is no bytes within the timeout.
+    pub fn read(self: @&BlockingTcp, buf: [u8]) -> Result<i64, NetError>
+        if buf.len == 0
+            return Ok(0)
+        let deadline: Option<i64> = deadline_after(self.timeout_ms)
+        loop
+            match self.stream.read(buf)
+                Ok(step) =>
+                    match step
+                        Some(n) => return Ok(n)
+                        None => pass
+                Err(error) => return Err(error)
+            if not wait_for_event(deadline)
+                return Err(NetError.TimedOut)
+
+    # Queue every byte of `data`, waiting while the request ring is full.
+    # Err(TimedOut) when the ring has not drained within the timeout.
+    pub fn write_all(self: @&BlockingTcp, data: [u8]) -> Result<(), NetError>
+        var sent: i64 = 0
+        let deadline: Option<i64> = deadline_after(self.timeout_ms)
+        while sent < data.len
+            let n: i64 = self.stream.write_all(data[sent..data.len])?
+            sent += n
+            wake()
+            if n == 0 and not wait_for_writer(deadline)
+                return Err(NetError.TimedOut)
+        Ok(())

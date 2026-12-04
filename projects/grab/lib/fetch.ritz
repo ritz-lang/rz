@@ -5,12 +5,12 @@
 # Wire names the method, body and range that request carries; a 206 is held
 # to its Content-Range and a 416 is its own failure. `fetch` is the redirect
 # loop: it reads a -T upload, plans a -C continuation from the local file,
-# resolves the URL, opens a TCP connection (TLS over it for https),
-# exchanges one message, and either follows a Location on a fresh connection
-# or returns the decoded body. An https -> http redirect is refused unless
-# --allow-downgrade names it. Resolution is getaddrinfo-free: an IP-literal
-# host is used as it is; a reg-name has no resolver on Linux yet, so it is a
-# clean Resolve error, never a crash.
+# resolves the URL, opens a TCP connection with the platform's dial function
+# (TLS over it for https), exchanges one message, and either follows a
+# Location on a fresh connection or returns the decoded body. An https ->
+# http redirect is refused unless --allow-downgrade names it. Resolution is
+# getaddrinfo-free: an IP-literal host is used as it is; a reg-name has no
+# resolver wired yet, so it is a clean Resolve error, never a crash.
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { fd_stderr }
@@ -25,15 +25,16 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.tty { is_terminal }
 import ritzlib.url { Url }
-import ritzlib.net_addr { IpAddr }
+import ritzlib.net_addr { IpAddr, SocketAddr }
 
 import http.client { Client, client_new }
 import http.limits { H1_MAX_DECOMPRESSED_BODY }
 import http.message { HttpError, Method, Request, Response }
-import http.stream { Stream, StreamError, TcpStream }
+import http.stream { Stream, StreamError }
 
 import cryptosec.tls13_stream { TlsError }
 
+import lib.dial { Endpoint }
 import lib.exit { ExitCode }
 import lib.options { BodyKind, Header, Options }
 import lib.output { meter_enabled, render_progress }
@@ -56,8 +57,8 @@ pub enum FetchError
     BadRedirect(String)            # a Location that would not join; the Location
     UnsupportedScheme(String)      # not http or https
     NoAuthority                    # a relative reference, or an empty host
-    Unresolved(String)             # a reg-name: Linux has no resolver wired yet
-    UnsupportedAddress             # an IPv6 literal: ritzlib net is IPv4-only
+    Unresolved(String)             # a reg-name: no resolver is wired yet
+    UnsupportedAddress             # an IPv6 literal: the Linux TCP is IPv4-only
     Connect(StreamError)           # the socket or the connect failed
     Protocol(HttpError)            # the peer's bytes were not HTTP
     TooManyRedirects(i64)          # the cap was reached
@@ -181,10 +182,11 @@ impl FetchError
                 if tls_timed_out(why) then ExitCode.TimedOut else ExitCode.Tls
             DowngradeRefused => ExitCode.Protocol
 
-# Where to connect: an IPv4 literal, a port, and whether the scheme is TLS.
+# Where to connect: an IPv4 address and port, the address as text (the TLS
+# server name), and whether the scheme is TLS.
 struct ResolvedAddr
+    addr: SocketAddr
     host: String
-    port: i32
     tls: bool
 
 # One request's method, body and range. The body borrows the caller's bytes,
@@ -383,7 +385,10 @@ fn read_upload(path: StrView) -> Result<String, FetchError>
 # request carries the method, body and range `opts` names; a -C download
 # plans its offset from the local file before the first connection. The
 # final response's body is decoded; the URL it came from is in the result.
-pub fn fetch(url_text: StrView, opts: @Options) -> Result<Fetched, FetchError>
+# `dial` opens each hop's connection on the platform's TCP.
+pub fn fetch<S: Stream>(
+    url_text: StrView, opts: @Options, dial: fn(@Endpoint) -> Result<S, StreamError>
+) -> Result<Fetched, FetchError>
     let start: Url = match Url.parse(url_text)
         Ok(parsed) => parsed.normalise()
         Err(why) => return Err(FetchError.BadUrl(why.describe()))
@@ -418,13 +423,10 @@ pub fn fetch(url_text: StrView, opts: @Options) -> Result<Fetched, FetchError>
     var redirects: i64 = 0
     loop
         let target: ResolvedAddr = resolve_host(@url)?
-        var stream: TcpStream = connect_stream(@target, opts)?
-        match opts.max_time_ms
-            Some(ms) =>
-                match stream.set_timeout(ms as i32)
-                    Ok(_) => pass
-                    Err(why) => return Err(FetchError.Connect(why))
-            None => pass
+        let endpoint: Endpoint = Endpoint { addr: target.addr, max_time_ms: opts.max_time_ms }
+        let stream: S = match dial(@endpoint)
+            Ok(connected) => connected
+            Err(why) => return Err(FetchError.Connect(why))
         let wire: Wire = Wire {
             method: method,
             body: payload,
@@ -479,13 +481,13 @@ fn resolve_host(url: @Url) -> Result<ResolvedAddr, FetchError>
         return Err(FetchError.NoAuthority)
     let default_port: u16 = if tls then 443 else 80
     let port_value: u16 = url.port().unwrap_or(default_port)
-    let port: i32 = port_value as i32
     match url.host_addr()
         Some(ip) =>
             match ip
                 IpAddr.V4(v4) =>
                     let host: String = v4.to_string()
-                    Ok(ResolvedAddr { host: host, port: port, tls: tls })
+                    let addr: SocketAddr = SocketAddr.new(ip, port_value)
+                    Ok(ResolvedAddr { addr: addr, host: host, tls: tls })
                 IpAddr.V6(_) => Err(FetchError.UnsupportedAddress)
         None =>
             match url.host_name()
@@ -500,18 +502,18 @@ fn tls_setup_error(why: TlsSetupError) -> FetchError
 
 # The stream for one hop and the exchange over it. TLS wraps the socket for
 # https; otherwise the socket is the stream.
-fn hop_exchange(
-    stream: TcpStream, target: @ResolvedAddr, url: @Url, wire: Wire, opts: @Options
+fn hop_exchange<S: Stream>(
+    stream: S, target: @ResolvedAddr, url: @Url, wire: Wire, opts: @Options
 ) -> Result<Exchange, FetchError>
     if not target.tls
-        var client: Client<TcpStream> = client_new(stream)
+        var client: Client<S> = client_new(stream)
         return exchange(@&client, url, wire, opts)
-    let conn: TlsConn = match secure_conn(
+    let conn: TlsConn<S> = match secure_conn(
         stream, target.host.as_view(), trust_of(opts)
     )
         Ok(value) => value
         Err(why) => return Err(tls_setup_error(why))
-    var client: Client<TlsConn> = client_new(conn)
+    var client: Client<TlsConn<S>> = client_new(conn)
     exchange(@&client, url, wire, opts)
 
 # How the server's certificate is checked, from -k and --cacert. -k wins:
@@ -528,18 +530,6 @@ fn is_https(url: @Url) -> bool
     match url.scheme()
         Some(scheme) => scheme.eq("https")
         None => false
-
-# Open a TCP connection, bounded by --max-time when one is set.
-fn connect_stream(target: @ResolvedAddr, opts: @Options) -> Result<TcpStream, FetchError>
-    match opts.max_time_ms
-        Some(ms) =>
-            match TcpStream.connect_timeout(target.host.as_view(), target.port, ms as i32)
-                Ok(stream) => Ok(stream)
-                Err(why) => Err(FetchError.Connect(why))
-        None =>
-            match TcpStream.connect(target.host.as_view(), target.port)
-                Ok(stream) => Ok(stream)
-                Err(why) => Err(FetchError.Connect(why))
 
 # The request for one exchange, with grab's defaults unless `-H` replaced
 # one of them. The body decides Content-Length, which http's serializer adds;

@@ -1,0 +1,73 @@
+# harland_dial.ritz - grab's dial function over Harland's TCP.
+#
+# A Harland process has no sockets: libnet.blocking carries each stream over
+# the process's exchange with netd. The exchange is attached on the first
+# dial, so a run that never connects (--help, a usage error) never waits for
+# the network service.
+
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.result { Result }
+
+import http.stream { Stream, StreamError }
+
+import libnet.blocking { BlockingTcp, net_init, wait_for_service }
+import libnet.error { ERRNO_NODEV, ERRNO_UNREACHABLE, NetError }
+import libnet.session { Session, SessionError, attach_exchange }
+
+import lib.dial { Endpoint }
+
+# The process's attachment to netd; every stream is opened on it, so it lives
+# as long as the process.
+var g_session: Session
+var g_attached: bool
+
+# The StreamError a libnet failure is for the HTTP client.
+fn net_stream_error(error: NetError) -> StreamError
+    match error
+        NoDev => StreamError.Failed(errno_from_raw(ERRNO_NODEV))
+        Refused => StreamError.Failed(Errno.ConnRefused)
+        Reset => StreamError.Failed(Errno.ConnReset)
+        TimedOut => StreamError.Failed(Errno.TimedOut)
+        Unreachable => StreamError.Failed(errno_from_raw(ERRNO_UNREACHABLE))
+        Closed => StreamError.Closed
+        Io => StreamError.Failed(Errno.Io)
+
+# Attach to netd once, after it has a configured lease.
+fn attach() -> Result<(), StreamError>
+    if g_attached
+        return Ok(())
+    if not wait_for_service()
+        return Err(net_stream_error(NetError.NoDev))
+    let session: Session = match attach_exchange()
+        Ok(value) => value
+        Err(error) =>
+            match error
+                NetAttach(e) => return Err(StreamError.Failed(e))
+                ShmMap(e) => return Err(StreamError.Failed(e))
+    g_session = session
+    g_attached = true
+    net_init(@g_session)
+    Ok(())
+
+# A TCP connection to `at` through netd, connect and I/O bounded by its
+# --max-time.
+pub fn dial_harland(at: @Endpoint) -> Result<HarlandStream, StreamError>
+    attach()?
+    match BlockingTcp.connect(at.addr, at.max_time_ms)
+        Ok(stream) => Ok(HarlandStream { inner: stream })
+        Err(error) => Err(net_stream_error(error))
+
+# A libnet TCP stream as the HTTP client's Stream.
+pub struct HarlandStream
+    inner: BlockingTcp
+
+impl Stream for HarlandStream
+    fn read(self: @&HarlandStream, buf: [u8]) -> Result<i64, StreamError>
+        match self.inner.read(buf)
+            Ok(n) => Ok(n)
+            Err(error) => Err(net_stream_error(error))
+
+    fn write_all(self: @&HarlandStream, data: [u8]) -> Result<(), StreamError>
+        match self.inner.write_all(data)
+            Ok(_) => Ok(())
+            Err(error) => Err(net_stream_error(error))

@@ -125,7 +125,8 @@ NIC_DEV="virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=102
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/prism_demo.elf" "$INITRAMFS_BIN/prism_session.elf" \
          "$INITRAMFS_BIN/prismd.elf" "$INITRAMFS_BIN/prism_client.elf" \
-         "$INITRAMFS_BIN/ssh.elf" "$INITRAMFS_BIN/ssh-keygen.elf"; do
+         "$INITRAMFS_BIN/ssh.elf" "$INITRAMFS_BIN/ssh-keygen.elf" \
+         "$INITRAMFS_BIN/deckard.elf" "$INITRAMFS_BIN/grab.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -389,13 +390,19 @@ if [ "$rc" -eq 0 ]; then
         fi
         rc=1
     fi
-    if [ ! -f "$WORK/serial.log" ] || ! grep -q 'usage: ssh' "$WORK/serial.log"; then
-        echo "FAIL: /bin/ssh did not run in the Indium image: no 'usage: ssh' in the serial log" >&2
-        if [ -f "$WORK/serial.log" ]; then
-            sed 's/^/  serial: /' "$WORK/serial.log" >&2
+    for tool in ssh deckard grab; do
+        if [ ! -f "$WORK/serial.log" ] || ! grep -q "usage: $tool" "$WORK/serial.log"; then
+            echo "FAIL: /bin/$tool did not run in the Indium image: no 'usage: $tool' in the serial log" >&2
+            if [ -f "$WORK/serial.log" ]; then
+                sed 's/^/  serial: /' "$WORK/serial.log" >&2
+            fi
+            rc=1
+        elif grep -q "\[init_prism\] .*$tool" "$WORK/serial.log"; then
+            echo "FAIL: /bin/$tool's usage probe did not exit 0:" >&2
+            grep "\[init_prism\] .*$tool" "$WORK/serial.log" | sed 's/^/  serial: /' >&2
+            rc=1
         fi
-        rc=1
-    fi
+    done
 fi
 
 # The default mode: `-- mode=prism` must end at a terminal that echoes a
@@ -488,6 +495,7 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS: /bin/ssh -h ran in the Indium image (serial log)"
     echo "PASS: /bin/ssh-keygen -h ran in the Indium image (serial log)"
     echo "PASS: -- mode=prism fell back to the v1 session and a typed command echoed"
+    echo "PASS: /bin/deckard --help and /bin/grab --help exited 0 in the Indium image (serial log)"
     echo "PASS: Indium renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
     if [ ! -f "$INITRAMFS_BIN/prismd.elf" ] || [ ! -f "$INITRAMFS_BIN/prismterm.elf" ] \
             || ! grep -aqF 'prismd: ready' "$INITRAMFS_BIN/prismd.elf"; then

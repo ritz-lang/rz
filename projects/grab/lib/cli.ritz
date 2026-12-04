@@ -1,0 +1,117 @@
+# lib/cli.ritz - grab's command line, the same on every platform.
+#
+# Parse the arguments, run one fetch, write its body. Every outcome is an
+# ExitCode that the binary's `main` turns into the process status once;
+# nothing here ends the process early, so a failure's code and its diagnostic
+# always agree. The binary supplies only the dial function over its
+# platform's TCP.
+
+import ritzlib.io { eprint_string, eprints, prints }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import http.stream { Stream, StreamError }
+
+import lib.dial { Endpoint }
+import lib.exit { ExitCode }
+import lib.fetch { Fetched, FetchError }
+import lib.options { Options, UsageError, parse }
+import lib.output { Destination, destination }
+import lib.retry { fetch_retrying }
+import lib.tls { insecure_warning }
+
+# Run grab on `args` (the program name first), connecting with `dial`.
+pub fn run<S: Stream>(
+    args: Span<StrView>, dial: fn(@Endpoint) -> Result<S, StreamError>
+) -> ExitCode
+    for arg in args
+        if arg.eq("--help") or arg.eq("-h")
+            print_help()
+            return ExitCode.Success
+    let opts: Options = match parse(args.from(1))
+        Ok(parsed) => parsed
+        Err(why) =>
+            let message: String = why.describe()
+            eprints("grab: ")
+            eprint_string(@message)
+            eprints("\nTry 'grab --help'.\n")
+            return ExitCode.Usage
+    if opts.insecure and not opts.silent
+        eprints(insecure_warning())
+    match fetch_retrying<S>(opts.url, @opts, dial)
+        Ok(result) => finish(@opts, result)
+        Err(why) =>
+            let code: ExitCode = why.exit_code()
+            if not opts.silent
+                let message: String = why.describe()
+                eprints("grab: ")
+                eprint_string(@message)
+                eprints("\n")
+            code
+
+# The final response: print its head for -I, otherwise write its body. A -C
+# download appends the missing bytes to its own file instead of replacing it.
+fn finish(opts: @Options, result: Fetched) -> ExitCode
+    if opts.head
+        prints(result.head.as_view())
+        return ExitCode.Success
+    if result.range_ignored and not opts.silent
+        eprints("grab: the server ignored the Range request; downloading the whole body\n")
+    match @result.resume
+        Some(planned) =>
+            match planned.write(result.body.as_view().as_bytes(), result.range_ignored)
+                Ok(_) => return ExitCode.Success
+                Err(_) => return write_failed(opts)
+        None => pass
+    let dest: Destination = match destination(opts, @result.final_url, result.dispo_name())
+        Ok(place) => place
+        Err(why) =>
+            let message: String = why.describe()
+            eprints("grab: ")
+            eprint_string(@message)
+            eprints("\n")
+            return ExitCode.Usage
+    match dest.write(result.body.as_view().as_bytes())
+        Ok(_) => ExitCode.Success
+        Err(_) => write_failed(opts)
+
+# The one refusal a write failure produces, so both paths say the same.
+fn write_failed(opts: @Options) -> ExitCode
+    if not opts.silent
+        eprints("grab: the body could not be written\n")
+    ExitCode.Write
+
+fn print_help()
+    prints("grab - fetch an HTTP(S) URL\n\n")
+    prints("usage: grab [OPTIONS] URL\n\n")
+    prints("options:\n")
+    prints("  -o FILE            write the body to FILE (atomically)\n")
+    prints("  -O                 name the file from the URL path or Content-Disposition\n")
+    prints("  -J, --remote-header-name  name the file from Content-Disposition\n")
+    prints("  -H 'Name: value'   add a request header (repeatable)\n")
+    prints("  -I, --head         send HEAD and print the response head\n")
+    prints("  -X, --request M    use method M (GET, POST, PUT, ...)\n")
+    prints("  --data DATA        send DATA as the body (repeatable, '&'-joined)\n")
+    prints("  --data-binary DATA send DATA unchanged as the body\n")
+    prints("  --data-urlencode D send D with its value percent-encoded\n")
+    prints("  --json DATA        send DATA and ask for JSON in and out\n")
+    prints("  -T, --upload-file F send file F (PUT unless -X says otherwise)\n")
+    prints("  -C, --continue-at - resume: fetch only the bytes the file lacks\n")
+    prints("  --range RANGE      fetch one byte range, e.g. 0-99, 100-, -500\n")
+    prints("  -s, -q, --silent   no diagnostics, retry lines or meter\n")
+    prints("  -v, --verbose      request and response heads to stderr\n")
+    prints("  --compressed       ask for gzip or deflate; bodies are decoded\n")
+    prints("  --fail             a 4xx or 5xx response is an error\n")
+    prints("  -k, --insecure     skip certificate verification (tests only)\n")
+    prints("  --cacert FILE      trust the CA bundle in FILE instead of the system store\n")
+    prints("  --allow-downgrade  follow an https -> http redirect\n")
+    prints("  --max-time SECS    bound the connect and every read\n")
+    prints("  --max-redirs N     redirects to follow (default 10)\n")
+    prints("  --retry N          retry a transient failure N times\n")
+    prints("  --retry-delay SECS base wait between retries (default 1)\n")
+    prints("  --retry-max-time SECS  bound the whole retry sequence\n")
+    prints("  -h, --help         this text\n\n")
+    prints("exit codes: 0 ok, 2 usage, 6 resolve, 7 connect, 8 protocol,\n")
+    prints("            22 http status, 23 write, 28 timeout, 60 tls\n")
