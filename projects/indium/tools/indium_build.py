@@ -29,7 +29,8 @@ or staged.
   indium_build.py plan [--json]   the plan: `PATH PACKAGE BIN` per image path
   indium_build.py packages        each package the plan builds, one per line
   indium_build.py stage [--no-build] [--check-compiler NAME] <bin-dir> <test-dir>
-                                  build every planned package with `rz build`,
+                                  build every planned package's Harland
+                                  bins with `rz build --target-os harland`,
                                   then copy each planned ELF (and its build
                                   manifest) into <bin-dir> (/bin) or
                                   <test-dir> (/test); both are emptied first
@@ -305,7 +306,8 @@ class Stager:
         for pkg, compiler in zip(self.plan.packages, compilers):
             self.say(f"=== Building {pkg.name}{f' with {compiler}' if compiler else ''} ===")
             began = time.monotonic_ns()
-            cmd = [rz, "build", pkg.name] + (["--compiler", compiler] if compiler else [])
+            cmd = ([rz, "build", pkg.name] + (["--compiler", compiler] if compiler else [])
+                   + ["--target-os", TARGET_OS])
             proc = subprocess.Popen(cmd, env=self.env, stdout=subprocess.PIPE, text=True)
             for line in proc.stdout:
                 sys.stdout.write(line)

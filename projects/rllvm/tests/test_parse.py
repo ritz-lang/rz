@@ -121,7 +121,10 @@ REJECT = {
     "syncscope": (fn('  fence syncscope("singlethread") seq_cst ; <-'), "syncscope"),
     "addrspace ptr": (fn("  %r = load i8, ptr addrspace(1) null ; <-"), "address space"),
     "addrspace typed": (fn("  %r = load i8, i8 addrspace(1)* null ; <-"), "address space"),
-    "i128": (fn("  %r = add i128 0, 1 ; <-"), "type 'i128'"),
+    # rllvm.wide splits an iN of whole 32-bit words past 64 for alloca,
+    # load, store, and/or/xor and icmp eq/ne; arithmetic on it is outside.
+    "i128 add": (fn("  %r = add i128 0, 1 ; <-"), "add on i128 (not lowered yet)"),
+    "i72": (fn("  %r = add i72 0, 1 ; <-"), "type 'i72'"),
     "x86_fp80": (fn("  %r = fadd x86_fp80 0xK0, 0xK0 ; <-"), "type 'x86_fp80'"),
     "half": (fn("  %r = fadd half 0.0, 0.0 ; <-"), "type 'half'"),
     "i24": (fn("  %r = add i24 0, 1 ; <-"), "type 'i24'"),
