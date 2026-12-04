@@ -1,0 +1,270 @@
+# test/test_lang_terraform.ritz - the Terraform (HCL) lexer.
+#
+# Each case lexes lines in order, carrying the LineState, and compares each
+# line's "shape": every byte replaced by the class of the token it is in
+# (`.` outside any token).
+#   K keyword   T type   L literal   N number   S string   E escape
+#   C char      # comment   A attribute name
+
+import ritzlib.gvec
+import ritzlib.strview { StrView }
+import ritzlib.string { String, string_new }
+
+import syntax.lang_terraform { lex_terraform_line }
+import syntax.lexer { Kind, LineState, Token, line_state_new }
+
+fn letter(k: Kind) -> u8
+    match k
+        Kind.Keyword => 'K'
+        Kind.Type => 'T'
+        Kind.Literal => 'L'
+        Kind.Number => 'N'
+        Kind.String => 'S'
+        Kind.Escape => 'E'
+        Kind.Char => 'C'
+        Kind.Comment => '#'
+        Kind.Attribute => 'A'
+
+# `line`'s shape after the lines before it left `state`; also checks the
+# tokens are ascending, non-empty and inside the line.
+[[test_helper]]
+fn shape(line: StrView, state: @&LineState) -> String
+    var toks: Vec<Token> = vec_new<Token>()
+    lex_terraform_line(line, state, @&toks)
+    var out = string_new()
+    for i in 0..line.len
+        out.push('.')
+    var end: i64 = 0
+    for i in 0..toks.len()
+        let t = toks.get(i)
+        assert t.len > 0
+        assert t.start >= end
+        assert t.start + t.len <= line.len
+        end = t.start + t.len
+        for k in t.start..end
+            out.set_char(k, letter(t.kind))
+    out
+
+[[test_helper]]
+fn next_is(line: StrView, state: @&LineState, want: StrView) -> bool
+    let got = shape(line, state)
+    if not got.eq(want)
+        print("lex  {line}\nwant {want}\ngot  {got.as_view()}\n")
+        return false
+    true
+
+# A single line from the state before line 0, which it must leave closed.
+[[test_helper]]
+fn line_is(line: StrView, want: StrView) -> bool
+    var st = line_state_new()
+    let ok = next_is(line, @&st, want)
+    let fresh = line_state_new()
+    assert st.eq(@fresh), "a single line leaves nothing open"
+    ok
+
+[[test_helper]]
+fn is_closed(state: @LineState) -> bool
+    let fresh = line_state_new()
+    state.eq(@fresh)
+
+# ============================================================================
+# Blocks and attributes
+# ============================================================================
+
+[[test]]
+fn test_terraform_top_level_block_types_are_keywords() -> i32
+    let src = "resource \"aws_instance\" \"web\" {"
+    assert line_is(src, "KKKKKKKK.SSSSSSSSSSSSSS.SSSSS.."), "resource"
+    assert line_is("data \"aws_ami\" \"ubuntu\" {", "KKKK.SSSSSSSSS.SSSSSSSS.."), "data"
+    assert line_is("variable \"region\" {", "KKKKKKKK.SSSSSSSS.."), "variable"
+    assert line_is("output \"ip\" {", "KKKKKK.SSSS.."), "output"
+    assert line_is("module \"vpc\" {", "KKKKKK.SSSSS.."), "module"
+    assert line_is("provider \"aws\" {", "KKKKKKKK.SSSSS.."), "provider"
+    assert line_is("terraform {", "KKKKKKKKK.."), "terraform"
+    assert line_is("locals {", "KKKKKK.."), "locals"
+    0
+
+[[test]]
+fn test_terraform_nested_blocks_are_keywords() -> i32
+    assert line_is("  lifecycle {", "..KKKKKKKKK.."), "an unlabelled nested block"
+    assert line_is("  dynamic \"ingress\" {", "..KKKKKKK.SSSSSSSSS.."), "a labelled nested block"
+    assert line_is("  aws_instance.web,", "..................."), "a reference opens no block"
+    0
+
+[[test]]
+fn test_terraform_attribute_names() -> i32
+    assert line_is("  ami = \"ami-1\"", "..AAA...SSSSSSS"), "an attribute"
+    assert line_is("  instance_type=var.size", "..AAAAAAAAAAAAA........."), "no spaces"
+    assert line_is("  data = 1", "..AAAA...N"), "a block-type word as a name"
+    assert line_is("  x = a == b", "..A........."), "== is no assignment"
+    assert line_is("  m = { k = 1 }", "..A.....A...N.."), "an object key"
+    0
+
+[[test]]
+fn test_terraform_words_after_a_dot_are_plain() -> i32
+    assert line_is("  t = var.string", "..A............."), "a traversal"
+    assert line_is("  n = local.null", "..A............."), "not the literal"
+    0
+
+# ============================================================================
+# Literals, types and expression keywords
+# ============================================================================
+
+[[test]]
+fn test_terraform_numbers() -> i32
+    assert line_is("  n = 42", "..A...NN"), "an integer"
+    assert line_is("  f = 3.25", "..A...NNNN"), "a fraction"
+    assert line_is("  e = 1.5e-3", "..A...NNNNNN"), "an exponent"
+    assert line_is("  i = xs[0]", "..A......N."), "an index"
+    0
+
+[[test]]
+fn test_terraform_booleans_and_null() -> i32
+    assert line_is("  on = true", "..AA...LLLL"), "true"
+    assert line_is("  off = false", "..AAA...LLLLL"), "false"
+    assert line_is("  none = null", "..AAAA...LLLL"), "null"
+    0
+
+[[test]]
+fn test_terraform_type_constraints() -> i32
+    assert line_is("  type = list(string)", "..AAAA...TTTT.TTTTTT."), "list(string)"
+    let src = "  type = map(object({ n = number }))"
+    assert line_is(src, "..AAAA...TTT.TTTTTT...A...TTTTTT...."), "nested"
+    0
+
+[[test]]
+fn test_terraform_for_expressions() -> i32
+    let src = "  u = [for s in xs : upper(s) if s != \"\"]"
+    assert line_is(src, "..A....KKK...KK...............KK......SS."), "for, in, if"
+    0
+
+# ============================================================================
+# Strings and templates
+# ============================================================================
+
+[[test]]
+fn test_terraform_string_escapes() -> i32
+    assert line_is("  s = \"a\\\"b\\n\"", "..A...SSEESEES"), "\\\" and \\n"
+    assert line_is("  u = \"\\u00e9\\U0001F600\"", "..A...SEEEEEEEEEEEEEEEES"), "\\u and \\U"
+    assert line_is("  d = \"$${x} %%{y}\"", "..A...SEEESSSEEESSS"), "$${ and %%{ are literal"
+    0
+
+[[test]]
+fn test_terraform_interpolation_lexes_its_expression() -> i32
+    assert line_is("  n = \"web-${count.index + 1}\"", "..A...SSSSSEE..............NES"), "${ ... }"
+    assert line_is("  t = \"${~ x ~}\"", "..A...SEEE...EES"), "strip markers"
+    let src = "  j = \"${jsonencode({ a = \"b\" })}\""
+    assert line_is(src, "..A...SEE.............A...SSS...ES"), "a string and braces inside"
+    0
+
+[[test]]
+fn test_terraform_directives() -> i32
+    let ifs = "  s = \"%{ if on }yes%{ else }no%{ endif }\""
+    assert line_is(ifs, "..A...SEE.KK....ESSSEE.KKKK.ESSEE.KKKKK.ES"), "if, else, endif"
+    let fors = "  s = \"%{ for k in ks }${k}%{ endfor }\""
+    assert line_is(fors, "..A...SEE.KKK...KK....EEE.EEE.KKKKKK.ES"), "for, endfor"
+    0
+
+[[test]]
+fn test_terraform_unterminated_string_ends_at_the_line() -> i32
+    assert line_is("  s = \"open", "..A...SSSSS"), "a newline ends a quoted string"
+    assert line_is("  s = \"${x", "..A...SEE."), "and an open interpolation"
+    0
+
+# ============================================================================
+# Comments
+# ============================================================================
+
+[[test]]
+fn test_terraform_line_comments() -> i32
+    assert line_is("# hash", "######"), "#"
+    assert line_is("// slashes", "##########"), "//"
+    assert line_is("  a = 1 # trailing", "..A...N.##########"), "after code"
+    assert line_is("  s = \"# not\"", "..A...SSSSSSS"), "in a string"
+    0
+
+[[test]]
+fn test_terraform_block_comment_on_one_line() -> i32
+    assert line_is("/* c */ a = 1", "#######.A...N"), "closed on its line"
+    0
+
+[[test]]
+fn test_terraform_block_comment_spans_lines() -> i32
+    var st = line_state_new()
+    assert next_is("a = 1 /* opens", @&st, "A...N.########"), "opens"
+    assert not is_closed(@st), "left open"
+    assert next_is("  still // in", @&st, "#############"), "inside"
+    assert next_is("ends */ b = 2", @&st, "#######.A...N"), "closes"
+    assert is_closed(@st), "closed again"
+    0
+
+# ============================================================================
+# Heredocs
+# ============================================================================
+
+[[test]]
+fn test_terraform_heredoc_spans_lines() -> i32
+    var st = line_state_new()
+    assert next_is("  user_data = <<EOT", @&st, "..AAAAAAAAA...SSSSS"), "opens"
+    assert not is_closed(@st), "left open"
+    assert next_is("echo \"hi\" # not code", @&st, "SSSSSSSSSSSSSSSSSSSS"), "body is text"
+    assert next_is("name=${var.name}!", @&st, "SSSSSEE........ES"), "body interpolates"
+    assert next_is("EOT", @&st, "SSS"), "closes"
+    assert is_closed(@st), "closed again"
+    assert next_is("x = 1", @&st, "A...N"), "code after it"
+    0
+
+[[test]]
+fn test_terraform_indented_heredoc_closes_on_an_indented_marker() -> i32
+    var st = line_state_new()
+    assert next_is("  policy = <<-POLICY", @&st, "..AAAAAA...SSSSSSSSS"), "opens"
+    assert next_is("    EOT", @&st, "SSSSSSS"), "another word, indent and all, is body"
+    assert not is_closed(@st), "still open"
+    assert next_is("  POLICY", @&st, "..SSSSSS"), "closes"
+    assert is_closed(@st), "closed again"
+    0
+
+[[test]]
+fn test_terraform_heredoc_body_has_no_escapes() -> i32
+    var st = line_state_new()
+    assert next_is("x = <<EOT", @&st, "A...SSSSS"), "opens"
+    assert next_is("a\\nb", @&st, "SSSS"), "a backslash is text"
+    assert next_is("EOT", @&st, "SSS"), "closes"
+    0
+
+[[test]]
+fn test_terraform_comment_in_interpolation_opens_nothing() -> i32
+    var st = line_state_new()
+    assert next_is("x = <<EOT", @&st, "A...SSSSS"), "opens"
+    assert next_is("${a /* b", @&st, "EE..####"), "a comment in ${ ends with the line"
+    assert next_is("EOT", @&st, "SSS"), "the heredoc still closes"
+    assert is_closed(@st), "closed again"
+    0
+
+[[test]]
+fn test_terraform_heredoc_opener_in_interpolation_opens_nothing() -> i32
+    assert line_is("  s = \"${x <<EOT}\"", "..A...SEE.......ES"), "<< in ${ is no heredoc"
+    0
+
+# ============================================================================
+# Hostile input
+# ============================================================================
+
+const DEEP_NESTING: i64 = 100000
+const NESTING_CAP: i64 = 16
+
+# A line nesting `"${` far past the cap colors the levels up to it, then
+# lexes the rest without nesting further: there `${` is string text, so
+# each `"${"` is a whole string and the `${` after it plain code.
+[[test]]
+fn test_terraform_deep_template_nesting_is_capped() -> i32
+    var line = string_new()
+    for i in 0..DEEP_NESTING
+        line.push_str("\"${")
+    var want = string_new()
+    for i in 0..NESTING_CAP
+        want.push_str("SEE")
+    for i in 0..(DEEP_NESTING - NESTING_CAP) / 2
+        want.push_str("SSSS..")
+    assert line_is(line.as_view(), want.as_view()), "16 levels, then flat"
+    0
