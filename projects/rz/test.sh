@@ -560,6 +560,27 @@ else
     echo "FAIL: new-create-alias: rc=$rc: $out"; fails=$((fails+1))
 fi
 
+# From a subdirectory the workspace is the nearest directory above holding
+# rz.toml, and the path printed is one the caller can cd into from there.
+out=$(cd "$NW/projects" && exec "$BIN" new deeper 2>&1); rc=$?
+if [ $rc -eq 0 ] && [ -f "$NW/projects/deeper/ritz.toml" ] \
+    && grep -qx "Created $NW/projects/deeper (bin)" <<<"$out"; then
+    echo "ok: new-from-subdir"
+else
+    echo "FAIL: new-from-subdir: rc=$rc: $out"; fails=$((fails+1))
+fi
+
+# Outside any workspace the Linux CLI refuses and writes nothing.
+OUT=$TMP/outside
+mkdir -p "$OUT"
+out=$(cd "$OUT" && exec "$BIN" new stray 2>&1); rc=$?
+if [ $rc -eq 1 ] && grep -q 'not inside a Ritz workspace' <<<"$out" \
+    && [ -z "$(ls -A "$OUT")" ]; then
+    echo "ok: new-outside-workspace"
+else
+    echo "FAIL: new-outside-workspace: rc=$rc: $out"; fails=$((fails+1))
+fi
+
 # The generated package builds, tests and lists under the default compiler
 # in the real tree, where the ritzlib dependency resolves.
 GEN=zznew$$
@@ -614,6 +635,7 @@ if [ "${1-}" = build ] && [ "${2-}" = rz ]; then
     cat >"$DISPATCH_NATIVE" <<STUB
 #!/bin/sh
 echo "NATIVE \$*"
+echo "CWD \$(pwd -P)"
 exit \${FAKE_NATIVE_EXIT:-0}
 STUB
     chmod +x "$DISPATCH_NATIVE"
@@ -697,6 +719,26 @@ if [ $rc -eq 0 ] && grep -qx 'NATIVE clean p' <<<"$out"; then
     echo "ok: dispatch-clean-native"
 else
     echo "FAIL: dispatch-clean-native: rc=$rc: $out"; fails=$((fails+1))
+fi
+
+# `new` and `create` scaffold where the caller is, so the native rz runs in
+# the caller's directory; every other command runs from the workspace root.
+ELSEWHERE=$TMP/elsewhere
+mkdir -p "$ELSEWHERE"
+for sub in new create; do
+    out=$(cd "$ELSEWHERE" && exec "$D/rz" "$sub" x 2>/dev/null); rc=$?
+    if [ $rc -eq 0 ] && grep -qx "NATIVE $sub x" <<<"$out" \
+            && grep -qx "CWD $(cd "$ELSEWHERE" && pwd -P)" <<<"$out"; then
+        echo "ok: dispatch-$sub-keeps-cwd"
+    else
+        echo "FAIL: dispatch-$sub-keeps-cwd: rc=$rc: $out"; fails=$((fails+1))
+    fi
+done
+out=$(cd "$ELSEWHERE" && exec "$D/rz" list 2>/dev/null); rc=$?
+if [ $rc -eq 0 ] && grep -qx "CWD $(cd "$D" && pwd -P)" <<<"$out"; then
+    echo "ok: dispatch-list-runs-at-root"
+else
+    echo "FAIL: dispatch-list-runs-at-root: rc=$rc: $out"; fails=$((fails+1))
 fi
 
 # A failing native build exits with its status; there is no fallback.
