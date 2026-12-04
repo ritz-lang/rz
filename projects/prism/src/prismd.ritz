@@ -3,12 +3,14 @@
 # prismd owns the GOP mapping and the input device, takes one client on the
 # channel endpoint init grants at spawn, keeps a scene of surfaces with a 4x4
 # transform each, and composites the damaged regions at a 60 Hz tick. Key and
-# pointer events go to the focused surface. A client creates a surface, is
-# granted a shared buffer to draw into, commits it, and receives FRAME.
+# pointer events go to the focused surface. The client speaks the display
+# protocol (api/display_protocol, framed by prismd/wire): it creates a
+# surface, is granted a shared buffer to draw into, attaches and commits it,
+# and receives FrameCallback and BufferRelease once it is on screen.
 #
-# The handles are fixed by init's grant order, which prismd/handles names.
-# prismd revokes the ambient display before use, so the frame comes only
-# from the handle init granted; #5550 removes the inheritance itself.
+# init sends the endpoint's handle on stdin (prismd/handles). prismd revokes
+# the ambient display before use, so the frame comes only from the handle
+# init granted; #5550 removes the inheritance itself.
 
 import ritzlib.cap { CapHandle }
 import ritzlib.errno { Errno }
@@ -21,27 +23,40 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.shm { Shm, SHM_RIGHT_READ, SHM_RIGHT_WRITE }
 import ritzlib.span { Span, span_from_ptr }
+import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 
+import api.display_buffer { BYTES_PER_PIXEL, buffer_size, stride_for }
+import api.display_protocol {
+    Attach, ClientMessage, Configure, CreateBuffer, CreateSurface,
+    DesktopSwitch, FrameCallback, SurfaceDesktop, Key, MSG_DISPLAY, Pointer, Role, ServerMessage,
+    Welcome,
+}
 import backend.gop { Gop }
 import backend.harland_fb { gop_open, OpenError }
 import backend.scanout { Scanout }
-import prismd.handles { drop_ambient_display, read_granted }
-import prismd.protocol {
-    MSG_CONTROL, MAX_SURFACE_EDGE, PROTOCOL_VERSION, ClientOp, ServerOp,
-    Control, put_control, read_control, surface_bytes, stride_of,
-}
+import prismd.handles { GrantError, drop_ambient_display, read_granted }
+import prismd.outbox { Flush, Outbox, SendError, Sink, flush }
 import prismd.scene {
     Scene, SurfaceView, ROLE_TOPLEVEL, ROLE_FULLSCREEN, ROLE_POPUP, ROLE_LAYER, ROLE_CURSOR,
     composite,
 }
 import prismd.switch { SetDesktop, Switch, SwitchTo }
+import prismd.wire { Modifiers, WireError, put_server, read_client }
 
 # One frame per 60th of a second, the composite loop's tick.
 const FRAME_PERIOD_MS: i64 = 16
 # How long to wait for init's display grant to land after the spawn: it
 # arrives on the same CPU, a few instructions after the fork.
 const GRANT_WAIT_MS: i64 = 500
+# The widest surface edge the server allocates, in pixels; a larger request
+# is clamped to it.
+const MAX_SURFACE_EDGE: i64 = 2048
+# The seat every client of this single-seat server is on.
+const SEAT: StrView = "seat0"
+# The evdev key value of an autorepeat (ritzlib.input names press and
+# release only).
+const KEY_REPEAT: i32 = 2
 
 # The record types and codes the pointer needs, from the device's evdev
 # encoding (ritzlib.input carries EV_KEY).
@@ -51,28 +66,59 @@ const REL_X: u16 = 0
 const REL_Y: u16 = 1
 const BTN_LEFT: u16 = 0x110
 
-# A surface the server holds: its scene node, the block it occupies on the
-# screen, and the shared object its pixels live in. The scene's SurfaceView is a
-# view of that object, so the Shm outlives every composite.
+# A surface the server holds: the client's id for it, its scene node, the
+# block it occupies on the screen, the buffer granted for it, and the shared
+# object that buffer's pixels live in. The scene's SurfaceView is a view of
+# that object, so the Shm outlives every composite.
 struct HeldSurface
+    id: u32                     # the client-chosen surface id
     node: u64
     x: i64
     y: i64
+    buffer: u32                 # the buffer id CreateBuffer named
     shm: Shm
+    attached: Option<u32>       # the serial of the last Attach, until Commit
+
+# The client's end of the channel, as the outbox sends to it.
+struct ClientEnd
+    endpoint: CapHandle
+
+impl Sink for ClientEnd
+    fn deliver(self: @&ClientEnd, message: ServerMessage) -> Result<(), SendError>
+        var msg: Message = Message.new(MSG_DISPLAY)
+        match put_server(@&msg, message)
+            Ok(_) => pass
+            Err(_) =>
+                # Every message prismd builds fits a frame; one that does not
+                # is dropped rather than wedge the messages behind it.
+                print("prismd: a server message did not encode\n")
+                return Ok(())
+        match send(@self.endpoint, @msg)
+            Ok(_) => Ok(())
+            Err(e) =>
+                match e
+                    Again => Err(SendError.Full)
+                    _ =>
+                        print("prismd: send failed (errno {e.code()})\n")
+                        Err(SendError.Gone)
 
 # The server's state: what it paints into, what it paints, and the one
-# client endpoint it answers on.
+# client it answers.
 struct Server
     gop: Gop
     scene: Scene
-    endpoint: CapHandle
+    client: ClientEnd
+    outbox: Outbox                  # messages the client's queue had no room for
     held: Vec<HeldSurface>
     peer: u32
+    mods: Modifiers
     pointer_x: i64
     pointer_y: i64
     frame: u32
-    pending_frame: bool
-    pending_surface: u32
+    next_buffer: u32
+    next_serial: u32
+    pending: Vec<FrameCallback>     # commits waiting for the next composite
+    redraw: bool                    # the scene changed with no commit behind it
     switch: Switch
     running: bool
 
@@ -83,14 +129,18 @@ impl Server
         Server {
             gop: gop,
             scene: Scene.new(width, height),
-            endpoint: endpoint,
+            client: ClientEnd { endpoint: endpoint },
+            outbox: Outbox.new(),
             held: vec_new<HeldSurface>(),
             peer: 0,
+            mods: Modifiers.new(),
             pointer_x: width / 2,
             pointer_y: height / 2,
             frame: 0,
-            pending_frame: false,
-            pending_surface: 0,
+            next_buffer: 1,
+            next_serial: 1,
+            pending: vec_new<FrameCallback>(),
+            redraw: false,
             switch: Switch.idle(),
             running: true,
         }
@@ -100,71 +150,98 @@ impl Server
     fn run(self: @&Server)
         print("prismd: {self.gop.width()}x{self.gop.height()} at 60 Hz\n")
         composite(@&self.scene, @&self.gop)
+        print("prismd: ready, seat {SEAT}\n")
         while self.running
             self.pump()
             self.route_input()
             self.paint()
+            self.send_queued()
             sleep_ms(FRAME_PERIOD_MS)
         print("prismd: stopped after {self.frame} frame(s)\n")
 
-    # Read every message waiting on the endpoint.
+    # Read every message waiting on the endpoint. Any failure but an empty
+    # queue (a closed peer is Pipe) means the client is gone.
     fn pump(self: @&Server)
-        var msg: Message = Message.new(MSG_CONTROL)
+        var msg: Message = Message.new(MSG_DISPLAY)
         loop
-            match recv(@self.endpoint, @&msg)
-                Ok(got) => self.dispatch(got.sender(), @msg)
+            match recv(@self.client.endpoint, @&msg)
+                Ok(got) => self.dispatch(got.sender(), @msg, got.len())
                 Err(e) =>
                     if drained(e)
                         break
                     print("prismd: the channel failed (errno {e.code()})\n")
-                    self.running = false
+                    self.disconnect()
                     break
 
-    fn dispatch(self: @&Server, sender: u32, msg: @Message)
-        match read_control(msg)
-            Some(control) => self.handle(sender, control)
-            None => print("prismd: a message that is not a control\n")
+    fn dispatch(self: @&Server, sender: u32, msg: @Message, len: i64)
+        if self.peer != 0 and sender != self.peer
+            print("prismd: second client {sender} refused\n")
+            return
+        match read_client(msg, len)
+            Ok(m) => self.handle(sender, m)
+            Err(e) =>
+                match e
+                    WireError.NotDisplay(t) =>
+                        print("prismd: a message of type {t} is not a display frame\n")
+                    WireError.Malformed(_) => print("prismd: a malformed display frame\n")
 
-    fn handle(self: @&Server, sender: u32, control: Control)
-        let op: ClientOp = match ClientOp.from(control.op)
-            Some(o) => o
-            None =>
-                print("prismd: op {control.op} is not the client's\n")
-                return
-        match op
-            Connect => self.connect(sender)
-            CreateSurface => self.create_surface(control)
-            Commit => self.commit(control)
-            Disconnect => self.disconnect()
-            SwitchTo => self.switch_to(control)
-            SetDesktop => self.set_desktop(control)
+    fn handle(self: @&Server, sender: u32, msg: ClientMessage)
+        match msg
+            ClientMessage.Connect(_) => self.connect(sender)
+            ClientMessage.CreateSurface(c) => self.create_surface(@c)
+            ClientMessage.DestroySurface(id) => self.destroy_surface(id)
+            ClientMessage.Attach(a) => self.attach(@a)
+            ClientMessage.Commit(id) => self.commit(id)
+            ClientMessage.SwitchTo(s) => self.switch_to(@s)
+            ClientMessage.SetDesktop(d) => self.set_desktop(@d)
+            ClientMessage.AckConfigure(_) => pass
+            ClientMessage.SetTitle(_) => pass
+            ClientMessage.SetAppId(_) => pass
+            ClientMessage.SetLayer(_) => pass
+            ClientMessage.LaunchReply(_) => pass
 
     fn connect(self: @&Server, sender: u32)
         self.peer = sender
         print("prismd: client connected (pid {sender})\n")
-        self.send(Control.new(
-            ServerOp.Welcome.code(), sender, PROTOCOL_VERSION,
-            self.scene.width() as u32, self.scene.height() as u32, FRAME_PERIOD_MS as u32))
+        self.send(ServerMessage.Welcome(Welcome { client_id: sender, seat: SEAT }))
+
+    # The index of the held surface the client calls `id`, or None.
+    fn find(self: @Server, id: u32) -> Option<i64>
+        for i in 0..self.held.len()
+            if self.held.get(i).id == id
+                return Some(i)
+        None
 
     # Make a shared buffer for the client's surface, grant it, and tell the
-    # client where the surface is and how its rows are laid out.
-    fn create_surface(self: @&Server, control: Control)
-        let width: i64 = control.a as i64
-        let height: i64 = control.b as i64
-        if width < 1 or height < 1 or width > MAX_SURFACE_EDGE or height > MAX_SURFACE_EDGE
-            print("prismd: refused a {width}x{height} surface\n")
-            return
+    # client the buffer's handle and layout, then the surface's size. A
+    # fullscreen surface takes the whole screen whatever size it asked for.
+    fn create_surface(self: @&Server, c: @CreateSurface)
         if self.peer == 0
-            print("prismd: a surface before CONNECT\n")
+            print("prismd: a surface before Connect\n")
             return
-        let role: u32 = match role_named(control.c)
-            Some(r) => r
-            None =>
-                print("prismd: refused role {control.c}\n")
+        match self.find(c.surface)
+            Some(_) =>
+                print("prismd: surface {c.surface} already exists\n")
                 return
-        let opaque: bool = control.d != 0
-        let stride: i64 = stride_of(width)
-        var shm: Shm = match Shm.create(surface_bytes(width, height))
+            None => pass
+        let fullscreen: bool = match c.role
+            Role.Fullscreen => true
+            _ => false
+        let asked_w: i64 = if fullscreen then self.gop.width() else c.width as i64
+        let asked_h: i64 = if fullscreen then self.gop.height() else c.height as i64
+        let width: i64 = clamp(asked_w, 1, MAX_SURFACE_EDGE)
+        let height: i64 = clamp(asked_h, 1, MAX_SURFACE_EDGE)
+        let stride: u32 = match stride_for(width as u32)
+            Ok(s) => s
+            Err(_) =>
+                print("prismd: refused a {width}x{height} surface\n")
+                return
+        let size: u64 = match buffer_size(width as u32, height as u32)
+            Ok(n) => n
+            Err(_) =>
+                print("prismd: refused a {width}x{height} surface\n")
+                return
+        var shm: Shm = match Shm.create(size as i64)
             Ok(s) => s
             Err(e) =>
                 print("prismd: cannot make the surface buffer (errno {e.code()})\n")
@@ -176,12 +253,14 @@ impl Server
                 let _ = shm.revoke()
                 return
         let pixels: Span<u32> = span_from_ptr<u32>(bytes.as_ptr() as *u32, bytes.len() / 4)
-        let surface: SurfaceView = SurfaceView.new(width, height, stride, pixels, role, opaque)
+        let row_pixels: i64 = (stride / BYTES_PER_PIXEL) as i64
+        let role: u32 = scene_role(c.role)
+        # A fullscreen surface has nothing under it for its alpha to show.
+        let view: SurfaceView = SurfaceView.new(width, height, row_pixels, pixels, role, fullscreen)
         let x: i64 = (self.gop.width() - width) / 2
         let y: i64 = (self.gop.height() - height) / 2
-        let node: u64 = self.scene.add_surface(surface, x, y, 0)
+        let node: u64 = self.scene.add_surface(view, x, y, 0)
         let _ = self.scene.set_focus(node)
-        let aligned: i64 = shm.size()
         let granted: i64 = match shm.grant_to(self.peer as i32, SHM_RIGHT_READ | SHM_RIGHT_WRITE)
             Ok(h) => h
             Err(e) =>
@@ -189,46 +268,96 @@ impl Server
                 let _ = self.scene.remove_surface(node)
                 let _ = shm.revoke()
                 return
-        self.held.push(HeldSurface { node: node, x: x, y: y, shm: shm })
-        print("prismd: surface {node} {width}x{height} role {role} stride {stride}\n")
-        self.send(Control.new(
-            ServerOp.Configure.code(), node as u32, width as u32, height as u32,
-            role, stride as u32))
-        let packed: u64 = granted as u64
-        self.send(Control.new(
-            ServerOp.Buffer.code(), node as u32,
-            (packed & 0xFFFFFFFF) as u32, (packed >> 32) as u32, aligned as u32, 0))
+        let buffer: u32 = self.next_buffer
+        self.next_buffer += 1
+        let object_bytes: i64 = shm.size()
+        self.held.push(HeldSurface {
+            id: c.surface, node: node, x: x, y: y, buffer: buffer, shm: shm, attached: None,
+        })
+        print("prismd: surface {c.surface} {width}x{height} role {role} stride {stride}\n")
+        self.send(ServerMessage.CreateBuffer(CreateBuffer {
+            buffer: buffer,
+            width: width as u32,
+            height: height as u32,
+            stride: stride,
+            handle: granted as u64,
+            bytes: object_bytes as u32,
+        }))
+        let serial: u32 = self.next_serial
+        self.next_serial += 1
+        self.send(ServerMessage.Configure(Configure {
+            surface: c.surface,
+            width: width as u32,
+            height: height as u32,
+            scale: 1,
+            serial: serial,
+        }))
+
+    # Take a surface off the screen and give its buffer back.
+    fn destroy_surface(self: @&Server, id: u32)
+        match self.find(id)
+            Some(i) =>
+                var held: HeldSurface = self.held.remove(i)
+                let _ = self.scene.remove_surface(held.node)
+                let _ = held.shm.revoke()
+                self.redraw = true
+            None => print("prismd: destroy for unknown surface {id}\n")
 
     # Show another desktop, animating from the one shown. A switch that
     # arrives mid-switch starts from wherever the scene's active desktop is.
-    fn switch_to(self: @&Server, control: Control)
-        match SwitchTo.from_control(@control)
+    fn switch_to(self: @&Server, wire: @DesktopSwitch)
+        match SwitchTo.from_wire(wire)
             Some(message) =>
                 self.switch = Switch.begin(@&self.scene, message)
-                self.pending_frame = true
-            None => print("prismd: refused SwitchTo desktop {control.a} transition {control.b}\n")
+                self.redraw = true
+            None =>
+                let kind: u32 = wire.transition
+                print("prismd: refused SwitchTo desktop {wire.desktop} transition {kind}\n")
 
     # Put a surface on a desktop.
-    fn set_desktop(self: @&Server, control: Control)
-        match SetDesktop.from_control(@control)
-            Some(message) =>
-                if self.scene.set_desktop(message.surface() as u64, message.desktop())
-                    self.pending_frame = true
-                else
-                    print("prismd: SetDesktop for unknown surface {control.a}\n")
-            None => print("prismd: refused SetDesktop desktop {control.b}\n")
+    fn set_desktop(self: @&Server, wire: @SurfaceDesktop)
+        let message: SetDesktop = match SetDesktop.from_wire(wire)
+            Some(m) => m
+            None =>
+                print("prismd: refused SetDesktop desktop {wire.desktop}\n")
+                return
+        match self.find(message.surface())
+            Some(i) =>
+                if self.scene.set_desktop(self.held.get(i).node, message.desktop())
+                    self.redraw = true
+            None => print("prismd: SetDesktop for unknown surface {wire.surface}\n")
 
-    # The client drew a new frame into its buffer: repaint its area.
-    fn commit(self: @&Server, control: Control)
-        let node: u64 = control.a as u64
-        if self.scene.damage_surface(node)
-            self.pending_frame = true
-            self.pending_surface = control.a
-        else
-            print("prismd: commit for unknown surface {control.a}\n")
+    # Remember the serial the next Commit's FrameCallback echoes.
+    fn attach(self: @&Server, a: @Attach)
+        match self.find(a.surface)
+            Some(i) =>
+                let held: *HeldSurface = self.held.get_ptr(i)
+                if a.buffer != held.buffer
+                    print("prismd: surface {a.surface} attached buffer {a.buffer}, not its own\n")
+                    return
+                held.attached = Some(a.serial)
+            None => print("prismd: attach for unknown surface {a.surface}\n")
 
-    # Drop the client's surfaces: remove each from the scene and give its
-    # buffer back, taking it out of the list so the Shm it owns is released.
+    # The client drew a new frame into its buffer: repaint its area at the
+    # next tick and answer with that frame.
+    fn commit(self: @&Server, id: u32)
+        let i: i64 = match self.find(id)
+            Some(i) => i
+            None =>
+                print("prismd: commit for unknown surface {id}\n")
+                return
+        let held: *HeldSurface = self.held.get_ptr(i)
+        let serial: u32 = match held.attached
+            Some(s) => s
+            None =>
+                print("prismd: commit with nothing attached on surface {id}\n")
+                return
+        held.attached = None
+        if self.scene.damage_surface(held.node)
+            self.pending.push(FrameCallback { surface: id, serial: serial })
+
+    # The client is gone: drop its surfaces, giving each buffer back, and
+    # stop. One client is the whole session until a broker exists.
     fn disconnect(self: @&Server)
         while self.held.len() > 0
             var held: HeldSurface = self.held.pop()
@@ -275,20 +404,29 @@ impl Server
                 self.send_pointer(1)
             None => pass
 
+    # Track the modifiers, then send the key with the mask held after it.
     fn send_key(self: @&Server, event: InputEvent)
+        let pressed: bool = event.value != KEY_RELEASE
+        self.mods.apply(event.code as u32, pressed)
         match self.scene.focus()
             Some(_) =>
-                let down: u32 = if event.value == KEY_RELEASE then 0 else 1
-                self.send(Control.new(
-                    ServerOp.Key.code(), event.code as u32, 0, down, 0, 0))
+                self.send(ServerMessage.Key(Key {
+                    code: event.code as u32,
+                    mods: self.mods.mask(),
+                    pressed: pressed,
+                    repeat: event.value == KEY_REPEAT,
+                }))
             None => pass
 
     fn send_pointer(self: @&Server, pressed: u32)
         match self.scene.hit_test(self.pointer_x, self.pointer_y)
             Some(_) =>
-                self.send(Control.new(
-                    ServerOp.Pointer.code(), self.pointer_x as u32, self.pointer_y as u32,
-                    pressed, 0, 0))
+                self.send(ServerMessage.Pointer(Pointer {
+                    x: self.pointer_x as i32,
+                    y: self.pointer_y as i32,
+                    buttons: pressed,
+                    axis: 0,
+                }))
             None => pass
 
     fn clamp_pointer(self: @&Server)
@@ -296,23 +434,28 @@ impl Server
         self.pointer_y = clamp(self.pointer_y, 0, self.gop.height() - 1)
 
     # Repaint the damaged regions when a commit is waiting, log how long the
-    # frame took, and hand the client its frame callback.
+    # frame took, then hand each committed surface its frame callback and its
+    # buffer back: the composite has read the pixels.
     fn paint(self: @&Server)
         if self.switch.running()
             self.switch.advance(@&self.scene)
-            self.pending_frame = true
-        if not self.pending_frame
+            self.redraw = true
+        if not self.redraw and self.pending.len() == 0
             return
         let regions: u64 = self.scene.region_count()
         let start: Instant = Instant.now()
         composite(@&self.scene, @&self.gop)
         let micros: i64 = start.elapsed().as_micros()
         self.frame = self.frame + 1
-        self.pending_frame = false
+        self.redraw = false
         print("prismd: frame {self.frame} composite {micros}us regions {regions}\n")
         self.sample()
-        self.send(Control.new(
-            ServerOp.Frame.code(), self.pending_surface, self.frame, 0, 0, 0))
+        while self.pending.len() > 0
+            let done: FrameCallback = self.pending.remove(0)
+            self.send(ServerMessage.FrameCallback(done))
+            match self.find(done.surface)
+                Some(i) => self.send(ServerMessage.BufferRelease(self.held.get(i).buffer))
+                None => pass
 
     # Log the pixel at the first surface's top-left, so a boot gate can see
     # what reached the screen.
@@ -326,14 +469,17 @@ impl Server
         let b: u32 = px & 0xFF
         print("prismd: sample at {slot.x},{slot.y} rgb {r} {g} {b}\n")
 
-    fn send(self: @&Server, control: Control)
-        var msg: Message = Message.new(MSG_CONTROL)
-        put_control(@&msg, control)
-        match send(@self.endpoint, @msg)
-            Ok(_) => pass
-            Err(e) =>
-                print("prismd: send failed (errno {e.code()})\n")
-                self.running = false
+    # Queue `message` for the client; the tick's flush sends it.
+    fn send(self: @&Server, message: ServerMessage)
+        let _ = self.outbox.push(message)
+
+    # Send what the client's queue has room for. A full queue keeps the
+    # rest for the next tick; a closed one means the client is gone.
+    fn send_queued(self: @&Server)
+        match flush(@&self.outbox, @&self.client)
+            Flush.Drained => pass
+            Flush.Pending => pass
+            Flush.Gone => self.disconnect()
 
 # True when `e` is the empty-queue answer a poll always sees.
 fn drained(e: Errno) -> bool
@@ -341,13 +487,14 @@ fn drained(e: Errno) -> bool
         Again => true
         _ => false
 
-# The scene role `code` names, or None for a role the wire does not define.
-fn role_named(code: u32) -> Option<u32>
-    if code == ROLE_TOPLEVEL or code == ROLE_FULLSCREEN or code == ROLE_POPUP or
-       code == ROLE_LAYER or code == ROLE_CURSOR
-        Some(code)
-    else
-        None
+# The scene's number for a wire role.
+fn scene_role(role: Role) -> u32
+    match role
+        Role.Toplevel => ROLE_TOPLEVEL
+        Role.Fullscreen => ROLE_FULLSCREEN
+        Role.Popup => ROLE_POPUP
+        Role.Layer => ROLE_LAYER
+        Role.Cursor => ROLE_CURSOR
 
 # The GOP frame, waiting for init's display grant when it is not there yet.
 fn open_frame() -> Result<Gop, OpenError>
@@ -395,7 +542,11 @@ pub fn main() -> i32
     let endpoint: CapHandle = match read_granted(@stdin)
         Ok(h) => h
         Err(e) =>
-            print("prismd: no endpoint from init (errno {e.code()})\n")
+            match e
+                GrantError.NotGranted =>
+                    print("prismd: stdin is a terminal; init grants the endpoint\n")
+                GrantError.Read(errno) =>
+                    print("prismd: no endpoint from init (errno {errno.code()})\n")
             return 1
     var server: Server = Server.new(gop, endpoint)
     server.run()

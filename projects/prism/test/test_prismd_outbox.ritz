@@ -1,0 +1,81 @@
+# prismd/outbox: what prismd owes its client, held across a full queue.
+#
+# A fake sink takes a fixed number of messages per flush, as the kernel's
+# per-reader queue does, and the tests check what waits, what goes in
+# order, and what may be dropped.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+
+import api.display_protocol { FrameCallback, Key, Pointer, ServerMessage }
+import prismd.outbox { OUTBOX_INPUT_LIMIT, Flush, Outbox, SendError, Sink, flush }
+
+# A client queue with `room` free slots; it records what it took.
+struct FakeSink
+    room: i64
+    closed: bool
+    taken: Vec<ServerMessage>
+
+fn sink_with_room(room: i64) -> FakeSink
+    FakeSink { room: room, closed: false, taken: vec_new<ServerMessage>() }
+
+impl Sink for FakeSink
+    fn deliver(self: @&FakeSink, msg: ServerMessage) -> Result<(), SendError>
+        if self.closed
+            return Err(SendError.Gone)
+        if self.room <= 0
+            return Err(SendError.Full)
+        self.room -= 1
+        self.taken.push(msg)
+        Ok(())
+
+fn key(code: u32) -> ServerMessage
+    ServerMessage.Key(Key { code: code, mods: 0, pressed: true, repeat: false })
+
+fn callback(serial: u32) -> ServerMessage
+    ServerMessage.FrameCallback(FrameCallback { surface: 1, serial: serial })
+
+# The key code of `msg`, or 0 for a message that is not a Key.
+fn code_of(msg: ServerMessage) -> u32
+    match msg
+        ServerMessage.Key(k) => k.code
+        _ => 0
+
+[[test]]
+fn test_a_full_queue_keeps_the_rest_for_the_next_flush_in_order() -> i32
+    var outbox: Outbox = Outbox.new()
+    for code in 1..6
+        assert outbox.push(key(code as u32)), "a key is queued"
+    var sink: FakeSink = sink_with_room(2)
+    assert flush(@&outbox, @&sink) == Flush.Pending, "three did not fit"
+    assert outbox.len() == 3, "the three that did not fit wait"
+    sink.room = 16
+    assert flush(@&outbox, @&sink) == Flush.Drained, "the rest go out"
+    assert outbox.len() == 0, "nothing waits"
+    assert sink.taken.len() == 5, "every key arrived"
+    for i in 0..5
+        assert code_of(sink.taken.get(i)) == (i + 1) as u32, "in the order queued"
+    0
+
+[[test]]
+fn test_a_closed_client_is_gone_and_an_empty_outbox_is_drained() -> i32
+    var outbox: Outbox = Outbox.new()
+    var sink: FakeSink = sink_with_room(4)
+    assert flush(@&outbox, @&sink) == Flush.Drained, "nothing to send"
+    assert outbox.push(callback(1)), "queued"
+    sink.closed = true
+    assert flush(@&outbox, @&sink) == Flush.Gone, "the client's end is closed"
+    0
+
+[[test]]
+fn test_input_is_dropped_past_the_limit_but_a_frame_callback_never_is() -> i32
+    var outbox: Outbox = Outbox.new()
+    for i in 0..OUTBOX_INPUT_LIMIT
+        assert outbox.push(key(30)), "under the limit a key is queued"
+    assert not outbox.push(key(31)), "past the limit a key is dropped"
+    let motion = ServerMessage.Pointer(Pointer { x: 1, y: 2, buttons: 0, axis: 0 })
+    assert not outbox.push(motion), "and so is pointer motion"
+    assert outbox.push(callback(7)), "a frame callback always waits its turn"
+    assert outbox.push(ServerMessage.BufferRelease(1)), "and so does a release"
+    assert outbox.len() == OUTBOX_INPUT_LIMIT + 2, "only the input was dropped"
+    0

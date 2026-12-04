@@ -96,6 +96,30 @@ fn test_open_connects_and_creates_the_pane_surface() -> i32
     0
 
 [[test]]
+fn test_wait_configured_takes_the_size_and_keeps_the_event() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    assert not link.wait_configured(3), "no Configure yet"
+    let _queued: bool = link.channel().deliver(ServerMessage.Configure(Configure {
+        surface: 1, width: 1920, height: 1080, scale: 1, serial: 9,
+    }))
+    assert link.wait_configured(3), "the Configure arrived"
+    let size: Size = link.size()
+    assert size.width == 1920, "the configured width, not the one asked for"
+    assert size.height == 1080, "the configured height"
+    match link.poll()
+        Some(event) =>
+            match event
+                DisplayEvent.Configure(c) =>
+                    assert c.serial == 9, "the loop still sees the Configure to ack"
+                _ =>
+                    assert false, "the queued Configure comes first"
+        None =>
+            assert false, "the Configure stays queued"
+    0
+
+[[test]]
 fn test_a_configure_event_reaches_the_loop_and_is_acknowledged() -> i32
     let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
     var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
@@ -137,7 +161,9 @@ fn test_acquire_returns_the_granted_buffer_and_commit_attaches_damage() -> i32
     var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
     assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
     let _queued: bool = link.channel().deliver(ServerMessage.CreateBuffer(
-        CreateBuffer { buffer: 1, width: SURFACE_W, height: SURFACE_H, stride: stride }
+        CreateBuffer {
+            buffer: 1, width: SURFACE_W, height: SURFACE_H, stride: stride, handle: 0, bytes: 0,
+        }
     ))
     assert link.poll().is_none(), "a grant is not an event"
     let buffer = match link.acquire()
@@ -177,26 +203,56 @@ fn test_acquire_returns_the_granted_buffer_and_commit_attaches_damage() -> i32
     assert link.acquire().is_none(), "the compositor now owns the buffer"
     0
 
+# A link opened on a granted buffer that has committed one full frame; the
+# serial that frame's FrameCallback must echo.
+[[test_helper]]
+fn committed_once(link: @&DisplayLink<MockChannel, MockMemory>, stride: u32) -> u32
+    assert opens(link, Size.new(SURFACE_W, SURFACE_H))
+    let _granted: bool = link.channel().deliver(ServerMessage.CreateBuffer(
+        CreateBuffer {
+            buffer: 1, width: SURFACE_W, height: SURFACE_H, stride: stride, handle: 0, bytes: 0,
+        }
+    ))
+    let _drained: Option<DisplayEvent> = link.poll()
+    let damage: [1]Rect = [Rect.new(0, 0, SURFACE_W, SURFACE_H)]
+    match link.commit(1, @damage)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first frame commits"
+    match link.channel().sent_message(2)
+        Ok(msg) =>
+            match msg
+                ClientMessage.Attach(a) => a.serial
+                _ => 0
+        Err(_) => 0
+
+# Drain every event the link has queued.
+fn drain(link: @&DisplayLink<MockChannel, MockMemory>)
+    loop
+        match link.poll()
+            Some(_) => pass
+            None => break
+
 [[test]]
-fn test_a_release_makes_the_buffer_available_again() -> i32
+fn test_a_release_and_its_frame_callback_make_the_buffer_available_again() -> i32
     let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
     let stride: u32 = memory.stride()
     var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
-    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
-    let _granted: bool = link.channel().deliver(ServerMessage.CreateBuffer(
-        CreateBuffer { buffer: 1, width: SURFACE_W, height: SURFACE_H, stride: stride }
-    ))
-    let _drained: Option<DisplayEvent> = link.poll()
-    let buffer = match link.acquire()
-        Some(b) => b
-        None =>
-            assert false, "the buffer is idle"
-            return 1
-    let damage: [1]Rect = [Rect.new(0, 0, SURFACE_W, SURFACE_H)]
-    let _committed: bool = match link.commit(buffer.id(), @damage)
-        Ok(_) => true
-        Err(_) => false
+    let serial: u32 = committed_once(@&link, stride)
+    assert link.acquire().is_none(), "the committed buffer is the server's"
+    let _sampled: bool = link.channel().deliver(ServerMessage.FrameCallback(FrameCallback {
+        surface: 1, serial: serial,
+    }))
     let _released: bool = link.channel().deliver(ServerMessage.BufferRelease(1))
+    match link.poll()
+        Some(event) =>
+            match event
+                DisplayEvent.FrameCallback(echoed) =>
+                    assert echoed == serial, "the frame callback first"
+                _ =>
+                    assert false, "a FrameCallback event"
+        None =>
+            assert false, "the frame callback arrives"
     match link.poll()
         Some(event) =>
             match event
@@ -207,6 +263,71 @@ fn test_a_release_makes_the_buffer_available_again() -> i32
         None =>
             assert false, "the release arrives"
     assert link.acquire().is_some(), "the released buffer is idle again"
+    0
+
+[[test]]
+fn test_no_buffer_is_offered_while_a_frame_is_in_flight() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    let stride: u32 = memory.stride()
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    let serial: u32 = committed_once(@&link, stride)
+    let _released: bool = link.channel().deliver(ServerMessage.BufferRelease(1))
+    drain(@&link)
+    assert link.acquire().is_none(), "the frame is still in flight"
+    let _sampled: bool = link.channel().deliver(ServerMessage.FrameCallback(FrameCallback {
+        surface: 1, serial: serial,
+    }))
+    drain(@&link)
+    assert link.acquire().is_some(), "the frame landed and the buffer is idle"
+    0
+
+[[test]]
+fn test_a_refused_commit_leaves_the_buffer_idle() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    let stride: u32 = memory.stride()
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    let serial: u32 = committed_once(@&link, stride)
+    let _released: bool = link.channel().deliver(ServerMessage.BufferRelease(1))
+    drain(@&link)
+    let damage: [1]Rect = [Rect.new(0, 0, SURFACE_W, SURFACE_H)]
+    match link.commit(1, @damage)
+        Ok(_) =>
+            assert false, "one frame in flight per surface"
+        Err(e) =>
+            match e
+                DisplayError.Busy => pass
+                _ =>
+                    assert false, "Busy: the frame in flight"
+    let _sampled: bool = link.channel().deliver(ServerMessage.FrameCallback(FrameCallback {
+        surface: 1, serial: serial,
+    }))
+    drain(@&link)
+    match link.acquire()
+        Some(buffer) =>
+            match link.commit(buffer.id(), @damage)
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "the buffer commits once the frame lands"
+        None =>
+            assert false, "the refused buffer is idle"
+    0
+
+[[test]]
+fn test_a_failed_attach_send_leaves_the_buffer_idle() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    let stride: u32 = memory.stride()
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    let _granted: bool = link.channel().deliver(ServerMessage.CreateBuffer(
+        CreateBuffer {
+            buffer: 1, width: SURFACE_W, height: SURFACE_H, stride: stride, handle: 0, bytes: 0,
+        }
+    ))
+    drain(@&link)
+    link.channel().refuse()
+    let damage: [1]Rect = [Rect.new(0, 0, SURFACE_W, SURFACE_H)]
+    assert link.commit(1, @damage).is_err(), "the channel refused the frame"
+    assert link.acquire().is_some(), "the buffer never left this process"
     0
 
 [[test]]
@@ -232,7 +353,9 @@ fn test_a_commit_on_a_closed_channel_reports_closed() -> i32
     var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
     assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
     let _granted: bool = link.channel().deliver(ServerMessage.CreateBuffer(
-        CreateBuffer { buffer: 1, width: SURFACE_W, height: SURFACE_H, stride: stride }
+        CreateBuffer {
+            buffer: 1, width: SURFACE_W, height: SURFACE_H, stride: stride, handle: 0, bytes: 0,
+        }
     ))
     let _drained: Option<DisplayEvent> = link.poll()
     link.channel().refuse()
@@ -313,7 +436,7 @@ fn test_a_frame_renders_into_the_granted_buffer_and_commits() -> i32
         let _changed: bool = app.pump()
         sleep_ms(POLL_MS)
     let _granted: bool = link.channel().deliver(ServerMessage.CreateBuffer(
-        CreateBuffer { buffer: 1, width: 440, height: 92, stride: stride }
+        CreateBuffer { buffer: 1, width: 440, height: 92, stride: stride, handle: 0, bytes: 0 }
     ))
     let _configured: bool = link.channel().deliver(ServerMessage.Configure(Configure {
         surface: 1, width: 440, height: 92, scale: 1, serial: 2,
@@ -416,7 +539,9 @@ fn test_a_frame_callback_reaches_the_loop_after_a_commit() -> i32
     var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
     assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
     let _granted: bool = link.channel().deliver(ServerMessage.CreateBuffer(
-        CreateBuffer { buffer: 1, width: SURFACE_W, height: SURFACE_H, stride: stride }
+        CreateBuffer {
+            buffer: 1, width: SURFACE_W, height: SURFACE_H, stride: stride, handle: 0, bytes: 0,
+        }
     ))
     let _drained: Option<DisplayEvent> = link.poll()
     let damage: [1]Rect = [Rect.new(0, 0, SURFACE_W, SURFACE_H)]
