@@ -9,15 +9,19 @@
 # objects with the start object. A [[lib]] compiles each of its modules to
 # an object, then src.archive writes them into `lib<name>.a`.
 #
-# The plan is data (plan_build), so a host test pins every argv;
-# Plan.run starts each step with this process's stdio and stops at the
-# first that fails, then writes the planned archives, printing the host
-# build's progress lines (src.guest_progress) as it goes.
+# The plan is data (plan_build), so a host test pins every argv. Each step
+# names the file it writes, the files it reads and the steps that make them:
+# a compile reads its module's import closure, so an edit recompiles the
+# modules that import the edited file, transitively, and no others.
+# Plan.stale_steps says which steps must run; Plan.run starts those with
+# this process's stdio, `jobs` at a time, each once the steps it follows
+# have finished, then writes each archive a rebuilt object is part of,
+# printing the host build's progress lines (src.guest_progress) as it goes.
 
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
 import ritzlib.fmt
-import ritzlib.fs { mkdir_all, path_basename, path_join }
+import ritzlib.fs { mkdir_all, path_basename, path_join, stat, unlink }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -28,7 +32,7 @@ import lib.manifest_sources { discover_sources, resolve_entry_point }
 import lib.manifest_types { Bin, Lib, OnlyFor, Package, span_at, string_at }
 import src.archive { ArchiveError, write_archive }
 import src.guest_progress { Progress }
-import src.imports { import_closure }
+import src.imports { ImportGraph }
 
 const GUEST_TRIPLE: StrView = "x86_64-unknown-none"
 const GUEST_OS: StrView = "harland"
@@ -58,18 +62,14 @@ pub fn harland_toolchain() -> Toolchain
 pub struct Step
     label: String           # what it makes, for the progress line
     argv: Vec<String>
+    output: String          # the file it writes
+    inputs: Vec<String>     # the files it reads: a newer one makes `output` stale
+    after: Vec<i64>         # the steps that make its inputs, by index
 
 impl Step
     # The program this step runs.
     pub fn program(self: @Step) -> StrView
         string_at(@self.argv, 0)
-
-    # The file this step writes: the argument after its `-o`.
-    pub fn writes(self: @Step) -> Option<StrView>
-        for i in 1..self.argv.len
-            if string_at(@self.argv, i - 1).eq("-o")
-                return Some(string_at(@self.argv, i))
-        None
 
 # One archive the build writes after its steps: `lib<name>.a` and the
 # object files, in the order they were compiled.
@@ -144,28 +144,30 @@ pub fn plan_build(pkg: @Package, tools: @Toolchain) -> Result<Plan, PlanError>
         programs: vec_new<String>(),
         archives: vec_new<Archive>(),
     }
+    var graph: ImportGraph = ImportGraph.new(tools.ritz_path)
     for i in 0..bins.len
-        plan_bin(@&plan, span_at<Bin>(@bins, i), pkg.dir(), tools)?
+        plan_bin(@&plan, @&graph, span_at<Bin>(@bins, i), pkg.dir(), tools)?
     for i in 0..libs.len
-        plan_lib(@&plan, span_at<Lib>(@libs, i), pkg.dir(), tools)
+        plan_lib(@&plan, @&graph, span_at<Lib>(@libs, i), pkg.dir(), tools)
     Ok(plan)
 
 # Compile and assemble each module of one [[bin]]'s import closure, then
 # link the objects. A module another target already planned is not planned
 # twice.
-fn plan_bin(plan: @&Plan, bin: @Bin, pkg_dir: StrView, tools: @Toolchain) -> Result<(), PlanError>
+fn plan_bin(plan: @&Plan, graph: @&ImportGraph, bin: @Bin, pkg_dir: StrView,
+            tools: @Toolchain) -> Result<(), PlanError>
     let name: StrView = bin.name()
     if not bin.target_os().eq(GUEST_OS)
         return Err(PlanError.NotForHarland(name))
     let source: String = match bin_source(bin, pkg_dir)
         Some(path) => path
         None => return Err(PlanError.NoEntry(name))
-    let modules: Vec<String> = import_closure(source.as_view(), tools.ritz_path)
+    let modules: Vec<String> = graph.closure(source.as_view())
     var objects: Vec<String> = vec_new<String>()
     for i in 0..modules.len
         let module: StrView = modules[i].as_view()
         let stem: String = object_stem(module, pkg_dir, tools.ritz_path)
-        objects.push(plan_module(plan, module, stem.as_view(), tools))
+        objects.push(plan_module(plan, graph, module, stem.as_view(), tools))
 
     let program: String = out_path(plan, name, "")
     var link: Vec<String> = vec_new<String>()
@@ -177,16 +179,29 @@ fn plan_bin(plan: @&Plan, bin: @Bin, pkg_dir: StrView, tools: @Toolchain) -> Res
     link.push(string_from("-o"))
     link.push(string_from(program.as_view()))
     link.push(string_from(tools.start_object))
+    var inputs: Vec<String> = vec_new<String>()
+    inputs.push(string_from(tools.linker))
+    inputs.push(string_from(tools.linker_script))
+    inputs.push(string_from(tools.start_object))
+    var after: Vec<i64> = vec_new<i64>()
     for i in 0..objects.len
-        link.push(string_from(objects[i].as_view()))
-    plan.steps.push(Step { label: label("link", name), argv: link })
+        let object: StrView = objects[i].as_view()
+        link.push(string_from(object))
+        inputs.push(string_from(object))
+        match plan.step_making(object)
+            Some(k) => after.push(k)
+            None => pass
+    plan.steps.push(Step {
+        label: label("link", name), argv: link,
+        output: string_from(program.as_view()), inputs: inputs, after: after,
+    })
     plan.programs.push(program)
     Ok(())
 
 # Compile and assemble each module of one [[lib]], then plan the archive
 # that holds them. A module an `only_for` entry names for another OS is not
 # built.
-fn plan_lib(plan: @&Plan, lib: @Lib, pkg_dir: StrView, tools: @Toolchain)
+fn plan_lib(plan: @&Plan, graph: @&ImportGraph, lib: @Lib, pkg_dir: StrView, tools: @Toolchain)
     let files: Vec<String> = discover_sources(pkg_dir, lib.sources())
     var objects: Vec<String> = vec_new<String>()
     for i in 0..files.len
@@ -194,7 +209,7 @@ fn plan_lib(plan: @&Plan, lib: @Lib, pkg_dir: StrView, tools: @Toolchain)
         if excluded_for_os(lib, source, pkg_dir)
             continue
         let stem: String = object_stem(source, pkg_dir, tools.ritz_path)
-        objects.push(plan_module(plan, source, stem.as_view(), tools))
+        objects.push(plan_module(plan, graph, source, stem.as_view(), tools))
     var name: String = string_from("lib")
     name.push_str(lib.name())
     name.push_str(ARCHIVE_SUFFIX)
@@ -219,21 +234,16 @@ fn excluded_for_os(lib: @Lib, source: StrView, pkg_dir: StrView) -> bool
 
 # The steps that make `source`'s object, `<out_dir>/<stem>.o`, unless they
 # are planned already. Returns the object's path.
-fn plan_module(plan: @&Plan, source: StrView, stem: StrView, tools: @Toolchain) -> String
+fn plan_module(plan: @&Plan, graph: @&ImportGraph, source: StrView, stem: StrView,
+               tools: @Toolchain) -> String
     let ll: String = out_path(plan, stem, ".ll")
     let obj: String = out_path(plan, stem, ".o")
-    if not makes(plan, obj.as_view())
-        plan.steps.push(compile_step(source, ll.as_view(), stem, tools))
-        plan.steps.push(assemble_step(ll.as_view(), obj.as_view(), stem, tools))
+    if plan.step_making(obj.as_view()).is_none()
+        let closure: Vec<String> = graph.closure(source)
+        plan.steps.push(compile_step(source, @closure, ll.as_view(), stem, tools))
+        let compile: i64 = plan.steps.len - 1
+        plan.steps.push(assemble_step(ll.as_view(), obj.as_view(), stem, compile, tools))
     obj
-
-# True when some step of `plan` already writes `out` (its last argument).
-fn makes(plan: @Plan, out: StrView) -> bool
-    for i in 0..plan.steps.len
-        let argv: @Vec<String> = @plan.steps[i].argv
-        if string_at(argv, argv.len - 1).eq(out)
-            return true
-    false
 
 # An object's name: the module's path below the package or the ritz path,
 # `src/a/b.ritz` -> `src.a.b`, `ritzlib/fmt.ritz` -> `ritzlib.fmt`, so two
@@ -265,7 +275,9 @@ fn bin_source(bin: @Bin, pkg_dir: StrView) -> Option<String>
                 Some(rel) => Some(path_join(pkg_dir, rel))
                 None => None
 
-fn compile_step(source: StrView, ll: StrView, stem: StrView, tools: @Toolchain) -> Step
+# Compile `source`, which reads each file of `closure`, to `ll`.
+fn compile_step(source: StrView, closure: @Vec<String>, ll: StrView, stem: StrView,
+                tools: @Toolchain) -> Step
     var argv: Vec<String> = vec_new<String>()
     argv.push(string_from(tools.compiler))
     argv.push(string_from(source))
@@ -277,16 +289,32 @@ fn compile_step(source: StrView, ll: StrView, stem: StrView, tools: @Toolchain) 
     argv.push(string_from(GUEST_OS))
     argv.push(string_from("-I"))
     argv.push(string_from(tools.ritz_path))
-    Step { label: label("compile", stem), argv: argv }
+    var inputs: Vec<String> = vec_new<String>()
+    inputs.push(string_from(tools.compiler))
+    for i in 0..closure.len
+        inputs.push(string_from(closure[i].as_view()))
+    Step {
+        label: label("compile", stem), argv: argv,
+        output: string_from(ll), inputs: inputs, after: vec_new<i64>(),
+    }
 
-fn assemble_step(ll: StrView, obj: StrView, stem: StrView, tools: @Toolchain) -> Step
+# Assemble `ll`, which step `compile` makes, to `obj`.
+fn assemble_step(ll: StrView, obj: StrView, stem: StrView, compile: i64, tools: @Toolchain) -> Step
     var argv: Vec<String> = vec_new<String>()
     argv.push(string_from(tools.assembler))
     argv.push(string_from("-c"))
     argv.push(string_from(ll))
     argv.push(string_from("-o"))
     argv.push(string_from(obj))
-    Step { label: label("assemble", stem), argv: argv }
+    var inputs: Vec<String> = vec_new<String>()
+    inputs.push(string_from(tools.assembler))
+    inputs.push(string_from(ll))
+    var after: Vec<i64> = vec_new<i64>()
+    after.push(compile)
+    Step {
+        label: label("assemble", stem), argv: argv,
+        output: string_from(obj), inputs: inputs, after: after,
+    }
 
 # A [[lib]]'s target name, as the host build names it: `libgreet.a` ->
 # `libgreet`.
@@ -317,40 +345,144 @@ fn label(verb: StrView, what: StrView) -> String
     format_into(@&out, "{verb} {what}")
     out
 
+const NANOS_PER_SEC: i64 = 1000000000
+
+# What a successful Plan.run did.
+pub struct RunReport
+    ran: Vec<bool>                  # each step: false when its output was current
+    archives_written: Vec<bool>     # each archive: false when it was current
+
+impl RunReport
+    # How many steps ran.
+    pub fn steps_run(self: @RunReport) -> i64
+        var n: i64 = 0
+        for ran in self.ran
+            if ran
+                n += 1
+        n
+
+    # How many steps were skipped because their output was current.
+    pub fn steps_reused(self: @RunReport) -> i64
+        self.ran.len - self.steps_run()
+
+# Where a step is in a run.
+enum StepState
+    Waiting
+    Running
+    Done                            # exited, or skipped as current
+
+# A started step and the process running it.
+struct Running
+    step: i64
+    child: Child
+
+# A step that has exited, and its exit code or why it was lost.
+struct Finished
+    step: i64
+    exit: Result<i32, Errno>
+
 impl Plan
-    # Make the output directory, then run each step in order with this
-    # process's stdin, stdout and stderr. Stops at the first step that does
-    # not exit 0; otherwise writes each planned archive. Prints a 🔨 line
-    # per step and archive and a ✓ line per program and archive made.
-    pub fn run(self: @Plan, progress: @&Progress) -> Result<(), RunError>
+    # The index of the step that writes `path`, if one does.
+    pub fn step_making(self: @Plan, path: StrView) -> Option<i64>
+        for i in 0..self.steps.len
+            if self.steps[i].output.as_view().eq(path)
+                return Some(i)
+        None
+
+    # Which steps must run, one bool per step: a step is stale when its
+    # output is missing, an input is newer than it, or a step it runs after
+    # is stale. An input that does not exist is not judged: running the
+    # step that reads it reports it.
+    pub fn stale_steps(self: @Plan) -> Vec<bool>
+        var stale: Vec<bool> = vec_new<bool>()
+        for i in 0..self.steps.len
+            stale.push(self.step_is_stale(i, @stale))
+        stale
+
+    # Step `i`'s staleness, given each earlier step's in `stale`.
+    fn step_is_stale(self: @Plan, i: i64, stale: @Vec<bool>) -> bool
+        let step: @Step = @self.steps[i]
+        let written: i64 = match modified(step.output.as_view())
+            Some(t) => t
+            None => return true
+        for k in step.after
+            if k < i and stale[k]
+                return true
+        for j in 0..step.inputs.len
+            match modified(step.inputs[j].as_view())
+                Some(t) =>
+                    if t > written
+                        return true
+                None => pass
+        false
+
+    # Make the output directory, then run each stale step with this
+    # process's stdin, stdout and stderr, at most `jobs` at once, each after
+    # the steps that make its inputs. Stops starting steps at the first that
+    # does not exit 0, waits for those still running, and returns that
+    # failure; a failed step's output is removed so that it is not taken
+    # for current. Otherwise writes each stale archive. `progress` gets a 🔨
+    # line per step and archive started, a ✓ line per program and archive
+    # made, and an up-to-date line for each one that was current.
+    pub fn run(self: @Plan, jobs: i64, progress: @&Progress) -> Result<RunReport, RunError>
         match mkdir_all(self.out_dir.as_view())
             Ok(_) => pass
             Err(e) => return Err(RunError.CreateFailed(self.out_dir.as_view(), e))
-        for i in 0..self.steps.len
-            let step: @Step = @self.steps[i]
-            progress.step(step.label.as_view())
-            var views: Vec<StrView> = vec_new<StrView>()
-            for j in 0..step.argv.len
-                views.push(step.argv[j].as_view())
-            let code: i32 = run_to_exit(step.program(), span_from_vec<StrView>(@views))?
-            if code != 0
-                return Err(RunError.Failed(step.program(), code))
-            match step.writes()
-                Some(made) =>
-                    if self.makes_program(made)
-                        progress.done(path_basename(made), made)
+        let stale: Vec<bool> = self.stale_steps()
+        var states: Vec<StepState> = vec_new<StepState>()
+        for i in 0..stale.len
+            states.push(if stale[i] then StepState.Waiting else StepState.Done)
+        var running: Vec<Running> = vec_new<Running>()
+        var failure: Option<RunError> = None
+        while true
+            if failure.is_none()
+                match self.start_ready(@&states, @&running, jobs, progress)
+                    Ok(_) => pass
+                    Err(e) => failure = Some(e)
+            if running.len == 0
+                break
+            let finished: Finished = reap_one(@&running)
+            states.set(finished.step, StepState.Done)
+            match self.check_exit(@finished)
+                Ok(_) => self.made(finished.step, progress)
+                Err(e) =>
+                    if failure.is_none()
+                        failure = Some(e)
+        match failure
+            Some(e) => return Err(e)
+            None => pass
+        for i in 0..self.programs.len
+            let program: StrView = self.programs[i].as_view()
+            match self.step_making(program)
+                Some(k) =>
+                    if not stale[k]
+                        progress.reused(path_basename(program), program)
                 None => pass
+
+        var written: Vec<bool> = vec_new<bool>()
         for i in 0..self.archives.len
             let archive: @Archive = @self.archives[i]
-            let file: StrView = path_basename(archive.path.as_view())
+            let path: StrView = archive.path.as_view()
+            let file: StrView = path_basename(path)
+            if not self.archive_is_stale(archive, @stale)
+                progress.reused(archive_target(file), path)
+                written.push(false)
+                continue
             var label: String = string_new()
             format_into(@&label, "archive {file}")
             progress.step(label.as_view())
-            match write_archive(archive.path.as_view(), @archive.members)
-                Ok(_) => pass
-                Err(e) => return Err(RunError.ArchiveFailed(archive.path.as_view(), e))
-            progress.done(archive_target(file), archive.path.as_view())
-        Ok(())
+            match write_archive(path, @archive.members)
+                Ok(_) => written.push(true)
+                Err(e) => return Err(RunError.ArchiveFailed(path, e))
+            progress.done(archive_target(file), path)
+        Ok(RunReport { ran: stale, archives_written: written })
+
+    # Report step `i`, which has just succeeded: a ✓ line when it links one
+    # of the plan's programs.
+    fn made(self: @Plan, i: i64, progress: @&Progress)
+        let output: StrView = self.steps[i].output.as_view()
+        if self.makes_program(output)
+            progress.done(path_basename(output), output)
 
     # True when `path` is one of the programs this plan links.
     fn makes_program(self: @Plan, path: StrView) -> bool
@@ -358,6 +490,103 @@ impl Plan
             if self.programs[i].eq(path)
                 return true
         false
+
+    # Start each waiting step whose inputs' steps are done, while fewer than
+    # `jobs` run.
+    fn start_ready(self: @Plan, states: @&Vec<StepState>, running: @&Vec<Running>,
+                   jobs: i64, progress: @Progress) -> Result<(), RunError>
+        for i in 0..self.steps.len
+            if running.len >= jobs
+                return Ok(())
+            match states[i]
+                Waiting =>
+                    if self.inputs_done(i, states)
+                        let step: @Step = @self.steps[i]
+                        progress.step(step.label.as_view())
+                        let child: Child = start_step(step)?
+                        running.push(Running { step: i, child: child })
+                        states.set(i, StepState.Running)
+                _ => pass
+        Ok(())
+
+    # True when every step that step `i` runs after is done.
+    fn inputs_done(self: @Plan, i: i64, states: @Vec<StepState>) -> bool
+        for k in self.steps[i].after
+            match states[k]
+                Done => pass
+                _ => return false
+        true
+
+    # Ok when `finished` exited 0; else its failure, with its output removed.
+    fn check_exit(self: @Plan, finished: @Finished) -> Result<(), RunError>
+        let step: @Step = @self.steps[finished.step]
+        let failure: RunError = match finished.exit
+            Ok(code) =>
+                if code == 0
+                    return Ok(())
+                RunError.Failed(step.program(), code)
+            Err(e) => RunError.Lost(step.program(), e)
+        # A step that failed before writing its output leaves nothing to remove.
+        match unlink(step.output.as_view())
+            Ok(_) => pass
+            Err(_) => pass
+        Err(failure)
+
+    # True when `archive` is missing, or one of its members was just
+    # rebuilt or is newer than it.
+    fn archive_is_stale(self: @Plan, archive: @Archive, ran: @Vec<bool>) -> bool
+        let written: i64 = match modified(archive.path.as_view())
+            Some(t) => t
+            None => return true
+        for i in 0..archive.members.len
+            let member: StrView = archive.members[i].as_view()
+            match self.step_making(member)
+                Some(k) =>
+                    if ran[k]
+                        return true
+                None => pass
+            match modified(member)
+                Some(t) =>
+                    if t > written
+                        return true
+                None => pass
+        false
+
+# `path`'s modification time in nanoseconds, or None when it has none to read.
+fn modified(path: StrView) -> Option<i64>
+    match stat(path)
+        Ok(st) => Some(st.st_mtime * NANOS_PER_SEC + st.st_mtime_ns)
+        Err(_) => None
+
+# Wait for one running step to exit and take it off `running`: one that has
+# exited already, else the oldest. `running` is not empty.
+fn reap_one(running: @&Vec<Running>) -> Finished
+    for i in 0..running.len
+        var candidate: Running = running.get(i)
+        match exit_if_done(@&candidate.child)
+            Some(exit) =>
+                running.remove_at(i)
+                return Finished { step: candidate.step, exit: exit }
+            None => pass
+    var oldest: Running = running.remove(0)
+    Finished { step: oldest.step, exit: oldest.child.wait() }
+
+# The child's exit code, or why it was lost, once it has exited; None while
+# it runs.
+fn exit_if_done(child: @&Child) -> Option<Result<i32, Errno>>
+    match child.try_wait()
+        Ok(exited) =>
+            match exited
+                Some(code) => Some(Ok(code))
+                None => None
+        Err(e) => Some(Err(e))
+
+# Start `step`'s program with its argv and this process's stdio.
+fn start_step(step: @Step) -> Result<Child, RunError>
+    var views: Vec<StrView> = vec_new<StrView>()
+    for j in 0..step.argv.len
+        views.push(step.argv[j].as_view())
+    spawn(step.program(), span_from_vec<StrView>(@views))
 
 # Run `program` with `args` after its own name and this process's stdio, and
 # return its exit code.
@@ -368,10 +597,14 @@ pub fn run_program(program: StrView, args: Span<StrView>) -> Result<i32, RunErro
     run_to_exit(program, span_from_vec<StrView>(@argv))
 
 fn run_to_exit(program: StrView, argv: Span<StrView>) -> Result<i32, RunError>
-    let cmd: Command = command(program, argv)
-    var child: Child = match cmd.spawn()
-        Ok(c) => c
-        Err(e) => return Err(RunError.CannotStart(program, e))
+    var child: Child = spawn(program, argv)?
     match child.wait()
         Ok(code) => Ok(code)
         Err(e) => Err(RunError.Lost(program, e))
+
+# Start `program` with `argv` and this process's stdio.
+fn spawn(program: StrView, argv: Span<StrView>) -> Result<Child, RunError>
+    let cmd: Command = command(program, argv)
+    match cmd.spawn()
+        Ok(c) => Ok(c)
+        Err(e) => Err(RunError.CannotStart(program, e))
