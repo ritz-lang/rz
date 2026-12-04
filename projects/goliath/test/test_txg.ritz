@@ -1,0 +1,569 @@
+# Transaction groups: the open, quiesce and sync cycle, the commit order,
+# deferred frees and what a failed or damaged write leaves
+# (docs/GOLIATH2_FORMAT.md section 8).
+#
+# What a sync committed is read back from the device, not from memory:
+# `newest_root` finds the newest verified uberblock and `tree_open` reads
+# the tree under it, believing each node only if its hash checks.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import cryptosec.hash { HashId }
+import goliath.format { BLOCK_SIZE }
+import goliath.ref { Edge, Laddr, HASH_ALG_DEFAULT, HASH_ALG_BLAKE2B }
+import goliath.node { TreeKind }
+import goliath.tree { Tree, Item, TreeError, StoreError, tree_new, tree_open, tree_get, tree_seek }
+import goliath.txg {
+    Groups, Committed, TxgError, FREE_DELAY, GROUP_INTERVAL_NS, groups_create, groups_open
+}
+import test.support.sim_device { SimDevice }
+import test.support.model {
+    Model, model_new, model_add_dataset, model_put, model_unlink, model_serialize
+}
+import test.support.tree_disk {
+    TreeDisk, TableSpace, DiskEvent, NODE_AREA, tree_disk_new, table_space, newest_root, disk_end
+}
+
+fn key_of(i: u64) -> Vec<u8>
+    var k: Vec<u8> = vec_zeroed<u8>(8)
+    for b in 0..8
+        k.set(b, ((i >> ((7 - b) * 8) as u64) & 255) as u8)
+    k
+
+fn value_of(i: u64, len: i64) -> Vec<u8>
+    var v: Vec<u8> = vec_zeroed<u8>(len)
+    for j in 0..len
+        v.set(j, ((i *% 31 +% j as u64) & 255) as u8)
+    v
+
+fn view(v: @Vec<u8>) -> [u8]
+    v[0..v.len()]
+
+fn same_bytes(a: @Vec<u8>, b: @Vec<u8>) -> bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if a.get(i) != b.get(i)
+            return false
+    true
+
+fn volume() -> Groups<TreeDisk, TableSpace>
+    groups_create(tree_disk_new(), table_space(disk_end()), TreeKind.Dataset, HashId.Blake3)
+
+[[test_helper]]
+fn put(g: @&Groups<TreeDisk, TableSpace>, i: u64, len: i64)
+    let k: Vec<u8> = key_of(i)
+    let v: Vec<u8> = value_of(i, len)
+    match g.insert(view(@k), view(@v))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "insert"
+
+[[test_helper]]
+fn drop_key(g: @&Groups<TreeDisk, TableSpace>, i: u64)
+    let k: Vec<u8> = key_of(i)
+    match g.remove(view(@k))
+        Ok(found) =>
+            assert found, "the key was there"
+        Err(_) =>
+            assert false, "remove"
+
+[[test_helper]]
+fn committed(g: @&Groups<TreeDisk, TableSpace>) -> Committed
+    match g.commit()
+        Ok(c) => c
+        Err(_) =>
+            assert false, "commit"
+            Committed { txg: 0, root: g.last_committed().unwrap().root }
+
+# The tree the newest uberblock on the device names.
+[[test_helper]]
+fn mounted(disk: @&TreeDisk) -> Tree
+    let last: Committed = match newest_root(disk)
+        Some(c) => c
+        None =>
+            assert false, "an uberblock verifies"
+            return tree_new(TreeKind.Dataset, HashId.Blake3, 1)
+    opened(disk, last)
+
+[[test_helper]]
+fn opened(disk: @&TreeDisk, at: Committed) -> Tree
+    match tree_open(disk, TreeKind.Dataset, HashId.Blake3, at.root, at.txg + 1)
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the committed tree opens"
+            tree_new(TreeKind.Dataset, HashId.Blake3, 1)
+
+# True when `t` holds key i with value_of(i, len).
+[[test_helper]]
+fn holds(t: @&Tree, disk: @&TreeDisk, i: u64, len: i64) -> bool
+    let k: Vec<u8> = key_of(i)
+    match tree_get(t, disk, view(@k))
+        Ok(found) =>
+            match found
+                Some(v) =>
+                    let want: Vec<u8> = value_of(i, len)
+                    same_bytes(@v, @want)
+                None => false
+        Err(_) =>
+            assert false, "every node on the path verifies"
+            false
+
+[[test_helper]]
+fn count_items(t: @&Tree, disk: @&TreeDisk) -> i64
+    var n: i64 = 0
+    var from: Vec<u8> = vec_new<u8>()
+    while true
+        match tree_seek(t, disk, view(@from))
+            Ok(next) =>
+                match next
+                    Some(item) =>
+                        n += 1
+                        from = item.key.clone()
+                        from.push(0)
+                    None =>
+                        return n
+            Err(_) =>
+                assert false, "every node of the scan verifies"
+                return n
+
+[[test]]
+fn test_txg_commit_writes_a_tree_the_device_reads_back() -> i32
+    var g = volume()
+    for i in 0..500
+        put(@&g, i, 200)
+    let c: Committed = committed(@&g)
+    assert c.txg == 1, "the first group is 1"
+    assert g.open_txg() == 2, "group 2 is open"
+    let disk: @&TreeDisk = g.device()
+    match newest_root(disk)
+        Some(found) =>
+            assert found.txg == 1, "the uberblock names group 1"
+        None =>
+            assert false, "an uberblock verifies"
+    var t: Tree = mounted(disk)
+    assert t.height() >= 1, "500 items of 200 bytes split"
+    for i in 0..500
+        assert holds(@&t, disk, i, 200), "every key is on the device"
+    assert count_items(@&t, disk) == 500, "and nothing else"
+    0
+
+[[test]]
+fn test_txg_open_group_takes_work_while_the_quiesced_one_syncs() -> i32
+    var g = volume()
+    put(@&g, 1, 50)
+    match g.quiesce()
+        Ok(txg) =>
+            assert txg == 1, "group 1 closes"
+        Err(_) =>
+            assert false, "quiesce"
+    match g.quiesced_txg()
+        Some(txg) =>
+            assert txg == 1, "group 1 waits to sync"
+        None =>
+            assert false, "a group is quiesced"
+    put(@&g, 2, 50)
+    drop_key(@&g, 1)
+    match g.sync()
+        Ok(c) =>
+            assert c.txg == 1, "group 1 committed"
+        Err(_) =>
+            assert false, "sync"
+    assert g.quiesced_txg().is_none(), "nothing waits"
+    let disk: @&TreeDisk = g.device()
+    var one: Tree = mounted(disk)
+    assert holds(@&one, disk, 1, 50), "group 1 has key 1"
+    assert not holds(@&one, disk, 2, 50), "group 2's insert is not in group 1"
+    let c2: Committed = committed(@&g)
+    assert c2.txg == 2, "group 2 committed"
+    var two: Tree = mounted(g.device())
+    assert holds(@&two, g.device(), 2, 50), "group 2 has key 2"
+    assert not holds(@&two, g.device(), 1, 50), "group 2 removed key 1"
+    0
+
+[[test]]
+fn test_txg_quiesce_refuses_a_second_closed_group() -> i32
+    var g = volume()
+    put(@&g, 1, 10)
+    match g.quiesce()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first quiesce"
+    match g.quiesce()
+        Ok(_) =>
+            assert false, "two groups closed at once"
+        Err(e) =>
+            match e
+                Busy => pass
+                _ =>
+                    assert false, "Busy"
+    0
+
+[[test]]
+fn test_txg_sync_without_a_quiesced_group_is_idle() -> i32
+    var g = volume()
+    match g.sync()
+        Ok(_) =>
+            assert false, "nothing was quiesced"
+        Err(e) =>
+            match e
+                Idle => pass
+                _ =>
+                    assert false, "Idle"
+    0
+
+[[test]]
+fn test_txg_sync_flushes_before_and_after_the_root() -> i32
+    var g = volume()
+    for i in 0..300
+        put(@&g, i, 200)
+    let before: i64 = g.device().log.len()
+    let c: Committed = committed(@&g)
+    let log: @Vec<DiskEvent> = @g.device().log
+    let n: i64 = log.len()
+    assert n - before >= 5, "nodes, a flush, the root and a flush"
+    match log[n - 1]
+        Flush => pass
+        _ =>
+            assert false, "the commit ends with a flush"
+    match log[n - 2]
+        Commit(txg) =>
+            assert txg == c.txg, "the root of the group synced"
+        _ =>
+            assert false, "the root is committed just before the last flush"
+    match log[n - 3]
+        Flush => pass
+        _ =>
+            assert false, "every node is flushed before the root is written"
+    for i in before..n - 3
+        match log[i]
+            NodeWrite => pass
+            _ =>
+                assert false, "only node writes come before the first flush"
+    0
+
+[[test]]
+fn test_txg_frees_wait_three_groups() -> i32
+    var g = volume()
+    put(@&g, 1, 10)
+    let first: Committed = committed(@&g)
+    put(@&g, 2, 10)
+    let changed: Committed = committed(@&g)
+    assert g.pending_frees() == 1, "group 2 freed group 1's root"
+    for k in 1..FREE_DELAY
+        committed(@&g)
+        assert g.space().released.len() == 0, "the free waits"
+    let applied: Committed = committed(@&g)
+    assert applied.txg == changed.txg + FREE_DELAY, "three groups after the free"
+    assert g.space().released.len() == 1, "and is applied then"
+    assert g.space().released.get(0) == first.root.hint.at.block, "the old root's block"
+    assert g.pending_frees() == 0, "nothing waits"
+    0
+
+# Group g removes the first half of group g-1's keys and adds 50 of its own:
+# the keys of group h, 100h..100h+49, survive from 100h+25 once h is past.
+fn expected_after(g: u64, i: u64) -> bool
+    let h: u64 = i / 100
+    let r: u64 = i % 100
+    if h < 1 or h > g or r >= 50
+        return false
+    h == g or r >= 25
+
+[[test]]
+fn test_txg_last_three_roots_stay_whole_while_blocks_are_reused() -> i32
+    var g = volume()
+    var roots: Vec<Committed> = vec_new<Committed>()
+    let groups: u64 = 12
+    for txg in 1..groups + 1
+        if txg > 1
+            for i in 0..25
+                drop_key(@&g, (txg - 1) * 100 + i)
+        for i in 0..50
+            put(@&g, txg * 100 + i, 700)
+        roots.push(committed(@&g))
+    assert g.space().released.len() > 0, "freed blocks were handed out again"
+    for back in 0..3
+        let at: Committed = roots.get(roots.len() - 1 - back)
+        let txg: u64 = groups - back as u64
+        assert at.txg == txg, "the roots are in group order"
+        var t: Tree = opened(g.device(), at)
+        var want: i64 = 0
+        for i in 0..(groups + 1) * 100
+            let expect: bool = expected_after(txg, i)
+            assert holds(@&t, g.device(), i, 700) == expect, "the root's state is its group's"
+            if expect
+                want += 1
+        assert count_items(@&t, g.device()) == want, "and nothing more"
+    0
+
+[[test]]
+fn test_txg_failed_sync_keeps_the_last_state_and_poisons() -> i32
+    var g = volume()
+    for i in 0..200
+        put(@&g, i, 300)
+    committed(@&g)
+    for i in 200..400
+        put(@&g, i, 300)
+    match g.quiesce()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "quiesce"
+    g.device().dev.set_write_budget(40)
+    match g.sync()
+        Ok(_) =>
+            assert false, "the device ran out of writes"
+        Err(e) =>
+            match e
+                Tree(te) =>
+                    match te
+                        Store(se) =>
+                            match se
+                                Io => pass
+                                OutOfRange =>
+                                    assert false, "Io"
+                        _ =>
+                            assert false, "Store"
+                _ =>
+                    assert false, "Tree"
+    let k: Vec<u8> = key_of(1)
+    match g.get(view(@k))
+        Ok(_) =>
+            assert false, "a poisoned volume answers nothing"
+        Err(e) =>
+            match e
+                Poisoned => pass
+                _ =>
+                    assert false, "Poisoned"
+    g.device().dev.set_write_budget(-1)
+    g.device().dev.power_loss()
+    let disk: @&TreeDisk = g.device()
+    match newest_root(disk)
+        Some(c) =>
+            assert c.txg == 1, "group 1 is still the newest state"
+        None =>
+            assert false, "an uberblock verifies"
+    var t: Tree = mounted(disk)
+    assert count_items(@&t, disk) == 200, "group 1's items and no others"
+    assert holds(@&t, disk, 199, 300), "the last key of group 1"
+    0
+
+[[test]]
+fn test_txg_open_continues_from_the_committed_root() -> i32
+    var g = volume()
+    for i in 0..300
+        put(@&g, i, 100)
+    let c: Committed = committed(@&g)
+    var disk: TreeDisk = tree_disk_new()
+    let copied: i64 = disk.dev.byte_count()
+    for b in 0..copied
+        disk.dev.cache.set(b, g.device().dev.cache.get(b))
+    let next_free: u64 = g.space().next
+    match groups_open(disk, table_space(disk_end()), TreeKind.Dataset, HashId.Blake3, c)
+        Ok(h) =>
+            var again: Groups<TreeDisk, TableSpace> = h
+            again.space().next = next_free
+            assert again.open_txg() == c.txg + 1, "the next group opens"
+            put(@&again, 1000, 100)
+            let c2: Committed = committed(@&again)
+            assert c2.txg == c.txg + 1, "it commits as the next group"
+            var t: Tree = mounted(again.device())
+            assert holds(@&t, again.device(), 1000, 100), "the new key"
+            assert holds(@&t, again.device(), 299, 100), "and the old ones"
+            assert count_items(@&t, again.device()) == 301, "every key once"
+        Err(_) =>
+            assert false, "the committed root opens"
+    0
+
+[[test]]
+fn test_txg_open_refuses_a_damaged_root() -> i32
+    var g = volume()
+    put(@&g, 1, 100)
+    let c: Committed = committed(@&g)
+    let byte: i64 = c.root.hint.at.block as i64 * BLOCK_SIZE + 40
+    g.device().dev.rot_byte(byte, 1)
+    match tree_open(g.device(), TreeKind.Dataset, HashId.Blake3, c.root, 2)
+        Ok(_) =>
+            assert false, "a rotted node is not believed"
+        Err(e) =>
+            match e
+                Damaged(at, fault) =>
+                    assert at.block == c.root.hint.at.block, "the node that failed"
+                    match fault
+                        Hash => pass
+                        _ =>
+                            assert false, "the bytes fail the Ref's hash"
+                _ =>
+                    assert false, "Damaged"
+    0
+
+[[test]]
+fn test_txg_open_refuses_a_place_that_points_elsewhere() -> i32
+    var g = volume()
+    put(@&g, 1, 100)
+    let one: Committed = committed(@&g)
+    put(@&g, 2, 100)
+    let two: Committed = committed(@&g)
+    var stale: Edge = two.root
+    stale.hint.at = one.root.hint.at
+    match tree_open(g.device(), TreeKind.Dataset, HashId.Blake3, stale, 3)
+        Ok(_) =>
+            assert false, "another valid node is not the one the Ref names"
+        Err(e) =>
+            match e
+                Damaged(_, fault) =>
+                    match fault
+                        Hash => pass
+                        _ =>
+                            assert false, "the other node fails this Ref's hash"
+                _ =>
+                    assert false, "Damaged"
+    match tree_open(g.device(), TreeKind.Chunk, HashId.Blake3, two.root, 3)
+        Ok(_) =>
+            assert false, "a dataset node is not a chunk-tree node"
+        Err(e) =>
+            match e
+                Damaged(_, fault) =>
+                    match fault
+                        Kind(k) =>
+                            assert k == TreeKind.Dataset as u8, "the kind the node has"
+                        _ =>
+                            assert false, "Kind"
+                _ =>
+                    assert false, "Damaged for the wrong tree kind"
+    0
+
+[[test]]
+fn test_txg_sync_without_space_fails_and_poisons() -> i32
+    let one_node: TableSpace = table_space(NODE_AREA + 4)
+    var g = groups_create(tree_disk_new(), one_node, TreeKind.Dataset, HashId.Blake3)
+    for i in 0..300
+        put(@&g, i, 200)
+    match g.commit()
+        Ok(_) =>
+            assert false, "one node's space holds a split tree"
+        Err(e) =>
+            match e
+                NoSpace => pass
+                _ =>
+                    assert false, "NoSpace"
+    match g.quiesce()
+        Ok(_) =>
+            assert false, "poisoned"
+        Err(e) =>
+            match e
+                Poisoned => pass
+                _ =>
+                    assert false, "Poisoned"
+    assert newest_root(g.device()).is_none(), "nothing was committed"
+    0
+
+[[test]]
+fn test_txg_group_closes_on_age_or_dirty_bytes() -> i32
+    var g = volume()
+    put(@&g, 1, 10)
+    assert not g.close_due(0), "a new group"
+    assert not g.close_due(GROUP_INTERVAL_NS - 1), "just under the interval"
+    assert g.close_due(GROUP_INTERVAL_NS), "the interval passed with a change"
+    committed(@&g)
+    assert not g.close_due(GROUP_INTERVAL_NS * 2), "a clean group never closes on age"
+    0
+
+# The model's files of one dataset, read back from the committed tree into
+# a new model: each item is a file, its key the path and its value the bytes.
+[[test_helper]]
+fn model_from_device(disk: @&TreeDisk) -> Model
+    var m: Model = model_new()
+    assert model_add_dataset(@&m, "home"), "the dataset"
+    var t: Tree = mounted(disk)
+    var from: Vec<u8> = vec_new<u8>()
+    while true
+        match tree_seek(@&t, disk, view(@from))
+            Ok(next) =>
+                match next
+                    Some(item) =>
+                        let data: [u8] = view(@item.value)
+                        assert model_put(@&m, "home", item.key.as_view(), data), "a file"
+                        from = item.key.clone()
+                        from.push(0)
+                    None =>
+                        return m
+            Err(_) =>
+                assert false, "every node verifies"
+                return m
+
+fn path_of(i: i64) -> Vec<u8>
+    var p: Vec<u8> = vec_new<u8>()
+    p.push_view("/f")
+    p.push((48 + i / 10) as u8)
+    p.push((48 + i % 10) as u8)
+    p
+
+[[test_helper]]
+fn both_put(m: @&Model, g: @&Groups<TreeDisk, TableSpace>, i: i64, len: i64)
+    let path: Vec<u8> = path_of(i)
+    let data: Vec<u8> = value_of(i as u64, len)
+    assert model_put(m, "home", path.as_view(), view(@data)), "model put"
+    match g.insert(view(@path), view(@data))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "tree insert"
+
+[[test]]
+fn test_txg_committed_tree_is_the_model_byte_for_byte() -> i32
+    var m: Model = model_new()
+    assert model_add_dataset(@&m, "home"), "the dataset"
+    var g = volume()
+    for i in 0..40
+        both_put(@&m, @&g, i, 75 * i)
+    committed(@&g)
+    let first: Vec<u8> = model_serialize(@m)
+    let read: Model = model_from_device(g.device())
+    let got: Vec<u8> = model_serialize(@read)
+    assert same_bytes(@got, @first), "the device holds the model's state"
+    for i in 0..40
+        if i % 3 == 0
+            both_put(@&m, @&g, i, 3000 - i)
+        if i % 7 == 1
+            let path: Vec<u8> = path_of(i)
+            assert model_unlink(@&m, "home", path.as_view()), "model unlink"
+            match g.remove(view(@path))
+                Ok(found) =>
+                    assert found, "the file was in the tree"
+                Err(_) =>
+                    assert false, "tree remove"
+    committed(@&g)
+    let second: Vec<u8> = model_serialize(@m)
+    let again: Model = model_from_device(g.device())
+    let got_again: Vec<u8> = model_serialize(@again)
+    assert same_bytes(@got_again, @second), "and again after overwrites and unlinks"
+    0
+
+[[test]]
+fn test_txg_a_key_below_every_separator_reads_back_from_the_device() -> i32
+    var g = volume()
+    for i in 1000..2000
+        put(@&g, i, 300)
+    committed(@&g)
+    for i in 0..10
+        put(@&g, i, 300)
+    committed(@&g)
+    var t: Tree = mounted(g.device())
+    assert holds(@&t, g.device(), 0, 300), "the lowest key"
+    assert count_items(@&t, g.device()) == 1010, "each first key is not below its separator"
+    0
+
+[[test]]
+fn test_txg_hashes_new_nodes_with_the_pool_hash_and_reads_blake2b() -> i32
+    var g = volume()
+    put(@&g, 1, 100)
+    let c: Committed = committed(@&g)
+    assert c.root.want.hash_alg == HASH_ALG_DEFAULT, "new nodes take the pool's hash id"
+    let space: TableSpace = table_space(disk_end())
+    var old = groups_create(tree_disk_new(), space, TreeKind.Dataset, HashId.Blake2b)
+    for i in 0..300
+        put(@&old, i, 200)
+    let c1: Committed = committed(@&old)
+    assert c1.root.want.hash_alg == HASH_ALG_BLAKE2B, "a BLAKE2b tree names hash id 1"
+    var t: Tree = mounted(old.device())
+    assert count_items(@&t, old.device()) == 300, "and still reads back"
+    0

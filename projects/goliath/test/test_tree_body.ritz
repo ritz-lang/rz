@@ -1,0 +1,231 @@
+# The tree node body: leaf and branch items, their order and their limits
+# (docs/GOLIATH2_FORMAT.md section 5).
+
+import ritzlib.cmp { Ordering }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.strview { StrView }
+import goliath.format { FormatError, hash256_zero }
+import goliath.ref { Ref, Place, Laddr, Txg, Codec, PLACE_SIZE, HASH_ALG_BLAKE2B, place_encode }
+import goliath.tree_body {
+    BodyError, LeafEntry, BranchEntry, TREE_KEY_MAX, TREE_ITEM_MAX, LEAF_ITEM_HEAD, key_order,
+    leaf_item_len, branch_item_len, leaf_value_max, encode_leaf_item, encode_branch_item,
+    decode_leaf_body, decode_branch_body
+}
+
+fn bytes_of(text: StrView) -> [u8]
+    Span<u8> { ptr: text.ptr, len: text.len }
+
+fn a_ref(len: u32) -> Ref
+    var h = hash256_zero()
+    h.bytes[0] = 7
+    Ref {
+        hash: h,
+        stored_len: len,
+        logical_len: len,
+        codec: Codec.Raw,
+        hash_alg: HASH_ALG_BLAKE2B,
+        flags: 0,
+        key_index: 0,
+        counter: 0,
+    }
+
+[[test_helper]]
+fn leaf_refused(body: @Vec<u8>, places: @Vec<u8>, count: i64) -> BodyError
+    match decode_leaf_body(body[0..body.len()], places[0..places.len()], count)
+        Ok(_) =>
+            assert false, "the leaf body was accepted"
+            BodyError.Trailing
+        Err(e) => e
+
+[[test]]
+fn test_key_order_is_bytewise_with_prefixes_first() -> i32
+    assert key_order(bytes_of("a"), bytes_of("b")) == Ordering.Less, "a < b"
+    assert key_order(bytes_of("b"), bytes_of("a")) == Ordering.Greater, "b > a"
+    assert key_order(bytes_of("ab"), bytes_of("ab")) == Ordering.Equal, "equal"
+    assert key_order(bytes_of("ab"), bytes_of("abc")) == Ordering.Less, "a prefix sorts first"
+    assert key_order(bytes_of(""), bytes_of("a")) == Ordering.Less, "the empty key sorts first"
+    var hi: [1]u8 = [200]
+    assert key_order(bytes_of("z"), @hi) == Ordering.Less, "bytes compare unsigned"
+    0
+
+[[test]]
+fn test_tree_body_limits_follow_the_quarter_node_rule() -> i32
+    assert TREE_ITEM_MAX == 4096, "a quarter of a 16 KiB node"
+    assert leaf_item_len(3, 5) == 12, "4-byte head, key, value"
+    assert branch_item_len(17) == 75, "2-byte head, key, 56-byte Ref"
+    assert leaf_value_max(17) == 4096 - 24 - 4 - 17, "an item and its Place fit the quarter"
+    0
+
+[[test]]
+fn test_leaf_body_roundtrips_items_as_views() -> i32
+    var body = vec_new<u8>()
+    encode_leaf_item(@&body, bytes_of("apple"), bytes_of("red"))
+    encode_leaf_item(@&body, bytes_of("kiwi"), bytes_of(""))
+    assert body.len() == leaf_item_len(5, 3) + leaf_item_len(4, 0), "body length"
+    assert body.get(0) == 5, "key length, little-endian"
+    assert body.get(2) == 3, "value length"
+    assert body.get(4) == 97, "the key follows the head"
+    var places = vec_zeroed<u8>(2 * PLACE_SIZE)
+    match decode_leaf_body(body[0..body.len()], places[0..places.len()], 2)
+        Ok(items) =>
+            assert items.len() == 2, "two items"
+            assert key_order(items[0].key, bytes_of("apple")) == Ordering.Equal, "first key"
+            assert key_order(items[0].value, bytes_of("red")) == Ordering.Equal, "first value"
+            assert key_order(items[1].key, bytes_of("kiwi")) == Ordering.Equal, "second key"
+            assert items[1].value.len == 0, "an empty value"
+        Err(_) =>
+            assert false, "the leaf body decodes"
+    0
+
+[[test]]
+fn test_branch_body_roundtrips_refs_and_places() -> i32
+    var body = vec_new<u8>()
+    let r: Ref = a_ref(100)
+    match encode_branch_item(@&body, bytes_of("k1"), @r)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "encode"
+    var places = vec_zeroed<u8>(PLACE_SIZE)
+    let p: Place = Place { at: Laddr { block: 77 }, born: Txg { raw: 3 }, written: Txg { raw: 4 } }
+    match place_encode(@p, places[0..PLACE_SIZE])
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "place"
+    match decode_branch_body(body[0..body.len()], places[0..places.len()], 1)
+        Ok(items) =>
+            assert items.len() == 1, "one item"
+            assert key_order(items[0].key, bytes_of("k1")) == Ordering.Equal, "key"
+            assert items[0].want.stored_len == 100, "the Ref"
+            assert items[0].want.hash.bytes[0] == 7, "the Ref's hash"
+            assert items[0].hint.at.block == 77, "the Place"
+            assert items[0].hint.written.raw == 4, "the Place's group"
+        Err(_) =>
+            assert false, "the branch body decodes"
+    0
+
+[[test]]
+fn test_leaf_body_refuses_keys_out_of_order() -> i32
+    var body = vec_new<u8>()
+    encode_leaf_item(@&body, bytes_of("b"), bytes_of("1"))
+    encode_leaf_item(@&body, bytes_of("a"), bytes_of("2"))
+    var places = vec_zeroed<u8>(2 * PLACE_SIZE)
+    match leaf_refused(@body, @places, 2)
+        KeyOrder(i) =>
+            assert i == 1, "the second item is at fault"
+        _ =>
+            assert false, "KeyOrder"
+    var dup = vec_new<u8>()
+    encode_leaf_item(@&dup, bytes_of("a"), bytes_of("1"))
+    encode_leaf_item(@&dup, bytes_of("a"), bytes_of("2"))
+    match leaf_refused(@dup, @places, 2)
+        KeyOrder(i) =>
+            assert i == 1, "a repeated key"
+        _ =>
+            assert false, "KeyOrder for a repeat"
+    0
+
+[[test]]
+fn test_leaf_body_refuses_an_item_past_the_body() -> i32
+    var body = vec_new<u8>()
+    encode_leaf_item(@&body, bytes_of("key"), bytes_of("value"))
+    body.truncate(body.len() - 1)
+    var places = vec_zeroed<u8>(PLACE_SIZE)
+    match leaf_refused(@body, @places, 1)
+        PastBody(i) =>
+            assert i == 0, "item 0"
+        _ =>
+            assert false, "PastBody"
+    var head_only = vec_zeroed<u8>(2)
+    match leaf_refused(@head_only, @places, 1)
+        PastBody(i) =>
+            assert i == 0, "a head cut short"
+        _ =>
+            assert false, "PastBody for a short head"
+    0
+
+[[test]]
+fn test_leaf_body_refuses_trailing_bytes() -> i32
+    var body = vec_new<u8>()
+    encode_leaf_item(@&body, bytes_of("key"), bytes_of("value"))
+    body.push(0)
+    var places = vec_zeroed<u8>(PLACE_SIZE)
+    match leaf_refused(@body, @places, 1)
+        Trailing => pass
+        _ =>
+            assert false, "Trailing"
+    0
+
+[[test]]
+fn test_leaf_body_refuses_long_keys_and_big_items() -> i32
+    var places = vec_zeroed<u8>(PLACE_SIZE)
+    var long_key = vec_zeroed<u8>(LEAF_ITEM_HEAD + TREE_KEY_MAX + 1)
+    long_key.set(0, ((TREE_KEY_MAX + 1) & 255) as u8)
+    long_key.set(1, ((TREE_KEY_MAX + 1) >> 8) as u8)
+    match leaf_refused(@long_key, @places, 1)
+        KeyTooLong(i) =>
+            assert i == 0, "item 0"
+        _ =>
+            assert false, "KeyTooLong"
+    let too_big: i64 = leaf_value_max(1) + 1
+    var big = vec_zeroed<u8>(leaf_item_len(1, too_big))
+    big.set(0, 1)
+    big.set(2, (too_big & 255) as u8)
+    big.set(3, (too_big >> 8) as u8)
+    match leaf_refused(@big, @places, 1)
+        TooBig(i) =>
+            assert i == 0, "item 0"
+        _ =>
+            assert false, "TooBig"
+    0
+
+[[test]]
+fn test_leaf_body_refuses_a_place_without_a_ref() -> i32
+    var body = vec_new<u8>()
+    encode_leaf_item(@&body, bytes_of("key"), bytes_of("value"))
+    var places = vec_zeroed<u8>(PLACE_SIZE)
+    places.set(3, 1)
+    match leaf_refused(@body, @places, 1)
+        PlaceNotZero(i) =>
+            assert i == 0, "item 0"
+        _ =>
+            assert false, "PlaceNotZero"
+    0
+
+[[test]]
+fn test_branch_body_refuses_a_bad_ref() -> i32
+    var body = vec_new<u8>()
+    let r: Ref = a_ref(100)
+    match encode_branch_item(@&body, bytes_of("k"), @r)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "encode"
+    body.set(2 + 1 + 40, 9)
+    var places = vec_zeroed<u8>(PLACE_SIZE)
+    match decode_branch_body(body[0..body.len()], places[0..places.len()], 1)
+        Ok(_) =>
+            assert false, "an unknown codec in the Ref"
+        Err(e) =>
+            match e
+                Format(f) =>
+                    match f
+                        BadCodec(c) =>
+                            assert c == 9, "the codec byte"
+                        _ =>
+                            assert false, "BadCodec"
+                _ =>
+                    assert false, "Format"
+    var cut = vec_new<u8>()
+    match encode_branch_item(@&cut, bytes_of("k"), @r)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "encode"
+    match decode_branch_body(cut[0..cut.len()], places[0..places.len()], 2)
+        Ok(_) =>
+            assert false, "two items in a one-item body"
+        Err(e) =>
+            match e
+                PastBody(i) =>
+                    assert i == 1, "item 1"
+                _ =>
+                    assert false, "PastBody"
+    0

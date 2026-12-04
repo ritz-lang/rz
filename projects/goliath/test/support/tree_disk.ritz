@@ -1,0 +1,181 @@
+# A device for the tree and its groups: nodes, flushes and committed roots
+# on the simulated device, and a space map that reuses blocks at once.
+#
+# TreeDisk keeps nodes at block NODE_AREA and up, and commits a root by
+# writing an uberblock, hashed like the real one, to the ring slot of its
+# group. `newest_root` is the mount rule in small: the verified uberblock
+# with the highest group. Every write, flush and commit is logged in order,
+# so a test can check the commit sequence.
+#
+# TableSpace hands out node-sized runs and takes the most recently released
+# first, so a block freed too early is overwritten at the next sync and the
+# tree that still needed it fails its hash.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import cryptosec.hash { hash_256 }
+import goliath.format { BLOCK_SIZE, SECTOR_SIZE, UBERBLOCK_SLOTS, HASH_LEN, hash256_zero }
+import goliath.ref { Edge, Laddr, HASH_ALG_DEFAULT }
+import goliath.uberblock {
+    Uberblock, BootstrapEntry, UBERBLOCK_SIZE, UBERBLOCK_HASH_OFF, MAX_BOOTSTRAP, uberblock_slot,
+    uberblock_encode, uberblock_decode
+}
+import goliath.tree { NodeStore, StoreError, NODE_BLOCKS }
+import goliath.txg { Space, RootSink, Committed }
+import test.support.sim_device { SimDevice, sim_new }
+
+pub const RING_BASE: i64 = 69632
+pub const NODE_AREA: u64 = 64
+pub const DISK_SECTORS: i64 = 16384
+
+const SECTORS_PER_BLOCK: i64 = BLOCK_SIZE / SECTOR_SIZE
+
+# What the device was asked to do, in order.
+pub enum DiskEvent
+    NodeWrite
+    Flush
+    Commit(u64)
+
+pub struct TreeDisk
+    dev: SimDevice
+    log: Vec<DiskEvent>
+
+pub fn tree_disk_new() -> TreeDisk
+    TreeDisk { dev: sim_new(DISK_SECTORS), log: vec_new<DiskEvent>() }
+
+fn lba_of(dev: @SimDevice, at: Laddr, bytes: i64) -> Result<i64, StoreError>
+    let blocks: i64 = dev.byte_count() / BLOCK_SIZE
+    if at.block >= blocks as u64 or bytes / BLOCK_SIZE > blocks - at.block as i64
+        return Err(StoreError.OutOfRange)
+    Ok(at.block as i64 * SECTORS_PER_BLOCK)
+
+impl NodeStore for TreeDisk
+    fn read_node(self: @&TreeDisk, at: Laddr, into: [u8]) -> Result<(), StoreError>
+        let lba: i64 = lba_of(@self.dev, at, into.len)?
+        match self.dev.read(lba, into)
+            Ok(_) => Ok(())
+            Err(_) => Err(StoreError.Io)
+
+    fn write_node(self: @&TreeDisk, at: Laddr, from: [u8]) -> Result<(), StoreError>
+        let lba: i64 = lba_of(@self.dev, at, from.len)?
+        self.log.push(DiskEvent.NodeWrite)
+        match self.dev.write(lba, from)
+            Ok(_) => Ok(())
+            Err(_) => Err(StoreError.Io)
+
+impl RootSink for TreeDisk
+    fn flush(self: @&TreeDisk) -> Result<(), StoreError>
+        self.log.push(DiskEvent.Flush)
+        match self.dev.flush()
+            Ok(_) => Ok(())
+            Err(_) => Err(StoreError.Io)
+
+    fn commit_root(self: @&TreeDisk, txg: u64, root: @Edge) -> Result<(), StoreError>
+        self.log.push(DiskEvent.Commit(txg))
+        var block: [4096]u8 = [0; 4096]
+        let uber: Uberblock = uberblock_for(txg, *root)
+        match uberblock_encode(@uber, @block)
+            Ok(_) => pass
+            Err(_) => return Err(StoreError.Io)
+        var digest: [32]u8 = [0; 32]
+        match hash_256(HASH_ALG_DEFAULT, @block, @digest)
+            Ok(_) => pass
+            Err(_) => return Err(StoreError.Io)
+        for i in 0..HASH_LEN
+            block[UBERBLOCK_HASH_OFF + i] = digest[i]
+        let byte: i64 = RING_BASE + uberblock_slot(txg) as i64 * UBERBLOCK_SIZE
+        match self.dev.write(byte / SECTOR_SIZE, @block)
+            Ok(_) => Ok(())
+            Err(_) => Err(StoreError.Io)
+
+fn uberblock_for(txg: u64, root: Edge) -> Uberblock
+    var devices: [16]u64 = [0; 16]
+    devices[0] = 1
+    var bootstrap: [8]BootstrapEntry
+    for i in 0..MAX_BOOTSTRAP
+        bootstrap[i] = BootstrapEntry { device: 0, block: 0 }
+    var pool_id: [16]u8 = [0; 16]
+    var signature: [64]u8 = [0; 64]
+    Uberblock {
+        flags: 0,
+        pool_id: pool_id,
+        txg: txg,
+        lineage: 0,
+        config_gen: 1,
+        device_count: 1,
+        bootstrap_count: 0,
+        writer_version: 1,
+        time_ns: 0,
+        root: root,
+        devices: devices,
+        bootstrap: bootstrap,
+        hash: hash256_zero(),
+        signature: signature,
+    }
+
+# The newest committed root on the device: the verified uberblock with the
+# highest group, or None when no slot verifies.
+pub fn newest_root(disk: @&TreeDisk) -> Option<Committed>
+    var best: Option<Committed> = None
+    for slot in 0..UBERBLOCK_SLOTS
+        var block: [4096]u8 = [0; 4096]
+        let byte: i64 = RING_BASE + slot * UBERBLOCK_SIZE
+        match disk.dev.read(byte / SECTOR_SIZE, @block)
+            Ok(_) => pass
+            Err(_) => return None
+        var want: [32]u8 = [0; 32]
+        for i in 0..HASH_LEN
+            want[i] = block[UBERBLOCK_HASH_OFF + i]
+            block[UBERBLOCK_HASH_OFF + i] = 0
+        var got: [32]u8 = [0; 32]
+        match hash_256(HASH_ALG_DEFAULT, @block, @got)
+            Ok(_) => pass
+            Err(_) => return None
+        var same: bool = true
+        for i in 0..HASH_LEN
+            if got[i] != want[i]
+                same = false
+        if same
+            match uberblock_decode(@block)
+                Ok(u) =>
+                    let newer: bool = match best
+                        Some(b) => u.txg > b.txg
+                        None => true
+                    if newer
+                        best = Some(Committed { txg: u.txg, root: u.root })
+                Err(_) =>
+                    pass
+    best
+
+# Node-sized runs from NODE_AREA up to `end`, the last released first.
+pub struct TableSpace
+    next: u64
+    end: u64
+    free: Vec<u64>
+    released: Vec<u64>         # every release, in order
+
+pub fn table_space(end: u64) -> TableSpace
+    TableSpace { next: NODE_AREA, end: end, free: vec_new<u64>(), released: vec_new<u64>() }
+
+# A space map for a volume opened again: blocks below `next` are in use.
+pub fn table_space_from(next: u64, end: u64) -> TableSpace
+    TableSpace { next: next, end: end, free: vec_new<u64>(), released: vec_new<u64>() }
+
+impl Space for TableSpace
+    fn alloc(self: @&TableSpace, blocks: u64) -> Option<Laddr>
+        if self.free.len() > 0
+            return Some(Laddr { block: self.free.pop() })
+        if self.next + blocks > self.end
+            return None
+        let at: u64 = self.next
+        self.next = self.next + blocks
+        Some(Laddr { block: at })
+
+    fn release(self: @&TableSpace, at: Laddr, blocks: u64)
+        self.free.push(at.block)
+        self.released.push(at.block)
+
+# The block past the last node the disk can hold.
+pub fn disk_end() -> u64
+    (DISK_SECTORS / SECTORS_PER_BLOCK) as u64

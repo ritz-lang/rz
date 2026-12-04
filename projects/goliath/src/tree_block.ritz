@@ -1,0 +1,112 @@
+# tree_block: a tree node as a block on the device (docs/GOLIATH2_FORMAT.md 5)
+#
+# `node_seal` turns a node's header, body and Places into its NODE_SIZE
+# block: it encodes the envelope, fills the trailer's 128-bit check and
+# returns the Ref the parent stores, the hash of the header and body under
+# the tree's hash id. `node_open` is the other direction, and believes a
+# block only when the bytes hash to the Ref, the trailer checks, the
+# trailer names the address read and the node is of the expected tree.
+#
+# The trailer check is the first 16 bytes of the hash, under the Ref's
+# hash id, of the Places and the trailer's address field.
+
+import ritzlib.result { Result }
+import cryptosec.hash { HashId, hash_256 }
+import goliath.format { FormatError, Hash256, NODE_SIZE, HASH_LEN, hash256_zero }
+import goliath.ref { Ref, Laddr, Codec }
+import goliath.node {
+    NodeHeader, NodeView, TreeKind, NODE_HEADER_LEN, NODE_BODY_OFF, NODE_TRAILER_HASH_LEN,
+    NODE_TRAILER_HASH_IN, decode_node, encode_node, node_trailer_offset
+}
+
+# The bytes the trailer check covers past the Places: the node's address.
+const TRAILER_ADDR_LEN: i64 = 8
+
+# Why a block is not the node its Ref and Place name.
+pub enum BlockFault
+    Format(FormatError)     # the envelope did not decode or encode
+    HashId(u8)              # no algorithm has this hash id
+    Compressed              # an Lz4 node, which this engine does not read
+    Length(u32)             # the Ref's stored length is not the header and body
+    Hash                    # the header and body do not hash to the Ref
+    Trailer                 # the Places or the trailer fail the trailer check
+    Misplaced(u64)          # the trailer names this address, not the one read
+    Kind(u8)                # a node of another tree
+
+# Encode the node into `out` (NODE_SIZE bytes) for address `at`, and return
+# the Ref of its header and body, hashed with `hash`.
+pub fn node_seal(
+    hash: HashId,
+    header: @NodeHeader,
+    body: [u8],
+    places: [u8],
+    at: Laddr,
+    out: [u8],
+) -> Result<Ref, BlockFault>
+    var no_check: [16]u8 = [0; 16]
+    match encode_node(header, body, places, at.block, no_check, out)
+        Ok(_) => pass
+        Err(e) => return Err(BlockFault.Format(e))
+    let alg: u8 = hash as u8
+    var digest: [32]u8 = [0; 32]
+    trailer_digest(alg, header, out, @digest)?
+    let trailer_at: i64 = node_trailer_offset(header)
+    for i in 0..NODE_TRAILER_HASH_LEN
+        out[trailer_at + NODE_TRAILER_HASH_IN + i] = digest[i]
+    let stored: i64 = NODE_BODY_OFF + body.len
+    match hash_256(alg, out[0..stored], @digest)
+        Ok(_) => pass
+        Err(_) => return Err(BlockFault.HashId(alg))
+    var h: Hash256 = hash256_zero()
+    for i in 0..HASH_LEN
+        h.bytes[i] = digest[i]
+    Ok(Ref {
+        hash: h,
+        stored_len: stored as u32,
+        logical_len: stored as u32,
+        codec: Codec.Raw,
+        hash_alg: alg,
+        flags: 0,
+        key_index: 0,
+        counter: 0,
+    })
+
+# The node in `block`, read from `at`, if it is the one `want` names and a
+# node of the `kind` tree. The view points into `block`.
+pub fn node_open(block: [u8], want: @Ref, at: Laddr, kind: TreeKind) -> Result<NodeView, BlockFault>
+    match want.codec
+        Raw => pass
+        Lz4 => return Err(BlockFault.Compressed)
+    let stored: i64 = want.stored_len as i64
+    if stored < NODE_HEADER_LEN or stored > NODE_SIZE or stored > block.len
+        return Err(BlockFault.Length(want.stored_len))
+    var digest: [32]u8 = [0; 32]
+    match hash_256(want.hash_alg, block[0..stored], @digest)
+        Ok(_) => pass
+        Err(_) => return Err(BlockFault.HashId(want.hash_alg))
+    for i in 0..HASH_LEN
+        if digest[i] != want.hash.bytes[i]
+            return Err(BlockFault.Hash)
+    let view: NodeView = match decode_node(block)
+        Ok(v) => v
+        Err(e) => return Err(BlockFault.Format(e))
+    if NODE_BODY_OFF + view.header.stored_body_len as i64 != stored
+        return Err(BlockFault.Length(want.stored_len))
+    trailer_digest(want.hash_alg, @view.header, block, @digest)?
+    for i in 0..NODE_TRAILER_HASH_LEN
+        if digest[i] != view.trailer_hash[i]
+            return Err(BlockFault.Trailer)
+    if view.address != at.block
+        return Err(BlockFault.Misplaced(view.address))
+    if view.header.kind as u8 != kind as u8
+        return Err(BlockFault.Kind(view.header.kind as u8))
+    Ok(view)
+
+# The hash of the Places and the trailer's address of the encoded node in
+# `block`, whose lengths `header` gives and the envelope checked.
+fn trailer_digest(alg: u8, header: @NodeHeader, block: [u8], out: [u8]) -> Result<(), BlockFault>
+    let places_at: i64 = NODE_BODY_OFF + header.stored_body_len as i64
+    let end: i64 = node_trailer_offset(header) + TRAILER_ADDR_LEN
+    match hash_256(alg, block[places_at..end], out)
+        Ok(_) => Ok(())
+        Err(_) => Err(BlockFault.HashId(alg))
