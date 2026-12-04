@@ -34,7 +34,10 @@
 # init starts /bin/prismd and /bin/prism_client, the client creates a surface
 # on a buffer prismd grants, prismd composites it and logs a frame time, the
 # client disconnects, and init's exit powers the machine off. Its transcript
-# is the prismd serial log.
+# is the prismd serial log. Each session
+# boot also logs out: `exit` in the last pane must bring the login back, deny
+# a wrong password and open a new terminal, and the serial boot's COM1 must
+# show both logins announced by the same process id.
 #
 # A PS/2 boot repeats the first one's session on a machine with no virtio
 # keyboard, so the login, the shell and the chords are typed on the i8042
@@ -231,6 +234,18 @@ boot_split() {
         qemu-system-x86_64 "${qemu_machine[@]}" -display none
 }
 
+# The pid each login announced on COM1, one per line, in order.
+login_pids() {
+    [ -f "$1" ] || return 0
+    grep -aoE 'prism: login up, pid [0-9]+' "$1" | awk '{print $NF}'
+}
+# True when there are exactly two logins and both are the same process.
+same_session_pid() {
+    local pids="$1"
+    [ "$(printf '%s\n' "$pids" | grep -c .)" -eq 2 ] \
+        && [ "$(printf '%s\n' "$pids" | sort -u | grep -c .)" -eq 1 ]
+}
+
 frame_time() { printf '%s\n' "$1" | awk '/^FRAME /{print $2}'; }
 # The GOP mode prism_session.py prints for the first frame, WxH.
 resolution() { printf '%s\n' "$1" | awk '/^RESOLUTION /{print $2; exit}'; }
@@ -276,7 +291,8 @@ t_file="$(frame_time "$out_file")"
 # insert at the caret, `clear` must leave only a prompt, and one Ctrl-C must
 # stop a running ping: prism_session.py reports each phase on its stdout.
 if [ "$rc" -eq 0 ]; then
-    for marker in "ECHO before Enter" "MIDLINE insert at the caret" "CLEAR" "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen"; do
+    for marker in "ECHO before Enter" "MIDLINE insert at the caret" "CLEAR" "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen" \
+                  "DENIED" "LOGOUT the login came back" "RELOGIN denied a wrong password" "RELOGIN terminal"; do
         if ! printf '%s\n' "$out_none" | grep -qF "$marker"; then
             echo "FAIL: the Prism terminal did not report '$marker' (AGAST #5474)" >&2
             rc=1
@@ -310,6 +326,16 @@ if [ "$rc" -eq 0 ]; then
             rc=1
         fi
     done
+fi
+
+# A logout returns to the login in the same session process: both logins
+# announce the same pid on COM1, with the logout between them.
+if [ "$rc" -eq 0 ]; then
+    login_pids="$(login_pids "$WORK/serial.log")"
+    if ! same_session_pid "$login_pids" || ! grep -aqF 'prism: logged out' "$WORK/serial.log"; then
+        echo "FAIL: logout did not return to the login in the same session process (pids: ${login_pids:-none})" >&2
+        rc=1
+    fi
 fi
 
 if [ "$rc" -eq 0 ]; then
@@ -428,6 +454,7 @@ fi
 if [ "$rc" -eq 0 ]; then
     echo "PASS: make prism boots the Indium session, no serial console"
     echo "PASS: the login is compositor-drawn under the Indium wordmark, not a terminal tile"
+    echo "PASS: a wrong password was denied, harland logged in, exit logged out, and the login came back in the same process (pid $(login_pids "$WORK/serial.log" | head -1))"
     echo "PASS: the shell echoed keys before Enter, the editor inserted at the caret, and clear left only a prompt"
     echo "PASS: one Ctrl-C stopped a running ping and returned the prompt"
     echo "PASS: over PS/2 alone, with no virtio keyboard, the login, the shell and Super+Space / Alt+Tab work"
