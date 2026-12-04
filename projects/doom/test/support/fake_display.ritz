@@ -1,0 +1,94 @@
+# fake_display: a Display a test scripts. Events wait in a queue, the
+# granted buffers share one byte arena, and every commit and ack is logged.
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+
+import prism.api.display_buffer { stride_for }
+import prism.types.rect { Rect }
+
+import lib.client { Buffer, Display, DisplayError, DisplayEvent }
+
+# One commit the client made.
+pub struct Sent
+    buffer: u32
+    damage: Rect
+
+# A display with `buffers` buffers of one size, ids 1 to `buffers`.
+pub struct FakeDisplay
+    width: i64
+    height: i64
+    stride: i64
+    arena: Vec<u8>
+    idle: Vec<bool>
+    events: Vec<DisplayEvent>
+    sent: Vec<Sent>
+    acked: Vec<u32>
+    refusal: Option<DisplayError>
+
+impl FakeDisplay
+    # `buffers` idle buffers of `width` by `height`, every byte 0.
+    pub fn new(width: i64, height: i64, buffers: i64) -> FakeDisplay
+        let stride: i64 = match stride_for(width as u32)
+            Ok(s) => s as i64
+            Err(_) => 0
+        var idle: Vec<bool> = vec_new<bool>()
+        for _ in 0..buffers
+            idle.push(true)
+        FakeDisplay {
+            width: width,
+            height: height,
+            stride: stride,
+            arena: vec_zeroed<u8>(stride * height * buffers),
+            idle: idle,
+            events: vec_new<DisplayEvent>(),
+            sent: vec_new<Sent>(),
+            acked: vec_new<u32>(),
+            refusal: None,
+        }
+
+    # Queue `event` for the client's next poll.
+    pub fn send(self: @&FakeDisplay, event: DisplayEvent)
+        self.events.push(event)
+
+    # The compositor is done with buffer `id`.
+    pub fn release(self: @&FakeDisplay, id: u32)
+        self.idle.set((id - 1) as i64, true)
+
+    # The next commit fails with `error`.
+    pub fn refuse_next(self: @&FakeDisplay, error: DisplayError)
+        self.refusal = Some(error)
+
+    # Buffer `id`'s bytes.
+    pub fn pixels(self: @FakeDisplay, id: u32) -> Span<u8>
+        let size: i64 = self.stride * self.height
+        let start: i64 = (id - 1) as i64 * size
+        let arena: Span<u8> = span_from_vec<u8>(@self.arena)
+        arena[start..(start + size)]
+
+impl Display for FakeDisplay
+    fn poll(self: @&FakeDisplay) -> Option<DisplayEvent>
+        if self.events.len() == 0
+            return None
+        Some(self.events.remove(0))
+
+    fn acquire(self: @&FakeDisplay) -> Option<Buffer>
+        for i in 0..self.idle.len()
+            if self.idle.get(i)
+                let id: u32 = (i + 1) as u32
+                return Some(Buffer.new(id, self.width, self.height, self.stride, self.pixels(id)))
+        None
+
+    fn commit(self: @&FakeDisplay, buffer: u32, damage: Rect) -> Result<(), DisplayError>
+        match self.refusal
+            Some(error) =>
+                self.refusal = None
+                return Err(error)
+            None => pass
+        self.idle.set((buffer - 1) as i64, false)
+        self.sent.push(Sent { buffer: buffer, damage: damage })
+        Ok(())
+
+    fn ack_configure(self: @&FakeDisplay, serial: u32)
+        self.acked.push(serial)

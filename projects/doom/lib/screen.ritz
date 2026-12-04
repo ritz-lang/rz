@@ -1,0 +1,274 @@
+# screen: the 320 by 200 game view on a fullscreen prism surface.
+#
+# The view is scaled by the largest whole number that fits the surface,
+# nearest-neighbour, and centred; the margins are black letterbox bars.
+# Buffers are prism's format: premultiplied RGBA8888 in R, G, B, A byte
+# order at the stride the server granted. The view is opaque, so a pixel is
+# its colour with alpha 255.
+#
+# A buffer the compositor has released still holds the frame it last showed.
+# ViewHistory remembers which rows changed in the last few frames, so a
+# recycled buffer is brought up to date by repainting only what it missed.
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+
+import prism.types.rect { Rect }
+
+pub const VIEW_W: i64 = 320
+pub const VIEW_H: i64 = 200
+pub const MAX_SIDE: i64 = 16384         # the widest or tallest surface DOOM fills
+pub const HISTORY: i64 = 4              # frames a recycled buffer may lag and still repaint in part
+
+const BYTES_PER_PIXEL: i64 = 4
+const ROW_BYTES: i64 = VIEW_W * BYTES_PER_PIXEL
+pub const VIEW_BYTES: i64 = ROW_BYTES * VIEW_H   # a view: R, G, B and a spare byte per pixel
+const OPAQUE: u8 = 255
+
+# Why a surface cannot show the view.
+pub enum FitError
+    TooSmall                    # narrower than 320 or shorter than 200
+    TooLarge                    # a side above MAX_SIDE
+
+# Why a frame was not written into a buffer.
+pub enum PresentError
+    ShortView                   # fewer bytes than a 320 by 200 view
+    RowsOutOfView               # the rows asked for are not all in the view
+    NarrowStride                # a buffer row is narrower than the surface
+    ShortBuffer                 # the buffer holds fewer rows than the surface
+
+# A run of view rows: `count` rows from `first`.
+pub struct RowSpan
+    first: i64
+    count: i64
+
+impl RowSpan
+    # `count` rows from `first`.
+    pub fn new(first: i64, count: i64) -> RowSpan
+        RowSpan { first: first, count: count }
+
+    # Every row of the view.
+    pub fn all() -> RowSpan
+        RowSpan { first: 0, count: VIEW_H }
+
+    # The smallest run covering both.
+    pub fn union(self: RowSpan, other: RowSpan) -> RowSpan
+        let first: i64 = if other.first < self.first then other.first else self.first
+        let end: i64 = if other.end() > self.end() then other.end() else self.end()
+        RowSpan { first: first, count: end - first }
+
+    # The row after the last.
+    pub fn end(self: RowSpan) -> i64
+        self.first + self.count
+
+    fn is_in_view(self: RowSpan) -> bool
+        self.first >= 0 and self.count >= 0 and self.first <= VIEW_H - self.count
+
+# Where the scaled view sits on a surface.
+pub struct Fit
+    width: i64                  # the surface, in pixels
+    height: i64
+    scale: i64                  # each view pixel is a scale by scale block
+    x: i64                      # the view's top-left corner on the surface
+    y: i64
+
+impl Fit
+    # The fit for a `width` by `height` surface: the largest whole scale,
+    # centred, an odd leftover pixel going right and down.
+    pub fn for_surface(width: i64, height: i64) -> Result<Fit, FitError>
+        if width > MAX_SIDE or height > MAX_SIDE
+            return Err(FitError.TooLarge)
+        if width < VIEW_W or height < VIEW_H
+            return Err(FitError.TooSmall)
+        let across: i64 = width / VIEW_W
+        let down: i64 = height / VIEW_H
+        let scale: i64 = if down < across then down else across
+        Ok(Fit {
+            width: width,
+            height: height,
+            scale: scale,
+            x: (width - VIEW_W * scale) / 2,
+            y: (height - VIEW_H * scale) / 2,
+        })
+
+    # The whole surface.
+    pub fn surface(self: @Fit) -> Rect
+        Rect.full(self.width as u32, self.height as u32)
+
+    # The scaled view on the surface.
+    pub fn view(self: @Fit) -> Rect
+        self.rows(RowSpan.all())
+
+    # The surface area view rows `rows` cover: the damage they make.
+    pub fn rows(self: @Fit, rows: RowSpan) -> Rect
+        Rect.new(self.x as i32, (self.y + rows.first * self.scale) as i32,
+                 (VIEW_W * self.scale) as u32, (rows.count * self.scale) as u32)
+
+    # Write view rows `rows` into `buffer`, each pixel a scale by scale block at
+    # the fit's place. `view` is 320 by 200 pixels of R, G, B and one unused
+    # byte; `stride` is the buffer's bytes per row. Nothing outside those rows'
+    # blocks is written.
+    pub fn present(self: @Fit, view: [u8], rows: RowSpan, buffer: [u8],
+                   stride: i64) -> Result<(), PresentError>
+        if view.len < VIEW_BYTES
+            return Err(PresentError.ShortView)
+        if not rows.is_in_view()
+            return Err(PresentError.RowsOutOfView)
+        self.check_buffer(buffer, stride)?
+        let block_bytes: i64 = self.scale * BYTES_PER_PIXEL
+        let line_bytes: i64 = VIEW_W * block_bytes
+        let left: i64 = self.x * BYTES_PER_PIXEL
+        for sy in rows.first..rows.end()
+            let top: i64 = (self.y + sy * self.scale) * stride + left
+            let line: [u8] = buffer[top..(top + line_bytes)]
+            expand_row(view, sy, self.scale, line)
+            for k in 1..self.scale
+                let at: i64 = top + k * stride
+                buffer[at..(at + line_bytes)].copy_from(line)
+        Ok(())
+
+    # Paint the letterbox bars around the view opaque black. The view's own
+    # pixels are not written.
+    pub fn paint_border(self: @Fit, buffer: [u8], stride: i64) -> Result<(), PresentError>
+        self.check_buffer(buffer, stride)?
+        let view_h: i64 = VIEW_H * self.scale
+        let right: i64 = self.x + VIEW_W * self.scale
+        for y in 0..self.height
+            let row: i64 = y * stride
+            if y < self.y or y >= self.y + view_h
+                paint_black(buffer, row, 0, self.width)
+            else
+                paint_black(buffer, row, 0, self.x)
+                paint_black(buffer, row, right, self.width)
+        Ok(())
+
+    fn check_buffer(self: @Fit, buffer: [u8], stride: i64) -> Result<(), PresentError>
+        if stride < self.width * BYTES_PER_PIXEL
+            return Err(PresentError.NarrowStride)
+        if buffer.len / stride < self.height
+            return Err(PresentError.ShortBuffer)
+        Ok(())
+
+# The rows that differ between two views, or None when they are the same.
+# Every row when either is shorter than a view: there is nothing to compare.
+pub fn changed_rows(before: [u8], after: [u8]) -> Option<RowSpan>
+    if before.len < VIEW_BYTES or after.len < VIEW_BYTES
+        return Some(RowSpan.all())
+    var first: i64 = 0
+    while first < VIEW_H and same_row(before, after, first)
+        first += 1
+    if first == VIEW_H
+        return None
+    var last: i64 = VIEW_H - 1
+    while same_row(before, after, last)
+        last -= 1
+    Some(RowSpan.new(first, last - first + 1))
+
+fn same_row(a: [u8], b: [u8], row: i64) -> bool
+    let start: i64 = row * ROW_BYTES
+    for i in start..(start + ROW_BYTES)
+        if a[i] != b[i]
+            return false
+    true
+
+# View row `sy` widened `scale` times into `line`, as opaque pixels.
+fn expand_row(view: [u8], sy: i64, scale: i64, line: [u8])
+    var at: i64 = 0
+    let row: i64 = sy * ROW_BYTES
+    for sx in 0..VIEW_W
+        let src: i64 = row + sx * BYTES_PER_PIXEL
+        for _ in 0..scale
+            line[at] = view[src]
+            line[at + 1] = view[src + 1]
+            line[at + 2] = view[src + 2]
+            line[at + 3] = OPAQUE
+            at += BYTES_PER_PIXEL
+
+# Pixels from..to of the row starting at byte `row`, opaque black.
+fn paint_black(buffer: [u8], row: i64, from: i64, to: i64)
+    for x in from..to
+        let at: i64 = row + x * BYTES_PER_PIXEL
+        buffer[at] = 0
+        buffer[at + 1] = 0
+        buffer[at + 2] = 0
+        buffer[at + 3] = OPAQUE
+
+# What a buffer needs before it shows the newest frame.
+pub enum Repaint
+    Full                        # the bars and every row: it holds nothing usable
+    Rows(RowSpan)               # these rows changed since the frame it holds
+    Current                     # it already holds the newest frame
+
+# The frame a buffer was last painted with.
+struct Painted
+    buffer: u32
+    frame: u64
+
+# The newest view, the rows each recent frame changed, and which frame each
+# buffer holds.
+pub struct ViewHistory
+    last: Vec<u8>
+    frame: u64                  # frames recorded; the newest is this one
+    spans: Vec<RowSpan>         # the last HISTORY frames' changed rows, oldest first
+    buffers: Vec<Painted>
+
+impl ViewHistory
+    # No frame yet, no buffer painted.
+    pub fn new() -> ViewHistory
+        ViewHistory {
+            last: vec_with_cap<u8>(VIEW_BYTES),
+            frame: 0,
+            spans: vec_new<RowSpan>(),
+            buffers: vec_new<Painted>(),
+        }
+
+    # Record `view` as the newest frame. The rows it changed from the one
+    # before (every row the first time), or None when it is the same frame,
+    # which is not recorded.
+    pub fn next(self: @&ViewHistory, view: [u8]) -> Option<RowSpan>
+        let changed: RowSpan = changed_rows(span_from_vec<u8>(@self.last), view)?
+        self.last.clear()
+        if not self.last.push_span(view)
+            self.last.clear()
+        self.frame += 1
+        self.spans.push(changed)
+        if self.spans.len() > HISTORY
+            self.spans.remove_at(0)
+        Some(changed)
+
+    # What `buffer` lacks to show the newest frame.
+    pub fn repaint(self: @ViewHistory, buffer: u32) -> Repaint
+        let held: u64 = match self.painted_frame(buffer)
+            Some(frame) => frame
+            None => return Repaint.Full
+        if held == self.frame
+            return Repaint.Current
+        let missed: i64 = (self.frame - held) as i64
+        if missed > self.spans.len()
+            return Repaint.Full
+        let oldest: i64 = self.spans.len() - missed
+        var rows: RowSpan = self.spans.get(oldest)
+        for i in (oldest + 1)..self.spans.len()
+            rows = rows.union(self.spans.get(i))
+        Repaint.Rows(rows)
+
+    # `buffer` now holds the newest frame.
+    pub fn painted(self: @&ViewHistory, buffer: u32)
+        let entry: Painted = Painted { buffer: buffer, frame: self.frame }
+        for i in 0..self.buffers.len()
+            if self.buffers.get(i).buffer == buffer
+                self.buffers.set(i, entry)
+                return
+        self.buffers.push(entry)
+
+    # Forget every buffer, so each repaints in full: the surface changed size
+    # and the old buffers are gone.
+    pub fn forget(self: @&ViewHistory)
+        self.buffers.clear()
+
+    fn painted_frame(self: @ViewHistory, buffer: u32) -> Option<u64>
+        for p in self.buffers
+            if p.buffer == buffer
+                return Some(p.frame)
+        None

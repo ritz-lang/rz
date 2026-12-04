@@ -1,0 +1,300 @@
+# client: DOOM's loop on a fullscreen surface, driven through a fake display.
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+
+import prism.protocol.event { KeyCode }
+import prism.types.rect { Rect }
+
+import lib.client
+import lib.device { game_key_from_keycode }
+import lib.play { Choice, Game, GameKey, Phase, game_from_file }
+import test.support.fake_display { FakeDisplay, Sent }
+
+const WAD: StrView = "test/fixtures/e1m1.wad"
+const SURFACE_W: i64 = 700         # scale 2, a 30 pixel bar each side
+const SURFACE_H: i64 = 402         # and a 1 pixel bar above and below
+
+[[test_helper]]
+fn opened() -> Client
+    match game_from_file(WAD)
+        Ok(game) => Client.new(game)
+        Err(_) =>
+            assert false, "e1m1.wad loads"
+            Client.new(game_from_file(WAD).unwrap())
+
+fn configure(width: i64, height: i64, serial: u32) -> DisplayEvent
+    DisplayEvent.Configure(Configure { width: width as u32, height: height as u32, serial: serial })
+
+fn press(code: KeyCode) -> DisplayEvent
+    DisplayEvent.Key(KeyInput { code: code, pressed: true, repeat: false })
+
+fn release(code: KeyCode) -> DisplayEvent
+    DisplayEvent.Key(KeyInput { code: code, pressed: false, repeat: false })
+
+fn repeat(code: KeyCode) -> DisplayEvent
+    DisplayEvent.Key(KeyInput { code: code, pressed: true, repeat: true })
+
+# A client that has shown its first frame on a SURFACE_W by SURFACE_H
+# display with `buffers` buffers, the first of them committed.
+[[test_helper]]
+fn shown(display: @&FakeDisplay) -> Client
+    var client: Client = opened()
+    display.send(configure(SURFACE_W, SURFACE_H, 1))
+    assert step(@&client, display) == Step.Run
+    assert display.sent.len() == 1
+    client
+
+[[test_helper]]
+fn assert_rect(got: Rect, x: i32, y: i32, width: u32, height: u32)
+    assert got.x == x
+    assert got.y == y
+    assert got.width == width
+    assert got.height == height
+
+[[test_helper]]
+fn assert_pixel(px: Span<u8>, stride: i64, x: i64, y: i64, r: u8, g: u8, b: u8)
+    let at: i64 = y * stride + x * 4
+    assert px[at] == r
+    assert px[at + 1] == g
+    assert px[at + 2] == b
+    assert px[at + 3] == 255
+
+# --- Keys ---
+
+[[test]]
+fn test_game_key_from_keycode_names_doom_keys() -> i32
+    assert game_key_from_keycode(KeyCode.Up) == GameKey.Up
+    assert game_key_from_keycode(KeyCode.Enter) == GameKey.Enter
+    assert game_key_from_keycode(KeyCode.Escape) == GameKey.Escape
+    assert game_key_from_keycode(KeyCode.Space) == GameKey.Use
+    assert game_key_from_keycode(KeyCode.CtrlRight) == GameKey.Fire
+    assert game_key_from_keycode(KeyCode.ShiftLeft) == GameKey.Shift
+    assert game_key_from_keycode(KeyCode.AltLeft) == GameKey.Alt
+    assert game_key_from_keycode(KeyCode.Comma) == GameKey.StrafeLeft
+    assert game_key_from_keycode(KeyCode.Q) == GameKey.None
+    0
+
+[[test]]
+fn test_client_holds_a_key_until_its_release() -> i32
+    var display: FakeDisplay = FakeDisplay.new(SURFACE_W, SURFACE_H, 2)
+    var client: Client = opened()
+    display.send(press(KeyCode.Up))
+    display.send(press(KeyCode.CtrlLeft))
+    assert step(@&client, @&display) == Step.Run
+    assert client.held.up
+    assert client.held.ctrl
+    display.send(release(KeyCode.Up))
+    assert step(@&client, @&display) == Step.Run
+    assert not client.held.up
+    assert client.held.ctrl
+    0
+
+[[test]]
+fn test_client_moves_the_menu_on_a_press_not_a_repeat() -> i32
+    var display: FakeDisplay = FakeDisplay.new(SURFACE_W, SURFACE_H, 2)
+    var client: Client = opened()
+    display.send(repeat(KeyCode.Down))
+    display.send(release(KeyCode.Down))
+    assert step(@&client, @&display) == Step.Run
+    assert client.game.choice() == Choice.NewGame
+    display.send(press(KeyCode.Down))
+    assert step(@&client, @&display) == Step.Run
+    assert client.game.choice() == Choice.QuitGame
+    0
+
+[[test]]
+fn test_client_lets_go_of_every_key_when_focus_leaves() -> i32
+    var display: FakeDisplay = FakeDisplay.new(SURFACE_W, SURFACE_H, 2)
+    var client: Client = opened()
+    display.send(press(KeyCode.Up))
+    display.send(press(KeyCode.ShiftLeft))
+    display.send(DisplayEvent.Focus(false))
+    assert step(@&client, @&display) == Step.Run
+    assert not client.held.up
+    assert not client.held.shift
+    0
+
+# --- Exit ---
+
+[[test]]
+fn test_client_quits_from_the_menu() -> i32
+    var display: FakeDisplay = FakeDisplay.new(SURFACE_W, SURFACE_H, 2)
+    var client: Client = opened()
+    display.send(press(KeyCode.Down))
+    display.send(press(KeyCode.Enter))
+    assert step(@&client, @&display) == Step.Quit
+    assert client.game.phase() == Phase.Quit
+    0
+
+[[test]]
+fn test_client_quits_when_the_compositor_closes_it() -> i32
+    var display: FakeDisplay = FakeDisplay.new(SURFACE_W, SURFACE_H, 2)
+    var client: Client = opened()
+    display.send(DisplayEvent.Close)
+    assert step(@&client, @&display) == Step.Quit
+    0
+
+[[test]]
+fn test_client_quits_when_a_commit_finds_the_surface_closed() -> i32
+    var display: FakeDisplay = FakeDisplay.new(SURFACE_W, SURFACE_H, 2)
+    var client: Client = opened()
+    display.send(configure(SURFACE_W, SURFACE_H, 1))
+    display.refuse_next(DisplayError.Closed)
+    assert step(@&client, @&display) == Step.Quit
+    0
+
+# --- Configure and the first frame ---
+
+[[test]]
+fn test_client_draws_nothing_before_a_configure() -> i32
+    var display: FakeDisplay = FakeDisplay.new(SURFACE_W, SURFACE_H, 2)
+    var client: Client = opened()
+    assert step(@&client, @&display) == Step.Run
+    assert display.sent.len() == 0
+    assert display.acked.len() == 0
+    0
+
+[[test]]
+fn test_client_acks_a_configure_and_commits_the_whole_surface() -> i32
+    var display: FakeDisplay = FakeDisplay.new(SURFACE_W, SURFACE_H, 2)
+    var client: Client = opened()
+    display.send(configure(SURFACE_W, SURFACE_H, 7))
+    assert step(@&client, @&display) == Step.Run
+    assert display.acked.len() == 1
+    assert display.acked.get(0) == 7
+    assert display.sent.len() == 1
+    let sent: Sent = display.sent.get(0)
+    assert sent.buffer == 1
+    assert_rect(sent.damage, 0, 0, SURFACE_W as u32, SURFACE_H as u32)
+    let px: Span<u8> = display.pixels(1)
+    assert_pixel(px, display.stride, 0, 0, 0, 0, 0)
+    assert_pixel(px, display.stride, SURFACE_W - 1, SURFACE_H - 1, 0, 0, 0)
+    let view: Span<u8> = span_from_vec<u8>(@client.view)
+    assert_pixel(px, display.stride, 30, 1, view[0], view[1], view[2])
+    assert_pixel(px, display.stride, 31, 2, view[0], view[1], view[2])
+    0
+
+[[test]]
+fn test_client_ignores_a_surface_too_small_for_the_view() -> i32
+    var display: FakeDisplay = FakeDisplay.new(SURFACE_W, SURFACE_H, 2)
+    var client: Client = opened()
+    display.send(configure(300, 200, 3))
+    assert step(@&client, @&display) == Step.Run
+    assert display.acked.len() == 0
+    assert display.sent.len() == 0
+    0
+
+[[test]]
+fn test_client_does_not_write_a_buffer_of_another_size() -> i32
+    var display: FakeDisplay = FakeDisplay.new(800, 500, 2)
+    var client: Client = opened()
+    display.send(configure(SURFACE_W, SURFACE_H, 1))
+    assert step(@&client, @&display) == Step.Run
+    assert display.sent.len() == 0
+    let px: Span<u8> = display.pixels(1)
+    for b in px
+        assert b == 0
+    0
+
+[[test]]
+fn test_client_reconfigure_repaints_the_whole_surface() -> i32
+    var display: FakeDisplay = FakeDisplay.new(SURFACE_W, SURFACE_H, 2)
+    var client: Client = shown(@&display)
+    display.release(1)
+    display.pixels(1).fill(7)
+    display.send(configure(SURFACE_W, SURFACE_H, 2))
+    assert step(@&client, @&display) == Step.Run
+    assert display.sent.len() == 2
+    assert display.sent.get(1).buffer == 1
+    assert_rect(display.sent.get(1).damage, 0, 0, SURFACE_W as u32, SURFACE_H as u32)
+    assert_pixel(display.pixels(1), display.stride, 0, 0, 0, 0, 0)
+    0
+
+# --- Damage ---
+
+[[test]]
+fn test_client_commits_nothing_when_the_frame_is_unchanged() -> i32
+    var display: FakeDisplay = FakeDisplay.new(SURFACE_W, SURFACE_H, 2)
+    var client: Client = shown(@&display)
+    display.release(1)
+    assert step(@&client, @&display) == Step.Run
+    assert display.sent.len() == 1
+    0
+
+[[test]]
+fn test_client_damage_is_the_rows_a_key_changed() -> i32
+    var display: FakeDisplay = FakeDisplay.new(SURFACE_W, SURFACE_H, 2)
+    var client: Client = shown(@&display)
+    display.send(press(KeyCode.Down))
+    assert step(@&client, @&display) == Step.Run
+    assert display.sent.len() == 2
+    let sent: Sent = display.sent.get(1)
+    assert sent.buffer == 2
+    assert sent.damage.x == 30
+    assert sent.damage.width == 640
+    assert sent.damage.y > 1
+    assert sent.damage.height > 0
+    assert sent.damage.height < 400
+    0
+
+[[test]]
+fn test_client_keeps_damage_until_a_buffer_is_free() -> i32
+    var display: FakeDisplay = FakeDisplay.new(SURFACE_W, SURFACE_H, 1)
+    var client: Client = shown(@&display)
+    display.send(press(KeyCode.Down))
+    assert step(@&client, @&display) == Step.Run
+    assert display.sent.len() == 1
+    display.release(1)
+    assert step(@&client, @&display) == Step.Run
+    assert display.sent.len() == 2
+    let sent: Sent = display.sent.get(1)
+    assert sent.buffer == 1
+    assert sent.damage.height > 0
+    assert sent.damage.height < 400
+    0
+
+[[test]]
+fn test_client_keeps_damage_across_a_busy_commit() -> i32
+    var display: FakeDisplay = FakeDisplay.new(SURFACE_W, SURFACE_H, 2)
+    var client: Client = shown(@&display)
+    display.send(press(KeyCode.Down))
+    display.refuse_next(DisplayError.Busy)
+    assert step(@&client, @&display) == Step.Run
+    assert display.sent.len() == 1
+    assert step(@&client, @&display) == Step.Run
+    assert display.sent.len() == 2
+    assert display.sent.get(1).damage.height > 0
+    0
+
+[[test]]
+fn test_client_brings_a_recycled_buffer_up_to_date() -> i32
+    var display: FakeDisplay = FakeDisplay.new(SURFACE_W, SURFACE_H, 2)
+    var client: Client = shown(@&display)
+    display.send(press(KeyCode.Down))
+    assert step(@&client, @&display) == Step.Run
+    assert display.sent.get(1).buffer == 2
+    display.release(1)
+    display.send(press(KeyCode.Down))
+    display.send(press(KeyCode.Enter))
+    assert step(@&client, @&display) == Step.Run
+    assert client.game.phase() == Phase.Play
+    assert display.sent.len() == 3
+    assert display.sent.get(2).buffer == 1
+    let px: Span<u8> = display.pixels(1)
+    let view: Span<u8> = span_from_vec<u8>(@client.view)
+    let stride: i64 = display.stride
+    for vy in 0..200
+        let at: i64 = (vy * 320 + 100) * 4
+        assert_pixel(px, stride, 30 + 200, 1 + vy * 2, view[at], view[at + 1], view[at + 2])
+    0
+
+[[test]]
+fn test_run_steps_until_the_compositor_closes_the_surface() -> i32
+    var display: FakeDisplay = FakeDisplay.new(SURFACE_W, SURFACE_H, 2)
+    var client: Client = opened()
+    display.send(configure(SURFACE_W, SURFACE_H, 1))
+    display.send(DisplayEvent.Close)
+    run(@&client, @&display)
+    assert display.acked.len() == 1
+    assert display.events.len() == 0
+    0

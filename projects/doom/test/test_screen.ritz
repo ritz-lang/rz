@@ -1,0 +1,382 @@
+# screen: the 320 by 200 view on a fullscreen surface. The fit, the damage
+# a frame carries, and the pixels written into a granted buffer.
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.span { span_from_vec }
+
+import prism.api.display_buffer { stride_for }
+import prism.types.rect { Rect }
+
+import lib.screen
+
+const SENTINEL: u8 = 0xAB
+
+# A view of one colour, with the pixel at (x, y) another.
+fn view_with(x: i64, y: i64, r: u8, g: u8, b: u8) -> Vec<u8>
+    var view: Vec<u8> = vec_zeroed<u8>(VIEW_W * VIEW_H * 4)
+    let at: i64 = (y * VIEW_W + x) * 4
+    view.set(at, r)
+    view.set(at + 1, g)
+    view.set(at + 2, b)
+    view
+
+# A buffer for a surface of `width` by `height`, every byte SENTINEL.
+fn buffer_for(width: i64, height: i64) -> Vec<u8>
+    let stride: i64 = stride_of(width)
+    var buf: Vec<u8> = vec_zeroed<u8>(stride * height)
+    for i in 0..buf.len
+        buf.set(i, SENTINEL)
+    buf
+
+fn stride_of(width: i64) -> i64
+    match stride_for(width as u32)
+        Ok(s) => s as i64
+        Err(_) => 0
+
+[[test_helper]]
+fn fit_of(width: i64, height: i64) -> Fit
+    match Fit.for_surface(width, height)
+        Ok(fit) => fit
+        Err(_) =>
+            assert false, "the surface holds the view"
+            Fit.for_surface(VIEW_W, VIEW_H).unwrap()
+
+[[test_helper]]
+fn assert_pixel(buf: [u8], stride: i64, x: i64, y: i64, r: u8, g: u8, b: u8, a: u8)
+    let at: i64 = y * stride + x * 4
+    assert buf[at] == r
+    assert buf[at + 1] == g
+    assert buf[at + 2] == b
+    assert buf[at + 3] == a
+
+[[test_helper]]
+fn assert_untouched(buf: [u8], stride: i64, x: i64, y: i64)
+    let at: i64 = y * stride + x * 4
+    assert buf[at] == SENTINEL
+    assert buf[at + 3] == SENTINEL
+
+[[test_helper]]
+fn assert_rect(got: Rect, x: i32, y: i32, width: u32, height: u32)
+    assert got.x == x
+    assert got.y == y
+    assert got.width == width
+    assert got.height == height
+
+fn is_full(r: Repaint) -> bool
+    match r
+        Repaint.Full => true
+        Repaint.Rows | Repaint.Current => false
+
+fn is_current(r: Repaint) -> bool
+    match r
+        Repaint.Current => true
+        Repaint.Full | Repaint.Rows => false
+
+# --- Fit ---
+
+[[test]]
+fn test_fit_takes_the_largest_whole_scale() -> i32
+    assert fit_of(320, 200).scale == 1
+    assert fit_of(639, 399).scale == 1
+    assert fit_of(640, 400).scale == 2
+    assert fit_of(1024, 768).scale == 3
+    assert fit_of(1920, 1080).scale == 5
+    assert fit_of(3840, 2160).scale == 10
+    0
+
+[[test]]
+fn test_fit_centres_the_view_with_letterbox_bars() -> i32
+    let wide: Fit = fit_of(1920, 1080)
+    assert_rect(wide.view(), 160, 40, 1600, 1000)
+    let tall: Fit = fit_of(800, 1280)
+    assert tall.scale == 2
+    assert_rect(tall.view(), 80, 440, 640, 400)
+    let exact: Fit = fit_of(640, 400)
+    assert_rect(exact.view(), 0, 0, 640, 400)
+    assert_rect(exact.surface(), 0, 0, 640, 400)
+    0
+
+[[test]]
+fn test_fit_centres_an_odd_margin_to_the_left() -> i32
+    let odd: Fit = fit_of(641, 401)
+    assert_rect(odd.view(), 0, 0, 640, 400)
+    0
+
+[[test]]
+fn test_fit_refuses_a_surface_smaller_than_the_view() -> i32
+    match Fit.for_surface(319, 200)
+        Ok(_) =>
+            assert false, "319 wide cannot hold 320"
+        Err(e) =>
+            assert e == FitError.TooSmall
+    match Fit.for_surface(320, 199)
+        Ok(_) =>
+            assert false, "199 high cannot hold 200"
+        Err(e) =>
+            assert e == FitError.TooSmall
+    match Fit.for_surface(0, 0)
+        Ok(_) =>
+            assert false, "an unconfigured surface"
+        Err(e) =>
+            assert e == FitError.TooSmall
+    0
+
+[[test]]
+fn test_fit_refuses_a_side_past_the_limit() -> i32
+    match Fit.for_surface(MAX_SIDE + 1, 1080)
+        Ok(_) =>
+            assert false, "too wide"
+        Err(e) =>
+            assert e == FitError.TooLarge
+    match Fit.for_surface(1920, MAX_SIDE + 1)
+        Ok(_) =>
+            assert false, "too high"
+        Err(e) =>
+            assert e == FitError.TooLarge
+    assert fit_of(MAX_SIDE, MAX_SIDE).scale == MAX_SIDE / VIEW_W
+    0
+
+[[test]]
+fn test_fit_maps_view_rows_to_surface_damage() -> i32
+    let fit: Fit = fit_of(1920, 1080)
+    assert_rect(fit.rows(RowSpan.new(0, 1)), 160, 40, 1600, 5)
+    assert_rect(fit.rows(RowSpan.new(7, 6)), 160, 75, 1600, 30)
+    assert_rect(fit.rows(RowSpan.all()), 160, 40, 1600, 1000)
+    0
+
+# --- Changed rows ---
+
+[[test]]
+fn test_changed_rows_is_none_for_an_identical_frame() -> i32
+    let a: Vec<u8> = view_with(3, 4, 1, 2, 3)
+    let b: Vec<u8> = view_with(3, 4, 1, 2, 3)
+    assert changed_rows(span_from_vec<u8>(@a), span_from_vec<u8>(@b)).is_none()
+    0
+
+[[test]]
+fn test_changed_rows_spans_the_first_to_the_last_change() -> i32
+    var a: Vec<u8> = view_with(0, 7, 9, 9, 9)
+    var b: Vec<u8> = view_with(319, 12, 9, 9, 9)
+    match changed_rows(span_from_vec<u8>(@a), span_from_vec<u8>(@b))
+        Some(rows) =>
+            assert rows.first == 7
+            assert rows.count == 6
+        None =>
+            assert false, "rows 7 and 12 changed"
+    0
+
+[[test]]
+fn test_changed_rows_is_every_row_against_a_short_frame() -> i32
+    let empty: Vec<u8> = vec_zeroed<u8>(0)
+    let b: Vec<u8> = view_with(0, 0, 1, 1, 1)
+    match changed_rows(span_from_vec<u8>(@empty), span_from_vec<u8>(@b))
+        Some(rows) =>
+            assert rows.first == 0
+            assert rows.count == VIEW_H
+        None =>
+            assert false, "no earlier frame: all of it is new"
+    0
+
+[[test]]
+fn test_row_span_union_covers_both() -> i32
+    let joined: RowSpan = RowSpan.new(10, 2).union(RowSpan.new(3, 1))
+    assert joined.first == 3
+    assert joined.count == 9
+    0
+
+# --- Present ---
+
+[[test]]
+fn test_present_scales_each_pixel_into_a_letterboxed_opaque_block() -> i32
+    let fit: Fit = fit_of(700, 402)
+    let stride: i64 = stride_of(700)
+    var view: Vec<u8> = view_with(0, 0, 10, 20, 30)
+    let last: i64 = (VIEW_H * VIEW_W - 1) * 4
+    view.set(last, 40)
+    view.set(last + 1, 50)
+    view.set(last + 2, 60)
+    var buf: Vec<u8> = buffer_for(700, 402)
+    match fit.present(span_from_vec<u8>(@view), RowSpan.all(), span_from_vec<u8>(@buf), stride)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the view presents"
+    let px: [u8] = span_from_vec<u8>(@buf)
+    assert_pixel(px, stride, 30, 1, 10, 20, 30, 255)
+    assert_pixel(px, stride, 31, 2, 10, 20, 30, 255)
+    assert_pixel(px, stride, 32, 1, 0, 0, 0, 255)
+    assert_pixel(px, stride, 668, 399, 40, 50, 60, 255)
+    assert_pixel(px, stride, 669, 400, 40, 50, 60, 255)
+    assert_untouched(px, stride, 29, 1)
+    assert_untouched(px, stride, 670, 400)
+    assert_untouched(px, stride, 30, 0)
+    assert_untouched(px, stride, 30, 401)
+    0
+
+[[test]]
+fn test_present_writes_only_the_rows_asked_for() -> i32
+    let fit: Fit = fit_of(640, 400)
+    let stride: i64 = stride_of(640)
+    let view: Vec<u8> = view_with(0, 5, 1, 2, 3)
+    var buf: Vec<u8> = buffer_for(640, 400)
+    match fit.present(span_from_vec<u8>(@view), RowSpan.new(5, 1), span_from_vec<u8>(@buf), stride)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "row 5 presents"
+    let px: [u8] = span_from_vec<u8>(@buf)
+    assert_pixel(px, stride, 0, 10, 1, 2, 3, 255)
+    assert_pixel(px, stride, 1, 11, 1, 2, 3, 255)
+    assert_untouched(px, stride, 0, 9)
+    assert_untouched(px, stride, 0, 12)
+    0
+
+[[test]]
+fn test_present_refuses_what_does_not_fit() -> i32
+    let fit: Fit = fit_of(640, 400)
+    let stride: i64 = stride_of(640)
+    let view: Vec<u8> = view_with(0, 0, 0, 0, 0)
+    let short_view: Vec<u8> = vec_zeroed<u8>(VIEW_W * 4)
+    var buf: Vec<u8> = buffer_for(640, 400)
+    var short_buf: Vec<u8> = buffer_for(640, 399)
+    let v: [u8] = span_from_vec<u8>(@view)
+    let all: RowSpan = RowSpan.all()
+    match fit.present(span_from_vec<u8>(@short_view), all, span_from_vec<u8>(@buf), stride)
+        Ok(_) =>
+            assert false, "one row is not a view"
+        Err(e) =>
+            assert e == PresentError.ShortView
+    match fit.present(v, all, span_from_vec<u8>(@short_buf), stride)
+        Ok(_) =>
+            assert false, "399 rows cannot hold 400"
+        Err(e) =>
+            assert e == PresentError.ShortBuffer
+    match fit.present(v, all, span_from_vec<u8>(@buf), 640 * 4 - 4)
+        Ok(_) =>
+            assert false, "a row narrower than the surface"
+        Err(e) =>
+            assert e == PresentError.NarrowStride
+    match fit.present(v, RowSpan.new(199, 2), span_from_vec<u8>(@buf), stride)
+        Ok(_) =>
+            assert false, "row 200 is past the view"
+        Err(e) =>
+            assert e == PresentError.RowsOutOfView
+    match fit.present(v, RowSpan.new(-1, 1), span_from_vec<u8>(@buf), stride)
+        Ok(_) =>
+            assert false, "row -1 is before the view"
+        Err(e) =>
+            assert e == PresentError.RowsOutOfView
+    0
+
+[[test]]
+fn test_paint_border_blacks_the_bars_and_leaves_the_view() -> i32
+    let fit: Fit = fit_of(700, 402)
+    let stride: i64 = stride_of(700)
+    var buf: Vec<u8> = buffer_for(700, 402)
+    match fit.paint_border(span_from_vec<u8>(@buf), stride)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the bars paint"
+    let px: [u8] = span_from_vec<u8>(@buf)
+    assert_pixel(px, stride, 0, 0, 0, 0, 0, 255)
+    assert_pixel(px, stride, 699, 401, 0, 0, 0, 255)
+    assert_pixel(px, stride, 29, 200, 0, 0, 0, 255)
+    assert_pixel(px, stride, 670, 200, 0, 0, 0, 255)
+    assert_pixel(px, stride, 300, 0, 0, 0, 0, 255)
+    assert_pixel(px, stride, 300, 401, 0, 0, 0, 255)
+    assert_untouched(px, stride, 30, 1)
+    assert_untouched(px, stride, 669, 400)
+    match fit.paint_border(span_from_vec<u8>(@buf), 4)
+        Ok(_) =>
+            assert false, "a stride narrower than the surface"
+        Err(e) =>
+            assert e == PresentError.NarrowStride
+    0
+
+# --- Buffer history ---
+
+[[test]]
+fn test_history_first_frame_is_every_row() -> i32
+    var history: ViewHistory = ViewHistory.new()
+    let view: Vec<u8> = view_with(0, 0, 0, 0, 0)
+    match history.next(span_from_vec<u8>(@view))
+        Some(rows) =>
+            assert rows.first == 0
+            assert rows.count == VIEW_H
+        None =>
+            assert false, "the first frame is new"
+    assert history.next(span_from_vec<u8>(@view)).is_none()
+    0
+
+[[test]]
+fn test_history_repaints_a_new_buffer_in_full() -> i32
+    var history: ViewHistory = ViewHistory.new()
+    let view: Vec<u8> = view_with(0, 0, 0, 0, 0)
+    assert history.next(span_from_vec<u8>(@view)).is_some()
+    assert is_full(history.repaint(7))
+    history.painted(7)
+    assert is_current(history.repaint(7))
+    0
+
+[[test]]
+fn test_history_repaints_a_recycled_buffer_with_the_rows_it_missed() -> i32
+    var history: ViewHistory = ViewHistory.new()
+    let first: Vec<u8> = view_with(0, 0, 0, 0, 0)
+    let second: Vec<u8> = view_with(0, 9, 1, 1, 1)
+    let third: Vec<u8> = view_with(0, 3, 1, 1, 1)
+    assert history.next(span_from_vec<u8>(@first)).is_some()
+    history.painted(1)
+    assert history.next(span_from_vec<u8>(@second)).is_some()
+    history.painted(2)
+    match history.next(span_from_vec<u8>(@third))
+        Some(rows) =>
+            assert rows.first == 3
+            assert rows.count == 7
+        None =>
+            assert false, "rows 3 and 9 changed"
+    match history.repaint(2)
+        Repaint.Rows(rows) =>
+            assert rows.first == 3
+            assert rows.count == 7
+        Repaint.Full =>
+            assert false, "buffer 2 is one frame behind"
+        Repaint.Current =>
+            assert false, "buffer 2 lacks the third frame"
+    match history.repaint(1)
+        Repaint.Rows(rows) =>
+            assert rows.first == 3
+            assert rows.count == 7
+        Repaint.Full =>
+            assert false, "buffer 1 is two frames behind"
+        Repaint.Current =>
+            assert false, "buffer 1 lacks two frames"
+    0
+
+[[test]]
+fn test_history_repaints_a_buffer_older_than_it_remembers_in_full() -> i32
+    var history: ViewHistory = ViewHistory.new()
+    let blank: Vec<u8> = view_with(0, 0, 0, 0, 0)
+    assert history.next(span_from_vec<u8>(@blank)).is_some()
+    history.painted(1)
+    for i in 1..(HISTORY + 1)
+        let frame: Vec<u8> = view_with(0, i, 5, 5, 5)
+        assert history.next(span_from_vec<u8>(@frame)).is_some()
+    match history.repaint(1)
+        Repaint.Rows(rows) =>
+            assert rows.first == 1
+            assert rows.count == HISTORY
+        Repaint.Full =>
+            assert false, "HISTORY frames behind is still remembered"
+        Repaint.Current =>
+            assert false, "buffer 1 lacks HISTORY frames"
+    let one_more: Vec<u8> = view_with(0, 0, 6, 6, 6)
+    assert history.next(span_from_vec<u8>(@one_more)).is_some()
+    assert is_full(history.repaint(1))
+    0
+
+[[test]]
+fn test_history_forget_repaints_every_buffer_in_full() -> i32
+    var history: ViewHistory = ViewHistory.new()
+    let view: Vec<u8> = view_with(0, 0, 0, 0, 0)
+    assert history.next(span_from_vec<u8>(@view)).is_some()
+    history.painted(1)
+    history.forget()
+    assert is_full(history.repaint(1))
+    0

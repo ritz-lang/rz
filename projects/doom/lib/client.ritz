@@ -1,0 +1,205 @@
+# client: DOOM as a fullscreen prism client.
+#
+# One step is a 35 Hz tic: take what the display sent, run the game, draw
+# the view, and show what changed. The Display trait is all this loop needs
+# from a display connection: a prism connection implements it, and a test
+# implements it with a fake. The surface's size comes from Configure and
+# nothing else: DOOM never maps the frame.
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.time { sleep_ms }
+
+import prism.protocol.event { KeyCode }
+import prism.types.rect { Rect }
+
+import lib.device { game_key_from_keycode }
+import lib.input { Held, held_none }
+import lib.play { Game, GameKey, Phase, hold_set }
+import lib.screen { Fit, PresentError, Repaint, RowSpan, VIEW_BYTES, VIEW_H, VIEW_W,
+                    ViewHistory }
+
+const TIC_MS: i64 = 28                  # one 35 Hz tic, rounded down
+
+# The size the window manager chose and the serial to acknowledge.
+pub struct Configure
+    width: u32
+    height: u32
+    serial: u32
+
+# One key transition routed to the surface.
+pub struct KeyInput
+    code: KeyCode
+    pressed: bool               # false is a release
+    repeat: bool                # the key is held and the keyboard repeated it
+
+# What the display sent.
+pub enum DisplayEvent
+    Configure(Configure)
+    Key(KeyInput)
+    Focus(bool)                 # the surface gained or lost the keyboard
+    Close                       # the compositor asks DOOM to exit
+
+# Why a commit was refused.
+pub enum DisplayError
+    Busy                        # a commit is awaiting its frame callback
+    Closed                      # the surface is gone
+
+# A granted buffer, idle to write until it is committed.
+pub struct Buffer
+    id: u32
+    width: i64
+    height: i64
+    stride: i64                 # bytes per row
+    pixels: Span<u8>            # stride * height bytes, the display's; valid until committed
+
+impl Buffer
+    # Buffer `id` of `width` by `height` at `stride`, over `pixels`.
+    pub fn new(id: u32, width: i64, height: i64, stride: i64, pixels: Span<u8>) -> Buffer
+        Buffer { id: id, width: width, height: height, stride: stride, pixels: pixels }
+
+# What DOOM needs from a display connection.
+pub trait Display
+    # The next event, without blocking; None when there is none.
+    fn poll(self: @&Self) -> Option<DisplayEvent>
+
+    # An idle buffer to draw into, or None while the compositor owns them all.
+    fn acquire(self: @&Self) -> Option<Buffer>
+
+    # Attach `buffer` with `damage`, the surface area that changed, and
+    # commit it. The buffer is the compositor's until it is released.
+    fn commit(self: @&Self, buffer: u32, damage: Rect) -> Result<(), DisplayError>
+
+    # Accept Configure `serial`: the next commit is at its size.
+    fn ack_configure(self: @&Self, serial: u32)
+
+# Whether the loop goes on.
+pub enum Step
+    Run
+    Quit
+
+# The game, the keys held on the surface, and what the surface shows.
+pub struct Client
+    game: Game
+    held: Held
+    view: Vec<u8>               # the 320 by 200 frame, R, G, B and a spare byte
+    fit: Option<Fit>            # None until a Configure DOOM can fill
+    history: ViewHistory
+    unshown: Option<Rect>       # drawn but not yet committed
+
+impl Client
+    # `game` on a surface not yet configured.
+    pub fn new(game: Game) -> Client
+        Client {
+            game: game,
+            held: held_none(),
+            view: vec_zeroed<u8>(VIEW_BYTES),
+            fit: None,
+            history: ViewHistory.new(),
+            unshown: None,
+        }
+
+    fn key(self: @&Client, input: KeyInput)
+        let which: GameKey = game_key_from_keycode(input.code)
+        hold_set(@&self.held, which, input.pressed)
+        if input.pressed and not input.repeat
+            self.game.on_key(which)
+
+    # Draw the frame, and add the rows it changed to what is unshown.
+    fn draw(self: @&Client)
+        if not self.game.draw(span_from_vec<u8>(@self.view), VIEW_W, VIEW_H)
+            return
+        let rows: RowSpan = match self.history.next(span_from_vec<u8>(@self.view))
+            Some(r) => r
+            None => return
+        match self.fit
+            Some(fit) => self.note_damage(fit.rows(rows))
+            None => pass
+
+    fn note_damage(self: @&Client, area: Rect)
+        self.unshown = match self.unshown
+            Some(earlier) => Some(earlier.union(area))
+            None => Some(area)
+
+    # Bring `buffer` up to the newest frame.
+    fn paint(self: @&Client, fit: @Fit, buffer: @Buffer) -> Result<(), PresentError>
+        let view: Span<u8> = span_from_vec<u8>(@self.view)
+        match self.history.repaint(buffer.id)
+            Repaint.Full =>
+                fit.paint_border(buffer.pixels, buffer.stride)?
+                fit.present(view, RowSpan.all(), buffer.pixels, buffer.stride)?
+            Repaint.Rows(rows) => fit.present(view, rows, buffer.pixels, buffer.stride)?
+            Repaint.Current => pass
+        self.history.painted(buffer.id)
+        Ok(())
+
+# A Configure DOOM can fill is acknowledged and repaints everything. A
+# surface too small or too large for the view is not acknowledged, and
+# nothing is drawn until the next Configure.
+fn apply_configure<D: Display>(client: @&Client, display: @&D, size: Configure)
+    match Fit.for_surface(size.width as i64, size.height as i64)
+        Ok(fit) =>
+            client.fit = Some(fit)
+            client.history.forget()
+            client.unshown = Some(fit.surface())
+            display.ack_configure(size.serial)
+        Err(_) =>
+            client.fit = None
+
+# One tic on `display`: events, the game step, then the frame.
+pub fn step<D: Display>(client: @&Client, display: @&D) -> Step
+    loop
+        let event: DisplayEvent = match display.poll()
+            Some(e) => e
+            None => break
+        if handle(client, display, event) == Step.Quit
+            return Step.Quit
+    if client.game.phase() == Phase.Quit
+        return Step.Quit
+    client.game.tic(client.held)
+    client.draw()
+    show(client, display)
+
+fn handle<D: Display>(client: @&Client, display: @&D, event: DisplayEvent) -> Step
+    match event
+        DisplayEvent.Configure(size) => apply_configure(client, display, size)
+        DisplayEvent.Key(input) => client.key(input)
+        DisplayEvent.Focus(focused) =>
+            if not focused
+                client.held = held_none()
+        DisplayEvent.Close => return Step.Quit
+    Step.Run
+
+# Commit what is unshown, if a buffer of the surface's size is idle. Damage
+# that cannot go out now waits for the next tic.
+fn show<D: Display>(client: @&Client, display: @&D) -> Step
+    let fit: Fit = match client.fit
+        Some(f) => f
+        None => return Step.Run
+    let damage: Rect = match client.unshown
+        Some(area) => area
+        None => return Step.Run
+    let buffer: Buffer = match display.acquire()
+        Some(b) => b
+        None => return Step.Run
+    if buffer.width != fit.width or buffer.height != fit.height
+        return Step.Run
+    match client.paint(@fit, @buffer)
+        Ok(_) => pass
+        Err(_) => return Step.Run       # a stride the fit cannot use: no frame
+    match display.commit(buffer.id, damage)
+        Ok(_) =>
+            client.unshown = None
+            Step.Run
+        Err(error) =>
+            match error
+                DisplayError.Busy => Step.Run
+                DisplayError.Closed => Step.Quit
+
+# Step every tic until the game quits or the compositor closes the surface.
+pub fn run<D: Display>(client: @&Client, display: @&D)
+    loop
+        match step(client, display)
+            Step.Run => sleep_ms(TIC_MS)
+            Step.Quit => return
