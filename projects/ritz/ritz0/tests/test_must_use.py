@@ -243,3 +243,96 @@ def test_must_use_applies_to_fns_only(request, tmp_path, compiler):
     _need(compiler, request)
     _assert_located_error(compiler, tmp_path, ON_STRUCT, 1, 3, "must_use",
                           "applies to fn items")
+
+
+# A `[[must_use]]` method (AGAST #5504): a discarded method call is refused
+# as a discarded fn call is, named by the method.
+METHOD_RULE = "result of [[must_use]] method 'get' is discarded"
+
+GETTER = """\
+struct S
+    x: i32
+
+impl S
+    [[must_use]]
+    fn get(self: @S) -> i32
+        self.x
+
+    [[must_use]]
+    fn zero() -> S
+        S { x: 0 }
+
+"""
+
+# name -> (program, line, col, rule).
+METHOD_DISCARDS = {
+    "statement": (GETTER + """\
+fn main() -> i32
+    let s = S { x: 1 }
+    s.get()
+    0
+""", 15, 5, METHOD_RULE),
+    "void_fn_tail": (GETTER + """\
+fn run(s: @S)
+    s.get()
+
+fn main() -> i32
+    let s = S { x: 1 }
+    run(@s)
+    0
+""", 14, 5, METHOD_RULE),
+    "loop_body": (GETTER + """\
+fn main() -> i32
+    let s = S { x: 1 }
+    for i in 0..3
+        s.get()
+    0
+""", 16, 9, METHOD_RULE),
+    "static_method": (GETTER + """\
+fn main() -> i32
+    S.zero()
+    0
+""", 14, 5, "result of [[must_use]] method 'zero' is discarded"),
+    # A generic impl's method reaches its instance, `Box$i32`'s get.
+    "generic_impl": ("""\
+struct Box<T>
+    v: T
+
+impl<T> Box<T>
+    [[must_use]]
+    fn get(self: @Box<T>) -> T
+        self.v
+
+fn main() -> i32
+    let b = Box<i32> { v: 1 }
+    b.get()
+    0
+""", 11, 5, METHOD_RULE),
+}
+
+METHOD_USED = GETTER + """\
+fn read(s: @S) -> i32
+    s.get()
+
+fn main() -> i32
+    let s = S { x: 1 }
+    let a: i32 = s.get()
+    if s.get() != 1
+        return 9
+    let z = S.zero()
+    a + read(@s) + z.x
+"""
+
+
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
+@pytest.mark.parametrize("name", sorted(METHOD_DISCARDS))
+def test_discarded_must_use_method_call(request, tmp_path, compiler, name):
+    _need(compiler, request)
+    src, line, col, rule = METHOD_DISCARDS[name]
+    _assert_located_error(compiler, tmp_path, src, line, col, rule)
+
+
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
+def test_used_must_use_method_results_compile(request, tmp_path, compiler):
+    _need(compiler, request)
+    _ir(compiler, tmp_path, METHOD_USED)
