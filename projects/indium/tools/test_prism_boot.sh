@@ -58,26 +58,13 @@
 # keyboard, so the login, the shell and the chords are typed on the i8042
 # keyboard alone.
 #
-# The next boot is the one a user gets: plain `-- mode=prism`, with COM1 in
-# a file. Until prismterm speaks prismd's protocol (AGAST #5652) the split
-# session's terminal fails, and init must say so on COM1 and run the v1
-# session, where a typed command echoes (AGAST #5651). A dead screen there
-# is what a user booting the default mode sees.
-#
-# The M1.5 stage (AGAST #5559) is where the split session lands: `prismd`
-# and one fullscreen `prismterm`. Its harness is prism_m1.py — ready-line
-# parsing from the serial log, a PPM framebuffer readback decoded to text,
-# echo/clear/tab/colour assertions and the second-connection verdict — and
-# its selftest runs on every boot. The live phases need a v2 display server:
-# one that announces `prismd: ready` on the serial console, the line init
-# waits on and prism_m1.py reads. The M1.1 skeleton (#5555) speaks its own
-# single-client protocol and announces no readiness, so the stage prints
-# `SKIP: waiting on #5559` rather than boot a split that cannot reach a
-# shell.
-#
-# image-optional: /bin/prismd /bin/prismterm
-# The live phases probe the pair and the ready line, so the image plan is not
-# required to ship a v2 server yet.
+# The M1.5 stage boots the mode a user gets, plain `-- mode=prism`: `prismd`
+# and one fullscreen `prismterm` on the display protocol. Its harness is
+# prism_m1.py: prismd's ready line from the serial log, a PPM framebuffer
+# readback decoded to text, tab/echo/clear/colour assertions and the
+# second-connection verdict. init must not have fallen back to the v1
+# session: a fallback there means the split session failed (AGAST #5651,
+# #5652).
 #
 # Usage: tools/test_prism_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
@@ -143,7 +130,8 @@ for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/prism_demo.elf" "$INITRAMFS_BIN/prism_session.elf" \
          "$INITRAMFS_BIN/prismd.elf" "$INITRAMFS_BIN/prism_client.elf" \
          "$INITRAMFS_BIN/rz.elf" "$INITRAMFS_BIN/ssh.elf" "$INITRAMFS_BIN/ssh-keygen.elf" \
-         "$INITRAMFS_BIN/deckard.elf" "$INITRAMFS_BIN/grab.elf"; do
+         "$INITRAMFS_BIN/deckard.elf" "$INITRAMFS_BIN/grab.elf" \
+         "$INITRAMFS_BIN/prismterm.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -153,7 +141,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vkcube doom fallback m1; do
+        for b in no-serial ps2 serial vkcube doom m1; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -161,9 +149,6 @@ cleanup() {
         done
         if [ -e "$WORK/serial.log" ]; then
             cp "$WORK/serial.log" "$KEEP_WORK/prism-serial.log"
-        fi
-        if [ -e "$WORK/fallback-serial.log" ]; then
-            cp "$WORK/fallback-serial.log" "$KEEP_WORK/prism-fallback-serial.log"
         fi
         if [ -e "$WORK/m1-serial.log" ]; then
             cp "$WORK/m1-serial.log" "$KEEP_WORK/prism-m1-serial.log"
@@ -455,59 +440,32 @@ elif grep -aqE 'rz 0\.1\.0|[Uu]sage: (ssh|ssh-keygen|deckard|grab)\b|\[init_pris
     rc=1
 fi
 
-# The default mode: `-- mode=prism` must end at a terminal that echoes a
-# typed command. The split session's terminal cannot draw yet (AGAST #5652),
-# so init reports the failure on COM1 and runs the v1 session (AGAST #5651).
-printf '%s\n' "-- mode=prism" > "$WORK/esp/harland/cmdline"
-out_fb="$(boot fallback "file:$WORK/fallback-serial.log")" || rc=1
-printf '%s\n' "$out_fb"
-for marker in "ECHO before Enter" "CLEAR"; do
-    if ! printf '%s\n' "$out_fb" | grep -qF "$marker"; then
-        echo "FAIL: the mode=prism boot did not report '$marker': no usable terminal (AGAST #5651)" >&2
-        rc=1
-    fi
-done
-for marker in "[init_prism] the split session failed; running the v1 session" \
-              "[init_prism] starting Indium..."; do
-    if ! grep -aqF "$marker" "$WORK/fallback-serial.log" 2>/dev/null; then
-        echo "FAIL: the mode=prism boot did not report '$marker' (AGAST #5651)" >&2
-        if [ -f "$WORK/fallback-serial.log" ]; then
-            tail -40 "$WORK/fallback-serial.log" | sed 's/^/  fallback: /' >&2
-        fi
-        rc=1
-    fi
-done
-
-# M1.5 (AGAST #5559): a live shell in a prismterm surface. prism_m1.py's
-# harness is real and is exercised by its selftest on every boot; the live
-# phases need a v2 display server, so they run when the image's prismd
-# carries its readiness announcement and print an explicit SKIP otherwise
-# instead of passing silently.
+# M1.5: a live shell in a prismterm surface on prismd, under the default
+# `-- mode=prism`. The harness selftest runs first, so a broken decoder is
+# reported as itself rather than as a failed boot.
 if ! python3 "$SCRIPT_DIR/prism_m1.py" selftest; then
     echo "FAIL: the M1.5 gate harness selftest failed (AGAST #5559)" >&2
     rc=1
 fi
-# The split session is a separate image run, so its result does not depend
-# on the legacy session phases above: this stage boots `-- mode=prism`
-# itself, even while the old checks run the v1 session.
 m1_rc=0
-if [ -f "$INITRAMFS_BIN/prismd.elf" ] && [ -f "$INITRAMFS_BIN/prismterm.elf" ] \
-        && grep -aqF 'prismd: ready' "$INITRAMFS_BIN/prismd.elf"; then
-    out_m1="$(boot_split)" || m1_rc=1
-    printf '%s\n' "$out_m1"
-    if [ "$m1_rc" -eq 0 ]; then
-        for marker in "READY " "TERM " "TAB " "ECHO " "CLEAR " "COLOUR " "SECOND " \
-                      "PASS: make prism boots to a live shell"; do
-            if ! printf '%s\n' "$out_m1" | grep -qF "$marker"; then
-                echo "FAIL: the split Prism boot did not report '$marker' (AGAST #5559)" >&2
-                m1_rc=1
-            fi
-        done
-    fi
-else
-    echo "SKIP: waiting on #5559: a v2 prismd that announces 'prismd: ready'"
-    echo "SKIP: waiting on #5559: prismterm echo, clear, tab and colour in the framebuffer readback"
-    echo "SKIP: waiting on #5559: second client refused or queued"
+out_m1="$(boot_split)" || m1_rc=1
+printf '%s\n' "$out_m1"
+if [ "$m1_rc" -eq 0 ]; then
+    for marker in "READY " "TERM " "TAB " "ECHO " "CLEAR " "COLOUR " "SECOND " \
+                  "PASS: make prism boots to a live shell"; do
+        if ! printf '%s\n' "$out_m1" | grep -qF "$marker"; then
+            echo "FAIL: the split Prism boot did not report '$marker' (AGAST #5652)" >&2
+            m1_rc=1
+        fi
+    done
+fi
+if grep -aqF "running the v1 session" "$WORK/m1-serial.log" 2>/dev/null; then
+    echo "FAIL: -- mode=prism fell back to the v1 session (AGAST #5652)" >&2
+    m1_rc=1
+fi
+if [ "$m1_rc" -ne 0 ] && [ -f "$WORK/m1-serial.log" ]; then
+    echo "----- mode=prism serial log (tail) -----" >&2
+    tail -40 "$WORK/m1-serial.log" | sed 's/^/  m1: /' >&2
 fi
 [ "$m1_rc" -eq 0 ] || rc=1
 
@@ -545,12 +503,8 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS: vkcube splits the screen, resizes with the layout, and spins"
     echo "PASS: rz, ssh, ssh-keygen, deckard and grab are in the initramfs; init ran none at boot"
     echo "PASS: deckard --help, grab --help and ssh-keygen -h ran from the shell"
-    echo "PASS: -- mode=prism fell back to the v1 session and a typed command echoed"
+    echo "PASS: -- mode=prism runs prismterm on prismd: tab, echo, clear and colour in the readback, no v1 fallback"
     echo "PASS: Indium renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
-    if [ ! -f "$INITRAMFS_BIN/prismd.elf" ] || [ ! -f "$INITRAMFS_BIN/prismterm.elf" ] \
-            || ! grep -aqF 'prismd: ready' "$INITRAMFS_BIN/prismd.elf"; then
-        echo "M1.5 split-session gate staged: harness selftest green, live phases SKIP pending #5559"
-    fi
     echo "Indium first frame: no serial ${t_none}s; serial file ${t_file}s"
 fi
 exit "$rc"
