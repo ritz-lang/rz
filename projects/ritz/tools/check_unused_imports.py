@@ -48,7 +48,7 @@ BRACE_IMPORT_RE = re.compile(
 )
 IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 METHOD_CALL_RE = re.compile(r"\.[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(")
-TRAIT_FN_RE = re.compile(r"^[ \t]+fn[ \t]+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
+TRAIT_FN_RE = re.compile(r"^[ \t]+(?:pub[ \t]+)?fn[ \t]+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
 RITZ_PROJECT = Path(__file__).resolve().parents[1]
 
 # (module, name) -> the method names of trait `name` in `module`, or an
@@ -57,18 +57,25 @@ MethodsOf = Callable[[str, str], "set[str]"]
 
 
 def _trait_methods(source: str, name: str) -> set[str]:
-    """The `fn` names declared in `trait <name>`'s indented body in source."""
-    m = re.search(
-        rf"^(?:pub[ \t]+)?trait[ \t]+{re.escape(name)}\b[^\n]*\n", source, re.MULTILINE
+    """The `fn` names declared in `trait <name>`'s indented body, and in each
+    inherent `impl[<..>] <name>[<..>]` body, in source. A type imported only
+    so its own methods resolve (`k.secure_zero()` on a `[u8]`, which is Span
+    sugar) is used the same way a trait is."""
+    headers = re.finditer(
+        rf"^(?:(?:pub[ \t]+)?trait[ \t]+{re.escape(name)}\b"
+        rf"|impl(?:<[^>\n]*>)?[ \t]+{re.escape(name)}(?:<[^>\n]*>)?[ \t]*$)[^\n]*\n",
+        source,
+        re.MULTILINE,
     )
-    if m is None:
-        return set()
-    body = []
-    for line in source[m.end() :].split("\n"):
-        if line.strip() and not line[0].isspace():
-            break
-        body.append(line)
-    return set(TRAIT_FN_RE.findall("\n".join(body)))
+    methods: set[str] = set()
+    for m in headers:
+        body = []
+        for line in source[m.end() :].split("\n"):
+            if line.strip() and not line[0].isspace():
+                break
+            body.append(line)
+        methods |= set(TRAIT_FN_RE.findall("\n".join(body)))
+    return methods
 
 
 def trait_methods_near(path: Path) -> MethodsOf:

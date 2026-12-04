@@ -88,10 +88,26 @@ class TestTraitImport:
         )
         assert {"as_strview", "eq", "find_byte"} <= methods
 
-    def test_the_real_resolver_answers_empty_for_a_non_trait(self):
+    def test_the_real_resolver_answers_empty_for_an_unknown_name(self):
         resolve = trait_methods_near(KERNEL / "src" / "boot_options.ritz")
-        assert resolve("ritzlib.strview", "StrView") == set()
+        assert resolve("ritzlib.span", "NoSuchType") == set()
         assert resolve("no.such.module", "Bytes") == set()
+
+    def test_the_real_resolver_finds_span_inherent_methods(self):
+        # `[u8]` is Span sugar: `stored.secure_zero()` on one needs
+        # `import ritzlib.span { Span }` though the body never names Span
+        # (harland fs/block_key.ritz).
+        methods = trait_methods_near(KERNEL / "src" / "boot_options.ritz")(
+            "ritzlib.span", "Span"
+        )
+        assert {"secure_zero", "copy_from"} <= methods
+
+    def test_a_type_imported_for_its_inherent_methods_is_used(self):
+        def span_methods(module: str, name: str) -> set[str]:
+            return {"secure_zero"} if (module, name) == ("ritzlib.span", "Span") else set()
+
+        src = "import ritzlib.span { Span }\nfn f(k: [u8])\n    k.secure_zero()\n"
+        assert unused_imports(src, span_methods) == []
 
 
 class TestHarlandKernel:
