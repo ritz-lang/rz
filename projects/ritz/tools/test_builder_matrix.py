@@ -259,7 +259,7 @@ def test_every_eligible_package_would_still_map_to_a_real_path():
     got = builder_matrix.matrix_entries(only=tuple(builder_matrix.eligible_packages()))
     by_pkg = {e["package"]: e for e in got}
     assert "ritz" not in by_pkg
-    assert by_pkg["indium"]["build_only"] is False  # test/test_ping_cli.ritz (#5087)
+    assert by_pkg["indium"]["build_only"] is False  # test/test_boot_mode.ritz, ...
     assert by_pkg["rllvm"]["build_only"] is False  # test.sh, pytest in the image
     for e in got:
         assert (REPO_ROOT / e["path"] / "ritz.toml").is_file(), e

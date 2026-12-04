@@ -784,12 +784,13 @@ the plan's names with the names staged before the change.
 | `cat`, `mkdir` | duplicates of coreutils' Harland `cat` and `mkdir` | deleted; coreutils' own become `/bin/cat`, `/bin/mkdir` |
 | `echo`, `ps` | core tools | `projects/coreutils` |
 | `tool_io.ritz` | a helper shared by the above | with its users; anything general goes to ritzlib |
-| `ping`, `ping_cli`, `udp_send`, `udp_recv`, `udp_echo`, `ifconfig`, `ip`, `net_addr`, `net_attach`, `net_show`, `net_tool` | ring-3 net tools on harland's `libnet` | new package `projects/harland/nettools` |
-| `dig`, `dig_cli`, `dig_transport` | the DNS client; its codec is `projects/dns` | `projects/dns`, as `dig.harland` beside its Linux `dig` |
+| `ping`, `ping_cli`, `udp_send`, `udp_recv`, `udp_echo`, `ifconfig`, `ip`, `net_addr`, `net_show`, `net_tool` | ring-3 net tools on harland's `libnet` | new package `projects/harland/nettools` (done) |
+| `net_attach`, `dig_transport` | the attach prologue and the DNS transport, shared with `init`, `resolvd` and the TCP boot tests | `libnet`, as `libnet.attach` and `libnet.dns_transport` (done) |
+| `dig`, `dig_cli` | the DNS client; its codec is `projects/dns` | `projects/dns/harland`, a package of its own beside dns's Linux `dig`, as `dig.harland`: `libnet` depends on `dns`, so `dns` cannot depend on `libnet` (done) |
 | `jamz` | an HDA playback demo | its own package, `projects/jamz` |
 | `linker.ld`, `linker_pie.ld`, `linker_spawned.ld`, `user.ld` | what a Harland link reads | `projects/ritz/runtime/harland/`, beside `ritz_start.harland.*` |
 | `libharland.ritz`, `portable_hello.ritz` | built and imported by nothing | deleted |
-| `test/test_dig_cli.ritz`, `test_net_show.ritz`, `test_ping_cli.ritz` | host tests of the above | with their modules |
+| `test/test_dig_cli.ritz`, `test_net_show.ritz`, `test_ping_cli.ritz` | host tests of the above | with their modules (done) |
 
 After the moves `projects/indium` holds its init, the image definition,
 `tools/`, `docs/`, `iac/` and its tests.

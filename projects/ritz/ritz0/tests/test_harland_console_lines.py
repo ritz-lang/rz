@@ -15,7 +15,7 @@ the source below, and the builtin's lowering (one write in its IR) and
 hosted pipe behaviour (a line is whole or absent) at the end of the test.
 tools/test_msix_boot.sh is the kernel's runtime check:
 
-* an interpolated print is one write: indium's net tools
+* an interpolated print is one write: harland/nettools' tools
   (net_tool.ritz print_received, print_ping_reply, print_ping_timeout,
   print_ping_summary, fail) and every line netd prints are plain `print` /
   `eprint`, no LineBuf (#5054 supersedes #5053's LineBuf hand-assembly,
@@ -48,7 +48,7 @@ pytestmark = [
 RITZ0_DIR = Path(__file__).resolve().parents[1]
 PROJECTS = RITZ0_DIR.parents[1]
 KERNEL_SRC = PROJECTS / "harland" / "kernel" / "src"
-USER = PROJECTS / "indium" / "user"
+NETTOOLS = PROJECTS / "harland" / "nettools" / "src"
 
 COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 RITZ1_SELFHOSTED = RITZ_ROOT / "ritz1" / "build" / "ritz1"
@@ -218,23 +218,23 @@ def _read_whole_lines(exe: Path) -> bytes:
 def test_a_console_line_is_one_write_and_one_take(tmp_path):
     # The tools: the received line and the error line are one interpolated
     # print each, which the print builtin buffers and writes once (#5054).
-    received = _fn_body(USER / "net_tool.ritz", "print_received")
+    received = _fn_body(NETTOOLS / "net_tool.ritz", "print_received")
     assert received.count("print(") == 2, received
     assert "LineBuf" not in received and "line.flush()" not in received, received
-    fail = _fn_body(USER / "net_tool.ritz", "fail")
+    fail = _fn_body(NETTOOLS / "net_tool.ritz", "fail")
     assert fail.count("eprint(") == 1, fail
     assert "LineBuf" not in fail and "line.flush()" not in fail, fail
-    udp_recv = (USER / "udp_recv.ritz").read_text()
+    udp_recv = (NETTOOLS / "udp_recv.ritz").read_text()
     assert "print_received(" in udp_recv, "udp-recv prints its line in pieces"
     assert not re.search(r'\bprint\("(from|reply from) ', udp_recv), "udp_recv.ritz"
-    ping = (USER / "ping.ritz").read_text()
+    ping = (NETTOOLS / "ping.ritz").read_text()
     for name in ("print_ping_reply(", "print_ping_timeout(", "print_ping_summary("):
         assert name in ping, f"ping prints its line in pieces (no {name})"
     assert not re.search(r'\bprint\("(from|reply from) ', ping), "ping.ritz"
     # #5087's ping lines are one plain print each too (#5054 superseded the
     # LineBuf they were first written against).
     for name in ("print_ping_reply", "print_ping_timeout", "print_ping_summary"):
-        body = _fn_body(USER / "net_tool.ritz", name)
+        body = _fn_body(NETTOOLS / "net_tool.ritz", name)
         assert body.count("print(") == 1, body
         assert "LineBuf" not in body and "line.flush()" not in body, body
 

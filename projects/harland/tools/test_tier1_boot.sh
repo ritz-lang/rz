@@ -841,7 +841,7 @@ tmp_ok() {
     return 1
 }
 
-# net_nodev NAME: pass only if init ran indium's ping, udp-send and
+# net_nodev NAME: pass only if init ran nettools' ping, udp-send and
 # udp-recv and each exited 19 (-Errno.NoDev): a Tier-1 boot runs no ring-2
 # service, so NetAttach answers NoDev and each tool ends before it publishes
 # a request (AGAST #4751, docs/RING2_NET.md "Ring-3 tools"). The kernel must

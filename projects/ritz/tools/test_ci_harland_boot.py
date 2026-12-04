@@ -229,7 +229,7 @@ KEY_OK = (
     r"key event code=30 value=1\n"
 )
 SUITE_PASSED = r"[test] hello ... PASS (exit=0)\n  Results: 10 passed, 0 failed\n  ALL TESTS PASSED\n"
-# init runs indium's ping, udp-send and udp-recv with no ring-2 net service:
+# init runs nettools' ping, udp-send and udp-recv with no ring-2 net service:
 # each prints its NetAttach NoDev line between init's "[test] ..." and its
 # verdict, and exits 19 (AGAST #4751).
 NET_TOOLS = ("ping", "udp-send", "udp-recv")
