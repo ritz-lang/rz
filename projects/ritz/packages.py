@@ -517,17 +517,13 @@ def archive_modules(pkg_dir: Path, profile: str):
     lib = _the_library(pkg_dir, manifest.load(pkg_dir / "ritz.toml"))
     os_name = profile_target(profile).target_os or "linux"
     _module_set(pkg_dir, lib)   # every module is under pkg_dir, or PackageError
-    rels = {Path(m).resolve().relative_to(pkg_dir).as_posix(): m for m in lib.modules}
-    drop = set()
+    rels = {Path(m).resolve().relative_to(pkg_dir).as_posix() for m in lib.modules}
     for only, paths in lib.only_for.items():
         for rel in paths:
             if rel not in rels:
                 raise PackageError(f"lib{lib.name}: only_for: {rel} is not a module "
                                    f"of lib{lib.name}")
-            if only != os_name:
-                drop.add(rel)
-    return type(lib)(lib.name, [m for rel, m in rels.items() if rel not in drop],
-                     lib.only_for)
+    return type(lib)(lib.name, lib.modules_for_os(pkg_dir, os_name), lib.only_for)
 
 
 def build_archive(pkg_dir: Path, profile: str, compiler: str, out_dir: Path,

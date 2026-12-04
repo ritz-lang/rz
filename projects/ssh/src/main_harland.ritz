@@ -1,0 +1,124 @@
+# main_harland.ritz - the `ssh` client on Harland
+#
+# The same command line and connection loop as the hosted binary
+# (lib/driver.ritz), wired to the platform Indium gives a Harland process:
+# libnet's TCP streams through netd, the resolver capability for a name, the
+# console for a passphrase or password, and getrandom for the CSPRNG. There is
+# no ssh_config, no agent and no `-o` handling; keys come from -i only, and
+# the port and user from -p and -l.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprints, prints }
+import ritzlib.net_addr { IpAddr, SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import cryptosec.crypto_error { CryptoError }
+import cryptosec.random { random_bytes }
+
+import ssh.agent { NoAgent }
+import ssh.cli { wants_help }
+import ssh.driver {
+    DEFAULT_PORT, EXIT_FAIL, EXIT_OK, EXIT_USAGE, USAGE, Options,
+    load_identity, parse_args, run_client
+}
+import ssh.transport { Rng }
+import ssh.userauth { AuthIdentity, AuthOptions, merge_identities }
+
+import libnet.resolve_client { resolve }
+import libnet.session { Session, attach_exchange }
+
+import ssh_harland_net { HarlandSocket, connect, net_init, wait_for_service }
+import ssh_harland_tty { ConsoleTty }
+
+# The local user when the command line gives none: a Harland image has no
+# USER in the environment.
+const DEFAULT_USER: StrView = "root"
+
+# The Harland CSPRNG (getrandom, the kernel's ChaCha20).
+struct HarlandRng
+
+impl Rng for HarlandRng
+    fn fill(self: @&HarlandRng, buf: [u8]) -> Result<(), CryptoError>
+        if random_bytes(buf.ptr, buf.len as u64) == 0
+            return Ok(())
+        Err(CryptoError.RandomFailed)
+
+# The first IPv4 address in `addrs`, else the first IPv6 one, as a socket
+# address on `port`.
+fn socket_address(addrs: @Vec<IpAddr>, port: i64) -> Option<SocketAddr>
+    var fallback: Option<IpAddr> = None
+    for i in 0..addrs.len()
+        let ip: IpAddr = addrs[i]
+        match ip
+            V4(_) => return Some(SocketAddr.new(ip, port as u16))
+            V6(_) =>
+                if fallback.is_none()
+                    fallback = Some(ip)
+    match fallback
+        Some(ip) => Some(SocketAddr.new(ip, port as u16))
+        None => None
+
+pub fn main(args: Span<StrView>) -> i32
+    if wants_help(args)
+        prints(USAGE)
+        return EXIT_OK
+    let options: Options = match parse_args(args)
+        Some(value) => value
+        None => return EXIT_USAGE
+    let command: StrView = match options.command
+        Some(text) => text
+        None =>
+            eprints("ssh: an interactive shell is not supported yet; give a command\n")
+            return EXIT_USAGE
+    let user: StrView = match options.user
+        Some(name) => name
+        None => DEFAULT_USER
+    let port: i64 = match options.port
+        Some(value) => value
+        None => DEFAULT_PORT
+    var tty: ConsoleTty = ConsoleTty {}
+
+    # A key file has to exist in the image: without HOME there is no default
+    # ~/.ssh/id_ed25519 and no ssh_config, so -i is the only source.
+    var file_keys: Vec<AuthIdentity> = vec_new<AuthIdentity>()
+    for i in 0..options.identity_files.len()
+        let path: StrView = options.identity_files[i]
+        match load_identity(@&tty, path, "")
+            Some(identity) => file_keys.push(identity)
+            None => eprint("ssh: cannot use the identity file {path}\n")
+    let identities: Vec<AuthIdentity> = merge_identities(
+        vec_new<AuthIdentity>(), file_keys, false)
+
+    if not wait_for_service()
+        eprints("ssh: no network service\n")
+        return EXIT_FAIL
+    let session: Session = match attach_exchange()
+        Ok(value) => value
+        Err(error) =>
+            eprint("ssh: cannot attach to the network service: {error.message()}\n")
+            return EXIT_FAIL
+    net_init(@session)
+
+    let resolved: Vec<IpAddr> = match resolve(options.host)
+        Ok(value) => value
+        Err(error) =>
+            let text: String = error.describe()
+            eprints("ssh: cannot resolve the host: {text.as_view()}\n")
+            return EXIT_FAIL
+    let addr: SocketAddr = match socket_address(@resolved, port)
+        Some(value) => value
+        None =>
+            eprints("ssh: the host resolved to no address\n")
+            return EXIT_FAIL
+
+    let socket: HarlandSocket = match connect(session.handle, addr)
+        Ok(value) => value
+        Err(error) =>
+            eprint("ssh: cannot connect: {error.message()}\n")
+            return EXIT_FAIL
+    run_client(socket, HarlandRng{}, @&tty, options.host, user, command,
+               identities, NoAgent{}, AuthOptions.new())

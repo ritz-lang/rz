@@ -517,15 +517,22 @@ class ImportResolver:
         # roots are resolved once here, not per import: this sits on every
         # compile's import path.
         self._home_roots_cache: Dict[str, List[Path]] = {}
-        self._dependency_source_roots: List[Path] = []
+        # Per dependency: the package root and its source roots.  The package
+        # root is a resolution root too, for an import spelled with the
+        # package's own directory (`import lib.wire` in dns, whose package
+        # root holds `lib/`).  Without it the import fell through to RITZ_PATH,
+        # where the top package's `lib/wire.ritz` shadowed the dependency's.
+        self._dependency_roots: List[tuple[Path, List[Path]]] = []
         for dep in self.dependencies.values():
             dep_root = Path(dep.path).resolve()
             if self.project_root is not None and dep_root == self.project_root:
                 continue
+            source_roots: List[Path] = []
             for sr in dep.sources:
                 if sr.startswith("!"):
                     continue
-                self._dependency_source_roots.append((dep_root / sr).resolve())
+                source_roots.append((dep_root / sr).resolve())
+            self._dependency_roots.append((dep_root, source_roots))
 
     def _auto_detect_dependencies_from_ritz_path(self):
         """Auto-detect dependencies from RITZ_PATH entries with ritz.toml.
@@ -1005,7 +1012,8 @@ class ImportResolver:
                     return
 
     def _home_source_roots(self, from_file: str) -> List[Path]:
-        """Source roots of the *dependency* `from_file` belongs to.
+        """The dependency `from_file` belongs to: its package root, then the
+        source root containing the file.
 
         A bare import inside a dependency names a module of that package:
         angelo's `import types` means angelo/src/types.ritz wherever angelo
@@ -1014,28 +1022,48 @@ class ImportResolver:
         `sources` — and then a bare `import types` in prism bound angelo's
         font types instead of prism's own (AGAST #3572).
 
+        The package root comes first for an import spelled with the package's
+        directory: a dependency laid out as `lib/` (dns, cryptosec) writes
+        `import lib.wire`, which names `<package>/lib/wire.ritz`.  Resolving
+        it from the source root would probe `<package>/lib/lib/wire.ritz`
+        and fall through to RITZ_PATH, where another package's `lib/wire.ritz`
+        shadows it.
+
         Only dependencies get this treatment: this package's own precedence
-        is its `sources` order, unchanged. The most specific containing root
-        wins; negated `sources` entries (`!foo`) match nothing.
+        is its `sources` order, unchanged. The most specific containing source
+        root wins; negated `sources` entries (`!foo`) match nothing.
         """
         key = os.path.dirname(from_file)
         cached = self._home_roots_cache.get(key)
         if cached is not None:
             return cached
-        if not self._dependency_source_roots:
+        if not self._dependency_roots:
             return []
         p = Path(from_file).resolve()
-        best: Optional[Path] = None
-        for root in self._dependency_source_roots:
+        chosen: Optional[Path] = None
+        chosen_root: Optional[Path] = None
+        for dep_root, roots in self._dependency_roots:
             try:
-                p.relative_to(root)
+                p.relative_to(dep_root)
             except ValueError:
                 continue
-            if best is None or len(root.parts) > len(best.parts):
-                best = root
-        roots = [best] if best is not None else []
-        self._home_roots_cache[key] = roots
-        return roots
+            for root in roots:
+                try:
+                    p.relative_to(root)
+                except ValueError:
+                    continue
+                if chosen_root is None or len(root.parts) > len(chosen_root.parts):
+                    chosen_root = root
+                    chosen = dep_root
+            if chosen_root is None and (chosen is None or len(dep_root.parts) > len(chosen.parts)):
+                chosen = dep_root
+        answer: List[Path] = []
+        if chosen is not None:
+            answer.append(chosen)
+        if chosen_root is not None and chosen_root != chosen:
+            answer.append(chosen_root)
+        self._home_roots_cache[key] = answer
+        return answer
 
     def _resolve_import_path(self, path_parts: List[str], from_file: str) -> Optional[str]:
         """Resolve an import path to an actual file path.

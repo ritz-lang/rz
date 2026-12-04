@@ -914,12 +914,27 @@ class LibraryConfig:
 
     `modules` is what `sources` matched, not what an entry point imports, so a
     module nothing imports is still compiled. `only_for` maps a target OS to
-    the modules (package-relative paths) that compile for it alone: `rz
-    pack`'s freestanding archives leave them out for any other (AGAST #4867).
+    the modules (package-relative paths) that compile for it alone: a build
+    for any other target leaves them out (AGAST #4867).
     """
     name: str
     modules: list[Path]
     only_for: dict[str, list[str]] = field(default_factory=dict)
+
+    def modules_for_os(self, pkg_dir: Path, os_name: str) -> list[Path]:
+        """The modules that compile for `os_name`.
+
+        A module `only_for` gives to another OS is left out; `pkg_dir` is
+        what the manifest's module paths are relative to.
+        """
+        drop = {Path(rel).as_posix()
+                for only, paths in self.only_for.items() if only != os_name
+                for rel in paths}
+        if not drop:
+            return self.modules
+        root = Path(pkg_dir).resolve()
+        return [module for module in self.modules
+                if module.resolve().relative_to(root).as_posix() not in drop]
 
 
 # =============================================================================

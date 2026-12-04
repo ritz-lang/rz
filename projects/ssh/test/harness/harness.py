@@ -20,6 +20,7 @@ Usage (the Makefile targets wrap these):
     python3 -I harness.py selftest             # fixtures + a live record
     python3 -I harness.py selftest --offline   # fixtures only
     python3 -I harness.py record --out DIR     # regenerate the checked-in set
+    python3 -I harness.py serve --workdir DIR  # a server for a guest boot test
 
 ``selftest`` exits 77, printing the reason, when OpenSSH is missing: a skip
 is never reported as a pass.
@@ -154,7 +155,8 @@ class Sshd:
     log_handle: object = field(repr=False, default=None)
 
     @classmethod
-    def start(cls, openssh: OpenSSH, workdir: Path) -> "Sshd":
+    def start(cls, openssh: OpenSSH, workdir: Path,
+              keyboard_interactive: bool = True) -> "Sshd":
         host_key = workdir / "host_ed25519"
         user_key = workdir / "user_ed25519"
         for key in (host_key, user_key):
@@ -180,7 +182,8 @@ class Sshd:
                 f"AuthorizedKeysFile {workdir / 'authorized_keys'}\n"
                 "PubkeyAuthentication yes\n"
                 "PasswordAuthentication yes\n"
-                "KbdInteractiveAuthentication yes\n"
+                f"KbdInteractiveAuthentication "
+                f"{'yes' if keyboard_interactive else 'no'}\n"
                 # Password and keyboard-interactive are enabled for a real
                 # server, but the harness cannot set the local account's
                 # password; the sessions below authenticate with publickey.
@@ -246,6 +249,50 @@ class Sshd:
         except OSError:
             return ""
         return "\n".join(text.splitlines()[-lines:])
+
+
+def serve(workdir: Path) -> int:
+    """Run a hermetic sshd until SIGTERM, for a guest boot test.
+
+    The server is the harness's own: loopback only, a generated host key and
+    a generated user key, no PAM and no keyboard-interactive, so a client's
+    method order is exactly publickey then password. It prints four lines --
+    ``PORT``, ``KEY`` (the private key whose public half is authorized),
+    ``USER`` (the account it authenticates as) and ``READY`` -- and then
+    waits. Everything is in ``workdir``; ``sshd.log`` holds the server's log.
+    """
+    openssh, reason = find_openssh()
+    if openssh is None:
+        print(f"SKIP: {reason}")
+        return 77
+    workdir.mkdir(parents=True, exist_ok=True)
+    server = Sshd.start(openssh, workdir, keyboard_interactive=False)
+    stop = threading.Event()
+
+    def _stop(_signum, _frame):
+        stop.set()
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    failed = False
+    try:
+        print(f"PORT {server.port}", flush=True)
+        print(f"KEY {workdir / 'user_ed25519'}", flush=True)
+        print(f"USER {_account_name()}", flush=True)
+        print("READY", flush=True)
+        while not stop.wait(1.0):
+            if server.proc.poll() is not None:
+                print(f"FAIL: sshd exited ({server.proc.returncode})\n"
+                      f"{server.log_tail()}", file=sys.stderr)
+                failed = True
+                break
+    finally:
+        try:
+            server.stop()
+        except HarnessError as exc:
+            print(f"FAIL: {exc}", file=sys.stderr)
+            failed = True
+    return 1 if failed else 0
 
 
 
@@ -832,7 +879,14 @@ def main(argv: list[str]) -> int:
     record = sub.add_parser("record", help="regenerate the checked-in fixtures")
     record.add_argument("--out", type=Path, default=DEFAULT_FIXTURES)
 
+    serve_parser = sub.add_parser(
+        "serve", help="run a hermetic sshd for a guest boot test")
+    serve_parser.add_argument("--workdir", type=Path, required=True)
+
     args = parser.parse_args(argv)
+
+    if args.command == "serve":
+        return serve(args.workdir)
 
     if args.command == "record":
         openssh, reason = find_openssh()
