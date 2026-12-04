@@ -82,8 +82,10 @@ pub const TIME_WAIT_MS: u64 = 120000     # 2 * MSL
 pub const PERSIST_BASE_MS: u64 = 1000    # zero-window probe
 pub const PERSIST_MAX_MS: u64 = 60000
 
-pub const KEEPALIVE_IDLE_MS: u64 = 7200000   # 2 h of silence, then probe (RFC 1122)
-pub const KEEPALIVE_INT_MS: u64 = 75000      # between probes (RFC 1122 default)
+# RFC 1122 section 4.2.3.6's keepalive defaults, for a socket that turns
+# it on without tuning it.
+pub const KEEPALIVE_IDLE_MS: u64 = 7200000   # 2 h of silence, then probe
+pub const KEEPALIVE_INT_MS: u64 = 75000      # between probes
 pub const KEEPALIVE_PROBES: i64 = 9          # unanswered probes before the drop
 
 pub const MIN_MSS: u16 = 536             # IPv4's required minimum, the PMTU floor
@@ -167,6 +169,22 @@ impl TcpOffer
     # No option but the MSS: a plain RFC 9293 connection.
     pub fn none() -> TcpOffer
         TcpOffer { window_scale: false, timestamps: false, sack: false }
+
+# One connection's keepalive: off unless a socket asks (RFC 9293 section
+# 3.8.4), so Conn holds an Option<Keepalive>.
+pub struct Keepalive
+    idle_ms: u64                     # silence before the first probe
+    interval_ms: u64                 # between unanswered probes
+    probes: i64                      # unanswered probes before the drop
+
+impl Keepalive
+    # RFC 1122's defaults: 2 h idle, a probe every 75 s, nine probes.
+    pub fn rfc1122() -> Keepalive
+        Keepalive {
+            idle_ms: KEEPALIVE_IDLE_MS,
+            interval_ms: KEEPALIVE_INT_MS,
+            probes: KEEPALIVE_PROBES,
+        }
 
 # The window-scale shifts both ends agreed on the SYNs (RFC 7323 section 2).
 struct WindowScale
@@ -556,6 +574,7 @@ pub struct Conn
     persist_rto: u64
     delayed_ack_at: Option<u64>
     timewait_at: Option<u64>
+    keepalive: Option<Keepalive>     # None: no probes, the default
     keepalive_at: Option<u64>
     keepalive_probes: i64
     full_segs_since_ack: i64
@@ -615,6 +634,7 @@ impl Conn
             persist_rto: PERSIST_BASE_MS,
             delayed_ack_at: None,
             timewait_at: None,
+            keepalive: None,
             keepalive_at: None,
             keepalive_probes: 0,
             full_segs_since_ack: 0,
@@ -663,6 +683,13 @@ impl Conn
         self.rx_hold = false
         self.emit_ack(@&a)
         a
+
+    # Turn keepalive on with `ka`'s timing, or off with None. Either way
+    # the idle clock restarts at `now_ms` and the unanswered count is
+    # forgotten.
+    pub fn set_keepalive(self: @&Conn, ka: Option<Keepalive>, now_ms: u64)
+        self.keepalive = ka
+        self.touch_keepalive(now_ms)
 
     # Turn Nagle's algorithm off (or on) for this connection.
     pub fn set_nagle(self: @&Conn, on: bool)
@@ -1754,17 +1781,26 @@ impl Conn
             None => pass
 
     # Restart keepalive's idle clock after activity in either direction.
+    # The clock runs only while keepalive is on and the connection is
+    # ESTABLISHED.
     fn touch_keepalive(self: @&Conn, now_ms: u64)
         self.keepalive_probes = 0
-        if self.state == TcpState.Established
-            self.keepalive_at = Some(now_ms + KEEPALIVE_IDLE_MS)
-        else
-            self.keepalive_at = None
+        self.keepalive_at = None
+        if self.state != TcpState.Established
+            return
+        match self.keepalive
+            Some(ka) => self.keepalive_at = Some(now_ms + ka.idle_ms)
+            None => pass
 
-    # An idle ESTABLISHED peer: probe, and drop the connection when
-    # KEEPALIVE_PROBES have gone unanswered. Each probe is a bare ACK one
-    # byte before snd_nxt, which every peer answers without carrying data.
+    # An idle ESTABLISHED peer with keepalive on: probe, and drop the
+    # connection once ka.probes have gone unanswered. Each probe is a bare
+    # ACK one byte before snd_nxt, which every peer answers without data.
     fn tick_keepalive(self: @&Conn, now_ms: u64, a: @&Actions)
+        let ka = match self.keepalive
+            Some(k) => k
+            None =>
+                self.keepalive_at = None
+                return
         if self.state != TcpState.Established
             self.keepalive_at = None
             return
@@ -1773,14 +1809,14 @@ impl Conn
             None => false
         if not due
             return
-        if self.keepalive_probes >= KEEPALIVE_PROBES
+        if self.keepalive_probes >= ka.probes
             self.fail(APP_ETIMEDOUT, a)
             return
         if a.reply_count < MAX_REPLIES
             let probe_seq = seq_add(self.snd_nxt, SEQ_ONE_BACK)
             a.push_reply(reply(TCP_ACK, probe_seq, self.rcv_nxt, self.window()))
         self.keepalive_probes += 1
-        self.keepalive_at = Some(now_ms + KEEPALIVE_INT_MS)
+        self.keepalive_at = Some(now_ms + ka.interval_ms)
 
     fn learn_peer(self: @&Conn, seg: @Segment)
         self.mss = match seg.mss()

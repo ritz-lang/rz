@@ -30,7 +30,7 @@
 # that is a ritz0/clang limit, not a language rule, so the payload bytes
 # are kept out of any struct that lives in a dynamically indexed array.
 
-import net_abi.app { AppDesc, AppAddr, APP_ADDR_NONE, APP_ADDR_V4, APP_ADDR_V6, app_addr_none, app_addr_v4, app_addr_v6, APP_DEPTH, APP_DEPTH_MASK, APP_SLOT, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, MAX_ENDPOINTS, PING_DEADLINE_MS }
+import net_abi.app { AppDesc, AppAddr, APP_ADDR_NONE, APP_ADDR_V4, APP_ADDR_V6, app_addr_none, app_addr_v4, app_addr_v6, APP_DEPTH, APP_DEPTH_MASK, APP_SLOT, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, APP_KEEPALIVE, AppKeepalive, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, MAX_ENDPOINTS, PING_DEADLINE_MS }
 import libnet.ring { AppRing, AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes }
 import libnet.error { NetError, net_error }
 import ritzlib.net_addr { SocketAddr, IpAddr, Ipv4Addr, Ipv6Addr }
@@ -196,7 +196,8 @@ pub enum TcpWriteOutcome
     Written(i64)                     # bytes published; less than asked is backpressure
     Failed(NetError)
 
-pub enum TcpShutdownOutcome
+# A stream request with no reply (APP_SHUTDOWN, APP_KEEPALIVE).
+pub enum TcpRequestOutcome
     Sent
     Pending                          # the request ring is full; retry
     Failed(NetError)
@@ -868,35 +869,60 @@ impl NetExchange
     # `APP_SHUTDOWN`: half-close, emit FIN, no more writes. Once published
     # the stream's reads drain what the peer already sent. Pending when the
     # request ring is full; call again.
-    pub fn tcp_shutdown(self: @&NetExchange, handle: u32) -> TcpShutdownOutcome
+    pub fn tcp_shutdown(self: @&NetExchange, handle: u32) -> TcpRequestOutcome
         let idx = match self.find_handle(handle)
-            None => return TcpShutdownOutcome.Failed(NetError.Io)
+            None => return TcpRequestOutcome.Failed(NetError.Io)
             Some(i) => i
         let hidx = idx as u64
         if self.handles[hidx].kind != EP_STREAM
-            return TcpShutdownOutcome.Failed(NetError.Io)
+            return TcpRequestOutcome.Failed(NetError.Io)
         if self.handles[hidx].reset
-            return TcpShutdownOutcome.Failed(NetError.Reset)
+            return TcpRequestOutcome.Failed(NetError.Reset)
         if self.handles[hidx].half_closed
-            return TcpShutdownOutcome.Sent
+            return TcpRequestOutcome.Sent
         if self.peer_closed
-            return TcpShutdownOutcome.Failed(NetError.Io)
+            return TcpRequestOutcome.Failed(NetError.Io)
         let id = self.alloc_id()
         let empty: [0]u8 = []
         let none = app_addr_none()
-        var outcome: TcpShutdownOutcome = TcpShutdownOutcome.Pending
+        var outcome: TcpRequestOutcome = TcpRequestOutcome.Pending
         match self.req.publish(APP_SHUTDOWN, id, handle, 0, 0, none, @empty)
             AppPublish.Done =>
                 self.published += 1
                 self.handles[hidx].half_closed = true
-                outcome = TcpShutdownOutcome.Sent
+                outcome = TcpRequestOutcome.Sent
             AppPublish.Full => pass
             AppPublish.BadLength =>
-                outcome = TcpShutdownOutcome.Failed(NetError.Io)
+                outcome = TcpRequestOutcome.Failed(NetError.Io)
             AppPublish.Close(_) =>
                 self.peer_closed = true
-                outcome = TcpShutdownOutcome.Failed(NetError.Io)
+                outcome = TcpRequestOutcome.Failed(NetError.Io)
         outcome
+
+    # `APP_KEEPALIVE`: turn keepalive on or off for a stream, with `k` as
+    # its payload. Pending when the request ring is full; call again.
+    pub fn tcp_keepalive(self: @&NetExchange, handle: u32, k: @AppKeepalive) -> TcpRequestOutcome
+        let idx = match self.find_handle(handle)
+            None => return TcpRequestOutcome.Failed(NetError.Io)
+            Some(i) => i
+        let hidx = idx as u64
+        if self.handles[hidx].kind != EP_STREAM
+            return TcpRequestOutcome.Failed(NetError.Io)
+        if self.handles[hidx].reset
+            return TcpRequestOutcome.Failed(NetError.Reset)
+        if self.peer_closed
+            return TcpRequestOutcome.Failed(NetError.Io)
+        let id = self.alloc_id()
+        let payload = k.encode()
+        match self.req.publish(APP_KEEPALIVE, id, handle, 0, 0, app_addr_none(), @payload)
+            AppPublish.Done =>
+                self.published += 1
+                TcpRequestOutcome.Sent
+            AppPublish.Full => TcpRequestOutcome.Pending
+            AppPublish.BadLength => TcpRequestOutcome.Failed(NetError.Io)
+            AppPublish.Close(_) =>
+                self.peer_closed = true
+                TcpRequestOutcome.Failed(NetError.Io)
 
     # Close `handle` locally and tell the service, best effort. Drop cannot
     # wait, so a full request ring loses the APP_CLOSE; the service reaps

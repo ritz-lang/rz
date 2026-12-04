@@ -9,7 +9,8 @@
 #     68 are the DHCP client's. Port 0 asks for one in 49152..=65535.
 #   - app_request: one request's validated private copy (libnet.ring has
 #     checked flags, _pad, length and arena_off) turned into what the
-#     service does with it.
+#     service does with it; app_keepalive and keepalive_from read an
+#     APP_KEEPALIVE's payload.
 #
 # The status values are the negative Errno numbers RING2_NET.md names;
 # this package imports no ritzlib, so they are constants here.
@@ -17,9 +18,11 @@
 import net_abi.app {
     AppDesc, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE,
     APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN,
+    APP_KEEPALIVE, APP_KEEPALIVE_BYTES, AppKeepalive,
     APP_ADDR_NONE, APP_SLOT, MAX_ENDPOINTS,
 }
 import netstack.ipv4 { DHCP_SERVER_PORT, DHCP_CLIENT_PORT }
+import netstack.tcp.conn { Keepalive }
 
 # AppDesc.status values of an EV_ERROR.
 pub const APP_EIO: i16 = -5
@@ -209,6 +212,8 @@ pub enum AppReq
     Accept(u32, u32)                 # id, listener handle
     # APP_SHUTDOWN: half-close the stream handle, emit FIN.
     Shutdown(u32, u32)               # id, handle
+    # APP_KEEPALIVE: the stream handle; its payload is an AppKeepalive.
+    Keepalive(u32, u32)              # id, handle
     Inval(u32)                       # id: a reply kind whose fields are wrong
     BadF(u32)                        # id: a close of handle 0
     Bad                              # not dispatched: no kind, no id, or a status
@@ -258,4 +263,46 @@ pub fn app_request(d: AppDesc) -> AppReq
             if d.handle == 0 or d.length != 0 or d.port != 0 or d.family != APP_ADDR_NONE
                 return AppReq.Inval(d.id)
             AppReq.Shutdown(d.id, d.handle)
+        APP_KEEPALIVE =>
+            let bad_len = d.length != APP_KEEPALIVE_BYTES
+            if d.handle == 0 or bad_len or d.port != 0 or d.family != APP_ADDR_NONE
+                return AppReq.Inval(d.id)
+            AppReq.Keepalive(d.id, d.handle)
         _ => AppReq.Bad
+
+# The little-endian u32 at `at`; the caller has checked the length.
+fn le32_at(bytes: [u8], at: i64) -> u32
+    var v: u32 = 0
+    for i in 0..4
+        v = v | ((bytes[at + i] as u32) << (8 * i) as u32)
+    v
+
+# An APP_KEEPALIVE payload, or None when it is not APP_KEEPALIVE_BYTES
+# long, `on` is not 0 or 1, the padding is not zero, or it is off with any
+# field set.
+pub fn app_keepalive(bytes: [u8]) -> Option<AppKeepalive>
+    if bytes.len != APP_KEEPALIVE_BYTES as i64
+        return None
+    if bytes[0] > 1 or bytes[2] != 0 or bytes[3] != 0
+        return None
+    let k = AppKeepalive {
+        on: bytes[0] == 1,
+        probes: bytes[1],
+        idle_ms: le32_at(bytes, 4),
+        interval_ms: le32_at(bytes, 8),
+    }
+    if not k.on and (k.probes != 0 or k.idle_ms != 0 or k.interval_ms != 0)
+        return None
+    Some(k)
+
+# The connection's keepalive for a decoded request: None when it is off,
+# else its timing with each zero field at RFC 1122's default.
+pub fn keepalive_from(k: @AppKeepalive) -> Option<Keepalive>
+    if not k.on
+        return None
+    let base = Keepalive.rfc1122()
+    Some(Keepalive {
+        idle_ms: if k.idle_ms == 0 then base.idle_ms else k.idle_ms as u64,
+        interval_ms: if k.interval_ms == 0 then base.interval_ms else k.interval_ms as u64,
+        probes: if k.probes == 0 then base.probes else k.probes as i64,
+    })

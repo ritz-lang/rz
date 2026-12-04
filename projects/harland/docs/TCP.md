@@ -110,6 +110,20 @@ Requests, app to service:
 | `APP_LISTEN` | 8 | Bind and listen on the port, with a backlog; the reply is `EV_BOUND` and the handle is the listener. |
 | `APP_ACCEPT` | 9 | Take the next completed connection of a listener; the reply is `EV_ACCEPTED`, whose handle and addr are the stream and the peer. |
 | `APP_SHUTDOWN` | 10 | Half-close: no more app bytes, emit FIN; the reply is `EV_CLOSED` when the send side and the peer's are done. |
+| `APP_KEEPALIVE` | 11 | Turn keepalive on or off for a stream handle; the payload is `AppKeepalive`. No reply on success; `EV_ERROR` `-22` for a malformed payload, `-9` for an unknown handle. |
+
+`APP_KEEPALIVE`'s payload is `APP_KEEPALIVE_BYTES` (12) little-endian
+bytes, `net_abi.app.AppKeepalive`:
+
+| Offset | Field | Meaning |
+|---|---|---|
+| 0 | `on: u8` | 0 off, 1 on; any other value is `-22` |
+| 1 | `probes: u8` | unanswered probes before the drop; 0 is the default, 9 |
+| 2 | `u16` | zero |
+| 4 | `idle_ms: u32` | silence before the first probe; 0 is the default, 2 h |
+| 8 | `interval_ms: u32` | between unanswered probes; 0 is the default, 75 s |
+
+Off carries no tuning: an off payload with any non-zero byte is `-22`.
 
 Events, service to app:
 
@@ -265,8 +279,15 @@ The timers, each rescheduled by the state machine:
   is not implemented, and neither is the timestamp-option alternative, so
   a new incarnation of the same 4-tuple waits out the 2 MSL. The
   ephemeral-port scan never picks a 4-tuple that is still in TIME_WAIT.
-- **Keepalive.** Not in this milestone: an idle connection is left alone
-  until the service loop adds the probe.
+- **Keepalive.** Off by default, as RFC 9293 section 3.8.4 and RFC 1122
+  section 4.2.3.6 require: an idle connection is left alone. A socket turns
+  it on with `APP_KEEPALIVE` (`TcpStream.set_keepalive`), with RFC 1122's
+  defaults (2 hours of silence, then a probe every 75 s, dropped with
+  `ETIMEDOUT` after 9 unanswered) or its own idle time, interval and count.
+  A probe is a bare ACK one byte before SND.NXT, so the peer answers it
+  without data; any segment in either direction restarts the idle clock
+  and forgets the unanswered count. Only an ESTABLISHED connection probes.
+  `Conn.set_keepalive(None, now)` turns it off again and stops the clock.
 
 **The RTO estimator** is `RtoEstimator` (`netstack/src/tcp/rto.ritz`),
 RFC 6298 as written: the first sample sets SRTT = R and RTTVAR = R/2,
@@ -367,8 +388,23 @@ impl TcpStream
     # Half-close: no more writes; reads drain what the peer already sent.
     # Ok(None) while the request ring is full.
     pub fn shutdown(self: @TcpStream) -> Result<Option<()>, NetError>
+    # Keepalive off, on with the service's defaults, or tuned. Ok(None)
+    # while the request ring is full.
+    pub fn set_keepalive(self: @TcpStream, ka: Keepalive) -> Result<Option<()>, NetError>
     # The remote end of this stream.
     pub fn peer(self: @TcpStream) -> SocketAddr
+
+# Keepalive for one stream (section 4, "Keepalive").
+pub enum Keepalive
+    Off
+    On                               # 2 h idle, a probe every 75 s, 9 probes
+    Tuned(KeepaliveTuning)
+
+# None keeps that field's default; a Some(0) is taken as 1.
+pub struct KeepaliveTuning
+    idle_ms: Option<u32>
+    interval_ms: Option<u32>
+    probes: Option<u8>
 
 pub struct TcpListener
     ...
@@ -515,14 +551,22 @@ queue, and each drop waited a full RTO. The 1% loss case is unchanged.
 
 | Guest, TCG, 16 MiB each way in turn | Up (guest to host) | Down (host to guest) |
 |---|---|---|
-| virtio-net, clean | 1.8 s, 8.8 MiB/s | 2.6 s, 6.2 MiB/s |
+| virtio-net, clean | 0.55-1.55 s, 10.3-29.0 MiB/s | 24.0-27.2 s, 0.59-0.67 MiB/s |
 | virtio-net, default faults | 185 s, 0.09 MiB/s | 32.1 s, 0.50 MiB/s |
 | e1000e, clean | 1.7 s, 9.3 MiB/s | 3.4 s, 4.7 MiB/s |
 | e1000e, default faults | 163 s, 0.10 MiB/s | 31.0 s, 0.52 MiB/s |
 
-The clean rows predate the RFC 6298 estimator, NewReno and SACK; the
-faulted rows are with them, and no better than the earlier 158 s and
-148 s up, 29.5 s and 29.3 s down. Up is the guest's
+The virtio-net clean row is two runs with the RFC 6298 estimator,
+NewReno and SACK (`NIC=virtio` and every `BULK_*` fault at 0 in
+`tools/test_tcp_boot.sh`); before them it was 1.8 s, 8.8 MiB/s up and
+2.6 s, 6.2 MiB/s down. Up runs the guest's core as the sender and is
+faster, though TCG makes it vary threefold between runs. Down is slower:
+the fixture logs 156 and 165 retransmits on a link that loses nothing,
+and each costs the fixture's 200 ms RTO; why the guest's receiver leaves
+them unacknowledged is not yet known. The e1000e
+clean row still predates the estimator, NewReno and SACK. The faulted
+rows are with them, and no better than the earlier 158 s and 148 s up,
+29.5 s and 29.3 s down. Up is the guest's
 core sending to a fixture that offers no SACK and keeps no out-of-order
 data: every segment past a hole is discarded, so each loss costs the
 rest of the window, which NewReno resends one segment per round trip.

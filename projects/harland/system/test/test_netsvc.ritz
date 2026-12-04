@@ -46,7 +46,8 @@ import system.netsvc {
 import net_abi.app {
     AppDesc, AppAddr, app_addr_none, app_addr_v4, app_addr_v6, APP_ADDR_V4,
     APP_ADDR_V6, APP_DEPTH, APP_REQ_DESC_OFF, APP_BIND, APP_SEND_TO, APP_PING,
-    APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, EV_DATAGRAM,
+    APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_KEEPALIVE,
+    AppKeepalive, EV_DATAGRAM,
     EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED,
     EV_ACCEPTED, PING_DEADLINE_MS, APP_SLOT,
 }
@@ -2587,6 +2588,59 @@ fn test_tcp_write_reaches_the_wire_and_inbound_data_the_app() -> i32
         return 8
     if g_evbuf[0] != 'h' as u8 or g_evbuf[1] != 'i' as u8
         return 9
+    0
+
+fn app_set_keepalive(id: u32, handle: u32, k: AppKeepalive) -> bool
+    let wire = k.encode()
+    app_req(APP_KEEPALIVE, id, handle, 0, no_addr(), @wire)
+
+# True when the next frame on the wire is a bare keepalive ACK: no data,
+# one byte before what the peer has acknowledged.
+fn took_keepalive_probe(st: @TcpTestStream) -> bool
+    match got_tcp(drv_take())
+        Some(seg) => seg.flags == TCP_ACK and seg.payload.len == 0 and seg.seq == st.our_iss
+        None => false
+
+[[test]]
+fn test_tcp_keepalive_turned_on_probes_then_times_out() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None => return 1
+    # Off by default: a long silence sends nothing.
+    svc.service(5000)
+    assert got_tcp(drv_take()).is_none(), "no probe while keepalive is off"
+    let tuned = AppKeepalive { on: true, probes: 2, idle_ms: 1000, interval_ms: 500 }
+    assert app_set_keepalive(2, st.handle, tuned), "the request is on the ring"
+    svc.service(5010)
+    assert not app_event_ready(), "a set option is not answered"
+    svc.service(6009)
+    assert got_tcp(drv_take()).is_none(), "not a millisecond early"
+    svc.service(6010)
+    assert took_keepalive_probe(@st), "the first probe"
+    svc.service(6510)
+    assert took_keepalive_probe(@st), "the second probe"
+    svc.service(7010)
+    assert app_event() and g_evd.kind == EV_ERROR, "the stream fails"
+    assert g_evd.handle == st.handle and g_evd.status == -110, "ETIMEDOUT on its handle"
+    0
+
+[[test]]
+fn test_tcp_keepalive_refuses_a_bad_payload_and_an_unknown_handle() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None => return 1
+    let off_tuned = AppKeepalive { on: false, probes: 3, idle_ms: 0, interval_ms: 0 }
+    assert app_set_keepalive(2, st.handle, off_tuned), "the request is on the ring"
+    svc.service(20)
+    assert app_event() and ev_is(EV_ERROR, 2, -22), "a malformed setting is EINVAL"
+    let on = AppKeepalive { on: true, probes: 0, idle_ms: 0, interval_ms: 0 }
+    assert app_set_keepalive(3, st.handle + 40, on), "the request is on the ring"
+    svc.service(30)
+    assert app_event() and ev_is(EV_ERROR, 3, -9), "an unknown handle is EBADF"
     0
 
 const GAP_SEG: i64 = 1000

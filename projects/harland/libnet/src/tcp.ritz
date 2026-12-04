@@ -1,7 +1,8 @@
 # Harland ring-3 TCP stream API (docs/TCP.md "libnet API")
 #
 # TcpStream and TcpListener, the typed face of libnet.client's
-# APP_CONNECT / APP_WRITE / APP_LISTEN / APP_ACCEPT / APP_SHUTDOWN engine.
+# APP_CONNECT / APP_WRITE / APP_LISTEN / APP_ACCEPT / APP_SHUTDOWN /
+# APP_KEEPALIVE engine.
 # Every call is non-blocking like the datagram calls: Ok(None) means the
 # service has not answered yet, so the caller waits for DATA and calls
 # again; a failure is a NetError, never an errno number.
@@ -10,12 +11,52 @@
 # exchange (the app's mapped region, alive for the process) must outlive
 # every stream and listener.
 
-import net_abi.app { APP_SLOT }
+import net_abi.app { APP_SLOT, AppKeepalive }
 import ritzlib.net_addr { SocketAddr }
-import libnet.client { NetExchange, TcpConnectOutcome, TcpListenOutcome, TcpAcceptOutcome, TcpReadOutcome, TcpWriteOutcome, TcpShutdownOutcome }
+import libnet.client {
+    NetExchange, TcpConnectOutcome, TcpListenOutcome, TcpAcceptOutcome,
+    TcpReadOutcome, TcpWriteOutcome, TcpRequestOutcome,
+}
 import libnet.error { NetError }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+
+# Keepalive for one stream (docs/TCP.md "Timers"). A stream starts with
+# it off; On uses RFC 1122's defaults.
+pub enum Keepalive
+    Off
+    On                               # 2 h idle, a probe every 75 s, 9 probes
+    Tuned(KeepaliveTuning)
+
+# A keepalive's timing. None keeps that field's default; a Some(0) is
+# taken as 1, the least the field means.
+pub struct KeepaliveTuning
+    idle_ms: Option<u32>             # silence before the first probe
+    interval_ms: Option<u32>         # between unanswered probes
+    probes: Option<u8>               # unanswered probes before the drop
+
+# A tuned field as the payload carries it, where 0 is the default.
+fn wire_u32(v: Option<u32>) -> u32
+    match v
+        Some(n) => if n == 0 then 1 else n
+        None => 0
+
+fn wire_u8(v: Option<u8>) -> u8
+    match v
+        Some(n) => if n == 0 then 1 else n
+        None => 0
+
+# `ka` as APP_KEEPALIVE's payload.
+fn keepalive_payload(ka: Keepalive) -> AppKeepalive
+    match ka
+        Off => AppKeepalive { on: false, probes: 0, idle_ms: 0, interval_ms: 0 }
+        On => AppKeepalive { on: true, probes: 0, idle_ms: 0, interval_ms: 0 }
+        Tuned(t) => AppKeepalive {
+            on: true,
+            probes: wire_u8(t.probes),
+            idle_ms: wire_u32(t.idle_ms),
+            interval_ms: wire_u32(t.interval_ms),
+        }
 
 # A connected TCP stream. The engine's state lives in the exchange's handle
 # table; this carries the handle, the peer and the exchange it belongs to.
@@ -63,9 +104,19 @@ impl TcpStream
     # Ok(None) while the request ring is full; call again.
     pub fn shutdown(self: @TcpStream) -> Result<Option<()>, NetError>
         match self.ex.tcp_shutdown(self.handle)
-            TcpShutdownOutcome.Sent => Ok(Some(()))
-            TcpShutdownOutcome.Pending => Ok(None)
-            TcpShutdownOutcome.Failed(e) => Err(e)
+            TcpRequestOutcome.Sent => Ok(Some(()))
+            TcpRequestOutcome.Pending => Ok(None)
+            TcpRequestOutcome.Failed(e) => Err(e)
+
+    # Turn keepalive off, on, or on with its own timing. Ok(None) while
+    # the request ring is full; call again. A stream the peer reset is
+    # Err(NetError.Reset).
+    pub fn set_keepalive(self: @TcpStream, ka: Keepalive) -> Result<Option<()>, NetError>
+        let payload = keepalive_payload(ka)
+        match self.ex.tcp_keepalive(self.handle, @payload)
+            TcpRequestOutcome.Sent => Ok(Some(()))
+            TcpRequestOutcome.Pending => Ok(None)
+            TcpRequestOutcome.Failed(e) => Err(e)
 
     # The remote end of this stream.
     pub fn peer(self: @TcpStream) -> SocketAddr

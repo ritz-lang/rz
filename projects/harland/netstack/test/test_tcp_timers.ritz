@@ -1,5 +1,6 @@
 # Harland netstack: TCP timers on a simulated clock (docs/TCP.md section 4).
-# Keepalive's idle -> probe -> death sequence, the zero-window persist
+# Keepalive off by default and, once a socket turns it on, its idle ->
+# probe -> death sequence; the zero-window persist
 # backoff and its resume on a window update, Nagle and silly-window
 # coalescing, and a soak across the whole 2 MSL clock that must not fire a
 # millisecond early.
@@ -9,7 +10,7 @@ import netstack.tcp.conn {
     TcpState, AppCommand,
     EV_WRITABLE, EV_ERROR, APP_ETIMEDOUT,
     TIME_WAIT_MS, PERSIST_BASE_MS,
-    KEEPALIVE_IDLE_MS, KEEPALIVE_INT_MS, KEEPALIVE_PROBES,
+    KEEPALIVE_IDLE_MS, KEEPALIVE_INT_MS, KEEPALIVE_PROBES, Keepalive,
 }
 import test.support.tcp {
     CLIENT_ISS, PEER_WINDOW,
@@ -22,11 +23,27 @@ var g_data: [8192]u8
 # Keepalive
 
 [[test]]
+fn test_keepalive_is_off_by_default() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    assert c.next_deadline().is_none(), "nothing is timed on an idle connection"
+    # A day of silence, then a week: no probe ever goes out.
+    let day = c.on_timer(12 * KEEPALIVE_IDLE_MS)
+    assert day.reply_count == 0 and day.event_count == 0, "no probe after a day"
+    let week = c.on_timer(84 * KEEPALIVE_IDLE_MS)
+    assert week.reply_count == 0 and week.event_count == 0, "no probe after a week"
+    assert c.keepalive_probes == 0, "no probe counted"
+    assert c.state == TcpState.Established, "the idle connection stays up"
+    0
+
+[[test]]
 fn test_keepalive_probes_an_idle_peer_then_dies() -> i32
     var c = new_client()
     var s = new_server()
     handshake(@&c, @&s, 0)
-    # After the handshake the idle clock runs for the full threshold.
+    c.set_keepalive(Some(Keepalive.rfc1122()), 0)
+    # Turned on, the idle clock runs for the full threshold.
     let first = match c.next_deadline()
         Some(t) => t
         None => return 1
@@ -52,10 +69,48 @@ fn test_keepalive_probes_an_idle_peer_then_dies() -> i32
     0
 
 [[test]]
+fn test_a_tuned_keepalive_uses_its_own_idle_interval_and_count() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    c.set_keepalive(Some(Keepalive { idle_ms: 1000, interval_ms: 500, probes: 3 }), 10)
+    let first = match c.next_deadline()
+        Some(t) => t
+        None => return 1
+    assert first == 1010, "idle from when it was turned on"
+    assert c.on_timer(1009).reply_count == 0, "not a millisecond early"
+    assert c.on_timer(1010).reply_count == 1, "the first probe"
+    assert c.on_timer(1509).reply_count == 0, "the interval, not RFC 1122's 75 s"
+    assert c.on_timer(1510).reply_count == 1, "the second probe"
+    assert c.on_timer(2010).reply_count == 1, "the third probe"
+    assert c.state == TcpState.Established, "still up after three probes"
+    let dead = c.on_timer(2510)
+    assert dead.reply_count == 0, "no fourth probe"
+    assert dead.event_count == 1 and dead.events[0].status == APP_ETIMEDOUT, "ETIMEDOUT after three"
+    assert c.state == TcpState.Closed, "the connection drops"
+    0
+
+[[test]]
+fn test_turning_keepalive_off_stops_the_probes() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    c.set_keepalive(Some(Keepalive.rfc1122()), 0)
+    assert c.on_timer(KEEPALIVE_IDLE_MS).reply_count == 1, "a probe while on"
+    c.set_keepalive(None, KEEPALIVE_IDLE_MS + 1)
+    assert c.keepalive_probes == 0, "the count is forgotten"
+    assert c.next_deadline().is_none(), "nothing is timed once off"
+    let later = c.on_timer(KEEPALIVE_IDLE_MS * 4)
+    assert later.reply_count == 0 and later.event_count == 0, "no probe and no drop"
+    assert c.state == TcpState.Established, "the connection stays up"
+    0
+
+[[test]]
 fn test_any_segment_resets_the_keepalive_clock() -> i32
     var c = new_client()
     var s = new_server()
     handshake(@&c, @&s, 0)
+    c.set_keepalive(Some(Keepalive.rfc1122()), 0)
     let probe = c.on_timer(KEEPALIVE_IDLE_MS)
     assert probe.reply_count == 1, "the first probe"
     assert c.keepalive_probes == 1, "counted"

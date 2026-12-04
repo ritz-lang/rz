@@ -9,19 +9,20 @@
 #
 # The proof points, one test each: connect refused (a RST), the other
 # EV_ERROR statuses, partial writes and backpressure through EV_WRITABLE,
-# EOF, reset, listener bind/accept, half-close and close on drop.
+# EOF, reset, listener bind/accept, half-close, keepalive and close on drop.
 
-import net_abi.app { AppDesc, AppAddr, app_addr_none, app_addr_v4, APP_SLOT, APP_DEPTH, APP_REGION_SIZE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, APP_CLOSE, EV_STREAM, EV_BOUND, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, EV_ERROR }
+import net_abi.app { AppDesc, AppAddr, app_addr_none, app_addr_v4, APP_SLOT, APP_DEPTH, APP_REGION_SIZE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, APP_KEEPALIVE, APP_KEEPALIVE_BYTES, AppKeepalive, APP_CLOSE, EV_STREAM, EV_BOUND, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, EV_ERROR }
 import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, app_req_ring, app_ev_ring }
 import libnet.client { NetExchange }
 import libnet.error { NetError, ERRNO_REFUSED, ERRNO_RESET, ERRNO_TIMEDOUT, ERRNO_UNREACHABLE }
 import ritzlib.net_addr { SocketAddr, IpAddr, Ipv4Addr }
-import libnet.tcp { TcpStream, TcpListener }
+import libnet.tcp { TcpStream, TcpListener, Keepalive, KeepaliveTuning }
 import ritzlib.option
 import ritzlib.result { Result }
 
 var g_region: [APP_REGION_SIZE / 8]u64
 var g_exchange: NetExchange
+var g_req_bytes: AppBytes
 
 # Zero the region and reset the exchange onto it; returns the region's
 # address, for the fake service's own AppProducer.
@@ -431,6 +432,90 @@ fn test_shutdown_half_closes() -> i32
             match e
                 NetError.Closed => pass
                 _ => return 6
+    0
+
+# ---------------------------------------------------------------------------
+# 7a. set_keepalive publishes APP_KEEPALIVE with the setting's payload.
+# ---------------------------------------------------------------------------
+
+# The next request the app published with its payload in g_req_bytes, or
+# a zero descriptor when the ring is empty.
+fn take_req_bytes(req: @&AppConsumer) -> AppDesc
+    loop
+        match req.poll()
+            AppPoll.Ready(desc) =>
+                match req.take(desc, @&g_req_bytes)
+                    AppTake.Desc(d, _) => return d
+                    _ => continue
+            _ => return zero_desc()
+
+# True when the request just taken carries exactly `want`'s encoding.
+fn payload_is(d: AppDesc, want: AppKeepalive) -> bool
+    if d.kind != APP_KEEPALIVE or d.length != APP_KEEPALIVE_BYTES
+        return false
+    let wire = want.encode()
+    for i in 0..(APP_KEEPALIVE_BYTES as i64)
+        if g_req_bytes[i] != wire[i]
+            return false
+    true
+
+fn set_ok(stream: @TcpStream, ka: Keepalive) -> bool
+    match stream.set_keepalive(ka)
+        Result.Ok(o) => o.is_some()
+        Result.Err(_) => false
+
+[[test]]
+fn test_set_keepalive_publishes_the_setting() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let stream = match establish(@&svc, @&req, sa(10, 0, 2, 2, 27), 13)
+        Result.Ok(s) => s
+        Result.Err(_) => return 1
+
+    assert set_ok(@stream, Keepalive.On), "on is published"
+    let on = take_req_bytes(@&req)
+    assert on.handle == 13 and on.id == 2, "for the stream's handle, with an id"
+    let defaults = AppKeepalive { on: true, probes: 0, idle_ms: 0, interval_ms: 0 }
+    assert payload_is(on, defaults), "on, every field the service's default"
+
+    let tuning = KeepaliveTuning { idle_ms: Some(60000), interval_ms: Some(5000), probes: Some(3) }
+    assert set_ok(@stream, Keepalive.Tuned(tuning)), "tuned is published"
+    let tuned = AppKeepalive { on: true, probes: 3, idle_ms: 60000, interval_ms: 5000 }
+    assert payload_is(take_req_bytes(@&req), tuned), "the tuning on the wire"
+
+    # An untuned field stays the service's default; a zero is the least, 1.
+    let partial = KeepaliveTuning { idle_ms: Some(0), interval_ms: None, probes: Some(0) }
+    assert set_ok(@stream, Keepalive.Tuned(partial)), "partly tuned is published"
+    let least = AppKeepalive { on: true, probes: 1, idle_ms: 1, interval_ms: 0 }
+    assert payload_is(take_req_bytes(@&req), least), "None is 0 on the wire, Some(0) is 1"
+
+    assert set_ok(@stream, Keepalive.Off), "off is published"
+    let off = AppKeepalive { on: false, probes: 0, idle_ms: 0, interval_ms: 0 }
+    assert payload_is(take_req_bytes(@&req), off), "off is all zero"
+    0
+
+[[test]]
+fn test_set_keepalive_on_a_reset_stream_fails() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let empty: [0]u8 = []
+    let stream = match establish(@&svc, @&req, sa(10, 0, 2, 2, 28), 14)
+        Result.Ok(s) => s
+        Result.Err(_) => return 1
+    assert svc_publish(@&svc, EV_ERROR, 0, 14, 0, ERRNO_RESET as i16, no_addr(), @empty), "reset"
+    var buf: [8]u8 = [0; 8]
+    assert stream.read(@buf).is_err(), "the read sees the reset"
+    match stream.set_keepalive(Keepalive.On)
+        Result.Ok(_) =>
+            assert false, "a reset stream takes no option"
+        Result.Err(e) =>
+            match e
+                NetError.Reset => pass
+                _ =>
+                    assert false, "the error is Reset"
+    assert take_req_bytes(@&req).kind == 0, "nothing was published"
     0
 
 # ---------------------------------------------------------------------------

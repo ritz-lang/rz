@@ -7,9 +7,11 @@
 import net_abi.app {
     AppDesc, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE,
     APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN,
+    APP_KEEPALIVE, APP_KEEPALIVE_BYTES, AppKeepalive,
     APP_F_NONE, APP_ADDR_NONE, APP_ADDR_V4, APP_SLOT, MAX_ENDPOINTS,
 }
-import netstack.app { AppPorts, AppBound, BindError, AppOwner, AppReq, PortView, APP_PORT_EPHEMERAL_MIN, APP_ATTACH_CAP, app_request }
+import netstack.app { AppPorts, AppBound, BindError, AppOwner, AppReq, PortView, APP_PORT_EPHEMERAL_MIN, APP_ATTACH_CAP, app_request, app_keepalive, keepalive_from }
+import netstack.tcp.conn { KEEPALIVE_IDLE_MS, KEEPALIVE_INT_MS, KEEPALIVE_PROBES }
 
 # The port PRNG is seeded from the kernel CSPRNG by netd; a test uses a
 # fixed non-zero seed so the sequence is reproducible.
@@ -407,9 +409,88 @@ fn test_listen_accept_and_shutdown_decode() -> i32
 
 [[test]]
 fn test_an_unknown_kind_is_not_dispatched() -> i32
-    # Kind 11 is no request, even with an id.
-    if not is_bad(app_request(req(11, 15, 0, 0, 0)))
-        return 1
+    # Kind 12 is no request, even with an id.
+    assert is_bad(app_request(req(12, 15, 0, 0, 0))), "kind 12 is not dispatched"
+    0
+
+# ---------------------------------------------------------------------------
+# Keepalive
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_keepalive_decodes_on_a_stream_handle_with_its_payload() -> i32
+    match app_request(req(APP_KEEPALIVE, 16, 5, 0, APP_KEEPALIVE_BYTES))
+        AppReq.Keepalive(id, handle) =>
+            assert id == 16 and handle == 5, "the id and the stream handle"
+        _ =>
+            assert false, "a well-formed APP_KEEPALIVE decodes"
+    match app_request(req(APP_KEEPALIVE, 16, 0, 0, APP_KEEPALIVE_BYTES))
+        AppReq.Inval(_) => pass
+        _ =>
+            assert false, "handle 0 is Inval"
+    match app_request(req(APP_KEEPALIVE, 16, 5, 0, APP_KEEPALIVE_BYTES - 1))
+        AppReq.Inval(_) => pass
+        _ =>
+            assert false, "a short payload is Inval"
+    match app_request(req(APP_KEEPALIVE, 16, 5, 80, APP_KEEPALIVE_BYTES))
+        AppReq.Inval(_) => pass
+        _ =>
+            assert false, "a port is Inval"
+    assert is_bad(app_request(req(APP_KEEPALIVE, 0, 5, 0, APP_KEEPALIVE_BYTES))), "no id is Bad"
+    0
+
+[[test]]
+fn test_keepalive_payload_round_trips() -> i32
+    let sent = AppKeepalive { on: true, probes: 3, idle_ms: 60000, interval_ms: 5000 }
+    let wire = sent.encode()
+    match app_keepalive(@wire)
+        Some(k) =>
+            assert k.on and k.probes == 3, "on, three probes"
+            assert k.idle_ms == 60000 and k.interval_ms == 5000, "idle and interval"
+        None =>
+            assert false, "an encoded payload decodes"
+    # The bytes are the contract: little-endian, `on` first.
+    assert wire[0] == 1 and wire[1] == 3, "on, probes"
+    assert wire[4] == 0x60 and wire[5] == 0xEA, "idle_ms 60000, little-endian"
+    0
+
+[[test]]
+fn test_a_malformed_keepalive_payload_is_refused() -> i32
+    let on = AppKeepalive { on: true, probes: 0, idle_ms: 0, interval_ms: 0 }
+    let good = on.encode()
+    assert app_keepalive(@good).is_some(), "on, every field defaulted"
+    let whole: [u8] = @good
+    assert app_keepalive(whole[0..11]).is_none(), "one byte short"
+    var bad_on = good
+    bad_on[0] = 2
+    assert app_keepalive(@bad_on).is_none(), "on is 0 or 1"
+    var bad_pad = good
+    bad_pad[2] = 1
+    assert app_keepalive(@bad_pad).is_none(), "the padding is 0"
+    let off = AppKeepalive { on: false, probes: 3, idle_ms: 0, interval_ms: 0 }
+    let off_tuned = off.encode()
+    assert app_keepalive(@off_tuned).is_none(), "off carries no tuning"
+    0
+
+[[test]]
+fn test_keepalive_from_fills_rfc_1122_defaults() -> i32
+    let off = AppKeepalive { on: false, probes: 0, idle_ms: 0, interval_ms: 0 }
+    assert keepalive_from(@off).is_none(), "off is no keepalive"
+    let defaults = AppKeepalive { on: true, probes: 0, idle_ms: 0, interval_ms: 0 }
+    match keepalive_from(@defaults)
+        Some(k) =>
+            assert k.idle_ms == KEEPALIVE_IDLE_MS, "2 h idle"
+            assert k.interval_ms == KEEPALIVE_INT_MS, "75 s apart"
+            assert k.probes == KEEPALIVE_PROBES, "nine probes"
+        None =>
+            assert false, "on is a keepalive"
+    let tuned = AppKeepalive { on: true, probes: 4, idle_ms: 30000, interval_ms: 0 }
+    match keepalive_from(@tuned)
+        Some(k) =>
+            assert k.idle_ms == 30000 and k.probes == 4, "the tuned fields"
+            assert k.interval_ms == KEEPALIVE_INT_MS, "the zero field defaults"
+        None =>
+            assert false, "on is a keepalive"
     0
 
 # ---------------------------------------------------------------------------
