@@ -1,0 +1,112 @@
+# fde_cipher.ritz - the sector cipher the FDE crypt layer applies.
+#
+# A volume names its payload cipher by the header's CipherId; this module
+# turns that id plus the derived key into the one operation the block layer
+# needs: encrypt or decrypt one sector in place. It holds the key expanded
+# once at unlock, so a transfer of many sectors pays for setup once.
+#
+# ChaCha20 takes 32 key bytes and a 12-byte nonce: the 4-byte volume id from
+# the header followed by the 8-byte big-endian sector number, counter zero.
+# AES-256-XTS takes 64 key bytes and uses the sector number as its data-unit
+# index. The crypt layer must derive the key length this module reports; the
+# two ciphers do not share one length.
+
+import aes_xts
+import chacha20
+import cpuid
+import crypto_error
+import fde_header
+import ritzlib.endian
+import ritzlib.span
+
+const CHACHA20_KEY_BYTES: i64 = 32
+const XTS_KEY_BYTES: i64 = 64
+
+# A volume's payload cipher, keyed and ready for sector-sized calls.
+pub struct FdeCipher
+    cipher: FdeCipherKind
+
+# The keyed state of the chosen cipher. The variant is the cipher id, so the
+# key of the cipher that was not chosen has no field to live in.
+enum FdeCipherKind
+    ChaCha20(ChaCha20State)
+    Xts(Aes256Xts)
+
+impl FdeCipher
+    # Key `id` with `key`. For CipherId.Xts the first 64 bytes are used and
+    # the CPU must have AES-NI; Err(InstructionUnavailable) otherwise. For
+    # ChaCha20 the first 32 bytes are used. `volume_id` is the 4-byte value
+    # from the header and is ignored by XTS.
+    pub fn new(id: CipherId, key: [64]u8, volume_id: [4]u8) -> Result<FdeCipher, CryptoError>
+        match id
+            CipherId.ChaCha20 =>
+                Ok(FdeCipher { cipher: FdeCipherKind.ChaCha20(chacha20_state(key, volume_id)) })
+            CipherId.Xts =>
+                Ok(FdeCipher { cipher: FdeCipherKind.Xts(Aes256Xts.new(key)?) })
+
+    # The key length `id` takes, in bytes.
+    pub fn key_bytes(id: CipherId) -> i64
+        match id
+            CipherId.ChaCha20 => CHACHA20_KEY_BYTES
+            CipherId.Xts => XTS_KEY_BYTES
+
+    # True when this CPU can run `id`. XTS needs AES-NI; ChaCha20 always runs.
+    pub fn is_available(id: CipherId) -> bool
+        match id
+            CipherId.ChaCha20 => true
+            CipherId.Xts => cpu_has_aes_ni() != 0
+
+    # The cipher to format a new volume with here: XTS where AES-NI exists,
+    # because it has no same-sector XOR leak, and ChaCha20 otherwise. The
+    # kernel may choose XTS only once it preserves SIMD state across a
+    # context switch, so its boot-time policy can pin ChaCha20 independently.
+    pub fn preferred() -> CipherId
+        if cpu_has_aes_ni() != 0
+            CipherId.Xts
+        else
+            CipherId.ChaCha20
+
+    # Encrypt one sector in place.
+    pub fn encrypt_sector(self: @&FdeCipher, sector: u64, data: [u8]) -> Result<(), CryptoError>
+        match self.cipher
+            FdeCipherKind.ChaCha20(state) => state.crypt_sector(sector, data)
+            FdeCipherKind.Xts(xts) => xts.encrypt_sector(sector, data)
+
+    # Decrypt one sector in place.
+    pub fn decrypt_sector(self: @&FdeCipher, sector: u64, data: [u8]) -> Result<(), CryptoError>
+        match self.cipher
+            FdeCipherKind.ChaCha20(state) => state.crypt_sector(sector, data)
+            FdeCipherKind.Xts(xts) => xts.decrypt_sector(sector, data)
+
+# The 32-byte ChaCha20 key and the volume id its nonce starts with. A type
+# of its own so the key is wiped when the cipher is released.
+struct ChaCha20State
+    key: [32]u8
+    volume_id: [4]u8
+
+impl Drop for ChaCha20State
+    # Wipe the key on release.
+    fn drop(self: @&ChaCha20State)
+        let key: [u8] = @self.key
+        key.secure_zero()
+
+impl ChaCha20State
+    # XOR one sector; encryption and decryption are the same.
+    fn crypt_sector(self: @ChaCha20State, sector: u64, data: [u8]) -> Result<(), CryptoError>
+        var nonce: [12]u8 = [0; 12]
+        for i in 0..4
+            nonce[i] = self.volume_id[i]
+        let nonce_view: [u8] = @nonce
+        endian_write_u64_be(nonce_view, 4, sector)
+
+        let key: [u8] = @self.key
+        let buf: *u8 = data.get_ptr(0)
+        chacha20_xor(key.get_ptr(0), @nonce[0], 0, buf, data.len, buf)?
+        Ok(())
+
+# A ChaCha20 state holding the first 32 bytes of `key`.
+fn chacha20_state(key: [64]u8, volume_id: [4]u8) -> ChaCha20State
+    var chacha_key: [32]u8
+    for i in 0..CHACHA20_KEY_BYTES
+        chacha_key[i] = key[i]
+    ChaCha20State { key: chacha_key, volume_id: volume_id }

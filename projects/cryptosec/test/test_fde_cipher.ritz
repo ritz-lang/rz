@@ -1,0 +1,145 @@
+# test/test_fde_cipher.ritz - the FDE sector cipher for each header cipher id.
+#
+# Both ciphers must round-trip a sector in place and bind the ciphertext to
+# the sector number; the key length the header promises must match what the
+# implementation takes, and XTS must refuse rather than run a table-based AES
+# fallback when AES-NI is absent.
+
+import cryptosec.cpuid
+import cryptosec.crypto_error
+import cryptosec.fde_cipher
+import cryptosec.fde_header { CipherId }
+import cryptosec.mem { mem_eq }
+import ritzlib.span
+
+fn sample_key() -> [64]u8
+    var key: [64]u8
+    for i in 0..64
+        key[i] = (i * 7) as u8
+    key
+
+fn sample_volume_id() -> [4]u8
+    [0xDE, 0xAD, 0xBE, 0xEF]
+
+fn fill_sector(sector: [u8])
+    for i in 0..sector.len
+        sector[i] = (i * 3) as u8
+
+fn cipher_for(id: CipherId) -> Result<FdeCipher, CryptoError>
+    FdeCipher.new(id, sample_key(), sample_volume_id())
+
+[[test]]
+fn test_fde_cipher_chacha20_round_trips_a_sector() -> i32
+    var ctx = FdeCipher.new(CipherId.ChaCha20, sample_key(), sample_volume_id()).unwrap()
+    var buffer: [512]u8
+    fill_sector(@buffer)
+    var plain: [512]u8
+    fill_sector(@plain)
+    let data: [u8] = @buffer
+    match ctx.encrypt_sector(7, data)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "ChaCha20 encrypts any sector"
+            return 1
+    assert mem_eq(@buffer[0], @plain[0], 512) == 0, "the ciphertext differs from the plaintext"
+    match ctx.decrypt_sector(7, data)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "ChaCha20 decrypts any sector"
+            return 2
+    assert mem_eq(@buffer[0], @plain[0], 512) == 1, "round trip restores the sector"
+    0
+
+[[test]]
+fn test_fde_cipher_chacha20_binds_the_sector_number() -> i32
+    var ctx = FdeCipher.new(CipherId.ChaCha20, sample_key(), sample_volume_id()).unwrap()
+    var first: [512]u8
+    var second: [512]u8
+    fill_sector(@first)
+    fill_sector(@second)
+    let a: [u8] = @first
+    let b: [u8] = @second
+    match ctx.encrypt_sector(0, a)
+        Ok(_) => pass
+        Err(_) => return 1
+    match ctx.encrypt_sector(1, b)
+        Ok(_) => pass
+        Err(_) => return 2
+    assert mem_eq(@first[0], @second[0], 512) == 0, "the sector number is in the nonce"
+    0
+
+[[test]]
+fn test_fde_cipher_xts_round_trips_a_sector() -> i32
+    if cpu_has_aes_ni() == 0
+        return 0
+    var ctx = FdeCipher.new(CipherId.Xts, sample_key(), sample_volume_id()).unwrap()
+    var buffer: [512]u8
+    fill_sector(@buffer)
+    var plain: [512]u8
+    fill_sector(@plain)
+    let data: [u8] = @buffer
+    match ctx.encrypt_sector(9, data)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "XTS encrypts a whole sector"
+            return 1
+    assert mem_eq(@buffer[0], @plain[0], 512) == 0, "the ciphertext differs from the plaintext"
+    match ctx.decrypt_sector(9, data)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "XTS decrypts a whole sector"
+            return 2
+    assert mem_eq(@buffer[0], @plain[0], 512) == 1, "round trip restores the sector"
+    0
+
+[[test]]
+fn test_fde_cipher_the_two_ids_produce_different_ciphertext() -> i32
+    if cpu_has_aes_ni() == 0
+        return 0
+    var chacha = FdeCipher.new(CipherId.ChaCha20, sample_key(), sample_volume_id()).unwrap()
+    var xts = FdeCipher.new(CipherId.Xts, sample_key(), sample_volume_id()).unwrap()
+    var first: [512]u8
+    var second: [512]u8
+    fill_sector(@first)
+    fill_sector(@second)
+    let a: [u8] = @first
+    let b: [u8] = @second
+    match chacha.encrypt_sector(0, a)
+        Ok(_) => pass
+        Err(_) => return 1
+    match xts.encrypt_sector(0, b)
+        Ok(_) => pass
+        Err(_) => return 2
+    assert mem_eq(@first[0], @second[0], 512) == 0, "different cipher ids, different ciphertext"
+    0
+
+[[test]]
+fn test_fde_cipher_key_lengths_follow_the_cipher_id() -> i32
+    assert FdeCipher.key_bytes(CipherId.ChaCha20) == 32, "ChaCha20 key is 32 bytes"
+    assert FdeCipher.key_bytes(CipherId.Xts) == 64, "XTS key is 64 bytes"
+    0
+
+[[test]]
+fn test_fde_cipher_x_ts_needs_aes_ni_and_chacha20_does_not() -> i32
+    assert FdeCipher.is_available(CipherId.ChaCha20), "ChaCha20 is the portable fallback"
+    assert FdeCipher.is_available(CipherId.Xts) == (cpu_has_aes_ni() != 0), "XTS needs AES-NI"
+    0
+
+[[test]]
+fn test_fde_cipher_prefers_xts_exactly_when_aes_ni_exists() -> i32
+    if cpu_has_aes_ni() != 0
+        assert FdeCipher.preferred() == CipherId.Xts, "AES-NI makes XTS the default"
+    else
+        assert FdeCipher.preferred() == CipherId.ChaCha20, "without AES-NI ChaCha20 is the default"
+    0
+
+[[test]]
+fn test_fde_cipher_xts_refuses_without_aes_ni() -> i32
+    if cpu_has_aes_ni() != 0
+        return 0
+    match cipher_for(CipherId.Xts)
+        Err(e) =>
+            assert e.message().eq("required instruction unavailable"), "no table-based fallback"
+        Ok(_) =>
+            assert false, "XTS must refuse without AES-NI"
+    0

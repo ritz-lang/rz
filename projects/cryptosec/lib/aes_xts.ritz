@@ -1,0 +1,129 @@
+# AES-256-XTS (IEEE 1619) for fixed-size full-disk-encryption sectors.
+#
+# The key is 64 bytes: a 32-byte data key followed by a 32-byte tweak key.
+# The sector number is the 128-bit data-unit index, encoded little-endian, and
+# the tweak is AES-encrypted once per sector and advanced by the XTS alpha
+# multiply for each 16-byte block. Encryption and decryption are in place.
+#
+# Only the AES-NI path is offered. The data path and the key schedule both
+# stay in hardware, so a secret key never addresses an S-box table; a CPU
+# without AES-NI gets CryptoError.InstructionUnavailable and the caller keeps
+# ChaCha20, the portable fallback.
+#
+# Sectors are whole blocks. A length that is not a multiple of 16 (or is
+# shorter than one block) is refused before anything is written; ciphertext
+# stealing is not needed for 512- or 4096-byte sectors.
+
+import aes
+import cpuid
+import crypto_error
+import ritzlib.endian
+import ritzlib.span
+
+const XTS_BLOCK_BYTES: i64 = 16
+const XTS_KEY_BYTES: i64 = 64
+
+# The low byte XORed into the tweak on a carry out of GF(2^128).
+const XTS_ALPHA_REDUCTION: u8 = 0x87
+
+# The two AES-256 schedules: one for data blocks, one for the tweak.
+pub struct Aes256Xts
+    data_keys: [240]u8
+    tweak_keys: [240]u8
+
+impl Aes256Xts
+    # The key length this cipher takes, in bytes.
+    pub fn key_bytes() -> i64
+        XTS_KEY_BYTES
+
+    # Expand a 64-byte key. Err(InstructionUnavailable) when the CPU has no
+    # AES-NI; nothing is expanded and no table-based path is substituted.
+    pub fn new(key: [64]u8) -> Result<Aes256Xts, CryptoError>
+        var ctx = Aes256Xts { data_keys: [0; 240], tweak_keys: [0; 240] }
+        ctx.schedule(@key)?
+        Ok(ctx)
+
+    # Expand `key` into this value in place, for a caller that must not pass
+    # a schedule through a return slot. Err(InvalidLength) unless `key` is
+    # exactly 64 bytes, then Err(InstructionUnavailable) without AES-NI; on
+    # either error this value is untouched. The key is copied, so the caller
+    # may wipe its own.
+    pub fn schedule(self: @&Aes256Xts, key: [u8]) -> Result<(), CryptoError>
+        if key.len != XTS_KEY_BYTES
+            return Err(CryptoError.InvalidLength)
+        if cpu_has_aes_ni() == 0
+            return Err(CryptoError.InstructionUnavailable)
+        aes256_expand_key_ni(@self.data_keys, key.to(32))
+        aes256_expand_key_ni(@self.tweak_keys, key.slice(32, XTS_KEY_BYTES))
+        Ok(())
+
+    # Encrypt `data` as the sector `sector`. Err(InvalidLength) if `data` is
+    # not a whole number of blocks; `data` is then untouched.
+    pub fn encrypt_sector(self: @Aes256Xts, sector: u64, data: [u8]) -> Result<(), CryptoError>
+        xts_crypt(self, sector, data, false)
+
+    # Decrypt `data` as the sector `sector`.
+    pub fn decrypt_sector(self: @Aes256Xts, sector: u64, data: [u8]) -> Result<(), CryptoError>
+        xts_crypt(self, sector, data, true)
+
+impl Drop for Aes256Xts
+    # Wipe both schedules when the cipher is released.
+    fn drop(self: @&Aes256Xts)
+        let data: [u8] = @self.data_keys
+        data.secure_zero()
+        let tweak: [u8] = @self.tweak_keys
+        tweak.secure_zero()
+
+# Multiply the 128-bit little-endian tweak by x in GF(2^128) modulo
+# x^128 + x^7 + x^2 + x + 1 (IEEE 1619 §5.2).
+fn xts_mul_alpha(tweak: [u8]) -> void
+    let carry: u32 = ((tweak[15] as u32) >> 7) & 1
+    var i: i64 = 15
+    while i > 0
+        let cur: u32 = tweak[i] as u32
+        let prev: u32 = tweak[i - 1] as u32
+        tweak[i] = ((cur << 1) | (prev >> 7)) as u8
+        i -= 1
+    tweak[0] = ((tweak[0] as u32) << 1) as u8
+    if carry != 0
+        tweak[0] = tweak[0] ^ XTS_ALPHA_REDUCTION
+
+# One XTS block: C = AES(P ^ T) ^ T. Reads `input` into a scratch block
+# first, so input and output may be the same address.
+fn xts_encrypt_block(ctx: @Aes256Xts, tweak: [u8], input: [u8], output: [u8]) -> void
+    var mixed: [16]u8
+    for i in 0..XTS_BLOCK_BYTES
+        mixed[i] = input[i] ^ tweak[i]
+    aes256_encrypt_block_ni_schedule(@ctx.data_keys, @mixed, output)
+    for i in 0..XTS_BLOCK_BYTES
+        output[i] = output[i] ^ tweak[i]
+
+# One XTS block: P = AES^-1(C ^ T) ^ T.
+fn xts_decrypt_block(ctx: @Aes256Xts, tweak: [u8], input: [u8], output: [u8]) -> void
+    var mixed: [16]u8
+    for i in 0..XTS_BLOCK_BYTES
+        mixed[i] = input[i] ^ tweak[i]
+    aes256_decrypt_block_ni_schedule(@ctx.data_keys, @mixed, output)
+    for i in 0..XTS_BLOCK_BYTES
+        output[i] = output[i] ^ tweak[i]
+
+fn xts_crypt(ctx: @Aes256Xts, sector: u64, data: [u8], decrypting: bool) -> Result<(), CryptoError>
+    if data.len < XTS_BLOCK_BYTES or data.len % XTS_BLOCK_BYTES != 0
+        return Err(CryptoError.InvalidLength)
+
+    var seq: [16]u8 = [0; 16]
+    let seq_view: [u8] = @seq
+    endian_write_u64_le(seq_view, 0, sector)
+
+    var tweak: [16]u8
+    let tweak_view: [u8] = @tweak
+    aes256_encrypt_block_ni_schedule(@ctx.tweak_keys, @seq, tweak_view)
+
+    for b in 0..data.len / XTS_BLOCK_BYTES
+        let block: [u8] = data.slice(b * XTS_BLOCK_BYTES, (b + 1) * XTS_BLOCK_BYTES)
+        if decrypting
+            xts_decrypt_block(ctx, tweak_view, block, block)
+        else
+            xts_encrypt_block(ctx, tweak_view, block, block)
+        xts_mul_alpha(tweak_view)
+    Ok(())

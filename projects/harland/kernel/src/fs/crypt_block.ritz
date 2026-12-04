@@ -1,8 +1,8 @@
 # Harland - the full-disk-encryption block layer
 #
 # A goliath BlockDevice over a storage driver that encrypts the payload with
-# ChaCha20 and keeps the primary and backup headers in the clear. The volume
-# is laid out as
+# the header's cipher, ChaCha20 or AES-256-XTS, and keeps the primary and
+# backup headers in the clear. The volume is laid out as
 #
 #     primary header   64 KiB at the start
 #     payload          capacity sectors: Goliath's sector 0 is this region's 0
@@ -10,23 +10,33 @@
 #
 # so a caller that hands in a device of `inner.sectors` sectors sees
 # `inner.sectors - 2 * header_sectors` and never a header. Each payload
-# sector is its own ChaCha20 unit: nonce = 4-byte volume id || 8-byte
-# big-endian payload sector number, block counter 0. A transfer is encrypted
-# in the caller's buffer with one key schedule and no allocation.
+# sector is its own cipher unit. Under ChaCha20 its nonce is the 4-byte
+# volume id || the 8-byte big-endian payload sector number, block counter 0.
+# Under XTS the payload sector number is the IEEE 1619 tweak. A transfer is
+# encrypted in the caller's buffer with one key schedule and no allocation.
+#
+# AES-NI holds key and data in XMM registers the kernel does not save for
+# itself, so each XTS sector, and the key schedule, runs with interrupts
+# disabled (arch/x86_64/simd.ritz).
 #
 # `sector_bytes` is the device's logical block size. Goliath uses 512-byte
 # sectors; a 4 KiB device works the same way, with 16 header sectors.
 # docs/FULL_DISK_ENCRYPTION.md, "Cipher".
 
 import ritzlib.endian { endian_write_u64_be }
+import ritzlib.result { Result }
 import ritzlib.span { span_from_ptr }
+import cryptosec.aes_xts { Aes256Xts }
 import cryptosec.chacha20 { ChaCha20Key }
+import cryptosec.crypto_error { CryptoError }
+import io { interrupts_enabled, disable_interrupts, enable_interrupts }
 import syscall.errno { Errno }
 import goliath.block_store { BlockDevice }
 
 # Payload cipher ids from the on-disk header. A reader refuses an id it does
 # not implement rather than guessing.
 pub const CIPHER_CHACHA20: u32 = 1
+pub const CIPHER_XTS: u32 = 2
 
 # Each of the two headers: the primary at the start, the backup at the end.
 pub const CRYPT_HEADER_BYTES: u64 = 65536
@@ -35,7 +45,8 @@ pub const CRYPT_SECTOR_512: u32 = 512
 pub const CRYPT_SECTOR_4096: u32 = 4096
 
 const CRYPT_NONCE_BYTES: i64 = 12
-const CRYPT_KEY_BYTES: i64 = 32
+const CHACHA20_KEY_BYTES: i64 = 32
+const XTS_KEY_BYTES: i64 = 64
 const CRYPT_VOLUME_ID_BYTES: i64 = 4
 
 # Why a volume could not be attached.
@@ -46,20 +57,66 @@ pub enum CryptError
     BadSectorSize(u32)
     # The device has no payload between its two headers.
     DeviceTooSmall(u64)
-    # Fewer than 32 bytes were supplied as the cipher key.
+    # The key is shorter than the cipher takes (32 bytes for ChaCha20) or,
+    # for XTS, is not exactly 64.
     BadKey
+    # XTS was named and this CPU has no AES-NI: there is no table-based AES.
+    NoAesNi
     # Fewer than 4 bytes were supplied as the volume id.
     BadVolumeId
 
+# The payload cipher an attached volume runs.
+enum SectorCipher
+    ChaCha20
+    Xts
+
+# Which way a transfer goes through the cipher. ChaCha20 is the same both
+# ways; XTS is not.
+enum Transfer
+    Encrypt
+    Decrypt
+
+# How an XTS transfer keeps the vector registers AES-NI uses to itself.
+pub enum SimdGuard
+    # Interrupts off across each sector: the kernel keeps no vector state of
+    # its own, so an IRQ mid-sector would run compiled code over it.
+    InterruptsOff
+    # IF left alone: a hosted test, where `cli` faults.
+    Hosted
+
 # An attached volume: the driver below, the scheduled key, and the geometry.
+# Only the key `cipher` names is scheduled; the other is never read.
 pub struct CryptDevice
     inner: BlockDevice
+    cipher: SectorCipher
     key: ChaCha20Key
+    xts: Aes256Xts
+    simd: SimdGuard
     volume_id: [4]u8
     sector_bytes: u32
     header_sectors: u64
 
 impl CryptDevice
+    # A device with no volume and no key: every transfer is refused until
+    # crypt_attach fills it in.
+    pub fn unattached() -> CryptDevice
+        CryptDevice {
+            inner: BlockDevice {
+                dev: null,
+                sectors: 0,
+                read: refuse_transfer,
+                write: refuse_transfer,
+                flush: refuse_flush,
+            },
+            cipher: SectorCipher.ChaCha20,
+            key: ChaCha20Key { state: [0; 16] },
+            xts: Aes256Xts { data_keys: [0; 240], tweak_keys: [0; 240] },
+            simd: SimdGuard.Hosted,
+            volume_id: [0; 4],
+            sector_bytes: CRYPT_SECTOR_512,
+            header_sectors: 0,
+        }
+
     # Payload capacity in sectors: the device without its two headers.
     fn payload_sectors(self: @CryptDevice) -> u64
         self.inner.sectors - self.header_sectors * 2
@@ -81,21 +138,41 @@ impl CryptDevice
         endian_write_u64_be(n, CRYPT_VOLUME_ID_BYTES, lba)
         nonce
 
-    # Encrypt or decrypt `count` sectors starting at payload sector `first`,
-    # in place, one nonce per sector. False if the cipher refuses, which a
-    # single sector (at most 64 blocks) cannot make it do.
-    fn crypt_sectors(self: @CryptDevice, first: u64, count: u32, buf: *u8) -> bool
+    # The caller's transfer buffer for `count` sectors, as one span.
+    fn transfer(self: @CryptDevice, count: u32, buf: *u8) -> [u8]
+        span_from_ptr<u8>(buf, count as i64 * self.sector_bytes as i64)
+
+    # Encrypt or decrypt the whole sectors in `data`, the first being payload
+    # sector `first`, in place, each under its own nonce or tweak. False if
+    # the cipher refuses, which a whole 512- or 4096-byte sector cannot make
+    # it do.
+    fn crypt_sectors(self: @CryptDevice, first: u64, data: [u8], dir: Transfer) -> bool
         let len: i64 = self.sector_bytes as i64
-        let sectors: i64 = count as i64
-        for i in 0..sectors
-            let nonce: [12]u8 = self.sector_nonce(first + (i as u64))
-            let p: *u8 = buf + i * len
-            match self.key.xor(@nonce[0], 0, p, len, p)
-                Ok(_) =>
-                    pass
-                Err(_) =>
-                    return false
+        for i in 0..data.len / len
+            let sector: [u8] = data.slice(i * len, (i + 1) * len)
+            let lba: u64 = first + (i as u64)
+            let done: bool = match self.cipher
+                SectorCipher.ChaCha20 => self.chacha20_sector(lba, sector)
+                SectorCipher.Xts => self.xts_sector(lba, sector, dir)
+            if not done
+                return false
         true
+
+    fn chacha20_sector(self: @CryptDevice, lba: u64, sector: [u8]) -> bool
+        let nonce: [12]u8 = self.sector_nonce(lba)
+        match self.key.xor(@nonce[0], 0, sector.ptr, sector.len, sector.ptr)
+            Ok(_) => true
+            Err(_) => false
+
+    fn xts_sector(self: @CryptDevice, lba: u64, sector: [u8], dir: Transfer) -> bool
+        let was_on: bool = simd_enter(self.simd)
+        let done: Result<(), CryptoError> = match dir
+            Transfer.Encrypt => self.xts.encrypt_sector(lba, sector)
+            Transfer.Decrypt => self.xts.decrypt_sector(lba, sector)
+        simd_leave(was_on)
+        match done
+            Ok(_) => true
+            Err(_) => false
 
     # The encrypted volume as Goliath sees it: sector 0 is payload sector 0
     # and the capacity leaves both headers out. The result borrows `self`,
@@ -111,8 +188,8 @@ impl CryptDevice
 
 # The goliath BlockDevice callbacks. Each receives the raw device token the
 # BlockDevice hands back and the caller's transfer buffer, and returns 0 or
-# the driver's negative error: that ABI is C-shaped, so these three are the
-# module's raw-pointer boundary.
+# the driver's negative error: that ABI is C-shaped, so these and the
+# self-tests' inner devices below are the module's raw-pointer boundary.
 fn crypt_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
     let state: *CryptDevice = dev as *CryptDevice
     if not (*state).holds(lba, count)
@@ -121,7 +198,7 @@ fn crypt_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
     let rc: i32 = f(state.inner.dev, state.header_sectors + lba, count, buf)
     if rc != 0
         return rc
-    if not (*state).crypt_sectors(lba, count, buf)
+    if not state.crypt_sectors(lba, state.transfer(count, buf), Transfer.Decrypt)
         return Errno.Io as i32
     0
 
@@ -129,7 +206,7 @@ fn crypt_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
     let state: *CryptDevice = dev as *CryptDevice
     if not (*state).holds(lba, count)
         return Errno.Io as i32
-    if not (*state).crypt_sectors(lba, count, buf)
+    if not state.crypt_sectors(lba, state.transfer(count, buf), Transfer.Encrypt)
         return Errno.Io as i32
     let f: fn(*u8, u64, u32, *u8) -> i32 = state.inner.write
     f(state.inner.dev, state.header_sectors + lba, count, buf)
@@ -139,46 +216,169 @@ fn crypt_flush(dev: *u8) -> i32
     let f: fn(*u8) -> i32 = state.inner.flush
     f(state.inner.dev)
 
-# Attach `inner` as an encrypted volume. `cipher`, `key` (32 bytes) and
-# `volume_id` (4 bytes) come from the header; `sector_bytes` is the device's
-# logical block size. Returns the payload capacity in sectors, and fills
-# `state` in place so the key never passes through a return slot, which a
-# caller that keeps the volume in a static cannot afford. On an error
-# `state` is untouched.
+# Interrupts off for an AES-NI sequence under `guard`; whether they were on,
+# for simd_leave.
+fn simd_enter(guard: SimdGuard) -> bool
+    match guard
+        SimdGuard.InterruptsOff =>
+            let was_on: bool = interrupts_enabled()
+            disable_interrupts()
+            was_on
+        SimdGuard.Hosted => false
+
+fn simd_leave(was_on: bool)
+    if was_on
+        enable_interrupts()
+
+# Attach `inner` as an encrypted volume. `cipher`, `key` and `volume_id`
+# (4 bytes) come from the header: ChaCha20 reads the first 32 key bytes, XTS
+# takes exactly 64 and needs AES-NI. `sector_bytes` is the device's logical
+# block size; `guard` is how XTS work keeps its vector registers, from the
+# key schedule on. Returns the payload capacity in sectors, and fills `state`
+# in place so the key never passes through a return slot, which a caller
+# that keeps the volume in a static cannot afford. On an error `state` is
+# untouched.
 pub fn crypt_attach(
     state: *CryptDevice,
     inner: BlockDevice,
     cipher: u32,
     key: [u8],
     volume_id: [u8],
-    sector_bytes: u32
+    sector_bytes: u32,
+    guard: SimdGuard
 ) -> Result<u64, CryptError>
-    if cipher != CIPHER_CHACHA20
-        return Err(CryptError.UnknownCipher(cipher))
+    let kind: SectorCipher = sector_cipher(cipher)?
     if sector_bytes != CRYPT_SECTOR_512 and sector_bytes != CRYPT_SECTOR_4096
         return Err(CryptError.BadSectorSize(sector_bytes))
-    if key.len < CRYPT_KEY_BYTES
-        return Err(CryptError.BadKey)
     if volume_id.len < CRYPT_VOLUME_ID_BYTES
         return Err(CryptError.BadVolumeId)
     let header_sectors: u64 = CRYPT_HEADER_BYTES / sector_bytes as u64
     if inner.sectors <= header_sectors * 2
         return Err(CryptError.DeviceTooSmall(inner.sectors))
+    match kind
+        SectorCipher.ChaCha20 =>
+            if key.len < CHACHA20_KEY_BYTES
+                return Err(CryptError.BadKey)
+            state.key.schedule(key.ptr)
+        SectorCipher.Xts =>
+            if key.len != XTS_KEY_BYTES
+                return Err(CryptError.BadKey)
+            let was_on: bool = simd_enter(guard)
+            let scheduled: Result<(), CryptoError> = state.xts.schedule(key)
+            simd_leave(was_on)
+            match scheduled
+                Ok(_) => pass
+                Err(_) => return Err(CryptError.NoAesNi)
+    state.cipher = kind
+    state.simd = guard
     state.inner = inner
-    state.key.schedule(key.ptr)
     let id: [u8] = span_from_ptr<u8>(@state.volume_id[0], CRYPT_VOLUME_ID_BYTES)
     id.copy_from(volume_id)
     state.sector_bytes = sector_bytes
     state.header_sectors = header_sectors
     Ok(inner.sectors - header_sectors * 2)
 
-# The inner device's transfers. The contract test below never reads or
-# writes a sector, so reaching one means the test's geometry is wrong.
-fn crypt_selftest_transfer(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+# The cipher a header id names, or UnknownCipher.
+fn sector_cipher(id: u32) -> Result<SectorCipher, CryptError>
+    if id == CIPHER_CHACHA20
+        return Ok(SectorCipher.ChaCha20)
+    if id == CIPHER_XTS
+        return Ok(SectorCipher.Xts)
+    Err(CryptError.UnknownCipher(id))
+
+# The transfers of a device that has none: an unattached CryptDevice's
+# inner device, and the layout test's, which never reads or writes a sector,
+# so reaching one means the test's geometry is wrong.
+fn refuse_transfer(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
     Errno.Io as i32
 
-fn crypt_selftest_flush(dev: *u8) -> i32
+fn refuse_flush(dev: *u8) -> i32
     Errno.Io as i32
+
+# The one sector the XTS self-test's inner device holds, and where it is.
+var g_xts_selftest_sector: [512]u8
+var g_xts_selftest_lba: u64 = 0
+
+fn xts_selftest_sector() -> [u8]
+    span_from_ptr<u8>(@g_xts_selftest_sector[0], CRYPT_SECTOR_512 as i64)
+
+fn xts_selftest_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    if count != 1
+        return Errno.Io as i32
+    let held: [u8] = xts_selftest_sector()
+    held.copy_from(span_from_ptr<u8>(buf, held.len))
+    g_xts_selftest_lba = lba
+    0
+
+fn xts_selftest_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    if count != 1 or lba != g_xts_selftest_lba
+        return Errno.Io as i32
+    let held: [u8] = xts_selftest_sector()
+    span_from_ptr<u8>(buf, held.len).copy_from(held)
+    0
+
+# IEEE 1619 XTS-AES-256: the key (data key, then tweak key), and the first
+# and last ciphertext blocks of data unit 255 over 00..ff twice.
+const XTS_VECTOR_KEY: [64]u8 = [
+    0x27, 0x18, 0x28, 0x18, 0x28, 0x45, 0x90, 0x45, 0x23, 0x53, 0x60, 0x28, 0x74, 0x71, 0x35, 0x26,
+    0x62, 0x49, 0x77, 0x57, 0x24, 0x70, 0x93, 0x69, 0x99, 0x59, 0x57, 0x49, 0x66, 0x96, 0x76, 0x27,
+    0x31, 0x41, 0x59, 0x26, 0x53, 0x58, 0x97, 0x93, 0x23, 0x84, 0x62, 0x64, 0x33, 0x83, 0x27, 0x95,
+    0x02, 0x88, 0x41, 0x97, 0x16, 0x93, 0x99, 0x37, 0x51, 0x05, 0x82, 0x09, 0x74, 0x94, 0x45, 0x92]
+const XTS_VECTOR_UNIT: u64 = 255
+const XTS_VECTOR_FIRST: [16]u8 = [
+    0x1C, 0x3B, 0x3A, 0x10, 0x2F, 0x77, 0x03, 0x86, 0xE4, 0x83, 0x6C, 0x99, 0xE3, 0x70, 0xCF, 0x9B]
+const XTS_VECTOR_LAST: [16]u8 = [
+    0xC4, 0xF3, 0x6F, 0xFD, 0xA9, 0xFC, 0xEA, 0x70, 0xB9, 0xC6, 0xE6, 0x93, 0xE1, 0x48, 0xC1, 0x51]
+
+# Whether `got` begins with the 16 bytes of `want`.
+fn block_is(got: [u8], want: [16]u8) -> bool
+    for i in 0..16
+        if got[i] != want[i]
+            return false
+    true
+
+# An XTS volume through the whole layer, proved at boot (postinit.ritz
+# "fde-xts") and by the host suite: payload sector 255 written through the
+# crypt device lands one header past its number as IEEE 1619's ciphertext,
+# and reads back as the plaintext. False without AES-NI, where XTS refuses.
+pub fn crypt_xts_self_test(guard: SimdGuard) -> bool
+    var key: [64]u8 = XTS_VECTOR_KEY
+    var volume: [4]u8 = [0; 4]
+    let header_sectors: u64 = CRYPT_HEADER_BYTES / CRYPT_SECTOR_512 as u64
+    let inner: BlockDevice = BlockDevice {
+        dev: null,
+        sectors: header_sectors * 2 + XTS_VECTOR_UNIT + 1,
+        read: xts_selftest_read,
+        write: xts_selftest_write,
+        flush: refuse_flush,
+    }
+    var state: CryptDevice = CryptDevice.unattached()
+    match crypt_attach(@state, inner, CIPHER_XTS, @key, @volume, CRYPT_SECTOR_512, guard)
+        Ok(_) => pass
+        Err(_) => return false
+
+    var sector: [512]u8
+    for i in 0..CRYPT_SECTOR_512 as i64
+        sector[i] = (i % 256) as u8
+    let dev: BlockDevice = state.block_device()
+    let write: fn(*u8, u64, u32, *u8) -> i32 = dev.write
+    if write(dev.dev, XTS_VECTOR_UNIT, 1, @sector[0]) != 0
+        return false
+    let held: [u8] = xts_selftest_sector()
+    if g_xts_selftest_lba != header_sectors + XTS_VECTOR_UNIT
+        return false
+    if not block_is(held, XTS_VECTOR_FIRST)
+        return false
+    if not block_is(held.slice(held.len - 16, held.len), XTS_VECTOR_LAST)
+        return false
+
+    let read: fn(*u8, u64, u32, *u8) -> i32 = dev.read
+    if read(dev.dev, XTS_VECTOR_UNIT, 1, @sector[0]) != 0
+        return false
+    for i in 0..CRYPT_SECTOR_512 as i64
+        if sector[i] != (i % 256) as u8
+            return false
+    true
 
 # The layout and nonce contract a volume depends on, proved at boot
 # (postinit.ritz "fde-layout") and by the host suite: payload capacity is the
@@ -191,13 +391,16 @@ pub fn crypt_layout_self_test() -> bool
     let inner: BlockDevice = BlockDevice {
         dev: null,
         sectors: 300,
-        read: crypt_selftest_transfer,
-        write: crypt_selftest_transfer,
-        flush: crypt_selftest_flush,
+        read: refuse_transfer,
+        write: refuse_transfer,
+        flush: refuse_flush,
     }
 
-    var state: CryptDevice
-    match crypt_attach(@state, inner, CIPHER_CHACHA20, @key, @volume, CRYPT_SECTOR_512)
+    var state: CryptDevice = CryptDevice.unattached()
+    let hosted: SimdGuard = SimdGuard.Hosted
+    let small: Result<u64, CryptError> = crypt_attach(
+        @state, inner, CIPHER_CHACHA20, @key, @volume, CRYPT_SECTOR_512, hosted)
+    match small
         Ok(capacity) =>
             if capacity != 44
                 return false
@@ -212,8 +415,10 @@ pub fn crypt_layout_self_test() -> bool
     if nonce[8] != 0x05 or nonce[9] != 0x06 or nonce[10] != 0x07 or nonce[11] != 0x08
         return false
 
-    var big: CryptDevice
-    match crypt_attach(@big, inner, CIPHER_CHACHA20, @key, @volume, CRYPT_SECTOR_4096)
+    var big: CryptDevice = CryptDevice.unattached()
+    let large: Result<u64, CryptError> = crypt_attach(
+        @big, inner, CIPHER_CHACHA20, @key, @volume, CRYPT_SECTOR_4096, hosted)
+    match large
         Ok(capacity) =>
             capacity == 268
         Err(_) =>

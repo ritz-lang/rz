@@ -23,8 +23,9 @@ inner layer when a pool is shared. A single-user laptop needs FDE only.
 ```
 virtio-blk / NVMe / AHCI          sectors
         │
-   crypt block layer              ChaCha20, one key per volume;
-        │                         header at the start, backup at the end
+   crypt block layer              ChaCha20 or AES-256-XTS, one key per
+        │                         volume; header at the start, backup at the
+        │                         end
    Goliath (block_store,          plaintext sectors; its Merkle hashes are
    Goliath 2 pool)                inside the encryption, so they cannot be
         │                         recomputed without the key
@@ -82,7 +83,8 @@ passphrase ──Argon2id(salt, params)──► KEK (32 B, in the unlock client
                                         │
                                   master key (32 B, random at format)
                                         │ HKDF-SHA256(volume uuid, "fde-v1")
-                                  cipher key (32 B, in the crypt layer only)
+                                  cipher key (32 B ChaCha20, 64 B XTS,
+                                             in the crypt layer only)
 ```
 
 - The **master key** is random at format time and never changes. Every
@@ -93,8 +95,10 @@ passphrase ──Argon2id(salt, params)──► KEK (32 B, in the unlock client
   its 64 MiB working set and time to calibrate. Parameters are stored in
   the slot; a faster machine must still honour the stored cost.
 - The **cipher key** is derived from the master key and the volume UUID,
-  so the header's identity is bound into the key. The crypt layer holds
-  only this key. It never sees the passphrase, the KEK or the master key.
+  so the header's identity is bound into the key. The length follows the
+  header's cipher id: 32 bytes for ChaCha20, 64 for AES-256-XTS (the data
+  key followed by the tweak key). The crypt layer holds only this key. It
+  never sees the passphrase, the KEK or the master key.
 - **Zeroization**: the unlock client wipes the passphrase and KEK before
   exit (a wipe the optimizer cannot elide); the kernel wipes the cipher
   key on lock or shutdown.
@@ -137,7 +141,7 @@ kernel all link. The fixed header is 60 bytes, followed by
 | 0 | 8 | magic `RZFDE001` |
 | 8 | 2 | version (1) |
 | 10 | 2 | header size, `60 + 90 * keyslot_count` |
-| 12 | 2 | cipher id (1 = ChaCha20) |
+| 12 | 2 | cipher id (1 = ChaCha20, 2 = AES-256-XTS) |
 | 14 | 2 | KDF id (1 = Argon2id) |
 | 16 | 8 | payload first sector |
 | 24 | 8 | payload sector count |
@@ -162,9 +166,10 @@ unlocked, and the data would be lost.
 
 ## Cipher
 
-**ChaCha20** is the v1 payload cipher, because `cryptosec` has it and it
-needs no SIMD state. XTS is added as a second cipher id (E4, #5613); the
-kernel has saved SIMD state and had AES-NI built in since #5617.
+The header names the payload cipher; `cryptosec.lib.fde_cipher` dispatches
+on that id and holds the prepared key. v1 has two.
+
+**ChaCha20** (id 1) is the portable fallback, for a CPU without AES-NI.
 
 - Key: 32 bytes. Nonce: 12 bytes, a 4-byte random volume id from the
   header followed by the 8-byte big-endian sector number. Counter starts
@@ -172,14 +177,27 @@ kernel has saved SIMD state and had AES-NI built in since #5617.
   and a torn multi-sector write cannot corrupt its neighbours.
 - No padding and no per-sector tag: a 512-byte sector is exactly 32
   ChaCha20 blocks. 4 KiB sectors are 256.
-- One caveat, the same one dm-crypt's CTR mode carries: rewriting a
-  sector with the same key and nonce leaks the XOR of the old and new
-  plaintext to anyone holding both ciphertexts. Goliath 2's copy-on-write
-  makes same-sector rewrites rare, which is a real mitigation, but
-  Goliath 1's alternating whole-image save does rewrite the same sectors.
-  **AES-256-XTS is the fix**; the kernel now saves a process's SIMD state
-  and runs cryptosec's AES-NI (#5617). The header's cipher id lets a
-  volume move to XTS without a format.
+- Caveat, the same one dm-crypt's CTR mode carries: rewriting a sector
+  with the same key and nonce leaks the XOR of the old and new plaintext
+  to anyone holding both ciphertexts. Goliath 2's copy-on-write makes
+  same-sector rewrites rare, which is a real mitigation, but Goliath 1's
+  alternating whole-image save does rewrite the same sectors.
+
+**AES-256-XTS** (id 2) is the default when the CPU has AES-NI, because it
+removes that caveat. It is IEEE 1619: the 64-byte key is a 32-byte data
+key then a 32-byte tweak key; the tweak is `AES(tweak key, LE128(sector))`,
+and each 16-byte block is `AES-256(data key, P xor T) xor T`, with T
+advanced by multiplication in GF(2^128). Encryption is length-preserving,
+so the sector layout and the Goliath 2 Merkle tree are unchanged.
+
+`cryptosec.lib.aes_xts` implements it with AES-NI instructions only,
+including the key schedule, so no table-based AES exists to fall back to.
+Without AES-NI it refuses with `InstructionUnavailable`; the format layer
+then chooses ChaCha20. The kernel saves a process's SIMD state on every
+entry and runs AES-NI with interrupts disabled (`arch/x86_64/simd.ritz`).
+
+Either way the header's cipher id lets an existing volume move to XTS
+without a format.
 
 Integrity is the filesystem's job (see the threat model). The header and
 keyslots are authenticated with ChaCha20-Poly1305. When the storage stack
@@ -259,8 +277,11 @@ context, with no allocation and a 16 KiB stack.
 - The Goliath 1 whole-image save re-encrypts the whole image on every
   sync. That is a cost of Goliath 1, not of encryption, and Goliath 2
   removes it.
-- Bench it (`bench/`), and put the numbers in CI so a slower cipher path
-  is caught. Measure both 512-byte and 4 KiB sectors.
+- Bench it (`./rz bench cryptosec`), and put the numbers in CI so a slower
+  cipher path is caught. Measure both 512-byte and 4 KiB sectors. On the
+  reference x86-64 host AES-256-XTS encrypts a 512-byte sector in about
+  0.9 µs against ChaCha20's 2.1 µs (the bench reports both medians), which
+  is the second reason it is the default where AES-NI exists.
 
 ## What must exist first
 
@@ -268,6 +289,7 @@ context, with no allocation and a 16 KiB stack.
 |---|---|---|
 | `cryptosec` | Argon2id | Passphrase KDF; only `bcrypt_pbkdf` exists today |
 | `cryptosec` | ChaCha20, Poly1305 and HKDF-SHA256 built freestanding | The kernel crypt layer; linked, and boot-test mode runs the RFC 8439 and RFC 5869 vectors |
+| `cryptosec` | AES-256-XTS with AES-NI (IEEE 1619) | The second cipher id; hosted tests against the published vector and a bench against ChaCha20 |
 | Harland kernel | `GetRandom` from RDRAND/RDSEED, and a refusal when neither exists | Salts, keys and volume ids must never fall back |
 | Harland kernel | A block layer with the crypt wrapper and deferred mount | FDE below Goliath; `kfs_mount` after unlock |
 | Harland sys/ABI | `CAP_TYPE_BLOCK` plus `BlockKeyInstall` / `BlockKeyWipe` | The key moves by syscall, never on a channel or argv |
@@ -300,9 +322,10 @@ E0 is first because nothing below it compiles into the kernel today.
    alternative is rejected.
 3. **Secrets:** two secrets in v1 (disk and login), with one-secret
    unification as a later setting.
-4. **Cipher:** ChaCha20 now; AES-256-XTS once the kernel can use AES-NI.
-   Adiantum is the third option if we want tweakable encryption without
-   AES.
+4. **Cipher:** AES-256-XTS where AES-NI exists, with ChaCha20 as the
+   portable fallback. The kernel saves SIMD state (E4.3) and its crypt
+   layer runs either cipher by the header's id. Adiantum is the third option if we want tweakable encryption
+   without AES.
 5. **Integrity:** rely on Goliath 2's Merkle tree rather than adding
    per-sector AEAD. Per-sector AEAD is independent of the filesystem but
    costs 0.4% (4 KiB) to 3% (512 B) of space and a second authentication
