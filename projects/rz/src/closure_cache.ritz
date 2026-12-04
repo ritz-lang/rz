@@ -1,10 +1,11 @@
 # closure_cache.ritz - the import closures earlier builds discovered.
 #
-# A binary's closure is what `list_deps.py` answers for one query: the
-# entry, the package root, the dependency and source-root JSON and
-# RITZ_PATH, read by the resolver's own code. Asking costs a Python process
-# per target, the most of a build that compiles nothing. So the answer is
-# recorded under the sha256 of the query and the resolver, and recalled.
+# A binary's closure is the answer to one query: the entry, the package
+# root, the dependency and source-root JSON and RITZ_PATH, read by the
+# resolver's own code. A ritz0 build asks ritz0's `list_deps.py`, a Python
+# process per target; any other build asks src.import_resolver, which gives
+# the same answer natively. Either way the answer is recorded under the
+# sha256 of the query and the resolver's code, and recalled.
 #
 # The answer depends on more than the query: on the files' contents, on the
 # candidates the resolver probed and found absent (a new file there would
@@ -34,9 +35,13 @@ import src.build_ctx {
 import src.build_fingerprint { sha256_file }
 import src.build_step { Closure, StepError, module_list }
 import src.clock { print_stamped }
+import src.import_resolver { ImportQuery, find_closure }
 
 const RITZ_PATH_ENTRY: StrView = "RITZ_PATH="
+# Each resolver's code, relative to the compiler root: ritz0's, and the
+# native one in this package.
 const RESOLVER_FILES: [2]StrView = ["ritz0/list_deps.py", "ritz0/import_resolver.py"]
+const NATIVE_RESOLVER_FILES: [2]StrView = ["../rz/src/import_resolver.ritz", "../rz/src/imports.ritz"]
 const FILE_TAG: StrView = "file "
 const MISS_TAG: StrView = "miss "
 const CONFIG_TAG: StrView = "config "
@@ -70,11 +75,13 @@ pub fn ritz_path_of(env: Span<StrView>) -> StrView
             return entry.skip(RITZ_PATH_ENTRY.len)
     ""
 
-# The sha256 of the resolver's code under compiler root `root`, or None when
-# a file of it cannot be read (then nothing is recalled or recorded).
-pub fn resolver_digest(root: StrView) -> Option<String>
+# The sha256 of the resolver's code under compiler root `root` (ritz0's
+# when `ritz0`, else the native one's), or None when a file of it cannot be
+# read (then nothing is recalled or recorded).
+pub fn resolver_digest(root: StrView, ritz0: bool) -> Option<String>
+    let files: [2]StrView = if ritz0 then RESOLVER_FILES else NATIVE_RESOLVER_FILES
     var buf: String = string_new()
-    for rel in RESOLVER_FILES
+    for rel in files
         let path: String = path_join(root, rel)
         match read_file(path.as_view())
             Ok(text) =>
@@ -176,7 +183,7 @@ pub fn record_closure(dir: StrView, key: StrView, closure: @Closure)
 # The key `query` is recorded under in this build, or None when the
 # resolver's code cannot be read.
 fn key_for(ctx: @BuildContext, query: @ClosureQuery, env: Span<StrView>) -> Option<String>
-    match resolver_digest(ctx.root.as_view())
+    match resolver_digest(ctx.root.as_view(), ctx.compiler_name.eq("ritz0"))
         Some(resolver) => Some(query.key(ritz_path_of(env), resolver.as_view()))
         None => None
 
@@ -188,13 +195,28 @@ pub fn recall(ctx: @BuildContext, query: @ClosureQuery, env: Span<StrView>) -> O
     let key: String = key_for(ctx, query, env)?
     recall_closure(closure_dir(ctx.root.as_view()).as_view(), key.as_view())
 
+# The closure `query` asks for: list_deps.py's answer for a ritz0 build,
+# the native resolver's for any other.
+fn find(ctx: @BuildContext, query: @ClosureQuery, env: Span<StrView>) -> Result<Closure, StepError>
+    if ctx.compiler_name.eq("ritz0")
+        return module_list(ctx.python.as_view(), ctx.list_deps.as_view(), query.entry,
+                           query.project_root, query.deps_json, query.sources_json, env)
+    let native: ImportQuery = ImportQuery {
+        entry: query.entry,
+        project_root: query.project_root,
+        deps_json: query.deps_json,
+        sources_json: query.sources_json,
+        ritz_path: ritz_path_of(env),
+    }
+    match find_closure(@native)
+        Ok(closure) => Ok(closure)
+        Err(message) => Err(StepError.Import(message))
+
 # The modules of the closure `query` asks for, discovered now and recorded
 # for the next build.
 pub fn discover_files(ctx: @BuildContext, query: @ClosureQuery,
                       env: Span<StrView>) -> Result<Vec<String>, StepError>
-    let closure: Closure = module_list(ctx.python.as_view(), ctx.list_deps.as_view(),
-                                       query.entry, query.project_root, query.deps_json,
-                                       query.sources_json, env)?
+    let closure: Closure = find(ctx, query, env)?
     if ctx.use_cache
         match key_for(ctx, query, env)
             Some(key) =>

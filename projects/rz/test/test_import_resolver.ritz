@@ -1,0 +1,228 @@
+# test_import_resolver.ritz - the native import closure against ritz0's.
+#
+# testdata/closure_queries.json is every closure query an Indium image build
+# asks. tools/closure_reference.py answers each with ritz0's resolver, as
+# list_deps.py --record would; src.import_resolver must give the same files,
+# misses and configs for every one, or fail where it fails. The corpus is
+# checked in PARTS parts, one test each, so no test nears the time limit.
+
+import ritzlib.fs { mkdir_all, path_join, real_path, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import src.build_proc { EnvUpdate, Output, as_strings, environment, run_split }
+import src.import_resolver { ImportQuery, find_closure }
+
+const CORPUS: StrView = "testdata/closure_queries.json"
+const REFERENCE: StrView = "tools/closure_reference.py"
+# How many disagreements a failing run prints before it stops listing them.
+const SHOWN: i64 = 5
+const PARTS: StrView = "4"
+# The fewest queries a part holds: the corpus is over 300.
+const PART_MIN: i64 = 75
+
+# The text at `doc.key`, "" when absent.
+fn text_of(doc: @Json, key: StrView) -> StrView
+    match doc.get_field(key)
+        Some(v) => v.get_string().unwrap_or("")
+        None => ""
+
+# The text array at `doc.key` as Strings.
+fn texts_of(doc: @Json, key: StrView) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    match doc.get_field(key)
+        Some(list) =>
+            for i in 0..list.array_len()
+                match list.get_index(i)
+                    Some(item) => out.push(string_from(item.get_string().unwrap_or("")))
+                    None => pass
+        None => pass
+    out
+
+# The first place `got` and `want` differ, printed under `what`; true when
+# they are the same list.
+fn same_list(what: StrView, got: @Vec<String>, want: @Vec<String>) -> bool
+    for i in 0..want.len
+        if i >= got.len
+            print("    {what}: native lacks {want[i].as_view()}\n")
+            return false
+        if not got[i].eq(want[i].as_view())
+            print("    {what}[{i}]: native {got[i].as_view()}, ritz0 {want[i].as_view()}\n")
+            return false
+    if got.len > want.len
+        print("    {what}: native adds {got[want.len].as_view()}\n")
+        return false
+    true
+
+# True when the native answer to `query` is ritz0's `answer`.
+fn agrees(query: @Json, answer: @Json) -> bool
+    let native: ImportQuery = ImportQuery {
+        entry: text_of(query, "entry"),
+        project_root: text_of(query, "project_root"),
+        deps_json: text_of(query, "deps"),
+        sources_json: text_of(query, "sources"),
+        ritz_path: text_of(query, "ritz_path"),
+    }
+    let refused: bool = answer.get_field("error").is_some()
+    match find_closure(@native)
+        Ok(closure) =>
+            if refused
+                print("  {native.entry}: ritz0 refuses ({text_of(answer, \"error\")}), native does not\n")
+                return false
+            let files: Vec<String> = texts_of(answer, "files")
+            let misses: Vec<String> = texts_of(answer, "misses")
+            let configs: Vec<String> = texts_of(answer, "configs")
+            let agree: bool = same_list("files", @closure.files, @files) and
+                same_list("misses", @closure.misses, @misses) and
+                same_list("configs", @closure.configs, @configs)
+            if agree
+                return true
+            print("  {native.entry}: differs\n")
+            false
+        Err(message) =>
+            if refused
+                return true
+            print("  {native.entry}: native refuses ({message.as_view()}), ritz0 does not\n")
+            false
+
+# ritz0's answers to part `part` of the corpus, as closure_reference.py
+# prints them.
+[[test_helper]]
+fn reference(part: StrView) -> Json
+    let root: String = match real_path("../..")
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the repository root"
+            string_from("")
+    let none: Vec<EnvUpdate> = vec_new<EnvUpdate>()
+    let entries: Vec<String> = environment(span_from_vec<EnvUpdate>(@none))
+    let env: Vec<StrView> = as_strings(@entries)
+    var args: Vec<StrView> = vec_new<StrView>()
+    args.push(REFERENCE)
+    args.push(CORPUS)
+    args.push(root.as_view())
+    args.push(part)
+    args.push(PARTS)
+    let out: Output = match run_split("python3", span_from_vec<StrView>(@args), span_from_vec<StrView>(@env))
+        Ok(o) => o
+        Err(_) =>
+            assert false, "closure_reference.py runs"
+            return Json.Null
+    assert out.code == 0, "closure_reference.py answers"
+    match json_parse(out.out.as_view())
+        Ok(doc) => doc
+        Err(_) =>
+            assert false, "closure_reference.py prints JSON"
+            Json.Null
+
+# How many queries of part `part` the native resolver answers otherwise
+# than ritz0, counting at most SHOWN; each one is printed.
+[[test_helper]]
+fn disagreements(part: StrView) -> i64
+    let doc: Json = reference(part)
+    assert doc.array_len() >= PART_MIN, "the whole part is answered"
+    var wrong: i64 = 0
+    for i in 0..doc.array_len()
+        match doc.get_index(i)
+            Some(item) =>
+                match item.get_field("query")
+                    Some(query) =>
+                        match item.get_field("answer")
+                            Some(answer) =>
+                                if wrong < SHOWN and not agrees(query, answer)
+                                    wrong += 1
+                            None =>
+                                assert false, "each item has an answer"
+                    None =>
+                        assert false, "each item has a query"
+            None => pass
+    wrong
+
+[[test]]
+fn test_native_closure_matches_ritz0_part_0() -> i32
+    assert disagreements("0") == 0, "every query: the native closure is ritz0's"
+    0
+
+[[test]]
+fn test_native_closure_matches_ritz0_part_1() -> i32
+    assert disagreements("1") == 0, "every query: the native closure is ritz0's"
+    0
+
+[[test]]
+fn test_native_closure_matches_ritz0_part_2() -> i32
+    assert disagreements("2") == 0, "every query: the native closure is ritz0's"
+    0
+
+[[test]]
+fn test_native_closure_matches_ritz0_part_3() -> i32
+    assert disagreements("3") == 0, "every query: the native closure is ritz0's"
+    0
+
+# A tiny package: main imports `lib.a`, which imports `util`; neither is
+# a namespace, so each resolves against the importing file's roots.
+[[test_helper]]
+fn package(name: StrView, main: StrView) -> String
+    let root: String = sandbox_path("import_resolver", name)
+    let src: String = path_join(root.as_view(), "src")
+    let lib: String = path_join(src.as_view(), "lib")
+    match mkdir_all(lib.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "make the package"
+    let files: [3]StrView = ["src/main.ritz", "src/lib/a.ritz", "src/util.ritz"]
+    let bodies: [3]StrView = [main, "import util\n", "fn helper() -> i32\n    0\n"]
+    for i in 0..3
+        let path: String = path_join(root.as_view(), files[i])
+        match write_file(path.as_view(), bodies[i])
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "write a module"
+    root
+
+[[test]]
+fn test_find_closure_lists_imports_sorted_then_the_entry() -> i32
+    let root: String = package("closure", "import lib.a\nimport util { helper }\n")
+    let entry: String = path_join(root.as_view(), "src/main.ritz")
+    let query: ImportQuery = ImportQuery {
+        entry: entry.as_view(), project_root: root.as_view(), deps_json: "",
+        sources_json: "[\"src\"]", ritz_path: "",
+    }
+    match find_closure(@query)
+        Ok(closure) =>
+            assert closure.files.len == 3, "main, lib.a and util"
+            assert closure.files[0].ends_with("src/lib/a.ritz"), "sorted by path"
+            assert closure.files[1].ends_with("src/util.ritz"), "util after lib"
+            assert closure.files[2].eq(entry.as_view()), "the entry last"
+            # util, imported from src/lib, is first looked for beside a.ritz.
+            var probed: bool = false
+            for i in 0..closure.misses.len
+                if closure.misses[i].ends_with("src/lib/util.ritz")
+                    probed = true
+            assert probed, "the miss before util's hit is recorded"
+        Err(_) =>
+            assert false, "the closure resolves"
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    0
+
+[[test]]
+fn test_find_closure_refuses_a_module_that_is_nowhere() -> i32
+    let root: String = package("missing", "import lib.a\nimport nowhere.at_all\n")
+    let entry: String = path_join(root.as_view(), "src/main.ritz")
+    let query: ImportQuery = ImportQuery {
+        entry: entry.as_view(), project_root: root.as_view(), deps_json: "",
+        sources_json: "[\"src\"]", ritz_path: "",
+    }
+    match find_closure(@query)
+        Ok(_) =>
+            assert false, "an unresolved import is an error"
+        Err(message) =>
+            assert message.as_view().ends_with("Cannot find module: nowhere.at_all"), "names the module"
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    0

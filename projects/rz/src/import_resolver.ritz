@@ -1,0 +1,485 @@
+# import_resolver.ritz - a build's import closure, found the way ritz0 finds it.
+#
+# A build compiles one object per module, so it needs every file its entry
+# imports, transitively. ritz0 builds ask ritz0/list_deps.py; every other
+# compiler gets the same answer here, without a Python process. The rules
+# are ritz0/import_resolver.py's (ImportResolver._resolve_import_path):
+#
+#   * An import whose first name is a dependency namespace resolves only in
+#     that dependency: `<path>/<source>/<rest>.ritz` for each of its
+#     `sources` in order, `!` entries included as written.
+#   * Any other import tries, in order: the importing file's directory; the
+#     dependency it belongs to (its package root, then the source root that
+#     holds it); this package's source roots; the project root; each
+#     RITZ_PATH entry. Each root is tried as `a/b.ritz`, then `a.b.ritz`.
+#
+# Namespaces come from the `--deps` JSON, then from each RITZ_PATH entry
+# that holds a ritz.toml, and each of its subdirectories that does: the
+# directory's name, with its [package] `sources` (default `src`).
+#
+# Besides the files, a closure records what it depends on: every candidate
+# probed and found absent before a hit (`misses`: a file appearing there
+# would change the answer) and the ritz.toml files that decided whether a
+# name is a namespace (`configs`). A name that resolves nowhere is an error,
+# as it is for list_deps.py.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.fs {
+    list_dir, mode_is_dir, path_basename, path_dirname, path_join, read_file, real_path, stat
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, JsonMember, json_parse }
+import ritzlib.option { Option }
+import ritzlib.path { path_absolute }
+import ritzlib.result { Result }
+import ritzlib.sort { sort_by }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlDocument, toml_parse }
+import src.build_step { Closure }
+import src.deps { package_sources }
+import src.imports { import_names }
+
+const MANIFEST: StrView = "ritz.toml"
+
+# What a closure query names: the entry module, the package root (empty:
+# found from the entry), the `--deps` and `--sources` JSON and RITZ_PATH.
+pub struct ImportQuery
+    entry: StrView
+    project_root: StrView
+    deps_json: StrView
+    sources_json: StrView
+    ritz_path: StrView
+
+# A dependency namespace: imports starting with `name` resolve under `path`.
+struct Namespace
+    name: String
+    path: String
+    sources: Vec<String>
+
+# A dependency's package root and the source roots inside it.
+struct DependencyRoot
+    root: String
+    sources: Vec<String>
+
+struct Resolver
+    project_root: Option<String>
+    ritz_path_roots: Vec<String>    # every RITZ_PATH entry, existing or not
+    namespaces: Vec<Namespace>      # the --deps ones first, then RITZ_PATH's
+    explicit_count: i64             # how many of `namespaces` came from --deps
+    source_roots: Vec<String>       # this package's, existing or not
+    dependency_roots: Vec<DependencyRoot>
+    recorded: Vec<String>           # names whose ritz.toml files are recorded
+    files: Vec<String>              # resolved, the entry first
+    misses: Vec<String>
+    configs: Vec<String>
+
+# `path` with `.`, `..` and symbolic links resolved, as Python's
+# Path.resolve() gives it: lexically absolute when it does not exist.
+fn resolved(path: StrView) -> String
+    match real_path(path)
+        Ok(p) => p
+        Err(_) => absolute(path)
+
+# `path` made absolute and normal without reading the file system.
+fn absolute(path: StrView) -> String
+    match path_absolute(path)
+        Ok(p) => p
+        Err(_) => string_from(path)
+
+# True when something exists at `path`, following symbolic links.
+fn exists(path: StrView) -> bool
+    match stat(path)
+        Ok(_) => true
+        Err(_) => false
+
+# True when `path` is a directory, following symbolic links.
+fn is_directory(path: StrView) -> bool
+    match stat(path)
+        Ok(st) => mode_is_dir(st.st_mode)
+        Err(_) => false
+
+# True when `path` is `root` or lies under it.
+fn is_under(path: StrView, root: StrView) -> bool
+    if not path.starts_with(root)
+        return false
+    path.len == root.len or root.ends_with("/") or path.get(root.len) == ('/' as u8)
+
+# How many names an absolute path has, counting the root.
+fn depth(path: StrView) -> i64
+    var n: i64 = 1
+    for c in path
+        if c == ('/' as u8)
+            n += 1
+    if path.len == 1 then 1 else n
+
+fn has(list: @Vec<String>, item: StrView) -> bool
+    for i in 0..list.len
+        if list[i].as_view().eq(item)
+            return true
+    false
+
+fn json_strings(value: @Json) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    for i in 0..value.array_len()
+        match value.get_index(i)
+            Some(item) =>
+                match item.get_string()
+                    Some(s) => out.push(string_from(s))
+                    None => pass
+            None => pass
+    out
+
+# The namespaces a `--deps` JSON object names, in its order.
+fn explicit_namespaces(deps_json: StrView) -> Result<Vec<Namespace>, String>
+    var out: Vec<Namespace> = vec_new<Namespace>()
+    if deps_json.len == 0
+        return Ok(out)
+    let doc: Json = match json_parse(deps_json)
+        Ok(d) => d
+        Err(e) =>
+            var message: String = string_from("Error: --deps is not JSON: ")
+            message.push_str(e.message())
+            return Err(message)
+    let members: Span<JsonMember> = doc.members()
+    for i in 0..members.len
+        let member: @JsonMember = @members[i]
+        let path: StrView = match member.value.get_field("path")
+            Some(p) => p.get_string().unwrap_or("")
+            None => ""
+        var sources: Vec<String> = vec_new<String>()
+        match member.value.get_field("sources")
+            Some(list) => sources = json_strings(list)
+            None => pass
+        out.push(Namespace { name: string_from(member.key.as_view()), path: string_from(path),
+                             sources: sources })
+    Ok(out)
+
+# The [package] sources of the ritz.toml in `dir`, or None when it has none
+# or it does not parse: such a directory names no namespace.
+fn manifest_sources(dir: StrView) -> Option<Vec<String>>
+    let path: String = path_join(dir, MANIFEST)
+    let text: String = match read_file(path.as_view())
+        Ok(t) => t
+        Err(_) => return None
+    let doc: TomlDocument = match toml_parse(text.as_view())
+        Ok(d) => d
+        Err(_) => return None
+    Some(package_sources(@doc))
+
+# `a.b.c` split at its dots.
+fn name_parts(name: StrView) -> Vec<StrView>
+    var parts: Vec<StrView> = vec_new<StrView>()
+    var rest: StrView = name
+    loop
+        match rest.split_once('.')
+            Some(pair) =>
+                parts.push(pair.before)
+                rest = pair.after
+            None =>
+                parts.push(rest)
+                return parts
+
+# `parts` from `first` on, joined by `sep`, with `.ritz` after the last.
+fn module_path(parts: @Vec<StrView>, first: i64, sep: u8) -> String
+    var out: String = string_new()
+    for i in first..parts.len
+        if i > first
+            out.push(sep)
+        out.push_str(parts[i])
+    out.push_str(".ritz")
+    out
+
+# `items` sorted, each once.
+fn sorted_unique(items: @Vec<String>) -> Vec<String>
+    var views: Vec<StrView> = vec_new<StrView>()
+    for i in 0..items.len
+        views.push(items[i].as_view())
+    var unit: u8 = 0
+    sort_by(@&views, @&unit, by_text)
+    var out: Vec<String> = vec_new<String>()
+    for i in 0..views.len
+        if out.len == 0 or not out[out.len - 1].eq(views[i])
+            out.push(string_from(views[i]))
+    out
+
+fn by_text(_: @&u8, a: @StrView, b: @StrView) -> Ordering
+    a.cmp(*b)
+
+# The nearest directory at or above `dir` holding `.git` or a `ritzlib`
+# directory: ritz0's project root when the query names none.
+fn find_project_root(dir: StrView) -> Option<String>
+    var current: String = resolved(dir)
+    loop
+        let here: StrView = current.as_view()
+        let parent: StrView = path_dirname(here)
+        if parent.eq(here)
+            return None
+        if exists(path_join(here, ".git").as_view()) or is_directory(path_join(here, "ritzlib").as_view())
+            return Some(current)
+        current = string_from(parent)
+
+impl Resolver
+    fn new(query: @ImportQuery) -> Result<Resolver, String>
+        var project_root: Option<String> = None
+        if query.project_root.len > 0
+            project_root = Some(resolved(query.project_root))
+
+        var ritz_path_roots: Vec<String> = vec_new<String>()
+        var rest: StrView = query.ritz_path
+        while rest.len > 0
+            var entry: StrView = rest
+            match rest.split_once(':')
+                Some(pair) =>
+                    entry = pair.before
+                    rest = pair.after
+                None => rest = rest.skip(rest.len)
+            if entry.len > 0
+                ritz_path_roots.push(resolved(entry))
+
+        let namespaces: Vec<Namespace> = explicit_namespaces(query.deps_json)?
+        let explicit_count: i64 = namespaces.len
+        var resolver: Resolver = Resolver {
+            project_root: project_root,
+            ritz_path_roots: ritz_path_roots,
+            namespaces: namespaces,
+            explicit_count: explicit_count,
+            source_roots: vec_new<String>(),
+            dependency_roots: vec_new<DependencyRoot>(),
+            recorded: vec_new<String>(),
+            files: vec_new<String>(),
+            misses: vec_new<String>(),
+            configs: vec_new<String>(),
+        }
+        resolver.detect_ritz_path_namespaces()
+        resolver.add_source_roots(query.sources_json)?
+        resolver.add_dependency_roots()
+        Ok(resolver)
+
+    # Register the RITZ_PATH entries that are packages, and their
+    # subdirectories that are, as namespaces. The first of a name wins.
+    fn detect_ritz_path_namespaces(self: @&Resolver)
+        for i in 0..self.ritz_path_roots.len
+            let root: String = string_from(self.ritz_path_roots[i].as_view())
+            if not exists(root.as_view())
+                continue
+            self.register_package(root.as_view())
+            if not is_directory(root.as_view())
+                continue
+            let names: Vec<String> = match list_dir(root.as_view())
+                Ok(n) => n
+                Err(_) => continue
+            for j in 0..names.len
+                let sub: String = path_join(root.as_view(), names[j].as_view())
+                if is_directory(sub.as_view())
+                    self.register_package(sub.as_view())
+
+    fn register_package(self: @&Resolver, dir: StrView)
+        let name: StrView = path_basename(dir)
+        if self.namespace_index(name) < self.namespaces.len
+            return
+        if not exists(path_join(dir, MANIFEST).as_view())
+            return
+        match manifest_sources(dir)
+            Some(sources) =>
+                self.namespaces.push(Namespace { name: string_from(name), path: string_from(dir),
+                                                 sources: sources })
+            None => pass
+
+    fn add_source_roots(self: @&Resolver, sources_json: StrView) -> Result<(), String>
+        if sources_json.len == 0
+            return Ok(())
+        let doc: Json = match json_parse(sources_json)
+            Ok(d) => d
+            Err(e) =>
+                var message: String = string_from("Error: --sources is not JSON: ")
+                message.push_str(e.message())
+                return Err(message)
+        let roots: Vec<String> = json_strings(@doc)
+        for i in 0..roots.len
+            let root: StrView = roots[i].as_view()
+            match @self.project_root
+                Some(base) =>
+                    if not root.starts_with("/")
+                        self.source_roots.push(resolved(path_join(base.as_view(), root).as_view()))
+                        continue
+                None => pass
+            self.source_roots.push(resolved(root))
+        Ok(())
+
+    fn add_dependency_roots(self: @&Resolver)
+        for i in 0..self.namespaces.len
+            let ns: @Namespace = @self.namespaces[i]
+            let root: String = resolved(ns.path.as_view())
+            match @self.project_root
+                Some(own) =>
+                    if own.eq(root.as_view())
+                        continue
+                None => pass
+            var sources: Vec<String> = vec_new<String>()
+            for j in 0..ns.sources.len
+                let source: StrView = ns.sources[j].as_view()
+                if not source.starts_with("!")
+                    sources.push(resolved(path_join(root.as_view(), source).as_view()))
+            self.dependency_roots.push(DependencyRoot { root: root, sources: sources })
+
+    # The index of namespace `name`, or namespaces.len when there is none.
+    fn namespace_index(self: @Resolver, name: StrView) -> i64
+        for i in 0..self.namespaces.len
+            if self.namespaces[i].name.eq(name)
+                return i
+        self.namespaces.len
+
+    # Record the ritz.toml files that decide whether `name` is a namespace
+    # found on RITZ_PATH: each candidate up to the one that registered it.
+    fn record_namespace_configs(self: @&Resolver, name: StrView)
+        if has(@self.recorded, name)
+            return
+        let index: i64 = self.namespace_index(name)
+        if index < self.explicit_count
+            return
+        self.recorded.push(string_from(name))
+        for i in 0..self.ritz_path_roots.len
+            let root: String = string_from(self.ritz_path_roots[i].as_view())
+            var dirs: Vec<String> = vec_new<String>()
+            if path_basename(root.as_view()).eq(name)
+                dirs.push(string_from(root.as_view()))
+            dirs.push(path_join(root.as_view(), name))
+            for j in 0..dirs.len
+                let toml: String = absolute(path_join(dirs[j].as_view(), MANIFEST).as_view())
+                if not exists(toml.as_view())
+                    self.misses.push(toml)
+                    continue
+                self.configs.push(toml)
+                if index < self.namespaces.len and self.namespaces[index].path.eq(dirs[j].as_view())
+                    return
+
+    # The dependency `file` belongs to: its package root, then the deepest
+    # of its source roots that holds `file`.
+    fn home_roots(self: @Resolver, file: StrView) -> Vec<String>
+        var chosen: Option<StrView> = None
+        var chosen_root: Option<StrView> = None
+        for i in 0..self.dependency_roots.len
+            let dep: @DependencyRoot = @self.dependency_roots[i]
+            if not is_under(file, dep.root.as_view())
+                continue
+            for j in 0..dep.sources.len
+                let root: StrView = dep.sources[j].as_view()
+                if not is_under(file, root)
+                    continue
+                let deeper: bool = match chosen_root
+                    Some(r) => depth(root) > depth(r)
+                    None => true
+                if deeper
+                    chosen_root = Some(root)
+                    chosen = Some(dep.root.as_view())
+            let take_package: bool = match chosen_root
+                Some(_) => false
+                None =>
+                    match chosen
+                        Some(c) => depth(dep.root.as_view()) > depth(c)
+                        None => true
+            if take_package
+                chosen = Some(dep.root.as_view())
+        var out: Vec<String> = vec_new<String>()
+        match chosen
+            Some(c) =>
+                out.push(string_from(c))
+                match chosen_root
+                    Some(r) =>
+                        if not r.eq(c)
+                            out.push(string_from(r))
+                    None => pass
+            None => pass
+        out
+
+    # The first of `candidates` that exists, resolved; each one probed
+    # before it is recorded as a miss.
+    fn first_existing(self: @&Resolver, candidates: @Vec<String>) -> Option<String>
+        for i in 0..candidates.len
+            let candidate: StrView = candidates[i].as_view()
+            if exists(candidate)
+                return Some(resolved(candidate))
+            self.misses.push(absolute(candidate))
+        None
+
+    # The file module `name` names, imported from `from_file`.
+    fn resolve(self: @&Resolver, name: StrView, from_file: StrView) -> Option<String>
+        let parts: Vec<StrView> = name_parts(name)
+        self.record_namespace_configs(parts[0])
+        var candidates: Vec<String> = vec_new<String>()
+        let index: i64 = self.namespace_index(parts[0])
+        if index < self.namespaces.len
+            if parts.len < 2
+                return None
+            let rel: String = module_path(@parts, 1, '/' as u8)
+            let ns: @Namespace = @self.namespaces[index]
+            for i in 0..ns.sources.len
+                let dir: String = path_join(ns.path.as_view(), ns.sources[i].as_view())
+                candidates.push(path_join(dir.as_view(), rel.as_view()))
+            return self.first_existing(@candidates)
+
+        let nested: String = module_path(@parts, 0, '/' as u8)
+        let flat: String = module_path(@parts, 0, '.' as u8)
+        var roots: Vec<String> = vec_new<String>()
+        roots.push(string_from(path_dirname(from_file)))
+        let home: Vec<String> = self.home_roots(from_file)
+        for i in 0..home.len
+            roots.push(string_from(home[i].as_view()))
+        for i in 0..self.source_roots.len
+            roots.push(string_from(self.source_roots[i].as_view()))
+        match @self.project_root
+            Some(root) => roots.push(string_from(root.as_view()))
+            None => pass
+        for i in 0..self.ritz_path_roots.len
+            roots.push(string_from(self.ritz_path_roots[i].as_view()))
+        for i in 0..roots.len
+            candidates.push(path_join(roots[i].as_view(), nested.as_view()))
+            candidates.push(path_join(roots[i].as_view(), flat.as_view()))
+        self.first_existing(@candidates)
+
+    # Add every module `entry` imports, transitively, to `files`.
+    fn walk(self: @&Resolver, entry: String) -> Result<(), String>
+        self.files.push(entry)
+        var next: i64 = self.files.len - 1
+        while next < self.files.len
+            let file: String = string_from(self.files[next].as_view())
+            next += 1
+            let text: String = match read_file(file.as_view())
+                Ok(t) => t
+                Err(_) =>
+                    var message: String = string_from("Error: cannot read ")
+                    message.push_str(file.as_view())
+                    return Err(message)
+            let names: Vec<StrView> = import_names(text.as_view())
+            for i in 0..names.len
+                match self.resolve(names[i], file.as_view())
+                    Some(found) =>
+                        if not has(@self.files, found.as_view())
+                            self.files.push(found)
+                    None =>
+                        var message: String = string_from("Error: Cannot find module: ")
+                        message.push_str(names[i])
+                        return Err(message)
+        Ok(())
+
+# The closure `query` asks for, as list_deps.py --record answers it: the
+# imports sorted by path with the entry last, and the sorted misses and
+# configs. Err carries the message list_deps.py prints for the failure.
+pub fn find_closure(query: @ImportQuery) -> Result<Closure, String>
+    var resolver: Resolver = Resolver.new(query)?
+    let entry: String = resolved(query.entry)
+    if resolver.project_root.is_none()
+        resolver.project_root = find_project_root(path_dirname(entry.as_view()))
+    resolver.walk(string_from(entry.as_view()))?
+    var imports: Vec<String> = vec_new<String>()
+    for i in 1..resolver.files.len
+        imports.push(string_from(resolver.files[i].as_view()))
+    var files: Vec<String> = sorted_unique(@imports)
+    files.push(entry)
+    Ok(Closure {
+        files: files,
+        misses: sorted_unique(@resolver.misses),
+        configs: sorted_unique(@resolver.configs),
+    })
