@@ -120,3 +120,39 @@ def test_prism_bare_types_never_reaches_angelo(monkeypatch, tmp_path):
         return
     angelo_types = str((PROJECTS / "angelo/src/types.ritz").resolve())
     assert angelo_types not in [str(Path(f).resolve()) for f in files]
+
+
+def test_dependency_local_lib_import_never_reaches_top_package(monkeypatch, tmp_path):
+    """A dependency's own `import lib.wire` names that dependency's
+    `lib/wire.ritz`, even when the top package has a `lib/wire.ritz` of its
+    own earlier on RITZ_PATH.
+
+    dns is laid out as `lib/`, so its files write `import lib.wire`.  A
+    resolution root of only the dependency's source root (`<dep>/lib`) probes
+    `<dep>/lib/lib/wire.ritz`; the miss falls through to RITZ_PATH, where
+    another package's `<pkg>/lib/wire.ritz` wins and the closure links the
+    wrong wire.
+    """
+    top = tmp_path / "top"
+    dep = tmp_path / "dep"
+    (top / "src").mkdir(parents=True)
+    (top / "lib").mkdir()
+    (dep / "lib").mkdir(parents=True)
+    (top / "lib" / "wire.ritz").write_text("pub fn top_wire() -> i32\n    0\n")
+    (dep / "lib" / "wire.ritz").write_text("pub fn dep_wire() -> i32\n    0\n")
+    (dep / "lib" / "app.ritz").write_text("import lib.wire\n")
+    (top / "src" / "main.ritz").write_text("import dep.app\n")
+    monkeypatch.setenv("RITZ_PATH", f"{top}:{dep}")
+    deps = {"dep": DependencyMapping(name="dep", path=dep, sources=["lib"])}
+    files = [
+        Path(f).resolve().relative_to(tmp_path).as_posix()
+        for f in collect_all_source_files(
+            str(top / "src" / "main.ritz"),
+            project_root="",
+            dependencies=deps,
+            source_roots=[str(top / "src")],
+        )
+    ]
+    assert "dep/lib/app.ritz" in files
+    assert "dep/lib/wire.ritz" in files
+    assert "top/lib/wire.ritz" not in files

@@ -44,6 +44,14 @@ the tile is read back by its face colours, `Ctrl-T` swaps the split and
 must move and shrink the cube into the new pane, and two screendumps a
 second apart must differ, so the cube is turning. Prints `VK SPLIT`,
 `VK RESIZED`, `VK SPIN turned` and `PASS`.
+
+`--ssh PORT USER` runs the ssh scenario instead: after the login, the
+terminal runs the shipped `/bin/ssh -i /keys/id_ed25519 ... id`,
+whose screen must show the remote `uid=` line and `SSHOK=0`; a second login
+with no key is answered with two wrong passwords and Ctrl-C at the third
+prompt, and must end `Permission denied` and `SSHFAIL=255`. It proves the
+handshake and command round-trip against the boot test's hermetic sshd on
+10.0.2.2 and the prompt's raw-mode Ctrl-C, as a prismterm delivers them.
 """
 
 from __future__ import annotations
@@ -171,6 +179,37 @@ PING_LINE = "p i n g spc 1 dot 1 dot 1 dot 1 ret"
 PING_PROBE = "icmp_seq="
 PING_STOP_S = 5.0
 NUMBERED_LINE = re.compile(r"line (\d+)")
+
+# The --ssh scenario: the shipped /bin/ssh in a prismterm, against a hermetic
+# sshd the boot test started on the host (10.0.2.2 through netd). The private
+# key is in the image at a fixed path; the public half is authorized by that
+# server.
+SSH_KEY_PATH = "/keys/id_ed25519"
+SSH_PASSWORD_TRIES = 3
+SSH_RESULT_TIMEOUT_S = 90.0
+SSH_HOST = "10.0.2.2"
+# The qcodes a typed command line needs beyond a-z and 0-9.
+QCODES = {
+    " ": "spc", "/": "slash", "-": "minus", ".": "dot",
+    ";": "semicolon", "=": "equal", "$": "shift-4", "?": "shift-slash",
+    "_": "shift-minus",
+}
+
+
+def typed_line(text: str) -> str:
+    """`text` as a key list for parse_keys, Enter included."""
+    keys: list[str] = []
+    for ch in text:
+        if "a" <= ch <= "z" or "0" <= ch <= "9":
+            keys.append(ch)
+        elif "A" <= ch <= "Z":
+            keys.append(f"shift-{ch.lower()}")
+        elif ch in QCODES:
+            keys.append(QCODES[ch])
+        else:
+            raise ValueError(f"no qcode for {ch!r} in a typed line")
+    keys.append("ret")
+    return " ".join(keys)
 
 
 def load_face(
@@ -765,6 +804,17 @@ def watch(args: argparse.Namespace) -> int:
     shots = Path(args.shots)
     shots.mkdir(parents=True, exist_ok=True)
     large_at, faces = load_faces()
+    ssh_ok_line = ""
+    ssh_bad_line = ""
+    ssh_prompts = 0
+    ssh_at = 0.0
+    if args.ssh is not None:
+        port, user = args.ssh
+        ssh_ok_line = typed_line(
+            f"/bin/ssh -i {SSH_KEY_PATH} -p {port} -l {user} "
+            f"{SSH_HOST} id ; echo SSHOK=$?")
+        ssh_bad_line = typed_line(
+            f"/bin/ssh -p {port} -l {user} {SSH_HOST} id ; echo SSHFAIL=$?")
     argv = args.qemu + ["-qmp", f"unix:{args.qmp},server=on,wait=off"]
     start = time.monotonic()
     try:
@@ -855,6 +905,13 @@ def watch(args: argparse.Namespace) -> int:
                     save(shots, "login", shot, "\n".join(login))
                     print("LOGIN compositor surface, Indium wordmark")
                     print("SPLASH-DROPPED: every key typed during the splash")
+                    if args.ssh is not None:
+                        # The ssh scenario takes the right password first:
+                        # the terminal, not the login, is what it proves.
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
+                        phase = "ssh-terminal"
+                        time.sleep(0.1)
+                        continue
                     if args.vkcube:
                         # The vkcube scenario skips the wrong-password proof.
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
@@ -876,6 +933,58 @@ def watch(args: argparse.Namespace) -> int:
                 continue
             lines = decode(width, height, rgb, face)
             text = "\n".join(lines)
+            if phase == "ssh-terminal":
+                if terminal_ready(lines):
+                    save(shots, "ssh-terminal", shot, text)
+                    print("SSH TERMINAL")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ssh_ok_line))
+                    ssh_at = time.monotonic()
+                    phase = "ssh-ok"
+                time.sleep(0.1)
+                continue
+            if phase == "ssh-ok":
+                if has_line(lines, "SSHOK=0") and any("uid=" in line for line in lines):
+                    save(shots, "ssh-roundtrip", shot, text)
+                    print("SSH ROUNDTRIP command, uid and exit 0")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CLEAR))
+                    phase = "ssh-clear"
+                elif time.monotonic() - ssh_at >= SSH_RESULT_TIMEOUT_S:
+                    why = "the ssh command did not round-trip"
+                    break
+                time.sleep(0.1)
+                continue
+            if phase == "ssh-clear":
+                if cleared(lines):
+                    save(shots, "ssh-clear", shot, text)
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ssh_bad_line))
+                    ssh_prompts = 0
+                    ssh_at = time.monotonic()
+                    phase = "ssh-denied"
+                time.sleep(0.1)
+                continue
+            if phase == "ssh-denied":
+                prompts = sum(1 for line in lines if "password:" in line)
+                if prompts > ssh_prompts:
+                    ssh_prompts = prompts
+                    if prompts < SSH_PASSWORD_TRIES:
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys("w r o n g ret"))
+                    else:
+                        # At the last prompt, Ctrl-C must cancel the question
+                        # rather than reach the shell: raw mode holds it.
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CTRL_C))
+                if (has_line(lines, "SSHFAIL=255")
+                        and any("Permission denied" in line for line in lines)):
+                    save(shots, "ssh-denied", shot, text)
+                    print("SSH DENIED wrong passwords, Ctrl-C, exit 255")
+                    print("PASS")
+                    rc = 0
+                    why = "pass"
+                    break
+                if time.monotonic() - ssh_at >= SSH_RESULT_TIMEOUT_S:
+                    why = "the refused ssh login did not finish"
+                    break
+                time.sleep(0.1)
+                continue
             if phase == "terminal":
                 if terminal_ready(lines) and not has_line(lines, "hi"):
                     caret = caret_cells(width, height, rgb, face)
@@ -1236,6 +1345,14 @@ def main(argv: list[str]) -> int:
         action="store_true",
         help="the guest-surface scenario: vkcube splits the screen, the "
              "resize key moves the cube, and the cube keeps spinning",
+    )
+    w.add_argument(
+        "--ssh",
+        nargs=2,
+        metavar=("PORT", "USER"),
+        help="the ssh scenario: run /bin/ssh in the prismterm against the "
+             "boot test's hermetic sshd on 10.0.2.2, prove a command round "
+             "trip, then a refused login cancelled with Ctrl-C",
     )
     w.add_argument("qemu", nargs=argparse.REMAINDER)
     args = ap.parse_args(argv)

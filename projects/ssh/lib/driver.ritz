@@ -1,0 +1,416 @@
+# projects/ssh/lib/driver.ritz - the command line and the connection loop
+#
+# The part of the `ssh` binary that does not depend on the platform: the
+# argument grammar, the key-file loading, the client event loop and the
+# authentication prompts. A binary supplies a SocketStream (Linux sockets or
+# libnet's TCP streams), an Rng, an Agent and a Tty; docs/DESIGN.md §2.
+#
+#   ssh [-p PORT] [-i FILE] [-o OPTION] [-l USER] user@host [command]
+#
+# With a command it runs it on a session channel, copies its stdout and
+# stderr out, and exits with its exit code (128 + n for a signal). Standard
+# input is not forwarded: the channel gets EOF at once.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { fd_stderr, fd_stdout }
+import ritzlib.fs { is_file, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprints }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get_or }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from, string_from_bytes, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.timer { now_nanos }
+
+import ssh.agent { Agent }
+import ssh.client { Client, ClientError, ClientEvent, client_new }
+import ssh.connection {
+    ChannelEvent, ChannelId, Connection, ConnectionError, sends_env_by_default
+}
+import ssh.config { Resolved }
+import ssh.keyfile { Ed25519Key, KeyFileError, parse_private }
+import ssh.secret { Secret }
+import ssh.socket { SocketStream }
+import ssh.terminal { Tty, answer_info_request, ask_password }
+import ssh.transport { HostPolicy, Rng }
+import ssh.userauth { AuthIdentity, AuthOptions, InfoRequest }
+
+pub const EXIT_OK: i32 = 0
+pub const EXIT_USAGE: i32 = 2
+pub const EXIT_FAIL: i32 = 255
+pub const USAGE: StrView = "usage: ssh [-p PORT] [-i KEY] [-l USER] [-o OPTION] user@host [command]\n"
+pub const DEFAULT_PORT: i64 = 22
+pub const RECV_BYTES: i64 = 16384
+pub const RECV_TIMEOUT_MS: i32 = 15000
+const MAX_ROUNDS: i64 = 500
+
+# The command line, parsed from argv.
+pub struct Options
+    host: StrView
+    user: Option<StrView>
+    port: Option<i64>
+    identity_files: Vec<StrView>   # -i, in order
+    overrides: Vec<StrView>        # -o values for the config parser
+    command: Option<StrView>
+
+fn parse_port(text: StrView) -> Option<i64>
+    match text.parse_i64()
+        Some(value) =>
+            if value >= 1 and value <= 65535
+                Some(value)
+            else
+                None
+        None => None
+
+# Parse the command line; None after printing usage on a malformed one.
+pub fn parse_args(args: Span<StrView>) -> Option<Options>
+    var host: StrView = ""
+    var user: Option<StrView> = None
+    var port: Option<i64> = None
+    var identity_files: Vec<StrView> = vec_new<StrView>()
+    var overrides: Vec<StrView> = vec_new<StrView>()
+    var command: Option<StrView> = None
+    var found_host: bool = false
+    var i: i64 = 1
+    while i < args.len
+        let arg: StrView = args[i]
+        if found_host
+            # Options end at the host; what follows is the remote command.
+            if command.is_none()
+                command = Some(arg)
+            i += 1
+        else if arg.eq("-p") or arg.eq("-i") or arg.eq("-l") or arg.eq("-o")
+            if i + 1 >= args.len
+                eprints("ssh: option needs an argument\n")
+                return None
+            let value: StrView = args[i + 1]
+            if arg.eq("-p")
+                match parse_port(value)
+                    Some(parsed) => port = Some(parsed)
+                    None =>
+                        eprints("ssh: invalid port\n")
+                        return None
+            else if arg.eq("-i")
+                identity_files.push(value)
+            else if arg.eq("-l")
+                user = Some(value)
+            else
+                overrides.push(value)
+            i += 2
+        else if arg.starts_with("-")
+            eprints("ssh: unknown option\n")
+            return None
+        else
+            found_host = true
+            match arg.split_once('@')
+                Some(pair) =>
+                    user = Some(pair.before)
+                    host = pair.after
+                None =>
+                    host = arg
+            i += 1
+    if not found_host or host.is_empty()
+        eprints(USAGE)
+        return None
+    Some(Options {
+        host: host,
+        user: user,
+        port: port,
+        identity_files: identity_files,
+        overrides: overrides,
+        command: command
+    })
+
+# `dir` and `name` joined with a slash.
+pub fn join_path(dir: StrView, name: StrView) -> String
+    var out: String = string_with_cap(dir.len + name.len + 2)
+    format_into(@&out, "{dir}/{name}")
+    out
+
+# An IdentityFile path with a leading `~/` expanded to `home`.
+pub fn expand_home(home: StrView, path: StrView) -> String
+    if home.len > 0 and path.starts_with("~/")
+        join_path(home, path.skip(2))
+    else
+        string_from(path)
+
+# Prompt for the passphrase and open an encrypted private-key section.
+fn unlock_identity<T: Tty>(tty: @&T, text: StrView, path: StrView) -> Option<Ed25519Key>
+    var prompt: String = string_new()
+    format_into(@&prompt, "Enter passphrase for {path}: ")
+    let passphrase: Secret = match tty.read_line(prompt.as_view(), false)
+        Ok(value) => value
+        Err(_) => return None
+    # parse_private takes a StrView; the Secret wipes its own bytes, and this
+    # copy is wiped when the function returns.
+    let text_of_passphrase: String = string_from_bytes(passphrase.expose())
+    defer span_from_strview(text_of_passphrase.as_view()).secure_zero()
+    match parse_private(text, text_of_passphrase.as_view())
+        Ok(value) => Some(value)
+        Err(_) => None
+
+# Open a private-key section, prompting when it is encrypted.
+fn open_private_key<T: Tty>(tty: @&T, text: StrView, path: StrView) -> Option<Ed25519Key>
+    match parse_private(text, "")
+        Ok(value) => Some(value)
+        Err(error) =>
+            match error
+                KeyFileError.WrongPassphrase => unlock_identity(tty, text, path)
+                _ => None
+
+# Load an OpenSSH private key file, prompting once for a passphrase when the
+# section is encrypted. None when the file is missing or unusable.
+pub fn load_identity<T: Tty>(tty: @&T, path: StrView, home: StrView) -> Option<AuthIdentity>
+    let expanded: String = expand_home(home, path)
+    if not is_file(expanded.as_view())
+        return None
+    let text: String = match read_file(expanded.as_view())
+        Ok(value) => value
+        Err(_) => return None
+    match open_private_key(tty, text.as_view(), expanded.as_view())
+        Some(key) =>
+            match AuthIdentity.from_key(key)
+                Ok(identity) => Some(identity)
+                Err(_) => None
+        None => None
+
+# What the session loop has reached.
+enum Session
+    Waiting                      # not yet authenticated, or the channel is open
+    PasswordNeeded(bool)         # ask the user; true when the last was refused
+    InfoNeeded(InfoRequest)      # ask the user each keyboard-interactive prompt
+    Finished(i32)                # the process exit code
+
+# One remote command on a session channel, and what it has reported.
+struct ExecSession
+    command: StrView             # views argv
+    exit_code: i32               # EXIT_FAIL until exit-status arrives
+    methods: String              # what the server offered after a refusal
+
+impl ExecSession
+    # Act on one client event: report it, hand a question for the user back
+    # to the loop, and open the session channel once authenticated. Finished
+    # once the channel has closed.
+    fn on_event(self: @&ExecSession, channels: @&Connection, event: ClientEvent) -> Session
+        match event
+            ClientEvent.Banner(text) =>
+                eprint("{text.as_view()}\n")
+                Session.Waiting
+            ClientEvent.ServerSigAlgs(_) => Session.Waiting
+            ClientEvent.PasswordNeeded(retry) => Session.PasswordNeeded(retry)
+            ClientEvent.InfoRequest(request) => Session.InfoNeeded(request)
+            ClientEvent.HostKeyUnknown(fingerprint, _) =>
+                eprint("ssh: unknown host key {fingerprint.as_view()}\n")
+                Session.Waiting
+            ClientEvent.Authenticated =>
+                match channels.open_session()
+                    Ok(_) => Session.Waiting
+                    Err(error) =>
+                        eprint("ssh: {error.describe()}\n")
+                        Session.Finished(EXIT_FAIL)
+            ClientEvent.Failed(offered, _) =>
+                self.methods = offered
+                Session.Waiting
+            ClientEvent.Disconnected(_, description) =>
+                eprint("{description.as_view()}\n")
+                Session.Waiting
+            ClientEvent.Channel(channel_event) => self.on_channel(channels, channel_event)
+
+    # Act on one channel event; Finished once the channel has closed.
+    fn on_channel(self: @&ExecSession, channels: @&Connection,
+                  event: ChannelEvent) -> Session
+        match event
+            Opened(channel) =>
+                match self.start(channels, channel)
+                    Ok(_) => Session.Waiting
+                    Err(error) =>
+                        eprint("ssh: {error.describe()}\n")
+                        Session.Finished(EXIT_FAIL)
+            OpenFailed(_, _, description) =>
+                eprint("ssh: the server refused the session: {description.as_view()}\n")
+                Session.Finished(EXIT_FAIL)
+            Data(_, data) =>
+                copy_out(fd_stdout().write_all(span_from_vec<u8>(@data)))
+            Stderr(_, data) =>
+                copy_out(fd_stderr().write_all(span_from_vec<u8>(@data)))
+            RequestDone(channel, request, accepted) =>
+                if accepted
+                    return Session.Waiting
+                eprint("ssh: the server refused {request.name()}\n")
+                match channels.close(channel)
+                    Ok(_) => Session.Waiting
+                    Err(error) =>
+                        eprint("ssh: {error.describe()}\n")
+                        Session.Finished(EXIT_FAIL)
+            Exited(_, status) =>
+                self.exit_code = status.exit_code()
+                Session.Waiting
+            Eof(_) => Session.Waiting
+            Closed(_) => Session.Finished(self.exit_code)
+
+    # Pass LANG if it is set, run the command and end its stdin.
+    fn start(self: @&ExecSession, channels: @&Connection,
+             channel: ChannelId) -> Result<(), ConnectionError>
+        let lang: StrView = env_get_or("LANG", "")
+        if lang.len > 0 and sends_env_by_default("LANG")
+            channels.set_env(channel, "LANG", lang)?
+        channels.request_exec(channel, self.command)?
+        channels.send_eof(channel)
+
+# A local stdout or stderr that stopped taking bytes (`| head`) ends nothing:
+# the remote command still decides the exit code, as with OpenSSH.
+fn copy_out(written: Result<(), Errno>) -> Session
+    match written
+        Ok(_) => Session.Waiting
+        Err(_) => Session.Waiting
+
+# The authentication methods and prompting the resolved config allows.
+pub fn auth_options(resolved: @Resolved) -> AuthOptions
+    var options: AuthOptions = AuthOptions.new()
+    match resolved.preferred_authentications()
+        Some(names) => options.set_preferred(names)
+        None => pass
+    match resolved.batch_mode()
+        Some(on) => options.set_batch_mode(on)
+        None => pass
+    match resolved.number_of_password_prompts()
+        Some(count) => options.set_password_prompts(count)
+        None => pass
+    options
+
+# Ask the user for the password the server wants, or decline when they
+# cannot be asked.
+fn answer_password<R: Rng, A: Agent, T: Tty>(
+    client: @&Client<R, A>, tty: @&T, user: StrView, host: StrView,
+    retry: bool) -> Result<(), ClientError>
+    match ask_password(tty, user, host, retry)
+        Ok(password) => client.answer_password(password)
+        Err(error) =>
+            eprint("ssh: {error.describe()}\n")
+            client.decline()
+
+# Ask the user each keyboard-interactive prompt, or decline when they cannot
+# be asked.
+fn answer_info<R: Rng, A: Agent, T: Tty>(
+    client: @&Client<R, A>, tty: @&T,
+    request: @InfoRequest) -> Result<(), ClientError>
+    match answer_info_request(tty, request)
+        Ok(answers) => client.answer_info(answers)
+        Err(error) =>
+            eprint("ssh: {error.describe()}\n")
+            client.decline()
+
+# What one receive from the socket produced.
+enum Receive
+    Data                          # bytes were appended to the buffer
+    End                           # the peer closed the stream
+    Quiet                         # nothing arrived yet
+    Lost                          # the stream failed
+
+# Receive once; a quiet stream is a reason for the loop to try again.
+fn receive<S: SocketStream>(socket: @&S, buf: @&Vec<u8>) -> Receive
+    match socket.recv_into(buf, RECV_BYTES)
+        Ok(read) =>
+            if read == 0
+                Receive.End
+            else
+                Receive.Data
+        Err(error) =>
+            match error
+                Errno.Again => Receive.Quiet
+                _ => Receive.Lost
+
+# Send everything the client has produced; false when the connection is gone.
+fn send_pending<S: SocketStream, R: Rng, A: Agent>(
+        socket: @&S, client: @&Client<R, A>) -> bool
+    let out: Vec<u8> = match client.take_output()
+        Ok(bytes) => bytes
+        Err(error) =>
+            let text: String = error.describe()
+            eprints("ssh: {text.as_view()}\n")
+            return false
+    if out.len == 0
+        return true
+    match socket.send_all(span_from_vec<u8>(@out))
+        Ok(_) => true
+        Err(_) =>
+            eprints("ssh: the connection was lost\n")
+            false
+
+# Hand every event the client has produced to the session, asking the user
+# when the server wants an answer. Some(code) once the command has finished.
+fn drain_events<R: Rng, A: Agent, T: Tty>(
+        client: @&Client<R, A>, session: @&ExecSession, tty: @&T,
+        user: StrView, host: StrView) -> Option<i32>
+    loop
+        match client.next_event()
+            Some(event) =>
+                match session.on_event(client.channels(), event)
+                    Waiting => pass
+                    PasswordNeeded(retry) =>
+                        match answer_password(client, tty, user, host, retry)
+                            Ok(_) => pass
+                            Err(error) =>
+                                let text: String = error.describe()
+                                eprints("ssh: {text.as_view()}\n")
+                                return Some(EXIT_FAIL)
+                    InfoNeeded(request) =>
+                        match answer_info(client, tty, @request)
+                            Ok(_) => pass
+                            Err(error) =>
+                                let text: String = error.describe()
+                                eprints("ssh: {text.as_view()}\n")
+                                return Some(EXIT_FAIL)
+                    Finished(code) => return Some(code)
+            None => return None
+
+# Run one connection to completion. Returns the process exit code.
+pub fn run_client<S: SocketStream, R: Rng, A: Agent, T: Tty>(
+    socket: S, rng: R, tty: @&T, host: StrView, user: StrView,
+    command: StrView, identities: Vec<AuthIdentity>,
+    agent: A, options: AuthOptions) -> i32
+    defer socket.close()
+    var client: Client<R, A> = match client_new(
+        rng, HostPolicy.AcceptAny, now_nanos() / 1_000_000,
+        user, identities, agent, options)
+        Ok(value) => value
+        Err(error) =>
+            let text: String = error.describe()
+            eprints("ssh: {text.as_view()}\n")
+            return EXIT_FAIL
+    var session: ExecSession = ExecSession {
+        command: command, exit_code: EXIT_FAIL, methods: string_new()
+    }
+    var rounds: i64 = 0
+    while not client.is_done() and (client.in_session() or rounds < MAX_ROUNDS)
+        rounds += 1
+        if not send_pending(@&socket, @&client)
+            return EXIT_FAIL
+        var buf: Vec<u8> = vec_new<u8>()
+        match receive(@&socket, @&buf)
+            Receive.End => break
+            Receive.Quiet => continue
+            Receive.Lost =>
+                eprints("ssh: the connection was lost\n")
+                return EXIT_FAIL
+            Receive.Data => pass
+        client.feed(span_from_vec<u8>(@buf))
+        match client.advance(now_nanos() / 1_000_000)
+            Ok(_) => pass
+            Err(error) =>
+                let text: String = error.describe()
+                eprints("ssh: {text.as_view()}\n")
+                return EXIT_FAIL
+        match drain_events(@&client, @&session, tty, user, host)
+            Some(code) => return code
+            None => pass
+    if client.authenticated()
+        eprints("ssh: the connection closed before the command finished\n")
+        return EXIT_FAIL
+    if session.methods.len() > 0
+        eprint("Permission denied ({session.methods.as_view()}).\n")
+    else
+        eprints("ssh: authentication did not complete\n")
+    EXIT_FAIL

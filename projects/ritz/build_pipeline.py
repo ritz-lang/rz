@@ -2009,6 +2009,17 @@ def find_llvm_tool(name: str) -> str:
     return name  # Will fail later with helpful error
 
 
+def modules_for_target(lib: LibraryConfig, pkg_dir: Path, target: Target) -> list[Path]:
+    """The modules of `lib` that compile for `target`'s OS.
+
+    `only_for` gives a module to one target OS alone; a build for any other
+    target leaves it out, as `packages.archive_modules` leaves it out of a
+    freestanding archive. `pkg_dir` is what the manifest's module paths are
+    relative to.
+    """
+    return lib.modules_for_os(pkg_dir, target.target_os or "linux")
+
+
 def compile_library(lib: LibraryConfig, out_dir: Path, *, keep_artifacts: bool = False,
                     use_cache: bool = True, dependencies: dict[str, DependencySpec] = None,
                     pkg_dir: Path = None, source_roots: list[str] = None,
@@ -2023,7 +2034,9 @@ def compile_library(lib: LibraryConfig, out_dir: Path, *, keep_artifacts: bool =
 
     The archive holds this package's modules only. A module's imports are
     compiled by whichever binary links them, so the archive's undefined
-    symbols are its dependencies, as for any static library.
+    symbols are its dependencies, as for any static library. A module the
+    lib's `only_for` gives to another target OS is not part of `target`'s
+    archive and is not compiled.
 
     `on_rebuild` is as for compile_binary (AGAST #1382): not invoked when the
     archive is proven up to date.
@@ -2048,16 +2061,17 @@ def compile_library(lib: LibraryConfig, out_dir: Path, *, keep_artifacts: bool =
     # and the object flags, so equal keys prove equal objects. Keys go in the
     # manifest instead of file hashes because no entry point names the closure.
     # None means the module could not be scanned; the compile reports why.
+    modules = modules_for_target(lib, pkg_dir if pkg_dir else ROOT, target)
     provenance = None
     if use_cache:
         flags = target.key_flags
-        keys = [cas_module_key(module, cache, compiler, flags) for module in lib.modules]
+        keys = [cas_module_key(module, cache, compiler, flags) for module in modules]
         if None not in keys:
             provenance = {
                 "version": BINARY_MANIFEST_VERSION,
                 "compiler": compiler,
                 "compiler_hash": cache._get_current_compiler_hash(),
-                "modules": [[str(m.resolve()), k] for m, k in zip(lib.modules, keys)],
+                "modules": [[str(m.resolve()), k] for m, k in zip(modules, keys)],
             }
     if (members is None and provenance is not None and not compiler_changed
             and binary_is_up_to_date(archive, provenance)):
@@ -2070,18 +2084,18 @@ def compile_library(lib: LibraryConfig, out_dir: Path, *, keep_artifacts: bool =
     artifact_dir.mkdir(exist_ok=True)
     try:
         objects = compile_modules(
-            lib.modules, artifact_dir, cache=cache, store=store, use_cache=use_cache,
+            modules, artifact_dir, cache=cache, store=store, use_cache=use_cache,
             compiler=compiler, dependencies=dependencies, source_roots=source_roots,
             pkg_dir=pkg_dir, target=target)
         if objects is None:
             return None
         if members is not None:
             if provenance is None:
-                why = (", ".join(str(m) for m, k in zip(lib.modules, keys) if k is None)
+                why = (", ".join(str(m) for m, k in zip(modules, keys) if k is None)
                        if use_cache else "any module: the build cache is off")
                 print(f"  ✗ lib{lib.name}: no CAS key for {why}", file=sys.stderr)
                 return None
-            for module, (_, key), obj in zip(lib.modules, provenance["modules"], objects):
+            for module, (_, key), obj in zip(modules, provenance["modules"], objects):
                 members[module] = {"key": key, "object_sha256": _sha256_file(obj),
                                    "member": obj.name}
 
@@ -2761,7 +2775,7 @@ def _build_lib_target(lib: LibraryConfig, pkg_dir: Path, out_dir: Path,
                       **common) -> tuple[Optional[Path], bool]:
     """Build one [[lib]]; as _build_bin_target. Its 🔨 line names it
     `lib<name>`: a package's library and binary usually share a name."""
-    count = len(lib.modules)
+    count = len(modules_for_target(lib, pkg_dir, common.get("target", HOSTED)))
     hammer = f"  🔨 lib{lib.name} <- {count} module{'' if count == 1 else 's'}"
     announced = False
 
@@ -2897,6 +2911,8 @@ def build_package(pkg_dir: Path, config: dict, keep_artifacts: bool = False, use
             tally.done(f"lib{lib.name}", archive, announced)
         else:
             tally.fail(f"lib{lib.name}")
+        # Every module under the lib's sources is reached, whatever the target:
+        # `only_for` leaves one out of this archive, not out of the package.
         _REACHED.modules.update(lib.modules)
 
     # A filtered build deliberately skipped the other bins, so their sources
