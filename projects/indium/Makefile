@@ -50,7 +50,9 @@ INDIUM_ASSETS = $(REPO_ROOT)/projects/indium/assets
 # (#4788), so the dev-box image must carry both the kernel .s and that
 # reference object, in /lib with the other inputs a tool reads; the
 # toolchain boot test stages them itself. Neither is a program's link input.
-HOST_RAZM = $(REPO_ROOT)/projects/razm/build/debug/razm
+# The host razm is the toolchain's (projects/ritz/producers.py): the image
+# builds only Harland bins, so nothing here builds razm's Linux [[bin]].
+HOST_RAZM = python3 $(REPO_ROOT)/projects/ritz/producers.py path razm
 KERNEL_S = $(REPO_ROOT)/projects/razm/tests/corpus/kernel/isr_stubs.s
 DEVBOX_ISR_O = $(BUILD_DIR)/isr_stubs.linux.o
 # mkinitramfs.py's dev-box extras. One list, so the image and
@@ -194,7 +196,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image shell shell-image devbox-smoke rdb-smoke prism prism-image fde fde-test debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu help
+.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image shell shell-image native-check devbox-smoke rdb-smoke prism prism-image fde fde-test debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu help
 
 all: iso
 
@@ -363,20 +365,19 @@ run-uefi: $(UEFI_DISK) $(INITRAMFS) $(STORAGE)
 		$(SERIAL_MON) $(QEMU_DISPLAY) \
 		-no-reboot
 
-# The Harland entry-object shim rld links into a guest program.
-$(RUNTIME_SHIM):
-	$(MAKE) -C $(HARLAND_DIR)/../ritz/runtime
+# The Harland entry-object shim rld links into a guest program. Every
+# Harland link the stager runs lowers it with rllvm first, so it is there
+# once initramfs-bin is.
+$(RUNTIME_SHIM): initramfs-bin
+	@test -f $@ || { echo "error: $@ was not built by the stager" >&2; exit 1; }
 
 # The Linux-built kernel object toolchain_check's guest razm must reproduce
-# byte for byte (#4788). The stager builds the razm package (its Linux and
-# Harland [[bin]]s) when initramfs-bin runs, so the reference assembler is
-# already there: this consumer builds nothing itself (AGAST #5104).
-$(HOST_RAZM): initramfs-bin
-	@test -x $@ || { echo "error: $@ was not built by the stager" >&2; exit 1; }
-
-$(DEVBOX_ISR_O): $(KERNEL_S) $(HOST_RAZM)
+# byte for byte (#4788). Assembled every build, by today's toolchain razm,
+# and replaced only when its bytes change, so the image is not repacked.
+$(DEVBOX_ISR_O): $(KERNEL_S) FORCE
 	@mkdir -p $(BUILD_DIR)
-	$(HOST_RAZM) --64 -o $@ $<
+	razm=$$($(HOST_RAZM)) && "$$razm" --64 -o $@.new $<
+	@cmp -s $@.new $@ || cp $@.new $@
 
 # The Indium image: every staged binary and fixture, indium's /bin/init, and
 # the dev-box layer (DEVBOX_INITRAMFS) that puts the toolchain's link inputs
@@ -471,6 +472,13 @@ shell: shell-image
 	@$(PHASE) "=== Booting to rzsh on this terminal (Ctrl-A x quits QEMU) ==="
 	$(RDB_FIFOS)
 	$(SHELL_QEMU) $(SERIAL_MON)$(RDB_SERIAL) $(QEMU_DISPLAY) -no-reboot
+
+# After the bootstrap, the image builds with the native toolchain alone:
+# prism-image under strace, with an empty object cache, runs no clang, no
+# ritz0 and no hosted link (tools/native_build_check.py). Run it in a clean
+# checkout: a package whose binary is current compiles nothing to check.
+native-check:
+	python3 tools/native_build_check.py run $(REPO_ROOT)
 
 # Boot the same image under a scripted session and check, from its serial
 # log, that /bin holds the tools and /lib the link inputs, `rz` runs, the
@@ -608,6 +616,7 @@ help:
 	@echo "  run-iso     - Boot in QEMU (BIOS/GRUB; no IOMMU, so no ring-3 networking)"
 	@echo "  run-uefi    - Boot in QEMU (UEFI, translating IOMMU); headless: QEMU_DISPLAY=\"-display none\""
 	@echo "  shell       - Boot to an rzsh prompt on this terminal (UEFI + IOMMU; Ctrl-A x quits); try ping 10.0.2.2"
+	@echo "  native-check - Build prism-image under strace: no clang, no ritz0, no hosted link after the bootstrap (a clean checkout)"
 	@echo "  devbox-smoke - Boot the same image headless and check /bin, rz, a guest hello build and rz new/build/run"
 	@echo "  rdb-smoke    - Boot the same image and debug /test/hello from the host with rdb"
 	@echo "  prism       - Boot straight into Indium on a display: splash, compositor login, then a terminal; 1600x900 GOP (GOP_WIDTH/GOP_HEIGHT); no serial console (close the window to quit); PRISM_LOG=1 keeps build/prism-serial.log"
