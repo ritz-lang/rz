@@ -1,0 +1,616 @@
+# syntax/lang_bash.ritz - the Bash lexer, and rzsh's dialect of it.
+#
+# Colors a shell line by its words: keywords and builtins only where a
+# command starts (`echo if` runs echo), `$name`/`${...}`/`$(...)`/backtick
+# expansions, the three kinds of quotes, comments at the start of a word,
+# numbers, and heredocs. A `$(...)` or backtick holds a command, lexed as
+# one. Quotes and heredoc bodies cross lines, so the LineState's mode says
+# which is open and, for a heredoc, its tag is the delimiter's.
+#
+# rzsh (projects/rzsh) is a subset: no keywords, substitutions or heredocs,
+# `( )` are plain, its own builtins, and a quote ends with its line (rzsh
+# refuses an unterminated one).
+#
+#   var st = line_state_new()
+#   lex_bash_line("cat <<EOF", @&st, @&toks)     # st.tag is line_tag("EOF")
+#   lex_bash_line("hi $USER", @&st, @&toks)      # String, then Attribute
+
+import ritzlib.gvec
+import ritzlib.option
+import ritzlib.strview { StrView }
+
+import syntax.lexer { Kind, LineState, Token, line_tag }
+
+pub enum Dialect
+    Bash
+    Rzsh
+
+# What a line leaves open, in LineState.mode.
+enum Open: u8
+    Nothing = 0
+    Single = 1                  # a '...' string
+    Double = 2                  # a "..." string
+    AnsiC = 3                   # a $'...' string
+    Heredoc = 4                 # a body that expands; tag is its delimiter's
+    QuotedHeredoc = 5           # `<<'END'`: nothing expands
+    TabHeredoc = 6              # `<<-END`: leading tabs are stripped
+    QuotedTabHeredoc = 7
+
+# What ends a command: the line, or the `)` or backtick that closes the
+# substitution it is in.
+enum Until
+    LineEnd
+    Paren
+    Backtick
+
+# How deep `$(` and backticks nest before the rest is plain text: a bound on
+# the recursion a hostile line can cause.
+const MAX_NESTING: i64 = 32
+
+# ============================================================================
+# Words
+# ============================================================================
+
+const BASH_KEYWORDS: [20]StrView = [
+    "if", "then", "elif", "else", "fi", "case", "esac", "for", "select",
+    "while", "until", "do", "done", "in", "function", "time", "coproc",
+    "[[", "]]", "!"
+]
+
+# Keywords after which a command starts.
+const COMMAND_OPENERS: [9]StrView = [
+    "if", "then", "elif", "else", "while", "until", "do", "time", "!"
+]
+
+# Keywords whose list ends with `in`.
+const IN_OPENERS: [3]StrView = ["for", "select", "case"]
+
+const BASH_BUILTINS: [59]StrView = [
+    ".", ":", "[", "alias", "bg", "bind", "break", "builtin", "caller", "cd",
+    "command", "compgen", "complete", "compopt", "continue", "declare",
+    "dirs", "disown", "echo", "enable", "eval", "exec", "exit", "export",
+    "fc", "fg", "getopts", "hash", "help", "history", "jobs", "kill", "let",
+    "local", "logout", "mapfile", "popd", "printf", "pushd", "pwd", "read",
+    "readarray", "readonly", "return", "set", "shift", "shopt", "source",
+    "suspend", "test", "times", "trap", "type", "typeset", "ulimit", "umask",
+    "unalias", "unset", "wait"
+]
+
+# rzsh's builtins: is_builtin in projects/rzsh/src/stage.ritz.
+const RZSH_BUILTINS: [13]StrView = [
+    "ls", "cd", "pwd", "export", "unset", "help", "exit", "pid", "echo",
+    "clear", "wait", "vkcube", "trace"
+]
+
+const BASH_LITERALS: [2]StrView = ["true", "false"]
+
+# rzsh's builtins, for the test that keeps them equal to the shell's.
+pub fn rzsh_builtins() -> Vec<StrView>
+    var v: Vec<StrView> = vec_with_cap<StrView>(13)
+    for w in RZSH_BUILTINS
+        v.push(w)
+    v
+
+fn bash_listed(w: StrView, words: [StrView]) -> bool
+    for x in words
+        if x.eq(w)
+            return true
+    false
+
+# ============================================================================
+# Byte classes
+# ============================================================================
+
+fn is_decimal_digit(c: u8) -> bool
+    c >= '0' and c <= '9'
+
+fn is_name_start(c: u8) -> bool
+    (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_'
+
+fn is_name(c: u8) -> bool
+    is_name_start(c) or is_decimal_digit(c)
+
+fn bash_is_blank(c: u8) -> bool
+    c == ' ' or c == '\t'
+
+# The byte at s[i], or 0 past either end.
+fn byte_at(s: StrView, i: i64) -> u8
+    if i >= 0 and i < s.len then s.get(i) else 0
+
+fn bash_all_digits(w: StrView) -> bool
+    for b in w
+        if not is_decimal_digit(b)
+            return false
+    w.len > 0
+
+impl Dialect
+    # True when `c` ends a word: a blank, an operator byte, or the line's
+    # end (0, from `byte_at`). rzsh has no subshells, so `( )` are word bytes.
+    fn ends_word(self: Dialect, c: u8) -> bool
+        if c == 0 or bash_is_blank(c) or c == ';' or c == '&' or c == '|' or c == '<' or c == '>'
+            return true
+        match self
+            Bash => c == '(' or c == ')'
+            Rzsh => false
+
+    # True when `c` is a word byte with no meaning of its own.
+    fn is_plain(self: Dialect, c: u8) -> bool
+        if self.ends_word(c) or c == '\'' or c == '"' or c == '$' or c == '\\'
+            return false
+        match self
+            Bash => c != '`'
+            Rzsh => true
+
+    # How the plain word `w` at a command's start is colored, or None.
+    fn command_word_kind(self: Dialect, w: StrView) -> Option<Kind>
+        if bash_listed(w, @BASH_LITERALS)
+            return Some(Kind.Literal)
+        match self
+            Bash =>
+                if bash_listed(w, @BASH_KEYWORDS)
+                    return Some(Kind.Keyword)
+                if bash_listed(w, @BASH_BUILTINS)
+                    return Some(Kind.Type)
+            Rzsh =>
+                if bash_listed(w, @RZSH_BUILTINS)
+                    return Some(Kind.Type)
+        None
+
+# Where a command is: what the next word can be.
+struct Position
+    at_command: bool            # the next word names a command
+    want_in: bool               # a for/select/case waits for its `in`
+
+impl Position
+    fn command_start() -> Position
+        Position { at_command: true, want_in: false }
+
+    fn argument() -> Position
+        Position { at_command: false, want_in: false }
+
+# ============================================================================
+# The line lexer
+# ============================================================================
+
+# Append Bash `line`'s tokens to `out`, in order, starting from what `state`
+# says the previous line left open, and leave in `state` what this one does.
+pub fn lex_bash_line(line: StrView, state: @&LineState, out: @&Vec<Token>)
+    lex_shell_line(line, Dialect.Bash, state, out)
+
+# lex_bash_line for dialect `d`.
+pub fn lex_shell_line(line: StrView, d: Dialect, state: @&LineState, out: @&Vec<Token>)
+    let open = Open.from(state.mode).unwrap_or(Open.Nothing)
+    var s = BashScan { line: line, dialect: d, state: state, out: out }
+    s.set_open(Open.Nothing)
+    match open
+        Heredoc | QuotedHeredoc | TabHeredoc | QuotedTabHeredoc =>
+            s.heredoc_line(open)
+        Nothing =>
+            s.state.tag = 0
+            s.command(0, Until.LineEnd, 0, Position.command_start())
+        Single =>
+            s.state.tag = 0
+            let i = s.single_quoted(0, 0)
+            s.command(i, Until.LineEnd, 0, Position.argument())
+        Double =>
+            s.state.tag = 0
+            let i = s.double_quoted(0, 0, 0)
+            s.command(i, Until.LineEnd, 0, Position.argument())
+        AnsiC =>
+            s.state.tag = 0
+            let i = s.ansi_c_quoted(0, 0)
+            s.command(i, Until.LineEnd, 0, Position.argument())
+
+# One line being lexed: its text and dialect, the state it leaves for the
+# next line, and the tokens it pushes.
+struct BashScan
+    line: StrView
+    dialect: Dialect
+    state: @&LineState
+    out: @&Vec<Token>
+
+impl BashScan
+    fn emit(self: @&BashScan, start: i64, end: i64, kind: Kind)
+        if end > start
+            self.out.push(Token { start: start, len: end - start, kind: kind })
+
+    fn set_open(self: @&BashScan, open: Open)
+        self.state.mode = open as u8
+
+    # Mark `open` as left open at the line's end, where the dialect lets a
+    # quote cross lines.
+    fn leave_open(self: @&BashScan, open: Open)
+        match self.dialect
+            Bash => self.set_open(open)
+            Rzsh => pass
+
+    fn byte(self: @BashScan, i: i64) -> u8
+        byte_at(self.line, i)
+
+    # ------------------------------------------------------------------------
+    # Commands and words
+    # ------------------------------------------------------------------------
+
+    # Lex commands from `from`, the first word at `pos`, until `until`'s
+    # terminator. Returns its index (not consumed), or the line's length.
+    fn command(self: @&BashScan, from: i64, until: Until, nesting: i64, start: Position) -> i64
+        var pos = start
+        var parens: i64 = 0         # `(` opened in this command and not closed
+        var i: i64 = from
+        let d = self.dialect
+        while i < self.line.len
+            let c = self.line.get(i)
+            if bash_is_blank(c)
+                i += 1
+            else if c == '#'
+                self.emit(i, self.line.len, Kind.Comment)
+                return self.line.len
+            else if c == ';' or c == '|' or (c == '&' and self.byte(i + 1) != '>')
+                pos = Position.command_start()
+                i += 1
+            else if c == '<' or c == '>' or c == '&'
+                i = self.redirect(i)
+            else if c == '(' and d.ends_word(c)
+                parens += 1
+                pos = Position.command_start()
+                i += 1
+            else if c == ')' and d.ends_word(c)
+                if parens == 0
+                    match until
+                        Paren => return i
+                        LineEnd | Backtick => pass
+                else
+                    parens -= 1
+                pos = Position.command_start()
+                i += 1
+            else if c == '`' and closes_backtick(c, until)
+                return i
+            else
+                i = self.word(i, until, nesting, @&pos)
+        self.line.len
+
+    # Lex the word at `from` (not a blank or operator). Colors it when it is
+    # all plain bytes, and moves `pos` past it. Returns its end: in a
+    # backtick substitution a word also ends at the closing backtick.
+    fn word(self: @&BashScan, from: i64, until: Until, nesting: i64, pos: @&Position) -> i64
+        let d = self.dialect
+        let assignment = is_assignment(self.line, from)
+        var plain = true
+        var i: i64 = from
+        while not d.ends_word(self.byte(i)) and not closes_backtick(self.byte(i), until)
+            if d.is_plain(self.line.get(i))
+                i += 1
+            else
+                plain = false
+                i = self.word_part(i, nesting)
+        if plain
+            self.plain_word(from, i, pos)
+        else if not assignment
+            pos.at_command = false
+        i
+
+    # Color the all-plain word at [from, end) and move `pos` past it.
+    fn plain_word(self: @&BashScan, from: i64, end: i64, pos: @&Position)
+        let w = self.line.slice(from, end)
+        let kind = shell_word_kind(w, self.dialect, pos)
+        match kind
+            Some(k) => self.emit(from, end, k)
+            None => pass
+        pos.want_in = (pos.want_in and not w.eq("in")) or is_in_opener(kind, w)
+        pos.at_command = follows_command(kind, w, pos.at_command, is_assignment(w, 0))
+
+    # A word part that is not a plain byte, at `i`: a quote, an expansion or
+    # an escape. Returns the index after it.
+    fn word_part(self: @&BashScan, i: i64, nesting: i64) -> i64
+        let c = self.line.get(i)
+        if c == '\''
+            return self.single_quoted(i, 1)
+        if c == '"'
+            return self.double_quoted(i, 1, nesting)
+        if c == '\\'
+            let end = if i + 1 < self.line.len then i + 2 else i + 1
+            self.emit(i, end, Kind.Escape)
+            return end
+        if c == '`'
+            return self.backtick(i, nesting)
+        self.dollar(i, nesting)
+
+    # ------------------------------------------------------------------------
+    # Expansions
+    # ------------------------------------------------------------------------
+
+    # The expansion at `i` (a `$`), pushed as Attribute tokens with any
+    # command inside lexed as one. A `$` that starts none is plain. Returns
+    # the index after it.
+    fn dollar(self: @&BashScan, i: i64, nesting: i64) -> i64
+        let n = self.byte(i + 1)
+        if n == '{'
+            let end = brace_end(self.line, i + 2)
+            self.emit(i, end, Kind.Attribute)
+            return end
+        if is_name_start(n)
+            var j: i64 = i + 2
+            while is_name(self.byte(j))
+                j += 1
+            self.emit(i, j, Kind.Attribute)
+            return j
+        if n == '?'
+            self.emit(i, i + 2, Kind.Attribute)
+            return i + 2
+        match self.dialect
+            Rzsh => return i + 1
+            Bash => pass
+        if is_decimal_digit(n) or n == '#' or n == '@' or n == '*' or n == '$' or n == '!' or n == '-'
+            self.emit(i, i + 2, Kind.Attribute)
+            return i + 2
+        if n == '\''
+            return self.ansi_c_quoted(i, 2)
+        if n == '"'
+            return self.double_quoted(i, 2, nesting)
+        if n == '(' and nesting < MAX_NESTING
+            if self.byte(i + 2) == '('
+                return self.arithmetic(i, nesting)
+            self.emit(i, i + 2, Kind.Attribute)
+            let close = self.command(i + 2, Until.Paren, nesting + 1, Position.command_start())
+            return self.closer(close)
+        i + 1
+
+    # The backtick substitution at `i`.
+    fn backtick(self: @&BashScan, i: i64, nesting: i64) -> i64
+        self.emit(i, i + 1, Kind.Attribute)
+        if nesting >= MAX_NESTING
+            return i + 1
+        let close = self.command(i + 1, Until.Backtick, nesting + 1, Position.command_start())
+        self.closer(close)
+
+    # Push the `)` or backtick at `i` that closes a substitution, if the line
+    # has one there. Returns the index after it.
+    fn closer(self: @&BashScan, i: i64) -> i64
+        if i >= self.line.len
+            return i
+        self.emit(i, i + 1, Kind.Attribute)
+        i + 1
+
+    # The `$(( ... ))` at `i`: its numbers and expansions inside Attribute
+    # brackets. Returns the index after the `))`, or the line's end.
+    fn arithmetic(self: @&BashScan, i: i64, nesting: i64) -> i64
+        self.emit(i, i + 3, Kind.Attribute)
+        var depth: i64 = 0
+        var j: i64 = i + 3
+        while j < self.line.len
+            let c = self.line.get(j)
+            if c == ')' and depth == 0 and self.byte(j + 1) == ')'
+                self.emit(j, j + 2, Kind.Attribute)
+                return j + 2
+            if c == '$'
+                j = self.dollar(j, nesting)
+            else if is_decimal_digit(c) and not is_name(self.byte(j - 1))
+                let end = name_end(self.line, j)
+                self.emit(j, end, Kind.Number)
+                j = end
+            else if is_name(c)
+                j = name_end(self.line, j)
+            else
+                if c == '('
+                    depth += 1
+                else if c == ')'
+                    depth -= 1
+                j += 1
+        self.line.len
+
+    # ------------------------------------------------------------------------
+    # Quotes
+    # ------------------------------------------------------------------------
+
+    # The '...' string at `start`, `prefix` bytes up to and including its
+    # quote: no escapes. Ends after the closing quote or at the line's end.
+    fn single_quoted(self: @&BashScan, start: i64, prefix: i64) -> i64
+        for i in start + prefix..self.line.len
+            if self.line.get(i) == '\''
+                self.emit(start, i + 1, Kind.String)
+                return i + 1
+        self.emit(start, self.line.len, Kind.String)
+        self.leave_open(Open.Single)
+        self.line.len
+
+    # The $'...' string at `start`: every `\` escapes the byte after it.
+    fn ansi_c_quoted(self: @&BashScan, start: i64, prefix: i64) -> i64
+        var run: i64 = start
+        var i: i64 = start + prefix
+        while i < self.line.len
+            let c = self.line.get(i)
+            if c == '\''
+                self.emit(run, i + 1, Kind.String)
+                return i + 1
+            if c == '\\'
+                self.emit(run, i, Kind.String)
+                let end = if i + 1 < self.line.len then i + 2 else i + 1
+                self.emit(i, end, Kind.Escape)
+                i = end
+                run = i
+            else
+                i += 1
+        self.emit(run, self.line.len, Kind.String)
+        self.leave_open(Open.AnsiC)
+        self.line.len
+
+    # The "..." string at `start`.
+    fn double_quoted(self: @&BashScan, start: i64, prefix: i64, nesting: i64) -> i64
+        match self.expanding(start, start + prefix, '"', nesting)
+            Some(after) => after
+            None =>
+                self.leave_open(Open.Double)
+                self.line.len
+
+    # Text that expands, from `from`, pushed as String runs (the first from
+    # `run_from`) around its escapes and expansions: a "..." body when
+    # `quote` is `"`, a heredoc body when 0. Returns the index after the
+    # closing quote, or None when the line ends first.
+    fn expanding(self: @&BashScan, run_from: i64, from: i64, quote: u8, nesting: i64) -> Option<i64>
+        var run: i64 = run_from
+        var i: i64 = from
+        while i < self.line.len
+            let c = self.line.get(i)
+            if quote != 0 and c == quote
+                self.emit(run, i + 1, Kind.String)
+                return Some(i + 1)
+            if c == '\\' and escapes_in_quotes(self.byte(i + 1), quote)
+                self.emit(run, i, Kind.String)
+                let end = if i + 1 < self.line.len then i + 2 else i + 1
+                self.emit(i, end, Kind.Escape)
+                i = end
+                run = i
+            else if c == '$' or (c == '`' and not self.dialect.is_plain(c))
+                self.emit(run, i, Kind.String)
+                i = self.word_part(i, nesting)
+                run = i
+            else
+                i += 1
+        self.emit(run, self.line.len, Kind.String)
+        None
+
+    # ------------------------------------------------------------------------
+    # Redirections and heredocs
+    # ------------------------------------------------------------------------
+
+    # The redirection operator at `i` (`<`, `>`, `&`). A Bash `<<` or `<<-`
+    # opens a heredoc whose body starts on the next line; `<<<` is a here
+    # string. Returns the index after the operator (and a heredoc's
+    # delimiter).
+    fn redirect(self: @&BashScan, i: i64) -> i64
+        let c = self.line.get(i)
+        let n = self.byte(i + 1)
+        match self.dialect
+            Bash =>
+                if c == '<' and n == '<'
+                    if self.byte(i + 2) == '<'
+                        return i + 3
+                    return self.heredoc_start(i + 2)
+            Rzsh => pass
+        if n == '>' or n == '&' or n == '|'
+            return i + 2
+        i + 1
+
+    # The heredoc whose `<<` ends just before `from`: an optional `-`, then
+    # its delimiter word, pushed as String. Leaves the heredoc open.
+    fn heredoc_start(self: @&BashScan, from: i64) -> i64
+        let tabs = self.byte(from) == '-'
+        var start: i64 = if tabs then from + 1 else from
+        while bash_is_blank(self.byte(start))
+            start += 1
+        var end: i64 = start
+        while not Dialect.Bash.ends_word(self.byte(end))
+            end += 1
+        let word = self.line.slice(start, end)
+        let delimiter = unquoted(word)
+        if delimiter.is_empty()
+            return end
+        self.emit(start, end, Kind.String)
+        let quoted = delimiter.len < word.len
+        self.set_open(heredoc_kind(tabs, quoted))
+        self.state.tag = line_tag(delimiter)
+        end
+
+    # A line inside heredoc `open`: its delimiter, which closes it, or a
+    # body line, which expands unless the delimiter was quoted.
+    fn heredoc_line(self: @&BashScan, open: Open)
+        var from: i64 = 0
+        if strips_tabs(open)
+            while self.byte(from) == '\t'
+                from += 1
+        if line_tag(self.line.skip(from)) == self.state.tag
+            self.emit(from, self.line.len, Kind.String)
+            self.state.tag = 0
+            return
+        self.set_open(open)
+        match open
+            Heredoc | TabHeredoc =>
+                let _ = self.expanding(from, from, 0, 0)
+            Nothing | Single | Double | AnsiC | QuotedHeredoc | QuotedTabHeredoc =>
+                self.emit(from, self.line.len, Kind.String)
+
+# ============================================================================
+# Helpers
+# ============================================================================
+
+fn closes_backtick(c: u8, until: Until) -> bool
+    match until
+        Backtick => c == '`'
+        LineEnd | Paren => false
+
+# `NAME=` at text[from]: an assignment, after which a command may follow.
+fn is_assignment(text: StrView, from: i64) -> bool
+    if not is_name_start(byte_at(text, from))
+        return false
+    byte_at(text, name_end(text, from)) == '='
+
+# The end of the run of name bytes at text[from].
+fn name_end(text: StrView, from: i64) -> i64
+    var i: i64 = from
+    while is_name(byte_at(text, i))
+        i += 1
+    i
+
+# How the plain word `w` is colored where `pos` says it is, or None.
+fn shell_word_kind(w: StrView, d: Dialect, pos: @Position) -> Option<Kind>
+    if bash_all_digits(w)
+        return Some(Kind.Number)
+    if (pos.want_in and w.eq("in")) or w.eq("]]")
+        return Some(Kind.Keyword)
+    if pos.at_command then d.command_word_kind(w) else None
+
+# True when the word `w`, colored `kind`, opens a list that ends with `in`.
+fn is_in_opener(kind: Option<Kind>, w: StrView) -> bool
+    match kind
+        Some(k) => k == Kind.Keyword and bash_listed(w, @IN_OPENERS)
+        None => false
+
+# Whether a command starts after the word `w`, colored `kind`: after a
+# keyword that opens one, or after an assignment where a command could
+# start (`FOO=1 echo`).
+fn follows_command(kind: Option<Kind>, w: StrView, at_command: bool, assignment: bool) -> bool
+    match kind
+        Some(k) =>
+            if k == Kind.Keyword and at_command
+                return bash_listed(w, @COMMAND_OPENERS)
+            false
+        None => at_command and assignment
+
+# The end of the `${...}` whose body starts at `from`: after its `}`, or
+# the line's end.
+fn brace_end(line: StrView, from: i64) -> i64
+    var depth: i64 = 0
+    for i in from..line.len
+        let c = line.get(i)
+        if c == '{'
+            depth += 1
+        else if c == '}'
+            if depth == 0
+                return i + 1
+            depth -= 1
+    line.len
+
+# True when `\` before `c` escapes it in expanding text: `$`, a backtick,
+# `\`, the quote itself, or the line's end.
+fn escapes_in_quotes(c: u8, quote: u8) -> bool
+    c == 0 or c == '$' or c == '`' or c == '\\' or (quote != 0 and c == quote)
+
+# A heredoc delimiter word without its quoting: `'END'` and `"END"` give
+# END, `\END` gives END. Any quoting stops the body expanding.
+fn unquoted(word: StrView) -> StrView
+    let first = byte_at(word, 0)
+    if word.len >= 2 and (first == '\'' or first == '"') and byte_at(word, word.len - 1) == first
+        return word.slice(1, word.len - 1)
+    if first == '\\'
+        return word.skip(1)
+    word
+
+fn heredoc_kind(tabs: bool, quoted: bool) -> Open
+    if tabs
+        return if quoted then Open.QuotedTabHeredoc else Open.TabHeredoc
+    if quoted then Open.QuotedHeredoc else Open.Heredoc
+
+fn strips_tabs(open: Open) -> bool
+    match open
+        TabHeredoc | QuotedTabHeredoc => true
+        Nothing | Single | Double | AnsiC | Heredoc | QuotedHeredoc => false
