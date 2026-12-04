@@ -7,11 +7,11 @@
 # its entry module's import closure (src.imports) is compiled to a .ll
 # (`ritzlib.x` against `-I /share`) and assembled by rllvm, and rld links the
 # objects with the start object. A [[lib]] compiles each of its modules to
-# an object, which is what the guest can make of a library.
+# an object, then src.archive writes them into `lib<name>.a`.
 #
 # The plan is data (plan_build), so a host test pins every argv;
 # Plan.run starts each step with this process's stdio and stops at the
-# first that fails.
+# first that fails, then writes the planned archives.
 
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
@@ -24,7 +24,8 @@ import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import lib.manifest_sources { discover_sources, resolve_entry_point }
-import lib.manifest_types { Bin, Lib, Package, span_at, string_at }
+import lib.manifest_types { Bin, Lib, OnlyFor, Package, span_at, string_at }
+import src.archive { ArchiveError, write_archive }
 import src.imports { import_closure }
 
 const GUEST_TRIPLE: StrView = "x86_64-unknown-none"
@@ -60,11 +61,18 @@ impl Step
     pub fn program(self: @Step) -> StrView
         string_at(@self.argv, 0)
 
+# One archive the build writes after its steps: `lib<name>.a` and the
+# object files, in the order they were compiled.
+pub struct Archive
+    path: String            # <out_dir>/lib<name>.a
+    members: Vec<String>    # each module's object
+
 # Everything a package's build runs, in order.
 pub struct Plan
     out_dir: String         # <package>/build/debug, made before the first step
     steps: Vec<Step>
     programs: Vec<String>   # each [[bin]]'s linked program, in manifest order
+    archives: Vec<Archive>  # each [[lib]]'s archive, written after the steps
 
 # Why a package has no guest build. Each variant views the package's text.
 pub enum PlanError
@@ -94,6 +102,7 @@ pub enum RunError
     CannotStart(StrView, Errno)     # the program, and why it did not start
     Failed(StrView, i32)            # the program, and its nonzero exit code
     Lost(StrView, Errno)            # the program whose exit code was lost
+    ArchiveFailed(StrView, ArchiveError)  # a [[lib]]'s path, and why it failed
 
 impl RunError
     # The failure as one line the caller prints.
@@ -108,6 +117,8 @@ impl RunError
                 format_into(@&out, "{program} exited with {code}")
             Lost(program, error) =>
                 format_into(@&out, "lost {program}'s exit code: {error.message()}")
+            ArchiveFailed(path, error) =>
+                format_into(@&out, "cannot write {path}: {error.message().as_view()}")
         out
 
 # The steps that build `pkg` (loaded from its directory) with `tools`.
@@ -121,6 +132,7 @@ pub fn plan_build(pkg: @Package, tools: @Toolchain) -> Result<Plan, PlanError>
         out_dir: path_join(build_dir.as_view(), "debug"),
         steps: vec_new<Step>(),
         programs: vec_new<String>(),
+        archives: vec_new<Archive>(),
     }
     for i in 0..bins.len
         plan_bin(@&plan, span_at<Bin>(@bins, i), pkg.dir(), tools)?
@@ -161,13 +173,39 @@ fn plan_bin(plan: @&Plan, bin: @Bin, pkg_dir: StrView, tools: @Toolchain) -> Res
     plan.programs.push(program)
     Ok(())
 
-# Compile and assemble each module of one [[lib]].
+# Compile and assemble each module of one [[lib]], then plan the archive
+# that holds them. A module an `only_for` entry names for another OS is not
+# built.
 fn plan_lib(plan: @&Plan, lib: @Lib, pkg_dir: StrView, tools: @Toolchain)
     let files: Vec<String> = discover_sources(pkg_dir, lib.sources())
+    var objects: Vec<String> = vec_new<String>()
     for i in 0..files.len
         let source: StrView = files[i].as_view()
+        if excluded_for_os(lib, source, pkg_dir)
+            continue
         let stem: String = object_stem(source, pkg_dir, tools.ritz_path)
-        plan_module(plan, source, stem.as_view(), tools)
+        objects.push(plan_module(plan, source, stem.as_view(), tools))
+    var name: String = string_from("lib")
+    name.push_str(lib.name())
+    name.push_str(".a")
+    let path: String = path_join(plan.out_dir.as_view(), name.as_view())
+    plan.archives.push(Archive { path: path, members: objects })
+
+# True when `source` (an absolute path under `pkg_dir`) is named by an
+# `only_for` entry for an OS other than the one this build targets.
+fn excluded_for_os(lib: @Lib, source: StrView, pkg_dir: StrView) -> bool
+    let rel: StrView = match below(source, pkg_dir)
+        Some(relative) => relative
+        None => return false
+    let entries: Span<OnlyFor> = lib.only_for()
+    for i in 0..entries.len
+        let entry: @OnlyFor = span_at<OnlyFor>(@entries, i)
+        if entry.target_os().eq(GUEST_OS)
+            continue
+        for j in 0..entry.module_count()
+            if entry.module(j).eq(rel)
+                return true
+    false
 
 # The steps that make `source`'s object, `<out_dir>/<stem>.o`, unless they
 # are planned already. Returns the object's path.
@@ -265,7 +303,7 @@ fn label(verb: StrView, what: StrView) -> String
 impl Plan
     # Make the output directory, then run each step in order with this
     # process's stdin, stdout and stderr. Stops at the first step that does
-    # not exit 0.
+    # not exit 0; otherwise writes each planned archive.
     pub fn run(self: @Plan) -> Result<(), RunError>
         match mkdir_all(self.out_dir.as_view())
             Ok(_) => pass
@@ -279,6 +317,12 @@ impl Plan
             let code: i32 = run_to_exit(step.program(), span_from_vec<StrView>(@views))?
             if code != 0
                 return Err(RunError.Failed(step.program(), code))
+        for i in 0..self.archives.len
+            let archive: @Archive = @self.archives[i]
+            print("  archive {archive.path.as_view()}\n")
+            match write_archive(archive.path.as_view(), @archive.members)
+                Ok(_) => pass
+                Err(e) => return Err(RunError.ArchiveFailed(archive.path.as_view(), e))
         Ok(())
 
 # Run `program` with `args` after its own name and this process's stdio, and

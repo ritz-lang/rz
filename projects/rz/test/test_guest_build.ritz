@@ -4,7 +4,7 @@
 # The packages are scaffolded by src.new into a sandbox, so the plan is the
 # one a person at the dev-box prompt gets from `rz new` then `rz build`.
 
-import ritzlib.fs { is_dir, mkdir, path_join, remove_dir_all, write_file }
+import ritzlib.fs { is_dir, mkdir, path_join, read_file, remove_dir_all, write_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.span { Span, span_empty }
 import ritzlib.string { String, string_from, string_new }
@@ -13,7 +13,7 @@ import ritzlib.testlib { sandbox_path }
 import lib.manifest { manifest_load }
 import lib.manifest_types { string_at }
 import src.guest_build {
-    Plan, RunError, Step, Toolchain, harland_toolchain, plan_build,
+    Archive, Plan, RunError, Step, Toolchain, harland_toolchain, plan_build,
     run_program
 }
 import src.new { Host, Kind, Layout, NewRequest }
@@ -200,6 +200,95 @@ fn test_plan_build_compiles_each_lib_module_to_its_own_object() -> i32
     assert lines[1].as_view().eq(want_asm.as_view()), "its object"
     0
 
+[[test]]
+fn test_plan_build_archives_a_lib_into_named_file() -> i32
+    let root: String = fresh_root("libarchive")
+    let dir: String = scaffold(root.as_view(), "greet", Kind.Lib)
+    let tools: Toolchain = harland_toolchain()
+    var plan: Plan = Plan {
+        out_dir: string_new(), steps: vec_new<Step>(),
+        programs: vec_new<String>(), archives: vec_new<Archive>(),
+    }
+    match manifest_load(dir.as_view())
+        Ok(m) =>
+            match plan_build(m.package(), @tools)
+                Ok(built) => plan = built
+                Err(_) => pass
+        Err(_) => pass
+    let debug: String = out(dir.as_view(), "libgreet.a")
+    let object: String = out(dir.as_view(), "lib.greet.o")
+    remove_dir_all(root.as_view())
+
+    assert plan.archives.len == 1, "one [[lib]] makes one archive"
+    let archive: @Archive = @plan.archives[0]
+    assert archive.path.as_view().eq(debug.as_view()), "build/debug/libgreet.a"
+    assert archive.members.len == 1, "the module's object is its member"
+    assert archive.members[0].as_view().eq(object.as_view()), "lib.greet.o"
+    0
+
+[[test]]
+fn test_plan_build_leaves_out_a_module_only_for_another_os() -> i32
+    let root: String = fresh_root("libonlyfor")
+    let toml: [8]StrView = [
+        "[package]", "name = \"g\"", "sources = [\"lib\"]",
+        "[[lib]]", "name = \"g\"", "",
+        "[lib.only_for]", "linux = [\"lib/linux_only.ritz\"]",
+    ]
+    let dir: String = package_with(root.as_view(), "g", @toml)
+    let lib_dir: String = path_join(dir.as_view(), "lib")
+    assert mkdir(lib_dir.as_view(), 493).is_ok(), "lib/"
+    assert write_file(path_join(lib_dir.as_view(), "g.ritz").as_view(), "# g\n").is_ok(), "g.ritz"
+    let other: String = path_join(lib_dir.as_view(), "linux_only.ritz")
+    assert write_file(other.as_view(), "# linux\n").is_ok(), "linux_only.ritz"
+    let tools: Toolchain = harland_toolchain()
+    var plan: Plan = Plan {
+        out_dir: string_new(), steps: vec_new<Step>(),
+        programs: vec_new<String>(), archives: vec_new<Archive>(),
+    }
+    match manifest_load(dir.as_view())
+        Ok(m) =>
+            match plan_build(m.package(), @tools)
+                Ok(built) => plan = built
+                Err(_) => pass
+        Err(_) => pass
+    remove_dir_all(root.as_view())
+
+    assert plan.steps.len == 2, "only g.ritz is compiled and assembled"
+    assert plan.archives.len == 1, "one archive"
+    let archive: @Archive = @plan.archives[0]
+    assert archive.members.len == 1, "the archive holds g.o"
+    let object: String = out(dir.as_view(), "lib.g.o")
+    assert archive.members[0].as_view().eq(object.as_view()), "not linux_only.o"
+    0
+
+[[test]]
+fn test_plan_run_writes_the_planned_archive() -> i32
+    let root: String = fresh_root("libwrite")
+    let debug: String = path_join(root.as_view(), "build/debug")
+    let member: String = path_join(root.as_view(), "lib.greet.o")
+    let library: String = path_join(root.as_view(), "libgreet.a")
+    assert write_file(member.as_view(), "abc").is_ok(), "write the object"
+    var members: Vec<String> = vec_new<String>()
+    members.push(member)
+    var plan: Plan = plan_of(debug.as_view(), span_empty<StrView>())
+    plan.archives.push(Archive { path: library, members: members })
+    let result = plan.run()
+    let written: @Archive = @plan.archives[0]
+    let data: String = match read_file(written.path.as_view())
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the archive was written"
+            string_new()
+    remove_dir_all(root.as_view())
+
+    match result
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the archive is the only work"
+    assert data.as_view().starts_with("!<arch>\n"), "it is an ar archive"
+    assert data.as_view().contains("lib.greet.o/"), "the member is named by its basename"
+    0
+
 # `lines`, each ended by a newline: a manifest a test writes.
 fn text_of(lines: Span<StrView>) -> String
     var out: String = string_new()
@@ -276,7 +365,8 @@ fn test_plan_build_compiles_a_module_two_bins_share_once() -> i32
 # A plan whose steps run `programs`, each with no arguments, into `out_dir`.
 fn plan_of(out_dir: StrView, programs: Span<StrView>) -> Plan
     var plan: Plan = Plan {
-        out_dir: string_from(out_dir), steps: vec_new<Step>(), programs: vec_new<String>(),
+        out_dir: string_from(out_dir), steps: vec_new<Step>(),
+        programs: vec_new<String>(), archives: vec_new<Archive>(),
     }
     for i in 0..programs.len
         var argv: Vec<String> = vec_new<String>()

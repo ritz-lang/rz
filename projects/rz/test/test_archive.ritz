@@ -1,0 +1,285 @@
+# test_archive.ritz - the GNU `ar` bytes src.archive writes.
+#
+# Each expected value is the layout the `ar` format defines: a 60-byte
+# header per member, an even member start, a `//` table for a name over 15
+# bytes, and the `/` symbol index's big-endian count, offsets and names.
+
+import ritzlib.fs { mkdir, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String, string_from, string_from_i64, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import src.archive { ArchiveError, Member, archive_bytes, write_archive }
+
+const MAGIC: StrView = "!<arch>\n"
+const HEADER_SIZE: i64 = 60
+
+fn member(name: StrView, bytes: StrView) -> Member
+    Member { name: string_from(name), bytes: string_from(bytes) }
+
+# `v` as `n` little-endian bytes, appended to `out`.
+fn le(out: @&String, v: i64, n: i64)
+    for i in 0..n
+        out.push(((v >> (8 * i)) & 0xff) as u8)
+
+# `v` as `n` big-endian bytes: the symbol index's count and offsets.
+fn be(out: @&String, v: i64, n: i64)
+    var i: i64 = n - 1
+    while i >= 0
+        out.push(((v >> (8 * i)) & 0xff) as u8)
+        i -= 1
+
+# A minimal little-endian ELF64 image with `alpha` defined global and
+# `undef` undefined global, in that symbol-table order.
+fn elf_with_alpha() -> String
+    var out: String = string_new()
+    out.push(0x7f)
+    out.push('E')
+    out.push('L')
+    out.push('F')
+    out.push(2)
+    out.push(1)
+    out.push(1)
+    for i in 0..9
+        out.push(0)
+    le(@&out, 1, 2)             # e_type = ET_REL
+    le(@&out, 0x3e, 2)          # e_machine = x86-64
+    le(@&out, 1, 4)             # e_version
+    le(@&out, 0, 8)             # e_entry
+    le(@&out, 0, 8)             # e_phoff
+    le(@&out, 64, 8)            # e_shoff
+    le(@&out, 0, 4)             # e_flags
+    le(@&out, 64, 2)            # e_ehsize
+    le(@&out, 0, 2)             # e_phentsize
+    le(@&out, 0, 2)             # e_phnum
+    le(@&out, 64, 2)            # e_shentsize
+    le(@&out, 3, 2)             # e_shnum
+    le(@&out, 0, 2)             # e_shstrndx
+    for i in 0..64              # the null section header
+        out.push(0)
+    le(@&out, 0, 4)             # .symtab sh_name
+    le(@&out, 2, 4)             # sh_type = SHT_SYMTAB
+    le(@&out, 0, 8)             # sh_flags
+    le(@&out, 0, 8)             # sh_addr
+    le(@&out, 256, 8)           # sh_offset
+    le(@&out, 48, 8)            # sh_size: the null entry and one symbol
+    le(@&out, 2, 4)             # sh_link
+    le(@&out, 1, 4)             # sh_info
+    le(@&out, 8, 8)             # sh_addralign
+    le(@&out, 24, 8)            # sh_entsize
+    le(@&out, 0, 4)             # .strtab sh_name
+    le(@&out, 3, 4)             # sh_type = SHT_STRTAB
+    le(@&out, 0, 8)             # sh_flags
+    le(@&out, 0, 8)             # sh_addr
+    le(@&out, 304, 8)           # sh_offset
+    le(@&out, 7, 8)             # sh_size
+    le(@&out, 0, 4)             # sh_link
+    le(@&out, 0, 4)             # sh_info
+    le(@&out, 1, 8)             # sh_addralign
+    le(@&out, 0, 8)             # sh_entsize
+    for i in 0..24              # symbol 0: the null entry
+        out.push(0)
+    le(@&out, 1, 4)             # st_name = "alpha"
+    le(@&out, 0x12, 1)          # STB_GLOBAL, STT_FUNC
+    le(@&out, 0, 1)             # st_other
+    le(@&out, 0xfff1, 2)        # st_shndx = SHN_ABS: defined
+    le(@&out, 0, 8)             # st_value
+    le(@&out, 0, 8)             # st_size
+    out.push(0)
+    out.push_str("alpha")
+    out.push(0)
+    out
+
+# The 60-byte header `ar` writes for `name`, `mode` and `size`; `blank`
+# leaves mtime, uid, gid and mode as spaces.
+fn header(name: StrView, mode: StrView, size: i64, blank: bool) -> String
+    var out: String = string_new()
+    field(@&out, name, 16)
+    if blank
+        for i in 0..32
+            out.push(' ')
+    else
+        field(@&out, "0", 12)
+        field(@&out, "0", 6)
+        field(@&out, "0", 6)
+        field(@&out, mode, 8)
+    let text: String = string_from_i64(size)
+    field(@&out, text.as_view(), 10)
+    out.push_str("`\n")
+    out
+
+fn field(out: @&String, text: StrView, width: i64)
+    out.push_str(text)
+    for i in text.len..width
+        out.push(' ')
+
+[[test]]
+fn test_archive_bytes_one_short_member_is_the_ar_layout() -> i32
+    var members: Vec<Member> = vec_new<Member>()
+    members.push(member("a.o", "abc"))
+    let data: String = match archive_bytes(@members)
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "an archive of one readable member"
+            string_new()
+    var want: String = string_from(MAGIC)
+    let short: String = header("a.o/", "644", 3, false)
+    want.push_string(@short)
+    want.push_str("abc\n")
+    assert data.as_view().eq(want.as_view()), "magic, header, body, pad"
+    0
+
+[[test]]
+fn test_archive_bytes_sorts_members_by_name() -> i32
+    var members: Vec<Member> = vec_new<Member>()
+    members.push(member("z.o", "zz"))
+    members.push(member("a.o", "aa"))
+    let data: String = match archive_bytes(@members)
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "two readable members"
+            string_new()
+    let view: StrView = data.as_view()
+    assert view.slice(MAGIC.len, MAGIC.len + 4).eq("a.o/"), "a.o comes first"
+    let second: i64 = MAGIC.len + HEADER_SIZE + 2
+    assert view.slice(second, second + 4).eq("z.o/"), "then z.o"
+    0
+
+[[test]]
+fn test_archive_bytes_long_names_use_the_double_slash_table() -> i32
+    var members: Vec<Member> = vec_new<Member>()
+    members.push(member("very_long_object_name.o", "de"))
+    members.push(member("a.o", "abc"))
+    let data: String = match archive_bytes(@members)
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "two readable members"
+            string_new()
+
+    # `//` first: a blank-header member whose body is each long name, '/'
+    # and a newline, plus a newline because 25 bytes is odd.
+    var want_table: String = string_from(MAGIC)
+    let table_head: String = header("//", "0", 26, true)
+    want_table.push_string(@table_head)
+    want_table.push_str("very_long_object_name.o/\n\n")
+    let table_at: i64 = MAGIC.len + HEADER_SIZE
+    let view: StrView = data.as_view()
+    assert view.slice(0, table_at + 26).eq(want_table.as_view()), "the // header and table"
+
+    # The short member follows, then the long one named by its table offset.
+    let short_at: i64 = table_at + 26
+    assert view.slice(short_at, short_at + 4).eq("a.o/"), "a short name stays in the header"
+    let long_at: i64 = short_at + HEADER_SIZE + 3 + 1
+    assert view.slice(long_at, long_at + 2).eq("/0"), "the long name is /0"
+    0
+
+[[test]]
+fn test_archive_bytes_symbol_index_lists_defined_globals() -> i32
+    let image: String = elf_with_alpha()
+    var members: Vec<Member> = vec_new<Member>()
+    members.push(member("a.o", image.as_view()))
+    let data: String = match archive_bytes(@members)
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "an ELF member"
+            string_new()
+    let view: StrView = data.as_view()
+
+    # The index body: one symbol, naming the member header at 8 + 60 + 14.
+    var want_index: String = string_new()
+    be(@&want_index, 1, 4)
+    be(@&want_index, 82, 4)
+    want_index.push_str("alpha")
+    want_index.push(0)
+    let index_at: i64 = MAGIC.len + HEADER_SIZE
+    assert view.slice(MAGIC.len, index_at).eq(header("/", "0", 14, false).as_view()), "the / header"
+    assert view.slice(index_at, index_at + 14).eq(want_index.as_view()), "count, offset, name"
+    assert view.slice(index_at + 14, index_at + 18).eq("a.o/"), "the member header follows"
+    0
+
+[[test]]
+fn test_archive_bytes_leaves_out_the_index_when_a_member_is_not_elf() -> i32
+    var members: Vec<Member> = vec_new<Member>()
+    members.push(member("a.o", "abc"))
+    let data: String = match archive_bytes(@members)
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "a plain member"
+            string_new()
+    assert data.as_view().slice(MAGIC.len, MAGIC.len + 4).eq("a.o/"), "the member, not an index"
+    0
+
+[[test]]
+fn test_write_archive_stores_objects_by_their_basenames() -> i32
+    let root: String = sandbox_path("archive", "write")
+    remove_dir_all(root.as_view())
+    assert mkdir(root.as_view(), 493).is_ok(), "sandbox"
+    let one: String = path_join(root.as_view(), "one.o")
+    let two: String = path_join(root.as_view(), "two.o")
+    let library: String = path_join(root.as_view(), "libx.a")
+    assert write_file(one.as_view(), "one").is_ok(), "write one.o"
+    assert write_file(two.as_view(), "two").is_ok(), "write two.o"
+    var objects: Vec<String> = vec_new<String>()
+    objects.push(two)
+    objects.push(one)
+    let result = write_archive(library.as_view(), @objects)
+    let data: String = match read_file(library.as_view())
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the archive was written"
+            string_new()
+    remove_dir_all(root.as_view())
+
+    match result
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "two readable objects"
+    let view: StrView = data.as_view()
+    assert view.starts_with(MAGIC), "an ar archive"
+    assert view.contains("one.o/"), "a member wears its basename"
+    assert view.contains("two.o/"), "and so does the other"
+    0
+
+[[test]]
+fn test_write_archive_reports_a_member_it_cannot_read() -> i32
+    var objects: Vec<String> = vec_new<String>()
+    objects.push(string_from("/nonexistent/member.o"))
+    match write_archive("/nonexistent/lib.a", @objects)
+        Ok(_) =>
+            assert false, "a missing member fails the archive"
+        Err(e) =>
+            let text: String = e.message()
+            assert text.as_view().contains("/nonexistent/member.o"), "the message names the member"
+            match e
+                ArchiveError.ReadFailed(path, _) =>
+                    assert path.eq("/nonexistent/member.o"), "it names the member"
+                _ =>
+                    assert false, "Err(ReadFailed)"
+    0
+
+[[test]]
+fn test_write_archive_reports_an_archive_it_cannot_write() -> i32
+    let root: String = sandbox_path("archive", "unwritable")
+    remove_dir_all(root.as_view())
+    assert mkdir(root.as_view(), 493).is_ok(), "sandbox"
+    let member: String = path_join(root.as_view(), "a.o")
+    assert write_file(member.as_view(), "abc").is_ok(), "write the object"
+    var objects: Vec<String> = vec_new<String>()
+    objects.push(member)
+    let missing: String = path_join(root.as_view(), "missing")
+    let library: String = path_join(missing.as_view(), "lib.a")
+    let result = write_archive(library.as_view(), @objects)
+    remove_dir_all(root.as_view())
+
+    match result
+        Ok(_) =>
+            assert false, "writing under a missing directory fails"
+        Err(e) =>
+            let text: String = e.message()
+            assert text.as_view().contains("cannot write"), "the message says what failed"
+            match e
+                ArchiveError.WriteFailed(path, _) =>
+                    assert path.eq(library.as_view()), "it names the archive"
+                _ =>
+                    assert false, "Err(WriteFailed)"
+    0

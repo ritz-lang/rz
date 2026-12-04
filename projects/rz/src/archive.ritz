@@ -1,0 +1,281 @@
+# archive.ritz - write a deterministic GNU `ar` archive.
+#
+# Harland has no `ar`, so the guest build makes `lib<name>.a` itself. The
+# bytes are what `ar rcsD` writes on Linux: the members in name order and a
+# fixed header (mtime, uid and gid 0, mode 644), a `//` string table for a
+# name too long for the 16-byte field, and the `/` symbol index over each
+# member's defined global and weak symbols. rld reads the members and their
+# own symbol tables; the index is for the tools that expect one.
+#
+# The archive is built in memory first: a member's header offset, and so the
+# index that names it, is only known once every size is.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.elf { elf_defined_symbols }
+import ritzlib.errno { Errno }
+import ritzlib.fmt
+import ritzlib.fs { path_basename, read_file, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_from, string_from_i64, string_new }
+import ritzlib.strview { StrView }
+
+const MAGIC: StrView = "!<arch>\n"
+const HEADER_SIZE: i64 = 60
+const END_MAGIC: StrView = "`\n"
+const NAME_WIDTH: i64 = 16
+const MTIME_WIDTH: i64 = 12
+const UID_WIDTH: i64 = 6
+const GID_WIDTH: i64 = 6
+const MODE_WIDTH: i64 = 8
+const SIZE_WIDTH: i64 = 10
+const BLANK_FIELDS: i64 = MTIME_WIDTH + UID_WIDTH + GID_WIDTH + MODE_WIDTH
+const ZERO: StrView = "0"
+const MEMBER_MODE: StrView = "644"
+const INDEX_NAME: StrView = "/"
+const TABLE_NAME: StrView = "//"
+
+# A name and a trailing '/' must fit the 16-byte field.
+const SHORT_NAME_MAX: i64 = NAME_WIDTH - 1
+
+# The widest decimal `ar`'s 10-byte size field holds.
+const SIZE_MAX: i64 = 9_999_999_999
+
+# The index names a member by a 32-bit offset.
+const OFFSET_MAX: i64 = 4_294_967_295
+
+# One file stored in an archive: the name it has inside it, and its bytes.
+pub struct Member
+    name: String
+    bytes: String
+
+# Why an archive was not written. The path views the caller's text.
+pub enum ArchiveError
+    ReadFailed(StrView, Errno)      # the member's path, why it could not be read
+    WriteFailed(StrView, Errno)     # the archive's path, why it could not be written
+    TooLarge(StrView)               # a member name or size no ar field holds
+
+impl ArchiveError
+    # The failure as one line the caller prints.
+    pub fn message(self: @ArchiveError) -> String
+        var out: String = string_new()
+        match *self
+            ReadFailed(path, e) =>
+                format_into(@&out, "cannot read {path}: {e.message()}")
+            WriteFailed(path, e) =>
+                format_into(@&out, "cannot write {path}: {e.message()}")
+            TooLarge(name) =>
+                format_into(@&out, "{name} is too large for an ar header")
+        out
+
+# The bytes of `members` as a GNU `ar` archive in deterministic (`D`) mode:
+# sorted by name, mtime, uid and gid 0, mode 644, with a `//` table and a
+# symbol index when the members need them.
+pub fn archive_bytes(members: @Vec<Member>) -> Result<String, ArchiveError>
+    let order: Vec<i64> = sorted_indices(members)
+    let symbols: Vec<Symbol> = collect_symbols(members, @order)
+    let index_body: i64 = index_body_len(@symbols)
+    let table_body: i64 = table_body_len(members, @order)
+    let index_total: i64 = if symbols.len > 0 then HEADER_SIZE + index_body else 0
+    let table_total: i64 = if table_body > 0 then HEADER_SIZE + table_body else 0
+    let offsets: Vec<i64> = member_offsets(members, @order, index_total + table_total)?
+    let table: Vec<TableEntry> = table_offsets(members, @order)
+
+    var out: String = string_from(MAGIC)
+    if symbols.len > 0
+        push_header(@&out, INDEX_NAME, ZERO, index_body, FieldStyle.Zero)
+        push_index(@&out, @symbols, @offsets)
+    if table_total > 0
+        push_header(@&out, TABLE_NAME, ZERO, table_body, FieldStyle.Blank)
+        push_table(@&out, members, @order, @table)
+    for pos in 0..order.len
+        let member: @Member = @members[order[pos]]
+        let entry: @TableEntry = @table[pos]
+        var name: String = string_new()
+        if entry.long
+            name.push('/')
+            name.push_str(string_from_i64(entry.offset).as_view())
+        else
+            name.push_str(member.name.as_view())
+            name.push('/')
+        push_header(@&out, name.as_view(), MEMBER_MODE, member.bytes.len(), FieldStyle.Zero)
+        out.push_str(member.bytes.as_view())
+        if member.bytes.len() % 2 == 1
+            out.push('\n')
+    Ok(out)
+
+# Write `objects` (each stored under its basename) into `archive`, creating
+# or replacing it.
+pub fn write_archive(archive: StrView, objects: @Vec<String>) -> Result<(), ArchiveError>
+    var members: Vec<Member> = vec_new<Member>()
+    for i in 0..objects.len
+        let object: StrView = objects[i].as_view()
+        let bytes: String = match read_file(object)
+            Ok(b) => b
+            Err(e) => return Err(ArchiveError.ReadFailed(object, e))
+        members.push(Member { name: string_from(path_basename(object)), bytes: bytes })
+    let data: String = archive_bytes(@members)?
+    match write_file(archive, data.as_view())
+        Ok(_) => Ok(())
+        Err(e) => Err(ArchiveError.WriteFailed(archive, e))
+
+# One index entry: `name` views its member's bytes, and `member` is the
+# position of that member in the written order.
+struct Symbol
+    name: StrView
+    member: i64
+
+# `members`' positions, ordered by member name. Insertion sort: a library
+# has tens of members, and a Vec of borrowed positions keeps the members
+# themselves still (they own their bytes).
+fn sorted_indices(members: @Vec<Member>) -> Vec<i64>
+    var order: Vec<i64> = vec_new<i64>()
+    for i in 0..members.len
+        order.push(i)
+    var i: i64 = 1
+    while i < order.len
+        var j: i64 = i
+        while j > 0
+            let here: @Member = @members[order[j]]
+            let before: @Member = @members[order[j - 1]]
+            if not here.name.as_view().cmp(before.name.as_view()).is_lt()
+                break
+            let held: i64 = order[j]
+            order[j] = order[j - 1]
+            order[j - 1] = held
+            j -= 1
+        i += 1
+    order
+
+# Every defined global and weak symbol of every member, in written member
+# order and then symbol-table order. A member that is not ELF contributes
+# none.
+fn collect_symbols(members: @Vec<Member>, order: @Vec<i64>) -> Vec<Symbol>
+    var out: Vec<Symbol> = vec_new<Symbol>()
+    for pos in 0..order.len
+        let member: @Member = @members[order[pos]]
+        let image: Span<u8> = span_from_strview(member.bytes.as_view())
+        let names: Vec<StrView> = elf_defined_symbols(image)
+        for i in 0..names.len
+            out.push(Symbol { name: names[i], member: pos })
+    out
+
+# The `/` member's body: a big-endian count, the member header offsets, then
+# each name NUL-terminated, padded with a NUL to an even length.
+fn index_body_len(symbols: @Vec<Symbol>) -> i64
+    if symbols.len == 0
+        return 0
+    let raw: i64 = 4 + 4 * symbols.len + names_len(symbols)
+    if raw % 2 == 1 then raw + 1 else raw
+
+# The bytes of every symbol name, each with its NUL.
+fn names_len(symbols: @Vec<Symbol>) -> i64
+    var len: i64 = 0
+    for i in 0..symbols.len
+        len += symbols[i].name.len + 1
+    len
+
+# The `//` member's body: each long name and a `/\n`, plus a newline when
+# the body would be odd. 0 when every name is short.
+fn table_body_len(members: @Vec<Member>, order: @Vec<i64>) -> i64
+    var len: i64 = 0
+    for pos in 0..order.len
+        let member: @Member = @members[order[pos]]
+        if member.name.len() > SHORT_NAME_MAX
+            len += member.name.len() + 2
+    if len % 2 == 1
+        len += 1
+    len
+
+# A member name too long for the 16-byte header: `offset` is its start in
+# the `//` body. A short name's entry is `long == false` and offset 0.
+struct TableEntry
+    long: bool
+    offset: i64
+
+# The `//` body entry for each member, in written order.
+fn table_offsets(members: @Vec<Member>, order: @Vec<i64>) -> Vec<TableEntry>
+    var table: Vec<TableEntry> = vec_new<TableEntry>()
+    var at: i64 = 0
+    for pos in 0..order.len
+        let member: @Member = @members[order[pos]]
+        if member.name.len() > SHORT_NAME_MAX
+            table.push(TableEntry { long: true, offset: at })
+            at += member.name.len() + 2
+        else
+            table.push(TableEntry { long: false, offset: 0 })
+    table
+
+# Each member's header offset, written in `order` after a `prefix` of index
+# and table bytes.
+fn member_offsets(members: @Vec<Member>, order: @Vec<i64>,
+                  prefix: i64) -> Result<Vec<i64>, ArchiveError>
+    var offsets: Vec<i64> = vec_new<i64>()
+    var at: i64 = MAGIC.len + prefix
+    for pos in 0..order.len
+        let member: @Member = @members[order[pos]]
+        if member.bytes.len() > SIZE_MAX or at > OFFSET_MAX
+            return Err(ArchiveError.TooLarge(member.name.as_view()))
+        offsets.push(at)
+        at += HEADER_SIZE + member.bytes.len() + member.bytes.len() % 2
+    Ok(offsets)
+
+# The `/` body: the symbol count, each member header offset and each name.
+fn push_index(out: @&String, symbols: @Vec<Symbol>, offsets: @Vec<i64>)
+    push_u32_be(out, symbols.len)
+    for i in 0..symbols.len
+        push_u32_be(out, offsets[symbols[i].member])
+    for i in 0..symbols.len
+        out.push_str(symbols[i].name)
+        out.push(0)
+    if (4 + 4 * symbols.len + names_len(symbols)) % 2 == 1
+        out.push(0)
+
+fn push_table(out: @&String, members: @Vec<Member>, order: @Vec<i64>,
+              table: @Vec<TableEntry>)
+    var written: i64 = 0
+    for pos in 0..order.len
+        let entry: @TableEntry = @table[pos]
+        if entry.long
+            let member: @Member = @members[order[pos]]
+            out.push_str(member.name.as_view())
+            out.push('/')
+            out.push('\n')
+            written += member.name.len() + 2
+    if written % 2 == 1
+        out.push('\n')
+
+# The four middle header fields: the zeros a member and the index carry, or
+# the spaces GNU ar writes for the `//` table.
+enum FieldStyle
+    Zero
+    Blank
+
+# One 60-byte member header.
+fn push_header(out: @&String, name: StrView, mode: StrView, size: i64, style: FieldStyle)
+    push_field(out, name, NAME_WIDTH)
+    match style
+        FieldStyle.Zero =>
+            push_field(out, ZERO, MTIME_WIDTH)
+            push_field(out, ZERO, UID_WIDTH)
+            push_field(out, ZERO, GID_WIDTH)
+            push_field(out, mode, MODE_WIDTH)
+        FieldStyle.Blank =>
+            for i in 0..BLANK_FIELDS
+                out.push(' ')
+    let decimal: String = string_from_i64(size)
+    push_field(out, decimal.as_view(), SIZE_WIDTH)
+    out.push_str(END_MAGIC)
+
+# `text` in a `width`-byte header field, space padded.
+fn push_field(out: @&String, text: StrView, width: i64)
+    out.push_str(text)
+    for i in text.len..width
+        out.push(' ')
+
+fn push_u32_be(out: @&String, n: i64)
+    out.push(((n >> 24) & 0xff) as u8)
+    out.push(((n >> 16) & 0xff) as u8)
+    out.push(((n >> 8) & 0xff) as u8)
+    out.push((n & 0xff) as u8)

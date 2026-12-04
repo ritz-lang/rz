@@ -29,7 +29,14 @@
 #                                 -> Created hello (bin), Built .../hello,
 #                                    Hello, world!, Hello, ritz!
 #   cd /home; rz new greet --lib; cd greet; rz build
-#                                 -> Created greet (lib), Built greet
+#                                 -> Created greet (lib), and
+#                                    Built .../greet/build/debug/libgreet.a
+#   cd /src/rz/projects/ritz/ritzlib; rz build
+#                                 -> Built .../libritzlib.a: the guest's own
+#                                    deterministic ar writer (AGAST #5530)
+#   ritz1_bootstrap .../devbox-pkg/src/main.ritz; rllvm; rld with that archive
+#   /tmp/pkg                      -> package ok: 2 names, first ritz, linked
+#                                    from libritzlib.a rather than the sources
 #   find / -name SOURCE_COMMIT; du /; /bin/ls -1 <big dir>
 #                                 -> each prints its first result while it is
 #                                    still running, proved on the serial: no
@@ -273,10 +280,33 @@ DEVBOX_SESSION = [
     ("cd /home", "returns to /home", no_error("cd:")),
     ("rz new greet --lib", "rz new --lib scaffolds a library", contains("Created greet (lib)")),
     ("cd greet", "enters the library", no_error("cd:")),
-    ("rz build", "rz build compiles the library's module",
-     contains("Built greet: its objects are in /home/greet/build/debug")),
+    ("rz build", "rz build writes the library's archive",
+     contains("Built /home/greet/build/debug/libgreet.a")),
     ("echo $?", "rz build exits 0", only("0")),
     ("cd /", "returns to the root directory", no_error("cd:")),
+    # The archiver end to end (AGAST #5530): the guest builds ritzlib as a
+    # [[lib]] (libritzlib.a, written by rz itself since the image has no ar),
+    # then links a program against that archive instead of the module
+    # sources, so rld has to pull the members the program uses out of it.
+    ("cd /src/rz/projects/ritz/ritzlib", "enters the ritzlib package", no_error("cd:")),
+    ("rz build", "the guest archives every ritzlib module",
+     contains("Built /src/rz/projects/ritz/ritzlib/build/debug/libritzlib.a")),
+    ("echo $?", "the ritzlib archive build exits 0", only("0")),
+    (f"ritz1_bootstrap {INDIUM}/test/fixtures/devbox-pkg/src/main.ritz -o /tmp/pkg.ll "
+     "--target x86_64-unknown-none --target-os harland -I /share",
+     "the shipped compiler emits the package's undefined symbols",
+     lambda ls: not any("error:" in line for line in ls)),
+    ("echo $?", "the package compile exits 0", only("0")),
+    ("rllvm -c /tmp/pkg.ll -o /tmp/pkg.o", "rllvm makes its object",
+     lambda ls: not any("error" in line.lower() for line in ls)),
+    ("echo $?", "rllvm exits 0", only("0")),
+    ("rld --pie --no-dynamic-linker -T /lib/linker_pie.ld -o /tmp/pkg "
+     "/lib/ritz_start.o /tmp/pkg.o /src/rz/projects/ritz/ritzlib/build/debug/libritzlib.a",
+     "rld resolves the program from libritzlib.a",
+     lambda ls: not any("error" in line.lower() for line in ls)),
+    ("echo $?", "the archive link exits 0", only("0")),
+    ("/tmp/pkg", "the program linked from the archive runs",
+     contains("package ok: 2 names, first ritz")),
     # Harland's stat zeroes st_ino, so du's seen set must not collapse every
     # directory onto one key (AGAST #5631): the nested devbox-pkg and its
     # src/ each get a line, as they do on Linux.
