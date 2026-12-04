@@ -2,23 +2,16 @@
 #
 # These commands read history, so they need what the write-side commands do
 # not: the common object directory of a linked worktree, the pack files beside
-# the loose store, and revision names. One `Repo` owns all of it once, and
-# every read decodes into a caller-owned `ObjectBuf` so a walk reuses one
-# buffer rather than allocating per object.
+# the loose store, and revision names. One `Repo` owns all of it once. Objects
+# are read through `ObjectDb`, the one loose-then-packed read every command
+# shares, and every read decodes into a caller-owned `ObjectBuf` so a walk
+# reuses one buffer rather than allocating per object.
 #
 # `HEAD` is per-worktree, while `refs/` and `packed-refs` live in the common
 # directory; the two `RefStore`s say which is which.
 
 import ritzlib.errno { Errno }
-import ritzlib.fs {
-    cwd,
-    is_dir,
-    is_file,
-    list_dir,
-    path_dirname,
-    path_join,
-    read_file,
-}
+import ritzlib.fs { cwd, is_dir, is_file, path_dirname, path_join, read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -33,10 +26,8 @@ import lib.object.id { HashKind, ObjectId }
 import lib.object.object { Object, ObjectError, ObjectKind }
 import lib.object.tag { TagObject, parse_tag }
 import lib.object.tree { FileMode, Tree, parse_tree }
-import lib.odb.loose { LooseStore }
+import lib.odb.db { ObjectDb }
 import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
-import lib.pack.idx { PackIndex, PackEntry, PrefixError }
-import lib.pack.reader { PackError, PackFile }
 import lib.refs { HeadValue, RefStore }
 import lib.refs.error { RefError }
 
@@ -45,15 +36,10 @@ const OBJ_GITDIR_PREFIX: StrView = "gitdir: "
 const OBJ_COMMONDIR_FILE: StrView = "commondir"
 const OBJ_CONFIG_FILE: StrView = "config"
 const OBJ_INDEX_FILE: StrView = "index"
-const OBJ_OBJECTS_DIR: StrView = "objects"
-const OBJ_PACK_DIR: StrView = "pack"
-const OBJ_PACK_INDEX_SUFFIX: StrView = ".idx"
-const OBJ_PACK_FILE_SUFFIX: StrView = ".pack"
 const OBJ_REFS_PREFIX: StrView = "refs/"
 const OBJ_REFS_HEADS: StrView = "refs/heads/"
 const OBJ_REFS_TAGS: StrView = "refs/tags/"
 const OBJ_HEAD_TEXT: StrView = "HEAD"
-const OBJ_INDEX_SUFFIX_LEN: i64 = 4
 
 # git's fallback abbreviation when the object count asks for none longer.
 const OBJ_MIN_ABBREV: i64 = 7
@@ -67,9 +53,7 @@ pub enum DbError
     Io(Errno)                   # a file or directory could not be read
     Config(ConfigError)         # `.git/config` is malformed
     BadIndex(String)            # `.git/index` is malformed
-    BadPackIndex(String)        # a pack index is malformed
-    Odb(OdbError)               # the loose store failed
-    Pack(PackError)             # a pack file failed
+    Odb(OdbError)               # the object store failed
     Object(ObjectError)         # an object body did not parse
     Ref(RefError)               # a ref read failed
     UnknownFormat(String)       # `extensions.objectFormat` is not ours
@@ -91,11 +75,7 @@ impl DbError
                 let inner: String = e.describe()
                 format_into(@&out, "{inner.as_view()}")
             BadIndex(why) => format_into(@&out, "{why.as_view()}")
-            BadPackIndex(why) => format_into(@&out, "{why.as_view()}")
             Odb(e) =>
-                let inner: String = e.describe()
-                format_into(@&out, "{inner.as_view()}")
-            Pack(e) =>
                 let inner: String = e.describe()
                 format_into(@&out, "{inner.as_view()}")
             Object(e) =>
@@ -136,15 +116,6 @@ impl Found
     pub fn hash_kind(self: @Found) -> Result<HashKind, DbError>
         read_kind(self.common.as_view())
 
-# The repository's object stores. Loose objects are tried first, then each
-# pack, in the order the directory listed them.
-pub struct Stores
-    loose: LooseStore
-    indexes: Vec<PackIndex>
-    packs: Vec<PackFile>
-    packed_count: i64
-    loose_count: i64
-
 # A repository opened for reading, with its HEAD and refs stores.
 pub struct Repo
     root: String
@@ -153,7 +124,7 @@ pub struct Repo
     kind: HashKind
     head: RefStore
     refs: RefStore
-    stores: Stores
+    objects: ObjectDb
     index: Index
     abbrev: i64
 
@@ -164,12 +135,6 @@ pub struct Flat
     path: String
     mode: FileMode
     id: ObjectId
-
-# Why an abbreviated revision id did not resolve to one object.
-enum PrefixOutcome
-    Nothing
-    One(ObjectId)
-    Many
 
 impl Repo
     # The worktree root.
@@ -190,20 +155,9 @@ impl Repo
 
     # Decode `id` into `buf`; a loose object wins over a packed copy.
     pub fn read(self: @&Repo, id: ObjectId, buf: @&ObjectBuf) -> Result<Object, DbError>
-        let loose_has: bool = match self.stores.loose.contains(id)
-            Ok(present) => present
-            Err(e) => return Err(DbError.Odb(e))
-        if loose_has
-            return match self.stores.loose.read(id, buf)
-                Ok(obj) => Ok(obj)
-                Err(e) => Err(DbError.Odb(e))
-        for i in 0..self.stores.packs.len()
-            let pack: *PackFile = self.stores.packs.get_ptr(i)
-            if pack.contains(id)
-                return match pack.get(id, buf)
-                    Ok(obj) => Ok(obj)
-                    Err(e) => Err(DbError.Pack(e))
-        Err(DbError.Odb(OdbError.NotFound(id)))
+        match self.objects.read(id, buf)
+            Ok(obj) => Ok(obj)
+            Err(e) => Err(DbError.Odb(e))
 
     # The commit `id` names; it must be a commit object.
     pub fn commit(self: @&Repo, id: ObjectId, buf: @&ObjectBuf) -> Result<CommitObject, DbError>
@@ -411,120 +365,18 @@ impl Repo
     # The object an abbreviated hex prefix names across packs and loose
     # objects; several matches are an error, as git's are.
     fn resolve_prefix(self: @&Repo, prefix: StrView) -> Result<ObjectId, DbError>
-        var found: Option<ObjectId> = None
-        var found_count: i64 = 0
-        for i in 0..self.stores.indexes.len()
-            let index: @PackIndex = self.stores.indexes.get_ptr(i)
-            let resolved: Option<ObjectId> = match index.resolve_prefix(prefix)
-                Ok(value) => value
-                Err(e) =>
-                    match e
-                        PrefixError.Ambiguous(_, _) => return Err(DbError.AmbiguousRevision(prefix))
-                        _ => return Err(DbError.BadRevision(prefix))
-            match resolved
-                Some(id) =>
-                    if found.is_none()
-                        found = Some(id)
-                    found_count += 1
-                None => pass
-        let outcome: PrefixOutcome = self.prefix_in_loose(prefix)?
-        match outcome
-            PrefixOutcome.One(id) =>
-                if found.is_none()
-                    found = Some(id)
-                found_count += 1
-            PrefixOutcome.Many => return Err(DbError.AmbiguousRevision(prefix))
-            PrefixOutcome.Nothing => pass
-        if found_count == 0
-            return Err(DbError.MissingRevision(prefix))
-        if found_count > 1
-            return Err(DbError.AmbiguousRevision(prefix))
+        let found: Option<ObjectId> = match self.objects.resolve_prefix(prefix)
+            Ok(value) => value
+            Err(e) =>
+                match e
+                    Ambiguous(_, _) => return Err(DbError.AmbiguousRevision(prefix))
+                    Io(err) => return Err(DbError.Io(err))
+                    Empty => return Err(DbError.BadRevision(prefix))
+                    TooLong(_, _) => return Err(DbError.BadRevision(prefix))
+                    BadDigit(_) => return Err(DbError.BadRevision(prefix))
         match found
             Some(id) => Ok(id)
             None => Err(DbError.MissingRevision(prefix))
-
-    # The loose objects whose names start with `prefix`.
-    fn prefix_in_loose(self: @&Repo, prefix: StrView) -> Result<PrefixOutcome, DbError>
-        if prefix.len < 2
-            return Ok(PrefixOutcome.Nothing)
-        let objects: String = path_join(self.common.as_view(), OBJ_OBJECTS_DIR)
-        let dir_name: StrView = prefix.take(2)
-        let dir: String = path_join(objects.as_view(), dir_name)
-        if not is_dir(dir.as_view())
-            return Ok(PrefixOutcome.Nothing)
-        var names: Vec<String> = match list_dir(dir.as_view())
-            Ok(value) => value
-            Err(e) => return Err(DbError.Io(e))
-        var matches: i64 = 0
-        var first: Option<ObjectId> = None
-        for i in 0..names.len()
-            let name: StrView = names.get_ptr(i).as_view()
-            var full: String = string_from(dir_name)
-            full.push_str(name)
-            if full.len() == self.kind.hex_len() and full.as_view().starts_with(prefix)
-                match ObjectId.parse(full.as_view())
-                    Ok(id) =>
-                        matches += 1
-                        first = Some(id)
-                    Err(_) => pass
-        if matches == 0
-            return Ok(PrefixOutcome.Nothing)
-        if matches == 1
-            return match first
-                Some(id) => Ok(PrefixOutcome.One(id))
-                None => Ok(PrefixOutcome.Nothing)
-        Ok(PrefixOutcome.Many)
-
-impl Stores
-    # Open the loose store and every pack under `common`.
-    fn open(common: StrView, kind: HashKind) -> Result<Stores, DbError>
-        let loose: LooseStore = match LooseStore.open(common, kind)
-            Ok(value) => value
-            Err(e) => return Err(DbError.Odb(e))
-        var indexes: Vec<PackIndex> = vec_new<PackIndex>()
-        var packs: Vec<PackFile> = vec_new<PackFile>()
-        var packed_count: i64 = 0
-        let objects: String = path_join(common, OBJ_OBJECTS_DIR)
-        let pack_dir: String = path_join(objects.as_view(), OBJ_PACK_DIR)
-        match list_dir(pack_dir.as_view())
-            Ok(names) =>
-                var listing: Vec<String> = names
-                for i in 0..listing.len()
-                    let name: StrView = listing.get_ptr(i).as_view()
-                    if name.ends_with(OBJ_PACK_INDEX_SUFFIX)
-                        let idx_path: String = path_join(pack_dir.as_view(), name)
-                        var stem: String = string_from(name.take(name.len - OBJ_INDEX_SUFFIX_LEN))
-                        stem.push_str(OBJ_PACK_FILE_SUFFIX)
-                        let pack_path: String = path_join(pack_dir.as_view(), stem.as_view())
-                        if is_file(pack_path.as_view())
-                            let index: PackIndex = match PackIndex.open(idx_path.as_view(), kind)
-                                Ok(value) => value
-                                Err(e) =>
-                                    let why: String = e.message()
-                                    return Err(DbError.BadPackIndex(why))
-                            let entries: Vec<PackEntry> = index.entries()
-                            packed_count += index.count()
-                            let pack: PackFile = match PackFile.open(pack_path.as_view(),
-                                                                     kind, entries)
-                                Ok(value) => value
-                                Err(e) => return Err(DbError.Pack(e))
-                            indexes.push(index)
-                            packs.push(pack)
-            Err(e) =>
-                match e
-                    Errno.NoEnt => pass
-                    _ => return Err(DbError.Io(e))
-        let loose_count: i64 = count_loose(objects.as_view())
-        Ok(Stores {
-            loose: loose,
-            indexes: indexes,
-            packs: packs,
-            packed_count: packed_count,
-            loose_count: loose_count
-        })
-
-    fn count(self: @Stores) -> i64
-        self.packed_count + self.loose_count
 
 # Open the repository containing the current directory.
 pub fn open_repo() -> Result<Repo, DbError>
@@ -532,9 +384,11 @@ pub fn open_repo() -> Result<Repo, DbError>
     let kind: HashKind = read_kind(found.common.as_view())?
     let head: RefStore = RefStore.open(found.git_dir.as_view(), kind)
     let refs: RefStore = RefStore.open(found.common.as_view(), kind)
-    let stores: Stores = Stores.open(found.common.as_view(), kind)?
+    let objects: ObjectDb = match ObjectDb.open(found.common.as_view(), kind)
+        Ok(value) => value
+        Err(e) => return Err(DbError.Odb(e))
     let index: Index = load_index(found.git_dir.as_view(), kind)?
-    let abbrev: i64 = abbrev_len(stores.count())
+    let abbrev: i64 = abbrev_len(objects.object_count())
     Ok(Repo {
         root: found.root,
         git_dir: found.git_dir,
@@ -542,7 +396,7 @@ pub fn open_repo() -> Result<Repo, DbError>
         kind: kind,
         head: head,
         refs: refs,
-        stores: stores,
+        objects: objects,
         index: index,
         abbrev: abbrev
     })
@@ -683,22 +537,6 @@ pub fn load_index(git_dir: StrView, kind: HashKind) -> Result<Index, DbError>
         Err(e) =>
             let why: String = e.describe()
             Err(DbError.BadIndex(why))
-
-# How many loose objects the store holds.
-fn count_loose(objects: StrView) -> i64
-    var names: Vec<String> = match list_dir(objects)
-        Ok(value) => value
-        Err(_) => return 0
-    var total: i64 = 0
-    for i in 0..names.len()
-        let name: StrView = names.get_ptr(i).as_view()
-        if name.len == 2 and is_hex(name)
-            let dir: String = path_join(objects, name)
-            match list_dir(dir.as_view())
-                Ok(files) =>
-                    total += files.len()
-                Err(_) => pass
-    total
 
 # git's default abbreviation: half the bits its object count suggests, and
 # never below the fallback.

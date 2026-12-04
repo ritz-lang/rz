@@ -6,7 +6,7 @@
 # outputs must be equal. One case packs the repository first, so the walk
 # reads its commits out of a pack rather than the loose store.
 
-import ritzlib.fs { mkdir, path_join, remove_dir_all, write_file }
+import ritzlib.fs { copy_file, mkdir, path_join, remove_dir_all, write_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.io { eprintln }
 import ritzlib.process { ProcessResult }
@@ -15,8 +15,13 @@ import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { Captured, buf_eq, exec_capture, sandbox_path }
 
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { ObjectKind }
+import lib.odb.loose { LooseStore }
+
 const GIT: StrView = "/usr/bin/git"
 const DIR_MODE: i32 = 493          # 0755
+const FILE_MODE: i32 = 420         # 0644
 
 # Identity and both dates fixed, so a commit is deterministic.
 fn test_env() -> [10]StrView
@@ -188,5 +193,64 @@ fn test_log_reads_packed_history_like_git() -> i32
     same_as_git(root.as_view(), @oneline, @env)
     let full: [1]StrView = ["log"]
     same_as_git(root.as_view(), @full, @env)
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_log_abbreviated_id_held_loose_and_packed_matches_git() -> i32
+    let root: String = log_repo("loose-and-packed")
+    let env: [10]StrView = test_env()
+    let gc: [3]StrView = ["gc", "-q", "--prune=now"]
+    git_run(root.as_view(), @gc, @env)
+    # Write HEAD's commit back as a loose object (`git hash-object -w` skips
+    # an object a pack holds): one object in two stores is one match for an
+    # abbreviated id, not two.
+    let cat: [3]StrView = ["cat-file", "commit", "HEAD"]
+    let body: Captured = git_run(root.as_view(), @cat, @env)
+    let git_dir: String = path_join(root.as_view(), ".git")
+    let id: ObjectId = match LooseStore.open(git_dir.as_view(), HashKind.Sha1)
+        Ok(store) =>
+            match store.write(ObjectKind.Commit, body.output())
+                Ok(value) => value
+                Err(_) =>
+                    assert false, "the loose copy writes"
+                    return 1
+        Err(_) =>
+            assert false, "the loose store opens"
+            return 1
+    let hex: String = id.to_hex()
+    let abbrev: StrView = hex.as_view().take(10)
+    let args: [3]StrView = ["log", "--oneline", abbrev]
+    same_as_git(root.as_view(), @args, @env)
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_log_refuses_an_index_paired_with_another_pack() -> i32
+    let root: String = log_repo("stale-pack")
+    let env: [10]StrView = test_env()
+    let gc: [3]StrView = ["gc", "-q", "--prune=now"]
+    git_run(root.as_view(), @gc, @env)
+    # The fixture's ofs index beside its ref pack: the index records a pack
+    # checksum the pack's trailer does not carry.
+    let pack_dir: String = path_join(root.as_view(), ".git/objects/pack")
+    let pack: String = path_join(pack_dir.as_view(), "pack-stale.pack")
+    let idx: String = path_join(pack_dir.as_view(), "pack-stale.idx")
+    match copy_file("test/fixtures/pack/ref.pack", pack.as_view(), FILE_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the fixture pack copies"
+    match copy_file("test/fixtures/pack/ofs.idx", idx.as_view(), FILE_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the fixture index copies"
+    var full: Vec<StrView> = vec_new<StrView>()
+    full.push("-C")
+    full.push(root.as_view())
+    full.push("log")
+    let ours: Captured = run("./deckard", span_from_vec<StrView>(@full), @env)
+    assert ours.status.exit_code != 0, "deckard log refuses the stale pair"
+    let text: StrView = ours.output().as_strview()
+    assert text.contains("the index names a different pack"), "the error names the mismatch"
     remove_dir_all(root.as_view())
     0
