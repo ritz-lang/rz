@@ -1,0 +1,183 @@
+# The login auth channel between prism-greeter and prism-session.
+#
+# One Harland channel, separate from the display control channel, which
+# prismd owns. A message is one op byte and its body: a u32 byte length and
+# that many bytes for a password, an op-only body for begin-session, one
+# 0-or-1 byte for the answer. Display messages never cross this channel.
+#
+# encode copies the message into the caller's packet and reports the bytes
+# written. decode checks every length before it reads a field and returns
+# views into the packet, which must outlive the message.
+
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+# The channel's message size (docs/ARCHITECTURE_V2.md, Transport).
+pub const MESSAGE_SIZE: i64 = 4096
+
+# The longest password the greeter sends: the wire bound, so a peer cannot
+# make the session copy more than this.
+pub const MAX_PASSWORD: i64 = 255
+
+const OP_AUTHENTICATE: u8 = 1
+const OP_BEGIN_SESSION: u8 = 2
+const OP_AUTH_RESULT: u8 = 16
+
+# Why a frame is not a message.
+pub enum AuthError
+    BufferTooSmall      # the caller's packet cannot hold the message
+    Short               # no op byte
+    BadLength           # a declared length runs past the frame or leaves bytes
+    UnknownOp           # the first byte is no auth operation
+    BadBool             # the answer byte is neither zero nor one
+    PasswordTooLong     # the password is past MAX_PASSWORD
+
+impl AuthError
+    # A sentence for a caller to print.
+    pub fn describe(self: AuthError) -> StrView
+        match self
+            BufferTooSmall => "the packet buffer is too small"
+            Short => "no auth message"
+            BadLength => "the message length runs past the frame"
+            UnknownOp => "no auth message has that operation"
+            BadBool => "the answer is neither zero nor one"
+            PasswordTooLong => "the password is longer than the wire allows"
+
+# What the greeter sends prism-session. An Authenticate password views the
+# packet decode read it from.
+pub enum Request
+    Authenticate
+        password: StrView
+    BeginSession
+
+# What prism-session answers.
+pub enum Reply
+    Answer
+        accepted: bool
+
+# --- The wire, one field at a time ---
+
+struct Writer
+    out: [u8]
+    at: i64
+    ok: bool
+
+impl Writer
+    fn put_u8(self: @&Writer, v: u8)
+        if self.at >= self.out.len
+            self.ok = false
+            return
+        *(self.out.get_ptr(self.at)) = v
+        self.at += 1
+
+    fn put_u32(self: @&Writer, v: u32)
+        self.put_u8((v & 0xFF) as u8)
+        self.put_u8(((v >> 8) & 0xFF) as u8)
+        self.put_u8(((v >> 16) & 0xFF) as u8)
+        self.put_u8(((v >> 24) & 0xFF) as u8)
+
+    fn put_bytes(self: @&Writer, bytes: [u8])
+        for i in 0..bytes.len
+            self.put_u8(bytes.get(i))
+
+struct Reader
+    src: [u8]
+    at: i64
+
+impl Reader
+    fn remaining(self: @&Reader) -> i64
+        self.src.len - self.at
+
+    fn take_u8(self: @&Reader) -> Result<u8, AuthError>
+        if self.at >= self.src.len
+            return Err(AuthError.BadLength)
+        let v: u8 = self.src.get(self.at)
+        self.at += 1
+        Ok(v)
+
+    fn take_u32(self: @&Reader) -> Result<u32, AuthError>
+        let a: u32 = self.take_u8()? as u32
+        let b: u32 = self.take_u8()? as u32
+        let c: u32 = self.take_u8()? as u32
+        let d: u32 = self.take_u8()? as u32
+        Ok(a | (b << 8) | (c << 16) | (d << 24))
+
+    # `n` bytes at the reader's position, viewed in its source.
+    fn take_bytes(self: @&Reader, n: i64) -> Result<StrView, AuthError>
+        if n < 0 or n > self.remaining()
+            return Err(AuthError.BadLength)
+        let view: StrView = self.src.slice(self.at, self.at + n).as_strview()
+        self.at += n
+        Ok(view)
+
+# --- Encode ---
+
+# `msg` in one packet; the number of bytes written. Err(BufferTooSmall)
+# when `out` cannot hold it, Err(PasswordTooLong) past MAX_PASSWORD.
+pub fn encode_request(msg: Request, out: [u8]) -> Result<i64, AuthError>
+    var w: Writer = Writer { out: out, at: 0, ok: true }
+    match msg
+        Authenticate { password } =>
+            if password.len > MAX_PASSWORD
+                return Err(AuthError.PasswordTooLong)
+            w.put_u8(OP_AUTHENTICATE)
+            w.put_u32(password.len as u32)
+            w.put_bytes(password.as_bytes())
+        BeginSession =>
+            w.put_u8(OP_BEGIN_SESSION)
+    if not w.ok
+        return Err(AuthError.BufferTooSmall)
+    Ok(w.at)
+
+# `msg` in one packet; the number of bytes written, or BufferTooSmall.
+pub fn encode_reply(msg: Reply, out: [u8]) -> Result<i64, AuthError>
+    var w: Writer = Writer { out: out, at: 0, ok: true }
+    match msg
+        Answer { accepted } =>
+            w.put_u8(OP_AUTH_RESULT)
+            w.put_u8(if accepted then 1 else 0)
+    if not w.ok
+        return Err(AuthError.BufferTooSmall)
+    Ok(w.at)
+
+# --- Decode ---
+
+# The request `frame` carries, with the password viewing `frame`.
+pub fn decode_request(frame: [u8]) -> Result<Request, AuthError>
+    if frame.len < 1
+        return Err(AuthError.Short)
+    let op: u8 = frame.get(0)
+    let body: [u8] = frame.slice(1, frame.len)
+    match op
+        OP_AUTHENTICATE => decode_authenticate(body)
+        OP_BEGIN_SESSION =>
+            if body.len != 0
+                return Err(AuthError.BadLength)
+            Ok(Request.BeginSession)
+        _ => Err(AuthError.UnknownOp)
+
+# The answer `frame` carries.
+pub fn decode_reply(frame: [u8]) -> Result<Reply, AuthError>
+    if frame.len < 1
+        return Err(AuthError.Short)
+    if frame.get(0) != OP_AUTH_RESULT
+        return Err(AuthError.UnknownOp)
+    if frame.len != 2
+        return Err(AuthError.BadLength)
+    let raw: u8 = frame.get(1)
+    if raw > 1
+        return Err(AuthError.BadBool)
+    Ok(Reply.Answer { accepted: raw == 1 })
+
+fn decode_authenticate(body: [u8]) -> Result<Request, AuthError>
+    if body.len < 4
+        return Err(AuthError.BadLength)
+    var r: Reader = Reader { src: body, at: 0 }
+    let n: i64 = r.take_u32()? as i64
+    if n > MAX_PASSWORD
+        return Err(AuthError.PasswordTooLong)
+    if n != r.remaining()
+        return Err(AuthError.BadLength)
+    let password: StrView = r.take_bytes(n)?
+    Ok(Request.Authenticate { password: password })

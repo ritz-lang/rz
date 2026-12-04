@@ -1,0 +1,242 @@
+# The login auth channel: the exact wire form and its refusals.
+#
+# The greeter and prism-session share these messages; each test states the
+# bytes, so a layout change fails a named test rather than reaching a peer.
+
+import protocol.auth {
+    AuthError, MESSAGE_SIZE, MAX_PASSWORD, Reply, Request,
+    decode_reply, decode_request, encode_reply, encode_request,
+}
+
+# A packet encoded from a message, and the bytes it reported writing.
+struct Encoded
+    bytes: [MESSAGE_SIZE]u8
+    n: i64
+
+[[test_helper]]
+fn request_packet(msg: Request) -> Encoded
+    var e: Encoded
+    match encode_request(msg, @e.bytes)
+        Ok(n) => e.n = n
+        Err(_) =>
+            assert false, "the request encodes"
+            e.n = 0
+    e
+
+[[test_helper]]
+fn reply_packet(msg: Reply) -> Encoded
+    var e: Encoded
+    match encode_reply(msg, @e.bytes)
+        Ok(n) => e.n = n
+        Err(_) =>
+            assert false, "the reply encodes"
+            e.n = 0
+    e
+
+# ============================================================================
+# What goes on the wire
+# ============================================================================
+
+[[test]]
+fn test_auth_authenticate_is_opcode_length_and_password() -> i32
+    let p: Encoded = request_packet(Request.Authenticate { password: "harland" })
+    assert p.n == 12, "one opcode, a u32 length and seven bytes"
+    let all: [u8] = @p.bytes
+    assert all[0] == 1, "authenticate's opcode"
+    assert all[1] == 7, "the length is little-endian"
+    assert all[2] == 0, "and fits a u32"
+    0
+
+[[test]]
+fn test_auth_authenticate_round_trips_the_password() -> i32
+    let p: Encoded = request_packet(Request.Authenticate { password: "harland" })
+    let all: [u8] = @p.bytes
+    match decode_request(all[0..p.n])
+        Ok(m) =>
+            match m
+                Authenticate { password } =>
+                    assert password.eq("harland"), "the password is unchanged"
+                    assert password.len == 7, "the length is the payload"
+                _ =>
+                    assert false, "an authenticate request"
+        Err(_) =>
+            assert false, "the request decodes"
+    0
+
+[[test]]
+fn test_auth_beginsession_is_the_opcode_alone() -> i32
+    let p: Encoded = request_packet(Request.BeginSession)
+    assert p.n == 1, "no body"
+    let all: [u8] = @p.bytes
+    assert all[0] == 2, "begin-session's opcode"
+    match decode_request(all[0..p.n])
+        Ok(m) =>
+            match m
+                BeginSession => pass
+                _ =>
+                    assert false, "a begin-session request"
+        Err(_) =>
+            assert false, "the request decodes"
+    0
+
+[[test]]
+fn test_auth_result_reads_both_answers() -> i32
+    let yes: Encoded = reply_packet(Reply.Answer { accepted: true })
+    let no: Encoded = reply_packet(Reply.Answer { accepted: false })
+    assert yes.n == 2, "one opcode and the answer"
+    let yes_bytes: [u8] = @yes.bytes
+    let no_bytes: [u8] = @no.bytes
+    assert yes_bytes[0] == 16, "auth-result's opcode"
+    match decode_reply(yes_bytes[0..yes.n])
+        Ok(m) =>
+            match m
+                Answer { accepted } =>
+                    assert accepted, "true survives"
+        Err(_) =>
+            assert false, "true decodes"
+    match decode_reply(no_bytes[0..no.n])
+        Ok(m) =>
+            match m
+                Answer { accepted } =>
+                    assert not accepted, "false survives"
+        Err(_) =>
+            assert false, "false decodes"
+    0
+
+# ============================================================================
+# What the decoder refuses
+# ============================================================================
+
+[[test]]
+fn test_auth_rejects_an_empty_frame() -> i32
+    var buf: [1]u8
+    let all: [u8] = @buf
+    match decode_request(all[0..0])
+        Ok(_) =>
+            assert false, "no opcode is no message"
+        Err(e) =>
+            assert e == AuthError.Short, "short"
+    0
+
+[[test]]
+fn test_auth_rejects_an_unknown_opcode() -> i32
+    var buf: [1]u8
+    buf[0] = 99
+    let all: [u8] = @buf
+    match decode_request(all[0..1])
+        Ok(_) =>
+            assert false, "99 is no auth operation"
+        Err(e) =>
+            assert e == AuthError.UnknownOp, "unknown op"
+    0
+
+[[test]]
+fn test_auth_rejects_beginsession_with_a_body() -> i32
+    var buf: [2]u8
+    buf[0] = 2
+    buf[1] = 0
+    let all: [u8] = @buf
+    match decode_request(all[0..2])
+        Ok(_) =>
+            assert false, "begin-session carries nothing"
+        Err(e) =>
+            assert e == AuthError.BadLength, "a body is a bad length"
+    0
+
+[[test]]
+fn test_auth_rejects_a_password_length_past_the_frame() -> i32
+    var buf: [5]u8
+    # Authenticate, a declared length of ten, and no password bytes.
+    buf[0] = 1
+    buf[1] = 10
+    let all: [u8] = @buf
+    match decode_request(all[0..5])
+        Ok(_) =>
+            assert false, "ten bytes are not in a five-byte frame"
+        Err(e) =>
+            assert e == AuthError.BadLength, "bad length"
+    0
+
+[[test]]
+fn test_auth_rejects_a_declared_password_past_the_limit() -> i32
+    var buf: [5]u8
+    # Authenticate with a declared length of 256: one past MAX_PASSWORD.
+    buf[0] = 1
+    buf[1] = 0
+    buf[2] = 1
+    let all: [u8] = @buf
+    match decode_request(all[0..5])
+        Ok(_) =>
+            assert false, "256 is past the wire bound"
+        Err(e) =>
+            assert e == AuthError.PasswordTooLong, "too long"
+    0
+
+[[test]]
+fn test_auth_rejects_a_password_past_the_limit_on_encode() -> i32
+    var long: [MAX_PASSWORD + 1]u8
+    long[0] = 'x'
+    let long_bytes: [u8] = @long
+    var out: [MESSAGE_SIZE]u8
+    let msg: Request = Request.Authenticate { password: long_bytes.as_strview() }
+    match encode_request(msg, @out)
+        Ok(_) =>
+            assert false, "256 bytes do not fit the wire bound"
+        Err(e) =>
+            assert e == AuthError.PasswordTooLong, "too long"
+    0
+
+[[test]]
+fn test_auth_rejects_a_packet_too_small_for_the_message() -> i32
+    var out: [4]u8
+    let msg: Request = Request.Authenticate { password: "harland" }
+    match encode_request(msg, @out)
+        Ok(_) =>
+            assert false, "four bytes cannot hold the request"
+        Err(e) =>
+            assert e == AuthError.BufferTooSmall, "small buffer"
+    0
+
+[[test]]
+fn test_auth_rejects_an_answer_that_is_not_a_bool() -> i32
+    var buf: [2]u8
+    buf[0] = 16
+    buf[1] = 2
+    let all: [u8] = @buf
+    match decode_reply(all[0..2])
+        Ok(_) =>
+            assert false, "two is no answer"
+        Err(e) =>
+            assert e == AuthError.BadBool, "bad bool"
+    0
+
+[[test]]
+fn test_auth_rejects_an_answer_of_the_wrong_length() -> i32
+    var short: [1]u8
+    short[0] = 16
+    let short_bytes: [u8] = @short
+    match decode_reply(short_bytes[0..1])
+        Ok(_) =>
+            assert false, "an answer needs its byte"
+        Err(e) =>
+            assert e == AuthError.BadLength, "short answer"
+    var long: [3]u8
+    long[0] = 16
+    long[1] = 1
+    let long_bytes: [u8] = @long
+    match decode_reply(long_bytes[0..3])
+        Ok(_) =>
+            assert false, "an answer is two bytes"
+        Err(e) =>
+            assert e == AuthError.BadLength, "trailing byte"
+    0
+
+[[test]]
+fn test_auth_describes_every_error() -> i32
+    assert AuthError.BufferTooSmall.describe().len > 0, "small buffer"
+    assert AuthError.Short.describe().len > 0, "short"
+    assert AuthError.BadLength.describe().len > 0, "bad length"
+    assert AuthError.UnknownOp.describe().len > 0, "unknown op"
+    assert AuthError.BadBool.describe().len > 0, "bad bool"
+    assert AuthError.PasswordTooLong.describe().len > 0, "password"
+    0

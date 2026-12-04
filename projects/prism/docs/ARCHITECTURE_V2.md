@@ -107,9 +107,14 @@ Then:
 3. `init` spawns `prism-session`. It has no display authority.
 4. `prism-session` spawns `prism-greeter` with a display connection and an
    auth channel, and tells `prismd` to map its fullscreen layer surface.
-5. The greeter draws the splash and the login. On success it sends
-   `begin session` and exits. It never holds spawn authority or a user
-   namespace.
+5. The greeter draws the splash and the login. It sends each password to
+   `prism-session` on the auth channel (`protocol/auth`), which checks it
+   (`auth/account`) and answers; a refusal is shown in the field. On
+   success it sends `begin session` and exits. It never holds spawn
+   authority or a user namespace. `prism-session` takes `begin session`
+   only after an accepted password (`broker/auth`), and starts the session
+   only once it has reaped a greeter that sent it: a greeter that exits any
+   other way is started again, never a session.
 6. `prism-session` revokes the greeter's connection and buffers, then
    spawns `prism-wm`, `prismterm`, and `prism-launcher`, each with a fresh
    capability bundle: a display connection, its buffer handles, and for
