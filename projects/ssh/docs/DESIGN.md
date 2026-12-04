@@ -132,17 +132,17 @@ packets to it once userauth succeeds.
 ## 2. Platform traits
 
 Five traits isolate the platform, plus a sixth for the local authentication
-agent. Each layer that needs one takes it as a generic bound (`<S: Socket>`);
-there are no trait objects, so the binary monomorphises the stack once for the
-platform it targets.
+agent. Each layer that needs one takes it as a generic bound
+(`<S: SocketStream>`); there are no trait objects, so the binary
+monomorphises the stack once for the platform it targets.
 
 ```text
-trait Socket   fn read(self: @&Self, buf: [u8]) -> Result<i64, Errno>
-               fn write(self: @&Self, data: [u8]) -> Result<i64, Errno>
+trait SocketStream
+               fn recv_into(self: @&Self, buf: @&Vec<u8>, max: i64) -> Result<i64, Errno>
+               fn send_all(self: @&Self, data: Span<u8>) -> Result<i64, Errno>
                fn close(self: @&Self)
 trait Tty      fn show(self: @&Self, text: StrView)
                fn read_line(self: @&Self, prompt: StrView, echo: bool) -> Result<Secret, TtyError>
-               (the interactive session adds size, raw and restore)
 trait Clock    fn monotonic_ms(self: @&Self) -> u64
 trait Rng      fn fill(self: @&Self, buf: [u8]) -> Result<(), CryptoError>
 trait KeyStore fn known_host(self: @&Self, host: StrView, port: i64) -> Option<PublicKey>
@@ -155,10 +155,10 @@ signs a public-key authentication request with a key the agent holds, so the
 private key never enters the client's memory. It is not an agent server, and
 the client does not forward the agent to the far side (§6).
 
-| Platform | Socket | Tty | Clock | Rng | KeyStore | Agent |
+| Platform | SocketStream | Tty | Clock | Rng | KeyStore | Agent |
 |---|---|---|---|---|---|---|
 | Linux | `ritzlib.net` / `ritzlib.fd` | `ritzlib.term` | `ritzlib.time` | `cryptosec.random` | `~/.ssh/known_hosts` via `ritzlib.fs` | the `$SSH_AUTH_SOCK` UNIX socket |
-| Harland | `libnet.TcpStream` | Harland console | Harland tick clock | Harland entropy source | Harland filesystem | none: `AgentError.Unavailable` |
+| Harland | `libnet.TcpStream` through netd (`src/ssh_harland_net.ritz`) | the console (`src/ssh_harland_tty.ritz`) | `ritzlib.timer` | `getrandom` | none: keys come from `-i` only | none: `AgentError.Unavailable` |
 
 The test fakes are the second implementation each trait earns its place on
 (§5): a scripted socket, a recording terminal, a fixed clock, a seeded Rng and
@@ -268,6 +268,15 @@ a malicious server. They are not assumed to control the client's machine.
   stated reason** — it is never reported as passed. A local `ssh`/`sshd`
   invocation passes `-F /dev/null` so a developer's own config cannot change
   what the test exercises.
+- **Guest: the shipped Harland `/bin/ssh` against the same sshd.**
+  `tools/test_ssh_boot.sh` packs the harness's user key in the Indium image,
+  boots Harland with a translating network, and connects to the host at
+  slirp's `10.0.2.2`. Init's `run=` mode proves the handshake and an `id`
+  command round-trip on COM1; a Prism boot proves the same in a prismterm,
+  and that two wrong passwords and Ctrl-C at the prompt end in
+  `Permission denied` and exit 255. The guest has no `known_hosts` and no
+  agent (the platform row above), so the first-contact host key is accepted
+  (`HostPolicy.AcceptAny`) and identity comes from `-i` only.
 - **Manual acceptance outside CI: `test.rebex.net` and `git@github.com`.**
   `test.rebex.net` (user `demo`, password `password`) exercises password and
   keyboard-interactive authentication, an `exec` command and an interactive

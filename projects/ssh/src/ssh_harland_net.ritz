@@ -1,0 +1,177 @@
+# ssh_harland_net.ritz - libnet's TCP streams as the driver's SocketStream
+#
+# A Harland process has no sockets: it attaches to netd's exchange, parks on
+# it while a call is pending, and wakes it after publishing (docs/RING2_NET.md
+# "Ring-3 app exchange"). This module owns the one exchange the ssh process
+# uses and adapts a TcpStream to ssh.socket's SocketStream.
+#
+# Every call is non-blocking, so each wait here has a deadline: a peer that
+# stops answering fails the connection instead of hanging the terminal.
+
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.gvec { Vec }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_of_bytes }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
+
+import libnet.client { NetExchange }
+import libnet.error { ERRNO_NODEV, ERRNO_UNREACHABLE, NetError }
+import libnet.records { net_addr }
+import libnet.ring { app_req_ring, app_ev_ring }
+import libnet.session { Session, wake_exchange, park_exchange, park_writer }
+import libnet.tcp { TcpStream }
+
+import ssh.socket { SocketStream }
+
+# The exchange is over 1 MiB, so it lives here rather than on the stack.
+var g_exchange: NetExchange
+
+# How long a connect, a read or a send may wait before it fails.
+const IO_TIMEOUT_MS: i64 = 15000
+# One park lasts at most this long; every service event ends it sooner.
+const PARK_MS: i64 = 1000
+# The bytes one read call copies at once, as the driver's RECV_BYTES.
+const READ_CHUNK: i64 = 16384
+
+# How often, and how many times, to look for netd's lease before giving up.
+const SERVICE_POLL_MS: i32 = 10
+const SERVICE_POLLS: i64 = 12000
+
+# Lay the exchange over the attached region. The session (and so the region)
+# must outlive every stream opened on it.
+pub fn net_init(session: @Session)
+    g_exchange.init(app_req_ring(session.region), app_ev_ring(session.region))
+
+# False when netd has not published a configured lease within the poll window.
+pub fn wait_for_service() -> bool
+    for _ in 0..SERVICE_POLLS
+        match net_addr()
+            Ok(rec) =>
+                if rec.configured != 0
+                    return true
+            Err(_) => pass
+        sleep_ms(SERVICE_POLL_MS)
+    false
+
+# The Errno a libnet failure means for the driver.
+fn net_errno(error: NetError) -> Errno
+    match error
+        NoDev => errno_from_raw(ERRNO_NODEV)
+        Refused => Errno.ConnRefused
+        Reset => Errno.ConnReset
+        TimedOut => Errno.TimedOut
+        Unreachable => errno_from_raw(ERRNO_UNREACHABLE)
+        Closed => Errno.Io
+        Io => Errno.Io
+
+# Wake netd for the requests published so far.
+fn wake(handle: u64)
+    wake_exchange(handle, g_exchange.take_published())
+
+# How long to park for, or None once `deadline` has passed.
+fn park_slice(deadline: i64) -> Option<u64>
+    let left: i64 = deadline - now_millis()
+    if left <= 0
+        return None
+    if left < PARK_MS
+        Some(left as u64)
+    else
+        Some(PARK_MS as u64)
+
+# Park until netd answers or `deadline` passes (a millisecond clock).
+fn wait_for_event(handle: u64, deadline: i64) -> bool
+    match park_slice(deadline)
+        Some(ms) =>
+            park_exchange(handle, ms)
+            true
+        None => false
+
+# Park until the request ring drains or `deadline` passes.
+fn wait_for_writer(handle: u64, deadline: i64) -> bool
+    match park_slice(deadline)
+        Some(ms) =>
+            park_writer(handle, ms)
+            true
+        None => false
+
+# What one read from the stream produced.
+enum StreamRead
+    Bytes(i64)                    # this many bytes were read
+    End                           # the peer closed the stream
+    Pending                       # nothing yet
+    Failed(Errno)                 # the stream failed
+
+# Read once into `chunk`, without blocking.
+fn read_step(stream: @&TcpStream, chunk: [u8], want: i64) -> StreamRead
+    match stream.read(chunk[0..want])
+        Ok(step) =>
+            match step
+                Some(n) =>
+                    if n == 0
+                        StreamRead.End
+                    else
+                        StreamRead.Bytes(n)
+                None => StreamRead.Pending
+        Err(error) => StreamRead.Failed(net_errno(error))
+
+# A connected TCP stream on `handle`'s exchange, or the failure. The connect
+# handshake is retried until it completes or the deadline passes.
+pub fn connect(handle: u64, addr: SocketAddr) -> Result<HarlandSocket, Errno>
+    let deadline: i64 = now_millis() + IO_TIMEOUT_MS
+    loop
+        match TcpStream.connect(@&g_exchange, addr)
+            Ok(step) =>
+                match step
+                    Some(stream) => return Ok(HarlandSocket { stream: stream, handle: handle })
+                    None => pass
+            Err(error) => return Err(net_errno(error))
+        wake(handle)
+        if not wait_for_event(handle, deadline)
+            return Err(Errno.TimedOut)
+
+# A libnet TCP stream viewed as the driver's socket. `handle` is the netd
+# exchange the stream belongs to, used to wake and park it.
+pub struct HarlandSocket
+    stream: TcpStream
+    handle: u64
+
+impl SocketStream for HarlandSocket
+    fn recv_into(self: @&HarlandSocket, buf: @&Vec<u8>, max: i64) -> Result<i64, Errno>
+        if max <= 0
+            return Ok(0)
+        let want: i64 = if max < READ_CHUNK then max else READ_CHUNK
+        var chunk: [READ_CHUNK]u8
+        let chunk_span: [u8] = span_of_bytes<[READ_CHUNK]u8>(@&chunk)
+        let deadline: i64 = now_millis() + IO_TIMEOUT_MS
+        loop
+            match read_step(@&self.stream, chunk_span, want)
+                StreamRead.Bytes(n) =>
+                    buf.push_span(chunk_span[0..n])
+                    return Ok(n)
+                StreamRead.End => return Ok(0)
+                StreamRead.Pending => pass
+                StreamRead.Failed(error) => return Err(error)
+            wake(self.handle)
+            if not wait_for_event(self.handle, deadline)
+                return Err(Errno.Again)
+
+    fn send_all(self: @&HarlandSocket, data: Span<u8>) -> Result<i64, Errno>
+        var sent: i64 = 0
+        let deadline: i64 = now_millis() + IO_TIMEOUT_MS
+        while sent < data.len
+            match self.stream.write_all(data[sent..data.len])
+                Ok(n) =>
+                    sent += n
+                    wake(self.handle)
+                    # A zero means the request ring is full; wait for it.
+                    if n == 0 and not wait_for_writer(self.handle, deadline)
+                        return Err(Errno.TimedOut)
+                Err(error) => return Err(net_errno(error))
+        Ok(sent)
+
+    fn close(self: @&HarlandSocket)
+        # The TcpStream's Drop releases the handle; a second call is free.
+        pass

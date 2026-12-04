@@ -100,7 +100,8 @@ os_out_build
 NIC_DEV="virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on"
 
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
-         "$INITRAMFS_BIN/prism_demo.elf" "$INITRAMFS_BIN/prism_session.elf"; do
+         "$INITRAMFS_BIN/prism_demo.elf" "$INITRAMFS_BIN/prism_session.elf" \
+         "$INITRAMFS_BIN/ssh.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -240,6 +241,13 @@ if [ "$rc" -eq 0 ]; then
         fi
         rc=1
     fi
+    if [ ! -f "$WORK/serial.log" ] || ! grep -q 'usage: ssh' "$WORK/serial.log"; then
+        echo "FAIL: /bin/ssh did not run in the Indium image: no 'usage: ssh' in the serial log" >&2
+        if [ -f "$WORK/serial.log" ]; then
+            sed 's/^/  serial: /' "$WORK/serial.log" >&2
+        fi
+        rc=1
+    fi
 fi
 
 # M1.5 (AGAST #5559): a live shell in a prismterm surface. prism_m1.py's
@@ -298,6 +306,7 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS: one Ctrl-C stopped a running ping and returned the prompt"
     echo "PASS: vkcube splits the screen, resizes with the layout, and spins"
     echo "PASS: /bin/rz --version ran in the Indium image (serial log)"
+    echo "PASS: /bin/ssh -h ran in the Indium image (serial log)"
     echo "PASS: Indium renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
     if [ ! -f "$INITRAMFS_BIN/prismd.elf" ] || [ ! -f "$INITRAMFS_BIN/prismterm.elf" ]; then
         echo "M1.5 split-session gate staged: harness selftest green, live phases SKIP pending #5557/#5558"

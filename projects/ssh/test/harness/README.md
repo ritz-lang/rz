@@ -12,6 +12,7 @@ is written outside a scratch directory.
 make -C projects/ssh harness-test   # live record + checked-in validation
 make -C projects/ssh harness-check  # checked-in fixtures only, no OpenSSH
 make -C projects/ssh record         # regenerate test/fixtures/transcripts/
+make -C projects/ssh boot-test      # /bin/ssh on Harland (boots Indium)
 ```
 
 `harness-test` prints `SKIPPED` (and the harness exits 77) when `sshd`, `ssh`
@@ -35,6 +36,18 @@ session, and a `-W` forwarding session against a loopback echo target.
 Without root, `sshd` cannot write login records after allocating a pty, so
 the `pty` scenario records the pty request but not a served shell; the
 manifest says so. With root the shell runs and the phase carries data too.
+
+## The guest boot test
+
+`tools/test_ssh_boot.sh` (the `boot-test` target) reuses this server through
+`harness.py serve --workdir DIR`: it starts the same loopback-only sshd,
+prints `PORT`, `KEY`, `USER` and `READY`, and waits for `SIGTERM`. The test
+packs the private key at `/keys/id_ed25519` in the Indium image and boots
+Harland twice — once with init's `run=` mode executing the shipped
+`/bin/ssh`, and once in Prism mode, where a prismterm runs the same command
+and a wrong-password login is cancelled with Ctrl-C. The guest reaches the
+server at QEMU's slirp gateway `10.0.2.2`. OpenSSH absent is exit 77, a skip
+with its reason printed.
 
 ## Fixtures
 

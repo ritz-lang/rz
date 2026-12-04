@@ -1,0 +1,272 @@
+# projects/ssh/test/test_driver.ritz - the platform-free driver
+#
+# parse_args is the grammar both binaries share; join_path and expand_home
+# build the identity-file path the client opens; auth_options reads the
+# resolved config; run_client is the loop a binary hands its platform to.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+import cryptosec.crypto_error { CryptoError }
+
+import ssh.agent { NoAgent }
+import ssh.config { Config, Resolved, UserSource, config_new }
+import ssh.driver {
+    DEFAULT_PORT, EXIT_FAIL, Options, auth_options, expand_home, join_path,
+    load_identity, parse_args, run_client
+}
+import ssh.secret { Secret }
+import ssh.socket { SocketStream }
+import ssh.terminal { Tty, TtyError }
+import ssh.transport { Rng }
+import ssh.userauth { AuthIdentity, AuthOptions }
+
+# The Options `args` parses to; a test fails at its own line otherwise.
+[[test_helper]]
+fn parsed(args: Span<StrView>) -> Options
+    match parse_args(args)
+        Some(options) => options
+        None =>
+            assert false, "the command line parses"
+            Options {
+                host: "", user: None, port: None,
+                identity_files: vec_new<StrView>(),
+                overrides: vec_new<StrView>(), command: None
+            }
+
+[[test]]
+fn test_parse_args_splits_user_and_host() -> i32
+    let args: [2]StrView = ["ssh", "root@example.test"]
+    let options: Options = parsed(@args)
+    assert options.host.eq("example.test"), "the host is after the at sign"
+    match options.user
+        Some(name) =>
+            assert name.eq("root"), "the user is before it"
+        None =>
+            assert false, "root@example.test names a user"
+            return 1
+    0
+
+[[test]]
+fn test_parse_args_has_no_user_for_a_bare_host() -> i32
+    let args: [2]StrView = ["ssh", "example.test"]
+    let options: Options = parsed(@args)
+    assert options.host.eq("example.test"), "the whole word is the host"
+    assert options.user.is_none(), "a bare host names no user"
+    0
+
+[[test]]
+fn test_parse_args_defaults_to_no_port_or_command() -> i32
+    let args: [2]StrView = ["ssh", "example.test"]
+    let options: Options = parsed(@args)
+    assert options.port.is_none(), "the caller picks DEFAULT_PORT"
+    assert DEFAULT_PORT == 22, "the default port is ssh's"
+    assert options.command.is_none(), "no command asks for the shell"
+    assert options.identity_files.is_empty(), "no -i"
+    assert options.overrides.is_empty(), "no -o"
+    0
+
+[[test]]
+fn test_parse_args_takes_the_options_before_the_host() -> i32
+    let args: [10]StrView = [
+        "ssh", "-p", "2222", "-l", "admin", "-i", "a", "-i", "b", "example.test"
+    ]
+    let options: Options = parsed(@args)
+    match options.port
+        Some(port) =>
+            assert port == 2222, "-p 2222"
+        None =>
+            assert false, "-p sets the port"
+            return 1
+    match options.user
+        Some(name) =>
+            assert name.eq("admin"), "-l sets the user"
+        None =>
+            assert false, "-l sets the user"
+            return 1
+    assert options.identity_files.len() == 2, "both -i files are kept"
+    assert options.identity_files[0].eq("a"), "in order"
+    assert options.identity_files[1].eq("b"), "in order"
+    0
+
+[[test]]
+fn test_parse_args_keeps_the_overrides_for_the_config() -> i32
+    let args: [4]StrView = ["ssh", "-o", "Port=2200", "example.test"]
+    let options: Options = parsed(@args)
+    assert options.overrides.len() == 1, "one -o"
+    assert options.overrides[0].eq("Port=2200"), "the option text as written"
+    0
+
+[[test]]
+fn test_parse_args_takes_the_command_after_the_host() -> i32
+    let args: [3]StrView = ["ssh", "example.test", "uptime"]
+    let options: Options = parsed(@args)
+    assert options.host.eq("example.test"), "the host"
+    match options.command
+        Some(command) =>
+            assert command.eq("uptime"), "the command follows the host"
+        None =>
+            assert false, "the command follows the host"
+            return 1
+    0
+
+[[test]]
+fn test_parse_args_stops_interpreting_options_after_the_host() -> i32
+    let args: [3]StrView = ["ssh", "example.test", "-l"]
+    let options: Options = parsed(@args)
+    match options.command
+        Some(command) =>
+            assert command.eq("-l"), "the remote command may start with a dash"
+        None =>
+            assert false, "a word after the host is the command"
+            return 1
+    0
+
+[[test]]
+fn test_parse_args_refuses_an_out_of_range_port() -> i32
+    let zero: [4]StrView = ["ssh", "-p", "0", "example.test"]
+    assert parse_args(@zero).is_none(), "port 0 is not a port"
+    let high: [4]StrView = ["ssh", "-p", "65536", "example.test"]
+    assert parse_args(@high).is_none(), "65536 is not a port"
+    let word: [4]StrView = ["ssh", "-p", "http", "example.test"]
+    assert parse_args(@word).is_none(), "a port is a number"
+    0
+
+[[test]]
+fn test_parse_args_refuses_an_option_without_a_value() -> i32
+    let args: [2]StrView = ["ssh", "-p"]
+    assert parse_args(@args).is_none(), "-p needs its port"
+    0
+
+[[test]]
+fn test_parse_args_refuses_an_unknown_option() -> i32
+    let args: [2]StrView = ["ssh", "-v"]
+    assert parse_args(@args).is_none(), "-v is not a supported option"
+    0
+
+[[test]]
+fn test_parse_args_refuses_a_missing_host() -> i32
+    let args: [1]StrView = ["ssh"]
+    assert parse_args(@args).is_none(), "no host to connect to"
+    let user_only: [2]StrView = ["ssh", "-l"]
+    assert parse_args(@user_only).is_none(), "a dangling -l names no host"
+    0
+
+[[test]]
+fn test_join_path_joins_with_one_slash() -> i32
+    assert join_path("/home/root", "id_ed25519").eq("/home/root/id_ed25519"), "a slash"
+    0
+
+[[test]]
+fn test_expand_home_expands_a_leading_tilde() -> i32
+    assert expand_home("/home/root", "~/.ssh/id_ed25519").eq(
+        "/home/root/.ssh/id_ed25519"), "the home directory replaces the tilde"
+    0
+
+[[test]]
+fn test_expand_home_leaves_other_paths_alone() -> i32
+    assert expand_home("/home/root", "/etc/ssh/id").eq("/etc/ssh/id"), "an absolute path"
+    assert expand_home("/home/root", "keys/id").eq("keys/id"), "a relative path"
+    assert expand_home("", "~/.ssh/id").eq("~/.ssh/id"), "no home directory"
+    0
+
+[[test]]
+fn test_auth_options_take_the_resolved_preferences() -> i32
+    var config: Config = config_new("")
+    let settings: [3]StrView = [
+        "PreferredAuthentications=password,publickey",
+        "BatchMode=yes",
+        "NumberOfPasswordPrompts=2"
+    ]
+    for setting in settings
+        match config.add_option(setting)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "the option parses"
+                return 1
+    let resolved: Resolved = config.resolve("example.test", UserSource.Local("root"))
+    let auth: AuthOptions = auth_options(@resolved)
+    assert auth.method_count() == 2, "the two named methods"
+    match auth.method(0)
+        Some(method) =>
+            assert method.name().eq("password"), "the order is the preference"
+        None =>
+            assert false, "method 0 exists"
+            return 1
+    match auth.method(1)
+        Some(method) =>
+            assert method.name().eq("publickey"), "the order is the preference"
+        None =>
+            assert false, "method 1 exists"
+            return 1
+    assert auth.batch_mode(), "BatchMode stops the prompt"
+    assert auth.password_prompts() == 2, "NumberOfPasswordPrompts"
+    0
+
+# A prompt the fake terminal refuses to answer.
+struct SilentTty
+
+impl Tty for SilentTty
+    fn show(self: @&SilentTty, _text: StrView)
+        pass
+
+    fn read_line(self: @&SilentTty, _prompt: StrView, _echo: bool) -> Result<Secret, TtyError>
+        Err(TtyError.Closed)
+
+[[test]]
+fn test_load_identity_reads_an_unencrypted_key_file() -> i32
+    var tty: SilentTty = SilentTty {}
+    match load_identity(@&tty, "test/fixtures/keys/ed25519_none", "")
+        Some(_) => pass
+        None =>
+            assert false, "the fixture key loads without a prompt"
+            return 1
+    0
+
+[[test]]
+fn test_load_identity_is_none_when_the_file_is_missing() -> i32
+    var tty: SilentTty = SilentTty {}
+    let path: StrView = "test/fixtures/keys/no_such_key"
+    assert load_identity(@&tty, path, "").is_none(), "a missing identity file is not a key"
+    0
+
+[[test]]
+fn test_load_identity_is_none_when_the_passphrase_prompt_fails() -> i32
+    var tty: SilentTty = SilentTty {}
+    let path: StrView = "test/fixtures/keys/ed25519_pass_a"
+    assert load_identity(@&tty, path, "").is_none(), "an unanswered passphrase is not a key"
+    0
+
+# A byte source of zeros: no key exchange runs in these tests.
+struct ZeroRng
+
+impl Rng for ZeroRng
+    fn fill(self: @&ZeroRng, buf: [u8]) -> Result<(), CryptoError>
+        for i in 0..buf.len
+            buf[i] = 0
+        Ok(())
+
+# A stream that has already ended.
+struct ClosedSocket
+
+impl SocketStream for ClosedSocket
+    fn recv_into(self: @&ClosedSocket, _buf: @&Vec<u8>, _max: i64) -> Result<i64, Errno>
+        Ok(0)
+
+    fn send_all(self: @&ClosedSocket, data: Span<u8>) -> Result<i64, Errno>
+        Ok(data.len)
+
+    fn close(self: @&ClosedSocket)
+        pass
+
+[[test]]
+fn test_run_client_fails_when_the_stream_ends_before_authentication() -> i32
+    var tty: SilentTty = SilentTty {}
+    let code: i32 = run_client(
+        ClosedSocket{}, ZeroRng{}, @&tty, "example.test", "root", "id",
+        vec_new<AuthIdentity>(), NoAgent{}, AuthOptions.new())
+    assert code == EXIT_FAIL, "a stream that ends is a failed connection"
+    0
