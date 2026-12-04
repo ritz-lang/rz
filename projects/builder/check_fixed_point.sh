@@ -23,8 +23,9 @@ b3=build-stage3
 rm -rf "$b3"
 trap 'rm -rf "$b3"' EXIT
 cp -a build "$b3"
-# Only the ritz1-compiled half is rebuilt: ritzlib's objects come from ritz0
-# through the artifact store in both stages, and the runtime shim is shared.
+# Only the ritz1-compiled half is rebuilt: the `_sh` objects, ritz1's and the
+# self-hosted link's ritzlib objects alike.  The non-`_sh` ritzlib objects and
+# the runtime shim are shared from the first build.
 find "$b3" -maxdepth 1 \( -name '*_sh.ll' -o -name '*_sh.o' -o -name '*_sh.d' -o -name 'ritz1' \) -delete
 
 echo "=== stage 3: ritz1 built by ritz1 ==="

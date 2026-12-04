@@ -88,7 +88,7 @@ COMPILER="$COMPILER" python3 "$SCRIPT_DIR/indium_build.py" stage --no-build \
 # The dig boot's hermetic DNS server is a host program, not part of the
 # image, but the boot consumes it, so the gate's one build produces it here
 # (AGAST #5123).
-(cd "$ROOT_DIR" && ./rz build dns --compiler ritz0) \
+(cd "$ROOT_DIR" && ./rz build dns --compiler ritz1) \
     || { echo "FAIL: building the DNS fixture failed"; exit 1; }
 
 # The MANIFEST: compiler identity, object profile, source-tree key, and the
