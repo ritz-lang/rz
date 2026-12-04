@@ -1,0 +1,97 @@
+# fuzz/proto.ritz - arbitrary bytes as a server's side of a v2 session.
+#
+# The input is decoded as pkt-lines and handed, in session order, to the
+# capability advertisement reader, the ls-refs reader and fetch answer
+# readers, the way a transport would. A refusal is a normal outcome for
+# hostile input; a crash, hang or unbounded allocation is the finding.
+
+import ritzlib.result { Result }
+import ritzlib.span
+
+import lib.object.id { HashKind }
+import lib.proto.fetch { FetchEvent, FetchReader }
+import lib.proto.pktline { Packet, PktReader }
+import lib.proto.v2 { AdvertReader, LsRefsReader, Step }
+
+# Which reader the session's next packet goes to.
+enum Stage
+    Advert
+    LsRefs
+    Fetch
+
+# The client's side of one session: a reader per stage.
+struct Session
+    stage: Stage
+    advert: AdvertReader
+    ls: LsRefsReader
+    fetch: FetchReader
+
+impl Session
+    fn new() -> Session
+        Session {
+            stage: Stage.Advert,
+            advert: AdvertReader.new(),
+            ls: LsRefsReader.new(HashKind.Sha1),
+            fetch: FetchReader.new(HashKind.Sha1)
+        }
+
+    # Hand `pkt` to the current stage's reader; false once the session ends.
+    fn take(self: @&Session, pkt: Packet) -> bool
+        match self.stage
+            Advert => self.on_advert(pkt)
+            LsRefs => self.on_ls_refs(pkt)
+            Fetch => self.on_fetch(pkt)
+
+    fn on_advert(self: @&Session, pkt: Packet) -> bool
+        let step: Step = match self.advert.on_packet(pkt)
+            Ok(value) => value
+            Err(_) => return false
+        match step
+            Complete => self.stage = Stage.LsRefs
+            More => pass
+        true
+
+    fn on_ls_refs(self: @&Session, pkt: Packet) -> bool
+        let step: Step = match self.ls.on_packet(pkt)
+            Ok(value) => value
+            Err(_) => return false
+        match step
+            Complete => self.stage = Stage.Fetch
+            More => pass
+        true
+
+    # Each round's answer gets a fresh reader, as a transport would give it.
+    fn on_fetch(self: @&Session, pkt: Packet) -> bool
+        let event: FetchEvent = match self.fetch.on_packet(pkt)
+            Ok(value) => value
+            Err(_) => return false
+        match event
+            RoundOver =>
+                self.fetch = FetchReader.new(HashKind.Sha1)
+                true
+            PackDone => false
+            More => true
+            Pack(_) => true
+            Progress(_) => true
+
+# Hand every packet in `reader` to the session; stop at the first refusal or
+# framing error, or when the input runs out.
+fn drain(reader: @&PktReader)
+    var session = Session.new()
+    loop
+        let pkt: Packet = match reader.next()
+            Ok(value) => value
+            Err(_) => return
+        match pkt
+            NeedMore => return
+            _ => pass
+        if not session.take(pkt)
+            return
+
+[[fuzz]]
+fn fuzz_proto(input: [u8]) -> i32
+    var reader = PktReader.new()
+    reader.feed(input)
+    reader.finish()
+    drain(@&reader)
+    0

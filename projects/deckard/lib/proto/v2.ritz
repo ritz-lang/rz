@@ -1,0 +1,383 @@
+# proto/v2: git's wire protocol version 2, the capability advertisement, the
+# request header every command shares, and the ls-refs command.
+#
+# Sans-IO: a transport decodes the server's bytes with `PktReader`, hands
+# each packet to a reader's `on_packet`, and sends whatever bytes a `write_*`
+# function appended. A reader copies everything it keeps out of the packet,
+# because a Data view lasts only until the PktReader's next call. The server
+# is untrusted: every count it controls is capped, every object ID must be of
+# the session's hash, and every ref name must pass check-ref-format before it
+# is kept. The grammar is gitprotocol-v2(5); fetch lives in `proto/fetch`.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { SplitPair, StrView, strview_from_bytes }
+
+import lib.object.id { HashKind, IdError, ObjectId }
+import lib.proto.pktline { Packet, PktError, SidebandError, strip_line_end }
+import lib.proto.pktline { write_delim, write_flush, write_line }
+import lib.refs.name { RefNameError, check_ref_name }
+
+# The most capability lines an advertisement may carry; git sends six.
+pub const MAX_CAPABILITIES: i64 = 256
+# The most refs an ls-refs answer may list.
+pub const MAX_REFS: i64 = 1048576
+
+const VERSION_LINE: StrView = "version 2"
+const ERR_PREFIX: StrView = "ERR "
+const SYMREF_ATTR: StrView = "symref-target:"
+const PEELED_ATTR: StrView = "peeled:"
+const UNBORN: StrView = "unborn"
+const HEAD: StrView = "HEAD"
+const AGENT: StrView = "agent"
+const OBJECT_FORMAT: StrView = "object-format"
+
+# Why a protocol v2 exchange cannot go on. The String payloads are the
+# server's own words, unfiltered: escape them before they reach a terminal.
+pub enum ProtoError
+    NotVersion2                 # the advertisement does not open `version 2`
+    UnexpectedPacket            # a flush, delim or packet the grammar has no room for
+    BadLine                     # a line that does not parse where it appeared
+    TooMany(i64)                # the cap a count from the server went past
+    BadId(IdError)              # an object ID that is not hex of a hash's length
+    WrongHash                   # an object ID of the other hash than the session's
+    BadRefName(RefNameError)    # a ref name check-ref-format refuses
+    UnknownHash                 # an object-format other than sha1 or sha256
+    Remote(String)              # an `ERR` packet's message
+    Fatal(String)               # side-band 3's message
+    BadSideband(SidebandError)  # a pack frame with no or an unknown band
+    UnexpectedSection           # a fetch answer section that was not asked for
+    UnsolicitedAck              # an ACK of an object that was never offered
+    Finished                    # a request after negotiation ended
+    Framing(PktError)           # a request line too long for a pkt-line
+
+impl ProtoError
+    # One sentence naming the failure, for a command's fatal message.
+    pub fn describe(self: @ProtoError) -> String
+        var out: String = string_new()
+        match *self
+            NotVersion2 => format_into(@&out, "the server does not speak protocol version 2")
+            UnexpectedPacket => format_into(@&out, "the server sent a packet out of order")
+            BadLine => format_into(@&out, "the server sent a line that does not parse")
+            TooMany(cap) => format_into(@&out, "the server sent more than {cap} entries")
+            BadId(e) => out = e.describe()
+            WrongHash => format_into(@&out, "the server sent an object ID of the wrong hash")
+            BadRefName(e) => out = e.describe()
+            UnknownHash => format_into(@&out, "the server's object format is not sha1 or sha256")
+            Remote(text) => format_into(@&out, "remote error: {text.as_view()}")
+            Fatal(text) => format_into(@&out, "remote fatal error: {text.as_view()}")
+            BadSideband(e) => out = e.describe()
+            UnexpectedSection => format_into(@&out, "the server sent a section not asked for")
+            UnsolicitedAck => format_into(@&out, "the server acknowledged an object never offered")
+            Finished => format_into(@&out, "the negotiation has already ended")
+            Framing(e) => out = e.describe()
+        out
+
+# Whether a reader wants more packets.
+pub enum Step
+    More                        # the packet was taken; feed the next one
+    Complete                    # the section ended; the reader is finished
+
+# The text of a data payload without its optional trailing LF.
+pub fn payload_text(payload: [u8]) -> StrView
+    strview_from_bytes(strip_line_end(payload))
+
+# Err(Remote) when `line` is an `ERR <message>` packet, which a v2 server may
+# send in place of any answer.
+pub fn refuse_err_line(line: StrView) -> Result<(), ProtoError>
+    if line.starts_with(ERR_PREFIX)
+        return Err(ProtoError.Remote(string_from(line.skip(ERR_PREFIX.len))))
+    Ok(())
+
+# `text` as an object ID of the session's `hash`.
+pub fn parse_wire_id(text: StrView, hash: HashKind) -> Result<ObjectId, ProtoError>
+    let id: ObjectId = match ObjectId.parse(text)
+        Ok(value) => value
+        Err(e) => return Err(ProtoError.BadId(e))
+    if id.kind() != hash
+        return Err(ProtoError.WrongHash)
+    Ok(id)
+
+# Append `text` as a request line, or Err(Framing) when it cannot fit.
+pub fn request_line(out: @&Vec<u8>, text: StrView) -> Result<(), ProtoError>
+    match write_line(out, text)
+        Ok(_) => Ok(())
+        Err(e) => Err(ProtoError.Framing(e))
+
+# One advertised capability: `key` or `key=value`.
+pub struct Capability
+    key: String
+    value: Option<String>       # the text after the first `=`, if there is one
+
+# What a v2 server says it can do, in the order it said it.
+pub struct Capabilities
+    items: Vec<Capability>
+
+impl Capabilities
+    # How many capabilities were advertised.
+    pub fn len(self: @Capabilities) -> i64
+        self.items.len()
+
+    # True when `key` was advertised, with or without a value.
+    pub fn has(self: @Capabilities, key: StrView) -> bool
+        self.index_of(key).is_some()
+
+    # The value advertised for `key`, or None when it has none or is absent.
+    # The view borrows these capabilities.
+    pub fn value(self: @Capabilities, key: StrView) -> Option<StrView>
+        match self.index_of(key)
+            Some(i) =>
+                match self.items[i].value
+                    Some(text) => Some(text.as_view())
+                    None => None
+            None => None
+
+    # True when `command`'s value lists `feature` among its space-separated
+    # words, as `fetch=shallow wait-for-done` lists `shallow`.
+    pub fn supports(self: @Capabilities, command: StrView, feature: StrView) -> bool
+        let words: StrView = match self.value(command)
+            Some(text) => text
+            None => return false
+        var rest: StrView = words
+        while not rest.is_empty()
+            let space: i64 = rest.find_byte(' ')
+            if rest.take(space).eq(feature)
+                return true
+            rest = rest.skip(space + 1)
+        false
+
+    # The hash the repository uses: `object-format`'s value, sha1 when the
+    # server does not say, Err(UnknownHash) for any other name.
+    pub fn object_format(self: @Capabilities) -> Result<HashKind, ProtoError>
+        if not self.has(OBJECT_FORMAT)
+            return Ok(HashKind.Sha1)
+        match self.value(OBJECT_FORMAT)
+            Some(name) =>
+                match name
+                    "sha1" => Ok(HashKind.Sha1)
+                    "sha256" => Ok(HashKind.Sha256)
+                    _ => Err(ProtoError.UnknownHash)
+            None => Err(ProtoError.UnknownHash)
+
+    fn index_of(self: @Capabilities, key: StrView) -> Option<i64>
+        for i in 0..self.items.len()
+            if self.items[i].key.eq(key)
+                return Some(i)
+        None
+
+enum AdvertState
+    Version                     # the `version 2` line is next
+    Lines                       # capability lines until the flush
+    Done
+
+# Reads the capability advertisement a v2 server opens with: `version 2`,
+# then one capability per line, then a flush.
+pub struct AdvertReader
+    state: AdvertState
+    caps: Capabilities
+
+impl AdvertReader
+    # A reader expecting the version line.
+    pub fn new() -> AdvertReader
+        let caps = Capabilities { items: vec_new<Capability>() }
+        AdvertReader { state: AdvertState.Version, caps: caps }
+
+    # Take the next packet of the advertisement. Complete at its flush.
+    pub fn on_packet(self: @&AdvertReader, pkt: Packet) -> Result<Step, ProtoError>
+        match self.state
+            Version => self.on_version(pkt)
+            Lines => self.on_capability(pkt)
+            Done => Err(ProtoError.UnexpectedPacket)
+
+    # The first packet, which must be `version 2`.
+    fn on_version(self: @&AdvertReader, pkt: Packet) -> Result<Step, ProtoError>
+        let payload: [u8] = match pkt
+            Data(bytes) => bytes
+            NeedMore => return Ok(Step.More)
+            Flush | Delim | ResponseEnd => return Err(ProtoError.NotVersion2)
+        if not payload_text(payload).eq(VERSION_LINE)
+            return Err(ProtoError.NotVersion2)
+        self.state = AdvertState.Lines
+        Ok(Step.More)
+
+    # A capability line, or the flush that ends the advertisement.
+    fn on_capability(self: @&AdvertReader, pkt: Packet) -> Result<Step, ProtoError>
+        match pkt
+            Data(payload) =>
+                self.add(payload_text(payload))?
+                Ok(Step.More)
+            Flush =>
+                self.state = AdvertState.Done
+                Ok(Step.Complete)
+            NeedMore => Ok(Step.More)
+            Delim | ResponseEnd => Err(ProtoError.UnexpectedPacket)
+
+    # The capabilities read; call once `on_packet` reported Complete.
+    pub fn finish(self: AdvertReader) -> Capabilities
+        self.caps
+
+    fn add(self: @&AdvertReader, line: StrView) -> Result<(), ProtoError>
+        if self.caps.items.len() >= MAX_CAPABILITIES
+            return Err(ProtoError.TooMany(MAX_CAPABILITIES))
+        let key: StrView = line.take(line.find_byte('='))
+        if key.is_empty()
+            return Err(ProtoError.BadLine)
+        let value: Option<String> = match line.split_once('=')
+            Some(pair) => Some(string_from(pair.after))
+            None => None
+        self.caps.items.push(Capability { key: string_from(key), value: value })
+        Ok(())
+
+# The capabilities a request sends, chosen from what the server advertised:
+# a v2 server refuses a capability it did not offer.
+pub struct RequestCaps
+    agent: StrView              # what this client calls itself; outlives the struct
+    hash: HashKind              # the session's object format
+    send_agent: bool            # the server advertised `agent`
+    send_format: bool           # the server advertised `object-format`
+
+impl RequestCaps
+    # Request capabilities for `server`, naming this client `agent`.
+    # Err(UnknownHash) when the server's object format is neither hash.
+    pub fn for_server(server: @Capabilities, agent: StrView) -> Result<RequestCaps, ProtoError>
+        let hash: HashKind = server.object_format()?
+        Ok(RequestCaps {
+            agent: agent,
+            hash: hash,
+            send_agent: server.has(AGENT),
+            send_format: server.has(OBJECT_FORMAT)
+        })
+
+# Append `command=<command>`, the request capabilities and the delim that
+# opens the command's arguments.
+pub fn write_command(
+    out: @&Vec<u8>,
+    command: StrView,
+    caps: @RequestCaps
+) -> Result<(), ProtoError>
+    var line: String = string_new()
+    format_into(@&line, "command={command}")
+    request_line(out, line.as_view())?
+    if caps.send_agent
+        var agent: String = string_new()
+        format_into(@&agent, "agent={caps.agent}")
+        request_line(out, agent.as_view())?
+    if caps.send_format
+        match caps.hash
+            Sha1 => request_line(out, "object-format=sha1")?
+            Sha256 => request_line(out, "object-format=sha256")?
+    write_delim(out)
+    Ok(())
+
+# The arguments of an ls-refs request.
+pub struct LsRefsRequest
+    peel: bool                  # ask for an annotated tag's target as `peeled:`
+    symrefs: bool               # ask for a symbolic ref's target as `symref-target:`
+    unborn: bool                # ask for HEAD even when its branch has no commit
+    prefixes: [StrView]         # list only refs starting with one of these; all when empty
+
+# Append a whole ls-refs request: header, arguments and flush.
+pub fn write_ls_refs(
+    out: @&Vec<u8>,
+    caps: @RequestCaps,
+    req: @LsRefsRequest
+) -> Result<(), ProtoError>
+    write_command(out, "ls-refs", caps)?
+    if req.peel
+        request_line(out, "peel")?
+    if req.symrefs
+        request_line(out, "symrefs")?
+    if req.unborn
+        request_line(out, "unborn")?
+    for prefix in req.prefixes
+        var line: String = string_new()
+        format_into(@&line, "ref-prefix {prefix}")
+        request_line(out, line.as_view())?
+    write_flush(out)
+    Ok(())
+
+# One ref of an ls-refs answer.
+pub struct Ref
+    name: String                # passed check-ref-format, or is `HEAD`
+    id: Option<ObjectId>        # None for an unborn HEAD
+    symref_target: Option<String>   # the ref a symbolic ref points at
+    peeled: Option<ObjectId>    # the object an annotated tag points at
+
+# Reads an ls-refs answer: one ref per line, then a flush.
+pub struct LsRefsReader
+    hash: HashKind
+    refs: Vec<Ref>
+    done: bool
+
+impl LsRefsReader
+    # A reader for an answer whose object IDs are of `hash`.
+    pub fn new(hash: HashKind) -> LsRefsReader
+        LsRefsReader { hash: hash, refs: vec_new<Ref>(), done: false }
+
+    # Take the next packet of the answer. Complete at its flush.
+    pub fn on_packet(self: @&LsRefsReader, pkt: Packet) -> Result<Step, ProtoError>
+        if self.done
+            return Err(ProtoError.UnexpectedPacket)
+        match pkt
+            Data(payload) =>
+                if self.refs.len() >= MAX_REFS
+                    return Err(ProtoError.TooMany(MAX_REFS))
+                let parsed: Ref = parse_ref(payload_text(payload), self.hash)?
+                self.refs.push(parsed)
+                Ok(Step.More)
+            Flush =>
+                self.done = true
+                Ok(Step.Complete)
+            NeedMore => Ok(Step.More)
+            Delim | ResponseEnd => Err(ProtoError.UnexpectedPacket)
+
+    # The refs read, in the server's order; call once Complete.
+    pub fn finish(self: LsRefsReader) -> Vec<Ref>
+        self.refs
+
+# Err(BadRefName) unless `name` is HEAD or passes check-ref-format.
+fn require_ref(name: StrView) -> Result<(), ProtoError>
+    if name.eq(HEAD)
+        return Ok(())
+    match check_ref_name(name)
+        Ok(_) => Ok(())
+        Err(e) => Err(ProtoError.BadRefName(e))
+
+# `(<id> | unborn) SP <name> *(SP <attribute>)`, each attribute at most once.
+fn parse_ref(line: StrView, hash: HashKind) -> Result<Ref, ProtoError>
+    refuse_err_line(line)?
+    let head: SplitPair = match line.split_once(' ')
+        Some(pair) => pair
+        None => return Err(ProtoError.BadLine)
+    var id: Option<ObjectId> = None
+    if not head.before.eq(UNBORN)
+        id = Some(parse_wire_id(head.before, hash)?)
+    let name_end: i64 = head.after.find_byte(' ')
+    let name: StrView = head.after.take(name_end)
+    require_ref(name)?
+    var found = Ref { name: string_from(name), id: id, symref_target: None, peeled: None }
+    var rest: StrView = head.after.skip(name_end + 1)
+    while not rest.is_empty()
+        let space: i64 = rest.find_byte(' ')
+        add_attribute(@&found, rest.take(space), hash)?
+        rest = rest.skip(space + 1)
+    Ok(found)
+
+# Fold one `symref-target:<name>` or `peeled:<id>` onto `found`.
+fn add_attribute(found: @&Ref, attr: StrView, hash: HashKind) -> Result<(), ProtoError>
+    if attr.starts_with(SYMREF_ATTR)
+        if found.symref_target.is_some()
+            return Err(ProtoError.BadLine)
+        let target: StrView = attr.skip(SYMREF_ATTR.len)
+        require_ref(target)?
+        found.symref_target = Some(string_from(target))
+        return Ok(())
+    if attr.starts_with(PEELED_ATTR)
+        if found.peeled.is_some() or found.id.is_none()
+            return Err(ProtoError.BadLine)
+        found.peeled = Some(parse_wire_id(attr.skip(PEELED_ATTR.len), hash)?)
+        return Ok(())
+    Err(ProtoError.BadLine)
