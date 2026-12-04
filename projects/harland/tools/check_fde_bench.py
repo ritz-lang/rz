@@ -16,6 +16,12 @@ so a slower cipher path or a per-sector overhead fails the check rather than
 passing as noise. Every bench the check needs must report, so a bench that
 stops building or is dropped fails it too.
 
+The benches are timed on the bench thread's CPU time (`rz bench --clock
+cpu`), not the monotonic clock. A sequential call moves 64 MiB and spans many
+scheduler slices; on a shared runner every slice another process takes would
+be counted against the cipher, and the floor would measure the runner's load
+rather than the crypt layer.
+
 Run from the workspace root, or from anywhere: the script finds it from its
 own path and invokes `./rz` there.
 """
@@ -51,7 +57,7 @@ def workspace_root() -> Path:
 def run_benches(root: Path, bench_filter: str, budget_ms: int) -> Dict[str, int]:
     """Run one bench filter and return each bench's median nanoseconds."""
     command = ["./rz", "bench", "harland", bench_filter,
-               "--time", str(budget_ms)]
+               "--time", str(budget_ms), "--clock", "cpu"]
     print(f"$ {' '.join(command)}", flush=True)
     result = subprocess.run(command, cwd=root, capture_output=True, text=True)
     if result.stdout:
@@ -74,7 +80,7 @@ def median(medians: Dict[str, int], name: str) -> Optional[int]:
 
 
 def mb_per_second(bytes_moved: int, median_ns: int) -> float:
-    """Decimal megabytes per second for a median timed call."""
+    """Decimal megabytes per CPU second for a median timed call."""
     return bytes_moved * 1000.0 / median_ns
 
 
@@ -123,10 +129,10 @@ def report(medians: Dict[str, int]) -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--time-seq", type=int, default=4000, metavar="MS",
-                        help="sequential budget in ms (default: 4000; >= 1 GiB "
-                             "even at the 300 MB/s floor)")
+                        help="sequential budget in ms of CPU time (default: "
+                             "4000; >= 1 GiB even at the 300 MB/s floor)")
     parser.add_argument("--time-rand", type=int, default=200, metavar="MS",
-                        help="random budget in ms (default: 200)")
+                        help="random budget in ms of CPU time (default: 200)")
     args = parser.parse_args()
 
     root = workspace_root()

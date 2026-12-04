@@ -181,9 +181,14 @@ def parse_report(stdout: str) -> List[dict]:
 
 def run_file(source: Path, filter_expr: Optional[str], budget_ms: Optional[int],
              smoke: bool = False,
-             compiler: str = DEFAULT_COMPILER
+             compiler: str = DEFAULT_COMPILER,
+             clock: Optional[str] = None
              ) -> Tuple[List[dict], Optional[str]]:
-    """Build `source` and run its bench binary; (results, error)."""
+    """Build `source` and run its bench binary; (results, error).
+
+    `clock` is the driver's `--clock`: None for its default (the monotonic
+    clock), `cpu` to time the bench thread's CPU time.
+    """
     with tempfile.TemporaryDirectory(prefix=f"rz-bench-{source.stem}-") as tmp:
         exe, error = build_bench_binary(str(source), tmp, compiler)
         if error:
@@ -197,6 +202,8 @@ def run_file(source: Path, filter_expr: Optional[str], budget_ms: Optional[int],
             args += ["--filter", filter_expr]
         if budget_ms is not None:
             args += ["--time", str(budget_ms)]
+        if clock is not None:
+            args += ["--clock", clock]
         proc = subprocess.run([exe, *args], check=False, capture_output=True,
                               text=True)
         if proc.returncode != 0:
@@ -278,14 +285,15 @@ def write_results(path: Path, benches: Dict[str, dict]) -> None:
 
 def collect(pkg_dir: Path, filter_expr: Optional[str] = None,
             budget_ms: Optional[int] = None,
-            compiler: str = DEFAULT_COMPILER
+            compiler: str = DEFAULT_COMPILER,
+            clock: Optional[str] = None
             ) -> Tuple[Dict[str, dict], List[str]]:
     """Run every bench file in `pkg_dir`; (keyed results, failures)."""
     results: Dict[str, dict] = {}
     failures: List[str] = []
     for source in discover_files(pkg_dir):
         report, error = run_file(source, filter_expr, budget_ms,
-                                 compiler=compiler)
+                                 compiler=compiler, clock=clock)
         if error:
             failures.append(f"{source.stem}: {error}")
             continue
@@ -306,7 +314,8 @@ def bench_project(pkg_dir: Path, filter_expr: Optional[str] = None, *,
                   save: Optional[str] = None, compare: Optional[str] = None,
                   threshold: str = DEFAULT_THRESHOLD,
                   budget_ms: Optional[int] = None,
-                  compiler: str = DEFAULT_COMPILER) -> int:
+                  compiler: str = DEFAULT_COMPILER,
+                  clock: Optional[str] = None) -> int:
     """Build and run `pkg_dir`'s benches; save and/or compare as asked."""
     pkg_dir = Path(pkg_dir)
     if not has_benches(pkg_dir):
@@ -318,7 +327,8 @@ def bench_project(pkg_dir: Path, filter_expr: Optional[str] = None, *,
         print(f"rz bench: {error}", file=sys.stderr)
         return 1
 
-    results, failures = collect(pkg_dir, filter_expr, budget_ms, compiler)
+    results, failures = collect(pkg_dir, filter_expr, budget_ms, compiler,
+                                clock=clock)
     for key in sorted(results):
         print_result(key, results[key])
     if failures:

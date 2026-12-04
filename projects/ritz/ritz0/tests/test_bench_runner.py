@@ -148,3 +148,47 @@ def test_smoke_counts_the_benches_and_reports_a_trap(package, monkeypatch):
     answers[package.dir / "bench" / "one.ritz"] = ([], "trap")
     count, failures = bench_runner.smoke_package(package.dir)
     assert count == 0 and failures == ["one: trap"]
+
+
+class _Ran:
+    """What a stubbed bench binary was started with."""
+
+    def __init__(self):
+        self.argv = None
+
+    def __call__(self, argv, **_kw):
+        self.argv = argv
+        return type("Done", (), {"returncode": 0, "stdout": "", "stderr": ""})
+
+
+@pytest.mark.parametrize("clock, want", [(None, []), ("cpu", ["--clock", "cpu"])])
+def test_run_file_passes_the_clock_to_the_driver(tmp_path, monkeypatch,
+                                                 clock, want):
+    ran = _Ran()
+    monkeypatch.setattr(bench_runner, "build_bench_binary",
+                        lambda *_a, **_k: ("bench-exe", None))
+    monkeypatch.setattr(bench_runner.subprocess, "run", ran)
+    bench_runner.run_file(tmp_path / "one.ritz", None, None, clock=clock)
+    assert ran.argv[0] == "bench-exe"
+    tail = ran.argv[ran.argv.index("--clock"):] if "--clock" in ran.argv else []
+    assert tail[:2] == want
+
+
+def test_bench_project_hands_the_clock_to_collect(package, monkeypatch):
+    seen = {}
+
+    def collect(*_a, **kw):
+        seen.update(kw)
+        return {"one/a": row(100)}, []
+
+    monkeypatch.setattr(bench_runner, "collect", collect)
+    assert bench_runner.bench_project(package.dir, clock="cpu") == 0
+    assert seen.get("clock") == "cpu"
+
+
+def test_collect_hands_the_clock_to_each_file(package, monkeypatch):
+    seen = []
+    monkeypatch.setattr(bench_runner, "run_file",
+                        lambda *_a, **kw: (seen.append(kw.get("clock")), ([], None))[1])
+    bench_runner.collect(package.dir, clock="cpu")
+    assert seen == ["cpu"]
