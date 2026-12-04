@@ -523,6 +523,14 @@ def describe_rects(rects: list[tuple[int, int, int, int]]) -> str:
     return " ".join(f"{x},{y},{w}x{h}" for x, y, w, h in rects)
 
 
+def dot_row(width: int, height: int) -> tuple[int, int, int, int]:
+    """The desktop indicator's row of dots, (x0, y0, x1, y1) exclusive, as
+    session/tile.ritz desktop_dot places them."""
+    x0, y0 = dot_centre(1, width, height)
+    x1, y1 = dot_centre(DESKTOP_COUNT, width, height)
+    return x0 - DOT // 2, y0 - DOT // 2, x1 + DOT // 2, y1 + DOT // 2
+
+
 def dot_centre(desktop: int, width: int, height: int) -> tuple[int, int]:
     """The centre of the desktop indicator's dot for `desktop`, 1..10, as
     session/tile.ritz desktop_dot places it."""
@@ -643,10 +651,14 @@ class Art:
         """Around the terminal tile the screen is the wallpaper."""
         cover = prism_art.Cover.new(self.wallpaper.width, self.wallpaper.height, width, height)
         margin = min(MARGIN, min(width, height) // 4)
+        dots_x0, dots_y0, dots_x1, dots_y1 = dot_row(width, height)
         seen = 0
         for y in range(0, height, ART_STEP // 2):
             for x in range(0, width, ART_STEP // 2):
                 if margin <= x < width - margin and margin <= y < height - margin:
+                    continue
+                # The desktop indicator sits in the top margin over the wallpaper.
+                if dots_x0 <= x < dots_x1 and dots_y0 <= y < dots_y1:
                     continue
                 seen += 1
                 if pixel(rgb, width, x, y) != cover.sample(self.wallpaper, x, y):
