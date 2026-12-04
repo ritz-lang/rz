@@ -30,7 +30,9 @@ const GRANT_WAIT_MS: i64 = 2000
 # This process's end of the display channel.
 pub struct EndpointChannel
     endpoint: CapHandle
-    msg: Message                # the one message buffer, reused per frame
+    msg: Message                # the last message received
+    out: Message                # the message being sent
+    held: Option<i64>           # a frame the grant probe received, unread
 
 impl EndpointChannel
     # The channel at the packed handle `packed`, once init has granted it.
@@ -39,13 +41,17 @@ impl EndpointChannel
         var channel = EndpointChannel {
             endpoint: CapHandle.from_packed(packed),
             msg: Message.new(MSG_DISPLAY),
+            out: Message.new(MSG_DISPLAY),
+            held: None,
         }
         var waited: i64 = 0
         while waited < GRANT_WAIT_MS
             # A held endpoint with an empty queue answers Again; Perm means
             # the grant has not landed yet.
             match recv(@channel.endpoint, @&channel.msg)
-                Ok(_) => return Some(channel)
+                Ok(got) =>
+                    channel.held = Some(got.len())
+                    return Some(channel)
                 Err(e) =>
                     match e
                         Again => return Some(channel)
@@ -59,30 +65,35 @@ impl FrameChannel for EndpointChannel
     fn send(self: @&EndpointChannel, frame: [u8]) -> Result<(), ChannelError>
         if frame.len > MSG_MAX_PAYLOAD
             return Err(ChannelError.Full)
-        self.msg.set_msg_type(MSG_DISPLAY)
+        self.out.set_msg_type(MSG_DISPLAY)
         for i in 0..frame.len
-            self.msg.payload[i] = frame[i]
-        self.msg.set_payload_len(frame.len)
-        match send(@self.endpoint, @self.msg)
+            self.out.payload[i] = frame[i]
+        self.out.set_payload_len(frame.len)
+        match send(@self.endpoint, @self.out)
             Ok(_) => Ok(())
             Err(e) => Err(channel_error(e))
 
     fn poll(self: @&EndpointChannel, frame: [u8]) -> Option<i64>
-        match recv(@self.endpoint, @&self.msg)
-            Ok(got) =>
-                if self.msg.msg_type() != MSG_DISPLAY
-                    return Some(0)
-                var n: i64 = got.len()
-                if n > frame.len
-                    n = frame.len
-                if n > MSG_MAX_PAYLOAD
-                    n = MSG_MAX_PAYLOAD
-                if n < 0
-                    n = 0
-                for i in 0..n
-                    frame[i] = self.msg.payload[i]
-                Some(n)
-            Err(_) => None
+        let len: i64 = match self.held
+            Some(n) =>
+                self.held = None
+                n
+            None =>
+                match recv(@self.endpoint, @&self.msg)
+                    Ok(got) => got.len()
+                    Err(_) => return None
+        if self.msg.msg_type() != MSG_DISPLAY
+            return Some(0)
+        var n: i64 = len
+        if n > frame.len
+            n = frame.len
+        if n > MSG_MAX_PAYLOAD
+            n = MSG_MAX_PAYLOAD
+        if n < 0
+            n = 0
+        for i in 0..n
+            frame[i] = self.msg.payload[i]
+        Some(n)
 
 # A send failure as the link reports it: a full queue may drain, anything
 # else means the peer is gone.
