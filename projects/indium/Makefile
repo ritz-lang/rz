@@ -365,9 +365,11 @@ run-uefi: $(UEFI_DISK) $(INITRAMFS) $(STORAGE)
 		$(SERIAL_MON) $(QEMU_DISPLAY) \
 		-no-reboot
 
-# The Harland entry-object shim rld links into a guest program.
-$(RUNTIME_SHIM):
-	$(MAKE) -C $(HARLAND_DIR)/../ritz/runtime
+# The Harland entry-object shim rld links into a guest program. Every
+# Harland link the stager runs lowers it with rllvm first, so it is there
+# once initramfs-bin is.
+$(RUNTIME_SHIM): initramfs-bin
+	@test -f $@ || { echo "error: $@ was not built by the stager" >&2; exit 1; }
 
 # The Linux-built kernel object toolchain_check's guest razm must reproduce
 # byte for byte (#4788). Assembled every build, by today's toolchain razm,
