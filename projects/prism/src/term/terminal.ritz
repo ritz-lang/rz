@@ -1,23 +1,25 @@
-# One terminal pane's program on a pseudo-terminal.
+# A terminal program on a pseudo-terminal.
 #
-# A pane's interactive `/bin/rzsh` runs here, on its own pty, with the
-# pane's grid as its window size: keys typed into the pane go to the shell,
-# its output (including the prompt and the shell's live echo) is drawn into
-# the pane, and it is resized when the tiling changes. `terminal_start` runs
-# a one-line command the same way, for tests. The other pane keeps running
-# while this one is unfocused.
+# An interactive `/bin/rzsh` runs here, on its own pty, with the grid as its
+# window size: keys typed into the grid go to the shell, its output
+# (including the prompt and the shell's live echo) is drawn into the grid,
+# and it is resized when Configure changes the surface. `terminal_start`
+# runs a one-line command the same way, for tests. The session's panes and
+# prismterm both own one of these.
 
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.term { Pty, Winsize, pty_open, set_winsize }
+import ritzlib.term { Pty, Winsize, get_winsize, pty_open, set_winsize }
 import ritzlib.timedread { wait_readable }
 
-const RZSH: StrView = "/bin/rzsh"
+# The interactive shell the terminal runs by default.
+pub const RZSH: StrView = "/bin/rzsh"
 
 # Why a pane's program did not start.
 pub enum TerminalError
@@ -46,32 +48,48 @@ pub trait OutputSource
 # An interactive `/bin/rzsh` on a new pty sized to cols-by-rows.
 pub fn shell_start(cols: i64, rows: i64) -> Result<Terminal, TerminalError>
     let argv: [1]StrView = ["rzsh"]
-    spawn_on_pty(RZSH, @argv, cols, rows)
+    spawn(RZSH, @argv, cols, rows)
 
 # `/bin/rzsh -c line` on a new pty sized to cols-by-rows.
 pub fn terminal_start(line: StrView, cols: i64, rows: i64) -> Result<Terminal, TerminalError>
     let argv: [3]StrView = ["rzsh", "-c", line]
-    spawn_on_pty(RZSH, @argv, cols, rows)
+    spawn(RZSH, @argv, cols, rows)
 
-# `path` on a new pty, given `argv`, sized to cols-by-rows.
-fn spawn_on_pty(
+# The slave end to give the child's 0-2, owned by the caller. Linux's
+# pty_open returns only the master, so the slave is opened by number;
+# Harland's returns both endpoints, so a dup of the pair's slave is used.
+fn child_slave(pty: @Pty) -> Result<Fd, Errno>
+    if pty.slave_fd().raw() >= 0
+        return pty.slave_fd().dup()
+    pty.open_slave()
+
+# `path` on a new pty, given `argv`, sized to cols-by-rows. `argv[0]` is the
+# name the program sees. A host test passes `/bin/sh` where Harland has rzsh.
+pub fn spawn(
     path: StrView, argv: [StrView], cols: i64, rows: i64
 ) -> Result<Terminal, TerminalError>
     var pty: Pty = match pty_open()
         Ok(p) => p
         Err(e) => return Err(TerminalError.NoPty(e))
     let _sized: Result<(), Errno> = set_winsize(pty.master_fd().raw(), @winsize(cols, rows))
+    var slave: Fd = match child_slave(@pty)
+        Ok(fd) => fd
+        Err(e) =>
+            let _closed: Result<(), Errno> = pty.close()
+            return Err(TerminalError.NoPty(e))
     var cmd: Command = command(path, argv)
-    cmd.stdin_from(pty.slave_fd())
-    cmd.stdout_to(pty.slave_fd())
-    cmd.stderr_to(pty.slave_fd())
+    cmd.stdin_from(@slave)
+    cmd.stdout_to(@slave)
+    cmd.stderr_to(@slave)
     var child: Child = match cmd.spawn()
         Ok(c) => c
         Err(e) =>
+            let _closed_slave: Result<(), Errno> = slave.close()
             let _closed: Result<(), Errno> = pty.close()
             return Err(TerminalError.NoSpawn(e))
-    # The child has the slave on 0-2; keeping this copy would hide its end
-    # of input when it exits.
+    # The child has its own handles on 0-2; keeping the parent's copies
+    # would hide its end of input when it exits.
+    let _closed_slave: Result<(), Errno> = slave.close()
     let _closed: Result<(), Errno> = pty.close_slave()
     Ok(Terminal { pty: pty, child: child, ended: false, cols: cols, rows: rows })
 
@@ -120,6 +138,12 @@ impl Terminal
     pub fn ended(self: @Terminal) -> bool
         self.ended
 
+    # The size the pty currently reports, or None when it is not a terminal.
+    pub fn pty_size(self: @Terminal) -> Option<Winsize>
+        match get_winsize(self.pty.master_fd().raw())
+            Ok(ws) => Some(ws)
+            Err(_) => None
+
     # Tell the program its pane changed size. Harland's pty keeps the new
     # size for a query (get_winsize); it has no SIGWINCH yet, so a program
     # that redraws on the signal sees it at its next size query.
@@ -139,10 +163,17 @@ impl Terminal
                 None => false
             Err(_) => true
 
-    # Reap the program and release its terminal.
+    # Reap the program and release its terminal; call it once the program
+    # has exited.
     pub fn close(self: @&Terminal)
         let _status: Result<i32, Errno> = self.child.wait()
         let _closed: Result<(), Errno> = self.pty.close()
+
+    # Stop the program now, then reap it and release its terminal, for a
+    # caller abandoning the pty before the program would have exited.
+    pub fn stop(self: @&Terminal)
+        let _killed: Result<(), Errno> = self.child.kill()
+        self.close()
 
 impl OutputSource for Terminal
     fn read_output(self: @&Terminal, buf: Span<u8>) -> TerminalRead

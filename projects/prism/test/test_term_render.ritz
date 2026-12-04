@@ -1,0 +1,171 @@
+# The terminal renderer: a cell grid's dirty rows into premultiplied pixels.
+#
+# The expectations are the display protocol's, not the implementation's:
+# red in the low byte, alpha in the high, rows on a 64-byte stride, and
+# damage that names exactly the surface-local area a paint changed.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+
+import term.font { Face }
+import term.render { BACKGROUND, INK, Renderer, Surface, Theme, row_bytes }
+import term.screen { Cells }
+import types.rect { Rect }
+
+const CELL_W: i64 = 11          # the small face's cell
+const CELL_H: i64 = 23
+# The default theme as the buffer stores it: R, G, B, A from the low byte.
+const BG_WORD: u32 = 0xFF221F1E
+const INK_WORD: u32 = 0xFFF2EEE8
+
+fn make(cells: @&Cells, pixels: @Vec<u8>) -> Surface
+    let width: i64 = cells.cols() * CELL_W
+    let height: i64 = cells.rows() * CELL_H
+    Surface.new(span_from_vec(pixels), width, height, row_bytes(width))
+
+fn paint(cells: @&Cells, surface: @Surface) -> Option<Rect>
+    var renderer: Renderer = Renderer.new(Face.Small, Theme.dark())
+    renderer.render(cells, surface)
+
+# How many pixels of `surface` inside the cell at (col, row) are exactly `word`.
+fn count_in_cell(surface: @Surface, col: i64, row: i64, word: u32) -> i64
+    var n: i64 = 0
+    for y in row * CELL_H..(row + 1) * CELL_H
+        for x in col * CELL_W..(col + 1) * CELL_W
+            if surface.pixel(x, y) == word
+                n += 1
+    n
+
+# How many pixels inside the cell are touched at all: full or partial coverage.
+fn painted_in_cell(surface: @Surface, col: i64, row: i64) -> i64
+    var n: i64 = 0
+    for y in row * CELL_H..(row + 1) * CELL_H
+        for x in col * CELL_W..(col + 1) * CELL_W
+            if surface.pixel(x, y) != BG_WORD
+                n += 1
+    n
+
+# A grid `cols` by `rows` with the caret hidden, so a test paints cells only.
+fn blank(cols: i64, rows: i64) -> Cells
+    var cells: Cells = Cells.new(cols, rows)
+    cells.write("\e[?25l")
+    cells
+
+[[test]]
+fn test_row_bytes_rounds_each_row_up_to_64_bytes() -> i32
+    assert row_bytes(0) == 0, "no pixels, no bytes"
+    assert row_bytes(1) == 64, "one pixel still needs a 64-byte row"
+    assert row_bytes(16) == 64, "16 pixels are exactly 64 bytes"
+    assert row_bytes(17) == 128, "one past the row rounds up"
+    assert row_bytes(44) == 192, "176 bytes round up to 192"
+    0
+
+[[test]]
+fn test_first_render_paints_every_row_in_the_theme_background() -> i32
+    var cells: Cells = blank(2, 3)
+    var pixels: Vec<u8> = vec_zeroed<u8>(row_bytes(2 * CELL_W) * (3 * CELL_H))
+    let surface: Surface = make(@&cells, @pixels)
+    match paint(@&cells, @surface)
+        Some(rect) =>
+            assert rect.left() == 0, "damage starts at the surface's origin"
+            assert rect.top() == 0, "damage starts at the surface's origin"
+            assert rect.size().width == (2 * CELL_W) as u32, "the grid's width"
+            assert rect.size().height == (3 * CELL_H) as u32, "all three rows"
+        None =>
+            assert false, "a new grid has every row dirty"
+    assert surface.pixel(0, 0) == BG_WORD, "the top left is the theme background"
+    assert surface.pixel(2 * CELL_W - 1, 3 * CELL_H - 1) == BG_WORD, "and the bottom right"
+    0
+
+[[test]]
+fn test_a_later_render_paints_only_the_row_that_changed() -> i32
+    var cells: Cells = blank(2, 3)
+    var pixels: Vec<u8> = vec_zeroed<u8>(row_bytes(2 * CELL_W) * (3 * CELL_H))
+    let surface: Surface = make(@&cells, @pixels)
+    match paint(@&cells, @surface)
+        Some(_) => pass
+        None =>
+            assert false, "the first frame paints"
+    cells.write("\e[2;1HX")
+    match paint(@&cells, @surface)
+        Some(rect) =>
+            assert rect.top() == CELL_H as i32, "the damage starts at row 1"
+            assert rect.size().height == CELL_H as u32, "and covers one row"
+        None =>
+            assert false, "row 1 changed"
+    0
+
+[[test]]
+fn test_render_reports_no_damage_when_nothing_changed() -> i32
+    var cells: Cells = blank(2, 2)
+    var pixels: Vec<u8> = vec_zeroed<u8>(row_bytes(2 * CELL_W) * (2 * CELL_H))
+    let surface: Surface = make(@&cells, @pixels)
+    match paint(@&cells, @surface)
+        Some(_) => pass
+        None =>
+            assert false, "the first frame paints"
+    match paint(@&cells, @surface)
+        Some(_) =>
+            assert false, "a clean grid has nothing to paint"
+        None => pass
+    0
+
+[[test]]
+fn test_a_glyph_paints_ink_over_the_background() -> i32
+    var cells: Cells = blank(3, 1)
+    cells.write("A")
+    var pixels: Vec<u8> = vec_zeroed<u8>(row_bytes(3 * CELL_W) * CELL_H)
+    let surface: Surface = make(@&cells, @pixels)
+    let _rect: Option<Rect> = paint(@&cells, @surface)
+    let ink: i64 = painted_in_cell(@surface, 0, 0)
+    assert ink > 20, "the stem and bowl are ink, solid or anti-aliased"
+    assert ink < CELL_W * CELL_H, "the cut-outs stay background"
+    let next_cell: i64 = count_in_cell(@surface, 1, 0, BG_WORD)
+    assert next_cell == CELL_W * CELL_H, "the next cell is untouched"
+    0
+
+[[test]]
+fn test_reverse_video_swaps_the_cell_colours() -> i32
+    var cells: Cells = blank(2, 1)
+    cells.write("\e[7mA")
+    var pixels: Vec<u8> = vec_zeroed<u8>(row_bytes(2 * CELL_W) * CELL_H)
+    let surface: Surface = make(@&cells, @pixels)
+    let _rect: Option<Rect> = paint(@&cells, @surface)
+    let block: i64 = count_in_cell(@surface, 0, 0, INK_WORD)
+    assert block > CELL_W * CELL_H / 2, "the cell's background is the ink colour"
+    assert count_in_cell(@surface, 0, 0, BG_WORD) > 0, "the glyph is carved in the theme background"
+    0
+
+[[test]]
+fn test_underline_paints_the_bottom_row_of_the_cell() -> i32
+    var cells: Cells = blank(2, 1)
+    cells.write("\e[4mU")
+    var pixels: Vec<u8> = vec_zeroed<u8>(row_bytes(2 * CELL_W) * CELL_H)
+    let surface: Surface = make(@&cells, @pixels)
+    let _rect: Option<Rect> = paint(@&cells, @surface)
+    for x in 0..CELL_W
+        assert surface.pixel(x, CELL_H - 1) == INK_WORD, "the underline spans the cell"
+    0
+
+[[test]]
+fn test_the_visible_cursor_is_a_block_in_the_cell() -> i32
+    var cells: Cells = Cells.new(2, 1)
+    var pixels: Vec<u8> = vec_zeroed<u8>(row_bytes(2 * CELL_W) * CELL_H)
+    let surface: Surface = make(@&cells, @pixels)
+    let _rect: Option<Rect> = paint(@&cells, @surface)
+    assert surface.pixel(0, 0) == INK_WORD, "the caret cell is a solid block"
+    let rest: i64 = count_in_cell(@surface, 1, 0, BG_WORD)
+    assert rest == CELL_W * CELL_H, "the rest of the row is background"
+    0
+
+[[test]]
+fn test_a_blank_cell_is_not_painted() -> i32
+    var cells: Cells = blank(2, 1)
+    cells.write(" ")
+    var pixels: Vec<u8> = vec_zeroed<u8>(row_bytes(2 * CELL_W) * CELL_H)
+    let surface: Surface = make(@&cells, @pixels)
+    let _rect: Option<Rect> = paint(@&cells, @surface)
+    assert count_in_cell(@surface, 0, 0, BG_WORD) == CELL_W * CELL_H, "a space is the background"
+    0

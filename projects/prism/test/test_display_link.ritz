@@ -1,0 +1,496 @@
+# The display link: the display client library behind the terminal's seam.
+#
+# Each test drives the link over a scripted control channel whose frames
+# are encoded and decoded by the real display protocol, so a wrong opcode,
+# field order or state transition fails here rather than on a Harland
+# screen. Several cases run a real shell on a host pty.
+
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
+
+import api.display_client { ClientError }
+import api.display_protocol {
+    Configure, CreateBuffer, Focus, FrameCallback, Key, MOD_CTRL, MOD_SHIFT,
+    PROTOCOL_VERSION, Role, ServerMessage, Welcome,
+}
+import protocol.event { KeyCode }
+import term.app { TermApp, step }
+import term.display { DisplayError, DisplayEvent }
+import term.display_link {
+    ChannelError, DisplayLink, LinkError,
+}
+import term.font { Face }
+import term.terminal { spawn }
+import types.rect { Rect, Size }
+
+import test.support.term_link { MockChannel, MockMemory }
+
+const SURFACE_W: u32 = 640
+const SURFACE_H: u32 = 480
+const WAIT_MS: i64 = 5000
+const POLL_MS: i64 = 5
+const BG_WORD: u32 = 0xFF221F1E
+
+# A channel whose Welcome is already queued, so `open` completes.
+fn welcome_channel() -> MockChannel
+    var channel = MockChannel.new()
+    let _queued: bool = channel.deliver(
+        ServerMessage.Welcome(Welcome { client_id: 7, seat: "seat0" })
+    )
+    channel
+
+# The damaged area of the Attach frame at `index`, or a zero rect.
+fn attached_damage(channel: @&MockChannel, index: i64) -> Rect
+    match channel.sent_message(index)
+        Ok(msg) =>
+            match msg
+                ClientMessage.Attach(a) =>
+                    if a.damage.len() > 0
+                        return a.damage.get(0)
+                    Rect.zero()
+                _ => Rect.zero()
+        Err(_) => Rect.zero()
+
+# Open `link` as the terminal's surface; fails the calling test otherwise.
+[[test_helper]]
+fn opens(link: @&DisplayLink<MockChannel, MockMemory>, size: Size) -> bool
+    match link.open("prismterm", "term", Role.Fullscreen, size)
+        Ok(_) => true
+        Err(_) =>
+            assert false, "the handshake completes"
+            false
+
+[[test]]
+fn test_open_connects_and_creates_the_pane_surface() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    assert link.surface() == 1, "the client's first surface id"
+    let size: Size = link.size()
+    assert size.width == SURFACE_W, "the size the surface was created at"
+    assert size.height == SURFACE_H, "the height the surface was created at"
+    assert link.channel().sent_count() == 2, "Connect, then CreateSurface"
+    match link.channel().sent_message(0)
+        Ok(msg) =>
+            match msg
+                ClientMessage.Connect(c) =>
+                    assert c.version == PROTOCOL_VERSION, "the protocol version"
+                _ =>
+                    assert false, "a Connect first"
+        Err(_) =>
+            assert false, "the first frame decodes"
+    match link.channel().sent_message(1)
+        Ok(msg) =>
+            match msg
+                ClientMessage.CreateSurface(c) =>
+                    assert c.surface == 1, "the surface id the client chose"
+                    assert c.role == Role.Fullscreen, "the pane's role"
+                    assert c.width == SURFACE_W, "the surface width"
+                    assert c.height == SURFACE_H, "the surface height"
+                _ =>
+                    assert false, "a CreateSurface second"
+        Err(_) =>
+            assert false, "the second frame decodes"
+    0
+
+[[test]]
+fn test_a_configure_event_reaches_the_loop_and_is_acknowledged() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    let _queued: bool = link.channel().deliver(ServerMessage.Configure(Configure {
+        surface: 1, width: 800, height: 600, scale: 1, serial: 42,
+    }))
+    match link.poll()
+        Some(event) =>
+            match event
+                DisplayEvent.Configure(c) =>
+                    assert c.width == 800, "the surface width"
+                    assert c.height == 600, "the surface height"
+                    assert c.serial == 42, "the serial to ack"
+                _ =>
+                    assert false, "a Configure event"
+        None =>
+            assert false, "the Configure arrives"
+    let size: Size = link.size()
+    assert size.width == 800, "the size follows Configure"
+    assert size.height == 600, "the height follows Configure"
+    link.ack_configure(42)
+    assert link.channel().sent_count() == 3, "Connect, CreateSurface, AckConfigure"
+    match link.channel().sent_message(2)
+        Ok(msg) =>
+            match msg
+                ClientMessage.AckConfigure(a) =>
+                    assert a.serial == 42, "the Configure serial"
+                _ =>
+                    assert false, "an AckConfigure third"
+        Err(_) =>
+            assert false, "the third frame decodes"
+    0
+
+[[test]]
+fn test_acquire_returns_the_granted_buffer_and_commit_attaches_damage() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    let stride: u32 = memory.stride()
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    let _queued: bool = link.channel().deliver(ServerMessage.CreateBuffer(
+        CreateBuffer { buffer: 1, width: SURFACE_W, height: SURFACE_H, stride: stride }
+    ))
+    assert link.poll().is_none(), "a grant is not an event"
+    let buffer = match link.acquire()
+        Some(b) => b
+        None =>
+            assert false, "the granted buffer is idle to write"
+            return 1
+    assert buffer.id() == 1, "the granted id"
+    assert buffer.width() == SURFACE_W as i64, "the granted width"
+    assert buffer.height() == SURFACE_H as i64, "the granted height"
+    let damage: [1]Rect = [Rect.new(0, 0, SURFACE_W, SURFACE_H)]
+    match link.commit(buffer.id(), @damage)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the commit is accepted"
+    assert link.channel().sent_count() == 4, "Attach then Commit"
+    match link.channel().sent_message(2)
+        Ok(msg) =>
+            match msg
+                ClientMessage.Attach(a) =>
+                    assert a.surface == 1, "the committed surface"
+                    assert a.buffer == 1, "the committed buffer"
+                    assert a.damage.len() == 1, "one damage rect"
+                _ =>
+                    assert false, "an Attach first"
+        Err(_) =>
+            assert false, "the Attach frame decodes"
+    match link.channel().sent_message(3)
+        Ok(msg) =>
+            match msg
+                ClientMessage.Commit(surface) =>
+                    assert surface == 1, "the committed surface"
+                _ =>
+                    assert false, "a Commit second"
+        Err(_) =>
+            assert false, "the Commit frame decodes"
+    assert link.acquire().is_none(), "the compositor now owns the buffer"
+    0
+
+[[test]]
+fn test_a_release_makes_the_buffer_available_again() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    let stride: u32 = memory.stride()
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    let _granted: bool = link.channel().deliver(ServerMessage.CreateBuffer(
+        CreateBuffer { buffer: 1, width: SURFACE_W, height: SURFACE_H, stride: stride }
+    ))
+    let _drained: Option<DisplayEvent> = link.poll()
+    let buffer = match link.acquire()
+        Some(b) => b
+        None =>
+            assert false, "the buffer is idle"
+            return 1
+    let damage: [1]Rect = [Rect.new(0, 0, SURFACE_W, SURFACE_H)]
+    let _committed: bool = match link.commit(buffer.id(), @damage)
+        Ok(_) => true
+        Err(_) => false
+    let _released: bool = link.channel().deliver(ServerMessage.BufferRelease(1))
+    match link.poll()
+        Some(event) =>
+            match event
+                DisplayEvent.BufferRelease(id) =>
+                    assert id == 1, "the released buffer"
+                _ =>
+                    assert false, "a BufferRelease event"
+        None =>
+            assert false, "the release arrives"
+    assert link.acquire().is_some(), "the released buffer is idle again"
+    0
+
+[[test]]
+fn test_committing_an_ungranted_buffer_reports_no_buffer() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    let damage: [1]Rect = [Rect.new(0, 0, 1, 1)]
+    match link.commit(99, @damage)
+        Ok(_) =>
+            assert false, "buffer 99 was never granted"
+        Err(e) =>
+            match e
+                DisplayError.NoBuffer => pass
+                _ =>
+                    assert false, "an unknown buffer is NoBuffer"
+    0
+
+[[test]]
+fn test_a_commit_on_a_closed_channel_reports_closed() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    let stride: u32 = memory.stride()
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    let _granted: bool = link.channel().deliver(ServerMessage.CreateBuffer(
+        CreateBuffer { buffer: 1, width: SURFACE_W, height: SURFACE_H, stride: stride }
+    ))
+    let _drained: Option<DisplayEvent> = link.poll()
+    link.channel().refuse()
+    let damage: [1]Rect = [Rect.new(0, 0, SURFACE_W, SURFACE_H)]
+    match link.commit(1, @damage)
+        Ok(_) =>
+            assert false, "a closed channel cannot carry the commit"
+        Err(e) =>
+            match e
+                DisplayError.Closed => pass
+                _ =>
+                    assert false, "a closed channel is Closed"
+    0
+
+[[test]]
+fn test_a_close_event_stops_a_shell_loop() -> i32
+    let argv: [3]StrView = ["sh", "-c", "true"]
+    let terminal = match spawn("/bin/sh", @argv, 20, 2)
+        Ok(t) => t
+        Err(_) => return 0
+    var app: TermApp = TermApp.new(terminal, 20, 2, Face.Small)
+    let memory: MockMemory = MockMemory.new(1, 220, 46)
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(220, 46))
+    let _queued: bool = link.channel().deliver(ServerMessage.Close(1))
+    let _changed: bool = step<DisplayLink<MockChannel, MockMemory>>(@&app, @&link)
+    assert not app.running(), "Close ends the loop"
+    app.close()
+    0
+
+[[test]]
+fn test_a_key_event_types_on_the_pty() -> i32
+    let argv: [3]StrView = ["sh", "-c", "read line; echo got:$line"]
+    let terminal = match spawn("/bin/sh", @argv, 40, 6)
+        Ok(t) => t
+        Err(_) => return 0
+    var app: TermApp = TermApp.new(terminal, 40, 6, Face.Small)
+    let memory: MockMemory = MockMemory.new(1, 440, 138)
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(440, 138))
+    let _configured: bool = link.channel().deliver(ServerMessage.Configure(Configure {
+        surface: 1, width: 440, height: 138, scale: 1, serial: 1,
+    }))
+    let _h: bool = link.channel().deliver(ServerMessage.Key(Key {
+        code: 35, mods: 0, pressed: true, repeat: false,
+    }))
+    let _i: bool = link.channel().deliver(ServerMessage.Key(Key {
+        code: 23, mods: 0, pressed: true, repeat: false,
+    }))
+    let _enter: bool = link.channel().deliver(ServerMessage.Key(Key {
+        code: 28, mods: 0, pressed: true, repeat: false,
+    }))
+    let deadline: i64 = now_millis() + WAIT_MS
+    var seen: bool = false
+    while now_millis() < deadline and not seen
+        let _changed: bool = step<DisplayLink<MockChannel, MockMemory>>(@&app, @&link)
+        seen = app.cells().shows_line("got:hi")
+        if not seen
+            sleep_ms(POLL_MS)
+    assert seen, "the Key events reached the shell and it answered"
+    app.close()
+    0
+
+[[test]]
+fn test_a_frame_renders_into_the_granted_buffer_and_commits() -> i32
+    let argv: [3]StrView = ["sh", "-c", "printf ok"]
+    let terminal = match spawn("/bin/sh", @argv, 40, 4)
+        Ok(t) => t
+        Err(_) => return 0
+    var app: TermApp = TermApp.new(terminal, 40, 4, Face.Small)
+    let memory: MockMemory = MockMemory.new(1, 440, 92)
+    let stride: u32 = memory.stride()
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(440, 92))
+    # Let the shell write, then hand the pane a buffer and its size.
+    let deadline: i64 = now_millis() + WAIT_MS
+    while now_millis() < deadline and not app.cells().shows_line("ok")
+        let _changed: bool = app.pump()
+        sleep_ms(POLL_MS)
+    let _granted: bool = link.channel().deliver(ServerMessage.CreateBuffer(
+        CreateBuffer { buffer: 1, width: 440, height: 92, stride: stride }
+    ))
+    let _configured: bool = link.channel().deliver(ServerMessage.Configure(Configure {
+        surface: 1, width: 440, height: 92, scale: 1, serial: 2,
+    }))
+    let _changed: bool = step<DisplayLink<MockChannel, MockMemory>>(@&app, @&link)
+    # Connect, CreateSurface, AckConfigure, Attach, Commit.
+    assert link.channel().sent_count() == 5, "the frame was attached and committed"
+    let damaged: Rect = attached_damage(link.channel(), 3)
+    assert damaged.height > 0, "the commit carries the dirty rows"
+    var ink: i64 = 0
+    for y in 0..23
+        for x in 0..11
+            if link.memory().pixel(x, y) != BG_WORD
+                ink += 1
+    assert ink > 20, "the 'o' of 'ok' reached the granted pixels"
+    app.close()
+    0
+
+[[test]]
+fn test_set_title_sends_the_new_title() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    link.set_title("new title")
+    assert link.channel().sent_count() == 3, "Connect, CreateSurface, SetTitle"
+    match link.channel().sent_message(2)
+        Ok(msg) =>
+            match msg
+                ClientMessage.SetTitle(t) =>
+                    assert t.surface == 1, "the renamed surface"
+                    assert t.title.eq("new title"), "the new title"
+                _ =>
+                    assert false, "a SetTitle third"
+        Err(_) =>
+            assert false, "the SetTitle frame decodes"
+    0
+
+[[test]]
+fn test_a_key_carries_its_modifiers_and_names_its_code() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    let _queued: bool = link.channel().deliver(ServerMessage.Key(Key {
+        code: 35, mods: MOD_SHIFT | MOD_CTRL, pressed: true, repeat: false,
+    }))
+    match link.poll()
+        Some(event) =>
+            match event
+                DisplayEvent.Key(k) =>
+                    assert k.code == KeyCode.H, "the wire code names H"
+                    assert k.mods.any(), "the wire modifiers survive"
+                    assert k.pressed, "a press"
+                _ =>
+                    assert false, "a Key event"
+        None =>
+            assert false, "the Key arrives"
+    0
+
+[[test]]
+fn test_a_key_code_prism_has_no_name_for_is_dropped() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    let _unnamed: bool = link.channel().deliver(ServerMessage.Key(Key {
+        code: 0x9999, mods: 0, pressed: true, repeat: false,
+    }))
+    let _too_wide: bool = link.channel().deliver(ServerMessage.Key(Key {
+        code: 0x12345, mods: 0, pressed: true, repeat: false,
+    }))
+    assert link.poll().is_none(), "neither code names a Prism key"
+    0
+
+[[test]]
+fn test_focus_reaches_the_loop_only_for_this_surface() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    let _other: bool = link.channel().deliver(ServerMessage.Focus(Focus {
+        surface: 2, focused: true,
+    }))
+    assert link.poll().is_none(), "another surface's focus is ignored"
+    let _focused: bool = link.channel().deliver(ServerMessage.Focus(Focus {
+        surface: 1, focused: true,
+    }))
+    match link.poll()
+        Some(event) =>
+            match event
+                DisplayEvent.Focus(focused) =>
+                    assert focused, "this surface gained the keyboard"
+                _ =>
+                    assert false, "a Focus event"
+        None =>
+            assert false, "the Focus arrives"
+    0
+
+[[test]]
+fn test_a_frame_callback_reaches_the_loop_after_a_commit() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    let stride: u32 = memory.stride()
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    let _granted: bool = link.channel().deliver(ServerMessage.CreateBuffer(
+        CreateBuffer { buffer: 1, width: SURFACE_W, height: SURFACE_H, stride: stride }
+    ))
+    let _drained: Option<DisplayEvent> = link.poll()
+    let damage: [1]Rect = [Rect.new(0, 0, SURFACE_W, SURFACE_H)]
+    let _committed: bool = match link.commit(1, @damage)
+        Ok(_) => true
+        Err(_) => false
+    let serial: u32 = match link.channel().sent_message(2)
+        Ok(msg) =>
+            match msg
+                ClientMessage.Attach(a) => a.serial
+                _ => 0
+        Err(_) => 0
+    let _sampled: bool = link.channel().deliver(ServerMessage.FrameCallback(FrameCallback {
+        surface: 1, serial: serial,
+    }))
+    match link.poll()
+        Some(event) =>
+            match event
+                DisplayEvent.FrameCallback(echoed) =>
+                    assert echoed == serial, "the commit serial"
+                _ =>
+                    assert false, "a FrameCallback event"
+        None =>
+            assert false, "the FrameCallback arrives"
+    0
+
+[[test]]
+fn test_open_times_out_without_a_welcome() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(MockChannel.new(), memory)
+    assert link.acquire().is_none(), "no surface, no buffer"
+    match link.connect("prismterm", "term", Role.Fullscreen,
+                       Size.new(SURFACE_W, SURFACE_H), 2)
+        Ok(_) =>
+            assert false, "prismd never answered"
+        Err(e) =>
+            match e
+                LinkError.Timeout => pass
+                _ =>
+                    assert false, "an unanswered handshake times out"
+    0
+
+[[test]]
+fn test_open_reports_a_channel_that_cannot_send() -> i32
+    var channel = MockChannel.new()
+    channel.refuse()
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(channel, memory)
+    match link.connect("prismterm", "term", Role.Fullscreen,
+                       Size.new(SURFACE_W, SURFACE_H), 2)
+        Ok(_) =>
+            assert false, "a closed channel cannot open"
+        Err(e) =>
+            match e
+                LinkError.Channel(_) => pass
+                _ =>
+                    assert false, "a failed send is a channel error"
+    0
+
+[[test]]
+fn test_each_link_error_names_its_failure() -> i32
+    assert LinkError.NoServer.message().eq(
+        "no display: prismd has not granted this process a connection"
+    ), "no connection"
+    assert LinkError.Timeout.message().eq(
+        "no display: prismd did not answer the handshake"
+    ), "no welcome"
+    assert LinkError.Channel(ChannelError.Full).message().eq(
+        "no display: the connection to prismd failed"
+    ), "channel full"
+    assert LinkError.Channel(ChannelError.Closed).message().eq(
+        "no display: the connection to prismd failed"
+    ), "channel closed"
+    assert LinkError.Refused(ClientError.NotConnected).message().eq(
+        "no display: prismd refused the surface"
+    ), "refused"
+    0

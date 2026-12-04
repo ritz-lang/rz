@@ -1,0 +1,322 @@
+# The terminal process: a shell on a pty, its grid, and a display surface.
+#
+# The tests run a real `/bin/sh` on a host pty and the same `TermApp` the
+# prismterm process runs, with a mock display standing in for prismd. They
+# skip where the host has no pty. Each case is one promise from the task:
+# a shell echoes, `clear` works, a full-screen program owns the screen,
+# Ctrl-C reaches the pty, and a Configure resizes both the grid and the pty.
+
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
+
+import protocol.event { KeyCode, Modifiers }
+import term.app { TermApp, frame, handle, run, step }
+import term.display { DisplayEvent, KeyInput, SurfaceConfigure }
+import term.display_link { run_on_display }
+import term.font { Face }
+import term.screen { Cells }
+import term.terminal { spawn }
+
+import test.support.term_display { MockDisplay }
+
+const CELL_W: i64 = 11
+const CELL_H: i64 = 23
+const WAIT_MS: i64 = 5000
+const POLL_MS: i64 = 5
+const BG_WORD: u32 = 0xFF221F1E
+
+# `/bin/sh -c line` on a cols-by-rows pty as a TermApp, or None where this
+# host cannot open a pty (the test then skips).
+fn shell_app(line: StrView, cols: i64, rows: i64) -> Option<TermApp>
+    let argv: [3]StrView = ["sh", "-c", line]
+    match spawn("/bin/sh", @argv, cols, rows)
+        Ok(terminal) => Some(TermApp.new(terminal, cols, rows, Face.Small))
+        Err(_) => None
+
+fn press(code: KeyCode) -> KeyInput
+    KeyInput { code: code, mods: Modifiers.none(), pressed: true, repeat: false }
+
+fn ctrl(code: KeyCode) -> KeyInput
+    KeyInput { code: code, mods: Modifiers.none().with_ctrl(), pressed: true, repeat: false }
+
+# Pump the pty until `want` shows on some row, or the deadline passes.
+fn wait_for_line(app: @&TermApp, want: StrView) -> bool
+    let deadline: i64 = now_millis() + WAIT_MS
+    while now_millis() < deadline
+        let _changed: bool = app.pump()
+        if app.cells().shows_line(want)
+            return true
+        sleep_ms(POLL_MS)
+    false
+
+# Pump the pty until the shell closes it, then once more for its last bytes.
+fn wait_for_end(app: @&TermApp) -> bool
+    let deadline: i64 = now_millis() + WAIT_MS
+    while now_millis() < deadline
+        let _changed: bool = app.pump()
+        if app.terminal().ended()
+            let _last: bool = app.pump()
+            return true
+        sleep_ms(POLL_MS)
+    false
+
+# How many pixels of the granted buffer inside the first cell are not the
+# theme background.
+fn ink_in_first_cell(display: @MockDisplay) -> i64
+    var n: i64 = 0
+    for y in 0..CELL_H
+        for x in 0..CELL_W
+            if display.pixel(x, y) != BG_WORD
+                n += 1
+    n
+
+[[test]]
+fn test_a_line_typed_at_the_shell_comes_back() -> i32
+    var app: TermApp = match shell_app("read line; echo got:$line", 40, 6)
+        Some(a) => a
+        None => return 0
+    assert app.key(press(KeyCode.H)), "h types"
+    assert app.key(press(KeyCode.I)), "i types"
+    assert app.key(press(KeyCode.Enter)), "Enter submits the line"
+    assert wait_for_line(@&app, "got:hi"), "the shell echoes the line back"
+    app.close()
+    0
+
+[[test]]
+fn test_clear_erases_the_screen() -> i32
+    # The pause keeps the clear in a later read than the text, so the test
+    # can observe the row before it is erased.
+    var app: TermApp = match shell_app(
+        "printf 'abc\\n'; sleep 0.2; printf '\\033[2J\\033[H'", 40, 6
+    )
+        Some(a) => a
+        None => return 0
+    assert wait_for_line(@&app, "abc"), "the text arrives first"
+    assert wait_for_end(@&app), "the shell exits"
+    assert not app.cells().shows_line("abc"), "clear erased the text"
+    assert app.cells().at(0, 0) == ' ', "the cursor is home on a blank screen"
+    app.close()
+    0
+
+[[test]]
+fn test_a_full_screen_program_owns_the_alternate_screen() -> i32
+    var app: TermApp = match shell_app("printf '\\033[?1049h\\033[2J\\033[Hfull'", 40, 6)
+        Some(a) => a
+        None => return 0
+    assert wait_for_end(@&app), "the program exits"
+    assert app.cells().is_alt(), "1049 switched to the alternate screen"
+    assert app.cells().shows_line("full"), "the program's frame is shown"
+    app.close()
+    0
+
+[[test]]
+fn test_ctrl_c_reaches_the_pty_as_the_interrupt_byte() -> i32
+    var app: TermApp = match shell_app("stty raw -echo; head -c 1 | od -An -tx1 | tr -d ' '", 40, 6)
+        Some(a) => a
+        None => return 0
+    # Let `stty` put the slave in raw mode before the interrupt byte arrives;
+    # in canonical mode the line discipline would eat it instead.
+    sleep_ms(150)
+    assert app.key(ctrl(KeyCode.C)), "Ctrl-C sends a byte"
+    assert wait_for_line(@&app, "03"), "the slave received 0x03 and echoed it back"
+    app.close()
+    0
+
+[[test]]
+fn test_configure_resizes_the_grid_and_the_pty() -> i32
+    var app: TermApp = match shell_app("true", 80, 24)
+        Some(a) => a
+        None => return 0
+    app.configure(640, 480, 1)
+    assert app.cells().cols() == 58, "640 / 11 columns fit"
+    assert app.cells().rows() == 20, "480 / 23 rows fit"
+    match app.terminal().pty_size()
+        Some(ws) =>
+            assert ws.ws_col == 58, "the shell is told the new width"
+            assert ws.ws_row == 20, "the shell is told the new height"
+        None =>
+            assert false, "the master still reports a winsize"
+    app.close()
+    0
+
+[[test]]
+fn test_configure_at_scale_two_covers_the_same_surface_in_fewer_cells() -> i32
+    var app: TermApp = match shell_app("true", 80, 24)
+        Some(a) => a
+        None => return 0
+    app.configure(88, 92, 2)
+    assert app.cells().cols() == 4, "each cell is 22 pixels wide"
+    assert app.cells().rows() == 2, "each cell is 46 pixels tall"
+    app.close()
+    0
+
+[[test]]
+fn test_configure_clamps_an_empty_surface_to_one_cell() -> i32
+    var app: TermApp = match shell_app("true", 80, 24)
+        Some(a) => a
+        None => return 0
+    app.configure(0, 0, 0)
+    assert app.cells().cols() == 1, "a zero width keeps one column"
+    assert app.cells().rows() == 1, "a zero height keeps one row"
+    app.close()
+    0
+
+[[test]]
+fn test_a_configure_event_resizes_and_is_acknowledged() -> i32
+    var app: TermApp = match shell_app("true", 80, 24)
+        Some(a) => a
+        None => return 0
+    var display: MockDisplay = MockDisplay.new(640, 480)
+    let event: DisplayEvent = DisplayEvent.Configure(
+        SurfaceConfigure { width: 640, height: 480, scale: 1, serial: 9 }
+    )
+    assert handle(@&app, @&display, event), "a Configure changes the screen"
+    assert display.acked() == 9, "the grid resized before the ack"
+    assert app.cells().cols() == 58, "the grid follows the surface"
+    app.close()
+    0
+
+[[test]]
+fn test_a_frame_commits_the_whole_grid_and_its_pixels() -> i32
+    var app: TermApp = match shell_app("printf 'ok'", 40, 4)
+        Some(a) => a
+        None => return 0
+    assert wait_for_line(@&app, "ok"), "the shell wrote its output"
+    var display: MockDisplay = MockDisplay.new((40 * CELL_W) as u32, (4 * CELL_H) as u32)
+    assert frame(@&app, @&display), "the first frame commits"
+    assert display.commits() == 1, "one commit per frame"
+    assert display.damage().height == (4 * CELL_H) as u32, "every row was dirty"
+    assert ink_in_first_cell(@display) > 20, "the 'o' reached the buffer"
+    0
+
+[[test]]
+fn test_a_buffer_shorter_than_its_rows_is_not_written() -> i32
+    var app: TermApp = match shell_app("true", 20, 2)
+        Some(a) => a
+        None => return 0
+    var display: MockDisplay = MockDisplay.new((20 * CELL_W) as u32, (2 * CELL_H) as u32)
+    display.shrink(100)
+    assert not frame(@&app, @&display), "a short buffer is refused"
+    assert display.commits() == 0, "nothing is committed"
+    0
+
+[[test]]
+fn test_an_empty_buffer_is_not_written() -> i32
+    var app: TermApp = match shell_app("true", 20, 2)
+        Some(a) => a
+        None => return 0
+    var display: MockDisplay = MockDisplay.new(0, 0)
+    assert not frame(@&app, @&display), "a buffer with no size is refused"
+    assert display.commits() == 0, "nothing is committed"
+    0
+
+[[test]]
+fn test_a_buffer_narrower_than_its_width_is_not_written() -> i32
+    var app: TermApp = match shell_app("true", 20, 2)
+        Some(a) => a
+        None => return 0
+    var display: MockDisplay = MockDisplay.new((20 * CELL_W) as u32, (2 * CELL_H) as u32)
+    display.narrow_stride(64)
+    assert not frame(@&app, @&display), "a row too narrow for its width is refused"
+    assert display.commits() == 0, "nothing is committed"
+    0
+
+[[test]]
+fn test_a_release_makes_the_buffer_available_again() -> i32
+    var app: TermApp = match shell_app("printf 'x\\n'", 20, 2)
+        Some(a) => a
+        None => return 0
+    var display: MockDisplay = MockDisplay.new((20 * CELL_W) as u32, (2 * CELL_H) as u32)
+    assert frame(@&app, @&display), "the first frame commits"
+    assert not frame(@&app, @&display), "the compositor still owns the buffer"
+    assert wait_for_line(@&app, "x"), "the shell wrote a new row"
+    display.push(DisplayEvent.BufferRelease(1))
+    let _changed: bool = step(@&app, @&display)
+    assert display.commits() == 2, "the released buffer took the next frame"
+    assert not frame(@&app, @&display), "the newest buffer is now owned too"
+    0
+
+[[test]]
+fn test_close_stops_the_loop() -> i32
+    var app: TermApp = match shell_app("true", 20, 2)
+        Some(a) => a
+        None => return 0
+    var display: MockDisplay = MockDisplay.new(220, 46)
+    assert not handle(@&app, @&display, DisplayEvent.Close), "Close paints nothing"
+    assert not app.running(), "Close ends the loop"
+    app.close()
+    0
+
+[[test]]
+fn test_the_link_reports_when_no_connection_was_granted() -> i32
+    var app: TermApp = match shell_app("true", 20, 2)
+        Some(a) => a
+        None => return 0
+    match run_on_display(@&app)
+        Ok(_) =>
+            assert false, "this process holds no display connection"
+        Err(e) =>
+            assert e.message().eq(
+                "no display: prismd has not granted this process a connection"
+            ), "names the missing grant"
+    app.close()
+    0
+
+[[test]]
+fn test_stop_ends_a_shell_that_would_not_exit_by_itself() -> i32
+    var app: TermApp = match shell_app("sleep 60", 20, 2)
+        Some(a) => a
+        None => return 0
+    app.stop()
+    assert app.exited(), "the shell was killed and reaped"
+    0
+
+[[test]]
+fn test_a_configure_beyond_the_largest_grid_is_clamped() -> i32
+    var app: TermApp = match shell_app("true", 20, 2)
+        Some(a) => a
+        None => return 0
+    var display: MockDisplay = MockDisplay.new(220, 46)
+    let huge: SurfaceConfigure = SurfaceConfigure {
+        width: 0xFFFFFFFF, height: 0xFFFFFFFF, scale: 1, serial: 1
+    }
+    let _changed: bool = handle(@&app, @&display, DisplayEvent.Configure(huge))
+    assert app.cells().cols() == 240, "no grid wider than the session's largest"
+    assert app.cells().rows() == 120, "no grid taller than the session's largest"
+    app.close()
+    0
+
+[[test]]
+fn test_run_stops_the_shell_when_the_server_closes_the_surface() -> i32
+    var app: TermApp = match shell_app("sleep 60", 20, 2)
+        Some(a) => a
+        None => return 0
+    var display: MockDisplay = MockDisplay.new(220, 46)
+    display.push(DisplayEvent.Close)
+    run(@&app, @&display)
+    assert app.exited(), "the shell was stopped and reaped"
+    0
+
+[[test]]
+fn test_run_returns_when_the_shell_exits() -> i32
+    var app: TermApp = match shell_app("true", 20, 2)
+        Some(a) => a
+        None => return 0
+    var display: MockDisplay = MockDisplay.new(220, 46)
+    run(@&app, @&display)
+    assert app.exited(), "the shell exited and was reaped"
+    0
+
+[[test]]
+fn test_a_key_release_does_not_type() -> i32
+    var app: TermApp = match shell_app("true", 20, 2)
+        Some(a) => a
+        None => return 0
+    let release: KeyInput = KeyInput {
+        code: KeyCode.H, mods: Modifiers.none(), pressed: false, repeat: false
+    }
+    assert not app.key(release), "only a press types"
+    app.close()
+    0

@@ -1,0 +1,117 @@
+# A scripted display channel and buffer source for the display link tests.
+#
+# `MockChannel` is both ends of the control channel: the test queues server
+# frames for the link to poll, and decodes the frames the link sent. The
+# channel only carries bytes, so the real display protocol codec runs on
+# both sides, exactly as it does against prismd.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from_bytes }
+
+import api.display_buffer { stride_for }
+import api.display_protocol {
+    ClientMessage, MAX_CONTROL_MESSAGE, ProtocolError, ServerMessage,
+    client_decode, server_encode,
+}
+import term.display_link { BufferSource, ChannelError, FrameChannel }
+
+# Both ends of one control channel: queued server frames and sent client
+# frames.
+pub struct MockChannel
+    from_server: Vec<String>    # frames the link will poll, in order
+    sent: Vec<String>           # frames the link has sent, in order
+    next: i64                   # the next queued server frame
+    fail: bool                  # every send fails, as a closed channel does
+
+impl MockChannel
+    # A channel with nothing queued either way.
+    pub fn new() -> MockChannel
+        MockChannel {
+            from_server: vec_new<String>(),
+            sent: vec_new<String>(),
+            next: 0,
+            fail: false,
+        }
+
+    # Queue `msg` as the next frame the link polls. False when the message
+    # cannot be encoded.
+    pub fn deliver(self: @&MockChannel, msg: ServerMessage) -> bool
+        var out: [MAX_CONTROL_MESSAGE]u8
+        let n: i64 = match server_encode(msg, @out)
+            Ok(n) => n
+            Err(_) => return false
+        let bytes: [u8] = @out
+        self.from_server.push(string_from_bytes(bytes[0..n]))
+
+    # Make every send fail, as a channel the peer closed would.
+    pub fn refuse(self: @&MockChannel)
+        self.fail = true
+
+    # How many frames the link has sent.
+    pub fn sent_count(self: @MockChannel) -> i64
+        self.sent.len()
+
+    # The `index`th frame the link sent, decoded as the server sees it.
+    pub fn sent_message(self: @&MockChannel,
+                        index: i64) -> Result<ClientMessage, ProtocolError>
+        let frame: @String = @*self.sent.get_ptr(index)
+        client_decode(frame.as_view().as_bytes())
+
+impl FrameChannel for MockChannel
+    fn send(self: @&MockChannel, frame: [u8]) -> Result<(), ChannelError>
+        if self.fail
+            return Err(ChannelError.Closed)
+        self.sent.push(string_from_bytes(frame))
+        Ok(())
+
+    fn poll(self: @&MockChannel, frame: [u8]) -> Option<i64>
+        if self.next >= self.from_server.len()
+            return None
+        let queued: @String = @*self.from_server.get_ptr(self.next)
+        let n: i64 = if queued.len() < frame.len then queued.len() else frame.len
+        for i in 0..n
+            frame[i] = queued.get(i)
+        self.next += 1
+        Some(n)
+
+# The shared memory prismd granted for one buffer, sized from its width
+# with the protocol's stride.
+pub struct MockMemory
+    id: u32
+    stride: u32
+    pixels: Vec<u8>
+
+impl MockMemory
+    # A zeroed mapping for buffer `id`, `width` by `height`.
+    pub fn new(id: u32, width: u32, height: u32) -> MockMemory
+        let stride: u32 = match stride_for(width)
+            Ok(s) => s
+            Err(_) => 0
+        MockMemory {
+            id: id,
+            stride: stride,
+            pixels: vec_zeroed<u8>(stride as i64 * height as i64),
+        }
+    # The stride the granted buffer has.
+    pub fn stride(self: @MockMemory) -> u32
+        self.stride
+
+    # The premultiplied RGBA8888 word at (x, y).
+    pub fn pixel(self: @MockMemory, x: i64, y: i64) -> u32
+        let at: i64 = y * self.stride as i64 + x * 4
+        if at < 0 or at + 3 >= self.pixels.len()
+            return 0
+        let r: u32 = self.pixels.get(at) as u32
+        let g: u32 = self.pixels.get(at + 1) as u32
+        let b: u32 = self.pixels.get(at + 2) as u32
+        let a: u32 = self.pixels.get(at + 3) as u32
+        r | (g << 8) | (b << 16) | (a << 24)
+
+impl BufferSource for MockMemory
+    fn map(self: @&MockMemory, id: u32) -> Option<Span<u8>>
+        if id == self.id
+            return Some(span_from_vec(@self.pixels))
+        None

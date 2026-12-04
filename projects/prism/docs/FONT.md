@@ -10,7 +10,7 @@ small frame and on a desktop monitor.
 | 1280 or under | small | 16px | 11x23 | — |
 | above 1280 | large | 18px | 12x26 | 129x32 at 1600x900, 156x39 at 1920x1080 |
 
-`LARGE_AT` in `src/session/font.ritz` is the switch. A screen wider than it
+`LARGE_AT` in `src/term/font.ritz` is the switch. A screen wider than it
 draws the large face; the boot's 1600x900 GOP mode and a 1920x1080 desktop
 both do.
 
@@ -24,7 +24,7 @@ font's metrics and derives it:
   so a descender never touches the next row.
 
 The baked cells are `FONT_CELL_W_*` / `FONT_CELL_H_*` in
-`src/session/font_data.ritz`, next to the coverage tables. Every glyph of a
+`src/term/font_data.ritz`, next to the coverage tables. Every glyph of a
 face is rasterised into that one cell, so the grid is dense: no cell carries
 padding a screen could spend on another column.
 
@@ -48,7 +48,7 @@ The size is a bake-time choice, not a runtime setting:
 for the small face.
 
 The coverage is 16 levels, two pixels per byte, high nibble first, row-major;
-`session/font.ritz` reads it, and both `tools/render_preview.py --session`
+`term/font.ritz` reads it, and both `tools/render_preview.py --session`
 and Indium's boot screendump decoder follow the same tables and cell metrics.
 A preview at a given frame size is one command:
 

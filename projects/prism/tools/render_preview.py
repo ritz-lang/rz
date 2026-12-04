@@ -6,7 +6,7 @@ Two renderers live here:
   * ``--session`` draws the Prism session (the PT4 canvas and terminal tile)
     pixel for pixel: the geometry and colours are read from the Ritz sources
     (``src/session/tile.ritz``, ``desk.ritz``) and the glyphs from the baked
-    coverage in ``src/session/font_data.ritz``. It needs only the standard
+    coverage in ``src/term/font_data.ritz``. It needs only the standard
     library and writes ``output/session_preview.ppm`` and ``.png``.
 
   * the default mode renders a font sample sheet of the text pipeline, which
@@ -87,7 +87,7 @@ class Session:
                       max(tw - 2 * self.pad, 0), max(th - 2 * self.pad, 0))
 
         # The face a screen width draws with, at 1:1: the same choice
-        # session/font.ritz makes.
+        # term/font.ritz makes.
         self.large_at = int(re.search(r"pub const LARGE_AT: i64 = (\d+)", font).group(1))
         self.face = "LARGE" if width > self.large_at else "SMALL"
         self.font_w = c[f"FONT_CELL_W_{self.face}"]
