@@ -1,0 +1,212 @@
+# prof_abi.frame: a profile drain as console lines, so it survives COM1.
+#
+# The guest's drainer writes each batch of sample records as one text line
+# on its console; the host collector picks those lines out of the captured
+# serial log, whatever else the kernel and other programs printed around
+# them. Every line is
+#
+#     @prof <body> <check>
+#
+# where <check> is the FNV-1a 32 of everything before its separating space,
+# as 8 lowercase hex digits, so a line that another write cut into or a
+# console mangled is refused, never misread. The bodies:
+#
+#     begin <pid> <timer|pmu>       a session on <pid> starts
+#     data <seq> <hex>              up to FRAME_RECORDS 32-byte records;
+#                                   <seq> counts data lines from 0
+#     end <frames> <dropped>        <frames> data lines were sent; the
+#                                   kernel's ring dropped <dropped> samples
+#
+# A console that ends lines with CR LF is fine: one trailing CR is ignored.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView, SplitPair }
+import prof_abi.sample { SampleKind, SAMPLE_WIRE_LEN }
+import prof_abi.report { TextBuf }
+
+# Records per data line: 256 hex digits, a line well under a console's width
+# limits and short enough that one write is rarely interleaved.
+pub const FRAME_RECORDS: i64 = 4
+pub const FRAME_BYTES: i64 = FRAME_RECORDS * SAMPLE_WIRE_LEN
+
+const PREFIX: StrView = "@prof "
+const CHECK_DIGITS: i64 = 8
+const FNV_OFFSET: u32 = 0x811c9dc5
+const FNV_PRIME: u32 = 0x01000193
+const NIBBLE_BITS: u32 = 4
+const NIBBLE_MASK: u32 = 0xf
+const HEX: StrView = "0123456789abcdef"
+const CR: u8 = 13
+
+# Why a console line is not a frame the collector can use.
+pub enum FrameError: u8
+    NotFrame = 1        # not a profile line at all: other console output
+    BadCheck = 2        # a profile line whose check does not match: damaged
+    Malformed = 3       # a field that does not parse, or a part record
+    Oversize = 4        # more records than a frame (or the caller's buffer) holds
+
+# One parsed line.
+pub enum Frame
+    Begin
+        pid: u32
+        kind: SampleKind
+    Data
+        seq: u64
+        len: i64        # bytes of whole records written to the caller's buffer
+    End
+        frames: u64
+        dropped: u64
+
+# The FNV-1a 32 hash of `text`: the line check.
+pub fn frame_check(text: StrView) -> u32
+    var h: u32 = FNV_OFFSET
+    for b in text
+        h = (h ^ (b as u32)) *% FNV_PRIME
+    h
+
+# `@prof begin <pid> <kind> <check>\n`.
+pub fn encode_begin(pid: u32, kind: SampleKind, out: @&TextBuf)
+    let start: i64 = out.len
+    out.push(PREFIX)
+    out.push("begin ")
+    out.push_dec(pid as u64)
+    out.push(" ")
+    out.push(kind.name())
+    finish_line(out, start)
+
+# `@prof data <seq> <hex> <check>\n` for `records`, whole records only: a
+# part record or an empty run is Malformed, more than FRAME_RECORDS is
+# Oversize, and nothing is written for either.
+pub fn encode_data(seq: u64, records: [u8], out: @&TextBuf) -> Result<(), FrameError>
+    if records.len == 0 or records.len % SAMPLE_WIRE_LEN != 0
+        return Err(FrameError.Malformed)
+    if records.len > FRAME_BYTES
+        return Err(FrameError.Oversize)
+    let start: i64 = out.len
+    out.push(PREFIX)
+    out.push("data ")
+    out.push_dec(seq)
+    out.push(" ")
+    for b in records
+        out.push_byte(HEX.get((b >> 4) as i64))
+        out.push_byte(HEX.get((b & 0xf) as i64))
+    finish_line(out, start)
+    Ok(())
+
+# `@prof end <frames> <dropped> <check>\n`.
+pub fn encode_end(frames: u64, dropped: u64, out: @&TextBuf)
+    let start: i64 = out.len
+    out.push(PREFIX)
+    out.push("end ")
+    out.push_dec(frames)
+    out.push(" ")
+    out.push_dec(dropped)
+    finish_line(out, start)
+
+# The frame `line` holds (no newline; one trailing CR is ignored). A data
+# frame's records are decoded into the start of `payload`.
+pub fn parse_frame(line: StrView, payload: [u8]) -> Result<Frame, FrameError>
+    let text: StrView = if line.ends_with("\r") then line.take(line.len - 1) else line
+    if not text.starts_with(PREFIX)
+        return Err(FrameError.NotFrame)
+    let body_end: i64 = text.len - CHECK_DIGITS - 1
+    if body_end <= PREFIX.len or text.get(body_end) != ' '
+        return Err(FrameError.Malformed)
+    let check: u32 = parse_check(text.skip(body_end + 1))?
+    if frame_check(text.take(body_end)) != check
+        return Err(FrameError.BadCheck)
+    let body: StrView = text.slice(PREFIX.len, body_end)
+    let w: SplitPair = split_word(body)?
+    if w.before.eq("begin")
+        return parse_begin(w.after)
+    if w.before.eq("data")
+        return parse_data(w.after, payload)
+    if w.before.eq("end")
+        return parse_end(w.after)
+    Err(FrameError.Malformed)
+
+fn kind_named(name: StrView) -> Result<SampleKind, FrameError>
+    if name.eq(SampleKind.Timer.name())
+        return Ok(SampleKind.Timer)
+    if name.eq(SampleKind.Pmu.name())
+        return Ok(SampleKind.Pmu)
+    Err(FrameError.Malformed)
+
+# Append the check of the line begun at `start`, and its newline.
+fn finish_line(out: @&TextBuf, start: i64)
+    let all: StrView = out.text()
+    let check: u32 = frame_check(all.skip(start))
+    out.push(" ")
+    var shift: u32 = (CHECK_DIGITS as u32 - 1) * NIBBLE_BITS
+    for _ in 0..CHECK_DIGITS
+        out.push_byte(HEX.get(((check >> shift) & NIBBLE_MASK) as i64))
+        shift = shift -% NIBBLE_BITS
+    out.push("\n")
+
+# The word before the first space and the text after it, or the whole text
+# and nothing when it has no space.
+fn split_word(text: StrView) -> Result<SplitPair, FrameError>
+    if text.len == 0
+        return Err(FrameError.Malformed)
+    match text.split_once(' ')
+        Some(p) => Ok(p)
+        None => Ok(SplitPair { before: text, after: text.skip(text.len) })
+
+fn parse_u64(text: StrView) -> Result<u64, FrameError>
+    match text.parse_i64()
+        Some(n) =>
+            if n < 0 or text.get(0) == '+' or text.get(0) == '-'
+                return Err(FrameError.Malformed)
+            Ok(n as u64)
+        None => Err(FrameError.Malformed)
+
+fn hex_value(c: u8) -> Option<u8>
+    if c >= '0' and c <= '9'
+        return Some(c - '0')
+    if c >= 'a' and c <= 'f'
+        return Some(c - 'a' + 10)
+    None
+
+fn parse_check(text: StrView) -> Result<u32, FrameError>
+    if text.len != CHECK_DIGITS
+        return Err(FrameError.Malformed)
+    var v: u32 = 0
+    for c in text
+        match hex_value(c)
+            Some(d) => v = (v << NIBBLE_BITS) | d as u32
+            None => return Err(FrameError.Malformed)
+    Ok(v)
+
+fn parse_begin(rest: StrView) -> Result<Frame, FrameError>
+    let w: SplitPair = split_word(rest)?
+    let pid: u64 = parse_u64(w.before)?
+    if pid > 0xffff_ffff
+        return Err(FrameError.Malformed)
+    let kind: SampleKind = kind_named(w.after)?
+    Ok(Frame.Begin { pid: pid as u32, kind: kind })
+
+fn parse_data(rest: StrView, payload: [u8]) -> Result<Frame, FrameError>
+    let w: SplitPair = split_word(rest)?
+    let seq: u64 = parse_u64(w.before)?
+    let hex: StrView = w.after
+    if hex.len == 0 or hex.len % (2 * SAMPLE_WIRE_LEN) != 0
+        return Err(FrameError.Malformed)
+    let len: i64 = hex.len / 2
+    if len > FRAME_BYTES or len > payload.len
+        return Err(FrameError.Oversize)
+    for i in 0..len
+        let hi: u8 = match hex_value(hex.get(2 * i))
+            Some(d) => d
+            None => return Err(FrameError.Malformed)
+        let lo: u8 = match hex_value(hex.get(2 * i + 1))
+            Some(d) => d
+            None => return Err(FrameError.Malformed)
+        payload[i] = (hi << 4) | lo
+    Ok(Frame.Data { seq: seq, len: len })
+
+fn parse_end(rest: StrView) -> Result<Frame, FrameError>
+    let w: SplitPair = split_word(rest)?
+    let frames: u64 = parse_u64(w.before)?
+    let dropped: u64 = parse_u64(w.after)?
+    Ok(Frame.End { frames: frames, dropped: dropped })

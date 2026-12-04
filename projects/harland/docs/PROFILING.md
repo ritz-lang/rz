@@ -11,7 +11,9 @@ went through (caller -> callee edges). `rdb` consumes the same samples.
 | Sample record, wire form, drop-counting ring, counters, text renderer | `prof_abi/` (host-tested, no heap) | done |
 | Session (owner, target, drain), CPUID leaf 0xA decode, counter MSR values | `prof_abi/src/session.ritz`, `pmu.ritz` | done |
 | Kernel sampler: timer tick and PMU overflow into the session, start/stop/drain syscalls | `kernel/src/prof/sampler.ritz`, `kernel/src/syscall/runtime/prof.ritz` | done |
-| Drain over COM1 or a file, host collector, callgrind-format output using DWARF line info | host tool | follows |
+| Console frames (`@prof` lines) and the host's collector | `prof_abi/src/frame.ritz`, `collect.ritz` | done |
+| `/bin/prof`: run a program, drain its samples onto the console | `indium/user/prof.ritz`, over `ritzlib.profiler` | done |
+| `rprof`: the report and callgrind output, named by symbols and DWARF lines | `rdb/src/rprof.ritz`, `rdb/lib/profile.ritz` | done |
 
 ## The sample
 
@@ -60,6 +62,35 @@ bound.
 `TextBuf`, ranked by hits (ties keep table order, so output is
 deterministic), naming addresses `symbol+0xoff` from a start-sorted symbol
 table and falling back to bare hex.
+
+## Getting a profile off the machine
+
+`prof PATH [ARG...]` starts PATH, profiles it, drains the session every
+20 ms while it runs (the 256-slot ring fills in 2.5 s of 100 Hz ticks) and
+writes each batch on its console, which is COM1. A batch is one text line,
+so it survives a serial log shared with the kernel's own output:
+
+    @prof begin <pid> <timer|pmu> <check>
+    @prof data <seq> <hex of up to 4 records> <check>
+    @prof end <data lines sent> <samples the ring dropped> <check>
+
+`<check>` is the FNV-1a 32 of the line before it, so a line another write
+cut into is refused rather than misread. prof exits with the program's
+status.
+
+On the host, `rprof PROGRAM.elf LOG` (projects/rdb) picks the frames out of
+the captured log, folds them into a `Profile` and names each address by
+PROGRAM's functions and DWARF source lines, less Harland's load address
+(`--base` to change it). It prints the hottest functions, source lines and
+call edges, with what the wire lost (frames that never arrived, damaged
+lines) and what the kernel dropped; `--callgrind FILE` writes the same
+counts in callgrind's format (`positions: line`, `events: Samples`) for
+`callgrind_annotate` or KCachegrind.
+
+`tools/test_prof_boot.sh` is the end-to-end check: it boots with
+`-- run=/bin/prof /test/prof_target`, then runs rprof on the serial log
+and expects prof_target's `hot_loop`, at a line of `prof_target.ritz`, at
+the top, every frame delivered, and a callgrind cost under `fn=hot_loop`.
 
 ## Hardware and QEMU
 

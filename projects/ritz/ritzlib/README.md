@@ -143,6 +143,7 @@ pub fn main() -> i32
 | `path_norm.ritz` | `ritzlib.path_norm` | lexical path normalisation into a caller's buffer |
 | `pcm.ritz` | `ritzlib.pcm` | PCM playback on the HD Audio output, as a Result |
 | `process.ritz` | `ritzlib.process` | Process spawning and I/O |
+| `profiler.ritz` | `ritzlib.profiler` | sample a process's CPU time with the kernel's profiler (Harland) |
 | `ptr.ritz` | `ritzlib.ptr` | reads through a raw pointer that take ownership |
 | `rand.ritz` | `ritzlib.rand` | seedable pseudo-random generators, not a CSPRNG |
 | `random.ritz` | `ritzlib.random` | the OS CSPRNG, getrandom(2), as a Result |
