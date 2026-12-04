@@ -1,14 +1,390 @@
 # syntax/lang_python.ritz - Python's lexical colors.
 #
-# The registry's interface (syntax/langs.ritz); the full lexer lands next.
+# Keywords, builtins, decorators, numbers, comments, and strings with any
+# prefix (r, b, u, f and their pairs), their escapes and an f-string's
+# replacement fields, whose expressions are lexed as code. A triple-quoted
+# string can span lines: LineState.mode says which one is open. Like the Ritz
+# lexer it never fails: what it doesn't recognize is plain text.
+#
+#   var st = line_state_new()
+#   lex_python_line("s = f'{n:>4}'  # pad", @&st, @&toks)
+#   # String [4, 6), Escape [6, 7), Number [10, 11), Escape [11, 12), ...
 
 import ritzlib.gvec
+import ritzlib.option { Option }
 import ritzlib.strview { StrView }
 
 import syntax.lexer { Kind, LineState, Token }
 
-# Append `line`'s tokens to `out`; `state` is what the previous line left open.
+# ============================================================================
+# Words
+# ============================================================================
+
+# The reserved words. The soft keywords `match` and `case` are is_soft_keyword's.
+const PYTHON_KEYWORDS: [32]StrView = [
+    "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif",
+    "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda",
+    "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"
+]
+
+# Colored as literals: the constants the language names.
+const PYTHON_LITERALS: [6]StrView = [
+    "True", "False", "None", "NotImplemented", "Ellipsis", "__debug__"
+]
+
+# Colored as types: the builtin functions, types and exceptions.
+const PYTHON_BUILTINS: [125]StrView = [
+    "abs", "aiter", "all", "anext", "any", "ascii", "bin", "bool", "breakpoint", "bytearray",
+    "bytes", "callable", "chr", "classmethod", "compile", "complex", "delattr", "dict", "dir",
+    "divmod", "enumerate", "eval", "exec", "filter", "float", "format", "frozenset", "getattr",
+    "globals", "hasattr", "hash", "help", "hex", "id", "input", "int", "isinstance",
+    "issubclass", "iter", "len", "list", "locals", "map", "max", "memoryview", "min", "next",
+    "object", "oct", "open", "ord", "pow", "print", "property", "range", "repr", "reversed",
+    "round", "set", "setattr", "slice", "sorted", "staticmethod", "str", "sum", "super",
+    "tuple", "type", "vars", "zip", "__import__", "BaseException", "BaseExceptionGroup",
+    "Exception", "ExceptionGroup", "ArithmeticError", "AssertionError", "AttributeError",
+    "BlockingIOError", "BrokenPipeError", "BufferError", "ConnectionError",
+    "ConnectionRefusedError", "ConnectionResetError", "EOFError", "FileExistsError",
+    "FileNotFoundError", "FloatingPointError", "GeneratorExit", "ImportError", "IndexError",
+    "InterruptedError", "IsADirectoryError", "KeyError", "KeyboardInterrupt", "LookupError",
+    "MemoryError", "ModuleNotFoundError", "NameError", "NotADirectoryError",
+    "NotImplementedError", "OSError", "OverflowError", "PermissionError", "ProcessLookupError",
+    "RecursionError", "ReferenceError", "RuntimeError", "StopAsyncIteration", "StopIteration",
+    "SyntaxError", "SystemError", "SystemExit", "TabError", "TimeoutError", "TypeError",
+    "UnboundLocalError", "UnicodeDecodeError", "UnicodeEncodeError", "UnicodeError",
+    "ValueError", "ZeroDivisionError", "Warning", "DeprecationWarning", "UserWarning"
+]
+
+# How the identifier `w` is colored, or None for a plain name.
+fn python_word_kind(w: StrView) -> Option<Kind>
+    for k in PYTHON_KEYWORDS
+        if k.eq(w)
+            return Some(Kind.Keyword)
+    for l in PYTHON_LITERALS
+        if l.eq(w)
+            return Some(Kind.Literal)
+    for b in PYTHON_BUILTINS
+        if b.eq(w)
+            return Some(Kind.Type)
+    None
+
+# `match` and `case` are keywords only as a statement's first word, on a line
+# that ends its header with `:`; elsewhere they are names (`m = re.match(s)`).
+fn is_soft_keyword(line: StrView, start: i64, w: StrView) -> bool
+    if not (w.eq("match") or w.eq("case"))
+        return false
+    if not line.take(start).trim().is_empty()
+        return false
+    let code = line.take(line.find_byte('#')).trim_end()
+    code.ends_with(":")
+
+# ============================================================================
+# Byte classes
+# ============================================================================
+
+fn is_digit(c: u8) -> bool
+    c >= '0' and c <= '9'
+
+fn is_ident_start(c: u8) -> bool
+    (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' or c >= 0x80
+
+fn is_ident(c: u8) -> bool
+    is_ident_start(c) or is_digit(c)
+
+fn is_quote(c: u8) -> bool
+    c == '"' or c == '\''
+
+fn lower(c: u8) -> u8
+    if c >= 'A' and c <= 'Z' then c + ('a' - 'A') else c
+
+# The byte at s[i], or 0 past the end (0 is in no class above).
+fn at(s: StrView, i: i64) -> u8
+    if i >= 0 and i < s.len() then s.get(i) else 0
+
+# ============================================================================
+# Strings
+# ============================================================================
+
+# A string literal's form: what ends it and what its body means.
+struct Quoting
+    quote: u8           # '"' or '\''
+    triple: bool
+    raw: bool           # no escapes
+    fmt: bool           # an f-string: `{...}` fields
+
+# The number of open-string forms LineState.mode can name, after 0 (none).
+const OPEN_FORMS: u8 = 8
+
+impl Quoting
+    # This triple-quoted string as a LineState.mode, 1 ..= OPEN_FORMS.
+    fn mode(self: @Quoting) -> u8
+        var m: u8 = 1
+        if self.quote == '\''
+            m += 1
+        if self.raw
+            m += 2
+        if self.fmt
+            m += 4
+        m
+
+# The triple-quoted string LineState.mode `m` says is open, if any.
+fn open_quoting(m: u8) -> Option<Quoting>
+    if m == 0 or m > OPEN_FORMS
+        return None
+    let bits = m - 1
+    let quote: u8 = if (bits & 1) == 1 then '\'' else '"'
+    Some(Quoting { quote: quote, triple: true, raw: (bits & 2) == 2, fmt: (bits & 4) == 4 })
+
+# True when `p` is a string prefix: r, u, b, f, or r with b or f, any case.
+fn is_prefix(p: StrView) -> bool
+    if p.len() == 1
+        let c = lower(p.get(0))
+        return c == 'r' or c == 'u' or c == 'b' or c == 'f'
+    if p.len() != 2
+        return false
+    let a = lower(p.get(0))
+    let b = lower(p.get(1))
+    (a == 'r' and (b == 'b' or b == 'f')) or (b == 'r' and (a == 'b' or a == 'f'))
+
+# Where a string body scan stopped.
+struct Scanned
+    end: i64            # after the closing quote, or the line's end
+    open: bool          # a triple-quoted string still open at the line's end
+
+# The bytes a `\` escape at `i` covers: `\x41`, `é`, `\N{DASH}`, `\101`,
+# `\n`; a `\` at the line's end covers itself.
+fn escape_len(line: StrView, i: i64) -> i64
+    let c = at(line, i + 1)
+    var n: i64 = 2
+    if c == 'x'
+        n = 4
+    else if c == 'u'
+        n = 6
+    else if c == 'U'
+        n = 10
+    else if c == 'N' and at(line, i + 2) == '{'
+        let close = line.skip(i).find_byte('}')
+        n = if close < line.len() - i then close + 1 else line.len() - i
+    else if c >= '0' and c <= '7'
+        while n < 4 and at(line, i + n) >= '0' and at(line, i + n) <= '7'
+            n += 1
+    else if c == 0
+        n = 1
+    if i + n > line.len() then line.len() - i else n
+
+fn push(out: @&Vec<Token>, start: i64, end: i64, kind: Kind)
+    if end > start
+        out.push(Token { start: start, len: end - start, kind: kind })
+
+# True when the string `q` closes at `i`.
+fn closes_at(line: StrView, i: i64, q: @Quoting) -> bool
+    if at(line, i) != q.quote
+        return false
+    not q.triple or (at(line, i + 1) == q.quote and at(line, i + 2) == q.quote)
+
+# The end of the f-string field whose `{` is at `open`: its matching `}`, or
+# where the string closes or the line ends when it has none. Quoted text in
+# the expression is skipped, so a `}` in it ends nothing.
+fn field_end(line: StrView, open: i64, q: @Quoting) -> i64
+    var depth: i64 = 1
+    var j: i64 = open + 1
+    while j < line.len()
+        let c = line.get(j)
+        if closes_at(line, j, q)
+            return j
+        if is_quote(c)
+            let close = line.skip(j + 1).find_byte(c)
+            j = if j + 1 + close < line.len() then j + 1 + close else line.len() - 1
+        else if c == '{'
+            depth += 1
+        else if c == '}'
+            depth -= 1
+            if depth == 0
+                return j
+        j += 1
+    line.len()
+
+# Lex a string body from `from` to its close: String runs from `start`,
+# split by its escapes, and by an f-string's fields: `{{`/`}}` and a field's
+# braces are Escapes, its expression is code.
+fn string_body(line: StrView, start: i64, from: i64, q: @Quoting, out: @&Vec<Token>) -> Scanned
+    var run = start
+    var i = from
+    while i < line.len()
+        let c = line.get(i)
+        if closes_at(line, i, q)
+            let end = if q.triple then i + 3 else i + 1
+            push(out, run, end, Kind.String)
+            return Scanned { end: end, open: false }
+        if c == '\\' and q.raw
+            i += if at(line, i + 1) == 0 then 1 else 2
+        else if c == '\\'
+            let n = escape_len(line, i)
+            push(out, run, i, Kind.String)
+            push(out, i, i + n, Kind.Escape)
+            i += n
+            run = i
+        else if q.fmt and (c == '{' or c == '}') and at(line, i + 1) == c
+            push(out, run, i, Kind.String)
+            push(out, i, i + 2, Kind.Escape)
+            i += 2
+            run = i
+        else if q.fmt and c == '{'
+            push(out, run, i, Kind.String)
+            push(out, i, i + 1, Kind.Escape)
+            let close = field_end(line, i, q)
+            lex_code(line, i + 1, close, out)
+            if close < line.len() and line.get(close) == '}'
+                push(out, close, close + 1, Kind.Escape)
+                i = close + 1
+            else
+                i = close
+            run = i
+        else
+            i += 1
+    push(out, run, line.len(), Kind.String)
+    Scanned { end: line.len(), open: q.triple }
+
+# ============================================================================
+# Numbers
+# ============================================================================
+
+fn run_of_digits(line: StrView, i: i64) -> i64
+    var j = i
+    while is_digit(at(line, j)) or at(line, j) == '_'
+        j += 1
+    j
+
+# The end of the number at `i`: 0x/0o/0b with `_`, decimal with a fraction,
+# an exponent and a `j` (imaginary) suffix, or a leading `.5`.
+fn number_end(line: StrView, i: i64) -> i64
+    let base = lower(at(line, i + 1))
+    if at(line, i) == '0' and (base == 'x' or base == 'o' or base == 'b')
+        var k = i + 2
+        while is_ident(at(line, k))
+            k += 1
+        return k
+    var j = run_of_digits(line, i)
+    if at(line, j) == '.'
+        j = run_of_digits(line, j + 1)
+    if lower(at(line, j)) == 'e'
+        let sign = at(line, j + 1) == '+' or at(line, j + 1) == '-'
+        let digits_at = if sign then j + 2 else j + 1
+        if is_digit(at(line, digits_at))
+            j = run_of_digits(line, digits_at)
+    if lower(at(line, j)) == 'j'
+        j += 1
+    j
+
+# ============================================================================
+# The line lexer
+# ============================================================================
+
+# Where a string starting at `i` has its quote: `i` itself, or after a
+# prefix (`rb'`); None when no string starts at `i`.
+fn string_quote_at(line: StrView, i: i64) -> Option<i64>
+    if is_quote(at(line, i))
+        return Some(i)
+    let j = name_end(line, i)
+    if is_quote(at(line, j)) and is_prefix(line.slice(i, j)) then Some(j) else None
+
+# The end of the name starting at `i` (`i` when none does).
+fn name_end(line: StrView, i: i64) -> i64
+    if not is_ident_start(at(line, i))
+        return i
+    var j = i + 1
+    while is_ident(at(line, j))
+        j += 1
+    j
+
+# Color the name line[i, j) when it is a word, and not an attribute (`x.len`).
+fn push_name(line: StrView, i: i64, j: i64, out: @&Vec<Token>)
+    if at(line, i - 1) == '.'
+        return
+    let w = line.slice(i, j)
+    match python_word_kind(w)
+        Some(k) => push(out, i, j, k)
+        None =>
+            if is_soft_keyword(line, i, w)
+                push(out, i, j, Kind.Keyword)
+
+# Lex code in line[from, to): its tokens to `out`. Returns the triple-quoted
+# string it leaves open at the line's end, if any.
+fn lex_code(line: StrView, from: i64, to: i64, out: @&Vec<Token>) -> Option<Quoting>
+    var i = from
+    while i < to
+        let c = line.get(i)
+        if c == '#'
+            push(out, i, to, Kind.Comment)
+            return None
+        match string_quote_at(line, i)
+            Some(q) =>
+                let scan = open_string(line, i, q, out)
+                if scan.open
+                    return Some(quoting_at(line, i, q))
+                i = scan.end
+            None =>
+                let name = name_end(line, i)
+                if name > i
+                    push_name(line, i, name, out)
+                    i = name
+                else if is_digit(c) or (c == '.' and is_digit(at(line, i + 1)))
+                    let end = number_end(line, i)
+                    push(out, i, end, Kind.Number)
+                    i = end
+                else
+                    i += 1
+    None
+
+# The form of the string whose prefix starts at `start` and whose quote is
+# at `quote`.
+fn quoting_at(line: StrView, start: i64, quote: i64) -> Quoting
+    let q = line.get(quote)
+    var raw = false
+    var fmt = false
+    for k in start..quote
+        let p = lower(line.get(k))
+        if p == 'r'
+            raw = true
+        if p == 'f'
+            fmt = true
+    let triple = at(line, quote + 1) == q and at(line, quote + 2) == q
+    Quoting { quote: q, triple: triple, raw: raw, fmt: fmt }
+
+# Lex the string whose prefix starts at `start` and whose quote is at `quote`.
+fn open_string(line: StrView, start: i64, quote: i64, out: @&Vec<Token>) -> Scanned
+    let q = quoting_at(line, start, quote)
+    let body = if q.triple then quote + 3 else quote + 1
+    string_body(line, start, body, @q, out)
+
+# A decorator line's `@name.attr`, as an Attribute; returns where code
+# resumes (`from` when the line is no decorator).
+fn decorator(line: StrView, from: i64, out: @&Vec<Token>) -> i64
+    var i = from
+    while at(line, i) == ' ' or at(line, i) == '\t'
+        i += 1
+    if at(line, i) != '@' or not is_ident_start(at(line, i + 1))
+        return from
+    var j = i + 1
+    while is_ident(at(line, j)) or (at(line, j) == '.' and is_ident_start(at(line, j + 1)))
+        j += 1
+    push(out, i, j, Kind.Attribute)
+    j
+
+# Append `line`'s tokens to `out`, in order: each non-empty, none
+# overlapping, all inside the line. `state` is the triple-quoted string the
+# line above left open, and becomes the one this line leaves.
 pub fn lex_python_line(line: StrView, state: @&LineState, out: @&Vec<Token>)
-    let hash = line.find_byte('#')
-    if hash < line.len()
-        out.push(Token { start: hash, len: line.len() - hash, kind: Kind.Comment })
+    var i: i64 = 0
+    match open_quoting(state.mode)
+        Some(q) =>
+            let scan = string_body(line, 0, 0, @q, out)
+            if scan.open
+                return
+            i = scan.end
+        None =>
+            i = decorator(line, 0, out)
+    state.mode = 0
+    match lex_code(line, i, line.len(), out)
+        Some(q) => state.mode = q.mode()
+        None => pass
