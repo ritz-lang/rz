@@ -103,7 +103,11 @@ fn sys_pipe(fds: *[2]i32) -> i32
 
 ```ritz
 # Start a program with its fds 0-2 taken from the caller's (AGAST #4955)
-fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, stdio: *SpawnStdio) -> i64
+# and its capability table seeded from the caller's list (AGAST #5550)
+struct SpawnIo
+    stdio: SpawnStdio          # { stdin: i32, stdout: i32, stderr: i32 }
+    caps: SpawnCaps            # { count: u32, handles: [8]u64 }
+fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, io: *SpawnIo) -> i64
 ```
 
 - Like SYS_SPAWN_BG (28). `stdio` is `{ stdin: i32, stdout: i32, stderr:
@@ -111,8 +115,14 @@ fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, stdio: *SpawnStdio) -> i64
   `{ 0, 1, 2 }` is the caller's own stdio. Each must be a pipe end, a pty
   end or a console fd. A child closing a redirected fd 0-2 gets the console back
   there. `ritzlib.command`'s `Command` is the portable API.
+- `caps.handles[0..caps.count]` are packed handles the kernel copies into
+  the child's fresh table, before it inherits the ambient capabilities:
+  handle i is the child's table index i with generation i+1. Each must be
+  one the caller holds with CAP_RIGHT_GRANT; a device capability is the
+  kernel's to grant and is refused. `count` above 8 is EINVAL.
 - **Returns**: as SYS_SPAWN_BG, and EBADF (nothing started) for a stdio fd
-  that is not open or is a file
+  that is not open or is a file, EPERM for a seed the caller cannot pass on,
+  ENOMEM when the child's table is full
 
 #### SYS_PTY_OPEN (96)
 
@@ -698,20 +708,27 @@ Console fds 0-2 stay ungated: a process denied the filesystem must still be
 able to report why.
 
 **Seeding and inheritance.** Init (pid 1) is seeded with POWER, DISPLAY,
-CHANNEL, NAMESPACE and RESOLVER with CAP_RIGHT_ALL. A spawned child starts
-with an empty table and inherits DISPLAY, CHANNEL, NAMESPACE and RESOLVER
-with its parent's rights and object id, never widened
-(`cap_inherit_ambient`). POWER is never inherited:
-only init can power the machine off, so no child can.
+CHANNEL, NAMESPACE and RESOLVER with CAP_RIGHT_ALL, and INPUT with READ and
+GRANT. A spawned child starts with an empty table: the spawn's `SpawnCaps`
+list is seeded first, then the child inherits CHANNEL, NAMESPACE and RESOLVER
+with its parent's rights and object id, never widened (`cap_inherit_ambient`).
+NAMESPACE and RESOLVER stay ambient until a namespace service exists. POWER,
+DISPLAY and INPUT are never inherited: only init can power the machine off,
+map the frame or read the keyboard, and it passes DISPLAY and INPUT to the
+display server by listing them in the spawn. A handle seeded this way needs
+CAP_RIGHT_GRANT on the caller's entry (`cap_seed`), so a child cannot be
+given authority its parent may not pass on.
 
 **Granting.** Every other capability is granted explicitly. SYS_CAP_GRANT
 copies an entry from the caller's table when the entry carries
 CAP_RIGHT_GRANT; the recipient's rights are the source rights intersected
 with the requested rights. SYS_CAP_DERIVE narrows a held capability, and
-SYS_CAP_REVOKE removes one. A child that revokes an inherited CHANNEL or
+SYS_CAP_REVOKE removes one. A child that revokes its inherited CHANNEL or
 NAMESPACE capability loses IPC (send, receive, close and channel creation)
 or filesystem access from the next syscall (the boot-gate children
-`cap_ipc_child` and `cap_fs_child` prove this).
+`cap_ipc_child` and `cap_fs_child` prove this). `cap_child` is spawned with
+no seed and is denied the frame; `cap_display_child`, spawned with the
+DISPLAY seed, maps it.
 
 **SYS_DUP.** `sys_dup` (`fs/syscall.ritz`) has no dispatcher entry, so it is
 not a user-reachable syscall and needs no boundary gate (AGAST #4479). If it
