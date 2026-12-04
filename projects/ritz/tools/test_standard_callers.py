@@ -70,14 +70,17 @@ PINS = {
     # "run this concurrently" helper (AGAST #5122).
     "dns": 4,
     "goliath": 0,
-    "harland": 10,
+    # harland: the kernel's strview_from_ptr reads of boot and initramfs bytes,
+    # netstack's tcp_interop sys_ioctl, and libnet.attach's sys_yield, the
+    # one-round wait a Pending net call takes (ritzlib has no portable yield).
+    "harland": 11,
     "http": 0,
     # indium: Harland user programs call the raw boundary where no portable
     # API exists. A process start does not: ritzlib.command's StrView API
     # (command + Child.wait, AGAST #4955) is the Harland spawn, so
     # user/init_prism.ritz starts Prism through it and adds no sys_spawn /
     # sys_wait (AGAST #5115).
-    "indium": 120,
+    "indium": 119,
     "larb": 0,
     "lexis": 0,
     # exec (2): test_integration / test_multi_collection fork+exec the built

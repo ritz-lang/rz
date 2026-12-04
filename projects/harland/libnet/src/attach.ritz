@@ -1,47 +1,38 @@
-# The attach prologue indium's ring-3 net tools share (AGAST #4751)
+# attach: the attach prologue a ring-3 net client runs, and its waits
+# (docs/RING2_NET.md "Ring-3 tools").
 #
-# harland docs/RING2_NET.md "Ring-3 tools": ping, udp-send and udp-recv
-# each call NetAttach (228), ShmMap (227) and NetAddr (225), then harland's
-# libnet calls on the mapped exchange. NetAttach or NetAddr answering
-# Errno.NoDev ends the program before it publishes a request. NetAttach,
-# ShmMap, the wake and the park are libnet.session's; this module adds the
-# NetAddr lease, NetInfo's MTU and the tools' shape of each (a Session, a
-# negative errno). net_tool.ritz is the reporting
-# and net_addr.ritz the address and port parsing (host-compilable, unlike
-# this module: its syscall numbers are Harland's). The net_* calls are
-# libnet's and are not wrapped again.
+# net_attach is NetAttach (228) and ShmMap (227), which libnet.session
+# makes, then the NetAddr (225) lease, in the spec's order: NetAttach or
+# NetAddr answering Errno.NoDev ends a tool before it publishes a request.
+# The snapshots are libnet.records' NetInfo and NetAddr as Options, the
+# shape every caller wants. Errors are the negative errno numbers
+# RING2_NET.md and libnet use (libnet.client's ERRNO_*); ritzlib's Errno
+# does not carry NoDev or NFile. Harland only: the syscalls are Harland's.
 #
 # This module does not import libnet.client: a module that does sees its
 # BindResult, SendResult, ... enums, and a bare `Err(x)` there builds one of
 # those rather than a Result (AGAST #2039), so the Result-returning calls
 # live here.
 #
-# Errors are the negative errno numbers RING2_NET.md and libnet use
-# (libnet.client's ERRNO_*); ritzlib's Errno does not carry NoDev or NFile.
+# Waiting: libnet's exchange calls never block. A client told Pending either
+# yields once and calls again (wait_round), or parks in ShmWait (229) until
+# the service posts or its deadline passes (wait_data, wait_space): a timed
+# probe or a measured round trip parks, since a yield loop would add
+# switches that are the client's, not the path's.
 #
-# Waiting: libnet never blocks. udp-send and udp-recv do not park in
-# ShmWait (229), so a tool told Pending yields once and calls again
-# (wait_round). ping and udp-echo park instead (wait_data): ping's probes
-# are timed by CLOCK_MONOTONIC (ritzlib.timer), and a probe's deadline is
-# the ShmWait deadline, while udp-echo's round trips are measured; a yield
-# loop would add switches that are the tool's, not the path's.
-#
-# The wake is the tool's (AGAST #4752): libnet makes no syscalls, so after
-# a call that published a request (NetExchange.take_published) the tool
-# posts DATA on its exchange (Session.wake). netd parks on that bit; a
-# request without it sat on the ring until netd's 60 s idle deadline.
+# The wake is the client's: after a call that published a request
+# (NetExchange.take_published) it posts DATA on its exchange (Session.wake).
+# netd parks on that bit, so a request without it waits on the ring until
+# netd's 60 s idle deadline.
 
-import ritzlib.sys { syscall1, sys_yield, SYS_NET_ADDR, SYS_NET_INFO }
+import ritzlib.sys { sys_yield }
 import ritzlib.option
 import ritzlib.result
 import ritzlib.strview { StrView }
 import driver_abi.link { NetInfo, NetAddr }
 import driver_abi.wait { WaitEvent }
+import libnet.records { net_info, net_addr }
 import libnet.session { Session }
-
-# A usage error's exit status. A failed call exits with its errno's
-# magnitude instead (net_tool.fail).
-pub const EXIT_USAGE: i32 = 2
 
 # Which call of net_attach failed, and its negative errno.
 pub struct AttachError
@@ -68,27 +59,19 @@ pub fn net_attach() -> Result<Attached, AttachError>
                     return Err(AttachError { call: "NetAttach", errno: -errno.code() })
                 ShmMap(errno) =>
                     return Err(AttachError { call: "ShmMap", errno: -errno.code() })
-    var lease: NetAddr
-    let rc: i64 = syscall1(SYS_NET_ADDR, @&lease as i64)
-    if rc < 0
-        return Err(AttachError { call: "NetAddr", errno: rc as i32 })
-    Ok(Attached { session: session, lease: lease })
+    match net_addr()
+        Ok(lease) => Ok(Attached { session: session, lease: lease })
+        Err(errno) => Err(AttachError { call: "NetAddr", errno: -errno.code() })
 
 # The link record NetInfo (224) copies, or None while no driver has
 # published one (Errno.NoDev).
 pub fn net_info_snapshot() -> Option<NetInfo>
-    var info: NetInfo = NetInfo { mac: [0, 0, 0, 0, 0, 0], link_up: 0, device_type: 0, mtu: 0 }
-    if syscall1(SYS_NET_INFO, @&info as i64) < 0
-        return None
-    Some(info)
+    net_info().ok()
 
 # The address record NetAddr (225) copies, or None while no ring-2 service
 # has published one (Errno.NoDev).
 pub fn net_addr_snapshot() -> Option<NetAddr>
-    var record: NetAddr
-    if syscall1(SYS_NET_ADDR, @&record as i64) < 0
-        return None
-    Some(record)
+    net_addr().ok()
 
 # A ring-2 network service is up on this boot: NetAddr (225) holds its
 # published record. False while none runs (Errno.NoDev): every boot
@@ -157,7 +140,3 @@ pub fn take_pending_inbox() -> Option<WaitEvent>
     g_pending_inbox_len -= 1
     Some(first)
 
-# Print the usage line on stderr and return the usage exit status.
-pub fn usage_error(usage: StrView) -> i32
-    eprint("{usage}")
-    EXIT_USAGE

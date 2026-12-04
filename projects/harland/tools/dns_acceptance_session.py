@@ -50,7 +50,7 @@ RENEWAL_POLL = 3.0
 PING_REPLY_RE = re.compile(r"^\d+ bytes from (\S+): icmp_seq=1 time=\d+\.\d{3} ms$")
 GENERATION_RE = re.compile(r"^lease generation: (\d+)$")
 
-# Exit statuses (user/ping.ritz, user/resolve_cli.ritz).
+# Exit statuses (harland nettools' ping_cli.ritz, indium's user/resolve_cli.ritz).
 EXIT_OK = "0"
 EXIT_PING_NO_HOST = "2"
 

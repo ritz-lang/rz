@@ -94,7 +94,7 @@ Indium is a distribution, not the kernel. Code that the kernel spawns, or that d
 | `projects/harland/system/` | The package for the programs the kernel spawns. `src/netd.ritz` is `[[bin]] netd`, this service with the NIC's driver inside it. `src/netsvc.ritz` is its stack, generic over `Nic`, and `src/seat.ritz` its half of the frame seat until the handoff. It uses the same freestanding user target and linker script as Indium's bins. The Indium image build installs it as `/bin/netd`. D9 (#4875) removed `[[bin]] virtio-net`. |
 | `projects/harland/nic/` | Added by D9 (#4875): the NIC interface (`src/nic.ritz`: `trait Nic`, `RxFrame`, `TxFrame`), its virtio-net implementation (`src/virtio.ritz`, moved from `system/src/virtio_net.ritz` and `system/src/vnet.ritz`), and a loopback `Nic` the host tests run netd on (`src/loopback.ritz`). A leaf package on the `virtio_abi` pattern, with no kernel imports and no syscalls. netd does the syscalls and passes in the mapped windows and DMA runs. ENA and e1000e implement the same trait later. |
 | `projects/harland/libnet/` | The ring-3 `net_*` library on `net_abi`: `net_bind`, `net_send_to`, `net_recv_from`, `net_ping`, `net_close`. |
-| `projects/indium/user/` | `ping`, `dig`, `udp-send`, `udp-recv`, and `udp-echo`, which link `libnet`. |
+| `projects/harland/nettools/`, `projects/dns/harland/` | `ping`, `udp-send`, `udp-recv`, `udp-echo`, `ifconfig` and `ip`; and `dig`. All link `libnet`. |
 
 The `SYS_*` numbers for these calls (`NetInfo` 224, `NetAddr` 225, `ShmMap` 227, `NetAttach` 228, and the rest) go in `ritzlib/sys.ritz`, in its `target_os = "harland"` table, beside the other Harland numbers. Only the numbers go there. The `net_*` API is not in ritzlib. It is `libnet`.
 
@@ -430,7 +430,7 @@ the `fec0::/64` link; SLAAC (#5373) will replace that static source.
 
 `ping -6` uses the same one-in-flight `APP_PING` as IPv4, but the
 exchange carries what the app built. The request payload is a whole ICMPv6
-echo request (`indium/user/ping_cli.ritz` `build_echo_request`); netd
+echo request (`nettools/src/ping_cli.ritz` `build_echo_request`); netd
 stamps this host's IPv6 source, rebuilds the pseudo-header checksum
 (`netstack/src/icmpv6.ritz` `icmpv6_message_frame_write`), and sends it to
 the peer's neighbour-cache MAC, falling back to slirp's host MAC. The
@@ -761,7 +761,7 @@ sequenceDiagram
 
 ## Ring-3 tools
 
-The first cutover runs five ring-3 programs. They are distribution apps in `projects/indium/user/` and link `libnet`. Each program calls `NetAttach` (228), `ShmMap` (227), and `NetAddr` (225), then the library calls above. `NetAttach` or `NetAddr` returning `Errno.NoDev` (-19) ends the program before it publishes a request. The programs do not add a socket syscall. `udp-send` and `udp-recv` stop at one datagram; `ping` probes until `-c N` or Ctrl-C; `dig` runs one lookup; and `udp-echo` runs until it is killed. HTTP and TLS stay above this cutover. DNS is also the separate ring-3 service `resolvd` ([`DNS.md`](DNS.md)), a client of `net_send_to` and `net_recv_from`; `dig` is the user-facing client of the same calls.
+The first cutover runs five ring-3 programs. They live in `projects/harland/nettools/` (`dig` in `projects/dns/harland/`) and link `libnet`. Each program calls `NetAttach` (228), `ShmMap` (227), and `NetAddr` (225), then the library calls above. `NetAttach` or `NetAddr` returning `Errno.NoDev` (-19) ends the program before it publishes a request. The programs do not add a socket syscall. `udp-send` and `udp-recv` stop at one datagram; `ping` probes until `-c N` or Ctrl-C; `dig` runs one lookup; and `udp-echo` runs until it is killed. HTTP and TLS stay above this cutover. DNS is also the separate ring-3 service `resolvd` ([`DNS.md`](DNS.md)), a client of `net_send_to` and `net_recv_from`; `dig` is the user-facing client of the same calls.
 
 `udp-send` binds local port 0, so the service assigns a port in `49152..=65535`. It publishes one `APP_SEND_TO` for the address, port, and payload it was given, waits until that request is on the ring, then `net_close`.
 
@@ -771,7 +771,7 @@ The first cutover runs five ring-3 programs. They are distribution apps in `proj
 
 `dig [@server] [-p port] [-x addr] [+short] [+timeout=N] [+tries=N] [+tcp] [+ignore] name [type] [class]` is the DNS lookup tool (AGAST #5123). Its command line, wire codec and report are `projects/dns`; the Harland tool supplies the transport. An `@server` token is used as given, else the DHCP lease's DNS servers from `NetAddr` (225) are tried in order, each with `+tries` attempts of `+timeout`. Every exchange binds port 0, sends one `APP_SEND_TO`, parks in `ShmWait` and drains `net_recv_from` until the monotonic deadline, accepting only a datagram whose source, ID and question match, then `net_close`s. Query IDs come from `GetRandom` (232). A truncated (TC) answer is asked again over TCP, as dig does: a libnet `TcpStream` to the same server carries the query as one length-prefixed frame (RFC 7766), with the same `+tries` and `+timeout`, and the report says `;; Truncated, retrying in TCP mode.` and `(TCP)`. `+tcp` starts on TCP; `+ignore` keeps the truncated answer, which prints `;; Truncated` and exits 9. Exit 0 is an answer, 9 no reply or a truncated one, 10 an internal error.
 
-`udp-echo` binds the port it was given, or 7 with no argument, and sends every datagram it receives back to its sender's address and port. It runs until it is killed. It is the app end of the UDP round trip in Rollout: the kernel spawns it with no argument. While it waits for a datagram or a bind reply it parks in one `ShmWait` (229) on its exchange (`net_attach.ritz` `wait_data`), not a yield loop, and it prints nothing per datagram, so a round trip costs only the path's switches and syscalls.
+`udp-echo` binds the port it was given, or 7 with no argument, and sends every datagram it receives back to its sender's address and port. It runs until it is killed. It is the app end of the UDP round trip in Rollout: the kernel spawns it with no argument. While it waits for a datagram or a bind reply it parks in one `ShmWait` (229) on its exchange (`libnet/src/attach.ritz` `wait_data`), not a yield loop, and it prints nothing per datagram, so a round trip costs only the path's switches and syscalls.
 
 A second bind of a port that is already live fails inside the service with `Errno.Exist` (-17). The program exits non-zero and holds no new handle.
 
@@ -828,7 +828,7 @@ Two more runs agree. At a 20 ms interval the medians are 694, 953, and 1021 µs.
 
 ### 2026-11-27: UDP round trip (AGAST #4768)
 
-**Setup.** As in the ICMP entry, on the same host, with one more owner on the ring boot. Right after netd's window, pid 1 spawns `/bin/udp-echo` (indium, port 7). It waits 500 ms for the bind, then opens a fourth window, **netd-udp**, on netd's address (`kernel/src/net/ring1.ritz` `net_latency_udp_window`), and reaps `udp-echo` when the window closes. The wire (`--udp 7`) sends a 56-byte datagram from 10.0.2.200:40000 with a real UDP checksum, which netd verifies. It times each datagram from send until the same bytes come back from port 7: 20 warm-up, then 200 timed, one at a time, 10 ms apart. The path is the CPL-3 driver, netd and an app, which is the whole ring path. `udp-echo` parks in `ShmWait` between datagrams and prints nothing, so the counts are the path's own. An idle run (`COUNT=0 WARMUP=0`) gives each window's baseline without traffic: 2 switches and 97 syscalls on netd, and 22 switches and 107 syscalls on netd-udp, from `udp-echo`'s 1 s park deadline. The per-round-trip counts below subtract it.
+**Setup.** As in the ICMP entry, on the same host, with one more owner on the ring boot. Right after netd's window, pid 1 spawns `/bin/udp-echo` (nettools, port 7). It waits 500 ms for the bind, then opens a fourth window, **netd-udp**, on netd's address (`kernel/src/net/ring1.ritz` `net_latency_udp_window`), and reaps `udp-echo` when the window closes. The wire (`--udp 7`) sends a 56-byte datagram from 10.0.2.200:40000 with a real UDP checksum, which netd verifies. It times each datagram from send until the same bytes come back from port 7: 20 warm-up, then 200 timed, one at a time, 10 ms apart. The path is the CPL-3 driver, netd and an app, which is the whole ring path. `udp-echo` parks in `ShmWait` between datagrams and prints nothing, so the counts are the path's own. An idle run (`COUNT=0 WARMUP=0`) gives each window's baseline without traffic: 2 switches and 97 syscalls on netd, and 22 switches and 107 syscalls on netd-udp, from `udp-echo`'s 1 s park deadline. The per-round-trip counts below subtract it.
 
 **Results.** Four rounds on the final kernel, in µs, with ICMP on the same boots for comparison. The host's load average was 8–21 from other rooms' builds throughout, about half to all of the ICMP entry's 18. "Slow" counts round trips over 10 ms out of 200. Every datagram and every echo came back in every round.
 
