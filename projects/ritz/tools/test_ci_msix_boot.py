@@ -434,6 +434,11 @@ E1000E_PROBE = r"[e1000e] Probing 8086:10D3 at 0:4.0 for the ring-1 driver\n"
 E1000E_BAR0 = r"[e1000e] BAR0 0x81020000 granted as one window of 128 KiB; the MSI-X table stays the kernel's\n"
 E1000E_ON = r"[msix] e1000e: MSI-X on, vector 66 for rx, tx and other (entries 0-2), routed to the BSP\n"
 E1000E_UP = r"[e1000e] up: MAC published, 31 RX buffers posted\n"
+# The lines an X99 boot log is read by (#4896): the DMAR unit the NIC is
+# behind, and the link's speed and duplex.
+# QEMU's DRHD lists its devices; the X99's adds " (INCLUDE_PCI_ALL)".
+E1000E_DMAR = r"[nic-dma] e1000e is behind the DMAR unit at 0xFED90000\n"
+E1000E_LINK = r"[e1000e] link up, 1000 Mb/s full duplex\n"
 E1000E_DMA_OK = NIC_DOMAIN + NIC_FAULT_RECORD + NIC_FAULT + NIC_ALLOWED + DMA_RUN_RING + DMA_RUN_POOL
 
 
@@ -445,8 +450,8 @@ def e1000e_parks(p: int) -> str:
     return rf"[msix] e1000e driver parks: {p}\n"
 
 
-E1000E_OK = (NVME_TABLE.replace(PCI_PORT_IO, "") + IR_ON + TE_ON + E1000E_PROBE + E1000E_DMA_OK + E1000E_ON
-             + E1000E_BAR0 + RING1_PARKED + E1000E_UP + DHCP_OK + TX_BURST_OK + e1000e_interrupts(9)
+E1000E_OK = (NVME_TABLE.replace(PCI_PORT_IO, "") + IR_ON + TE_ON + E1000E_PROBE + E1000E_DMA_OK + E1000E_DMAR + E1000E_ON
+             + E1000E_BAR0 + RING1_PARKED + E1000E_UP + E1000E_LINK + DHCP_OK + TX_BURST_OK + e1000e_interrupts(9)
              + e1000e_parks(24) + NVME_OK + BLK_MODERN + BLK_ON + INPUT_ON + blk_waits() + SEAT_OK + NETD_AP_OK + RESTART_OK
              + SYS_NETD_E1000E + SYS_NET_TEST + SUITE_PASSED)
 SHELL_E1000E_OK = (RING1_PARKED + E1000E_UP + SEAT_OK).replace(r"\n", "\r\n")
@@ -1408,6 +1413,8 @@ def test_e1000e_boot_passes(tree):
         (E1000E_PROBE, "FAIL: the kernel did not probe the e1000e for the ring-1 driver"),
         (E1000E_BAR0, "FAIL: the e1000e's BAR0 was not granted as one 128 KiB window"),
         (E1000E_UP, "FAIL: netd's e1000e did not come up with 31 RX buffers posted"),
+        (E1000E_DMAR, "FAIL: the kernel did not name the DMAR unit the e1000e is behind"),
+        (E1000E_LINK, "FAIL: netd did not log the e1000e's link speed and duplex"),
         (E1000E_ON, "FAIL: e1000e did not come up in MSI-X mode"),
         (e1000e_interrupts(9), "FAIL: e1000e MSI-X interrupt counter is missing"),
         (e1000e_parks(24), "FAIL: no NIC owner park count logged ([msix] e1000e driver parks: P)"),
@@ -1415,7 +1422,7 @@ def test_e1000e_boot_passes(tree):
         (NIC_FAULT, "FAIL: no fault record with the NIC's source ID"),
         (nic_reset(3), "FAIL: netd pid 3's death (kill 2) did not quiesce the NIC"),
     ],
-    ids=["no-probe", "no-bar0-grant", "no-up", "no-msix", "no-interrupts", "no-parks",
+    ids=["no-probe", "no-bar0-grant", "no-up", "no-dmar-unit", "no-link-speed", "no-msix", "no-interrupts", "no-parks",
          "no-lease", "no-fault-probe", "no-reset-before-restart"],
 )
 def test_e1000e_boot_check_fails(tree, drop, want):
