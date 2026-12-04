@@ -1,0 +1,428 @@
+# prism-greeter as a display client: it draws at the size prismd configures,
+# drops what is typed during the splash, shows a refused login on screen,
+# and on an accepted one asks prism-session to begin and lets go.
+#
+# The session port here speaks the auth channel's wire format to the broker's
+# own gate, so a test that logs in goes through every step a real login does
+# except the transport.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import backend.scanout { RamFrame, Scanout }
+import broker.auth { AuthGate, AuthStep }
+import greeter.app {
+    GreeterApp, Greeting, PortError, SessionPort, SPLASH_HOLD_MS, greet, greet_frame, greet_step,
+}
+import greeter.core { Greeter, KeyOutcome, copy_frame }
+import protocol.auth {
+    MESSAGE_SIZE, Reply, Request, decode_reply, encode_request,
+}
+import protocol.event { KeyCode, Modifiers }
+import session.desk { LoginOutcome, Phase, Session, session_paint }
+import term.display { DisplayEvent, KeyInput, SurfaceConfigure }
+import term.render { Surface }
+import test.support.term_display { MockDisplay }
+import types.picture { Picture }
+
+# The size the greeter is created at, before prismd says otherwise, and the
+# output's native size.
+const HINT_W: i64 = 320
+const HINT_H: i64 = 240
+const NATIVE_W: u32 = 800
+const NATIVE_H: u32 = 600
+const ART: u32 = 0x00336699
+const ART_EDGE: i64 = 64
+
+# What the greeter asked of prism-session, in order.
+enum Asked
+    Authenticate
+    Begin
+    Close
+
+# prism-session over the auth channel's wire format, answered by the
+# broker's gate. It can be told to fail the next authenticate.
+struct WireSession
+    gate: AuthGate
+    asked: Vec<Asked>
+    passwords: Vec<String>
+    fail_next: bool
+
+impl WireSession
+    fn new() -> WireSession
+        WireSession {
+            gate: AuthGate.new(),
+            asked: vec_new<Asked>(),
+            passwords: vec_new<String>(),
+            fail_next: false,
+        }
+
+    # The password the greeter sent in authenticate request `i`.
+    fn password_at(self: @WireSession, i: i64) -> StrView
+        let p: *String = self.passwords.as_ptr() + i
+        let sent: @String = @*p
+        sent.as_view()
+
+    # Send `request` across the wire to the gate: Some(accepted) for a
+    # password's answer, None for begin-session.
+    fn exchange(self: @&WireSession, request: Request) -> Result<Option<bool>, PortError>
+        var packet: [MESSAGE_SIZE]u8
+        var reply: [MESSAGE_SIZE]u8
+        let frame_bytes: [u8] = @packet
+        let n: i64 = match encode_request(request, @packet)
+            Ok(n) => n
+            Err(_) => return Err(PortError.Send)
+        let step: AuthStep = match self.gate.handle(frame_bytes[0..n], @reply)
+            Ok(st) => st
+            Err(_) => return Err(PortError.Receive)
+        match step
+            AuthStep.Answer(len) =>
+                let answer: [u8] = @reply
+                match decode_reply(answer[0..len])
+                    Ok(r) =>
+                        match r
+                            Reply.Answer { accepted } => Ok(Some(accepted))
+                    Err(_) => Err(PortError.Receive)
+            AuthStep.Begin => Ok(None)
+
+impl SessionPort for WireSession
+    fn authenticate(self: @&WireSession, password: StrView) -> Result<bool, PortError>
+        self.asked.push(Asked.Authenticate)
+        self.passwords.push(string_from(password))
+        if self.fail_next
+            self.fail_next = false
+            return Err(PortError.Closed)
+        match self.exchange(Request.Authenticate { password: password })?
+            Some(accepted) => Ok(accepted)
+            None => Err(PortError.Receive)
+
+    fn begin_session(self: @&WireSession) -> Result<(), PortError>
+        self.asked.push(Asked.Begin)
+        match self.exchange(Request.BeginSession)?
+            Some(_) => Err(PortError.Receive)
+            None => Ok(())
+
+    fn close(self: @&WireSession) -> Result<(), PortError>
+        self.asked.push(Asked.Close)
+        Ok(())
+
+fn art() -> Picture
+    Picture.solid(ART_EDGE, ART_EDGE, ART)
+
+fn app() -> GreeterApp
+    GreeterApp.new(Greeter.new(art(), HINT_W, HINT_H))
+
+fn configure(serial: u32) -> DisplayEvent
+    DisplayEvent.Configure(SurfaceConfigure {
+        width: NATIVE_W, height: NATIVE_H, scale: 1, serial: serial,
+    })
+
+fn press(code: KeyCode) -> DisplayEvent
+    DisplayEvent.Key(KeyInput { code: code, mods: Modifiers.none(), pressed: true, repeat: false })
+
+fn release(code: KeyCode) -> DisplayEvent
+    DisplayEvent.Key(KeyInput { code: code, mods: Modifiers.none(), pressed: false, repeat: false })
+
+fn held(code: KeyCode) -> DisplayEvent
+    DisplayEvent.Key(KeyInput { code: code, mods: Modifiers.none(), pressed: true, repeat: true })
+
+# Queue a press of each key that types `word` (lower-case letters only).
+fn type_word(d: @&MockDisplay, word: StrView)
+    for b in word
+        match letter(b)
+            Some(code) => d.push(press(code))
+            None => pass
+
+fn letter(b: u8) -> Option<KeyCode>
+    match b
+        'a' => Some(KeyCode.A)
+        'd' => Some(KeyCode.D)
+        'g' => Some(KeyCode.G)
+        'h' => Some(KeyCode.H)
+        'l' => Some(KeyCode.L)
+        'n' => Some(KeyCode.N)
+        'o' => Some(KeyCode.O)
+        'r' => Some(KeyCode.R)
+        'w' => Some(KeyCode.W)
+        _ => None
+
+# One turn. Fails the calling test when the auth channel failed.
+[[test_helper]]
+fn turn(a: @&GreeterApp, d: @&MockDisplay, s: @&WireSession) -> Greeting
+    match greet_step(a, d, s)
+        Ok(g) => g
+        Err(_) =>
+            assert false, "the turn ran"
+            Greeting.Running
+
+# A greeter configured to the native size, on its login form, its first
+# frame committed and released.
+[[test_helper]]
+fn at_login(d: @&MockDisplay, s: @&WireSession) -> GreeterApp
+    var a: GreeterApp = app()
+    d.push(configure(1))
+    a.splash_at(SPLASH_HOLD_MS)
+    assert turn(@&a, d, s) == Greeting.Running, "the login is up"
+    d.push(DisplayEvent.BufferRelease(1))
+    a
+
+# The single-process session's own login at the native size, typed and
+# answered as given, painted: the picture the greeter must match.
+fn session_login(typed: StrView, answered: bool, refused: bool) -> RamFrame
+    var screen: Session = Session.with_splash(NATIVE_W as i64, NATIVE_H as i64, art())
+    screen.finish_startup()
+    for b in typed
+        screen.type_byte(b)
+    if answered
+        let _ = screen.answer(not refused)
+    var out: RamFrame = RamFrame.new(NATIVE_W as i64, NATIVE_H as i64)
+    session_paint(@&screen, @&out)
+    out
+
+# The opaque buffer word for the 0xRRGGBB colour `rgb`.
+fn opaque(rgb: u32) -> u32
+    ((rgb >> 16) & 0xFF) | (rgb & 0xFF00) | ((rgb & 0xFF) << 16) | 0xFF000000
+
+[[test]]
+fn test_greeter_draws_at_the_configured_resolution() -> i32
+    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
+    var s: WireSession = WireSession.new()
+    var a: GreeterApp = app()
+    d.push(configure(7))
+    assert turn(@&a, @&d, @&s) == Greeting.Running, "the splash is up"
+    assert a.greeter().width() == NATIVE_W as i64, "the native width"
+    assert a.greeter().height() == NATIVE_H as i64, "the native height"
+    assert d.acked() == 7, "the configure was acknowledged"
+    assert d.commits() == 1, "one frame"
+    assert d.damage().width == NATIVE_W, "the whole surface's width"
+    assert d.damage().height == NATIVE_H, "the whole surface's height"
+    let far_x: i64 = NATIVE_W as i64 - 1
+    let far_y: i64 = NATIVE_H as i64 - 1
+    let corner: u32 = a.greeter().canvas().pixel(far_x, far_y)
+    assert d.pixel(far_x, far_y) == opaque(corner), "the far corner is drawn"
+    assert d.pixel(0, 0) == opaque(ART), "the art covers the surface"
+    0
+
+[[test]]
+fn test_greeter_login_is_the_sessions_login() -> i32
+    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
+    var s: WireSession = WireSession.new()
+    var a: GreeterApp = at_login(@&d, @&s)
+    assert a.greeter().phase() == Phase.Login, "the login is up"
+    let want: RamFrame = session_login("", false, false)
+    assert a.greeter().canvas().digest() == want.digest(), "the same login, pixel for pixel"
+    0
+
+[[test]]
+fn test_greeter_splash_fills_its_bar_then_shows_the_login() -> i32
+    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
+    var s: WireSession = WireSession.new()
+    var a: GreeterApp = app()
+    d.push(configure(1))
+    assert turn(@&a, @&d, @&s) == Greeting.Running, "the splash is up"
+    let empty: u32 = a.greeter().canvas().digest()
+    d.push(DisplayEvent.BufferRelease(1))
+    a.splash_at(SPLASH_HOLD_MS / 2)
+    assert turn(@&a, @&d, @&s) == Greeting.Running, "still the splash"
+    assert a.greeter().phase() == Phase.Splash, "half way is the splash"
+    assert a.greeter().canvas().digest() != empty, "the bar filled"
+    assert d.commits() == 2, "the bar was committed"
+    a.splash_at(SPLASH_HOLD_MS)
+    assert a.greeter().phase() == Phase.Login, "the hold is over"
+    0
+
+[[test]]
+fn test_greeter_drops_keys_typed_during_the_splash() -> i32
+    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
+    var s: WireSession = WireSession.new()
+    var a: GreeterApp = app()
+    d.push(configure(1))
+    type_word(@&d, "harland")
+    d.push(press(KeyCode.Enter))
+    assert turn(@&a, @&d, @&s) == Greeting.Running, "nothing is submitted"
+    assert s.asked.len() == 0, "prism-session was not asked"
+    a.splash_at(SPLASH_HOLD_MS)
+    assert a.greeter().password().len() == 0, "the field is empty"
+    0
+
+[[test]]
+fn test_greeter_refused_login_shows_the_refusal() -> i32
+    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
+    var s: WireSession = WireSession.new()
+    var a: GreeterApp = at_login(@&d, @&s)
+    let before: i64 = d.commits()
+    type_word(@&d, "wrong")
+    d.push(press(KeyCode.Enter))
+    assert turn(@&a, @&d, @&s) == Greeting.Running, "the form stays up"
+    assert s.asked.len() == 1, "one question"
+    assert s.password_at(0).eq("wrong"), "the typed password was asked about"
+    assert a.greeter().password().len() == 0, "the password is wiped"
+    assert d.commits() == before + 1, "the refusal was committed"
+    let refused: RamFrame = session_login("wrong", true, true)
+    let blank: RamFrame = session_login("", false, false)
+    assert a.greeter().canvas().digest() == refused.digest(), "the session's refusal is on screen"
+    assert refused.digest() != blank.digest(), "the refusal is not the empty field"
+    0
+
+[[test]]
+fn test_greeter_accepted_login_hands_off_and_lets_go() -> i32
+    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
+    var s: WireSession = WireSession.new()
+    var a: GreeterApp = at_login(@&d, @&s)
+    type_word(@&d, "harland")
+    d.push(press(KeyCode.Enter))
+    assert turn(@&a, @&d, @&s) == Greeting.HandedOff, "the greeter is done"
+    assert s.asked.len() == 3, "three requests"
+    assert s.asked.get(0) == Asked.Authenticate, "the password first"
+    assert s.asked.get(1) == Asked.Begin, "then begin-session"
+    assert s.asked.get(2) == Asked.Close, "then the channel is released"
+    assert s.gate.begun(), "prism-session's gate saw the hand-off"
+    assert a.greeter().password().len() == 0, "the password is wiped"
+    0
+
+[[test]]
+fn test_greeter_refusal_then_acceptance_hands_off() -> i32
+    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
+    var s: WireSession = WireSession.new()
+    var a: GreeterApp = at_login(@&d, @&s)
+    type_word(@&d, "wrong")
+    d.push(press(KeyCode.Enter))
+    type_word(@&d, "harland")
+    d.push(press(KeyCode.Enter))
+    assert turn(@&a, @&d, @&s) == Greeting.HandedOff, "the second try opens"
+    assert s.password_at(1).eq("harland"), "only the second password was typed after the refusal"
+    0
+
+[[test]]
+fn test_greeter_types_only_on_a_press() -> i32
+    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
+    var s: WireSession = WireSession.new()
+    var a: GreeterApp = at_login(@&d, @&s)
+    d.push(press(KeyCode.H))
+    d.push(held(KeyCode.H))
+    d.push(release(KeyCode.H))
+    assert turn(@&a, @&d, @&s) == Greeting.Running, "still the login"
+    assert a.greeter().password().eq("h"), "one press, one byte"
+    0
+
+[[test]]
+fn test_greeter_channel_failure_wipes_the_password() -> i32
+    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
+    var s: WireSession = WireSession.new()
+    var a: GreeterApp = at_login(@&d, @&s)
+    s.fail_next = true
+    type_word(@&d, "harland")
+    d.push(press(KeyCode.Enter))
+    match greet_step(@&a, @&d, @&s)
+        Ok(_) =>
+            assert false, "the failed channel is reported"
+        Err(e) =>
+            match e
+                PortError.Closed => pass
+                _ =>
+                    assert false, "the error is the channel's"
+    assert a.greeter().password().len() == 0, "the password is wiped"
+    assert not s.gate.begun(), "nothing began"
+    0
+
+[[test]]
+fn test_greeter_close_exits_without_a_session() -> i32
+    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
+    var s: WireSession = WireSession.new()
+    var a: GreeterApp = at_login(@&d, @&s)
+    d.push(DisplayEvent.Close)
+    assert turn(@&a, @&d, @&s) == Greeting.Closed, "prismd closed the surface"
+    assert s.asked.len() == 0, "prism-session was not asked"
+    0
+
+[[test]]
+fn test_greeter_waits_for_an_idle_buffer() -> i32
+    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
+    var s: WireSession = WireSession.new()
+    var a: GreeterApp = app()
+    d.push(configure(1))
+    assert turn(@&a, @&d, @&s) == Greeting.Running, "the splash"
+    assert d.commits() == 1, "the first frame"
+    a.splash_at(SPLASH_HOLD_MS)
+    assert turn(@&a, @&d, @&s) == Greeting.Running, "the login, no buffer"
+    assert d.commits() == 1, "the compositor still holds the buffer"
+    assert not greet_frame(@&a, @&d), "nothing to write into"
+    d.push(DisplayEvent.BufferRelease(1))
+    assert turn(@&a, @&d, @&s) == Greeting.Running, "the buffer is back"
+    assert d.commits() == 2, "the waiting frame went out"
+    let want: RamFrame = session_login("", false, false)
+    assert a.greeter().canvas().digest() == want.digest(), "and it is the login"
+    0
+
+[[test]]
+fn test_greeter_key_outcomes() -> i32
+    var g: Greeter = Greeter.new(art(), HINT_W, HINT_H)
+    assert g.key('x') == KeyOutcome.Ignored, "the splash takes no key"
+    g.show_login()
+    assert g.key('x') == KeyOutcome.Redraw, "a byte changes the field"
+    assert g.key('\r') == KeyOutcome.Submit, "Enter submits"
+    assert g.password().eq("x"), "Enter is not a password byte"
+    0
+
+[[test]]
+fn test_greeter_run_ends_when_prismd_closes_the_surface() -> i32
+    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
+    var s: WireSession = WireSession.new()
+    var a: GreeterApp = app()
+    d.push(configure(1))
+    d.push(DisplayEvent.Close)
+    match greet(@&a, @&d, @&s)
+        Ok(end) =>
+            assert end == Greeting.Closed, "the surface closed"
+        Err(_) =>
+            assert false, "the auth channel was never used"
+    assert d.acked() == 1, "the configure before it was applied"
+    0
+
+[[test]]
+fn test_greeter_typed_key_reaches_the_screen_masked() -> i32
+    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
+    var s: WireSession = WireSession.new()
+    var a: GreeterApp = at_login(@&d, @&s)
+    let before: i64 = d.commits()
+    type_word(@&d, "ha")
+    assert turn(@&a, @&d, @&s) == Greeting.Running, "still the login"
+    assert d.commits() == before + 1, "the typed keys were committed"
+    let want: RamFrame = session_login("ha", false, false)
+    assert a.greeter().canvas().digest() == want.digest(), "the session's masked field"
+    0
+
+[[test]]
+fn test_greeter_copy_frame_clips_to_the_smaller_of_the_two() -> i32
+    var canvas: RamFrame = RamFrame.new(4, 2)
+    canvas.fill_rect(0, 0, 4, 2, ART)
+    var d: MockDisplay = MockDisplay.new(2, 3)
+    match d.acquire()
+        Some(buffer) =>
+            let out: Surface = Surface.new(buffer.pixels(), 2, 3, buffer.stride())
+            copy_frame(@canvas, @out)
+        None =>
+            assert false, "the mock's buffer is idle"
+    assert d.pixel(1, 1) == opaque(ART), "inside both is copied, opaque"
+    assert d.pixel(0, 2) == 0, "below the canvas is left alone"
+    0
+
+[[test]]
+fn test_greeter_session_hands_out_the_password_and_takes_the_answer() -> i32
+    var screen: Session = Session.with_splash(NATIVE_W as i64, NATIVE_H as i64, art())
+    screen.type_byte('x')
+    assert screen.typed_password().len() == 0, "the splash takes no password"
+    screen.finish_startup()
+    screen.type_byte('o')
+    screen.type_byte('k')
+    assert screen.typed_password().eq("ok"), "the typed password"
+    assert screen.answer(false) == LoginOutcome.Denied, "a refusal keeps the login"
+    assert screen.typed_password().len() == 0, "and wipes the password"
+    screen.type_byte('o')
+    assert screen.answer(true) == LoginOutcome.Opened, "an acceptance opens"
+    assert screen.phase() == Phase.Terminal, "the terminal is up"
+    assert screen.typed_password().len() == 0, "the terminal has no password"
+    0
