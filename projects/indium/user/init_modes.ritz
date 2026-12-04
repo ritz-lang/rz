@@ -13,10 +13,11 @@ import ritzlib.cap {
 }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, pipe }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Span, span_from_vec }
+import ritzlib.span { Span, span_from_vec, span_of_bytes }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 import boot_abi.cmdline { CmdlineWords }
@@ -285,28 +286,50 @@ pub fn prism_session_mode() -> i32
     run_session()
     stay_alive()
 
-# The boot grants below land in an order this file fixes, so each child's
-# handles are known before it runs. A child inherits four entries (indices
-# 0..3, generations 1..4); prismd then takes input (4/5), the display (5/6)
-# and its endpoint (6/7), and the client takes its endpoint (4/5). The
-# programs name their endpoint as a constant; input and display are found by
-# kind at the syscall. A grant that lands elsewhere is reported here rather
-# than left to fail later.
-const PRISMD_INPUT_HANDLE: u64 = (5 << 32) | 4
-const PRISMD_DISPLAY_HANDLE: u64 = (6 << 32) | 5
-const PRISMD_ENDPOINT_HANDLE: u64 = (7 << 32) | 6
-const CLIENT_ENDPOINT_HANDLE: u64 = (5 << 32) | 4
+# A grant lands wherever the child's table has room, and a running child
+# may already be adding entries, so init promises no slot. Each mode=prismd
+# program starts with a pipe on stdin, and once its endpoint is granted init
+# sends the packed handle down that pipe (prism's prismd/handles reads it).
+# Input and display are found by kind at the syscall and need no handover.
 
-# Give `source` to `pid` and check it landed at the handle `expected`.
-fn grant_at(source: CapHandle, pid: i32, rights: u32, expected: u64, what: StrView) -> bool
-    match source.grant(pid as u32, rights)
-        Ok(granted) =>
-            if granted.packed() != expected
-                print("[init_prismd] {what} landed at {granted.packed()}, expected {expected}\n")
-                return false
-            true
+# A child started with the pipe init hands its endpoint over on.
+struct Fed
+    child: Child
+    feed: Fd
+
+# Spawn `path` reading its stdin from a new pipe whose write end init keeps.
+fn start_fed(path: StrView) -> Result<Fed, Errno>
+    var p: Pipe = pipe()?
+    let args: [1]StrView = [path]
+    var cmd: Command = command(path, @args)
+    cmd.stdin_from(@p.read)
+    let spawned: Result<Child, Errno> = cmd.spawn()
+    let _ = p.read.close()
+    match spawned
+        Ok(child) => Ok(Fed { child: child, feed: p.write })
+        Err(e) =>
+            let _ = p.write.close()
+            Err(e)
+
+# Give `source` to `fed`'s child and send it the handle it landed at. The
+# pipe closes either way, so a child whose grant failed reads EOF, not
+# nothing.
+fn hand_over(source: CapHandle, fed: @&Fed, rights: u32, what: StrView) -> bool
+    let sent: bool = grant_and_send(source, fed, rights, what)
+    let _ = fed.feed.close()
+    sent
+
+fn grant_and_send(source: CapHandle, fed: @Fed, rights: u32, what: StrView) -> bool
+    let granted: CapHandle = match source.grant(fed.child.pid() as u32, rights)
+        Ok(h) => h
         Err(e) =>
             print("[init_prismd] {what} grant failed (errno {e.code()})\n")
+            return false
+    var packed: u64 = granted.packed()
+    match fed.feed.write_all(span_of_bytes<u64>(@&packed))
+        Ok(_) => true
+        Err(e) =>
+            print("[init_prismd] {what} handover failed (errno {e.code()})\n")
             false
 
 # mode=prismd: the display server and one test client, for the boot gate.
@@ -322,35 +345,28 @@ pub fn prismd_mode() -> i32
             print("[init_prismd] no channel pair (errno {e.code()})\n")
             return 1
 
-    var server: Child = match start("/bin/prismd")
-        Ok(c) => c
+    var server: Fed = match start_fed("/bin/prismd")
+        Ok(f) => f
         Err(e) =>
             print("[init_prismd] /bin/prismd did not start (errno {e.code()})\n")
             return 1
+    let server_pid: i32 = server.child.pid()
     let endpoint_rights: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV
-    var granted: bool = true
-    if not grant_at(
-        CapHandle.from_packed(INIT_INPUT_HANDLE), server.pid(),
-        CAP_RIGHT_READ, PRISMD_INPUT_HANDLE, "input")
+    var granted: bool = grant(
+        CapHandle.from_packed(INIT_INPUT_HANDLE), server_pid, CAP_RIGHT_READ, "input")
+    if not grant(
+        CapHandle.from_packed(INIT_DISPLAY_HANDLE), server_pid, CAP_RIGHT_WRITE, "display")
         granted = false
-    if not grant_at(
-        CapHandle.from_packed(INIT_DISPLAY_HANDLE), server.pid(), CAP_RIGHT_WRITE,
-        PRISMD_DISPLAY_HANDLE, "display")
-        granted = false
-    if not grant_at(
-        pair.endpoint_a, server.pid(), endpoint_rights,
-        PRISMD_ENDPOINT_HANDLE, "server endpoint")
+    if not hand_over(pair.endpoint_a, @&server, endpoint_rights, "server endpoint")
         granted = false
 
-    var client: Child = match start("/bin/prism_client")
-        Ok(c) => c
+    var client: Fed = match start_fed("/bin/prism_client")
+        Ok(f) => f
         Err(e) =>
             print("[init_prismd] /bin/prism_client did not start (errno {e.code()})\n")
-            let _ = server.kill()
+            stop(@&server.child)
             return 1
-    if not grant_at(
-        pair.endpoint_b, client.pid(), endpoint_rights,
-        CLIENT_ENDPOINT_HANDLE, "client endpoint")
+    if not hand_over(pair.endpoint_b, @&client, endpoint_rights, "client endpoint")
         granted = false
 
     # init keeps no copy of either end: the channel closes when both
@@ -358,27 +374,25 @@ pub fn prismd_mode() -> i32
     let _ = pair.endpoint_a.revoke()
     let _ = pair.endpoint_b.revoke()
     if not granted
-        print("[init_prismd] a grant did not land where the children expect it\n")
-        let _ = client.kill()
-        let _ = server.kill()
-        let _ = client.wait()
-        let _ = server.wait()
+        print("[init_prismd] a capability did not reach its child\n")
+        stop(@&client.child)
+        stop(@&server.child)
         return 1
     print("[init_prismd] prismd and its client are up\n")
 
-    match client.wait()
+    match client.child.wait()
         Ok(code) => print("[init_prismd] client exited {code}\n")
         Err(e) => print("[init_prismd] lost the client (errno {e.code()})\n")
     # prismd stops on the client's DISCONNECT, which it reads on its next
     # 16 ms tick; give it a few before deciding it is stuck.
     sleep_ms(100)
     # prismd stops when its client disconnects; if it did not, stop it.
-    match server.try_wait()
+    match server.child.try_wait()
         Ok(state) =>
             match state
                 Some(code) => print("[init_prismd] prismd exited {code}\n")
-                None => stop_server(@&server)
-        Err(_) => stop_server(@&server)
+                None => stop_server(@&server.child)
+        Err(_) => stop_server(@&server.child)
     0
 
 fn stop_server(child: @&Child)
