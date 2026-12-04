@@ -8,19 +8,22 @@
 import lib.manifest_plan { BinaryTarget }
 import lib.manifest_types { string_at }
 import ritzlib.cmp { Ordering }
-import ritzlib.fs { path_dirname, path_join, read_file }
+import ritzlib.fs {
+    mkdir_all, path_basename, path_dirname, path_join, read_file, rename, stat, unlink, write_file
+}
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.json { Json, json_parse }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_get }
 import ritzlib.result { Result }
 import ritzlib.sha256 { sha256_hex }
-import ritzlib.span { Span }
+import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
-import src.build_ctx { BuildContext }
+import ritzlib.sys { Stat }
+import src.build_ctx { BuildContext, private_path }
 import src.build_fingerprint { compiler_hash, sha256_file }
-import src.build_proc { first_line, run_merged }
+import src.build_proc { Output, first_line, run_merged, which }
 import src.build_step { StepError }
 import src.build_tools { ensure_tool }
 
@@ -107,7 +110,7 @@ pub fn compute_provenance(ctx: @BuildContext, env: Span<StrView>) -> Option<Prov
         None => None
     Some(Prov {
         compiler_hash: compiler_hash(ctx.root.as_view(), ctx.compiler_name, compiler_binary),
-        clang_version: clang_version(env),
+        clang_version: clang_version(ctx.root.as_view(), env),
         objects_use_rllvm: objects_use_rllvm,
         rllvm_sha: rllvm_sha,
         razm_lib_sha: razm_sha,
@@ -140,17 +143,81 @@ pub fn link_producer(env: Span<StrView>) -> Result<bool, String>
             Err(string_from("RITZ_LINK_PRODUCER is neither rld nor ld"))
         None => Ok(false)
 
-# The one-line `clang --version` the producer records, or "clang-missing".
-fn clang_version(env: Span<StrView>) -> String
+# The one-line `clang --version` the producer records, or "clang-missing"
+# when no clang runs. The line is remembered in `<root>/build/clang-version`
+# under the clang binary's identity, the file cas.py's target_id shares, so
+# a build after the bootstrap runs no clang to learn it.
+pub fn clang_version(root: StrView, env: Span<StrView>) -> String
+    let path: String = match which("clang")
+        Some(p) => p
+        None => return string_from("clang-missing")
+    let identity: String = match clang_identity(path.as_view())
+        Some(id) => id
+        None => return string_from("clang-missing")
+    let memo: String = path_join(root, CLANG_VERSION_MEMO)
+    match remembered_version(memo.as_view(), identity.as_view())
+        Some(line) => return line
+        None => pass
     var args: Vec<StrView> = vec_new<StrView>()
     args.push("--version")
-    match run_merged("clang", span_from_vec<StrView>(@args), env)
-        Ok(out) =>
-            if out.code == 0
-                string_from(first_line(out.out.as_view()))
-            else
-                string_from("clang-missing")
-        Err(_) => string_from("clang-missing")
+    let out: Output = match run_merged(path.as_view(), span_from_vec<StrView>(@args), env)
+        Ok(o) => o
+        Err(_) => return string_from("clang-missing")
+    if out.code != 0
+        return string_from("clang-missing")
+    let line: String = string_from(first_line(out.out.as_view()))
+    remember_version(memo.as_view(), identity.as_view(), line.as_view())
+    line
+
+# The memo's path under the compiler root.
+const CLANG_VERSION_MEMO: StrView = "build/clang-version"
+
+# `<path> <size> <mtime s> <mtime ns>`: a clang binary as the memo keys it,
+# or None when it cannot be read.
+pub fn clang_identity(path: StrView) -> Option<String>
+    let st: Stat = match stat(path)
+        Ok(s) => s
+        Err(_) => return None
+    var out: String = string_new()
+    format_into(@&out, "{path} {st.st_size} {st.st_mtime} {st.st_mtime_ns}")
+    Some(out)
+
+# The version line `memo` holds for `identity`, or None when it holds
+# another clang's, nothing, or no file.
+pub fn remembered_version(memo: StrView, identity: StrView) -> Option<String>
+    let text: String = match read_file(memo)
+        Ok(t) => t
+        Err(_) => return None
+    let body: StrView = text.as_view()
+    let nl: i64 = body.find_byte(10)
+    if nl >= body.len or not body.take(nl).eq(identity)
+        return None
+    let line: StrView = first_line(body.skip(nl + 1))
+    if line.len == 0
+        return None
+    Some(string_from(line))
+
+# Record `line` for `identity` in `memo`, whole or not at all. A failed
+# write only costs the next build a probe.
+pub fn remember_version(memo: StrView, identity: StrView, line: StrView)
+    let dir: StrView = path_dirname(memo)
+    match mkdir_all(dir)
+        Ok(_) => pass
+        Err(_) => return
+    var text: String = string_from(identity)
+    text.push('\n')
+    text.push_str(line)
+    text.push('\n')
+    let tmp: String = private_path(dir, path_basename(memo))
+    match write_file(tmp.as_view(), text.as_view())
+        Ok(_) => pass
+        Err(_) => return
+    match rename(tmp.as_view(), memo)
+        Ok(_) => pass
+        Err(_) =>
+            match unlink(tmp.as_view())
+                Ok(_) => pass
+                Err(_) => pass
 
 # sha256 of the razm sources rllvm's manifest records (producers._razm_lib_sha),
 # or "unrecorded" when there is no readable manifest.
