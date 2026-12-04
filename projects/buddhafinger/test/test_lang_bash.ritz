@@ -1,0 +1,368 @@
+# test/test_lang_bash.ritz - the Bash and rzsh lexers.
+#
+# Each case lexes lines in order, carrying one LineState from line to line,
+# and compares each line's "shape": the line with every byte replaced by the
+# class of the token it is in (`.` outside any token).
+#   K keyword   T builtin   L true/false   N number   S string
+#   E escape    # comment   A expansion ($x, ${x}, $(, `, $(( ... ))
+# Then the drift test: the rzsh builtins against the shell's own list.
+
+import ritzlib.fs { read_file }
+import ritzlib.gvec
+import ritzlib.strview { StrView }
+import ritzlib.string { String, string_new }
+
+import syntax.lexer { Kind, LineState, Token, line_state_new, line_tag }
+import syntax.lang_bash { Dialect, lex_bash_line, lex_shell_line, rzsh_builtins }
+import syntax.lang_rzsh { lex_rzsh_line }
+
+fn letter(k: Kind) -> u8
+    match k
+        Kind.Keyword => 'K'
+        Kind.Type => 'T'
+        Kind.Literal => 'L'
+        Kind.Number => 'N'
+        Kind.String => 'S'
+        Kind.Escape => 'E'
+        Kind.Char => 'C'
+        Kind.Comment => '#'
+        Kind.Attribute => 'A'
+
+enum Shell
+    Bash
+    Rzsh
+
+# `line`'s shape under `shell`, starting from and updating `state`. Also
+# checks the tokens are ascending, non-empty and inside the line, which the
+# screen relies on.
+[[test_helper]]
+fn shape(shell: Shell, line: StrView, state: @&LineState) -> String
+    var toks: Vec<Token> = vec_new<Token>()
+    match shell
+        Bash => lex_bash_line(line, state, @&toks)
+        Rzsh => lex_rzsh_line(line, state, @&toks)
+    var out = string_new()
+    for i in 0..line.len
+        out.push('.')
+    var end: i64 = 0
+    for i in 0..toks.len()
+        let t = toks.get(i)
+        assert t.len > 0
+        assert t.start >= end
+        assert t.start + t.len <= line.len
+        end = t.start + t.len
+        for k in t.start..end
+            out.set_char(k, letter(t.kind))
+    out
+
+[[test_helper]]
+fn next_is(shell: Shell, line: StrView, want: StrView, state: @&LineState) -> bool
+    let got = shape(shell, line, state)
+    if not got.eq(want)
+        print("lex  {line}\nwant {want}\ngot  {got.as_view()}\n")
+        return false
+    true
+
+# One line from a fresh state, which it must leave closed.
+[[test_helper]]
+fn bash_is(line: StrView, want: StrView) -> bool
+    var st = line_state_new()
+    let ok = next_is(Shell.Bash, line, want, @&st)
+    assert st.mode == 0, "a whole construct leaves nothing open"
+    ok
+
+[[test_helper]]
+fn rzsh_is(line: StrView, want: StrView) -> bool
+    var st = line_state_new()
+    let ok = next_is(Shell.Rzsh, line, want, @&st)
+    assert st.mode == 0, "rzsh carries nothing across lines"
+    ok
+
+# ============================================================================
+# Words
+# ============================================================================
+
+[[test]]
+fn test_bash_keywords_and_builtins_in_command_position() -> i32
+    assert bash_is("if [ -f x ]; then echo hi; fi", "KK.T.........KKKK.TTTT.....KK")
+    assert bash_is("while read l; do local n=1; done", "KKKKK.TTTT....KK.TTTTT......KKKK")
+    assert bash_is("FOO=1 echo x", "......TTTT..")
+    0
+
+[[test]]
+fn test_bash_words_outside_command_position_are_plain() -> i32
+    assert bash_is("echo if done", "TTTT........")
+    assert bash_is("grep -e echo f", "..............")
+    assert bash_is("echoes fi_x", "...........")
+    0
+
+[[test]]
+fn test_bash_for_case_and_test_keywords() -> i32
+    assert bash_is("for f in *.txt; do cat \"$f\"; done", "KKK...KK........KK.....SAAS..KKKK")
+    assert bash_is("case $x in a) echo;; esac", "KKKK.AA.KK....TTTT...KKKK")
+    assert bash_is("[[ $a == b ]]", "KK.AA......KK")
+    assert bash_is("function go {", "KKKKKKKK.....")
+    0
+
+[[test]]
+fn test_bash_true_and_false_are_literals() -> i32
+    assert bash_is("true; false", "LLLL..LLLLL")
+    0
+
+[[test]]
+fn test_bash_ritz_literal_words_are_plain_commands() -> i32
+    assert bash_is("null", "....")
+    assert bash_is("Some; Ok; nil", ".............")
+    0
+
+# ============================================================================
+# Expansions
+# ============================================================================
+
+[[test]]
+fn test_bash_variables() -> i32
+    assert bash_is("echo $HOME ${PATH:-/bin} $? $1 $$", "TTTT.AAAAA.AAAAAAAAAAAAA.AA.AA.AA")
+    assert bash_is("echo $# a$", "TTTT.AA...")
+    0
+
+[[test]]
+fn test_bash_command_substitution_lexes_its_command() -> i32
+    assert bash_is("x=$(date +%s)", "..AA........A")
+    assert bash_is("echo \"$(pwd)/x\"", "TTTT.SAATTTASSS")
+    assert bash_is("echo `pwd`", "TTTT.ATTTA")
+    assert bash_is("echo $(echo $(pwd))", "TTTT.AATTTT.AATTTAA")
+    0
+
+[[test]]
+fn test_bash_deep_substitution_nesting_is_bounded() -> i32
+    var line = string_new()
+    for i in 0..200
+        line.push_str("$(")
+    var st = line_state_new()
+    let got = shape(Shell.Bash, line.as_view(), @&st)
+    # The first 32 `$(` open substitutions; past the bound the rest is plain.
+    for i in 0..64
+        assert got.as_view().get(i) == 'A'
+    assert got.as_view().get(64) == '.'
+    0
+
+[[test]]
+fn test_bash_arithmetic() -> i32
+    assert bash_is("echo $((x + 10))", "TTTT.AAA....NNAA")
+    assert bash_is("echo $(( $n * (2) ))", "TTTT.AAA.AA....N..AA")
+    0
+
+# ============================================================================
+# Strings
+# ============================================================================
+
+[[test]]
+fn test_bash_single_quotes_have_no_escapes() -> i32
+    assert bash_is("echo 'a\\n$x'", "TTTT.SSSSSSS")
+    0
+
+[[test]]
+fn test_bash_double_quotes_escape_only_their_specials() -> i32
+    assert bash_is("echo \"a\\\"b\\$c\\n\"", "TTTT.SSEESEESSSS")
+    assert bash_is("echo \"$x and ${y}\"", "TTTT.SAASSSSSAAAAS")
+    assert bash_is("echo \"a\\\\b\"", "TTTT.SSEESS")
+    0
+
+[[test]]
+fn test_bash_ansi_c_quotes_escape() -> i32
+    assert bash_is("echo $'a\\tb'", "TTTT.SSSEESS")
+    0
+
+[[test]]
+fn test_bash_quotes_continue_across_lines() -> i32
+    var st = line_state_new()
+    assert next_is(Shell.Bash, "echo \"abc", "TTTT.SSSS", @&st)
+    assert st.mode != 0, "the double quote is open"
+    assert next_is(Shell.Bash, "d$x\" ls", "SAAS...", @&st)
+    assert st.mode == 0
+    assert next_is(Shell.Bash, "echo \"a\\", "TTTT.SSE", @&st)
+    assert st.mode != 0, "a `\\` ending the line continues the string"
+    assert next_is(Shell.Bash, "\"", "S", @&st)
+    assert st.mode == 0
+    assert next_is(Shell.Bash, "echo 'a", "TTTT.SS", @&st)
+    assert next_is(Shell.Bash, "$x", "SS", @&st)
+    assert next_is(Shell.Bash, "b' cd", "SS...", @&st)
+    assert st.mode == 0
+    0
+
+# ============================================================================
+# Comments and numbers
+# ============================================================================
+
+[[test]]
+fn test_bash_comments_start_a_word() -> i32
+    assert bash_is("#!/bin/bash", "###########")
+    assert bash_is("echo a#b # note", "TTTT.....######")
+    assert bash_is("  # x", "..###")
+    0
+
+[[test]]
+fn test_bash_numbers() -> i32
+    assert bash_is("exit 3", "TTTT.N")
+    assert bash_is("echo 2>&1 x1", "TTTT.N..N...")
+    assert bash_is("echo 3x", "TTTT...")
+    0
+
+[[test]]
+fn test_bash_backslash_escapes_outside_quotes() -> i32
+    assert bash_is("echo \\$x", "TTTT.EE.")
+    0
+
+# ============================================================================
+# Heredocs
+# ============================================================================
+
+[[test]]
+fn test_bash_heredoc_body_expands_until_its_delimiter() -> i32
+    var st = line_state_new()
+    assert next_is(Shell.Bash, "cat <<EOF", "......SSS", @&st)
+    assert st.mode != 0, "the heredoc is open"
+    assert next_is(Shell.Bash, "hello $USER", "SSSSSSAAAAA", @&st)
+    assert next_is(Shell.Bash, "EOFX", "SSSS", @&st)
+    assert next_is(Shell.Bash, "EOF", "SSS", @&st)
+    assert st.mode == 0, "the delimiter closes it"
+    assert next_is(Shell.Bash, "echo done", "TTTT.....", @&st)
+    0
+
+[[test]]
+fn test_bash_quoted_heredoc_does_not_expand() -> i32
+    var st = line_state_new()
+    assert next_is(Shell.Bash, "cat <<'END' > f", "......SSSSS....", @&st)
+    assert next_is(Shell.Bash, "$x", "SS", @&st)
+    assert next_is(Shell.Bash, "END", "SSS", @&st)
+    assert st.mode == 0
+    0
+
+[[test]]
+fn test_bash_dash_heredoc_strips_leading_tabs() -> i32
+    var st = line_state_new()
+    assert next_is(Shell.Bash, "cat <<-EOF", ".......SSS", @&st)
+    assert next_is(Shell.Bash, "\tbody", ".SSSS", @&st)
+    assert next_is(Shell.Bash, "\tEOF", ".SSS", @&st)
+    assert st.mode == 0
+    0
+
+[[test]]
+fn test_bash_here_string_and_bare_redirect_open_nothing() -> i32
+    assert bash_is("cat <<< \"$x\"", "........SAAS")
+    assert bash_is("cat <<", "......")
+    0
+
+[[test]]
+fn test_bash_line_state_compares_what_is_open() -> i32
+    var a = line_state_new()
+    var b = line_state_new()
+    assert a.eq(@b)
+    var toks: Vec<Token> = vec_new<Token>()
+    lex_bash_line("cat <<EOF", @&a, @&toks)
+    assert not a.eq(@b)
+    lex_bash_line("cat <<END", @&b, @&toks)
+    assert not a.eq(@b), "a different delimiter is a different state"
+    assert a.tag == line_tag("EOF"), "the tag is the delimiter's"
+    0
+
+# ============================================================================
+# rzsh
+# ============================================================================
+
+[[test]]
+fn test_rzsh_builtins_and_no_keywords() -> i32
+    assert rzsh_is("cd /tmp; ls | trace x", "TT.......TT...TTTTT..")
+    assert rzsh_is("if x; pwd", "......TTT")
+    assert rzsh_is("source f; exit 1", "..........TTTT.N")
+    0
+
+[[test]]
+fn test_rzsh_variables_quotes_and_comments() -> i32
+    assert rzsh_is("echo $X ${Y} $? \"a$Z\\\"\" 'b' # no", "TTTT.AA.AAAA.AA.SSAAEES.SSS.####")
+    0
+
+[[test]]
+fn test_rzsh_has_no_substitution_or_heredoc() -> i32
+    assert rzsh_is("echo $(pwd) `pwd`", "TTTT.............")
+    assert rzsh_is("cat <<EOF", ".........")
+    0
+
+[[test]]
+fn test_rzsh_quotes_end_at_the_line() -> i32
+    var st = line_state_new()
+    assert next_is(Shell.Rzsh, "echo \"a", "TTTT.SS", @&st)
+    assert st.mode == 0, "rzsh refuses an unterminated quote"
+    assert next_is(Shell.Rzsh, "ls", "TT", @&st)
+    0
+
+[[test_helper]]
+fn same_tokens(a: @Vec<Token>, b: @Vec<Token>) -> bool
+    assert a.len() == b.len()
+    for i in 0..a.len()
+        let x = a.get(i)
+        let y = b.get(i)
+        assert x.start == y.start and x.len == y.len and x.kind == y.kind
+    true
+
+[[test]]
+fn test_lex_shell_line_is_each_dialects_lexer() -> i32
+    let line = "if x; then echo $(pwd) \"$y\"; fi # note"
+    var st = line_state_new()
+    var by_dialect: Vec<Token> = vec_new<Token>()
+    var by_name: Vec<Token> = vec_new<Token>()
+    lex_shell_line(line, Dialect.Bash, @&st, @&by_dialect)
+    lex_bash_line(line, @&st, @&by_name)
+    assert same_tokens(@by_dialect, @by_name), "Bash"
+    by_dialect.clear()
+    by_name.clear()
+    lex_shell_line(line, Dialect.Rzsh, @&st, @&by_dialect)
+    lex_rzsh_line(line, @&st, @&by_name)
+    assert same_tokens(@by_dialect, @by_name), "rzsh"
+    assert by_dialect.len() > 0
+    0
+
+# rzsh's builtins: is_builtin in the shell's stage.ritz.
+const RZSH_STAGE: StrView = "../rzsh/src/stage.ritz"
+
+# The words is_builtin compares its command with: each `cmd.eq("...")`.
+[[test_helper]]
+fn shell_builtin_words(src: StrView) -> Vec<StrView>
+    var words: Vec<StrView> = vec_new<StrView>()
+    let start = src.find("pub fn is_builtin(")
+    assert start < src.len
+    let body = src.skip(start)
+    let marker = "cmd.eq(\""
+    var rest = body.take(body.find("\n\n"))
+    while true
+        let at = rest.find(marker)
+        if at >= rest.len
+            break
+        let word = rest.skip(at + marker.len)
+        let close = word.find_byte('"')
+        words.push(word.take(close))
+        rest = word.skip(close)
+    words
+
+[[test]]
+fn test_rzsh_builtins_match_the_shells() -> i32
+    var text = string_new()
+    match read_file(RZSH_STAGE)
+        Ok(t) => text = t
+        Err(_) =>
+            print("cannot read {RZSH_STAGE}\n")
+            assert false
+    let shell = shell_builtin_words(text.as_view())
+    let editor = rzsh_builtins()
+    # A sanity floor: an extraction that finds nothing proves nothing.
+    assert shell.len() > 10
+    assert shell.len() == editor.len()
+    for i in 0..shell.len()
+        var found = false
+        for j in 0..editor.len()
+            if editor.get(j).eq(shell.get(i))
+                found = true
+        if not found
+            print("rzsh builtin {shell.get(i)} is not colored\n")
+        assert found
+    0
