@@ -26,10 +26,12 @@
 # 1920x1080 (AGAST #5304), and the session draws its font 1:1 at whatever
 # size that is, so the grid is the frame's and not a doubled small grid.
 # The driver refuses a frame under 1400x900 (AGAST #5459). A second
-# boot attaches `-serial file:...`: Prism mode runs `/bin/rz --version` there,
-# so that transcript is the Prism image's rz check (AGAST #5126), and both
+# boot attaches `-serial file:...`: init starts the session and runs no
+# other program, so no tool's output may reach that transcript, and both
 # boots print their time-to-first-frame, so the cost of driving COM1 is
-# measured, not guessed. A third boot runs the guest-surface scenario:
+# measured, not guessed. The tools the image ships (rz, ssh, ssh-keygen,
+# deckard, grab) must be in the initramfs, and the first boot's shell runs
+# `deckard --help`, `grab --help` and `ssh-keygen -h`. A third boot runs the guest-surface scenario:
 # `vkcube` splits the screen, `Ctrl-T` swaps the split and resizes the cube,
 # and the cube keeps spinning (AGAST #5465). A DOOM boot runs `doom` from
 # the terminal: the session types the keyboard into its pty while it holds
@@ -122,10 +124,13 @@ os_out_build
 # (AGAST #5086): the device behind the IOMMU.
 NIC_DEV="virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on"
 
+# The user's tools: each must reach the initramfs as /bin/<tool>.
+SHIPPED_TOOLS="rz ssh ssh-keygen deckard grab"
+
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/prism_demo.elf" "$INITRAMFS_BIN/prism_session.elf" \
          "$INITRAMFS_BIN/prismd.elf" "$INITRAMFS_BIN/prism_client.elf" \
-         "$INITRAMFS_BIN/ssh.elf" "$INITRAMFS_BIN/ssh-keygen.elf" \
+         "$INITRAMFS_BIN/rz.elf" "$INITRAMFS_BIN/ssh.elf" "$INITRAMFS_BIN/ssh-keygen.elf" \
          "$INITRAMFS_BIN/deckard.elf" "$INITRAMFS_BIN/grab.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
@@ -167,6 +172,14 @@ python3 "$PROJECTS_DIR/harland/tools/mkinitramfs.py" \
     --file "$INDIUM_DIR/assets/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png" \
     --output "$WORK/initramfs.tar" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
+initramfs_files="$(tar -tf "$WORK/initramfs.tar")" \
+    || { echo "FAIL: cannot list the initramfs"; exit 1; }
+for tool in $SHIPPED_TOOLS; do
+    if ! printf '%s\n' "$initramfs_files" | grep -qxF "./bin/$tool"; then
+        echo "FAIL: /bin/$tool is not in the Indium initramfs"
+        exit 1
+    fi
+done
 cp "$WORK/initramfs.tar" "$WORK/esp/harland/initramfs.tar"
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
@@ -317,8 +330,8 @@ out_none="$(boot no-serial none)" || rc=1
 printf '%s\n' "$out_none"
 t_none="$(frame_time "$out_none")"
 
-# Always the serial-file boot: Prism mode's `/bin/rz --version` writes there,
-# and the version line is the Prism image's evidence that /bin/rz runs.
+# Always the serial-file boot: COM1 is where a program init ran at boot would
+# write, so its transcript proves init runs none.
 out_file="$(boot serial "file:$WORK/serial.log")" || rc=1
 printf '%s\n' "$out_file"
 t_file="$(frame_time "$out_file")"
@@ -327,7 +340,9 @@ t_file="$(frame_time "$out_file")"
 # insert at the caret, `clear` must leave only a prompt, and one Ctrl-C must
 # stop a running ping: prism_session.py reports each phase on its stdout.
 if [ "$rc" -eq 0 ]; then
-    for marker in "ECHO before Enter" "MIDLINE insert at the caret" "CLEAR" "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen"; do
+    for marker in "ECHO before Enter" "MIDLINE insert at the caret" "CLEAR" \
+                  "TOOL /bin/deckard --help" "TOOL /bin/grab --help" "TOOL /bin/ssh-keygen -h" \
+                  "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen"; do
         if ! printf '%s\n' "$out_none" | grep -qF "$marker"; then
             echo "FAIL: the Prism terminal did not report '$marker' (AGAST #5474)" >&2
             rc=1
@@ -375,34 +390,16 @@ for marker in "DOOM MENU" "DOOM FRAMES" "DOOM EXIT"; do
     fi
 done
 
-if [ "$rc" -eq 0 ]; then
-    if [ ! -f "$WORK/serial.log" ] || ! grep -q 'rz 0\.1\.0' "$WORK/serial.log"; then
-        echo "FAIL: /bin/rz --version did not run in the Indium image: no 'rz 0.1.0' in the serial log" >&2
-        if [ -f "$WORK/serial.log" ]; then
-            sed 's/^/  serial: /' "$WORK/serial.log" >&2
-        fi
-        rc=1
-    fi
-    if [ ! -f "$WORK/serial.log" ] || ! grep -q 'Usage: ssh-keygen' "$WORK/serial.log"; then
-        echo "FAIL: /bin/ssh-keygen did not run in the Indium image: no 'Usage: ssh-keygen' in the serial log" >&2
-        if [ -f "$WORK/serial.log" ]; then
-            sed 's/^/  serial: /' "$WORK/serial.log" >&2
-        fi
-        rc=1
-    fi
-    for tool in ssh deckard grab; do
-        if [ ! -f "$WORK/serial.log" ] || ! grep -q "usage: $tool" "$WORK/serial.log"; then
-            echo "FAIL: /bin/$tool did not run in the Indium image: no 'usage: $tool' in the serial log" >&2
-            if [ -f "$WORK/serial.log" ]; then
-                sed 's/^/  serial: /' "$WORK/serial.log" >&2
-            fi
-            rc=1
-        elif grep -q "\[init_prism\] .*$tool" "$WORK/serial.log"; then
-            echo "FAIL: /bin/$tool's usage probe did not exit 0:" >&2
-            grep "\[init_prism\] .*$tool" "$WORK/serial.log" | sed 's/^/  serial: /' >&2
-            rc=1
-        fi
-    done
+# init starts the session and nothing else: no tool's version or usage
+# line, and no line of init's about running one, is on COM1.
+if [ ! -f "$WORK/serial.log" ]; then
+    echo "FAIL: the serial-file boot wrote no serial log" >&2
+    rc=1
+elif grep -aqE 'rz 0\.1\.0|[Uu]sage: (ssh|ssh-keygen|deckard|grab)\b|\[init_prism\] /bin/(rz|ssh|ssh-keygen|deckard|grab) ' "$WORK/serial.log"; then
+    echo "FAIL: init ran a program besides the session at boot:" >&2
+    grep -aE 'rz 0\.1\.0|[Uu]sage: (ssh|ssh-keygen|deckard|grab)\b|\[init_prism\] /bin/(rz|ssh|ssh-keygen|deckard|grab) ' "$WORK/serial.log" \
+        | sed 's/^/  serial: /' >&2
+    rc=1
 fi
 
 # The default mode: `-- mode=prism` must end at a terminal that echoes a
@@ -491,11 +488,9 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS: one Ctrl-C stopped a running ping and returned the prompt"
     echo "PASS: over PS/2 alone, with no virtio keyboard, the login, the shell and Super+Space / Alt+Tab work"
     echo "PASS: vkcube splits the screen, resizes with the layout, and spins"
-    echo "PASS: /bin/rz --version ran in the Indium image (serial log)"
-    echo "PASS: /bin/ssh -h ran in the Indium image (serial log)"
-    echo "PASS: /bin/ssh-keygen -h ran in the Indium image (serial log)"
+    echo "PASS: rz, ssh, ssh-keygen, deckard and grab are in the initramfs; init ran none at boot"
+    echo "PASS: deckard --help, grab --help and ssh-keygen -h ran from the shell"
     echo "PASS: -- mode=prism fell back to the v1 session and a typed command echoed"
-    echo "PASS: /bin/deckard --help and /bin/grab --help exited 0 in the Indium image (serial log)"
     echo "PASS: Indium renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
     if [ ! -f "$INITRAMFS_BIN/prismd.elf" ] || [ ! -f "$INITRAMFS_BIN/prismterm.elf" ] \
             || ! grep -aqF 'prismd: ready' "$INITRAMFS_BIN/prismd.elf"; then

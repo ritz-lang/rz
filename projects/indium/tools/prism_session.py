@@ -146,6 +146,13 @@ MIDLINE = "e c h o spc x y z left left a ret"
 MIDLINE_OUTPUT = "xayz"
 # `clear` must blank the screen but for a fresh prompt.
 CLEAR = "c l e a r ret"
+# The tools the image ships for the user, each run from the shell on a clear
+# screen: the command typed and the first line of the help it must print.
+TOOL_HELP = (
+    ("/bin/deckard --help", "usage: deckard"),
+    ("/bin/grab --help", "usage: grab"),
+    ("/bin/ssh-keygen -h", "Usage: ssh-keygen"),
+)
 # The graphics demo, run from the terminal. It maps the frame for itself,
 # so its triangle must stay until the next key restores the session
 # (AGAST #5444). `_` is shift-minus on the guest's keyboard.
@@ -669,6 +676,12 @@ def cleared(lines: list[str]) -> bool:
     return len(shown) == 1 and shown[0].startswith("rzsh>")
 
 
+def help_shown(lines: list[str], head: str) -> bool:
+    """A program's help, whose first line starts with `head`, ran to the
+    end: the shell's prompt is back below it."""
+    return any(line.startswith(head) for line in lines) and lines_end_at_prompt(lines)
+
+
 def editor_ready(lines: list[str]) -> bool:
     """The editor's reverse-video status line is on the screen: its mode
     label NORMAL, read out of the cell fill."""
@@ -878,6 +891,8 @@ def watch(args: argparse.Namespace) -> int:
     progress_saved = False
     lowest_live = 0
     nested_at = 0.0
+    # Which of TOOL_HELP the shell is running.
+    tool_index = 0
     prompt_base = 0
     ctrl_at = 0.0
     # The DOOM scenario: when its phase began, and the pictures seen.
@@ -1344,8 +1359,32 @@ def watch(args: argparse.Namespace) -> int:
                 if cleared(lines):
                     save(shots, "clear", shot, text)
                     print("CLEAR")
-                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(NESTED))
-                    phase = "nested"
+                    tool_index = 0
+                    command, _ = TOOL_HELP[tool_index]
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(command)))
+                    phase = "tool"
+                time.sleep(0.1)
+                continue
+            if phase == "tool":
+                command, head = TOOL_HELP[tool_index]
+                if help_shown(lines, head):
+                    save(shots, f"tool-{tool_index}", shot, text)
+                    print(f"TOOL {command}")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CLEAR))
+                    phase = "tool-clear"
+                time.sleep(0.1)
+                continue
+            if phase == "tool-clear":
+                if cleared(lines):
+                    tool_index += 1
+                    if tool_index < len(TOOL_HELP):
+                        command, _ = TOOL_HELP[tool_index]
+                        keys = typed_line(command)
+                        phase = "tool"
+                    else:
+                        keys = NESTED
+                        phase = "nested"
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(keys))
                 time.sleep(0.1)
                 continue
             if phase == "nested":
