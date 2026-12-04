@@ -15,10 +15,10 @@ HTTP/2 support includes the full binary framing layer with stream multiplexing, 
 - HTTP/1.0 and HTTP/1.1 request/response parsing
 - HTTP/1.1 client (`lib/client.ritz`, `lib/message.ritz`): a `Request` and
   `Response` with case-insensitive, repeat-preserving headers, generic over
-  `lib/stream.ritz`'s `Stream` trait (`TcpStream` over a Linux socket). Bodies
-  are read by Content-Length, chunked coding (extensions and trailers) or
-  until close; every length from the peer is bounded and a malformed message
-  is a typed `HttpError`.
+  `lib/stream.ritz`'s `Stream` trait (`lib/tcp.ritz`'s `TcpStream` over a
+  Linux socket). Bodies are read by Content-Length, chunked coding
+  (extensions and trailers) or until close; every length from the peer is
+  bounded and a malformed message is a typed `HttpError`.
 - Chunked transfer encoding
 - Keep-alive connection management
 - HTTP pipelining support
