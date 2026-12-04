@@ -51,7 +51,9 @@ def test_each_package_is_a_bin_with_a_library_and_a_test(name, epic):
     manifest = tomllib.loads((pkg / "ritz.toml").read_text())
 
     assert manifest["package"]["name"] == name
-    bins = manifest.get("bin", [])
+    # One host bin; a package may also ship a Harland build of it
+    # (`<name>.harland`, target_os = "harland") for the Indium image.
+    bins = [b for b in manifest.get("bin", []) if "target_os" not in b]
     assert len(bins) == 1, bins
     assert bins[0]["name"] == name
     assert bins[0]["entry"] == "main::main"
