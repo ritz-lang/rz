@@ -1,0 +1,115 @@
+# test/support/transcript: replay the captured git-upload-pack sessions, and
+# the helpers the protocol tests share.
+#
+# `test/fixtures/proto/<name>.req` holds every byte a real git client sent
+# and `<name>.resp` every byte git-upload-pack answered (see capture.sh
+# there). A request is compared as its packet sequence with each line's
+# trailing LF dropped, since gitprotocol-v2 makes that LF optional and git
+# itself sends some lines with it and some without.
+
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.span
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.object.id { ObjectId }
+import lib.proto.pktline { Packet, PktReader, strip_line_end }
+import lib.proto.v2 { ProtoError }
+
+# The bytes of the fixture at `path`, relative to the package.
+[[test_helper]]
+pub fn fixture(path: StrView) -> Vec<u8>
+    match read_file(path)
+        Ok(text) =>
+            let raw: [u8] = text.as_view().as_bytes()
+            var out: Vec<u8> = vec_with_cap<u8>(raw.len)
+            out.push_span(raw)
+            out
+        Err(_) =>
+            assert false, "the fixture is readable"
+            vec_new<u8>()
+
+# A reader holding the whole of `bytes`, with the input marked as ended.
+pub fn reader_over(bytes: [u8]) -> PktReader
+    var reader = PktReader.new()
+    reader.feed(bytes)
+    reader.finish()
+    reader
+
+# Append one packet's description: `data:<line>`, `delim`, `flush` or
+# `response-end`, then LF.
+fn describe_into(out: @&String, pkt: Packet)
+    match pkt
+        Data(payload) =>
+            out.push_str("data:")
+            out.push_span(strip_line_end(payload))
+        Flush => out.push_str("flush")
+        Delim => out.push_str("delim")
+        ResponseEnd => out.push_str("response-end")
+        NeedMore => out.push_str("need-more")
+    out.push('\n')
+
+# The packets of the next request in `reader`, up to and including its flush,
+# described one per line.
+[[test_helper]]
+pub fn next_request(reader: @&PktReader) -> String
+    var out: String = string_new()
+    loop
+        match reader.next()
+            Ok(pkt) =>
+                describe_into(@&out, pkt)
+                match pkt
+                    Flush => return out
+                    NeedMore =>
+                        assert false, "the request ends with a flush"
+                        return out
+                    _ => pass
+            Err(_) =>
+                assert false, "the transcript is well framed"
+                return out
+
+# The description of request number `index` (from 0) of `<name>.req`.
+[[test_helper]]
+pub fn git_request(path: StrView, index: i64) -> String
+    let bytes: Vec<u8> = fixture(path)
+    var reader = reader_over(bytes.as_view().as_bytes())
+    for _ in 0..index
+        next_request(@&reader)
+    next_request(@&reader)
+
+# The description of one request we wrote, in `next_request`'s form.
+[[test_helper]]
+pub fn written_request(bytes: @Vec<u8>) -> String
+    var reader = reader_over(bytes.as_view().as_bytes())
+    let text: String = next_request(@&reader)
+    assert reader.buffered() == 0, "one request, nothing after its flush"
+    text
+
+# One word per ProtoError variant, so a test can say which refusal it wants.
+pub fn error_kind(e: @ProtoError) -> StrView
+    match *e
+        NotVersion2 => "not-version-2"
+        UnexpectedPacket => "unexpected-packet"
+        BadLine => "bad-line"
+        TooMany(_) => "too-many"
+        BadId(_) => "bad-id"
+        WrongHash => "wrong-hash"
+        BadRefName(_) => "bad-ref-name"
+        UnknownHash => "unknown-hash"
+        Remote(_) => "remote"
+        Fatal(_) => "fatal"
+        BadSideband(_) => "bad-sideband"
+        UnexpectedSection => "unexpected-section"
+        UnsolicitedAck => "unsolicited-ack"
+        Finished => "finished"
+        Framing(_) => "framing"
+
+# The object ID `hex` spells.
+[[test_helper]]
+pub fn id_of(hex: StrView) -> ObjectId
+    match ObjectId.parse(hex)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the test's ID is 40 hex digits"
+            ObjectId.Sha1([0; 20])

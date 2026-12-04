@@ -1,0 +1,531 @@
+# test/test_proto_v2.ritz - protocol v2 capabilities and ls-refs (lib/proto/v2).
+#
+# The good paths replay git-upload-pack's own answers from
+# test/fixtures/proto and compare our requests with the ones a real git
+# client sent in the same session. The refusals are hand-built packets, one
+# per rule of gitprotocol-v2 the reader enforces.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.proto.pktline { Packet, PktReader, write_delim, write_flush, write_line }
+import lib.proto.v2 { AdvertReader, Capabilities, LsRefsReader, LsRefsRequest }
+import lib.proto.v2 { MAX_CAPABILITIES, ProtoError, Ref, RequestCaps, Step, write_ls_refs }
+import lib.proto.v2 { parse_wire_id, payload_text, refuse_err_line, request_line, write_command }
+import test.support.transcript { error_kind, fixture, git_request, id_of, reader_over }
+import test.support.transcript { written_request }
+
+const CLONE_REQ: StrView = "test/fixtures/proto/clone.req"
+const CLONE_RESP: StrView = "test/fixtures/proto/clone.resp"
+const GIT_AGENT: StrView = "git/2.53.0-Linux"
+const TIP: StrView = "14669f0b84d27d854264851ffc0b5342937efcc4"
+const BARE_LS_REFS: StrView = "data:command=ls-refs\ndelim\ndata:ref-prefix HEAD\nflush\n"
+const SHA256_FETCH: StrView = "data:command=fetch\ndata:object-format=sha256\ndelim\nflush\n"
+const SHA256_ID: StrView = "0000000000000000000000000000000000000000000000000000000000000001"
+const TAG: StrView = "f9978726d07eec8a2a4163ed881de25321da5084"
+
+
+
+# The capability advertisement at the front of `reader`.
+[[test_helper]]
+fn advert_of(reader: @&PktReader) -> Capabilities
+    var adv = AdvertReader.new()
+    loop
+        match reader.next()
+            Ok(pkt) =>
+                match adv.on_packet(pkt)
+                    Ok(step) =>
+                        match step
+                            Complete => return adv.finish()
+                            More => pass
+                    Err(_) =>
+                        assert false, "the advertisement parses"
+                        return adv.finish()
+            Err(_) =>
+                assert false, "the advertisement is well framed"
+                return adv.finish()
+
+# Why the packets in `wire` are not an advertisement, by kind, or `ok`.
+fn advert_refusal(wire: [u8]) -> StrView
+    var reader = reader_over(wire)
+    var adv = AdvertReader.new()
+    loop
+        match reader.next()
+            Ok(pkt) =>
+                match pkt
+                    NeedMore => return "incomplete"
+                    _ => pass
+                match adv.on_packet(pkt)
+                    Ok(step) =>
+                        match step
+                            Complete => return "ok"
+                            More => pass
+                    Err(e) => return error_kind(@e)
+            Err(_) => return "framing"
+
+# The refs of the ls-refs answer that `reader` is at, once it is complete.
+[[test_helper]]
+fn refs_of(reader: @&PktReader, hash: HashKind) -> Vec<Ref>
+    var ls = LsRefsReader.new(hash)
+    loop
+        match reader.next()
+            Ok(pkt) =>
+                match ls.on_packet(pkt)
+                    Ok(step) =>
+                        match step
+                            Complete => return ls.finish()
+                            More => pass
+                    Err(_) =>
+                        assert false, "the ls-refs answer parses"
+                        return ls.finish()
+            Err(_) =>
+                assert false, "the ls-refs answer is well framed"
+                return ls.finish()
+
+# Why the ls-refs answer in `wire` is refused, by kind, or `ok`.
+fn ls_refs_refusal(wire: [u8]) -> StrView
+    var reader = reader_over(wire)
+    var ls = LsRefsReader.new(HashKind.Sha1)
+    loop
+        match reader.next()
+            Ok(pkt) =>
+                match pkt
+                    NeedMore => return "incomplete"
+                    _ => pass
+                match ls.on_packet(pkt)
+                    Ok(step) =>
+                        match step
+                            Complete => return "ok"
+                            More => pass
+                    Err(e) => return error_kind(@e)
+            Err(_) => return "framing"
+
+# `ls_refs_refusal` of an answer that is `line` and a flush.
+fn line_says(line: StrView) -> StrView
+    var lines: [1]StrView = [line]
+    let wire: Vec<u8> = packets(@lines)
+    ls_refs_refusal(wire.as_view().as_bytes())
+
+# `line_says` of the line `<TIP> <rest>`.
+fn tip_says(rest: StrView) -> StrView
+    var line: String = string_new()
+    format_into(@&line, "{TIP} {rest}")
+    line_says(line.as_view())
+
+# `advert_refusal` of `lines`, one data packet each, then a flush.
+fn advert_says(lines: [StrView]) -> StrView
+    let wire: Vec<u8> = packets(lines)
+    advert_refusal(wire.as_view().as_bytes())
+
+# A stream of `lines`, one data packet each, then a flush.
+fn packets(lines: [StrView]) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    for line in lines
+        match write_line(@&out, line)
+            Ok(_) => pass
+            Err(_) => pass
+    write_flush(@&out)
+    out
+
+# The advertisement git 2.53 sends, with `extra` in place of object-format.
+fn advert_with(extra: StrView) -> Capabilities
+    var lines: [3]StrView = ["version 2", "ls-refs=unborn", extra]
+    let wire: Vec<u8> = packets(@lines)
+    var reader = reader_over(wire.as_view().as_bytes())
+    advert_of(@&reader)
+
+[[test]]
+fn test_advert_reads_git_capabilities() -> i32
+    let resp: Vec<u8> = fixture(CLONE_RESP)
+    var reader = reader_over(resp.as_view().as_bytes())
+    let caps: Capabilities = advert_of(@&reader)
+    assert caps.len() == 5, "agent, ls-refs, fetch, server-option, object-format"
+    assert caps.has("ls-refs"), "ls-refs"
+    assert caps.has("server-option"), "a key with no value"
+    assert not caps.has("version"), "the version line is not a capability"
+    assert not caps.has("ls-ref"), "keys match whole"
+    match caps.value("agent")
+        Some(v) =>
+            assert v.eq(GIT_AGENT), "the agent's value"
+        None =>
+            assert false, "agent has a value"
+    match caps.value("server-option")
+        Some(_) =>
+            assert false, "server-option has no value"
+        None => pass
+    assert caps.supports("fetch", "shallow"), "fetch=shallow wait-for-done"
+    assert caps.supports("fetch", "wait-for-done"), "the last feature"
+    assert caps.supports("ls-refs", "unborn"), "ls-refs=unborn"
+    assert not caps.supports("fetch", "filter"), "not advertised"
+    assert not caps.supports("fetch", "wait"), "features match whole"
+    assert not caps.supports("push", "shallow"), "no such command"
+    match caps.object_format()
+        Ok(kind) =>
+            assert kind == HashKind.Sha1, "object-format=sha1"
+        Err(_) =>
+            assert false, "sha1 is a known format"
+    match reader.next()
+        Ok(pkt) =>
+            match pkt
+                Data(line) =>
+                    assert line.len == 76, "the reader stops after the flush: HEAD is next"
+                Flush | Delim | ResponseEnd | NeedMore =>
+                    assert false, "HEAD is next"
+        Err(_) =>
+            assert false, "well framed"
+    0
+
+[[test]]
+fn test_advert_object_format_names_the_hash() -> i32
+    match advert_with("object-format=sha256").object_format()
+        Ok(kind) =>
+            assert kind == HashKind.Sha256, "sha256"
+        Err(_) =>
+            assert false, "sha256 is known"
+    match advert_with("server-option").object_format()
+        Ok(kind) =>
+            assert kind == HashKind.Sha1, "no object-format means sha1"
+        Err(_) =>
+            assert false, "absent is sha1"
+    match advert_with("object-format=md5").object_format()
+        Ok(_) =>
+            assert false, "md5 is not a git hash"
+        Err(e) =>
+            assert error_kind(@e).eq("unknown-hash"), "unknown-hash"
+    0
+
+[[test]]
+fn test_advert_refuses_other_versions() -> i32
+    var v1: [2]StrView = ["version 1", "agent=x"]
+    assert advert_says(@v1).eq("not-version-2"), "version 1"
+    var v0: [1]StrView = ["14669f0b84d27d854264851ffc0b5342937efcc4 HEAD"]
+    assert advert_says(@v0).eq("not-version-2"), "a v0 ref line"
+    var empty: [0]StrView = []
+    assert advert_says(@empty).eq("not-version-2"), "a bare flush"
+    0
+
+[[test]]
+fn test_advert_refuses_bad_lines_and_packets() -> i32
+    var blank: [2]StrView = ["version 2", ""]
+    assert advert_says(@blank).eq("bad-line"), "an empty key"
+    var eq_only: [2]StrView = ["version 2", "=value"]
+    assert advert_says(@eq_only).eq("bad-line"), "a key-less value"
+    var wire: Vec<u8> = vec_new<u8>()
+    match write_line(@&wire, "version 2")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a short line fits"
+    write_delim(@&wire)
+    assert advert_refusal(wire.as_view().as_bytes()).eq("unexpected-packet"), "a delim"
+    var ok: [2]StrView = ["version 2", "agent=x"]
+    assert advert_says(@ok).eq("ok"), "the control case"
+    0
+
+[[test]]
+fn test_advert_refuses_more_than_max_capabilities() -> i32
+    var at_cap: Vec<u8> = vec_new<u8>()
+    var over: Vec<u8> = vec_new<u8>()
+    match write_line(@&at_cap, "version 2")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "fits"
+    match write_line(@&over, "version 2")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "fits"
+    for _ in 0..MAX_CAPABILITIES
+        match write_line(@&at_cap, "k")
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "fits"
+        match write_line(@&over, "k")
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "fits"
+    match write_line(@&over, "k")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "fits"
+    write_flush(@&at_cap)
+    write_flush(@&over)
+    assert advert_refusal(at_cap.as_view().as_bytes()).eq("ok"), "exactly the cap"
+    assert advert_refusal(over.as_view().as_bytes()).eq("too-many"), "one past it"
+    0
+
+[[test]]
+fn test_request_caps_follow_the_server() -> i32
+    let resp: Vec<u8> = fixture(CLONE_RESP)
+    var reader = reader_over(resp.as_view().as_bytes())
+    let git: Capabilities = advert_of(@&reader)
+    match RequestCaps.for_server(@git, "deckard/0.1")
+        Ok(caps) =>
+            assert caps.hash == HashKind.Sha1, "the server's hash"
+            assert caps.send_agent, "git advertises agent"
+            assert caps.send_format, "git advertises object-format"
+        Err(_) =>
+            assert false, "git's capabilities are usable"
+    let bare: Capabilities = advert_with("server-option")
+    match RequestCaps.for_server(@bare, "deckard/0.1")
+        Ok(caps) =>
+            assert not caps.send_agent, "no agent capability, no agent line"
+            assert not caps.send_format, "no object-format capability, no line"
+            var out: Vec<u8> = vec_new<u8>()
+            var prefixes: [1]StrView = ["HEAD"]
+            let req = LsRefsRequest {
+                peel: false, symrefs: false, unborn: false, prefixes: @prefixes
+            }
+            match write_ls_refs(@&out, @caps, @req)
+                Ok(_) =>
+                    let text: String = written_request(@out)
+                    assert text.eq(BARE_LS_REFS), "only the command"
+                Err(_) =>
+                    assert false, "the request fits"
+        Err(_) =>
+            assert false, "a sha1 server without extras is usable"
+    let odd: Capabilities = advert_with("object-format=md5")
+    match RequestCaps.for_server(@odd, "deckard/0.1")
+        Ok(_) =>
+            assert false, "an unknown hash is refused"
+        Err(e) =>
+            assert error_kind(@e).eq("unknown-hash"), "unknown-hash"
+    0
+
+[[test]]
+fn test_ls_refs_request_matches_git() -> i32
+    let resp: Vec<u8> = fixture(CLONE_RESP)
+    var reader = reader_over(resp.as_view().as_bytes())
+    let git: Capabilities = advert_of(@&reader)
+    match RequestCaps.for_server(@git, GIT_AGENT)
+        Ok(caps) =>
+            var prefixes: [3]StrView = ["refs/heads/", "refs/tags/", "HEAD"]
+            let req = LsRefsRequest { peel: true, symrefs: true, unborn: true, prefixes: @prefixes }
+            var out: Vec<u8> = vec_new<u8>()
+            match write_ls_refs(@&out, @caps, @req)
+                Ok(_) =>
+                    let ours: String = written_request(@out)
+                    let theirs: String = git_request(CLONE_REQ, 0)
+                    assert ours.eq_string(@theirs), "the packets git sent"
+                Err(_) =>
+                    assert false, "the request fits"
+        Err(_) =>
+            assert false, "git's capabilities are usable"
+    0
+
+[[test]]
+fn test_ls_refs_request_refuses_an_oversized_prefix() -> i32
+    var huge: String = string_new()
+    for _ in 0..70000
+        huge.push('a')
+    var prefixes: [1]StrView = [huge.as_view()]
+    let req = LsRefsRequest { peel: false, symrefs: false, unborn: false, prefixes: @prefixes }
+    let caps = RequestCaps { agent: "", hash: HashKind.Sha1, send_agent: false, send_format: false }
+    var out: Vec<u8> = vec_new<u8>()
+    match write_ls_refs(@&out, @caps, @req)
+        Ok(_) =>
+            assert false, "a prefix longer than a pkt-line"
+        Err(e) =>
+            assert error_kind(@e).eq("framing"), "framing"
+    0
+
+[[test]]
+fn test_ls_refs_reads_git_refs() -> i32
+    let resp: Vec<u8> = fixture(CLONE_RESP)
+    var reader = reader_over(resp.as_view().as_bytes())
+    advert_of(@&reader)
+    let refs: Vec<Ref> = refs_of(@&reader, HashKind.Sha1)
+    assert refs.len() == 4, "HEAD, main, topic, v1"
+    let head: @Ref = @refs[0]
+    assert head.name.eq("HEAD"), "HEAD first"
+    match head.id
+        Some(value) =>
+            assert value.same(id_of(TIP)), "HEAD's commit"
+        None =>
+            assert false, "HEAD is born"
+    match head.symref_target
+        Some(target) =>
+            assert target.eq("refs/heads/main"), "HEAD's target"
+        None =>
+            assert false, "HEAD is symbolic"
+    assert refs[1].name.eq("refs/heads/main"), "main"
+    assert refs[1].symref_target.is_none(), "main is not symbolic"
+    assert refs[1].peeled.is_none(), "a branch is not peeled"
+    assert refs[2].name.eq("refs/heads/topic"), "topic"
+    let tag: @Ref = @refs[3]
+    assert tag.name.eq("refs/tags/v1"), "v1"
+    match tag.id
+        Some(value) =>
+            assert value.same(id_of(TAG)), "the tag object"
+        None =>
+            assert false, "the tag is born"
+    match tag.peeled
+        Some(value) =>
+            assert value.same(id_of(TIP)), "the commit it tags"
+        None =>
+            assert false, "an annotated tag is peeled"
+    0
+
+[[test]]
+fn test_ls_refs_reads_an_unborn_head() -> i32
+    var lines: [1]StrView = ["unborn HEAD symref-target:refs/heads/main"]
+    let wire: Vec<u8> = packets(@lines)
+    var reader = reader_over(wire.as_view().as_bytes())
+    let refs: Vec<Ref> = refs_of(@&reader, HashKind.Sha1)
+    assert refs.len() == 1, "one ref"
+    assert refs[0].id.is_none(), "unborn has no commit"
+    match refs[0].symref_target
+        Some(target) =>
+            assert target.eq("refs/heads/main"), "the branch it will be"
+        None =>
+            assert false, "unborn HEAD names its target"
+    0
+
+[[test]]
+fn test_ls_refs_refuses_hostile_lines() -> i32
+    assert tip_says("refs/heads/../../config").eq("bad-ref-name"), "a name with .."
+    assert tip_says("HEAD symref-target:../x").eq("bad-ref-name"), "a bad target"
+    assert tip_says("config").eq("bad-ref-name"), "only HEAD is one level"
+    var sha256: String = string_new()
+    format_into(@&sha256, "{SHA256_ID} refs/heads/main")
+    assert line_says(sha256.as_view()).eq("wrong-hash"), "sha256 in a sha1 session"
+    var not_hex: String = string_new()
+    format_into(@&not_hex, "zz{TIP.skip(2)} refs/heads/main")
+    assert line_says(not_hex.as_view()).eq("bad-id"), "not hex"
+    assert line_says(TIP).eq("bad-line"), "no name"
+    assert tip_says("refs/heads/main colour:red").eq("bad-line"), "an unknown attribute"
+    let twice: StrView = "HEAD symref-target:refs/heads/a symref-target:refs/heads/b"
+    assert tip_says(twice).eq("bad-line"), "a repeated attribute"
+    var peeled_unborn: String = string_new()
+    format_into(@&peeled_unborn, "unborn HEAD peeled:{TIP}")
+    assert line_says(peeled_unborn.as_view()).eq("bad-line"), "unborn is not peeled"
+    assert line_says("ERR access denied").eq("remote"), "an ERR packet"
+    var wire: Vec<u8> = vec_new<u8>()
+    write_delim(@&wire)
+    assert ls_refs_refusal(wire.as_view().as_bytes()).eq("unexpected-packet"), "a delim"
+    assert tip_says("refs/heads/main").eq("ok"), "the control case"
+    0
+
+[[test]]
+fn test_ls_refs_keeps_the_remote_error_text() -> i32
+    var lines: [1]StrView = ["ERR access denied"]
+    let wire: Vec<u8> = packets(@lines)
+    var reader = reader_over(wire.as_view().as_bytes())
+    var ls = LsRefsReader.new(HashKind.Sha1)
+    match reader.next()
+        Ok(pkt) =>
+            match ls.on_packet(pkt)
+                Ok(_) =>
+                    assert false, "ERR is an error"
+                Err(e) =>
+                    let said: String = e.describe()
+                    assert said.as_view().contains("access denied"), "describe shows it"
+                    match e
+                        Remote(text) =>
+                            assert text.eq("access denied"), "the server's words"
+                        _ =>
+                            assert false, "Remote"
+        Err(_) =>
+            assert false, "well framed"
+    0
+
+[[test]]
+fn test_write_command_names_the_sha256_format() -> i32
+    let caps = RequestCaps {
+        agent: "deckard", hash: HashKind.Sha256, send_agent: false, send_format: true
+    }
+    var out: Vec<u8> = vec_new<u8>()
+    match write_command(@&out, "fetch", @caps)
+        Ok(_) =>
+            pass
+        Err(_) =>
+            assert false, "the header fits"
+    write_flush(@&out)
+    let text: String = written_request(@out)
+    assert text.eq(SHA256_FETCH), "command, sha256 without an agent, delim"
+    0
+
+[[test]]
+fn test_request_line_refuses_a_line_too_long() -> i32
+    var huge: String = string_new()
+    for _ in 0..70000
+        huge.push('a')
+    var out: Vec<u8> = vec_new<u8>()
+    match request_line(@&out, huge.as_view())
+        Ok(_) =>
+            assert false, "longer than a pkt-line"
+        Err(e) =>
+            assert error_kind(@e).eq("framing"), "framing"
+    match request_line(@&out, "done")
+        Ok(_) =>
+            assert out.len == 9, "0009done and the LF"
+        Err(_) =>
+            assert false, "a short line fits"
+    0
+
+[[test]]
+fn test_parse_wire_id_checks_the_session_hash() -> i32
+    match parse_wire_id(TIP, HashKind.Sha1)
+        Ok(value) =>
+            assert value.same(id_of(TIP)), "the ID"
+        Err(_) =>
+            assert false, "a sha1 ID in a sha1 session"
+    match parse_wire_id(TIP, HashKind.Sha256)
+        Ok(_) =>
+            assert false, "a sha1 ID in a sha256 session"
+        Err(e) =>
+            assert error_kind(@e).eq("wrong-hash"), "wrong-hash"
+    match parse_wire_id("14669f", HashKind.Sha1)
+        Ok(_) =>
+            assert false, "six digits"
+        Err(e) =>
+            assert error_kind(@e).eq("bad-id"), "bad-id"
+    0
+
+[[test]]
+fn test_refuse_err_line_keeps_the_message() -> i32
+    match refuse_err_line("ERR not our ref")
+        Ok(_) =>
+            assert false, "an ERR line"
+        Err(e) =>
+            match e
+                Remote(text) =>
+                    assert text.eq("not our ref"), "the message"
+                _ =>
+                    assert false, "Remote"
+    match refuse_err_line("ERROR is not ERR")
+        Ok(_) =>
+            pass
+        Err(_) =>
+            assert false, "only `ERR ` with its space"
+    0
+
+[[test]]
+fn test_payload_text_drops_one_lf() -> i32
+    assert payload_text("ready\n").eq("ready"), "the LF goes"
+    assert payload_text("ready").eq("ready"), "an LF is optional"
+    0
+
+[[test]]
+fn test_ls_refs_reader_is_finished_after_its_flush() -> i32
+    var reader = LsRefsReader.new(HashKind.Sha1)
+    match reader.on_packet(Packet.Flush)
+        Ok(step) =>
+            match step
+                Complete =>
+                    pass
+                More =>
+                    assert false, "the flush completes the answer"
+        Err(_) =>
+            assert false, "an empty answer is valid"
+    match reader.on_packet(Packet.Flush)
+        Ok(_) =>
+            assert false, "nothing after the flush"
+        Err(e) =>
+            assert error_kind(@e).eq("unexpected-packet"), "unexpected-packet"
+    let refs: Vec<Ref> = reader.finish()
+    assert refs.len() == 0, "no refs"
+    0

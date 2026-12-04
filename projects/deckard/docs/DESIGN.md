@@ -342,12 +342,16 @@ impl PktReader
 ```
 
 `NeedMore` is normal and not an error; a length above `MAX_PKT_LEN` or a
-missing frame is. `v2.ritz` speaks protocol v2: `ls-refs`, `fetch`
-(`want`/`have`/`done`, `thin-pack`, `ofs-delta`, `side-band-64k`), and `push`
-(`update`/`delete`, `report-status-v2`). The side-band demultiplexer routes
-channel 1 to pack data, 2 to progress and 3 to a fatal error. `fetch.ritz`
-holds the negotiation state and never allocates from a length on the wire
-without the §4 cap. The HTTP driver (grab) and the SSH driver (`git-upload-pack`
+missing frame is. `v2.ritz` speaks protocol v2: the capability
+advertisement, the request header every command shares, and `ls-refs`.
+`fetch.ritz` holds the `fetch` command (`want`/`have`/`done`, `thin-pack`,
+`ofs-delta`, `include-tag`): a `Negotiation` that writes each round's request
+as git's fetch-pack does, and a `FetchReader` for the answer. `push.ritz` will
+hold `push` (`update`/`delete`, `report-status-v2`). Each reader takes one
+decoded packet at a time and caps every count the server controls. The
+side-band demultiplexer routes channel 1 to pack data, 2 to progress and 3 to
+a fatal error. The tests replay real git-upload-pack sessions captured under
+`test/fixtures/proto/`. The HTTP driver (grab) and the SSH driver (`git-upload-pack`
 over `projects/ssh`) only move bytes.
 
 ### Commands

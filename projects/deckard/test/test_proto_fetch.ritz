@@ -1,0 +1,640 @@
+# test/test_proto_fetch.ritz - protocol v2 fetch negotiation (lib/proto/fetch).
+#
+# Three captured sessions drive the good paths: a clone (wants and done, no
+# haves), a fetch that git-upload-pack answers `ready` in one round, and a
+# fetch from a clone 40 commits ahead, which the server NAKs once before it
+# finds the common commits. Our requests must be the packets git sent, and
+# the pack each answer carries must be the one git wrote, trailer and all.
+# Batch growth, the in-vain limit and the refusals follow fetch-pack.c and
+# gitprotocol-v2, with hand-built answers.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import cryptosec.sha1 { sha1_plain }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.proto.fetch { Acks, FetchEvent, FetchOptions, FetchReader, MAX_ACKS }
+import lib.proto.fetch { MAX_IN_VAIN, Negotiation, NegotiationState }
+import lib.proto.pktline { Packet, PktReader, write_data, write_delim, write_flush, write_line }
+import lib.proto.v2 { ProtoError, RequestCaps }
+import test.support.transcript { error_kind, fixture, git_request, id_of, reader_over }
+import test.support.transcript { written_request }
+
+const CLONE_REQ: StrView = "test/fixtures/proto/clone.req"
+const CLONE_RESP: StrView = "test/fixtures/proto/clone.resp"
+const FETCH_REQ: StrView = "test/fixtures/proto/fetch.req"
+const FETCH_RESP: StrView = "test/fixtures/proto/fetch.resp"
+const NEG_REQ: StrView = "test/fixtures/proto/negotiate.req"
+const NEG_RESP: StrView = "test/fixtures/proto/negotiate.resp"
+const GIT_AGENT: StrView = "git/2.53.0-Linux"
+const TIP: StrView = "14669f0b84d27d854264851ffc0b5342937efcc4"
+const TAG: StrView = "f9978726d07eec8a2a4163ed881de25321da5084"
+const FETCH_WANT: StrView = "fc0f3d80cfed8b00c6802563df9ee9cff11f9cea"
+const NEG_WANT: StrView = "beccfdbc4aab52951136fa56a488aa46fc2d0214"
+const FETCH_COMMAND: StrView = "data:command=fetch\ndata:agent=git/2.53.0-Linux\n"
+const FETCH_FORMAT: StrView = "data:object-format=sha1\ndelim\n"
+const SHA256_ID: StrView = "0000000000000000000000000000000000000000000000000000000000000001"
+const ACK_TIP: StrView = "ACK 14669f0b84d27d854264851ffc0b5342937efcc4"
+const HAVE_PREFIX: StrView = "data:have "
+const SHA1_LEN: i64 = 20
+const PACK_HEADER_LEN: i64 = 12
+
+
+
+# A distinct made-up SHA-1 for `n`, for haves no server has.
+fn fake_id(n: i64) -> ObjectId
+    var raw: [20]u8 = [0; 20]
+    raw[0] = 222
+    raw[18] = ((n >> 8) & 255) as u8
+    raw[19] = (n & 255) as u8
+    ObjectId.Sha1(raw)
+
+# The request capabilities git 2.53 used: its agent, sha1, both lines sent.
+fn git_caps() -> RequestCaps
+    RequestCaps { agent: GIT_AGENT, hash: HashKind.Sha1, send_agent: true, send_format: true }
+
+fn clone_options() -> FetchOptions
+    FetchOptions { thin_pack: true, no_progress: true, include_tag: false, ofs_delta: true }
+
+fn no_options() -> FetchOptions
+    FetchOptions { thin_pack: false, no_progress: false, include_tag: false, ofs_delta: false }
+
+fn fetch_options() -> FetchOptions
+    FetchOptions { thin_pack: true, no_progress: true, include_tag: true, ofs_delta: true }
+
+# The next request `neg` writes, described as `next_request` describes one.
+[[test_helper]]
+fn next_round(neg: @&Negotiation, options: @FetchOptions) -> String
+    var out: Vec<u8> = vec_new<u8>()
+    let caps: RequestCaps = git_caps()
+    match neg.write_request(@&out, @caps, options)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the negotiation has a request to write"
+    written_request(@out)
+
+# The object IDs of the `have` lines in a described request, in order.
+[[test_helper]]
+fn haves_in(request: @String) -> Vec<ObjectId>
+    var out: Vec<ObjectId> = vec_new<ObjectId>()
+    var rest: StrView = request.as_view()
+    while not rest.is_empty()
+        let newline: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(newline)
+        if line.starts_with(HAVE_PREFIX)
+            out.push(id_of(line.skip(HAVE_PREFIX.len)))
+        rest = rest.skip(newline + 1)
+    out
+
+# How many `have` lines a described request carries.
+fn count_haves(request: @String) -> i64
+    var n: i64 = 0
+    var rest: StrView = request.as_view()
+    while not rest.is_empty()
+        let newline: i64 = rest.find_byte('\n')
+        if rest.take(newline).starts_with(HAVE_PREFIX)
+            n += 1
+        rest = rest.skip(newline + 1)
+    n
+
+# Step `reader` past the capability advertisement and the ls-refs answer,
+# each of which ends at a flush.
+[[test_helper]]
+fn skip_to_fetch(reader: @&PktReader)
+    var flushes: i64 = 0
+    while flushes < 2
+        match reader.next()
+            Ok(pkt) =>
+                match pkt
+                    Flush =>
+                        flushes += 1
+                    NeedMore =>
+                        assert false, "the session has a fetch answer"
+                        return
+                    _ => pass
+            Err(_) =>
+                assert false, "the session is well framed"
+                return
+
+# What one fetch answer came to: how it ended, the pack bytes it carried
+# and the progress messages it sent.
+struct Round
+    ended: StrView              # `round-over` or `pack-done`
+    pack: Vec<u8>
+    progress: i64
+
+# Read one fetch answer from `reader` through `fetch` until it ends.
+[[test_helper]]
+fn read_round(reader: @&PktReader, fetch: @&FetchReader) -> Round
+    var round = Round { ended: "", pack: vec_new<u8>(), progress: 0 }
+    loop
+        match reader.next()
+            Ok(pkt) =>
+                match fetch.on_packet(pkt)
+                    Ok(event) =>
+                        match event
+                            More => pass
+                            Pack(bytes) => round.pack.push_span(bytes)
+                            Progress(_) =>
+                                round.progress += 1
+                            RoundOver =>
+                                round.ended = "round-over"
+                                return round
+                            PackDone =>
+                                round.ended = "pack-done"
+                                return round
+                    Err(_) =>
+                        assert false, "the fetch answer parses"
+                        return round
+            Err(_) =>
+                assert false, "the fetch answer is well framed"
+                return round
+
+# Why the fetch answer in `wire` is refused, by kind, or how it ended.
+fn fetch_refusal(wire: [u8]) -> StrView
+    var reader = reader_over(wire)
+    var fetch = FetchReader.new(HashKind.Sha1)
+    loop
+        match reader.next()
+            Ok(pkt) =>
+                match pkt
+                    NeedMore => return "incomplete"
+                    _ => pass
+                match fetch.on_packet(pkt)
+                    Ok(event) =>
+                        match event
+                            RoundOver => return "round-over"
+                            PackDone =>
+                                if reader.buffered() > 0
+                                    return "trailing"
+                                return "pack-done"
+                            _ => pass
+                    Err(e) => return error_kind(@e)
+            Err(_) => return "framing"
+
+# `fetch_refusal` of a whole answer held in `wire`.
+fn answer_says(wire: @Vec<u8>) -> StrView
+    fetch_refusal(wire.as_view().as_bytes())
+
+# `fetch_refusal` of an acknowledgments section of `lines`.
+fn acks_say(lines: [StrView]) -> StrView
+    let wire: Vec<u8> = acks_answer(lines)
+    fetch_refusal(wire.as_view().as_bytes())
+
+# Append `text` as one LF-terminated data packet.
+[[test_helper]]
+fn put_line(out: @&Vec<u8>, text: StrView)
+    match write_line(out, text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the line fits a pkt-line"
+
+# Append each of `lines` as a data packet.
+[[test_helper]]
+fn put_lines(out: @&Vec<u8>, lines: [StrView])
+    for line in lines
+        put_line(out, line)
+
+# Append a side-band frame on `band` carrying `bytes`.
+[[test_helper]]
+fn put_band(out: @&Vec<u8>, band: u8, bytes: StrView)
+    var frame: Vec<u8> = vec_new<u8>()
+    frame.push(band)
+    frame.push_view(bytes)
+    match write_data(out, frame.as_view().as_bytes())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the frame fits a pkt-line"
+
+# An acknowledgments section of `lines` closed by a flush: a whole round.
+fn acks_answer(lines: [StrView]) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    put_line(@&out, "acknowledgments")
+    put_lines(@&out, lines)
+    write_flush(@&out)
+    out
+
+# The acknowledgments `lines` say, read through a FetchReader, given to `neg`.
+[[test_helper]]
+fn answer(neg: @&Negotiation, lines: [StrView])
+    let wire: Vec<u8> = acks_answer(lines)
+    var reader = reader_over(wire.as_view().as_bytes())
+    var fetch = FetchReader.new(HashKind.Sha1)
+    let round: Round = read_round(@&reader, @&fetch)
+    assert round.ended.eq("round-over"), "a round without ready ends at its flush"
+    match neg.on_acks(@fetch.acks)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the acknowledgments fit the haves sent"
+
+# A git pack: `PACK`, version 2, `objects` entries, and a SHA-1 trailer over
+# everything before it.
+[[test_helper]]
+fn assert_pack(pack: @Vec<u8>, objects: u8)
+    let bytes: [u8] = pack.as_view().as_bytes()
+    assert bytes.len > PACK_HEADER_LEN + SHA1_LEN, "a header and a trailer"
+    assert strview_from_bytes(bytes.slice(0, 4)).eq("PACK"), "the pack signature"
+    assert bytes[7] == 2, "pack version 2"
+    assert bytes[11] == objects, "the object count"
+    let body: [u8] = bytes.slice(0, bytes.len - SHA1_LEN)
+    var digest: [20]u8 = sha1_plain(body)
+    let trailer: [u8] = bytes.slice(bytes.len - SHA1_LEN, bytes.len)
+    for i in 0..SHA1_LEN
+        assert digest[i] == trailer[i], "the trailer is the SHA-1 of the pack"
+
+[[test]]
+fn test_negotiation_clone_request_matches_git() -> i32
+    var wants: [4]ObjectId = [id_of(TIP), id_of(TIP), id_of(TIP), id_of(TAG)]
+    var neg = Negotiation.new(@wants)
+    let options: FetchOptions = clone_options()
+    let ours: String = next_round(@&neg, @options)
+    let theirs: String = git_request(CLONE_REQ, 1)
+    assert ours.eq_string(@theirs), "wants and done, as git sent them"
+    assert neg.state() == NegotiationState.Done, "no haves: done in the first request"
+    0
+
+[[test]]
+fn test_fetch_reads_the_clone_pack() -> i32
+    let resp: Vec<u8> = fixture(CLONE_RESP)
+    var reader = reader_over(resp.as_view().as_bytes())
+    skip_to_fetch(@&reader)
+    var fetch = FetchReader.new(HashKind.Sha1)
+    let round: Round = read_round(@&reader, @&fetch)
+    assert round.ended.eq("pack-done"), "a done request is answered with the pack"
+    assert round.pack.len() == 554, "553 bytes and 1 byte in two frames"
+    assert round.progress == 0, "no-progress"
+    assert_pack(@round.pack, 7)
+    assert reader.buffered() == 0, "the pack's flush ends the session"
+    0
+
+[[test]]
+fn test_negotiation_one_round_matches_git() -> i32
+    var wants: [1]ObjectId = [id_of(FETCH_WANT)]
+    var neg = Negotiation.new(@wants)
+    neg.offer(id_of(TIP))
+    let options: FetchOptions = fetch_options()
+    let ours: String = next_round(@&neg, @options)
+    let theirs: String = git_request(FETCH_REQ, 1)
+    assert ours.eq_string(@theirs), "one want, one have, no done"
+    assert neg.state() == NegotiationState.Negotiating, "the have was sent"
+    let resp: Vec<u8> = fixture(FETCH_RESP)
+    var reader = reader_over(resp.as_view().as_bytes())
+    skip_to_fetch(@&reader)
+    var fetch = FetchReader.new(HashKind.Sha1)
+    let round: Round = read_round(@&reader, @&fetch)
+    assert round.ended.eq("pack-done"), "ready, then the pack"
+    assert fetch.acks.ready, "the server said ready"
+    assert not fetch.acks.nak, "no NAK"
+    assert fetch.acks.common.len() == 1, "one ACK"
+    assert fetch.acks.common[0].same(id_of(TIP)), "the have it shares"
+    match neg.on_acks(@fetch.acks)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an ACK of a sent have"
+    assert neg.state() == NegotiationState.Ready, "ready ends negotiation"
+    assert_pack(@round.pack, 3)
+    0
+
+[[test]]
+fn test_negotiation_rounds_match_git() -> i32
+    let first: String = git_request(NEG_REQ, 1)
+    let second: String = git_request(NEG_REQ, 2)
+    let early: Vec<ObjectId> = haves_in(@first)
+    let late: Vec<ObjectId> = haves_in(@second)
+    assert early.len() == 16, "git's first batch"
+    assert late.len() == 26, "the 24 local commits left and the two it shares"
+    var wants: [1]ObjectId = [id_of(NEG_WANT)]
+    var neg = Negotiation.new(@wants)
+    for i in 0..early.len()
+        neg.offer(early[i])
+    for i in 0..late.len()
+        neg.offer(late[i])
+    let options: FetchOptions = fetch_options()
+    let round1: String = next_round(@&neg, @options)
+    assert round1.eq_string(@first), "the first 16 haves, as git sent them"
+    let resp: Vec<u8> = fixture(NEG_RESP)
+    var reader = reader_over(resp.as_view().as_bytes())
+    skip_to_fetch(@&reader)
+    var fetch1 = FetchReader.new(HashKind.Sha1)
+    let nak: Round = read_round(@&reader, @&fetch1)
+    assert nak.ended.eq("round-over"), "NAK, then the next request"
+    assert fetch1.acks.nak, "the server shares none of them"
+    assert fetch1.acks.common.len() == 0, "no ACK"
+    match neg.on_acks(@fetch1.acks)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a NAK is a valid answer"
+    let round2: String = next_round(@&neg, @options)
+    assert round2.eq_string(@second), "the next batch, as git sent it"
+    var fetch2 = FetchReader.new(HashKind.Sha1)
+    let ready: Round = read_round(@&reader, @&fetch2)
+    assert ready.ended.eq("pack-done"), "ready, then the pack"
+    assert fetch2.acks.common.len() == 2, "two ACKs"
+    match neg.on_acks(@fetch2.acks)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "ACKs of sent haves"
+    assert neg.state() == NegotiationState.Ready, "ready"
+    assert_pack(@ready.pack, 3)
+    var out: Vec<u8> = vec_new<u8>()
+    let caps: RequestCaps = git_caps()
+    match neg.write_request(@&out, @caps, @options)
+        Ok(_) =>
+            assert false, "nothing to send once the server is ready"
+        Err(e) =>
+            assert error_kind(@e).eq("finished"), "finished"
+    0
+
+[[test]]
+fn test_negotiation_sends_done_when_haves_run_out() -> i32
+    var wants: [1]ObjectId = [id_of(NEG_WANT)]
+    var neg = Negotiation.new(@wants)
+    neg.offer(fake_id(1))
+    neg.offer(fake_id(2))
+    let options: FetchOptions = no_options()
+    let round1: String = next_round(@&neg, @options)
+    assert count_haves(@round1) == 2, "both haves"
+    assert not round1.as_view().contains("data:done"), "not done while haves remain"
+    var nak: [1]StrView = ["NAK"]
+    answer(@&neg, @nak)
+    let round2: String = next_round(@&neg, @options)
+    var expected: String = string_new()
+    format_into(@&expected, "{FETCH_COMMAND}{FETCH_FORMAT}data:want {NEG_WANT}\ndata:done\nflush\n")
+    assert round2.eq_string(@expected), "no common and no haves left: want and done"
+    assert neg.state() == NegotiationState.Done, "done"
+    0
+
+[[test]]
+fn test_negotiation_resends_common_haves() -> i32
+    var wants: [1]ObjectId = [id_of(NEG_WANT)]
+    var neg = Negotiation.new(@wants)
+    for n in 0..20
+        neg.offer(fake_id(n))
+    let options: FetchOptions = no_options()
+    let round1: String = next_round(@&neg, @options)
+    assert count_haves(@round1) == 16, "the first batch"
+    let shared: String = fake_id(3).to_hex()
+    var ack_line: String = string_new()
+    format_into(@&ack_line, "ACK {shared.as_view()}")
+    var acks: [1]StrView = [ack_line.as_view()]
+    answer(@&neg, @acks)
+    let round2: String = next_round(@&neg, @options)
+    let haves2: Vec<ObjectId> = haves_in(@round2)
+    assert haves2.len() == 5, "the common have and the four left"
+    assert haves2[0].same(fake_id(3)), "the common have first"
+    assert haves2[1].same(fake_id(16)), "then the next new one"
+    assert not round2.as_view().contains("data:done"), "new haves went out"
+    answer(@&neg, @acks)
+    let round3: String = next_round(@&neg, @options)
+    let haves3: Vec<ObjectId> = haves_in(@round3)
+    assert haves3.len() == 1, "only the common have"
+    assert haves3[0].same(fake_id(3)), "re-sent"
+    assert round3.as_view().contains("data:done"), "out of haves: done"
+    0
+
+[[test]]
+fn test_negotiation_batches_double() -> i32
+    var wants: [1]ObjectId = [id_of(NEG_WANT)]
+    var neg = Negotiation.new(@wants)
+    for n in 0..100
+        neg.offer(fake_id(n))
+    let options: FetchOptions = no_options()
+    var nak: [1]StrView = ["NAK"]
+    let round1: String = next_round(@&neg, @options)
+    assert count_haves(@round1) == 16, "16"
+    answer(@&neg, @nak)
+    let round2: String = next_round(@&neg, @options)
+    assert count_haves(@round2) == 32, "then 32"
+    answer(@&neg, @nak)
+    let round3: String = next_round(@&neg, @options)
+    assert count_haves(@round3) == 52, "then what is left of 64"
+    assert not round3.as_view().contains("data:done"), "still new haves"
+    answer(@&neg, @nak)
+    let round4: String = next_round(@&neg, @options)
+    assert count_haves(@round4) == 0, "none left"
+    assert round4.as_view().contains("data:done"), "done"
+    0
+
+[[test]]
+fn test_negotiation_gives_up_after_max_in_vain() -> i32
+    var wants: [1]ObjectId = [id_of(NEG_WANT)]
+    var neg = Negotiation.new(@wants)
+    for n in 0..1000
+        neg.offer(fake_id(n))
+    let options: FetchOptions = no_options()
+    let round1: String = next_round(@&neg, @options)
+    assert count_haves(@round1) == 16, "16"
+    let shared: String = fake_id(0).to_hex()
+    var ack_line: String = string_new()
+    format_into(@&ack_line, "ACK {shared.as_view()}")
+    var acks: [1]StrView = [ack_line.as_view()]
+    answer(@&neg, @acks)
+    var nak: [1]StrView = ["NAK"]
+    var in_vain: i64 = 0
+    var batch: i64 = 32
+    while in_vain + batch < MAX_IN_VAIN
+        let round: String = next_round(@&neg, @options)
+        assert count_haves(@round) == batch + 1, "the batch and the common have"
+        assert not round.as_view().contains("data:done"), "under the limit"
+        answer(@&neg, @nak)
+        in_vain += batch
+        batch = batch * 2
+    let last: String = next_round(@&neg, @options)
+    assert count_haves(@last) == batch + 1, "one more batch"
+    assert last.as_view().contains("data:done"), "past MAX_IN_VAIN since the last ACK: done"
+    assert neg.state() == NegotiationState.Done, "done"
+    0
+
+[[test]]
+fn test_negotiation_refuses_an_unsolicited_ack() -> i32
+    var wants: [1]ObjectId = [id_of(NEG_WANT)]
+    var neg = Negotiation.new(@wants)
+    neg.offer(fake_id(1))
+    let options: FetchOptions = no_options()
+    next_round(@&neg, @options)
+    var foreign: [1]StrView = [ACK_TIP]
+    let wire: Vec<u8> = acks_answer(@foreign)
+    var reader = reader_over(wire.as_view().as_bytes())
+    var fetch = FetchReader.new(HashKind.Sha1)
+    read_round(@&reader, @&fetch)
+    match neg.on_acks(@fetch.acks)
+        Ok(_) =>
+            assert false, "an ACK of a have never sent"
+        Err(e) =>
+            assert error_kind(@e).eq("unsolicited-ack"), "unsolicited-ack"
+    0
+
+[[test]]
+fn test_fetch_reports_progress_and_fatal_bands() -> i32
+    var wire: Vec<u8> = vec_new<u8>()
+    put_line(@&wire, "packfile")
+    put_band(@&wire, 2, "Counting objects: 3\r")
+    put_band(@&wire, 1, "PACK")
+    write_flush(@&wire)
+    var reader = reader_over(wire.as_view().as_bytes())
+    var fetch = FetchReader.new(HashKind.Sha1)
+    let round: Round = read_round(@&reader, @&fetch)
+    assert round.progress == 1, "one progress message"
+    assert round.pack.len() == 4, "band 1 is pack data"
+    var fatal: Vec<u8> = vec_new<u8>()
+    put_line(@&fatal, "packfile")
+    put_band(@&fatal, 3, "disk full")
+    var fatal_reader = reader_over(fatal.as_view().as_bytes())
+    var fatal_fetch = FetchReader.new(HashKind.Sha1)
+    match fatal_reader.next()
+        Ok(pkt) =>
+            match fatal_fetch.on_packet(pkt)
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "the section header"
+        Err(_) =>
+            assert false, "well framed"
+    match fatal_reader.next()
+        Ok(pkt) =>
+            match fatal_fetch.on_packet(pkt)
+                Ok(_) =>
+                    assert false, "band 3 is fatal"
+                Err(e) =>
+                    match e
+                        Fatal(text) =>
+                            assert text.eq("disk full"), "the server's words"
+                        _ =>
+                            assert false, "Fatal"
+        Err(_) =>
+            assert false, "well framed"
+    0
+
+[[test]]
+fn test_fetch_refuses_answers_out_of_grammar() -> i32
+    var ready_flush: [2]StrView = [ACK_TIP, "ready"]
+    assert acks_say(@ready_flush).eq("unexpected-packet"), "ready needs a packfile"
+    var nak_delim: Vec<u8> = vec_new<u8>()
+    put_line(@&nak_delim, "acknowledgments")
+    put_line(@&nak_delim, "NAK")
+    write_delim(@&nak_delim)
+    assert answer_says(@nak_delim).eq("unexpected-packet"), "no ready, no packfile"
+    var shallow: Vec<u8> = vec_new<u8>()
+    put_line(@&shallow, "shallow-info")
+    assert answer_says(@shallow).eq("unexpected-section"), "a section never asked for"
+    var flush_first: Vec<u8> = vec_new<u8>()
+    write_flush(@&flush_first)
+    assert answer_says(@flush_first).eq("unexpected-packet"), "no section"
+    var nak_after: [2]StrView = [ACK_TIP, "NAK"]
+    assert acks_say(@nak_after).eq("bad-line"), "NAK after ACK"
+    var ack_after: [2]StrView = ["NAK", ACK_TIP]
+    assert acks_say(@ack_after).eq("bad-line"), "ACK after NAK"
+    var no_lines: [0]StrView = []
+    assert acks_say(@no_lines).eq("bad-line"), "an empty acknowledgments section"
+    var odd: [1]StrView = ["maybe"]
+    assert acks_say(@odd).eq("bad-line"), "an unknown line"
+    var bad_hex: [1]StrView = ["ACK zz669f0b84d27d854264851ffc0b5342937efcc4"]
+    assert acks_say(@bad_hex).eq("bad-id"), "not hex"
+    var ack_sha256: String = string_new()
+    format_into(@&ack_sha256, "ACK {SHA256_ID}")
+    var sha256: [1]StrView = [ack_sha256.as_view()]
+    assert acks_say(@sha256).eq("wrong-hash"), "sha256 in a sha1 session"
+    var err: [1]StrView = ["ERR upload-pack: not our ref"]
+    assert acks_say(@err).eq("remote"), "an ERR packet"
+    var acks_twice: Vec<u8> = vec_new<u8>()
+    put_line(@&acks_twice, "acknowledgments")
+    put_line(@&acks_twice, ACK_TIP)
+    put_line(@&acks_twice, "ready")
+    write_delim(@&acks_twice)
+    put_line(@&acks_twice, "acknowledgments")
+    assert answer_says(@acks_twice).eq("unexpected-section"), "only the packfile follows ready"
+    var bad_band: Vec<u8> = vec_new<u8>()
+    put_line(@&bad_band, "packfile")
+    put_band(@&bad_band, 9, "x")
+    assert answer_says(@bad_band).eq("bad-sideband"), "band 9"
+    var after: Vec<u8> = vec_new<u8>()
+    put_line(@&after, "packfile")
+    put_band(@&after, 1, "PACK")
+    write_flush(@&after)
+    put_line(@&after, "packfile")
+    assert answer_says(@after).eq("trailing"), "the reader stops at the pack's flush"
+    var fine: Vec<u8> = vec_new<u8>()
+    put_line(@&fine, "acknowledgments")
+    put_line(@&fine, ACK_TIP)
+    put_line(@&fine, "ready")
+    write_delim(@&fine)
+    put_line(@&fine, "packfile")
+    put_band(@&fine, 1, "PACK")
+    write_flush(@&fine)
+    assert answer_says(@fine).eq("pack-done"), "the control case"
+    0
+
+[[test]]
+fn test_fetch_reader_is_finished_after_the_pack() -> i32
+    var wire: Vec<u8> = vec_new<u8>()
+    put_line(@&wire, "packfile")
+    write_flush(@&wire)
+    put_line(@&wire, "packfile")
+    var reader = reader_over(wire.as_view().as_bytes())
+    var fetch = FetchReader.new(HashKind.Sha1)
+    read_round(@&reader, @&fetch)
+    match reader.next()
+        Ok(pkt) =>
+            match fetch.on_packet(pkt)
+                Ok(_) =>
+                    assert false, "nothing after the pack's flush"
+                Err(e) =>
+                    assert error_kind(@e).eq("unexpected-packet"), "unexpected-packet"
+        Err(_) =>
+            assert false, "well framed"
+    0
+
+[[test]]
+fn test_fetch_refuses_more_than_max_acks() -> i32
+    var at_cap: Vec<u8> = vec_new<u8>()
+    put_line(@&at_cap, "acknowledgments")
+    for _ in 0..MAX_ACKS
+        put_line(@&at_cap, ACK_TIP)
+    var over: Vec<u8> = at_cap.clone()
+    put_line(@&over, ACK_TIP)
+    write_flush(@&at_cap)
+    write_flush(@&over)
+    assert answer_says(@at_cap).eq("round-over"), "exactly the cap"
+    assert answer_says(@over).eq("too-many"), "one past it"
+    0
+
+[[test]]
+fn test_fetch_answer_split_at_every_byte_reads_the_same() -> i32
+    let resp: Vec<u8> = fixture(FETCH_RESP)
+    let whole: [u8] = resp.as_view().as_bytes()
+    var start_reader = reader_over(whole)
+    skip_to_fetch(@&start_reader)
+    let start: i64 = whole.len - start_reader.buffered()
+    var reader = PktReader.new()
+    var fetch = FetchReader.new(HashKind.Sha1)
+    var pack: Vec<u8> = vec_new<u8>()
+    var done: bool = false
+    for i in start..whole.len
+        reader.feed(whole.slice(i, i + 1))
+        var draining: bool = true
+        while draining
+            match reader.next()
+                Ok(pkt) =>
+                    match pkt
+                        NeedMore =>
+                            draining = false
+                        _ =>
+                            match fetch.on_packet(pkt)
+                                Ok(event) =>
+                                    match event
+                                        Pack(bytes) => pack.push_span(bytes)
+                                        PackDone =>
+                                            done = true
+                                        _ => pass
+                                Err(_) =>
+                                    assert false, "every split parses"
+                                    return 1
+                Err(_) =>
+                    assert false, "every split is well framed"
+                    return 1
+    assert done, "the pack ended"
+    assert fetch.acks.ready, "ready survived the split"
+    assert_pack(@pack, 3)
+    0

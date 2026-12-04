@@ -1,0 +1,305 @@
+# proto/fetch: the protocol v2 `fetch` command, the request rounds of a
+# negotiation and the answers to them.
+#
+# A `Negotiation` holds what the client wants and the haves its history walk
+# offers, and writes one request per round, the way git's fetch-pack does:
+# every have the server acknowledged is sent again, then a batch of new ones
+# that starts at 16 and doubles, and `done` once there is nothing new to offer
+# or MAX_IN_VAIN haves have gone unacknowledged since the last ACK. A
+# `FetchReader` reads one answer: an acknowledgments section that either ends
+# the round at its flush or says `ready` and runs on into the packfile, whose
+# side-band frames it hands back as views. Sans-IO, as `proto/v2` is.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.proto.pktline { Packet, Sideband, demux, write_flush }
+import lib.proto.v2 { ProtoError, RequestCaps, payload_text, parse_wire_id }
+import lib.proto.v2 { refuse_err_line, request_line, write_command }
+
+# The most ACK lines one acknowledgments section may carry.
+pub const MAX_ACKS: i64 = 65536
+# Unacknowledged haves, after the first ACK, before the client gives up.
+pub const MAX_IN_VAIN: i64 = 256
+
+const INITIAL_BATCH: i64 = 16
+const LARGE_BATCH: i64 = 16384
+const ACK_PREFIX: StrView = "ACK "
+
+# The fetch arguments that do not change between rounds.
+pub struct FetchOptions
+    thin_pack: bool             # the pack may hold deltas against objects the client has
+    no_progress: bool           # no side-band 2 progress messages
+    include_tag: bool           # send annotated tags that point into the pack
+    ofs_delta: bool             # the pack may use offset deltas
+
+# Where a negotiation stands.
+pub enum NegotiationState
+    Negotiating                 # another request is due once the answer is read
+    Ready                       # the server said `ready`: its pack follows the acks
+    Done                        # `done` was sent: the next answer is the pack
+
+# The client's side of fetch negotiation.
+pub struct Negotiation
+    wants: Vec<ObjectId>
+    haves: Vec<ObjectId>        # offered by the caller, in history-walk order
+    next_have: i64              # haves[0..next_have] have been sent
+    sent: HashMap<ObjectId, bool>   # every have sent; true once acknowledged
+    common: Vec<ObjectId>       # acknowledged haves, sent again each round
+    batch: i64                  # new haves the next request may carry
+    in_vain: i64                # haves sent since the last ACK
+    seen_ack: bool
+    state: NegotiationState
+
+impl Negotiation
+    # A negotiation for the objects `wants` names, with no haves yet.
+    pub fn new(wants: [ObjectId]) -> Negotiation
+        var owned: Vec<ObjectId> = vec_new<ObjectId>()
+        for want in wants
+            owned.push(want)
+        Negotiation {
+            wants: owned,
+            haves: vec_new<ObjectId>(),
+            next_have: 0,
+            sent: hashmap_new<ObjectId, bool>(),
+            common: vec_new<ObjectId>(),
+            batch: INITIAL_BATCH,
+            in_vain: 0,
+            seen_ack: false,
+            state: NegotiationState.Negotiating
+        }
+
+    # Queue `id`, a commit the client has, to be offered in a later round.
+    pub fn offer(self: @&Negotiation, id: ObjectId)
+        self.haves.push(id)
+
+    # Where the negotiation stands.
+    pub fn state(self: @Negotiation) -> NegotiationState
+        self.state
+
+    # Append the next round's request. It ends in `done`, and the state moves
+    # to Done, when the round offers no new have or the in-vain limit is
+    # reached. Err(Finished) once the state is Ready or Done.
+    pub fn write_request(
+        self: @&Negotiation,
+        out: @&Vec<u8>,
+        caps: @RequestCaps,
+        options: @FetchOptions
+    ) -> Result<(), ProtoError>
+        match self.state
+            Negotiating => pass
+            Ready | Done => return Err(ProtoError.Finished)
+        write_command(out, "fetch", caps)?
+        write_options(out, options)?
+        for i in 0..self.wants.len()
+            put_id_line(out, "want", self.wants[i])?
+        for i in 0..self.common.len()
+            put_id_line(out, "have", self.common[i])?
+        let waiting: i64 = self.haves.len() - self.next_have
+        let end: i64 = self.next_have + (if waiting < self.batch then waiting else self.batch)
+        for i in self.next_have..end
+            let have: ObjectId = self.haves[i]
+            put_id_line(out, "have", have)?
+            self.sent.insert(have, false)
+        let added: i64 = end - self.next_have
+        self.next_have = end
+        self.in_vain += added
+        self.batch = next_batch(self.batch)
+        if added == 0 or (self.seen_ack and self.in_vain >= MAX_IN_VAIN)
+            request_line(out, "done")?
+            self.state = NegotiationState.Done
+        write_flush(out)
+        Ok(())
+
+    # Take a round's acknowledgments. Each ACK must name a have this
+    # negotiation sent (Err(UnsolicitedAck) otherwise); `ready` moves the
+    # state to Ready. Err(Finished) once the state is Ready or Done.
+    pub fn on_acks(self: @&Negotiation, acks: @Acks) -> Result<(), ProtoError>
+        match self.state
+            Negotiating => pass
+            Ready | Done => return Err(ProtoError.Finished)
+        for i in 0..acks.common.len()
+            let id: ObjectId = acks.common[i]
+            match self.sent.get(id)
+                Some(acknowledged) =>
+                    if not acknowledged
+                        self.sent.insert(id, true)
+                        self.common.push(id)
+                None => return Err(ProtoError.UnsolicitedAck)
+        if acks.common.len() > 0
+            self.in_vain = 0
+            self.seen_ack = true
+        if acks.ready
+            self.state = NegotiationState.Ready
+        Ok(())
+
+# How many new haves the round after one of `batch` may carry: fetch-pack's
+# next_flush for a stateless connection, which every v2 request is.
+fn next_batch(batch: i64) -> i64
+    if batch < LARGE_BATCH
+        return batch * 2
+    batch * 11 / 10
+
+# Append the fetch arguments `options` turns on, in git's order.
+fn write_options(out: @&Vec<u8>, options: @FetchOptions) -> Result<(), ProtoError>
+    if options.thin_pack
+        request_line(out, "thin-pack")?
+    if options.no_progress
+        request_line(out, "no-progress")?
+    if options.include_tag
+        request_line(out, "include-tag")?
+    if options.ofs_delta
+        request_line(out, "ofs-delta")?
+    Ok(())
+
+# Append `<verb> <hex id>`.
+fn put_id_line(out: @&Vec<u8>, verb: StrView, id: ObjectId) -> Result<(), ProtoError>
+    let hex: String = id.to_hex()
+    var line: String = string_new()
+    format_into(@&line, "{verb} {hex.as_view()}")
+    request_line(out, line.as_view())
+
+# What one acknowledgments section said.
+pub struct Acks
+    common: Vec<ObjectId>       # each ACK's object, in the server's order
+    nak: bool                   # the server shares none of the round's haves
+    ready: bool                 # the server will send the pack without `done`
+
+impl Acks
+    # True when the section held no line at all.
+    fn is_empty(self: @Acks) -> bool
+        not self.nak and not self.ready and self.common.len() == 0
+
+# What a packet of a fetch answer came to, for the transport driving it.
+pub enum FetchEvent
+    More                        # the packet was taken; feed the next one
+    RoundOver                   # the acks ended the answer: write the next request
+    Pack([u8])                  # pack bytes; a view valid until the PktReader's next call
+    Progress([u8])              # a progress message, as above
+    PackDone                    # the pack ended; the answer is complete
+
+enum Section
+    Start                       # a section header is next
+    Acknowledgments             # ACK, NAK and ready lines
+    AfterReady                  # the delim after `ready`; the packfile header is next
+    Packfile                    # side-band frames until the flush
+    Done
+
+# Reads one fetch answer.
+pub struct FetchReader
+    hash: HashKind
+    section: Section
+    acks: Acks                  # the acknowledgments section, once read
+
+impl FetchReader
+    # A reader for an answer whose object IDs are of `hash`.
+    pub fn new(hash: HashKind) -> FetchReader
+        FetchReader {
+            hash: hash,
+            section: Section.Start,
+            acks: Acks { common: vec_new<ObjectId>(), nak: false, ready: false }
+        }
+
+    # Take the next packet of the answer.
+    pub fn on_packet(self: @&FetchReader, pkt: Packet) -> Result<FetchEvent, ProtoError>
+        match pkt
+            NeedMore => return Ok(FetchEvent.More)
+            _ => pass
+        match self.section
+            Start => self.on_header(pkt, false)
+            Acknowledgments => self.on_ack_packet(pkt)
+            AfterReady => self.on_header(pkt, true)
+            Packfile => on_pack_packet(@&self.section, pkt)
+            Done => Err(ProtoError.UnexpectedPacket)
+
+    # A section header. After `ready` only the packfile may follow.
+    fn on_header(
+        self: @&FetchReader,
+        pkt: Packet,
+        after_ready: bool
+    ) -> Result<FetchEvent, ProtoError>
+        let payload: [u8] = match pkt
+            Data(bytes) => bytes
+            Flush | Delim | ResponseEnd | NeedMore => return Err(ProtoError.UnexpectedPacket)
+        let header: StrView = payload_text(payload)
+        refuse_err_line(header)?
+        match header
+            "packfile" =>
+                self.section = Section.Packfile
+                Ok(FetchEvent.More)
+            "acknowledgments" =>
+                if after_ready
+                    return Err(ProtoError.UnexpectedSection)
+                self.section = Section.Acknowledgments
+                Ok(FetchEvent.More)
+            _ => Err(ProtoError.UnexpectedSection)
+
+    # A packet of the acknowledgments section: a line, the flush that ends the
+    # round, or the delim after `ready`.
+    fn on_ack_packet(self: @&FetchReader, pkt: Packet) -> Result<FetchEvent, ProtoError>
+        match pkt
+            Data(payload) =>
+                self.on_ack_line(payload_text(payload))?
+                Ok(FetchEvent.More)
+            Flush =>
+                if self.acks.is_empty()
+                    return Err(ProtoError.BadLine)
+                if self.acks.ready
+                    return Err(ProtoError.UnexpectedPacket)
+                self.section = Section.Done
+                Ok(FetchEvent.RoundOver)
+            Delim =>
+                if self.acks.is_empty()
+                    return Err(ProtoError.BadLine)
+                if not self.acks.ready
+                    return Err(ProtoError.UnexpectedPacket)
+                self.section = Section.AfterReady
+                Ok(FetchEvent.More)
+            ResponseEnd | NeedMore => Err(ProtoError.UnexpectedPacket)
+
+    # `NAK` alone, or `ACK <id>` lines and then perhaps `ready`.
+    fn on_ack_line(self: @&FetchReader, line: StrView) -> Result<(), ProtoError>
+        refuse_err_line(line)?
+        if self.acks.nak or self.acks.ready
+            return Err(ProtoError.BadLine)
+        if line.eq("NAK")
+            if self.acks.common.len() > 0
+                return Err(ProtoError.BadLine)
+            self.acks.nak = true
+            return Ok(())
+        if line.eq("ready")
+            self.acks.ready = true
+            return Ok(())
+        if not line.starts_with(ACK_PREFIX)
+            return Err(ProtoError.BadLine)
+        if self.acks.common.len() >= MAX_ACKS
+            return Err(ProtoError.TooMany(MAX_ACKS))
+        let id: ObjectId = parse_wire_id(line.skip(ACK_PREFIX.len), self.hash)?
+        self.acks.common.push(id)
+        Ok(())
+
+# A packet of the packfile section: a side-band frame, or the flush that
+# ends the answer.
+fn on_pack_packet(section: @&Section, pkt: Packet) -> Result<FetchEvent, ProtoError>
+    match pkt
+        Data(payload) => pack_frame(payload)
+        Flush =>
+            *section = Section.Done
+            Ok(FetchEvent.PackDone)
+        Delim | ResponseEnd | NeedMore => Err(ProtoError.UnexpectedPacket)
+
+# One side-band frame of the pack, routed by its band.
+fn pack_frame(payload: [u8]) -> Result<FetchEvent, ProtoError>
+    let frame: Sideband = match demux(payload)
+        Ok(value) => value
+        Err(e) => return Err(ProtoError.BadSideband(e))
+    match frame
+        Data(bytes) => Ok(FetchEvent.Pack(bytes))
+        Progress(bytes) => Ok(FetchEvent.Progress(bytes))
+        Fatal(bytes) => Err(ProtoError.Fatal(string_from(payload_text(bytes))))
