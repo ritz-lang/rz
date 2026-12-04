@@ -1,0 +1,108 @@
+# prismterm: a terminal on a pty, drawn on its own prismd surface.
+#
+# The process owns the shell, its pty, the VT grid and the pixels; prismd
+# owns the screen, routes this surface's keys and tells it its size. `-e
+# CMD` runs one command instead of an interactive shell, the way a
+# terminal's `-e` does, so a TUI can be the first thing on the surface.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+import term.app { TermApp }
+import term.display_link { run_on_display }
+import term.font { Face, face_for }
+import term.terminal { RZSH, Terminal, TerminalError, spawn }
+
+# The pty and grid prismterm starts with, before the server's first
+# Configure sizes both to the surface it was actually given.
+const SURFACE_W: i64 = 1280
+const SURFACE_H: i64 = 720
+
+# What the command line asked for.
+struct Options
+    shell: StrView          # the program on the pty
+    line: Option<StrView>   # `-e`: run `shell -c line`
+
+enum Command
+    Help
+    Run(Options)
+
+# Why the command line is not a Command.
+enum ArgError
+    MissingValue(StrView)   # a flag that wants an argument
+    Unknown(StrView)        # an argument prismterm does not take
+
+fn parse_args(args: Span<StrView>) -> Result<Command, ArgError>
+    var shell: StrView = RZSH
+    var line: Option<StrView> = None
+    var i: i64 = 1
+    while i < args.len
+        let arg: StrView = args[i]
+        if arg.eq("-h") or arg.eq("--help")
+            return Ok(Command.Help)
+        if arg.eq("-e") or arg.eq("--shell")
+            if i + 1 >= args.len
+                return Err(ArgError.MissingValue(arg))
+            i += 1
+            if arg.eq("-e")
+                line = Some(args[i])
+            else
+                shell = args[i]
+        else
+            return Err(ArgError.Unknown(arg))
+        i += 1
+    Ok(Command.Run(Options { shell: shell, line: line }))
+
+# `options` on a new pty sized to the grid the surface holds.
+fn start(options: Options, cols: i64, rows: i64) -> Result<Terminal, TerminalError>
+    match options.line
+        Some(line) =>
+            let argv: [3]StrView = [options.shell, "-c", line]
+            spawn(options.shell, @argv, cols, rows)
+        None =>
+            let argv: [1]StrView = [options.shell]
+            spawn(options.shell, @argv, cols, rows)
+
+fn show_usage()
+    print("Usage: prismterm [-e CMD] [--shell PATH]\n")
+    print("  A terminal on its own surface, owned by prismd.\n")
+    print("  -e CMD      run CMD instead of an interactive shell\n")
+    print("  --shell P   the shell program (default /bin/rzsh)\n")
+
+fn show_arg_error(e: ArgError)
+    match e
+        ArgError.MissingValue(flag) => eprint("prismterm: {flag} needs an argument\n")
+        ArgError.Unknown(arg) => eprint("prismterm: unknown argument: {arg}\n")
+
+fn run_terminal(options: Options) -> i32
+    let face: Face = face_for(SURFACE_W)
+    let cols: i64 = SURFACE_W / face.cell_w()
+    let rows: i64 = SURFACE_H / face.cell_h()
+    let terminal: Terminal = match start(options, cols, rows)
+        Ok(t) => t
+        Err(e) =>
+            eprint("{e.describe().as_view()}\n")
+            return 1
+    var app: TermApp = TermApp.new(terminal, cols, rows, face)
+    match run_on_display(@&app)
+        Ok(_) => 0
+        Err(e) =>
+            # A shell that never exits would make close wait forever; there
+            # is no surface to show it on, so stop it.
+            app.stop()
+            eprint("{e.message()}\n")
+            1
+
+pub fn main(args: Span<StrView>) -> i32
+    match parse_args(args)
+        Ok(parsed) =>
+            match parsed
+                Command.Help =>
+                    show_usage()
+                    0
+                Command.Run(options) => run_terminal(options)
+        Err(e) =>
+            show_arg_error(e)
+            1

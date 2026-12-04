@@ -1,0 +1,127 @@
+# A mock display for the terminal process tests.
+#
+# One granted buffer, a queue of server events and the commit record, so a
+# test can drive TermApp without a compositor: it pushes Configure and Key
+# events, steps the app, and reads back the damage and pixels.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+
+import term.display { Buffer, DisplayPort, DisplayError, DisplayEvent }
+import term.render { row_bytes }
+import types.rect { Rect, Size }
+
+pub struct MockDisplay
+    width: u32
+    height: u32
+    stride: i64
+    pixels: Vec<u8>
+    events: Vec<DisplayEvent>
+    next: i64
+    busy: bool
+    commits: i64
+    last_damage: Rect
+    acked: u32
+
+impl MockDisplay
+    # A width-by-height surface with one idle buffer and no events.
+    pub fn new(width: u32, height: u32) -> MockDisplay
+        let stride: i64 = row_bytes(width as i64)
+        MockDisplay {
+            width: width,
+            height: height,
+            stride: stride,
+            pixels: vec_zeroed<u8>(stride * height as i64),
+            events: vec_new<DisplayEvent>(),
+            next: 0,
+            busy: false,
+            commits: 0,
+            last_damage: Rect.zero(),
+            acked: 0,
+        }
+
+    # Queue a server event for the next poll.
+    pub fn push(self: @&MockDisplay, event: DisplayEvent)
+        self.events.push(event)
+
+    # How many commits the app made.
+    pub fn commits(self: @MockDisplay) -> i64
+        self.commits
+
+    # The damage of the last commit.
+    pub fn damage(self: @MockDisplay) -> Rect
+        self.last_damage
+
+    # The Configure serial last acknowledged, 0 for none.
+    pub fn acked(self: @MockDisplay) -> u32
+        self.acked
+
+    # Whether the granted buffer is currently owned by the compositor.
+    pub fn busy(self: @MockDisplay) -> bool
+        self.busy
+
+    # Grant a buffer with only `len` bytes of pixel storage, as a server
+    # that got its sizes wrong might.
+    pub fn shrink(self: @&MockDisplay, len: i64)
+        self.pixels.truncate(len)
+
+    # Grant a buffer whose rows are narrower than its width, as a server
+    # that got its sizes wrong might.
+    pub fn narrow_stride(self: @&MockDisplay, stride: i64)
+        self.stride = stride
+
+    # The premultiplied RGBA8888 word at (x, y) of the granted buffer.
+    pub fn pixel(self: @MockDisplay, x: i64, y: i64) -> u32
+        let at: i64 = y * self.stride + x * 4
+        if at < 0 or at + 3 >= self.pixels.len()
+            return 0
+        let r: u32 = self.pixels.get(at) as u32
+        let g: u32 = self.pixels.get(at + 1) as u32
+        let b: u32 = self.pixels.get(at + 2) as u32
+        let a: u32 = self.pixels.get(at + 3) as u32
+        r | (g << 8) | (b << 16) | (a << 24)
+
+impl DisplayPort for MockDisplay
+    fn size(self: @MockDisplay) -> Size
+        Size.new(self.width, self.height)
+
+    fn acquire(self: @&MockDisplay) -> Option<Buffer>
+        if self.busy
+            return None
+        Some(Buffer.new(
+            1, self.width as i64, self.height as i64, self.stride,
+            span_from_vec(@self.pixels)
+        ))
+
+    fn commit(self: @&MockDisplay, buffer: u32, damage: [Rect]) -> Result<(), DisplayError>
+        if self.busy
+            return Err(DisplayError.Busy)
+        self.busy = true
+        self.commits += 1
+        if damage.len > 0
+            self.last_damage = damage[0]
+        Ok(())
+
+    fn poll(self: @&MockDisplay) -> Option<DisplayEvent>
+        if self.next >= self.events.len()
+            return None
+        let event: DisplayEvent = self.events.get(self.next)
+        self.next += 1
+        match event
+            DisplayEvent.BufferRelease(_) =>
+                self.busy = false
+                Some(event)
+            DisplayEvent.Configure(_) => Some(event)
+            DisplayEvent.Key(_) => Some(event)
+            DisplayEvent.Focus(_) => Some(event)
+            DisplayEvent.Close => Some(event)
+            DisplayEvent.FrameCallback(_) => Some(event)
+
+    fn ack_configure(self: @&MockDisplay, serial: u32)
+        self.acked = serial
+
+    fn set_title(self: @&MockDisplay, title: StrView)
+        pass

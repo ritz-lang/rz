@@ -1,0 +1,366 @@
+# prismterm's display link: the display client behind the terminal's seam.
+#
+# docs/ARCHITECTURE_V2.md puts prismd behind a display client: the protocol
+# and state machine (api/display_client.ritz), one control channel per
+# client, and shared-memory buffers granted on it. `DisplayLink` is the
+# adapter that makes that client an ordinary `DisplayPort`: it opens the
+# handshake, creates the pane's surface, turns server messages into the
+# events the terminal loop handles, and commits damage from the granted
+# buffers.
+#
+# The channel and the buffer mappings are capabilities the process is
+# given, so they arrive through the two small traits below. The broker's
+# grant is AGAST #5555: until prism-session can hand a client its endpoint
+# and mappings, `run_on_display` has no connection to open.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+
+import api.display_client {
+    BufferStatus, ClientError, DisplayClient, SurfaceSpec,
+}
+import api.display_protocol {
+    CreateBuffer, Key, MAX_CONTROL_MESSAGE, MOD_ALT, MOD_CTRL, MOD_META,
+    MOD_SHIFT, PROTOCOL_VERSION, Role, ServerMessage,
+}
+import input.key_event { keycode }
+import protocol.event { Modifiers }
+import term.app { TermApp }
+import term.display {
+    Buffer, DisplayError, DisplayEvent, DisplayPort, KeyInput, SurfaceConfigure,
+}
+import types.rect { Rect, Size }
+
+# How many 1 ms turns `open` waits for the handshake before giving up.
+const HANDSHAKE_TRIES: i64 = 2000
+
+# Why a frame did not reach prismd.
+pub enum ChannelError
+    Full                    # the endpoint's queue is full
+    Closed                  # the peer closed the channel
+
+# The client's end of the control channel, as the process holds it.
+pub trait FrameChannel
+    # Send one framed message. A frame above the channel's message size is
+    # Err(ChannelError.Full).
+    fn send(self: @&Self, frame: [u8]) -> Result<(), ChannelError>
+
+    # The next frame, without blocking: its length when one was ready, at
+    # most `frame.len()`.
+    fn poll(self: @&Self, frame: [u8]) -> Option<i64>
+
+# The shared-memory mappings prismd granted this process, by buffer id.
+pub trait BufferSource
+    # The writable bytes of buffer `id`, or None when this process was not
+    # granted that buffer.
+    fn map(self: @&Self, id: u32) -> Option<Span<u8>>
+
+# Why the pane is not on a surface.
+pub enum LinkError
+    NoServer                # this process holds no display connection
+    Timeout                 # prismd did not answer the handshake
+    Channel(ChannelError)   # the connection failed while opening
+    Refused(ClientError)    # prismd refused the handshake or the surface
+
+impl LinkError
+    # One line naming the failure.
+    pub fn message(self: LinkError) -> StrView
+        match self
+            NoServer => "no display: prismd has not granted this process a connection"
+            Timeout => "no display: prismd did not answer the handshake"
+            Channel(_) => "no display: the connection to prismd failed"
+            Refused(_) => "no display: prismd refused the surface"
+
+# One buffer prismd granted: its wire geometry and its writable bytes.
+struct BufferSlot
+    id: u32
+    width: u32
+    height: u32
+    stride: u32
+    pixels: Span<u8>
+
+# A terminal surface: the display client, its channel and its buffers.
+pub struct DisplayLink<C: FrameChannel, M: BufferSource>
+    client: DisplayClient           # the protocol state machine
+    channel: C                      # this process's end of the channel
+    memory: M                       # the mappings the grant included
+    surface: u32                    # the pane's surface; 0 before it exists
+    buffers: Vec<BufferSlot>        # the buffers granted so far
+    events: Vec<DisplayEvent>       # received, not yet returned by poll
+    next: i64                       # the first unreturned event
+
+impl<C: FrameChannel, M: BufferSource> DisplayLink<C, M>
+    # A link that holds `channel` and `memory` but has not connected yet.
+    pub fn new(channel: C, memory: M) -> DisplayLink<C, M>
+        DisplayLink {
+            client: DisplayClient.new(),
+            channel: channel,
+            memory: memory,
+            surface: 0,
+            buffers: vec_new<BufferSlot>(),
+            events: vec_new<DisplayEvent>(),
+            next: 0,
+        }
+
+    # Connect over the channel, wait for Welcome, and create the pane's
+    # surface `size`, with `app_id`, `title` and `role`.
+    pub fn open(self: @&DisplayLink<C, M>, app_id: StrView, title: StrView,
+                role: Role, size: Size) -> Result<(), LinkError>
+        self.connect(app_id, title, role, size, HANDSHAKE_TRIES)
+
+    # `open`, giving the handshake at most `tries` 1 ms turns before Timeout.
+    pub fn connect(self: @&DisplayLink<C, M>, app_id: StrView, title: StrView,
+                   role: Role, size: Size,
+                   tries: i64) -> Result<(), LinkError>
+        var out: [MAX_CONTROL_MESSAGE]u8
+        let buf: [u8] = @out
+        let n: i64 = match self.client.connect(buf[0..MAX_CONTROL_MESSAGE], PROTOCOL_VERSION)
+            Ok(n) => n
+            Err(e) => return Err(LinkError.Refused(e))
+        match self.channel.send(buf[0..n])
+            Ok(_) => pass
+            Err(e) => return Err(LinkError.Channel(e))
+        if not wait_welcome(@&self.client, @&self.channel, tries)
+            return Err(LinkError.Timeout)
+        let spec: SurfaceSpec = SurfaceSpec.new(app_id, title, role, size.width, size.height)
+        let created = match self.client.create_surface(buf[0..MAX_CONTROL_MESSAGE], spec)
+            Ok(c) => c
+            Err(e) => return Err(LinkError.Refused(e))
+        match self.channel.send(buf[0..created.frame_len()])
+            Ok(_) => pass
+            Err(e) => return Err(LinkError.Channel(e))
+        self.surface = created.surface()
+        Ok(())
+
+    # The surface prismd allocated for this pane, 0 before it exists.
+    pub fn surface(self: @DisplayLink<C, M>) -> u32
+        self.surface
+
+    # The control channel, for a caller that must inspect or drive it.
+    pub fn channel(self: @&DisplayLink<C, M>) -> @&C
+        @&self.channel
+
+    # The buffer mappings this process holds.
+    pub fn memory(self: @&DisplayLink<C, M>) -> @&M
+        @&self.memory
+
+    # The next queued event, or None.
+    fn take(self: @&DisplayLink<C, M>) -> Option<DisplayEvent>
+        if self.next >= self.events.len()
+            return None
+        let event: DisplayEvent = self.events.get(self.next)
+        self.next += 1
+        if self.next >= self.events.len()
+            self.events.clear()
+            self.next = 0
+        Some(event)
+
+    # Record a buffer prismd granted, with the mapping this process holds.
+    fn grant(self: @&DisplayLink<C, M>, b: @CreateBuffer)
+        if b.width == 0 or b.height == 0 or b.stride == 0
+            return
+        match self.memory.map(b.buffer)
+            Some(pixels) =>
+                self.buffers.push(BufferSlot {
+                    id: b.buffer,
+                    width: b.width,
+                    height: b.height,
+                    stride: b.stride,
+                    pixels: pixels,
+                })
+            None => pass
+
+    # Apply one server frame, queuing the events the terminal loop handles.
+    fn absorb(self: @&DisplayLink<C, M>, frame: [u8])
+        let msg: ServerMessage = match self.client.receive(frame)
+            Ok(m) => m
+            # A frame the client refused is not a transition and carries no
+            # event; the next one may still be valid.
+            Err(_) => return
+        match msg
+            CreateBuffer(b) => self.grant(@b)
+            Configure(c) =>
+                if c.surface == self.surface
+                    self.events.push(DisplayEvent.Configure(SurfaceConfigure {
+                        width: c.width,
+                        height: c.height,
+                        scale: c.scale,
+                        serial: c.serial,
+                    }))
+            FrameCallback(f) =>
+                if f.surface == self.surface
+                    self.events.push(DisplayEvent.FrameCallback(f.serial))
+            BufferRelease(buffer) =>
+                self.events.push(DisplayEvent.BufferRelease(buffer))
+            Focus(f) =>
+                if f.surface == self.surface
+                    self.events.push(DisplayEvent.Focus(f.focused))
+            Close(surface) =>
+                if surface == self.surface
+                    self.events.push(DisplayEvent.Close)
+            Key(k) => self.push_key(@k)
+            _ => pass
+
+    # Queue a key transition, dropping a code Prism has no name for.
+    fn push_key(self: @&DisplayLink<C, M>, k: @Key)
+        if k.code > 0xFFFF
+            return
+        match keycode(k.code as u16)
+            Some(key) =>
+                self.events.push(DisplayEvent.Key(KeyInput {
+                    code: key,
+                    mods: modifiers_from(k.mods),
+                    pressed: k.pressed,
+                    repeat: k.repeat,
+                }))
+            None => pass
+
+# Wait until Welcome completes the handshake, polling the channel.
+fn wait_welcome<C: FrameChannel>(client: @&DisplayClient, channel: @&C,
+                                 tries: i64) -> bool
+    var turn: i64 = 0
+    while turn < tries
+        if client.is_connected()
+            return true
+        var frame: [MAX_CONTROL_MESSAGE]u8
+        let received: [u8] = @frame
+        match channel.poll(received)
+            Some(n) =>
+                if n > 0
+                    match client.receive(received[0..n])
+                        Ok(_) => pass
+                        Err(_) => pass
+            None => sleep_ms(1)
+        turn += 1
+    client.is_connected()
+
+# The modifiers a wire bitmask names.
+fn modifiers_from(bits: u32) -> Modifiers
+    var mods: Modifiers = Modifiers.none()
+    if (bits & MOD_SHIFT) != 0
+        mods = mods.with_shift()
+    if (bits & MOD_CTRL) != 0
+        mods = mods.with_ctrl()
+    if (bits & MOD_ALT) != 0
+        mods = mods.with_alt()
+    if (bits & MOD_META) != 0
+        mods = mods.with_meta()
+    mods
+
+# A client failure as the seam reports it.
+fn display_error(e: ClientError) -> DisplayError
+    match e
+        ClientError.Protocol(_) => DisplayError.NoDisplay
+        ClientError.NotConnected => DisplayError.NoDisplay
+        ClientError.AlreadyConnected => DisplayError.NoDisplay
+        ClientError.UnknownSurface(_) => DisplayError.Closed
+        ClientError.SurfaceClosed(_) => DisplayError.Closed
+        ClientError.UnknownBuffer(_) => DisplayError.NoBuffer
+        ClientError.DuplicateBuffer(_) => DisplayError.NoBuffer
+        ClientError.InvalidBuffer(_) => DisplayError.NoBuffer
+        ClientError.InvalidStride(_) => DisplayError.NoBuffer
+        ClientError.BufferBusy(_) => DisplayError.Busy
+        ClientError.BufferNotCommitted(_) => DisplayError.NoBuffer
+        ClientError.SurfaceBusy(_) => DisplayError.Busy
+        ClientError.FrameInFlight(_) => DisplayError.Busy
+        ClientError.NothingAttached(_) => DisplayError.NoBuffer
+        ClientError.NothingToAck(_) => DisplayError.NoDisplay
+        ClientError.UnexpectedCallback(_) => DisplayError.NoDisplay
+
+impl<C: FrameChannel, M: BufferSource> DisplayPort for DisplayLink<C, M>
+    fn size(self: @DisplayLink<C, M>) -> Size
+        if self.surface == 0
+            return Size.zero()
+        match self.client.surface_size(self.surface)
+            Some(size) => size
+            None => Size.zero()
+
+    fn acquire(self: @&DisplayLink<C, M>) -> Option<Buffer>
+        if self.surface == 0
+            return None
+        for i in 0..self.buffers.len()
+            let slot: BufferSlot = self.buffers.get(i)
+            let idle: bool = match self.client.buffer_status(slot.id)
+                Some(status) =>
+                    match status
+                        BufferStatus.Idle => true
+                        _ => false
+                None => false
+            if idle
+                return Some(Buffer.new(
+                    slot.id,
+                    slot.width as i64,
+                    slot.height as i64,
+                    slot.stride as i64,
+                    slot.pixels,
+                ))
+        None
+
+    fn commit(self: @&DisplayLink<C, M>, buffer: u32,
+              damage: [Rect]) -> Result<(), DisplayError>
+        if self.surface == 0
+            return Err(DisplayError.NoDisplay)
+        var out: [MAX_CONTROL_MESSAGE]u8
+        let buf: [u8] = @out
+        let attached = match self.client.attach(buf[0..MAX_CONTROL_MESSAGE],
+                                                 self.surface, buffer, damage)
+            Ok(a) => a
+            Err(e) => return Err(display_error(e))
+        match self.channel.send(buf[0..attached.frame_len()])
+            Ok(_) => pass
+            Err(_) => return Err(DisplayError.Closed)
+        let committed: i64 = match self.client.commit(buf[0..MAX_CONTROL_MESSAGE], self.surface)
+            Ok(n) => n
+            Err(e) => return Err(display_error(e))
+        match self.channel.send(buf[0..committed])
+            Ok(_) => Ok(())
+            Err(_) => Err(DisplayError.Closed)
+
+    fn poll(self: @&DisplayLink<C, M>) -> Option<DisplayEvent>
+        loop
+            match self.take()
+                Some(event) => return Some(event)
+                None => pass
+            var frame: [MAX_CONTROL_MESSAGE]u8
+            let received: [u8] = @frame
+            match self.channel.poll(received)
+                Some(n) =>
+                    if n > 0
+                        self.absorb(received[0..n])
+                None => return None
+
+    fn ack_configure(self: @&DisplayLink<C, M>, _serial: u32)
+        if self.surface == 0
+            return
+        var out: [MAX_CONTROL_MESSAGE]u8
+        let buf: [u8] = @out
+        let n: i64 = match self.client.ack_configure(buf[0..MAX_CONTROL_MESSAGE], self.surface)
+            Ok(n) => n
+            Err(_) => return
+        match self.channel.send(buf[0..n])
+            Ok(_) => pass
+            Err(_) => pass
+
+    fn set_title(self: @&DisplayLink<C, M>, title: StrView)
+        if self.surface == 0
+            return
+        var out: [MAX_CONTROL_MESSAGE]u8
+        let buf: [u8] = @out
+        let n: i64 = match self.client.set_title(buf[0..MAX_CONTROL_MESSAGE], self.surface, title)
+            Ok(n) => n
+            Err(_) => return
+        match self.channel.send(buf[0..n])
+            Ok(_) => pass
+            Err(_) => pass
+
+# Run `app` on the display connection prismd granted this process.
+#
+# The connection is a channel endpoint and a set of buffer mappings, both
+# capabilities. Harland gives them at spawn; prism-session's grant is AGAST
+# #5555 and no process holds one yet, so this build has none to open.
+pub fn run_on_display(_app: @&TermApp) -> Result<(), LinkError>
+    Err(LinkError.NoServer)
