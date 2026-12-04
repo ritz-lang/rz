@@ -1,0 +1,314 @@
+# merge/base: the best common ancestors of two commits, as git finds them.
+#
+# A merge base is a common ancestor that no other common ancestor descends
+# from. A criss-cross history has several; `merge_bases` returns them all,
+# in the order `git merge-base --all` prints them.
+#
+# The walk is git's: paint the ancestors of `one` and `two` newest first by
+# committer date, a commit both reach is a candidate, and its ancestors are
+# stale. A second walk from each candidate then drops any candidate another
+# one reaches. Equal dates are taken in the order the walk met the commits,
+# as git's queue does, so the result order matches git's too.
+
+import ritzlib.cmp { Ordering, cmp_i64 }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.heap { BinaryHeap, heap_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sort { sort_by }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.object.commit { CommitObject, parse_commit }
+import lib.object.id { ObjectId }
+import lib.object.object { Object, ObjectKind }
+import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+
+# The marks a walk leaves on a commit.
+const PARENT1: u8 = 1           # reached from `one`
+const PARENT2: u8 = 2           # reached from `two`
+const STALE: u8 = 4             # below a commit both reach
+const RESULT: u8 = 8            # already recorded as a candidate
+const BOTH_SIDES: u8 = 3        # PARENT1 | PARENT2
+const SIDES_AND_STALE: u8 = 7   # PARENT1 | PARENT2 | STALE
+
+# Why the merge bases could not be found.
+pub enum MergeBaseError
+    Odb(OdbError)               # a commit could not be read
+    NotACommit(ObjectId)        # the ID names a blob, tree or tag
+    BadCommit(ObjectId, String) # the commit's body does not parse, and why
+
+impl MergeBaseError
+    # One sentence naming what was wrong, for a command's fatal message.
+    pub fn describe(self: MergeBaseError) -> String
+        var out: String = string_new()
+        match self
+            Odb(e) =>
+                let message: String = e.describe()
+                let text: StrView = message.as_view()
+                format_into(@&out, "{text}")
+            NotACommit(id) =>
+                let hex: String = id.to_hex()
+                let text: StrView = hex.as_view()
+                format_into(@&out, "object {text} is not a commit")
+            BadCommit(id, reason) =>
+                let hex: String = id.to_hex()
+                let text: StrView = hex.as_view()
+                let why: StrView = reason.as_view()
+                format_into(@&out, "commit {text} does not parse: {why}")
+        out
+
+# A commit the walk has met. Its date and parents are known once it is read.
+struct CommitNode
+    id: ObjectId
+    read: bool
+    time: i64                   # committer time, in seconds
+    first_parent: i64           # where its parents start in `parent_of`
+    parent_count: i64
+
+# Every commit met so far. A node is named by its index in `nodes`.
+struct CommitGraph
+    nodes: Vec<CommitNode>
+    parent_of: Vec<i64>
+    by_id: HashMap<ObjectId, i64>
+
+impl CommitGraph
+    fn new() -> CommitGraph
+        CommitGraph {
+            nodes: vec_new<CommitNode>(),
+            parent_of: vec_new<i64>(),
+            by_id: hashmap_new<ObjectId, i64>()
+        }
+
+    # The node for `id`, added unread when the walk has not met it.
+    fn node(self: @&CommitGraph, id: ObjectId) -> i64
+        match self.by_id.get(id)
+            Some(n) => n
+            None =>
+                let n: i64 = self.nodes.len
+                self.nodes.push(CommitNode {
+                    id: id,
+                    read: false,
+                    time: 0,
+                    first_parent: 0,
+                    parent_count: 0
+                })
+                self.by_id.insert(id, n)
+                n
+
+    fn time(self: @CommitGraph, n: i64) -> i64
+        self.nodes[n].time
+
+    # The `k`th parent of node `n`, which must have been read.
+    fn parent(self: @CommitGraph, n: i64, k: i64) -> i64
+        self.parent_of[self.nodes[n].first_parent + k]
+
+# Read node `n`'s commit, once, recording its date and parents.
+fn read_commit<S: ObjectStore>(graph: @&CommitGraph, store: @S, buf: @&ObjectBuf,
+                               n: i64) -> Result<(), MergeBaseError>
+    if graph.nodes[n].read
+        return Ok(())
+    let id: ObjectId = graph.nodes[n].id
+    let object: Object = match store.read(id, buf)
+        Ok(o) => o
+        Err(e) => return Err(MergeBaseError.Odb(e))
+    if object.kind() != ObjectKind.Commit
+        return Err(MergeBaseError.NotACommit(id))
+    let commit: CommitObject = match parse_commit(object.body(), id.kind())
+        Ok(c) => c
+        Err(e) => return Err(MergeBaseError.BadCommit(id, e.describe()))
+    let time: i64 = commit.committer().time()
+    let parent_ids: @Vec<ObjectId> = commit.parents()
+    let first: i64 = graph.parent_of.len
+    for k in 0..parent_ids.len
+        let p: i64 = graph.node(parent_ids.get(k))
+        graph.parent_of.push(p)
+    graph.nodes[n] = CommitNode {
+        id: id,
+        read: true,
+        time: time,
+        first_parent: first,
+        parent_count: parent_ids.len
+    }
+    Ok(())
+
+# One entry of the walk's queue: newest first, then first queued first.
+struct Queued
+    time: i64
+    seq: i64
+    node: i64
+
+impl Ord for Queued
+    fn compare(self: @Queued, other: @Queued) -> Ordering
+        let by_time: Ordering = cmp_i64(self.time, other.time)
+        if by_time.is_ne()
+            return by_time
+        cmp_i64(other.seq, self.seq)
+
+# The state of one painting walk: each node's marks, the queue, and the
+# candidates found. `live` counts queue entries whose node is not stale, so
+# the walk knows when to stop without scanning the queue.
+struct Paint
+    flags: Vec<u8>              # by node; a node past the end has none
+    queued: Vec<i64>            # how many queue entries each node has
+    live: i64
+    queue: BinaryHeap<Queued>
+    seq: i64
+    found: Vec<i64>             # candidates, in the order the walk met them
+
+impl Paint
+    fn new() -> Paint
+        Paint {
+            flags: vec_new<u8>(),
+            queued: vec_new<i64>(),
+            live: 0,
+            queue: heap_new<Queued>(),
+            seq: 0,
+            found: vec_new<i64>()
+        }
+
+    fn flags_of(self: @Paint, n: i64) -> u8
+        if n < self.flags.len then self.flags[n] else 0
+
+    fn is_stale(self: @Paint, n: i64) -> bool
+        (self.flags_of(n) & STALE) != 0
+
+    # Give node `n` room in the per-node vectors.
+    fn reach(self: @&Paint, n: i64)
+        while self.flags.len <= n
+            self.flags.push(0)
+            self.queued.push(0)
+
+    fn mark(self: @&Paint, n: i64, marks: u8)
+        self.reach(n)
+        let newly_stale: bool = (marks & STALE) != 0 and not self.is_stale(n)
+        self.flags[n] = self.flags[n] | marks
+        if newly_stale
+            self.live -= self.queued[n]
+
+    fn push(self: @&Paint, graph: @CommitGraph, n: i64)
+        self.reach(n)
+        self.queued[n] += 1
+        if not self.is_stale(n)
+            self.live += 1
+        self.queue.push(Queued { time: graph.time(n), seq: self.seq, node: n })
+        self.seq += 1
+
+    fn pop(self: @&Paint) -> Option<i64>
+        let item: Queued = self.queue.pop()?
+        let n: i64 = item.node
+        self.queued[n] -= 1
+        if not self.is_stale(n)
+            self.live -= 1
+        Some(n)
+
+# git's paint_down_to_common: mark everything `one` and `twos` reach, and
+# record each commit both reach before an ancestor of it is found. `one` and
+# every node in `twos` must have been read.
+fn paint_down<S: ObjectStore>(graph: @&CommitGraph, store: @S, buf: @&ObjectBuf,
+                              one: i64, twos: @Vec<i64>) -> Result<Paint, MergeBaseError>
+    var paint: Paint = Paint.new()
+    paint.mark(one, PARENT1)
+    if twos.len == 0
+        return Ok(paint)
+    paint.push(graph, one)
+    for k in 0..twos.len
+        paint.mark(twos.get(k), PARENT2)
+        paint.push(graph, twos.get(k))
+    while paint.live > 0
+        let n: i64 = match paint.pop()
+            Some(v) => v
+            None => break
+        var marks: u8 = paint.flags_of(n) & SIDES_AND_STALE
+        if marks == BOTH_SIDES
+            if (paint.flags_of(n) & RESULT) == 0
+                paint.mark(n, RESULT)
+                paint.found.push(n)
+            marks = marks | STALE
+        for k in 0..graph.nodes[n].parent_count
+            let p: i64 = graph.parent(n, k)
+            if (paint.flags_of(p) & marks) == marks
+                continue
+            read_commit(graph, store, buf, p)?
+            paint.mark(p, marks)
+            paint.push(graph, p)
+    Ok(paint)
+
+# The order commits are listed in: newest committer date first. The sort is
+# stable, so equal dates keep the order they came in.
+struct NewestFirst
+    graph: @CommitGraph
+
+fn newest_first(context: @&NewestFirst, a: @i64, b: @i64) -> Ordering
+    cmp_i64(context.graph.time(*b), context.graph.time(*a))
+
+fn sort_newest_first(graph: @CommitGraph, nodes: @&Vec<i64>)
+    var order: NewestFirst = NewestFirst { graph: graph }
+    sort_by<i64, NewestFirst>(nodes, @&order, newest_first)
+
+# Drop each candidate another candidate reaches, keeping the order of the
+# rest: git's remove_redundant.
+fn remove_redundant<S: ObjectStore>(graph: @&CommitGraph, store: @S, buf: @&ObjectBuf,
+                                    candidates: @Vec<i64>) -> Result<Vec<i64>, MergeBaseError>
+    let count: i64 = candidates.len
+    var redundant: Vec<bool> = vec_new<bool>()
+    for i in 0..count
+        redundant.push(false)
+    for i in 0..count
+        if redundant[i]
+            continue
+        var others: Vec<i64> = vec_new<i64>()
+        var other_at: Vec<i64> = vec_new<i64>()
+        for j in 0..count
+            if j != i and not redundant[j]
+                others.push(candidates.get(j))
+                other_at.push(j)
+        let paint: Paint = paint_down(graph, store, buf, candidates.get(i), @others)?
+        if (paint.flags_of(candidates.get(i)) & PARENT2) != 0
+            redundant[i] = true
+        for k in 0..others.len
+            if (paint.flags_of(others[k]) & PARENT1) != 0
+                redundant[other_at[k]] = true
+    var kept: Vec<i64> = vec_new<i64>()
+    for i in 0..count
+        if not redundant[i]
+            kept.push(candidates.get(i))
+    Ok(kept)
+
+# The merge bases of `one` and `two`: every common ancestor no other common
+# ancestor descends from, newest committer date first, as
+# `git merge-base --all` lists them. A commit with itself or with its own
+# ancestor gives that commit; unrelated histories give none. Err when either
+# commit, or any ancestor the walk needs, is missing, is not a commit or
+# does not parse.
+pub fn merge_bases<S: ObjectStore>(store: @S, one: ObjectId,
+                                   two: ObjectId) -> Result<Vec<ObjectId>, MergeBaseError>
+    var graph: CommitGraph = CommitGraph.new()
+    var buf: ObjectBuf = ObjectBuf.new()
+    let a: i64 = graph.node(one)
+    let b: i64 = graph.node(two)
+    read_commit(@&graph, store, @&buf, a)?
+    read_commit(@&graph, store, @&buf, b)?
+    var bases: Vec<ObjectId> = vec_new<ObjectId>()
+    if a == b
+        bases.push(one)
+        return Ok(bases)
+
+    var twos: Vec<i64> = vec_new<i64>()
+    twos.push(b)
+    let paint: Paint = paint_down(@&graph, store, @&buf, a, @twos)?
+    var candidates: Vec<i64> = vec_new<i64>()
+    for k in 0..paint.found.len
+        let n: i64 = paint.found[k]
+        if not paint.is_stale(n)
+            candidates.push(n)
+    sort_newest_first(@graph, @&candidates)
+
+    var independent: Vec<i64> = candidates
+    if independent.len > 1
+        independent = remove_redundant(@&graph, store, @&buf, @independent)?
+        sort_newest_first(@graph, @&independent)
+    for k in 0..independent.len
+        bases.push(graph.nodes[independent[k]].id)
+    Ok(bases)

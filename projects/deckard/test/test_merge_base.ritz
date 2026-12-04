@@ -1,0 +1,382 @@
+# test/test_merge_base.ritz - merge bases, by hand and against git.
+#
+# Small histories written to a scratch loose store pin each rule: a commit
+# with itself, an ancestor, a fork, a criss-cross, unrelated roots and the
+# errors. A generated history then holds the walk to `git merge-base --all`
+# on hundreds of pairs, bases in git's order: the fixture under
+# test/data/merge-bases, which test/differential/merge_corpus.sh records.
+
+import ritzlib.fs { mkdir, path_join, read_file, remove_dir_all }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import lib.merge.base { MergeBaseError, merge_bases }
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { ObjectKind }
+import lib.odb.db { ObjectDb }
+import lib.odb.loose { LooseStore }
+
+const DIR_MODE: i32 = 493
+const EMPTY_TREE_HEX: StrView = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+const FIXTURE: StrView = "test/data/merge-bases"
+const ANSWERS: StrView = "test/data/merge-bases/answers"
+const MISSING_HEX: StrView = "1111111111111111111111111111111111111111"
+
+# A scratch `.git` with an empty objects directory; the caller removes it.
+[[test_helper]]
+fn scratch_git(suffix: StrView) -> String
+    let dir: String = sandbox_path("5689", suffix)
+    match remove_dir_all(dir.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match mkdir(dir.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch directory is made"
+    let objects: String = path_join(dir.as_view(), "objects")
+    match mkdir(objects.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the objects directory is made"
+    dir
+
+# The loose store under `git_dir`.
+[[test_helper]]
+fn open_store(git_dir: StrView) -> LooseStore
+    match LooseStore.open(git_dir, HashKind.Sha1)
+        Ok(store) => store
+        Err(_) =>
+            assert false, "the scratch store opens"
+            LooseStore { objects_dir: string_new(), kind: HashKind.Sha1 }
+
+# A valid SHA-1 ID; fails the calling test otherwise.
+[[test_helper]]
+fn sha1(text: StrView) -> ObjectId
+    match ObjectId.parse(text)
+        Ok(id) => id
+        Err(_) =>
+            assert false, "a valid SHA-1 ID"
+            var zeros: [20]u8
+            ObjectId.Sha1(zeros)
+
+# Store `body` as an object of `kind`; fails the calling test otherwise.
+[[test_helper]]
+fn store_object(store: @LooseStore, kind: ObjectKind, body: StrView) -> ObjectId
+    match store.write(kind, body.as_bytes())
+        Ok(id) => id
+        Err(_) =>
+            assert false, "the object writes"
+            sha1(MISSING_HEX)
+
+# A commit over the empty tree with `parents`, committed at `time`.
+[[test_helper]]
+fn commit(store: @LooseStore, time: i64, parents: [ObjectId]) -> ObjectId
+    commit_with(store, time, parents, "m")
+
+# As `commit`, with `message` told apart from another commit's.
+[[test_helper]]
+fn commit_with(store: @LooseStore, time: i64, parents: [ObjectId], message: StrView) -> ObjectId
+    var body: String = string_new()
+    format_into(@&body, "tree {EMPTY_TREE_HEX}\n")
+    for p in parents
+        let hex: String = p.to_hex()
+        let text: StrView = hex.as_view()
+        format_into(@&body, "parent {text}\n")
+    format_into(@&body, "author A <a@example.com> {time} +0000\n")
+    format_into(@&body, "committer C <c@example.com> {time} +0000\n\n{message}{time}\n")
+    store_object(store, ObjectKind.Commit, body.as_view())
+
+# The bases of `one` and `two`; fails the calling test on an error.
+[[test_helper]]
+fn bases_of(store: @LooseStore, one: ObjectId, two: ObjectId) -> Vec<ObjectId>
+    match merge_bases(store, one, two)
+        Ok(bases) => bases
+        Err(_) =>
+            assert false, "the merge bases are found"
+            vec_new<ObjectId>()
+
+[[test]]
+fn test_merge_bases_of_a_commit_and_itself_is_that_commit() -> i32
+    let git: String = scratch_git("mb-self")
+    let store: LooseStore = open_store(git.as_view())
+    let none: [0]ObjectId = []
+    let root: ObjectId = commit(@store, 100, @none)
+    let bases: Vec<ObjectId> = bases_of(@store, root, root)
+    assert bases.len == 1, "one base"
+    assert bases[0].same(root), "the commit itself"
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_bases_of_a_commit_and_its_ancestor_is_the_ancestor() -> i32
+    let git: String = scratch_git("mb-ancestor")
+    let store: LooseStore = open_store(git.as_view())
+    let none: [0]ObjectId = []
+    let root: ObjectId = commit(@store, 100, @none)
+    let first: [1]ObjectId = [root]
+    let middle: ObjectId = commit(@store, 110, @first)
+    let second: [1]ObjectId = [middle]
+    let tip: ObjectId = commit(@store, 120, @second)
+
+    let down: Vec<ObjectId> = bases_of(@store, tip, middle)
+    assert down.len == 1, "one base walking down"
+    assert down[0].same(middle), "the ancestor"
+    let up: Vec<ObjectId> = bases_of(@store, root, tip)
+    assert up.len == 1, "one base walking up"
+    assert up[0].same(root), "the root"
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_bases_of_two_branches_is_the_fork_point() -> i32
+    let git: String = scratch_git("mb-fork")
+    let store: LooseStore = open_store(git.as_view())
+    let none: [0]ObjectId = []
+    let root: ObjectId = commit(@store, 100, @none)
+    let on_root: [1]ObjectId = [root]
+    let fork: ObjectId = commit(@store, 110, @on_root)
+    let on_fork: [1]ObjectId = [fork]
+    let left: ObjectId = commit(@store, 120, @on_fork)
+    let right: ObjectId = commit(@store, 130, @on_fork)
+    let on_left: [1]ObjectId = [left]
+    let left_tip: ObjectId = commit(@store, 140, @on_left)
+
+    let bases: Vec<ObjectId> = bases_of(@store, left_tip, right)
+    assert bases.len == 1, "one base"
+    assert bases[0].same(fork), "the fork point, not the root below it"
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_bases_of_a_criss_cross_are_both_merges_newest_first() -> i32
+    let git: String = scratch_git("mb-criss-cross")
+    let store: LooseStore = open_store(git.as_view())
+    let none: [0]ObjectId = []
+    let root: ObjectId = commit(@store, 100, @none)
+    let on_root: [1]ObjectId = [root]
+    let a: ObjectId = commit(@store, 110, @on_root)
+    let b: ObjectId = commit(@store, 120, @on_root)
+    let a_then_b: [2]ObjectId = [a, b]
+    let b_then_a: [2]ObjectId = [b, a]
+    let c: ObjectId = commit(@store, 130, @a_then_b)
+    let d: ObjectId = commit(@store, 140, @b_then_a)
+
+    let bases: Vec<ObjectId> = bases_of(@store, c, d)
+    assert bases.len == 2, "both sides of the criss-cross"
+    assert bases[0].same(b), "the newer base first"
+    assert bases[1].same(a), "the older base second"
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_bases_of_equal_dates_come_in_the_order_the_walk_met_them() -> i32
+    let git: String = scratch_git("mb-ties")
+    let store: LooseStore = open_store(git.as_view())
+    let none: [0]ObjectId = []
+    let root: ObjectId = commit(@store, 100, @none)
+    let on_root: [1]ObjectId = [root]
+    let p: ObjectId = commit(@store, 110, @on_root)
+    let q: ObjectId = commit_with(@store, 110, @on_root, "q")
+    let q_then_p: [2]ObjectId = [q, p]
+    let c: ObjectId = commit(@store, 130, @q_then_p)
+    let d: ObjectId = commit(@store, 140, @q_then_p)
+
+    # `git merge-base --all c d` lists q before p: both have one date, and
+    # d's walk queued q first.
+    let bases: Vec<ObjectId> = bases_of(@store, c, d)
+    assert bases.len == 2, "both merged commits"
+    assert bases[0].same(q), "the first queued first"
+    assert bases[1].same(p), "then the other"
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_bases_drops_a_base_another_base_reaches_under_clock_skew() -> i32
+    let git: String = scratch_git("mb-skew")
+    let store: LooseStore = open_store(git.as_view())
+    let none: [0]ObjectId = []
+    # y is an ancestor of x but committed later, so the walk meets y as a
+    # common ancestor before it learns x is one too and y is below it.
+    let y: ObjectId = commit(@store, 90, @none)
+    let on_y: [1]ObjectId = [y]
+    let m: ObjectId = commit(@store, 5, @on_y)
+    let on_m: [1]ObjectId = [m]
+    let x: ObjectId = commit(@store, 10, @on_m)
+    let x_and_y: [2]ObjectId = [x, y]
+    let a: ObjectId = commit(@store, 100, @x_and_y)
+    let b: ObjectId = commit(@store, 101, @x_and_y)
+
+    let bases: Vec<ObjectId> = bases_of(@store, a, b)
+    assert bases.len == 1, "y is not a best base"
+    assert bases[0].same(x), "x, as git finds it"
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_bases_stops_walking_below_the_base() -> i32
+    let git: String = scratch_git("mb-stops")
+    let store: LooseStore = open_store(git.as_view())
+    # `below`'s parent is not in the store: a walk that went on past the
+    # base would try to read it and fail.
+    let lost: [1]ObjectId = [sha1(MISSING_HEX)]
+    let below: ObjectId = commit(@store, 100, @lost)
+    let on_below: [1]ObjectId = [below]
+    let fork: ObjectId = commit(@store, 110, @on_below)
+    let fork_and_below: [2]ObjectId = [fork, below]
+    let on_fork: [1]ObjectId = [fork]
+    let left: ObjectId = commit(@store, 120, @fork_and_below)
+    let right: ObjectId = commit(@store, 130, @on_fork)
+
+    let bases: Vec<ObjectId> = bases_of(@store, left, right)
+    assert bases.len == 1, "one base"
+    assert bases[0].same(fork), "the fork"
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_bases_of_unrelated_histories_is_empty() -> i32
+    let git: String = scratch_git("mb-unrelated")
+    let store: LooseStore = open_store(git.as_view())
+    let none: [0]ObjectId = []
+    let one_root: ObjectId = commit(@store, 100, @none)
+    let other_root: ObjectId = commit(@store, 200, @none)
+    let on_one: [1]ObjectId = [one_root]
+    let one: ObjectId = commit(@store, 300, @on_one)
+
+    let bases: Vec<ObjectId> = bases_of(@store, one, other_root)
+    assert bases.len == 0, "no common ancestor"
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_bases_refuses_a_missing_parent() -> i32
+    let git: String = scratch_git("mb-missing")
+    let store: LooseStore = open_store(git.as_view())
+    let none: [0]ObjectId = []
+    let root: ObjectId = commit(@store, 100, @none)
+    let lost: [1]ObjectId = [sha1(MISSING_HEX)]
+    let orphan: ObjectId = commit(@store, 110, @lost)
+
+    match merge_bases(@store, orphan, root)
+        Ok(_) =>
+            assert false, "a missing parent is an error"
+        Err(e) =>
+            match e
+                Odb(inner) =>
+                    match inner
+                        NotFound(id) =>
+                            assert id.same(sha1(MISSING_HEX)), "names the missing parent"
+                        _ =>
+                            assert false, "the store reports it absent"
+                _ =>
+                    assert false, "an object store error"
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_bases_refuses_an_object_that_is_not_a_commit() -> i32
+    let git: String = scratch_git("mb-not-commit")
+    let store: LooseStore = open_store(git.as_view())
+    let none: [0]ObjectId = []
+    let root: ObjectId = commit(@store, 100, @none)
+    let blob: ObjectId = store_object(@store, ObjectKind.Blob, "not a commit\n")
+
+    match merge_bases(@store, root, blob)
+        Ok(_) =>
+            assert false, "a blob has no merge base"
+        Err(e) =>
+            match e
+                NotACommit(id) =>
+                    assert id.same(blob), "names the blob"
+                _ =>
+                    assert false, "NotACommit"
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_bases_refuses_a_commit_that_does_not_parse() -> i32
+    let git: String = scratch_git("mb-corrupt")
+    let store: LooseStore = open_store(git.as_view())
+    let none: [0]ObjectId = []
+    let root: ObjectId = commit(@store, 100, @none)
+    let broken: ObjectId = store_object(@store, ObjectKind.Commit, "tree nonsense\n\nm\n")
+
+    match merge_bases(@store, broken, root)
+        Ok(_) =>
+            assert false, "a corrupt commit is an error"
+        Err(e) =>
+            match e
+                BadCommit(id, reason) =>
+                    assert id.same(broken), "names the commit"
+                    assert reason.len() > 0, "says why it does not parse"
+                _ =>
+                    assert false, "BadCommit"
+    let message: String = MergeBaseError.NotACommit(root).describe()
+    assert message.as_view().starts_with("object "), "a NotACommit message names the object"
+    remove_dir_all(git.as_view())
+    0
+
+# The text before the next newline of `rest`, which moves past it.
+fn next_line(rest: @&StrView) -> StrView
+    match rest.split_once('\n')
+        Some(pair) =>
+            *rest = pair.after
+            pair.before
+        None =>
+            let last: StrView = *rest
+            *rest = ""
+            last
+
+# The space-separated IDs `ids` names, as one line of hex.
+fn ids_line(ids: @Vec<ObjectId>) -> String
+    var out: String = string_new()
+    for i in 0..ids.len
+        if i > 0
+            out.push_str(" ")
+        let hex: String = ids[i].to_hex()
+        out.push_str(hex.as_view())
+    out
+
+[[test]]
+fn test_merge_bases_match_git_on_a_generated_history() -> i32
+    let answers: String = match read_file(ANSWERS)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the answer file is readable"
+            string_new()
+    let db: ObjectDb = match ObjectDb.open(FIXTURE, HashKind.Sha1)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the corpus repository opens"
+            return 1
+
+    var pairs: i64 = 0
+    var multiple: i64 = 0
+    var wrong: i64 = 0
+    var rest: StrView = answers.as_view()
+    while not rest.is_empty()
+        let line: StrView = next_line(@&rest)
+        let one: ObjectId = sha1(line.take(40))
+        let two: ObjectId = sha1(line.skip(41).take(40))
+        let expected: StrView = line.skip(82)
+        let got: Vec<ObjectId> = match merge_bases(@db, one, two)
+            Ok(bases) => bases
+            Err(_) =>
+                assert false, "every corpus pair has an answer"
+                vec_new<ObjectId>()
+        if got.len > 1
+            multiple += 1
+        let got_line: String = ids_line(@got)
+        if not got_line.as_view().eq(expected)
+            wrong += 1
+            if wrong <= 5
+                let pair: StrView = line.take(81)
+                let ours: StrView = got_line.as_view()
+                eprint("merge-base {pair}: git `{expected}`, deckard `{ours}`\n")
+        pairs += 1
+    assert pairs >= 300, "the corpus has its pairs"
+    assert multiple >= 10, "the corpus has criss-cross pairs"
+    assert wrong == 0, "every pair matches git"
+    0

@@ -1,0 +1,532 @@
+# test/test_merge_tree.ritz - the tree-level 3-way merge, by hand and against git.
+#
+# Small trees written to a scratch loose store pin each rule of git's
+# trivial merge: a side that changed wins, a deletion against an unchanged
+# side removes the path, an identical change is clean, and every other
+# difference is left at index stages 1-3, a directory against a file
+# included. Random trees then hold the whole index to what
+# `git read-tree -m -i --aggressive` leaves: the fixture under
+# test/data/tree-merges, which test/differential/merge_corpus.sh records.
+
+import ritzlib.fs { mkdir, path_join, read_file, remove_dir_all }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import lib.index { Index, index_new }
+import lib.merge.tree { MergedTree, TreeMergeError, merge_trees }
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { ObjectKind }
+import lib.object.tree { FileMode, TreeEntry, encode_tree }
+import lib.odb.db { ObjectDb }
+import lib.odb.loose { LooseStore }
+
+const DIR_MODE: i32 = 493
+const FIXTURE: StrView = "test/data/tree-merges"
+const ANSWERS: StrView = "test/data/tree-merges/answers"
+const MISSING_HEX: StrView = "1111111111111111111111111111111111111111"
+const SHA256_ZERO_HEX: StrView = "0000000000000000000000000000000000000000000000000000000000000000"
+
+# A scratch `.git` with an empty objects directory; the caller removes it.
+[[test_helper]]
+fn scratch_git(suffix: StrView) -> String
+    let dir: String = sandbox_path("5689", suffix)
+    match remove_dir_all(dir.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match mkdir(dir.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch directory is made"
+    let objects: String = path_join(dir.as_view(), "objects")
+    match mkdir(objects.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the objects directory is made"
+    dir
+
+# The loose store under `git_dir`.
+[[test_helper]]
+fn open_store(git_dir: StrView) -> LooseStore
+    match LooseStore.open(git_dir, HashKind.Sha1)
+        Ok(store) => store
+        Err(_) =>
+            assert false, "the scratch store opens"
+            LooseStore { objects_dir: string_new(), kind: HashKind.Sha1 }
+
+# A valid ID; fails the calling test otherwise.
+[[test_helper]]
+fn parse_id(text: StrView) -> ObjectId
+    match ObjectId.parse(text)
+        Ok(id) => id
+        Err(_) =>
+            assert false, "a valid ID"
+            var zeros: [20]u8
+            ObjectId.Sha1(zeros)
+
+# Store `body` as an object of `kind`; fails the calling test otherwise.
+[[test_helper]]
+fn store_object(store: @LooseStore, kind: ObjectKind, body: [u8]) -> ObjectId
+    match store.write(kind, body)
+        Ok(id) => id
+        Err(_) =>
+            assert false, "the object writes"
+            parse_id(MISSING_HEX)
+
+# A blob holding `text`.
+[[test_helper]]
+fn blob(store: @LooseStore, text: StrView) -> ObjectId
+    store_object(store, ObjectKind.Blob, text.as_bytes())
+
+# A regular file entry.
+fn file(name: StrView, id: ObjectId) -> TreeEntry
+    TreeEntry { mode: FileMode.Regular, name: name, id: id }
+
+# A directory entry naming the tree `id`.
+fn dir(name: StrView, id: ObjectId) -> TreeEntry
+    TreeEntry { mode: FileMode.Directory, name: name, id: id }
+
+# A tree of `entries`, stored.
+[[test_helper]]
+fn tree(store: @LooseStore, entries: [TreeEntry]) -> ObjectId
+    var list: Vec<TreeEntry> = vec_new<TreeEntry>()
+    for e in entries
+        list.push(e)
+    let body: Vec<u8> = encode_tree(@list)
+    store_object(store, ObjectKind.Tree, body.as_view().as_bytes())
+
+# The merge of three trees; fails the calling test on an error.
+[[test_helper]]
+fn merged(store: @LooseStore, base: Option<ObjectId>, ours: ObjectId,
+          theirs: ObjectId) -> MergedTree
+    match merge_trees(store, base, ours, theirs)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "the trees merge"
+            MergedTree { index: index_new(2, HashKind.Sha1), conflicts: 0 }
+
+# Entry `i` of `index` is `path` at `stage` naming `id`.
+[[test_helper]]
+fn expect_entry(index: @Index, i: i64, path: StrView, stage: u8, id: ObjectId)
+    match index.entry(i)
+        Some(e) =>
+            assert e.path.as_view().eq(path), "the entry's path"
+            assert e.stage == stage, "the entry's stage"
+            assert e.id.same(id), "the entry's object"
+        None =>
+            assert false, "the index has the entry"
+
+[[test]]
+fn test_merge_trees_takes_the_side_that_changed() -> i32
+    let git: String = scratch_git("mt-one-side")
+    let store: LooseStore = open_store(git.as_view())
+    let x: ObjectId = blob(@store, "x\n")
+    let y: ObjectId = blob(@store, "y\n")
+    let z: ObjectId = blob(@store, "z\n")
+    let base_entries: [2]TreeEntry = [file("a", x), file("b", x)]
+    let ours_entries: [2]TreeEntry = [file("a", y), file("b", x)]
+    let theirs_entries: [2]TreeEntry = [file("a", x), file("b", z)]
+    let base: ObjectId = tree(@store, @base_entries)
+    let ours: ObjectId = tree(@store, @ours_entries)
+    let theirs: ObjectId = tree(@store, @theirs_entries)
+
+    let m: MergedTree = merged(@store, Some(base), ours, theirs)
+    assert m.conflict_count() == 0, "a clean merge"
+    assert m.index().entry_count() == 2, "both paths"
+    expect_entry(m.index(), 0, "a", 0, y)
+    expect_entry(m.index(), 1, "b", 0, z)
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_trees_drops_a_path_deleted_against_an_unchanged_side() -> i32
+    let git: String = scratch_git("mt-deleted")
+    let store: LooseStore = open_store(git.as_view())
+    let x: ObjectId = blob(@store, "x\n")
+    let base_entries: [3]TreeEntry = [file("a", x), file("b", x), file("c", x)]
+    let ours_entries: [1]TreeEntry = [file("b", x)]
+    let theirs_entries: [1]TreeEntry = [file("a", x)]
+    let base: ObjectId = tree(@store, @base_entries)
+    let ours: ObjectId = tree(@store, @ours_entries)
+    let theirs: ObjectId = tree(@store, @theirs_entries)
+
+    let m: MergedTree = merged(@store, Some(base), ours, theirs)
+    assert m.conflict_count() == 0, "deletions are clean"
+    assert m.index().entry_count() == 0, "a and b deleted on one side, c on both"
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_trees_keeps_a_change_both_sides_made() -> i32
+    let git: String = scratch_git("mt-same-change")
+    let store: LooseStore = open_store(git.as_view())
+    let x: ObjectId = blob(@store, "x\n")
+    let y: ObjectId = blob(@store, "y\n")
+    let base_entries: [1]TreeEntry = [file("a", x)]
+    let side_entries: [2]TreeEntry = [file("a", y), file("new", x)]
+    let base: ObjectId = tree(@store, @base_entries)
+    let side: ObjectId = tree(@store, @side_entries)
+
+    let m: MergedTree = merged(@store, Some(base), side, side)
+    assert m.conflict_count() == 0, "the same change on both sides"
+    assert m.index().entry_count() == 2, "the changed and the added path"
+    expect_entry(m.index(), 0, "a", 0, y)
+    expect_entry(m.index(), 1, "new", 0, x)
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_trees_leaves_a_path_both_sides_changed_at_stages_1_2_3() -> i32
+    let git: String = scratch_git("mt-both-changed")
+    let store: LooseStore = open_store(git.as_view())
+    let x: ObjectId = blob(@store, "x\n")
+    let y: ObjectId = blob(@store, "y\n")
+    let z: ObjectId = blob(@store, "z\n")
+    let base_entries: [2]TreeEntry = [file("a", x), file("b", x)]
+    let ours_entries: [2]TreeEntry = [file("a", y), file("b", x)]
+    let theirs_entries: [2]TreeEntry = [file("a", z), file("b", x)]
+    let base: ObjectId = tree(@store, @base_entries)
+    let ours: ObjectId = tree(@store, @ours_entries)
+    let theirs: ObjectId = tree(@store, @theirs_entries)
+
+    let m: MergedTree = merged(@store, Some(base), ours, theirs)
+    assert m.conflict_count() == 1, "one conflicted path"
+    assert m.index().entry_count() == 4, "three stages and b"
+    expect_entry(m.index(), 0, "a", 1, x)
+    expect_entry(m.index(), 1, "a", 2, y)
+    expect_entry(m.index(), 2, "a", 3, z)
+    expect_entry(m.index(), 3, "b", 0, x)
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_trees_leaves_a_mode_change_against_an_edit_at_stages_1_2_3() -> i32
+    let git: String = scratch_git("mt-mode")
+    let store: LooseStore = open_store(git.as_view())
+    let x: ObjectId = blob(@store, "x\n")
+    let y: ObjectId = blob(@store, "y\n")
+    let base_entries: [1]TreeEntry = [file("run", x)]
+    let ours_entries: [1]TreeEntry = [TreeEntry { mode: FileMode.Executable, name: "run", id: x }]
+    let theirs_entries: [1]TreeEntry = [file("run", y)]
+    let base: ObjectId = tree(@store, @base_entries)
+    let ours: ObjectId = tree(@store, @ours_entries)
+    let theirs: ObjectId = tree(@store, @theirs_entries)
+
+    let m: MergedTree = merged(@store, Some(base), ours, theirs)
+    assert m.conflict_count() == 1, "mode and content are one entry's change"
+    expect_entry(m.index(), 1, "run", 2, x)
+    match m.index().entry(1)
+        Some(e) =>
+            assert e.stat.mode == FileMode.Executable as u32, "stage 2 keeps our mode"
+        None =>
+            assert false, "stage 2 is there"
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_trees_leaves_an_add_add_at_stages_2_3_without_a_base() -> i32
+    let git: String = scratch_git("mt-add-add")
+    let store: LooseStore = open_store(git.as_view())
+    let x: ObjectId = blob(@store, "x\n")
+    let y: ObjectId = blob(@store, "y\n")
+    let ours_entries: [1]TreeEntry = [file("a", x)]
+    let theirs_entries: [2]TreeEntry = [file("a", y), file("b", y)]
+    let ours: ObjectId = tree(@store, @ours_entries)
+    let theirs: ObjectId = tree(@store, @theirs_entries)
+
+    let m: MergedTree = merged(@store, None, ours, theirs)
+    assert m.conflict_count() == 1, "a was added twice"
+    assert m.index().entry_count() == 3, "two stages of a, then b"
+    expect_entry(m.index(), 0, "a", 2, x)
+    expect_entry(m.index(), 1, "a", 3, y)
+    expect_entry(m.index(), 2, "b", 0, y)
+
+    let empty: [0]TreeEntry = []
+    let empty_tree: ObjectId = tree(@store, @empty)
+    let against_empty: MergedTree = merged(@store, Some(empty_tree), ours, theirs)
+    assert against_empty.index().entry_count() == 3, "no base is the empty tree"
+    expect_entry(against_empty.index(), 0, "a", 2, x)
+    expect_entry(against_empty.index(), 2, "b", 0, y)
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_trees_leaves_a_modify_delete_at_the_base_and_modified_stages() -> i32
+    let git: String = scratch_git("mt-modify-delete")
+    let store: LooseStore = open_store(git.as_view())
+    let x: ObjectId = blob(@store, "x\n")
+    let y: ObjectId = blob(@store, "y\n")
+    let base_entries: [1]TreeEntry = [file("a", x)]
+    let ours_entries: [0]TreeEntry = []
+    let theirs_entries: [1]TreeEntry = [file("a", y)]
+    let base: ObjectId = tree(@store, @base_entries)
+    let ours: ObjectId = tree(@store, @ours_entries)
+    let theirs: ObjectId = tree(@store, @theirs_entries)
+
+    let m: MergedTree = merged(@store, Some(base), ours, theirs)
+    assert m.conflict_count() == 1, "deleted here, changed there"
+    assert m.index().entry_count() == 2, "no stage 2"
+    expect_entry(m.index(), 0, "a", 1, x)
+    expect_entry(m.index(), 1, "a", 3, y)
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_trees_holds_a_directory_that_replaced_a_file_at_its_stage() -> i32
+    let git: String = scratch_git("mt-dir-file")
+    let store: LooseStore = open_store(git.as_view())
+    let x: ObjectId = blob(@store, "x\n")
+    let inner_entries: [1]TreeEntry = [file("f", x)]
+    let inner: ObjectId = tree(@store, @inner_entries)
+    let base_entries: [1]TreeEntry = [file("a", x)]
+    let theirs_entries: [1]TreeEntry = [dir("a", inner)]
+    let base: ObjectId = tree(@store, @base_entries)
+    let theirs: ObjectId = tree(@store, @theirs_entries)
+
+    # Ours kept the file `a`, so the file goes, and theirs' `a/f` stays at
+    # stage 3 where the file was in the way, as git's read-tree leaves it.
+    let m: MergedTree = merged(@store, Some(base), base, theirs)
+    assert m.conflict_count() == 1, "a/f is held"
+    assert m.index().entry_count() == 1, "the file is gone"
+    expect_entry(m.index(), 0, "a/f", 3, x)
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_trees_index_is_in_path_order_and_writes() -> i32
+    let git: String = scratch_git("mt-order")
+    let store: LooseStore = open_store(git.as_view())
+    let x: ObjectId = blob(@store, "x\n")
+    let y: ObjectId = blob(@store, "y\n")
+    let deep_entries: [1]TreeEntry = [file("f", x)]
+    let deep: ObjectId = tree(@store, @deep_entries)
+    let ours_entries: [2]TreeEntry = [dir("d", deep), file("d-e", x)]
+    let theirs_entries: [2]TreeEntry = [file("d0", y), file("d-e", y)]
+    let ours: ObjectId = tree(@store, @ours_entries)
+    let theirs: ObjectId = tree(@store, @theirs_entries)
+
+    let m: MergedTree = merged(@store, None, ours, theirs)
+    assert m.index().entry_count() == 4, "d-e twice, d/f and d0"
+    expect_entry(m.index(), 0, "d-e", 2, x)
+    expect_entry(m.index(), 1, "d-e", 3, y)
+    expect_entry(m.index(), 2, "d/f", 0, x)
+    expect_entry(m.index(), 3, "d0", 0, y)
+    match m.index().to_bytes()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the merged index serialises"
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_trees_refuses_an_object_that_is_not_a_tree() -> i32
+    let git: String = scratch_git("mt-not-tree")
+    let store: LooseStore = open_store(git.as_view())
+    let x: ObjectId = blob(@store, "x\n")
+    let entries: [1]TreeEntry = [file("a", x)]
+    let good: ObjectId = tree(@store, @entries)
+    match merge_trees(@store, None, good, x)
+        Ok(_) =>
+            assert false, "a blob is not a tree"
+        Err(e) =>
+            match e
+                NotATree(id) =>
+                    assert id.same(x), "names the blob"
+                _ =>
+                    assert false, "NotATree"
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_trees_refuses_a_missing_tree() -> i32
+    let git: String = scratch_git("mt-missing")
+    let store: LooseStore = open_store(git.as_view())
+    let x: ObjectId = blob(@store, "x\n")
+    let entries: [1]TreeEntry = [file("a", x)]
+    let good: ObjectId = tree(@store, @entries)
+    match merge_trees(@store, Some(parse_id(MISSING_HEX)), good, good)
+        Ok(_) =>
+            assert false, "a missing base is an error"
+        Err(e) =>
+            match e
+                Odb(inner) =>
+                    match inner
+                        NotFound(id) =>
+                            assert id.same(parse_id(MISSING_HEX)), "names the base"
+                        _ =>
+                            assert false, "the store reports it absent"
+                _ =>
+                    assert false, "an object store error"
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_trees_refuses_a_tree_that_does_not_parse() -> i32
+    let git: String = scratch_git("mt-bad-tree")
+    let store: LooseStore = open_store(git.as_view())
+    let x: ObjectId = blob(@store, "x\n")
+    let entries: [1]TreeEntry = [file("a", x)]
+    let good: ObjectId = tree(@store, @entries)
+    let broken: ObjectId = store_object(@store, ObjectKind.Tree, "999 a\x00".as_bytes())
+    match merge_trees(@store, None, good, broken)
+        Ok(_) =>
+            assert false, "a corrupt tree is an error"
+        Err(e) =>
+            match e
+                BadTree(id, reason) =>
+                    assert id.same(broken), "names the tree"
+                    assert reason.len() > 0, "says why"
+                _ =>
+                    assert false, "BadTree"
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_trees_refuses_an_unsafe_path() -> i32
+    let git: String = scratch_git("mt-unsafe")
+    let store: LooseStore = open_store(git.as_view())
+    let x: ObjectId = blob(@store, "x\n")
+    let inner_entries: [1]TreeEntry = [file("hooks", x)]
+    let inner: ObjectId = tree(@store, @inner_entries)
+    let evil_entries: [1]TreeEntry = [dir(".git", inner)]
+    let evil: ObjectId = tree(@store, @evil_entries)
+    let empty: [0]TreeEntry = []
+    let nothing: ObjectId = tree(@store, @empty)
+    match merge_trees(@store, None, nothing, evil)
+        Ok(_) =>
+            assert false, "a .git entry is refused"
+        Err(e) =>
+            match e
+                UnsafePath(path) =>
+                    assert path.as_view().eq(".git"), "names the path"
+                _ =>
+                    assert false, "UnsafePath"
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_trees_refuses_a_tree_that_holds_a_path_twice() -> i32
+    let git: String = scratch_git("mt-duplicate")
+    let store: LooseStore = open_store(git.as_view())
+    let x: ObjectId = blob(@store, "x\n")
+    let inner_entries: [1]TreeEntry = [file("f", x)]
+    let inner: ObjectId = tree(@store, @inner_entries)
+    # A file and a directory of one name are two entries git's order keeps
+    # apart, so the walk, not the parser, has to see the repeat.
+    let twice_entries: [2]TreeEntry = [file("a", x), dir("a", inner)]
+    let twice: ObjectId = tree(@store, @twice_entries)
+    let empty: [0]TreeEntry = []
+    let nothing: ObjectId = tree(@store, @empty)
+    match merge_trees(@store, None, twice, nothing)
+        Ok(_) =>
+            assert false, "a repeated path is refused"
+        Err(e) =>
+            match e
+                DuplicateEntry(path) =>
+                    assert path.as_view().eq("a"), "names the path"
+                _ =>
+                    assert false, "DuplicateEntry"
+    remove_dir_all(git.as_view())
+    0
+
+[[test]]
+fn test_merge_trees_refuses_mixed_hash_kinds() -> i32
+    let git: String = scratch_git("mt-kinds")
+    let store: LooseStore = open_store(git.as_view())
+    let x: ObjectId = blob(@store, "x\n")
+    let entries: [1]TreeEntry = [file("a", x)]
+    let good: ObjectId = tree(@store, @entries)
+    match merge_trees(@store, None, good, parse_id(SHA256_ZERO_HEX))
+        Ok(_) =>
+            assert false, "a SHA-256 tree beside a SHA-1 one is refused"
+        Err(e) =>
+            match e
+                HashKindMismatch => pass
+                _ =>
+                    assert false, "HashKindMismatch"
+    let message: String = TreeMergeError.NotATree(x).describe()
+    assert message.as_view().starts_with("object "), "a NotATree message names the object"
+    remove_dir_all(git.as_view())
+    0
+
+# `index` as `git ls-files --stage` prints it.
+fn stage_lines(index: @Index) -> String
+    var out: String = string_new()
+    for i in 0..index.entry_count()
+        match index.entry(i)
+            Some(e) =>
+                let mode: StrView = match FileMode.from(e.stat.mode)
+                    Some(m) => m.to_octal()
+                    None => "?"
+                let hex: String = e.id.to_hex()
+                let id: StrView = hex.as_view()
+                let stage: i64 = e.stage as i64
+                let path: StrView = e.path.as_view()
+                format_into(@&out, "{mode} {id} {stage}\t{path}\n")
+            None => pass
+    out
+
+# The text before the next newline of `rest`, which moves past it.
+fn next_line(rest: @&StrView) -> StrView
+    match rest.split_once('\n')
+        Some(pair) =>
+            *rest = pair.after
+            pair.before
+        None =>
+            let last: StrView = *rest
+            *rest = ""
+            last
+
+# The ID that starts `text`; fails the calling test otherwise.
+[[test_helper]]
+fn id_at(text: StrView, at: i64) -> ObjectId
+    parse_id(text.skip(at).take(40))
+
+[[test]]
+fn test_merge_trees_match_git_read_tree_on_random_trees() -> i32
+    let answers: String = match read_file(ANSWERS)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the answer file is readable"
+            string_new()
+    let db: ObjectDb = match ObjectDb.open(FIXTURE, HashKind.Sha1)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the corpus repository opens"
+            return 1
+
+    var cases: i64 = 0
+    var conflicted: i64 = 0
+    var wrong: i64 = 0
+    var rest: StrView = answers.as_view()
+    while not rest.is_empty()
+        let header: StrView = next_line(@&rest)
+        assert header.starts_with("merge "), "a case starts with its trees"
+        var expected: String = string_new()
+        var line: StrView = next_line(@&rest)
+        while not line.eq("end")
+            format_into(@&expected, "{line}\n")
+            line = next_line(@&rest)
+        let base: ObjectId = id_at(header, 6)
+        let ours: ObjectId = id_at(header, 47)
+        let theirs: ObjectId = id_at(header, 88)
+        match merge_trees(@db, Some(base), ours, theirs)
+            Ok(m) =>
+                if m.conflict_count() > 0
+                    conflicted += 1
+                let got: String = stage_lines(m.index())
+                if not got.as_view().eq(expected.as_view())
+                    wrong += 1
+                    if wrong <= 3
+                        let want: StrView = expected.as_view()
+                        let have: StrView = got.as_view()
+                        eprint("{header}\n--- git\n{want}--- deckard\n{have}")
+            Err(_) =>
+                assert false, "every corpus case merges"
+        cases += 1
+    assert cases == 120, "the corpus has its cases"
+    assert conflicted >= 30, "the corpus has conflicts"
+    assert wrong == 0, "every case matches git"
+    0

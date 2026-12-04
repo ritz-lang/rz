@@ -24,6 +24,7 @@ and exit codes are under `src/`. A package that already does a job keeps it.
 | odb | `lib/odb/store.ritz`, `loose.ritz`, `packed.ritz`, `db.ritz` | one `ObjectStore` trait over loose and packed stores; `ObjectDb` reads loose, then packed | `lib/object`, squeeze (G3 #5174) |
 | pack | `lib/pack/idx.ritz`, `reader.ritz`, `base_cache.ritz`, `delta.ritz`, `writer.ritz` | idx v2 lookup, pack read, the bounded delta-base cache, delta codec, pack writing | `lib/object`, `ritzlib.mapping` |
 | index | `lib/index.ritz` | `.git/index` v2/v3/v4 read and write, extensions preserved | `lib/object` |
+| merge | `lib/merge/base.ritz`, `tree.ritz` | merge bases (criss-cross included); the tree-level 3-way merge into index stages 1-3 | `lib/object`, `lib/odb`, `lib/index` |
 | refs | `lib/refs.ritz` | loose refs, `packed-refs`, `HEAD`, reflogs, name validation | `lib/object` |
 | config | `lib/config.ritz` | `.git/config` and `~/.gitconfig`, includes, comments kept | `ritzlib` |
 | proto | `lib/proto/pktline.ritz`, `v2.ritz`, `fetch.ritz`, `push.ritz` | pkt-line and protocol v2 as a sans-IO state machine | `lib/object`, `lib/pack` |
