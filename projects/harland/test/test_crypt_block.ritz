@@ -4,12 +4,15 @@
 # Goliath sees a volume: payload sector 0 is the first sector after the
 # primary header, the primary and backup 64 KiB headers stay in the clear,
 # each sector has its own ChaCha20 nonce with the counter at zero, and a
-# rewritten sector decrypts to the newest plaintext.
+# rewritten sector decrypts to the newest plaintext. An AES-256-XTS volume
+# (cipher id 2) is the same layout with the payload sector as the XTS tweak.
 
 import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.endian { endian_write_u64_be }
+import ritzlib.result { Result }
 import ritzlib.span { span_from_ptr }
 import cryptosec.chacha20 { chacha20_xor }
+import cryptosec.cpuid { cpu_has_aes_ni }
 import goliath.block_store { BlockDevice }
 import fs.crypt_block
 
@@ -115,7 +118,7 @@ fn attach_ok(ram: *RamDisk, crypt: *CryptDevice, payload: u64, sector_bytes: u32
     test_key(@key[0])
     test_volume(@vol[0])
     let inner: BlockDevice = ram_device(ram)
-    match crypt_attach(crypt, inner, CIPHER_CHACHA20, @key, @vol, sector_bytes)
+    match crypt_attach(crypt, inner, CIPHER_CHACHA20, @key, @vol, sector_bytes, SimdGuard.Hosted)
         Ok(cap) =>
             cap == payload
         Err(_) =>
@@ -138,7 +141,7 @@ fn dev_write(dev: BlockDevice, lba: u64, count: u32, buf: *u8) -> i32
 # exactly, at 512-byte and at 4 KiB sectors.
 fn round_trip(sector_bytes: u32) -> bool
     var ram: RamDisk = test_disk(5, sector_bytes)
-    var crypt: CryptDevice
+    var crypt: CryptDevice = CryptDevice.unattached()
     if not attach_ok(@ram, @crypt, 5, sector_bytes)
         return false
     let dev: BlockDevice = crypt.block_device()
@@ -175,7 +178,7 @@ fn test_crypt_multi_sector_transfer_round_trips() -> i32
     let count: u32 = 3
     let len: i64 = sector_bytes * count as i64
     var ram: RamDisk = test_disk(5, CRYPT_SECTOR_512)
-    var crypt: CryptDevice
+    var crypt: CryptDevice = CryptDevice.unattached()
     if not attach_ok(@ram, @crypt, 5, CRYPT_SECTOR_512)
         return 1
     let dev: BlockDevice = crypt.block_device()
@@ -203,7 +206,7 @@ fn test_crypt_multi_sector_transfer_round_trips() -> i32
 [[test]]
 fn test_crypt_payload_zero_follows_primary_header() -> i32
     var ram: RamDisk = test_disk(5, CRYPT_SECTOR_512)
-    var crypt: CryptDevice
+    var crypt: CryptDevice = CryptDevice.unattached()
     if not attach_ok(@ram, @crypt, 5, CRYPT_SECTOR_512)
         return 1
     let dev: BlockDevice = crypt.block_device()
@@ -248,7 +251,7 @@ fn test_crypt_payload_zero_follows_primary_header() -> i32
 [[test]]
 fn test_crypt_sectors_have_distinct_nonces() -> i32
     var ram: RamDisk = test_disk(5, CRYPT_SECTOR_512)
-    var crypt: CryptDevice
+    var crypt: CryptDevice = CryptDevice.unattached()
     if not attach_ok(@ram, @crypt, 5, CRYPT_SECTOR_512)
         return 1
     let dev: BlockDevice = crypt.block_device()
@@ -276,7 +279,7 @@ fn test_crypt_sectors_have_distinct_nonces() -> i32
 # second plaintext, at both sector sizes.
 fn rewrite_reads_second(sector_bytes: u32) -> bool
     var ram: RamDisk = test_disk(5, sector_bytes)
-    var crypt: CryptDevice
+    var crypt: CryptDevice = CryptDevice.unattached()
     if not attach_ok(@ram, @crypt, 5, sector_bytes)
         return false
     let dev: BlockDevice = crypt.block_device()
@@ -316,39 +319,43 @@ fn test_crypt_rewrite_decrypts_second_plaintext_4096() -> i32
 [[test]]
 fn test_crypt_rejects_unknown_cipher() -> i32
     var ram: RamDisk = ram_new(300, 512)
-    var crypt: CryptDevice
+    var crypt: CryptDevice = CryptDevice.unattached()
     var key: [32]u8
     var vol: [4]u8
     test_key(@key[0])
     test_volume(@vol[0])
     let inner: BlockDevice = ram_device(@ram)
     var rc: i32 = 0
-    match crypt_attach(@crypt, inner, 2, @key, @vol, CRYPT_SECTOR_512)
+    let attached: Result<u64, CryptError> = crypt_attach(
+        @crypt, inner, 3, @key, @vol, CRYPT_SECTOR_512, SimdGuard.Hosted)
+    match attached
         Ok(_) =>
             rc = 1
         Err(e) =>
             match e
                 CryptError.UnknownCipher(id) =>
-                    if id != 2
+                    if id != 3
                         rc = 2
                 _ =>
                     rc = 3
     ram_free(@ram)
-    assert rc == 0, "cipher 2 is refused as unknown"
+    assert rc == 0, "cipher 3 is refused as unknown"
     rc
 
 # A sector size this layer does not implement is refused.
 [[test]]
 fn test_crypt_rejects_bad_sector_size() -> i32
     var ram: RamDisk = ram_new(300, 512)
-    var crypt: CryptDevice
+    var crypt: CryptDevice = CryptDevice.unattached()
     var key: [32]u8
     var vol: [4]u8
     test_key(@key[0])
     test_volume(@vol[0])
     let inner: BlockDevice = ram_device(@ram)
     var rc: i32 = 0
-    match crypt_attach(@crypt, inner, CIPHER_CHACHA20, @key, @vol, 1024)
+    let attached: Result<u64, CryptError> = crypt_attach(
+        @crypt, inner, CIPHER_CHACHA20, @key, @vol, 1024, SimdGuard.Hosted)
+    match attached
         Ok(_) =>
             rc = 1
         Err(e) =>
@@ -367,14 +374,16 @@ fn test_crypt_rejects_bad_sector_size() -> i32
 fn test_crypt_rejects_device_without_payload() -> i32
     let header: u64 = CRYPT_HEADER_BYTES / CRYPT_SECTOR_512 as u64
     var tiny: RamDisk = ram_new(header * 2, 512)
-    var crypt: CryptDevice
+    var crypt: CryptDevice = CryptDevice.unattached()
     var key: [32]u8
     var vol: [4]u8
     test_key(@key[0])
     test_volume(@vol[0])
     let inner: BlockDevice = ram_device(@tiny)
     var rc: i32 = 0
-    match crypt_attach(@crypt, inner, CIPHER_CHACHA20, @key, @vol, CRYPT_SECTOR_512)
+    let attached: Result<u64, CryptError> = crypt_attach(
+        @crypt, inner, CIPHER_CHACHA20, @key, @vol, CRYPT_SECTOR_512, SimdGuard.Hosted)
+    match attached
         Ok(_) =>
             rc = 1
         Err(e) =>
@@ -389,7 +398,7 @@ fn test_crypt_rejects_device_without_payload() -> i32
 [[test]]
 fn test_crypt_rejects_short_key() -> i32
     var ram: RamDisk = ram_new(300, 512)
-    var crypt: CryptDevice
+    var crypt: CryptDevice = CryptDevice.unattached()
     var key: [32]u8
     var vol: [4]u8
     test_key(@key[0])
@@ -397,7 +406,10 @@ fn test_crypt_rejects_short_key() -> i32
     let inner: BlockDevice = ram_device(@ram)
     let short_key: [u8] = span_from_ptr<u8>(@key[0], 31)
     var rc: i32 = 0
-    match crypt_attach(@crypt, inner, CIPHER_CHACHA20, short_key, @vol, CRYPT_SECTOR_512)
+    let hosted: SimdGuard = SimdGuard.Hosted
+    let attached: Result<u64, CryptError> = crypt_attach(
+        @crypt, inner, CIPHER_CHACHA20, short_key, @vol, CRYPT_SECTOR_512, hosted)
+    match attached
         Ok(_) =>
             rc = 1
         Err(e) =>
@@ -423,7 +435,7 @@ fn test_crypt_layout_self_test_passes() -> i32
 [[test]]
 fn test_crypt_rejects_short_volume_id() -> i32
     var ram: RamDisk = ram_new(300, 512)
-    var crypt: CryptDevice
+    var crypt: CryptDevice = CryptDevice.unattached()
     var key: [32]u8
     var vol: [4]u8
     test_key(@key[0])
@@ -431,7 +443,10 @@ fn test_crypt_rejects_short_volume_id() -> i32
     let inner: BlockDevice = ram_device(@ram)
     let short_vol: [u8] = span_from_ptr<u8>(@vol[0], 3)
     var rc: i32 = 0
-    match crypt_attach(@crypt, inner, CIPHER_CHACHA20, @key, short_vol, CRYPT_SECTOR_512)
+    let hosted: SimdGuard = SimdGuard.Hosted
+    let attached: Result<u64, CryptError> = crypt_attach(
+        @crypt, inner, CIPHER_CHACHA20, @key, short_vol, CRYPT_SECTOR_512, hosted)
+    match attached
         Ok(_) =>
             rc = 1
         Err(e) =>
@@ -441,3 +456,124 @@ fn test_crypt_rejects_short_volume_id() -> i32
     ram_free(@ram)
     assert rc == 0, "a 3-byte volume id is refused"
     rc
+
+# ---------------------------------------------------------------------------
+# AES-256-XTS
+# ---------------------------------------------------------------------------
+
+# The IEEE 1619 XTS-AES-256 key: the data key, then the tweak key.
+const XTS_TEST_KEY: [64]u8 = [
+    0x27, 0x18, 0x28, 0x18, 0x28, 0x45, 0x90, 0x45, 0x23, 0x53, 0x60, 0x28, 0x74, 0x71, 0x35, 0x26,
+    0x62, 0x49, 0x77, 0x57, 0x24, 0x70, 0x93, 0x69, 0x99, 0x59, 0x57, 0x49, 0x66, 0x96, 0x76, 0x27,
+    0x31, 0x41, 0x59, 0x26, 0x53, 0x58, 0x97, 0x93, 0x23, 0x84, 0x62, 0x64, 0x33, 0x83, 0x27, 0x95,
+    0x02, 0x88, 0x41, 0x97, 0x16, 0x93, 0x99, 0x37, 0x51, 0x05, 0x82, 0x09, 0x74, 0x94, 0x45, 0x92]
+
+# Attach `ram` as an XTS volume under the IEEE key, leaving IF alone as a
+# hosted program must.
+fn attach_xts(ram: *RamDisk, crypt: *CryptDevice, payload: u64, sector_bytes: u32) -> bool
+    var key: [64]u8 = XTS_TEST_KEY
+    var vol: [4]u8
+    test_volume(@vol[0])
+    let inner: BlockDevice = ram_device(ram)
+    match crypt_attach(crypt, inner, CIPHER_XTS, @key, @vol, sector_bytes, SimdGuard.Hosted)
+        Ok(cap) =>
+            cap == payload
+        Err(_) =>
+            false
+
+# A multi-sector XTS transfer reads back as written, at `sector_bytes`.
+fn xts_round_trip(sector_bytes: u32) -> bool
+    let count: u32 = 2
+    let len: i64 = sector_bytes as i64 * count as i64
+    var ram: RamDisk = test_disk(5, sector_bytes)
+    var crypt: CryptDevice = CryptDevice.unattached()
+    if not attach_xts(@ram, @crypt, 5, sector_bytes)
+        ram_free(@ram)
+        return false
+    let dev: BlockDevice = crypt.block_device()
+    var plain: [8192]u8
+    var want: [8192]u8
+    var got: [8192]u8
+    fill(@plain[0], len, 0x5A)
+    let copied: i64 = span_from_ptr<u8>(@want[0], len).copy_from(span_from_ptr<u8>(@plain[0], len))
+    if dev_write(dev, 2, count, @plain[0]) != 0 or bytes_equal(@plain[0], @want[0], len)
+        ram_free(@ram)
+        return false
+    fill(@got[0], len, 0)
+    let ok: bool = dev_read(dev, 2, count, @got[0]) == 0 and bytes_equal(@got[0], @want[0], len)
+    ram_free(@ram)
+    ok and copied == len
+
+[[test]]
+fn test_crypt_xts_round_trips_512_byte_sectors() -> i32
+    if cpu_has_aes_ni() == 0
+        return 0
+    assert xts_round_trip(CRYPT_SECTOR_512), "two 512-byte XTS sectors round-trip"
+    0
+
+[[test]]
+fn test_crypt_xts_round_trips_4096_byte_sectors() -> i32
+    if cpu_has_aes_ni() == 0
+        return 0
+    assert xts_round_trip(CRYPT_SECTOR_4096), "two 4 KiB XTS sectors round-trip"
+    0
+
+# Payload sector 255 on disk is IEEE 1619's XTS-AES-256 ciphertext for data
+# unit 255, so the payload sector number is the tweak, little-endian.
+[[test]]
+fn test_crypt_xts_payload_sector_is_the_ieee_tweak() -> i32
+    if cpu_has_aes_ni() == 0
+        return 0
+    var ram: RamDisk = test_disk(256, CRYPT_SECTOR_512)
+    var crypt: CryptDevice = CryptDevice.unattached()
+    assert attach_xts(@ram, @crypt, 256, CRYPT_SECTOR_512), "XTS attaches"
+    var plain: [512]u8
+    for i in 0..512
+        plain[i] = (i % 256) as u8
+    assert dev_write(crypt.block_device(), 255, 1, @plain[0]) == 0, "write sector 255"
+    let header: i64 = CRYPT_HEADER_BYTES as i64 / 512
+    let at: i64 = (header + 255) * 512
+    let first: [16]u8 = [0x1C, 0x3B, 0x3A, 0x10, 0x2F, 0x77, 0x03, 0x86,
+                         0xE4, 0x83, 0x6C, 0x99, 0xE3, 0x70, 0xCF, 0x9B]
+    let last: [16]u8 = [0xC4, 0xF3, 0x6F, 0xFD, 0xA9, 0xFC, 0xEA, 0x70,
+                        0xB9, 0xC6, 0xE6, 0x93, 0xE1, 0x48, 0xC1, 0x51]
+    let head_ok: bool = bytes_equal(@ram.data[at], @first[0], 16)
+    let tail_ok: bool = bytes_equal(@ram.data[at + 496], @last[0], 16)
+    let headers_clear: bool = zero_bytes(@ram, 0, header * 512)
+    ram_free(@ram)
+    assert head_ok, "first block is the vector's"
+    assert tail_ok, "last block is the vector's"
+    assert headers_clear, "the primary header stays in the clear"
+    0
+
+# An XTS volume takes 64 key bytes; a ChaCha20-sized key is refused.
+[[test]]
+fn test_crypt_xts_rejects_a_32_byte_key() -> i32
+    var ram: RamDisk = ram_new(300, 512)
+    var crypt: CryptDevice = CryptDevice.unattached()
+    var key: [32]u8
+    var vol: [4]u8
+    test_key(@key[0])
+    test_volume(@vol[0])
+    let inner: BlockDevice = ram_device(@ram)
+    let attached: Result<u64, CryptError> = crypt_attach(
+        @crypt, inner, CIPHER_XTS, @key, @vol, CRYPT_SECTOR_512, SimdGuard.Hosted)
+    ram_free(@ram)
+    match attached
+        Ok(_) =>
+            assert false, "a 32-byte key is not an XTS key"
+        Err(e) =>
+            match e
+                CryptError.BadKey => pass
+                _ =>
+                    assert false, "BadKey"
+    0
+
+# The boot gate's XTS check passes hosted.
+[[test]]
+fn test_crypt_xts_self_test_passes() -> i32
+    if cpu_has_aes_ni() == 0
+        assert not crypt_xts_self_test(SimdGuard.Hosted), "XTS refuses without AES-NI"
+        return 0
+    assert crypt_xts_self_test(SimdGuard.Hosted), "IEEE 1619 through the crypt layer"
+    0
