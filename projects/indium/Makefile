@@ -196,7 +196,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image shell shell-image devbox-smoke rdb-smoke prism prism-image fde fde-test debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu help
+.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image shell shell-image native-check devbox-smoke rdb-smoke prism prism-image fde fde-test debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu help
 
 all: iso
 
@@ -473,6 +473,13 @@ shell: shell-image
 	$(RDB_FIFOS)
 	$(SHELL_QEMU) $(SERIAL_MON)$(RDB_SERIAL) $(QEMU_DISPLAY) -no-reboot
 
+# After the bootstrap, the image builds with the native toolchain alone:
+# prism-image under strace, with an empty object cache, runs no clang, no
+# ritz0 and no hosted link (tools/native_build_check.py). Run it in a clean
+# checkout: a package whose binary is current compiles nothing to check.
+native-check:
+	python3 tools/native_build_check.py run $(REPO_ROOT)
+
 # Boot the same image under a scripted session and check, from its serial
 # log, that /bin holds the tools and /lib the link inputs, `rz` runs, the
 # guest compiles and runs the hello fixture under /src/rz with its own ritz1
@@ -609,6 +616,7 @@ help:
 	@echo "  run-iso     - Boot in QEMU (BIOS/GRUB; no IOMMU, so no ring-3 networking)"
 	@echo "  run-uefi    - Boot in QEMU (UEFI, translating IOMMU); headless: QEMU_DISPLAY=\"-display none\""
 	@echo "  shell       - Boot to an rzsh prompt on this terminal (UEFI + IOMMU; Ctrl-A x quits); try ping 10.0.2.2"
+	@echo "  native-check - Build prism-image under strace: no clang, no ritz0, no hosted link after the bootstrap (a clean checkout)"
 	@echo "  devbox-smoke - Boot the same image headless and check /bin, rz, a guest hello build and rz new/build/run"
 	@echo "  rdb-smoke    - Boot the same image and debug /test/hello from the host with rdb"
 	@echo "  prism       - Boot straight into Indium on a display: splash, compositor login, then a terminal; 1600x900 GOP (GOP_WIDTH/GOP_HEIGHT); no serial console (close the window to quit); PRISM_LOG=1 keeps build/prism-serial.log"
