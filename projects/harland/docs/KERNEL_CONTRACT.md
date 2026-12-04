@@ -80,6 +80,9 @@ fn sys_spawn_bg(path: *u8, argv: **u8, argc: i32) -> i64
   detached: nobody can wait for it, and its exit frees its slot.
 - **Returns**: the child's pid, or a negative errno (ENOENT, ENOEXEC,
   ENOMEM, EAGAIN with 32 processes live, E2BIG, EFAULT)
+- argv is at most 1024 strings and 64 KiB with their NULs
+  (syscall/runtime/argv.ritz `ARGV_COUNT_MAX`, `ARGV_BYTES_MAX`); past
+  either the spawn is E2BIG and nothing starts.
 - The child's fds 0-2 are the caller's: a pipe or pty end there is shared
   with it (AGAST #4955, #5300). It gets no other fd of the caller's.
 

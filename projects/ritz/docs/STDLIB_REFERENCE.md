@@ -3119,6 +3119,7 @@ pub enum Errno
     NoEnt           # ENOENT 2
     Intr            # EINTR 4
     Io              # EIO 5
+    TooBig          # E2BIG 7
     BadF            # EBADF 9
     Child           # ECHILD 10
     Again           # EAGAIN 11
