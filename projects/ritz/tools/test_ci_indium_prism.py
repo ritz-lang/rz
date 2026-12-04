@@ -612,7 +612,55 @@ def test_prism_session_runs_one_interactive_shell_on_a_pty():
     assert "term_enter_raw" in boot, "the console's stdin is raw"
     assert "wait_readable" in boot, "the pty master is polled, not blocked on"
     assert "fb_epoch" in boot, "a client that maps the frame owns it"
-    assert "SHELL_EXIT_NOTICE" in workspace, "a shell that exits is replaced"
+    assert "self.logged_out = true" in workspace, "the last shell's exit logs out"
+
+
+@pytest.mark.unit
+def test_logout_returns_to_the_login_in_the_same_process():
+    """AGAST #5564: `exit` in the last pane ends the desktop, and the session
+    loops back to its login instead of restarting the shell or exiting, so
+    the display stays with the one process that announces its pid."""
+    boot = (PROJECTS / "prism" / "src" / "boot.ritz").read_text()
+    assert "ws.logged_out()" in boot, boot
+    assert "DesktopEnd.LoggedOut => true" in boot, boot
+    assert 'print("prism: login up, pid {sys_getpid()}\\n")' in boot, boot
+    assert 'print("prism: logged out\\n")' in boot, boot
+
+
+@pytest.mark.unit
+def test_boot_script_requires_logout_and_a_second_login():
+    """The gate covers a failed and a successful login, a logout back to the
+    login, and the same session pid on both logins."""
+    text = BOOT_SCRIPT.read_text()
+    for marker in ("DENIED", "LOGOUT the login came back",
+                   "RELOGIN denied a wrong password", "RELOGIN terminal"):
+        assert f'"{marker}"' in text, marker
+    assert "same_session_pid" in text and "prism: logged out" in text, text
+    ps = _prism_session()
+    assert ps.LOGOUT == "e x i t ret", ps.LOGOUT
+
+
+@pytest.mark.integration
+def test_same_session_pid_needs_two_logins_by_one_process(tmp_path):
+    """The gate's pid check, run on sample COM1 transcripts."""
+    import subprocess
+
+    text = BOOT_SCRIPT.read_text()
+    start = text.index("login_pids() {")
+    end = text.index("frame_time() {")
+    helpers = text[start:end]
+    cases = {
+        "prism: login up, pid 7\nprism: logged out\nprism: login up, pid 7\n": 0,
+        "prism: login up, pid 7\nprism: logged out\nprism: login up, pid 9\n": 1,
+        "prism: login up, pid 7\n": 1,
+        "": 1,
+    }
+    for log, want in cases.items():
+        serial = tmp_path / "serial.log"
+        serial.write_text(log)
+        script = helpers + f'same_session_pid "$(login_pids {serial})"\n'
+        got = subprocess.run(["bash", "-c", script]).returncode
+        assert got == want, (log, got)
 
 
 @pytest.mark.unit

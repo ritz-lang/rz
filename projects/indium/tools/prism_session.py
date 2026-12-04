@@ -29,14 +29,17 @@ recalling that line (ESC [ A reaches the shell's editor), then `ping 1.1.1.1`
 stopped by one Ctrl-C once its first probe line shows (a program parked on
 the network service, not in a sleep, still dies), then /test/numbered
 printing `line 1` to `line 200`, then Shift+PgUp, typed as the tty's escape
-sequence, showing an earlier line and not the last.
+sequence, showing an earlier line and not the last. Then `exit` logs out:
+the same login must come back clean, deny a wrong password again and open a
+fresh terminal for harland.
 The splash's screendump also has to be at least 1400x900 (AGAST #5459):
 below that the frame is the firmware's small default mode, which the loader
 did not raise. The terminal's caret is checked on the screendump too: the
 cursor is a solid ink block one cell past the prompt, so a screen without it
 fails rather than passing on text alone. Prints `FRAME <seconds>` when the
 splash is first seen, `RESOLUTION WxH` with it, `CARET (row, col)` when
-checked, and `PASS` when the scrollback has shown the earlier line. Exit 0
+checked, `LOGOUT` and `RELOGIN` for the second login, and `PASS` when the
+terminal is back after it. Exit 0
 pass; 1 a phase failed; 3 QEMU could not be started.
 
 `--vkcube` runs the guest-surface scenario instead. Its login takes the
@@ -166,6 +169,8 @@ NUMBERED = "slash t e s t slash n u m b e r e d spc 2 0 0 ret"
 # Shift+PgUp as the tty sends it, ESC [ 5 ; 2 ~. The console is raw, so the
 # bytes reach the session at once; it scrolls, and the shell ignores the key.
 SCROLL_UP = "esc bracket_left 5 semicolon 2 shift-grave_accent"
+# Shift+PgDn: back to the live view.
+SCROLL_DOWN = "esc bracket_left 6 semicolon 2 shift-grave_accent"
 # A command that keeps running until Ctrl-C reaches it (#5458), and the two
 # keys that must travel the same byte path: Ctrl-C (0x03) to the command's
 # pty master, Up (ESC [ A) to the shell's line editor.
@@ -260,6 +265,10 @@ def typed_line(text: str) -> str:
 def typed_lf_line(text: str) -> str:
     """`text` as a key list ending in LF (Ctrl-J) instead of Enter's CR."""
     return typed_line(text).removesuffix("ret") + LINE_FEED
+
+
+# `exit` in the last pane logs out: the login comes back in the same process.
+LOGOUT = typed_line("exit")
 
 
 def load_face(
@@ -1481,6 +1490,36 @@ def watch(args: argparse.Namespace) -> int:
             if phase == "scrollback" and earlier is not None:
                 save(shots, "scrollback", shot, text)
                 print(f"SCROLLBACK line {earlier}")
+                # Back to the live view, and a fresh line: the scroll keys
+                # also reached the shell's editor.
+                fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(SCROLL_DOWN))
+                fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CTRL_C))
+                phase = "logout-prompt"
+                time.sleep(0.1)
+                continue
+            if phase == "logout-prompt":
+                if last_line_is(lines, "rzsh>"):
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(LOGOUT))
+                    phase = "logout"
+                time.sleep(0.1)
+                continue
+            if phase in ("logout", "relogin-denied"):
+                login = decode_login(width, height, rgb, face)
+                if phase == "logout" and login_clean(login):
+                    save(shots, "logout", shot, "\n".join(login))
+                    print("LOGOUT the login came back")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(WRONG))
+                    phase = "relogin-denied"
+                elif phase == "relogin-denied" and login_denied(login):
+                    save(shots, "relogin-denied", shot, "\n".join(login))
+                    print("RELOGIN denied a wrong password")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
+                    phase = "relogin"
+                time.sleep(0.1)
+                continue
+            if phase == "relogin" and terminal_ready(lines):
+                save(shots, "relogin", shot, text)
+                print("RELOGIN terminal")
                 print("PASS")
                 rc = 0
                 why = "pass"
