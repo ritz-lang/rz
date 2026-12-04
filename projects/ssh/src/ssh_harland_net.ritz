@@ -21,7 +21,7 @@ import libnet.client { NetExchange }
 import libnet.error { ERRNO_NODEV, ERRNO_UNREACHABLE, NetError }
 import libnet.records { net_addr }
 import libnet.ring { app_req_ring, app_ev_ring }
-import libnet.session { Session, wake_exchange, park_exchange, park_writer }
+import libnet.session { Session }
 import libnet.tcp { TcpStream }
 
 import ssh.socket { SocketStream }
@@ -68,8 +68,8 @@ fn net_errno(error: NetError) -> Errno
         Io => Errno.Io
 
 # Wake netd for the requests published so far.
-fn wake(handle: u64)
-    wake_exchange(handle, g_exchange.take_published())
+fn wake(session: @Session)
+    session.wake(g_exchange.take_published())
 
 # How long to park for, or None once `deadline` has passed.
 fn park_slice(deadline: i64) -> Option<u64>
@@ -82,18 +82,18 @@ fn park_slice(deadline: i64) -> Option<u64>
         Some(PARK_MS as u64)
 
 # Park until netd answers or `deadline` passes (a millisecond clock).
-fn wait_for_event(handle: u64, deadline: i64) -> bool
+fn wait_for_event(session: @Session, deadline: i64) -> bool
     match park_slice(deadline)
         Some(ms) =>
-            park_exchange(handle, ms)
+            session.park(ms)
             true
         None => false
 
 # Park until the request ring drains or `deadline` passes.
-fn wait_for_writer(handle: u64, deadline: i64) -> bool
+fn wait_for_writer(session: @Session, deadline: i64) -> bool
     match park_slice(deadline)
         Some(ms) =>
-            park_writer(handle, ms)
+            session.park_writer(ms)
             true
         None => false
 
@@ -117,26 +117,26 @@ fn read_step(stream: @&TcpStream, chunk: [u8], want: i64) -> StreamRead
                 None => StreamRead.Pending
         Err(error) => StreamRead.Failed(net_errno(error))
 
-# A connected TCP stream on `handle`'s exchange, or the failure. The connect
-# handshake is retried until it completes or the deadline passes.
-pub fn connect(handle: u64, addr: SocketAddr) -> Result<HarlandSocket, Errno>
+# A connected TCP stream on `session`'s exchange, or the failure. The
+# connect handshake is retried until it completes or the deadline passes.
+pub fn connect(session: @Session, addr: SocketAddr) -> Result<HarlandSocket, Errno>
     let deadline: i64 = now_millis() + IO_TIMEOUT_MS
     loop
         match TcpStream.connect(@&g_exchange, addr)
             Ok(step) =>
                 match step
-                    Some(stream) => return Ok(HarlandSocket { stream: stream, handle: handle })
+                    Some(stream) => return Ok(HarlandSocket { stream: stream, session: *session })
                     None => pass
             Err(error) => return Err(net_errno(error))
-        wake(handle)
-        if not wait_for_event(handle, deadline)
+        wake(session)
+        if not wait_for_event(session, deadline)
             return Err(Errno.TimedOut)
 
-# A libnet TCP stream viewed as the driver's socket. `handle` is the netd
-# exchange the stream belongs to, used to wake and park it.
+# A libnet TCP stream viewed as the driver's socket. `session` is the netd
+# exchange the stream belongs to, woken and parked on.
 pub struct HarlandSocket
     stream: TcpStream
-    handle: u64
+    session: Session
 
 impl HarlandSocket
     # Read what the stream has, parking until `deadline` (a millisecond
@@ -156,8 +156,8 @@ impl HarlandSocket
                 StreamRead.End => return Ok(0)
                 StreamRead.Pending => pass
                 StreamRead.Failed(error) => return Err(error)
-            wake(self.handle)
-            if not wait_for_event(self.handle, deadline)
+            wake(@self.session)
+            if not wait_for_event(@self.session, deadline)
                 return Err(Errno.Again)
 
 impl SocketStream for HarlandSocket
@@ -175,9 +175,9 @@ impl SocketStream for HarlandSocket
             match self.stream.write_all(data[sent..data.len])
                 Ok(n) =>
                     sent += n
-                    wake(self.handle)
+                    wake(@self.session)
                     # A zero means the request ring is full; wait for it.
-                    if n == 0 and not wait_for_writer(self.handle, deadline)
+                    if n == 0 and not wait_for_writer(@self.session, deadline)
                         return Err(Errno.TimedOut)
                 Err(error) => return Err(net_errno(error))
         Ok(sent)
