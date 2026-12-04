@@ -147,6 +147,9 @@ NOT_TESTS = {
     "test_const_struct_member_lib":
         "`pub const` StrView imported by test_const_struct_member.ritz, whose "
         "cells read its fields across modules (AGAST #3824)",
+    "test_impl_attrs_lib":
+        "target-gated impls and methods imported by test_impl_attrs.ritz, "
+        "which checks the importer sees only the target's variants",
 }
 
 # A failing file's units are run one process each, selected by a one-byte
