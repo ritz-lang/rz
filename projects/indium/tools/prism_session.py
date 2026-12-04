@@ -1768,14 +1768,16 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             if phase in ("logout", "relogin-denied"):
-                login = decode_login(width, height, rgb, face)
-                if phase == "logout" and login_clean(login):
-                    save(shots, "logout", shot, "\n".join(login))
+                # The greeter comes back as the art with its one field.
+                field = art.field_line(width, height, rgb, face)
+                on_login = art.login_frame(width, height, rgb, face)
+                if phase == "logout" and on_login and field == art.k.placeholder:
+                    save(shots, "logout", shot, field)
                     print("LOGOUT the login came back")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(WRONG))
                     phase = "relogin-denied"
-                elif phase == "relogin-denied" and login_denied(login):
-                    save(shots, "relogin-denied", shot, "\n".join(login))
+                elif phase == "relogin-denied" and on_login and field == art.k.denied:
+                    save(shots, "relogin-denied", shot, field)
                     print("RELOGIN denied a wrong password")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
                     phase = "relogin"
