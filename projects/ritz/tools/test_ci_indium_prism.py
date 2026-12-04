@@ -697,7 +697,8 @@ def test_boot_script_requires_echo_before_enter_and_clear():
 def test_prism_image_stages_the_numbered_fixture():
     """The boot driver runs /test/numbered to fill the scrollback."""
     assert _image()["/test/numbered"].bin == "numbered"
-    bins = {b["name"] for b in tomllib.loads((INDIUM / "ritz.toml").read_text())["bin"]}
+    tier1 = PROJECTS / "harland" / "tier1" / "ritz.toml"
+    bins = {b["name"] for b in tomllib.loads(tier1.read_text())["bin"]}
     assert "numbered" in bins
     assert _prism_session().NUMBERED.startswith("slash t e s t slash n u m b e r e d spc")
 

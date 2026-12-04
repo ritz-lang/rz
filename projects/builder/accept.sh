@@ -173,8 +173,8 @@ elf_kind() {
 stage_indium_pic() {
     local dest=$1
     mkdir -p "$dest/user"
-    cp "$ROOT/projects/indium/user/hello.ritz" "$dest/user/hello.ritz"
-    cp "$ROOT/projects/indium/user/linker_pie.ld" "$dest/user/linker_pie.ld"
+    cp "$ROOT/projects/harland/tier1/src/hello.ritz" "$dest/user/hello.ritz"
+    cp "$ROOT/projects/ritz/runtime/harland/linker_pie.ld" "$dest/user/linker_pie.ld"
     cat >"$dest/ritz.toml" <<'EOF'
 [package]
 name = "indium-hello"

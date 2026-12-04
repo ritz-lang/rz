@@ -551,5 +551,5 @@ def test_every_user_spawn_hands_over_stdio():
 def test_init_runs_the_pipe_test():
     init = (INDIUM / "user" / "init.ritz").read_text()
     assert re.search(r'run_test\("/test/pipe_test",\s*"pipe_test",\s*0\)', init)
-    toml = (INDIUM / "ritz.toml").read_text()
+    toml = (INDIUM.parent / "harland" / "tier1" / "ritz.toml").read_text()
     assert 'name = "pipe_test"' in toml

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Take the guest-built ritz1 out of a selfbuild boot's serial log (M1.6).
 
-indium's selfbuild_check (projects/indium/user/selfbuild_check.ritz) builds
+indium's selfbuild_check (projects/harland/tier1/src/selfbuild_check.ritz) builds
 ritz1 on the Harland guest and writes, on COM1:
 
     [selfbuild] build ok in <ms> ms

@@ -3,7 +3,7 @@
 # -mrelax-relocations=no, so its loads are plain R_X86_64_GOTPCREL) and run:
 # the exit status is 0 when every check holds, else the first failing
 # check's number. stdout is the values, in hex. `main` is `_start` too:
-# indium's user/linker.ld enters at main, linker_pie.ld at _start.
+# the Harland runtime's linker.ld enters at main, linker_pie.ld at _start.
     .text
     .global _start, main
     .type _start, @function

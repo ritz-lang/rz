@@ -9,18 +9,18 @@ reads resolve unchanged:
     /src/rz/projects/ritz/ritz1/            ritz.toml and src/*.ritz
     /src/rz/projects/ritz/ritzlib/          the modules (tests excluded)
     /src/rz/projects/ritz/runtime/          ritz_start.harland.x86_64.ll
-    /src/rz/projects/indium/user/linker_pie.ld   ritz1.harland's linker script
+    /src/rz/projects/ritz/runtime/harland/linker_pie.ld   ritz1.harland's linker script
     /src/rz/rz.toml                         the workspace header `rz` reads
     /src/rz/MANIFEST.sha256                 sha256sum lines for every file above
 
-`ritz1/ritz.toml` names its linker script as `../../indium/user/
-linker_pie.ld`, so the tree keeps the `projects/ritz/...` depth rather than
+`ritz1/ritz.toml` names its linker script as
+`../../ritz/runtime/harland/linker_pie.ld`, so the tree keeps the `projects/ritz/...` depth rather than
 flattening to `/src/rz/ritz1`.  The workspace header names just the two
 packages in the image, and its `projects/` root is what `rz` resolves
 RITZ_PATH from (`projects/ritz`, the parent of `ritzlib/`).
 
 The manifest is `sha256sum` format, paths relative to the image root, sorted:
-a guest (indium/user/src_check.ritz) recomputes each digest and names the
+a guest (harland/tier1/src/src_check.ritz) recomputes each digest and names the
 first file that does not match.
 
     selfhost_src.py stage --root REPO --out DIR   stage DIR/rz + its manifest
@@ -45,7 +45,7 @@ EXIT_SETUP = 3
 RITZ1 = "projects/ritz/ritz1"
 RITZLIB = "projects/ritz/ritzlib"
 RUNTIME = "projects/ritz/runtime"
-LINKER = "projects/indium/user/linker_pie.ld"
+LINKER = "projects/ritz/runtime/harland/linker_pie.ld"
 
 # The workspace header `rz` reads, naming only the packages the image holds.
 # `projects/ritz` is the RITZ_PATH entry that finds ritzlib/.

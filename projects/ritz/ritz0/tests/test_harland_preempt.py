@@ -57,7 +57,7 @@ ENTRY_S = KERNEL / "syscall_entry.s"
 SWITCH_S = KERNEL / "proc_switch.s"
 INDIUM = PROJECTS / "indium"
 INIT = INDIUM / "user" / "init.ritz"
-BUSY = INDIUM / "user" / "busy.ritz"
+BUSY = HARLAND / "tier1" / "src" / "busy.ritz"
 TIER1 = HARLAND / "tools" / "test_tier1_boot.sh"
 SYS = RITZ_ROOT / "ritzlib" / "sys.ritz"
 
@@ -293,7 +293,7 @@ def test_init_runs_two_busy_children_side_by_side():
     busy = _code(BUSY)
     loop = busy[busy.index("while i < BUSY_SPIN"):busy.index("report(tag, step)")]
     assert "sys_" not in loop, "the busy loop makes no syscall: only the timer can preempt it"
-    toml = (INDIUM / "ritz.toml").read_text()
+    toml = (HARLAND / "tier1" / "ritz.toml").read_text()
     assert 'name = "busy"\nentry = "busy::main"' in toml
 
 

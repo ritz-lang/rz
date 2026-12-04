@@ -48,7 +48,7 @@ def make_workspace(root: Path) -> None:
         "projects/ritz/ritzlib/build/sys.o": "# build output\n",
         "projects/ritz/runtime/ritz_start.harland.x86_64.ll": "# the _start shim\n",
         "projects/ritz/runtime/ritz_start.harland.x86_64.o": "# build output\n",
-        "projects/indium/user/linker_pie.ld": "ENTRY(_start)\n",
+        "projects/ritz/runtime/harland/linker_pie.ld": "ENTRY(_start)\n",
     }
     for rel, text in files.items():
         path = root / rel
@@ -69,7 +69,7 @@ def workspace(tmp_path: Path) -> Path:
 
 
 def test_stage_writes_the_build_inputs_at_their_workspace_paths(workspace, tmp_path):
-    """The tree mirrors projects/ so `../../indium/user/linker_pie.ld` and
+    """The tree mirrors projects/ so `../../ritz/runtime/harland/linker_pie.ld` and
     RITZ_PATH resolve as they do in the checkout."""
     out = tmp_path / "image"
     result = run("stage", "--root", str(workspace), "--out", str(out))
@@ -85,7 +85,7 @@ def test_stage_writes_the_build_inputs_at_their_workspace_paths(workspace, tmp_p
         "projects/ritz/ritzlib/sys.ritz",
         "projects/ritz/ritzlib/fmt/digits.ritz",
         "projects/ritz/runtime/ritz_start.harland.x86_64.ll",
-        "projects/indium/user/linker_pie.ld",
+        "projects/ritz/runtime/harland/linker_pie.ld",
     }
 
 
@@ -166,14 +166,14 @@ def test_staging_is_deterministic(workspace, tmp_path):
 
 
 def test_a_missing_input_is_a_setup_error(workspace, tmp_path):
-    (workspace / "projects/indium/user/linker_pie.ld").unlink()
+    (workspace / "projects/ritz/runtime/harland/linker_pie.ld").unlink()
     result = run("stage", "--root", str(workspace), "--out", str(tmp_path / "image"))
     assert result.returncode == 3
-    assert "projects/indium/user/linker_pie.ld" in result.stderr
+    assert "projects/ritz/runtime/harland/linker_pie.ld" in result.stderr
 
 
 def test_the_staged_tree_resolves_the_ritz1_linker_script(tmp_path):
-    """ritz1/ritz.toml names `../../indium/user/linker_pie.ld`; the tree keeps
+    """ritz1/ritz.toml names `../../ritz/runtime/harland/linker_pie.ld`; the tree keeps
     the projects/ depth so that relative path lands inside /src/rz."""
     out = tmp_path / "image"
     assert run("stage", "--root", str(REPO), "--out", str(out)).returncode == 0
@@ -183,7 +183,7 @@ def test_the_staged_tree_resolves_the_ritz1_linker_script(tmp_path):
     (bin_entry,) = [b for b in manifest["bin"] if b["name"] == "ritz1.harland"]
     script = Path("projects/ritz/ritz1") / bin_entry["ritz1.harland"]["linker"]["script"]
     assert (staged / script).resolve().is_file(), script
-    assert "projects/indium/user/linker_pie.ld" in staged_names(staged)
+    assert "projects/ritz/runtime/harland/linker_pie.ld" in staged_names(staged)
 
 
 def test_the_real_tree_stages_and_verifies(tmp_path):
@@ -197,7 +197,7 @@ def test_the_real_tree_stages_and_verifies(tmp_path):
     assert "projects/ritz/ritz1/src/main.ritz" in names
     assert "projects/ritz/ritzlib/sys.ritz" in names
     assert "projects/ritz/runtime/ritz_start.harland.x86_64.ll" in names
-    assert "projects/indium/user/linker_pie.ld" in names
+    assert "projects/ritz/runtime/harland/linker_pie.ld" in names
     assert not any("/tests/" in n or "/build/" in n or n.endswith(".o") for n in names)
     check = run("check", str(staged))
     assert check.returncode == 0, check.stderr

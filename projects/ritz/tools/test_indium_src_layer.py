@@ -318,7 +318,7 @@ def test_the_shipped_exclude_file_keeps_every_package():
     patterns = src_layer.read_exclude(REPO / "projects/indium/src.exclude")
     files = src_layer.tracked(REPO, patterns)
     for must in ("rz.toml", "projects/ritz/ritzlib/sys.ritz",
-                 "projects/indium/user/linker_pie.ld",
+                 "projects/ritz/runtime/harland/linker_pie.ld",
                  "projects/indium/test/fixtures/devbox-pkg/ritz.toml",
                  "projects/rz/testdata/fixtures/harland-workspace/rz.toml"):
         assert must in {f.rel for f in files}, must

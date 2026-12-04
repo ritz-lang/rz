@@ -29,18 +29,19 @@ KERNEL_FILES = ["boot", "isr_stubs", "ap_trampoline", "syscall_entry",
 # freestanding_target for harland's kernel (rllvm's `kernel` profile).
 KERNEL_FLAGS = ["-c", "-ffreestanding", "-fno-builtin", "-march=native", "-msha",
                 "--target=x86_64-none-elf", "-mcmodel=kernel", "-mno-red-zone"]
-# The `large` profile: the code-model = "large" bins, linked with user/linker.ld.
+# The `large` profile: the code-model = "large" bins, linked with runtime/harland/linker.ld.
 LARGE_FLAGS = ["-c", "-ffreestanding", "-fno-builtin", "-march=native", "-msha",
                "--target=x86_64-unknown-none", "-mcmodel=large"]
 # The Harland runtime shim (rllvm's `shim` profile is `-c` alone).
 SHIM_FLAGS = ["-c"]
 # The scripts the tree links with, besides the kernel's (DESIGN "Linker scripts").
+RUNTIME_HARLAND = PROJECTS / "ritz" / "runtime" / "harland"
 TREE_SCRIPTS = {
-    "indium-linker_pie": PROJECTS / "indium" / "user" / "linker_pie.ld",
+    "harland-linker_pie": RUNTIME_HARLAND / "linker_pie.ld",
     "prism-linker_pie": PROJECTS / "prism" / "linker_pie.ld",
-    "indium-linker": PROJECTS / "indium" / "user" / "linker.ld",
-    "indium-user": PROJECTS / "indium" / "user" / "user.ld",
-    "indium-linker_spawned": PROJECTS / "indium" / "user" / "linker_spawned.ld",
+    "harland-linker": RUNTIME_HARLAND / "linker.ld",
+    "harland-user": RUNTIME_HARLAND / "user.ld",
+    "harland-linker_spawned": RUNTIME_HARLAND / "linker_spawned.ld",
 }
 MULTIBOOT2_MAGIC = struct.pack("<I", 0xE85250D6)
 MULTIBOOT_SEARCH = 32 * 1024
@@ -243,16 +244,16 @@ def test_got_entry_goes_where_the_script_puts_got(rld, tmp_path):
     objs = [assemble("as", CORPUS / "got.s", tmp_path / "got.o"),
             assemble("as", CORPUS / "got_norelax.s", tmp_path / "norelax.o",
                      ["-mrelax-relocations=no"])]
-    for script in ("indium-linker_pie", "indium-linker"):
+    for script in ("harland-linker_pie", "harland-linker"):
         want, got, _ = link_both(rld, TREE_SCRIPTS[script], objs, tmp_path)
         assert_same_image(want, got)
         assert [s.name for s in got.sections if s.name == ".got"] == [".got"]
-        if script == "indium-linker":
+        if script == "harland-linker":
             assert run(tmp_path / "rld.out") == run(tmp_path / "lld.out")
 
 
 def test_large_model_bin_places_like_lld(rld, tmp_path):
-    """freestanding/large.ll after the Harland shim, through user/linker.ld:
+    """freestanding/large.ll after the Harland shim, through runtime/harland/linker.ld:
     .ltext, .lrodata and .ldata are orphans, placed as ld.lld ranks them, and
     the segments hold the same sections. ld.lld rewrites .eh_frame (merged
     CIEs, a zero terminator), which moves what follows it, so addresses and
@@ -268,7 +269,7 @@ def test_large_model_bin_places_like_lld(rld, tmp_path):
             compile_ll("clang", RLLVM_CORPUS / "freestanding" / "large.ll",
                        LARGE_FLAGS, tmp_path / "large.o"),
             assemble("as", RLLVM_CORPUS / "extra" / "freestanding.s", tmp_path / "extra.o")]
-    want, got, r = link_both(rld, TREE_SCRIPTS["indium-linker"], objs, tmp_path)
+    want, got, r = link_both(rld, TREE_SCRIPTS["harland-linker"], objs, tmp_path)
 
     def alloc(e: Elf) -> list[str]:
         return [s.name for s in e.sections if s.flags & SHF_ALLOC]

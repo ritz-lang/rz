@@ -55,7 +55,7 @@ HOSTED = "hosted"
 # name, not this one.
 FREESTANDING_PROFILES = {
     # Harland user programs: indium's, prism's, buddhafinger's Harland ELFs
-    # (`target_os = "harland"`, `pic = true`, linked by user/linker_pie.ld).
+    # (`target_os = "harland"`, `pic = true`, linked by runtime/harland/linker_pie.ld).
     "harland-user": {"target": "x86_64-unknown-none", "target_os": "harland", "pic": True},
 }
 PROFILES = [HOSTED, *FREESTANDING_PROFILES]
