@@ -26,7 +26,10 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
   COLOUR  `printf '\033[31mRED\033[0m\n'` draws RED in a red ink: the gate
           samples the glyph pixels of that row and requires red ones.
   SECOND  a second client (`/bin/prismterm` from the shell) is either
-          refused or queued; prismd logs which.
+          refused or queued. prismd logs a client it refuses or queues; a
+          client that was never granted an endpoint cannot reach prismd at
+          all, and its own "no display:" line on the terminal is the
+          refusal.
 
 The harness itself is real today. The live phases are staged behind
 #5557 (`prismterm`) and #5558 (`init_prism`), whose binaries are not in this
@@ -85,6 +88,21 @@ def parse_second_connection(text: str) -> str | None:
             return "refused"
         if "queued" in low:
             return "queued"
+    return None
+
+
+# The line a prismterm with no granted endpoint prints on its terminal.
+NO_GRANT_PREFIX = "no display:"
+
+
+def second_verdict(serial_text: str, lines: list[str]) -> str | None:
+    """How the second client was turned away: prismd's own log line, or the
+    client's report that no endpoint was granted to it; None until either."""
+    logged = parse_second_connection(serial_text)
+    if logged is not None:
+        return logged
+    if any(line.startswith(NO_GRANT_PREFIX) for line in lines):
+        return "refused"
     return None
 
 
@@ -272,6 +290,15 @@ def selftest() -> int:
             print(f"FAIL: selftest second connection {text!r}: got {got}, want {want}")
             return EXIT_FAIL
 
+    no_grant = ["rzsh> /bin/prismterm",
+                "no display: prismd has not granted this process a connection"]
+    if second_verdict("", no_grant) != "refused":
+        print("FAIL: selftest second client without a grant is not refused")
+        return EXIT_FAIL
+    if second_verdict("", ["rzsh> /bin/prismterm"]) is not None:
+        print("FAIL: selftest second client verdict before it answered")
+        return EXIT_FAIL
+
     keys = type_keys("printf '\\033[31mRED\\033[0m\\n'")
     if "backslash" not in keys or "apostrophe" not in keys or "shift-r" not in keys:
         print(f"FAIL: selftest key encoder: {keys}")
@@ -447,12 +474,13 @@ def watch(args: argparse.Namespace) -> int:
         print("COLOUR printed RED in red ink")
 
         state.send(qmp, type_keys("/bin/prismterm") + " ret")
-        verdict = state.wait(
+        second = state.wait_screen(
             qmp, "a second connection to be refused or queued",
-            lambda _q: parse_second_connection(_serial(serial)),
+            lambda s: second_verdict(_serial(serial), s.lines) is not None,
         )
-        if verdict is None:
+        if second is None:
             return EXIT_FAIL
+        verdict = second_verdict(_serial(serial), second.lines)
         print(f"SECOND second connection {verdict}")
 
         print("PASS: make prism boots to a live shell in a prismterm surface")
