@@ -807,12 +807,20 @@ why_differ() {
     grep -E '^ *(✗|Σ|✓ All|✗ Some)' "$TMP/nm-$1.out" | tail -n 12
     tail -n 10 "$TMP/nm-$1.out"
 }
+# Both packages gate under ritz0 (their Makefiles' COMPILER) until they are
+# ritz1-clean. Two runs that fail alike still agree, so the reference run must
+# also pass: a package that no longer builds must not hide behind a matching
+# exit code.
 for p in deckard rythoz; do
-    (cd "$ROOT" && "$PYRZ" test "$p") >"$TMP/r0-$p.out" 2>&1; rc0=$?
-    (cd "$ROOT" && "$BIN" test "$p") >"$TMP/nm-$p.out" 2>&1; rcn=$?
+    (cd "$ROOT" && "$PYRZ" test "$p" --compiler ritz0) >"$TMP/r0-$p.out" 2>&1; rc0=$?
+    (cd "$ROOT" && "$BIN" test "$p" --compiler ritz0) >"$TMP/nm-$p.out" 2>&1; rcn=$?
     summ "$TMP/r0-$p.out" >"$TMP/r0-$p.sum"
     summ "$TMP/nm-$p.out" >"$TMP/nm-$p.sum"
-    if [ $rc0 -ne $rcn ]; then
+    if [ $rc0 -ne 0 ]; then
+        echo "FAIL: test-real-$p: rz0 test exits $rc0, want 0"
+        fails=$((fails+1))
+        why_differ "$p"
+    elif [ $rc0 -ne $rcn ]; then
         echo "FAIL: test-real-$p: exit $rcn, want $rc0"; fails=$((fails+1))
         why_differ "$p"
     elif ! diff -u "$TMP/r0-$p.sum" "$TMP/nm-$p.sum" >"$TMP/d-$p"; then
