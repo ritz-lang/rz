@@ -1,8 +1,10 @@
 # projects/ssh/test/test_target.ritz - what one ssh invocation connects to
 #
 # Precedence is OpenSSH's for what this client reads: a command-line flag
-# outranks the same option given with -o, -o outranks the defaults, and -i
-# identities come before IdentityFile ones.
+# outranks the same option given with -o, the first of -l and -o User wins,
+# either beats the destination's `user@`, which beats ~/.ssh/config (or -F),
+# which beats /etc/ssh/ssh_config; -i identities come before IdentityFile
+# ones.
 
 import ritzlib.argspec { ArgSpec, ParsedArgs }
 import ritzlib.span { Span }
@@ -15,8 +17,14 @@ import ssh.target { Target, TargetError, configure }
 const HOME: StrView = "/home/tester"
 const LOCAL_USER: StrView = "tester"
 # A home whose ~/.ssh/config sets Host alias, with an option this client
-# does not know.
+# does not know, and a Match on user optuser.
 const FIXTURE_HOME: StrView = "test/fixtures/target/home"
+# A system config directory shaped like Ubuntu's /etc/ssh: an Include of a
+# drop-in directory and keywords this client does not know.
+const FIXTURE_ETC: StrView = "test/fixtures/target/etc"
+# A system config directory with no ssh_config in it.
+const NO_ETC: StrView = "test/fixtures/target/no-etc"
+const OTHER_CONFIG: StrView = "test/fixtures/target/other.conf"
 
 [[test_helper]]
 fn invocation(args: Span<StrView>) -> Invocation
@@ -24,11 +32,11 @@ fn invocation(args: Span<StrView>) -> Invocation
     let parsed: ParsedArgs = spec.parse(args).unwrap()
     Invocation.from_args(@parsed).unwrap()
 
-# The Config an invocation's -o options and `home`'s ~/.ssh/config make.
-# Fails the calling test when either is refused.
+# The Config an invocation's options, `home`'s ~/.ssh/config and `etc`'s
+# ssh_config make. Fails the calling test when any is refused.
 [[test_helper]]
-fn configured_in(inv: @Invocation, home: StrView) -> Config
-    match configure(inv, home)
+fn configured_with(inv: @Invocation, home: StrView, etc: StrView) -> Config
+    match configure(inv, home, etc)
         Ok(config) => config
         Err(e) =>
             eprint("{e.describe().as_view()}\n")
@@ -36,8 +44,20 @@ fn configured_in(inv: @Invocation, home: StrView) -> Config
             config_new(home)
 
 [[test_helper]]
+fn configured_in(inv: @Invocation, home: StrView) -> Config
+    configured_with(inv, home, NO_ETC)
+
+[[test_helper]]
 fn configured(inv: @Invocation) -> Config
     configured_in(inv, HOME)
+
+# The user `args` log in as, with the fixture home and system config.
+[[test_helper]]
+fn user_of(args: Span<StrView>) -> StrView
+    let inv: Invocation = invocation(args)
+    let config: Config = configured_with(@inv, FIXTURE_HOME, FIXTURE_ETC)
+    let t: Target = Target.of(@inv, @config, FIXTURE_HOME, LOCAL_USER)
+    t.user
 
 [[test]]
 fn test_target_defaults_for_a_bare_host() -> i32
@@ -107,12 +127,12 @@ fn test_configure_refuses_a_bad_or_unknown_option() -> i32
     let unknown: [3]StrView = ["-o", "Bogus=1", "h"]
     let bad_inv: Invocation = invocation(@bad)
     let unknown_inv: Invocation = invocation(@unknown)
-    match configure(@bad_inv, HOME)
+    match configure(@bad_inv, HOME, NO_ETC)
         Ok(_) =>
             assert false, "Port=zero is refused"
         Err(e) =>
             assert e.describe().as_view().contains("zero"), "names the value"
-    match configure(@unknown_inv, HOME)
+    match configure(@unknown_inv, HOME, NO_ETC)
         Ok(_) =>
             assert false, "an unknown keyword is fatal on the command line, as OpenSSH"
         Err(e) =>
@@ -135,4 +155,82 @@ fn test_target_reads_the_user_config_after_the_options() -> i32
     assert from_flags.host.eq("10.1.1.1"), "-o HostName beats the file"
     assert from_flags.port == 2022, "-o Port beats the file"
     assert from_flags.user.eq("bob"), "the destination's user beats the file"
+    0
+
+[[test]]
+fn test_target_user_option_beats_the_destination_user() -> i32
+    let args: [3]StrView = ["-o", "User=bob", "alice@alias"]
+    let plain: [1]StrView = ["alice@alias"]
+    assert user_of(@args).eq("bob"), "-o User is obtained before the destination's user"
+    assert user_of(@plain).eq("alice"), "the destination's user beats both files"
+    0
+
+[[test]]
+fn test_target_first_of_login_and_user_option_wins() -> i32
+    let option_first: [5]StrView = ["-o", "User=bob", "-l", "root", "h"]
+    let login_first: [5]StrView = ["-l", "root", "-o", "User=bob", "h"]
+    let two_logins: [5]StrView = ["-l", "ann", "-l", "bea", "h"]
+    assert user_of(@option_first).eq("bob"), "-o User before -l"
+    assert user_of(@login_first).eq("root"), "-l before -o User"
+    assert user_of(@two_logins).eq("ann"), "the first -l"
+    0
+
+[[test]]
+fn test_target_match_user_sees_the_user_option() -> i32
+    let args: [3]StrView = ["-o", "User=optuser", "plainhost"]
+    let inv: Invocation = invocation(@args)
+    let config: Config = configured_with(@inv, FIXTURE_HOME, FIXTURE_ETC)
+    let t: Target = Target.of(@inv, @config, FIXTURE_HOME, LOCAL_USER)
+    assert t.port == 2302, "Match user is tested against -o User"
+    0
+
+[[test]]
+fn test_target_reads_the_system_config_after_the_user_config() -> i32
+    let user_host: [1]StrView = ["alias"]
+    let system_host: [1]StrView = ["sysalias"]
+    let user_inv: Invocation = invocation(@user_host)
+    let system_inv: Invocation = invocation(@system_host)
+    let user_config: Config = configured_with(@user_inv, FIXTURE_HOME, FIXTURE_ETC)
+    let system_config: Config = configured_with(@system_inv, FIXTURE_HOME, FIXTURE_ETC)
+    let from_user: Target = Target.of(@user_inv, @user_config, FIXTURE_HOME, LOCAL_USER)
+    let from_system: Target = Target.of(@system_inv, @system_config, FIXTURE_HOME, LOCAL_USER)
+    assert from_user.port == 2201, "~/.ssh/config's Port beats the system's"
+    assert from_user.user.eq("fileuser"), "and its User"
+    assert from_system.host.eq("10.7.7.7"), "a HostName from an Include of the system config"
+    assert from_system.port == 2299, "the system's Host * Port"
+    assert from_system.user.eq("sysuser"), "the system's User"
+    assert system_config.warning_count() > 0, "SendEnv, GSSAPI* and the rest only warn"
+    0
+
+[[test]]
+fn test_target_config_file_option_replaces_both_files() -> i32
+    let args: [3]StrView = ["-F", OTHER_CONFIG, "alias"]
+    let inv: Invocation = invocation(@args)
+    let config: Config = configured_with(@inv, FIXTURE_HOME, FIXTURE_ETC)
+    let t: Target = Target.of(@inv, @config, FIXTURE_HOME, LOCAL_USER)
+    assert t.host.eq("10.5.5.5"), "the -F file's HostName"
+    assert t.port == 22, "neither ~/.ssh/config's nor the system's Port"
+    assert t.user.eq(LOCAL_USER), "nor either file's User"
+    0
+
+[[test]]
+fn test_target_config_file_none_reads_no_file() -> i32
+    let args: [3]StrView = ["-F", "None", "alias"]
+    let inv: Invocation = invocation(@args)
+    let config: Config = configured_with(@inv, FIXTURE_HOME, FIXTURE_ETC)
+    let t: Target = Target.of(@inv, @config, FIXTURE_HOME, LOCAL_USER)
+    assert t.host.eq("alias"), "no HostName"
+    assert t.port == 22, "no Port"
+    assert t.user.eq(LOCAL_USER), "no User"
+    0
+
+[[test]]
+fn test_configure_refuses_an_unreadable_config_file() -> i32
+    let args: [3]StrView = ["-F", "test/fixtures/target/does-not-exist.conf", "h"]
+    let inv: Invocation = invocation(@args)
+    match configure(@inv, FIXTURE_HOME, FIXTURE_ETC)
+        Ok(_) =>
+            assert false, "a -F file that cannot be read is fatal, as in OpenSSH"
+        Err(e) =>
+            assert e.describe().as_view().contains("does-not-exist.conf"), "names the file"
     0

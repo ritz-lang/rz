@@ -1,9 +1,10 @@
 # projects/ssh/lib/target.ritz - what one `ssh` invocation connects to
 #
 # Joins the command line with the ssh_config options it gave into the host,
-# port, user, known_hosts file and policies a connection uses. A flag
-# outranks the same option given with -o, and -o outranks ~/.ssh/config,
-# because OpenSSH reads them in that order and the first value wins.
+# port, user, known_hosts file and policies a connection uses. OpenSSH reads
+# them in this order and the first value wins: a flag, then -l and -o in the
+# order given, then the destination's `user@`, then ~/.ssh/config (or the
+# -F file), then /etc/ssh/ssh_config.
 
 import ritzlib.fs { is_file, path_join }
 import ritzlib.gvec { Vec, vec_new }
@@ -12,7 +13,7 @@ import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
-import ssh.cli { Invocation, TtyRequest }
+import ssh.cli { CommandOption, ConfigFiles, Invocation, TtyRequest }
 import ssh.config {
     Config, Resolved, StrictHostKeyChecking, UserSource, Warning, config_new
 }
@@ -21,11 +22,15 @@ import ssh.known_hosts { DEFAULT_PORT }
 const KNOWN_HOSTS: StrView = ".ssh/known_hosts"
 const SSH_DIR: StrView = ".ssh"
 const USER_CONFIG: StrView = "config"
+const SYSTEM_CONFIG: StrView = "ssh_config"
+
+# Where the system-wide ssh_config lives; a relative Include in it starts here.
+pub const SYSTEM_CONFIG_DIR: StrView = "/etc/ssh"
 
 # Why the options cannot be used. A ConfigError views the Config's text,
 # which is gone when configure returns its Err, so it is described first.
 pub enum TargetError
-    BadOption(String)           # an -o line or ~/.ssh/config refused, described
+    BadOption(String)           # an -o line or a config file refused, described
     UnknownOption(String)       # a -o keyword this client does not know
 
 impl TargetError
@@ -38,26 +43,45 @@ impl TargetError
                 format_into(@&out, "Bad configuration option: {keyword.as_view()}")
                 out
 
-# The Config holding `inv`'s -o options, then `home`'s ~/.ssh/config when
-# it exists. `home` is what `~` means. An unknown keyword is an error on the
-# command line, as OpenSSH has it, and ignored in the file; a malformed value
-# is an error in either.
-pub fn configure(inv: @Invocation, home: StrView) -> Result<Config, TargetError>
+# The Config holding `inv`'s -l and -o options, then its files: the -F file
+# alone, none for `-F none`, else `home`'s ~/.ssh/config and the ssh_config
+# in `system_dir` (SYSTEM_CONFIG_DIR), each when it exists. `home` is what
+# `~` means. An unknown keyword is an error on the command line, as OpenSSH
+# has it, and ignored in a file; a malformed value is an error in either, as
+# is a -F file that cannot be read.
+pub fn configure(
+    inv: @Invocation, home: StrView, system_dir: StrView
+) -> Result<Config, TargetError>
     var config: Config = config_new(home)
     for i in 0..inv.options.len
-        match config.add_option(inv.options[i])
-            Ok(_) => pass
-            Err(e) => return Err(TargetError.BadOption(e.describe()))
+        match inv.options[i]
+            Login(user) => config.add_login(user)
+            Setting(text) =>
+                match config.add_option(text)
+                    Ok(_) => pass
+                    Err(e) => return Err(TargetError.BadOption(e.describe()))
     match config.warning(0)
         Some(w) => return Err(TargetError.UnknownOption(string_from(w.keyword)))
         None => pass
     let ssh_dir: String = path_join(home, SSH_DIR)
-    let user_config: String = path_join(ssh_dir.as_view(), USER_CONFIG)
-    if is_file(user_config.as_view())
-        match config.add_file(user_config.as_view(), ssh_dir.as_view())
-            Ok(_) => pass
-            Err(e) => return Err(TargetError.BadOption(e.describe()))
+    match inv.config_files
+        Only(path) => add_config_file(@&config, path, ssh_dir.as_view())?
+        NoFiles => pass
+        Default =>
+            let user_config: String = path_join(ssh_dir.as_view(), USER_CONFIG)
+            if is_file(user_config.as_view())
+                add_config_file(@&config, user_config.as_view(), ssh_dir.as_view())?
+            let system_config: String = path_join(system_dir, SYSTEM_CONFIG)
+            if is_file(system_config.as_view())
+                add_config_file(@&config, system_config.as_view(), system_dir)?
     Ok(config)
+
+fn add_config_file(
+    config: @&Config, path: StrView, include_dir: StrView
+) -> Result<(), TargetError>
+    match config.add_file(path, include_dir)
+        Ok(_) => Ok(())
+        Err(e) => Err(TargetError.BadOption(e.describe()))
 
 # Where to connect and how. Text fields view the Invocation and the Config
 # it was made from, which must outlive it.
@@ -77,10 +101,14 @@ pub struct Target
 
 impl Target
     # The target `inv` names under `config`. `home` and `local_user` are this
-    # machine's: the defaults for known_hosts and the login. A destination's
-    # `user@` counts as a -l.
+    # machine's: the defaults for known_hosts and the login. The user is the
+    # first -l or -o User, else the destination's `user@`, else a file's
+    # User, else `local_user`.
     pub fn of(inv: @Invocation, config: @Config, home: StrView, local_user: StrView) -> Target
-        let source: UserSource = match inv.login
+        let named: Option<StrView> = match config.command_line_user()
+            Some(u) => Some(u)
+            None => inv.destination_user
+        let source: UserSource = match named
             Some(u) => UserSource.Explicit(u)
             None => UserSource.Local(local_user)
         let r: Resolved = config.resolve(inv.host, source)

@@ -1,13 +1,14 @@
 # projects/ssh/lib/cli.ritz - the command lines of `ssh` and `ssh-keygen`
 #
-#   ssh [-i key] [-p port] [-l user] [-o option] [-T|-t] [-v] [user@]host [command...]
+#   ssh [-F file] [-i key] [-p port] [-l user] [-o option] [-T|-t] [-v] [user@]host [command...]
 #
 # Options come before the destination and everything after it is the remote
 # command, as in OpenSSH, so `ssh host ls -l` runs `ls -l`. Each `-o` is an
-# ssh_config(5) line, handed to `Config.add_option` unread. An Invocation
+# ssh_config(5) line, handed to `Config.add_option` unread; it keeps its
+# place among the `-l`s, because the first User given wins. An Invocation
 # views main's arguments and touches no network or terminal.
 
-import ritzlib.argspec { ARGS_UNLIMITED, ArgSpec, ParsedArgs, argspec_new }
+import ritzlib.argspec { ARGS_UNLIMITED, ArgSpec, ArgValue, ParsedArgs, argspec_new }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -15,12 +16,16 @@ import ritzlib.span { Span }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
+import ssh.config_scan { lower_eq }
+
 # OpenSSH's status for a usage, connection or authentication failure, for a
 # remote command killed by a signal, and for a session that ends without
 # the command's exit status.
 pub const EXIT_CONNECTION_FAILED: i32 = 255
 
 const HIGHEST_PORT: i64 = 65535
+const LOGIN_FLAG: StrView = "l"
+const OPTION_FLAG: StrView = "o"
 const USAGE_LINE: StrView = "ssh [options] [user@]host [command]"
 
 # Whether to ask the server for a pseudo-terminal.
@@ -78,13 +83,26 @@ impl CliError
             ConflictingTty => format_into(@&out, "-t and -T cannot be used together")
         out
 
+# One -l or -o, kept in command-line order: OpenSSH takes the first User
+# either gives.
+pub enum CommandOption
+    Login(StrView)                  # -l USER
+    Setting(StrView)                # -o "Keyword=Value", unread
+
+# Which configuration files to read.
+pub enum ConfigFiles
+    Default                         # ~/.ssh/config, then /etc/ssh/ssh_config
+    Only(StrView)                   # -F FILE: that file alone
+    NoFiles                         # -F none
+
 # One `ssh` command line. Text fields view main's arguments.
 pub struct Invocation
     host: StrView
-    login: Option<StrView>          # -l, else the destination's user
+    destination_user: Option<StrView>   # the destination's `user@`
     port: Option<i64>               # -p
     identity_files: Vec<StrView>    # each -i, in order
-    options: Vec<StrView>           # each -o, in order
+    options: Vec<CommandOption>     # each -l and -o, in order
+    config_files: ConfigFiles       # -F
     tty: TtyRequest
     verbosity: i64                  # how many -v
     command: Vec<StrView>           # the remote command's words
@@ -93,6 +111,7 @@ pub struct Invocation
 # `help` switch asks for `print_help`.
 pub fn ssh_spec() -> ArgSpec
     var spec: ArgSpec = argspec_new("ssh", "Log in to a remote host, or run a command there.")
+    spec.option('F', "", "FILE", "Read only this config file; `none` reads none", None)
     spec.option('i', "", "FILE", "Identity (private key) file; repeatable", None)
     spec.option('p', "", "PORT", "Port to connect to", None)
     spec.option('l', "", "USER", "User to log in as", None)
@@ -122,9 +141,6 @@ impl Invocation
             host = destination.skip(at + 1)
         if host.len == 0
             return Err(CliError.EmptyHost(destination))
-        let login: Option<StrView> = match p.value("l")
-            Some(l) => Some(l)
-            None => user
         let port: Option<i64> = match p.value("p")
             Some(text) => Some(parse_port(text)?)
             None => None
@@ -133,10 +149,11 @@ impl Invocation
             command.push(words[i])
         Ok(Invocation {
             host: host,
-            login: login,
+            destination_user: user,
             port: port,
             identity_files: p.values("i"),
-            options: p.values("o"),
+            options: command_options(p),
+            config_files: config_files(p),
             tty: tty_request(p)?,
             verbosity: p.count("v"),
             command: command
@@ -161,6 +178,25 @@ fn parse_port(text: StrView) -> Result<i64, CliError>
                 return Err(CliError.BadPort(text))
             Ok(n)
         None => Err(CliError.BadPort(text))
+
+fn command_options(p: @ParsedArgs) -> Vec<CommandOption>
+    let names: [2]StrView = [LOGIN_FLAG, OPTION_FLAG]
+    let given: Vec<ArgValue> = p.values_of(@names)
+    var out: Vec<CommandOption> = vec_new<CommandOption>()
+    for i in 0..given.len
+        let v: ArgValue = given[i]
+        if names[v.which].eq(LOGIN_FLAG)
+            out.push(CommandOption.Login(v.value))
+        else
+            out.push(CommandOption.Setting(v.value))
+    out
+
+# The last -F counts, as in OpenSSH, and `none` in any case means no files.
+fn config_files(p: @ParsedArgs) -> ConfigFiles
+    match p.value("F")
+        Some(path) =>
+            if lower_eq(path, "none") then ConfigFiles.NoFiles else ConfigFiles.Only(path)
+        None => ConfigFiles.Default
 
 fn tty_request(p: @ParsedArgs) -> Result<TtyRequest, CliError>
     let asked: i64 = p.count("t")
