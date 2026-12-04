@@ -357,7 +357,7 @@ def boot_tree(tmp_path):
     stubs.mkdir()
     (tmp_path / "OVMF_CODE.fd").write_bytes(b"")
     # The OS image: present, but its MANIFEST names a different tree.
-    out = root / "out" / "ritz0" / "debug"
+    out = root / "out" / "ritz1_bootstrap" / "debug"
     (out / "initramfs").mkdir(parents=True)
     for f in ("harland.elf", "BOOTX64.EFI"):
         (out / f).write_bytes(b"\x7fELF")
@@ -365,7 +365,7 @@ def boot_tree(tmp_path):
     head = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"],
                                    text=True).strip()
     (out / "MANIFEST").write_text(json.dumps({
-        "version": 1, "compiler": "ritz0", "profile": "debug",
+        "version": 1, "compiler": "ritz1_bootstrap", "profile": "debug",
         "source_tree": "0" * 40,  # not this checkout
         "files": {"harland.elf": "x"},
     }))
@@ -455,8 +455,8 @@ def test_one_os_build_step_per_compiler(compiler):
 
 def test_build_all_builds_one_os_image_naming_no_compiler():
     """build-all builds the image its boots feed on once, and names no
-    compiler: RZ_OS_COMPILER picks it, ritz0 unless ci_local.py finds the
-    diff cannot reach the compiler (AGAST #5656)."""
+    compiler: RZ_OS_COMPILER picks it, ritz1_bootstrap unless ci_local.py
+    finds the diff may reach the compiler and names ritz0."""
     builds = [str(s.get("run", "")) for s in _steps("build-all")
               if BUILD_OS in str(s.get("run", ""))]
     assert builds == [f"bash {BUILD_OS}"], builds

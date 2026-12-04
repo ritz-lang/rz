@@ -357,7 +357,7 @@ def tree(tmp_path):
     (root / "projects/indium/ritz.toml").write_text(
         '[package]\nname = "indium"\n\n'
         '[[bin]]\nname = "init"\ntarget_os = "harland"\n')
-    _plant_image(root, "ritz0")
+    _plant_image(root, "ritz1_bootstrap")
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     ovmf = tmp_path / "OVMF_CODE.fd"
@@ -1076,7 +1076,7 @@ def test_red_zone_use_fails_before_booting(tree):
 
 @pytest.mark.integration
 def test_missing_build_output_is_a_failure_not_a_setup_error(tree):
-    (tree["root"] / "out" / "ritz0" / "debug" / "harland.elf").unlink()
+    (tree["root"] / "out" / "ritz1_bootstrap" / "debug" / "harland.elf").unlink()
     r = _run(tree, PASSED)
     assert r.returncode == 1, r.stdout + r.stderr
 
@@ -1186,6 +1186,26 @@ def test_each_boot_keeps_its_own_serial_logs_and_they_are_uploaded():
 # --------------------------------------------------------------------------
 # Verdicts: COMPILER in the script, against the stub QEMU
 # --------------------------------------------------------------------------
+
+
+@pytest.mark.integration
+def test_a_bare_boot_refuses_a_ritz0_image(tree):
+    """Naming no compiler boots ritz1_bootstrap's image: ritz0's alone is
+    not enough."""
+    shutil.rmtree(tree["root"] / "out" / "ritz1_bootstrap")
+    _plant_image(tree["root"], "ritz0")
+    r = _run(tree, PASSED)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "build_os.sh ritz1_bootstrap" in r.stdout + r.stderr
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("var", ["COMPILER", "RZ_OS_COMPILER"])
+def test_ritz0_boots_only_when_named(tree, var):
+    shutil.rmtree(tree["root"] / "out" / "ritz1_bootstrap")
+    _plant_image(tree["root"], "ritz0")
+    r = _run(tree, PASSED, env_extra={var: "ritz0"})
+    assert r.returncode == 0, r.stdout + r.stderr
 
 
 @pytest.mark.integration

@@ -124,10 +124,10 @@ def tree(tmp_path):
 
 
 def _plant_image(root: Path) -> None:
-    """out/ritz0/debug/ with the ELFs the inventory boot needs + MANIFEST."""
+    """out/ritz1_bootstrap/debug/ with the ELFs the inventory boot needs + MANIFEST."""
     import hashlib
     import json as _json
-    out = root / "out" / "ritz0" / "debug"
+    out = root / "out" / "ritz1_bootstrap" / "debug"
     out.mkdir(parents=True)
     files = {}
     for rel, content in (("harland.elf", b"\x7fELF"), ("BOOTX64.EFI", b"\x7fELF"),
@@ -136,7 +136,7 @@ def _plant_image(root: Path) -> None:
         p.write_bytes(content)
         files[rel] = hashlib.sha256(content).hexdigest()
     (out / "MANIFEST").write_text(_json.dumps({
-        "version": 1, "compiler": "ritz0", "profile": "debug",
+        "version": 1, "compiler": "ritz1_bootstrap", "profile": "debug",
         "source_tree": "", "files": files,
     }))
 
@@ -183,7 +183,7 @@ def test_missing_ovmf_is_a_setup_error(tree):
 
 @pytest.mark.integration
 def test_missing_efi_refuses_the_stale_image(tree):
-    (tree["script"].parents[3] / "out" / "ritz0" / "debug" / "HWINV.EFI").unlink()
+    (tree["script"].parents[3] / "out" / "ritz1_bootstrap" / "debug" / "HWINV.EFI").unlink()
     r = _run(tree, DONE)
     assert r.returncode == 1, r.stdout + r.stderr
     assert "refusing to boot a stale OS build" in r.stdout + r.stderr

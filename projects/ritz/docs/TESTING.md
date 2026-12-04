@@ -310,19 +310,20 @@ ritz1_bootstrap or ritz1 built:
 ```bash
 ./rz build indium --compiler ritz1_bootstrap
 ./rz test indium --compiler ritz1_bootstrap
-bash projects/indium/tools/build_os.sh ritz1_bootstrap
-COMPILER=ritz1_bootstrap SKIP_BUILD=1 bash projects/indium/tools/test_prism_boot.sh
+bash projects/indium/tools/build_os.sh
+SKIP_BUILD=1 bash projects/indium/tools/test_prism_boot.sh
 ```
 
 `build_os.sh` and every boot script (through `harland/tools/os_out.sh`) take
-the compiler from `COMPILER`, else `RZ_OS_COMPILER`, else ritz0, so set one
-of them: a bare boot script still builds and boots the ritz0 image. A room's
-smoke plan follows the same rule (`.claude/skills/rz-iterate/smoke-plan.sh`:
-`pkg:<p>` under ritz1_bootstrap, `parity:<p>` under all three compilers for
-a language diff), and so does the train gate: when
-`tools/compiler_scope.py` finds no change that can reach the compiler,
-`ci_local.py` sets `RZ_OS_COMPILER=ritz1_bootstrap` for the build-all job's
-OS image and boots.
+the compiler from `COMPILER`, else `RZ_OS_COMPILER`, else ritz1_bootstrap: a
+bare boot script builds and boots the ritz1_bootstrap image, and ritz0's
+only when one of them names it (`COMPILER=ritz0`, or `build_os.sh ritz0`).
+A room's smoke plan follows the same rule
+(`.claude/skills/rz-iterate/smoke-plan.sh`: `pkg:<p>` under
+ritz1_bootstrap, `parity:<p>` under all three compilers for a language
+diff), and so does the train gate: unless `tools/compiler_scope.py` finds
+no change that can reach the compiler, `ci_local.py` sets
+`RZ_OS_COMPILER=ritz0` for the build-all job's OS image and boots.
 
 ### Time budgets
 

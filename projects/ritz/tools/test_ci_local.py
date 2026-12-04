@@ -2081,10 +2081,10 @@ def test_parallel_carries_the_boot_pool_and_boots_first(
 
 
 # --------------------------------------------------------------------------
-# AGAST #5656: ritz0 and ritz1 are at parity, so a train that cannot reach
-# the compiler (tools/compiler_scope.py) builds build-all's OS image, and
-# boots it, under ritz1_bootstrap instead of ritz0.  build_os.sh and
-# os_out.sh read the compiler from RZ_OS_COMPILER; ci_local sets it.
+# The OS image is built, and booted, under ritz1_bootstrap: build_os.sh and
+# os_out.sh default to it.  ritz0 builds it only by explicit override, which
+# ci_local sets (RZ_OS_COMPILER=ritz0) when a change may reach the compiler
+# (tools/compiler_scope.py) or when there is no diff base to tell.
 # --------------------------------------------------------------------------
 
 
@@ -2108,37 +2108,40 @@ def compiler_verdict(monkeypatch):
 
 
 @pytest.mark.unit
-def test_a_userland_diff_builds_and_boots_the_os_under_ritz1_bootstrap(compiler_verdict):
+def test_a_userland_diff_builds_and_boots_the_os_under_the_default(compiler_verdict):
     compiler_verdict(True)
     steps = _os_steps()
     lines = ci_local.scope_os_compiler(steps, BASE)
     assert compiler_verdict.calls == [BASE]
-    assert [s.env.get("RZ_OS_COMPILER") for s in steps] == [
-        "ritz1_bootstrap", "ritz1_bootstrap", None], "only build-all's steps"
+    assert all("RZ_OS_COMPILER" not in s.env for s in steps), \
+        "ritz1_bootstrap is build_os.sh's default: nothing to override"
     assert any("ritz1_bootstrap" in ln for ln in lines), lines
 
 
 @pytest.mark.unit
-def test_a_compiler_diff_keeps_the_os_under_ritz0(compiler_verdict):
+def test_a_compiler_diff_overrides_the_os_to_ritz0(compiler_verdict):
     compiler_verdict(False)
     steps = _os_steps()
     lines = ci_local.scope_os_compiler(steps, BASE)
-    assert all("RZ_OS_COMPILER" not in s.env for s in steps)
+    assert [s.env.get("RZ_OS_COMPILER") for s in steps] == [
+        "ritz0", "ritz0", None], "only build-all's steps"
     assert any("ritz0" in ln for ln in lines), lines
 
 
 @pytest.mark.unit
-def test_without_a_diff_base_the_os_stays_under_ritz0(compiler_verdict):
+def test_without_a_diff_base_the_os_is_overridden_to_ritz0(compiler_verdict):
     compiler_verdict(True)
     steps = _os_steps()
-    assert ci_local.scope_os_compiler(steps, None) == []
-    assert compiler_verdict.calls == []
-    assert all("RZ_OS_COMPILER" not in s.env for s in steps)
+    lines = ci_local.scope_os_compiler(steps, None)
+    assert compiler_verdict.calls == [], "no base: nothing to diff"
+    assert [s.env.get("RZ_OS_COMPILER") for s in steps] == [
+        "ritz0", "ritz0", None]
+    assert any("ritz0" in ln for ln in lines), lines
 
 
 @pytest.mark.unit
 def test_a_workflow_rz_os_compiler_wins(compiler_verdict):
-    compiler_verdict(True)
+    compiler_verdict(False)
     steps = _os_steps()
     steps[0].env["RZ_OS_COMPILER"] = "ritz1"
     ci_local.scope_os_compiler(steps, BASE)
@@ -2165,13 +2168,13 @@ def test_main_scopes_the_os_compiler(scope, monkeypatch):
 @pytest.mark.unit
 def test_the_os_image_compiler_comes_from_rz_os_compiler():
     """build-all's build step names no compiler: build_os.sh and every boot
-    (through os_out.sh) take RZ_OS_COMPILER, ritz0 when unset."""
+    (through os_out.sh) take RZ_OS_COMPILER, ritz1_bootstrap when unset."""
     root = ci_local.REPO_ROOT
     wf = (root / ".github/workflows/main.yml").read_text()
     assert "run: bash projects/indium/tools/build_os.sh\n" in wf
     assert "build_os.sh ritz0" not in wf
     build_os = (root / "projects/indium/tools/build_os.sh").read_text()
-    assert 'COMPILER="${1:-${COMPILER:-${RZ_OS_COMPILER:-ritz0}}}"' in build_os
+    assert 'COMPILER="${1:-${COMPILER:-${RZ_OS_COMPILER:-ritz1_bootstrap}}}"' in build_os
     assert "--compiler ritz0" not in build_os, "the DNS fixture follows the image"
     os_out = (root / "projects/harland/tools/os_out.sh").read_text()
-    assert 'OS_COMPILER="${COMPILER:-${RZ_OS_COMPILER:-ritz0}}"' in os_out
+    assert 'OS_COMPILER="${COMPILER:-${RZ_OS_COMPILER:-ritz1_bootstrap}}"' in os_out
