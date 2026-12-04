@@ -8244,7 +8244,7 @@ syntax was rejected: `extern` means "defined in another object" in Ritz
 
 ### 17.8 Must-Use Functions
 
-The result of a call to a `[[must_use]]` fn may not be thrown away. A call is
+The result of a call to a `[[must_use]]` fn or method may not be thrown away. A call is
 discarded when it is an expression statement that is not its block's value,
 and a block has a value only when it is used as one (LARB R69): any statement
 but the last of a block, the last statement of a fn that returns nothing, and
@@ -8265,6 +8265,28 @@ fn check(x: i32) -> i32
 
 fn main() -> i32
     check(1)
+    0
+```
+
+A `[[must_use]]` method is held to the same rule, `s.get()` and the static
+`S.make()` alike, and named as a method:
+
+```
+t.ritz:<line>:<col>: result of [[must_use]] method '<method>' is discarded
+```
+
+```ritz expect-error="result of [[must_use]] method 'value' is discarded"
+struct Meter
+    reading: i64
+
+impl Meter
+    [[must_use]]
+    fn value(self: @Meter) -> i64
+        self.reading
+
+fn main() -> i32
+    let m = Meter { reading: 3 }
+    m.value()
     0
 ```
 

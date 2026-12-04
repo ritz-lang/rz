@@ -808,6 +808,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # (first declaration wins, as in _declare_function), for the
         # [[must_use]] check.
         self._fn_defs_by_name: Dict[str, rast.FnDef] = {}
+        # id() of each method call whose value is discarded: its callee is
+        # known only as _emit_method_call resolves it, which then applies
+        # the [[must_use]] check (_reject_discarded_method).
+        self._discarded_method_calls: Set[int] = set()
         # AGAST #1869: id(operand expr) -> its already-emitted value, while
         # _emit_assert lowers `a OP b` (see _emit_expr's first lines), or a
         # `for` reaches its place from one (_for_reached_from).
@@ -7139,6 +7143,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         prints the same words (ritz1/src/emitter_stmt.ritz
         reject_discarded_must_use).
         """
+        if isinstance(expr, rast.MethodCall):
+            self._discarded_method_calls.add(id(expr))
+            return
         if not isinstance(expr, rast.Call) or not isinstance(expr.func, rast.Ident):
             return
         name = expr.func.name
@@ -7155,6 +7162,19 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if fn_def is not None and fn_def.has_attr('must_use'):
             raise EmitError(
                 f"result of [[must_use]] fn '{name}' is discarded", expr.span)
+
+    def _reject_discarded_method(self, expr: rast.MethodCall,
+                                 fn_def: rast.FnDef) -> None:
+        """Reject `expr`, a method call resolved to `fn_def`, if its value
+        is discarded and the method is `[[must_use]]` (LANGUAGE_SPEC §17.8).
+        ritz1 prints the same words (ritz1/src/must_use.ritz)."""
+        if id(expr) not in self._discarded_method_calls:
+            return
+        declared = getattr(fn_def, 'declared_method', None) or fn_def
+        if declared.has_attr('must_use'):
+            raise EmitError(
+                f"result of [[must_use]] method '{expr.method}' is discarded",
+                expr.span)
 
     def _reject_discarded_tail(self, expr: Optional[rast.Expr]) -> None:
         """`_reject_discarded_must_use` for an expression whose value is

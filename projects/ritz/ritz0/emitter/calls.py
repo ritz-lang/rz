@@ -658,6 +658,7 @@ class CallEmitter:
         fn, fn_def = self.functions[mangled_name]
         self._check_private_call(fn_def, f"{type_name}.{expr.method}",
                                  expr.name_span or expr.span)
+        self._reject_discarded_method(expr, fn_def)
         if self._is_procedure(fn_def):
             self._resolved_to_procedure(expr, expr.method)
 
