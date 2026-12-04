@@ -1,0 +1,236 @@
+# test/test_lang_javascript.ritz - the JavaScript lexer.
+#
+# Each case lexes a line and compares its "shape": the line with every byte
+# replaced by the class of the token it is in (`.` outside any token).
+#   K keyword   T type   L literal   N number   S string or regex
+#   E escape, or a template's `${` and its `}`   # comment
+# A case spanning lines carries one LineState through them, as the
+# highlighter does.
+
+import ritzlib.gvec
+import ritzlib.strview { StrView }
+import ritzlib.string { String, string_new }
+
+import syntax.lang_javascript { lex_javascript_line }
+import syntax.lexer { Kind, LineState, Token, line_state_new }
+
+fn letter(k: Kind) -> u8
+    match k
+        Kind.Keyword => 'K'
+        Kind.Type => 'T'
+        Kind.Literal => 'L'
+        Kind.Number => 'N'
+        Kind.String => 'S'
+        Kind.Escape => 'E'
+        Kind.Char => 'C'
+        Kind.Comment => '#'
+        Kind.Attribute => 'A'
+
+# `line`'s shape after the lines `state` has seen; leaves in `state` what the
+# line leaves open. Also checks the tokens are ascending, non-empty and inside
+# the line, which the screen relies on.
+[[test_helper]]
+fn shape(state: @&LineState, line: StrView) -> String
+    var toks: Vec<Token> = vec_new<Token>()
+    lex_javascript_line(line, state, @&toks)
+    var out = string_new()
+    for i in 0..line.len()
+        out.push('.')
+    var end: i64 = 0
+    for i in 0..toks.len()
+        let t = toks.get(i)
+        assert t.len > 0
+        assert t.start >= end
+        assert t.start + t.len <= line.len()
+        end = t.start + t.len
+        for k in t.start..end
+            out.set_char(k, letter(t.kind))
+    out
+
+[[test_helper]]
+fn next_is(state: @&LineState, line: StrView, want: StrView) -> bool
+    let got = shape(state, line)
+    if not got.eq(want)
+        print("lex  {line}\nwant {want}\ngot  {got.as_view()}\n")
+        return false
+    true
+
+# One line lexed from the zero state; true when it leaves nothing open too.
+[[test_helper]]
+fn shape_is(line: StrView, want: StrView) -> bool
+    var st = line_state_new()
+    if not next_is(@&st, line, want)
+        return false
+    let fresh = line_state_new()
+    st.eq(@fresh)
+
+# ============================================================================
+# Words
+# ============================================================================
+
+[[test]]
+fn test_keywords_literals_and_types() -> i32
+    assert shape_is("const x = new Map()", "KKKKK.....KKK.TTT..")
+    assert shape_is("if (a === null) return undefined", "KK........LLLL..KKKKKK.LLLLLLLLL")
+    assert shape_is("async function f() { await g(this) }", "KKKKK.KKKKKKKK.......KKKKK...KKKK...")
+    assert shape_is("for (const k of ks) yield true", "KKK..KKKKK...KK.....KKKKK.LLLL")
+    0
+
+[[test]]
+fn test_words_match_whole_identifiers_only() -> i32
+    assert shape_is("letter $if if_ _new newer", ".........................")
+    assert shape_is("ünew = new$", "............")
+    0
+
+[[test]]
+fn test_a_property_name_is_never_a_word() -> i32
+    # After `.` or `?.` a word names a property, whatever it spells.
+    assert shape_is("Array.from(x.default, y?.new)", "TTTTT........................")
+    assert shape_is("[...this]", "....KKKK.")
+    0
+
+[[test]]
+fn test_a_private_name_is_plain() -> i32
+    assert shape_is("this.#if = #new in o", "KKKK............KK..")
+    0
+
+# ============================================================================
+# Numbers
+# ============================================================================
+
+[[test]]
+fn test_numbers_with_bases_separators_and_exponents() -> i32
+    assert shape_is("x = 1_000_000 + 0xFF_FF", "....NNNNNNNNN...NNNNNNN")
+    assert shape_is("0o17 0b1010 0B1 0X1f 017", "NNNN.NNNNNN.NNN.NNNN.NNN")
+    assert shape_is("1.5e-3 2E+10 .25 3.", "NNNNNN.NNNNN.NNN.NN")
+    0
+
+[[test]]
+fn test_bigints_take_their_suffix() -> i32
+    assert shape_is("10n 0xFFn 1_000n", "NNN.NNNNN.NNNNNN")
+    # A fraction or an exponent is no bigint: the `n` is a name.
+    assert shape_is("1.5n", "NNN.")
+    0
+
+[[test]]
+fn test_digits_inside_a_name_are_the_name() -> i32
+    assert shape_is("x1 = a2b + $3", ".............")
+    assert shape_is("a.b.c", ".....")
+    0
+
+# ============================================================================
+# Strings and templates
+# ============================================================================
+
+[[test]]
+fn test_strings_and_their_escapes() -> i32
+    assert shape_is("s = 'a\\nb' + \"q\\\"\"", "....SSEESS...SSEES")
+    assert shape_is("'\\x41\\u00e9\\u{1F600}'", "SEEEEEEEEEEEEEEEEEEES")
+    assert shape_is("\"don't // stop\"", "SSSSSSSSSSSSSSS")
+    0
+
+[[test]]
+fn test_a_newline_ends_an_unterminated_string() -> i32
+    assert shape_is("x = 'open", "....SSSSS")
+    var st = line_state_new()
+    assert next_is(@&st, "'open", "SSSSS")
+    assert next_is(@&st, "x/y/z", ".....")
+    0
+
+[[test]]
+fn test_a_trailing_backslash_continues_a_string() -> i32
+    var st = line_state_new()
+    assert next_is(@&st, "s = 'one \\", "....SSSSSE")
+    assert next_is(@&st, "two' + 1", "SSSS...N")
+    let fresh = line_state_new()
+    assert st.eq(@fresh)
+    0
+
+[[test]]
+fn test_a_template_and_its_substitutions() -> i32
+    assert shape_is("`a ${b + 1} c`", "SSSEE....NESSS")
+    assert shape_is("`\\`${x}\\n`", "SEEEE.EEES")
+    assert shape_is("`$ {x} $`", "SSSSSSSSS")
+    0
+
+[[test]]
+fn test_a_template_spans_lines() -> i32
+    var st = line_state_new()
+    assert next_is(@&st, "html = `<p>", ".......SSSS")
+    assert next_is(@&st, "  ${name}</p>", "SSEE....ESSSS")
+    assert next_is(@&st, "` + 1", "S...N")
+    let fresh = line_state_new()
+    assert st.eq(@fresh)
+    0
+
+[[test]]
+fn test_a_substitution_spans_lines() -> i32
+    var st = line_state_new()
+    assert next_is(@&st, "`a ${f({", "SSSEE...")
+    assert next_is(@&st, "  k: 'v' }", ".....SSS..")
+    assert next_is(@&st, ")} b`", ".ESSS")
+    let fresh = line_state_new()
+    assert st.eq(@fresh)
+    0
+
+[[test]]
+fn test_templates_nest_inside_substitutions() -> i32
+    assert shape_is("`a ${`b ${c} d`} e`", "SSSEESSSEE.ESSSESSS")
+    assert shape_is("`${ {a: 1}.a }`", "SEE.....N....ES")
+    0
+
+# ============================================================================
+# Regex literals
+# ============================================================================
+
+[[test]]
+fn test_a_regex_after_an_operator_or_a_keyword() -> i32
+    assert shape_is("x = /ab+c/gi.test(s)", "....SSSSSSSS........")
+    assert shape_is("return /a\\/b/", "KKKKKK.SSSSSS")
+    assert shape_is("f(/[/]/, typeof /x/)", "..SSSSS..KKKKKK.SSS.")
+    assert shape_is("/^#!/", "SSSSS")
+    0
+
+[[test]]
+fn test_a_slash_after_an_operand_divides() -> i32
+    assert shape_is("a / b / c", ".........")
+    assert shape_is("f(x) / 2 / g[1] / 3", ".......N.....N....N")
+    assert shape_is("n++ / 2 / 1", "......N...N")
+    assert shape_is("this / 2 / 4", "KKKK...N...N")
+    0
+
+[[test]]
+fn test_a_regex_never_spans_lines() -> i32
+    # No closing `/` on the line: the `/` divides.
+    assert shape_is("x = /abc", "........")
+    0
+
+# ============================================================================
+# Comments
+# ============================================================================
+
+[[test]]
+fn test_line_comments() -> i32
+    assert shape_is("x = 1 // one 'two'", "....N.############")
+    assert shape_is("a / b // c", "......####")
+    0
+
+[[test]]
+fn test_a_block_comment_on_one_line() -> i32
+    assert shape_is("a /* b */ + /**/ 1", "..#######...####.N")
+    0
+
+[[test]]
+fn test_a_block_comment_spans_lines() -> i32
+    var st = line_state_new()
+    assert next_is(@&st, "x = 1 /* one", "....N.######")
+    assert next_is(@&st, "", "")
+    assert next_is(@&st, "  `two` */ 'three'", "##########.SSSSSSS")
+    let fresh = line_state_new()
+    assert st.eq(@fresh)
+    0
+
+[[test]]
+fn test_a_shebang_line_is_a_comment() -> i32
+    assert shape_is("#!/usr/bin/env node", "###################")
+    0
