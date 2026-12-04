@@ -5,6 +5,11 @@
 # damaged regions: the background, then each visible surface bottom to top,
 # sampled through the inverse of its transform. The server owns the
 # surfaces' pixels; the scene holds only a view of them.
+#
+# A surface the WM puts on a desktop is drawn only while that desktop is
+# shown, through the desktop's own transform and alpha: a desktop is a
+# subtree a switch moves as one. A surface on no desktop (a layer, the
+# cursor) is drawn on every desktop and never moves with one.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -12,6 +17,7 @@ import ritzlib.span { Span }
 import types.rect { Rect }
 import compositor.damage { DamageTracker }
 import backend.scanout { Scanout }
+import prismd.protocol { DESKTOP_COUNT }
 import prismd.transform { Mat4, Point2 }
 
 # What a damaged region is repainted with before the surfaces in it.
@@ -59,14 +65,32 @@ impl Surface
             return None
         Some(self.pixels.get(idx))
 
-# A surface on the screen: its client id, where it sits, and whether it
-# takes part in the frame.
+# A surface on the screen: its client id, where it sits, the desktop it
+# belongs to (None: every desktop), and whether it takes part in the frame.
 pub struct SceneNode
     id: u64
     surface: Surface
     transform: Mat4
     z: i64
     visible: bool
+    desktop: Option<i64>
+
+# How one desktop's subtree is drawn: the transform applied after each of
+# its surfaces' own, its alpha, and whether it is drawn at all.
+struct DesktopView
+    transform: Mat4
+    alpha: f32
+    shown: bool
+
+impl DesktopView
+    # At rest: in place and opaque, shown or not.
+    fn at_rest(shown: bool) -> DesktopView
+        DesktopView { transform: Mat4.identity(), alpha: 1.0, shown: shown }
+
+# Where a node is drawn this frame and how opaque it is.
+struct Placement
+    transform: Mat4
+    alpha: f32
 
 # The screen, its surfaces and the damage pending for the next frame.
 pub struct Scene
@@ -76,6 +100,8 @@ pub struct Scene
     damage: DamageTracker
     focus: Option<u64>
     next_id: u64
+    desktops: Vec<DesktopView>
+    active: i64
 
 impl Scene
     # An empty screen. The first composite repaints all of it.
@@ -84,6 +110,9 @@ impl Scene
         let h: i64 = if height < 0 then 0 else height
         var damage: DamageTracker = DamageTracker.new(w as u32, h as u32)
         damage.damage_all()
+        var desktops: Vec<DesktopView> = vec_new<DesktopView>()
+        for i in 0..DESKTOP_COUNT
+            desktops.push(DesktopView.at_rest(i == 0))
         Scene {
             width: w,
             height: h,
@@ -91,6 +120,8 @@ impl Scene
             damage: damage,
             focus: None,
             next_id: 1,
+            desktops: desktops,
+            active: 0,
         }
 
     pub fn width(self: @Scene) -> i64
@@ -116,6 +147,7 @@ impl Scene
             transform: transform,
             z: z,
             visible: true,
+            desktop: None,
         }
         var i: i64 = 0
         while i < self.nodes.len() and self.nodes.get(i).z <= z
@@ -194,9 +226,12 @@ impl Scene
         while i > 0
             i -= 1
             let node: SceneNode = self.nodes.get(i)
-            if not node.visible
+            if not self.takes_input(node.id)
                 continue
-            let b: Rect = node_bounds(@node.surface, @node.transform)
+            let placed: Placement = match self.placement(@node)
+                Some(p) => p
+                None => continue
+            let b: Rect = node_bounds(@node.surface, @placed.transform)
             if x >= b.x as i64 and y >= b.y as i64 and
                x < b.right() as i64 and y < b.bottom() as i64
                 return Some(node.id)
@@ -235,6 +270,75 @@ impl Scene
                 let node: SceneNode = self.nodes.get(i)
                 self.add_damage(node_bounds(@node.surface, @node.transform))
                 true
+            None => false
+
+    # Put `id` on `desktop`, so it is drawn only while that desktop is
+    # shown. False when no such surface is in the scene or `desktop` is not
+    # one of 0..DESKTOP_COUNT.
+    pub fn set_desktop(self: @&Scene, id: u64, desktop: i64) -> bool
+        if desktop < 0 or desktop >= DESKTOP_COUNT
+            return false
+        match self.index_of(id)
+            Some(i) =>
+                let node: *SceneNode = self.nodes.get_ptr(i)
+                node.desktop = Some(desktop)
+                self.damage.damage_all()
+                true
+            None => false
+
+    # The desktop shown and taking input, 0 for desktop 1.
+    pub fn active_desktop(self: @Scene) -> i64
+        self.active
+
+    # Show `desktop` alone, at rest, and make it the active one. The focus
+    # is dropped if it was on a surface of a desktop now hidden. A desktop
+    # outside 0..DESKTOP_COUNT is ignored.
+    pub fn show_desktop(self: @&Scene, desktop: i64)
+        if desktop < 0 or desktop >= DESKTOP_COUNT
+            return
+        for i in 0..DESKTOP_COUNT
+            self.desktops.set(i, DesktopView.at_rest(i == desktop))
+        self.active = desktop
+        match self.focus
+            Some(id) =>
+                if not self.takes_input(id)
+                    self.focus = None
+            None => pass
+        self.damage.damage_all()
+
+    # Draw `desktop`'s subtree through `transform` at `alpha`, beside
+    # whatever else is shown: one frame of a switch. The active desktop does
+    # not change. A desktop outside 0..DESKTOP_COUNT is ignored.
+    pub fn set_desktop_view(self: @&Scene, desktop: i64, transform: @Mat4, alpha: f32)
+        if desktop < 0 or desktop >= DESKTOP_COUNT
+            return
+        self.desktops.set(desktop, DesktopView { transform: *transform, alpha: alpha, shown: true })
+        self.damage.damage_all()
+
+    # Where `node` is drawn this frame, or None when it is hidden or its
+    # desktop is not shown.
+    fn placement(self: @Scene, node: @SceneNode) -> Option<Placement>
+        if not node.visible
+            return None
+        match node.desktop
+            Some(desktop) =>
+                let view: DesktopView = self.desktops.get(desktop)
+                if not view.shown
+                    return None
+                Some(Placement {
+                    transform: view.transform.multiply(@node.transform),
+                    alpha: view.alpha,
+                })
+            None => Some(Placement { transform: node.transform, alpha: 1.0 })
+
+    # True when `id` is on no desktop or on the active one: it may take a
+    # pointer or the keyboard.
+    fn takes_input(self: @Scene, id: u64) -> bool
+        match self.index_of(id)
+            Some(i) =>
+                match self.nodes.get(i).desktop
+                    Some(desktop) => desktop == self.active
+                    None => true
             None => false
 
     fn index_of(self: @Scene, id: u64) -> Option<i64>
@@ -277,26 +381,31 @@ fn composite_region<S: Scanout>(scene: @&Scene, out: @&S, rect: Rect)
                   rect.width as i64, rect.height as i64, BACKGROUND)
     for i in 0..scene.nodes.len()
         let node: SceneNode = scene.nodes.get(i)
-        if node.visible
-            blit_node(out, @node, rect)
+        match scene.placement(@node)
+            Some(placed) => blit_node(out, @node.surface, @placed, rect)
+            None => pass
 
-fn blit_node<S: Scanout>(out: @&S, node: @SceneNode, rect: Rect)
-    let bounds: Rect = node_bounds(@node.surface, @node.transform)
+fn blit_node<S: Scanout>(out: @&S, surface: @Surface, placed: @Placement, rect: Rect)
+    if placed.alpha <= 0.0
+        return
+    let bounds: Rect = node_bounds(surface, @placed.transform)
     let clip: Rect = rect.intersection(bounds)
     if clip.is_empty()
         return
-    let inv: Mat4 = match node.transform.invert_2d()
+    let inv: Mat4 = match placed.transform.invert_2d()
         Some(m) => m
         None => return
-    let width: f32 = node.surface.width as f32
-    let height: f32 = node.surface.height as f32
+    let width: f32 = surface.width as f32
+    let height: f32 = surface.height as f32
+    let fade: u32 = if placed.alpha >= 1.0 then OPAQUE_ALPHA else (placed.alpha * 255.0) as u32
+    let opaque: bool = surface.opaque and fade == OPAQUE_ALPHA
     for sy in clip.y as i64..clip.bottom() as i64
         for sx in clip.x as i64..clip.right() as i64
             let p = inv.apply_xy(sx as f32 + 0.5, sy as f32 + 0.5)
             if p.x < 0.0 or p.y < 0.0 or p.x >= width or p.y >= height
                 continue
-            match node.surface.pixel(p.x as i64, p.y as i64)
-                Some(src) => blit_pixel(out, sx, sy, src, node.surface.opaque)
+            match surface.pixel(p.x as i64, p.y as i64)
+                Some(src) => blit_pixel(out, sx, sy, faded(src, fade), opaque)
                 None => continue
 
 # One premultiplied RGBA8888 source pixel over the scanout's pixel.
@@ -313,6 +422,23 @@ fn blit_pixel<S: Scanout>(out: @&S, x: i64, y: i64, src: u32, opaque: bool)
     let g: u32 = min_u32(((src >> 8) & 0xFF) + ((bg >> 8) & 0xFF) * keep / 255)
     let b: u32 = min_u32(((src >> 16) & 0xFF) + (bg & 0xFF) * keep / 255)
     out.put(x, y, (r << 16) | (g << 8) | b)
+
+# The alpha of an opaque pixel, and of a desktop not fading.
+const OPAQUE_ALPHA: u32 = 255
+
+# Premultiplied `px` at `alpha` out of 255 of its strength: every channel
+# scales, because premultiplied colour already carries the pixel's alpha.
+fn faded(px: u32, alpha: u32) -> u32
+    if alpha >= OPAQUE_ALPHA
+        return px
+    scaled_channel(px, 0, alpha) | scaled_channel(px, 8, alpha) |
+        scaled_channel(px, 16, alpha) | scaled_channel(px, 24, alpha)
+
+# The 8-bit channel of `px` at `shift`, scaled to `alpha` out of 255 and
+# left in place.
+fn scaled_channel(px: u32, shift: u32, alpha: u32) -> u32
+    let channel: u32 = (px >> shift) & 0xFF
+    (channel * alpha / OPAQUE_ALPHA) << shift
 
 # Premultiplied RGBA8888 to the scanout's 0x00RRGGBB.
 fn rgb_of(px: u32) -> u32

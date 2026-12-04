@@ -1,0 +1,272 @@
+# prismd/switch: the desktop switch the window manager asks for, and the
+# motion prismd plays for it.
+#
+# The WM sends SwitchTo(desktop, transition). prismd moves the outgoing
+# desktop's subtree and the incoming one through their 4x4 transforms and
+# alpha, a 2D slide, a cross-fade or both, until only the incoming desktop
+# is drawn. A later transition (the carousel) is another motion on the same
+# transforms, so it needs no change to the wire.
+
+import ritzlib.option { Option }
+
+import prismd.protocol { DESKTOP_COUNT, ClientOp, Control }
+import prismd.scene { Scene }
+import prismd.transform { Mat4 }
+
+# How many frames an animated switch takes: a fifth of a second at 60 Hz.
+pub const SWITCH_FRAMES: i64 = 12
+
+# The edge the incoming desktop enters from, in SwitchTo's `c` numbering.
+pub enum SlideDir: u32
+    FromLeft = 0
+    FromRight = 1
+    FromTop = 2
+    FromBottom = 3
+
+# How a desktop switch animates.
+pub enum Transition
+    Instant             # show the desktop at once
+    Fade
+    Slide(SlideDir)
+    SlideFade(SlideDir)
+
+# A transition's kind, in SwitchTo's `b` numbering.
+enum TransitionKind: u32
+    Instant = 0
+    Fade = 1
+    Slide = 2
+    SlideFade = 3
+
+impl Transition
+    # The kind's wire number, SwitchTo's `b` field.
+    fn kind_code(self: Transition) -> u32
+        let kind: TransitionKind = match self
+            Instant => TransitionKind.Instant
+            Fade => TransitionKind.Fade
+            Slide(_) => TransitionKind.Slide
+            SlideFade(_) => TransitionKind.SlideFade
+        kind as u32
+
+    # The slide edge's wire number, SwitchTo's `c` field; 0 when it does not
+    # slide.
+    fn edge_code(self: Transition) -> u32
+        match self
+            Slide(dir) => dir as u32
+            SlideFade(dir) => dir as u32
+            Instant => 0
+            Fade => 0
+
+    # The transition `kind` and `edge` name, or None when either is unknown.
+    fn from_codes(kind: u32, edge: u32) -> Option<Transition>
+        match TransitionKind.from(kind)?
+            TransitionKind.Instant => Some(Transition.Instant)
+            TransitionKind.Fade => Some(Transition.Fade)
+            TransitionKind.Slide => Some(Transition.Slide(SlideDir.from(edge)?))
+            TransitionKind.SlideFade => Some(Transition.SlideFade(SlideDir.from(edge)?))
+
+    # True for the same transition, edge included.
+    pub fn same(self: Transition, other: Transition) -> bool
+        self.kind_code() == other.kind_code() and self.edge_code() == other.edge_code()
+
+# The message the WM sends prismd: show `desktop`, animated by `transition`.
+pub struct SwitchTo
+    desktop: i64
+    transition: Transition
+
+impl SwitchTo
+    # A switch to `desktop`, 0 for desktop 1, animated by `transition`.
+    pub fn new(desktop: i64, transition: Transition) -> SwitchTo
+        SwitchTo { desktop: desktop, transition: transition }
+
+    # The desktop to show, 0 for desktop 1.
+    pub fn desktop(self: @SwitchTo) -> i64
+        self.desktop
+
+    # How the switch animates.
+    pub fn transition(self: @SwitchTo) -> Transition
+        self.transition
+
+    # The control message that carries this switch.
+    pub fn control(self: @SwitchTo) -> Control
+        Control.new(
+            ClientOp.SwitchTo.code(), self.desktop as u32,
+            self.transition.kind_code(), self.transition.edge_code(), 0, 0)
+
+    # The switch `control` carries, or None when it is another op, names a
+    # desktop past DESKTOP_COUNT or a transition prismd does not know.
+    pub fn from_control(control: @Control) -> Option<SwitchTo>
+        if control.op != ClientOp.SwitchTo.code()
+            return None
+        if control.a as i64 >= DESKTOP_COUNT
+            return None
+        match Transition.from_codes(control.b, control.c)
+            Some(transition) => Some(SwitchTo.new(control.a as i64, transition))
+            None => None
+
+# The message that puts a surface on a desktop: prismd draws it only while
+# that desktop is shown, and moves it with the desktop in a switch.
+pub struct SetDesktop
+    surface: u32
+    desktop: i64
+
+impl SetDesktop
+    # Put `surface` on `desktop`, 0 for desktop 1.
+    pub fn new(surface: u32, desktop: i64) -> SetDesktop
+        SetDesktop { surface: surface, desktop: desktop }
+
+    # The surface, as the wire numbers it.
+    pub fn surface(self: @SetDesktop) -> u32
+        self.surface
+
+    # The desktop, 0 for desktop 1.
+    pub fn desktop(self: @SetDesktop) -> i64
+        self.desktop
+
+    # The control message that carries this assignment.
+    pub fn control(self: @SetDesktop) -> Control
+        Control.new(ClientOp.SetDesktop.code(), self.surface, self.desktop as u32, 0, 0, 0)
+
+    # The assignment `control` carries, or None when it is another op or
+    # names a desktop past DESKTOP_COUNT.
+    pub fn from_control(control: @Control) -> Option<SetDesktop>
+        if control.op != ClientOp.SetDesktop.code() or control.b as i64 >= DESKTOP_COUNT
+            return None
+        Some(SetDesktop.new(control.a, control.b as i64))
+
+# Where the two desktops are, and how opaque, at one point of a transition.
+pub struct Motion
+    outgoing: Mat4
+    incoming: Mat4
+    outgoing_alpha: f32
+    incoming_alpha: f32
+
+impl Motion
+    # The motion of `transition` at `progress` (clamped to 0..1) on a
+    # `width` by `height` screen. The incoming desktop slides from its edge
+    # to the origin while the outgoing one leaves by the opposite edge; a
+    # fade takes the incoming alpha from 0 to 1 and the outgoing back.
+    pub fn at(transition: Transition, progress: f32, width: f32, height: f32) -> Motion
+        let t: f32 = clamp_unit(progress)
+        match transition
+            Instant => Motion.of(Mat4.identity(), Mat4.identity(), 0.0, 1.0)
+            Fade => Motion.of(Mat4.identity(), Mat4.identity(), 1.0 - t, t)
+            Slide(dir) =>
+                let out: Mat4 = leaving(dir, t, width, height)
+                Motion.of(out, entering(dir, t, width, height), 1.0, 1.0)
+            SlideFade(dir) =>
+                let out: Mat4 = leaving(dir, t, width, height)
+                Motion.of(out, entering(dir, t, width, height), 1.0 - t, t)
+
+    fn of(outgoing: Mat4, incoming: Mat4, outgoing_alpha: f32, incoming_alpha: f32) -> Motion
+        Motion {
+            outgoing: outgoing,
+            incoming: incoming,
+            outgoing_alpha: outgoing_alpha,
+            incoming_alpha: incoming_alpha,
+        }
+
+    # The outgoing desktop's transform.
+    pub fn outgoing(self: @Motion) -> Mat4
+        self.outgoing
+
+    # The incoming desktop's transform.
+    pub fn incoming(self: @Motion) -> Mat4
+        self.incoming
+
+    # The outgoing desktop's alpha, 0 transparent to 1 opaque.
+    pub fn outgoing_alpha(self: @Motion) -> f32
+        self.outgoing_alpha
+
+    # The incoming desktop's alpha.
+    pub fn incoming_alpha(self: @Motion) -> f32
+        self.incoming_alpha
+
+# The offset of the edge a slide enters from: a whole screen away along
+# its axis, negative for the left and top edges.
+fn edge_offset(dir: SlideDir, width: f32, height: f32) -> Point
+    match dir
+        FromLeft => Point { x: -width, y: 0.0 }
+        FromRight => Point { x: width, y: 0.0 }
+        FromTop => Point { x: 0.0, y: -height }
+        FromBottom => Point { x: 0.0, y: height }
+
+struct Point
+    x: f32
+    y: f32
+
+fn entering(dir: SlideDir, t: f32, width: f32, height: f32) -> Mat4
+    let edge: Point = edge_offset(dir, width, height)
+    let left: f32 = 1.0 - t
+    Mat4.translation(edge.x * left, edge.y * left, 0.0)
+
+fn leaving(dir: SlideDir, t: f32, width: f32, height: f32) -> Mat4
+    let edge: Point = edge_offset(dir, width, height)
+    Mat4.translation(-edge.x * t, -edge.y * t, 0.0)
+
+fn clamp_unit(x: f32) -> f32
+    if x < 0.0
+        return 0.0
+    if x > 1.0
+        return 1.0
+    x
+
+# One desktop switch playing on a scene.
+pub struct Switch
+    from: i64
+    to: i64
+    transition: Transition
+    frame: i64
+    running: bool
+
+impl Switch
+    # Start `message` on `scene`. An instant switch, or a switch to the
+    # desktop already shown, is over before it starts; any other draws both
+    # desktops at the transition's first frame.
+    pub fn begin(scene: @&Scene, message: SwitchTo) -> Switch
+        let from: i64 = scene.active_desktop()
+        var switch: Switch = Switch {
+            from: from,
+            to: message.desktop,
+            transition: message.transition,
+            frame: 0,
+            running: false,
+        }
+        if message.desktop == from or message.transition.same(Transition.Instant)
+            scene.show_desktop(message.desktop)
+            return switch
+        switch.running = true
+        switch.step(scene, 0.0)
+        switch
+
+    # A switch with nothing to play: what the server holds between switches.
+    pub fn idle() -> Switch
+        Switch {
+            from: 0,
+            to: 0,
+            transition: Transition.Instant,
+            frame: 0,
+            running: false,
+        }
+
+    # True until the incoming desktop is shown alone.
+    pub fn running(self: @Switch) -> bool
+        self.running
+
+    # Put both desktops where the transition has them at `progress`; at 1
+    # or past it, show the incoming desktop alone and end the switch.
+    pub fn step(self: @&Switch, scene: @&Scene, progress: f32)
+        if not self.running
+            return
+        if progress >= 1.0
+            scene.show_desktop(self.to)
+            self.running = false
+            return
+        let motion: Motion = Motion.at(
+            self.transition, progress, scene.width() as f32, scene.height() as f32)
+        scene.set_desktop_view(self.from, @motion.outgoing, motion.outgoing_alpha)
+        scene.set_desktop_view(self.to, @motion.incoming, motion.incoming_alpha)
+
+    # The next of SWITCH_FRAMES frames.
+    pub fn advance(self: @&Switch, scene: @&Scene)
+        self.frame += 1
+        self.step(scene, self.frame as f32 / SWITCH_FRAMES as f32)
