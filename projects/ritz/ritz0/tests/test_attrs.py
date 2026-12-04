@@ -389,5 +389,79 @@ const COMMON_CONST: i32 = 42
         assert sys_exit.get_attr_value('target_os') == 'harland'
 
 
+def _parse(source: str) -> rast.Module:
+    return Parser(tokenize(source)).parse_module()
+
+
+GATED_IMPLS = """
+struct Probe
+    x: i32
+
+[[target_os = "linux"]]
+impl Probe
+    fn code(self: @Probe) -> i32
+        1
+
+[[target_os = "harland"]]
+impl Probe
+    fn code(self: @Probe) -> i32
+        2
+
+impl Probe
+    [[target_arch = "x86_64"]]
+    fn arch(self: @Probe) -> i32
+        3
+
+    [[target_arch = "aarch64"]]
+    fn arch(self: @Probe) -> i32
+        4
+
+    fn common(self: @Probe) -> i32
+        5
+"""
+
+
+class TestImplAttrs:
+    """LANGUAGE_SPEC §17: a target gate on an impl, a fn's attributes on a
+    method."""
+
+    def test_target_gates_parse_on_impl(self):
+        impls = [i for i in _parse(GATED_IMPLS).items if isinstance(i, rast.ImplBlock)]
+        assert [i.get_attr_value('target_os') for i in impls] == ['linux', 'harland', None]
+
+    @pytest.mark.parametrize("attr, refused", [
+        ('[[packed]]', "attribute 'packed' applies to struct items, not impl"),
+        ('[[inline]]', "attribute 'inline' applies to fn items, not impl"),
+    ])
+    def test_non_target_attrs_refused_on_impl(self, attr, refused):
+        with pytest.raises(Exception, match=refused):
+            _parse(f"struct P\n    x: i32\n\n{attr}\nimpl P\n    fn f(self: @P) -> i32\n        0\n")
+
+    @pytest.mark.parametrize("attr, name", [
+        ("test", "test"), ("bench", "bench"), ("fuzz", "fuzz"), ("naked", "naked"),
+        ('callconv = "win64"', "callconv"),
+    ])
+    def test_free_fn_attrs_refused_on_method(self, attr, name):
+        # A test, benchmark or fuzz target was accepted on a method and left
+        # out of the table; a method's ABI is the compiler's.
+        with pytest.raises(Exception, match=f"attribute '{name}' applies to free fns, not methods"):
+            _parse(f"struct P\n    x: i32\n\nimpl P\n    [[{attr}]]\n    fn t() -> i32\n        0\n")
+
+    @pytest.mark.parametrize("os, arch, code_impl, arch_kept", [
+        ('linux', 'x86_64', 'linux', 'x86_64'),
+        ('harland', 'aarch64', 'harland', 'aarch64'),
+    ])
+    def test_filter_drops_other_targets_impls_and_methods(self, os, arch, code_impl, arch_kept):
+        from ritz0 import _filter_by_target_os
+        module = _parse(GATED_IMPLS)
+        impls = [i for i in _filter_by_target_os(module, os, arch).items
+                 if isinstance(i, rast.ImplBlock)]
+        assert [i.get_attr_value('target_os') for i in impls] == [code_impl, None]
+        assert [(m.name, m.get_attr_value('target_arch')) for m in impls[1].methods] == \
+            [('arch', arch_kept), ('common', None)]
+        # The parsed module is left whole: filtering builds new blocks.
+        assert len(module.items[3].methods) == 3
+
+
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])

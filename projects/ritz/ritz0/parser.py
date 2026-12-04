@@ -123,9 +123,10 @@ ATTRS = {
     # LANGUAGE_SPEC §17.1 (AGAST #1869): a fn that may `assert`, reporting
     # the calling [[test]] fn's location.
     "test_helper": (False, ("fn",)),
-    "target_os": (True, ("fn", "struct", "const")),
+    # On an `impl`, the whole block exists only for that target.
+    "target_os": (True, ("fn", "struct", "const", "impl")),
     # LANGUAGE_SPEC §17.2 (AGAST #4117): the item exists only for one arch.
-    "target_arch": (True, ("fn", "struct", "const")),
+    "target_arch": (True, ("fn", "struct", "const", "impl")),
     "packed": (False, ("struct",)),
     "naked": (False, ("fn",)),
     "inline": (False, ("fn",)),
@@ -138,6 +139,10 @@ ATTRS = {
     # discarded (emitter_llvmlite.py _reject_discarded_must_use).
     "must_use": (False, ("fn",)),
 }
+
+# A free fn's attributes a method refuses: the test tables list free fns
+# (§17.1), and a method's ABI is the compiler's.
+METHOD_REFUSED_ATTRS = ("test", "bench", "fuzz", "naked", "callconv")
 
 # `[[callconv = "<name>"]]` values. "c" is the default, written out.
 CALLCONVS = ("c", "win64")
@@ -3060,8 +3065,11 @@ class Parser:
 
         methods = []
         while not self._at(TokenType.DEDENT, TokenType.EOF):
-            # Parse any attributes on the method
             attrs = self.parse_attrs()
+            for attr in attrs:
+                if attr.name in METHOD_REFUSED_ATTRS:
+                    raise ParseError(
+                        f"attribute '{attr.name}' applies to free fns, not methods", attr.span)
             # Check for pub fn in impl block
             method_start = self._current().span
             method_is_pub = False
@@ -3190,11 +3198,12 @@ class Parser:
                 raise ParseError("Attributes not allowed on traits (yet)", self._current().span)
             return self.parse_trait(is_pub=is_pub)
         if self._at(TokenType.IMPL):
-            if attrs:
-                raise ParseError("Attributes not allowed on impl blocks (yet)", self._current().span)
+            self._check_attrs_apply(attrs, "impl")
             if is_pub:
                 raise ParseError("'pub' not allowed on impl blocks (use 'pub' on individual methods)", self._current().span)
-            return self.parse_impl()
+            block = self.parse_impl()
+            block.attrs = attrs
+            return block
         if self._at(TokenType.STATIC_ASSERT):
             if attrs:
                 raise ParseError("Attributes not allowed on static_assert", self._current().span)

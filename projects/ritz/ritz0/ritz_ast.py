@@ -1227,10 +1227,19 @@ class ImplBlock(Item):
     type_params: List[str] = field(default_factory=list)  # e.g., ["T"] for impl<T>
     impl_type: Optional[Type] = None  # Full type with args, e.g., Box<T>
     type_param_bounds: dict = field(default_factory=dict)  # Trait bounds
+    # [[target_os]] / [[target_arch]]: the block exists only on that target.
+    attrs: List[Attr] = field(default_factory=list)
 
     def get_bounds(self, param: str) -> List[str]:
         """Get trait bounds for a type parameter."""
         return self.type_param_bounds.get(param, [])
+
+    def get_attr_value(self, name: str) -> Optional[str]:
+        """The value of a key-value attribute like [[target_os = "linux"]]."""
+        for a in self.attrs:
+            if a.name == name and a.value is not None:
+                return a.value
+        return None
 
 
 @dataclass

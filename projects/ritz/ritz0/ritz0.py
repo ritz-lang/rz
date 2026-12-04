@@ -15,6 +15,7 @@ Compilation Model:
     - Linking is a separate step (use llc + ld)
 """
 
+import copy
 import os
 import sys
 import argparse
@@ -130,7 +131,7 @@ def _filter_by_target_os(module: rast.Module, target_os: str,
     value matches the current target_os; the same goes for [[target_arch]]
     against target_arch.  An item carrying both must satisfy both
     (LANGUAGE_SPEC §17.2, AGAST #4117).  Items without an attribute are
-    always included.
+    always included.  An impl block's methods are filtered the same way.
 
     Args:
         module: The module to filter
@@ -141,17 +142,24 @@ def _filter_by_target_os(module: rast.Module, target_os: str,
     Returns:
         A new module with only matching items
     """
+    def on_target(item) -> bool:
+        if not hasattr(item, 'get_attr_value'):
+            return True
+        item_target_os = item.get_attr_value('target_os')
+        if item_target_os is not None and item_target_os != target_os:
+            return False
+        item_target_arch = item.get_attr_value('target_arch')
+        return (target_arch is None or item_target_arch is None
+                or item_target_arch == target_arch)
+
     filtered_items = []
     for item in module.items:
-        # Check if item has a target attribute via get_attr_value method
-        if hasattr(item, 'get_attr_value'):
-            item_target_os = item.get_attr_value('target_os')
-            if item_target_os is not None and item_target_os != target_os:
-                continue
-            item_target_arch = item.get_attr_value('target_arch')
-            if (target_arch is not None and item_target_arch is not None
-                    and item_target_arch != target_arch):
-                continue
+        if not on_target(item):
+            continue
+        if isinstance(item, rast.ImplBlock) and not all(map(on_target, item.methods)):
+            # A gated method goes with its target; the parsed block stays whole.
+            item = copy.copy(item)
+            item.methods = [m for m in item.methods if on_target(m)]
         filtered_items.append(item)
 
     # Create new module with filtered items

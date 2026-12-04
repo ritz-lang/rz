@@ -359,6 +359,66 @@ def test_inline_family_reaches_generic_instances(request, tmp_path, compiler):
     assert not re.search(r"inline", attrs_of("plain")), attrs_of("plain")
 
 
+# LANGUAGE_SPEC §17: a method takes a fn's inline-family attributes, in an
+# inherent impl and in each instance of a generic one.
+METHOD_INLINE = """\
+struct Gauge
+    v: i64
+
+impl Gauge
+    [[inline]]
+    fn hint(self: @Gauge) -> i64
+        self.v
+
+    [[always_inline]]
+    fn always(self: @Gauge) -> i64
+        self.v
+
+    [[noinline]]
+    fn never(self: @Gauge) -> i64
+        self.v
+
+    fn plain(self: @Gauge) -> i64
+        self.v
+
+struct Cell<T>
+    v: T
+
+impl<T> Cell<T>
+    [[noinline]]
+    fn get(self: @Cell<T>) -> T
+        self.v
+
+fn main() -> i32
+    let g = Gauge { v: 1 }
+    let c = Cell<i64> { v: 2 }
+    (g.hint() + g.always() + g.never() + g.plain() + c.get()) as i32
+"""
+
+
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
+def test_inline_family_reaches_methods(request, tmp_path, compiler):
+    _need(compiler, request)
+    ir = _ir(compiler, tmp_path, METHOD_INLINE)
+
+    def attrs_of(name):
+        # Each compiler mangles the symbol its own way; it holds `name`.
+        lines = [m.group(0) for m in re.finditer(
+            rf'^define [^@]*@"?[\w$.]*{name}[\w$.]*"?\(.*$', ir, re.M)]
+        assert len(lines) == 1, f"{compiler}: defines of {name}: {lines}"
+        text = lines[0]
+        for g in re.findall(r"#(\d+)", lines[0]):
+            m = re.search(rf"^attributes #{g} = \{{(.*)\}}", ir, re.M)
+            text += " " + (m.group(1) if m else "")
+        return text
+
+    assert re.search(r"\binlinehint\b", attrs_of("Gauge_hint")), attrs_of("Gauge_hint")
+    assert re.search(r"\balwaysinline\b", attrs_of("Gauge_always")), attrs_of("Gauge_always")
+    assert re.search(r"\bnoinline\b", attrs_of("Gauge_never")), attrs_of("Gauge_never")
+    assert not re.search(r"inline", attrs_of("Gauge_plain")), attrs_of("Gauge_plain")
+    assert re.search(r"\bnoinline\b", attrs_of("get")), attrs_of("get")
+
+
 # --- [[packed]] --------------------------------------------------------------
 
 PACKED = """\
