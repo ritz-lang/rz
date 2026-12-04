@@ -10,11 +10,13 @@ Cryptosec provides the cryptographic foundation for the Ritz ecosystem. It imple
 
 All implementations aim for constant-time execution to resist timing side-channel attacks. The library uses the `getrandom` syscall for cryptographically secure random number generation. SIMD acceleration via AES-NI and AVX2 is planned for hot paths.
 
-Cryptosec is also used by Goliath (content-addressable filesystem) for SHA-256 content hashing.
+Cryptosec is also used by Goliath (content-addressable filesystem) for content hashing.
 
 ## Features
 
 - SHA-256, SHA-384, SHA-512 hash functions
+- BLAKE2b-256 and BLAKE3-256, the block hashes behind the id-keyed hash API
+  (id 1 and id 2); BLAKE3 is freestanding for the Harland kernel
 - HMAC-SHA256, HMAC-SHA384
 - HKDF key derivation (RFC 5869)
 - AES-128-GCM and AES-256-GCM (AEAD)
@@ -60,6 +62,17 @@ var digest: [32]u8 = h.finish()
 
 # HMAC-SHA256 over slices.
 let mac: [32]u8 = hmac_sha256(key, message)
+```
+
+```ritz
+import cryptosec.hash { HASH_ID_BLAKE3, hash_256 }
+
+# A 256-bit digest under the algorithm a format's hash id names: id 1 is
+# BLAKE2b-256, id 2 is BLAKE3-256. An unknown id is refused.
+var digest: [32]u8
+match hash_256(HASH_ID_BLAKE3, payload, @digest)
+    Ok(_) => pass
+    Err(_) => return -1          # UnknownId or ShortOut
 ```
 
 ```ritz

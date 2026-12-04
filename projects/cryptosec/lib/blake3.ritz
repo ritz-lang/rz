@@ -1,0 +1,356 @@
+# lib/blake3.ritz - BLAKE3-256 (the default, unkeyed mode)
+#
+# A streaming BLAKE3 hasher: 1024-byte chunks, each compressed into a
+# 32-byte chaining value, merged pairwise in a binary tree whose shape is
+# fixed by the input length. The digest is the tree root's first 32 bytes.
+#
+# The hasher allocates nothing: the whole state is fixed-size, including the
+# 54-level chaining-value stack that covers every input a signed length can
+# hold. It imports only ritzlib's freestanding core, so the Harland kernel
+# can use it. Compression has no data-dependent branch or index, so the time
+# taken does not reveal the message.
+
+import ritzlib.endian { endian_read_u32_le }
+
+# ============================================================================
+# Constants
+# ============================================================================
+
+# BLAKE3 chunks are 1024 bytes, built from 64-byte blocks.
+const BLAKE3_CHUNK_LEN: i64 = 1024
+const BLAKE3_BLOCK_LEN: i64 = 64
+
+# The default output length, in bytes.
+const BLAKE3_DIGEST_LEN: i64 = 32
+
+# A signed input length cannot need more than 54 levels: 2^54 chunks is
+# already more than 2^63 bytes. The stack holds one chaining value per level.
+const BLAKE3_MAX_DEPTH: i64 = 54
+const BLAKE3_STACK_WORDS: i64 = BLAKE3_MAX_DEPTH * 8
+
+# Domain-separation flags. Only the first four are used by the default mode.
+const FLAG_CHUNK_START: u32 = 1
+const FLAG_CHUNK_END: u32 = 2
+const FLAG_PARENT: u32 = 4
+const FLAG_ROOT: u32 = 8
+
+# The SHA-256 initialisation vector, which BLAKE3 uses as its key.
+const BLAKE3_IV: [8]u32 = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+]
+
+# The message schedule, flattened: round r occupies entries r*16 .. r*16+15.
+# Row 0 is the identity; each later row permutes the previous one.
+const BLAKE3_MSG_SCHEDULE: [112]i64 = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8,
+    3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1,
+    10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6,
+    12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4,
+    9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7,
+    11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13,
+]
+
+# ============================================================================
+# The compression function
+# ============================================================================
+
+fn blake3_rotr(x: u32, n: u32) -> u32
+    (x >> n) | (x << (32 - n))
+
+# One G mixing call: four words of the state and two message words.
+fn blake3_g(v: @&[16]u32, a: i64, b: i64, c: i64, d: i64, x: u32, y: u32)
+    v[a] = v[a] +% v[b] +% x
+    v[d] = blake3_rotr(v[d] ^ v[a], 16)
+    v[c] = v[c] +% v[d]
+    v[b] = blake3_rotr(v[b] ^ v[c], 12)
+    v[a] = v[a] +% v[b] +% y
+    v[d] = blake3_rotr(v[d] ^ v[a], 8)
+    v[c] = v[c] +% v[d]
+    v[b] = blake3_rotr(v[b] ^ v[c], 7)
+
+# Compress `cv` with one 64-byte block into the full 16-word state. The
+# caller keeps the first eight words as the chaining value.
+fn blake3_compress(
+    cv: [8]u32,
+    block_words: [16]u32,
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [16]u32
+    var v: [16]u32
+    for i in 0..8
+        v[i] = cv[i]
+    for i in 0..4
+        v[8 + i] = BLAKE3_IV[i]
+    v[12] = counter as u32
+    v[13] = (counter >> 32) as u32
+    v[14] = block_len
+    v[15] = flags
+
+    for r in 0..7
+        let row: i64 = r * 16
+        blake3_g(@&v, 0, 4, 8, 12,
+                 block_words[BLAKE3_MSG_SCHEDULE[row]],
+                 block_words[BLAKE3_MSG_SCHEDULE[row + 1]])
+        blake3_g(@&v, 1, 5, 9, 13,
+                 block_words[BLAKE3_MSG_SCHEDULE[row + 2]],
+                 block_words[BLAKE3_MSG_SCHEDULE[row + 3]])
+        blake3_g(@&v, 2, 6, 10, 14,
+                 block_words[BLAKE3_MSG_SCHEDULE[row + 4]],
+                 block_words[BLAKE3_MSG_SCHEDULE[row + 5]])
+        blake3_g(@&v, 3, 7, 11, 15,
+                 block_words[BLAKE3_MSG_SCHEDULE[row + 6]],
+                 block_words[BLAKE3_MSG_SCHEDULE[row + 7]])
+        blake3_g(@&v, 0, 5, 10, 15,
+                 block_words[BLAKE3_MSG_SCHEDULE[row + 8]],
+                 block_words[BLAKE3_MSG_SCHEDULE[row + 9]])
+        blake3_g(@&v, 1, 6, 11, 12,
+                 block_words[BLAKE3_MSG_SCHEDULE[row + 10]],
+                 block_words[BLAKE3_MSG_SCHEDULE[row + 11]])
+        blake3_g(@&v, 2, 7, 8, 13,
+                 block_words[BLAKE3_MSG_SCHEDULE[row + 12]],
+                 block_words[BLAKE3_MSG_SCHEDULE[row + 13]])
+        blake3_g(@&v, 3, 4, 9, 14,
+                 block_words[BLAKE3_MSG_SCHEDULE[row + 14]],
+                 block_words[BLAKE3_MSG_SCHEDULE[row + 15]])
+
+    var out: [16]u32
+    for i in 0..8
+        out[i] = v[i] ^ v[i + 8]
+        out[i + 8] = v[i + 8] ^ cv[i]
+    out
+
+# The 16 little-endian words of `block`, whose unused tail is zero.
+fn blake3_block_words(block: [u8]) -> [16]u32
+    var words: [16]u32
+    for i in 0..16
+        words[i] = endian_read_u32_le(block, i * 4)
+    words
+
+# ============================================================================
+# Output nodes
+# ============================================================================
+
+# One node waiting to be hashed: its input chaining value, the block words,
+# and the parameters that give the node its place in the tree.
+struct Blake3Output
+    input_cv: [8]u32
+    block_words: [16]u32
+    counter: u64
+    block_len: u32
+    flags: u32
+
+impl Blake3Output
+    fn chaining_value(self: @Blake3Output) -> [8]u32
+        let compressed: [16]u32 = blake3_compress(
+            self.input_cv, self.block_words, self.counter, self.block_len, self.flags)
+        var cv: [8]u32
+        for i in 0..8
+            cv[i] = compressed[i]
+        cv
+
+    # Write `out.len` root bytes. Only the root node passes FLAG_ROOT.
+    fn root_bytes(self: @Blake3Output, out: [u8])
+        var block_counter: u64 = 0
+        var offset: i64 = 0
+        while offset < out.len
+            let compressed: [16]u32 = blake3_compress(
+                self.input_cv, self.block_words, block_counter, self.block_len,
+                self.flags | FLAG_ROOT)
+            var bytes: [64]u8
+            for i in 0..16
+                let word: u32 = compressed[i]
+                bytes[i * 4] = word as u8
+                bytes[i * 4 + 1] = (word >> 8) as u8
+                bytes[i * 4 + 2] = (word >> 16) as u8
+                bytes[i * 4 + 3] = (word >> 24) as u8
+            var take: i64 = out.len - offset
+            if take > BLAKE3_BLOCK_LEN
+                take = BLAKE3_BLOCK_LEN
+            for i in 0..take
+                out[offset + i] = bytes[i]
+            offset += take
+            block_counter += 1
+
+# The parent node of two chaining values.
+fn blake3_parent_output(left: [8]u32, right: [8]u32, key: [8]u32) -> Blake3Output
+    var block_words: [16]u32
+    for i in 0..8
+        block_words[i] = left[i]
+        block_words[i + 8] = right[i]
+    Blake3Output {
+        input_cv: key,
+        block_words: block_words,
+        counter: 0,
+        block_len: BLAKE3_BLOCK_LEN as u32,
+        flags: FLAG_PARENT,
+    }
+
+# ============================================================================
+# Chunk state
+# ============================================================================
+
+# One chunk being filled. `cv` is the chaining value after
+# `blocks_compressed` full blocks; `buf[0..buf_len]` is not compressed yet.
+struct Blake3Chunk
+    cv: [8]u32
+    chunk_counter: u64
+    buf: [64]u8
+    buf_len: i64
+    blocks_compressed: i64
+    flags: u32
+
+impl Blake3Chunk
+    fn new(key: [8]u32, chunk_counter: u64, flags: u32) -> Blake3Chunk
+        Blake3Chunk {
+            cv: key,
+            chunk_counter: chunk_counter,
+            buf: [0; 64],
+            buf_len: 0,
+            blocks_compressed: 0,
+            flags: flags,
+        }
+
+    fn length(self: @Blake3Chunk) -> i64
+        self.blocks_compressed * BLAKE3_BLOCK_LEN + self.buf_len
+
+    fn start_flag(self: @Blake3Chunk) -> u32
+        if self.blocks_compressed == 0
+            return FLAG_CHUNK_START
+        0
+
+    # Absorb `data`, compressing a full block only when another byte arrives.
+    fn update(self: @&Blake3Chunk, data: [u8])
+        var offset: i64 = 0
+        while offset < data.len
+            if self.buf_len == BLAKE3_BLOCK_LEN
+                let block: [u8] = @self.buf
+                let words: [16]u32 = blake3_block_words(block)
+                let compressed: [16]u32 = blake3_compress(
+                    self.cv, words, self.chunk_counter,
+                    BLAKE3_BLOCK_LEN as u32,
+                    self.flags | self.start_flag())
+                for i in 0..8
+                    self.cv[i] = compressed[i]
+                self.blocks_compressed += 1
+                self.buf_len = 0
+            let space: i64 = BLAKE3_BLOCK_LEN - self.buf_len
+            var take: i64 = data.len - offset
+            if take > space
+                take = space
+            for i in 0..take
+                self.buf[self.buf_len + i] = data[offset + i]
+            self.buf_len += take
+            offset += take
+
+    fn output(self: @Blake3Chunk) -> Blake3Output
+        var block: [64]u8 = [0; 64]
+        for i in 0..self.buf_len
+            block[i] = self.buf[i]
+        let block_view: [u8] = @block
+        Blake3Output {
+            input_cv: self.cv,
+            block_words: blake3_block_words(block_view),
+            counter: self.chunk_counter,
+            block_len: self.buf_len as u32,
+            flags: self.flags | self.start_flag() | FLAG_CHUNK_END,
+        }
+
+# ============================================================================
+# The hasher
+# ============================================================================
+
+# A completed BLAKE3 digest: exactly 32 bytes.
+pub struct Blake3Digest
+    bytes: [32]u8
+
+impl Blake3Digest
+    # The digest bytes.
+    pub fn as_slice(self: @Blake3Digest) -> [u8]
+        let all: [u8] = @self.bytes
+        all
+
+    # The digest length in bytes, always 32.
+    pub fn length(self: @Blake3Digest) -> i64
+        BLAKE3_DIGEST_LEN
+
+# A streaming BLAKE3 hasher. `update` may be called any number of times;
+# `finish` reads a copy of the state, so the hasher can keep absorbing.
+pub struct Blake3
+    chunk: Blake3Chunk
+    key: [8]u32
+    stack: [BLAKE3_STACK_WORDS]u32
+    stack_len: i64
+
+impl Blake3
+    # A hasher for the default, unkeyed 256-bit mode.
+    pub fn new() -> Blake3
+        Blake3 {
+            chunk: Blake3Chunk.new(BLAKE3_IV, 0, 0),
+            key: BLAKE3_IV,
+            stack: [0; BLAKE3_STACK_WORDS],
+            stack_len: 0,
+        }
+
+    # Absorb `data`. A full chunk is merged into the tree before the next
+    # byte arrives, so the final chunk is the one `finish` completes.
+    pub fn update(self: @&Blake3, data: [u8])
+        var offset: i64 = 0
+        while offset < data.len
+            if self.chunk.length() == BLAKE3_CHUNK_LEN
+                let finished: Blake3Output = self.chunk.output()
+                let cv: [8]u32 = finished.chaining_value()
+                let total_chunks: u64 = self.chunk.chunk_counter + 1
+                self.add_chunk_cv(cv, total_chunks)
+                self.chunk = Blake3Chunk.new(self.key, total_chunks, 0)
+            let space: i64 = BLAKE3_CHUNK_LEN - self.chunk.length()
+            var take: i64 = data.len - offset
+            if take > space
+                take = space
+            self.chunk.update(data[offset..offset + take])
+            offset += take
+
+    # The digest of everything absorbed so far.
+    pub fn finish(self: @Blake3) -> Blake3Digest
+        var output: Blake3Output = self.chunk.output()
+        var level: i64 = self.stack_len
+        while level > 0
+            level -= 1
+            let left: [8]u32 = self.stack_cv(level)
+            let right: [8]u32 = output.chaining_value()
+            output = blake3_parent_output(left, right, self.key)
+        var digest: Blake3Digest
+        let out: [u8] = @digest.bytes
+        output.root_bytes(out)
+        digest
+
+    fn stack_cv(self: @Blake3, level: i64) -> [8]u32
+        var cv: [8]u32
+        for i in 0..8
+            cv[i] = self.stack[level * 8 + i]
+        cv
+
+    # Merge `cv` with the subtree at each level the new subtree completes,
+    # then push it. An even `total_chunks` means the previous chunk count was
+    # odd, so the stack holds at least one chaining value to merge with. A
+    # signed input length keeps `stack_len` under the depth the stack holds.
+    fn add_chunk_cv(self: @&Blake3, cv: [8]u32, total_chunks: u64)
+        var merged: [8]u32 = cv
+        var chunks: u64 = total_chunks
+        while (chunks & 1) == 0
+            let left: [8]u32 = self.stack_cv(self.stack_len - 1)
+            self.stack_len -= 1
+            let parent: Blake3Output = blake3_parent_output(left, merged, self.key)
+            merged = parent.chaining_value()
+            chunks = chunks >> 1
+        for i in 0..8
+            self.stack[self.stack_len * 8 + i] = merged[i]
+        self.stack_len += 1
+
+# The BLAKE3-256 digest of `data` in the default, unkeyed mode.
+pub fn blake3(data: [u8]) -> Blake3Digest
+    var hasher: Blake3 = Blake3.new()
+    hasher.update(data)
+    hasher.finish()
