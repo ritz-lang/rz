@@ -49,7 +49,8 @@ import libnet.ring { AppBytes, app_req_ring, app_ev_ring }
 import net_abi.app { AppAddr, app_addr_v6 }
 import dns.resolver { ResolveError }
 import libnet.resolve_client { resolve }
-import net_attach { wake_service, net_attach, wait_data, usage_error }
+import libnet.session { Session }
+import net_attach { net_attach, wait_data, usage_error }
 import net_tool { fail, print_ping_reply, print_ping_summary, print_ping_timeout }
 import ping_cli {
     HostTarget, PingCommand, PingOptions, PingTarget, ProbeSchedule,
@@ -81,18 +82,18 @@ var g_exchange: NetExchange
 # Park until the service posts for this probe or the deadline is near: the
 # remaining wait, clamped to at least 1 ms so a passed deadline is seen by
 # the next call, which answers Err and clears the outstanding probe.
-fn wait_probe(exchange: u64, sent_ns: i64, deadline_ns: i64)
+fn wait_probe(session: @Session, sent_ns: i64, deadline_ns: i64)
     var remaining_ms: i64 = (deadline_ns - (now_nanos() - sent_ns)) / NANOS_PER_MILLI
     if remaining_ms < 1
         remaining_ms = 1
-    wait_data(exchange, remaining_ms as u64)
+    wait_data(session, remaining_ms as u64)
 
 # One probe: publish one APP_PING, then park in ShmWait until its reply or
 # its `wait_ms` deadline. Some(answer) for a reply, None for no reply by the
 # deadline. An Errno.Inval from netd (it still holds the previous probe)
 # republishes this probe after BUSY_GRACE_MS; the probe's clock restarts
 # with each publish.
-fn probe(host: Ipv4Addr, payload: StrView, exchange: u64, wait_ms: u64) -> Option<ProbeAnswer>
+fn probe(host: Ipv4Addr, payload: StrView, session: @Session, wait_ms: u64) -> Option<ProbeAnswer>
     var reply: AppBytes = [0; 2048]      # APP_SLOT, written out as libnet does
     let deadline_ns: i64 = (wait_ms as i64) * NANOS_PER_MILLI
     let busy_since: i64 = now_nanos()
@@ -103,7 +104,7 @@ fn probe(host: Ipv4Addr, payload: StrView, exchange: u64, wait_ms: u64) -> Optio
         loop
             let now_ms: u64 = ((now_nanos() - sent_ns) / NANOS_PER_MILLI) as u64
             let r = g_exchange.net_ping(host.octets(), span_from_strview(payload), now_ms, @&reply)
-            wake_service(exchange, g_exchange.take_published())
+            session.wake(g_exchange.take_published())
             match r
                 PingResult.Reply(d) =>
                     answer = Some(ProbeAnswer {
@@ -119,24 +120,24 @@ fn probe(host: Ipv4Addr, payload: StrView, exchange: u64, wait_ms: u64) -> Optio
                     decided = true           # deadline passed, or the service is gone
                     break
                 PingResult.Pending =>
-                    wait_probe(exchange, sent_ns, deadline_ns)
+                    wait_probe(session, sent_ns, deadline_ns)
         if decided
             return answer
         if now_nanos() - busy_since > BUSY_LIMIT_NS
             return None
-        wait_data(exchange, BUSY_GRACE_MS)
+        wait_data(session, BUSY_GRACE_MS)
 
 # Probe `host` on the IPv4 exchange `count` times (0: until Ctrl-C), one
 # every `interval_ms` from the probe's start, and print each reply and the
 # final summary. Returns the run's exit status.
-fn run_v4(host: Ipv4Addr, schedule: ProbeSchedule, exchange: u64) -> i32
+fn run_v4(host: Ipv4Addr, schedule: ProbeSchedule, session: @Session) -> i32
     let payload: StrView = "ritz ping"
     let interval_ns: i64 = (schedule.interval_ms as i64) * NANOS_PER_MILLI
     var stats: PingStats = stats_new()
     var seq: u64 = 1
     loop
         let started: i64 = now_nanos()
-        match probe(host, payload, exchange, schedule.wait_ms)
+        match probe(host, payload, session, schedule.wait_ms)
             Some(answer) =>
                 stats.record_reply(answer.rtt_us)
                 print_ping_reply(answer.addr, answer.length, seq, answer.rtt_us)
@@ -169,7 +170,7 @@ enum V6Probe
 # reply or `deadline_ns` from `sent_ns`. The reply's whole IPv6 packet is
 # matched against `seq` for the host `host`.
 fn wait_v6(
-    exchange: u64,
+    session: @Session,
     host: Ipv6Addr,
     seq: u16,
     message: [u8],
@@ -181,7 +182,7 @@ fn wait_v6(
     loop
         let now_ms: u64 = ((now_nanos() - sent_ns) / NANOS_PER_MILLI) as u64
         let r = g_exchange.net_ping_addr(peer, message, now_ms, @&reply)
-        wake_service(exchange, g_exchange.take_published())
+        session.wake(g_exchange.take_published())
         match r
             PingResult.Reply(d) =>
                 let rbuf: [u8] = @reply
@@ -199,7 +200,7 @@ fn wait_v6(
                     return V6Probe.Republish
                 return V6Probe.NoReply
             PingResult.Pending =>
-                wait_probe(exchange, sent_ns, deadline_ns)
+                wait_probe(session, sent_ns, deadline_ns)
 
 # One IPv6 probe for sequence `seq`: build its ICMPv6 echo request, publish
 # one APP_PING (its payload is that whole message), then park in ShmWait
@@ -208,7 +209,7 @@ fn wait_v6(
 # rebuilds the checksum, so the `src` handed to build_echo_request is only
 # a placeholder. An Errno.Inval from netd (it still holds the previous
 # probe) republishes this probe after BUSY_GRACE_MS, as the IPv4 path does.
-fn probe_v6(host: Ipv6Addr, seq: u16, exchange: u64, wait_ms: u64) -> Option<ProbeAnswer>
+fn probe_v6(host: Ipv6Addr, seq: u16, session: @Session, wait_ms: u64) -> Option<ProbeAnswer>
     var request: AppBytes = [0; 2048]      # APP_SLOT, written out as libnet does
     var src: Ipv6Addr = Ipv6Addr.from_segments([0; 8])
     let buf: [u8] = @request
@@ -220,24 +221,24 @@ fn probe_v6(host: Ipv6Addr, seq: u16, exchange: u64, wait_ms: u64) -> Option<Pro
     let busy_since: i64 = now_nanos()
     loop
         let sent_ns: i64 = now_nanos()
-        match wait_v6(exchange, host, seq, message, sent_ns, deadline_ns)
+        match wait_v6(session, host, seq, message, sent_ns, deadline_ns)
             V6Probe.Answer(a) => return Some(a)
             V6Probe.NoReply => return None
             V6Probe.Republish => pass
         if now_nanos() - busy_since > BUSY_LIMIT_NS
             return None
-        wait_data(exchange, BUSY_GRACE_MS)
+        wait_data(session, BUSY_GRACE_MS)
 
 # Probe `host` over IPv6 `count` times (0: until Ctrl-C), one every
 # `interval_ms` from the probe's start, and print each reply and the final
 # summary. Returns the run's exit status.
-fn run_v6(host: Ipv6Addr, schedule: ProbeSchedule, exchange: u64) -> i32
+fn run_v6(host: Ipv6Addr, schedule: ProbeSchedule, session: @Session) -> i32
     let interval_ns: i64 = (schedule.interval_ms as i64) * NANOS_PER_MILLI
     var stats: PingStats = stats_new()
     var seq: u64 = 1
     loop
         let started: i64 = now_nanos()
-        match probe_v6(host, seq as u16, exchange, schedule.wait_ms)
+        match probe_v6(host, seq as u16, session, schedule.wait_ms)
             Some(answer) =>
                 stats.record_reply(answer.rtt_us)
                 print_ping_reply(answer.addr, answer.length, seq, answer.rtt_us)
@@ -282,13 +283,11 @@ pub fn main(args: Span<StrView>) -> i32
                     eprint("ping: {h.name.as_view()}: {resolve_failure(e)}\n")
                     return EXIT_USAGE
 
-    var exchange: u64 = 0
-    match net_attach()
-        Ok(a) =>
-            g_exchange.init(app_req_ring(a.region), app_ev_ring(a.region))
-            exchange = a.handle
+    let session: Session = match net_attach()
+        Ok(a) => a.session
         Err(e) => return fail("ping", e.call, e.errno)
+    g_exchange.init(app_req_ring(session.region), app_ev_ring(session.region))
 
     match peer
-        IpAddr.V4(host) => run_v4(host, schedule, exchange)
-        IpAddr.V6(host) => run_v6(host, schedule, exchange)
+        IpAddr.V4(host) => run_v4(host, schedule, @session)
+        IpAddr.V6(host) => run_v6(host, schedule, @session)

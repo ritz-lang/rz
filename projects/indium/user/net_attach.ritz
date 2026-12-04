@@ -5,7 +5,7 @@
 # libnet calls on the mapped exchange. NetAttach or NetAddr answering
 # Errno.NoDev ends the program before it publishes a request. NetAttach,
 # ShmMap, the wake and the park are libnet.session's; this module adds the
-# NetAddr lease, NetInfo's MTU and the tools' shape of each (a handle, a
+# NetAddr lease, NetInfo's MTU and the tools' shape of each (a Session, a
 # negative errno). net_tool.ritz is the reporting
 # and net_addr.ritz the address and port parsing (host-compilable, unlike
 # this module: its syscall numbers are Harland's). The net_* calls are
@@ -28,7 +28,7 @@
 #
 # The wake is the tool's (AGAST #4752): libnet makes no syscalls, so after
 # a call that published a request (NetExchange.take_published) the tool
-# posts DATA on its exchange (wake_service). netd parks on that bit; a
+# posts DATA on its exchange (Session.wake). netd parks on that bit; a
 # request without it sat on the ring until netd's 60 s idle deadline.
 
 import ritzlib.sys { syscall1, sys_yield, SYS_NET_ADDR, SYS_NET_INFO }
@@ -37,7 +37,7 @@ import ritzlib.result
 import ritzlib.strview { StrView }
 import driver_abi.link { NetInfo, NetAddr }
 import driver_abi.wait { WaitEvent }
-import libnet.session { attach_exchange, wake_exchange, park_exchange, park_writer }
+import libnet.session { Session }
 
 # A usage error's exit status. A failed call exits with its errno's
 # magnitude instead (net_tool.fail).
@@ -48,21 +48,19 @@ pub struct AttachError
     call: StrView
     errno: i32
 
-# What a tool attached to: the exchange handle NetAttach returned (the
-# one wake_service posts to), the mapped exchange region
-# (APP_REGION_SIZE bytes at this address) and the lease NetAddr copied
-# out.
+# What a tool attached to: the session on its exchange (the one
+# Session.wake posts to; its region is the mapped exchange,
+# APP_REGION_SIZE bytes) and the lease NetAddr copied out.
 pub struct Attached
-    handle: u64
-    region: u64
+    session: Session
     lease: NetAddr
 
 # NetAttach (228), ShmMap (227), NetAddr (225), in the spec's order.
-# Ok(the region and lease), or the first call that failed; nothing has
+# Ok(the session and lease), or the first call that failed; nothing has
 # been published either way. The caller resets its NetExchange onto the
 # region (libnet.ring's app_req_ring / app_ev_ring).
 pub fn net_attach() -> Result<Attached, AttachError>
-    let session = match attach_exchange()
+    let session = match Session.attach()
         Ok(s) => s
         Err(e) =>
             match e
@@ -74,7 +72,7 @@ pub fn net_attach() -> Result<Attached, AttachError>
     let rc: i64 = syscall1(SYS_NET_ADDR, @&lease as i64)
     if rc < 0
         return Err(AttachError { call: "NetAddr", errno: rc as i32 })
-    Ok(Attached { handle: session.handle, region: session.region, lease: lease })
+    Ok(Attached { session: session, lease: lease })
 
 # The link record NetInfo (224) copies, or None while no driver has
 # published one (Errno.NoDev).
@@ -108,19 +106,11 @@ pub fn link_mtu() -> Option<u32>
         Some(info) => Some(info.mtu)
         None => None
 
-# Wake the service for `published` new requests on exchange `handle`
-# (RING2_NET.md "Datagram send": store the request write_idx, then
-# ShmNotify DATA). Nothing to post when none were published. A refused
-# notify (the service is gone) needs no handling here: the next libnet
-# call sees the peer close.
-pub fn wake_service(handle: u64, published: u32)
-    wake_exchange(handle, published)
-
 # One wait for a Pending call: yield the CPU, then the caller calls again.
 pub fn wait_round()
     sys_yield()
 
-# Park until the service posts DATA on exchange `handle` (an event or a
+# Park until the service posts DATA on `session` (an event or a
 # reply is on the event ring) or `deadline_ms` passes: one ShmWait (229)
 # listing that exchange alone. A post that came before the wait is latched,
 # so a datagram that arrived between the caller's empty net_recv_from and
@@ -131,16 +121,16 @@ pub fn wait_round()
 # (resolvd) gets an ATTACH or a /sys request (EVENT_SYS) that way while it
 # waits on netd; the record is kept for take_pending_inbox, so no client's
 # attach and no reader's request is lost.
-pub fn wait_data(handle: u64, deadline_ms: u64)
-    match park_exchange(handle, deadline_ms)
+pub fn wait_data(session: @Session, deadline_ms: u64)
+    match session.park(deadline_ms)
         Some(record) => keep_inbox(record)
         None => pass
 
 # Park until the service posts DATA, or takes requests and so frees request
 # ring SPACE, or `deadline_ms` passes: the wait of a writer whose request
 # ring was full. Keeps inbox records as wait_data does.
-pub fn wait_space(handle: u64, deadline_ms: u64)
-    match park_writer(handle, deadline_ms)
+pub fn wait_space(session: @Session, deadline_ms: u64)
+    match session.park_writer(deadline_ms)
         Some(record) => keep_inbox(record)
         None => pass
 
