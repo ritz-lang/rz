@@ -4,8 +4,8 @@ Pins the acceptance facts so the cruft cannot creep back:
 
   (a) no agent transcripts, duplicate font or generated image is tracked;
   (b) spectree and angelo-simple are archived (outside the workspace, with
-      the reason recorded in archive/README.md) and ritzutils is merged into
-      indium;
+      the reason recorded in archive/README.md) and ritzutils is gone: its cat
+      is coreutils' only cat;
   (c) ritzunit/patches, ritzunit/known_issues and nexus/wiki are gone.
 
 The manifest half of the ticket, (d), is pinned in test_nested_packages.py.
@@ -77,10 +77,13 @@ def test_archive_records_why(pkg):
     assert m.group(1).strip(), f"archive/README.md gives no reason for {pkg}"
 
 
-def test_ritzutils_is_merged_into_indium(rz):
+def test_cat_lives_in_coreutils_alone(rz):
     assert "ritzutils" not in rz.discover_projects()
     assert not (PROJECTS / "ritzutils").exists()
     indium = tomllib.loads((PROJECTS / "indium" / "ritz.toml").read_text())
-    cat = [b for b in indium.get("bin", []) if b["name"] == "cat"]
-    assert len(cat) == 1 and cat[0]["entry"] == "cat::main"
-    assert (PROJECTS / "indium" / "user" / "cat.ritz").is_file()
+    assert not [b for b in indium.get("bin", []) if b["name"] == "cat"]
+    assert not (PROJECTS / "indium" / "user" / "cat.ritz").exists()
+    coreutils = tomllib.loads((PROJECTS / "coreutils" / "ritz.toml").read_text())
+    cat = [b for b in coreutils.get("bin", []) if b["name"] == "cat"]
+    assert len(cat) == 1 and cat[0]["entry"] == "cat_main::main"
+    assert cat[0].get("indium", {}).get("ship", True)

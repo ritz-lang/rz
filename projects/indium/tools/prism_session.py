@@ -86,6 +86,7 @@ FBCON_TOOLS = HERE.parents[1] / "harland" / "tools"
 FONT_SRC = ROOT / "projects" / "prism" / "src" / "term" / "font.ritz"
 FONT_DATA_SRC = ROOT / "projects" / "prism" / "src" / "term" / "font_data.ritz"
 TILE_SRC = ROOT / "projects" / "prism" / "src" / "session" / "tile.ritz"
+THEME_SRC = ROOT / "projects" / "prism" / "src" / "term" / "theme.ritz"
 LAUNCHER_SRC = ROOT / "projects" / "prism" / "src" / "wm" / "launcher.ritz"
 sys.path.insert(0, str(FBCON_TOOLS))
 
@@ -351,6 +352,14 @@ def _rgb(hex6: str) -> tuple[int, int, int]:
     return (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF
 
 
+def _colour(name: str, text: str, theme: str) -> tuple[int, int, int]:
+    """The `pub const <name>: u32`, a 0x00RRGGBB literal or a theme name."""
+    value = re.search(rf"pub const {name}: u32 = (\w+)", text).group(1)
+    if not value.startswith("0x"):
+        value = re.search(rf"pub const {value}: u32 = (0x\w+)", theme).group(1)
+    return _rgb(re.fullmatch(r"0x00([0-9A-Fa-f]{6})", value).group(1))
+
+
 def load_tile(
     src: Path = TILE_SRC,
 ) -> tuple[int, int, int, tuple[int, int, int], tuple[int, int, int]]:
@@ -359,12 +368,9 @@ def load_tile(
     margin = int(re.search(r"pub const MARGIN: i64 = (\d+)", text).group(1))
     pad = int(re.search(r"pub const PAD: i64 = (\d+)", text).group(1))
     gap = int(re.search(r"pub const GAP: i64 = (\d+)", text).group(1))
-    tile_bg = _rgb(
-        re.search(r"pub const TILE_BG: u32 = 0x00([0-9A-Fa-f]{6})", text).group(1)
-    )
-    border = _rgb(
-        re.search(r"pub const TILE_BORDER: u32 = 0x00([0-9A-Fa-f]{6})", text).group(1)
-    )
+    theme = THEME_SRC.read_text()
+    tile_bg = _colour("TILE_BG", text, theme)
+    border = _colour("TILE_BORDER", text, theme)
     return margin, pad, gap, tile_bg, border
 
 
