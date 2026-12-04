@@ -751,14 +751,15 @@ def test_boots_skip_line_names_the_inputs_and_the_base(repo):
 
 
 def test_the_real_tree_closes_the_boot_seed_over_its_libraries():
-    """harland's goliath and cryptosec, prism's angelo and every package's
-    ritzlib are reached through manifests; unrelated packages are not."""
+    """harland's goliath and cryptosec, prism's angelo and imaging (with
+    imaging's squeeze, for the PNG art) and every package's ritzlib are
+    reached through manifests; unrelated packages are not."""
     repo = Path(__file__).resolve().parents[3]
     named = ritz0_scope.scope(repo, step=ritz0_scope.BOOTS).named
     for pkg in ("harland", "indium", "rzsh", "buddhafinger", "prism",
-                "ritz-lsp", "goliath", "cryptosec", "angelo"):
+                "ritz-lsp", "goliath", "cryptosec", "angelo", "imaging", "squeeze"):
         assert pkg in named, sorted(named)
-    assert not named & {"squeeze", "valet", "tome", "http"}, sorted(named)
+    assert not named & {"valet", "tome", "http"}, sorted(named)
 
 
 # --------------------------------------------------------------------------

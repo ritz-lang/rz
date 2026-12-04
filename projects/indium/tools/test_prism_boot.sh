@@ -1,8 +1,9 @@
 #!/bin/bash
 # Boot the `make -C projects/indium prism` image headless and prove the
-# Indium session: splash, a compositor-drawn login under the Indium wordmark
-# for harland, then an interactive shell on a pseudo-terminal (AGAST #5115,
-# #5303). There is no serial console.
+# Indium session: the splash art with its translucent progress bar, one
+# login field under the wordmark for harland, then an interactive shell on a
+# pseudo-terminal over the wallpaper (AGAST #5115, #5303). There is no
+# serial console.
 #
 # The image is the real one: every Harland [[bin]] (tools/indium_build.py) with
 # indium's /bin/init, packed on the ESP as harland/initramfs.tar so
@@ -161,6 +162,8 @@ mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 python3 "$PROJECTS_DIR/harland/tools/mkinitramfs.py" \
     --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --file "$PROJECTS_DIR/doom/test/fixtures/e1m1.wad:/share/doom/e1m1.wad" \
+    --file "$INDIUM_DIR/assets/indium.png:/usr/share/indium/indium.png" \
+    --file "$INDIUM_DIR/assets/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png" \
     --output "$WORK/initramfs.tar" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$WORK/initramfs.tar" "$WORK/esp/harland/initramfs.tar"
@@ -209,10 +212,11 @@ for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
 done
 
 # One boot: name, then the -serial argument. Prints prism_session.py's
-# `FRAME <seconds>` when the splash is up, `LOGIN compositor surface,
-# Indium wordmark` when the login is up, and PASS when the shell has echoed
-# `echo` before Enter, `clear` left only a prompt, /test/numbered filled the
-# screen, and Shift+PgUp shows an earlier line.
+# `FRAME <seconds>` when the splash is up, `LOGIN one field under the
+# wordmark` when the login is up, `WALLPAPER behind the terminal` with the
+# first prompt, and PASS when the shell has echoed `echo` before Enter,
+# `clear` left only a prompt, /test/numbered filled the screen, and
+# Shift+PgUp shows an earlier line.
 boot() {
     local name="$1" serial="$2" scenario="${3:-}"
     local dir="$WORK/$name"
@@ -467,7 +471,8 @@ run_prismd_boots || rc=1
 
 if [ "$rc" -eq 0 ]; then
     echo "PASS: make prism boots the Indium session, no serial console"
-    echo "PASS: the login is compositor-drawn under the Indium wordmark, not a terminal tile"
+    echo "PASS: the splash is the Indium art with a translucent bar, the login one field under it"
+    echo "PASS: the terminal sits on the Indium wallpaper"
     echo "PASS: the shell echoed keys before Enter, the editor inserted at the caret, and clear left only a prompt"
     echo "PASS: one Ctrl-C stopped a running ping and returned the prompt"
     echo "PASS: over PS/2 alone, with no virtio keyboard, the login, the shell and Super+Space / Alt+Tab work"

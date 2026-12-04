@@ -1,7 +1,9 @@
 # Harland entry for the Prism session.
 #
-# Maps the GOP frame (the kernel console stops drawing on it), paints the
-# splash, then the login, then a tiled desktop of terminal panes. After the
+# Maps the GOP frame (the kernel console stops drawing on it), loads
+# Indium's art from /usr/share/indium, paints the splash with its progress
+# bar filling, then the login, then a tiled desktop of terminal panes on the
+# wallpaper. After the
 # login opens, each pane runs an interactive `/bin/rzsh` on its own
 # pseudo-terminal sized to its grid; the shell's own line editor echoes the
 # keys and prints the prompt, and a program the shell runs gets the same pty,
@@ -28,6 +30,7 @@ import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.instant { Instant }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
+import ritzlib.strview { StrView }
 import ritzlib.termsession { TermSession, term_enter_raw }
 import ritzlib.timedread { wait_readable }
 import ritzlib.time { sleep_ms }
@@ -39,12 +42,17 @@ import input.key_event {
 }
 import input.keyboard { KeyboardState }
 import ritzlib.input { input_poll }
-import session.desk { LoginOutcome, Phase, Session, session_paint }
+import session.art { SPLASH_ART, WALLPAPER_ART, load_picture, wallpaper_for }
+import session.desk { LoginOutcome, Phase, SPLASH, Session, session_paint }
 import session.hold { FrameClock }
+import session.tile { CANVAS }
 import session.workspace { Workspace, workspace_paint }
+import types.picture { Picture }
 
-# How long the splash stays up, so a poller sees it before the login.
+# How long the splash stays up, so a poller sees it before the login, and
+# how many steps its bar fills in over that time.
 const SPLASH_HOLD_MS: i64 = 5000
+const SPLASH_STEPS: i64 = 25
 # The pause between checks once there is nothing to do.
 const IDLE_MS: i64 = 10
 const READ_CHUNK: i64 = 256
@@ -66,6 +74,32 @@ fn paint(s: @&Session, gop: @&Gop)
     let took: i64 = start.elapsed().as_millis()
     if took >= SLOW_FRAME_MS
         print("prism: frame {took}ms\n")
+
+# The picture at `path`, or a plain `rgb` when it can't be loaded: the
+# session still runs, and the reason is on the console.
+fn picture_or(path: StrView, rgb: u32) -> Picture
+    match load_picture(path)
+        Ok(p) => p
+        Err(e) =>
+            print("prism: {path}: {e.describe().as_view()}\n")
+            Picture.solid(1, 1, rgb)
+
+# The wallpaper covering a width-by-height screen. The decoded file is
+# dropped here; only the screen-sized picture is kept.
+fn load_wallpaper(width: i64, height: i64) -> Picture
+    let art: Picture = picture_or(WALLPAPER_ART, CANVAS)
+    wallpaper_for(@art, width, height)
+
+# Hold the splash until SPLASH_HOLD_MS after `shown`, its bar filling in
+# SPLASH_STEPS even steps over that time.
+fn hold_splash(s: @&Session, gop: @&Gop, shown: Instant)
+    for step in 1..=SPLASH_STEPS
+        let due: i64 = SPLASH_HOLD_MS * step / SPLASH_STEPS
+        let waited: i64 = shown.elapsed().as_millis()
+        if waited < due
+            sleep_ms(due - waited)
+        s.set_progress(step, SPLASH_STEPS)
+        paint(s, gop)
 
 # Whether the input device can deliver key events. A device with nothing
 # queued answers Empty; no device answers NoDevice. Called before any typing,
@@ -255,7 +289,9 @@ pub fn main() -> i32
             print("prism: {e.describe().as_view()}\n")
             return 1
     let keys: bool = keyboard_input()
-    var session: Session = Session.new(gop.mode.width, gop.mode.height)
+    let width: i64 = gop.mode.width
+    let height: i64 = gop.mode.height
+    var session: Session = Session.with_splash(width, height, picture_or(SPLASH_ART, SPLASH))
     # Raw before the splash, so a line typed while it is up is discarded
     # with it and is not the password. The TermSession lives to the end of
     # main, and its drop restores the console.
@@ -263,7 +299,9 @@ pub fn main() -> i32
     if raw.is_err()
         print("prism: stdin is not a terminal; input stays line-buffered\n")
     paint(@&session, @&gop)
-    sleep_ms(SPLASH_HOLD_MS)
+    let shown: Instant = Instant.now()
+    let wallpaper: Picture = load_wallpaper(width, height)
+    hold_splash(@&session, @&gop, shown)
     session.finish_startup()
     paint(@&session, @&gop)
     discard_keys()
@@ -278,7 +316,7 @@ pub fn main() -> i32
             Err(e) =>
                 print("prism: standard input failed: {e.message()}\n")
     if logged_in
-        var ws: Workspace = Workspace.single(session, gop.mode.width, gop.mode.height)
+        var ws: Workspace = Workspace.single(session, wallpaper, width, height)
         match run_workspace(@&ws, @&gop, keys)
             Ok(_) => pass
             Err(e) =>

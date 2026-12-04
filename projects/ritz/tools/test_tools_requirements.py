@@ -112,6 +112,7 @@ LOCAL_MODULES = {
     "shell_session",  # projects/harland/tools/, the rzsh console driver it builds on
     "esp_image",  # projects/harland/inventory/, the ESP image tool (AGAST #5452)
     "prism_session",  # projects/indium/tools/, the Prism boot driver
+    "prism_art",  # projects/indium/tools/, what the Prism session draws from its art
     "indium_build",  # projects/indium/tools/, the image planner and stager
 }
 

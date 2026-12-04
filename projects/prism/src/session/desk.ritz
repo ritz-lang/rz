@@ -1,11 +1,14 @@
 # The Prism session: splash, then a login, then a terminal.
 #
 # A phase machine over a screen of text cells, painted onto any Scanout. It
-# does no I/O: boot.ritz feeds it login keys and the terminal on the pty,
-# which `show_stream` draws and the screen's scroll keys move.
+# does no I/O: boot.ritz loads the art and feeds it login keys and the
+# terminal on the pty, which `show_stream` draws and the screen's scroll
+# keys move.
 #
-# The login is a placeholder until Harland has accounts: one account,
-# `harland`, whose password is its name. Once it opens, the shell on the
+# The splash is Indium's art covering the screen with a translucent progress
+# bar under its wordmark. The login is the same art with one text field
+# under the bar. The login is a placeholder until Harland has accounts: one
+# account, `harland`, whose password is its name. Once it opens, the shell on the
 # pty owns the line: the session draws what the shell sends and never edits
 # or echoes text itself.
 #
@@ -21,6 +24,7 @@ import ritzlib.span { Span }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
+import types.picture { Picture }
 import types.rect { Rect }
 import backend.scanout { Scanout }
 import input.keyboard { ScrollKey, SequenceMatch, scroll_sequence }
@@ -31,16 +35,20 @@ import term.font { Face, face_for }
 import session.guest_osc { GuestOsc }
 import session.painted { Painted }
 import session.strips { CellLook, ColSpan, StripRing, paint_row_span }
-import session.heading { HEAD_W, HEAD_H, head_coverage }
+import session.art {
+    FIELD_BG, FIELD_COLS, FIELD_PAD, Scenery, Stage, paint_backdrop, paint_bar, paint_field,
+    scenery_for,
+}
+import session.chrome { paint_tile_at }
 import session.tile {
     CANVAS, TILE_BG, TILE_BORDER, Layout, Tile, content_rect, inner_rect, split_rect,
 }
 import term.cell { ATTR_BOLD, ATTR_REVERSE, ATTR_UNDERLINE, Cell }
 import term.screen { CellRect, Cells, PaintPlan, RowRange }
 
-# The splash fill.
+# The splash's colour without its art.
 pub const SPLASH: u32 = 0x001B3A4B
-# The bar across the splash. The boot check looks for this.
+# The focused pane's rim.
 pub const ACCENT: u32 = 0x007EC8E3
 # Glyph colour.
 pub const INK: u32 = 0x00E8EEF2
@@ -49,18 +57,20 @@ const MAX_EDGE: i64 = 8192
 const MAX_COLS: i64 = 240
 const MAX_ROWS: i64 = 120
 const PASS_MAX: i64 = 32
-const BAR_H: i64 = 4
-const WORD_GAP: i64 = 8         # between the splash word and the bar, unscaled
+# The bar's progress is measured in ten-thousandths.
+const PROGRESS_FULL: i64 = 10000
 
 const ACCOUNT: StrView = "harland"
-const PASSWORD_LABEL: StrView = "password"
-const DENIED: StrView = "denied"
-const PASSWORD_ROW: i64 = 2
-const DENIED_ROW: i64 = 4
-# The login form, in cells: the password label is its widest fixed line and
-# the denied row is the last one it paints.
-const LOGIN_FORM_COLS: i64 = 8
-const LOGIN_ROWS: i64 = 5
+# What the empty field says, dimmed, and what it says after a wrong password.
+pub const PLACEHOLDER: StrView = "password for harland"
+pub const DENIED: StrView = "denied, try again"
+# The terminal sequences the field is written with: the placeholder's dim
+# grey, the refusal's bright red, the plain pen, and the cursor hidden and shown.
+const PEN_DIM: StrView = "\e[90m"
+const PEN_RED: StrView = "\e[91m"
+const PEN_PLAIN: StrView = "\e[0m"
+const CURSOR_HIDE: StrView = "\e[?25l"
+const CURSOR_SHOW: StrView = "\e[?25h"
 # The longest scroll sequence the input parser waits on.
 const KEY_SEQ_MAX: i64 = 8
 # The escape byte that starts a key sequence from the tty.
@@ -120,7 +130,7 @@ pub struct Session
     width: i64
     height: i64
     face: Face              # the baked face the width draws with, at 1:1
-    grid_x: i64             # the text grid origin: tile inner rect, or the login form
+    grid_x: i64             # the text grid origin: tile inner rect, or the login field
     grid_y: i64
     cells: Cells
     strips: StripRing       # each visible row's precomposed pixels
@@ -136,12 +146,24 @@ pub struct Session
     guest_dirty: bool       # the guest tile must be painted again
     osc: GuestOsc           # the shell's partial guest request, across reads
     counters: FrameCounters # work since begin_frame: the pump reports it
+    splash: Picture         # the splash art at its own size; empty once the terminal opens
+    scenery: Scenery        # the splash art fitted to this screen
+    progress: i64           # the bar's filled share, out of PROGRESS_FULL
+    bar_stale: bool         # the bar must be painted again
+    field_note: bool        # the field shows the placeholder or the refusal, not stars
 
 impl Session
-    # A session for a width-by-height screen, showing the splash.
+    # A session for a width-by-height screen, showing the splash in its
+    # plain colour.
     pub fn new(width: i64, height: i64) -> Session
+        Session.with_splash(width, height, Picture.solid(1, 1, SPLASH))
+
+    # A session for a width-by-height screen, showing the splash over
+    # `splash`, which it scales to cover the screen.
+    pub fn with_splash(width: i64, height: i64, splash: Picture) -> Session
         let w: i64 = clamp(width, 1, MAX_EDGE)
         let h: i64 = clamp(height, 1, MAX_EDGE)
+        let scenery: Scenery = scenery_for(@splash, w, h)
         var s: Session = Session {
             phase: Phase.Splash,
             width: w,
@@ -162,13 +184,42 @@ impl Session
             guest_on: false,
             guest_dirty: false,
             osc: GuestOsc.new(),
-            counters: FrameCounters.new()
+            counters: FrameCounters.new(),
+            splash: splash,
+            scenery: scenery,
+            progress: 0,
+            bar_stale: false,
+            field_note: true
         }
         s.reflow()
         s
 
     pub fn phase(self: @Session) -> Phase
         self.phase
+
+    # Where the splash art, the bar and the login field are on this screen.
+    pub fn stage(self: @Session) -> Stage
+        self.scenery.stage()
+
+    # The splash art as it covers the screen.
+    pub fn backdrop(self: @Session) -> @Picture
+        self.scenery.backdrop()
+
+    # Fill the splash's bar to `done` of `total`, clamped to empty and full.
+    # The next paint draws only the bar.
+    pub fn set_progress(self: @&Session, done: i64, total: i64)
+        var share: i64 = PROGRESS_FULL
+        if total > 0
+            share = clamp(done, 0, total) * PROGRESS_FULL / total
+        if share != self.progress
+            self.progress = share
+            self.bar_stale = true
+
+    # The screen column the bar's fill ends before.
+    fn bar_filled_to(self: @Session) -> i64
+        let bar: Rect = self.scenery.stage().bar()
+        let x0: i64 = bar.left() as i64
+        x0 + (bar.right() as i64 - x0) * self.progress / PROGRESS_FULL
 
     # The terminal grid's columns and rows, from the tile's inner rect.
     pub fn cols(self: @Session) -> i64
@@ -182,6 +233,7 @@ impl Session
     pub fn resize(self: @&Session, width: i64, height: i64)
         self.width = clamp(width, 1, MAX_EDGE)
         self.height = clamp(height, 1, MAX_EDGE)
+        self.scenery = scenery_for(@self.splash, self.width, self.height)
         self.reflow()
 
     # Lay the tiles out for the screen: the terminal's grid comes from its
@@ -207,12 +259,12 @@ impl Session
         self.place_grid()
         self.stale = true
 
-    # Point the text grid at this phase's surface: the login form under the
-    # product word, the terminal tile, or the terminal pane of a split.
+    # Point the text grid at this phase's surface: the login field under the
+    # bar, the terminal tile, or the terminal pane of a split.
     fn place_grid(self: @&Session)
         let origin: Rect = match self.phase
             Splash => inner_rect(self.width, self.height)
-            Login => login_origin(self.width, self.height)
+            Login => field_text(@self.scenery.stage())
             Terminal => self.terminal_origin()
         self.grid_x = origin.left() as i64
         self.grid_y = origin.top() as i64
@@ -293,6 +345,7 @@ impl Session
         match self.phase
             Splash =>
                 self.phase = Phase.Login
+                self.progress = PROGRESS_FULL
                 self.layout_login(false)
             Login => pass
             Terminal => pass
@@ -314,7 +367,8 @@ impl Session
             Terminal => pass
 
     # A password byte: backspace rubs out the last one, and each other
-    # visible byte is masked with a `*` on the password row.
+    # visible byte is masked with a `*` in the field. The first one replaces
+    # the placeholder or the refusal.
     fn login_byte(self: @&Session, b: u8)
         if b == KEY_BS or b == KEY_DEL
             if self.pass.pop()
@@ -324,6 +378,10 @@ impl Session
             return
         if b < 32
             return
+        if self.field_note
+            self.cells.clear()
+            self.cells.write(CURSOR_SHOW)
+            self.field_note = false
         self.pass.push(b)
         self.cells.write_byte('*')
 
@@ -358,6 +416,8 @@ impl Session
                     self.phase = Phase.Terminal
                     self.place_grid()
                     self.cells.clear()
+                    self.cells.write(CURSOR_SHOW)
+                    self.release_art()
                     self.stale = true
                     return LoginOutcome.Opened
                 self.layout_login(true)
@@ -398,22 +458,30 @@ impl Session
                     self.start_guest()
                 rest = rest.skip(1)
 
+    # The empty field: the dim placeholder, or the refusal in red, with the
+    # cursor hidden until the first key.
     fn layout_login(self: @&Session, denied: bool)
         self.place_grid()
         self.cells.clear()
-        self.cells.write(ACCOUNT)
-        self.cells.go_to_row(PASSWORD_ROW)
-        self.cells.write(PASSWORD_LABEL)
-        if denied
-            self.cells.go_to_row(DENIED_ROW)
-            self.cells.write(DENIED)
+        self.cells.write(if denied then PEN_RED else PEN_DIM)
+        self.cells.write(if denied then DENIED else PLACEHOLDER)
+        self.cells.write(PEN_PLAIN)
+        self.cells.write(CURSOR_HIDE)
+        self.field_note = true
         self.stale = true
+
+    # The terminal never shows the splash again: free its pictures.
+    fn release_art(self: @&Session)
+        self.splash = Picture.solid(0, 0, 0)
+        self.scenery = scenery_for(@self.splash, self.width, self.height)
 
     # A terminal pane filling `rect`: an empty grid at the pane's place on
     # the screen. The shell on the pane's pty writes its own prompt; the
     # caller draws the pane's tile chrome, except a guest split, whose two
     # tiles session_paint_pane draws itself inside the pane.
     pub fn pane(rect: Rect) -> Session
+        let no_art: Picture = Picture.solid(0, 0, 0)
+        let scenery: Scenery = scenery_for(@no_art, rect.width as i64, rect.height as i64)
         var s: Session = Session {
             phase: Phase.Terminal,
             width: rect.width as i64,
@@ -434,7 +502,12 @@ impl Session
             guest_on: false,
             guest_dirty: false,
             osc: GuestOsc.new(),
-            counters: FrameCounters.new()
+            counters: FrameCounters.new(),
+            splash: no_art,
+            scenery: scenery,
+            progress: PROGRESS_FULL,
+            bar_stale: false,
+            field_note: false
         }
         s.reflow()
         s
@@ -458,52 +531,39 @@ pub fn session_paint<S: Scanout>(s: @&Session, out: @&S)
         Login => paint_login(s, out)
         Terminal => paint_cells(s, out)
     s.stale = false
+    s.bar_stale = false
     s.counters.add_frame_micros(started.elapsed().as_micros())
 
-# The login surface is the compositor's, not a terminal's: the brand fill
-# and word, with the login form centred beneath the word and no tile.
+# The art, and the bar over it. Between full paints only the bar changes.
+fn paint_splash<S: Scanout>(s: @Session, out: @&S)
+    if s.stale
+        paint_backdrop(s.backdrop(), out, screen_rect(s))
+        paint_bar(s.backdrop(), out, s.stage().bar(), s.bar_filled_to())
+    else if s.bar_stale
+        paint_bar(s.backdrop(), out, s.stage().bar(), s.bar_filled_to())
+
+# The login surface is the compositor's, not a terminal's: the splash art
+# and its full bar, with the one field beneath and no tile.
 fn paint_login<S: Scanout>(s: @&Session, out: @&S)
     if s.stale
-        fill_rows(out, 0, out.height(), SPLASH)
-        let word: Rect = login_word_origin(s.width, s.height)
-        paint_heading_at(out, word.left() as i64, word.top() as i64)
+        paint_backdrop(s.backdrop(), out, screen_rect(s))
+        paint_bar(s.backdrop(), out, s.stage().bar(), s.bar_filled_to())
+        paint_field(out, s.stage().field())
         s.strips.forget_all()
-    # The login writes its cells without a paint plan, so its rows are
+    # The login writes its cells without a paint plan, so its one row is
     # compared cell by cell on every paint.
-    s.strips.touch(0, LOGIN_ROWS)
-    paint_rows(s, out, RowRange { lo: 0, hi: LOGIN_ROWS }, SPLASH, Turn.Still)
+    s.strips.touch(0, 1)
+    let last: i64 = if FIELD_COLS < s.cells.cols() then FIELD_COLS else s.cells.cols()
+    let field = ColSpan { lo: 0, hi: last }
+    paint_rows(s, out, RowRange { lo: 0, hi: 1 }, field, FIELD_BG, Turn.Still)
 
-# The product word at screen (x0, y0), one coverage pixel per screen pixel.
-fn paint_heading_at<S: Scanout>(out: @&S, x0: i64, y0: i64)
-    for gy in 0..HEAD_H
-        for gx in 0..HEAD_W
-            let a: u8 = head_coverage(gx, gy)
-            if a != 0
-                out.put(x0 + gx, y0 + gy, compose_opaque(SPLASH, INK, a))
+# The whole screen as a rect.
+fn screen_rect(s: @Session) -> Rect
+    Rect.new(0, 0, s.width as u32, s.height as u32)
 
-# The login form's text grid on a width-by-height screen: a fixed-width
-# block centred horizontally, with the word and form centred vertically as
-# one block. The compositor owns this surface; the terminal tile is not in
-# it.
-pub fn login_origin(width: i64, height: i64) -> Rect
-    let w: i64 = clamp(width, 1, MAX_EDGE)
-    let h: i64 = clamp(height, 1, MAX_EDGE)
-    let face: Face = face_for(w)
-    let form_w: i64 = LOGIN_FORM_COLS * face.cell_w()
-    let form_h: i64 = LOGIN_ROWS * face.cell_h()
-    let block_h: i64 = HEAD_H + WORD_GAP + form_h
-    let top: i64 = clamp((h - block_h) / 2, 0, MAX_EDGE)
-    let x: i64 = clamp((w - form_w) / 2, 0, MAX_EDGE)
-    let y: i64 = clamp(top + HEAD_H + WORD_GAP, 0, MAX_EDGE)
-    Rect.new(x as i32, y as i32, form_w as u32, form_h as u32)
-
-# The product word's rect on the login surface, centred above the form.
-pub fn login_word_origin(width: i64, height: i64) -> Rect
-    let w: i64 = clamp(width, 1, MAX_EDGE)
-    let form: Rect = login_origin(w, height)
-    let x: i64 = clamp((w - HEAD_W) / 2, 0, MAX_EDGE)
-    let y: i64 = form.top() as i64 - HEAD_H - WORD_GAP
-    Rect.new(x as i32, y as i32, HEAD_W as u32, HEAD_H as u32)
+# The rect the field's text grid starts in: the field inset by its padding.
+pub fn field_text(stage: @Stage) -> Rect
+    stage.field().inset(FIELD_PAD as u32)
 
 fn clamp(n: i64, lo: i64, hi: i64) -> i64
     if n < lo
@@ -511,23 +571,6 @@ fn clamp(n: i64, lo: i64, hi: i64) -> i64
     if n > hi
         return hi
     n
-
-fn fill_rows<S: Scanout>(out: @&S, y0: i64, y1: i64, rgb: u32)
-    out.fill_rect(0, y0, out.width(), y1 - y0, rgb)
-
-fn paint_splash<S: Scanout>(s: @Session, out: @&S)
-    if not s.stale
-        return
-    fill_rows(out, 0, out.height(), SPLASH)
-    let bar_y: i64 = s.height / 2
-    fill_rows(out, bar_y, clamp(bar_y + BAR_H, 0, s.height), ACCENT)
-    paint_word(s, out, bar_y)
-
-# The splash word, centred, sitting above the bar.
-fn paint_word<S: Scanout>(s: @Session, out: @&S, bar_y: i64)
-    let x0: i64 = (s.width - HEAD_W) / 2
-    let y0: i64 = bar_y - HEAD_H - WORD_GAP
-    paint_heading_at(out, x0, y0)
 
 fn paint_cells<S: Scanout>(s: @&Session, out: @&S)
     if s.guest_on
@@ -573,7 +616,8 @@ fn paint_plan<S: Scanout>(s: @&Session, out: @&S, surface: u32)
         s.strips.scroll(plan.scroll)
         turn = Turn.Turned
     s.strips.touch(plan.lo, plan.hi)
-    var damaged: bool = paint_rows(s, out, RowRange { lo: 0, hi: s.cells.rows() }, surface, turn)
+    let rows = RowRange { lo: 0, hi: s.cells.rows() }
+    var damaged: bool = paint_rows(s, out, rows, ColSpan.whole(s.cells.cols()), surface, turn)
     if paint_caret(s, out, plan.caret_before, Caret.Erased, surface)
         damaged = true
     if paint_caret(s, out, plan.caret_after, Caret.Drawn, surface)
@@ -605,29 +649,32 @@ fn paint_caret<S: Scanout>(
         None =>
             false
 
-# Bring the rows of `rows` to the frame: rasterise each row whose strip is
-# not current, cell by cell where the strip differs, and copy the cells that
-# changed, or the whole row when the ring turned. True when it put any pixel
-# on the frame.
-fn paint_rows<S: Scanout>(s: @&Session, out: @&S, rows: RowRange, surface: u32, turn: Turn) -> bool
+# Bring the columns `cols` of the rows of `rows` to the frame: rasterise
+# each row whose strip is not current, cell by cell where the strip differs,
+# and copy the cells that changed, or all of `cols` when the ring turned.
+# True when it put any pixel on the frame.
+fn paint_rows<S: Scanout>(
+    s: @&Session, out: @&S, rows: RowRange, cols: ColSpan, surface: u32, turn: Turn
+) -> bool
     var damaged: bool = false
     for row in rows.lo..rows.hi
         var changed: ColSpan = ColSpan.empty()
         if not s.strips.is_current(row)
-            changed = rasterise_row(s, row, surface)
+            changed = rasterise_row(s, row, cols, surface)
         let copy: ColSpan = match turn
-            Turn.Turned => ColSpan.whole(s.cells.cols())
+            Turn.Turned => cols
             Turn.Still => changed
         if not copy.is_empty()
             paint_row_span(@s.strips, out, row, copy, s.grid_x, s.grid_y)
             damaged = true
     damaged
 
-# Bring row `row`'s strip up to its line's current revision, composing the
-# cells that differ from what the strip shows. The columns it composed.
-fn rasterise_row(s: @&Session, row: i64, surface: u32) -> ColSpan
+# Bring the columns `cols` of row `row`'s strip up to its line's current
+# revision, composing the cells that differ from what the strip shows. The
+# columns it composed.
+fn rasterise_row(s: @&Session, row: i64, cols: ColSpan, surface: u32) -> ColSpan
     var changed: ColSpan = ColSpan.empty()
-    for col in 0..s.cells.cols()
+    for col in cols.lo..cols.hi
         let caret: Caret = if s.cells.is_cursor(row, col) then Caret.Drawn else Caret.Erased
         if compose_cell_at(s, row, col, caret, surface)
             changed = changed.with(col)
@@ -670,21 +717,21 @@ fn paint_canvas_tile<S: Scanout>(s: @&Session, out: @&S)
     out.fill_rect(0, 0, s.width, s.height, CANVAS)
     paint_tile_rect(out, split_rect(s.area, 0, s.layout.panes(), s.layout.split()))
 
-# A pane's fill and its rounded rim. Away from the corners the tile is a plain
-# 1px ring around a fill, so those are three rect fills and only the four
-# corner squares are decided pixel by pixel.
+# A pane's fill and its rounded rim, on the plain canvas.
 fn paint_tile_rect<S: Scanout>(out: @&S, rect: Rect)
     let tile: Tile = Tile.from_rect(rect)
-    paint_tile_at(@tile, out, TILE_BORDER)
+    let canvas: Picture = Picture.solid(0, 0, 0)
+    paint_tile_at(@tile, out, TILE_BORDER, @canvas)
 
 # Paint a pane session's text grid. The workspace draws the canvas and the
 # tile chrome, then hands each pane's grid here; the grid's origin is absolute
 # (Session.pane / Session.relayout). A pane with a guest paints its own two
-# tiles, because the split lives inside the pane.
-pub fn session_paint_pane<S: Scanout>(s: @&Session, out: @&S, rim: u32)
+# tiles, because the split lives inside the pane, over `under`: the
+# workspace's wallpaper, covering the screen from its top left.
+pub fn session_paint_pane<S: Scanout>(s: @&Session, out: @&S, rim: u32, under: @Picture)
     let started: Instant = Instant.now()
     if s.guest_on
-        paint_split_pane(s, out, rim)
+        paint_split_pane(s, out, rim, under)
         s.counters.add_frame_micros(started.elapsed().as_micros())
         return
     paint_plan(s, out, TILE_BG)
@@ -692,51 +739,21 @@ pub fn session_paint_pane<S: Scanout>(s: @&Session, out: @&S, rim: u32)
     s.counters.add_frame_micros(started.elapsed().as_micros())
 
 # The terminal and its guest inside a workspace pane: the pane's area becomes
-# the canvas and the two tiles, and both grids repaint.
-fn paint_split_pane<S: Scanout>(s: @&Session, out: @&S, rim: u32)
+# the wallpaper and the two tiles, and both grids repaint.
+fn paint_split_pane<S: Scanout>(s: @&Session, out: @&S, rim: u32, under: @Picture)
     let term: Rect = split_rect(s.area, 0, s.layout.panes(), s.layout.split())
     let guest: Rect = split_rect(s.area, 1, s.layout.panes(), s.layout.split())
     if s.stale
-        out.fill_rect(
-            s.area.left() as i64, s.area.top() as i64,
-            s.area.width as i64, s.area.height as i64, CANVAS
-        )
+        paint_backdrop(under, out, s.area)
         let term_tile: Tile = Tile.from_rect(term)
-        paint_tile_at(@term_tile, out, rim)
+        paint_tile_at(@term_tile, out, rim, under)
         let guest_tile: Tile = Tile.from_rect(guest)
-        paint_tile_at(@guest_tile, out, rim)
+        paint_tile_at(@guest_tile, out, rim, under)
     paint_grid(s, out)
     if s.stale or s.guest_dirty
         paint_guest(s, out, guest)
         s.guest_dirty = false
     s.stale = false
-
-# A tile's chrome at its own rect, with the rim in `rim`: the focused pane
-# passes the accent, the others the plain border.
-pub fn paint_tile_at<S: Scanout>(tile: @Tile, out: @&S, rim: u32)
-    out.fill_rect(tile.left(), tile.top(), tile.width(), tile.height(), rim)
-    out.fill_rect(tile.left() + 1, tile.top() + 1, tile.width() - 2, tile.height() - 2, TILE_BG)
-    paint_corners(tile, out, rim)
-
-# The four corner squares, the only place the ring and fill are rounded.
-fn paint_corners<S: Scanout>(tile: @Tile, out: @&S, rim: u32)
-    let r: i64 = tile.radius()
-    if r <= 0
-        return
-    let x_left: i64 = tile.left()
-    let x_right: i64 = tile.left() + tile.width() - r
-    let y_top: i64 = tile.top()
-    let y_bottom: i64 = tile.top() + tile.height() - r
-    for cy in 0..r
-        for cx in 0..r
-            let xl: i64 = x_left + cx
-            let xr: i64 = x_right + cx
-            let yt: i64 = y_top + cy
-            let yb: i64 = y_bottom + cy
-            out.put(xl, yt, tile.colour_rim(xl, yt, rim))
-            out.put(xr, yt, tile.colour_rim(xr, yt, rim))
-            out.put(xl, yb, tile.colour_rim(xl, yb, rim))
-            out.put(xr, yb, tile.colour_rim(xr, yb, rim))
 
 # How `cell` looks on a `surface` background: its colours resolved, reversed
 # by its attribute and again for the caret.

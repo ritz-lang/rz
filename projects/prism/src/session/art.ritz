@@ -1,0 +1,194 @@
+# art: Indium's splash and wallpaper pictures, where the splash puts its
+# progress bar and the login field over them, and painting a picture onto
+# a scanout.
+#
+# The image ships the art as PNG at /usr/share/indium (projects/indium/
+# assets); the session decodes it with the imaging package. The splash art
+# is square with the logo and wordmark in a band across its middle; the
+# stage covers the screen with it, scrolled so the band, the bar and the
+# field below it sit centred as one block. The boot harness
+# (projects/indium/tools/prism_art.py) reads these constants and repeats
+# the arithmetic.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import imaging.decode { decode_image }
+import imaging.image { Image, ImageError }
+
+import backend.scanout { Scanout, clamp_i64 }
+import session.tile { CANVAS }
+import term.font { Face, face_for }
+import types.picture { Cover, Picture, cover_picture, mix }
+import types.rect { Rect }
+
+pub const SPLASH_ART: StrView = "/usr/share/indium/indium.png"
+pub const WALLPAPER_ART: StrView = "/usr/share/indium/indium-wallpaper.png"
+
+# The splash art's logo-and-wordmark band, in thousandths of its height.
+pub const WORD_TOP_PERMILLE: i64 = 255
+pub const WORD_BOTTOM_PERMILLE: i64 = 718
+# The bar: its gap below the wordmark, its height, and its width as a share
+# of the screen's.
+pub const BAR_GAP: i64 = 28
+pub const BAR_H: i64 = 6
+pub const BAR_SPAN_PERCENT: i64 = 50
+# The login field: its gap below the bar, the cells it holds, and the
+# padding between its edge and its text.
+pub const FIELD_GAP: i64 = 28
+pub const FIELD_COLS: i64 = 24
+pub const FIELD_PAD: i64 = 10
+
+# The bar's filled part: this tint over the art at BAR_ALPHA (0 clear, 255
+# opaque). The rest of the bar is the track: a light veil at TRACK_ALPHA.
+pub const BAR_FILL: u32 = 0x007EC8E3
+pub const BAR_ALPHA: u8 = 176
+pub const TRACK: u32 = 0x00FFFFFF
+pub const TRACK_ALPHA: u8 = 56
+# The login field's fill and its 1px rim.
+pub const FIELD_BG: u32 = 0x00141A21
+pub const FIELD_BORDER: u32 = 0x007EC8E3
+
+const PERMILLE: i64 = 1000
+const PERCENT: i64 = 100
+const MAX_EDGE: i64 = 8192
+
+# Why a picture could not be loaded.
+pub enum ArtError
+    Read(Errno)             # the file could not be read
+    Decode(ImageError)      # its bytes are not an image the decoder reads
+
+impl ArtError
+    pub fn describe(self: ArtError) -> String
+        var out: String = string_new()
+        match self
+            Read(e) => format_into(@&out, "{e.message()}")
+            Decode(e) => format_into(@&out, "{e.describe()}")
+        out
+
+# The picture in the image file (PNG or JPEG) at `path`, its alpha dropped.
+pub fn load_picture(path: StrView) -> Result<Picture, ArtError>
+    let bytes: String = match read_file(path)
+        Ok(b) => b
+        Err(e) => return Err(ArtError.Read(e))
+    let image: Image = match decode_image(bytes.as_view().as_bytes())
+        Ok(i) => i
+        Err(e) => return Err(ArtError.Decode(e))
+    Ok(Picture.from_rgba(image.width, image.height, image.bytes()))
+
+# `pic` scaled and cropped to cover a width-by-height screen, centred: the
+# wallpaper behind the terminal.
+pub fn wallpaper_for(pic: @Picture, width: i64, height: i64) -> Picture
+    let cover: Cover = Cover.new(pic.width(), pic.height(), width, height)
+    cover_picture(pic, @cover)
+
+# The splash art fitted to a width-by-height screen: the stage, and the art
+# as the stage covers the screen with it.
+pub struct Scenery
+    stage: Stage
+    backdrop: Picture
+
+impl Scenery
+    pub fn stage(self: @Scenery) -> Stage
+        self.stage
+
+    pub fn backdrop(self: @Scenery) -> @Picture
+        @self.backdrop
+
+# `splash` fitted to a width-by-height screen. An empty picture gives an
+# empty backdrop, so a pane that never shows the splash allocates nothing.
+pub fn scenery_for(splash: @Picture, width: i64, height: i64) -> Scenery
+    let stage: Stage = stage_layout(splash.width(), splash.height(), width, height)
+    if splash.is_empty()
+        return Scenery { stage: stage, backdrop: Picture.solid(0, 0, 0) }
+    Scenery { stage: stage, backdrop: cover_picture(splash, @stage.cover) }
+
+# Where the splash and login draw on a width-by-height screen.
+pub struct Stage
+    cover: Cover        # how the splash art covers the screen
+    bar: Rect           # the progress bar, under the wordmark
+    field: Rect         # the login field, under the bar
+
+impl Stage
+    pub fn cover(self: @Stage) -> Cover
+        self.cover
+
+    pub fn bar(self: @Stage) -> Rect
+        self.bar
+
+    pub fn field(self: @Stage) -> Rect
+        self.field
+
+# The stage for art_w-by-art_h splash art on a width-by-height screen. The
+# field stays on screen even when the block is taller than the screen.
+pub fn stage_layout(art_w: i64, art_h: i64, width: i64, height: i64) -> Stage
+    let w: i64 = clamp_i64(width, 1, MAX_EDGE)
+    let h: i64 = clamp_i64(height, 1, MAX_EDGE)
+    let face: Face = face_for(w)
+    let base: Cover = Cover.new(art_w, art_h, w, h)
+    let word_top: i64 = base.scaled_y(art_h * WORD_TOP_PERMILLE / PERMILLE)
+    let word_bottom: i64 = base.scaled_y(art_h * WORD_BOTTOM_PERMILLE / PERMILLE)
+    let field_w: i64 = FIELD_COLS * face.cell_w() + 2 * FIELD_PAD
+    let field_h: i64 = face.cell_h() + 2 * FIELD_PAD
+    let below: i64 = BAR_GAP + BAR_H + FIELD_GAP + field_h
+    let block_h: i64 = word_bottom - word_top + below
+    let cover: Cover = base.with_top(word_top - (h - block_h) / 2)
+    let bar_w: i64 = w * BAR_SPAN_PERCENT / PERCENT
+    let lowest_bar: i64 = if h > below then h - below else 0
+    let bar_y: i64 = clamp_i64(word_bottom - cover.off_y() + BAR_GAP, 0, lowest_bar)
+    let field_y: i64 = bar_y + BAR_H + FIELD_GAP
+    Stage {
+        cover: cover,
+        bar: Rect.new(((w - bar_w) / 2) as i32, bar_y as i32, bar_w as u32, BAR_H as u32),
+        field: Rect.new(((w - field_w) / 2) as i32, field_y as i32, field_w as u32, field_h as u32)
+    }
+
+# The screen pixel (x, y) of a backdrop that covers the screen from its top
+# left: the picture where it reaches, CANVAS past its edges.
+pub fn backdrop_pixel(pic: @Picture, x: i64, y: i64) -> u32
+    if x < 0 or y < 0 or x >= pic.width() or y >= pic.height()
+        return CANVAS
+    pic.pixel(x, y)
+
+# Paint `area` of the screen from `pic`, which covers the screen from its
+# top left. Whatever of the area the picture doesn't reach is CANVAS.
+pub fn paint_backdrop<S: Scanout>(pic: @Picture, out: @&S, area: Rect)
+    let x0: i64 = clamp_i64(area.left() as i64, 0, MAX_EDGE)
+    let y0: i64 = clamp_i64(area.top() as i64, 0, MAX_EDGE)
+    let x1: i64 = clamp_i64(area.right() as i64, x0, MAX_EDGE)
+    let y1: i64 = clamp_i64(area.bottom() as i64, y0, MAX_EDGE)
+    let pic_x1: i64 = clamp_i64(pic.width(), x0, x1)
+    let pic_y1: i64 = clamp_i64(pic.height(), y0, y1)
+    if pic_x1 > x0
+        for y in y0..pic_y1
+            out.put_row(x0, y, pic.row(y).slice(x0, pic_x1))
+    if pic_x1 < x1
+        out.fill_rect(pic_x1, y0, x1 - pic_x1, y1 - y0, CANVAS)
+    if pic_y1 < y1
+        out.fill_rect(x0, pic_y1, pic_x1 - x0, y1 - pic_y1, CANVAS)
+
+# The progress bar at `bar` over `art`, the backdrop covering the screen,
+# filled left of screen column `filled_to`. The bar is translucent: the
+# filled part tints the art and the track veils it, so the art shows
+# through all of it.
+pub fn paint_bar<S: Scanout>(art: @Picture, out: @&S, bar: Rect, filled_to: i64)
+    for y in bar.top()..bar.bottom()
+        for x in bar.left()..bar.right()
+            let under: u32 = backdrop_pixel(art, x as i64, y as i64)
+            if (x as i64) < filled_to
+                out.put(x as i64, y as i64, mix(under, BAR_FILL, BAR_ALPHA))
+            else
+                out.put(x as i64, y as i64, mix(under, TRACK, TRACK_ALPHA))
+
+# The login field at `field`: a 1px rim around its fill. Its text is the
+# caller's.
+pub fn paint_field<S: Scanout>(out: @&S, field: Rect)
+    let x: i64 = field.left() as i64
+    let y: i64 = field.top() as i64
+    let w: i64 = field.width as i64
+    let h: i64 = field.height as i64
+    out.fill_rect(x, y, w, h, FIELD_BORDER)
+    out.fill_rect(x + 1, y + 1, w - 2, h - 2, FIELD_BG)

@@ -4,16 +4,21 @@ import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
+import types.picture { Cover, Picture, cover_picture, mix }
 import types.rect { Rect }
 
 import backend.scanout { RamFrame, Scanout }
 import input.keyboard { ScrollKey }
 import session.desk {
-    LoginOutcome, Phase, Session, session_paint, session_paint_pane, paint_tile_at,
-    login_origin, login_word_origin, SPLASH, ACCENT, INK
+    LoginOutcome, Phase, Session, session_paint, session_paint_pane,
+    field_text, SPLASH, ACCENT, INK, PLACEHOLDER, DENIED
 }
+import session.art {
+    BAR_ALPHA, BAR_FILL, FIELD_BG, FIELD_BORDER, TRACK, TRACK_ALPHA, Stage, WORD_BOTTOM_PERMILLE,
+    paint_backdrop, stage_layout,
+}
+import session.chrome { paint_tile_at }
 import term.font { Face, face_for }
-import session.heading { HEAD_W, HEAD_H, head_on }
 import session.tile {
     CANVAS, TILE_BG, TILE_BORDER, PAD, Layout, Split, Tile,
     content_rect, inner_rect, pane_rect, split_rect, tile_rect,
@@ -24,8 +29,38 @@ const SCREEN_W: i64 = 320
 const SCREEN_H: i64 = 200
 # A colour the session never paints.
 const MARKER: u32 = 0x00FF00FF
-# The baked Indium wordmark's ink pixels: the label's raster signature.
-const INDIUM_INK: i64 = 3067
+
+# A width-by-height picture that differs at every pixel: x in red, y in
+# green, and `blue` in blue, so a test can tell which picture it sees and
+# where.
+fn gradient(width: i64, height: i64, blue: u32) -> Picture
+    var pix: Vec<u32> = vec_zeroed<u32>(width * height)
+    for y in 0..height
+        for x in 0..width
+            pix.set(y * width + x, (((x % 256) as u32) << 16) | (((y % 256) as u32) << 8) | blue)
+    match Picture.from_pixels(width, height, pix)
+        Some(p) => p
+        None => Picture.solid(0, 0, 0)
+
+# Square splash art, as Indium's is.
+fn splash_art() -> Picture
+    gradient(200, 200, 0x10)
+
+# A session showing splash_art on a width-by-height screen.
+fn art_session(w: i64, h: i64) -> Session
+    Session.with_splash(w, h, splash_art())
+
+[[test_helper]]
+fn assert_rect_inside(r: Rect, w: i64, h: i64)
+    assert r.left() >= 0 and r.top() >= 0, "on screen at the top left"
+    assert (r.right() as i64) <= w and (r.bottom() as i64) <= h, "on screen at the bottom right"
+
+# No wallpaper: the tiles sit on the plain canvas.
+fn no_wallpaper() -> Picture
+    Picture.solid(0, 0, 0)
+
+fn inside(r: Rect, x: i64, y: i64) -> bool
+    x >= r.left() as i64 and x < r.right() as i64 and y >= r.top() as i64 and y < r.bottom() as i64
 
 fn type_text(s: @&Session, text: StrView)
     for b in text
@@ -153,22 +188,23 @@ fn test_a_changed_cell_clears_its_old_glyph() -> i32
             assert frame.pixel(x0 + gx, y0 + gy) == TILE_BG, "the old glyph is cleared"
     0
 
-# The row under the username must not paint over the bottom of its glyphs.
+# A terminal row's glyphs keep the bottom of their cell: the next row does
+# not paint over them.
 [[test]]
-fn test_login_glyphs_keep_the_lower_half_of_the_cell() -> i32
+fn test_glyphs_keep_the_lower_half_of_the_cell() -> i32
     var frame: RamFrame = RamFrame.new(SCREEN_W, SCREEN_H)
-    var s: Session = Session.new(SCREEN_W, SCREEN_H)
-    s.finish_startup()
+    var s: Session = logged_in()
+    s.show_stream("h\nx")
     session_paint(@&s, @&frame)
     let face: Face = face_for(SCREEN_W)
+    let grid: Rect = inner_rect(SCREEN_W, SCREEN_H)
     var found: bool = false
-    let form: Rect = login_origin(SCREEN_W, SCREEN_H)
     for y in face.cell_h() / 2..face.cell_h()
         for x in 0..face.cell_w()
             if face.on('h', x, y)
-                let px: i64 = form.left() as i64 + x
-                let py: i64 = form.top() as i64 + y
-                assert frame.pixel(px, py) != SPLASH, "the glyph keeps its lower pixels"
+                let px: i64 = grid.left() as i64 + x
+                let py: i64 = grid.top() as i64 + y
+                assert frame.pixel(px, py) != TILE_BG, "the glyph keeps its lower pixels"
                 found = true
     assert found, "h has ink below the middle of the cell"
     0
@@ -191,24 +227,27 @@ fn assert_cell_is_1to1(frame: @RamFrame, face: Face, c: u8, x0: i64, y0: i64, su
                 assert p != surface and p != INK, "a soft pixel blends"
 
 [[test]]
-fn test_login_glyphs_are_drawn_one_pixel_per_pixel() -> i32
+fn test_glyphs_are_drawn_one_pixel_per_pixel() -> i32
     let w: i64 = 1600
     let h: i64 = 900
     var frame: RamFrame = RamFrame.new(w, h)
     var s: Session = Session.new(w, h)
     s.finish_startup()
+    type_text(@&s, "harland")
+    let _opened: LoginOutcome = s.enter()
+    s.show_stream("ha")
     session_paint(@&s, @&frame)
     let face: Face = face_for(w)
-    let form: Rect = login_origin(w, h)
-    let ox: i64 = form.left() as i64
-    let oy: i64 = form.top() as i64
-    assert_cell_is_1to1(@frame, face, 'h', ox, oy, SPLASH)
-    assert_cell_is_1to1(@frame, face, 'a', ox + face.cell_w(), oy, SPLASH)
+    let grid: Rect = inner_rect(w, h)
+    let ox: i64 = grid.left() as i64
+    let oy: i64 = grid.top() as i64
+    assert_cell_is_1to1(@frame, face, 'h', ox, oy, TILE_BG)
+    assert_cell_is_1to1(@frame, face, 'a', ox + face.cell_w(), oy, TILE_BG)
     0
 
 # A glyph's edge is a coverage-weighted blend of ink and its surface, not
 # one or the other. This is what makes the face smooth instead of 1-bit
-# blocky. Fails the calling test at the grid's first edge that is a plain
+# blocky. Fails the calling test at the field's first edge that is a plain
 # colour.
 [[test_helper]]
 fn assert_soft_glyph_edges(w: i64, h: i64)
@@ -216,14 +255,14 @@ fn assert_soft_glyph_edges(w: i64, h: i64)
     var s: Session = Session.new(w, h)
     s.finish_startup()
     session_paint(@&s, @&frame)
-    let form: Rect = login_origin(w, h)
+    let text: Rect = field_text(@s.stage())
     var blended: i64 = 0
-    for y in form.top()..form.bottom()
-        for x in form.left()..form.right()
-            let p: u32 = frame.pixel(x, y)
-            if p != INK and p != SPLASH
+    for y in text.top()..text.bottom()
+        for x in text.left()..text.right()
+            let p: u32 = frame.pixel(x as i64, y as i64)
+            if p != INK and p != FIELD_BG
                 blended += 1
-    assert blended > 0, "a glyph edge blends ink into the login surface"
+    assert blended > 0, "a glyph edge blends ink into the field"
 
 [[test]]
 fn test_login_glyph_edges_are_antialiased() -> i32
@@ -240,43 +279,127 @@ fn test_antialiased_text_at_a_desktop_resolution() -> i32
 # Splash
 # ============================================================================
 
+# The splash is the art covering the screen: away from the bar every pixel
+# is the scaled art, cropped to the stage.
 [[test]]
-fn test_splash_is_the_fill_the_bar_and_the_word() -> i32
-    var frame: RamFrame = RamFrame.new(SCREEN_W, SCREEN_H)
-    var s: Session = Session.new(SCREEN_W, SCREEN_H)
+fn test_splash_is_the_art_covering_the_screen() -> i32
+    let w: i64 = 400
+    let h: i64 = 225
+    var frame: RamFrame = RamFrame.new(w, h)
+    var s: Session = art_session(w, h)
     session_paint(@&s, @&frame)
     assert_phase(@s, Phase.Splash)
-    assert frame.pixel(0, 0) == SPLASH, "the corner is the splash fill"
-    assert frame.pixel(160, 100) == ACCENT, "the bar crosses the middle"
-    assert frame.pixel(160, 8) == SPLASH, "above the word is fill"
-    # At 320 wide the word is unscaled, centred, 8 pixels above the bar.
-    let x0: i64 = (SCREEN_W - HEAD_W) / 2
-    let y0: i64 = SCREEN_H / 2 - HEAD_H - 8
-    var ink: i64 = 0
-    for gy in 0..HEAD_H
-        for gx in 0..HEAD_W
-            if head_on(gx, gy)
-                assert frame.pixel(x0 + gx, y0 + gy) != SPLASH, "each pixel of the word"
-                ink += 1
-    assert ink > 0, "the word has ink"
+    let art: Picture = splash_art()
+    let cover: Cover = s.stage().cover()
+    let want: Picture = cover_picture(@art, @cover)
+    let bar: Rect = s.stage().bar()
+    for y in 0..h
+        for x in 0..w
+            if not inside(bar, x, y)
+                assert frame.pixel(x, y) == want.pixel(x, y), "the art, scaled and cropped"
     0
 
-# The word's edges are blended into the splash, not a hard 1-bit mask.
+# Without its art the splash is the plain splash colour, bar aside.
 [[test]]
-fn test_splash_word_edges_are_antialiased() -> i32
+fn test_splash_without_art_is_the_plain_fill() -> i32
     var frame: RamFrame = RamFrame.new(SCREEN_W, SCREEN_H)
     var s: Session = Session.new(SCREEN_W, SCREEN_H)
     session_paint(@&s, @&frame)
-    let x0: i64 = (SCREEN_W - HEAD_W) / 2
-    let y0: i64 = SCREEN_H / 2 - HEAD_H - 8
-    var blended: i64 = 0
-    for gy in 0..HEAD_H
-        for gx in 0..HEAD_W
-            let p: u32 = frame.pixel(x0 + gx, y0 + gy)
-            if p != SPLASH and p != INK
-                blended += 1
-    assert blended > 0, "the word has a soft edge between fill and ink"
+    assert frame.pixel(0, 0) == SPLASH, "the corner"
+    assert frame.pixel(SCREEN_W - 1, SCREEN_H - 1) == SPLASH, "the other corner"
     0
+
+# The bar is see-through: its filled part is the art tinted with the accent,
+# the rest the art under a light veil. No pixel of it is the opaque accent
+# or black.
+[[test]]
+fn test_splash_bar_is_translucent_over_the_art() -> i32
+    let w: i64 = 400
+    let h: i64 = 225
+    var frame: RamFrame = RamFrame.new(w, h)
+    var s: Session = art_session(w, h)
+    s.set_progress(1, 2)
+    session_paint(@&s, @&frame)
+    let bar: Rect = s.stage().bar()
+    let half: i64 = bar.left() as i64 + (bar.right() as i64 - bar.left() as i64) / 2
+    for y in bar.top()..bar.bottom()
+        for x in bar.left()..bar.right()
+            let under: u32 = s.backdrop().pixel(x as i64, y as i64)
+            let p: u32 = frame.pixel(x as i64, y as i64)
+            if (x as i64) < half
+                assert p == mix(under, BAR_FILL, BAR_ALPHA), "the filled part tints the art"
+            else
+                assert p == mix(under, TRACK, TRACK_ALPHA), "the track veils the art"
+            assert p != BAR_FILL, "never the opaque fill"
+            assert p != 0, "never black"
+    0
+
+# Progress repaints the bar alone, filling it left to right; past the total
+# fills it all.
+[[test]]
+fn test_splash_progress_repaints_only_the_bar() -> i32
+    let w: i64 = 400
+    let h: i64 = 225
+    var frame: RamFrame = RamFrame.new(w, h)
+    var s: Session = art_session(w, h)
+    session_paint(@&s, @&frame)
+    frame.put(0, 0, MARKER)
+    let bar: Rect = s.stage().bar()
+    let x0: i64 = bar.left() as i64
+    let y0: i64 = bar.top() as i64
+    let last: i64 = bar.right() as i64 - 1
+    let track_left: u32 = frame.pixel(x0, y0)
+    s.set_progress(1, 4)
+    session_paint(@&s, @&frame)
+    assert frame.pixel(0, 0) == MARKER, "nothing but the bar is painted"
+    assert frame.pixel(x0, y0) != track_left, "the left end filled"
+    let under: u32 = s.backdrop().pixel(last, y0)
+    assert frame.pixel(last, y0) == mix(under, TRACK, TRACK_ALPHA), "the right end is still track"
+    s.set_progress(9, 4)
+    session_paint(@&s, @&frame)
+    assert frame.pixel(last, y0) == mix(under, BAR_FILL, BAR_ALPHA), "past the total is full"
+    0
+
+# The bar sits under the art's wordmark and the field under the bar, all on
+# screen, at Indium's boot mode and on a 4:3 screen.
+[[test]]
+fn test_stage_puts_the_bar_under_the_wordmark_and_the_field_under_the_bar() -> i32
+    for size in [1600, 1400]
+        let w: i64 = size
+        let h: i64 = if size == 1600 then 900 else 1050
+        let stage: Stage = stage_layout(1254, 1254, w, h)
+        let cover: Cover = stage.cover()
+        let word_bottom: i64 = cover.screen_y(1254 * WORD_BOTTOM_PERMILLE / 1000)
+        assert word_bottom > 0 and word_bottom < h, "the wordmark is on screen"
+        assert (stage.bar().top() as i64) > word_bottom, "the bar is under the wordmark"
+        assert stage.field().top() > stage.bar().bottom(), "the field is under the bar"
+        assert_rect_inside(stage.bar(), w, h)
+        assert_rect_inside(stage.field(), w, h)
+        let mid: i64 = w / 2
+        let field: Rect = stage.field()
+        assert (field.left() as i64) < mid and (field.right() as i64) > mid, "the field is centred"
+    0
+
+# Indium's art at the boot mode: the numbers the boot harness's copy of the
+# arithmetic (projects/indium/tools/prism_art.py) is pinned to as well.
+[[test]]
+fn test_stage_at_the_boot_mode() -> i32
+    let stage: Stage = stage_layout(1254, 1254, 1600, 900)
+    assert stage.cover().off_y() == 382
+    let bar: Rect = stage.bar()
+    assert bar.left() == 400 and bar.top() == 792 and bar.width == 800 and bar.height == 6
+    let field: Rect = stage.field()
+    assert field.left() == 646 and field.top() == 826 and field.width == 308 and field.height == 46
+    0
+
+# A screen too short for the block still shows the whole field.
+[[test]]
+fn test_stage_keeps_the_field_on_a_short_screen() -> i32
+    let stage: Stage = stage_layout(1254, 1254, 1600, 120)
+    assert_rect_inside(stage.field(), 1600, 120)
+    0
+
+
 
 [[test]]
 fn test_splash_keys_do_nothing() -> i32
@@ -295,30 +418,56 @@ fn test_splash_keys_do_nothing() -> i32
 # Login
 # ============================================================================
 
+# The login is one field under the bar: away from the bar and the field
+# the screen is the splash art, and the field is a rim around a fill.
 [[test]]
-fn test_login_names_harland_and_checks_the_password() -> i32
+fn test_login_is_one_field_under_the_bar_on_the_art() -> i32
+    let w: i64 = 400
+    let h: i64 = 225
+    var frame: RamFrame = RamFrame.new(w, h)
+    var s: Session = art_session(w, h)
+    s.finish_startup()
+    session_paint(@&s, @&frame)
+    assert_phase(@s, Phase.Login)
+    let bar: Rect = s.stage().bar()
+    let field: Rect = s.stage().field()
+    for y in 0..h
+        for x in 0..w
+            if not inside(bar, x, y) and not inside(field, x, y)
+                assert frame.pixel(x, y) == s.backdrop().pixel(x, y), "the art everywhere else"
+    let last: i64 = bar.right() as i64 - 1
+    let bar_y: i64 = bar.top() as i64
+    let under: u32 = s.backdrop().pixel(last, bar_y)
+    assert frame.pixel(last, bar_y) == mix(under, BAR_FILL, BAR_ALPHA), "the bar is full"
+    let fx: i64 = field.left() as i64
+    let fy: i64 = field.top() as i64
+    assert frame.pixel(fx, fy) == FIELD_BORDER, "the field's rim"
+    assert frame.pixel(fx + 2, fy + 2) == FIELD_BG, "the field's fill"
+    0
+
+[[test]]
+fn test_login_field_names_harland_and_checks_the_password() -> i32
     var frame: RamFrame = RamFrame.new(SCREEN_W, SCREEN_H)
     var s: Session = Session.new(SCREEN_W, SCREEN_H)
     s.finish_startup()
     session_paint(@&s, @&frame)
     assert_phase(@s, Phase.Login)
-    assert s.shows_line("harland"), "the login names harland"
-    assert frame.pixel(SCREEN_W - 1, SCREEN_H - 1) == SPLASH, "the login is the compositor surface"
+    assert s.shows_line(PLACEHOLDER), "the empty field asks for harland's password"
     type_text(@&s, "nope")
+    assert not s.shows_line(PLACEHOLDER), "the first key replaced the placeholder"
     assert s.enter() == LoginOutcome.Denied, "the wrong password is refused"
     assert_phase(@s, Phase.Login)
-    assert s.shows_line("harland"), "the login still names harland"
-    assert s.shows_line("denied"), "the wrong password was refused"
+    assert s.shows_line(DENIED), "the field says it was refused"
     assert not s.shows_line("nope"), "the password is not on screen"
     type_text(@&s, "Harland")
+    assert not s.shows_line(DENIED), "the next key clears the refusal"
     assert s.enter() == LoginOutcome.Denied, "the password is case-sensitive"
     assert_phase(@s, Phase.Login)
     type_text(@&s, "harland")
     assert s.enter() == LoginOutcome.Opened, "the password opens the terminal"
     session_paint(@&s, @&frame)
     assert_phase(@s, Phase.Terminal)
-    assert not s.shows_line("harland"), "the login is cleared for the shell"
-    assert not s.shows_line("denied"), "the refusal is gone"
+    assert not s.shows_line(DENIED), "the refusal is gone"
     0
 
 # Each password keystroke shows, at once, as a `*` and never as itself.
@@ -330,8 +479,8 @@ fn test_login_masks_each_keystroke_with_a_star() -> i32
     session_paint(@&s, @&frame)
     type_text(@&s, "ab")
     session_paint(@&s, @&frame)
-    assert s.shows_line("password**"), "one star per keystroke"
-    assert not s.shows_line("passwordab"), "the password is not on screen"
+    assert s.shows_line("**"), "one star per keystroke"
+    assert not s.shows_line("ab"), "the password is not on screen"
     0
 
 # Backspace rubs out the last star and drops the byte it stood for.
@@ -344,7 +493,7 @@ fn test_login_backspace_rubs_out_the_last_star() -> i32
     type_text(@&s, "harlandx")
     s.type_byte(127)
     session_paint(@&s, @&frame)
-    assert s.shows_line("password*******"), "the extra star is gone"
+    assert s.shows_line("*******"), "the extra star is gone"
     assert s.enter() == LoginOutcome.Opened, "the password still matches"
     assert_phase(@s, Phase.Terminal)
     0
@@ -357,7 +506,7 @@ fn test_login_ps2_backspace_rubs_out_the_last_star() -> i32
     type_text(@&s, "harlandx")
     s.type_byte(8)
     session_paint(@&s, @&frame)
-    assert s.shows_line("password*******"), "the extra star is gone"
+    assert s.shows_line("*******"), "the extra star is gone"
     assert s.enter() == LoginOutcome.Opened, "the password still matches"
     assert_phase(@s, Phase.Terminal)
     0
@@ -388,8 +537,7 @@ fn test_terminal_opens_on_a_clean_screen() -> i32
     type_text(@&s, "harland")
     let _opened: LoginOutcome = s.enter()
     session_paint(@&s, @&frame)
-    assert not s.shows_line("harland"), "the login text is gone"
-    assert not s.shows_line("password"), "the password row is gone"
+    assert not s.shows_line("*******"), "the login text is gone"
     assert frame.pixel(SCREEN_W - 1, SCREEN_H - 1) == CANVAS, "the tile sits on the canvas"
     0
 
@@ -538,8 +686,8 @@ fn test_terminal_cursor_survives_scrolling() -> i32
     assert frame.pixel(x0 + face.cell_w(), y0) == INK, "the cursor moved with the byte"
     0
 
-# The login is the compositor's surface, not a terminal tile: the brand
-# fill covers the frame and the tile's fill and rim appear nowhere.
+# The login is the compositor's surface, not a terminal tile: the splash
+# covers the frame and the tile's fill and rim appear nowhere.
 [[test]]
 fn test_login_surface_is_compositor_drawn_not_a_terminal_tile() -> i32
     var frame: RamFrame = RamFrame.new(SCREEN_W, SCREEN_H)
@@ -555,28 +703,7 @@ fn test_login_surface_is_compositor_drawn_not_a_terminal_tile() -> i32
             assert p != TILE_BORDER, "no terminal rim on the login"
     0
 
-# The distribution's wordmark sits above the form. The baked word is
-# Indium's: its ink mass is that label's, not the compositor name's.
-[[test]]
-fn test_login_wordmark_is_the_indium_label() -> i32
-    var frame: RamFrame = RamFrame.new(SCREEN_W, SCREEN_H)
-    var s: Session = Session.new(SCREEN_W, SCREEN_H)
-    s.finish_startup()
-    session_paint(@&s, @&frame)
-    let word: Rect = login_word_origin(SCREEN_W, SCREEN_H)
-    let form: Rect = login_origin(SCREEN_W, SCREEN_H)
-    assert word.bottom() <= form.top(), "the word is above the form"
-    assert (word.left() as i64) + HEAD_W <= SCREEN_W, "the whole word fits"
-    var ink: i64 = 0
-    for y in 0..HEAD_H
-        for x in 0..HEAD_W
-            if head_on(x, y)
-                let px: i64 = word.left() as i64 + x
-                let py: i64 = word.top() as i64 + y
-                assert frame.pixel(px, py) != SPLASH, "every word pixel is painted"
-                ink += 1
-    assert ink == INDIUM_INK, "the word is the Indium label, not Prism"
-    0
+
 
 # The memory frame's rect fill lands only inside the frame, clipping edges.
 [[test]]
@@ -1008,7 +1135,7 @@ fn test_a_pane_paints_text_at_its_own_origin() -> i32
     var s: Session = Session.pane(rect)
     s.show_stream("hi")
     var out = RamFrame.new(SCREEN_W, SCREEN_H)
-    session_paint_pane(@&s, @&out, TILE_BORDER)
+    session_paint_pane(@&s, @&out, TILE_BORDER, @no_wallpaper())
     let face: Face = face_for(rect.width as i64)
     let ox: i64 = rect.left() as i64 + PAD
     let oy: i64 = rect.top() as i64 + PAD
@@ -1026,11 +1153,63 @@ fn test_the_focused_pane_rim_is_the_accent() -> i32
     let rect: Rect = pane_rect(0, 2, Split.Columns, SCREEN_W, SCREEN_H)
     let tile: Tile = Tile.from_rect(rect)
     var out = RamFrame.new(SCREEN_W, SCREEN_H)
-    paint_tile_at(@tile, @&out, ACCENT)
+    paint_tile_at(@tile, @&out, ACCENT, @no_wallpaper())
     let mid: i64 = tile.left() + tile.width() / 2
     assert out.pixel(mid, tile.top()) == ACCENT, "the focused rim"
-    paint_tile_at(@tile, @&out, TILE_BORDER)
+    paint_tile_at(@tile, @&out, TILE_BORDER, @no_wallpaper())
     assert out.pixel(mid, tile.top()) == TILE_BORDER, "the unfocused rim"
+    0
+
+# Behind the tiles the screen is the wallpaper: where a tile's corner is
+# rounded off, the wallpaper's own pixel shows, not a flat canvas.
+[[test]]
+fn test_tile_corners_show_the_wallpaper() -> i32
+    let wallpaper: Picture = gradient(SCREEN_W, SCREEN_H, 0x80)
+    let rect: Rect = pane_rect(0, 1, Split.Columns, SCREEN_W, SCREEN_H)
+    let tile: Tile = Tile.from_rect(rect)
+    var out = RamFrame.new(SCREEN_W, SCREEN_H)
+    paint_backdrop(@wallpaper, @&out, Rect.new(0, 0, SCREEN_W as u32, SCREEN_H as u32))
+    paint_tile_at(@tile, @&out, TILE_BORDER, @wallpaper)
+    assert tile.radius() > 0, "the tile is rounded"
+    let x: i64 = tile.left()
+    let y: i64 = tile.top()
+    assert not tile.covers(x, y), "the corner pixel is outside the rounding"
+    assert out.pixel(x, y) == wallpaper.pixel(x, y), "the wallpaper in the corner"
+    assert out.pixel(0, 0) == wallpaper.pixel(0, 0), "the wallpaper around the tile"
+    let mid: i64 = tile.left() + tile.width() / 2
+    assert out.pixel(mid, tile.top() + tile.height() / 2) == TILE_BG, "the tile is opaque"
+    0
+
+# A backdrop smaller than the area leaves the canvas past its edges, and a
+# row is copied from the picture at the same screen place.
+[[test]]
+fn test_backdrop_paints_the_picture_and_the_canvas_past_it() -> i32
+    let pic: Picture = gradient(6, 4, 0x80)
+    var out = RamFrame.new(10, 8)
+    paint_backdrop(@pic, @&out, Rect.new(2, 1, 6, 5))
+    assert out.pixel(2, 1) == pic.pixel(2, 1), "the area's corner"
+    assert out.pixel(5, 3) == pic.pixel(5, 3), "inside the picture"
+    assert out.pixel(7, 2) == CANVAS, "right of the picture"
+    assert out.pixel(3, 5) == CANVAS, "below the picture"
+    assert out.pixel(1, 1) == 0, "left of the area is untouched"
+    assert out.pixel(8, 2) == 0, "right of the area is untouched"
+    0
+
+# A guest split inside a pane fills the pane's gaps with the wallpaper.
+[[test]]
+fn test_a_split_pane_sits_on_the_wallpaper() -> i32
+    let wallpaper: Picture = gradient(SCREEN_W, SCREEN_H, 0x80)
+    let rect: Rect = pane_rect(0, 1, Split.Columns, SCREEN_W, SCREEN_H)
+    var s: Session = Session.pane(rect)
+    s.start_guest()
+    var out = RamFrame.new(SCREEN_W, SCREEN_H)
+    session_paint_pane(@&s, @&out, TILE_BORDER, @wallpaper)
+    let term: Rect = split_rect(rect, 0, s.layout().panes(), s.layout().split())
+    let guest: Rect = split_rect(rect, 1, s.layout().panes(), s.layout().split())
+    assert guest.left() > term.right(), "the tiles side by side with a gap"
+    let x: i64 = (term.right() as i64 + guest.left() as i64) / 2
+    let y: i64 = term.top() as i64 + term.height as i64 / 2
+    assert out.pixel(x, y) == wallpaper.pixel(x, y), "the gap between the tiles is the wallpaper"
     0
 
 # A pane moved from a full screen to half of it puts its grid at the new
@@ -1042,7 +1221,7 @@ fn test_relayout_moves_the_grid_to_the_pane() -> i32
     s.relayout(right)
     s.show_stream("hi")
     var out = RamFrame.new(SCREEN_W, SCREEN_H)
-    session_paint_pane(@&s, @&out, TILE_BORDER)
+    session_paint_pane(@&s, @&out, TILE_BORDER, @no_wallpaper())
     let face: Face = face_for(right.width as i64)
     let ox: i64 = right.left() as i64 + PAD
     let oy: i64 = right.top() as i64 + PAD
@@ -1090,15 +1269,15 @@ fn test_incremental_pane_paint_matches_one_full_repaint() -> i32
     var burst: Session = Session.pane(rect)
     var a: RamFrame = RamFrame.new(SCREEN_W, SCREEN_H)
     var b: RamFrame = RamFrame.new(SCREEN_W, SCREEN_H)
-    session_paint_pane(@&steady, @&a, TILE_BORDER)
-    session_paint_pane(@&burst, @&b, TILE_BORDER)
+    session_paint_pane(@&steady, @&a, TILE_BORDER, @no_wallpaper())
+    session_paint_pane(@&burst, @&b, TILE_BORDER, @no_wallpaper())
     for i in 0..40
         var line: String = string_new()
         format_into(@&line, "pane {i}\n")
         steady.show_stream(line.as_view())
-        session_paint_pane(@&steady, @&a, TILE_BORDER)
+        session_paint_pane(@&steady, @&a, TILE_BORDER, @no_wallpaper())
         burst.show_stream(line.as_view())
-    session_paint_pane(@&burst, @&b, TILE_BORDER)
+    session_paint_pane(@&burst, @&b, TILE_BORDER, @no_wallpaper())
     assert a.digest() == b.digest(), "the incremental pane is the full repaint"
     0
 

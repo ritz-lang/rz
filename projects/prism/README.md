@@ -47,9 +47,10 @@ projects/prism/build/debug/hello_gfx.elf
 `prism_session` is the v1 single-process session: `mode=prism-session` boots
 it directly, and `mode=prism` falls back to it while the split pair is not in
 the image. It maps
-the GOP framebuffer (`src/backend/`), paints a splash and a login, then runs
-one interactive `/bin/rzsh` on a pseudo-terminal (`src/session/`,
-`src/boot.ritz`). The console's stdin is raw, so every key goes to the pty
+the GOP framebuffer (`src/backend/`), paints the Indium splash art and a
+one-field login from `/usr/share/indium` (PNG, decoded with `imaging`),
+then runs one interactive `/bin/rzsh` on a pseudo-terminal over the
+wallpaper (`src/session/`, `src/boot.ritz`). The console's stdin is raw, so every key goes to the pty
 master as it arrives and the shell's line editor echoes it through the pty;
 the master's output is drawn as a terminal draws it. A program the shell
 runs gets the same terminal: an interactive full-screen program
