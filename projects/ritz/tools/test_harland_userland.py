@@ -301,7 +301,7 @@ def test_a_pinned_entry_builds_with_ritz1_bootstrap_under_ritz0(fake_world):
     """ritz0 can't build Buddhafinger (#4813): its pin stands in for it."""
     r = _stage(fake_world, "ritz0", "--build-only")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert _pinned_builds(fake_world) == ["build buddhafinger --compiler ritz1_bootstrap"]
+    assert _pinned_builds(fake_world) == ["build buddhafinger --compiler ritz1_bootstrap --target-os harland"]
     assert "make ritz1_bootstrap" in fake_world["log"].read_text()
 
 
@@ -310,7 +310,7 @@ def test_a_pinned_entry_builds_with_ritz1_as_itself(fake_world):
     ritz1_bootstrap, so the pin yields to any ritz1 compiler."""
     r = _stage(fake_world, "ritz1", "--build-only")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert _pinned_builds(fake_world) == ["build buddhafinger --compiler ritz1"]
+    assert _pinned_builds(fake_world) == ["build buddhafinger --compiler ritz1 --target-os harland"]
     assert "make ritz1_bootstrap" not in fake_world["log"].read_text()
 
 

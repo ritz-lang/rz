@@ -648,11 +648,30 @@ def test_tools_are_built_with_the_system_linker(fakes, tmp_path, monkeypatch):
 
 # --- the on-demand tool ---------------------------------------------------------
 
-def test_tool_override_must_be_executable(fakes, tmp_path, monkeypatch):
+def _path_cli(*args, **env):
+    import subprocess
+    return subprocess.run([sys.executable, str(PKG_DIR / "producers.py"), "path", *args],
+                          env={**os.environ, **env}, capture_output=True, text=True,
+                          timeout=60)
+
+
+def test_tool_override_must_be_executable_and_path_prints_the_tool(fakes, tmp_path,
+                                                                    monkeypatch):
     import producers
     monkeypatch.setenv("RITZ_RLLVM", str(tmp_path / "missing"))
     with pytest.raises(producers.ProducerError, match="RITZ_RLLVM"):
         producers.tool("rllvm")
+    # `producers.py path NAME`: prints the tool, refuses a non-tool, and
+    # reports the same refusal as exit 1.
+    r = _path_cli("razm")
+    assert r.returncode == 0, r.stderr
+    assert r.stdout == f"{fakes.bin / 'razm'}\n"
+    r = _path_cli("clang")
+    assert r.returncode == 2
+    assert "rllvm, razm or rld" in r.stderr
+    r = _path_cli("rld", RITZ_RLD=str(tmp_path / "absent"))
+    assert r.returncode == 1
+    assert "not an executable file" in r.stderr
 
 
 def test_tool_copy_is_current_only_while_its_sources_are(tmp_path, monkeypatch):
@@ -718,3 +737,4 @@ def test_tool_compiler_is_ritz0_else_a_built_ritz1(tmp_path, monkeypatch, llvmli
             assert producers.tool_compiler() == want
     finally:
         producers.reset_memo()
+
