@@ -26,6 +26,9 @@ from pathlib import Path
 
 import pytest
 
+# The scenarios share one build (`program`), so one worker runs them.
+pytestmark = pytest.mark.xdist_group("harland_initramfs_load")
+
 RITZ0_DIR = Path(__file__).resolve().parents[1]
 RITZ_ROOT = RITZ0_DIR.parent
 PROJECTS = RITZ_ROOT.parent
@@ -202,15 +205,32 @@ STUBS = {
 REAL = ["fs/kfs.ritz", "fs/persist.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "syscall/errno.ritz"]
 
 
-def _run(tmp_path, src):
-    """Build `src` with the stub tree and the REAL kernel modules as a package
-    depending on goliath and cryptosec (as harland's ritz.toml does), run it
-    in tmp_path: its exit code."""
-    pkg = tmp_path / "pkg"
+# Each scenario is a module whose `run_<name>` is the scenario's program; `t`
+# runs the one its first argument names.  The three share one build: the
+# kernel's fs modules with goliath and cryptosec are the cost of this file.
+SCENARIOS = {"initramfs": "s_initramfs", "borrowed": "s_borrowed", "two_phase": "s_two_phase"}
+
+MAIN = "import ritzlib.span { Span }\nimport serial { StrView }\n" + "".join(
+    f"import {mod} {{ run_{name} }}\n" for name, mod in SCENARIOS.items()) + """
+pub fn main(args: Span<StrView>) -> i32
+    if args.len != 2
+        return 127
+    let which: StrView = args[1]
+""" + "".join(f"""    if which.eq("{name}")
+        return run_{name}()
+""" for name in SCENARIOS) + "    127\n"
+
+
+def _build(pkg, scenarios):
+    """Build the stub tree, the REAL kernel modules and `scenarios` (module
+    name -> source) as a package depending on goliath and cryptosec (as
+    harland's ritz.toml does): the executable."""
     sources = dict(STUBS)
     for rel in REAL:
         sources[rel] = (KERNEL_SRC / rel).read_text()
-    sources["t.ritz"] = src
+    for mod, src in scenarios.items():
+        sources[f"{mod}.ritz"] = src
+    sources["t.ritz"] = MAIN
     for rel, text in sources.items():
         (pkg / "src" / rel).parent.mkdir(parents=True, exist_ok=True)
         (pkg / "src" / rel).write_text(text)
@@ -232,7 +252,20 @@ entry = "t::main"
                            cwd=RITZ_ROOT, env=env, capture_output=True, text=True, timeout=600)
     exe = pkg / "build" / "debug" / "t"
     assert build.returncode == 0 and exe.exists(), f"build failed:\n{build.stdout[-3000:]}{build.stderr[-3000:]}"
-    return subprocess.run([str(exe)], cwd=tmp_path, capture_output=True, timeout=120).returncode
+    return exe
+
+
+@pytest.fixture(scope="module")
+def program(tmp_path_factory):
+    """The one build every scenario in this file runs."""
+    return _build(tmp_path_factory.mktemp("pkg"),
+                  {SCENARIOS["initramfs"]: INITRAMFS, SCENARIOS["borrowed"]: KFS_BORROWED,
+                   SCENARIOS["two_phase"]: TWO_PHASE})
+
+
+def _run(program, tmp_path, scenario):
+    """Run `scenario` in tmp_path: its exit code."""
+    return subprocess.run([str(program), scenario], cwd=tmp_path, capture_output=True, timeout=120).returncode
 
 
 # --- initramfs load ------------------------------------------------------------
@@ -297,7 +330,7 @@ fn holds(path: *u8, len: i64) -> bool
         i = i + 1
     true
 
-fn main() -> i32
+pub fn run_initramfs() -> i32
     let fd: i32 = sys_open(c"initramfs.tar", 0)
     if fd < 0
         return 90
@@ -365,9 +398,9 @@ INITRAMFS_CLAIMS = {1: "load succeeds through transient read errors",
 
 
 @pytest.mark.integration
-def test_initramfs_loads_large_unordered_archive_through_read_errors(tmp_path):
+def test_initramfs_loads_large_unordered_archive_through_read_errors(program, tmp_path):
     _tar(tmp_path / "initramfs.tar")
-    rc = _run(tmp_path, INITRAMFS)
+    rc = _run(program, tmp_path, "initramfs")
     assert rc == 0, f"initramfs claim failed: {INITRAMFS_CLAIMS.get(rc, f'exit {rc}')}"
 
 # --- borrowed writes ------------------------------------------------------------
@@ -380,7 +413,7 @@ import serial { StrView }
 import drivers.virtio.blk { VirtioBlkDevice }
 import fs.kfs { kfs_init, kfs_get, kfs_read, kfs_write_borrowed, StorageMode }
 
-fn main() -> i32
+pub fn run_borrowed() -> i32
     if kfs_init(0 as *VirtioBlkDevice, false, StorageMode.Plain) != 0
         return 91
     var data: [4]u8 = [97, 98, 99, 100]
@@ -401,8 +434,8 @@ KFS_BORROWED_CLAIMS = {1: "kfs_write_borrowed stores the file",
 
 
 @pytest.mark.integration
-def test_kfs_write_borrowed_adopts_the_callers_bytes(tmp_path):
-    rc = _run(tmp_path, KFS_BORROWED)
+def test_kfs_write_borrowed_adopts_the_callers_bytes(program, tmp_path):
+    rc = _run(program, tmp_path, "borrowed")
     assert rc == 0, f"borrowed write claim failed: {KFS_BORROWED_CLAIMS.get(rc, f'exit {rc}')}"
 
 # --- two-phase mount (AGAST #5601) ---------------------------------------------
@@ -479,7 +512,7 @@ fn file_is(ns: *Namespace, path: StrView, want: StrView) -> bool
         i = i + 1
     true
 
-fn main() -> i32
+pub fn run_two_phase() -> i32
     let fd: i32 = sys_open(c"initramfs.tar", 0)
     if fd < 0
         return 90
@@ -575,7 +608,7 @@ def _tiny_tar(path):
 
 
 @pytest.mark.integration
-def test_kfs_mount_waits_for_the_key_and_never_shadows_the_initramfs(tmp_path):
+def test_kfs_mount_waits_for_the_key_and_never_shadows_the_initramfs(program, tmp_path):
     _tiny_tar(tmp_path / "initramfs.tar")
-    rc = _run(tmp_path, TWO_PHASE)
+    rc = _run(program, tmp_path, "two_phase")
     assert rc == 0, f"two-phase mount claim failed: {TWO_PHASE_CLAIMS.get(rc, f'exit {rc}')}"
