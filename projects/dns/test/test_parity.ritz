@@ -1,38 +1,39 @@
-# test/test_parity.ritz - our dig's sections against the system dig
+# test/test_parity.ritz - our dig's report against the system dig's
 #
-# Both programs query the same fixture server, one after the other, and the
-# QUESTION and ANSWER sections must agree after whitespace is normalised:
-# for a plain UDP answer, and for an answer that comes truncated over UDP
-# and whole over TCP.
-# Timing and server lines are excluded: they name a clock and a random port.
-# When the system dig is absent the test skips with that reason.
+# Both programs ask the fixture server (src/fixture/main.ritz) the same
+# questions, one form of dig's command line at a time, and must print the
+# same report line for line and exit with the same status: the HEADER's
+# opcode, status and flags, the QUESTION, ANSWER, AUTHORITY and ADDITIONAL
+# sections at BIND's columns, the SERVER and MSG SIZE lines, and +short.
+# What differs between two runs of one query is dropped first: the banner,
+# the query ID, the query time, the date and blank lines.  When the system
+# dig is absent the test skips with that reason.
 
 import ritzlib.fs { path_exists }
-import ritzlib.process { Process, spawn_fn }
-import ritzlib.span { span_empty, span_from_ptr }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_empty, span_from_vec }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { exec_capture }
-import dns.types
-import test.support.fixture { ANSWER_FLAGS, FIXTURE_A, Server, bind_loopback }
 import test.support.fixture_server { FixtureServer, start_fixture }
 
 # ritzunit's skip status; the runner reports a test returning it as SKIPPED.
 const TEST_SKIP_EXIT: i32 = 77
 
 const OUR_DIG: StrView = "./build/debug/dig"
+const HEADER_PREFIX: StrView = ";; ->>HEADER<<-"
+const ID_FIELD: StrView = ", id: "
 
-var g_server: Server
+# The lines a run's clock, ID or banner make differ from the last run's.
+const VOLATILE: [5]StrView = [
+    "; <<>>", "; (", ";; global options:", ";; Query time:", ";; WHEN:",
+]
 
-# Child body: answer one query with the fixture's A record.
-fn serve_echo_child() -> i32
-    g_server.serve_echo_once(ANSWER_FLAGS, TYPE_A, @FIXTURE_A)
-
-# Whether `p` exited 0.
-fn child_ok(p: @&Process) -> bool
-    match p.wait()
-        Ok(st) => st.exit_code == 0
-        Err(_) => false
+# One run of a dig: how it exited and what it printed.
+struct DigRun
+    status: i32
+    report: String
 
 # The system dig, when it is installed.
 fn system_dig() -> Option<StrView>
@@ -42,114 +43,83 @@ fn system_dig() -> Option<StrView>
         return Some("/bin/dig")
     None
 
-# Run `bin` against `port` and return its stdout and stderr merged, or None
-# when it did not exit 0.
-fn run_query(bin: StrView, port: i32) -> Option<String>
-    run_query_for(bin, port, "example.com")
-
-# The same, asking for `name` A.
-fn run_query_for(bin: StrView, port: i32, name: StrView) -> Option<String>
-    let port_text: String = String.from_i64(port as i64)
-    let a: [7]StrView = [
-        "@127.0.0.1", "-p", port_text.as_view(), name, "A",
-        "+timeout=2", "+tries=1",
-    ]
-    match exec_capture(bin, span_from_ptr<StrView>(@a[0], 7), span_empty<StrView>(), "")
-        Ok(c) =>
-            if c.status.exit_code == 0
-                return Some(String.from_bytes(c.output()))
-            None
-        Err(_) =>
-            None
-
-# The QUESTION and ANSWER section lines of `text`, whitespace collapsed to
-# one space and leading and trailing blanks removed.
-fn sections_of(text: StrView) -> String
-    var out: String = String.new()
+# Append each space-separated word of `text` to `args`.
+fn push_words(args: @&Vec<StrView>, text: StrView)
     var rest: StrView = text
-    var in_section: bool = false
     loop
+        match rest.split_once(' ')
+            Some(pair) =>
+                args.push(pair.before)
+                rest = pair.after
+            None =>
+                args.push(rest)
+                return
+
+# Run `bin` against the fixture on `port` with the dig arguments in `form`.
+fn run_form(bin: StrView, port: i32, form: StrView) -> Option<DigRun>
+    let port_text: String = String.from_i64(port as i64)
+    var args: Vec<StrView> = vec_new<StrView>()
+    push_words(@&args, "@127.0.0.1 -p")
+    args.push(port_text.as_view())
+    push_words(@&args, "+timeout=2 +tries=1")
+    push_words(@&args, form)
+    match exec_capture(bin, span_from_vec<StrView>(@args), span_empty<StrView>(), "")
+        Ok(c) => Some(DigRun { status: c.status.exit_code, report: String.from_bytes(c.output()) })
+        Err(_) => None
+
+# Whether `line` is kept for the comparison.
+fn is_stable(line: StrView) -> bool
+    if line.len == 0
+        return false
+    for prefix in VOLATILE
+        if line.starts_with(prefix)
+            return false
+    true
+
+# `report`'s stable lines, the HEADER line without its query ID.
+fn stable_lines(report: StrView) -> String
+    var out: String = String.new()
+    var rest: StrView = report
+    while rest.len > 0
         let end: i64 = rest.find_byte('\n')
-        let line: StrView = rest.take(end).trim()
-        if line.starts_with(";; QUESTION SECTION:")
-            in_section = true
-        else if line.starts_with(";; ANSWER SECTION:")
-            in_section = true
-        else if line.len == 0
-            in_section = false
-        else if in_section
-            push_normalized(@&out, line)
+        let line: StrView = rest.take(end)
+        if is_stable(line)
+            if line.starts_with(HEADER_PREFIX)
+                out.push_str(line.take(line.find(ID_FIELD)))
+            else
+                out.push_str(line)
+            out.push('\n')
         if end >= rest.len
             break
         rest = rest.skip(end + 1)
     out
 
-# Append `line` with runs of spaces and tabs collapsed and outer blanks gone.
-fn push_normalized(out: @&String, line: StrView)
-    var i: i64 = 0
-    var started: bool = false
-    var pending: bool = false
-    while i < line.len
-        let c: u8 = line.get(i)
-        if c == ' ' or c == '\t'
-            if started
-                pending = true
-        else
-            if pending
-                out.push(' ')
-                pending = false
-            out.push(c)
-            started = true
-        i += 1
-    if started
-        out.push('\n')
+# `form` run by both digs against the fixture on `port`; the system dig's
+# stable lines. Fails the calling test, printing both reports, when the
+# reports or exit statuses differ.
+[[test_helper]]
+fn assert_same_report(system: StrView, port: i32, form: StrView) -> String
+    let theirs: DigRun = match run_form(system, port, form)
+        Some(r) => r
+        None =>
+            assert false, "the system dig ran"
+            return String.new()
+    let ours: DigRun = match run_form(OUR_DIG, port, form)
+        Some(r) => r
+        None =>
+            assert false, "our dig ran"
+            return String.new()
+    let want: String = stable_lines(theirs.report.as_view())
+    let got: String = stable_lines(ours.report.as_view())
+    if not got.eq(want.as_view()) or ours.status != theirs.status
+        eprint("dig {form}: system exit {theirs.status}:\n{want.as_view()}")
+        eprint("ours exit {ours.status}:\n{got.as_view()}")
+    assert got.eq(want.as_view()), "the reports match line for line"
+    assert ours.status == theirs.status, "the exit statuses match"
+    want
 
 [[test]]
-fn test_our_sections_match_the_system_dig() -> i32
-    let system: StrView = match system_dig()
-        Some(path) => path
-        None =>
-            eprint("skip: the system dig is not installed\n")
-            return TEST_SKIP_EXIT
-    let server: Server = match bind_loopback()
-        Some(s) => s
-        None =>
-            assert false, "bind the fixture"
-            return 1
-    g_server = server
-
-    var sys_child: Process = match spawn_fn(serve_echo_child)
-        Ok(p) => p
-        Err(_) =>
-            assert false, "fork the fixture for the system dig"
-            return 2
-    let sys_out: String = match run_query(system, g_server.port())
-        Some(s) => s
-        None =>
-            assert false, "the system dig got an answer"
-            return 3
-    assert child_ok(@&sys_child), "the fixture served the system dig"
-
-    var our_child: Process = match spawn_fn(serve_echo_child)
-        Ok(p) => p
-        Err(_) =>
-            assert false, "fork the fixture for our dig"
-            return 4
-    let our_out: String = match run_query(OUR_DIG, g_server.port())
-        Some(s) => s
-        None =>
-            assert false, "our dig got an answer"
-            return 5
-    assert child_ok(@&our_child), "the fixture served our dig"
-
-    let system_sections: String = sections_of(sys_out.as_view())
-    let our_sections: String = sections_of(our_out.as_view())
-    assert our_sections.eq(system_sections.as_view()), "the sections match"
-    g_server.close()
-    0
-
-[[test]]
-fn test_our_tcp_retry_matches_the_system_dig() -> i32
+fn test_every_query_form_matches_the_system_dig() -> i32
     let system: StrView = match system_dig()
         Some(path) => path
         None =>
@@ -160,23 +130,26 @@ fn test_our_tcp_retry_matches_the_system_dig() -> i32
         None =>
             assert false, "start the fixture server"
             return 1
-    let sys_out: Option<String> = run_query_for(system, server.port(), "big.example.test")
-    let our_out: Option<String> = run_query_for(OUR_DIG, server.port(), "big.example.test")
-    server.stop()
-    let sys_text: String = match sys_out
-        Some(s) => s
-        None =>
-            assert false, "the system dig got the whole answer"
-            return 2
-    let our_text: String = match our_out
-        Some(s) => s
-        None =>
-            assert false, "our dig got the whole answer"
-            return 3
-    assert sys_text.starts_with(";; Truncated, retrying in TCP mode.\n"), "the system dig retried"
-    assert our_text.starts_with(";; Truncated, retrying in TCP mode.\n"), "so did ours"
-    let system_sections: String = sections_of(sys_text.as_view())
-    let our_sections: String = sections_of(our_text.as_view())
-    assert system_sections.contains("10.0.0.40"), "the system dig printed the whole RRset"
-    assert our_sections.eq(system_sections.as_view()), "the sections match"
+    defer server.stop()
+    let mx: String = assert_same_report(system, server.port(), "example.test MX")
+    assert mx.contains(";; AUTHORITY SECTION:\n"), "the MX form has an AUTHORITY section"
+    assert mx.contains(";; ADDITIONAL SECTION:\n"), "and an ADDITIONAL one"
+    let nx: String = assert_same_report(system, server.port(), "nxdomain.test A")
+    assert nx.contains("status: NXDOMAIN"), "the NXDOMAIN form has its rcode"
+    assert nx.contains("\tSOA\t"), "and its SOA in AUTHORITY"
+    # A; -x; +short; a truncated answer retried over TCP, kept by +ignore
+    # (BIND's +short prints nothing for it), and still truncated over TCP;
+    # and a name past every column.
+    let forms: [8]StrView = [
+        "example.test A",
+        "-x 10.0.2.2",
+        "+short example.test MX",
+        "big.example.test A",
+        "+ignore big.example.test A",
+        "+short +ignore big.example.test A",
+        "truncated.test A",
+        "abcdefghijklmnopqrstuvwxyz.corp.test A",
+    ]
+    for form in forms
+        let _: String = assert_same_report(system, server.port(), form)
     0

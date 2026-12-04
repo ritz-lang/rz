@@ -20,10 +20,15 @@
 #   dig @10.0.2.2 -p PORT +tcp example.test A
 #
 # and tools/dig_session.py checks each section, +short's one-line form, the
-# NXDOMAIN status, the TC exit 9, the TCP retry of a truncated answer,
-# +ignore keeping it, and +tcp. `dig @10.0.2.3 localhost` asks slirp's
-# own forwarder; its answer is logged but not required (it needs the host's
-# resolver).
+# NXDOMAIN status, the tc flag of an answer still truncated over TCP, the TCP
+# retry of a truncated answer, +ignore keeping it, and +tcp. `dig @10.0.2.3
+# localhost` asks slirp's own forwarder; its answer is logged but not
+# required (it needs the host's resolver).
+#
+# A last boot puts the guest on fakelan (projects/fakelan), a hermetic LAN
+# over QEMU's dgram netdev whose DHCP lease names DNS server 10.0.2.3, and
+# runs `dig example.test` and `dig +short example.test` with no @server:
+# dig must ask the lease's server, which answers 10.0.2.103.
 #
 # Both NIC lines run: a modern virtio-net and an e1000e, each behind the
 # IOMMU, the machines netd's ring-2 exchanges run on (docs/RING2_NET.md).
@@ -31,7 +36,8 @@
 #   bash projects/harland/tools/test_dig_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the ELFs the last run built
 #   KEEP_WORK=DIR ...         keep the serial and fixture logs there
-#   NIC=virtio|e1000e         one NIC (default: both, in turn)
+#   NIC=virtio|e1000e         one NIC (default: both, in turn; the lease
+#                             boot runs on the first)
 #
 # Exit: 0 = every boot passed; 1 = a check failed; 3 = a required tool is
 # missing (a SETUP ERROR).
@@ -50,6 +56,8 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
 command -v qemu-img >/dev/null || setup_error "qemu-img not found (qemu-utils)"
 command -v python3 >/dev/null || setup_error "python3 not found"
+qemu-system-x86_64 -netdev help 2>/dev/null | grep -qx dgram \
+    || setup_error "this QEMU has no dgram netdev (QEMU 7.2 or later)"
 if [ -n "${OVMF_CODE:-}" ]; then
     [ -f "$OVMF_CODE" ] || setup_error "OVMF firmware not found: $OVMF_CODE"
 else
@@ -73,8 +81,11 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 FIXTURE="$PROJECTS_DIR/dns/build/debug/fixture"
+# fakelan is a host tool, built with the rest by `./rz build --all` (or
+# `./rz build fakelan`), not by this script.
+FAKELAN="$PROJECTS_DIR/fakelan/build/debug/fakelan"
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init_interactive.elf" \
-         "$INITRAMFS_BIN/dig.elf" "$INITRAMFS_BIN/rzsh.elf" "$FIXTURE"; do
+         "$INITRAMFS_BIN/dig.elf" "$INITRAMFS_BIN/rzsh.elf" "$FIXTURE" "$FAKELAN"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -180,12 +191,82 @@ run_nic() {
     return 0
 }
 
+# Boot on fakelan with `nic_dev` and run dig with no @server. Returns 0 when
+# the lease's server answered.
+run_lease() {
+    local name="lease-$1" nic_dev="$2"
+    local serial="$WORK/$name.log"
+    local lan_log="$WORK/fakelan-$1.log"
+    local listen guest
+    listen=$(free_port) || { echo "FAIL ($name): no free port"; return 1; }
+    guest=$(free_port) || { echo "FAIL ($name): no free port"; return 1; }
+
+    : > "$serial"
+    "$FAKELAN" "$listen" "$guest" >"$lan_log" 2>&1 &
+    local lan=$!
+    local i
+    for i in $(seq 1 50); do
+        grep -q "fakelan: listening" "$lan_log" && break
+        kill -0 "$lan" 2>/dev/null || break
+        sleep 0.1
+    done
+    if ! grep -q "fakelan: listening" "$lan_log"; then
+        echo "FAIL ($name): fakelan did not start"
+        cat "$lan_log" 2>/dev/null
+        kill "$lan" 2>/dev/null
+        return 1
+    fi
+
+    echo "=== Boot ($name): /bin/dig with no @server on fakelan ($listen <-> $guest)"
+    timeout "$TIMEOUT" python3 "$SCRIPT_DIR/dig_session.py" \
+        "$serial" "$TIMEOUT" lease -- \
+        qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split -accel "$ACCEL" \
+        -cpu Haswell-v1 -smp 4 -m 2G \
+        -device intel-iommu,intremap=on,eim=on \
+        -display none -no-reboot -monitor none \
+        -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
+        -drive "format=raw,file=fat:rw:$WORK/esp" \
+        -device virtio-blk-pci,drive=initramfs,disable-legacy=on \
+        -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs" \
+        -device "$nic_dev" \
+        -netdev "dgram,id=net0,local.type=inet,local.host=127.0.0.1,local.port=$guest,remote.type=inet,remote.host=127.0.0.1,remote.port=$listen"
+    local drc=$?
+    kill "$lan" 2>/dev/null
+    wait "$lan" 2>/dev/null
+
+    if [ "$drc" -eq 3 ]; then
+        setup_error "QEMU could not be started ($name)"
+    fi
+    local ok=1
+    [ "$drc" -eq 0 ] || ok=0
+    grep -aq "KERNEL PANIC\|EXCEPTION" "$serial" && ok=0
+    grep -aqF "dns 10.0.2.3 example.test" "$lan_log" \
+        || { echo "FAIL ($name): the lease's server 10.0.2.3 was never asked"; ok=0; }
+    if [ "$ok" -eq 0 ]; then
+        echo "--- serial (tail, $name) ---"
+        tail -n 100 "$serial" 2>/dev/null
+        echo "--- fakelan ($name) ---"
+        tail -n 40 "$lan_log" 2>/dev/null
+        return 1
+    fi
+    echo "PASS ($name): dig with no @server asked the lease's 10.0.2.3"
+    return 0
+}
+
+VIRTIO_DEV="virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on"
+E1000E_DEV="e1000e,netdev=net0,romfile="
+
 rc=0
 if [ "$NIC" = both ] || [ "$NIC" = virtio ]; then
-    run_nic virtio "virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on" || rc=1
+    run_nic virtio "$VIRTIO_DEV" || rc=1
 fi
 if [ "$NIC" = both ] || [ "$NIC" = e1000e ]; then
-    run_nic e1000e "e1000e,netdev=net0,romfile=" || rc=1
+    run_nic e1000e "$E1000E_DEV" || rc=1
 fi
-[ "$rc" -eq 0 ] && echo "PASS: /bin/dig answers A, MX, PTR, +short, NXDOMAIN, TC and TCP on every NIC"
+if [ "$NIC" = e1000e ]; then
+    run_lease e1000e "$E1000E_DEV" || rc=1
+else
+    run_lease virtio "$VIRTIO_DEV" || rc=1
+fi
+[ "$rc" -eq 0 ] && echo "PASS: /bin/dig answers A, MX, PTR, +short, NXDOMAIN, TC and TCP on every NIC, and asks the lease's server unprompted"
 exit "$rc"

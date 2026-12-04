@@ -7,10 +7,11 @@
 #
 #   example.test A          <address>, 93.184.216.34 when absent
 #   *.corp.test A           <address>
-#   example.test MX         10 mail.example.test
+#   example.test MX         10 mail.example.test, with the zone's NS in
+#                           AUTHORITY and mail's A in ADDITIONAL
 #   <reverse>.in-addr.arpa   PTR host.example.test
 #   big.example.test A      10.0.0.1 .. 10.0.0.40 over TCP; TC over UDP
-#   nxdomain.test           NXDOMAIN
+#   nxdomain.test           NXDOMAIN, with test.'s SOA in AUTHORITY
 #   truncated.test          TC set, no answer, over either carrier
 #
 # A TCP query is one length-prefixed message per connection (RFC 7766).
@@ -40,7 +41,8 @@ import dns.name { in_zone }
 import dns.tcp_frame { FrameRead, framer_new, write_frame }
 import dns.text { name_text }
 import dns.types {
-    CLASS_IN, DnsError, Message, Question, TYPE_A, TYPE_MX, TYPE_PTR,
+    CLASS_IN, DnsError, Message, Question, TYPE_A, TYPE_MX, TYPE_NS, TYPE_PTR,
+    TYPE_SOA,
 }
 import dns.wire { parse_dns_message }
 
@@ -64,6 +66,9 @@ const HANGUP_NAME: StrView = "hangup.example.test"
 const SILENT_NAME: StrView = "silent.example.test"
 const MAIL_NAME: StrView = "mail.example.test"
 const HOST_NAME: StrView = "host.example.test"
+const NS_NAME: StrView = "ns.example.test"
+const HOSTMASTER_NAME: StrView = "hostmaster.example.test"
+const SOA_OWNER: StrView = "test"
 const REVERSE_SUFFIX: StrView = "in-addr.arpa"
 
 # Response flags: QR, RD, RA and NOERROR.
@@ -73,6 +78,16 @@ const TRUNCATED_FLAGS: u16 = 0x8380
 
 const TTL: u32 = 300
 const MX_PREFERENCE: u16 = 10
+
+# mail.example.test's address, the MX answer's ADDITIONAL record.
+const MAIL_A: [4]u8 = [93, 184, 216, 35]
+
+# test.'s SOA: serial, refresh, retry, expire and the negative-answer TTL.
+const SOA_SERIAL: u32 = 1
+const SOA_REFRESH: u32 = 3600
+const SOA_RETRY: u32 = 600
+const SOA_EXPIRE: u32 = 86400
+const SOA_MINIMUM: u32 = 300
 
 # The big RRset: 10.0.0.1 through 10.0.0.BIG_COUNT, more than a classic
 # 512-byte datagram carries.
@@ -152,15 +167,26 @@ fn mx_rdata() -> Vec<u8>
         Err(_) => pass
     out
 
-# The `host.example.test` wire name, as PTR rdata.
-fn ptr_rdata() -> Vec<u8>
+# `name` in wire form, as NS rdata.
+fn name_rdata(name: StrView) -> Vec<u8>
     var out: Vec<u8> = vec_new<u8>()
-    match out_text_name(@&out, HOST_NAME)
+    match out_text_name(@&out, name)
         Ok(_) => pass
         Err(_) => pass
     out
 
-# One RR: the question's name, `rtype`, class IN, TTL and `rdata`.
+# test.'s SOA rdata.
+fn soa_rdata() -> Vec<u8>
+    var out: Vec<u8> = name_rdata(NS_NAME)
+    match out_text_name(@&out, HOSTMASTER_NAME)
+        Ok(_) => pass
+        Err(_) => pass
+    let counters: [5]u32 = [SOA_SERIAL, SOA_REFRESH, SOA_RETRY, SOA_EXPIRE, SOA_MINIMUM]
+    for n in counters
+        put_u32(@&out, n)
+    out
+
+# One RR: `name`, `rtype`, class IN, TTL and `rdata`.
 fn put_answer(
     out: @&Vec<u8>, name: StrView, rtype: u16, rdata: [u8]
 ) -> Result<(), DnsError>
@@ -172,6 +198,20 @@ fn put_answer(
     if not out.push_span(rdata)
         return Err(DnsError.Oom)
     Ok(())
+
+# The rdata of an MX answer's three records: the MX, the zone's NS and the
+# exchange's A.
+struct MxSections
+    mx: [u8]
+    ns: [u8]
+    mail: [u8]
+
+# The MX answer for `name` in ANSWER, the NS in AUTHORITY and the A in
+# ADDITIONAL.
+fn put_mx_sections(out: @&Vec<u8>, name: StrView, sections: MxSections) -> Result<(), DnsError>
+    put_answer(out, name, TYPE_MX, sections.mx)?
+    put_answer(out, name, TYPE_NS, sections.ns)?
+    put_answer(out, MAIL_NAME, TYPE_A, sections.mail)
 
 # The whole response to `query`, answering A with `address`, or an empty
 # Vec when it does not parse.
@@ -190,9 +230,16 @@ fn response(query: [u8], kind: Answer, address: Ipv4Addr) -> Vec<u8>
         Answer.Truncated => TRUNCATED_FLAGS
         _ => ANSWER_FLAGS
     var ancount: u16 = 1
+    var nscount: u16 = 0
+    var arcount: u16 = 0
     match kind
         Answer.Big => ancount = BIG_COUNT
-        Answer.NxDomain => ancount = 0
+        Answer.Mx =>
+            nscount = 1
+            arcount = 1
+        Answer.NxDomain =>
+            ancount = 0
+            nscount = 1
         Answer.Truncated => ancount = 0
         Answer.NoData => ancount = 0
         _ => pass
@@ -201,8 +248,8 @@ fn response(query: [u8], kind: Answer, address: Ipv4Addr) -> Vec<u8>
     put_u16(@&out, flags)
     put_u16(@&out, 1)
     put_u16(@&out, ancount)
-    put_u16(@&out, 0)
-    put_u16(@&out, 0)
+    put_u16(@&out, nscount)
+    put_u16(@&out, arcount)
     match out_text_name(@&out, name.as_view())
         Ok(_) => pass
         Err(_) => return vec_new<u8>()
@@ -216,11 +263,21 @@ fn response(query: [u8], kind: Answer, address: Ipv4Addr) -> Vec<u8>
                 Err(_) => return vec_new<u8>()
         Answer.Mx =>
             let rdata: Vec<u8> = mx_rdata()
-            match put_answer(@&out, name.as_view(), TYPE_MX, span_from_vec<u8>(@rdata))
+            let ns: Vec<u8> = name_rdata(NS_NAME)
+            let mail: [4]u8 = MAIL_A
+            let sections: MxSections = MxSections {
+                mx: span_from_vec<u8>(@rdata), ns: span_from_vec<u8>(@ns), mail: @mail,
+            }
+            match put_mx_sections(@&out, name.as_view(), sections)
+                Ok(_) => pass
+                Err(_) => return vec_new<u8>()
+        Answer.NxDomain =>
+            let soa: Vec<u8> = soa_rdata()
+            match put_answer(@&out, SOA_OWNER, TYPE_SOA, span_from_vec<u8>(@soa))
                 Ok(_) => pass
                 Err(_) => return vec_new<u8>()
         Answer.Ptr =>
-            let rdata: Vec<u8> = ptr_rdata()
+            let rdata: Vec<u8> = name_rdata(HOST_NAME)
             match put_answer(@&out, name.as_view(), TYPE_PTR, span_from_vec<u8>(@rdata))
                 Ok(_) => pass
                 Err(_) => return vec_new<u8>()

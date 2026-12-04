@@ -9,9 +9,10 @@ inside netd's /sys/net. The phase runs in a booted rzsh after
 fixture's 10.0.2.2:DNS_PORT (/etc/resolve.toml). It reads the counters,
 asks resolvd a known sequence (a miss, a hit of the same question, and a
 negative answer), reads them again and checks each moved by exactly what the
-sequence makes it move: the fixture's NXDOMAIN carries no SOA, so it has
-no negative TTL and is not cached (RFC 2308 section 5). Counts are compared as deltas, so lookups made
-before the phase don't change the verdict.
+sequence makes it move: the fixture's NXDOMAIN carries test.'s SOA in
+AUTHORITY, so it is cached for the SOA's negative TTL (RFC 2308 section 5)
+beside the MX answer. Counts are compared as deltas, so lookups made before
+the phase don't change the verdict.
 
 Every check prints one PASS or FAIL line; the return value is the number of
 failed checks.
@@ -81,8 +82,8 @@ def dns_sys_phase(con, timeout: float, dns_port: int) -> int:
                      f"`{PROBE} {name} {rtype}` returns to the prompt", out)
     after = _counters(con, timeout)
     deltas = counter_deltas(before, after)
-    fails += _ok(deltas == {"hits": 1, "misses": 2, "cache_entries": 1},
-                 f"MX twice and an NXDOMAIN: hits +1, misses +2, cache_entries +1 "
+    fails += _ok(deltas == {"hits": 1, "misses": 2, "cache_entries": 2},
+                 f"MX twice and an NXDOMAIN: hits +1, misses +2, cache_entries +2 "
                  f"(before {before}, after {after})")
 
     out, lines = _command(con, timeout, f"cat {SYS_DNS}/answers ; echo $?")

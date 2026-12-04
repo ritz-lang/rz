@@ -2,9 +2,11 @@
 #
 # The header and the QUESTION, ANSWER, AUTHORITY and ADDITIONAL sections in
 # dig's layout, the `;; Query time` and `;; SERVER` lines, and the `+short`
-# form.  An answer TCP carried after a truncated UDP one opens with dig's
-# `;; Truncated, retrying in TCP mode.` line.  Names print with a trailing
-# dot; an RR type this codec does not decode prints in RFC 3597 generic form.
+# form, line for line as BIND 9's dig prints them.  An answer TCP carried
+# after a truncated UDP one opens with dig's `;; Truncated, retrying in TCP
+# mode.` line; an answer still truncated shows only in its `tc` flag.  Names,
+# in rdata too, print with a trailing dot; an RR type this codec does not
+# decode prints in RFC 3597 generic form.
 
 import ritzlib.net_addr { IpAddr, SocketAddr }
 import ritzlib.string { String }
@@ -14,12 +16,42 @@ import dns.types
 import dns.text
 import dns.resolve { Answer, Delivery }
 
+# The columns BIND's dig starts a line's fields at, reached with tabs.
+const TTL_COLUMN: i64 = 24
+const CLASS_COLUMN: i64 = 32
+const TYPE_COLUMN: i64 = 40
+const RDATA_COLUMN: i64 = 48
+const TAB_WIDTH: i64 = 8
+
+# How far a line has got: the column its last pad reached and the length of
+# `out` then, so the field written since is counted in bytes, not tabs.
+struct LineCursor
+    column: i64
+    mark: i64
+
+impl LineCursor
+    # A cursor at column 0 of a line that starts at the end of `out`.
+    fn at_end_of(out: @String) -> LineCursor
+        LineCursor { column: 0, mark: out.len() }
+
+    # Pad `out` to column `to` as BIND does: tabs and then spaces, and one
+    # blank at least, so a field already past `to` is followed by a space.
+    fn pad(self: @&LineCursor, out: @&String, to: i64)
+        let from: i64 = self.column + out.len() - self.mark
+        let target: i64 = if to > from then to else from + 1
+        let tabs: i64 = target / TAB_WIDTH - from / TAB_WIDTH
+        let spaces: i64 = if tabs > 0 then target % TAB_WIDTH else target - from
+        for _ in 0..tabs
+            out.push('\t')
+        for _ in 0..spaces
+            out.push(' ')
+        self.column = target
+        self.mark = out.len()
+
 # Append `name` in absolute presentation form (a trailing dot).
 fn push_name_abs(out: @&String, message: @Message, name: Name)
-    let text: String = name_text(message, name)
+    let text: String = name_text_as(message, name, NameForm.Absolute)
     out.push_str(text.as_view())
-    if not text.ends_with(".")
-        out.push('.')
 
 # Append the opcode's dig mnemonic.
 fn push_opcode(out: @&String, op: Opcode)
@@ -78,34 +110,35 @@ fn push_header(msg: @Message, out: @&String)
     out.push_i64(h.additional_count)
     out.push('\n')
 
-# Append one question line: ";<name>\t\t\t<class>\t<type>".
+# Append one question line: ";<name>", then class and type at their columns,
+# counted, as BIND counts them, from after the `;`.
 fn push_question(out: @&String, msg: @Message, q: Question)
     out.push(';')
+    var line: LineCursor = LineCursor.at_end_of(out)
     push_name_abs(out, msg, q.name)
-    out.push('\t')
-    out.push('\t')
-    out.push('\t')
+    line.pad(out, CLASS_COLUMN)
     class_text(q.qclass, out)
-    out.push('\t')
+    line.pad(out, TYPE_COLUMN)
     q.qtype.write_into(out)
     out.push('\n')
 
-# Append one RR's rdata in presentation form.
+# Append one RR's rdata in presentation form, its names absolute.
 fn push_rdata(out: @&String, msg: @Message, rec: Record)
-    let text: String = rdata_text(msg, @rec)
+    let text: String = rdata_text_as(msg, @rec, NameForm.Absolute)
     out.push_str(text.as_view())
 
-# Append one RR line: "<name>\t\t<ttl>\t<class>\t<type>\t<rdata>".
+# Append one RR line: the owner, then TTL, class, type and rdata at their
+# columns.
 fn push_rr(out: @&String, msg: @Message, rec: Record)
+    var line: LineCursor = LineCursor.at_end_of(out)
     push_name_abs(out, msg, rec.name)
-    out.push('\t')
-    out.push('\t')
+    line.pad(out, TTL_COLUMN)
     out.push_i64(rec.ttl as i64)
-    out.push('\t')
+    line.pad(out, CLASS_COLUMN)
     class_text(rec.class, out)
-    out.push('\t')
+    line.pad(out, TYPE_COLUMN)
     rec.rtype.write_into(out)
-    out.push('\t')
+    line.pad(out, RDATA_COLUMN)
     push_rdata(out, msg, rec)
     out.push('\n')
 
@@ -206,8 +239,6 @@ pub fn render(answer: @Answer, out: @&String)
     let msg: @Message = answer.message()
     push_retry_note(out, answer.delivery())
     push_header(msg, out)
-    if msg.header.truncated
-        out.push_str("\n;; Truncated\n")
     push_questions(out, msg)
     push_records(out, msg, "ANSWER", span_from_vec<Record>(@msg.answers))
     push_records(out, msg, "AUTHORITY", span_from_vec<Record>(@msg.authorities))
@@ -224,40 +255,11 @@ pub fn render(answer: @Answer, out: @&String)
     out.push_i64(answer.rcvd_bytes())
     out.push('\n')
 
-# The `+short` rdata of one RR: the address, the target name, or the typed
-# rdata in presentation form.
-fn push_short_rdata(out: @&String, msg: @Message, rec: Record)
-    let typed: String = rdata_text(msg, @rec)
-    match rec.rdata
-        Opt(_, _, _, _, _) =>
-            pass
-        Ns(name) =>
-            push_name_abs(out, msg, name)
-        Cname(name) =>
-            push_name_abs(out, msg, name)
-        Ptr(name) =>
-            push_name_abs(out, msg, name)
-        Mx { preference, exchange } =>
-            out.push_i64(preference as i64)
-            out.push(' ')
-            push_name_abs(out, msg, exchange)
-        Srv { priority, weight, port, target } =>
-            out.push_i64(priority as i64)
-            out.push(' ')
-            out.push_i64(weight as i64)
-            out.push(' ')
-            out.push_i64(port as i64)
-            out.push(' ')
-            push_name_abs(out, msg, target)
-        _ =>
-            out.push_str(typed.as_view())
-
-# The `+short` form: one rdata per answer line.
+# The `+short` form: one rdata per answer line, OPT skipped.
 pub fn render_short(answer: @Answer, out: @&String)
     let msg: @Message = answer.message()
-    if msg.header.truncated
-        out.push_str(";; Truncated\n")
     for i in 0..msg.answers.len
         let rec: Record = msg.answers[i]
-        push_short_rdata(out, msg, rec)
-        out.push('\n')
+        if not is_opt(rec)
+            push_rdata(out, msg, rec)
+            out.push('\n')

@@ -44,7 +44,7 @@ def resolvd(*, counts=None, upstream=f"10.0.2.2:{PORT}", nested=True):
     otherwise. `counts` gives the (hits, misses, cache_entries) each
     lookup probe adds."""
     state = {"hits": 4, "misses": 7, "cache_entries": 3}
-    adds = counts or [(0, 1, 1), (1, 0, 0), (0, 1, 0)]
+    adds = counts or [(0, 1, 1), (1, 0, 0), (0, 1, 1)]
     probes = iter(adds)
 
     def answer(cmd: str):
@@ -98,8 +98,9 @@ def test_a_cache_that_misses_twice_fails(capsys):
     assert "FAIL: MX twice" in capsys.readouterr().out
 
 
-def test_a_negative_answer_cached_without_a_ttl_fails(capsys):
-    assert run(FakeConsole(resolvd(counts=[(0, 1, 1), (1, 0, 0), (0, 1, 1)]))) == 1
+def test_an_nxdomain_left_uncached_fails(capsys):
+    """The fixture's NXDOMAIN carries an SOA, so resolvd must cache it."""
+    assert run(FakeConsole(resolvd(counts=[(0, 1, 1), (1, 0, 0), (0, 1, 0)]))) == 1
     assert "FAIL: MX twice" in capsys.readouterr().out
 
 
