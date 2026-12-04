@@ -1,0 +1,144 @@
+# prof_abi.profile and prof_abi.report: counters and the text renderer.
+
+import ritzlib.option { Option }
+import ritzlib.span { span_empty }
+import ritzlib.strview { StrView }
+import prof_abi.sample { Sample, SampleKind }
+import prof_abi.profile { Profile, FLAT_CAP, EDGE_CAP }
+import prof_abi.report { Symbol, TextBuf, resolve, render_flat, render_edges, REPORT_MAX }
+
+fn at(pid: u32, ip: u64, caller: u64) -> Sample
+    Sample { pid: pid, cpu: 0, kind: SampleKind.Timer, ip: ip, caller: caller, stamp: 0 }
+
+[[test]]
+fn test_flat_counts_per_pid_and_ip() -> i32
+    var p = Profile.new()
+    p.add(@at(1, 0x1000, 0))
+    p.add(@at(1, 0x1000, 0))
+    p.add(@at(2, 0x1000, 0))
+    p.add(@at(1, 0x2000, 0))
+    assert p.flat_hits(1, 0x1000) == 2, "pid 1 at 0x1000"
+    assert p.flat_hits(2, 0x1000) == 1, "pid 2 is counted apart"
+    assert p.flat_hits(1, 0x2000) == 1, "another ip"
+    assert p.flat_hits(3, 0x1000) == 0, "never seen"
+    assert p.total == 4 and p.lost == 0, "totals"
+    0
+
+[[test]]
+fn test_edges_count_only_samples_with_a_caller() -> i32
+    var p = Profile.new()
+    p.add(@at(1, 0x1000, 0x5000))
+    p.add(@at(1, 0x1000, 0x5000))
+    p.add(@at(1, 0x1000, 0x6000))
+    p.add(@at(1, 0x1000, 0))
+    assert p.edge_hits(1, 0x5000, 0x1000) == 2, "one edge twice"
+    assert p.edge_hits(1, 0x6000, 0x1000) == 1, "another caller"
+    assert p.edge_hits(2, 0x5000, 0x1000) == 0, "not that pid"
+    assert p.flat_hits(1, 0x1000) == 4, "every sample counts flat"
+    0
+
+[[test]]
+fn test_full_flat_table_counts_lost_samples() -> i32
+    var p = Profile.new()
+    for i in 0..FLAT_CAP
+        p.add(@at(1, 0x1000 + i as u64 * 4, 0))
+    assert p.lost == 0, "the table held them all"
+    p.add(@at(1, 0xdead_0000, 0))
+    assert p.lost == 1, "no room: lost"
+    assert p.flat_hits(1, 0xdead_0000) == 0, "not stored"
+    p.add(@at(1, 0x1000, 0))
+    assert p.flat_hits(1, 0x1000) == 2, "a stored key still counts"
+    assert p.total == FLAT_CAP as u64 + 2, "total counts lost samples too"
+    0
+
+[[test]]
+fn test_full_edge_table_counts_lost_samples() -> i32
+    var p = Profile.new()
+    for i in 0..EDGE_CAP
+        p.add(@at(1, 0x1000, 0x8000 + i as u64 * 4))
+    assert p.lost == 0, "edges fit"
+    p.add(@at(1, 0x1000, 0xbeef_0000))
+    assert p.lost == 1, "edge table full"
+    assert p.flat_hits(1, 0x1000) == EDGE_CAP as u64 + 1, "flat unaffected"
+    0
+
+[[test]]
+fn test_resolve_finds_the_covering_symbol() -> i32
+    let syms = [Symbol { start: 0x1000, name: "alpha" }, Symbol { start: 0x2000, name: "beta" }]
+    let s: [Symbol] = @syms
+    assert resolve(s, 0x0fff).is_none(), "below the first"
+    assert resolve(s, 0x1000).unwrap().name.eq("alpha"), "at the start"
+    assert resolve(s, 0x1fff).unwrap().name.eq("alpha"), "inside"
+    assert resolve(s, 0x2000).unwrap().name.eq("beta"), "next symbol"
+    assert resolve(s, 0xffff_ffff).unwrap().name.eq("beta"), "the last runs on"
+    0
+
+[[test]]
+fn test_flat_report_ranks_by_hits_and_names_symbols() -> i32
+    var p = Profile.new()
+    for _ in 0..3
+        p.add(@at(4, 0x2010, 0))
+    p.add(@at(4, 0x1004, 0))
+    let syms = [Symbol { start: 0x1000, name: "alpha" }, Symbol { start: 0x2000, name: "beta" }]
+    var out = TextBuf.new()
+    render_flat(@p, @syms, 10, @&out)
+    let t: StrView = out.text()
+    assert t.starts_with("flat profile\n3  75.0%  pid 4  beta+0x10\n"), "hottest first"
+    assert t.contains("\n1  25.0%  pid 4  alpha+0x4\n"), "then the next"
+    assert t.ends_with("samples 4, lost 0\n"), "totals last"
+    0
+
+[[test]]
+fn test_flat_report_limits_rows_and_prints_bare_hex_without_symbols() -> i32
+    var p = Profile.new()
+    p.add(@at(1, 0xabc, 0))
+    p.add(@at(1, 0xabc, 0))
+    p.add(@at(1, 0xdef, 0))
+    var out = TextBuf.new()
+    let none: [Symbol] = span_empty<Symbol>()
+    render_flat(@p, none, 1, @&out)
+    let t: StrView = out.text()
+    assert t.contains("\n2  66.6%  pid 1  0xabc\n"), "bare hex"
+    assert not t.contains("0xdef"), "limited to one row"
+    0
+
+[[test]]
+fn test_empty_profile_renders_only_totals() -> i32
+    let p = Profile.new()
+    var out = TextBuf.new()
+    let none: [Symbol] = span_empty<Symbol>()
+    render_flat(@p, none, 5, @&out)
+    assert out.text().eq("flat profile\nsamples 0, lost 0\n"), "no rows"
+    0
+
+[[test]]
+fn test_edge_report_lists_callers() -> i32
+    var p = Profile.new()
+    p.add(@at(2, 0x2008, 0x1010))
+    p.add(@at(2, 0x2008, 0x1010))
+    p.add(@at(2, 0x2008, 0x1020))
+    let syms = [Symbol { start: 0x1000, name: "main" }, Symbol { start: 0x2000, name: "work" }]
+    var out = TextBuf.new()
+    render_edges(@p, @syms, 5, @&out)
+    let t: StrView = out.text()
+    assert t.contains("\n2  pid 2  main+0x10 -> work+0x8\n"), "hottest edge"
+    assert t.ends_with("\n1  pid 2  main+0x20 -> work+0x8\n"), "then the next"
+    0
+
+[[test]]
+fn test_text_buf_truncates_instead_of_overrunning() -> i32
+    var out = TextBuf.new()
+    for _ in 0..REPORT_MAX
+        out.push("ab")
+    assert out.len == REPORT_MAX, "capped"
+    assert out.truncated, "and says so"
+    0
+
+[[test]]
+fn test_text_buf_formats_decimal_and_hex() -> i32
+    var out = TextBuf.new()
+    out.push_dec(1234567890)
+    out.push(" ")
+    out.push_hex(255)
+    assert out.text().eq("1234567890 0xff"), "dec and hex"
+    0

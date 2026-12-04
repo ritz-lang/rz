@@ -1,0 +1,102 @@
+# prof_abi.sample and prof_abi.ring: the wire record and the drop-counting ring.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import prof_abi.sample { Sample, SampleKind, WireError, SAMPLE_WIRE_LEN }
+import prof_abi.ring { SampleRing, PushError, RING_CAP }
+
+fn sample_at(ip: u64) -> Sample
+    Sample { pid: 7, cpu: 2, kind: SampleKind.Timer, ip: ip, caller: 0, stamp: 99 }
+
+[[test]]
+fn test_wire_round_trips_every_field() -> i32
+    let s = Sample {
+        pid: 0xAABB_CCDD, cpu: 0x0102, kind: SampleKind.Pmu,
+        ip: 0x0807_0605_0403_0201, caller: 0xFFFF_8000_0000_1000,
+        stamp: 0x1122_3344_5566_7788
+    }
+    var wire: [SAMPLE_WIRE_LEN]u8
+    let w: [u8] = @wire
+    assert s.encode(w).is_ok(), "encodes"
+    assert w[0] == 0xDD and w[3] == 0xAA, "pid is little-endian"
+    assert w[4] == 0x02 and w[5] == 0x01, "cpu"
+    assert w[6] == 2, "kind"
+    assert w[7] == 0, "reserved"
+    assert w[8] == 0x01 and w[15] == 0x08, "ip"
+    match Sample.decode(w)
+        Ok(d) =>
+            assert d.pid == s.pid and d.cpu == s.cpu, "pid and cpu"
+            assert d.kind == SampleKind.Pmu, "kind"
+            assert d.ip == s.ip and d.caller == s.caller and d.stamp == s.stamp, "addresses"
+        Err(_) =>
+            assert false, "a record we encoded decodes"
+    0
+
+[[test]]
+fn test_wire_refuses_short_buffers_and_unknown_kinds() -> i32
+    var wire: [SAMPLE_WIRE_LEN]u8
+    let w: [u8] = @wire
+    let s = sample_at(1)
+    assert s.encode(w[0..SAMPLE_WIRE_LEN - 1]).is_err(), "encode into 31 bytes"
+    assert Sample.decode(w[0..SAMPLE_WIRE_LEN - 1]).is_err(), "decode 31 bytes"
+    assert s.encode(w).is_ok(), "encodes"
+    w[6] = 9
+    match Sample.decode(w)
+        Ok(_) =>
+            assert false, "kind 9 is no kind"
+        Err(e) =>
+            match e
+                BadKind => pass
+                Short =>
+                    assert false, "the length was fine"
+    0
+
+[[test]]
+fn test_caller_zero_means_unknown() -> i32
+    let s = sample_at(0x1000)
+    assert s.caller_addr().is_none(), "no caller"
+    let t = Sample { pid: 1, cpu: 0, kind: SampleKind.Timer, ip: 1, caller: 0x2000, stamp: 0 }
+    assert t.caller_addr().unwrap() == 0x2000, "caller"
+    0
+
+[[test]]
+fn test_ring_is_fifo() -> i32
+    var r = SampleRing.new()
+    assert r.is_empty(), "new ring is empty"
+    assert r.pop().is_none(), "nothing to pop"
+    assert r.push(sample_at(10)).is_ok(), "push 10"
+    assert r.push(sample_at(20)).is_ok(), "push 20"
+    assert r.len() == 2, "two held"
+    assert r.pop().unwrap().ip == 10, "oldest first"
+    assert r.pop().unwrap().ip == 20, "then the next"
+    assert r.is_empty(), "drained"
+    0
+
+[[test]]
+fn test_full_ring_drops_new_samples_and_counts_them() -> i32
+    var r = SampleRing.new()
+    for i in 0..RING_CAP
+        assert r.push(sample_at(i as u64 + 1)).is_ok(), "room"
+    assert r.len() == RING_CAP, "full"
+    match r.push(sample_at(9999))
+        Ok(_) =>
+            assert false, "a full ring refuses"
+        Err(e) =>
+            match e
+                Full => pass
+    assert r.push(sample_at(9999)).is_err(), "still refuses"
+    assert r.dropped == 2, "both counted"
+    assert r.pop().unwrap().ip == 1, "the old samples were kept"
+    assert r.push(sample_at(5)).is_ok(), "a pop made room"
+    0
+
+[[test]]
+fn test_ring_indexes_wrap_the_slots() -> i32
+    var r = SampleRing.new()
+    for round in 0..3
+        for i in 0..RING_CAP
+            assert r.push(sample_at((round * RING_CAP + i) as u64)).is_ok(), "push"
+        for i in 0..RING_CAP
+            assert r.pop().unwrap().ip == (round * RING_CAP + i) as u64, "order across the wrap"
+    assert r.dropped == 0, "nothing lost"
+    0

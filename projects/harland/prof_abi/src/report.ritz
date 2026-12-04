@@ -1,0 +1,169 @@
+# prof_abi.report: render a Profile as text, the way `callgrind_annotate`
+# lists a flat profile and its callers.
+#
+# A report is built in a fixed TextBuf (no heap: the kernel can print its own
+# profile). Rows are ranked by hits, most first; equal hits keep table order,
+# so a report is deterministic for the same samples. A Symbol table
+# (start-address order) names an address as `name+0xoff`; an address no
+# symbol covers prints as bare hex.
+
+import ritzlib.fmt.digits { fmt_u64_into, fmt_u64_hex_into, FMT_DEC_MAX, FMT_HEX_MAX }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView, strview_from_bytes }
+import prof_abi.profile { Profile, FlatCount, EdgeCount, FLAT_CAP, EDGE_CAP }
+
+pub const REPORT_MAX: i64 = 8192
+
+const PERMILLE: u64 = 1000
+
+# A named address range start; it runs to the next symbol's start.
+pub struct Symbol
+    start: u64
+    name: StrView
+
+# Fixed-capacity output. Text that does not fit is cut at the capacity and
+# `truncated` says so.
+pub struct TextBuf
+    buf: [REPORT_MAX]u8
+    len: i64
+    truncated: bool
+
+impl TextBuf
+    pub fn new() -> TextBuf
+        TextBuf { len: 0, truncated: false }
+
+    pub fn text(self: @TextBuf) -> StrView
+        let all: [u8] = @self.buf
+        strview_from_bytes(all[0..self.len])
+
+    pub fn push(self: @&TextBuf, s: StrView)
+        for i in 0..s.len
+            if self.len >= REPORT_MAX
+                self.truncated = true
+                return
+            self.buf[self.len] = s.get(i)
+            self.len += 1
+
+    pub fn push_dec(self: @&TextBuf, n: u64)
+        var digits: [FMT_DEC_MAX]u8
+        let d: [u8] = @digits
+        self.push(fmt_u64_into(d, n))
+
+    pub fn push_hex(self: @&TextBuf, n: u64)
+        var digits: [FMT_HEX_MAX]u8
+        let d: [u8] = @digits
+        self.push("0x")
+        self.push(fmt_u64_hex_into(d, n))
+
+# What a table entry counts, so one ranking walks either table.
+trait Ranked
+    fn rank_hits(self: @Self) -> u64
+
+impl Ranked for FlatCount
+    fn rank_hits(self: @FlatCount) -> u64
+        self.hits
+
+impl Ranked for EdgeCount
+    fn rank_hits(self: @EdgeCount) -> u64
+        self.hits
+
+# The symbol holding `ip`: the last one starting at or below it.
+pub fn resolve(syms: [Symbol], ip: u64) -> Option<Symbol>
+    var found: Option<Symbol> = None
+    for i in 0..syms.len
+        if syms[i].start > ip
+            return found
+        found = Some(syms[i])
+    found
+
+# `name+0xoff`, or the bare address when no symbol covers it.
+fn push_addr(out: @&TextBuf, syms: [Symbol], ip: u64)
+    match resolve(syms, ip)
+        Some(sym) =>
+            out.push(sym.name)
+            out.push("+")
+            out.push_hex(ip - sym.start)
+        None => out.push_hex(ip)
+
+# The slot ranked after (prev_hits, prev_slot) in hits-descending,
+# slot-ascending order, or the first when `prev` is None.
+fn next_ranked<T: Ranked>(xs: [T], prev: Option<i64>) -> Option<i64>
+    var best: Option<i64> = None
+    for i in 0..xs.len
+        let h: u64 = xs[i].rank_hits()
+        if h == 0
+            continue
+        if not after(xs, prev, i)
+            continue
+        match best
+            Some(b) =>
+                if h > xs[b].rank_hits()
+                    best = Some(i)
+            None => best = Some(i)
+    best
+
+# True when slot `i` ranks strictly below `prev`.
+fn after<T: Ranked>(xs: [T], prev: Option<i64>, i: i64) -> bool
+    match prev
+        Some(p) =>
+            let hp: u64 = xs[p].rank_hits()
+            let hi: u64 = xs[i].rank_hits()
+            hi < hp or (hi == hp and i > p)
+        None => true
+
+# Tenths of a percent as `12.3`.
+fn push_percent(out: @&TextBuf, hits: u64, total: u64)
+    if total == 0
+        out.push("0.0")
+        return
+    let tenths: u64 = hits * PERMILLE / total
+    out.push_dec(tenths / 10)
+    out.push(".")
+    out.push_dec(tenths % 10)
+
+# The `top` hottest addresses: `hits  pct%  pid  symbol+off`, then the
+# totals line. A profile with no samples prints only the totals.
+pub fn render_flat(p: @Profile, syms: [Symbol], top: i64, out: @&TextBuf)
+    out.push("flat profile\n")
+    let rows: [FlatCount] = @p.flat
+    var prev: Option<i64> = None
+    for _ in 0..top
+        match next_ranked(rows, prev)
+            Some(i) =>
+                out.push_dec(rows[i].hits)
+                out.push("  ")
+                push_percent(out, rows[i].hits, p.total)
+                out.push("%  pid ")
+                out.push_dec(rows[i].pid as u64)
+                out.push("  ")
+                push_addr(out, syms, rows[i].ip)
+                out.push("\n")
+                prev = Some(i)
+            None => break
+    push_totals(p, out)
+
+# The `top` hottest call edges: `hits  pid  caller -> callee`.
+pub fn render_edges(p: @Profile, syms: [Symbol], top: i64, out: @&TextBuf)
+    out.push("call edges\n")
+    let rows: [EdgeCount] = @p.edges
+    var prev: Option<i64> = None
+    for _ in 0..top
+        match next_ranked(rows, prev)
+            Some(i) =>
+                out.push_dec(rows[i].hits)
+                out.push("  pid ")
+                out.push_dec(rows[i].pid as u64)
+                out.push("  ")
+                push_addr(out, syms, rows[i].caller)
+                out.push(" -> ")
+                push_addr(out, syms, rows[i].callee)
+                out.push("\n")
+                prev = Some(i)
+            None => break
+
+fn push_totals(p: @Profile, out: @&TextBuf)
+    out.push("samples ")
+    out.push_dec(p.total)
+    out.push(", lost ")
+    out.push_dec(p.lost)
+    out.push("\n")

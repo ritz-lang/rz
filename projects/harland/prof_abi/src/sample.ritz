@@ -1,0 +1,92 @@
+# prof_abi.sample: one profile sample and its 32-byte wire form.
+#
+# The sampler (a timer tick, or a PMU overflow where the CPU has one) takes
+# one Sample per event: which process was running on which CPU, the
+# instruction pointer, and the return address of the frame it was in when the
+# frame chain could be walked. The wire form is what the host collector reads
+# off COM1 or a file: fixed width, little-endian, no padding surprises.
+#
+#   0  pid     u32
+#   4  cpu     u16
+#   6  kind    u8      SampleKind
+#   7  0       u8      reserved, written as zero
+#   8  ip      u64
+#   16 caller  u64     0 when unknown
+#   24 stamp   u64     TSC ticks (or timer ticks where there is no TSC)
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+pub const SAMPLE_WIRE_LEN: i64 = 32
+
+const KIND_AT: i64 = 6
+const RESERVED_AT: i64 = 7
+const IP_AT: i64 = 8
+const CALLER_AT: i64 = 16
+const STAMP_AT: i64 = 24
+
+const BYTE_BITS: u64 = 8
+
+# What raised the sample.
+pub enum SampleKind: u8
+    Timer = 1       # the periodic tick: works everywhere, QEMU included
+    Pmu = 2         # a performance-counter overflow: hardware only
+
+# Why a wire record is refused.
+pub enum WireError
+    Short           # fewer than SAMPLE_WIRE_LEN bytes
+    BadKind         # a kind byte that is no SampleKind
+
+pub struct Sample
+    pid: u32
+    cpu: u16
+    kind: SampleKind
+    ip: u64
+    caller: u64
+    stamp: u64
+
+impl Sample
+    # The return address, or None when the frame chain could not be walked.
+    pub fn caller_addr(self: @Sample) -> Option<u64>
+        if self.caller == 0
+            return None
+        Some(self.caller)
+
+    # Write the record at the start of `out`.
+    pub fn encode(self: @Sample, out: [u8]) -> Result<(), WireError>
+        if out.len < SAMPLE_WIRE_LEN
+            return Err(WireError.Short)
+        put_le(out, 0, self.pid as u64, 4)
+        put_le(out, 4, self.cpu as u64, 2)
+        out[KIND_AT] = self.kind as u8
+        out[RESERVED_AT] = 0
+        put_le(out, IP_AT, self.ip, 8)
+        put_le(out, CALLER_AT, self.caller, 8)
+        put_le(out, STAMP_AT, self.stamp, 8)
+        Ok(())
+
+    # Read a record from the start of `src`.
+    pub fn decode(src: [u8]) -> Result<Sample, WireError>
+        if src.len < SAMPLE_WIRE_LEN
+            return Err(WireError.Short)
+        match SampleKind.from(src[KIND_AT])
+            Some(kind) =>
+                Ok(Sample {
+                    pid: get_le(src, 0, 4) as u32,
+                    cpu: get_le(src, 4, 2) as u16,
+                    kind: kind,
+                    ip: get_le(src, IP_AT, 8),
+                    caller: get_le(src, CALLER_AT, 8),
+                    stamp: get_le(src, STAMP_AT, 8)
+                })
+            None => Err(WireError.BadKind)
+
+fn put_le(out: [u8], at: i64, v: u64, width: i64)
+    for i in 0..width
+        out[at + i] = ((v >> (i as u64 * BYTE_BITS)) & 0xff) as u8
+
+fn get_le(src: [u8], at: i64, width: i64) -> u64
+    var v: u64 = 0
+    for i in 0..width
+        v = v | ((src[at + i] as u64) << (i as u64 * BYTE_BITS))
+    v

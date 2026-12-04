@@ -1,0 +1,105 @@
+# prof_abi.profile: the counters a stream of samples folds into.
+#
+# Two fixed open-addressing tables, so the kernel can keep a Profile in
+# static memory and the host tool builds the same one from collected
+# samples: `flat` counts hits per (pid, instruction pointer), `edges` counts
+# hits per (pid, caller, callee) where the sampler walked a frame. A stored
+# entry always has hits >= 1; hits == 0 is a free slot. A sample that finds
+# its table full is counted in `lost` instead of stored: the totals stay
+# honest, the tables do not grow.
+
+import prof_abi.sample { Sample }
+
+pub const FLAT_CAP: i64 = 256
+pub const EDGE_CAP: i64 = 256
+
+const HASH_MUL: u64 = 0x9E37_79B9_7F4A_7C15
+const HASH_SHIFT: u64 = 56          # keeps the top 8 bits: 256 slots
+const PID_SALT: u64 = 0x0100_0000_01B3
+
+pub struct FlatCount
+    pid: u32
+    ip: u64
+    hits: u64
+
+pub struct EdgeCount
+    pid: u32
+    caller: u64
+    callee: u64
+    hits: u64
+
+pub struct Profile
+    flat: [FLAT_CAP]FlatCount
+    edges: [EDGE_CAP]EdgeCount
+    total: u64          # every sample added, stored or lost
+    lost: u64           # samples a full table could not hold (flat or edge)
+
+impl Profile
+    pub fn new() -> Profile
+        Profile { total: 0, lost: 0 }
+
+    # Count one sample against its instruction pointer and, when it has one,
+    # its caller edge.
+    pub fn add(self: @&Profile, s: @Sample)
+        self.total += 1
+        if not self.count_flat(s.pid, s.ip)
+            self.lost += 1
+        match s.caller_addr()
+            Some(caller) =>
+                if not self.count_edge(s.pid, caller, s.ip)
+                    self.lost += 1
+            None => pass
+
+    # Hits recorded for `ip` in process `pid`; 0 when none.
+    pub fn flat_hits(self: @Profile, pid: u32, ip: u64) -> u64
+        var i: i64 = slot_of(pid, ip, FLAT_CAP)
+        for _ in 0..FLAT_CAP
+            let e: FlatCount = self.flat[i]
+            if e.hits == 0
+                return 0
+            if e.pid == pid and e.ip == ip
+                return e.hits
+            i = (i + 1) % FLAT_CAP
+        0
+
+    # Hits recorded for the call `caller` -> `callee` in `pid`; 0 when none.
+    pub fn edge_hits(self: @Profile, pid: u32, caller: u64, callee: u64) -> u64
+        var i: i64 = slot_of(pid, caller ^ callee, EDGE_CAP)
+        for _ in 0..EDGE_CAP
+            let e: EdgeCount = self.edges[i]
+            if e.hits == 0
+                return 0
+            if e.pid == pid and e.caller == caller and e.callee == callee
+                return e.hits
+            i = (i + 1) % EDGE_CAP
+        0
+
+    fn count_flat(self: @&Profile, pid: u32, ip: u64) -> bool
+        var i: i64 = slot_of(pid, ip, FLAT_CAP)
+        for _ in 0..FLAT_CAP
+            if self.flat[i].hits == 0
+                self.flat[i] = FlatCount { pid: pid, ip: ip, hits: 1 }
+                return true
+            if self.flat[i].pid == pid and self.flat[i].ip == ip
+                self.flat[i].hits += 1
+                return true
+            i = (i + 1) % FLAT_CAP
+        false
+
+    fn count_edge(self: @&Profile, pid: u32, caller: u64, callee: u64) -> bool
+        var i: i64 = slot_of(pid, caller ^ callee, EDGE_CAP)
+        for _ in 0..EDGE_CAP
+            if self.edges[i].hits == 0
+                self.edges[i] = EdgeCount { pid: pid, caller: caller, callee: callee, hits: 1 }
+                return true
+            let e: EdgeCount = self.edges[i]
+            if e.pid == pid and e.caller == caller and e.callee == callee
+                self.edges[i].hits += 1
+                return true
+            i = (i + 1) % EDGE_CAP
+        false
+
+# The first slot a key probes: the top bits of a multiplicative hash.
+fn slot_of(pid: u32, key: u64, cap: i64) -> i64
+    let h: u64 = (key ^ (pid as u64 *% PID_SALT)) *% HASH_MUL
+    ((h >> HASH_SHIFT) as i64) % cap
