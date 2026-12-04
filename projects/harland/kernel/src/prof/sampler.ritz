@@ -1,0 +1,216 @@
+# prof.sampler: the kernel's profiler, between the sampling interrupts and the
+# ProfStart, ProfStop and ProfDrain syscalls (syscall/runtime/prof.ritz,
+# docs/PROFILING.md).
+#
+# One prof_abi Session for the whole machine, behind a leaf spinlock. Each
+# sample is what an interrupt found running: the timer tick's on every CPU,
+# or, where CPUID leaf 0xA reports a core-cycles counter, the overflow
+# interrupt (PMI) of counter 0, which fires every PMU_PERIOD cycles the CPU
+# was not halted. The session keeps the target's samples of its own kind.
+#
+# Each CPU arms and disarms its own counter from its tick, when the
+# session's wish (g_pmu_want) differs from what it last did, so no CPU writes
+# another's MSRs and a start takes effect within a tick.
+#
+# The sample's caller is the return address of the interrupted user frame,
+# read from [rbp + 8] once that slot is checked to be mapped user memory. A
+# sample in the kernel has the kernel's ip and no caller: the profile counts
+# it as kernel time on the process's behalf. The PMI is a fixed-mode
+# interrupt, so it never lands where interrupts are off; those cycles are
+# counted at the next sample.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import io { rdtsc, cpuid, rdmsr, wrmsr }
+import sync.spin { SpinLock, SpinGuard, spin_lock, spin_unlock }
+import mm.uptr { uptr_validate_read, USER_SPACE_END, UPTR_OK }
+import proc.table { proc_current_pid, proc_child_status, PROC_CHILD_LIVE }
+import arch.x86_64.percpu { cpu_index }
+import arch.x86_64.cpu_map { MAX_CPUS }
+import arch.x86_64.apic { lapic_perf_arm, lapic_perf_mask }
+import prof_abi.sample { Sample, SampleKind }
+import prof_abi.session { Session, SessionError, return_slot }
+import prof_abi.pmu { Pmu, pmu_from_cpuid, cycles_evtsel, pmc_start, CPUID_PMU_LEAF }
+
+# The IDT vector of the PMU overflow interrupt (isr_stubs.s irq_stub_66).
+pub const PMI_VECTOR: u64 = 97
+
+const CPUID_MAX_LEAF: u32 = 0
+const SELF_PID: u64 = 0
+const MAX_PID: u64 = 0xFFFF_FFFF     # a Sample's pid is a u32
+
+# Unhalted cycles between PMU samples: about 1 kHz at 4 GHz.
+const PMU_PERIOD: u32 = 1 << 22
+
+# Intel SDM vol. 4, the architectural performance-monitoring MSRs.
+const IA32_PMC0: u32 = 0xC1
+const IA32_PERFEVTSEL0: u32 = 0x186
+const IA32_PERF_GLOBAL_CTRL: u32 = 0x38F
+const IA32_PERF_GLOBAL_OVF_CTRL: u32 = 0x390
+const PMC0_BIT: u64 = 1                 # counter 0 in GLOBAL_CTRL and OVF_CTRL
+
+var g_prof: Session
+var g_prof_lock: SpinLock = SpinLock {
+    next: 0, serving: 0, irqsave: true, _pad: [0, 0, 0, 0, 0, 0, 0]
+}
+# Whether each CPU's counter should be armed (1) or not (0), and whether it
+# is: a CPU's own entry is written only by that CPU.
+var g_pmu_want: u64
+var g_pmu_armed: [MAX_CPUS]bool
+# Whether this machine's PMU has IA32_PERF_GLOBAL_CTRL (version 2 or later).
+var g_pmu_global: bool
+
+# The machine's PMU, read from the running CPU: every CPU of a machine has
+# the same one.
+fn machine_pmu() -> Option<Pmu>
+    let max_leaf: u32 = cpuid(CPUID_MAX_LEAF).eax
+    if max_leaf < CPUID_PMU_LEAF
+        return None
+    let leaf = cpuid(CPUID_PMU_LEAF)
+    pmu_from_cpuid(max_leaf, leaf.eax, leaf.ebx)
+
+# The kind of sample a session started now would take: Pmu where CPUID
+# reports a core-cycles counter, else Timer.
+pub fn prof_machine_kind() -> SampleKind
+    match machine_pmu()
+        Some(_) => SampleKind.Pmu
+        None => SampleKind.Timer
+
+# The return address of the user frame at `rbp`, or 0 when it cannot be read.
+fn user_caller(rbp: u64) -> u64
+    match return_slot(rbp, USER_SPACE_END + 1)
+        Some(at) =>
+            if uptr_validate_read(at as *u8, 8) != UPTR_OK
+                return 0
+            *(at as *u64)
+        None => 0
+
+# Offer the session what this CPU interrupted.
+fn take_sample(kind: SampleKind, rip: u64, rbp: u64, user: bool)
+    let pid: u64 = proc_current_pid()
+    if pid == 0
+        return
+    let caller: u64 = if user then user_caller(rbp) else 0
+    let s = Sample {
+        pid: pid as u32, cpu: cpu_index() as u16, kind: kind,
+        ip: rip, caller: caller, stamp: rdtsc()
+    }
+    let g: SpinGuard = spin_lock(@g_prof_lock)
+    g_prof.record(s)
+    spin_unlock(@g_prof_lock, g)
+
+# Count PMU_PERIOD more cycles on this CPU, then interrupt.
+fn pmu_reload()
+    wrmsr(IA32_PMC0, pmc_start(PMU_PERIOD))
+    if g_pmu_global
+        wrmsr(IA32_PERF_GLOBAL_OVF_CTRL, PMC0_BIT)
+    lapic_perf_arm(PMI_VECTOR as u32)
+
+fn pmu_arm()
+    wrmsr(IA32_PERFEVTSEL0, 0)
+    pmu_reload()
+    if g_pmu_global
+        wrmsr(IA32_PERF_GLOBAL_CTRL, rdmsr(IA32_PERF_GLOBAL_CTRL) | PMC0_BIT)
+    wrmsr(IA32_PERFEVTSEL0, cycles_evtsel())
+
+fn pmu_disarm()
+    wrmsr(IA32_PERFEVTSEL0, 0)
+    lapic_perf_mask()
+
+# Arm or disarm this CPU's counter when the session's wish changed.
+fn pmu_sync()
+    let cpu: i32 = cpu_index()
+    if cpu < 0 or cpu >= MAX_CPUS
+        return
+    let want: bool = atomic_load(@g_pmu_want) != 0
+    if want == g_pmu_armed[cpu]
+        return
+    if want
+        pmu_arm()
+    else
+        pmu_disarm()
+    g_pmu_armed[cpu] = want
+
+# One timer tick on this CPU: `rip` and `rbp` are what it interrupted, `user`
+# true when that was ring 3. Called from irq_handler with IF clear.
+pub fn prof_tick(rip: u64, rbp: u64, user: bool)
+    pmu_sync()
+    take_sample(SampleKind.Timer, rip, rbp, user)
+
+# One PMU overflow on this CPU, as prof_tick. The counter is reloaded and
+# the LVT armed again unless this CPU was told to stop.
+pub fn prof_pmi(rip: u64, rbp: u64, user: bool)
+    take_sample(SampleKind.Pmu, rip, rbp, user)
+    let cpu: i32 = cpu_index()
+    if cpu >= 0 and cpu < MAX_CPUS and g_pmu_armed[cpu] and atomic_load(@g_pmu_want) != 0
+        pmu_reload()
+
+# Why a profiler call is refused.
+pub enum ProfError: u8
+    NoTarget = 1    # the pid is neither the caller nor its live child
+    Busy = 2        # another process's session runs
+    NotOwner = 3    # the caller does not own the session
+    Short = 4       # the buffer holds no whole record
+
+fn prof_error(e: SessionError) -> ProfError
+    match e
+        SessionError.Busy => ProfError.Busy
+        SessionError.NotOwner => ProfError.NotOwner
+        SessionError.Short => ProfError.Short
+
+# The pid a start names: the caller for 0, else a live child of it.
+fn start_target(me: u64, arg: u64) -> Option<u64>
+    if arg == SELF_PID or arg == me
+        return Some(me)
+    if arg > MAX_PID
+        return None
+    var code: i64 = 0
+    if proc_child_status(arg, @code) != PROC_CHILD_LIVE
+        return None
+    Some(arg)
+
+# Sample `pid` (0: the running process) for the running process, on every
+# CPU's tick: the kind each sample carries.
+pub fn prof_start(pid: u64) -> Result<SampleKind, ProfError>
+    let me: u64 = proc_current_pid()
+    match start_target(me, pid)
+        Some(target) =>
+            var kind: SampleKind = SampleKind.Timer
+            match machine_pmu()
+                Some(p) =>
+                    kind = SampleKind.Pmu
+                    g_pmu_global = p.has_global_ctrl()
+                None => pass
+            let g: SpinGuard = spin_lock(@g_prof_lock)
+            let started: Result<(), SessionError> = g_prof.start(me as u32, target as u32, kind)
+            spin_unlock(@g_prof_lock, g)
+            match started
+                Ok(_) =>
+                    atomic_store(@g_pmu_want, if kind == SampleKind.Pmu then 1 else 0)
+                    Ok(kind)
+                Err(e) => Err(prof_error(e))
+        None => Err(ProfError.NoTarget)
+
+# Stop the running process's session: the samples dropped since its start.
+# What was taken stays for prof_drain.
+pub fn prof_stop() -> Result<u64, ProfError>
+    let me: u64 = proc_current_pid()
+    let g: SpinGuard = spin_lock(@g_prof_lock)
+    let stopped: Result<u64, SessionError> = g_prof.stop(me as u32)
+    spin_unlock(@g_prof_lock, g)
+    match stopped
+        Ok(dropped) =>
+            atomic_store(@g_pmu_want, 0)
+            Ok(dropped)
+        Err(e) => Err(prof_error(e))
+
+# Move the running process's oldest samples into kernel memory `out` as
+# whole wire records: the bytes written.
+pub fn prof_drain(out: [u8]) -> Result<i64, ProfError>
+    let me: u64 = proc_current_pid()
+    let g: SpinGuard = spin_lock(@g_prof_lock)
+    let drained: Result<i64, SessionError> = g_prof.drain(me as u32, out)
+    spin_unlock(@g_prof_lock, g)
+    match drained
+        Ok(n) => Ok(n)
+        Err(e) => Err(prof_error(e))

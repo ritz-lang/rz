@@ -194,6 +194,9 @@ ABI = {
     # into the kernel's block-key store, and zeroing it. CAP_TYPE_BLOCK with
     # WRITE; the key travels by syscall argument (FDE E1.3, #5600).
     "BlockKeyInstall": 240, "BlockKeyWipe": 241,
+    # ProfStart (242), ProfStop (243) and ProfDrain (244): the profiler
+    # session and its wire records (prof/sampler.ritz, docs/PROFILING.md).
+    "ProfStart": 242, "ProfStop": 243, "ProfDrain": 244,
     "Smp": 254,
     # The smp-user boot test (AGAST #4881): one forwarded, one SYS_LOCAL.
     "SmpUser": 253, "SmpUserLocal": 252,
@@ -220,7 +223,7 @@ DISPATCHED = {
     "Ftruncate", "Link", "Utimensat", "Statfs",
     "GetRandom", "Openat", "Mkdirat", "SysfsRegister",
     "PcmPlay", "ShmCreate", "ResolverServe", "ResolverAttach", "ResolverNarrow",
-    "BlockKeyInstall", "BlockKeyWipe",
+    "BlockKeyInstall", "BlockKeyWipe", "ProfStart", "ProfStop", "ProfDrain",
 }
 
 

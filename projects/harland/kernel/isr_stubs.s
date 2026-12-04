@@ -583,6 +583,10 @@ IRQ_STUB 64, 95
 # watchdog rides the tick instead of reprogramming the timer. Its own vector
 # is IST-free, so an AP without a TSS can use it.
 IRQ_STUB 65, 96
+# The profiler's PMU overflow (vector 97, prof/sampler.ritz PMI_VECTOR):
+# IST-free like the watchdog, so every CPU takes it on the stack it
+# interrupted or, from ring 3, on TSS.rsp0.
+IRQ_STUB 66, 97
 
 # ============================================================================
 # Timer IRQ stub (vector 32, AGAST #3629)
