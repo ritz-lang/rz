@@ -143,7 +143,7 @@ serial="$WORK/$NIC.log"
 echo "=== Boot ($NIC): resolve under two profiles (fixtures on $default_port and $corp_port)"
 timeout "$TIMEOUT" python3 "$SCRIPT_DIR/resolve_session.py" \
     "$serial" "$TIMEOUT" "$DEFAULT_ANSWER" "$CORP_ANSWER" -- \
-    qemu-system-x86_64 -machine q35,kernel-irqchip=split -accel "$ACCEL" \
+    qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split -accel "$ACCEL" \
     -cpu Haswell-v1 -smp 4 -m 2G \
     -device intel-iommu,intremap=on,eim=on \
     -display none -no-reboot -monitor none \

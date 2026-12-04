@@ -350,7 +350,7 @@ qemu_cmd() {
             -netdev "dgram,id=wire0,local.type=inet,local.host=127.0.0.1,local.port=${wire%%:*},remote.type=inet,remote.host=127.0.0.1,remote.port=${wire##*:}"
             -netdev hubport,id=hp2,hubid=0,netdev=wire0)
     fi
-    qemu=(qemu-system-x86_64 "${machine[@]}" -cpu "$cpu" -smp 4 -m 2G
+    qemu=(qemu-system-x86_64 -audio none "${machine[@]}" -cpu "$cpu" -smp 4 -m 2G
         "${iommu[@]}"
         -display none -no-reboot -monitor none
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}"

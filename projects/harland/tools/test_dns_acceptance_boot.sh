@@ -161,7 +161,7 @@ boot_on() {
     echo "=== Boot ($nic): DNS acceptance on fakelan ($listen <-> $guest)"
     timeout "$TIMEOUT" python3 "$SCRIPT_DIR/dns_acceptance_session.py" \
         "$serial" "$TIMEOUT" -- \
-        qemu-system-x86_64 -machine q35,kernel-irqchip=split -accel "$ACCEL" \
+        qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split -accel "$ACCEL" \
         -cpu Haswell-v1 -smp 4 -m 2G \
         -device intel-iommu,intremap=on,eim=on \
         -display none -no-reboot -monitor none \

@@ -188,7 +188,7 @@ measure() {
         vars=(-drive "if=pflash,format=raw,file=$WORK/vars-$name.fd")
     fi
     : > "$serial"
-    timeout "$TIMEOUT" qemu-system-x86_64 -machine q35,kernel-irqchip=split -accel "$ACCEL" \
+    timeout "$TIMEOUT" qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split -accel "$ACCEL" \
         -cpu "$CPU_MODEL" -smp "$SMP" -m 2G "${iommu[@]}" \
         -display none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \

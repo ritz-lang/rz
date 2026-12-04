@@ -159,7 +159,7 @@ boot() {
                                -device virtio-blk-pci,drive=storage)
     echo "--- boot: $session"
     python3 "$SCRIPT_DIR/harland_console.py" "$session" "$WORK/$session.log" "$TIMEOUT" -- \
-        qemu-system-x86_64 "${ACCEL[@]}" -smp 4 -m 2G \
+        qemu-system-x86_64 -audio none "${ACCEL[@]}" -smp 4 -m 2G \
         -display none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
         -drive "format=raw,file=fat:rw:$dir" \

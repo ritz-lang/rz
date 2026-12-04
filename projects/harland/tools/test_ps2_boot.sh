@@ -84,7 +84,7 @@ else
 fi
 
 python3 - "$WORK/serial.log" "$TIMEOUT" "$MODE" "$KEYS" -- \
-    qemu-system-x86_64 -cpu "$CPU" -smp 1 -m 512M \
+    qemu-system-x86_64 -audio none -cpu "$CPU" -smp 1 -m 512M \
     -machine "$MACHINE" \
     -display none -no-reboot \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \

@@ -102,7 +102,7 @@ done
 
 LOG="$WORK/selfhost.log"
 echo "--- boot: src_check (timeout ${TIMEOUT}s)"
-timeout "$TIMEOUT" qemu-system-x86_64 "${ACCEL[@]}" -smp 2 -m 2G \
+timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL[@]}" -smp 2 -m 2G \
     -display none -no-reboot -monitor none -serial "file:$LOG" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
     -drive "format=raw,file=fat:rw:$ESP" \

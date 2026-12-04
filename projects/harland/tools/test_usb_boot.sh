@@ -241,7 +241,7 @@ if [ "$KBD" = 1 ]; then
     python3 "$SCRIPT_DIR/fbcon_screen.py" watch --qmp "$WORK/qmp.sock" --shots "$WORK/kbd" \
         --timeout "$TIMEOUT" "${steps[@]}" \
         --absent 'KERNEL PANIC|!!! EXCEPTION !!!' -- \
-        qemu-system-x86_64 -cpu Haswell-v1 -smp 1 -m 2G \
+        qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 1 -m 2G \
         -machine q35,i8042=off -serial none -display none -vga std -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
         -drive "format=raw,file=fat:rw:$ESP" \
@@ -259,7 +259,7 @@ if [ "$KBD" = 1 ]; then
 fi
 SERIAL="$WORK/usb.log"
 : > "$SERIAL"
-timeout "$TIMEOUT" qemu-system-x86_64 -cpu Haswell-v1 -smp 2 -m 2G \
+timeout "$TIMEOUT" qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 2 -m 2G \
     -display none -no-reboot -monitor none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
     -drive "format=raw,file=fat:rw:$ESP" \

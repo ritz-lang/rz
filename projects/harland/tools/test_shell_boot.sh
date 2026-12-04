@@ -131,7 +131,7 @@ done
 
 # shell_session.py adds the serial port (a unix socket it listens on).
 python3 "$SCRIPT_DIR/shell_session.py" "$SHELL_LOG" "$TIMEOUT" -- \
-    qemu-system-x86_64 -cpu Haswell-v1 -smp 4 -m 2G \
+    qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 4 -m 2G \
     -display none -no-reboot -monitor none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
     -drive "format=raw,file=fat:rw:$WORK/esp" \

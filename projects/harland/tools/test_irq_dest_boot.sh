@@ -155,7 +155,7 @@ boot() {
         vars=(-drive "if=pflash,format=raw,file=$WORK/vars-$name.fd")
     fi
     : > "$serial"
-    timeout "$TIMEOUT" qemu-system-x86_64 -machine "$machine" "${accel[@]}" -cpu Haswell-v1,+x2apic \
+    timeout "$TIMEOUT" qemu-system-x86_64 -audio none -machine "$machine" "${accel[@]}" -cpu Haswell-v1,+x2apic \
         -smp 1,sockets=2,cores=200,maxcpus=400 \
         -device Haswell-v1-x86_64-cpu,socket-id=1,core-id=0,thread-id=0 \
         "${iommu[@]}" \
