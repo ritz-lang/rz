@@ -1,0 +1,140 @@
+# index/file_index: the bounded in-memory file index and its search.
+#
+# The launcher asks for files whose name contains the typed text. This module
+# holds the paths and ranks the matches; it does no I/O, so a search reads
+# only what a previous pump built. The walk that fills it is index/indexer.
+
+import ritzlib.fs { path_basename }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+# The most hits one search returns, whatever limit the caller asks for. An
+# IPC request must not size an allocation before anything is found.
+const MAX_RESULTS: i64 = 200
+
+# What an indexed path is. A directory opens a terminal at that path.
+pub enum FileKind
+    File
+    Dir
+
+# One path the index owns.
+struct IndexEntry
+    path: String
+    kind: FileKind
+
+# One search result. `path` views the index that produced it, which must
+# outlive the hit.
+pub struct FileHit
+    path: StrView
+    kind: FileKind
+
+impl FileHit
+    # The path as the walk spelled it.
+    pub fn path(self: @FileHit) -> StrView
+        self.path
+
+    # Whether the path is a file or a directory.
+    pub fn kind(self: @FileHit) -> FileKind
+        self.kind
+
+# Paths under the configured roots, up to a fixed bound. A search scans what
+# is already held, so it never waits on the disk.
+pub struct FileIndex
+    entries: Vec<IndexEntry>
+    limit: i64
+
+impl FileIndex
+    # An empty index holding at most `limit` paths.
+    pub fn new(limit: i64) -> FileIndex
+        FileIndex {
+            entries: vec_with_cap<IndexEntry>(limit),
+            limit: limit,
+        }
+
+    # How many paths are held.
+    pub fn len(self: @FileIndex) -> i64
+        self.entries.len()
+
+    # Whether the bound has been reached.
+    pub fn is_full(self: @FileIndex) -> bool
+        self.entries.len() >= self.limit
+
+    # Take ownership of `path` at `kind`. False when the index is full.
+    pub fn add(self: @&FileIndex, path: String, kind: FileKind) -> bool
+        if self.is_full()
+            return false
+        self.entries.push(IndexEntry { path: path, kind: kind })
+        true
+
+    # Forget every path, keeping the capacity for the next build.
+    pub fn clear(self: @&FileIndex)
+        self.entries.clear()
+
+    # The paths whose name or whole path contains `query`, ignoring ASCII
+    # case, best first. A name prefix ranks above a name match, which ranks
+    # above a match in the directory part. `limit` bounds the answer (at most
+    # MAX_RESULTS), and an empty query yields nothing. The hits view this
+    # index and must not outlive it.
+    pub fn search(self: @FileIndex, query: StrView, limit: i64) -> Vec<FileHit>
+        let want: StrView = query.trim()
+        if want.is_empty() or limit <= 0
+            return vec_new<FileHit>()
+        let asked: i64 = if limit > MAX_RESULTS then MAX_RESULTS else limit
+        var hits: Vec<FileHit> = vec_with_cap<FileHit>(asked)
+        for rank in 0..3
+            for i in 0..self.entries.len()
+                if hits.len() >= asked
+                    return hits
+                let entry: @IndexEntry = @self.entries[i]
+                let path: StrView = entry.path.as_view()
+                if rank_of(path_basename(path), path, want) == rank
+                    hits.push(FileHit { path: path, kind: entry.kind })
+        hits
+
+# 0 for a name that starts with the query, 1 for a name that contains it,
+# 2 for a match in the rest of the path, and 3 for no match.
+fn rank_of(name: StrView, path: StrView, query: StrView) -> i64
+    if starts_with_ci(name, query)
+        return 0
+    if contains_ci(name, query)
+        return 1
+    if contains_ci(path, query)
+        return 2
+    3
+
+# `byte` with ASCII uppercase folded to lowercase.
+fn ascii_lower(byte: u8) -> u8
+    if byte >= 'A' and byte <= 'Z'
+        byte + 32
+    else
+        byte
+
+# Whether `hay` begins with `prefix`, ignoring ASCII case.
+fn starts_with_ci(hay: StrView, prefix: StrView) -> bool
+    if prefix.len > hay.len
+        return false
+    for i in 0..prefix.len
+        if ascii_lower(hay.get(i)) != ascii_lower(prefix.get(i))
+            return false
+    true
+
+# Whether `hay` contains `needle` anywhere, ignoring ASCII case.
+fn contains_ci(hay: StrView, needle: StrView) -> bool
+    if needle.len == 0
+        return true
+    if needle.len > hay.len
+        return false
+    var at: i64 = 0
+    while at <= hay.len - needle.len
+        if matches_at(hay, needle, at)
+            return true
+        at += 1
+    false
+
+# Whether `needle` sits in `hay` from `at`, ignoring ASCII case.
+fn matches_at(hay: StrView, needle: StrView, at: i64) -> bool
+    for j in 0..needle.len
+        if ascii_lower(hay.get(at + j)) != ascii_lower(needle.get(j))
+            return false
+    true

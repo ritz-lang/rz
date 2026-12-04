@@ -1,0 +1,394 @@
+# Prism - File Index Tests
+#
+# src/index: the bounded file index, the incremental walk that fills it, and
+# the launcher's asynchronous search. The filesystem tests use a sandbox tree
+# standing in for /home, with a file three directories below it.
+
+import ritzlib.fs { mkdir_all, path_join, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import index.mod {
+    FileIndex,
+    FileKind,
+    FileResult,
+    FileSearch,
+    IndexConfig,
+    IndexStatus,
+    Indexer,
+    SearchAnswer,
+    SearchReply,
+    SearchRequest,
+}
+
+# root/alpha/beta/gamma/quarterly_report.txt
+[[test_helper]]
+fn build_deep_home(root: StrView)
+    remove_dir_all(root)
+    assert mkdir_all(root).is_ok(), "make the root"
+    let alpha: String = path_join(root, "alpha")
+    assert mkdir_all(alpha.as_view()).is_ok(), "make alpha"
+    let beta: String = path_join(alpha.as_view(), "beta")
+    assert mkdir_all(beta.as_view()).is_ok(), "make beta"
+    let gamma: String = path_join(beta.as_view(), "gamma")
+    assert mkdir_all(gamma.as_view()).is_ok(), "make gamma"
+    let report: String = path_join(gamma.as_view(), "quarterly_report.txt")
+    assert write_file(report.as_view(), "q1\n").is_ok(), "write the report"
+
+# The path build_deep_home wrote.
+fn deep_report(root: StrView) -> String
+    let alpha: String = path_join(root, "alpha")
+    let beta: String = path_join(alpha.as_view(), "beta")
+    let gamma: String = path_join(beta.as_view(), "gamma")
+    path_join(gamma.as_view(), "quarterly_report.txt")
+
+# Run the indexer to completion. A started indexer always makes progress, so
+# a zero budget forever is a bug, not a stop.
+[[test_helper]]
+fn drain(indexer: @&Indexer)
+    loop
+        let spent: i64 = indexer.pump(64)
+        match indexer.status()
+            IndexStatus.Ready => return
+            IndexStatus.Empty =>
+                assert false, "the indexer was started"
+                return
+            IndexStatus.Building => pass
+        if spent == 0
+            assert false, "a started indexer makes progress"
+            return
+
+[[test_helper]]
+fn is_empty_status(status: IndexStatus) -> bool
+    match status
+        IndexStatus.Empty => true
+        IndexStatus.Building | IndexStatus.Ready => false
+
+[[test_helper]]
+fn is_building_status(status: IndexStatus) -> bool
+    match status
+        IndexStatus.Building => true
+        IndexStatus.Empty | IndexStatus.Ready => false
+
+[[test_helper]]
+fn is_ready_status(status: IndexStatus) -> bool
+    match status
+        IndexStatus.Ready => true
+        IndexStatus.Empty | IndexStatus.Building => false
+
+# ============================================================================
+# FileIndex: the pure search
+# ============================================================================
+
+[[test]]
+fn test_file_index_ranks_a_name_before_a_path_match() -> i32
+    var index = FileIndex.new(16)
+    assert index.add(string_from("/home/a/notes.txt"), FileKind.File), "room for a name prefix"
+    assert index.add(string_from("/home/notes/deep.txt"), FileKind.File), "room for a path match"
+    assert index.add(string_from("/srv/my_notes_archive.bin"), FileKind.File), "room"
+    assert index.add(string_from("/var/log/kernel.log"), FileKind.File), "room for a miss"
+    let hits = index.search("notes", 8)
+    assert hits.len() == 3, "three paths mention notes"
+    assert hits[0].path().eq("/home/a/notes.txt"), "a name prefix ranks first"
+    assert hits[1].path().eq("/srv/my_notes_archive.bin"), "then a name match"
+    assert hits[2].path().eq("/home/notes/deep.txt"), "then a path match"
+    0
+
+[[test]]
+fn test_file_index_search_ignores_ascii_case() -> i32
+    var index = FileIndex.new(4)
+    assert index.add(string_from("/home/README.md"), FileKind.File), "room"
+    assert index.search("read", 4).len() == 1, "lowercase finds uppercase"
+    assert index.search("Read", 4).len() == 1, "mixed case finds it too"
+    assert index.search("READ", 4).len() == 1, "uppercase finds it"
+    0
+
+[[test]]
+fn test_file_index_search_takes_a_partial_name() -> i32
+    var index = FileIndex.new(8)
+    assert index.add(string_from("/home/quarterly_report.txt"), FileKind.File), "room"
+    assert index.search("report", 8).len() == 1, "a middle slice finds the file"
+    assert index.search("r", 8).len() == 1, "one letter finds it"
+    0
+
+[[test]]
+fn test_file_index_search_bounds_and_empty_queries() -> i32
+    var index = FileIndex.new(8)
+    assert index.add(string_from("/home/a.txt"), FileKind.File), "room"
+    assert index.add(string_from("/home/b.txt"), FileKind.File), "room"
+    assert index.search("a", 1).len() == 1, "the limit bounds the answer"
+    assert index.search("a", 0).len() == 0, "a zero limit asks for nothing"
+    assert index.search("", 8).len() == 0, "an empty query matches nothing"
+    assert index.search("   ", 8).len() == 0, "whitespace matches nothing"
+    0
+
+[[test]]
+fn test_file_index_holds_at_most_its_bound() -> i32
+    var index = FileIndex.new(2)
+    assert index.add(string_from("/home/a"), FileKind.File), "the first"
+    assert index.add(string_from("/home/b"), FileKind.File), "the second"
+    assert not index.add(string_from("/home/c"), FileKind.File), "the bound refuses the third"
+    assert index.len() == 2, "the first two stay"
+    assert index.is_full(), "the index reports full"
+    index.clear()
+    assert index.len() == 0, "clear forgets them"
+    assert not index.is_full(), "and frees the bound"
+    0
+
+# ============================================================================
+# Indexer: the bounded walk
+# ============================================================================
+
+[[test]]
+fn test_index_config_defaults_walk_the_named_roots() -> i32
+    let defaults = IndexConfig.defaults()
+    assert defaults.root_count() == 4, "four default roots"
+    assert defaults.root(0).eq("/bin"), "bin"
+    assert defaults.root(1).eq("/test"), "test"
+    assert defaults.root(2).eq("/home"), "home"
+    assert defaults.root(3).eq("/var"), "var"
+    assert IndexConfig.new().root_count() == 0, "a new config has no roots"
+    let added = IndexConfig.new().with_root("/a").with_root("/b")
+    assert added.root_count() == 2, "with_root appends"
+    assert added.root(1).eq("/b"), "in the order given"
+    0
+
+[[test]]
+fn test_indexer_finds_a_file_three_dirs_deep_under_home() -> i32
+    let root: String = sandbox_path("prism_index", "home")
+    build_deep_home(root.as_view())
+    var indexer = Indexer.new(IndexConfig.new().with_root(root.as_view()))
+    indexer.start()
+    drain(@&indexer)
+    let want: String = deep_report(root.as_view())
+    match indexer.search("report", 8)
+        SearchAnswer.Hits(hits) =>
+            assert hits.len() == 1, "the one report"
+            assert hits[0].path().eq(want.as_view()), "the path three dirs down"
+            match hits[0].kind()
+                FileKind.File => pass
+                FileKind.Dir =>
+                    assert false, "the report is a file"
+        SearchAnswer.Unavailable =>
+            assert false, "the index is ready"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_indexer_cold_start_does_not_walk_or_block_the_field() -> i32
+    let root: String = sandbox_path("prism_index", "cold")
+    build_deep_home(root.as_view())
+    var indexer = Indexer.new(IndexConfig.new().with_root(root.as_view()))
+    assert is_empty_status(indexer.status()), "not started"
+    indexer.start()
+    assert is_building_status(indexer.status()), "walking"
+    assert indexer.pump(0) == 0, "a zero budget walks nothing"
+    assert indexer.len() == 0, "nothing is indexed yet"
+    match indexer.search("report", 8)
+        SearchAnswer.Unavailable => pass
+        SearchAnswer.Hits(_) =>
+            assert false, "no answer before the build finishes"
+    assert indexer.pump(1) == 1, "one entry per budget unit"
+    drain(@&indexer)
+    assert is_ready_status(indexer.status()), "built"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_indexer_bounds_the_walk_depth() -> i32
+    let root: String = sandbox_path("prism_index", "depth")
+    build_deep_home(root.as_view())
+
+    var shallow = Indexer.new(IndexConfig.new().with_root(root.as_view()).with_max_depth(2))
+    shallow.start()
+    drain(@&shallow)
+    match shallow.search("report", 8)
+        SearchAnswer.Hits(hits) =>
+            assert hits.len() == 0, "the report is below depth 2"
+        SearchAnswer.Unavailable =>
+            assert false, "the shallow index is ready"
+
+    var deep = Indexer.new(IndexConfig.new().with_root(root.as_view()).with_max_depth(8))
+    deep.start()
+    drain(@&deep)
+    match deep.search("report", 8)
+        SearchAnswer.Hits(hits) =>
+            assert hits.len() == 1, "the deeper bound reaches the report"
+        SearchAnswer.Unavailable =>
+            assert false, "the deep index is ready"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_indexer_stops_at_the_entry_bound() -> i32
+    let root: String = sandbox_path("prism_index", "bound")
+    remove_dir_all(root.as_view())
+    assert mkdir_all(root.as_view()).is_ok(), "make the root"
+    let a: String = path_join(root.as_view(), "a.txt")
+    assert write_file(a.as_view(), "a\n").is_ok(), "write a"
+    let b: String = path_join(root.as_view(), "b.txt")
+    assert write_file(b.as_view(), "b\n").is_ok(), "write b"
+    let c: String = path_join(root.as_view(), "c.txt")
+    assert write_file(c.as_view(), "c\n").is_ok(), "write c"
+
+    var indexer = Indexer.new(IndexConfig.new().with_root(root.as_view()).with_max_entries(2))
+    indexer.start()
+    drain(@&indexer)
+    assert is_ready_status(indexer.status()), "the bound finishes the build"
+    assert indexer.len() == 2, "the bound holds"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_indexer_skips_an_unreadable_root() -> i32
+    let good: String = sandbox_path("prism_index", "good")
+    let missing: String = sandbox_path("prism_index", "missing")
+    remove_dir_all(missing.as_view())
+    build_deep_home(good.as_view())
+    let config = IndexConfig.new().with_root(missing.as_view()).with_root(good.as_view())
+    var indexer = Indexer.new(config)
+    indexer.start()
+    drain(@&indexer)
+    assert is_ready_status(indexer.status()), "a missing root is not fatal"
+    assert indexer.unreadable_count() >= 1, "the missing root was reported"
+    match indexer.search("report", 8)
+        SearchAnswer.Hits(hits) =>
+            assert hits.len() == 1, "the readable root was walked"
+        SearchAnswer.Unavailable =>
+            assert false, "the index is ready"
+    remove_dir_all(good.as_view())
+    0
+
+[[test]]
+fn test_indexer_refresh_rebuilds_after_new_files() -> i32
+    let root: String = sandbox_path("prism_index", "refresh")
+    build_deep_home(root.as_view())
+    var indexer = Indexer.new(IndexConfig.new().with_root(root.as_view()))
+    indexer.start()
+    drain(@&indexer)
+    let later: String = path_join(root.as_view(), "later.txt")
+    assert write_file(later.as_view(), "later\n").is_ok(), "write later"
+    match indexer.search("later", 8)
+        SearchAnswer.Hits(hits) =>
+            assert hits.len() == 0, "the first build did not see the new file"
+        SearchAnswer.Unavailable =>
+            assert false, "the index is ready"
+
+    indexer.refresh()
+    assert is_building_status(indexer.status()), "refresh rebuilds"
+    match indexer.search("later", 8)
+        SearchAnswer.Unavailable => pass
+        SearchAnswer.Hits(_) =>
+            assert false, "a rebuilding index has no answer"
+    drain(@&indexer)
+    match indexer.search("later", 8)
+        SearchAnswer.Hits(hits) =>
+            assert hits.len() == 1, "the refresh saw the new file"
+            assert hits[0].path().eq(later.as_view()), "the new path"
+        SearchAnswer.Unavailable =>
+            assert false, "the refreshed index is ready"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_indexer_reply_owns_the_paths_it_carries() -> i32
+    let root: String = sandbox_path("prism_index", "reply")
+    build_deep_home(root.as_view())
+    var indexer = Indexer.new(IndexConfig.new().with_root(root.as_view()))
+    indexer.start()
+    drain(@&indexer)
+    let want: String = deep_report(root.as_view())
+    let request = SearchRequest.new("report", 8)
+    assert request.prefix().eq("report"), "the request text"
+    assert request.limit() == 8, "the request limit"
+    let reply = indexer.reply(@request)
+    assert reply.is_available(), "the index is ready"
+    assert reply.count() == 1, "the one report"
+    match reply.result(0)
+        Some(found) =>
+            let first: @FileResult = found
+            let found_path: StrView = first.path()
+            assert found_path.eq(want.as_view()), "the path survives the reply"
+            match first.kind()
+                FileKind.File => pass
+                FileKind.Dir =>
+                    assert false, "the report is a file"
+        None =>
+            assert false, "the reply carries the first result"
+    remove_dir_all(root.as_view())
+    0
+
+# ============================================================================
+# FileSearch: the launcher's asynchronous side
+# ============================================================================
+
+[[test]]
+fn test_file_search_ignores_a_reply_for_an_older_request() -> i32
+    var search = FileSearch.new()
+    let first: i64 = search.issue("old")
+    let second: i64 = search.issue("new")
+    assert second == first + 1, "each request gets a generation"
+    assert search.is_pending(), "waiting for the current request"
+    assert search.prefix().eq("new"), "the newest text is the one in flight"
+
+    var stale: Vec<FileResult> = vec_new<FileResult>()
+    stale.push(FileResult.new(string_from("/old.txt"), FileKind.File))
+    assert not search.apply(first, SearchReply.Results(stale)), "stale reply ignored"
+    assert search.is_pending(), "still waiting after a stale reply"
+    assert search.count() == 0, "the stale results were not applied"
+
+    var fresh: Vec<FileResult> = vec_new<FileResult>()
+    fresh.push(FileResult.new(string_from("/home/new.txt"), FileKind.File))
+    assert search.apply(second, SearchReply.Results(fresh)), "current reply applies"
+    assert not search.is_pending(), "the answer arrived"
+    assert search.count() == 1, "one result"
+    match search.result(0)
+        Some(found) =>
+            let applied: @FileResult = found
+            let applied_path: StrView = applied.path()
+            assert applied_path.eq("/home/new.txt"), "the result path"
+        None =>
+            assert false, "the applied result is readable"
+    0
+
+[[test]]
+fn test_file_search_cold_index_keeps_file_results_empty() -> i32
+    var search = FileSearch.new()
+    let generation: i64 = search.issue("report")
+    assert search.apply(generation, SearchReply.NotReady), "the reply applies"
+    assert not search.is_pending(), "the index answered that it is not ready"
+    assert search.count() == 0, "a missing index contributes no file rows"
+    0
+
+[[test]]
+fn test_result_accessors_refuse_out_of_range() -> i32
+    var search = FileSearch.new()
+    let generation: i64 = search.issue("x")
+    assert search.apply(generation, SearchReply.NotReady), "the reply applies"
+    assert search.result(0).is_none(), "no rows from a not-ready index"
+    assert search.result(-1).is_none(), "no negative index"
+
+    var rows: Vec<FileResult> = vec_new<FileResult>()
+    rows.push(FileResult.new(string_from("/a"), FileKind.File))
+    let ready = SearchReply.Results(rows)
+    assert ready.result(0).is_some(), "the one row"
+    assert ready.result(1).is_none(), "past the end"
+    assert ready.result(-1).is_none(), "below the start"
+    0
+
+[[test]]
+fn test_file_search_a_later_empty_answer_clears_old_results() -> i32
+    var search = FileSearch.new()
+    let first: i64 = search.issue("home")
+    var found: Vec<FileResult> = vec_new<FileResult>()
+    found.push(FileResult.new(string_from("/home/a.txt"), FileKind.File))
+    assert search.apply(first, SearchReply.Results(found)), "the first answer"
+    assert search.count() == 1, "one result"
+
+    let second: i64 = search.issue("nothing")
+    assert search.apply(second, SearchReply.Results(vec_new<FileResult>())), "the second answer"
+    assert search.count() == 0, "an empty answer replaces the old rows"
+    0

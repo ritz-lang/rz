@@ -1,0 +1,234 @@
+# index/indexer: the resident, incremental file indexer.
+#
+# It walks the configured roots with ritzlib.fs.walk, a bounded number of
+# entries per pump(), so the caller's frame never waits for a whole tree.
+# Search answers only once the build is Ready; while it is Empty or Building
+# the launcher keeps showing its apps and PATH results instead. Harland has
+# no inotify, so a refresh is explicit rather than watched.
+
+import ritzlib.fs.walk { Walk, WalkEntry, FileType }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import index.file_index { FileIndex, FileHit, FileKind }
+import index.protocol { FileResult, SearchReply, SearchRequest }
+
+# The most paths an index holds by default, and the deepest entry it walks.
+pub const DEFAULT_MAX_ENTRIES: i64 = 20000
+pub const DEFAULT_MAX_DEPTH: i64 = 8
+
+# A ceiling on the configured bound, so a mistyped config cannot allocate the
+# machine away.
+const MAX_ENTRY_CEILING: i64 = 100000
+
+# The roots the resident indexer walks unless configured otherwise.
+const DEFAULT_ROOTS: [4]StrView = ["/bin", "/test", "/home", "/var"]
+
+# Where the indexer walks and how far. Roots are owned copies; the limits are
+# the bound that keeps a hostile tree from growing the index without end.
+pub struct IndexConfig
+    roots: Vec<String>
+    max_entries: i64
+    max_depth: i64
+
+impl IndexConfig
+    # No roots, the default bounds. Add roots with with_root().
+    pub fn new() -> IndexConfig
+        IndexConfig {
+            roots: vec_new<String>(),
+            max_entries: DEFAULT_MAX_ENTRIES,
+            max_depth: DEFAULT_MAX_DEPTH,
+        }
+
+    # The resident indexer's roots: /bin, /test, /home and /var.
+    pub fn defaults() -> IndexConfig
+        var config: IndexConfig = IndexConfig.new()
+        for root in DEFAULT_ROOTS
+            config = config.with_root(root)
+        config
+
+    # This config plus `root`, which is copied.
+    pub fn with_root(self: IndexConfig, root: StrView) -> IndexConfig
+        var config: IndexConfig = self
+        config.roots.push(string_from(root))
+        config
+
+    # This config with the entry bound changed.
+    pub fn with_max_entries(self: IndexConfig, n: i64) -> IndexConfig
+        var config: IndexConfig = self
+        config.max_entries = n
+        config
+
+    # This config with the walk depth bound changed. A direct child is depth
+    # 1; nothing deeper than `n` is entered.
+    pub fn with_max_depth(self: IndexConfig, n: i64) -> IndexConfig
+        var config: IndexConfig = self
+        config.max_depth = n
+        config
+
+    # How many roots this config walks.
+    pub fn root_count(self: @IndexConfig) -> i64
+        self.roots.len()
+
+    # The `i`th root, lent. Only valid for i in 0..root_count().
+    pub fn root(self: @IndexConfig, i: i64) -> StrView
+        self.roots[i].as_view()
+
+# What the indexer can answer right now.
+pub enum IndexStatus
+    Empty        # start() has not been called
+    Building     # walking, or waiting for more pump()
+    Ready        # every root has been walked, or the bound stopped it
+
+# The answer to a search. Unavailable means the index is not ready; the
+# launcher falls back to its apps and PATH rows and asks again later.
+pub enum SearchAnswer
+    Unavailable
+    Hits(Vec<FileHit>)
+
+# The resident index over the configured roots. It is built incrementally:
+# start() schedules the roots and each pump() advances the walk by at most a
+# caller-chosen number of entries.
+pub struct Indexer
+    config: IndexConfig
+    index: FileIndex
+    current: Walk
+    root_at: i64
+    started: bool
+    finished: bool
+    unreadable: i64
+
+impl Indexer
+    # An indexer over `config`, not yet started.
+    pub fn new(config: IndexConfig) -> Indexer
+        let bound: i64 = entry_bound(@config)
+        Indexer {
+            config: config,
+            index: FileIndex.new(bound),
+            current: Walk.new(""),
+            root_at: 0,
+            started: false,
+            finished: false,
+            unreadable: 0,
+        }
+
+    # Schedule the roots. Idempotent: a started indexer ignores this.
+    pub fn start(self: @&Indexer)
+        if self.started
+            return
+        self.started = true
+        self.root_at = 0
+        self.unreadable = 0
+        if self.config.roots.len() == 0
+            self.finished = true
+            return
+        self.open_root(0)
+
+    # Advance the walk by at most `budget` entries and return how many it
+    # consumed. Zero is always safe: it touches nothing, which is what makes
+    # a cold start non-blocking. A finished indexer returns 0.
+    pub fn pump(self: @&Indexer, budget: i64) -> i64
+        if not self.started or self.finished
+            return 0
+        var spent: i64 = 0
+        while spent < budget and not self.finished
+            if self.index.is_full()
+                self.finished = true
+                break
+            if self.step()
+                spent += 1
+        spent
+
+    # What the index can answer right now.
+    pub fn status(self: @Indexer) -> IndexStatus
+        if not self.started
+            return IndexStatus.Empty
+        if self.finished
+            return IndexStatus.Ready
+        IndexStatus.Building
+
+    # The first `limit` paths matching `query`, or Unavailable while the
+    # index is not ready. The hits view this indexer, which must outlive them.
+    pub fn search(self: @Indexer, query: StrView, limit: i64) -> SearchAnswer
+        match self.status()
+            IndexStatus.Ready => SearchAnswer.Hits(self.index.search(query, limit))
+            IndexStatus.Empty | IndexStatus.Building => SearchAnswer.Unavailable
+
+    # The reply to send back over session control. It owns its paths, so it
+    # stays valid after the indexer is rebuilt.
+    pub fn reply(self: @Indexer, request: @SearchRequest) -> SearchReply
+        match self.search(request.prefix(), request.limit())
+            SearchAnswer.Unavailable => SearchReply.NotReady
+            SearchAnswer.Hits(hits) =>
+                var results: Vec<FileResult> = vec_with_cap<FileResult>(hits.len())
+                for i in 0..hits.len()
+                    let hit: @FileHit = @hits[i]
+                    results.push(FileResult.new(string_from(hit.path()), hit.kind()))
+                SearchReply.Results(results)
+
+    # Discard the paths and begin walking the roots again. The search is
+    # Unavailable until pump() has finished the new build.
+    pub fn refresh(self: @&Indexer)
+        self.index.clear()
+        self.started = false
+        self.finished = false
+        self.root_at = 0
+        self.unreadable = 0
+        self.start()
+
+    # How many paths are indexed.
+    pub fn len(self: @Indexer) -> i64
+        self.index.len()
+
+    # How many roots could not be read. A missing root is skipped, not fatal.
+    pub fn unreadable_count(self: @Indexer) -> i64
+        self.unreadable
+
+    # Point the walk at root `at`.
+    fn open_root(self: @&Indexer, at: i64)
+        let root: StrView = self.config.roots[at].as_view()
+        self.current = Walk.new(root).max_depth(self.config.max_depth)
+
+    # Advance the walk one entry, or move to the next root. True when an
+    # entry was taken; false at a root boundary.
+    fn step(self: @&Indexer) -> bool
+        match self.current.next()
+            Some(result) =>
+                match result
+                    Ok(entry) => self.take(entry)
+                    Err(_) =>
+                        self.unreadable += 1
+                true
+            None =>
+                self.advance_root()
+                false
+
+    # Leave the exhausted root; finish when there is no next one.
+    fn advance_root(self: @&Indexer)
+        if self.root_at + 1 >= self.config.roots.len()
+            self.finished = true
+        else
+            self.root_at += 1
+            self.open_root(self.root_at)
+
+    # Record one walked entry; links and other non-files are not indexed.
+    fn take(self: @&Indexer, entry: WalkEntry)
+        match entry.kind
+            FileType.File => self.add(entry.path, FileKind.File)
+            FileType.Dir => self.add(entry.path, FileKind.Dir)
+            FileType.Link | FileType.Other => pass
+
+    # Add one path, or stop the build when the bound is reached.
+    fn add(self: @&Indexer, path: String, kind: FileKind)
+        if not self.index.add(path, kind)
+            self.finished = true
+
+# The entry bound to use for `config`: never negative, never above the
+# ceiling.
+fn entry_bound(config: @IndexConfig) -> i64
+    if config.max_entries < 0
+        return 0
+    if config.max_entries > MAX_ENTRY_CEILING
+        return MAX_ENTRY_CEILING
+    config.max_entries
