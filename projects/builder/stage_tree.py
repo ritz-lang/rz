@@ -56,6 +56,7 @@ PYTHON_FILES = [
     "projects/ritz/producers.py",
     "projects/ritz/resolve.py",
     "projects/ritz/tools/known_failures.py",
+    "projects/ritz/ritz0/bench_runner.py",
     "projects/ritz/ritz0/binder_names.py",
     "projects/ritz/ritz0/compiler_identity.py",
     "projects/ritz/ritz0/emitter/__init__.py",
