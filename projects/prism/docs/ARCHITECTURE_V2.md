@@ -182,6 +182,8 @@ SetTitle { surface, title }
 SetAppId { surface, app_id }
 SetLayer { surface, layer }
 LaunchReply { request, pid }        # from prism-session only
+SwitchTo { desktop, transition, edge }   # from the window manager
+SetDesktop { surface, desktop }
 ```
 
 ### Server → client
