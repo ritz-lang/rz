@@ -1,0 +1,324 @@
+# cmd_tag: `deckard tag`, which lists, creates and deletes tags.
+#
+#     tag [-l | --list] [<pattern>...]           every tag, sorted by name
+#     tag <name> [<object>]                      a lightweight tag, at HEAD by default
+#     tag (-a | -m <msg>...) <name> [<object>]   an annotated tag object
+#     tag -d <name>...                           delete
+#
+# An annotated tag's body is git's byte for byte: its tagger is the
+# committer, its message the `-m` paragraphs under git's `strip` cleanup. A
+# tag names the object it is given, unpeeled, so a tag of a tag points at the
+# tag object. git logs no `refs/tags/` update, so neither form writes a
+# reflog. What each prints, its refusals and its exit codes are git's.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.glob { wildmatch }
+import ritzlib.io { prints }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigError, ConfigSet }
+import lib.object.commit { EncodeError }
+import lib.object.id { ObjectId }
+import lib.object.object { Object, ObjectKind }
+import lib.object.tag { TagFields, encode_tag }
+import lib.odb.loose { LooseStore }
+import lib.odb.store { ObjectBuf, OdbError }
+import lib.refs { RefError, RefRecord, check_ref_name }
+
+import src.cmd_output { usage_error }
+import src.cmd_repo { abbreviate, load_user_config }
+import src.ident { IdentError, IdentRole, Identity }
+import src.message { Cleanup, cleanup_message, join_paragraphs }
+import src.objects { DbError, Repo, open_repo }
+
+const TAG_USAGE: StrView = "deckard tag [-l | -d | -a] [-m <msg>] [<name>...] [<object>]"
+const TAGS_PREFIX: StrView = "refs/tags/"
+const HEAD_NAME: StrView = "HEAD"
+
+const EXIT_ERROR: i32 = 1
+const EXIT_FATAL: i32 = 128
+
+# What `tag` was asked to do with its operands.
+enum Mode
+    List                        # operands are patterns
+    Create                      # a name and an optional object
+    Delete                      # names
+
+# The parsed command line. The views borrow argv.
+struct TagRequest
+    mode: Mode
+    annotate: bool              # -a, or implied by -m
+    messages: Vec<StrView>      # the `-m` values, in order
+    operands: Vec<StrView>
+
+# Why one `tag` operation failed.
+enum TagError
+    Db(DbError)                 # the repository or an object could not be read
+    Ref(RefError)               # a ref could not be read or written
+    Odb(OdbError)               # the tag object could not be written
+    Config(ConfigError)         # the identity config could not be read
+    Ident(IdentError)           # the tagger could not be resolved
+    Encode(EncodeError)         # the tag body could not be written
+    InvalidName(String)         # not a name `check-ref-format` accepts
+    Exists(String)              # the tag to create exists
+    BadTarget(String)           # the object to tag names nothing
+    NoMessage                   # -a with no -m: there is no editor to ask
+    NotFound(String)            # the tag to delete does not exist
+
+impl TagError
+    # Print git's message for this failure and return its exit code.
+    fn report(self: TagError) -> i32
+        match self
+            Db(e) => fatal_line(e.describe())
+            Ref(e) => fatal_line(e.describe())
+            Odb(e) => fatal_line(e.describe())
+            Config(e) => fatal_line(e.describe())
+            Ident(e) => fatal_line(e.describe())
+            Encode(e) => fatal_line(e.describe())
+            InvalidName(name) =>
+                eprint("fatal: '{name.as_view()}' is not a valid tag name.\n")
+                EXIT_FATAL
+            Exists(name) =>
+                eprint("fatal: tag '{name.as_view()}' already exists\n")
+                EXIT_FATAL
+            BadTarget(name) =>
+                eprint("fatal: Failed to resolve '{name.as_view()}' as a valid ref.\n")
+                EXIT_FATAL
+            NoMessage =>
+                eprint("fatal: no tag message?\n")
+                EXIT_FATAL
+            NotFound(name) =>
+                eprint("error: tag '{name.as_view()}' not found.\n")
+                EXIT_ERROR
+
+fn fatal_line(message: String) -> i32
+    eprint("fatal: {message.as_view()}\n")
+    EXIT_FATAL
+
+# `deckard tag`.
+pub fn run_tag_command(args: Span<StrView>, start: i64) -> i32
+    let request: TagRequest = match parse_request(args, start)
+        Some(value) => value
+        None => return usage_error(TAG_USAGE)
+    var repo: Repo = match open_repo()
+        Ok(value) => value
+        Err(e) => return fatal_line(e.describe())
+    match request.mode
+        Mode.List => finish(list_tags(@&repo, @request.operands))
+        Mode.Create => finish(create_tag(@&repo, @request))
+        Mode.Delete => delete_tags(@&repo, @request.operands)
+
+fn finish(result: Result<(), TagError>) -> i32
+    match result
+        Ok(_) => 0
+        Err(e) => e.report()
+
+# The request argv spells, or None for a usage error: an unknown option, a
+# missing `-m` value, or options that do not go together.
+fn parse_request(args: Span<StrView>, start: i64) -> Option<TagRequest>
+    var annotate: bool = false
+    var listing: bool = false
+    var deleting: bool = false
+    var messages: Vec<StrView> = vec_new<StrView>()
+    var operands: Vec<StrView> = vec_new<StrView>()
+    var options_done: bool = false
+    var at: i64 = start
+    while at < args.len
+        let arg: StrView = args.get(at)
+        if options_done or not arg.starts_with("-") or arg.eq("-")
+            operands.push(arg)
+        else if arg.eq("--")
+            options_done = true
+        else if arg.eq("-a") or arg.eq("--annotate")
+            annotate = true
+        else if arg.eq("-m") or arg.eq("--message")
+            if at + 1 >= args.len
+                return None
+            messages.push(args.get(at + 1))
+            annotate = true
+            at += 1
+        else if arg.eq("-l") or arg.eq("--list")
+            listing = true
+        else if arg.eq("-d") or arg.eq("--delete")
+            deleting = true
+        else
+            return None
+        at += 1
+
+    if deleting
+        if listing or annotate
+            return None
+        return Some(TagRequest {
+            mode: Mode.Delete,
+            annotate: false,
+            messages: messages,
+            operands: operands
+        })
+    if listing or operands.len() == 0
+        if annotate
+            return None
+        return Some(TagRequest {
+            mode: Mode.List,
+            annotate: false,
+            messages: messages,
+            operands: operands
+        })
+    if operands.len() > 2
+        return None
+    Some(TagRequest {
+        mode: Mode.Create,
+        annotate: annotate,
+        messages: messages,
+        operands: operands
+    })
+
+fn tags_ref(name: StrView) -> String
+    var full: String = string_from(TAGS_PREFIX)
+    full.push_str(name)
+    full
+
+# `refs/tags/<name>` for a name a new tag may take.
+fn tag_ref(name: StrView) -> Result<String, TagError>
+    let full: String = tags_ref(name)
+    if name.starts_with("-")
+        return Err(TagError.InvalidName(string_from(name)))
+    match check_ref_name(full.as_view())
+        Ok(_) => Ok(full)
+        Err(_) => Err(TagError.InvalidName(string_from(name)))
+
+# `tag [-l] [<pattern>...]`: each tag whose name matches a pattern (every
+# tag when there is none), sorted by name.
+fn list_tags(repo: @&Repo, patterns: @Vec<StrView>) -> Result<(), TagError>
+    let records: Vec<RefRecord> = match repo.refs().list()
+        Ok(value) => value
+        Err(e) => return Err(TagError.Ref(e))
+    var out: String = string_new()
+    for i in 0..records.len()
+        let full: StrView = records[i].name.as_view()
+        if not full.starts_with(TAGS_PREFIX)
+            continue
+        let short: StrView = full.skip(TAGS_PREFIX.len)
+        if matches_any(patterns, short)
+            format_into(@&out, "{short}\n")
+    prints(out.as_view())
+    Ok(())
+
+fn matches_any(patterns: @Vec<StrView>, name: StrView) -> bool
+    if patterns.len() == 0
+        return true
+    for i in 0..patterns.len()
+        if wildmatch(patterns.get(i), name, 0)
+            return true
+    false
+
+# `tag [-a | -m <msg>...] <name> [<object>]`. The object is resolved first,
+# then the name checked, then its absence, in git's order, so a command
+# wrong twice gets git's message.
+fn create_tag(repo: @&Repo, request: @TagRequest) -> Result<(), TagError>
+    let name: StrView = request.operands.get(0)
+    let named: bool = request.operands.len() == 2
+    let object_name: StrView = if named then request.operands.get(1) else HEAD_NAME
+    let target: ObjectId = resolve_target(repo, object_name)?
+    let full: String = tag_ref(name)?
+    let existing: Option<ObjectId> = match repo.refs().resolve(full.as_view())
+        Ok(found) => found
+        Err(e) => return Err(TagError.Ref(e))
+    if existing.is_some()
+        return Err(TagError.Exists(string_from(name)))
+    let tip: ObjectId = if request.annotate
+        write_tag_object(repo, request, name, target)?
+    else
+        target
+    let absent: ObjectId = ObjectId.zero(repo.kind())
+    match repo.refs().update(full.as_view(), tip, Some(absent), None)
+        Ok(_) => Ok(())
+        Err(e) => Err(TagError.Ref(e))
+
+# The object a tag will name. A name that names nothing is git's
+# `Failed to resolve`; a store that cannot be read is its own failure.
+fn resolve_target(repo: @&Repo, object_name: StrView) -> Result<ObjectId, TagError>
+    match repo.resolve_object(object_name)
+        Ok(id) => Ok(id)
+        Err(e) =>
+            match e
+                DbError.MissingRevision(_) => Err(TagError.BadTarget(string_from(object_name)))
+                DbError.BadRevision(_) => Err(TagError.BadTarget(string_from(object_name)))
+                DbError.AmbiguousRevision(_) => Err(TagError.BadTarget(string_from(object_name)))
+                DbError.NoSuchParent => Err(TagError.BadTarget(string_from(object_name)))
+                DbError.NotACommit => Err(TagError.BadTarget(string_from(object_name)))
+                other => Err(TagError.Db(other))
+
+# Write the annotated tag object `name` for `target` and return its ID.
+fn write_tag_object(
+    repo: @&Repo,
+    request: @TagRequest,
+    name: StrView,
+    target: ObjectId
+) -> Result<ObjectId, TagError>
+    if request.messages.len() == 0
+        return Err(TagError.NoMessage)
+    let joined: String = join_paragraphs(@request.messages)
+    let message: String = cleanup_message(joined.as_view(), Cleanup.Strip)
+    let target_kind: ObjectKind = object_kind(repo, target)?
+    let tagger: Identity = resolve_tagger(repo)?
+    let fields: TagFields = TagFields.new(
+        target, target_kind, name, tagger.signature(), message.as_view().as_bytes())
+    let body: Vec<u8> = match encode_tag(repo.kind(), @fields)
+        Ok(value) => value
+        Err(e) => return Err(TagError.Encode(e))
+    let store: LooseStore = match LooseStore.open(repo.common_dir(), repo.kind())
+        Ok(value) => value
+        Err(e) => return Err(TagError.Odb(e))
+    match store.write(ObjectKind.Tag, body.as_view().as_bytes())
+        Ok(id) => Ok(id)
+        Err(e) => Err(TagError.Odb(e))
+
+# The kind of the object `id` names: what the tag's `type` header says.
+fn object_kind(repo: @&Repo, id: ObjectId) -> Result<ObjectKind, TagError>
+    var buf: ObjectBuf = ObjectBuf.new()
+    let object: Object = match repo.read(id, @&buf)
+        Ok(value) => value
+        Err(e) => return Err(TagError.Db(e))
+    Ok(object.kind())
+
+# The tagger: the committer, from the environment or the repository config.
+fn resolve_tagger(repo: @&Repo) -> Result<Identity, TagError>
+    let config: ConfigSet = match load_user_config(repo.common_dir())
+        Ok(value) => value
+        Err(e) => return Err(TagError.Config(e))
+    match Identity.resolve(@config, IdentRole.Committer)
+        Ok(value) => Ok(value)
+        Err(e) => Err(TagError.Ident(e))
+
+# `tag -d <name>...`: each name is tried; a failure is reported and the rest
+# still go. The status is the last failure's, else 0.
+fn delete_tags(repo: @&Repo, names: @Vec<StrView>) -> i32
+    var status: i32 = 0
+    for i in 0..names.len()
+        match delete_tag(repo, names.get(i))
+            Ok(line) => prints(line.as_view())
+            Err(e) => status = e.report()
+    status
+
+# Delete one tag and return the line git prints for it.
+fn delete_tag(repo: @&Repo, name: StrView) -> Result<String, TagError>
+    let full: String = tags_ref(name)
+    if check_ref_name(full.as_view()).is_err()
+        return Err(TagError.NotFound(string_from(name)))
+    let tip: ObjectId = match repo.refs().resolve(full.as_view())
+        Ok(found) =>
+            match found
+                Some(id) => id
+                None => return Err(TagError.NotFound(string_from(name)))
+        Err(e) => return Err(TagError.Ref(e))
+    match repo.refs().delete(full.as_view(), Some(tip))
+        Ok(_) => pass
+        Err(e) => return Err(TagError.Ref(e))
+    let short: String = abbreviate(tip, repo.abbrev())
+    var line: String = string_new()
+    format_into(@&line, "Deleted tag '{name}' (was {short.as_view()})\n")
+    Ok(line)

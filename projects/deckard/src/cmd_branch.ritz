@@ -1,0 +1,455 @@
+# cmd_branch: `deckard branch`, which lists, creates, deletes and renames
+# branches.
+#
+#     branch [--list] [<pattern>...]     every branch, the current one starred
+#     branch <name> [<start-point>]      a new branch, at HEAD by default
+#     branch (-d | -D) <name>...         delete; -d only a branch HEAD contains
+#     branch -m [<old>] <new>            rename, the current branch by default
+#
+# Each ref move writes the reflog lines git writes, under the committer's
+# identity: `branch: Created from <start>` on a new branch, `Branch: renamed
+# <old> to <new>` on a renamed one and, when HEAD followed it, twice on
+# HEAD's. A deleted branch's reflog goes with it. What each prints, its
+# refusals and its exit codes are git's.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.glob { wildmatch }
+import ritzlib.io { prints }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigError, ConfigSet }
+import lib.merge.base { MergeBaseError, merge_bases }
+import lib.object.id { ObjectId }
+import lib.refs { HeadValue, RefError, RefRecord, ReflogEntry, check_ref_name }
+
+import src.cmd_output { usage_error }
+import src.cmd_repo { abbreviate, load_user_config }
+import src.detached { detached_label }
+import src.ident { IdentError, IdentRole, Identity }
+import src.objects { DbError, Repo, open_repo }
+
+const BRANCH_USAGE: StrView = "deckard branch [-l | -d | -D | -m] [<name>...] [<start>]"
+const HEADS_PREFIX: StrView = "refs/heads/"
+const HEAD_NAME: StrView = "HEAD"
+
+const EXIT_ERROR: i32 = 1
+const EXIT_FATAL: i32 = 128
+
+# What `branch` was asked to do with its operands.
+enum Mode
+    List                        # operands are patterns
+    Create                      # a name and an optional start point
+    Delete                      # names, each merged into HEAD
+    ForceDelete                 # names, merged or not
+    Rename                      # an optional old name and the new one
+
+# The parsed command line. The operands borrow argv.
+struct BranchRequest
+    mode: Mode
+    operands: Vec<StrView>
+
+# What `-d` checks before it deletes: that HEAD contains the branch, or
+# nothing (`-D`).
+enum DeleteCheck
+    Merged
+    Forced
+
+# Why one `branch` operation failed. The names are owned: some are built
+# from a ref, not taken from argv.
+enum BranchError
+    Db(DbError)                 # the repository or a revision could not be read
+    Ref(RefError)               # a ref could not be read or written
+    Config(ConfigError)         # the identity config could not be read
+    Ident(IdentError)           # the committer could not be resolved
+    Merge(MergeBaseError)       # the merged check could not walk history
+    InvalidName(String)         # not a name `check-ref-format` accepts
+    Exists(String)              # the branch to create or rename onto exists
+    NoSuchBranch(String)        # the branch to rename does not exist
+    BadStart(String)            # the start point names no object
+    NotBranchPoint(String)      # the start point names no commit
+    NotFound(String)            # the branch to delete does not exist
+    NotMerged(String)           # -d of a branch HEAD does not contain
+    CheckedOut(String, String)  # the branch HEAD is on, and the worktree
+    Detached                    # -m with one name on a detached HEAD
+    NameRequired                # -d or -m with no name
+    TooManyNames                # -m with more than two names
+
+impl BranchError
+    # Print git's message for this failure and return its exit code.
+    fn report(self: BranchError) -> i32
+        match self
+            Db(e) => fatal_line(e.describe())
+            Ref(e) => fatal_line(e.describe())
+            Config(e) => fatal_line(e.describe())
+            Ident(e) => fatal_line(e.describe())
+            Merge(e) => fatal_line(e.describe())
+            InvalidName(name) =>
+                eprint("fatal: '{name.as_view()}' is not a valid branch name\n")
+                eprint("hint: See 'git help check-ref-format'\n")
+                disable_hint("advice.refSyntax")
+                EXIT_FATAL
+            Exists(name) =>
+                eprint("fatal: a branch named '{name.as_view()}' already exists\n")
+                EXIT_FATAL
+            NoSuchBranch(name) =>
+                eprint("fatal: no branch named '{name.as_view()}'\n")
+                EXIT_FATAL
+            BadStart(name) =>
+                eprint("fatal: not a valid object name: '{name.as_view()}'\n")
+                EXIT_FATAL
+            NotBranchPoint(name) =>
+                eprint("fatal: not a valid branch point: '{name.as_view()}'\n")
+                EXIT_FATAL
+            NotFound(name) =>
+                eprint("error: branch '{name.as_view()}' not found\n")
+                EXIT_ERROR
+            NotMerged(name) =>
+                let short: StrView = name.as_view()
+                eprint("error: the branch '{short}' is not fully merged\n")
+                eprint("hint: If you are sure you want to delete it, run 'git branch -D {short}'\n")
+                disable_hint("advice.forceDeleteBranch")
+                EXIT_ERROR
+            CheckedOut(name, worktree) =>
+                let short: StrView = name.as_view()
+                let at: StrView = worktree.as_view()
+                eprint("error: cannot delete branch '{short}' used by worktree at '{at}'\n")
+                EXIT_ERROR
+            Detached =>
+                eprint("fatal: cannot rename the current branch while not on any\n")
+                EXIT_FATAL
+            NameRequired =>
+                eprint("fatal: branch name required\n")
+                EXIT_FATAL
+            TooManyNames =>
+                eprint("fatal: too many arguments for a rename operation\n")
+                EXIT_FATAL
+
+# git's closing hint line for the advice setting `key`.
+fn disable_hint(key: StrView)
+    eprint("hint: Disable this message with \"git config set {key} false\"\n")
+
+fn fatal_line(message: String) -> i32
+    eprint("fatal: {message.as_view()}\n")
+    EXIT_FATAL
+
+# `deckard branch`.
+pub fn run_branch_command(args: Span<StrView>, start: i64) -> i32
+    let request: BranchRequest = match parse_request(args, start)
+        Some(value) => value
+        None => return usage_error(BRANCH_USAGE)
+    var repo: Repo = match open_repo()
+        Ok(value) => value
+        Err(e) => return fatal_line(e.describe())
+    let names: @Vec<StrView> = @request.operands
+    match request.mode
+        Mode.List => finish(list_branches(@&repo, names))
+        Mode.Create => finish(create_branch(@&repo, names))
+        Mode.Delete => delete_branches(@&repo, names, DeleteCheck.Merged)
+        Mode.ForceDelete => delete_branches(@&repo, names, DeleteCheck.Forced)
+        Mode.Rename => finish(rename_branch(@&repo, names))
+
+fn finish(result: Result<(), BranchError>) -> i32
+    match result
+        Ok(_) => 0
+        Err(e) => e.report()
+
+# The request argv spells, or None for a usage error: an unknown option, or
+# two modes at once.
+fn parse_request(args: Span<StrView>, start: i64) -> Option<BranchRequest>
+    var mode: Option<Mode> = None
+    var listing: bool = false
+    var operands: Vec<StrView> = vec_new<StrView>()
+    var options_done: bool = false
+    for at in start..args.len
+        let arg: StrView = args.get(at)
+        if options_done or not arg.starts_with("-") or arg.eq("-")
+            operands.push(arg)
+        else if arg.eq("--")
+            options_done = true
+        else if arg.eq("--list") or arg.eq("-l")
+            listing = true
+        else
+            let chosen: Mode = match option_mode(arg)
+                Some(value) => value
+                None => return None
+            if mode.is_some()
+                return None
+            mode = Some(chosen)
+    match mode
+        Some(chosen) =>
+            if listing
+                return None
+            Some(BranchRequest { mode: chosen, operands: operands })
+        None =>
+            let implied: Mode = if listing or operands.len() == 0 then Mode.List else Mode.Create
+            Some(BranchRequest { mode: implied, operands: operands })
+
+# The mode one option selects, or None for an option `branch` does not take.
+fn option_mode(arg: StrView) -> Option<Mode>
+    if arg.eq("-d") or arg.eq("--delete")
+        return Some(Mode.Delete)
+    if arg.eq("-D")
+        return Some(Mode.ForceDelete)
+    if arg.eq("-m") or arg.eq("--move")
+        return Some(Mode.Rename)
+    None
+
+# `refs/heads/<name>` for a name a new branch may take.
+fn branch_ref(name: StrView) -> Result<String, BranchError>
+    let full: String = heads_ref(name)
+    if name.eq(HEAD_NAME) or name.starts_with("-")
+        return Err(BranchError.InvalidName(string_from(name)))
+    match check_ref_name(full.as_view())
+        Ok(_) => Ok(full)
+        Err(_) => Err(BranchError.InvalidName(string_from(name)))
+
+fn heads_ref(name: StrView) -> String
+    var full: String = string_from(HEADS_PREFIX)
+    full.push_str(name)
+    full
+
+# The full ref name of the branch HEAD is on, born or not; None when HEAD is
+# detached.
+fn current_branch(repo: @&Repo) -> Result<Option<String>, BranchError>
+    match read_head(repo)?
+        HeadValue.Symbolic(target) =>
+            if target.as_view().starts_with(HEADS_PREFIX)
+                return Ok(Some(target))
+            Ok(None)
+        HeadValue.Detached(_) => Ok(None)
+
+fn read_head(repo: @&Repo) -> Result<HeadValue, BranchError>
+    match repo.head_refs().read_head()
+        Ok(value) => Ok(value)
+        Err(e) => Err(BranchError.Ref(e))
+
+# True when `current` is the branch `full` names.
+fn is_current(current: @Option<String>, full: StrView) -> bool
+    match *current
+        Some(name) => name.as_view().eq(full)
+        None => false
+
+# A copy of the name in `current`, which stays the caller's.
+fn owned_copy(current: @Option<String>) -> Option<String>
+    match *current
+        Some(name) => Some(string_from(name.as_view()))
+        None => None
+
+# The commit a ref names, or None when there is no such ref.
+fn ref_tip(repo: @&Repo, full: StrView) -> Result<Option<ObjectId>, BranchError>
+    match repo.refs().resolve(full)
+        Ok(found) => Ok(found)
+        Err(e) => Err(BranchError.Ref(e))
+
+# The committer, from the environment or the repository's config.
+fn committer(repo: @&Repo) -> Result<Identity, BranchError>
+    let config: ConfigSet = match load_user_config(repo.common_dir())
+        Ok(value) => value
+        Err(e) => return Err(BranchError.Config(e))
+    match Identity.resolve(@config, IdentRole.Committer)
+        Ok(value) => Ok(value)
+        Err(e) => Err(BranchError.Ident(e))
+
+# `branch [--list] [<pattern>...]`: the detached HEAD first, then each
+# branch whose short name matches a pattern (every branch when there is
+# none), sorted by name.
+fn list_branches(repo: @&Repo, patterns: @Vec<StrView>) -> Result<(), BranchError>
+    var out: String = string_new()
+    var current: Option<String> = None
+    match read_head(repo)?
+        HeadValue.Symbolic(target) => current = Some(target)
+        HeadValue.Detached(id) =>
+            if patterns.len() == 0
+                let label: String = match detached_label(repo, id)
+                    Ok(value) => value
+                    Err(e) => return Err(BranchError.Ref(e))
+                format_into(@&out, "* ({label.as_view()})\n")
+    let records: Vec<RefRecord> = match repo.refs().list()
+        Ok(value) => value
+        Err(e) => return Err(BranchError.Ref(e))
+    for i in 0..records.len()
+        let full: StrView = records[i].name.as_view()
+        if not full.starts_with(HEADS_PREFIX)
+            continue
+        let short: StrView = full.skip(HEADS_PREFIX.len)
+        if not matches_any(patterns, short)
+            continue
+        let marker: StrView = if is_current(@current, full) then "* " else "  "
+        format_into(@&out, "{marker}{short}\n")
+    prints(out.as_view())
+    Ok(())
+
+fn matches_any(patterns: @Vec<StrView>, name: StrView) -> bool
+    if patterns.len() == 0
+        return true
+    for i in 0..patterns.len()
+        if wildmatch(patterns.get(i), name, 0)
+            return true
+    false
+
+# `branch <name> [<start-point>]`. With no start point the branch starts at
+# HEAD, and its reflog names HEAD's branch (or `HEAD` when detached).
+fn create_branch(repo: @&Repo, operands: @Vec<StrView>) -> Result<(), BranchError>
+    if operands.len() > 2
+        return Err(BranchError.TooManyNames)
+    let name: StrView = operands.get(0)
+    let full: String = branch_ref(name)?
+    let existing: Option<ObjectId> = ref_tip(repo, full.as_view())?
+    if existing.is_some()
+        return Err(BranchError.Exists(string_from(name)))
+    let label: String = if operands.len() == 2
+        string_from(operands.get(1))
+    else
+        head_label(repo)?
+    let tip: ObjectId = start_commit(repo, label.as_view())?
+    let who: Identity = committer(repo)?
+    let ident: String = who.ident_line()
+    var message: String = string_new()
+    format_into(@&message, "branch: Created from {label.as_view()}")
+    let entry: ReflogEntry = ReflogEntry {
+        ident: ident.as_view(),
+        date: who.date,
+        message: message.as_view(),
+    }
+    let absent: ObjectId = ObjectId.zero(repo.kind())
+    match repo.refs().update(full.as_view(), tip, Some(absent), Some(entry))
+        Ok(_) => Ok(())
+        Err(e) => Err(BranchError.Ref(e))
+
+# What a branch created at HEAD says it was created from: HEAD's branch, or
+# `HEAD` when detached.
+fn head_label(repo: @&Repo) -> Result<String, BranchError>
+    match current_branch(repo)?
+        Some(full) => Ok(string_from(full.as_view().skip(HEADS_PREFIX.len)))
+        None => Ok(string_from(HEAD_NAME))
+
+# The commit a start point names, annotated tags peeled.
+fn start_commit(repo: @&Repo, label: StrView) -> Result<ObjectId, BranchError>
+    match repo.resolve_rev(label)
+        Ok(id) => Ok(id)
+        Err(e) =>
+            match e
+                DbError.NotACommit => Err(BranchError.NotBranchPoint(string_from(label)))
+                DbError.UnexpectedKind(_) => Err(BranchError.NotBranchPoint(string_from(label)))
+                DbError.MissingRevision(_) => Err(BranchError.BadStart(string_from(label)))
+                DbError.BadRevision(_) => Err(BranchError.BadStart(string_from(label)))
+                DbError.AmbiguousRevision(_) => Err(BranchError.BadStart(string_from(label)))
+                DbError.NoSuchParent => Err(BranchError.BadStart(string_from(label)))
+                other => Err(BranchError.Db(other))
+
+# `branch (-d | -D) <name>...`: each name is tried; a failure is reported
+# and the rest still go. The status is the last failure's, else 0.
+fn delete_branches(repo: @&Repo, names: @Vec<StrView>, check: DeleteCheck) -> i32
+    if names.len() == 0
+        return BranchError.NameRequired.report()
+    var status: i32 = 0
+    for i in 0..names.len()
+        match delete_branch(repo, names.get(i), check)
+            Ok(line) => prints(line.as_view())
+            Err(e) => status = e.report()
+    status
+
+# Delete one branch and return the line git prints for it. The branch HEAD
+# is on is refused before anything is read, as git refuses it.
+fn delete_branch(repo: @&Repo, name: StrView, check: DeleteCheck) -> Result<String, BranchError>
+    let full: String = heads_ref(name)
+    let current: Option<String> = current_branch(repo)?
+    if is_current(@current, full.as_view())
+        return Err(BranchError.CheckedOut(string_from(name), string_from(repo.root())))
+    if check_ref_name(full.as_view()).is_err()
+        return Err(BranchError.NotFound(string_from(name)))
+    let tip: ObjectId = match ref_tip(repo, full.as_view())?
+        Some(id) => id
+        None => return Err(BranchError.NotFound(string_from(name)))
+    match check
+        Merged =>
+            if not merged_into_head(repo, tip)?
+                return Err(BranchError.NotMerged(string_from(name)))
+        Forced => pass
+    match repo.refs().delete(full.as_view(), Some(tip))
+        Ok(_) => pass
+        Err(e) => return Err(BranchError.Ref(e))
+    let short: String = abbreviate(tip, repo.abbrev())
+    var line: String = string_new()
+    format_into(@&line, "Deleted branch {name} (was {short.as_view()}).\n")
+    Ok(line)
+
+# True when HEAD's commit contains `tip`: `tip` is HEAD's merge base with
+# it. An unborn HEAD contains nothing.
+fn merged_into_head(repo: @&Repo, tip: ObjectId) -> Result<bool, BranchError>
+    let head: ObjectId = match repo.resolve_rev(HEAD_NAME)
+        Ok(id) => id
+        Err(e) =>
+            match e
+                DbError.MissingRevision(_) => return Ok(false)
+                other => return Err(BranchError.Db(other))
+    let bases: Vec<ObjectId> = match merge_bases(repo.objects(), head, tip)
+        Ok(value) => value
+        Err(e) => return Err(BranchError.Merge(e))
+    for i in 0..bases.len()
+        if bases.get(i).same(tip)
+            return Ok(true)
+    Ok(false)
+
+# `branch -m [<old>] <new>`. The ref and its reflog move; a HEAD on the old
+# branch follows it, and HEAD's reflog records the move as git's does: out
+# to the zero ID and back in.
+fn rename_branch(repo: @&Repo, operands: @Vec<StrView>) -> Result<(), BranchError>
+    if operands.len() == 0
+        return Err(BranchError.NameRequired)
+    if operands.len() > 2
+        return Err(BranchError.TooManyNames)
+    let current: Option<String> = current_branch(repo)?
+    let old_full: String = if operands.len() == 2
+        heads_ref(operands.get(0))
+    else
+        match owned_copy(@current)
+            Some(branch) => branch
+            None => return Err(BranchError.Detached)
+    let new_name: StrView = operands.get(operands.len() - 1)
+    let new_full: String = branch_ref(new_name)?
+    let taken: Option<ObjectId> = ref_tip(repo, new_full.as_view())?
+    if taken.is_some()
+        return Err(BranchError.Exists(string_from(new_name)))
+    let on_head: bool = is_current(@current, old_full.as_view())
+    let old_short: StrView = old_full.as_view().skip(HEADS_PREFIX.len)
+    if check_ref_name(old_full.as_view()).is_err()
+        return Err(BranchError.NoSuchBranch(string_from(old_short)))
+    let tip: Option<ObjectId> = ref_tip(repo, old_full.as_view())?
+    if tip.is_none()
+        if on_head
+            return point_head(repo, new_full.as_view())
+        return Err(BranchError.NoSuchBranch(string_from(old_short)))
+
+    let who: Identity = committer(repo)?
+    let ident: String = who.ident_line()
+    var message: String = string_new()
+    format_into(@&message, "Branch: renamed {old_full.as_view()} to {new_full.as_view()}")
+    let entry: ReflogEntry = ReflogEntry {
+        ident: ident.as_view(),
+        date: who.date,
+        message: message.as_view(),
+    }
+    let moved: ObjectId = match repo.refs().rename(old_full.as_view(), new_full.as_view(), @entry)
+        Ok(id) => id
+        Err(e) => return Err(BranchError.Ref(e))
+    if not on_head
+        return Ok(())
+    point_head(repo, new_full.as_view())?
+    let zero: ObjectId = ObjectId.zero(repo.kind())
+    match repo.head_refs().append_reflog(HEAD_NAME, Some(moved), zero, @entry)
+        Ok(_) => pass
+        Err(e) => return Err(BranchError.Ref(e))
+    match repo.head_refs().append_reflog(HEAD_NAME, None, moved, @entry)
+        Ok(_) => Ok(())
+        Err(e) => Err(BranchError.Ref(e))
+
+# Point HEAD at branch `full`.
+fn point_head(repo: @&Repo, full: StrView) -> Result<(), BranchError>
+    match repo.head_refs().write_symbolic(HEAD_NAME, full)
+        Ok(_) => Ok(())
+        Err(e) => Err(BranchError.Ref(e))

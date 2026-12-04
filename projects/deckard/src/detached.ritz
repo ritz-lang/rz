@@ -1,0 +1,122 @@
+# detached: the label `branch` lists a detached HEAD under, as git's
+# `wt_status_get_detached_from` builds it from HEAD's reflog.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.object.id { ObjectId }
+import lib.refs { RefError }
+
+import src.cmd_repo { abbreviate }
+import src.objects { Repo }
+
+const HEAD_NAME: StrView = "HEAD"
+const HEADS_PREFIX: StrView = "refs/heads/"
+const TAGS_PREFIX: StrView = "refs/tags/"
+const REMOTES_PREFIX: StrView = "refs/remotes/"
+const REFS_PREFIX: StrView = "refs/"
+const CHECKOUT_PREFIX: StrView = "checkout: moving from "
+const CHECKOUT_TARGET: StrView = " to "
+const NO_BRANCH: StrView = "no branch"
+
+# The last `checkout: moving from <a> to <b>` line of HEAD's reflog: the
+# commit it moved to and the `<b>` it named.
+struct Switch
+    moved_to: ObjectId
+    target: String
+
+# What a detached HEAD is labelled, as git labels it: `HEAD detached at
+# <what>` while HEAD is still where the last checkout put it, `HEAD detached
+# from <what>` once it has moved, `no branch` with no checkout to go by.
+# `<what>` is the name checked out when it names one ref, else the commit.
+pub fn detached_label(repo: @&Repo, head: ObjectId) -> Result<String, RefError>
+    let log: Option<String> = repo.head_refs().read_reflog(HEAD_NAME)?
+    let text: String = match log
+        Some(value) => value
+        None => return Ok(string_from(NO_BRANCH))
+    let switch: Switch = match last_switch(repo, text.as_view())
+        Some(value) => value
+        None => return Ok(string_from(NO_BRANCH))
+    let from: String = switch_name(repo, @switch)
+    let place: StrView = if switch.moved_to.same(head) then "at" else "from"
+    var out: String = string_new()
+    format_into(@&out, "HEAD detached {place} {from.as_view()}")
+    Ok(out)
+
+# The last checkout recorded in reflog `text`. A `to HEAD` target names the
+# commit itself, abbreviated.
+fn last_switch(repo: @&Repo, text: StrView) -> Option<Switch>
+    let hex: i64 = repo.kind().hex_len()
+    var found: Option<Switch> = None
+    var rest: StrView = text
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(end)
+        rest = if end >= rest.len then "" else rest.skip(end + 1)
+        let tab: i64 = line.find_byte('\t')
+        if tab >= line.len or line.len < 2 * hex + 1
+            continue
+        let message: StrView = line.skip(tab + 1)
+        if not message.starts_with(CHECKOUT_PREFIX)
+            continue
+        let to: i64 = message.find(CHECKOUT_TARGET)
+        if to >= message.len
+            continue
+        let moved_to: ObjectId = match ObjectId.parse(line.skip(hex + 1).take(hex))
+            Ok(id) => id
+            Err(_) => continue
+        let named: StrView = message.skip(to + CHECKOUT_TARGET.len)
+        let target: String = if named.eq(HEAD_NAME)
+            abbreviate(moved_to, repo.abbrev())
+        else
+            string_from(named)
+        found = Some(Switch { moved_to: moved_to, target: target })
+    found
+
+# The name a detached HEAD's label shows for `switch`: the ref its target
+# names when exactly one ref does and it leads to the commit checked out,
+# shortened past `refs/tags/` or `refs/remotes/`; else the commit, abbreviated.
+fn switch_name(repo: @&Repo, switch: @Switch) -> String
+    let target: StrView = switch.target.as_view()
+    var matches: Vec<String> = vec_new<String>()
+    if target.starts_with(REFS_PREFIX)
+        add_if_ref(repo, @&matches, "", target)
+    add_if_ref(repo, @&matches, TAGS_PREFIX, target)
+    add_if_ref(repo, @&matches, HEADS_PREFIX, target)
+    add_if_ref(repo, @&matches, REMOTES_PREFIX, target)
+    if matches.len() == 1 and leads_to(repo, matches[0].as_view(), switch.moved_to)
+        let full: StrView = matches[0].as_view()
+        if full.starts_with(TAGS_PREFIX)
+            return string_from(full.skip(TAGS_PREFIX.len))
+        if full.starts_with(REMOTES_PREFIX)
+            return string_from(full.skip(REMOTES_PREFIX.len))
+        return string_from(full)
+    abbreviate(switch.moved_to, repo.abbrev())
+
+# Add `<prefix><name>` to `out` when that ref exists.
+fn add_if_ref(repo: @&Repo, out: @&Vec<String>, prefix: StrView, name: StrView)
+    var full: String = string_from(prefix)
+    full.push_str(name)
+    match repo.refs().resolve(full.as_view())
+        Ok(found) =>
+            if found.is_some()
+                out.push(full)
+        Err(_) => pass
+
+# True when ref `full` names `commit`, directly or through a tag. A ref
+# that cannot be read leads nowhere.
+fn leads_to(repo: @&Repo, full: StrView, commit: ObjectId) -> bool
+    let found: Option<ObjectId> = match repo.refs().resolve(full)
+        Ok(value) => value
+        Err(_) => return false
+    let id: ObjectId = match found
+        Some(value) => value
+        None => return false
+    if id.same(commit)
+        return true
+    match repo.peel_commit(id)
+        Ok(peeled) => peeled.same(commit)
+        Err(_) => false

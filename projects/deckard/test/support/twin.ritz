@@ -1,0 +1,184 @@
+# test/support/twin: two repositories with the same history, one driven by
+# deckard and one by git, so a command's effect on `.git` can be compared
+# byte for byte.
+#
+# Both repositories are built by git under one fixed identity and date, so
+# their objects, refs and reflogs start out identical; any difference after
+# a command is that command's.
+
+import ritzlib.fs { mkdir, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.process { ProcessResult }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, buf_eq, exec_capture, sandbox_path }
+
+const GIT: StrView = "/usr/bin/git"
+const DECKARD: StrView = "./deckard"
+const DIR_MODE: i32 = 493          # 0755
+
+# Identity and both dates fixed, so commits, tags and reflogs are
+# deterministic.
+pub fn twin_env() -> [9]StrView
+    [
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "LC_ALL=C",
+        "GIT_AUTHOR_NAME=A U Thor",
+        "GIT_AUTHOR_EMAIL=author@example.com",
+        "GIT_COMMITTER_NAME=C O Mitter",
+        "GIT_COMMITTER_EMAIL=committer@example.com",
+        "GIT_AUTHOR_DATE=1700000000 +0000",
+        "GIT_COMMITTER_DATE=1700000100 +0000"
+    ]
+
+# A deckard repository and its git control, each a sandbox path.
+pub struct Twin
+    ours: String
+    theirs: String
+
+impl Twin
+    # The repository deckard drives.
+    pub fn ours(self: @Twin) -> StrView
+        self.ours.as_view()
+
+    # The repository git drives.
+    pub fn theirs(self: @Twin) -> StrView
+        self.theirs.as_view()
+
+    # Remove both sandboxes.
+    pub fn remove(self: @Twin)
+        remove_tree(self.ours.as_view())
+        remove_tree(self.theirs.as_view())
+
+fn remove_tree(path: StrView)
+    match remove_dir_all(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+fn no_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+# `bin -C root <args...>`, whatever the exit status.
+[[test_helper]]
+fn run_in(bin: StrView, root: StrView, args: Span<StrView>) -> Captured
+    let env: [9]StrView = twin_env()
+    var full: Vec<StrView> = vec_new<StrView>()
+    full.push("-C")
+    full.push(root)
+    for i in 0..args.len
+        full.push(args.get(i))
+    match exec_capture(bin, span_from_vec<StrView>(@full), @env, "")
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the child process spawns"
+            no_capture()
+
+# `git -C root <args...>`, whatever the exit status.
+[[test_helper]]
+pub fn git_try(root: StrView, args: Span<StrView>) -> Captured
+    run_in(GIT, root, args)
+
+# `git -C root <args...>`, requiring exit 0.
+[[test_helper]]
+pub fn git_ok(root: StrView, args: Span<StrView>) -> Captured
+    let c: Captured = run_in(GIT, root, args)
+    assert c.status.exit_code == 0, "git exits 0"
+    c
+
+# `./deckard -C root <args...>`, whatever the exit status.
+[[test_helper]]
+pub fn deckard_try(root: StrView, args: Span<StrView>) -> Captured
+    run_in(DECKARD, root, args)
+
+# `./deckard -C root <args...>`, requiring exit 0.
+[[test_helper]]
+pub fn deckard_ok(root: StrView, args: Span<StrView>) -> Captured
+    let c: Captured = run_in(DECKARD, root, args)
+    assert c.status.exit_code == 0, "deckard exits 0"
+    c
+
+# Run `args` under git in both repositories: the shared history step.
+[[test_helper]]
+pub fn git_both(twin: @Twin, args: Span<StrView>)
+    git_ok(twin.ours(), args)
+    git_ok(twin.theirs(), args)
+
+[[test_helper]]
+fn put(root: StrView, rel: StrView, text: StrView)
+    let path: String = path_join(root, rel)
+    match write_file(path.as_view(), text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch file writes"
+
+# A fresh empty repository on branch `main` at `sandbox_path(prefix, suffix)`.
+[[test_helper]]
+fn fresh_repo(prefix: StrView, suffix: StrView) -> String
+    let root: String = sandbox_path(prefix, suffix)
+    remove_tree(root.as_view())
+    match mkdir(root.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox root is created"
+    let init: [4]StrView = ["init", "-q", "-b", "main"]
+    git_ok(root.as_view(), @init)
+    root
+
+# Commit `file` holding `text` with message `message` in both repositories.
+[[test_helper]]
+pub fn commit_both(twin: @Twin, file: StrView, text: StrView, message: StrView)
+    put(twin.ours(), file, text)
+    put(twin.theirs(), file, text)
+    let add: [2]StrView = ["add", file]
+    git_both(twin, @add)
+    let commit: [4]StrView = ["commit", "-q", "-m", message]
+    git_both(twin, @commit)
+
+# Two repositories, each on `main` with the commits `one` and `two`.
+[[test_helper]]
+pub fn twin_with_history(prefix: StrView) -> Twin
+    let twin: Twin = Twin {
+        ours: fresh_repo(prefix, "d"),
+        theirs: fresh_repo(prefix, "g"),
+    }
+    commit_both(@twin, "a.txt", "a\n", "one")
+    commit_both(@twin, "b.txt", "b\n", "two")
+    twin
+
+# The bytes of `root/.git/rel`, or None when the file does not exist.
+pub fn git_file(root: StrView, rel: StrView) -> Option<String>
+    let git_dir: String = path_join(root, ".git")
+    let path: String = path_join(git_dir.as_view(), rel)
+    match read_file(path.as_view())
+        Ok(text) => Some(text)
+        Err(_) => None
+
+# True when `.git/rel` exists in both repositories with the same bytes.
+pub fn same_git_file(twin: @Twin, rel: StrView) -> bool
+    let a: String = match git_file(twin.ours(), rel)
+        Some(text) => text
+        None => return false
+    let b: String = match git_file(twin.theirs(), rel)
+        Some(text) => text
+        None => return false
+    buf_eq(a.as_view().as_bytes(), b.as_view().as_bytes())
+
+# True when `.git/rel` does not exist in `root`.
+pub fn git_file_absent(root: StrView, rel: StrView) -> bool
+    git_file(root, rel).is_none()
+
+# True when `git <args>` answers the same in both repositories.
+[[test_helper]]
+pub fn same_git_answer(twin: @Twin, args: Span<StrView>) -> bool
+    let a: Captured = git_ok(twin.ours(), args)
+    let b: Captured = git_ok(twin.theirs(), args)
+    buf_eq(a.output(), b.output())
+
+# True when two runs printed the same bytes, stdout and stderr merged in the
+# order they were written.
+pub fn same_streams(a: @Captured, b: @Captured) -> bool
+    buf_eq(a.output(), b.output())

@@ -1,0 +1,245 @@
+# test/test_branch_cmd.ritz - `deckard branch` checked against real git.
+#
+# Each case runs the same `branch` command in a deckard repository and in a
+# git control with the same history, then compares the ref files, the
+# reflogs and what each printed, byte for byte.
+
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, buf_contains, buf_eq }
+
+import test.support.twin {
+    Twin,
+    deckard_ok,
+    deckard_try,
+    git_both,
+    git_file_absent,
+    git_ok,
+    git_try,
+    same_git_file,
+    same_streams,
+    twin_with_history,
+}
+
+[[test]]
+fn test_branch_creates_a_ref_and_reflog_from_head() -> i32
+    let twin: Twin = twin_with_history("5702branch-create")
+    let args: [2]StrView = ["branch", "feat"]
+    let ours: Captured = deckard_ok(twin.ours(), @args)
+    let theirs: Captured = git_ok(twin.theirs(), @args)
+    assert same_streams(@ours, @theirs), "branch prints what git prints"
+    assert same_git_file(@twin, "refs/heads/feat"), "the ref holds git's ID"
+    assert same_git_file(@twin, "logs/refs/heads/feat"), "the reflog says `Created from main`"
+    assert same_git_file(@twin, "logs/HEAD"), "HEAD's reflog is untouched"
+    twin.remove()
+    0
+
+[[test]]
+fn test_branch_creates_a_ref_at_a_start_point() -> i32
+    let twin: Twin = twin_with_history("5702branch-start")
+    let args: [3]StrView = ["branch", "old", "HEAD~1"]
+    deckard_ok(twin.ours(), @args)
+    git_ok(twin.theirs(), @args)
+    assert same_git_file(@twin, "refs/heads/old"), "the ref holds the parent's ID"
+    assert same_git_file(@twin, "logs/refs/heads/old"), "the reflog names the start point"
+    twin.remove()
+    0
+
+[[test]]
+fn test_branch_on_a_detached_head_is_created_from_head() -> i32
+    let twin: Twin = twin_with_history("5702branch-detached")
+    let detach: [4]StrView = ["checkout", "-q", "--detach", "HEAD~1"]
+    git_both(@twin, @detach)
+    let args: [2]StrView = ["branch", "side"]
+    deckard_ok(twin.ours(), @args)
+    git_ok(twin.theirs(), @args)
+    assert same_git_file(@twin, "refs/heads/side"), "the ref holds the detached commit"
+    assert same_git_file(@twin, "logs/refs/heads/side"), "the reflog says `Created from HEAD`"
+    twin.remove()
+    0
+
+[[test]]
+fn test_branch_refuses_an_existing_or_invalid_name() -> i32
+    let twin: Twin = twin_with_history("5702branch-refuse")
+    let feat: [2]StrView = ["branch", "feat"]
+    git_both(@twin, @feat)
+    let ours: Captured = deckard_try(twin.ours(), @feat)
+    let theirs: Captured = git_try(twin.theirs(), @feat)
+    assert ours.status.exit_code == 128, "an existing branch is fatal"
+    assert same_streams(@ours, @theirs), "the refusal is git's"
+    assert same_git_file(@twin, "logs/refs/heads/feat"), "the reflog gained no line"
+
+    let bad: [2]StrView = ["branch", "bad..name"]
+    let refused: Captured = deckard_try(twin.ours(), @bad)
+    assert refused.status.exit_code == 128, "an invalid name is fatal"
+    let invalid: StrView = "'bad..name' is not a valid branch name"
+    assert buf_contains(refused.output(), invalid.as_bytes()), "the name is quoted"
+    assert git_file_absent(twin.ours(), "refs/heads/bad..name"), "no ref was written"
+
+    let missing: [3]StrView = ["branch", "other", "no-such-rev"]
+    let unknown: Captured = deckard_try(twin.ours(), @missing)
+    assert unknown.status.exit_code == 128, "an unknown start point is fatal"
+    assert git_file_absent(twin.ours(), "refs/heads/other"), "no ref was written"
+    twin.remove()
+    0
+
+[[test]]
+fn test_branch_lists_loose_and_packed_branches_as_git_does() -> i32
+    let twin: Twin = twin_with_history("5702branch-list")
+    let zeta: [2]StrView = ["branch", "zeta"]
+    git_both(@twin, @zeta)
+    let pack: [3]StrView = ["pack-refs", "--all", "--prune"]
+    git_both(@twin, @pack)
+    let alpha: [3]StrView = ["branch", "alpha", "HEAD~1"]
+    git_both(@twin, @alpha)
+    let list: [1]StrView = ["branch"]
+    let ours: Captured = deckard_ok(twin.ours(), @list)
+    let theirs: Captured = git_ok(twin.theirs(), @list)
+    assert buf_eq(ours.output(), theirs.output()), "the list marks the current branch"
+    let long: [2]StrView = ["branch", "--list"]
+    let listed: Captured = deckard_ok(twin.ours(), @long)
+    assert buf_eq(listed.output(), theirs.output()), "--list is the same list"
+
+    let detach: [4]StrView = ["checkout", "-q", "--detach", "HEAD~1"]
+    git_both(@twin, @detach)
+    let ours_detached: Captured = deckard_ok(twin.ours(), @list)
+    let theirs_detached: Captured = git_ok(twin.theirs(), @list)
+    assert buf_eq(ours_detached.output(), theirs_detached.output()), "detached HEAD first"
+
+    let tag: [3]StrView = ["tag", "v0", "main"]
+    git_both(@twin, @tag)
+    let at_tag: [3]StrView = ["checkout", "-q", "v0"]
+    git_both(@twin, @at_tag)
+    let ours_at: Captured = deckard_ok(twin.ours(), @list)
+    let theirs_at: Captured = git_ok(twin.theirs(), @list)
+    assert buf_eq(ours_at.output(), theirs_at.output()), "`HEAD detached at v0`"
+    let moved: [5]StrView = ["commit", "-q", "--allow-empty", "-m", "moved"]
+    git_both(@twin, @moved)
+    let ours_from: Captured = deckard_ok(twin.ours(), @list)
+    let theirs_from: Captured = git_ok(twin.theirs(), @list)
+    assert buf_eq(ours_from.output(), theirs_from.output()), "`HEAD detached from v0`"
+
+    let amb_branch: [3]StrView = ["branch", "amb", "main~1"]
+    git_both(@twin, @amb_branch)
+    let amb_tag: [3]StrView = ["tag", "amb", "main~1"]
+    git_both(@twin, @amb_tag)
+    let at_amb: [4]StrView = ["checkout", "-q", "--detach", "amb"]
+    git_both(@twin, @at_amb)
+    let ours_amb: Captured = deckard_ok(twin.ours(), @list)
+    let theirs_amb: Captured = git_ok(twin.theirs(), @list)
+    assert buf_eq(ours_amb.output(), theirs_amb.output()), "an ambiguous name shows the commit"
+    twin.remove()
+    0
+
+[[test]]
+fn test_branch_delete_removes_a_merged_branch_and_its_reflog() -> i32
+    let twin: Twin = twin_with_history("5702branch-delete")
+    let old: [3]StrView = ["branch", "old", "HEAD~1"]
+    git_both(@twin, @old)
+    let pack: [3]StrView = ["pack-refs", "--all", "--prune"]
+    git_both(@twin, @pack)
+    let delete: [3]StrView = ["branch", "-d", "old"]
+    let ours: Captured = deckard_ok(twin.ours(), @delete)
+    let theirs: Captured = git_ok(twin.theirs(), @delete)
+    assert same_streams(@ours, @theirs), "`Deleted branch old (was ...)`"
+    assert git_file_absent(twin.ours(), "refs/heads/old"), "the loose ref is gone"
+    assert git_file_absent(twin.ours(), "logs/refs/heads/old"), "the reflog is gone"
+    assert same_git_file(@twin, "packed-refs"), "packed-refs lost the entry"
+    twin.remove()
+    0
+
+[[test]]
+fn test_branch_delete_refuses_an_unmerged_branch_unless_forced() -> i32
+    let twin: Twin = twin_with_history("5702branch-unmerged")
+    let back: [5]StrView = ["checkout", "-q", "-b", "behind", "HEAD~1"]
+    git_both(@twin, @back)
+    let delete: [3]StrView = ["branch", "-d", "main"]
+    let refused: Captured = deckard_try(twin.ours(), @delete)
+    assert refused.status.exit_code == 1, "an unmerged branch is not deleted"
+    let unmerged: StrView = "error: the branch 'main' is not fully merged\n"
+    assert buf_contains(refused.output(), unmerged.as_bytes()), "the refusal is git's"
+    assert same_git_file(@twin, "refs/heads/main"), "the ref stays"
+
+    let force: [3]StrView = ["branch", "-D", "main"]
+    let ours: Captured = deckard_ok(twin.ours(), @force)
+    let theirs: Captured = git_ok(twin.theirs(), @force)
+    assert same_streams(@ours, @theirs), "-D deletes it"
+    assert git_file_absent(twin.ours(), "refs/heads/main"), "the ref is gone"
+    assert git_file_absent(twin.ours(), "logs/refs/heads/main"), "its reflog is gone"
+    twin.remove()
+    0
+
+[[test]]
+fn test_branch_delete_refuses_the_current_or_a_missing_branch() -> i32
+    let twin: Twin = twin_with_history("5702branch-current")
+    let current: [3]StrView = ["branch", "-d", "main"]
+    let refused: Captured = deckard_try(twin.ours(), @current)
+    assert refused.status.exit_code == 1, "the checked-out branch is not deleted"
+    let checked_out: StrView = "cannot delete branch 'main' used by worktree at"
+    assert buf_contains(refused.output(), checked_out.as_bytes()), "the reason is git's"
+    assert same_git_file(@twin, "refs/heads/main"), "the ref stays"
+
+    let missing: [3]StrView = ["branch", "-d", "nope"]
+    let ours: Captured = deckard_try(twin.ours(), @missing)
+    let theirs: Captured = git_try(twin.theirs(), @missing)
+    assert ours.status.exit_code == 1, "a missing branch is an error"
+    assert same_streams(@ours, @theirs), "`branch 'nope' not found`"
+    twin.remove()
+    0
+
+[[test]]
+fn test_branch_rename_moves_the_ref_reflog_and_head() -> i32
+    let twin: Twin = twin_with_history("5702branch-rename")
+    let rename: [4]StrView = ["branch", "-m", "main", "trunk"]
+    let ours: Captured = deckard_ok(twin.ours(), @rename)
+    let theirs: Captured = git_ok(twin.theirs(), @rename)
+    assert same_streams(@ours, @theirs), "rename prints what git prints"
+    assert git_file_absent(twin.ours(), "refs/heads/main"), "the old ref is gone"
+    assert git_file_absent(twin.ours(), "logs/refs/heads/main"), "the old reflog moved"
+    assert same_git_file(@twin, "refs/heads/trunk"), "the new ref holds the tip"
+    assert same_git_file(@twin, "logs/refs/heads/trunk"), "the reflog moved, plus `Branch: renamed`"
+    assert same_git_file(@twin, "HEAD"), "HEAD follows the rename"
+    assert same_git_file(@twin, "logs/HEAD"), "HEAD's reflog records the rename twice"
+    twin.remove()
+    0
+
+[[test]]
+fn test_branch_rename_of_another_branch_leaves_head_alone() -> i32
+    let twin: Twin = twin_with_history("5702branch-rename-other")
+    let feat: [2]StrView = ["branch", "feat"]
+    git_both(@twin, @feat)
+    let rename: [4]StrView = ["branch", "-m", "feat", "topic/feat"]
+    deckard_ok(twin.ours(), @rename)
+    git_ok(twin.theirs(), @rename)
+    assert same_git_file(@twin, "refs/heads/topic/feat"), "the new ref holds the tip"
+    assert same_git_file(@twin, "logs/refs/heads/topic/feat"), "the reflog moved"
+    assert git_file_absent(twin.ours(), "logs/refs/heads/feat"), "the old reflog is gone"
+    assert same_git_file(@twin, "HEAD"), "HEAD is untouched"
+    assert same_git_file(@twin, "logs/HEAD"), "HEAD's reflog is untouched"
+
+    let current: [3]StrView = ["branch", "-m", "trunk"]
+    deckard_ok(twin.ours(), @current)
+    git_ok(twin.theirs(), @current)
+    assert same_git_file(@twin, "HEAD"), "one name renames the current branch"
+    assert same_git_file(@twin, "logs/refs/heads/trunk"), "with git's reflog line"
+    twin.remove()
+    0
+
+[[test]]
+fn test_branch_rename_refuses_an_existing_or_missing_branch() -> i32
+    let twin: Twin = twin_with_history("5702branch-rename-refuse")
+    let feat: [2]StrView = ["branch", "feat"]
+    git_both(@twin, @feat)
+    let onto: [4]StrView = ["branch", "-m", "feat", "main"]
+    let ours: Captured = deckard_try(twin.ours(), @onto)
+    let theirs: Captured = git_try(twin.theirs(), @onto)
+    assert ours.status.exit_code == 128, "renaming onto a branch is fatal"
+    assert same_streams(@ours, @theirs), "`a branch named 'main' already exists`"
+    assert same_git_file(@twin, "refs/heads/feat"), "the source stays"
+
+    let missing: [4]StrView = ["branch", "-m", "nope", "x"]
+    let ours_missing: Captured = deckard_try(twin.ours(), @missing)
+    let theirs_missing: Captured = git_try(twin.theirs(), @missing)
+    assert ours_missing.status.exit_code == 128, "renaming a missing branch is fatal"
+    assert same_streams(@ours_missing, @theirs_missing), "`no branch named 'nope'`"
+    twin.remove()
+    0

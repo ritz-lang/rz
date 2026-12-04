@@ -513,6 +513,8 @@ fn test_list_matches_git_for_each_ref() -> i32
     let annotated_args: [7]StrView = ["-C", root.as_view(), "tag", "-a", "v1", "-m", "release"]
     capture_ok(GIT, @annotated_args, @env)
     pack_refs(root.as_view())
+    let loose_args: [5]StrView = ["-C", root.as_view(), "branch", "loose/one", commit.as_view()]
+    capture_ok(GIT, @loose_args, @env)
 
     let store: RefStore = RefStore.open(git_dir.as_view(), HashKind.Sha1)
     let records: Vec<RefRecord> = match store.list()
@@ -939,5 +941,149 @@ fn test_reflog_ids_of_a_repository_without_logs_is_empty() -> i32
             assert ids.len() == 0, "no logs directory, no IDs"
         Err(_) =>
             assert false, "a missing logs directory is not an error"
+    remove_dir_all(root.as_view())
+    0
+
+# One reflog entry under a fixed identity and date.
+fn rename_entry(message: StrView) -> ReflogEntry
+    ReflogEntry {
+        ident: "A U Thor <a@example.com>",
+        date: git_date(1700000000, 0),
+        message: message
+    }
+
+[[test]]
+fn test_delete_ref_removes_its_reflog() -> i32
+    let root: String = make_root("delete-log")
+    let git_dir: String = git_init(root.as_view())
+    let commit: String = commit_file(root.as_view(), "a.txt", "one\n", "one")
+    let store: RefStore = RefStore.open(git_dir.as_view(), HashKind.Sha1)
+    let id: ObjectId = sha1(commit.as_view())
+    match store.update("refs/heads/logged", id, None, Some(rename_entry("branch: Created")))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the ref and its reflog are written"
+    let log_path: String = path_join(git_dir.as_view(), "logs/refs/heads/logged")
+    assert is_file(log_path.as_view()), "the reflog exists"
+    match store.delete("refs/heads/logged", Some(id))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the ref is deleted"
+    assert not is_file(log_path.as_view()), "the reflog went with the ref"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_rename_moves_the_ref_and_its_reflog() -> i32
+    let root: String = make_root("rename")
+    let git_dir: String = git_init(root.as_view())
+    let commit: String = commit_file(root.as_view(), "a.txt", "one\n", "one")
+    let store: RefStore = RefStore.open(git_dir.as_view(), HashKind.Sha1)
+    let id: ObjectId = sha1(commit.as_view())
+    match store.update("refs/heads/old", id, None, Some(rename_entry("branch: Created")))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the source ref is written"
+    let entry: ReflogEntry = rename_entry("Branch: renamed")
+    match store.rename("refs/heads/old", "refs/heads/topic/new", @entry)
+        Ok(tip) =>
+            assert tip.same(id), "the tip is returned"
+        Err(_) =>
+            assert false, "the ref is renamed"
+    let old_path: String = path_join(git_dir.as_view(), "refs/heads/old")
+    assert not is_file(old_path.as_view()), "the old ref is gone"
+    let old_log: String = path_join(git_dir.as_view(), "logs/refs/heads/old")
+    assert not is_file(old_log.as_view()), "the old reflog is gone"
+    match store.resolve("refs/heads/topic/new")
+        Ok(found) =>
+            match found
+                Some(value) =>
+                    assert value.same(id), "the new ref holds the tip"
+                None =>
+                    assert false, "the new ref exists"
+        Err(_) =>
+            assert false, "the new ref resolves"
+    let new_log: String = path_join(git_dir.as_view(), "logs/refs/heads/topic/new")
+    var expected: String = string_from(ZERO_SHA1)
+    expected.push(' ' as u8)
+    expected.push_str(commit.as_view())
+    expected.push_str(" A U Thor <a@example.com> 1700000000 +0000\tbranch: Created\n")
+    expected.push_str(commit.as_view())
+    expected.push(' ' as u8)
+    expected.push_str(commit.as_view())
+    expected.push_str(" A U Thor <a@example.com> 1700000000 +0000\tBranch: renamed\n")
+    let log_text: String = read_text(new_log.as_view())
+    assert log_text.eq(expected.as_view()), "the history moved and gained the rename line"
+    match store.read_reflog("refs/heads/topic/new")
+        Ok(found) =>
+            match found
+                Some(text) =>
+                    assert text.eq(expected.as_view()), "read_reflog reads the file"
+                None =>
+                    assert false, "the moved reflog is found"
+        Err(_) =>
+            assert false, "the reflog reads"
+    match store.read_reflog("refs/heads/old")
+        Ok(found) =>
+            assert found.is_none(), "a ref with no log has none"
+        Err(_) =>
+            assert false, "a missing reflog is not an error"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_rename_refuses_a_missing_source_or_a_taken_name() -> i32
+    let root: String = make_root("rename-refuse")
+    let git_dir: String = git_init(root.as_view())
+    let commit: String = commit_file(root.as_view(), "a.txt", "one\n", "one")
+    let store: RefStore = RefStore.open(git_dir.as_view(), HashKind.Sha1)
+    let id: ObjectId = sha1(commit.as_view())
+    let entry: ReflogEntry = rename_entry("Branch: renamed")
+    match store.rename("refs/heads/nope", "refs/heads/x", @entry)
+        Ok(_) =>
+            assert false, "a missing source is refused"
+        Err(e) =>
+            match e
+                RefError.Missing => pass
+                _ =>
+                    assert false, "the refusal is Missing"
+    match store.update("refs/heads/other", id, None, None)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the second ref is written"
+    match store.rename("refs/heads/other", "refs/heads/master", @entry)
+        Ok(_) =>
+            assert false, "a taken name is refused"
+        Err(e) =>
+            match e
+                RefError.Exists => pass
+                _ =>
+                    assert false, "the refusal is Exists"
+    let other_path: String = path_join(git_dir.as_view(), "refs/heads/other")
+    assert is_file(other_path.as_view()), "the refused source stays"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_write_symbolic_points_head_at_a_branch() -> i32
+    let root: String = make_root("symbolic")
+    let git_dir: String = git_init(root.as_view())
+    commit_file(root.as_view(), "a.txt", "one\n", "one")
+    let store: RefStore = RefStore.open(git_dir.as_view(), HashKind.Sha1)
+    match store.write_symbolic("HEAD", "refs/heads/trunk")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "HEAD is rewritten"
+    let head_path: String = path_join(git_dir.as_view(), "HEAD")
+    let head_text: String = read_text(head_path.as_view())
+    assert head_text.eq("ref: refs/heads/trunk\n"), "HEAD names the branch as git writes it"
+    match store.write_symbolic("HEAD", "refs/heads/bad..name")
+        Ok(_) =>
+            assert false, "an invalid target is refused"
+        Err(e) =>
+            match e
+                RefError.InvalidName(_) => pass
+                _ =>
+                    assert false, "the refusal is InvalidName"
     remove_dir_all(root.as_view())
     0

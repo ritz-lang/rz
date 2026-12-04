@@ -1,0 +1,165 @@
+# test/test_tag_cmd.ritz - `deckard tag` checked against real git.
+#
+# Each case runs the same `tag` command in a deckard repository and in a git
+# control with the same history. A lightweight tag's ref file, an annotated
+# tag's object ID and body, the list and the delete line must all be git's,
+# byte for byte. Neither writes a reflog: git logs no `refs/tags/` update.
+
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, buf_contains, buf_eq }
+
+import test.support.twin {
+    Twin,
+    deckard_ok,
+    deckard_try,
+    git_both,
+    git_file_absent,
+    git_ok,
+    git_try,
+    same_git_answer,
+    same_git_file,
+    same_streams,
+    twin_with_history,
+}
+
+[[test]]
+fn test_tag_creates_a_lightweight_tag_without_a_reflog() -> i32
+    let twin: Twin = twin_with_history("5702tag-light")
+    let args: [2]StrView = ["tag", "v1"]
+    let ours: Captured = deckard_ok(twin.ours(), @args)
+    let theirs: Captured = git_ok(twin.theirs(), @args)
+    assert same_streams(@ours, @theirs), "tag prints what git prints"
+    assert same_git_file(@twin, "refs/tags/v1"), "the ref holds HEAD's ID"
+    assert git_file_absent(twin.ours(), "logs/refs/tags/v1"), "no reflog is written"
+
+    let older: [3]StrView = ["tag", "v0", "HEAD~1"]
+    deckard_ok(twin.ours(), @older)
+    git_ok(twin.theirs(), @older)
+    assert same_git_file(@twin, "refs/tags/v0"), "a tag at a start point"
+    twin.remove()
+    0
+
+[[test]]
+fn test_tag_writes_an_annotated_tag_object_identical_to_git() -> i32
+    let twin: Twin = twin_with_history("5702tag-annotated")
+    let args: [5]StrView = ["tag", "-a", "v2", "-m", "release two"]
+    deckard_ok(twin.ours(), @args)
+    git_ok(twin.theirs(), @args)
+    assert same_git_file(@twin, "refs/tags/v2"), "the tag object has git's ID"
+    let body: [3]StrView = ["cat-file", "-p", "v2"]
+    assert same_git_answer(@twin, @body), "the tag body is byte-identical"
+    let fsck: [2]StrView = ["fsck", "--strict"]
+    git_ok(twin.ours(), @fsck)
+
+    let older: [6]StrView = ["tag", "-a", "v1", "-m", "first", "HEAD~1"]
+    deckard_ok(twin.ours(), @older)
+    git_ok(twin.theirs(), @older)
+    assert same_git_file(@twin, "refs/tags/v1"), "an annotated tag at a start point"
+
+    let nested: [6]StrView = ["tag", "-a", "nested", "-m", "of a tag", "v2"]
+    deckard_ok(twin.ours(), @nested)
+    git_ok(twin.theirs(), @nested)
+    assert same_git_file(@twin, "refs/tags/nested"), "a tag of a tag names the tag object"
+    twin.remove()
+    0
+
+[[test]]
+fn test_tag_message_is_cleaned_and_joined_as_git_does() -> i32
+    let twin: Twin = twin_with_history("5702tag-message")
+    let implied: [4]StrView = ["tag", "-m", "  subject  \n# a comment\n\n\n body  ", "v3"]
+    deckard_ok(twin.ours(), @implied)
+    git_ok(twin.theirs(), @implied)
+    assert same_git_file(@twin, "refs/tags/v3"), "-m implies -a; the message is cleaned"
+
+    let joined: [6]StrView = ["tag", "-m", "one", "-m", "two", "v4"]
+    deckard_ok(twin.ours(), @joined)
+    git_ok(twin.theirs(), @joined)
+    assert same_git_file(@twin, "refs/tags/v4"), "two -m are two paragraphs"
+
+    let empty: [5]StrView = ["tag", "-a", "-m", "", "v5"]
+    deckard_ok(twin.ours(), @empty)
+    git_ok(twin.theirs(), @empty)
+    assert same_git_file(@twin, "refs/tags/v5"), "an empty message is allowed"
+    twin.remove()
+    0
+
+[[test]]
+fn test_tag_refuses_existing_invalid_and_unresolvable_names() -> i32
+    let twin: Twin = twin_with_history("5702tag-refuse")
+    let v1: [2]StrView = ["tag", "v1"]
+    git_both(@twin, @v1)
+    let ours: Captured = deckard_try(twin.ours(), @v1)
+    let theirs: Captured = git_try(twin.theirs(), @v1)
+    assert ours.status.exit_code == 128, "an existing tag is fatal"
+    assert same_streams(@ours, @theirs), "`tag 'v1' already exists`"
+
+    let bad: [2]StrView = ["tag", "a..b"]
+    let ours_bad: Captured = deckard_try(twin.ours(), @bad)
+    let theirs_bad: Captured = git_try(twin.theirs(), @bad)
+    assert ours_bad.status.exit_code == 128, "an invalid name is fatal"
+    assert same_streams(@ours_bad, @theirs_bad), "`'a..b' is not a valid tag name.`"
+
+    let missing: [3]StrView = ["tag", "v9", "nosuch"]
+    let ours_missing: Captured = deckard_try(twin.ours(), @missing)
+    let theirs_missing: Captured = git_try(twin.theirs(), @missing)
+    assert ours_missing.status.exit_code == 128, "an unknown target is fatal"
+    assert same_streams(@ours_missing, @theirs_missing), "`Failed to resolve 'nosuch'`"
+    assert git_file_absent(twin.ours(), "refs/tags/v9"), "no ref was written"
+
+    let unmessaged: [3]StrView = ["tag", "-a", "v8"]
+    let refused: Captured = deckard_try(twin.ours(), @unmessaged)
+    assert refused.status.exit_code == 128, "-a with no message is fatal"
+    assert buf_contains(refused.output(), "no tag message?".as_bytes()), "the reason is git's"
+    assert git_file_absent(twin.ours(), "refs/tags/v8"), "no ref was written"
+    twin.remove()
+    0
+
+[[test]]
+fn test_tag_lists_loose_and_packed_tags_as_git_does() -> i32
+    let twin: Twin = twin_with_history("5702tag-list")
+    let zeta: [2]StrView = ["tag", "zeta"]
+    git_both(@twin, @zeta)
+    let annotated: [5]StrView = ["tag", "-a", "beta", "-m", "b"]
+    git_both(@twin, @annotated)
+    let pack: [3]StrView = ["pack-refs", "--all", "--prune"]
+    git_both(@twin, @pack)
+    let alpha: [3]StrView = ["tag", "v1.0", "HEAD~1"]
+    git_both(@twin, @alpha)
+    let list: [1]StrView = ["tag"]
+    let ours: Captured = deckard_ok(twin.ours(), @list)
+    let theirs: Captured = git_ok(twin.theirs(), @list)
+    assert buf_eq(ours.output(), theirs.output()), "every tag, sorted by name"
+
+    let pattern: [3]StrView = ["tag", "-l", "v*"]
+    let ours_v: Captured = deckard_ok(twin.ours(), @pattern)
+    let theirs_v: Captured = git_ok(twin.theirs(), @pattern)
+    assert buf_eq(ours_v.output(), theirs_v.output()), "-l filters by pattern"
+    twin.remove()
+    0
+
+[[test]]
+fn test_tag_delete_removes_loose_and_packed_tags() -> i32
+    let twin: Twin = twin_with_history("5702tag-delete")
+    let light: [2]StrView = ["tag", "light"]
+    git_both(@twin, @light)
+    let annotated: [5]StrView = ["tag", "-a", "heavy", "-m", "h"]
+    git_both(@twin, @annotated)
+    let pack: [3]StrView = ["pack-refs", "--all", "--prune"]
+    git_both(@twin, @pack)
+    let loose: [2]StrView = ["tag", "fresh"]
+    git_both(@twin, @loose)
+
+    let delete: [5]StrView = ["tag", "-d", "light", "heavy", "fresh"]
+    let ours: Captured = deckard_ok(twin.ours(), @delete)
+    let theirs: Captured = git_ok(twin.theirs(), @delete)
+    assert same_streams(@ours, @theirs), "`Deleted tag 'light' (was ...)` per tag"
+    assert git_file_absent(twin.ours(), "refs/tags/fresh"), "the loose tag is gone"
+    assert same_git_file(@twin, "packed-refs"), "packed-refs lost both entries"
+
+    let missing: [3]StrView = ["tag", "-d", "nope"]
+    let ours_missing: Captured = deckard_try(twin.ours(), @missing)
+    let theirs_missing: Captured = git_try(twin.theirs(), @missing)
+    assert ours_missing.status.exit_code == 1, "a missing tag is an error"
+    assert same_streams(@ours_missing, @theirs_missing), "`tag 'nope' not found.`"
+    twin.remove()
+    0

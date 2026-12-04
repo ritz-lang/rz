@@ -4,7 +4,7 @@
 # root and renamed over the ref, so two writers cannot interleave, a reader
 # never sees a partial value, and a symlink planted in the repository cannot
 # redirect the write. Loose refs win over `packed-refs`; a delete removes the
-# loose file and rewrites the packed file without the entry.
+# loose file and the reflog and rewrites the packed file without the entry.
 
 import ritzlib.cmp { Ordering }
 import ritzlib.confined { ConfineError, ConfinedRoot, confined_root_open }
@@ -142,7 +142,7 @@ impl RefStore
         var records: Vec<RefRecord> = vec_new<RefRecord>()
         let refs_dir: String = path_join(self.git_dir.as_view(), REFS_DIR)
         if is_dir(refs_dir.as_view())
-            self.walk_loose(refs_dir.as_view(), "", @&records)?
+            self.walk_loose(refs_dir.as_view(), REFS_DIR, @&records)?
         let packed: Vec<RefRecord> = self.read_packed()?
         for i in 0..packed.len()
             let name: StrView = packed[i].name.as_view()
@@ -165,6 +165,15 @@ impl RefStore
         if is_dir(logs.as_view())
             self.walk_logs(logs.as_view(), @&out)?
         Ok(out)
+
+    # The whole reflog of `name` (`HEAD`, or a ref name), oldest line first,
+    # or None when the ref has no log.
+    pub fn read_reflog(self: @RefStore, name: StrView) -> Result<Option<String>, RefError>
+        if not name.eq(HEAD_NAME)
+            require_ref_name(name)?
+        let root: ConfinedRoot = self.confined()?
+        let rel: String = reflog_rel(name)
+        read_under(@root, rel.as_view())
 
     # Add the IDs of every log file under `dir`, recursing into real
     # directories and skipping symlinks.
@@ -220,8 +229,9 @@ impl RefStore
                 Ok(())
             None => Ok(())
 
-    # Remove `name` from both loose storage and `packed-refs`. `old` has the
-    # same compare-and-swap meaning as `update`.
+    # Remove `name` from loose storage and `packed-refs`, and its reflog with
+    # it, as git does. `old` has the same compare-and-swap meaning as
+    # `update`.
     pub fn delete(self: @RefStore, name: StrView, old: Option<ObjectId>) -> Result<(), RefError>
         require_ref_name(name)?
         let lock: String = self.lock_path(name)
@@ -231,13 +241,57 @@ impl RefStore
         let current: Option<ObjectId> = self.current_direct(name)?
         check_old_value(current, old)?
         let path: String = self.ref_path(name)
-        match unlink(path.as_view())
-            Ok(_) => pass
-            Err(e) =>
-                match e
-                    Errno.NoEnt => pass
-                    _ => return Err(RefError.Io(e))
+        unlink_if_present(path.as_view())?
+        let log: String = path_join(self.git_dir.as_view(), reflog_rel(name).as_view())
+        unlink_if_present(log.as_view())?
         self.remove_from_packed(name)
+
+    # Rename the direct ref `old` to `new`. Its reflog moves with it and
+    # gains `entry`, with the tip as both its old and new value, as git
+    # records a rename. Err(Missing) when `old` does not exist, Err(Exists)
+    # when `new` does. Returns the tip.
+    pub fn rename(
+        self: @RefStore,
+        old: StrView,
+        new: StrView,
+        entry: @ReflogEntry
+    ) -> Result<ObjectId, RefError>
+        require_ref_name(old)?
+        require_ref_name(new)?
+        let tip: ObjectId = match self.current_direct(old)?
+            Some(id) => id
+            None => return Err(RefError.Missing)
+        let taken: Option<ObjectId> = self.current_direct(new)?
+        if taken.is_some()
+            return Err(RefError.Exists)
+        let root: ConfinedRoot = self.confined()?
+        let old_log: String = reflog_rel(old)
+        let history: Option<String> = read_under(@root, old_log.as_view())?
+        self.delete(old, Some(tip))?
+        match history
+            Some(text) =>
+                let new_log: String = reflog_rel(new)
+                match root.mkdir_all(path_dirname(new_log.as_view()), DIR_MODE)
+                    Ok(_) => pass
+                    Err(ce) => return Err(confine_under(ce))
+                self.write_locked(@root, new_log.as_view(), text.as_view())?
+            None => pass
+        self.update(new, tip, Some(ObjectId.zero(self.kind)), None)?
+        self.append_reflog(new, Some(tip), tip, entry)?
+        Ok(tip)
+
+    # Point the symbolic ref `name` (`HEAD`, or a ref name) at `target`,
+    # written as `ref: <target>` through `<name>.lock`. No reflog line is
+    # written; the caller logs what moved.
+    pub fn write_symbolic(self: @RefStore, name: StrView, target: StrView) -> Result<(), RefError>
+        if not name.eq(HEAD_NAME)
+            require_ref_name(name)?
+        require_ref_name(target)?
+        let root: ConfinedRoot = self.confined()?
+        var text: String = string_from(HEAD_PREFIX)
+        text.push_str(target)
+        text.push('\n')
+        self.write_locked(@root, name, text.as_view())
 
     # Append one line to `logs/<name>`: `<old> <new> <ident> <time> <tz>\t<message>`.
     # `old` None writes the zero ID git uses for a new ref. `name` may be
@@ -398,7 +452,7 @@ impl RefStore
         let child: String = path_join(dir, name)
         if is_symlink(child.as_view())
             return Ok(())
-        let full: String = if prefix.is_empty() then string_from(name) else path_join(prefix, name)
+        let full: String = path_join(prefix, name)
         if is_dir(child.as_view())
             return self.walk_loose(child.as_view(), full.as_view(), out)
         if not is_file(child.as_view())
@@ -572,6 +626,15 @@ fn zero_hex(kind: HashKind) -> String
     for _ in 0..kind.hex_len()
         out.push('0')
     out
+
+# Delete the file at `path`; one that is already gone is not an error.
+fn unlink_if_present(path: StrView) -> Result<(), RefError>
+    match unlink(path)
+        Ok(_) => Ok(())
+        Err(e) =>
+            match e
+                Errno.NoEnt => Ok(())
+                _ => Err(RefError.Io(e))
 
 # Delete a file, ignoring a failure (a successful rename leaves nothing).
 fn remove_file(path: StrView)

@@ -1,0 +1,129 @@
+# ident: who a command records and when, resolved as git resolves it.
+#
+# A name or address comes from `GIT_<ROLE>_NAME` / `GIT_<ROLE>_EMAIL`, then
+# from `user.name` / `user.email`; the date from `GIT_<ROLE>_DATE` in git's
+# raw, ISO 8601, RFC 2822 or default spelling, else now. A commit's author,
+# its committer, a tag's tagger and every reflog line are one of these.
+
+import ritzlib.datetime { GitDate, UnixTime, UtcOffset, parse_git_date }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { Timeval }
+import ritzlib.time { now }
+
+import lib.config { ConfigSet }
+import lib.datefmt { DateFormat }
+import lib.object.commit { SignatureInput }
+
+# Whose identity: the environment variables differ, the config keys do not.
+pub enum IdentRole
+    Author
+    Committer
+
+# Why an identity could not be resolved.
+pub enum IdentError
+    Unknown                     # no name or no email, in the environment or config
+    BadDate(String)             # the date variable's text, which does not parse
+
+impl IdentError
+    # One sentence naming the failure, for a command's fatal message.
+    pub fn describe(self: IdentError) -> String
+        var out: String = string_new()
+        match self
+            Unknown =>
+                format_into(@&out, "author identity unknown; set user.name and user.email")
+            BadDate(text) =>
+                format_into(@&out, "cannot parse date `{text.as_view()}`")
+        out
+
+# A name, an address and an instant.
+pub struct Identity
+    name: String
+    email: String
+    date: GitDate
+
+impl Identity
+    # The identity `role` has: environment first, then `config`.
+    pub fn resolve(config: @ConfigSet, role: IdentRole) -> Result<Identity, IdentError>
+        let vars: RoleVars = role_vars(role)
+        let name: String = match identity_part(config, vars.name, "user.name")
+            Some(value) => value
+            None => return Err(IdentError.Unknown)
+        let email: String = match identity_part(config, vars.email, "user.email")
+            Some(value) => value
+            None => return Err(IdentError.Unknown)
+        let date: GitDate = env_date(vars.date)?
+        Ok(Identity { name: name, email: email, date: date })
+
+    # The value a commit or tag header writes. Borrows this identity.
+    pub fn signature(self: @Identity) -> SignatureInput
+        SignatureInput.new(self.name.as_view(), self.email.as_view(), self.date)
+
+    # `Name <email>`, as a reflog line records it.
+    pub fn ident_line(self: @Identity) -> String
+        var out: String = string_new()
+        format_into(@&out, "{self.name.as_view()} <{self.email.as_view()}>")
+        out
+
+# The environment variables one role reads.
+struct RoleVars
+    name: StrView
+    email: StrView
+    date: StrView
+
+fn role_vars(role: IdentRole) -> RoleVars
+    match role
+        Author => RoleVars {
+            name: "GIT_AUTHOR_NAME",
+            email: "GIT_AUTHOR_EMAIL",
+            date: "GIT_AUTHOR_DATE",
+        }
+        Committer => RoleVars {
+            name: "GIT_COMMITTER_NAME",
+            email: "GIT_COMMITTER_EMAIL",
+            date: "GIT_COMMITTER_DATE",
+        }
+
+# The wall-clock instant as a git date in UTC.
+pub fn now_date() -> GitDate
+    let tv: Timeval = now()
+    GitDate {
+        time: UnixTime { seconds: tv.tv_sec, nanos: 0 },
+        offset: UtcOffset.zero(),
+    }
+
+# A date environment variable in any git spelling; now when it is unset.
+fn env_date(name: StrView) -> Result<GitDate, IdentError>
+    let text: StrView = match env_get(name)
+        Some(value) => value.trim()
+        None => return Ok(now_date())
+    if text.eq("now")
+        return Ok(now_date())
+    let raw: StrView = if text.starts_with("@") then text.skip(1) else text
+    match DateFormat.Raw.parse(raw)
+        Ok(date) => return Ok(date)
+        Err(_) => pass
+    match DateFormat.Iso.parse(raw)
+        Ok(date) => return Ok(date)
+        Err(_) => pass
+    match DateFormat.Rfc.parse(raw)
+        Ok(date) => return Ok(date)
+        Err(_) => pass
+    match parse_git_date(raw)
+        Ok(date) => Ok(date)
+        Err(_) => Err(IdentError.BadDate(string_from(text)))
+
+# The name or address an identity variable or config key supplies. An empty
+# variable falls through to the config, as git's does.
+fn identity_part(config: @ConfigSet, env_name: StrView, key: StrView) -> Option<String>
+    match env_get(env_name)
+        Some(value) =>
+            if value.len > 0
+                return Some(string_from(value))
+        None => pass
+    match config.get_string(key)
+        Some(value) => Some(string_from(value))
+        None => None
