@@ -44,6 +44,8 @@ RUNTIME_SHIM = $(HARLAND_DIR)/../ritz/runtime/ritz_start.harland.x86_64.o
 LINKER_PIE = user/linker_pie.ld
 # Freedoom's first map. /bin/doom opens this path.
 DOOM_WAD = $(REPO_ROOT)/projects/doom/test/fixtures/e1m1.wad
+# Prism's splash and wallpaper, which the session reads from /usr/share/indium.
+INDIUM_ASSETS = $(REPO_ROOT)/projects/indium/assets
 # toolchain_check compares the guest razm's object with the host razm's
 # (#4788), so the dev-box image must carry both the kernel .s and that
 # reference object, in /lib with the other inputs a tool reads; the
@@ -60,6 +62,8 @@ DEVBOX_INITRAMFS = \
 	--file $(DEVBOX_ISR_O):/lib/isr_stubs.linux.o \
 	--dir $(DEVBOX_HOME):/home \
 	--file $(DOOM_WAD):/share/doom/e1m1.wad \
+	--file $(INDIUM_ASSETS)/indium.png:/usr/share/indium/indium.png \
+	--file $(INDIUM_ASSETS)/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png \
 	--layer $(SRC_LAYER_TAR)
 
 # The compiler, picked once for everything this Makefile builds (AGAST
@@ -381,7 +385,7 @@ $(DEVBOX_ISR_O): $(KERNEL_S) $(HOST_RAZM)
 # build/src/src.tar. The image is packed to a scratch file and moved in only
 # when its bytes changed (mkinitramfs.py packs reproducibly), so a mode that
 # finds the image current replaces nothing.
-$(INDIUM_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_ISR_O)
+$(INDIUM_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(INDIUM_ASSETS)/indium.png $(INDIUM_ASSETS)/indium-wallpaper.png
 	@$(PHASE) "=== Staging the monorepo for /src/rz ==="
 	python3 tools/src_layer.py stage --root $(REPO_ROOT) --out $(SRC_LAYER_DIR)
 	@mkdir -p $(DEVBOX_HOME)

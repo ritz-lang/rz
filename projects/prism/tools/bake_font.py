@@ -4,10 +4,9 @@
 The terminal and the login use JetBrains Mono NL Regular
 (fonts/JetBrainsMonoNL-Regular.ttf, SIL OFL) at two sizes: 16px for a screen
 1280 pixels wide or under, and 18px above it. Each is drawn at 1:1, one
-coverage level per screen pixel. The product word on the splash and the
-login uses Angelo's Aadhunik face at 64px. Pillow (FreeType) rasterizes
-each glyph to grayscale coverage so the session can blend its edges; this
-writes the tables the freestanding session draws. Regenerate with:
+coverage level per screen pixel. Pillow (FreeType) rasterizes each glyph
+to grayscale coverage so the session can blend its edges; this writes the
+tables the freestanding session draws. Regenerate with:
 
     pip install pillow
     python3 projects/prism/tools/bake_font.py
@@ -26,9 +25,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parents[1]
 MONO = ROOT / "fonts" / "JetBrainsMonoNL-Regular.ttf"
-AADHUNIK = ROOT.parent / "angelo" / "tests" / "fixtures" / "aadhunik.ttf"
 FONT_DATA_OUT = ROOT / "src" / "term" / "font_data.ritz"
-HEAD_OUT = ROOT / "src" / "session" / "heading.ritz"
 FIRST = 32
 LAST = 126
 
@@ -38,7 +35,6 @@ LAST = 126
 # touches the next row.
 SMALL_POINT = 16
 LARGE_POINT = 18
-HEAD_POINT = 64
 
 
 def cell_for(point: int) -> tuple[int, int]:
@@ -113,47 +109,6 @@ pub const FONT_COVERAGE_LARGE: [{len(large)}]u8 = [
     print(f"large {large_cell[0]}x{large_cell[1]} packed bytes {len(large)}")
 
 
-def bake_heading() -> None:
-    font = ImageFont.truetype(str(AADHUNIK), HEAD_POINT)
-    # The tight box of the whole word, so the splash and the login centre
-    # ink, not padding.
-    box = font.getbbox("INDIUM")
-    w, h = box[2] - box[0], box[3] - box[1]
-    img = Image.new("L", (w, h), 0)
-    ImageDraw.Draw(img).text((-box[0], -box[1]), "INDIUM", font=font, fill=255)
-    packed = pack_nibbles(img.tobytes())
-
-    HEAD_OUT.write_text(f"""# The product word, Aadhunik at {HEAD_POINT}px, 16 coverage levels.
-#
-# The distribution label on the splash and the login, one bitmap, not a
-# cell. The terminal face is term/font.ritz. Baked by tools/bake_font.py
-# from angelo's Aadhunik fixture.
-
-# The word's bitmap size, in pixels.
-pub const HEAD_W: i64 = {w}
-pub const HEAD_H: i64 = {h}
-
-# Coverage for the whole word, 16 levels, two pixels per byte.
-const HEAD_AA: [{len(packed)}]u8 = [
-{emit_bytes(packed)}
-]
-
-# How much of pixel (x, y) of the product word is ink, 0..255; 0 outside.
-pub fn head_coverage(x: i64, y: i64) -> u8
-    if x < 0 or y < 0 or x >= HEAD_W or y >= HEAD_H
-        return 0
-    let at: i64 = y * HEAD_W + x
-    let packed: u8 = HEAD_AA[at / 2]
-    let level: u8 = if (at % 2) == 0 then (packed >> 4) else (packed & 0x0F)
-    level * 17
-
-# True when more than half of pixel (x, y) of the product word is ink.
-pub fn head_on(x: i64, y: i64) -> bool
-    head_coverage(x, y) > 128
-""")
-    print(f"heading {w}x{h} packed bytes {len(packed)}")
-
-
 def main() -> None:
     ap = argparse.ArgumentParser(description="Bake Prism's text faces.")
     ap.add_argument("--small-point", type=int, default=SMALL_POINT,
@@ -162,7 +117,6 @@ def main() -> None:
                     help="the above-1280px face (default 18; 20 bakes a 13x28 cell)")
     args = ap.parse_args()
     bake_mono(args.small_point, args.large_point)
-    bake_heading()
 
 
 if __name__ == "__main__":

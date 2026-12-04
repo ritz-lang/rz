@@ -7,12 +7,15 @@ is not the kernel 8x16 console: that decoder reads a Prism frame as blank.
 
   prism_session.py watch --qmp SOCK --shots DIR --timeout S -- QEMU ARGV...
 
-Polls screendumps and, in order, requires a filled splash (after typing keys
-into it: no session owns the console yet, so those bytes were dropped and the
-login that follows must be clean), a compositor login surface (not the
-terminal tile) carrying the Indium wordmark and naming harland, a wrong
-password that stays on that login, the password harland, then a terminal: the
-interactive rzsh on its pty completes `ec<TAB>` to `echo` and `cat /et<TAB>`
+What the screen must show is computed from the art the image ships,
+projects/indium/assets (prism_art.py).
+
+Polls screendumps and, in order, requires the splash art covering the screen
+with a translucent progress bar (no pixel of it opaque or black; keys typed
+into it are dropped: no session owns the console yet, so the login that
+follows must be clean), a login that is that art with one field under the bar
+asking for harland's password, a wrong password that the field refuses, the
+password harland, then a terminal on the wallpaper: the interactive rzsh on its pty completes `ec<TAB>` to `echo` and `cat /et<TAB>`
 to `/etc/`, echoes `echo` before Enter is typed (live echo), a completed
 `echo hi` shows a line `hi` and a prompt, `echo xyz` with two Lefts and an
 inserted `a` runs as `echo xayz` (the editor edits at the caret, not only at
@@ -80,17 +83,14 @@ FBCON_TOOLS = HERE.parents[1] / "harland" / "tools"
 FONT_SRC = ROOT / "projects" / "prism" / "src" / "term" / "font.ritz"
 FONT_DATA_SRC = ROOT / "projects" / "prism" / "src" / "term" / "font_data.ritz"
 TILE_SRC = ROOT / "projects" / "prism" / "src" / "session" / "tile.ritz"
-DESK_SRC = ROOT / "projects" / "prism" / "src" / "session" / "desk.ritz"
-HEADING_SRC = ROOT / "projects" / "prism" / "src" / "session" / "heading.ritz"
 sys.path.insert(0, str(FBCON_TOOLS))
 
 import fbcon_screen  # noqa: E402
+import prism_art  # noqa: E402  (what the session draws from the art)
 import prism_frame  # noqa: E402  (the demo's grey background and triangle)
 
-SPLASH = (0x1B, 0x3A, 0x4B)
+# The focused pane's rim.
 ACCENT = (0x7E, 0xC8, 0xE3)
-# The desktop fill outside the tiles.
-CANVAS = (0x55, 0x55, 0x55)
 # Super+Space opens the second pane; Alt+Tab moves focus (AGAST #5305).
 SUPER_SPACE = "meta_l-spc"
 ALT_TAB = "alt-tab"
@@ -100,7 +100,10 @@ GREY = (0x80, 0x80, 0x80)
 INK = (0xE8, 0xEE, 0xF2)
 PROMPT = "rzsh> "
 SAMPLE_STEP = 4
-SPLASH_MIN_PERCENT = 70
+# The art is checked at every ART_STEP-th pixel in each axis, the bar at
+# every BAR_STEP-th pixel of its rows.
+ART_STEP = 16
+BAR_STEP = 2
 # The smallest frame the boot accepts (AGAST #5459). Under it the screen is
 # the firmware's 1280x800 default, not the 1600x900 mode the harness asks
 # QEMU's VGA EDID to advertise.
@@ -114,8 +117,7 @@ WRONG = "n o p e ret"
 PASSWORD = "h a r l a n d ret"
 # Typed while the splash is up (AGAST #5463). No session owns the console
 # yet, so these bytes must be dropped: if they were buffered they would land
-# in the login's password field as `*` and the row "password" would no longer
-# decode whole.
+# in the login's password field as `*` in place of the placeholder.
 SPLASH_KEYS = "s p o i l"
 # How long the login must stay clean after it is first seen, so a leak that
 # renders just after the phase change is caught rather than raced past.
@@ -332,34 +334,7 @@ def load_tile(
     return margin, pad, gap, tile_bg, border
 
 
-def load_desk(src: Path = DESK_SRC) -> tuple[int, int, int]:
-    """(LOGIN_FORM_COLS, LOGIN_ROWS, WORD_GAP) of the compositor login."""
-    text = src.read_text()
-    return tuple(
-        int(re.search(rf"const {name}: i64 = (\d+)", text).group(1))
-        for name in ("LOGIN_FORM_COLS", "LOGIN_ROWS", "WORD_GAP")
-    )
-
-
-def load_heading(src: Path = HEADING_SRC) -> tuple[int, int, list[int]]:
-    """(width, height, coverage[row-major]) of the product word."""
-    text = src.read_text()
-    width = int(re.search(r"HEAD_W: i64 = (\d+)", text).group(1))
-    height = int(re.search(r"HEAD_H: i64 = (\d+)", text).group(1))
-    m = re.search(r"HEAD_AA: \[\d+\]u8 = \[(.*?)^\]", text, re.DOTALL | re.MULTILINE)
-    if m is None:
-        raise ValueError(f"{src}: no HEAD_AA table")
-    body = re.sub(r"#[^\n]*", "", m.group(1))
-    packed = [int(v, 16) for v in re.findall(r"0x[0-9A-Fa-f]{2}", body)]
-    coverage = [level for b in packed for level in (b >> 4, b & 0x0F)]
-    if len(coverage) < width * height:
-        raise ValueError(f"{src}: {len(coverage)} pixels, less than one word")
-    return width, height, coverage
-
-
 MARGIN, PAD, GAP, TILE_BG, TILE_BORDER = load_tile()
-LOGIN_FORM_COLS, LOGIN_ROWS, WORD_GAP = load_desk()
-HEAD_W, HEAD_H, HEAD_COVERAGE = load_heading()
 
 
 def tile_origin(width: int, height: int) -> tuple[int, int]:
@@ -376,71 +351,9 @@ def grid_size(width: int, height: int, cw: int, ch: int) -> tuple[int, int]:
     return max(inner_w // cw, 1), max(inner_h // ch, 1)
 
 
-def login_origin(
-    width: int, height: int, font_w: int, font_h: int
-) -> tuple[int, int]:
-    """Where the compositor login's form grid starts, as the painter does.
-
-    The brand word and the form are one block centred vertically; the form
-    is a fixed width centred horizontally."""
-    cw, ch = font_w, font_h
-    form_w = LOGIN_FORM_COLS * cw
-    form_h = LOGIN_ROWS * ch
-    block_h = HEAD_H + WORD_GAP + form_h
-    top = max((height - block_h) // 2, 0)
-    x = max((width - form_w) // 2, 0)
-    y = top + HEAD_H + WORD_GAP
-    return x, y
-
-
-def login_word_origin(
-    width: int, height: int, font_w: int, font_h: int
-) -> tuple[int, int]:
-    """Where the product word's bitmap starts on the login surface."""
-    x = max((width - HEAD_W) // 2, 0)
-    _, form_y = login_origin(width, height, font_w, font_h)
-    return x, form_y - HEAD_H - WORD_GAP
-
-
 def luma(rgb: bytes, width: int, x: int, y: int) -> int:
     r, g, b = pixel(rgb, width, x, y)
     return (299 * r + 587 * g + 114 * b) // 1000
-
-
-def login_is_compositor_surface(width: int, height: int, rgb: bytes) -> bool:
-    """The login frame is the compositor's brand surface: the splash fill
-    at the corners and none of the terminal tile's fill or rim."""
-    if pixel(rgb, width, 0, 0) != SPLASH:
-        return False
-    if pixel(rgb, width, width - 1, height - 1) != SPLASH:
-        return False
-    for y in range(0, height, 4):
-        for x in range(0, width, 4):
-            p = pixel(rgb, width, x, y)
-            if p == TILE_BG or p == TILE_BORDER:
-                return False
-    return True
-
-
-def word_is_drawn(
-    width: int, height: int, rgb: bytes, face: tuple[int, int, dict[int, str]]
-) -> bool:
-    """The compositor login paints the baked product word above the form.
-
-    The word table is the label's source of truth: every pixel the table
-    calls ink must be lit on the frame."""
-    font_w, font_h, _ = face
-    ox, oy = login_word_origin(width, height, font_w, font_h)
-    want = lit = 0
-    for gy in range(HEAD_H):
-        for gx in range(HEAD_W):
-            if HEAD_COVERAGE[gy * HEAD_W + gx] < 8:
-                continue
-            want += 1
-            px, py = ox + gx, oy + gy
-            if 0 <= px < width and 0 <= py < height and luma(rgb, width, px, py) > 140:
-                lit += 1
-    return want > 0 and lit * 100 >= want * 95
 
 
 def pixel(rgb: bytes, width: int, x: int, y: int) -> tuple[int, int, int]:
@@ -484,25 +397,97 @@ def screen_is_large_enough(width: int, height: int) -> bool:
     return width >= MIN_WIDTH and height >= MIN_HEIGHT
 
 
-def splash_frame(width: int, height: int, rgb: bytes) -> bool:
-    """A filled splash: the corner is the splash colour, the midline is the
-    accent bar, and kernel-console blue and the old grey field are absent."""
-    if width < 8 or height < 8:
-        return False
-    corner = pixel(rgb, width, 0, 0)
-    if corner != SPLASH or corner == FBCON_BG or corner == GREY:
-        return False
-    if pixel(rgb, width, width // 2, height // 2) != ACCENT:
-        return False
-    total = splash = 0
-    for y in range(0, height, SAMPLE_STEP):
-        for x in range(0, width, SAMPLE_STEP):
-            total += 1
-            if pixel(rgb, width, x, y) == SPLASH:
-                splash += 1
-    if total == 0:
-        return False
-    return splash * 100 >= total * SPLASH_MIN_PERCENT
+class Art:
+    """The art the image ships, and what the session draws from it on a
+    screen of a given size."""
+
+    def __init__(self):
+        self.k = prism_art.load_consts()
+        self.splash = prism_art.load_picture(prism_art.SPLASH_PNG)
+        self.wallpaper = prism_art.load_picture(prism_art.WALLPAPER_PNG)
+
+    def stage(self, width: int, height: int, face) -> prism_art.Stage:
+        font_w, font_h, _ = face
+        return prism_art.stage_layout(
+            self.k, self.splash.width, self.splash.height, width, height, font_w, font_h)
+
+    def art_shown(self, width: int, height: int, rgb: bytes, stage, skip) -> bool:
+        """Every sampled pixel outside the `skip` rects is the splash art."""
+        for y in range(0, height, ART_STEP):
+            for x in range(0, width, ART_STEP):
+                if any(prism_art.inside(r, x, y) for r in skip):
+                    continue
+                if pixel(rgb, width, x, y) != stage.cover.sample(self.splash, x, y):
+                    return False
+        return True
+
+    def bar_problem(self, width: int, height: int, rgb: bytes, stage, full: bool) -> str | None:
+        """Why the bar is not the translucent bar; None when every sampled
+        pixel is the art tinted (filled) or veiled (track), never opaque."""
+        k = self.k
+        bx, by, bw, bh = stage.bar
+        for y in range(by, by + bh):
+            for x in range(bx, bx + bw, BAR_STEP):
+                under = stage.cover.sample(self.splash, x, y)
+                p = pixel(rgb, width, x, y)
+                fill = prism_art.mix(under, k.accent, k.bar_alpha)
+                track = prism_art.mix(under, k.track, k.track_alpha)
+                if p == k.accent or p == (0, 0, 0):
+                    return f"the bar is opaque at ({x}, {y})"
+                if p != fill and (full or p != track):
+                    return f"the bar at ({x}, {y}) is not the art seen through it"
+        return None
+
+    def splash_frame(self, width: int, height: int, rgb: bytes, face) -> bool:
+        """The splash: the art everywhere but the bar, and the bar see-through."""
+        if pixel(rgb, width, 0, 0) in (FBCON_BG, GREY):
+            return False
+        stage = self.stage(width, height, face)
+        return (self.art_shown(width, height, rgb, stage, [stage.bar])
+                and self.bar_problem(width, height, rgb, stage, False) is None)
+
+    def bar_partly_filled(self, width: int, height: int, rgb: bytes, face) -> bool:
+        """The splash with its bar part way: the left end filled, the right
+        end still track."""
+        k = self.k
+        stage = self.stage(width, height, face)
+        bx, by, bw, _ = stage.bar
+        left, right = bx, bx + bw - 1
+        under_l = stage.cover.sample(self.splash, left, by)
+        under_r = stage.cover.sample(self.splash, right, by)
+        return (pixel(rgb, width, left, by) == prism_art.mix(under_l, k.accent, k.bar_alpha)
+                and pixel(rgb, width, right, by) == prism_art.mix(under_r, k.track, k.track_alpha))
+
+    def login_frame(self, width: int, height: int, rgb: bytes, face) -> bool:
+        """The login surface: the art, the full bar, and one field."""
+        stage = self.stage(width, height, face)
+        fx, fy, _, _ = stage.field
+        return (self.art_shown(width, height, rgb, stage, [stage.bar, stage.field])
+                and self.bar_problem(width, height, rgb, stage, True) is None
+                and pixel(rgb, width, fx, fy) == self.k.field_border
+                and pixel(rgb, width, fx + 2, fy + 2) == self.k.field_bg)
+
+    def field_line(self, width: int, height: int, rgb: bytes, face) -> str:
+        """The text in the login field."""
+        stage = self.stage(width, height, face)
+        lines = decode(width, height, rgb, face,
+                       origin=stage.field_text(self.k.field_pad),
+                       cols=self.k.field_cols, rows=1)
+        return lines[0]
+
+    def wallpaper_shown(self, width: int, height: int, rgb: bytes) -> bool:
+        """Around the terminal tile the screen is the wallpaper."""
+        cover = prism_art.Cover.new(self.wallpaper.width, self.wallpaper.height, width, height)
+        margin = min(MARGIN, min(width, height) // 4)
+        seen = 0
+        for y in range(0, height, ART_STEP // 2):
+            for x in range(0, width, ART_STEP // 2):
+                if margin <= x < width - margin and margin <= y < height - margin:
+                    continue
+                seen += 1
+                if pixel(rgb, width, x, y) != cover.sample(self.wallpaper, x, y):
+                    return False
+        return seen > 0
 
 
 def decode(
@@ -645,11 +630,11 @@ def pane_face(
 
 
 def two_panes(width: int, height: int, rgb: bytes) -> bool:
-    """Whether the frame is split: the canvas shows in the gap between the
-    two panes, at mid-height."""
+    """Whether the frame is split: the wallpaper, not a tile, shows in the
+    gap between the two panes, at mid-height."""
     left = pane_rect("columns", 0, width, height)
     gap_x = left[0] + left[2] + GAP // 2
-    return pixel(rgb, width, gap_x, height // 2) == CANVAS
+    return pixel(rgb, width, gap_x, height // 2) not in (TILE_BG, TILE_BORDER, ACCENT)
 
 
 def pane_rim_is_accent(width: int, height: int, rgb: bytes, index: int) -> bool:
@@ -660,35 +645,6 @@ def pane_rim_is_accent(width: int, height: int, rgb: bytes, index: int) -> bool:
 
 def has_line(lines: list[str], want: str) -> bool:
     return any(line == want for line in lines)
-
-
-def decode_login(
-    width: int, height: int, rgb: bytes, face: tuple[int, int, dict[int, str]]
-) -> list[str]:
-    """The compositor login's form: its own centred grid, not the tile's."""
-    font_w, font_h, _ = face
-    ox, oy = login_origin(width, height, font_w, font_h)
-    return decode(
-        width, height, rgb, face,
-        origin=(ox, oy), cols=LOGIN_FORM_COLS, rows=LOGIN_ROWS,
-    )
-
-
-def login_clean(lines: list[str]) -> bool:
-    return (
-        has_line(lines, "harland")
-        and has_line(lines, "password")
-        and not has_line(lines, "denied")
-        and not any(line.startswith("rzsh>") for line in lines)
-    )
-
-
-def login_denied(lines: list[str]) -> bool:
-    return (
-        has_line(lines, "harland")
-        and has_line(lines, "denied")
-        and not any(line.startswith("rzsh>") for line in lines)
-    )
 
 
 def terminal_ready(lines: list[str]) -> bool:
@@ -900,6 +856,8 @@ def watch(args: argparse.Namespace) -> int:
         ssh_shell_line = typed_line(
             f"/bin/ssh -i {SSH_KEY_PATH} -p {port} -l {user} "
             f"{SSH_HOST} ; echo SSHSHELL=$?")
+
+    art = Art()
     argv = args.qemu + ["-qmp", f"unix:{args.qmp},server=on,wait=off"]
     start = time.monotonic()
     try:
@@ -917,6 +875,7 @@ def watch(args: argparse.Namespace) -> int:
     deadline = start + args.timeout
     phase = "splash"
     login_settle_at = 0.0
+    progress_saved = False
     lowest_live = 0
     nested_at = 0.0
     prompt_base = 0
@@ -945,53 +904,47 @@ def watch(args: argparse.Namespace) -> int:
                 continue
             width, height, rgb = fbcon_screen.read_ppm(shot.read_bytes())
             note = sample_text(width, height, rgb)
+            face = faces["LARGE" if width > large_at else "SMALL"]
             if phase == "splash":
-                if splash_frame(width, height, rgb):
+                if art.splash_frame(width, height, rgb, face):
                     if not screen_is_large_enough(width, height):
                         why = (f"the Prism frame is {width}x{height}, under "
                                f"{MIN_WIDTH}x{MIN_HEIGHT}")
                         break
                     save(shots, "splash", shot, note)
                     print(f"FRAME {time.monotonic() - start:.2f}")
-                    print(f"SPLASH {note}")
+                    print(f"SPLASH art with a translucent bar, {note}")
                     print(f"RESOLUTION {width}x{height}")
                     # Type while nothing owns the console's input (#5463).
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(SPLASH_KEYS))
                     phase = "login"
                 time.sleep(0.1)
                 continue
-            face = faces["LARGE" if width > large_at else "SMALL"]
             if phase == "login":
-                login = decode_login(width, height, rgb, face)
-                if (
-                    login_clean(login)
-                    and login_is_compositor_surface(width, height, rgb)
-                    and word_is_drawn(width, height, rgb, face)
-                ):
+                # The bar filling, kept as a screenshot of the progress.
+                if not progress_saved and art.bar_partly_filled(width, height, rgb, face) \
+                        and art.splash_frame(width, height, rgb, face):
+                    save(shots, "splash-progress", shot, note)
+                    progress_saved = True
+                if art.field_line(width, height, rgb, face) == art.k.placeholder:
                     login_settle_at = time.monotonic() + LOGIN_SETTLE_S
                     phase = "login-settle"
-                elif login_clean(login):
-                    why = "the login is not on the compositor surface or the product word is missing"
-                    break
                 time.sleep(0.1)
                 continue
             if phase == "login-settle":
                 # Keys typed during the splash must never arrive here: a
-                # buffered one would fill the password field and the login
-                # row would no longer decode whole (AGAST #5463).
-                login = decode_login(width, height, rgb, face)
-                if not login_clean(login):
+                # buffered one would replace the field's placeholder with
+                # stars (AGAST #5463).
+                field = art.field_line(width, height, rgb, face)
+                if field != art.k.placeholder:
                     why = "a keystroke typed during the splash reached the login"
                     break
                 if time.monotonic() >= login_settle_at:
-                    if not (
-                        login_is_compositor_surface(width, height, rgb)
-                        and word_is_drawn(width, height, rgb, face)
-                    ):
-                        why = "the login is not on the compositor surface or the product word is missing"
+                    if not art.login_frame(width, height, rgb, face):
+                        why = "the login is not the art with one field under the bar"
                         break
-                    save(shots, "login", shot, "\n".join(login))
-                    print("LOGIN compositor surface, Indium wordmark")
+                    save(shots, "login", shot, field)
+                    print("LOGIN one field under the wordmark")
                     print("SPLASH-DROPPED: every key typed during the splash")
                     if args.ssh is not None:
                         # The ssh scenario takes the right password first:
@@ -1016,9 +969,9 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             if phase == "denied":
-                login = decode_login(width, height, rgb, face)
-                if login_denied(login):
-                    save(shots, "denied", shot, "\n".join(login))
+                field = art.field_line(width, height, rgb, face)
+                if field == art.k.denied and art.login_frame(width, height, rgb, face):
+                    save(shots, "denied", shot, field)
                     print("DENIED")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
                     phase = "terminal"
@@ -1125,8 +1078,12 @@ def watch(args: argparse.Namespace) -> int:
                     if problem is not None:
                         why = f"the terminal has no caret: {problem}"
                         break
+                    if not art.wallpaper_shown(width, height, rgb):
+                        why = "the terminal is not on the wallpaper"
+                        break
                     save(shots, "terminal", shot, text)
                     print(f"TERMINAL CARET ({caret[0][0]}, {caret[0][1]})")
+                    print("WALLPAPER behind the terminal")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(SUPER_SPACE))
                     phase = "tiling-open"
                 time.sleep(0.1)
@@ -1310,7 +1267,7 @@ def watch(args: argparse.Namespace) -> int:
             if phase == "vk-terminal":
                 # The right password is the first thing typed at this login,
                 # so a splash key that reached the field shows as a denial.
-                if login_denied(decode_login(width, height, rgb, face)):
+                if art.field_line(width, height, rgb, face) == art.k.denied:
                     save(shots, "vk-denied", shot, text)
                     why = "the password was denied: a key typed during the splash reached it"
                     break
