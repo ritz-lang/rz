@@ -127,7 +127,7 @@ single built-in account later without changing this boundary.
 
 Until `prism-session` exists (M2), `init` is the broker:
 
-1. `mode=prism` runs `/bin/rz --version`, then starts `/bin/prismd`.
+1. `mode=prism` starts `/bin/prismd`.
 2. `init` grants its bootstrap INPUT handle, then its DISPLAY handle, then
    one end of a channel pair. The order fixes the child's handle table;
    `prismd` names the resulting handles as its input, frame and client

@@ -27,9 +27,10 @@ What the ticket asks for, and what these pin:
     reads the session back from QMP screendumps
     (projects/indium/tools/prism_session.py): splash, login for harland,
     then a terminal that runs echo, then /bin/prism_demo, whose frame owns
-    the screen until the next key (AGAST #5444). Its serial-file boot also
-    carries `/bin/rz --version`, which Prism mode runs before the session's
-    first frame (AGAST #5126): the log must contain `rz 0.1.0`.
+    the screen until the next key (AGAST #5444). init starts the session
+    and runs no other program: rz, ssh, ssh-keygen, deckard and grab are in
+    the initramfs, the shell runs their help, and the serial-file boot's log
+    carries none of their output.
   * the boot's GOP mode is 1600x900 (AGAST #5459): QEMU advertises it in
     the VGA device's EDID, OVMF selects it before the loader, and the boot
     driver refuses a screendump under 1400x900. GOP_WIDTH/GOP_HEIGHT are
@@ -329,19 +330,16 @@ def test_init_prism_falls_back_when_prismterm_fails():
 
 
 @pytest.mark.unit
-def test_init_prism_runs_bin_rz_version_before_starting_prism():
-    """AGAST #5126: the Prism image has no shell, so its init is the boot
-    path that runs /bin/rz. It runs before Prism's first frame: QEMU is
-    killed once that frame is seen, and the layer below (a COM1 file when
-    one is attached) is where the gate reads the line back."""
-    source = _prism_mode()
+def test_init_prism_starts_the_session_and_runs_no_tool():
+    """init starts the session and nothing else: no boot-time run of a
+    shipped tool, whose output would land on COM1 or delay the first frame."""
     module = INIT.read_text()
-    assert '"--version"' in module, module
-    version_at = source.find("print_version()")
-    session_at = source.find("run_split_session()")
-    assert version_at != -1 and session_at != -1, source
-    assert version_at < session_at, "rz --version must finish before the session starts"
-    assert "stay_alive" in source, source
+    for tool in ("/bin/rz", "/bin/ssh", "/bin/ssh-keygen", "/bin/deckard", "/bin/grab"):
+        assert f'"{tool}"' not in module, tool
+    for gone in ("print_version", "probe(", '"--version"', '"--help"'):
+        assert gone not in module, gone
+    source = _prism_mode()
+    assert "run_split_session()" in source and "stay_alive" in source, source
 
 
 @pytest.mark.unit
@@ -442,14 +440,32 @@ def test_boot_driver_refuses_a_frame_under_1400x900():
 
 
 @pytest.mark.unit
-def test_prism_boot_script_requires_rz_version_in_the_serial_log():
-    """AGAST #5126: the serial-file boot is the Prism image's `/bin/rz
-    --version` check. It is evidence, not a timing option, so that boot
-    always runs and its transcript must carry the version line."""
+def test_prism_boot_script_proves_the_tools_ship_without_running_at_boot():
+    """The image carries rz, ssh, ssh-keygen, deckard and grab: the boot
+    script finds each in the initramfs file list, the shell runs the help of
+    deckard, grab and ssh-keygen, and the serial-file boot, which always
+    runs, must carry no tool's output."""
     text = BOOT_SCRIPT.read_text()
+    assert 'SHIPPED_TOOLS="rz ssh ssh-keygen deckard grab"' in text, text
+    assert 'tar -tf "$WORK/initramfs.tar"' in text, text
+    assert 'grep -qxF "./bin/$tool"' in text, text
+    for marker in ("TOOL /bin/deckard --help", "TOOL /bin/grab --help", "TOOL /bin/ssh-keygen -h"):
+        assert f'"{marker}"' in text, marker
     assert "file:$WORK/serial.log" in text, text
-    assert "rz 0.1.0" in text, text
+    assert "init ran a program besides the session at boot" in text, text
     assert "PRISM_COMPARE_SERIAL" not in text, text
+
+
+@pytest.mark.unit
+def test_prism_session_types_each_tools_help_in_the_shell():
+    """Each shipped tool's help runs from the shell, and the phase passes
+    only on its first line with the prompt back below it."""
+    ps = _prism_session()
+    commands = [command for command, _ in ps.TOOL_HELP]
+    assert commands == ["/bin/deckard --help", "/bin/grab --help", "/bin/ssh-keygen -h"]
+    assert ps.help_shown(["rzsh> /bin/grab --help", "usage: grab [OPTIONS] URL", "", "rzsh>"], "usage: grab")
+    assert not ps.help_shown(["rzsh> /bin/grab --help", "usage: grab [OPTIONS] URL"], "usage: grab")
+    assert not ps.help_shown(["rzsh> /bin/grab --help", "rzsh>"], "usage: grab")
 
 
 @pytest.mark.integration
