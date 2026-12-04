@@ -523,13 +523,17 @@ what it has been shown not to do.
   reorders a cut's sectors so that copies mix two states or only a later
   label's copy survives; import takes the new state or the one before it.
 - **The model on the device.** `test/support/volume.ritz` commits one
-  record block and one uberblock per transaction group, with the real
-  Ref, Place and uberblock codecs, hashing BLAKE3-256 through
+  record block per transaction group, after the front labels, and its
+  uberblock through `src/uberblock_ring.ritz` to every label; mount imports
+  the ring and falls back below a state whose record fails. It uses the
+  real Ref, Place and uberblock codecs, hashing BLAKE3-256 through
   `cryptosec.hash` and verifying each record under its Ref's hash id.
   `test/test_model_device.ritz` checks the model operations, a
   multi-commit round trip, a state too big and txg zero, a surviving
   power loss, a failed write, a torn uberblock, a rotted record falling
-  back to the older txg, a lying flush followed by a power loss, and a
+  back to the older txg, a lying flush followed by a power loss, a copy
+  in every label with mount surviving on the last one, a txg that is not
+  newer refused, a volume opened again continuing the ring it finds, and a
   model whose snapshots and rollback round-trip through the device, and
   that a committed root Ref names BLAKE3 and carries the record's
   BLAKE3-256.

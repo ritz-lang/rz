@@ -1485,6 +1485,26 @@ pub fn main() -> i32
     return inner + DROPS
 """, 1, {}),
 
+    # So does a method's: `v.pop().t` drops the field once, not the whole
+    # temporary as well.
+    "temporary_field_moved_from_method": ("""\
+struct Maker
+    id: i32
+
+impl Maker
+    fn holder(self: @Maker) -> Holder
+        return Holder { t: make(self.id), n: 0 }
+
+fn f() -> i32
+    let m = Maker { id: 3 }
+    var u = m.holder().t
+    return DROPS * 10
+
+pub fn main() -> i32
+    let inner = f()
+    return inner + DROPS
+""", 1, {}),
+
     # AGAST #2232: a move out of a nested field stops the binding dropping
     # it, so the one value drops once. It used to drop twice.
     "nested_field_moved": (NESTED + """\
