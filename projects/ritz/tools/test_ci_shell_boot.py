@@ -231,9 +231,12 @@ REPLIES = {
     "rz list": "Workspace: harland-fixture 0.1.0\nProjects (3):\n\n"
                "alpha                0.1.0\nbeta                 0.1.0\n"
                "hello                0.1.0\n",
-    "rz build hello": "Building hello\n  compile src.main\n  assemble src.main\n"
-                      "  link hello\n"
-                      "Built /test/rz-workspace/projects/hello/build/debug/hello\n",
+    "rz build hello": "[+0.000s] 📦 Building hello (debug)...\n"
+                      "[+0.119s]   🔨 compile src.main\n"
+                      "[+8.299s]   🔨 assemble src.main\n"
+                      "[+9.449s]   🔨 link hello\n"
+                      "[+10.423s]   ✓ projects/hello/build/debug/hello (10.422s)\n"
+                      "[+10.484s] ⏱ hello: 1 target, 0 reused, 1 rebuilt in 10.422s\n",
     "rz run hello": "Hello, world!\n",
 }
 # tty_session()'s commands (#4254), kept apart so the wrong-answer cases above

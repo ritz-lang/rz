@@ -87,6 +87,7 @@ FONT_SRC = ROOT / "projects" / "prism" / "src" / "term" / "font.ritz"
 FONT_DATA_SRC = ROOT / "projects" / "prism" / "src" / "term" / "font_data.ritz"
 TILE_SRC = ROOT / "projects" / "prism" / "src" / "session" / "tile.ritz"
 THEME_SRC = ROOT / "projects" / "prism" / "src" / "term" / "theme.ritz"
+DESK_SRC = ROOT / "projects" / "prism" / "src" / "session" / "desk.ritz"
 LAUNCHER_SRC = ROOT / "projects" / "prism" / "src" / "wm" / "launcher.ritz"
 sys.path.insert(0, str(FBCON_TOOLS))
 
@@ -118,8 +119,6 @@ def alt_desktop(desktop: int) -> str:
     return f"alt-{desktop % 10}"
 FBCON_BG = (0x10, 0x20, 0x40)
 GREY = (0x80, 0x80, 0x80)
-# The painter's ink (session/desk.ritz INK): the cursor block is this colour.
-INK = (0xE8, 0xEE, 0xF2)
 PROMPT = "rzsh> "
 SAMPLE_STEP = 4
 # The art is checked at every ART_STEP-th pixel in each axis, the bar at
@@ -384,6 +383,9 @@ def load_tile(
 
 
 MARGIN, PAD, GAP, TILE_BG, TILE_BORDER = load_tile()
+# The painter's ink (session/desk.ritz INK, the theme's foreground): the
+# cursor block is this colour.
+INK = colour_const("INK", DESK_SRC.read_text(), THEME_SRC)
 
 
 def load_dots(src: Path = TILE_SRC) -> tuple[int, int, tuple[int, int, int]]:
