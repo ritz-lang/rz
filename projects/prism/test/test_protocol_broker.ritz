@@ -1,0 +1,202 @@
+# The broker channel between prism-session and prismd: the exact wire form
+# of Ready, Connect and Revoke, and the frames decode refuses.
+
+import ritzlib.ipc { Message, MSG_MAX_PAYLOAD }
+import ritzlib.result { Result }
+
+import protocol.broker {
+    BrokerError, BrokerMessage, Connection, MSG_BROKER, decode_broker, encode_broker,
+    put_broker, read_broker,
+}
+
+const PACKET: i64 = 32
+
+# A packet encoded from a message, and the bytes it reported writing.
+struct Encoded
+    bytes: [PACKET]u8
+    n: i64
+
+impl Encoded
+    # The first `n` bytes of the packet.
+    fn frame(self: @Encoded, n: i64) -> [u8]
+        let all: [u8] = @self.bytes
+        all[0..n]
+
+[[test_helper]]
+fn packet(msg: BrokerMessage) -> Encoded
+    var e: Encoded
+    match encode_broker(msg, @e.bytes)
+        Ok(n) => e.n = n
+        Err(_) =>
+            assert false, "the message encodes"
+            e.n = 0
+    e
+
+[[test_helper]]
+fn refusal(frame: [u8]) -> BrokerError
+    match decode_broker(frame)
+        Ok(_) =>
+            assert false, "the frame is refused"
+            BrokerError.Short
+        Err(e) => e
+
+fn sample() -> Connection
+    Connection { id: 7, endpoint: (3 << 32) | 12, client: 41, fullscreen: true }
+
+[[test]]
+fn test_broker_ready_is_one_op_byte() -> i32
+    let p: Encoded = packet(BrokerMessage.Ready)
+    assert p.n == 1, "one byte"
+    assert p.bytes[0] == 1, "ready's op"
+    match decode_broker(p.frame(p.n))
+        Ok(m) =>
+            match m
+                Ready => pass
+                _ =>
+                    assert false, "it decodes as Ready"
+        Err(_) =>
+            assert false, "ready decodes"
+    0
+
+[[test]]
+fn test_broker_connect_round_trips_every_field() -> i32
+    let p: Encoded = packet(BrokerMessage.Connect(sample()))
+    assert p.n == 18, "op, id, a u64 endpoint, client and a flag"
+    assert p.bytes[0] == 2, "connect's op"
+    assert p.bytes[1] == 7, "the id is little-endian"
+    assert p.bytes[5] == 12, "the endpoint's index comes first"
+    assert p.bytes[9] == 3, "then its generation"
+    match decode_broker(p.frame(p.n))
+        Ok(m) =>
+            match m
+                Connect(c) =>
+                    assert c.id == 7, "the id"
+                    assert c.endpoint == ((3 << 32) | 12), "the packed endpoint"
+                    assert c.client == 41, "the client pid"
+                    assert c.fullscreen, "the fullscreen flag"
+                _ =>
+                    assert false, "it decodes as Connect"
+        Err(_) =>
+            assert false, "connect decodes"
+    0
+
+[[test]]
+fn test_broker_revoke_round_trips_the_connection() -> i32
+    let p: Encoded = packet(BrokerMessage.Revoke(0x0102_0304))
+    assert p.n == 5, "op and a u32"
+    match decode_broker(p.frame(p.n))
+        Ok(m) =>
+            match m
+                Revoke(id) =>
+                    assert id == 0x0102_0304, "the id"
+                _ =>
+                    assert false, "it decodes as Revoke"
+        Err(_) =>
+            assert false, "revoke decodes"
+    0
+
+[[test]]
+fn test_broker_encode_refuses_a_short_packet() -> i32
+    var small: [4]u8
+    match encode_broker(BrokerMessage.Connect(sample()), @small)
+        Ok(_) =>
+            assert false, "eighteen bytes do not fit in four"
+        Err(e) =>
+            match e
+                BufferTooSmall => pass
+                _ =>
+                    assert false, "BufferTooSmall"
+    0
+
+[[test]]
+fn test_broker_decode_refuses_an_empty_frame() -> i32
+    let p: Encoded = packet(BrokerMessage.Ready)
+    match refusal(p.frame(0))
+        Short => pass
+        _ =>
+            assert false, "Short"
+    0
+
+[[test]]
+fn test_broker_decode_refuses_a_wrong_length() -> i32
+    let p: Encoded = packet(BrokerMessage.Connect(sample()))
+    match refusal(p.frame(p.n - 1))
+        BadLength => pass
+        _ =>
+            assert false, "a connect one byte short"
+    match refusal(p.frame(p.n + 1))
+        BadLength => pass
+        _ =>
+            assert false, "a connect one byte long"
+    let r: Encoded = packet(BrokerMessage.Revoke(1))
+    match refusal(r.frame(r.n + 1))
+        BadLength => pass
+        _ =>
+            assert false, "a revoke one byte long"
+    0
+
+[[test]]
+fn test_broker_decode_refuses_an_unknown_op() -> i32
+    var p: Encoded = packet(BrokerMessage.Ready)
+    p.bytes[0] = 9
+    match refusal(p.frame(1))
+        UnknownOp => pass
+        _ =>
+            assert false, "UnknownOp"
+    0
+
+[[test]]
+fn test_broker_decode_refuses_a_flag_that_is_not_a_bool() -> i32
+    var p: Encoded = packet(BrokerMessage.Connect(sample()))
+    p.bytes[17] = 2
+    match refusal(p.frame(p.n))
+        BadBool => pass
+        _ =>
+            assert false, "BadBool"
+    0
+
+[[test]]
+fn test_broker_put_and_read_round_trip_an_ipc_message() -> i32
+    var msg: Message = Message.new(0)
+    match put_broker(@&msg, BrokerMessage.Revoke(42))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a revoke fits a message"
+    assert msg.msg_type() == MSG_BROKER, "the broker's message type"
+    assert msg.payload_len() == 5, "the frame's length"
+    match read_broker(@msg, msg.payload_len())
+        Ok(m) =>
+            match m
+                Revoke(id) =>
+                    assert id == 42, "the id"
+                _ =>
+                    assert false, "it reads as Revoke"
+        Err(_) =>
+            assert false, "the message reads back"
+    0
+
+[[test]]
+fn test_broker_read_refuses_another_type_and_a_wild_length() -> i32
+    var msg: Message = Message.new(0)
+    match put_broker(@&msg, BrokerMessage.Ready)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "ready fits a message"
+    match read_broker(@msg, MSG_MAX_PAYLOAD + 1)
+        Ok(_) =>
+            assert false, "a length past the payload"
+        Err(e) =>
+            match e
+                BadLength => pass
+                _ =>
+                    assert false, "BadLength"
+    msg.set_msg_type(0x5032)
+    match read_broker(@msg, 1)
+        Ok(_) =>
+            assert false, "a display frame is no broker message"
+        Err(e) =>
+            match e
+                UnknownOp => pass
+                _ =>
+                    assert false, "UnknownOp"
+    0

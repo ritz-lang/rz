@@ -59,12 +59,14 @@
 # keyboard alone.
 #
 # The M1.5 stage boots the mode a user gets, plain `-- mode=prism`: `prismd`
-# and one fullscreen `prismterm` on the display protocol. Its harness is
-# prism_m1.py: prismd's ready line from the serial log, a PPM framebuffer
-# readback decoded to text, tab/echo/clear/colour assertions and the
-# second-connection verdict. init must not have fallen back to the v1
-# session: a fallback there means the split session failed (AGAST #5651,
-# #5652).
+# and `prism-session`, which runs `prism-greeter` and, after the login, one
+# fullscreen `prismterm`, all on the display protocol. Its harness is
+# prism_m1.py: prismd's ready line from the serial log, the greeter's splash
+# and login, a wrong password denied, a PPM framebuffer readback decoded to
+# text, tab/echo/clear/colour assertions, the second-connection verdict,
+# then `exit` back to the greeter under the same prismd and a second login.
+# init must not have fallen back to the v1 session: a fallback there means
+# the split session failed (AGAST #5651, #5652, #5717).
 #
 # Usage: tools/test_prism_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
@@ -78,6 +80,7 @@
 #        GOP_WIDTH=W GOP_HEIGHT=H  the VGA EDID mode (default 1600x900)
 #        PRISMD_BOOTS=N  boot `-- mode=prismd` N times, each checked (default 1)
 #        PRISMD_ONLY=1   run only the mode=prismd boots: the stress run
+#        M1_ONLY=1       run only the `-- mode=prism` stage
 #
 # Exit: 0 = the session passed; 1 = a phase failed, an unexpected exit, or
 #       a build failed; 3 = a required tool is missing: a SETUP ERROR, as
@@ -131,7 +134,8 @@ for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/prismd.elf" "$INITRAMFS_BIN/prism_client.elf" \
          "$INITRAMFS_BIN/rz.elf" "$INITRAMFS_BIN/ssh.elf" "$INITRAMFS_BIN/ssh-keygen.elf" \
          "$INITRAMFS_BIN/deckard.elf" "$INITRAMFS_BIN/grab.elf" \
-         "$INITRAMFS_BIN/prismterm.elf"; do
+         "$INITRAMFS_BIN/prismterm.elf" "$INITRAMFS_BIN/prism-session.elf" \
+         "$INITRAMFS_BIN/prism-greeter.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -345,8 +349,45 @@ run_prismd_boots() {
     return "$failed"
 }
 
+# M1.5/M2: the greeter, a login and a live shell in a prismterm surface on
+# prismd, then the greeter again, under the default `-- mode=prism`. The
+# harness selftest runs first, so a broken decoder is reported as itself
+# rather than as a failed boot.
+run_split_stage() {
+    if ! python3 "$SCRIPT_DIR/prism_m1.py" selftest; then
+        echo "FAIL: the M1.5 gate harness selftest failed (AGAST #5559)" >&2
+        return 1
+    fi
+    local m1_rc=0 out_m1
+    out_m1="$(boot_split)" || m1_rc=1
+    printf '%s\n' "$out_m1"
+    if [ "$m1_rc" -eq 0 ]; then
+        for marker in "READY " "SPLASH " "GREETER " "DENIED greeter" "TERM " "TAB " "ECHO " \
+                      "CLEAR " "COLOUR " "SECOND " "LOGOUT " "DENIED logout" "SAMEPID " "RELOGIN " \
+                      "PASS: make prism boots splash, greeter, a live shell"; do
+            if ! printf '%s\n' "$out_m1" | grep -qF "$marker"; then
+                echo "FAIL: the split Prism boot did not report '$marker' (AGAST #5717)" >&2
+                m1_rc=1
+            fi
+        done
+    fi
+    if grep -aqF "running the v1 session" "$WORK/m1-serial.log" 2>/dev/null; then
+        echo "FAIL: -- mode=prism fell back to the v1 session (AGAST #5652)" >&2
+        m1_rc=1
+    fi
+    if [ "$m1_rc" -ne 0 ] && [ -f "$WORK/m1-serial.log" ]; then
+        echo "----- mode=prism serial log (tail) -----" >&2
+        tail -40 "$WORK/m1-serial.log" | sed 's/^/  m1: /' >&2
+    fi
+    return "$m1_rc"
+}
+
 if [ -n "${PRISMD_ONLY:-}" ]; then
     run_prismd_boots
+    exit $?
+fi
+if [ -n "${M1_ONLY:-}" ]; then
+    run_split_stage
     exit $?
 fi
 
@@ -440,34 +481,7 @@ elif grep -aqE 'rz 0\.1\.0|[Uu]sage: (ssh|ssh-keygen|deckard|grab)\b|\[init_pris
     rc=1
 fi
 
-# M1.5: a live shell in a prismterm surface on prismd, under the default
-# `-- mode=prism`. The harness selftest runs first, so a broken decoder is
-# reported as itself rather than as a failed boot.
-if ! python3 "$SCRIPT_DIR/prism_m1.py" selftest; then
-    echo "FAIL: the M1.5 gate harness selftest failed (AGAST #5559)" >&2
-    rc=1
-fi
-m1_rc=0
-out_m1="$(boot_split)" || m1_rc=1
-printf '%s\n' "$out_m1"
-if [ "$m1_rc" -eq 0 ]; then
-    for marker in "READY " "TERM " "TAB " "ECHO " "CLEAR " "COLOUR " "SECOND " \
-                  "PASS: make prism boots to a live shell"; do
-        if ! printf '%s\n' "$out_m1" | grep -qF "$marker"; then
-            echo "FAIL: the split Prism boot did not report '$marker' (AGAST #5652)" >&2
-            m1_rc=1
-        fi
-    done
-fi
-if grep -aqF "running the v1 session" "$WORK/m1-serial.log" 2>/dev/null; then
-    echo "FAIL: -- mode=prism fell back to the v1 session (AGAST #5652)" >&2
-    m1_rc=1
-fi
-if [ "$m1_rc" -ne 0 ] && [ -f "$WORK/m1-serial.log" ]; then
-    echo "----- mode=prism serial log (tail) -----" >&2
-    tail -40 "$WORK/m1-serial.log" | sed 's/^/  m1: /' >&2
-fi
-[ "$m1_rc" -eq 0 ] || rc=1
+run_split_stage || rc=1
 
 # The screendump's size is the GOP mode (AGAST #5459): a frame under
 # 1400x900 is the firmware's default mode, not the one this boot asked for.
@@ -503,7 +517,7 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS: vkcube splits the screen, resizes with the layout, and spins"
     echo "PASS: rz, ssh, ssh-keygen, deckard and grab are in the initramfs; init ran none at boot"
     echo "PASS: deckard --help, grab --help and ssh-keygen -h ran from the shell"
-    echo "PASS: -- mode=prism runs prismterm on prismd: tab, echo, clear and colour in the readback, no v1 fallback"
+    echo "PASS: -- mode=prism runs the greeter then prismterm on prismd: tab, echo, clear and colour in the readback, exit back to the greeter under the same prismd, no v1 fallback"
     echo "PASS: Indium renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
     echo "Indium first frame: no serial ${t_none}s; serial file ${t_file}s"
 fi

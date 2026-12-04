@@ -1,0 +1,92 @@
+# prismd/peers: the two channels prismd answers on.
+#
+# `ClientEnd` is the display client's channel and what prism-session said
+# about it; the outbox delivers through it. `BrokerLink` is the channel to
+# prism-session in --broker mode (protocol/broker): prismd says Ready on it
+# and reads the connections it is handed.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.ipc { Message, recv, send }
+import ritzlib.result { Result }
+
+import api.display_protocol { MSG_DISPLAY, ServerMessage }
+import prismd.outbox { SendError, Sink }
+import prismd.wire { put_server }
+import protocol.broker { BrokerError, BrokerMessage, MSG_BROKER, put_broker, read_broker }
+
+# The client's end of the channel, and what the broker said about it. A
+# direct client (no broker) has connection 0, owner 0 (any sender) and no
+# fullscreen grant.
+pub struct ClientEnd
+    endpoint: CapHandle
+    connection: u32     # the broker's id for it, which Revoke names
+    owner: u32          # the only pid that may speak on it; 0 is any
+    fullscreen: bool    # a layer surface it creates covers the output
+
+impl ClientEnd
+    # The one client init handed prismd directly.
+    pub fn direct(endpoint: CapHandle) -> ClientEnd
+        ClientEnd { endpoint: endpoint, connection: 0, owner: 0, fullscreen: false }
+
+impl Sink for ClientEnd
+    fn deliver(self: @&ClientEnd, message: ServerMessage) -> Result<(), SendError>
+        var msg: Message = Message.new(MSG_DISPLAY)
+        match put_server(@&msg, message)
+            Ok(_) => pass
+            Err(_) =>
+                # Every message prismd builds fits a frame; one that does not
+                # is dropped rather than wedge the messages behind it.
+                print("prismd: a server message did not encode\n")
+                return Ok(())
+        match send(@self.endpoint, @msg)
+            Ok(_) => Ok(())
+            Err(e) =>
+                match e
+                    Again => Err(SendError.Full)
+                    # The client closed its end: it left, which is no failure.
+                    Pipe => Err(SendError.Gone)
+                    _ =>
+                        print("prismd: send failed (errno {e.code()})\n")
+                        Err(SendError.Gone)
+
+# What one look at the broker channel found.
+pub enum BrokerPoll
+    Message(BrokerMessage)
+    Refused(BrokerError)    # a frame that is not a broker message
+    Empty                   # nothing waiting
+    Closed(Errno)           # prism-session's end is gone
+
+# prismd's end of the broker channel.
+pub struct BrokerLink
+    endpoint: CapHandle
+
+impl BrokerLink
+    pub fn new(endpoint: CapHandle) -> BrokerLink
+        BrokerLink { endpoint: endpoint }
+
+    # Send `message` to prism-session. A broker that cannot be reached is
+    # noticed by the next poll, so a failed send is only logged.
+    pub fn tell(self: @BrokerLink, message: BrokerMessage)
+        var msg: Message = Message.new(MSG_BROKER)
+        match put_broker(@&msg, message)
+            Ok(_) => pass
+            Err(e) =>
+                print("prismd: a broker message did not encode: {e.describe()}\n")
+                return
+        match send(@self.endpoint, @msg)
+            Ok(_) => pass
+            Err(e) => print("prismd: the broker missed a message (errno {e.code()})\n")
+
+    # The next message prism-session sent, without blocking.
+    pub fn poll(self: @BrokerLink) -> BrokerPoll
+        var msg: Message = Message.new(MSG_BROKER)
+        match recv(@self.endpoint, @&msg)
+            Ok(got) =>
+                match read_broker(@msg, got.len())
+                    Ok(m) => BrokerPoll.Message(m)
+                    Err(e) => BrokerPoll.Refused(e)
+            Err(e) =>
+                match e
+                    Again => BrokerPoll.Empty
+                    _ => BrokerPoll.Closed(e)

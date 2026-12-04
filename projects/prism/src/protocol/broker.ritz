@@ -1,0 +1,139 @@
+# The broker channel between prism-session and prismd.
+#
+# init gives prismd one end and prism-session the other. prismd says Ready
+# once it owns the frame; prism-session then hands it each client's display
+# connection with Connect and withdraws it with Revoke. prismd starts no
+# process and prism-session touches no pixel: the channel says only which
+# endpoint belongs to which pid, and what that client may cover.
+#
+# A message is one op byte and fixed little-endian fields. encode writes
+# into the caller's packet and reports the bytes written; decode checks the
+# exact length of each op before it reads a field.
+
+import ritzlib.ipc { Message, MSG_MAX_PAYLOAD }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+# The ipc message type every broker frame travels under ('P' 'B').
+pub const MSG_BROKER: u32 = 0x5042
+
+const OP_READY: u8 = 1
+const OP_CONNECT: u8 = 2
+const OP_REVOKE: u8 = 3
+
+# Each op's whole frame: the op byte and its fields.
+const READY_LEN: i64 = 1
+const CONNECT_LEN: i64 = 18     # op, connection u32, endpoint u64, client u32, fullscreen u8
+const REVOKE_LEN: i64 = 5       # op, connection u32
+
+# One client's display connection, as prism-session hands it to prismd.
+pub struct Connection
+    id: u32             # prism-session's name for it, which Revoke repeats
+    endpoint: u64       # the packed handle prismd's copy of the endpoint landed at
+    client: u32         # the pid holding the other end
+    fullscreen: bool    # a layer surface it creates covers the output
+
+# What crosses the broker channel.
+pub enum BrokerMessage
+    Ready                   # prismd -> prism-session: the frame is up
+    Connect(Connection)     # prism-session -> prismd: serve this client
+    Revoke(u32)             # prism-session -> prismd: drop this connection
+
+# Why a frame is not a broker message.
+pub enum BrokerError
+    BufferTooSmall      # the caller's packet cannot hold the message
+    Short               # no op byte
+    BadLength           # the frame is not its op's length
+    UnknownOp           # the first byte is no broker operation
+    BadBool             # the fullscreen byte is neither zero nor one
+
+impl BrokerError
+    # A sentence for a caller to print.
+    pub fn describe(self: BrokerError) -> StrView
+        match self
+            BufferTooSmall => "the packet buffer is too small"
+            Short => "no broker message"
+            BadLength => "the frame is not its operation's length"
+            UnknownOp => "no broker message has that operation"
+            BadBool => "the fullscreen flag is neither zero nor one"
+
+# `msg` in `out`; the number of bytes written, or BufferTooSmall.
+pub fn encode_broker(msg: BrokerMessage, out: [u8]) -> Result<i64, BrokerError>
+    let need: i64 = match msg
+        Ready => READY_LEN
+        Connect(_) => CONNECT_LEN
+        Revoke(_) => REVOKE_LEN
+    if out.len < need
+        return Err(BrokerError.BufferTooSmall)
+    match msg
+        Ready => out[0] = OP_READY
+        Connect(c) =>
+            out[0] = OP_CONNECT
+            put_u32(out, 1, c.id)
+            put_u32(out, 5, (c.endpoint & 0xFFFF_FFFF) as u32)
+            put_u32(out, 9, (c.endpoint >> 32) as u32)
+            put_u32(out, 13, c.client)
+            out[17] = if c.fullscreen then 1 else 0
+        Revoke(id) =>
+            out[0] = OP_REVOKE
+            put_u32(out, 1, id)
+    Ok(need)
+
+# The message `frame` carries.
+pub fn decode_broker(frame: [u8]) -> Result<BrokerMessage, BrokerError>
+    if frame.len < 1
+        return Err(BrokerError.Short)
+    match frame[0]
+        OP_READY =>
+            if frame.len != READY_LEN
+                return Err(BrokerError.BadLength)
+            Ok(BrokerMessage.Ready)
+        OP_CONNECT =>
+            if frame.len != CONNECT_LEN
+                return Err(BrokerError.BadLength)
+            let fullscreen: bool = match frame[17]
+                0 => false
+                1 => true
+                _ => return Err(BrokerError.BadBool)
+            let lo: u64 = get_u32(frame, 5) as u64
+            let hi: u64 = get_u32(frame, 9) as u64
+            Ok(BrokerMessage.Connect(Connection {
+                id: get_u32(frame, 1),
+                endpoint: lo | (hi << 32),
+                client: get_u32(frame, 13),
+                fullscreen: fullscreen,
+            }))
+        OP_REVOKE =>
+            if frame.len != REVOKE_LEN
+                return Err(BrokerError.BadLength)
+            Ok(BrokerMessage.Revoke(get_u32(frame, 1)))
+        _ => Err(BrokerError.UnknownOp)
+
+# `msg` as one MSG_BROKER ipc message in `out`.
+pub fn put_broker(out: @&Message, msg: BrokerMessage) -> Result<(), BrokerError>
+    let payload: [u8] = @out.payload
+    let n: i64 = encode_broker(msg, payload[0..MSG_MAX_PAYLOAD])?
+    out.set_msg_type(MSG_BROKER)
+    out.set_payload_len(n)
+    Ok(())
+
+# The broker message in the first `len` payload bytes of `msg`. A message of
+# another type, or a length outside the payload, is not one.
+pub fn read_broker(msg: @Message, len: i64) -> Result<BrokerMessage, BrokerError>
+    if msg.msg_type() != MSG_BROKER
+        return Err(BrokerError.UnknownOp)
+    if len < 0 or len > MSG_MAX_PAYLOAD
+        return Err(BrokerError.BadLength)
+    let payload: [u8] = @msg.payload
+    decode_broker(payload[0..len])
+
+# Callers check the frame's length first, so `at + 3` is inside it.
+fn put_u32(out: [u8], at: i64, v: u32)
+    out[at] = (v & 0xFF) as u8
+    out[at + 1] = ((v >> 8) & 0xFF) as u8
+    out[at + 2] = ((v >> 16) & 0xFF) as u8
+    out[at + 3] = ((v >> 24) & 0xFF) as u8
+
+fn get_u32(src: [u8], at: i64) -> u32
+    (src[at] as u32) | ((src[at + 1] as u32) << 8) | ((src[at + 2] as u32) << 16) |
+        ((src[at + 3] as u32) << 24)

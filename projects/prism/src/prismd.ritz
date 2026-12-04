@@ -1,15 +1,20 @@
 # prismd: Harland's display server skeleton.
 #
-# prismd owns the GOP mapping and the input device, takes one client on the
-# channel endpoint init grants at spawn, keeps a scene of surfaces with a 4x4
-# transform each, and composites the damaged regions at a 60 Hz tick. Key and
-# pointer events go to the focused surface. The client speaks the display
-# protocol (api/display_protocol, framed by prismd/wire): it creates a
-# surface, is granted a shared buffer to draw into, attaches and commits it,
-# and receives FrameCallback and BufferRelease once it is on screen.
+# prismd owns the GOP mapping and the input device, serves one client at a
+# time, keeps a scene of surfaces with a 4x4 transform each, and composites
+# the damaged regions at a 60 Hz tick. Key and pointer events go to the
+# focused surface. The client speaks the display protocol
+# (api/display_protocol, framed by prismd/wire): it creates a surface, is
+# granted a shared buffer to draw into, attaches and commits it, and
+# receives FrameCallback and BufferRelease once it is on screen.
 #
-# init sends the endpoint's handle on stdin (prismd/handles). Spawn inherits
-# no display, so the frame comes only from the handle init granted.
+# init sends one endpoint's handle on stdin (prismd/handles). Without flags
+# that endpoint is the client's, and prismd stops when the client leaves
+# (mode=prismd). With `--broker` it is the broker channel to prism-session
+# (protocol/broker): prismd says Ready, serves whichever connection
+# prism-session hands it, and outlives every client; it stops only when the
+# broker is gone. Spawn inherits no display, so the frame comes only from
+# the handle init granted.
 
 import ritzlib.cap { CapHandle }
 import ritzlib.errno { Errno }
@@ -17,8 +22,9 @@ import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
 import ritzlib.input { input_poll, InputPoll, InputEvent, EV_KEY, KEY_RELEASE, KEY_PRESS }
-import ritzlib.ipc { Message, recv, send }
+import ritzlib.ipc { Message, recv }
 import ritzlib.option { Option }
+import ritzlib.os.pid { process_id }
 import ritzlib.result { Result }
 import ritzlib.shm { Shm, SHM_RIGHT_READ, SHM_RIGHT_WRITE }
 import ritzlib.span { Span, span_from_ptr }
@@ -32,22 +38,21 @@ import api.display_protocol {
     Welcome,
 }
 import backend.gop { Gop }
-import backend.harland_fb { gop_open, OpenError }
 import backend.scanout { Scanout }
-import prismd.handles { GrantError, read_granted }
-import prismd.outbox { Flush, Outbox, SendError, Sink, flush }
+import prismd.frame { open_frame }
+import prismd.handles { GrantError, Mode, parse_mode, read_granted }
+import prismd.outbox { Flush, Outbox, flush }
+import prismd.peers { BrokerLink, BrokerPoll, ClientEnd }
 import prismd.scene {
     Scene, SurfaceView, ROLE_TOPLEVEL, ROLE_FULLSCREEN, ROLE_POPUP, ROLE_LAYER, ROLE_CURSOR,
     composite,
 }
 import prismd.switch { SetDesktop, Switch, SwitchTo }
-import prismd.wire { Modifiers, WireError, put_server, read_client }
+import prismd.wire { Modifiers, WireError, read_client }
+import protocol.broker { BrokerMessage, Connection }
 
 # One frame per 60th of a second, the composite loop's tick.
 const FRAME_PERIOD_MS: i64 = 16
-# How long to wait for init's display grant to land after the spawn: it
-# arrives on the same CPU, a few instructions after the fork.
-const GRANT_WAIT_MS: i64 = 500
 # The widest surface edge the server allocates, in pixels; a larger request
 # is clamped to it.
 const MAX_SURFACE_EDGE: i64 = 2048
@@ -78,35 +83,13 @@ struct HeldSurface
     shm: Shm
     attached: Option<u32>       # the serial of the last Attach, until Commit
 
-# The client's end of the channel, as the outbox sends to it.
-struct ClientEnd
-    endpoint: CapHandle
-
-impl Sink for ClientEnd
-    fn deliver(self: @&ClientEnd, message: ServerMessage) -> Result<(), SendError>
-        var msg: Message = Message.new(MSG_DISPLAY)
-        match put_server(@&msg, message)
-            Ok(_) => pass
-            Err(_) =>
-                # Every message prismd builds fits a frame; one that does not
-                # is dropped rather than wedge the messages behind it.
-                print("prismd: a server message did not encode\n")
-                return Ok(())
-        match send(@self.endpoint, @msg)
-            Ok(_) => Ok(())
-            Err(e) =>
-                match e
-                    Again => Err(SendError.Full)
-                    _ =>
-                        print("prismd: send failed (errno {e.code()})\n")
-                        Err(SendError.Gone)
-
-# The server's state: what it paints into, what it paints, and the one
-# client it answers.
+# The server's state: what it paints into, what it paints, the client it
+# answers, and the broker that names that client.
 struct Server
     gop: Gop
     scene: Scene
-    client: ClientEnd
+    broker: Option<BrokerLink>      # prism-session's channel, in --broker mode
+    client: Option<ClientEnd>       # None between a broker's connections
     outbox: Outbox                  # messages the client's queue had no room for
     held: Vec<HeldSurface>
     peer: u32
@@ -122,13 +105,23 @@ struct Server
     running: bool
 
 impl Server
-    fn new(gop: Gop, endpoint: CapHandle) -> Server
+    # A server for the one client on `endpoint`; it stops when that client
+    # leaves.
+    fn direct(gop: Gop, endpoint: CapHandle) -> Server
+        Server.new(gop, None, Some(ClientEnd.direct(endpoint)))
+
+    # A server whose clients prism-session hands it on `broker`.
+    fn brokered(gop: Gop, broker: CapHandle) -> Server
+        Server.new(gop, Some(BrokerLink.new(broker)), None)
+
+    fn new(gop: Gop, broker: Option<BrokerLink>, client: Option<ClientEnd>) -> Server
         let width: i64 = gop.width()
         let height: i64 = gop.height()
         Server {
             gop: gop,
             scene: Scene.new(width, height),
-            client: ClientEnd { endpoint: endpoint },
+            broker: broker,
+            client: client,
             outbox: Outbox.new(),
             held: vec_new<HeldSurface>(),
             peer: 0,
@@ -145,12 +138,15 @@ impl Server
         }
 
     # Paint the background once, then take messages and input until the
-    # client leaves, composing only when a commit is waiting.
+    # client leaves (direct) or the broker does, composing only when a
+    # commit is waiting.
     fn run(self: @&Server)
         print("prismd: {self.gop.width()}x{self.gop.height()} at 60 Hz\n")
         composite(@&self.scene, @&self.gop)
-        print("prismd: ready, seat {SEAT}\n")
+        print("prismd: ready, seat {SEAT}, pid {process_id()}\n")
+        self.tell_broker(BrokerMessage.Ready)
         while self.running
+            self.pump_broker()
             self.pump()
             self.route_input()
             self.paint()
@@ -158,12 +154,67 @@ impl Server
             sleep_ms(FRAME_PERIOD_MS)
         print("prismd: stopped after {self.frame} frame(s)\n")
 
-    # Read every message waiting on the endpoint. Any failure but an empty
-    # queue (a closed peer is Pipe) means the client is gone.
+    # Send `message` to prism-session; nothing in direct mode.
+    fn tell_broker(self: @&Server, message: BrokerMessage)
+        match self.broker
+            Some(link) => link.tell(message)
+            None => pass
+
+    # Act on every message prism-session sent. The broker gone stops the
+    # server: no one is left to hand it a client.
+    fn pump_broker(self: @&Server)
+        let link: BrokerLink = match self.broker
+            Some(b) => b
+            None => return
+        loop
+            match link.poll()
+                BrokerPoll.Message(m) =>
+                    match m
+                        Connect(c) => self.attach_connection(@c)
+                        Revoke(id) => self.revoke_connection(id)
+                        Ready => print("prismd: a Ready from the broker is not a request\n")
+                BrokerPoll.Refused(e) => print("prismd: a broker frame refused: {e.describe()}\n")
+                BrokerPoll.Empty => return
+                BrokerPoll.Closed(e) =>
+                    print("prismd: the broker channel closed (errno {e.code()})\n")
+                    self.drop_client()
+                    self.running = false
+                    return
+
+    # Serve the connection prism-session handed over. prismd serves one
+    # client at a time, so one still held is dropped first.
+    fn attach_connection(self: @&Server, c: @Connection)
+        match self.client
+            Some(old) =>
+                print("prismd: connection {old.connection} replaced by {c.id}\n")
+                self.drop_client()
+            None => pass
+        self.client = Some(ClientEnd {
+            endpoint: CapHandle.from_packed(c.endpoint),
+            connection: c.id,
+            owner: c.client,
+            fullscreen: c.fullscreen,
+        })
+        print("prismd: connection {c.id} for pid {c.client}\n")
+
+    # prism-session withdrew connection `id`: drop it if it is the one held.
+    fn revoke_connection(self: @&Server, id: u32)
+        match self.client
+            Some(c) =>
+                if c.connection == id
+                    print("prismd: connection {id} revoked\n")
+                    self.drop_client()
+            None => pass
+
+    # Read every message waiting on the client's endpoint. Any failure but
+    # an empty queue (a closed peer is Pipe) means the client is gone.
     fn pump(self: @&Server)
+        let endpoint: CapHandle = match self.client
+            Some(c) => c.endpoint
+            None => return
         var msg: Message = Message.new(MSG_DISPLAY)
         loop
-            match recv(@self.client.endpoint, @&msg)
+            match recv(@endpoint, @&msg)
                 Ok(got) => self.dispatch(got.sender(), @msg, got.len())
                 Err(e) =>
                     if drained(e)
@@ -171,11 +222,20 @@ impl Server
                     print("prismd: the channel failed (errno {e.code()})\n")
                     self.disconnect()
                     break
+            if self.client.is_none()
+                break
 
     fn dispatch(self: @&Server, sender: u32, msg: @Message, len: i64)
         if self.peer != 0 and sender != self.peer
             print("prismd: second client {sender} refused\n")
             return
+        match self.client
+            Some(c) =>
+                if c.owner != 0 and sender != c.owner
+                    let owner: u32 = c.owner
+                    print("prismd: client {sender} refused: the connection is pid {owner}'s\n")
+                    return
+            None => return
         match read_client(msg, len)
             Ok(m) => self.handle(sender, m)
             Err(e) =>
@@ -225,6 +285,7 @@ impl Server
             None => pass
         let fullscreen: bool = match c.role
             Role.Fullscreen => true
+            Role.Layer => self.client_fullscreen()
             _ => false
         let asked_w: i64 = if fullscreen then self.gop.width() else c.width as i64
         let asked_h: i64 = if fullscreen then self.gop.height() else c.height as i64
@@ -355,15 +416,37 @@ impl Server
         if self.scene.damage_surface(held.node)
             self.pending.push(FrameCallback { surface: id, serial: serial })
 
-    # The client is gone: drop its surfaces, giving each buffer back, and
-    # stop. One client is the whole session until a broker exists.
+    # True when the client's connection lets a layer surface cover the
+    # output (the greeter's).
+    fn client_fullscreen(self: @Server) -> bool
+        match self.client
+            Some(c) => c.fullscreen
+            None => false
+
+    # The client is gone. A direct client was the whole session, so the
+    # server stops; under a broker it waits for the next connection.
     fn disconnect(self: @&Server)
+        self.drop_client()
+        print("prismd: client disconnected\n")
+        if self.broker.is_none()
+            self.running = false
+
+    # Forget the client: its surfaces leave the scene and give their buffers
+    # back, what was queued for it is dropped, and its endpoint is closed.
+    fn drop_client(self: @&Server)
         while self.held.len() > 0
             var held: HeldSurface = self.held.pop()
             let _ = self.scene.remove_surface(held.node)
             let _ = held.shm.revoke()
-        print("prismd: client disconnected\n")
-        self.running = false
+        self.pending.clear()
+        self.outbox = Outbox.new()
+        self.peer = 0
+        match self.client
+            Some(c) =>
+                let _ = c.endpoint.revoke()
+            None => pass
+        self.client = None
+        self.redraw = true
 
     # Read every key and pointer record the device has.
     fn route_input(self: @&Server)
@@ -475,7 +558,10 @@ impl Server
     # Send what the client's queue has room for. A full queue keeps the
     # rest for the next tick; a closed one means the client is gone.
     fn send_queued(self: @&Server)
-        match flush(@&self.outbox, @&self.client)
+        var client: ClientEnd = match self.client
+            Some(c) => c
+            None => return
+        match flush(@&self.outbox, @&client)
             Flush.Drained => pass
             Flush.Pending => pass
             Flush.Gone => self.disconnect()
@@ -495,29 +581,6 @@ fn scene_role(role: Role) -> u32
         Role.Layer => ROLE_LAYER
         Role.Cursor => ROLE_CURSOR
 
-# The GOP frame, waiting for init's display grant when it is not there yet.
-fn open_frame() -> Result<Gop, OpenError>
-    var waited: i64 = 0
-    loop
-        match gop_open()
-            Ok(g) => return Ok(g)
-            Err(e) =>
-                if waited < GRANT_WAIT_MS and display_denied(@e)
-                    sleep_ms(1)
-                    waited += 1
-                else
-                    return Err(e)
-
-# True when `e` is fb_map refusing for want of the display capability.
-fn display_denied(e: @OpenError) -> bool
-    match *e
-        Map(errno) =>
-            match errno
-                Perm => true
-                _ => false
-        Info(_) => false
-        Mode(_) => false
-
 fn clamp(n: i64, lo: i64, hi: i64) -> i64
     if n < lo
         return lo
@@ -526,7 +589,12 @@ fn clamp(n: i64, lo: i64, hi: i64) -> i64
     n
 
 [[target_os = "harland"]]
-pub fn main() -> i32
+pub fn main(args: Span<StrView>) -> i32
+    let mode: Mode = match parse_mode(args)
+        Some(m) => m
+        None =>
+            print("prismd: usage: prismd [--broker]\n")
+            return 1
     let gop: Gop = match open_frame()
         Ok(g) => g
         Err(e) =>
@@ -542,6 +610,8 @@ pub fn main() -> i32
                 GrantError.Read(errno) =>
                     print("prismd: no endpoint from init (errno {errno.code()})\n")
             return 1
-    var server: Server = Server.new(gop, endpoint)
+    var server: Server = match mode
+        Direct => Server.direct(gop, endpoint)
+        Broker => Server.brokered(gop, endpoint)
     server.run()
     0

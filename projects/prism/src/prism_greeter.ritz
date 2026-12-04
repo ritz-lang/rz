@@ -6,30 +6,63 @@
 # asking prism-session, and exits once it has handed off. prism-session
 # starts the session after it has reaped this process.
 #
-# Both connections are capabilities granted at spawn. prism-session cannot
-# grant either yet (`broker.io` fails the display grant, as it does for
-# prismterm), so this build has none to open: it says so and exits, and
-# prism-session, which fails the grant first, never starts it.
+# Both connections are capabilities granted at spawn: prism-session sends
+# the display connection's handle on stdin, then the auth channel's
+# (broker.io).
 
+import ritzlib.cap { CapHandle }
+import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 
-import greeter.app { GreeterApp, Greeting }
+import api.display_protocol { Role }
+import greeter.app { GreeterApp, Greeting, PortError, greet }
+import greeter.auth_port { AuthPort }
 import greeter.core { Greeter }
+import prismd.handles { read_granted }
 import session.art { SPLASH_ART, load_picture }
 import session.desk { SPLASH }
-import term.display_link { LinkError }
+import term.display_link { DisplayLink, LinkError }
+import term.endpoint { EndpointChannel, GrantedMemory, open_display_as }
 import types.picture { Picture }
+import types.rect { Size }
 
 # The size the surface is asked for; prismd's first Configure gives the
 # output's native size, and the greeter redraws at that.
 const SURFACE_W: i64 = 1280
 const SURFACE_H: i64 = 720
 
+# The greeter's display connection.
+type Link = DisplayLink<EndpointChannel, GrantedMemory>
+
+# Why the greeter could not greet.
+enum GreetError
+    Display(LinkError)      # no surface on prismd
+    NoAuth                  # no auth channel came after the display
+    Auth(PortError)         # the auth channel failed mid-login
+
+impl GreetError
+    fn describe(self: GreetError) -> StrView
+        match self
+            Display(e) => e.message()
+            NoAuth => "no auth channel: prism-session granted none"
+            Auth(e) => e.describe()
+
 # Run `app` on the display connection and auth channel prism-session granted
 # this process, until it hands off or prismd closes its surface.
-fn greet_on_display(_app: @&GreeterApp) -> Result<Greeting, LinkError>
-    Err(LinkError.NoServer)
+fn greet_on_display(app: @&GreeterApp) -> Result<Greeting, GreetError>
+    let stdin: Fd = fd_stdin()
+    let hint: Size = Size.new(SURFACE_W as u32, SURFACE_H as u32)
+    var display: Link = match open_display_as(@stdin, "prism-greeter", Role.Layer, hint)
+        Ok(d) => d
+        Err(e) => return Err(GreetError.Display(e))
+    let auth: CapHandle = match read_granted(@stdin)
+        Ok(h) => h
+        Err(_) => return Err(GreetError.NoAuth)
+    var port: AuthPort = AuthPort.new(auth)
+    match greet(app, @&display, @&port)
+        Ok(g) => Ok(g)
+        Err(e) => Err(GreetError.Auth(e))
 
 # The splash art, or its plain colour when the art can't be loaded.
 fn splash_art() -> Picture
@@ -50,5 +83,5 @@ pub fn main() -> i32
                 Greeting.Closed => 1
                 Greeting.Running => 1
         Err(e) =>
-            eprint("prism-greeter: {e.message()}\n")
+            eprint("prism-greeter: {e.describe()}\n")
             1

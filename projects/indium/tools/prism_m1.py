@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Drive the M1.5 Prism boot gate: a live shell in a `prismterm` surface.
+"""Drive the `mode=prism` boot gate: greeter, login, a live shell in a
+`prismterm` surface, and back to the greeter when the terminal exits.
 
-M1 splits the old single-process session into `prismd` (display server,
-`ARCHITECTURE_V2.md` §M1) and one fullscreen `prismterm`, started by init
-after prismd reports itself ready. This tool is the gate's driver: it boots
-the image headless, reads prismd's ready line from the serial log (the same
-line init waits on), types into the terminal through QMP, and proves the
-result by decoding the framebuffer, not by trusting a process's word.
+`mode=prism` runs the split session (`ARCHITECTURE_V2.md` §M1, §M2): init
+starts `prismd` and `prism-session`; prism-session runs `prism-greeter` on
+prismd, and once a password is accepted, the user's `prismterm`. This tool is
+the gate's driver: it boots the image headless, reads prismd's ready line
+from the serial log, types through QMP, and proves the result by decoding
+the framebuffer, not by trusting a process's word.
 
   prism_m1.py watch --qmp SOCK --serial LOG --shots DIR --timeout S \
       -- QEMU ARGV...
@@ -14,11 +15,13 @@ result by decoding the framebuffer, not by trusting a process's word.
 Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
 
   READY   prismd logs a line naming `prismd` and `ready` on the serial
-          console. init waits on the same announcement before it spawns
-          prismterm. A line that merely mentions prismd (init's "starting
+          console. A line that merely mentions prismd (init's "starting
           prismd") is not it.
-  TERM    the framebuffer decodes to a shell prompt: prismterm's surface is
-          what is on screen, not the old session's login.
+  SPLASH  the greeter's splash: the Indium art with its translucent bar.
+  GREETER the login: the art with one empty field under the bar.
+  DENIED  a wrong password leaves the login up, saying so in the field.
+  TERM    the right password brings prismterm's shell prompt: the
+          greeter is gone and the user's terminal is what is on screen.
   TAB     `ec<TAB>` completes to `echo` (AGAST #5470's path, now through
           prismd's input routing rather than the console).
   ECHO    a completed command's output appears in the framebuffer.
@@ -30,6 +33,11 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
           client that was never granted an endpoint cannot reach prismd at
           all, and its own "no display:" line on the terminal is the
           refusal.
+  LOGOUT  `exit` in the terminal ends the session and the greeter's login
+          comes back, never the console's boot log.
+  SAMEPID one prismd served both logins: one ready line, one pid, and no
+          "stopped" line.
+  RELOGIN the right password opens a new terminal with a shell prompt.
 
 `prism_m1.py selftest` exercises the ready-line parser, the PPM
 readback/decoder, the text and colour assertions, the second-client verdict
@@ -74,6 +82,24 @@ def parse_ready(text: str) -> str | None:
         if "prismd" in low and "ready" in low and "not ready" not in low and "starting" not in low:
             return line
     return None
+
+
+# prismd's ready line names its own pid: `prismd: ready, seat seat0, pid N`.
+_READY_PID = re.compile(r"prismd: ready\b.*\bpid (\d+)")
+
+
+def prismd_pids(text: str) -> list[str]:
+    """The pid each prismd ready line names, in order."""
+    return [m.group(1) for m in _READY_PID.finditer(text)]
+
+
+def one_prismd(text: str) -> str | None:
+    """The pid of the one prismd that served the whole boot: exactly one
+    ready line, naming a pid, and no prismd that stopped. None otherwise."""
+    pids = prismd_pids(text)
+    if len(pids) != 1 or "prismd: stopped" in text:
+        return None
+    return pids[0]
 
 
 def parse_second_connection(text: str) -> str | None:
@@ -237,6 +263,36 @@ class Frame:
         return best
 
 
+_ART_CACHE: "prism_session.Art | None" = None
+
+
+def _art() -> "prism_session.Art":
+    global _ART_CACHE
+    if _ART_CACHE is None:
+        _ART_CACHE = prism_session.Art()
+    return _ART_CACHE
+
+
+def _frame_face(frame: "Frame"):
+    large_at, faces = _faces()
+    return faces["LARGE" if frame.width > large_at else "SMALL"]
+
+
+def splash_shown(frame: "Frame") -> bool:
+    """The greeter's splash: the art everywhere but its translucent bar."""
+    return _art().splash_frame(frame.width, frame.height, frame.rgb, _frame_face(frame))
+
+
+def login_field(frame: "Frame") -> str | None:
+    """The login field's text when the greeter's login is on screen; None
+    when the frame is anything else."""
+    art = _art()
+    face = _frame_face(frame)
+    if not art.login_frame(frame.width, frame.height, frame.rgb, face):
+        return None
+    return art.field_line(frame.width, frame.height, frame.rgb, face)
+
+
 _FACES_CACHE: tuple[int, dict[str, tuple[int, int, dict[int, str]]]] | None = None
 
 
@@ -274,6 +330,19 @@ def selftest() -> int:
         got = parse_ready(text) is not None
         if got != want:
             print(f"FAIL: selftest ready {text!r}: got {got}, want {want}")
+            return EXIT_FAIL
+
+    pid_cases = [
+        ("prismd: ready, seat seat0, pid 7\nprismd: client connected (pid 9)\n", "7"),
+        ("prismd: ready, seat seat0, pid 7\nprismd: ready, seat seat0, pid 12\n", None),
+        ("prismd: ready, seat seat0, pid 7\nprismd: stopped after 3 frame(s)\n", None),
+        ("prismd: ready, seat seat0\n", None),
+        ("", None),
+    ]
+    for text, want in pid_cases:
+        got = one_prismd(text)
+        if got != want:
+            print(f"FAIL: selftest one prismd {text!r}: got {got}, want {want}")
             return EXIT_FAIL
 
     second_cases = [
@@ -347,7 +416,7 @@ def selftest() -> int:
         print("FAIL: selftest dark row read as red")
         return EXIT_FAIL
 
-    print("PASS: M1.5 harness selftest (ready line, readback, echo/clear/tab/colour, second connection)")
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, second connection)")
     return 0
 
 
@@ -395,6 +464,36 @@ class Watch:
         print(f"FAIL: timed out waiting for {what}")
         return None
 
+    def wait_frame(self, qmp: fbcon_screen.Qmp, what: str, predicate):
+        def check(_qmp):
+            frame = self.shot(qmp)
+            if frame is None:
+                return None
+            return frame if predicate(frame) else None
+
+        return self.wait(qmp, what, check)
+
+    def login(self, qmp: fbcon_screen.Qmp, tag: str) -> bool:
+        """At the greeter's login: a wrong password is denied, then the
+        right one brings the terminal's prompt."""
+        placeholder = _art().k.placeholder
+        denied = _art().k.denied
+        if self.wait_frame(
+            qmp, f"{tag}: the greeter's login",
+            lambda f: login_field(f) == placeholder,
+        ) is None:
+            return False
+        print(f"{tag} the login is up, one field under the bar")
+        self.send(qmp, prism_session.WRONG)
+        if self.wait_frame(
+            qmp, f"{tag}: a wrong password denied",
+            lambda f: login_field(f) == denied,
+        ) is None:
+            return False
+        print(f"DENIED {tag.lower()}: a wrong password left the login up")
+        self.send(qmp, prism_session.PASSWORD)
+        return True
+
     def wait_screen(self, qmp: fbcon_screen.Qmp, what: str, predicate):
         def check(_qmp):
             frame = self.shot(qmp)
@@ -436,6 +535,12 @@ def watch(args: argparse.Namespace) -> int:
             return EXIT_FAIL
         print(f"READY {ready.strip()}")
 
+        if state.wait_frame(qmp, "the greeter's splash", splash_shown) is None:
+            return EXIT_FAIL
+        print("SPLASH the Indium art with a translucent bar")
+
+        if not state.login(qmp, "GREETER"):
+            return EXIT_FAIL
         screen = state.wait_screen(qmp, "the prismterm shell prompt", lambda s: s.prompt_ready())
         if screen is None:
             return EXIT_FAIL
@@ -481,7 +586,20 @@ def watch(args: argparse.Namespace) -> int:
         verdict = second_verdict(_serial(serial), second.lines)
         print(f"SECOND second connection {verdict}")
 
-        print("PASS: make prism boots to a live shell in a prismterm surface")
+        state.send(qmp, prism_session.EXIT)
+        if not state.login(qmp, "LOGOUT"):
+            return EXIT_FAIL
+        pid = one_prismd(_serial(serial))
+        if pid is None:
+            print(f"FAIL: prismd did not persist across the logout: ready pids "
+                  f"{prismd_pids(_serial(serial))}")
+            return EXIT_FAIL
+        print(f"SAMEPID one prismd, pid {pid}, served both logins")
+        if state.wait_screen(qmp, "the second login's prompt", lambda s: s.prompt_ready()) is None:
+            return EXIT_FAIL
+        print("RELOGIN the right password opened a new terminal")
+
+        print("PASS: make prism boots splash, greeter, a live shell in a prismterm surface, and back to the greeter")
         return 0
     except (OSError, ConnectionError) as e:
         print(f"FAIL: QMP: {e}")

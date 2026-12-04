@@ -4,9 +4,10 @@
 # init_prism are these modes as their own /bin/init, for the boot images that
 # still install one.
 #
-# image-optional: /bin/prismd /bin/prismterm
-# The split session's pair; init starts them when the image carries them and
-# falls back to prism_session when either is absent.
+# image-optional: /bin/prismd /bin/prism-session
+# The split session's display server and session broker; init starts them
+# when the image carries them and falls back to prism_session when either is
+# absent.
 
 import ritzlib.cap {
     CapHandle, ChannelPair, channel_create, CAP_RIGHT_SEND, CAP_RIGHT_RECV,
@@ -43,10 +44,12 @@ const CAP_RIGHT_WRITE: u32 = 2
 const READY_WAIT_MS: i64 = 700
 const READY_POLL_MS: i64 = 10
 
-# How long prismterm gets to open its surface before init counts the split
-# session as up. A terminal that exits inside this window, whatever its
-# status, never reached the user, and init runs the v1 session instead.
-const CLIENT_START_WAIT_MS: i64 = 3000
+# How long prism-session gets to hear prismd's Ready and start the greeter
+# before init counts the split session as up. A broker that exits inside
+# this window never reached the user, and init runs the v1 session instead.
+const BROKER_START_WAIT_MS: i64 = 3000
+# How often init looks at the split session's two processes once it is up.
+const SUPERVISE_POLL_MS: i64 = 100
 
 # Seed init's DISPLAY handle into `cmd`'s child at seed index 0.
 fn seed_display(cmd: @&Command) -> Result<(), Errno>
@@ -98,10 +101,9 @@ fn exit_code(child: @&Child) -> Option<i32>
 
 # Wait for prismd to map the frame and start its loop. The server signals a
 # grant it could not use by exiting within its own 500 ms window; a server
-# still running after that window is up. A concrete init-facing ready
-# message is not in the v2 protocol yet (ARCHITECTURE_V2.md "M1 boot"), so
-# this liveness window is the gate; the client's Welcome is the real
-# handshake once prismterm connects.
+# still running after that window is up. prismd's Ready goes to
+# prism-session on the broker channel, not to init, so this liveness window
+# is init's gate.
 fn wait_ready(server: @&Child) -> bool
     match exit_within(server, READY_WAIT_MS)
         Some(code) =>
@@ -186,90 +188,93 @@ fn drop_pair(pair: @ChannelPair)
     let _ = pair.endpoint_a.revoke()
     let _ = pair.endpoint_b.revoke()
 
-# Run the v2 split session: prismd owns the frame and input, prismterm is
-# its one client. init brokers the channel between them because there is no
-# session broker yet (M2). True when the terminal came up and later exited
-# cleanly. False when a binary, a grant or the server's start-up window is
-# not there, or when the terminal exits inside its own start-up window or
-# with a failure status, so the caller runs the v1 session; every child
-# started here is stopped, and the channel dropped, before a false return.
-fn run_split_session() -> bool
+# Run the v2 split session until it fails or ends: prismd owns the frame
+# and input and outlives every client; prism-session is the spawn authority
+# that runs the greeter and, after a login, the user's terminal, and brings
+# the greeter back when the session ends. init gives each one end of the
+# broker channel between them and keeps neither. Returns when a binary, a
+# grant or a start-up window is missing, or when either process exits;
+# every child started here is stopped, and the channel dropped, by then.
+fn run_split_session()
     let pair: ChannelPair = match channel_create()
         Ok(p) => p
         Err(e) =>
-            print("[init_prism] no channel for the split session (errno {e.code()})\n")
-            return false
+            print("[init_prism] no broker channel for the split session (errno {e.code()})\n")
+            return
 
-    var server: Fed = match start_fed("/bin/prismd")
+    let server_args: [2]StrView = ["/bin/prismd", "--broker"]
+    var server: Fed = match start_fed_args("/bin/prismd", @server_args)
         Ok(f) => f
         Err(e) =>
             print("[init_prism] /bin/prismd did not start (errno {e.code()})\n")
             drop_pair(@pair)
-            return false
+            return
 
-    # The input device and the display are found by kind; the endpoint goes
-    # down prismd's stdin (projects/prism/src/prismd/handles).
+    # The input device and the display are found by kind; the broker's end
+    # goes down prismd's stdin (projects/prism/src/prismd/handles).
     let input: CapHandle = CapHandle.from_packed(INIT_INPUT_HANDLE)
     let display: CapHandle = CapHandle.from_packed(INIT_DISPLAY_HANDLE)
     let rights: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV
     let granted: bool = grant(input, server.child.pid(), CAP_RIGHT_READ, "input") and
         grant(display, server.child.pid(), CAP_RIGHT_WRITE, "display")
-    let handed: bool = hand_over(pair.endpoint_a, @&server, rights, "server channel")
-    if not granted or not handed
+    let handed: bool = hand_over(pair.endpoint_a, @&server, rights, "prismd's broker channel")
+    if not granted or not handed or not wait_ready(@&server.child)
         stop(@&server.child)
         drop_pair(@pair)
-        return false
+        return
 
-    if not wait_ready(@&server.child)
-        stop(@&server.child)
-        drop_pair(@pair)
-        return false
-
-    var term: Fed = match start_fed("/bin/prismterm")
+    var broker: Fed = match start_fed("/bin/prism-session")
         Ok(f) => f
         Err(e) =>
-            print("[init_prism] /bin/prismterm did not start (errno {e.code()})\n")
+            print("[init_prism] /bin/prism-session did not start (errno {e.code()})\n")
             stop(@&server.child)
             drop_pair(@pair)
-            return false
-
-    if not hand_over(pair.endpoint_b, @&term, rights, "terminal channel")
-        stop(@&term.child)
-        stop(@&server.child)
-        drop_pair(@pair)
-        return false
-
-    # The children hold the channel now; init keeps no end, so it cannot
-    # consume a message meant for the terminal and the channel closes with
-    # the last of them.
+            return
+    let what: StrView = "prism-session's broker channel"
+    let broker_handed: bool = hand_over(pair.endpoint_b, @&broker, rights, what)
+    # The children hold the channel now; init keeps no end, so the channel
+    # closes with the last of them.
     drop_pair(@pair)
+    if not broker_handed
+        stop(@&broker.child)
+        stop(@&server.child)
+        return
 
-    match exit_within(@&term.child, CLIENT_START_WAIT_MS)
+    match exit_within(@&broker.child, BROKER_START_WAIT_MS)
         Some(code) =>
-            print("[init_prism] prismterm exited {code} before its surface was up\n")
+            print("[init_prism] prism-session exited {code} before the greeter was up\n")
             stop(@&server.child)
-            return false
+            return
         None => print("[init_prism] the split session is up\n")
+    supervise(@&server.child, @&broker.child)
 
-    let clean: bool = match term.child.wait()
-        Ok(code) =>
-            print("[init_prism] prismterm exited {code}\n")
-            code == 0
-        Err(e) =>
-            print("[init_prism] lost /bin/prismterm (errno {e.code()})\n")
-            false
-    stop(@&server.child)
-    clean
+# Wait until prismd or prism-session exits, then stop the other. Neither
+# exits while the session works: prism-session brings the greeter back
+# after every logout, and prismd serves whichever client it is handed.
+fn supervise(server: @&Child, broker: @&Child)
+    loop
+        match exit_code(broker)
+            Some(code) =>
+                print("[init_prism] prism-session exited {code}\n")
+                stop(server)
+                return
+            None => pass
+        match exit_code(server)
+            Some(code) =>
+                print("[init_prism] prismd exited {code}\n")
+                stop(broker)
+                return
+            None => pass
+        sleep_ms(SUPERVISE_POLL_MS)
 
 # mode=prism: the v2 split session, with the v1 session as the fallback
-# whenever the split one does not give the user a working terminal: prismd or
-# prismterm missing from the image, a refused grant, or a terminal that fails.
-# init stays PID 1 after the session exits: its exit would power the machine
-# off, and the console takes the frame back.
+# whenever the split one fails or ends: prismd or prism-session missing from
+# the image, a refused grant, or either process exiting. init stays PID 1
+# after the session exits: its exit would power the machine off.
 pub fn prism_mode() -> i32
-    if not run_split_session()
-        print("[init_prism] the split session failed; running the v1 session\n")
-        run_session()
+    run_split_session()
+    print("[init_prism] the split session failed; running the v1 session\n")
+    run_session()
     stay_alive()
 
 # mode=prism-session: the v1 single-process session alone. The laptop stick
@@ -289,11 +294,17 @@ struct Fed
     child: Child
     feed: Fd
 
-# Spawn `path` reading its stdin from a new pipe whose write end init keeps.
+# Spawn `path` with no arguments, reading its stdin from a new pipe whose
+# write end init keeps.
 fn start_fed(path: StrView) -> Result<Fed, Errno>
-    var p: Pipe = pipe()?
     let args: [1]StrView = [path]
-    var cmd: Command = command(path, @args)
+    start_fed_args(path, @args)
+
+# Spawn `path` with `args` (args[0] is the program's name), reading its
+# stdin from a new pipe whose write end init keeps.
+fn start_fed_args(path: StrView, args: Span<StrView>) -> Result<Fed, Errno>
+    var p: Pipe = pipe()?
+    var cmd: Command = command(path, args)
     cmd.stdin_from(@p.read)
     let spawned: Result<Child, Errno> = cmd.spawn()
     let _ = p.read.close()

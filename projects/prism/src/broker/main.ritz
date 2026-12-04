@@ -1,32 +1,41 @@
 # prism-session: the only process that starts a user-session program.
 #
-# init starts it after prismd. It owns CAP_SPAWN and no display authority:
-# it reads the app registry, starts each process with the bundle the registry
-# assigns it, and revokes what it granted when the process exits. The display
-# connection itself comes from prismd's broker channel (AGAST #5555); until
-# that channel exists `broker.io` fails the grant and this process fails
-# closed rather than let a client inherit ambient authority.
+# init starts it after prismd, with the broker channel to prismd on stdin
+# (prismd/handles). It holds no display authority: prismd announces itself
+# with Ready on that channel, and every display connection this process
+# grants a child is one end of a new channel whose other end it hands
+# prismd there (`broker.io`). It reads the app registry, starts each process
+# with the bundle the registry assigns it, and revokes what it granted when
+# the process exits.
 #
-# The greeter runs first and checks its password over its auth channel
-# (`broker.auth`). The standard session starts only when the greeter has
-# handed off there and exited; a greeter that exits any other way runs
-# again, as it does when the last session process exits. A process the
-# broker started that exits is revoked and reaped before the session's
-# membership is considered again.
+# The greeter runs first and checks its password over its auth channel,
+# which this process answers (`broker.auth`). The standard session starts
+# only when the greeter has handed off there and exited; a greeter that
+# exits any other way runs again, as it does when the last session process
+# exits. A process the broker started that exits is revoked and reaped
+# before the session's membership is considered again.
 #
-# Session-control requests (launch, open) arrive on an endpoint held only by
-# session processes once the channel from #5555 carries them; the request
-# parser and the authority check are `broker.request` and `broker.session`.
+# Session-control requests (launch, open) are parsed and checked by
+# `broker.request` and `broker.session`; no channel carries them yet.
 
+import ritzlib.cap { CapHandle }
+import ritzlib.fd { Fd, fd_stdin }
+import ritzlib.option { Option }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 
-import broker.io { ProcessIo }
+import broker.auth { AuthStep }
+import broker.io { DisplayPeer, ProcessIo, await_display }
 import broker.registry { Registry, load_registry }
 import broker.session { AfterExit, Session }
+import prismd.handles { GrantError, read_granted }
+import protocol.auth { MESSAGE_SIZE }
 
 const APPS_PATH: StrView = "/etc/prism/apps.conf"
 const POLL_MS: i64 = 50
+# How long prismd has to say Ready after init hands this process the
+# broker channel. init starts prismd first, so it is normally already said.
+const DISPLAY_WAIT_MS: i64 = 3000
 
 pub fn main() -> i32
     let registry: Registry = match load_registry(APPS_PATH)
@@ -34,7 +43,11 @@ pub fn main() -> i32
         Err(e) =>
             print("prism-session: {e.describe().as_view()}\n")
             return 1
-    var session: Session<ProcessIo> = Session.new(ProcessIo.new(), registry)
+    let display: DisplayPeer = match connect_display()
+        Some(d) => d
+        None => return 1
+    print("prism-session: prismd is pid {display.pid}\n")
+    var session: Session<ProcessIo> = Session.new(ProcessIo.with_display(display), registry)
     match session.start_greeter()
         Ok(_) => pass
         Err(e) =>
@@ -42,9 +55,29 @@ pub fn main() -> i32
             return 1
     event_loop(@&session)
 
-# Collect exited children until the session cannot continue.
+# The broker channel init sent on stdin, once prismd has said Ready on it.
+fn connect_display() -> Option<DisplayPeer>
+    let stdin: Fd = fd_stdin()
+    let broker: CapHandle = match read_granted(@stdin)
+        Ok(h) => h
+        Err(e) =>
+            match e
+                GrantError.NotGranted =>
+                    print("prism-session: stdin is a terminal; init grants the broker channel\n")
+                GrantError.Read(errno) =>
+                    print("prism-session: no broker channel from init (errno {errno.code()})\n")
+            return None
+    match await_display(broker, DISPLAY_WAIT_MS)
+        Some(d) => Some(d)
+        None =>
+            print("prism-session: prismd did not say Ready\n")
+            None
+
+# Answer the greeter and collect exited children until the session cannot
+# continue.
 fn event_loop(session: @&Session<ProcessIo>) -> i32
     loop
+        serve_auth(session)
         match session.poll_exit()
             Some(pid) =>
                 if not collect(session, pid)
@@ -52,6 +85,32 @@ fn event_loop(session: @&Session<ProcessIo>) -> i32
             None =>
                 sleep_ms(POLL_MS)
 
+# Answer every auth request the greeter has sent.
+fn serve_auth(session: @&Session<ProcessIo>)
+    var frame: [MESSAGE_SIZE]u8
+    loop
+        match session.io().auth_request(@frame)
+            Some(request) =>
+                let all: [u8] = @frame
+                answer_auth(session, request.sender, all[0..request.len])
+            None => return
+
+# Answer one auth request `frame` from `sender`. A refusal gets no reply:
+# the greeter hears nothing and its login stays up.
+fn answer_auth(session: @&Session<ProcessIo>, sender: i32, frame: [u8])
+    var reply: [MESSAGE_SIZE]u8
+    let step: AuthStep = match session.auth_message(sender, frame, @reply)
+        Ok(s) => s
+        Err(refusal) =>
+            print("prism-session: auth request from {sender} refused: {refusal.describe()}\n")
+            return
+    match step
+        AuthStep.Answer(n) =>
+            let answer: [u8] = @reply
+            match session.io().auth_reply(answer[0..n])
+                Ok(_) => pass
+                Err(e) => print("prism-session: the greeter missed an answer: {e.name()}\n")
+        AuthStep.Begin => print("prism-session: the greeter handed off\n")
 # Revoke and reap the child `pid`, then start the session or the greeter
 # as the supervisor decides. False when the session cannot continue.
 fn collect(session: @&Session<ProcessIo>, pid: i32) -> bool

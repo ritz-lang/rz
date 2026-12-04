@@ -1,43 +1,218 @@
 # The production `BrokerIo`: processes through ritzlib.command, the display
 # through prismd's broker channel.
 #
-# The process half is portable and complete: a spawn starts the program with
-# the caller's stdio, the child is kept until it is reaped, and an exit is
-# noticed without blocking.
+# Every child starts with a pipe on stdin. A display grant makes a channel,
+# gives one end to prismd (and tells it with a broker Connect) and the other
+# to the child, and sends the child its handle down that pipe, the way init
+# hands prismd its endpoint (prismd/handles). A child whose bundle holds an
+# auth channel (the greeter) gets its end next, on the same pipe; this
+# process keeps the other end and answers it (`auth_request`,
+# `auth_reply`). The pipe closes after the grant, so a child waiting on it
+# never waits for a handle that is not coming.
 #
-# The display half needs the broker channel (AGAST #5555), which does not
-# exist yet: prismd cannot grant a connection, so both calls fail NoSys. The
-# session fails closed rather than start a client with ambient display
-# authority: a child whose grant failed is killed and reaped, never tracked.
+# Without a broker channel (`ProcessIo.new()`, a host test) the display
+# half fails NoSys and the session fails closed: a child whose grant failed
+# is killed and reaped, never tracked.
 
-import ritzlib.command { Child, command }
+import ritzlib.cap {
+    CapHandle, ChannelPair, channel_create, CAP_RIGHT_RECV, CAP_RIGHT_SEND,
+}
+import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, pipe }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { Message, MSG_MAX_PAYLOAD, Received, recv, send }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Span, span_from_vec }
+import ritzlib.span { Span, span_from_vec, span_of_bytes }
 import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
 
 import broker.bundle { DisplayAccess }
 import broker.session { BrokerIo }
+import protocol.auth { MSG_AUTH }
+import protocol.broker { BrokerMessage, Connection, MSG_BROKER, put_broker, read_broker }
 
-# The spawned children this process owns, until each is reaped.
+const ENDPOINT_RIGHTS: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV
+const READY_POLL_MS: i64 = 10
+
+# A child this process started, and the write end of its stdin pipe until
+# its handles have been sent.
+struct Spawned
+    child: Child
+    feed: Option<Fd>
+
+# prismd as the broker reaches it: the channel init gave this process, and
+# prismd's pid, which its Ready named.
+pub struct DisplayPeer
+    broker: CapHandle
+    pid: u32
+
+# One child being granted its bundle: its pid, the pipe its handles go down,
+# and the display connection's id.
+struct Grant
+    pid: i32
+    feed: Fd
+    id: u32
+
+# The greeter's auth channel: this process's end, and the display
+# connection it was granted with, which takes it away again.
+struct AuthLine
+    endpoint: CapHandle
+    connection: i64
+
+# One auth request: who sent it and how many bytes of the caller's frame
+# it filled.
+pub struct AuthFrame
+    sender: i32
+    len: i64
+
+# The spawned children this process owns, until each is reaped, and the
+# display it grants them connections to.
 pub struct ProcessIo
-    children: Vec<Child>
-
+    children: Vec<Spawned>
+    display: Option<DisplayPeer>
+    next_connection: u32
+    auth: Option<AuthLine>
 
 impl ProcessIo
-    # An io with no children.
+    # An io with no children and no display: every display grant fails NoSys.
     pub fn new() -> ProcessIo
-        ProcessIo { children: vec_new<Child>() }
+        ProcessIo.over(None)
+
+    # An io that grants its children connections to `display`.
+    pub fn with_display(display: DisplayPeer) -> ProcessIo
+        ProcessIo.over(Some(display))
+
+    fn over(display: Option<DisplayPeer>) -> ProcessIo
+        ProcessIo { children: vec_new<Spawned>(), display: display, next_connection: 0, auth: None }
+
+    # The next auth request the greeter sent, copied into `frame`; None when
+    # there is none, or no greeter holds a channel.
+    pub fn auth_request(self: @&ProcessIo, frame: [u8]) -> Option<AuthFrame>
+        let line: AuthLine = match self.auth
+            Some(a) => a
+            None => return None
+        var msg: Message = Message.new(MSG_AUTH)
+        let got: Received = match recv(@line.endpoint, @&msg)
+            Ok(r) => r
+            Err(_) => return None
+        let n: i64 = got.len()
+        if msg.msg_type() != MSG_AUTH or n < 0 or n > frame.len or n > MSG_MAX_PAYLOAD
+            return None
+        for i in 0..n
+            frame[i] = msg.payload[i]
+        Some(AuthFrame { sender: got.sender() as i32, len: n })
+
+    # Send `reply` to the greeter on its auth channel.
+    pub fn auth_reply(self: @&ProcessIo, reply: [u8]) -> Result<(), Errno>
+        let line: AuthLine = match self.auth
+            Some(a) => a
+            None => return Err(Errno.Pipe)
+        if reply.len > MSG_MAX_PAYLOAD
+            return Err(Errno.Inval)
+        var msg: Message = Message.new(MSG_AUTH)
+        for i in 0..reply.len
+            msg.payload[i] = reply[i]
+        msg.set_payload_len(reply.len)
+        send(@line.endpoint, @msg)
 
     # The index of the child with `pid`, or None.
     fn slot(self: @&ProcessIo, pid: i32) -> Option<i64>
         for i in 0..self.children.len()
-            let child: @Child = @self.children[i]
-            if child.pid() == pid
+            let spawned: @Spawned = @self.children[i]
+            if spawned.child.pid() == pid
                 return Some(i)
         None
+
+    # Tell prismd `message` on the broker channel.
+    fn tell(self: @&ProcessIo, display: @DisplayPeer, message: BrokerMessage) -> Result<(), Errno>
+        var msg: Message = Message.new(MSG_BROKER)
+        match put_broker(@&msg, message)
+            Ok(_) => send(@display.broker, @msg)
+            Err(_) => Err(Errno.Inval)
+
+    # Everything `access` grants the child `pid` on `feed`, as connection
+    # `id`: the display connection, then the auth channel if it holds one.
+    # A failed auth grant withdraws the display connection too.
+    fn grant_bundle(
+        self: @&ProcessIo, display: @DisplayPeer, grant: @Grant, access: @DisplayAccess
+    ) -> Result<(), Errno>
+        self.grant_display(display, grant, access.fullscreen)?
+        if not access.auth
+            return Ok(())
+        match self.grant_auth(grant)
+            Ok(_) => Ok(())
+            Err(e) =>
+                let _ = self.tell(display, BrokerMessage.Revoke(grant.id))
+                Err(e)
+
+    # Give `display` and the child one end each of a new channel, register
+    # it with prismd, and send the child its handle. This process keeps no
+    # end.
+    fn grant_display(
+        self: @&ProcessIo, display: @DisplayPeer, grant: @Grant, fullscreen: bool
+    ) -> Result<(), Errno>
+        let pair: ChannelPair = channel_create()?
+        let granted: Result<(), Errno> = self.hand_pair(display, @pair, grant, fullscreen)
+        let _ = pair.endpoint_a.revoke()
+        let _ = pair.endpoint_b.revoke()
+        granted
+
+    fn hand_pair(
+        self: @&ProcessIo,
+        display: @DisplayPeer,
+        pair: @ChannelPair,
+        grant: @Grant,
+        fullscreen: bool
+    ) -> Result<(), Errno>
+        let server_end: CapHandle = pair.endpoint_a.grant(display.pid, ENDPOINT_RIGHTS)?
+        let connection: Connection = Connection {
+            id: grant.id,
+            endpoint: server_end.packed(),
+            client: grant.pid as u32,
+            fullscreen: fullscreen,
+        }
+        self.tell(display, BrokerMessage.Connect(connection))?
+        match hand_end(@pair.endpoint_b, grant)
+            Ok(_) => Ok(())
+            Err(e) =>
+                let _ = self.tell(display, BrokerMessage.Revoke(grant.id))
+                Err(e)
+
+    # Give the child an auth channel and keep this process's end, tied to
+    # the child's display connection.
+    fn grant_auth(self: @&ProcessIo, grant: @Grant) -> Result<(), Errno>
+        let pair: ChannelPair = channel_create()?
+        let sent: Result<(), Errno> = hand_end(@pair.endpoint_b, grant)
+        let _ = pair.endpoint_b.revoke()
+        match sent
+            Ok(_) =>
+                self.drop_auth()
+                let connection: i64 = grant.id as i64
+                self.auth = Some(AuthLine { endpoint: pair.endpoint_a, connection: connection })
+                Ok(())
+            Err(e) =>
+                let _ = pair.endpoint_a.revoke()
+                Err(e)
+
+    fn drop_auth(self: @&ProcessIo)
+        match self.auth
+            Some(line) =>
+                let _ = line.endpoint.revoke()
+            None => pass
+        self.auth = None
+
+    # Close the child's stdin pipe: it has every handle it will get.
+    fn close_feed(self: @&ProcessIo, slot: i64)
+        let p: *Spawned = self.children.get_ptr(slot)
+        let spawned: @&Spawned = @&*p
+        match spawned.feed
+            Some(f) =>
+                var fd: Fd = f
+                let _ = fd.close()
+            None => pass
+        spawned.feed = None
 
 impl BrokerIo for ProcessIo
     fn spawn(self: @&ProcessIo, program: StrView, args: Span<StrView>) -> Result<i32, Errno>
@@ -47,33 +222,64 @@ impl BrokerIo for ProcessIo
         for i in 0..args.len()
             if not argv.push(args.get(i))
                 return Err(Errno.NoMem)
-        let cmd: Command = command(program, span_from_vec(@argv))
-        let child: Child = cmd.spawn()?
+        var p: Pipe = pipe()?
+        var cmd: Command = command(program, span_from_vec(@argv))
+        cmd.stdin_from(@p.read)
+        let spawned: Result<Child, Errno> = cmd.spawn()
+        let _ = p.read.close()
+        let child: Child = match spawned
+            Ok(c) => c
+            Err(e) =>
+                let _ = p.write.close()
+                return Err(e)
         let pid: i32 = child.pid()
-        if not self.children.push(child)
+        if not self.children.push(Spawned { child: child, feed: Some(p.write) })
             return Err(Errno.NoMem)
         Ok(pid)
 
-    fn connect_display(self: @&ProcessIo, _pid: i32, _access: @DisplayAccess) -> Result<i64, Errno>
-        Err(Errno.NoSys)
+    fn connect_display(self: @&ProcessIo, pid: i32, access: @DisplayAccess) -> Result<i64, Errno>
+        let display: DisplayPeer = match self.display
+            Some(d) => d
+            None => return Err(Errno.NoSys)
+        let slot: i64 = match self.slot(pid)
+            Some(s) => s
+            None => return Err(Errno.Srch)
+        let feed: Fd = match self.children[slot].feed
+            Some(f) => f
+            None => return Err(Errno.BadF)
+        self.next_connection += 1
+        let grant: Grant = Grant { pid: pid, feed: feed, id: self.next_connection }
+        let granted: Result<(), Errno> = self.grant_bundle(@display, @grant, access)
+        self.close_feed(slot)
+        granted?
+        Ok(grant.id as i64)
 
-    fn revoke_display(self: @&ProcessIo, _connection: i64) -> Result<(), Errno>
-        Err(Errno.NoSys)
+    fn revoke_display(self: @&ProcessIo, connection: i64) -> Result<(), Errno>
+        let display: DisplayPeer = match self.display
+            Some(d) => d
+            None => return Err(Errno.NoSys)
+        match self.auth
+            Some(line) =>
+                if line.connection == connection
+                    self.drop_auth()
+            None => pass
+        self.tell(@display, BrokerMessage.Revoke(connection as u32))
 
     fn kill(self: @&ProcessIo, pid: i32) -> Result<(), Errno>
         match self.slot(pid)
             Some(i) =>
-                let child: @Child = @self.children[i]
-                child.kill()
+                let spawned: @Spawned = @self.children[i]
+                spawned.child.kill()
             None => Err(Errno.Srch)
 
     fn reap(self: @&ProcessIo, pid: i32) -> Result<(), Errno>
         let i: i64 = match self.slot(pid)
             Some(slot) => slot
             None => return Err(Errno.Srch)
-        let p: *Child = self.children.get_ptr(i)
-        let child: @&Child = @&*p
-        let waited: Result<i32, Errno> = child.wait()
+        self.close_feed(i)
+        let p: *Spawned = self.children.get_ptr(i)
+        let spawned: @&Spawned = @&*p
+        let waited: Result<i32, Errno> = spawned.child.wait()
         self.children.remove_at(i)
         match waited
             Ok(_) => Ok(())
@@ -81,13 +287,43 @@ impl BrokerIo for ProcessIo
 
     fn poll_exit(self: @&ProcessIo) -> Option<i32>
         for i in 0..self.children.len()
-            let p: *Child = self.children.get_ptr(i)
-            let child: @&Child = @&*p
-            match child.try_wait()
+            let p: *Spawned = self.children.get_ptr(i)
+            let spawned: @&Spawned = @&*p
+            match spawned.child.try_wait()
                 Ok(exit) =>
                     match exit
-                        Some(_) => return Some(child.pid())
+                        Some(_) => return Some(spawned.child.pid())
                         None => pass
                 # Not readable yet: the next poll asks again.
                 Err(_) => pass
         None
+
+# Grant `end` to the child and send it the handle it landed at.
+fn hand_end(end: @CapHandle, grant: @Grant) -> Result<(), Errno>
+    let landed: CapHandle = end.grant(grant.pid as u32, ENDPOINT_RIGHTS)?
+    send_handle(@grant.feed, landed)
+
+# Send `handle` down `feed` as the packed u64 prismd/handles reads.
+fn send_handle(feed: @Fd, handle: CapHandle) -> Result<(), Errno>
+    var packed: u64 = handle.packed()
+    feed.write_all(span_of_bytes<u64>(@&packed))
+
+# prismd's Ready on `broker`, within `window_ms`: the display peer it names.
+# None when prismd says nothing in time or sends something else first.
+pub fn await_display(broker: CapHandle, window_ms: i64) -> Option<DisplayPeer>
+    var msg: Message = Message.new(MSG_BROKER)
+    for _ in 0..window_ms / READY_POLL_MS
+        match recv(@broker, @&msg)
+            Ok(got) => return ready_from(broker, @msg, got)
+            Err(_) => sleep_ms(READY_POLL_MS)
+    None
+
+# The display peer when `msg` is prismd's Ready; None for anything else.
+fn ready_from(broker: CapHandle, msg: @Message, got: Received) -> Option<DisplayPeer>
+    match read_broker(msg, got.len())
+        Ok(m) =>
+            match m
+                Ready => Some(DisplayPeer { broker: broker, pid: got.sender() })
+                Connect(_) => None
+                Revoke(_) => None
+        Err(_) => None

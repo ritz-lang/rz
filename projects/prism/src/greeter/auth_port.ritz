@@ -1,0 +1,88 @@
+# greeter/auth_port: the greeter's end of the auth channel, as its
+# `SessionPort`.
+#
+# prism-session grants the channel at spawn and sends its handle on stdin
+# after the display connection's (broker.io). A request is one MSG_AUTH
+# message (protocol.auth); prism-session answers an Authenticate within its
+# poll interval, so the greeter waits a bounded time for each answer rather
+# than hanging on a session that has gone.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.ipc { Message, MSG_MAX_PAYLOAD, Received, recv, send }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+
+import greeter.app { PortError, SessionPort }
+import protocol.auth { MSG_AUTH, MESSAGE_SIZE, Reply, Request, decode_reply, encode_request }
+
+# How long the greeter waits for prism-session's answer, in 1 ms turns.
+const ANSWER_TRIES: i64 = 5000
+
+# The auth channel prism-session granted this process.
+pub struct AuthPort
+    endpoint: CapHandle
+
+impl AuthPort
+    pub fn new(endpoint: CapHandle) -> AuthPort
+        AuthPort { endpoint: endpoint }
+
+    # Send `request` as one auth message.
+    fn ask(self: @AuthPort, request: Request) -> Result<(), PortError>
+        var frame: [MESSAGE_SIZE]u8
+        let n: i64 = match encode_request(request, @frame)
+            Ok(n) => n
+            Err(_) => return Err(PortError.Send)
+        if n > MSG_MAX_PAYLOAD
+            return Err(PortError.Send)
+        var msg: Message = Message.new(MSG_AUTH)
+        for i in 0..n
+            msg.payload[i] = frame[i]
+        msg.set_payload_len(n)
+        match send(@self.endpoint, @msg)
+            Ok(_) => Ok(())
+            Err(e) => Err(port_error(e, PortError.Send))
+
+    # prism-session's answer, within ANSWER_TRIES turns.
+    fn answer(self: @AuthPort) -> Result<bool, PortError>
+        var msg: Message = Message.new(MSG_AUTH)
+        for _ in 0..ANSWER_TRIES
+            match recv(@self.endpoint, @&msg)
+                Ok(got) => return decode_answer(@msg, got)
+                Err(e) =>
+                    match e
+                        Again => sleep_ms(1)
+                        _ => return Err(port_error(e, PortError.Receive))
+        Err(PortError.Receive)
+
+impl SessionPort for AuthPort
+    fn authenticate(self: @&AuthPort, password: StrView) -> Result<bool, PortError>
+        self.ask(Request.Authenticate { password: password })?
+        self.answer()
+
+    fn begin_session(self: @&AuthPort) -> Result<(), PortError>
+        self.ask(Request.BeginSession)
+
+    fn close(self: @&AuthPort) -> Result<(), PortError>
+        match self.endpoint.revoke()
+            Ok(_) => Ok(())
+            Err(_) => Err(PortError.Closed)
+
+# The accepted flag of the Answer in `msg`; anything else is no answer.
+fn decode_answer(msg: @Message, got: Received) -> Result<bool, PortError>
+    let n: i64 = got.len()
+    if msg.msg_type() != MSG_AUTH or n < 0 or n > MSG_MAX_PAYLOAD
+        return Err(PortError.Receive)
+    let payload: [u8] = @msg.payload
+    match decode_reply(payload[0..n])
+        Ok(reply) =>
+            match reply
+                Answer { accepted } => Ok(accepted)
+        Err(_) => Err(PortError.Receive)
+
+# A channel failure as the greeter reports it: a closed peer is Closed.
+fn port_error(e: Errno, otherwise: PortError) -> PortError
+    match e
+        Pipe => PortError.Closed
+        _ => otherwise

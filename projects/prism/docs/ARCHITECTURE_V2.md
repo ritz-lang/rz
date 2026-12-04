@@ -128,26 +128,34 @@ mints a bundle, and it hands the greeter a different, disjoint one. A
 per-user credential service (`authd`, hashed credentials) replaces the
 single built-in account later without changing this boundary.
 
-### M1 boot: init brokers the one connection
+### Boot: the broker channel
 
-Until `prism-session` exists (M2), `init` is the broker:
+`init` never brokers a client. It joins `prismd` and `prism-session` with
+one channel, the **broker channel** (`protocol/broker`), and keeps
+neither end:
 
-1. `mode=prism` starts `/bin/prismd`.
-2. `init` grants its bootstrap INPUT handle, then its DISPLAY handle, then
-   one end of a channel pair. The order fixes the child's handle table;
-   `prismd` names the resulting handles as its input, frame and client
-   endpoint.
-3. `init` waits for the server. `prismd` exits within its 500 ms display
-   grant window if a grant did not land, so a server still running after
-   that window is up. There is no init-facing `Ready` message in the
-   protocol yet; the client's `Welcome` is the real handshake.
-4. `init` starts `/bin/prismterm` and grants it the other channel end as
-   its display connection, then drops both of its own ends.
-5. If either binary, a grant or the server's start-up window is missing,
-   `init` stops what it started and runs the v1 single-process
-   `/bin/prism_session` instead. `mode=prism-session` selects that session
-   directly, which is what the laptop image keeps booting while v2
-   matures.
+1. `mode=prism` starts `/bin/prismd --broker`, grants it the bootstrap
+   INPUT and DISPLAY handles, and sends it one end of the broker channel
+   on its stdin pipe (`prismd/handles`). A server still running after its
+   500 ms display-grant window is up.
+2. `init` starts `/bin/prism-session` and sends it the other end the same
+   way. `prismd` says `Ready` on the channel; its sender pid is how
+   `prism-session` learns whom to grant connection ends to.
+3. For each child, `prism-session` creates a channel, grants one end to
+   `prismd` and sends `Connect { connection, endpoint, client, fullscreen }`
+   on the broker channel, grants the other end to the child, and sends the
+   child its handle down the child's stdin pipe. The greeter's auth channel
+   follows on the same pipe. `Revoke { connection }` withdraws one.
+4. `prismd` serves one connection at a time and outlives every client: a
+   client that leaves takes its surfaces with it, and `prismd` waits for
+   the next `Connect`. It stops only when the broker channel closes.
+5. `init` supervises the pair. If either binary, a grant or a start-up
+   window is missing, or either process exits, `init` stops the other and
+   runs the v1 single-process `/bin/prism_session` instead.
+   `mode=prism-session` selects that session directly, which is what the
+   laptop image keeps booting while v2 matures. `mode=prismd` runs
+   `prismd` without `--broker`: its one client is `init`'s, and it stops
+   when that client leaves.
 
 M0.3 (#5550) will remove ambient DISPLAY inheritance; the grant order above
 does not change, only the indices the children derive from it.
