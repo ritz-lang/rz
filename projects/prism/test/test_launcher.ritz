@@ -1,0 +1,400 @@
+# The launcher: a resident floating layer over the workspace.
+#
+# It maps and unmaps in one frame without asking the session for anything,
+# holds the keyboard while it is up, and hands Enter's choice to
+# prism-session as a launch request. The session here is a mock: the launcher
+# has no spawn authority, so a launch is a recorded request and a refusal.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import backend.scanout { RamFrame }
+import input.chords { Dispatch, GrabTable }
+import protocol.event { KeyCode, Modifiers }
+import session.font { Face, blend, face_for, paint_glyph, paint_text }
+import types.id { SurfaceId }
+import types.rect { Rect }
+import wm.launcher {
+    KeyOutcome, LaunchError, LaunchHost, LaunchItem, LaunchRequest, Launcher,
+    LAUNCHER_BORDER, LAUNCHER_FIELD, LAUNCHER_PANEL, LAUNCHER_SELECTED,
+    launcher_key, launcher_paint, panel_rect,
+}
+
+const WORKSPACE: u32 = 0x00112233
+
+# prism-session as the launcher sees it: it records every launch request and
+# can refuse the next one. The launcher never starts a process itself.
+struct MockSession
+    launched: Vec<String>
+    attempts: i64
+    refuse: Option<LaunchError>
+
+impl MockSession
+    fn new() -> MockSession
+        MockSession { launched: vec_new<String>(), attempts: 0, refuse: None }
+
+    # The command of the most recent request, or the empty view.
+    fn last_command(self: @&MockSession) -> StrView
+        if self.launched.len() == 0
+            return ""
+        let at: i64 = self.launched.len() - 1
+        self.launched[at].as_view()
+
+impl LaunchHost for MockSession
+    fn launch(self: @&MockSession, request: @LaunchRequest) -> Result<(), LaunchError>
+        self.attempts += 1
+        match self.refuse
+            Some(e) => Err(e)
+            None =>
+                self.launched.push(String.from(request.command()))
+                Ok(())
+
+# The three results a search answers with.
+fn items_three() -> Vec<LaunchItem>
+    var items: Vec<LaunchItem> = vec_new<LaunchItem>()
+    items.push(LaunchItem.new("Terminal", "prismterm"))
+    items.push(LaunchItem.new("Doom", "doom"))
+    items.push(LaunchItem.new("Files", "prism-files"))
+    items
+
+# A launcher that is up on surface 7.
+[[test_helper]]
+fn shown(host: @&MockSession) -> Launcher
+    var l: Launcher = Launcher.new(SurfaceId.new(7))
+    l.show()
+    assert l.is_visible(), "the launcher is up"
+    l
+
+# The selected row, failing the calling test when nothing is selected.
+[[test_helper]]
+fn selection_of(l: @Launcher) -> i64
+    match l.selected()
+        Some(i) => i
+        None =>
+            assert false, "a result is selected"
+            -1
+
+# Feed a run of unmodified keys to the launcher.
+[[test_helper]]
+fn type_keys(l: @&Launcher, host: @&MockSession, keys: [KeyCode])
+    for key in keys
+        let _out: KeyOutcome = launcher_key(l, host, key, Modifiers.none())
+
+[[test]]
+fn test_launcher_starts_hidden_and_maps_in_one_frame() -> i32
+    var host: MockSession = MockSession.new()
+    var l: Launcher = Launcher.new(SurfaceId.new(7))
+    assert l.surface().raw() == 7, "the surface the session granted"
+    assert not l.is_visible(), "the launcher starts down"
+    assert not l.grabs_keyboard(), "and holds no keyboard"
+    let shown_now: bool = l.toggle()
+    assert shown_now, "Alt+` maps it"
+    assert l.is_visible(), "it is up in this frame"
+    assert l.grabs_keyboard(), "the keyboard follows it up"
+    assert host.attempts == 0, "mapping asks the session for nothing"
+    let hidden_now: bool = l.toggle()
+    assert not hidden_now, "Alt+` again unmaps it"
+    assert not l.is_visible(), "it is down in this frame"
+    0
+
+[[test]]
+fn test_alt_grave_toggles_the_launcher() -> i32
+    var table: GrabTable = GrabTable.default()
+    var l: Launcher = Launcher.new(SurfaceId.new(7))
+    match table.press(KeyCode.Grave, Modifiers.none().with_alt(), false)
+        Dispatch.Grab(action) =>
+            assert l.handle_chord(action), "the chord is the launcher's"
+            assert l.is_visible(), "Alt+` maps the launcher"
+        Dispatch.Swallow =>
+            assert false, "Alt+` is a grabbed chord"
+        Dispatch.Pass =>
+            assert false, "Alt+` is a grabbed chord"
+    0
+
+[[test]]
+fn test_show_and_dismiss_are_immediate() -> i32
+    var l: Launcher = Launcher.new(SurfaceId.new(9))
+    l.show()
+    assert l.is_visible(), "show maps in this frame"
+    l.dismiss()
+    assert not l.is_visible(), "dismiss unmaps in this frame"
+    0
+
+[[test]]
+fn test_esc_dismisses_the_launcher() -> i32
+    var host: MockSession = MockSession.new()
+    var l: Launcher = shown(@&host)
+    match launcher_key(@&l, @&host, KeyCode.Escape, Modifiers.none())
+        KeyOutcome.Dismissed => pass
+        _ =>
+            assert false, "Escape dismisses"
+    assert not l.is_visible(), "the launcher is down"
+    assert host.attempts == 0, "dismissing launches nothing"
+    0
+
+[[test]]
+fn test_a_click_outside_dismisses_and_a_click_inside_does_not() -> i32
+    var host: MockSession = MockSession.new()
+    var l: Launcher = shown(@&host)
+    let screen: Rect = Rect.new(0, 0, 800, 600)
+    let panel: Rect = panel_rect(l.result_count(), screen)
+    let inside_x: i64 = panel.left() as i64 + 4
+    let inside_y: i64 = panel.top() as i64 + 4
+    assert not l.click(inside_x, inside_y, screen), "a click in the panel keeps it"
+    assert l.is_visible(), "the launcher stays up"
+    assert l.click(5, 5, screen), "a click outside dismisses"
+    assert not l.is_visible(), "the launcher is down"
+    0
+
+[[test]]
+fn test_typing_goes_to_the_field_only_while_up() -> i32
+    var host: MockSession = MockSession.new()
+    var l: Launcher = Launcher.new(SurfaceId.new(7))
+    match launcher_key(@&l, @&host, KeyCode.A, Modifiers.none())
+        KeyOutcome.Passed => pass
+        _ =>
+            assert false, "a hidden launcher passes keys through"
+    assert l.query().eq(""), "nothing is typed while down"
+    l.show()
+    let keys: [4]KeyCode = [KeyCode.D, KeyCode.O, KeyCode.O, KeyCode.M]
+    type_keys(@&l, @&host, @keys)
+    assert l.query().eq("doom"), "the field holds what was typed"
+    match launcher_key(@&l, @&host, KeyCode.A, Modifiers.none())
+        KeyOutcome.Consumed => pass
+        _ =>
+            assert false, "the grab takes every key while up"
+    0
+
+[[test]]
+fn test_shift_types_the_upper_case_letter() -> i32
+    var host: MockSession = MockSession.new()
+    var l: Launcher = shown(@&host)
+    let _out: KeyOutcome = launcher_key(@&l, @&host, KeyCode.A,
+                                        Modifiers.none().with_shift())
+    assert l.query().eq("A"), "Shift is part of the typed character"
+    0
+
+[[test]]
+fn test_backspace_rubs_out_the_last_character() -> i32
+    var host: MockSession = MockSession.new()
+    var l: Launcher = shown(@&host)
+    let keys: [2]KeyCode = [KeyCode.A, KeyCode.B]
+    type_keys(@&l, @&host, @keys)
+    let _gone: KeyOutcome = launcher_key(@&l, @&host, KeyCode.Backspace,
+                                         Modifiers.none())
+    assert l.query().eq("a"), "one character is removed"
+    0
+
+[[test]]
+fn test_up_and_down_move_the_selection_and_wrap() -> i32
+    var host: MockSession = MockSession.new()
+    var l: Launcher = shown(@&host)
+    l.set_results(items_three())
+    assert l.result_count() == 3, "three results"
+    assert selection_of(@&l) == 0, "the first row starts selected"
+    let _d1: KeyOutcome = launcher_key(@&l, @&host, KeyCode.Down, Modifiers.none())
+    assert selection_of(@&l) == 1, "Down moves one row"
+    let _d2: KeyOutcome = launcher_key(@&l, @&host, KeyCode.Down, Modifiers.none())
+    assert selection_of(@&l) == 2, "Down moves again"
+    let _d3: KeyOutcome = launcher_key(@&l, @&host, KeyCode.Down, Modifiers.none())
+    assert selection_of(@&l) == 0, "Down wraps to the first row"
+    let _u1: KeyOutcome = launcher_key(@&l, @&host, KeyCode.Up, Modifiers.none())
+    assert selection_of(@&l) == 2, "Up wraps to the last row"
+    0
+
+[[test]]
+fn test_enter_sends_the_selected_command_to_the_session() -> i32
+    var host: MockSession = MockSession.new()
+    var l: Launcher = shown(@&host)
+    l.set_results(items_three())
+    let _down: KeyOutcome = launcher_key(@&l, @&host, KeyCode.Down, Modifiers.none())
+    match launcher_key(@&l, @&host, KeyCode.Enter, Modifiers.none())
+        KeyOutcome.Launched => pass
+        _ =>
+            assert false, "Enter launches"
+    assert host.attempts == 1, "one launch request"
+    assert host.last_command().eq("doom"), "the selected result's command"
+    assert not l.is_visible(), "the launcher closes after Enter"
+    0
+
+[[test]]
+fn test_enter_without_results_runs_the_command_line() -> i32
+    var host: MockSession = MockSession.new()
+    var l: Launcher = shown(@&host)
+    let keys: [4]KeyCode = [KeyCode.D, KeyCode.O, KeyCode.O, KeyCode.M]
+    type_keys(@&l, @&host, @keys)
+    match launcher_key(@&l, @&host, KeyCode.Enter, Modifiers.none())
+        KeyOutcome.Launched => pass
+        _ =>
+            assert false, "Enter launches"
+    assert host.attempts == 1, "one launch request"
+    assert host.last_command().eq("doom"), "the typed command line"
+    0
+
+[[test]]
+fn test_enter_on_an_empty_field_sends_nothing() -> i32
+    var host: MockSession = MockSession.new()
+    var l: Launcher = shown(@&host)
+    match launcher_key(@&l, @&host, KeyCode.Enter, Modifiers.none())
+        KeyOutcome.Consumed => pass
+        _ =>
+            assert false, "an empty field asks for nothing"
+    assert host.attempts == 0, "no request"
+    assert l.is_visible(), "the field stays up"
+    0
+
+[[test]]
+fn test_a_refused_launch_keeps_the_launcher_up() -> i32
+    var host: MockSession = MockSession.new()
+    host.refuse = Some(LaunchError.Refused)
+    var l: Launcher = shown(@&host)
+    let keys: [1]KeyCode = [KeyCode.X]
+    type_keys(@&l, @&host, @keys)
+    match launcher_key(@&l, @&host, KeyCode.Enter, Modifiers.none())
+        KeyOutcome.Refused(e) =>
+            assert e == LaunchError.Refused, "the refusal"
+        _ =>
+            assert false, "the refusal is reported"
+    assert host.attempts == 1, "the request was made"
+    assert l.is_visible(), "a refused launch keeps the field up"
+    0
+
+[[test]]
+fn test_an_unavailable_program_is_refused_and_keeps_the_launcher_up() -> i32
+    var host: MockSession = MockSession.new()
+    host.refuse = Some(LaunchError.Unavailable)
+    var l: Launcher = shown(@&host)
+    let keys: [1]KeyCode = [KeyCode.X]
+    type_keys(@&l, @&host, @keys)
+    match launcher_key(@&l, @&host, KeyCode.Enter, Modifiers.none())
+        KeyOutcome.Refused(e) =>
+            assert e == LaunchError.Unavailable, "the reason"
+        _ =>
+            assert false, "the refusal is reported"
+    assert l.is_visible(), "the field stays up for another try"
+    0
+
+[[test]]
+fn test_a_hidden_launcher_paints_nothing() -> i32
+    var host: MockSession = MockSession.new()
+    var l: Launcher = Launcher.new(SurfaceId.new(7))
+    var frame: RamFrame = RamFrame.new(320, 200)
+    frame.fill_rect(0, 0, 320, 200, WORKSPACE)
+    let before: u32 = frame.digest()
+    launcher_paint(@l, @&frame)
+    assert frame.digest() == before, "a launcher that is down leaves the frame"
+    0
+
+[[test]]
+fn test_a_mapped_launcher_paints_its_panel_over_the_workspace() -> i32
+    var host: MockSession = MockSession.new()
+    var l: Launcher = shown(@&host)
+    var frame: RamFrame = RamFrame.new(320, 200)
+    frame.fill_rect(0, 0, 320, 200, WORKSPACE)
+    launcher_paint(@l, @&frame)
+    let screen: Rect = Rect.new(0, 0, 320, 200)
+    let panel: Rect = panel_rect(l.result_count(), screen)
+    let left: i64 = panel.left() as i64
+    let top: i64 = panel.top() as i64
+    assert frame.pixel(left, top) == LAUNCHER_BORDER, "the panel's rim"
+    assert frame.pixel(left + 2, top + 2) == LAUNCHER_FIELD, "the field's background"
+    assert frame.pixel(0, 0) == WORKSPACE, "the workspace around it is untouched"
+    0
+
+[[test]]
+fn test_the_selected_result_is_highlighted() -> i32
+    var host: MockSession = MockSession.new()
+    var l: Launcher = shown(@&host)
+    l.set_results(items_three())
+    var frame: RamFrame = RamFrame.new(320, 200)
+    frame.fill_rect(0, 0, 320, 200, WORKSPACE)
+    launcher_paint(@l, @&frame)
+    let screen: Rect = Rect.new(0, 0, 320, 200)
+    let panel: Rect = panel_rect(l.result_count(), screen)
+    let right: i64 = panel.left() as i64 + panel.width as i64 - 4
+    let first_row: i64 = panel.top() as i64 + 1 + 52
+    let second_row: i64 = first_row + 36
+    assert frame.pixel(right, first_row + 4) == LAUNCHER_SELECTED, "row 0 is selected"
+    assert frame.pixel(right, second_row + 4) == LAUNCHER_PANEL, "row 1 is not"
+    0
+
+[[test]]
+fn test_typing_changes_the_painted_launcher() -> i32
+    var host: MockSession = MockSession.new()
+    var l: Launcher = shown(@&host)
+    var frame: RamFrame = RamFrame.new(320, 200)
+    frame.fill_rect(0, 0, 320, 200, WORKSPACE)
+    launcher_paint(@l, @&frame)
+    let before: u32 = frame.digest()
+    let _typed: KeyOutcome = launcher_key(@&l, @&host, KeyCode.A, Modifiers.none())
+    launcher_paint(@l, @&frame)
+    assert frame.digest() != before, "the typed glyph reaches the frame"
+    0
+
+[[test]]
+fn test_a_launch_item_keeps_its_label_and_command() -> i32
+    let item: LaunchItem = LaunchItem.new("Terminal", "prismterm")
+    assert item.label().eq("Terminal"), "the row's label"
+    assert item.command().eq("prismterm"), "the command line"
+    0
+
+[[test]]
+fn test_a_launch_request_keeps_its_command() -> i32
+    let request: LaunchRequest = LaunchRequest.new("doom")
+    assert request.command().eq("doom"), "the command the session runs"
+    0
+
+[[test]]
+fn test_blend_uses_the_coverage() -> i32
+    assert blend(0x000000, 0xFFFFFF, 0) == 0x000000, "no ink keeps the background"
+    assert blend(0x000000, 0xFFFFFF, 255) == 0xFFFFFF, "full ink is the foreground"
+    0
+
+[[test]]
+fn test_the_field_is_bounded() -> i32
+    var host: MockSession = MockSession.new()
+    var l: Launcher = shown(@&host)
+    for _ in 0..300
+        let _out: KeyOutcome = launcher_key(@&l, @&host, KeyCode.A, Modifiers.none())
+    assert l.query().len() == 256, "the field stops at its cap"
+    0
+
+[[test]]
+fn test_a_long_query_stays_inside_the_field() -> i32
+    var host: MockSession = MockSession.new()
+    var l: Launcher = shown(@&host)
+    for _ in 0..200
+        let _out: KeyOutcome = launcher_key(@&l, @&host, KeyCode.A, Modifiers.none())
+    var frame: RamFrame = RamFrame.new(320, 200)
+    frame.fill_rect(0, 0, 320, 200, WORKSPACE)
+    launcher_paint(@l, @&frame)
+    let screen: Rect = Rect.new(0, 0, 320, 200)
+    let panel: Rect = panel_rect(l.result_count(), screen)
+    let right_out: i64 = panel.left() as i64 + panel.width as i64 + 1
+    let field_mid: i64 = panel.top() as i64 + 20
+    assert frame.pixel(right_out, field_mid) == WORKSPACE, "the field clips at the panel"
+    0
+
+[[test]]
+fn test_paint_glyph_puts_ink_on_the_frame() -> i32
+    var frame: RamFrame = RamFrame.new(16, 16)
+    frame.fill_rect(0, 0, 16, 16, LAUNCHER_PANEL)
+    let before: u32 = frame.digest()
+    let face: Face = face_for(16)
+    paint_glyph(face, 'A', 0, 0, LAUNCHER_INK, LAUNCHER_PANEL, @&frame)
+    assert frame.digest() != before, "the glyph's coverage reaches the frame"
+    0
+
+[[test]]
+fn test_paint_text_draws_every_letter() -> i32
+    var frame: RamFrame = RamFrame.new(32, 16)
+    frame.fill_rect(0, 0, 32, 16, LAUNCHER_PANEL)
+    let face: Face = face_for(16)
+    paint_text(face, "A", 0, 0, LAUNCHER_INK, LAUNCHER_PANEL, @&frame)
+    let one: u32 = frame.digest()
+    paint_text(face, "AB", 0, 0, LAUNCHER_INK, LAUNCHER_PANEL, @&frame)
+    assert frame.digest() != one, "the second cell has its own glyph"
+    0

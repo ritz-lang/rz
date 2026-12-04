@@ -1,0 +1,337 @@
+# The launcher: a resident floating layer above the tiled workspace.
+#
+# prism-session starts the launcher once, with a layer/popup surface of its
+# own, so it is already there when Alt+` maps it. Mapping and unmapping are
+# this state machine's `visible` flag: one frame, no process to start. While
+# it is up it holds the keyboard and takes every key, so typing goes to its
+# one text field and nowhere else. Escape or a click outside dismisses it.
+#
+# The launcher has no spawn authority. Enter hands the chosen command to
+# prism-session as a `LaunchRequest`; `LaunchHost` is that seam, and the
+# session decides whether and what to start. Results arrive from the search
+# side through `set_results`; this module owns the field, the list, the
+# selection and the painted panel. The design is the Launcher section of
+# docs/ARCHITECTURE_V2.md.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import backend.scanout { Scanout, clamp_i64 }
+import input.chords { ChordAction }
+import input.key_event { KeyBytes, key_bytes }
+import protocol.event { KeyCode, Modifiers }
+import session.font { Face, face_for, paint_text }
+import types.id { SurfaceId }
+import types.rect { Point, Rect }
+
+# The panel's colours, 0x00RRGGBB.
+pub const LAUNCHER_PANEL: u32 = 0x0010161E
+pub const LAUNCHER_BORDER: u32 = 0x007EC8E3
+pub const LAUNCHER_FIELD: u32 = 0x001C2A36
+pub const LAUNCHER_INK: u32 = 0x00E8EEF2
+pub const LAUNCHER_MUTED: u32 = 0x0080909C
+pub const LAUNCHER_SELECTED: u32 = 0x002A4A5A
+
+# The panel's proportions: a floating card, a quarter of the way down.
+const PANEL_MAX_W: i64 = 560
+const PANEL_MAX_ROWS: i64 = 8
+const SCREEN_MARGIN: i64 = 48
+const FIELD_H: i64 = 52
+const ROW_H: i64 = 36
+const BORDER: i64 = 1
+const TEXT_PAD: i64 = 12
+const CARET_W: i64 = 2
+# The field stops growing here; a command line has no use for more.
+const MAX_QUERY: i64 = 256
+
+# What the empty result list says the field is for.
+const HINT: StrView = "type a command"
+
+# A result the launcher lists: what it is called, and the command line
+# prism-session runs when it is chosen.
+pub struct LaunchItem
+    label: String
+    command: String
+
+impl LaunchItem
+    # A result named `label` that launches `command`.
+    pub fn new(label: StrView, command: StrView) -> LaunchItem
+        LaunchItem { label: String.from(label), command: String.from(command) }
+
+    # The text the row shows.
+    pub fn label(self: @LaunchItem) -> StrView
+        self.label.as_view()
+
+    # The command line the session will run.
+    pub fn command(self: @LaunchItem) -> StrView
+        self.command.as_view()
+
+# The request Enter hands to prism-session. The launcher holds no spawn
+# authority: the session decides whether and what to start.
+pub struct LaunchRequest
+    command: String
+
+impl LaunchRequest
+    # A request to run `command`.
+    pub fn new(command: StrView) -> LaunchRequest
+        LaunchRequest { command: String.from(command) }
+
+    # The command line the session should run.
+    pub fn command(self: @LaunchRequest) -> StrView
+        self.command.as_view()
+
+# Why prism-session did not start a launch request.
+pub enum LaunchError
+    Refused         # the session declined the request
+    Unavailable     # the program could not be started
+
+# What the launcher needs from prism-session: a way to ask, never to spawn.
+pub trait LaunchHost
+    # Start `request`. The session owns the process.
+    fn launch(self: @&Self, request: @LaunchRequest) -> Result<(), LaunchError>
+
+# What a key did to the launcher.
+pub enum KeyOutcome
+    Passed              # the launcher is down: the focused surface takes it
+    Consumed            # the grab took the key for the field or the list
+    Dismissed           # Escape closed the launcher
+    Launched            # Enter sent the request and closed the launcher
+    Refused(LaunchError) # Enter asked; prism-session said no
+
+# The launcher's resident state: its layer surface, its field, its results
+# and whether it is currently mapped. It exists from startup; `visible` is
+# the only thing a toggle changes.
+pub struct Launcher
+    surface: SurfaceId
+    visible: bool
+    query: String
+    items: Vec<LaunchItem>
+    selected: Option<i64>   # an index into `items`, absent when there are none
+
+impl Launcher
+    # A hidden launcher on the layer surface prism-session granted it.
+    pub fn new(surface: SurfaceId) -> Launcher
+        Launcher {
+            surface: surface,
+            visible: false,
+            query: String.new(),
+            items: vec_new<LaunchItem>(),
+            selected: None,
+        }
+
+    # The layer surface the launcher draws into.
+    pub fn surface(self: @Launcher) -> SurfaceId
+        self.surface
+
+    # Whether the layer is mapped this frame.
+    pub fn is_visible(self: @Launcher) -> bool
+        self.visible
+
+    # The launcher takes every key exactly while it is up; the WM routes
+    # keys here and none to the focused surface.
+    pub fn grabs_keyboard(self: @Launcher) -> bool
+        self.visible
+
+    # Alt+`: map the layer, or unmap it. Returns the new visibility.
+    pub fn toggle(self: @&Launcher) -> bool
+        if self.visible
+            self.dismiss()
+        else
+            self.show()
+        self.visible
+
+    # Map the layer in this frame. The surface already exists, so this asks
+    # the session for nothing.
+    pub fn show(self: @&Launcher)
+        self.visible = true
+
+    # Unmap the layer in this frame and forget the query and results, so the
+    # next show starts fresh.
+    pub fn dismiss(self: @&Launcher)
+        self.visible = false
+        self.query.clear()
+        self.items.clear()
+        self.selected = None
+
+    # The text field's contents.
+    pub fn query(self: @Launcher) -> StrView
+        self.query.as_view()
+
+    # How many results the last search listed.
+    pub fn result_count(self: @Launcher) -> i64
+        self.items.len()
+
+    # The selected row, or None when no results are listed.
+    pub fn selected(self: @Launcher) -> Option<i64>
+        match self.selected
+            Some(i) =>
+                if i >= 0 and i < self.items.len()
+                    Some(i)
+                else
+                    None
+            None => None
+
+    # Replace the list with a search's answer; the first row is selected.
+    pub fn set_results(self: @&Launcher, items: Vec<LaunchItem>)
+        self.items = items
+        self.selected = if self.items.len() > 0 then Some(0) else None
+
+    # Apply the WM's launcher chord. True when `action` was the launcher's.
+    pub fn handle_chord(self: @&Launcher, action: ChordAction) -> bool
+        match action
+            ChordAction.ToggleLauncher =>
+                let _visible: bool = self.toggle()
+                true
+            _ => false
+
+    # A pointer press at (x, y) on a screen of `area`. A press outside the
+    # panel dismisses it and returns true; a press inside is the launcher's
+    # own and leaves it up.
+    pub fn click(self: @&Launcher, x: i64, y: i64, area: Rect) -> bool
+        if not self.visible
+            return false
+        let panel: Rect = panel_rect(self.result_count(), area)
+        if panel.contains_point(Point.new(x as i32, y as i32))
+            return false
+        self.dismiss()
+        true
+
+# Handle one key while the launcher may hold the grab. A launcher that is
+# down passes the key through untouched; one that is up consumes it. A free
+# function because it is generic over the session seam and Ritz has no
+# method generics.
+pub fn launcher_key<H: LaunchHost>(
+    l: @&Launcher, host: @&H, key: KeyCode, mods: Modifiers
+) -> KeyOutcome
+    if not l.visible
+        return KeyOutcome.Passed
+    match key
+        KeyCode.Escape =>
+            l.dismiss()
+            KeyOutcome.Dismissed
+        KeyCode.Up =>
+            move_selection(l, -1)
+            KeyOutcome.Consumed
+        KeyCode.Down =>
+            move_selection(l, 1)
+            KeyOutcome.Consumed
+        KeyCode.Enter =>
+            enter(l, host)
+        KeyCode.Backspace =>
+            let _gone: u8 = l.query.pop()
+            KeyOutcome.Consumed
+        _ =>
+            type_key(l, key, mods)
+            KeyOutcome.Consumed
+
+# The panel's rect on a screen of `area` for `count` results: centred
+# horizontally, a quarter of the way down, sized to the field and up to
+# `PANEL_MAX_ROWS` result rows.
+pub fn panel_rect(count: i64, area: Rect) -> Rect
+    let shown: i64 = if count > PANEL_MAX_ROWS then PANEL_MAX_ROWS else count
+    let rows: i64 = if shown < 1 then 1 else shown
+    let content_h: i64 = FIELD_H + rows * ROW_H + 2 * BORDER
+    let w: i64 = clamp_i64(area.width as i64 - 2 * SCREEN_MARGIN, 1, PANEL_MAX_W)
+    let h: i64 = clamp_i64(content_h, 1, area.height as i64)
+    let x: i64 = area.left() as i64 + (area.width as i64 - w) / 2
+    let y: i64 = area.top() as i64 + area.height as i64 / 4
+    let floor: i64 = area.top() as i64 + area.height as i64 - h
+    let top: i64 = if y > floor then floor else y
+    Rect.new(x as i32, top as i32, w as u32, h as u32)
+
+# Paint the launcher over the workspace: the field, its caret and the result
+# rows, the selected row highlighted. Nothing at all when it is down. A free
+# function because it is generic over Scanout and Ritz has no method
+# generics.
+pub fn launcher_paint<S: Scanout>(l: @Launcher, out: @&S)
+    if not l.visible
+        return
+    let area: Rect = Rect.new(0, 0, out.width() as u32, out.height() as u32)
+    let panel: Rect = panel_rect(l.result_count(), area)
+    let left: i64 = panel.left() as i64
+    let top: i64 = panel.top() as i64
+    let width: i64 = panel.width as i64
+    let height: i64 = panel.height as i64
+    out.fill_rect(left, top, width, height, LAUNCHER_BORDER)
+    out.fill_rect(
+        left + BORDER, top + BORDER,
+        width - 2 * BORDER, height - 2 * BORDER, LAUNCHER_PANEL
+    )
+
+    let face: Face = face_for(out.width())
+    let inner_x: i64 = left + BORDER
+    let inner_w: i64 = width - 2 * BORDER
+    let field_y: i64 = top + BORDER
+    out.fill_rect(inner_x, field_y, inner_w, FIELD_H, LAUNCHER_FIELD)
+    let text_x: i64 = inner_x + TEXT_PAD
+    let text_y: i64 = field_y + (FIELD_H - face.cell_h()) / 2
+    # Show the tail of a query longer than the field, so the caret stays in
+    # view and no glyph is drawn past the panel.
+    let usable: i64 = inner_w - 2 * TEXT_PAD
+    let cols: i64 = if usable > 0 then usable / face.cell_w() else 0
+    let len: i64 = l.query.len()
+    let first: i64 = if len > cols then len - cols else 0
+    paint_text(
+        face, l.query.as_view().skip(first), text_x, text_y,
+        LAUNCHER_INK, LAUNCHER_FIELD, out
+    )
+    let caret_x: i64 = text_x + (len - first) * face.cell_w()
+    out.fill_rect(caret_x, text_y, CARET_W, face.cell_h(), LAUNCHER_INK)
+
+    let rows_y: i64 = field_y + FIELD_H
+    if l.items.len() == 0
+        let hint_y: i64 = rows_y + (ROW_H - face.cell_h()) / 2
+        paint_text(face, HINT, text_x, hint_y, LAUNCHER_MUTED, LAUNCHER_PANEL, out)
+        return
+    let shown: i64 = if l.items.len() > PANEL_MAX_ROWS then PANEL_MAX_ROWS else l.items.len()
+    for i in 0..shown
+        let row_y: i64 = rows_y + i * ROW_H
+        let selected: bool = match l.selected
+            Some(sel) => i == sel
+            None => false
+        let bg: u32 = if selected then LAUNCHER_SELECTED else LAUNCHER_PANEL
+        if selected
+            out.fill_rect(inner_x, row_y, inner_w, ROW_H, bg)
+        let item: @LaunchItem = @l.items[i]
+        let label_y: i64 = row_y + (ROW_H - face.cell_h()) / 2
+        paint_text(face, item.label(), text_x, label_y, LAUNCHER_INK, bg, out)
+
+# Move the selection by `delta`, wrapping, and do nothing with an empty list.
+fn move_selection(l: @&Launcher, delta: i64)
+    let n: i64 = l.items.len()
+    if n == 0
+        l.selected = None
+        return
+    match l.selected
+        Some(i) => l.selected = Some((i + delta + n) % n)
+        None => l.selected = Some(0)
+
+# Type `key` into the field when it is a printable character; a navigation
+# or modifier key types nothing but is still the grab's.
+fn type_key(l: @&Launcher, key: KeyCode, mods: Modifiers)
+    if l.query.len() >= MAX_QUERY
+        return
+    let typed: KeyBytes = key_bytes(key, mods)
+    if typed.len != 1
+        return
+    let b: u8 = typed.bytes[0]
+    if b < 32 or b == 127
+        return
+    let _ok: bool = l.query.push(b)
+
+# Enter's request: the selected result's command, or the field's command
+# line when no result is selected. An empty command asks for nothing.
+fn enter<H: LaunchHost>(l: @&Launcher, host: @&H) -> KeyOutcome
+    let request: LaunchRequest = match l.selected()
+        Some(i) => LaunchRequest.new(l.items[i].command())
+        None => LaunchRequest.new(l.query.as_view())
+    if request.command().len() == 0
+        return KeyOutcome.Consumed
+    match host.launch(@request)
+        Ok(_) =>
+            l.dismiss()
+            KeyOutcome.Launched
+        Err(e) => KeyOutcome.Refused(e)
