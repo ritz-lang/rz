@@ -7,7 +7,8 @@
 # 32-byte AES key and a 16-byte IV from the passphrase, the KDF's salt and
 # its round count; "aes256-ctr" then decrypts the section.
 #
-# This module parses the container and returns the private-key section. The
+# This module parses the container and returns the private-key section, or
+# the public key, which is in the clear and needs no passphrase. The
 # section's own fields - two check integers, the key-type-specific key and
 # the 1,2,3... padding - are parsed by the caller, which alone knows where
 # the key fields end. Here we verify the two check integers match (a wrong
@@ -217,9 +218,43 @@ pub fn decrypt_private_key(
     container: [u8],
     passphrase: StrView
 ) -> Result<PrivateKeySection, PrivateKeyError>
+    let fields: ContainerFields = split_container(container)?
+    let cipher_name: StrView = fields.cipher.as_strview()
+    let kdf_name: StrView = fields.kdf.as_strview()
+    if cipher_name.eq(CIPHER_NONE)
+        if not kdf_name.eq(KDF_NONE)
+            return Err(PrivateKeyError.UnknownKdf(kdf_name))
+        let section = PrivateKeySection { bytes: owned_section(fields.section)? }
+        verify_section(section.bytes(), SECTION_NONE_BLOCK_BYTES)?
+        return Ok(section)
+    if cipher_name.eq(CIPHER_AES256_CTR)
+        if not kdf_name.eq(KDF_BCRYPT)
+            return Err(PrivateKeyError.UnknownKdf(kdf_name))
+        let section = PrivateKeySection {
+            bytes: decrypt_with_bcrypt(fields.section, fields.kdf_options, passphrase)?
+        }
+        verify_section(section.bytes(), SECTION_AES_BLOCK_BYTES)?
+        return Ok(section)
+    Err(PrivateKeyError.UnknownCipher(cipher_name))
+
+# The public key blob an openssh-key-v1 container carries in the clear, ahead
+# of its private-key section: no passphrase is needed. The blob views
+# `container`; its own fields are the caller's to check.
+pub fn container_public_key(container: [u8]) -> Result<[u8], PrivateKeyError>
+    let fields: ContainerFields = split_container(container)?
+    Ok(fields.public_key)
+
+# The fields of an openssh-key-v1 container, each a view of the container.
+struct ContainerFields
+    cipher: [u8]
+    kdf: [u8]
+    kdf_options: [u8]
+    public_key: [u8]
+    section: [u8]           # the private-key section, encrypted or not
+
+fn split_container(container: [u8]) -> Result<ContainerFields, PrivateKeyError>
     if not has_magic(container)
         return Err(PrivateKeyError.NotOpenSshKey)
-
     var reader = ContainerReader { buf: container, at: MAGIC.len }
     let cipher = reader.read_string()?
     let kdf = reader.read_string()?
@@ -227,25 +262,14 @@ pub fn decrypt_private_key(
     let key_count = reader.read_u32()?
     if key_count != SUPPORTED_KEYS
         return Err(PrivateKeyError.UnsupportedKeyCount(key_count))
-    let _public_key = reader.read_string()?
-    let encrypted = reader.read_string()?
+    let public_key = reader.read_string()?
+    let section = reader.read_string()?
     if not reader.at_end()
         return Err(PrivateKeyError.TrailingBytes)
-
-    let cipher_name: StrView = cipher.as_strview()
-    let kdf_name: StrView = kdf.as_strview()
-    if cipher_name.eq(CIPHER_NONE)
-        if not kdf_name.eq(KDF_NONE)
-            return Err(PrivateKeyError.UnknownKdf(kdf_name))
-        let section = PrivateKeySection { bytes: owned_section(encrypted)? }
-        verify_section(section.bytes(), SECTION_NONE_BLOCK_BYTES)?
-        return Ok(section)
-    if cipher_name.eq(CIPHER_AES256_CTR)
-        if not kdf_name.eq(KDF_BCRYPT)
-            return Err(PrivateKeyError.UnknownKdf(kdf_name))
-        let section = PrivateKeySection {
-            bytes: decrypt_with_bcrypt(encrypted, kdf_options, passphrase)?
-        }
-        verify_section(section.bytes(), SECTION_AES_BLOCK_BYTES)?
-        return Ok(section)
-    Err(PrivateKeyError.UnknownCipher(cipher_name))
+    Ok(ContainerFields {
+        cipher: cipher,
+        kdf: kdf,
+        kdf_options: kdf_options,
+        public_key: public_key,
+        section: section,
+    })
