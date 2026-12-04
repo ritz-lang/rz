@@ -17,6 +17,10 @@
 #            down to EOF, every byte checked; the boot script may run this
 #            port through tools/lossy_proxy.py
 #
+# After echo, reset, refused and timeout, `<check> table PASS` says netd's
+# connection table holds no connection still in use: the closed echo
+# stream may wait out TIME_WAIT, nothing else may remain.
+#
 # The exchange is a global: NetExchange is over 1 MiB (libnet's init note).
 
 import ritzlib.option
@@ -30,6 +34,7 @@ import libnet.error { NetError }
 import netstack.tcp.bulk { bulk_byte }
 import libnet.session { Session }
 import libnet.attach { net_attach, wait_data, wait_space, wait_round, net_addr_snapshot }
+import libnet.stats { tcp_open_connections }
 
 const SERVER: [4]u8 = [10, 0, 2, 2]
 const UNROUTABLE: [4]u8 = [192, 0, 2, 1]
@@ -274,6 +279,28 @@ fn reset_test(addr: SocketAddr) -> Result<(), NetError>
             return Err(NetError.Io)
     Err(NetError.TimedOut)
 
+# True once netd's table holds no connection still in use. The last
+# stream's APP_CLOSE and its FIN handshake may still be in flight, so this
+# wakes netd and waits a bounded number of rounds for them.
+fn table_settles() -> bool
+    for _ in 0..ROUND_CAP
+        match tcp_open_connections()
+            Some(n) =>
+                if n == 0
+                    return true
+            None => pass
+        wake()
+        wait_round()
+    false
+
+# Report `<check> table PASS|FAIL`; true on PASS.
+fn check_table(check: StrView) -> bool
+    if table_settles()
+        print("[tcp_test] {check} table PASS\n")
+        return true
+    print("[tcp_test] {check} table FAIL\n")
+    false
+
 pub fn main() -> i32
     if not wait_service()
         print("[tcp_test] FAIL no network service\n")
@@ -293,6 +320,8 @@ pub fn main() -> i32
         Err(_) =>
             print("[tcp_test] echo FAIL\n")
             fails += 1
+    if not check_table("echo")
+        fails += 1
     match bulk_test(addr_of(SERVER, BULK_PORT))
         Ok(_) => print("[tcp_test] bulk PASS\n")
         Err(e) =>
@@ -316,6 +345,8 @@ pub fn main() -> i32
                 _ =>
                     print("[tcp_test] reset FAIL\n")
                     fails += 1
+    if not check_table("reset")
+        fails += 1
     match connect(addr_of(SERVER, CLOSED_PORT))
         Ok(_) =>
             print("[tcp_test] refused FAIL\n")
@@ -326,6 +357,8 @@ pub fn main() -> i32
                 _ =>
                     print("[tcp_test] refused FAIL\n")
                     fails += 1
+    if not check_table("refused")
+        fails += 1
     match connect(addr_of(UNROUTABLE, 9))
         Ok(_) =>
             print("[tcp_test] timeout FAIL\n")
@@ -336,6 +369,8 @@ pub fn main() -> i32
                 _ =>
                     print("[tcp_test] timeout FAIL\n")
                     fails += 1
+    if not check_table("timeout")
+        fails += 1
 
     if fails == 0
         print("[tcp_test] ALL PASSED\n")

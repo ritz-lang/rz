@@ -446,8 +446,13 @@ probes, RSTs sent and received, drops by reason (checksum, no listener,
 backlog full, half-open cap, malformed), and payload bytes in and out.
 
 `/sys/net/tcp` is that block, generated when it is read: one `key value`
-line per counter, in the order the fields are declared. It is read-only and
-takes no lock, because the service's loop is the only writer and the reader.
+line per counter, in the order the fields are declared, with `time_wait`
+after `connections`: how many of the live connections are only waiting out
+TIME_WAIT's 2 MSL, counted from the table when the file is read. A closed
+stream leaves `connections` equal to `time_wait` until that clock runs out,
+so `connections - time_wait` is the count of connections still in use. It
+is read-only and takes no lock, because the service's loop is the only
+writer and the reader.
 
 ## 9. Fault injection and the baseline
 

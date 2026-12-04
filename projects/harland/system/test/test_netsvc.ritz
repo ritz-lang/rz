@@ -27,10 +27,10 @@ import netstack.icmpv6 {
 }
 import netstack.ipv4 { IpProto, ipv4_frame_write }
 import netstack.tcp.segment {
-    Segment, TCP_SYN, TCP_ACK, TCP_RST, TCP_PSH,
+    Segment, TCP_SYN, TCP_ACK, TCP_RST, TCP_PSH, TCP_FIN,
     seq_add, seq_diff, seq_ge, parse, tcp_frame_write,
 }
-import netstack.tcp.conn { DELAYED_ACK_MS, APP_ECONNRESET, APP_ECONNREFUSED }
+import netstack.tcp.conn { DELAYED_ACK_MS, TIME_WAIT_MS, APP_ECONNRESET, APP_ECONNREFUSED }
 import netstack.tcp.rto { INITIAL_RTO_MS }
 import netstack.tcp.table { MAX_CONN, MAX_HALF_OPEN }
 import netstack.ipv6 { Ipv6Chain, NextHeader, IPV6_HEADER_LEN, ipv6_header_write, ipv6_chain }
@@ -1896,7 +1896,7 @@ fn test_sys_net_lists_the_interface_the_arp_table_sockets_and_tcp() -> i32
     0
 
 # Every counter /sys/net/tcp reports, in the order it writes them.
-const TCP_ZERO: [18]StrView = [
+const TCP_ZERO: [19]StrView = [
     "active_opens 0",
     "passive_opens 0",
     "established 0",
@@ -1913,6 +1913,7 @@ const TCP_ZERO: [18]StrView = [
     "drops_half_open_full 0",
     "drops_malformed 0",
     "connections 0",
+    "time_wait 0",
     "bytes_in 0",
     "bytes_out 0",
 ]
@@ -1924,7 +1925,7 @@ fn test_sys_net_tcp_starts_with_every_counter_at_zero() -> i32
     match svc.sys_get("/sys/net/tcp", out, 0)
         SysLookup.File(n) =>
             let text: StrView = out.slice(0, n).as_strview()
-            for i in 0..18
+            for i in 0..19
                 if not text.contains(TCP_ZERO[i])
                     return 1
         _ => return 2
@@ -2899,6 +2900,112 @@ fn test_tcp_rst_to_a_syn_is_refused() -> i32
     svc.service(12)
     if not app_event() or g_evd.kind != EV_ERROR or g_evd.status != APP_ECONNREFUSED
         return 5
+    assert svc.tcp_live_connections() == 0, "a refused connect leaves no slot"
+    assert tcp_sys_says(svc, "connections 0\n", 12), "/sys/net/tcp counts no connection"
+    0
+
+# True when /sys/net/tcp, read at `now`, has the line `line`.
+[[test_helper]]
+fn tcp_sys_says(svc: @&NetSvc<LoopNic>, line: StrView, now: u64) -> bool
+    let out = sys_out()
+    match svc.sys_get("/sys/net/tcp", out, now)
+        SysLookup.File(n) => text_of(out, n).contains(line)
+        _ =>
+            assert false, "/sys/net/tcp is a file"
+            false
+
+[[test]]
+fn test_tcp_reset_of_an_established_stream_empties_the_table() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None =>
+            assert false, "established"
+            return 1
+    assert svc.tcp_live_connections() == 1, "the stream holds a slot"
+    let empty: [0]u8 = []
+    assert drv_tcp(
+        80, st.local_port, seq_add(st.peer_iss, 1), seq_add(st.our_iss, 1),
+        TCP_RST | TCP_ACK, 0, @empty
+    ), "the RST on the ring"
+    svc.service(20)
+    assert svc.tcp_live_connections() == 0, "the reset frees the slot"
+    assert tcp_sys_says(svc, "connections 0\n", 20), "/sys/net/tcp counts no connection"
+    0
+
+[[test]]
+fn test_tcp_active_close_holds_time_wait_then_empties_the_table() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None =>
+            assert false, "established"
+            return 1
+    assert app_close(2, st.handle), "APP_CLOSE on the ring"
+    svc.service(20)
+    let fin = match got_tcp(drv_take())
+        Some(s) => s
+        None =>
+            assert false, "our FIN on the wire"
+            return 2
+    assert fin.has(TCP_FIN) and not fin.has(TCP_RST), "a graceful close sends a FIN"
+    # The peer acknowledges our FIN and sends its own: we enter TIME_WAIT.
+    let empty: [0]u8 = []
+    assert drv_tcp(
+        80, st.local_port, seq_add(st.peer_iss, 1), seq_add(st.our_iss, 2),
+        TCP_FIN | TCP_ACK, 4096, @empty
+    ), "the peer's FIN on the ring"
+    svc.service(30)
+    drv_take_all()
+    assert svc.tcp_live_connections() == 1, "TIME_WAIT keeps the slot"
+    assert tcp_sys_says(svc, "connections 1\n", 30), "the TIME_WAIT slot is counted"
+    assert tcp_sys_says(svc, "time_wait 1\n", 30), "and reported as TIME_WAIT"
+    let later: u64 = 30 + TIME_WAIT_MS
+    svc.service(later)
+    assert svc.tcp_live_connections() == 0, "2 MSL later the slot is free"
+    assert tcp_sys_says(svc, "connections 0\n", later), "/sys/net/tcp counts no connection"
+    assert tcp_sys_says(svc, "time_wait 0\n", later), "nor any TIME_WAIT"
+    0
+
+[[test]]
+fn test_tcp_passive_close_empties_the_table() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None =>
+            assert false, "established"
+            return 1
+    let empty: [0]u8 = []
+    assert drv_tcp(
+        80, st.local_port, seq_add(st.peer_iss, 1), seq_add(st.our_iss, 1),
+        TCP_FIN | TCP_ACK, 4096, @empty
+    ), "the peer's FIN on the ring"
+    svc.service(20)
+    assert app_close(2, st.handle), "APP_CLOSE on the ring"
+    svc.service(21)
+    var saw_fin: bool = false
+    loop
+        let n = drv_take()
+        if n == 0
+            break
+        match got_tcp(n)
+            Some(s) =>
+                if s.has(TCP_FIN)
+                    saw_fin = true
+            None => pass
+    assert saw_fin, "our FIN answers the peer's"
+    # The peer acknowledges our FIN: LAST_ACK ends without TIME_WAIT.
+    assert drv_tcp(
+        80, st.local_port, seq_add(st.peer_iss, 2), seq_add(st.our_iss, 2),
+        TCP_ACK, 4096, @empty
+    ), "the peer's last ACK on the ring"
+    svc.service(22)
+    assert svc.tcp_live_connections() == 0, "the slot is free"
+    assert tcp_sys_says(svc, "connections 0\n", 22), "/sys/net/tcp counts no connection"
+    assert tcp_sys_says(svc, "time_wait 0\n", 22), "nor any TIME_WAIT"
     0
 
 [[test]]

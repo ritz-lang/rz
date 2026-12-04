@@ -27,6 +27,8 @@
 #   timeout  an off-link peer gives up with NetError.TimedOut
 #   bulk     16 MiB up and 16 MiB down through the lossy proxy, every byte
 #            checked at both ends; the fixture logs each direction's rate
+#   <check> table, after echo, reset, refused and timeout: netd's table
+#            holds no connection still in use (TIME_WAIT aside)
 #
 # Passive open (AGAST #5148), indium's tcp_serve_test as /bin/init:
 #   clients  20 real host clients reach a guest echo server through QEMU's
@@ -161,7 +163,8 @@ print(*(x.getsockname()[1] for x in s))')
     local ok=1
     fail() { echo "FAIL ($name): $*"; ok=0; }
     grep -aq "KERNEL PANIC\|EXCEPTION" "$serial" && fail "kernel panic or exception"
-    for check in echo bulk http reset refused timeout; do
+    for check in echo bulk http reset refused timeout \
+        "echo table" "reset table" "refused table" "timeout table"; do
         grep -aqF "[tcp_test] $check PASS" "$serial" || fail "guest did not report $check PASS"
     done
     grep -aqF "[tcp_test] ALL PASSED" "$serial" || fail "the guest did not finish ALL PASSED (qemu exit $qrc)"
@@ -196,7 +199,7 @@ print(*(x.getsockname()[1] for x in s))')
 
     if [ -s "$WORK/qemu-$name.err" ]; then cat "$WORK/qemu-$name.err"; fi
     if [ "$ok" = 1 ]; then
-        echo "PASS ($name): echo, bulk, http sha256, reset, refused, timeout"
+        echo "PASS ($name): echo, bulk, http sha256, reset, refused, timeout, table empty after each close"
         grep -a "\[tcp_test\]" "$serial"
         grep -a "bulk up\|bulk down" "$fixture_log"
         cat "$proxy_log"
