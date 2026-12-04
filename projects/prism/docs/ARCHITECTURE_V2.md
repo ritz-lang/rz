@@ -321,6 +321,11 @@ launch request to `prism-session`.
 
 Results update asynchronously; the field never blocks on a search.
 
+Apps and programs are ranked by a fuzzy subsequence score: a prefix, a run
+and a word start score higher, a gap lower (`src/launcher/rank.ritz`). The
+registry and its built-ins are `src/launcher/registry.ritz`; the `/bin`
+listing is `src/launcher/executables.ritz`.
+
 ### File search
 
 A resident `prism-index` walks a bounded set of roots (`/bin`, `/test`,

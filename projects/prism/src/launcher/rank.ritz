@@ -1,0 +1,181 @@
+# Launcher ranking: what the launcher offers for the text in its field.
+#
+# Registered apps come first, then the programs in /bin, each group ordered
+# by a fuzzy subsequence score; the last offer is always to run the text in
+# a terminal. A query is matched case-insensitively (ASCII) against an app's
+# name, its id and its program's name, and against a program's file name.
+
+import ritzlib.cmp { Ord, Ordering, cmp_i64 }
+import ritzlib.fs { path_basename }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.sort { sort }
+import ritzlib.strview { StrView }
+
+import launcher.executables { Executables }
+import launcher.registry { App, Registry }
+
+# Score weights. One matched byte is worth MATCH; the bonuses and penalties
+# are in the same unit, and every extra byte of text costs 1, so length only
+# orders matches that are otherwise equal.
+const MATCH: i64 = 16
+const RUN_BONUS: i64 = 80           # the byte follows the previous match
+const PREFIX_BONUS: i64 = 160       # the first query byte is the text's first
+const WORD_BONUS: i64 = 64          # the byte starts a word
+const GAP_PENALTY: i64 = 16         # per text byte skipped between matches
+const LEAD_PENALTY: i64 = 16        # per text byte before the first match
+const MAX_LEAD_PENALTY: i64 = 48
+
+# One thing the launcher can do for the query.
+pub enum Pick
+    App(App)                # launch a registered app
+    Executable(StrView)     # run a /bin program, by name, in a terminal pane
+    RunInTerminal(StrView)  # run the query itself as a command line
+
+# How well `query` matches `text`, higher is better; None when `query` is
+# not a subsequence of `text`. Case is ignored for ASCII letters. The empty
+# query matches everything with a score of 0.
+pub fn fuzzy_score(query: StrView, text: StrView) -> Option<i64>
+    if query.is_empty()
+        return Some(0)
+    var best: Option<i64> = None
+    let first: u8 = ascii_lower(query.get(0))
+    for start in 0..text.len
+        if ascii_lower(text.get(start)) != first
+            continue
+        match score_from(query, text, start)
+            Some(s) => best = better(best, s)
+            None => break       # a later start cannot fit the rest either
+    best
+
+# The score of the leftmost match of `query` in `text` that begins at
+# `start`, where text[start] matches query[0]; None when the rest of the
+# query does not fit after it.
+fn score_from(query: StrView, text: StrView, start: i64) -> Option<i64>
+    var score: i64 = MATCH + byte_bonus(text, start)
+    score -= min_i64(start * LEAD_PENALTY, MAX_LEAD_PENALTY)
+    var at: i64 = start
+    for qi in 1..query.len
+        let want: u8 = ascii_lower(query.get(qi))
+        var next: i64 = at + 1
+        while next < text.len and ascii_lower(text.get(next)) != want
+            next += 1
+        if next >= text.len
+            return None
+        score += MATCH + byte_bonus(text, next)
+        if next == at + 1
+            score += RUN_BONUS
+        else
+            score -= (next - at - 1) * GAP_PENALTY
+        at = next
+    Some(score - (text.len - query.len))
+
+# The bonus for matching text[i]: the text's start, or a word's.
+fn byte_bonus(text: StrView, i: i64) -> i64
+    if i == 0
+        return PREFIX_BONUS
+    if is_separator(text.get(i - 1))
+        return WORD_BONUS
+    0
+
+fn is_separator(b: u8) -> bool
+    b == ' ' or b == '-' or b == '_' or b == '.' or b == '/'
+
+fn ascii_lower(b: u8) -> u8
+    if b >= 'A' and b <= 'Z'
+        return b + ('a' - 'A')
+    b
+
+# The higher of `best` and `score`.
+fn better(best: Option<i64>, score: i64) -> Option<i64>
+    match best
+        Some(b) => if b >= score then Some(b) else Some(score)
+        None => Some(score)
+
+fn min_i64(a: i64, b: i64) -> i64
+    if a < b then a else b
+
+# The program an app runs: the file name of the first word of its exec.
+fn program_of(app: @App) -> StrView
+    let exec: StrView = app.exec.trim()
+    path_basename(exec.take(exec.find_byte(' ')))
+
+# The best score of `query` against the app's name, id and program.
+fn app_score(query: StrView, app: @App) -> Option<i64>
+    var best: Option<i64> = fuzzy_score(query, app.name)
+    let others: [2]StrView = [app.id, program_of(app)]
+    for i in 0..2
+        match fuzzy_score(query, others[i])
+            Some(s) => best = better(best, s)
+            None => pass
+    best
+
+# One scored candidate: its score and its index in the list it came from.
+struct Hit
+    score: i64
+    index: i64
+
+impl Ord for Hit
+    # Best first; `sort` is stable, so equal scores keep the list's order.
+    fn compare(self: @Hit, other: @Hit) -> Ordering
+        cmp_i64(other.score, self.score)
+
+# A program some registered app already runs; the app stands for it.
+fn runs_as_app(apps: @Registry, name: StrView) -> bool
+    for i in 0..apps.len()
+        match apps.app(i)
+            Some(app) =>
+                if program_of(@app).eq(name)
+                    return true
+            None => pass
+    false
+
+# The apps `query` matches, best first.
+fn app_hits(query: StrView, apps: @Registry) -> Vec<Hit>
+    var hits: Vec<Hit> = vec_new<Hit>()
+    for i in 0..apps.len()
+        let app: App = match apps.app(i)
+            Some(a) => a
+            None => continue
+        match app_score(query, @app)
+            Some(s) => hits.push(Hit { score: s, index: i })
+            None => pass
+    sort<Hit>(@&hits)
+    hits
+
+# The programs of `bin` that `query` matches and no app runs, best first.
+fn program_hits(query: StrView, apps: @Registry, bin: @Executables) -> Vec<Hit>
+    var hits: Vec<Hit> = vec_new<Hit>()
+    for i in 0..bin.len()
+        let name: StrView = match bin.name(i)
+            Some(n) => n
+            None => continue
+        if runs_as_app(apps, name)
+            continue
+        match fuzzy_score(query, name)
+            Some(s) => hits.push(Hit { score: s, index: i })
+            None => pass
+    sort<Hit>(@&hits)
+    hits
+
+# What the launcher offers for `query`, best first: matching apps by score,
+# then matching programs from `bin` by score, then the trimmed query as a
+# command line to run in a terminal. A program an app already runs is
+# offered as the app only. An empty (or blank) query offers every app, in
+# registry order, and nothing else. The picks view `query`, `apps` and
+# `bin`, which must outlive them.
+pub fn rank(query: StrView, apps: @Registry, bin: @Executables) -> Vec<Pick>
+    let q: StrView = query.trim()
+    var picks: Vec<Pick> = vec_new<Pick>()
+    for hit in app_hits(q, apps)
+        match apps.app(hit.index)
+            Some(app) => picks.push(Pick.App(app))
+            None => pass
+    if q.is_empty()
+        return picks
+    for hit in program_hits(q, apps, bin)
+        match bin.name(hit.index)
+            Some(name) => picks.push(Pick.Executable(name))
+            None => pass
+    picks.push(Pick.RunInTerminal(q))
+    picks

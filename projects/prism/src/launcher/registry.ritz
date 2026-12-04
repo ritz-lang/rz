@@ -1,0 +1,209 @@
+# The app registry: the apps prism-session launches by name, which the
+# launcher ranks before anything else and prism-open matches files against.
+#
+# `/etc/prism/apps.conf` holds one app per line, five `|`-separated fields,
+# each trimmed:
+#
+#     id | name | exec | accepts | role
+#
+# `id` is the stable key a launch request names, `name` is what the
+# launcher shows and matches, `exec` is the program and its arguments,
+# `accepts` is a comma-separated list of file extensions (`*` for any, empty
+# for none), and `role` is `gui` or `terminal`. Blank lines and lines
+# starting with `#` are skipped. The built-ins (Terminal, Buddhafinger,
+# Doom and the browser) always come first; a file entry with a built-in's id
+# replaces it, and any other entry is appended in file order.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# Where prism-session reads the registry from.
+pub const APPS_CONF: StrView = "/etc/prism/apps.conf"
+
+const FIELD_COUNT: i64 = 5
+const FIELD_SEPARATOR: u8 = '|'
+const COMMENT: StrView = "#"
+
+# How a launched app reaches the screen.
+pub enum AppRole
+    Gui             # draws its own surface over a display connection
+    Terminal        # runs in a terminal pane, on a pty
+
+# One registered app. Its text views the registry's own text, or a literal
+# for a built-in, so an App stays valid while its Registry lives.
+pub struct App
+    id: StrView             # the key a launch or open request names
+    name: StrView           # what the launcher shows and matches
+    exec: StrView           # the program, then its arguments
+    accepts: StrView        # file extensions, comma-separated; `*` for any
+    role: AppRole
+
+# Why apps.conf does not parse. Each variant carries the 1-based line.
+pub enum RegistryError
+    WrongFieldCount(i64)    # not five `|`-separated fields
+    EmptyField(i64)         # the id, name or exec is empty
+    UnknownRole(i64)        # the role is neither `gui` nor `terminal`
+    DuplicateId(i64)        # an id the file already gave
+
+impl RegistryError
+    # The 1-based line of apps.conf the error is on.
+    pub fn line(self: @RegistryError) -> i64
+        match *self
+            RegistryError.WrongFieldCount(n) => n
+            RegistryError.EmptyField(n) => n
+            RegistryError.UnknownRole(n) => n
+            RegistryError.DuplicateId(n) => n
+
+# Why load_registry gave no registry.
+pub enum LoadError
+    Read(Errno)             # apps.conf exists and could not be read
+    Parse(RegistryError)
+
+const BUILTINS: [4]App = [
+    App {
+        id: "terminal", name: "Terminal", exec: "/bin/rzsh", accepts: "",
+        role: AppRole.Terminal
+    },
+    App {
+        id: "buddhafinger", name: "Buddhafinger", exec: "/bin/buddhafinger",
+        accepts: "txt,md,ritz,toml,conf,sh,c,h,py,json", role: AppRole.Terminal
+    },
+    App { id: "doom", name: "Doom", exec: "/bin/doom", accepts: "wad", role: AppRole.Gui },
+    App {
+        id: "browser", name: "Browser", exec: "/bin/tempest", accepts: "html,htm",
+        role: AppRole.Gui
+    }
+]
+
+const ANY_EXTENSION: StrView = "*"
+const EXTENSION_SEPARATOR: u8 = ','
+
+impl App
+    # Whether the app opens files with extension `ext` (no dot): `ext` is
+    # in its `accepts` list, or the list holds `*`. Case matters.
+    pub fn opens(self: @App, ext: StrView) -> bool
+        var rest: StrView = self.accepts
+        while not rest.is_empty()
+            let comma: i64 = rest.find_byte(EXTENSION_SEPARATOR)
+            let listed: StrView = rest.take(comma).trim()
+            if listed.eq(ANY_EXTENSION) or (not listed.is_empty() and listed.eq(ext))
+                return true
+            rest = rest.skip(comma + 1)
+        false
+
+# The registered apps, built-ins first. It owns the text its file entries
+# view.
+pub struct Registry
+    text: String
+    apps: Vec<App>
+
+impl Registry
+    # The built-in apps alone: what the session runs without an apps.conf.
+    pub fn builtins() -> Registry
+        var apps: Vec<App> = vec_new<App>()
+        for app in BUILTINS
+            apps.push(app)
+        Registry { text: string_new(), apps: apps }
+
+    # The built-ins, then the apps `text` registers in apps.conf's format.
+    # The registry keeps `text`; its apps view it. Err names the first bad
+    # line.
+    pub fn parse(text: String) -> Result<Registry, RegistryError>
+        var reg: Registry = Registry.builtins()
+        reg.text = text
+        let all: StrView = reg.text.as_view()
+        var ids_in_file: Vec<StrView> = vec_new<StrView>()
+        var rest: StrView = all
+        var line_no: i64 = 0
+        while not rest.is_empty()
+            line_no += 1
+            let end: i64 = rest.find_byte('\n')
+            let line: StrView = rest.take(end).trim()
+            rest = rest.skip(end + 1)
+            if line.is_empty() or line.starts_with(COMMENT)
+                continue
+            let app: App = parse_line(line, line_no)?
+            if contains_id(@ids_in_file, app.id)
+                return Err(RegistryError.DuplicateId(line_no))
+            ids_in_file.push(app.id)
+            reg.add(app)
+        Ok(reg)
+
+    # How many apps are registered.
+    pub fn len(self: @Registry) -> i64
+        self.apps.len()
+
+    # The i-th app, built-ins first; None when out of range.
+    pub fn app(self: @Registry, i: i64) -> Option<App>
+        if i < 0 or i >= self.apps.len()
+            return None
+        Some(self.apps.get(i))
+
+    # The app registered under `id`, matched exactly; None when there is none.
+    pub fn find(self: @Registry, id: StrView) -> Option<App>
+        match self.index_of(id)
+            Some(i) => Some(self.apps.get(i))
+            None => None
+
+    fn index_of(self: @Registry, id: StrView) -> Option<i64>
+        for i in 0..self.apps.len()
+            if self.apps.get(i).id.eq(id)
+                return Some(i)
+        None
+
+    # Replace the app with `app`'s id, or append it.
+    fn add(self: @&Registry, app: App)
+        match self.index_of(app.id)
+            Some(i) => self.apps.set(i, app)
+            None => self.apps.push(app)
+
+fn contains_id(ids: @Vec<StrView>, id: StrView) -> bool
+    for i in 0..ids.len()
+        if ids.get(i).eq(id)
+            return true
+    false
+
+# One non-blank, non-comment line, already trimmed.
+fn parse_line(line: StrView, line_no: i64) -> Result<App, RegistryError>
+    var fields: [5]StrView = ["", "", "", "", ""]
+    var rest: StrView = line
+    for i in 0..FIELD_COUNT - 1
+        match rest.split_once(FIELD_SEPARATOR)
+            Some(pair) =>
+                fields[i] = pair.before.trim()
+                rest = pair.after
+            None => return Err(RegistryError.WrongFieldCount(line_no))
+    if rest.find_byte(FIELD_SEPARATOR) < rest.len
+        return Err(RegistryError.WrongFieldCount(line_no))
+    fields[FIELD_COUNT - 1] = rest.trim()
+    let id: StrView = fields[0]
+    let name: StrView = fields[1]
+    let exec: StrView = fields[2]
+    let accepts: StrView = fields[3]
+    let role_word: StrView = fields[4]
+    if id.is_empty() or name.is_empty() or exec.is_empty()
+        return Err(RegistryError.EmptyField(line_no))
+    let role: AppRole = match role_word
+        "gui" => AppRole.Gui
+        "terminal" => AppRole.Terminal
+        _ => return Err(RegistryError.UnknownRole(line_no))
+    Ok(App { id: id, name: name, exec: exec, accepts: accepts, role: role })
+
+# The registry at `path` (APPS_CONF on a running system). No file there is
+# the built-ins alone; an unreadable or malformed file is an Err, so the
+# caller can report it and fall back to Registry.builtins().
+pub fn load_registry(path: StrView) -> Result<Registry, LoadError>
+    let text: String = match read_file(path)
+        Ok(t) => t
+        Err(e) =>
+            match e
+                Errno.NoEnt => return Ok(Registry.builtins())
+                _ => return Err(LoadError.Read(e))
+    match Registry.parse(text)
+        Ok(reg) => Ok(reg)
+        Err(e) => Err(LoadError.Parse(e))

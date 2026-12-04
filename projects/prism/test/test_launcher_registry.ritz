@@ -1,0 +1,242 @@
+# The app registry: the built-in apps, the apps.conf line format, and how
+# a file entry overrides or extends the built-ins.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import ritzlib.fs { write_file, unlink }
+
+import launcher.registry {
+    App, AppRole, LoadError, Registry, RegistryError, load_registry
+}
+
+# The app registered under `id`. Fails the calling test when there is none.
+[[test_helper]]
+fn app_named(reg: @Registry, id: StrView) -> App
+    match reg.find(id)
+        Some(app) => app
+        None =>
+            assert false, "the app is registered"
+            reg.app(0).unwrap()
+
+# The registry `text` parses to. Fails the calling test on a parse error.
+[[test_helper]]
+fn parsed(text: StrView) -> Registry
+    match Registry.parse(string_from(text))
+        Ok(reg) => reg
+        Err(_) =>
+            assert false, "the text parses"
+            Registry.builtins()
+
+# The line a parse error names, or 0 when `text` parses.
+fn error_line(text: StrView) -> i64
+    match Registry.parse(string_from(text))
+        Ok(_) => 0
+        Err(e) => e.line()
+
+[[test]]
+fn test_registry_builtins_are_terminal_buddhafinger_doom_and_browser() -> i32
+    let reg: Registry = Registry.builtins()
+    assert reg.len() == 4
+    let term: App = app_named(@reg, "terminal")
+    assert term.name.eq("Terminal"), "Terminal's name"
+    assert term.role == AppRole.Terminal, "the terminal runs on a pty"
+    let bf: App = app_named(@reg, "buddhafinger")
+    assert bf.name.eq("Buddhafinger"), "Buddhafinger's name"
+    assert bf.exec.eq("/bin/buddhafinger"), "Buddhafinger's program"
+    let doom: App = app_named(@reg, "doom")
+    assert doom.name.eq("Doom"), "Doom's name"
+    assert doom.role == AppRole.Gui, "Doom draws its own window"
+    let web: App = app_named(@reg, "browser")
+    assert web.exec.eq("/bin/tempest"), "the browser is tempest"
+    0
+
+[[test]]
+fn test_registry_parse_reads_the_five_fields_trimmed() -> i32
+    let reg: Registry = parsed("  editor | Editor  |/bin/ed -s|txt,md| terminal \n")
+    assert reg.len() == 5, "the built-ins and one more"
+    let ed: App = app_named(@reg, "editor")
+    assert ed.name.eq("Editor"), "name"
+    assert ed.exec.eq("/bin/ed -s"), "exec keeps its arguments"
+    assert ed.accepts.eq("txt,md"), "accepts"
+    assert ed.role == AppRole.Terminal, "role"
+    0
+
+[[test]]
+fn test_registry_parse_appends_new_apps_after_the_builtins() -> i32
+    let reg: Registry = parsed("a|A|/bin/a||gui\nb|B|/bin/b||gui\n")
+    assert reg.len() == 6
+    match reg.app(4)
+        Some(app) =>
+            assert app.id.eq("a"), "the first file entry follows the built-ins"
+        None =>
+            assert false, "a fifth app"
+    match reg.app(5)
+        Some(app) =>
+            assert app.id.eq("b"), "file order is kept"
+        None =>
+            assert false, "a sixth app"
+    assert reg.app(6).is_none(), "nothing past the end"
+    assert reg.app(-1).is_none(), "nothing before the start"
+    0
+
+[[test]]
+fn test_registry_parse_entry_replaces_the_builtin_with_its_id() -> i32
+    let reg: Registry = parsed("doom | DOOM II | /bin/doom2 | wad | gui\n")
+    assert reg.len() == 4, "a replacement adds nothing"
+    let doom: App = app_named(@reg, "doom")
+    assert doom.name.eq("DOOM II"), "the file's name wins"
+    assert doom.exec.eq("/bin/doom2"), "the file's program wins"
+    0
+
+[[test]]
+fn test_registry_parse_skips_comments_and_blank_lines() -> i32
+    let reg: Registry = parsed("# apps\n\n   \n  # indented\nx|X|/bin/x||gui")
+    assert reg.len() == 5, "one app, no trailing newline needed"
+    assert reg.find("x").is_some(), "the app after the comments"
+    0
+
+[[test]]
+fn test_registry_parse_empty_text_is_the_builtins() -> i32
+    let reg: Registry = parsed("")
+    assert reg.len() == 4
+    0
+
+[[test]]
+fn test_registry_find_misses_an_unknown_id() -> i32
+    let reg: Registry = Registry.builtins()
+    assert reg.find("emacs").is_none(), "not registered"
+    assert reg.find("Doom").is_none(), "ids are matched exactly"
+    0
+
+[[test]]
+fn test_registry_parse_refuses_a_line_without_five_fields() -> i32
+    match Registry.parse(string_from("a|A|/bin/a||gui\nb|B|/bin/b|gui\n"))
+        Ok(_) =>
+            assert false, "four fields"
+        Err(e) =>
+            match e
+                RegistryError.WrongFieldCount(line) =>
+                    assert line == 2
+                _ =>
+                    assert false, "a field-count error"
+    match Registry.parse(string_from("a|A|/bin/a||gui|extra"))
+        Ok(_) =>
+            assert false, "six fields"
+        Err(e) =>
+            match e
+                RegistryError.WrongFieldCount(line) =>
+                    assert line == 1
+                _ =>
+                    assert false, "six fields is a field-count error"
+    0
+
+[[test]]
+fn test_registry_parse_refuses_an_empty_id_name_or_exec() -> i32
+    match Registry.parse(string_from(" |A|/bin/a||gui"))
+        Ok(_) =>
+            assert false, "an empty id"
+        Err(e) =>
+            match e
+                RegistryError.EmptyField(line) =>
+                    assert line == 1
+                _ =>
+                    assert false, "an empty-field error"
+    assert error_line("a||/bin/a||gui") == 1, "an empty name"
+    assert error_line("# c\na|A|  ||gui") == 2, "an empty exec"
+    0
+
+[[test]]
+fn test_registry_parse_refuses_an_unknown_role() -> i32
+    match Registry.parse(string_from("a|A|/bin/a||daemon"))
+        Ok(_) =>
+            assert false, "daemon is not a role"
+        Err(e) =>
+            match e
+                RegistryError.UnknownRole(line) =>
+                    assert line == 1
+                _ =>
+                    assert false, "an unknown-role error"
+    assert error_line("a|A|/bin/a||") == 1, "an empty role"
+    0
+
+[[test]]
+fn test_registry_parse_refuses_an_id_twice_in_the_file() -> i32
+    match Registry.parse(string_from("a|A|/bin/a||gui\n\na|A2|/bin/a2||gui\n"))
+        Ok(_) =>
+            assert false, "a repeated id"
+        Err(e) =>
+            match e
+                RegistryError.DuplicateId(line) =>
+                    assert line == 3
+                _ =>
+                    assert false, "a duplicate-id error"
+    0
+
+[[test]]
+fn test_load_registry_without_a_file_is_the_builtins() -> i32
+    let path: String = sandbox_path("apps-missing", ".conf")
+    match load_registry(path.as_view())
+        Ok(reg) =>
+            assert reg.len() == 4, "the built-ins alone"
+        Err(_) =>
+            assert false, "a missing apps.conf is not an error"
+    0
+
+[[test]]
+fn test_load_registry_reads_the_file() -> i32
+    let path: String = sandbox_path("apps", ".conf")
+    let wrote: bool = write_file(path.as_view(), "edit|Edit|/bin/edit|txt|terminal\n").is_ok()
+    let loaded: Result<Registry, LoadError> = load_registry(path.as_view())
+    let _gone: bool = unlink(path.as_view()).is_ok()
+    assert wrote, "the fixture is written"
+    match loaded
+        Ok(reg) =>
+            assert reg.len() == 5
+            assert reg.find("edit").is_some(), "the file's app"
+        Err(_) =>
+            assert false, "the file loads"
+    0
+
+[[test]]
+fn test_load_registry_reports_a_bad_file() -> i32
+    let path: String = sandbox_path("apps-bad", ".conf")
+    let wrote: bool = write_file(path.as_view(), "edit|Edit\n").is_ok()
+    let loaded: Result<Registry, LoadError> = load_registry(path.as_view())
+    let _gone: bool = unlink(path.as_view()).is_ok()
+    assert wrote, "the fixture is written"
+    match loaded
+        Ok(_) =>
+            assert false, "two fields do not load"
+        Err(e) =>
+            match e
+                LoadError.Parse(_) => pass
+                LoadError.Read(_) =>
+                    assert false, "the file was readable"
+    0
+
+[[test]]
+fn test_app_opens_a_listed_extension() -> i32
+    let reg: Registry = parsed("ed|Ed|/bin/ed| txt ,, md |terminal")
+    let ed: App = app_named(@reg, "ed")
+    assert ed.opens("txt"), "the first extension"
+    assert ed.opens("md"), "the last, trimmed"
+    assert not ed.opens("t"), "a whole extension, not a prefix"
+    assert not ed.opens("TXT"), "case matters"
+    assert not ed.opens(""), "an empty item is no extension"
+    0
+
+[[test]]
+fn test_app_opens_anything_with_a_star() -> i32
+    let reg: Registry = parsed("hex|Hex|/bin/hex|bin,*|terminal")
+    assert app_named(@reg, "hex").opens("wad"), "the wildcard"
+    0
+
+[[test]]
+fn test_app_opens_nothing_with_an_empty_list() -> i32
+    let reg: Registry = Registry.builtins()
+    assert not app_named(@reg, "terminal").opens("txt"), "the terminal opens no files"
+    assert app_named(@reg, "doom").opens("wad"), "Doom opens a wad"
+    0
