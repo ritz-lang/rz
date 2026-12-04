@@ -1,0 +1,141 @@
+# test_virtio_gpu_wire.ritz - the virtio-gpu 2D commands, byte for byte
+#
+# Offsets and type codes are the virtio 1.2 specification's (5.7.6); a
+# command encoded here is what a real device would read.
+
+import ritzlib.endian { endian_read_u32_le, endian_read_u64_le, endian_write_u32_le }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.span { span_from_vec }
+import backend.virtio_gpu_wire {
+    COMMAND_MAX_BYTES, DISPLAY_INFO_BYTES, GpuCommand, GpuRect, GpuRequest, GpuResponse,
+    DisplayMode, MemEntries, MemEntry, header_code, read_display_mode, write_display_info,
+}
+
+[[test]]
+fn test_wire_create_2d_puts_each_field_at_its_offset() -> i32
+    var buf: Vec<u8> = vec_zeroed<u8>(COMMAND_MAX_BYTES)
+    let req = GpuRequest.ResourceCreate2d { resource: 7, format: 2, width: 640, height: 480 }
+    let bytes: [u8] = req.encode(@&buf)
+    assert bytes.len() == 40, "a create is 40 bytes"
+    assert endian_read_u32_le(bytes, 0) == 0x0101, "the type"
+    assert endian_read_u32_le(bytes, 24) == 7, "resource id"
+    assert endian_read_u32_le(bytes, 28) == 2, "format"
+    assert endian_read_u32_le(bytes, 32) == 640, "width"
+    assert endian_read_u32_le(bytes, 36) == 480, "height"
+    0
+
+[[test]]
+fn test_wire_transfer_carries_rect_offset_and_resource() -> i32
+    var buf: Vec<u8> = vec_zeroed<u8>(COMMAND_MAX_BYTES)
+    let req = GpuRequest.TransferToHost2d {
+        rect: GpuRect.new(1, 2, 3, 4), offset: 0x1_0000_0010, resource: 9,
+    }
+    let bytes: [u8] = req.encode(@&buf)
+    assert bytes.len() == 56, "a transfer is 56 bytes"
+    assert endian_read_u32_le(bytes, 0) == 0x0105, "the type"
+    assert endian_read_u32_le(bytes, 24) == 1, "x"
+    assert endian_read_u32_le(bytes, 36) == 4, "height"
+    assert endian_read_u64_le(bytes, 40) == 0x1_0000_0010, "offset"
+    assert endian_read_u32_le(bytes, 48) == 9, "resource"
+    0
+
+[[test]]
+fn test_wire_decode_reads_back_what_encode_wrote() -> i32
+    var buf: Vec<u8> = vec_zeroed<u8>(COMMAND_MAX_BYTES)
+    let req = GpuRequest.SetScanout { rect: GpuRect.new(0, 0, 32, 16), scanout: 0, resource: 3 }
+    match GpuRequest.decode(req.encode(@&buf))
+        Some(got) =>
+            match got
+                SetScanout { rect, scanout, resource } =>
+                    assert rect.width == 32, "width"
+                    assert rect.height == 16, "height"
+                    assert scanout == 0, "scanout"
+                    assert resource == 3, "resource"
+                _ =>
+                    assert false, "a set-scanout"
+        None =>
+            assert false, "it decodes"
+    0
+
+[[test]]
+fn test_wire_attach_carries_its_runs() -> i32
+    var runs_buf: Vec<u8> = vec_zeroed<u8>(32)
+    var list: Vec<MemEntry> = vec_zeroed<MemEntry>(2)
+    list.set(0, MemEntry { addr: 0x1000, length: 64 })
+    list.set(1, MemEntry { addr: 0x9000, length: 32 })
+    let entries = MemEntries.write(@&runs_buf, span_from_vec(@list))
+    var buf: Vec<u8> = vec_zeroed<u8>(64)
+    let req = GpuRequest.AttachBacking { resource: 5, entries: entries }
+    let bytes: [u8] = req.encode(@&buf)
+    assert bytes.len() == 64, "32 bytes and two 16-byte runs"
+    assert endian_read_u32_le(bytes, 28) == 2, "nr_entries"
+    match GpuRequest.decode(bytes)
+        Some(got) =>
+            match got
+                AttachBacking(resource, runs) =>
+                    assert resource == 5, "resource"
+                    assert runs.count() == 2, "two runs"
+                    assert runs.get(1).addr == 0x9000, "the second run's address"
+                    assert runs.get(1).length == 32, "the second run's length"
+                _ =>
+                    assert false, "an attach"
+        None =>
+            assert false, "it decodes"
+    0
+
+[[test]]
+fn test_wire_decode_refuses_a_short_or_unknown_command() -> i32
+    var buf: Vec<u8> = vec_zeroed<u8>(COMMAND_MAX_BYTES)
+    let bytes: [u8] = span_from_vec(@buf)
+    endian_write_u32_le(bytes, 0, 0x0105)
+    assert GpuRequest.decode(bytes[0..40]).is_none(), "a transfer cut short"
+    endian_write_u32_le(bytes, 0, 0x0200)
+    assert GpuRequest.decode(bytes).is_none(), "a 3D command this device does not take"
+    endian_write_u32_le(bytes, 0, 0x0106)
+    endian_write_u32_le(bytes, 28, 100)
+    assert GpuRequest.decode(bytes).is_none(), "an attach claiming more runs than it holds"
+    0
+
+[[test]]
+fn test_wire_display_info_round_trips_scanout_zero() -> i32
+    var buf: Vec<u8> = vec_zeroed<u8>(DISPLAY_INFO_BYTES)
+    var modes: Vec<DisplayMode> = vec_zeroed<DisplayMode>(1)
+    modes.set(0, DisplayMode { rect: GpuRect.new(0, 0, 800, 600), enabled: true })
+    write_display_info(span_from_vec(@buf), span_from_vec(@modes))
+    assert endian_read_u32_le(span_from_vec(@buf), 0) == GpuResponse.OkDisplayInfo as u32, "type"
+    match read_display_mode(span_from_vec(@buf), 0)
+        Some(m) =>
+            assert m.enabled, "scanout 0 is on"
+            assert m.rect.width == 800, "width"
+            assert m.rect.height == 600, "height"
+        None =>
+            assert false, "scanout 0 is reported"
+    match read_display_mode(span_from_vec(@buf), 1)
+        Some(m) =>
+            assert not m.enabled, "scanout 1 is off"
+        None =>
+            assert false, "scanout 1 is reported"
+    0
+
+[[test]]
+fn test_wire_header_code_reads_the_type_of_a_whole_header() -> i32
+    var buf: Vec<u8> = vec_zeroed<u8>(24)
+    let bytes: [u8] = span_from_vec(@buf)
+    endian_write_u32_le(bytes, 0, GpuResponse.ErrInvalidParameter as u32)
+    match header_code(bytes)
+        Some(code) =>
+            assert code == 0x1205, "ERR_INVALID_PARAMETER"
+        None =>
+            assert false, "24 bytes is a header"
+    assert header_code(bytes[0..23]).is_none(), "23 bytes is not"
+    0
+
+[[test]]
+fn test_wire_encode_grows_a_short_buffer() -> i32
+    var buf: Vec<u8> = vec_zeroed<u8>(4)
+    let req = GpuRequest.ResourceFlush { rect: GpuRect.new(0, 0, 1, 1), resource: 2 }
+    let bytes: [u8] = req.encode(@&buf)
+    assert bytes.len() == 48, "a flush is 48 bytes"
+    assert buf.len() >= 48, "the buffer grew to hold it"
+    assert endian_read_u32_le(bytes, 40) == 2, "resource"
+    0
