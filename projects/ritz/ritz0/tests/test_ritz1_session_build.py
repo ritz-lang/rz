@@ -227,6 +227,7 @@ _FRONT = re.compile(
     r"|test_build_compiler_switch\.py::|test_ritzlib_output_goldens\.py::"
     r"|test_odr_comdat\.py::"
     r"|test_cas_private_symbol_worktrees\.py::"
+    r"|test_harland_initramfs_load\.py::"
     r"|test_heap_padded_size\.py::"
     r"|test_runner_compile_once\.py::"
     r"|test_ritz1_session_build\.py::"
