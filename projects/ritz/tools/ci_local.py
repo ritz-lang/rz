@@ -215,6 +215,16 @@ EXIT_SETUP = 3
 # the two separately.
 EXIT_BUDGET = 6
 
+# How long a --parallel --fail-fast run waits for the other jobs to die after
+# SIGTERM before escalating to SIGKILL (AGAST #5632).  A job child can miss a
+# SIGTERM that lands in the window between fork() and the child running its
+# first bytecode, when a Python signal handler inherited from the caller (the
+# tools tests run under pytest, whose SIGTERM handler ddtrace wraps) swallows
+# it -- the group lives on and its step runs to completion.  SIGKILL cannot be
+# caught, so escalating is what makes the cancellation deterministic.  This is
+# a bound on the kill path, never on a step's own sleep.
+KILL_GRACE_S = 5.0
+
 # pytest exits 3 too, for INTERNALERROR (a conftest or plugin crash), and a
 # step that runs it directly (`pytest ... | tee` under pipefail) passes that
 # straight through. Such a step's 3 is a crash, never a missing tool
@@ -998,6 +1008,71 @@ def _remove_checkouts(trees: dict[str, Path], scratch: Path | None) -> None:
                    capture_output=True)
 
 
+def _reap_jobs(procs: dict[str, tuple[int, Path, Path]], args,
+               outcomes: dict[str, int], killed: set[str],
+               grace: float) -> dict[str, str]:
+    """Wait for every job child, cancelling the others on the first failure.
+
+    AGAST #5632.  --fail-fast cancels the remaining process groups with
+    SIGTERM, but the wait is bounded: a child can miss a SIGTERM that lands
+    between fork() and its first bytecode (see KILL_GRACE_S), so escalate to
+    SIGKILL and, if even that does not land, return those jobs by name rather
+    than hang the gate.  `outcomes` and `killed` are filled in for the caller.
+    """
+    remaining = {pid: job for job, (pid, _, _) in procs.items()}
+    cancel_phase = None  # None -> "term" -> "kill"
+    cancel_at = None
+    gave_up: dict[str, str] = {}
+    while remaining:
+        while True:  # reap every ready child before deciding to kill
+            try:
+                pid, status = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                pid = 0
+            if pid == 0 or pid not in remaining:
+                break
+            job = remaining.pop(pid)
+            if os.WIFEXITED(status):
+                outcomes[job] = os.WEXITSTATUS(status)
+            elif os.WIFSIGNALED(status):
+                outcomes[job] = -os.WTERMSIG(status)
+                killed.add(job)
+            else:
+                outcomes[job] = -1
+            if args.fail_fast and outcomes[job] not in (0, EXIT_SETUP,
+                                                        EXIT_BUDGET) \
+                    and remaining and cancel_phase is None:
+                for opid in remaining:
+                    try:
+                        os.killpg(opid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                cancel_phase = "term"
+                cancel_at = time.monotonic() + grace
+        if not remaining:
+            break
+        now = time.monotonic()
+        if cancel_phase == "term" and now >= cancel_at:
+            print(f"[ci-local] fail-fast: job(s) "
+                  f"{', '.join(remaining.values())} did not exit after "
+                  f"{grace:g}s; sending SIGKILL", file=sys.stderr, flush=True)
+            for opid in remaining:
+                try:
+                    os.killpg(opid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            cancel_phase = "kill"
+            cancel_at = now + grace
+        elif cancel_phase == "kill" and now >= cancel_at:
+            # Unkillable (e.g. uninterruptible sleep): say so and return,
+            # rather than hang the gate forever.
+            for opid, job in remaining.items():
+                gave_up[job] = f"pid {opid} survived SIGKILL"
+            break
+        time.sleep(0.01)
+    return gave_up
+
+
 def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
                        scoped_out: list[str], plan_skip: list[str],
                        boots_likely: bool, cas_log: Path | None,
@@ -1028,6 +1103,19 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
                 # Child: its own process group (so the parent can kill the
                 # whole job's tree, not just the Python wrapper), its own log
                 # file, and its own checkout.
+                #
+                # Do not inherit the caller's signal dispositions (AGAST
+                # #5632): under the tools tests this process is pytest, whose
+                # SIGTERM handler ddtrace wraps, and an inherited handler can
+                # swallow the fail-fast kill.  Default dispositions mean a
+                # killed group really dies.
+                for sig in (signal.SIGTERM, signal.SIGINT,
+                            signal.SIGHUP, signal.SIGQUIT):
+                    signal.signal(sig, signal.SIG_DFL)
+                signal.pthread_sigmask(
+                    signal.SIG_UNBLOCK,
+                    {signal.SIGTERM, signal.SIGINT,
+                     signal.SIGHUP, signal.SIGQUIT})
                 try:
                     os.setpgid(0, 0)
                 except OSError:
@@ -1066,25 +1154,8 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
                 pass
             procs[job] = (pid, result_path, log_path)
 
-        remaining = {pid: job for job, (pid, _, _) in procs.items()}
-        while remaining:
-            pid, status = os.wait()
-            job = remaining.pop(pid)
-            if os.WIFEXITED(status):
-                outcomes[job] = os.WEXITSTATUS(status)
-            elif os.WIFSIGNALED(status):
-                outcomes[job] = -os.WTERMSIG(status)
-                killed.add(job)
-            else:
-                outcomes[job] = -1
-            if args.fail_fast and outcomes[job] not in (0, EXIT_SETUP,
-                                                        EXIT_BUDGET) \
-                    and remaining:
-                for opid in remaining:
-                    try:
-                        os.killpg(opid, signal.SIGTERM)
-                    except ProcessLookupError:
-                        pass
+        grace = float(os.environ.get("RZ_CI_LOCAL_KILL_GRACE_S", KILL_GRACE_S))
+        gave_up = _reap_jobs(procs, args, outcomes, killed, grace)
         wall = time.monotonic() - t0
     finally:
         _remove_checkouts(trees, scratch)
@@ -1124,6 +1195,8 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
             timings.extend((n, s, r) for n, s, r in result["timings"])
         elif job in killed:
             not_run.append(f"[{job}] (cancelled: fail-fast after another job failed)")
+        elif job in gave_up:
+            failures.append(f"[{job}] (cancelled: fail-fast, but {gave_up[job]})")
         else:
             failures.append(f"[{job}] (no verdict; exited {outcomes[job]})")
 
