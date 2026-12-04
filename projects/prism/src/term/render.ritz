@@ -1,25 +1,29 @@
 # Rasterise a terminal cell grid into a premultiplied RGBA8888 surface.
 #
 # The grid is the source of truth; this module only turns the rows it says
-# changed into pixels and names the damage a commit carries. The first
-# renderer may repaint whole rows (and the whole surface after a scroll);
-# the row-strip and glyph-atlas work in M4 changes how, not what.
+# changed into pixels and names the damage a commit carries. The surface
+# keeps the last frame, so a full-screen scroll moves its pixel rows up and
+# only the rows that entered or were written since are rasterised: a page of
+# output costs a page of new cells, not a screen per line.
 #
 # Pixel order is the display protocol's: red in the low byte, alpha in the
 # high, one row every `stride` bytes, with the stride rounded up to 64.
 
-import ritzlib.span { Span }
+import ritzlib.span { Span, span_from_ptr }
 
 import api.display_buffer { mix_premultiplied, pack_pixel, pack_rgba }
 import term.cell { ATTR_BOLD, ATTR_REVERSE, ATTR_UNDERLINE, Cell }
 import term.font { Face }
-import term.screen { Cells, PaintPlan }
+import term.screen { CellRect, Cells, PaintPlan }
 import term.theme { GLASS_ALPHA, TERM_BACKGROUND, TERM_CURSOR, TERM_FOREGROUND }
 import types.rect { Rect }
 
 # A row starts on a 64-byte boundary; api.display_buffer is the wire's
 # definition of that stride.
 const ROW_ALIGNMENT: i64 = 64
+# A glyph's coverage is 4 bits a pixel: 16 levels, 17 apart on 0..255.
+const COVERAGE_LEVELS: i64 = 16
+const COVERAGE_STEP: i64 = 17
 
 # The bytes one row of `width` pixels needs: width * 4, rounded up to 64.
 pub fn row_bytes(width: i64) -> i64
@@ -105,24 +109,46 @@ impl Surface
             return
         self.store(y * self.stride + x * 4, word)
 
-    # Fill the w-by-h rectangle at (x, y) with one premultiplied word.
+    # Fill the w-by-h rectangle at (x, y) with one premultiplied word: the
+    # first row word by word, every other row a copy of it.
     fn fill(self: @Surface, x: i64, y: i64, w: i64, h: i64, word: u32)
         let x0: i64 = clamp(x, 0, self.width)
         let x1: i64 = clamp(x + w, 0, self.width)
         let y0: i64 = clamp(y, 0, self.height)
         let y1: i64 = clamp(y + h, 0, self.height)
-        for yy in y0..y1
-            let row: i64 = yy * self.stride
-            for xx in x0..x1
-                self.store(row + xx * 4, word)
+        if x1 <= x0 or y1 <= y0
+            return
+        let first: Span<u32> = self.row_words(y0, x0, x1)
+        first.fill(word)
+        for yy in y0 + 1..y1
+            let _copied: i64 = self.row_words(yy, x0, x1).copy_from(first)
 
-    # `word` at byte `at` in the buffer's order: red first, alpha last.
+    # The pixels x0..x1 of row `y` as words, red in the low byte as a
+    # little-endian load reads the buffer. The caller has clipped the span
+    # to the surface.
+    fn row_words(self: @Surface, y: i64, x0: i64, x1: i64) -> Span<u32>
+        span_from_ptr<u32>(self.pixels.get_ptr(y * self.stride + x0 * 4) as *u32, x1 - x0)
+
+    # Move the pixel rows `from..height` up to start at row 0; the rows
+    # they leave at the bottom keep their old pixels for the caller to
+    # repaint. Nothing moves when `from` is not inside the surface.
+    fn move_rows_up(self: @Surface, from: i64)
+        if from <= 0 or from >= self.height
+            return
+        let total: i64 = self.height * self.stride
+        let start: i64 = from * self.stride
+        let dest: Span<u8> = self.pixels.slice(0, total - start)
+        let _moved: i64 = dest.copy_from(self.pixels.slice(start, total))
+
+    # `word` at byte `at`, which is in the surface and 4-byte aligned.
     fn store(self: @Surface, at: i64, word: u32)
-        let px: *u8 = self.pixels.get_ptr(at)
-        *(px + 0) = (word & 0xFF) as u8
-        *(px + 1) = ((word >> 8) & 0xFF) as u8
-        *(px + 2) = ((word >> 16) & 0xFF) as u8
-        *(px + 3) = (word >> 24) as u8
+        *(self.pixels.get_ptr(at) as *u32) = word
+
+# What one render changed: the surface-local area to commit, and how many
+# cells it rasterised to get there.
+pub struct Paint
+    damage: Rect            # the surface-local area that changed
+    cells: i64              # cells drawn from the grid
 
 # A face and a theme, ready to paint any grid.
 pub struct Renderer
@@ -138,42 +164,66 @@ impl Renderer
     pub fn face(self: @Renderer) -> Face
         self.face
 
-    # Paint the rows `cells` reports changed into `out`; return the surface-
-    # local rectangle that changed, or None when no row is dirty. After a
-    # full-screen scroll every row is repainted, because a move of the cell
-    # rows is not a move of the pixels (the cell grid may have a different
-    # origin and the surface may have margins).
-    pub fn render(self: @Renderer, cells: @&Cells, out: @Surface) -> Option<Rect>
+    # Bring `out` up to date with `cells`; return what changed, or None when
+    # nothing did. `out` must hold the frame this renderer last painted for
+    # `cells`: a full-screen scroll moves those pixels up, then only the
+    # rows the grid names and the caret's old and new cells are rasterised.
+    # A scroll of the whole screen or more, or every row dirty, repaints the
+    # surface.
+    pub fn render(self: @Renderer, cells: @&Cells, out: @Surface) -> Option<Paint>
         let plan: PaintPlan = cells.take_paint()
         let rows: i64 = cells.rows()
         let cols: i64 = cells.cols()
         if rows <= 0 or cols <= 0 or out.width() <= 0 or out.height() <= 0
             return None
-        let cell_w: i64 = self.face.cell_w()
         let cell_h: i64 = self.face.cell_h()
-        let full: bool = plan.scroll > 0 or (plan.lo == 0 and plan.hi >= rows)
+        let grid_w: i64 = cols * self.face.cell_w()
+        let full: bool = plan.scroll >= rows or (plan.lo <= 0 and plan.hi >= rows)
         var lo: i64 = plan.lo
         var hi: i64 = plan.hi
+        var damage: Option<Rect> = None
         if full
             lo = 0
             hi = rows
-        if hi <= lo
-            return None
-        let grid_w: i64 = cols * cell_w
-        let paper: u32 = self.theme.background()
-        if full
-            out.fill(0, 0, out.width(), out.height(), paper)
-        else
-            out.fill(0, lo * cell_h, grid_w, (hi - lo) * cell_h, paper)
-        for row in lo..hi
-            for col in 0..cols
-                let cell: Cell = cells.cell_at(row, col)
-                let cursor: bool = cells.is_cursor(row, col)
-                self.paint_cell(cell, row, col, cursor, out)
-        let damage: Rect = Rect.new(
-            0, (lo * cell_h) as i32, grid_w as u32, ((hi - lo) * cell_h) as u32
-        )
-        Some(damage)
+            out.fill(0, 0, out.width(), out.height(), self.theme.background())
+        else if plan.scroll > 0
+            out.move_rows_up(plan.scroll * cell_h)
+            damage = Some(Rect.new(0, 0, grid_w as u32, (rows * cell_h) as u32))
+        var painted: i64 = 0
+        if lo < hi
+            if not full
+                out.fill(0, lo * cell_h, grid_w, (hi - lo) * cell_h, self.theme.background())
+            for row in lo..hi
+                for col in 0..cols
+                    let cursor: bool = cells.is_cursor(row, col)
+                    self.paint_cell(cells.cell_at(row, col), row, col, cursor, out)
+            painted = (hi - lo) * cols
+            damage = Some(widen(damage, Rect.new(
+                0, (lo * cell_h) as i32, grid_w as u32, ((hi - lo) * cell_h) as u32
+            )))
+        if not full
+            match outside(plan.caret_before, lo, hi)
+                Some(at) =>
+                    damage = Some(widen(damage, self.repaint_cell(cells, at, out)))
+                    painted += 1
+                None => pass
+            match outside(plan.caret_after, lo, hi)
+                Some(at) =>
+                    damage = Some(widen(damage, self.repaint_cell(cells, at, out)))
+                    painted += 1
+                None => pass
+        match damage
+            Some(rect) => Some(Paint { damage: rect, cells: painted })
+            None => None
+
+    # The one cell `at` over the theme's background; the area it covers.
+    fn repaint_cell(self: @Renderer, cells: @&Cells, at: CellRect, out: @Surface) -> Rect
+        let cell_w: i64 = self.face.cell_w()
+        let cell_h: i64 = self.face.cell_h()
+        out.fill(at.col * cell_w, at.row * cell_h, cell_w, cell_h, self.theme.background())
+        let cursor: bool = cells.is_cursor(at.row, at.col)
+        self.paint_cell(cells.cell_at(at.row, at.col), at.row, at.col, cursor, out)
+        Rect.new((at.col * cell_w) as i32, (at.row * cell_h) as i32, cell_w as u32, cell_h as u32)
 
     # One cell: its background, then the glyph's coverage over it.
     fn paint_cell(
@@ -209,28 +259,52 @@ impl Renderer
                 out.put(x0 + gx, y0 + cell_h - 1, ink)
 
     # `c`'s ink over `bg`, both premultiplied words, one surface pixel per
-    # coverage level. The packed
-    # table is scanned a byte at a time, so the hot path does no division.
+    # coverage level, clipped to the surface. The 15 partial levels are
+    # blended once per cell and the packed table is scanned a byte at a
+    # time, so the per-pixel path neither blends nor divides.
     fn paint_glyph(
         self: @Renderer, c: u8, x0: i64, y0: i64, bg: u32, fg: u32, out: @Surface
     )
         let cell_w: i64 = self.face.cell_w()
-        let cell_h: i64 = self.face.cell_h()
         let packed = self.face.glyph(c)
         let bytes = packed.bytes()
-        if bytes.len == 0
+        if bytes.len == 0 or x0 < 0 or y0 < 0
             return
+        let w: i64 = min(cell_w, out.width() - x0)
+        let h: i64 = min(self.face.cell_h(), out.height() - y0)
+        if w <= 0 or h <= 0
+            return
+        var shades: [COVERAGE_LEVELS]u32
+        for level in 1..COVERAGE_LEVELS
+            shades[level] = mix_premultiplied(bg, fg, (level * COVERAGE_STEP) as u8)
+        shades[COVERAGE_LEVELS - 1] = fg
         let first: i64 = packed.first_pixel()
-        for gy in 0..cell_h
+        for gy in 0..h
+            let row: Span<u32> = out.row_words(y0 + gy, x0, x0 + w)
             let base: i64 = first + gy * cell_w
-            for gx in 0..cell_w
+            for gx in 0..w
                 let at: i64 = base + gx
                 let byte: u8 = bytes[at >> 1]
                 let level: u8 = if (at & 1) == 0 then byte >> 4 else byte & 0x0F
                 if level != 0
-                    let a: u8 = level * 17
-                    let pixel: u32 = if a == 255 then fg else mix_premultiplied(bg, fg, a)
-                    out.put(x0 + gx, y0 + gy, pixel)
+                    row[gx] = shades[level as i64]
+
+# The caret cell `at` when it lies outside rows lo..hi, which a render has
+# already repainted with the caret where it is now.
+fn outside(at: Option<CellRect>, lo: i64, hi: i64) -> Option<CellRect>
+    match at
+        Some(cell) => if cell.row >= lo and cell.row < hi then None else Some(cell)
+        None => None
+
+# `rect`, or the union of it with the damage so far.
+fn widen(so_far: Option<Rect>, rect: Rect) -> Rect
+    match so_far
+        Some(r) => r.union(rect)
+        None => rect
+
+# The smaller of `a` and `b`.
+fn min(a: i64, b: i64) -> i64
+    if a < b then a else b
 
 # `n` limited to lo..hi.
 fn clamp(n: i64, lo: i64, hi: i64) -> i64
