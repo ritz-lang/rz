@@ -11,7 +11,7 @@
 #
 #   bash projects/harland/tools/test_crash_export_boot.sh
 #   SKIP_BUILD=1      reuse build/debug's kernel and loader
-#   BOOT_TIMEOUT=N    seconds QEMU may run (default 180)
+#   BOOT_TIMEOUT=N    seconds QEMU may run (default 180; TCG: x4)
 #   KEEP_WORK=DIR     copy the serial, export and fixture logs there
 #
 # Exit: 0 = pass; 1 = a check failed; 3 = a required tool is missing.
@@ -22,7 +22,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
-TIMEOUT="${BOOT_TIMEOUT:-180}"
 GUEST_MAC="52:54:00:12:34:56"
 
 EXIT_SETUP=3
@@ -39,10 +38,11 @@ else
     [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
 fi
 
+. "$SCRIPT_DIR/accel.sh"
 if [ -z "${ACCEL:-}" ]; then
-    . "$SCRIPT_DIR/accel.sh"
     detect_accel
 fi
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-180}")
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     (cd "$ROOT_DIR" && ./rz build harland) || { echo "FAIL: building harland"; exit 1; }

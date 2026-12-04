@@ -35,8 +35,8 @@ OVMF_VARS=""
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
+. "$SCRIPT_DIR/accel.sh"
 if [ -z "${ACCEL:-}" ]; then
-    . "$SCRIPT_DIR/accel.sh"
     detect_accel
 fi
 
@@ -85,7 +85,7 @@ if [ -n "$OVMF_VARS" ]; then
 fi
 
 echo "=== Booting netd with the SNTP fixture (time $OWNED_TIME) ==="
-timeout "${BOOT_TIMEOUT:-300}" qemu-system-x86_64 -machine q35,kernel-irqchip=split -accel "$ACCEL" \
+timeout "$(accel_timeout "${BOOT_TIMEOUT:-300}")" qemu-system-x86_64 -machine q35,kernel-irqchip=split -accel "$ACCEL" \
     -cpu Haswell-v1 -smp 2 -m 2G \
     -device intel-iommu,intremap=on,eim=on \
     -display none -no-reboot -monitor none \

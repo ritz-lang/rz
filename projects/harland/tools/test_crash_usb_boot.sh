@@ -20,7 +20,7 @@
 #
 #   bash projects/harland/tools/test_crash_usb_boot.sh
 #   SKIP_BUILD=1      consume the existing out/<compiler>/<profile>/ image read-only
-#   BOOT_TIMEOUT=N    seconds QEMU may run (default 180)
+#   BOOT_TIMEOUT=N    seconds QEMU may run (default 180; TCG: x4)
 #   ACCEL=kvm|tcg     QEMU accelerator (default: kvm when QEMU can start under it)
 #   KEEP_WORK=DIR     copy the serial log and the crash file there
 #
@@ -31,7 +31,6 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
-TIMEOUT="${BOOT_TIMEOUT:-180}"
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -52,10 +51,11 @@ else
     [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
 fi
 
+. "$SCRIPT_DIR/accel.sh"
 if [ -z "${ACCEL:-}" ]; then
-    . "$SCRIPT_DIR/accel.sh"
     detect_accel
 fi
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-180}")
 
 # The OS image: /bin/netd, which takes the seat, is in its initramfs.
 . "$HARLAND_DIR/tools/os_out.sh"

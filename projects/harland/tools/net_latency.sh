@@ -74,10 +74,10 @@
 #   SMP=1 bash projects/harland/tools/net_latency.sh
 #
 # Env: NIC (virtio or e1000e, above), SMP (4), SPIN (unset), BURST (unset: one echo at a time),
-# COUNT (200), WARMUP (20), INTERVAL_MS (10), ACCEL (kvm if /dev/kvm is usable, else tcg),
+# COUNT (200), WARMUP (20), INTERVAL_MS (10), ACCEL (kvm if QEMU can start under it, else tcg),
 # CPU (Haswell-v1; pass, say, 'Haswell-v1,-pcid,-invpcid' to measure the plain-CR3
 # path, since the kernel enables PCID only when the CPU exposes it), BOOT_TIMEOUT
-# (300 s per boot), KEEP_WORK=DIR (keep the serial logs there).
+# (300 s per boot; TCG: x4), KEEP_WORK=DIR (keep the serial logs there).
 # Exit: 0 = every owner measured; 1 = a boot or a window failed; 3 = a
 # required tool is missing.
 
@@ -87,7 +87,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
-TIMEOUT="${BOOT_TIMEOUT:-300}"
 BURST="${BURST:-}"
 if [ -n "$BURST" ]; then
     case "$BURST" in ''|*[!0-9]*|0) echo "FAIL: BURST=$BURST: want a positive count"; exit 1 ;; esac
@@ -122,10 +121,11 @@ OVMF_VARS=""
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
+. "$SCRIPT_DIR/accel.sh"
 if [ -z "${ACCEL:-}" ]; then
-    . "$SCRIPT_DIR/accel.sh"
     detect_accel
 fi
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
 # indium/tools/indium_build.py builds every package with a Harland [[bin]]
 # (a package's `[indium] compiler` pin applied) and stages the ELFs.

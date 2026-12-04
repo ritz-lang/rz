@@ -32,7 +32,6 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECTS_DIR="$(cd "$HARLAND_DIR/.." && pwd)"
-TIMEOUT="${BOOT_TIMEOUT:-300}"
 NICS="${NICS:-virtio e1000e}"
 
 EXIT_SETUP=3
@@ -55,10 +54,11 @@ OVMF_VARS=""
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
+. "$SCRIPT_DIR/accel.sh"
 if [ -z "${ACCEL:-}" ]; then
-    . "$SCRIPT_DIR/accel.sh"
     detect_accel
 fi
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build

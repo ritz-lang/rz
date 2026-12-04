@@ -64,8 +64,8 @@ OVMF_VARS=""
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
+. "$SCRIPT_DIR/accel.sh"
 if [ -z "${ACCEL:-}" ]; then
-    . "$SCRIPT_DIR/accel.sh"
     detect_accel
 fi
 NIC="${NIC:-both}"
@@ -142,7 +142,7 @@ print(*(x.getsockname()[1] for x in s))')
     local proxy=$!
 
     echo "=== Boot ($name): netd + tcp_test on $nic_dev"
-    timeout "${BOOT_TIMEOUT:-900}" qemu-system-x86_64 \
+    timeout "$(accel_timeout "${BOOT_TIMEOUT:-900}")" qemu-system-x86_64 \
         -machine q35,kernel-irqchip=split -accel "$ACCEL" \
         -cpu Haswell-v1 -smp 2 -m 2G \
         -device intel-iommu,intremap=on,eim=on \
@@ -253,7 +253,7 @@ print(*(x.getsockname()[1] for x in s))')
     fi
 
     echo "=== Boot ($tag): tcp_serve_test on $nic_dev"
-    timeout "${BOOT_TIMEOUT:-300}" qemu-system-x86_64 \
+    timeout "$(accel_timeout "${BOOT_TIMEOUT:-300}")" qemu-system-x86_64 \
         -machine q35,kernel-irqchip=split -accel "$ACCEL" \
         -cpu Haswell-v1 -smp 2 -m 2G \
         -device intel-iommu,intremap=on,eim=on \

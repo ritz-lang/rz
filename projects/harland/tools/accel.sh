@@ -16,3 +16,14 @@ detect_accel() {
         ACCEL=tcg
     fi
 }
+
+# accel_timeout SECONDS: the boot cap for the chosen ACCEL.  A gate sizes
+# BOOT_TIMEOUT for KVM; TCG runs the same boot several times slower, so it
+# gets four times the cap, test_selfhost_boot.sh's factor.
+accel_timeout() {
+    if [ "${ACCEL:-}" = tcg ]; then
+        echo $(($1 * 4))
+    else
+        echo "$1"
+    fi
+}
