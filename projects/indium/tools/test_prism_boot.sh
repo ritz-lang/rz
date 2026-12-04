@@ -74,6 +74,8 @@
 #                        stage always boots `-- mode=prism`)
 #        OVMF_CODE=F     OVMF firmware to use (default: search the usual paths)
 #        GOP_WIDTH=W GOP_HEIGHT=H  the VGA EDID mode (default 1600x900)
+#        PRISMD_BOOTS=N  boot `-- mode=prismd` N times, each checked (default 1)
+#        PRISMD_ONLY=1   run only the mode=prismd boots: the stress run
 #
 # Exit: 0 = the session passed; 1 = a phase failed, an unexpected exit, or
 #       a build failed; 3 = a required tool is missing: a SETUP ERROR, as
@@ -86,6 +88,7 @@ INDIUM_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$INDIUM_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 TIMEOUT="${BOOT_TIMEOUT:-300}"
+PRISMD_BOOTS="${PRISMD_BOOTS:-1}"
 PRISM_CMDLINE="${PRISM_CMDLINE:--- mode=prism-session}"
 # The GOP mode QEMU advertises in EDID, the Makefile's default (AGAST #5459).
 GOP_WIDTH="${GOP_WIDTH:-1600}"
@@ -266,6 +269,44 @@ boot_prismd() {
         -drive "format=raw,file=fat:rw:$WORK/esp" >/dev/null 2>&1
 }
 
+# PRISMD_BOOTS boots of `-- mode=prismd`, each checked in full: init hands
+# each child its endpoint at spawn, so no boot depends on where a grant lands
+# (AGAST #5663). A boot's log is kept as prismd/serial.log for the tail below.
+run_prismd_boots() {
+    local n=1 failed=0
+    while [ "$n" -le "$PRISMD_BOOTS" ]; do
+        local prismd_rc=0 boot_failed=0
+        rm -f "$WORK/prismd/serial.log"
+        boot_prismd || prismd_rc=$?
+        if [ "$prismd_rc" -ne 0 ]; then
+            echo "FAIL: mode=prismd boot $n/$PRISMD_BOOTS did not power off (qemu $prismd_rc)" >&2
+            boot_failed=1
+        fi
+        for marker in "prismd: client connected" "prismd: surface 1 64x48" \
+                      "prismd: frame 1 composite" "prismd: sample at" "rgb 255 0 0" \
+                      "prism_client: filled 64x48" "prism_client: frame 1 for surface 1" \
+                      "[init_prismd] client exited 0" "[init_prismd] prismd exited 0"; do
+            if ! grep -aqF "$marker" "$WORK/prismd/serial.log" 2>/dev/null; then
+                echo "FAIL: mode=prismd boot $n/$PRISMD_BOOTS did not report '$marker' (AGAST #5555)" >&2
+                boot_failed=1
+            fi
+        done
+        if [ "$boot_failed" -ne 0 ]; then
+            echo "----- mode=prismd boot $n serial log (tail) -----" >&2
+            tail -40 "$WORK/prismd/serial.log" 2>/dev/null | sed 's/^/  prismd: /' >&2
+            failed=1
+        fi
+        n=$((n + 1))
+    done
+    [ "$failed" -eq 0 ] && echo "PASS: $PRISMD_BOOTS mode=prismd boot(s): prismd took a client, composited its surface, logged a frame time, and stopped"
+    return "$failed"
+}
+
+if [ -n "${PRISMD_ONLY:-}" ]; then
+    run_prismd_boots
+    exit $?
+fi
+
 rc=0
 out_none="$(boot no-serial none)" || rc=1
 printf '%s\n' "$out_none"
@@ -422,25 +463,7 @@ fi
 # The display-server boot: one client creates a surface on a buffer prismd
 # grants, prismd composites it and logs a frame time, then both stop and the
 # machine powers off (AGAST #5555).
-prismd_rc=0
-boot_prismd || prismd_rc=$?
-if [ "$prismd_rc" -ne 0 ]; then
-    echo "FAIL: the mode=prismd boot did not power off (qemu $prismd_rc)" >&2
-    rc=1
-fi
-for marker in "prismd: client connected" "prismd: surface 1 64x48" \
-              "prismd: frame 1 composite" "prismd: sample at" "rgb 255 0 0" \
-              "prism_client: filled 64x48" "prism_client: frame 1 for surface 1" \
-              "[init_prismd] client exited 0" "[init_prismd] prismd exited 0"; do
-    if ! grep -aqF "$marker" "$WORK/prismd/serial.log" 2>/dev/null; then
-        echo "FAIL: the mode=prismd boot did not report '$marker' (AGAST #5555)" >&2
-        rc=1
-    fi
-done
-if [ "$rc" -ne 0 ] && [ -f "$WORK/prismd/serial.log" ]; then
-    echo "----- mode=prismd serial log (tail) -----" >&2
-    tail -40 "$WORK/prismd/serial.log" | sed 's/^/  prismd: /' >&2
-fi
+run_prismd_boots || rc=1
 
 if [ "$rc" -eq 0 ]; then
     echo "PASS: make prism boots the Indium session, no serial console"
@@ -450,7 +473,6 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS: over PS/2 alone, with no virtio keyboard, the login, the shell and Super+Space / Alt+Tab work"
     echo "PASS: vkcube splits the screen, resizes with the layout, and spins"
     echo "PASS: /bin/rz --version ran in the Indium image (serial log)"
-    echo "PASS: prismd took a client, composited its surface, logged a frame time, and stopped"
     echo "PASS: /bin/ssh -h ran in the Indium image (serial log)"
     echo "PASS: -- mode=prism fell back to the v1 session and a typed command echoed"
     echo "PASS: Indium renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
