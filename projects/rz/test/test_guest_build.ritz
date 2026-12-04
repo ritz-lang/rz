@@ -2,11 +2,18 @@
 # scaffolded package plans, the packages it refuses, and how a plan runs.
 #
 # The packages are scaffolded by src.new into a sandbox, so the plan is the
-# one a person at the dev-box prompt gets from `rz new` then `rz build`.
+# one a person at the dev-box prompt gets from `rz new` then `rz build`. The
+# freshness tests date every file with set_times, so none depends on how far
+# the clock moves between two writes.
 
-import ritzlib.fs { is_dir, mkdir, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.fmt
+import ritzlib.fs {
+    FileTime, is_dir, is_file, mkdir, mkdir_all, path_join, read_file, remove_dir_all,
+    set_times, write_file
+}
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.span { Span, span_empty }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_empty, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { duration_ms }
@@ -14,8 +21,7 @@ import ritzlib.testlib { sandbox_path }
 import lib.manifest { manifest_load }
 import lib.manifest_types { string_at }
 import src.guest_build {
-    Archive, Plan, RunError, Step, Toolchain, harland_toolchain, plan_build,
-    run_program
+    Archive, Plan, RunError, Step, Toolchain, harland_toolchain, plan_build, run_program
 }
 import src.guest_progress { Progress, Stamps }
 import src.new { Host, Kind, Layout, NewRequest }
@@ -308,7 +314,7 @@ fn test_plan_run_writes_the_planned_archive() -> i32
     var plan: Plan = plan_of(debug.as_view(), span_empty<StrView>())
     plan.archives.push(Archive { path: library, members: members })
     var progress: Progress = quiet_progress()
-    let result = plan.run(@&progress)
+    let result = plan.run(1, @&progress)
     let written: @Archive = @plan.archives[0]
     let data: String = match read_file(written.path.as_view())
         Ok(bytes) => bytes
@@ -405,6 +411,7 @@ fn quiet_progress() -> Progress
     Progress.new("test", duration_ms(0), Stamps.Off)
 
 # A plan whose steps run `programs`, each with no arguments, into `out_dir`.
+# No step writes the output it names, so each is stale.
 fn plan_of(out_dir: StrView, programs: Span<StrView>) -> Plan
     var plan: Plan = Plan {
         out_dir: string_from(out_dir), steps: vec_new<Step>(),
@@ -413,7 +420,12 @@ fn plan_of(out_dir: StrView, programs: Span<StrView>) -> Plan
     for i in 0..programs.len
         var argv: Vec<String> = vec_new<String>()
         argv.push(string_from(programs[i]))
-        plan.steps.push(Step { label: string_from(programs[i]), argv: argv })
+        var output: String = string_new()
+        format_into(@&output, "{out_dir}/never-written-{i}")
+        plan.steps.push(Step {
+            label: string_from(programs[i]), argv: argv,
+            output: output, inputs: vec_new<String>(), after: vec_new<i64>(),
+        })
     plan
 
 [[test]]
@@ -423,7 +435,7 @@ fn test_plan_run_makes_the_output_dir_and_stops_at_the_first_failure() -> i32
     let programs: [3]StrView = ["/bin/true", "/bin/false", "/nonexistent/never-run"]
     let plan: Plan = plan_of(out_dir.as_view(), @programs)
     var progress: Progress = quiet_progress()
-    let result = plan.run(@&progress)
+    let result = plan.run(1, @&progress)
     let made: bool = is_dir(out_dir.as_view())
     remove_dir_all(root.as_view())
 
@@ -446,7 +458,7 @@ fn test_plan_run_reports_a_tool_that_cannot_start() -> i32
     let programs: [1]StrView = ["/nonexistent/ritz1_bootstrap"]
     let plan: Plan = plan_of(root.as_view(), @programs)
     var progress: Progress = quiet_progress()
-    let result = plan.run(@&progress)
+    let result = plan.run(1, @&progress)
     remove_dir_all(root.as_view())
     match result
         Ok(_) =>
@@ -474,25 +486,328 @@ fn test_run_program_passes_its_arguments_and_returns_the_exit_code() -> i32
             assert false, "/bin/true runs"
     0
 
+# ============================================================================
+# Freshness: a rebuild runs only the steps whose output is not current
+# ============================================================================
+
+const SOURCE_TIME: i64 = 1000000000     # when each source was written
+const BUILD_TIME: i64 = 2000000000      # when each output was written, after
+const EDIT_TIME: i64 = 3000000000       # an edit after the build
+
+# Date `path` at `ns` past the epoch. A path that is not there (a tool of the
+# image's toolchain, on the host) is left alone.
+fn date(path: StrView, ns: i64)
+    match set_times(path, FileTime.At(ns), FileTime.At(ns))
+        Ok(_) => pass
+        Err(_) => pass
+
+fn empty_plan() -> Plan
+    Plan {
+        out_dir: string_new(), steps: vec_new<Step>(),
+        programs: vec_new<String>(), archives: vec_new<Archive>(),
+    }
+
+# The plan for the package at `dir`.
+[[test_helper]]
+fn plan_for(dir: StrView, tools: @Toolchain) -> Plan
+    match manifest_load(dir)
+        Ok(m) =>
+            match plan_build(m.package(), tools)
+                Ok(plan) => return plan
+                Err(_) =>
+                    assert false, "the package plans"
+        Err(_) =>
+            assert false, "its manifest loads"
+    empty_plan()
+
+# Leave `plan` built: every input dated SOURCE_TIME, then every step's output
+# written and dated BUILD_TIME.
+[[test_helper]]
+fn mark_built(plan: @Plan)
+    for i in 0..plan.steps.len
+        let step: @Step = @plan.steps[i]
+        for j in 0..step.inputs.len
+            date(step.inputs[j].as_view(), SOURCE_TIME)
+    assert mkdir_all(plan.out_dir.as_view()).is_ok(), "the output directory"
+    for i in 0..plan.steps.len
+        let output: StrView = plan.steps[i].output.as_view()
+        assert write_file(output, "built").is_ok(), "an output"
+        date(output, BUILD_TIME)
+
+# The labels of the steps `plan` would run, comma-separated.
+fn stale_labels(plan: @Plan) -> String
+    let stale: Vec<bool> = plan.stale_steps()
+    var labels: Vec<StrView> = vec_new<StrView>()
+    for i in 0..stale.len
+        if stale[i]
+            labels.push(plan.steps[i].label.as_view())
+    joined(span_from_vec<StrView>(@labels))
+
+# `parts`, comma-separated.
+fn joined(parts: Span<StrView>) -> String
+    var out: String = string_new()
+    for i in 0..parts.len
+        if i > 0
+            out.push_str(", ")
+        out.push_str(parts[i])
+    out
+
+[[test]]
+fn test_stale_steps_runs_every_step_of_an_unbuilt_package() -> i32
+    let root: String = fresh_root("unbuilt")
+    let share: String = stub_ritzlib(root.as_view())
+    let dir: String = scaffold(root.as_view(), "hello", Kind.Bin)
+    let tools: Toolchain = toolchain_at(share.as_view())
+    let plan: Plan = plan_for(dir.as_view(), @tools)
+    let stale: Vec<bool> = plan.stale_steps()
+    remove_dir_all(root.as_view())
+
+    assert stale.len == 11, "five modules compiled and assembled, and the link"
+    for i in 0..stale.len
+        assert stale[i], "no output exists yet"
+    0
+
+[[test]]
+fn test_plan_run_of_an_unchanged_package_runs_nothing() -> i32
+    let root: String = fresh_root("noop")
+    let share: String = stub_ritzlib(root.as_view())
+    let dir: String = scaffold(root.as_view(), "hello", Kind.Bin)
+    let tools: Toolchain = toolchain_at(share.as_view())
+    let plan: Plan = plan_for(dir.as_view(), @tools)
+    mark_built(@plan)
+    # The image's tools are not on the host: a step that started would fail.
+    var progress: Progress = quiet_progress()
+    let result = plan.run(4, @&progress)
+    let program: String = out(dir.as_view(), "hello")
+    let link: Option<i64> = plan.step_making(program.as_view())
+    let unmade: Option<i64> = plan.step_making(path_join(dir.as_view(), "src/main.ritz").as_view())
+    remove_dir_all(root.as_view())
+
+    match link
+        Some(k) =>
+            assert k == 10, "the link, last"
+        None =>
+            assert false, "a step makes the program"
+    assert unmade.is_none(), "no step makes a source"
+    assert progress.times.reused() == 1, "the program is reported up to date"
+
+    match result
+        Ok(report) =>
+            assert report.steps_run() == 0, "nothing compiled, assembled or linked"
+            assert report.steps_reused() == 11, "every step reused"
+        Err(_) =>
+            assert false, "a current package builds without its tools"
+    0
+
+[[test]]
+fn test_stale_steps_after_an_edit_runs_the_modules_whose_closure_it_is_in() -> i32
+    let root: String = fresh_root("edit")
+    let share: String = stub_ritzlib(root.as_view())
+    let dir: String = scaffold(root.as_view(), "hello", Kind.Bin)
+    let tools: Toolchain = toolchain_at(share.as_view())
+    let plan: Plan = plan_for(dir.as_view(), @tools)
+    mark_built(@plan)
+    date(path_join(dir.as_view(), "src/greeting.ritz").as_view(), EDIT_TIME)
+    let edited_helper: String = stale_labels(@plan)
+    mark_built(@plan)
+    date(path_join(share.as_view(), "ritzlib/strview.ritz").as_view(), EDIT_TIME)
+    let edited_ritzlib: String = stale_labels(@plan)
+    remove_dir_all(root.as_view())
+
+    let helper: [5]StrView = [
+        "compile src.main", "assemble src.main", "compile src.greeting", "assemble src.greeting",
+        "link hello",
+    ]
+    let want_helper: String = joined(@helper)
+    assert edited_helper.as_view().eq(want_helper.as_view()), "main imports it; ritzlib doesn't"
+    let strview: [7]StrView = [
+        "compile src.main", "assemble src.main",
+        "compile ritzlib.strview", "assemble ritzlib.strview",
+        "compile src.greeting", "assemble src.greeting", "link hello",
+    ]
+    let want_strview: String = joined(@strview)
+    assert edited_ritzlib.as_view().eq(want_strview.as_view()), "each module that imports strview"
+    0
+
+[[test]]
+fn test_stale_steps_reruns_what_follows_an_output_newer_than_its_reader() -> i32
+    let root: String = fresh_root("newer")
+    let share: String = stub_ritzlib(root.as_view())
+    let dir: String = scaffold(root.as_view(), "hello", Kind.Bin)
+    let tools: Toolchain = toolchain_at(share.as_view())
+    let plan: Plan = plan_for(dir.as_view(), @tools)
+    mark_built(@plan)
+    date(out(dir.as_view(), "ritzlib.span.ll").as_view(), EDIT_TIME)
+    let labels: String = stale_labels(@plan)
+    remove_dir_all(root.as_view())
+
+    let want: StrView = "assemble ritzlib.span, link hello"
+    assert labels.as_view().eq(want), "the .ll's reader, then the link"
+    0
+
+# ============================================================================
+# The pool: steps run at once, in dependency order
+# ============================================================================
+
+# A step that runs `script` with /bin/sh, names `<dir>/<name>` its output and
+# runs after the steps `after` lists.
+fn sh_step(dir: StrView, name: StrView, script: StrView, after: Span<i64>) -> Step
+    var argv: Vec<String> = vec_new<String>()
+    argv.push(string_from("/bin/sh"))
+    argv.push(string_from("-c"))
+    argv.push(string_from(script))
+    var follows: Vec<i64> = vec_new<i64>()
+    follows.push_span(after)
+    Step {
+        label: string_from(name), argv: argv,
+        output: path_join(dir, name), inputs: vec_new<String>(), after: follows,
+    }
+
+# A script that marks `<dir>/<me>` started, then waits up to 3 s for
+# `<dir>/<other>` and fails if it never appears.
+fn meet_script(dir: StrView, me: StrView, other: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "touch {dir}/{me}; i=0; ")
+    format_into(@&out, "while [ ! -e {dir}/{other} ] && [ $i -lt 30 ]; ")
+    format_into(@&out, "do sleep 0.1; i=$((i+1)); done; [ -e {dir}/{other} ]")
+    out
+
+# Two steps that each wait for the other to start.
+fn meeting_plan(dir: StrView) -> Plan
+    var plan: Plan = plan_of(dir, span_empty<StrView>())
+    let a: String = meet_script(dir, "a", "b")
+    let b: String = meet_script(dir, "b", "a")
+    plan.steps.push(sh_step(dir, "meet.a", a.as_view(), span_empty<i64>()))
+    plan.steps.push(sh_step(dir, "meet.b", b.as_view(), span_empty<i64>()))
+    plan
+
+[[test]]
+fn test_plan_run_runs_independent_steps_at_once_up_to_jobs() -> i32
+    let root: String = fresh_root("pool")
+    let together: String = path_join(root.as_view(), "together")
+    let alone: String = path_join(root.as_view(), "alone")
+    var progress: Progress = quiet_progress()
+    let two: Plan = meeting_plan(together.as_view())
+    let both = two.run(2, @&progress)
+    let one: Plan = meeting_plan(alone.as_view())
+    let serial = one.run(1, @&progress)
+    remove_dir_all(root.as_view())
+
+    match both
+        Ok(report) =>
+            assert report.steps_run() == 2, "both ran"
+        Err(_) =>
+            assert false, "with two jobs the steps meet"
+    match serial
+        Ok(_) =>
+            assert false, "with one job the first step waits alone"
+        Err(e) =>
+            match e
+                RunError.Failed(_, code) =>
+                    assert code == 1, "the first step gave up"
+                _ =>
+                    assert false, "Err(Failed)"
+    0
+
+[[test]]
+fn test_plan_run_starts_a_step_once_the_steps_it_follows_are_done() -> i32
+    let root: String = fresh_root("order")
+    let d: StrView = root.as_view()
+    var plan: Plan = plan_of(d, span_empty<StrView>())
+    var first: String = string_new()
+    format_into(@&first, "sleep 0.3; touch {d}/first.done")
+    var second: String = string_new()
+    format_into(@&second, "[ -e {d}/first.done ]")
+    let after_first: [1]i64 = [0]
+    plan.steps.push(sh_step(d, "first", first.as_view(), span_empty<i64>()))
+    plan.steps.push(sh_step(d, "second", second.as_view(), @after_first))
+    var progress: Progress = quiet_progress()
+    let result = plan.run(4, @&progress)
+    remove_dir_all(root.as_view())
+
+    match result
+        Ok(report) =>
+            assert report.steps_run() == 2, "both ran"
+        Err(_) =>
+            assert false, "the second step saw the first one's file"
+    0
+
+[[test]]
+fn test_plan_run_removes_a_failed_steps_output() -> i32
+    let root: String = fresh_root("partial")
+    let d: StrView = root.as_view()
+    var plan: Plan = plan_of(d, span_empty<StrView>())
+    var script: String = string_new()
+    format_into(@&script, "echo partial > {d}/half.ll; exit 3")
+    plan.steps.push(sh_step(d, "half.ll", script.as_view(), span_empty<i64>()))
+    var progress: Progress = quiet_progress()
+    let result = plan.run(2, @&progress)
+    let left: bool = is_file(path_join(d, "half.ll").as_view())
+    remove_dir_all(root.as_view())
+
+    match result
+        Ok(_) =>
+            assert false, "exit 3 fails the build"
+        Err(e) =>
+            match e
+                RunError.Failed(program, code) =>
+                    assert program.eq("/bin/sh"), "the step's program"
+                    assert code == 3
+                _ =>
+                    assert false, "Err(Failed)"
+    assert not left, "a half-written output is not taken for current next time"
+    0
+
+[[test]]
+fn test_plan_run_writes_an_archive_only_when_a_member_is_newer() -> i32
+    let root: String = fresh_root("archivecurrent")
+    let debug: String = path_join(root.as_view(), "build/debug")
+    let member: String = path_join(root.as_view(), "lib.greet.o")
+    let library: String = path_join(root.as_view(), "libgreet.a")
+    assert write_file(member.as_view(), "abc").is_ok(), "write the object"
+    date(member.as_view(), SOURCE_TIME)
+    var members: Vec<String> = vec_new<String>()
+    members.push(string_from(member.as_view()))
+    var plan: Plan = plan_of(debug.as_view(), span_empty<StrView>())
+    plan.archives.push(Archive { path: string_from(library.as_view()), members: members })
+    var progress: Progress = quiet_progress()
+    let first = plan.run(1, @&progress)
+    date(library.as_view(), BUILD_TIME)
+    let second = plan.run(1, @&progress)
+    date(member.as_view(), EDIT_TIME)
+    let third = plan.run(1, @&progress)
+    remove_dir_all(root.as_view())
+
+    match first
+        Ok(report) =>
+            assert report.archives_written[0], "no archive yet"
+        Err(_) =>
+            assert false, "the first run writes it"
+    match second
+        Ok(report) =>
+            assert not report.archives_written[0], "the archive is newer than its member"
+        Err(_) =>
+            assert false, "the second run succeeds"
+    match third
+        Ok(report) =>
+            assert report.archives_written[0], "the member changed"
+        Err(_) =>
+            assert false, "the third run succeeds"
+    assert progress.times.reused() == 1, "the second run reports it up to date"
+    0
+
 [[test]]
 fn test_plan_run_records_a_target_per_program_it_links() -> i32
     let root: String = fresh_root("links")
     let program: String = path_join(root.as_view(), "hello")
     var plan: Plan = plan_of(root.as_view(), span_empty<StrView>())
-    var compile: Vec<String> = vec_new<String>()
-    compile.push(string_from("/bin/true"))
-    compile.push(string_from("-o"))
-    compile.push(path_join(root.as_view(), "src.main.ll"))
-    plan.steps.push(Step { label: string_from("compile src.main"), argv: compile })
-    var link: Vec<String> = vec_new<String>()
-    link.push(string_from("/bin/true"))
-    link.push(string_from("-o"))
-    link.push(string_from(program.as_view()))
-    link.push(path_join(root.as_view(), "src.main.o"))
-    plan.steps.push(Step { label: string_from("link hello"), argv: link })
+    let none: [0]i64 = []
+    let after_compile: [1]i64 = [0]
+    plan.steps.push(sh_step(root.as_view(), "src.main.ll", "true", @none))
+    plan.steps.push(sh_step(root.as_view(), "hello", "true", @after_compile))
     plan.programs.push(program)
     var progress: Progress = quiet_progress()
-    let result = plan.run(@&progress)
+    let result = plan.run(2, @&progress)
     remove_dir_all(root.as_view())
 
     match result
@@ -501,26 +816,4 @@ fn test_plan_run_records_a_target_per_program_it_links() -> i32
             assert false, "both steps run"
     assert progress.times.targets.len == 1, "the link makes the one target; the compile does not"
     assert progress.times.targets[0].name.eq("hello"), "named by the program"
-    0
-
-[[test]]
-fn test_step_writes_the_argument_after_dash_o() -> i32
-    let tools: Toolchain = harland_toolchain()
-    var argv: Vec<String> = vec_new<String>()
-    argv.push(string_from(tools.compiler))
-    argv.push(string_from("a.ritz"))
-    argv.push(string_from("-o"))
-    argv.push(string_from("a.ll"))
-    argv.push(string_from("--target"))
-    let step: Step = Step { label: string_from("compile a"), argv: argv }
-    match step.writes()
-        Some(out) =>
-            assert out.eq("a.ll"), "not the last argument"
-        None =>
-            assert false, "the step writes a.ll"
-    var bare: Vec<String> = vec_new<String>()
-    bare.push(string_from("/bin/true"))
-    bare.push(string_from("-o"))
-    let none: Step = Step { label: string_from("true"), argv: bare }
-    assert none.writes().is_none(), "a trailing -o names no file"
     0

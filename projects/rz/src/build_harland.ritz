@@ -4,7 +4,8 @@
 # named, or the workspace's projects/<name>; build, test and clean also take
 # --all, every project of the workspace. The build is src.guest_build: the
 # image's own ritz1_bootstrap -> rllvm -> rld, with the runtime's link inputs
-# in /lib and ritzlib's sources under /share.
+# in /lib and ritzlib's sources under /share. It runs -j N steps at once, one
+# per CPU without it, and reuses each object and program that is current.
 #
 # `run` builds, then runs the first [[bin]] with the arguments after `--` and
 # this process's stdio, and exits with its code. `clean` removes each
@@ -24,6 +25,7 @@ import lib.manifest { Manifest, manifest_load }
 import src.args { Args }
 import src.guest_build { Plan, Toolchain, harland_toolchain, plan_build, run_program }
 import src.guest_progress { Progress }
+import src.jobs { cpu_count, resolve_jobs }
 import src.test_discovery { discover_test_files }
 import src.workspace { discover_projects }
 
@@ -106,9 +108,19 @@ fn load(dir: StrView) -> Option<Manifest>
             eprint("Error: {e.render(where.as_view()).as_view()}\n")
             None
 
-# Build the package `manifest` describes and return its plan, whose
-# programs now exist. None, with the reason printed, when it does not build.
-fn build_package(manifest: @Manifest) -> Option<Plan>
+# How many steps a build runs at once: -j N, else one per CPU. None, with
+# the reason printed, when -j is not a positive integer.
+fn step_jobs(args: @Args) -> Option<i64>
+    match resolve_jobs(args.jobs, "", cpu_count())
+        Ok(n) => Some(n)
+        Err(e) =>
+            eprint("Error: {e.message()}\n")
+            None
+
+# Build the package `manifest` describes, `jobs` steps at once, and return
+# its plan, whose programs now exist. None, with the reason printed, when it
+# does not build.
+fn build_package(manifest: @Manifest, jobs: i64) -> Option<Plan>
     let tools: Toolchain = harland_toolchain()
     let plan: Plan = match plan_build(manifest.package(), @tools)
         Ok(p) => p
@@ -117,7 +129,7 @@ fn build_package(manifest: @Manifest) -> Option<Plan>
             return None
     var progress: Progress = Progress.start(manifest.package().name())
     progress.building()
-    match plan.run(@&progress)
+    match plan.run(jobs, @&progress)
         Ok(_) => pass
         Err(e) =>
             eprint("Error: {e.message().as_view()}\n")
@@ -127,17 +139,17 @@ fn build_package(manifest: @Manifest) -> Option<Plan>
 
 # Build the package at `dir`. None, with the reason printed, when it does
 # not load or build.
-fn load_and_build(dir: StrView) -> Option<Plan>
+fn load_and_build(dir: StrView, jobs: i64) -> Option<Plan>
     let manifest: Manifest = load(dir)?
-    build_package(@manifest)
+    build_package(@manifest, jobs)
 
 # Build the package at `dir`, then report the test files the guest cannot
 # run. 0 when it builds and has none.
-fn test_package(dir: StrView) -> i32
+fn test_package(dir: StrView, jobs: i64) -> i32
     let manifest: Manifest = match load(dir)
         Some(m) => m
         None => return 1
-    if build_package(@manifest).is_none()
+    if build_package(@manifest, jobs).is_none()
         return 1
     match discover_test_files(dir, manifest.package(), manifest.document())
         Ok(files) =>
@@ -170,12 +182,15 @@ fn clean_package(dir: StrView) -> i32
 pub fn cmd_build(args: Args) -> i32
     if args.release_mode
         return refuse_release()
+    let jobs: i64 = match step_jobs(@args)
+        Some(n) => n
+        None => return EXIT_USAGE
     let dirs: Vec<String> = match chosen_packages(@args)
         Some(d) => d
         None => return 1
     var status: i32 = 0
     for i in 0..dirs.len
-        if load_and_build(dirs[i].as_view()).is_none()
+        if load_and_build(dirs[i].as_view(), jobs).is_none()
             status = 1
     status
 
@@ -184,10 +199,13 @@ pub fn cmd_build(args: Args) -> i32
 pub fn cmd_run(args: Args, all: Span<StrView>) -> i32
     if args.release_mode
         return refuse_release()
+    let jobs: i64 = match step_jobs(@args)
+        Some(n) => n
+        None => return EXIT_USAGE
     let dir: String = match one_package(@args)
         Some(d) => d
         None => return 1
-    let plan: Plan = match load_and_build(dir.as_view())
+    let plan: Plan = match load_and_build(dir.as_view(), jobs)
         Some(p) => p
         None => return 1
     if plan.programs.len == 0
@@ -206,12 +224,15 @@ pub fn cmd_run(args: Args, all: Span<StrView>) -> i32
 pub fn cmd_test(args: Args) -> i32
     if args.release_mode
         return refuse_release()
+    let jobs: i64 = match step_jobs(@args)
+        Some(n) => n
+        None => return EXIT_USAGE
     let dirs: Vec<String> = match chosen_packages(@args)
         Some(d) => d
         None => return 1
     var status: i32 = 0
     for i in 0..dirs.len
-        let code: i32 = test_package(dirs[i].as_view())
+        let code: i32 = test_package(dirs[i].as_view(), jobs)
         if code != 0
             status = code
     status
