@@ -12,7 +12,9 @@ import ritzlib.termsession { Style, style_plain }
 
 import core.modes { Mode }
 import core.screen { LineSource, Screen, Size, View, Status, render, render_styled, screen_new, view_new, style_eq, style_escape, style_gutter }
-import syntax.lexer { Kind }
+import core.screen { LineStyler }
+import syntax.langs { Lang }
+import syntax.lexer { Kind, LineState, Token }
 import syntax.highlight { Highlighter, highlighter_new, kind_style }
 import syntax.marks { DiagMark, Marked, marked_new, marked_style }
 
@@ -333,4 +335,110 @@ fn test_status_line_shows_the_language_state() -> i32
     render(@&scr, @src, @&view, st, "")
     let row = scr.row_text(1)
     assert row.as_view().find("a.ritz  lsp: exited") < row.len()
+    0
+
+# ============================================================================
+# State across lines: a line is lexed from what the line above left open
+# ============================================================================
+
+const BLOCK_OPEN: u8 = 1
+
+# A test language: a `"""` line opens or closes a block, and every line of a
+# block, its fences included, is a String.
+fn lex_block_line(line: StrView, state: @&LineState, out: @&Vec<Token>)
+    let fence = line.eq("\"\"\"")
+    if state.mode == BLOCK_OPEN or fence
+        if line.len() > 0
+            out.push(Token { start: 0, len: line.len(), kind: Kind.String })
+    if fence
+        state.mode = if state.mode == BLOCK_OPEN then 0 else BLOCK_OPEN
+
+fn block_lang() -> Lang
+    Lang { name: "block", files: "", shebangs: "", lex: lex_block_line }
+
+[[test]]
+fn test_a_line_is_colored_by_what_the_line_above_left_open() -> i32
+    var scr = screen_new(Size { rows: 7, cols: 20 })
+    var view = view_new()
+    var hl = highlighter_new()
+    hl.set_lang(block_lang())
+    show(@&scr, @src_of("a\n\"\"\"\nb\n\"\"\"\nc"), @&view, @&hl)
+    assert style_eq(at(@scr, 0, 0), style_plain()), "before the block"
+    assert is(at(@scr, 2, 0), Kind.String), "inside the block"
+    assert style_eq(at(@scr, 4, 0), style_plain()), "after the block"
+    0
+
+[[test]]
+fn test_opening_a_block_recolors_the_lines_below() -> i32
+    var scr = screen_new(Size { rows: 7, cols: 20 })
+    var view = view_new()
+    var hl = highlighter_new()
+    hl.set_lang(block_lang())
+    show(@&scr, @src_of("a\nb\nc\nd"), @&view, @&hl)
+    assert hl.lexed() == 4
+    hl.lines_changed(1, 1, 1)
+    show(@&scr, @src_of("a\n\"\"\"\nc\nd"), @&view, @&hl)
+    assert is(at(@scr, 2, 0), Kind.String), "c is in the block"
+    assert is(at(@scr, 3, 0), Kind.String), "so is d"
+    assert hl.lexed() == 7, "the edit and the two lines below"
+    0
+
+[[test]]
+fn test_relexing_stops_where_the_state_comes_out_the_same() -> i32
+    var scr = screen_new(Size { rows: 7, cols: 20 })
+    var view = view_new()
+    var hl = highlighter_new()
+    hl.set_lang(block_lang())
+    show(@&scr, @src_of("a\nb\nc\nd"), @&view, @&hl)
+    hl.lines_changed(1, 1, 1)
+    show(@&scr, @src_of("a\nx\nc\nd"), @&view, @&hl)
+    assert hl.lexed() == 5, "only the edited line"
+    0
+
+[[test]]
+fn test_a_block_opened_above_the_window_colors_its_first_line() -> i32
+    var scr = screen_new(Size { rows: 4, cols: 20 })     # 2 text rows
+    var view = view_new()
+    var hl = highlighter_new()
+    hl.set_lang(block_lang())
+    let src = src_of("a\n\"\"\"\nb\nc\nd\ne")
+    view.top = 4
+    view.cursor_line = 4
+    show(@&scr, @src, @&view, @&hl)
+    assert view.top == 4, "the window starts at d"
+    assert is(at(@scr, 0, 0), Kind.String), "d is in the block opened on line 1"
+    assert hl.unsettled_before(4) == 4, "lines above the window are settled"
+    assert hl.stored_runs() == 2, "only the shown lines keep runs"
+    0
+
+[[test]]
+fn test_settled_lines_are_not_lexed_again_by_the_next_frame() -> i32
+    var scr = screen_new(Size { rows: 4, cols: 20 })
+    var view = view_new()
+    var hl = highlighter_new()
+    hl.set_lang(block_lang())
+    let src = src_of("a\n\"\"\"\nb\nc\nd\ne")
+    view.top = 4
+    view.cursor_line = 4
+    show(@&scr, @src, @&view, @&hl)
+    let once = hl.lexed()
+    show(@&scr, @src, @&view, @&hl)
+    assert hl.lexed() == once, "a second frame lexes nothing"
+    0
+
+[[test]]
+fn test_set_lang_relexes_only_on_a_change() -> i32
+    var scr = screen_new(Size { rows: 4, cols: 20 })
+    var view = view_new()
+    var hl = highlighter_new()
+    assert hl.lang().eq("ritz"), "Ritz by default"
+    show(@&scr, @src_of("let a"), @&view, @&hl)
+    hl.set_lang(block_lang())
+    assert hl.lang().eq("block"), "switched"
+    show(@&scr, @src_of("let a"), @&view, @&hl)
+    assert hl.lexed() == 2, "a new language re-lexes"
+    hl.set_lang(block_lang())
+    show(@&scr, @src_of("let a"), @&view, @&hl)
+    assert hl.lexed() == 2, "the same language does not"
+    assert style_eq(at(@scr, 0, 0), style_plain()), "`let` is no keyword in block"
     0

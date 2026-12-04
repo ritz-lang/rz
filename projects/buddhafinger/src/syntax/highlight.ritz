@@ -1,12 +1,18 @@
 # syntax/highlight.ritz - lexical colors for the screen, cached per line.
 #
 # A Highlighter is the screen's LineStyler (core/screen.ritz): it gives each
-# shown line's StyleRuns, lexing the line (syntax/lexer.ritz) the first time
-# it is asked and caching the runs. No lexical state crosses a line, so the
-# editor reports each edit as the lines it replaced and only those are lexed
-# again; the lines after it keep their runs and move with it.
+# shown line's StyleRuns, lexing the line with its language's lexer
+# (syntax/langs.ritz) the first time it is asked and caching the runs.
+#
+# A line is lexed from the LineState the line above left (a triple-quoted
+# string still open, a heredoc), and its entry remembers both that state and
+# the one it leaves. A line whose remembered state differs from what the line
+# above now leaves is lexed again, so an edit that opens or closes a string
+# recolors the lines below it, down to the first whose state comes out the
+# same. The screen settles the lines above the window before drawing it.
 #
 #   var hl = highlighter_new()
+#   hl.set_lang(python)
 #   render_styled(@&scr, @buf, @&view, @&hl, status, "")
 #   buf.split_line(pos(4, 2))
 #   hl.lines_changed(4, 1, 2)       # line 4 became lines 4 and 5
@@ -20,7 +26,8 @@ import ritzlib.termsession { Style, style_plain }
 
 import core.screen { LineStyler, StyleRun }
 import core.theme { Theme, theme_16, theme_dark }
-import syntax.lexer { Kind, Token, lex_line }
+import syntax.langs { Lang, LexLine }
+import syntax.lexer { Kind, LineState, Token, lex_ritz_line, line_state_new }
 
 # ============================================================================
 # Token styles
@@ -57,14 +64,28 @@ pub fn kind_style(k: Kind) -> Style
 # The per-line cache
 # ============================================================================
 
-# Line l's runs are runs[first .. first + count], when `lexed`.
+# What the cache holds for a line.
+enum Held
+    Nothing         # never lexed, or replaced since
+    State           # lexing it from `before` left `after`
+    Runs            # that, and its runs are runs[first .. first + count]
+
 struct Entry
-    lexed: bool
+    held: Held
     first: i64
     count: i64
+    before: LineState
+    after: LineState
+
+impl Entry
+    fn has_runs(self: @Entry) -> bool
+        match self.held
+            Runs => true
+            Nothing | State => false
 
 fn entry_stale() -> Entry
-    Entry { lexed: false, first: 0, count: 0 }
+    let none = line_state_new()
+    Entry { held: Held.Nothing, first: 0, count: 0, before: none, after: none }
 
 # Runs a re-lex leaves behind before the store is compacted, beyond the live
 # ones: compaction copies the live runs, so it runs at most once per this
@@ -76,21 +97,49 @@ pub struct Highlighter
     runs: Vec<StyleRun>     # every line's runs, back to back
     live: i64               # how many of `runs` an entry still points at
     lexed: i64              # lines lexed so far
-    toks: Vec<Token>        # lex_line's scratch
-    theme: Theme            # the colors it lexes with (AGAST #4976)
+    settled: i64            # lines [0, settled) lexed from the state above
+    toks: Vec<Token>        # the lexer's scratch
+    theme: Theme            # the colors it lexes with
+    lang: StrView           # the language's name, a literal in languages()
+    lex_line: LexLine
 
+# A Highlighter for Ritz.
 pub fn highlighter_new() -> Highlighter
-    Highlighter { lines: vec_new<Entry>(), runs: vec_new<StyleRun>(), live: 0, lexed: 0, toks: vec_new<Token>(), theme: theme_16(theme_dark()) }
+    Highlighter {
+        lines: vec_new<Entry>(),
+        runs: vec_new<StyleRun>(),
+        live: 0,
+        lexed: 0,
+        settled: 0,
+        toks: vec_new<Token>(),
+        theme: theme_16(theme_dark()),
+        lang: "ritz",
+        lex_line: lex_ritz_line
+    }
 
 impl Highlighter
     # The colors change: every line is lexed again when next shown.
     pub fn set_theme(self: @&Highlighter, theme: Theme)
         self.theme = theme
         self.reset()
+
+    # Color in language `lang`; a change re-lexes every line.
+    pub fn set_lang(self: @&Highlighter, lang: Lang)
+        if lang.name.eq(self.lang)
+            return
+        self.lang = lang.name
+        self.lex_line = lang.lex
+        self.reset()
+
+    # The language it colors in.
+    pub fn lang(self: @Highlighter) -> StrView
+        self.lang
     # Lines first .. first + old_count were replaced by new_count lines: an
     # edit within line l is (l, 1, 1), a split (l, 1, 2), joining l and l + 1
     # (l, 2, 1). The new lines are lexed when next shown; later lines move.
     pub fn lines_changed(self: @&Highlighter, first: i64, old_count: i64, new_count: i64)
+        if first < self.settled
+            self.settled = first
         let n = self.lines.len()
         if first >= n
             return                      # never shown: nothing cached
@@ -113,6 +162,7 @@ impl Highlighter
         self.lines.clear()
         self.runs.clear()
         self.live = 0
+        self.settled = 0
 
     # Lines lexed since the Highlighter was made.
     pub fn lexed(self: @Highlighter) -> i64
@@ -122,22 +172,46 @@ impl Highlighter
     pub fn stored_runs(self: @Highlighter) -> i64
         self.runs.len()
 
-    # Lex line l (`bytes`) into fresh runs at the end of the store.
-    fn lex(self: @&Highlighter, l: i64, bytes: [u8])
+    # The state line l is lexed from: what line l - 1 left, as last lexed.
+    fn state_before(self: @Highlighter, l: i64) -> LineState
+        if l == 0 or l > self.lines.len()
+            return line_state_new()
+        self.lines.get(l - 1).after
+
+    # True when line l was lexed from the state the line above now leaves.
+    fn is_current(self: @Highlighter, l: i64) -> bool
+        if l >= self.lines.len()
+            return false
+        let e = self.lines.get(l)
+        let before = self.state_before(l)
+        match e.held
+            Nothing => false
+            State | Runs => e.before.eq(@before)
+
+    # Lex line l (`bytes`) from the state above it, to hold `held` (State or
+    # Runs): its runs go at the end of the store.
+    fn lex(self: @&Highlighter, l: i64, bytes: [u8], held: Held)
         while self.lines.len() <= l
             self.lines.push(entry_stale())
+        let before = self.state_before(l)
         self.live -= self.lines.get(l).count
         self.lines.set(l, entry_stale())
         if self.runs.len() - self.live > self.live + SLACK_RUNS
             self.compact()
         self.toks.clear()
-        lex_line(bytes, @&self.toks)
+        var after = before
+        self.lex_line(bytes.as_strview(), @&after, @&self.toks)
         let first = self.runs.len()
-        for i in 0..self.toks.len()
-            let t = self.toks.get(i)
-            self.runs.push(StyleRun { start: t.start, len: t.len, style: themed_kind_style(t.kind, @self.theme) })
-        let count = self.toks.len()
-        self.lines.set(l, Entry { lexed: true, first: first, count: count })
+        match held
+            Runs =>
+                for i in 0..self.toks.len()
+                    let t = self.toks.get(i)
+                    let style = themed_kind_style(t.kind, @self.theme)
+                    self.runs.push(StyleRun { start: t.start, len: t.len, style: style })
+            Nothing | State => pass
+        let count = self.runs.len() - first
+        let entry = Entry { held: held, first: first, count: count, before: before, after: after }
+        self.lines.set(l, entry)
         self.live += count
         self.lexed += 1
 
@@ -146,7 +220,7 @@ impl Highlighter
         var kept: Vec<StyleRun> = vec_with_cap<StyleRun>(self.live + SLACK_RUNS)
         for l in 0..self.lines.len()
             var e = self.lines.get(l)
-            if e.lexed
+            if e.has_runs()
                 let from = e.first
                 e.first = kept.len()
                 for i in 0..e.count
@@ -155,9 +229,18 @@ impl Highlighter
         self.runs = kept
 
 impl LineStyler for Highlighter
+    fn unsettled_before(self: @&Highlighter, l: i64) -> i64
+        while self.settled < l and self.is_current(self.settled)
+            self.settled += 1
+        if self.settled < l then self.settled else l
+
+    fn settle(self: @&Highlighter, l: i64, bytes: [u8])
+        if not self.is_current(l)
+            self.lex(l, bytes, Held.State)
+
     fn runs(self: @&Highlighter, l: i64, bytes: [u8]) -> [StyleRun]
-        if l >= self.lines.len() or not self.lines.get(l).lexed
-            self.lex(l, bytes)
+        if not self.is_current(l) or not self.lines.get(l).has_runs()
+            self.lex(l, bytes, Held.Runs)
         let e = self.lines.get(l)
         let all = span_from_vec<StyleRun>(@self.runs)
         all.slice(e.first, e.first + e.count)
