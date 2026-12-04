@@ -1,0 +1,99 @@
+# ssh_harland_tty.ritz - the Harland console as the driver's Tty
+#
+# Authentication asks through the process's stdin: the serial console, or the
+# pty a prismterm gives it. A prompt takes the terminal raw for the length of
+# the line and restores it, as the Linux Terminal does, so Ctrl-C stays a
+# signal while a command runs and the line is only edited by this file.
+#
+# Raw mode has no echo, so `echo` prompts write each accepted byte and erase
+# on backspace themselves.
+
+import ritzlib.fd { Fd, fd_stderr, fd_stdin }
+import ritzlib.gvec { Vec, vec_with_cap }
+import ritzlib.io { eprints }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec, span_of_bytes }
+import ritzlib.strview { StrView }
+import ritzlib.termsession { TermSession, term_enter_raw }
+import ritzlib.tty { is_terminal }
+
+import ssh.secret { Secret }
+import ssh.terminal { MAX_ANSWER_BYTES, Tty, TtyError }
+
+const STDIN: i32 = 0
+const NEWLINE: u8 = 10
+const CARRIAGE_RETURN: u8 = 13
+const BACKSPACE: u8 = 8
+const DELETE: u8 = 127
+const INTERRUPT: u8 = 3
+const ERASE: StrView = "\x08 \x08"
+
+# The process's terminal.
+pub struct ConsoleTty
+
+impl Tty for ConsoleTty
+    fn show(self: @&ConsoleTty, text: StrView)
+        eprints(text)
+
+    fn read_line(self: @&ConsoleTty, prompt: StrView, echo: bool) -> Result<Secret, TtyError>
+        if not is_terminal(STDIN)
+            return Err(TtyError.NotATerminal)
+        eprints(prompt)
+        var session: TermSession = match term_enter_raw(STDIN)
+            Ok(value) => value
+            Err(_) => return Err(TtyError.NotATerminal)
+        var line: Vec<u8> = vec_with_cap<u8>(MAX_ANSWER_BYTES)
+        defer span_from_vec<u8>(@line).secure_zero()
+        let read: Result<(), TtyError> = read_line_bytes(echo, @&line)
+        restore(@&session)
+        if not echo
+            eprints("\n")
+        read?
+        Ok(Secret.from_bytes(span_from_vec<u8>(@line)))
+
+# Put the saved terminal attributes back, ignoring a failure: there is
+# nothing left to report it to.
+fn restore(session: @&TermSession)
+    match session.restore()
+        Ok(_) => pass
+        Err(_) => pass
+
+# Read one line into `out` a byte at a time, so nothing past the newline is
+# consumed. A prompt answered with Ctrl-C is Closed, not a line holding it.
+fn read_line_bytes(echo: bool, out: @&Vec<u8>) -> Result<(), TtyError>
+    let stdin: Fd = fd_stdin()
+    var byte: [1]u8 = [0]
+    let buffer: [u8] = span_of_bytes<[1]u8>(@&byte)
+    loop
+        match stdin.read(buffer)
+            Ok(count) =>
+                if count <= 0
+                    if out.is_empty()
+                        return Err(TtyError.Closed)
+                    return Ok(())
+            Err(_) => return Err(TtyError.Closed)
+        let typed: u8 = byte[0]
+        # Raw mode clears ICRNL, so a keyboard's Enter arrives as CR; a
+        # serial console may send LF instead. Either ends the line.
+        if typed == NEWLINE or typed == CARRIAGE_RETURN
+            return Ok(())
+        if typed == INTERRUPT
+            return Err(TtyError.Closed)
+        if typed == BACKSPACE or typed == DELETE
+            if out.len() > 0
+                out.pop()
+                if echo
+                    eprints(ERASE)
+            continue
+        if out.len() >= MAX_ANSWER_BYTES
+            return Err(TtyError.TooLong)
+        out.push(typed)
+        if echo
+            echo_byte(typed)
+
+# Show one accepted byte on the terminal.
+fn echo_byte(byte: u8)
+    var one: [1]u8 = [byte]
+    match fd_stderr().write_all(span_of_bytes<[1]u8>(@&one))
+        Ok(_) => pass
+        Err(_) => pass
