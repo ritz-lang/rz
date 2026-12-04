@@ -8,10 +8,13 @@
 # tiled beside the others, Alt+Space cycles the layout, Alt+Tab moves the
 # focus and Alt+1..Alt+9, Alt+0 show desktops 1..10. `session.tiling` owns
 # where each pane goes. `exit` in a pane closes it and the rest retile;
-# `exit` in the session's last pane logs out.
+# `exit` in the session's last pane logs out. Alt+` shows the launcher over
+# the tiles; while it is up it takes every key but a chord, and what it
+# launches runs in a new pane on the shown desktop.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
+import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
@@ -21,20 +24,24 @@ import input.chords { ChordAction, Dispatch, GrabTable }
 import input.key_event { InputEvent, KeyBytes, KEY_REPEAT, key_bytes, keycode }
 import input.keyboard { KeyboardState, ScrollKey }
 import input.router { HotkeyAction, InputRouter }
+import launcher.executables { Executables, PATH_DIR }
+import launcher.registry { Registry }
 import pump { DRAIN_BUDGET, Drained, drain }
 import prismd.protocol { DESKTOP_COUNT }
-import protocol.event { KeyCode, KeyEvent }
+import protocol.event { KeyCode, KeyEvent, Modifiers }
 import session.art { paint_backdrop }
 import session.chrome { paint_tile_at }
 import session.desk { ACCENT, Session, session_paint_pane }
-import term.terminal { Terminal, shell_start }
+import session.launch { PaneLaunch, launch_items }
+import term.terminal { Terminal, TerminalError, shell_start, terminal_start }
 import session.tile {
     DOT_EMPTY, DOT_OCCUPIED, TILE_BORDER, Tile, desktop_dot, tile_rect
 }
-import session.tiling { TileChange, Tiling }
+import session.tiling { MAX_DESKTOP_PANES, TileChange, Tiling }
 import types.id { SurfaceId }
 import types.picture { Picture }
 import types.rect { Rect }
+import wm.launcher { KeyOutcome, LaunchItem, Launcher, launcher_key, launcher_paint }
 import wm.layout { Place, Preset }
 
 # One read from a shell's terminal; a burst is several, up to DRAIN_BUDGET.
@@ -59,6 +66,9 @@ pub struct Workspace
     tiling: Tiling
     grabs: GrabTable        # the WM's chords, matched before anything else
     router: InputRouter
+    launcher: Launcher
+    apps: Registry          # the launcher's apps
+    programs: Executables   # the launcher's programs, listed from PATH_DIR once
     wallpaper: Picture      # behind the tiles, covering the screen from its top left
     chrome_stale: bool      # the wallpaper, tiles and rims must be repainted
     dirty: bool
@@ -78,6 +88,10 @@ impl Workspace
             tiling: Tiling.new(area),
             grabs: GrabTable.default(),
             router: InputRouter.new(),
+            # The session paints the launcher itself: it has no layer surface.
+            launcher: Launcher.new(SurfaceId.invalid()),
+            apps: Registry.builtins(),
+            programs: listed_programs(),
             wallpaper: wallpaper,
             chrome_stale: true,
             dirty: true,
@@ -89,7 +103,7 @@ impl Workspace
                 ws.panes.push(Pane {
                     session: session, terminal: -1, surface: first, rect: area, shown: true
                 })
-                let _started: bool = ws.start_shell(0)
+                let _started: bool = ws.start_terminal(0, None)
             None => pass
         ws
 
@@ -150,6 +164,10 @@ impl Workspace
                 self.hold(key)
                 return
             Dispatch.Pass => pass
+        if self.launcher.grabs_keyboard()
+            self.hold(key)
+            self.key_to_launcher(key)
+            return
         match self.router.handle_key_down(key)
             Some(action) =>
                 # A held hotkey repeats the hotkey; it must not also type
@@ -157,6 +175,50 @@ impl Workspace
                 if not repeat
                     self.apply_hotkey(action)
             None => self.type_key(key)
+
+    # One key for the launcher while it is up. Its list follows the field's
+    # text; a launch opens a pane for the command.
+    fn key_to_launcher(self: @&Workspace, key: KeyCode)
+        let room: bool = self.tiling.count_on(self.tiling.active()) < MAX_DESKTOP_PANES
+        var host: PaneLaunch = if room then PaneLaunch.with_room() else PaneLaunch.full()
+        let typed: i64 = self.launcher.query().len
+        let mods: Modifiers = self.router.current_modifiers()
+        match launcher_key(@&self.launcher, @&host, key, mods)
+            KeyOutcome.Passed => pass
+            KeyOutcome.Consumed =>
+                if self.launcher.query().len != typed
+                    self.refresh_launcher()
+            KeyOutcome.Dismissed => self.launcher_closed()
+            KeyOutcome.Launched =>
+                self.launcher_closed()
+                match host.command()
+                    Some(command) => self.launch(command)
+                    None => pass
+            KeyOutcome.Refused(_) => pass
+        self.dirty = true
+
+    # Alt+`: show the launcher with every app listed, or put it away.
+    fn toggle_launcher(self: @&Workspace)
+        if self.launcher.toggle()
+            self.refresh_launcher()
+        else
+            self.launcher_closed()
+
+    fn refresh_launcher(self: @&Workspace)
+        let items: Vec<LaunchItem> = launch_items(self.launcher.query(), @self.apps, @self.programs)
+        self.launcher.set_results(items)
+        self.dirty = true
+
+    # The launcher went away: what it covered is repainted.
+    fn launcher_closed(self: @&Workspace)
+        self.chrome_stale = true
+        self.dirty = true
+
+    # Run `command` in a new pane on the shown desktop.
+    fn launch(self: @&Workspace, command: StrView)
+        match self.tiling.open()
+            Some(surface) => self.add_pane(surface, Some(command))
+            None => pass
 
     # Record a key the grab table consumed as held, so its release balances.
     fn hold(self: @&Workspace, key: KeyCode)
@@ -288,10 +350,14 @@ impl Workspace
                 p.session.spin_guest(yaw)
         self.dirty = true
 
-    # Start an interactive shell in pane `i` on a pty sized to its grid.
-    fn start_shell(self: @&Workspace, i: i64) -> bool
+    # Start pane `i`'s terminal on a pty sized to its grid: an interactive
+    # shell, or `command` run by one.
+    fn start_terminal(self: @&Workspace, i: i64, command: Option<StrView>) -> bool
         let p: @&Pane = @&*self.panes.get_ptr(i)
-        match shell_start(p.session.cols(), p.session.rows())
+        let started: Result<Terminal, TerminalError> = match command
+            Some(line) => terminal_start(line, p.session.cols(), p.session.rows())
+            None => shell_start(p.session.cols(), p.session.rows())
+        match started
             Ok(t) =>
                 let idx: i64 = self.terminals.len()
                 self.terminals.push(t)
@@ -316,8 +382,8 @@ impl Workspace
         self.retile()
 
     # A new pane for `surface`, which the tiling just opened, at its place
-    # on the shown desktop, with its shell started.
-    fn add_pane(self: @&Workspace, surface: SurfaceId)
+    # on the shown desktop, running `command` or, with None, a shell.
+    fn add_pane(self: @&Workspace, surface: SurfaceId, command: Option<StrView>)
         let slot: i64 = self.panes.len()
         let places: Vec<Place> = self.tiling.places()
         let rect: Rect = match place_of(@places, surface)
@@ -327,7 +393,7 @@ impl Workspace
             session: Session.pane(rect), terminal: -1, surface: surface, rect: rect, shown: true
         })
         self.retile()
-        let _started: bool = self.start_shell(slot)
+        let _started: bool = self.start_terminal(slot, command)
 
     # Lay every pane out where the tiling puts it: the shown desktop's panes
     # at their places, resized when the place moved; the rest hidden. The
@@ -351,16 +417,15 @@ impl Workspace
         let layout: StrView = preset_name(self.tiling.preset())
         print("prism: desktop {desktop}, {shown} panes, {layout}\n")
 
-    # A chord the grab table took. The launcher is not part of this session
-    # yet, so its chord is consumed and does nothing.
+    # A chord the grab table took.
     fn apply_chord(self: @&Workspace, action: ChordAction)
         match self.tiling.apply(action)
-            TileChange.Opened(surface) => self.add_pane(surface)
+            TileChange.Opened(surface) => self.add_pane(surface, None)
             TileChange.Full => pass
             TileChange.Switched(_) => self.retile()
             TileChange.Cycled(_) => self.retile()
             TileChange.Focused => self.retile()
-            TileChange.Launcher => pass
+            TileChange.Launcher => self.toggle_launcher()
             TileChange.Unchanged => pass
 
     # After pane `gone` closed, the panes its right-hand neighbours own are
@@ -393,6 +458,12 @@ impl Workspace
 fn terminal_exited(w: @&Workspace, j: i64) -> bool
     let t: @&Terminal = @&*w.terminals.get_ptr(j)
     t.ended() and t.exited()
+
+# The programs the launcher offers. An unreadable PATH_DIR offers none.
+fn listed_programs() -> Executables
+    match Executables.scan(PATH_DIR)
+        Ok(programs) => programs
+        Err(_) => Executables.from_names(vec_new<String>())
 
 # The index of the pane the tiling calls `surface`.
 fn pane_of(w: @Workspace, surface: SurfaceId) -> Option<i64>
@@ -453,6 +524,7 @@ pub fn workspace_paint<S: Scanout>(w: @&Workspace, out: @&S)
         if p.shown
             let rim: u32 = if p.surface.raw() == focus then ACCENT else TILE_BORDER
             session_paint_pane(@&p.session, out, rim, @w.wallpaper)
+    launcher_paint(@w.launcher, out)
     w.dirty = false
 
 # One dot per desktop: the shown one in the accent, one with panes lighter

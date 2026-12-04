@@ -50,7 +50,9 @@
 # each show their empty desktop (the indicator's dot is read off the frame),
 # Alt+Enter on desktop 10 fills it, Alt+1 brings desktop 1's rows back as
 # they were, and `exit` empties desktop 10 and retiles desktop 1 to two rows,
-# then one pane.
+# then one pane. Alt+\` then shows the launcher: `term` and Enter run the
+# Terminal app in a new tiled pane, whose `exit` retiles, and Escape puts
+# the launcher away.
 #
 # A PS/2 boot repeats the first one's session on a machine with no virtio
 # keyboard, so the login, the shell and the chords are typed on the i8042
@@ -290,6 +292,9 @@ CHORD_MARKERS=(
     "CHORD exit closed desktop 10's last pane, the desktop is empty"
     "CHORD exit retiled two rows"
     "CHORD exit retiled one pane filling the screen"
+    "LAUNCHER Alt+\` showed the launcher"
+    "LAUNCHER term + Enter ran Terminal in a new tiled pane"
+    "LAUNCHER Escape put it away, the pane is whole"
 )
 
 frame_time() { printf '%s\n' "$1" | awk '/^FRAME /{print $2}'; }
@@ -536,7 +541,7 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS: the shell echoed keys before Enter, the editor inserted at the caret, and clear left only a prompt"
     echo "PASS: one Ctrl-C stopped a running ping and returned the prompt"
     echo "PASS: over PS/2 alone, with no virtio keyboard, the login, the shell and Super+Space / Alt+Tab work"
-    echo "PASS: Alt+Enter tiles terminals, Alt+Space cycles the layout, Alt+1..Alt+0 switch among ten desktops, and exit retiles"
+    echo "PASS: Alt+Enter tiles terminals, Alt+Space cycles the layout, Alt+1..Alt+0 switch among ten desktops, exit retiles, and Alt+\` launches into a tile"
     echo "PASS: vkcube splits the screen, resizes with the layout, and spins"
     echo "PASS: rz, ssh, ssh-keygen, deckard and grab are in the initramfs; init ran none at boot"
     echo "PASS: deckard --help, grab --help and ssh-keygen -h ran from the shell"

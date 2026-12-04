@@ -86,6 +86,7 @@ FBCON_TOOLS = HERE.parents[1] / "harland" / "tools"
 FONT_SRC = ROOT / "projects" / "prism" / "src" / "term" / "font.ritz"
 FONT_DATA_SRC = ROOT / "projects" / "prism" / "src" / "term" / "font_data.ritz"
 TILE_SRC = ROOT / "projects" / "prism" / "src" / "session" / "tile.ritz"
+LAUNCHER_SRC = ROOT / "projects" / "prism" / "src" / "wm" / "launcher.ritz"
 sys.path.insert(0, str(FBCON_TOOLS))
 
 import fbcon_screen  # noqa: E402
@@ -104,6 +105,11 @@ ALT_ENTER = "alt-ret"
 ALT_SPACE = "alt-spc"
 DESKTOP_COUNT = 10
 ECHO_TEN = "e c h o spc t e n ret"
+# Alt+` shows the launcher over the tiles; `term` then Enter launches the
+# Terminal app in a new tiled pane, and Escape puts the launcher away.
+ALT_GRAVE = "alt-grave_accent"
+LAUNCH_TERMINAL = "t e r m ret"
+ESCAPE = "esc"
 
 
 def alt_desktop(desktop: int) -> str:
@@ -377,6 +383,30 @@ def load_dots(src: Path = TILE_SRC) -> tuple[int, int, tuple[int, int, int]]:
 
 
 DOT, DOT_STEP, DOT_OCCUPIED = load_dots()
+
+
+def load_launcher(src: Path = LAUNCHER_SRC) -> tuple[int, int, tuple[int, int, int], tuple[int, int, int]]:
+    """The launcher panel: (PANEL_MAX_W, SCREEN_MARGIN, field colour, border colour)."""
+    text = src.read_text()
+    max_w = int(re.search(r"const PANEL_MAX_W: i64 = (\d+)", text).group(1))
+    margin = int(re.search(r"const SCREEN_MARGIN: i64 = (\d+)", text).group(1))
+    field = _rgb(re.search(r"pub const LAUNCHER_FIELD: u32 = 0x00([0-9A-Fa-f]{6})", text).group(1))
+    border = _rgb(re.search(r"pub const LAUNCHER_BORDER: u32 = 0x00([0-9A-Fa-f]{6})", text).group(1))
+    return max_w, margin, field, border
+
+
+PANEL_MAX_W, PANEL_SCREEN_MARGIN, LAUNCHER_FIELD, LAUNCHER_BORDER = load_launcher()
+
+
+def launcher_shown(width: int, height: int, rgb: bytes) -> bool:
+    """Whether the launcher's panel is up: its border at the top-left corner
+    and its text field's fill just inside, where wm/launcher.ritz
+    panel_rect puts them (centred, a quarter of the way down)."""
+    w = min(max(width - 2 * PANEL_SCREEN_MARGIN, 1), PANEL_MAX_W)
+    x = (width - w) // 2
+    y = height // 4
+    return pixel(rgb, width, x, y + 4) == LAUNCHER_BORDER \
+        and pixel(rgb, width, x + 6, y + 6) == LAUNCHER_FIELD
 
 
 def tile_origin(width: int, height: int) -> tuple[int, int]:
@@ -1388,6 +1418,47 @@ def watch(args: argparse.Namespace) -> int:
                         and terminal_ready(lines):
                     save(shots, "chord-exit-one", shot, text)
                     print("CHORD exit retiled one pane filling the screen")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_GRAVE))
+                    phase = "launcher-shown"
+                time.sleep(0.1)
+                continue
+            if phase == "launcher-shown":
+                if launcher_shown(width, height, rgb):
+                    save(shots, "launcher", shot, text)
+                    print("LAUNCHER Alt+` showed the launcher")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(LAUNCH_TERMINAL))
+                    phase = "launcher-launched"
+                time.sleep(0.1)
+                continue
+            if phase == "launcher-launched":
+                rects = tiled_rects("rows", 2, width, height)
+                new = decode_pane_rect(width, height, rgb, pane_face(faces, large_at, rects[1]), rects[1])
+                if not launcher_shown(width, height, rgb) and terminal_ready(new) \
+                        and tiles_problem(width, height, rgb, "rows", rects, 1) is None:
+                    save(shots, "launcher-launched", shot, text)
+                    print("LAUNCHER term + Enter ran Terminal in a new tiled pane")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(EXIT))
+                    phase = "launcher-exit"
+                time.sleep(0.1)
+                continue
+            if phase == "launcher-exit":
+                rects = tiled_rects("rows", 1, width, height)
+                if tiles_problem(width, height, rgb, "rows", rects, 0) is None \
+                        and terminal_ready(lines):
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_GRAVE))
+                    phase = "launcher-again"
+                time.sleep(0.1)
+                continue
+            if phase == "launcher-again":
+                if launcher_shown(width, height, rgb):
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ESCAPE))
+                    phase = "launcher-escape"
+                time.sleep(0.1)
+                continue
+            if phase == "launcher-escape":
+                if not launcher_shown(width, height, rgb) and terminal_ready(lines):
+                    save(shots, "launcher-escape", shot, text)
+                    print("LAUNCHER Escape put it away, the pane is whole")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(TAB_COMMAND))
                     phase = "tab-command"
                 time.sleep(0.1)
