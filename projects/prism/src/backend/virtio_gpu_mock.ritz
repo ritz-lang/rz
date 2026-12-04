@@ -1,0 +1,314 @@
+# virtio_gpu_mock: a virtio-gpu device in memory, for the host tests.
+#
+# It takes the same command bytes a real device takes off its control
+# queue, decodes them with backend/virtio_gpu_wire, and answers as the
+# virtio 1.2 specification (5.7.6) and QEMU do: 2D resources held on the
+# host side, guest memory attached as their backing, TRANSFER_TO_HOST_2D
+# copying backing into a resource, SET_SCANOUT binding one to scanout 0,
+# RESOURCE_FLUSH putting a rectangle of it on the screen. A test drives a
+# frame through it and reads back the screen's bytes, which hold only what
+# was transferred and then flushed.
+
+import ritzlib.endian { endian_read_u32_le }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+
+import backend.virtio_gpu { DmaRegion, GpuTransport }
+import backend.virtio_gpu_wire {
+    DISPLAY_INFO_BYTES, HEADER_BYTES, PIXEL_BYTES,
+    DisplayMode, GpuCommand, GpuFormat, GpuRect, GpuRequest, GpuResponse, MemEntries, MemEntry,
+    write_display_info, write_header,
+}
+
+# The most a resource may hold: a 4096x4096 frame. A larger create is
+# refused as out of memory rather than allocated.
+const MAX_RESOURCE_BYTES: i64 = 67108864
+# The one scanout the device has.
+const SCANOUT_ZERO: u32 = 0
+
+# A 2D resource as the host holds it.
+struct HostResource
+    id: u32
+    width: i64
+    height: i64
+    pixels: Vec<u8>             # PIXEL_BYTES per pixel, `width` per row
+    backing: Vec<MemEntry>      # guest runs, in order; empty until attached
+
+# Which resource scanout 0 shows, and the rectangle of it.
+struct Binding
+    resource: u32
+    rect: GpuRect
+
+# A virtio-gpu device with one scanout, reaching the guest memory `ram`.
+pub struct MockGpu
+    mode: GpuRect               # scanout 0's size; empty when it has no display
+    ram: DmaRegion              # the guest memory DMA can reach; the test owns it
+    resources: Vec<HostResource>
+    binding: Option<Binding>
+    screen: Vec<u8>             # what scanout 0 shows, PIXEL_BYTES per pixel
+    log: Vec<GpuCommand>        # each command it decoded, in order
+    last_transfer: Option<GpuRect>
+    last_flush: Option<GpuRect>
+
+impl MockGpu
+    # A device whose scanout 0 is a width-by-height display, black until
+    # something is flushed to it.
+    pub fn new(width: u32, height: u32, ram: DmaRegion) -> MockGpu
+        MockGpu {
+            mode: GpuRect.new(0, 0, width, height),
+            ram: ram,
+            resources: vec_new<HostResource>(),
+            binding: None,
+            screen: vec_zeroed<u8>((width as i64) * (height as i64) * PIXEL_BYTES),
+            log: vec_new<GpuCommand>(),
+            last_transfer: None,
+            last_flush: None,
+        }
+
+    # A device with no display attached: scanout 0 is reported off.
+    pub fn without_display(ram: DmaRegion) -> MockGpu
+        MockGpu.new(0, 0, ram)
+
+    # The bytes on screen, row after row, as the resource's format laid them.
+    pub fn screen(self: @MockGpu) -> [u8]
+        span_from_vec(@self.screen)
+
+    # The screen's pixel at (x, y) read as a little-endian word, or 0
+    # outside the display. For B8G8R8X8 that is 0x00RRGGBB.
+    pub fn screen_pixel(self: @MockGpu, x: i64, y: i64) -> u32
+        let width: i64 = self.mode.width as i64
+        if x < 0 or y < 0 or x >= width or y >= self.mode.height as i64
+            return 0
+        endian_read_u32_le(span_from_vec(@self.screen), (y * width + x) * PIXEL_BYTES)
+
+    # Every command the device decoded, oldest first.
+    pub fn commands(self: @MockGpu) -> [GpuCommand]
+        span_from_vec(@self.log)
+
+    # The rectangle of the latest transfer the device carried out.
+    pub fn last_transfer(self: @MockGpu) -> Option<GpuRect>
+        self.last_transfer
+
+    # The rectangle of the latest flush the device carried out.
+    pub fn last_flush(self: @MockGpu) -> Option<GpuRect>
+        self.last_flush
+
+    fn find(self: @MockGpu, id: u32) -> Option<i64>
+        for i in 0..self.resources.len()
+            if self.resources[i].id == id
+                return Some(i)
+        None
+
+    fn display_info(self: @MockGpu, resp: [u8])
+        if resp.len() < DISPLAY_INFO_BYTES
+            write_header(resp, GpuResponse.ErrUnspec as u32)
+            return
+        var modes: Vec<DisplayMode> = vec_zeroed<DisplayMode>(1)
+        modes.set(0, DisplayMode { rect: self.mode, enabled: not self.mode.is_empty() })
+        write_display_info(resp, span_from_vec(@modes))
+
+    fn create(self: @&MockGpu, id: u32, format: u32, width: u32, height: u32) -> GpuResponse
+        if id == 0 or self.find(id).is_some()
+            return GpuResponse.ErrInvalidResourceId
+        if GpuFormat.from(format).is_none() or width == 0 or height == 0
+            return GpuResponse.ErrInvalidParameter
+        let w: i64 = width as i64
+        let h: i64 = height as i64
+        if w * h > MAX_RESOURCE_BYTES / PIXEL_BYTES
+            return GpuResponse.ErrOutOfMemory
+        self.resources.push(HostResource {
+            id: id,
+            width: w,
+            height: h,
+            pixels: vec_zeroed<u8>(w * h * PIXEL_BYTES),
+            backing: vec_new<MemEntry>(),
+        })
+        GpuResponse.OkNodata
+
+    fn unref(self: @&MockGpu, id: u32) -> GpuResponse
+        let i: i64 = match self.find(id)
+            Some(i) => i
+            None => return GpuResponse.ErrInvalidResourceId
+        self.resources.remove_at(i)
+        match self.binding
+            Some(b) =>
+                if b.resource == id
+                    self.binding = None
+            None => pass
+        GpuResponse.OkNodata
+
+    # Attach `entries` as `id`'s backing. Every run must lie inside the
+    # guest memory; QEMU answers a bad address with ERR_UNSPEC.
+    fn attach(self: @&MockGpu, id: u32, entries: MemEntries) -> GpuResponse
+        let i: i64 = match self.find(id)
+            Some(i) => i
+            None => return GpuResponse.ErrInvalidResourceId
+        if self.resources[i].backing.len() > 0
+            return GpuResponse.ErrUnspec
+        for k in 0..entries.count()
+            if not self.in_ram(entries.get(k))
+                return GpuResponse.ErrUnspec
+        let res: @&HostResource = @&self.resources[i]
+        for k in 0..entries.count()
+            res.backing.push(entries.get(k))
+        GpuResponse.OkNodata
+
+    fn detach(self: @&MockGpu, id: u32) -> GpuResponse
+        let i: i64 = match self.find(id)
+            Some(i) => i
+            None => return GpuResponse.ErrInvalidResourceId
+        self.resources[i].backing.clear()
+        GpuResponse.OkNodata
+
+    fn set_scanout(self: @&MockGpu, scanout: u32, id: u32, rect: GpuRect) -> GpuResponse
+        if scanout != SCANOUT_ZERO
+            return GpuResponse.ErrInvalidScanoutId
+        if id == 0
+            self.binding = None
+            return GpuResponse.OkNodata
+        let i: i64 = match self.find(id)
+            Some(i) => i
+            None => return GpuResponse.ErrInvalidResourceId
+        if rect.is_empty() or not rect.fits(self.resources[i].width, self.resources[i].height)
+            return GpuResponse.ErrInvalidParameter
+        self.binding = Some(Binding { resource: id, rect: rect })
+        GpuResponse.OkNodata
+
+    # Copy `rect` of `id` from its backing, whose rows are the resource's
+    # width apart and whose first row of the rect starts at byte `offset`.
+    fn transfer(self: @&MockGpu, id: u32, rect: GpuRect, offset: u64) -> GpuResponse
+        let i: i64 = match self.find(id)
+            Some(i) => i
+            None => return GpuResponse.ErrInvalidResourceId
+        let width: i64 = self.resources[i].width
+        if not rect.fits(width, self.resources[i].height)
+            return GpuResponse.ErrInvalidParameter
+        if self.resources[i].backing.len() == 0
+            return GpuResponse.ErrUnspec
+        let stride: i64 = width * PIXEL_BYTES
+        let run: i64 = (rect.width as i64) * PIXEL_BYTES
+        let rows: i64 = rect.height as i64
+        let total: i64 = backing_bytes(@self.resources[i].backing)
+        if rect.is_empty()
+            self.last_transfer = Some(rect)
+            return GpuResponse.OkNodata
+        # The last row ends at offset + (rows - 1) * stride + run.
+        if offset > total as u64 or (rows - 1) * stride + run > total - offset as i64
+            return GpuResponse.ErrInvalidParameter
+        let ram: [u8] = self.ram.bytes
+        let ram_phys: u64 = self.ram.phys
+        let res: @&HostResource = @&self.resources[i]
+        let pixels: [u8] = span_from_vec(@res.pixels)
+        for h in 0..rows
+            let src: i64 = offset as i64 + h * stride
+            let dst: i64 = ((rect.y as i64) + h) * stride + (rect.x as i64) * PIXEL_BYTES
+            gather(@res.backing, ram, ram_phys, src, pixels[dst..dst + run])
+        self.last_transfer = Some(rect)
+        GpuResponse.OkNodata
+
+    # Show `rect` of `id` on scanout 0 when that is the resource it shows.
+    fn flush(self: @&MockGpu, id: u32, rect: GpuRect) -> GpuResponse
+        let i: i64 = match self.find(id)
+            Some(i) => i
+            None => return GpuResponse.ErrInvalidResourceId
+        if not rect.fits(self.resources[i].width, self.resources[i].height)
+            return GpuResponse.ErrInvalidParameter
+        self.last_flush = Some(rect)
+        let bound: Binding = match self.binding
+            Some(b) => b
+            None => return GpuResponse.OkNodata
+        if bound.resource != id
+            return GpuResponse.OkNodata
+        # The flushed rect, clipped to what the scanout shows and the screen.
+        let view: GpuRect = bound.rect
+        let x0: i64 = max_i64(rect.x as i64, view.x as i64)
+        let y0: i64 = max_i64(rect.y as i64, view.y as i64)
+        let x1: i64 = min_i64(
+            min_i64((rect.x + rect.width) as i64, (view.x + view.width) as i64),
+            (view.x as i64) + (self.mode.width as i64))
+        let y1: i64 = min_i64(
+            min_i64((rect.y + rect.height) as i64, (view.y + view.height) as i64),
+            (view.y as i64) + (self.mode.height as i64))
+        if x1 <= x0 or y1 <= y0
+            return GpuResponse.OkNodata
+        let src_stride: i64 = self.resources[i].width * PIXEL_BYTES
+        let dst_stride: i64 = (self.mode.width as i64) * PIXEL_BYTES
+        let run: i64 = (x1 - x0) * PIXEL_BYTES
+        let pixels: [u8] = span_from_vec(@self.resources[i].pixels)
+        let screen: [u8] = span_from_vec(@self.screen)
+        for y in y0..y1
+            let src: i64 = y * src_stride + x0 * PIXEL_BYTES
+            let dst: i64 = (y - (view.y as i64)) * dst_stride + (x0 - (view.x as i64)) * PIXEL_BYTES
+            let _ = screen[dst..dst + run].copy_from(pixels[src..src + run])
+        GpuResponse.OkNodata
+
+    # True when `run` lies wholly inside the guest memory.
+    fn in_ram(self: @MockGpu, run: MemEntry) -> bool
+        if run.addr < self.ram.phys
+            return false
+        let start: u64 = run.addr - self.ram.phys
+        let size: u64 = self.ram.bytes.len() as u64
+        start <= size and run.length as u64 <= size - start
+
+    # Carry out `req`, writing the response into `resp`.
+    fn execute(self: @&MockGpu, req: GpuRequest, resp: [u8])
+        let answer: GpuResponse = match req
+            GetDisplayInfo =>
+                self.display_info(resp)
+                return
+            ResourceCreate2d { resource, format, width, height } =>
+                self.create(resource, format, width, height)
+            ResourceUnref(resource) => self.unref(resource)
+            SetScanout { rect, scanout, resource } => self.set_scanout(scanout, resource, rect)
+            ResourceFlush { rect, resource } => self.flush(resource, rect)
+            TransferToHost2d { rect, offset, resource } => self.transfer(resource, rect, offset)
+            AttachBacking { resource, entries } => self.attach(resource, entries)
+            DetachBacking(resource) => self.detach(resource)
+        write_header(resp, answer as u32)
+
+impl GpuTransport for MockGpu
+    # Decode `cmd` and carry it out. A command the device cannot decode is
+    # answered ERR_UNSPEC; a response buffer too short for a header gets
+    # nothing, as a device can write nothing there.
+    fn submit(self: @&MockGpu, cmd: [u8], resp: [u8])
+        if resp.len() < HEADER_BYTES
+            return
+        match GpuRequest.decode(cmd)
+            Some(req) =>
+                self.log.push(req.command())
+                self.execute(req, resp)
+            None => write_header(resp, GpuResponse.ErrUnspec as u32)
+
+# The bytes the runs of a backing add up to.
+fn backing_bytes(runs: @Vec<MemEntry>) -> i64
+    var total: i64 = 0
+    for i in 0..runs.len()
+        total += runs.get(i).length as i64
+    total
+
+# Fill `out` from the backing `runs` starting `at` bytes into it, run by
+# run. Each run was checked to lie inside `ram` when it was attached, and
+# the caller checked that `at + out.len()` is within the backing.
+fn gather(runs: @Vec<MemEntry>, ram: [u8], ram_phys: u64, at: i64, out: [u8])
+    var skip: i64 = at
+    var done: i64 = 0
+    for i in 0..runs.len()
+        if done == out.len()
+            return
+        let run: MemEntry = runs.get(i)
+        let length: i64 = run.length as i64
+        if skip >= length
+            skip -= length
+            continue
+        let n: i64 = min_i64(length - skip, out.len() - done)
+        let from: i64 = (run.addr - ram_phys) as i64 + skip
+        let _ = out[done..done + n].copy_from(ram[from..from + n])
+        done += n
+        skip = 0
+
+fn min_i64(a: i64, b: i64) -> i64
+    if a < b then a else b
+
+fn max_i64(a: i64, b: i64) -> i64
+    if a > b then a else b

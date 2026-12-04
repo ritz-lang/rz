@@ -1,0 +1,349 @@
+# virtio_gpu_wire: the virtio-gpu 2D control commands, byte for byte.
+#
+# The layouts are the virtio 1.2 specification's, section 5.7.6: every
+# field little-endian, every command a 24-byte header followed by its own
+# fields. The driver (backend/virtio_gpu.ritz) encodes requests and decodes
+# responses; the host tests' device (backend/virtio_gpu_mock.ritz) does the
+# reverse, so both sides of the queue are the same code.
+
+import ritzlib.endian {
+    endian_read_u32_le, endian_read_u64_le, endian_write_u32_le, endian_write_u64_le,
+}
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+
+# Every command and response begins with this many header bytes.
+pub const HEADER_BYTES: i64 = 24
+# One rectangle: x, y, width, height.
+pub const RECT_BYTES: i64 = 16
+# One backing page run: address, length, padding.
+pub const MEM_ENTRY_BYTES: i64 = 16
+# How many scanouts a display-info response describes.
+pub const MAX_SCANOUTS: i64 = 16
+# One scanout in a display-info response: its rect, enabled, flags.
+const DISPLAY_ONE_BYTES: i64 = 24
+# The display-info response: the header and MAX_SCANOUTS records.
+pub const DISPLAY_INFO_BYTES: i64 = 408
+# The largest command the driver sends: a transfer, or an attach of one run.
+pub const COMMAND_MAX_BYTES: i64 = 56
+# Bytes in one pixel of every 2D format: four 8-bit channels.
+pub const PIXEL_BYTES: i64 = 4
+
+const CREATE_2D_BYTES: i64 = 40
+const SET_SCANOUT_BYTES: i64 = 48
+const FLUSH_BYTES: i64 = 48
+const TRANSFER_BYTES: i64 = 56
+const ATTACH_BYTES: i64 = 32
+const RESOURCE_ONLY_BYTES: i64 = 32
+
+# The type field of a command.
+pub enum GpuCommand: u32
+    GetDisplayInfo = 0x0100
+    ResourceCreate2d = 0x0101
+    ResourceUnref = 0x0102
+    SetScanout = 0x0103
+    ResourceFlush = 0x0104
+    TransferToHost2d = 0x0105
+    ResourceAttachBacking = 0x0106
+    ResourceDetachBacking = 0x0107
+
+# The type field of a response.
+pub enum GpuResponse: u32
+    OkNodata = 0x1100
+    OkDisplayInfo = 0x1101
+    ErrUnspec = 0x1200
+    ErrOutOfMemory = 0x1201
+    ErrInvalidScanoutId = 0x1202
+    ErrInvalidResourceId = 0x1203
+    ErrInvalidContextId = 0x1204
+    ErrInvalidParameter = 0x1205
+
+# A 2D resource's pixel layout, named by its bytes in memory order.
+pub enum GpuFormat: u32
+    B8G8R8A8 = 1
+    B8G8R8X8 = 2
+    A8R8G8B8 = 3
+    X8R8G8B8 = 4
+    R8G8B8A8 = 67
+    X8B8G8R8 = 68
+    A8B8G8R8 = 121
+    R8G8B8X8 = 134
+
+# A rectangle in a resource's pixels, as the wire carries it.
+pub struct GpuRect
+    x: u32
+    y: u32
+    width: u32
+    height: u32
+
+impl GpuRect
+    pub fn new(x: u32, y: u32, width: u32, height: u32) -> GpuRect
+        GpuRect { x: x, y: y, width: width, height: height }
+
+    # True when the rect lies inside a width-by-height resource. Summed in
+    # i64, so a field near 2^32 cannot wrap back inside.
+    pub fn fits(self: @GpuRect, width: i64, height: i64) -> bool
+        (self.x as i64) + (self.width as i64) <= width and
+            (self.y as i64) + (self.height as i64) <= height
+
+    pub fn is_empty(self: @GpuRect) -> bool
+        self.width == 0 or self.height == 0
+
+# One run of guest memory backing a resource.
+pub struct MemEntry
+    addr: u64               # guest-physical address
+    length: u32             # bytes
+
+# The backing runs of an attach command, viewed in their wire layout.
+pub struct MemEntries
+    bytes: [u8]             # MEM_ENTRY_BYTES per run; a view of the command
+
+impl MemEntries
+    # `runs` in wire layout at the start of `buf`, which grows to hold them.
+    # The entries view `buf`.
+    pub fn write(buf: @&Vec<u8>, runs: [MemEntry]) -> MemEntries
+        let out: [u8] = grown(buf, runs.len() * MEM_ENTRY_BYTES)
+        for i in 0..runs.len()
+            let at: i64 = i * MEM_ENTRY_BYTES
+            endian_write_u64_le(out, at, runs[i].addr)
+            endian_write_u32_le(out, at + 8, runs[i].length)
+            endian_write_u32_le(out, at + 12, 0)
+        MemEntries { bytes: out[0..runs.len() * MEM_ENTRY_BYTES] }
+
+    pub fn count(self: @MemEntries) -> i64
+        self.bytes.len() / MEM_ENTRY_BYTES
+
+    # The run at `i`, which must be under count().
+    pub fn get(self: @MemEntries, i: i64) -> MemEntry
+        let at: i64 = i * MEM_ENTRY_BYTES
+        MemEntry {
+            addr: endian_read_u64_le(self.bytes, at),
+            length: endian_read_u32_le(self.bytes, at + 8),
+        }
+
+# A command, decoded: each carries exactly the fields its layout has. The
+# format of a create is the raw wire value, so a device can refuse one it
+# does not know with the response the specification gives.
+pub enum GpuRequest
+    GetDisplayInfo
+    ResourceCreate2d
+        resource: u32
+        format: u32
+        width: u32
+        height: u32
+    ResourceUnref(u32)
+    SetScanout
+        rect: GpuRect
+        scanout: u32
+        resource: u32           # 0 turns the scanout off
+    ResourceFlush
+        rect: GpuRect
+        resource: u32
+    TransferToHost2d
+        rect: GpuRect
+        offset: u64             # where in the backing the rect's first row starts
+        resource: u32
+    AttachBacking
+        resource: u32
+        entries: MemEntries
+    DetachBacking(u32)
+
+impl GpuRequest
+    pub fn command(self: @GpuRequest) -> GpuCommand
+        match *self
+            GetDisplayInfo => GpuCommand.GetDisplayInfo
+            ResourceCreate2d => GpuCommand.ResourceCreate2d
+            ResourceUnref => GpuCommand.ResourceUnref
+            SetScanout => GpuCommand.SetScanout
+            ResourceFlush => GpuCommand.ResourceFlush
+            TransferToHost2d => GpuCommand.TransferToHost2d
+            AttachBacking => GpuCommand.ResourceAttachBacking
+            DetachBacking => GpuCommand.ResourceDetachBacking
+
+    # How many bytes the command takes on the wire.
+    pub fn wire_len(self: @GpuRequest) -> i64
+        match *self
+            GetDisplayInfo => HEADER_BYTES
+            ResourceCreate2d => CREATE_2D_BYTES
+            ResourceUnref => RESOURCE_ONLY_BYTES
+            SetScanout => SET_SCANOUT_BYTES
+            ResourceFlush => FLUSH_BYTES
+            TransferToHost2d => TRANSFER_BYTES
+            AttachBacking(_, entries) => ATTACH_BYTES + entries.bytes.len()
+            DetachBacking => RESOURCE_ONLY_BYTES
+
+    # The command's bytes at the start of `buf`, which grows to hold them.
+    # The view is valid until `buf` next changes.
+    pub fn encode(self: @GpuRequest, buf: @&Vec<u8>) -> [u8]
+        let out: [u8] = grown(buf, self.wire_len())
+        write_header(out, self.command() as u32)
+        let n: i64 = match *self
+            GetDisplayInfo => HEADER_BYTES
+            ResourceCreate2d { resource, format, width, height } =>
+                endian_write_u32_le(out, 24, resource)
+                endian_write_u32_le(out, 28, format)
+                endian_write_u32_le(out, 32, width)
+                endian_write_u32_le(out, 36, height)
+                CREATE_2D_BYTES
+            ResourceUnref(resource) => write_resource_only(out, resource)
+            SetScanout { rect, scanout, resource } =>
+                write_rect(out, HEADER_BYTES, rect)
+                endian_write_u32_le(out, 40, scanout)
+                endian_write_u32_le(out, 44, resource)
+                SET_SCANOUT_BYTES
+            ResourceFlush { rect, resource } =>
+                write_rect(out, HEADER_BYTES, rect)
+                endian_write_u32_le(out, 40, resource)
+                endian_write_u32_le(out, 44, 0)
+                FLUSH_BYTES
+            TransferToHost2d { rect, offset, resource } =>
+                write_rect(out, HEADER_BYTES, rect)
+                endian_write_u64_le(out, 40, offset)
+                endian_write_u32_le(out, 48, resource)
+                endian_write_u32_le(out, 52, 0)
+                TRANSFER_BYTES
+            AttachBacking { resource, entries } =>
+                endian_write_u32_le(out, 24, resource)
+                endian_write_u32_le(out, 28, entries.count() as u32)
+                let tail: [u8] = out[ATTACH_BYTES..ATTACH_BYTES + entries.bytes.len()]
+                let _ = tail.copy_from(entries.bytes)
+                ATTACH_BYTES + entries.bytes.len()
+            DetachBacking(resource) => write_resource_only(out, resource)
+        out[0..n]
+
+    # The command `bytes` hold, or None for an unknown type or a command
+    # shorter than its layout. An attach views `bytes` for its runs.
+    pub fn decode(bytes: [u8]) -> Option<GpuRequest>
+        if bytes.len() < HEADER_BYTES
+            return None
+        let command: GpuCommand = GpuCommand.from(endian_read_u32_le(bytes, 0))?
+        match command
+            GetDisplayInfo => Some(GpuRequest.GetDisplayInfo)
+            ResourceCreate2d =>
+                if bytes.len() < CREATE_2D_BYTES
+                    return None
+                Some(GpuRequest.ResourceCreate2d {
+                    resource: endian_read_u32_le(bytes, 24),
+                    format: endian_read_u32_le(bytes, 28),
+                    width: endian_read_u32_le(bytes, 32),
+                    height: endian_read_u32_le(bytes, 36),
+                })
+            ResourceUnref =>
+                if bytes.len() < RESOURCE_ONLY_BYTES
+                    return None
+                Some(GpuRequest.ResourceUnref(endian_read_u32_le(bytes, 24)))
+            SetScanout =>
+                if bytes.len() < SET_SCANOUT_BYTES
+                    return None
+                Some(GpuRequest.SetScanout {
+                    rect: read_rect(bytes, HEADER_BYTES),
+                    scanout: endian_read_u32_le(bytes, 40),
+                    resource: endian_read_u32_le(bytes, 44),
+                })
+            ResourceFlush =>
+                if bytes.len() < FLUSH_BYTES
+                    return None
+                Some(GpuRequest.ResourceFlush {
+                    rect: read_rect(bytes, HEADER_BYTES),
+                    resource: endian_read_u32_le(bytes, 40),
+                })
+            TransferToHost2d =>
+                if bytes.len() < TRANSFER_BYTES
+                    return None
+                Some(GpuRequest.TransferToHost2d {
+                    rect: read_rect(bytes, HEADER_BYTES),
+                    offset: endian_read_u64_le(bytes, 40),
+                    resource: endian_read_u32_le(bytes, 48),
+                })
+            ResourceAttachBacking => decode_attach(bytes)
+            ResourceDetachBacking =>
+                if bytes.len() < RESOURCE_ONLY_BYTES
+                    return None
+                Some(GpuRequest.DetachBacking(endian_read_u32_le(bytes, 24)))
+
+# `buf` grown with zeros to at least `n` bytes, viewed up to `n`.
+fn grown(buf: @&Vec<u8>, n: i64) -> [u8]
+    while buf.len() < n
+        buf.push(0)
+    let all: [u8] = span_from_vec(buf)
+    all[0..n]
+
+# An attach's runs, when the command holds as many as it says.
+fn decode_attach(bytes: [u8]) -> Option<GpuRequest>
+    if bytes.len() < ATTACH_BYTES
+        return None
+    let count: i64 = endian_read_u32_le(bytes, 28) as i64
+    if count > (bytes.len() - ATTACH_BYTES) / MEM_ENTRY_BYTES
+        return None
+    let runs: [u8] = bytes[ATTACH_BYTES..ATTACH_BYTES + count * MEM_ENTRY_BYTES]
+    Some(GpuRequest.AttachBacking {
+        resource: endian_read_u32_le(bytes, 24),
+        entries: MemEntries { bytes: runs },
+    })
+
+# One scanout as a display-info response reports it.
+pub struct DisplayMode
+    rect: GpuRect
+    enabled: bool
+
+# Write a header of `code` at the start of `out`: no flags, no fence, no
+# context.
+pub fn write_header(out: [u8], code: u32)
+    endian_write_u32_le(out, 0, code)
+    endian_write_u32_le(out, 4, 0)
+    endian_write_u64_le(out, 8, 0)
+    endian_write_u32_le(out, 16, 0)
+    endian_write_u32_le(out, 20, 0)
+
+# The type field of the header at the start of `bytes`, or None when the
+# bytes are shorter than a header.
+pub fn header_code(bytes: [u8]) -> Option<u32>
+    if bytes.len() < HEADER_BYTES
+        return None
+    Some(endian_read_u32_le(bytes, 0))
+
+# Write the display-info response for `modes`, at most MAX_SCANOUTS of them,
+# into `out`, which holds DISPLAY_INFO_BYTES. Scanouts past the list are
+# reported disabled.
+pub fn write_display_info(out: [u8], modes: [DisplayMode])
+    write_header(out, GpuResponse.OkDisplayInfo as u32)
+    for i in 0..MAX_SCANOUTS
+        let at: i64 = HEADER_BYTES + i * DISPLAY_ONE_BYTES
+        if i < modes.len()
+            write_rect(out, at, modes[i].rect)
+            endian_write_u32_le(out, at + RECT_BYTES, if modes[i].enabled then 1 else 0)
+        else
+            write_rect(out, at, GpuRect.new(0, 0, 0, 0))
+            endian_write_u32_le(out, at + RECT_BYTES, 0)
+        endian_write_u32_le(out, at + RECT_BYTES + 4, 0)
+
+# Scanout `index`'s mode in a display-info response, or None when the
+# response is too short or `index` is past MAX_SCANOUTS.
+pub fn read_display_mode(bytes: [u8], index: i64) -> Option<DisplayMode>
+    if index < 0 or index >= MAX_SCANOUTS or bytes.len() < DISPLAY_INFO_BYTES
+        return None
+    let at: i64 = HEADER_BYTES + index * DISPLAY_ONE_BYTES
+    Some(DisplayMode {
+        rect: read_rect(bytes, at),
+        enabled: endian_read_u32_le(bytes, at + RECT_BYTES) != 0,
+    })
+
+fn write_resource_only(out: [u8], resource: u32) -> i64
+    endian_write_u32_le(out, 24, resource)
+    endian_write_u32_le(out, 28, 0)
+    RESOURCE_ONLY_BYTES
+
+fn write_rect(out: [u8], at: i64, r: GpuRect)
+    endian_write_u32_le(out, at, r.x)
+    endian_write_u32_le(out, at + 4, r.y)
+    endian_write_u32_le(out, at + 8, r.width)
+    endian_write_u32_le(out, at + 12, r.height)
+
+fn read_rect(bytes: [u8], at: i64) -> GpuRect
+    GpuRect {
+        x: endian_read_u32_le(bytes, at),
+        y: endian_read_u32_le(bytes, at + 4),
+        width: endian_read_u32_le(bytes, at + 8),
+        height: endian_read_u32_le(bytes, at + 12),
+    }

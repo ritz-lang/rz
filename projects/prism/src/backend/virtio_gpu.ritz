@@ -1,0 +1,223 @@
+# virtio_gpu: a scanout presented through a virtio-gpu device's 2D commands.
+#
+# The compositor paints into the guest-side frame, as it paints the GOP
+# mapping (backend/gop.ritz); each write also grows the frame's dirty
+# rectangle. virtio_gpu_present then moves exactly that rectangle to the
+# device: TRANSFER_TO_HOST_2D copies it from the backing into the host
+# resource, RESOURCE_FLUSH puts it on the scanout. Opening the device
+# reads scanout 0's mode, creates one B8G8R8X8 resource of that size,
+# attaches the frame as its backing and binds it to scanout 0.
+#
+# The queue is a GpuTransport: the virtqueue on Harland, the byte-level
+# device of backend/virtio_gpu_mock.ritz in the host tests.
+
+import ritzlib.endian { endian_read_u32_le, endian_write_u32_le }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+
+import backend.scanout { Scanout, clamp_i64 }
+import backend.virtio_gpu_wire {
+    COMMAND_MAX_BYTES, DISPLAY_INFO_BYTES, PIXEL_BYTES,
+    GpuCommand, GpuFormat, GpuRect, GpuRequest, GpuResponse, MemEntries, MemEntry,
+    header_code, read_display_mode,
+}
+
+# The one resource the driver creates. Resource id 0 means "none".
+const FRAME_RESOURCE: u32 = 1
+# The scanout the frame is shown on.
+const FRAME_SCANOUT: u32 = 0
+
+# The control queue of a virtio-gpu device.
+pub trait GpuTransport
+    # Hand the device `cmd` and return once it has written its response
+    # into `resp`.
+    fn submit(self: @&Self, cmd: [u8], resp: [u8])
+
+# Memory both the driver and the device reach.
+pub struct DmaRegion
+    phys: u64               # where the device sees it
+    bytes: [u8]             # the same memory as the driver sees it; must outlive every user
+
+# Why the device did not show the frame.
+pub enum GpuError
+    Refused                 # the device answered a command with an error
+        command: GpuCommand
+        response: GpuResponse
+    Garbled(GpuCommand)     # the response to this command is no virtio-gpu response
+    NoDisplay               # scanout 0 is off, or reports an empty mode
+    SmallFrame(i64)         # the DMA region holds only this many bytes, too few for the mode
+
+impl GpuError
+    # One line for the console, naming what was refused.
+    pub fn describe(self: GpuError) -> String
+        var out: String = string_new()
+        match self
+            Refused { command, response } =>
+                format_into(@&out, "command {command as u32} refused with {response as u32}")
+            Garbled(command) => format_into(@&out, "no valid response to command {command as u32}")
+            NoDisplay => format_into(@&out, "scanout 0 has no display")
+            SmallFrame(n) => format_into(@&out, "a frame of {n} bytes is too small for the mode")
+        out
+
+# The frame the compositor paints, and what of it the device has not seen.
+pub struct VirtioGpu
+    width: i64
+    height: i64
+    frame: DmaRegion        # B8G8R8X8: a little-endian 0x00RRGGBB per pixel
+    dirty: Option<GpuRect>  # the bounds of every write since the last present
+    cmd: Vec<u8>
+    resp: Vec<u8>
+
+impl VirtioGpu
+    # The rectangle the next present sends, or None when nothing changed.
+    pub fn dirty(self: @VirtioGpu) -> Option<GpuRect>
+        self.dirty
+
+    # Grow the dirty bounds by the x0..x1, y0..y1 block. Callers clip it to
+    # the frame first.
+    fn touch(self: @&VirtioGpu, x0: i64, y0: i64, x1: i64, y1: i64)
+        if x1 <= x0 or y1 <= y0
+            return
+        self.dirty = match self.dirty
+            Some(d) =>
+                let left: i64 = min_i64(d.x as i64, x0)
+                let top: i64 = min_i64(d.y as i64, y0)
+                let right: i64 = max_i64((d.x + d.width) as i64, x1)
+                let bottom: i64 = max_i64((d.y + d.height) as i64, y1)
+                Some(rect_of(left, top, right, bottom))
+            None => Some(rect_of(x0, y0, x1, y1))
+
+    fn store(self: @&VirtioGpu, x: i64, y: i64, rgb: u32)
+        endian_write_u32_le(self.frame.bytes, (y * self.width + x) * PIXEL_BYTES, rgb)
+
+impl Scanout for VirtioGpu
+    fn width(self: @VirtioGpu) -> i64
+        self.width
+
+    fn height(self: @VirtioGpu) -> i64
+        self.height
+
+    fn put(self: @&VirtioGpu, x: i64, y: i64, rgb: u32)
+        if x < 0 or y < 0 or x >= self.width or y >= self.height
+            return
+        self.store(x, y, rgb)
+        self.touch(x, y, x + 1, y + 1)
+
+    fn get(self: @&VirtioGpu, x: i64, y: i64) -> u32
+        if x < 0 or y < 0 or x >= self.width or y >= self.height
+            return 0
+        endian_read_u32_le(self.frame.bytes, (y * self.width + x) * PIXEL_BYTES)
+
+    fn write_row(self: @&VirtioGpu, x: i64, y: i64, row: [u32])
+        self.put_row(x, y, row)
+
+    fn fill_rect(self: @&VirtioGpu, x: i64, y: i64, w: i64, h: i64, rgb: u32)
+        let x0: i64 = clamp_i64(x, 0, self.width)
+        let x1: i64 = clamp_i64(x + w, 0, self.width)
+        let y0: i64 = clamp_i64(y, 0, self.height)
+        let y1: i64 = clamp_i64(y + h, 0, self.height)
+        for yy in y0..y1
+            for xx in x0..x1
+                self.store(xx, yy, rgb)
+        self.touch(x0, y0, x1, y1)
+
+    fn put_row(self: @&VirtioGpu, x: i64, y: i64, row: [u32])
+        if y < 0 or y >= self.height
+            return
+        let x0: i64 = clamp_i64(x, 0, self.width)
+        let x1: i64 = clamp_i64(x + row.len(), 0, self.width)
+        for xx in x0..x1
+            self.store(xx, y, row[xx - x])
+        self.touch(x0, y, x1, y + 1)
+
+# Bring up scanout 0 on `dev` with `frame` as its backing: read the mode,
+# create the resource, attach the frame and bind it. The frame starts clean;
+# the first present sends whatever has been painted since.
+pub fn virtio_gpu_open<T: GpuTransport>(dev: @&T, frame: DmaRegion) -> Result<VirtioGpu, GpuError>
+    var gpu: VirtioGpu = VirtioGpu {
+        width: 0,
+        height: 0,
+        frame: frame,
+        dirty: None,
+        cmd: vec_zeroed<u8>(COMMAND_MAX_BYTES),
+        resp: vec_zeroed<u8>(DISPLAY_INFO_BYTES),
+    }
+    gpu_call(dev, @&gpu, GpuRequest.GetDisplayInfo, GpuResponse.OkDisplayInfo)?
+    let mode = match read_display_mode(span_from_vec(@gpu.resp), FRAME_SCANOUT as i64)
+        Some(m) => m
+        None => return Err(GpuError.Garbled(GpuCommand.GetDisplayInfo))
+    if not mode.enabled or mode.rect.is_empty()
+        return Err(GpuError.NoDisplay)
+    let width: i64 = mode.rect.width as i64
+    let height: i64 = mode.rect.height as i64
+    let size: i64 = width * height * PIXEL_BYTES
+    if frame.bytes.len() < size
+        return Err(GpuError.SmallFrame(frame.bytes.len()))
+    gpu.width = width
+    gpu.height = height
+    let full: GpuRect = GpuRect.new(0, 0, mode.rect.width, mode.rect.height)
+    gpu_call(dev, @&gpu, GpuRequest.ResourceCreate2d {
+        resource: FRAME_RESOURCE,
+        format: GpuFormat.B8G8R8X8 as u32,
+        width: mode.rect.width,
+        height: mode.rect.height,
+    }, GpuResponse.OkNodata)?
+    var run_bytes: Vec<u8> = vec_new<u8>()
+    var runs: Vec<MemEntry> = vec_zeroed<MemEntry>(1)
+    runs.set(0, MemEntry { addr: frame.phys, length: size as u32 })
+    let entries: MemEntries = MemEntries.write(@&run_bytes, span_from_vec(@runs))
+    let attach = GpuRequest.AttachBacking { resource: FRAME_RESOURCE, entries: entries }
+    gpu_call(dev, @&gpu, attach, GpuResponse.OkNodata)?
+    gpu_call(dev, @&gpu, GpuRequest.SetScanout {
+        rect: full, scanout: FRAME_SCANOUT, resource: FRAME_RESOURCE,
+    }, GpuResponse.OkNodata)?
+    Ok(gpu)
+
+# Show what was painted since the last present: transfer the dirty
+# rectangle into the host resource, then flush it to the scanout. Sends
+# nothing when nothing was painted. The dirty bounds clear only once the
+# device has taken both, so a refused present is retried whole.
+pub fn virtio_gpu_present<T: GpuTransport>(dev: @&T, gpu: @&VirtioGpu) -> Result<(), GpuError>
+    let rect: GpuRect = match gpu.dirty
+        Some(r) => r
+        None => return Ok(())
+    let offset: i64 = ((rect.y as i64) * gpu.width + (rect.x as i64)) * PIXEL_BYTES
+    gpu_call(dev, gpu, GpuRequest.TransferToHost2d {
+        rect: rect, offset: offset as u64, resource: FRAME_RESOURCE,
+    }, GpuResponse.OkNodata)?
+    let flush = GpuRequest.ResourceFlush { rect: rect, resource: FRAME_RESOURCE }
+    gpu_call(dev, gpu, flush, GpuResponse.OkNodata)?
+    gpu.dirty = None
+    Ok(())
+
+# Send `req` and check the device answered `expect`. The response is
+# left in gpu.resp for a caller that reads more of it.
+fn gpu_call<T: GpuTransport>(dev: @&T, gpu: @&VirtioGpu, req: GpuRequest,
+        expect: GpuResponse) -> Result<(), GpuError>
+    let command: GpuCommand = req.command()
+    let sent: [u8] = req.encode(@&gpu.cmd)
+    # A device that writes nothing must not leave the last answer standing.
+    span_from_vec(@gpu.resp).zero()
+    dev.submit(sent, span_from_vec(@gpu.resp))
+    let code: u32 = match header_code(span_from_vec(@gpu.resp))
+        Some(c) => c
+        None => return Err(GpuError.Garbled(command))
+    let response: GpuResponse = match GpuResponse.from(code)
+        Some(r) => r
+        None => return Err(GpuError.Garbled(command))
+    if response as u32 != expect as u32
+        return Err(GpuError.Refused { command: command, response: response })
+    Ok(())
+
+# The rect from (x0, y0) up to, not including, (x1, y1); all inside a frame.
+fn rect_of(x0: i64, y0: i64, x1: i64, y1: i64) -> GpuRect
+    GpuRect.new(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32)
+
+fn min_i64(a: i64, b: i64) -> i64
+    if a < b then a else b
+
+fn max_i64(a: i64, b: i64) -> i64
+    if a > b then a else b

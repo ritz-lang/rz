@@ -1,0 +1,354 @@
+# test_virtio_gpu.ritz - prismd's GPU path, on the in-memory virtio-gpu
+#
+# The driver opens scanout 0 on the mock device, the compositor paints
+# into the guest frame, and a present transfers and flushes the dirty
+# rectangle. The tests read the bytes the device put on its screen.
+
+import ritzlib.endian { endian_read_u32_le, endian_write_u32_le }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.span { span_from_vec }
+import backend.scanout { Scanout }
+import backend.virtio_gpu {
+    DmaRegion, GpuError, GpuTransport, VirtioGpu, virtio_gpu_open, virtio_gpu_present,
+}
+import backend.virtio_gpu_mock { MockGpu }
+import backend.virtio_gpu_wire {
+    DISPLAY_INFO_BYTES, HEADER_BYTES, DisplayMode, GpuCommand, GpuRect, GpuRequest, GpuResponse,
+    MemEntries, MemEntry, write_display_info,
+}
+import prismd.scene { BACKGROUND, ROLE_TOPLEVEL, Scene, SurfaceView, composite }
+
+# Where the tests' guest memory sits in the device's address space.
+const GUEST_BASE: u64 = 0x4000_0000
+const WIDTH: u32 = 16
+const HEIGHT: u32 = 8
+const FRAME_BYTES: i64 = 512           # WIDTH * HEIGHT pixels of 4 bytes
+const RED_RGB: u32 = 0x00FF0000
+const TEAL_RGB: u32 = 0x00008080
+# Premultiplied RGBA8888 as a client surface holds it: R in the low byte.
+const RED_RGBA: u32 = 0xFF0000FF
+const BLUE_RGBA: u32 = 0xFFFF0000
+const BLUE_RGB: u32 = 0x000000FF
+const B8G8R8X8: u32 = 2
+
+fn region(ram: @Vec<u8>) -> DmaRegion
+    DmaRegion { phys: GUEST_BASE, bytes: span_from_vec(ram) }
+
+# The driver open on `dev`, its frame the whole of `ram`.
+[[test_helper]]
+fn opened(dev: @&MockGpu, ram: @Vec<u8>) -> VirtioGpu
+    let opening = virtio_gpu_open(dev, region(ram))
+    assert opening.is_ok(), "the mock opens"
+    opening.unwrap()
+
+[[test_helper]]
+fn presented(dev: @&MockGpu, gpu: @&VirtioGpu)
+    match virtio_gpu_present(dev, gpu)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the mock takes the present"
+
+# The response type the device gives `req`.
+fn answer(dev: @&MockGpu, req: GpuRequest) -> u32
+    var cmd: Vec<u8> = vec_new<u8>()
+    var resp: Vec<u8> = vec_zeroed<u8>(DISPLAY_INFO_BYTES)
+    dev.submit(req.encode(@&cmd), span_from_vec(@resp))
+    endian_read_u32_le(span_from_vec(@resp), 0)
+
+fn create(dev: @&MockGpu, resource: u32, format: u32, width: u32, height: u32) -> u32
+    answer(dev, GpuRequest.ResourceCreate2d {
+        resource: resource, format: format, width: width, height: height,
+    })
+
+fn transfer(dev: @&MockGpu, resource: u32, rect: GpuRect, offset: u64) -> u32
+    answer(dev, GpuRequest.TransferToHost2d { rect: rect, offset: offset, resource: resource })
+
+fn flush(dev: @&MockGpu, resource: u32, rect: GpuRect) -> u32
+    answer(dev, GpuRequest.ResourceFlush { rect: rect, resource: resource })
+
+fn bind(dev: @&MockGpu, scanout: u32, resource: u32, rect: GpuRect) -> u32
+    answer(dev, GpuRequest.SetScanout { rect: rect, scanout: scanout, resource: resource })
+
+fn attach_one(dev: @&MockGpu, resource: u32, addr: u64, length: u32) -> u32
+    var run_bytes: Vec<u8> = vec_new<u8>()
+    var runs: Vec<MemEntry> = vec_zeroed<MemEntry>(1)
+    runs.set(0, MemEntry { addr: addr, length: length })
+    let entries = MemEntries.write(@&run_bytes, span_from_vec(@runs))
+    answer(dev, GpuRequest.AttachBacking { resource: resource, entries: entries })
+
+[[test]]
+fn test_open_creates_attaches_and_binds_scanout_zero() -> i32
+    var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
+    var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
+    let gpu = opened(@&dev, @ram)
+    assert gpu.width() == 16, "the mode's width"
+    assert gpu.height() == 8, "the mode's height"
+    let sent = dev.commands()
+    assert sent.len() == 4, "four commands"
+    assert sent[0] as u32 == GpuCommand.GetDisplayInfo as u32, "the mode first"
+    assert sent[1] as u32 == GpuCommand.ResourceCreate2d as u32, "then the resource"
+    assert sent[2] as u32 == GpuCommand.ResourceAttachBacking as u32, "then its backing"
+    assert sent[3] as u32 == GpuCommand.SetScanout as u32, "then the scanout"
+    assert gpu.dirty().is_none(), "nothing to present yet"
+    0
+
+[[test]]
+fn test_open_refuses_a_device_with_no_display() -> i32
+    var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
+    var dev = MockGpu.without_display(region(@ram))
+    match virtio_gpu_open(@&dev, region(@ram))
+        Ok(_) =>
+            assert false, "no display, no frame"
+        Err(e) =>
+            match e
+                NoDisplay => pass
+                _ =>
+                    assert false, "NoDisplay"
+    0
+
+[[test]]
+fn test_open_refuses_a_frame_smaller_than_the_mode() -> i32
+    var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES - 4)
+    var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
+    match virtio_gpu_open(@&dev, region(@ram))
+        Ok(_) =>
+            assert false, "one pixel short"
+        Err(e) =>
+            match e
+                SmallFrame(n) =>
+                    assert n == 508, "the region's size"
+                _ =>
+                    assert false, "SmallFrame"
+    0
+
+[[test]]
+fn test_present_puts_the_painted_bytes_on_the_screen() -> i32
+    var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
+    var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
+    var gpu = opened(@&dev, @ram)
+    gpu.fill_rect(2, 1, 3, 2, RED_RGB)
+    assert dev.screen_pixel(2, 1) == 0, "nothing shows before the present"
+    presented(@&dev, @&gpu)
+    # B8G8R8X8: blue, green, red, then the unused byte.
+    let at: i64 = (1 * 16 + 2) * 4
+    let screen: [u8] = dev.screen()
+    assert screen[at] == 0x00, "blue"
+    assert screen[at + 1] == 0x00, "green"
+    assert screen[at + 2] == 0xFF, "red"
+    assert screen[at + 3] == 0x00, "x"
+    assert dev.screen_pixel(4, 2) == RED_RGB, "the rect's far corner"
+    assert dev.screen_pixel(5, 2) == 0, "right of it, untouched"
+    assert dev.screen_pixel(2, 3) == 0, "below it, untouched"
+    assert gpu.dirty().is_none(), "the present cleans the frame"
+    0
+
+[[test]]
+fn test_present_sends_only_the_dirty_rectangle() -> i32
+    var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
+    var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
+    var gpu = opened(@&dev, @ram)
+    gpu.put(3, 1, TEAL_RGB)
+    gpu.put(5, 4, TEAL_RGB)
+    # A pixel changed behind the driver's back is outside the dirty bounds.
+    endian_write_u32_le(span_from_vec(@ram), (6 * 16 + 10) * 4, RED_RGB)
+    presented(@&dev, @&gpu)
+    match dev.last_transfer()
+        Some(r) =>
+            assert r.x == 3, "left"
+            assert r.y == 1, "top"
+            assert r.width == 3, "3..6"
+            assert r.height == 4, "1..5"
+        None =>
+            assert false, "a transfer"
+    match dev.last_flush()
+        Some(r) =>
+            assert r.x == 3 and r.y == 1 and r.width == 3 and r.height == 4, "the same rect"
+        None =>
+            assert false, "a flush"
+    assert dev.screen_pixel(3, 1) == TEAL_RGB, "the first pixel"
+    assert dev.screen_pixel(5, 4) == TEAL_RGB, "the second"
+    assert dev.screen_pixel(10, 6) == 0, "the stray write never reached the screen"
+    0
+
+[[test]]
+fn test_present_with_nothing_painted_sends_nothing() -> i32
+    var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
+    var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
+    var gpu = opened(@&dev, @ram)
+    presented(@&dev, @&gpu)
+    assert dev.commands().len() == 4, "only the open's commands"
+    0
+
+[[test]]
+fn test_a_refused_present_keeps_the_frame_dirty() -> i32
+    var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
+    var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
+    var gpu = opened(@&dev, @ram)
+    gpu.put(0, 0, RED_RGB)
+    assert answer(@&dev, GpuRequest.DetachBacking(1)) == GpuResponse.OkNodata as u32, "detached"
+    match virtio_gpu_present(@&dev, @&gpu)
+        Ok(_) =>
+            assert false, "a transfer with no backing is refused"
+        Err(e) =>
+            match e
+                Refused { command, response } =>
+                    assert command as u32 == GpuCommand.TransferToHost2d as u32, "the transfer"
+                    assert response as u32 == GpuResponse.ErrUnspec as u32, "ERR_UNSPEC"
+                _ =>
+                    assert false, "Refused"
+    assert gpu.dirty().is_some(), "the next present sends it again"
+    assert dev.screen_pixel(0, 0) == 0, "nothing shown"
+    0
+
+# A device that answers the display query and then goes silent.
+struct MuteAfterModeGpu
+    answered: bool
+
+impl GpuTransport for MuteAfterModeGpu
+    fn submit(self: @&MuteAfterModeGpu, cmd: [u8], resp: [u8])
+        if self.answered
+            return
+        self.answered = true
+        var modes: Vec<DisplayMode> = vec_zeroed<DisplayMode>(1)
+        modes.set(0, DisplayMode { rect: GpuRect.new(0, 0, WIDTH, HEIGHT), enabled: true })
+        write_display_info(resp, span_from_vec(@modes))
+
+[[test]]
+fn test_a_command_left_unanswered_is_garbled_not_the_last_answer() -> i32
+    var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
+    var dev = MuteAfterModeGpu { answered: false }
+    match virtio_gpu_open(@&dev, region(@ram))
+        Ok(_) =>
+            assert false, "the create got no answer"
+        Err(e) =>
+            match e
+                Garbled(command) =>
+                    assert command as u32 == GpuCommand.ResourceCreate2d as u32, "the create"
+                _ =>
+                    assert false, "Garbled"
+    0
+
+[[test]]
+fn test_gpu_error_describes_the_refusal() -> i32
+    let e = GpuError.Refused {
+        command: GpuCommand.ResourceFlush, response: GpuResponse.ErrInvalidResourceId,
+    }
+    assert e.describe().as_view().eq("command 260 refused with 4611"), "the codes"
+    let small = GpuError.SmallFrame(8).describe()
+    assert small.as_view().eq("a frame of 8 bytes is too small for the mode"), "size"
+    0
+
+[[test]]
+fn test_mock_answers_bad_commands_as_the_spec_does() -> i32
+    var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
+    var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
+    let ok: u32 = GpuResponse.OkNodata as u32
+    let unspec: u32 = GpuResponse.ErrUnspec as u32
+    let bad_id: u32 = GpuResponse.ErrInvalidResourceId as u32
+    let bad_param: u32 = GpuResponse.ErrInvalidParameter as u32
+    let oom: u32 = GpuResponse.ErrOutOfMemory as u32
+    let r = GpuRect.new(0, 0, 4, 4)
+    let huge: u32 = 65536
+    assert create(@&dev, 0, B8G8R8X8, 4, 4) == bad_id, "id 0"
+    assert create(@&dev, 1, 99, 4, 4) == bad_param, "format 99"
+    assert create(@&dev, 1, B8G8R8X8, 0, 4) == bad_param, "no width"
+    assert create(@&dev, 1, B8G8R8X8, huge, huge) == oom, "16 GiB"
+    assert create(@&dev, 1, B8G8R8X8, 4, 4) == ok, "a 4x4"
+    assert create(@&dev, 1, B8G8R8X8, 4, 4) == bad_id, "id 1 again"
+    assert flush(@&dev, 2, r) == bad_id, "flush of no resource"
+    assert flush(@&dev, 1, GpuRect.new(1, 0, 4, 4)) == bad_param, "flush past the edge"
+    assert transfer(@&dev, 1, r, 0) == unspec, "transfer before attach"
+    assert attach_one(@&dev, 1, GUEST_BASE - 4, 64) == unspec, "a run below guest memory"
+    assert attach_one(@&dev, 1, GUEST_BASE + 500, 64) == unspec, "a run ending past it"
+    assert attach_one(@&dev, 1, GUEST_BASE, 64) == ok, "a run inside it"
+    assert attach_one(@&dev, 1, GUEST_BASE, 64) == unspec, "a second attach"
+    assert transfer(@&dev, 1, GpuRect.new(0, 0, 4, 5), 0) == bad_param, "past the resource"
+    assert transfer(@&dev, 1, r, 4) == bad_param, "past the backing"
+    assert transfer(@&dev, 1, r, 0xFFFF_FFFF_FFFF_FFF0) == bad_param, "an offset near 2^64"
+    assert bind(@&dev, 1, 1, r) == GpuResponse.ErrInvalidScanoutId as u32, "scanout 1"
+    assert bind(@&dev, 0, 1, GpuRect.new(0, 0, 5, 4)) == bad_param, "a view past the resource"
+    assert answer(@&dev, GpuRequest.ResourceUnref(1)) == ok, "unref"
+    assert answer(@&dev, GpuRequest.ResourceUnref(1)) == bad_id, "unref twice"
+    # Bytes that are no command at all.
+    var cmd: Vec<u8> = vec_zeroed<u8>(HEADER_BYTES)
+    var resp: Vec<u8> = vec_zeroed<u8>(DISPLAY_INFO_BYTES)
+    dev.submit(span_from_vec(@cmd), span_from_vec(@resp))
+    assert endian_read_u32_le(span_from_vec(@resp), 0) == unspec, "type 0"
+    0
+
+[[test]]
+fn test_mock_gathers_a_transfer_across_backing_runs() -> i32
+    # A 2x2 resource whose two rows live in separate runs of guest memory.
+    var ram: Vec<u8> = vec_zeroed<u8>(64)
+    let bytes: [u8] = span_from_vec(@ram)
+    endian_write_u32_le(bytes, 0, 0x00000011)
+    endian_write_u32_le(bytes, 4, 0x00000022)
+    endian_write_u32_le(bytes, 40, 0x00000033)
+    endian_write_u32_le(bytes, 44, 0x00000044)
+    var dev = MockGpu.new(2, 2, region(@ram))
+    let ok: u32 = GpuResponse.OkNodata as u32
+    let all = GpuRect.new(0, 0, 2, 2)
+    assert create(@&dev, 7, B8G8R8X8, 2, 2) == ok, "create"
+    var run_bytes: Vec<u8> = vec_new<u8>()
+    var runs: Vec<MemEntry> = vec_zeroed<MemEntry>(2)
+    runs.set(0, MemEntry { addr: GUEST_BASE, length: 8 })
+    runs.set(1, MemEntry { addr: GUEST_BASE + 40, length: 8 })
+    let entries = MemEntries.write(@&run_bytes, span_from_vec(@runs))
+    assert answer(@&dev, GpuRequest.AttachBacking { resource: 7, entries: entries }) == ok, "attach"
+    assert bind(@&dev, 0, 7, all) == ok, "bind"
+    assert transfer(@&dev, 7, all, 0) == ok, "transfer"
+    assert dev.screen_pixel(0, 0) == 0, "a transfer alone shows nothing"
+    assert flush(@&dev, 7, all) == ok, "flush"
+    assert dev.screen_pixel(0, 0) == 0x11, "row 0 from the first run"
+    assert dev.screen_pixel(1, 0) == 0x22, "row 0, second pixel"
+    assert dev.screen_pixel(0, 1) == 0x33, "row 1 from the second run"
+    assert dev.screen_pixel(1, 1) == 0x44, "row 1, second pixel"
+
+    # Column 1 alone: each row starts 4 bytes into its run.
+    endian_write_u32_le(bytes, 0, 0x00000055)
+    endian_write_u32_le(bytes, 4, 0x00000066)
+    endian_write_u32_le(bytes, 44, 0x00000077)
+    let column = GpuRect.new(1, 0, 1, 2)
+    assert transfer(@&dev, 7, column, 4) == ok, "transfer"
+    assert flush(@&dev, 7, all) == ok, "flush"
+    assert dev.screen_pixel(1, 0) == 0x66, "row 0 of the column"
+    assert dev.screen_pixel(1, 1) == 0x77, "row 1 of the column, from the second run"
+    assert dev.screen_pixel(0, 0) == 0x11, "column 0 was not transferred"
+    0
+
+fn solid(w: i64, h: i64, px: u32) -> Vec<u32>
+    var v: Vec<u32> = vec_new<u32>()
+    for i in 0..(w * h)
+        v.push(px)
+    v
+
+[[test]]
+fn test_prismd_composites_a_frame_onto_the_gpu_scanout() -> i32
+    var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
+    var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
+    var gpu = opened(@&dev, @ram)
+    var scene = Scene.new(16, 8)
+    var pixels = solid(4, 2, RED_RGBA)
+    let surface = SurfaceView.new(4, 2, 4, span_from_vec(@pixels), ROLE_TOPLEVEL, true)
+    let id = scene.add_surface(surface, 6, 3, 0)
+    composite(@&scene, @&gpu)
+    presented(@&dev, @&gpu)
+    assert dev.screen_pixel(6, 3) == RED_RGB, "the surface's top-left"
+    assert dev.screen_pixel(9, 4) == RED_RGB, "its bottom-right"
+    assert dev.screen_pixel(0, 0) == BACKGROUND, "the background"
+    assert dev.screen_pixel(15, 7) == BACKGROUND, "the far corner"
+
+    # The client draws again and commits: only its block goes to the device.
+    for i in 0..pixels.len()
+        pixels.set(i, BLUE_RGBA)
+    assert scene.damage_surface(id), "the surface is in the scene"
+    composite(@&scene, @&gpu)
+    presented(@&dev, @&gpu)
+    match dev.last_transfer()
+        Some(r) =>
+            assert r.x == 6 and r.y == 3 and r.width == 4 and r.height == 2, "the surface's block"
+        None =>
+            assert false, "a transfer"
+    assert dev.screen_pixel(6, 3) == BLUE_RGB, "the new frame"
+    assert dev.screen_pixel(5, 3) == BACKGROUND, "beside it, unchanged"
+    0
