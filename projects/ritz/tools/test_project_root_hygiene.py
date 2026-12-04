@@ -271,7 +271,7 @@ def _repo_ignored(rel: str) -> bool:
         "projects/ritz/.ritz-cache-ritz1_bootstrap/obj",
         "projects/sage/.ritz-cache/obj",
         "tmpabc123/out",
-        "projects/indium/cat",
+        "projects/coreutils/cat",
         "projects/ritz/examples/tier5_async/54_async_fs/async_fs_test",
     ],
 )

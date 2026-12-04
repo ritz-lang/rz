@@ -15,7 +15,7 @@ import ritzlib.string { String, string_new, string_from_i64 }
 import ritzlib.strview { StrView }
 import coreutils.tool {
     EXIT_FAIL, EXIT_USAGE, ToolOutput,
-    help_output, wants_help
+    help_output, print_output, wants_help
 }
 
 const USAGE: StrView = "cat: copy input to output\nusage: cat [-n] [-b] [FILE]...\n"
@@ -42,15 +42,17 @@ fn push_number(out: @&String, n: i64, width: i64)
     out.push_str(text.as_view())
     out.push('\t')
 
-# Read `fd` to its end, appending it to `out` with any requested line
-# numbers. Numbering state carries across chunks, so a line split by a
-# chunk boundary keeps one number.
-fn cat_fd(fd: @Fd, state: @&CatState, out: @&String) -> Result<(), Errno>
+# Read `fd` to its end, emitting each chunk with any requested line
+# numbers as it arrives. Numbering state carries across chunks, so a line
+# split by a chunk boundary keeps one number.
+fn cat_fd(fd: @Fd, state: @&CatState, out: @&ToolOutput) -> Result<(), Errno>
     var buf: [4096]u8
+    var chunk: String = string_new()
     loop
         let n: i64 = fd.read(@buf)?
         if n <= 0
             return Ok(())
+        chunk.clear()
         for i in 0..n
             let b: u8 = buf[i]
             if state.at_line_start
@@ -60,12 +62,13 @@ fn cat_fd(fd: @Fd, state: @&CatState, out: @&String) -> Result<(), Errno>
                 let numbered: bool = state.flags.number_all or nonblank
                 if numbered
                     state.line += 1
-                    push_number(out, state.line, NUMBER_WIDTH)
-            out.push(b)
+                    push_number(@&chunk, state.line, NUMBER_WIDTH)
+            chunk.push(b)
             if b == '\n'
                 state.at_line_start = true
+        out.emit(chunk.as_view())
 
-fn append_input(path: StrView, state: @&CatState, out: @&String) -> Result<(), Errno>
+fn append_input(path: StrView, state: @&CatState, out: @&ToolOutput) -> Result<(), Errno>
     if path.len == 0 or path.eq("-")
         let input: Fd = fd_stdin()
         return cat_fd(@input, state, out)
@@ -94,8 +97,10 @@ fn usage() -> ToolOutput
     err.push_str("usage: cat [-n] [-b] [FILE]...\n")
     ToolOutput.new(EXIT_USAGE, string_new(), err)
 
-# `cat`'s output for `args` (argv, including the program name).
-pub fn cat_run(args: Span<StrView>) -> ToolOutput
+# The run `args` (argv, including the program name) asks for, written live
+# or collected. Help and usage errors read nothing, so they are left in the
+# result for `print_output` to write in either mode.
+fn cat_with(args: Span<StrView>, live: bool) -> ToolOutput
     if wants_help(args)
         return help_output(USAGE)
     var flags: CatFlags = CatFlags { number_all: false, number_nonblank: false }
@@ -116,13 +121,22 @@ pub fn cat_run(args: Span<StrView>) -> ToolOutput
         flags.number_all = false
     if paths.is_empty()
         paths.push("-")
-    var result: ToolOutput = ToolOutput.empty()
+    var result: ToolOutput = if live then ToolOutput.live() else ToolOutput.empty()
     var state: CatState = CatState { flags: flags, line: 0, at_line_start: true }
     for k in 0..paths.len()
         let path: StrView = paths.get(k)
-        match append_input(path, @&state, @&result.out)
+        match append_input(path, @&state, @&result)
             Ok(_) => pass
             Err(e) =>
                 result.read_error("cat", path, e)
                 result.status = EXIT_FAIL
     result
+
+# `cat`'s output for `args` (argv, including the program name), collected.
+pub fn cat_run(args: Span<StrView>) -> ToolOutput
+    cat_with(args, false)
+
+# Write each chunk (and each error) as it is read, and return the exit
+# status: the program's `main`.
+pub fn cat_stream(args: Span<StrView>) -> i32
+    print_output(cat_with(args, true))
