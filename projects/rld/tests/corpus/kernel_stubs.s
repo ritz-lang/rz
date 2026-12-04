@@ -1,7 +1,7 @@
 # The kernel's C-side symbols the seven .s objects and kernel.ll reference.
     .text
     .globl syscall_handler, exception_handler, irq_handler, proc_reap_current
-    .globl process_reap_exit, kernel_main, __stack_chk_fail, rt_tick
+    .globl process_reap_exit, kernel_main, __stack_chk_fail, rt_tick, simd_save_current, simd_restore_current
     .globl ritz_platform_fatal
 syscall_handler:
 exception_handler:
@@ -12,6 +12,8 @@ kernel_main:
 __stack_chk_fail:
 rt_tick:
 ritz_platform_fatal:
+simd_save_current:
+simd_restore_current:
     ret
 
     .data
