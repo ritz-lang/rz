@@ -247,10 +247,12 @@ def test_the_boot_gate_preempts_and_traps_a_simd_user_and_runs_aes_ni():
     assert "int3" in stub
     for outside in ("vinsertf128", "vextractf128", "punpcklqdq", "imulq"):
         assert outside not in stub, outside
-    # The dialect admits %xmm as a mov operand and nothing else.
+    # The dialect admits %xmm as an operand of mov and the scalar square
+    # roots, and of nothing else.
     parse = _code(HARLAND.parent / "razm" / "src" / "parse.ritz")
     assert "reg_from_encoder_name(name)" in parse
-    assert "is only an operand of `mov`" in parse
+    assert 'base.eq("mov") or base.eq("sqrtsd") or base.eq("sqrtss")' in parse
+    assert "is not an operand of" in parse
 
     tier1 = TIER1.read_text()
     m = re.search(r"^BOOT_TESTS=\"([^\"]*)\"", tier1, re.M)

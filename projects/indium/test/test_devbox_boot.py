@@ -23,7 +23,8 @@ This test pins:
     the guest compiles and runs the hello fixture with its own ritz1 -> rllvm
     -> rld, then builds and runs devbox-pkg, and the serial transcript shows
     `ls /bin`, `ls /lib`, `rz --version`, `rz list`, `/home` and `/tmp`
-    writes, `Hello, world!` and `package ok: 2 names, first ritz`; then
+    writes, `Hello, world!`, `package ok: 2 names, first ritz` and its
+    sin/cos/sqrt line from ritzlib.math (AGAST #5640); then
     `rz new hello`, `rz build` and `rz run` take a fresh package from
     scaffold to `Hello, world!`, and `rz new greet --lib` builds a library
     (AGAST #5488).
@@ -177,3 +178,4 @@ def test_devbox_boot_compiles_hello_on_the_guest(tmp_path):
     assert "[src_check] OK " in log, log[-2000:]
     # The guest built a real package against /share/ritzlib and ran it.
     assert "package ok: 2 names, first ritz" in log, log[-2000:]
+    assert "math ok: sqrt 1500000 sin 500000 cos 500000" in log, log[-2000:]

@@ -24,7 +24,8 @@
 #   /tmp/hello                    -> Hello, world!
 #   ls /share/ritzlib             -> ritzlib's sources, linked into /src/rz
 #   rz run $INDIUM/test/fixtures/devbox-pkg
-#                                 -> package ok: 2 names, first ritz
+#                                 -> package ok: 2 names, first ritz, and
+#                                    math ok: sqrt 1500000 sin 500000 cos 500000
 #   cd /home; rz new hello; cd hello; rz build; rz run; rz run -- ritz
 #                                 -> Created hello (bin), Built .../hello,
 #                                    Hello, world!, Hello, ritz!
@@ -35,8 +36,11 @@
 #                                 -> Built .../libritzlib.a: the guest's own
 #                                    deterministic ar writer (AGAST #5530)
 #   ritz1_bootstrap .../devbox-pkg/src/main.ritz; rllvm; rld with that archive
-#   /tmp/pkg                      -> package ok: 2 names, first ritz, linked
-#                                    from libritzlib.a rather than the sources
+#   /tmp/pkg                      -> package ok: 2 names, first ritz, and the
+#                                    math line, linked from libritzlib.a
+#                                    rather than the sources (sqrt, sin and
+#                                    cos: ritzlib.math's float tables and
+#                                    sqrtsd through the guest's rllvm)
 #   find / -name SOURCE_COMMIT; du /; /bin/ls -1 <big dir>
 #                                 -> each prints its first result while it is
 #                                    still running, proved on the serial: no
@@ -200,6 +204,15 @@ def contains(want):
     return lambda ls: any(want in line for line in nonempty(ls))
 
 
+def contains_all(*wants):
+    return lambda ls: all(contains(want)(ls) for want in wants)
+
+
+# devbox-pkg's ritzlib.math line: sqrt(2.25), sin(pi/6), cos(pi/3) in
+# millionths.
+PKG_MATH = "math ok: sqrt 1500000 sin 500000 cos 500000"
+
+
 def du_nested(ls):
     paths = {line.split("\t", 1)[1] for line in nonempty(ls) if "\t" in line}
     return ("/src/rz/projects/indium/test/fixtures/devbox-pkg" in paths
@@ -263,7 +276,7 @@ DEVBOX_SESSION = [
      lambda ls: "gvec.ritz" in words(ls) and "strview.ritz" in words(ls)),
     (f"rz run {INDIUM}/test/fixtures/devbox-pkg",
      "rz builds the package against /share/ritzlib and runs it",
-     contains("package ok: 2 names, first ritz")),
+     contains_all("package ok: 2 names, first ritz", PKG_MATH)),
     ("echo $?", "the package exits 0", only("0")),
     ("ls /home", "the session's /home directory is still there after the build",
      lambda ls: "devbox" in words(ls)),
@@ -306,7 +319,7 @@ DEVBOX_SESSION = [
      lambda ls: not any("error" in line.lower() for line in ls)),
     ("echo $?", "the archive link exits 0", only("0")),
     ("/tmp/pkg", "the program linked from the archive runs",
-     contains("package ok: 2 names, first ritz")),
+     contains_all("package ok: 2 names, first ritz", PKG_MATH)),
     # Harland's stat zeroes st_ino, so du's seen set must not collapse every
     # directory onto one key (AGAST #5631): the nested devbox-pkg and its
     # src/ each get a line, as they do on Linux.
