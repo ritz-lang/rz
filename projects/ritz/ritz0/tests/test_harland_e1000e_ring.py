@@ -226,7 +226,7 @@ def _check_netd_matches_the_kind_once_and_runs_one_generic_loop():
     main = _fn_body(netd, "main")
     assert main.count("match choice") == 1
     assert "Ok(_) => run<VirtioNic>(@&g_virtio)" in main and "Ok(_) => run<E1000eNic<MmioRegs>>(@&g_e1000e)" in main
-    assert "fn run<N: Nic + FirstDma>(svc: @&NetSvc<N>) -> i32" in netd
+    assert "fn run<N: Nic + FirstDma + LinkLog>(svc: @&NetSvc<N>) -> i32" in netd
     assert "var g_e1000e: NetSvc<E1000eNic<MmioRegs>>" in netd
     # No kind test past the match: every pass is the instance's own code.
     for fn in ("run", "serve", "seat_loop", "take_over"):

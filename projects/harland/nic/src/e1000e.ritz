@@ -114,7 +114,12 @@ pub const CTRL_MEHE: u32 = 1 << 19
 pub const CTRL_RST: u32 = 1 << 26
 pub const CTRL_PHY_RST: u32 = 1 << 31
 
+pub const STATUS_FD: u32 = 1 << 0
 pub const STATUS_LU: u32 = 1 << 1
+pub const STATUS_SPEED_SHIFT: u32 = 6           # SPEED, bits 7:6: 00 10 Mb/s, 01 100, 1x 1000
+pub const STATUS_SPEED_MASK: u32 = 3 << 6
+pub const STATUS_SPEED_100: u32 = 1 << 6
+pub const STATUS_SPEED_1000: u32 = 2 << 6
 pub const STATUS_LAN_INIT_DONE: u32 = 1 << 9
 pub const STATUS_PHYRA: u32 = 1 << 10
 pub const STATUS_GIO_MASTER_EN: u32 = 1 << 19
@@ -447,6 +452,48 @@ pub fn phy_error_name(e: PhyError) -> StrView
         PhyError.Device => "MDIC reported an error"
         PhyError.Page => "a PHY page out of reach"
 
+# How the PCH PHY came to answer before the reset (E1000E.md section 2).
+pub enum PhyPath
+    Answered                         # at the first access
+    SmbusForced                      # once the MAC was forced to SMBus
+    Lanphypc                         # after the LANPHYPC power cycle
+
+impl PhyPath
+    # The text of netd's log line for the path the PHY took.
+    pub fn name(self: PhyPath) -> StrView
+        match self
+            PhyPath.Answered => "answered"
+            PhyPath.SmbusForced => "answered once the MAC was forced to SMBus"
+            PhyPath.Lanphypc => "answered after the LANPHYPC toggle"
+
+# The negotiated link speed, STATUS.SPEED.
+pub enum LinkSpeed
+    Mbps10
+    Mbps100
+    Mbps1000
+
+# The link as STATUS reports it while LU is set.
+pub struct LinkState
+    speed: LinkSpeed
+    full_duplex: bool
+
+impl LinkState
+    pub fn mbps(self: @LinkState) -> u32
+        match self.speed
+            LinkSpeed.Mbps10 => 10
+            LinkSpeed.Mbps100 => 100
+            LinkSpeed.Mbps1000 => 1000
+
+# STATUS's speed and duplex bits as a LinkState; None while LU is clear.
+fn status_link(status: u32) -> Option<LinkState>
+    if (status & STATUS_LU) == 0
+        return None
+    let speed: LinkSpeed = match (status & STATUS_SPEED_MASK) >> STATUS_SPEED_SHIFT
+        0 => LinkSpeed.Mbps10
+        1 => LinkSpeed.Mbps100
+        _ => LinkSpeed.Mbps1000
+    Some(LinkState { speed: speed, full_duplex: (status & STATUS_FD) != 0 })
+
 # The text of netd's log line for a NIC up refused.
 pub fn up_error_name(e: UpError) -> StrView
     match e
@@ -650,6 +697,7 @@ pub struct E1000eNic<R: Regs>
     rx_pool: DmaRun
     tx_pool: DmaRun
     mac: [6]u8
+    phy_path: Option<PhyPath>        # the PCH's, from the last up; None on the 82574L
     # The multicast table's shadow: the MTA itself reads back unreliable, so
     # a join sets a bit here and writes the word, and leave clears it.
     mta: [MTA_WORDS]u32
@@ -691,8 +739,9 @@ impl<R: Regs> E1000eNic<R>
     pub fn up(self: @&E1000eNic<R>, regs: R, part: E1000ePart, dma: E1000eDma) -> Result<NetInfo, UpError>
         self.regs = regs
         self.part = part
+        self.phy_path = None
         if self.is_pch()
-            self.pch_phy_init()?
+            self.phy_path = Some(self.pch_phy_init()?)
         self.reset()?
         self.mac = match self.read_mac()
             Some(m) => m
@@ -717,6 +766,14 @@ impl<R: Regs> E1000eNic<R>
         self.program_tx(dma.tx_ring)
         self.link_up_start()?
         Ok(self.link())
+
+    # How the PCH PHY answered in the last up; None on the 82574L.
+    pub fn phy_path(self: @E1000eNic<R>) -> Option<PhyPath>
+        self.phy_path
+
+    # The link's speed and duplex; None while it is down.
+    pub fn link_state(self: @E1000eNic<R>) -> Option<LinkState>
+        status_link(self.regs.rd(REG_STATUS))
 
     pub fn is_pch(self: @E1000eNic<R>) -> bool
         match self.part
@@ -778,30 +835,31 @@ impl<R: Regs> E1000eNic<R>
     # still does not, toggle LANPHYPC, unless the ME blocks a PHY reset;
     # then try again with the MAC on SMBus and once more with it off.
     # (Linux's order; E1000E.md section 2 lists the steps in short.)
-    fn pch_phy_init(self: @&E1000eNic<R>) -> Result<(), UpError>
+    # Returns the path that made the PHY answer.
+    fn pch_phy_init(self: @&E1000eNic<R>) -> Result<PhyPath, UpError>
         match self.swflag_acquire()
             Ok(_) => pass
             Err(e) => return Err(UpError.Phy(e))
-        let got: Result<(), UpError> = self.pch_phy_recover()
+        let got: Result<PhyPath, UpError> = self.pch_phy_recover()
         self.phy_release()
         got
 
-    fn pch_phy_recover(self: @&E1000eNic<R>) -> Result<(), UpError>
+    fn pch_phy_recover(self: @&E1000eNic<R>) -> Result<PhyPath, UpError>
         if self.phy_accessible()
-            return Ok(())
+            return Ok(PhyPath.Answered)
         self.set_bits(REG_CTRL_EXT, CTRL_EXT_FORCE_SMBUS)
         self.delay_ms(SMBUS_SETTLE_MS)
         if self.phy_accessible()
-            return Ok(())
+            return Ok(PhyPath.SmbusForced)
         if self.reset_blocked()
             return Err(UpError.PhyResetBlocked)
         self.toggle_lanphypc()
         if self.phy_accessible()
-            return Ok(())
+            return Ok(PhyPath.Lanphypc)
         # The toggle took the PHY off SMBus, so take the MAC off it too.
         self.clear_bits(REG_CTRL_EXT, CTRL_EXT_FORCE_SMBUS)
         if self.phy_accessible()
-            return Ok(())
+            return Ok(PhyPath.Lanphypc)
         Err(UpError.PhyAccess)
 
     # Power-cycle the PHY through LANPHYPC (Linux
