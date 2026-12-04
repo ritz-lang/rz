@@ -1,8 +1,9 @@
 # opt_cfg: dead-code elimination, jump threading and CFG cleanup. Empty
 # blocks are folded only when the successor's phis can be retargeted onto
-# the same predecessors, and unreachable blocks leave the function's range
-# so the lowerer does not emit them.
-import ritzlib.gvec { Vec, vec_new }
+# the same predecessors, a block that jumps to a block nothing else reaches
+# absorbs it, and unreachable blocks leave the function's range so the
+# lowerer does not emit them.
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.strview { StrView }
 import rllvm.ir
 import rllvm.opt_ir
@@ -127,7 +128,7 @@ fn cfg_fn(m: @&Module, fi: i64) -> bool
     let limit: i64 = m.funcs.get(fi).nblocks + 1
     while round < limit
         let f: Function = m.funcs.get(fi)
-        if collapse_once(m, @f)
+        if collapse_once(m, @f) or merge_chains(m, fi)
             changed = true
         else
             round = limit
@@ -175,6 +176,89 @@ fn collapse_block(m: @&Module, f: @Function, mi: i64) -> bool
         pi += 1
     rewrite_phis(m, f, dest, mi, @preds)
     true
+
+# Each block whose only exit is a jump to a block with no other predecessor
+# takes that block's instructions, its phis forwarded. The absorbed block
+# is left with no predecessor and leaves the function. A block merges at
+# most once a round, so a chain shortens round by round.
+fn merge_chains(m: @&Module, fi: i64) -> bool
+    let f: Function = m.funcs.get(fi)
+    let nb: i64 = f.nblocks
+    var npred: Vec<i64> = vec_zeroed<i64>(nb)
+    var target: Vec<i64> = vec_zeroed<i64>(nb)
+    for b in 0..nb
+        var suc: Vec<i64> = vec_new<i64>()
+        edges(m, @f, b, @&suc)
+        for i in 0..suc.len
+            npred.set(suc.get(i), npred.get(suc.get(i)) + 1)
+        target.set(b, -1)
+        let blk: Block = m.blocks.get(f.first_block + b)
+        if blk.count > 0 and suc.len == 1
+            let term: Inst = m.insts.get(blk.first + blk.count - 1)
+            if term.op == Opcode.Br and term.count == 1
+                target.set(b, suc.get(0))
+    var used: Vec<i64> = vec_zeroed<i64>(nb)
+    var changed: bool = false
+    for a in 0..nb
+        let b: i64 = target.get(a)
+        if b <= 0 or b == a or npred.get(b) != 1 or used.get(a) != 0 or used.get(b) != 0
+            continue
+        merge_into(m, @f, a, b)
+        used.set(a, 1)
+        used.set(b, 1)
+        changed = true
+    if changed
+        let after: Function = m.funcs.get(fi)
+        if drop_unreachable(m, fi, @after)
+            pass
+    changed
+
+# Block `a`, which jumps to `b` and is its only predecessor, becomes `a`
+# then `b`. `b`'s successors see the edge from `a` instead.
+fn merge_into(m: @&Module, f: @Function, a: i64, b: i64)
+    let into: Block = m.blocks.get(f.first_block + b)
+    var k: i64 = 0
+    while k < into.count and m.insts.get(into.first + k).op == Opcode.Phi
+        let phi: Inst = m.insts.get(into.first + k)
+        if phi.count >= 2
+            rauw(m, f, phi.name, operand(m, @phi, 0))
+        k += 1
+    let from: Block = m.blocks.get(f.first_block + a)
+    var keep: Vec<i64> = vec_new<i64>()
+    for i in 0..from.count - 1
+        keep.push(from.first + i)
+    while k < into.count
+        keep.push(into.first + k)
+        k += 1
+    var suc: Vec<i64> = vec_new<i64>()
+    edges(m, f, b, @&suc)
+    rebuild_block(m, f.first_block + a, @keep)
+    let from_label: i64 = add_label(m, block_name(m, f, a))
+    for i in 0..suc.len
+        relabel_phis(m, f, suc.get(i), b, from_label)
+
+# Phi inputs in block `s` that arrive from block `old` arrive on `label`.
+fn relabel_phis(m: @&Module, f: @Function, s: i64, old: i64, label: i64)
+    let blk: Block = m.blocks.get(f.first_block + s)
+    for k in 0..blk.count
+        let at: i64 = blk.first + k
+        let inst: Inst = m.insts.get(at)
+        if inst.op != Opcode.Phi
+            return
+        var ops: Vec<i64> = vec_new<i64>()
+        var hit: bool = false
+        var p: i64 = 0
+        while p + 1 < inst.count
+            let lab: i64 = operand(m, @inst, p + 1)
+            ops.push(operand(m, @inst, p))
+            if block_by_label(m, f, m.values.get(lab).text) == old
+                ops.push(label)
+                hit = true
+            else
+                ops.push(lab)
+            p += 2
+        if hit
+            set_ops(m, at, @ops)
 
 fn drop_unreachable(m: @&Module, fi: i64, f: @Function) -> bool
     var reach: Vec<i64> = vec_new<i64>()
