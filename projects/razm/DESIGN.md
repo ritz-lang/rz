@@ -312,7 +312,9 @@ Casts and aggregates: `bitcast`, `inttoptr`, `ptrtoint`, `extractvalue`, `insert
 
 `call`, including `call asm sideeffect`, and `win64cc` on a `call`, `define` or `declare`. Parameter attributes that appear: `sret`, `byval`. Function attributes that appear: `alignstack(16)`, `"no-builtins"`, `sspstrong`, `noredzone`, `naked`, `cold`, `noinline`, `inlinehint`, `alwaysinline`, `noreturn`, `nounwind`, `"target-cpu"="x86-64"`, `"target-features"` whose members are a subset of `+aes`, `+pclmul`, `+sha`.
 
-Not in the subset, and an error if present: `invoke`, `landingpad`, `resume`, `indirectbr`, `catchswitch`, `frem`, `fptoui`, `freeze`, `va_arg`, `atomicrmw` ops other than the six named, orderings other than `seq_cst`, address spaces, `i128`, `x86_fp80`, calling conventions other than `win64cc`, and every intrinsic not named in the next section. The file that contains one stays on clang.
+Not in the subset, and an error if present: `invoke`, `landingpad`, `resume`, `indirectbr`, `catchswitch`, `frem`, `fptoui`, `freeze`, `va_arg`, `atomicrmw` ops other than the six named, orderings other than `seq_cst`, address spaces, integers wider than 64 bits other than below, `x86_fp80`, calling conventions other than `win64cc`, and every intrinsic not named in the next section. The file that contains one stays on clang.
+
+An `iN` wider than 64 bits whose `N` is a whole number of 32-bit words (ritz1's moved-field masks: `i96`, `i128`, ...) is split into words before lowering (`rllvm/src/wide.ritz`): a 64-bit word at each 8-byte offset, the last a 32-bit word when `N` is an odd number of them. It is allocated whole (size rounded up to 16, aligned 16, as `i128`), and `load`, `store`, `and`, `or`, `xor` and `icmp eq`/`ne` run word by word. Any other use, and a wide integer as a parameter, return, global or aggregate field, exits 2 naming it.
 
 ### Intrinsics
 
