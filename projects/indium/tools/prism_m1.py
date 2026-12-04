@@ -39,6 +39,13 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
           "stopped" line.
   RELOGIN the right password opens a new terminal with a shell prompt.
 
+  prism_m1.py ping --name NAME --want ADDR --qmp SOCK --serial LOG \
+      --shots DIR --timeout S -- QEMU ARGV...
+
+boots to the same first prompt (READY .. TERM), waits for resolvd to take
+the DHCP lease's DNS servers, types `ping -c 1 NAME` and requires the reply
+line from ADDR on screen (PING); test_prism_ping_boot.sh runs it on fakelan.
+
 `prism_m1.py selftest` exercises the ready-line parser, the PPM
 readback/decoder, the text and colour assertions, the second-client verdict
 and the key encoder without a guest; test_prism_boot.sh runs it before the
@@ -127,6 +134,25 @@ def second_verdict(serial_text: str, lines: list[str]) -> str | None:
         return logged
     if any(line.startswith(NO_GRANT_PREFIX) for line in lines):
         return "refused"
+    return None
+
+
+# ping's reply line (nettools net_tool.ritz print_ping_reply).
+PING_REPLY_RE = re.compile(r"^\d+ bytes from (\S+): icmp_seq=1 time=\d+\.\d{3} ms$")
+# resolvd's line when it takes the DHCP lease's DNS servers.
+LEASE_SERVERS = "[resolvd] lease servers:"
+
+
+def ping_verdict(lines: list[str], name: str, want: str) -> tuple[bool, str] | None:
+    """How `ping -c 1 NAME` ended on screen: (True, the reply line) when the
+    reply came from `want`, (False, the line) when ping reported a failure
+    or replied from another address; None while neither is on screen."""
+    for line in lines:
+        m = PING_REPLY_RE.match(line)
+        if m:
+            return (m.group(1) == want, line)
+        if line.startswith(f"ping: {name}:"):
+            return (False, line)
     return None
 
 
@@ -366,6 +392,22 @@ def selftest() -> int:
         print("FAIL: selftest second client verdict before it answered")
         return EXIT_FAIL
 
+    reply = "64 bytes from 10.0.2.103: icmp_seq=1 time=0.412 ms"
+    ping_cases = [
+        (["rzsh> ping -c 1 host.test", reply], (True, reply)),
+        (["rzsh> ping -c 1 host.test",
+          "ping: host.test: Temporary failure in name resolution"],
+         (False, "ping: host.test: Temporary failure in name resolution")),
+        (["64 bytes from 10.0.2.2: icmp_seq=1 time=0.100 ms"],
+         (False, "64 bytes from 10.0.2.2: icmp_seq=1 time=0.100 ms")),
+        (["rzsh> ping -c 1 host.test"], None),
+    ]
+    for lines, want in ping_cases:
+        got = ping_verdict(lines, "host.test", "10.0.2.103")
+        if got != want:
+            print(f"FAIL: selftest ping verdict {lines!r}: got {got}, want {want}")
+            return EXIT_FAIL
+
     keys = type_keys("printf '\\033[31mRED\\033[0m\\n'")
     if "backslash" not in keys or "apostrophe" not in keys or "shift-r" not in keys:
         print(f"FAIL: selftest key encoder: {keys}")
@@ -416,7 +458,7 @@ def selftest() -> int:
         print("FAIL: selftest dark row read as red")
         return EXIT_FAIL
 
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, second connection)")
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, second connection, ping verdict)")
     return 0
 
 
@@ -505,7 +547,9 @@ class Watch:
         return self.wait(qmp, what, check)
 
 
-def watch(args: argparse.Namespace) -> int:
+def _start(args: argparse.Namespace) -> Watch | None:
+    """Start QEMU with the QMP socket and serial log added; None when it
+    cannot be started."""
     shots = Path(args.shots)
     shots.mkdir(parents=True, exist_ok=True)
     serial = Path(args.serial)
@@ -522,29 +566,42 @@ def watch(args: argparse.Namespace) -> int:
             )
     except OSError as e:
         print(f"SETUP ERROR: QEMU could not be started: {e}", file=sys.stderr)
-        return EXIT_SETUP
-
-    start = time.monotonic()
-    state = Watch(Path(args.qmp), serial, shots, start + args.timeout)
+        return None
+    state = Watch(Path(args.qmp), serial, shots, time.monotonic() + args.timeout)
     state.qemu = qemu
+    return state
+
+
+def _to_prompt(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """READY, SPLASH, GREETER, DENIED and TERM: boot to the user's first
+    shell prompt."""
+    ready = state.wait(qmp, "prismd's ready line", lambda _q: parse_ready(_serial(state.serial_path)))
+    if ready is None:
+        return False
+    print(f"READY {ready.strip()}")
+
+    if state.wait_frame(qmp, "the greeter's splash", splash_shown) is None:
+        return False
+    print("SPLASH the Indium art with a translucent bar")
+
+    if not state.login(qmp, "GREETER"):
+        return False
+    if state.wait_screen(qmp, "the prismterm shell prompt", lambda s: s.prompt_ready()) is None:
+        return False
+    print("TERM prismterm surface shows a shell prompt")
+    return True
+
+
+def watch(args: argparse.Namespace) -> int:
+    state = _start(args)
+    if state is None:
+        return EXIT_SETUP
+    qemu = state.qemu
+    serial = state.serial_path
     try:
         qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
-
-        ready = state.wait(qmp, "prismd's ready line", lambda _q: parse_ready(_serial(serial)))
-        if ready is None:
+        if not _to_prompt(state, qmp):
             return EXIT_FAIL
-        print(f"READY {ready.strip()}")
-
-        if state.wait_frame(qmp, "the greeter's splash", splash_shown) is None:
-            return EXIT_FAIL
-        print("SPLASH the Indium art with a translucent bar")
-
-        if not state.login(qmp, "GREETER"):
-            return EXIT_FAIL
-        screen = state.wait_screen(qmp, "the prismterm shell prompt", lambda s: s.prompt_ready())
-        if screen is None:
-            return EXIT_FAIL
-        print("TERM prismterm surface shows a shell prompt")
 
         state.send(qmp, prism_session.TAB_COMMAND)
         if state.wait_screen(
@@ -609,23 +666,78 @@ def watch(args: argparse.Namespace) -> int:
         qemu.wait()
 
 
+def ping(args: argparse.Namespace) -> int:
+    """Log in and run `ping -c 1 NAME` in the user's terminal: the name must
+    resolve through resolvd and the reply come from `--want`."""
+    state = _start(args)
+    if state is None:
+        return EXIT_SETUP
+    try:
+        qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
+        if not _to_prompt(state, qmp):
+            return EXIT_FAIL
+        # The session needs no resolver, so the login can beat resolvd to the
+        # lease; give it the lease before asking. Without the line, ping still
+        # runs, so the failure is ping's own report.
+        lease_by = min(state.deadline, time.monotonic() + args.lease_wait)
+        while time.monotonic() < lease_by and LEASE_SERVERS not in _serial(state.serial_path):
+            time.sleep(POLL_S)
+        if LEASE_SERVERS in _serial(state.serial_path):
+            print("RESOLVD took the DHCP lease's DNS servers")
+        else:
+            print(f"NOTE: no '{LEASE_SERVERS}' line within {args.lease_wait:.0f}s")
+
+        state.send(qmp, type_keys(f"ping -c 1 {args.name}") + " ret")
+        screen = state.wait_screen(
+            qmp, f"ping -c 1 {args.name} to answer",
+            lambda s: ping_verdict(s.lines, args.name, args.want) is not None,
+        )
+        if screen is None:
+            return EXIT_FAIL
+        ok, line = ping_verdict(screen.lines, args.name, args.want)
+        if not ok:
+            print(f"FAIL: ping -c 1 {args.name} in the Prism terminal: {line}")
+            return EXIT_FAIL
+        print(f"PING {line}")
+        print(f"PASS: mode=prism's terminal resolves {args.name} and pings {args.want}")
+        return 0
+    except (OSError, ConnectionError) as e:
+        print(f"FAIL: QMP: {e}")
+        return EXIT_FAIL
+    finally:
+        state.qemu.kill()
+        state.qemu.wait()
+
+
+def _live_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--qmp", required=True)
+    p.add_argument("--serial", required=True)
+    p.add_argument("--shots", required=True)
+    p.add_argument("--timeout", type=float, default=300)
+    p.add_argument("qemu", nargs=argparse.REMAINDER)
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("selftest", help="exercise the harness without a guest")
     w = sub.add_parser("watch", help="boot QEMU and run the live phases")
-    w.add_argument("--qmp", required=True)
-    w.add_argument("--serial", required=True)
-    w.add_argument("--shots", required=True)
-    w.add_argument("--timeout", type=float, default=300)
-    w.add_argument("qemu", nargs=argparse.REMAINDER)
+    _live_args(w)
+    p = sub.add_parser("ping", help="boot QEMU, log in and ping a name")
+    p.add_argument("--name", required=True, help="the host name to ping")
+    p.add_argument("--want", required=True, help="the address its reply must come from")
+    p.add_argument("--lease-wait", type=float, default=60,
+                   help="seconds to wait for resolvd to take the lease")
+    _live_args(p)
     args = ap.parse_args(argv)
     if args.cmd == "selftest":
         return selftest()
     if args.qemu and args.qemu[0] == "--":
         args.qemu = args.qemu[1:]
     if not args.qemu:
-        ap.error("watch needs -- QEMU ARGV")
+        ap.error(f"{args.cmd} needs -- QEMU ARGV")
+    if args.cmd == "ping":
+        return ping(args)
     return watch(args)
 
 

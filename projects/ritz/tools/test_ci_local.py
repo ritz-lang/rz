@@ -1084,6 +1084,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/indium/tools/test_prism_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        "bash projects/indium/tools/test_prism_ping_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_irq_dest_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_usb_boot.sh",
@@ -1834,12 +1836,13 @@ def test_boot_steps_without_a_diff_base_all_run(boots, capsys):
 
 def test_is_boot_step_matches_the_workflows_boot_steps():
     """Every `Boot ...` step is a boot step, "Bootstrap ..." is not, and there
-    are 29 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
+    are 30 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
     #5115's Prism boot, the self-host image boot #5233, the dig boot #5123,
     the resolvd boot #5130, the two-profile resolve boot #5131, the DNS
-    acceptance boot on fakelan #5133 and the guest's ritz1 build #5688)."""
+    acceptance boot on fakelan #5133, the guest's ritz1 build #5688 and
+    Prism's ping by name on fakelan #5726)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 29, names
+    assert len(names) == 30, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
