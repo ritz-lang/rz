@@ -247,11 +247,12 @@ def test_the_boot_gate_preempts_and_traps_a_simd_user_and_runs_aes_ni():
     assert "int3" in stub
     for outside in ("vinsertf128", "vextractf128", "punpcklqdq", "imulq"):
         assert outside not in stub, outside
-    # The dialect admits %xmm as an operand of mov and the scalar square
-    # roots, and of nothing else.
+    # The dialect admits %xmm as an operand of mov, the scalar square roots
+    # and the kernel's poison pair (pxor, pcmpeqd), and of nothing else.
     parse = _code(HARLAND.parent / "razm" / "src" / "parse.ritz")
     assert "reg_from_encoder_name(name)" in parse
-    assert 'base.eq("mov") or base.eq("sqrtsd") or base.eq("sqrtss")' in parse
+    assert ('const XMM_MNEMONICS: [5]StrView = ["mov", "sqrtsd", "sqrtss", "pxor", "pcmpeqd"]'
+            in parse)
     assert "is not an operand of" in parse
 
     tier1 = TIER1.read_text()

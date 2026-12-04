@@ -1404,3 +1404,93 @@ def test_sqrt_inline_asm_matches_clang(rllvm_bin, tmp_path):
     oracle, ours = results
     assert oracle.status == 0 and oracle.stdout.count(b"\n") == 3
     assert ours == oracle
+
+
+# --- integers wider than 64 bits (ritz1's moved-field masks) --------------
+
+# ritz1 keeps a partly-movable struct's moved fields in one iN mask, N a
+# whole number of 32-bit words (ritz1/src/ownership.ritz own_mask_width), so
+# a struct with more than 64 movable paths gets an i96 or wider. Its uses are
+# alloca, load, store, and/or/xor with a constant and icmp eq/ne: each runs
+# word by word. Every word of both widths is written and read back, the
+# memory image is read as i64 words, and the compares hit each word.
+WIDE_IR = r"""
+declare void @rt_hex(...)
+
+define i32 @main() {
+entry:
+  %m = alloca i96
+  %n = alloca i128
+  store i96 0, ptr %m
+  %v0 = load i96, ptr %m
+  %set = or i96 %v0, u0x000000010000000000000001
+  store i96 %set, ptr %m
+  %v1 = load i96, ptr %m
+  %hi = and i96 %v1, u0x000000010000000000000000
+  %hi_clear = icmp eq i96 %hi, 0
+  %lo = and i96 %v1, 1
+  %lo_set = icmp ne i96 %lo, 0
+  %flip = xor i96 %v1, s0xFFFFFFFFFFFFFFFFFFFFFFFF
+  store i96 %flip, ptr %m
+  %w0 = load i64, ptr %m
+  call void (...) @rt_hex(i64 %w0)
+  %m1 = getelementptr i8, ptr %m, i64 8
+  %w1 = load i32, ptr %m1
+  %w1x = zext i32 %w1 to i64
+  call void (...) @rt_hex(i64 %w1x)
+  store i128 -1, ptr %n
+  %u = load i128, ptr %n
+  %uc = and i128 %u, u0x80000000000000000000000000000000
+  %ux = xor i128 %uc, s0xF0
+  store i128 %ux, ptr %n
+  %n1 = getelementptr i8, ptr %n, i64 8
+  %u0 = load i64, ptr %n
+  call void (...) @rt_hex(i64 %u0)
+  %u1 = load i64, ptr %n1
+  call void (...) @rt_hex(i64 %u1)
+  %same = icmp eq i128 %u, %uc
+  %r1 = select i1 %hi_clear, i32 1, i32 2
+  %r2 = select i1 %lo_set, i32 4, i32 8
+  %r3 = select i1 %same, i32 16, i32 32
+  %s = add i32 %r1, %r2
+  %t = add i32 %s, %r3
+  ret i32 %t
+}
+"""
+
+
+def test_wide_integers_match_clang(rllvm_bin, tmp_path):
+    src = tmp_path / "wide.ll"
+    src.write_text(HEAD + WIDE_IR)
+    shim = c.clang_compile(c.entry("hosted/shim.ll"), tmp_path / "shim.o")
+    extra = c.assemble("hosted", tmp_path / "extra.o")
+    results = []
+    for tool in (["clang"], [rllvm_bin]):
+        obj = tmp_path / f"wide.{Path(tool[0]).name}.o"
+        p = run([*tool, *c.PROFILE_FLAGS["hosted"], str(src), "-o", str(obj)])
+        assert p.returncode == 0, p.stderr
+        exe = tmp_path / f"wide.{Path(tool[0]).name}"
+        link = c.link_hosted([shim, obj, extra], exe)
+        assert link.returncode == 0, link.stderr
+        results.append(c.run(exe))
+    oracle, ours = results
+    assert oracle.status == 2 + 4 + 32 and oracle.stdout.count(b"\n") == 4
+    assert ours == oracle
+
+
+# Anything else on a wide integer is outside the subset: exit 2, naming it,
+# so the build hands the module to clang rather than miscompiling it.
+@pytest.mark.parametrize("body, what", [
+    ("%a = load i96, ptr %p\n  %b = add i96 %a, 1\n  store i96 %b, ptr %p", "add on i96"),
+    ("%a = load i96, ptr %p\n  %b = trunc i96 %a to i64\n  store i64 %b, ptr %p", "trunc on i96"),
+    ("%a = load i72, ptr %p\n  store i72 %a, ptr %p", "type 'i72'"),
+    # 2^64: a decimal literal past i64 is refused, never wrapped to 0.
+    ("store i128 18446744073709551616, ptr %p",
+     "a wide integer literal past i64 '18446744073709551616'"),
+])
+def test_other_wide_integer_uses_are_unsupported(rllvm_bin, tmp_path, body, what):
+    src = tmp_path / "w.ll"
+    src.write_text(HEAD + f"define void @f(ptr %p) {{\n  {body}\n  ret void\n}}\n")
+    p = run([rllvm_bin, "-c", str(src), "-o", str(tmp_path / "w.o")])
+    assert p.returncode == 2, p.stderr
+    assert f"unsupported: {what}" in p.stderr
