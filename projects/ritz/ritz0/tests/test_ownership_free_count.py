@@ -3039,6 +3039,32 @@ fn f() -> i32
 pub fn main() -> i32
     return f() * 10 + DROPS
 """, 32, {}),
+
+    # A Span views its elements and never owns them (LANGUAGE_SPEC §13.1):
+    # `[Tracked]` is a copy type, passed and rebound as often as wanted,
+    # and only the array that owns the elements drops them.
+    "span_of_move_only_copies": ("""\
+fn total(xs: [Tracked]) -> i32
+    var t: i32 = 0
+    for i in 0..xs.len
+        t += xs[i].id
+    return t
+
+fn thrice(xs: [Tracked]) -> i32
+    let again = xs
+    return total(xs) + total(again) + total(xs)
+
+fn f() -> i32
+    var a: [2]Tracked = [make(1), make(2)]
+    let n = thrice(@a)
+    if DROPS != 0
+        return 99
+    return n
+
+pub fn main() -> i32
+    let n = f()
+    return n * 10 + DROPS
+""", 92, {}),
 }
 
 # name -> (program body, binding named in the diagnostic, {compiler: gap}).

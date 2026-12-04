@@ -140,6 +140,8 @@ declare -A seen=() via=()
 # a violation can print the path.
 closure_walk() {
     local mod=$1 from=$2 rel dir file dep
+    # Inside cryptosec a sibling is imported by its bare name (`import blake2`).
+    case $from in cryptosec.*) [[ $mod != *.* ]] && mod=cryptosec.$mod ;; esac
     [ -n "${seen[$mod]+x}" ] && return 0
     seen[$mod]=1; via[$mod]=$from
     case $mod in

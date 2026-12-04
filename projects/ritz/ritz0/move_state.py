@@ -241,6 +241,8 @@ class MoveTypes:
                 return False
             if ty.name in self.drop_types:
                 return True
+            if ty.name == 'Span':
+                return False      # a view of its elements, never their owner
             if any(self.is_move_only(a) for a in ty.args):
                 return True
             if ty.name in self.aliases and not ty.args:

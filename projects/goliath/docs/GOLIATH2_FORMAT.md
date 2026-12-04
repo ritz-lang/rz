@@ -54,8 +54,11 @@ The shared vocabulary is in `src/format.ritz`:
 
 Each device carries four labels of 256 KiB: two after a 64 KiB gap at the
 front, two at the end. A label begins with a pool label block and holds a
-ring of 32 uberblocks of 4 KiB each. The first label's ring is at byte
-65,536; the second at 69,632.
+ring of 32 uberblocks of 4 KiB each. The first label is at byte 65,536 and
+its ring at 69,632; the second label follows the first. The end labels are
+placed from the device size rounded down to a whole block, so a device holds
+the four only from 65,536 + 4 × 262,144 bytes (`MIN_DEVICE_BYTES`). The
+geometry is `label_byte` and `ring_slot_byte` in `src/uberblock_ring.ritz`.
 
 The pool label block is written at format time and on device change:
 magic `GOLIATH2`, format version, the three feature masks (section 9),
@@ -93,14 +96,20 @@ The uberblock is the root of one committed state. Its block is
 | 992 | 64 | signature | optional Ed25519 over the hash |
 
 The block is zero past byte 1,056. The hash is computed over all 4,096
-bytes with the hash field itself zero; the writer hashes the encoded block
-and then stores the digest, and the reader re-encodes with a zero hash and
-compares. `uberblock_decode` refuses a short block, a wrong magic or
+bytes with the hash and signature fields zero, since the signature is made
+over the hash; the writer hashes the encoded block and then stores the
+digest (`uberblock_seal`), and the reader zeroes both fields in a copy,
+hashes it and compares (`uberblock_verify`). `uberblock_decode` refuses a short block, a wrong magic or
 version, an unknown flag bit, more devices or bootstrap entries than the
 set holds, and a non-zero reserved region.
 
 Group N is written to slot `N % 32` of every label on every device in the
-set (`uberblock_slot`).
+set (`uberblock_slot`). `ring_commit` flushes every device, writes the
+copies, and flushes again (steps 4 to 6 of section 8). It refuses a txg that
+is not newer than the newest on disk, or whose slot holds one of the three
+newest states (invariant I3). A commit cut part way leaves the set at the
+new state, if one whole copy landed after the first flush, or at the state
+before it; a retry with the same txg is allowed.
 
 **Choosing a state at mount** (section 5.2):
 
@@ -118,6 +127,11 @@ set (`uberblock_slot`).
    is an explicit rollback at the highest txg seen plus one, renewing the
    lineage. A torn uberblock simply fails its hash and is ignored; that is
    the ordinary crash case and is not a rollback.
+
+`ring_import` applies rules 1 and 3 over a device set and, given a bound
+(`RingScan.older_than`), finds the previous state rule 5 falls back to.
+Rule 2 needs the device id of the pool label block and rule 4 the tree;
+both sit above the ring.
 
 ## 3. Chunks
 
@@ -445,8 +459,19 @@ what it has been shown not to do.
 - **A simulated device with a write cache.**
   `test/support/sim_device.ritz` holds 512-byte sectors, a write-back
   cache and explicit faults: a write budget that fails before it lands, a
-  torn sector, a flush that lies, a rotted byte on every read, and a power
-  loss that discards everything not flushed. Everything is deterministic.
+  torn sector, a flush that lies, a rotted byte on every read, a power
+  loss that discards everything not flushed, and one that keeps a chosen
+  set of unflushed sectors, as a cache that writes back out of order does.
+  Everything is deterministic.
+- **The uberblock ring under torn writes.** `test/test_uberblock_ring.ritz`
+  pins the label geometry, the seal and its verification, the
+  flush-write-flush order of a commit on one device and on a mirror, the
+  slot rule I3, and the choice at import: the newest across the wrap,
+  every device of a set, a diverged txg refused, and the fallback below a
+  bound. It cuts a commit at a torn hash sector, after one whole copy and
+  before the final flush, corrupts the hash on some and on all labels, and
+  reorders a cut's sectors so that copies mix two states or only a later
+  label's copy survives; import takes the new state or the one before it.
 - **The model on the device.** `test/support/volume.ritz` commits one
   record block and one uberblock per transaction group, with the real
   Ref, Place and uberblock codecs, hashing BLAKE3-256 through
