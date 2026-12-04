@@ -1,0 +1,206 @@
+# build_tools.ritz - choosing and provisioning the producer tools.
+#
+# The rllvm, razm or rld binary to run: $RITZ_<NAME>, else this tree's
+# producer copy, else the one projects/<name> builds, else a fresh build
+# with build.py exactly as producers.py does. A cached copy is reused only
+# while its manifest proves it current. The producer-build line goes to
+# stderr, so this runs before the target's rebuild line.
+
+import ritzlib.fs { is_file, path_dirname, path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_hex }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import src.build_ctx { BuildContext }
+import src.build_fingerprint { compiler_hash, sha256_file }
+import src.build_proc { as_strings, run_merged }
+
+# The compiler the producer build runs, and the one whose fingerprint a
+# cached copy's manifest must match.
+const TOOL_COMPILER: StrView = "ritz0"
+
+fn tool_env_name(name: StrView) -> String
+    var out: String = string_from("RITZ_")
+    if name.eq("rllvm")
+        out.push_str("RLLVM")
+    else if name.eq("razm")
+        out.push_str("RAZM")
+    else
+        out.push_str("RLD")
+    out
+
+fn tool_role(name: StrView) -> StrView
+    if name.eq("rllvm")
+        "the .ll producer"
+    else if name.eq("razm")
+        "the .s producer"
+    else
+        "the linker"
+
+# The string at `key`, or None when it is absent or not a string.
+fn field_string(doc: @Json, key: StrView) -> Option<StrView>
+    match doc.get_field(key)
+        Some(value) => value.get_string()
+        None => None
+
+# True when every `[path, sha256]` pair in `entries` still names a file with
+# that hash. A missing file, a malformed entry, or one changed since is not
+# current.
+fn pairs_unchanged(entries: @Json) -> bool
+    for i in 0..entries.array_len()
+        let pair: @Json = match entries.get_index(i)
+            Some(p) => p
+            None => return false
+        let path_value: @Json = match pair.get_index(0)
+            Some(p) => p
+            None => return false
+        let recorded_value: @Json = match pair.get_index(1)
+            Some(h) => h
+            None => return false
+        let path: StrView = match path_value.get_string()
+            Some(s) => s
+            None => return false
+        let recorded: StrView = match recorded_value.get_string()
+            Some(s) => s
+            None => return false
+        let digest: String = match sha256_file(path)
+            Ok(d) => d
+            Err(_) => return false
+        if not digest.eq(recorded)
+            return false
+    true
+
+# True only when `binary`'s manifest proves a build from today's inputs
+# would produce it: the recorded digest is the binary's, the manifest names
+# at least one source, and every source and runtime file still hashes the
+# same. A copy this tree's ritz0 built also requires ritz0 to be unchanged;
+# a copy another compiler published (a builder image without llvmlite) is
+# judged on its sources alone. Any doubt is a rebuild, so a producer is
+# never served after its own sources changed.
+pub fn producer_is_current(binary: StrView, root: StrView) -> bool
+    var manifest: String = string_from(binary)
+    manifest.push_str(".manifest.json")
+    let text: String = match read_file(manifest.as_view())
+        Ok(t) => t
+        Err(_) => return false
+    let doc: Json = match json_parse(text.as_view())
+        Ok(j) => j
+        Err(_) => return false
+
+    let recorded_binary: StrView = match field_string(@doc, "binary_sha256")
+        Some(s) => s
+        None => return false
+    let digest: String = match sha256_file(binary)
+        Ok(d) => d
+        Err(_) => return false
+    if not digest.eq(recorded_binary)
+        return false
+
+    let recorded_compiler: StrView = match field_string(@doc, "compiler")
+        Some(s) => s
+        None => return false
+    if recorded_compiler.eq(TOOL_COMPILER)
+        let recorded_hash: StrView = match field_string(@doc, "compiler_hash")
+            Some(s) => s
+            None => return false
+        let today: String = compiler_hash(root, TOOL_COMPILER, None)
+        if not recorded_hash.eq(today.as_view())
+            return false
+
+    let sources: @Json = match doc.get_field("sources")
+        Some(s) => s
+        None => return false
+    if sources.array_len() == 0
+        return false
+    if not pairs_unchanged(sources)
+        return false
+    match doc.get_field("runtime")
+        Some(runtime) => pairs_unchanged(runtime)
+        None => true
+
+# The rllvm, razm or rld binary to run: $RITZ_<NAME>, else this tree's
+# producer copy, else the one projects/<name> builds, else build it with
+# build.py exactly as producers.py does. A cached copy is reused only while
+# its manifest proves it current; a stale one is rebuilt. The producer-build
+# line goes to stderr; a cold tree prints it once, whichever implementation
+# gets there first.
+pub fn ensure_tool(ctx: @BuildContext, name: StrView, env: Span<StrView>) -> Result<String, String>
+    let override_name: String = tool_env_name(name)
+    match env_get(override_name.as_view())
+        Some(value) =>
+            if is_file(value)
+                return Ok(string_from(value))
+            var message: String = string_new()
+            format_into(@&message, "{override_name.as_view()}={value}: not an executable file")
+            return Err(message)
+        None => pass
+
+    let root_sha: String = sha256_hex(ctx.root.as_view())
+    var tools_dir: String = string_from(ctx.root.as_view())
+    tools_dir.push_str("/build/producers/")
+    tools_dir.push_str(root_sha.as_view().take(12))
+    let dest: String = path_join(tools_dir.as_view(), name)
+    if is_file(dest.as_view()) and producer_is_current(dest.as_view(), ctx.root.as_view())
+        return Ok(dest)
+
+    let projects: StrView = path_dirname(ctx.root.as_view())
+    let pkg: String = path_join(projects, name)
+    var built: String = string_from(pkg.as_view())
+    built.push_str("/build/debug/")
+    built.push_str(name)
+    if is_file(built.as_view()) and producer_is_current(built.as_view(), ctx.root.as_view())
+        return Ok(built)
+
+    eprint("  🔨 building {name} ({tool_role(name)}) from {pkg.as_view()}\n")
+    var args: Vec<StrView> = vec_new<StrView>()
+    args.push(ctx.build_py.as_view())
+    args.push("build")
+    args.push(pkg.as_view())
+    args.push("--compiler")
+    args.push(TOOL_COMPILER)
+    args.push("--bin")
+    args.push(name)
+    var tool_env: Vec<String> = vec_new<String>()
+    for i in 0..ctx.base_env.len
+        tool_env.push(string_from(ctx.base_env[i].as_view()))
+    tool_env.push(string_from("RITZ_OBJ_PRODUCER=clang"))
+    tool_env.push(string_from("RITZ_ASM_PRODUCER=as"))
+    tool_env.push(string_from("RITZ_LINK_PRODUCER=ld"))
+    let env_views: Vec<StrView> = as_strings(@tool_env)
+    let result = match run_merged(ctx.python.as_view(), span_from_vec<StrView>(@args),
+                                  span_from_vec<StrView>(@env_views))
+        Ok(out) => out
+        Err(e) =>
+            var message: String = string_new()
+            format_into(@&message, "cannot build {name}: {e.message().as_view()}")
+            return Err(message)
+    if result.code != 0
+        var message: String = string_new()
+        format_into(@&message, "building {name} failed (exit {result.code}):\n")
+        message.push_str(tail_lines(result.out.as_view(), 20).as_view())
+        return Err(message)
+    if is_file(built.as_view())
+        return Ok(built)
+    var message: String = string_new()
+    format_into(@&message, "building {name} produced no {built.as_view()}")
+    Err(message)
+
+# The last `lines` lines of `text`, as producers.py's failure tail.
+pub fn tail_lines(text: StrView, lines: i64) -> String
+    let body: StrView = text.trim_end()
+    var start: i64 = 0
+    var seen: i64 = 0
+    var i: i64 = body.len
+    while i > 0
+        i -= 1
+        if body.get(i) == 10
+            seen += 1
+            if seen == lines
+                start = i + 1
+                break
+    string_from(body.skip(start))
