@@ -4,55 +4,55 @@
 #
 # The state is one record block: an eight-byte header (the state length,
 # little-endian) and the bytes, zero-padded to a 4 KiB block. Every commit
-# writes the record to the next of eight record slots, flushes, writes an
-# uberblock to the next of the ring's 32 slots with a Ref to that record,
-# and flushes again. Mount scans the ring, keeps the uberblocks whose hash
-# verifies, and takes the newest whose record also verifies.
+# writes the record to the next of eight record slots after the front
+# labels, then hands an uberblock with a Ref to that record to the
+# uberblock ring, which flushes, writes it to every label and flushes
+# again. Mount imports the ring and takes the newest state whose record
+# also verifies, falling back below it otherwise.
 #
 # This is the durability contract under test, kept as small as it can be:
-# the same write order, hash and rotation as the real volume, with the tree
-# replaced by one record so a fault is easy to name.
+# the real ring, hash and write order, with the tree replaced by one record
+# so a fault is easy to name.
 
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.span { span_from_vec }
 import ritzlib.endian { endian_read_u32_le, endian_write_u32_le }
 import cryptosec.hash { hash_256 }
-import goliath.format { Hash256, hash256_zero, hash256_write, BLOCK_SIZE, SECTOR_SIZE, UBERBLOCK_SLOTS, HASH_LEN }
+import goliath.format {
+    Hash256, hash256_zero, BLOCK_SIZE, SECTOR_SIZE, HASH_LEN, LABEL_GAP, LABEL_SIZE
+}
 import goliath.ref { Ref, Place, Edge, Laddr, Txg, Codec, HASH_ALG_DEFAULT }
 import goliath.record { record_check }
-import goliath.uberblock { Uberblock, BootstrapEntry, UBERBLOCK_SIZE, UBERBLOCK_HASH_OFF, MAX_DEVICES, MAX_BOOTSTRAP, uberblock_slot, uberblock_encode, uberblock_decode }
-import test.support.sim_device { SimDevice, IoError }
+import goliath.uberblock { Uberblock, BootstrapEntry, MAX_BOOTSTRAP }
+import goliath.uberblock_ring { RingError, Ring, RingScan, FRONT_LABELS, ring_commit, ring_import }
+import test.support.sim_device { SimDevice, IoError, sim_new }
+import test.support.sim_labels { SimLabels }
 
-# The ring follows the label gap and the record slots abut the ring.
-pub const RING_BASE: i64 = 69632
-pub const RECORD_BASE: i64 = 200704
+# A device with room for the four labels and the record slots.
+pub const VOLUME_SECTORS: i64 = 4096
+
+# The record slots start where the front labels end.
+pub const RECORD_BASE: i64 = LABEL_GAP + FRONT_LABELS * LABEL_SIZE
 pub const RECORD_SLOTS: i64 = 8
 pub const RECORD_SLOT_SIZE: i64 = BLOCK_SIZE
 pub const RECORD_HEADER: i64 = 8
 pub const RECORD_PAYLOAD_MAX: i64 = RECORD_SLOT_SIZE - RECORD_HEADER
 
-# The byte offset of `txg`'s record slot, and of its uberblock in the ring.
+# The byte offset of `txg`'s record slot.
 pub fn record_byte(txg: u64) -> i64
     RECORD_BASE + ((txg % (RECORD_SLOTS as u64)) as i64) * RECORD_SLOT_SIZE
 
-fn ring_byte(txg: u64) -> i64
-    RING_BASE + uberblock_slot(txg) as i64 * UBERBLOCK_SIZE
-
-# Why a commit or a mount did not give the state. Mount ignores a candidate
-# for `Corrupt` or `Hash` and tries the next; only `Io` stops it, because
-# the device itself is unusable.
+# Why a commit or a mount did not give the state. Mount ignores a record
+# that is `Corrupt` or names an unknown `Hash` and tries the state before;
+# `Io` and `Ring` stop it.
 pub enum VolumeError
-    Io(IoError)                 # the device refused a read or a write
-    Corrupt                     # a hash, a length or a key did not check
-    NoState                     # no uberblock and record pair verifies
-    BadTxg                      # transaction group zero has no slot
+    Io(IoError)                 # the device refused a record read or write
+    Ring(RingError)             # the ring refused the commit or the import
+    Corrupt                     # a record's hash, length or Ref did not check
     TooBig                      # the state does not fit one record
     Hash                        # the hash id has no algorithm
-
-# A verified uberblock and where it points.
-struct MountPoint
-    txg: u64
-    edge: Edge
 
 # The 256-bit digest of `data` under the algorithm hash id `alg` names.
 fn digest(alg: u8, data: [u8]) -> Result<Hash256, VolumeError>
@@ -67,38 +67,8 @@ fn hash_equal(a: @Hash256, b: @Hash256) -> bool
             return false
     true
 
-fn read_lba(dev: @&SimDevice, lba: i64, into: [u8]) -> Result<(), VolumeError>
-    match dev.read(lba, into)
-        Ok(_) => Ok(())
-        Err(why) => Err(VolumeError.Io(why))
-
-fn write_lba(dev: @&SimDevice, lba: i64, from: [u8]) -> Result<(), VolumeError>
-    match dev.write(lba, from)
-        Ok(_) => Ok(())
-        Err(why) => Err(VolumeError.Io(why))
-
-fn sectors_of(bytes: i64) -> i64
-    bytes / SECTOR_SIZE
-
-# Commit `state` as transaction group `txg`: record to the record region,
-# flush, uberblock with its hash to the ring, flush. Callers pass successive
-# transaction groups; a repeat overwrites the same two slots.
-pub fn volume_commit(dev: @&SimDevice, txg: u64, state: [u8]) -> Result<(), VolumeError>
-    if txg == 0
-        return Err(VolumeError.BadTxg)
-    if state.len > RECORD_PAYLOAD_MAX
-        return Err(VolumeError.TooBig)
-    var record: [4096]u8 = [0; 4096]
-    endian_write_u32_le(@record, 0, state.len as u32)
-    for i in 0..state.len
-        record[RECORD_HEADER + i] = state[i]
-    let record_hash: Hash256 = digest(HASH_ALG_DEFAULT, @record)?
-    let record_lba: i64 = record_byte(txg) / SECTOR_SIZE
-    write_lba(dev, record_lba, @record)?
-    match dev.flush()
-        Ok(_) => pass
-        Err(why) => return Err(VolumeError.Io(why))
-
+# The uberblock of a one-device pool at `txg` whose root is `root`.
+fn uberblock_for(txg: u64, root: Edge) -> Uberblock
     var devices: [16]u64 = [0; 16]
     devices[0] = 1
     var bootstrap: [8]BootstrapEntry
@@ -106,7 +76,7 @@ pub fn volume_commit(dev: @&SimDevice, txg: u64, state: [u8]) -> Result<(), Volu
         bootstrap[i] = BootstrapEntry { device: 0, block: 0 }
     var pool_id: [16]u8 = [0; 16]
     var signature: [64]u8 = [0; 64]
-    let uber: Uberblock = Uberblock {
+    Uberblock {
         flags: 0,
         pool_id: pool_id,
         txg: txg,
@@ -116,121 +86,125 @@ pub fn volume_commit(dev: @&SimDevice, txg: u64, state: [u8]) -> Result<(), Volu
         bootstrap_count: 0,
         writer_version: 1,
         time_ns: 0,
-        root: Edge {
-            want: Ref {
-                hash: record_hash,
-                stored_len: RECORD_SLOT_SIZE as u32,
-                logical_len: RECORD_SLOT_SIZE as u32,
-                codec: Codec.Raw,
-                hash_alg: HASH_ALG_DEFAULT,
-                flags: 0,
-                key_index: 0,
-                counter: 0,
-            },
-            hint: Place {
-                at: Laddr { block: (record_byte(txg) / BLOCK_SIZE) as u64 },
-                born: Txg { raw: txg },
-                written: Txg { raw: txg },
-            },
-        },
+        root: root,
         devices: devices,
         bootstrap: bootstrap,
         hash: hash256_zero(),
         signature: signature,
     }
-    var block: [4096]u8
-    match uberblock_encode(@uber, @block)
-        Ok(_) => pass
-        Err(_) => return Err(VolumeError.Corrupt)
-    let block_hash: Hash256 = digest(HASH_ALG_DEFAULT, @block)?
-    match hash256_write(@block_hash, @block, UBERBLOCK_HASH_OFF)
-        Ok(_) => pass
-        Err(_) => return Err(VolumeError.Corrupt)
-    write_lba(dev, ring_byte(txg) / SECTOR_SIZE, @block)?
-    match dev.flush()
-        Ok(_) => pass
-        Err(why) => return Err(VolumeError.Io(why))
-    Ok(())
 
-# The uberblock in `block` if its hash verifies, with the hash field treated
-# as zero when hashing, as the writer did.
-fn verified_uberblock(block: [u8]) -> Option<MountPoint>
-    if block.len < UBERBLOCK_SIZE
-        return None
-    var u: Uberblock = match uberblock_decode(block)
-        Ok(v) => v
-        Err(_) => return None
-    let want_hash: Hash256 = u.hash
-    u.hash = hash256_zero()
-    var canonical: [4096]u8
-    match uberblock_encode(@u, @canonical)
-        Ok(_) => pass
-        Err(_) => return None
-    let got_hash: Hash256 = match digest(HASH_ALG_DEFAULT, @canonical)
-        Ok(h) => h
-        Err(_) => return None
-    if not hash_equal(@got_hash, @want_hash)
-        return None
-    Some(MountPoint { txg: u.txg, edge: u.root })
+# The Ref and place of a record written at `txg` whose block hashes to `hash`.
+fn record_edge(txg: u64, hash: Hash256) -> Edge
+    Edge {
+        want: Ref {
+            hash: hash,
+            stored_len: RECORD_SLOT_SIZE as u32,
+            logical_len: RECORD_SLOT_SIZE as u32,
+            codec: Codec.Raw,
+            hash_alg: HASH_ALG_DEFAULT,
+            flags: 0,
+            key_index: 0,
+            counter: 0,
+        },
+        hint: Place {
+            at: Laddr { block: (record_byte(txg) / BLOCK_SIZE) as u64 },
+            born: Txg { raw: txg },
+            written: Txg { raw: txg },
+        },
+    }
 
-# The state `edge` points at, if the record reads back and its hash verifies.
-fn load_record(dev: @&SimDevice, edge: @Edge) -> Result<Vec<u8>, VolumeError>
-    let want: Ref = edge.want
-    let block: i64 = edge.hint.at.block as i64
-    if block < 0 or block >= dev.byte_count() / BLOCK_SIZE
-        return Err(VolumeError.Corrupt)
-    match record_check(@want, RECORD_SLOT_SIZE, RECORD_SLOT_SIZE)
-        Ok(_) => pass
-        Err(_) => return Err(VolumeError.Corrupt)
-    var record: [4096]u8
-    read_lba(dev, block * sectors_of(BLOCK_SIZE), @record)?
-    let got_hash: Hash256 = digest(want.hash_alg, @record)?
-    if not hash_equal(@got_hash, @want.hash)
-        return Err(VolumeError.Corrupt)
-    let len: i64 = endian_read_u32_le(@record, 0) as i64
-    if len > RECORD_PAYLOAD_MAX
-        return Err(VolumeError.Corrupt)
-    var out: Vec<u8> = vec_zeroed<u8>(0)
-    for i in 0..len
-        out.push(record[RECORD_HEADER + i])
-    Ok(out)
+# One simulated device and the ring the next commit continues.
+pub struct Volume
+    devs: Vec<SimLabels>        # one device: the set the ring commits to
+    ring: Ring
 
-# Every uberblock in the ring whose hash verifies, newest first is chosen
-# later, because a ring slot can be a torn or half-written block.
-fn scan_ring(dev: @&SimDevice, points: @&Vec<MountPoint>) -> Result<(), VolumeError>
-    for slot in 0..UBERBLOCK_SLOTS
-        var block: [4096]u8
-        let byte: i64 = RING_BASE + slot * UBERBLOCK_SIZE
-        read_lba(dev, byte / SECTOR_SIZE, @block)?
-        match verified_uberblock(@block)
-            Some(point) =>
-                points.push(point)
-            None =>
-                pass
-    Ok(())
+impl Volume
+    # A volume on a blank device of VOLUME_SECTORS.
+    pub fn new() -> Volume
+        Volume.open(sim_new(VOLUME_SECTORS))
 
-# The state of the newest transaction group whose uberblock and record both
-# verify. A record that fails its hash is not state: mount falls back to the
-# next older uberblock rather than returning half a state.
-pub fn volume_mount(dev: @&SimDevice) -> Result<Vec<u8>, VolumeError>
-    var points: Vec<MountPoint> = vec_new<MountPoint>()
-    scan_ring(dev, @&points)?
-    var limit: u64 = 0
-    var have_limit: bool = false
-    while true
-        var best: i64 = -1
-        for i in 0..points.len()
-            if not have_limit or points[i].txg < limit
-                if best < 0 or points[i].txg > points[best].txg
-                    best = i
-        if best < 0
-            return Err(VolumeError.NoState)
-        let point: *MountPoint = points.get_ptr(best)
-        let edge: Edge = point.edge
-        match load_record(dev, @edge)
-            Ok(state) =>
-                return Ok(state)
-            Err(_) =>
-                pass
-        limit = point.txg
-        have_limit = true
+    # A volume on `dev` as it stands. Mount it before committing, so the
+    # ring knows which slots hold the newest states.
+    pub fn open(dev: SimDevice) -> Volume
+        var devs: Vec<SimLabels> = vec_new<SimLabels>()
+        devs.push(SimLabels { sim: dev })
+        Volume { devs: devs, ring: Ring.new() }
+
+    # The device, so a test can inject its faults.
+    pub fn sim(self: @&Volume) -> @&SimDevice
+        @&self.devs[0].sim
+
+    # Give the device back, as a power-off and a move to another host.
+    pub fn close(self: Volume) -> SimDevice
+        var devs: Vec<SimLabels> = self.devs
+        devs.pop().sim
+
+    # Commit `state` as transaction group `txg`: the record to its slot,
+    # then the uberblock through the ring. Ok means both are durable.
+    pub fn commit(self: @&Volume, txg: u64, state: [u8]) -> Result<(), VolumeError>
+        if state.len > RECORD_PAYLOAD_MAX
+            return Err(VolumeError.TooBig)
+        match self.ring.check(txg)
+            Ok(_) => pass
+            Err(why) => return Err(VolumeError.Ring(why))
+        var record: [4096]u8 = [0; 4096]
+        endian_write_u32_le(@record, 0, state.len as u32)
+        for i in 0..state.len
+            record[RECORD_HEADER + i] = state[i]
+        let hash: Hash256 = digest(HASH_ALG_DEFAULT, @record)?
+        match self.devs[0].sim.write(record_byte(txg) / SECTOR_SIZE, @record)
+            Ok(_) => pass
+            Err(why) => return Err(VolumeError.Io(why))
+        let uber: Uberblock = uberblock_for(txg, record_edge(txg, hash))
+        let devs: [SimLabels] = span_from_vec<SimLabels>(@self.devs)
+        match ring_commit<SimLabels>(@&self.ring, devs, @uber)
+            Ok(_) => Ok(())
+            Err(why) => Err(VolumeError.Ring(why))
+
+    # The state of the newest transaction group whose uberblock and record
+    # both verify. A record that fails its hash is not state: mount falls
+    # back to the state before it rather than returning half a state.
+    # Leaves the ring as found on disk, for the next commit.
+    pub fn mount(self: @&Volume) -> Result<Vec<u8>, VolumeError>
+        var below: Option<u64> = None
+        while true
+            let devs: [SimLabels] = span_from_vec<SimLabels>(@self.devs)
+            let scan: RingScan = match ring_import<SimLabels>(devs, below)
+                Ok(s) => s
+                Err(why) => return Err(VolumeError.Ring(why))
+            self.ring = scan.ring()
+            let u: Uberblock = match scan.choice()
+                Ok(v) => v
+                Err(why) => return Err(VolumeError.Ring(why))
+            match self.load_record(@u.root)
+                Ok(state) => return Ok(state)
+                Err(why) =>
+                    match why
+                        VolumeError.Io(_) => return Err(why)
+                        _ => pass
+            below = Some(u.txg)
+
+    # The state `edge` points at, if the record reads back and its hash
+    # verifies.
+    fn load_record(self: @&Volume, edge: @Edge) -> Result<Vec<u8>, VolumeError>
+        let want: Ref = edge.want
+        let block: i64 = edge.hint.at.block as i64
+        if block < 0 or block >= self.devs[0].sim.byte_count() / BLOCK_SIZE
+            return Err(VolumeError.Corrupt)
+        match record_check(@want, RECORD_SLOT_SIZE, RECORD_SLOT_SIZE)
+            Ok(_) => pass
+            Err(_) => return Err(VolumeError.Corrupt)
+        var record: [4096]u8
+        match self.devs[0].sim.read(block * BLOCK_SIZE / SECTOR_SIZE, @record)
+            Ok(_) => pass
+            Err(why) => return Err(VolumeError.Io(why))
+        let got_hash: Hash256 = digest(want.hash_alg, @record)?
+        if not hash_equal(@got_hash, @want.hash)
+            return Err(VolumeError.Corrupt)
+        let len: i64 = endian_read_u32_le(@record, 0) as i64
+        if len > RECORD_PAYLOAD_MAX
+            return Err(VolumeError.Corrupt)
+        var out: Vec<u8> = vec_zeroed<u8>(0)
+        for i in 0..len
+            out.push(record[RECORD_HEADER + i])
+        Ok(out)
