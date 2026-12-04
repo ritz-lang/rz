@@ -1,0 +1,86 @@
+# commit_message: the commit message a user writes in the editor.
+#
+# `edit_message` writes git's template to `.git/COMMIT_EDITMSG` (a help
+# paragraph, the author when it is not the committer, and the status, all as
+# `#` lines), runs the editor src.editor chooses on it, and returns what the
+# editor left. src.message's Strip cleanup removes the comment lines.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { path_join, read_file, write_file }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigSet }
+
+import src.cmd_repo { RepoContext }
+import src.cmd_status { StatusCmdError, template_status }
+import src.editor { EditorError, choose_editor, edit_file }
+
+const NEWLINE: u8 = 10
+const COMMENT: u8 = 35
+const TAB: u8 = 9
+const EDIT_FILE: StrView = "COMMIT_EDITMSG"
+const TEMPLATE_HELP: StrView = "Please enter the commit message for your changes. Lines starting\n"
+const TEMPLATE_RULE: StrView = "with '#' will be ignored, and an empty message aborts the commit.\n"
+
+# Why the editor gave no message back.
+pub enum EditError
+    Io(Errno)                   # COMMIT_EDITMSG could not be written or read
+    Editor(EditorError)         # the editor did not run or failed
+    Status(StatusCmdError)      # the template's status could not be read
+
+# Append each line of `text` as a comment, git's way: `#` alone for an
+# empty line, `#` before a tab, `# ` otherwise.
+fn push_commented(out: @&String, text: StrView)
+    var rest: StrView = text
+    while rest.len > 0
+        let nl: i64 = rest.find_byte(NEWLINE)
+        let line: StrView = rest.take(nl)
+        out.push(COMMENT)
+        if line.len > 0 and line.get(0) != TAB
+            out.push(' ' as u8)
+        out.push_str(line)
+        out.push(NEWLINE)
+        if nl >= rest.len
+            break
+        rest = rest.skip(nl + 1)
+
+# git's message template: the help, the author when someone else commits,
+# and the status, all commented.
+fn message_template(ctx: @RepoContext, author: StrView,
+                    committer: StrView) -> Result<String, EditError>
+    var out: String = string_new()
+    out.push(NEWLINE)
+    push_commented(@&out, TEMPLATE_HELP)
+    push_commented(@&out, TEMPLATE_RULE)
+    push_commented(@&out, "\n")
+    if not author.eq(committer)
+        var line: String = string_new()
+        format_into(@&line, "Author:    {author}\n\n")
+        push_commented(@&out, line.as_view())
+    let status: String = match template_status(ctx)
+        Ok(value) => value
+        Err(e) => return Err(EditError.Status(e))
+    push_commented(@&out, status.as_view())
+    Ok(out)
+
+# The text the user leaves in the editor over git's template, comment lines
+# and all. `author` and `committer`
+# are `Name <email>`; `config` supplies `core.editor`.
+pub fn edit_message(ctx: @RepoContext, config: @ConfigSet, author: StrView,
+                    committer: StrView) -> Result<String, EditError>
+    let template: String = message_template(ctx, author, committer)?
+    let path: String = path_join(ctx.git_dir(), EDIT_FILE)
+    match write_file(path.as_view(), template.as_view())
+        Ok(_) => pass
+        Err(e) => return Err(EditError.Io(e))
+    let editor: StrView = match choose_editor(config)
+        Some(value) => value
+        None => return Err(EditError.Editor(EditorError.DumbTerminal))
+    match edit_file(editor, path.as_view())
+        Ok(_) => pass
+        Err(e) => return Err(EditError.Editor(e))
+    match read_file(path.as_view())
+        Ok(text) => Ok(text)
+        Err(e) => Err(EditError.Io(e))

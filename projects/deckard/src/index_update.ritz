@@ -1,0 +1,72 @@
+# index_update: rewrite `.git/index` after a command changed its entries.
+#
+# `add` and `rm` copy the loaded index's entries, edit the copy, and hand it
+# here. The entries are sorted by path then stage. The version is git's
+# choice: 2 and 3 become whichever the entries need (3 only while some entry
+# carries an extended flag), 4 is kept. Every extension the old index held is
+# kept except the tree cache, which would be stale.
+
+import ritzlib.cmp { Ordering, cmp_i64 }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.sort { sort_by }
+import ritzlib.span { span_from_strview }
+
+import lib.index { Index, IndexEntry, index_new }
+import lib.index_io { TREE_SIGNATURE, signature_is }
+
+import src.cmd_repo { CtxError, RepoContext }
+
+const PLAIN_VERSION: u32 = 2
+const EXTENDED_VERSION: u32 = 3
+
+# Every entry of `index`, copied.
+pub fn copy_entries(index: @Index) -> Vec<IndexEntry>
+    var out: Vec<IndexEntry> = vec_new<IndexEntry>()
+    for i in 0..index.entry_count()
+        match index.entry(i)
+            Some(entry) => out.push(entry.copy())
+            None => break
+    out
+
+struct EntryOrder
+    entries: @Vec<IndexEntry>
+
+fn entry_compare(context: @&EntryOrder, a: @i64, b: @i64) -> Ordering
+    let left: @IndexEntry = @context.entries[*a]
+    let right: @IndexEntry = @context.entries[*b]
+    let by_path: Ordering = left.path.as_view().cmp(right.path.as_view())
+    match by_path
+        Ordering.Equal => cmp_i64(left.stage as i64, right.stage as i64)
+        _ => by_path
+
+# The version git writes `entries` in, given the version it read.
+fn written_version(read: u32, entries: @Vec<IndexEntry>) -> u32
+    if read != PLAIN_VERSION and read != EXTENDED_VERSION
+        return read
+    for i in 0..entries.len()
+        if entries[i].skip_worktree or entries[i].intent_to_add
+            return EXTENDED_VERSION
+    PLAIN_VERSION
+
+# Write `entries` as the new index of `ctx`, replacing `old`.
+pub fn save_entries(
+    ctx: @RepoContext,
+    old: @Index,
+    entries: @Vec<IndexEntry>
+) -> Result<(), CtxError>
+    var indices: Vec<i64> = vec_new<i64>()
+    for i in 0..entries.len()
+        indices.push(i)
+    var order: EntryOrder = EntryOrder { entries: entries }
+    sort_by<i64, EntryOrder>(@&indices, @&order, entry_compare)
+    var next: Index = index_new(written_version(old.version(), entries), ctx.kind())
+    for i in 0..indices.len()
+        next.add(entries[indices[i]].copy())
+    for i in 0..old.extension_count()
+        match old.extension(i)
+            Some(ext) =>
+                if not signature_is(ext.signature, TREE_SIGNATURE)
+                    next.add_extension(ext.signature, span_from_strview(ext.data.as_view()))
+            None => pass
+    ctx.save_index(@next)

@@ -5,8 +5,15 @@
 # The refusal paths (unchanged tree, empty message), the `-F -` message, an
 # ISO 8601 date, an identity from the repository config and `--amend` are
 # each compared with a git control repository.
+#
+# With no -m or -F, commit opens the editor git would choose (GIT_EDITOR,
+# core.editor, VISUAL unless the terminal is dumb, EDITOR) on
+# .git/COMMIT_EDITMSG. A stub editor copies the template git's way of
+# testing it would: the copy must be byte-identical to git's, and the
+# message written back must commit to git's object.
 
 import ritzlib.fs {
+    chmod,
     mkdir,
     path_join,
     read_file,
@@ -16,7 +23,7 @@ import ritzlib.fs {
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.process { ProcessResult }
 import ritzlib.span { Span, span_from_vec }
-import ritzlib.string { String }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { Captured, buf_contains, buf_eq, exec_capture, sandbox_path }
 
@@ -406,6 +413,213 @@ fn test_amend_replaces_the_commit_and_keeps_its_parent() -> i32
     assert buf_eq(shown.output(), base_id.output()), "the base commit is still the parent"
     let fsck: [2]StrView = ["fsck", "--strict"]
     git_ok(ours.as_view(), @fsck, @env)
+    remove_dir_all(ours.as_view())
+    remove_dir_all(theirs.as_view())
+    0
+
+# A stub editor: `copy.sh <dest> <file>` copies the template to <dest> and
+# then appends a message with a comment line to <file>.
+const COPIER: StrView = "#!/bin/sh\ncp \"$2\" \"$1\"\necho 'subject\n# a\n\nbody' >>\"$2\"\n"
+
+# A stub editor: `say.sh <word> <file>` makes <word> the whole message.
+const SAY_EDITOR: StrView = "#!/bin/sh\nprintf '%s\\n' \"$1\" > \"$2\"\n"
+
+# Write an executable script at `dir/name`; the returned path runs it.
+[[test_helper]]
+fn script(dir: StrView, name: StrView, text: StrView) -> String
+    let path: String = path_join(dir, name)
+    match write_file(path.as_view(), text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the stub editor writes"
+    match chmod(path.as_view(), 493)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the stub editor is executable"
+    path
+
+# `KEY=` followed by `value`.
+fn env_entry(key: StrView, value: StrView) -> String
+    var out: String = string_from(key)
+    out.push_str(value)
+    out
+
+# The test identity with GIT_EDITOR set to `editor`.
+fn editor_env(editor: @String) -> [10]StrView
+    let base: [9]StrView = test_env()
+    [base[0], base[1], base[2], base[3], base[4], base[5], base[6], base[7], base[8],
+     editor.as_view()]
+
+[[test_helper]]
+fn read_text(path: StrView) -> String
+    match read_file(path)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the file reads"
+            string_new()
+
+# Run `commit` through the copying editor in both repositories and require
+# the same template and the same commit.
+[[test_helper]]
+fn editor_commit_matches_git(ours: StrView, theirs: StrView, scratch: StrView)
+    let editor: String = script(scratch, "copy.sh", COPIER)
+    let my_copy: String = path_join(scratch, "template-d")
+    let git_copy: String = path_join(scratch, "template-g")
+    var my_cmd: String = string_from(editor.as_view())
+    my_cmd.push(' ' as u8)
+    my_cmd.push_str(my_copy.as_view())
+    var git_cmd: String = string_from(editor.as_view())
+    git_cmd.push(' ' as u8)
+    git_cmd.push_str(git_copy.as_view())
+    let my_var: String = env_entry("GIT_EDITOR=", my_cmd.as_view())
+    let git_var: String = env_entry("GIT_EDITOR=", git_cmd.as_view())
+    let my_env: [10]StrView = editor_env(@my_var)
+    let git_env: [10]StrView = editor_env(@git_var)
+
+    let commit: [1]StrView = ["commit"]
+    let made: Captured = deckard_run(ours, @commit, @my_env, "")
+    assert made.status.exit_code == 0, "the edited commit is made"
+    let git_commit: [2]StrView = ["commit", "-q"]
+    git_ok(theirs, @git_commit, @git_env)
+
+    let mine: String = read_text(my_copy.as_view())
+    let gits: String = read_text(git_copy.as_view())
+    assert mine.as_view().eq(gits.as_view()), "COMMIT_EDITMSG holds git's template"
+    let env: [9]StrView = test_env()
+    assert same_head(ours, theirs, @env), "comments are stripped as git strips them"
+    let kept: String = path_join(ours, ".git/COMMIT_EDITMSG")
+    let left: String = read_text(kept.as_view())
+    let edited: StrView = "subject\n# a\n\nbody\n"
+    assert left.as_view().ends_with(edited), "the edited file stays behind"
+
+[[test]]
+fn test_commit_without_a_message_opens_the_editor_on_gits_template() -> i32
+    let env: [9]StrView = test_env()
+    let ours: String = fresh_repo("editor-d")
+    let theirs: String = fresh_repo("editor-g")
+    let scratch: String = fresh_repo("editor-scratch")
+    put(ours.as_view(), "a.txt", "a\n")
+    put(theirs.as_view(), "a.txt", "a\n")
+    make_dir(ours.as_view(), "sub")
+    make_dir(theirs.as_view(), "sub")
+    put(ours.as_view(), "sub/b.txt", "b\n")
+    put(theirs.as_view(), "sub/b.txt", "b\n")
+    put(ours.as_view(), "untracked.txt", "u\n")
+    put(theirs.as_view(), "untracked.txt", "u\n")
+    let add: [3]StrView = ["add", "a.txt", "sub"]
+    git_ok(ours.as_view(), @add, @env)
+    git_ok(theirs.as_view(), @add, @env)
+    editor_commit_matches_git(ours.as_view(), theirs.as_view(), scratch.as_view())
+
+    put(ours.as_view(), "a.txt", "a staged\n")
+    put(theirs.as_view(), "a.txt", "a staged\n")
+    let add_a: [2]StrView = ["add", "a.txt"]
+    git_ok(ours.as_view(), @add_a, @env)
+    git_ok(theirs.as_view(), @add_a, @env)
+    put(ours.as_view(), "a.txt", "a changed again\n")
+    put(theirs.as_view(), "a.txt", "a changed again\n")
+    let rm_b: [3]StrView = ["rm", "-q", "sub/b.txt"]
+    git_ok(ours.as_view(), @rm_b, @env)
+    git_ok(theirs.as_view(), @rm_b, @env)
+    editor_commit_matches_git(ours.as_view(), theirs.as_view(), scratch.as_view())
+    remove_dir_all(ours.as_view())
+    remove_dir_all(theirs.as_view())
+    remove_dir_all(scratch.as_view())
+    0
+
+# The subject deckard's and git's `commit --allow-empty` record under `env`,
+# which must be the same; returns deckard's.
+[[test_helper]]
+fn chosen_editor(ours: StrView, theirs: StrView, env: Span<StrView>) -> String
+    let commit: [2]StrView = ["commit", "--allow-empty"]
+    let made: Captured = deckard_run(ours, @commit, env, "")
+    assert made.status.exit_code == 0, "deckard's edited commit is made"
+    let git_commit: [3]StrView = ["commit", "-q", "--allow-empty"]
+    git_ok(theirs, @git_commit, env)
+    let subject: [3]StrView = ["log", "-1", "--format=%s"]
+    let mine: Captured = git_ok(ours, @subject, env)
+    let gits: Captured = git_ok(theirs, @subject, env)
+    assert buf_eq(mine.output(), gits.output()), "git chose the same editor"
+    string_from(mine.output().as_strview())
+
+[[test]]
+fn test_commit_chooses_the_editor_in_gits_order() -> i32
+    let env: [9]StrView = test_env()
+    let ours: String = fresh_repo("order-d")
+    let theirs: String = fresh_repo("order-g")
+    let scratch: String = fresh_repo("order-scratch")
+    let say: String = script(scratch.as_view(), "say.sh", SAY_EDITOR)
+    var core: String = string_from(say.as_view())
+    core.push_str(" core")
+    let config: [3]StrView = ["config", "core.editor", core.as_view()]
+    git_ok(ours.as_view(), @config, @env)
+    git_ok(theirs.as_view(), @config, @env)
+
+    var git_editor: String = env_entry("GIT_EDITOR=", say.as_view())
+    git_editor.push_str(" git-editor")
+    var visual: String = env_entry("VISUAL=", say.as_view())
+    visual.push_str(" visual")
+    var editor: String = env_entry("EDITOR=", say.as_view())
+    editor.push_str(" editor")
+    let base: [9]StrView = test_env()
+
+    let all: [13]StrView = [base[0], base[1], base[2], base[3], base[4], base[5], base[6],
+        base[7], base[8], "TERM=xterm", git_editor.as_view(), visual.as_view(), editor.as_view()]
+    let first: String = chosen_editor(ours.as_view(), theirs.as_view(), @all)
+    assert first.as_view().eq("git-editor\n"), "GIT_EDITOR comes first"
+    let no_git_editor: [12]StrView = [base[0], base[1], base[2], base[3], base[4], base[5],
+        base[6], base[7], base[8], "TERM=xterm", visual.as_view(), editor.as_view()]
+    let second: String = chosen_editor(ours.as_view(), theirs.as_view(), @no_git_editor)
+    assert second.as_view().eq("core\n"), "then core.editor"
+
+    let unset: [3]StrView = ["config", "--unset", "core.editor"]
+    git_ok(ours.as_view(), @unset, @env)
+    git_ok(theirs.as_view(), @unset, @env)
+    let third: String = chosen_editor(ours.as_view(), theirs.as_view(), @no_git_editor)
+    assert third.as_view().eq("visual\n"), "then VISUAL"
+    let dumb: [12]StrView = [base[0], base[1], base[2], base[3], base[4], base[5],
+        base[6], base[7], base[8], "TERM=dumb", visual.as_view(), editor.as_view()]
+    let fourth: String = chosen_editor(ours.as_view(), theirs.as_view(), @dumb)
+    assert fourth.as_view().eq("editor\n"), "a dumb terminal skips VISUAL for EDITOR"
+    remove_dir_all(ours.as_view())
+    remove_dir_all(theirs.as_view())
+    remove_dir_all(scratch.as_view())
+    0
+
+# deckard's and git's `commit` under `env` exit 1 with the same output.
+[[test_helper]]
+fn editor_refusal_matches_git(ours: StrView, theirs: StrView, env: Span<StrView>)
+    let commit: [1]StrView = ["commit"]
+    let mine: Captured = deckard_run(ours, @commit, env, "")
+    let gits: Captured = git_run(theirs, @commit, env, "")
+    assert mine.status.exit_code == 1, "the commit is refused"
+    assert gits.status.exit_code == 1, "git refuses it too"
+    assert buf_eq(mine.output(), gits.output()), "git's message"
+    let verify: [4]StrView = ["rev-parse", "--verify", "-q", "HEAD"]
+    let head: Captured = git_try(ours, @verify, env)
+    assert head.status.exit_code != 0, "no commit was made"
+
+[[test]]
+fn test_commit_refuses_an_unedited_template_and_a_failing_editor() -> i32
+    let env: [9]StrView = test_env()
+    let ours: String = fresh_repo("refuse-d")
+    let theirs: String = fresh_repo("refuse-g")
+    put(ours.as_view(), "a.txt", "a\n")
+    put(theirs.as_view(), "a.txt", "a\n")
+    let add: [2]StrView = ["add", "a.txt"]
+    git_ok(ours.as_view(), @add, @env)
+    git_ok(theirs.as_view(), @add, @env)
+
+    let unedited: String = string_from("GIT_EDITOR=/bin/true")
+    let keep_env: [10]StrView = editor_env(@unedited)
+    editor_refusal_matches_git(ours.as_view(), theirs.as_view(), @keep_env)
+    let failing: String = string_from("GIT_EDITOR=/bin/false")
+    let fail_env: [10]StrView = editor_env(@failing)
+    editor_refusal_matches_git(ours.as_view(), theirs.as_view(), @fail_env)
+    let base: [9]StrView = test_env()
+    let dumb: [10]StrView = [base[0], base[1], base[2], base[3], base[4], base[5],
+        base[6], base[7], base[8], "TERM=dumb"]
+    editor_refusal_matches_git(ours.as_view(), theirs.as_view(), @dumb)
     remove_dir_all(ours.as_view())
     remove_dir_all(theirs.as_view())
     0

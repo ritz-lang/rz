@@ -1,0 +1,400 @@
+# cmd_rm: `deckard rm [-r] [--cached] [-f] [-q] [--] <path>...`.
+#
+# Each path names an index entry exactly, or with `-r` every entry below a
+# directory. A path that matches nothing, or a directory without `-r`, stops
+# the command before anything changes. The matched entries leave the index;
+# without `--cached` their files leave the worktree too, and so does every
+# directory that leaves empty.
+#
+# Unless `-f`, rm refuses what it would lose, as git does: an entry whose
+# staged content differs from both HEAD and the file, and without
+# `--cached` also one with staged changes or with local modifications. An
+# intent-to-add entry may always leave with `--cached`, since it records no
+# content. Every refused path is reported and nothing is removed.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.errno { Errno }
+import ritzlib.fs { lstat, mode_is_dir, path_dirname, path_join, rmdir, unlink }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.index { Index, IndexEntry }
+import lib.object.commit { CommitObject }
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { ObjectError, ObjectKind, hash_object }
+import lib.object.tree { FileMode }
+import lib.odb.store { ObjectBuf }
+import lib.worktree_stat { FileStat, file_stat, read_content }
+
+import src.cmd_repo {
+    CtxError,
+    PathspecError,
+    RepoContext,
+    cwd_relative,
+    open_context,
+    worktree_relative,
+}
+import src.index_update { copy_entries, save_entries }
+import src.objects { DbError, Flat, Repo, open_repo }
+
+const SLASH: u8 = 47
+const HEAD_NAME: StrView = "HEAD"
+const MODE_SYMLINK: u32 = 0xA000
+const RM_INDENT: StrView = "\n    "
+const HINT_FORCE: StrView = "\n(use -f to force removal)\n"
+const HINT_CACHED: StrView = "\n(use --cached to keep the file, or -f to force removal)\n"
+
+# What would be lost by removing one path, in git's three categories.
+enum Loss
+    StagedBoth                  # the index differs from HEAD and from the file
+    Staged                      # the index differs from HEAD
+    Local                       # the file differs from the index
+
+# The paths rm refused, grouped as git reports them.
+pub struct Refusal
+    staged_both: Vec<String>
+    staged: Vec<String>
+    local: Vec<String>
+
+impl Refusal
+    fn is_empty(self: @Refusal) -> bool
+        self.staged_both.len() == 0 and self.staged.len() == 0 and self.local.len() == 0
+
+    fn add(self: @&Refusal, loss: Loss, path: StrView)
+        match loss
+            Loss.StagedBoth => self.staged_both.push(string_from(path))
+            Loss.Staged => self.staged.push(string_from(path))
+            Loss.Local => self.local.push(string_from(path))
+
+    # git's `error:` paragraphs, one per nonempty category.
+    pub fn describe(self: @Refusal) -> String
+        var out: String = string_new()
+        push_group(@&out, @self.staged_both,
+            "the following file has staged content different from both the\nfile and the HEAD:",
+            "the following files have staged content different from both the\nfile and the HEAD:",
+            HINT_FORCE)
+        push_group(@&out, @self.staged,
+            "the following file has changes staged in the index:",
+            "the following files have changes staged in the index:",
+            HINT_CACHED)
+        push_group(@&out, @self.local,
+            "the following file has local modifications:",
+            "the following files have local modifications:",
+            HINT_CACHED)
+        out
+
+fn push_group(out: @&String, paths: @Vec<String>, one: StrView, many: StrView, hint: StrView)
+    if paths.len() == 0
+        return
+    let head: StrView = if paths.len() == 1 then one else many
+    format_into(out, "error: {head}")
+    for i in 0..paths.len()
+        format_into(out, "{RM_INDENT}{paths[i].as_view()}")
+    out.push_str(hint)
+
+# Why `rm` removed nothing.
+pub enum RmError
+    Ctx(CtxError)               # the repository or its index could not be opened
+    Db(DbError)                 # HEAD's tree could not be read
+    Object(ObjectError)         # a worktree file could not be hashed
+    Io(Errno)                   # a file could not be examined or removed
+    Path(PathspecError)         # a path is not inside the worktree
+    NoMatch(StrView)            # a path matches no index entry
+    NotRecursive(StrView)       # a path names a directory and `-r` is absent
+    Refused(Refusal)            # removing would lose changes
+    NoPaths                     # no path was given
+
+impl RmError
+    # git's message for the failure. A refusal is complete `error:` lines;
+    # everything else is one sentence for a fatal message.
+    pub fn describe(self: RmError) -> String
+        var out: String = string_new()
+        match self
+            Ctx(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Db(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Object(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Io(e) =>
+                format_into(@&out, "{e.message()}")
+            Path(e) =>
+                match e
+                    PathspecError.OutsideWorktree =>
+                        format_into(@&out, "the path is outside the worktree")
+                    PathspecError.UnsafePath(path) =>
+                        format_into(@&out, "`{path.as_view()}` is not a safe worktree path")
+            NoMatch(arg) =>
+                format_into(@&out, "pathspec '{arg}' did not match any files")
+            NotRecursive(arg) =>
+                format_into(@&out, "not removing '{arg}' recursively without -r")
+            Refused(refusal) =>
+                let text: String = refusal.describe()
+                out.push_str(text.as_view())
+            NoPaths =>
+                format_into(@&out, "no pathspec given")
+        out
+
+# What the command line asked `rm` to do. The views borrow argv.
+pub struct RmRequest
+    paths: Vec<StrView>
+    cached: bool                # keep the worktree files
+    recursive: bool             # a directory removes everything below it
+    force: bool                 # skip the checks for changes that would be lost
+    quiet: bool                 # print no `rm '<path>'` lines
+
+# True when `path` lies strictly below `dir`; every path lies below "".
+fn below(path: StrView, dir: StrView) -> bool
+    if dir.len == 0
+        return true
+    path.len > dir.len and path.starts_with(dir) and path.get(dir.len) == SLASH
+
+# Mark every entry `rel` selects. Err when it selects none, or only by
+# directory without `recursive`.
+fn select(
+    entries: @Vec<IndexEntry>,
+    rel: StrView,
+    arg: StrView,
+    recursive: bool,
+    chosen: @&Vec<bool>
+) -> Result<(), RmError>
+    var exact: bool = false
+    var nested: bool = false
+    for i in 0..entries.len()
+        let path: StrView = entries[i].path.as_view()
+        if rel.len > 0 and path.eq(rel)
+            exact = true
+            chosen.set(i, true)
+        else if below(path, rel)
+            nested = true
+    if exact
+        return Ok(())
+    if not nested
+        return Err(RmError.NoMatch(arg))
+    if not recursive
+        return Err(RmError.NotRecursive(arg))
+    for i in 0..entries.len()
+        if below(entries[i].path.as_view(), rel)
+            chosen.set(i, true)
+    Ok(())
+
+# HEAD's files in path order (git's tree order is the index's), read once;
+# empty on an unborn branch.
+fn head_files() -> Result<Vec<Flat>, RmError>
+    var repo: Repo = match open_repo()
+        Ok(value) => value
+        Err(e) => return Err(RmError.Db(e))
+    let commit: ObjectId = match repo.resolve_rev(HEAD_NAME)
+        Ok(id) => id
+        Err(e) =>
+            match e
+                DbError.MissingRevision(_) => return Ok(vec_new<Flat>())
+                other => return Err(RmError.Db(other))
+    var buf: ObjectBuf = ObjectBuf.new()
+    let parsed: CommitObject = match repo.commit(commit, @&buf)
+        Ok(value) => value
+        Err(e) => return Err(RmError.Db(e))
+    match repo.flatten(parsed.tree(), "")
+        Ok(files) => Ok(files)
+        Err(e) => Err(RmError.Db(e))
+
+# The file HEAD records at `path`, by binary search.
+fn find_head(files: @Vec<Flat>, path: StrView) -> Option<@Flat>
+    var low: i64 = 0
+    var high: i64 = files.len()
+    while low < high
+        let middle: i64 = low + (high - low) / 2
+        let found: @Flat = @files[middle]
+        match found.path.as_view().cmp(path)
+            Ordering.Less => low = middle + 1
+            Ordering.Greater => high = middle
+            Ordering.Equal => return Some(found)
+    None
+
+# True when the index entry differs from what HEAD records at its path.
+fn differs_from_head(head: @Vec<Flat>, entry: @IndexEntry) -> bool
+    match find_head(head, entry.path.as_view())
+        Some(flat) =>
+            match FileMode.from(entry.stat.mode)
+                Some(mode) => mode != flat.mode or not flat.id.same(entry.id)
+                None => true
+        None => true
+
+# True when the file at `abs` differs from the index entry: in its mode or
+# in the blob it hashes to. An intent-to-add entry records no content, so it
+# always differs.
+fn differs_from_file(kind: HashKind, entry: @IndexEntry, abs: StrView,
+                     st: FileStat) -> Result<bool, RmError>
+    if entry.intent_to_add or st.index_mode() != entry.stat.mode
+        return Ok(true)
+    let content: String = match read_content(st.index_mode() == MODE_SYMLINK, abs)
+        Some(text) => text
+        None => return Ok(true)
+    match hash_object(kind, ObjectKind.Blob, content.as_view().as_bytes())
+        Ok(id) => Ok(not id.same(entry.id))
+        Err(e) => Err(RmError.Object(e))
+
+# What removing `entry` would lose, or None when nothing would be. A file
+# already gone from the worktree, or a directory in its place, loses nothing.
+fn loss_of(
+    ctx: @RepoContext,
+    head: @Vec<Flat>,
+    entry: @IndexEntry,
+    cached: bool
+) -> Result<Option<Loss>, RmError>
+    let abs: String = path_join(ctx.worktree(), entry.path.as_view())
+    let st: FileStat = match file_stat(abs.as_view())
+        Ok(value) => value
+        Err(e) =>
+            match e
+                Errno.NoEnt => return Ok(None)
+                other => return Err(RmError.Io(other))
+    if mode_is_dir(st.mode)
+        return Ok(None)
+    let local: bool = differs_from_file(ctx.kind(), entry, abs.as_view(), st)?
+    let staged: bool = differs_from_head(head, entry)
+    if local and staged
+        if cached and entry.intent_to_add
+            return Ok(None)
+        return Ok(Some(Loss.StagedBoth))
+    if cached
+        return Ok(None)
+    if staged
+        return Ok(Some(Loss.Staged))
+    if local
+        return Ok(Some(Loss.Local))
+    Ok(None)
+
+# True when the path at `i` also has a merge stage. The entries are in
+# path-then-stage order, so its other stages are its neighbours.
+fn is_unmerged(entries: @Vec<IndexEntry>, i: i64) -> bool
+    let path: StrView = entries[i].path.as_view()
+    if i > 0 and entries[i - 1].path.as_view().eq(path)
+        return true
+    i + 1 < entries.len() and entries[i + 1].path.as_view().eq(path)
+
+# Every chosen path that would lose something, grouped as git reports them.
+fn check_losses(
+    ctx: @RepoContext,
+    entries: @Vec<IndexEntry>,
+    chosen: @Vec<bool>,
+    cached: bool
+) -> Result<Refusal, RmError>
+    var refusal: Refusal = Refusal {
+        staged_both: vec_new<String>(),
+        staged: vec_new<String>(),
+        local: vec_new<String>(),
+    }
+    let head: Vec<Flat> = head_files()?
+    for i in 0..entries.len()
+        if chosen[i] and entries[i].stage == 0 and not is_unmerged(entries, i)
+            match loss_of(ctx, @head, @entries[i], cached)?
+                Some(loss) => refusal.add(loss, entries[i].path.as_view())
+                None => pass
+    Ok(refusal)
+
+# Remove `rel`'s file, then each parent directory it leaves empty.
+fn remove_from_worktree(worktree: StrView, rel: StrView) -> Result<(), RmError>
+    let abs: String = path_join(worktree, rel)
+    match unlink(abs.as_view())
+        Ok(_) => pass
+        Err(e) =>
+            match e
+                Errno.NoEnt => pass
+                other => return Err(RmError.Io(other))
+    var dir: StrView = path_dirname(rel)
+    while dir.len > 0 and not dir.eq(".")
+        let path: String = path_join(worktree, dir)
+        match rmdir(path.as_view())
+            Ok(_) => dir = path_dirname(dir)
+            Err(_) => return Ok(())         # not empty: it keeps other files
+    Ok(())
+
+impl RmRequest
+    # The request `rm`'s arguments make; None for a usage error.
+    pub fn parse(args: Span<StrView>) -> Option<RmRequest>
+        var request: RmRequest = RmRequest {
+            paths: vec_new<StrView>(),
+            cached: false,
+            recursive: false,
+            force: false,
+            quiet: false,
+        }
+        var options_done: bool = false
+        for arg in args
+            if options_done
+                request.paths.push(arg)
+            else if arg.eq("--")
+                options_done = true
+            else if arg.eq("-r")
+                request.recursive = true
+            else if arg.eq("--cached")
+                request.cached = true
+            else if arg.eq("-f") or arg.eq("--force")
+                request.force = true
+            else if arg.eq("-q") or arg.eq("--quiet")
+                request.quiet = true
+            else if arg.starts_with("-")
+                return None
+            else
+                request.paths.push(arg)
+        if request.paths.len() == 0
+            return None
+        Some(request)
+
+    # Remove what the request names. Ok is the `rm '<path>'` lines git
+    # prints, empty when quiet.
+    pub fn run(self: @RmRequest) -> Result<String, RmError>
+        if self.paths.len() == 0
+            return Err(RmError.NoPaths)
+        let ctx: RepoContext = match open_context()
+            Ok(value) => value
+            Err(e) => return Err(RmError.Ctx(e))
+        let cwd_rel: String = match cwd_relative(ctx.worktree())
+            Some(value) => value
+            None => return Err(RmError.Path(PathspecError.OutsideWorktree))
+        let old: Index = match ctx.load_index()
+            Ok(value) => value
+            Err(e) => return Err(RmError.Ctx(e))
+        let entries: Vec<IndexEntry> = copy_entries(@old)
+
+        var chosen: Vec<bool> = vec_new<bool>()
+        for _ in 0..entries.len()
+            chosen.push(false)
+        for i in 0..self.paths.len()
+            let arg: StrView = self.paths.get(i)
+            let rel: String = match worktree_relative(cwd_rel.as_view(), arg)
+                Ok(value) => value
+                Err(e) => return Err(RmError.Path(e))
+            select(@entries, rel.as_view(), arg, self.recursive, @&chosen)?
+
+        if not self.force
+            let refusal: Refusal = check_losses(@ctx, @entries, @chosen, self.cached)?
+            if not refusal.is_empty()
+                return Err(RmError.Refused(refusal))
+
+        var kept: Vec<IndexEntry> = vec_new<IndexEntry>()
+        var removed: Vec<String> = vec_new<String>()
+        for i in 0..entries.len()
+            let path: StrView = entries[i].path.as_view()
+            if not chosen[i]
+                kept.push(entries[i].copy())
+            else if removed.len() == 0 or not removed[removed.len() - 1].as_view().eq(path)
+                removed.push(string_from(path))
+
+        var lines: String = string_new()
+        for i in 0..removed.len()
+            if not self.quiet
+                format_into(@&lines, "rm '{removed[i].as_view()}'\n")
+            if not self.cached
+                remove_from_worktree(ctx.worktree(), removed[i].as_view())?
+        match save_entries(@ctx, @old, @kept)
+            Ok(_) => Ok(lines)
+            Err(e) => Err(RmError.Ctx(e))

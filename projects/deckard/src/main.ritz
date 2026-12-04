@@ -12,7 +12,7 @@ import ritzlib.strview { StrView }
 import lib.deckard { version_line }
 import lib.object.id { ObjectId }
 
-import src.cmd_add { run_add }
+import src.cmd_add { StageMode, run_add }
 import src.cmd_branch { run_branch_command }
 import src.cmd_cat_file { BatchMode, CatFileError, CatMode, run_cat_file }
 import src.cmd_checkout { SwitchTarget, restore_paths }
@@ -27,6 +27,8 @@ import src.cmd_log { run_log_command }
 import src.cmd_show { run_show_command }
 import src.cmd_status { run_status }
 import src.cmd_tag { run_tag_command }
+import src.cmd_init { InitRequest }
+import src.cmd_rm { RmError, RmRequest }
 
 const EXIT_ABSENT: i32 = 1
 const EXIT_FATAL: i32 = 128
@@ -34,9 +36,9 @@ const EXIT_USAGE: i32 = 129
 
 const USAGE_HEAD: StrView = "usage: deckard [-C <dir>] <command> [<args>]\n"
 const USAGE_COMMANDS: StrView = "\ncommands:\n"
-const USAGE_ADD: StrView = "  add <path>...                     stage working-tree changes\n"
+const USAGE_ADD: StrView = "  add [-N] <path>...                stage working-tree changes\n"
 const USAGE_STATUS: StrView = "  status [--short]                 show changes as git status does\n"
-const USAGE_COMMIT: StrView = "  commit -m <msg> | -F <file>|- [--allow-empty] [--amend]\n"
+const USAGE_COMMIT: StrView = "  commit [-m <msg> | -F <file>|-] [--allow-empty] [--amend]\n"
 const USAGE_HASH: StrView = "  hash-object [-w] [--stdin|--stdin-paths] [<file>...]\n"
 const USAGE_CAT: StrView = "  cat-file (-t|-s|-e|-p) <obj>      show one object\n"
 const USAGE_CAT_BATCH: StrView = "  cat-file (--batch|--batch-check) [--batch-all-objects]\n"
@@ -50,6 +52,8 @@ const USAGE_BRANCH: StrView = "  branch [<name> [<start>] | -d|-D <name>... | -m
 const USAGE_TAG: StrView = "  tag [[-a] [-m <msg>] <name> [<object>] | -d <name>... | -l]\n"
 const USAGE_CHECKOUT: StrView = "  checkout (<branch>|<commit>|-b <new> [<start>]|-- <path>...)\n"
 const USAGE_SWITCH: StrView = "  switch (<branch>|-c <new> [<start>]|--detach <commit>)\n"
+const USAGE_INIT: StrView = "  init [-q] [-b <branch>] [<dir>]  create an empty repository\n"
+const USAGE_RM: StrView = "  rm [-r] [--cached] [-f] [-q] <path>...  remove from the index\n"
 
 fn usage() -> i32
     eprints(USAGE_HEAD)
@@ -70,6 +74,8 @@ fn usage() -> i32
     eprints(USAGE_TAG)
     eprints(USAGE_CHECKOUT)
     eprints(USAGE_SWITCH)
+    eprints(USAGE_INIT)
+    eprints(USAGE_RM)
     EXIT_USAGE
 
 fn help() -> i32
@@ -91,6 +97,8 @@ fn help() -> i32
     prints(USAGE_TAG)
     prints(USAGE_CHECKOUT)
     prints(USAGE_SWITCH)
+    prints(USAGE_INIT)
+    prints(USAGE_RM)
     0
 
 fn fatal_text(message: String) -> i32
@@ -347,8 +355,9 @@ fn run_fsck_command(args: Span<StrView>, start: i64) -> i32
         Ok(report) => print_report(@report, dangling)
         Err(e) => fatal_text(e.describe())
 
-# `add <path>...`: every argument is a path; no option is accepted yet.
+# `add [-N|--intent-to-add] <path>...`.
 fn run_add_command(args: Span<StrView>, start: i64) -> i32
+    var mode: StageMode = StageMode.Content
     var paths: Vec<StrView> = vec_new<StrView>()
     var options_done: bool = false
     var at: i64 = start
@@ -358,12 +367,14 @@ fn run_add_command(args: Span<StrView>, start: i64) -> i32
             paths.push(arg)
         else if arg.eq("--")
             options_done = true
+        else if arg.eq("-N") or arg.eq("--intent-to-add")
+            mode = StageMode.IntentToAdd
         else if arg.starts_with("-")
             return usage()
         else
             paths.push(arg)
         at += 1
-    match run_add(span_from_vec<StrView>(@paths))
+    match run_add(span_from_vec<StrView>(@paths), mode)
         Ok(_) => 0
         Err(e) => fatal_text(e.describe())
 
@@ -384,42 +395,12 @@ fn run_status_command(args: Span<StrView>, start: i64) -> i32
             0
         Err(e) => fatal_text(e.describe())
 
-# `commit -m <msg>... | -F <file>|- [--allow-empty] [--amend]`.
+# `commit [-m <msg>... | -F <file>|-] [--allow-empty] [--amend]`; with no
+# message the editor writes one.
 fn run_commit_command(args: Span<StrView>, start: i64) -> i32
-    var messages: Vec<StrView> = vec_new<StrView>()
-    var file: Option<StrView> = None
-    var allow_empty: bool = false
-    var amend: bool = false
-    var at: i64 = start
-    while at < args.len
-        let arg: StrView = args.get(at)
-        if arg.eq("-m")
-            if at + 1 >= args.len
-                return usage()
-            messages.push(args.get(at + 1))
-            at += 2
-        else if arg.eq("-F")
-            if at + 1 >= args.len
-                return usage()
-            file = Some(args.get(at + 1))
-            at += 2
-        else if arg.eq("--allow-empty")
-            allow_empty = true
-            at += 1
-        else if arg.eq("--amend")
-            amend = true
-            at += 1
-        else
-            return usage()
-
-    if messages.len() == 0 and file.is_none() and not amend
-        return usage()
-    let request: CommitRequest = CommitRequest {
-        messages: messages,
-        file: file,
-        allow_empty: allow_empty,
-        amend: amend,
-    }
+    let request: CommitRequest = match CommitRequest.parse(args.from(start))
+        Some(value) => value
+        None => return usage()
     match request.run()
         Ok(out) =>
             prints(out.line())
@@ -430,7 +411,40 @@ fn run_commit_command(args: Span<StrView>, start: i64) -> i32
                     prints("nothing to commit, working tree clean\n")
                     EXIT_ABSENT
                 CommitCmdError.EmptyMessage =>
-                    eprint("fatal: aborting commit due to empty commit message\n")
+                    eprint("Aborting commit due to empty commit message.\n")
+                    EXIT_ABSENT
+                CommitCmdError.Editor(failure) =>
+                    eprints(failure.describe().as_view())
+                    eprint("Please supply the message using either -m or -F option.\n")
+                    EXIT_ABSENT
+                other => fatal_text(other.describe())
+
+# `init [-q] [-b <branch> | --initial-branch=<branch>] [<directory>]`.
+fn run_init_command(args: Span<StrView>, start: i64) -> i32
+    let request: InitRequest = match InitRequest.parse(args.from(start))
+        Some(value) => value
+        None => return usage()
+    match request.run()
+        Ok(done) =>
+            if not request.quiet
+                prints(done.line().as_view())
+            0
+        Err(e) => fatal_text(e.describe())
+
+# `rm [-r] [--cached] [-f] [-q] [--] <path>...`. A refusal is git's
+# `error:` lines and exit 1; anything else is fatal.
+fn run_rm_command(args: Span<StrView>, start: i64) -> i32
+    let request: RmRequest = match RmRequest.parse(args.from(start))
+        Some(value) => value
+        None => return usage()
+    match request.run()
+        Ok(lines) =>
+            prints(lines.as_view())
+            0
+        Err(e) =>
+            match e
+                RmError.Refused(refusal) =>
+                    eprints(refusal.describe().as_view())
                     EXIT_ABSENT
                 other => fatal_text(other.describe())
 
@@ -559,4 +573,8 @@ pub fn main(args: Span<StrView>) -> i32
         return run_checkout_command(args, at + 1)
     if command.eq("switch")
         return run_switch_command(args, at + 1)
+    if command.eq("init")
+        return run_init_command(args, at + 1)
+    if command.eq("rm")
+        return run_rm_command(args, at + 1)
     usage()

@@ -1,0 +1,98 @@
+# editor: run the user's editor on a file, as git does for a commit message.
+#
+# The editor is chosen in git's order: `GIT_EDITOR`, `core.editor`, `VISUAL`
+# unless the terminal is dumb, `EDITOR`, then `vi` unless the terminal is
+# dumb. The command is split into words by POSIX shell rules, the file is
+# appended as its last argument, and it runs with this process's terminal.
+# The editor `:` means "leave the file as it is" and runs nothing.
+
+import ritzlib.command { Child, Command, command, find_command }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
+import ritzlib.shlex { split }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigSet }
+
+const DEFAULT_EDITOR: StrView = "vi"
+const NO_EDIT: StrView = ":"
+const DUMB_TERMINAL: StrView = "dumb"
+
+# Why the editor did not produce a file to read back.
+pub enum EditorError
+    DumbTerminal                # no editor is set and the terminal is dumb
+    Unstartable(String)         # the command did not split or does not run
+    Failed(String)              # the editor exited with a failure
+
+impl EditorError
+    # git's `error:` line for the failure.
+    pub fn describe(self: EditorError) -> String
+        var out: String = string_new()
+        match self
+            DumbTerminal =>
+                format_into(@&out, "error: Terminal is dumb, but EDITOR unset\n")
+            Unstartable(editor) =>
+                format_into(@&out, "error: unable to start editor '{editor.as_view()}'\n")
+            Failed(editor) =>
+                let name: StrView = editor.as_view()
+                format_into(@&out, "error: there was a problem with the editor '{name}'\n")
+        out
+
+# True when `TERM` is unset or `dumb`, as git judges a terminal.
+fn terminal_is_dumb() -> bool
+    match env_get("TERM")
+        Some(term) => term.eq(DUMB_TERMINAL)
+        None => true
+
+# The editor command git would run, or None on a dumb terminal with no
+# editor set. `config` supplies `core.editor`; the view borrows it or the
+# environment.
+pub fn choose_editor(config: @ConfigSet) -> Option<StrView>
+    match env_get("GIT_EDITOR")
+        Some(value) => return Some(value)
+        None => pass
+    match config.get_string("core.editor")
+        Some(value) => return Some(value)
+        None => pass
+    let dumb: bool = terminal_is_dumb()
+    if not dumb
+        match env_get("VISUAL")
+            Some(value) => return Some(value)
+            None => pass
+    match env_get("EDITOR")
+        Some(value) => return Some(value)
+        None => pass
+    if dumb
+        return None
+    Some(DEFAULT_EDITOR)
+
+# Run `editor` on the file at `path` and wait for it to exit.
+pub fn edit_file(editor: StrView, path: StrView) -> Result<(), EditorError>
+    if editor.eq(NO_EDIT)
+        return Ok(())
+    let words: Vec<String> = match split(editor)
+        Ok(value) => value
+        Err(_) => return Err(EditorError.Unstartable(string_from(editor)))
+    if words.len() == 0
+        return Err(EditorError.Unstartable(string_from(editor)))
+    let program: String = match find_command(words[0].as_view())
+        Some(found) => found
+        None => return Err(EditorError.Unstartable(string_from(editor)))
+    var argv: Vec<StrView> = vec_new<StrView>()
+    for i in 0..words.len()
+        argv.push(words[i].as_view())
+    argv.push(path)
+    let cmd: Command = command(program.as_view(), span_from_vec<StrView>(@argv))
+    var child: Child = match cmd.spawn()
+        Ok(value) => value
+        Err(_) => return Err(EditorError.Unstartable(string_from(editor)))
+    match child.wait()
+        Ok(code) =>
+            if code != 0
+                return Err(EditorError.Failed(string_from(editor)))
+            Ok(())
+        Err(_) => Err(EditorError.Failed(string_from(editor)))

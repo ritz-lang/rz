@@ -1,0 +1,123 @@
+# cmd_init: `deckard init [-q] [-b <branch>] [<directory>]`.
+#
+# lib.repo creates the repository; this file picks the branch and reports
+# the result as git does. The branch is `-b`/`--initial-branch`, else the
+# global `init.defaultBranch`, else git's `master`. A directory that already
+# holds a `.git` is reinitialised, which changes nothing here.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { is_dir, path_join, real_path }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigError, ConfigSet }
+import lib.repo { InitError, init_repository }
+
+import src.cmd_repo { load_global_config }
+
+const DEFAULT_BRANCH: StrView = "master"
+const DEFAULT_BRANCH_KEY: StrView = "init.defaultBranch"
+const GIT_ENTRY: StrView = ".git"
+const HERE: StrView = "."
+const BRANCH_OPTION: StrView = "--initial-branch="
+const INITIALIZED: StrView = "Initialized empty"
+const REINITIALIZED: StrView = "Reinitialized existing"
+
+# Why `init` could not create the repository.
+pub enum InitCmdError
+    Config(ConfigError)         # the global config could not be read
+    InvalidBranch(String)       # not a name git accepts under `refs/heads/`
+    AlreadyRepository           # the directory is inside another repository
+    Io(Errno)                   # a directory or file could not be created
+
+impl InitCmdError
+    # One sentence naming the failure, for a command's fatal message.
+    pub fn describe(self: InitCmdError) -> String
+        var out: String = string_new()
+        match self
+            Config(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            InvalidBranch(name) =>
+                format_into(@&out, "invalid initial branch name: '{name.as_view()}'")
+            AlreadyRepository =>
+                format_into(@&out, "already inside a git repository")
+            Io(e) =>
+                format_into(@&out, "{e.message()}")
+        out
+
+# What the command line asked `init` for. The views borrow argv.
+pub struct InitRequest
+    branch: Option<StrView>
+    directory: Option<StrView>
+    quiet: bool                 # print no `Initialized` line
+
+# What `init` did, for the line git prints.
+pub struct InitOutcome
+    git_dir: String             # the new `.git`, as an absolute path
+    reinitialized: bool
+
+impl InitOutcome
+    # git's `Initialized empty ...` or `Reinitialized existing ...` line.
+    pub fn line(self: @InitOutcome) -> String
+        var out: String = string_new()
+        let verb: StrView = if self.reinitialized then REINITIALIZED else INITIALIZED
+        format_into(@&out, "{verb} Git repository in {self.git_dir.as_view()}/\n")
+        out
+
+impl InitRequest
+    # The request `init`'s arguments make; None for a usage error.
+    pub fn parse(args: Span<StrView>) -> Option<InitRequest>
+        var request: InitRequest = InitRequest { branch: None, directory: None, quiet: false }
+        var at: i64 = 0
+        while at < args.len
+            let arg: StrView = args.get(at)
+            if arg.eq("-q") or arg.eq("--quiet")
+                request.quiet = true
+            else if arg.eq("-b") or arg.eq("--initial-branch")
+                if at + 1 >= args.len
+                    return None
+                request.branch = Some(args.get(at + 1))
+                at += 1
+            else if arg.starts_with(BRANCH_OPTION)
+                request.branch = Some(arg.skip(BRANCH_OPTION.len))
+            else if arg.starts_with("-") or request.directory.is_some()
+                return None
+            else
+                request.directory = Some(arg)
+            at += 1
+        Some(request)
+
+    # Create the repository, or find the one already there.
+    pub fn run(self: @InitRequest) -> Result<InitOutcome, InitCmdError>
+        let dir: StrView = self.directory.unwrap_or(HERE)
+        let existing: String = path_join(dir, GIT_ENTRY)
+        if is_dir(existing.as_view())
+            return outcome(dir, true)
+        let config: ConfigSet = match load_global_config()
+            Ok(value) => value
+            Err(e) => return Err(InitCmdError.Config(e))
+        let configured: StrView = config.get_string(DEFAULT_BRANCH_KEY).unwrap_or(DEFAULT_BRANCH)
+        let branch: StrView = self.branch.unwrap_or(configured)
+        match init_repository(dir, branch)
+            Ok(_) => outcome(dir, false)
+            Err(e) =>
+                match e
+                    InitError.InvalidBranch(name) =>
+                        Err(InitCmdError.InvalidBranch(string_from(name)))
+                    InitError.AlreadyRepository => Err(InitCmdError.AlreadyRepository)
+                    InitError.Io(errno) => Err(InitCmdError.Io(errno))
+
+# The outcome for the repository in `dir`, named by its real path as git
+# names it.
+fn outcome(dir: StrView, reinitialized: bool) -> Result<InitOutcome, InitCmdError>
+    let real: String = match real_path(dir)
+        Ok(value) => value
+        Err(e) => return Err(InitCmdError.Io(e))
+    Ok(InitOutcome {
+        git_dir: path_join(real.as_view(), GIT_ENTRY),
+        reinitialized: reinitialized,
+    })

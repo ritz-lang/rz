@@ -1,10 +1,13 @@
-# cmd_commit: `deckard commit -m <msg> | -F <file>|- [--allow-empty] [--amend]`.
+# cmd_commit: `deckard commit [-m <msg> | -F <file>|-] [--allow-empty] [--amend]`.
 #
 # The index becomes a tree through tree_build, the tree becomes a commit with
 # the author and committer git resolved (environment first, then config), and
 # the branch HEAD names is moved through the refs store's lockfile and
 # compare-and-swap path. A root commit has no parent; `--amend` replaces the
 # current commit, keeping its parents and author.
+#
+# With no -m or -F, the message comes from the editor, through
+# src.commit_message. `--amend` with no message keeps the commit's own.
 #
 # A commit whose tree equals its parent's is refused unless `--allow-empty`,
 # and an empty message is refused, as git does. Dates honour
@@ -43,6 +46,9 @@ import src.cmd_repo {
     open_context,
     short_ref_name,
 }
+import src.cmd_status { StatusCmdError }
+import src.commit_message { EditError, edit_message }
+import src.editor { EditorError }
 import src.ident { IdentError, IdentRole, Identity, now_date }
 import src.message { Cleanup, cleanup_message, join_paragraphs }
 
@@ -65,6 +71,8 @@ pub enum CommitCmdError
     Detached                    # committing on a detached HEAD
     EmptyMessage                # the cleaned message has no text
     NothingToCommit             # the tree is the parent's
+    Editor(EditorError)         # the editor did not run or failed
+    Status(StatusCmdError)      # the template's status could not be read
 
 impl CommitCmdError
     # One sentence naming the failure, for a command's fatal message.
@@ -102,6 +110,12 @@ impl CommitCmdError
                 format_into(@&out, "aborting commit due to empty commit message")
             NothingToCommit =>
                 format_into(@&out, "nothing to commit, working tree clean")
+            Editor(e) =>
+                let inner: String = e.describe()
+                out.push_str(inner.as_view())
+            Status(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
         out
 
 # What the command line asked `commit` to do. The views borrow argv, which
@@ -151,6 +165,27 @@ fn gather_message(request: @CommitRequest, fallback: StrView) -> Result<String, 
     if request.messages.len() > 0
         return Ok(join_paragraphs(@request.messages))
     Ok(string_from(fallback))
+
+# The commit error an editor round trip's failure is.
+fn edit_failure(e: EditError) -> CommitCmdError
+    match e
+        EditError.Io(errno) => CommitCmdError.Io(errno)
+        EditError.Editor(failure) => CommitCmdError.Editor(failure)
+        EditError.Status(why) => CommitCmdError.Status(why)
+
+# The cleaned message: from the editor when the request carries none.
+# `fallback` is the amended commit's message.
+fn compose_message(request: @CommitRequest, ctx: @RepoContext, fallback: StrView,
+                   config: @ConfigSet, author: @Identity,
+                   committer: @Identity) -> Result<String, CommitCmdError>
+    if request.wants_editor()
+        let author_ident: String = author.ident_line()
+        let committer_ident: String = committer.ident_line()
+        return match edit_message(ctx, config, author_ident.as_view(), committer_ident.as_view())
+            Ok(edited) => Ok(cleanup_message(edited.as_view(), Cleanup.Strip))
+            Err(e) => Err(edit_failure(e))
+    let given: String = gather_message(request, fallback)?
+    Ok(cleanup_message(given.as_view(), Cleanup.Whitespace))
 
 # The first line of a message.
 fn first_line(text: StrView) -> StrView
@@ -297,6 +332,40 @@ fn open_repository(request: @CommitRequest) -> Result<Setup, CommitCmdError>
     })
 
 impl CommitRequest
+    # The request `commit`'s arguments make; None for a usage error.
+    pub fn parse(args: Span<StrView>) -> Option<CommitRequest>
+        var request: CommitRequest = CommitRequest {
+            messages: vec_new<StrView>(),
+            file: None,
+            allow_empty: false,
+            amend: false,
+        }
+        var at: i64 = 0
+        while at < args.len
+            let arg: StrView = args.get(at)
+            if arg.eq("-m") or arg.eq("-F")
+                if at + 1 >= args.len
+                    return None
+                let value: StrView = args.get(at + 1)
+                if arg.eq("-m")
+                    request.messages.push(value)
+                else
+                    request.file = Some(value)
+                at += 1
+            else if arg.eq("--allow-empty")
+                request.allow_empty = true
+            else if arg.eq("--amend")
+                request.amend = true
+            else
+                return None
+            at += 1
+        Some(request)
+
+    # True when the message must come from the editor: no -m, no -F, and
+    # not an amend, which keeps the commit's own message.
+    fn wants_editor(self: @CommitRequest) -> bool
+        self.messages.len() == 0 and self.file.is_none() and not self.amend
+
     # Build the tree, commit object and ref move this request describes.
     pub fn run(self: @CommitRequest) -> Result<CommitOutcome, CommitCmdError>
         commit_request(self)
@@ -321,12 +390,6 @@ fn commit_request(request: @CommitRequest) -> Result<CommitOutcome, CommitCmdErr
     let user_config: ConfigSet = match load_user_config(setup.ctx.git_dir())
         Ok(value) => value
         Err(e) => return Err(CommitCmdError.Config(e))
-    let fallback: StrView = setup.previous.message.as_view()
-    let raw_message: String = gather_message(request, fallback)?
-    let message: String = cleanup_message(raw_message.as_view(), Cleanup.Whitespace)
-    if message.len() == 0 and not request.amend
-        return Err(CommitCmdError.EmptyMessage)
-
     var parents: Vec<ObjectId> = vec_new<ObjectId>()
     if request.amend
         for i in 0..setup.previous.parents.len()
@@ -344,6 +407,11 @@ fn commit_request(request: @CommitRequest) -> Result<CommitOutcome, CommitCmdErr
     if not request.amend
         author = resolve_identity(@user_config, IdentRole.Author)?
     let committer: Identity = resolve_identity(@user_config, IdentRole.Committer)?
+
+    let message: String = compose_message(request, @setup.ctx,
+        setup.previous.message.as_view(), @user_config, @author, @committer)?
+    if message.len() == 0 and not request.amend
+        return Err(CommitCmdError.EmptyMessage)
 
     let parent_span: [ObjectId] = span_from_vec<ObjectId>(@parents)
     let fields: CommitFields = CommitFields.new(

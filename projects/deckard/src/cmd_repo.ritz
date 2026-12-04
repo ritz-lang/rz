@@ -1,6 +1,6 @@
 # cmd_repo: the repository facts a command opens once and shares.
 #
-# `add`, `status` and `commit` all need the same four things: the `.git`
+# `add`, `rm`, `status` and `commit` all need the same four things: the `.git`
 # directory, the worktree root above it, the object hash kind and the
 # repository config. They also need the one read and the one atomic write of
 # `.git/index`. This module owns those seams so no command grows a private
@@ -21,7 +21,7 @@ import ritzlib.fs {
     rename,
     unlink,
 }
-import ritzlib.gvec { Vec }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_get }
 import ritzlib.result { Result }
@@ -39,6 +39,7 @@ import lib.config {
 }
 import lib.index { Index, index_new }
 import lib.index_io { IndexError }
+import lib.index_path { validate_path }
 import lib.object.id { HashKind, ObjectId }
 import lib.repo { RepoError, discover_git_dir_here }
 
@@ -170,10 +171,10 @@ fn read_hash_kind(config: @ConfigSet) -> Result<HashKind, CtxError>
                 Err(CtxError.UnknownObjectFormat(string_from(value)))
         None => Ok(HashKind.Sha1)
 
-# The config an identity lookup sees: system, global, then repository, as git
-# layers them. `GIT_CONFIG_NOSYSTEM` disables the system file and
+# The config outside any repository: system, then global, as git layers
+# them. `GIT_CONFIG_NOSYSTEM` disables the system file and
 # `GIT_CONFIG_GLOBAL` replaces the user's global files.
-pub fn load_user_config(git_dir: StrView) -> Result<ConfigSet, ConfigError>
+pub fn load_global_config() -> Result<ConfigSet, ConfigError>
     var set: ConfigSet = config_set_new()
     match env_get("GIT_CONFIG_NOSYSTEM")
         Some(_) => pass
@@ -189,9 +190,54 @@ pub fn load_user_config(git_dir: StrView) -> Result<ConfigSet, ConfigError>
             let globals: Vec<String> = global_config_paths()
             for i in 0..globals.len()
                 set.load_optional(ConfigLevel.Global, globals[i].as_view())?
+    Ok(set)
+
+# The config an identity lookup sees: the global config, then the
+# repository's.
+pub fn load_user_config(git_dir: StrView) -> Result<ConfigSet, ConfigError>
+    var set: ConfigSet = load_global_config()?
     let repo: String = path_join(git_dir, CONFIG_FILE)
     set.load_optional(ConfigLevel.Repo, repo.as_view())?
     Ok(set)
+
+# Why a command-line path names no place inside the worktree.
+pub enum PathspecError
+    OutsideWorktree             # absolute, or a `..` that leaves the worktree
+    UnsafePath(String)          # not a path the index may hold
+
+# `arg`, given relative to `cwd_rel` (the current directory below the
+# worktree root), as a worktree-relative path: "." components dropped and
+# ".." resolved. "" names the worktree root.
+pub fn worktree_relative(cwd_rel: StrView, arg: StrView) -> Result<String, PathspecError>
+    if arg.len > 0 and arg.get(0) == SLASH
+        return Err(PathspecError.OutsideWorktree)
+    var parts: Vec<String> = vec_new<String>()
+    var combined: String = string_from(cwd_rel)
+    if cwd_rel.len > 0
+        combined.push(SLASH)
+    combined.push_str(arg)
+    var rest: StrView = combined.as_view()
+    while rest.len > 0
+        let slash: i64 = rest.find_byte(SLASH)
+        let component: StrView = rest.take(slash)
+        if component.len > 0 and not component.eq(".")
+            if component.eq("..")
+                if parts.len() == 0
+                    return Err(PathspecError.OutsideWorktree)
+                parts.remove_at(parts.len() - 1)
+            else
+                parts.push(string_from(component))
+        if slash >= rest.len
+            break
+        rest = rest.skip(slash + 1)
+    var out: String = string_new()
+    for i in 0..parts.len()
+        if i > 0
+            out.push(SLASH)
+        out.push_str(parts[i].as_view())
+    if out.len() > 0 and not validate_path(out.as_view())
+        return Err(PathspecError.UnsafePath(out))
+    Ok(out)
 
 # The current directory's path below the worktree root, "" at the root, or
 # None when the command is running outside it.

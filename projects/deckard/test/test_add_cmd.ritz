@@ -4,10 +4,14 @@
 # reads the resulting index with `git ls-files -s`: the blob IDs, modes and
 # paths must be what git would have written. Ignore rules, modifications and
 # a vanished tracked path are covered, and the unresolved-path failure.
+# `add -N` must leave an index byte-identical to git's, and status and
+# commit must treat its intent-to-add entries as git does.
 
 import ritzlib.fs {
+    chmod,
     mkdir,
     path_join,
+    read_file,
     remove_dir_all,
     symlink,
     unlink,
@@ -253,4 +257,133 @@ fn test_add_refuses_a_path_outside_the_worktree() -> i32
     let out2: Captured = deckard_run(root.as_view(), @absolute, @env)
     assert out2.status.exit_code == 128, "an absolute path is fatal"
     remove_dir_all(root.as_view())
+    0
+
+# `root/.git/index` as text, for a byte comparison.
+[[test_helper]]
+fn index_bytes(root: StrView) -> String
+    let path: String = path_join(root, ".git/index")
+    match read_file(path.as_view())
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the index reads"
+            string_new()
+
+# The same files in a fresh repository: a.txt, an executable run.sh and
+# sub/b.txt.
+[[test_helper]]
+fn intent_repo(suffix: StrView) -> String
+    let root: String = fresh_repo(suffix)
+    put(root.as_view(), "a.txt", "hello\n")
+    put(root.as_view(), "run.sh", "#!/bin/sh\n")
+    let script: String = path_join(root.as_view(), "run.sh")
+    match chmod(script.as_view(), 493)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the script is made executable"
+    let sub: String = path_join(root.as_view(), "sub")
+    match mkdir(sub.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch subdirectory is created"
+    put(root.as_view(), "sub/b.txt", "b\n")
+    root
+
+[[test]]
+fn test_add_intent_to_add_writes_gits_index_bytes() -> i32
+    let env: [9]StrView = git_env()
+    let ours: String = intent_repo("intent-d")
+    let theirs: String = intent_repo("intent-g")
+    let add: [5]StrView = ["add", "-N", "a.txt", "run.sh", "sub"]
+    let staged: Captured = deckard_run(ours.as_view(), @add, @env)
+    assert staged.status.exit_code == 0, "add -N succeeds"
+    git_run(theirs.as_view(), @add, @env)
+    let mine: String = index_bytes(ours.as_view())
+    let gits: String = index_bytes(theirs.as_view())
+    assert mine.as_view().eq(gits.as_view()), "the index is byte-identical to git's"
+    let objects: [2]StrView = ["count-objects", "-v"]
+    let counted: Captured = git_run(ours.as_view(), @objects, @env)
+    assert buf_contains(counted.output(), "count: 0\n".as_bytes()), "no blob is written"
+    remove_dir_all(ours.as_view())
+    remove_dir_all(theirs.as_view())
+    0
+
+[[test]]
+fn test_add_intent_to_add_leaves_a_tracked_file_alone() -> i32
+    let root: String = fresh_repo("intent-tracked")
+    let env: [9]StrView = git_env()
+    put(root.as_view(), "a.txt", "hello\n")
+    let add: [2]StrView = ["add", "a.txt"]
+    deckard_run(root.as_view(), @add, @env)
+    put(root.as_view(), "a.txt", "changed\n")
+    let intent: [3]StrView = ["add", "-N", "a.txt"]
+    let out: Captured = deckard_run(root.as_view(), @intent, @env)
+    assert out.status.exit_code == 0, "add -N on a tracked file succeeds"
+    let listed: [3]StrView = ["ls-files", "-s", "a.txt"]
+    let shown: Captured = git_run(root.as_view(), @listed, @env)
+    assert buf_eq(shown.output(), HELLO_LINE.as_bytes()), "the staged blob is kept"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_add_after_intent_to_add_stages_the_file_and_drops_version_3() -> i32
+    let env: [9]StrView = git_env()
+    let root: String = fresh_repo("intent-then-add")
+    put(root.as_view(), "a.txt", "hello\n")
+    let intent: [3]StrView = ["add", "-N", "a.txt"]
+    deckard_run(root.as_view(), @intent, @env)
+    let marked: String = index_bytes(root.as_view())
+    assert marked.as_view().get(7) == 3, "an intent-to-add entry needs version 3"
+    let add: [2]StrView = ["add", "a.txt"]
+    deckard_run(root.as_view(), @add, @env)
+    let listed: [3]StrView = ["ls-files", "-s", "a.txt"]
+    let shown: Captured = git_run(root.as_view(), @listed, @env)
+    assert buf_eq(shown.output(), HELLO_LINE.as_bytes()), "the blob is staged"
+    let plain: String = index_bytes(root.as_view())
+    assert plain.as_view().get(7) == 2, "git writes version 2 once no entry needs 3"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_status_and_commit_treat_intent_to_add_as_git_does() -> i32
+    let env: [9]StrView = git_env()
+    let ours: String = fresh_repo("intent-status-d")
+    let theirs: String = fresh_repo("intent-status-g")
+    put(ours.as_view(), "a.txt", "hello\n")
+    put(theirs.as_view(), "a.txt", "hello\n")
+    put(ours.as_view(), "n.txt", "new\n")
+    put(theirs.as_view(), "n.txt", "new\n")
+    put(ours.as_view(), "z.txt", "z\n")
+    put(theirs.as_view(), "z.txt", "z\n")
+    let add: [3]StrView = ["add", "a.txt", "z.txt"]
+    deckard_run(ours.as_view(), @add, @env)
+    git_run(theirs.as_view(), @add, @env)
+    let intent: [3]StrView = ["add", "-N", "n.txt"]
+    deckard_run(ours.as_view(), @intent, @env)
+    git_run(theirs.as_view(), @intent, @env)
+
+    let short: [2]StrView = ["status", "--short"]
+    let mine: Captured = deckard_run(ours.as_view(), @short, @env)
+    let gits: Captured = git_run(theirs.as_view(), @short, @env)
+    assert buf_eq(mine.output(), gits.output()), "status shows ` A` as git does"
+
+    let commit: [3]StrView = ["commit", "-m", "base"]
+    let made: Captured = deckard_run(ours.as_view(), @commit, @env)
+    assert made.status.exit_code == 0, "commit succeeds beside an intent-to-add entry"
+    let git_commit: [4]StrView = ["commit", "-q", "-m", "base"]
+    git_run(theirs.as_view(), @git_commit, @env)
+    let head: [2]StrView = ["rev-parse", "HEAD"]
+    let my_head: Captured = git_run(ours.as_view(), @head, @env)
+    let git_head: Captured = git_run(theirs.as_view(), @head, @env)
+    assert buf_eq(my_head.output(), git_head.output()), "the commit leaves the file out"
+
+    let gone: String = path_join(ours.as_view(), "n.txt")
+    let gone_git: String = path_join(theirs.as_view(), "n.txt")
+    unlink(gone.as_view())
+    unlink(gone_git.as_view())
+    let after: Captured = deckard_run(ours.as_view(), @short, @env)
+    let git_after: Captured = git_run(theirs.as_view(), @short, @env)
+    assert buf_eq(after.output(), git_after.output()), "a vanished file shows ` D`"
+    remove_dir_all(ours.as_view())
+    remove_dir_all(theirs.as_view())
     0
