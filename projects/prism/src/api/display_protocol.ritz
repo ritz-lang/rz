@@ -30,7 +30,8 @@
 # Server messages ("Server -> client"):
 #
 #   Welcome        u32 client_id, str seat
-#   CreateBuffer   u32 buffer, u32 width, u32 height, u32 stride
+#   CreateBuffer   u32 buffer, u32 width, u32 height, u32 stride,
+#                  u64 handle, u32 bytes
 #   Configure      u32 surface, u32 width, u32 height, u32 scale, u32 serial
 #   FrameCallback  u32 surface, u32 serial
 #   BufferRelease  u32 buffer
@@ -46,10 +47,14 @@
 # CreateSurface carries the client-chosen surface id: every later message
 # names a surface, and the server has no separate reply to assign one.
 # CreateBuffer is the message the transport section describes as "the buffer
-# id and geometry over the control channel"; the message list omits it.
+# id and geometry over the control channel"; the message list omits it. Its
+# `handle` is where prismd's SHM grant landed in the client's capability
+# table, the only way the client can name the object to map it, and `bytes`
+# is the object's size, a whole number of pages.
 
 import ritzlib.endian {
-    endian_read_u32_le, endian_write_u32_le,
+    endian_read_u32_le, endian_read_u64_le, endian_write_u32_le,
+    endian_write_u64_le,
 }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -68,6 +73,10 @@ pub const MOD_META: u32 = 8
 
 # The control channel's message size (docs/ARCHITECTURE_V2.md, Transport).
 pub const MAX_CONTROL_MESSAGE: i64 = 4096
+
+# The ritzlib.ipc message type a frame travels under: the frame is the
+# message's payload, `payload_len` its length.
+pub const MSG_DISPLAY: u32 = 0x5032
 
 # The longest app id, title or seat a message carries.
 pub const MAX_TEXT_BYTES: i64 = 256
@@ -204,7 +213,9 @@ pub struct CreateBuffer
     buffer: u32
     width: u32
     height: u32
-    stride: u32
+    stride: u32                 # bytes per row
+    handle: u64                 # the SHM grant, packed, in the client's table
+    bytes: u32                  # the object's size, a whole number of pages
 
 # The size and scale the compositor chose for a surface.
 pub struct Configure
@@ -281,6 +292,12 @@ impl Writer
         self.ensure(4)?
         endian_write_u32_le(self.buf, self.at, v)
         self.at += 4
+        Ok(())
+
+    fn put_u64(self: @&Writer, v: u64) -> Result<(), ProtocolError>
+        self.ensure(8)?
+        endian_write_u64_le(self.buf, self.at, v)
+        self.at += 8
         Ok(())
 
     fn put_i32(self: @&Writer, v: i32) -> Result<(), ProtocolError>
@@ -379,6 +396,8 @@ pub fn server_encode(msg: ServerMessage, out: [u8]) -> Result<i64, ProtocolError
             w.put_u32(b.width)?
             w.put_u32(b.height)?
             w.put_u32(b.stride)?
+            w.put_u64(b.handle)?
+            w.put_u32(b.bytes)?
         ServerMessage.Configure(c) =>
             w.put_u8(OP_CONFIGURE)?
             w.put_u32(c.surface)?
@@ -446,6 +465,13 @@ impl Reader
             return Err(ProtocolError.Truncated)
         let v: u32 = endian_read_u32_le(self.buf, self.at)
         self.at += 4
+        Ok(v)
+
+    fn read_u64(self: @&Reader) -> Result<u64, ProtocolError>
+        if self.at > self.buf.len - 8
+            return Err(ProtocolError.Truncated)
+        let v: u64 = endian_read_u64_le(self.buf, self.at)
+        self.at += 8
         Ok(v)
 
     fn read_i32(self: @&Reader) -> Result<i32, ProtocolError>
@@ -573,6 +599,8 @@ pub fn server_decode(frame: [u8]) -> Result<ServerMessage, ProtocolError>
                 width: r.read_u32()?,
                 height: r.read_u32()?,
                 stride: r.read_u32()?,
+                handle: r.read_u64()?,
+                bytes: r.read_u32()?,
             })
         OP_CONFIGURE =>
             ServerMessage.Configure(Configure {
