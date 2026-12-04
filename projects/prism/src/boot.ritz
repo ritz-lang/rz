@@ -13,8 +13,10 @@
 # tile through a private OSC (`vkcube`): the pane splits into the terminal and
 # the guest, the guest animates, and Ctrl-T swaps the split's orientation. A
 # client that maps the display owns the frame until that client exits. Keys
-# still reach it, as bytes on its pty. init stays PID 1 and waits on this
-# process; if it exits, the console takes the frame back.
+# still reach it, as bytes on its pty. `exit` in the last pane logs out: the
+# login comes back in this same process, which announces its pid on the
+# console at each login. init stays PID 1 and waits on this process; if it
+# exits, the console takes the frame back.
 #
 # Input has two sources. With an input device (a virtio keyboard, or the
 # PS/2 keyboard, whose every key the kernel posts in order), key events
@@ -31,6 +33,7 @@ import ritzlib.instant { Instant }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.strview { StrView }
+import ritzlib.sys { sys_getpid }
 import ritzlib.termsession { TermSession, term_enter_raw }
 import ritzlib.timedread { wait_readable }
 import ritzlib.time { sleep_ms }
@@ -198,11 +201,16 @@ fn run_login_bytes(s: @&Session, gop: @&Gop) -> Result<bool, Errno>
                 s.type_byte(b)
                 paint(s, gop)
 
+# Why the desktop loop ended.
+enum DesktopEnd
+    LoggedOut       # the last pane's shell exited
+    InputEnded      # the console's input closed
+
 # The desktop loop: typed keys and chords go to the focused pane, every
 # pane's shell is pumped and reaped, a guest tile turns while it is up, and
 # the frame is repainted when something changed. A client that maps the
 # frame keeps it, keys included, until that client exits.
-fn run_workspace(ws: @&Workspace, gop: @&Gop, keys: bool) -> Result<(), Errno>
+fn run_workspace(ws: @&Workspace, gop: @&Gop, keys: bool) -> Result<DesktopEnd, Errno>
     let input: Fd = fd_stdin()
     var buf: [READ_CHUNK]u8
     let chunk: Span<u8> = @buf
@@ -243,7 +251,7 @@ fn run_workspace(ws: @&Workspace, gop: @&Gop, keys: bool) -> Result<(), Errno>
                         match input.read(chunk)
                             Ok(n) =>
                                 if n <= 0
-                                    return Ok(())
+                                    return Ok(DesktopEnd.InputEnded)
                                 for b in chunk.slice(0, n)
                                     ws.key_byte(b)
                                 changed = true
@@ -254,6 +262,8 @@ fn run_workspace(ws: @&Workspace, gop: @&Gop, keys: bool) -> Result<(), Errno>
             streaming = true
         if ws.reap()
             changed = true
+        if ws.logged_out()
+            return Ok(DesktopEnd.LoggedOut)
         if ws.needs_paint()
             changed = true
         # A guest tile turns at its own frame interval, whether or not the
@@ -300,27 +310,45 @@ pub fn main() -> i32
         print("prism: stdin is not a terminal; input stays line-buffered\n")
     paint(@&session, @&gop)
     let shown: Instant = Instant.now()
-    let wallpaper: Picture = load_wallpaper(width, height)
+    var wallpaper: Picture = load_wallpaper(width, height)
     hold_splash(@&session, @&gop, shown)
-    session.finish_startup()
-    paint(@&session, @&gop)
-    discard_keys()
-    discard_queued(fd_stdin())
+    loop
+        session.finish_startup()
+        paint(@&session, @&gop)
+        discard_keys()
+        discard_queued(fd_stdin())
+        print("prism: login up, pid {sys_getpid()}\n")
+        if not run_session(session, wallpaper, @&gop, keys)
+            break
+        print("prism: logged out\n")
+        session = Session.new(width, height)
+        wallpaper = load_wallpaper(width, height)
+    # Exiting would hand the frame back to the kernel console.
+    loop
+        sleep_ms(1000)
+
+# One login and the desktop it opens on `wallpaper`. True when the user
+# logged out, so the login comes back; false when input ended and nothing
+# more can be typed.
+fn run_session(session: Session, wallpaper: Picture, gop: @&Gop, keys: bool) -> bool
+    var login: Session = session
     var logged_in: bool = false
     if keys
-        logged_in = run_login_keys(@&session, @&gop)
+        logged_in = run_login_keys(@&login, gop)
     else
-        match run_login_bytes(@&session, @&gop)
+        match run_login_bytes(@&login, gop)
             Ok(opened) =>
                 logged_in = opened
             Err(e) =>
                 print("prism: standard input failed: {e.message()}\n")
-    if logged_in
-        var ws: Workspace = Workspace.single(session, wallpaper, width, height)
-        match run_workspace(@&ws, @&gop, keys)
-            Ok(_) => pass
-            Err(e) =>
-                print("prism: standard input failed: {e.message()}\n")
-    # Exiting would hand the frame back to the kernel console.
-    loop
-        sleep_ms(1000)
+    if not logged_in
+        return false
+    var ws: Workspace = Workspace.single(login, wallpaper, gop.mode.width, gop.mode.height)
+    match run_workspace(@&ws, gop, keys)
+        Ok(end) =>
+            match end
+                DesktopEnd.LoggedOut => true
+                DesktopEnd.InputEnded => false
+        Err(e) =>
+            print("prism: standard input failed: {e.message()}\n")
+            false
