@@ -50,7 +50,9 @@ INDIUM_ASSETS = $(REPO_ROOT)/projects/indium/assets
 # (#4788), so the dev-box image must carry both the kernel .s and that
 # reference object, in /lib with the other inputs a tool reads; the
 # toolchain boot test stages them itself. Neither is a program's link input.
-HOST_RAZM = $(REPO_ROOT)/projects/razm/build/debug/razm
+# The host razm is the toolchain's (projects/ritz/producers.py): the image
+# builds only Harland bins, so nothing here builds razm's Linux [[bin]].
+HOST_RAZM = python3 $(REPO_ROOT)/projects/ritz/producers.py path razm
 KERNEL_S = $(REPO_ROOT)/projects/razm/tests/corpus/kernel/isr_stubs.s
 DEVBOX_ISR_O = $(BUILD_DIR)/isr_stubs.linux.o
 # mkinitramfs.py's dev-box extras. One list, so the image and
@@ -368,15 +370,12 @@ $(RUNTIME_SHIM):
 	$(MAKE) -C $(HARLAND_DIR)/../ritz/runtime
 
 # The Linux-built kernel object toolchain_check's guest razm must reproduce
-# byte for byte (#4788). The stager builds the razm package (its Linux and
-# Harland [[bin]]s) when initramfs-bin runs, so the reference assembler is
-# already there: this consumer builds nothing itself (AGAST #5104).
-$(HOST_RAZM): initramfs-bin
-	@test -x $@ || { echo "error: $@ was not built by the stager" >&2; exit 1; }
-
-$(DEVBOX_ISR_O): $(KERNEL_S) $(HOST_RAZM)
+# byte for byte (#4788). Assembled every build, by today's toolchain razm,
+# and replaced only when its bytes change, so the image is not repacked.
+$(DEVBOX_ISR_O): $(KERNEL_S) FORCE
 	@mkdir -p $(BUILD_DIR)
-	$(HOST_RAZM) --64 -o $@ $<
+	razm=$$($(HOST_RAZM)) && "$$razm" --64 -o $@.new $<
+	@cmp -s $@.new $@ || cp $@.new $@
 
 # The Indium image: every staged binary and fixture, indium's /bin/init, and
 # the dev-box layer (DEVBOX_INITRAMFS) that puts the toolchain's link inputs

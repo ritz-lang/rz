@@ -718,3 +718,30 @@ def test_tool_compiler_is_ritz0_else_a_built_ritz1(tmp_path, monkeypatch, llvmli
             assert producers.tool_compiler() == want
     finally:
         producers.reset_memo()
+
+
+# --- the command line: `producers.py path NAME` --------------------------------
+
+def _path_cli(*args, **env):
+    import subprocess
+    return subprocess.run([sys.executable, str(PKG_DIR / "producers.py"), "path", *args],
+                          env={**os.environ, **env}, capture_output=True, text=True,
+                          timeout=60)
+
+
+def test_path_prints_the_tool_a_build_would_run(fakes):
+    r = _path_cli("razm")
+    assert r.returncode == 0, r.stderr
+    assert r.stdout == f"{fakes.bin / 'razm'}\n"
+
+
+def test_path_refuses_a_name_that_is_not_a_producer():
+    r = _path_cli("clang")
+    assert r.returncode == 2
+    assert "rllvm, razm or rld" in r.stderr
+
+
+def test_path_reports_a_tool_it_cannot_provide(fakes, tmp_path):
+    r = _path_cli("rld", RITZ_RLD=str(tmp_path / "absent"))
+    assert r.returncode == 1
+    assert "not an executable file" in r.stderr

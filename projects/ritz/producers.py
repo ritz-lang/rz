@@ -425,3 +425,23 @@ def reset_memo() -> None:
     """Forget every memoized tool and hash (tests)."""
     with _LOCK:
         _MEMO.clear()
+
+
+def main(argv: list[str]) -> int:
+    """`producers.py path NAME`: print the rllvm, razm or rld a build would
+    run, building it first exactly as a build does. For a Makefile step that
+    runs a tool itself (indium's host razm). Exit 1 when it can't be
+    provided, 2 on a usage error."""
+    if len(argv) != 2 or argv[0] != "path" or argv[1] not in TOOL_ENV:
+        print("usage: producers.py path NAME (NAME: rllvm, razm or rld)", file=sys.stderr)
+        return 2
+    try:
+        print(tool(argv[1]))
+    except ProducerError as e:
+        print(f"producers.py: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
