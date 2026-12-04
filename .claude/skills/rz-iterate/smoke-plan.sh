@@ -68,12 +68,15 @@
 #                                        the *_abi trees, tools, build.py and
 #                                        ritz.toml, so every harland path)
 #   projects/<pkg>/**                    ritz1-bootstrap pkg:<pkg>  (./rz
-#                                        build under ritz0, ritz1_bootstrap
-#                                        and ritz1, then ./rz test
-#                                        under ritz0 and ritz1_bootstrap, #4917),
-#                                        plus pkg:<pkg>/<sub> for a nested
+#                                        build and ./rz test under
+#                                        ritz1_bootstrap, #5656), plus
+#                                        pkg:<pkg>/<sub> for a nested
 #                                        package (its own ritz.toml, not in
-#                                        rz.toml's [workspace.exclude])
+#                                        rz.toml's [workspace.exclude]);
+#     in a diff that also touches the    parity:<pkg> instead (./rz build
+#     language (ritz0/, ritz1/,          under ritz0, ritz1_bootstrap and
+#     grammars/, runtime/, ritzlib/      ritz1, then ./rz test under ritz1
+#     under projects/ritz)               and ritz1_bootstrap, #4917)
 #     but a top-level package that       ritz1-bootstrap entry:<pkg>  (`make
 #     [workspace.exclude] names          -C projects/<pkg> test`, its
 #                                        dedicated entry: buddhafinger is
@@ -146,7 +149,8 @@
 # passed: #4772 changed ritz1/src and broke a ritz1/test suite (ritz1-unit,
 # `make ritz1-unit`, planned by nothing), and #4739 changed a package only
 # ritz1 refused (pkg: built it with ritz0 alone).  Hence ritz1-unit for
-# ritz1/**, pkg: under all three compilers, and build-all-ritz1 (`make
+# ritz1/**, a package under all three compilers (parity: since #5656,
+# for a diff that touches the language), and build-all-ritz1 (`make
 # build-all-ritz1`: every package under ritz1_bootstrap and ritz1, the
 # gate's step) for a compiler or language change.  Measured on starbux
 # (2026-11-26; the ticket named omegalisk, this room ran on starbux), ritz1
@@ -191,21 +195,25 @@ cmd_of() {
         builder)          echo "bash projects/builder/test.sh" ;;
         # One CI pin: tools-unit's invocation, on that file alone.
         ci:*)             echo "cd projects/ritz && python3 -m pytest -q -n 8 --dist loadgroup tools/${1#ci:}" ;;
-        # The package under every compiler the gate builds it with (#4777:
-        # #4739's package built under ritz0 and only ritz1 refused it), all
-        # three in full, then its tests under ritz0 and under ritz1, the two
-        # sweeps the gate runs (#4917: #4892's harland/nic tests compiled
-        # e1000e.ritz, which only ritz1 could not emit, and the train went
-        # red at [Test every package with ritz1]).  A compiler whose
-        # known-failures/ `build` entries excuse the package is skipped, as
-        # `rz build --all` excuses it; the ritz1_bootstrap tests are skipped on a
-        # ritz1_bootstrap `build` or `parity` entry, as `rz test --all --compiler ritz1_bootstrap`
-        # excuses them.  The plan's ritz1-bootstrap built the compilers first.
-        # An excluded top-level package's own gate (#4813): pkg:'s
-        # three-compiler build is the sweep its exclusion keeps it out of.
+        # An excluded top-level package's own gate (#4813): pkg:'s and
+        # parity:'s sweeps are the ones its exclusion keeps it out of.
         entry:*)          echo "make -C projects/${1#entry:} test" ;;
+        # The package under ritz1_bootstrap: its build, then its tests, both
+        # in full (#5656: ritz0 and ritz1 are at parity, so a diff that does
+        # not touch the language needs no ritz0 build).  A known-failures/
+        # `build` entry naming ritz1_bootstrap excuses both, as `rz build
+        # --all` does; a `parity` entry excuses the tests, as `rz test --all
+        # --compiler ritz1_bootstrap` does.  The plan's ritz1-bootstrap built
+        # the compiler first.
         pkg:*)            local p="${1#pkg:}"
-                          echo "rc=0; for c in ritz0 ritz1_bootstrap ritz1; do if python3 projects/ritz/tools/known_failures.py list --gate build --compiler \$c | cut -f1 | grep -qxF '$p'; then echo \"$p: build under \$c excused by known-failures/\"; else ./rz build $p --compiler \$c || rc=1; fi; done; ./rz test $p || rc=1; if { python3 projects/ritz/tools/known_failures.py list --gate build --compiler ritz1_bootstrap; python3 projects/ritz/tools/known_failures.py list --gate parity --compiler ritz1_bootstrap; } | cut -f1 | grep -qxF '$p'; then echo \"$p: tests under ritz1 excused by known-failures/\"; else ./rz test $p --compiler ritz1_bootstrap || rc=1; fi; exit \$rc" ;;
+                          echo "rc=0; kf() { python3 projects/ritz/tools/known_failures.py list --gate \$1 --compiler ritz1_bootstrap | cut -f1 | grep -qxF '$p'; }; if kf build; then echo \"$p: build under ritz1_bootstrap excused by known-failures/\"; exit 0; fi; ./rz build $p --compiler ritz1_bootstrap || rc=1; if kf parity; then echo \"$p: tests under ritz1_bootstrap excused by known-failures/\"; else ./rz test $p --compiler ritz1_bootstrap || rc=1; fi; exit \$rc" ;;
+        # A language diff's package (see plan_targets): built under every
+        # compiler the gate builds it with, all three in full (#4777: #4739's
+        # package built under ritz0 and only ritz1 refused it), then tested
+        # under ritz1 and ritz1_bootstrap, the gate's two sweeps (#4917).
+        # Excused per compiler as pkg: is.
+        parity:*)         local p="${1#parity:}"
+                          echo "rc=0; for c in ritz0 ritz1_bootstrap ritz1; do if python3 projects/ritz/tools/known_failures.py list --gate build --compiler \$c | cut -f1 | grep -qxF '$p'; then echo \"$p: build under \$c excused by known-failures/\"; else ./rz build $p --compiler \$c || rc=1; fi; done; ./rz test $p || rc=1; if { python3 projects/ritz/tools/known_failures.py list --gate build --compiler ritz1_bootstrap; python3 projects/ritz/tools/known_failures.py list --gate parity --compiler ritz1_bootstrap; } | cut -f1 | grep -qxF '$p'; then echo \"$p: tests under ritz1_bootstrap excused by known-failures/\"; else ./rz test $p --compiler ritz1_bootstrap || rc=1; fi; exit \$rc" ;;
         skill:*)          local d=".claude/skills/${1#skill:}"
                           # A test that starts real units (test-*-systemd.sh)
                           # runs through room-unit.sh: rooms may not call
@@ -304,6 +312,11 @@ targets_of() {
     esac
 }
 
+# The language: the compilers, their grammars and runtime, and ritzlib.  A
+# diff that touches it plans parity:<pkg> where any other plans pkg:<pkg>
+# (#5656), an extended regex over `git diff --name-only`.
+LANGUAGE='^projects/ritz/(ritz0|ritz1|grammars|runtime|ritzlib)/'
+
 # The fixed order targets run and are quoted in: the ritz0-only targets,
 # cheap and broad first, then ritz1-bootstrap, then every target that runs
 # ritz1_bootstrap or ritz1 (AGAST #5000: with unit ahead of the bootstrap, a
@@ -319,7 +332,7 @@ targets_of() {
 ORDER=(smoke doc-examples tools-ratchets suite-count harness-selftest ritzlib ritz-tests examples ritz1-bootstrap ritzlib-ritz1 tools-unit unit ritz1-unit matrix build-all build-all-ritz1 builder)
 
 # plan_targets <range...>: every target for the diff, smoke first, in ORDER,
-# then ci:/entry:/pkg:/skill: targets sorted.
+# then ci:/entry:/parity:/pkg:/skill: targets sorted.
 plan_targets() {
     local files t o p extra=() tip last
     local -A want=()
@@ -363,6 +376,15 @@ plan_targets() {
                     || unset 'want[$t]' ;;
         esac
     done
+    # A diff that touches the language builds its packages under all three
+    # compilers (parity:); any other diff under ritz1_bootstrap alone
+    # (pkg:, #5656).
+    if grep -qE "$LANGUAGE" <<<"$files"; then
+        for t in "${!want[@]}"; do
+            [[ "$t" == pkg:* ]] || continue
+            unset 'want[$t]'; want[parity:${t#pkg:}]=1
+        done
+    fi
     # tools-unit runs all of tools/ (#4587) and unit all of ritz0, its
     # -m inproc half included (#4622): both, and the ratchets are covered.
     [[ -z "${want[tools-unit]:-}" || -z "${want[unit]:-}" ]] || unset 'want[tools-ratchets]'
@@ -370,7 +392,7 @@ plan_targets() {
     # that suite holds it to the cap too.
     [[ -z "${want[unit]:-}" ]] || want[suite-count]=1
     for o in "${ORDER[@]}"; do [[ -n "${want[$o]:-}" ]] && echo "$o"; done
-    for t in "${!want[@]}"; do case "$t" in entry:*|pkg:*|skill:*|ci:*) extra+=("$t") ;; esac; done
+    for t in "${!want[@]}"; do case "$t" in entry:*|pkg:*|parity:*|skill:*|ci:*) extra+=("$t") ;; esac; done
     [[ ${#extra[@]} -eq 0 ]] || printf '%s\n' "${extra[@]}" | sort
 }
 

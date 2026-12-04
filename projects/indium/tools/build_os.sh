@@ -20,7 +20,8 @@
 # already names this tree and every file hashes as it records, so nothing is
 # rebuilt. Compilers never overwrite each other: each has its own out/ dir.
 #
-# Environment: COMPILER (default ritz0; overridden by the first argument),
+# Environment: COMPILER (default RZ_OS_COMPILER, else ritz0; overridden by
+# the first argument),
 # PROFILE (default debug), OS_TREE (the source-tree key; default the git HEAD.
 # The builder image has no git, so `rz-builder os` passes it in). Exit 0 built or already up to date; 1 a build
 # failed; 3 a toolchain binary is missing (rz's EXIT_SETUP, AGAST #1845).
@@ -34,7 +35,7 @@ ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 OS_BUILD_PY="$SCRIPT_DIR/os_build.py"
 EXIT_SETUP=3
 
-COMPILER="${1:-${COMPILER:-ritz0}}"
+COMPILER="${1:-${COMPILER:-${RZ_OS_COMPILER:-ritz0}}}"
 case "$COMPILER" in
     ritz0|ritz1_bootstrap|ritz1) ;;
     *) echo "usage: $0 [ritz0|ritz1_bootstrap|ritz1] (got '$COMPILER')" >&2; exit 2 ;;
@@ -88,7 +89,7 @@ COMPILER="$COMPILER" python3 "$SCRIPT_DIR/indium_build.py" stage --no-build \
 # The dig boot's hermetic DNS server is a host program, not part of the
 # image, but the boot consumes it, so the gate's one build produces it here
 # (AGAST #5123).
-(cd "$ROOT_DIR" && ./rz build dns --compiler ritz0) \
+(cd "$ROOT_DIR" && ./rz build dns --compiler "$COMPILER") \
     || { echo "FAIL: building the DNS fixture failed"; exit 1; }
 
 # The MANIFEST: compiler identity, object profile, source-tree key, and the

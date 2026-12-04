@@ -70,6 +70,16 @@ vouches that the subsystems you changed pass **in full** on that commit.
    unsure, run the full gate below. If you judged no extras were needed,
    say why in your REAP's one line.
 
+   **Packages and the OS under ritz1, not ritz0** (#5656). A diff that
+   does not touch the language (`projects/ritz/{ritz0,ritz1,grammars,
+   runtime,ritzlib}/`) plans `pkg:<p>`: its build and tests under
+   ritz1_bootstrap. A diff that does plans `parity:<p>`, all three
+   compilers. Boot tests you run by hand (`test_prism_boot.sh`, harland's
+   `test_*_boot.sh`) default to the ritz0 image: give them
+   `COMPILER=ritz1_bootstrap` (and `build_os.sh ritz1_bootstrap`) unless
+   your diff touches the language
+   (`projects/ritz/docs/TESTING.md`, "Which compiler tests a package").
+
    **A full room gate is optional, and the stronger quote:**
    ```bash
    W=~/dev/ritz-lang/rz-task-<id>

@@ -104,43 +104,74 @@ change projects/ritz/docs/LANGUAGE_SPEC.md >/dev/null
 eq "$(targets)" "smoke doc-examples tools-ratchets build-all-ritz1" "a language spec change builds every package under ritz1"
 change projects/ritz/docs/TESTING.md >/dev/null
 eq "$(targets)" "smoke doc-examples tools-ratchets" "other ritz docs do not"
+# AGAST #5656: ritz0 and ritz1 are at parity, so a diff that does not touch
+# the language (the compilers, the grammars, the runtime, ritzlib) builds and
+# tests a package under ritz1_bootstrap alone: pkg:.  A diff that does gets
+# parity:, the package under all three compilers (#4777, #4917).
 change projects/harland/netstack/src/arp.ritz >/dev/null
-pk="$(bash "$SP" plan | grep '^pkg:harland')"
-has "$pk" "\./rz build harland --compiler \\\$c" "a package builds under each compiler"
-has "$pk" "for c in ritz0 ritz1_bootstrap ritz1;" "ritz0, ritz1_bootstrap and ritz1"
-has "$pk" "\./rz test harland" "and still runs its tests"
-has "$pk" "known_failures\.py list --gate build --compiler" "a compiler a known-failures build entry excuses is skipped"
-# Run the command against stubs: rz logs its args (and fails a ritz1 build),
+pk="$(bash "$SP" plan | grep '^pkg:harland	')"
+has "$pk" "\./rz build harland --compiler ritz1_bootstrap" "a package builds under ritz1_bootstrap"
+has "$pk" "\./rz test harland --compiler ritz1_bootstrap" "and runs its tests under ritz1_bootstrap"
+eq "$(bash "$SP" plan | grep -c 'ritz0')" 0 "a package-only diff names no ritz0 command"
+for lang in projects/ritz/ritz0/x.py projects/ritz/ritz1/src/m.ritz projects/ritz/grammars/g.grammar \
+            projects/ritz/runtime/r.c projects/ritz/ritzlib/v.ritz; do
+    mark="$(git rev-parse HEAD)"
+    change "$lang" projects/indium/src/i.ritz >/dev/null
+    has "$(targets)" " parity:indium( |$)" "$lang with a package plans parity:, not pkg:"
+    has "$(bash "$SP" plan | grep '^parity:indium	')" "for c in ritz0 ritz1_bootstrap ritz1;" "and parity: builds under ritz0 too ($lang)"
+    git reset -q --hard "$mark"
+done
+mark="$(git rev-parse HEAD)"
+change projects/indium/src/i.ritz >/dev/null
+eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap pkg:indium" "a pure indium diff plans pkg:indium"
+eq "$(bash "$SP" plan | grep -c 'ritz0')" 0 "and names no ritz0 command"
+has "$(bash "$SP" plan +parity:indium)" "^parity:indium	" "a room may still add parity: as an extra"
+git reset -q --hard "$mark"   # keep later ranges ($toml^..HEAD) as they were
+# Run the commands against stubs: rz logs its args (and fails a ritz1 build),
 # known_failures.py excuses harland under ritz1 only.
 mkdir -p "$T/stub/projects/ritz/tools"
 printf '#!/usr/bin/env bash\necho "$*" >> rz.log\n[[ "$*" != "build harland --compiler ritz1_bootstrap" ]]\n' > "$T/stub/rz"
 chmod +x "$T/stub/rz"
-printf 'import sys\nif sys.argv[-1] == "ritz1":\n    print("harland\\tAGAST #1: stub")\n' > "$T/stub/projects/ritz/tools/known_failures.py"
-(cd "$T/stub" && bash -c "$(cut -f2 <<<"$pk")" >out.log 2>&1); rc=$?
-eq "$(paste -sd'|' "$T/stub/rz.log")" "build harland --compiler ritz0|build harland --compiler ritz1_bootstrap|test harland|test harland --compiler ritz1_bootstrap" \
-    "pkg: builds under each compiler in full, skips an excused one, then tests under ritz0 and ritz1"
-eq "$rc" 1 "a failed build under ritz1 fails the target"
-has "$(cat "$T/stub/out.log")" "build under ritz1 excused" "and says which build it skipped"
-# AGAST #4917: #4892's pkg:harland/nic passed smoke, then the train went red
-# at [Test every package with ritz1] (`./rz test --all --compiler ritz1_bootstrap`):
-# its tests compiled e1000e.ritz, which only ritz1 could not emit.  pkg: now
-# tests under ritz1 too, excused as that sweep excuses (rz
-# known_failing_from_config: `build` or `parity` entries naming ritz1).
-has "$pk" "\./rz test harland --compiler ritz1_bootstrap [|][|] rc=1" "pkg: tests under ritz1, as the gate's package step does"
-printf '#!/usr/bin/env bash\necho "$*" >> rz.log\n[[ "$*" != "test harland --compiler ritz1_bootstrap" ]]\n' > "$T/stub/rz"
 printf 'print("")\n' > "$T/stub/projects/ritz/tools/known_failures.py"
+(cd "$T/stub" && bash -c "$(cut -f2 <<<"$pk")" >out.log 2>&1); rc=$?
+eq "$(paste -sd'|' "$T/stub/rz.log")" "build harland --compiler ritz1_bootstrap|test harland --compiler ritz1_bootstrap" \
+    "pkg: builds and tests under ritz1_bootstrap alone, in full"
+eq "$rc" 1 "a failed build fails the target"
+printf '#!/usr/bin/env bash\necho "$*" >> rz.log\n[[ "$*" != "test harland --compiler ritz1_bootstrap" ]]\n' > "$T/stub/rz"
 : > "$T/stub/rz.log"
 (cd "$T/stub" && bash -c "$(cut -f2 <<<"$pk")" >out.log 2>&1); rc=$?
-eq "$rc" 1 "tests failing only under ritz1 fail the target"
-eq "$(tail -1 "$T/stub/rz.log")" "test harland --compiler ritz1_bootstrap" "the ritz1 tests run last, after ritz0's"
+eq "$rc" 1 "failing tests fail the target"
+# A known-failures/ entry naming ritz1_bootstrap excuses what it names, as
+# `rz build --all` and `rz test --all --compiler ritz1_bootstrap` excuse it:
+# a `build` entry the build and the tests, a `parity` entry the tests.
+printf '#!/usr/bin/env bash\necho "$*" >> rz.log\n' > "$T/stub/rz"
 for g in build parity; do
     printf 'import sys\nif sys.argv[-3:] == ["%s", "--compiler", "ritz1_bootstrap"]:\n    print("harland\\tAGAST #1: stub")\n' "$g" \
         > "$T/stub/projects/ritz/tools/known_failures.py"
     : > "$T/stub/rz.log"
     (cd "$T/stub" && bash -c "$(cut -f2 <<<"$pk")" >out.log 2>&1); rc=$?
-    eq "$rc" 0 "a ritz1 \`$g\` entry excuses the ritz1 tests"
-    eq "$(grep -c -- '^test harland --compiler ritz1_bootstrap$' "$T/stub/rz.log")" 0 "and they do not run ($g)"
-    has "$(cat "$T/stub/out.log")" "tests under ritz1 excused" "and it says so ($g)"
+    eq "$rc" 0 "a ritz1_bootstrap \`$g\` entry excuses the package"
+    eq "$(grep -c -- '^test harland' "$T/stub/rz.log")" 0 "and its tests do not run ($g)"
+    has "$(cat "$T/stub/out.log")" "excused by known-failures/" "and it says so ($g)"
+done
+eq "$(paste -sd'|' "$T/stub/rz.log")" "build harland --compiler ritz1_bootstrap" "a parity entry still builds the package"
+# parity: is the three-compiler sweep: each build in full, an excused
+# compiler skipped, then the tests under ritz1 and ritz1_bootstrap.
+pp="$(bash "$SP" plan +parity:harland | grep '^parity:harland	')"
+printf '#!/usr/bin/env bash\necho "$*" >> rz.log\n[[ "$*" != "build harland --compiler ritz1_bootstrap" ]]\n' > "$T/stub/rz"
+printf 'import sys\nif sys.argv[-1] == "ritz1":\n    print("harland\\tAGAST #1: stub")\n' > "$T/stub/projects/ritz/tools/known_failures.py"
+: > "$T/stub/rz.log"
+(cd "$T/stub" && bash -c "$(cut -f2 <<<"$pp")" >out.log 2>&1); rc=$?
+eq "$(paste -sd'|' "$T/stub/rz.log")" "build harland --compiler ritz0|build harland --compiler ritz1_bootstrap|test harland|test harland --compiler ritz1_bootstrap" \
+    "parity: builds under each compiler in full, skips an excused one, then tests under ritz1 and ritz1_bootstrap"
+eq "$rc" 1 "a failed build under ritz1_bootstrap fails parity:"
+has "$(cat "$T/stub/out.log")" "build under ritz1 excused" "and says which build it skipped"
+for g in build parity; do
+    printf 'import sys\nif sys.argv[-3:] == ["%s", "--compiler", "ritz1_bootstrap"]:\n    print("harland\\tAGAST #1: stub")\n' "$g" \
+        > "$T/stub/projects/ritz/tools/known_failures.py"
+    : > "$T/stub/rz.log"
+    (cd "$T/stub" && bash -c "$(cut -f2 <<<"$pp")" >out.log 2>&1)
+    eq "$(grep -c -- '^test harland --compiler ritz1_bootstrap$' "$T/stub/rz.log")" 0 "parity: skips the ritz1_bootstrap tests on a \`$g\` entry"
 done
 # A nested package (its own ritz.toml) is built by itself too: #4739's
 # arp.ritz is in harland/netstack, which harland's own build never compiles.
@@ -266,9 +297,9 @@ git reset -q --hard "$mark"
 # 2. A mixed diff: each target once, in the fixed order, packages last.
 s="$(change projects/ritz/ritz0/y.py projects/ritz/tools/u.py projects/ritz/ritz0/z.py \
     projects/spire/lib/a.ritz projects/angelo/src/b.ritz docs/c.md)"
-eq "$(targets)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 pkg:angelo pkg:spire" "a mixed diff: each target once, in order"
-eq "$(targets "$s^!")" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 pkg:angelo pkg:spire" "<sha>^! plans one commit"
-eq "$(targets "$toml^..HEAD")" "smoke doc-examples suite-count ritz1-bootstrap tools-unit unit ritz1-unit matrix build-all build-all-ritz1 entry:editor pkg:angelo pkg:harland pkg:harland/netstack pkg:rz pkg:spire" \
+eq "$(targets)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire" "a mixed diff: each target once, in order"
+eq "$(targets "$s^!")" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire" "<sha>^! plans one commit"
+eq "$(targets "$toml^..HEAD")" "smoke doc-examples suite-count ritz1-bootstrap tools-unit unit ritz1-unit matrix build-all build-all-ritz1 entry:editor parity:angelo parity:harland parity:harland/netstack parity:rz parity:spire" \
     "a range plans every commit in it"
 has "$(bash "$SP" plan)" "^unit	make -C projects/ritz unit$" "plan prints each target's command, tab-separated"
 
@@ -290,13 +321,13 @@ git reset -q --hard "$s"
 change projects/ritz/ritz0/v.py projects/ritz/tools/v.py >/dev/null
 eq "$(targets)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1" "tools-unit (its tests run ritz1) follows ritz1-bootstrap too"
 git reset -q --hard "$s"
-has "$(bash "$SP" plan)" "^pkg:spire	rc=0; for c in ritz0 ritz1_bootstrap ritz1; .*\./rz test spire [|][|] rc=1; .*\./rz test spire --compiler ritz1_bootstrap [|][|] rc=1; fi; exit .rc$" "a package's command builds it under each compiler, then tests it under ritz0 and ritz1"
+has "$(bash "$SP" plan)" "^parity:spire	rc=0; for c in ritz0 ritz1_bootstrap ritz1; .*\./rz test spire [|][|] rc=1; .*\./rz test spire --compiler ritz1_bootstrap [|][|] rc=1; fi; exit .rc$" "a language diff's package builds under each compiler, then tests under ritz1 and ritz1_bootstrap"
 
 # AGAST #4777: the plan is the floor.  A room adds targets by judgment
 # (`+<target>`) and its quote names them, after the plan's, each once.
-eq "$(targets +ritzlib-ritz1 +pkg:nexus +smoke)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 pkg:angelo pkg:spire ritzlib-ritz1 pkg:nexus" \
+eq "$(targets +ritzlib-ritz1 +pkg:nexus +smoke)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire ritzlib-ritz1 pkg:nexus" \
     "plan +<target> adds extras after the floor, each once"
-eq "$(targets "$s^!" +build-all)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 pkg:angelo pkg:spire build-all" "extras combine with a range"
+eq "$(targets "$s^!" +build-all)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire build-all" "extras combine with a range"
 has "$(bash "$SP" plan +ritzlib-ritz1)" "^ritzlib-ritz1	make -C projects/ritz ritzlib-tests-ritz1$" "ritzlib-ritz1 runs ritzlib's tests under ritz1_bootstrap and ritz1"
 out="$(bash "$SP" plan +no-such 2>&1)"; rc=$?
 [[ $rc -ne 0 ]] && has "$out" "unknown target no-such" "an unknown extra is refused" || bad "an unknown extra is refused (rc=$rc)"
@@ -312,17 +343,17 @@ export RZ_SMOKE_RUNNER="$T/runner" RZ_TEST_RAN="$T/ran"
 h12="$(git rev-parse --short=12 HEAD)"
 : > "$T/ran"; out="$(bash "$SP" run 2>/dev/null)"; rc=$?
 eq "$rc" 0 "run exits 0 when every target passes"
-eq "$(tail -1 <<<"$out")" "smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 pkg:angelo pkg:spire] EXIT=0" \
+eq "$(tail -1 <<<"$out")" "smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire] EXIT=0" \
     "run's last line is the REAP quote"
 : > "$T/ran"; out="$(RZ_TEST_FAIL="tools-unit" bash "$SP" run 2>"$T/err")"; rc=$?
 eq "$rc" 1 "run exits non-zero when a target fails"
-eq "$(paste -sd' ' "$T/ran")" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 pkg:angelo pkg:spire" \
+eq "$(paste -sd' ' "$T/ran")" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire" \
     "a failing target does not stop the rest (every subsystem runs in full)"
-eq "$(tail -1 <<<"$out")" "smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 pkg:angelo pkg:spire] EXIT=1" \
+eq "$(tail -1 <<<"$out")" "smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire] EXIT=1" \
     "the quote carries the failure"
 has "$(cat "$T/err")" "^FAILED: tools-unit$" "run names the failed targets"
 : > "$T/ran"; out="$(bash "$SP" run +ritzlib-ritz1 2>/dev/null)"; rc=$?
-eq "$(tail -1 <<<"$out")" "smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 pkg:angelo pkg:spire ritzlib-ritz1] EXIT=0" \
+eq "$(tail -1 <<<"$out")" "smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire ritzlib-ritz1] EXIT=0" \
     "run +<target> runs the extra and quotes it"
 eq "$(tail -1 "$T/ran")" "ritzlib-ritz1" "the extra ran, last"
 out="$(bash "$SP" check "$(git rev-parse HEAD)" "$(tail -1 <<<"$out")")"; rc=$?
@@ -344,29 +375,29 @@ unset RZ_SMOKE_RUNNER
 
 # 4. check: rz's REAP check of the quote.
 full="$(git rev-parse HEAD)"
-q="smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 pkg:angelo pkg:spire] EXIT=0"
+q="smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire] EXIT=0"
 out="$(bash "$SP" check "$full" "$q")"; rc=$?
 eq "$rc" 0 "check accepts the quote run printed"; has "$out" "^OK smoke $h12" "and says OK"
-out="$(bash "$SP" check "$full" "smoke $h12 [smoke suite-count ritz1-bootstrap unit matrix build-all-ritz1 pkg:angelo pkg:spire build-all] EXIT=0")"; rc=$?
+out="$(bash "$SP" check "$full" "smoke $h12 [smoke suite-count ritz1-bootstrap unit matrix build-all-ritz1 parity:angelo parity:spire build-all] EXIT=0")"; rc=$?
 [[ $rc -ne 0 ]] && has "$out" "misses tools-unit" "check refuses a quote missing a planned target" \
     || bad "check refuses a quote missing a planned target"
-out="$(bash "$SP" check "$full" "smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 pkg:angelo pkg:spire build-all] EXIT=0")"
+out="$(bash "$SP" check "$full" "smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire build-all] EXIT=0")"
 has "$out" "^OK" "check allows extra targets"
-out="$(bash "$SP" check "$full" "smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 pkg:angelo pkg:spire] EXIT=1")"; rc=$?
+out="$(bash "$SP" check "$full" "smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire] EXIT=1")"; rc=$?
 [[ $rc -ne 0 ]] && has "$out" "EXIT=1" "check refuses a failed run" || bad "check refuses a failed run"
 other="$(git rev-parse --short=12 HEAD~1)"
-out="$(bash "$SP" check "$full" "smoke $other [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 pkg:angelo pkg:spire] EXIT=0")"; rc=$?
+out="$(bash "$SP" check "$full" "smoke $other [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire] EXIT=0")"; rc=$?
 [[ $rc -ne 0 ]] && has "$out" "not $h12" "check refuses a quote for another SHA" || bad "check refuses a quote for another SHA"
 out="$(bash "$SP" check "$full" "gate skipped (train-gated)")"; rc=$?
 [[ $rc -ne 0 ]] && has "$out" "not a smoke quote" "check refuses a bare no-check marker" || bad "check refuses a bare no-check marker"
 # rz's interim hand-written form (2026-11-23), for rooms briefed before this.
 base12="$(git rev-parse --short=12 HEAD~1)"
-out="$(bash "$SP" check "$full" "verified smoke+suite-count+tools-unit+unit+ritz1-bootstrap+matrix+build-all-ritz1+pkg:angelo+pkg:spire on $base12 (unit: 24000 passed, 0 failed)")"; rc=$?
+out="$(bash "$SP" check "$full" "verified smoke+suite-count+tools-unit+unit+ritz1-bootstrap+matrix+build-all-ritz1+parity:angelo+parity:spire on $base12 (unit: 24000 passed, 0 failed)")"; rc=$?
 eq "$rc" 0 "check accepts rz's interim verified line"
 out="$(bash "$SP" check "$full" "verified smoke+suite-count+unit+ritz1-bootstrap+matrix on $base12 (unit: 24000 passed, 0 failed)")"; rc=$?
-[[ $rc -ne 0 ]] && has "$out" "misses tools-unit build-all-ritz1 pkg:angelo pkg:spire" "the verified line must cover the plan" \
+[[ $rc -ne 0 ]] && has "$out" "misses tools-unit build-all-ritz1 parity:angelo parity:spire" "the verified line must cover the plan" \
     || bad "the verified line must cover the plan (rc=$rc)"
-out="$(bash "$SP" check "$full" "verified smoke+suite-count+tools-unit+unit+ritz1-bootstrap+matrix+build-all-ritz1+pkg:angelo+pkg:spire on $base12 (unit: 23988 passed, 12 failed)")"; rc=$?
+out="$(bash "$SP" check "$full" "verified smoke+suite-count+tools-unit+unit+ritz1-bootstrap+matrix+build-all-ritz1+parity:angelo+parity:spire on $base12 (unit: 23988 passed, 12 failed)")"; rc=$?
 [[ $rc -ne 0 ]] && has "$out" "reports failures" "a verified line with failures is refused" \
     || bad "a verified line with failures is refused (rc=$rc)"
 out="$(bash "$SP" check "$full" "gate 4580-$h12-1.log SHA=$h12 EXIT=0")"; rc=$?
