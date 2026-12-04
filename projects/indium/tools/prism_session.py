@@ -45,6 +45,15 @@ must move and shrink the cube into the new pane, and two screendumps a
 second apart must differ, so the cube is turning. Prints `VK SPLIT`,
 `VK RESIZED`, `VK SPIN turned` and `PASS`.
 
+`--doom` runs the fullscreen-client scenario instead: after the login,
+`doom` at the prompt maps the frame. Once its menu is up (not the solid
+frame it shows while loading), Enter picks NEW GAME and Left keeps
+turning; DOOM_FRAMES distinct pictures after the menu prove the game runs
+and is drawn. Ctrl-C must then return to a prompt with nothing between
+`rzsh> doom` and it but DOOM's own `doom:` lines: a key echoed there is
+one DOOM did not get. Prints `DOOM MENU`, `DOOM FRAMES`, `DOOM EXIT` and
+`PASS`.
+
 `--ssh PORT USER` runs the ssh scenario instead: after the login, the
 terminal runs the shipped `/bin/ssh -i /keys/id_ed25519 ... id`,
 whose screen must show the remote `uid=` line and `SSHOK=0`; then the same
@@ -171,6 +180,26 @@ VK_SPIN_HOLD_S = 1.2
 # (The cube's silhouette grows up to sqrt(2) as it turns, so the two frames
 # are not exactly half.)
 VK_EXTENT_RATIO = 0.85
+# The DOOM scenario (`--doom`): a fullscreen program run from the terminal
+# takes the frame and must get the keyboard. Enter picks NEW GAME; Left
+# turns the player, so each turn is a new picture.
+DOOM = "d o o m ret"
+DOOM_NEW_GAME = "ret"
+DOOM_TURN = "left"
+# How long DOOM's menu must stay up before Enter, so the key reaches the
+# game and not the shell still starting it.
+DOOM_MENU_SETTLE_S = 1.5
+# Distinct pictures after NEW GAME that prove the game runs and is drawn.
+DOOM_FRAMES = 4
+DOOM_PLAY_TIMEOUT_S = 40.0
+# How long the shell must stay clean after Ctrl-C ends DOOM: a key DOOM did
+# not consume would land in the shell's editor after it.
+DOOM_EXIT_SETTLE_S = 1.5
+# Downsampling for the whole-frame signature: coarse enough to be quick,
+# fine enough that a quarter turn changes it.
+FRAME_STEP = 16
+# How long Ctrl-C may take to end DOOM and redraw the prompt.
+DOOM_EXIT_TIMEOUT_S = 10.0
 # How long to wait after Enter before the first Ctrl-C, so the command is
 # running on its pty rather than still queued for the shell.
 CTRL_C_DELAY_S = 0.7
@@ -787,6 +816,38 @@ def cube_inside(bounds: tuple[int, int, int, int, int], rect: tuple[int, int, in
     return left >= x0 and top >= y0 and right <= x0 + w and bottom <= y0 + h
 
 
+def doom_leftovers(lines: list[str]) -> list[str]:
+    """The lines after `rzsh> doom` that are neither DOOM's own `doom:`
+    output nor the prompt: a key DOOM did not take, echoed by the terminal."""
+    shown = [line for line in lines if line]
+    if "rzsh> doom" not in shown:
+        return shown
+    after = shown[shown.index("rzsh> doom") + 1:]
+    return [line for line in after if not line.startswith("doom:") and line != "rzsh>"]
+
+
+def frame_is_solid(width: int, height: int, rgb: bytes) -> bool:
+    """True when every FRAME_STEP grid pixel is one colour: DOOM's first
+    frame, up while it reads the wad and before its menu."""
+    first = pixel(rgb, width, 0, 0)
+    for y in range(0, height, FRAME_STEP):
+        for x in range(0, width, FRAME_STEP):
+            if pixel(rgb, width, x, y) != first:
+                return False
+    return True
+
+
+def frame_signature(width: int, height: int, rgb: bytes) -> int:
+    """A hash of the whole frame on a FRAME_STEP grid: a new picture
+    hashes differently."""
+    hsh = 2166136261
+    for y in range(0, height, FRAME_STEP):
+        for x in range(0, width, FRAME_STEP):
+            p = pixel(rgb, width, x, y)
+            hsh = ((hsh ^ (p[0] << 16 | p[1] << 8 | p[2])) * 16777619) & 0xFFFFFFFF
+    return hsh
+
+
 def sample_text(width: int, height: int, rgb: bytes) -> str:
     c = pixel(rgb, width, 0, 0)
     m = pixel(rgb, width, width // 2, height // 2)
@@ -860,6 +921,9 @@ def watch(args: argparse.Namespace) -> int:
     nested_at = 0.0
     prompt_base = 0
     ctrl_at = 0.0
+    # The DOOM scenario: when its phase began, and the pictures seen.
+    phase_at = 0.0
+    doom_sigs: set[int] = set()
     # The vkcube scenario's recorded cube, and the turn it must still show.
     vk_columns_extent = 0
     vk_spin_at = 0.0
@@ -940,6 +1004,11 @@ def watch(args: argparse.Namespace) -> int:
                         # The vkcube scenario skips the wrong-password proof.
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
                         phase = "vk-terminal"
+                        time.sleep(0.1)
+                        continue
+                    if args.doom:
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
+                        phase = "doom-terminal"
                         time.sleep(0.1)
                         continue
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(WRONG))
@@ -1153,6 +1222,89 @@ def watch(args: argparse.Namespace) -> int:
                     print("ECHO before Enter")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ECHO_REST))
                     phase = "echo"
+                time.sleep(0.1)
+                continue
+            if phase == "doom-terminal":
+                if terminal_ready(lines):
+                    save(shots, "doom-terminal", shot, text)
+                    print("DOOM TERMINAL")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(DOOM))
+                    phase_at = time.monotonic()
+                    phase = "doom-menu"
+                time.sleep(0.1)
+                continue
+            if phase == "doom-menu":
+                # DOOM's menu covers the terminal: no prompt is drawn, and
+                # the solid frame it shows while loading is not the menu.
+                if terminal_ready(lines) or frame_is_solid(width, height, rgb):
+                    phase_at = time.monotonic()
+                elif time.monotonic() - phase_at >= DOOM_MENU_SETTLE_S:
+                    save(shots, "doom-menu", shot, text)
+                    menu_sig = frame_signature(width, height, rgb)
+                    print("DOOM MENU")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(DOOM_NEW_GAME))
+                    doom_sigs = {menu_sig}
+                    phase_at = time.monotonic()
+                    phase = "doom-play"
+                time.sleep(0.1)
+                continue
+            if phase == "doom-play":
+                if terminal_ready(lines):
+                    save(shots, "doom-gone", shot, text)
+                    why = "DOOM left the frame before its game was seen"
+                    break
+                sig = frame_signature(width, height, rgb)
+                if sig not in doom_sigs:
+                    doom_sigs.add(sig)
+                    save(shots, f"doom-frame-{len(doom_sigs) - 1}", shot, text)
+                # The menu's own picture does not count: only a game frame
+                # that keys turned is evidence the keys arrived.
+                if len(doom_sigs) - 1 >= DOOM_FRAMES:
+                    print(f"DOOM FRAMES {len(doom_sigs) - 1} distinct after NEW GAME")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CTRL_C))
+                    phase_at = time.monotonic()
+                    phase = "doom-exit"
+                    time.sleep(0.1)
+                    continue
+                if time.monotonic() - phase_at >= DOOM_PLAY_TIMEOUT_S:
+                    why = (f"DOOM showed {len(doom_sigs) - 1} new frame(s) after "
+                           f"NEW GAME and turning, under {DOOM_FRAMES}: its keys "
+                           f"or its frames are not getting through")
+                    break
+                fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(DOOM_TURN))
+                time.sleep(0.2)
+                continue
+            if phase == "doom-exit":
+                if not terminal_ready(lines):
+                    if time.monotonic() - phase_at >= DOOM_EXIT_TIMEOUT_S:
+                        why = "Ctrl-C did not return DOOM to the shell"
+                        break
+                    time.sleep(0.1)
+                    continue
+                if not last_line_is(lines, "rzsh>"):
+                    if time.monotonic() - phase_at >= DOOM_EXIT_TIMEOUT_S:
+                        save(shots, "doom-leftover", shot, text)
+                        why = "keys meant for DOOM reached the shell after it"
+                        break
+                    time.sleep(0.1)
+                    continue
+                phase_at = time.monotonic()
+                phase = "doom-settle"
+                time.sleep(0.1)
+                continue
+            if phase == "doom-settle":
+                if not last_line_is(lines, "rzsh>") or doom_leftovers(lines):
+                    save(shots, "doom-leftover", shot, text)
+                    why = ("keys meant for DOOM reached the terminal: "
+                           f"{doom_leftovers(lines)}")
+                    break
+                if time.monotonic() - phase_at >= DOOM_EXIT_SETTLE_S:
+                    save(shots, "doom-exit", shot, text)
+                    print("DOOM EXIT Ctrl-C, the prompt is clean")
+                    print("PASS")
+                    rc = 0
+                    why = "pass"
+                    break
                 time.sleep(0.1)
                 continue
             if phase == "vk-terminal":
@@ -1409,6 +1561,13 @@ def main(argv: list[str]) -> int:
         action="store_true",
         help="the guest-surface scenario: vkcube splits the screen, the "
              "resize key moves the cube, and the cube keeps spinning",
+    )
+    w.add_argument(
+        "--doom",
+        action="store_true",
+        help="the fullscreen-client scenario: doom from the terminal takes "
+             "the keyboard, NEW GAME draws frames that keys turn, and "
+             "Ctrl-C returns to a clean prompt",
     )
     w.add_argument(
         "--ssh",

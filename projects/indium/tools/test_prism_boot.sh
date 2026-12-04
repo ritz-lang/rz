@@ -30,7 +30,10 @@
 # boots print their time-to-first-frame, so the cost of driving COM1 is
 # measured, not guessed. A third boot runs the guest-surface scenario:
 # `vkcube` splits the screen, `Ctrl-T` swaps the split and resizes the cube,
-# and the cube keeps spinning (AGAST #5465). A fourth boot runs `-- mode=prismd`:
+# and the cube keeps spinning (AGAST #5465). A DOOM boot runs `doom` from
+# the terminal: the session types the keyboard into its pty while it holds
+# the frame, Enter picks NEW GAME, frames advance, and Ctrl-C returns to a
+# prompt no DOOM key reached (AGAST #5661). Another boot runs `-- mode=prismd`:
 # init starts /bin/prismd and /bin/prism_client, the client creates a surface
 # on a buffer prismd grants, prismd composites it and logs a frame time, the
 # client disconnects, and init's exit powers the machine off. Its transcript
@@ -40,7 +43,7 @@
 # keyboard, so the login, the shell and the chords are typed on the i8042
 # keyboard alone.
 #
-# A fifth boot is the one a user gets: plain `-- mode=prism`, with COM1 in
+# The next boot is the one a user gets: plain `-- mode=prism`, with COM1 in
 # a file. Until prismterm speaks prismd's protocol (AGAST #5652) the split
 # session's terminal fails, and init must say so on COM1 and run the v1
 # session, where a typed command echoes (AGAST #5651). A dead screen there
@@ -128,7 +131,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vkcube fallback m1; do
+        for b in no-serial ps2 serial vkcube doom fallback m1; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -154,6 +157,7 @@ trap cleanup EXIT
 mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 python3 "$PROJECTS_DIR/harland/tools/mkinitramfs.py" \
     --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
+    --file "$PROJECTS_DIR/doom/test/fixtures/e1m1.wad:/share/doom/e1m1.wad" \
     --output "$WORK/initramfs.tar" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$WORK/initramfs.tar" "$WORK/esp/harland/initramfs.tar"
@@ -214,6 +218,7 @@ boot() {
     [ "$scenario" = "vkcube" ] && vk=(--vkcube)
     local machine=("${qemu_machine[@]}")
     [ "$scenario" = "ps2" ] && machine=("${qemu_ps2[@]}")
+    [ "$scenario" = "doom" ] && vk=(--doom)
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
         --shots "$dir" --timeout "$TIMEOUT" ${vk[@]+"${vk[@]}"} -- \
         qemu-system-x86_64 "${machine[@]}" -serial "$serial" -display none
@@ -311,6 +316,18 @@ if [ "$rc" -eq 0 ]; then
         fi
     done
 fi
+
+# The fullscreen-client boot: `doom` from the terminal maps the frame, gets
+# the keys (Enter picks NEW GAME, Left turns), draws frame after frame, and
+# Ctrl-C returns to a prompt no DOOM key reached.
+out_doom="$(boot doom none doom)" || rc=1
+printf '%s\n' "$out_doom"
+for marker in "DOOM MENU" "DOOM FRAMES" "DOOM EXIT"; do
+    if ! printf '%s\n' "$out_doom" | grep -qF "$marker"; then
+        echo "FAIL: the DOOM boot did not report '$marker' (AGAST #5661)" >&2
+        rc=1
+    fi
+done
 
 if [ "$rc" -eq 0 ]; then
     if [ ! -f "$WORK/serial.log" ] || ! grep -q 'rz 0\.1\.0' "$WORK/serial.log"; then
