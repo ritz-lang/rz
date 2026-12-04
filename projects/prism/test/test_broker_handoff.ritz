@@ -1,0 +1,202 @@
+# The login hand-off as prism-session sees it: only the greeter may ask about
+# a password, and the session starts only after a greeter that handed off has
+# been reaped, so its pid is gone before the session's first process exists.
+
+import ritzlib.gvec { vec_new }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import broker.auth { AuthRefusal, AuthStep }
+import broker.registry { AppEntry, Registry, builtin_registry }
+import broker.session { AfterExit, LaunchError, Session }
+import protocol.auth { MESSAGE_SIZE, Request, encode_request }
+import test.support.broker_mock { MockIo }
+
+const GREETER_PID: i32 = 100
+
+[[test_helper]]
+fn session() -> Session<MockIo>
+    let registry: Registry = match builtin_registry()
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the built-in registry parses"
+            Registry { entries: vec_new<AppEntry>() }
+    Session.new(MockIo.new(), registry)
+
+# `request` from `pid`, as the session answers it.
+fn send(s: @&Session<MockIo>, pid: i32, request: Request) -> Result<AuthStep, AuthRefusal>
+    var packet: [MESSAGE_SIZE]u8
+    var reply: [MESSAGE_SIZE]u8
+    let frame: [u8] = @packet
+    match encode_request(request, @packet)
+        Ok(n) => s.auth_message(pid, frame[0..n], @reply)
+        Err(e) => Err(AuthRefusal.Malformed(e))
+
+# A session whose greeter is running.
+[[test_helper]]
+fn with_greeter() -> Session<MockIo>
+    var s: Session<MockIo> = session()
+    match s.start_greeter()
+        Ok(pid) =>
+            assert pid == GREETER_PID, "the greeter's pid"
+        Err(_) =>
+            assert false, "the greeter starts"
+    s
+
+# The greeter at `pid` logs in with `password` and asks for the session.
+# True when both were taken.
+fn hand_off(s: @&Session<MockIo>, pid: i32, password: StrView) -> bool
+    match send(s, pid, Request.Authenticate { password: password })
+        Ok(_) => pass
+        Err(_) => return false
+    match send(s, pid, Request.BeginSession)
+        Ok(_) => true
+        Err(_) => false
+
+# What the session does after `pid` exits. Fails the calling test on an error.
+[[test_helper]]
+fn exited(s: @&Session<MockIo>, pid: i32) -> AfterExit
+    match s.after_exit(pid)
+        Ok(next) => next
+        Err(_) =>
+            assert false, "the exit is collected"
+            AfterExit.Continue
+
+[[test]]
+fn test_handoff_starts_the_session_after_the_greeter_is_reaped() -> i32
+    var s: Session<MockIo> = with_greeter()
+    assert hand_off(@&s, GREETER_PID, "harland"), "the greeter hands off"
+    assert exited(@&s, GREETER_PID) == AfterExit.StartSession, "the session is next"
+    assert s.child(GREETER_PID).is_none(), "the greeter is gone"
+    match s.start_session()
+        Ok(n) =>
+            assert n == 3, "the session's three processes"
+        Err(_) =>
+            assert false, "the session starts"
+    assert s.io().journal_at(0).eq("spawn /bin/prism-greeter"), "the greeter first"
+    assert s.io().journal_at(1).eq("reap 100"), "then its reap"
+    assert s.io().journal_at(2).eq("spawn /bin/prism-wm"), "then the session"
+    0
+
+[[test]]
+fn test_handoff_refuses_a_session_while_the_greeter_runs() -> i32
+    var s: Session<MockIo> = with_greeter()
+    assert hand_off(@&s, GREETER_PID, "harland"), "the greeter hands off"
+    match s.start_session()
+        Ok(_) =>
+            assert false, "the greeter's pid must be gone first"
+        Err(e) =>
+            match e
+                LaunchError.GreeterRunning => pass
+                _ =>
+                    assert false, "the error is GreeterRunning"
+    assert s.io().spawn_count() == 1, "only the greeter was started"
+    0
+
+[[test]]
+fn test_handoff_greeter_exit_without_a_login_shows_the_greeter() -> i32
+    var s: Session<MockIo> = with_greeter()
+    assert exited(@&s, GREETER_PID) == AfterExit.StartGreeter, "a crash is not a login"
+    0
+
+[[test]]
+fn test_handoff_refused_password_then_exit_shows_the_greeter() -> i32
+    var s: Session<MockIo> = with_greeter()
+    assert not hand_off(@&s, GREETER_PID, "wrong"), "begin after a refusal is refused"
+    assert exited(@&s, GREETER_PID) == AfterExit.StartGreeter, "no session"
+    0
+
+[[test]]
+fn test_handoff_accepted_password_without_begin_shows_the_greeter() -> i32
+    var s: Session<MockIo> = with_greeter()
+    match send(@&s, GREETER_PID, Request.Authenticate { password: "harland" })
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the password is answered"
+    assert exited(@&s, GREETER_PID) == AfterExit.StartGreeter, "the greeter never asked"
+    0
+
+[[test]]
+fn test_handoff_only_the_greeter_may_authenticate() -> i32
+    var s: Session<MockIo> = session()
+    match send(@&s, GREETER_PID, Request.Authenticate { password: "harland" })
+        Ok(_) =>
+            assert false, "no greeter is running"
+        Err(e) =>
+            match e
+                AuthRefusal.NotGreeter => pass
+                _ =>
+                    assert false, "the refusal is NotGreeter"
+    match s.start_greeter()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the greeter starts"
+    match send(@&s, GREETER_PID + 1, Request.Authenticate { password: "harland" })
+        Ok(_) =>
+            assert false, "another pid is not the greeter"
+        Err(e) =>
+            match e
+                AuthRefusal.NotGreeter => pass
+                _ =>
+                    assert false, "the refusal is NotGreeter"
+    0
+
+[[test]]
+fn test_handoff_a_new_greeter_needs_a_new_login() -> i32
+    var s: Session<MockIo> = with_greeter()
+    assert hand_off(@&s, GREETER_PID, "harland"), "the first login"
+    assert exited(@&s, GREETER_PID) == AfterExit.StartSession, "the session is next"
+    match s.start_greeter()
+        Ok(pid) =>
+            match send(@&s, pid, Request.BeginSession)
+                Ok(_) =>
+                    assert false, "the last greeter's login does not carry over"
+                Err(e) =>
+                    match e
+                        AuthRefusal.NotAuthenticated => pass
+                        _ =>
+                            assert false, "the refusal is NotAuthenticated"
+        Err(_) =>
+            assert false, "the greeter starts again"
+    0
+
+[[test]]
+fn test_handoff_terminated_greeter_takes_its_login_with_it() -> i32
+    var s: Session<MockIo> = with_greeter()
+    assert hand_off(@&s, GREETER_PID, "harland"), "the greeter hands off"
+    match s.terminate(GREETER_PID)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the greeter is torn down"
+    match s.start_session()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "no greeter is tracked any more"
+    match send(@&s, GREETER_PID, Request.BeginSession)
+        Ok(_) =>
+            assert false, "a torn-down greeter is not the greeter"
+        Err(e) =>
+            match e
+                AuthRefusal.NotGreeter => pass
+                _ =>
+                    assert false, "the refusal is NotGreeter"
+    0
+
+[[test]]
+fn test_handoff_last_session_process_brings_the_greeter_back() -> i32
+    var s: Session<MockIo> = with_greeter()
+    assert hand_off(@&s, GREETER_PID, "harland"), "the greeter hands off"
+    assert exited(@&s, GREETER_PID) == AfterExit.StartSession, "the session is next"
+    match s.start_session()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the session starts"
+    assert exited(@&s, 101) == AfterExit.Continue, "the WM's exit leaves two"
+    assert exited(@&s, 102) == AfterExit.Continue, "the terminal's leaves one"
+    assert exited(@&s, 103) == AfterExit.StartGreeter, "the last one logs out"
+    0
+
+[[test]]
+fn test_handoff_greeter_running_describes_itself() -> i32
+    assert LaunchError.GreeterRunning.describe().eq("the greeter has not exited"), "the description"
+    0

@@ -1,0 +1,78 @@
+# broker/auth: prism-session's end of the greeter's auth channel.
+#
+# The greeter sends a password, and once that is accepted, begin-session.
+# This gate answers each request and is the only thing that can grant a
+# login: begin-session counts only after an accepted password, and only once
+# per greeter. The supervisor starts the user session when the greeter has
+# both handed off here and exited, so a greeter that crashes, or exits
+# without authenticating, gets the greeter back and never a session.
+
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import auth.account { password_accepted }
+import protocol.auth {
+    AuthError, Reply, Request, decode_request, encode_reply,
+}
+
+# What one request asks of the supervisor.
+pub enum AuthStep
+    Answer(i64)     # the reply is in the caller's packet: its length
+    Begin           # the greeter handed off: start the session once it exits
+
+# Why a request was refused. The greeter gets no reply to any of these.
+pub enum AuthRefusal
+    Malformed(AuthError)    # the frame is not an auth request
+    NotGreeter              # the sender is not the running greeter
+    NotAuthenticated        # begin-session before an accepted password
+    AlreadyBegun            # anything after begin-session
+
+impl AuthRefusal
+    # A sentence for the console.
+    pub fn describe(self: AuthRefusal) -> StrView
+        match self
+            Malformed(e) => e.describe()
+            NotGreeter => "the sender is not the greeter"
+            NotAuthenticated => "begin-session before an accepted password"
+            AlreadyBegun => "the greeter already handed off"
+
+# Where one greeter's login has reached.
+enum Stage
+    Waiting         # no accepted password yet
+    Accepted        # the last password was accepted
+    Begun           # begin-session arrived after an accepted password
+
+# One greeter's login, from its first request to its hand-off.
+pub struct AuthGate
+    stage: Stage
+
+impl AuthGate
+    # A gate for a greeter that has sent nothing.
+    pub fn new() -> AuthGate
+        AuthGate { stage: Stage.Waiting }
+
+    # True once the greeter sent begin-session after an accepted password.
+    pub fn begun(self: @AuthGate) -> bool
+        self.stage == Stage.Begun
+
+    # Answer the request in `frame`, writing any reply into `out`. A wrong
+    # password is an answer, not a refusal: the greeter shows it and asks
+    # again.
+    pub fn handle(self: @&AuthGate, frame: [u8], out: [u8]) -> Result<AuthStep, AuthRefusal>
+        if self.stage == Stage.Begun
+            return Err(AuthRefusal.AlreadyBegun)
+        let request: Request = match decode_request(frame)
+            Ok(r) => r
+            Err(e) => return Err(AuthRefusal.Malformed(e))
+        match request
+            Authenticate { password } =>
+                let accepted: bool = password_accepted(password)
+                self.stage = if accepted then Stage.Accepted else Stage.Waiting
+                match encode_reply(Reply.Answer { accepted: accepted }, out)
+                    Ok(n) => Ok(AuthStep.Answer(n))
+                    Err(e) => Err(AuthRefusal.Malformed(e))
+            BeginSession =>
+                if self.stage != Stage.Accepted
+                    return Err(AuthRefusal.NotAuthenticated)
+                self.stage = Stage.Begun
+                Ok(AuthStep.Begin)

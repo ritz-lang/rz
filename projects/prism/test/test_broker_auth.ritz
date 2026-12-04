@@ -1,0 +1,153 @@
+# prism-session's end of the auth channel: which password opens the account,
+# and that begin-session counts only after one did.
+
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import auth.account { password_accepted }
+import broker.auth { AuthGate, AuthRefusal, AuthStep }
+import protocol.auth {
+    MESSAGE_SIZE, Reply, Request, decode_reply, encode_request,
+}
+
+# The gate's answer to `request`, decoded: true when it accepted the
+# password. Fails the calling test when the gate refuses or begins instead.
+[[test_helper]]
+fn answer_to(gate: @&AuthGate, request: Request) -> bool
+    var packet: [MESSAGE_SIZE]u8
+    var reply: [MESSAGE_SIZE]u8
+    let n: i64 = match encode_request(request, @packet)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "the request encodes"
+            return false
+    let frame: [u8] = @packet
+    match gate.handle(frame[0..n], @reply)
+        Ok(step) =>
+            match step
+                AuthStep.Answer(len) =>
+                    let answer: [u8] = @reply
+                    match decode_reply(answer[0..len])
+                        Ok(r) =>
+                            match r
+                                Reply.Answer { accepted } => return accepted
+                        Err(_) =>
+                            assert false, "the reply decodes"
+                AuthStep.Begin =>
+                    assert false, "a password is answered, not begun"
+        Err(_) =>
+            assert false, "a password is answered, not refused"
+    false
+
+# What the gate does with begin-session.
+fn begin(gate: @&AuthGate) -> Result<AuthStep, AuthRefusal>
+    var packet: [MESSAGE_SIZE]u8
+    var reply: [MESSAGE_SIZE]u8
+    let frame: [u8] = @packet
+    match encode_request(Request.BeginSession, @packet)
+        Ok(n) => gate.handle(frame[0..n], @reply)
+        Err(e) => Err(AuthRefusal.Malformed(e))
+
+fn login(password: StrView) -> Request
+    Request.Authenticate { password: password }
+
+[[test]]
+fn test_account_accepts_only_the_builtin_password() -> i32
+    assert password_accepted("harland"), "the built-in password"
+    assert not password_accepted("harlan"), "a prefix"
+    assert not password_accepted("harlandx"), "a longer password"
+    assert not password_accepted("HARLAND"), "case matters"
+    assert not password_accepted(""), "the empty password"
+    0
+
+[[test]]
+fn test_auth_gate_answers_the_password() -> i32
+    var gate: AuthGate = AuthGate.new()
+    assert not answer_to(@&gate, login("wrong")), "a wrong password is refused"
+    assert answer_to(@&gate, login("harland")), "the built-in password is accepted"
+    assert not gate.begun(), "an answer alone begins nothing"
+    0
+
+[[test]]
+fn test_auth_gate_begins_after_an_accepted_password() -> i32
+    var gate: AuthGate = AuthGate.new()
+    assert answer_to(@&gate, login("harland")), "accepted"
+    match begin(@&gate)
+        Ok(step) =>
+            match step
+                AuthStep.Begin => pass
+                AuthStep.Answer(_) =>
+                    assert false, "begin-session has no answer"
+        Err(_) =>
+            assert false, "begin-session after an accepted password"
+    assert gate.begun(), "the greeter handed off"
+    0
+
+[[test]]
+fn test_auth_gate_refuses_begin_before_a_password() -> i32
+    var gate: AuthGate = AuthGate.new()
+    match begin(@&gate)
+        Ok(_) =>
+            assert false, "no login, no session"
+        Err(e) =>
+            match e
+                AuthRefusal.NotAuthenticated => pass
+                _ =>
+                    assert false, "the refusal is NotAuthenticated"
+    assert not gate.begun(), "nothing began"
+    0
+
+[[test]]
+fn test_auth_gate_refuses_begin_after_a_refused_password() -> i32
+    var gate: AuthGate = AuthGate.new()
+    assert answer_to(@&gate, login("harland")), "accepted first"
+    assert not answer_to(@&gate, login("wrong")), "then refused"
+    match begin(@&gate)
+        Ok(_) =>
+            assert false, "the last password decides"
+        Err(e) =>
+            match e
+                AuthRefusal.NotAuthenticated => pass
+                _ =>
+                    assert false, "the refusal is NotAuthenticated"
+    0
+
+[[test]]
+fn test_auth_gate_takes_nothing_after_the_hand_off() -> i32
+    var gate: AuthGate = AuthGate.new()
+    assert answer_to(@&gate, login("harland")), "accepted"
+    match begin(@&gate)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first begin-session"
+    match begin(@&gate)
+        Ok(_) =>
+            assert false, "a second begin-session"
+        Err(e) =>
+            match e
+                AuthRefusal.AlreadyBegun => pass
+                _ =>
+                    assert false, "the refusal is AlreadyBegun"
+    0
+
+[[test]]
+fn test_auth_gate_refuses_a_malformed_frame() -> i32
+    var gate: AuthGate = AuthGate.new()
+    var reply: [MESSAGE_SIZE]u8
+    let junk: [2]u8 = [0x7F, 0]
+    match gate.handle(@junk, @reply)
+        Ok(_) =>
+            assert false, "an unknown op is no request"
+        Err(e) =>
+            match e
+                AuthRefusal.Malformed(_) => pass
+                _ =>
+                    assert false, "the refusal is Malformed"
+    0
+
+[[test]]
+fn test_auth_refusal_describes_itself() -> i32
+    assert AuthRefusal.NotGreeter.describe().len() > 0, "NotGreeter"
+    assert AuthRefusal.NotAuthenticated.describe().len() > 0, "NotAuthenticated"
+    assert AuthRefusal.AlreadyBegun.describe().len() > 0, "AlreadyBegun"
+    0

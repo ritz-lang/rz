@@ -7,10 +7,12 @@
 # that channel exists `broker.io` fails the grant and this process fails
 # closed rather than let a client inherit ambient authority.
 #
-# The greeter runs first; when it exits, authentication has finished and the
-# standard session starts. When the last session process exits, the greeter
-# runs again. A process the broker started that exits is revoked and reaped
-# before the session's membership is considered again.
+# The greeter runs first and checks its password over its auth channel
+# (`broker.auth`). The standard session starts only when the greeter has
+# handed off there and exited; a greeter that exits any other way runs
+# again, as it does when the last session process exits. A process the
+# broker started that exits is revoked and reaped before the session's
+# membership is considered again.
 #
 # Session-control requests (launch, open) arrive on an endpoint held only by
 # session processes once the channel from #5555 carries them; the request
@@ -21,7 +23,7 @@ import ritzlib.time { sleep_ms }
 
 import broker.io { ProcessIo }
 import broker.registry { Registry, load_registry }
-import broker.session { GREETER_APP, Session }
+import broker.session { AfterExit, Session }
 
 const APPS_PATH: StrView = "/etc/prism/apps.conf"
 const POLL_MS: i64 = 50
@@ -50,29 +52,25 @@ fn event_loop(session: @&Session<ProcessIo>) -> i32
             None =>
                 sleep_ms(POLL_MS)
 
-# Revoke and forget the child `pid`, then start or return to the greeter as
-# the session's membership changed. False when the session cannot continue.
+# Revoke and reap the child `pid`, then start the session or the greeter
+# as the supervisor decides. False when the session cannot continue.
 fn collect(session: @&Session<ProcessIo>, pid: i32) -> bool
-    var was_greeter: bool = false
-    match session.child(pid)
-        Some(child) =>
-            was_greeter = child.app.eq(GREETER_APP)
-        None => pass
-    match session.child_exited(pid)
-        Ok(_) => pass
+    let next: AfterExit = match session.after_exit(pid)
+        Ok(n) => n
         Err(e) =>
             print("prism-session: {e.describe().as_view()}\n")
             return false
-    if was_greeter
-        match session.start_session()
-            Ok(_) => return true
-            Err(e) =>
-                print("prism-session: cannot start the session: {e.describe().as_view()}\n")
-                return false
-    if session.child_count() == 0
-        match session.start_greeter()
-            Ok(_) => return true
-            Err(e) =>
-                print("prism-session: cannot restart the greeter: {e.describe().as_view()}\n")
-                return false
-    true
+    match next
+        AfterExit.Continue => true
+        AfterExit.StartSession =>
+            match session.start_session()
+                Ok(_) => true
+                Err(e) =>
+                    print("prism-session: cannot start the session: {e.describe().as_view()}\n")
+                    false
+        AfterExit.StartGreeter =>
+            match session.start_greeter()
+                Ok(_) => true
+                Err(e) =>
+                    print("prism-session: cannot start the greeter: {e.describe().as_view()}\n")
+                    false
