@@ -125,7 +125,7 @@ NIC_DEV="virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=102
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/prism_demo.elf" "$INITRAMFS_BIN/prism_session.elf" \
          "$INITRAMFS_BIN/prismd.elf" "$INITRAMFS_BIN/prism_client.elf" \
-         "$INITRAMFS_BIN/ssh.elf"; do
+         "$INITRAMFS_BIN/ssh.elf" "$INITRAMFS_BIN/ssh-keygen.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -382,6 +382,13 @@ if [ "$rc" -eq 0 ]; then
         fi
         rc=1
     fi
+    if [ ! -f "$WORK/serial.log" ] || ! grep -q 'Usage: ssh-keygen' "$WORK/serial.log"; then
+        echo "FAIL: /bin/ssh-keygen did not run in the Indium image: no 'Usage: ssh-keygen' in the serial log" >&2
+        if [ -f "$WORK/serial.log" ]; then
+            sed 's/^/  serial: /' "$WORK/serial.log" >&2
+        fi
+        rc=1
+    fi
     if [ ! -f "$WORK/serial.log" ] || ! grep -q 'usage: ssh' "$WORK/serial.log"; then
         echo "FAIL: /bin/ssh did not run in the Indium image: no 'usage: ssh' in the serial log" >&2
         if [ -f "$WORK/serial.log" ]; then
@@ -479,6 +486,7 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS: vkcube splits the screen, resizes with the layout, and spins"
     echo "PASS: /bin/rz --version ran in the Indium image (serial log)"
     echo "PASS: /bin/ssh -h ran in the Indium image (serial log)"
+    echo "PASS: /bin/ssh-keygen -h ran in the Indium image (serial log)"
     echo "PASS: -- mode=prism fell back to the v1 session and a typed command echoed"
     echo "PASS: Indium renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
     if [ ! -f "$INITRAMFS_BIN/prismd.elf" ] || [ ! -f "$INITRAMFS_BIN/prismterm.elf" ] \
