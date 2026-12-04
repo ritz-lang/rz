@@ -1,0 +1,138 @@
+# The display connection init grants prismterm: its channel endpoint and
+# the shared buffers prismd grants on it.
+#
+# `EndpointChannel` carries one display-protocol frame per ritzlib.ipc
+# message (api.display_protocol MSG_DISPLAY), and `GrantedMemory` maps each
+# buffer prismd names in CreateBuffer by the handle its grant landed at.
+# Both are the Harland halves of display_link's FrameChannel and
+# BufferSource; off Harland every call reports that nothing was granted.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { Message, MSG_MAX_PAYLOAD, recv, send }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.shm { Shm }
+import ritzlib.span { Span }
+import ritzlib.time { sleep_ms }
+
+import api.display_protocol { CreateBuffer, MSG_DISPLAY, Role }
+import prismd.handles { CLIENT_ENDPOINT, drop_ambient_display }
+import term.app { TermApp, run }
+import term.display_link {
+    BufferSource, ChannelError, DisplayLink, FrameChannel, LinkError,
+}
+import types.rect { Size }
+
+# How long to wait for init's grant of the endpoint: it follows the spawn.
+const GRANT_WAIT_MS: i64 = 2000
+
+# This process's end of the display channel.
+pub struct EndpointChannel
+    endpoint: CapHandle
+    msg: Message                # the one message buffer, reused per frame
+
+impl EndpointChannel
+    # The channel at the packed handle `packed`, once init has granted it.
+    # None when no grant lands within GRANT_WAIT_MS, or off Harland.
+    pub fn granted(packed: u64) -> Option<EndpointChannel>
+        var channel = EndpointChannel {
+            endpoint: CapHandle.from_packed(packed),
+            msg: Message.new(MSG_DISPLAY),
+        }
+        var waited: i64 = 0
+        while waited < GRANT_WAIT_MS
+            # A held endpoint with an empty queue answers Again; Perm means
+            # the grant has not landed yet.
+            match recv(@channel.endpoint, @&channel.msg)
+                Ok(_) => return Some(channel)
+                Err(e) =>
+                    match e
+                        Again => return Some(channel)
+                        Perm => pass
+                        _ => return None
+            sleep_ms(1)
+            waited += 1
+        None
+
+impl FrameChannel for EndpointChannel
+    fn send(self: @&EndpointChannel, frame: [u8]) -> Result<(), ChannelError>
+        if frame.len > MSG_MAX_PAYLOAD
+            return Err(ChannelError.Full)
+        self.msg.set_msg_type(MSG_DISPLAY)
+        for i in 0..frame.len
+            self.msg.payload[i] = frame[i]
+        self.msg.set_payload_len(frame.len)
+        match send(@self.endpoint, @self.msg)
+            Ok(_) => Ok(())
+            Err(e) => Err(channel_error(e))
+
+    fn poll(self: @&EndpointChannel, frame: [u8]) -> Option<i64>
+        match recv(@self.endpoint, @&self.msg)
+            Ok(got) =>
+                if self.msg.msg_type() != MSG_DISPLAY
+                    return Some(0)
+                var n: i64 = got.len()
+                if n > frame.len
+                    n = frame.len
+                if n > MSG_MAX_PAYLOAD
+                    n = MSG_MAX_PAYLOAD
+                if n < 0
+                    n = 0
+                for i in 0..n
+                    frame[i] = self.msg.payload[i]
+                Some(n)
+            Err(_) => None
+
+# A send failure as the link reports it: a full queue may drain, anything
+# else means the peer is gone.
+fn channel_error(e: Errno) -> ChannelError
+    match e
+        Again => ChannelError.Full
+        _ => ChannelError.Closed
+
+# The buffers prismd granted this process, mapped. The Shm values stay here
+# so each mapping lives as long as the link that writes it.
+pub struct GrantedMemory
+    held: Vec<Shm>
+
+impl GrantedMemory
+    pub fn new() -> GrantedMemory
+        GrantedMemory { held: vec_new<Shm>() }
+
+impl BufferSource for GrantedMemory
+    fn map(self: @&GrantedMemory, grant: @CreateBuffer) -> Option<Span<u8>>
+        # The object must hold every row the geometry names: a short one
+        # would let the renderer write past the mapping.
+        let rows: i64 = grant.stride as i64 * grant.height as i64
+        if grant.bytes as i64 < rows or grant.handle == 0
+            return None
+        let shm: Shm = match Shm.from_handle(grant.handle as i64, grant.bytes as i64)
+            Ok(s) => s
+            Err(_) => return None
+        let bytes: Span<u8> = match shm.map()
+            Ok(m) => m
+            Err(_) => return None
+        self.held.push(shm)
+        Some(bytes)
+
+# Run `app` on the display connection init granted this process: open the
+# endpoint, handshake with prismd, create a fullscreen surface that asks for
+# `size` until prismd configures it, and run the terminal until the shell
+# exits or prismd closes the surface. Err(NoServer) when no endpoint was
+# granted; the other LinkErrors when prismd did not take the surface.
+pub fn run_on_display(app: @&TermApp, size: Size) -> Result<(), LinkError>
+    let channel: EndpointChannel = match EndpointChannel.granted(CLIENT_ENDPOINT)
+        Some(c) => c
+        None => return Err(LinkError.NoServer)
+    let memory: GrantedMemory = GrantedMemory.new()
+    var link: DisplayLink<EndpointChannel, GrantedMemory> = DisplayLink.new(channel, memory)
+    link.open("prismterm", "prismterm", Role.Fullscreen, size)?
+    # The surface is up, so the frame this process inherited is not its to
+    # draw on.
+    match drop_ambient_display()
+        Ok(_) => pass
+        Err(_) => pass
+    run(app, @&link)
+    Ok(())
