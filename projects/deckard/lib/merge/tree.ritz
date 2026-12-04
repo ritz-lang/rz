@@ -1,0 +1,393 @@
+# merge/tree: git's tree-level 3-way merge, into an index with stages.
+#
+# Three trees (the merge base, ours and theirs) are walked together, one
+# directory level at a time, and every path is decided as
+# `git read-tree -m --aggressive` decides it (unpack-trees.c,
+# threeway_merge): a path only one side changed takes that side; a path
+# both sides changed the same way, or deleted, is merged; a path deleted on
+# one side and unchanged on the other is removed. Anything else is left
+# unmerged as index stages: 1 the base, 2 ours, 3 theirs, each present only
+# where that tree has the path. This is the tree step of git's `resolve`
+# strategy; merging the contents of a conflicted file is the next step's.
+#
+# Where one tree has a file and another a directory of the same name, git
+# merges the file and the directory's contents as separate paths, but the
+# tree holding the file is "in the way" for everything below that name (and
+# the tree holding the directory is in the way of the file), so neither can
+# be taken cleanly against it. That is git's df_conflict_entry, kept here
+# as Slot.InTheWay.
+#
+# A tree is untrusted input: every path must pass `validate_path`, which
+# also bounds how deep the walk can go.
+
+import ritzlib.cmp { Ordering, cmp_i64 }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sort { sort_by }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.index { Index, IndexEntry, index_entry_new, index_new }
+import lib.index_path { validate_path }
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { Object, ObjectKind }
+import lib.object.tree { FileMode, Tree, TreeEntry, parse_tree }
+import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+
+const INDEX_VERSION: u32 = 2
+const BASE: i64 = 0
+const OURS: i64 = 1
+const THEIRS: i64 = 2
+const SIDES: i64 = 3
+const NO_SIDES: u8 = 0
+const SLASH: u8 = 47
+
+# Why three trees could not be merged.
+pub enum TreeMergeError
+    Odb(OdbError)               # a tree could not be read
+    NotATree(ObjectId)          # the ID names a blob, commit or tag
+    BadTree(ObjectId, String)   # the tree does not parse, and why
+    DuplicateEntry(String)      # one tree holds this path twice
+    UnsafePath(String)          # a path escapes the worktree or names `.git`
+    HashKindMismatch            # the three trees do not share one hash kind
+
+impl TreeMergeError
+    # One sentence naming what was wrong, for a command's fatal message.
+    pub fn describe(self: TreeMergeError) -> String
+        var out: String = string_new()
+        match self
+            Odb(e) =>
+                let message: String = e.describe()
+                let text: StrView = message.as_view()
+                format_into(@&out, "{text}")
+            NotATree(id) =>
+                let hex: String = id.to_hex()
+                let text: StrView = hex.as_view()
+                format_into(@&out, "object {text} is not a tree")
+            BadTree(id, reason) =>
+                let hex: String = id.to_hex()
+                let text: StrView = hex.as_view()
+                let why: StrView = reason.as_view()
+                format_into(@&out, "tree {text} does not parse: {why}")
+            UnsafePath(path) =>
+                let text: StrView = path.as_view()
+                format_into(@&out, "`{text}` is not a safe worktree path")
+            DuplicateEntry(path) =>
+                let text: StrView = path.as_view()
+                format_into(@&out, "a tree holds `{text}` twice")
+            HashKindMismatch =>
+                format_into(@&out, "the trees do not share one hash kind")
+        out
+
+# The merged index, and how many of its paths are left unmerged.
+pub struct MergedTree
+    index: Index
+    conflicts: i64
+
+impl MergedTree
+    # The index: stage 0 for each merged path, stages 1-3 for the rest,
+    # sorted by path then stage as `Index.to_bytes` requires.
+    pub fn index(self: @MergedTree) -> @Index
+        @self.index
+
+    # The number of paths left at stages 1-3; 0 for a clean merge.
+    pub fn conflict_count(self: @MergedTree) -> i64
+        self.conflicts
+
+# A non-directory tree entry: what a stage records.
+struct Leaf
+    mode: FileMode
+    id: ObjectId
+
+impl Leaf
+    fn same(self: Leaf, other: Leaf) -> bool
+        self.mode == other.mode and self.id.same(other.id)
+
+# What one tree holds at a path, as the file-level merge sees it.
+enum Slot
+    Absent
+    File(Leaf)
+    InTheWay                    # a directory here, or a file above this path
+
+impl Slot
+    # The file, or None for an absent path or one in the way.
+    fn leaf(self: Slot) -> Option<Leaf>
+        match self
+            File(l) => Some(l)
+            Absent => None
+            InTheWay => None
+
+    fn is_in_the_way(self: Slot) -> bool
+        match self
+            InTheWay => true
+            Absent => false
+            File(_) => false
+
+    # git's same(stage, side) for the base: an absent base matches an absent
+    # side; a base in the way matches nothing, not even an absent side.
+    fn matches(self: Slot, side: Option<Leaf>) -> bool
+        match self
+            Absent => side.is_none()
+            InTheWay => false
+            File(l) =>
+                match side
+                    Some(s) => l.same(s)
+                    None => false
+
+# Two sides agree: both absent, or the same mode and object.
+fn same_side(a: Option<Leaf>, b: Option<Leaf>) -> bool
+    match a
+        Some(x) =>
+            match b
+                Some(y) => x.same(y)
+                None => false
+        None => b.is_none()
+
+# One index entry the merge decided on. Its path is the bytes
+# `paths[path_start..path_start + path_len]` of the merge's path store.
+struct Staged
+    path_start: i64
+    path_len: i64
+    leaf: Leaf
+    stage: u8
+
+# What the walk has decided so far.
+struct Merge
+    kind: HashKind
+    paths: String               # every staged path, back to back
+    staged: Vec<Staged>
+    conflicts: i64
+
+impl Merge
+    fn stage(self: @&Merge, path: StrView, leaf: Leaf, stage: u8)
+        let start: i64 = self.paths.len()
+        self.paths.push_str(path)
+        self.staged.push(Staged {
+            path_start: start,
+            path_len: path.len,
+            leaf: leaf,
+            stage: stage
+        })
+
+    fn path_of(self: @Merge, s: @Staged) -> StrView
+        self.paths.as_view().slice(s.path_start, s.path_start + s.path_len)
+
+    # Decide one path from what each tree holds there: git's threeway_merge
+    # with the --aggressive rules and no index of its own.
+    fn resolve(self: @&Merge, path: StrView, base: Slot, ours: Slot, theirs: Slot)
+        let head: Option<Leaf> = ours.leaf()
+        let remote: Option<Leaf> = theirs.leaf()
+        var head_match: bool = false
+        var remote_match: bool = false
+        if not same_side(head, remote)
+            head_match = base.matches(head)
+            remote_match = base.matches(remote)
+
+        # Only theirs changed it.
+        match remote
+            Some(r) =>
+                if not ours.is_in_the_way() and head_match and not remote_match
+                    self.stage(path, r, 0)
+                    return
+            None => pass
+        # Both changed it alike, or only ours did.
+        match head
+            Some(h) =>
+                if same_side(head, remote)
+                    self.stage(path, h, 0)
+                    return
+                if not theirs.is_in_the_way() and remote_match and not head_match
+                    self.stage(path, h, 0)
+                    return
+            None => pass
+        # Gone from both, or deleted on one side and unchanged on the other.
+        if head.is_none() and remote.is_none()
+            return
+        if head.is_none() and remote_match
+            return
+        if remote.is_none() and head_match
+            return
+
+        self.conflicts += 1
+        match base
+            File(b) => self.stage(path, b, 1)
+            Absent => pass
+            InTheWay => pass
+        match head
+            Some(h) => self.stage(path, h, 2)
+            None => pass
+        match remote
+            Some(r) => self.stage(path, r, 3)
+            None => pass
+
+# Bit `side` of a set of sides.
+fn side_bit(side: i64) -> u8
+    (1 << side) as u8
+
+fn has_side(sides: u8, side: i64) -> bool
+    (sides & side_bit(side)) != 0
+
+# One entry of one of the three trees, met at the current level.
+struct Named
+    side: i64
+    entry: TreeEntry
+
+struct NameOrder
+    unused: i64
+
+fn by_name_then_side(context: @&NameOrder, a: @Named, b: @Named) -> Ordering
+    let by_name: Ordering = a.entry.name.cmp(b.entry.name)
+    if by_name.is_ne()
+        return by_name
+    cmp_i64(a.side, b.side)
+
+# Read tree `id` of `side` into `buf` and add its entries to `level`. The
+# entries view `buf`, which must outlive them.
+fn read_level<S: ObjectStore>(store: @S, kind: HashKind, id: ObjectId, side: i64,
+                              buf: @&ObjectBuf, level: @&Vec<Named>) -> Result<(), TreeMergeError>
+    let object: Object = match store.read(id, buf)
+        Ok(o) => o
+        Err(e) => return Err(TreeMergeError.Odb(e))
+    if object.kind() != ObjectKind.Tree
+        return Err(TreeMergeError.NotATree(id))
+    let tree: Tree = match parse_tree(object.body(), kind)
+        Ok(t) => t
+        Err(e) => return Err(TreeMergeError.BadTree(id, e.describe()))
+    for i in 0..tree.count()
+        match tree.get(i)
+            Some(entry) => level.push(Named { side: side, entry: *entry })
+            None => pass
+    Ok(())
+
+# `dir + "/" + name`, or `name` at the top; refused unless it is a safe path.
+fn join_path(dir: StrView, name: StrView) -> Result<String, TreeMergeError>
+    var path: String = string_from(dir)
+    if not dir.is_empty()
+        path.push(SLASH)
+    path.push_str(name)
+    if not validate_path(path.as_view())
+        return Err(TreeMergeError.UnsafePath(path))
+    Ok(path)
+
+# Merge one directory level. `trees` are the base, ours and theirs at this
+# level, None where that side has no directory here; `in_the_way` are the
+# sides that hold a file at some directory above it. `dir` is the level's
+# path, empty at the top.
+fn merge_level<S: ObjectStore>(store: @S, merge: @&Merge, trees: [3]Option<ObjectId>,
+                               in_the_way: u8, dir: StrView) -> Result<(), TreeMergeError>
+    var base_buf: ObjectBuf = ObjectBuf.new()
+    var ours_buf: ObjectBuf = ObjectBuf.new()
+    var theirs_buf: ObjectBuf = ObjectBuf.new()
+    var level: Vec<Named> = vec_new<Named>()
+    match trees[BASE]
+        Some(id) => read_level(store, merge.kind, id, BASE, @&base_buf, @&level)?
+        None => pass
+    match trees[OURS]
+        Some(id) => read_level(store, merge.kind, id, OURS, @&ours_buf, @&level)?
+        None => pass
+    match trees[THEIRS]
+        Some(id) => read_level(store, merge.kind, id, THEIRS, @&theirs_buf, @&level)?
+        None => pass
+    var order: NameOrder = NameOrder { unused: 0 }
+    sort_by<Named, NameOrder>(@&level, @&order, by_name_then_side)
+
+    var at: i64 = 0
+    while at < level.len
+        let name: StrView = level[at].entry.name
+        var present: u8 = NO_SIDES
+        var dirs: u8 = NO_SIDES
+        var entries: [3]Option<TreeEntry> = [None, None, None]
+        var duplicate: bool = false
+        while at < level.len and level[at].entry.name.eq(name)
+            let side: i64 = level[at].side
+            duplicate = duplicate or has_side(present, side)
+            present = present | side_bit(side)
+            if level[at].entry.mode.is_directory()
+                dirs = dirs | side_bit(side)
+            entries[side] = Some(level[at].entry)
+            at += 1
+        let path: String = join_path(dir, name)?
+        if duplicate
+            return Err(TreeMergeError.DuplicateEntry(path))
+        let files: u8 = present ^ dirs
+
+        if files != NO_SIDES
+            let slots: [3]Slot = slots_at(entries, in_the_way | dirs)
+            merge.resolve(path.as_view(), slots[BASE], slots[OURS], slots[THEIRS])
+        if dirs != NO_SIDES
+            let below: [3]Option<ObjectId> = subtrees_at(entries, dirs)
+            merge_level(store, merge, below, in_the_way | files, path.as_view())?
+    Ok(())
+
+# What each side holds at one name for the file-level merge: its file, or
+# InTheWay for a side in `blocked`.
+fn slots_at(entries: [3]Option<TreeEntry>, blocked: u8) -> [3]Slot
+    var slots: [3]Slot = [Slot.Absent, Slot.Absent, Slot.Absent]
+    for side in 0..SIDES
+        if has_side(blocked, side)
+            slots[side] = Slot.InTheWay
+            continue
+        match entries[side]
+            Some(e) => slots[side] = Slot.File(Leaf { mode: e.mode, id: e.id })
+            None => pass
+    slots
+
+# The tree each side in `dirs` holds at one name, None for the others.
+fn subtrees_at(entries: [3]Option<TreeEntry>, dirs: u8) -> [3]Option<ObjectId>
+    var below: [3]Option<ObjectId> = [None, None, None]
+    for side in 0..SIDES
+        if not has_side(dirs, side)
+            continue
+        match entries[side]
+            Some(e) => below[side] = Some(e.id)
+            None => pass
+    below
+
+# The order an index keeps: by path, then stage.
+struct StagedOrder
+    paths: StrView
+
+fn by_path_then_stage(context: @&StagedOrder, a: @Staged, b: @Staged) -> Ordering
+    let a_path: StrView = context.paths.slice(a.path_start, a.path_start + a.path_len)
+    let b_path: StrView = context.paths.slice(b.path_start, b.path_start + b.path_len)
+    let by_path: Ordering = a_path.cmp(b_path)
+    if by_path.is_ne()
+        return by_path
+    cmp_i64(a.stage as i64, b.stage as i64)
+
+# Merge `ours` and `theirs` against `base`, as `git read-tree -m -i
+# --aggressive <base> <ours> <theirs>` does, into a new index of entries
+# with no stat data. `base` None merges against the empty tree, as for two
+# unrelated histories. Err when a tree is missing, is not a tree, does not
+# parse, holds an unsafe path or holds one path twice, or when the IDs are
+# of different hash kinds.
+pub fn merge_trees<S: ObjectStore>(store: @S, base: Option<ObjectId>, ours: ObjectId,
+                                   theirs: ObjectId) -> Result<MergedTree, TreeMergeError>
+    let kind: HashKind = ours.kind()
+    if theirs.kind() != kind
+        return Err(TreeMergeError.HashKindMismatch)
+    match base
+        Some(id) =>
+            if id.kind() != kind
+                return Err(TreeMergeError.HashKindMismatch)
+        None => pass
+
+    var merge: Merge = Merge {
+        kind: kind,
+        paths: string_new(),
+        staged: vec_new<Staged>(),
+        conflicts: 0
+    }
+    let trees: [3]Option<ObjectId> = [base, Some(ours), Some(theirs)]
+    merge_level(store, @&merge, trees, NO_SIDES, "")?
+
+    var order: StagedOrder = StagedOrder { paths: merge.paths.as_view() }
+    sort_by<Staged, StagedOrder>(@&merge.staged, @&order, by_path_then_stage)
+    var index: Index = index_new(INDEX_VERSION, kind)
+    for i in 0..merge.staged.len
+        let s: Staged = merge.staged[i]
+        var entry: IndexEntry = index_entry_new(merge.path_of(@s), s.leaf.id, s.leaf.mode as u32)
+        entry.stage = s.stage
+        index.add(entry)
+    Ok(MergedTree { index: index, conflicts: merge.conflicts })

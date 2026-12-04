@@ -72,9 +72,6 @@ RITZLIB_ALLOWLIST = {
     "fmt/line.ritz": "LineBuf, a public format_into sink for building a line "
                      "piecewise; #5054 made plain print write once, so only its "
                      "test and docs name it now",
-    "heap.ritz": "BinaryHeap, the H1 priority queue (epic #5191); its "
-                 "production importers (Deckard's history walk, timer queues) "
-                 "land with those tasks",
     "rc.ritz": "Rc/Weak shared ownership for Deckard's shared pack mappings, "
                "interpreter host objects and Tempest/iris parent back-links "
                "(AGAST #5247); its first production importer lands with them",

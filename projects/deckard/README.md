@@ -28,6 +28,11 @@
 #     lib/odb/loose.ritz        loose objects: squeeze zlib, atomic writes
 #     lib/repo.ritz             discovery of the .git directory
 #
+# Merging (DM4) has its library layer, with no command yet:
+#
+#     lib/merge/base.ritz       merge bases, as `git merge-base --all` finds them
+#     lib/merge/tree.ritz       the tree-level 3-way merge into index stages 1-3
+#
 # Commands:
 #
 #     deckard hash-object [-w] <file>   the blob ID, optionally stored loose
