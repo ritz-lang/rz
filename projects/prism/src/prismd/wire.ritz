@@ -1,0 +1,107 @@
+# prismd/wire: display-protocol frames on a Harland channel message, and the
+# keyboard modifier state prismd reports with each key.
+#
+# A frame (api/display_protocol) travels as the payload of one ritzlib.ipc
+# Message of type MSG_DISPLAY; the payload length is the frame's length.
+# prismd reads the keyboard itself, so it tracks which modifiers are held and
+# sends the mask with every Key.
+
+import ritzlib.ipc { Message, MSG_MAX_PAYLOAD }
+import ritzlib.result { Result }
+
+import api.display_protocol {
+    ClientMessage, MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT, MSG_DISPLAY,
+    ProtocolError, ServerMessage, client_decode, client_encode, server_decode,
+    server_encode,
+}
+
+# The evdev codes of the modifier keys.
+const KEY_LEFTCTRL: u32 = 29
+const KEY_LEFTSHIFT: u32 = 42
+const KEY_RIGHTSHIFT: u32 = 54
+const KEY_LEFTALT: u32 = 56
+const KEY_RIGHTCTRL: u32 = 97
+const KEY_RIGHTALT: u32 = 100
+const KEY_LEFTMETA: u32 = 125
+const KEY_RIGHTMETA: u32 = 126
+
+# Why a channel message is not a display frame.
+pub enum WireError
+    NotDisplay(u32)             # a message of another type
+    Malformed(ProtocolError)    # the payload is not a message of that direction
+
+# Encode the server's `msg` into `out` as one MSG_DISPLAY message.
+pub fn put_server(out: @&Message, msg: ServerMessage) -> Result<(), ProtocolError>
+    let payload: [u8] = @out.payload
+    let n: i64 = server_encode(msg, payload[0..MSG_MAX_PAYLOAD])?
+    out.set_msg_type(MSG_DISPLAY)
+    out.set_payload_len(n)
+    Ok(())
+
+# Encode the client's `msg` into `out` as one MSG_DISPLAY message.
+pub fn put_client(out: @&Message, msg: ClientMessage) -> Result<(), ProtocolError>
+    let payload: [u8] = @out.payload
+    let n: i64 = client_encode(msg, payload[0..MSG_MAX_PAYLOAD])?
+    out.set_msg_type(MSG_DISPLAY)
+    out.set_payload_len(n)
+    Ok(())
+
+# The first `len` payload bytes of `msg`, once its type says it is a frame.
+# A length outside the payload is clamped to it.
+fn frame_of(msg: @Message, len: i64) -> Result<[u8], WireError>
+    if msg.msg_type() != MSG_DISPLAY
+        return Err(WireError.NotDisplay(msg.msg_type()))
+    let n: i64 = if len < 0 then 0 else if len > MSG_MAX_PAYLOAD then MSG_MAX_PAYLOAD else len
+    let payload: [u8] = @msg.payload
+    Ok(payload[0..n])
+
+# The client message `msg` carries in its first `len` payload bytes.
+pub fn read_client(msg: @Message, len: i64) -> Result<ClientMessage, WireError>
+    match client_decode(frame_of(msg, len)?)
+        Ok(m) => Ok(m)
+        Err(e) => Err(WireError.Malformed(e))
+
+# The server message `msg` carries in its first `len` payload bytes.
+pub fn read_server(msg: @Message, len: i64) -> Result<ServerMessage, WireError>
+    match server_decode(frame_of(msg, len)?)
+        Ok(m) => Ok(m)
+        Err(e) => Err(WireError.Malformed(e))
+
+# The modifier mask bit an evdev key code holds, or 0 for any other key.
+fn modifier_bit(code: u32) -> u32
+    match code
+        KEY_LEFTSHIFT => MOD_SHIFT
+        KEY_RIGHTSHIFT => MOD_SHIFT
+        KEY_LEFTCTRL => MOD_CTRL
+        KEY_RIGHTCTRL => MOD_CTRL
+        KEY_LEFTALT => MOD_ALT
+        KEY_RIGHTALT => MOD_ALT
+        KEY_LEFTMETA => MOD_META
+        KEY_RIGHTMETA => MOD_META
+        _ => 0
+
+# The modifiers held on the keyboard, as the wire's `mods` mask.
+pub struct Modifiers
+    left: u32                   # bits held by the left-hand keys
+    right: u32                  # bits held by the right-hand keys
+
+impl Modifiers
+    # Nothing held.
+    pub fn new() -> Modifiers
+        Modifiers { left: 0, right: 0 }
+
+    # Record one key transition; keys that are not modifiers change nothing.
+    pub fn apply(self: @&Modifiers, code: u32, pressed: bool)
+        let bit: u32 = modifier_bit(code)
+        if bit == 0
+            return
+        let right_hand: bool = code == KEY_RIGHTSHIFT or code == KEY_RIGHTCTRL or
+            code == KEY_RIGHTALT or code == KEY_RIGHTMETA
+        if right_hand
+            self.right = if pressed then self.right | bit else self.right & (0xFFFFFFFF ^ bit)
+        else
+            self.left = if pressed then self.left | bit else self.left & (0xFFFFFFFF ^ bit)
+
+    # The mask of every modifier either hand holds.
+    pub fn mask(self: @Modifiers) -> u32
+        self.left | self.right

@@ -31,12 +31,10 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
           all, and its own "no display:" line on the terminal is the
           refusal.
 
-The harness itself is real today. The live phases are staged behind
-#5557 (`prismterm`) and #5558 (`init_prism`), whose binaries are not in this
-base: `prism_m1.py selftest` exercises the ready-line parser, the PPM
-readback/decoder, the text and colour assertions and the key encoder, and
-test_prism_boot.sh runs it on every boot. Until the two binaries are in the
-image the live phases print `SKIP: waiting on #5557/#5558`.
+`prism_m1.py selftest` exercises the ready-line parser, the PPM
+readback/decoder, the text and colour assertions, the second-client verdict
+and the key encoder without a guest; test_prism_boot.sh runs it before the
+live boot.
 
 Exit: 0 pass (watch or selftest); 1 a phase failed or QEMU exited; 3 a
 required tool could not be started (a SETUP ERROR, as the boot scripts).
