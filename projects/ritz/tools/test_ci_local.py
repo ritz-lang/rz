@@ -1047,7 +1047,7 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "./rz build ritz/ritz1",
         # The OS image, built once per compiler (#5062); every boot below
         # consumes it read-only (SKIP_BUILD=1).
-        "bash projects/indium/tools/build_os.sh ritz0",
+        "bash projects/indium/tools/build_os.sh",
         # The tier1 step ends with its KVM boot (#4612; SKIP, exit 0, without
         # /dev/kvm; exit 3 only for the same missing tools).
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
@@ -2078,3 +2078,100 @@ def test_parallel_carries_the_boot_pool_and_boots_first(
     assert set(got[1:3]) == {"boot1", "boot2"}
     assert got[-1] == "e2e"
 
+
+
+# --------------------------------------------------------------------------
+# AGAST #5656: ritz0 and ritz1 are at parity, so a train that cannot reach
+# the compiler (tools/compiler_scope.py) builds build-all's OS image, and
+# boots it, under ritz1_bootstrap instead of ritz0.  build_os.sh and
+# os_out.sh read the compiler from RZ_OS_COMPILER; ci_local sets it.
+# --------------------------------------------------------------------------
+
+
+def _os_steps():
+    return [_step("build-all", "Build the OS image"),
+            _step("build-all", "Boot a"),
+            _step("test-all", "Test workspace")]
+
+
+@pytest.fixture
+def compiler_verdict(monkeypatch):
+    calls = []
+
+    def set_verdict(skip: bool):
+        def fake(repo, base):
+            calls.append(base)
+            return ci_local.compiler_scope.Decision(skip, ["verdict", "  why"])
+        monkeypatch.setattr(ci_local.compiler_scope, "decide", fake)
+    set_verdict.calls = calls
+    return set_verdict
+
+
+@pytest.mark.unit
+def test_a_userland_diff_builds_and_boots_the_os_under_ritz1_bootstrap(compiler_verdict):
+    compiler_verdict(True)
+    steps = _os_steps()
+    lines = ci_local.scope_os_compiler(steps, BASE)
+    assert compiler_verdict.calls == [BASE]
+    assert [s.env.get("RZ_OS_COMPILER") for s in steps] == [
+        "ritz1_bootstrap", "ritz1_bootstrap", None], "only build-all's steps"
+    assert any("ritz1_bootstrap" in ln for ln in lines), lines
+
+
+@pytest.mark.unit
+def test_a_compiler_diff_keeps_the_os_under_ritz0(compiler_verdict):
+    compiler_verdict(False)
+    steps = _os_steps()
+    lines = ci_local.scope_os_compiler(steps, BASE)
+    assert all("RZ_OS_COMPILER" not in s.env for s in steps)
+    assert any("ritz0" in ln for ln in lines), lines
+
+
+@pytest.mark.unit
+def test_without_a_diff_base_the_os_stays_under_ritz0(compiler_verdict):
+    compiler_verdict(True)
+    steps = _os_steps()
+    assert ci_local.scope_os_compiler(steps, None) == []
+    assert compiler_verdict.calls == []
+    assert all("RZ_OS_COMPILER" not in s.env for s in steps)
+
+
+@pytest.mark.unit
+def test_a_workflow_rz_os_compiler_wins(compiler_verdict):
+    compiler_verdict(True)
+    steps = _os_steps()
+    steps[0].env["RZ_OS_COMPILER"] = "ritz1"
+    ci_local.scope_os_compiler(steps, BASE)
+    assert steps[0].env["RZ_OS_COMPILER"] == "ritz1"
+
+
+@pytest.mark.unit
+def test_no_compiler_check_without_build_all(compiler_verdict):
+    compiler_verdict(True)
+    assert ci_local.scope_os_compiler([_step("test-all", "Test workspace")], BASE) == []
+    assert compiler_verdict.calls == []
+
+
+@pytest.mark.integration
+def test_main_scopes_the_os_compiler(scope, monkeypatch):
+    seen = []
+    monkeypatch.setattr(ci_local, "scope_os_compiler",
+                        lambda steps, base: seen.append(base) or [])
+    scope.set_verdict(True)
+    assert ci_local.main(GATE + ["--diff-base", BASE]) == 0
+    assert seen == [BASE]
+
+
+@pytest.mark.unit
+def test_the_os_image_compiler_comes_from_rz_os_compiler():
+    """build-all's build step names no compiler: build_os.sh and every boot
+    (through os_out.sh) take RZ_OS_COMPILER, ritz0 when unset."""
+    root = ci_local.REPO_ROOT
+    wf = (root / ".github/workflows/main.yml").read_text()
+    assert "run: bash projects/indium/tools/build_os.sh\n" in wf
+    assert "build_os.sh ritz0" not in wf
+    build_os = (root / "projects/indium/tools/build_os.sh").read_text()
+    assert 'COMPILER="${1:-${COMPILER:-${RZ_OS_COMPILER:-ritz0}}}"' in build_os
+    assert "--compiler ritz0" not in build_os, "the DNS fixture follows the image"
+    os_out = (root / "projects/harland/tools/os_out.sh").read_text()
+    assert 'OS_COMPILER="${COMPILER:-${RZ_OS_COMPILER:-ritz0}}"' in os_out

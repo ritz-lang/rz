@@ -179,6 +179,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boot_pool
+import compiler_scope
 import likely_tests
 import ritz0_scope
 
@@ -624,6 +625,36 @@ def classify(step: Step, rc: int) -> str:
 # --------------------------------------------------------------------------
 
 _KEEP_WORK = re.compile(r'KEEP_WORK="([^"]+)"')
+
+
+# The env var build_os.sh and os_out.sh take the OS image's compiler from
+# (ritz0 when unset), and the compiler a userland gate builds it with.
+OS_COMPILER_ENV = "RZ_OS_COMPILER"
+USERLAND_OS_COMPILER = "ritz1_bootstrap"
+
+
+def scope_os_compiler(steps: list[Step], diff_base: str | None) -> list[str]:
+    """Build build-all's OS image, and boot it, under ritz1_bootstrap when no
+    change since `diff_base` can reach the compiler (AGAST #5656).
+
+    ritz0 and ritz1 are at parity, so only a change to the compiler needs
+    the image ritz0 builds; tools/compiler_scope.py is the same fail-safe
+    verdict that leaves the bootstrap job out.  Sets RZ_OS_COMPILER on each
+    build-all step whose workflow `env:` does not name one, and returns the
+    lines to print: none without a base or a build-all step.
+    """
+    os_steps = [s for s in steps if s.job == "build-all"]
+    if not diff_base or not os_steps:
+        return []
+    decision = compiler_scope.decide(REPO_ROOT, diff_base)
+    if not decision.skip:
+        return ["build-all: the OS image and its boots under ritz0 "
+                "(tools/compiler_scope.py: a change may reach the compiler)"]
+    for s in os_steps:
+        s.env.setdefault(OS_COMPILER_ENV, USERLAND_OS_COMPILER)
+    return [f"build-all: the OS image and its boots under {USERLAND_OS_COMPILER}, "
+            "not ritz0 (tools/compiler_scope.py: no change can reach the "
+            "compiler, AGAST #5656)"]
 
 
 def plan_boot_order(steps: list[Step], boot_names: set[str], *,
@@ -1345,6 +1376,8 @@ def main(argv: list[str] | None = None) -> int:
                 # The read set is reachable: a boot may be the thing this
                 # change breaks, so run the boots first (AGAST #5064).
                 boots_likely = True
+    for line in scope_os_compiler(chosen, args.diff_base):
+        print(line, flush=True)
     plan_skip = args.skip + scoped_out
     if args.parallel and len(selected) > 1 and not args.dry_run:
         return _run_jobs_parallel(selected, chosen, args, scoped_out, plan_skip,
