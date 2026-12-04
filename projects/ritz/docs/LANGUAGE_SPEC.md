@@ -5503,8 +5503,10 @@ types (AGAST #1854). A type is move-only if and only if
   move-only, checked transitively.
 
 Every other type is a **copy type**: the integer, float and `bool` types,
-pointers, references, `StrView`, and every struct, enum, tuple or array built
-only from copy types. A type doesn't become move-only by holding a raw pointer
+pointers, references, `StrView`, `Span<T>` (`[T]`) whatever `T` is, and every
+struct, enum, tuple or array built only from copy types. A span views its
+elements and never owns them, so a `[T]` of a move-only `T` is passed and
+rebound like a reference, and only the owner of the elements drops them. A type doesn't become move-only by holding a raw pointer
 to heap memory. Only `Drop` makes it move-only.
 
 `String` and `Vec<T>` own heap buffers and implement `Drop` (§13.6, AGAST

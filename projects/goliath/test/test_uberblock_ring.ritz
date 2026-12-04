@@ -1,0 +1,606 @@
+# The uberblock ring: label geometry, sealing, the flush-write-flush commit
+# and the choice of state at import, under torn, truncated, corrupted and
+# reordered writes (docs/GOLIATH2_FORMAT.md sections 2 and 8).
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.gvec { Vec, vec_new }
+import goliath.format { Hash256, BLOCK_SIZE, SECTOR_SIZE, LABEL_SIZE, LABEL_GAP, UBERBLOCK_SLOTS }
+import goliath.ref { Ref, Place, Edge, Laddr, Txg, Codec, HASH_ALG_DEFAULT }
+import goliath.uberblock {
+    Uberblock, BootstrapEntry, UBERBLOCK_SIZE, UBERBLOCK_TXG_OFF, UBERBLOCK_ROOT_OFF,
+    UBERBLOCK_DEVICES_OFF, UBERBLOCK_HASH_OFF, UBERBLOCK_SIGNATURE_OFF
+}
+import goliath.uberblock_ring {
+    DeviceError, LabelDevice, RingError, Ring, RingScan, LABEL_COUNT, MIN_DEVICE_BYTES,
+    label_byte, ring_slot_byte, uberblock_seal, uberblock_verify, ring_scan, ring_commit,
+    ring_import
+}
+import test.support.sim_device { SimDevice, IoError, sim_new }
+
+const DEVICE_SECTORS: i64 = 4096
+const DEVICE_BYTES: i64 = DEVICE_SECTORS * 512
+const SECTORS_PER_UBERBLOCK: i64 = 8
+
+# The simulated device as a LabelDevice, its faults reachable through `sim`.
+struct SimLabels
+    sim: SimDevice
+
+fn device_error(why: IoError) -> DeviceError
+    match why
+        IoError.Offline => DeviceError.Offline
+        IoError.OutOfRange => DeviceError.OutOfRange
+        IoError.Failed => DeviceError.Failed
+
+impl LabelDevice for SimLabels
+    fn byte_count(self: @SimLabels) -> i64
+        self.sim.byte_count()
+
+    fn read_at(self: @&SimLabels, byte: i64, into: [u8]) -> Result<(), DeviceError>
+        if byte % SECTOR_SIZE != 0
+            return Err(DeviceError.OutOfRange)
+        match self.sim.read(byte / SECTOR_SIZE, into)
+            Ok(_) => Ok(())
+            Err(why) => Err(device_error(why))
+
+    fn write_at(self: @&SimLabels, byte: i64, from: [u8]) -> Result<(), DeviceError>
+        if byte % SECTOR_SIZE != 0
+            return Err(DeviceError.OutOfRange)
+        match self.sim.write(byte / SECTOR_SIZE, from)
+            Ok(_) => Ok(())
+            Err(why) => Err(device_error(why))
+
+    fn flush(self: @&SimLabels) -> Result<(), DeviceError>
+        match self.sim.flush()
+            Ok(_) => Ok(())
+            Err(why) => Err(device_error(why))
+
+# A device that records the order of writes ('W') and flushes ('F').
+struct Recorder
+    ops: Vec<u8>
+
+impl LabelDevice for Recorder
+    fn byte_count(self: @Recorder) -> i64
+        DEVICE_BYTES
+
+    fn read_at(self: @&Recorder, byte: i64, into: [u8]) -> Result<(), DeviceError>
+        for i in 0..into.len
+            into[i] = 0
+        Ok(())
+
+    fn write_at(self: @&Recorder, byte: i64, from: [u8]) -> Result<(), DeviceError>
+        self.ops.push(87)
+        Ok(())
+
+    fn flush(self: @&Recorder) -> Result<(), DeviceError>
+        self.ops.push(70)
+        Ok(())
+
+fn sim_labels() -> SimLabels
+    SimLabels { sim: sim_new(DEVICE_SECTORS) }
+
+# A state at `txg` whose root is told apart by `seed`.
+fn state(txg: u64, seed: u8) -> Uberblock
+    var hb: [32]u8
+    hb[0] = seed
+    var pool: [16]u8
+    pool[0] = 0x6B
+    var devices: [16]u64
+    devices[0] = 1
+    var boot: [8]BootstrapEntry
+    var sig: [64]u8
+    var zero_hash: [32]u8
+    Uberblock {
+        flags: 0,
+        pool_id: pool,
+        txg: txg,
+        lineage: 7,
+        config_gen: 1,
+        device_count: 1,
+        bootstrap_count: 0,
+        writer_version: 1,
+        time_ns: 0,
+        root: Edge {
+            want: Ref {
+                hash: Hash256 { bytes: hb },
+                stored_len: 4096,
+                logical_len: 4096,
+                codec: Codec.Raw,
+                hash_alg: HASH_ALG_DEFAULT,
+                flags: 0,
+                key_index: 0,
+                counter: 0,
+            },
+            hint: Place {
+                at: Laddr { block: 600 },
+                born: Txg { raw: txg },
+                written: Txg { raw: txg },
+            },
+        },
+        devices: devices,
+        bootstrap: boot,
+        hash: Hash256 { bytes: zero_hash },
+        signature: sig,
+    }
+
+fn label_at(device_bytes: i64, label: i64) -> i64
+    label_byte(device_bytes, label).unwrap_or(-1)
+
+fn slot_at(label: i64, slot: i64) -> i64
+    ring_slot_byte(DEVICE_BYTES, label, slot).unwrap_or(-1)
+
+fn slot_byte(label: i64, txg: u64) -> i64
+    slot_at(label, (txg % (UBERBLOCK_SLOTS as u64)) as i64)
+
+fn slot_lba(label: i64, txg: u64) -> i64
+    slot_byte(label, txg) / SECTOR_SIZE
+
+[[test_helper]]
+fn commit_ok(ring: @&Ring, devs: [SimLabels], txg: u64)
+    let u: Uberblock = state(txg, 1)
+    match ring_commit<SimLabels>(ring, devs, @u)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "commit failed"
+
+[[test_helper]]
+fn commit_range(ring: @&Ring, devs: [SimLabels], first: u64, last: u64)
+    var txg: u64 = first
+    while txg <= last
+        commit_ok(ring, devs, txg)
+        txg += 1
+
+[[test_helper]]
+fn commit_fails(ring: @&Ring, devs: [SimLabels], txg: u64)
+    let u: Uberblock = state(txg, 1)
+    match ring_commit<SimLabels>(ring, devs, @u)
+        Ok(_) =>
+            assert false, "commit succeeded"
+        Err(_) => pass
+
+# The txg import chooses, and how many label copies of it verified.
+[[test_helper]]
+fn imported(devs: [SimLabels], below: Option<u64>) -> u64
+    match ring_import<SimLabels>(devs, below)
+        Ok(scan) =>
+            match scan.choice()
+                Ok(u) => u.txg
+                Err(_) =>
+                    assert false, "no state chosen"
+                    0
+        Err(_) =>
+            assert false, "import failed"
+            0
+
+[[test_helper]]
+fn imported_copies(devs: [SimLabels]) -> i64
+    match ring_import<SimLabels>(devs, None)
+        Ok(scan) => scan.copies()
+        Err(_) =>
+            assert false, "import failed"
+            0
+
+# Overwrite the durable byte at `byte` with its complement.
+[[test_helper]]
+fn corrupt(dev: @&SimLabels, byte: i64)
+    let lba: i64 = byte / SECTOR_SIZE
+    var sector: [512]u8
+    assert dev.sim.read(lba, @sector).is_ok(), "read the sector"
+    let at: i64 = byte % SECTOR_SIZE
+    sector[at] = sector[at] ^ 0xFF
+    assert dev.sim.write(lba, @sector).is_ok(), "write the sector"
+    assert dev.sim.flush().is_ok(), "flush the sector"
+
+# Write a sealed `u` to its slot of `label` only, durably.
+[[test_helper]]
+fn plant(dev: @&SimLabels, label: i64, u: @Uberblock)
+    var block: [4096]u8
+    assert uberblock_seal(u, @block).is_ok(), "seal"
+    assert dev.sim.write(slot_lba(label, u.txg), @block).is_ok(), "write the copy"
+    assert dev.sim.flush().is_ok(), "flush the copy"
+
+# --- Geometry ------------------------------------------------------------------
+
+[[test]]
+fn test_ring_labels_sit_after_the_gap_and_at_the_end() -> i32
+    let last: i64 = DEVICE_BYTES - LABEL_SIZE
+    assert label_at(DEVICE_BYTES, 0) == LABEL_GAP, "label 0 after the gap"
+    assert label_at(DEVICE_BYTES, 1) == LABEL_GAP + LABEL_SIZE, "label 1 abuts it"
+    assert label_at(DEVICE_BYTES, 2) == last - LABEL_SIZE, "label 2"
+    assert label_at(DEVICE_BYTES, 3) == last, "label 3 ends the device"
+    assert label_at(DEVICE_BYTES + 100, 3) == last, "end rounds down to a block"
+    assert slot_at(0, 0) == 69632, "label 0's ring follows its pool label block"
+    assert slot_at(0, 31) == 69632 + 31 * BLOCK_SIZE, "the last slot"
+    assert slot_at(3, 0) == last + BLOCK_SIZE, "label 3's ring"
+    0
+
+[[test]]
+fn test_ring_geometry_refuses_small_devices_and_bad_indices() -> i32
+    assert MIN_DEVICE_BYTES == LABEL_GAP + 4 * LABEL_SIZE, "four labels and the gap"
+    assert label_byte(MIN_DEVICE_BYTES, 3).is_some(), "the smallest device holds four labels"
+    assert label_byte(MIN_DEVICE_BYTES - 1, 0).is_none(), "one byte less does not"
+    assert label_byte(DEVICE_BYTES, LABEL_COUNT).is_none(), "label 4"
+    assert label_byte(DEVICE_BYTES, -1).is_none(), "label -1"
+    assert ring_slot_byte(DEVICE_BYTES, 0, UBERBLOCK_SLOTS).is_none(), "slot 32"
+    assert ring_slot_byte(DEVICE_BYTES, 0, -1).is_none(), "slot -1"
+    0
+
+# --- Seal and verify -------------------------------------------------------------
+
+[[test]]
+fn test_uberblock_seal_verifies_and_any_flip_does_not() -> i32
+    let u: Uberblock = state(9, 3)
+    var block: [4096]u8
+    assert uberblock_seal(@u, @block).is_ok(), "seal"
+    match uberblock_verify(@block)
+        Some(v) =>
+            assert v.txg == 9, "the sealed txg"
+        None =>
+            assert false, "a sealed block verifies"
+    let flips: [5]i64 = [
+        UBERBLOCK_TXG_OFF,
+        UBERBLOCK_ROOT_OFF + 3,
+        UBERBLOCK_DEVICES_OFF,
+        UBERBLOCK_HASH_OFF,
+        UBERBLOCK_HASH_OFF + 31
+    ]
+    for at in flips
+        block[at] = block[at] ^ 0x01
+        assert uberblock_verify(@block).is_none(), "a flipped byte fails the hash"
+        block[at] = block[at] ^ 0x01
+    assert uberblock_verify(@block).is_some(), "restored"
+    0
+
+[[test]]
+fn test_uberblock_hash_leaves_the_signature_out() -> i32
+    let u: Uberblock = state(9, 3)
+    var block: [4096]u8
+    assert uberblock_seal(@u, @block).is_ok(), "seal"
+    block[UBERBLOCK_SIGNATURE_OFF] = 0x5A
+    assert uberblock_verify(@block).is_some(), "a signature added after sealing keeps the hash"
+    0
+
+[[test]]
+fn test_uberblock_verify_refuses_blank_and_short() -> i32
+    var blank: [4096]u8 = [0; 4096]
+    assert uberblock_verify(@blank).is_none(), "a never-written slot"
+    let u: Uberblock = state(9, 3)
+    var block: [4096]u8
+    assert uberblock_seal(@u, @block).is_ok(), "seal"
+    let whole: [u8] = @block
+    assert uberblock_verify(whole[0..UBERBLOCK_SIZE - 1]).is_none(), "a truncated block"
+    0
+
+# --- Commit ----------------------------------------------------------------------
+
+[[test]]
+fn test_ring_commit_writes_the_slot_of_every_label() -> i32
+    var devs: [1]SimLabels = [sim_labels()]
+    var ring: Ring = Ring.new()
+    commit_ok(@&ring, @devs, 5)
+    var block: [4096]u8
+    for label in 0..LABEL_COUNT
+        assert devs[0].sim.read(slot_lba(label, 5), @block).is_ok(), "read"
+        match uberblock_verify(@block)
+            Some(v) =>
+                assert v.txg == 5, "slot 5 holds txg 5"
+            None =>
+                assert false, "every label has a copy"
+        assert devs[0].sim.read(slot_lba(label, 4), @block).is_ok(), "read"
+        assert uberblock_verify(@block).is_none(), "slot 4 is untouched"
+    assert ring.newest().unwrap_or(0) == 5, "the ring advanced"
+    0
+
+[[test]]
+fn test_ring_commit_flushes_before_and_after_the_copies() -> i32
+    var devs: [1]Recorder = [Recorder { ops: vec_new<u8>() }]
+    var ring: Ring = Ring.new()
+    let u: Uberblock = state(1, 1)
+    assert ring_commit<Recorder>(@&ring, @devs, @u).is_ok(), "commit"
+    let ops: [u8] = @devs[0].ops
+    assert ops.len == 6, "one flush, four copies, one flush"
+    assert ops[0] == 70, "the data is flushed before any copy"
+    for i in 1..5
+        assert ops[i] == 87, "a copy per label"
+    assert ops[5] == 70, "the copies are flushed before Ok"
+    0
+
+[[test]]
+fn test_ring_commit_flushes_every_device_before_any_copy() -> i32
+    var devs: [2]Recorder = [Recorder { ops: vec_new<u8>() }, Recorder { ops: vec_new<u8>() }]
+    var ring: Ring = Ring.new()
+    let u: Uberblock = state(1, 1)
+    assert ring_commit<Recorder>(@&ring, @devs, @u).is_ok(), "commit"
+    for d in 0..2
+        let ops: [u8] = @devs[d].ops
+        assert ops.len == 6, "each device: flush, four copies, flush"
+        assert ops[0] == 70, "flushed first"
+        assert ops[5] == 70, "flushed last"
+    0
+
+[[test]]
+fn test_ring_commit_refuses_old_txgs_and_recent_slots() -> i32
+    var devs: [1]SimLabels = [sim_labels()]
+    var ring: Ring = Ring.new()
+    commit_fails(@&ring, @devs, 0)
+    commit_range(@&ring, @devs, 38, 40)
+    assert ring.check(40).is_err(), "the newest again"
+    assert ring.check(39).is_err(), "an older txg"
+    match ring.check(72)
+        Ok(_) =>
+            assert false, "72 shares 40's slot"
+        Err(why) =>
+            match why
+                RingError.RecentSlot => pass
+                _ =>
+                    assert false, "RecentSlot"
+    assert ring.check(70).is_err(), "70 shares 38's slot"
+    assert ring.check(71).is_err(), "71 shares 39's slot"
+    assert ring.check(69).is_ok(), "69's slot held 37, no longer intact"
+    assert ring.check(41).is_ok(), "the next group"
+    0
+
+[[test]]
+fn test_ring_commit_refuses_an_empty_set_and_a_small_device() -> i32
+    var ring: Ring = Ring.new()
+    var none: [0]SimLabels
+    let u: Uberblock = state(1, 1)
+    match ring_commit<SimLabels>(@&ring, @none, @u)
+        Ok(_) =>
+            assert false, "no device"
+        Err(why) =>
+            match why
+                RingError.NoDevice => pass
+                _ =>
+                    assert false, "NoDevice"
+    var small: [1]SimLabels = [SimLabels { sim: sim_new(MIN_DEVICE_BYTES / SECTOR_SIZE - 1) }]
+    match ring_commit<SimLabels>(@&ring, @small, @u)
+        Ok(_) =>
+            assert false, "too small"
+        Err(why) =>
+            match why
+                RingError.TooSmall => pass
+                _ =>
+                    assert false, "TooSmall"
+    assert small[0].sim.flush_count() == 0, "refused before touching the device"
+    0
+
+# --- Import ----------------------------------------------------------------------
+
+[[test]]
+fn test_ring_import_of_a_blank_device_finds_no_state() -> i32
+    var devs: [1]SimLabels = [sim_labels()]
+    match ring_import<SimLabels>(@devs, None)
+        Ok(scan) =>
+            match scan.choice()
+                Ok(_) =>
+                    assert false, "a blank device has no state"
+                Err(why) =>
+                    match why
+                        RingError.NoState => pass
+                        _ =>
+                            assert false, "NoState"
+        Err(_) =>
+            assert false, "a blank device reads"
+    0
+
+[[test]]
+fn test_ring_import_takes_the_newest_past_the_wrap() -> i32
+    var devs: [1]SimLabels = [sim_labels()]
+    var ring: Ring = Ring.new()
+    commit_range(@&ring, @devs, 1, 40)
+    assert imported(@devs, None) == 40, "the newest of 40, written over slots 0..8 twice"
+    assert imported_copies(@devs) == 4, "one copy per label"
+    0
+
+[[test]]
+fn test_ring_import_gives_the_ring_to_continue() -> i32
+    var devs: [1]SimLabels = [sim_labels()]
+    var ring: Ring = Ring.new()
+    commit_range(@&ring, @devs, 1, 40)
+    match ring_import<SimLabels>(@devs, None)
+        Ok(scan) =>
+            var found: Ring = scan.ring()
+            assert found.newest().unwrap_or(0) == 40, "the newest on disk"
+            assert found.check(72).is_err(), "40's slot is protected"
+            assert found.check(70).is_err(), "38's slot is protected"
+            assert found.check(41).is_ok(), "the next group"
+            commit_ok(@&found, @devs, 41)
+        Err(_) =>
+            assert false, "import"
+    assert imported(@devs, None) == 41, "the continued ring"
+    0
+
+[[test]]
+fn test_ring_import_older_than_falls_back() -> i32
+    var devs: [1]SimLabels = [sim_labels()]
+    var ring: Ring = Ring.new()
+    commit_range(@&ring, @devs, 1, 6)
+    assert imported(@devs, Some(6)) == 5, "the state before a damaged newest"
+    assert imported(@devs, Some(2)) == 1, "the oldest"
+    0
+
+[[test]]
+fn test_ring_scan_older_than_skips_the_bound() -> i32
+    var devs: [1]SimLabels = [sim_labels()]
+    var ring: Ring = Ring.new()
+    commit_range(@&ring, @devs, 1, 6)
+    var scan: RingScan = RingScan.older_than(6)
+    assert ring_scan<SimLabels>(@&devs[0], @&scan).is_ok(), "scan"
+    match scan.choice()
+        Ok(u) =>
+            assert u.txg == 5, "the newest under the bound"
+        Err(_) =>
+            assert false, "a state under the bound"
+    assert scan.copies() == 4, "every label"
+    let found: Ring = scan.ring()
+    assert found.newest().unwrap_or(0) == 6, "the ring still counts the bounded state"
+    0
+
+[[test]]
+fn test_ring_import_reads_every_device() -> i32
+    var devs: [2]SimLabels = [sim_labels(), sim_labels()]
+    var ring: Ring = Ring.new()
+    commit_range(@&ring, @devs, 1, 3)
+    var ahead: Ring = ring
+    let set: [SimLabels] = @devs
+    commit_ok(@&ahead, set[1..2], 4)
+    assert imported(@devs, None) == 4, "the second device's newer state"
+    0
+
+[[test]]
+fn test_ring_import_refuses_diverged_states() -> i32
+    var devs: [1]SimLabels = [sim_labels()]
+    var ring: Ring = Ring.new()
+    commit_range(@&ring, @devs, 1, 6)
+    let other: Uberblock = state(6, 2)
+    plant(@&devs[0], 2, @other)
+    match ring_import<SimLabels>(@devs, None)
+        Ok(scan) =>
+            match scan.choice()
+                Ok(_) =>
+                    assert false, "two roots at txg 6"
+                Err(why) =>
+                    match why
+                        RingError.Diverged(txg) =>
+                            assert txg == 6, "the txg both claim"
+                        _ =>
+                            assert false, "Diverged"
+        Err(_) =>
+            assert false, "import"
+    0
+
+[[test]]
+fn test_ring_import_refuses_diverged_mirrors() -> i32
+    var devs: [2]SimLabels = [sim_labels(), sim_labels()]
+    var ring: Ring = Ring.new()
+    commit_range(@&ring, @devs, 1, 3)
+    var forked: Uberblock = state(4, 1)
+    forked.lineage = 8
+    for label in 0..LABEL_COUNT
+        plant(@&devs[1], label, @forked)
+    var left: Ring = ring
+    let set: [SimLabels] = @devs
+    commit_ok(@&left, set[0..1], 4)
+    match ring_import<SimLabels>(@devs, None)
+        Ok(scan) =>
+            assert scan.choice().is_err(), "the same txg in two lineages"
+        Err(_) =>
+            assert false, "import"
+    assert imported(@devs, Some(4)) == 3, "the common past still reads"
+    0
+
+[[test]]
+fn test_ring_import_fails_on_an_unreadable_device() -> i32
+    var devs: [1]SimLabels = [sim_labels()]
+    var ring: Ring = Ring.new()
+    commit_range(@&ring, @devs, 1, 2)
+    devs[0].sim.set_offline(true)
+    match ring_import<SimLabels>(@devs, None)
+        Ok(_) =>
+            assert false, "an offline device"
+        Err(why) =>
+            match why
+                RingError.Io(_) => pass
+                _ =>
+                    assert false, "Io"
+    0
+
+# --- Torn writes -----------------------------------------------------------------
+
+[[test]]
+fn test_ring_torn_copy_is_ignored_while_cached() -> i32
+    var devs: [1]SimLabels = [sim_labels()]
+    var ring: Ring = Ring.new()
+    commit_range(@&ring, @devs, 1, 5)
+    # The cut tears the sector holding the hash. Past it the block is zero
+    # in every uberblock, so a later cut would leave a whole copy.
+    devs[0].sim.set_torn(true)
+    devs[0].sim.set_write_budget(UBERBLOCK_HASH_OFF / SECTOR_SIZE)
+    commit_fails(@&ring, @devs, 6)
+    assert imported(@devs, None) == 5, "a copy torn at its hash is not a state"
+    assert ring.newest().unwrap_or(0) == 5, "a failed commit does not advance the ring"
+    0
+
+[[test]]
+fn test_ring_truncated_commit_after_one_whole_copy_is_the_new_state() -> i32
+    var devs: [1]SimLabels = [sim_labels()]
+    var ring: Ring = Ring.new()
+    commit_range(@&ring, @devs, 1, 5)
+    devs[0].sim.set_write_budget(SECTORS_PER_UBERBLOCK)
+    commit_fails(@&ring, @devs, 6)
+    assert imported(@devs, None) == 6, "label 0's whole copy, its tree flushed first"
+    assert imported_copies(@devs) == 1, "only one copy landed"
+    devs[0].sim.power_loss()
+    assert imported(@devs, None) == 5, "unflushed, the cut loses it"
+    0
+
+[[test]]
+fn test_ring_commit_retries_after_a_cut() -> i32
+    var devs: [1]SimLabels = [sim_labels()]
+    var ring: Ring = Ring.new()
+    commit_range(@&ring, @devs, 1, 5)
+    devs[0].sim.set_torn(true)
+    devs[0].sim.set_write_budget(12)
+    commit_fails(@&ring, @devs, 6)
+    devs[0].sim.power_loss()
+    devs[0].sim.set_torn(false)
+    devs[0].sim.set_write_budget(-1)
+    commit_ok(@&ring, @devs, 6)
+    assert imported(@devs, None) == 6, "the retry"
+    assert imported_copies(@devs) == 4, "all four copies"
+    0
+
+[[test]]
+fn test_ring_corrupt_checksum_on_every_label_falls_back() -> i32
+    var devs: [1]SimLabels = [sim_labels()]
+    var ring: Ring = Ring.new()
+    commit_range(@&ring, @devs, 1, 6)
+    for label in 0..LABEL_COUNT
+        corrupt(@&devs[0], slot_byte(label, 6) + UBERBLOCK_HASH_OFF + 7)
+    assert imported(@devs, None) == 5, "no copy of 6 verifies"
+    0
+
+[[test]]
+fn test_ring_corrupt_checksum_on_some_labels_keeps_the_state() -> i32
+    var devs: [1]SimLabels = [sim_labels()]
+    var ring: Ring = Ring.new()
+    commit_range(@&ring, @devs, 1, 6)
+    for label in 0..3
+        corrupt(@&devs[0], slot_byte(label, 6) + UBERBLOCK_HASH_OFF)
+    assert imported(@devs, None) == 6, "label 3 still holds 6"
+    assert imported_copies(@devs) == 1, "one copy"
+    0
+
+[[test]]
+fn test_ring_reordered_sectors_mix_into_no_state() -> i32
+    var devs: [1]SimLabels = [sim_labels()]
+    var ring: Ring = Ring.new()
+    commit_range(@&ring, @devs, 1, 38)
+    devs[0].sim.set_write_budget(LABEL_COUNT * SECTORS_PER_UBERBLOCK - 1)
+    commit_fails(@&ring, @devs, 39)
+    # Slot 7 held txg 7. Label 0 keeps 39's first sector over 7's tail, label
+    # 1 keeps 39's tail over 7's first sector: neither block is either state.
+    var keep: [8]i64
+    keep[0] = slot_lba(0, 39)
+    for i in 1..SECTORS_PER_UBERBLOCK
+        keep[i] = slot_lba(1, 39) + i
+    devs[0].sim.power_loss_keeping(@keep)
+    assert imported(@devs, None) == 38, "the mixed copies are ignored"
+    0
+
+[[test]]
+fn test_ring_reordered_later_copy_alone_is_the_new_state() -> i32
+    var devs: [1]SimLabels = [sim_labels()]
+    var ring: Ring = Ring.new()
+    commit_range(@&ring, @devs, 1, 38)
+    devs[0].sim.set_write_budget(LABEL_COUNT * SECTORS_PER_UBERBLOCK - 1)
+    commit_fails(@&ring, @devs, 39)
+    # Label 2's copy, written after labels 0 and 1, reached the media alone.
+    var keep: [8]i64
+    for i in 0..SECTORS_PER_UBERBLOCK
+        keep[i] = slot_lba(2, 39) + i
+    devs[0].sim.power_loss_keeping(@keep)
+    assert imported(@devs, None) == 39, "one whole copy is enough"
+    assert imported_copies(@devs) == 1, "and it is the only one"
+    0
