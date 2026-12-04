@@ -116,6 +116,7 @@ pub fn main() -> i32
 | `intern.ritz` | `ritzlib.intern` | Interned strings: Symbol and Interner |
 | `io.ritz` | `ritzlib.io` | High-level I/O functions |
 | `iovec.ritz` | `ritzlib.iovec` | Vectored I/O for scatter/gather writes |
+| `ipc.ritz` | `ritzlib.ipc` | one fixed-size message across a channel endpoint (Harland) |
 | `json.ritz` | `ritzlib.json` | JSON parser and writer: json_parse(StrView) -> Result<Json, JsonError> |
 | `ls.ritz` | `ritzlib.ls` | a POSIX-style `ls`: listing and formatting (AGAST #5093) |
 | `mapping.ritz` | `ritzlib.mapping` | mmap_anon, mmap_anon_shared, mmap_read, mmap_shared and munmap: mappings |

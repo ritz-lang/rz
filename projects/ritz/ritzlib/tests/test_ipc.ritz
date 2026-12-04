@@ -1,0 +1,91 @@
+# ritzlib.ipc: the message layout the kernel copies, the payload bounds, and
+# the failures the Linux build answers on the host.
+#
+# The Harland path is proven end to end by indium's spawn_caps_test, which
+# sends a message between two processes over a granted endpoint; this file
+# pins the 4 KiB layout a kernel queue entry depends on and the errors a
+# caller can get without a kernel to ask.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.ipc {
+    MSG_FLAG_CAPS_FOLLOW, MSG_FLAG_NEEDS_REPLY, MSG_FLAG_NONE, MSG_FLAG_URGENT,
+    MSG_MAX_PAYLOAD, Message, MsgError, MsgHeader, ipc_recv, ipc_send,
+}
+import ritzlib.span { Span, span_from_ptr }
+
+# A packed capability handle: index 0, generation 1.
+const HANDLE: u64 = 1 << 32
+
+# The kernel validates and copies a whole page per message (harland
+# ipc/message.ritz): the header is four u32 and the payload fills the rest.
+[[test]]
+fn test_message_is_one_page() -> i32
+    assert sizeof(MsgHeader) == 16, "a 16-byte header"
+    assert sizeof(Message) == 4096, "a whole page, header and payload"
+    assert MSG_MAX_PAYLOAD == 4080, "a page minus the header"
+    assert MSG_FLAG_NONE == 0, "no flags is zero"
+    assert MSG_FLAG_NEEDS_REPLY == 1, "reply wanted"
+    assert MSG_FLAG_URGENT == 2, "urgent"
+    assert MSG_FLAG_CAPS_FOLLOW == 4, "handles follow"
+    0
+
+# A fresh message names its type, carries no payload, and says so.
+[[test]]
+fn test_new_message_has_no_payload() -> i32
+    let msg: Message = Message.new(7)
+    assert msg.message_type() == 7, "the type it was given"
+    assert msg.flags() == MSG_FLAG_NONE, "no flags"
+    assert msg.payload_len() == 0, "no payload"
+    assert msg.payload().len == 0, "an empty view"
+    0
+
+# write_payload copies the bytes, records the length, and leaves the type.
+[[test]]
+fn test_write_payload_copies_and_records_the_length() -> i32
+    var msg: Message = Message.new(9)
+    var bytes: [3]u8 = [65; 3]
+    let src: Span<u8> = span_from_ptr<u8>(@bytes[0], 3)
+    match msg.write_payload(src)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "three bytes fit"
+    assert msg.payload_len() == 3, "the length that was written"
+    assert msg.message_type() == 9, "the type is unchanged"
+    let got: Span<u8> = msg.payload()
+    assert got.len == 3, "the payload view follows the length"
+    assert got.get(0) == 65 and got.get(2) == 65, "the bytes that were copied"
+    0
+
+# A payload one byte past the page is refused and changes nothing.
+[[test]]
+fn test_write_payload_refuses_a_long_payload() -> i32
+    var msg: Message = Message.new(1)
+    var big: [4081]u8 = [0; 4081]
+    let src: Span<u8> = span_from_ptr<u8>(@big[0], 4081)
+    match msg.write_payload(src)
+        Ok(_) =>
+            assert false, "4081 bytes do not fit a 4080-byte payload"
+        Err(e) =>
+            match e
+                MsgError.TooLong => pass
+    assert msg.payload_len() == 0, "a refused write records no length"
+    0
+
+# Off Harland there is no channel: both calls answer NoSys.
+[[test]]
+fn test_kernel_calls_are_nosys_on_linux() -> i32
+    let endpoint: CapHandle = CapHandle.from_packed(HANDLE)
+    let msg: Message = Message.new(1)
+    match ipc_send(@endpoint, @msg)
+        Err(e) =>
+            assert e.code() == Errno.NoSys.code(), "send"
+        Ok(_) =>
+            assert false, "send without a Harland kernel"
+    var got: Message = Message.new(0)
+    match ipc_recv(@endpoint, @&got)
+        Err(e) =>
+            assert e.code() == Errno.NoSys.code(), "receive"
+        Ok(_) =>
+            assert false, "receive without a Harland kernel"
+    0

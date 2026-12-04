@@ -1,0 +1,107 @@
+# spawn_caps_child: use a granted channel endpoint and shared buffer.
+#
+# spawn_caps_test spawns this program with a pipe on stdin and grants it the
+# sending end of a channel and a read-write handle on a one-page shared
+# object. It reads the packed endpoint handle, the packed object handle and
+# the size from the pipe, maps the object, writes COOKIE, sends a message of
+# type MSG_COOKIE carrying COOKIE, and then proves it holds neither DISPLAY
+# nor INPUT: FB_MAP must be denied, and so must both input syscalls.
+#
+# The denial checks call the raw wrappers: input_poll folds Err(Perm) into
+# Empty, so only sys_input_poll and sys_input_read show the refusal. FB_MAP
+# has no ritzlib wrapper, so its number is named here.
+#
+# Exit 0 only if every step holds; a step number is the failure.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_stdin }
+import ritzlib.ipc { Message, MsgError, ipc_send }
+import ritzlib.shm { Shm }
+import ritzlib.span { Span, span_of_bytes }
+import ritzlib.strview { StrView }
+import ritzlib.sys { sys_input_poll, sys_input_read, syscall1 }
+import spawn_caps_wire { COOKIE, MSG_COOKIE, put_cookie }
+
+# The kernel's framebuffer syscall number (Syscall.FbMap); ritzlib.sys has
+# neither the number nor a wrapper. Not named SYS_*: the syscall-number rule
+# keeps those in ritzlib.sys.
+const NR_FB_MAP: i64 = 211
+const DENIED: i64 = -1
+
+# A spawned child's inherited handles start at index 0, generation 1, with
+# DISPLAY (cap_inherit_ambient). SpawnCaps (#5550) seeds the table from an
+# explicit list instead, so this handle may name nothing, or a capability
+# this child has already finished with; FB_MAP below is what proves the
+# display is absent.
+const INHERITED_DISPLAY_HANDLE: i64 = 1 << 32
+
+fn fail(step: StrView, e: Errno, code: i32) -> i32
+    eprint("spawn_caps_child: {step}: {e.message()}\n")
+    code
+
+pub fn main() -> i32
+    var input: Fd = fd_stdin()
+    var endpoint_packed: u64 = 0
+    var shm_handle: i64 = 0
+    var size: i64 = 0
+    match input.read_exact(span_of_bytes<u64>(@&endpoint_packed))
+        Ok(_) => pass
+        Err(e) => return fail("read endpoint", e, 1)
+    match input.read_exact(span_of_bytes<i64>(@&shm_handle))
+        Ok(_) => pass
+        Err(e) => return fail("read shm handle", e, 2)
+    match input.read_exact(span_of_bytes<i64>(@&size))
+        Ok(_) => pass
+        Err(e) => return fail("read size", e, 3)
+
+    var shm: Shm = match Shm.from_handle(shm_handle, size)
+        Ok(s) => s
+        Err(e) => return fail("adopt shm", e, 4)
+    let bytes: Span<u8> = match shm.map()
+        Ok(b) => b
+        Err(e) => return fail("map shm", e, 5)
+    put_cookie(bytes)
+
+    var cookie: u64 = COOKIE
+    var msg: Message = Message.new(MSG_COOKIE)
+    match msg.write_payload(span_of_bytes<u64>(@&cookie))
+        Ok(_) => pass
+        Err(e) =>
+            match e
+                MsgError.TooLong =>
+                    eprint("spawn_caps_child: an eight-byte payload is too long\n")
+                    return 6
+    let endpoint: CapHandle = CapHandle.from_packed(endpoint_packed)
+    match ipc_send(@endpoint, @msg)
+        Ok(_) => pass
+        Err(e) => return fail("send", e, 7)
+
+    let display: CapHandle = CapHandle.from_packed(INHERITED_DISPLAY_HANDLE)
+    match display.revoke()
+        Ok(_) => pass
+        Err(e) =>
+            if e.code() != Errno.Perm.code() and e.code() != Errno.BadF.code()
+                eprint("spawn_caps_child: revoke display: {e.message()}\n")
+                return 8
+    let fb: i64 = syscall1(NR_FB_MAP, 0)
+    if fb != DENIED
+        eprint("spawn_caps_child: FB_MAP without DISPLAY -> {fb}\n")
+        return 9
+    let polled: i64 = sys_input_poll()
+    if polled != DENIED
+        eprint("spawn_caps_child: INPUT_POLL without INPUT -> {polled}\n")
+        return 10
+    var event: [8]u8 = [0; 8]
+    let read: i64 = sys_input_read(@event[0]) as i64
+    if read != DENIED
+        eprint("spawn_caps_child: INPUT_READ without INPUT -> {read}\n")
+        return 11
+
+    match shm.revoke()
+        Ok(_) => pass
+        Err(e) =>
+            if e.code() != Errno.BadF.code()
+                return fail("revoke shm", e, 12)
+    print("[spawn_caps_child] PASS: cookie sent, no DISPLAY or INPUT\n")
+    0

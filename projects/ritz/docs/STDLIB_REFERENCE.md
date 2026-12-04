@@ -107,6 +107,7 @@ itself.
    - [sys](#sys) - Raw syscall wrappers
    - [cap](#cap) - Capability handles and channel endpoints (Harland)
    - [shm](#shm) - Anonymous shared memory as a grantable capability (Harland)
+   - [ipc](#ipc) - Fixed-size messages over a channel endpoint (Harland)
    - [Program entry](#program-entry) - `_start` and the `main` signatures
 6. [I/O Operations](#io-operations)
    - [io](#io) - Console I/O
@@ -2888,6 +2889,54 @@ pub fn main() -> i32
                 Ok(_) => pass           # the packed handle, to send child 2
                 Err(_) => pass
             shm.revoke()
+        Err(_) => pass                  # NoSys off Harland
+    0
+```
+
+### ipc
+
+**Module**: `ritzlib.ipc`
+
+One fixed-size message across a channel endpoint (Harland; `Err(NoSys)` on
+Linux). A message is one page: a 16-byte header and up to 4080 payload
+bytes, which the kernel copies into the peer endpoint's queue. The endpoint
+is a `CapHandle` to a `CAP_TYPE_CHANNEL` entry: sending needs
+`CAP_RIGHT_SEND` on it, receiving `CAP_RIGHT_RECV`.
+
+| Member | Signature | What it does |
+|--------|-----------|--------------|
+| `Message.new` | `fn(msg_type: u32) -> Message` | An empty message of `msg_type`: no flags, sequence 0, no payload |
+| `m.message_type` | `fn() -> u32` | The application-defined type |
+| `m.flags` | `fn() -> u32` | The `MSG_FLAG_*` bits |
+| `m.payload_len` | `fn() -> u32` | Payload bytes carried |
+| `m.payload` | `fn() -> Span<u8>` | A view of the payload, `payload_len` long |
+| `m.write_payload` | `fn(bytes: Span<u8>) -> Result<(), MsgError>` | Copy `bytes` in and record the length; `Err(TooLong)` past 4080 bytes, the payload unchanged |
+| `ipc_send` | `fn(endpoint: @CapHandle, msg: @Message) -> Result<(), Errno>` | Send it; `Err(Perm)` without SEND, `Err(Pipe)` when the peer closed, `Err(Again)` when the peer's queue is full |
+| `ipc_recv` | `fn(endpoint: @CapHandle, msg: @&Message) -> Result<Received, Errno>` | The next queued message written into `msg`, non-blocking; `Err(Again)` when empty, `Err(Perm)` without RECV |
+
+`Received` reports what the kernel recorded at send time: `sender_pid` is
+the sending process and `payload_len` the payload length. `MSG_MAX_PAYLOAD` is
+4080, and `MSG_FLAG_NONE`, `MSG_FLAG_NEEDS_REPLY`, `MSG_FLAG_URGENT` and
+`MSG_FLAG_CAPS_FOLLOW` are the header's flag bits.
+
+```ritz
+import ritzlib.cap { CAP_RIGHT_SEND, channel_create }
+import ritzlib.ipc { Message, ipc_send }
+import ritzlib.span { span_from_strview }
+
+pub fn main() -> i32
+    match channel_create()
+        Ok(pair) =>
+            match pair.endpoint_b.grant(2, CAP_RIGHT_SEND)
+                Ok(_) =>
+                    var msg: Message = Message.new(1)
+                    match msg.write_payload(span_from_strview("hi"))
+                        Ok(_) =>
+                            match ipc_send(@pair.endpoint_a, @msg)
+                                Ok(_) => pass
+                                Err(_) => pass
+                        Err(_) => pass
+                Err(_) => pass
         Err(_) => pass                  # NoSys off Harland
     0
 ```

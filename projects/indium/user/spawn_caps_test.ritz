@@ -1,0 +1,115 @@
+# spawn_caps_test: a channel endpoint and a shared buffer granted to a child.
+#
+# The parent makes a channel pair and a one-page shared object, spawns
+# /test/spawn_caps_child with a pipe on stdin, and grants the child the
+# sending end of the channel and a read-write handle on the object. It sends
+# the two packed handles and the size down the pipe. The child maps the
+# buffer, writes COOKIE, sends a message carrying COOKIE on the channel, and
+# proves it holds no DISPLAY or INPUT capability. The parent checks COOKIE in
+# its own mapping, the message's type, length and payload, and the sender's
+# pid.
+#
+# The grant follows the spawn because a capability needs the target's table,
+# which exists only then. SpawnCaps (#5550) seeds that table at spawn from an
+# explicit list; the table the child runs with is the same either way.
+#
+# Exit 0 only if every step holds; a step number is the failure.
+
+import ritzlib.cap { CAP_RIGHT_SEND, CapHandle, ChannelPair, channel_create }
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Pipe, pipe }
+import ritzlib.ipc { Message, Received, ipc_recv }
+import ritzlib.shm { Shm, SHM_PAGE_SIZE, SHM_RIGHT_READ, SHM_RIGHT_WRITE }
+import ritzlib.span { Span, span_empty, span_of_bytes }
+import ritzlib.strview { StrView }
+import spawn_caps_wire { COOKIE, MSG_COOKIE, get_cookie }
+
+const CHILD: StrView = "/test/spawn_caps_child"
+
+fn fail(step: StrView, e: Errno, code: i32) -> i32
+    eprint("spawn_caps_test: {step}: {e.message()}\n")
+    code
+
+pub fn main() -> i32
+    let pair: ChannelPair = match channel_create()
+        Ok(p) => p
+        Err(e) => return fail("channel", e, 1)
+    var shm: Shm = match Shm.create(SHM_PAGE_SIZE)
+        Ok(s) => s
+        Err(e) => return fail("create shm", e, 2)
+    let bytes: Span<u8> = match shm.map()
+        Ok(b) => b
+        Err(e) => return fail("map shm", e, 3)
+    bytes.zero()
+
+    var p: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) => return fail("pipe", e, 4)
+    var cmd: Command = command(CHILD, span_empty<StrView>())
+    cmd.stdin_from(@p.read)
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(e) => return fail("spawn", e, 5)
+    p.read.close()
+    let child_pid: i32 = child.pid()
+
+    let granted: CapHandle = match pair.endpoint_b.grant(child_pid as u32, CAP_RIGHT_SEND)
+        Ok(h) => h
+        Err(e) => return fail("grant endpoint", e, 6)
+    var shm_handle: i64 = match shm.grant_to(child_pid, SHM_RIGHT_READ | SHM_RIGHT_WRITE)
+        Ok(h) => h
+        Err(e) => return fail("grant shm", e, 7)
+
+    var endpoint_packed: u64 = granted.packed()
+    match p.write.write_all(span_of_bytes<u64>(@&endpoint_packed))
+        Ok(_) => pass
+        Err(e) => return fail("send endpoint", e, 8)
+    match p.write.write_all(span_of_bytes<i64>(@&shm_handle))
+        Ok(_) => pass
+        Err(e) => return fail("send shm handle", e, 9)
+    var size: i64 = SHM_PAGE_SIZE
+    match p.write.write_all(span_of_bytes<i64>(@&size))
+        Ok(_) => pass
+        Err(e) => return fail("send size", e, 10)
+    p.write.close()
+
+    let code: i32 = match child.wait()
+        Ok(c) => c
+        Err(e) => return fail("wait", e, 11)
+    if code != 0
+        eprint("spawn_caps_test: the child exited {code}\n")
+        return 12
+
+    if get_cookie(bytes) != COOKIE
+        eprint("spawn_caps_test: the child's cookie is not in the shared buffer\n")
+        return 13
+
+    var msg: Message = Message.new(0)
+    let received: Received = match ipc_recv(@pair.endpoint_a, @&msg)
+        Ok(r) => r
+        Err(e) => return fail("receive", e, 14)
+    if msg.message_type() != MSG_COOKIE
+        eprint("spawn_caps_test: message type {msg.message_type()}\n")
+        return 15
+    if received.payload_len != 8
+        eprint("spawn_caps_test: payload length {received.payload_len}\n")
+        return 16
+    if get_cookie(msg.payload()) != COOKIE
+        eprint("spawn_caps_test: the message payload is not the cookie\n")
+        return 17
+    if received.sender_pid != child_pid as u32
+        eprint("spawn_caps_test: sender {received.sender_pid}, child {child_pid}\n")
+        return 18
+
+    match pair.endpoint_a.revoke()
+        Ok(_) => pass
+        Err(e) => return fail("revoke endpoint_a", e, 19)
+    match pair.endpoint_b.revoke()
+        Ok(_) => pass
+        Err(e) => return fail("revoke endpoint_b", e, 20)
+    match shm.revoke()
+        Ok(_) => pass
+        Err(e) => return fail("revoke shm", e, 21)
+    print("[spawn_caps_test] PASS: channel and shared buffer granted to the child\n")
+    0
