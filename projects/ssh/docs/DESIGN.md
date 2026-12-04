@@ -132,13 +132,14 @@ packets to it once userauth succeeds.
 ## 2. Platform traits
 
 Five traits isolate the platform, plus a sixth for the local authentication
-agent. Each layer that needs one takes it as a generic bound
+agent and a seventh, `Console`, for the terminal an interactive shell runs on. Each layer that needs one takes it as a generic bound
 (`<S: SocketStream>`); there are no trait objects, so the binary
 monomorphises the stack once for the platform it targets.
 
 ```text
 trait SocketStream
                fn recv_into(self: @&Self, buf: @&Vec<u8>, max: i64) -> Result<i64, Errno>
+               fn recv_within(self: @&Self, buf: @&Vec<u8>, max: i64, wait_ms: i32) -> Result<i64, Errno>
                fn send_all(self: @&Self, data: Span<u8>) -> Result<i64, Errno>
                fn close(self: @&Self)
 trait Tty      fn show(self: @&Self, text: StrView)
@@ -148,7 +149,20 @@ trait Rng      fn fill(self: @&Self, buf: [u8]) -> Result<(), CryptoError>
 trait KeyStore fn known_host(self: @&Self, host: StrView, port: i64) -> Option<PublicKey>
                fn remember_host(self: @&Self, host: StrView, port: i64, key: @PublicKey) -> Result<(), KeyStoreError>
 trait Agent    fn sign(self: @&Self, key: @PublicKey, data: [u8]) -> Result<Signature, AgentError>
+trait Console  fn enter_raw(self: @&Self) -> bool
+               fn restore(self: @&Self)
+               fn read_typed(self: @&Self, buf: @&Vec<u8>, max: i64, wait_ms: i32) -> Typed
+               fn size(self: @&Self) -> TermSize
+               fn term(self: @&Self) -> StrView
 ```
+
+`Console` is what `lib/driver.ritz`'s shell session needs: with no command,
+`run_client` asks for a pty (the console's TERM and size) and the login
+shell, takes the console raw once the shell is accepted, and alternates short
+waits on the socket (`recv_within`) and the keyboard (`read_typed`),
+forwarding typed bytes through the `~` escapes and sending a window-change
+when `size` changes. It restores the console on every path out. The Linux
+binary has its own poll(2) session (`src/session.ritz`) and does not use it.
 
 `Agent` is the client's *local* authentication agent (`$SSH_AUTH_SOCK`): it
 signs a public-key authentication request with a key the agent holds, so the
@@ -273,8 +287,9 @@ a malicious server. They are not assumed to control the client's machine.
   boots Harland with a translating network, and connects to the host at
   slirp's `10.0.2.2`. Init's `run=` mode proves the handshake and an `id`
   command round-trip on COM1; a Prism boot proves the same in a prismterm,
-  and that two wrong passwords and Ctrl-C at the prompt end in
-  `Permission denied` and exit 255. The guest has no `known_hosts` and no
+  that `ssh` with no command gives a remote shell that runs a typed line and
+  returns to rzsh on `exit`, and that two wrong passwords and Ctrl-C at the
+  prompt end in `Permission denied` and exit 255. The guest has no `known_hosts` and no
   agent (the platform row above), so the first-contact host key is accepted
   (`HostPolicy.AcceptAny`) and identity comes from `-i` only.
 - **Manual acceptance outside CI: `test.rebex.net` and `git@github.com`.**

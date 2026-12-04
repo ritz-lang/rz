@@ -47,7 +47,9 @@ second apart must differ, so the cube is turning. Prints `VK SPLIT`,
 
 `--ssh PORT USER` runs the ssh scenario instead: after the login, the
 terminal runs the shipped `/bin/ssh -i /keys/id_ed25519 ... id`,
-whose screen must show the remote `uid=` line and `SSHOK=0`; a second login
+whose screen must show the remote `uid=` line and `SSHOK=0`; then the same
+login with no command must give a remote shell on a pty that runs a typed
+line (`SHELL42`) and returns to rzsh with `SSHSHELL=0` on `exit`; a third login
 with no key is answered with two wrong passwords and Ctrl-C at the third
 prompt, and must end `Permission denied` and `SSHFAIL=255`. It proves the
 handshake and command round-trip against the boot test's hermetic sshd on
@@ -192,8 +194,20 @@ SSH_HOST = "10.0.2.2"
 QCODES = {
     " ": "spc", "/": "slash", "-": "minus", ".": "dot",
     ";": "semicolon", "=": "equal", "$": "shift-4", "?": "shift-slash",
-    "_": "shift-minus",
+    "_": "shift-minus", "(": "shift-9", ")": "shift-0", "*": "shift-8",
 }
+# The interactive session: a line whose output only a remote shell that ran
+# it can show (the typed text is `$((6*7))`, never 42, and a remote pty
+# echoes it as typed), resent until it shows because keys typed before the
+# shell starts are flushed when ssh takes the terminal raw. With a remote
+# pty, `tty` names it; where the sshd may not give one (harness.py's PTY no)
+# the shell reads a pipe and says `not a tty`. Lines end in LF (Ctrl-J), the
+# newline both a pty and a pipe end a line on.
+SSH_SHELL_PROBE = "echo SHELL$((6*7)) $(tty)"
+SSH_SHELL_MARK = "SHELL42"
+SSH_SHELL_PTY_MARK = "SHELL42 /dev/pts/"
+SSH_SHELL_RESEND_S = 5.0
+LINE_FEED = "ctrl-j"
 
 
 def typed_line(text: str) -> str:
@@ -210,6 +224,11 @@ def typed_line(text: str) -> str:
             raise ValueError(f"no qcode for {ch!r} in a typed line")
     keys.append("ret")
     return " ".join(keys)
+
+
+def typed_lf_line(text: str) -> str:
+    """`text` as a key list ending in LF (Ctrl-J) instead of Enter's CR."""
+    return typed_line(text).removesuffix("ret") + LINE_FEED
 
 
 def load_face(
@@ -806,8 +825,10 @@ def watch(args: argparse.Namespace) -> int:
     large_at, faces = load_faces()
     ssh_ok_line = ""
     ssh_bad_line = ""
+    ssh_shell_line = ""
     ssh_prompts = 0
     ssh_at = 0.0
+    probe_at = 0.0
     if args.ssh is not None:
         port, user = args.ssh
         ssh_ok_line = typed_line(
@@ -815,6 +836,9 @@ def watch(args: argparse.Namespace) -> int:
             f"{SSH_HOST} id ; echo SSHOK=$?")
         ssh_bad_line = typed_line(
             f"/bin/ssh -p {port} -l {user} {SSH_HOST} id ; echo SSHFAIL=$?")
+        ssh_shell_line = typed_line(
+            f"/bin/ssh -i {SSH_KEY_PATH} -p {port} -l {user} "
+            f"{SSH_HOST} ; echo SSHSHELL=$?")
     argv = args.qemu + ["-qmp", f"unix:{args.qmp},server=on,wait=off"]
     start = time.monotonic()
     try:
@@ -947,9 +971,49 @@ def watch(args: argparse.Namespace) -> int:
                     save(shots, "ssh-roundtrip", shot, text)
                     print("SSH ROUNDTRIP command, uid and exit 0")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CLEAR))
-                    phase = "ssh-clear"
+                    phase = "ssh-shell-clear"
                 elif time.monotonic() - ssh_at >= SSH_RESULT_TIMEOUT_S:
                     why = "the ssh command did not round-trip"
+                    break
+                time.sleep(0.1)
+                continue
+            if phase == "ssh-shell-clear":
+                if cleared(lines):
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ssh_shell_line))
+                    ssh_at = time.monotonic()
+                    probe_at = 0.0
+                    phase = "ssh-shell"
+                time.sleep(0.1)
+                continue
+            if phase == "ssh-shell":
+                # A remote shell ran the probe: typing reached it through the
+                # raw terminal and its output came back.
+                want = SSH_SHELL_PTY_MARK if args.ssh_pty == "yes" else SSH_SHELL_MARK
+                ran = [line for line in lines if want in line]
+                if ran:
+                    save(shots, "ssh-shell", shot, text)
+                    print(f"SSH SHELL typed line ran remotely: {ran[0].strip()}")
+                    fbcon_screen.send_keys(
+                        qmp, fbcon_screen.parse_keys(typed_lf_line("exit")))
+                    ssh_at = time.monotonic()
+                    phase = "ssh-shell-exit"
+                elif time.monotonic() - ssh_at >= SSH_RESULT_TIMEOUT_S:
+                    why = "the interactive ssh session never ran a typed line"
+                    break
+                elif time.monotonic() - probe_at >= SSH_SHELL_RESEND_S:
+                    fbcon_screen.send_keys(
+                        qmp, fbcon_screen.parse_keys(typed_lf_line(SSH_SHELL_PROBE)))
+                    probe_at = time.monotonic()
+                time.sleep(0.1)
+                continue
+            if phase == "ssh-shell-exit":
+                if has_line(lines, "SSHSHELL=0"):
+                    save(shots, "ssh-shell-exit", shot, text)
+                    print("SSH SHELL exit returned to rzsh with 0")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CLEAR))
+                    phase = "ssh-clear"
+                elif time.monotonic() - ssh_at >= SSH_RESULT_TIMEOUT_S:
+                    why = "exit in the remote shell did not return to rzsh"
                     break
                 time.sleep(0.1)
                 continue
@@ -1352,7 +1416,15 @@ def main(argv: list[str]) -> int:
         metavar=("PORT", "USER"),
         help="the ssh scenario: run /bin/ssh in the prismterm against the "
              "boot test's hermetic sshd on 10.0.2.2, prove a command round "
-             "trip, then a refused login cancelled with Ctrl-C",
+             "trip, an interactive shell, then a refused login cancelled "
+             "with Ctrl-C",
+    )
+    w.add_argument(
+        "--ssh-pty",
+        choices=("yes", "no"),
+        default="yes",
+        help="whether that sshd gives a session a pty (its PTY line): with "
+             "yes the interactive shell must run on one",
     )
     w.add_argument("qemu", nargs=argparse.REMAINDER)
     args = ap.parse_args(argv)

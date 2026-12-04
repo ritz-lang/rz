@@ -7,16 +7,27 @@
 #
 # Raw mode has no echo, so `echo` prompts write each accepted byte and erase
 # on backspace themselves.
+#
+# ConsoleTerminal is the same terminal as the driver's Console for a login
+# shell: raw for the session, typed bytes read with a bounded wait, and the
+# size the pty reports.
 
 import ritzlib.fd { Fd, fd_stderr, fd_stdin }
 import ritzlib.gvec { Vec, vec_with_cap }
 import ritzlib.io { eprints }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get_or }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec, span_of_bytes }
 import ritzlib.strview { StrView }
+import ritzlib.sys { Winsize }
+import ritzlib.term { get_winsize }
 import ritzlib.termsession { TermSession, term_enter_raw }
+import ritzlib.timedread { TimedRead, read_timeout }
 import ritzlib.tty { is_terminal }
 
+import ssh.connection.modes { TermSize }
+import ssh.console { Console, Typed }
 import ssh.secret { Secret }
 import ssh.terminal { MAX_ANSWER_BYTES, Tty, TtyError }
 
@@ -27,6 +38,12 @@ const BACKSPACE: u8 = 8
 const DELETE: u8 = 127
 const INTERRUPT: u8 = 3
 const ERASE: StrView = "\x08 \x08"
+# The pty a shell gets when the terminal reports no size, and the TERM it
+# gets when the environment names none: what a prismterm emulates.
+const DEFAULT_COLS: u32 = 80
+const DEFAULT_ROWS: u32 = 24
+const DEFAULT_TERM: StrView = "vt100"
+const READ_CHUNK: i64 = 4096
 
 # The process's terminal.
 pub struct ConsoleTty
@@ -97,3 +114,58 @@ fn echo_byte(byte: u8)
     match fd_stderr().write_all(span_of_bytes<[1]u8>(@&one))
         Ok(_) => pass
         Err(_) => pass
+
+# The process's terminal for a login shell. Holds the saved attributes while
+# the session has it raw; dropping it restores them.
+pub struct ConsoleTerminal
+    raw: Option<TermSession>
+
+impl ConsoleTerminal
+    # The terminal, not yet raw.
+    pub fn new() -> ConsoleTerminal
+        ConsoleTerminal { raw: None }
+
+impl Console for ConsoleTerminal
+    fn enter_raw(self: @&ConsoleTerminal) -> bool
+        if not is_terminal(STDIN)
+            return false
+        match term_enter_raw(STDIN)
+            Ok(session) =>
+                self.raw = Some(session)
+                true
+            Err(_) => false
+
+    fn restore(self: @&ConsoleTerminal)
+        self.raw = None
+
+    fn read_typed(self: @&ConsoleTerminal, buf: @&Vec<u8>, max: i64, wait_ms: i32) -> Typed
+        var chunk: [READ_CHUNK]u8
+        let chunk_span: [u8] = span_of_bytes<[READ_CHUNK]u8>(@&chunk)
+        let want: i64 = if max < READ_CHUNK then max else READ_CHUNK
+        let read: TimedRead = match read_timeout(STDIN, chunk_span[0..want], wait_ms)
+            Ok(value) => value
+            Err(_) => return Typed.Ended
+        match read
+            TimedRead.Read(n) =>
+                if n <= 0
+                    return Typed.Ended
+                buf.push_span(chunk_span[0..n])
+                Typed.Bytes(n)
+            TimedRead.TimedOut => Typed.Quiet
+
+    fn size(self: @&ConsoleTerminal) -> TermSize
+        match get_winsize(STDIN)
+            Ok(ws) =>
+                let window: Winsize = ws
+                if window.ws_col == 0 or window.ws_row == 0
+                    return TermSize.chars(DEFAULT_COLS, DEFAULT_ROWS)
+                TermSize {
+                    cols: window.ws_col as u32,
+                    rows: window.ws_row as u32,
+                    width_px: window.ws_xpixel as u32,
+                    height_px: window.ws_ypixel as u32
+                }
+            Err(_) => TermSize.chars(DEFAULT_COLS, DEFAULT_ROWS)
+
+    fn term(self: @&ConsoleTerminal) -> StrView
+        env_get_or("TERM", DEFAULT_TERM)
