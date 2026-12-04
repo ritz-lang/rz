@@ -18,7 +18,7 @@ import mm.pmm {
     pmm_range_has_free, pmm_kernel_phys_end
 }
 import mm.vmm { PTE_PRESENT, PTE_ACCESSED, PTE_DIRTY, PTE_ADDR_MASK, PTE_WRITABLE, DRV_MMIO_BASE, DRV_DMA_BASE, vmm_map_page, vmm_unmap_page, vmm_virt_to_phys, phys_to_virt, vmm_create_user_pml4, vmm_free_pml4, vmm_pte_in }
-import mm.heap { KERNEL_VIRT_BASE, kalloc, kfree, heap_get_free, heap_check }
+import mm.heap { KERNEL_VIRT_BASE, kalloc, kfree, heap_get_free, heap_check, heap_grown_pages }
 import ipc.message { Message, MSG_FLAG_NONE }
 import ipc.channel { ChannelEndpoint, ChannelPair, channel_create, channel_send, channel_recv, channel_close, channel_debug_print }
 import ipc.cap_selftest { ipc_cap_selftest }
@@ -132,6 +132,8 @@ const VMM_TEST_VADDR: u64 = 0xFFFFFFFFD0000000
 const VMM_TEST_PATTERN: u64 = 0xDEADBEEFCAFEBABE
 const KERNEL_LOAD_PHYS: u64 = 0x100000
 const HEAP_TEST_PATTERN: u64 = 0x1234567890ABCDEF
+# One page table's span (2 MiB): a heap that grows by it maps a new table.
+const HEAP_GROWTH_TEST_BYTES: u64 = 0x200000
 const IPC_TEST_MSG_TYPE: u32 = 42
 const IPC_TEST_SENDER: u32 = 1
 const IPC_TEST_RECEIVER: u32 = 2
@@ -179,6 +181,53 @@ fn higher_half_self_test() -> bool
     klog("\n")
     return phys_val == hh_val
 
+# The PMM's free pages and the kernel heap's growth at one moment.
+struct PageMark
+    free: u64                   # pmm_get_free_pages()
+    grown: u64                  # heap_grown_pages()
+
+fn page_mark() -> PageMark
+    PageMark { free: pmm_get_free_pages(), grown: heap_grown_pages() }
+
+# What a window of work did to the PMM, from a mark before it to one after.
+struct PageWindow
+    before: PageMark
+    after: PageMark
+
+impl PageWindow
+    # Pages the window took from the PMM and still holds, other than those
+    # that grew the kernel heap: the heap never returns a page, so its growth
+    # is an allocation that stays, not a leak. 0 when all came back.
+    fn kept(self: @PageWindow) -> i64
+        let spent: i64 = (self.before.free as i64) - (self.after.free as i64)
+        spent - (self.heap_grew() as i64)
+
+    fn heap_grew(self: @PageWindow) -> u64
+        self.after.grown - self.before.grown
+
+    fn log(self: @PageWindow)
+        klog("free pages ")
+        klog_dec(self.before.free as i64)
+        klog(" before, ")
+        klog_dec(self.after.free as i64)
+        klog(" after, heap grew ")
+        klog_dec(self.heap_grew() as i64)
+
+# A page table's span from the heap: the PMM's loss is exactly the heap's
+# growth, page tables included, and none when a free block held it.
+fn heap_growth_self_test() -> bool
+    let before: PageMark = page_mark()
+    let big: *u8 = kalloc(HEAP_GROWTH_TEST_BYTES)
+    let window = PageWindow { before: before, after: page_mark() }
+    if big == 0 as *u8
+        klog("  kalloc of a page table's span failed\n")
+        return false
+    kfree(big)
+    klog("  growth: ")
+    window.log()
+    klog("\n")
+    window.kept() == 0
+
 fn heap_self_test() -> bool
     klog("\nTesting Kernel Heap...\n")
     let alloc1: *u8 = kalloc(64)
@@ -201,7 +250,8 @@ fn heap_self_test() -> bool
     kfree(alloc3)
     if alloc4 != 0 as *u8
         kfree(alloc4)
-    return alloc4 != 0 as *u8 and read_back == HEAP_TEST_PATTERN and heap_check() == 0
+    let grown: bool = heap_growth_self_test()
+    return alloc4 != 0 as *u8 and read_back == HEAP_TEST_PATTERN and heap_check() == 0 and grown
 
 # One message from endpoint A to endpoint B: type, sender and payload arrive.
 fn ipc_self_test(pair: ChannelPair) -> bool
@@ -2460,8 +2510,7 @@ fn quiesce_clean(page: u64) -> bool
     let published: bool = quiesce_publish(link)
     var driver: i64 = -1
     var consumer: i64 = -1
-    var free: u64 = 0
-    var after: u64 = 0
+    var window = PageWindow { before: page_mark(), after: page_mark() }
     let quarantined: u64 = dma_quarantined_pages()
     let parks: u64 = drv_irq_wait_park_count()
     let spawned: i64 = process_spawn_image(driver_stub(), DRIVER_STUB_SURVIVOR, EVENT_DRIVER_GONE as u64)
@@ -2469,9 +2518,9 @@ fn quiesce_clean(page: u64) -> bool
         let pid: u64 = spawned as u64
         net_frame_register(frame, pid)
         if retire_grant(pid, frame) == RETIRE_H and await_park(pid, parks, DRV_TEST_PARK_US)
-            free = pmm_get_free_pages()
+            let before: PageMark = page_mark()
             driver = quiesce_run_driver(DRIVER_STUB_QUIESCE, frame)
-            after = pmm_get_free_pages()
+            window = PageWindow { before: before, after: page_mark() }
             disable_interrupts()
             shm_latch_post(frame, pid, EVENT_DATA)
             enable_interrupts()
@@ -2494,11 +2543,8 @@ fn quiesce_clean(page: u64) -> bool
     klog_dec(consumer)
     klog(", status ")
     klog_dec(status as i64)
-    klog(", free pages ")
-    klog_dec(free as i64)
-    klog(" before, ")
-    klog_dec(after as i64)
-    klog(" after")
+    klog(", ")
+    window.log()
     if not published
         klog(", no snapshot was published")
     if not masked
@@ -2508,19 +2554,19 @@ fn quiesce_clean(page: u64) -> bool
     if newly != 0
         klog(", pages were quarantined")
     klog("\n")
-    driver == 0 and consumer == 0 and status == 0 and masked and published and nodev and after == free and newly == 0
+    driver == 0 and consumer == 0 and status == 0 and masked and published and nodev and window.kept() == 0 and newly == 0
 
 # A double that never reads 0: the run is quarantined, not freed.
 fn quiesce_stuck(page: u64) -> bool
     quiesce_arm(page)
     vio_reset_force_stuck(phys_to_virt(page + QUIESCE_STATUS_OFF))
     let quarantined: u64 = dma_quarantined_pages()
-    let free: u64 = pmm_get_free_pages()
+    let before: PageMark = page_mark()
     let start: u64 = rdtsc()
     let driver: i64 = quiesce_run_driver(DRIVER_STUB_QUIESCE_DMA, 0)
     let waited_us: u64 = (rdtsc() - start) / (tsc_hz() / 1000000)
     vio_reset_force_stuck(0)
-    let after: u64 = pmm_get_free_pages()
+    let window = PageWindow { before: before, after: page_mark() }
     let newly: u64 = dma_quarantined_pages() - quarantined
     let status: u8 = quiesce_status(page)
     let masked: bool = quiesce_masked(page)
@@ -2530,22 +2576,20 @@ fn quiesce_stuck(page: u64) -> bool
     klog_dec(status as i64)
     klog(", ")
     klog_dec(newly as i64)
-    klog(" pages quarantined, free pages ")
-    klog_dec(free as i64)
-    klog(" before, ")
-    klog_dec(after as i64)
-    klog(" after, ")
+    klog(" pages quarantined, ")
+    window.log()
+    klog(", ")
     klog_dec(waited_us as i64)
     klog(" us\n")
-    driver == 0 and status != 0 and masked and newly == QUIESCE_RUN_PAGES and after == free - QUIESCE_RUN_PAGES and waited_us >= VIRTIO_RESET_TIMEOUT_US
+    driver == 0 and status != 0 and masked and newly == QUIESCE_RUN_PAGES and window.kept() == QUIESCE_RUN_PAGES as i64 and waited_us >= VIRTIO_RESET_TIMEOUT_US
 
 # The driver drops its IRQ handle: quiesced there, freed once at exit.
 fn quiesce_revoked(page: u64) -> bool
     quiesce_arm(page)
     let quarantined: u64 = dma_quarantined_pages()
-    let free: u64 = pmm_get_free_pages()
+    let before: PageMark = page_mark()
     let driver: i64 = quiesce_run_driver(DRIVER_STUB_QUIESCE_REVOKE, 0)
-    let after: u64 = pmm_get_free_pages()
+    let window = PageWindow { before: before, after: page_mark() }
     let newly: u64 = dma_quarantined_pages() - quarantined
     let status: u8 = quiesce_status(page)
     let masked: bool = quiesce_masked(page)
@@ -2553,15 +2597,12 @@ fn quiesce_revoked(page: u64) -> bool
     klog_dec(driver)
     klog(", status ")
     klog_dec(status as i64)
-    klog(", free pages ")
-    klog_dec(free as i64)
-    klog(" before, ")
-    klog_dec(after as i64)
-    klog(" after")
+    klog(", ")
+    window.log()
     if not masked
         klog(", an MSI-X entry is unmasked")
     klog("\n")
-    driver == 0 and status == 0 and masked and after == free and newly == 0
+    driver == 0 and status == 0 and masked and window.kept() == 0 and newly == 0
 
 fn drv_quiesce_self_test() -> bool
     klog("\nTesting driver_quiesce on a device double...\n")
