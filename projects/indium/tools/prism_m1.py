@@ -19,6 +19,10 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
           prismd") is not it.
   SPLASH  the greeter's splash: the Indium art with its translucent bar.
   GREETER the login: the art with one empty field under the bar.
+  KEYLAG  each key of the wrong password, struck one at a time, shows in
+          the field within the key budget: the time from QMP send-key to
+          the first screendump whose field differs. The budget is 250 ms
+          under TCG and 50 ms under KVM (`--key-budget-ms` overrides it).
   DENIED  a wrong password leaves the login up, saying so in the field.
   TERM    the right password brings prismterm's shell prompt: the
           greeter is gone and the user's terminal is what is on screen.
@@ -72,6 +76,13 @@ import prism_session  # noqa: E402  (font faces and the text decoder)
 EXIT_FAIL = 1
 EXIT_SETUP = 3
 POLL_S = 0.2
+
+# The longest a typed key may take to reach the screen, from send-key to the
+# screendump that shows it, by the machine's accelerator.
+KEY_BUDGET_TCG_MS = 250.0
+KEY_BUDGET_KVM_MS = 50.0
+# How long one key may take to show at all before the phase gives up.
+KEY_SHOW_TIMEOUT_S = 10.0
 
 # prismd's readiness announcement, as init reads it. One line, naming both
 # the server and the state; init's own chatter ("starting prismd") is not.
@@ -167,6 +178,43 @@ def type_keys(text: str) -> str:
         else:
             raise ValueError(f"cannot type {ch!r}")
     return " ".join(tokens)
+
+
+def uses_kvm(qemu_argv: list[str]) -> bool:
+    """Whether a QEMU command line runs on KVM rather than TCG."""
+    for i, arg in enumerate(qemu_argv):
+        if arg == "-enable-kvm":
+            return True
+        if arg in ("-accel", "-machine", "-M") and i + 1 < len(qemu_argv):
+            opts = qemu_argv[i + 1].split(",")
+            if opts[0] == "kvm" or "accel=kvm" in opts or any(
+                o.startswith("accel=kvm") for o in opts
+            ):
+                return True
+    return False
+
+
+def key_budget_ms(qemu_argv: list[str], override: float | None) -> float:
+    """The key-to-frame budget for this machine: `override`, else by accelerator."""
+    if override is not None:
+        return override
+    return KEY_BUDGET_KVM_MS if uses_kvm(qemu_argv) else KEY_BUDGET_TCG_MS
+
+
+def key_tokens(keys: str) -> list[str]:
+    """The keys of a send-key sequence that type into the field: all but Enter."""
+    return [k for k in keys.split() if k != "ret"]
+
+
+def field_bytes(frame: "Frame") -> bytes:
+    """The RGB bytes of the login field's rect, row after row."""
+    stage = _art().stage(frame.width, frame.height, _frame_face(frame))
+    fx, fy, fw, fh = stage.field
+    rows = []
+    for y in range(fy, fy + fh):
+        start = (y * frame.width + fx) * 3
+        rows.append(frame.rgb[start:start + fw * 3])
+    return b"".join(rows)
 
 
 def reddish(pixel: tuple[int, int, int]) -> bool:
@@ -366,6 +414,27 @@ def selftest() -> int:
         print("FAIL: selftest second client verdict before it answered")
         return EXIT_FAIL
 
+    kvm_cases = [
+        (["-cpu", "Haswell-v1"], False),
+        (["-enable-kvm"], True),
+        (["-accel", "kvm"], True),
+        (["-accel", "tcg"], False),
+        (["-machine", "q35,accel=kvm"], True),
+        (["-machine", "q35,kernel-irqchip=split"], False),
+    ]
+    for argv, want in kvm_cases:
+        if uses_kvm(argv) != want:
+            print(f"FAIL: selftest accelerator {argv}: want kvm={want}")
+            return EXIT_FAIL
+    if key_budget_ms(["-enable-kvm"], None) != KEY_BUDGET_KVM_MS \
+            or key_budget_ms([], None) != KEY_BUDGET_TCG_MS \
+            or key_budget_ms([], 75.0) != 75.0:
+        print("FAIL: selftest key budget")
+        return EXIT_FAIL
+    if key_tokens("n o p e ret") != ["n", "o", "p", "e"]:
+        print("FAIL: selftest key tokens")
+        return EXIT_FAIL
+
     keys = type_keys("printf '\\033[31mRED\\033[0m\\n'")
     if "backslash" not in keys or "apostrophe" not in keys or "shift-r" not in keys:
         print(f"FAIL: selftest key encoder: {keys}")
@@ -416,7 +485,7 @@ def selftest() -> int:
         print("FAIL: selftest dark row read as red")
         return EXIT_FAIL
 
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, second connection)")
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, second connection, key budget)")
     return 0
 
 
@@ -435,6 +504,7 @@ class Watch:
     serial_path: Path
     shots: Path
     deadline: float
+    key_budget_ms: float = KEY_BUDGET_TCG_MS
     qemu: subprocess.Popen = field(init=False)
 
     def shot(self, qmp: fbcon_screen.Qmp) -> Frame | None:
@@ -481,7 +551,8 @@ class Watch:
         ) is None:
             return False
         print(f"{tag} the login is up, one field under the bar")
-        self.send(qmp, prism_session.WRONG)
+        if not self.type_timed(qmp, tag, prism_session.WRONG):
+            return False
         if self.wait_frame(
             qmp, f"{tag}: a wrong password denied",
             lambda f: login_field(f) == denied,
@@ -489,6 +560,56 @@ class Watch:
             return False
         print(f"DENIED {tag.lower()}: a wrong password left the login up")
         self.send(qmp, prism_session.PASSWORD)
+        return True
+
+    def key_to_frame(self, qmp: fbcon_screen.Qmp, key: str) -> float | None:
+        """Strike `key` and return the seconds until a screendump shows the
+        login field changed; None when it never does. The time is taken when
+        that screendump returns, so it bounds the latency from above."""
+        before = self.shot(qmp)
+        if before is None:
+            return None
+        baseline = field_bytes(before)
+        start = time.monotonic()
+        reply = qmp.call("send-key", keys=[{"type": "qcode", "data": key}])
+        if "error" in reply:
+            raise ConnectionError(f"send-key {key}: {reply['error']}")
+        give_up = min(self.deadline, start + KEY_SHOW_TIMEOUT_S)
+        while time.monotonic() < give_up:
+            frame = self.shot(qmp)
+            if frame is not None and field_bytes(frame) != baseline:
+                return time.monotonic() - start
+        return None
+
+    def type_timed(self, qmp: fbcon_screen.Qmp, tag: str, keys: str) -> bool:
+        """Type `keys` into the login one at a time, timing each key from
+        send-key to the frame that shows it, then press Enter. Fails when a
+        key misses the budget or the field does not read one mask per key."""
+        typed = key_tokens(keys)
+        lags: list[float] = []
+        for n, key in enumerate(typed, start=1):
+            lag = self.key_to_frame(qmp, key)
+            if lag is None:
+                print(f"FAIL: {tag}: key {n} ({key}) never reached the login field")
+                return False
+            lags.append(lag * 1000)
+            masks = "*" * n
+            if self.wait_frame(
+                qmp, f"{tag}: the field to show {masks}",
+                lambda f: login_field(f) == masks,
+            ) is None:
+                return False
+            # The key's release (send-key's hold time) lands before the next.
+            time.sleep(fbcon_screen.KEY_GAP_S)
+        worst = max(lags)
+        shown = ", ".join(f"{ms:.0f}" for ms in lags)
+        if worst > self.key_budget_ms:
+            print(f"FAIL: {tag}: key-to-frame {worst:.0f} ms over the "
+                  f"{self.key_budget_ms:.0f} ms budget (keys: {shown} ms)")
+            return False
+        print(f"KEYLAG {tag.lower()}: key-to-frame max {worst:.0f} ms, "
+              f"budget {self.key_budget_ms:.0f} ms (keys: {shown} ms)")
+        self.send(qmp, "ret")
         return True
 
     def wait_screen(self, qmp: fbcon_screen.Qmp, what: str, predicate):
@@ -522,7 +643,8 @@ def _start(args: argparse.Namespace) -> Watch | None:
     except OSError as e:
         print(f"SETUP ERROR: QEMU could not be started: {e}", file=sys.stderr)
         return None
-    state = Watch(Path(args.qmp), serial, shots, time.monotonic() + args.timeout)
+    state = Watch(Path(args.qmp), serial, shots, time.monotonic() + args.timeout,
+                  key_budget_ms(args.qemu, args.key_budget_ms))
     state.qemu = qemu
     return state
 
@@ -626,6 +748,8 @@ def _live_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--serial", required=True)
     p.add_argument("--shots", required=True)
     p.add_argument("--timeout", type=float, default=300)
+    p.add_argument("--key-budget-ms", type=float, default=None,
+                   help="key-to-frame budget (default 250 under TCG, 50 under KVM)")
     p.add_argument("qemu", nargs=argparse.REMAINDER)
 
 

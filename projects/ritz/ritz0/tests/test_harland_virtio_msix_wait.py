@@ -167,6 +167,60 @@ fn main() -> i32
     0
 """
 
+INPUT_PENDING_CHECKS = {
+    1: "virtio_input_pending with no device",
+    2: "virtio_input_init failed",
+    3: "a fresh device reported an event pending",
+    4: "an edge posted before the first read was queued",
+    5: "the first read of an empty console queue was not Empty",
+    6: "a queued edge was not pending",
+    7: "the queued edge did not read back",
+    8: "a read edge stayed pending",
+}
+
+# What a wait under WAIT_INPUT reads: whether a record waits on the virtio
+# device or the console keyboard's queue (syscall/runtime/input.ritz
+# input_records_pending picks between them).
+INPUT_PENDING_PROGRAM = """\
+import drivers.virtio.input { virtio_input_init, virtio_input_pending }
+import drivers.input.console {
+    ConsoleKeys, ConsolePoll, console_block, console_key_read, console_keyboard,
+    console_keys_pending, input_post_key,
+}
+import io { fake_msix_present }
+
+const KEY_A: u16 = 30
+
+fn main() -> i32
+    if virtio_input_pending()
+        return 1
+    fake_msix_present(true)
+    if virtio_input_init() != 0
+        return 2
+    if virtio_input_pending()
+        return 3
+    # The console keyboard's queue, as on a machine with no virtio keyboard.
+    console_block(false)
+    console_keyboard(ConsoleKeys.AllKeys)
+    input_post_key(KEY_A, true)
+    if console_keys_pending()
+        return 4
+    match console_key_read()
+        ConsolePoll.Empty => pass
+        ConsolePoll.Event(_) => return 5
+        ConsolePoll.NoDevice => return 5
+    input_post_key(KEY_A, true)
+    if not console_keys_pending()
+        return 6
+    match console_key_read()
+        ConsolePoll.Event(_) => pass
+        ConsolePoll.Empty => return 7
+        ConsolePoll.NoDevice => return 7
+    if console_keys_pending()
+        return 8
+    0
+"""
+
 # input.ritz reads console modifier events; the console queue is its own module.
 INPUT_REAL = ["drivers/virtio/input.ritz", "drivers/input/console.ritz"] + \
              [r for r in REAL if r != "drivers/virtio/blk.ritz"]
@@ -185,3 +239,8 @@ def test_blk_without_msix_still_polls(tmp_path):
 def test_input_event_queue_signals_msix_entry_0(tmp_path):
     rc = _run(tmp_path, INPUT_PROGRAM, real=INPUT_REAL)
     assert rc == 0, f"check {rc}: {INPUT_CHECKS.get(rc, 'crashed or unknown exit code')}"
+
+
+def test_input_pending_reads_the_device_and_the_console_queue(tmp_path):
+    rc = _run(tmp_path, INPUT_PENDING_PROGRAM, real=INPUT_REAL)
+    assert rc == 0, f"check {rc}: {INPUT_PENDING_CHECKS.get(rc, 'crashed or unknown exit code')}"

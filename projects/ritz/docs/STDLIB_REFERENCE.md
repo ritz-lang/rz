@@ -2984,7 +2984,9 @@ Fixed-size messages between processes over a channel endpoint (Harland;
 `ritzlib.cap`'s `channel_create`, one endpoint is granted to the peer, and
 either end sends `Message`s of 4096 bytes: a 16-byte header and up to 4080
 payload bytes. `recv` is non-blocking and answers `Err(Again)` when the
-queue is empty, which is how a server polls for work.
+queue is empty. A server with nothing left to read parks on a `Watch` of
+its endpoints (and, for the display server, the input device) instead of
+sleeping between polls: a message, a closed peer or a key wakes it.
 
 **Targets**: Harland only.
 
@@ -3009,6 +3011,14 @@ pub struct Received
 | `send` | `fn(to: @CapHandle, msg: @Message) -> Result<(), Errno>` | Send on the endpoint `to` names; `Err(Perm)` without SEND |
 | `recv` | `fn(from: @CapHandle, msg: @&Message) -> Result<Received, Errno>` | Take one message; `Err(Again)` when empty, `Err(Perm)` without RECV |
 | `close` | `fn(endpoint: @CapHandle) -> Result<(), Errno>` | Drop the caller's endpoint handle |
+
+| `Watch` method | Signature | Description |
+|----------------|-----------|-------------|
+| `Watch.new` | `fn() -> Watch` | A watch on nothing; its wait only times out |
+| `w.add_endpoint(h)` | `fn(@CapHandle) -> bool` | Watch an endpoint too; false past `WAIT_ENDPOINTS_MAX` (8) |
+| `w.add_input()` | `fn()` | Watch the input device too (needs the input capability) |
+| `w.endpoints()` | `fn() -> i64` | How many endpoints are watched |
+| `w.wait(timeout)` | `fn(Duration) -> Result<bool, Errno>` | Park until an endpoint has a message or lost its peer, or input has a record (`Ok(true)`), or the timeout (`Ok(false)`); takes nothing. `Err(Perm)` for an endpoint without RECV or input without the capability |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
@@ -3040,6 +3050,22 @@ fn has_no_channel(endpoint: @CapHandle) -> bool
     match send(endpoint, @msg)
         Ok(_) => false
         Err(e) => e.code() == Errno.NoSys.code()
+```
+
+```ritz
+import ritzlib.ipc { Watch }
+import ritzlib.cap { CapHandle }
+import ritzlib.time { duration_ms }
+
+# Park until `client` has something or a key arrives, at most 100 ms. True
+# when something is ready to read.
+fn park(client: @CapHandle) -> bool
+    var watch: Watch = Watch.new()
+    let _ = watch.add_endpoint(client)
+    watch.add_input()
+    match watch.wait(duration_ms(100))
+        Ok(ready) => ready
+        Err(_) => false
 ```
 
 ---

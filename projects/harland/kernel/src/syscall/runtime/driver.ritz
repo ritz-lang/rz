@@ -17,11 +17,13 @@
 #   <0  an errno, with nothing consumed and nothing written:
 #       Errno.Perm   the caller holds no CAP_TYPE_IRQ handle `irq_handle`
 #                    (every process the kernel did not spawn for a device),
-#                    or lists a source that is not its CAP_TYPE_SHM handle
+#                    lists a source that is neither its CAP_TYPE_SHM handle
+#                    nor a CAP_TYPE_CHANNEL endpoint it may receive on, or
+#                    sets WAIT_INPUT without CAP_TYPE_INPUT READ
 #       Errno.Fault  the request, the source array or the out range is not
 #                    the caller's memory
 #       Errno.Inval  source_count above WAIT_SOURCE_CAP, out_cap 0 or above
-#                    WAIT_OUT_CAP
+#                    WAIT_OUT_CAP, or a flag other than WAIT_INPUT
 #       Errno.NoDev  the handle names no registered IRQ object
 #       Errno.Again  this CPU cannot park (not the BSP, or no process)
 #
@@ -60,6 +62,17 @@
 # cannot park, or the process is to exit) comes after the posts. count 0 is
 # DrvIrqWait.
 #
+# A source of either wait may be a CAP_TYPE_SHM handle (its latch, above) or
+# a CAP_TYPE_CHANNEL endpoint the caller holds with RECV: its record is
+# {handle, DATA} while a message is queued and {handle, PEER_CLOSE} once the
+# peer has closed, until the messages are read. WaitRequest.flags WAIT_INPUT
+# adds the input device, {0, EVENT_INPUT} after the inbox records while it
+# has records to read, for a caller holding CAP_TYPE_INPUT with READ (else
+# Errno.Perm); any other flag
+# is Errno.Inval. A send, a close or a key wakes the wait, so a display
+# server parks on its clients and the keyboard instead of polling them on a
+# timer.
+#
 # ShmWait (229): shm_wait(*WaitRequest) is the same wait with no IRQ, for a
 # process with no IRQ capability (the ring-2 service). Its deadline is
 # WaitRequest.deadline milliseconds from the call (Harland has no user
@@ -78,18 +91,32 @@ import io { disable_interrupts, enable_interrupts }
 import mm.uptr { uptr_check_read, uptr_check_write }
 import ritzlib.option
 import syscall.errno { Errno }
-import cap.types { CapEntry, CAP_TYPE_IRQ, CAP_TYPE_MMIO, CAP_TYPE_SHM, cap_handle_init }
-import cap.table { CapTable, cap_table_get, cap_table_lookup, cap_revoke, cap_irq_owner }
+import cap.types {
+    CapEntry, CAP_TYPE_CHANNEL, CAP_TYPE_INPUT, CAP_TYPE_IRQ, CAP_TYPE_MMIO, CAP_TYPE_SHM,
+    CAP_RIGHT_READ, CAP_RIGHT_RECV, cap_handle_init,
+}
+import cap.table {
+    CapTable, cap_process_has, cap_table_get, cap_table_lookup, cap_revoke, cap_irq_owner,
+}
 import mm.shm { shm_live, shm_detach_expired }
 import proc.table { BLOCK_WAIT, PROC_BSP_CPU, proc_current, proc_current_pid, proc_current_slot, proc_block, proc_unblock_current, proc_reap_pending, proc_on_cpu }
 import arch.x86_64.percpu { cpu_index }
 import mm.tlb { TLB_CLEAR, TLB_QUARANTINE, tlb_unmap_on }
 import proc.sched { sched_block }
 import proc.waitq { waitq_can_park }
-import proc.waitset { irq_object_known, irq_object_domain, waitset_arm, waitset_disarm }
-import proc.waitset { WaitPlan, Collected, Notify, wait_plan_new, wait_plan_irq, wait_plan_add, waitset_collect, waitset_pending, shm_notify, notify_bits_ok }
+import proc.waitset {
+    irq_object_known, irq_object_domain, waitset_arm, waitset_disarm, waitset_watch_plan,
+}
+import proc.waitset {
+    WaitPlan, Collected, Notify, wait_plan_new, wait_plan_irq, wait_plan_add, waitset_collect,
+    waitset_pending, shm_notify, notify_bits_ok,
+}
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
-import driver_abi.wait { WaitRequest, WaitSource, WaitEvent, EVENT_ATTACH, WAIT_SOURCE_CAP, WAIT_OUT_CAP, WAIT_NOTIFY_CAP, DEVICE_WAIT_MS }
+import syscall.runtime.input { input_records_pending }
+import driver_abi.wait {
+    WaitRequest, WaitSource, WaitEvent, EVENT_ATTACH, EVENT_INPUT, WAIT_FLAGS, WAIT_INPUT,
+    WAIT_SOURCE_CAP, WAIT_OUT_CAP, WAIT_NOTIFY_CAP, DEVICE_WAIT_MS,
+}
 import mm.pmm { PAGE_SIZE }
 import mm.vmm { PTE_WRITABLE, PTE_USER, PTE_WRITE_THROUGH, PTE_CACHE_DISABLE, PTE_DEVICE, DRV_DMA_BASE, DRV_MMIO_BASE, vmm_map_page_in, vmm_unmap_page_in, vmm_nx_flag, vmm_slot_end, vmm_get_current_pml4 }
 import mm.dma { dma_alloc_zeroed, dma_free_pages, dma_quarantine_iova }
@@ -115,6 +142,22 @@ var drv_irq_wait_parks: u64 = 0
 
 pub fn drv_irq_wait_park_count() -> u64
     drv_irq_wait_parks
+
+# The endpoint object behind packed handle `packed` in `pid`'s table, if it
+# is a CAP_TYPE_CHANNEL handle naming an endpoint the process may receive
+# on. An ambient channel entry (object id 0) names none.
+fn held_endpoint(pid: u32, packed: u64) -> Option<u64>
+    let table: *CapTable = cap_table_get(pid)
+    if table == 0 as *CapTable
+        return None
+    let index: u32 = (packed & 0xFFFFFFFF) as u32
+    let generation: u32 = (packed >> 32) as u32
+    let entry: *CapEntry = cap_table_lookup(table, cap_handle_init(index, generation))
+    if entry == 0 as *CapEntry or entry.cap_type != CAP_TYPE_CHANNEL or entry.object_id == 0
+        return None
+    if (entry.rights & CAP_RIGHT_RECV) != CAP_RIGHT_RECV
+        return None
+    Some(entry.object_id)
 
 # The object id behind packed handle `packed` (index | generation << 32) in
 # `pid`'s table, if it is a `cap_type` handle the process holds.
@@ -158,6 +201,8 @@ fn copy_request(pid: u32, ureq: *WaitRequest, plan: WaitPlan) -> RequestCheck
     let req: WaitRequest = *ureq
     if req.source_count > WAIT_SOURCE_CAP or req.out_cap == 0 or req.out_cap > WAIT_OUT_CAP
         return RequestCheck.Refused(Errno.Inval)
+    if (req.flags & ~WAIT_FLAGS) != 0
+        return RequestCheck.Refused(Errno.Inval)
     let count: u64 = req.source_count as u64
     if count > 0 and uptr_check_read(req.sources as *u8, count * sizeof(WaitSource) as u64) != 0
         return RequestCheck.Refused(Errno.Fault)
@@ -166,11 +211,20 @@ fn copy_request(pid: u32, ureq: *WaitRequest, plan: WaitPlan) -> RequestCheck
     var i: u64 = 0
     while i < count
         let source: WaitSource = *(req.sources + i)
-        let object_id: u64 = match held_object(pid, source.handle, CAP_TYPE_SHM)
-            Some(id) => id
-            None => return RequestCheck.Refused(Errno.Perm)
-        wait_plan_add(@checked.plan, source.handle, object_id, source.mask)
+        # A shm object's latch, else a channel endpoint; neither is Perm.
+        let listed: bool = match held_object(pid, source.handle, CAP_TYPE_SHM)
+            Some(id) => wait_plan_add(@checked.plan, source.handle, id, source.mask)
+            None =>
+                match held_endpoint(pid, source.handle)
+                    Some(id) => checked.plan.add_channel(source.handle, id)
+                    None => false
+        if not listed
+            return RequestCheck.Refused(Errno.Perm)
         i = i + 1
+    if (req.flags & WAIT_INPUT) != 0
+        if not cap_process_has(pid, CAP_TYPE_INPUT, CAP_RIGHT_READ)
+            return RequestCheck.Refused(Errno.Perm)
+        checked.plan.add_input()
     if uptr_check_write(req.out as *u8, req.out_cap as u64 * sizeof(WaitEvent) as u64) != 0
         return RequestCheck.Refused(Errno.Fault)
     checked.out = req.out
@@ -218,7 +272,9 @@ fn wait_collect(pid: u32, ureq: *WaitRequest, checked: *CheckedRequest, deadline
         # #4881, SMP_USER.md §2).
         if cpu_index() == PROC_BSP_CPU
             shm_detach_expired()
-        let got: Collected = waitset_collect(@checked.plan, pid as u64, checked.out_cap)
+        var got: Collected = waitset_collect(@checked.plan, pid as u64, checked.out_cap)
+        if checked.plan.with_input and input_records_pending()
+            let _ = got.add(0, EVENT_INPUT, checked.out_cap)
         if got.count > 0
             var i: u32 = 0
             while i < got.count
@@ -233,12 +289,14 @@ fn wait_collect(pid: u32, ureq: *WaitRequest, checked: *CheckedRequest, deadline
             result = 1
             break
         waitset_arm(slot, deadline)
+        waitset_watch_plan(slot, @checked.plan)
         drv_irq_wait_parks = drv_irq_wait_parks + 1
         # The eventcount sleep (SMP_USER.md §4): announce BLOCKED with a
         # locked xchg, then re-check; a post that landed after the collect
         # above keeps it running ("sleep.announce", "sleep.recheck").
         proc_block(BLOCK_WAIT, 0)
-        if waitset_pending(@checked.plan, pid as u64)
+        let input: bool = checked.plan.with_input and input_records_pending()
+        if input or waitset_pending(@checked.plan, pid as u64)
             proc_unblock_current()
         sched_block()
     waitset_disarm(slot)

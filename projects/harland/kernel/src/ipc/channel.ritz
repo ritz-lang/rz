@@ -7,12 +7,17 @@
 # - Channels are created in pairs (two endpoints)
 # - Each endpoint has its own queue
 # - Sending on endpoint A delivers to endpoint B's queue, and vice versa
-# - Blocking send/receive with optional timeout
+# - Send and receive never block; a receiver parks in ShmWait with its
+#   endpoint listed (proc/waitset.ritz), which every send and close wakes.
+#   Both run from syscalls, which enter with IF=0 (SFMASK), as the wake
+#   needs
 
 import klog { klog, klog_dec }
 import syscall.errno { Errno }
 import mm.heap { kalloc, kfree }
 import ipc.message { Message, QueuedMessage }
+import driver_abi.wait { EVENT_DATA, EVENT_PEER_CLOSE }
+import proc.waitset { waitset_channels_changed }
 
 # ============================================================================
 # Channel Constants
@@ -244,6 +249,7 @@ pub fn channel_send(endpoint: *ChannelEndpoint, msg: *Message, sender_pid: u32) 
         (*peer).queue_tail = entry
 
     (*peer).queue_count = (*peer).queue_count + 1
+    waitset_channels_changed()
 
     return 0
 
@@ -330,6 +336,8 @@ pub fn channel_close(endpoint: *ChannelEndpoint) -> i32
     (*endpoint).queue_head = 0 as *QueuedMessage
     (*endpoint).queue_tail = 0 as *QueuedMessage
     (*endpoint).queue_count = 0
+    # The peer's waiter learns the channel is closed.
+    waitset_channels_changed()
 
     # Check if both endpoints are closed, then free the channel
     let peer: *ChannelEndpoint = (*endpoint).peer
@@ -344,6 +352,20 @@ pub fn channel_close(endpoint: *ChannelEndpoint) -> i32
 # ============================================================================
 # Channel Query
 # ============================================================================
+
+# What a wait listing endpoint object `object_id` sees (proc/waitset.ritz
+# declares it extern): EVENT_DATA while a message is queued, EVENT_PEER_CLOSE
+# once the peer has closed, 0 when quiet. A closed or freed endpoint reports
+# PEER_CLOSE: nothing more will arrive.
+pub fn channel_object_bits(object_id: u64) -> u32
+    let endpoint: *ChannelEndpoint = channel_from_object(object_id)
+    if endpoint == 0 as *ChannelEndpoint or endpoint.state != CHAN_STATE_OPEN
+        return EVENT_PEER_CLOSE
+    let data: u32 = if endpoint.queue_count > 0 then EVENT_DATA else 0
+    let peer: *ChannelEndpoint = endpoint.peer
+    if peer == 0 as *ChannelEndpoint or peer.state != CHAN_STATE_OPEN
+        return data | EVENT_PEER_CLOSE
+    data
 
 pub fn channel_has_messages(endpoint: *ChannelEndpoint) -> bool
     if endpoint == 0 as *ChannelEndpoint

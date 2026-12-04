@@ -13,11 +13,11 @@ import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
-import ritzlib.time { sleep_ms }
+import ritzlib.time { Duration, duration_ms }
 
-import greeter.core { Greeter, KeyOutcome, copy_frame }
+import greeter.core { Greeter, KeyOutcome, copy_area }
 import input.key_event { KeyBytes, key_bytes }
-import session.desk { LoginOutcome }
+import session.desk { LoginOutcome, Phase }
 import term.display { Buffer, DisplayEvent, DisplayPort, KeyInput }
 import term.render { Surface }
 import types.rect { Rect }
@@ -26,8 +26,9 @@ import types.rect { Rect }
 # that time: the single-process session's timing, which the boot gate reads.
 pub const SPLASH_HOLD_MS: i64 = 5000
 pub const SPLASH_STEPS: i64 = 25
-# The pause between turns with nothing to do.
-const IDLE_MS: i64 = 10
+# The longest the login parks with nothing from prismd: a backstop, since
+# a key or a frame callback wakes it.
+pub const IDLE_BACKSTOP_MS: i64 = 1000
 
 # Why the auth channel could not carry a request.
 pub enum PortError
@@ -61,11 +62,12 @@ pub enum Greeting
 # The greeter and what its display has not been shown yet.
 pub struct GreeterApp
     greeter: Greeter
-    unshown: bool       # the canvas holds a frame no buffer has carried
+    unshown: Rect           # the canvas's area no buffer has carried yet
+    holder: Option<u32>     # the buffer that carries the rest of the canvas
 
 impl GreeterApp
     pub fn new(greeter: Greeter) -> GreeterApp
-        GreeterApp { greeter: greeter, unshown: true }
+        GreeterApp { greeter: greeter, unshown: Rect.zero(), holder: None }
 
     pub fn greeter(self: @&GreeterApp) -> @&Greeter
         @&self.greeter
@@ -79,6 +81,18 @@ impl GreeterApp
             self.greeter.show_login()
             return
         self.greeter.set_progress(elapsed_ms * SPLASH_STEPS / SPLASH_HOLD_MS, SPLASH_STEPS)
+
+    # How long to park after a turn `elapsed_ms` after the splash was first
+    # shown: until the splash's bar is due its next step, and once the
+    # login is up, until prismd sends something.
+    pub fn idle_timeout(self: @GreeterApp, elapsed_ms: i64) -> Duration
+        match self.greeter.phase()
+            Phase.Splash =>
+                let step: i64 = SPLASH_HOLD_MS / SPLASH_STEPS
+                let into: i64 = if elapsed_ms < 0 then 0 else elapsed_ms % step
+                duration_ms(step - into)
+            Phase.Login => duration_ms(IDLE_BACKSTOP_MS)
+            Phase.Terminal => duration_ms(IDLE_BACKSTOP_MS)
 
 # One key from prismd. Only a press types; Enter at the login asks
 # prism-session about the password and acts on its answer.
@@ -132,14 +146,14 @@ fn greet_event<D: DisplayPort, S: SessionPort>(
         DisplayEvent.FrameCallback(_) => Ok(Greeting.Running)
         DisplayEvent.BufferRelease(_) => Ok(Greeting.Running)
 
-# Paint what changed and commit it in the next idle buffer. True when a
-# frame was committed; a frame that found no idle buffer waits for the next
-# turn.
+# Paint what changed and commit it in the next idle buffer, copying and
+# damaging only what that buffer has not carried. True when a frame was
+# committed; a frame that found no idle buffer waits for the next turn.
 pub fn greet_frame<D: DisplayPort>(app: @&GreeterApp, display: @&D) -> bool
     if app.greeter.needs_paint()
         app.greeter.paint()
-        app.unshown = true
-    if not app.unshown
+        app.unshown = app.unshown.union(app.greeter.take_damage())
+    if app.unshown.is_empty()
         return false
     let buffer: Buffer = match display.acquire()
         Some(b) => b
@@ -155,11 +169,17 @@ pub fn greet_frame<D: DisplayPort>(app: @&GreeterApp, display: @&D) -> bool
     let surface: Surface = Surface.new(
         buffer.pixels(), buffer.width(), buffer.height(), buffer.stride()
     )
-    copy_frame(app.greeter.canvas(), @surface)
-    let damage: [1]Rect = [Rect.new(0, 0, buffer.width() as u32, buffer.height() as u32)]
+    # Only the buffer that carried the last frame holds the rest of it.
+    let whole: Rect = Rect.new(0, 0, buffer.width() as u32, buffer.height() as u32)
+    let area: Rect = match app.holder
+        Some(id) => if id == buffer.id() then app.unshown.intersection(whole) else whole
+        None => whole
+    copy_area(app.greeter.canvas(), @surface, area)
+    let damage: [1]Rect = [area]
     match display.commit(buffer.id(), @damage)
         Ok(_) =>
-            app.unshown = false
+            app.unshown = Rect.zero()
+            app.holder = Some(buffer.id())
             true
         Err(_) => false
 
@@ -180,7 +200,7 @@ pub fn greet_step<D: DisplayPort, S: SessionPort>(
 
 # Run the greeter on a surface already created at the configured size:
 # the splash for SPLASH_HOLD_MS, then the login, until it hands off or
-# prismd closes the surface.
+# prismd closes the surface. Between turns it parks on the display.
 pub fn greet<D: DisplayPort, S: SessionPort>(
     app: @&GreeterApp, display: @&D, session: @&S
 ) -> Result<Greeting, PortError>
@@ -189,6 +209,6 @@ pub fn greet<D: DisplayPort, S: SessionPort>(
     loop
         app.splash_at(shown.elapsed().as_millis())
         match greet_step(app, display, session)?
-            Greeting.Running => sleep_ms(IDLE_MS)
+            Greeting.Running => display.wait(app.idle_timeout(shown.elapsed().as_millis()))
             Greeting.HandedOff => return Ok(Greeting.HandedOff)
             Greeting.Closed => return Ok(Greeting.Closed)

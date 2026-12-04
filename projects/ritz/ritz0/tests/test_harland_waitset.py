@@ -69,9 +69,21 @@ def _compile(tmp_path, path, name, extra=()):
     return ll
 
 
+# The endpoint state proc/waitset.ritz declares `extern`: the kernel's is
+# ipc/channel.ritz channel_object_bits. A program that does not drive it
+# gets a quiet one.
+WAIT_SOURCE_STANDINS = """
+pub fn channel_object_bits(object_id: u64) -> u32
+    0
+"""
+
+
 def _run(tmp_path, src, hooks=CPU_HOOKS):
     """Compile the real proc/table.ritz and proc/waitset.ritz with `src`
-    (and the CPU `hooks`), link, run."""
+    (and the CPU `hooks`, and quiet channel and input stand-ins unless `src`
+    has its own), link, run."""
+    if "fn channel_object_bits" not in src:
+        hooks = hooks + WAIT_SOURCE_STANDINS
     tree = tmp_path / "tree"
     for rel, real in MODULES.items():
         (tree / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -535,6 +547,164 @@ fn main() -> i32
 @pytest.mark.integration
 def test_shm_latches_notify_inbox_and_collect(tmp_path):
     assert _run(tmp_path, SHM_WAIT) == 0
+
+
+# Channel endpoints and the input device as wait sources: the display
+# server parks on its client's and broker's endpoints and on the keyboard
+# instead of sleeping a frame between polls. Exit status: the number of the
+# first claim that failed, 0 if all held.
+CHANNEL_INPUT_WAIT = """\
+import proc.table
+import proc.waitset
+import driver_abi.wait
+
+const CHAN: u64 = 0x31              # the endpoint object the display server holds
+const H_CHAN: u64 = 0x700000006
+const INPUT_VEC: u8 = 64
+const DISPLAY: u64 = 2
+const OTHER: u64 = 3
+
+var chan_bits: u32 = 0
+
+pub fn cap_irq_owner(object_id: u64) -> u32
+    0
+
+pub fn channel_object_bits(object_id: u64) -> u32
+    if object_id == CHAN
+        return chan_bits
+    0
+
+fn park(slot: i32, reason: u8)
+    let was: i32 = proc_current_slot()
+    proc_set_current(slot)
+    proc_block(reason, 0)
+    proc_set_current(was)
+
+fn parked(slot: i32, reason: u8) -> bool
+    proc_state(slot) == PROC_BLOCKED and proc_at(slot).block == reason
+
+fn running(slot: i32) -> bool
+    proc_state(slot) == PROC_RUNNING
+
+fn main() -> i32
+    proc_table_reset()
+    proc_enter_init(0)
+    let d: i32 = proc_new_child()
+    proc_start(d)
+    let o: i32 = proc_new_child()
+    proc_start(o)
+    if proc_at(d).pid != DISPLAY or proc_at(o).pid != OTHER
+        return 100
+
+    var plan: WaitPlan = wait_plan_new()
+    if not plan.add_channel(H_CHAN, CHAN)
+        return 101
+    # A quiet endpoint is not ready.
+    if waitset_pending(@plan, DISPLAY)
+        return 1
+    if waitset_collect(@plan, DISPLAY, WAIT_OUT_CAP).count != 0
+        return 2
+    # A queued message is DATA on the endpoint's handle.
+    chan_bits = EVENT_DATA
+    if not waitset_pending(@plan, DISPLAY)
+        return 3
+    var got: Collected = waitset_collect(@plan, DISPLAY, WAIT_OUT_CAP)
+    if got.count != 1 or got.irq or got.events[0].handle != H_CHAN or got.events[0].bits != EVENT_DATA
+        return 4
+    # Reading the message clears it, not the wait: it is still reported.
+    got = waitset_collect(@plan, DISPLAY, WAIT_OUT_CAP)
+    if got.count != 1 or got.events[0].bits != EVENT_DATA
+        return 5
+    # A closed peer is PEER_CLOSE.
+    chan_bits = EVENT_PEER_CLOSE
+    got = waitset_collect(@plan, DISPLAY, WAIT_OUT_CAP)
+    if got.count != 1 or got.events[0].bits != EVENT_PEER_CLOSE
+        return 6
+    chan_bits = 0
+
+    # Listed sources stay in the caller's order, and out_cap holds the rest
+    # back: what is not copied is still there for the next wait.
+    var two: WaitPlan = wait_plan_new()
+    if not two.add_channel(H_CHAN, CHAN) or not two.add_channel(H_CHAN + 1, CHAN)
+        return 102
+    chan_bits = EVENT_DATA
+    got = waitset_collect(@two, DISPLAY, 1)
+    if got.count != 1 or got.events[0].handle != H_CHAN
+        return 9
+    got = waitset_collect(@two, DISPLAY, WAIT_OUT_CAP)
+    if got.count != 2 or got.events[1].handle != H_CHAN + 1
+        return 19
+    chan_bits = 0
+    # The syscall adds the input record itself, within out_cap.
+    got = waitset_collect(@plan, DISPLAY, 1)
+    if not got.add(0, EVENT_INPUT, 1) or got.count != 1 or got.events[0].bits != EVENT_INPUT
+        return 7
+    if got.add(0, EVENT_INPUT, 1)
+        return 8
+    plan.add_input()
+    var bare: WaitPlan = wait_plan_new()
+
+    # A message wakes a process parked watching endpoints, and no other.
+    waitset_watch_plan(d, @plan)
+    park(d, BLOCK_WAIT)
+    park(o, BLOCK_WAIT)
+    waitset_channels_changed()
+    if not running(d)
+        return 11
+    if not parked(o, BLOCK_WAIT)
+        return 12
+    # So does input, for a plan under WAIT_INPUT.
+    park(d, BLOCK_WAIT)
+    waitset_input_changed()
+    if not running(d)
+        return 13
+    if not parked(o, BLOCK_WAIT)
+        return 14
+    # The input device's MSI-X vector is an input change.
+    waitset_input_vector(INPUT_VEC)
+    park(d, BLOCK_WAIT)
+    irq_object_fire_vector(INPUT_VEC as u64)
+    if not running(d)
+        return 15
+    park(d, BLOCK_WAIT)
+    irq_object_fire_vector(INPUT_VEC as u64 + 1)
+    if not parked(d, BLOCK_WAIT)
+        return 16
+    # A disarmed process watches nothing.
+    waitset_disarm(d)
+    waitset_channels_changed()
+    waitset_input_changed()
+    if not parked(d, BLOCK_WAIT)
+        return 17
+    # A watcher blocked for something else is not touched.
+    let p: i32 = proc_new_child()
+    proc_start(p)
+    waitset_watch_plan(p, @plan)
+    park(p, BLOCK_PIPE)
+    waitset_channels_changed()
+    waitset_input_changed()
+    if not parked(p, BLOCK_PIPE)
+        return 18
+    # A plan that lists no endpoint does not watch them.
+    let q: i32 = proc_new_child()
+    proc_start(q)
+    waitset_watch_plan(q, @bare)
+    park(q, BLOCK_WAIT)
+    waitset_channels_changed()
+    waitset_input_changed()
+    if not parked(q, BLOCK_WAIT)
+        return 20
+    0
+"""
+
+
+@pytest.mark.integration
+def test_channel_endpoints_and_input_are_wait_sources(tmp_path):
+    """A listed endpoint is DATA while it holds a message and PEER_CLOSE once
+    its peer closed, in the caller's order and within out_cap. A send wakes
+    the waiters listing an endpoint; under WAIT_INPUT an input record or the
+    input vector wakes them too, and no other waiter."""
+    assert _run(tmp_path, CHANNEL_INPUT_WAIT) == 0
 
 
 # Wakes across CPUs (AGAST #4881, SMP_USER.md §4 "Consequences"): a post

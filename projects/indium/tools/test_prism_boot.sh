@@ -65,7 +65,9 @@
 # and `prism-session`, which runs `prism-greeter` and, after the login, one
 # fullscreen `prismterm`, all on the display protocol. Its harness is
 # prism_m1.py: prismd's ready line from the serial log, the greeter's splash
-# and login, a wrong password denied, a PPM framebuffer readback decoded to
+# and login, each key of a wrong password timed from send-key to the frame
+# that shows it (KEYLAG: under 250 ms on TCG, 50 ms on KVM), the password
+# denied, a PPM framebuffer readback decoded to
 # text, tab/echo/clear/colour assertions, the second-connection verdict,
 # then `exit` back to the greeter under the same prismd and a second login.
 # init must not have fallen back to the v1 session: a fallback there means
@@ -84,6 +86,8 @@
 #        PRISMD_BOOTS=N  boot `-- mode=prismd` N times, each checked (default 1)
 #        PRISMD_ONLY=1   run only the mode=prismd boots: the stress run
 #        M1_ONLY=1       run only the `-- mode=prism-v2` stage
+#        PRISM_ACCEL=kvm run the `-- mode=prism-v2` stage on KVM, where the
+#                        greeter's key budget is 50 ms (default tcg, 250 ms)
 #
 # Exit: 0 = the session passed; 1 = a phase failed, an unexpected exit, or
 #       a build failed; 3 = a required tool is missing: a SETUP ERROR, as
@@ -258,11 +262,13 @@ boot() {
 # drives the terminal through QMP.
 boot_split() {
     local dir="$WORK/m1"
+    local accel=()
     mkdir -p "$dir"
+    [ "${PRISM_ACCEL:-tcg}" = "kvm" ] && accel=(-enable-kvm)
     printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
     python3 "$SCRIPT_DIR/prism_m1.py" watch --qmp "$dir/qmp.sock" \
         --serial "$WORK/m1-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
-        qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
+        qemu-system-x86_64 -audio none ${accel[@]+"${accel[@]}"} "${qemu_machine[@]}" -display none
 }
 
 # The pid each login announced on COM1, one per line, in order.
@@ -369,8 +375,8 @@ run_split_stage() {
     out_m1="$(boot_split)" || m1_rc=1
     printf '%s\n' "$out_m1"
     if [ "$m1_rc" -eq 0 ]; then
-        for marker in "READY " "SPLASH " "GREETER " "DENIED greeter" "TERM " "TAB " "ECHO " \
-                      "CLEAR " "COLOUR " "SECOND " "LOGOUT " "DENIED logout" "SAMEPID " "RELOGIN " \
+        for marker in "READY " "SPLASH " "GREETER " "KEYLAG greeter" "DENIED greeter" "TERM " "TAB " "ECHO " \
+                      "CLEAR " "COLOUR " "SECOND " "LOGOUT " "KEYLAG logout" "DENIED logout" "SAMEPID " "RELOGIN " \
                       "PASS: make prism boots splash, greeter, a live shell"; do
             if ! printf '%s\n' "$out_m1" | grep -qF "$marker"; then
                 echo "FAIL: the split Prism boot did not report '$marker' (AGAST #5717)" >&2

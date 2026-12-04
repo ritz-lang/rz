@@ -161,6 +161,24 @@ def test_vfs_errors_are_errno(compiler, tmp_path):
            prelude="    var t: FdTable\n    fd_table_init(@t)\n")
 
 
+# ipc/channel.ritz wakes the waits that list an endpoint on every send and
+# close (proc/waitset.ritz, linked here). The hooks the wait set and the
+# process table declare `extern` are cap/table.ritz's and sync/idle.ritz's:
+# nothing owns an IRQ object or idles in this program.
+WAITSET_STUB = """\
+pub fn cap_irq_owner(object_id: u64) -> u32
+    0
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    return
+
+"""
+
+# The modules a channel program links: the channel, what it allocates from,
+# and the wait set its sends wake.
+CHANNEL_MODULES = ["syscall.errno", "ipc.channel", "ipc.message", "mm.heap", "mm.pmm", "sync.spin",
+                   "mm.vmm", "proc.waitset", "proc.table", *SERIAL]
+
 CHANNEL_PRELUDE = """\
     var closed: ChannelEndpoint
     closed.state = CHAN_STATE_CLOSED
@@ -202,10 +220,38 @@ def test_ipc_errors_are_errno(compiler, tmp_path):
     # which links the cap table; these cases stay on the channel functions
     # underneath.
     header = ("import ritzlib.option\nimport syscall.errno\nimport ipc.message\n"
-              "import ipc.channel\n\n" + PMM_STUB)
+              "import ipc.channel\n\n" + PMM_STUB + WAITSET_STUB)
     _check(compiler, tmp_path, header, cases,
-           ["syscall.errno", "ipc.channel", "ipc.message", "mm.heap", "mm.pmm", "sync.spin", "mm.vmm", *SERIAL],
+           CHANNEL_MODULES,
            prelude=CHANNEL_PRELUDE)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", ASM_DEPS)
+def test_endpoint_state_is_what_a_wait_reads(compiler, tmp_path):
+    """channel_object_bits is what ShmWait reports for a listed endpoint:
+    DATA (1) while a message is queued, PEER_CLOSE (4) once the peer is gone
+    or the endpoint itself is closed, 0 while quiet."""
+    cases = [
+        ("channel_object_bits(channel_object(@sender))", "0"),
+        ("channel_object_bits(channel_object(@full))", "1"),
+        ("channel_object_bits(channel_object(@lonely))", "4"),
+        ("channel_object_bits(channel_object(@closed))", "4"),
+        ("channel_object_bits(0)", "4"),
+        ("channel_object_bits(channel_object(@gone))", "5"),
+    ]
+    prelude = CHANNEL_PRELUDE + """\
+    full.peer = @sender
+    var gone: ChannelEndpoint
+    gone.state = CHAN_STATE_OPEN
+    gone.peer = @closed
+    gone.queue_count = 2
+"""
+    header = ("import ritzlib.option\nimport syscall.errno\nimport ipc.message\n"
+              "import ipc.channel\n\n" + PMM_STUB + WAITSET_STUB)
+    _check(compiler, tmp_path, header, cases,
+           CHANNEL_MODULES,
+           prelude=prelude)
 
 
 @pytest.mark.integration

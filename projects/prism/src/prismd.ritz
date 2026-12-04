@@ -2,7 +2,10 @@
 #
 # prismd owns the GOP mapping and the input device, serves one client at a
 # time, keeps a scene of surfaces with a 4x4 transform each, and composites
-# the damaged regions at a 60 Hz tick. Key and pointer events go to the
+# the damaged regions a commit names as soon as it arrives. Between turns
+# it parks on its client's and broker's endpoints and the input device, so
+# a key or a commit is served when it lands, not at the next tick; only a
+# desktop switch's animation runs on the 60 Hz frame period. Key and pointer events go to the
 # focused surface. The client speaks the display protocol
 # (api/display_protocol, framed by prismd/wire): it creates a surface, is
 # granted a shared buffer to draw into, attaches and commits it, and
@@ -22,14 +25,14 @@ import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
 import ritzlib.input { input_poll, InputPoll, InputEvent, EV_KEY, KEY_RELEASE, KEY_PRESS }
-import ritzlib.ipc { Message, recv }
+import ritzlib.ipc { Message, Watch, recv }
 import ritzlib.option { Option }
 import ritzlib.os.pid { process_id }
 import ritzlib.result { Result }
 import ritzlib.shm { Shm, SHM_RIGHT_READ, SHM_RIGHT_WRITE }
 import ritzlib.span { Span, span_from_ptr }
 import ritzlib.strview { StrView }
-import ritzlib.time { sleep_ms }
+import ritzlib.time { duration_ms, sleep_ms }
 
 import api.display_buffer { BYTES_PER_PIXEL, buffer_size, stride_for }
 import api.display_protocol {
@@ -50,9 +53,14 @@ import prismd.scene {
 import prismd.switch { SetDesktop, Switch, SwitchTo }
 import prismd.wire { Modifiers, WireError, read_client }
 import protocol.broker { BrokerMessage, Connection }
+import types.rect { Rect }
 
-# One frame per 60th of a second, the composite loop's tick.
+# One frame per 60th of a second: a running switch's step, and how soon a
+# full client queue is tried again.
 const FRAME_PERIOD_MS: i64 = 16
+# The longest prismd parks with nothing to do: a backstop, since a message,
+# a closed peer or a key wakes it.
+const IDLE_BACKSTOP_MS: i64 = 100
 # The widest surface edge the server allocates, in pixels; a larger request
 # is clamped to it.
 const MAX_SURFACE_EDGE: i64 = 2048
@@ -82,6 +90,7 @@ struct HeldSurface
     buffer: u32                 # the buffer id CreateBuffer named
     shm: Shm
     attached: Option<u32>       # the serial of the last Attach, until Commit
+    damage: Option<Rect>        # what that Attach changed, surface-local; None is all of it
 
 # The server's state: what it paints into, what it paints, the client it
 # answers, and the broker that names that client.
@@ -139,7 +148,7 @@ impl Server
 
     # Paint the background once, then take messages and input until the
     # client leaves (direct) or the broker does, composing only when a
-    # commit is waiting.
+    # commit is waiting, and parking when there is nothing to do.
     fn run(self: @&Server)
         print("prismd: {self.gop.width()}x{self.gop.height()} at 60 Hz\n")
         composite(@&self.scene, @&self.gop)
@@ -151,8 +160,30 @@ impl Server
             self.route_input()
             self.paint()
             self.send_queued()
-            sleep_ms(FRAME_PERIOD_MS)
+            if self.running
+                self.idle()
         print("prismd: stopped after {self.frame} frame(s)\n")
+
+    # Park until the broker or the client sends or closes, or a key or
+    # pointer record arrives; a running switch or a queue still to flush
+    # wakes it a frame later. Where the kernel refuses the wait it sleeps
+    # one frame, as a poll loop.
+    fn idle(self: @&Server)
+        var watch: Watch = Watch.new()
+        match self.broker
+            Some(link) =>
+                let _ = watch.add_endpoint(@link.endpoint)
+            None => pass
+        match self.client
+            Some(c) =>
+                let _ = watch.add_endpoint(@c.endpoint)
+            None => pass
+        watch.add_input()
+        let busy: bool = self.switch.running() or self.outbox.len() > 0
+        let timeout: i64 = if busy then FRAME_PERIOD_MS else IDLE_BACKSTOP_MS
+        match watch.wait(duration_ms(timeout))
+            Ok(_) => pass
+            Err(_) => sleep_ms(FRAME_PERIOD_MS)
 
     # Send `message` to prism-session; nothing in direct mode.
     fn tell_broker(self: @&Server, message: BrokerMessage)
@@ -333,6 +364,7 @@ impl Server
         let object_bytes: i64 = shm.size()
         self.held.push(HeldSurface {
             id: c.surface, node: node, x: x, y: y, buffer: buffer, shm: shm, attached: None,
+            damage: None,
         })
         print("prismd: surface {c.surface} {width}x{height} role {role} stride {stride}\n")
         self.send(ServerMessage.CreateBuffer(CreateBuffer {
@@ -396,10 +428,12 @@ impl Server
                     print("prismd: surface {a.surface} attached buffer {a.buffer}, not its own\n")
                     return
                 held.attached = Some(a.serial)
+                held.damage = damage_bounds(@a.damage)
             None => print("prismd: attach for unknown surface {a.surface}\n")
 
-    # The client drew a new frame into its buffer: repaint its area at the
-    # next tick and answer with that frame.
+    # The client drew a new frame into its buffer: repaint what its Attach
+    # said changed (all of it when it named nothing) and answer with that
+    # frame.
     fn commit(self: @&Server, id: u32)
         let i: i64 = match self.find(id)
             Some(i) => i
@@ -413,7 +447,10 @@ impl Server
                 print("prismd: commit with nothing attached on surface {id}\n")
                 return
         held.attached = None
-        if self.scene.damage_surface(held.node)
+        let in_scene: bool = match held.damage
+            Some(area) => self.scene.damage_surface_area(held.node, area)
+            None => self.scene.damage_surface(held.node)
+        if in_scene
             self.pending.push(FrameCallback { surface: id, serial: serial })
 
     # True when the client's connection lets a layer surface cover the
@@ -565,6 +602,16 @@ impl Server
             Flush.Drained => pass
             Flush.Pending => pass
             Flush.Gone => self.disconnect()
+
+# The bounding box of an Attach's damage rects; None when it named none,
+# which means the whole surface.
+fn damage_bounds(damage: @Vec<Rect>) -> Option<Rect>
+    if damage.len() == 0
+        return None
+    var bounds: Rect = Rect.zero()
+    for i in 0..damage.len()
+        bounds = bounds.union(damage.get(i))
+    Some(bounds)
 
 # True when `e` is the empty-queue answer a poll always sees.
 fn drained(e: Errno) -> bool

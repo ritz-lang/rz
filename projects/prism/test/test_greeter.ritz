@@ -15,9 +15,10 @@ import ritzlib.strview { StrView }
 import backend.scanout { RamFrame, Scanout }
 import broker.auth { AuthGate, AuthStep }
 import greeter.app {
-    GreeterApp, Greeting, PortError, SessionPort, SPLASH_HOLD_MS, greet, greet_frame, greet_step,
+    GreeterApp, Greeting, IDLE_BACKSTOP_MS, PortError, SessionPort, SPLASH_HOLD_MS, SPLASH_STEPS,
+    greet, greet_frame, greet_step,
 }
-import greeter.core { Greeter, KeyOutcome, copy_frame }
+import greeter.core { Greeter, KeyOutcome, copy_area }
 import protocol.auth {
     MESSAGE_SIZE, Reply, Request, decode_reply, encode_request,
 }
@@ -25,6 +26,7 @@ import protocol.event { KeyCode, Modifiers }
 import session.desk { LoginOutcome, Phase, Session, session_paint }
 import term.display { DisplayEvent, KeyInput, SurfaceConfigure }
 import term.render { Surface }
+import types.rect { Rect }
 import test.support.term_display { MockDisplay }
 import types.picture { Picture }
 
@@ -383,6 +385,54 @@ fn test_greeter_run_ends_when_prismd_closes_the_surface() -> i32
     0
 
 [[test]]
+fn test_greeter_another_buffer_gets_the_whole_frame() -> i32
+    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
+    var s: WireSession = WireSession.new()
+    var a: GreeterApp = at_login(@&d, @&s)
+    d.regrant(2)
+    type_word(@&d, "h")
+    assert turn(@&a, @&d, @&s) == Greeting.Running, "still the login"
+    let damage: Rect = d.damage()
+    assert damage.width == NATIVE_W, "a buffer that did not carry the last frame gets all of it"
+    assert damage.height == NATIVE_H, "every row"
+    0
+
+[[test]]
+fn test_greeter_idles_until_the_splash_bars_next_step() -> i32
+    var a: GreeterApp = app()
+    let step: i64 = SPLASH_HOLD_MS / SPLASH_STEPS
+    assert a.idle_timeout(0).as_millis() == step, "a whole step from the start"
+    assert a.idle_timeout(step + 30).as_millis() == step - 30, "the rest of a step"
+    assert a.idle_timeout(SPLASH_HOLD_MS - 10).as_millis() == 10, "the login is due"
+    0
+
+[[test]]
+fn test_greeter_at_the_login_idles_until_prismd_sends_something() -> i32
+    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
+    var s: WireSession = WireSession.new()
+    var a: GreeterApp = at_login(@&d, @&s)
+    assert a.idle_timeout(SPLASH_HOLD_MS + 1).as_millis() == IDLE_BACKSTOP_MS, "no timer to keep"
+    0
+
+[[test]]
+fn test_greeter_run_parks_on_the_display_between_turns() -> i32
+    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
+    var s: WireSession = WireSession.new()
+    var a: GreeterApp = app()
+    d.push(configure(1))
+    d.close_when_waited()
+    match greet(@&a, @&d, @&s)
+        Ok(end) =>
+            assert end == Greeting.Closed, "the surface closed"
+        Err(_) =>
+            assert false, "the auth channel was never used"
+    assert d.waits() == 1, "one turn, then it parked on the display"
+    let step: i64 = SPLASH_HOLD_MS / SPLASH_STEPS
+    assert d.last_wait_ms() > 0, "a splash wait is never zero"
+    assert d.last_wait_ms() <= step, "and no longer than the bar's step"
+    0
+
+[[test]]
 fn test_greeter_typed_key_reaches_the_screen_masked() -> i32
     var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
     var s: WireSession = WireSession.new()
@@ -396,18 +446,76 @@ fn test_greeter_typed_key_reaches_the_screen_masked() -> i32
     0
 
 [[test]]
-fn test_greeter_copy_frame_clips_to_the_smaller_of_the_two() -> i32
+fn test_greeter_copy_area_clips_to_the_smaller_of_the_two() -> i32
     var canvas: RamFrame = RamFrame.new(4, 2)
     canvas.fill_rect(0, 0, 4, 2, ART)
     var d: MockDisplay = MockDisplay.new(2, 3)
     match d.acquire()
         Some(buffer) =>
             let out: Surface = Surface.new(buffer.pixels(), 2, 3, buffer.stride())
-            copy_frame(@canvas, @out)
+            copy_area(@canvas, @out, Rect.new(-5, -5, 100, 100))
         None =>
             assert false, "the mock's buffer is idle"
     assert d.pixel(1, 1) == opaque(ART), "inside both is copied, opaque"
     assert d.pixel(0, 2) == 0, "below the canvas is left alone"
+    0
+
+[[test]]
+fn test_greeter_copy_area_copies_only_the_area() -> i32
+    var canvas: RamFrame = RamFrame.new(4, 4)
+    canvas.fill_rect(0, 0, 4, 4, ART)
+    var d: MockDisplay = MockDisplay.new(4, 4)
+    match d.acquire()
+        Some(buffer) =>
+            let out: Surface = Surface.new(buffer.pixels(), 4, 4, buffer.stride())
+            copy_area(@canvas, @out, Rect.new(1, 2, 2, 1))
+        None =>
+            assert false, "the mock's buffer is idle"
+    assert d.pixel(1, 2) == opaque(ART), "the area's first pixel"
+    assert d.pixel(2, 2) == opaque(ART), "its last"
+    assert d.pixel(0, 2) == 0, "left of it"
+    assert d.pixel(3, 2) == 0, "right of it"
+    assert d.pixel(1, 1) == 0, "above it"
+    assert d.pixel(1, 3) == 0, "below it"
+    0
+
+[[test]]
+fn test_greeter_first_frame_damages_the_whole_surface() -> i32
+    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
+    var s: WireSession = WireSession.new()
+    var a: GreeterApp = app()
+    d.push(configure(1))
+    assert turn(@&a, @&d, @&s) == Greeting.Running, "the splash"
+    assert d.commits() == 1, "the first frame"
+    let damage: Rect = d.damage()
+    assert damage.x == 0, "a fresh buffer is all new: from the left edge"
+    assert damage.y == 0, "from the top edge"
+    assert damage.width == NATIVE_W, "the whole width"
+    assert damage.height == NATIVE_H, "the whole height"
+    0
+
+[[test]]
+fn test_greeter_typed_key_commits_only_what_changed() -> i32
+    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
+    var s: WireSession = WireSession.new()
+    var a: GreeterApp = at_login(@&d, @&s)
+    let before: i64 = d.commits()
+    type_word(@&d, "h")
+    assert turn(@&a, @&d, @&s) == Greeting.Running, "still the login"
+    assert d.commits() == before + 1, "the key was committed"
+    let damage: Rect = d.damage()
+    assert not damage.is_empty(), "the key damaged something"
+    let screen: u64 = (NATIVE_W as u64) * (NATIVE_H as u64)
+    assert damage.area() * 20 < screen, "a key damages the field, not the screen"
+    # The buffer kept the last frame, so with only the damage copied it is
+    # the whole new login.
+    let want: RamFrame = session_login("h", false, false)
+    var differ: i64 = 0
+    for y in 0..NATIVE_H as i64
+        for x in 0..NATIVE_W as i64
+            if d.pixel(x, y) != opaque(want.pixel(x, y))
+                differ += 1
+    assert differ == 0, "the buffer holds the session's login with one mask"
     0
 
 [[test]]

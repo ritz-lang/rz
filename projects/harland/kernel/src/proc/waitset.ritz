@@ -35,6 +35,16 @@
 #     live here, not in a wait call.
 #   * An inbox per process slot: up to INBOX_CAP {handle, bits} records the
 #     kernel queues (ATTACH), scanned by every wait, sources listed or not.
+#   * Channel endpoints and the input device. A listed endpoint is read, not
+#     latched: it is DATA while it holds a message and PEER_CLOSE once its
+#     peer has closed (ipc/channel.ritz channel_object_bits). The input
+#     device under WAIT_INPUT is read by the syscall
+#     (syscall/runtime/driver.ritz), which holds the input module this one
+#     does not. A wait watching either is woken, as a pipe watcher is, by
+#     every send and close (waitset_channels_changed) and every input record
+#     (waitset_input_changed: a console key post, or the device's MSI-X
+#     vector); the collect re-reads the state, so a wake for another
+#     process's endpoint only parks it again.
 #
 # waitset_collect is the check both waits (DrvIrqWait, ShmWait) run under
 # cli: the IRQ if hot, then the listed sources in the caller's order, then
@@ -60,13 +70,21 @@
 # is lost (test/test_smp_proto.ritz checks the protocol under TSO).
 
 import proc.table { MAX_PROCS, BLOCK_WAIT, proc_at, proc_wake_pid }
-import driver_abi.wait { WaitEvent, EVENT_DATA, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE, EVENT_LINK, EVENT_USER_MASK, WAIT_SOURCE_CAP, WAIT_OUT_CAP }
+import driver_abi.wait {
+    WaitEvent, EVENT_DATA, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE, EVENT_LINK,
+    EVENT_USER_MASK, WAIT_SOURCE_CAP, WAIT_OUT_CAP,
+}
 
 # Declared, not imported: the kernel's is cap/table.ritz. msix.ritz calls
 # in here from irq_handler, and the cap table pulls in the shm and
 # page-table code; the extern keeps this module at proc/table.ritz alone, so
 # test_harland_waitset.py compiles it on the host with a stand-in.
 extern fn cap_irq_owner(object_id: u64) -> u32
+# The same, for the endpoint state a wait reads: ipc/channel.ritz
+# channel_object_bits (EVENT_DATA and/or EVENT_PEER_CLOSE for endpoint
+# object `object_id`, 0 when quiet). Every closure with this module has
+# cap/table.ritz for cap_irq_owner, and that imports ipc/channel.ritz.
+extern fn channel_object_bits(object_id: u64) -> u32
 
 # How many IRQ objects the kernel registers at once: one per device
 # interrupt it hands a process, as cap/table.ritz MAX_IRQ_CAP_OWNERS.
@@ -96,6 +114,10 @@ var waitset_pipes: [MAX_PROCS]bool      # by process slot: watching pipes (#4955
 var waitset_pipe_hit: [MAX_PROCS]bool # by process slot: a pipe changed since the watch
 var waitset_ptys: [MAX_PROCS]bool       # by process slot: watching ptys
 var waitset_pty_hit: [MAX_PROCS]bool  # by process slot: a pty changed since the watch
+var waitset_channels: [MAX_PROCS]bool   # by process slot: its wait lists an endpoint
+var waitset_input: [MAX_PROCS]bool      # by process slot: its wait is under WAIT_INPUT
+# The input device's MSI-X vector: its interrupt is an input change.
+var input_wake_vector: u8 = IRQ_NO_VECTOR
 
 # The slot holding `object_id`, or -1.
 fn irq_object_slot(object_id: u64) -> i32
@@ -176,6 +198,8 @@ pub fn irq_object_latch(object_id: u64) -> bool
 pub fn irq_object_fire_vector(vector: u64)
     if vector == IRQ_NO_VECTOR as u64
         return
+    if vector == input_wake_vector as u64
+        waitset_input_changed()
     var i: i32 = 0
     while i < IRQ_OBJECT_MAX
         if irq_objects[i].in_use and irq_objects[i].vector as u64 == vector
@@ -219,6 +243,44 @@ pub fn waitset_disarm(slot: i32)
     waitset_pipe_hit[slot] = false
     waitset_ptys[slot] = false
     waitset_pty_hit[slot] = false
+    waitset_channels[slot] = false
+    waitset_input[slot] = false
+
+# The process in `slot` parks on `plan`: a send or close on any endpoint
+# wakes it if the plan lists one, and an input record if it is under
+# WAIT_INPUT, until waitset_disarm. IF=0.
+pub fn waitset_watch_plan(slot: i32, plan: @WaitPlan)
+    if slot < 0
+        return
+    for s in 0..plan.source_count
+        match plan.sources[s as i32].kind
+            SourceKind.Channel => waitset_channels[slot] = true
+            SourceKind.Shm => pass
+    waitset_input[slot] = plan.with_input
+
+# A channel endpoint took a message or lost its peer (ipc/channel.ritz,
+# IF=0): every process whose wait lists an endpoint is woken if parked on
+# its wait set, and re-reads its own endpoints.
+pub fn waitset_channels_changed()
+    # The message is queued before a watch is read: either this sees the
+    # watcher BLOCKED or the watcher's re-check sees the message.
+    fence()
+    for slot in 0..MAX_PROCS
+        if waitset_channels[slot]
+            proc_wake_pid(proc_at(slot).pid, BLOCK_WAIT)
+
+# The input device has a new record (a console key post, or the device's
+# vector; IF=0): every process waiting under WAIT_INPUT is woken if parked
+# on its wait set.
+pub fn waitset_input_changed()
+    fence()
+    for slot in 0..MAX_PROCS
+        if waitset_input[slot]
+            proc_wake_pid(proc_at(slot).pid, BLOCK_WAIT)
+
+# The input device signals `vector` (drivers/virtio/input.ritz, at init).
+pub fn waitset_input_vector(vector: u8)
+    input_wake_vector = vector
 
 # A poll with a pipe fd in its set (#4955) watches pipes from before its
 # first check, so a change between that check and the park is not lost: it
@@ -477,12 +539,20 @@ pub fn waitset_forget_pid(pid: u64)
 # Collecting a wait (#4727)
 # ============================================================================
 
+# What a listed source's object is.
+pub enum SourceKind: u32
+    Shm         # a shm object: its latch
+    Channel     # a channel endpoint: its queue and its peer
+
+# The bits a channel endpoint reports.
+const CHANNEL_BITS: u32 = EVENT_DATA | EVENT_PEER_CLOSE
+
 # One listed source, resolved by the syscall to the object its handle names.
 pub struct PlanSource
     handle: u64
     object_id: u64
-    mask: u32               # EVENT_DATA and/or EVENT_SPACE
-    _pad: u32
+    mask: u32               # EVENT_DATA and/or EVENT_SPACE (a shm source)
+    kind: SourceKind
 
 # What a wait checks, in kernel memory: the IRQ object (DrvIrqWait only) and
 # up to WAIT_SOURCE_CAP sources in the caller's order.
@@ -492,7 +562,8 @@ pub struct WaitPlan
     sources: [8]PlanSource  # WAIT_SOURCE_CAP
     source_count: u32
     with_irq: bool
-    _pad: [3]u8
+    with_input: bool        # WAIT_INPUT: the input device is a source
+    _pad: [2]u8
 
 # What one collection copied: `count` records, the IRQ's first if `irq`.
 pub struct Collected
@@ -508,6 +579,7 @@ pub fn wait_plan_new() -> WaitPlan
     plan.irq_object = 0
     plan.source_count = 0
     plan.with_irq = false
+    plan.with_input = false
     plan
 
 # A plan whose first source is IRQ object `irq_object`, reported as
@@ -528,14 +600,57 @@ pub fn wait_plan_add(plan: *WaitPlan, handle: u64, object_id: u64, mask: u32) ->
     plan.sources[i].handle = handle
     plan.sources[i].object_id = object_id
     plan.sources[i].mask = mask
-    plan.sources[i]._pad = 0
+    plan.sources[i].kind = SourceKind.Shm
     plan.source_count = plan.source_count + 1
     true
+
+impl WaitPlan
+    # List channel endpoint `object_id` (handle `handle`). False when the
+    # plan already holds WAIT_SOURCE_CAP sources.
+    pub fn add_channel(self: @&WaitPlan, handle: u64, object_id: u64) -> bool
+        if self.source_count >= WAIT_SOURCE_CAP
+            return false
+        let i: i32 = self.source_count as i32
+        self.sources[i].handle = handle
+        self.sources[i].object_id = object_id
+        self.sources[i].mask = CHANNEL_BITS
+        self.sources[i].kind = SourceKind.Channel
+        self.source_count = self.source_count + 1
+        true
+
+    # Make the input device a source (WAIT_INPUT).
+    pub fn add_input(self: @&WaitPlan)
+        self.with_input = true
 
 # The latch bits a listed source reports: its mask's user bits, and every
 # kernel bit.
 fn source_bits(src: PlanSource) -> u32
     (src.mask & EVENT_USER_MASK) | KERNEL_LATCH_BITS
+
+# What listed source `src` has for `pid` now, without taking it: a shm
+# latch's bits under the source's mask, or a channel endpoint's state.
+fn source_ready(src: PlanSource, pid: u64) -> u32
+    match src.kind
+        SourceKind.Channel => channel_object_bits(src.object_id) & CHANNEL_BITS
+        SourceKind.Shm =>
+            let i: i32 = latch_slot(src.object_id, pid)
+            if i < 0
+                return 0
+            atomic_load(@shm_latches[i].bits) & source_bits(src)
+
+# What listed source `src` has for `pid`, taken: a latch gives up only the
+# bits copied (one a poster ORs in meanwhile stays). An endpoint's state is
+# cleared by reading its messages, not here.
+fn take_source(src: PlanSource, pid: u64) -> u32
+    match src.kind
+        SourceKind.Channel => channel_object_bits(src.object_id) & CHANNEL_BITS
+        SourceKind.Shm =>
+            let i: i32 = latch_slot(src.object_id, pid)
+            if i < 0
+                return 0
+            let bits: u32 = atomic_load(@shm_latches[i].bits) & source_bits(src)
+            atomic_fetch_and(@shm_latches[i].bits, ~bits)
+            bits
 
 # Whether waitset_collect would find anything for `pid` under `plan`, with
 # nothing taken: the eventcount sleeper's re-check after it announced
@@ -545,13 +660,21 @@ pub fn waitset_pending(plan: *WaitPlan, pid: u64) -> bool
         return true
     var s: u32 = 0
     while s < plan.source_count
-        let src: PlanSource = plan.sources[s as i32]
-        let i: i32 = latch_slot(src.object_id, pid)
-        if i >= 0 and (atomic_load(@shm_latches[i].bits) & source_bits(src)) != 0
+        if source_ready(plan.sources[s as i32], pid) != 0
             return true
         s = s + 1
     let slot: i32 = inbox_slot(pid)
     slot >= 0 and inbox_len[slot] > 0
+
+impl Collected
+    # Add the record {handle, bits} when there is room under `out_cap`:
+    # how the syscall adds what this module does not read (the input
+    # device). False when full.
+    pub fn add(self: @&Collected, handle: u64, bits: u32, out_cap: u32) -> bool
+        if self.count >= out_cap or self.count >= WAIT_OUT_CAP
+            return false
+        collected_push(self, handle, bits, 0)
+        true
 
 fn collected_push(got: *Collected, handle: u64, bits: u32, grant: u32)
     let i: i32 = got.count as i32
@@ -563,7 +686,8 @@ fn collected_push(got: *Collected, handle: u64, bits: u32, grant: u32)
 # Collect what is hot for process `pid` under `plan`, at most `out_cap`
 # records (1..=WAIT_OUT_CAP): the IRQ ({irq_handle, DATA}, and seen =
 # latched), then each listed source whose latch has a bit in its mask or a
-# kernel bit, then inbox records in queue order. Only what is copied is
+# kernel bit, or whose endpoint holds a message or lost its peer, then
+# inbox records in queue order. Only a latch's copied bits and the copied inbox records are
 # cleared. An empty result means nothing matched. IF=0.
 pub fn waitset_collect(plan: *WaitPlan, pid: u64, out_cap: u32) -> Collected
     var got: Collected
@@ -578,13 +702,9 @@ pub fn waitset_collect(plan: *WaitPlan, pid: u64, out_cap: u32) -> Collected
     var s: u32 = 0
     while s < plan.source_count and got.count < cap
         let src: PlanSource = plan.sources[s as i32]
-        let i: i32 = latch_slot(src.object_id, pid)
-        if i >= 0
-            let bits: u32 = atomic_load(@shm_latches[i].bits) & source_bits(src)
-            if bits != 0
-                # Only these bits: one a poster ORs in meanwhile stays.
-                atomic_fetch_and(@shm_latches[i].bits, ~bits)
-                collected_push(@got, src.handle, bits, 0)
+        let bits: u32 = take_source(src, pid)
+        if bits != 0
+            collected_push(@got, src.handle, bits, 0)
         s = s + 1
     let slot: i32 = inbox_slot(pid)
     if slot >= 0 and inbox_len[slot] > 0 and got.count < cap

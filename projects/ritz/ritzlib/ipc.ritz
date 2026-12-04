@@ -11,15 +11,20 @@
 #         Err(Again) => ...          # nothing waiting
 #         Err(e) => ...
 #
+# A server with nothing to read parks on a Watch of its endpoints (and the
+# input device, for the display server) rather than sleeping between polls:
+# a message, a closed peer or a key wakes it.
+#
 # Linux has no channel capability; there every operation is Err(NoSys).
 
 import ritzlib.sys {
-    syscall1, syscall2, syscall3, SYS_IPC_SEND, SYS_IPC_RECV, SYS_IPC_CLOSE,
+    syscall1, syscall2, syscall3, SYS_IPC_SEND, SYS_IPC_RECV, SYS_IPC_CLOSE, SYS_SHM_WAIT,
 }
 import ritzlib.errno { Errno, errno_check }
 import ritzlib.result { Result }
 import ritzlib.cap { CapHandle }
 import ritzlib.option { Option }
+import ritzlib.time { Duration }
 
 # The most payload a message carries; the header makes the record 4096 bytes.
 pub const MSG_MAX_PAYLOAD: i64 = 4080
@@ -141,6 +146,51 @@ pub fn recv(from: @CapHandle, msg: @&Message) -> Result<Received, Errno>
 pub fn close(endpoint: @CapHandle) -> Result<(), Errno>
     errno_check(platform_close(endpoint.packed()))
 
+# The most endpoints one Watch holds: the kernel wait's source limit.
+pub const WAIT_ENDPOINTS_MAX: i64 = 8
+
+# What a wait watches: channel endpoints this process receives on, and
+# optionally the input device.
+pub struct Watch
+    endpoints: [WAIT_ENDPOINTS_MAX]u64     # packed handles
+    count: i64
+    input: bool
+
+impl Watch
+    # A watch on nothing: its wait only times out.
+    pub fn new() -> Watch
+        Watch { endpoints: [0; WAIT_ENDPOINTS_MAX], count: 0, input: false }
+
+    # Watch `endpoint` too. False, and nothing added, when the watch
+    # already holds WAIT_ENDPOINTS_MAX.
+    pub fn add_endpoint(self: @&Watch, endpoint: @CapHandle) -> bool
+        if self.count >= WAIT_ENDPOINTS_MAX
+            return false
+        self.endpoints[self.count] = endpoint.packed()
+        self.count += 1
+        true
+
+    # Watch the input device too: a key or pointer record wakes the wait.
+    pub fn add_input(self: @&Watch)
+        self.input = true
+
+    # How many endpoints the watch holds.
+    pub fn endpoints(self: @Watch) -> i64
+        self.count
+
+    # Park until a watched endpoint has a message or has lost its peer, the
+    # input device has a record, or `timeout` passes: Ok(true) when
+    # something is ready, Ok(false) at the timeout (a timeout of zero or
+    # less checks once). The wait takes nothing: recv and input_poll do, and
+    # what they leave keeps the next wait from parking. Err(Perm) for an
+    # endpoint this process cannot receive on, or the input device without
+    # its capability; Err(NoSys) off Harland.
+    pub fn wait(self: @Watch, timeout: Duration) -> Result<bool, Errno>
+        let ms: i64 = if timeout.as_millis() < 0 then 0 else timeout.as_millis()
+        let woke: i64 = platform_wait(self, ms as u64)
+        errno_check(woke)?
+        Ok(woke == WAIT_COLLECTED)
+
 [[target_os = "harland"]]
 fn platform_send(handle: u64, msg: @Message) -> i64
     syscall2(SYS_IPC_SEND, handle as i64, msg as i64)
@@ -152,6 +202,52 @@ fn platform_recv(handle: u64, msg: @&Message, sender: @&u32) -> i64
 [[target_os = "harland"]]
 fn platform_close(handle: u64) -> i64
     syscall1(SYS_IPC_CLOSE, handle as i64)
+
+# The kernel's wait records (harland driver_abi/wait.ritz is the
+# authority; its layout test pins the same sizes): one source, one record
+# out, and the request. A channel source's mask is ignored.
+struct WaitSource
+    handle: u64
+    mask: u32
+    _pad: u32
+
+struct WaitEvent
+    handle: u64
+    bits: u32
+    grant: u32
+
+# standard-exempt: raw-ptr-field: the ShmWait syscall ABI's source and out arrays
+struct WaitRequest
+    sources: *WaitSource
+    source_count: u32
+    out_cap: u32
+    out: *WaitEvent
+    deadline: u64           # ms from the call
+    out_count: u32
+    flags: u32
+
+# WaitRequest.flags: the input device is a source.
+const WAIT_INPUT: u32 = 1
+# The wait's answer when it copied records out; 1 is the deadline.
+const WAIT_COLLECTED: i64 = 2
+
+[[target_os = "harland"]]
+fn platform_wait(watch: @Watch, deadline_ms: u64) -> i64
+    var sources: [WAIT_ENDPOINTS_MAX]WaitSource
+    for i in 0..watch.count
+        sources[i] = WaitSource { handle: watch.endpoints[i], mask: 0, _pad: 0 }
+    var out: [WAIT_ENDPOINTS_MAX]WaitEvent
+    var req: WaitRequest = WaitRequest {
+        sources: @sources[0], source_count: watch.count as u32,
+        out_cap: WAIT_ENDPOINTS_MAX as u32, out: @out[0],
+        deadline: deadline_ms, out_count: 0,
+        flags: if watch.input then WAIT_INPUT else 0,
+    }
+    syscall1(SYS_SHM_WAIT, @&req as i64)
+
+[[target_os = "linux"]]
+fn platform_wait(watch: @Watch, deadline_ms: u64) -> i64
+    -(Errno.NoSys.code() as i64)
 
 [[target_os = "linux"]]
 fn platform_send(handle: u64, msg: @Message) -> i64
