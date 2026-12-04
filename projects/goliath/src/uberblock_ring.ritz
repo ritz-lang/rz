@@ -1,0 +1,321 @@
+# uberblock_ring: the labels' uberblock rings, the commit that writes them
+# and the choice of state at import (docs/GOLIATH2_FORMAT.md sections 2, 8)
+#
+# Each device carries four labels: two after the front gap and two at the
+# end. A label is a pool label block followed by a ring of 32 uberblocks;
+# transaction group N goes to slot N mod 32 of every label of every device.
+#
+# Commit is flush, write, flush: everything the uberblock reaches is durable
+# before any copy of it is written, and the commit returns only once every
+# copy is. Import reads every slot of every label and takes the newest
+# uberblock whose hash verifies. A torn, truncated or half-reordered slot
+# fails its hash and is ignored, so a cut anywhere leaves the device at the
+# new state or the one before it.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import cryptosec.hash { hash_256 }
+import goliath.format {
+    FormatError, Hash256, BLOCK_SIZE, HASH_LEN, LABEL_SIZE, LABEL_GAP, UBERBLOCK_SLOTS,
+    format_zero, hash256_write
+}
+import goliath.ref { Edge, EDGE_SIZE, HASH_ALG_DEFAULT, edge_encode }
+import goliath.uberblock {
+    Uberblock, UBERBLOCK_SIZE, UBERBLOCK_HASH_OFF, UBERBLOCK_SIGNATURE_OFF, SIGNATURE_LEN,
+    uberblock_slot, uberblock_encode, uberblock_decode
+}
+
+pub const LABEL_COUNT: i64 = 4
+pub const FRONT_LABELS: i64 = 2
+
+# A label's ring starts after its pool label block.
+pub const RING_IN_LABEL: i64 = BLOCK_SIZE
+
+# The smallest device whose front and end labels do not overlap.
+pub const MIN_DEVICE_BYTES: i64 = LABEL_GAP + LABEL_COUNT * LABEL_SIZE
+
+# The newest states a commit must leave intact (invariant I3).
+pub const INTACT_STATES: i64 = 3
+
+# The algorithm an uberblock's hash is computed with: the pool hash.
+pub const UBERBLOCK_HASH_ID: u8 = HASH_ALG_DEFAULT
+
+# Why a device refused a read, a write or a flush.
+pub enum DeviceError
+    Offline
+    OutOfRange
+    Failed
+
+# A device the ring lives on, addressed in bytes. Offsets and lengths are
+# whole blocks. A write is durable only once a later flush returns Ok.
+pub trait LabelDevice
+    fn byte_count(self: @Self) -> i64
+    fn read_at(self: @&Self, byte: i64, into: [u8]) -> Result<(), DeviceError>
+    fn write_at(self: @&Self, byte: i64, from: [u8]) -> Result<(), DeviceError>
+    fn flush(self: @&Self) -> Result<(), DeviceError>
+
+# Why a commit or an import did not complete.
+pub enum RingError
+    Io(DeviceError)             # a device refused; nothing is decided
+    NoDevice                    # the device set is empty
+    TooSmall                    # a device cannot hold four labels
+    Format(FormatError)         # the uberblock does not encode
+    Hash                        # the hash API refused the uberblock's hash id
+    BadTxg                      # zero, or not newer than the newest on disk
+    RecentSlot                  # its slot holds one of the newest states
+    NoState                     # no uberblock verifies
+    Diverged(u64)               # two valid states share this txg
+
+# The byte offset of `label` (0 to 3) on a device of `device_bytes`, or None
+# for another label or a device too small for four. The end labels are
+# placed from the device size rounded down to a whole block.
+pub fn label_byte(device_bytes: i64, label: i64) -> Option<i64>
+    if device_bytes < MIN_DEVICE_BYTES or label < 0 or label >= LABEL_COUNT
+        return None
+    if label < FRONT_LABELS
+        return Some(LABEL_GAP + label * LABEL_SIZE)
+    let end: i64 = device_bytes - device_bytes % BLOCK_SIZE
+    Some(end - (LABEL_COUNT - label) * LABEL_SIZE)
+
+# The byte offset of ring slot `slot` of `label`, or None as for label_byte
+# and for a slot outside the ring.
+pub fn ring_slot_byte(device_bytes: i64, label: i64, slot: i64) -> Option<i64>
+    let base: i64 = label_byte(device_bytes, label)?
+    if slot < 0 or slot >= UBERBLOCK_SLOTS
+        return None
+    Some(base + RING_IN_LABEL + slot * UBERBLOCK_SIZE)
+
+fn lift(r: Result<(), FormatError>) -> Result<(), RingError>
+    match r
+        Ok(_) => Ok(())
+        Err(why) => Err(RingError.Format(why))
+
+fn device_io(r: Result<(), DeviceError>) -> Result<(), RingError>
+    match r
+        Ok(_) => Ok(())
+        Err(why) => Err(RingError.Io(why))
+
+fn hash_equal(a: @Hash256, b: @Hash256) -> bool
+    for i in 0..HASH_LEN
+        if a.bytes[i] != b.bytes[i]
+            return false
+    true
+
+# The hash of an uberblock block with its hash and signature fields
+# zero. The signature signs the hash, so the hash cannot cover it.
+fn block_hash(block: [u8]) -> Result<Hash256, RingError>
+    if block.len < UBERBLOCK_SIZE
+        return Err(RingError.Format(FormatError.Short))
+    var scratch: [4096]u8
+    for i in 0..UBERBLOCK_SIZE
+        scratch[i] = block[i]
+    lift(format_zero(@scratch, UBERBLOCK_HASH_OFF, HASH_LEN))?
+    lift(format_zero(@scratch, UBERBLOCK_SIGNATURE_OFF, SIGNATURE_LEN))?
+    var digest: [32]u8
+    match hash_256(UBERBLOCK_HASH_ID, @scratch, @digest)
+        Ok(_) => Ok(Hash256 { bytes: digest })
+        Err(_) => Err(RingError.Hash)
+
+# `u` encoded into `out` with its hash filled in; the hash `u` carries is
+# not used.
+pub fn uberblock_seal(u: @Uberblock, out: [u8]) -> Result<(), RingError>
+    lift(uberblock_encode(u, out))?
+    let hash: Hash256 = block_hash(out)?
+    lift(hash256_write(@hash, out, UBERBLOCK_HASH_OFF))
+
+# The uberblock in `block` if it decodes and its hash verifies. None for a
+# blank, torn, truncated or rotted slot: each is ignored, not an error.
+pub fn uberblock_verify(block: [u8]) -> Option<Uberblock>
+    let u: Uberblock = match uberblock_decode(block)
+        Ok(v) => v
+        Err(_) => return None
+    let got: Hash256 = match block_hash(block)
+        Ok(h) => h
+        Err(_) => return None
+    if not hash_equal(@got, @u.hash)
+        return None
+    Some(u)
+
+fn edges_equal(a: @Edge, b: @Edge) -> bool
+    var ea: [80]u8
+    var eb: [80]u8
+    if edge_encode(a, @ea).is_err() or edge_encode(b, @eb).is_err()
+        return false
+    for i in 0..EDGE_SIZE
+        if ea[i] != eb[i]
+            return false
+    true
+
+# Two copies of one state: the same root in the same history.
+fn same_state(a: @Uberblock, b: @Uberblock) -> bool
+    a.lineage == b.lineage and edges_equal(@a.root, @b.root)
+
+# The writer's view of the ring: the newest transaction groups on disk,
+# newest first. Their slots are what the next commit must not overwrite.
+pub struct Ring
+    recent: [3]u64
+    recent_len: i64
+
+impl Ring
+    # The ring of a pool with nothing committed.
+    pub fn new() -> Ring
+        var recent: [3]u64 = [0; 3]
+        Ring { recent: recent, recent_len: 0 }
+
+    # The newest committed transaction group, if any.
+    pub fn newest(self: @Ring) -> Option<u64>
+        if self.recent_len == 0
+            return None
+        Some(self.recent[0])
+
+    # Ok when `txg` may be committed next: newer than every state on disk,
+    # and in a slot none of the newest INTACT_STATES occupies.
+    pub fn check(self: @Ring, txg: u64) -> Result<(), RingError>
+        if txg == 0
+            return Err(RingError.BadTxg)
+        if self.recent_len > 0 and txg <= self.recent[0]
+            return Err(RingError.BadTxg)
+        for i in 0..self.recent_len
+            if uberblock_slot(self.recent[i]) == uberblock_slot(txg)
+                return Err(RingError.RecentSlot)
+        Ok(())
+
+    # Record that `txg` is on disk, keeping the newest INTACT_STATES.
+    fn note(self: @&Ring, txg: u64)
+        for i in 0..self.recent_len
+            if self.recent[i] == txg
+                return
+        var at: i64 = self.recent_len
+        while at > 0 and self.recent[at - 1] < txg
+            at -= 1
+        if at >= INTACT_STATES
+            return
+        var j: i64 = INTACT_STATES - 1
+        while j > at
+            self.recent[j] = self.recent[j - 1]
+            j -= 1
+        self.recent[at] = txg
+        if self.recent_len < INTACT_STATES
+            self.recent_len += 1
+
+# What an import has read: the newest valid uberblock under an optional
+# bound, how many copies of it verified, whether another state claims its
+# txg, and the ring the next commit continues.
+pub struct RingScan
+    below: Option<u64>
+    newest: Option<Uberblock>
+    copies: i64
+    diverged: bool
+    ring: Ring
+
+impl RingScan
+    # A scan that takes the newest state on disk.
+    pub fn new() -> RingScan
+        RingScan { below: None, newest: None, copies: 0, diverged: false, ring: Ring.new() }
+
+    # A scan that takes the newest state older than `txg`: the fallback
+    # when the state at `txg` verified but its tree did not.
+    pub fn older_than(txg: u64) -> RingScan
+        RingScan { below: Some(txg), newest: None, copies: 0, diverged: false, ring: Ring.new() }
+
+    # Consider one ring slot's bytes.
+    pub fn offer(self: @&RingScan, block: [u8])
+        let u: Uberblock = match uberblock_verify(block)
+            Some(v) => v
+            None => return
+        self.ring.note(u.txg)
+        match self.below
+            Some(limit) =>
+                if u.txg >= limit
+                    return
+            None => pass
+        match self.newest
+            Some(best) =>
+                if u.txg < best.txg
+                    return
+                if u.txg == best.txg
+                    if same_state(@u, @best)
+                        self.copies += 1
+                    else
+                        self.diverged = true
+                    return
+            None => pass
+        self.newest = Some(u)
+        self.copies = 1
+        self.diverged = false
+
+    # The chosen state: NoState when no slot verified, Diverged when two
+    # different states claim the newest txg.
+    pub fn choice(self: @RingScan) -> Result<Uberblock, RingError>
+        match self.newest
+            Some(u) =>
+                if self.diverged
+                    return Err(RingError.Diverged(u.txg))
+                Ok(u)
+            None => Err(RingError.NoState)
+
+    # How many label slots hold the chosen state.
+    pub fn copies(self: @RingScan) -> i64
+        self.copies
+
+    # The ring as found: every valid state counts, whatever the bound.
+    pub fn ring(self: @RingScan) -> Ring
+        self.ring
+
+# Offer every slot of every label of `dev` to `scan`. A read that fails
+# fails the import: an unread slot might hold the newest state.
+pub fn ring_scan<D: LabelDevice>(dev: @&D, scan: @&RingScan) -> Result<(), RingError>
+    let bytes: i64 = dev.byte_count()
+    var block: [4096]u8
+    for label in 0..LABEL_COUNT
+        for slot in 0..UBERBLOCK_SLOTS
+            let at: i64 = match ring_slot_byte(bytes, label, slot)
+                Some(b) => b
+                None => return Err(RingError.TooSmall)
+            device_io(dev.read_at(at, @block))?
+            scan.offer(@block)
+    Ok(())
+
+# Read the rings of every device in the set. Take the state with
+# `scan.choice()`; `below` bounds it as RingScan.older_than does.
+pub fn ring_import<D: LabelDevice>(devs: [D], below: Option<u64>) -> Result<RingScan, RingError>
+    if devs.len == 0
+        return Err(RingError.NoDevice)
+    var scan: RingScan = match below
+        Some(txg) => RingScan.older_than(txg)
+        None => RingScan.new()
+    for i in 0..devs.len
+        ring_scan<D>(@&devs[i], @&scan)?
+    Ok(scan)
+
+fn flush_all<D: LabelDevice>(devs: [D]) -> Result<(), RingError>
+    for i in 0..devs.len
+        device_io(devs[i].flush())?
+    Ok(())
+
+# Make `u` the committed state of the device set. The caller has written
+# everything `u` reaches; this flushes it, writes `u` to slot txg mod 32 of
+# every label of every device, and flushes again. Ok means every copy is
+# durable. On an error the device set holds `u` or the state before it, and
+# a retry with the same txg is allowed.
+pub fn ring_commit<D: LabelDevice>(ring: @&Ring, devs: [D], u: @Uberblock) -> Result<(), RingError>
+    ring.check(u.txg)?
+    if devs.len == 0
+        return Err(RingError.NoDevice)
+    var block: [4096]u8
+    uberblock_seal(u, @block)?
+    let slot: i64 = uberblock_slot(u.txg) as i64
+    for i in 0..devs.len
+        if label_byte(devs[i].byte_count(), 0).is_none()
+            return Err(RingError.TooSmall)
+    flush_all<D>(devs)?
+    for i in 0..devs.len
+        let bytes: i64 = devs[i].byte_count()
+        for label in 0..LABEL_COUNT
+            let at: i64 = match ring_slot_byte(bytes, label, slot)
+                Some(b) => b
+                None => return Err(RingError.TooSmall)
+            device_io(devs[i].write_at(at, @block))?
+    flush_all<D>(devs)?
+    ring.note(u.txg)
+    Ok(())
