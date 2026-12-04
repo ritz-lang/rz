@@ -389,11 +389,11 @@ remote end. Dropping a stream or a listener publishes `APP_CLOSE` for its
 handle, best effort: a drop cannot wait on a full request ring, and the
 service reaps every handle when the attachment detaches.
 
-An app reaches its exchange through `libnet.session`: `attach_exchange()`
+An app reaches its exchange through `libnet.session`: `Session.attach()`
 is NetAttach then ShmMap and returns a `Session` (the exchange handle and
-the mapped region); `wake_exchange(handle, published)` posts `DATA` after
-the app published requests, and `park_exchange(handle, ms)` waits for the
-service's `DATA`. These are Harland's syscalls, so the module is Harland
+the mapped region); `session.wake(published)` posts `DATA` after the app
+published requests, and `session.park(ms)` (`park_writer(ms)` for a writer
+whose request ring is full) waits for the service's `DATA`. These are Harland's syscalls, so the module is Harland
 only; the calls above stay host-testable against a fake ring.
 
 No HTTP, TLS or DNS is defined here. DNS stays an application on UDP, as

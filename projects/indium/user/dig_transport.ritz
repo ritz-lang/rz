@@ -13,7 +13,7 @@
 # `dig +tcp` starts here. The stream closes when it is dropped.
 #
 # libnet makes no syscalls, so every call that published a request is
-# followed by wake_service, and a Pending call yields or parks and retries.
+# followed by Session.wake, and a Pending call yields or parks and retries.
 
 import ritzlib.errno { Errno, errno_from_raw }
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
@@ -30,7 +30,8 @@ import libnet.client {
 import libnet.error { NetError, ERRNO_NODEV, ERRNO_UNREACHABLE }
 import libnet.ring { AppBytes, app_ev_ring, app_req_ring }
 import libnet.tcp { TcpStream }
-import net_attach { wait_data, wait_round, wake_service }
+import libnet.session { Session }
+import net_attach { wait_data, wait_round }
 import dns.stream { next_reply, query_frame }
 import dns.tcp_frame { Framer, framer_new }
 import dns.transport { DnsTransport, Reply, DnsTransportError, reply_matches }
@@ -42,23 +43,23 @@ var g_exchange: NetExchange
 # A pending bind, close or full request ring is retried after this long.
 const RETRY_MS: u64 = 100
 
-# Reset the exchange onto the region NetAttach mapped.
-pub fn init_exchange(region: u64)
-    g_exchange.init(app_req_ring(region), app_ev_ring(region))
+# Reset the exchange onto the region `session` mapped.
+pub fn init_exchange(session: @Session)
+    g_exchange.init(app_req_ring(session.region), app_ev_ring(session.region))
 
 # The transport one dig run exchanges with.
 pub struct HarlandTransport
-    exchange: u64               # the NetAttach handle to wake
+    session: Session            # the attached exchange, woken and parked on
     mtu: Option<u32>            # NetInfo's MTU, or None with no driver
 
 impl HarlandTransport
-    # A transport on `exchange`, sending at `mtu`.
-    pub fn new(exchange: u64, mtu: Option<u32>) -> HarlandTransport
-        HarlandTransport { exchange: exchange, mtu: mtu }
+    # A transport on `session`, sending at `mtu`.
+    pub fn new(session: Session, mtu: Option<u32>) -> HarlandTransport
+        HarlandTransport { session: session, mtu: mtu }
 
     # Wake netd for whatever the last call published.
     fn wake(self: @&HarlandTransport)
-        wake_service(self.exchange, g_exchange.take_published())
+        self.session.wake(g_exchange.take_published())
 
     # A bound UDP endpoint on a port the service picks.
     fn bind(self: @&HarlandTransport) -> Result<u32, DnsTransportError>
@@ -68,7 +69,7 @@ impl HarlandTransport
             match r
                 BindResult.Bound(handle) => return Ok(handle)
                 BindResult.Err(e) => return Err(DnsTransportError.Io(errno_from_raw(e)))
-                BindResult.Pending => wait_data(self.exchange, RETRY_MS)
+                BindResult.Pending => wait_data(@self.session, RETRY_MS)
 
     # Publish the query to `server`, retrying while the request ring is full.
     fn send(
@@ -105,7 +106,7 @@ impl HarlandTransport
                     if reply_matches(query, packet, @from, @server)
                         return Ok(Reply { source: from, packet: packet_of(packet) })
                 RecvResult.Empty =>
-                    wait_data(self.exchange, deadline - now)
+                    wait_data(@self.session, deadline - now)
                 RecvResult.BadF =>
                     return Err(DnsTransportError.Io(errno_from_raw(ERRNO_BADF)))
                 RecvResult.Err(e) =>
@@ -146,16 +147,16 @@ fn packet_of(bytes: [u8]) -> Vec<u8>
 
 # The TCP transport one dig run asks a truncated answer again with.
 pub struct HarlandTcpTransport
-    exchange: u64               # the NetAttach handle to wake
+    session: Session            # the attached exchange, woken and parked on
 
 impl HarlandTcpTransport
-    # A transport on `exchange`.
-    pub fn new(exchange: u64) -> HarlandTcpTransport
-        HarlandTcpTransport { exchange: exchange }
+    # A transport on `session`.
+    pub fn new(session: Session) -> HarlandTcpTransport
+        HarlandTcpTransport { session: session }
 
     # Wake netd for whatever the last call published.
     fn wake(self: @&HarlandTcpTransport)
-        wake_service(self.exchange, g_exchange.take_published())
+        self.session.wake(g_exchange.take_published())
 
     # Park until the service posts or the monotonic `deadline` (ms) comes;
     # Err(Timeout) once it has passed.
@@ -163,7 +164,7 @@ impl HarlandTcpTransport
         let now: u64 = now_millis() as u64
         if now >= deadline
             return Err(DnsTransportError.Timeout)
-        wait_data(self.exchange, deadline - now)
+        wait_data(@self.session, deadline - now)
         Ok(())
 
     # A stream to `server` once the handshake completes, before `deadline`.
