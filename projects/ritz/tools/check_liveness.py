@@ -83,6 +83,8 @@ RITZLIB_ALLOWLIST = {
     "btree.ritz": "the ordered map and set for Deckard's tree entries, "
                   "references in order and index (BT1, AGAST #5228); its first "
                   "production importer lands with Deckard",
+    "block.ritz": "the storage volume's cipher key (FDE E1.3, AGAST #5600); its "
+                  "first production importer is the Harland unlock path",
     "unicode/grapheme.ritz": "UAX #29 extended grapheme clusters for "
                              "Buddhafinger's cursor and Deckard's columns (#5253, "
                              "epic #5183); their first importers land with them",

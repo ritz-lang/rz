@@ -190,6 +190,10 @@ ABI = {
     # ResolverNarrow (239): narrow or drop the caller's resolver capability
     # (#5131, syscall/runtime/resolver_narrow.ritz).
     "ResolverNarrow": 239,
+    # BlockKeyInstall (240) and BlockKeyWipe (241): the 32-byte cipher key
+    # into the kernel's block-key store, and zeroing it. CAP_TYPE_BLOCK with
+    # WRITE; the key travels by syscall argument (FDE E1.3, #5600).
+    "BlockKeyInstall": 240, "BlockKeyWipe": 241,
     "Smp": 254,
     # The smp-user boot test (AGAST #4881): one forwarded, one SYS_LOCAL.
     "SmpUser": 253, "SmpUserLocal": 252,
@@ -216,6 +220,7 @@ DISPATCHED = {
     "Ftruncate", "Link", "Utimensat", "Statfs",
     "GetRandom", "Openat", "Mkdirat", "SysfsRegister",
     "PcmPlay", "ShmCreate", "ResolverServe", "ResolverAttach", "ResolverNarrow",
+    "BlockKeyInstall", "BlockKeyWipe",
 }
 
 

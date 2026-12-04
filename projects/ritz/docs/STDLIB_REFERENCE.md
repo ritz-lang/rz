@@ -107,6 +107,7 @@ itself.
    - [sys](#sys) - Raw syscall wrappers
    - [cap](#cap) - Capability handles and channel endpoints (Harland)
    - [shm](#shm) - Anonymous shared memory as a grantable capability (Harland)
+   - [block](#block) - The storage volume's cipher key (Harland)
    - [Program entry](#program-entry) - `_start` and the `main` signatures
 6. [I/O Operations](#io-operations)
    - [io](#io) - Console I/O
@@ -2890,6 +2891,46 @@ pub fn main() -> i32
                 Err(_) => pass
             shm.revoke()
         Err(_) => pass                  # NoSys off Harland
+    0
+```
+
+### block
+
+**Module**: `ritzlib.block`
+
+The storage volume's cipher key (Harland; every operation is `Err(NoSys)` on
+Linux). `block_key_install` hands the 32-byte cipher key to BlockKeyInstall
+(240); the key travels as a syscall argument, never on a channel, in argv or
+in the environment. The kernel copies it into memory it controls, wipes its
+staging copy, and refuses a buffer that is not exactly `BLOCK_KEY_BYTES`.
+`block_key_wipe` asks BlockKeyWipe (241) to zero the installed key, so the
+next crypt read fails.
+
+| Function | Signature | What it does |
+|----------|-----------|--------------|
+| `block_key_install` | `fn(key: [u8]) -> Result<(), Errno>` | Install `key` as the volume key; `Err(Inval)` unless it is exactly 32 bytes, `Err(Perm)` without `CAP_TYPE_BLOCK` with WRITE |
+| `block_key_wipe` | `fn() -> Result<(), Errno>` | Zero the installed key; `Err(Perm)` without `CAP_TYPE_BLOCK` with WRITE |
+
+`BLOCK_KEY_BYTES` is 32, the ChaCha20 key the crypt layer schedules.
+`CAP_TYPE_BLOCK` is kernel-granted only, so no holder can pass the authority
+on, and the right that installs and wipes is `CAP_RIGHT_WRITE`. The kernel
+wipes the copy it made; the caller still owns the buffer it passed and wipes
+it with `Span.secure_zero` once the install returns.
+
+```ritz
+import ritzlib.block { block_key_install, block_key_wipe }
+import ritzlib.span                # Span<u8>'s secure_zero
+
+pub fn main() -> i32
+    var key: [32]u8 = [0x42; 32]
+    match block_key_install(@key)
+        Ok(_) => pass
+        Err(_) => pass                 # Perm without CAP_TYPE_BLOCK, NoSys off Harland
+    match block_key_wipe()
+        Ok(_) => pass
+        Err(_) => pass
+    let key_bytes: [u8] = @key       # the caller owns its copy
+    key_bytes.secure_zero()
     0
 ```
 

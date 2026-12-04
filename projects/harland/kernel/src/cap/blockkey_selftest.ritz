@@ -1,0 +1,160 @@
+# Harland - "block-key" boot self-test
+#
+# A holder of CAP_TYPE_BLOCK with WRITE installs 32 bytes (BlockKeyInstall,
+# 240); the key decrypts a ChaCha20 block; BlockKeyWipe (241) zeroes it; the
+# same read then refuses. No table, no block cap, or READ alone cannot
+# install or wipe.
+#
+# The "processes" are fake pids with a capability table each, as
+# cap/shm_selftest.ritz builds them; the test runs before /bin/init and gives
+# every table back. Its read asks fs/block_key.ritz for the key and decrypts,
+# so the boot proves the path a mounted volume takes.
+
+import cryptosec.chacha20 { chacha20_xor }
+import syscall.errno { Errno }
+import cap.types { CAP_TYPE_BLOCK, CAP_RIGHT_READ, CAP_RIGHT_WRITE }
+import cap.table { CapTable, cap_table_alloc, cap_table_free_pid, cap_kernel_grant }
+import cap.syscall { sys_block_key_install, sys_block_key_wipe }
+import fs.block_key {
+    BLOCK_KEY_BYTES, block_key_installed, block_key_take, block_key_wipe,
+}
+
+# Pids no process gets: the test runs before /bin/init and frees them.
+const KEY_PID_OK: u32 = 0xFFFFFB00
+const KEY_PID_READ: u32 = 0xFFFFFB01
+const KEY_PID_TABLE: u32 = 0xFFFFFB02     # a table, but no CAP_TYPE_BLOCK
+const KEY_PID_NONE: u32 = 0xFFFFFB03      # no table
+const KEY_PLAIN_BYTES: i64 = 64
+const KEY_NONCE_BYTES: i64 = 12
+
+# Encrypt `plain` under `key` and `nonce` into `cipher`: the data the test
+# will read back once the key is installed.
+fn crypt_encrypt(key: [u8], nonce: [u8], plain: [u8], cipher: [u8]) -> bool
+    match chacha20_xor(key.as_ptr(), nonce.as_ptr(), 1, plain.as_ptr(), plain.len, cipher.as_ptr())
+        Ok(n) => n == plain.len
+        Err(_) => false
+
+# Decrypt `cipher` under `key` into `plain`; false when the length differs.
+fn crypt_decrypt(key: [u8], nonce: [u8], cipher: [u8], plain: [u8]) -> bool
+    match chacha20_xor(@key[0], nonce.as_ptr(), 1, cipher.as_ptr(), cipher.len, plain.as_ptr())
+        Ok(n) => n == cipher.len
+        Err(_) => false
+
+# A crypt read: take the installed key and decrypt. False when no key is
+# installed, which is how the crypt layer refuses I/O before unlock.
+fn crypt_read(cipher: [u8], nonce: [u8], plain: [u8]) -> bool
+    match block_key_take()
+        Some(key) =>
+            let ok: bool = crypt_decrypt(@key, nonce, cipher, plain)
+            let copy: [u8] = @key
+            copy.secure_zero()
+            ok
+        None => false
+
+# Give `pid` a CAP_TYPE_BLOCK handle with `rights`; false when it has no room.
+fn grant_key_cap(pid: u32, rights: u32) -> bool
+    cap_kernel_grant(pid, CAP_TYPE_BLOCK, rights, 0).index != 0xFFFFFFFF
+
+# Steps, on tables already allocated: 0 on pass, else the failing step.
+fn block_key_steps(key: [u8], nonce: [u8], plain: [u8], cipher: [u8]) -> i32
+    # A process with no table, one with a table but no block cap, and one
+    # with READ alone cannot install.
+    if sys_block_key_install(KEY_PID_NONE, key) != Errno.Perm as i64
+        return 4
+    if sys_block_key_install(KEY_PID_TABLE, key) != Errno.Perm as i64
+        return 5
+    if sys_block_key_install(KEY_PID_READ, key) != Errno.Perm as i64
+        return 6
+    var short: [16]u8
+    if sys_block_key_install(KEY_PID_OK, @short) != Errno.Inval as i64
+        return 7
+    if block_key_installed()
+        return 8
+
+    # Install, read the key back, and decrypt through it.
+    if sys_block_key_install(KEY_PID_OK, key) != 0
+        return 9
+    if not block_key_installed()
+        return 10
+    match block_key_take()
+        Some(back) =>
+            var same: bool = true
+            for i in 0..BLOCK_KEY_BYTES
+                if back[i] != key[i]
+                    same = false
+            let copy: [u8] = @back
+            copy.secure_zero()
+            if not same
+                return 12
+        None => return 11
+    var got: [64]u8
+    if not crypt_read(cipher, nonce, @got)
+        return 13
+    for i in 0..KEY_PLAIN_BYTES
+        if got[i] != plain[i]
+            return 14
+
+    # READ alone (or no table) cannot wipe either; the key stays.
+    if sys_block_key_wipe(KEY_PID_NONE) != Errno.Perm as i64
+        return 15
+    if sys_block_key_wipe(KEY_PID_READ) != Errno.Perm as i64
+        return 16
+    if not block_key_installed()
+        return 17
+
+    # The holder wipes; the same read then finds no key and refuses.
+    if sys_block_key_wipe(KEY_PID_OK) != 0
+        return 18
+    if block_key_installed()
+        return 19
+    match block_key_take()
+        Some(_) => return 20
+        None => pass
+    var lost: [64]u8
+    if crypt_read(cipher, nonce, @lost)
+        return 21
+    # Wiping an absent key is 0.
+    if sys_block_key_wipe(KEY_PID_OK) != 0
+        return 22
+    0
+
+# 0 on pass, else the number of the step that failed (an i32 for the boot
+# log, as shm_create_selftest). Frees every table it took.
+pub fn block_key_selftest() -> i32
+    block_key_wipe()
+    if cap_table_alloc(KEY_PID_OK) == 0 as *CapTable
+        return 1
+    if cap_table_alloc(KEY_PID_READ) == 0 as *CapTable
+        cap_table_free_pid(KEY_PID_OK)
+        return 2
+    if cap_table_alloc(KEY_PID_TABLE) == 0 as *CapTable
+        cap_table_free_pid(KEY_PID_OK)
+        cap_table_free_pid(KEY_PID_READ)
+        return 3
+    let write_cap: bool = grant_key_cap(KEY_PID_OK, CAP_RIGHT_WRITE)
+    let read_cap: bool = grant_key_cap(KEY_PID_READ, CAP_RIGHT_READ)
+
+    var key: [32]u8
+    for i in 0..BLOCK_KEY_BYTES
+        key[i] = i as u8
+    var nonce: [12]u8
+    for i in 0..KEY_NONCE_BYTES
+        nonce[i] = (i + 1) as u8
+    var plain: [64]u8
+    for i in 0..KEY_PLAIN_BYTES
+        plain[i] = (i * 3 + 7) as u8
+    var cipher: [64]u8
+
+    var step: i32 = 0
+    if not write_cap or not read_cap
+        step = 3
+    else if not crypt_encrypt(@key, @nonce, @plain, @cipher)
+        step = 3
+    else
+        step = block_key_steps(@key, @nonce, @plain, @cipher)
+
+    block_key_wipe()
+    cap_table_free_pid(KEY_PID_OK)
+    cap_table_free_pid(KEY_PID_READ)
+    cap_table_free_pid(KEY_PID_TABLE)
+    return step
