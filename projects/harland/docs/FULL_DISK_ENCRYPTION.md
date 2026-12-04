@@ -99,6 +99,12 @@ passphrase ──Argon2id(salt, params)──► KEK (32 B, in the unlock client
   header's cipher id: 32 bytes for ChaCha20, 64 for AES-256-XTS (the data
   key followed by the tweak key). The crypt layer holds only this key. It
   never sees the passphrase, the KEK or the master key.
+- The unlock client hands the cipher key to the kernel with
+  `BlockKeyInstall(key_ptr, key_len)`; `key_len` is 32 or 64 and any other
+  length is `EINVAL` before the buffer is read. The kernel's store
+  (`fs/block_key.ritz`) holds up to 64 bytes and the key's length, wipes
+  all 64 on every replace and `BlockKeyWipe`, and lends the crypt layer a
+  `BlockKey` copy that zeroes itself when dropped.
 - **Zeroization**: the unlock client wipes the passphrase and KEK before
   exit (a wipe the optimizer cannot elide); the kernel wipes the cipher
   key on lock or shutdown.

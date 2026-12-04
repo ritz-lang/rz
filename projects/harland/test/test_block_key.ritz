@@ -12,8 +12,8 @@ import cap.types { CAP_TYPE_BLOCK, CAP_RIGHT_READ, CAP_RIGHT_WRITE }
 import cap.table { CapTable, cap_table_alloc, cap_table_free_pid, cap_kernel_grant }
 import cap.syscall { sys_block_key_install, sys_block_key_wipe }
 import fs.block_key {
-    BLOCK_KEY_BYTES, block_key_install, block_key_installed, block_key_take,
-    block_key_wipe,
+    BLOCK_KEY_CHACHA20_BYTES, BLOCK_KEY_XTS_BYTES, block_key_install,
+    block_key_installed, block_key_take, block_key_wipe,
 }
 
 # The last IRQ handle dropped quiesces its device; on the host none is bound.
@@ -45,8 +45,15 @@ const PID_TABLE: u32 = 0xFFFFFA03
 # A key with every byte distinct, so a copy that shifts or truncates shows.
 fn test_key() -> [32]u8
     var key: [32]u8
-    for i in 0..BLOCK_KEY_BYTES
+    for i in 0..BLOCK_KEY_CHACHA20_BYTES
         key[i] = (0xA0 + i) as u8
+    key
+
+# An AES-256-XTS key (data key, then tweak key), every byte distinct.
+fn test_xts_key() -> [64]u8
+    var key: [64]u8
+    for i in 0..BLOCK_KEY_XTS_BYTES
+        key[i] = (0x40 + i) as u8
     key
 
 # A table for `pid`, then a CAP_TYPE_BLOCK handle with `rights`.
@@ -75,14 +82,16 @@ fn test_install_needs_cap_block_with_write() -> i32
     0
 
 [[test]]
-fn test_install_rejects_a_short_key() -> i32
+fn test_install_rejects_a_key_of_neither_size() -> i32
     block_key_wipe()
     if not table_with_block(PID_WRITE, CAP_RIGHT_WRITE)
         return 1
     var short: [16]u8
-    var long: [48]u8
+    var between: [48]u8
+    var long: [96]u8
     assert sys_block_key_install(PID_WRITE, @short) == Errno.Inval as i64, "16 bytes"
-    assert sys_block_key_install(PID_WRITE, @long) == Errno.Inval as i64, "48 bytes"
+    assert sys_block_key_install(PID_WRITE, @between) == Errno.Inval as i64, "48 bytes"
+    assert sys_block_key_install(PID_WRITE, @long) == Errno.Inval as i64, "96 bytes"
     assert not block_key_installed(), "a refused install leaves no key"
     cap_table_free_pid(PID_WRITE)
     0
@@ -97,12 +106,60 @@ fn test_install_copies_the_key_in_and_take_reads_it() -> i32
     assert block_key_installed(), "the store holds a key"
     match block_key_take()
         Some(out) =>
-            for i in 0..BLOCK_KEY_BYTES
-                assert out[i] == key[i], "the byte copied back is the byte installed"
+            let back: [u8] = out.as_bytes()
+            assert back.len == BLOCK_KEY_CHACHA20_BYTES, "a ChaCha20 key reads back as 32 bytes"
+            for i in 0..BLOCK_KEY_CHACHA20_BYTES
+                assert back[i] == key[i], "the byte copied back is the byte installed"
         None =>
             assert false, "an installed key is readable"
     block_key_wipe()
     cap_table_free_pid(PID_WRITE)
+    0
+
+# An AES-256-XTS key is 64 bytes, and all 64 come back.
+[[test]]
+fn test_a_64_byte_xts_key_installs_and_reads_back_whole() -> i32
+    block_key_wipe()
+    if not table_with_block(PID_WRITE, CAP_RIGHT_WRITE)
+        return 1
+    let key: [64]u8 = test_xts_key()
+    assert sys_block_key_install(PID_WRITE, @key) == 0, "a 64-byte key installs"
+    match block_key_take()
+        Some(out) =>
+            let back: [u8] = out.as_bytes()
+            assert back.len == BLOCK_KEY_XTS_BYTES, "an XTS key reads back as 64 bytes"
+            for i in 0..BLOCK_KEY_XTS_BYTES
+                assert back[i] == key[i], "the byte copied back is the byte installed"
+        None =>
+            assert false, "an installed key is readable"
+    block_key_wipe()
+    cap_table_free_pid(PID_WRITE)
+    0
+
+# A 32-byte key after a 64-byte one is 32 bytes: the old key's tail is not
+# read back as part of it.
+[[test]]
+fn test_a_shorter_key_replaces_a_longer_one() -> i32
+    block_key_wipe()
+    let xts: [64]u8 = test_xts_key()
+    let chacha: [32]u8 = test_key()
+    match block_key_install(@xts)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the XTS install"
+    match block_key_install(@chacha)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the ChaCha20 install"
+    match block_key_take()
+        Some(out) =>
+            let back: [u8] = out.as_bytes()
+            assert back.len == BLOCK_KEY_CHACHA20_BYTES, "the new key's length"
+            for i in 0..BLOCK_KEY_CHACHA20_BYTES
+                assert back[i] == chacha[i], "the new key's bytes"
+        None =>
+            assert false, "the replacement is readable"
+    block_key_wipe()
     0
 
 [[test]]
@@ -156,8 +213,10 @@ fn test_a_second_install_replaces_the_key() -> i32
             assert false, "the second install"
     match block_key_take()
         Some(out) =>
-            for i in 0..BLOCK_KEY_BYTES
-                assert out[i] == 0x22, "every byte is the second key's"
+            let back: [u8] = out.as_bytes()
+            assert back.len == BLOCK_KEY_CHACHA20_BYTES, "the second key's length"
+            for i in 0..back.len
+                assert back[i] == 0x22, "every byte is the second key's"
         None =>
             assert false, "the replacement is readable"
     block_key_wipe()

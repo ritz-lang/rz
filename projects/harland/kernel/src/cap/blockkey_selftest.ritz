@@ -1,22 +1,25 @@
 # Harland - "block-key" boot self-test
 #
 # A holder of CAP_TYPE_BLOCK with WRITE installs 32 bytes (BlockKeyInstall,
-# 240); the key decrypts a ChaCha20 block; BlockKeyWipe (241) zeroes it; the
-# same read then refuses. No table, no block cap, or READ alone cannot
-# install or wipe.
+# 240); the key decrypts a ChaCha20 block; a 64-byte AES-256-XTS key
+# replaces it and reads back whole; BlockKeyWipe (241) zeroes it; the same
+# read then refuses. No table, no block cap, READ alone, or a key of neither
+# size cannot install, and only the first three cannot wipe.
 #
 # The "processes" are fake pids with a capability table each, as
 # cap/shm_selftest.ritz builds them; the test runs before /bin/init and gives
 # every table back. Its read asks fs/block_key.ritz for the key and decrypts,
 # so the boot proves the path a mounted volume takes.
 
+import ritzlib.span { Bytes }
 import cryptosec.chacha20 { chacha20_xor }
 import syscall.errno { Errno }
 import cap.types { CAP_TYPE_BLOCK, CAP_RIGHT_READ, CAP_RIGHT_WRITE }
 import cap.table { CapTable, cap_table_alloc, cap_table_free_pid, cap_kernel_grant }
 import cap.syscall { sys_block_key_install, sys_block_key_wipe }
 import fs.block_key {
-    BLOCK_KEY_BYTES, block_key_installed, block_key_take, block_key_wipe,
+    BLOCK_KEY_CHACHA20_BYTES, BLOCK_KEY_XTS_BYTES, block_key_installed,
+    block_key_take, block_key_wipe,
 }
 
 # Pids no process gets: the test runs before /bin/init and frees them.
@@ -36,7 +39,9 @@ fn crypt_encrypt(key: [u8], nonce: [u8], plain: [u8], cipher: [u8]) -> bool
 
 # Decrypt `cipher` under `key` into `plain`; false when the length differs.
 fn crypt_decrypt(key: [u8], nonce: [u8], cipher: [u8], plain: [u8]) -> bool
-    match chacha20_xor(@key[0], nonce.as_ptr(), 1, cipher.as_ptr(), cipher.len, plain.as_ptr())
+    if key.len != BLOCK_KEY_CHACHA20_BYTES
+        return false
+    match chacha20_xor(key.as_ptr(), nonce.as_ptr(), 1, cipher.as_ptr(), cipher.len, plain.as_ptr())
         Ok(n) => n == cipher.len
         Err(_) => false
 
@@ -44,11 +49,21 @@ fn crypt_decrypt(key: [u8], nonce: [u8], cipher: [u8], plain: [u8]) -> bool
 # installed, which is how the crypt layer refuses I/O before unlock.
 fn crypt_read(cipher: [u8], nonce: [u8], plain: [u8]) -> bool
     match block_key_take()
-        Some(key) =>
-            let ok: bool = crypt_decrypt(@key, nonce, cipher, plain)
-            let copy: [u8] = @key
-            copy.secure_zero()
-            ok
+        Some(key) => crypt_decrypt(key.as_bytes(), nonce, cipher, plain)
+        None => false
+
+# Install a 64-byte AES-256-XTS key as the holder and read it back whole.
+fn xts_key_round_trip() -> bool
+    var xts: [64]u8
+    for i in 0..BLOCK_KEY_XTS_BYTES
+        xts[i] = (0x80 + i) as u8
+    if sys_block_key_install(KEY_PID_OK, @xts) != 0
+        return false
+    match block_key_take()
+        Some(back) =>
+            let got: [u8] = back.as_bytes()
+            let want: [u8] = @xts
+            got.eq(@want)
         None => false
 
 # Give `pid` a CAP_TYPE_BLOCK handle with `rights`; false when it has no room.
@@ -68,6 +83,9 @@ fn block_key_steps(key: [u8], nonce: [u8], plain: [u8], cipher: [u8]) -> i32
     var short: [16]u8
     if sys_block_key_install(KEY_PID_OK, @short) != Errno.Inval as i64
         return 7
+    var between: [48]u8
+    if sys_block_key_install(KEY_PID_OK, @between) != Errno.Inval as i64
+        return 25
     if block_key_installed()
         return 8
 
@@ -78,13 +96,8 @@ fn block_key_steps(key: [u8], nonce: [u8], plain: [u8], cipher: [u8]) -> i32
         return 10
     match block_key_take()
         Some(back) =>
-            var same: bool = true
-            for i in 0..BLOCK_KEY_BYTES
-                if back[i] != key[i]
-                    same = false
-            let copy: [u8] = @back
-            copy.secure_zero()
-            if not same
+            let got: [u8] = back.as_bytes()
+            if not got.eq(@key)
                 return 12
         None => return 11
     var got: [64]u8
@@ -93,6 +106,12 @@ fn block_key_steps(key: [u8], nonce: [u8], plain: [u8], cipher: [u8]) -> i32
     for i in 0..KEY_PLAIN_BYTES
         if got[i] != plain[i]
             return 14
+
+    # A 64-byte XTS key replaces it, and all 64 bytes come back.
+    if not xts_key_round_trip()
+        return 23
+    if sys_block_key_install(KEY_PID_OK, key) != 0
+        return 24
 
     # READ alone (or no table) cannot wipe either; the key stays.
     if sys_block_key_wipe(KEY_PID_NONE) != Errno.Perm as i64
@@ -135,7 +154,7 @@ pub fn block_key_selftest() -> i32
     let read_cap: bool = grant_key_cap(KEY_PID_READ, CAP_RIGHT_READ)
 
     var key: [32]u8
-    for i in 0..BLOCK_KEY_BYTES
+    for i in 0..BLOCK_KEY_CHACHA20_BYTES
         key[i] = i as u8
     var nonce: [12]u8
     for i in 0..KEY_NONCE_BYTES

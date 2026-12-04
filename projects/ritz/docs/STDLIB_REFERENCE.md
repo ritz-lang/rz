@@ -2899,19 +2899,21 @@ pub fn main() -> i32
 **Module**: `ritzlib.block`
 
 The storage volume's cipher key (Harland; every operation is `Err(NoSys)` on
-Linux). `block_key_install` hands the 32-byte cipher key to BlockKeyInstall
-(240); the key travels as a syscall argument, never on a channel, in argv or
-in the environment. The kernel copies it into memory it controls, wipes its
-staging copy, and refuses a buffer that is not exactly `BLOCK_KEY_BYTES`.
+Linux). `block_key_install` hands the cipher key, 32 bytes for ChaCha20 or 64 for
+AES-256-XTS, to BlockKeyInstall (240) as a pointer and a length; the key
+travels as a syscall argument, never on a channel, in argv or in the
+environment. The kernel copies it into memory it controls, wipes its
+staging copy, and refuses a buffer of any other length.
 `block_key_wipe` asks BlockKeyWipe (241) to zero the installed key, so the
 next crypt read fails.
 
 | Function | Signature | What it does |
 |----------|-----------|--------------|
-| `block_key_install` | `fn(key: [u8]) -> Result<(), Errno>` | Install `key` as the volume key; `Err(Inval)` unless it is exactly 32 bytes, `Err(Perm)` without `CAP_TYPE_BLOCK` with WRITE |
+| `block_key_install` | `fn(key: [u8]) -> Result<(), Errno>` | Install `key` as the volume key; `Err(Inval)` unless it is 32 or 64 bytes, `Err(Perm)` without `CAP_TYPE_BLOCK` with WRITE |
 | `block_key_wipe` | `fn() -> Result<(), Errno>` | Zero the installed key; `Err(Perm)` without `CAP_TYPE_BLOCK` with WRITE |
 
-`BLOCK_KEY_BYTES` is 32, the ChaCha20 key the crypt layer schedules.
+`BLOCK_KEY_CHACHA20_BYTES` is 32 and `BLOCK_KEY_XTS_BYTES` is 64 (the data
+key, then the tweak key): the two keys the crypt layer schedules.
 `CAP_TYPE_BLOCK` is kernel-granted only, so no holder can pass the authority
 on, and the right that installs and wipes is `CAP_RIGHT_WRITE`. The kernel
 wipes the copy it made; the caller still owns the buffer it passed and wipes
