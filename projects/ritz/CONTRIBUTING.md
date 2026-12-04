@@ -5,13 +5,14 @@ Welcome to the Ritz language project! This document describes our development pr
 ## Table of Contents
 
 1. [Development Philosophy](#development-philosophy)
-2. [Multi-Project Ecosystem](#multi-project-ecosystem)
-3. [Submodule Workflow](#submodule-workflow)
-4. [Test-Driven Development](#test-driven-development)
-5. [Verification Pipeline](#verification-pipeline)
-6. [Code Style](#code-style)
-7. [Commit Guidelines](#commit-guidelines)
-8. [Pull Request Process](#pull-request-process)
+2. [Compiler Roles](#compiler-roles)
+3. [Multi-Project Ecosystem](#multi-project-ecosystem)
+4. [Submodule Workflow](#submodule-workflow)
+5. [Test-Driven Development](#test-driven-development)
+6. [Verification Pipeline](#verification-pipeline)
+7. [Code Style](#code-style)
+8. [Commit Guidelines](#commit-guidelines)
+9. [Pull Request Process](#pull-request-process)
 
 ---
 
@@ -34,6 +35,43 @@ The Ritz project follows strict principles documented in `docs/DOCTRINE.md`:
 - Fix anomalies when discovered, not later
 - Track issues properly in GitHub
 - Test flakiness must be investigated immediately
+
+---
+
+## Compiler Roles
+
+Ritz is written in Ritz. Each of the three compilers has one job:
+
+| Compiler | Role |
+|----------|------|
+| **ritz1** | The default compiler. `rz build`, `rz test` and `rz run` use it when no `--compiler` is named, and so do CI's `build-all` and `test-all`. It is what ships. |
+| **ritz1_bootstrap** | The stage-1 compiler: ritz1's source built by the bootstrap seed. It exists to build ritz1, and the regression suite checks it accepts exactly what ritz1 accepts. |
+| **ritz0** | Bootstrap only: it builds stage-1 from a clean tree, and it is the gate's differential oracle (the matrix runs every `[[test]]` under all three compilers). Name it with `--compiler ritz0`. |
+
+The rules that follow from this:
+
+- **A language feature lands in ritz1 first**, or in ritz1 and ritz0 in the
+  same change. It is never ritz0-only. ritz1's own source uses it only once
+  the bootstrap seed compiles it (see [`docs/RELEASE.md`](docs/RELEASE.md)).
+- **A ritz0 change is a bootstrap fix**: one the bootstrap or the oracle
+  needs. A ritz0-only bug that blocks neither is tracked under AGAST #3787,
+  not fixed by default.
+- **A ritz1-first feature's matrix test that ritz0 can't compile** is
+  excused in `known-failures/` with an entry scoped to ritz0, citing the
+  ticket that brings ritz0 level or retires the gap. A file ritz0 can't build
+  is keyed by the file; one fn that builds but misbehaves, by `file::fn`
+  ([`known-failures/README.md`](../../known-failures/README.md)):
+
+  ```toml
+  [[entry]]
+  gate     = "matrix"
+  compiler = "ritz0"
+  unit     = "test_feature"
+  reason   = "ritz1-first: ritz0 does not parse the feature yet"
+  agast    = 1234
+  ```
+
+  Never a skip, and never a ritz1 test moved somewhere ritz0 doesn't run.
 
 ---
 
@@ -379,7 +417,7 @@ test_foo.expected  # Expected output format:
 ### Examples
 
 ```
-ritz0: feat Add pub visibility modifier
+ritz1: feat Add pub visibility modifier
 
 Implements pub keyword for export visibility:
 - Lexer recognizes pub token
