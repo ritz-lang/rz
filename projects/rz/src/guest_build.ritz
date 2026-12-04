@@ -11,7 +11,8 @@
 #
 # The plan is data (plan_build), so a host test pins every argv;
 # Plan.run starts each step with this process's stdio and stops at the
-# first that fails, then writes the planned archives.
+# first that fails, then writes the planned archives, printing the host
+# build's progress lines (src.guest_progress) as it goes.
 
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
@@ -26,10 +27,12 @@ import ritzlib.strview { StrView }
 import lib.manifest_sources { discover_sources, resolve_entry_point }
 import lib.manifest_types { Bin, Lib, OnlyFor, Package, span_at, string_at }
 import src.archive { ArchiveError, write_archive }
+import src.guest_progress { Progress }
 import src.imports { import_closure }
 
 const GUEST_TRIPLE: StrView = "x86_64-unknown-none"
 const GUEST_OS: StrView = "harland"
+const ARCHIVE_SUFFIX: StrView = ".a"
 
 # Where the tools and the link inputs a guest build runs are.
 pub struct Toolchain
@@ -60,6 +63,13 @@ impl Step
     # The program this step runs.
     pub fn program(self: @Step) -> StrView
         string_at(@self.argv, 0)
+
+    # The file this step writes: the argument after its `-o`.
+    pub fn writes(self: @Step) -> Option<StrView>
+        for i in 1..self.argv.len
+            if string_at(@self.argv, i - 1).eq("-o")
+                return Some(string_at(@self.argv, i))
+        None
 
 # One archive the build writes after its steps: `lib<name>.a` and the
 # object files, in the order they were compiled.
@@ -187,7 +197,7 @@ fn plan_lib(plan: @&Plan, lib: @Lib, pkg_dir: StrView, tools: @Toolchain)
         objects.push(plan_module(plan, source, stem.as_view(), tools))
     var name: String = string_from("lib")
     name.push_str(lib.name())
-    name.push_str(".a")
+    name.push_str(ARCHIVE_SUFFIX)
     let path: String = path_join(plan.out_dir.as_view(), name.as_view())
     plan.archives.push(Archive { path: path, members: objects })
 
@@ -278,6 +288,13 @@ fn assemble_step(ll: StrView, obj: StrView, stem: StrView, tools: @Toolchain) ->
     argv.push(string_from(obj))
     Step { label: label("assemble", stem), argv: argv }
 
+# A [[lib]]'s target name, as the host build names it: `libgreet.a` ->
+# `libgreet`.
+fn archive_target(file: StrView) -> StrView
+    if file.ends_with(ARCHIVE_SUFFIX)
+        return file.take(file.len - ARCHIVE_SUFFIX.len)
+    file
+
 # `<out_dir>/<stem><suffix>`.
 fn out_path(plan: @Plan, stem: StrView, suffix: StrView) -> String
     var file: String = string_from(stem)
@@ -303,27 +320,44 @@ fn label(verb: StrView, what: StrView) -> String
 impl Plan
     # Make the output directory, then run each step in order with this
     # process's stdin, stdout and stderr. Stops at the first step that does
-    # not exit 0; otherwise writes each planned archive.
-    pub fn run(self: @Plan) -> Result<(), RunError>
+    # not exit 0; otherwise writes each planned archive. Prints a 🔨 line
+    # per step and archive and a ✓ line per program and archive made.
+    pub fn run(self: @Plan, progress: @&Progress) -> Result<(), RunError>
         match mkdir_all(self.out_dir.as_view())
             Ok(_) => pass
             Err(e) => return Err(RunError.CreateFailed(self.out_dir.as_view(), e))
         for i in 0..self.steps.len
             let step: @Step = @self.steps[i]
-            print("  {step.label.as_view()}\n")
+            progress.step(step.label.as_view())
             var views: Vec<StrView> = vec_new<StrView>()
             for j in 0..step.argv.len
                 views.push(step.argv[j].as_view())
             let code: i32 = run_to_exit(step.program(), span_from_vec<StrView>(@views))?
             if code != 0
                 return Err(RunError.Failed(step.program(), code))
+            match step.writes()
+                Some(made) =>
+                    if self.makes_program(made)
+                        progress.done(path_basename(made), made)
+                None => pass
         for i in 0..self.archives.len
             let archive: @Archive = @self.archives[i]
-            print("  archive {archive.path.as_view()}\n")
+            let file: StrView = path_basename(archive.path.as_view())
+            var label: String = string_new()
+            format_into(@&label, "archive {file}")
+            progress.step(label.as_view())
             match write_archive(archive.path.as_view(), @archive.members)
                 Ok(_) => pass
                 Err(e) => return Err(RunError.ArchiveFailed(archive.path.as_view(), e))
+            progress.done(archive_target(file), archive.path.as_view())
         Ok(())
+
+    # True when `path` is one of the programs this plan links.
+    fn makes_program(self: @Plan, path: StrView) -> bool
+        for i in 0..self.programs.len
+            if self.programs[i].eq(path)
+                return true
+        false
 
 # Run `program` with `args` after its own name and this process's stdio, and
 # return its exit code.

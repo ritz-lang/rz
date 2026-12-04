@@ -27,13 +27,14 @@
 #                                 -> package ok: 2 names, first ritz, and
 #                                    math ok: sqrt 1500000 sin 500000 cos 500000
 #   cd /home; rz new hello; cd hello; rz build; rz run; rz run -- ritz
-#                                 -> Created hello (bin), Built .../hello,
+#                                 -> Created hello (bin), the host build stream
+#                                    (📦, 🔨, ✓ build/debug/hello, ⏱),
 #                                    Hello, world!, Hello, ritz!
 #   cd /home; rz new greet --lib; cd greet; rz build
 #                                 -> Created greet (lib), and
-#                                    Built .../greet/build/debug/libgreet.a
+#                                    ✓ build/debug/libgreet.a
 #   cd /src/rz/projects/ritz/ritzlib; rz build
-#                                 -> Built .../libritzlib.a: the guest's own
+#                                 -> ✓ build/debug/libritzlib.a: the guest's own
 #                                    deterministic ar writer (AGAST #5530)
 #   ritz1_bootstrap .../devbox-pkg/src/main.ritz; rllvm; rld with that archive
 #   /tmp/pkg                      -> package ok: 2 names, first ritz, and the
@@ -208,6 +209,24 @@ def contains_all(*wants):
     return lambda ls: all(contains(want)(ls) for want in wants)
 
 
+def made(path):
+    """The ✓ line rz build prints for `path`, which it shows relative to the
+    working directory, as the host rz does."""
+    return lambda ls: any("  ✓ " in line and path in line for line in nonempty(ls))
+
+
+def built(package, *outputs, steps=()):
+    """rz build's host-shaped stream: the 📦 line, each 🔨 step named, a ✓
+    line per output and the ⏱ summary."""
+    def check(ls):
+        return (contains(f"📦 Building {package} (debug)...")(ls)
+                and all(contains(f"  🔨 {step}")(ls) for step in steps)
+                and all(made(out)(ls) for out in outputs)
+                and contains(f"⏱ {package}: ")(ls)
+                and contains("⏱ slowest: ")(ls))
+    return check
+
+
 # devbox-pkg's ritzlib.math line: sqrt(2.25), sin(pi/6), cos(pi/3) in
 # millionths.
 PKG_MATH = "math ok: sqrt 1500000 sin 500000 cos 500000"
@@ -245,8 +264,8 @@ DEVBOX_SESSION = [
      and any(line.startswith("beta") for line in ls)
      and any(line.startswith("hello") for line in ls)),
     ("rz build hello", "the guest builds the fixture's hello package",
-     lambda ls: f"Built {RZ_FIXTURE}/projects/hello/build/debug/hello" in ls
-     and not any("Error:" in line or line.startswith("  ✗") for line in ls)),
+     lambda ls: made("projects/hello/build/debug/hello")(ls)
+     and not any("Error:" in line or "  ✗" in line for line in ls)),
     ("echo $?", "the guest build exits 0", only("0")),
     ("rz run hello", "the guest runs the program it built",
      contains("Hello, world!")),
@@ -286,7 +305,8 @@ DEVBOX_SESSION = [
     ("rz new hello", "rz new scaffolds ./hello", contains("Created hello (bin)")),
     ("cd hello", "enters the new package", no_error("cd:")),
     ("rz build", "rz build compiles, assembles and links it",
-     contains("Built /home/hello/build/debug/hello")),
+     lambda ls: built("hello", "build/debug/hello", steps=("compile src.main", "link hello"))(ls)
+     and contains("⏱ hello: 1 target, 0 reused, 1 rebuilt in ")(ls)),
     ("echo $?", "rz build exits 0", only("0")),
     ("rz run", "rz run builds and runs it", contains("Hello, world!")),
     ("rz run -- ritz", "rz run passes the arguments after --", contains("Hello, ritz!")),
@@ -294,7 +314,7 @@ DEVBOX_SESSION = [
     ("rz new greet --lib", "rz new --lib scaffolds a library", contains("Created greet (lib)")),
     ("cd greet", "enters the library", no_error("cd:")),
     ("rz build", "rz build writes the library's archive",
-     contains("Built /home/greet/build/debug/libgreet.a")),
+     built("greet", "build/debug/libgreet.a", steps=("archive libgreet.a",))),
     ("echo $?", "rz build exits 0", only("0")),
     ("cd /", "returns to the root directory", no_error("cd:")),
     # The archiver end to end (AGAST #5530): the guest builds ritzlib as a
@@ -303,7 +323,7 @@ DEVBOX_SESSION = [
     # sources, so rld has to pull the members the program uses out of it.
     ("cd /src/rz/projects/ritz/ritzlib", "enters the ritzlib package", no_error("cd:")),
     ("rz build", "the guest archives every ritzlib module",
-     contains("Built /src/rz/projects/ritz/ritzlib/build/debug/libritzlib.a")),
+     built("ritzlib", "build/debug/libritzlib.a")),
     ("echo $?", "the ritzlib archive build exits 0", only("0")),
     (f"ritz1_bootstrap {INDIUM}/test/fixtures/devbox-pkg/src/main.ritz -o /tmp/pkg.ll "
      "--target x86_64-unknown-none --target-os harland -I /share",
