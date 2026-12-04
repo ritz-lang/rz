@@ -86,6 +86,8 @@ FBCON_TOOLS = HERE.parents[1] / "harland" / "tools"
 FONT_SRC = ROOT / "projects" / "prism" / "src" / "term" / "font.ritz"
 FONT_DATA_SRC = ROOT / "projects" / "prism" / "src" / "term" / "font_data.ritz"
 TILE_SRC = ROOT / "projects" / "prism" / "src" / "session" / "tile.ritz"
+# TILE_BG is the terminal's background, which the theme defines.
+THEME_SRC = ROOT / "projects" / "prism" / "src" / "term" / "theme.ritz"
 LAUNCHER_SRC = ROOT / "projects" / "prism" / "src" / "wm" / "launcher.ritz"
 sys.path.insert(0, str(FBCON_TOOLS))
 
@@ -359,8 +361,12 @@ def load_tile(
     margin = int(re.search(r"pub const MARGIN: i64 = (\d+)", text).group(1))
     pad = int(re.search(r"pub const PAD: i64 = (\d+)", text).group(1))
     gap = int(re.search(r"pub const GAP: i64 = (\d+)", text).group(1))
+    assert re.search(r"pub const TILE_BG: u32 = TERM_BACKGROUND$", text, re.M), (
+        "TILE_BG is no longer the terminal's background: update load_tile"
+    )
+    theme = THEME_SRC.read_text()
     tile_bg = _rgb(
-        re.search(r"pub const TILE_BG: u32 = 0x00([0-9A-Fa-f]{6})", text).group(1)
+        re.search(r"pub const TERM_BACKGROUND: u32 = 0x00([0-9A-Fa-f]{6})", theme).group(1)
     )
     border = _rgb(
         re.search(r"pub const TILE_BORDER: u32 = 0x00([0-9A-Fa-f]{6})", text).group(1)
