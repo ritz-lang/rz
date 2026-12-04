@@ -7,10 +7,21 @@
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_open, O_WRONLY, O_CREAT, O_TRUNC }
-import ritzlib.fs { file_size, is_dir, is_file, mkdir, path_join, read_file, rename, unlink }
-import ritzlib.gvec { Vec }
+import ritzlib.fs {
+    file_size,
+    is_dir,
+    is_file,
+    list_dir,
+    mkdir,
+    path_join,
+    read_file,
+    rename,
+    unlink,
+}
+import ritzlib.gvec { Vec, vec_with_cap }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.string { String, string_from }
+import ritzlib.string { String, string_from, string_with_cap }
 import ritzlib.strview { StrView }
 
 import squeeze.compress { Level, zlib_encode }
@@ -19,6 +30,7 @@ import squeeze.decompress { zlib_decode }
 import lib.object.id { HashKind, ObjectId }
 import lib.object.object { MAX_OBJECT_BYTES, Object, ObjectKind, decode_object, hash_object }
 import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+import lib.pack.idx { MAX_PREFIX_CANDIDATES, PrefixError }
 
 const OBJECTS_DIR: StrView = "objects"
 const TEMP_SUFFIX: StrView = ".tmp"
@@ -35,6 +47,26 @@ const MAX_LOOSE_FILE_BYTES: i64 = MAX_OBJECT_BYTES + MAX_OBJECT_BYTES / 1000
 pub struct LooseStore
     objects_dir: String
     kind: HashKind
+
+# `c` as a lower-case hex digit, or None when it is not a hex digit.
+fn lower_hex(c: u8) -> Option<u8>
+    if (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f')
+        return Some(c)
+    if c >= 'A' and c <= 'F'
+        return Some(c - 'A' + 'a')
+    None
+
+# True when `name` is a fanout directory's: two lower-case hex digits.
+fn is_fanout_name(name: StrView) -> bool
+    if name.len != HEX_FANOUT
+        return false
+    for c in name
+        match lower_hex(c)
+            Some(digit) =>
+                if digit != c
+                    return false
+            None => return false
+    true
 
 # Delete a temporary file, ignoring a failure (it may already be renamed away).
 fn remove_temp(path: StrView)
@@ -107,6 +139,96 @@ impl LooseStore
             Err(_) => return Err(OdbError.Corrupt("zlib encoding the object"))
         write_atomic(path.as_view(), compressed.as_view().as_bytes())
         Ok(id)
+
+    # How many loose objects the store holds: the files named like an id in
+    # the two-digit fanout directories. An unreadable directory counts none.
+    pub fn count(self: @LooseStore) -> i64
+        let fanouts: Vec<String> = match list_dir(self.objects_dir.as_view())
+            Ok(value) => value
+            Err(_) => return 0
+        var total: i64 = 0
+        for i in 0..fanouts.len()
+            let fanout: StrView = fanouts[i].as_view()
+            if not is_fanout_name(fanout)
+                continue
+            let dir: String = path_join(self.objects_dir.as_view(), fanout)
+            total += self.count_in(dir.as_view())
+        total
+
+    # How many objects one fanout directory holds; none when it is unreadable.
+    fn count_in(self: @LooseStore, dir: StrView) -> i64
+        let files: Vec<String> = match list_dir(dir)
+            Ok(value) => value
+            Err(_) => return 0
+        var total: i64 = 0
+        for i in 0..files.len()
+            if self.is_object_name(files[i].as_view())
+                total += 1
+        total
+
+    # The one loose object whose id starts with `prefix`, or None when none
+    # does. A prefix shorter than a fanout directory's name matches nothing.
+    # Err when the prefix is empty, longer than an id or not hex, when
+    # several objects match, or when the fanout directory cannot be read.
+    pub fn resolve_prefix(
+        self: @LooseStore,
+        prefix: StrView
+    ) -> Result<Option<ObjectId>, PrefixError>
+        let hex_len: i64 = self.kind.hex_len()
+        if prefix.len == 0
+            return Err(PrefixError.Empty)
+        if prefix.len > hex_len
+            return Err(PrefixError.TooLong(prefix.len, hex_len))
+        var wanted: String = string_with_cap(prefix.len)
+        for c in prefix
+            match lower_hex(c)
+                Some(digit) => wanted.push(digit)
+                None => return Err(PrefixError.BadDigit(c))
+        if wanted.len() < HEX_FANOUT
+            return Ok(None)
+        let fanout: StrView = wanted.as_view().take(HEX_FANOUT)
+        let rest: StrView = wanted.as_view().skip(HEX_FANOUT)
+        let dir: String = path_join(self.objects_dir.as_view(), fanout)
+        let names: Vec<String> = match list_dir(dir.as_view())
+            Ok(value) => value
+            Err(e) =>
+                match e
+                    Errno.NoEnt => return Ok(None)
+                    _ => return Err(PrefixError.Io(e))
+        var listed: Vec<ObjectId> = vec_with_cap<ObjectId>(MAX_PREFIX_CANDIDATES)
+        var total: i64 = 0
+        var full: String = string_with_cap(hex_len)
+        for i in 0..names.len()
+            let name: StrView = names[i].as_view()
+            if not self.is_object_name(name) or not name.starts_with(rest)
+                continue
+            full.clear()
+            full.push_str(fanout)
+            full.push_str(name)
+            match ObjectId.parse(full.as_view())
+                Ok(id) =>
+                    if total < MAX_PREFIX_CANDIDATES
+                        listed.push(id)
+                    total += 1
+                Err(_) => pass
+        if total == 0
+            return Ok(None)
+        if total == 1
+            return Ok(Some(listed.get(0)))
+        Err(PrefixError.Ambiguous(listed, total))
+
+    # True when `name` is what a fanout directory holds for one object: the
+    # id's hex digits after the first two, in lower case.
+    fn is_object_name(self: @LooseStore, name: StrView) -> bool
+        if name.len != self.kind.hex_len() - HEX_FANOUT
+            return false
+        for c in name
+            match lower_hex(c)
+                Some(digit) =>
+                    if digit != c
+                        return false
+                None => return false
+        true
 
 impl ObjectStore for LooseStore
     fn read(self: @LooseStore, id: ObjectId, buf: @&ObjectBuf) -> Result<Object, OdbError>

@@ -4,7 +4,8 @@
 # Opening lists the pack directory, sorts the index names, and pairs each with
 # its pack. The index is parsed to its id-and-offset table, its recorded pack
 # checksum is checked against the pack's own trailer (a stale pair is caught
-# here, not at a read), and the pack reader owns the mapping from then on.
+# here, not at a read), and the pack reader owns the pack's mapping from then
+# on. The index stays mapped for abbreviated-id lookups.
 # A read asks each pack's index in turn and delegates decoding, delta chains
 # included, to PackFile::get. An object that no pack holds is NotFound.
 #
@@ -17,6 +18,7 @@ import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, O_RDONLY, SEEK_SET, fd_open }
 import ritzlib.fs { file_size, list_dir, path_basename, path_dirname, path_join }
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.sort { sort_by }
 import ritzlib.span { Span }
@@ -26,7 +28,7 @@ import ritzlib.strview { StrView }
 import lib.object.id { HashKind, ObjectId }
 import lib.object.object { Object }
 import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
-import lib.pack.idx { IndexError, PackEntry, PackIndex }
+import lib.pack.idx { IndexError, PackEntry, PackIndex, PrefixError, combine_prefix_matches }
 import lib.pack.reader { PackError, PackFile }
 
 const OBJECTS_DIR: StrView = "objects"
@@ -46,9 +48,10 @@ enum BrokenPack
     Refuse              # the whole open fails with the pack's error
     Skip                # the pack is left out
 
-# One open pack with the index file name that named it, for diagnostics.
+# One open pack with the index that named it.
 struct OpenPack
-    name: String        # the `.idx` file name, owned
+    name: String        # the `.idx` file name, owned, for diagnostics
+    index: PackIndex    # kept for abbreviated-id lookups
     file: PackFile
 
 # The packs under one `objects/pack` directory.
@@ -86,6 +89,27 @@ impl PackedStore
     # How many packs are mapped.
     pub fn pack_count(self: @PackedStore) -> i64
         self.packs.len()
+
+    # How many objects the open packs name, an object in two packs twice.
+    pub fn object_count(self: @PackedStore) -> i64
+        var total: i64 = 0
+        for i in 0..self.packs.len()
+            total += self.packs[i].index.count()
+        total
+
+    # The one object whose id starts with `prefix` across every pack, or
+    # None when no pack holds one; an id in several packs is one match. Err
+    # when the prefix is empty, too long or not hex, or names several objects.
+    pub fn resolve_prefix(
+        self: @PackedStore,
+        prefix: StrView
+    ) -> Result<Option<ObjectId>, PrefixError>
+        var found: Option<ObjectId> = None
+        for i in 0..self.packs.len()
+            let open: @OpenPack = @self.packs[i]
+            let here: Option<ObjectId> = open.index.resolve_prefix(prefix)?
+            found = combine_prefix_matches(found, here)?
+        Ok(found)
 
     # Every object id the open packs name: pack by pack, and within a pack in
     # the order its entries are stored. Read in that order, a delta's base is
@@ -211,7 +235,7 @@ fn open_pack(index_path: StrView, kind: HashKind) -> Result<OpenPack, OdbError>
 
     let entries: Vec<PackEntry> = index.entries()
     match PackFile.open(pack_path.as_view(), kind, entries)
-        Ok(file) => Ok(OpenPack { name: string_from(index_name), file: file })
+        Ok(file) => Ok(OpenPack { name: string_from(index_name), index: index, file: file })
         Err(e) => Err(pack_failure(index_name, "opening the pack", e))
 
 # The `.pack` named by an `.idx` file: the same stem, the pack suffix.
