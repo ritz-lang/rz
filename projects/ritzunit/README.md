@@ -326,10 +326,15 @@ The driver warms up once, then sizes each sample from a probe call so it
 takes about a millisecond, and samples until the timed work reaches the
 budget (50 ms by default, `--time MS`). A sample's value is its batch's
 elapsed time divided by the batch size, in nanoseconds per call. The report
-gives median, p95, min, MAD and ops/s, all from the monotonic clock.
+gives median, p95, min, MAD and ops/s, all from the monotonic clock, or
+with `--clock cpu` from the bench thread's CPU time. A figure checked
+against a fixed floor uses the CPU clock: on a shared host the monotonic
+clock also counts the time other processes hold the CPU, so the floor
+would measure the host's load. The CPU clock does not count work a routine
+hands to another thread.
 
 ```bash
-./rz bench <project> [filter] [--time MS]
+./rz bench <project> [filter] [--time MS] [--clock wall|cpu]
 ./rz bench <project> --save v1
 ./rz bench <project> --compare v1 --threshold 10%
 ```
