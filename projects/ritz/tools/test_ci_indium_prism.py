@@ -848,3 +848,29 @@ def test_art_png_decoder_reads_filtered_rows():
     assert art_png.decode_png(png(6, rgba_rows)) == (2, 2, want)
     with pytest.raises(ValueError):
         art_png.decode_png(b"GIF89a")
+
+
+@pytest.mark.unit
+def test_wallpaper_check_skips_the_desktop_indicator():
+    """The desktop indicator's dots sit in the top margin over the wallpaper
+    (session/tile.ritz desktop_dot): the check passes with them painted, and
+    still fails on any other margin pixel that is not the wallpaper."""
+    ps = _prism_session()
+    pa = _prism_art()
+    width, height = 1920, 1080
+    paper = (0x20, 0x40, 0x60)
+    frame = bytearray(bytes(paper) * (width * height))
+
+    def paint(x: int, y: int, rgb: tuple[int, int, int]) -> None:
+        frame[(y * width + x) * 3:(y * width + x) * 3 + 3] = bytes(rgb)
+
+    class Plain:
+        wallpaper = pa.Picture(1, 1, bytes(paper))
+
+    x0, y0, x1, y1 = ps.dot_row(width, height)
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            paint(x, y, (0xA0, 0xA4, 0xAA))
+    assert ps.Art.wallpaper_shown(Plain(), width, height, bytes(frame))
+    paint(0, 0, (0xFF, 0, 0))
+    assert not ps.Art.wallpaper_shown(Plain(), width, height, bytes(frame))
