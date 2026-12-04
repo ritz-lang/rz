@@ -746,7 +746,7 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
                 "zero_window_probes", "resets_sent", "resets_received",
                 "drops_checksum", "drops_no_listener", "drops_backlog_full",
                 "drops_half_open_full", "drops_malformed", "connections",
-                "bytes_in", "bytes_out"}
+                "time_wait", "bytes_in", "bytes_out"}
     fails += _ok(out is not None and tcp_keys == want_tcp,
                  "`cat /sys/net/tcp` lists the TCP counters", out)
     # A service directory lists through the same getdents64/readdir path:
