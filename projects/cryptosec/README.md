@@ -8,7 +8,7 @@ Cryptographic primitives and security library for Ritz - pure Ritz implementatio
 
 Cryptosec provides the cryptographic foundation for the Ritz ecosystem. It implements hashing, symmetric encryption, asymmetric cryptography, and the full TLS 1.3 handshake in pure Ritz with no C dependencies. The primary integration target is the Valet HTTP server, which uses cryptosec for HTTPS support.
 
-All implementations aim for constant-time execution to resist timing side-channel attacks. The library uses the `getrandom` syscall for cryptographically secure random number generation. SIMD acceleration via AES-NI and AVX2 is planned for hot paths.
+All implementations aim for constant-time execution to resist timing side-channel attacks. The library uses the `getrandom` syscall for cryptographically secure random number generation. SIMD acceleration via AES-NI drives AES-256-XTS; AVX2 is planned for other hot paths.
 
 Cryptosec is also used by Goliath (content-addressable filesystem) for content hashing.
 
@@ -21,6 +21,8 @@ Cryptosec is also used by Goliath (content-addressable filesystem) for content h
 - HKDF key derivation (RFC 5869)
 - AES-128-GCM and AES-256-GCM (AEAD)
 - AES-256-CTR stream cipher (SSH's `aes256-ctr`)
+- AES-256-XTS with AES-NI (IEEE 1619) for full-disk sectors; refuses rather
+  than use a table-based AES when the instruction is absent
 - ChaCha20-Poly1305 (AEAD)
 - `chacha20-poly1305@openssh.com` (OpenSSH's SSH cipher, not RFC 8439)
 - X25519 key exchange (Diffie-Hellman); P-256 ECDHE when a TLS server's HelloRetryRequest selects it
@@ -30,7 +32,11 @@ Cryptosec is also used by Goliath (content-addressable filesystem) for content h
 - Full TLS 1.3 handshake support
 - Full-disk-encryption header and keyslot codec (`fde_header`): the primary
   and backup volume header, Argon2id slot parameters, and the
-  ChaCha20-Poly1305 wrap whose associated data binds the volume identity
+  ChaCha20-Poly1305 wrap whose associated data binds the volume identity.
+  `fde_cipher` dispatches the payload on the header's cipher id: ChaCha20
+  or AES-256-XTS
+- A cipher bench (`bench/fde_cipher.ritz`, `./rz bench cryptosec`) timing
+  both payload ciphers on 512-byte sectors
 - Certificate validation
 - Constant-time implementations (side-channel resistant)
 - No C dependencies - pure Ritz
