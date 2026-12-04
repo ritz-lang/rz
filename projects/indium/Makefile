@@ -128,6 +128,11 @@ GOP_WIDTH ?= 1600
 GOP_HEIGHT ?= 900
 PRISM_VIDEO = -device VGA,edid=on,xres=$(GOP_WIDTH),yres=$(GOP_HEIGHT)
 
+# The keyboard Prism reads key events from, and the one the gate's Prism boot
+# (tools/test_prism_boot.sh) types its login into. Without it QEMU gives the
+# window only the PS/2 keyboard, a machine the gate never boots.
+PRISM_KEYBOARD = virtio-keyboard-pci,romfile=
+
 # Find OVMF firmware
 OVMF_CODE := $(shell for p in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd; do [ -f "$$p" ] && echo "$$p" && break; done)
 
@@ -490,7 +495,7 @@ rdb-smoke: shell-image
 # build/prism-serial.log for debugging, still not on this terminal. Close the
 # window to quit: without mon:stdio there is no Ctrl-A x.
 PRISM_QEMU = $(QEMU) $(QEMU_CPU) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
-	$(PRISM_VIDEO) \
+	$(PRISM_VIDEO) -device $(PRISM_KEYBOARD) \
 	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
 	-drive file=fat:$(PRISM_BOOT),format=raw,if=none,id=boot,readonly=on \
 	-device virtio-blk-pci,drive=boot,bootindex=1 \

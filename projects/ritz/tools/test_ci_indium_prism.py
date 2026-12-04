@@ -11,6 +11,10 @@ What the ticket asks for, and what these pin:
     path (framebuffer console) and does no byte-at-a-time COM1 port writes,
     each a VM exit. PRISM_LOG=1 routes COM1 to a host file for debugging,
     still never to stdio.
+  * the `prism` target boots the devices test_prism_boot.sh's machine
+    boots, the virtio keyboard the gate types its login into included
+    (AGAST #5650): the window a person types into is the machine the gate
+    proved, not QEMU's bare PS/2 keyboard.
   * the image is the one Indium image `make shell` boots too
     (docs/DISTRIBUTION.md section 7): prism's boot volume links it and says
     `-- mode=prism` in harland/cmdline, and indium's /bin/init, reading that
@@ -46,6 +50,7 @@ Run with:
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import tomllib
@@ -89,6 +94,9 @@ GOP_HEIGHT = 900
 GOP_MIN_WIDTH = 1400
 GOP_MIN_HEIGHT = 900
 VIDEO_DEV = f"VGA,edid=on,xres={GOP_WIDTH},yres={GOP_HEIGHT}"
+# The keyboard the display server reads key events from: the one the gate's
+# Prism boot types its login into. `romfile=` keeps OVMF from scanning it.
+KEYBOARD_DEV = "virtio-keyboard-pci,romfile="
 
 BOOT_SCRIPT_PATH = "projects/indium/tools/test_prism_boot.sh"
 
@@ -143,6 +151,45 @@ def test_prism_target_boots_the_translating_machine_on_a_display():
     # default -vga std.
     assert f"-device {VIDEO_DEV}" in qemu, qemu
     assert "-vga std" not in qemu, qemu
+
+
+def _boot_script_devices() -> list[str]:
+    """The `-device` values of test_prism_boot.sh's shared machine
+    (`qemu_machine=( ... )`), with the script's NIC and GOP variables
+    expanded."""
+    text = BOOT_SCRIPT.read_text()
+    start = text.index("qemu_machine=(")
+    block = text[start:text.index("\n)", start)]
+    words = {"$NIC_DEV": NET_DEV, "$GOP_WIDTH": str(GOP_WIDTH),
+             "$GOP_HEIGHT": str(GOP_HEIGHT)}
+    devices = []
+    for value in re.findall(r'-device "([^"]+)"', block):
+        for name, word in words.items():
+            value = value.replace(name, word)
+        devices.append(value)
+    return devices
+
+
+def _qemu_devices(qemu: str) -> list[str]:
+    """The `-device` values of an expanded QEMU command line, in order."""
+    return re.findall(r"-device (\S+)", qemu)
+
+
+@pytest.mark.integration
+def test_prism_target_boots_the_devices_the_gate_types_into():
+    """AGAST #5650: `make prism` gave QEMU no keyboard device, while the
+    gate's Prism boot types its login into `virtio-keyboard-pci`, so the
+    window a person types into was not the machine the gate proved. The two
+    device lists are one: the same devices, the keyboard included, apart
+    from how the boot volume is attached (a virtio-blk disk here, the
+    script's default drive there)."""
+    r = _make("prism")
+    assert r.returncode == 0, r.stderr
+    qemu = _qemu_devices(_qemu_line(r.stdout))
+    make_devices = [d for d in qemu if not d.startswith("virtio-blk-pci,drive=boot")]
+    script_devices = _boot_script_devices()
+    assert KEYBOARD_DEV in script_devices, script_devices
+    assert sorted(make_devices) == sorted(script_devices), (make_devices, script_devices)
 
 
 @pytest.mark.integration
