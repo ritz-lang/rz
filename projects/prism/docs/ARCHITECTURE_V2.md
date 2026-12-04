@@ -134,7 +134,7 @@ single built-in account later without changing this boundary.
 one channel, the **broker channel** (`protocol/broker`), and keeps
 neither end:
 
-1. `mode=prism` starts `/bin/prismd --broker`, grants it the bootstrap
+1. `mode=prism-v2` starts `/bin/prismd --broker`, grants it the bootstrap
    INPUT and DISPLAY handles, and sends it one end of the broker channel
    on its stdin pipe (`prismd/handles`). A server still running after its
    500 ms display-grant window is up.
@@ -152,10 +152,11 @@ neither end:
 5. `init` supervises the pair. If either binary, a grant or a start-up
    window is missing, or either process exits, `init` stops the other and
    runs the v1 single-process `/bin/prism_session` instead.
-   `mode=prism-session` selects that session directly, which is what the
-   laptop image keeps booting while v2 matures. `mode=prismd` runs
-   `prismd` without `--broker`: its one client is `init`'s, and it stops
-   when that client leaves.
+   `mode=prism` (and the laptop image's `mode=prism-session`) selects
+   that session directly: it is what `make prism` boots until M3 gives
+   the split session its window manager, the wallpaper and the chords.
+   `mode=prismd` runs `prismd` without `--broker`: its one client is
+   `init`'s, and it stops when that client leaves.
 
 M0.3 (#5550) will remove ambient DISPLAY inheritance; the grant order above
 does not change, only the indices the children derive from it.
@@ -479,7 +480,7 @@ Verified against the tree at the time of writing.
 | **M0** | Harland prerequisites above | QEMU: a parent grants a channel and an SHM buffer to a child; the child reads it; display and input are gated |
 | **M1** | Split the boot session: `prismd` + one fullscreen `prismterm` | `make prism` boots to a shell in a terminal surface |
 | **M2** | Greeter and `prism-session` hand-off | boot → login → terminal; logout returns to the greeter |
-| **M3** | `prism-wm`: layout tree, focus, the ALT chords, ten desktops | every chord in the table works once, and repeats are ignored |
+| **M3** | `prism-wm`: layout tree, focus, the ALT chords, ten desktops, the wallpaper | every chord in the table works once, and repeats are ignored; `mode=prism` boots the split session again |
 | **M4** | Terminal performance and alpha | streaming bench meets its budget; a semitransparent theme composites correctly |
 | **M5** | Application precedent: DOOM and the browser as clients | DOOM fullscreen at native scale; two clients composited |
 | **M6** | Launcher, file index, `prism-open`, Buddhafinger graphical driver | `Alt+\`` finds a file, opens it in the chosen app |

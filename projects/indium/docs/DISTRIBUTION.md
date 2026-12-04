@@ -350,7 +350,7 @@ layers:   base    bin    devbox    src    test
                v    v      v      v         v
 image:        indium  ------------------> indium-test  (indium + test)
                  |
-boot params:  mode=shell | mode=prism | mode=prism-session | mode=test | run=PATH
+boot params:  mode=shell | mode=prism | mode=prism-v2 | mode=test | run=PATH
 ```
 
 - **Indium owns** the image definition, `/etc`, zoneinfo placement, the
@@ -1044,8 +1044,9 @@ Init arguments (after `--`), read by indium's `init`:
 |---|---|
 | (none) | the Tier-1 suite, as `mode=test`: every boot script that does not yet write a line boots `/bin/init` and expects it |
 | `mode=shell` | rzsh on the console (`init_interactive`'s behaviour) |
-| `mode=prism` | start the split session, `/bin/prismd --broker` + `/bin/prism-session` (which runs `/bin/prism-greeter`, then `/bin/prismterm` after a login, and the greeter again when it exits), falling back to `/bin/prism_session` when the v2 binaries or a grant are missing or either process exits; stay alive (`init_prism`'s behaviour) |
-| `mode=prism-session` | start the v1 single-process `/bin/prism_session` and stay alive; the fallback the laptop image boots |
+| `mode=prism` | start the Prism desktop, the v1 single-process `/bin/prism_session` (splash, login, wallpaper, tiled terminals, the ALT chords), and stay alive (`init_prism`'s behaviour). It stays the v1 session until the split one has its window manager (prism `ARCHITECTURE_V2.md`, M3) |
+| `mode=prism-session` | the same as `mode=prism`; the word the laptop image boots |
+| `mode=prism-v2` | start the split session, `/bin/prismd --broker` + `/bin/prism-session` (which runs `/bin/prism-greeter`, then one fullscreen `/bin/prismterm` after a login, and the greeter again when it exits), falling back to `/bin/prism_session` when the v2 binaries or a grant are missing or either process exits; stay alive |
 | `mode=test suite=NAME` | run the suite (`tier1`, or `all`); print the summary; power off |
 | `run=PATH [ARG...]` | spawn `PATH` with the remaining arguments, print `[init] run PATH exited N`, power off |
 
@@ -1059,8 +1060,8 @@ M7 moves those scripts to a command line.
 Examples:
 
 ```
--- mode=prism                                  # make prism
--- mode=prism-session                          # the v1 session alone
+-- mode=prism                                  # make prism: the v1 desktop
+-- mode=prism-v2                               # the split session
 -- mode=shell                                  # make shell
 boot-test klog-dump smp-user -- mode=test suite=tier1
 -- run=/test/tcp_test

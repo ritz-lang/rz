@@ -194,7 +194,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image shell shell-image devbox-smoke rdb-smoke prism prism-image fde fde-test debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu help
+.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image shell shell-image devbox-smoke rdb-smoke prism prism-image fde fde-test debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-prism-cmdline help
 
 all: iso
 
@@ -519,6 +519,12 @@ print-shell-qemu:
 
 print-net-dev:
 	@echo $(NET_DEV)
+
+# The command line `make prism` boots: tools/test_prism_boot.sh boots the
+# desktop and its chords on this line, so the gate proves the mode a person
+# gets.
+print-prism-cmdline:
+	@echo '$(CMDLINE_prism)'
 
 # Run with GDB server for debugging (BIOS mode). No IOMMU here either: ring-3
 # networking needs run-uefi or shell (AGAST #5086).

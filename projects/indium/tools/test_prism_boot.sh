@@ -7,12 +7,15 @@
 #
 # The image is the real one: every Harland [[bin]] (tools/indium_build.py) with
 # indium's /bin/init, packed on the ESP as harland/initramfs.tar so
-# BOOTX64.EFI hands it to the kernel in BootInfo (AGAST #4253). The first three
-# boots run the v1 single-process session: the ESP's harland/cmdline is
-# `-- mode=prism-session`, which the loader passes in BootInfo and init runs
-# /bin/prism_session directly. The M1.5 stage below is the one that boots the
-# split session (`-- mode=prism`). The session starts one interactive /bin/rzsh
-# on a pseudo-terminal:
+# BOOTX64.EFI hands it to the kernel in BootInfo (AGAST #4253). The session
+# boots run the command line `make prism` boots, read from the Makefile
+# (`print-prism-cmdline`, `-- mode=prism`), so the desktop and the chords are
+# proved on the mode a person gets (AGAST #5722, #5723): init runs the v1
+# desktop, /bin/prism_session. After the login the terminal must be one tile
+# inside the margin, its rim drawn, with the wallpaper around it: a
+# fullscreen terminal fails. The M1.5 stage below is the one that boots the
+# split session (`-- mode=prism-v2`). The session starts one interactive
+# /bin/rzsh on a pseudo-terminal:
 # each key is forwarded as it arrives, so the shell echoes it before Enter,
 # `clear` clears the screen, and a full-screen program (buddhafinger) draws
 # into the session.
@@ -58,7 +61,7 @@
 # keyboard, so the login, the shell and the chords are typed on the i8042
 # keyboard alone.
 #
-# The M1.5 stage boots the mode a user gets, plain `-- mode=prism`: `prismd`
+# The M1.5 stage boots the split session, `-- mode=prism-v2`: `prismd`
 # and `prism-session`, which runs `prism-greeter` and, after the login, one
 # fullscreen `prismterm`, all on the display protocol. Its harness is
 # prism_m1.py: prismd's ready line from the serial log, the greeter's splash
@@ -74,13 +77,13 @@
 #        KEEP_WORK=DIR   copy each boot's frame (prism-*.ppm) and decoded
 #                        screen (prism-*.txt) into DIR
 #        PRISM_CMDLINE=S the session boots' command line (default
-#                        `-- mode=prism-session`, the v1 session; the M1.5
-#                        stage always boots `-- mode=prism`)
+#                        `make prism`'s, `-- mode=prism`; the M1.5 stage
+#                        always boots `-- mode=prism-v2`)
 #        OVMF_CODE=F     OVMF firmware to use (default: search the usual paths)
 #        GOP_WIDTH=W GOP_HEIGHT=H  the VGA EDID mode (default 1600x900)
 #        PRISMD_BOOTS=N  boot `-- mode=prismd` N times, each checked (default 1)
 #        PRISMD_ONLY=1   run only the mode=prismd boots: the stress run
-#        M1_ONLY=1       run only the `-- mode=prism` stage
+#        M1_ONLY=1       run only the `-- mode=prism-v2` stage
 #
 # Exit: 0 = the session passed; 1 = a phase failed, an unexpected exit, or
 #       a build failed; 3 = a required tool is missing: a SETUP ERROR, as
@@ -94,7 +97,11 @@ PROJECTS_DIR="$(dirname "$INDIUM_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 TIMEOUT="${BOOT_TIMEOUT:-300}"
 PRISMD_BOOTS="${PRISMD_BOOTS:-1}"
-PRISM_CMDLINE="${PRISM_CMDLINE:--- mode=prism-session}"
+PRISM_CMDLINE="${PRISM_CMDLINE:-$(make -s --no-print-directory -C "$INDIUM_DIR" print-prism-cmdline)}"
+if [ -z "$PRISM_CMDLINE" ]; then
+    echo "SETUP ERROR: make print-prism-cmdline gave no command line" >&2
+    exit 3
+fi
 # The GOP mode QEMU advertises in EDID, the Makefile's default (AGAST #5459).
 GOP_WIDTH="${GOP_WIDTH:-1600}"
 GOP_HEIGHT="${GOP_HEIGHT:-900}"
@@ -252,7 +259,7 @@ boot() {
 boot_split() {
     local dir="$WORK/m1"
     mkdir -p "$dir"
-    printf '%s\n' "-- mode=prism" > "$WORK/esp/harland/cmdline"
+    printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
     python3 "$SCRIPT_DIR/prism_m1.py" watch --qmp "$dir/qmp.sock" \
         --serial "$WORK/m1-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
         qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
@@ -350,7 +357,7 @@ run_prismd_boots() {
 }
 
 # M1.5/M2: the greeter, a login and a live shell in a prismterm surface on
-# prismd, then the greeter again, under the default `-- mode=prism`. The
+# prismd, then the greeter again, under `-- mode=prism-v2`. The
 # harness selftest runs first, so a broken decoder is reported as itself
 # rather than as a failed boot.
 run_split_stage() {
@@ -372,11 +379,11 @@ run_split_stage() {
         done
     fi
     if grep -aqF "running the v1 session" "$WORK/m1-serial.log" 2>/dev/null; then
-        echo "FAIL: -- mode=prism fell back to the v1 session (AGAST #5652)" >&2
+        echo "FAIL: -- mode=prism-v2 fell back to the v1 session (AGAST #5652)" >&2
         m1_rc=1
     fi
     if [ "$m1_rc" -ne 0 ] && [ -f "$WORK/m1-serial.log" ]; then
-        echo "----- mode=prism serial log (tail) -----" >&2
+        echo "----- mode=prism-v2 serial log (tail) -----" >&2
         tail -40 "$WORK/m1-serial.log" | sed 's/^/  m1: /' >&2
     fi
     return "$m1_rc"
@@ -406,7 +413,8 @@ t_file="$(frame_time "$out_file")"
 # insert at the caret, `clear` must leave only a prompt, and one Ctrl-C must
 # stop a running ping: prism_session.py reports each phase on its stdout.
 if [ "$rc" -eq 0 ]; then
-    for marker in "ECHO before Enter" "MIDLINE insert at the caret" "CLEAR" \
+    for marker in "TILE one terminal tile inside the margin" \
+                  "ECHO before Enter" "MIDLINE insert at the caret" "CLEAR" \
                   "TOOL /bin/deckard --help" "TOOL /bin/grab --help" "TOOL /bin/ssh-keygen -h" \
                   "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen" \
                   "${CHORD_MARKERS[@]}" \
@@ -423,7 +431,8 @@ fi
 out_ps2="$(boot ps2 none ps2)" || rc=1
 printf '%s\n' "$out_ps2"
 if [ "$rc" -eq 0 ]; then
-    for marker in "ECHO before Enter" "CLEAR" "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen" \
+    for marker in "TILE one terminal tile inside the margin" \
+                  "ECHO before Enter" "CLEAR" "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen" \
                   "${CHORD_MARKERS[@]}"; do
         if ! printf '%s\n' "$out_ps2" | grep -qF "$marker"; then
             echo "FAIL: the PS/2-only boot did not report '$marker' (AGAST #5653)" >&2
@@ -517,7 +526,7 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS: vkcube splits the screen, resizes with the layout, and spins"
     echo "PASS: rz, ssh, ssh-keygen, deckard and grab are in the initramfs; init ran none at boot"
     echo "PASS: deckard --help, grab --help and ssh-keygen -h ran from the shell"
-    echo "PASS: -- mode=prism runs the greeter then prismterm on prismd: tab, echo, clear and colour in the readback, exit back to the greeter under the same prismd, no v1 fallback"
+    echo "PASS: -- mode=prism-v2 runs the greeter then prismterm on prismd: tab, echo, clear and colour in the readback, exit back to the greeter under the same prismd, no v1 fallback"
     echo "PASS: Indium renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
     echo "Indium first frame: no serial ${t_none}s; serial file ${t_file}s"
 fi

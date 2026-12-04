@@ -1,15 +1,15 @@
 #!/bin/bash
-# Boot the Indium desktop (`-- mode=prism`) on fakelan's hermetic LAN, log
-# in, and run `ping -c 1 host.test` in the user's terminal: the name must
+# Boot the Indium desktop, the command line `make prism` boots
+# (`print-prism-cmdline`), on fakelan's hermetic LAN, log in, and run `ping -c 1 host.test` in the user's terminal: the name must
 # resolve through resolvd and the reply come from the address DNS gave.
 #
 # fakelan (projects/fakelan) is the guest's whole network: its DHCP lease
 # names DNS server 10.0.2.3, which answers an A query with its own address
 # plus 100, and every LAN address answers ping. The image is the real one,
 # with no staged /etc/resolve.toml, so resolvd's servers are the lease's.
-# prism_m1.py's `ping` boots to the first prompt as the M1.5 stage of
-# test_prism_boot.sh does, waits for resolvd to take the lease, types the
-# command and reads the reply off the framebuffer.
+# prism_session.py's `--ping` scenario logs in as test_prism_boot.sh's
+# desktop boots do, waits for resolvd to take the lease, types the command
+# and reads the reply off the framebuffer.
 #
 #   bash projects/indium/tools/test_prism_ping_boot.sh
 #   SKIP_BUILD=1    consume the existing out/<compiler>/<profile>/ image read-only
@@ -53,6 +53,8 @@ if [ -z "${ACCEL:-}" ]; then
     detect_accel
 fi
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
+PRISM_CMDLINE="$(make -s --no-print-directory -C "$INDIUM_DIR" print-prism-cmdline)"
+[ -n "$PRISM_CMDLINE" ] || setup_error "make print-prism-cmdline gave no command line"
 
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
@@ -61,8 +63,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     (cd "$PROJECTS_DIR/.." && ./rz build fakelan >/dev/null) || { echo "FAIL: fakelan did not build"; exit 1; }
 fi
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
-         "$INITRAMFS_BIN/prismd.elf" "$INITRAMFS_BIN/prism-session.elf" \
-         "$INITRAMFS_BIN/prism-greeter.elf" "$INITRAMFS_BIN/prismterm.elf" \
+         "$INITRAMFS_BIN/prism_session.elf" "$INITRAMFS_BIN/rzsh.elf" \
          "$INITRAMFS_BIN/resolvd.elf" "$INITRAMFS_BIN/ping.elf" "$FAKELAN"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
@@ -73,7 +74,7 @@ cleanup() {
     [ -n "$lan_pid" ] && kill "$lan_pid" 2>/dev/null
     if [ -n "${KEEP_WORK:-}" ]; then
         mkdir -p "$KEEP_WORK"
-        for f in "$WORK/serial.log" "$WORK/fakelan.log" "$WORK/shots/m1.ppm"; do
+        for f in "$WORK/serial.log" "$WORK/fakelan.log" "$WORK/shots/shot.ppm"; do
             if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/prism-ping-$(basename "$f")"; fi
         done
     fi
@@ -100,7 +101,7 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" \
 cp "$WORK/initramfs.tar" "$WORK/esp/harland/initramfs.tar"
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
-printf '%s\n' "-- mode=prism" > "$WORK/esp/harland/cmdline"
+printf '%s\n' "$PRISM_CMDLINE" > "$WORK/esp/harland/cmdline"
 
 vars=()
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
@@ -124,10 +125,10 @@ grep -q "fakelan: listening" "$WORK/fakelan.log" \
     || { echo "FAIL: fakelan did not start"; cat "$WORK/fakelan.log"; exit 1; }
 
 # test_prism_boot.sh's machine, with fakelan in place of QEMU's usernet.
-echo "=== Boot: -- mode=prism on fakelan ($listen <-> $guest), ping -c 1 $NAME"
+echo "=== Boot: $PRISM_CMDLINE on fakelan ($listen <-> $guest), ping -c 1 $NAME"
 rc=0
-python3 "$SCRIPT_DIR/prism_m1.py" ping --name "$NAME" --want "$ANSWER" \
-    --qmp "$WORK/qmp.sock" --serial "$WORK/serial.log" --shots "$WORK/shots" \
+python3 "$SCRIPT_DIR/prism_session.py" watch --ping "$NAME" "$ANSWER" \
+    --serial "$WORK/serial.log" --qmp "$WORK/qmp.sock" --shots "$WORK/shots" \
     --timeout "$TIMEOUT" -- \
     qemu-system-x86_64 -audio none -accel "$ACCEL" -cpu Haswell-v1 -smp 4 -m 2G \
     -machine q35,kernel-irqchip=split \
@@ -136,7 +137,7 @@ python3 "$SCRIPT_DIR/prism_m1.py" ping --name "$NAME" --want "$ANSWER" \
     -netdev "dgram,id=net0,local.type=inet,local.host=127.0.0.1,local.port=$guest,remote.type=inet,remote.host=127.0.0.1,remote.port=$listen" \
     -device "VGA,edid=on,xres=$GOP_WIDTH,yres=$GOP_HEIGHT" \
     -device "virtio-keyboard-pci,romfile=" \
-    -no-reboot -monitor none -display none \
+    -no-reboot -monitor none -display none -serial "file:$WORK/serial.log" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
     -drive "format=raw,file=fat:rw:$WORK/esp" || rc=$?
 [ "$rc" -eq 3 ] && setup_error "QEMU could not be started"

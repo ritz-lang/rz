@@ -69,6 +69,14 @@ with no key is answered with two wrong passwords and Ctrl-C at the third
 prompt, and must end `Permission denied` and `SSHFAIL=255`. It proves the
 handshake and command round-trip against the boot test's hermetic sshd on
 10.0.2.2 and the prompt's raw-mode Ctrl-C, as a prismterm delivers them.
+
+`--ping NAME ADDR --serial LOG` runs the lookup scenario instead: after the
+login it waits for resolvd's line taking the DHCP lease's DNS servers in the
+boot's serial LOG, types `ping -c 1 NAME` and requires the reply line from
+ADDR on screen. test_prism_ping_boot.sh runs it on fakelan, so the name
+resolves through resolvd in the desktop `make prism` boots. Prints
+`PING TERMINAL`, `RESOLVD` (or a `NOTE` when the lease line never came),
+`PING` and `PASS`.
 """
 
 from __future__ import annotations
@@ -251,6 +259,14 @@ SSH_KEY_PATH = "/keys/id_ed25519"
 SSH_PASSWORD_TRIES = 3
 SSH_RESULT_TIMEOUT_S = 90.0
 SSH_HOST = "10.0.2.2"
+# The --ping scenario: ping's reply line (nettools net_tool.ritz
+# print_ping_reply), resolvd's line when it takes the DHCP lease's DNS
+# servers, and how long the terminal waits for that line. The session needs
+# no resolver, so the login can beat resolvd to the lease; without the line
+# ping still runs, and the failure is ping's own report.
+PING_REPLY_RE = re.compile(r"^\d+ bytes from (\S+): icmp_seq=1 time=\d+\.\d{3} ms$")
+LEASE_SERVERS = "[resolvd] lease servers:"
+PING_LEASE_WAIT_S = 60.0
 # The qcodes a typed command line needs beyond a-z and 0-9.
 QCODES = {
     " ": "spc", "/": "slash", "-": "minus", ".": "dot",
@@ -887,6 +903,27 @@ def ping_probed(lines: list[str]) -> bool:
     return any(PING_PROBE in line for line in lines)
 
 
+def read_serial(path: str | Path) -> str:
+    """The boot's serial log so far; empty before QEMU creates it."""
+    try:
+        return Path(path).read_text(errors="replace")
+    except FileNotFoundError:
+        return ""
+
+
+def ping_verdict(lines: list[str], name: str, want: str) -> tuple[bool, str] | None:
+    """How `ping -c 1 NAME` ended on screen: (True, the reply line) when the
+    reply came from `want`, (False, the line) when ping reported a failure
+    or replied from another address; None while neither is on screen."""
+    for line in lines:
+        m = PING_REPLY_RE.match(line)
+        if m:
+            return (m.group(1) == want, line)
+        if line.startswith(f"ping: {name}:"):
+            return (False, line)
+    return None
+
+
 def last_line_is(lines: list[str], want: str) -> bool:
     shown = [line for line in lines if line]
     return bool(shown) and shown[-1] == want
@@ -1028,6 +1065,8 @@ def watch(args: argparse.Namespace) -> int:
     ssh_prompts = 0
     ssh_at = 0.0
     probe_at = 0.0
+    ping_name, ping_want = args.ping if args.ping is not None else ("", "")
+    lease_by = 0.0
     if args.ssh is not None:
         port, user = args.ssh
         ssh_ok_line = typed_line(
@@ -1139,6 +1178,11 @@ def watch(args: argparse.Namespace) -> int:
                         phase = "ssh-terminal"
                         time.sleep(0.1)
                         continue
+                    if args.ping is not None:
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
+                        phase = "lookup-terminal"
+                        time.sleep(0.1)
+                        continue
                     if args.vkcube:
                         # The vkcube scenario skips the wrong-password proof.
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
@@ -1165,6 +1209,41 @@ def watch(args: argparse.Namespace) -> int:
                 continue
             lines = decode(width, height, rgb, face)
             text = "\n".join(lines)
+            if phase == "lookup-terminal":
+                if terminal_ready(lines):
+                    save(shots, "lookup-terminal", shot, text)
+                    print("PING TERMINAL")
+                    lease_by = time.monotonic() + PING_LEASE_WAIT_S
+                    phase = "lookup-lease"
+                time.sleep(0.1)
+                continue
+            if phase == "lookup-lease":
+                leased = LEASE_SERVERS in read_serial(args.serial)
+                if leased or time.monotonic() >= lease_by:
+                    if leased:
+                        print("RESOLVD took the DHCP lease's DNS servers")
+                    else:
+                        print(f"NOTE: no '{LEASE_SERVERS}' line within {PING_LEASE_WAIT_S:.0f}s")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(
+                        typed_line(f"ping -c 1 {ping_name}")))
+                    phase = "lookup"
+                time.sleep(0.1)
+                continue
+            if phase == "lookup":
+                verdict = ping_verdict(lines, ping_name, ping_want)
+                if verdict is not None:
+                    ok, line = verdict
+                    save(shots, "lookup", shot, text)
+                    if not ok:
+                        why = f"ping -c 1 {ping_name} in the Prism terminal: {line}"
+                        break
+                    print(f"PING {line}")
+                    print("PASS")
+                    rc = 0
+                    why = "pass"
+                    break
+                time.sleep(0.1)
+                continue
             if phase == "ssh-terminal":
                 if terminal_ready(lines):
                     save(shots, "ssh-terminal", shot, text)
@@ -1267,9 +1346,14 @@ def watch(args: argparse.Namespace) -> int:
                     if not art.wallpaper_shown(width, height, rgb):
                         why = "the terminal is not on the wallpaper"
                         break
+                    problem = tiles_problem(width, height, rgb, "columns", tiled_rects("columns", 1, width, height), 0)
+                    if problem is not None:
+                        why = f"the terminal is not one tile inside the margin: {problem}"
+                        break
                     save(shots, "terminal", shot, text)
                     print(f"TERMINAL CARET ({caret[0][0]}, {caret[0][1]})")
                     print("WALLPAPER behind the terminal")
+                    print("TILE one terminal tile inside the margin")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(SUPER_SPACE))
                     phase = "tiling-open"
                 time.sleep(0.1)
@@ -1945,8 +2029,22 @@ def main(argv: list[str]) -> int:
         help="whether that sshd gives a session a pty (its PTY line): with "
              "yes the interactive shell must run on one",
     )
+    w.add_argument(
+        "--ping",
+        nargs=2,
+        metavar=("NAME", "ADDR"),
+        help="the lookup scenario: `ping -c 1 NAME` in the terminal must be "
+             "answered from ADDR, the name resolved through resolvd",
+    )
+    w.add_argument(
+        "--serial",
+        help="the boot's serial log, where the ping scenario reads resolvd's "
+             "lease line",
+    )
     w.add_argument("qemu", nargs=argparse.REMAINDER)
     args = ap.parse_args(argv)
+    if args.ping is not None and args.serial is None:
+        ap.error("--ping needs --serial LOG")
     if args.qemu and args.qemu[0] == "--":
         args.qemu = args.qemu[1:]
     if not args.qemu:

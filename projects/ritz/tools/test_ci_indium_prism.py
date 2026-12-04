@@ -42,6 +42,7 @@ The paths below are spelled out so smoke-plan.sh maps a diff that touches
 projects/indium/Makefile, projects/indium/user/init_modes.ritz,
 projects/indium/tools/indium_build.py, projects/indium/ritz.toml,
 projects/indium/tools/test_prism_boot.sh,
+projects/indium/tools/test_prism_ping_boot.sh,
 projects/indium/tools/prism_frame.py or
 projects/indium/tools/prism_session.py to ci:test_ci_indium_prism.py.
 
@@ -260,20 +261,50 @@ def test_shell_and_prism_boot_one_image():
 # --------------------------------------------------------------------------
 
 
-def _prism_mode() -> str:
-    """init_modes.ritz's prism_mode, from its signature to the next
+def _init_fn(signature: str) -> str:
+    """The init_modes.ritz function starting at `signature`, up to the next
     top-level item."""
     text = INIT.read_text()
-    start = text.index("pub fn prism_mode()")
+    start = text.index(signature)
     end = text.find("\n# ", start)
     return text[start:end if end != -1 else len(text)]
 
 
+def _prism_mode() -> str:
+    """init_modes.ritz's prism_mode: what `make prism` boots."""
+    return _init_fn("pub fn prism_mode()")
+
+
+def _prism_v2_mode() -> str:
+    """init_modes.ritz's prism_v2_mode: the split session."""
+    return _init_fn("pub fn prism_v2_mode()")
+
+
 @pytest.mark.unit
-def test_init_prism_starts_the_split_session_and_never_rzsh():
+def test_make_prism_boots_the_v1_desktop_until_the_split_session_has_a_wm():
+    """AGAST #5722, #5723: the split session is one fullscreen prismterm with
+    no window manager (M3 is pending), so `make prism` lost the wallpaper,
+    the tiled terminal and every ALT chord. mode=prism runs the v1 desktop,
+    and the split session is mode=prism-v2 until it reaches parity."""
     source = _prism_mode()
+    assert "run_session()" in source, source
+    assert "run_split_session()" not in source, source
+    assert "stay_alive" in source, source
+    makefile = MAKEFILE.read_text()
+    assert "CMDLINE_prism ?= -- mode=prism\n" in makefile, "make prism boots mode=prism"
+    boot_mode = (INDIUM / "user" / "boot_mode.ritz").read_text()
+    assert 'name.eq("prism") or name.eq("prism-session")' in boot_mode, boot_mode
+    assert 'name.eq("prism-v2")' in boot_mode, boot_mode
+    init = (INDIUM / "user" / "init.ritz").read_text()
+    assert "Prism => prism_mode()" in init, init
+    assert "PrismV2 => prism_v2_mode()" in init, init
+
+
+@pytest.mark.unit
+def test_init_prism_v2_starts_the_split_session_and_never_rzsh():
+    source = _prism_v2_mode()
     module = INIT.read_text()
-    # mode=prism starts prismd as the broker's display server, then
+    # mode=prism-v2 starts prismd as the broker's display server, then
     # prism-session, and falls back to the v1 session when either is not in
     # the image, fails, or exits (AGAST #5717).
     assert "run_split_session()" in source, source
@@ -319,8 +350,8 @@ def _split_session() -> str:
 def test_init_prism_falls_back_when_the_split_session_fails():
     """AGAST #5651, #5717: a prism-session that exits inside its start-up
     window never gave the user a greeter, and either process exiting later
-    ends the split session. Each stops the other, and prism_mode runs the v1
-    session, instead of leaving a dead screen or the boot log."""
+    ends the split session. Each stops the other, and prism_v2_mode runs the
+    v1 session, instead of leaving a dead screen or the boot log."""
     source = _split_session()
     module = INIT.read_text()
     assert "const BROKER_START_WAIT_MS" in module, module
@@ -332,8 +363,57 @@ def test_init_prism_falls_back_when_the_split_session_fails():
     supervise = module[module.index("fn supervise("):]
     supervise = supervise[:supervise.index("\n# ")]
     assert "stop(server)" in supervise and "stop(broker)" in supervise, supervise
-    mode = _prism_mode()
+    mode = _prism_v2_mode()
     assert mode.index("run_split_session()") < mode.index("run_session()"), mode
+
+
+@pytest.mark.unit
+def test_every_user_mode_starts_resolvd_before_its_session():
+    """AGAST #5726: without resolvd every lookup through the resolver
+    capability fails. Each mode a user works in starts it first: rzsh, the
+    v1 desktop `make prism` boots, and the split session."""
+    for source in (_init_fn("pub fn shell_mode()"), _prism_mode(), _prism_v2_mode()):
+        assert "start_resolvd()" in source, source
+    for source, session in ((_prism_mode(), "run_session()"),
+                            (_prism_v2_mode(), "run_split_session()")):
+        assert source.index("start_resolvd()") < source.index(session), source
+
+
+PING_BOOT = INDIUM / "tools" / "test_prism_ping_boot.sh"
+
+
+@pytest.mark.unit
+def test_ping_boot_pings_from_the_desktop_make_prism_boots():
+    """AGAST #5722, #5726: the ping boot boots `make prism`'s own command
+    line, the v1 desktop, and drives it with the v1 reader; the split
+    session's driver would wait for a prismd that mode=prism never starts."""
+    text = PING_BOOT.read_text()
+    assert "print-prism-cmdline" in text, text
+    assert '"-- mode=prism"' not in text, "the line comes from make prism"
+    assert '"$SCRIPT_DIR/prism_session.py" watch' in text, text
+    assert '--ping "$NAME" "$ANSWER"' in text, text
+    assert "prism_m1.py" not in text, text
+    m1 = (INDIUM / "tools" / "prism_m1.py").read_text()
+    assert 'add_parser("ping"' not in m1, "one ping driver, the desktop's"
+
+
+@pytest.mark.unit
+def test_ping_verdict_needs_the_reply_from_the_answered_address():
+    """The ping scenario passes only on a reply from the address the
+    lease's DNS server gave; a resolver failure or another address fails."""
+    import prism_session
+
+    reply = "64 bytes from 10.0.2.103: icmp_seq=1 time=0.412 ms"
+    failure = "ping: host.test: Temporary failure in name resolution"
+    other = "64 bytes from 10.0.2.2: icmp_seq=1 time=0.100 ms"
+    cases = [
+        (["rzsh> ping -c 1 host.test", reply], (True, reply)),
+        (["rzsh> ping -c 1 host.test", failure], (False, failure)),
+        ([other], (False, other)),
+        (["rzsh> ping -c 1 host.test"], None),
+    ]
+    for lines, want in cases:
+        assert prism_session.ping_verdict(lines, "host.test", "10.0.2.103") == want, lines
 
 
 @pytest.mark.unit
@@ -345,23 +425,19 @@ def test_init_prism_starts_the_session_and_runs_no_tool():
         assert f'"{tool}"' not in module, tool
     for gone in ("print_version", "probe(", '"--version"', '"--help"'):
         assert gone not in module, gone
-    source = _prism_mode()
-    assert "run_split_session()" in source and "stay_alive" in source, source
+    for source in (_prism_mode(), _prism_v2_mode()):
+        assert "run_session()" in source and "stay_alive" in source, source
 
 
 @pytest.mark.unit
-def test_the_v1_prism_session_is_still_selectable():
-    """M1.4: the laptop stick keeps booting the single-process session by
-    writing `mode=prism-session`, and the automatic fallback runs the same
-    code."""
+def test_the_laptop_sticks_mode_word_still_boots_the_desktop():
+    """M1.4: the laptop stick writes `mode=prism-session`; it boots the same
+    v1 desktop as mode=prism, and the split session's fallback runs that
+    code too."""
     boot_mode = (INDIUM / "user" / "boot_mode.ritz").read_text()
     assert 'name.eq("prism-session")' in boot_mode, boot_mode
-    assert "PrismSession" in boot_mode, boot_mode
-    module = INIT.read_text()
-    assert "prism_session_mode()" in module, module
-    assert "run_session()" in module, module
-    init = (INDIUM / "user" / "init.ritz").read_text()
-    assert "PrismSession => prism_session_mode()" in init, init
+    assert "PrismSession" not in boot_mode, "one mode, two words"
+    assert "prism_session_mode" not in INIT.read_text()
 
 
 def _image() -> dict:
@@ -391,11 +467,12 @@ def test_prism_boot_script_reads_the_first_frame_headless():
     text = BOOT_SCRIPT.read_text()
     assert "-serial none" in text, "the gate boot must have no COM1"
     assert "-display none" in text, "the gate boot must be headless"
-    # The session boots select the v1 session explicitly; the split session
-    # is the M1.5 stage, which boots `-- mode=prism` itself once the image
-    # carries a v2 display server.
-    assert 'PRISM_CMDLINE="${PRISM_CMDLINE:--- mode=prism-session}"' in text, text
-    assert '"-- mode=prism" > "$WORK/esp/harland/cmdline"' in text, text
+    # The session boots, the desktop and its chords, boot `make prism`'s own
+    # command line, read from the Makefile, so the gate cannot pass on a mode
+    # the target does not boot (AGAST #5722, #5723). The split session is the
+    # M1.5 stage, which boots `-- mode=prism-v2` itself.
+    assert 'PRISM_CMDLINE="${PRISM_CMDLINE:-$(make -s --no-print-directory -C "$INDIUM_DIR" print-prism-cmdline)}"' in text, text
+    assert '"-- mode=prism-v2" > "$WORK/esp/harland/cmdline"' in text, text
     assert "harland/cmdline" in text, text
     assert "--init" not in text, text
     assert "prism_session.py" in text, text
@@ -406,10 +483,36 @@ def test_prism_boot_script_reads_the_first_frame_headless():
     assert FRAME_TOOL.is_file()
 
 
+@pytest.mark.integration
+def test_print_prism_cmdline_is_the_line_make_prism_boots():
+    """AGAST #5722: the gate's session boots read `make prism`'s command line
+    from this target, override included."""
+    r = _make("print-prism-cmdline", dry_run=False)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout == "-- mode=prism\n", r.stdout
+    r = _make("print-prism-cmdline", dry_run=False, extra=("CMDLINE_prism=-- mode=prism-v2",))
+    assert r.stdout == "-- mode=prism-v2\n", r.stdout
+
+
 @pytest.mark.unit
-def test_prism_boot_script_boots_the_default_mode_to_prismterm_on_prismd():
-    """AGAST #5652, #5717: the gate boots `-- mode=prism`, the mode a user
-    gets, always (no SKIP), drives the greeter and prismterm on prismd
+def test_the_first_terminal_is_a_tile_on_the_wallpaper_not_fullscreen():
+    """AGAST #5722: after the login the reader checks the wallpaper around
+    the terminal and the one tile's rim inside the margin; a fullscreen
+    terminal fails both. The gate asserts the marker it prints."""
+    reader = (INDIUM / "tools" / "prism_session.py").read_text()
+    phase = reader[reader.index('if phase == "terminal":'):]
+    phase = phase[:phase.index('phase = "tiling-open"')]
+    assert "art.wallpaper_shown(width, height, rgb)" in phase, phase
+    assert 'tiles_problem(width, height, rgb, "columns", tiled_rects("columns", 1, width, height), 0)' in phase, phase
+    assert 'print("TILE one terminal tile inside the margin")' in phase, phase
+    text = BOOT_SCRIPT.read_text()
+    assert '"TILE one terminal tile inside the margin"' in text, text
+
+
+@pytest.mark.unit
+def test_prism_boot_script_boots_the_split_session_to_prismterm_on_prismd():
+    """AGAST #5652, #5717: the gate boots `-- mode=prism-v2` always (no
+    SKIP), drives the greeter and prismterm on prismd
     through the phases, back to the greeter under the same prismd, and
     fails when init fell back to the v1 session."""
     text = BOOT_SCRIPT.read_text()
