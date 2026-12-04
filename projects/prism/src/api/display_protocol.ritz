@@ -26,11 +26,14 @@
 #   SetAppId       u32 surface, str app_id
 #   SetLayer       u32 surface, u32 layer
 #   LaunchReply    u32 request, u32 pid
+#   SwitchTo       u32 desktop, u32 transition, u32 edge
+#   SetDesktop     u32 surface, u32 desktop
 #
 # Server messages ("Server -> client"):
 #
 #   Welcome        u32 client_id, str seat
-#   CreateBuffer   u32 buffer, u32 width, u32 height, u32 stride
+#   CreateBuffer   u32 buffer, u32 width, u32 height, u32 stride,
+#                  u64 handle, u32 bytes
 #   Configure      u32 surface, u32 width, u32 height, u32 scale, u32 serial
 #   FrameCallback  u32 surface, u32 serial
 #   BufferRelease  u32 buffer
@@ -46,10 +49,14 @@
 # CreateSurface carries the client-chosen surface id: every later message
 # names a surface, and the server has no separate reply to assign one.
 # CreateBuffer is the message the transport section describes as "the buffer
-# id and geometry over the control channel"; the message list omits it.
+# id and geometry over the control channel"; the message list omits it. Its
+# `handle` is where prismd's SHM grant landed in the client's capability
+# table, the only way the client can name the object to map it, and `bytes`
+# is the object's size, a whole number of pages.
 
 import ritzlib.endian {
-    endian_read_u32_le, endian_write_u32_le,
+    endian_read_u32_le, endian_read_u64_le, endian_write_u32_le,
+    endian_write_u64_le,
 }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -60,6 +67,10 @@ import types.rect { Rect }
 # The version Connect announces.
 pub const PROTOCOL_VERSION: u32 = 1
 
+# How many desktops the session has. SwitchTo and SetDesktop name one of
+# 0..DESKTOP_COUNT.
+pub const DESKTOP_COUNT: i64 = 10
+
 # The bit each modifier takes in a Key or GrabChord `mods` mask.
 pub const MOD_SHIFT: u32 = 1
 pub const MOD_CTRL: u32 = 2
@@ -68,6 +79,10 @@ pub const MOD_META: u32 = 8
 
 # The control channel's message size (docs/ARCHITECTURE_V2.md, Transport).
 pub const MAX_CONTROL_MESSAGE: i64 = 4096
+
+# The ritzlib.ipc message type a frame travels under: the frame is the
+# message's payload, `payload_len` its length.
+pub const MSG_DISPLAY: u32 = 0x5032
 
 # The longest app id, title or seat a message carries.
 pub const MAX_TEXT_BYTES: i64 = 256
@@ -85,6 +100,8 @@ const OP_SET_TITLE: u8 = 7
 const OP_SET_APP_ID: u8 = 8
 const OP_SET_LAYER: u8 = 9
 const OP_LAUNCH_REPLY: u8 = 10
+const OP_SWITCH_TO: u8 = 11
+const OP_SET_DESKTOP: u8 = 12
 
 const OP_WELCOME: u8 = 1
 const OP_CREATE_BUFFER: u8 = 2
@@ -179,6 +196,18 @@ pub struct LaunchReply
     request: u32
     pid: u32
 
+# The window manager asks prismd to show a desktop. The transition and edge
+# are prismd.switch's numbering; prismd refuses one it does not know.
+pub struct DesktopSwitch
+    desktop: u32
+    transition: u32
+    edge: u32
+
+# Puts a surface on a desktop.
+pub struct SurfaceDesktop
+    surface: u32
+    desktop: u32
+
 # One message a client sends to prismd.
 pub enum ClientMessage
     Connect(Connect)
@@ -191,6 +220,8 @@ pub enum ClientMessage
     SetAppId(SetAppId)
     SetLayer(SetLayer)
     LaunchReply(LaunchReply)
+    SwitchTo(DesktopSwitch)
+    SetDesktop(SurfaceDesktop)
 
 # --- Server -> client ---
 
@@ -204,7 +235,9 @@ pub struct CreateBuffer
     buffer: u32
     width: u32
     height: u32
-    stride: u32
+    stride: u32                 # bytes per row
+    handle: u64                 # the SHM grant, packed, in the client's table
+    bytes: u32                  # the object's size, a whole number of pages
 
 # The size and scale the compositor chose for a surface.
 pub struct Configure
@@ -281,6 +314,12 @@ impl Writer
         self.ensure(4)?
         endian_write_u32_le(self.buf, self.at, v)
         self.at += 4
+        Ok(())
+
+    fn put_u64(self: @&Writer, v: u64) -> Result<(), ProtocolError>
+        self.ensure(8)?
+        endian_write_u64_le(self.buf, self.at, v)
+        self.at += 8
         Ok(())
 
     fn put_i32(self: @&Writer, v: i32) -> Result<(), ProtocolError>
@@ -363,6 +402,15 @@ pub fn client_encode(msg: ClientMessage, out: [u8]) -> Result<i64, ProtocolError
             w.put_u8(OP_LAUNCH_REPLY)?
             w.put_u32(r.request)?
             w.put_u32(r.pid)?
+        ClientMessage.SwitchTo(d) =>
+            w.put_u8(OP_SWITCH_TO)?
+            w.put_u32(d.desktop)?
+            w.put_u32(d.transition)?
+            w.put_u32(d.edge)?
+        ClientMessage.SetDesktop(d) =>
+            w.put_u8(OP_SET_DESKTOP)?
+            w.put_u32(d.surface)?
+            w.put_u32(d.desktop)?
     Ok(w.at)
 
 # The frame `msg` encodes to, written into `out`; its length.
@@ -379,6 +427,8 @@ pub fn server_encode(msg: ServerMessage, out: [u8]) -> Result<i64, ProtocolError
             w.put_u32(b.width)?
             w.put_u32(b.height)?
             w.put_u32(b.stride)?
+            w.put_u64(b.handle)?
+            w.put_u32(b.bytes)?
         ServerMessage.Configure(c) =>
             w.put_u8(OP_CONFIGURE)?
             w.put_u32(c.surface)?
@@ -446,6 +496,13 @@ impl Reader
             return Err(ProtocolError.Truncated)
         let v: u32 = endian_read_u32_le(self.buf, self.at)
         self.at += 4
+        Ok(v)
+
+    fn read_u64(self: @&Reader) -> Result<u64, ProtocolError>
+        if self.at > self.buf.len - 8
+            return Err(ProtocolError.Truncated)
+        let v: u64 = endian_read_u64_le(self.buf, self.at)
+        self.at += 8
         Ok(v)
 
     fn read_i32(self: @&Reader) -> Result<i32, ProtocolError>
@@ -551,6 +608,17 @@ pub fn client_decode(frame: [u8]) -> Result<ClientMessage, ProtocolError>
                 request: r.read_u32()?,
                 pid: r.read_u32()?,
             })
+        OP_SWITCH_TO =>
+            ClientMessage.SwitchTo(DesktopSwitch {
+                desktop: r.read_u32()?,
+                transition: r.read_u32()?,
+                edge: r.read_u32()?,
+            })
+        OP_SET_DESKTOP =>
+            ClientMessage.SetDesktop(SurfaceDesktop {
+                surface: r.read_u32()?,
+                desktop: r.read_u32()?,
+            })
         _ =>
             return Err(ProtocolError.UnknownOp(op))
     if not r.done()
@@ -573,6 +641,8 @@ pub fn server_decode(frame: [u8]) -> Result<ServerMessage, ProtocolError>
                 width: r.read_u32()?,
                 height: r.read_u32()?,
                 stride: r.read_u32()?,
+                handle: r.read_u64()?,
+                bytes: r.read_u32()?,
             })
         OP_CONFIGURE =>
             ServerMessage.Configure(Configure {

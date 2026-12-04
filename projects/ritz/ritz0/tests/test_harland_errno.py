@@ -175,6 +175,7 @@ CHANNEL_PRELUDE = """\
     var sender: ChannelEndpoint
     sender.state = CHAN_STATE_OPEN
     sender.peer = @full
+    sender.queue_count = 0
     var msg: Message
 """
 
@@ -183,7 +184,8 @@ CHANNEL_PRELUDE = """\
 @pytest.mark.parametrize("compiler", ASM_DEPS)
 def test_ipc_errors_are_errno(compiler, tmp_path):
     """channel.ritz returned -1..-5 labelled EINVAL/EBADF/EPIPE/EAGAIN/ENOMEM,
-    which are really EPERM/ENOENT/ESRCH/EINTR/EIO."""
+    which are really EPERM/ENOENT/ESRCH/EINTR/EIO. An empty queue is Again
+    while the peer is open and Pipe once it has gone."""
     none = "0 as *ChannelEndpoint"
     cases = [
         (f"channel_send({none}, @msg, 1)", "Errno.Inval as i32"),
@@ -192,7 +194,8 @@ def test_ipc_errors_are_errno(compiler, tmp_path):
         ("channel_send(@sender, @msg, 1)", "Errno.Again as i32"),
         (f"channel_recv({none}, @msg, 0 as *u32)", "Errno.Inval as i32"),
         ("channel_recv(@closed, @msg, 0 as *u32)", "Errno.BadF as i32"),
-        ("channel_recv(@lonely, @msg, 0 as *u32)", "Errno.Again as i32"),
+        ("channel_recv(@lonely, @msg, 0 as *u32)", "Errno.Pipe as i32"),
+        ("channel_recv(@sender, @msg, 0 as *u32)", "Errno.Again as i32"),
         (f"channel_close({none})", "Errno.Inval as i32"),
     ]
     # The syscall layer's handle checks live in harland/test/test_ipc_cap.ritz,

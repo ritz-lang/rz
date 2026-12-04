@@ -1,0 +1,78 @@
+# prismd/outbox: the messages prismd owes its client and has not sent yet.
+#
+# The kernel holds a handful of messages for a reader (CHANNEL_QUEUE_MAX).
+# A client busy drawing a frame stops reading, and a burst of keys fills its
+# queue: that is back-pressure, not a lost client. The outbox keeps what did
+# not fit and sends it, in order, at the next flush. Only input is ever
+# dropped, and only once the outbox is OUTBOX_INPUT_LIMIT deep: a client
+# that misses a Configure, a FrameCallback or a BufferRelease never draws
+# again, so those always wait their turn.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+
+import api.display_protocol { ServerMessage }
+
+# How many messages may wait before new key and pointer events are dropped.
+pub const OUTBOX_INPUT_LIMIT: i64 = 256
+
+# Why one message did not reach the client.
+pub enum SendError
+    Full                        # its queue has no room yet
+    Gone                        # its end is closed, or the send failed outright
+
+# Where the outbox sends: the client's end of the channel.
+pub trait Sink
+    fn deliver(self: @&Self, msg: ServerMessage) -> Result<(), SendError>
+
+# What a flush left behind.
+pub enum Flush
+    Drained                     # everything was sent
+    Pending                     # the client's queue filled; the rest waits
+    Gone                        # the client cannot be reached
+
+# Messages for the client, oldest first.
+pub struct Outbox
+    queued: Vec<ServerMessage>
+
+impl Outbox
+    pub fn new() -> Outbox
+        Outbox { queued: vec_new<ServerMessage>() }
+
+    # How many messages wait.
+    pub fn len(self: @Outbox) -> i64
+        self.queued.len()
+
+    # Queue `msg` behind the rest. False when it is input arriving at a full
+    # outbox and was dropped.
+    pub fn push(self: @&Outbox, msg: ServerMessage) -> bool
+        if self.queued.len() >= OUTBOX_INPUT_LIMIT and is_input(@msg)
+            return false
+        self.queued.push(msg)
+        true
+
+# Send what `outbox` holds to `sink`, oldest first, until the client's
+# queue is full. What was sent leaves the outbox.
+pub fn flush<S: Sink>(outbox: @&Outbox, sink: @&S) -> Flush
+    var sent: i64 = 0
+    var result: Flush = Flush.Drained
+    while sent < outbox.queued.len()
+        match sink.deliver(outbox.queued.get(sent))
+            Ok(_) =>
+                sent += 1
+            Err(e) =>
+                result = match e
+                    SendError.Full => Flush.Pending
+                    SendError.Gone => Flush.Gone
+                break
+    for _ in 0..sent
+        let _ = outbox.queued.remove(0)
+    result
+
+# True for a message that reports input: one more or fewer changes no state
+# the client depends on.
+fn is_input(msg: @ServerMessage) -> bool
+    match *msg
+        ServerMessage.Key(_) => true
+        ServerMessage.Pointer(_) => true
+        _ => false

@@ -322,11 +322,11 @@ def test_init_prism_falls_back_when_prismterm_fails():
     source = _split_session()
     module = INIT.read_text()
     assert "const CLIENT_START_WAIT_MS" in module, module
-    window = source.find("exit_within(@&client, CLIENT_START_WAIT_MS)")
+    window = source.find("exit_within(@&term.child, CLIENT_START_WAIT_MS)")
     assert window != -1, "the terminal's start-up window is watched"
     early = source[window:source.find("the split session is up", window)]
-    assert "stop(@&server)" in early and "return false" in early, early
-    wait_at = source.find("client.wait()")
+    assert "stop(@&server.child)" in early and "return false" in early, early
+    wait_at = source.find("term.child.wait()")
     assert wait_at > window, source
     after = source[wait_at:]
     assert "code == 0" in after, "only a clean exit counts as a session"
@@ -405,17 +405,19 @@ def test_prism_boot_script_reads_the_first_frame_headless():
 
 
 @pytest.mark.unit
-def test_prism_boot_script_boots_the_default_mode_to_an_echoing_terminal():
-    """AGAST #5651: the gate boots `-- mode=prism`, the mode a user gets, and
-    requires both init's fallback line on COM1 and a typed command echoed
-    in the terminal, so a dead screen fails the gate."""
+def test_prism_boot_script_boots_the_default_mode_to_prismterm_on_prismd():
+    """AGAST #5652: the gate boots `-- mode=prism`, the mode a user gets,
+    always (no SKIP), drives prismterm on prismd through the M1.5 phases,
+    and fails when init fell back to the v1 session."""
     text = BOOT_SCRIPT.read_text()
-    stage = text[text.index('"-- mode=prism" > "$WORK/esp/harland/cmdline"\nout_fb='):]
-    stage = stage[:stage.index("# M1.5")]
-    assert 'boot fallback "file:$WORK/fallback-serial.log"' in stage, stage
-    assert '"ECHO before Enter"' in stage, stage
-    assert "the split session failed; running the v1 session" in stage, stage
-    assert "the split session failed; running the v1 session" in INIT.read_text()
+    stage = text[text.index("# M1.5: a live shell in a prismterm surface"):]
+    stage = stage[:stage.index('[ "$m1_rc" -eq 0 ] || rc=1')]
+    assert 'out_m1="$(boot_split)"' in stage, stage
+    assert "SKIP:" not in text, "the split-session stage always runs"
+    for phase in ('"TERM "', '"TAB "', '"ECHO "', '"CLEAR "', '"COLOUR "', '"SECOND "'):
+        assert phase in stage, phase
+    assert '"running the v1 session" "$WORK/m1-serial.log"' in stage, stage
+    assert "running the v1 session" in INIT.read_text()
 
 
 @pytest.mark.unit
