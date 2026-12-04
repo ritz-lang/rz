@@ -6,11 +6,12 @@
 # owns: fneg/fadd/fsub/fmul/fdiv/fcmp/fptrunc/fpext/sitofp/uitofp/fptosi,
 # the integer vector ops, and cmpxchg/atomicrmw/fence. lower.ritz's
 # FnLower keeps the slot and value plumbing and calls into these.
+import ritzlib.float { float_bits, float_from_bits, parse_f64 }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 import razm.insn { OpSize }
 import rllvm.ir { Opcode }
-import rllvm.gen { Gen, xmm_op }
+import rllvm.gen { Gen, fail_malformed, xmm_op }
 import rllvm.parse { Fail }
 
 # fadd/fsub/fmul/fdiv's mnemonic at this width.
@@ -99,68 +100,12 @@ pub fn fcmp_plan(pred: StrView) -> FCmpPlan
     # ueq: unordered-or-equal = ordered-and-equal OR unordered.
     FCmpPlan { is_const: false, const_val: 0, suffix1: "eq", swap1: false, combine: true, op_and: false, suffix2: "unord", swap2: false }
 
-# A decimal LLVM IR float literal ("1.5", "-3.25e+01"). The `0x` spelling
-# is the IEEE bit pattern and is `float_const_bits`, not this.
-pub fn parse_decimal_f64(text: StrView) -> f64
-    var i: i64 = 0
-    var neg: bool = false
-    if i < text.len and text.get(i) == '-'
-        neg = true
-        i += 1
-    var mantissa: f64 = 0.0
-    while i < text.len and text.get(i) >= '0' and text.get(i) <= '9'
-        mantissa = mantissa * 10.0 + (text.get(i) - '0') as f64
-        i += 1
-    var frac_digits: i64 = 0
-    if i < text.len and text.get(i) == '.'
-        i += 1
-        while i < text.len and text.get(i) >= '0' and text.get(i) <= '9'
-            mantissa = mantissa * 10.0 + (text.get(i) - '0') as f64
-            frac_digits += 1
-            i += 1
-    var exp: i64 = 0 - frac_digits
-    if i < text.len and (text.get(i) == 'e' or text.get(i) == 'E')
-        i += 1
-        var eneg: bool = false
-        if i < text.len and (text.get(i) == '+' or text.get(i) == '-')
-            eneg = text.get(i) == '-'
-            i += 1
-        var e: i64 = 0
-        while i < text.len and text.get(i) >= '0' and text.get(i) <= '9'
-            e = e * 10 + (text.get(i) - '0') as i64
-            i += 1
-        if eneg
-            exp -= e
-        else
-            exp += e
-    var result: f64 = mantissa
-    if exp > 0
-        for _k in 0..exp
-            result = result * 10.0
-    else if exp < 0
-        for _k in 0..(0 - exp)
-            result = result / 10.0
-    if neg
-        return 0.0 - result
-    result
-
-# The double's 64 raw bits, as a GPR immediate.
-pub fn f64_bits(v: f64) -> i64
-    var x: f64 = v
-    let p: *i64 = @&x as *i64
-    *p
-
 # The f32 nearest `v`'s 32 raw bits, zero-extended into an i64 (gen.ritz's
 # `constant` masks to the width it is given, so the sign doesn't matter).
 pub fn f32_bits(v: f64) -> i64
     var f: f32 = v as f32
     let p: *i32 = @&f as *i32
     (*p) as i64
-
-fn f64_from_bits(bits: i64) -> f64
-    var x: i64 = bits
-    let p: *f64 = @&x as *f64
-    *p
 
 fn is_hex_digit(b: u8) -> bool
     (b >= '0' and b <= '9') or (b >= 'a' and b <= 'f') or (b >= 'A' and b <= 'F')
@@ -189,11 +134,13 @@ fn hex_bits(text: StrView, i0: i64) -> i64
         i += 1
     n
 
-# The low `width` bits (32 or 64) of an LLVM float literal.
-# Decimal is scaled. Unprefixed `0x` digits are a binary64 pattern (a
-# shorter string is its low bits); a float constant narrows that value.
-# A format letter selects the raw bits of that format instead.
-pub fn float_const_bits(text: StrView, width: i64) -> i64
+# The low `width` bits (32 or 64) of an LLVM float literal on `line`.
+# Decimal is correctly rounded to the nearest f64, then to f32 for a 32-bit
+# constant (LLVM only prints a decimal f32 that is exact). Unprefixed `0x`
+# digits are a binary64 pattern (a shorter string is its low bits); a float
+# constant narrows that value. A format letter selects the raw bits of that
+# format instead.
+pub fn float_const_bits(text: StrView, width: i64, line: i64) -> Result<i64, Fail>
     if text.len >= 2 and text.get(0) == '0' and text.get(1) == 'x'
         var i: i64 = 2
         var raw: bool = false
@@ -202,13 +149,16 @@ pub fn float_const_bits(text: StrView, width: i64) -> i64
             i += 1
         let bits: i64 = hex_bits(text, i)
         if width >= 64
-            return bits
+            return Ok(bits)
         if raw
-            return bits & 0xFFFFFFFF
-        return f32_bits(f64_from_bits(bits))
+            return Ok(bits & 0xFFFFFFFF)
+        return Ok(f32_bits(float_from_bits(bits as u64)))
+    let v: f64 = match parse_f64(text)
+        Ok(v) => v
+        Err(_) => return Err(fail_malformed(line, "a float literal that is not a number"))
     if width >= 64
-        return f64_bits(parse_decimal_f64(text))
-    f32_bits(parse_decimal_f64(text))
+        return Ok(float_bits(v) as i64)
+    Ok(f32_bits(v))
 
 # A <4 x i32> multiply: SSE2 has no `pmulld`, so this is the standard
 # `pmuludq`-based sequence (two unsigned 32x32->64 multiplies, one for the

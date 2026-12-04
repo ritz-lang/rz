@@ -1208,3 +1208,157 @@ def test_select_matches_clang(rllvm_bin, tmp_path):
     oracle, ours = results
     assert oracle.status == 0 and oracle.stdout.count(b"\n") == 3
     assert ours == oracle
+
+
+# --- float and vector constants in data ----------------------------------
+
+# ritzlib.math's coefficient tables and Prism's float struct initialisers:
+# f32 and f64 scalars, arrays and struct fields, and integer vectors, in
+# .rodata, .data and .bss, each read back as its raw bits. The decimals
+# carry more digits than an f64 holds, so only a correctly rounded parse
+# matches clang.
+FLOAT_DATA_IR = r"""
+%Pt = type { float, double, i8, float }
+
+declare void @rt_hex(...)
+
+@coef = internal constant [4 x double] [double 3.33333333333334091986e-01, double -1.99999999998764832476e-01, double 2.26987774529616870924e-17, double 1.27065575308067607349e-29]
+@one_f = internal constant float 1.500000e+00
+@hex_f = internal constant float 0x3FB99999A0000000
+@neg_zero = internal constant double -0.000000e+00
+@pt = internal global %Pt { float -2.500000e-01, double 0x7FF0000000000000, i8 7, float 0x36A0000000000000 }
+@vf = internal constant <4 x i32> <i32 1, i32 -2, i32 305419896, i32 0>
+@vd = internal global <2 x i64> <i64 -81985529216486896, i64 9>
+@fl = internal global [2 x float] [float 0x3FB99999A0000000, float 0xFFF8000000000000]
+@zeros = internal global [2 x double] [double 0.000000e+00, double 0.000000e+00]
+
+define internal void @hex64(ptr %p) {
+entry:
+  %v = load i64, ptr %p
+  call void (...) @rt_hex(i64 %v)
+  ret void
+}
+
+define internal void @hex32(ptr %p) {
+entry:
+  %v = load i32, ptr %p
+  %z = zext i32 %v to i64
+  call void (...) @rt_hex(i64 %z)
+  ret void
+}
+
+define i32 @main() {
+entry:
+  call void @hex64(ptr @coef)
+  call void @hex64(ptr getelementptr (i8, ptr @coef, i64 8))
+  call void @hex64(ptr getelementptr (i8, ptr @coef, i64 16))
+  call void @hex64(ptr getelementptr (i8, ptr @coef, i64 24))
+  call void @hex32(ptr @one_f)
+  call void @hex32(ptr @hex_f)
+  call void @hex64(ptr @neg_zero)
+  call void @hex32(ptr @pt)
+  call void @hex64(ptr getelementptr (i8, ptr @pt, i64 8))
+  call void @hex64(ptr getelementptr (i8, ptr @pt, i64 16))
+  call void @hex32(ptr getelementptr (i8, ptr @pt, i64 20))
+  call void @hex64(ptr @vf)
+  call void @hex64(ptr getelementptr (i8, ptr @vf, i64 8))
+  call void @hex64(ptr @vd)
+  call void @hex64(ptr getelementptr (i8, ptr @vd, i64 8))
+  call void @hex64(ptr @zeros)
+  call void @hex64(ptr @fl)
+  %d = fadd double 2.26987774529616870924e-17, 0.0
+  %db = bitcast double %d to i64
+  call void (...) @rt_hex(i64 %db)
+  ret i32 0
+}
+"""
+
+
+def test_float_and_vector_data_constants_match_clang(rllvm_bin, tmp_path):
+    src = tmp_path / "fdata.ll"
+    src.write_text(HEAD + FLOAT_DATA_IR)
+    shim = c.clang_compile(c.entry("hosted/shim.ll"), tmp_path / "shim.o")
+    extra = c.assemble("hosted", tmp_path / "extra.o")
+    results = []
+    for tool in (["clang"], [rllvm_bin]):
+        obj = tmp_path / f"fdata.{Path(tool[0]).name}.o"
+        p = run([*tool, *c.PROFILE_FLAGS["hosted"], str(src), "-o", str(obj)])
+        assert p.returncode == 0, p.stderr
+        exe = tmp_path / f"fdata.{Path(tool[0]).name}"
+        link = c.link_hosted([shim, obj, extra], exe)
+        assert link.returncode == 0, link.stderr
+        results.append(c.run(exe))
+    oracle, ours = results
+    assert oracle.status == 0 and oracle.stdout.count(b"\n") == 18
+    assert ours == oracle
+
+
+def test_float_constants_go_to_rodata_and_bss(rllvm_bin, tmp_path):
+    obj = compile_ll(rllvm_bin, tmp_path, FLOAT_DATA_IR)
+    syms = readelf("-s", obj)
+    sections = readelf("-S", obj)
+
+    def section_of(name: str) -> str:
+        ndx = symbol_line(syms, name).split()[6]
+        for ln in sections.splitlines():
+            if ln.strip().startswith(f"[{ndx:>2}]") or ln.strip().startswith(f"[ {ndx}]"):
+                return ln.split("]")[1].split()[0]
+        raise AssertionError(f"no section {ndx}")
+
+    assert section_of("coef") == ".rodata"
+    assert section_of("vf") == ".rodata"
+    assert section_of("pt") == ".data"
+    assert section_of("zeros") == ".bss"
+
+
+# ritzlib.math's naked `sqrt`: the template is the whole function, the
+# argument and the result both in %xmm0.
+SQRT_ASM_IR = r"""
+declare void @rt_hex(...)
+
+define double @root(double %x) naked noinline {
+entry:
+  call void asm sideeffect "sqrtsd %xmm0, %xmm0\0Aret", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  unreachable
+}
+
+define float @rootf(float %x) naked noinline {
+entry:
+  call void asm sideeffect "sqrtss %xmm0, %xmm0\0Aret", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  unreachable
+}
+
+define i32 @main() {
+entry:
+  %r = call double @root(double 2.250000e+00)
+  %rb = bitcast double %r to i64
+  call void (...) @rt_hex(i64 %rb)
+  %two = call double @root(double 2.000000e+00)
+  %twob = bitcast double %two to i64
+  call void (...) @rt_hex(i64 %twob)
+  %f = call float @rootf(float 6.250000e+00)
+  %fb = bitcast float %f to i32
+  %fz = zext i32 %fb to i64
+  call void (...) @rt_hex(i64 %fz)
+  ret i32 0
+}
+"""
+
+
+def test_sqrt_inline_asm_matches_clang(rllvm_bin, tmp_path):
+    src = tmp_path / "sqrt.ll"
+    src.write_text(HEAD + SQRT_ASM_IR)
+    shim = c.clang_compile(c.entry("hosted/shim.ll"), tmp_path / "shim.o")
+    extra = c.assemble("hosted", tmp_path / "extra.o")
+    results = []
+    for tool in (["clang"], [rllvm_bin]):
+        obj = tmp_path / f"sqrt.{Path(tool[0]).name}.o"
+        p = run([*tool, *c.PROFILE_FLAGS["hosted"], str(src), "-o", str(obj)])
+        assert p.returncode == 0, p.stderr
+        exe = tmp_path / f"sqrt.{Path(tool[0]).name}"
+        link = c.link_hosted([shim, obj, extra], exe)
+        assert link.returncode == 0, link.stderr
+        results.append(c.run(exe))
+    oracle, ours = results
+    assert oracle.status == 0 and oracle.stdout.count(b"\n") == 3
+    assert ours == oracle
