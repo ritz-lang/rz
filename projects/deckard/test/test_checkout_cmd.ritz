@@ -1,0 +1,818 @@
+# test/test_checkout_cmd.ritz - `deckard checkout` and `deckard switch`.
+#
+# The ordinary paths are compared with git: switching branches, creating one,
+# detaching at a commit and restoring a path leave the worktree, the index
+# and HEAD as git reads them, and a switch that would lose a local change or
+# an untracked file is refused.
+#
+# The hostile paths each check out a tree git itself would refuse to write,
+# one per class of checkout CVE: `..`, `.GIT`, a fullwidth `.git`, `GIT~1`,
+# a `.git` spelt with a code point HFS+ ignores, a symlinked `.gitmodules`,
+# and a symlink followed by a write through it. Each must be refused before
+# anything is written: HEAD stays, the worktree is unchanged, and nothing
+# appears outside it.
+
+import ritzlib.fs {
+    is_dir,
+    is_file,
+    is_symlink,
+    list_dir,
+    mkdir,
+    path_join,
+    read_file,
+    remove_dir_all,
+    stat,
+    symlink,
+    unlink,
+    write_file,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.process { ProcessResult }
+import ritzlib.span { Span, span_from_vec, span_from_strview }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, buf_contains, exec_capture, sandbox_path }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { ObjectKind }
+import lib.object.tree { FileMode, TreeEntry, encode_tree }
+import lib.odb.loose { LooseStore }
+
+const GIT: StrView = "/usr/bin/git"
+const DIR_MODE: i32 = 493          # 0755
+const PAYLOAD: StrView = "#!/bin/sh\ntouch pwned\n"
+const BENIGN: StrView = "+readme"      # '+' sorts before '.', 'G', 'l' and U+FF0E
+
+# Identity and both dates fixed, so commits are deterministic.
+fn test_env() -> [9]StrView
+    [
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "LC_ALL=C",
+        "GIT_AUTHOR_NAME=A U Thor",
+        "GIT_AUTHOR_EMAIL=author@example.com",
+        "GIT_COMMITTER_NAME=C O Mitter",
+        "GIT_COMMITTER_EMAIL=committer@example.com",
+        "GIT_AUTHOR_DATE=1700000000 +0000",
+        "GIT_COMMITTER_DATE=1700000100 +0000"
+    ]
+
+fn empty_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+[[test_helper]]
+fn run(bin: StrView, args: Span<StrView>) -> Captured
+    let env: [9]StrView = test_env()
+    match exec_capture(bin, args, @env, "")
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the child process spawns"
+            empty_capture()
+
+# `bin -C root <args...>`, whatever the exit status.
+[[test_helper]]
+fn run_in(bin: StrView, root: StrView, args: Span<StrView>) -> Captured
+    var full: Vec<StrView> = vec_new<StrView>()
+    full.push("-C")
+    full.push(root)
+    for i in 0..args.len
+        full.push(args.get(i))
+    run(bin, span_from_vec<StrView>(@full))
+
+[[test_helper]]
+fn git_ok(root: StrView, args: Span<StrView>) -> Captured
+    let c: Captured = run_in(GIT, root, args)
+    if c.status.exit_code != 0
+        assert false, "git exits 0"
+    c
+
+[[test_helper]]
+fn deckard(root: StrView, args: Span<StrView>) -> Captured
+    run_in("./deckard", root, args)
+
+[[test_helper]]
+fn deckard_ok(root: StrView, args: Span<StrView>) -> Captured
+    let c: Captured = deckard(root, args)
+    if c.status.exit_code != 0
+        assert false, "deckard exits 0"
+    c
+
+# git's one-line answer, without its newline.
+[[test_helper]]
+fn git_line(root: StrView, args: Span<StrView>) -> String
+    let c: Captured = git_ok(root, args)
+    string_from(c.output().as_strview().trim())
+
+[[test_helper]]
+fn says(c: @Captured, text: StrView) -> bool
+    buf_contains(c.output(), span_from_strview(text))
+
+[[test_helper]]
+fn put(root: StrView, rel: StrView, text: StrView)
+    let path: String = path_join(root, rel)
+    match write_file(path.as_view(), text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch file writes"
+
+[[test_helper]]
+fn make_dir(path: StrView)
+    match mkdir(path, DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch directory is created"
+
+[[test_helper]]
+fn text_of(root: StrView, rel: StrView) -> String
+    let path: String = path_join(root, rel)
+    match read_file(path.as_view())
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the worktree file reads"
+            string_from("")
+
+[[test_helper]]
+fn exists(root: StrView, rel: StrView) -> bool
+    let path: String = path_join(root, rel)
+    is_file(path.as_view()) or is_dir(path.as_view()) or is_symlink(path.as_view())
+
+# A sandbox `<base>` holding `repo`, an initialised repository on `main` with
+# one commit, and `outside`, an empty directory beside it.
+[[test_helper]]
+fn fresh_base(suffix: StrView) -> String
+    let base: String = sandbox_path("5703checkout", suffix)
+    match remove_dir_all(base.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    make_dir(base.as_view())
+    let outside: String = path_join(base.as_view(), "outside")
+    make_dir(outside.as_view())
+    let repo: String = path_join(base.as_view(), "repo")
+    let init: [5]StrView = ["init", "-q", "-b", "main", repo.as_view()]
+    run(GIT, @init)
+    put(repo.as_view(), "a.txt", "main a\n")
+    let add: [2]StrView = ["add", "a.txt"]
+    git_ok(repo.as_view(), @add)
+    let commit: [4]StrView = ["commit", "-q", "-m", "main"]
+    git_ok(repo.as_view(), @commit)
+    base
+
+[[test_helper]]
+fn repo_of(base: StrView) -> String
+    path_join(base, "repo")
+
+# `git status --porcelain`: empty for a clean worktree and index.
+[[test_helper]]
+fn status_of(repo: StrView) -> String
+    let args: [2]StrView = ["status", "--porcelain"]
+    let c: Captured = git_ok(repo, @args)
+    string_from(c.output().as_strview())
+
+[[test_helper]]
+fn head_ref(repo: StrView) -> String
+    let args: [3]StrView = ["symbolic-ref", "-q", "HEAD"]
+    let c: Captured = run_in(GIT, repo, @args)
+    string_from(c.output().as_strview().trim())
+
+[[test_helper]]
+fn rev(repo: StrView, name: StrView) -> String
+    let args: [2]StrView = ["rev-parse", name]
+    git_line(repo, @args)
+
+# Commit everything in the worktree on a new branch `name`, then return to
+# `main`, with git.
+[[test_helper]]
+fn git_branch_with(repo: StrView, name: StrView)
+    let branch: [4]StrView = ["checkout", "-q", "-b", name]
+    git_ok(repo, @branch)
+    let add: [3]StrView = ["add", "-A", "."]
+    git_ok(repo, @add)
+    let commit: [4]StrView = ["commit", "-q", "-m", name]
+    git_ok(repo, @commit)
+    let back: [3]StrView = ["checkout", "-q", "main"]
+    git_ok(repo, @back)
+
+# ============================================================================
+# Hostile trees, written straight into the object store
+# ============================================================================
+
+[[test_helper]]
+fn open_store(repo: StrView) -> LooseStore
+    let git_dir: String = path_join(repo, ".git")
+    match LooseStore.open(git_dir.as_view(), HashKind.Sha1)
+        Ok(store) => store
+        Err(_) =>
+            assert false, "the loose store opens"
+            LooseStore.open(git_dir.as_view(), HashKind.Sha1).unwrap()
+
+[[test_helper]]
+fn blob(store: @LooseStore, text: StrView) -> ObjectId
+    match store.write(ObjectKind.Blob, span_from_strview(text))
+        Ok(id) => id
+        Err(_) =>
+            assert false, "the blob writes"
+            zero_id()
+
+[[test_helper]]
+fn tree(store: @LooseStore, entries: @Vec<TreeEntry>) -> ObjectId
+    let body: Vec<u8> = encode_tree(entries)
+    match store.write(ObjectKind.Tree, span_from_vec<u8>(@body))
+        Ok(id) => id
+        Err(_) =>
+            assert false, "the tree writes"
+            zero_id()
+
+# The all-zero SHA-1, the value a failed helper returns after its assert.
+fn zero_id() -> ObjectId
+    ObjectId.parse("0000000000000000000000000000000000000000").unwrap()
+
+fn entry(mode: FileMode, name: StrView, id: ObjectId) -> TreeEntry
+    TreeEntry { mode: mode, name: name, id: id }
+
+# A tree `hooks/post-checkout`, the payload a `.git` alias would plant.
+[[test_helper]]
+fn hooks_tree(store: @LooseStore) -> ObjectId
+    var hooks: Vec<TreeEntry> = vec_new<TreeEntry>()
+    hooks.push(entry(FileMode.Executable, "post-checkout", blob(store, PAYLOAD)))
+    let hooks_id: ObjectId = tree(store, @hooks)
+    var dir: Vec<TreeEntry> = vec_new<TreeEntry>()
+    dir.push(entry(FileMode.Directory, "hooks", hooks_id))
+    tree(store, @dir)
+
+# Commit the root tree `root_id` as branch `evil`, with git's plumbing, which
+# does not look inside the tree.
+[[test_helper]]
+fn branch_at_tree(repo: StrView, name: StrView, root_id: ObjectId)
+    let hex: String = root_id.to_hex()
+    let commit_args: [5]StrView = ["commit-tree", hex.as_view(), "-p", "main", "-m"]
+    var full: Vec<StrView> = vec_new<StrView>()
+    for i in 0..5
+        full.push(commit_args[i])
+    full.push(name)
+    let commit: String = git_line(repo, span_from_vec<StrView>(@full))
+    var ref_name: String = string_from("refs/heads/")
+    ref_name.push_str(name)
+    let update: [3]StrView = ["update-ref", ref_name.as_view(), commit.as_view()]
+    git_ok(repo, @update)
+
+# A root tree holding `name` (a directory of `payload`) beside an ordinary
+# file, committed as branch `evil`. The file's name, BENIGN, sorts before
+# every hostile name, so a checkout that wrote entries before refusing one
+# would leave it behind.
+[[test_helper]]
+fn evil_branch(repo: StrView, name: StrView, payload: ObjectId, mode: FileMode)
+    let store: LooseStore = open_store(repo)
+    var root: Vec<TreeEntry> = vec_new<TreeEntry>()
+    root.push(entry(FileMode.Regular, BENIGN, blob(@store, "benign\n")))
+    root.push(entry(mode, name, payload))
+    branch_at_tree(repo, "evil", tree(@store, @root))
+
+# The refusal every hostile checkout must give: a non-zero exit naming
+# `reason`, HEAD still on main, the worktree and index unchanged (the
+# tree's ordinary BENIGN file never written), no hook planted in `.git`, and
+# nothing in the directory beside the worktree.
+[[test_helper]]
+fn refused_cleanly(base: StrView, c: @Captured, reason: StrView)
+    let repo: String = repo_of(base)
+    assert c.status.exit_code != 0, "the checkout is refused"
+    assert says(c, reason), "the refusal names its reason"
+    let head: String = head_ref(repo.as_view())
+    assert head.eq("refs/heads/main"), "HEAD stays on main"
+    assert not exists(repo.as_view(), BENIGN), "nothing from the tree is written"
+    assert not exists(repo.as_view(), ".git/hooks/post-checkout"), "no hook is planted"
+    let outside: String = path_join(base, "outside")
+    match list_dir(outside.as_view())
+        Ok(names) =>
+            assert names.len() == 0, "nothing is written outside the worktree"
+        Err(_) =>
+            assert false, "the outside directory lists"
+    let pwned: String = path_join(base, "pwned")
+    assert not is_file(pwned.as_view()), "nothing is written beside the worktree"
+
+[[test_helper]]
+fn switch_evil(base: StrView) -> Captured
+    let repo: String = repo_of(base)
+    let args: [2]StrView = ["switch", "evil"]
+    deckard(repo.as_view(), @args)
+
+# ============================================================================
+# Ordinary checkouts, compared with git
+# ============================================================================
+
+# Two branches differing in a changed path and in paths only one of them
+# has, one in a new directory: each switch leaves exactly the other branch's
+# files, an index git finds clean, and HEAD on the branch.
+[[test]]
+fn test_switch_between_branches_matches_git() -> i32
+    let base: String = fresh_base("branches")
+    let repo: String = repo_of(base.as_view())
+    put(repo.as_view(), "a.txt", "topic a\n")
+    make_dir(path_join(repo.as_view(), "dir").as_view())
+    put(repo.as_view(), "dir/b.txt", "b\n")
+    put(repo.as_view(), "run.sh", "#!/bin/sh\n")
+    git_branch_with(repo.as_view(), "topic")
+    assert not exists(repo.as_view(), "dir"), "git left main's tree"
+
+    let to_topic: [2]StrView = ["switch", "topic"]
+    let switched: Captured = deckard_ok(repo.as_view(), @to_topic)
+    assert says(@switched, "Switched to branch 'topic'"), "the switch is reported"
+    let a: String = text_of(repo.as_view(), "a.txt")
+    assert a.eq("topic a\n"), "a changed file has topic's content"
+    let b: String = text_of(repo.as_view(), "dir/b.txt")
+    assert b.eq("b\n"), "an added file in a new directory is written"
+    let head: String = head_ref(repo.as_view())
+    assert head.eq("refs/heads/topic"), "HEAD names topic"
+    let clean: String = status_of(repo.as_view())
+    assert clean.is_empty(), "git finds the switched worktree clean"
+
+    let to_main: [2]StrView = ["checkout", "main"]
+    deckard_ok(repo.as_view(), @to_main)
+    let back: String = text_of(repo.as_view(), "a.txt")
+    assert back.eq("main a\n"), "switching back restores main's content"
+    assert not exists(repo.as_view(), "dir"), "a removed file's empty directory is removed"
+    assert not exists(repo.as_view(), "run.sh"), "a removed file is removed"
+    let clean_again: String = status_of(repo.as_view())
+    assert clean_again.is_empty(), "git finds main's worktree clean"
+    let main_head: String = head_ref(repo.as_view())
+    assert main_head.eq("refs/heads/main"), "HEAD names main again"
+    remove_dir_all(base.as_view())
+    0
+
+# An executable and a symlink come out as git writes them.
+[[test]]
+fn test_switch_writes_modes_and_symlinks() -> i32
+    let base: String = fresh_base("modes")
+    let repo: String = repo_of(base.as_view())
+    let branch: [4]StrView = ["checkout", "-q", "-b", "modes"]
+    git_ok(repo.as_view(), @branch)
+    put(repo.as_view(), "run.sh", "#!/bin/sh\n")
+    let chmod: [4]StrView = ["update-index", "--add", "--chmod=+x", "run.sh"]
+    git_ok(repo.as_view(), @chmod)
+    let exec_bit: [3]StrView = ["checkout", "--", "run.sh"]
+    git_ok(repo.as_view(), @exec_bit)
+    let link: String = path_join(repo.as_view(), "link")
+    match symlink("a.txt", link.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the fixture symlink is created"
+    let add: [2]StrView = ["add", "link"]
+    git_ok(repo.as_view(), @add)
+    let commit: [4]StrView = ["commit", "-q", "-m", "modes"]
+    git_ok(repo.as_view(), @commit)
+    let back: [3]StrView = ["checkout", "-q", "main"]
+    git_ok(repo.as_view(), @back)
+    assert not exists(repo.as_view(), "link"), "git left main's tree"
+
+    let to_modes: [2]StrView = ["switch", "modes"]
+    deckard_ok(repo.as_view(), @to_modes)
+    assert is_symlink(link.as_view()), "a symlink entry is a symlink"
+    let run_sh: String = path_join(repo.as_view(), "run.sh")
+    match stat(run_sh.as_view())
+        Ok(st) =>
+            assert (st.st_mode & 0x40) != 0, "an executable entry is executable"
+        Err(_) =>
+            assert false, "the executable is written"
+    let clean: String = status_of(repo.as_view())
+    assert clean.is_empty(), "git agrees on the executable bit and the link"
+    remove_dir_all(base.as_view())
+    0
+
+# `switch -c` makes a branch at HEAD and moves to it; an existing name is
+# refused.
+[[test]]
+fn test_switch_create_makes_a_branch_at_head() -> i32
+    let base: String = fresh_base("create")
+    let repo: String = repo_of(base.as_view())
+    let create: [3]StrView = ["switch", "-c", "feature"]
+    let made: Captured = deckard_ok(repo.as_view(), @create)
+    assert says(@made, "Switched to a new branch 'feature'"), "the new branch is reported"
+    let head: String = head_ref(repo.as_view())
+    assert head.eq("refs/heads/feature"), "HEAD names the new branch"
+    let feature: String = rev(repo.as_view(), "feature")
+    let main: String = rev(repo.as_view(), "main")
+    assert feature.eq(main.as_view()), "the branch starts at HEAD's commit"
+
+    let again: Captured = deckard(repo.as_view(), @create)
+    assert again.status.exit_code != 0, "an existing branch is not created twice"
+    assert says(@again, "already exists"), "the refusal says why"
+    remove_dir_all(base.as_view())
+    0
+
+# `checkout <commit>` detaches HEAD at it and writes its tree.
+[[test]]
+fn test_checkout_commit_detaches_head() -> i32
+    let base: String = fresh_base("detach")
+    let repo: String = repo_of(base.as_view())
+    put(repo.as_view(), "a.txt", "topic a\n")
+    git_branch_with(repo.as_view(), "topic")
+    let topic: String = rev(repo.as_view(), "topic")
+    let args: [2]StrView = ["checkout", topic.as_view()]
+    let out: Captured = deckard_ok(repo.as_view(), @args)
+    assert says(@out, "HEAD is now at"), "the detached HEAD is reported"
+    let head: String = rev(repo.as_view(), "HEAD")
+    assert head.eq(topic.as_view()), "HEAD holds the commit"
+    let symbolic: String = head_ref(repo.as_view())
+    assert symbolic.is_empty(), "HEAD is detached"
+    let a: String = text_of(repo.as_view(), "a.txt")
+    assert a.eq("topic a\n"), "the commit's tree is written"
+    let clean: String = status_of(repo.as_view())
+    assert clean.is_empty(), "git finds the detached worktree clean"
+    remove_dir_all(base.as_view())
+    0
+
+# `checkout -- <path>` restores the index's copy of that path only.
+[[test]]
+fn test_checkout_paths_restores_from_the_index() -> i32
+    let base: String = fresh_base("paths")
+    let repo: String = repo_of(base.as_view())
+    put(repo.as_view(), "b.txt", "b\n")
+    let add: [2]StrView = ["add", "b.txt"]
+    git_ok(repo.as_view(), @add)
+    let commit: [4]StrView = ["commit", "-q", "-m", "b"]
+    git_ok(repo.as_view(), @commit)
+    put(repo.as_view(), "a.txt", "scribbled\n")
+    put(repo.as_view(), "b.txt", "kept\n")
+
+    let args: [3]StrView = ["checkout", "--", "a.txt"]
+    let out: Captured = deckard_ok(repo.as_view(), @args)
+    assert says(@out, "Updated 1 path from the index"), "the restore is reported"
+    let a: String = text_of(repo.as_view(), "a.txt")
+    assert a.eq("main a\n"), "the named path is restored"
+    let b: String = text_of(repo.as_view(), "b.txt")
+    assert b.eq("kept\n"), "another path keeps its change"
+    let status: String = status_of(repo.as_view())
+    assert status.eq(" M b.txt\n"), "only the other path is modified"
+
+    put(repo.as_view(), "a.txt", "scribbled again\n")
+    let missing: [4]StrView = ["checkout", "--", "a.txt", "nope.txt"]
+    let refused: Captured = deckard(repo.as_view(), @missing)
+    assert refused.status.exit_code != 0, "an unknown path is refused"
+    assert says(@refused, "pathspec `nope.txt` did not match"), "the refusal names the pathspec"
+    let kept: String = text_of(repo.as_view(), "a.txt")
+    assert kept.eq("scribbled again\n"), "nothing is restored when a pathspec fails"
+    remove_dir_all(base.as_view())
+    0
+
+# A local change to a path the switch would rewrite is kept, and the switch
+# refused; a change to a path both branches share is carried across.
+[[test]]
+fn test_switch_keeps_local_changes() -> i32
+    let base: String = fresh_base("dirty")
+    let repo: String = repo_of(base.as_view())
+    put(repo.as_view(), "a.txt", "topic a\n")
+    put(repo.as_view(), "same.txt", "same\n")
+    git_branch_with(repo.as_view(), "topic")
+    let to_topic: [2]StrView = ["switch", "topic"]
+
+    put(repo.as_view(), "a.txt", "local edit\n")
+    let refused: Captured = deckard(repo.as_view(), @to_topic)
+    assert refused.status.exit_code != 0, "the switch would overwrite a.txt"
+    assert says(@refused, "a.txt"), "the refusal names the path"
+    let a: String = text_of(repo.as_view(), "a.txt")
+    assert a.eq("local edit\n"), "the local change is kept"
+    let head: String = head_ref(repo.as_view())
+    assert head.eq("refs/heads/main"), "HEAD stays"
+
+    put(repo.as_view(), "a.txt", "main a\n")
+    put(repo.as_view(), "same.txt", "untracked\n")
+    let untracked: Captured = deckard(repo.as_view(), @to_topic)
+    assert untracked.status.exit_code != 0, "the switch would overwrite an untracked file"
+    let why: StrView = "untracked working tree file `same.txt`"
+    assert says(@untracked, why), "the refusal names the untracked path"
+    let kept: String = text_of(repo.as_view(), "same.txt")
+    assert kept.eq("untracked\n"), "the untracked file is kept"
+    let untouched: String = text_of(repo.as_view(), "a.txt")
+    assert untouched.eq("main a\n"), "nothing else is written before the refusal"
+    remove_dir_all(base.as_view())
+    0
+
+# A path the index no longer tracks (`git rm --cached`) is never removed: the
+# switch is refused when the other commit has it, or when the file is there.
+[[test]]
+fn test_switch_keeps_a_file_the_index_dropped() -> i32
+    let base: String = fresh_base("uncached")
+    let repo: String = repo_of(base.as_view())
+    put(repo.as_view(), "a.txt", "topic a\n")
+    git_branch_with(repo.as_view(), "topic")
+    put(repo.as_view(), "notes.txt", "notes\n")
+    let add: [2]StrView = ["add", "notes.txt"]
+    git_ok(repo.as_view(), @add)
+    let commit: [4]StrView = ["commit", "-q", "-m", "notes"]
+    git_ok(repo.as_view(), @commit)
+    let to_topic: [2]StrView = ["switch", "topic"]
+
+    let drop_a: [4]StrView = ["rm", "-q", "--cached", "a.txt"]
+    git_ok(repo.as_view(), @drop_a)
+    let changed: Captured = deckard(repo.as_view(), @to_topic)
+    assert changed.status.exit_code != 0, "topic changes the dropped a.txt"
+    assert says(@changed, "local changes to `a.txt`"), "the refusal names a.txt"
+    let keep_a: String = text_of(repo.as_view(), "a.txt")
+    assert keep_a.eq("main a\n"), "a.txt stays"
+    let restage: [2]StrView = ["add", "a.txt"]
+    git_ok(repo.as_view(), @restage)
+
+    let drop_notes: [4]StrView = ["rm", "-q", "--cached", "notes.txt"]
+    git_ok(repo.as_view(), @drop_notes)
+    let gone: Captured = deckard(repo.as_view(), @to_topic)
+    assert gone.status.exit_code != 0, "topic lacks the dropped notes.txt"
+    assert says(@gone, "untracked working tree file `notes.txt`"), "the refusal names notes.txt"
+    let keep_notes: String = text_of(repo.as_view(), "notes.txt")
+    assert keep_notes.eq("notes\n"), "notes.txt stays"
+    let head: String = head_ref(repo.as_view())
+    assert head.eq("refs/heads/main"), "HEAD stays"
+    remove_dir_all(base.as_view())
+    0
+
+# A tracked directory where the other commit has a file: the switch replaces
+# it when the move removes everything in it, and is refused, with nothing
+# written, while it holds an untracked file.
+[[test]]
+fn test_switch_replaces_a_directory_only_when_it_empties() -> i32
+    let base: String = fresh_base("dirfile")
+    let repo: String = repo_of(base.as_view())
+    put(repo.as_view(), "d", "now a file\n")
+    put(repo.as_view(), "a.txt", "topic a\n")
+    git_branch_with(repo.as_view(), "topic")
+    make_dir(path_join(repo.as_view(), "d").as_view())
+    put(repo.as_view(), "d/x", "x\n")
+    let add: [2]StrView = ["add", "d/x"]
+    git_ok(repo.as_view(), @add)
+    let commit: [4]StrView = ["commit", "-q", "-m", "dir"]
+    git_ok(repo.as_view(), @commit)
+    let to_topic: [2]StrView = ["switch", "topic"]
+
+    put(repo.as_view(), "d/untracked", "mine\n")
+    let refused: Captured = deckard(repo.as_view(), @to_topic)
+    assert refused.status.exit_code != 0, "the directory still holds an untracked file"
+    assert says(@refused, "untracked working tree file `d`"), "the refusal names the directory"
+    let a: String = text_of(repo.as_view(), "a.txt")
+    assert a.eq("main a\n"), "nothing is written before the refusal"
+    assert exists(repo.as_view(), "d/x"), "the tracked file stays"
+    let mine: String = text_of(repo.as_view(), "d/untracked")
+    assert mine.eq("mine\n"), "the untracked file stays"
+
+    match unlink(path_join(repo.as_view(), "d/untracked").as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the untracked file is removed"
+    deckard_ok(repo.as_view(), @to_topic)
+    let d: String = text_of(repo.as_view(), "d")
+    assert d.eq("now a file\n"), "the emptied directory became topic's file"
+    let clean: String = status_of(repo.as_view())
+    assert clean.is_empty(), "git finds the worktree clean"
+    remove_dir_all(base.as_view())
+    0
+
+# Empty directories where the other commit has a file go before the write:
+# an untracked empty `build/`, and a tracked directory that empties except
+# for an empty subdirectory.
+[[test]]
+fn test_switch_clears_empty_directories_in_the_way() -> i32
+    let base: String = fresh_base("emptydirs")
+    let repo: String = repo_of(base.as_view())
+    put(repo.as_view(), "build", "a file on topic\n")
+    put(repo.as_view(), "d", "d on topic\n")
+    git_branch_with(repo.as_view(), "topic")
+    make_dir(path_join(repo.as_view(), "d").as_view())
+    put(repo.as_view(), "d/x", "x\n")
+    let add: [2]StrView = ["add", "d/x"]
+    git_ok(repo.as_view(), @add)
+    let commit: [4]StrView = ["commit", "-q", "-m", "dir"]
+    git_ok(repo.as_view(), @commit)
+    make_dir(path_join(repo.as_view(), "d/sub").as_view())
+    make_dir(path_join(repo.as_view(), "build").as_view())
+    make_dir(path_join(repo.as_view(), "build/deeper").as_view())
+
+    let to_topic: [2]StrView = ["switch", "topic"]
+    deckard_ok(repo.as_view(), @to_topic)
+    let build: String = text_of(repo.as_view(), "build")
+    assert build.eq("a file on topic\n"), "the empty build/ became topic's file"
+    let d: String = text_of(repo.as_view(), "d")
+    assert d.eq("d on topic\n"), "d/ and its empty d/sub became topic's file"
+    let clean: String = status_of(repo.as_view())
+    assert clean.is_empty(), "git finds the worktree clean"
+    remove_dir_all(base.as_view())
+    0
+
+# A tracked symlink the move removes is not looked through: a directory of
+# the same name in the other commit is written, whatever the link reached.
+[[test]]
+fn test_switch_does_not_look_through_a_removed_link() -> i32
+    let base: String = fresh_base("linkdir")
+    let repo: String = repo_of(base.as_view())
+    let store: LooseStore = open_store(repo.as_view())
+    var linked: Vec<TreeEntry> = vec_new<TreeEntry>()
+    linked.push(entry(FileMode.Symlink, "docs", blob(@store, "manual")))
+    branch_at_tree(repo.as_view(), "linked", tree(@store, @linked))
+    var inner: Vec<TreeEntry> = vec_new<TreeEntry>()
+    inner.push(entry(FileMode.Regular, "x", blob(@store, "docs x\n")))
+    var dir: Vec<TreeEntry> = vec_new<TreeEntry>()
+    dir.push(entry(FileMode.Directory, "docs", tree(@store, @inner)))
+    branch_at_tree(repo.as_view(), "dir", tree(@store, @dir))
+
+    let to_linked: [2]StrView = ["switch", "linked"]
+    deckard_ok(repo.as_view(), @to_linked)
+    make_dir(path_join(repo.as_view(), "manual").as_view())
+    put(repo.as_view(), "manual/x", "untracked manual\n")
+    let to_dir: [2]StrView = ["switch", "dir"]
+    deckard_ok(repo.as_view(), @to_dir)
+    let x: String = text_of(repo.as_view(), "docs/x")
+    assert x.eq("docs x\n"), "docs is now a directory holding the tree's x"
+    let manual: String = text_of(repo.as_view(), "manual/x")
+    assert manual.eq("untracked manual\n"), "what the link reached is untouched"
+    remove_dir_all(base.as_view())
+    0
+
+# `checkout <rev>` takes any revision, `HEAD~1` included; `checkout HEAD`
+# stays on the branch.
+[[test]]
+fn test_checkout_takes_revision_expressions() -> i32
+    let base: String = fresh_base("revexpr")
+    let repo: String = repo_of(base.as_view())
+    let first: String = rev(repo.as_view(), "HEAD")
+    put(repo.as_view(), "a.txt", "second\n")
+    let add: [2]StrView = ["add", "a.txt"]
+    git_ok(repo.as_view(), @add)
+    let commit: [4]StrView = ["commit", "-q", "-m", "second"]
+    git_ok(repo.as_view(), @commit)
+
+    let stay: [2]StrView = ["checkout", "HEAD"]
+    let stayed: Captured = deckard_ok(repo.as_view(), @stay)
+    assert says(@stayed, "Already on 'main'"), "checkout HEAD keeps the branch"
+    let back: [2]StrView = ["checkout", "HEAD~1"]
+    deckard_ok(repo.as_view(), @back)
+    let head: String = rev(repo.as_view(), "HEAD")
+    assert head.eq(first.as_view()), "HEAD~1 is the first commit"
+    let symbolic: String = head_ref(repo.as_view())
+    assert symbolic.is_empty(), "HEAD is detached"
+    let a: String = text_of(repo.as_view(), "a.txt")
+    assert a.eq("main a\n"), "the first commit's tree is written"
+    remove_dir_all(base.as_view())
+    0
+
+# A symlink in one commit and a directory of the same name in the next: the
+# switch removes the tracked link before it writes through the name, so the
+# file lands in a real directory inside the worktree.
+[[test]]
+fn test_switch_replaces_a_tracked_symlink_with_a_directory() -> i32
+    let base: String = fresh_base("relink")
+    let repo: String = repo_of(base.as_view())
+    let outside: String = path_join(base.as_view(), "outside")
+    let store: LooseStore = open_store(repo.as_view())
+    var linked: Vec<TreeEntry> = vec_new<TreeEntry>()
+    linked.push(entry(FileMode.Symlink, "link", blob(@store, outside.as_view())))
+    branch_at_tree(repo.as_view(), "linked", tree(@store, @linked))
+    var inner: Vec<TreeEntry> = vec_new<TreeEntry>()
+    inner.push(entry(FileMode.Regular, "pwned", blob(@store, PAYLOAD)))
+    var dir: Vec<TreeEntry> = vec_new<TreeEntry>()
+    dir.push(entry(FileMode.Directory, "link", tree(@store, @inner)))
+    branch_at_tree(repo.as_view(), "dir", tree(@store, @dir))
+
+    let to_linked: [2]StrView = ["switch", "linked"]
+    deckard_ok(repo.as_view(), @to_linked)
+    let link: String = path_join(repo.as_view(), "link")
+    assert is_symlink(link.as_view()), "the link is checked out as a link"
+    let to_dir: [2]StrView = ["switch", "dir"]
+    deckard_ok(repo.as_view(), @to_dir)
+    assert not is_symlink(link.as_view()), "the link is gone"
+    assert is_file(path_join(link.as_view(), "pwned").as_view()), "the file is inside the worktree"
+    match list_dir(outside.as_view())
+        Ok(names) =>
+            assert names.len() == 0, "nothing went through the old link"
+        Err(_) =>
+            assert false, "the outside directory lists"
+    remove_dir_all(base.as_view())
+    0
+
+# ============================================================================
+# One hostile tree per checkout CVE class
+# ============================================================================
+
+# `..` would climb out of the worktree into the directory beside it.
+[[test]]
+fn test_checkout_refuses_dot_dot() -> i32
+    let base: String = fresh_base("dotdot")
+    let repo: String = repo_of(base.as_view())
+    let store: LooseStore = open_store(repo.as_view())
+    var inner: Vec<TreeEntry> = vec_new<TreeEntry>()
+    inner.push(entry(FileMode.Executable, "pwned", blob(@store, PAYLOAD)))
+    evil_branch(repo.as_view(), "..", tree(@store, @inner), FileMode.Directory)
+    let c: Captured = switch_evil(base.as_view())
+    refused_cleanly(base.as_view(), @c, "'..' component")
+    remove_dir_all(base.as_view())
+    0
+
+# `.GIT` is `.git` on a case-insensitive filesystem: a hook planted there runs.
+[[test]]
+fn test_checkout_refuses_dot_git_in_another_case() -> i32
+    let base: String = fresh_base("dotGIT")
+    let repo: String = repo_of(base.as_view())
+    let store: LooseStore = open_store(repo.as_view())
+    evil_branch(repo.as_view(), ".GIT", hooks_tree(@store), FileMode.Directory)
+    let c: Captured = switch_evil(base.as_view())
+    refused_cleanly(base.as_view(), @c, "`.git` alias")
+    assert not exists(repo.as_view(), ".GIT"), "no directory named .GIT"
+    remove_dir_all(base.as_view())
+    0
+
+# A fullwidth `.git` is `.git` wherever names are NFKC-folded.
+[[test]]
+fn test_checkout_refuses_fullwidth_dot_git() -> i32
+    let base: String = fresh_base("fullwidth")
+    let repo: String = repo_of(base.as_view())
+    let store: LooseStore = open_store(repo.as_view())
+    evil_branch(repo.as_view(), "．ｇｉｔ", hooks_tree(@store), FileMode.Directory)
+    let c: Captured = switch_evil(base.as_view())
+    refused_cleanly(base.as_view(), @c, "`.git` alias")
+    assert not exists(repo.as_view(), "．ｇｉｔ"), "no fullwidth directory"
+    remove_dir_all(base.as_view())
+    0
+
+# `GIT~1` is the 8.3 short name NTFS gives `.git`.
+[[test]]
+fn test_checkout_refuses_ntfs_short_name() -> i32
+    let base: String = fresh_base("git1")
+    let repo: String = repo_of(base.as_view())
+    let store: LooseStore = open_store(repo.as_view())
+    evil_branch(repo.as_view(), "GIT~1", hooks_tree(@store), FileMode.Directory)
+    let c: Captured = switch_evil(base.as_view())
+    refused_cleanly(base.as_view(), @c, "`.git` alias")
+    assert not exists(repo.as_view(), "GIT~1"), "no short-name directory"
+    remove_dir_all(base.as_view())
+    0
+
+# `.g<U+200C>it` is `.git` on HFS+, which ignores the zero-width non-joiner.
+[[test]]
+fn test_checkout_refuses_hfs_ignorable_dot_git() -> i32
+    let base: String = fresh_base("hfs")
+    let repo: String = repo_of(base.as_view())
+    let store: LooseStore = open_store(repo.as_view())
+    var name: String = string_from(".g")
+    name.push(0xE2)                 # U+200C ZERO WIDTH NON-JOINER
+    name.push(0x80)
+    name.push(0x8C)
+    name.push_str("it")
+    evil_branch(repo.as_view(), name.as_view(), hooks_tree(@store), FileMode.Directory)
+    let c: Captured = switch_evil(base.as_view())
+    refused_cleanly(base.as_view(), @c, "`.git` alias")
+    assert not exists(repo.as_view(), name.as_view()), "no HFS-alias directory"
+    remove_dir_all(base.as_view())
+    0
+
+# `.gitmodules` as a symlink would point git's own reader at any file.
+[[test]]
+fn test_checkout_refuses_symlinked_gitmodules() -> i32
+    let base: String = fresh_base("gitmodules")
+    let repo: String = repo_of(base.as_view())
+    let store: LooseStore = open_store(repo.as_view())
+    let target: ObjectId = blob(@store, "/etc/passwd")
+    evil_branch(repo.as_view(), ".gitmodules", target, FileMode.Symlink)
+    let c: Captured = switch_evil(base.as_view())
+    refused_cleanly(base.as_view(), @c, "`.gitmodules` as a symlink")
+    assert not exists(repo.as_view(), ".gitmodules"), "no link is written"
+    remove_dir_all(base.as_view())
+    0
+
+# A symlink `link` to the outside directory and a directory `link` holding a
+# file, in one tree: writing the file after the link would write through it.
+[[test]]
+fn test_checkout_refuses_symlink_then_write_through() -> i32
+    let base: String = fresh_base("symlink")
+    let repo: String = repo_of(base.as_view())
+    let outside: String = path_join(base.as_view(), "outside")
+    let store: LooseStore = open_store(repo.as_view())
+    var inner: Vec<TreeEntry> = vec_new<TreeEntry>()
+    inner.push(entry(FileMode.Executable, "pwned", blob(@store, PAYLOAD)))
+    var root: Vec<TreeEntry> = vec_new<TreeEntry>()
+    root.push(entry(FileMode.Regular, BENIGN, blob(@store, "benign\n")))
+    root.push(entry(FileMode.Symlink, "link", blob(@store, outside.as_view())))
+    root.push(entry(FileMode.Directory, "link", tree(@store, @inner)))
+    branch_at_tree(repo.as_view(), "evil", tree(@store, @root))
+    let c: Captured = switch_evil(base.as_view())
+    refused_cleanly(base.as_view(), @c, "link")
+    assert not exists(repo.as_view(), "link"), "the link is not written"
+    remove_dir_all(base.as_view())
+    0
+
+# An untracked symlink already in the worktree, and a tree that writes a file
+# under its name: the write must not follow it out.
+[[test]]
+fn test_checkout_refuses_write_through_a_planted_symlink() -> i32
+    let base: String = fresh_base("planted")
+    let repo: String = repo_of(base.as_view())
+    let outside: String = path_join(base.as_view(), "outside")
+    let store: LooseStore = open_store(repo.as_view())
+    var inner: Vec<TreeEntry> = vec_new<TreeEntry>()
+    inner.push(entry(FileMode.Executable, "pwned", blob(@store, PAYLOAD)))
+    evil_branch(repo.as_view(), "link", tree(@store, @inner), FileMode.Directory)
+    let link: String = path_join(repo.as_view(), "link")
+    match symlink(outside.as_view(), link.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the planted symlink is created"
+    let c: Captured = switch_evil(base.as_view())
+    refused_cleanly(base.as_view(), @c, "link")
+    assert is_symlink(link.as_view()), "the untracked link is left alone"
+    remove_dir_all(base.as_view())
+    0

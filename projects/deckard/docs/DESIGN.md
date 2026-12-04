@@ -28,7 +28,7 @@ and exit codes are under `src/`. A package that already does a job keeps it.
 | refs | `lib/refs.ritz` | loose refs, `packed-refs`, `HEAD`, reflogs, name validation | `lib/object` |
 | config | `lib/config.ritz` | `.git/config` and `~/.gitconfig`, includes, comments kept | `ritzlib` |
 | proto | `lib/proto/pktline.ritz`, `v2.ritz`, `fetch.ritz`, `push.ritz` | pkt-line and protocol v2 as a sans-IO state machine | `lib/object`, `lib/pack` |
-| worktree | `lib/worktree.ritz`, `lib/ignore.ritz` | checkout, `.gitignore` layering, path confinement | ritzlib P2 #5199, D1 #5198 |
+| worktree | `lib/checkout.ritz`, `lib/checkout_plan.ritz`, `lib/pathsafe.ritz`, `lib/ignore.ritz` | checkout, `.gitignore` layering, path confinement | ritzlib P2 #5199, D1 #5198 |
 | repo | `lib/repo.ritz` | open/discover a repository and own its stores | every layer above |
 | commands | `src/main.ritz`, `src/cmd_*.ritz`, `src/transport/*.ritz` | argv, wiring, exit codes; HTTP and SSH drivers | `lib/*`, grab #5167, ssh #5136 |
 
@@ -447,17 +447,26 @@ Named caps:
 
 ### Path safety
 
-Checkout turns untrusted tree entries into filesystem writes, so it goes
-through ritzlib P2 #5199 (`ConfinedRoot`), which rejects absolute paths, `..`,
-empty and NUL components, and opens each component with `O_NOFOLLOW` under the
-destination. Deckard passes `.git` and its aliases as the deny list. Each class
-below has a planned test, the real-git CVE classes:
+Checkout turns untrusted tree entries into filesystem writes, so it is two
+steps. `lib/checkout.ritz` first reads the whole tree and refuses it, with
+nothing written, unless every name passes `lib/pathsafe.ritz` under
+`PathPolicy.git_default()` (git's `core.protectNTFS` default: the NTFS and
+HFS+ spellings of `.git` are refused on every host) and each directory lists
+a name once and in git's order; `lib/checkout_plan.ritz` then plans git's
+two-way checkout and refuses a move that would lose a local change or an
+untracked file, or write through a non-directory. It then writes only through ritzlib P2 #5199
+(`ConfinedRoot`), which opens each component with `O_NOFOLLOW` under the
+worktree, so a symlink planted or raced in cannot redirect a write. The
+real-git CVE classes, each with its test (`test/test_checkout_cmd.ritz` for
+the command, `test/test_pathsafe.ritz` for the rule):
 
-| Attack | Rule | Planned test |
+| Attack | Rule | Test |
 |---|---|---|
-| `..` or an absolute path in a tree or submodule name (CVE-2018-11235, CVE-2019-1349) | reject the component before joining; never resolve lexically past the root | `test_checkout_rejects_dotdot`, `test_checkout_rejects_absolute` |
-| `.git` in any case, Unicode form or NTFS 8.3 short name (CVE-2014-9390, CVE-2019-1353, CVE-2021-21300) | deny list compared case-insensitively, after Unicode normalization, and against `git~1`-style aliases | `test_checkout_rejects_git_aliases` |
-| a symlink that points out of the worktree (CVE-2021-21300, CVE-2022-39253) | write symlinks as links and never follow one during checkout; files open with `O_NOFOLLOW` | `test_checkout_does_not_follow_symlink` |
+| `..` or an absolute path in a tree or submodule name (CVE-2018-11235, CVE-2019-1349) | reject the component before joining; never resolve lexically past the root | `test_checkout_refuses_dot_dot`, `test_pathsafe_refuses_absolute` |
+| `.git` in any case, Unicode form or NTFS 8.3 short name (CVE-2014-9390, CVE-2019-1353, CVE-2021-21300) | compared case-insensitively, after Unicode NFKC, and against `git~1`, a trailing `.`/` ` and a `:` stream | `test_checkout_refuses_dot_git_in_another_case`, `test_checkout_refuses_fullwidth_dot_git`, `test_checkout_refuses_ntfs_short_name` |
+| `.git` spelt with a code point HFS+ ignores, such as U+200C (CVE-2014-9390) | the ignorable code points are dropped before the comparison | `test_checkout_refuses_hfs_ignorable_dot_git`, `test_pathsafe_refuses_hfs_ignorable_git` |
+| `.gitmodules`, in any of those spellings, as a symlink (CVE-2018-11235 hardening) | refused for a symlink entry: git reads the file from the worktree | `test_checkout_refuses_symlinked_gitmodules`, `test_pathsafe_refuses_symlinked_gitmodules` |
+| a symlink that points out of the worktree, then a write through it (CVE-2021-21300, CVE-2022-39253) | a name listed twice is refused; a non-directory where a parent goes is refused; every write walks with `O_NOFOLLOW` | `test_checkout_refuses_symlink_then_write_through`, `test_checkout_refuses_write_through_a_planted_symlink` |
 | two entries that collide only by case | reject when `core.ignorecase` is set | `test_checkout_rejects_case_collision` |
 | a repository whose `.git` belongs to another user (CVE-2022-24765) | refuse unless the path is in `safe.directory` | `test_open_rejects_foreign_owner` |
 | a URL, host or ref from a server carrying control bytes (CVE-2020-11008, CVE-2024-52006) | reject control bytes; a credential is read from a helper, never echoed, and a secret is never in an error | `test_url_rejects_control_bytes`, `test_credentials_not_logged` |

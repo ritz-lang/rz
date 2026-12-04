@@ -3690,6 +3690,35 @@ fn save_streamed(path: StrView, first: Span<u8>, rest: Span<u8>) -> Result<(), E
 
 ---
 
+### confined
+
+**Module**: `ritzlib.confined`
+
+Resolve, open and change untrusted relative paths under one directory: an
+archive entry, a checkout, a URL path. A `ConfinedRoot` holds the directory's
+fd and walks every name one component at a time with `openat(2)` and
+`O_NOFOLLOW`, so neither `..` nor a symlink in the tree can carry an
+operation outside it. The root closes when it drops. `remove`, `remove_dir`
+and `symlink` rest on `unlinkat(2)` and `symlinkat(2)`, which Harland answers
+with `Io(NoSys)`.
+
+| Item | Signature | Description |
+|------|-----------|-------------|
+| `confined_root_open` | `fn(root: StrView) -> Result<ConfinedRoot, Errno>` | Open `root` as the directory names resolve under |
+| `confined_root_with_deny` | `fn(root: StrView, deny: Span<StrView>) -> Result<ConfinedRoot, Errno>` | The same, refusing any component in `deny` (borrowed) |
+| `ConfinedRoot.join` | `fn(self: @ConfinedRoot, rel: StrView) -> Result<String, ConfineError>` | The normal relative form, or `Absolute`, `Escape`, `Empty`, `Nul`, `Denied`, `TooLong` |
+| `ConfinedRoot.open_file` | `fn(self: @ConfinedRoot, rel: StrView, flags: i32) -> Result<Fd, ConfineError>` | Open an existing file; `Symlink` for a link at the end |
+| `ConfinedRoot.create` | `fn(self: @ConfinedRoot, rel: StrView, mode: i32) -> Result<Fd, ConfineError>` | Create or truncate for writing |
+| `ConfinedRoot.create_new` | `fn(self: @ConfinedRoot, rel: StrView, mode: i32) -> Result<Fd, ConfineError>` | Create for writing; `Io(Exist)` if the name is taken |
+| `ConfinedRoot.mkdir` | `fn(self: @ConfinedRoot, rel: StrView, mode: i32) -> Result<(), ConfineError>` | Create one directory under an existing parent |
+| `ConfinedRoot.mkdir_all` | `fn(self: @ConfinedRoot, rel: StrView, mode: i32) -> Result<(), ConfineError>` | Create the directory and its missing parents |
+| `ConfinedRoot.remove` | `fn(self: @ConfinedRoot, rel: StrView) -> Result<(), ConfineError>` | Remove a file or symlink (never its target); `Io(NoEnt)`, `Io(IsDir)` |
+| `ConfinedRoot.remove_dir` | `fn(self: @ConfinedRoot, rel: StrView) -> Result<(), ConfineError>` | Remove an empty directory; `Io(NotEmpty)`, `Io(NotDir)` |
+| `ConfinedRoot.symlink` | `fn(self: @ConfinedRoot, rel: StrView, target: StrView) -> Result<(), ConfineError>` | Create a link holding `target`, which is only text; `Nul`, `Empty`, `TooLong`, `Io(Exist)` |
+| `ConfinedRoot.close` | `fn(self: @&ConfinedRoot) -> Result<(), Errno>` | Close early; a second close is a no-op |
+
+---
+
 ### fd
 
 **Module**: `ritzlib.fd`

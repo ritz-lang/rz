@@ -37,6 +37,8 @@
 #
 #     deckard hash-object [-w] <file>   the blob ID, optionally stored loose
 #     deckard cat-file -t|-s|-p <obj>   type, size or pretty content
+#     deckard checkout|switch ...       move HEAD and the worktree, through
+#                                       lib/checkout's confined writes
 #     deckard -C <dir> ...              run as if started in <dir>
 #
 # Packed objects, the index and refs are later milestones (DM2, DM3).

@@ -1,0 +1,427 @@
+# cmd_checkout: `deckard checkout` and `deckard switch`.
+#
+#   checkout <branch>             switch to a branch
+#   checkout <commit>             detach HEAD at a commit
+#   checkout -b <new> [<start>]   create a branch and switch to it
+#   checkout -- <path>...         restore paths from the index
+#   switch <branch>               switch to a branch
+#   switch -c <new> [<start>]     create a branch and switch to it
+#   switch --detach <commit>      detach HEAD at a commit
+#
+# A move between commits reads and checks the new tree (lib.checkout), plans
+# git's two-way checkout against the old one (lib.checkout_plan), and only
+# then removes, clears and writes, in that order, through lib.checkout's
+# confined Worktree, so a refused move changes nothing. This module parses
+# what the move is to, moves the refs and orders the I/O.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.checkout {
+    CheckoutEntry,
+    CheckoutError,
+    Worktree,
+    read_checkout_tree,
+    worktree_open,
+}
+import lib.checkout_plan { MovePlan, PlanError, plan_move }
+import lib.index { Index, IndexEntry, index_new }
+import lib.index_refresh { IndexTimestamp, Refresh, index_timestamp, refresh_index }
+import lib.object.commit { CommitObject }
+import lib.object.id { ObjectId }
+import lib.object.object { Object }
+import lib.object.tree { FileMode }
+import lib.odb.store { ObjectBuf }
+import lib.pathsafe { PathPolicy }
+import lib.refs { HeadValue }
+import lib.refs.error { RefError }
+import lib.refs.name { check_ref_name }
+import lib.worktree_stat { join }
+
+import src.cmd_repo { CtxError, RepoContext, abbreviate, open_context, short_ref_name }
+import src.objects { DbError, Flat, Repo, open_repo }
+
+const HEADS_PREFIX: StrView = "refs/heads/"
+const INDEX_FILE: StrView = "index"
+const HEAD_REV: StrView = "HEAD"
+
+# Why `checkout` or `switch` did not move.
+pub enum CheckoutCmdError
+    Ctx(CtxError)                   # the repository could not be opened
+    Db(DbError)                     # a revision or object could not be read
+    Ref(RefError)                   # a ref could not be read or moved
+    Checkout(CheckoutError)         # the tree was refused or not written
+    Plan(PlanError)                 # the move would lose a change or a file
+    Unmerged(String)                # `checkout --` named a conflicted path
+    BadMode(String, u32)            # the index holds a mode no tree can
+    NoMatch(String)                 # the pathspec matches no index entry
+    NoBranch(String)                # no branch has this name
+    BranchExists(String)            # `-c` named a branch that exists
+    BadBranchName(String)           # not a name git accepts for a branch
+
+impl CheckoutCmdError
+    # One sentence naming the failure, for a command's fatal message.
+    pub fn describe(self: CheckoutCmdError) -> String
+        var out: String = string_new()
+        match self
+            Ctx(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Db(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Ref(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Checkout(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Plan(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Unmerged(path) =>
+                format_into(@&out, "path `{path.as_view()}` is unmerged; resolve the index first")
+            BadMode(path, mode) =>
+                format_into(@&out, "`{path.as_view()}` has mode {mode}, which no tree can hold")
+            NoMatch(path) =>
+                let p: StrView = path.as_view()
+                format_into(@&out, "pathspec `{p}` did not match any file known to deckard")
+            NoBranch(name) =>
+                format_into(@&out, "invalid reference: {name.as_view()}")
+            BranchExists(name) =>
+                format_into(@&out, "a branch named '{name.as_view()}' already exists")
+            BadBranchName(name) =>
+                format_into(@&out, "'{name.as_view()}' is not a valid branch name")
+        out
+
+# Where a checkout or switch is asked to go. The views borrow argv.
+pub enum SwitchTarget
+    Branch(StrView)                         # an existing branch
+    NewBranch(StrView, Option<StrView>)     # a new branch, at a revision or HEAD
+    Detach(StrView)                         # a revision, HEAD detached at it
+    BranchOrCommit(StrView)                 # `checkout <name>`: a branch if one exists
+
+impl SwitchTarget
+    # Move HEAD, the index and the worktree to the target. The Ok value is
+    # the line git prints on stderr for the move.
+    pub fn run(self: SwitchTarget) -> Result<String, CheckoutCmdError>
+        let ctx: RepoContext = match open_context()
+            Ok(value) => value
+            Err(e) => return Err(CheckoutCmdError.Ctx(e))
+        var repo: Repo = match open_repo()
+            Ok(value) => value
+            Err(e) => return Err(CheckoutCmdError.Db(e))
+        match self
+            Branch(name) => switch_branch(@ctx, @&repo, name)
+            NewBranch(name, start) => create_branch(@ctx, @&repo, name, start)
+            Detach(rev) => detach(@ctx, @&repo, rev)
+            BranchOrCommit(name) => branch_or_commit(@ctx, @&repo, name)
+
+# `checkout <name>`: the branch `name` when one exists, the current branch for
+# `HEAD`, and otherwise the commit `name` resolves to, detached. A name that
+# cannot be a branch (`HEAD~1`, `abc^`) is a revision.
+fn branch_or_commit(
+    ctx: @RepoContext,
+    repo: @&Repo,
+    name: StrView
+) -> Result<String, CheckoutCmdError>
+    if name.eq(HEAD_REV)
+        match read_head(repo)?
+            HeadValue.Symbolic(current) =>
+                return switch_branch(ctx, repo, short_ref_name(current.as_view()))
+            HeadValue.Detached(_) => return detach(ctx, repo, name)
+    let ref_name: String = branch_ref(name)
+    match check_ref_name(ref_name.as_view())
+        Ok(_) => pass
+        Err(_) => return detach(ctx, repo, name)
+    match resolve_ref(repo, ref_name.as_view())?
+        Some(_) => switch_branch(ctx, repo, name)
+        None => detach(ctx, repo, name)
+
+# Restore each index path `paths` names (a file, or a directory and all
+# below it) into the worktree. Every pathspec must match and no matched path
+# may be unmerged, or nothing is written. Ok is the number of paths written.
+pub fn restore_paths(paths: [StrView]) -> Result<i64, CheckoutCmdError>
+    let ctx: RepoContext = match open_context()
+        Ok(value) => value
+        Err(e) => return Err(CheckoutCmdError.Ctx(e))
+    var repo: Repo = match open_repo()
+        Ok(value) => value
+        Err(e) => return Err(CheckoutCmdError.Db(e))
+    let worktree: Worktree = open_worktree(@ctx)?
+    let chosen: Vec<CheckoutEntry> = restore_targets(repo.index(), @worktree, paths)?
+
+    var buf: ObjectBuf = ObjectBuf.new()
+    for c in 0..chosen.len()
+        remove_path(@worktree, chosen[c].path.as_view())?
+        write_target(@&repo, @worktree, @chosen[c], @&buf)?
+    var written: HashMap<StrView, bool> = hashmap_new<StrView, bool>()
+    for c in 0..chosen.len()
+        written.insert(chosen[c].path.as_view(), true)
+    var index: Index = index_new(repo.index().version(), repo.kind())
+    var next: i64 = 0
+    for i in 0..repo.index().entry_count()
+        match repo.index().entry(i)
+            Some(entry) =>
+                if written.contains(entry.path.as_view())
+                    index.add(worktree.index_entry(@chosen[next]))
+                    next += 1
+                else
+                    index.add(entry.copy())
+            None => pass
+    save(@ctx, @index)?
+    Ok(chosen.len())
+
+# The index entries `paths` name, in index order, each checked: every
+# pathspec matches, no match is unmerged, and every mode and path is one a
+# tree could hold.
+fn restore_targets(
+    index: @Index,
+    worktree: @Worktree,
+    paths: [StrView]
+) -> Result<Vec<CheckoutEntry>, CheckoutCmdError>
+    var chosen: Vec<CheckoutEntry> = vec_new<CheckoutEntry>()
+    var matched: Vec<bool> = vec_new<bool>()
+    for p in 0..paths.len
+        matched.push(false)
+    for i in 0..index.entry_count()
+        let entry: @IndexEntry = match index.entry(i)
+            Some(value) => value
+            None => break
+        var hit: bool = false
+        for p in 0..paths.len
+            if in_pathspec(entry.path.as_view(), paths[p])
+                matched.set(p, true)
+                hit = true
+        if hit
+            if entry.stage != 0
+                return Err(CheckoutCmdError.Unmerged(string_from(entry.path.as_view())))
+            let target: CheckoutEntry = entry_target(entry)?
+            check_path(worktree, target.path.as_view())?
+            chosen.push(target)
+    for p in 0..paths.len
+        if not matched[p]
+            return Err(CheckoutCmdError.NoMatch(string_from(paths[p])))
+    Ok(chosen)
+
+# True when `path` is the pathspec `spec` or below it.
+fn in_pathspec(path: StrView, spec: StrView) -> bool
+    var dir: StrView = spec
+    while dir.ends_with("/")
+        dir = dir.take(dir.len - 1)
+    if path.eq(dir)
+        return true
+    path.len > dir.len and path.starts_with(dir) and path.get(dir.len) == '/'
+
+# The tree entry an index entry stands for.
+fn entry_target(entry: @IndexEntry) -> Result<CheckoutEntry, CheckoutCmdError>
+    let path: String = string_from(entry.path.as_view())
+    match FileMode.from(entry.stat.mode)
+        Some(mode) => Ok(CheckoutEntry { path: path, mode: mode, id: entry.id })
+        None => Err(CheckoutCmdError.BadMode(path, entry.stat.mode))
+
+fn branch_ref(name: StrView) -> String
+    var out: String = string_from(HEADS_PREFIX)
+    out.push_str(name)
+    out
+
+fn resolve_ref(repo: @&Repo, name: StrView) -> Result<Option<ObjectId>, CheckoutCmdError>
+    match repo.refs.resolve(name)
+        Ok(value) => Ok(value)
+        Err(e) => Err(CheckoutCmdError.Ref(e))
+
+fn read_head(repo: @&Repo) -> Result<HeadValue, CheckoutCmdError>
+    match repo.head.read_head()
+        Ok(value) => Ok(value)
+        Err(e) => Err(CheckoutCmdError.Ref(e))
+
+fn write_head(repo: @&Repo, value: HeadValue) -> Result<(), CheckoutCmdError>
+    match repo.head.write_head(@value)
+        Ok(_) => Ok(())
+        Err(e) => Err(CheckoutCmdError.Ref(e))
+
+# The commit HEAD resolves to; None on an unborn branch.
+fn head_commit(repo: @&Repo) -> Result<Option<ObjectId>, CheckoutCmdError>
+    match read_head(repo)?
+        HeadValue.Detached(id) => Ok(Some(id))
+        HeadValue.Symbolic(name) => resolve_ref(repo, name.as_view())
+
+fn resolve_rev(repo: @&Repo, rev: StrView) -> Result<ObjectId, CheckoutCmdError>
+    match repo.resolve_rev(rev)
+        Ok(id) => Ok(id)
+        Err(e) => Err(CheckoutCmdError.Db(e))
+
+fn switch_branch(ctx: @RepoContext, repo: @&Repo, name: StrView) -> Result<String, CheckoutCmdError>
+    let ref_name: String = branch_ref(name)
+    let target: ObjectId = match resolve_ref(repo, ref_name.as_view())?
+        Some(id) => id
+        None => return Err(CheckoutCmdError.NoBranch(string_from(name)))
+    var line: String = string_new()
+    match read_head(repo)?
+        HeadValue.Symbolic(current) =>
+            if current.as_view().eq(ref_name.as_view())
+                format_into(@&line, "Already on '{name}'\n")
+                return Ok(line)
+        HeadValue.Detached(_) => pass
+    let from: Option<ObjectId> = head_commit(repo)?
+    move_to(ctx, repo, from, target)?
+    write_head(repo, HeadValue.Symbolic(ref_name))?
+    format_into(@&line, "Switched to branch '{name}'\n")
+    Ok(line)
+
+fn create_branch(
+    ctx: @RepoContext,
+    repo: @&Repo,
+    name: StrView,
+    start: Option<StrView>
+) -> Result<String, CheckoutCmdError>
+    let ref_name: String = branch_ref(name)
+    match check_ref_name(ref_name.as_view())
+        Ok(_) => pass
+        Err(_) => return Err(CheckoutCmdError.BadBranchName(string_from(name)))
+    match resolve_ref(repo, ref_name.as_view())?
+        Some(_) => return Err(CheckoutCmdError.BranchExists(string_from(name)))
+        None => pass
+    let from: Option<ObjectId> = head_commit(repo)?
+    let target: Option<ObjectId> = match start
+        Some(rev) => Some(resolve_rev(repo, rev)?)
+        None => from
+    match target
+        Some(id) =>
+            move_to(ctx, repo, from, id)?
+            match repo.refs.update(ref_name.as_view(), id, None, None)
+                Ok(_) => pass
+                Err(e) => return Err(CheckoutCmdError.Ref(e))
+        None => pass
+    write_head(repo, HeadValue.Symbolic(ref_name))?
+    var line: String = string_new()
+    format_into(@&line, "Switched to a new branch '{name}'\n")
+    Ok(line)
+
+fn detach(ctx: @RepoContext, repo: @&Repo, rev: StrView) -> Result<String, CheckoutCmdError>
+    let target: ObjectId = resolve_rev(repo, rev)?
+    let from: Option<ObjectId> = head_commit(repo)?
+    move_to(ctx, repo, from, target)?
+    write_head(repo, HeadValue.Detached(target))?
+    var buf: ObjectBuf = ObjectBuf.new()
+    let commit: CommitObject = match repo.commit(target, @&buf)
+        Ok(value) => value
+        Err(e) => return Err(CheckoutCmdError.Db(e))
+    let short: String = abbreviate(target, repo.abbrev())
+    let message: StrView = commit.message()
+    let subject: StrView = message.take(message.find_byte('\n'))
+    var line: String = string_new()
+    format_into(@&line, "HEAD is now at {short.as_view()} {subject}\n")
+    Ok(line)
+
+# The files a commit records: its tree, flattened. None is the empty tree of
+# an unborn branch.
+fn commit_files(
+    repo: @&Repo,
+    commit: Option<ObjectId>
+) -> Result<Vec<CheckoutEntry>, CheckoutCmdError>
+    var out: Vec<CheckoutEntry> = vec_new<CheckoutEntry>()
+    let id: ObjectId = match commit
+        Some(value) => value
+        None => return Ok(out)
+    var buf: ObjectBuf = ObjectBuf.new()
+    let parsed: CommitObject = match repo.commit(id, @&buf)
+        Ok(value) => value
+        Err(e) => return Err(CheckoutCmdError.Db(e))
+    let files: Vec<Flat> = match repo.flatten(parsed.tree(), "")
+        Ok(value) => value
+        Err(e) => return Err(CheckoutCmdError.Db(e))
+    for i in 0..files.len()
+        let file: @Flat = @files[i]
+        out.push(CheckoutEntry { path: string_from(file.path.as_view()), mode: file.mode, id: file.id })
+    Ok(out)
+
+# Move the worktree and index from commit `from` to commit `to`, or refuse
+# with nothing written. HEAD is the caller's to move.
+fn move_to(
+    ctx: @RepoContext,
+    repo: @&Repo,
+    from: Option<ObjectId>,
+    to: ObjectId
+) -> Result<(), CheckoutCmdError>
+    let policy: PathPolicy = PathPolicy.git_default()
+    var buf: ObjectBuf = ObjectBuf.new()
+    let commit: CommitObject = match repo.commit(to, @&buf)
+        Ok(value) => value
+        Err(e) => return Err(CheckoutCmdError.Db(e))
+    let new: Vec<CheckoutEntry> = match read_checkout_tree(
+            @repo.objects, repo.kind(), commit.tree(), @policy)
+        Ok(value) => value
+        Err(e) => return Err(CheckoutCmdError.Checkout(e))
+    let old: Vec<CheckoutEntry> = commit_files(repo, from)?
+    let refresh: Refresh = refresh_index(repo.index(), ctx.worktree(), stamp(ctx))
+    let worktree: Worktree = open_worktree(ctx)?
+    let plan: MovePlan = match plan_move(@worktree, @refresh, @old, @new)
+        Ok(value) => value
+        Err(e) => return Err(CheckoutCmdError.Plan(e))
+
+    for at in 0..plan.removals.len()
+        let r: i64 = plan.removals[at]
+        remove_path(@worktree, old[r].path.as_view())?
+    for at in 0..plan.clears.len()
+        let c: i64 = plan.clears[at]
+        match worktree.remove_empty_tree(new[c].path.as_view())
+            Ok(_) => pass
+            Err(e) => return Err(CheckoutCmdError.Checkout(e))
+    for at in 0..plan.writes.len()
+        let w: i64 = plan.writes[at]
+        write_target(repo, @worktree, @new[w], @&buf)?
+    let index: Index = plan.next_index(@worktree, @refresh, @old, @new)
+    save(ctx, @index)
+
+# Write `target` from its blob. A gitlink is an empty directory: its commit
+# lives in another repository.
+fn write_target(
+    repo: @&Repo,
+    worktree: @Worktree,
+    target: @CheckoutEntry,
+    buf: @&ObjectBuf
+) -> Result<(), CheckoutCmdError>
+    var written: Result<(), CheckoutError> = Ok(())
+    if target.mode == FileMode.Submodule
+        written = worktree.write(target, "".as_bytes())
+    else
+        let blob: Object = match repo.blob(target.id, buf)
+            Ok(value) => value
+            Err(e) => return Err(CheckoutCmdError.Db(e))
+        written = worktree.write(target, blob.body())
+    match written
+        Ok(_) => Ok(())
+        Err(e) => Err(CheckoutCmdError.Checkout(e))
+
+fn remove_path(worktree: @Worktree, path: StrView) -> Result<(), CheckoutCmdError>
+    match worktree.remove(path)
+        Ok(_) => Ok(())
+        Err(e) => Err(CheckoutCmdError.Checkout(e))
+
+fn check_path(worktree: @Worktree, path: StrView) -> Result<(), CheckoutCmdError>
+    match worktree.check_path(path)
+        Ok(_) => Ok(())
+        Err(e) => Err(CheckoutCmdError.Checkout(e))
+
+fn open_worktree(ctx: @RepoContext) -> Result<Worktree, CheckoutCmdError>
+    match worktree_open(ctx.worktree(), PathPolicy.git_default())
+        Ok(value) => Ok(value)
+        Err(e) => Err(CheckoutCmdError.Checkout(e))
+
+# The index file's own time, for refresh's racy check; zero when there is no
+# index file yet.
+fn stamp(ctx: @RepoContext) -> IndexTimestamp
+    let path: String = join(ctx.git_dir(), INDEX_FILE)
+    match index_timestamp(path.as_view())
+        Ok(value) => value
+        Err(_) => IndexTimestamp.from_time(0)
+
+fn save(ctx: @RepoContext, index: @Index) -> Result<(), CheckoutCmdError>
+    match ctx.save_index(index)
+        Ok(_) => Ok(())
+        Err(e) => Err(CheckoutCmdError.Ctx(e))

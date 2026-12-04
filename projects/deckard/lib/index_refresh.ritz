@@ -22,7 +22,7 @@
 
 import cryptosec.sha1 { Sha1Plain }
 import cryptosec.sha256 { Sha256 }
-import lib.index { Index, IndexEntry, index_entry_new, index_new }
+import lib.index { Index, IndexEntry, index_entry_new, index_new, index_size }
 import lib.object.id { HashKind, ObjectId }
 import lib.worktree_stat { FileStat, file_mtime, file_stat, join, read_content }
 import ritzlib.errno { Errno }
@@ -186,15 +186,6 @@ fn content_matches(entry: @IndexEntry, path: StrView) -> Option<bool>
     let computed: ObjectId = blob_id(entry.id.kind(), span_from_strview(content.as_view()))
     Some(entry.id.same(computed))
 
-# The size field git records for `size`: a size that truncates to zero but is
-# not zero becomes 0x80000000, so a 4 GiB file is not mistaken for a racily
-# clean (zero-size) entry.
-fn index_size(size: i64) -> u32
-    let low: u32 = size as u32
-    if low == 0 and size != 0
-        return 0x80000000
-    low
-
 # True when an entry's cached stat differs from the file's, in any field the
 # oracle build compares: the two timestamps by whole second (it has no
 # nanosecond comparison), the owner, the inode and the size. The device is
@@ -234,36 +225,18 @@ fn is_link(mode: u32) -> bool
 fn is_gitlink(mode: u32) -> bool
     (mode & GIT_TYPE_MASK) == GIT_TYPE_GITLINK
 
-# A copy of `entry` that owns its path.
-fn copy_entry(entry: @IndexEntry) -> IndexEntry
-    var out: IndexEntry = index_entry_new(entry.path.as_view(), entry.id, entry.stat.mode)
-    out.stat = entry.stat
-    out.stage = entry.stage
-    out.assume_valid = entry.assume_valid
-    out.skip_worktree = entry.skip_worktree
-    out.intent_to_add = entry.intent_to_add
-    out
-
 # A copy of `entry` whose cached size is zero: git's smudge for a racily
 # clean entry whose content differs, so a later refresh re-checks it.
 fn smudged_entry(entry: @IndexEntry) -> IndexEntry
-    var out: IndexEntry = copy_entry(entry)
+    var out: IndexEntry = entry.copy()
     out.stat.size = 0
     out
 
 # A copy of `entry` whose stat cache is the file's current one. The mode is
 # kept: a mode change is a modification, not a refresh.
 fn refreshed_entry(entry: @IndexEntry, st: @FileStat) -> IndexEntry
-    var out: IndexEntry = copy_entry(entry)
-    out.stat.ctime_s = st.ctime_s
-    out.stat.ctime_ns = st.ctime_ns
-    out.stat.mtime_s = st.mtime_s
-    out.stat.mtime_ns = st.mtime_ns
-    out.stat.dev = st.dev
-    out.stat.ino = st.ino
-    out.stat.uid = st.uid
-    out.stat.gid = st.gid
-    out.stat.size = index_size(st.size)
+    var out: IndexEntry = entry.copy()
+    out.set_stat(st)
     out
 
 fn record(
@@ -286,13 +259,13 @@ fn refresh_one(
     outcomes: @&Vec<RefreshOutcome>
 )
     if entry.stage != 0
-        record(out, outcomes, copy_entry(entry), RefreshOutcome.Unmerged)
+        record(out, outcomes, entry.copy(), RefreshOutcome.Unmerged)
         return
     if entry.skip_worktree
-        record(out, outcomes, copy_entry(entry), RefreshOutcome.SkipWorktree)
+        record(out, outcomes, entry.copy(), RefreshOutcome.SkipWorktree)
         return
     if entry.assume_valid
-        record(out, outcomes, copy_entry(entry), RefreshOutcome.AssumeUnchanged)
+        record(out, outcomes, entry.copy(), RefreshOutcome.AssumeUnchanged)
         return
     let path: String = join(root, entry.path.as_view())
     let st: FileStat = match file_stat(path.as_view())
@@ -301,28 +274,28 @@ fn refresh_one(
             let missing: RefreshOutcome = match e
                 NoEnt => RefreshOutcome.Missing
                 _ => RefreshOutcome.Unreadable
-            record(out, outcomes, copy_entry(entry), missing)
+            record(out, outcomes, entry.copy(), missing)
             return
     if entry.intent_to_add
-        record(out, outcomes, copy_entry(entry), RefreshOutcome.IntentToAdd)
+        record(out, outcomes, entry.copy(), RefreshOutcome.IntentToAdd)
         return
     if not type_matches(entry.stat.mode, st.mode)
-        record(out, outcomes, copy_entry(entry), RefreshOutcome.Modified)
+        record(out, outcomes, entry.copy(), RefreshOutcome.Modified)
         return
     if is_regular(entry.stat.mode) and not exec_matches(entry.stat.mode, st.mode)
-        record(out, outcomes, copy_entry(entry), RefreshOutcome.Modified)
+        record(out, outcomes, entry.copy(), RefreshOutcome.Modified)
         return
     if is_gitlink(entry.stat.mode)
-        record(out, outcomes, copy_entry(entry), RefreshOutcome.UpToDate)
+        record(out, outcomes, entry.copy(), RefreshOutcome.UpToDate)
         return
     let changed: bool = stat_differs(entry, @st)
     let racy: bool = stamp.is_racy(entry)
     if not changed and not racy
-        record(out, outcomes, copy_entry(entry), RefreshOutcome.UpToDate)
+        record(out, outcomes, entry.copy(), RefreshOutcome.UpToDate)
         return
     # A different size is a changed blob; git does not read the file for it.
     if entry.stat.size != index_size(st.size)
-        record(out, outcomes, copy_entry(entry), RefreshOutcome.Modified)
+        record(out, outcomes, entry.copy(), RefreshOutcome.Modified)
         return
     # A racy entry whose stat still matches the file is smudged when the index
     # is written: its cached size becomes zero, so the next refresh cannot be
@@ -334,13 +307,13 @@ fn refresh_one(
                 if smudge
                     record(out, outcomes, smudged_entry(entry), RefreshOutcome.Modified)
                 else
-                    record(out, outcomes, copy_entry(entry), RefreshOutcome.Modified)
+                    record(out, outcomes, entry.copy(), RefreshOutcome.Modified)
             else if changed
                 record(out, outcomes, refreshed_entry(entry, @st), RefreshOutcome.Refreshed)
             else
-                record(out, outcomes, copy_entry(entry), RefreshOutcome.UpToDate)
+                record(out, outcomes, entry.copy(), RefreshOutcome.UpToDate)
         None =>
             if smudge
                 record(out, outcomes, smudged_entry(entry), RefreshOutcome.Unreadable)
             else
-                record(out, outcomes, copy_entry(entry), RefreshOutcome.Unreadable)
+                record(out, outcomes, entry.copy(), RefreshOutcome.Unreadable)

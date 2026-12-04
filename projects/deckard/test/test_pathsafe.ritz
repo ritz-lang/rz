@@ -10,6 +10,7 @@ import lib.pathsafe {
     PathPolicy,
     check_checkout_target,
     check_index_path,
+    check_symlink_entry,
     check_tree_entry,
 }
 import ritzlib.result { Result }
@@ -139,6 +140,92 @@ fn test_pathsafe_refuses_symlink_escape() -> i32
     refused(check_checkout_target("/work", "/work/a/../../etc", @posix), "'..' component")
     assert check_checkout_target("/work", "/work/src/a.txt", @posix).is_ok(), "inside the root"
     assert check_checkout_target("/work/", "/work/src/a.txt", @posix).is_ok(), "root slash"
+    0
+
+# `text` with the three-byte UTF-8 form of `cp` (U+0800..U+FFFF) inserted at
+# byte `at`: an invisible code point, spelt out rather than pasted in.
+[[test_helper]]
+fn with_code_point(text: StrView, at: i64, cp: u32) -> String
+    var out: String = string_from(text.take(at))
+    out.push((0xE0 | (cp >> 12)) as u8)
+    out.push((0x80 | ((cp >> 6) & 0x3F)) as u8)
+    out.push((0x80 | (cp & 0x3F)) as u8)
+    out.push_str(text.skip(at))
+    out
+
+# HFS+ ignores the zero-width joiners, the direction marks and the byte-order
+# mark when it compares names, so each of them inside `.git` names `.git`
+# there. Every policy refuses them: no other name has a use for them.
+[[test]]
+fn test_pathsafe_refuses_hfs_ignorable_git() -> i32
+    let posix: PathPolicy = PathPolicy.posix()
+    let ignorable: [16]u32 = [
+        0x200C, 0x200D, 0x200E, 0x200F,
+        0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
+        0x206A, 0x206B, 0x206C, 0x206D, 0x206E, 0x206F,
+        0xFEFF
+    ]
+    for i in 0..16
+        for at in 0..5
+            let name: String = with_code_point(".git", at, ignorable[i])
+            refused(check_tree_entry(name.as_view(), @posix), "`.git` alias")
+    let upper: String = with_code_point(".GIT", 2, 0x200C)
+    refused(check_tree_entry(upper.as_view(), @posix), "`.git` alias")
+    let path: String = with_code_point("sub/.git/config", 6, 0xFEFF)
+    refused(check_index_path(path.as_view(), @posix), "`.git` alias")
+    0
+
+# Only the ignorable code points are dropped: a zero-width space is visible
+# to HFS+, and an ignorable inside any other name leaves that name alone.
+[[test]]
+fn test_pathsafe_accepts_other_invisible_names() -> i32
+    let posix: PathPolicy = PathPolicy.posix()
+    let space: String = with_code_point(".git", 2, 0x200B)
+    assert check_tree_entry(space.as_view(), @posix).is_ok(), "U+200B is not ignorable"
+    let joined: String = with_code_point("ab", 1, 0x200D)
+    assert check_tree_entry(joined.as_view(), @posix).is_ok(), "a joiner elsewhere"
+    0
+
+# git's default on every host (core.protectNTFS): the NTFS spellings of
+# `.git` are refused, while names only Windows folds stay legal.
+[[test]]
+fn test_pathsafe_git_default_refuses_ntfs_git_aliases() -> i32
+    let policy: PathPolicy = PathPolicy.git_default()
+    refused(check_tree_entry("GIT~1", @policy), "`.git` alias")
+    refused(check_tree_entry("git~1", @policy), "`.git` alias")
+    refused(check_tree_entry(".git.", @policy), "`.git` alias")
+    refused(check_tree_entry(".git ", @policy), "`.git` alias")
+    refused(check_tree_entry(".git::$INDEX_ALLOCATION", @policy), "`.git` alias")
+    refused(check_index_path("a/GIT~1/hooks/post-checkout", @policy), "`.git` alias")
+    refused(check_tree_entry("．ＧＩＴ", @policy), "`.git` alias")
+    assert check_tree_entry("a.", @policy).is_ok(), "a trailing dot elsewhere"
+    assert check_tree_entry("a:b", @policy).is_ok(), "a colon elsewhere"
+    assert check_tree_entry("git~2", @policy).is_ok(), "another short name"
+    0
+
+# git reads `.gitmodules` from the worktree, so a symlink by that name (in any
+# spelling a filesystem folds onto it) would let a tree point git's reader at
+# any file. A regular `.gitmodules`, or a link by another name, is fine.
+[[test]]
+fn test_pathsafe_refuses_symlinked_gitmodules() -> i32
+    let policy: PathPolicy = PathPolicy.git_default()
+    let why: StrView = "`.gitmodules` as a symlink"
+    refused(check_symlink_entry(".gitmodules", @policy), why)
+    refused(check_symlink_entry(".GitModules", @policy), why)
+    refused(check_symlink_entry("GITMOD~1", @policy), why)
+    refused(check_symlink_entry("gitmod~4", @policy), why)
+    refused(check_symlink_entry("GI7EBA~1", @policy), why)
+    refused(check_symlink_entry("gi7eba~9", @policy), why)
+    assert check_symlink_entry("gitmod~5", @policy).is_ok(), "NTFS stops at ~4 before hashing"
+    assert check_symlink_entry("gi7eba~0", @policy).is_ok(), "no short name ends in ~0"
+    refused(check_symlink_entry(".gitmodules ", @policy), why)
+    let hidden: String = with_code_point(".gitmodules", 4, 0x200D)
+    refused(check_symlink_entry(hidden.as_view(), @policy), why)
+    refused(check_symlink_entry("．ｇｉｔｍｏｄｕｌｅｓ", @policy), why)
+    assert check_symlink_entry("gitmodules", @policy).is_ok(), "no leading dot"
+    assert check_symlink_entry("link", @policy).is_ok(), "another link"
+    let posix: PathPolicy = PathPolicy.posix()
+    assert check_symlink_entry("GITMOD~1", @posix).is_ok(), "a short name only NTFS folds"
     0
 
 # An ordinary deep path and a Unicode name are accepted.

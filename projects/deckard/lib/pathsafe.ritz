@@ -8,16 +8,19 @@
 # already-resolved real path with the worktree root; the caller does the
 # `realpath(2)`.
 #
-# `.git` is matched after Unicode NFKC and ASCII case folding. The Windows-only
-# aliases — a trailing `.` or ` `, a `:` alternate data stream, a `\`
-# separator, and the 8.3 short name `git~1` — are refused when the policy is
-# Windows. `PathPolicy` chooses the filesystem whose naming rules apply, so a
+# `.git` (and, for a symlink, `.gitmodules`) is matched after dropping the
+# code points HFS+ ignores, Unicode NFKC and ASCII case folding. The NTFS spellings of `.git` — the 8.3 short name
+# `git~1`, a trailing `.` or ` `, a `:` stream suffix — are refused when the
+# policy protects NTFS, and the Windows-only names (any trailing `.` or ` `, a
+# `:` alternate data stream, a `\` separator) when the policy is Windows.
+# `PathPolicy` chooses the filesystems whose naming rules apply, so a
 # repository may be checked once for every filesystem it is checked out on.
 
 import ritzlib.result { Result }
-import ritzlib.string { String }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.unicode_normalization { nfkc }
+import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
 
 # The longest a tree path may be before it reaches the filesystem.
 const MAX_PATH_BYTES: i64 = 4096
@@ -27,22 +30,30 @@ const MAX_NAME_BYTES: i64 = 255
 # The largest ASCII byte; every larger byte starts a multi-byte UTF-8 unit.
 const ASCII_MAX: u8 = 0x7F
 
-# Which filesystem's naming rules a check applies.
+# Which filesystems' naming rules a check applies.
 pub struct PathPolicy
-    windows: bool       # also refuse the aliases NTFS folds onto another name
+    windows: bool           # refuse every name NTFS folds onto another
+    ntfs_git_aliases: bool  # refuse what NTFS folds onto `.git` (`.gitmodules`)
 
 impl PathPolicy
-    # POSIX rules: names are distinct except for `.git` in a case or
-    # compatibility form. A trailing dot or space and a `:` are ordinary
-    # characters here.
+    # POSIX rules: names are distinct except for `.git` in a case,
+    # compatibility or HFS+-ignorable form. A trailing dot or space, a `:`
+    # and `git~1` are ordinary names here.
     pub fn posix() -> PathPolicy
-        PathPolicy { windows: false }
+        PathPolicy { windows: false, ntfs_git_aliases: false }
 
     # Windows rules: also refuse a trailing `.` or ` `, a `:` alternate data
     # stream, a `\` separator, and the 8.3 short name `git~1`, each of which
     # names something other than what it appears to.
     pub fn windows() -> PathPolicy
-        PathPolicy { windows: true }
+        PathPolicy { windows: true, ntfs_git_aliases: true }
+
+    # What git checks by default on any host (core.protectNTFS): POSIX rules,
+    # plus every NTFS spelling of `.git`, because a worktree written here may
+    # be shared with or copied to NTFS. Other names Windows would fold stay
+    # legal. Checkout applies this policy.
+    pub fn git_default() -> PathPolicy
+        PathPolicy { windows: false, ntfs_git_aliases: true }
 
 # Why a path was refused. The caller already holds the path, so a variant
 # carries no text; `reason` gives the words to report.
@@ -60,6 +71,7 @@ pub enum PathError
     NameTooLong         # a component longer than NAME_MAX
     PathTooLong         # a path longer than PATH_MAX
     SymlinkEscape       # a resolved target outside the root
+    GitmodulesSymlink   # `.gitmodules`, or an alias of it, as a symlink
 
 impl PathError
     # The reason, for a user-facing message.
@@ -78,6 +90,7 @@ impl PathError
             NameTooLong => "name longer than NAME_MAX"
             PathTooLong => "path longer than PATH_MAX"
             SymlinkEscape => "symlink target outside the root"
+            GitmodulesSymlink => "`.gitmodules` as a symlink"
 
 # One tree entry name: the name git stores in a tree, which is one component.
 # Refuses a '/' (an entry is never a path), a NUL, and every component rule.
@@ -86,6 +99,15 @@ pub fn check_tree_entry(name: StrView, policy: @PathPolicy) -> Result<(), PathEr
     if name.find_byte('/') < name.len
         return Err(PathError.Separator)
     check_component(name, policy)
+
+# A tree entry that is a symlink: git reads `.gitmodules` from the worktree,
+# so a link by that name, in any spelling the policy folds onto it, would
+# point git's reader at a file of the tree's choosing. Call it beside
+# `check_tree_entry` for an entry whose mode is a symlink.
+pub fn check_symlink_entry(name: StrView, policy: @PathPolicy) -> Result<(), PathError>
+    if is_alias_of(name, gitmodules_name(), policy)
+        return Err(PathError.GitmodulesSymlink)
+    Ok(())
 
 # A worktree-relative index path: `/`-separated components, each a tree entry.
 # Refuses a leading '/', an empty path, a trailing or doubled '/', and every
@@ -175,14 +197,54 @@ fn check_component(component: StrView, policy: @PathPolicy) -> Result<(), PathEr
             return Err(PathError.AlternateSeparator)
     Ok(())
 
-# True when `component` names the `.git` directory. A non-ASCII name is first
-# folded with NFKC, which maps a compatibility form (fullwidth, ...) to the
-# ASCII it stands for; the result is compared as ASCII, case-insensitively.
+# A dot-file git protects, with the 8.3 short names NTFS can give it:
+# `<stem>~1` up to `<stem>~<stem_max>`, then `<hashed>~1` to `<hashed>~9`.
+struct DotName
+    dotted: StrView         # the name itself
+    stem: StrView           # the first letters of its short names
+    stem_max: u8            # the last `~N` digit NTFS uses with the stem
+    hashed: StrView         # the hashed short-name prefix; "" for none
+
+fn git_name() -> DotName
+    DotName { dotted: ".git", stem: "git", stem_max: '1', hashed: "" }
+
+fn gitmodules_name() -> DotName
+    DotName { dotted: ".gitmodules", stem: "gitmod", stem_max: '4', hashed: "gi7eba" }
+
 fn is_git_alias(component: StrView, policy: @PathPolicy) -> bool
+    is_alias_of(component, git_name(), policy)
+
+# True when `component` names the dot-file `name`. A non-ASCII name first
+# loses the code points HFS+ ignores, then is folded with NFKC, which maps a
+# compatibility form (fullwidth, ...) to the ASCII it stands for; the result
+# is compared as ASCII, case-insensitively.
+fn is_alias_of(component: StrView, name: DotName, policy: @PathPolicy) -> bool
     if is_ascii(component)
-        return name_is_git_alias(component, policy)
-    let folded: String = nfkc(component)
-    name_is_git_alias(folded.as_view(), policy)
+        return name_is_alias(component, @name, policy)
+    let visible: String = without_hfs_ignorable(component)
+    let folded: String = nfkc(visible.as_view())
+    name_is_alias(folded.as_view(), @name, policy)
+
+# `text` without the code points HFS+ drops when it compares names: the
+# zero-width non-joiner and joiner, the direction marks and embeddings, the
+# deprecated format characters and the byte-order mark. A malformed byte is
+# kept as it is.
+fn without_hfs_ignorable(text: StrView) -> String
+    let bytes: [u8] = text.as_bytes()
+    var out: String = string_new()
+    var at: i64 = 0
+    while at < bytes.len
+        let unit: Utf8Unit = utf8_unit_at(bytes, at)
+        if not is_hfs_ignorable(unit.cp)
+            out.push_str(text.slice(at, at + unit.len))
+        at += unit.len
+    out
+
+fn is_hfs_ignorable(cp: u32) -> bool
+    let joiners_and_marks: bool = cp >= 0x200C and cp <= 0x200F
+    let embeddings: bool = cp >= 0x202A and cp <= 0x202E
+    let deprecated_formats: bool = cp >= 0x206A and cp <= 0x206F
+    joiners_and_marks or embeddings or deprecated_formats or cp == 0xFEFF
 
 fn is_ascii(text: StrView) -> bool
     for i in 0..text.len
@@ -190,11 +252,15 @@ fn is_ascii(text: StrView) -> bool
             return false
     true
 
-# `name`, with Windows' trailing dots and spaces removed, is `.git` in some
-# case; on Windows also its 8.3 short name.
-fn name_is_git_alias(name: StrView, policy: @PathPolicy) -> bool
+# `name` is `dot.dotted` in some case. Under NTFS protection, also once a
+# `:` stream suffix and trailing dots and spaces are removed, and as one of
+# its 8.3 short names or `<dotted>~1`. Windows rules keep the `:` for the
+# stream check, which names it.
+fn name_is_alias(name: StrView, dot: @DotName, policy: @PathPolicy) -> bool
     var end: i64 = name.len
-    if policy.windows
+    if policy.ntfs_git_aliases
+        if not policy.windows
+            end = name.find_byte(':')
         while end > 0
             let c: u8 = name.get(end - 1)
             if c == '.' or c == ' '
@@ -202,12 +268,20 @@ fn name_is_git_alias(name: StrView, policy: @PathPolicy) -> bool
             else
                 break
     let trimmed: StrView = name.take(end)
-    if eq_ignore_ascii_case(trimmed, ".git")
+    if eq_ignore_ascii_case(trimmed, dot.dotted)
         return true
-    if policy.windows
-        if eq_ignore_ascii_case(trimmed, "git~1") or eq_ignore_ascii_case(trimmed, ".git~1")
-            return true
-    false
+    if not policy.ntfs_git_aliases
+        return false
+    if is_short_name(trimmed, dot.stem, dot.stem_max) or is_short_name(trimmed, dot.dotted, '1')
+        return true
+    not dot.hashed.is_empty() and is_short_name(trimmed, dot.hashed, '9')
+
+# `name` is `<stem>~N`, in any case, with N a digit from 1 to `max`.
+fn is_short_name(name: StrView, stem: StrView, max: u8) -> bool
+    if name.len != stem.len + 2 or name.get(stem.len) != '~'
+        return false
+    let digit: u8 = name.get(stem.len + 1)
+    digit >= '1' and digit <= max and eq_ignore_ascii_case(name.take(stem.len), stem)
 
 fn eq_ignore_ascii_case(a: StrView, b: StrView) -> bool
     if a.len != b.len

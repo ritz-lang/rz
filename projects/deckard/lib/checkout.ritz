@@ -1,0 +1,336 @@
+# checkout: a commit's tree, checked and then written into a worktree.
+#
+# A tree is untrusted input: it may come from any repository, and git itself
+# refuses to write some trees that parse. Checkout therefore happens in two
+# steps. `read_checkout_tree` reads the whole tree and refuses it, before
+# anything is written, unless every entry name passes `check_tree_entry`
+# (and a symlink's `check_symlink_entry`), every path passes
+# `check_index_path`, and each directory lists its names once and in git's
+# order. `Worktree` then writes only through a `ConfinedRoot`, which walks
+# each path one component at a time without following a symlink, so a link
+# already on disk, planted or raced in, cannot carry a write out of the
+# worktree (DESIGN.md §4.4).
+
+import ritzlib.cmp { Ordering }
+import ritzlib.confined { ConfineError, ConfinedRoot, confined_root_open }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.fs { list_dir }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.index { IndexEntry, index_entry_new }
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { Object, ObjectError, ObjectKind }
+import lib.object.tree { FileMode, Tree, TreeEntry, parse_tree }
+import lib.odb.db { ObjectDb }
+import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+import lib.pathsafe {
+    PathError,
+    PathPolicy,
+    check_index_path,
+    check_symlink_entry,
+    check_tree_entry,
+}
+import lib.worktree_stat { FileStat, file_stat, join }
+
+const DIR_MODE: i32 = 493           # 0755
+const FILE_MODE: i32 = 420          # 0644
+const EXEC_MODE: i32 = 493          # 0755
+# The file-type bits of a kernel st_mode, and a directory's.
+const ST_TYPE_MASK: i32 = 0xF000
+const ST_TYPE_DIR: i32 = 0x4000
+
+# Why a checkout refused a tree or could not write it. Each path is the
+# worktree-relative path the failure is about.
+pub enum CheckoutError
+    Unsafe(String, PathError)       # pathsafe refused the path
+    Duplicate(String)               # a directory lists the name twice
+    Unsorted(String)                # a directory's names are out of git's order
+    Odb(OdbError)                   # an object could not be read
+    Object(ObjectError)             # a tree did not parse
+    WrongKind(String, ObjectKind)   # an entry names an object of another kind
+    Root(Errno)                     # the worktree directory could not be opened
+    Write(String, ConfineError)     # the worktree refused a write or removal
+
+impl CheckoutError
+    # One sentence naming the failure, for a command's fatal message.
+    pub fn describe(self: CheckoutError) -> String
+        var out: String = string_new()
+        match self
+            Unsafe(path, why) =>
+                refusal(@&out, path.as_view(), why.reason())
+            Duplicate(path) =>
+                refusal(@&out, path.as_view(), "the tree names it twice")
+            Unsorted(path) =>
+                refusal(@&out, path.as_view(), "the tree is not sorted")
+            Odb(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Object(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            WrongKind(path, kind) =>
+                format_into(@&out, "`{path.as_view()}` names a {kind.name()}")
+            Root(e) =>
+                format_into(@&out, "cannot open the worktree: {e.message()}")
+            Write(path, e) =>
+                let why: StrView = confine_reason(e)
+                format_into(@&out, "cannot write `{path.as_view()}`: {why}")
+        out
+
+fn refusal(out: @&String, path: StrView, why: StrView)
+    format_into(out, "refusing to check out `{path}`: {why}")
+
+# What a ConfineError means for a worktree path, in words.
+fn confine_reason(e: ConfineError) -> StrView
+    match e
+        Absolute => "absolute path"
+        Escape => "'..' component"
+        Empty => "empty path component"
+        Nul => "NUL byte in path"
+        Denied => "refused name"
+        Symlink => "a symlink is in the way"
+        TooLong => "path longer than PATH_MAX"
+        NoMem => "out of memory"
+        Io(err) => err.message()
+
+# One path a checkout writes: a file, an executable, a symlink or a gitlink.
+pub struct CheckoutEntry
+    path: String
+    mode: FileMode
+    id: ObjectId
+
+# Every non-directory entry of `tree_id`, with its full path, in git's order
+# (which is the index's). Err refuses the whole tree at the first entry that
+# fails a check; nothing is written either way.
+pub fn read_checkout_tree(
+    db: @ObjectDb,
+    kind: HashKind,
+    tree_id: ObjectId,
+    policy: @PathPolicy
+) -> Result<Vec<CheckoutEntry>, CheckoutError>
+    var out: Vec<CheckoutEntry> = vec_new<CheckoutEntry>()
+    read_tree_into(db, kind, tree_id, "", policy, @&out)?
+    Ok(out)
+
+# Check and flatten one tree below `prefix` ("" at the root).
+fn read_tree_into(
+    db: @ObjectDb,
+    kind: HashKind,
+    tree_id: ObjectId,
+    prefix: StrView,
+    policy: @PathPolicy,
+    out: @&Vec<CheckoutEntry>
+) -> Result<(), CheckoutError>
+    var buf: ObjectBuf = ObjectBuf.new()
+    let object: Object = match db.read(tree_id, @&buf)
+        Ok(value) => value
+        Err(e) => return Err(CheckoutError.Odb(e))
+    if object.kind() != ObjectKind.Tree
+        return Err(CheckoutError.WrongKind(string_from(prefix), object.kind()))
+    let tree: Tree = match parse_tree(object.body(), kind)
+        Ok(value) => value
+        Err(e) => return Err(CheckoutError.Object(e))
+    var names: HashMap<StrView, bool> = hashmap_new<StrView, bool>()
+    for i in 0..tree.count()
+        let entry: @TreeEntry = match tree.get(i)
+            Some(value) => value
+            None => break
+        let path: String = join_path(prefix, entry.name())
+        match check_tree_entry(entry.name(), policy)
+            Ok(_) => pass
+            Err(why) => return Err(CheckoutError.Unsafe(path, why))
+        match check_index_path(path.as_view(), policy)
+            Ok(_) => pass
+            Err(why) => return Err(CheckoutError.Unsafe(path, why))
+        if entry.mode() == FileMode.Symlink
+            match check_symlink_entry(entry.name(), policy)
+                Ok(_) => pass
+                Err(why) => return Err(CheckoutError.Unsafe(path, why))
+        if names.contains(entry.name())
+            return Err(CheckoutError.Duplicate(path))
+        names.insert(entry.name(), true)
+        if i > 0
+            match tree.get(i - 1)
+                Some(previous) =>
+                    if previous.order(entry) != Ordering.Less
+                        return Err(CheckoutError.Unsorted(path))
+                None => pass
+        if entry.mode().is_directory()
+            read_tree_into(db, kind, entry.id(), path.as_view(), policy, out)?
+        else
+            out.push(CheckoutEntry { path: path, mode: entry.mode(), id: entry.id() })
+    Ok(())
+
+# `prefix/name`, or `name` at the root.
+fn join_path(prefix: StrView, name: StrView) -> String
+    var out: String = string_from(prefix)
+    if not prefix.is_empty()
+        out.push('/')
+    out.push_str(name)
+    out
+
+# The directory part of a worktree-relative path; "" for a path at the root.
+pub fn parent_of(path: StrView) -> StrView
+    var slash: i64 = path.len
+    while slash > 0
+        slash -= 1
+        if path.get(slash) == '/'
+            return path.take(slash)
+    ""
+
+# The worktree a checkout writes, open as a confined root. Every path is
+# checked with the worktree's policy before it reaches the filesystem.
+pub struct Worktree
+    root: ConfinedRoot
+    dir: String                     # the absolute worktree path, for lstat
+    policy: PathPolicy
+
+# Open the worktree at the absolute path `dir`. Err(Root) when it cannot be
+# opened as a directory.
+pub fn worktree_open(dir: StrView, policy: PathPolicy) -> Result<Worktree, CheckoutError>
+    match confined_root_open(dir)
+        Ok(root) => Ok(Worktree { root: root, dir: string_from(dir), policy: policy })
+        Err(e) => Err(CheckoutError.Root(e))
+
+impl Worktree
+    # The file at `path` as itself, not following a final symlink; None
+    # when nothing is there. Reads only.
+    pub fn lstat(self: @Worktree, path: StrView) -> Option<FileStat>
+        let full: String = join(self.dir.as_view(), path)
+        match file_stat(full.as_view())
+            Ok(st) => Some(st)
+            Err(_) => None
+
+    # The names in the worktree directory `dir`, for a caller that must know
+    # what a directory holds before it removes it. Reads only.
+    pub fn names(self: @Worktree, dir: StrView) -> Result<Vec<String>, Errno>
+        let full: String = join(self.dir.as_view(), dir)
+        list_dir(full.as_view())
+
+    # Refuse `path` unless the worktree's policy accepts it.
+    pub fn check_path(self: @Worktree, path: StrView) -> Result<(), CheckoutError>
+        match check_index_path(path, @self.policy)
+            Ok(_) => Ok(())
+            Err(why) => Err(CheckoutError.Unsafe(string_from(path), why))
+
+    # Write `entry` with `content` (a blob's bytes; ignored for a gitlink),
+    # creating its parent directories. The path must not exist: remove an
+    # old copy first. Err(Unsafe) when the policy refuses the path,
+    # Err(Write) when the worktree refuses it, a symlink in the way included.
+    pub fn write(self: @Worktree, entry: @CheckoutEntry, content: [u8]) -> Result<(), CheckoutError>
+        let path: StrView = entry.path.as_view()
+        self.check_path(path)?
+        let parent: StrView = parent_of(path)
+        if not parent.is_empty()
+            match self.root.mkdir_all(parent, DIR_MODE)
+                Ok(_) => pass
+                Err(e) => return Err(CheckoutError.Write(string_from(path), e))
+        match entry.mode
+            Symlink =>
+                match self.root.symlink(path, content.as_strview())
+                    Ok(_) => Ok(())
+                    Err(e) => Err(CheckoutError.Write(string_from(path), e))
+            Submodule =>
+                match self.root.mkdir(path, DIR_MODE)
+                    Ok(_) => Ok(())
+                    Err(e) => Err(CheckoutError.Write(string_from(path), e))
+            Executable => self.write_file(path, EXEC_MODE, content)
+            Regular => self.write_file(path, FILE_MODE, content)
+            Directory => Ok(())
+
+    # Remove the file, symlink or (empty) gitlink directory at `path`, then
+    # every parent directory the removal leaves empty. A path already gone
+    # is not an error.
+    pub fn remove(self: @Worktree, path: StrView) -> Result<(), CheckoutError>
+        self.check_path(path)?
+        match self.root.remove(path)
+            Ok(_) => pass
+            Err(e) => self.removal_failed(path, e)?
+        var parent: StrView = parent_of(path)
+        while not parent.is_empty()
+            match self.root.remove_dir(parent)
+                Ok(_) => parent = parent_of(parent)
+                Err(_) => break
+        Ok(())
+
+    # Remove the directory `dir` and the empty directories below it, deepest
+    # first. Err(Write) when anything else is below it, a symlink included,
+    # so a caller removes the files first; a link is never listed through.
+    # Nothing at `dir` is not an error.
+    pub fn remove_empty_tree(self: @Worktree, dir: StrView) -> Result<(), CheckoutError>
+        self.check_path(dir)?
+        match self.lstat(dir)
+            Some(st) =>
+                if (st.mode & ST_TYPE_MASK) != ST_TYPE_DIR
+                    return Err(CheckoutError.Write(string_from(dir), ConfineError.Io(Errno.NotDir)))
+            None => return Ok(())
+        let names: Vec<String> = match self.names(dir)
+            Ok(value) => value
+            Err(e) => return Err(CheckoutError.Write(string_from(dir), ConfineError.Io(e)))
+        for name in names
+            var child: String = string_from(dir)
+            child.push('/')
+            child.push_str(name.as_view())
+            self.remove_empty_tree(child.as_view())?
+        match self.root.remove_dir(dir)
+            Ok(_) => Ok(())
+            Err(e) => Err(CheckoutError.Write(string_from(dir), e))
+
+    # The index entry for `entry` as the worktree now holds it: its mode
+    # and object, with the stat cache of the file at its path (all zero when
+    # the file cannot be stat'ed, which a later refresh corrects).
+    pub fn index_entry(self: @Worktree, entry: @CheckoutEntry) -> IndexEntry
+        match self.lstat(entry.path.as_view())
+            Some(st) => entry.index_entry(@st)
+            None =>
+                let unknown: FileStat = zero_stat()
+                entry.index_entry(@unknown)
+
+    # A removal that `remove(2)` refused: nothing there is done already, and
+    # a gitlink's directory is removed as one, if it is empty.
+    fn removal_failed(self: @Worktree, path: StrView, e: ConfineError) -> Result<(), CheckoutError>
+        let errno: Errno = match e
+            Io(value) => value
+            _ => return Err(CheckoutError.Write(string_from(path), e))
+        match errno
+            Errno.NoEnt => Ok(())
+            Errno.IsDir =>
+                match self.root.remove_dir(path)
+                    Ok(_) => Ok(())
+                    Err(dir_error) => Err(CheckoutError.Write(string_from(path), dir_error))
+            _ => Err(CheckoutError.Write(string_from(path), e))
+
+    # Create `path` (it must not exist) with `mode` and write `content`.
+    fn write_file(
+        self: @Worktree,
+        path: StrView,
+        mode: i32,
+        content: [u8]
+    ) -> Result<(), CheckoutError>
+        var file: Fd = match self.root.create_new(path, mode)
+            Ok(value) => value
+            Err(e) => return Err(CheckoutError.Write(string_from(path), e))
+        defer file.close()
+        match file.write_all(content)
+            Ok(_) => Ok(())
+            Err(e) => Err(CheckoutError.Write(string_from(path), ConfineError.Io(e)))
+
+fn zero_stat() -> FileStat
+    FileStat {
+        ctime_s: 0, ctime_ns: 0, mtime_s: 0, mtime_ns: 0, dev: 0,
+        ino: 0, mode: 0, uid: 0, gid: 0, size: 0
+    }
+
+impl CheckoutEntry
+    # The index entry for this path as written, caching `st`, the stat the
+    # worktree now holds for it.
+    pub fn index_entry(self: @CheckoutEntry, st: @FileStat) -> IndexEntry
+        var out: IndexEntry = index_entry_new(self.path.as_view(), self.id, self.mode as u32)
+        out.set_stat(st)
+        out

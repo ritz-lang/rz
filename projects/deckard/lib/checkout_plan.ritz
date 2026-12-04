@@ -1,0 +1,366 @@
+# checkout_plan: git's two-way checkout, decided before anything is written.
+#
+# Moving a worktree from one commit's files to another's leaves alone every
+# path both record alike, local changes and all, and removes and rewrites
+# every other path. `plan_move` makes every decision and runs every check
+# first, reading the worktree but never changing it, so a refused move
+# changes nothing: a conflict in the index, a local change or an untracked
+# file the move would lose, or an old path the worktree's policy refuses. The
+# caller then carries out the plan in order (removals, directory clears,
+# writes) through lib.checkout's `Worktree`, and `MovePlan.next_index` gives
+# the index that results.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.checkout { CheckoutEntry, CheckoutError, Worktree }
+import lib.index { Index, IndexEntry, index_new }
+import lib.index_refresh { Refresh, RefreshOutcome }
+import lib.worktree_stat { FileStat }
+
+# The file-type bits of a kernel st_mode, and a directory's.
+const ST_TYPE_MASK: i32 = 0xF000
+const ST_TYPE_DIR: i32 = 0x4000
+
+# Why a move was refused. Each path is the worktree-relative path at fault.
+pub enum PlanError
+    Unmerged(String)                # the index holds a conflict at this path
+    LocalChange(String)             # the move would overwrite this change
+    Untracked(String)               # the move would overwrite this file
+    Refused(CheckoutError)          # the worktree's policy refuses an old path
+
+impl PlanError
+    # One sentence naming the refusal, for a command's fatal message.
+    pub fn describe(self: PlanError) -> String
+        var out: String = string_new()
+        match self
+            Unmerged(path) =>
+                format_into(@&out, "path `{path.as_view()}` is unmerged; resolve the index first")
+            LocalChange(path) =>
+                let p: StrView = path.as_view()
+                format_into(@&out, "your local changes to `{p}` would be overwritten by checkout")
+            Untracked(path) =>
+                let p: StrView = path.as_view()
+                format_into(@&out, "untracked working tree file `{p}` would be overwritten")
+            Refused(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+        out
+
+# What a checked move does, in the order the caller does it. Indices are into
+# the `old` and `new` lists `plan_move` was given.
+pub struct MovePlan
+    removals: Vec<i64>              # old paths to remove first
+    clears: Vec<i64>                # new paths where empty directories go next
+    writes: Vec<i64>                # new paths to write last
+
+# Where each path is in the three lists a move compares. The keys view the
+# paths of `old`, `new` and the refreshed index, which must outlive the maps.
+struct PathMaps
+    old_at: HashMap<StrView, i64>
+    new_at: HashMap<StrView, i64>
+    index_at: HashMap<StrView, i64>
+
+fn path_maps(old: @Vec<CheckoutEntry>, new: @Vec<CheckoutEntry>, index: @Index) -> PathMaps
+    var maps: PathMaps = PathMaps {
+        old_at: hashmap_new<StrView, i64>(),
+        new_at: hashmap_new<StrView, i64>(),
+        index_at: hashmap_new<StrView, i64>(),
+    }
+    for i in 0..old.len()
+        maps.old_at.insert(old[i].path.as_view(), i)
+    for j in 0..new.len()
+        maps.new_at.insert(new[j].path.as_view(), j)
+    for k in 0..index.entry_count()
+        match index.entry(k)
+            Some(entry) => maps.index_at.insert(entry.path.as_view(), k)
+            None => pass
+    maps
+
+# The facts a move's checks read, borrowed together.
+struct MoveState
+    worktree: @Worktree
+    refresh: @Refresh
+    maps: @PathMaps
+    old: @Vec<CheckoutEntry>
+    new: @Vec<CheckoutEntry>
+
+# Plan the move from the files `old` records to the files `new` records,
+# with `refresh` the index refreshed against `worktree`. Reads the worktree
+# and writes nothing. Err names the first path that refuses the move.
+pub fn plan_move(
+    worktree: @Worktree,
+    refresh: @Refresh,
+    old: @Vec<CheckoutEntry>,
+    new: @Vec<CheckoutEntry>
+) -> Result<MovePlan, PlanError>
+    refuse_unmerged(refresh.index())?
+    let maps: PathMaps = path_maps(old, new, refresh.index())
+    let state: MoveState = MoveState {
+        worktree: worktree,
+        refresh: refresh,
+        maps: @maps,
+        old: old,
+        new: new,
+    }
+    var plan: MovePlan = MovePlan {
+        removals: vec_new<i64>(),
+        clears: vec_new<i64>(),
+        writes: vec_new<i64>(),
+    }
+    var removing: HashMap<StrView, bool> = hashmap_new<StrView, bool>()
+    for i in 0..old.len()
+        let file: @CheckoutEntry = @old[i]
+        let target: Option<@CheckoutEntry> = new_entry(@state, file.path.as_view())
+        let changed: bool = match target
+            Some(entry) => not same_file(file, entry)
+            None => true
+        if changed and plan_removal(@state, file, target)?
+            plan.removals.push(i)
+            removing.insert(file.path.as_view(), true)
+    for j in 0..new.len()
+        if plan_write(@state, @new[j])?
+            plan.writes.push(j)
+    for at in 0..plan.writes.len()
+        let w: i64 = plan.writes[at]
+        let path: StrView = new[w].path.as_view()
+        if not under_removed_file(@state, @removing, path)?
+            if clears_directory(@state, @removing, path)?
+                plan.clears.push(w)
+    Ok(plan)
+
+impl MovePlan
+    # The index after the plan is carried out: each new entry this plan
+    # wrote, with the stat the worktree now holds; each path the move left
+    # alone, as the index had it; and each staged path neither commit
+    # records, kept. `old`, `new` and `refresh` are those `plan_move` read.
+    pub fn next_index(
+        self: @MovePlan,
+        worktree: @Worktree,
+        refresh: @Refresh,
+        old: @Vec<CheckoutEntry>,
+        new: @Vec<CheckoutEntry>
+    ) -> Index
+        let current: @Index = refresh.index()
+        let maps: PathMaps = path_maps(old, new, current)
+        var written: HashMap<StrView, bool> = hashmap_new<StrView, bool>()
+        for at in 0..self.writes.len()
+            let w: i64 = self.writes[at]
+            written.insert(new[w].path.as_view(), true)
+        var out: Index = index_new(current.version(), current.hash_kind())
+        var k: i64 = 0
+        for j in 0..new.len()
+            let target: @CheckoutEntry = @new[j]
+            let path: StrView = target.path.as_view()
+            k = keep_staged_before(@&out, current, @maps, k, Some(path))
+            if written.contains(path)
+                out.add(worktree.index_entry(target))
+            else
+                match maps.index_at.get(path)
+                    Some(at) =>
+                        match current.entry(at)
+                            Some(entry) => out.add(entry.copy())
+                            None => pass
+                    None => pass
+        keep_staged_before(@&out, current, @maps, k, None)
+        out
+
+fn refuse_unmerged(index: @Index) -> Result<(), PlanError>
+    for i in 0..index.entry_count()
+        match index.entry(i)
+            Some(entry) =>
+                if entry.stage != 0
+                    return Err(PlanError.Unmerged(string_from(entry.path.as_view())))
+            None => pass
+    Ok(())
+
+# Whether the old `file`, which the move changes or drops, is removed.
+# Refuses a path whose index entry or worktree copy the move would lose. A
+# path the index no longer tracks (`rm --cached`) is never removed: the move
+# is refused if the new commit has it or a file is there.
+fn plan_removal(
+    state: @MoveState,
+    file: @CheckoutEntry,
+    target: Option<@CheckoutEntry>
+) -> Result<bool, PlanError>
+    let path: StrView = file.path.as_view()
+    match state.worktree.check_path(path)
+        Ok(_) => pass
+        Err(e) => return Err(PlanError.Refused(e))
+    match state.maps.index_at.get(path)
+        Some(k) =>
+            check_local(state.refresh, k, path, Some(file), target)?
+            Ok(true)
+        None =>
+            match target
+                Some(_) => return Err(PlanError.LocalChange(string_from(path)))
+                None => pass
+            match state.worktree.lstat(path)
+                Some(_) => Err(PlanError.Untracked(string_from(path)))
+                None => Ok(false)
+
+# Whether the new entry `target` is written. A path the old commit records
+# alike is not; nor is one the index already stages as `target` with a
+# clean worktree copy, which is the file the write would produce.
+fn plan_write(state: @MoveState, target: @CheckoutEntry) -> Result<bool, PlanError>
+    let path: StrView = target.path.as_view()
+    match state.maps.old_at.get(path)
+        Some(i) => return Ok(not same_file(@state.old[i], target))
+        None => pass
+    match state.maps.index_at.get(path)
+        Some(k) =>
+            check_local(state.refresh, k, path, None, Some(target))?
+            Ok(not staged_as(state.refresh, k, target))
+        None => Ok(true)
+
+fn same_file(a: @CheckoutEntry, b: @CheckoutEntry) -> bool
+    a.mode == b.mode and a.id.same(b.id)
+
+fn new_entry(state: @MoveState, path: StrView) -> Option<@CheckoutEntry>
+    match state.maps.new_at.get(path)
+        Some(j) => Some(@state.new[j])
+        None => None
+
+# True when index entry `k` already records `target`.
+fn staged_as(refresh: @Refresh, k: i64, target: @CheckoutEntry) -> bool
+    match refresh.index().entry(k)
+        Some(entry) => target.id.same(entry.id) and (target.mode as u32) == entry.stat.mode
+        None => false
+
+# Refuse a path the move changes when the index or the worktree holds a
+# change to it that the move would lose: an index entry that is neither the
+# old commit's nor the new one's, or a worktree file that differs from it.
+fn check_local(
+    refresh: @Refresh,
+    k: i64,
+    path: StrView,
+    old: Option<@CheckoutEntry>,
+    new: Option<@CheckoutEntry>
+) -> Result<(), PlanError>
+    let is_old: bool = match old
+        Some(file) => staged_as(refresh, k, file)
+        None => false
+    let is_new: bool = match new
+        Some(target) => staged_as(refresh, k, target)
+        None => false
+    if not is_old and not is_new
+        return Err(PlanError.LocalChange(string_from(path)))
+    let outcome: RefreshOutcome = match refresh.outcome(k)
+        Some(value) => value
+        None => return Ok(())
+    match outcome
+        UpToDate | Refreshed | Missing | SkipWorktree | AssumeUnchanged => Ok(())
+        Modified | Unreadable | IntentToAdd | Unmerged =>
+            Err(PlanError.LocalChange(string_from(path)))
+
+# True when a directory above `path` is a file the move removes first, so
+# nothing at or below that name is in the way. Every directory above must
+# otherwise be a real directory or absent: a file or a symlink the old
+# commit does not track would carry the write somewhere else. Checked from
+# the top, so no lstat looks through a link.
+fn under_removed_file(
+    state: @MoveState,
+    removing: @HashMap<StrView, bool>,
+    path: StrView
+) -> Result<bool, PlanError>
+    var end: i64 = path.find_byte('/')
+    while end < path.len
+        let dir: StrView = path.take(end)
+        let st: FileStat = match state.worktree.lstat(dir)
+            Some(value) => value
+            None => return Ok(false)
+        if not is_directory(@st)
+            if removing.contains(dir)
+                return Ok(true)
+            return Err(PlanError.Untracked(string_from(dir)))
+        end = end + 1 + path.skip(end + 1).find_byte('/')
+    Ok(false)
+
+# Whether the worktree at `path`, which the move writes, holds a directory
+# to clear first. Refuses anything the move does not remove: true for a
+# directory whose every file and index entry the move removes, which leaves
+# only empty directories behind; false for nothing there, or a file the
+# move removes.
+fn clears_directory(
+    state: @MoveState,
+    removing: @HashMap<StrView, bool>,
+    path: StrView
+) -> Result<bool, PlanError>
+    if removing.contains(path)
+        return Ok(false)
+    let st: FileStat = match state.worktree.lstat(path)
+        Some(value) => value
+        None => return Ok(false)
+    if is_directory(@st) and dir_is_removed(state, removing, path)
+        return Ok(true)
+    Err(PlanError.Untracked(string_from(path)))
+
+# True when the move removes every index entry below `dir` and every file
+# below it in the worktree.
+fn dir_is_removed(state: @MoveState, removing: @HashMap<StrView, bool>, dir: StrView) -> bool
+    for k in 0..state.refresh.index().entry_count()
+        match state.refresh.index().entry(k)
+            Some(entry) =>
+                let tracked: StrView = entry.path.as_view()
+                if is_below(tracked, dir) and not removing.contains(tracked)
+                    return false
+            None => pass
+    files_are_removed(state.worktree, removing, dir)
+
+# True when every non-directory below the worktree directory `dir` is one
+# of `removing`.
+fn files_are_removed(worktree: @Worktree, removing: @HashMap<StrView, bool>, dir: StrView) -> bool
+    let names: Vec<String> = match worktree.names(dir)
+        Ok(value) => value
+        Err(_) => return false
+    for name in names
+        var child: String = string_from(dir)
+        child.push('/')
+        child.push_str(name.as_view())
+        let st: FileStat = match worktree.lstat(child.as_view())
+            Some(value) => value
+            None => return false
+        if is_directory(@st)
+            if not files_are_removed(worktree, removing, child.as_view())
+                return false
+        else if not removing.contains(child.as_view())
+            return false
+    true
+
+# True when `path` is below the directory `dir`.
+fn is_below(path: StrView, dir: StrView) -> bool
+    path.len > dir.len and path.starts_with(dir) and path.get(dir.len) == '/'
+
+fn is_directory(st: @FileStat) -> bool
+    (st.mode & ST_TYPE_MASK) == ST_TYPE_DIR
+
+# Copy the index entries from `from` on that sort before `until` (None for
+# all the rest) and that only the index records: paths staged but in neither
+# commit. Returns the first entry not consumed.
+fn keep_staged_before(
+    out: @&Index,
+    current: @Index,
+    maps: @PathMaps,
+    from: i64,
+    until: Option<StrView>
+) -> i64
+    var k: i64 = from
+    while k < current.entry_count()
+        let entry: @IndexEntry = match current.entry(k)
+            Some(value) => value
+            None => return k
+        let here: StrView = entry.path.as_view()
+        match until
+            Some(path) =>
+                if here.cmp(path) != Ordering.Less
+                    return k
+            None => pass
+        if not maps.old_at.contains(here) and not maps.new_at.contains(here)
+            out.add(entry.copy())
+        k += 1
+    k

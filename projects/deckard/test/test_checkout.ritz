@@ -1,0 +1,522 @@
+# test/test_checkout.ritz - lib/checkout.ritz and lib/checkout_plan.ritz: the
+# checked tree read, the confined worktree writer and the two-way plan,
+# below the command.
+#
+# `read_checkout_tree` must flatten a good tree into git's order and refuse a
+# bad one with the reason and path; `Worktree` must write each mode, remove a
+# path and the directories it empties, and refuse what pathsafe refuses.
+
+import ritzlib.fs {
+    is_dir,
+    is_file,
+    mkdir,
+    path_join,
+    read_file,
+    read_link,
+    remove_dir_all,
+    stat,
+    symlink,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { exec_capture, sandbox_path }
+
+import lib.checkout {
+    CheckoutEntry,
+    Worktree,
+    parent_of,
+    read_checkout_tree,
+    worktree_open,
+}
+import lib.checkout_plan { MovePlan, PlanError, plan_move }
+import lib.index { Index, IndexEntry, index_new }
+import lib.index_refresh { IndexTimestamp, Refresh, refresh_index }
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { ObjectKind, hash_object }
+import lib.object.tree { FileMode, TreeEntry, encode_tree }
+import lib.odb.db { ObjectDb }
+import lib.odb.loose { LooseStore }
+import lib.pathsafe { PathPolicy }
+import lib.worktree_stat { FileStat }
+
+const GIT: StrView = "/usr/bin/git"
+const DIR_MODE: i32 = 493          # 0755
+const OWNER_EXEC: i32 = 0x40
+
+# A fresh sandbox directory holding an empty repository; returns its root.
+[[test_helper]]
+fn fresh_repo(suffix: StrView) -> String
+    let root: String = sandbox_path("5703lib", suffix)
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match mkdir(root.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox is created"
+    let env: [2]StrView = ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"]
+    let args: [3]StrView = ["init", "-q", root.as_view()]
+    match exec_capture(GIT, @args, @env, "")
+        Ok(c) =>
+            assert c.status.exit_code == 0, "git init succeeds"
+        Err(_) =>
+            assert false, "git spawns"
+    root
+
+[[test_helper]]
+fn store_of(root: StrView) -> LooseStore
+    let git_dir: String = path_join(root, ".git")
+    match LooseStore.open(git_dir.as_view(), HashKind.Sha1)
+        Ok(store) => store
+        Err(_) =>
+            assert false, "the loose store opens"
+            LooseStore.open(git_dir.as_view(), HashKind.Sha1).unwrap()
+
+[[test_helper]]
+fn db_of(root: StrView) -> ObjectDb
+    let git_dir: String = path_join(root, ".git")
+    match ObjectDb.open(git_dir.as_view(), HashKind.Sha1)
+        Ok(db) => db
+        Err(_) =>
+            assert false, "the object database opens"
+            ObjectDb.open(git_dir.as_view(), HashKind.Sha1).unwrap()
+
+[[test_helper]]
+fn write_object(store: @LooseStore, kind: ObjectKind, body: [u8]) -> ObjectId
+    match store.write(kind, body)
+        Ok(id) => id
+        Err(_) =>
+            assert false, "the object writes"
+            ObjectId.parse("0000000000000000000000000000000000000000").unwrap()
+
+[[test_helper]]
+fn blob(store: @LooseStore, text: StrView) -> ObjectId
+    write_object(store, ObjectKind.Blob, span_from_strview(text))
+
+[[test_helper]]
+fn tree(store: @LooseStore, entries: @Vec<TreeEntry>) -> ObjectId
+    let body: Vec<u8> = encode_tree(entries)
+    write_object(store, ObjectKind.Tree, span_from_vec<u8>(@body))
+
+fn entry(mode: FileMode, name: StrView, id: ObjectId) -> TreeEntry
+    TreeEntry { mode: mode, name: name, id: id }
+
+# The refusal `read_checkout_tree` gave, as `(path, words)`, for matching.
+[[test_helper]]
+fn refusal(root: StrView, tree_id: ObjectId) -> String
+    let db: ObjectDb = db_of(root)
+    let policy: PathPolicy = PathPolicy.git_default()
+    match read_checkout_tree(@db, HashKind.Sha1, tree_id, @policy)
+        Ok(_) =>
+            assert false, "the tree is refused"
+            string_from("")
+        Err(e) => e.describe()
+
+[[test]]
+fn test_parent_of_is_the_directory_part() -> i32
+    assert parent_of("a/b/c.txt").eq("a/b"), "a nested path"
+    assert parent_of("c.txt").eq(""), "a path at the root"
+    assert parent_of("").eq(""), "the empty path"
+    0
+
+# A good tree flattens to full paths in git's order, directories omitted.
+[[test]]
+fn test_read_checkout_tree_flattens_in_git_order() -> i32
+    let root: String = fresh_repo("flatten")
+    let store: LooseStore = store_of(root.as_view())
+    var inner: Vec<TreeEntry> = vec_new<TreeEntry>()
+    inner.push(entry(FileMode.Executable, "run", blob(@store, "x\n")))
+    var top: Vec<TreeEntry> = vec_new<TreeEntry>()
+    top.push(entry(FileMode.Regular, "a.b", blob(@store, "ab\n")))
+    top.push(entry(FileMode.Directory, "a", tree(@store, @inner)))
+    top.push(entry(FileMode.Symlink, "ab", blob(@store, "a.b")))
+    let tree_id: ObjectId = tree(@store, @top)
+    let db: ObjectDb = db_of(root.as_view())
+    let policy: PathPolicy = PathPolicy.git_default()
+    match read_checkout_tree(@db, HashKind.Sha1, tree_id, @policy)
+        Ok(entries) =>
+            assert entries.len() == 3, "three files"
+            assert entries[0].path.as_view().eq("a.b"), "a.b sorts before a/"
+            assert entries[1].path.as_view().eq("a/run"), "the nested file has its full path"
+            assert entries[1].mode == FileMode.Executable, "the mode is kept"
+            assert entries[2].path.as_view().eq("ab"), "ab sorts after a/"
+            assert entries[2].mode == FileMode.Symlink, "a symlink stays a symlink"
+        Err(_) =>
+            assert false, "a good tree is read"
+    remove_dir_all(root.as_view())
+    0
+
+# Each check refuses with the path it is about.
+[[test]]
+fn test_read_checkout_tree_refuses_bad_trees() -> i32
+    let root: String = fresh_repo("refuse")
+    let store: LooseStore = store_of(root.as_view())
+    let file: ObjectId = blob(@store, "x\n")
+
+    var inner: Vec<TreeEntry> = vec_new<TreeEntry>()
+    inner.push(entry(FileMode.Regular, "GIT~1", file))
+    var nested: Vec<TreeEntry> = vec_new<TreeEntry>()
+    nested.push(entry(FileMode.Directory, "sub", tree(@store, @inner)))
+    let alias: String = refusal(root.as_view(), tree(@store, @nested))
+    let want: StrView = "refusing to check out `sub/GIT~1`: `.git` alias"
+    assert alias.eq(want), "an alias, with its full path"
+
+    var twice: Vec<TreeEntry> = vec_new<TreeEntry>()
+    twice.push(entry(FileMode.Regular, "x", file))
+    twice.push(entry(FileMode.Directory, "x", tree(@store, @inner)))
+    let dup: String = refusal(root.as_view(), tree(@store, @twice))
+    assert dup.eq("refusing to check out `x`: the tree names it twice"), "a name listed twice"
+
+    # Raw bytes: encode_tree would sort them.
+    var unsorted: Vec<u8> = vec_new<u8>()
+    unsorted.push_view("100644 b")
+    unsorted.push(0)
+    file.write_raw(@&unsorted)
+    unsorted.push_view("100644 a")
+    unsorted.push(0)
+    file.write_raw(@&unsorted)
+    let unsorted_id: ObjectId = write_object(@store, ObjectKind.Tree, span_from_vec<u8>(@unsorted))
+    let order: String = refusal(root.as_view(), unsorted_id)
+    assert order.eq("refusing to check out `a`: the tree is not sorted"), "names out of order"
+
+    var wrong: Vec<TreeEntry> = vec_new<TreeEntry>()
+    wrong.push(entry(FileMode.Directory, "d", file))
+    let kind: String = refusal(root.as_view(), tree(@store, @wrong))
+    assert kind.eq("`d` names a blob"), "a directory entry naming a blob"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_worktree_open_refuses_a_missing_directory() -> i32
+    match worktree_open("/no/such/deckard/worktree", PathPolicy.git_default())
+        Ok(_) =>
+            assert false, "a missing worktree is refused"
+        Err(e) =>
+            let text: String = e.describe()
+            assert text.starts_with("cannot open the worktree"), "the refusal says what"
+    0
+
+[[test_helper]]
+fn open_worktree(root: StrView) -> Worktree
+    match worktree_open(root, PathPolicy.git_default())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the worktree opens"
+            worktree_open(root, PathPolicy.git_default()).unwrap()
+
+[[test_helper]]
+fn wrote(worktree: @Worktree, path: StrView, mode: FileMode, content: StrView)
+    let id: ObjectId = ObjectId.parse("1111111111111111111111111111111111111111").unwrap()
+    let target: CheckoutEntry = CheckoutEntry { path: string_from(path), mode: mode, id: id }
+    match worktree.write(@target, span_from_strview(content))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the entry is written"
+
+# Each mode comes out as git writes it, parents created on the way.
+[[test]]
+fn test_worktree_writes_each_mode() -> i32
+    let root: String = fresh_repo("write")
+    let worktree: Worktree = open_worktree(root.as_view())
+    wrote(@worktree, "deep/dir/a.txt", FileMode.Regular, "a\n")
+    wrote(@worktree, "run.sh", FileMode.Executable, "#!/bin/sh\n")
+    wrote(@worktree, "deep/link", FileMode.Symlink, "dir/a.txt")
+    wrote(@worktree, "module", FileMode.Submodule, "")
+    match read_file(path_join(root.as_view(), "deep/dir/a.txt").as_view())
+        Ok(text) =>
+            assert text.eq("a\n"), "a regular file holds its blob"
+        Err(_) =>
+            assert false, "the regular file is there"
+    match stat(path_join(root.as_view(), "run.sh").as_view())
+        Ok(st) =>
+            assert (st.st_mode & OWNER_EXEC) != 0, "an executable is executable"
+        Err(_) =>
+            assert false, "the executable is there"
+    match read_link(path_join(root.as_view(), "deep/link").as_view())
+        Ok(text) =>
+            assert text.eq("dir/a.txt"), "a symlink holds its blob as its target"
+        Err(_) =>
+            assert false, "the symlink is there"
+    assert is_dir(path_join(root.as_view(), "module").as_view()), "a gitlink is a directory"
+    remove_dir_all(root.as_view())
+    0
+
+# A removal takes the file and the directories it leaves empty, keeps a
+# directory with something left in it, and is not an error twice.
+[[test]]
+fn test_worktree_remove_prunes_empty_parents() -> i32
+    let root: String = fresh_repo("remove")
+    let worktree: Worktree = open_worktree(root.as_view())
+    wrote(@worktree, "a/b/c.txt", FileMode.Regular, "c\n")
+    wrote(@worktree, "a/kept.txt", FileMode.Regular, "k\n")
+    match worktree.remove("a/b/c.txt")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the file is removed"
+    assert not is_dir(path_join(root.as_view(), "a/b").as_view()), "the emptied directory goes"
+    assert is_file(path_join(root.as_view(), "a/kept.txt").as_view()), "a sibling stays"
+    match worktree.remove("a/b/c.txt")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a path already gone is not an error"
+    remove_dir_all(root.as_view())
+    0
+
+# The writer applies its policy to every path, whoever built the entry.
+[[test]]
+fn test_worktree_refuses_unsafe_paths() -> i32
+    let root: String = fresh_repo("unsafe")
+    let worktree: Worktree = open_worktree(root.as_view())
+    let id: ObjectId = ObjectId.parse("1111111111111111111111111111111111111111").unwrap()
+    let target: CheckoutEntry = CheckoutEntry {
+        path: string_from(".git/hooks/post-checkout"), mode: FileMode.Executable, id: id
+    }
+    match worktree.write(@target, span_from_strview("x"))
+        Ok(_) =>
+            assert false, "a path into .git is refused"
+        Err(e) =>
+            let text: String = e.describe()
+            assert text.eq("refusing to check out `.git/hooks/post-checkout`: `.git` alias"), "why"
+    match worktree.remove("../outside")
+        Ok(_) =>
+            assert false, "a climbing removal is refused"
+        Err(e) =>
+            let text: String = e.describe()
+            assert text.eq("refusing to check out `../outside`: '..' component"), "why"
+    assert not is_file(path_join(root.as_view(), ".git/hooks/post-checkout").as_view()), "no hook"
+    remove_dir_all(root.as_view())
+    0
+
+# The index entry records the tree's mode and object with the file's stat.
+[[test]]
+fn test_entry_index_entry_takes_mode_and_stat() -> i32
+    let id: ObjectId = ObjectId.parse("1111111111111111111111111111111111111111").unwrap()
+    let target: CheckoutEntry = CheckoutEntry {
+        path: string_from("bin/x"), mode: FileMode.Executable, id: id
+    }
+    let st: FileStat = FileStat {
+        ctime_s: 1, ctime_ns: 2, mtime_s: 3, mtime_ns: 4, dev: 5,
+        ino: 6, mode: 0x81ED, uid: 7, gid: 8, size: 4294967296
+    }
+    let out: IndexEntry = target.index_entry(@st)
+    assert out.path.as_view().eq("bin/x"), "the path"
+    assert out.id.same(id), "the object"
+    assert out.stat.mode == 0x81ED, "git's mode for an executable"
+    assert out.stat.mtime_s == 3 and out.stat.mtime_ns == 4, "the modification time"
+    assert out.stat.ino == 6 and out.stat.dev == 5, "the inode and device"
+    assert out.stat.size == 0x80000000, "a size whose low 32 bits are zero is marked non-zero"
+    assert out.stage == 0, "a checked-out entry is stage 0"
+    0
+
+# Remove a tree of empty directories, deepest first; refuse one that holds a
+# file, leaving it.
+[[test]]
+fn test_worktree_remove_empty_tree_takes_only_empty_directories() -> i32
+    let root: String = fresh_repo("emptytree")
+    let worktree: Worktree = open_worktree(root.as_view())
+    match mkdir(path_join(root.as_view(), "a").as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a is created"
+    match mkdir(path_join(root.as_view(), "a/b").as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a/b is created"
+    match worktree.remove_empty_tree("a")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a tree of empty directories is removed"
+    assert not is_dir(path_join(root.as_view(), "a").as_view()), "a is gone"
+    wrote(@worktree, "full/f", FileMode.Regular, "f\n")
+    match worktree.remove_empty_tree("full")
+        Ok(_) =>
+            assert false, "a directory holding a file is refused"
+        Err(_) => pass
+    assert is_file(path_join(root.as_view(), "full/f").as_view()), "the file stays"
+    let link: String = path_join(root.as_view(), "linked")
+    match symlink(root.as_view(), link.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the fixture link is created"
+    match worktree.remove_empty_tree("linked")
+        Ok(_) =>
+            assert false, "a symlink is not a directory to clear"
+        Err(_) => pass
+    assert is_dir(root.as_view()), "nothing is removed through the link"
+    match worktree.remove_empty_tree("absent")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "nothing there is not an error"
+    remove_dir_all(root.as_view())
+    0
+
+# ============================================================================
+# plan_move: git's two-way checkout, decided before anything is written
+# ============================================================================
+
+# A regular file holding `content`, with the blob id git gives it.
+[[test_helper]]
+fn file_entry(path: StrView, content: StrView) -> CheckoutEntry
+    let id: ObjectId = match hash_object(HashKind.Sha1, ObjectKind.Blob, span_from_strview(content))
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the blob hashes"
+            return file_entry(path, "")
+    CheckoutEntry { path: string_from(path), mode: FileMode.Regular, id: id }
+
+# Write each of `paths` with its `contents` and return the entries, sorted
+# as the caller listed them.
+[[test_helper]]
+fn checked_out(worktree: @Worktree, paths: [StrView], contents: [StrView]) -> Vec<CheckoutEntry>
+    var out: Vec<CheckoutEntry> = vec_new<CheckoutEntry>()
+    for i in 0..paths.len
+        let target: CheckoutEntry = file_entry(paths[i], contents[i])
+        match worktree.write(@target, span_from_strview(contents[i]))
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "the fixture file is written"
+        out.push(target)
+    out
+
+fn listed(paths: [StrView], contents: [StrView]) -> Vec<CheckoutEntry>
+    var out: Vec<CheckoutEntry> = vec_new<CheckoutEntry>()
+    for i in 0..paths.len
+        out.push(file_entry(paths[i], contents[i]))
+    out
+
+# The index a clean checkout of `files` leaves, refreshed against the
+# worktree.
+fn refreshed(worktree: @Worktree, dir: StrView, files: @Vec<CheckoutEntry>) -> Refresh
+    var index: Index = index_new(2, HashKind.Sha1)
+    for i in 0..files.len()
+        index.add(worktree.index_entry(@files[i]))
+    refresh_index(@index, dir, IndexTimestamp.from_time(0))
+
+# The refusal `plan_move` gave, in words.
+[[test_helper]]
+fn plan_refusal(r: Result<MovePlan, PlanError>) -> String
+    match r
+        Ok(_) =>
+            assert false, "the move is refused"
+            string_from("")
+        Err(e) => e.describe()
+
+# Only what differs moves: a changed path is removed and written, a dropped
+# one removed, an added one written, and a shared one left alone; the next
+# index is the new commit's files, in order.
+[[test]]
+fn test_plan_move_changes_only_what_differs() -> i32
+    let root: String = fresh_repo("plandiff")
+    let worktree: Worktree = open_worktree(root.as_view())
+    let old_paths: [3]StrView = ["a.txt", "gone.txt", "same.txt"]
+    let old_text: [3]StrView = ["a\n", "g\n", "s\n"]
+    let old: Vec<CheckoutEntry> = checked_out(@worktree, @old_paths, @old_text)
+    let new_paths: [3]StrView = ["a.txt", "new.txt", "same.txt"]
+    let new_text: [3]StrView = ["a two\n", "n\n", "s\n"]
+    let new: Vec<CheckoutEntry> = listed(@new_paths, @new_text)
+    let refresh: Refresh = refreshed(@worktree, root.as_view(), @old)
+    match plan_move(@worktree, @refresh, @old, @new)
+        Ok(plan) =>
+            assert plan.removals.len() == 2, "two old paths go"
+            assert plan.removals[0] == 0 and plan.removals[1] == 1, "a.txt and gone.txt"
+            assert plan.writes.len() == 2, "two new paths are written"
+            assert plan.writes[0] == 0 and plan.writes[1] == 1, "a.txt and new.txt"
+            assert plan.clears.len() == 0, "no directory is in the way"
+            for at in 0..plan.removals.len()
+                let r: i64 = plan.removals[at]
+                match worktree.remove(old[r].path.as_view())
+                    Ok(_) => pass
+                    Err(_) =>
+                        assert false, "the removal runs"
+            for at in 0..plan.writes.len()
+                let w: i64 = plan.writes[at]
+                match worktree.write(@new[w], span_from_strview(new_text[w]))
+                    Ok(_) => pass
+                    Err(_) =>
+                        assert false, "the write runs"
+            let index: Index = plan.next_index(@worktree, @refresh, @old, @new)
+            assert index.entry_count() == 3, "the new commit's three files"
+            for j in 0..3
+                match index.entry(j)
+                    Some(entry) =>
+                        assert entry.path.as_view().eq(new_paths[j]), "in path order"
+                        assert entry.id.same(new[j].id), "with the new objects"
+                    None =>
+                        assert false, "the entry is there"
+        Err(_) =>
+            assert false, "a clean worktree moves"
+    remove_dir_all(root.as_view())
+    0
+
+# A worktree change to a path the move rewrites refuses the whole move.
+[[test]]
+fn test_plan_move_refuses_a_local_change() -> i32
+    let root: String = fresh_repo("planlocal")
+    let worktree: Worktree = open_worktree(root.as_view())
+    let paths: [1]StrView = ["a.txt"]
+    let old_text: [1]StrView = ["a\n"]
+    let old: Vec<CheckoutEntry> = checked_out(@worktree, @paths, @old_text)
+    let refresh_before: Refresh = refreshed(@worktree, root.as_view(), @old)
+    match worktree.remove("a.txt")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the fixture is removed"
+    wrote(@worktree, "a.txt", FileMode.Regular, "an edit\n")
+    let index: @Index = refresh_before.index()
+    let refresh: Refresh = refresh_index(index, root.as_view(), IndexTimestamp.from_time(0))
+    let new_text: [1]StrView = ["a two\n"]
+    let new: Vec<CheckoutEntry> = listed(@paths, @new_text)
+    let why: String = plan_refusal(plan_move(@worktree, @refresh, @old, @new))
+    assert why.eq("your local changes to `a.txt` would be overwritten by checkout"), "why"
+    remove_dir_all(root.as_view())
+    0
+
+# A directory where the new commit has a file: planned for clearing when it
+# holds only empty directories, refused while it holds a file.
+[[test]]
+fn test_plan_move_clears_only_an_empty_directory() -> i32
+    let root: String = fresh_repo("planclear")
+    let worktree: Worktree = open_worktree(root.as_view())
+    let old_paths: [1]StrView = ["x"]
+    let old_text: [1]StrView = ["x\n"]
+    let old: Vec<CheckoutEntry> = checked_out(@worktree, @old_paths, @old_text)
+    let refresh: Refresh = refreshed(@worktree, root.as_view(), @old)
+    let new_paths: [2]StrView = ["build", "x"]
+    let new_text: [2]StrView = ["b\n", "x\n"]
+    let new: Vec<CheckoutEntry> = listed(@new_paths, @new_text)
+    match mkdir(path_join(root.as_view(), "build").as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "build/ is created"
+    match plan_move(@worktree, @refresh, @old, @new)
+        Ok(plan) =>
+            assert plan.clears.len() == 1 and plan.clears[0] == 0, "build/ is cleared"
+            assert plan.writes.len() == 1 and plan.writes[0] == 0, "then build is written"
+        Err(_) =>
+            assert false, "an empty directory is no obstacle"
+    wrote(@worktree, "build/out.o", FileMode.Regular, "obj\n")
+    let why: String = plan_refusal(plan_move(@worktree, @refresh, @old, @new))
+    assert why.eq("untracked working tree file `build` would be overwritten"), "why"
+    remove_dir_all(root.as_view())
+    0
+
+# A conflicted index refuses any move.
+[[test]]
+fn test_plan_move_refuses_an_unmerged_index() -> i32
+    let root: String = fresh_repo("planunmerged")
+    let worktree: Worktree = open_worktree(root.as_view())
+    let paths: [1]StrView = ["a.txt"]
+    let text: [1]StrView = ["a\n"]
+    let old: Vec<CheckoutEntry> = checked_out(@worktree, @paths, @text)
+    var index: Index = index_new(2, HashKind.Sha1)
+    var conflicted: IndexEntry = worktree.index_entry(@old[0])
+    conflicted.stage = 2
+    index.add(conflicted)
+    let refresh: Refresh = refresh_index(@index, root.as_view(), IndexTimestamp.from_time(0))
+    let why: String = plan_refusal(plan_move(@worktree, @refresh, @old, @old))
+    assert why.eq("path `a.txt` is unmerged; resolve the index first"), "why"
+    remove_dir_all(root.as_view())
+    0

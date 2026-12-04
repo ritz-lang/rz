@@ -25,7 +25,9 @@
 # On both Linux and Harland it rests on openat(2) and mkdirat(2) and
 # O_NOFOLLOW. Harland's namespace holds no symlink, so there O_NOFOLLOW has
 # nothing to refuse and the walk is safe by construction; on Linux the kernel
-# refuses a planted link at each component.
+# refuses a planted link at each component. remove, remove_dir and symlink
+# rest on unlinkat(2) and symlinkat(2), which Harland does not have: there
+# they are Err(Io(NoSys)).
 #
 # Ownership: a ConfinedRoot owns its directory descriptor and closes it when
 # dropped; close() releases it early and a second close is a no-op. A `deny`
@@ -142,60 +144,100 @@ fn confine_name(name: StrView, buf: *u8)
         *(buf + i) = name.get(i)
     *(buf + name.len) = 0
 
-# openat `path` under the root fd `root_fd`, descending each intermediate
-# component with CONFINE_DIR_OPEN and opening the last with `flags` (which
-# already carry O_NOFOLLOW and O_CLOEXEC).
-fn confined_fd_open(root_fd: i32, path: StrView, flags: i32, mode: i32) -> Result<Fd, ConfineError>
-    var cur: i32 = root_fd          # directory the next component is relative to
-    var owned: i32 = -1             # cur, when we opened it and must close it
+# The directory a walk's last component is relative to. The root's own fd is
+# borrowed; a directory the walk opened is owned and closed on drop.
+struct ParentDir
+    fd: i32
+    owned: bool
+
+impl Drop for ParentDir
+    fn drop(self: @&ParentDir)
+        if self.owned
+            sys_close(self.fd)
+            self.owned = false
+
+# The last component of a joined `path`.
+fn confine_last(path: StrView) -> StrView
     var rest: StrView = path
     loop
         let end: i64 = rest.find_byte('/')
-        let name: StrView = rest.take(end)
-        var cname: [4096]u8
-        confine_name(name, @cname[0])
         if end >= rest.len
-            let rc: i32 = sys_openat(cur, @cname[0], flags, mode)
-            if owned >= 0
-                sys_close(owned)
-            if rc < 0
-                return Err(confine_io(rc))
-            return Ok(fd_adopt(rc))
-        let next: i32 = sys_openat(cur, @cname[0], CONFINE_DIR_OPEN, 0)
-        if owned >= 0
-            sys_close(owned)
+            return rest
+        rest = rest.skip(end + 1)
+
+# Open every component of `path` but the last with CONFINE_DIR_OPEN, each
+# relative to the one before, starting at the root fd `root_fd`: a symlink or
+# a file in place of a directory ends the walk with an error.
+fn confined_parent(root_fd: i32, path: StrView) -> Result<ParentDir, ConfineError>
+    var parent: ParentDir = ParentDir { fd: root_fd, owned: false }
+    var rest: StrView = path
+    loop
+        let end: i64 = rest.find_byte('/')
+        if end >= rest.len
+            return Ok(parent)
+        var cname: [4096]u8
+        confine_name(rest.take(end), @cname[0])
+        let next: i32 = sys_openat(parent.fd, @cname[0], CONFINE_DIR_OPEN, 0)
         if next < 0
             return Err(confine_io(next))
-        owned = next
-        cur = next
+        parent = ParentDir { fd: next, owned: true }
         rest = rest.skip(end + 1)
+
+# openat `path` under the root fd `root_fd`, opening the last component with
+# `flags` (which already carry O_NOFOLLOW and O_CLOEXEC).
+fn confined_fd_open(root_fd: i32, path: StrView, flags: i32, mode: i32) -> Result<Fd, ConfineError>
+    let parent: ParentDir = confined_parent(root_fd, path)?
+    var cname: [4096]u8
+    confine_name(confine_last(path), @cname[0])
+    let rc: i32 = sys_openat(parent.fd, @cname[0], flags, mode)
+    if rc < 0
+        return Err(confine_io(rc))
+    Ok(fd_adopt(rc))
 
 # mkdirat the last component of `path` under the root fd, with every parent
 # already open and checked to be a real directory.
 fn confined_fd_mkdir(root_fd: i32, path: StrView, mode: i32) -> Result<(), ConfineError>
-    var cur: i32 = root_fd
-    var owned: i32 = -1
-    var rest: StrView = path
-    loop
-        let end: i64 = rest.find_byte('/')
-        let name: StrView = rest.take(end)
-        var cname: [4096]u8
-        confine_name(name, @cname[0])
-        if end >= rest.len
-            let rc: i32 = sys_mkdirat(cur, @cname[0], mode)
-            if owned >= 0
-                sys_close(owned)
-            if rc < 0
-                return Err(confine_io(rc))
-            return Ok(())
-        let next: i32 = sys_openat(cur, @cname[0], CONFINE_DIR_OPEN, 0)
-        if owned >= 0
-            sys_close(owned)
-        if next < 0
-            return Err(confine_io(next))
-        owned = next
-        cur = next
-        rest = rest.skip(end + 1)
+    let parent: ParentDir = confined_parent(root_fd, path)?
+    var cname: [4096]u8
+    confine_name(confine_last(path), @cname[0])
+    let rc: i32 = sys_mkdirat(parent.fd, @cname[0], mode)
+    if rc < 0
+        return Err(confine_io(rc))
+    Ok(())
+
+# unlinkat the last component of `path` under the root fd. `flags` is 0 for
+# a file or symlink, which unlinkat never follows, or AT_REMOVEDIR.
+[[target_os = "linux"]]
+fn confined_fd_unlink(root_fd: i32, path: StrView, flags: i32) -> Result<(), ConfineError>
+    let parent: ParentDir = confined_parent(root_fd, path)?
+    var cname: [4096]u8
+    confine_name(confine_last(path), @cname[0])
+    let rc: i32 = sys_unlinkat(parent.fd, @cname[0], flags)
+    if rc < 0
+        return Err(confine_io(rc))
+    Ok(())
+
+# symlinkat a link holding `target` as the last component of `path`.
+[[target_os = "linux"]]
+fn confined_fd_symlink(root_fd: i32, path: StrView, target: StrView) -> Result<(), ConfineError>
+    let parent: ParentDir = confined_parent(root_fd, path)?
+    var cname: [4096]u8
+    confine_name(confine_last(path), @cname[0])
+    var ctarget: [4096]u8
+    confine_name(target, @ctarget[0])
+    let rc: i32 = sys_symlinkat(@ctarget[0], parent.fd, @cname[0])
+    if rc < 0
+        return Err(confine_io(rc))
+    Ok(())
+
+# Harland has no unlinkat or symlinkat yet, so nothing is removed or linked.
+[[target_os = "harland"]]
+fn confined_fd_unlink(root_fd: i32, path: StrView, flags: i32) -> Result<(), ConfineError>
+    Err(ConfineError.Io(Errno.NoSys))
+
+[[target_os = "harland"]]
+fn confined_fd_symlink(root_fd: i32, path: StrView, target: StrView) -> Result<(), ConfineError>
+    Err(ConfineError.Io(Errno.NoSys))
 
 # mkdirat every component of `path` that is not already a directory, then
 # open each with O_NOFOLLOW so a symlink or a file cannot stand in for a
@@ -273,6 +315,34 @@ impl ConfinedRoot
     pub fn mkdir_all(self: @ConfinedRoot, rel: StrView, mode: i32) -> Result<(), ConfineError>
         let path: String = self.join(rel)?
         confined_fd_mkdir_all(self.dir, path.as_view(), mode)
+
+    # Remove the file or symlink `rel` under the root. A symlink is removed
+    # itself, never its target. Err(Io(NoEnt)) when nothing has that name,
+    # Err(Io(IsDir)) for a directory.
+    pub fn remove(self: @ConfinedRoot, rel: StrView) -> Result<(), ConfineError>
+        let path: String = self.join(rel)?
+        confined_fd_unlink(self.dir, path.as_view(), 0)
+
+    # Remove the empty directory `rel` under the root. Err(Io(NotEmpty))
+    # while it holds anything; Err(Io(NotDir)) for a file or symlink.
+    pub fn remove_dir(self: @ConfinedRoot, rel: StrView) -> Result<(), ConfineError>
+        let path: String = self.join(rel)?
+        confined_fd_unlink(self.dir, path.as_view(), AT_REMOVEDIR)
+
+    # Create `rel` under the root as a symlink holding `target`. The target
+    # is only text: it is never resolved here, and every later operation on
+    # the root refuses to walk through the link. Err(Nul), Err(Empty) or
+    # Err(TooLong) for a target the kernel cannot take, Err(Io(Exist)) when
+    # `rel` exists.
+    pub fn symlink(self: @ConfinedRoot, rel: StrView, target: StrView) -> Result<(), ConfineError>
+        if target.find_byte(0) < target.len
+            return Err(ConfineError.Nul)
+        if target.is_empty()
+            return Err(ConfineError.Empty)
+        if target.len >= CONFINE_PATH_MAX
+            return Err(ConfineError.TooLong)
+        let path: String = self.join(rel)?
+        confined_fd_symlink(self.dir, path.as_view(), target)
 
     # Close the root directory. A second close, or a close after drop, is a
     # no-op; Err is close(2)'s.
