@@ -1,0 +1,165 @@
+# ritzlib/ipc.ritz - fixed-size messages between processes over a channel (Harland)
+#
+# A channel endpoint is a capability (ritzlib.cap). A Message is the fixed
+# 4096-byte record the kernel copies between the endpoints of a pair: a
+# 16-byte header and up to 4080 payload bytes. send() and recv() turn the
+# kernel's integer into a Result; recv() is non-blocking and answers
+# Err(Again) when the queue is empty, which is how a server polls.
+#
+#     match recv(@endpoint, @&msg)
+#         Ok(got) => ...             # got.sender, got.len
+#         Err(Again) => ...          # nothing waiting
+#         Err(e) => ...
+#
+# Linux has no channel capability; there every operation is Err(NoSys).
+
+import ritzlib.sys {
+    syscall1, syscall2, syscall3, SYS_IPC_SEND, SYS_IPC_RECV, SYS_IPC_CLOSE,
+}
+import ritzlib.errno { Errno, errno_check }
+import ritzlib.result { Result }
+import ritzlib.cap { CapHandle }
+import ritzlib.option { Option }
+
+# The most payload a message carries; the header makes the record 4096 bytes.
+pub const MSG_MAX_PAYLOAD: i64 = 4080
+
+# The kernel's message header. A sender reads the type and payload length;
+# seq lets a protocol match a reply to its request.
+pub struct MessageHeader
+    msg_type: u32
+    flags: u32
+    seq: u32
+    payload_len: u32
+
+# One channel message: a header and its payload bytes.
+pub struct Message
+    header: MessageHeader
+    payload: [4080]u8
+
+impl Message
+    # An empty message of type `msg_type`.
+    pub fn new(msg_type: u32) -> Message
+        Message {
+            header: MessageHeader {
+                msg_type: msg_type,
+                flags: 0,
+                seq: 0,
+                payload_len: 0,
+            },
+            payload: [0; 4080],
+        }
+
+    # The message's type, the protocol's discriminator.
+    pub fn msg_type(self: @Message) -> u32
+        self.header.msg_type
+
+    # Set the message's type.
+    pub fn set_msg_type(self: @&Message, msg_type: u32)
+        self.header.msg_type = msg_type
+
+    # The sequence number, which a protocol may use to match a reply.
+    pub fn seq(self: @Message) -> u32
+        self.header.seq
+
+    # Set the sequence number.
+    pub fn set_seq(self: @&Message, seq: u32)
+        self.header.seq = seq
+
+    # How many payload bytes the message carries, 0..MSG_MAX_PAYLOAD.
+    pub fn payload_len(self: @Message) -> i64
+        self.header.payload_len as i64
+
+    # Set the payload length, clamped to 0..MSG_MAX_PAYLOAD.
+    pub fn set_payload_len(self: @&Message, n: i64)
+        var clamped: i64 = n
+        if clamped < 0
+            clamped = 0
+        if clamped > MSG_MAX_PAYLOAD
+            clamped = MSG_MAX_PAYLOAD
+        self.header.payload_len = clamped as u32
+
+    # Put `value` big-endian at payload byte `off`. False when four bytes do
+    # not fit there.
+    pub fn write_u32(self: @&Message, off: i64, value: u32) -> bool
+        if not field_fits(off)
+            return false
+        self.payload[off] = (value >> 24) as u8
+        self.payload[off + 1] = (value >> 16) as u8
+        self.payload[off + 2] = (value >> 8) as u8
+        self.payload[off + 3] = value as u8
+        true
+
+    # The big-endian u32 at payload byte `off`, or None when four bytes do
+    # not fit there: a length from the wire is checked before it is read.
+    pub fn read_u32(self: @Message, off: i64) -> Option<u32>
+        if not field_fits(off)
+            return None
+        Some(
+            ((self.payload[off] as u32) << 24) |
+            ((self.payload[off + 1] as u32) << 16) |
+            ((self.payload[off + 2] as u32) << 8) |
+            (self.payload[off + 3] as u32)
+        )
+
+# True when a four-byte field at `off` is inside the payload.
+fn field_fits(off: i64) -> bool
+    off >= 0 and off + 4 <= MSG_MAX_PAYLOAD
+
+# A message that arrived: who sent it and how many payload bytes it has.
+pub struct Received
+    sender: u32
+    len: i64
+
+impl Received
+    # The pid that sent the message.
+    pub fn sender(self: @Received) -> u32
+        self.sender
+
+    # The number of payload bytes the sender set.
+    pub fn len(self: @Received) -> i64
+        self.len
+
+# Send `msg` on the endpoint `to` names. Err(Perm) when the caller does not
+# hold that endpoint with CAP_RIGHT_SEND; Err(NoSys) off Harland.
+pub fn send(to: @CapHandle, msg: @Message) -> Result<(), Errno>
+    errno_check(platform_send(to.packed(), msg))
+
+# Receive one message from `from` into `msg`, filling it and reporting the
+# sender. Err(Again) when the queue is empty; Err(Perm) without
+# CAP_RIGHT_RECV; Err(NoSys) off Harland.
+pub fn recv(from: @CapHandle, msg: @&Message) -> Result<Received, Errno>
+    var sender: u32 = 0
+    let len: i64 = platform_recv(from.packed(), msg, @&sender)
+    errno_check(len)?
+    Ok(Received { sender: sender, len: len })
+
+# Drop this process's endpoint handle, closing the channel when no other
+# handle names it. Err(Perm) when the caller does not hold it as a channel
+# entry; Err(NoSys) off Harland.
+pub fn close(endpoint: @CapHandle) -> Result<(), Errno>
+    errno_check(platform_close(endpoint.packed()))
+
+[[target_os = "harland"]]
+fn platform_send(handle: u64, msg: @Message) -> i64
+    syscall2(SYS_IPC_SEND, handle as i64, msg as i64)
+
+[[target_os = "harland"]]
+fn platform_recv(handle: u64, msg: @&Message, sender: @&u32) -> i64
+    syscall3(SYS_IPC_RECV, handle as i64, msg as i64, sender as i64)
+
+[[target_os = "harland"]]
+fn platform_close(handle: u64) -> i64
+    syscall1(SYS_IPC_CLOSE, handle as i64)
+
+[[target_os = "linux"]]
+fn platform_send(handle: u64, msg: @Message) -> i64
+    -(Errno.NoSys.code() as i64)
+
+[[target_os = "linux"]]
+fn platform_recv(handle: u64, msg: @&Message, sender: @&u32) -> i64
+    -(Errno.NoSys.code() as i64)
+
+[[target_os = "linux"]]
+fn platform_close(handle: u64) -> i64
+    -(Errno.NoSys.code() as i64)

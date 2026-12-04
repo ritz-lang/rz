@@ -55,13 +55,29 @@ pub fn terminal_start(line: StrView, cols: i64, rows: i64) -> Result<Terminal, T
     let argv: [3]StrView = ["rzsh", "-c", line]
     spawn(RZSH, @argv, cols, rows)
 
-# The slave end to give the child's 0-2, owned by the caller. Linux's
-# pty_open returns only the master, so the slave is opened by number;
-# Harland's returns both endpoints, so a dup of the pair's slave is used.
+# The slave end to give the child's 0-2. Linux's pty_open returns only the
+# master, so the slave is opened by number and owned by the caller; Harland's
+# returns both ends already, and the Pty owns its slave for as long as it
+# lives.
+[[target_os = "linux"]]
 fn child_slave(pty: @Pty) -> Result<Fd, Errno>
-    if pty.slave_fd().raw() >= 0
-        return pty.slave_fd().dup()
     pty.open_slave()
+
+[[target_os = "harland"]]
+fn child_slave(pty: @Pty) -> Result<Fd, Errno>
+    Ok(*pty.slave_fd())
+
+# Drop the parent's slave ends once the child holds its own. On Linux `slave`
+# is the descriptor child_slave opened, separate from the Pty's; on Harland it
+# is the Pty's own, and close_slave releases it (there is no dup(2) there).
+[[target_os = "linux"]]
+fn release_child_slave(slave: @&Fd, pty: @&Pty)
+    let _closed: Result<(), Errno> = slave.close()
+    let _closed_stored: Result<(), Errno> = pty.close_slave()
+
+[[target_os = "harland"]]
+fn release_child_slave(_slave: @&Fd, pty: @&Pty)
+    let _closed: Result<(), Errno> = pty.close_slave()
 
 # `path` on a new pty, given `argv`, sized to cols-by-rows. `argv[0]` is the
 # name the program sees. A host test passes `/bin/sh` where Harland has rzsh.
@@ -84,13 +100,12 @@ pub fn spawn(
     var child: Child = match cmd.spawn()
         Ok(c) => c
         Err(e) =>
-            let _closed_slave: Result<(), Errno> = slave.close()
+            release_child_slave(@&slave, @&pty)
             let _closed: Result<(), Errno> = pty.close()
             return Err(TerminalError.NoSpawn(e))
     # The child has its own handles on 0-2; keeping the parent's copies
     # would hide its end of input when it exits.
-    let _closed_slave: Result<(), Errno> = slave.close()
-    let _closed: Result<(), Errno> = pty.close_slave()
+    release_child_slave(@&slave, @&pty)
     Ok(Terminal { pty: pty, child: child, ended: false, cols: cols, rows: rows })
 
 pub struct Terminal

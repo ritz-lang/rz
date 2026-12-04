@@ -1,7 +1,8 @@
 # What /bin/init becomes for a mode other than the suite (user/boot_mode.ritz
-# chooses): the shell, the Prism session, or one program. init.ritz runs the
-# suite itself; init_interactive and init_prism are these modes as their own
-# /bin/init, for the boot images that still install one.
+# chooses): the shell, the Prism session, the display server with one client,
+# or one program. init.ritz runs the suite itself; init_interactive and
+# init_prism are these modes as their own /bin/init, for the boot images that
+# still install one.
 #
 # image-optional: /bin/prismd /bin/prismterm
 # The split session's pair; init starts them when the image carries them and
@@ -252,6 +253,110 @@ pub fn prism_session_mode() -> i32
     print_version()
     run_session()
     stay_alive()
+
+# The boot grants below land in an order this file fixes, so each child's
+# handles are known before it runs. A child inherits four entries (indices
+# 0..3, generations 1..4); prismd then takes input (4/5), the display (5/6)
+# and its endpoint (6/7), and the client takes its endpoint (4/5). The
+# programs name their endpoint as a constant; input and display are found by
+# kind at the syscall. A grant that lands elsewhere is reported here rather
+# than left to fail later.
+const PRISMD_INPUT_HANDLE: u64 = (5 << 32) | 4
+const PRISMD_DISPLAY_HANDLE: u64 = (6 << 32) | 5
+const PRISMD_ENDPOINT_HANDLE: u64 = (7 << 32) | 6
+const CLIENT_ENDPOINT_HANDLE: u64 = (5 << 32) | 4
+
+# Give `source` to `pid` and check it landed at the handle `expected`.
+fn grant_at(source: CapHandle, pid: i32, rights: u32, expected: u64, what: StrView) -> bool
+    match source.grant(pid as u32, rights)
+        Ok(granted) =>
+            if granted.packed() != expected
+                print("[init_prismd] {what} landed at {granted.packed()}, expected {expected}\n")
+                return false
+            true
+        Err(e) =>
+            print("[init_prismd] {what} grant failed (errno {e.code()})\n")
+            false
+
+# mode=prismd: the display server and one test client, for the boot gate.
+# init owns the channel, grants each end, waits for the client to receive a
+# frame, then stops the server; its return powers the machine off. The
+# explicit grants here are the strongest path the base has: cap grant, not
+# ambient inheritance. prismd still inherits DISPLAY at spawn and drops it;
+# M0.3 (#5550) removes that inheritance.
+pub fn prismd_mode() -> i32
+    let pair: ChannelPair = match channel_create()
+        Ok(p) => p
+        Err(e) =>
+            print("[init_prismd] no channel pair (errno {e.code()})\n")
+            return 1
+
+    var server: Child = match start("/bin/prismd")
+        Ok(c) => c
+        Err(e) =>
+            print("[init_prismd] /bin/prismd did not start (errno {e.code()})\n")
+            return 1
+    let endpoint_rights: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV
+    var granted: bool = true
+    if not grant_at(
+        CapHandle.from_packed(INIT_INPUT_HANDLE), server.pid(),
+        CAP_RIGHT_READ, PRISMD_INPUT_HANDLE, "input")
+        granted = false
+    if not grant_at(
+        CapHandle.from_packed(INIT_DISPLAY_HANDLE), server.pid(), CAP_RIGHT_WRITE,
+        PRISMD_DISPLAY_HANDLE, "display")
+        granted = false
+    if not grant_at(
+        pair.endpoint_a, server.pid(), endpoint_rights,
+        PRISMD_ENDPOINT_HANDLE, "server endpoint")
+        granted = false
+
+    var client: Child = match start("/bin/prism_client")
+        Ok(c) => c
+        Err(e) =>
+            print("[init_prismd] /bin/prism_client did not start (errno {e.code()})\n")
+            let _ = server.kill()
+            return 1
+    if not grant_at(
+        pair.endpoint_b, client.pid(), endpoint_rights,
+        CLIENT_ENDPOINT_HANDLE, "client endpoint")
+        granted = false
+
+    # init keeps no copy of either end: the channel closes when both
+    # processes have let go.
+    let _ = pair.endpoint_a.revoke()
+    let _ = pair.endpoint_b.revoke()
+    if not granted
+        print("[init_prismd] a grant did not land where the children expect it\n")
+        let _ = client.kill()
+        let _ = server.kill()
+        let _ = client.wait()
+        let _ = server.wait()
+        return 1
+    print("[init_prismd] prismd and its client are up\n")
+
+    match client.wait()
+        Ok(code) => print("[init_prismd] client exited {code}\n")
+        Err(e) => print("[init_prismd] lost the client (errno {e.code()})\n")
+    # prismd stops on the client's DISCONNECT, which it reads on its next
+    # 16 ms tick; give it a few before deciding it is stuck.
+    sleep_ms(100)
+    # prismd stops when its client disconnects; if it did not, stop it.
+    match server.try_wait()
+        Ok(state) =>
+            match state
+                Some(code) => print("[init_prismd] prismd exited {code}\n")
+                None => stop_server(@&server)
+        Err(_) => stop_server(@&server)
+    0
+
+fn stop_server(child: @&Child)
+    match child.kill()
+        Ok(_) => pass
+        Err(e) => print("[init_prismd] could not stop prismd (errno {e.code()})\n")
+    match child.wait()
+        Ok(code) => print("[init_prismd] prismd exited {code}\n")
+        Err(_) => pass
 
 # run=PATH [ARG...]: run the one program, print its status on the fixed line
 # `[init] run PATH exited N` a boot script reads, and return it, which powers

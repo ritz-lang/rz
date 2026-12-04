@@ -1,0 +1,191 @@
+# prism_client: the one client mode=prismd boots.
+#
+# It connects to prismd, creates a 64x48 surface, adopts the shared buffer
+# the server grants, fills it with a 16-pixel red and blue checker, commits
+# it, and waits for the server's FRAME before disconnecting. That round trip
+# is what the boot gate checks: a client surface composited by the server.
+#
+# The endpoint handle is the one init grants (indium/user/init_modes.ritz,
+# mode=prismd), named by prismd/handles. The ambient display is revoked once
+# the endpoint answers, so this process holds no display capability.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.ipc { Message, recv, send }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.shm { Shm }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.time { sleep_ms }
+
+import prismd.handles { CLIENT_ENDPOINT, drop_ambient_display }
+import prismd.protocol {
+    MSG_CONTROL, PROTOCOL_VERSION, ClientOp, ServerOp, Control, put_control,
+    read_control, stride_of, surface_bytes,
+}
+import prismd.scene { ROLE_TOPLEVEL }
+
+const SURFACE_WIDTH: i64 = 64
+const SURFACE_HEIGHT: i64 = 48
+const CHECKER_EDGE: i64 = 16
+
+# Premultiplied RGBA8888, red in the low byte and alpha in the high: fully
+# opaque red and blue.
+const RED: u32 = 0xFF0000FF
+const BLUE: u32 = 0xFFFF0000
+
+# How many 2 ms polls to wait for the server, roughly four seconds: enough
+# for the grant and the first frames, short enough to fail a stuck boot.
+const RETRIES: i64 = 2000
+const POLL_MS: i64 = 2
+
+# What the client does after one server message.
+enum Reply
+    Wait
+    Stop(i32)               # leave main with this status
+
+fn send_control(to: @CapHandle, control: Control) -> Result<(), Errno>
+    var msg: Message = Message.new(MSG_CONTROL)
+    put_control(@&msg, control)
+    send(to, @msg)
+
+# True while the endpoint is not granted yet: init's grant follows the spawn.
+fn retryable(e: Errno) -> bool
+    match e
+        Perm => true
+        _ => false
+
+# Send CONNECT until the granted endpoint answers.
+fn connect_until(to: @CapHandle) -> bool
+    let hello: Control = Control.new(ClientOp.Connect.code(), PROTOCOL_VERSION, 0, 0, 0, 0)
+    for _ in 0..RETRIES
+        match send_control(to, hello)
+            Ok(_) => return true
+            Err(e) =>
+                if not retryable(e)
+                    print("prism_client: cannot reach the server (errno {e.code()})\n")
+                    return false
+        sleep_ms(1)
+    false
+
+# Paint the checker into `pixels`, whose rows are `stride` wide.
+fn fill_checker(pixels: Span<u32>, stride: i64)
+    for y in 0..SURFACE_HEIGHT
+        for x in 0..SURFACE_WIDTH
+            let odd: bool = ((x / CHECKER_EDGE) + (y / CHECKER_EDGE)) % 2 == 1
+            let colour: u32 = if odd then BLUE else RED
+            *(pixels.get_ptr(y * stride + x)) = colour
+
+# Adopt the buffer the server granted, fill it, and commit it. A buffer
+# smaller than the surface would put the checker past its mapping, so the
+# size the server states is checked before it is mapped.
+fn adopt_buffer(endpoint: @CapHandle, control: Control) -> bool
+    if control.d as i64 < surface_bytes(SURFACE_WIDTH, SURFACE_HEIGHT)
+        print("prism_client: buffer of {control.d} bytes is too small\n")
+        return false
+    let packed: u64 = (control.b as u64) | ((control.c as u64) << 32)
+    let shm: Shm = match Shm.from_handle(packed as i64, control.d as i64)
+        Ok(s) => s
+        Err(e) =>
+            print("prism_client: buffer handle refused (errno {e.code()})\n")
+            return false
+    let bytes: Span<u8> = match shm.map()
+        Ok(m) => m
+        Err(e) =>
+            print("prism_client: cannot map the buffer (errno {e.code()})\n")
+            return false
+    let stride: i64 = stride_of(SURFACE_WIDTH)
+    let pixels: Span<u32> = span_from_ptr<u32>(bytes.as_ptr() as *u32, bytes.len() / 4)
+    fill_checker(pixels, stride)
+    let first: u32 = pixels.get(0)
+    print("prism_client: filled {SURFACE_WIDTH}x{SURFACE_HEIGHT} first pixel {first}\n")
+    match send_control(endpoint, Control.new(ClientOp.Commit.code(), control.a, 1, 0, 0, 0))
+        Ok(_) => true
+        Err(e) =>
+            print("prism_client: commit failed (errno {e.code()})\n")
+            false
+
+fn disconnect(endpoint: @CapHandle)
+    match send_control(endpoint, Control.new(ClientOp.Disconnect.code(), 0, 0, 0, 0, 0))
+        Ok(_) => pass
+        Err(e) => print("prism_client: disconnect failed (errno {e.code()})\n")
+
+# Act on one server message, and say whether the client is done.
+fn handle_reply(endpoint: @CapHandle, control: Control) -> Reply
+    let op: ServerOp = match ServerOp.from(control.op)
+        Some(o) => o
+        None =>
+            print("prism_client: op {control.op} is not the server's\n")
+            return Reply.Wait
+    match op
+        Welcome =>
+            print("prism_client: welcome v{control.b} screen {control.c}x{control.d}\n")
+        Configure =>
+            print("prism_client: surface {control.a} {control.b}x{control.c}\n")
+        Buffer =>
+            if not adopt_buffer(endpoint, control)
+                return Reply.Stop(1)
+        Frame =>
+            print("prism_client: frame {control.b} for surface {control.a}\n")
+            disconnect(endpoint)
+            return Reply.Stop(0)
+        Key =>
+            print("prism_client: key {control.a} down {control.c}\n")
+        Pointer =>
+            print("prism_client: pointer {control.a},{control.b} press {control.c}\n")
+    Reply.Wait
+
+# True while the endpoint is usable: a poll that finds nothing is Again.
+fn channel_open(e: Errno) -> bool
+    match e
+        Again => true
+        _ => false
+
+# Poll once for the server's next message. Some(status) when the client
+# should leave with it; None while the channel is open and nothing arrived.
+fn poll_once(endpoint: @CapHandle, msg: @&Message) -> Option<i32>
+    match recv(endpoint, msg)
+        Ok(_) =>
+            let control: Control = match read_control(msg)
+                Some(c) => c
+                None =>
+                    print("prism_client: a message that is not a control\n")
+                    return None
+            match handle_reply(endpoint, control)
+                Wait => None
+                Stop(code) => Some(code)
+        Err(e) =>
+            if channel_open(e)
+                return None
+            print("prism_client: channel failed (errno {e.code()})\n")
+            Some(1)
+
+[[target_os = "harland"]]
+pub fn main() -> i32
+    let endpoint: CapHandle = CapHandle.from_packed(CLIENT_ENDPOINT)
+    if not connect_until(@endpoint)
+        print("prism_client: no display server on the granted endpoint\n")
+        return 1
+    match drop_ambient_display()
+        Ok(_) => pass
+        Err(e) =>
+            print("prism_client: ambient display not revoked (errno {e.code()})\n")
+            return 1
+    print("prism_client: connected\n")
+    let create: Control = Control.new(
+        ClientOp.CreateSurface.code(), SURFACE_WIDTH as u32, SURFACE_HEIGHT as u32,
+        ROLE_TOPLEVEL, 1, 0)
+    match send_control(@endpoint, create)
+        Ok(_) => pass
+        Err(e) =>
+            print("prism_client: create surface failed (errno {e.code()})\n")
+            return 1
+
+    var msg: Message = Message.new(MSG_CONTROL)
+    for _ in 0..RETRIES
+        match poll_once(@endpoint, @&msg)
+            Some(code) => return code
+            None => pass
+        sleep_ms(POLL_MS)
+    print("prism_client: no frame from the server\n")
+    1

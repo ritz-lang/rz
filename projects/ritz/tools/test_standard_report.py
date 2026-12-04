@@ -72,6 +72,11 @@ CASES = {
         "pub fn str_len(s: StrView) -> i64\n    1\n",
         [],
     ),
+    # A message's sequence number is a noun, not a C-style `streq`-like compare.
+    "bool-return miss: seq is a sequence number": (
+        "pub fn seq(self: @Message) -> u32\n    self.header.seq\n",
+        [],
+    ),
     # #4636: the C ctype names have no `_` to split on.
     "bool-return hit: isdigit": (
         "pub fn isdigit(c: u8) -> i32\n    1\n",

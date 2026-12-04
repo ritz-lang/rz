@@ -1,0 +1,253 @@
+# test_prismd_scene.ritz - the display server's scene graph and compositor
+#
+# A scene is a z-ordered run of surfaces, each with a 4x4 transform, drawn
+# into the damaged regions of a scanout. These tests drive it on the
+# in-memory RamFrame, the way the Harland server drives it on the GOP.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { Span, span_from_vec }
+import backend.scanout { RamFrame, Scanout }
+import types.rect { Rect }
+import prismd.scene { Scene, Surface, BACKGROUND, ROLE_TOPLEVEL, composite }
+import prismd.transform { Mat4 }
+
+# Surfaces hold premultiplied RGBA8888, little-endian: R in the low byte.
+# The scanout holds 0x00RRGGBB, so a source colour and the pixel it leaves
+# are two different constants.
+const RED: u32 = 0xFF0000FF
+const GREEN: u32 = 0xFF00FF00
+const BLUE: u32 = 0xFFFF0000
+const HALF_WHITE: u32 = 0x80808080
+const RED_RGB: u32 = 0x00FF0000
+const GREEN_RGB: u32 = 0x0000FF00
+const BLUE_RGB: u32 = 0x000000FF
+const SENTINEL: u32 = 0x00123456
+
+fn solid(w: i64, h: i64, px: u32) -> Vec<u32>
+    var v: Vec<u32> = vec_new<u32>()
+    for i in 0..(w * h)
+        v.push(px)
+    v
+
+# A surface viewing `pixels`, which the test keeps alive for the scene.
+fn surface_of(pixels: @Vec<u32>, w: i64, h: i64, opaque: bool) -> Surface
+    Surface.new(w, h, w, span_from_vec(pixels), ROLE_TOPLEVEL, opaque)
+
+[[test]]
+fn test_composite_puts_an_unmoved_surface_at_the_origin() -> i32
+    var frame = RamFrame.new(8, 8)
+    var scene = Scene.new(8, 8)
+    let pixels = solid(2, 2, RED)
+    let id = scene.add_surface(surface_of(@pixels, 2, 2, true), 0, 0, 0)
+    assert id == 1, "the first surface is id 1"
+    composite(@&scene, @&frame)
+    assert frame.pixel(0, 0) == RED_RGB, "the surface's top-left"
+    assert frame.pixel(1, 1) == RED_RGB, "the surface's bottom-right"
+    assert frame.pixel(2, 0) == BACKGROUND, "outside it, the background"
+    assert not scene.has_damage(), "the frame clears the damage"
+    0
+
+[[test]]
+fn test_composite_applies_the_node_position() -> i32
+    var frame = RamFrame.new(8, 8)
+    var scene = Scene.new(8, 8)
+    let pixels = solid(2, 2, GREEN)
+    let _id = scene.add_surface(surface_of(@pixels, 2, 2, true), 3, 1, 0)
+    composite(@&scene, @&frame)
+    assert frame.pixel(3, 1) == GREEN_RGB, "moved to (3, 1)"
+    assert frame.pixel(0, 0) == BACKGROUND, "and not at the origin"
+    0
+
+[[test]]
+fn test_composite_draws_the_higher_z_on_top_whatever_the_insert_order() -> i32
+    var frame = RamFrame.new(8, 8)
+    var scene = Scene.new(8, 8)
+    let green = solid(2, 2, GREEN)
+    let red = solid(4, 4, RED)
+    let _top = scene.add_surface(surface_of(@green, 2, 2, true), 1, 1, 10)
+    let _bottom = scene.add_surface(surface_of(@red, 4, 4, true), 0, 0, 0)
+    composite(@&scene, @&frame)
+    assert frame.pixel(0, 0) == RED_RGB, "the lower z shows around it"
+    assert frame.pixel(1, 1) == GREEN_RGB, "the higher z covers the middle"
+    assert frame.pixel(2, 2) == GREEN_RGB, "and all of its own area"
+    0
+
+[[test]]
+fn test_composite_blends_a_translucent_surface() -> i32
+    var frame = RamFrame.new(4, 4)
+    var scene = Scene.new(4, 4)
+    let red = solid(4, 4, RED)
+    let white = solid(2, 2, HALF_WHITE)
+    let _bg = scene.add_surface(surface_of(@red, 4, 4, true), 0, 0, 0)
+    let _fg = scene.add_surface(surface_of(@white, 2, 2, false), 0, 0, 1)
+    composite(@&scene, @&frame)
+    # Half-white premultiplied over red: red saturates, green and blue lift.
+    assert frame.pixel(0, 0) == 0x00FF8080, "50% white over red"
+    assert frame.pixel(3, 3) == RED_RGB, "outside the translucent surface"
+    0
+
+[[test]]
+fn test_composite_scales_a_surface_through_its_transform() -> i32
+    var frame = RamFrame.new(8, 8)
+    var scene = Scene.new(8, 8)
+    let pixels = solid(2, 2, BLUE)
+    let id = scene.add_surface(surface_of(@pixels, 2, 2, true), 0, 0, 0)
+    let scale = Mat4.scale(2.0, 2.0, 1.0)
+    assert scene.set_transform(id, @scale), "the surface exists"
+    composite(@&scene, @&frame)
+    assert frame.pixel(3, 3) == BLUE_RGB, "each source pixel covers 2x2"
+    assert frame.pixel(4, 4) == BACKGROUND, "past the scaled bounds"
+    0
+
+[[test]]
+fn test_composite_touches_only_the_damaged_region() -> i32
+    var frame = RamFrame.new(16, 16)
+    var scene = Scene.new(16, 16)
+    let pixels = solid(2, 2, RED)
+    let _id = scene.add_surface(surface_of(@pixels, 2, 2, true), 0, 0, 0)
+    composite(@&scene, @&frame)
+    frame.put(8, 8, SENTINEL)
+    scene.add_damage(Rect.new(0, 0, 1, 1))
+    assert scene.region_count() == 1, "one small region"
+    composite(@&scene, @&frame)
+    assert frame.pixel(0, 0) == RED_RGB, "the damaged pixel is redrawn"
+    assert frame.pixel(8, 8) == SENTINEL, "the rest of the frame is untouched"
+    0
+
+[[test]]
+fn test_moving_a_surface_damages_both_its_old_and_its_new_place() -> i32
+    var frame = RamFrame.new(16, 8)
+    var scene = Scene.new(16, 8)
+    let pixels = solid(1, 1, RED)
+    let id = scene.add_surface(surface_of(@pixels, 1, 1, true), 0, 0, 0)
+    composite(@&scene, @&frame)
+    frame.put(3, 0, SENTINEL)
+    assert scene.set_position(id, 5, 0), "the surface exists"
+    composite(@&scene, @&frame)
+    assert frame.pixel(0, 0) == BACKGROUND, "the old place is cleared"
+    assert frame.pixel(5, 0) == RED_RGB, "the new place is painted"
+    assert frame.pixel(3, 0) == SENTINEL, "the gap between them is untouched"
+    0
+
+[[test]]
+fn test_removing_a_surface_damages_its_area() -> i32
+    var frame = RamFrame.new(8, 8)
+    var scene = Scene.new(8, 8)
+    let pixels = solid(2, 2, RED)
+    let id = scene.add_surface(surface_of(@pixels, 2, 2, true), 1, 1, 0)
+    composite(@&scene, @&frame)
+    assert scene.remove_surface(id), "the surface exists"
+    assert scene.node_count() == 0, "it is gone"
+    composite(@&scene, @&frame)
+    assert frame.pixel(1, 1) == BACKGROUND, "its old area is redrawn"
+    0
+
+[[test]]
+fn test_scene_reports_the_screen_size() -> i32
+    let scene = Scene.new(40, 30)
+    assert scene.width() == 40, "the width"
+    assert scene.height() == 30, "the height"
+    let empty = Scene.new(-1, -1)
+    assert empty.width() == 0, "a negative width clamps to zero"
+    assert empty.height() == 0, "a negative height clamps to zero"
+    0
+
+[[test]]
+fn test_hiding_a_surface_removes_it_from_the_frame_and_hit_test() -> i32
+    var frame = RamFrame.new(8, 8)
+    var scene = Scene.new(8, 8)
+    let pixels = solid(2, 2, RED)
+    let id = scene.add_surface(surface_of(@pixels, 2, 2, true), 1, 1, 0)
+    composite(@&scene, @&frame)
+    assert frame.pixel(1, 1) == RED_RGB, "visible at first"
+    assert scene.set_visible(id, false), "the surface exists"
+    composite(@&scene, @&frame)
+    assert frame.pixel(1, 1) == BACKGROUND, "hidden, its area is the background"
+    assert scene.hit_test(1, 1).is_none(), "a hidden surface takes no input"
+    assert scene.set_visible(id, true), "the surface exists"
+    composite(@&scene, @&frame)
+    assert frame.pixel(1, 1) == RED_RGB, "shown again"
+    assert not scene.set_visible(99, false), "an unknown surface"
+    0
+
+[[test]]
+fn test_restacking_a_surface_changes_which_one_is_on_top() -> i32
+    var frame = RamFrame.new(8, 8)
+    var scene = Scene.new(8, 8)
+    let red = solid(4, 4, RED)
+    let green = solid(2, 2, GREEN)
+    let _bottom = scene.add_surface(surface_of(@red, 4, 4, true), 0, 0, 0)
+    let top = scene.add_surface(surface_of(@green, 2, 2, true), 1, 1, 5)
+    composite(@&scene, @&frame)
+    assert frame.pixel(1, 1) == GREEN_RGB, "the higher z is on top"
+    assert scene.set_z(top, -1), "the surface exists"
+    composite(@&scene, @&frame)
+    assert frame.pixel(1, 1) == RED_RGB, "restacked below, the red shows"
+    assert not scene.set_z(99, 0), "an unknown surface"
+    0
+
+[[test]]
+fn test_damaging_a_surface_repaints_only_its_area() -> i32
+    var frame = RamFrame.new(16, 16)
+    var scene = Scene.new(16, 16)
+    let pixels = solid(2, 2, RED)
+    let id = scene.add_surface(surface_of(@pixels, 2, 2, true), 0, 0, 0)
+    composite(@&scene, @&frame)
+    frame.put(0, 0, SENTINEL)
+    frame.put(8, 8, BLUE_RGB)
+    assert scene.damage_surface(id), "the surface exists"
+    composite(@&scene, @&frame)
+    assert frame.pixel(0, 0) == RED_RGB, "its area is repainted"
+    assert frame.pixel(8, 8) == BLUE_RGB, "the rest is untouched"
+    assert not scene.damage_surface(99), "an unknown surface"
+    0
+
+[[test]]
+fn test_damage_all_marks_the_whole_screen_for_repaint() -> i32
+    var frame = RamFrame.new(8, 8)
+    var scene = Scene.new(8, 8)
+    composite(@&scene, @&frame)
+    assert not scene.has_damage(), "the frame clears the damage"
+    frame.put(7, 7, SENTINEL)
+    scene.damage_all()
+    assert scene.has_damage(), "every pixel is pending"
+    composite(@&scene, @&frame)
+    assert frame.pixel(7, 7) == BACKGROUND, "the far corner is redrawn"
+    assert not scene.has_damage(), "and the damage is cleared again"
+    0
+
+[[test]]
+fn test_hit_test_returns_the_topmost_surface() -> i32
+    var scene = Scene.new(16, 16)
+    let red = solid(8, 8, RED)
+    let green = solid(4, 4, GREEN)
+    let bottom = scene.add_surface(surface_of(@red, 8, 8, true), 0, 0, 0)
+    let top = scene.add_surface(surface_of(@green, 4, 4, true), 2, 2, 5)
+    match scene.hit_test(3, 3)
+        Some(id) =>
+            assert id == top, "the top surface wins"
+        None =>
+            assert false, "there is a surface at (3, 3)"
+    match scene.hit_test(6, 6)
+        Some(id) =>
+            assert id == bottom, "only the bottom covers (6, 6)"
+        None =>
+            assert false, "there is a surface at (6, 6)"
+    assert scene.hit_test(12, 12).is_none(), "nothing covers (12, 12)"
+    0
+
+[[test]]
+fn test_focus_follows_a_hit_and_ignores_an_unknown_surface() -> i32
+    var scene = Scene.new(8, 8)
+    let pixels = solid(4, 4, RED)
+    let id = scene.add_surface(surface_of(@pixels, 4, 4, true), 0, 0, 0)
+    scene.set_focus(id)
+    match scene.focus()
+        Some(f) =>
+            assert f == id, "focus is the surface"
+        None =>
+            assert false, "focus was set"
+    assert not scene.set_focus(99), "an unknown surface cannot take focus"
+    scene.remove_surface(id)
+    assert scene.focus().is_none(), "removing the focused surface drops focus"
+    0
