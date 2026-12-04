@@ -24,7 +24,9 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
+import warnings
 from pathlib import Path
 
 import pytest
@@ -728,6 +730,31 @@ def test_parallel_fail_fast_kills_the_other_job(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "failed:\n  - [alpha] A (exit 1)" in out
     assert "cancelled" in out and "[beta]" in out
+
+
+@pytest.mark.integration
+def test_parallel_does_not_fork_a_threaded_process(tmp_path, monkeypatch):
+    """The gate runs ci_local from a threaded process (an xdist worker, the
+    tools tests themselves), where fork() can deadlock the child and Python
+    says so with a DeprecationWarning.  CPython swallows that warning when a
+    filter makes it an error, so `filterwarnings = error` cannot guard it:
+    the run records its warnings and none may be one."""
+    _two_jobs(tmp_path, monkeypatch)
+    release = threading.Event()
+    other = threading.Thread(target=release.wait)
+    other.start()
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert ci_local.main(
+                ["--parallel", "--job", "alpha", "--job", "beta"]) == 0
+    finally:
+        release.set()
+        other.join()
+    forks = [str(w.message) for w in caught
+             if issubclass(w.category, DeprecationWarning)
+             and "fork" in str(w.message)]
+    assert not forks, forks
 
 
 @pytest.mark.integration
@@ -2021,29 +2048,20 @@ jobs:
 
 @pytest.mark.integration
 def test_parallel_carries_the_boot_pool_and_boots_first(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, capsys):
     """AGAST #5057/#5063/#5064: a --parallel child runs its own job's boots
     as one pool, and --diff-base pulls them ahead of the unrelated rest -- so
     --parallel is not a second, simpler runner that drops the pool.
 
-    The pool call happens in a forked child, so its evidence is a file the
-    child writes, not an in-memory spy or captured stdout (both are copies the
-    parent never sees after fork)."""
+    The pool runs in a separate interpreter, so no in-process spy reaches
+    it: its evidence is the pool's own line in the job's replayed log and
+    the order the steps wrote to a file."""
     log = tmp_path / "log"
-    marker = tmp_path / "pool-marker"
     wf = tmp_path / "main.yml"
     wf.write_text(PARALLEL_BOOT_WF.format(log=log))
     monkeypatch.setattr(ci_local, "WORKFLOW", wf)
     monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
     monkeypatch.setenv("RZ_BOOT_POOL", "2")
-    real_run_pool = ci_local.boot_pool.run_pool
-
-    def spy(jobs, width, **kw):
-        # Inherited by the fork: the child writes, the parent reads.
-        marker.write_text(",".join(j.name for j in jobs))
-        return real_run_pool(jobs, width, **kw)
-
-    monkeypatch.setattr(ci_local.boot_pool, "run_pool", spy)
     monkeypatch.setattr(
         ci_local.ritz0_scope, "decide",
         lambda repo, base, step=ci_local.ritz0_scope.RITZ0:
@@ -2051,7 +2069,9 @@ def test_parallel_carries_the_boot_pool_and_boots_first(
     assert ci_local.main(["--parallel", "--job", "build-all", "--job", "beta",
                           "--diff-base", BASE]) == 0
     # One pool call carrying both boots, as the sequential path does.
-    assert marker.read_text() == "Boot one,Boot two"
+    pools = re.findall(r"^\[boot pool\] \d+ boot\(s\), width .*$",
+                       capsys.readouterr().out, re.M)
+    assert pools == ["[boot pool] 2 boot(s), width 2"], pools
     got = log.read_text().split()
     assert got[0] == "build"
     # ... and the boots ran ahead of E2E (G8), not after it.

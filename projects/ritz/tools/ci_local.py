@@ -217,12 +217,11 @@ EXIT_BUDGET = 6
 
 # How long a --parallel --fail-fast run waits for the other jobs to die after
 # SIGTERM before escalating to SIGKILL (AGAST #5632).  A job child can miss a
-# SIGTERM that lands in the window between fork() and the child running its
-# first bytecode, when a Python signal handler inherited from the caller (the
-# tools tests run under pytest, whose SIGTERM handler ddtrace wraps) swallows
-# it -- the group lives on and its step runs to completion.  SIGKILL cannot be
-# caught, so escalating is what makes the cancellation deterministic.  This is
-# a bound on the kill path, never on a step's own sleep.
+# SIGTERM that lands before it has reset its signal dispositions, when it
+# inherited an ignored SIGTERM from its caller -- the group lives on and its
+# step runs to completion.  SIGKILL cannot be caught, so escalating is what
+# makes the cancellation deterministic.  This is a bound on the kill path,
+# never on a step's own sleep.
 KILL_GRACE_S = 5.0
 
 # pytest exits 3 too, for INTERNALERROR (a conftest or plugin crash), and a
@@ -1008,45 +1007,42 @@ def _remove_checkouts(trees: dict[str, Path], scratch: Path | None) -> None:
                    capture_output=True)
 
 
-def _reap_jobs(procs: dict[str, tuple[int, Path, Path]], args,
+def _reap_jobs(procs: dict[str, tuple[subprocess.Popen, Path, Path]], args,
                outcomes: dict[str, int], killed: set[str],
                grace: float) -> dict[str, str]:
     """Wait for every job child, cancelling the others on the first failure.
 
     AGAST #5632.  --fail-fast cancels the remaining process groups with
     SIGTERM, but the wait is bounded: a child can miss a SIGTERM that lands
-    between fork() and its first bytecode (see KILL_GRACE_S), so escalate to
-    SIGKILL and, if even that does not land, return those jobs by name rather
-    than hang the gate.  `outcomes` and `killed` are filled in for the caller.
+    before it has reset its signal dispositions (see KILL_GRACE_S), so
+    escalate to SIGKILL and, if even that does not land, return those jobs by
+    name rather than hang the gate.  `outcomes` and `killed` are filled in
+    for the caller.
     """
-    remaining = {pid: job for job, (pid, _, _) in procs.items()}
+    remaining = {job: proc for job, (proc, _, _) in procs.items()}
     cancel_phase = None  # None -> "term" -> "kill"
     cancel_at = None
     gave_up: dict[str, str] = {}
-    while remaining:
-        while True:  # reap every ready child before deciding to kill
+
+    def signal_remaining(sig: int) -> None:
+        for proc in remaining.values():
             try:
-                pid, status = os.waitpid(-1, os.WNOHANG)
-            except ChildProcessError:
-                pid = 0
-            if pid == 0 or pid not in remaining:
-                break
-            job = remaining.pop(pid)
-            if os.WIFEXITED(status):
-                outcomes[job] = os.WEXITSTATUS(status)
-            elif os.WIFSIGNALED(status):
-                outcomes[job] = -os.WTERMSIG(status)
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                pass
+
+    while remaining:
+        for job, proc in list(remaining.items()):
+            rc = proc.poll()
+            if rc is None:
+                continue
+            del remaining[job]
+            outcomes[job] = rc
+            if rc < 0:
                 killed.add(job)
-            else:
-                outcomes[job] = -1
-            if args.fail_fast and outcomes[job] not in (0, EXIT_SETUP,
-                                                        EXIT_BUDGET) \
+            if args.fail_fast and rc not in (0, EXIT_SETUP, EXIT_BUDGET) \
                     and remaining and cancel_phase is None:
-                for opid in remaining:
-                    try:
-                        os.killpg(opid, signal.SIGTERM)
-                    except ProcessLookupError:
-                        pass
+                signal_remaining(signal.SIGTERM)
                 cancel_phase = "term"
                 cancel_at = time.monotonic() + grace
         if not remaining:
@@ -1054,23 +1050,55 @@ def _reap_jobs(procs: dict[str, tuple[int, Path, Path]], args,
         now = time.monotonic()
         if cancel_phase == "term" and now >= cancel_at:
             print(f"[ci-local] fail-fast: job(s) "
-                  f"{', '.join(remaining.values())} did not exit after "
+                  f"{', '.join(remaining)} did not exit after "
                   f"{grace:g}s; sending SIGKILL", file=sys.stderr, flush=True)
-            for opid in remaining:
-                try:
-                    os.killpg(opid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            signal_remaining(signal.SIGKILL)
             cancel_phase = "kill"
             cancel_at = now + grace
         elif cancel_phase == "kill" and now >= cancel_at:
             # Unkillable (e.g. uninterruptible sleep): say so and return,
             # rather than hang the gate forever.
-            for opid, job in remaining.items():
-                gave_up[job] = f"pid {opid} survived SIGKILL"
+            for job, proc in remaining.items():
+                gave_up[job] = f"pid {proc.pid} survived SIGKILL"
             break
         time.sleep(0.01)
     return gave_up
+
+
+def _job_child(spec_path: Path) -> int:
+    """Run the one job `spec_path` describes; the `--job-child` entry point.
+
+    `_run_jobs_parallel` starts each job as a fresh interpreter running this,
+    not as a fork of itself: the gate's caller is threaded (an xdist worker,
+    the tools tests), and fork() there can deadlock the child.  The spec
+    carries everything the parent decided (the job's steps, its options, the
+    scoping, its checkout), so the child plans nothing.  Exits 1 on a failed
+    step, else EXIT_SETUP or EXIT_BUDGET for those results, else 0.
+    """
+    global REPO_ROOT
+    # Default dispositions, unblocked (AGAST #5632): an ignored or blocked
+    # SIGTERM inherited across exec would swallow the fail-fast kill.
+    fatal = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT}
+    for sig in fatal:
+        signal.signal(sig, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, fatal)
+    spec = json.loads(spec_path.read_text())
+    REPO_ROOT = Path(spec["repo_root"])
+    steps = []
+    for fields in spec["steps"]:
+        step = Step.__new__(Step)
+        step.__dict__.update(fields)
+        steps.append(step)
+    result = run_job(spec["job"], steps, argparse.Namespace(**spec["args"]),
+                     spec["scoped_out"], spec["plan_skip"], spec["boots_likely"])
+    sys.stdout.flush()
+    sys.stderr.flush()
+    Path(spec["result"]).write_text(json.dumps(result))
+    if result["failures"]:
+        return 1
+    if result["setup_errors"]:
+        return EXIT_SETUP
+    return EXIT_BUDGET if result["budgets"] else 0
 
 
 def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
@@ -1086,11 +1114,10 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
     Each job gets a checkout of its own (`_job_checkouts`), so their builds
     cannot race, and the wall time is the slowest job, not their sum.
     """
-    global REPO_ROOT
     by_job = {job: [s for s in chosen if s.job == job] for job in selected}
     trees, scratch = _job_checkouts(selected)
     tmp = Path(tempfile.mkdtemp(prefix="ritz-ci-local-jobs-"))
-    procs: dict[str, tuple[int, Path, Path]] = {}
+    procs: dict[str, tuple[subprocess.Popen, Path, Path]] = {}
     t0 = time.monotonic()
     outcomes: dict[str, int] = {}
     killed: set[str] = set()
@@ -1098,61 +1125,27 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
         for job in selected:
             result_path = tmp / f"{job}.result.json"
             log_path = tmp / f"{job}.log"
-            pid = os.fork()
-            if pid == 0:
-                # Child: its own process group (so the parent can kill the
-                # whole job's tree, not just the Python wrapper), its own log
-                # file, and its own checkout.
-                #
-                # Do not inherit the caller's signal dispositions (AGAST
-                # #5632): under the tools tests this process is pytest, whose
-                # SIGTERM handler ddtrace wraps, and an inherited handler can
-                # swallow the fail-fast kill.  Default dispositions mean a
-                # killed group really dies.
-                for sig in (signal.SIGTERM, signal.SIGINT,
-                            signal.SIGHUP, signal.SIGQUIT):
-                    signal.signal(sig, signal.SIG_DFL)
-                signal.pthread_sigmask(
-                    signal.SIG_UNBLOCK,
-                    {signal.SIGTERM, signal.SIGINT,
-                     signal.SIGHUP, signal.SIGQUIT})
-                try:
-                    os.setpgid(0, 0)
-                except OSError:
-                    pass
-                try:
-                    fd = os.open(log_path,
-                                 os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-                    os.dup2(fd, 1)
-                    os.dup2(fd, 2)
-                    if fd > 2:
-                        os.close(fd)
-                    tree = trees.get(job)
-                    if tree is not None:
-                        REPO_ROOT = tree
-                        os.chdir(tree)
-                    result = run_job(job, by_job[job], args, scoped_out, plan_skip,
-                                    boots_likely)
-                    sys.stdout.flush()
-                    sys.stderr.flush()
-                    result_path.write_text(json.dumps(result))
-                    rc = 1 if result["failures"] else \
-                        (EXIT_SETUP if result["setup_errors"] else
-                         (EXIT_BUDGET if result["budgets"] else 0))
-                except BaseException as exc:  # noqa: BLE001 - the child must exit
-                    try:
-                        print(f"[ci-local] job {job} crashed: {exc!r}",
-                              file=sys.stderr, flush=True)
-                    finally:
-                        os._exit(2)
-                os._exit(rc)
-            # Parent: put the child in its own group now, closing the setpgid
-            # race.
-            try:
-                os.setpgid(pid, pid)
-            except OSError:
-                pass
-            procs[job] = (pid, result_path, log_path)
+            tree = trees.get(job)
+            spec_path = tmp / f"{job}.spec.json"
+            spec_path.write_text(json.dumps({
+                "job": job,
+                "steps": [vars(st) for st in by_job[job]],
+                "args": vars(args),
+                "scoped_out": scoped_out,
+                "plan_skip": plan_skip,
+                "boots_likely": boots_likely,
+                "repo_root": str(tree if tree is not None else REPO_ROOT),
+                "result": str(result_path),
+            }))
+            # Its own process group, so a cancel kills the job's whole tree,
+            # not just the Python wrapper; its own log; its own checkout.
+            with open(log_path, "wb") as log:
+                proc = subprocess.Popen(
+                    [sys.executable, str(Path(__file__).resolve()),
+                     "--job-child", str(spec_path)],
+                    stdin=subprocess.DEVNULL, stdout=log,
+                    stderr=subprocess.STDOUT, cwd=tree, process_group=0)
+            procs[job] = (proc, result_path, log_path)
 
         grace = float(os.environ.get("RZ_CI_LOCAL_KILL_GRACE_S", KILL_GRACE_S))
         gave_up = _reap_jobs(procs, args, outcomes, killed, grace)
@@ -1241,7 +1234,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--skip", action="append", default=[], metavar="STEP",
                    help="do not run the step with this exact name (repeatable); "
                         "an unknown name is an error")
+    p.add_argument("--job-child", metavar="SPEC", type=Path,
+                   help=argparse.SUPPRESS)
     args = p.parse_args(argv)
+
+    if args.job_child is not None:
+        return _job_child(args.job_child)
 
     if not WORKFLOW.is_file():
         print(f"workflow not found: {WORKFLOW}", file=sys.stderr)
