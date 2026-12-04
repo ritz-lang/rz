@@ -3,9 +3,13 @@
 # The matcher is pure: the caller supplies the candidate names (the editor
 # lists $PATH or a directory, a test a fake list), so it needs no filesystem
 # and no terminal. A candidate is the name after the typed directory; the
-# matcher keeps that directory prefix for the text it returns.
+# matcher keeps that directory prefix for the text it returns, and a listing
+# shows the names alone, sorted, in columns that fit the terminal.
 
+import ritzlib.cmp { Ord, Ordering }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.sort { sort }
 import ritzlib.span { Span }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
@@ -16,6 +20,86 @@ pub struct Candidate
     name: StrView    # the name after the typed directory
     is_dir: bool     # a directory completes with '/'
 
+impl Ord for Candidate
+    fn compare(self: @Candidate, other: @Candidate) -> Ordering
+        self.name.cmp(other.name)
+
+# The names a second TAB shows, in order: the bytes of every name in `text`,
+# each one's end in `ends`.
+pub struct Listing
+    text: String
+    ends: Vec<i64>
+
+pub fn listing_new() -> Listing
+    Listing { text: string_new(), ends: vec_new<i64>() }
+
+# The blanks between two columns of a listing.
+const COLUMN_GAP: i64 = 2
+
+impl Listing
+    # The number of names.
+    pub fn len(self: @Listing) -> i64
+        self.ends.len()
+
+    # The `i`th name, a view into the listing, or None past the end.
+    pub fn name(self: @Listing, i: i64) -> Option<StrView>
+        if i < 0 or i >= self.len()
+            return None
+        Some(self.at(i))
+
+    # The `i`th name, for an `i` already known to be in 0..len().
+    fn at(self: @Listing, i: i64) -> StrView
+        let start: i64 = if i == 0 then 0 else self.ends.get(i - 1)
+        self.text.as_view().slice(start, self.ends.get(i))
+
+    # Append `name`. False when there is no memory for it.
+    pub fn push(self: @&Listing, name: StrView) -> bool
+        self.text.push_str(name) and self.ends.push(self.text.len())
+
+    # End the last name with '/', as a directory is shown. False when there
+    # is no name or no memory.
+    pub fn mark_dir(self: @&Listing) -> bool
+        let last: i64 = self.len() - 1
+        if last < 0 or not self.text.push('/')
+            return false
+        self.ends.set(last, self.text.len())
+        true
+
+    # The length of the longest name.
+    fn widest(self: @Listing) -> i64
+        var most: i64 = 0
+        for i in 0..self.len()
+            let n: i64 = self.at(i).len
+            if n > most
+                most = n
+        most
+
+    # The names in columns, read down then across, each row ended by a
+    # newline. A row is at most `width` bytes unless one name alone is wider.
+    pub fn columns(self: @Listing, width: i64) -> String
+        var out: String = string_new()
+        let count: i64 = self.len()
+        if count == 0
+            return out
+        let column: i64 = self.widest() + COLUMN_GAP
+        # The last column needs no gap after it.
+        var per_row: i64 = (width + COLUMN_GAP) / column
+        if per_row < 1
+            per_row = 1
+        let rows: i64 = (count + per_row - 1) / per_row
+        for row in 0..rows
+            for col in 0..per_row
+                let i: i64 = col * rows + row
+                if i >= count
+                    break
+                let name: StrView = self.at(i)
+                out.push_str(name)
+                if i + rows < count
+                    for pad in name.len..column
+                        out.push(' ')
+            out.push('\n')
+        out
+
 # What one TAB does.
 pub enum Action
     NoMatch                    # no candidate starts with the stem
@@ -24,8 +108,8 @@ pub enum Action
         text: String           # '/' (a directory) or ' ' (a file)
     Extend                     # the common prefix's extra bytes, to append
         suffix: String
-    List                       # the matching candidates, space-separated
-        names: String
+    List                       # the matching names, sorted, a directory
+        names: Listing         # with its '/'
 
 # The index where the word under `cursor` begins: just past the last space or
 # tab before it. A cursor past the end is the end, one before the start the
@@ -81,15 +165,6 @@ fn completion_text(dir: StrView, name: StrView, is_dir: bool) -> String
         out.push(' ')
     out
 
-# `dir` + `name`, with a slash on a directory, as a listing shows it.
-fn listed_text(dir: StrView, name: StrView, is_dir: bool) -> String
-    var out: String = string_new()
-    out.push_str(dir)
-    out.push_str(name)
-    if is_dir
-        out.push('/')
-    out
-
 # The Action for completing `word` over `candidates`. `repeat` says the
 # previous TAB left the word ambiguous, so a still-ambiguous word is listed
 # instead of paused on. The returned text is owned; the candidate views are
@@ -125,12 +200,11 @@ pub fn complete_word(word: StrView, candidates: Span<Candidate>, repeat: bool) -
     if not repeat
         return Action.Pending
 
-    var names: String = string_new()
-    var first: bool = true
+    sort<Candidate>(@&matches)
+    var names: Listing = listing_new()
     for m in matches
-        if not first
-            names.push(' ')
-        let entry: String = listed_text(dir, m.name, m.is_dir)
-        names.push_str(entry.as_view())
-        first = false
+        if not names.push(m.name)
+            return Action.NoMatch
+        if m.is_dir and not names.mark_dir()
+            return Action.NoMatch
     Action.List { names: names }
