@@ -79,6 +79,9 @@ import proc.table {
     MarkError
 }
 import proc.sched { sched_is_running, sched_start, sched_stop, sched_yield, sched_preemption_count }
+import prof.sampler { prof_start, prof_stop, prof_drain, prof_machine_kind }
+import mm.uptr { USER_SPACE_END }
+import prof_abi.sample { Sample, SampleKind, SAMPLE_WIRE_LEN }
 import fs.syscall { fs_process_pid }
 import syscall.stack { kstack_top }
 import syscall.runtime.process {
@@ -745,6 +748,92 @@ fn driver_preempt_self_test() -> bool
     klog_dec(preempted as i64)
     klog("\n")
     return ok and preempted > 0
+
+# prof-sample: pid 1 profiles the stub's spin at CPL 3: 50 ms (five ticks),
+# or a second where CPUID reports a cycle counter (KVM, hardware): a nested
+# KVM guest's counter has raised a single overflow in a 50 ms spin.
+# Every drained record is the stub's, of the kind the start reported, and
+# the spin puts some at a user ip; a pid that is no child of pid 1 is refused.
+const PROF_TEST_RECORDS: i64 = 16
+const PROF_PMU_SPIN_MS: u64 = 1000
+const PROF_STRANGER_PID: u64 = 0x7FFF_0000
+
+# What a drain of the whole session held.
+struct ProfTally
+    kept: i64       # records drained
+    mine: i64       # of them, `pid`'s and of the session's kind
+    in_user: i64    # of them, at a user ip
+
+impl ProfTally
+    fn count(self: @&ProfTally, s: @Sample, pid: i64, kind: SampleKind)
+        self.kept += 1
+        if s.pid as i64 == pid and s.kind == kind
+            self.mine += 1
+        if s.ip != 0 and s.ip <= USER_SPACE_END
+            self.in_user += 1
+
+# Drain the session to empty, counting its records. None when a drain is
+# refused or a record does not decode.
+fn prof_tally(pid: i64, kind: SampleKind) -> Option<ProfTally>
+    var tally = ProfTally { kept: 0, mine: 0, in_user: 0 }
+    var record_bytes: [PROF_TEST_RECORDS * SAMPLE_WIRE_LEN]u8
+    let records: [u8] = @record_bytes
+    loop
+        match prof_drain(records)
+            Ok(n) =>
+                if n == 0
+                    return Some(tally)
+                for i in 0..n / SAMPLE_WIRE_LEN
+                    let at: i64 = i * SAMPLE_WIRE_LEN
+                    match Sample.decode(records[at..at + SAMPLE_WIRE_LEN])
+                        Ok(s) =>
+                            tally.count(@s, pid, kind)
+                        Err(_) =>
+                            return None
+            Err(_) =>
+                return None
+
+fn prof_sample_self_test() -> bool
+    klog("\nTesting the profiler's samples...\n")
+    let pmu: bool = prof_machine_kind() == SampleKind.Pmu
+    let cycles: u64 = tsc_hz() / 1000 * (if pmu then PROF_PMU_SPIN_MS else DRIVER_SPIN_MS)
+    if cycles == 0
+        klog("  no TSC frequency\n")
+        return false
+    let refused: bool = prof_start(PROF_STRANGER_PID).is_err()
+    sched_start(proc_current_slot())
+    let pid: i64 = process_spawn_image(driver_stub(), DRIVER_STUB_SPIN, cycles)
+    var started: bool = false
+    var kind: SampleKind = SampleKind.Timer
+    if pid > 0
+        match prof_start(pid as u64)
+            Ok(k) =>
+                started = true
+                kind = k
+            Err(_) => pass
+    var exited: bool = false
+    match driver_wait_status(pid)
+        Some(status) =>
+            exited = driver_check(pid, status, cycles)
+        None => pass
+    let stopped: bool = prof_stop().is_ok()
+    sched_stop()
+    if not (refused and started and exited and stopped)
+        klog("  the session did not run\n")
+        return false
+    match prof_tally(pid, kind)
+        Some(t) =>
+            klog(if kind == SampleKind.Pmu then "  pmu samples " else "  timer samples ")
+            klog_dec(t.kept)
+            klog(", the stub's ")
+            klog_dec(t.mine)
+            klog(", at a user ip ")
+            klog_dec(t.in_user)
+            klog("\n")
+            t.kept > 0 and t.mine == t.kept and t.in_user > 0
+        None =>
+            klog("  the drain failed\n")
+            false
 
 # Wait for pid's process to stop, then its exit status. None when the caller
 # never had a process.
@@ -2507,6 +2596,8 @@ fn driver_process_tests()
     boot_test_result("driver-enter", driver_enter_self_test())
     boot_test_result("driver-fault", driver_fault_self_test())
     boot_test_result("driver-preempt", driver_preempt_self_test())
+    # The timer tick samples the profiled process at its user ip.
+    boot_test_result("prof-sample", prof_sample_self_test())
     # A process's XMM/YMM values survive preemption and a trap.
     boot_test_result("simd-preempt", simd_preempt_self_test())
     boot_test_result("simd-trap", simd_trap_self_test())

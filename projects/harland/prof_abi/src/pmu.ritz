@@ -1,0 +1,66 @@
+# prof_abi.pmu: what the sampler's PMU path reads and writes.
+#
+# The architectural PMU is described by CPUID leaf 0xA (Intel SDM vol. 3B,
+# 20.2 "Architectural Performance Monitoring"). The sampler counts unhalted
+# core cycles in general-purpose counter 0 and takes a sample at each
+# overflow interrupt. A CPU without the leaf or the event (QEMU/TCG, AMD)
+# samples from the timer tick instead.
+
+import ritzlib.option { Option }
+import prof_abi.sample { SampleKind }
+
+# The CPUID leaf that describes the architectural PMU.
+pub const CPUID_PMU_LEAF: u32 = 0xA
+
+const EVENT_CORE_CYCLES: u64 = 0x3C     # umask 0: UnHalted Core Cycles
+const EVTSEL_USR: u64 = 1 << 16         # count at CPL > 0
+const EVTSEL_OS: u64 = 1 << 17          # count at CPL 0
+const EVTSEL_INT: u64 = 1 << 20         # APIC interrupt on overflow
+const EVTSEL_EN: u64 = 1 << 22          # counter enabled
+const CORE_CYCLES_UNAVAILABLE: u32 = 1  # CPUID.0AH:EBX bit 0
+const FIELD_MASK: u32 = 0xff
+
+# The architectural PMU, as CPUID leaf 0xA's EAX describes it.
+pub struct Pmu
+    version: u8     # EAX[7:0]
+    counters: u8    # EAX[15:8]: general-purpose counters per logical CPU
+    width: u8       # EAX[23:16]: their bit width
+
+impl Pmu
+    # Version 2 and later gate every counter through IA32_PERF_GLOBAL_CTRL
+    # and clear an overflow in IA32_PERF_GLOBAL_OVF_CTRL.
+    pub fn has_global_ctrl(self: @Pmu) -> bool
+        self.version >= 2
+
+# The PMU, or None when it cannot count core cycles: `max_leaf` is CPUID
+# leaf 0's EAX, `eax` and `ebx` leaf 0xA's.
+pub fn pmu_from_cpuid(max_leaf: u32, eax: u32, ebx: u32) -> Option<Pmu>
+    if max_leaf < CPUID_PMU_LEAF
+        return None
+    let p = Pmu {
+        version: (eax & FIELD_MASK) as u8,
+        counters: ((eax >> 8) & FIELD_MASK) as u8,
+        width: ((eax >> 16) & FIELD_MASK) as u8
+    }
+    let events_listed: u32 = (eax >> 24) & FIELD_MASK
+    if p.version == 0 or p.counters == 0 or events_listed == 0
+        return None
+    if (ebx & CORE_CYCLES_UNAVAILABLE) != 0
+        return None
+    Some(p)
+
+# The kind of sample this CPU raises: Pmu when it counts core cycles, else
+# Timer.
+pub fn sample_kind_for(max_leaf: u32, eax: u32, ebx: u32) -> SampleKind
+    match pmu_from_cpuid(max_leaf, eax, ebx)
+        Some(_) => SampleKind.Pmu
+        None => SampleKind.Timer
+
+# IA32_PERFEVTSEL0 for core cycles at every CPL, interrupting on overflow.
+pub fn cycles_evtsel() -> u64
+    EVENT_CORE_CYCLES | EVTSEL_USR | EVTSEL_OS | EVTSEL_INT | EVTSEL_EN
+
+# The IA32_PMC0 value that overflows after `period` events. A write sets
+# bits 31:0 and sign-extends them, so the period is under 2^31.
+pub fn pmc_start(period: u32) -> u64
+    0 -% (period as u64)

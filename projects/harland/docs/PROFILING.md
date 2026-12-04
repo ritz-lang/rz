@@ -9,7 +9,8 @@ went through (caller -> callee edges). `rdb` consumes the same samples.
 | Layer | Where | State |
 |---|---|---|
 | Sample record, wire form, drop-counting ring, counters, text renderer | `prof_abi/` (host-tested, no heap) | done |
-| Kernel sampler: timer tick and PMU overflow into the ring, start/stop/drain syscalls | `kernel/src` | follows |
+| Session (owner, target, drain), CPUID leaf 0xA decode, counter MSR values | `prof_abi/src/session.ritz`, `pmu.ritz` | done |
+| Kernel sampler: timer tick and PMU overflow into the session, start/stop/drain syscalls | `kernel/src/prof/sampler.ritz`, `kernel/src/syscall/runtime/prof.ritz` | done |
 | Drain over COM1 or a file, host collector, callgrind-format output using DWARF line info | host tool | follows |
 
 ## The sample
@@ -18,6 +19,31 @@ One `Sample` per event: `pid`, `cpu`, `kind` (`Timer` or `Pmu`), `ip`, the
 return address `caller` of the frame that was running (0: the frame chain
 could not be walked), and a `stamp`. It is 32 bytes on the wire, little
 endian (`prof_abi/src/sample.ritz` has the layout).
+
+## The kernel sampler
+
+A process profiles itself or a live child of its own:
+
+| Syscall | Number | Result |
+|---|---|---|
+| `prof_start(pid)` | 242 | the `SampleKind` every sample will carry; `pid` 0 is the caller. `ESRCH` for any other process, `EAGAIN` while another process's session runs |
+| `prof_stop()` | 243 | samples dropped for want of ring space since the start; `EPERM` unless the caller's session runs |
+| `prof_drain(buf, len)` | 244 | bytes of whole 32-byte records, oldest first, 0 when none waits; `EPERM` for anyone but the owner, `EINVAL` under one record, `EFAULT` for a buffer the caller can't write |
+
+One session runs at a time. A stopped session keeps its samples for its
+owner until the next start, so the last ticks survive `prof_stop`.
+
+Where CPUID leaf 0xA reports a core-cycles counter, the session is `Pmu`:
+each CPU arms general-purpose counter 0 from its own next tick, counting
+unhalted cycles at every CPL and raising vector 97 every 2^22 cycles. The
+interrupt is fixed-mode, not NMI, so code running with interrupts off is
+never sampled. Otherwise the session is `Timer` and each CPU's 100 Hz tick
+takes the sample. A sample in the kernel on the target's behalf (a syscall,
+a fault) carries the kernel's ip and no caller.
+
+The boot self-test `prof-sample` profiles a spinning CPL-3 process: under
+TCG it checks the timer path, under `test_tier1_boot.sh kvm` with a host
+PMU the overflow path.
 
 ## Counters
 
@@ -43,7 +69,7 @@ table and falling back to bare hex.
 - **PMU sampling is hardware only.** QEMU gives no PMU guarantees (TCG has
   none; KVM passes through only what the host exposes), so the sampler must
   read CPUID leaf 0xA and fall back to `Timer` samples when it reports no
-  architectural counters. Cache-miss and branch-miss statistics
+  architectural counters (or, as on AMD, no leaf 0xA at all). Cache-miss and branch-miss statistics
   (cachegrind-like) need the PMU and are therefore hardware-only.
 - A caller edge needs frame pointers in the profiled program; without them
   `caller` is 0 and only the flat profile has data.

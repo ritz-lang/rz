@@ -1,0 +1,180 @@
+# prof_abi.session: one profiling session, its owner, its target and its drain.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import prof_abi.sample { Sample, SampleKind, SAMPLE_WIRE_LEN }
+import prof_abi.ring { RING_CAP }
+import prof_abi.session { Session, SessionError, return_slot }
+
+const OWNER: u32 = 10
+const TARGET: u32 = 11
+const STRANGER: u32 = 12
+
+fn tick_of(pid: u32, ip: u64) -> Sample
+    Sample { pid: pid, cpu: 0, kind: SampleKind.Timer, ip: ip, caller: 0, stamp: ip }
+
+[[test]]
+fn test_idle_session_records_nothing() -> i32
+    var s = Session.new()
+    assert not s.is_running(), "a new session is idle"
+    assert not s.record(tick_of(TARGET, 1)), "an idle session takes no sample"
+    var out: [SAMPLE_WIRE_LEN]u8
+    match s.drain(OWNER, @out)
+        Ok(_) =>
+            assert false, "nobody owns an idle session"
+        Err(e) =>
+            assert e == SessionError.NotOwner, "NotOwner"
+    0
+
+[[test]]
+fn test_session_records_only_its_target() -> i32
+    var s = Session.new()
+    assert s.start(OWNER, TARGET, SampleKind.Timer).is_ok(), "starts"
+    assert s.is_running(), "running"
+    assert s.record(tick_of(TARGET, 0x401000)), "the target's tick"
+    assert not s.record(tick_of(STRANGER, 0x402000)), "another pid's tick"
+    var out: [2 * SAMPLE_WIRE_LEN]u8
+    match s.drain(OWNER, @out)
+        Ok(n) =>
+            assert n == SAMPLE_WIRE_LEN, "one record"
+            match Sample.decode(@out)
+                Ok(d) =>
+                    assert d.pid == TARGET and d.ip == 0x401000, "the target's ip"
+                Err(_) =>
+                    assert false, "decodes"
+        Err(_) =>
+            assert false, "the owner drains"
+    0
+
+[[test]]
+fn test_second_owner_is_refused_until_stop() -> i32
+    var s = Session.new()
+    assert s.start(OWNER, TARGET, SampleKind.Timer).is_ok(), "starts"
+    match s.start(STRANGER, STRANGER, SampleKind.Timer)
+        Ok(_) =>
+            assert false, "a running session is someone's"
+        Err(e) =>
+            assert e == SessionError.Busy, "Busy"
+    match s.stop(STRANGER)
+        Ok(_) =>
+            assert false, "only the owner stops"
+        Err(e) =>
+            assert e == SessionError.NotOwner, "NotOwner"
+    assert s.stop(OWNER).is_ok(), "the owner stops"
+    assert s.stop(OWNER).is_err(), "a stopped session does not stop again"
+    assert not s.record(tick_of(TARGET, 1)), "a stopped session takes no sample"
+    assert s.start(STRANGER, STRANGER, SampleKind.Timer).is_ok(), "free again"
+    0
+
+[[test]]
+fn test_stop_keeps_samples_for_the_owner() -> i32
+    var s = Session.new()
+    assert s.start(OWNER, TARGET, SampleKind.Timer).is_ok(), "starts"
+    assert s.record(tick_of(TARGET, 5)), "a tick"
+    match s.stop(OWNER)
+        Ok(dropped) =>
+            assert dropped == 0, "nothing dropped"
+        Err(_) =>
+            assert false, "stops"
+    var out: [SAMPLE_WIRE_LEN]u8
+    match s.drain(OWNER, @out)
+        Ok(n) =>
+            assert n == SAMPLE_WIRE_LEN, "the tick survives stop"
+        Err(_) =>
+            assert false, "the owner drains after stop"
+    match s.drain(STRANGER, @out)
+        Ok(_) =>
+            assert false, "nobody else drains"
+        Err(e) =>
+            assert e == SessionError.NotOwner, "NotOwner"
+    0
+
+[[test]]
+fn test_restart_forgets_the_last_sessions_samples() -> i32
+    var s = Session.new()
+    assert s.start(OWNER, TARGET, SampleKind.Timer).is_ok(), "starts"
+    assert s.record(tick_of(TARGET, 5)), "a tick"
+    assert s.stop(OWNER).is_ok(), "stops"
+    assert s.start(STRANGER, STRANGER, SampleKind.Timer).is_ok(), "a new owner"
+    var out: [SAMPLE_WIRE_LEN]u8
+    match s.drain(STRANGER, @out)
+        Ok(n) =>
+            assert n == 0, "the old owner's tick is gone"
+        Err(_) =>
+            assert false, "drains"
+    0
+
+[[test]]
+fn test_drain_writes_whole_records_only() -> i32
+    var s = Session.new()
+    assert s.start(OWNER, TARGET, SampleKind.Timer).is_ok(), "starts"
+    assert s.record(tick_of(TARGET, 1)), "first"
+    assert s.record(tick_of(TARGET, 2)), "second"
+    var out: [SAMPLE_WIRE_LEN + SAMPLE_WIRE_LEN / 2]u8
+    match s.drain(OWNER, @out)
+        Ok(n) =>
+            assert n == SAMPLE_WIRE_LEN, "one whole record fits"
+        Err(_) =>
+            assert false, "drains"
+    var small: [SAMPLE_WIRE_LEN - 1]u8
+    match s.drain(OWNER, @small)
+        Ok(_) =>
+            assert false, "no whole record fits"
+        Err(e) =>
+            assert e == SessionError.Short, "Short"
+    var rest: [SAMPLE_WIRE_LEN]u8
+    match s.drain(OWNER, @rest)
+        Ok(n) =>
+            assert n == SAMPLE_WIRE_LEN, "the second is still there"
+            match Sample.decode(@rest)
+                Ok(d) =>
+                    assert d.ip == 2, "in order"
+                Err(_) =>
+                    assert false, "decodes"
+        Err(_) =>
+            assert false, "drains"
+    0
+
+[[test]]
+fn test_stop_reports_drops() -> i32
+    var s = Session.new()
+    assert s.start(OWNER, TARGET, SampleKind.Timer).is_ok(), "starts"
+    for i in 0..RING_CAP + 3
+        s.record(tick_of(TARGET, i as u64))
+    match s.stop(OWNER)
+        Ok(dropped) =>
+            assert dropped == 3, "three past a full ring"
+        Err(_) =>
+            assert false, "stops"
+    0
+
+[[test]]
+fn test_record_keeps_only_the_session_kind() -> i32
+    var s = Session.new()
+    assert s.start(OWNER, TARGET, SampleKind.Pmu).is_ok(), "starts"
+    assert s.kind() == SampleKind.Pmu, "the session's kind"
+    assert not s.record(tick_of(TARGET, 1)), "a Timer sample in a Pmu session"
+    var pmu = tick_of(TARGET, 2)
+    pmu.kind = SampleKind.Pmu
+    assert s.record(pmu), "a Pmu sample"
+    var out: [2 * SAMPLE_WIRE_LEN]u8
+    match s.drain(OWNER, @out)
+        Ok(n) =>
+            assert n == SAMPLE_WIRE_LEN, "only the Pmu sample"
+        Err(_) =>
+            assert false, "drains"
+    0
+
+[[test]]
+fn test_return_slot_checks_the_frame() -> i32
+    let top: u64 = 0x8000_0000
+    match return_slot(0x7000_0000, top)
+        Some(at) =>
+            assert at == 0x7000_0008, "the return address is above the saved rbp"
+        None =>
+            assert false, "a good frame"
+    assert return_slot(0, top).is_none(), "no frame pointer"
+    assert return_slot(0x7000_0004, top).is_none(), "misaligned"
+    assert return_slot(top - 8, top).is_none(), "the slot runs past the top"
+    assert return_slot(0xFFFF_FFFF_FFFF_FFF8, top).is_none(), "wraps"
+    0

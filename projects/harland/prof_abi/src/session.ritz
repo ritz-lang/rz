@@ -1,0 +1,101 @@
+# prof_abi.session: one profiling session, between the kernel's sampler and its syscalls.
+#
+# A session belongs to the process that started it (the owner) and samples
+# one process (the target). The kernel's timer tick offers it a Sample for
+# whatever ran; it keeps only the target's, stamped with the session's kind.
+# Only the owner stops or drains it, and a stopped session keeps its samples
+# for the owner until the next start, so the last ticks are not lost.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import prof_abi.sample { Sample, SampleKind, SAMPLE_WIRE_LEN }
+import prof_abi.ring { SampleRing }
+
+const NO_PID: u32 = 0
+const FRAME_ALIGN: u64 = 8
+const RETURN_SLOT_AT: u64 = 8       # [rbp + 8] is the return address
+const SLOT_BYTES: u64 = 8
+
+# Why a session call is refused.
+pub enum SessionError: u8
+    Busy = 1        # another process's session is running
+    NotOwner = 2    # the caller did not start this session
+    Short = 3       # the drain buffer holds no whole record
+
+# Where the frame at `rbp` keeps its return address, or None when `rbp` is
+# no frame: zero, misaligned, or a slot that does not end at or below `top`
+# (the end of the memory the walker may read).
+pub fn return_slot(rbp: u64, top: u64) -> Option<u64>
+    if rbp == 0 or rbp % FRAME_ALIGN != 0
+        return None
+    if rbp > top or top - rbp < RETURN_SLOT_AT + SLOT_BYTES
+        return None
+    Some(rbp + RETURN_SLOT_AT)
+
+pub struct Session
+    ring: SampleRing
+    owner: u32          # the pid that started it, NO_PID before the first start
+    target: u32         # the pid whose ticks it keeps
+    running: bool
+    kind: SampleKind
+
+impl Session
+    # An idle session that nobody owns.
+    pub fn new() -> Session
+        Session {
+            ring: SampleRing.new(), owner: NO_PID, target: NO_PID,
+            running: false, kind: SampleKind.Timer
+        }
+
+    pub fn is_running(self: @Session) -> bool
+        self.running
+
+    # The kind each kept sample is stamped with.
+    pub fn kind(self: @Session) -> SampleKind
+        self.kind
+
+    # Start sampling `target` for `owner`, dropping a stopped session's
+    # samples. Busy while another owner's session runs; the running owner
+    # may restart its own.
+    pub fn start(self: @&Session, owner: u32, target: u32,
+                 kind: SampleKind) -> Result<(), SessionError>
+        if self.running and self.owner != owner
+            return Err(SessionError.Busy)
+        self.ring = SampleRing.new()
+        self.owner = owner
+        self.target = target
+        self.kind = kind
+        self.running = true
+        Ok(())
+
+    # Stop sampling: the samples the full ring refused since start.
+    pub fn stop(self: @&Session, owner: u32) -> Result<u64, SessionError>
+        if not self.running or self.owner != owner
+            return Err(SessionError.NotOwner)
+        self.running = false
+        Ok(self.ring.dropped)
+
+    # Keep `s` when the session runs, it is the target's and of the session's
+    # kind: true when the ring stored it.
+    pub fn record(self: @&Session, s: Sample) -> bool
+        if not self.running or s.pid != self.target or s.kind != self.kind
+            return false
+        self.ring.push(s).is_ok()
+
+    # Move as many whole records as `out` holds, oldest first: the bytes
+    # written (0 when the ring is empty).
+    pub fn drain(self: @&Session, owner: u32, out: [u8]) -> Result<i64, SessionError>
+        if owner == NO_PID or self.owner != owner
+            return Err(SessionError.NotOwner)
+        if out.len < SAMPLE_WIRE_LEN
+            return Err(SessionError.Short)
+        var at: i64 = 0
+        while out.len - at >= SAMPLE_WIRE_LEN
+            match self.ring.pop()
+                Some(s) =>
+                    if s.encode(out[at..at + SAMPLE_WIRE_LEN]).is_err()
+                        return Ok(at)
+                    at += SAMPLE_WIRE_LEN
+                None =>
+                    return Ok(at)
+        Ok(at)

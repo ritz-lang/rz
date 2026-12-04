@@ -1,0 +1,55 @@
+# Harland Syscall Runtime - the profiler
+#
+# ProfStart (242), ProfStop (243) and ProfDrain (244), over the session in
+# prof/sampler.ritz (docs/PROFILING.md). A drain copies the records into a
+# kernel staging buffer under the session's lock and into the caller's
+# memory after it, so the lock is never held across a user page.
+
+import ritzlib.span { span_from_ptr }
+import mm.uptr { uptr_check_write }
+import syscall.errno { Errno }
+import prof_abi.sample { SAMPLE_WIRE_LEN }
+import prof_abi.ring { RING_CAP }
+import prof.sampler { ProfError, prof_start, prof_stop, prof_drain }
+
+const STAGE_LEN: i64 = RING_CAP * SAMPLE_WIRE_LEN
+
+# A drain's records between the lock and the caller's buffer. Only the BSP
+# runs ProfDrain (it is not SYS_LOCAL), so one buffer serves every drain.
+var g_prof_stage: [STAGE_LEN]u8
+
+fn prof_errno(e: ProfError) -> i64
+    match e
+        ProfError.NoTarget => Errno.Srch as i64
+        ProfError.Busy => Errno.Again as i64
+        ProfError.NotOwner => Errno.Perm as i64
+        ProfError.Short => Errno.Inval as i64
+
+# prof_start(pid) -> the SampleKind each sample carries, or -errno
+# (syscall/numbers.ritz ProfStart).
+pub fn sys_prof_start_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    match prof_start(rdi)
+        Ok(kind) => kind as i64
+        Err(e) => prof_errno(e)
+
+# prof_stop() -> the samples dropped since start, or -errno (ProfStop).
+pub fn sys_prof_stop_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    match prof_stop()
+        Ok(dropped) => dropped as i64
+        Err(e) => prof_errno(e)
+
+# prof_drain(buf, len) -> bytes written, or -errno (ProfDrain). The records
+# pass through the staging buffer, so the lock is free while the caller's
+# pages are written.
+pub fn sys_prof_drain_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let len: i64 = if rsi > STAGE_LEN as u64 then STAGE_LEN else rsi as i64
+    if uptr_check_write(rdi as *u8, len as u64) != 0
+        return Errno.Fault as i64
+    let stage: [u8] = span_from_ptr<u8>(@g_prof_stage[0], len)
+    match prof_drain(stage)
+        Ok(n) =>
+            let dest: [u8] = span_from_ptr<u8>(rdi as *u8, n)
+            dest.copy_from(stage[0..n])
+            n
+        Err(e) => prof_errno(e)
+
