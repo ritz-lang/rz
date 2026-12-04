@@ -381,7 +381,8 @@ def ws(tmp_path):
               '[[bin]]\nname = "ed"\ntarget_os = "linux"\n'
               + _harland_bin("ed.harland"))
     _exe(root / "rz", f'echo "rz $*" >> {w["log"]}\n'
-         'd="$PKGS_ROOT/$2/build/debug"; mkdir -p "$d"; c="${4:-ritz0}"\n'
+         'd="$PKGS_ROOT/$2/build/debug"; mkdir -p "$d"; c=ritz0; prev=\n'
+         'for a in "$@"; do [ "$prev" = --compiler ] && c=$a; prev=$a; done\n'
          '[ "$2" = ed ] && c="${ED_COMPILER:-$c}"\n'
          'for n in $(sed -n "s/^name = \\"\\(.*\\)\\"/\\1/p" "$PKGS_ROOT/$2/ritz.toml"); do\n'
          '  echo "$n" > "$d/$n.elf"\n'
@@ -496,7 +497,8 @@ def test_stage_builds_a_pinned_package_with_ritz1_on_this_host(ws):
     r = stage(ws)
     assert r.returncode == 0, r.stdout + r.stderr
     assert ws["log"].read_text().splitlines() == [
-        "make ritz1_bootstrap", "rz build ed --compiler ritz1_bootstrap", "rz build plain"]
+        "make ritz1_bootstrap", "rz build ed --compiler ritz1_bootstrap --target-os harland",
+        "rz build plain --target-os harland"]
     # Only the Harland ELF, as /bin/ed, with its manifest beside it.
     assert staged(ws["bin"]) == ["ed.elf", "ed.elf.manifest.json",
                                  "plain.elf", "plain.elf.manifest.json"]
@@ -521,13 +523,14 @@ def test_a_pin_yields_to_any_compiler_but_ritz0(ws):
     r = stage(ws, COMPILER="ritz1")
     assert r.returncode == 0, r.stdout + r.stderr
     assert ws["log"].read_text().splitlines() == [
-        "rz build ed --compiler ritz1", "rz build plain --compiler ritz1"]
+        "rz build ed --compiler ritz1 --target-os harland",
+        "rz build plain --compiler ritz1 --target-os harland"]
     ws["log"].unlink()
     r = stage(ws, COMPILER="ritz0")
     assert r.returncode == 0, r.stdout + r.stderr
     assert ws["log"].read_text().splitlines() == [
-        "make ritz1_bootstrap", "rz build ed --compiler ritz1_bootstrap",
-        "rz build plain --compiler ritz0"]
+        "make ritz1_bootstrap", "rz build ed --compiler ritz1_bootstrap --target-os harland",
+        "rz build plain --compiler ritz0 --target-os harland"]
 
 
 def test_check_compiler_holds_unpinned_packages_to_it(ws):

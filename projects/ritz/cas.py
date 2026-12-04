@@ -316,27 +316,76 @@ _TARGET: Optional[str] = None
 CLANG_VERSION_TIMEOUT: float = 30
 
 
+# Where target_id remembers clang's version line, under the clang binary's
+# path, size and mtime: a build after the bootstrap runs no clang to learn
+# it (AGAST #5727). The native rz reads and writes the same file.
+CLANG_VERSION_MEMO: Path = Path(os.path.abspath(__file__)).parent / "build" / "clang-version"
+
+
+def _clang_identity(path: str) -> Optional[str]:
+    """`<path> <size> <mtime s> <mtime ns>` of the clang at `path`."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return f"{path} {st.st_size} {st.st_mtime_ns // 10**9} {st.st_mtime_ns % 10**9}"
+
+
+def _remembered_version(identity: str) -> Optional[str]:
+    try:
+        key, line = CLANG_VERSION_MEMO.read_text().split("\n")[:2]
+    except (OSError, ValueError):
+        return None
+    return line if key == identity and line else None
+
+
+def _remember_version(identity: str, line: str) -> None:
+    try:
+        CLANG_VERSION_MEMO.parent.mkdir(parents=True, exist_ok=True)
+        tmp = CLANG_VERSION_MEMO.with_name(f".{CLANG_VERSION_MEMO.name}.{os.getpid()}.tmp")
+        tmp.write_text(f"{identity}\n{line}\n")
+        os.replace(tmp, CLANG_VERSION_MEMO)
+    except OSError:
+        pass
+
+
+def _probe_clang_version(path: str) -> Optional[str]:
+    """The first line of `<path> --version`, or None when it does not run."""
+    # Popen, not subprocess.run: tests that spy on subprocess.run count
+    # clang invocations, and a version probe is not a compile or a link.
+    try:
+        with subprocess.Popen([path, "--version"], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True) as proc:
+            try:
+                out, _ = proc.communicate(timeout=CLANG_VERSION_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                # Kill it here: Popen.__exit__ wait()s with no bound, so a
+                # hung clang would otherwise outlive the timeout (AGAST
+                # #4148). Not communicate() again: a grandchild may still
+                # hold the pipe open.
+                proc.kill()
+                raise
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.splitlines()[0].strip() if out else "clang-unknown"
+
+
 def target_id() -> str:
     """OS, machine and clang version: what `clang -c` output depends on."""
     global _TARGET
     if _TARGET is None:
-        # Popen, not subprocess.run: tests that spy on subprocess.run count
-        # clang invocations, and a version probe is not a compile or a link.
-        try:
-            with subprocess.Popen(["clang", "--version"], stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL, text=True) as proc:
-                try:
-                    out, _ = proc.communicate(timeout=CLANG_VERSION_TIMEOUT)
-                except subprocess.TimeoutExpired:
-                    # Kill it here: Popen.__exit__ wait()s with no bound, so
-                    # a hung clang would otherwise outlive the timeout
-                    # (AGAST #4148). Not communicate() again: a grandchild
-                    # may still hold the pipe open.
-                    proc.kill()
-                    raise
-            clang = out.splitlines()[0].strip() if out else "clang-unknown"
-        except (OSError, subprocess.SubprocessError):
-            clang = "clang-missing"
+        clang = "clang-missing"
+        path = shutil.which("clang")
+        identity = _clang_identity(path) if path else None
+        if identity is not None:
+            remembered = _remembered_version(identity)
+            if remembered is not None:
+                clang = remembered
+            else:
+                probed = _probe_clang_version(path)
+                if probed is not None:
+                    clang = probed
+                    _remember_version(identity, probed)
         _TARGET = f"{sys.platform}/{platform.machine()}/{clang}"
     return _TARGET
 

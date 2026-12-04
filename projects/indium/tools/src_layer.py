@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import functools
 import hashlib
 import os
 import posixpath
@@ -62,7 +63,11 @@ from pathlib import Path
 INDIUM = Path(__file__).resolve().parent.parent
 REPO = INDIUM.parent.parent
 DEFAULT_EXCLUDE = INDIUM / "src.exclude"
-RZ0 = REPO / "rz0"
+# The native rz: `list` reads ./rz.toml and ./projects from its cwd. The
+# ./rz wrapper builds it when it is missing or stale, but always runs it from
+# the workspace root, so the staged tree runs the binary itself.
+RZ_WRAPPER = REPO / "rz"
+RZ = REPO / "projects" / "rz" / "build" / "debug" / "rz"
 
 MANIFEST = "MANIFEST.sha256"
 SOURCE_COMMIT = "SOURCE_COMMIT"
@@ -245,9 +250,18 @@ def _source_commit(root: Path) -> str:
     return f"commit {head}\ndirty {'yes' if dirty else 'no'}\n"
 
 
+@functools.cache
+def _ensure_rz() -> None:
+    """Bring the native rz up to date through the ./rz wrapper, once."""
+    res = subprocess.run([str(RZ_WRAPPER), "list"], cwd=REPO,
+                         capture_output=True, text=True, timeout=1800)
+    if res.returncode != 0 or not RZ.is_file():
+        raise StageError(f"cannot build the native rz:\n{res.stdout}{res.stderr}")
+
+
 def _rz_list(tree: Path) -> subprocess.CompletedProcess:
-    env = {**os.environ, "RZ_ROOT": str(tree)}
-    return subprocess.run([sys.executable, str(RZ0), "list"], cwd=tree, env=env,
+    _ensure_rz()
+    return subprocess.run([str(RZ), "list"], cwd=tree,
                           capture_output=True, text=True, timeout=120)
 
 
