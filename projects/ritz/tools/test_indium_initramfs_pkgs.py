@@ -74,7 +74,7 @@ BOOT_CONSUMERS = tuple(
         "test_virtio_keyboard_boot.sh",
         "test_esp_initramfs_boot.sh", "test_ahci_boot.sh", "test_nvme_boot.sh",
         "test_nvme_ap_boot.sh", "test_irq_dest_boot.sh", "test_ritz1_boot.sh",
-        "test_toolchain_boot.sh", "test_selfhost_boot.sh",
+        "test_toolchain_boot.sh", "test_selfhost_boot.sh", "test_selfbuild_boot.sh",
         "build_selfhost_image.sh",
     )
 ) + (

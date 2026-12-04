@@ -1,0 +1,128 @@
+# selfbuild_check: the guest builds ritz1 and sends the binary off the
+# machine. projects/harland/tools/test_selfbuild_boot.sh boots the dev-box
+# image with `-- run=/test/selfbuild_check` and reads its "[selfbuild]"
+# lines on COM1.
+#
+#   build   /bin/rz builds /src/rz/projects/ritz/ritz1 with the image's own
+#           ritz1_bootstrap -> rllvm -> rld; its progress goes to the console
+#   elf     the linked ritz1.harland's size and sha256
+#   b64     the ELF in base64, LINE_BYTES of it per "[selfbuild] b64 " line
+#   end     how many b64 lines were sent, and how long that took
+#
+# A console write of at most 4096 bytes (COM1's output ring) reaches the wire
+# whole, so a kernel log line can fall between two b64 lines but never inside
+# one. The host decodes the lines and checks them against the sha256 here.
+#
+# Exit 0 (init's exit powers the machine off) once the ELF is sent;
+# "[selfbuild] FAIL <why>" and exit 1 otherwise.
+
+import ritzlib.base64 { Alphabet, base64_encode_into }
+import ritzlib.command { Child, Command, command }
+import ritzlib.fd { Fd, fd_stdout }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_hex }
+import ritzlib.span { Span, span_from_strview, span_from_vec }
+import ritzlib.string { String, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.timer { now_nanos }
+
+const PACKAGE: StrView = "/src/rz/projects/ritz/ritz1"
+const ELF: StrView = "/src/rz/projects/ritz/ritz1/build/debug/ritz1.harland"
+const LINE_PREFIX: StrView = "[selfbuild] b64 "
+# 3000 bytes are 4000 base64 characters: with the prefix and the newline, one
+# line is a single write that fits COM1's 4096-byte output ring.
+const LINE_BYTES: i64 = 3000
+const LINE_CHARS: i64 = 4000
+const NS_PER_MS: i64 = 1000000
+const STATUS_OK: i32 = 0
+const STATUS_FAIL: i32 = 1
+
+# Why the binary did not leave the guest.
+enum Failure
+    Spawn(i32)          # the errno /bin/rz did not start with
+    Wait(i32)           # the errno waiting for it failed with
+    Build(i32)          # rz build's non-zero exit code
+    NoElf(i32)          # the errno reading the linked ELF failed with
+    Encode              # a line did not fit its buffer
+    Send(i32)           # the errno a console write failed with
+
+impl Failure
+    # Print the "[selfbuild] FAIL" line the host reports.
+    fn report(self: @Failure)
+        match *self
+            Spawn(errno) => print("[selfbuild] FAIL /bin/rz did not start: errno {errno}\n")
+            Wait(errno) => print("[selfbuild] FAIL waiting for rz: errno {errno}\n")
+            Build(code) => print("[selfbuild] FAIL rz build exited {code}\n")
+            NoElf(errno) => print("[selfbuild] FAIL cannot read {ELF}: errno {errno}\n")
+            Encode => print("[selfbuild] FAIL a base64 line did not fit its buffer\n")
+            Send(errno) => print("[selfbuild] FAIL console write: errno {errno}\n")
+
+fn elapsed_ms(since: i64) -> i64
+    (now_nanos() - since) / NS_PER_MS
+
+# Run `rz build` on the ritz1 package with this process's console.
+fn build() -> Result<(), Failure>
+    let args: [3]StrView = ["rz", "build", PACKAGE]
+    let cmd: Command = command("/bin/rz", @args)
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(e) => return Err(Failure.Spawn(e.code()))
+    let code: i32 = match child.wait()
+        Ok(c) => c
+        Err(e) => return Err(Failure.Wait(e.code()))
+    if code != 0
+        return Err(Failure.Build(code))
+    Ok(())
+
+# Write `elf` to the console as b64 lines, one write each. The line count.
+fn send(elf: [u8]) -> Result<i64, Failure>
+    let chars: Vec<u8> = vec_zeroed<u8>(LINE_CHARS)
+    let out: Span<u8> = span_from_vec(@chars)
+    var line: String = string_with_cap(LINE_PREFIX.len + LINE_CHARS + 1)
+    let stdout: Fd = fd_stdout()
+    var lines: i64 = 0
+    var at: i64 = 0
+    while at < elf.len
+        let chunk: Span<u8> = elf.slice(at, at + LINE_BYTES)
+        let n: i64 = match base64_encode_into(out, chunk, Alphabet.Standard)
+            Ok(written) => written
+            Err(_) => return Err(Failure.Encode)
+        line.clear()
+        line.push_str(LINE_PREFIX)
+        line.push_bytes(out.slice(0, n))
+        line.push('\n')
+        match stdout.write_all(span_from_strview(line.as_view()))
+            Ok(_) => pass
+            Err(e) => return Err(Failure.Send(e.code()))
+        lines += 1
+        at += chunk.len
+    Ok(lines)
+
+# Build ritz1, then send the ELF with its size and sha256.
+fn run() -> Result<(), Failure>
+    let build_start: i64 = now_nanos()
+    build()?
+    print("[selfbuild] build ok in {elapsed_ms(build_start)} ms\n")
+    let elf: String = match read_file(ELF)
+        Ok(bytes) => bytes
+        Err(e) => return Err(Failure.NoElf(e.code()))
+    print("[selfbuild] elf {elf.len()} bytes sha256 {sha256_hex(elf.as_view()).as_view()}\n")
+    let send_start: i64 = now_nanos()
+    let lines: i64 = send(span_from_strview(elf.as_view()))?
+    print("[selfbuild] end {lines} lines in {elapsed_ms(send_start)} ms\n")
+    Ok(())
+
+# Build ritz1 and send it: 0 once the ELF is sent, else 1.
+pub fn main() -> i32
+    print("[selfbuild] building {PACKAGE} on the guest\n")
+    match run()
+        Ok(_) =>
+            print("[selfbuild] ALL PASSED\n")
+            STATUS_OK
+        Err(failure) =>
+            failure.report()
+            print("[selfbuild] FAILED\n")
+            STATUS_FAIL
