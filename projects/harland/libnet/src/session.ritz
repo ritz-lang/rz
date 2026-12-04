@@ -4,9 +4,9 @@
 # NetAttach (228) opens the app's exchange and ShmMap (227) maps it; the
 # caller then lays its NetExchange over the region with libnet.ring's
 # app_req_ring / app_ev_ring. libnet's calls never make a syscall, so the
-# app wakes the service after it publishes (wake) and parks on the exchange
-# when a call answers Pending (park). Harland only: the syscall numbers are
-# Harland's.
+# app wakes the service after it publishes (Session.wake) and parks on the
+# exchange when a call answers Pending (Session.park). Harland only: the
+# syscall numbers are Harland's.
 
 import ritzlib.errno { Errno, errno_from_raw }
 import ritzlib.option { Option }
@@ -40,63 +40,61 @@ impl SessionError
             ShmMap(e) => e.message()
 
 # An attached exchange: the handle the service is woken through and the
-# address of the mapped region (APP_REGION_SIZE bytes).
+# address of the mapped region (APP_REGION_SIZE bytes). The handle never
+# leaves the Session: the service is woken and waited on through its
+# methods.
 pub struct Session
     handle: u64
     region: u64
 
-# NetAttach then ShmMap. Nothing is published either way.
 [[target_os = "harland"]]
-pub fn attach_exchange() -> Result<Session, SessionError>
-    let handle: i64 = syscall0(SYS_NET_ATTACH)
-    if handle < 0
-        return Err(SessionError.NetAttach(errno_from_raw(handle as i32)))
-    let region: i64 = syscall1(SYS_SHM_MAP, handle)
-    if region < 0
-        return Err(SessionError.ShmMap(errno_from_raw(region as i32)))
-    Ok(Session { handle: handle as u64, region: region as u64 })
+impl Session
+    # NetAttach then ShmMap. Nothing is published either way.
+    pub fn attach() -> Result<Session, SessionError>
+        let handle: i64 = syscall0(SYS_NET_ATTACH)
+        if handle < 0
+            return Err(SessionError.NetAttach(errno_from_raw(handle as i32)))
+        let region: i64 = syscall1(SYS_SHM_MAP, handle)
+        if region < 0
+            return Err(SessionError.ShmMap(errno_from_raw(region as i32)))
+        Ok(Session { handle: handle as u64, region: region as u64 })
 
-# Post DATA on exchange `handle` (a Session's) for `published` new
-# requests (NetExchange.take_published); nothing when there are none. A
-# refused notify needs no handling: the next libnet call sees the
-# service's close.
-[[target_os = "harland"]]
-pub fn wake_exchange(handle: u64, published: u32)
-    if published > 0
-        syscall2(SYS_SHM_NOTIFY, handle as i64, EVENT_DATA as i64)
+    # Post DATA for `published` new requests (NetExchange.take_published);
+    # nothing when there are none. A refused notify needs no handling: the
+    # next libnet call sees the service's close.
+    pub fn wake(self: @Session, published: u32)
+        if published > 0
+            syscall2(SYS_SHM_NOTIFY, self.handle as i64, EVENT_DATA as i64)
 
-# Sleep until the service posts DATA on exchange `handle` (a Session's)
-# or `deadline_ms` passes. A post that came before the call is latched,
-# so an event that arrived after the caller's last look still ends the
-# wait at once.
-#
-# The kernel also hands a wait the process's inbox records, listed source
-# or not. An ATTACH (a client attaching to a service this process serves)
-# or a SYS (a /sys request to it) is copied out once and never again, so
-# it is returned rather than lost; a process that serves nothing gets None.
-[[target_os = "harland"]]
-pub fn park_exchange(handle: u64, deadline_ms: u64) -> Option<WaitEvent>
-    park_on(handle, EVENT_DATA, deadline_ms)
+    # Sleep until the service posts DATA or `deadline_ms` passes. A post
+    # that came before the call is latched, so an event that arrived after
+    # the caller's last look still ends the wait at once.
+    #
+    # The kernel also hands a wait the process's inbox records, listed
+    # source or not. An ATTACH (a client attaching to a service this
+    # process serves) or a SYS (a /sys request to it) is copied out once
+    # and never again, so it is returned rather than lost; a process that
+    # serves nothing gets None.
+    pub fn park(self: @Session, deadline_ms: u64) -> Option<WaitEvent>
+        self.park_on(EVENT_DATA, deadline_ms)
 
-# park_exchange for a writer whose request ring was full: it also wakes
-# when the service takes requests and so frees ring SPACE. Inbox records
-# come back as park_exchange's do.
-[[target_os = "harland"]]
-pub fn park_writer(handle: u64, deadline_ms: u64) -> Option<WaitEvent>
-    park_on(handle, EVENT_DATA | EVENT_SPACE, deadline_ms)
+    # park for a writer whose request ring was full: it also wakes when the
+    # service takes requests and so frees ring SPACE. Inbox records come
+    # back as park's do.
+    pub fn park_writer(self: @Session, deadline_ms: u64) -> Option<WaitEvent>
+        self.park_on(EVENT_DATA | EVENT_SPACE, deadline_ms)
 
-# One ShmWait on exchange `handle` for the posts in `mask`.
-[[target_os = "harland"]]
-fn park_on(handle: u64, mask: u32, deadline_ms: u64) -> Option<WaitEvent>
-    var source = WaitSource { handle: handle, mask: mask, _pad: 0 }
-    var event = WaitEvent { handle: 0, bits: 0, grant: 0 }
-    var req = WaitRequest {
-        sources: @source, source_count: 1, out_cap: 1, out: @event,
-        deadline: deadline_ms, out_count: 0, _pad: 0
-    }
-    # Sound: the kernel reads `source` and writes `event`, both outliving the call.
-    let r: i64 = syscall1(SYS_SHM_WAIT, @&req as i64)
-    inbox_record(r, req.out_count, event)
+    # One ShmWait on the exchange for the posts in `mask`.
+    fn park_on(self: @Session, mask: u32, deadline_ms: u64) -> Option<WaitEvent>
+        var source = WaitSource { handle: self.handle, mask: mask, _pad: 0 }
+        var event = WaitEvent { handle: 0, bits: 0, grant: 0 }
+        var req = WaitRequest {
+            sources: @source, source_count: 1, out_cap: 1, out: @event,
+            deadline: deadline_ms, out_count: 0, _pad: 0
+        }
+        # Sound: the kernel reads `source` and writes `event`, both outliving the call.
+        let r: i64 = syscall1(SYS_SHM_WAIT, @&req as i64)
+        inbox_record(r, req.out_count, event)
 
 # The inbox record a one-slot ShmWait copied out: `event` when the wait
 # answered `r` = WAIT_COLLECTED with `out_count` 1 and the record is an
