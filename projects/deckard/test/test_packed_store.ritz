@@ -42,6 +42,10 @@ const TRUNCATED_BYTES: i64 = 20  # a pack shorter than its header and trailer
 
 const MISSING_HEX: StrView = "0000000000000000000000000000000000000000"
 
+# The first object the ofs manifest lists, and its body as git wrote it.
+const FIRST_HEX: StrView = "0643a5b0ca46fd55ba1c938d5b8791c295eae223"
+const FIRST_BIN: StrView = "test/fixtures/pack/objects/0643a5b0ca46fd55ba1c938d5b8791c295eae223.bin"
+
 # One object as the fixture manifest lists it, with the offset of its entry in
 # the pack. The last column is the entry's declared size, which for a delta is
 # the delta stream's, so a resolved object's size is not compared with it.
@@ -457,6 +461,179 @@ fn test_object_db_reads_loose_then_packed() -> i32
                             assert false, "the reason is NotFound"
         Err(_) =>
             assert false, "the repository opens"
+    let root: String = string_from(path_dirname(git.as_view()))
+    remove_dir_all(root.as_view())
+    0
+
+# The id `hex` names; fails the calling test when it does not parse.
+[[test_helper]]
+fn id_of(hex: StrView) -> ObjectId
+    match ObjectId.parse(hex)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "a valid id"
+            ObjectId.Sha1([0; 20])
+
+[[test]]
+fn test_packed_store_resolves_a_prefix_across_packs() -> i32
+    let git: String = make_git_dir("packed-prefix")
+    let pack_dir: String = pack_dir_of(git.as_view())
+    # Both packs hold the same 73 objects: one id in two packs is one match.
+    install_pack(pack_dir.as_view(), "ofs", FIXTURE_PACK, FIXTURE_IDX)
+    install_pack(pack_dir.as_view(), "ref", OTHER_PACK, OTHER_IDX)
+    let wanted: ObjectId = id_of(FIRST_HEX)
+    match PackedStore.open(git.as_view(), HashKind.Sha1)
+        Ok(store) =>
+            assert store.object_count() == 146, "both packs count their objects"
+            match store.resolve_prefix("0643a")
+                Ok(found) =>
+                    match found
+                        Some(id) =>
+                            assert id.same(wanted), "the prefix names its object"
+                        None =>
+                            assert false, "the prefix matches"
+                Err(_) =>
+                    assert false, "a prefix held in two packs is not ambiguous"
+            match store.resolve_prefix("fffff")
+                Ok(found) =>
+                    assert found.is_none(), "nothing matches"
+                Err(_) =>
+                    assert false, "an absent prefix is not an error"
+            match store.resolve_prefix("0")
+                Ok(_) =>
+                    assert false, "a one-digit prefix matches several objects"
+                Err(e) =>
+                    match e
+                        Ambiguous(_, total) =>
+                            assert total > 1, "names how many matched"
+                        _ =>
+                            assert false, "the reason is Ambiguous"
+            match store.resolve_prefix("0g")
+                Ok(_) =>
+                    assert false, "a non-hex prefix is refused"
+                Err(e) =>
+                    match e
+                        BadDigit(c) =>
+                            assert c == 'g' as u8, "names the bad digit"
+                        _ =>
+                            assert false, "the reason is BadDigit"
+        Err(_) =>
+            assert false, "both packs open"
+    let root: String = string_from(path_dirname(git.as_view()))
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_object_db_resolves_a_prefix_over_loose_and_packed() -> i32
+    let git: String = make_git_dir("db-prefix")
+    let pack_dir: String = pack_dir_of(git.as_view())
+    install_pack(pack_dir.as_view(), "ofs", FIXTURE_PACK, FIXTURE_IDX)
+    let packed_id: ObjectId = id_of(FIRST_HEX)
+    let packed_body: String = match read_file(FIRST_BIN)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the fixture body is readable"
+            string_new()
+    var loose_only: ObjectId = packed_id
+    match LooseStore.open(git.as_view(), HashKind.Sha1)
+        Ok(store) =>
+            # The packed blob again, loose: still one object.
+            match store.write(ObjectKind.Blob, packed_body.as_view().as_bytes())
+                Ok(id) =>
+                    assert id.same(packed_id), "the loose copy is the same object"
+                Err(_) =>
+                    assert false, "the loose write succeeds"
+            match store.write(ObjectKind.Blob, "only loose\n".as_bytes())
+                Ok(id) => loose_only = id
+                Err(_) =>
+                    assert false, "the loose write succeeds"
+        Err(_) =>
+            assert false, "the loose store opens"
+    match ObjectDb.open(git.as_view(), HashKind.Sha1)
+        Ok(db) =>
+            assert db.object_count() == 75, "73 packed and 2 loose objects"
+            match db.resolve_prefix("0643a")
+                Ok(found) =>
+                    match found
+                        Some(id) =>
+                            assert id.same(packed_id), "the shared object"
+                        None =>
+                            assert false, "the prefix matches"
+                Err(_) =>
+                    assert false, "an object held loose and packed is one match"
+            let hex: String = loose_only.to_hex()
+            match db.resolve_prefix(hex.as_view().take(12))
+                Ok(found) =>
+                    match found
+                        Some(id) =>
+                            assert id.same(loose_only), "the loose object"
+                        None =>
+                            assert false, "the loose prefix matches"
+                Err(_) =>
+                    assert false, "a loose prefix resolves"
+            match db.resolve_prefix("fffff")
+                Ok(found) =>
+                    assert found.is_none(), "nothing matches"
+                Err(_) =>
+                    assert false, "an absent prefix is not an error"
+        Err(_) =>
+            assert false, "the object database opens"
+    let root: String = string_from(path_dirname(git.as_view()))
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_loose_store_names_an_ambiguous_prefix() -> i32
+    let git: String = make_git_dir("loose-prefix")
+    match LooseStore.open(git.as_view(), HashKind.Sha1)
+        Ok(store) =>
+            var first: ObjectId = id_of(MISSING_HEX)
+            var second: ObjectId = id_of(MISSING_HEX)
+            # Write blobs until two share their first two hex digits.
+            var written: Vec<ObjectId> = vec_new<ObjectId>()
+            var n: i64 = 0
+            var found: bool = false
+            while not found and n < 600
+                var text: String = string_new()
+                format_into(@&text, "blob {n}\n")
+                match store.write(ObjectKind.Blob, text.as_view().as_bytes())
+                    Ok(id) =>
+                        let hex: String = id.to_hex()
+                        for i in 0..written.len()
+                            let other: String = written.get(i).to_hex()
+                            if not found and other.as_view().take(2).eq(hex.as_view().take(2))
+                                first = written.get(i)
+                                second = id
+                                found = true
+                        written.push(id)
+                    Err(_) =>
+                        assert false, "the loose write succeeds"
+                n += 1
+            assert found, "two blobs share a fanout directory"
+            assert store.count() == written.len(), "count sees every loose object"
+            let shared: String = first.to_hex()
+            match store.resolve_prefix(shared.as_view().take(2))
+                Ok(_) =>
+                    assert false, "two objects match"
+                Err(e) =>
+                    match e
+                        Ambiguous(ids, total) =>
+                            assert total == 2, "both objects are counted"
+                            assert ids.len() == 2, "both objects are listed"
+                        _ =>
+                            assert false, "the reason is Ambiguous"
+            let one: String = second.to_hex()
+            match store.resolve_prefix(one.as_view())
+                Ok(found_id) =>
+                    match found_id
+                        Some(id) =>
+                            assert id.same(second), "a full id resolves to itself"
+                        None =>
+                            assert false, "the full id matches"
+                Err(_) =>
+                    assert false, "a full id is not ambiguous"
+        Err(_) =>
+            assert false, "the loose store opens"
     let root: String = string_from(path_dirname(git.as_view()))
     remove_dir_all(root.as_view())
     0
