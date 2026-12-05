@@ -30,10 +30,11 @@
 # Usage: tools/test_ahci_boot.sh
 #        AHCI_EMPTY=1   empty controller
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
-#        BOOT_TIMEOUT=N seconds for each qemu (default 240)
+#        BOOT_TIMEOUT=N seconds for each qemu (default 240; TCG: x4)
 #        KEEP_WORK=DIR  copy the serial logs into DIR
 #        OVMF_CODE=F    OVMF firmware (default: search the usual paths)
-#        ACCEL=kvm      run under KVM
+#        ACCEL=kvm|tcg  the accelerator (default: KVM where it works, else
+#                       TCG; tools/accel.sh)
 #
 # Exit: 0 = pass; 1 = the boot or a check failed; 3 = a required tool is
 #       missing: a SETUP ERROR, not a regression.
@@ -44,7 +45,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
-TIMEOUT="${BOOT_TIMEOUT:-240}"
 DATA_SECTORS=8192
 EMPTY="${AHCI_EMPTY:-0}"
 
@@ -69,6 +69,10 @@ OVMF_VARS=""
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
+
+. "$SCRIPT_DIR/accel.sh"
+accel_setup
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-240}")
 
 # The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
@@ -155,15 +159,14 @@ run_qemu() {
     local which="$1"
     local serial="$2"
     local stop_re="$3"
-    local machine=q35 iommu=() accel=()
-    [ "${ACCEL:-}" = kvm ] && accel=(-accel kvm)
+    local machine=q35 iommu=()
     if [ "${AHCI_IR:-0}" = 1 ]; then
         machine=q35,kernel-irqchip=split
         iommu=(-device intel-iommu,intremap=on,eim=on)
     fi
     export AHCI_WHICH="$which"
     : > "$serial"
-    timeout "$TIMEOUT" qemu-system-x86_64 -audio none -machine "$machine" "${accel[@]}" -cpu Haswell-v1 -smp 1 -m "$MEM" \
+    timeout "$TIMEOUT" qemu-system-x86_64 -audio none -machine "$machine" "${ACCEL_ARGS[@]}" -smp 1 -m "$MEM" \
         "${iommu[@]}" \
         -nodefaults -display none -vga std -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \

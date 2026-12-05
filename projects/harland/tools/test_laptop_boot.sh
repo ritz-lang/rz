@@ -35,7 +35,7 @@
 # Usage: tools/test_laptop_boot.sh
 #        SKIP_BUILD=1   consume an existing out/ OS layer read-only
 #        LAPTOP_IMG=F   image to build and boot (default build/laptop.img)
-#        BOOT_TIMEOUT=N seconds the boot may take (default 300)
+#        BOOT_TIMEOUT=N seconds the boot may take (default 300; TCG: x4)
 #        KEEP_WORK=DIR  copy the screens into DIR
 #        OVMF_CODE=F    OVMF firmware (default: search the usual paths)
 #        CPU=MODEL      QEMU CPU model (default EPYC-Rome)
@@ -47,7 +47,6 @@ set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
-TIMEOUT="${BOOT_TIMEOUT:-300}"
 CPU="${CPU:-EPYC-Rome}"
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -68,6 +67,12 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
 done
 qemu-system-x86_64 -device help 2>/dev/null | grep -q '"qemu-xhci"' || setup_error "this QEMU has no qemu-xhci device"
 qemu-system-x86_64 -device help 2>/dev/null | grep -q '"usb-kbd"' || setup_error "this QEMU has no usb-kbd device"
+
+# TCG always: the rehearsal is of the Acer's Zen 2 CPU, and KVM can only
+# give the host's own.
+. "$SCRIPT_DIR/accel.sh"
+accel_tcg "the Acer's $CPU CPU; KVM gives the host's" "$CPU"
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
 # The Acer's AMD-Vi. Older QEMU builds lack the model; rehearse without it
 # then, and don't demand the kernel's AMD-Vi line.
@@ -144,7 +149,7 @@ check_failed_boot() {
     # The serial log is only the test's stop signal (watch for the loader's
     # FATAL); the evidence is the file it leaves on the stick.
     timeout "$TIMEOUT" qemu-system-x86_64 -audio none \
-        -machine q35,i8042=off -cpu "$CPU" -smp 8 -m 4G \
+        -machine q35,i8042=off "${ACCEL_ARGS[@]}" -smp 8 -m 4G \
         "${iommu[@]}" \
         -display none -vga std -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${fvars[@]}" \
@@ -203,7 +208,7 @@ python3 "$SCRIPT_DIR/fbcon_screen.py" watch --qmp "$WORK/qmp.sock" --shots "$WOR
     --expect '(?m)^rzsh> echo hi\nhi$' \
     --absent 'KERNEL PANIC|!!! EXCEPTION !!!' -- \
     qemu-system-x86_64 -audio none \
-        -machine q35,i8042=off -cpu "$CPU" -smp 8 -m 4G \
+        -machine q35,i8042=off "${ACCEL_ARGS[@]}" -smp 8 -m 4G \
         "${iommu[@]}" \
         -display none -vga std -serial none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \

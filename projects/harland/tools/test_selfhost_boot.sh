@@ -19,8 +19,8 @@
 # The source tree is staged from this checkout, so the image carries the
 # sources and manifest of the commit under test.
 #
-# KVM (-accel kvm -cpu host) where /dev/kvm opens and QEMU's KVM
-# accelerator starts, else TCG, said up front; REQUIRE_KVM=1 makes TCG a
+# KVM where QEMU can start under it (tools/accel.sh), else TCG at four
+# times the cap, said up front; REQUIRE_KVM=1 makes TCG a
 # SKIP (exit 0) instead, for the gate.
 #
 # Usage: tools/test_selfhost_boot.sh
@@ -38,7 +38,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
-TIMEOUT="${BOOT_TIMEOUT:-300}"
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -55,20 +54,9 @@ else
     [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
 fi
 
-ACCEL=(-cpu Haswell-v1) MODE=TCG
-if ( exec 3<>/dev/kvm ) 2>/dev/null \
-    && printf 'quit\n' | timeout 60 qemu-system-x86_64 -accel kvm -machine none \
-        -display none -nodefaults -monitor stdio >/dev/null 2>&1; then
-    ACCEL=(-accel kvm -cpu host) MODE=KVM
-    echo "boot: KVM"
-else
-    if [ "${REQUIRE_KVM:-0}" = 1 ]; then
-        echo "SKIP: KVM unavailable (REQUIRE_KVM=1)"
-        exit 0
-    fi
-    TIMEOUT=$((TIMEOUT * 4))
-    echo "boot: TCG (KVM unavailable)"
-fi
+. "$SCRIPT_DIR/accel.sh"
+accel_setup
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
 # The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
@@ -102,7 +90,7 @@ done
 
 LOG="$WORK/selfhost.log"
 echo "--- boot: src_check (timeout ${TIMEOUT}s)"
-timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL[@]}" -smp 2 -m 2G \
+timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 2 -m 2G \
     -display none -no-reboot -monitor none -serial "file:$LOG" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
     -drive "format=raw,file=fat:rw:$ESP" \
@@ -142,5 +130,5 @@ if [ "$rc" -ne 0 ]; then
     echo "-----------------------"
     exit 1
 fi
-echo "PASS: /src/rz verified against its MANIFEST.sha256 on Harland ($MODE)"
+echo "PASS: /src/rz verified against its MANIFEST.sha256 on Harland ($ACCEL)"
 exit 0

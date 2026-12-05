@@ -10,7 +10,10 @@
 #   tools/test_ps2_boot.sh present|absent
 #
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
-# BOOT_TIMEOUT=N  seconds to wait for the prompt and for the keys (default 180)
+# BOOT_TIMEOUT=N  seconds to wait for the prompt and for the keys (default 300;
+#                 TCG: x4)
+# ACCEL=kvm|tcg   the accelerator (default: KVM where it works, else TCG;
+#                 tools/accel.sh)
 # KEEP_WORK=DIR   copy serial.log into DIR
 # OVMF_CODE=F     OVMF firmware (default: the usual paths)
 #
@@ -28,7 +31,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
-TIMEOUT="${BOOT_TIMEOUT:-300}"
 SHELL_INIT="${SHELL_INIT:-init_interactive}"
 KEYS="${PS2_KEYS:-psok}"
 
@@ -74,17 +76,14 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     fi
 done
 
-# TCG. A /dev/kvm node on this host does not mean the module works, and the
-# other Harland boot scripts do not require KVM either.
-CPU="Haswell-v1"
-if [ "$MODE" = "absent" ]; then
-    MACHINE="q35,accel=tcg,i8042=off"
-else
-    MACHINE="q35,accel=tcg"
-fi
+. "$SCRIPT_DIR/accel.sh"
+accel_setup
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
+MACHINE=q35
+[ "$MODE" = absent ] && MACHINE="q35,i8042=off"
 
 python3 - "$WORK/serial.log" "$TIMEOUT" "$MODE" "$KEYS" -- \
-    qemu-system-x86_64 -audio none -cpu "$CPU" -smp 1 -m 512M \
+    qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 1 -m 512M \
     -machine "$MACHINE" \
     -display none -no-reboot \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \

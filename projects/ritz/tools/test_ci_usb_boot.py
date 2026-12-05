@@ -275,6 +275,7 @@ def tree(tmp_path):
     (root / "projects/indium/ritz.toml").write_text(
         '[package]\nname = "indium"\n\n[[bin]]\nname = "init"\ntarget_os = "harland"\n')
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
+    shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
     shutil.copy(REPO / "projects/indium/tools/os_build.py",
                 root / "projects/indium/tools/os_build.py")
@@ -304,6 +305,7 @@ def _run(tree, serial: str = "", *, qemu=True, env_extra=None) -> subprocess.Com
         "PATH": path,
         "HOME": str(tree["tmp"]),
         "SKIP_BUILD": "1",
+        "ACCEL": "kvm",
         "BOOT_TIMEOUT": "3",
         "OVMF_CODE": str(tree["ovmf"]),
         "STUB_LOG": str(tree["tmp"] / "stub.log"),
@@ -459,6 +461,7 @@ def _keyboard_run(tree, rc: int = 0, mode: str = "keyboard") -> tuple[subprocess
         "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}",
         "HOME": str(tree["tmp"]),
         "SKIP_BUILD": "1",
+        "ACCEL": "kvm",
         "OVMF_CODE": str(tree["ovmf"]),
         "FBCON_ARGV": str(argv_file),
         "FBCON_RC": str(rc),
@@ -479,6 +482,13 @@ def _steps(argv: list[str]) -> list[str]:
     return [argv[i + 2] for i, a in enumerate(argv) if a in ("--send", "--qmp-do")]
 
 
+def _keyboard_ready_sends_enter(argv: list[str], slot: int, via_tail: str) -> bool:
+    """The first keys typed are Enter, once hc1's keyboard SLOT is ready."""
+    first_re, first_keys = _sends(argv)[0]
+    return (f"hc1 slot {slot}: keyboard ready" in first_re
+            and first_re.endswith(via_tail) and first_keys == "ret")
+
+
 @pytest.mark.integration
 def test_keyboard_boot_types_each_step_with_the_usb_keyboard_alone(tree):
     r, argv = _keyboard_run(tree)
@@ -491,6 +501,8 @@ def test_keyboard_boot_types_each_step_with_the_usb_keyboard_alone(tree):
     assert qemu.count("qemu-xhci,id=xhci0") == 1 and qemu.count("qemu-xhci,id=xhci1") == 1
     assert qemu.count("usb-kbd,id=kbd,bus=xhci1.0") == 1
     assert _steps(argv) == [
+        # Enter once the keyboard is ready: a prompt on a line of its own.
+        "ret",
         "e c h o spc h i ret",
         "slash t e s t slash s p i n ret",
         "ctrl-c",
@@ -503,7 +515,7 @@ def test_keyboard_boot_types_each_step_with_the_usb_keyboard_alone(tree):
         "e c h o spc b a c k ret",
     ]
     expects = [argv[i + 1] for i, a in enumerate(argv) if a == "--expect"]
-    assert any("hc1 slot 1: keyboard ready" in e and e.endswith(", MSI-X\\)") for e in expects)
+    assert _keyboard_ready_sends_enter(argv, 1, ", MSI-X\\)")
     assert any("back" in e for e in expects), "typing must work after the replug"
     assert any("130" in e for e in expects), "Ctrl-C's kill must show $? = 130"
 
@@ -559,11 +571,13 @@ def test_fallback_boot_sets_its_option_and_types_on_it(tree, mode):
     others = {o for o, _, _ in FALLBACKS.values()} | {"fault-usb"}
     assert not (others - {option}) & set(esp), esp
     expects = [argv[i + 1] for i, a in enumerate(argv) if a == "--expect"]
-    assert any("hc1 slot 1: keyboard ready" in e and e.endswith(f", {via}\\)") for e in expects), expects
+    assert _keyboard_ready_sends_enter(argv, 1, f", {via}\\)"), expects
     absents = [argv[i + 1] for i, a in enumerate(argv) if a == "--absent"]
     assert any("hc[01] running:" in a for a in absents), "another source must fail"
     assert any("130" in e for e in expects), "Ctrl-C's kill must show $? = 130"
     assert _steps(argv) == [
+        # Enter once the keyboard is ready: a prompt on a line of its own.
+        "ret",
         "e c h o spc h i ret",
         "slash t e s t slash s p i n ret",
         "ctrl-c",
@@ -640,6 +654,8 @@ def test_hub_boot_types_through_the_hub_and_replugs_it(tree):
     esp = (tree["tmp"] / "fbcon.argv.esp").read_text().split("\n")
     assert not {"usb-no-msix", "usb-poll", "fault-usb"} & set(esp), esp
     assert _steps(argv) == [
+        # Enter once the keyboard is ready: a prompt on a line of its own.
+        "ret",
         "e c h o spc h i ret",
         "slash t e s t slash s p i n ret",
         "ctrl-c",
@@ -652,7 +668,7 @@ def test_hub_boot_types_through_the_hub_and_replugs_it(tree):
     ]
     expects = [argv[i + 1] for i, a in enumerate(argv) if a == "--expect"]
     assert any("hub ready" in e for e in expects), "the hub must be driven"
-    assert any("hc1 slot 2: keyboard ready" in e and e.endswith(", MSI-X\\)") for e in expects)
+    assert _keyboard_ready_sends_enter(argv, 2, ", MSI-X\\)")
     # The keyboard is enumerated by its route string, behind the hub.
     assert any("hc1 slot 2 addressed: port [0-9]+\\.1" in e for e in expects), expects
     assert any("keyboard gone" in e for e in expects), "the hub's unplug must take the keyboard"

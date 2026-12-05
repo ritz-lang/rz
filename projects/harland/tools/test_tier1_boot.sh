@@ -63,7 +63,9 @@
 # mtools, mkfs.vfat and xorriso are not needed.
 #
 # Usage: tools/test_tier1_boot.sh [native|grub|kvm|all]   (default: all)
-#        kvm: only the native ESP, under KVM (-accel kvm -cpu host). The
+#        native, grub and all run under KVM where it works, else TCG
+#        (tools/accel.sh).
+#        kvm: only the native ESP, and only under KVM. The
 #             host CPU usually has PCID and INVPCID, so this is the run that
 #             exercises the tagged-TLB path (AGAST #4878): it also checks
 #             the mailbox round trip and the owner-side unmap verdicts. It
@@ -76,11 +78,14 @@
 #             #4957). Skipped (exit 0, "SKIP (kvm): <why>")
 #             where /dev/kvm is absent, can't be opened read-write, or QEMU's
 #             KVM accelerator fails to start; never part of `all`.
+#        ACCEL=kvm|tcg  the accelerator for native, grub and all (default:
+#                       KVM where it works, else TCG)
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image
 #                       read-only (os_out_require refuses a stale MANIFEST)
 #        BOOT_STALL=N   fail a boot whose serial log is idle N seconds (default 90;
 #                       OVMF + GRUB print nothing for 20 s at a tenth of a core)
-#        BOOT_TIMEOUT=N cap on each boot, however busy its log (default 600)
+#        BOOT_TIMEOUT=N cap on each boot, however busy its log (default 600;
+#                       TCG: x4)
 #        KEEP_WORK=DIR  copy each boot's serial log (NAME.log) into DIR
 #        OVMF_CODE=F    OVMF firmware to use (default: search the usual paths)
 #        POWEROFF_WAIT=N seconds QEMU gets to power off after the verdict
@@ -96,7 +101,8 @@
 #                       no AP to ping. Every AP must also serve the
 #                       owner-side unmap and the kernel-half one (AGAST
 #                       #4880); at 1 CPU the kernel says it has no AP for it.
-#        QEMU_CPU=SPEC  QEMU -cpu (default Haswell-v1). `,+rdseed` and
+#        QEMU_CPU=SPEC  QEMU -cpu (default host under KVM, Haswell-v1 under
+#                       TCG). `,+rdseed` and
 #                       `,-rdrand,-rdseed` select the both-present and
 #                       no-entropy paths (AGAST #5596).
 #        ENTROPY_EXPECT=none|both  require that entropy verdict; unset, a CPU
@@ -120,7 +126,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
-TIMEOUT="${BOOT_TIMEOUT:-600}"
 STALL="${BOOT_STALL:-90}"
 MEM="${QEMU_MEM:-2G}"
 SMP="${QEMU_SMP:-4}"
@@ -141,22 +146,19 @@ case "$COMPILER" in
 esac
 
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
-# kvm mode runs only where KVM really works, and SKIPs (exit 0, saying why)
-# elsewhere. [ -r ] / [ -w ] are not enough: as root in a user namespace they
-# pass on a /dev/kvm owned by an unmapped nobody:nogroup that open() refuses
-# (WSL2's gate, AGAST #4612), and that boot printed nothing. So really open the
-# device read-write, then have QEMU itself bring up its KVM accelerator.
-# KVM_DEV overrides the device path for the tests. Past this point a boot that
-# fails under working KVM is a FAIL like any other.
+# kvm mode runs only where KVM really works (accel.sh's probe, which KVM_DEV
+# points elsewhere in tests), and SKIPs (exit 0, saying why) elsewhere. Past
+# this point a boot that fails under working KVM is a FAIL like any other.
+. "$SCRIPT_DIR/accel.sh"
 skip_kvm() { echo "SKIP (kvm): $*; the KVM boot did not run"; exit 0; }
 if [ "$MODE" = kvm ]; then
-    KVM_DEV="${KVM_DEV:-/dev/kvm}"
-    [ -e "$KVM_DEV" ] || skip_kvm "$KVM_DEV is absent"
-    ( exec 3<>"$KVM_DEV" ) 2>/dev/null || skip_kvm "$KVM_DEV can't be opened read-write"
-    kvm_probe=$(printf 'quit\n' | timeout 60 qemu-system-x86_64 -accel kvm -machine none \
-        -display none -nodefaults -monitor stdio 2>&1 >/dev/null) \
-        || skip_kvm "QEMU's KVM accelerator failed to start ($(printf '%s' "$kvm_probe" | tr '\n' ' ' | cut -c1-200))"
+    detect_accel
+    [ "$ACCEL" = kvm ] || skip_kvm "$ACCEL_WHY"
 fi
+accel_setup
+# QEMU_CPU replaces the mode's CPU model, ACCEL_ARGS' last word.
+[ -n "${QEMU_CPU:-}" ] && ACCEL_ARGS[-1]="$QEMU_CPU"
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 # Each boot writes a qcow2 overlay; without qemu-img that read as a boot
 # that never reported a verdict (a FAIL) rather than a missing tool.
 command -v qemu-img >/dev/null || setup_error "qemu-img not found (qemu-utils)"
@@ -227,7 +229,7 @@ boot() {
     qemu-img create -q -f qcow2 -F qcow2 -b "$WORK/initramfs.qcow2" "$WORK/$name-initramfs.qcow2"
     # The loop below enforces $TIMEOUT; this one only backs it up, late enough
     # that a hung guest's monitor is still there to report on.
-    timeout "$((TIMEOUT + 30))" qemu-system-x86_64 -audio none -cpu "${QEMU_CPU:-Haswell-v1}" -smp "$SMP" -m "$MEM" \
+    timeout "$((TIMEOUT + 30))" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp "$SMP" -m "$MEM" \
         -display none -no-reboot -monitor "unix:$SOCK_DIR/$name-mon.sock,server,nowait" \
         -rtc base=utc \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
@@ -476,7 +478,7 @@ PY
 # any other CPU a present source. When absent, boot_tests_passed has already
 # required the `random` self-test to pass through the error path.
 entropy_source_ok() {
-    local log="$WORK/$1.log" cpu="${QEMU_CPU:-Haswell-v1}" expect="${ENTROPY_EXPECT:-}"
+    local log="$WORK/$1.log" cpu="${ACCEL_ARGS[-1]}" expect="${ENTROPY_EXPECT:-}"
     local ok none mixed pre
     # The crash ring dump repeats the kernel's boot log: count to the marker only.
     pre=$(awk '/=== RING BUFFER DUMP \(kernel log\) ===/{exit} {print}' "$log")
@@ -1049,8 +1051,8 @@ if [ "$MODE" = kvm ]; then
         || { echo "FAIL: qemu-img create failed"; exit 1; }
     KVM_STORAGE=(-drive "file=$WORK/kvm-storage.qcow2,format=qcow2,if=none,id=persist"
                  -device "virtio-blk-pci,drive=persist,disable-legacy=on")
-    QEMU_CPU=host boot kvm "$WORK/esp-native" ",disable-legacy=on,queue-size=1024" \
-        -accel kvm "${KVM_STORAGE[@]}" || rc=1
+    boot kvm "$WORK/esp-native" ",disable-legacy=on,queue-size=1024" \
+        "${KVM_STORAGE[@]}" || rc=1
     boot_tests_passed kvm || rc=1
     wall_clock kvm || rc=1
     # The host CPU is where PCID/INVPCID can actually be enabled (AGAST
@@ -1066,8 +1068,8 @@ if [ "$MODE" = kvm ]; then
     persisted kvm 1 || rc=1
     tmp_ok kvm || rc=1
     sys_ok kvm || rc=1
-    QEMU_CPU=host boot kvm-reboot "$WORK/esp-native" ",disable-legacy=on,queue-size=1024" \
-        -accel kvm "${KVM_STORAGE[@]}" || rc=1
+    boot kvm-reboot "$WORK/esp-native" ",disable-legacy=on,queue-size=1024" \
+        "${KVM_STORAGE[@]}" || rc=1
     all_passed kvm-reboot || rc=1
     no_exception kvm-reboot || rc=1
     persisted kvm-reboot 2 || rc=1

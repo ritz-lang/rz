@@ -169,6 +169,7 @@ def tree(tmp_path):
     (root / "projects/indium/ritz.toml").write_text(
         '[package]\nname = "indium"\n\n[[bin]]\nname = "init"\ntarget_os = "harland"\n')
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
+    shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
     shutil.copy(REPO / "projects/indium/tools/os_build.py",
                 root / "projects/indium/tools/os_build.py")
@@ -213,6 +214,7 @@ def _run(
         "PATH": path,
         "HOME": str(tree["tmp"]),
         "SKIP_BUILD": "1",
+        "ACCEL": "kvm",
         "BOOT_TIMEOUT": "3",
         "OVMF_CODE": str(tree["ovmf"]),
         "STUB_LOG": str(tree["tmp"] / "stub.log"),

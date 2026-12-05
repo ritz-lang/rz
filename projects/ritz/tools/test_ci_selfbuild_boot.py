@@ -135,7 +135,7 @@ def test_the_step_script_and_guest_keep_their_contract():
 
     assert_rows(has, [
         *[(f"script {w}", (script, w)) for w in (
-            "os_out.sh", "detect_accel", "src_layer.py", "--layer",
+            "os_out.sh", "accel_setup", "src_layer.py", "--layer",
             ":/lib/ritz_start.o", ":/lib/linker_pie.ld",
             "run=/test/selfbuild_check", "selfbuild_copyout.py", "ritz1.harland",
             "GUEST_MEM=2G", '-m "$GUEST_MEM"', "Free pages:", "-vga none",

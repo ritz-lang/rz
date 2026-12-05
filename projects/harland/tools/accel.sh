@@ -1,25 +1,81 @@
-#!/bin/sh
-# detect_accel: choose the QEMU accelerator a boot test runs under.
+# accel.sh: the QEMU accelerator a harland boot test runs under.
 #
-# A readable, writable /dev/kvm is not proof KVM works: WSL2 can expose the
-# node with no kernel module behind it.  QEMU then connects its serial port
-# and exits with "Could not access KVM kernel module: No such device", which
-# a test that reads only the guest's console reports as a dead guest.  Probe
-# QEMU itself, as test_selfhost_boot.sh does, and fall back to TCG; an
-# explicit ACCEL in the environment still wins at every call site.
+# Sourced (bash) by every tools/test_*boot*.sh. A boot script calls exactly
+# one of:
+#
+#   accel_setup [TCG_CPU]   KVM where QEMU can start under it, else TCG
+#   accel_tcg REASON        TCG on purpose, REASON saying why
+#
+# Each sets ACCEL (kvm|tcg) and ACCEL_ARGS (the QEMU arguments: `-accel kvm
+# -cpu host`, or `-accel tcg -cpu TCG_CPU`, default Haswell-v1) and prints
+# the mode up front as `boot: KVM` or `boot: TCG (<why>)`. An explicit ACCEL
+# in the environment wins over the probe; REQUIRE_KVM=1 turns a TCG
+# accel_setup into `SKIP: KVM unavailable (REQUIRE_KVM=1)` and exit 0.
+# accel_timeout scales a boot cap for the chosen mode.
+#
+# tools/test_harland_accel_probe.py (projects/ritz/tools) holds every boot
+# script to this.
+
+# detect_accel: ACCEL=kvm if QEMU really starts under KVM, else ACCEL=tcg
+# and ACCEL_WHY saying what stopped it.
+#
+# [ -r ]/[ -w ] on /dev/kvm prove nothing: as root in a user namespace they
+# pass on a node owned by an unmapped nobody:nogroup that open() refuses, and
+# WSL2 can expose the node with no kernel module behind it, where QEMU
+# connects its serial port and exits with "Could not access KVM kernel
+# module", which a test reading only the guest's console takes for a dead
+# guest.  So open the device read-write, then have QEMU itself start its KVM
+# accelerator.  KVM_DEV stands in for /dev/kvm in tests.
 detect_accel() {
-    if ( exec 3<>/dev/kvm ) 2>/dev/null \
-        && printf 'quit\n' | timeout 60 qemu-system-x86_64 -accel kvm -machine none \
-            -display none -nodefaults -monitor stdio >/dev/null 2>&1; then
-        ACCEL=kvm
+    local dev="${KVM_DEV:-/dev/kvm}" probe
+    ACCEL=tcg
+    if [ ! -e "$dev" ]; then
+        ACCEL_WHY="$dev is absent"
+    elif ! ( exec 3<>"$dev" ) 2>/dev/null; then
+        ACCEL_WHY="$dev can't be opened read-write"
+    elif ! probe=$(printf 'quit\n' | timeout 60 qemu-system-x86_64 -accel kvm -machine none \
+            -display none -nodefaults -monitor stdio 2>&1 >/dev/null); then
+        ACCEL_WHY="QEMU's KVM accelerator failed to start ($(printf '%s' "$probe" | tr '\n' ' ' | cut -c1-200))"
     else
-        ACCEL=tcg
+        ACCEL=kvm
+        ACCEL_WHY=""
     fi
+}
+
+# accel_setup [TCG_CPU]: KVM where it works, else TCG on TCG_CPU.
+accel_setup() {
+    local why
+    if [ -n "${ACCEL:-}" ]; then
+        why="ACCEL=$ACCEL"
+    else
+        detect_accel
+        why="$ACCEL_WHY"
+    fi
+    if [ "$ACCEL" = kvm ]; then
+        ACCEL_ARGS=(-accel kvm -cpu host)
+        echo "boot: KVM"
+        return
+    fi
+    if [ "${REQUIRE_KVM:-0}" = 1 ]; then
+        echo "SKIP: KVM unavailable (REQUIRE_KVM=1)"
+        exit 0
+    fi
+    ACCEL=tcg
+    ACCEL_ARGS=(-accel tcg -cpu "${1:-Haswell-v1}")
+    echo "boot: TCG ($why)"
+}
+
+# accel_tcg REASON [TCG_CPU]: TCG whatever the host offers, because the
+# test needs something KVM does not give it.
+accel_tcg() {
+    ACCEL=tcg
+    ACCEL_ARGS=(-accel tcg -cpu "${2:-Haswell-v1}")
+    echo "boot: TCG ($1)"
 }
 
 # accel_timeout SECONDS: the boot cap for the chosen ACCEL.  A gate sizes
 # BOOT_TIMEOUT for KVM; TCG runs the same boot several times slower, so it
-# gets four times the cap, test_selfhost_boot.sh's factor.
+# gets four times the cap.
 accel_timeout() {
     if [ "${ACCEL:-}" = tcg ]; then
         echo $(($1 * 4))
