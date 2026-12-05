@@ -1,0 +1,287 @@
+# proto/push_report: the server's report-status or report-status-v2 answer
+# to a push, side-band framed or not. The report is untrusted: it may only
+# speak of refs the request named, each once, every one of them, and each
+# reason it gives is capped in length.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.object.id { HashKind }
+import lib.proto.pktline { Packet, PktReader, Sideband, demux }
+import lib.proto.push { PushCaps, PushError, RefUpdate, SPACE, refuse_remote_err, wire_error }
+import lib.proto.v2 { ProtoError, payload_text, parse_wire_id }
+import lib.refs.name { check_ref_name }
+
+# The most option lines report-status-v2 may give after one ref's line.
+pub const MAX_REPORT_OPTIONS: i64 = 4
+# The longest reason an `unpack` or `ng` line may give, in bytes.
+pub const MAX_REASON_LEN: i64 = 1024
+
+const UNPACK_PREFIX: StrView = "unpack "
+const OK_PREFIX: StrView = "ok "
+const NG_PREFIX: StrView = "ng "
+const OPTION_PREFIX: StrView = "option "
+
+pub enum RefOutcome
+    Updated                     # the ref was updated
+    Rejected(String)            # `ng`: the server's reason, unfiltered
+
+# One ref's line of the report.
+pub struct RefStatus
+    name: String
+    outcome: RefOutcome
+    forced: bool                # report-status-v2's `option forced-update`
+
+impl RefStatus
+    pub fn name(self: @RefStatus) -> StrView
+        self.name.as_view()
+
+    pub fn outcome(self: @RefStatus) -> @RefOutcome
+        @self.outcome
+
+    # The server's reason for an `ng`, unfiltered; None for an update.
+    pub fn reason(self: @RefStatus) -> Option<StrView>
+        match self.outcome
+            Updated => None
+            Rejected(text) => Some(text.as_view())
+
+    # True when report-status-v2 said the update was not a fast-forward.
+    pub fn forced(self: @RefStatus) -> bool
+        self.forced
+
+    pub fn is_ok(self: @RefStatus) -> bool
+        match self.outcome
+            Updated => true
+            Rejected(_) => false
+
+# What the server said about the push.
+pub struct Report
+    unpack_error: Option<String>    # None for `unpack ok`; else the reason, unfiltered
+    refs: Vec<RefStatus>
+
+impl Report
+    # True when the pack unpacked and every ref was updated.
+    pub fn all_ok(self: @Report) -> bool
+        if self.unpack_error.is_some()
+            return false
+        for i in 0..self.refs.len()
+            if not self.refs[i].is_ok()
+                return false
+        true
+
+    pub fn unpack_error(self: @Report) -> Option<StrView>
+        match self.unpack_error
+            Some(text) => Some(text.as_view())
+            None => None
+
+    pub fn ref_count(self: @Report) -> i64
+        self.refs.len()
+
+    # The report on `name`, or None when the server gave none.
+    pub fn find(self: @Report, name: StrView) -> Option<@RefStatus>
+        for i in 0..self.refs.len()
+            if self.refs[i].name.as_view().eq(name)
+                return Some(@self.refs[i])
+        None
+
+# What a packet of a report answer came to.
+pub enum ReportEvent
+    More                        # the packet was taken; feed the next one
+    Progress([u8])              # side-band 2 text; a view valid until the PktReader's next call
+    Complete                    # the report is whole: read it with `report()`
+
+enum ReportState
+    Unpack                      # the `unpack` line is next
+    Refs                        # ref status lines, or the flush
+    Done                        # the report's flush; side-band's own flush is next
+    Ended                       # Complete was returned
+
+# Reads report-status or report-status-v2, side-band framed or not.
+pub struct ReportReader
+    hash: HashKind
+    side_band: bool
+    inner: PktReader            # band-1 bytes, which hold the report's own pkt-lines
+    expected: Vec<String>       # the refs the request named
+    state: ReportState
+    options: i64                # option lines after the last ref line
+    report: Report
+
+impl ReportReader
+    # A reader for the answer to `updates`, sent with `caps`.
+    pub fn new(hash: HashKind, caps: @PushCaps, updates: [RefUpdate]) -> ReportReader
+        var names: Vec<String> = vec_new<String>()
+        for i in 0..updates.len
+            names.push(string_from(updates[i].name.as_view()))
+        ReportReader {
+            hash: hash,
+            side_band: caps.side_band,
+            inner: PktReader.new(),
+            expected: names,
+            state: ReportState.Unpack,
+            options: 0,
+            report: Report { unpack_error: None, refs: vec_new<RefStatus>() }
+        }
+
+    # Take the next packet of the server's answer.
+    pub fn on_packet(self: @&ReportReader, pkt: Packet) -> Result<ReportEvent, PushError>
+        match self.state
+            Ended => return Err(wire_error(ProtoError.UnexpectedPacket))
+            Unpack | Refs | Done => pass
+        if not self.side_band
+            return self.on_report_packet(pkt)
+        match pkt
+            NeedMore => Ok(ReportEvent.More)
+            Data(payload) => self.on_frame(payload)
+            Flush =>
+                match self.state
+                    Done =>
+                        self.state = ReportState.Ended
+                        Ok(ReportEvent.Complete)
+                    Unpack | Refs | Ended => Err(PushError.Incomplete)
+            Delim | ResponseEnd => Err(wire_error(ProtoError.UnexpectedPacket))
+
+    # The report, once Complete.
+    pub fn report(self: @ReportReader) -> @Report
+        @self.report
+
+    # The report, once Complete, handed over with the reader.
+    pub fn into_report(self: ReportReader) -> Report
+        self.report
+
+    # One side-band frame: band 1 carries the report's own pkt-lines.
+    fn on_frame(self: @&ReportReader, payload: [u8]) -> Result<ReportEvent, PushError>
+        let frame: Sideband = match demux(payload)
+            Ok(value) => value
+            Err(e) => return Err(wire_error(ProtoError.BadSideband(e)))
+        match frame
+            Progress(bytes) => Ok(ReportEvent.Progress(bytes))
+            Fatal(bytes) => Err(wire_error(ProtoError.Fatal(string_from(payload_text(bytes)))))
+            Data(bytes) =>
+                self.inner.feed(bytes)
+                self.drain_inner()
+
+    # Every whole report packet band 1 has delivered so far.
+    fn drain_inner(self: @&ReportReader) -> Result<ReportEvent, PushError>
+        while true
+            let pkt: Packet = match self.inner.next()
+                Ok(value) => value
+                Err(e) => return Err(wire_error(ProtoError.Framing(e)))
+            match pkt
+                NeedMore => return Ok(ReportEvent.More)
+                _ => pass
+            self.on_report_packet(pkt)?
+            match self.state
+                Done | Ended =>
+                    if self.inner.buffered() > 0
+                        return Err(wire_error(ProtoError.UnexpectedPacket))
+                    return Ok(ReportEvent.More)
+                Unpack | Refs => pass
+
+    # One packet of the report proper.
+    fn on_report_packet(self: @&ReportReader, pkt: Packet) -> Result<ReportEvent, PushError>
+        match pkt
+            NeedMore => Ok(ReportEvent.More)
+            Data(payload) =>
+                self.on_line(payload_text(payload))?
+                Ok(ReportEvent.More)
+            Flush =>
+                match self.state
+                    Unpack | Done | Ended => return Err(wire_error(ProtoError.UnexpectedPacket))
+                    Refs => pass
+                if self.report.refs.len() != self.expected.len()
+                    return Err(PushError.Incomplete)
+                if self.side_band
+                    self.state = ReportState.Done
+                    return Ok(ReportEvent.More)
+                self.state = ReportState.Ended
+                Ok(ReportEvent.Complete)
+            Delim | ResponseEnd => Err(wire_error(ProtoError.UnexpectedPacket))
+
+    fn on_line(self: @&ReportReader, line: StrView) -> Result<(), PushError>
+        refuse_remote_err(line)?
+        match self.state
+            Unpack => self.on_unpack(line)
+            Refs => self.on_ref_line(line)
+            Done | Ended => Err(wire_error(ProtoError.UnexpectedPacket))
+
+    fn on_unpack(self: @&ReportReader, line: StrView) -> Result<(), PushError>
+        if not line.starts_with(UNPACK_PREFIX)
+            return Err(wire_error(ProtoError.BadLine))
+        let verdict: StrView = line.skip(UNPACK_PREFIX.len)
+        if not verdict.eq("ok")
+            self.report.unpack_error = Some(bounded_reason(verdict)?)
+        self.state = ReportState.Refs
+        Ok(())
+
+    # `ok <ref>`, `ng <ref> <reason>`, or a v2 `option` line about the last.
+    fn on_ref_line(self: @&ReportReader, line: StrView) -> Result<(), PushError>
+        if line.starts_with(OPTION_PREFIX)
+            return self.on_option(line.skip(OPTION_PREFIX.len))
+        var outcome: RefOutcome = RefOutcome.Updated
+        var name: StrView = ""
+        if line.starts_with(OK_PREFIX)
+            name = line.skip(OK_PREFIX.len)
+        else if line.starts_with(NG_PREFIX)
+            let rest: StrView = line.skip(NG_PREFIX.len)
+            let space: i64 = rest.find_byte(SPACE)
+            if space >= rest.len
+                return Err(wire_error(ProtoError.BadLine))
+            name = rest.take(space)
+            outcome = RefOutcome.Rejected(bounded_reason(rest.skip(space + 1))?)
+        else
+            return Err(wire_error(ProtoError.BadLine))
+        if not self.was_requested(name)
+            return Err(PushError.UnrequestedRef(string_from(name)))
+        if self.report.find(name).is_some()
+            return Err(PushError.DuplicateRef(string_from(name)))
+        self.report.refs.push(RefStatus {
+            name: string_from(name),
+            outcome: outcome,
+            forced: false
+        })
+        self.options = 0
+        Ok(())
+
+    # A report-status-v2 option on the ref line before it. Only
+    # forced-update is kept; refname, old-oid and new-oid are checked.
+    fn on_option(self: @&ReportReader, text: StrView) -> Result<(), PushError>
+        let count: i64 = self.report.refs.len()
+        if count == 0 or self.options >= MAX_REPORT_OPTIONS
+            return Err(wire_error(ProtoError.BadLine))
+        self.options += 1
+        if text.eq("forced-update")
+            var last: RefStatus = self.report.refs.pop()
+            last.forced = true
+            self.report.refs.push(last)
+            return Ok(())
+        let space: i64 = text.find_byte(SPACE)
+        if space >= text.len
+            return Err(wire_error(ProtoError.BadLine))
+        let key: StrView = text.take(space)
+        let value: StrView = text.skip(space + 1)
+        match key
+            "refname" =>
+                match check_ref_name(value)
+                    Ok(_) => Ok(())
+                    Err(e) => Err(wire_error(ProtoError.BadRefName(e)))
+            "old-oid" | "new-oid" =>
+                match parse_wire_id(value, self.hash)
+                    Ok(_) => Ok(())
+                    Err(e) => Err(wire_error(e))
+            _ => Err(wire_error(ProtoError.BadLine))
+
+    fn was_requested(self: @ReportReader, name: StrView) -> bool
+        for i in 0..self.expected.len()
+            if self.expected[i].as_view().eq(name)
+                return true
+        false
+
+# `text` owned, or Err(BadLine) when it is longer than MAX_REASON_LEN.
+fn bounded_reason(text: StrView) -> Result<String, PushError>
+    if text.len > MAX_REASON_LEN
+        return Err(wire_error(ProtoError.BadLine))
+    Ok(string_from(text))
