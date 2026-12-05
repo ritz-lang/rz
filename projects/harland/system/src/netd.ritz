@@ -75,13 +75,13 @@ import driver_abi.dma { DmaAlloc }
 import driver_abi.link { NetInfo, link_publish }
 import driver_abi.wait { WaitRequest, WaitSource, WaitEvent, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE, EVENT_ATTACH, EVENT_SYS, WAIT_OUT_CAP, WAIT_NOTIFY_CAP, DEVICE_WAIT_MS }
 import nic.nic { Nic, DmaRun }
-import nic.virtio { VirtioNic, VirtioRegs, VirtioDma, VirtioMsix, VirtioUp, BootWindows, VirtioUpError, RX_BUFFERS, TX_BUFFERS, COMMON_LEN, NOTIFY_LEN, NET_CFG_LEN, ring_run_bytes, virtio_pool_bytes }
+import nic.virtio { VirtioNic, VirtioRegs, VirtioDma, VirtioMsix, VirtioUp, BootWindows, VirtioUpError, POOL_RUN_BUFFERS, POOL_RUNS, COMMON_LEN, NOTIFY_LEN, NET_CFG_LEN, ring_run_bytes, virtio_pool_bytes }
 import nic.e1000e {
     E1000eNic, MmioRegs, Regs, E1000eDma, UpError, E1000E_RING_USABLE, ring_bytes, pool_bytes,
     E1000ePart, e1000e_part, up_error_name, PhyPath
 }
 import system.nicboot { NicChoice, BootRefused, nic_choice }
-import system.netsvc { NetSvc, AppNotify, SNTP_CONFIGURED_SERVER }
+import system.netsvc { NetSvc, AppNotify, SNTP_CONFIGURED_SERVER, g_app_ping }
 import system.netpoll { Poller, PollStep, POLL_CHECK_US, poll_ticks }
 import system.seat { FrameSeat, SeatPass, SeatDrain, seat_pump, seat_hand_over }
 import system.tsc { ns_from_ticks }
@@ -315,13 +315,17 @@ fn dma(size: u64) -> Result<DmaRun, InitError>
         Ok(run) => Ok(run)
         Err(e) => Err(InitError.Dma(e))
 
-# Both queues' rings and both buffer pools.
+# Both queues' rings, and both buffer pools as POOL_RUNS runs each. One run
+# is POOL_RUN_BUFFERS buffers, which is DMA_ALLOC_MAX; the whole pool is not.
 fn dma_runs() -> Result<VirtioDma, InitError>
     let rx_ring: DmaRun = dma(ring_run_bytes())?
     let tx_ring: DmaRun = dma(ring_run_bytes())?
-    let rx_pool: DmaRun = dma(virtio_pool_bytes(RX_BUFFERS))?
-    let tx_pool: DmaRun = dma(virtio_pool_bytes(TX_BUFFERS))?
-    Ok(VirtioDma { rx_ring: rx_ring, tx_ring: tx_ring, rx_pool: rx_pool, tx_pool: tx_pool })
+    var rx: [POOL_RUNS]DmaRun
+    var tx: [POOL_RUNS]DmaRun
+    for i in 0..POOL_RUNS
+        rx[i] = dma(virtio_pool_bytes(POOL_RUN_BUFFERS))?
+        tx[i] = dma(virtio_pool_bytes(POOL_RUN_BUFFERS))?
+    Ok(VirtioDma { rx_ring: rx_ring, tx_ring: tx_ring, rx_pool: rx, tx_pool: tx })
 
 # NetInfo on the link page (generation 2 on a fresh page), then NetPublish:
 # the kernel's snapshot is what makes netd the NIC. g_link_up follows only
@@ -382,6 +386,8 @@ fn virtio_up(w: BootWindows) -> Result<(), InitError>
     log_queue(0, up.rx_num, up.rx_max)
     log_queue(1, up.tx_num, up.tx_max)
     publish_up<VirtioNic>(@&g_virtio)?
+    let info: NetInfo = g_virtio.nic.link()
+    print("[virtio-net] mtu {info.mtu}\n")
     print("[virtio-net] up: MAC published, 32 RX buffers posted\n")
     Ok(())
 
@@ -783,6 +789,10 @@ fn poll<N: Nic + FirstDma + LinkLog>(svc: @&NetSvc<N>, poller: @&Poller) -> Resu
                         None => break
                 cpu_relax()
             PollStep.Check =>
+                # A short burst would otherwise sit until the next batch
+                # while this wait is outstanding. netd-spin never parks,
+                # so this check is the tail's backstop there.
+                svc.flush_doorbell()
                 follow_link(svc)
                 wait_and_take(svc, 0)?
             PollStep.Park => return Ok(())
@@ -816,6 +826,8 @@ fn serve<N: Nic + FirstDma + LinkLog>(svc: @&NetSvc<N>) -> i32
     # The server a lease's DHCP option 42 does not override.
     svc.set_ntp_server(Some(SNTP_CONFIGURED_SERVER))
     var poller: Poller = Poller.new(poll_ticks(g_boot.poll_us, hz), poll_ticks(POLL_CHECK_US, hz))
+    # A receive burst wakes the app from inside the pass, not only after it.
+    g_app_ping = shm_notify
     log_placement()
     while true
         match run_once(svc, @&poller)

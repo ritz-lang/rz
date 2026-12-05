@@ -232,7 +232,7 @@ Design (#4880, in `kernel/src/mm/tlb.ritz`):
 **CPU-level sleep.** Each CPU's idle loop does the same handshake against its own work:
 
 1. With IF=0, `xchg pc_idle, 1`.
-2. Re-check: any process on this CPU RUNNING, or the mailbox non-empty? If so, set `pc_idle = 0` and run it.
+2. Re-check: any process on this CPU RUNNING, or the mailbox non-empty? If so, set `pc_idle = 0` and run it. The re-check repeats for up to `IDLE_POLL_US` (2 ms) before the halt, still with IF=0, so a kick that arrives during it stays pending and the next look sees the work.
 3. Otherwise `sti; hlt`. A kick sent after step 1 is held pending while IF=0. `sti`'s interrupt shadow delivers it right after `hlt` starts, so it is never lost.
 
 A waker that made a process on another CPU RUNNING reads that CPU's `pc_idle` after its CAS, which is a locked op and therefore a full barrier. It sends the kick only if `pc_idle` is 1. Mailbox posts always kick (§2), because they are rare.

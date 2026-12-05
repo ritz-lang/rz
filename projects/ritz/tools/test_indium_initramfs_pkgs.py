@@ -331,7 +331,9 @@ def test_the_staged_directories_hold_exactly_the_plan(plan, tmp_path):
         d.mkdir(parents=True, exist_ok=True)
         (d / f"{u.bin}.elf").write_text(u.bin)
     for s in plan.skipped:
-        (pkgs_root / s.package / "build" / "debug" / f"{s.bin}.elf").write_text(s.bin)
+        d = pkgs_root / s.package / "build" / "debug"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{s.bin}.elf").write_text(s.bin)
     out = {"/bin": tmp_path / "bin", "/test": tmp_path / "test"}
     r = subprocess.run(
         [sys.executable, str(PLANNER), "stage", "--no-build", str(out["/bin"]), str(out["/test"])],

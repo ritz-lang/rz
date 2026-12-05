@@ -714,7 +714,7 @@ pub struct E1000eNic<R: Regs>
     tx_slot: [32]u32
     tx_next: u32
     tx_clean: u32
-    tx_free: FreeBufs
+    tx_spare: FreeBufs
     tx_held: [32]bool
     tx_busy: u32                     # held + submitted, at most E1000E_RING_USABLE
     # A buffer was posted or a frame submitted since the last tx_kick.
@@ -1057,7 +1057,7 @@ impl<R: Regs> E1000eNic<R>
         self.tx_clean = 0
         self.tx_busy = 0
         self.rx_free.count = 0
-        self.tx_free.count = 0
+        self.tx_spare.count = 0
         self.rx_due = false
         self.tx_due = false
         self.rx_dropped = 0
@@ -1069,7 +1069,7 @@ impl<R: Regs> E1000eNic<R>
             self.rx_out[b] = false
             self.tx_held[b] = false
             self.rx_free.push(b)
-            self.tx_free.push(b)
+            self.tx_spare.push(b)
         for s in 0..E1000E_RING
             self.rx_desc[s as i64] = RxDesc { addr: 0, length: 0, csum: 0, status: 0, errors: 0, special: 0 }
             self.tx_desc[s as i64] = TxDesc { addr: 0, length: 0, cso: 0, cmd: 0, status: 0, css: 0, special: 0 }
@@ -1130,7 +1130,7 @@ impl<R: Regs> E1000eNic<R>
             if (self.tx_desc[s as i64].status & TXD_STAT_DD) == 0
                 return
             self.tx_desc[s as i64].status = 0
-            self.tx_free.push(self.tx_slot[s])
+            self.tx_spare.push(self.tx_slot[s])
             self.tx_busy = self.tx_busy - 1
             self.tx_clean = next_slot(s)
 
@@ -1160,7 +1160,7 @@ impl<R: Regs> Nic for E1000eNic<R>
                 continue
             self.rx_out[b] = true
             let bytes: [u8] = buf(self.rx_pool, b)
-            return Some(RxFrame { bytes: bytes[0..d.length as i64], token: b })
+            return Some(RxFrame { bytes: bytes[0..d.length as i64], token: b, csum_ok: false })
         None
 
     # The buffer goes back to the free stack and the free stack into the
@@ -1180,10 +1180,19 @@ impl<R: Regs> Nic for E1000eNic<R>
         self.tx_reclaim()
         if self.tx_busy >= E1000E_RING_USABLE
             return None
-        let b: u32 = self.tx_free.pop()?
+        let b: u32 = self.tx_spare.pop()?
         self.tx_held[b] = true
         self.tx_busy = self.tx_busy + 1
-        Some(TxFrame { bytes: buf(self.tx_pool, b), token: b })
+        Some(TxFrame { bytes: buf(self.tx_pool, b), token: b, csum_start: 0, csum_off: 0 })
+
+    # Reclaim, then ring slots that are neither held nor in flight. A held
+    # buffer counts in tx_busy, so it is not free.
+    fn tx_free(self: @&E1000eNic<R>) -> i64
+        fence()
+        self.tx_reclaim()
+        if self.tx_busy >= E1000E_RING_USABLE
+            return 0
+        (E1000E_RING_USABLE - self.tx_busy) as i64
 
     # The descriptor at tx_next: the buffer, `len`, EOP | IFCS | RS. There
     # is no NIC header; TCTL.PSP pads a frame under 60 bytes. A runt or a
@@ -1195,7 +1204,7 @@ impl<R: Regs> Nic for E1000eNic<R>
         self.tx_held[b] = false
         if len < ETH_HEADER_LEN or len as u64 > E1000E_BUF_SIZE
             self.tx_refused = self.tx_refused + 1
-            self.tx_free.push(b)
+            self.tx_spare.push(b)
             self.tx_busy = self.tx_busy - 1
             return
         let s: u32 = self.tx_next
@@ -1203,6 +1212,11 @@ impl<R: Regs> Nic for E1000eNic<R>
         self.tx_desc[s as i64] = TxDesc { addr: buf_iova(self.tx_pool, b), length: len as u16, cso: 0, cmd: TXD_CMD_EOP | TXD_CMD_IFCS | TXD_CMD_RS, status: 0, css: 0, special: 0 }
         self.tx_next = next_slot(s)
         self.tx_due = true
+
+    # The 82574L checksum offload is not programmed. Frames carry a full
+    # checksum, and a received one is verified by the stack.
+    fn tx_csum_offload(self: @E1000eNic<R>) -> bool
+        false
 
     # One RDT write for the buffers posted and one TDT write for the frames
     # submitted since the last kick. The descriptors are visible first.

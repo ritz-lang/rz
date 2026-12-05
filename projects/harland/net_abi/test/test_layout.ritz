@@ -7,7 +7,7 @@
 #
 # Offsets are taken from a live global: &field - &struct.
 
-import net_abi.app { AppDesc, AppAddr, APP_ADDR_NONE, APP_ADDR_V4, APP_ADDR_V6, APP_ADDR_BYTES, app_addr_none, app_addr_v4, app_addr_v6, APP_DEPTH, APP_DEPTH_MASK, APP_SLOT, APP_ARENA_SIZE, APP_REQ_CTRL_OFF, APP_EV_CTRL_OFF, APP_UNUSED_OFF, APP_REQ_DESC_OFF, APP_EV_DESC_OFF, APP_REQ_ARENA_OFF, APP_EV_ARENA_OFF, APP_REGION_SIZE, APP_REQ_WAKE_OFF, APP_EV_WAKE_OFF, APP_F_NONE, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, APP_KEEPALIVE, APP_KEEPALIVE_BYTES, AppKeepalive, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, MAX_ENDPOINTS, PING_DEADLINE_MS }
+import net_abi.app { AppDesc, AppAddr, APP_ADDR_NONE, APP_ADDR_V4, APP_ADDR_V6, APP_ADDR_BYTES, app_addr_none, app_addr_v4, app_addr_v6, APP_DEPTH, APP_DEPTH_MASK, APP_SLOT, APP_REQ_DEPTH, APP_REQ_DEPTH_MASK, APP_REQ_SLOT, APP_EV_DEPTH, APP_EV_SLOT, APP_DESC_CAP, APP_ARENA_SIZE, APP_REQ_CTRL_OFF, APP_EV_CTRL_OFF, APP_UNUSED_OFF, APP_REQ_DESC_OFF, APP_EV_DESC_OFF, APP_REQ_ARENA_OFF, APP_EV_ARENA_OFF, APP_REGION_SIZE, APP_REQ_WAKE_OFF, APP_EV_WAKE_OFF, APP_F_NONE, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, APP_KEEPALIVE, APP_KEEPALIVE_BYTES, AppKeepalive, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, MAX_ENDPOINTS, PING_DEADLINE_MS }
 
 var g_desc: AppDesc
 var g_addr: AppAddr
@@ -22,7 +22,7 @@ fn off(field: u64, base: u64) -> u64
 
 [[test]]
 fn test_app_desc_layout() -> i32
-    # 52 bytes, so APP_DEPTH descriptors fit in one page.
+    # 52 bytes. The descriptor rings are APP_DEPTH of these, page-aligned.
     if sizeof(AppDesc) != 52
         return 1
     let b: u64 = @g_desc as u64
@@ -120,16 +120,24 @@ fn test_app_addr_encodes_both_families() -> i32
 
 [[test]]
 fn test_app_constants() -> i32
-    if APP_DEPTH != 32 or APP_DEPTH_MASK != 31
+    if APP_DEPTH != 128 or APP_DEPTH_MASK != 127
         return 1
     # A power of two, so the slot is seq & mask.
     if (APP_DEPTH & APP_DEPTH_MASK) != 0
         return 2
-    # APP_SLOT is FRAME_MAX.
-    if APP_SLOT != 2048
+    # One jumbo TCP payload. Larger than FRAME_MAX; datagrams are capped
+    # at the frame elsewhere. The event aliases name the same ring.
+    if APP_SLOT != 32768 or APP_EV_DEPTH != APP_DEPTH or APP_EV_SLOT != APP_SLOT
         return 3
-    if APP_ARENA_SIZE != 65536 or APP_ARENA_SIZE != APP_DEPTH * APP_SLOT
+    # One 4 MiB receive cap, and the same for the request ring.
+    if APP_ARENA_SIZE != 0x400000 or APP_ARENA_SIZE != APP_DEPTH * APP_SLOT
         return 4
+    if APP_REQ_DEPTH != 2048 or APP_REQ_DEPTH_MASK != 2047 or APP_REQ_SLOT != 2048
+        return 8
+    if (APP_REQ_DEPTH & APP_REQ_DEPTH_MASK) != 0
+        return 9
+    if APP_REQ_DEPTH * APP_REQ_SLOT != APP_ARENA_SIZE or APP_DESC_CAP != APP_REQ_DEPTH
+        return 10
     if APP_F_NONE != 0
         return 5
     if MAX_ENDPOINTS != 16
@@ -197,13 +205,13 @@ fn test_app_region_table() -> i32
         return 3
     if APP_REQ_DESC_OFF != 0x1000
         return 4
-    if APP_EV_DESC_OFF != 0x2000
+    if APP_EV_DESC_OFF != 0x1B000
         return 5
-    if APP_REQ_ARENA_OFF != 0x3000
+    if APP_REQ_ARENA_OFF != 0x35000
         return 6
-    if APP_EV_ARENA_OFF != 0x13000
+    if APP_EV_ARENA_OFF != 0x435000
         return 7
-    if APP_REGION_SIZE != 0x23000
+    if APP_REGION_SIZE != 0x835000
         return 8
     # wake is at 0x80 and 0x180.
     if APP_REQ_WAKE_OFF != 0x80 or APP_REQ_WAKE_OFF != APP_REQ_CTRL_OFF + SPSC_WAKE_OFF
@@ -220,20 +228,27 @@ fn test_app_region_fits_sizeof() -> i32
         return 1
     if APP_EV_CTRL_OFF + SPSC_CTRL_SIZE > APP_UNUSED_OFF
         return 2
-    let ring: u64 = APP_DEPTH * (sizeof(AppDesc) as u64)
-    # 32 descriptors of 52 bytes each.
-    if ring != 1664
+    let live: u64 = APP_DEPTH * (sizeof(AppDesc) as u64)
+    let block: u64 = APP_DESC_CAP * (sizeof(AppDesc) as u64)
+    # The event ring is 128 descriptors. Each block holds 2048, which is
+    # the page-aligned span, so the arenas stay where the kernel object puts them.
+    if live != 6656
         return 3
-    # 32 live slots in a page; bytes past them are unused.
-    if APP_REQ_DESC_OFF + ring > APP_EV_DESC_OFF
+    if block != 0x1A000
+        return 11
+    if APP_REQ_DESC_OFF + block != APP_EV_DESC_OFF
         return 4
-    if APP_EV_DESC_OFF + ring > APP_REQ_ARENA_OFF
+    if APP_EV_DESC_OFF + block != APP_REQ_ARENA_OFF
         return 5
+    if APP_REQ_DESC_OFF + live > APP_EV_DESC_OFF
+        return 12
     if APP_REQ_ARENA_OFF + APP_ARENA_SIZE != APP_EV_ARENA_OFF
         return 6
     if APP_EV_ARENA_OFF + APP_ARENA_SIZE != APP_REGION_SIZE
         return 7
-    # The last slot's payload ends at the arena's end.
+    # The last slot of each ring ends at that arena's end.
     if APP_DEPTH_MASK * APP_SLOT + APP_SLOT != APP_ARENA_SIZE
         return 8
+    if APP_REQ_DEPTH_MASK * APP_REQ_SLOT + APP_REQ_SLOT != APP_ARENA_SIZE
+        return 13
     return 0

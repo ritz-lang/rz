@@ -1,0 +1,310 @@
+# The transfer loop: a short write and a not-yet write still move the
+# exact byte goal, and the goal wins over the timer.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.xfer { Pipe, XferError, EMPTY_POLLS, EmptyStep, RecvPhase, chunk_len, drain, empty_step, recv_counted, send_counted, time_up, wait_expired }
+
+# A pipe that accepts at most `offer` bytes per push, and returns zero
+# `zeros_left` times first.
+struct Script
+    offer: i64
+    zeros_left: i64
+    pushed: i64
+    closes_left: i64
+
+impl Pipe for Script
+    fn push(self: @&Script, bytes: [u8]) -> Result<i64, XferError>
+        if self.zeros_left > 0
+            self.zeros_left -= 1
+            return Ok(0)
+        var n: i64 = bytes.len
+        if n > self.offer
+            n = self.offer
+        self.pushed += n
+        Ok(n)
+
+    fn pull(self: @&Script, buf: [u8]) -> Result<Option<i64>, XferError>
+        Ok(Some(0))
+
+    fn half_close(self: @&Script) -> Result<bool, XferError>
+        if self.closes_left > 0
+            self.closes_left -= 1
+            return Ok(false)
+        Ok(true)
+
+[[test]]
+fn test_chunk_len_stops_at_the_byte_goal() -> i32
+    assert chunk_len(0, Some(100), 64) == 64, "a full chunk under the goal"
+    assert chunk_len(80, Some(100), 64) == 20, "the tail under the goal"
+    assert chunk_len(100, Some(100), 64) == 0, "the goal is met"
+    assert chunk_len(0, None, 64) == 64, "a timed run uses the whole chunk"
+    0
+
+[[test]]
+fn test_time_up_ignores_the_timer_when_a_byte_goal_is_set() -> i32
+    assert not time_up(999, 1000, None), "just under the deadline"
+    assert time_up(1000, 1000, None), "the deadline"
+    assert not time_up(5000, 1000, Some(10)), "a byte goal is not timed"
+    0
+
+[[test]]
+fn test_empty_step_parks_until_a_byte_then_polls_one_bounded_gap() -> i32
+    assert EMPTY_POLLS >= 64, "the gap covers the wait between segments"
+    assert EMPTY_POLLS <= 128, "a full gap stays inside a millisecond"
+    assert empty_step(RecvPhase.Waiting, 0) == EmptyStep.Park, "no byte yet"
+    assert empty_step(RecvPhase.Waiting, EMPTY_POLLS) == EmptyStep.Park, "a wait does not poll"
+    assert empty_step(RecvPhase.Streaming, 0) == EmptyStep.Poll, "the first gap stays up"
+    assert empty_step(RecvPhase.Streaming, EMPTY_POLLS - 1) == EmptyStep.Poll, "the last poll of the gap"
+    assert empty_step(RecvPhase.Streaming, EMPTY_POLLS) == EmptyStep.Park, "the bound is spent"
+    0
+
+[[test]]
+fn test_wait_expired_starts_on_the_first_look_and_then_counts() -> i32
+    var since: i64 = -1
+    assert not wait_expired(@&since, 1000, 180000), "the first look only records the start"
+    assert since == 1000, "the start is that instant"
+    assert not wait_expired(@&since, 181000, 180000), "exactly the limit is still inside it"
+    assert wait_expired(@&since, 181001, 180000), "one millisecond past the limit"
+    0
+
+# A send the peer has not finished. `pull` is empty `holds` times, then
+# end of stream. `pulls` counts every read.
+struct Held
+    offer: i64
+    holds: i64
+    pulls: i64
+    pushed: i64
+
+impl Pipe for Held
+    fn push(self: @&Held, bytes: [u8]) -> Result<i64, XferError>
+        var n: i64 = bytes.len
+        if n > self.offer
+            n = self.offer
+        self.pushed += n
+        Ok(n)
+
+    fn pull(self: @&Held, buf: [u8]) -> Result<Option<i64>, XferError>
+        self.pulls += 1
+        if self.holds > 0
+            self.holds -= 1
+            return Ok(None)
+        Ok(Some(0))
+
+    fn half_close(self: @&Held) -> Result<bool, XferError>
+        Ok(true)
+
+# The peer resets once the bytes have been accepted locally.
+struct ResetAfter
+    pushed: i64
+
+impl Pipe for ResetAfter
+    fn push(self: @&ResetAfter, bytes: [u8]) -> Result<i64, XferError>
+        self.pushed += bytes.len
+        Ok(bytes.len)
+
+    fn pull(self: @&ResetAfter, buf: [u8]) -> Result<Option<i64>, XferError>
+        Err(XferError.Reset)
+
+    fn half_close(self: @&ResetAfter) -> Result<bool, XferError>
+        Ok(true)
+
+[[test]]
+fn test_send_counted_waits_until_the_peer_has_the_bytes() -> i32
+    var pipe = Held { offer: 8, holds: 3, pulls: 0, pushed: 0 }
+    var chunk: [8]u8 = [0x5A; 8]
+    let pattern: [u8] = @chunk
+    match send_counted(@&pipe, pattern, Some(8), 1000)
+        Ok(report) =>
+            assert report.bytes == 8, "the bytes pushed, not the empty reads"
+            assert pipe.pushed == 8, "the goal was accepted"
+            assert pipe.pulls == 4, "three empty reads, then the peer's end"
+        Err(_) =>
+            assert false, "the peer closes after the bytes"
+            pass
+    0
+
+[[test]]
+fn test_send_counted_reports_a_peer_that_resets_before_the_end() -> i32
+    var pipe = ResetAfter { pushed: 0 }
+    var chunk: [4]u8 = [0x5A; 4]
+    let pattern: [u8] = @chunk
+    match send_counted(@&pipe, pattern, Some(4), 1000)
+        Err(e) =>
+            match e
+                Reset =>
+                    assert pipe.pushed == 4, "the bytes were accepted first"
+                    pass
+                _ =>
+                    assert false, "the reset"
+                    pass
+        Ok(_) =>
+            assert false, "a reset is not a finished transfer"
+            pass
+    0
+
+[[test]]
+fn test_send_counted_retries_a_short_write_until_the_goal() -> i32
+    # 100 bytes, 40 accepted at a time, two not-yet answers, one half-close
+    # that is not done yet. 40 + 40 + 20 = 100.
+    var pipe = Script { offer: 40, zeros_left: 2, pushed: 0, closes_left: 1 }
+    var chunk: [64]u8 = [0x5A; 64]
+    let pattern: [u8] = @chunk
+    match send_counted(@&pipe, pattern, Some(100), 1000)
+        Ok(report) =>
+            assert report.bytes == 100, "the byte goal"
+            assert pipe.pushed == 100, "the pipe accepted the goal"
+        Err(_) =>
+            assert false, "the scripted send completes"
+            pass
+    0
+
+# A pipe that yields `left` bytes, `offer` at a time, after `blanks` empty reads.
+struct Chunks
+    left: i64
+    offer: i64
+    blanks: i64
+
+impl Pipe for Chunks
+    fn push(self: @&Chunks, bytes: [u8]) -> Result<i64, XferError>
+        Ok(0)
+
+    fn pull(self: @&Chunks, buf: [u8]) -> Result<Option<i64>, XferError>
+        if self.blanks > 0
+            self.blanks -= 1
+            return Ok(None)
+        if self.left <= 0
+            return Ok(Some(0))
+        var n: i64 = self.offer
+        if n > self.left
+            n = self.left
+        if n > buf.len
+            n = buf.len
+        self.left -= n
+        Ok(Some(n))
+
+    fn half_close(self: @&Chunks) -> Result<bool, XferError>
+        Ok(true)
+
+# A receive that counts the write-side close.
+struct RecvEnd
+    left: i64
+    offer: i64
+    closes: i64
+
+impl Pipe for RecvEnd
+    fn push(self: @&RecvEnd, bytes: [u8]) -> Result<i64, XferError>
+        Ok(0)
+
+    fn pull(self: @&RecvEnd, buf: [u8]) -> Result<Option<i64>, XferError>
+        if self.left <= 0
+            return Ok(Some(0))
+        var n: i64 = self.offer
+        if n > self.left
+            n = self.left
+        if n > buf.len
+            n = buf.len
+        self.left -= n
+        Ok(Some(n))
+
+    fn half_close(self: @&RecvEnd) -> Result<bool, XferError>
+        self.closes += 1
+        Ok(true)
+
+[[test]]
+fn test_recv_counted_closes_after_the_last_byte() -> i32
+    var pipe = RecvEnd { left: 10, offer: 10, closes: 0 }
+    var buf: [8]u8 = [0; 8]
+    let view: [u8] = @buf
+    match recv_counted(@&pipe, view)
+        Ok(report) =>
+            assert report.bytes == 10, "every offered byte"
+            assert pipe.closes == 1, "the write side closes once the bytes are in"
+        Err(_) =>
+            assert false, "the receive completes"
+            pass
+    0
+
+[[test]]
+fn test_recv_counted_retries_until_end_of_stream() -> i32
+    var pipe = Chunks { left: 100, offer: 40, blanks: 1 }
+    var buf: [64]u8 = [0; 64]
+    let view: [u8] = @buf
+    match recv_counted(@&pipe, view)
+        Ok(report) =>
+            assert report.bytes == 100, "every offered byte"
+        Err(_) =>
+            assert false, "the scripted receive completes"
+            pass
+    0
+
+# A pipe whose every call fails. The transfer must return that error.
+struct Broken
+    tag: i64
+
+impl Pipe for Broken
+    fn push(self: @&Broken, bytes: [u8]) -> Result<i64, XferError>
+        Err(XferError.Reset)
+
+    fn pull(self: @&Broken, buf: [u8]) -> Result<Option<i64>, XferError>
+        Err(XferError.Closed)
+
+    fn half_close(self: @&Broken) -> Result<bool, XferError>
+        Err(XferError.TimedOut)
+
+[[test]]
+fn test_drain_reads_until_end_of_stream() -> i32
+    var pipe = Chunks { left: 10, offer: 10, blanks: 1 }
+    var buf: [8]u8 = [0; 8]
+    let view: [u8] = @buf
+    match drain(@&pipe, view)
+        Ok(_) =>
+            assert pipe.left == 0, "the bytes before end of stream were read"
+        Err(_) =>
+            assert false, "drain finishes"
+            pass
+    0
+
+[[test]]
+fn test_drain_returns_the_pipe_error() -> i32
+    var pipe = Broken { tag: 0 }
+    var buf: [4]u8 = [0; 4]
+    let view: [u8] = @buf
+    match drain(@&pipe, view)
+        Err(e) =>
+            match e
+                Closed => pass
+                _ =>
+                    assert false, "the read error"
+                    pass
+        Ok(_) =>
+            assert false, "a failed read is not a clean drain"
+            pass
+    0
+
+[[test]]
+fn test_send_counted_returns_the_pipe_error() -> i32
+    var pipe = Broken { tag: 0 }
+    var chunk: [4]u8 = [0x5A; 4]
+    let pattern: [u8] = @chunk
+    match send_counted(@&pipe, pattern, Some(4), 1000)
+        Err(e) =>
+            match e
+                Reset => pass
+                _ =>
+                    assert false, "the push error"
+                    pass
+        Ok(_) =>
+            assert false, "a failed push is not a summary"
+            pass
+    0
+
+[[test]]
+fn test_xfer_error_message_names_the_cause() -> i32
+    assert XferError.Refused.message().eq("connection refused"), "refused"
+    assert XferError.Reset.message().eq("connection reset"), "reset"
+    assert XferError.TimedOut.message().eq("timed out"), "timed out"
+    assert XferError.Closed.message().eq("connection closed"), "closed"
+    assert XferError.NoService.message().eq("no network service"), "no service"
+    assert XferError.Io.message().eq("transfer failed"), "io"
+    0

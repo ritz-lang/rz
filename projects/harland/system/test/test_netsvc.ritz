@@ -30,7 +30,7 @@ import netstack.tcp.segment {
     Segment, TCP_SYN, TCP_ACK, TCP_RST, TCP_PSH, TCP_FIN,
     seq_add, seq_diff, seq_ge, parse, tcp_frame_write,
 }
-import netstack.tcp.conn { DELAYED_ACK_MS, TIME_WAIT_MS, APP_ECONNRESET, APP_ECONNREFUSED }
+import netstack.tcp.conn { DELAYED_ACK_MS, TIME_WAIT_MS, APP_ECONNRESET, APP_ECONNREFUSED, MAX_REPLIES }
 import netstack.tcp.rto { INITIAL_RTO_MS }
 import netstack.tcp.table { MAX_CONN, MAX_HALF_OPEN }
 import netstack.ipv6 { Ipv6Chain, NextHeader, IPV6_HEADER_LEN, ipv6_header_write, ipv6_chain }
@@ -41,17 +41,19 @@ import netstack.arp { ARP_RETRY_INTERVAL_MS, ARP_RETRY_LIMIT }
 import netstack.dhcp { DHCP_MAGIC, DhcpState }
 import system.netsvc {
     NetSvc, Sent, SysLookup, PENDING_TX_CAP, WAIT_IDLE_MS, RX_BUDGET,
-    RX_FLUSHES, OWED_RETRY_MS, TCP_BACKLOG, addr_record,
+    RX_FLUSHES, TX_KICK_BATCH, BULK_BYTES, bulk_seen, PassPhases, pass_phases_new,
+    STREAM_NOTIFY, g_app_ping,
+    OWED_RETRY_MS, OWED_CAP, TCP_BACKLOG, TCP_RCV_CAP, addr_record,
 }
 import net_abi.app {
     AppDesc, AppAddr, app_addr_none, app_addr_v4, app_addr_v6, APP_ADDR_V4,
-    APP_ADDR_V6, APP_DEPTH, APP_REQ_DESC_OFF, APP_BIND, APP_SEND_TO, APP_PING,
+    APP_ADDR_V6, APP_DEPTH, APP_REQ_DEPTH, APP_REQ_SLOT, APP_REQ_DESC_OFF, APP_REQ_ARENA_OFF, APP_REGION_SIZE, APP_BIND, APP_SEND_TO, APP_PING,
     APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_KEEPALIVE,
     AppKeepalive, EV_DATAGRAM,
     EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED,
-    EV_ACCEPTED, PING_DEADLINE_MS, APP_SLOT,
+    EV_ACCEPTED, EV_EOF, PING_DEADLINE_MS, APP_SLOT,
 }
-import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, app_req_ring, app_ev_ring }
+import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, AppBytes, APP_COPY_MAX, app_req_ring, app_ev_ring }
 import ritzlib.strview { StrView }
 
 const SERVER_IP: u32 = 0x0A000202      # 10.0.2.2, also the router
@@ -70,6 +72,7 @@ var g_page: [512]u64
 var g_svc: NetSvc<LoopNic>
 var g_got: FrameBytes
 var g_frame: [2048]u8
+var g_held: [2048]u8
 var g_msg: [576]u8
 var g_at: i64 = 0
 
@@ -1053,17 +1056,21 @@ fn test_foreign_and_unbound_frames_are_dropped() -> i32
 const APP_H: u64 = 21
 const APP_H2: u64 = 22
 
-var g_app: [0x23000 / 8]u64
-var g_app2: [0x23000 / 8]u64
+var g_app: [APP_REGION_SIZE / 8]u64
+var g_app2: [APP_REGION_SIZE / 8]u64
 var g_req: AppProducer                 # the app's halves of g_app
 var g_ev: AppConsumer
-var g_evbuf: AppBytes
+var g_evbuf: [APP_SLOT]u8
 var g_evd: AppDesc
 
 fn zero_app(r: u64)
-    let words = r as *[0x600]u64           # the controls and both descriptor pages
-    for i in 0..0x600
-        (*words)[i] = 0
+    # Controls and both descriptor rings. Arenas are written by the publishes.
+    let words = r as *u64
+    let n = (APP_REQ_ARENA_OFF / 8) as i64
+    var i: i64 = 0
+    while i < n
+        *(words + i) = 0
+        i += 1
 
 # A fresh exchange at g_app, the app's halves over it, and the service
 # attached to it as APP_H.
@@ -1097,11 +1104,14 @@ fn app_event() -> bool
     let d = match g_ev.poll()
         AppPoll.Ready(d) => d
         _ => return false
-    match g_ev.take(d, @&g_evbuf)
-        AppTake.Desc(desc, _) =>
-            g_evd = desc
-            true
-        _ => false
+    let buf: [u8] = @g_evbuf
+    let n = g_ev.copy_from_slot(d, 0, buf)
+    if n < 0
+        g_ev.consume()
+        return false
+    g_ev.consume()
+    g_evd = d
+    true
 
 # True when an event waits on the app's ring.
 fn app_event_ready() -> bool
@@ -1226,10 +1236,18 @@ fn test_full_event_ring_still_fits_a_reply() -> i32
     app_bind(1, 5000)
     svc.service(1)
     app_event()
-    # The app stops reading: 32 datagrams, 31 posted, the last dropped.
-    for i in 0..APP_DEPTH
-        drv_udp(4000, 5000, "d")
-    svc.service(2)
+    # The app stops reading. One service pass takes RX_BUDGET frames, so
+    # the inject keeps pace with that. APP_DEPTH datagrams: the ring posts
+    # all but the slot a reply keeps, and drops the last.
+    var sent: i64 = 0
+    let depth = APP_DEPTH as i64
+    while sent < depth
+        var n: i64 = 0
+        while n < RX_BUDGET and sent < depth
+            drv_udp(4000, 5000, "d")
+            n += 1
+            sent += 1
+        svc.service(2)
     let a = match svc.app_slot(APP_H)
         Some(s) => s
         None => 0
@@ -1251,19 +1269,32 @@ fn test_full_event_ring_still_fits_a_reply() -> i32
 fn test_owed_reply_waits_for_an_event_slot() -> i32
     let svc = bound(0)
     app_attach(svc)
-    # 65 binds with no event read: 32 replies fill the event ring, 32 are
-    # owed, and the 65th stays on the request ring: owed replies cap the
-    # drain.
-    for i in 0..2 * APP_DEPTH + 1
-        if i > 0 and i % APP_DEPTH == 0
-            svc.service(1)
-        if not app_bind(i as u32 + 1, (6000 + i) as u16)
+    # Fill the event ring OWED_CAP binds at a time: one pass posts that
+    # many and no more. Then OWED_CAP more sit owed, and one stays on the
+    # request ring.
+    var id: u32 = 1
+    let owed = OWED_CAP as u32
+    let depth = APP_DEPTH as u32
+    while id <= depth
+        let end = id + owed
+        while id < end and id <= depth
+            if not app_bind(id, (6000 + id) as u16)
+                return 1
+            id += 1
+        svc.service(1)
+    var extra: u32 = 0
+    while extra < owed
+        if not app_bind(id, (6000 + id) as u16)
             return 1
+        id += 1
+        extra += 1
     svc.service(1)
+    if not app_bind(id, (6000 + id) as u16)
+        return 1
     let a = match svc.app_slot(APP_H)
         Some(s) => s
         None => 0
-    if svc.apps[a].owed_count != OWED_CAP or svc.apps[a].counters.requests != 2 * APP_DEPTH
+    if svc.apps[a].owed_count != OWED_CAP or svc.apps[a].counters.requests != APP_DEPTH + (OWED_CAP as u64)
         return 2
     # The owed replies keep SPACE in the mask and the wait short.
     var srcs: [5]WaitSource
@@ -1278,7 +1309,7 @@ fn test_owed_reply_waits_for_an_event_slot() -> i32
                 return 4
             want += 1
         svc.service(2)
-    if want != 2 * APP_DEPTH as u32 + 2 or svc.apps[a].owed_count != 0
+    if want != depth + owed + 2 or svc.apps[a].owed_count != 0
         return 5
     0
 
@@ -1317,7 +1348,7 @@ fn test_overfull_request_ring_closes_that_attachment_only() -> i32
         return 1
     # APP_H's app stores an impossible write_idx.
     let ctrl = (@g_app as u64) as *u64
-    atomic_store(ctrl, APP_DEPTH + 1)
+    atomic_store(ctrl, APP_REQ_DEPTH + 1)
     svc.service(1)
     if svc.app_slot(APP_H).is_some() or svc.app_count() != 1
         return 2
@@ -1665,14 +1696,38 @@ fn test_in_flight_ping_keeps_an_owed_slot() -> i32
     app_ping(1, "a")
     svc.service(100)
     drv_take_all()
-    # Binds with no event read: 32 replies fill the event ring and 31 are
-    # owed, since the ping's terminal event keeps the last owed slot; the
-    # rest wait on the request ring.
+    # The ping keeps one owed slot, so a pass posts OWED_CAP - 1 binds.
+    # A short prime makes a whole number of those passes fill the ring;
+    # the next pass then sticks in the owed FIFO.
     var next_id: u32 = 2
-    for round in 0..4
-        while app_bind(next_id, (6000 + next_id) as u16)
+    let batch: i64 = OWED_CAP - 1
+    let prime: i64 = (APP_DEPTH as i64) % batch
+    var nprime: i64 = 0
+    while nprime < prime
+        if not app_bind(next_id, (6000 + next_id) as u16)
+            return 1
+        next_id += 1
+        nprime += 1
+    if prime > 0
+        svc.service(200)
+    let batches: i64 = ((APP_DEPTH as i64) - prime) / batch
+    var b: i64 = 0
+    while b < batches
+        var k: i64 = 0
+        while k < batch
+            if not app_bind(next_id, (6000 + next_id) as u16)
+                return 1
             next_id += 1
-        svc.service(200 + round as u64)
+            k += 1
+        svc.service(200 + b as u64)
+        b += 1
+    var stuck: i64 = 0
+    while stuck < batch
+        if not app_bind(next_id, (6000 + next_id) as u16)
+            return 1
+        next_id += 1
+        stuck += 1
+    svc.service(300)
     let a = match svc.app_slot(APP_H)
         Some(s) => s
         None => 0
@@ -1754,15 +1809,115 @@ fn test_address_is_the_bound_lease_only() -> i32
         None => pass
     0
 
+var g_phase_mark: u64 = 0
+
+# A test clock: ten cycles each time a phased pass asks where it is.
+fn phase_mark() -> u64
+    g_phase_mark += 10
+    g_phase_mark
+
+# An empty pass records one slice of the clock in each section, and the
+# receive poll that found nothing is its own slice.
+[[test]]
+fn test_poll_phased_splits_an_empty_pass_into_seven_parts() -> i32
+    g_phase_mark = 0
+    var phases: PassPhases = pass_phases_new()
+    let svc = fresh()
+    let worked: bool = svc.poll_phased(0, @&phases, phase_mark)
+    assert not worked, "an empty pass finds nothing"
+    assert phases.polls == 1, "one pass"
+    assert phases.empty_peeks == 1, "one empty receive poll"
+    assert phases.frames == 0, "no frame"
+    assert phases.cap == 10, "window cap"
+    assert phases.credit == 10, "credit and holds"
+    assert phases.rx_empty == 10, "empty receive poll"
+    assert phases.rx_frame == 0, "no frame work"
+    assert phases.tick == 10, "timers"
+    assert phases.apps == 10, "app exchanges"
+    assert phases.pump == 10, "tcp pump"
+    assert phases.tail == 10, "flush and doorbell"
+    0
+
+# A fresh service has moved nothing. The bulk line waits for BULK_BYTES.
+[[test]]
+fn test_xfer_account_starts_clear_and_bulk_seen_is_the_threshold() -> i32
+    let svc = fresh()
+    let acct = svc.xfer_account()
+    assert acct.rx_frames == 0, "no received frames"
+    assert acct.rx_bytes == 0, "no received bytes"
+    assert acct.tx_frames == 0, "no sent frames"
+    assert acct.tx_bytes == 0, "no sent bytes"
+    assert acct.tx_copies == 0, "no copies"
+    assert acct.doorbells == 0, "no doorbells"
+    assert not bulk_seen(acct.rx_bytes, acct.tx_bytes), "a quiet service is not bulk"
+    assert not bulk_seen(BULK_BYTES - 1, 0), "one byte under the mark"
+    assert bulk_seen(BULK_BYTES, 0), "a receive of the mark"
+    assert bulk_seen(0, BULK_BYTES), "a transmit of the mark"
+    0
+
 # ----------------------------------------------------------------------------
 # Polling on a dedicated core (AGAST #4877, RING2_NET.md "Polling on a
 # dedicated core")
 # ----------------------------------------------------------------------------
 
 # A poll pass answers an echo with the interrupt left masked: one mask on
-# the way in, no arm on the way out, one doorbell for the reply. A pass
-# that finds nothing touches no register: no mask (it is still masked), no
-# arm, no doorbell.
+# the way in, no arm on the way out. A single reply is under TX_KICK_BATCH,
+# so neither that pass nor the idle pass after it rings the doorbell. A
+# pass that finds nothing touches no register.
+[[test]]
+fn test_a_poll_holds_a_short_burst_and_rings_a_full_batch() -> i32
+    let svc = bound(0)
+    drv_arp(1, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], PEER_IP, peer_mac(), OUR_IP)
+    svc.service(10)
+    drv_take_all()
+    let kicks: u64 = g_svc.nic.kicks
+    let short: i64 = TX_KICK_BATCH - 1
+    for i in 0..short
+        drv_ping(PEER_IP, peer_mac())
+    if not svc.poll(20)
+        return 1
+    if g_svc.nic.wire_count() != short as u32 or g_svc.nic.kicks != kicks
+        return 2
+    if svc.poll(21)
+        return 3
+    if g_svc.nic.kicks != kicks
+        return 4
+    # The park's re-arm announces the tail the polls held.
+    svc.service(22)
+    if g_svc.nic.kicks != kicks + 1
+        return 5
+    drv_take_all()
+    let rung: u64 = g_svc.nic.kicks
+    for i in 0..TX_KICK_BATCH
+        drv_ping(PEER_IP, peer_mac())
+    if not svc.poll(30)
+        return 6
+    if g_svc.nic.wire_count() != TX_KICK_BATCH as u32 or g_svc.nic.kicks != rung + 1
+        return 7
+    if svc.poll(31)
+        return 8
+    if g_svc.nic.kicks != rung + 1
+        return 9
+    # A wait check announces a short burst the same way the re-arm does.
+    drv_take_all()
+    let quiet: u64 = g_svc.nic.kicks
+    drv_ping(PEER_IP, peer_mac())
+    if not svc.poll(40)
+        return 10
+    if g_svc.nic.kicks != quiet
+        return 11
+    svc.flush_doorbell()
+    if g_svc.nic.kicks != quiet + 1
+        return 12
+    svc.flush_doorbell()
+    if g_svc.nic.kicks != quiet + 1
+        return 13
+    0
+
+# A poll pass answers an echo with the interrupt left masked: one mask on
+# the way in, no arm on the way out. A single reply is under the doorbell
+# batch, so this pass does not ring, and neither does a pass that finds
+# nothing: no mask (it is still masked), no arm, no doorbell.
 [[test]]
 fn test_a_poll_answers_an_echo_and_leaves_the_interrupt_masked() -> i32
     let svc = bound(0)
@@ -1777,12 +1932,12 @@ fn test_a_poll_answers_an_echo_and_leaves_the_interrupt_masked() -> i32
         return 1
     if g_svc.nic.wire_count() != 1 or not g_svc.nic.masked
         return 2
-    if g_svc.nic.masks != masks + 1 or g_svc.nic.arms != arms or g_svc.nic.kicks != kicks + 1
+    if g_svc.nic.masks != masks + 1 or g_svc.nic.arms != arms or g_svc.nic.kicks != kicks
         return 3
     drv_take_all()
     if svc.poll(21)
         return 4
-    if g_svc.nic.masks != masks + 1 or g_svc.nic.arms != arms or g_svc.nic.kicks != kicks + 1
+    if g_svc.nic.masks != masks + 1 or g_svc.nic.arms != arms or g_svc.nic.kicks != kicks
         return 5
     0
 
@@ -2447,6 +2602,22 @@ fn app_accept(id: u32, listener: u32) -> bool
     let none: [u8] = @g_evbuf
     app_req(APP_ACCEPT, id, listener, 0, no_addr(), none[0..0])
 
+# A SYN that offers MSS, window scale and timestamps, as a live client does.
+# An optionless Segment.new does not negotiate scaling.
+fn drv_syn_with_window_scale(src_port: u16, dst_port: u16, seq: u32, shift: u8) -> bool
+    let empty: [0]u8 = []
+    var seg = Segment.new(src_port, dst_port, seq, 0, TCP_SYN, 65535, @empty)
+    match seg.add_mss(1460)
+        Ok(_) => pass
+        Err(_) => return false
+    match seg.add_window_scale(shift)
+        Ok(_) => pass
+        Err(_) => return false
+    match seg.add_timestamps(1, 0)
+        Ok(_) => pass
+        Err(_) => return false
+    drv_tcp_seg(@seg)
+
 # One TCP segment from SERVER_IP:src_port to OUR_IP:dst_port on the RX ring.
 fn drv_tcp(
     src_port: u16, dst_port: u16, seq: u32, ack: u32,
@@ -2464,8 +2635,14 @@ fn drv_tcp_seg(seg: @Segment) -> bool
 
 # A SYN-ACK from SERVER_IP:src_port carrying its MSS.
 fn drv_syn_ack(src_port: u16, dst_port: u16, seq: u32, ack: u32, mss: u16) -> bool
+    drv_syn_ack_window(src_port, dst_port, seq, ack, mss, 4096)
+
+# The same SYN-ACK advertising `window` bytes, unscaled.
+fn drv_syn_ack_window(
+    src_port: u16, dst_port: u16, seq: u32, ack: u32, mss: u16, window: u16
+) -> bool
     let empty: [0]u8 = []
-    var seg = Segment.new(src_port, dst_port, seq, ack, TCP_SYN | TCP_ACK, 4096, @empty)
+    var seg = Segment.new(src_port, dst_port, seq, ack, TCP_SYN | TCP_ACK, window, @empty)
     match seg.add_mss(mss)
         Ok(_) => pass
         Err(_) => return false
@@ -2554,6 +2731,19 @@ fn test_tcp_connect_sends_a_syn_with_its_options_and_reports_connected() -> i32
         return 9
     if g_evd.handle == 0
         return 10
+    0
+
+# A finished handshake has no retransmission armed, only a keepalive hours
+# away. Parking until that fires misses the peer's next window: the virtio
+# interrupt is a hint, and the idle backstop is what turns the window.
+[[test]]
+fn test_an_open_stream_is_polled_not_parked() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    match establish(svc, 80)
+        Some(_) => pass
+        None => return 1
+    assert svc.deadline(20) == 0, "an open stream keeps the service polling"
     0
 
 [[test]]
@@ -2688,7 +2878,7 @@ fn test_tcp_a_gap_fill_longer_than_a_slot_reaches_the_app_whole() -> i32
 const FLOOD_SLOTS: i64 = 19
 const FLOOD_MOD: i64 = 251
 
-var g_slot: [2048]u8
+var g_slot: AppBytes
 
 # Every frame on the wire: data must continue the stream at `*next`, and
 # the highest end seen becomes `*acked`. False on a byte out of order.
@@ -2720,7 +2910,7 @@ fn test_tcp_writes_past_the_send_ring_wait_in_the_request_ring() -> i32
         None =>
             assert false, "established"
             return 1
-    let slot_len = APP_SLOT as i64
+    let slot_len = APP_COPY_MAX as i64
     for k in 0..FLOOD_SLOTS
         for i in 0..slot_len
             g_slot[i] = ((k * slot_len + i) % FLOOD_MOD) as u8
@@ -2745,7 +2935,10 @@ fn test_tcp_writes_past_the_send_ring_wait_in_the_request_ring() -> i32
 # A peer streaming small segments past both the receive window and the
 # app's event ring while the app reads nothing.
 const SLOW_SEG: i64 = 500
-const SLOW_SEGS: i64 = 100
+const SLOW_SEGS: i64 = TCP_RCV_CAP / SLOW_SEG + 40   # past one receive window
+# One service pass posts at most one event ring. Draining the cap takes
+# that many passes, plus a few for the tail.
+const DRAIN_PASSES: i64 = TCP_RCV_CAP / ((APP_DEPTH as i64) * (APP_SLOT as i64)) + 8
 const SLOW_MOD: i64 = 251
 const SLOW_STEP_MS: u64 = 10
 
@@ -2809,11 +3002,20 @@ fn test_tcp_unread_stream_bytes_are_held_back_never_dropped() -> i32
     svc.service(now)
     drain_acks(@st, @&seen)
     let acked = seq_diff(seen.ack, base) as i64
+    assert acked + SLOW_SEG > TCP_RCV_CAP, "the window accepted a full cap of unread bytes"
     assert acked < SLOW_SEGS * SLOW_SEG, "netd holds back what the app cannot take"
-    # Every byte netd acknowledged is waiting for the app, in order.
-    let got = read_slow(0)
+    # The app ring holds a prefix. The rest sits in the hold until a read
+    # frees a slot and the next pass posts it. Drain both.
+    var got: i64 = 0
+    for _ in 0..DRAIN_PASSES
+        let n = read_slow(got)
+        assert n >= 0, "acknowledged bytes stay in order"
+        got += n
+        svc.service(now)
+        if got == acked
+            break
     assert got == acked, "every acknowledged byte reaches the app"
-    # With the ring read, the peer's resend of the next segment is taken.
+    # With the window reopened, the peer's resend of the next segment is taken.
     svc.service(now)
     let next = acked / SLOW_SEG
     assert drv_slow_seg(@st, base, next), "the resend on the ring"
@@ -2825,8 +3027,154 @@ fn test_tcp_unread_stream_bytes_are_held_back_never_dropped() -> i32
     assert read_slow(acked) > 0, "and reaches the app"
     0
 
+# Bytes of one segment in the FIN-ordering tests.
+const FIN_SEG: i64 = 64
+# More events than the app ring can hold, so the tail waits in the hold.
+const FIN_SEGS: i64 = (APP_DEPTH as i64) + 8
+const FIN_TOTAL: i64 = FIN_SEGS * FIN_SEG
+const FIN_MOD: i64 = 251
+
+var g_fin_seg: [FIN_SEG]u8
+
+# What one drain of the app ring found.
+struct FinRead
+    bytes: i64
+    eof: bool
+    bad: bool
+
+# Stream bytes waiting now, checked against the FIN pattern from `from`.
+# `eof` is set when EV_EOF is the event that stopped the drain.
+fn read_fin(from: i64) -> FinRead
+    var got: i64 = 0
+    while app_event()
+        if g_evd.kind == EV_EOF
+            return FinRead { bytes: got, eof: true, bad: false }
+        if g_evd.kind != EV_STREAM
+            continue
+        for i in 0..g_evd.length as i64
+            if g_evbuf[i] != ((from + got + i) % FIN_MOD) as u8
+                return FinRead { bytes: got, eof: false, bad: true }
+        got += g_evd.length as i64
+    FinRead { bytes: got, eof: false, bad: false }
+
+fn fin_seg(st: @TcpTestStream, base: u32, k: i64)
+    for i in 0..FIN_SEG
+        g_fin_seg[i] = ((k * FIN_SEG + i) % FIN_MOD) as u8
+    let seq = seq_add(base, (k * FIN_SEG) as u32)
+    let ack = seq_add(st.our_iss, 1)
+    drv_tcp(80, st.local_port, seq, ack, TCP_ACK | TCP_PSH, 8192, @g_fin_seg)
+
+[[test]]
+fn test_tcp_fin_on_an_empty_hold_is_eof() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None =>
+            assert false, "established"
+            return 1
+    let base = seq_add(st.peer_iss, 1)
+    fin_seg(@st, base, 0)
+    svc.service(20)
+    drv_take_all()
+    let fin_seq = seq_add(base, FIN_SEG as u32)
+    let empty: [0]u8 = []
+    assert drv_tcp(
+        80, st.local_port, fin_seq, seq_add(st.our_iss, 1),
+        TCP_ACK | TCP_FIN, 8192, @empty
+    ), "FIN on the ring"
+    svc.service(30)
+    let got = read_fin(0)
+    assert not got.bad, "the byte is the one the peer sent"
+    assert got.bytes == FIN_SEG, "the segment arrives before EOF"
+    assert got.eof, "a FIN with nothing held is EOF"
+    0
+
+[[test]]
+fn test_tcp_fin_waits_until_held_bytes_are_posted() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None =>
+            assert false, "established"
+            return 1
+    let base = seq_add(st.peer_iss, 1)
+    var now: u64 = 20
+    for k in 0..FIN_SEGS
+        fin_seg(@st, base, k)
+        svc.service(now)
+        drv_take_all()
+        now += SLOW_STEP_MS
+    let fin_seq = seq_add(base, FIN_TOTAL as u32)
+    let empty: [0]u8 = []
+    assert drv_tcp(
+        80, st.local_port, fin_seq, seq_add(st.our_iss, 1),
+        TCP_ACK | TCP_FIN, 8192, @empty
+    ), "FIN on the ring"
+    svc.service(now)
+    drv_take_all()
+    # The ring holds a prefix. The tail is in the hold, so EOF must not
+    # be readable yet: the app would stop and leave those bytes behind.
+    let first = read_fin(0)
+    assert not first.bad, "the prefix stays in order"
+    assert not first.eof, "EOF waits while the hold still has bytes"
+    assert first.bytes > 0, "a prefix was posted"
+    assert first.bytes < FIN_TOTAL, "the ring could not take the whole stream"
+    var got: i64 = first.bytes
+    var eof = false
+    for _ in 0..8
+        svc.service(now)
+        let more = read_fin(got)
+        assert not more.bad, "held bytes stay in order"
+        got += more.bytes
+        if more.eof
+            eof = true
+            break
+    assert eof, "EOF arrives once the hold has been posted"
+    assert got == FIN_TOTAL, "every byte reaches the app before EOF"
+    let trailing = read_fin(got)
+    assert not trailing.eof and trailing.bytes == 0, "EOF is the end of the stream"
+    0
+
+var g_pings: i64 = 0
+
+fn count_ping(handle: u64, bits: u32)
+    g_pings += 1
+
+fn restore_ping()
+    g_app_ping = null
+
+# A burst wakes the app on the first posted frame and every STREAM_NOTIFY
+# frames after that, while the pass is still receiving.
+[[test]]
+fn test_a_receive_burst_wakes_the_app_before_the_pass_ends() -> i32
+    g_app_ping = count_ping
+    defer restore_ping()
+    g_pings = 0
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None =>
+            assert false, "established"
+            return 1
+    g_pings = 0
+    let base = seq_add(st.peer_iss, 1)
+    let ack = seq_add(st.our_iss, 1)
+    var payload: [1]u8 = [0x61]
+    let view: [u8] = @payload
+    for k in 0..20
+        let seq = seq_add(base, k as u32)
+        assert drv_tcp(80, st.local_port, seq, ack, TCP_ACK, 8192, view), "segment queued"
+    let woke: bool = svc.poll(30)
+    assert woke, "the burst is work"
+    assert g_pings == 2, "the first frame and the 16th"
+    assert STREAM_NOTIFY == 16, "the batch the second wake uses"
+    0
+
 const FULL_SEG: i64 = 1460
-const FULL_SEGS: i64 = 30                # past a 32 KiB window
+const FULL_SEGS: i64 = TCP_RCV_CAP / FULL_SEG + 20   # past one receive window
 
 var g_full: [FULL_SEG]u8
 
@@ -2848,16 +3196,28 @@ fn test_tcp_reading_the_stream_reopens_a_shut_window() -> i32
         assert drv_tcp(80, st.local_port, seq, ack, TCP_ACK, 8192, @g_full), "on the ring"
         svc.service(now)
         drain_acks(@st, @&seen)
+        if k == 39
+            assert seen.window != 0, "forty segments leave the window open"
         now += SLOW_STEP_MS
-    assert seen.window == 0, "the unread bytes shut the window"
-    var got: i64 = 0
-    while app_event()
-        if g_evd.kind == EV_STREAM
-            got += g_evd.length as i64
-    assert got == seq_diff(seen.ack, base) as i64, "every acknowledged byte reached the app"
-    # No segment arrives: the app's reads alone must reopen the window.
+    now += DELAYED_ACK_MS
     svc.service(now)
     drain_acks(@st, @&seen)
+    let acked = seq_diff(seen.ack, base) as i64
+    assert acked + FULL_SEG > TCP_RCV_CAP, "a full cap was accepted"
+    assert acked < FULL_SEGS * FULL_SEG, "the window stops the rest"
+    assert seen.window == 0, "the unread bytes shut the window"
+    # The ring holds a prefix; each service after a read posts the next
+    # held run and, once the last byte is credited, reopens the window.
+    var got: i64 = 0
+    for _ in 0..DRAIN_PASSES
+        while app_event()
+            if g_evd.kind == EV_STREAM
+                got += g_evd.length as i64
+        svc.service(now)
+        drain_acks(@st, @&seen)
+        if got == acked
+            break
+    assert got == acked, "every acknowledged byte reached the app"
     assert seen.window > 0, "netd announces the reopened window"
     0
 
@@ -3423,3 +3783,298 @@ fn test_tcp_accept_reaches_the_app_before_the_first_bytes() -> i32
     assert app_event() and g_evd.kind == EV_STREAM and g_evd.handle == stream, "then the request"
     assert g_evd.length == body.len as u32, "all of it"
     0
+
+# The shift wscale_for picks for a 4 MiB cap.
+const PREVIEW_SHIFT: i64 = 7
+
+# An accept already waiting, and a SYN that negotiates scaling, gets a
+# zero-window SYN-ACK and then one pure ACK whose window field is the
+# cap shifted by that scale. The handshake ACK is not answered with zero.
+[[test]]
+fn test_waiting_accept_previews_the_scaled_window() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    assert app_listen(1, 8091), "listen"
+    svc.service(10)
+    assert app_event() and ev_is(EV_BOUND, 1, 0), "bound"
+    let listener = g_evd.handle
+    assert app_accept(2, listener), "accept waits"
+    svc.service(10)
+    let iss: u32 = 0x7600
+    assert drv_syn_with_window_scale(40060, 8091, iss, PREVIEW_SHIFT as u8), "SYN offers a scale"
+    svc.service(11)
+    assert resolve_peer(svc), "ARP"
+    svc.service(11)
+    let sa = match got_tcp(drv_take())
+        Some(s) => s
+        None =>
+            assert false, "a SYN-ACK"
+            return 1
+    assert sa.has(TCP_SYN) and sa.has(TCP_ACK), "the first frame is the SYN-ACK"
+    assert sa.window == 0, "the SYN-ACK window stays shut"
+    assert sa.window_scale().is_some(), "the SYN-ACK still offers the scale"
+    let field: u16 = (TCP_RCV_CAP >> PREVIEW_SHIFT) as u16
+    let preview = match got_tcp(drv_take())
+        Some(s) => s
+        None =>
+            assert false, "a preview ACK follows the SYN-ACK"
+            return 1
+    assert preview.has(TCP_ACK) and not preview.has(TCP_SYN), "the preview is a pure ACK"
+    assert preview.window == field, "the field is the cap shifted by our scale"
+    let seq: u32 = seq_add(iss, 1)
+    let ack: u32 = seq_add(sa.seq, 1)
+    let empty: [0]u8 = []
+    assert drv_tcp(40060, 8091, seq, ack, TCP_ACK, 65535, @empty), "handshake ACK"
+    svc.service(12)
+    assert app_event() and ev_is(EV_ACCEPTED, 2, 0), "the waiting accept completes"
+    var shut = false
+    var saw = false
+    var guard: i64 = 0
+    while guard < 4
+        guard += 1
+        match got_tcp(drv_take())
+            Some(s) =>
+                if s.has(TCP_ACK) and not s.has(TCP_SYN) and s.window == 0
+                    shut = true
+                if s.has(TCP_ACK) and not s.has(TCP_SYN) and s.window == field
+                    saw = true
+            None => break
+    assert not shut, "no zero window follows the preview"
+    assert saw, "accept repeats the scaled window"
+    0
+
+# A 1460-byte MSS. RFC 6928's initial window is ten of those (14600 bytes),
+# which is more than the two reply budgets one service pass spends today:
+# the segment that opens the window flushes one, and the pump flushes one.
+const HELD_MSS: i64 = 1460
+const HELD_CWND_SEGS: i64 = 10
+const HELD_BYTES: i64 = HELD_MSS * HELD_CWND_SEGS
+
+# Segments and payload bytes taken off the wire.
+struct WireData
+    segs: i64
+    bytes: i64
+
+# A connected stream whose peer advertised a zero window, so queued bytes
+# stay in the send buffer until a later segment opens it.
+fn establish_shut(svc: @&NetSvc<LoopNic>, port: u16) -> Option<TcpTestStream>
+    if not app_connect(1, PEER_IP, port)
+        return None
+    svc.service(10)
+    if not resolve_peer(svc)
+        return None
+    svc.service(10)
+    let syn = match got_tcp(drv_take())
+        Some(s) => s
+        None => return None
+    if not syn.has(TCP_SYN)
+        return None
+    let peer_iss: u32 = 0x5000
+    if not drv_syn_ack_window(port, syn.src_port, peer_iss, seq_add(syn.seq, 1), HELD_MSS as u16, 0)
+        return None
+    svc.service(12)
+    if not app_event() or g_evd.kind != EV_CONNECTED
+        return None
+    let handle = g_evd.handle
+    drv_take_all()
+    Some(TcpTestStream {
+        local_port: syn.src_port, our_iss: syn.seq,
+        peer_iss: peer_iss, handle: handle,
+    })
+
+# Publish `bytes` of the held buffer as APP_WRITEs. The service has not
+# drained them yet.
+fn publish_held(handle: u32, bytes: i64) -> bool
+    var left = bytes
+    var id: u32 = 2
+    let body: [u8] = @g_held
+    while left > 0
+        var n = left
+        if n > APP_COPY_MAX as i64
+            n = APP_COPY_MAX as i64
+        if not app_write(id, handle, body[0..n])
+            return false
+        left -= n
+        id += 1
+    true
+
+# One pure ACK that opens the shut window to 65535 bytes, unscaled.
+fn open_shut_window(remote: u16, st: @TcpTestStream) -> bool
+    let empty: [0]u8 = []
+    drv_tcp(
+        remote, st.local_port, seq_add(st.peer_iss, 1), seq_add(st.our_iss, 1),
+        TCP_ACK, 65535, @empty
+    )
+
+# Data segments on the wire, and how many payload bytes they carry.
+fn take_data() -> WireData
+    var segs: i64 = 0
+    var bytes: i64 = 0
+    var seen: i64 = 0
+    while seen < LOOP_CAP as i64
+        seen += 1
+        let len = drv_take()
+        if len == 0
+            return WireData { segs: segs, bytes: bytes }
+        match got_tcp(len)
+            Some(s) =>
+                if s.payload.len > 0
+                    segs += 1
+                    bytes += s.payload.len
+            None => pass
+    WireData { segs: segs, bytes: bytes }
+
+# The peer's window opens in this pass. The congestion window holds ten
+# segments and the transmit ring holds more, so the pass sends all ten:
+# the open itself flushes one reply budget, and the pump keeps going.
+[[test]]
+fn test_tcp_one_service_sends_the_initial_window_when_a_shut_window_opens() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish_shut(svc, 8094)
+        Some(s) => s
+        None =>
+            assert false, "established with a shut window"
+            return 1
+    assert publish_held(st.handle, HELD_BYTES), "the bytes are published"
+    svc.service(30)
+    let held = take_data()
+    assert held.segs == 0, "a shut window queues the bytes"
+    assert open_shut_window(8094, @st), "the window opens"
+    svc.service(40)
+    let sent = take_data()
+    assert sent.segs == HELD_CWND_SEGS, "one pass sends the whole initial window"
+    assert sent.bytes == HELD_BYTES, "every queued byte of that window is on the wire"
+    assert svc.counters.send_fails == 0, "none of those segments failed to send"
+    0
+
+# Fewer transmit buffers than the initial window. One pass fills every
+# buffer and leaves the rest unsent: a segment past the ring is not parked
+# on the pending queue, which cannot hold a jumbo frame.
+[[test]]
+fn test_tcp_one_service_stops_when_the_transmit_buffers_are_full() -> i32
+    let room: u32 = (MAX_REPLIES + 2) as u32
+    let svc = bound_tx(10, room)
+    app_attach(svc)
+    let st = match establish_shut(svc, 8095)
+        Some(s) => s
+        None =>
+            assert false, "established with a shut window"
+            return 1
+    assert publish_held(st.handle, HELD_BYTES), "more bytes than the ring holds"
+    svc.service(30)
+    let held = take_data()
+    assert held.segs == 0, "a shut window queues the bytes"
+    assert open_shut_window(8095, @st), "the window opens"
+    svc.service(40)
+    let sent = take_data()
+    assert sent.segs == room as i64, "every free buffer carries one segment"
+    assert sent.bytes == (room as i64) * HELD_MSS, "each of those is one full segment"
+    assert svc.pending_count() == 0, "nothing past the ring is parked"
+    assert svc.counters.send_fails == 0, "a full ring is not a failed send"
+    0
+
+# One APP_WRITE's payload in the coalesce tests. Thirty of them are 3000
+# bytes: two 1460-byte segments and an 80-byte tail.
+const PIECE_BYTES: i64 = 100
+const PIECE_COUNT: i64 = 30
+
+# Publish `count` writes of `n` bytes. The service has not drained them.
+fn publish_pieces(handle: u32, count: i64, n: i64) -> bool
+    let body: [u8] = @g_held
+    let piece: [u8] = body[0..n]
+    for i in 0..count
+        let id: u32 = (i + 2) as u32
+        if not app_write(id, handle, piece)
+            return false
+    true
+
+# Open the shut window and drop that pass's wire output, so the next
+# writes are the only segments take_data sees.
+fn release_shut(svc: @&NetSvc<LoopNic>, port: u16, st: @TcpTestStream) -> bool
+    if not open_shut_window(port, st)
+        return false
+    svc.service(40)
+    drv_take_all()
+    true
+
+# A single short write still leaves at once. Nothing is queued behind it,
+# so holding it for a fuller segment would stall a small send.
+[[test]]
+fn test_tcp_one_short_write_leaves_when_the_window_is_open() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish_shut(svc, 8097)
+        Some(s) => s
+        None =>
+            assert false, "established with a shut window"
+            return 1
+    assert release_shut(svc, 8097, @st), "the window is open"
+    assert publish_pieces(st.handle, 1, PIECE_BYTES), "one short write is published"
+    svc.service(50)
+    let sent = take_data()
+    assert sent.segs == 1, "one short write is one segment"
+    assert sent.bytes == PIECE_BYTES, "the short write is sent whole"
+    0
+
+# The service's read index for g_app's request ring.
+fn req_read_idx() -> u64
+    let ctrl = (@g_app as u64) as *u64
+    atomic_load(ctrl + 8)
+
+# A full send buffer takes one more write into the pending tail and
+# leaves the one after that on the ring. The tail is one slot, so the
+# ring keeps moving and the app is woken; a second slot waits until an
+# ACK frees the tail.
+[[test]]
+fn test_one_extra_write_fills_the_pending_tail() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish_shut(svc, 8098)
+        Some(s) => s
+        None =>
+            assert false, "established with a shut window"
+            return 1
+    var chunk: [APP_REQ_SLOT]u8 = [0x11; APP_REQ_SLOT]
+    let body: [u8] = @chunk
+    for i in 0..APP_REQ_DEPTH
+        let id: u32 = (i + 2) as u32
+        if not app_write(id, st.handle, body)
+            assert false, "a full window of segments is published"
+            return 2
+    svc.service(30)
+    let filled = req_read_idx()
+    assert filled == g_req.write, "the full window was taken"
+    if not app_write(200, st.handle, body)
+        assert false, "one more segment is published"
+        return 3
+    svc.service(40)
+    let held = req_read_idx()
+    assert held == g_req.write, "the tail took that segment"
+    if not app_write(201, st.handle, body)
+        assert false, "a second extra segment is published"
+        return 4
+    svc.service(50)
+    assert req_read_idx() == held, "the tail is full, so this one stays"
+    assert g_req.write == held + 1, "the app published that one segment"
+    0
+
+# Several short writes arrive in one pass, before any of them is on the
+# wire. The pass sends full segments and Nagle holds only the tail.
+[[test]]
+fn test_tcp_one_pass_sends_full_segments_from_short_writes() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish_shut(svc, 8096)
+        Some(s) => s
+        None =>
+            assert false, "established with a shut window"
+            return 1
+    assert release_shut(svc, 8096, @st), "the window is open"
+    assert publish_pieces(st.handle, PIECE_COUNT, PIECE_BYTES), "the short writes are published"
+    svc.service(50)
+    let sent = take_data()
+    assert sent.segs == 2, "two full segments, the short tail stays"
+    assert sent.bytes == HELD_MSS * 2, "each of those segments is one MSS"
+    0
+

@@ -32,8 +32,10 @@
 # is not held behind a burst. At the RX_FLUSHES-th flush point the pass
 # stops with the interrupt still masked (yield_due), so a flood cannot
 # starve other processes: netd checks its wait once, yields, and the next
-# pass drains on. Otherwise the pass runs the timers and the app exchanges,
-# sends with one tx_kick, then arms the interrupt and polls RX once more,
+# pass drains on. Otherwise the pass runs the timers and the app exchanges
+# and rings one doorbell when TX_KICK_BATCH frames have been submitted
+# since the last one. The re-arm rings a shorter tail, then arms the
+# interrupt and polls RX once more,
 # so a frame that landed during the re-arm is taken now, not stranded
 # until the next interrupt. TX completions are armed only while a send
 # waits in the pending-TX queue: a reply that went out needs no wake-up,
@@ -74,7 +76,7 @@ import driver_abi.link { NetInfo, NetAddr, addr_publish }
 import driver_abi.spsc { FrameBytes }
 import driver_abi.wait { WaitEvent, WaitSource, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE }
 import nic.nic { Nic, IrqOn, RxFrame, TxFrame }
-import netstack.bytes { be16_get }
+import netstack.bytes { be16_get, move_bytes }
 import netstack.ethernet {
     MacAddr, EtherType, EthRx, SendError, ETH_PAYLOAD_OFF, eth_demux,
     eth_header_write,
@@ -110,11 +112,13 @@ import netstack.app {
 }
 import netstack.tcp.stats { TcpStats }
 import netstack.tcp.segment {
-    Segment, SegError, TCP_SYN, TCP_FIN, TCP_RST, TCP_ACK, parse, tcp_frame_write,
+    Segment, SegError, TCP_SYN, TCP_FIN, TCP_RST, TCP_ACK,
+    TCP_CSUM_START, TCP_CSUM_OFF,
+    parse, parse_trusted, tcp_frame_write, tcp_frame_write_partial,
 }
 import netstack.tcp.conn {
     Conn, AppCommand, Actions, Reply, Event, Rng,
-    OUR_MSS, RCV_CAP_MAX, OOO_MAX, APP_ETIMEDOUT, APP_EHOSTUNREACH,
+    OUR_MSS, RCV_CAP_MAX, RCV_ARENA, APP_ETIMEDOUT, APP_EHOSTUNREACH, MAX_REPLIES,
     rst_actions, earlier,
 }
 import netstack.tcp.table {
@@ -123,7 +127,7 @@ import netstack.tcp.table {
 import net_abi.app {
     AppDesc, AppAddr, APP_ADDR_V4, APP_ADDR_V6,
     app_addr_none, app_addr_v4, app_addr_v6,
-    APP_DEPTH, APP_SLOT, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN,
+    APP_DEPTH, APP_SLOT, APP_REQ_DEPTH, APP_REQ_SLOT, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN,
     EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR,
     EV_STREAM, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF,
     PING_DEADLINE_MS,
@@ -159,6 +163,82 @@ pub const RX_BUDGET: i64 = 64
 # the NIC busy cannot keep the timers or other processes from running.
 pub const RX_FLUSHES: i64 = 4
 
+# During a receive burst, wake the app on the first frame and this often
+# after that. It reads on another CPU while the rest of the burst arrives.
+# The pass still notifies at its end for whatever was posted since.
+pub const STREAM_NOTIFY: i64 = 16
+
+# A receive burst wakes the app through this. netd points it at ShmNotify.
+# Null does nothing, so a host test that never sets it is unchanged.
+pub var g_app_ping: fn(u64, u32) = null
+
+# The hook netd installed. A free function, so the call is not a match arm.
+fn fire_app_ping(handle: u64, bits: u32)
+    let ping: fn(u64, u32) = g_app_ping
+    ping(handle, bits)
+
+# Submitted frames a poll pass announces with one doorbell. Fewer than this
+# stay on the avail ring until a later pass fills the batch, a flush point,
+# or the re-arm before a park. One doorbell per frame is a VM exit; a jumbo
+# burst is dozens of them. The device still sees every frame: the tail is
+# rung from the re-arm, not dropped.
+pub const TX_KICK_BATCH: i64 = 16
+
+# Ethernet bytes on one direction before the bulk account is worth printing.
+# A handshake is far under this. The line is printed once the bytes are
+# already posted, on the idle park after the transfer.
+pub const BULK_BYTES: u64 = 3000000
+
+# True when either direction has moved a bulk transfer.
+pub fn bulk_seen(rx_bytes: u64, tx_bytes: u64) -> bool
+    rx_bytes >= BULK_BYTES or tx_bytes >= BULK_BYTES
+
+# Cycles in one poll, split where `drain_pass` does its work. `rx_empty`
+# is a receive poll that found nothing; `rx_frame` is taking a frame,
+# including the poll that found it. The caller owns the counters.
+pub struct PassPhases
+    cap: u64
+    credit: u64
+    rx_empty: u64
+    rx_frame: u64
+    tick: u64
+    apps: u64
+    pump: u64
+    tail: u64
+    polls: u64
+    empty_peeks: u64
+    frames: u64
+
+# Every bucket zero.
+pub fn pass_phases_new() -> PassPhases
+    PassPhases {
+        cap: 0,
+        credit: 0,
+        rx_empty: 0,
+        rx_frame: 0,
+        tick: 0,
+        apps: 0,
+        pump: 0,
+        tail: 0,
+        polls: 0,
+        empty_peeks: 0,
+        frames: 0,
+    }
+
+# What the bulk account prints: NIC bytes and how many doorbells were rung.
+pub struct XferAccount
+    rx_frames: u64
+    rx_bytes: u64
+    tx_frames: u64
+    tx_bytes: u64
+    tx_copies: u64
+    doorbells: u64
+
+# Reply budgets one pass will send for one connection. Each budget is
+# MAX_REPLIES segments, so this is one virtio transmit pool; what is still
+# queued waits for the next pass, after the device has returned a buffer.
+const PUMP_PASSES: i64 = 64
+
 # The DHCP payload buffer: a 576-byte minimum datagram covers every
 # message the client writes.
 const DHCP_BUF_LEN: i64 = 576
@@ -186,7 +266,7 @@ pub const OWED_RETRY_MS: u64 = 100
 # How soon netd looks again at an attachment that holds unread stream
 # events: the app does not notify when it reads, and its reads reopen the
 # connection's window.
-pub const TCP_CREDIT_RETRY_MS: u64 = 10
+pub const TCP_CREDIT_RETRY_MS: u64 = 1
 
 # The ICMP sequence number of every APP_PING echo: one echo per request, so
 # the ICMP identifier alone (a fresh one per echo) tells echoes apart.
@@ -312,10 +392,11 @@ pub struct ListenState
 # refused. The table's MAX_CONN bounds it in practice.
 pub const TCP_BACKLOG: i64 = 20
 
-# App event slots kept free for the events one segment can produce beyond
-# its own data: the out-of-order queue draining when a gap fills (up to
-# OOO_MAX) plus a control event such as the peer's FIN.
-const APP_RING_RESERVE: u64 = OOO_MAX as u64 + 8
+# Bytes one connection may buffer ahead of its app. Set on the conn
+# before the handshake so the window scale covers it. The app ring holds
+# less than this; the hold below keeps the rest until the app reads.
+pub const TCP_RCV_CAP: i64 = 4 * 1024 * 1024
+const TCP_HOLD: i64 = 4 * 1024 * 1024
 
 # The TCP wiring's bookkeeping for one connection slot: the attachment
 # that owns it (-1: free), the id of an outstanding APP_CONNECT (0: none),
@@ -330,6 +411,7 @@ struct TcpSlot
     accepted: bool
     abort: bool
     closing: bool                    # APP_CLOSE waits for pend_len to drain
+    eof_due: bool                    # peer FIN waits until the hold is posted
     pend_at: i64
     pend_len: u32
     posted_head: i64
@@ -342,19 +424,31 @@ struct Posted
     index: u64
     bytes: i64
 
-# Unread stream events remembered per connection: the ring holds no more.
-const TCP_POSTED_ROW: i64 = 32
+# Unread stream events remembered per connection: one row per ring slot
+# (APP_DEPTH). The rows are a flat global, not a field of NetSvc: a field
+# read would copy the whole table.
+const TCP_POSTED_ROW: i64 = 2048
 const TCP_POSTED_LEN: i64 = MAX_CONN * TCP_POSTED_ROW
-# The event slots one received segment can need: a delivered run (the
-# core's RCV_ARENA, in APP_SLOT pieces), EV_EOF and EV_WRITABLE. A segment
-# that carries data or a FIN waits for its peer to retransmit it until the
-# app's ring has this many free.
-const STREAM_EVENT_RESERVE: u64 = 6
+var g_tcp_posted: [TCP_POSTED_LEN]Posted
+# The event slots one received segment can need: a jumbo run (RCV_ARENA,
+# in APP_SLOT pieces) plus the FIN and a writable. While the ring has this
+# many free, a delivery fits without the hold. A segment waits for its
+# peer to retransmit it until the ring does, or the hold can take the
+# segment itself.
+const STREAM_EVENT_RESERVE: u64 = ((RCV_ARENA as u64) + APP_SLOT - 1) / APP_SLOT + 2
 
-# One APP_WRITE's unaccepted tail per connection: APP_SLOT bytes each, in
-# one flat buffer so a field read never loads a nested array whole.
-const TCP_PEND_ROW: i64 = 2048
+# One APP_WRITE's unaccepted tail per connection. One row is one request
+# slot, so a full slot is consumed and the app is woken. A flat buffer,
+# so a field read never loads the array.
+const TCP_PEND_ROW: i64 = APP_REQ_SLOT as i64
 const TCP_PEND_LEN: i64 = MAX_CONN * TCP_PEND_ROW
+
+# Accepted stream bytes the app ring could not take, one ring per
+# connection. Posted by flush_hold as slots free. A byte here is already
+# in rcv_unread, so the window stays shut until the app reads it.
+var g_hold_buf: [MAX_CONN * TCP_HOLD]u8
+var g_hold_off: [MAX_CONN]i64
+var g_hold_len: [MAX_CONN]i64
 
 # The Rng the connection table draws ephemeral ports and ISNs from. netd
 # seeds it from GetRandom (docs/TCP.md section 5); a host test seeds it.
@@ -469,6 +563,11 @@ pub struct NetSvc<N: Nic>
     # A TX buffer the NIC handed out and no frame was submitted in yet: the
     # next frame is built in it (out_buf).
     tx_held: Option<TxFrame>
+    # Virtio NEEDS_CSUM for the frame in `cur`. Zero means that frame
+    # already holds a full checksum. submit copies these onto the TxFrame
+    # and clears them, so the next frame does not inherit the hint.
+    tx_csum_start: u16
+    tx_csum_off: u16
     # Where the frame being built is: tx_held's bytes, or `out`.
     cur: [u8]
     # The address page (netd's mapping): only this service writes it.
@@ -515,6 +614,11 @@ pub struct NetSvc<N: Nic>
     # This pass's frames since its last flush point, and its flush points.
     rx_batch: i64
     rx_flushes: i64
+    # Frames submitted since the last doorbell. A poll pass rings at
+    # TX_KICK_BATCH; the re-arm rings whatever is still unannounced.
+    tx_since_kick: i64
+    # Doorbells rung since init. The bulk account reads this after the transfer.
+    doorbells: u64
     # The interrupt is masked by a pass and not armed since: a poll pass
     # (AGAST #4877) masks it only when it is not, so a pass that finds
     # nothing writes no register.
@@ -533,7 +637,6 @@ pub struct NetSvc<N: Nic>
     # One APP_WRITE's unaccepted tail per connection (TCP_PEND_ROW bytes
     # each), retried after an ACK rather than dropped.
     tcp_pend: [TCP_PEND_LEN]u8
-    tcp_posted: [TCP_POSTED_LEN]Posted
     listeners: [8]ListenState        # MAX_LISTENERS
     out: FrameBytes                  # where a frame is built while no TX buffer is free
     dhcp_buf: [576]u8                # DHCP_BUF_LEN
@@ -541,7 +644,7 @@ pub struct NetSvc<N: Nic>
     apps: [5]AppAttach               # APP_ATTACH_CAP
     ports: AppPorts
     app_serial: u32
-    # The last pass stopped draining an attachment at APP_DEPTH requests.
+    # The last pass stopped draining an attachment at APP_REQ_DEPTH requests.
     app_more: bool
     # The attachment whose send is being built, and whether it is that
     # attachment's ping echo.
@@ -549,7 +652,8 @@ pub struct NetSvc<N: Nic>
     out_ping: bool
     req_buf: AppBytes                # the private copy of one request's payload
     # Each attachment's echoed bytes while its EV_PING_REPLY is owed.
-    ping_bufs: [5]AppBytes           # APP_ATTACH_CAP
+    # One frame, not a stream slot: indexing this array loads an element.
+    ping_bufs: [5]FrameBytes         # APP_ATTACH_CAP
     # The last ICMP identifier an echo used.
     ping_ident: u16
 
@@ -559,6 +663,8 @@ impl<N: Nic> NetSvc<N>
     # value) seeds the DHCP jitter and transaction ids.
     pub fn init(self: @&NetSvc<N>, addr_page: u64, seed: u32)
         self.tx_held = None
+        self.tx_csum_start = 0
+        self.tx_csum_off = 0
         self.cur = @self.out
         self.addr_page = addr_page
         self.link = NetInfo { mac: [0, 0, 0, 0, 0, 0], link_up: 0, device_type: 0, mtu: 0 }
@@ -591,6 +697,8 @@ impl<N: Nic> NetSvc<N>
         self.rx_more = false
         self.rx_batch = 0
         self.rx_flushes = 0
+        self.tx_since_kick = 0
+        self.doorbells = 0
         self.masked = false
         self.app_moves = 0
         self.rand = seed
@@ -606,6 +714,7 @@ impl<N: Nic> NetSvc<N>
             self.tcp_slots[i].accepted = false
             self.tcp_slots[i].abort = false
             self.tcp_slots[i].closing = false
+            self.tcp_slots[i].eof_due = false
             self.tcp_slots[i].pend_at = 0
             self.tcp_slots[i].pend_len = 0
             self.tcp_slots[i].posted_head = 0
@@ -632,7 +741,8 @@ impl<N: Nic> NetSvc<N>
     pub fn rx_frame(self: @&NetSvc<N>, frame: [u8], now: u64)
         self.counters.rx_frames += 1
         self.counters.rx_bytes += frame.len as u64
-        self.on_frame(frame, now)
+        # A seat frame has no virtio header, so the stack verifies it.
+        self.on_frame(frame, false, now)
 
     # A TX buffer the NIC handed out before the handoff (netd's seat half
     # held it): the next frame is built in it, or it goes back unsent.
@@ -722,9 +832,10 @@ impl<N: Nic> NetSvc<N>
     # One pass (the drain loop above): mask the interrupt, move queued
     # frames into free TX buffers, drain RX through the stack with a flush
     # point every RX_BUDGET frames, run the protocol timers and the app
-    # exchanges, and move queued frames again; then one doorbell for
-    # everything submitted. Unless the drain stopped at its last flush
-    # point, arm the interrupt and check RX once more before netd parks.
+    # exchanges, and move queued frames again. A doorbell rings when the
+    # batch is full; the re-arm rings a shorter tail. Unless the drain
+    # stopped at its last flush point, arm the interrupt and check RX
+    # once more before netd parks.
     pub fn service(self: @&NetSvc<N>, now: u64)
         self.nic.irq_mask()
         self.masked = true
@@ -736,8 +847,9 @@ impl<N: Nic> NetSvc<N>
     # core"): service's pass with the interrupt left masked, masked here
     # only if a park armed it since. Whether it found work: a frame
     # received or sent, an app request taken or an event posted. A pass
-    # that found nothing wrote no register (tx_kick rings only for what
-    # was submitted), so netd on its own AP can spin on it.
+    # that found nothing wrote no register, and a short burst does not
+    # either: the doorbell waits for TX_KICK_BATCH or the re-arm. netd
+    # on its own AP can spin on a quiet pass.
     pub fn poll(self: @&NetSvc<N>, now: u64) -> bool
         let before: u64 = self.progress()
         if not self.masked
@@ -746,9 +858,47 @@ impl<N: Nic> NetSvc<N>
         self.drain_pass(now)
         self.progress() != before
 
+    # `poll`, adding each section's cycles to `phases`. `mark` is the
+    # caller's cycle counter, read on the boundaries. The work matches
+    # `drain_pass`, including a receive poll that finds nothing.
+    pub fn poll_phased(self: @&NetSvc<N>, now: u64, phases: @&PassPhases, mark: fn() -> u64) -> bool
+        let before: u64 = self.progress()
+        if not self.masked
+            self.nic.irq_mask()
+            self.masked = true
+        let t0: u64 = mark()
+        self.cap_windows(now)
+        let t1: u64 = mark()
+        phases.cap +%= (t1 -% t0)
+        self.rx_more = false
+        self.rx_batch = 0
+        self.rx_flushes = 0
+        self.flush()
+        self.tcp_credit(now)
+        self.flush_holds()
+        let t2: u64 = mark()
+        phases.credit +%= (t2 -% t1)
+        let t3: u64 = self.rx_drain_phased(now, phases, mark, t2)
+        self.tick(now)
+        let t4: u64 = mark()
+        phases.tick +%= (t4 -% t3)
+        self.apps_pass(now)
+        let t5: u64 = mark()
+        phases.apps +%= (t5 -% t4)
+        self.tcp_pump(now)
+        let t6: u64 = mark()
+        phases.pump +%= (t6 -% t5)
+        self.flush()
+        self.kick_batch()
+        let t7: u64 = mark()
+        phases.tail +%= (t7 -% t6)
+        phases.polls +%= 1
+        self.progress() != before
+
     # The body both passes share: queued frames out, RX drained with its
     # flush points, the timers and the app exchanges, queued frames out
-    # again, and one doorbell.
+    # again, and a doorbell when the batch is full. A shorter burst stays
+    # unannounced until the re-arm or a later pass fills the batch.
     fn drain_pass(self: @&NetSvc<N>, now: u64)
         self.cap_windows(now)
         self.rx_more = false
@@ -756,11 +906,13 @@ impl<N: Nic> NetSvc<N>
         self.rx_flushes = 0
         self.flush()
         self.tcp_credit(now)
+        self.flush_holds()
         self.rx_drain(now)
         self.tick(now)
         self.apps_pass(now)
+        self.tcp_pump(now)
         self.flush()
-        self.nic.tx_kick()
+        self.kick_batch()
 
     # A count that grows with every frame received, sent or queued and
     # every app request taken or event posted.
@@ -773,9 +925,15 @@ impl<N: Nic> NetSvc<N>
     pub fn yield_due(self: @NetSvc<N>) -> bool
         self.rx_more
 
-    # The TCP side's nearest deadline: the connection table's timers, and
-    # TCP_CREDIT_RETRY_MS while a connection holds unread stream events.
-    fn tcp_deadline(self: @NetSvc<N>, now: u64) -> Option<u64>
+    # The TCP side's nearest deadline: now, while any connection is
+    # synchronized. Parking would wait on a virtio interrupt the
+    # NO_INTERRUPT hint can swallow, so a full window turns only when the
+    # idle backstop fires. A listen with no connection keeps its timers.
+    # Unread events still retry at TCP_CREDIT_RETRY_MS.
+    fn tcp_deadline(self: @&NetSvc<N>, now: u64) -> Option<u64>
+        for i in 0..MAX_CONN
+            if g_tcp.is_used(i) and g_tcp.conn(i).is_synchronized()
+                return Some(now)
         var at = g_tcp.next_deadline()
         for i in 0..MAX_CONN
             if self.tcp_slots[i].posted_count > 0
@@ -845,18 +1003,35 @@ impl<N: Nic> NetSvc<N>
 
     # Send one whole Ethernet frame: to the NIC when a TX buffer is free and
     # nothing is queued ahead (in place when it was built in that buffer),
-    # else onto the pending-TX queue, else it fails.
+    # else onto the pending-TX queue, else it fails. A frame larger than a
+    # pending slot only goes out in place, from the device buffer it was
+    # built in; the queue's slots are frame slots and cannot hold it.
     pub fn send_frame(self: @&NetSvc<N>, frame: [u8]) -> Sent
-        if frame.len == 0 or frame.len as u64 > FRAME_MAX
+        if frame.len == 0
             self.counters.send_fails += 1
             return Sent.Failed
-        if self.pend_count == 0
-            match self.tx_take()
-                Some(t) =>
+        if frame.len as u64 <= FRAME_MAX
+            if self.pend_count == 0
+                match self.tx_take()
+                    Some(t) =>
+                        self.submit(t, frame)
+                        return Sent.Published
+                    None => pass
+            return self.enqueue(frame)
+        if self.pend_count != 0
+            self.counters.send_fails += 1
+            return Sent.Failed
+        match self.tx_take()
+            Some(t) =>
+                if frame.ptr == t.bytes.ptr and frame.len <= t.bytes.len
                     self.submit(t, frame)
                     return Sent.Published
-                None => pass
-        self.enqueue(frame)
+                self.nic.tx_submit(t, 0)
+                self.counters.send_fails += 1
+                Sent.Failed
+            None =>
+                self.counters.send_fails += 1
+                Sent.Failed
 
     # Where the next frame is built: the NIC's TX buffer, so it goes out
     # with no copy, while nothing is queued and one is free; else the
@@ -883,9 +1058,46 @@ impl<N: Nic> NetSvc<N>
         if frame.ptr != t.bytes.ptr
             t.bytes.slice(0, frame.len).copy_from(frame)
             self.counters.tx_copies += 1
+        t.csum_start = self.tx_csum_start
+        t.csum_off = self.tx_csum_off
+        self.tx_csum_start = 0
+        self.tx_csum_off = 0
         self.nic.tx_submit(t, frame.len as u32)
         self.counters.tx_frames += 1
         self.counters.tx_bytes += frame.len as u64
+        self.tx_since_kick += 1
+
+    # One doorbell. The NIC writes a register only when a queue has
+    # something new, and the batch count starts over either way.
+    fn ring_doorbell(self: @&NetSvc<N>)
+        self.nic.tx_kick()
+        self.tx_since_kick = 0
+        self.doorbells += 1
+
+    # The NIC totals for the bulk account. Zeros until a frame moves.
+    pub fn xfer_account(self: @&NetSvc<N>) -> XferAccount
+        XferAccount {
+            rx_frames: self.counters.rx_frames,
+            rx_bytes: self.counters.rx_bytes,
+            tx_frames: self.counters.tx_frames,
+            tx_bytes: self.counters.tx_bytes,
+            tx_copies: self.counters.tx_copies,
+            doorbells: self.doorbells,
+        }
+
+    # Ring when this burst has filled the batch. A shorter one waits.
+    fn kick_batch(self: @&NetSvc<N>)
+        if self.tx_since_kick >= TX_KICK_BATCH
+            self.ring_doorbell()
+
+    # Ring frames the batch has not filled. Quiet when none are waiting.
+    fn kick_tail(self: @&NetSvc<N>)
+        if self.tx_since_kick > 0
+            self.ring_doorbell()
+
+    # Announce a short burst a poll is about to hold across a wait.
+    pub fn flush_doorbell(self: @&NetSvc<N>)
+        self.kick_tail()
 
     # ------------------------------------------------------------------
     # The send side
@@ -1029,26 +1241,69 @@ impl<N: Nic> NetSvc<N>
             match self.nic.rx_poll()
                 Some(f) => self.rx_take(f, now)
                 None => return
+            # The app is parked on another CPU until a notify. The first
+            # frame wakes it, then every STREAM_NOTIFY frames, so the read
+            # overlaps the rest of this burst.
+            if self.rx_batch == 1 or self.rx_batch % STREAM_NOTIFY == 0
+                self.ping_posted()
             if self.rx_batch == RX_BUDGET
                 self.flush_point()
                 if self.rx_flushes == RX_FLUSHES
                     self.rx_more = true
                     return
 
+    # Wake the app for events posted since the previous wake. A missing
+    # notify is bits 0: take_notify sets EVENT_DATA or EVENT_SPACE, both
+    # nonzero, and clears them, so the pass-end notify still sees the tail.
+    fn ping_posted(self: @&NetSvc<N>)
+        if g_app_ping == null
+            return
+        let note: AppNotify = self.take_notify().unwrap_or(AppNotify { handle: 0, bits: 0 })
+        if note.bits == 0
+            return
+        fire_app_ping(note.handle, note.bits)
+
+    # `rx_drain`, timed. A poll that finds nothing is `rx_empty`. Taking a
+    # frame, including the poll that found it, is `rx_frame`. A flush point
+    # between budgets is `tail`. Returns the cycle count after the last read.
+    fn rx_drain_phased(self: @&NetSvc<N>, now: u64, phases: @&PassPhases, mark: fn() -> u64, start: u64) -> u64
+        var t: u64 = start
+        while true
+            match self.nic.rx_poll()
+                Some(f) =>
+                    self.rx_take(f, now)
+                    let done: u64 = mark()
+                    phases.rx_frame +%= (done -% t)
+                    phases.frames +%= 1
+                    t = done
+                None =>
+                    let done: u64 = mark()
+                    phases.rx_empty +%= (done -% t)
+                    phases.empty_peeks +%= 1
+                    return done
+            if self.rx_batch == RX_BUDGET
+                self.flush_point()
+                let flushed: u64 = mark()
+                phases.tail +%= (flushed -% t)
+                t = flushed
+                if self.rx_flushes == RX_FLUSHES
+                    self.rx_more = true
+                    return t
+
     # One frame, parsed where the device wrote it and its buffer released
     # after.
     fn rx_take(self: @&NetSvc<N>, f: RxFrame, now: u64)
         self.counters.rx_frames += 1
         self.counters.rx_bytes += f.bytes.len as u64
-        self.on_frame(f.bytes, now)
+        self.on_frame(f.bytes, f.csum_ok, now)
         self.nic.rx_release(f)
         self.rx_batch += 1
 
     # The replies so far leave: queued frames into free buffers, one
-    # doorbell.
+    # doorbell, and the batch starts over so the tail is not rung twice.
     fn flush_point(self: @&NetSvc<N>)
         self.flush()
-        self.nic.tx_kick()
+        self.ring_doorbell()
         self.rx_batch = 0
         self.rx_flushes += 1
 
@@ -1060,6 +1315,9 @@ impl<N: Nic> NetSvc<N>
     # again and the drain goes on from it, until a poll after an arm finds
     # nothing or the pass reaches its last flush point.
     fn rearm(self: @&NetSvc<N>, now: u64)
+        # A poll holds a short burst. This is the park, so the tail leaves
+        # before the interrupt is armed and netd waits.
+        self.kick_tail()
         while true
             self.nic.irq_arm(self.irq_on())
             self.masked = false
@@ -1067,7 +1325,7 @@ impl<N: Nic> NetSvc<N>
                 let waiting: i64 = self.pend_count
                 self.flush()
                 if self.pend_count < waiting
-                    self.nic.tx_kick()
+                    self.ring_doorbell()
                     continue
             let f: RxFrame = match self.nic.rx_poll()
                 Some(x) => x
@@ -1077,7 +1335,7 @@ impl<N: Nic> NetSvc<N>
             self.rx_take(f, now)
             self.rx_drain(now)
             self.flush()
-            self.nic.tx_kick()
+            self.ring_doorbell()
             if self.rx_more
                 return
 
@@ -1088,14 +1346,14 @@ impl<N: Nic> NetSvc<N>
             return IrqOn.RxAndTx
         IrqOn.Rx
 
-    fn on_frame(self: @&NetSvc<N>, frame: [u8], now: u64)
+    fn on_frame(self: @&NetSvc<N>, frame: [u8], csum_ok: bool, now: u64)
         match eth_demux(frame, self.link.mac)
             Err(_) =>
                 self.counters.rx_drops += 1
             Ok(eth) =>
                 match eth.ethertype
                     EtherType.Arp => self.on_arp(eth.payload, now)
-                    EtherType.Ipv4 => self.on_ipv4(eth, now)
+                    EtherType.Ipv4 => self.on_ipv4(eth, csum_ok, now)
                     EtherType.Ipv6 => self.on_ipv6(eth, now)
 
     fn on_arp(self: @&NetSvc<N>, payload: [u8], now: u64)
@@ -1120,7 +1378,7 @@ impl<N: Nic> NetSvc<N>
                 Ok(len) => self.send_frame(out[0..len])
                 Err(_) => pass
 
-    fn on_ipv4(self: @&NetSvc<N>, eth: EthRx, now: u64)
+    fn on_ipv4(self: @&NetSvc<N>, eth: EthRx, csum_ok: bool, now: u64)
         let cfg = self.dhcp.config()
         let ip = match ipv4_parse(eth.payload, cfg)
             Ok(p) => p
@@ -1130,7 +1388,7 @@ impl<N: Nic> NetSvc<N>
         match ip.protocol
             IpProto.Udp => self.on_udp(ip, now)
             IpProto.Icmp => self.on_icmp(ip, eth.dst, cfg, now)
-            IpProto.Tcp => self.on_tcp(ip, now)
+            IpProto.Tcp => self.on_tcp(ip, csum_ok, now)
 
     fn on_udp(self: @&NetSvc<N>, ip: Ipv4Rx, now: u64)
         let udp = match udp_parse(ip.body, ip.src, ip.dst)
@@ -1266,8 +1524,8 @@ impl<N: Nic> NetSvc<N>
         for a in 0..APP_ATTACH_CAP
             if self.ping_answers_v6(a, src, id, seq, now)
                 var n = packet.len
-                if n > APP_SLOT as i64
-                    n = APP_SLOT as i64
+                if n > FRAME_MAX as i64
+                    n = FRAME_MAX as i64
                 for i in 0..n
                     self.ping_bufs[a][i] = packet[i]
                 self.apps[a].ping_len = n as u32
@@ -1328,8 +1586,9 @@ impl<N: Nic> NetSvc<N>
     # matched connection's actions are sent and posted; a SYN to a live
     # listener opens a passive connection; anything else is answered with
     # RFC 9293's RST.
-    fn on_tcp(self: @&NetSvc<N>, ip: Ipv4Rx, now: u64)
-        let seg = match parse(ip.body, ip.src, ip.dst)
+    fn on_tcp(self: @&NetSvc<N>, ip: Ipv4Rx, csum_ok: bool, now: u64)
+        let parsed = if csum_ok then parse_trusted(ip.body) else parse(ip.body, ip.src, ip.dst)
+        let seg = match parsed
             Ok(s) => s
             Err(e) =>
                 match e
@@ -1350,7 +1609,7 @@ impl<N: Nic> NetSvc<N>
                         # once it has.
                         return
                 if seg.payload.len > 0 or seg.has(TCP_FIN)
-                    if not self.stream_room(i)
+                    if not self.stream_room(i, seg.payload.len)
                         # Not seen, so not acknowledged: the peer sends it again.
                         self.counters.rx_drops += 1
                         return
@@ -1412,6 +1671,11 @@ impl<N: Nic> NetSvc<N>
         self.tcp_slots[slot].accepted = false
         self.tcp_slots[slot].abort = false
         self.tcp_slots[slot].closing = false
+        self.tcp_slots[slot].eof_due = false
+        g_tcp.conn(slot).set_recv_cap(TCP_RCV_CAP)
+        g_tcp.conn(slot).set_send_cap(TCP_RCV_CAP)
+        g_hold_off[slot] = 0
+        g_hold_len[slot] = 0
         self.tcp.note_passive_open()
         # netd has no pre-accept buffer: keep the SYN-ACK's window at zero
         # until APP_ACCEPT has a handle to deliver the peer's bytes under.
@@ -1419,6 +1683,13 @@ impl<N: Nic> NetSvc<N>
         self.cap_window(slot, now)
         let routed: Routed = g_tcp.on_segment(@seg, ip.src, ip.dst, now)
         self.tcp_actions(routed.index, routed.actions, now)
+        # An accept is already waiting and scaling was negotiated: the
+        # SYN-ACK window stays zero, and one following ACK carries the
+        # scaled cap so the peer sends with its next flight instead of
+        # waiting out a zero window.
+        if self.listeners[l].accept_id != 0
+            let preview: Actions = g_tcp.conn(routed.index).preview_scaled_window(now)
+            self.tcp_actions(routed.index, preview, now)
         self.tcp_reap(routed.index)
         true
 
@@ -1472,10 +1743,23 @@ impl<N: Nic> NetSvc<N>
                 return
         let no_mac: MacAddr = [0, 0, 0, 0, 0, 0]
         let frame: [u8] = self.out_buf()
-        match tcp_frame_write(frame, self.link, no_mac, local_ip, remote_ip, @seg)
+        # A jumbo frame cannot sit in the pending queue, which keeps no
+        # checksum hint. Only one whose next hop is already resolved goes
+        # out in place, so only that one may leave the pseudo-header sum
+        # for the device. A short segment, and anything waiting on ARP,
+        # carries the complemented checksum.
+        let frame_len: i64 = TCP_CSUM_START as i64 + seg.header_len() + seg.payload.len
+        let offload: bool = self.nic.tx_csum_offload() and frame_len > FRAME_MAX as i64 and self.arp.lookup(hop, now).is_some()
+        let written = if offload then tcp_frame_write_partial(frame, self.link, no_mac, local_ip, remote_ip, @seg) else tcp_frame_write(frame, self.link, no_mac, local_ip, remote_ip, @seg)
+        match written
             Ok(n) =>
+                if offload
+                    self.tx_csum_start = TCP_CSUM_START
+                    self.tx_csum_off = TCP_CSUM_OFF
                 match self.send_ip(hop, n, now)
-                    Sent.Failed => pass
+                    Sent.Failed =>
+                        self.tx_csum_start = 0
+                        self.tx_csum_off = 0
                     _ => pass
             Err(_) =>
                 self.counters.send_fails += 1
@@ -1501,23 +1785,10 @@ impl<N: Nic> NetSvc<N>
             let c = g_tcp.conn(slot)
             let bytes: [u8] = c.event_data(@e)
             self.tcp.note_bytes_in(bytes.len as u64)
-            # The core hands over a whole in-order run (a gap fill joins
-            # the queued segments behind it); the app takes a slot at a time.
-            let slot_len = APP_SLOT as i64
-            var at: i64 = 0
-            while at < bytes.len
-                var n = bytes.len - at
-                if n > slot_len
-                    n = slot_len
-                let piece = bytes[at..at + n]
-                # Owed replies go ahead of the piece (publish_stream), so
-                # its ring index is known only once they are out.
-                self.post_owed(a)
-                let index = self.apps[a].ev.write
-                self.publish_stream(a, EV_STREAM, 0, e.handle, 0, app_addr_none(), 0, piece)
-                if self.apps[a].live and self.apps[a].ev.write > index
-                    self.note_posted(slot, index, n)
-                at += n
+            # The core hands over a whole in-order run. The ring takes a
+            # slot at a time; what does not fit waits in the hold, in
+            # order, until the app reads.
+            self.deliver_stream(slot, e.handle, bytes)
             return
         if e.kind == EV_CONNECTED
             if self.tcp_slots[slot].req != 0
@@ -1534,7 +1805,13 @@ impl<N: Nic> NetSvc<N>
             self.tcp_slots[slot].req = 0
             self.publish_stream(a, EV_ERROR, id, e.handle, e.status, app_addr_none(), 0, @empty)
             return
-        # EV_EOF, EV_WRITABLE and EV_CLOSED carry no payload.
+        if e.kind == EV_EOF
+            # Bytes already accepted may still sit in the hold. Posting EOF
+            # now would let the app stop and leave them unread.
+            self.tcp_slots[slot].eof_due = true
+            self.release_eof(slot, e.handle)
+            return
+        # EV_WRITABLE and EV_CLOSED carry no payload.
         self.publish_stream(a, e.kind, 0, e.handle, 0, app_addr_none(), 0, @empty)
 
     # A passive connection finished its handshake: satisfy a waiting
@@ -1590,6 +1867,37 @@ impl<N: Nic> NetSvc<N>
                 return
         self.apps[a].ev = ev
 
+    # Stage one stream event. The peer does not see it until commit_events:
+    # a burst of pieces is one write_idx store, not one per slot.
+    fn stage_stream(
+        self: @&NetSvc<N>,
+        a: i64, kind: u16, id: u32, handle: u32,
+        status: i16, addr: AppAddr, port: u16, body: [u8]
+    ) -> bool
+        var ev = self.apps[a].ev
+        let r = ev.stage(kind, id, handle, port, status, addr, body)
+        self.apps[a].ev = ev
+        match r
+            AppPublish.Done =>
+                self.apps[a].posted += 1
+                self.app_moves += 1
+                true
+            AppPublish.Full => false
+            AppPublish.BadLength =>
+                self.apps[a].counters.ev_drops += 1
+                false
+            AppPublish.Close(_) =>
+                self.close_app(a)
+                true
+
+    # Store write_idx for the slots stage_stream wrote since the last commit.
+    fn commit_events(self: @&NetSvc<N>, a: i64)
+        if a < 0 or not self.apps[a].live
+            return
+        var ev = self.apps[a].ev
+        ev.commit()
+        self.apps[a].ev = ev
+
     # The connection slot attachment `a` holds for stream `handle`.
     fn tcp_slot(self: @NetSvc<N>, a: i64, handle: u32) -> Option<i64>
         for i in 0..MAX_CONN
@@ -1610,15 +1918,160 @@ impl<N: Nic> NetSvc<N>
     pub fn tcp_live_connections(self: @NetSvc<N>) -> i64
         g_tcp.count()
 
-    # True when connection `slot`'s attachment has event slots for a
-    # received segment's worst case (STREAM_EVENT_RESERVE).
-    fn stream_room(self: @NetSvc<N>, slot: i64) -> bool
+    # True when connection `slot` can store one received segment of
+    # `nbytes` (0 is a bare FIN): the ring has room for a jumbo delivery,
+    # or the hold can take this segment. A smaller reserve would acknowledge
+    # a jumbo run and then drop its tail.
+    fn stream_room(self: @NetSvc<N>, slot: i64, nbytes: i64) -> bool
         let a: i64 = self.tcp_slots[slot].att
         if a < 0 or not self.apps[a].live
             return true                  # no app to post to: nothing can overflow
+        let free: u64 = match self.apps[a].ev.used()
+            Ok(used) => APP_DEPTH - used
+            Err(_) => return false
+        if free >= STREAM_EVENT_RESERVE
+            return true
+        if nbytes <= 0
+            return free >= 1
+        TCP_HOLD - g_hold_len[slot] >= nbytes
+
+    # Copy `bytes` onto connection `slot`'s hold. The caller has already
+    # checked that they fit.
+    fn hold_append(self: @&NetSvc<N>, slot: i64, bytes: [u8])
+        let n = bytes.len
+        if n <= 0 or n > TCP_HOLD - g_hold_len[slot]
+            return
+        let base = slot * TCP_HOLD
+        var at = g_hold_off[slot] + g_hold_len[slot]
+        if at >= TCP_HOLD
+            at = at - TCP_HOLD
+        let hold: [u8] = @g_hold_buf
+        if at + n <= TCP_HOLD
+            move_bytes(hold.ptr + (base + at), bytes.ptr, n)
+        else
+            let first = TCP_HOLD - at
+            move_bytes(hold.ptr + (base + at), bytes.ptr, first)
+            move_bytes(hold.ptr + base, bytes.ptr + first, n - first)
+        g_hold_len[slot] = g_hold_len[slot] + n
+
+    # Post one stream piece. False when the ring cannot take it; the
+    # caller keeps those bytes in the hold.
+    fn post_stream_piece(self: @&NetSvc<N>, slot: i64, handle: u32, piece: [u8]) -> bool
+        let a: i64 = self.tcp_slots[slot].att
+        if a < 0 or not self.apps[a].live
+            return true
+        if self.tcp_slots[slot].posted_count >= TCP_POSTED_ROW
+            return false
+        # Owed replies commit on their own. Call that only when nothing
+        # is staged, so those replies stay ahead of the bytes.
+        if self.apps[a].ev.staged == 0
+            self.post_owed(a)
+        if not self.apps[a].live
+            return true
         match self.apps[a].ev.used()
-            Ok(used) => APP_DEPTH - used >= STREAM_EVENT_RESERVE
-            Err(_) => false
+            Ok(used) =>
+                if used + self.apps[a].ev.staged + 1 >= APP_DEPTH
+                    return false
+            Err(_) => return false
+        let index = self.apps[a].ev.cursor()
+        if not self.stage_stream(a, EV_STREAM, 0, handle, 0, app_addr_none(), 0, piece)
+            return false
+        if not self.apps[a].live
+            return true
+        if self.apps[a].ev.cursor() > index
+            self.note_posted(slot, index, piece.len)
+            return true
+        false
+
+    # Give `bytes` to the app, holding whatever the ring does not take,
+    # then post any held prefix that now fits.
+    fn deliver_stream(self: @&NetSvc<N>, slot: i64, handle: u32, bytes: [u8])
+        if g_hold_len[slot] > 0
+            self.hold_append(slot, bytes)
+        else
+            let slot_len = APP_SLOT as i64
+            var at: i64 = 0
+            while at < bytes.len
+                var n = bytes.len - at
+                if n > slot_len
+                    n = slot_len
+                let piece = bytes[at..at + n]
+                if not self.post_stream_piece(slot, handle, piece)
+                    self.hold_append(slot, bytes[at..bytes.len])
+                    break
+                at += n
+        self.flush_hold(slot, handle)
+
+    # A wrapped hold is not one span. Copy that one piece, then post it.
+    fn post_wrapped_hold(self: @&NetSvc<N>, slot: i64, handle: u32, base: i64, off: i64, n: i64) -> bool
+        var chunk: [32768]u8 = [0; 32768]   # one APP_SLOT, for a hold that wraps
+        let stored: [u8] = @chunk
+        let hold: [u8] = @g_hold_buf
+        let first = TCP_HOLD - off
+        move_bytes(stored.ptr, hold.ptr + (base + off), first)
+        move_bytes(stored.ptr + first, hold.ptr + base, n - first)
+        self.post_stream_piece(slot, handle, stored[0..n])
+
+    # Move held bytes onto the ring, oldest first, while a slot is free.
+    # A contiguous piece is posted from the hold; only a wrap is staged aside.
+    fn flush_hold(self: @&NetSvc<N>, slot: i64, handle: u32)
+        let a = self.tcp_slots[slot].att
+        while g_hold_len[slot] > 0
+            var n = g_hold_len[slot]
+            if n > APP_SLOT as i64
+                n = APP_SLOT as i64
+            let base = slot * TCP_HOLD
+            let off = g_hold_off[slot]
+            if off + n <= TCP_HOLD
+                let hold: [u8] = @g_hold_buf
+                let piece: [u8] = hold[(base + off)..(base + off + n)]
+                if not self.post_stream_piece(slot, handle, piece)
+                    self.commit_events(a)
+                    return
+            else if not self.post_wrapped_hold(slot, handle, base, off, n)
+                self.commit_events(a)
+                return
+            var next = off + n
+            if next >= TCP_HOLD
+                next = next - TCP_HOLD
+            g_hold_off[slot] = next
+            g_hold_len[slot] = g_hold_len[slot] - n
+        # One write_idx store makes the staged bytes visible, then a deferred FIN.
+        self.commit_events(a)
+        self.release_eof(slot, handle)
+
+    # Post a deferred peer FIN once its bytes are on the ring ahead of it.
+    fn release_eof(self: @&NetSvc<N>, slot: i64, handle: u32)
+        if not self.tcp_slots[slot].eof_due
+            return
+        if g_hold_len[slot] > 0
+            return
+        let a: i64 = self.tcp_slots[slot].att
+        if a < 0 or not self.apps[a].live
+            self.tcp_slots[slot].eof_due = false
+            return
+        match self.apps[a].ev.used()
+            Ok(used) =>
+                if used >= APP_DEPTH
+                    return
+            Err(_) => return
+        let index = self.apps[a].ev.write
+        let empty: [0]u8 = []
+        self.publish_stream(a, EV_EOF, 0, handle, 0, app_addr_none(), 0, @empty)
+        if not self.apps[a].live or self.apps[a].ev.write > index
+            self.tcp_slots[slot].eof_due = false
+
+    # Every connection that is holding stream bytes the ring can now take,
+    # and every deferred FIN whose bytes are already posted.
+    fn flush_holds(self: @&NetSvc<N>)
+        for i in 0..MAX_CONN
+            if not g_tcp.is_used(i)
+                continue
+            let handle = g_tcp.conn(i).handle
+            if g_hold_len[i] > 0
+                self.flush_hold(i, handle)
+            else if self.tcp_slots[i].eof_due
+                self.release_eof(i, handle)
 
     # Remember that the stream event at ring `index` carried `bytes` of
     # connection `slot`.
@@ -1627,7 +2080,7 @@ impl<N: Nic> NetSvc<N>
         if count >= TCP_POSTED_ROW
             return                       # the ring holds no more unread events
         let at = slot * TCP_POSTED_ROW + (self.tcp_slots[slot].posted_head + count) % TCP_POSTED_ROW
-        self.tcp_posted[at] = Posted { index: index, bytes: bytes }
+        g_tcp_posted[at] = Posted { index: index, bytes: bytes }
         self.tcp_slots[slot].posted_count = count + 1
 
     # Return to each connection's window the bytes of the stream events
@@ -1646,7 +2099,7 @@ impl<N: Nic> NetSvc<N>
             var bytes: i64 = 0
             while self.tcp_slots[slot].posted_count > 0
                 let head = self.tcp_slots[slot].posted_head
-                let p = self.tcp_posted[slot * TCP_POSTED_ROW + head]
+                let p = g_tcp_posted[slot * TCP_POSTED_ROW + head]
                 if p.index >= read
                     break
                 bytes += p.bytes
@@ -1669,10 +2122,13 @@ impl<N: Nic> NetSvc<N>
         self.tcp_slots[slot].accepted = false
         self.tcp_slots[slot].abort = false
         self.tcp_slots[slot].closing = false
+        self.tcp_slots[slot].eof_due = false
         self.tcp_slots[slot].pend_at = 0
         self.tcp_slots[slot].pend_len = 0
         self.tcp_slots[slot].posted_head = 0
         self.tcp_slots[slot].posted_count = 0
+        g_hold_off[slot] = 0
+        g_hold_len[slot] = 0
         self.tcp.note_closed()
 
     # Bound every stream's advertised window by what its app's event ring
@@ -1692,22 +2148,13 @@ impl<N: Nic> NetSvc<N>
             let acts: Actions = g_tcp.conn(slot).set_rx_window_cap(self.tcp_rx_cap(a), now)
             self.tcp_actions(slot, acts, now)
 
-    # The bytes an app's event ring can still take, one MSS per free slot
-    # with a couple of slots held back for control events (a window update
-    # or the peer's FIN) so a data burst cannot crowd them out.
+    # The receive cap negotiated for this attachment's streams. The hold
+    # stores what the ring cannot, so the cap is not the ring's free space.
+    # A dead attachment advertises nothing.
     fn tcp_rx_cap(self: @&NetSvc<N>, a: i64) -> i64
-        let used: u64 = match self.apps[a].ev.used()
-            Ok(n) => n
-            Err(_) => APP_DEPTH
-        let free: u64 = if used + APP_RING_RESERVE < APP_DEPTH
-            APP_DEPTH - used - APP_RING_RESERVE
-        else
-            0
-        let bytes: u64 = free * OUR_MSS as u64
-        if bytes > RCV_CAP_MAX as u64
-            RCV_CAP_MAX
-        else
-            bytes as i64
+        if a < 0 or not self.apps[a].live
+            return 0
+        TCP_RCV_CAP
 
     # Every connection's due timers, a pending write's retry, and the
     # reset of an attachment that went away.
@@ -1739,6 +2186,44 @@ impl<N: Nic> NetSvc<N>
                         self.tcp_actions(i, acts, now)
                     self.tcp_slots[i].closing = false
                 self.tcp_reap(i)
+
+    # Queued data for every synchronized connection. One call emits at most
+    # MAX_REPLIES segments; this repeats while a transmit buffer is free,
+    # so the rest of the window leaves in this pass and one doorbell covers
+    # the burst. A segment is not committed once no buffer remains: the
+    # pending queue cannot hold a jumbo frame, and a failed send is silent
+    # until the retransmission timeout.
+    fn tcp_pump(self: @&NetSvc<N>, now: u64)
+        for i in 0..MAX_CONN
+            if g_tcp.is_used(i) and g_tcp.conn(i).is_synchronized()
+                self.pump_one(i, now)
+
+    # Transmit buffers a segment can be built into: free ones, plus a buffer
+    # already held for the frame being built.
+    fn tx_room(self: @&NetSvc<N>) -> i64
+        var room = self.nic.tx_free()
+        if self.tx_held.is_some()
+            room += 1
+        room
+
+    fn pump_one(self: @&NetSvc<N>, slot: i64, now: u64)
+        var passes: i64 = 0
+        while passes < PUMP_PASSES
+            # Nothing queued: do not ask the NIC. tx_free reclaims and
+            # scans every transmit buffer, and a poll does that once per pass.
+            if not g_tcp.conn(slot).may_emit()
+                break
+            let room = self.tx_room()
+            if room <= 0
+                break
+            var budget = room
+            if budget > MAX_REPLIES
+                budget = MAX_REPLIES
+            let acts: Actions = g_tcp.conn(slot).pump_within(now, budget)
+            if acts.reply_count == 0
+                break
+            self.tcp_actions(slot, acts, now)
+            passes += 1
 
     # Feed a connection's unaccepted APP_WRITE tail while its send buffer
     # has room; the remainder stays for the next ACK or timer.
@@ -1795,6 +2280,11 @@ impl<N: Nic> NetSvc<N>
         self.tcp_slots[slot].accepted = true
         self.tcp_slots[slot].abort = false
         self.tcp_slots[slot].closing = false
+        self.tcp_slots[slot].eof_due = false
+        g_tcp.conn(slot).set_recv_cap(TCP_RCV_CAP)
+        g_tcp.conn(slot).set_send_cap(TCP_RCV_CAP)
+        g_hold_off[slot] = 0
+        g_hold_len[slot] = 0
         self.tcp.note_active_open()
         let acts: Actions = g_tcp.conn(slot).on_app(AppCommand.Connect, now)
         self.tcp_actions(slot, acts, now)
@@ -1809,21 +2299,42 @@ impl<N: Nic> NetSvc<N>
                 self.owe(a, EV_ERROR, id, handle, 0, APP_EBADF)
                 return
         # drain took this request only once write_waits saw no tail left.
+        # Queue only. This pass's pump segments the run, so a short first
+        # write is not sent before the writes behind it arrive.
         let buf: [u8] = @self.req_buf
-        let bytes: [u8] = buf[0..len as i64]
-        let acts: Actions = g_tcp.conn(slot).on_app(AppCommand.Write(bytes), now)
-        let accepted: i64 = acts.accepted
+        if self.tcp_accept_write(a, id, handle, buf[0..len as i64])
+            pass
+
+    # Queue `bytes` on `handle`. What does not fit stays in the one pending
+    # tail, which holds one request slot. A longer write stays on the ring
+    # until the send buffer can take all of it: false tells the caller not
+    # to release the slot. True when the slot may be released, including a
+    # bad handle. The caller has already checked that the tail was empty.
+    fn tcp_accept_write(self: @&NetSvc<N>, a: i64, id: u32, handle: u32, bytes: [u8]) -> bool
+        let slot = match self.tcp_slot(a, handle)
+            Some(s) => s
+            None =>
+                self.owe(a, EV_ERROR, id, handle, 0, APP_EBADF)
+                return true
+        if bytes.len > TCP_PEND_ROW and g_tcp.conn(slot).send_free() < bytes.len
+            # The send side is finished. The tail cannot hold this write,
+            # and leaving it at the head of the ring would pin every
+            # request behind it.
+            if not g_tcp.conn(slot).accepting_writes()
+                return true
+            return false
+        let accepted: i64 = g_tcp.conn(slot).queue_write(bytes)
         if accepted > 0
             self.tcp.note_bytes_out(accepted as u64)
-        self.tcp_actions(slot, acts, now)
-        if accepted < len as i64
+        if accepted < bytes.len
+            let rest: i64 = bytes.len - accepted
             let base: i64 = slot * TCP_PEND_ROW
-            let rest: i64 = len as i64 - accepted
-            for i in 0..rest
-                self.tcp_pend[base + i] = bytes[accepted + i]
+            let pend: [u8] = @self.tcp_pend
+            move_bytes(pend.ptr + base, bytes.ptr + accepted, rest)
             self.tcp_slots[slot].pend_at = 0
             self.tcp_slots[slot].pend_len = rest as u32
         self.tcp_reap(slot)
+        true
 
     fn tcp_shutdown(self: @&NetSvc<N>, a: i64, id: u32, handle: u32, now: u64)
         let slot = match self.tcp_slot(a, handle)
@@ -1981,8 +2492,8 @@ impl<N: Nic> NetSvc<N>
         for a in 0..APP_ATTACH_CAP
             if self.ping_answers(a, src, msg, now)
                 var n = msg.body.len
-                if n > APP_SLOT as i64
-                    n = APP_SLOT as i64
+                if n > FRAME_MAX as i64
+                    n = FRAME_MAX as i64
                 for i in 0..n
                     self.ping_bufs[a][i] = msg.body[i]
                 self.apps[a].ping_len = n as u32
@@ -2133,19 +2644,28 @@ impl<N: Nic> NetSvc<N>
             PingState.Replied => self.apps[a].owed_count
             PingState.Idle => self.apps[a].owed_count
 
-    # Take up to APP_DEPTH requests of attachment `a`. Stops while its
+    # Take up to APP_REQ_DEPTH requests of attachment `a`. Stops while its
     # owed replies fill OWED_CAP (the app is not reading events), and at
     # an APP_WRITE its stream cannot take yet: libnet counted those bytes
     # written when it published them, so the request waits in the ring
-    # until an ACK makes room.
+    # until an ACK makes room. read_idx is stored every READ_IDX_BATCH
+    # slots and once more for a short tail, against the write_idx loaded
+    # at the start of the pass.
     fn drain(self: @&NetSvc<N>, a: i64, now: u64)
+        if not self.apps[a].live
+            return
+        var req = self.apps[a].req
+        let write = req.published_write()
+        self.drain_seen(a, now, @&req, write)
+        req.flush_read()
+        self.apps[a].req = req
+
+    fn drain_seen(self: @&NetSvc<N>, a: i64, now: u64, req: @&AppConsumer, write: u64)
         var n: u64 = 0
-        while n < APP_DEPTH
+        while n < APP_REQ_DEPTH
             if not self.apps[a].live or self.owed_load(a) >= OWED_CAP
                 return
-            # The consumer is copied out and back: one private read_idx.
-            var req = self.apps[a].req
-            let polled = req.poll()
+            let polled = req.poll_at(write)
             let d = match polled
                 AppPoll.Ready(desc) => desc
                 AppPoll.Empty => return
@@ -2154,13 +2674,36 @@ impl<N: Nic> NetSvc<N>
                     return
             if self.write_waits(a, d, now)
                 return
-            let took = req.take(d, @&self.req_buf)
-            self.apps[a].req = req
+            # A stream write is queued straight from the slot. take() would
+            # copy it into req_buf first. What the send buffer cannot hold
+            # goes in the one-slot tail and the slot is released, so the app
+            # is woken. A second slot waits while that tail is still occupied.
+            if d.kind == APP_WRITE and d.length != 0
+                let view = req.payload(d)
+                if view.len == d.length as i64
+                    if not self.tcp_accept_write(a, d.id, d.handle, view)
+                        return
+                    self.apps[a].counters.requests += 1
+                    req.release()
+                    self.apps[a].taken += 1
+                    self.app_moves += 1
+                    n += 1
+                    continue
+            var oversize = false
+            let took = match req.take(d, @&self.req_buf)
+                AppTake.TooLong =>
+                    oversize = true
+                    AppTake.TooLong
+                other => other
+            if oversize
+                req.consume()
             self.apps[a].taken += 1
             self.app_moves += 1
             match took
                 AppTake.Desc(desc, len) => self.dispatch(a, desc, len, now)
                 AppTake.Rejected(_) =>
+                    self.apps[a].counters.rejects += 1
+                AppTake.TooLong =>
                     self.apps[a].counters.rejects += 1
                 AppTake.Close(_) =>
                     self.close_app(a)

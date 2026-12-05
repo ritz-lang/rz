@@ -183,10 +183,15 @@ def test_finished_aps_stay_alive_for_the_ap_call_ipi():
     assert enter.index("disable_interrupts()") < enter.index("sched_make_idle(cpu)") < enter.index("sched_switch(")
     idle = _body(sched, "sched_idle_main")
     assert "while true" in idle
-    order = [idle.index(s) for s in ("cpu_idle_begin()", "proc_pick_next()",
-                                     "cpu_idle_cancel()", "sched_switch_to(next)",
-                                     "mbox_has_work(cpu)", "mbox_drain()", "cpu_idle_sleep()")]
+    # Announce, then recheck (idle_take polls idle_ready), then sleep on a miss.
+    order = [idle.index(s) for s in ("cpu_idle_begin()", "idle_take(cpu)", "cpu_idle_sleep()")]
     assert order == sorted(order), idle
+    assert "idle_ready(cpu)" in _body(sched, "idle_take")
+    ready = _body(sched, "idle_ready")
+    order = [ready.index(s) for s in ("proc_pick_next()", "cpu_idle_cancel()",
+                                      "sched_switch_to(next)", "mbox_has_work(cpu)",
+                                      "mbox_drain()")]
+    assert order == sorted(order), ready
     run = _body(smp, "smp_ap_run")
     assert "kstack_set_current(cpu_stack_top(cpu_idx, CPU_IST1))" in run
     handler = _body(smp, "sys_smp_test_handler")

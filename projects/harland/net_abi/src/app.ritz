@@ -13,26 +13,46 @@
 # region table and test/test_layout.ritz carry the same numbers. The bytes
 # are the contract, so this module imports nothing.
 
-# Ring depth: a power of two, so the slot is seq & APP_DEPTH_MASK.
-pub const APP_DEPTH: u64 = 32
+# Event ring: a power of two, so the slot is seq & APP_DEPTH_MASK.
+# 128 slots of APP_SLOT is one 4 MiB receive cap. One received TCP
+# segment fits in one slot, so a bulk stream is not sixteen descriptor
+# operations per segment. APP_DEPTH and APP_SLOT name this ring.
+pub const APP_DEPTH: u64 = 128
 pub const APP_DEPTH_MASK: u64 = APP_DEPTH - 1
+pub const APP_EV_DEPTH: u64 = APP_DEPTH
+pub const APP_EV_DEPTH_MASK: u64 = APP_DEPTH_MASK
 
-# One payload slot: FRAME_MAX, so one datagram fits in one slot and the
-# published MTU still caps the packet.
-pub const APP_SLOT: u64 = 2048
+# One event payload: a jumbo TCP payload (the receive arena, 32768).
+# A datagram is still capped by the link MTU and FRAME_MAX; the slot is
+# larger than a frame so the stream path is not cut at the frame size.
+pub const APP_SLOT: u64 = 32768
+pub const APP_EV_SLOT: u64 = APP_SLOT
 
-# Each arena is a fixed 64 KiB block; APP_DEPTH slots use all of it.
-pub const APP_ARENA_SIZE: u64 = 0x10000
+# Request ring: 2048-byte writes, deep enough that 4 MiB publishes
+# without parking. The product matches the event arena, so the region
+# offsets do not move.
+pub const APP_REQ_DEPTH: u64 = 2048
+pub const APP_REQ_DEPTH_MASK: u64 = APP_REQ_DEPTH - 1
+pub const APP_REQ_SLOT: u64 = 2048
 
-# The region. Both controls share page 0.
+# Entries one descriptor block holds. The request ring uses all of them.
+# The event ring uses the first APP_DEPTH.
+pub const APP_DESC_CAP: u64 = 2048
+
+# Each arena holds every slot of its ring. Both products are 4 MiB.
+pub const APP_ARENA_SIZE: u64 = 0x400000
+
+# The region. Both controls share page 0. The descriptor blocks stay at
+# these page-aligned offsets, so the arenas and the kernel's exchange
+# object do not move.
 pub const APP_REQ_CTRL_OFF: u64 = 0x0000     # request SpscCtrl; app stores write_idx
 pub const APP_EV_CTRL_OFF: u64 = 0x0100      # event SpscCtrl; service stores write_idx
 pub const APP_UNUSED_OFF: u64 = 0x0200       # unused, to 0x1000
-pub const APP_REQ_DESC_OFF: u64 = 0x1000     # request AppDesc[APP_DEPTH], page 1
-pub const APP_EV_DESC_OFF: u64 = 0x2000      # event AppDesc[APP_DEPTH], page 2
-pub const APP_REQ_ARENA_OFF: u64 = 0x3000    # request arena, APP_ARENA_SIZE bytes
-pub const APP_EV_ARENA_OFF: u64 = 0x13000    # event arena, APP_ARENA_SIZE bytes
-pub const APP_REGION_SIZE: u64 = 0x23000
+pub const APP_REQ_DESC_OFF: u64 = 0x1000     # request AppDesc[APP_DESC_CAP]
+pub const APP_EV_DESC_OFF: u64 = 0x1B000     # event AppDesc[APP_DESC_CAP]
+pub const APP_REQ_ARENA_OFF: u64 = 0x35000   # request arena, APP_ARENA_SIZE bytes
+pub const APP_EV_ARENA_OFF: u64 = 0x435000   # event arena, APP_ARENA_SIZE bytes
+pub const APP_REGION_SIZE: u64 = 0x835000    # 2101 pages
 
 # The wake words: SpscCtrl.wake (0x80) inside each control block.
 pub const APP_REQ_WAKE_OFF: u64 = 0x0080
@@ -141,9 +161,9 @@ impl AppKeepalive
         w
 
 # One request or event slot. A reader copies it once into private memory,
-# validates the copy (flags == APP_F_NONE, _pad == 0, length <= APP_SLOT,
-# arena_off == (seq & APP_DEPTH_MASK) * APP_SLOT) and copies the payload
-# using only that copy's length and arena_off. Little-endian.
+# validates the copy (flags == APP_F_NONE, _pad == 0, length <= that
+# ring's slot, arena_off == (seq & (depth - 1)) * slot) and copies the
+# payload using only that copy's length and arena_off. Little-endian.
 pub struct AppDesc
     kind: u16                        # APP_* in a request, EV_* in an event
     flags: u16                       # APP_F_*
@@ -155,6 +175,6 @@ pub struct AppDesc
     _af: [3]u8                       # must be 0
     addr: [16]u8                     # the family's wire address, zero-filled
     scope_id: u32                    # IPv6 link-local interface index, else 0
-    length: u32                      # payload bytes, 0..=APP_SLOT
+    length: u32                      # payload bytes, 0..=the ring's slot
     arena_off: u32                   # byte offset of the slot in its arena
     _pad: u32                        # must be 0

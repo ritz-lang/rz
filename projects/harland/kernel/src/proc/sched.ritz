@@ -31,11 +31,11 @@
 # parks nobody (waitq_can_park), and a blocked or exited process's stack is
 # never the one the CPU idles on. Its loop is the handshake with every
 # waker and mailbox producer (sync/idle.ritz): announce idle with a locked
-# op, re-check for a runnable process or a mailbox message, and only then
-# sti;hlt. A kick sent after the announce is held while IF=0 and wakes the
-# hlt, so no wake-up is lost. Until sched_start has made it (boot
-# self-tests that block before the scheduler runs) sched_block idles in
-# place as before.
+# op, re-check for a runnable process or a mailbox message for a short
+# while, and only then sti;hlt. A kick sent after the announce is held
+# while IF=0 and wakes the hlt, so no wake-up is lost. Until sched_start
+# has made it (boot self-tests that block before the scheduler runs)
+# sched_block idles in place as before.
 #
 # Per CPU: the counters and `running` are each CPU's own (SMP_USER.md §2
 # inventory), summed for the reports. Each CPU runs the processes on it
@@ -55,7 +55,8 @@
 # other CPU pick it, so only one CPU holds its stack and space at a time.
 
 import klog { klog, klog_dec }
-import io { sti_hlt, disable_interrupts, enable_interrupts, interrupts_enabled, rdtsc }
+import io { sti_hlt, disable_interrupts, enable_interrupts, interrupts_enabled, rdtsc, cpu_pause }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import mm.vmm { vmm_switch_pml4, vmm_get_current_pml4, vmm_load_kernel_pml4 }
 import arch.x86_64.gdt { gdt_set_kernel_stack_cpu }
 import arch.x86_64.percpu { cpu_index, cpu_stack_top, CPU_IDLE }
@@ -77,6 +78,11 @@ extern fn kstack_set_current(top: u64)
 # Timer interrupts a second: a process runs at most 10 ms before the next
 # runnable one gets the CPU.
 pub const SCHED_HZ: u64 = 100
+
+# How long an idle CPU looks for work before it halts. The look keeps
+# IF=0, so a kick that arrives during it stays pending, and the runnable
+# word is visible without waiting for the halt to be unwound.
+const IDLE_POLL_US: u64 = 2000
 
 # isr_stubs.s's InterruptFrame: 15 GPRs (r15 first), vector, error code,
 # RIP, CS, RFLAGS, RSP, SS.
@@ -183,9 +189,10 @@ fn sched_switch_to(next: i32)
     sched_counts[cpu].switches = sched_counts[cpu].switches + 1
     sched_switch(save_at, p.ksp)
 
-# The idle context's loop: the CPU-level sleep of SMP_USER.md §4, step for
-# step as test/test_smp_proto.ritz models it. IF=0 throughout but for the
-# hlt. Entered by the first switch onto the idle context; never returns.
+# The idle context's loop: the CPU-level sleep of SMP_USER.md §4. IF=0
+# throughout but for the hlt. The re-check repeats for IDLE_POLL_US; one
+# look of it is the handshake test/test_smp_proto.ritz models. Entered by
+# the first switch onto the idle context; never returns.
 fn sched_idle_main()
     let cpu: i32 = cpu_index()
     while true
@@ -199,20 +206,39 @@ fn sched_idle_main()
             shm_detach_expired()
         # idle.announce: a locked xchg of this CPU's idle flag to 1.
         cpu_idle_begin()
-        # idle.recheck: a runnable process, or a mailbox message, after the
-        # announce. A waker's CAS before our re-check is seen here; one
-        # after it reads the flag and kicks.
-        let next: i32 = proc_pick_next()
-        if next >= 0
-            cpu_idle_cancel()
-            sched_switch_to(next)
-        else if mbox_has_work(cpu)
-            cpu_idle_cancel()
-            mbox_drain()
-        else
+        # idle.recheck, repeated until IDLE_POLL_US. A waker's CAS before a
+        # look is seen here; one after it reads the flag and kicks. The
+        # kick stays pending (IF=0) until the halt below.
+        if not idle_take(cpu)
             # idle.sleep: sti;hlt. A kick held pending since the announce
             # ends the hlt at once.
             cpu_idle_sleep()
+
+# True when this CPU found a process or a mailbox message and took it.
+# The idle flag is already set. A miss leaves it set for the halt.
+fn idle_take(cpu: i32) -> bool
+    if idle_ready(cpu)
+        return true
+    let until: u64 = deadline_after_us(IDLE_POLL_US)
+    while not deadline_passed(until)
+        if idle_ready(cpu)
+            return true
+        cpu_pause()
+    false
+
+# idle.recheck: a runnable process, or a mailbox message. Takes it and
+# clears the idle flag. A miss leaves the flag set.
+fn idle_ready(cpu: i32) -> bool
+    let next: i32 = proc_pick_next()
+    if next >= 0
+        cpu_idle_cancel()
+        sched_switch_to(next)
+        return true
+    if mbox_has_work(cpu)
+        cpu_idle_cancel()
+        mbox_drain()
+        return true
+    false
 
 # On the idle context, after the process in sched_move_slot left this CPU
 # for sched_move_to: this CPU drops its address space, then publishes the

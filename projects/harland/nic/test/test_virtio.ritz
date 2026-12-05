@@ -10,28 +10,36 @@
 # the CPU addresses, so a mix-up of the two names no buffer.
 
 import driver_abi.boot { DriverBoot, DriverWindow, DRIVER_BOOT_MAGIC, VIRTIO_WINDOW_COMMON, VIRTIO_WINDOW_NOTIFY, VIRTIO_WINDOW_ISR, VIRTIO_WINDOW_DEVICE }
+import driver_abi.dma { DMA_ALLOC_MAX }
 import driver_abi.frame_ring { FRAME_MAX }
-import driver_abi.link { NetInfo, NETINFO_MTU_MAX, NETDEV_TYPE_VIRTIO, ETH_HEADER_LEN }
+import driver_abi.link { NetInfo, NETDEV_TYPE_VIRTIO, ETH_HEADER_LEN }
 import virtio_abi.virtq { Virtqueue, VringDesc, VringUsed, VringAvail, vq_get_desc }
 import nic.nic { Nic, IrqOn, RxFrame, TxFrame, DmaRun }
-import nic.virtio { VirtioNic, VirtioDma, Pool, RxBad, BootBad, BootWindows, VNET_HDR_LEGACY, VNET_HDR_V1, VNET_BUF_SIZE, RX_BUFFERS, TX_BUFFERS, vnet_hdr_len, rx_frame, net_info, boot_windows, pool_index_of, pool_buf_iova, virtio_pool_bytes }
+import nic.virtio { VirtioNic, VirtioDma, Pool, RxBad, BootBad, BootWindows, VNET_HDR_LEGACY, VNET_HDR_V1, VNET_BUF_SIZE, RX_BUFFERS, TX_BUFFERS, POOL_RUN_BUFFERS, POOL_RUNS, vnet_hdr_len, rx_frame, net_info, boot_windows, pool_index_of, pool_buf_iova, pool_cpu, virtio_pool_bytes, VIRTIO_NET_F_CSUM, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_F_DATA_VALID }
 
 # ---------------------------------------------------------------------------
 # The fake device
 # ---------------------------------------------------------------------------
 
-const QNUM: u16 = 64
+const QNUM: u16 = 256
 const RX_RING_IOVA: u64 = 0x10000000
 const TX_RING_IOVA: u64 = 0x10010000
 const RX_POOL_IOVA: u64 = 0x20000000
 const TX_POOL_IOVA: u64 = 0x30000000
+# The second run is not adjacent to the first. One run is 4 MiB, so an
+# adjacent run would start 0x400000 later; this sits 16 MiB apart.
+const RX_RUN1_IOVA: u64 = 0x21000000
+const TX_RUN1_IOVA: u64 = 0x31000000
 
-# Ring memory for two QNUM queues (two pages each is plenty), u64s so it
-# is 8-aligned; and the pools.
-var g_rx_ring: [2 * 4096 / 8]u64
-var g_tx_ring: [2 * 4096 / 8]u64
-var g_rx_pool: [32 * 2112 / 8]u64
-var g_tx_pool: [32 * 2112 / 8]u64
+# Ring memory for two QNUM queues. virtq_ring_bytes(256) is 10246, so
+# four pages cover it. Pools match RX_BUFFERS and TX_BUFFERS. u64s so the
+# runs are 8-aligned.
+var g_rx_ring: [16384 / 8]u64
+var g_tx_ring: [16384 / 8]u64
+# 256 buffers of VNET_BUF_SIZE (32768). A shorter array makes a later
+# buffer's address fall outside this run.
+var g_rx_pool: [256 * 32768 / 8]u64
+var g_tx_pool: [256 * 32768 / 8]u64
 var g_nic: VirtioNic
 
 fn mac() -> [6]u8
@@ -39,10 +47,13 @@ fn mac() -> [6]u8
 
 # A NIC over zeroed rings, every RX buffer posted.
 fn fresh() -> @&VirtioNic
-    for i in 0..2 * 4096 / 8
+    for i in 0..16384 / 8
         g_rx_ring[i] = 0
         g_tx_ring[i] = 0
-    let dma = VirtioDma { rx_ring: DmaRun { virt: @g_rx_ring as u64, iova: RX_RING_IOVA }, tx_ring: DmaRun { virt: @g_tx_ring as u64, iova: TX_RING_IOVA }, rx_pool: DmaRun { virt: @g_rx_pool as u64, iova: RX_POOL_IOVA }, tx_pool: DmaRun { virt: @g_tx_pool as u64, iova: TX_POOL_IOVA } }
+    let bytes: u64 = (POOL_RUN_BUFFERS as u64) * VNET_BUF_SIZE
+    let rx_base: u64 = @g_rx_pool as u64
+    let tx_base: u64 = @g_tx_pool as u64
+    let dma = VirtioDma { rx_ring: DmaRun { virt: @g_rx_ring as u64, iova: RX_RING_IOVA }, tx_ring: DmaRun { virt: @g_tx_ring as u64, iova: TX_RING_IOVA }, rx_pool: [DmaRun { virt: rx_base, iova: RX_POOL_IOVA }, DmaRun { virt: rx_base + bytes, iova: RX_RUN1_IOVA }], tx_pool: [DmaRun { virt: tx_base, iova: TX_POOL_IOVA }, DmaRun { virt: tx_base + bytes, iova: TX_RUN1_IOVA }] }
     g_nic.layout(dma, QNUM, QNUM, net_info(mac(), true, None))
     @&g_nic
 
@@ -50,9 +61,24 @@ fn fresh() -> @&VirtioNic
 # a header of 0xEE bytes) and returns `d` with that length.
 fn device_receive(n: @&VirtioNic, d: u16, frame: [u8])
     let desc: *VringDesc = vq_get_desc(@n.q.rx, d)
-    let virt: u64 = n.q.rx_pool.virt + (desc.addr - n.q.rx_pool.iova)
+    let virt: u64 = pool_cpu(n.q.rx_pool, desc.addr)
     for i in 0..VNET_HDR_V1 as u64
         *((virt + i) as *u8) = 0xEE
+    for i in 0..frame.len
+        *((virt + VNET_HDR_V1 as u64 + i as u64) as *u8) = frame[i]
+    device_return(@n.q.rx, d as u32, VNET_HDR_V1 + frame.len as u32)
+
+# The device wrote a real virtio-net header, then `frame`.
+fn device_receive_csum(n: @&VirtioNic, d: u16, flags: u8, csum_start: u16, csum_off: u16, frame: [u8])
+    let desc: *VringDesc = vq_get_desc(@n.q.rx, d)
+    let virt: u64 = pool_cpu(n.q.rx_pool, desc.addr)
+    for i in 0..VNET_HDR_V1 as u64
+        *((virt + i) as *u8) = 0
+    *((virt + 0) as *u8) = flags
+    *((virt + 6) as *u8) = (csum_start & 0xFF) as u8
+    *((virt + 7) as *u8) = (csum_start >> 8) as u8
+    *((virt + 8) as *u8) = (csum_off & 0xFF) as u8
+    *((virt + 9) as *u8) = (csum_off >> 8) as u8
     for i in 0..frame.len
         *((virt + VNET_HDR_V1 as u64 + i as u64) as *u8) = frame[i]
     device_return(@n.q.rx, d as u32, VNET_HDR_V1 + frame.len as u32)
@@ -81,14 +107,14 @@ fn must_rx(n: @&VirtioNic) -> RxFrame
         Some(f) => f
         None =>
             let none: [u8] = @g_empty
-            RxFrame { bytes: none[0..0], token: NONE }
+            RxFrame { bytes: none[0..0], token: NONE, csum_ok: false }
 
 fn must_tx(n: @&VirtioNic) -> TxFrame
     match n.tx_buffer()
         Some(t) => t
         None =>
             let none: [u8] = @g_empty
-            TxFrame { bytes: none[0..0], token: NONE }
+            TxFrame { bytes: none[0..0], token: NONE, csum_start: 0, csum_off: 0 }
 
 var g_empty: [1]u8
 
@@ -108,6 +134,26 @@ fn frame_of(n: i64, seed: u8) -> [60]u8
 # The header and the buffers
 # ---------------------------------------------------------------------------
 
+# A 256 KiB window is about 181 frames of a 1448-byte timestamped segment.
+# A pool shorter than that drops the tail of one burst, and the sender
+# waits out a retransmission timeout before the next byte.
+# DrvDmaAlloc refuses a run above 4 MiB. 256 buffers of 32 KiB are 8 MiB,
+# so each pool is two runs and each run is at most the cap.
+[[test]]
+fn test_each_buffer_pool_run_fits_one_dma_alloc() -> i32
+    assert POOL_RUN_BUFFERS * (POOL_RUNS as u32) == RX_BUFFERS, "rx buffers fill the runs"
+    assert POOL_RUN_BUFFERS * (POOL_RUNS as u32) == TX_BUFFERS, "tx buffers fill the runs"
+    assert virtio_pool_bytes(POOL_RUN_BUFFERS) <= DMA_ALLOC_MAX, "one run fits"
+    assert virtio_pool_bytes(RX_BUFFERS) > DMA_ALLOC_MAX, "the pool is more than one run"
+    0
+
+[[test]]
+fn test_the_posted_pool_holds_a_full_tcp_window() -> i32
+    let frames: i64 = (256 * 1024) / 1448
+    assert RX_BUFFERS as i64 > frames, "rx pool holds one window"
+    assert TX_BUFFERS as i64 > frames, "tx pool holds one window"
+    0
+
 [[test]]
 fn test_header_length_follows_version_1() -> i32
     assert vnet_hdr_len(true) == VNET_HDR_V1 and VNET_HDR_V1 == 12
@@ -119,7 +165,7 @@ fn test_header_length_follows_version_1() -> i32
 
 [[test]]
 fn test_pool_index_names_only_buffer_starts() -> i32
-    let p: Pool = Pool { virt: 0x5000, iova: 0x9000, count: 4 }
+    let p: Pool = Pool { virt: [0x5000, 0], iova: [0x9000, 0], runs: 1, count: 4 }
     assert pool_buf_iova(p, 3) == 0x9000 + 3 * VNET_BUF_SIZE
     assert pool_index_of(p, 0x9000).unwrap_or(99) == 0
     assert pool_index_of(p, 0x9000 + 3 * VNET_BUF_SIZE).unwrap_or(99) == 3
@@ -128,6 +174,21 @@ fn test_pool_index_names_only_buffer_starts() -> i32
     assert pool_index_of(p, 0x8000).is_none()
     # The CPU's address is not the device's.
     assert pool_index_of(p, 0x5000).is_none()
+    0
+
+# The first buffer of the second run keeps that run's IOVA, and the
+# address just past the first run is the gap between them.
+[[test]]
+fn test_a_buffer_in_the_second_dma_run_keeps_its_own_iova() -> i32
+    let n = fresh()
+    let far: u32 = POOL_RUN_BUFFERS
+    let desc: *VringDesc = vq_get_desc(@n.q.rx, far as u16)
+    assert desc.addr == RX_RUN1_IOVA, "posted at the second run"
+    assert pool_buf_iova(n.q.rx_pool, far) == RX_RUN1_IOVA, "helper agrees"
+    assert pool_index_of(n.q.rx_pool, RX_RUN1_IOVA).unwrap_or(0) == far, "index"
+    let adjacent: u64 = RX_POOL_IOVA + (POOL_RUN_BUFFERS as u64) * VNET_BUF_SIZE
+    assert pool_index_of(n.q.rx_pool, adjacent).is_none(), "the gap is not a buffer"
+    assert pool_cpu(n.q.rx_pool, RX_RUN1_IOVA) == @g_rx_pool as u64 + (POOL_RUN_BUFFERS as u64) * VNET_BUF_SIZE
     0
 
 # ---------------------------------------------------------------------------
@@ -163,11 +224,31 @@ fn test_rx_frame_refuses_short_and_overlong() -> i32
     assert is_rx_bad(rx_frame(@buf, 0, 12), RxBad.Short)
     assert is_rx_bad(rx_frame(@buf, 65, 12), RxBad.Overlong)
     var big: [2112]u8
-    # Fits the buffer, but the frame is longer than a frame slot.
-    assert is_rx_bad(rx_frame(@big, 12 + 2049, 12), RxBad.Overlong)
+    # Fits the buffer, but the frame is longer than a kernel frame slot.
+    # The device buffer is the limit, so the frame is kept.
+    match rx_frame(@big, 12 + 2049, 12)
+        Ok(f) =>
+            assert f.len == 2049, "a frame past the kernel slot is still a frame"
+        Err(_) => return 1
     match rx_frame(@big, 12 + 2048, 12)
         Ok(f) =>
             assert f.len == 2048
+        Err(_) => return 2
+    0
+
+# A 9000-byte frame is what a jumbo MTU delivers. Dropping it as overlong
+# forces the peer back to a 1500-byte segment.
+[[test]]
+fn test_rx_frame_keeps_a_jumbo_frame() -> i32
+    var buf: [9012]u8
+    for i in 0..9012
+        buf[i] = 0
+    buf[12] = 0xAB
+    buf[9011] = 0xCD
+    match rx_frame(@buf, 9012, 12)
+        Ok(f) =>
+            assert f.len == 9000, "the jumbo frame"
+            assert f[0] == 0xAB and f[8999] == 0xCD, "both ends"
         Err(_) => return 1
     0
 
@@ -182,8 +263,35 @@ fn test_net_info_clamps_the_mtu() -> i32
     assert a.mtu == 1500 and a.link_up == 1 and a.device_type == NETDEV_TYPE_VIRTIO
     assert a.mac[0] == 0x52 and a.mac[5] == 0x56
     let b: NetInfo = net_info(m, false, Some(9000))
-    assert b.mtu == NETINFO_MTU_MAX and b.link_up == 0
+    assert b.mtu == 9000 and b.link_up == 0
     assert net_info(m, true, Some(1400)).mtu == 1400
+    assert net_info(m, true, Some(0)).mtu == 1500, "a zero report is no MTU"
+    0
+
+# A device that reports a jumbo MTU is the MTU the stack sends. Clamping
+# it to a 2048-byte kernel frame slot keeps every segment at one MSS and
+# the transfer at the per-packet cost.
+[[test]]
+fn test_a_jumbo_device_mtu_is_not_cut_to_a_frame_slot() -> i32
+    let m: [6]u8 = mac()
+    assert net_info(m, true, Some(9000)).mtu == 9000, "9000 is inside a device buffer"
+    let huge: u32 = net_info(m, true, Some(65535)).mtu
+    assert huge > 9000, "a jumbo device mtu is kept"
+    assert huge < 65535, "the mtu stays inside the device buffer"
+    0
+
+# The bytes queued for the device are the whole frame, header included.
+[[test]]
+fn test_a_jumbo_frame_is_queued_whole() -> i32
+    let n = fresh()
+    let t = must_tx(n)
+    let len: u32 = 9000
+    assert t.bytes.len >= len as i64, "the buffer holds a jumbo frame"
+    n.tx_submit(t, len)
+    assert avail_idx(@n.q.tx) == 1, "the frame was queued"
+    let d: u16 = last_avail(@n.q.tx)
+    let desc: *VringDesc = vq_get_desc(@n.q.tx, d)
+    assert desc.len == VNET_HDR_V1 + len, "the descriptor carries the whole frame"
     0
 
 # Without registers the link is the record layout stored: the MAC, up.
@@ -273,7 +381,7 @@ fn test_rx_poll_hands_out_the_frame_in_the_device_buffer() -> i32
         None => return 1
     assert f.bytes.len == 42 and f.bytes[0] == 0x30 and f.bytes[41] == 0x30 + 41
     # No copy: the bytes are the RX buffer's, past the header.
-    assert f.bytes.ptr as u64 == pool_buf_iova(n.q.rx_pool, 5) - RX_POOL_IOVA + n.q.rx_pool.virt + VNET_HDR_V1 as u64
+    assert f.bytes.ptr as u64 == pool_cpu(n.q.rx_pool, pool_buf_iova(n.q.rx_pool, 5)) + VNET_HDR_V1 as u64
     # Nothing more.
     assert n.rx_poll().is_none()
     n.rx_release(f)
@@ -359,7 +467,7 @@ fn test_bad_completions_are_dropped_and_reposted() -> i32
 
 fn tx_desc_bytes(n: @&VirtioNic, d: u16) -> u64
     let desc: *VringDesc = vq_get_desc(@n.q.tx, d)
-    n.q.tx_pool.virt + (desc.addr - n.q.tx_pool.iova)
+    pool_cpu(n.q.tx_pool, desc.addr)
 
 [[test]]
 fn test_tx_submit_queues_the_frame_behind_a_zero_header() -> i32
@@ -386,12 +494,83 @@ fn test_tx_submit_queues_the_frame_behind_a_zero_header() -> i32
     for i in 0..12 as u64
         assert *((virt + i) as *u8) == 0
     assert *((virt + 12) as *u8) == 0x40 and *((virt + 71) as *u8) == 0x40 + 59
+    # No feature: the device is not asked to finish a checksum.
+    assert not n.tx_csum_offload()
     # One doorbell for everything submitted: the RX queue's first post and
     # this send, then nothing until the next submit.
     n.tx_kick()
     assert n.tx_kicks == 1
     n.tx_kick()
     assert n.tx_kicks == 1
+    0
+
+# A TCP checksum the device finishes: NEEDS_CSUM, csum_start 34, csum_offset
+# 16, and the rest of the header zero. A frame with no hint stays a zero
+# header, which is what UDP, ARP and a fully checksummed segment send.
+[[test]]
+fn test_tx_submit_marks_a_tcp_checksum_for_the_device() -> i32
+    let n = fresh()
+    n.features = VIRTIO_NET_F_CSUM
+    assert n.tx_csum_offload()
+    var t: TxFrame = match n.tx_buffer()
+        Some(x) => x
+        None => return 1
+    t.csum_start = 34
+    t.csum_off = 16
+    for i in 0..60
+        t.bytes[i] = 0x11
+    let start: u64 = t.bytes.ptr as u64
+    n.tx_submit(t, 60)
+    let virt: u64 = start - VNET_HDR_V1 as u64
+    assert *((virt + 0) as *u8) == VIRTIO_NET_HDR_F_NEEDS_CSUM
+    for i in 1..6 as u64
+        assert *((virt + i) as *u8) == 0
+    assert *((virt + 6) as *u8) == 34 and *((virt + 7) as *u8) == 0
+    assert *((virt + 8) as *u8) == 16 and *((virt + 9) as *u8) == 0
+    assert *((virt + 10) as *u8) == 0 and *((virt + 11) as *u8) == 0
+    assert *((virt + 12) as *u8) == 0x11
+    n.features = 0
+    assert not n.tx_csum_offload()
+    0
+
+# The device writes a virtio header, then the ethernet frame. DATA_VALID
+# is trusted and not rewritten. NEEDS_CSUM is finished in the frame: the
+# one's complement of 0x0001 + 0x0203 is 0xFDFB, stored at the field.
+# A header with neither flag leaves the bytes and is not trusted.
+[[test]]
+fn test_rx_finishes_a_partial_checksum_and_trusts_a_valid_one() -> i32
+    let n = fresh()
+    var body: [4]u8 = [0x00, 0x01, 0x02, 0x03]
+    device_receive_csum(n, 5, VIRTIO_NET_HDR_F_NEEDS_CSUM, 0, 0, @body)
+    let done: RxFrame = match n.rx_poll()
+        Some(f) => f
+        None => return 1
+    assert done.csum_ok, "a finished partial checksum is trusted"
+    assert done.bytes.len == 4
+    assert done.bytes[0] == 0xFD and done.bytes[1] == 0xFB, "the field is the complemented sum"
+    assert done.bytes[2] == 0x02 and done.bytes[3] == 0x03, "the rest of the frame stays"
+    n.rx_release(done)
+    var kept: [4]u8 = [0x10, 0x20, 0x30, 0x40]
+    device_receive_csum(n, 5, VIRTIO_NET_HDR_F_DATA_VALID, 0, 0, @kept)
+    let valid: RxFrame = match n.rx_poll()
+        Some(f) => f
+        None => return 2
+    assert valid.csum_ok, "DATA_VALID is trusted"
+    assert valid.bytes[0] == 0x10 and valid.bytes[3] == 0x40, "DATA_VALID does not rewrite the frame"
+    n.rx_release(valid)
+    device_receive_csum(n, 5, 0, 0, 0, @kept)
+    let plain: RxFrame = match n.rx_poll()
+        Some(f) => f
+        None => return 3
+    assert not plain.csum_ok, "a zero header is verified by the stack"
+    assert plain.bytes[0] == 0x10 and plain.bytes[3] == 0x40, "a zero header leaves the frame"
+    n.rx_release(plain)
+    device_receive_csum(n, 5, VIRTIO_NET_HDR_F_NEEDS_CSUM, 80, 0, @kept)
+    let bad: RxFrame = match n.rx_poll()
+        Some(f) => f
+        None => return 4
+    assert not bad.csum_ok, "a checksum start past the frame is not trusted"
+    assert bad.bytes[0] == 0x10, "an unusable hint does not rewrite the frame"
     0
 
 [[test]]
@@ -434,7 +613,7 @@ fn test_tx_buffer_is_none_with_every_buffer_in_flight() -> i32
 [[test]]
 fn test_an_unsubmitted_buffer_is_not_handed_out_twice() -> i32
     let n = fresh()
-    var held: [32]u64
+    var held: [256]u64
     for i in 0..TX_BUFFERS
         let t: TxFrame = match n.tx_buffer()
             Some(x) => x

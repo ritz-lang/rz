@@ -401,15 +401,17 @@ def run():
     flood_handle = flooded.net_bind(9999)
     require(flood_handle == 1, "flood handle was %s" % flood_handle)
     flood_body = b"flood-datagram"
-    for _ in range(33):
+    flood_n = stack.APP_DEPTH + 1
+    for _ in range(flood_n):
         flooded.deliver_device_frame(udp_device_frame(flood_body, 9999))
     posted = stack.APP_DEPTH - stack.REPLY_RESERVE
-    require(flooded.service_datagram_drops == 33 - posted, "the reply slot was filled with datagrams")
+    require(flooded.service_datagram_drops == flood_n - posted, "the reply slot was filled with datagrams")
     require(flooded.exchange.event_occupancy() == posted, "the event ring did not keep the reply slot")
     other = flooded.net_bind(9998)
     require(other == 2, "bind behind a full datagram ring returned %s" % other)
-    require(len(flooded.exchange.datagram_queue[flood_handle]) == posted, "the library queue did not keep the posted datagrams")
-    require(flooded.exchange.datagram_drops.get(flood_handle, 0) == 0, "the library dropped a datagram that fit")
+    kept = min(posted, stack.DATAGRAM_QUEUE)
+    require(len(flooded.exchange.datagram_queue[flood_handle]) == kept, "the library queue did not keep the posted datagrams")
+    require(flooded.exchange.datagram_drops.get(flood_handle, 0) == posted - kept, "the library dropped a datagram that fit")
     flood_got = flooded.net_recv_from(flood_handle)
     require(flood_got is not None and flood_got[0] == flood_body, "a queued datagram was not returned")
     require(flooded.exchange.held == [], "a datagram was left in the reply queue")

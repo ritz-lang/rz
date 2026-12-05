@@ -18,13 +18,19 @@
 # Sequence numbers are u32 modulo 2^32; compare and advance them through
 # the helpers at the end of this file, never with `<` or `+`.
 
-import netstack.bytes { be16_get, be16_put, be32_get, be32_put }
-import netstack.checksum { inet_sum, inet_sum_word, inet_fold }
+import netstack.bytes { be16_get, be16_put, be32_get, be32_put, move_bytes }
+import netstack.checksum { inet_sum, inet_sum_word, inet_fold, inet_fold_raw }
 import netstack.ethernet { MacAddr, SendError, ETH_PAYLOAD_OFF }
 import netstack.ipv4 { IPPROTO_TCP, IPV4_HEADER_MIN, IPV4_TOTAL_MAX, IpProto, ipv4_frame_write }
 import driver_abi.link { NetInfo }
 
 pub const TCP_HEADER_MIN: i64 = 20
+
+# Virtio NEEDS_CSUM for an IPv4 frame with no IP options. The TCP header
+# starts after Ethernet and the 20-byte IPv4 header; the checksum is 16
+# bytes into the TCP header.
+pub const TCP_CSUM_START: u16 = (ETH_PAYLOAD_OFF + IPV4_HEADER_MIN) as u16
+pub const TCP_CSUM_OFF: u16 = 16
 pub const TCP_OPTIONS_MAX: i64 = 40
 pub const TCP_MAX_SACK_BLOCKS: i64 = 4
 
@@ -133,6 +139,16 @@ impl Segment
     # filling the checksum over the pseudo-header `src` to `dst`, and
     # return the segment length. Nothing is written when it does not fit.
     pub fn write_to(self: @Segment, out: [u8], src: u32, dst: u32) -> Result<i64, SegError>
+        self.write_sum(out, src, dst, false)
+
+    # write_to, except the checksum field holds the folded pseudo-header
+    # sum and not its complement. A virtio device that was asked
+    # (NEEDS_CSUM) finishes the field. The length and every other byte
+    # match write_to.
+    pub fn write_partial(self: @Segment, out: [u8], src: u32, dst: u32) -> Result<i64, SegError>
+        self.write_sum(out, src, dst, true)
+
+    fn write_sum(self: @Segment, out: [u8], src: u32, dst: u32, partial: bool) -> Result<i64, SegError>
         let opt_len = option_area_len(self.options_len)
         if opt_len > TCP_OPTIONS_MAX
             return Err(SegError.TooBig)
@@ -154,10 +170,13 @@ impl Segment
         let opts: [u8] = @self.options
         for i in 0..opt_len
             out[TCP_HEADER_MIN + i] = opts[i]
-        for i in 0..self.payload.len
-            out[header_len + i] = self.payload[i]
+        if self.payload.len > 0
+            move_bytes(out.ptr + header_len, self.payload.ptr, self.payload.len)
         let segment: [u8] = out[0..total]
-        be16_put(out, 16, inet_fold(tcp_sum(src, dst, segment)))
+        if partial
+            be16_put(out, 16, inet_fold_raw(tcp_pseudo_sum(src, dst, segment.len)))
+        else
+            be16_put(out, 16, inet_fold(tcp_sum(src, dst, segment)))
         Ok(total)
 
     # The negotiated MSS, when the peer sent a well-formed one.
@@ -311,6 +330,18 @@ impl Segment
 # The checksum is verified, so a segment passed with the wrong addresses
 # is a SegError.Checksum.
 pub fn parse(bytes: [u8], src: u32, dst: u32) -> Result<Segment, SegError>
+    let segment = parse_header(bytes)?
+    if inet_fold(tcp_sum(src, dst, bytes)) != 0
+        return Err(SegError.Checksum)
+    Ok(segment)
+
+# parse, without the checksum. The caller has already finished or accepted
+# the field (a virtio DATA_VALID flag, or a NEEDS_CSUM completion). A short
+# header, a bad data offset and a bad option area are still errors.
+pub fn parse_trusted(bytes: [u8]) -> Result<Segment, SegError>
+    parse_header(bytes)
+
+fn parse_header(bytes: [u8]) -> Result<Segment, SegError>
     if bytes.len > IPV4_TOTAL_MAX
         return Err(SegError.Length)
     if bytes.len < TCP_HEADER_MIN
@@ -323,8 +354,6 @@ pub fn parse(bytes: [u8], src: u32, dst: u32) -> Result<Segment, SegError>
         return Err(SegError.Offset)
     let opts_len = header_len - TCP_HEADER_MIN
     validate_options(bytes[TCP_HEADER_MIN..header_len])?
-    if inet_fold(tcp_sum(src, dst, bytes)) != 0
-        return Err(SegError.Checksum)
     var segment = Segment {
         src_port: be16_get(bytes, 0),
         dst_port: be16_get(bytes, 2),
@@ -349,27 +378,47 @@ pub fn tcp_frame_write(
     frame: [u8], link: NetInfo, dst_mac: MacAddr,
     src: u32, dst: u32, seg: @Segment
 ) -> Result<i64, SendError>
+    tcp_frame_put(frame, link, dst_mac, src, dst, seg, false)
+
+# tcp_frame_write, with the TCP checksum left as the folded pseudo-header
+# sum. The virtio header's csum_start is TCP_CSUM_START and its
+# csum_offset is TCP_CSUM_OFF. The IPv4 header checksum is still final.
+pub fn tcp_frame_write_partial(
+    frame: [u8], link: NetInfo, dst_mac: MacAddr,
+    src: u32, dst: u32, seg: @Segment
+) -> Result<i64, SendError>
+    tcp_frame_put(frame, link, dst_mac, src, dst, seg, true)
+
+fn tcp_frame_put(
+    frame: [u8], link: NetInfo, dst_mac: MacAddr,
+    src: u32, dst: u32, seg: @Segment, partial: bool
+) -> Result<i64, SendError>
     let tcp_at = ETH_PAYLOAD_OFF + IPV4_HEADER_MIN
     if frame.len <= tcp_at
         return Err(SendError.TooBig)
     let out = frame[tcp_at..frame.len]
-    let n = match seg.write_to(out, src, dst)
+    let written = if partial then seg.write_partial(out, src, dst) else seg.write_to(out, src, dst)
+    let n = match written
         Ok(n) => n
         Err(_) => return Err(SendError.TooBig)
     if IPV4_HEADER_MIN + n > link.mtu as i64
         return Err(SendError.TooBig)
     ipv4_frame_write(frame, link, dst_mac, IpProto.Tcp, src, dst, n)
 
-# The one's-complement sum of the pseudo-header and `segment`, its
-# checksum field as it stands, before the final fold.
-fn tcp_sum(src: u32, dst: u32, segment: [u8]) -> u32
+# The one's-complement sum of the IPv4 pseudo-header for a TCP segment
+# of `segment_len` bytes, before the segment itself is added.
+fn tcp_pseudo_sum(src: u32, dst: u32, segment_len: i64) -> u32
     var sum = inet_sum_word(0, (src >> 16) as u16)
     sum = inet_sum_word(sum, (src & 0xFFFF) as u16)
     sum = inet_sum_word(sum, (dst >> 16) as u16)
     sum = inet_sum_word(sum, (dst & 0xFFFF) as u16)
     sum = inet_sum_word(sum, IPPROTO_TCP as u16)
-    sum = inet_sum_word(sum, segment.len as u16)
-    inet_sum(sum, segment)
+    inet_sum_word(sum, segment_len as u16)
+
+# The one's-complement sum of the pseudo-header and `segment`, its
+# checksum field as it stands, before the final fold.
+fn tcp_sum(src: u32, dst: u32, segment: [u8]) -> u32
+    inet_sum(tcp_pseudo_sum(src, dst, segment.len), segment)
 
 # Check the option area's structure: EOL ends it, NOP is one byte, every
 # other kind has a length of at least 2 that stays inside the area.

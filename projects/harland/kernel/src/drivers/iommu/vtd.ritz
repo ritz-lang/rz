@@ -93,8 +93,13 @@ import drivers.iommu.dmar {
     vtd_entry_present, vtd_entry_addr, sl_index, sl_table, sl_leaf, sl_present, sl_leaf_2m, sl_is_large, vtd_cap_sl_2m,
     frcd_pending, frcd_sid, frcd_reason, frcd_is_read, frcd_addr,
     QI_G_GLOBAL, QI_G_DOMAIN, qi_cc_global_lo, qi_cc_device_lo, qi_iotlb_lo,
-    qi_iotlb_unmap_lo, qi_iotlb_unmap_hi
+    qi_iotlb_unmap_lo, qi_iotlb_unmap_hi_span
 }
+
+# A 2 MiB second-level leaf, and the IOTLB address-mask that names all of it.
+const LEAF_2M_PAGES: u64 = 512
+const LEAF_2M_BYTES: u64 = 0x200000
+const IOTLB_AM_2M: u64 = 9
 
 # How long a unit gets to acknowledge a command or finish the queue.
 const VTD_TIMEOUT_US: u64 = 100000
@@ -639,19 +644,23 @@ fn vtd_sl_entry(d: i32, iova: u64, leaf: u32, alloc: bool) -> u64
 fn vtd_sl_leaf_entry(d: i32, iova: u64, alloc: bool) -> u64
     return vtd_sl_entry(d, iova, 1, alloc)
 
-# Drop domain `did`'s mapping of `iova` from every IOTLB on segment `si`
-# (with `cm_only`, only units in caching mode, which may have cached the
-# entry while it was not present) and wait. False if a unit didn't confirm.
-fn vtd_seg_iotlb_page(si: i32, did: u32, iova: u64, cm_only: bool) -> bool
+# Drop domain `did`'s mapping of the `2^am` pages at `iova` from every
+# IOTLB on segment `si` (with `cm_only`, only units in caching mode, which
+# may have cached the entry while it was not present) and wait. False if a
+# unit didn't confirm. `am` 0 is one 4 KiB page.
+fn vtd_seg_iotlb_span(si: i32, did: u32, iova: u64, am: u64, cm_only: bool) -> bool
     var ok: bool = true
     var u: i32 = 0
     while u < vtd_units
         if dmar_unit_seg_index[u] == si and (not cm_only or (vtd_cap[u] & CAP_CM) != 0)
-            vtd_qi_submit(u, qi_iotlb_unmap_lo(did, vtd_cap[u]), qi_iotlb_unmap_hi(iova, vtd_cap[u]))
+            vtd_qi_submit(u, qi_iotlb_unmap_lo(did, vtd_cap[u]), qi_iotlb_unmap_hi_span(iova, vtd_cap[u], am))
             if not vtd_qi_sync(u)
                 ok = false
         u = u + 1
     return ok
+
+fn vtd_seg_iotlb_page(si: i32, did: u32, iova: u64, cm_only: bool) -> bool
+    vtd_seg_iotlb_span(si, did, iova, 0, cm_only)
 
 # Map the 4 KiB page at `iova` in domain `dom` to physical `phys`: the
 # device reads it, and writes it if `write`.
@@ -690,12 +699,17 @@ pub fn vtd_domain_unmap(dom: u32, iova: u64) -> VtdDma
         return VtdDma.Timeout
     return VtdDma.Ok
 
-# Domain `dom`'s leaf entry for `iova` (sl_leaf: the page and R/W), None
-# if it isn't mapped.
+# Domain `dom`'s leaf entry for `iova` (a 4 KiB sl_leaf, or the 2 MiB leaf
+# that covers it), None if it isn't mapped.
 pub fn vtd_domain_entry(dom: u32, iova: u64) -> Option<u64>
     let d: i32 = vtd_dom_index(dom)
     if d < 0 or not vtd_dom_iova_ok(d, iova)
         return None
+    let big: u64 = vtd_sl_entry(d, iova, 2, false)
+    if big != 0
+        let large: u64 = volatile_load(big as *u64)
+        if sl_present(large) and sl_is_large(large)
+            return Some(large)
     let e: u64 = vtd_sl_leaf_entry(d, iova, false)
     if e == 0
         return None
@@ -1095,7 +1109,13 @@ pub fn vtd_domain_iova_alloc(dom: u32, pages: u64) -> Option<u64>
     let d: i32 = vtd_dom_index(dom)
     if d < 0 or pages == 0
         return None
-    let first: u64 = vtd_dom_iova_next[d]
+    var first: u64 = vtd_dom_iova_next[d]
+    # A whole number of 2 MiB leaves has to start on one. The gap up to
+    # that boundary stays unmapped: handing it out later would sit under
+    # the leaf or split it.
+    if vtd_seg_sl_2m(vtd_dom_seg[d]) and pages >= LEAF_2M_PAGES and (pages % LEAF_2M_PAGES) == 0
+        let mask: u64 = 0xFFFFFFFFFFFFFFFF ^ (LEAF_2M_BYTES - 1)
+        first = (first + LEAF_2M_BYTES - 1) & mask
     if not vtd_dom_iova_ok(d, first + (pages - 1) * 4096)
         return None
     vtd_dom_iova_next[d] = first + pages * 4096
@@ -1107,15 +1127,48 @@ pub enum VtdEnter
     Refused         # nothing of the run is mapped: its pages may go back to the PMM
     Stuck           # a page was mapped and a unit didn't confirm its removal: the device may still reach the run, which must not go back
 
+# Unmap one 2 MiB leaf at `iova` and wait. Timeout: the entry is clear in
+# the table but a unit may still be using it.
+fn vtd_domain_unmap_2m(dom: u32, iova: u64) -> VtdDma
+    let d: i32 = vtd_dom_index(dom)
+    if d < 0
+        return VtdDma.NoDomain
+    let e: u64 = vtd_sl_entry(d, iova, 2, false)
+    if e == 0
+        return VtdDma.NotMapped
+    let v: u64 = volatile_load(e as *u64)
+    if not sl_present(v) or not sl_is_large(v)
+        return VtdDma.NotMapped
+    volatile_store(e as *u64, 0)
+    vtd_seg_publish(vtd_dom_seg[d], e)
+    if not vtd_seg_iotlb_span(vtd_dom_seg[d], dom, iova, IOTLB_AM_2M, false)
+        return VtdDma.Timeout
+    VtdDma.Ok
+
 # Unmap the `pages` pages from `iova` in domain `dom`; false if a unit
-# didn't confirm one (the device may still reach it).
+# didn't confirm one (the device may still reach it). A 2 MiB leaf is one
+# invalidation, and only when `iova` is that leaf: a run mapped that way
+# is a whole number of leaves and is left as a whole.
 fn vtd_domain_unmap_run(dom: u32, iova: u64, pages: u64) -> bool
     var ok: bool = true
     var p: u64 = 0
     while p < pages
-        if vtd_domain_unmap(dom, iova + p * 4096) != VtdDma.Ok
-            ok = false
-        p = p + 1
+        let at: u64 = iova + p * 4096
+        let d: i32 = vtd_dom_index(dom)
+        var large: bool = false
+        if d >= 0 and (at & (LEAF_2M_BYTES - 1)) == 0
+            let e: u64 = vtd_sl_entry(d, at, 2, false)
+            if e != 0
+                let v: u64 = volatile_load(e as *u64)
+                large = sl_present(v) and sl_is_large(v)
+        if large
+            if vtd_domain_unmap_2m(dom, at) == VtdDma.Timeout
+                ok = false
+            p = p + LEAF_2M_PAGES
+        else
+            if vtd_domain_unmap(dom, at) != VtdDma.Ok
+                ok = false
+            p = p + 1
     ok
 
 # Map the `pages` contiguous physical pages from `phys` read-write into
@@ -1133,9 +1186,51 @@ pub fn vtd_domain_enter(dom: u32, phys: u64, pages: u64) -> VtdEnter
 # (AGAST #4725). A page already mapped there refuses the run and keeps that
 # mapping. On Refused nothing of the run is mapped; on Stuck the device may
 # still reach it, and that IOVA must not be used again.
+# True when this run can be 2 MiB leaves: the unit walks them, and both
+# addresses and the length cover whole leaves. Anything else stays 4 KiB,
+# so a free of one page cannot punch a hole in a neighbour's leaf.
+fn vtd_run_is_2m(d: i32, iova: u64, phys: u64, pages: u64) -> bool
+    vtd_seg_sl_2m(vtd_dom_seg[d]) and pages >= LEAF_2M_PAGES and (pages % LEAF_2M_PAGES) == 0 and (iova & (LEAF_2M_BYTES - 1)) == 0 and (phys & (LEAF_2M_BYTES - 1)) == 0
+
+# Map one 2 MiB leaf. The entry was not present; a caching-mode unit may
+# still have cached that, so the invalidation covers the whole leaf.
+fn vtd_domain_map_2m(dom: u32, iova: u64, phys: u64) -> VtdDma
+    let d: i32 = vtd_dom_index(dom)
+    if d < 0
+        return VtdDma.NoDomain
+    if not vtd_dom_iova_ok(d, iova) or (phys & (LEAF_2M_BYTES - 1)) != 0
+        return VtdDma.BadAddress
+    let e: u64 = vtd_sl_entry(d, iova, 2, true)
+    if e == 0
+        return VtdDma.NoPage
+    if sl_present(volatile_load(e as *u64))
+        return VtdDma.Mapped
+    volatile_store(e as *u64, sl_leaf_2m(phys, true))
+    vtd_seg_publish(vtd_dom_seg[d], e)
+    if not vtd_seg_iotlb_span(vtd_dom_seg[d], dom, iova, IOTLB_AM_2M, true)
+        return VtdDma.Timeout
+    VtdDma.Ok
+
+fn vtd_domain_enter_2m(dom: u32, iova: u64, phys: u64, pages: u64) -> VtdEnter
+    var p: u64 = 0
+    while p < pages
+        let r: VtdDma = vtd_domain_map_2m(dom, iova + p * 4096, phys + p * 4096)
+        if r != VtdDma.Ok
+            var undo: u64 = p
+            if r == VtdDma.Timeout
+                undo = p + LEAF_2M_PAGES
+            if undo > 0 and not vtd_domain_unmap_run(dom, iova, undo)
+                return VtdEnter.Stuck
+            return VtdEnter.Refused
+        p = p + LEAF_2M_PAGES
+    VtdEnter.Entered(iova)
+
 pub fn vtd_domain_enter_at(dom: u32, iova: u64, phys: u64, pages: u64) -> VtdEnter
     if pages == 0
         return VtdEnter.Refused
+    let d: i32 = vtd_dom_index(dom)
+    if d >= 0 and vtd_run_is_2m(d, iova, phys, pages)
+        return vtd_domain_enter_2m(dom, iova, phys, pages)
     var p: u64 = 0
     while p < pages
         let r: VtdDma = vtd_domain_map(dom, iova + p * 4096, phys + p * 4096, true)

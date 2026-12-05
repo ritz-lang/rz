@@ -5,10 +5,35 @@
 # a segment add up without a copy; inet_fold folds the carries and
 # complements once at the end.
 
+import netstack.bytes { be16_put }
+
+# Bytes of one native-word block. Each of the four accumulators adds n/16
+# u32s, and 65536/16 * (2^32-1) fits in a u64, so the wrapping add does not wrap.
+const NATIVE_BLOCK: i64 = 65536
+
+# Four native u32 loads per step: sixteen bytes, eight big-endian words.
+const NATIVE_STRIDE: i64 = 16
+
 # Add `data` to the running sum `acc`, as big-endian 16-bit words. An odd
-# trailing byte is the high byte of a last word padded with zero. Folds as
-# it goes, so the u32 never overflows however long `data` is.
+# trailing byte is the high byte of a last word padded with zero. The result
+# stays folded into a u32 however long `data` is.
 pub fn inet_sum(acc: u32, data: [u8]) -> u32
+    if data.len < NATIVE_STRIDE
+        return sum_bytes(acc, data)
+    var sum = acc
+    var off: i64 = 0
+    while off + NATIVE_STRIDE <= data.len
+        let room = data.len - off
+        let block = if room > NATIVE_BLOCK then NATIVE_BLOCK else room
+        let words = block - (block % NATIVE_STRIDE)
+        sum = sum_native(sum, data, off, words)
+        off += words
+    if off < data.len
+        sum = sum_bytes(sum, data[off..data.len])
+    sum
+
+# The short path: one big-endian word at a time, folding as it goes.
+fn sum_bytes(acc: u32, data: [u8]) -> u32
     var sum = acc
     var i: i64 = 0
     while i + 1 < data.len
@@ -18,14 +43,71 @@ pub fn inet_sum(acc: u32, data: [u8]) -> u32
         sum = inet_carry(sum + ((data[i] as u32) << 8))
     sum
 
+# `n` bytes at `at`, a multiple of NATIVE_STRIDE and at most NATIVE_BLOCK.
+# The caller has bounded `at + n` by `data.len`.
+fn sum_native(acc: u32, data: [u8], at: i64, n: i64) -> u32
+    let base: *u8 = data.ptr + at
+    var a0: u64 = 0
+    var a1: u64 = 0
+    var a2: u64 = 0
+    var a3: u64 = 0
+    var i: i64 = 0
+    while i < n
+        # `+%`: i stays inside this block, so these adds do not wrap.
+        a0 = a0 +% (load_u32(base, i) as u64)
+        a1 = a1 +% (load_u32(base, i +% 4) as u64)
+        a2 = a2 +% (load_u32(base, i +% 8) as u64)
+        a3 = a3 +% (load_u32(base, i +% 12) as u64)
+        i = i +% NATIVE_STRIDE
+    let native = (a0 +% a1) +% (a2 +% a3)
+    add_be(acc, native_be(native))
+
+# Four bytes at `off` from `base`. A TCP segment starts two bytes past a
+# word (Ethernet 14 + IPv4 20); x86 reads that u32 without a fault.
+[[always_inline]]
+fn load_u32(base: *u8, off: i64) -> u32
+    *((base + off) as *u32)
+
+# A native little-endian load sums byte-swapped words. 2^16 ≡ 1 (mod 65535),
+# so the 16-bit lanes add up to that sum, and swapping the folded 16 bits
+# puts it back in the big-endian word sum `acc` is.
+fn native_be(native: u64) -> u32
+    var wide = (native & 0xFFFF) + ((native >> 16) & 0xFFFF)
+    wide = wide + ((native >> 32) & 0xFFFF)
+    wide = wide + (native >> 48)
+    var folded = (wide & 0xFFFF) + (wide >> 16)
+    folded = (folded & 0xFFFF) + (folded >> 16)
+    let bits: u32 = folded as u32
+    ((bits & 0xFF) << 8) | (bits >> 8)
+
+fn add_be(acc: u32, be: u32) -> u32
+    let base = inet_carry(inet_carry(acc))
+    inet_carry(base + be)
+
 # Add one 16-bit word to the running sum.
 pub fn inet_sum_word(acc: u32, word: u16) -> u32
     inet_carry(acc + word as u32)
 
 # Fold the carries of `acc` and complement: the checksum field value.
 pub fn inet_fold(acc: u32) -> u16
-    let folded = inet_carry(inet_carry(acc))
-    (0xFFFF - folded) as u16
+    (0xFFFF - inet_fold_raw(acc) as u32) as u16
+
+# Fold `acc` into 16 bits and do not complement. `inet_fold` is this value
+# subtracted from 0xFFFF. Two carries of a u32 fit in a u16. A virtio
+# NEEDS_CSUM field holds this form of the pseudo-header sum; the device
+# adds the segment and complements.
+pub fn inet_fold_raw(acc: u32) -> u16
+    inet_carry(inet_carry(acc)) as u16
+
+# The virtio device's NEEDS_CSUM step. `data` already holds the
+# pseudo-header sum at `off`; this sums `data`, complements, and stores
+# that at `off`. Nothing is written when `off` is not a 16-bit field
+# inside `data`.
+pub fn inet_finish(data: [u8], off: i64) -> bool
+    if off < 0 or data.len < 2 or off > data.len - 2
+        return false
+    be16_put(data, off, inet_fold(inet_sum(0, data)))
+    true
 
 # Fold the high half of `x` into the low half once.
 fn inet_carry(x: u32) -> u32
