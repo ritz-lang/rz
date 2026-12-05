@@ -46,7 +46,9 @@
 # is the prismd serial log. Each session
 # boot also logs out: `exit` in the last pane must bring the login back, deny
 # a wrong password and open a new terminal, and the serial boot's COM1 must
-# show both logins announced by the same process id.
+# show both logins announced by the same process id. Each key of both wrong
+# passwords is timed from send-key to the screendump that shows it in the
+# field (KEYLAG login, KEYLAG relogin): under 250 ms on TCG, 50 ms on KVM.
 #
 # The session boots also type the WM chords (AGAST #5674): Alt+Enter twice
 # tiles three columns, Alt+Space stacks them as rows, Alt+2..Alt+9 and Alt+0
@@ -86,8 +88,8 @@
 #        PRISMD_BOOTS=N  boot `-- mode=prismd` N times, each checked (default 1)
 #        PRISMD_ONLY=1   run only the mode=prismd boots: the stress run
 #        M1_ONLY=1       run only the `-- mode=prism-v2` stage
-#        PRISM_ACCEL=kvm run the `-- mode=prism-v2` stage on KVM, where the
-#                        greeter's key budget is 50 ms (default tcg, 250 ms)
+#        PRISM_ACCEL=kvm boot on KVM, where a login key's budget is 50 ms
+#                        (default tcg, 250 ms)
 #
 # Exit: 0 = the session passed; 1 = a phase failed, an unexpected exit, or
 #       a build failed; 3 = a required tool is missing: a SETUP ERROR, as
@@ -237,6 +239,10 @@ for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
     qemu_ps2+=("${qemu_machine[$i]}")
 done
 
+# The accelerator flags PRISM_ACCEL asks for: none for TCG, -enable-kvm for KVM.
+accel=()
+[ "${PRISM_ACCEL:-tcg}" = "kvm" ] && accel=(-enable-kvm)
+
 # One boot: name, then the -serial argument. Prints prism_session.py's
 # `FRAME <seconds>` when the splash is up, `LOGIN one field under the
 # wordmark` when the login is up, `WALLPAPER behind the terminal` with the
@@ -254,7 +260,7 @@ boot() {
     [ "$scenario" = "doom" ] && vk=(--doom)
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
         --shots "$dir" --timeout "$TIMEOUT" ${vk[@]+"${vk[@]}"} -- \
-        qemu-system-x86_64 -audio none "${machine[@]}" -serial "$serial" -display none
+        qemu-system-x86_64 -audio none ${accel[@]+"${accel[@]}"} "${machine[@]}" -serial "$serial" -display none
 }
 
 # M1.5: the split session (prismd + one fullscreen prismterm). prism_m1.py
@@ -262,9 +268,7 @@ boot() {
 # drives the terminal through QMP.
 boot_split() {
     local dir="$WORK/m1"
-    local accel=()
     mkdir -p "$dir"
-    [ "${PRISM_ACCEL:-tcg}" = "kvm" ] && accel=(-enable-kvm)
     printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
     python3 "$SCRIPT_DIR/prism_m1.py" watch --qmp "$dir/qmp.sock" \
         --serial "$WORK/m1-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
@@ -424,6 +428,7 @@ if [ "$rc" -eq 0 ]; then
                   "TOOL /bin/deckard --help" "TOOL /bin/grab --help" "TOOL /bin/ssh-keygen -h" \
                   "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen" \
                   "${CHORD_MARKERS[@]}" \
+                  "KEYLAG login" "KEYLAG relogin" \
                   "DENIED" "LOGOUT the login came back" "RELOGIN denied a wrong password" "RELOGIN terminal"; do
         if ! printf '%s\n' "$out_none" | grep -qF "$marker"; then
             echo "FAIL: the Prism terminal did not report '$marker' (AGAST #5474)" >&2
@@ -438,7 +443,7 @@ out_ps2="$(boot ps2 none ps2)" || rc=1
 printf '%s\n' "$out_ps2"
 if [ "$rc" -eq 0 ]; then
     for marker in "TILE one terminal tile inside the margin" \
-                  "ECHO before Enter" "CLEAR" "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen" \
+                  "KEYLAG login" "ECHO before Enter" "CLEAR" "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen" \
                   "${CHORD_MARKERS[@]}"; do
         if ! printf '%s\n' "$out_ps2" | grep -qF "$marker"; then
             echo "FAIL: the PS/2-only boot did not report '$marker' (AGAST #5653)" >&2
@@ -524,6 +529,7 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS: make prism boots the Indium session, no serial console"
     echo "PASS: the splash is the Indium art with a translucent bar, the login one field under it"
     echo "PASS: the terminal sits on the Indium wallpaper"
+    echo "PASS: each key of both wrong passwords reached the login field within the key budget"
     echo "PASS: a wrong password was denied, harland logged in, exit logged out, and the login came back in the same process (pid $(login_pids "$WORK/serial.log" | head -1))"
     echo "PASS: the shell echoed keys before Enter, the editor inserted at the caret, and clear left only a prompt"
     echo "PASS: one Ctrl-C stopped a running ping and returned the prompt"

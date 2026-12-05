@@ -14,7 +14,9 @@ Polls screendumps and, in order, requires the splash art covering the screen
 with a translucent progress bar (no pixel of it opaque or black; keys typed
 into it are dropped: no session owns the console yet, so the login that
 follows must be clean), a login that is that art with one field under the bar
-asking for harland's password, a wrong password that the field refuses, the
+asking for harland's password, a wrong password that the field refuses, each
+of its keys timed from send-key to the screendump that shows it (`KEYLAG
+login`: under 250 ms on TCG, 50 ms on KVM, `--key-budget-ms` overrides), the
 password harland, then a terminal on the wallpaper: the interactive rzsh on its pty completes `ec<TAB>` to `echo` and `cat /et<TAB>`
 to `/etc/`, echoes `echo` before Enter is typed (live echo), a completed
 `echo hi` shows a line `hi` and a prompt, `echo xyz` with two Lefts and an
@@ -30,8 +32,8 @@ stopped by one Ctrl-C once its first probe line shows (a program parked on
 the network service, not in a sleep, still dies), then /test/numbered
 printing `line 1` to `line 200`, then Shift+PgUp, typed as the tty's escape
 sequence, showing an earlier line and not the last. Then `exit` logs out:
-the same login must come back clean, deny a wrong password again and open a
-fresh terminal for harland.
+the same login must come back clean, deny a wrong password again (its keys
+timed as `KEYLAG relogin`) and open a fresh terminal for harland.
 The splash's screendump also has to be at least 1400x900 (AGAST #5459):
 below that the frame is the firmware's small default mode, which the loader
 did not raise. The terminal's caret is checked on the screendump too: the
@@ -151,6 +153,12 @@ SPLASH_KEYS = "s p o i l"
 # How long the login must stay clean after it is first seen, so a leak that
 # renders just after the phase change is caught rather than raced past.
 LOGIN_SETTLE_S = 1.0
+# The longest a key typed at the login may take to reach the screen, from
+# send-key to the screendump that shows it, by the machine's accelerator.
+KEY_BUDGET_TCG_MS = 250.0
+KEY_BUDGET_KVM_MS = 50.0
+# How long one key may take to show at all before the phase gives up.
+KEY_SHOW_TIMEOUT_S = 10.0
 # The shell on the pty is already interactive at login, so a TAB reaches its
 # editor directly, which completes a command from $PATH (`ec` -> `echo`) and
 # a path argument (`/et` -> `/etc/`) (AGAST #5470).
@@ -310,6 +318,49 @@ def typed_lf_line(text: str) -> str:
 
 # `exit` in the last pane logs out: the login comes back in the same process.
 LOGOUT = typed_line("exit")
+
+
+def uses_kvm(qemu_argv: list[str]) -> bool:
+    """Whether a QEMU command line runs on KVM rather than TCG."""
+    for i, arg in enumerate(qemu_argv):
+        if arg == "-enable-kvm":
+            return True
+        if arg in ("-accel", "-machine", "-M") and i + 1 < len(qemu_argv):
+            opts = qemu_argv[i + 1].split(",")
+            if opts[0] == "kvm" or any(o.startswith("accel=kvm") for o in opts):
+                return True
+    return False
+
+
+def key_budget_ms(qemu_argv: list[str], override: float | None) -> float:
+    """The key-to-frame budget for this machine: `override`, else by accelerator."""
+    if override is not None:
+        return override
+    return KEY_BUDGET_KVM_MS if uses_kvm(qemu_argv) else KEY_BUDGET_TCG_MS
+
+
+def key_tokens(keys: str) -> list[str]:
+    """The keys of a send-key sequence that type into the field: all but Enter."""
+    return [k for k in keys.split() if k != "ret"]
+
+
+def rect_rgb(width: int, rgb: bytes, rect: tuple[int, int, int, int]) -> bytes:
+    """The RGB bytes of `rect` (x, y, w, h) in a frame `width` wide, row after row."""
+    x, y, w, h = rect
+    return b"".join(rgb[(row * width + x) * 3:(row * width + x + w) * 3]
+                    for row in range(y, y + h))
+
+
+def keylag_verdict(tag: str, lags_ms: list[float], budget_ms: float) -> tuple[bool, str]:
+    """Whether every key's lag is within `budget_ms`, and the line saying so:
+    the `KEYLAG <tag>` marker when it is, the failure (without `FAIL: `) when not."""
+    worst = max(lags_ms)
+    shown = ", ".join(f"{ms:.0f}" for ms in lags_ms)
+    if worst > budget_ms:
+        return False, (f"{tag}: key-to-frame {worst:.0f} ms over the "
+                       f"{budget_ms:.0f} ms budget (keys: {shown} ms)")
+    return True, (f"KEYLAG {tag}: key-to-frame max {worst:.0f} ms, "
+                  f"budget {budget_ms:.0f} ms (keys: {shown} ms)")
 
 
 def load_face(
@@ -1055,6 +1106,62 @@ def save(shots: Path, name: str, shot: Path, text: str) -> None:
     (shots / f"{name}.txt").write_text(text + "\n")
 
 
+def screendump(qmp: fbcon_screen.Qmp, path: Path) -> tuple[int, int, bytes] | None:
+    """The screen as (width, height, RGB bytes), or None when QEMU gave none."""
+    path.unlink(missing_ok=True)
+    reply = qmp.call("screendump", filename=str(path))
+    if "error" in reply or not path.exists():
+        return None
+    return fbcon_screen.read_ppm(path.read_bytes())
+
+
+def type_timed(qmp: fbcon_screen.Qmp, shots: Path, art: Art, face, keys: str,
+               tag: str, budget_ms: float, deadline: float) -> str | None:
+    """Type `keys` into the login field one key at a time, each timed from
+    send-key to the first screendump whose field differs (so the time bounds
+    the latency from above), then press Enter. Prints the `KEYLAG <tag>`
+    line and returns None; returns why instead when a key misses the budget,
+    never shows, or the field does not read one mask per key."""
+    path = shots / "key.ppm"
+    lags: list[float] = []
+    for n, key in enumerate(key_tokens(keys), start=1):
+        before = screendump(qmp, path)
+        if before is None:
+            return f"{tag}: no screendump before key {n}"
+        width, height, rgb = before
+        field = art.stage(width, height, face).field
+        baseline = rect_rgb(width, rgb, field)
+        start = time.monotonic()
+        reply = qmp.call("send-key", keys=[{"type": "qcode", "data": key}])
+        if "error" in reply:
+            raise ConnectionError(f"send-key {key}: {reply['error']}")
+        give_up = min(deadline, start + KEY_SHOW_TIMEOUT_S)
+        lag = None
+        while lag is None and time.monotonic() < give_up:
+            frame = screendump(qmp, path)
+            if frame is not None and rect_rgb(frame[0], frame[2], field) != baseline:
+                lag = time.monotonic() - start
+        if lag is None:
+            return f"{tag}: key {n} ({key}) never reached the login field"
+        lags.append(lag * 1000)
+        masks = "*" * n
+        shown = ""
+        while shown != masks:
+            if time.monotonic() >= give_up:
+                return f"{tag}: the field reads {shown!r} after key {n}, not {masks!r}"
+            frame = screendump(qmp, path)
+            if frame is not None:
+                shown = art.field_line(frame[0], frame[1], frame[2], face)
+        # The key's release (send-key's hold time) lands before the next.
+        time.sleep(fbcon_screen.KEY_GAP_S)
+    ok, line = keylag_verdict(tag, lags, budget_ms)
+    if not ok:
+        return line
+    print(line)
+    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys("ret"))
+    return None
+
+
 def watch(args: argparse.Namespace) -> int:
     shots = Path(args.shots)
     shots.mkdir(parents=True, exist_ok=True)
@@ -1079,6 +1186,7 @@ def watch(args: argparse.Namespace) -> int:
             f"{SSH_HOST} ; echo SSHSHELL=$?")
 
     art = Art()
+    key_budget = key_budget_ms(args.qemu, args.key_budget_ms)
     argv = args.qemu + ["-qmp", f"unix:{args.qmp},server=on,wait=off"]
     start = time.monotonic()
     try:
@@ -1194,7 +1302,10 @@ def watch(args: argparse.Namespace) -> int:
                         phase = "doom-terminal"
                         time.sleep(0.1)
                         continue
-                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(WRONG))
+                    late = type_timed(qmp, shots, art, face, WRONG, "login", key_budget, deadline)
+                    if late is not None:
+                        why = late
+                        break
                     phase = "denied"
                 time.sleep(0.1)
                 continue
@@ -1956,7 +2067,10 @@ def watch(args: argparse.Namespace) -> int:
                 if phase == "logout" and on_login and field == art.k.placeholder:
                     save(shots, "logout", shot, field)
                     print("LOGOUT the login came back")
-                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(WRONG))
+                    late = type_timed(qmp, shots, art, face, WRONG, "relogin", key_budget, deadline)
+                    if late is not None:
+                        why = late
+                        break
                     phase = "relogin-denied"
                 elif phase == "relogin-denied" and on_login and field == art.k.denied:
                     save(shots, "relogin-denied", shot, field)
@@ -2000,6 +2114,9 @@ def main(argv: list[str]) -> int:
     w.add_argument("--qmp", required=True)
     w.add_argument("--shots", required=True)
     w.add_argument("--timeout", type=float, default=300)
+    w.add_argument("--key-budget-ms", type=float, default=None,
+                   help="the login's key-to-frame budget (default 250 under "
+                        "TCG, 50 under KVM)")
     w.add_argument(
         "--vkcube",
         action="store_true",
