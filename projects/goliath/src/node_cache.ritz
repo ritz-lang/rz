@@ -1,0 +1,444 @@
+# node_cache: a bounded cache of verified nodes, evicted by S3-FIFO
+# (docs/GOLIATH2_PROPOSAL.md 6.13)
+#
+# Three FIFO queues. `small` takes each new entry; `main` takes the entries
+# that were hit while in small, and the keys that come back soon after small
+# evicted them; `ghost` remembers those evicted keys, without their values.
+# A hit only raises the entry's two-bit counter: nothing moves.
+#
+# When room is needed, small's head moves to main if it was hit, else it is
+# evicted and its key joins ghost. Main's head goes back to main's tail with
+# its counter lowered, until a head with a zero counter is evicted. A
+# one-pass scan therefore churns through small and ghost and leaves main's
+# hot entries where they are.
+#
+# The bound is in bytes, each value's `cache_bytes`, and is never exceeded.
+# A pinned entry is never evicted: an insert that needs a pinned entry's
+# bytes is refused. Only a value whose type proves it verified may enter.
+#
+# CachedStore puts a NodeCache of VerifiedNodes under a tree's NodeStore:
+# the tree hands it each node it verified and asks it first on each load.
+
+import ritzlib.arena { Arena, Handle, handle }
+import ritzlib.deque { VecDeque }
+import ritzlib.hash { Hash, Eq }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import goliath.ref { Laddr, Ref }
+import goliath.tree { NodeStore, StoreError }
+import goliath.tree_block { VerifiedNode }
+
+# The counter a hit raises: two bits.
+const FREQ_MAX: u8 = 3
+
+# Small's share of the bound, in percent.
+const SMALL_PERCENT: i64 = 10
+
+# Removed entries' handles the queues may carry beyond one per live entry
+# before they are swept out.
+const STALE_SLACK: i64 = 64
+
+# What a cached value costs against the bound.
+pub trait CacheCost
+    fn cache_bytes(self: @Self) -> i64
+
+# Why a value was not cached.
+pub enum CacheError
+    TooBig(i64)             # the value's bytes: more than the whole bound
+    Full                    # pinned entries hold the bytes the value needs
+
+# What the cache has done since it was made.
+pub struct CacheStats
+    hits: i64
+    misses: i64
+    evictions: i64
+    ghost_hits: i64         # inserts of a key ghost remembered, which go to main
+
+enum Queue
+    Small
+    Main
+
+struct Entry<K, V>
+    key: K
+    value: V
+    bytes: i64
+    freq: u8
+    pins: i64
+    queue: Queue
+
+# An entry's place in the arena. A copy type, where a Handle to a move-only
+# Entry is move-only (§13.1), so the queues and index hold this.
+struct EntryId
+    index: i64
+    generation: i64
+
+# A queue's head after the eviction decision: whether it stays in the cache.
+struct Verdict<K>
+    key: K
+    bytes: i64
+    stays: bool
+
+struct Ghost<K>
+    key: K
+    seq: u64                # this sighting; the index holds the newest
+    bytes: i64
+
+# A cache of at most `bound` bytes of values, keyed by `K`.
+pub struct NodeCache<K: Hash + Eq, V: CacheCost>
+    bound: i64
+    used: i64
+    pinned: i64             # bytes of pinned entries
+    small_bytes: i64
+    entries: Arena<Entry<K, V>>
+    index: HashMap<K, EntryId>
+    small: VecDeque<EntryId>
+    main: VecDeque<EntryId>
+    ghost: VecDeque<Ghost<K>>
+    ghost_index: HashMap<K, u64>
+    ghost_bytes: i64        # of every sighting still queued, current or not
+    ghost_seq: u64
+    stale: i64              # handles in small and main to removed entries
+    stats: CacheStats
+
+# An empty cache that holds at most `bound` bytes of values.
+pub fn node_cache_new<K: Hash + Eq, V: CacheCost>(bound: i64) -> NodeCache<K, V>
+    NodeCache<K, V> {
+        bound: bound,
+        used: 0,
+        pinned: 0,
+        small_bytes: 0,
+        entries: Arena.new(),
+        index: hashmap_new<K, EntryId>(),
+        small: VecDeque.new(),
+        main: VecDeque.new(),
+        ghost: VecDeque.new(),
+        ghost_index: hashmap_new<K, u64>(),
+        ghost_bytes: 0,
+        ghost_seq: 0,
+        stale: 0,
+        stats: CacheStats { hits: 0, misses: 0, evictions: 0, ghost_hits: 0 },
+    }
+
+impl<K: Hash + Eq, V: CacheCost> NodeCache<K, V>
+    # The value cached under `key`, lent until the cache next changes, or
+    # None. A hit raises the entry's counter; it moves nothing.
+    pub fn get(self: @&NodeCache<K, V>, key: K) -> Option<@V>
+        let h: EntryId = match self.index.get(key)
+            Some(h) => h
+            None =>
+                self.stats.misses += 1
+                return None
+        match self.entries.get_mut(handle_of<K, V>(h))
+            Some(e) =>
+                if e.freq < FREQ_MAX
+                    e.freq += 1
+                self.stats.hits += 1
+                Some(@e.value)
+            None =>
+                self.stats.misses += 1
+                None
+
+    # True when `key` is cached. Counts nothing and raises nothing.
+    pub fn contains(self: @NodeCache<K, V>, key: K) -> bool
+        self.index.contains(key)
+
+    # Cache `value` under `key`, replacing any value there, evicting what
+    # S3-FIFO picks to make room. A key ghost remembers goes straight to
+    # main. TooBig when the value alone exceeds the bound; Full when pinned
+    # entries leave it no room. A refused value is dropped.
+    pub fn insert_verified(self: @&NodeCache<K, V>, key: K, value: V) -> Result<(), CacheError>
+        let bytes: i64 = value.cache_bytes()
+        if bytes > self.bound
+            return Err(CacheError.TooBig(bytes))
+        match self.index.get(key)
+            Some(h) =>
+                return self.replace(h, value, bytes)
+            None =>
+                pass
+        if self.pinned + bytes > self.bound
+            return Err(CacheError.Full)
+        self.make_room(bytes, None)
+        var queue: Queue = Queue.Small
+        if self.ghost_index.contains(key)
+            self.ghost_index.remove(key)
+            self.stats.ghost_hits += 1
+            queue = Queue.Main
+        let entry: Entry<K, V> = Entry {
+            key: key, value: value, bytes: bytes, freq: 0, pins: 0, queue: queue,
+        }
+        let h: EntryId = id_of<K, V>(self.entries.alloc(entry))
+        self.index.insert(key, h)
+        self.used += bytes
+        match queue
+            Small =>
+                self.small.push_back(h)
+                self.small_bytes += bytes
+            Main =>
+                self.main.push_back(h)
+        Ok(())
+
+    # Drop the entry under `key`, pinned or not, without remembering its
+    # key in ghost: its value is no longer the one to keep, such as a node
+    # written over. False when `key` is not cached.
+    pub fn remove(self: @&NodeCache<K, V>, key: K) -> bool
+        let h: EntryId = match self.index.get(key)
+            Some(h) => h
+            None => return false
+        self.index.remove(key)
+        let gone: Entry<K, V> = match self.entries.free(handle_of<K, V>(h))
+            Some(e) => e
+            None => return false
+        self.used -= gone.bytes
+        if gone.pins > 0
+            self.pinned -= gone.bytes
+        match gone.queue
+            Small =>
+                self.small_bytes -= gone.bytes
+            Main =>
+                pass
+        self.stale += 1
+        if self.stale > self.entries.len() + STALE_SLACK
+            sweep_queue<K, V>(@self.entries, @&self.small)
+            sweep_queue<K, V>(@self.entries, @&self.main)
+            self.stale = 0
+        true
+
+    # Hold the entry under `key` in the cache until as many `unpin`s.
+    # False when `key` is not cached.
+    pub fn pin(self: @&NodeCache<K, V>, key: K) -> bool
+        let h: EntryId = match self.index.get(key)
+            Some(h) => h
+            None => return false
+        match self.entries.get_mut(handle_of<K, V>(h))
+            Some(e) =>
+                if e.pins == 0
+                    self.pinned += e.bytes
+                e.pins += 1
+                true
+            None =>
+                false
+
+    # Undo one `pin`. False when `key` is not cached or not pinned.
+    pub fn unpin(self: @&NodeCache<K, V>, key: K) -> bool
+        let h: EntryId = match self.index.get(key)
+            Some(h) => h
+            None => return false
+        match self.entries.get_mut(handle_of<K, V>(h))
+            Some(e) =>
+                if e.pins == 0
+                    return false
+                e.pins -= 1
+                if e.pins == 0
+                    self.pinned -= e.bytes
+                true
+            None =>
+                false
+
+    # The bytes of the cached values: never more than `bound`.
+    pub fn used(self: @NodeCache<K, V>) -> i64
+        self.used
+
+    # The bound the cache was made with.
+    pub fn bound(self: @NodeCache<K, V>) -> i64
+        self.bound
+
+    # How many values are cached.
+    pub fn len(self: @NodeCache<K, V>) -> i64
+        self.entries.len()
+
+    # The handles small and main hold, removed entries' included: what the
+    # queues cost besides the values. Never more than STALE_SLACK past twice
+    # the entries cached.
+    pub fn queued(self: @NodeCache<K, V>) -> i64
+        self.small.len() + self.main.len()
+
+    # The hit, miss, eviction and ghost-hit counts.
+    pub fn stats(self: @NodeCache<K, V>) -> CacheStats
+        self.stats
+
+    # Give the entry `h` the new `value`, evicting others, never `h`, to fit
+    # its new size. Its counter, pins and queue stay.
+    fn replace(
+        self: @&NodeCache<K, V>,
+        h: EntryId,
+        value: V,
+        bytes: i64,
+    ) -> Result<(), CacheError>
+        let (old, pinned) = match self.entries.get(handle_of<K, V>(h))
+            Some(e) => (e.bytes, e.pins > 0)
+            None => (0, false)
+        let others_pinned: i64 = if pinned then self.pinned - old else self.pinned
+        if others_pinned + bytes > self.bound
+            return Err(CacheError.Full)
+        if bytes > old
+            self.make_room(bytes - old, Some(h))
+        match self.entries.get_mut(handle_of<K, V>(h))
+            Some(e) =>
+                e.value = value
+                e.bytes = bytes
+                match e.queue
+                    Small =>
+                        self.small_bytes += bytes - old
+                    Main =>
+                        pass
+            None =>
+                pass
+        self.used += bytes - old
+        if pinned
+            self.pinned += bytes - old
+        Ok(())
+
+    # Evict until `incoming` more bytes fit, sparing `keep` and every pinned
+    # entry. The caller checked that the unpinned bytes make the room, so
+    # each pass frees bytes or lowers a counter, and the loop ends.
+    fn make_room(self: @&NodeCache<K, V>, incoming: i64, keep: Option<EntryId>)
+        let small_target: i64 = self.bound * SMALL_PERCENT / 100
+        while self.used + incoming > self.bound
+            if self.small_bytes > small_target or self.main.is_empty()
+                self.evict_small(keep)
+            else
+                self.evict_main(keep)
+
+    # Small's head: to main if it was hit or must stay, else out, its key
+    # to ghost.
+    fn evict_small(self: @&NodeCache<K, V>, keep: Option<EntryId>)
+        let h: EntryId = match self.small.pop_front()
+            Some(h) => h
+            None => return
+        let spared: bool = is_kept(keep, h)
+        let v: Verdict<K> = match self.entries.get_mut(handle_of<K, V>(h))
+            Some(e) =>
+                let go_main: bool = e.freq > 0 or e.pins > 0 or spared
+                if go_main
+                    e.freq = 0
+                    e.queue = Queue.Main
+                Verdict { key: e.key, bytes: e.bytes, stays: go_main }
+            None =>
+                self.stale -= 1
+                return
+        self.small_bytes -= v.bytes
+        if v.stays
+            self.main.push_back(h)
+            return
+        self.evict(h, v.key, v.bytes)
+        self.remember(v.key, v.bytes)
+
+    # Main's head: back to main's tail with its counter lowered, or out at
+    # zero. A pinned or spared head goes round unchanged.
+    fn evict_main(self: @&NodeCache<K, V>, keep: Option<EntryId>)
+        let h: EntryId = match self.main.pop_front()
+            Some(h) => h
+            None => return
+        let spared: bool = is_kept(keep, h)
+        let v: Verdict<K> = match self.entries.get_mut(handle_of<K, V>(h))
+            Some(e) =>
+                var again: bool = e.pins > 0 or spared
+                if not again and e.freq > 0
+                    e.freq -= 1
+                    again = true
+                Verdict { key: e.key, bytes: e.bytes, stays: again }
+            None =>
+                self.stale -= 1
+                return
+        if v.stays
+            self.main.push_back(h)
+            return
+        self.evict(h, v.key, v.bytes)
+
+    fn evict(self: @&NodeCache<K, V>, h: EntryId, key: K, bytes: i64)
+        self.index.remove(key)
+        let gone: Option<Entry<K, V>> = self.entries.free(handle_of<K, V>(h))
+        self.used -= bytes
+        self.stats.evictions += 1
+
+    # Add `key` to ghost, which keeps as many bytes' worth of keys as main
+    # may hold, dropping its oldest sightings.
+    fn remember(self: @&NodeCache<K, V>, key: K, bytes: i64)
+        self.ghost_seq += 1
+        self.ghost.push_back(Ghost { key: key, seq: self.ghost_seq, bytes: bytes })
+        self.ghost_index.insert(key, self.ghost_seq)
+        self.ghost_bytes += bytes
+        let main_target: i64 = self.bound - self.bound * SMALL_PERCENT / 100
+        while self.ghost_bytes > main_target and self.forget_oldest()
+            pass
+
+    # Drop ghost's oldest sighting, and its key if no newer sighting holds
+    # it. False when ghost is empty.
+    fn forget_oldest(self: @&NodeCache<K, V>) -> bool
+        let g: Ghost<K> = match self.ghost.pop_front()
+            Some(g) => g
+            None => return false
+        self.ghost_bytes -= g.bytes
+        let newest: u64 = self.ghost_index.get(g.key).unwrap_or(0)
+        if newest == g.seq
+            self.ghost_index.remove(g.key)
+        true
+
+# Drop from `queue` the handles whose entries were removed.
+fn sweep_queue<K, V>(entries: @Arena<Entry<K, V>>, queue: @&VecDeque<EntryId>)
+    var left: i64 = queue.len()
+    while left > 0
+        left -= 1
+        match queue.pop_front()
+            Some(h) =>
+                if entries.get(handle_of<K, V>(h)).is_some()
+                    queue.push_back(h)
+            None =>
+                return
+
+fn handle_of<K, V>(id: EntryId) -> Handle<Entry<K, V>>
+    handle<Entry<K, V>>(id.index, id.generation)
+
+fn id_of<K, V>(h: Handle<Entry<K, V>>) -> EntryId
+    EntryId { index: h.index(), generation: h.generation() }
+
+fn is_kept(keep: Option<EntryId>, h: EntryId) -> bool
+    match keep
+        Some(k) => k.index == h.index and k.generation == h.generation
+        None => false
+
+# A node's cost against the bound: its block.
+impl CacheCost for VerifiedNode
+    fn cache_bytes(self: @VerifiedNode) -> i64
+        self.byte_len()
+
+# A NodeStore that keeps up to a bound of verified nodes in front of `S`.
+pub struct CachedStore<S>
+    inner: S
+    cache: NodeCache<Laddr, VerifiedNode>
+
+# `inner` behind a node cache of at most `bound` bytes.
+pub fn cached_store<S: NodeStore>(inner: S, bound: i64) -> CachedStore<S>
+    CachedStore<S> { inner: inner, cache: node_cache_new<Laddr, VerifiedNode>(bound) }
+
+impl<S: NodeStore> CachedStore<S>
+    # The cache, for its counters and size.
+    pub fn cache(self: @CachedStore<S>) -> @NodeCache<Laddr, VerifiedNode>
+        @self.cache
+
+impl<S: NodeStore> NodeStore for CachedStore<S>
+    fn read_node(self: @&CachedStore<S>, at: Laddr, into: [u8]) -> Result<(), StoreError>
+        self.inner.read_node(at, into)
+
+    # A node written over `at` replaces the old one, so the kept copy goes.
+    fn write_node(self: @&CachedStore<S>, at: Laddr, from: [u8]) -> Result<(), StoreError>
+        self.cache.remove(at)
+        self.inner.write_node(at, from)
+
+    fn cached_node(self: @&CachedStore<S>, at: Laddr, want: @Ref) -> Option<VerifiedNode>
+        match self.cache.get(at)
+            Some(node) =>
+                if node.names(want, at)
+                    return Some(node.clone())
+                None
+            None =>
+                None
+
+    # A node the cache refuses (pinned entries fill it) is dropped: the
+    # next load reads it again.
+    fn keep_node(self: @&CachedStore<S>, node: VerifiedNode)
+        let at: Laddr = node.at()
+        match self.cache.insert_verified(at, node)
+            Ok(_) => pass
+            Err(_) => pass

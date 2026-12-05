@@ -4,7 +4,9 @@
 # by NodeId handles, a root, and the transaction group that changes go to.
 # Nodes come from a NodeStore on first use, and each is believed only after
 # its bytes hash to the Ref its parent holds, its trailer checks and its
-# level, kind and first key are what the parent expects.
+# level, kind and first key are what the parent expects. A store may keep
+# the nodes it verified (node_cache.ritz's CachedStore) and hand one back
+# when its parent names it again, sparing the read and the hash.
 #
 # Copy on write: the first change to a node in a group copies it, and the
 # copy's parent is changed too, up to the root. A node that is clean (on
@@ -36,7 +38,7 @@ import goliath.tree_body {
     BodyError, LeafEntry, BranchEntry, TREE_KEY_MAX, key_order, leaf_item_len, branch_item_len,
     leaf_value_max, encode_leaf_item, encode_branch_item, decode_leaf_body, decode_branch_body
 }
-import goliath.tree_block { BlockFault, node_seal, node_open }
+import goliath.tree_block { BlockFault, VerifiedNode, node_seal, node_verify }
 
 # The blocks one node takes on the device.
 pub const NODE_BLOCKS: u64 = 4
@@ -49,11 +51,17 @@ pub enum StoreError
     Io                      # the device refused the read, write or flush
     OutOfRange              # the address lies outside the device
 
-# Where nodes live: a device, or a test's fake of one. Each call moves one
-# whole node, NODE_SIZE bytes, at a node-aligned block address.
+# Where nodes live: a device, or a test's fake of one. Each read or write
+# moves one whole node, NODE_SIZE bytes, at a node-aligned block address.
+# `cached_node` and `keep_node` are a node cache's: a store without one
+# answers None and drops what it is given.
 pub trait NodeStore
     fn read_node(self: @&Self, at: Laddr, into: [u8]) -> Result<(), StoreError>
     fn write_node(self: @&Self, at: Laddr, from: [u8]) -> Result<(), StoreError>
+    # A copy of the kept node that `want` names at `at`, or None.
+    fn cached_node(self: @&Self, at: Laddr, want: @Ref) -> Option<VerifiedNode>
+    # Keep `node`, which the tree just verified, for a later `cached_node`.
+    fn keep_node(self: @&Self, node: VerifiedNode)
 
 # Why a tree operation did not complete.
 pub enum TreeError
@@ -196,7 +204,9 @@ impl Tree
     pub fn edge_of(self: @Tree, node: NodeId) -> Option<Edge>
         self.nodes[node.index].written
 
-    # Nodes in the arena, live or loaded: what the tree holds in memory.
+    # Nodes in the arena, live or loaded: what the tree holds in memory. A
+    # loaded node stays until it is retired, so this is not bounded by a
+    # store's node cache, which only spares the reads of nodes not loaded.
     pub fn resident(self: @Tree) -> i64
         self.nodes.len() - self.spare.len()
 
@@ -417,9 +427,31 @@ fn child_at<S: NodeStore>(
             t.nodes[parent.index].branches[i].child = Child.Mem(id)
             Ok(id)
 
+# The node `edge` points at, verified against the Ref the parent holds:
+# the store's kept copy, or else a read checked by node_verify.
+fn fetch_node<S: NodeStore>(store: @&S, edge: @Edge, kind: TreeKind) -> Result<Fetched, TreeError>
+    let at: Laddr = edge.hint.at
+    match store.cached_node(at, @edge.want)
+        Some(node) =>
+            return Ok(Fetched { node: node, fresh: false })
+        None =>
+            pass
+    var buf: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
+    match store.read_node(at, buf[0..NODE_SIZE])
+        Ok(_) => pass
+        Err(e) => return Err(TreeError.Store(e))
+    match node_verify(buf, @edge.want, at, kind)
+        Ok(node) => Ok(Fetched { node: node, fresh: true })
+        Err(fault) => Err(TreeError.Damaged(at, fault))
+
+struct Fetched
+    node: VerifiedNode
+    fresh: bool             # read from the device, not the store's cache
+
 # Read the node `edge` points at and believe it only if it is what the
-# parent says (node_open), its level is `level` (any level for a root) and
-# its first key is not below `floor`. Only a root may be empty.
+# parent says (fetch_node), its level is `level` (any level for a root) and
+# its first key is not below `floor`. Only a root may be empty. A node read
+# from the device goes to the store's cache once it is believed.
 fn load_node<S: NodeStore>(
     t: @&Tree,
     store: @&S,
@@ -428,12 +460,8 @@ fn load_node<S: NodeStore>(
     floor: [u8],
 ) -> Result<NodeId, TreeError>
     let at: Laddr = edge.hint.at
-    var buf: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
-    let block: [u8] = buf[0..NODE_SIZE]
-    match store.read_node(at, block)
-        Ok(_) => pass
-        Err(e) => return Err(TreeError.Store(e))
-    let view: NodeView = match node_open(block, @edge.want, at, t.kind)
+    let fetched: Fetched = fetch_node(store, @edge, t.kind)?
+    let view: NodeView = match fetched.node.view(t.kind)
         Ok(v) => v
         Err(fault) => return Err(TreeError.Damaged(at, fault))
     let h: NodeHeader = view.header
@@ -467,7 +495,10 @@ fn load_node<S: NodeStore>(
         for i in 0..items.len()
             let child: Edge = Edge { want: items[i].want, hint: items[i].hint }
             node.branches.push(Branch { first: owned_copy(items[i].key), child: Child.Disk(child) })
-    Ok(t.add_node(node))
+    let id: NodeId = t.add_node(node)
+    if fetched.fresh
+        store.keep_node(fetched.node)
+    Ok(id)
 
 # The leaf whose range covers `key`, and the path of branches to it.
 fn descend<S: NodeStore>(
