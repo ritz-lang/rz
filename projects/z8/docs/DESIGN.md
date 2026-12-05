@@ -721,7 +721,7 @@ passes, and a Node difference is evidence to read, not a verdict to copy.
 | Milestone | test262 measure |
 |---|---|
 | ZM1 | sage's 174 tests ported and green; `language/expressions`, `language/functions`, `language/statements` smoke directories ≥ 50% |
-| ZM2 | ES5-era directories ≥ 90%; no crash/timeout in the run |
+| ZM2 | ES5-era directories ≥ 90%; no crash/timeout in the run. The directories and the measured rates are in [TEST262.md](TEST262.md) |
 | ZM3 | ES2015+ directories ≥ 80%; modules, generators, promises, proxies individually ≥ 70% |
 | ZM4 | no regression; GC/IC benchmarks recorded; full suite runs in the builder matrix within its time budget |
 | ZM5 | Tempest cut-over complete; test262 is the regression bar for every later change |
