@@ -28,13 +28,13 @@ import boot_abi.handoff {
     HARLAND_BOOT_FLAG_FAULT_PERSIST, HARLAND_BOOT_FLAG_FAULT_SYNC, HARLAND_BOOT_FLAG_FAULT_USB,
     HARLAND_BOOT_FLAG_USB_NO_MSIX, HARLAND_BOOT_FLAG_USB_POLL, HARLAND_BOOT_FLAG_SMP_USER,
     HARLAND_BOOT_FLAG_NETD_SPIN, HARLAND_BOOT_FLAG_NETD_BUSY, HARLAND_BOOT_FLAG_NIC_MSI,
-    HARLAND_BOOT_FLAG_HDA_POLL, HARLAND_MEM_USABLE, HARLAND_MEM_RESERVED,
-    HARLAND_MEM_ACPI_RECLAIMABLE, HARLAND_BOOT_FLAG_TSC_NO_PIT,
+    HARLAND_BOOT_FLAG_HDA_POLL, HARLAND_BOOT_FLAG_TSC_NO_PIT,
     HARLAND_BOOT_FLAG_CRASH_EXPORT, HARLAND_BOOT_FLAG_CRASH_USB
 }
+import boot_abi.efi_mem { handoff_mem_type }
 import boot_abi.elf64 { Elf64Ehdr, Elf64Phdr, Elf64Shdr, Elf64Sym, ELF_MAGIC, ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, PT_LOAD, SHT_SYMTAB }
 import boot_abi.gop { ModeInfo, choose_mode }
-import boot_abi.load_range { LoadRange, load_range_empty }
+import boot_abi.load_range { LoadRange, load_range_empty, LOAD_PAGE_SIZE }
 import boot_abi.file_read { ReadError, read_exactly }
 import ritzlib.option
 import ritzlib.result
@@ -367,6 +367,9 @@ fn efi_exit_boot_services(map_key: u64) -> u64
 fn efi_allocate_pages(alloc_type: u32, mem_type: u32, pages: u64, addr: *u64) -> u64
     return (g_boot_services.allocate_pages as EfiFn4)(alloc_type as u64, mem_type as u64, pages, addr as u64)
 
+fn efi_free_pages(addr: u64, pages: u64) -> u64
+    return (g_boot_services.free_pages as EfiFn2)(addr, pages)
+
 fn efi_free_pool(buffer: *u8) -> u64
     return (g_boot_services.free_pool as EfiFn1)(buffer as u64)
 
@@ -667,6 +670,39 @@ fn load_page_tables()
     asm x86_64:
         movq {pml4_addr}, %rax
         movq %rax, %cr3
+
+# ============================================================================
+# The kernel's stack
+# ============================================================================
+
+# The stack kernel_main starts on, as EfiLoaderData so the kernel's memory map
+# keeps it reserved. Firmware's stack, which the loader runs on, is
+# boot-services data: free RAM once boot services exit. 128 KiB, as deep as
+# OVMF's DXE stack.
+const KERNEL_STACK_PAGES: u64 = 32
+var kernel_stack_top: u64 = 0
+
+# Allocate the kernel's stack: its top, or the EFI status firmware refused with.
+fn allocate_kernel_stack() -> Result<u64, u64>
+    var addr: u64 = 0
+    let pages: u64 = KERNEL_STACK_PAGES
+    let status: u64 = efi_allocate_pages(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, pages, @addr)
+    if status != EFI_SUCCESS
+        return Err(status)
+    Ok(addr + pages * LOAD_PAGE_SIZE)
+
+# The kernel file, read whole into kernel_buffer, is scratch once its
+# segments are copied out. Its pages go back to firmware before the final
+# memory map, which then shows them as free RAM. A refusal only costs the
+# kernel those pages: they stay EfiLoaderData, reported reserved.
+fn release_kernel_file()
+    let pages: u64 = (kernel_size + LOAD_PAGE_SIZE - 1) / LOAD_PAGE_SIZE
+    let status: u64 = efi_free_pages(kernel_buffer as u64, pages)
+    kernel_buffer = 0 as *u8
+    if status != EFI_SUCCESS
+        note("    WARNING: FreePages refused the kernel file buffer: ")
+        note_hex(status)
+        note("\n")
 
 # ============================================================================
 # Memory Map Processing
@@ -974,14 +1010,6 @@ const BOOT_MEMORY_MAP_MAX: u32 = 384
 var boot_memory_map: [384]HarlandMemEntry
 var boot_memory_map_count: u32 = 0
 
-fn convert_efi_memory_type(efi_type: u32) -> u32
-    if efi_type == EFI_CONVENTIONAL_MEMORY
-        return HARLAND_MEM_USABLE
-    if efi_type == EFI_ACPI_RECLAIM_MEMORY
-        return HARLAND_MEM_ACPI_RECLAIMABLE
-    # Everything else is reserved
-    return HARLAND_MEM_RESERVED
-
 fn build_boot_info()
     note("  Building BootInfo structure...\n")
 
@@ -997,9 +1025,7 @@ fn build_boot_info()
     while i < num_entries && boot_memory_map_count < BOOT_MEMORY_MAP_MAX
         let desc: *EfiMemoryDescriptor = (@memory_map_buffer[0] + i * memory_map_desc_size) as *EfiMemoryDescriptor
 
-        # Only include usable and ACPI reclaimable memory in our map
-        # (kernel needs to know about usable memory for PMM)
-        let our_type: u32 = convert_efi_memory_type(desc.mem_type)
+        let our_type: u32 = handoff_mem_type(desc.mem_type)
 
         boot_memory_map[boot_memory_map_count].base = desc.physical_start
         boot_memory_map[boot_memory_map_count].length = desc.number_of_pages * 4096
@@ -1916,12 +1942,21 @@ fn jump_to_kernel()
     note_hex(boot_info_addr)
     note("\n")
 
+    note("  Kernel stack top: ")
+    note_hex(kernel_stack_top)
+    note("\n")
+
     # Jump to kernel with System V calling convention (RDI = boot_info)
     # The kernel uses System V, but we've been using MS x64 (Windows target)
-    # So we use inline asm to set up the registers correctly
+    # So we use inline asm to set up the registers correctly. RSP moves last,
+    # as the operands may be addressed through it; the pushed 0 stands for
+    # a return address, so kernel_main starts with RSP + 8 16-byte aligned.
+    let stack_top: u64 = kernel_stack_top
     asm x86_64:
         movq {boot_info_addr}, %rdi
         movq {kernel_virt}, %rax
+        movq {stack_top}, %rsp
+        pushq $0
         jmpq *%rax
 
 # ritzlib's core stop (gvec, hashmap and fmt.digits declare it extern; a
@@ -1995,6 +2030,7 @@ pub fn efi_main(image_handle: u64, system_table: *EfiSystemTable) -> u64
                 conout_say("harland loader FATAL: the kernel ELF could not be loaded\n")
                 note("FATAL: Failed to parse/load kernel ELF\n")
                 return 1
+            release_kernel_file()
             stage("kernel ELF loaded")
 
     if get_memory_map() != 0
@@ -2007,6 +2043,14 @@ pub fn efi_main(image_handle: u64, system_table: *EfiSystemTable) -> u64
         return 1
     setup_page_tables()
     stage("page tables ready")
+    match allocate_kernel_stack()
+        Ok(top) => kernel_stack_top = top
+        Err(status) =>
+            conout_say("harland loader FATAL: the kernel stack could not be allocated\n")
+            note("FATAL: cannot allocate the kernel stack: EFI status ")
+            note_hex(status)
+            note("\n")
+            return 1
 
     # Get final memory map (needed for ExitBootServices and HarlandBootInfo)
     if get_memory_map() != 0
