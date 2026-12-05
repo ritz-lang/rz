@@ -195,6 +195,29 @@ def test_milestone_ptr_len_param_pair_target_is_met(tree_measured):
     assert measured["scalars"]["ptr_len_param_pair"] <= 40
 
 
+# M1.3's targets that the tree has reached zero on.  A pin above zero is slack
+# a regression could spend without failing the gate, so the committed
+# allowance (base plus every acceptance) must hold each of them at zero.
+_ZERO_PINS = (
+    "hand_fns_over_sloc_limit",
+    "hand_files_over_sloc_limit",
+    "ptr_len_param_pair",
+    "cycle_sccs",
+    "cycle_modules",
+)
+
+
+def test_reached_targets_are_pinned_at_zero():
+    allowance = effective_baseline(
+        load_baseline(DEFAULT_BASELINE), load_acceptances(DEFAULT_ACCEPT)
+    )
+    pins = {name: allowance["scalars"].get(name) for name in _ZERO_PINS}
+    assert pins == dict.fromkeys(_ZERO_PINS, 0)
+    assert allowance.get("cycle_module_names", []) == []
+    assert allowance.get("long_fns", {}) == {}
+    assert allowance.get("large_files", {}) == {}
+
+
 def test_worse_scalar_regresses_and_names_metric_baseline_measured():
     m = _baseline(scalars={"ptr_len_param_pair": 917})
     findings = compare(m, _baseline())
