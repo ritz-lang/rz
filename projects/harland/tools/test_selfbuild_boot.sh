@@ -2,7 +2,7 @@
 # The compiler builds itself on Harland (M1.6): one boot of the dev-box
 # image in which the guest's own rz builds ritz1 from /src/rz with the
 # image's ritz1_bootstrap -> rllvm -> rld, and the binary comes back to the
-# host over COM1.
+# host on the guest's data disk.
 #
 # The image is the dev box's (projects/indium/Makefile, DEVBOX_INITRAMFS),
 # assembled from the gate's OS build like every boot step:
@@ -20,14 +20,18 @@
 # program, prints "[init] run /test/selfbuild_check exited N" and powers off.
 #
 # selfbuild_check (projects/harland/tier1/src/selfbuild_check.ritz) runs
-# `rz build /src/rz/projects/ritz/ritz1`, then writes the linked
-# ritz1.harland to the console as "[selfbuild] b64" lines with its size and
-# sha256. tools/selfbuild_copyout.py decodes them into ritz1.harland and
-# refuses a copy whose line count, size or sha256 is not the guest's. The
-# copy is what M1.6's byte-for-byte comparison with the Linux build reads.
+# `rz build /src/rz/projects/ritz/ritz1`, prints the linked ritz1.harland's
+# size and sha256, writes it to /var/ritz1.harland and syncs /var. kfs saves
+# /var to virtio-blk device 1, a blank raw disk here (device 0 is an empty
+# placeholder: the initramfs comes from the ESP). After power-off
+# tools/selfbuild_copyout.py takes the file out of the disk's goliath image
+# with the host goliath CLI and refuses a copy whose size or sha256 is not
+# the guest's. The copy is what M1.6's byte-for-byte comparison with the
+# Linux build reads. COM1 carries the log only: 12 MB over a 16550 cost one
+# VM exit per byte, 414 s of a 739 s boot.
 #
 # What it measures, printed on the last lines: the guest's build time, the
-# copy-out time and line count, the ELF's size and sha256, and the boot's
+# time to save the ELF to /var, the ELF's size and sha256, and the boot's
 # wall time.
 #
 # KVM where QEMU can start under it (tools/accel.sh), else TCG at four
@@ -36,7 +40,7 @@
 #
 # Usage: tools/test_selfbuild_boot.sh
 #        SKIP_BUILD=1    consume the existing out/<compiler>/<profile>/ image
-#        BOOT_TIMEOUT=N  seconds the boot may take (default 1200; TCG: x4)
+#        BOOT_TIMEOUT=N  seconds the boot may take (default 600; TCG: x4)
 #        KEEP_WORK=DIR   copy the serial log (selfbuild.log) and the guest's
 #                        ritz1.harland into DIR
 #        OVMF_CODE=F     OVMF firmware (default: search the usual paths)
@@ -69,11 +73,9 @@ fi
 # shellcheck source=SCRIPTDIR/accel.sh
 . "$SCRIPT_DIR/accel.sh"
 accel_setup
-# A KVM boot took 739 s: 292 s building, 414 s sending the ELF over COM1 at
-# ~40 KB/s. 1200 s is 1.6x that. Down to ~600 once the copy-out is fast
-# (AGAST #5715). The guest has no display (-vga none): fbcon drawing 16 MB
-# of base64 cost another 70 s.
-TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-1200}")
+# A KVM boot builds ritz1 in 236-292 s and saves it to /var in seconds;
+# 600 s is twice the slowest build.
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 
 # ritz1_bootstrap reserves far more address space than it touches: compiling
 # ritz1's main.ritz with no interface cache (the guest's first step) maps
@@ -99,6 +101,10 @@ for name in rz ritz1_bootstrap rllvm rld; do
 done
 [ -f "$INITRAMFS_TEST/selfbuild_check.elf" ] \
     || { echo "FAIL: not in the packaged image: /test/selfbuild_check"; exit 1; }
+# The host CLI that reads the data disk's goliath image, built with the OS
+# by build_os.sh.
+GOLIATH="$PROJECTS_DIR/goliath/build/debug/goliath"
+[ -x "$GOLIATH" ] || setup_error "goliath CLI not built: $GOLIATH (indium/tools/build_os.sh builds it)"
 SHIM="$PROJECTS_DIR/ritz/runtime/ritz_start.harland.x86_64.o"
 LINK_SCRIPT="$PROJECTS_DIR/ritz/runtime/harland/linker_pie.ld"
 [ -f "$SHIM" ] || setup_error "runtime shim not built: $SHIM (build the ritz1_bootstrap Harland ELF first)"
@@ -137,13 +143,23 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     fi
 done
 
+# kfs keeps /var on virtio-blk device 1; device 0 stands in for the
+# initramfs disk this boot doesn't use. Both sparse: the data disk needs
+# room for two images of /var (block_store.ritz).
+truncate -s 1M "$WORK/placeholder.img"
+truncate -s 256M "$WORK/data.img"
+
 LOG="$WORK/selfbuild.log"
 echo "--- boot: selfbuild_check (timeout ${TIMEOUT}s)"
 started=$(date +%s)
 timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m "$GUEST_MEM" \
     -display none -vga none -no-reboot -monitor none -serial "file:$LOG" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
-    -drive "format=raw,file=fat:rw:$ESP"
+    -drive "format=raw,file=fat:rw:$ESP" \
+    -drive "file=$WORK/placeholder.img,format=raw,if=none,id=placeholder" \
+    -device virtio-blk-pci,drive=placeholder,disable-legacy=on \
+    -drive "file=$WORK/data.img,format=raw,if=none,id=data" \
+    -device virtio-blk-pci,drive=data,disable-legacy=on
 qrc=$?
 wall=$(( $(date +%s) - started ))
 
@@ -152,8 +168,7 @@ echo "guest memory: -m $GUEST_MEM; the kernel's PMM at boot:"
 grep -aE "Total pages:|Free pages:" "$LOG" | head -2 | tr -d '\r'
 boot_free=$(grep -aoE "Free pages: +[0-9]+" "$LOG" | head -1 | grep -oE "[0-9]+$")
 low_water=$(grep -aoE "\[exit\] free pages low water [0-9]+" "$LOG" | head -1 | grep -oE "[0-9]+$")
-# The b64 lines are the binary: show every other line the program wrote.
-grep -a '\[selfbuild\]' "$LOG" | grep -avF '[selfbuild] b64 ' | tr -d '\r'
+grep -a '\[selfbuild\]' "$LOG" | tr -d '\r'
 if [ "$qrc" -eq 124 ]; then
     echo "FAIL: the boot did not power off within ${TIMEOUT}s"
     rc=1
@@ -183,15 +198,16 @@ fi
 grep -aqF "[selfbuild] ALL PASSED" "$LOG" || { echo "FAIL: selfbuild_check did not report ALL PASSED"; rc=1; }
 grep -aqF "[init] run /test/selfbuild_check exited 0" "$LOG" \
     || { echo "FAIL: init's run mode did not report selfbuild_check's exit 0"; rc=1; }
-python3 "$SCRIPT_DIR/selfbuild_copyout.py" "$LOG" "$WORK/ritz1.harland" || rc=1
+python3 "$SCRIPT_DIR/selfbuild_copyout.py" "$LOG" "$WORK/data.img" "$WORK/ritz1.harland" \
+    --goliath "$GOLIATH" || rc=1
 if [ "$rc" -eq 0 ] && [ "$(head -c 4 "$WORK/ritz1.harland" | od -An -tx1 | tr -d ' ')" != "7f454c46" ]; then
     echo "FAIL: the copied ritz1.harland is not an ELF"
     rc=1
 fi
 echo "selfbuild: boot wall ${wall}s ($ACCEL)"
 if [ "$rc" -ne 0 ]; then
-    echo "----- serial tail (b64 lines left out) -----"
-    grep -avF '[selfbuild] b64 ' "$LOG" | tail -c 3000 | tr -d '\r'
+    echo "----- serial tail -----"
+    tail -c 3000 "$LOG" | tr -d '\r'
     echo
     echo "-----------------------"
     exit 1

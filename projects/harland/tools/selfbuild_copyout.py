@@ -1,103 +1,156 @@
 #!/usr/bin/env python3
-"""Take the guest-built ritz1 out of a selfbuild boot's serial log (M1.6).
+"""Take the guest-built ritz1 off a selfbuild boot's data disk (M1.6).
 
-indium's selfbuild_check (projects/harland/tier1/src/selfbuild_check.ritz) builds
-ritz1 on the Harland guest and writes, on COM1:
+indium's selfbuild_check (projects/harland/tier1/src/selfbuild_check.ritz)
+builds ritz1 on the Harland guest, writes it to /var/ritz1.harland, syncs /var
+to the data disk (virtio-blk device 1) and prints, on COM1:
 
     [selfbuild] build ok in <ms> ms
     [selfbuild] elf <bytes> bytes sha256 <hex>
-    [selfbuild] b64 <base64 of the next 3000 bytes>      one line per chunk
-    [selfbuild] end <lines> lines in <ms> ms
+    [selfbuild] saved /var/ritz1.harland in <ms> ms
 
-Each b64 line is one console write and reaches the wire whole, but a kernel
-log line can fall between two of them, and a kernel line that was still open
-can leave text in front of one: the payload is whatever follows the marker.
-The ELF is accepted only if every line arrived (the `end` count), the decoded
-size is the guest's and its sha256 is the guest's.
+The disk holds kfs's goliath image of /var behind two slot headers
+(projects/goliath/src/block_store.ritz): the valid header with the highest
+generation names the image. That image is a goliath CLI store, so
+`goliath ls /ritz1.harland` gives the file's blob id and `goliath get` its
+bytes. The ELF is accepted only if its size and sha256 are the guest's.
 
-    selfbuild_copyout.py LOG OUT     write the ELF to OUT, print the numbers
+    selfbuild_copyout.py LOG DISK OUT --goliath BIN
+        write the ELF to OUT, print the numbers
 
-Exit: 0 written; 1 the log holds no complete, matching copy (the reason is
+Exit: 0 written; 1 the log or the disk holds no matching copy (the reason is
 printed). Standard library only.
 """
 
 from __future__ import annotations
 
-import base64
-import binascii
+import argparse
 import hashlib
+import os
 import re
+import struct
+import subprocess
 import sys
-from dataclasses import dataclass
-from pathlib import Path
+import tempfile
 
-B64 = "[selfbuild] b64 "
-BUILD = re.compile(r"\[selfbuild\] build ok in (\d+) ms")
-ELF = re.compile(r"\[selfbuild\] elf (\d+) bytes sha256 ([0-9a-f]{64})")
-END = re.compile(r"\[selfbuild\] end (\d+) lines in (\d+) ms")
+SECTOR = 512
+MAGIC = b"GOLIATHB"
+VERSION = 2
+HEADERS = 2
+CHECKSUM_AT = 504
+FNV_OFFSET = 0xCBF29CE484222325
+FNV_PRIME = 0x100000001B3
+U64 = (1 << 64) - 1
+# The file's path in the image: the image's root is /var's contents.
+IMAGE_PATH = "/ritz1.harland"
 
-
-class CopyOutError(Exception):
-    """The log holds no complete, verified copy of the ELF."""
-
-
-@dataclass(frozen=True)
-class CopyOut:
-    elf: bytes
-    sha256: str
-    build_ms: int
-    send_ms: int
-    lines: int
+ELF_RE = re.compile(rb"\[selfbuild\] elf (\d+) bytes sha256 ([0-9a-f]{64})")
+BUILD_RE = re.compile(rb"\[selfbuild\] build ok in (\d+) ms")
+SAVED_RE = re.compile(rb"\[selfbuild\] saved /var/ritz1\.harland in (\d+) ms")
 
 
-def _one(pattern: re.Pattern[str], text: str, what: str) -> re.Match[str]:
-    found = pattern.findall(text)
-    if len(found) != 1:
-        raise CopyOutError(f"expected one {what} line, found {len(found)}")
-    return pattern.search(text)  # type: ignore[return-value]
+class CopyoutError(Exception):
+    """Why the log or the disk holds no matching copy."""
 
 
-def decode(log: bytes) -> CopyOut:
-    """The ELF the guest sent in `log`, verified against its own size and
-    sha256. Raises CopyOutError naming what is missing or wrong."""
-    text = log.decode("ascii", errors="replace").replace("\r", "")
-    build = _one(BUILD, text, "`build ok`")
-    elf_line = _one(ELF, text, "`elf`")
-    end = _one(END, text, "`end`")
-    chunks = []
-    for line in text.split("\n"):
-        at = line.find(B64)
-        if at >= 0:
-            chunks.append(line[at + len(B64):])
-    want_lines = int(end.group(1))
-    if len(chunks) != want_lines:
-        raise CopyOutError(f"{len(chunks)} b64 lines arrived, the guest sent {want_lines}")
-    try:
-        elf = b"".join(base64.b64decode(c, validate=True) for c in chunks)
-    except binascii.Error as e:
-        raise CopyOutError(f"a b64 line does not decode: {e}") from None
-    want_size, want_sha = int(elf_line.group(1)), elf_line.group(2)
-    if len(elf) != want_size:
-        raise CopyOutError(f"decoded {len(elf)} bytes, the guest sent {want_size}")
-    got_sha = hashlib.sha256(elf).hexdigest()
-    if got_sha != want_sha:
-        raise CopyOutError(f"decoded sha256 {got_sha}, the guest sent {want_sha}")
-    return CopyOut(elf=elf, sha256=got_sha, build_ms=int(build.group(1)),
-                   send_ms=int(end.group(2)), lines=want_lines)
+def fnv1a64(data: bytes) -> int:
+    h = FNV_OFFSET
+    for b in data:
+        h = ((h ^ b) * FNV_PRIME) & U64
+    return h
+
+
+def header(sector: bytes, sectors: int) -> tuple[int, int, int] | None:
+    """(generation, image_lba, image_len) of a valid slot header, else None:
+    goliath's block_store header_read, the same checks in the same order."""
+    if sector[:8] != MAGIC:
+        return None
+    if struct.unpack_from("<Q", sector, CHECKSUM_AT)[0] != fnv1a64(sector[:CHECKSUM_AT]):
+        return None
+    version, size, gen, lba, length = struct.unpack_from("<IIQQQ", sector, 8)
+    if version != VERSION or size != SECTOR:
+        return None
+    if gen == 0 or length == 0 or lba < HEADERS or lba + -(-length // SECTOR) > sectors:
+        return None
+    return gen, lba, length
+
+
+def disk_image(disk: bytes) -> bytes:
+    """The goliath image the disk's newest valid slot header names."""
+    sectors = len(disk) // SECTOR
+    found = [h for h in (header(disk[i * SECTOR:(i + 1) * SECTOR], sectors)
+                         for i in range(min(HEADERS, sectors))) if h]
+    if not found:
+        raise CopyoutError("the data disk holds no valid goliath slot header (was /var saved?)")
+    _, lba, length = max(found)
+    return disk[lba * SECTOR:lba * SECTOR + length]
+
+
+def guest_report(log: bytes) -> tuple[int, str, int | None, int | None]:
+    """(size, sha256, build ms, save ms) as the guest printed them."""
+    elf = ELF_RE.search(log)
+    if not elf:
+        raise CopyoutError('no "[selfbuild] elf" line: the guest did not build ritz1')
+    saved = SAVED_RE.search(log)
+    if not saved:
+        raise CopyoutError('no "[selfbuild] saved" line: the guest did not save the ELF')
+    build = BUILD_RE.search(log)
+    return (int(elf.group(1)), elf.group(2).decode(),
+            int(build.group(1)) if build else None, int(saved.group(1)))
+
+
+def goliath_file(goliath: str, image: bytes, path: str) -> bytes:
+    """The bytes of `path` in a goliath image, through the goliath CLI."""
+    with tempfile.TemporaryDirectory() as tmp:
+        store = os.path.join(tmp, "var.store")
+        with open(store, "wb") as f:
+            f.write(image)
+        env = dict(os.environ, GOLIATH_STORE=store)
+        ls = subprocess.run([goliath, "ls", path], env=env, capture_output=True)
+        fields = ls.stdout.split()
+        if ls.returncode != 0 or len(fields) < 3:
+            raise CopyoutError(f"{path} is not in the disk's image: "
+                               f"{(ls.stderr or ls.stdout).decode(errors='replace').strip()}")
+        get = subprocess.run([goliath, "get", fields[0].decode()], env=env, capture_output=True)
+        if get.returncode != 0:
+            raise CopyoutError(f"goliath get {path} failed: "
+                               f"{get.stderr.decode(errors='replace').strip()}")
+        return get.stdout
+
+
+def copyout(log: bytes, disk: bytes, goliath: str) -> tuple[bytes, str]:
+    """The ELF, checked against the guest's size and sha256, and a summary."""
+    size, sha, build_ms, save_ms = guest_report(log)
+    elf = goliath_file(goliath, disk_image(disk), IMAGE_PATH)
+    if len(elf) != size:
+        raise CopyoutError(f"the disk's ritz1.harland is {len(elf)} bytes, the guest's {size}")
+    got = hashlib.sha256(elf).hexdigest()
+    if got != sha:
+        raise CopyoutError(f"the disk's ritz1.harland has sha256 {got}, the guest's {sha}")
+    summary = (f"selfbuild: guest build {build_ms} ms; saved to /var in {save_ms} ms; "
+               f"ritz1.harland {size} bytes sha256 {sha}")
+    return elf, summary
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 2:
-        print("usage: selfbuild_copyout.py LOG OUT", file=sys.stderr)
-        return 1
+    ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    ap.add_argument("log")
+    ap.add_argument("disk")
+    ap.add_argument("out")
+    ap.add_argument("--goliath", required=True, help="the host goliath CLI")
+    args = ap.parse_args(argv)
+    with open(args.log, "rb") as f:
+        log = f.read()
+    with open(args.disk, "rb") as f:
+        disk = f.read()
     try:
-        got = decode(Path(argv[0]).read_bytes())
-    except (OSError, CopyOutError) as e:
+        elf, summary = copyout(log, disk, args.goliath)
+    except CopyoutError as e:
         print(f"FAIL: copy-out: {e}")
         return 1
-    Path(argv[1]).write_bytes(got.elf)
-    print(f"selfbuild: guest build {got.build_ms} ms; copy-out {got.lines} lines in "
-          f"{got.send_ms} ms; ritz1.harland {len(got.elf)} bytes sha256 {got.sha256}")
+    with open(args.out, "wb") as f:
+        f.write(elf)
+    print(summary)
     return 0
 
 
