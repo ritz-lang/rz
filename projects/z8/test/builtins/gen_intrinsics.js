@@ -52,6 +52,16 @@ const PATHS = [
   'URIError',
 
   'console', 'console.log', 'console.error', 'console.warn', 'console.info',
+
+  'Math', 'Math.E', 'Math.LN10', 'Math.LN2', 'Math.LOG10E', 'Math.LOG2E',
+  'Math.PI', 'Math.SQRT1_2', 'Math.SQRT2',
+  'Math.abs', 'Math.acos', 'Math.acosh', 'Math.asin', 'Math.asinh',
+  'Math.atan', 'Math.atanh', 'Math.atan2', 'Math.cbrt', 'Math.ceil',
+  'Math.clz32', 'Math.cos', 'Math.cosh', 'Math.exp', 'Math.expm1',
+  'Math.floor', 'Math.fround', 'Math.hypot', 'Math.imul', 'Math.log',
+  'Math.log1p', 'Math.log10', 'Math.log2', 'Math.max', 'Math.min',
+  'Math.pow', 'Math.random', 'Math.round', 'Math.sign', 'Math.sin',
+  'Math.sinh', 'Math.sqrt', 'Math.tan', 'Math.tanh', 'Math.trunc',
 ];
 
 function resolve(path) {
