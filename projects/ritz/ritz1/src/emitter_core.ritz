@@ -633,6 +633,43 @@ pub fn arena_string(a: *Allocator, cap: i64) -> *String
     *at = string_with_cap_in(a, cap)
     at
 
+# The module's Arena, which the emitter's temporaries come from as well as its
+# IR: the names it makes up, the nodes it builds, its scratch arrays.  Each
+# lives until the module is written and goes back with the arena, never one by
+# one.  Set by emit_module; null (the process heap) outside one.
+var g_emit_arena: *Allocator = null
+
+pub fn emit_arena_set(a: *Allocator)
+    g_emit_arena = a
+
+# `n` zeroed Ts on the module's Arena (a scratch array the emitter indexes), at
+# least one.  A full arena stops ritz1, as a full IR buffer does.
+pub fn emit_array<T>(n: i64) -> *T
+    let count: i64 = if n < 1 then 1 else n
+    let p: *T = g_emit_arena.malloc(count * sizeof(T)) as *T
+    if p == null
+        emit_out_exhausted()
+    memset(p as *u8, 0, count * sizeof(T))
+    p
+
+# A zeroed T on the module's Arena.
+pub fn emit_new<T>() -> *T
+    emit_array<T>(1)
+
+# A String of `cap` bytes on the module's Arena.  It never grows past `cap`, so
+# a view into it stays valid for the rest of the module.
+pub fn emit_string(cap: i64) -> *String
+    arena_string(g_emit_arena, cap)
+
+# `text` copied onto the module's Arena, for a name or spelling the emitter
+# built in a String that is gone before the tables holding it are.
+pub fn emit_keep(text: StrView) -> StrView
+    if text.len <= 0
+        return strview_empty()
+    let kept: *String = emit_string(text.len)
+    let _: bool = kept.push_str(text)
+    kept.as_view()
+
 # `text` inserted into the IR at offset `at`, the bytes after it moving up.
 # The two splices (the entry-block allocas, the deferred struct loads) are the
 # only places the emitter writes anywhere but the end of the IR.
@@ -854,7 +891,7 @@ fn dbg_line_is_instruction(line: StrView) -> bool
         return false
     line.get(2) != ';'
 
-fn emit_out_exhausted()
+pub fn emit_out_exhausted()
     eprint("error: ritz1's IR for this module does not fit its arena\n")
     sys_exit(1)
 
@@ -1183,20 +1220,13 @@ pub fn dload_region_cannot_write(s: *EmitterState, from: i64) -> bool
         rest = rest.skip(ll)
     true
 
-fn dload_dup(v: StrView) -> StrView
-    if v.ptr == null or v.len <= 0
-        return strview_empty()
-    let d: *u8 = malloc(v.len)
-    memcpy(d, v.ptr, v.len)
-    StrView { ptr: d, len: v.len }
-
 pub fn dload_add(s: *EmitterState, reg: i32, ty: StrView, src_reg: i32, src_name: StrView)
     var r: DeferredLoad
     r.reg = reg
     r.off = s.ir.out.data.len
     r.src_reg = src_reg
-    r.src_name = dload_dup(src_name)
-    r.ty = dload_dup(ty)
+    r.src_name = emit_keep(src_name)
+    r.ty = emit_keep(ty)
     r.state = DLOAD_PENDING
     r.used = 0
     let _: bool = s.ir.dloads.push(r)
@@ -1253,14 +1283,6 @@ pub fn splice_deferred_struct_loads(s: *EmitterState)
             # `line` drops at the end of this iteration (AGAST #2159): its
             # buffer is freed once, by the compiler.
         i += 1
-    var k: i32 = 0
-    while k < (s.ir.dloads.len() as i32)
-        let r2: *DeferredLoad = s.ir.dloads.get_ptr(k as i64)
-        if r2.ty.ptr != null
-            free(r2.ty.ptr)
-        if r2.src_name.ptr != null
-            free(r2.src_name.ptr)
-        k += 1
     s.ir.dloads.clear()
 
 # =============================================================================
@@ -1857,7 +1879,7 @@ pub fn deref_array_view(s: *EmitterState, d: *Expr, loc: *LocalVar) -> *LocalVar
 pub fn unscoped_array_view(s: *EmitterState, root: *Expr, elem: TypeKind, name_sv: StrView, elem_pointee: TypeKind) -> *LocalVar
     if not array_view_elem_ok(s, elem, name_sv)
         return null
-    let v: *LocalVar = malloc(sizeof(LocalVar)) as *LocalVar
+    let v: *LocalVar = emit_new<LocalVar>()
     lv_loc_init(v, strview_empty(), TypeKind.Ptr, name_sv, elem, 0, TypeKind.Void)
     lv_mark_array_view(v)
     lv_set_array_view(v, root)
@@ -3544,13 +3566,10 @@ pub fn emit_store_global(s: *EmitterState, ty: StrView, val: i32, name: StrView)
 pub fn emit_load_ptr(s: *EmitterState, slot_reg: i32) -> i32
     emit_load_new(s, "ptr", slot_reg)
 
-# `text` as a string-table entry the emitter composed itself: copied into the
-# heap (never freed: one module per process), since the table keeps the pointer
-# for the whole module.
+# `text` as a string-table entry the emitter composed itself: kept on the
+# module's Arena, since the table holds it for the whole module.
 pub fn intern_string(s: *EmitterState, text: StrView) -> i32
-    let copy: *u8 = malloc(text.len)
-    memcpy(copy, text.ptr, text.len)
-    add_string(s, StrView { ptr: copy, len: text.len })
+    add_string(s, emit_keep(text))
 
 pub fn add_string(s: *EmitterState, data_sv: StrView) -> i32
     let idx: i32 = namelist_count(@s.ir.strings)

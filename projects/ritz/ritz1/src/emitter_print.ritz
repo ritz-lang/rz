@@ -63,15 +63,6 @@ import emitter_call_lower   # AGAST #1818: below the emission modules
 fn syscall_write_asm() -> StrView
     "call i64 asm sideeffect \"syscall\", \"=&{rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}\""
 
-# A copy of `text` that lives for the rest of the compile: a compiler-built
-# name or spelling is held by a local's table, an Expr or the string table
-# after the String it was built in is gone (one module per process, so it is
-# never freed).
-fn kept_copy(text: StrView) -> StrView
-    let copy: *u8 = malloc(text.len)
-    memcpy(copy, text.ptr, text.len)
-    StrView { ptr: copy, len: text.len }
-
 # True when `name` names something: not `no_name()`, and not empty.
 fn named(name: StrView) -> bool
     not unnamed(name) and name.len > 0
@@ -371,13 +362,12 @@ fn fmt_name(role: StrView) -> StrView
     g_fmt_seq = n + 1
     var name: String = string_new()
     format_into(@&name, "{role}_{n}")
-    kept_copy(name.as_view())
+    emit_keep(name.as_view())
 
 # A zeroed Expr, so every field the emitter reads on a compiler-built node
 # (bracket, own_raw, slot_type, ...) starts at its "not set" value.
 fn fmt_expr_zero(kind: ExprKind, span: SrcSpan) -> *Expr
-    let e: *Expr = malloc(sizeof(Expr)) as *Expr
-    memset(e as *u8, 0, sizeof(Expr))
+    let e: *Expr = emit_new<Expr>()
     e.kind = kind
     e.span = span
     e
@@ -553,7 +543,7 @@ fn fmt_spelling(name: StrView) -> StrView
     let arg: StrView = StrView { ptr: name.ptr + at + 1, len: name.len - at - 1 }
     var spelled: String = string_new()
     format_into(@&spelled, "{base}<{arg}>")
-    kept_copy(spelled.as_view())
+    emit_keep(spelled.as_view())
 
 # Where the one `$` in `name` is; None when it has none, or more than one.
 fn only_dollar(name: StrView) -> Option<i64>
@@ -1166,11 +1156,10 @@ fn piece_lower(s: *EmitterState, out: *Pieces, lit: *Expr, e: *Expr, debug: bool
 # last placeholder is left for the caller, which writes it differently.
 fn split_literal(s: *EmitterState, out: *Pieces, lit: *Expr, body: StrView) -> StrView
     let n: i32 = body.len as i32
-    # Cooked text is never longer than raw. add_string keeps the pointer, so
-    # each piece stays in this buffer for the rest of the compile.
-    let buf: *u8 = malloc((n + 1) as i64)
-    var start: i32 = 0     # first byte of the piece not yet written
-    var w: i32 = 0         # write cursor in buf
+    # Cooked text is never longer than raw, so `buf` never grows and the
+    # pieces add_string keeps stay where they are, on the module's Arena.
+    let buf: *String = emit_string((n + 1) as i64)
+    var start: i64 = 0     # first byte of the piece not yet written
     var i: i32 = 0
     while i < n
         let c: u8 = body.get(i as i64)
@@ -1180,25 +1169,22 @@ fn split_literal(s: *EmitterState, out: *Pieces, lit: *Expr, body: StrView) -> S
             # escape in this literal, so this always cooks. `\xNN` is three
             # bytes after the backslash (AGAST #1872).
             let esc: StrView = body.skip((i + 1) as i64).take((n - i - 1) as i64)
-            *(buf + w) = lexer_cook_escape_at(esc, 1).unwrap_or(0)
-            w = w + 1
+            let _: bool = buf.push(lexer_cook_escape_at(esc, 1).unwrap_or(0))
             i = i + 1 + lexer_escape_width((next as i32) & 255)
         else if (c == '{' or c == '}') and next == c
-            *(buf + w) = c
-            w = w + 1
+            let _: bool = buf.push(c)
             i = i + 2
         else if c == '{' and interp_match_brace(body, i).is_some()
             let close: i32 = interp_match_brace(body, i).unwrap_or(-1)
-            if w > start
-                piece_text(s, out, StrView { ptr: buf + start, len: (w - start) as i64 })
-            start = w
+            if buf.len() > start
+                piece_text(s, out, buf.as_view().skip(start))
+            start = buf.len()
             piece_value(s, out, lit, StrView { ptr: body.ptr + i + 1, len: (close - i - 1) as i64 })
             i = close + 1
         else
-            *(buf + w) = c
-            w = w + 1
+            let _: bool = buf.push(c)
             i = i + 1
-    StrView { ptr: buf + start, len: (w - start) as i64 }
+    buf.as_view().skip(start)
 
 # A literal's raw body, between its quotes; unnamed when the token kept none.
 fn raw_body(lit: *Expr) -> StrView
