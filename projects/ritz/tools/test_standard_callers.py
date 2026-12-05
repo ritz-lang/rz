@@ -72,10 +72,11 @@ PINS = {
     "goliath": 0,
     # harland: 11 in the kernel's strview_from_ptr reads of boot and
     # initramfs bytes, netstack's tcp_interop sys_ioctl and libnet.attach's
-    # sys_yield (ritzlib has no portable yield); and 71 in tier1/src, the
-    # Tier-1 fixtures that test the raw syscall boundary itself (moved from
-    # indium with their pin).
-    "harland": 82,
+    # sys_yield (ritzlib has no portable yield); 1 in netstack.bytes'
+    # move_bytes memmove, until a release slice copy honours its bound
+    # (AGAST #5737); and 71 in tier1/src, the Tier-1 fixtures that test the
+    # raw syscall boundary itself (moved from indium with their pin).
+    "harland": 83,
     "http": 0,
     # indium: Harland user programs call the raw boundary where no portable
     # API exists. A process start does not: ritzlib.command's StrView API

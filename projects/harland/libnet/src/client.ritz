@@ -21,7 +21,7 @@
 #
 # A handle's queued datagrams: per-handle metadata (QueueMeta: address,
 # port, length) stays a small struct, but the payload bytes live in one
-# flat `[u8]` arena indexed by row (handle slot * APP_DEPTH + queue
+# flat `[u8]` arena indexed by row (handle slot * QUEUE_DEPTH + queue
 # slot), the way net_abi's own arenas are byte-indexed rather than
 # struct-indexed. Reading one field of a *dynamically indexed array of
 # structs* that embed a 2048-byte array loads the whole struct in ritz0's
@@ -30,8 +30,8 @@
 # that is a ritz0/clang limit, not a language rule, so the payload bytes
 # are kept out of any struct that lives in a dynamically indexed array.
 
-import net_abi.app { AppDesc, AppAddr, APP_ADDR_NONE, APP_ADDR_V4, APP_ADDR_V6, app_addr_none, app_addr_v4, app_addr_v6, APP_DEPTH, APP_DEPTH_MASK, APP_SLOT, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, APP_KEEPALIVE, AppKeepalive, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, MAX_ENDPOINTS, PING_DEADLINE_MS }
-import libnet.ring { AppRing, AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes }
+import net_abi.app { AppDesc, AppAddr, APP_ADDR_NONE, APP_ADDR_V4, APP_ADDR_V6, app_addr_none, app_addr_v4, app_addr_v6, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, APP_KEEPALIVE, AppKeepalive, APP_REQ_SLOT, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, MAX_ENDPOINTS, PING_DEADLINE_MS }
+import libnet.ring { AppRing, AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, APP_COPY_MAX }
 import libnet.error { NetError, net_error }
 import ritzlib.net_addr { SocketAddr, IpAddr, Ipv4Addr, Ipv6Addr }
 import ritzlib.option
@@ -56,16 +56,19 @@ const EP_LISTENER: u8 = 3
 # to size the peer's window; copying it all here would hide the backlog.
 const STREAM_QUEUE_LIMIT: u32 = 8
 
-# MAX_ENDPOINTS (16) * APP_DEPTH (32) rows of queue metadata, one per
-# (handle slot, queue slot) pair. A named const, not MAX_ENDPOINTS *
-# APP_DEPTH written inline, only because the two are different integer
-# types (u32 and u64) and a mixed-type const expression is more trouble
-# than writing the product out; net_abi/test/test_layout.ritz pins both
-# factors against docs/RING2_NET.md, so a drift there fails loudly.
+# Datagrams one handle queues. The exchange ring is deeper than this:
+# a UDP socket does not take a row for every ring slot, and the arena
+# stays 1 MiB.
+pub const QUEUE_DEPTH: u64 = 32
+pub const QUEUE_DEPTH_MASK: u64 = QUEUE_DEPTH - 1
+# MAX_ENDPOINTS (16) * QUEUE_DEPTH rows of queue metadata, one per
+# (handle slot, queue slot) pair. Written out, not as a product of the
+# u32 endpoint cap and this u64, because a mixed-type const is rejected.
 pub const QUEUE_ROWS: u64 = 512
-# One row's payload slot, so the datagram arena below is QUEUE_ROWS *
-# APP_SLOT bytes: 512 * 2048 = 1 MiB.
-pub const DATAGRAM_ARENA_SIZE: u64 = 1048576
+# One row holds a private copy (APP_COPY_MAX), not a ring slot. A ring
+# slot is a jumbo segment; putting that stride here would make the arena
+# sixteen mebibytes inside NetExchange. 512 * 2048 = 1 MiB.
+pub const DATAGRAM_ARENA_SIZE: u64 = QUEUE_ROWS * APP_COPY_MAX
 
 # One queued datagram's header: the peer address, port and payload
 # length. `bytes[0..length]` of the row it belongs to is the payload;
@@ -87,13 +90,14 @@ pub struct Datagram
 # never a live endpoint (net_abi), so a free-slot scan and a by-handle
 # lookup are the same `find_handle` call. The queued datagrams
 # themselves live in NetExchange.meta/arena, at rows
-# `handle_slot * APP_DEPTH .. + APP_DEPTH`.
+# `handle_slot * QUEUE_DEPTH .. + QUEUE_DEPTH`.
 struct HandleQueue
     handle: u32
     head: u32                        # next queue slot a read takes
-    count: u32                       # live entries, 0..=APP_DEPTH
+    count: u32                       # live entries, 0..=QUEUE_DEPTH
     drops: u64                       # chunks dropped for a full queue
     read_off: u32                    # stream: bytes of the head chunk already returned
+    ring_off: u32                    # stream: bytes already copied from the open ring slot
     kind: u8                         # EP_*; EP_FREE whenever handle is 0
     eof: bool                        # stream: the peer's FIN arrived
     reset: bool                      # stream: a valid RST dropped it
@@ -132,6 +136,17 @@ fn ip_v4_octets(ip: IpAddr) -> [4]u8
     match ip
         IpAddr.V4(v) => v.octets()
         IpAddr.V6(_) => [0, 0, 0, 0]
+
+# `n` bytes from `src` to `dst`. Noinline so the length stays this
+# argument: a slice of the datagram arena is the whole array to the
+# release compiler, and an inlined byte loop over it does not become
+# the wide copy the ring's own take uses.
+[[noinline]]
+fn copy_n(dst: *u8, src: *u8, n: i64)
+    var i: i64 = 0
+    while i < n
+        *(dst + i) = *(src + i)
+        i += 1
 
 # A received peer as a family-neutral SocketAddr.
 pub fn socket_of(addr: AppAddr, port: u16) -> SocketAddr
@@ -216,7 +231,7 @@ pub struct NetExchange
     ping_deadline: u64
     peer_closed: bool
     published: u32                   # requests published since take_published
-    events_taken: u64                # events every drain has taken, ever
+    events_taken: u64                # events released from the ring, ever
     pending_reply: Option<ReplyEvent>
     handles: [MAX_ENDPOINTS]HandleQueue
     meta: [QUEUE_ROWS]QueueMeta
@@ -263,6 +278,7 @@ impl NetExchange
         self.handles[idx].count = 0
         self.handles[idx].drops = 0
         self.handles[idx].read_off = 0
+        self.handles[idx].ring_off = 0
         self.handles[idx].kind = EP_FREE
         self.handles[idx].eof = false
         self.handles[idx].reset = false
@@ -328,17 +344,18 @@ impl NetExchange
     # Append one validated chunk to handle slot `hidx`'s queue, counting a
     # drop when the queue is full. `len` bytes are already in `bytes`.
     fn queue_chunk(self: @&NetExchange, hidx: u64, addr: AppAddr, port: u16, bytes: @AppBytes, len: u32)
-        if self.handles[hidx].count == APP_DEPTH as u32
+        if self.handles[hidx].count == QUEUE_DEPTH as u32
             self.handles[hidx].drops += 1
             return
-        let slot = ((self.handles[hidx].head + self.handles[hidx].count) as u64) & APP_DEPTH_MASK
-        let row = hidx * APP_DEPTH + slot
+        let slot = ((self.handles[hidx].head + self.handles[hidx].count) as u64) & QUEUE_DEPTH_MASK
+        let row = hidx * QUEUE_DEPTH + slot
         self.meta[row].addr = addr
         self.meta[row].port = port
         self.meta[row].length = len
-        let base = row * APP_SLOT
-        for i in 0..len as u64
-            self.arena[base + i] = bytes[i]
+        let base = row * APP_COPY_MAX
+        if len > 0
+            let arena: [u8] = @self.arena
+            copy_n(arena.ptr + (base as i64), @bytes[0], len as i64)
         self.handles[hidx].count += 1
 
     # Route one decoded EV_DATAGRAM to its UDP handle's queue, dropping and
@@ -400,21 +417,22 @@ impl NetExchange
                     self.handles[idx as u64].writable = true
 
     # Copy available events off the ring, stopping after STREAM_QUEUE_LIMIT
-    # chunks are queued (a reply-producing call still drains). A datagram
-    # is routed to its handle's queue; a reply-producing event that
-    # matches the outstanding id is cached in `pending_reply` and stops
-    # the drain (there is at most one to find); anything else (no
-    # outstanding call, or a stray id) is dropped. Returns true once
+    # chunks are queued. A datagram is routed to its handle's queue; a
+    # reply-producing event that matches the outstanding id is cached in
+    # `pending_reply` (there is at most one to find). Returns true once
     # `pending_reply` holds the awaited reply, whether this call found it
     # or an earlier one did.
+    #
+    # Stream bytes and the peer FIN stay on the ring once that batch is
+    # queued, even while a reply is still outstanding. Taking them would
+    # fill the handle queue and drop the tail, and the FIN would then end
+    # the read before those bytes were delivered. The reply itself is not
+    # a stream byte, so it is still taken when it is the next event.
     fn drain(self: @&NetExchange) -> bool
-        var dst: AppBytes = [0; 2048]       # APP_SLOT written out; see init()'s note
+        var dst: AppBytes = [0; 2048]
         loop
-            # Leave unread stream data in the event ring: the service sizes
-            # this connection's receive window from that ring's occupancy,
-            # so copying it all into private queues would tell the peer it
-            # may send more than the app has taken.
-            if self.outstanding_id == 0 and self.queued_count() >= STREAM_QUEUE_LIMIT
+            let full = self.queued_count() >= STREAM_QUEUE_LIMIT
+            if full and (self.outstanding_id == 0 or self.pending_reply.is_some())
                 break
             match self.ev.poll()
                 AppPoll.Empty => break
@@ -422,6 +440,12 @@ impl NetExchange
                     self.peer_closed = true
                     break
                 AppPoll.Ready(desc) =>
+                    # A jumbo stream does not fit a queue row. Leave it on
+                    # the ring; tcp_read copies it from the slot.
+                    if desc.kind == EV_STREAM and desc.length as u64 > APP_COPY_MAX
+                        break
+                    if full and (desc.kind == EV_STREAM or desc.kind == EV_EOF)
+                        break
                     if not self.take_event(desc, @&dst)
                         break
         self.pending_reply.is_some()
@@ -438,6 +462,7 @@ impl NetExchange
     fn take_event(self: @&NetExchange, desc: AppDesc, dst: @&AppBytes) -> bool
         match self.ev.take(desc, dst)
             AppTake.Rejected(_) => true
+            AppTake.TooLong => false
             AppTake.Close(_) =>
                 self.peer_closed = true
                 false
@@ -545,7 +570,7 @@ impl NetExchange
         let mtu = match link_mtu
             None => return SendResult.Err(ERRNO_NODEV)
             Some(m) => m
-        if bytes.len as u64 > APP_SLOT
+        if bytes.len as u64 > APP_COPY_MAX
             return SendResult.Err(ERRNO_INVAL)
         let overhead: u64 = match addr.family
             APP_ADDR_V4 => 28
@@ -581,12 +606,12 @@ impl NetExchange
         if self.handles[hidx].count == 0
             return RecvResult.Empty
         let slot = self.handles[hidx].head as u64
-        let row = hidx * APP_DEPTH + slot
+        let row = hidx * QUEUE_DEPTH + slot
         let m = self.meta[row]
-        let base = row * APP_SLOT
+        let base = row * APP_COPY_MAX
         for i in 0..m.length as u64
             dst[i] = self.arena[base + i]
-        self.handles[hidx].head = (self.handles[hidx].head + 1) & (APP_DEPTH_MASK as u32)
+        self.handles[hidx].head = (self.handles[hidx].head + 1) & (QUEUE_DEPTH_MASK as u32)
         self.handles[hidx].count -= 1
         RecvResult.Datagram(Datagram { addr: m.addr, port: m.port, length: m.length })
 
@@ -797,9 +822,72 @@ impl NetExchange
             return TcpAcceptOutcome.Failed(net_error(ev.status as i32))
         TcpAcceptOutcome.Failed(NetError.Io)
 
-    # The next in-order bytes for a stream, at most buf.len. Data(n) is n
-    # bytes, Eof once the queue is drained after the peer's FIN, Empty when
-    # nothing has arrived. A reset abandons the queue and fails the read.
+    # Copy queued stream bytes for handle slot `hidx` into `buf` starting
+    # at `from`. Returns how far the buffer is filled.
+    fn copy_queued(self: @&NetExchange, hidx: u64, buf: [u8], from: i64) -> i64
+        var at = from
+        while self.handles[hidx].count > 0 and at < buf.len
+            let slot = self.handles[hidx].head as u64
+            let row = hidx * QUEUE_DEPTH + slot
+            let remaining: u32 = self.meta[row].length - self.handles[hidx].read_off
+            if remaining == 0
+                self.handles[hidx].head = (self.handles[hidx].head + 1) & (QUEUE_DEPTH_MASK as u32)
+                self.handles[hidx].read_off = 0
+                self.handles[hidx].count -= 1
+            else
+                let room = (buf.len - at) as u64
+                var n: u64 = remaining as u64
+                if room < n
+                    n = room
+                let base: i64 = (row * APP_COPY_MAX + self.handles[hidx].read_off as u64) as i64
+                let n_i: i64 = n as i64
+                let arena: [u8] = @self.arena
+                copy_n(buf.ptr + at, arena.ptr + base, n_i)
+                at += n_i
+                self.handles[hidx].read_off += n as u32
+                if self.handles[hidx].read_off == self.meta[row].length
+                    self.handles[hidx].head = (self.handles[hidx].head + 1) & (QUEUE_DEPTH_MASK as u32)
+                    self.handles[hidx].read_off = 0
+                    self.handles[hidx].count -= 1
+        at
+
+    # Copy the open jumbo slot for handle `hidx` into `buf` at `at`.
+    # A jumbo stream does not fit a queue row, so it stays on the ring
+    # until this copy finishes. Returns the new fill. Another handle's
+    # slot is left where it is.
+    fn copy_wide(self: @&NetExchange, hidx: u64, buf: [u8], at: i64) -> i64
+        if at >= buf.len
+            return at
+        let desc = match self.ev.poll()
+            AppPoll.Ready(d) => d
+            _ => return at
+        if desc.kind != EV_STREAM or desc.handle != self.handles[hidx].handle
+            return at
+        if self.handles[hidx].ring_off == 0 and desc.length as u64 <= APP_COPY_MAX
+            return at
+        let dst: [u8] = buf[at..buf.len]
+        let n = self.ev.copy_from_slot(desc, self.handles[hidx].ring_off, dst)
+        if n < 0
+            self.ev.consume()
+            self.events_taken += 1
+            self.handles[hidx].ring_off = 0
+            return at
+        if n == 0
+            return at
+        let next = self.handles[hidx].ring_off + (n as u32)
+        if next >= desc.length
+            self.ev.consume()
+            self.events_taken += 1
+            self.handles[hidx].ring_off = 0
+        else
+            self.handles[hidx].ring_off = next
+        at + n
+
+    # The next in-order bytes for a stream. Small events are queued by
+    # drain; a jumbo event is copied from its ring slot. Data(n) is n
+    # bytes, Eof once those bytes are gone after the peer's FIN, Empty
+    # when nothing has arrived. A reset abandons the queue and fails
+    # the read.
     pub fn tcp_read(self: @&NetExchange, handle: u32, buf: [u8]) -> TcpReadOutcome
         let idx = match self.find_handle(handle)
             None => return TcpReadOutcome.Failed(NetError.Io)
@@ -807,24 +895,30 @@ impl NetExchange
         let hidx = idx as u64
         if self.handles[hidx].kind != EP_STREAM
             return TcpReadOutcome.Failed(NetError.Io)
+        var filled: i64 = 0
+        if self.handles[hidx].ring_off > 0
+            filled = self.copy_wide(hidx, buf, 0)
+            if filled > 0 and self.handles[hidx].ring_off > 0
+                return TcpReadOutcome.Data(filled)
         self.drain()
         if self.handles[hidx].reset
             return TcpReadOutcome.Failed(NetError.Reset)
-        if self.handles[hidx].count > 0 and buf.len > 0
-            let slot = self.handles[hidx].head as u64
-            let row = hidx * APP_DEPTH + slot
-            let remaining = self.meta[row].length - self.handles[hidx].read_off
-            let room = buf.len as u64
-            let n: u64 = if room < remaining as u64 then room else remaining as u64
-            let base = row * APP_SLOT + self.handles[hidx].read_off as u64
-            for i in 0..n
-                buf[i] = self.arena[base + i]
-            self.handles[hidx].read_off += n as u32
-            if self.handles[hidx].read_off == self.meta[row].length
-                self.handles[hidx].head = (self.handles[hidx].head + 1) & (APP_DEPTH_MASK as u32)
-                self.handles[hidx].read_off = 0
-                self.handles[hidx].count -= 1
-            return TcpReadOutcome.Data(n as i64)
+        filled = self.copy_queued(hidx, buf, filled)
+        while filled < buf.len and self.handles[hidx].ring_off == 0
+            let next = self.copy_wide(hidx, buf, filled)
+            if next == filled
+                break
+            filled = next
+            if self.handles[hidx].ring_off > 0
+                break
+            self.drain()
+            if self.handles[hidx].reset
+                return TcpReadOutcome.Failed(NetError.Reset)
+            filled = self.copy_queued(hidx, buf, filled)
+        if self.handles[hidx].reset
+            return TcpReadOutcome.Failed(NetError.Reset)
+        if filled > 0
+            return TcpReadOutcome.Data(filled)
         if self.handles[hidx].eof
             return TcpReadOutcome.Eof
         TcpReadOutcome.Empty
@@ -852,7 +946,7 @@ impl NetExchange
             if sent >= bytes.len
                 break
             let rest: i64 = bytes.len - sent
-            let n: i64 = if rest < APP_SLOT as i64 then rest else APP_SLOT as i64
+            let n: i64 = if rest < APP_REQ_SLOT as i64 then rest else APP_REQ_SLOT as i64
             let id = self.alloc_id()
             let chunk: [u8] = bytes[sent..sent + n]
             match self.req.publish(APP_WRITE, id, handle, 0, 0, none, chunk)

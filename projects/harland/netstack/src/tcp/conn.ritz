@@ -19,10 +19,15 @@
 # Actions is a fixed-capacity value: MAX_REPLIES outgoing segments and
 # MAX_EVENTS app events, each with a count. A Reply names the send-buffer
 # bytes it carries; Conn.reply_payload reads them, and they stay valid
-# until the next entry-point call. An Event carries an offset into
-# Conn.recv.arena for EV_STREAM, read with Conn.event_data, valid for the
-# same window. The bounded shape is deliberate: netd has no allocator, so
-# a burst can never make the core grow.
+# until the next entry-point call. An EV_STREAM event is read with
+# Conn.event_data, valid for the same window. An in-order segment with
+# nothing queued is that segment's own payload: the caller keeps it alive
+# until the read. A run gathered with out-of-order bytes is a copy in the
+# receive scratch. The scratch is not a field of Conn, and neither is the
+# send buffer: new_active returns a Conn by value onto the user stack.
+# Unacknowledged bytes live in one slot per connection. The bounded
+# shape is deliberate: netd has no
+# allocator, so a burst can never make the core grow.
 #
 # The SYN offers window scaling, timestamps and SACK (RFC 7323, RFC 2018),
 # as TcpOffer names; each is on only when the peer's SYN offers it too.
@@ -46,16 +51,59 @@ import netstack.tcp.sack { SeqRanges }
 import netstack.ipv4 { IPV4_HEADER_MIN }
 import netstack.tcp.rto { RtoEstimator, Handshake, RFC_MIN_RTO_MS, MAX_RTO_MS }
 import netstack.tcp.congestion { Congestion, NewReno, SendState, LossAction, Timeout }
+import netstack.bytes { move_bytes }
+import ritzlib.span { span_from_ptr }
 
 # ---------------------------------------------------------------------------
 # Capacities and tunables
 
-pub const SND_CAP: i64 = 32768           # unacknowledged app bytes per conn
+pub const SND_CAP: i64 = 262144          # default unacknowledged app bytes per conn
+pub const SND_CAP_MAX: i64 = 4 * 1024 * 1024  # the most set_send_cap allows
+pub const SEND_SLOTS: i64 = 32           # one send buffer per table slot
 pub const RCV_CAP: i64 = 32768           # default receive window, in bytes
-pub const RCV_CAP_MAX: i64 = 1048576     # the most set_recv_cap allows: 1 MiB
+pub const RCV_CAP_MAX: i64 = 4 * 1024 * 1024  # the most set_recv_cap allows
 pub const OOO_MAX: i64 = 4               # bounded out-of-order queue
-pub const MAX_SEG: i64 = 1460            # the most one queued segment holds
-pub const RCV_ARENA: i64 = MAX_SEG * (OOO_MAX + 1)
+pub const MAX_SEG: i64 = 1460            # the most one out-of-order segment holds
+# In-order bytes of one call. A jumbo segment has to land whole; the
+# out-of-order slots stay at MAX_SEG. Used when a gap fill has to be
+# gathered into one run. A segment that continues the stream with an
+# empty queue is not copied here.
+pub const RCV_ARENA: i64 = 32768
+
+# Gathered bytes for the entry-point call in progress. The caller reads
+# them with Conn.event_data before the next call.
+var g_stage: [RCV_ARENA]u8
+
+# The in-order payload of this call when the queue was empty. event_data
+# borrows it; the caller keeps those bytes alive until the next entry
+# point. Length 0 means this call gathered into g_stage instead.
+var g_ext_ptr: *u8 = null
+var g_ext_len: i64 = 0
+
+# Unacknowledged send bytes, one slot per connection. The Conn carries the
+# slot index, not the bytes. The table releases a slot when it removes the
+# connection; a sender with no free slot reuses the oldest.
+var g_send_buf: [SEND_SLOTS * SND_CAP_MAX]u8
+var g_send_owner: [SEND_SLOTS]i64
+var g_send_gen: i64 = 1
+
+fn alloc_send_slot() -> i64
+    var free: i64 = -1
+    var oldest: i64 = 0
+    var oldest_gen: i64 = g_send_owner[0]
+    for i in 0..SEND_SLOTS
+        let gen = g_send_owner[i]
+        if gen == 0 and free < 0
+            free = i
+        if gen < oldest_gen
+            oldest = i
+            oldest_gen = gen
+    var slot = free
+    if slot < 0
+        slot = oldest
+    g_send_gen += 1
+    g_send_owner[slot] = g_send_gen
+    slot
 pub const MAX_REPLIES: i64 = 4
 # One call posts at most a delivered run (a gap fill and the queue it
 # releases are one event), the peer's FIN, a writable and an error. Every
@@ -89,6 +137,10 @@ pub const KEEPALIVE_INT_MS: u64 = 75000      # between probes
 pub const KEEPALIVE_PROBES: i64 = 9          # unanswered probes before the drop
 
 pub const MIN_MSS: u16 = 536             # IPv4's required minimum, the PMTU floor
+
+# Two NOPs plus the 10-byte timestamps option. The peer MSS counts payload
+# only; these bytes share the IP datagram.
+const TIMESTAMP_OPT_BYTES: i64 = 12
 
 # One step back in the u32 sequence space: a keepalive probe is SND.NXT-1.
 const SEQ_ONE_BACK: u32 = 0xFFFF_FFFF
@@ -222,8 +274,9 @@ pub struct Reply
     sack: [TCP_MAX_SACK_BLOCKS]SackBlock
     sack_count: i64
 
-# One app event. For EV_STREAM, `arena_off`/`length` name bytes in
-# Conn.recv.arena (Conn.event_data).
+# One app event. For EV_STREAM, `arena_off`/`length` name bytes in the
+# receive scratch (Conn.event_data). The view lasts until the next
+# entry-point call.
 pub struct Event
     kind: u16
     handle: u32
@@ -353,34 +406,58 @@ pub fn rst_actions(seg: @Segment) -> Actions
 # Reply can name one slice and retransmission re-reads the same bytes.
 
 struct SendBuf
-    buf: [SND_CAP]u8
+    slot: i64                        # index into g_send_buf, -1 until the first append
     off: i64                         # index of the first unacked byte
     len: i64                         # unacked bytes from `off`
+    cap: i64                         # bytes this connection may keep
 
 impl SendBuf
     fn init(self: @&SendBuf)
+        self.slot = -1
         self.off = 0
         self.len = 0
+        self.cap = SND_CAP
+
+    # This connection's send bytes. `slot` is live.
+    fn storage(self: @SendBuf) -> [u8]
+        let all: [u8] = @g_send_buf
+        let base = self.slot * SND_CAP_MAX
+        all[base..base + self.cap]
 
     # Append app bytes, compacting first when the tail is full. Returns how
     # many were accepted, at most bytes.len.
     fn append(self: @&SendBuf, bytes: [u8]) -> i64
-        if self.len == SND_CAP
+        if self.slot < 0
+            self.slot = alloc_send_slot()
+        if self.len == self.cap
             return 0
-        if self.off + self.len + bytes.len > SND_CAP
+        if self.off + self.len + bytes.len > self.cap
             self.compact()
-        var room = SND_CAP - (self.off + self.len)
+        var room = self.cap - (self.off + self.len)
         var n = bytes.len
         if n > room
             n = room
-        for i in 0..n
-            self.buf[self.off + self.len + i] = bytes[i]
+        if n <= 0
+            return 0
+        let buf: [u8] = self.storage()
+        let at = self.off + self.len
+        move_bytes(buf.ptr + at, bytes.ptr, n)
         self.len += n
         n
 
+    # Bytes still free. The cap less what is queued, before a compact
+    # slides the live bytes to the front.
+    fn room(self: @SendBuf) -> i64
+        if self.len >= self.cap
+            return 0
+        self.cap - self.len
+
     fn compact(self: @&SendBuf)
-        for i in 0..self.len
-            self.buf[i] = self.buf[self.off + i]
+        if self.off == 0 or self.len == 0
+            self.off = 0
+            return
+        let buf: [u8] = self.storage()
+        move_bytes(buf.ptr, buf.ptr + self.off, self.len)
         self.off = 0
 
     # Mark n unacked bytes acknowledged, oldest first.
@@ -411,8 +488,7 @@ struct RecvBuf
     ooo: [OOO_MAX]OooSeg
     ooo_count: i64
     last_seq: u32                    # the latest out-of-order arrival's start
-    arena: [RCV_ARENA]u8             # this call's in-order bytes
-    arena_len: i64
+    arena_len: i64                   # bytes staged in g_stage for this call
 
 impl RecvBuf
     fn init(self: @&RecvBuf)
@@ -421,6 +497,12 @@ impl RecvBuf
         self.arena_len = 0
         for i in 0..OOO_MAX
             self.ooo[i].used = false
+
+    # Drop the previous entry point's borrowed or gathered bytes.
+    # The out-of-order queue stays: it lives across segments.
+    fn begin_call(self: @&RecvBuf)
+        self.arena_len = 0
+        g_ext_len = 0
 
     fn ooo_bytes(self: @RecvBuf) -> i64
         var total: i64 = 0
@@ -432,8 +514,9 @@ impl RecvBuf
     # Copy `data` into the staging arena and return where it starts.
     fn stage(self: @&RecvBuf, data: [u8]) -> i64
         let at = self.arena_len
-        for i in 0..data.len
-            self.arena[at + i] = data[i]
+        if data.len > 0
+            let scratch: [u8] = @g_stage
+            move_bytes(scratch.ptr + at, data.ptr, data.len)
         self.arena_len += data.len
         at
 
@@ -443,7 +526,7 @@ impl RecvBuf
         let at = self.arena_len
         let n = self.ooo[idx].len - skip
         for i in 0..n
-            self.arena[at + i] = self.ooo[idx].data[skip + i]
+            g_stage[at + i] = self.ooo[idx].data[skip + i]
         self.arena_len += n
         n
 
@@ -532,6 +615,7 @@ pub struct Conn
     handle: u32
     passive: bool                    # opened by a listener's SYN
     rx_hold: bool                    # passive and not accepted yet: window 0
+    window_previewed: bool           # a scaled ACK already told the peer the cap
     rx_window_cap: i64               # bytes the app's event ring can still take
 
     local_ip: u32
@@ -691,6 +775,25 @@ impl Conn
         self.keepalive = ka
         self.touch_keepalive(now_ms)
 
+    # While the accept window is still held and scaling was negotiated,
+    # one pure ACK whose window field is the scaled receive cap. The
+    # SYN-ACK stays at zero: RFC 7323 does not scale that field. The hold
+    # stays set, so a later handshake ACK does not advertise zero over
+    # this one. The peer can send as soon as its own handshake completes.
+    pub fn preview_scaled_window(self: @&Conn, now_ms: u64) -> Actions
+        var a = no_actions()
+        if not self.rx_hold
+            return a
+        match self.scaling
+            Some(ws) =>
+                let field = window_field(self.rcv_window() >> (ws.rcv as u32))
+                if field != 0
+                    a.push_reply(reply(TCP_ACK, self.snd_nxt, self.rcv_nxt, field))
+                    self.add_options(@&a, now_ms)
+                    self.window_previewed = true
+            None => pass
+        a
+
     # Turn Nagle's algorithm off (or on) for this connection.
     pub fn set_nagle(self: @&Conn, on: bool)
         self.nagle = on
@@ -698,6 +801,30 @@ impl Conn
     # Choose the options the SYN offers. Call before the handshake.
     pub fn set_offer(self: @&Conn, offer: TcpOffer)
         self.offer = offer
+
+    # Keep up to `bytes` of unacknowledged application data, clamped to
+    # 1..=SND_CAP_MAX. Call before the first write. A cap below the bytes
+    # already queued stays at that length.
+    pub fn set_send_cap(self: @&Conn, bytes: i64)
+        var cap = bytes
+        if cap > SND_CAP_MAX
+            cap = SND_CAP_MAX
+        if cap < 1
+            cap = 1
+        if cap < self.send.len
+            cap = self.send.len
+        self.send.cap = cap
+
+    # Return this connection's send slot. The table calls it on remove;
+    # a by-value copy shares the slot and must not release it itself.
+    pub fn release_send(self: @&Conn)
+        let slot = self.send.slot
+        if slot < 0 or slot >= SEND_SLOTS
+            return
+        g_send_owner[slot] = 0
+        self.send.slot = -1
+        self.send.off = 0
+        self.send.len = 0
 
     # Let the receive window offer up to `bytes`, clamped to
     # MAX_SEG..=RCV_CAP_MAX. The window-scale shift follows the cap until
@@ -748,19 +875,24 @@ impl Conn
     # The bytes Reply `r` carries, as a view into the send buffer. Valid
     # until the next entry-point call.
     pub fn reply_payload(self: @Conn, r: @Reply) -> [u8]
-        let buf: [u8] = @self.send.buf
-        if r.len <= 0
-            return buf[0..0]
+        let all: [u8] = @g_send_buf
+        if r.len <= 0 or self.send.slot < 0
+            return all[0..0]
+        let buf: [u8] = self.send.storage()
         buf[r.off..r.off + r.len]
 
-    # The EV_STREAM bytes Event `e` carries, a view into the receive
-    # arena. Valid until the next entry-point call.
+    # The EV_STREAM bytes Event `e` carries. An in-order segment whose
+    # queue was empty is the caller's payload; a gathered run is the
+    # staging arena. Valid until the next entry-point call.
     pub fn event_data(self: @Conn, e: @Event) -> [u8]
-        let arena: [u8] = @self.recv.arena
         if e.length == 0
-            return arena[0..0]
+            let empty: [u8] = @g_stage
+            return empty[0..0]
+        if g_ext_len > 0 and e.arena_off == 0 and (e.length as i64) <= g_ext_len
+            return span_from_ptr<u8>(g_ext_ptr, e.length as i64)
+        let scratch: [u8] = @g_stage
         let at = e.arena_off as i64
-        arena[at..at + e.length as i64]
+        scratch[at..at + e.length as i64]
 
     # Bytes queued by the app but not yet handed to the wire.
     fn unsent(self: @Conn) -> i64
@@ -771,6 +903,14 @@ impl Conn
     fn data_sendable(self: @Conn) -> bool
         let open = self.state == TcpState.Established or self.state == TcpState.CloseWait
         not self.fin_sent and open
+
+    # True when `pump_within` might queue a segment: unsent payload, or a
+    # FIN that did not fit in the actions that asked for it. An idle
+    # receiver is false, so a poll does not scan transmit buffers for it.
+    pub fn may_emit(self: @Conn) -> bool
+        if self.fin_pending and not self.fin_sent
+            return true
+        self.data_sendable() and self.unsent() > 0
 
     # The receive window in bytes: the cap less what the out-of-order
     # queue holds and what has been posted to the app but not consumed,
@@ -839,14 +979,22 @@ impl Conn
         a.push_event(e)
 
     # Deliver `data`, the bytes at rcv_nxt, and every queued segment they
-    # make contiguous, as one EV_STREAM event: the staged run is one span
-    # of the arena.
+    # make contiguous, as one EV_STREAM event. With an empty queue the
+    # event borrows `data` (one less copy of a jumbo segment). A gap fill
+    # copies into the arena so the queued bytes can sit after it.
     fn deliver(self: @&Conn, data: [u8], a: @&Actions)
         if data.len == 0
             return
-        let at = self.recv.stage(data)
-        self.rcv_nxt = seq_add(self.rcv_nxt, data.len as u32)
-        self.drain_ooo()
+        var at: i64 = 0
+        if self.recv.ooo_count == 0
+            g_ext_ptr = data.ptr
+            g_ext_len = data.len
+            self.recv.arena_len = data.len
+            self.rcv_nxt = seq_add(self.rcv_nxt, data.len as u32)
+        else
+            at = self.recv.stage(data)
+            self.rcv_nxt = seq_add(self.rcv_nxt, data.len as u32)
+            self.drain_ooo()
         let run = self.recv.arena_len - at
         var e = Event.new(EV_STREAM, self.handle)
         e.arena_off = at as u32
@@ -871,7 +1019,7 @@ impl Conn
     # One received segment.
     pub fn on_segment(self: @&Conn, seg: @Segment, now_ms: u64) -> Actions
         var a = no_actions()
-        self.recv.arena_len = 0
+        self.recv.begin_call()
         if seg.has(TCP_RST)
             self.on_rst(seg, @&a)
         else
@@ -888,7 +1036,7 @@ impl Conn
     # Every timer due at now_ms.
     pub fn on_timer(self: @&Conn, now_ms: u64) -> Actions
         var a = no_actions()
-        self.recv.arena_len = 0
+        self.recv.begin_call()
         if self.state == TcpState.Closed
             return a
         if self.state == TcpState.TimeWait
@@ -917,7 +1065,7 @@ impl Conn
     # IPv4 sets DF, so nothing fragments and the drop is the only feedback.
     pub fn on_frag_needed(self: @&Conn, next_hop_mtu: u32, now_ms: u64) -> Actions
         var a = no_actions()
-        self.recv.arena_len = 0
+        self.recv.begin_call()
         match self.state
             Closed | Listen | SynSent | SynReceived | TimeWait => return a
             _ => pass
@@ -943,7 +1091,7 @@ impl Conn
     # section 4.2.3.3), since a peer facing a shut window sends nothing.
     pub fn on_consumed(self: @&Conn, n: i64, now_ms: u64) -> Actions
         var a = no_actions()
-        self.recv.arena_len = 0
+        self.recv.begin_call()
         if n <= 0
             return a
         let before = self.rcv_window() as i64
@@ -969,7 +1117,7 @@ impl Conn
     # One decoded app command.
     pub fn on_app(self: @&Conn, cmd: AppCommand, now_ms: u64) -> Actions
         var a = no_actions()
-        self.recv.arena_len = 0
+        self.recv.begin_call()
         match cmd
             AppCommand.Connect => self.app_connect(now_ms, @&a)
             AppCommand.Write(bytes) => self.app_write(bytes, now_ms, @&a)
@@ -1106,12 +1254,48 @@ impl Conn
         self.flush_send(now_ms, a)
         self.maybe_send_fin(now_ms, a)
 
+    # True while an APP_WRITE can still enter the send buffer.
+    pub fn accepting_writes(self: @Conn) -> bool
+        self.data_sendable()
+
+    # Bytes the send buffer can still take. Zero when it is full or this
+    # side is no longer accepting writes.
+    pub fn send_free(self: @Conn) -> i64
+        if not self.data_sendable()
+            return 0
+        self.send.room()
+
+    # Copy `bytes` into the send buffer without transmitting. A pass that
+    # takes several writes queues them all, then the pump segments the run,
+    # so the first short write is not put on the wire before the rest
+    # arrives. Returns how many bytes were accepted. Nothing is accepted
+    # once the send side can no longer take data.
+    pub fn queue_write(self: @&Conn, bytes: [u8]) -> i64
+        if not self.data_sendable()
+            return 0
+        self.send.append(bytes)
+
     fn app_shutdown(self: @&Conn, now_ms: u64, a: @&Actions)
         if self.fin_pending or self.fin_sent
             return
         self.fin_pending = true
         self.flush_send(now_ms, a)
         self.maybe_send_fin(now_ms, a)
+
+    # Send more queued data. One call stops at MAX_REPLIES.
+    pub fn pump(self: @&Conn, now_ms: u64) -> Actions
+        self.pump_within(now_ms, MAX_REPLIES)
+
+    # The same, stopping after `budget` replies and never past MAX_REPLIES.
+    # The service calls this again in the same pass while a transmit buffer
+    # is free, so the rest of the window leaves without waiting for an ACK.
+    pub fn pump_within(self: @&Conn, now_ms: u64, budget: i64) -> Actions
+        var a = no_actions()
+        self.flush_within(now_ms, @&a, budget)
+        if a.reply_count < budget and a.reply_count < MAX_REPLIES
+            self.maybe_send_fin(now_ms, @&a)
+        self.add_options(@&a, now_ms)
+        a
 
     fn app_abort(self: @&Conn, a: @&Actions)
         if self.state == TcpState.Closed
@@ -1150,6 +1334,10 @@ impl Conn
         if a.reply_count >= MAX_REPLIES
             return
         a.push_reply(reply(TCP_ACK, self.snd_nxt, self.rcv_nxt, self.window()))
+        # This ACK covers every full segment since the last one. Leaving
+        # the count set would answer each later segment at once.
+        self.delayed_ack_at = None
+        self.full_segs_since_ack = 0
 
     # The bytes we may have in flight: the peer's window or the congestion
     # window, whichever is smaller.
@@ -1158,8 +1346,24 @@ impl Conn
         let limit = if cwnd < self.snd_wnd then cwnd else self.snd_wnd
         limit as i64
 
+    # Payload bytes one data segment can carry. The peer MSS counts data
+    # only; timestamps share that IP datagram, and a 1500-byte link drops
+    # a segment that still takes the whole MSS.
+    fn send_cap(self: @Conn) -> i64
+        var room = self.mss as i64
+        if self.ts_recent.is_some()
+            room -= TIMESTAMP_OPT_BYTES
+        if room < 1
+            return 1
+        room
+
     # Send buffered data allowed by the send window, the MSS and Nagle.
     fn flush_send(self: @&Conn, now_ms: u64, a: @&Actions)
+        self.flush_within(now_ms, a, MAX_REPLIES)
+
+    # The same, stopping once `a` holds `budget` replies. The array holds
+    # MAX_REPLIES, so a larger budget cannot add more than that.
+    fn flush_within(self: @&Conn, now_ms: u64, a: @&Actions, budget: i64)
         if not self.data_sendable()
             return
         if self.snd_wnd == 0
@@ -1167,26 +1371,33 @@ impl Conn
                 self.arm_persist(now_ms)
             return
         let limit = self.send_window()
+        let full = self.send_cap()
         var in_flight = seq_diff(self.snd_nxt, self.snd_una) as i64
-        while a.reply_count < MAX_REPLIES
+        var cap = budget
+        if cap > MAX_REPLIES
+            cap = MAX_REPLIES
+        if cap < 0
+            cap = 0
+        while a.reply_count < cap
             let buffered = self.send.len - in_flight
             if buffered <= 0
                 break
             if in_flight >= limit
                 break
-            var n = self.mss as i64
+            var n = full
             if n > buffered
                 n = buffered
             let window_left = limit - in_flight
             if n > window_left
                 n = window_left
             # Nagle: a short segment waits while earlier bytes are unacked.
-            if self.nagle and in_flight > 0 and n < self.mss as i64
+            # A half-close sends nothing more, so the remainder leaves with the FIN.
+            if self.nagle and in_flight > 0 and n < full and not self.fin_pending
                 break
             # Silly-window avoidance: a small peer window would make us
             # dribble a sliver of the queued bytes. Hold it until a full
             # segment fits, unless it already is all the data there is.
-            if self.nagle and n < self.mss as i64 and buffered > n
+            if self.nagle and n < full and buffered > n
                 break
             self.send_segment(in_flight, n, now_ms, a)
             in_flight += n
@@ -1291,6 +1502,10 @@ impl Conn
                 return
             self.rcv_nxt = seq_add(seg.seq, 1)
             self.learn_peer(seg)
+            # RFC 9293 takes SND.WL1 and SND.WL2 from the SYN-ACK. Left at
+            # zero, a later window is ignored once its sequence is past 2^31.
+            self.snd_wl1 = seg.seq
+            self.snd_wl2 = seg.ack
             self.negotiate(seg, now_ms)
             self.state = TcpState.Established
             self.retx_at = None
@@ -1304,6 +1519,9 @@ impl Conn
             # Simultaneous open: both sides sent a SYN.
             self.rcv_nxt = seq_add(seg.seq, 1)
             self.learn_peer(seg)
+            # The simultaneous-open SYN is the first window advertisement.
+            self.snd_wl1 = seg.seq
+            self.snd_wl2 = seg.ack
             self.negotiate(seg, now_ms)
             self.state = TcpState.SynReceived
             self.retries = 0
@@ -1335,7 +1553,10 @@ impl Conn
         self.retries = 0
         self.touch_keepalive(now_ms)
         self.push_event(EV_CONNECTED, a)
-        self.emit_ack(a)
+        # A preview already advertised the scaled cap. A zero-window ACK
+        # here has the same sequence and would replace that window.
+        if not self.window_previewed
+            self.emit_ack(a)
         self.flush_send(now_ms, a)
 
     fn on_sync(self: @&Conn, seg: @Segment, now_ms: u64, a: @&Actions)
@@ -1501,8 +1722,9 @@ impl Conn
                 Some(h) => h
                 None => return
             var n = seq_diff(hole.right, hole.left) as i64
-            if n > self.mss as i64
-                n = self.mss as i64
+            let cap = self.send_cap()
+            if n > cap
+                n = cap
             let sent = self.resend_at(hole.left, n, a)
             if sent == 0
                 return
@@ -1559,9 +1781,16 @@ impl Conn
             # A segment that fills a gap is ACKed at once (RFC 5681 4.2).
             if queued > 0
                 return true
-            if n >= self.mss as i64
+            # A full-sized segment fills the payload this MSS can carry.
+            # Timestamps share the datagram, so that size is send_cap and
+            # not the raw MSS: a 1448-byte timestamped segment is full.
+            if n >= self.send_cap()
                 self.full_segs_since_ack += 1
             if self.full_segs_since_ack >= DELAYED_ACK_SEGS
+                return true
+            # Nothing more fits, so the peer is waiting on this ACK. A
+            # delayed ACK would leave the window shut for the whole timer.
+            if self.rcv_window() < self.mss as u32
                 return true
             if self.delayed_ack_at.is_none()
                 self.delayed_ack_at = Some(now_ms + DELAYED_ACK_MS)
@@ -1746,7 +1975,7 @@ impl Conn
             return Some(reply(TCP_FIN | TCP_ACK, self.fin_seq, self.rcv_nxt, self.window()))
         if self.send.len <= 0
             return None
-        var n = self.mss as i64
+        var n = self.send_cap()
         if n > self.send.len
             n = self.send.len
         var r = reply(TCP_ACK | TCP_PSH, self.snd_una, self.rcv_nxt, self.window())

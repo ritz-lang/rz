@@ -1206,6 +1206,27 @@ fn main() -> i32
     if entered(vtd_domain_enter(dom, 0x7000000, 2)) != 2
         return 17
     fake_set_dead(false)
+    # The dead-unit enter left an IOTLB descriptor queued. Drain it, so the
+    # leaf's own leave is the next log entry and not that one.
+    if vtd_domain_map(dom, 0x100000C000, 0xA000, true) != VtdDma.Ok or vtd_domain_unmap(dom, 0x100000C000) != VtdDma.Ok
+        return 23
+    # A 512-page run is one 2 MiB leaf. Earlier enters were 2 or 3 pages, so
+    # the bump sits just past them and this one rounds up to the next leaf.
+    # The gap stays unmapped, and the 4 KiB run already in the domain stays
+    # a 4 KiB leaf. Leave is one page-selective invalidation, AM 9.
+    let leaf_phys: u64 = 0x20000000
+    let leaf_iova: u64 = entered(vtd_domain_enter(dom, leaf_phys, 512))
+    if leaf_iova != 0x1000200000
+        return 20
+    if vtd_domain_entry(dom, leaf_iova).unwrap_or(0) != sl_leaf_2m(leaf_phys, true) or vtd_domain_entry(dom, leaf_iova + 0x1FF000).unwrap_or(0) != sl_leaf_2m(leaf_phys, true) or walk(NIC, leaf_iova + 0x1FF000) != sl_leaf_2m(leaf_phys, true)
+        return 21
+    if vtd_domain_entry(dom, VTD_IOVA_BASE + 10 * PAGE).is_some() or vtd_domain_entry(dom, iova2).unwrap_or(0) != sl_leaf(0x6000000, true)
+        return 21
+    let n3: i32 = fake_log_n
+    if not vtd_domain_leave(dom, leaf_iova, 512) or vtd_domain_entry(dom, leaf_iova).is_some() or walk(NIC, leaf_iova) != 0
+        return 22
+    if fake_log_n != n3 + 1 or not logged(n3, qi_iotlb_unmap_lo(dom, CAP), leaf_iova | 9u64)
+        return 22
     0
 """
 
@@ -1218,7 +1239,11 @@ NIC_CLAIMS = {1: "IR and translation init with held requesters", 2: "held reques
               13: "leave unmaps with page-selective invalidation", 14: "CFI, IRE or TE off is not isolation",
               15: "a run past the width is refused", 16: "a partial enter unmaps what it mapped",
               17: "a partial enter on a dead unit is Stuck", 18: "nothing before translation is on",
-              19: "enter_at reuses a left IOVA and refuses a mapped one"}
+              19: "enter_at reuses a left IOVA and refuses a mapped one",
+              20: "a 512-page run rounds its IOVA up to a 2 MiB leaf",
+              21: "that run is one 2 MiB leaf and the earlier 4 KiB run stays 4 KiB",
+              22: "leaving a 2 MiB leaf is one invalidation with address mask 9",
+              23: "the queued dead-unit invalidation drains"}
 
 
 @pytest.mark.integration
@@ -1280,6 +1305,8 @@ def test_nic_dma_goes_through_its_domain():
     assert "virtio_rx_pool.virt + (rx_addr - virtio_rx_pool.dev)" in poll and "phys_to_virt(rx_addr)" not in poll
     probe = _body(net, "virtio_net_fault_probe")
     assert "dma_domain_hole(virtio_net_dom)" in probe
+    # vhost latches a zero RX used ring at the first DRIVER_OK and stays off.
+    assert probe.index("vio_queue_program(vdev, rxq, VIRTIO_MSI_NO_VECTOR)") < probe.index("vio_device_ready(vdev)")
     assert probe.index("nic_faults_drain()") < probe.index("virtq_kick(txq)") < probe.index("nic_fault_seen(sid, hole)")
     assert "virtio_net_reset_done(vdev)" in probe
     seen = _body(_code(NIC), "nic_fault_seen")

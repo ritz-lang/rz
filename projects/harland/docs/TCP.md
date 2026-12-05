@@ -167,24 +167,40 @@ A passive connection's SYN-ACK advertises a zero window until the app
 accepts the stream: there is no handle to deliver bytes under yet, and a
 per-connection pre-accept buffer would have to repeat the receive window's
 accounting. The backlog bounds how many connections can be held this way.
-`APP_ACCEPT` opens the window with one ACK carrying the real receive space,
-and the peer's data then follows normally; a peer that sends into the
-closed window anyway has its segments dropped, unacknowledged, and
-retransmitted after accept.
+When an accept is already waiting and both ends negotiated window scaling,
+one ACK after that SYN-ACK carries the scaled receive window, so the peer
+can send as soon as its handshake completes. The SYN-ACK field itself
+stays unscaled, and the handshake ACK does not advertise zero after that
+update. A peer that sends into the closed window anyway has its segments
+dropped, unacknowledged, and retransmitted after accept.
 
 ## 3. Buffers
 
 Two byte areas, both private to netd, both fixed at boot; no connection
 allocates after the table is built.
 
-**Send.** Each connection owns a `SND_CAP`-byte ring (default 32 KiB)
+**Send.** Each connection owns a `SND_CAP`-byte ring (256 KiB)
 holding application bytes not yet acknowledged. `APP_WRITE` is accepted
 for at most the free space in that ring; the rest of that request is not
 consumed and the app retries after `EV_WRITABLE`. The sender segments
 from the ring to the minimum of the link MTU and the peer MSS, after the
-TCP, IPv4 and Ethernet headers, as `RING2_NET.md` requires. Bytes leave
+TCP, IPv4 and Ethernet headers, as `RING2_NET.md` requires. A timestamps
+option is taken out of that MSS: the MSS counts payload only, and the
+option shares the datagram a 1500-byte link can carry. Bytes leave
 the ring only when an ACK covers them; retransmission rereads the ring at
-the same sequence offset, so no copy is kept for the wire.
+the same sequence offset, so no copy is kept for the wire. Nagle holds a
+short segment while earlier bytes are unacknowledged. A half-close is the
+last send, so that remainder leaves with the FIN instead of waiting for
+the ACK.
+
+On virtio-net, a frame larger than the pending-TX slot whose next hop is
+already resolved leaves the folded pseudo-header sum in the TCP checksum
+and asks the device to finish it (`VIRTIO_NET_F_CSUM`, csum_start 34,
+csum_offset 16). A shorter segment, one waiting on ARP, and a NIC that
+did not offer the feature carry the complemented checksum. The IPv4 header
+checksum stays software. A received `DATA_VALID` skips the TCP check;
+`NEEDS_CSUM` is finished in the buffer and then accepted; a header with
+neither is verified as before. UDP, ICMP and ARP are not offloaded.
 
 **Receive.** In-order bytes are copied into the app's event arena as one
 or more `EV_STREAM` slots and `rcv_nxt` advances. A segment that starts
@@ -196,11 +212,15 @@ contiguous are staged as one run and posted as one `EV_STREAM` event, so
 a gap fill never needs more events than one entry point can return. A
 queued segment a differently cut retransmission partly covers delivers
 only its new tail; one wholly covered is freed. netd splits a run longer
-than an event slot (`APP_SLOT`, 2048 bytes) into slot-sized events. A
-segment beyond the advertised window, or an old one wholly below
+than an event slot (`APP_SLOT`, 32768 bytes) into slot-sized events. The
+request ring is 2048 slots of 2048 bytes, so a 4 MiB publish fits in one
+ring. The app copies an event longer than its 2048-byte private buffer straight
+from that slot. A segment beyond the advertised window, or an old one wholly below
 `rcv_nxt`, is dropped and ACKed. A peer's FIN is the app's `EV_EOF` in
 every state that can receive one, including after the app's own
-`APP_SHUTDOWN` (FIN-WAIT-1, FIN-WAIT-2).
+`APP_SHUTDOWN` (FIN-WAIT-1, FIN-WAIT-2). netd posts that `EV_EOF` only
+once every accepted byte is on the app ring: a byte still in the hold
+is not posted yet, so the FIN waits until the next pass drains it.
 
 **Options.** The SYN offers window scaling, timestamps and SACK
 (RFC 7323, RFC 2018), as the connection's `TcpOffer` names; each is on
@@ -215,38 +235,38 @@ scoreboard (`tcp/sack.ritz`).
 
 **Writes the send ring cannot take.** libnet counts an `APP_WRITE`'s
 bytes as written once the request is in the ring, so netd never drops
-one: it keeps one unaccepted tail per connection, and while that tail
-does not fit, the attachment's next `APP_WRITE` for that stream stays in
+one: it keeps one unaccepted tail per connection, one request slot wide,
+so a full slot is taken and the writer is woken. While that tail is
+occupied, the attachment's next `APP_WRITE` for that stream stays in
 the request ring until an ACK makes room. A writer whose request ring is
 full parks on the exchange's `SPACE` as well as `DATA`, so the slots netd
 frees wake it.
 
 **Reads the app has not made.** The connection's receive cap (`RCV_CAP`,
-default 32 KiB; `Conn.set_recv_cap` raises it to `RCV_CAP_MAX`, 1 MiB)
-bounds the bytes posted to the app but not yet consumed; the event ring's
-2048-byte slots hold the actual bytes. The advertised window is the cap
-less the bytes in the out-of-order queue and less the bytes posted and
-not yet consumed: the caller reports each read with `Conn.on_consumed(n)`,
-and when that lifts the window from under a segment to at least one, the
-core sends a window update (RFC 1122 section 4.2.3.3). netd also caps the
-window by the free space in the app's event ring, at one MSS a slot with
-`APP_RING_RESERVE` slots held back (`Conn.set_rx_window_cap`), so the peer
-is not invited to send what the ring cannot take. netd remembers the ring
-index and size of each `EV_STREAM` it posts and credits the connection as
-the app's read index passes it, looking again every `TCP_CREDIT_RETRY_MS`
-while events are unread, since the app does not notify on a read. A
-segment carrying data or a FIN is not given to the core while the app's
-ring has fewer than `STREAM_EVENT_RESERVE` free slots (a run's pieces,
-`EV_EOF`, `EV_WRITABLE`): unacknowledged, it comes back as a
-retransmission, so a stream byte is never acknowledged and then dropped.
+default 32 KiB; `Conn.set_recv_cap` raises it to `RCV_CAP_MAX`, 4 MiB)
+bounds the bytes accepted but not yet consumed. netd raises every new
+connection to 4 MiB before its SYN, so the window scale negotiated on
+the handshake covers that cap. The event ring's 2048-byte slots hold one
+receive cap. Bytes past the free slots sit in a per-connection hold of
+the same size and are posted as the app reads. The advertised window is the cap less what the
+out-of-order queue holds and less the bytes not yet consumed
+(`Conn.on_consumed`); it is not the ring's free slots. When a read lifts
+the window from under a segment to at least one, the core sends a window
+update (RFC 1122 section 4.2.3.3). netd remembers the ring index and size
+of each `EV_STREAM` it posts and credits the connection as the app's read
+index passes it, looking again every `TCP_CREDIT_RETRY_MS` while events
+are unread, since the app does not notify on a read. A segment carrying
+data or a FIN is not given to the core when the ring is short of
+`STREAM_EVENT_RESERVE` slots and the hold cannot take one delivery
+either: unacknowledged, it comes back as a retransmission, so a stream
+byte is never acknowledged and then dropped.
 
-Per-connection caps are `SND_CAP` (32 KiB) and the reassembly area: the
-out-of-order queue (`OOO_MAX * MAX_SEG`) plus the in-order staging arena
-(`(OOO_MAX + 1) * MAX_SEG`); the table cap is `MAX_CONN = 32` connections
-plus listeners. The static worst case is about 1.5 MiB of accounting
-(receive bytes physically live in the app arenas). An attachment that
-stops consuming fills its event ring, the window closes at zero and the
-peer stalls; the service, other connections and the rest of netd keep
+Per-connection caps are `SND_CAP` (256 KiB), the receive hold (256 KiB)
+and the reassembly area: the out-of-order queue (`OOO_MAX * MAX_SEG`)
+plus the staging arena (`RCV_ARENA`) a gap fill is gathered into. An in-order segment with an empty queue is not copied; `event_data` borrows it until the next entry point. The table
+cap is `MAX_CONN = 32` connections plus listeners. An attachment that
+stops consuming fills the hold, the window closes at zero and the peer
+stalls; the service, other connections and the rest of netd keep
 running.
 
 ## 4. Timers
@@ -268,7 +288,12 @@ The timers, each rescheduled by the state machine:
   `-110`. A segment whose TSval is older than the last one echoed is an
   old duplicate: PAWS drops it and answers with an ACK.
 - **Delayed ACK.** At most 200 ms, or every second full segment,
-  whichever first (RFC 1122).
+  whichever first (RFC 1122). A full segment is one payload of what the
+  MSS can carry once a timestamps option is on the connection; those
+  twelve bytes come out of the MSS, and a segment that fills the
+  remainder counts. A segment that leaves less than one MSS of receive
+  window is acknowledged immediately: the peer cannot send until that
+  ACK, and waiting out the timer holds the window shut.
 - **SYN retransmit.** The same RTO schedule around the handshake; expiry
   fails the connect.
 - **TIME_WAIT.** 2 * MSL = 2 minutes after the active close completes
@@ -445,8 +470,9 @@ IPv6, TCP Fast Open, ECN negotiation and marking (ECE/CWR are carried as
 header bits and otherwise ignored), CUBIC and BBR are later work.
 
 **Congestion control** is NewReno (`netstack/src/tcp/congestion.ritz`):
-RFC 6928's initial window (ten segments, at most 14600 bytes; one segment
-after a lost SYN), RFC 5681 slow start and congestion avoidance with byte
+RFC 6928's initial window (ten segments, at most 14600 bytes; the 4 MiB
+receive cap when a segment is already larger than that ceiling; one
+segment after a lost SYN), RFC 5681 slow start and congestion avoidance with byte
 counting, fast retransmit on the third duplicate ACK, and RFC 6582 fast
 recovery: duplicates inflate the window, a partial ACK resends the next
 hole and deflates it, and the ACK that covers `recover` exits at
@@ -508,7 +534,9 @@ then both close, with a 10 ms one-way delay. The whole matrix takes under
 two seconds of host CPU, so it runs in CI with `./rz test`; there is no
 separate long run. Each case also has a ceiling (the baseline below plus
 a quarter), so a change that slows the core fails, and one that speeds it
-up lowers the ceiling. The same seed replays a run exactly.
+up lowers the ceiling. The 5% baseline is the seeded run at 710681 ms,
+with an ACK every two full segments; its ceiling is that time plus a
+quarter. The same seed replays a run exactly.
 
 **Interop.** `netstack/tools/tcp_interop.ritz` (a host `[[bin]]`) runs
 one `BulkPeer` in real time against `tools/tcp_interop_peer.py`, a Linux
@@ -539,7 +567,7 @@ out-of-order segments; and with them. The ceilings follow the second.
 |---|---|---|
 | Clean | 10.4 s, 3.2 MB/s | 10.4 s, 3.2 MB/s (the 32 KiB window over a 20 ms RTT) |
 | 1% loss | 131 s, 257 KB/s | 131 s, 257 KB/s |
-| 5% loss | 631 s, 53 KB/s | 541 s, 62 KB/s |
+| 5% loss | 631 s, 53 KB/s | 711 s, 47 KB/s |
 | Every fault (1% loss, 0.5% flip, 1% dup, 2% held 15 ms, 0-5 ms jitter) | 4252 s, 7.9 KB/s | 390 s, 86 KB/s |
 
 Each fault alone, no loss, before and with: 1% duplication costs

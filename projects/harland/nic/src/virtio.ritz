@@ -2,7 +2,7 @@
 # sections 6-8, docs/RING2_NET.md "Drivers inside netd (D9)")
 #
 # The virtio-net driver as a library linked into /bin/netd (D9): the
-# register bring-up, both queues, the 32-buffer pools, the header strip on
+# register bring-up, both queues, the buffer pools, the header strip on
 # RX and fill on TX, and TX reclaim by the AGAST #4073 rule. It makes no
 # syscalls. netd copies the boot record, maps the device's windows
 # (DrvMmioMap) and allocates the DMA runs (DrvDmaAlloc), and passes in the
@@ -19,10 +19,11 @@
 # to the used ring; its doorbells are counted, not written.
 
 import driver_abi.boot { DriverBoot, DriverWindow, DRIVER_BOOT_MAGIC, DRIVER_BOOT_WINDOWS, VIRTIO_WINDOW_COMMON, VIRTIO_WINDOW_NOTIFY, VIRTIO_WINDOW_ISR, VIRTIO_WINDOW_DEVICE }
-import driver_abi.frame_ring { FRAME_MAX }
-import driver_abi.link { NetInfo, NETINFO_MTU_MAX, NETDEV_TYPE_VIRTIO, ETH_HEADER_LEN }
+import driver_abi.dma { DMA_ALLOC_MAX }
+import driver_abi.link { NetInfo, NETDEV_TYPE_VIRTIO, ETH_HEADER_LEN }
 import virtio_abi.features { VIRTIO_F_VERSION_1, VIRTIO_F_ACCESS_PLATFORM, virtio_driver_features, virtio_features_lo, virtio_features_hi, virtio_features_join }
 import virtio_abi.virtq { Virtqueue, VringDesc, VringAvail, VringUsedElem, TxSlots, VIRTQ_MAX_SIZE, VRING_DESC_F_WRITE, virtq_ring_bytes, virtq_init, virtq_desc_phys, virtq_avail_phys, virtq_used_phys, vq_alloc_desc, vq_free_desc, vq_get_desc, vq_submit, vq_get_used, vq_peek_used, tx_slots_init, tx_slots_take, tx_slots_post, tx_slots_release, vq_reclaim_tx }
+import netstack.checksum { inet_finish }
 import nic.nic { Nic, IrqOn, RxFrame, TxFrame, DmaRun, MacAddr, ipv6_all_nodes_mac }
 import ritzlib.span
 
@@ -45,17 +46,27 @@ pub fn vnet_hdr_len(version_1: bool) -> u32
 # Buffers
 # ============================================================================
 
-# RX and TX buffers posted to the device: RING1_DRIVER.md section 6's
-# "posted virtio pool is only 32 buffers".
-pub const RX_BUFFERS: u32 = 32
-pub const TX_BUFFERS: u32 = 32
+# RX and TX buffers posted to the device. One TCP window is about 180
+# frames at a 1500-byte MTU; a shorter pool drops the rest of a burst and
+# the sender waits out a retransmission timeout. The queue itself is at
+# most VIRTQ_MAX_SIZE.
+pub const RX_BUFFERS: u32 = 256
+pub const TX_BUFFERS: u32 = 256
 
-# One device buffer: a whole frame slot (FRAME_MAX) plus the largest
-# header, rounded up to a cache line, so RX never truncates a frame a frame
-# slot could carry and every frame the stack builds fits behind its header.
-pub const VNET_BUF_SIZE: u64 = 2112
+# One device buffer. Large enough for a 32 KiB IP packet plus the Ethernet
+# and virtio-net headers. The kernel frame slot stays 2048; this driver
+# builds frames in the device buffer, so the link MTU follows the buffer.
+pub const VNET_BUF_SIZE: u64 = 32768
 
-# Bytes of one pool of `count` buffers: what netd asks DrvDmaAlloc for.
+# The largest IP MTU one buffer can carry.
+pub const VNET_MTU_MAX: u32 = (VNET_BUF_SIZE as u32) - VNET_HDR_V1 - ETH_HEADER_LEN
+
+# Buffers in one DrvDmaAlloc. The syscall refuses a size above DMA_ALLOC_MAX
+# (4 MiB). 256 buffers of 32 KiB are 8 MiB, so a pool is two runs.
+pub const POOL_RUN_BUFFERS: u32 = (DMA_ALLOC_MAX / VNET_BUF_SIZE) as u32
+pub const POOL_RUNS: i64 = 2
+
+# Bytes of `count` buffers: one DrvDmaAlloc when count is POOL_RUN_BUFFERS.
 pub fn virtio_pool_bytes(count: u32) -> u64
     (count as u64) * VNET_BUF_SIZE
 
@@ -64,36 +75,67 @@ pub fn virtio_pool_bytes(count: u32) -> u64
 pub fn ring_run_bytes() -> u64
     virtq_ring_bytes(VIRTQ_MAX_SIZE)
 
-# The four runs netd allocates for the NIC: each queue's rings
-# (ring_run_bytes) and each pool (virtio_pool_bytes of RX_BUFFERS, TX_BUFFERS).
+# The runs netd allocates: each queue's rings (ring_run_bytes) and each
+# pool as POOL_RUNS runs of POOL_RUN_BUFFERS (virtio_pool_bytes).
 pub struct VirtioDma
     rx_ring: DmaRun
     tx_ring: DmaRun
-    rx_pool: DmaRun
-    tx_pool: DmaRun
+    rx_pool: [POOL_RUNS]DmaRun
+    tx_pool: [POOL_RUNS]DmaRun
 
-# One pool of buffers. Buffer b is VNET_BUF_SIZE bytes at b * that.
+# One pool of buffers, in POOL_RUNS device runs. Run r holds buffers
+# [r * POOL_RUN_BUFFERS, (r + 1) * POOL_RUN_BUFFERS). The runs are not
+# adjacent in either address space: DrvDmaAlloc picks each one.
 pub struct Pool
-    virt: u64
-    iova: u64
+    virt: [POOL_RUNS]u64
+    iova: [POOL_RUNS]u64
+    runs: u32
     count: u32
 
+fn pool_of(runs: [POOL_RUNS]DmaRun, count: u32) -> Pool
+    var virt: [POOL_RUNS]u64
+    var iova: [POOL_RUNS]u64
+    for i in 0..POOL_RUNS
+        virt[i] = runs[i].virt
+        iova[i] = runs[i].iova
+    Pool { virt: virt, iova: iova, runs: POOL_RUNS as u32, count: count }
+
+fn run_of(b: u32) -> i64
+    (b / POOL_RUN_BUFFERS) as i64
+
+fn index_in_run(b: u32) -> u64
+    (b % POOL_RUN_BUFFERS) as u64
+
 pub fn pool_buf_iova(p: Pool, b: u32) -> u64
-    p.iova + (b as u64) * VNET_BUF_SIZE
+    p.iova[run_of(b)] + index_in_run(b) * VNET_BUF_SIZE
 
 pub fn pool_buf(p: Pool, b: u32) -> [u8]
-    span_from_ptr<u8>((p.virt + (b as u64) * VNET_BUF_SIZE) as *u8, VNET_BUF_SIZE as i64)
+    let addr: u64 = p.virt[run_of(b)] + index_in_run(b) * VNET_BUF_SIZE
+    span_from_ptr<u8>(addr as *u8, VNET_BUF_SIZE as i64)
+
+# The CPU address of the buffer whose device address is `iova`, or 0 when
+# `iova` is not the start of one.
+pub fn pool_cpu(p: Pool, iova: u64) -> u64
+    match pool_index_of(p, iova)
+        Some(b) => p.virt[run_of(b)] + index_in_run(b) * VNET_BUF_SIZE
+        None => 0
 
 # Which buffer a descriptor's device address names, or None for an address
 # that is not the start of one of this pool's buffers. The descriptor table
 # is device-writable memory, so it is checked, not trusted.
 pub fn pool_index_of(p: Pool, iova: u64) -> Option<u32>
-    if iova < p.iova
-        return None
-    let off: u64 = iova - p.iova
-    if off % VNET_BUF_SIZE != 0 or off / VNET_BUF_SIZE >= p.count as u64
-        return None
-    Some((off / VNET_BUF_SIZE) as u32)
+    var r: i64 = 0
+    while r < p.runs as i64
+        if iova >= p.iova[r]
+            let off: u64 = iova - p.iova[r]
+            if off % VNET_BUF_SIZE == 0
+                let idx: u64 = off / VNET_BUF_SIZE
+                if idx < POOL_RUN_BUFFERS as u64
+                    let b: u64 = (r as u64) * (POOL_RUN_BUFFERS as u64) + idx
+                    if b < p.count as u64
+                        return Some(b as u32)
+        r += 1
+    None
 
 # ============================================================================
 # RX: strip the header
@@ -103,15 +145,16 @@ pub fn pool_index_of(p: Pool, iova: u64) -> Option<u32>
 # buffer goes straight back to the device.
 pub enum RxBad
     Short                            # the device wrote the header or less
-    Overlong                         # more than the buffer, or than a frame slot
+    Overlong                         # more than the buffer
     Buffer                           # the used id or its address names no RX buffer
 
 # The frame in RX buffer `buf` after the device wrote `used_len` bytes:
-# the bytes after the `hdr`-byte virtio-net header.
+# the bytes after the `hdr`-byte virtio-net header. The buffer is the
+# limit, so a jumbo frame the device delivered whole is a frame.
 pub fn rx_frame(buf: [u8], used_len: u32, hdr: u32) -> Result<[u8], RxBad>
     if used_len <= hdr
         return Err(RxBad.Short)
-    if used_len as i64 > buf.len or (used_len - hdr) as u64 > FRAME_MAX
+    if used_len as i64 > buf.len
         return Err(RxBad.Overlong)
     Ok(buf[hdr as i64..used_len as i64])
 
@@ -120,17 +163,20 @@ pub fn rx_frame(buf: [u8], used_len: u32, hdr: u32) -> Result<[u8], RxBad>
 # ============================================================================
 
 # The NetInfo netd publishes (section 7): the device's MAC, link_up from
-# status bit 0, NETDEV_TYPE_VIRTIO, and the MTU clamped to what a frame slot
-# holds. A device without VIRTIO_NET_F_MTU reports none: 1500.
+# status bit 0, NETDEV_TYPE_VIRTIO, and the MTU clamped to what a device
+# buffer holds. A device without VIRTIO_NET_F_MTU, or one that reports 0,
+# is 1500, so a user-net peer stays a LAN segment.
 pub const VNET_DEFAULT_MTU: u32 = 1500
 
 pub fn net_info(mac: [6]u8, link_up: bool, device_mtu: Option<u16>) -> NetInfo
     var mtu: u32 = VNET_DEFAULT_MTU
     match device_mtu
-        Some(m) => mtu = m as u32
-        None => mtu = VNET_DEFAULT_MTU
-    if mtu > NETINFO_MTU_MAX
-        mtu = NETINFO_MTU_MAX
+        Some(m) =>
+            if m != 0
+                mtu = m as u32
+        None => pass
+    if mtu > VNET_MTU_MAX
+        mtu = VNET_MTU_MAX
     var link: u8 = 0
     if link_up
         link = 1
@@ -228,9 +274,17 @@ const NET_CFG_STATUS: u64 = 6
 const NET_CFG_MTU: u64 = 10
 const NET_STATUS_LINK_UP: u16 = 1
 
+# Bit 0: the driver may leave a partial TCP checksum (NEEDS_CSUM).
+pub const VIRTIO_NET_F_CSUM: u64 = 1
+# Bit 1: the device may set DATA_VALID on a received checksum it checked.
+pub const VIRTIO_NET_F_GUEST_CSUM: u64 = 2
 const VIRTIO_NET_F_MTU: u64 = 0x8
 const VIRTIO_NET_F_MAC: u64 = 0x20
 const VIRTIO_NET_F_STATUS: u64 = 0x10000
+
+# virtio-net header flags (virtio 1.1 section 5.1.6).
+pub const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1
+pub const VIRTIO_NET_HDR_F_DATA_VALID: u8 = 2
 
 const RX_QUEUE: u16 = 0
 const TX_QUEUE: u16 = 1
@@ -380,8 +434,8 @@ impl VirtioNic
     pub fn layout(self: @&VirtioNic, dma: VirtioDma, rx_num: u16, tx_num: u16, info: NetInfo)
         virtq_init(@self.q.rx, RX_QUEUE, rx_num, dma.rx_ring.virt, dma.rx_ring.iova)
         virtq_init(@self.q.tx, TX_QUEUE, tx_num, dma.tx_ring.virt, dma.tx_ring.iova)
-        self.q.rx_pool = Pool { virt: dma.rx_pool.virt, iova: dma.rx_pool.iova, count: RX_BUFFERS }
-        self.q.tx_pool = Pool { virt: dma.tx_pool.virt, iova: dma.tx_pool.iova, count: TX_BUFFERS }
+        self.q.rx_pool = pool_of(dma.rx_pool, RX_BUFFERS)
+        self.q.tx_pool = pool_of(dma.tx_pool, TX_BUFFERS)
         # Never more buffers in flight than the queue has descriptors.
         var tx_count: u32 = TX_BUFFERS
         if (tx_num as u32) < tx_count
@@ -409,6 +463,9 @@ impl VirtioNic
             b = b + 1
         self.mc_joins = 0
         self.mc_leaves = 0
+        # up() restores the negotiated set after this. A host test that
+        # calls layout alone has no device features.
+        self.features = 0
         self.join_multicast(ipv6_all_nodes_mac())
 
     # Bring the device up from reset over the mapped registers `r`, the DMA
@@ -435,7 +492,9 @@ impl VirtioNic
         let rx_num: u16 = capped(rx_max)
         let tx_num: u16 = capped(tx_max)
         let mac = self.mac
+        let accepted: u64 = self.features
         self.layout(dma, rx_num, tx_num, net_info(mac, true, self.mtu))
+        self.features = accepted
         self.rx_doorbell = program_queue(r, @self.q.rx, RX_QUEUE, msix.rx)?
         self.tx_doorbell = program_queue(r, @self.q.tx, TX_QUEUE, msix.tx)?
         add_status(r, STATUS_DRIVER_OK)
@@ -490,12 +549,14 @@ impl Nic for VirtioNic
                 None =>
                     self.rx_dropped = self.rx_dropped + 1
                     continue
-            match rx_frame(pool_buf(self.q.rx_pool, b), elem.len, self.q.hdr)
+            let raw: [u8] = pool_buf(self.q.rx_pool, b)
+            match rx_frame(raw, elem.len, self.q.hdr)
                 Ok(frame) =>
                     if self.first_rx_len == 0
                         self.first_rx_iova = pool_buf_iova(self.q.rx_pool, b)
                         self.first_rx_len = frame.len as u32
-                    return Some(RxFrame { bytes: frame, token: token_of(d, b) })
+                    let trust: bool = rx_l4_csum(raw, self.q.hdr, frame)
+                    return Some(RxFrame { bytes: frame, token: token_of(d, b), csum_ok: trust })
                 Err(_) =>
                     self.rx_dropped = self.rx_dropped + 1
                     self.rx_post(d, b)
@@ -526,12 +587,31 @@ impl Nic for VirtioNic
                 return None
         tx_slots_post(@self.q.tx_slots, b, d as u16)
         let buf: [u8] = pool_buf(self.q.tx_pool, b)
-        Some(TxFrame { bytes: buf[self.q.hdr as i64..buf.len], token: token_of(d as u16, b) })
+        Some(TxFrame { bytes: buf[self.q.hdr as i64..buf.len], token: token_of(d as u16, b), csum_start: 0, csum_off: 0 })
 
-    # Write a zero virtio-net header (no checksum offload, GSO_NONE,
-    # num_buffers 0) in front of the frame's `len` bytes and make the
-    # descriptor available. A runt (shorter than an Ethernet header) or a
-    # frame past the buffer is not sent: the buffer goes back.
+    # Reclaim, then buffers the device is not reading. A buffer handed out
+    # and not yet submitted is busy, so it is not counted here. The free
+    # descriptor list is the other limit: a buffer with no descriptor
+    # cannot be queued.
+    fn tx_free(self: @&VirtioNic) -> i64
+        fence()
+        vq_reclaim_tx(@self.q.tx, @self.q.tx_slots)
+        var spare: i64 = 0
+        let slots: u32 = self.q.tx_slots.count
+        for b in 0..slots
+            if not self.q.tx_slots.busy[b]
+                spare += 1
+        let descs: i64 = self.q.tx.free_count as i64
+        if spare > descs
+            return descs
+        spare
+
+    # Write the virtio-net header in front of the frame's `len` bytes and
+    # make the descriptor available. A checksum hint (csum_start not zero)
+    # is NEEDS_CSUM at that offset; anything else is a zero header, which
+    # is a full checksum already in the frame. A runt (shorter than an
+    # Ethernet header) or a frame past the buffer is not sent: the buffer
+    # goes back.
     fn tx_submit(self: @&VirtioNic, f: TxFrame, len: u32)
         let d: u16 = token_desc(f.token)
         let b: u32 = token_buf(f.token)
@@ -542,7 +622,7 @@ impl Nic for VirtioNic
             self.tx_unsent(d)
             return
         let buf: [u8] = pool_buf(self.q.tx_pool, b)
-        buf.slice(0, self.q.hdr as i64).zero()
+        vnet_hdr_store(buf[0..self.q.hdr as i64], f.csum_start, f.csum_off)
         let desc: *VringDesc = vq_get_desc(@self.q.tx, d)
         desc.addr = pool_buf_iova(self.q.tx_pool, b)
         desc.len = self.q.hdr + len
@@ -568,6 +648,11 @@ impl Nic for VirtioNic
             self.tx_kicks = self.tx_kicks + 1
             if self.tx_doorbell != 0
                 wr16(self.tx_doorbell, TX_QUEUE)
+
+    # True when the device offered VIRTIO_NET_F_CSUM. The stack may then
+    # leave a TCP checksum as a pseudo-header sum on a jumbo frame.
+    fn tx_csum_offload(self: @VirtioNic) -> bool
+        (self.features & VIRTIO_NET_F_CSUM) != 0
 
     # No interrupt on a used buffer of either queue (a hint the device may
     # ignore: a stray one is a wake that finds nothing). The config vector
@@ -601,6 +686,36 @@ impl Nic for VirtioNic
     fn leave_multicast(self: @&VirtioNic, mac: MacAddr)
         self.mc_leaves = self.mc_leaves + 1
 
+# A zero virtio-net header, or NEEDS_CSUM when `csum_start` is not zero.
+# The two little-endian fields are csum_start and csum_offset. GSO stays
+# off. A header shorter than the csum fields is left zero.
+fn vnet_hdr_store(hdr: [u8], csum_start: u16, csum_off: u16)
+    for i in 0..hdr.len
+        hdr[i] = 0
+    if csum_start == 0 or hdr.len < 10
+        return
+    hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM
+    hdr[6] = (csum_start & 0xFF) as u8
+    hdr[7] = (csum_start >> 8) as u8
+    hdr[8] = (csum_off & 0xFF) as u8
+    hdr[9] = (csum_off >> 8) as u8
+
+# What the stack may skip verifying. DATA_VALID: the device checked it.
+# NEEDS_CSUM: finish the field in the frame (one scan) and then it is
+# checked. A header with neither, or a finish that does not fit, is the
+# stack's to verify. `frame` is the ethernet bytes after `hdr`.
+fn rx_l4_csum(raw: [u8], hdr: u32, frame: [u8]) -> bool
+    if hdr < 10 or hdr as i64 > raw.len
+        return false
+    let flags: u8 = raw[0]
+    if (flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0
+        let start: i64 = (raw[6] as i64) | ((raw[7] as i64) << 8)
+        let off: i64 = (raw[8] as i64) | ((raw[9] as i64) << 8)
+        if start > frame.len
+            return false
+        return inet_finish(frame[start..frame.len], off)
+    (flags & VIRTIO_NET_HDR_F_DATA_VALID) != 0
+
 # ============================================================================
 # Bring-up steps
 # ============================================================================
@@ -619,7 +734,7 @@ fn negotiate(r: VirtioRegs) -> Result<u64, VirtioUpError>
     let lo: u32 = rd32(r.common + COMMON_DEVICE_FEATURE)
     wr32(r.common + COMMON_DEVICE_FEATURE_SELECT, 1)
     let hi: u32 = rd32(r.common + COMMON_DEVICE_FEATURE)
-    let wanted: u64 = VIRTIO_F_ACCESS_PLATFORM | VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MTU
+    let wanted: u64 = VIRTIO_F_ACCESS_PLATFORM | VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MTU | VIRTIO_NET_F_CSUM | VIRTIO_NET_F_GUEST_CSUM
     let accepted: u64 = virtio_driver_features(virtio_features_join(lo, hi), wanted)
     let required: u64 = VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM | VIRTIO_NET_F_MAC
     if (accepted & required) != required

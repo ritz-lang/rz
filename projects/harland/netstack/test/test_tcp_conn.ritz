@@ -6,15 +6,17 @@
 
 import netstack.tcp.segment {
     Segment, TCP_FIN, TCP_SYN, TCP_RST, TCP_PSH, TCP_ACK,
-    seq_add,
+    seq_add, tcp_frame_write,
 }
+import netstack.ethernet { MacAddr, ETH_PAYLOAD_OFF }
+import driver_abi.link { NetInfo }
 import netstack.tcp.conn {
     Conn, TcpState, AppCommand, Actions, Reply,
     Clock, Rng,
     EV_STREAM, EV_CONNECTED, EV_EOF, EV_WRITABLE, EV_ERROR, EV_CLOSED,
     APP_ECONNRESET, APP_ECONNREFUSED, APP_ETIMEDOUT,
-    OUR_MSS, MAX_SYN_RETRIES, DELAYED_ACK_MS, TIME_WAIT_MS,
-    RCV_ARENA, RCV_CAP, OOO_MAX, no_actions, rst_for, rst_actions, earlier,
+    OUR_MSS, MAX_SEG, SND_CAP, MAX_REPLIES, MAX_SYN_RETRIES, DELAYED_ACK_MS, TIME_WAIT_MS,
+    RCV_ARENA, RCV_CAP, RCV_CAP_MAX, OOO_MAX, no_actions, rst_for, rst_actions, earlier,
 }
 import netstack.tcp.rto { INITIAL_RTO_MS }
 
@@ -55,6 +57,8 @@ impl Rng for SeededRng
 
 var g_wire: [2048]u8
 var g_data: [8192]u8
+var g_jumbo: [16384]u8
+var g_over: [40000]u8
 
 fn new_client() -> Conn
     Conn.new_active(CLIENT_IP, CLIENT_PORT, SERVER_IP, SERVER_PORT, CLIENT_ISS, 1)
@@ -69,6 +73,21 @@ fn wire_seg(from: @Conn, r: @Reply) -> Segment
     let w: [u8] = @g_wire
     let view: [u8] = w[0..p.len]
     Segment.new(from.local_port, from.remote_port, r.seq, r.ack, r.flags, r.window, view)
+
+# The same bytes, with the options the reply names. The handshake tests
+# above drop options; this one keeps timestamps, which is what the wire does.
+[[test_helper]]
+fn wire_offered(from: @Conn, r: @Reply) -> Segment
+    let p = from.reply_payload(r)
+    for i in 0..p.len
+        g_wire[i] = p[i]
+    let w: [u8] = @g_wire
+    let view: [u8] = w[0..p.len]
+    match r.to_segment(from.local_port, from.remote_port, view)
+        Ok(seg) => seg
+        Err(_) =>
+            assert false, "the reply's options fit one segment"
+            Segment.new(from.local_port, from.remote_port, r.seq, r.ack, r.flags, r.window, view)
 
 # Client and server complete an active/passive handshake, exchanging the
 # SYN, SYN-ACK and final ACK exactly as a wire would. The listener's app
@@ -134,6 +153,42 @@ fn test_handshake_establishes_both_sides() -> i32
     assert s.state == TcpState.Established, "the server is established"
     assert c.snd_una == seq_add(CLIENT_ISS, 1), "the client's SYN is acknowledged"
     assert s.snd_una == seq_add(SERVER_ISS, 1), "the server's SYN is acknowledged"
+    0
+
+# An idle receiver must not look like it has a segment to send. Queued
+# bytes do, until a pump has handed them to the wire.
+[[test]]
+fn test_may_emit_is_unsent_bytes_only() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    assert not c.may_emit(), "nothing queued"
+    assert not s.may_emit(), "the receiver has nothing to send"
+    for i in 0..4
+        g_data[i] = 0x41
+    let view: [u8] = @g_data
+    let took = c.queue_write(view[0..4])
+    assert took == 4, "four bytes queued"
+    assert c.may_emit(), "queued bytes can leave"
+    let pumped = c.pump_within(100, MAX_REPLIES)
+    assert pumped.reply_count == 1, "one segment carries them"
+    assert not c.may_emit(), "in flight, nothing left to pump"
+    0
+
+# Room in the send buffer shrinks by what queue_write took.
+[[test]]
+fn test_send_free_shrinks_as_bytes_queue() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    c.set_send_cap(64)
+    assert c.accepting_writes(), "established, still accepting"
+    assert c.send_free() == 64, "the cap is free"
+    let view: [u8] = @g_data
+    let took = c.queue_write(view[0..40])
+    assert took == 40, "forty bytes queued"
+    assert c.send_free() == 24, "those bytes take room"
+    assert c.accepting_writes(), "the side is still open"
     0
 
 [[test]]
@@ -290,6 +345,24 @@ fn test_data_reaches_the_server_as_a_stream_event() -> i32
     assert s.rcv_nxt == seq_add(r, 5), "five bytes consumed"
     0
 
+# An in-order segment is not copied into the staging arena: the stream
+# event is that segment's payload, so a write through the payload shows
+# up in event_data until the next entry point.
+[[test]]
+fn test_in_order_stream_is_the_segment_payload() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    let r = s.rcv_nxt
+    var d: [4]u8 = ['w', 'x', 'y', 'z']
+    let seg = Segment.new(1, 2, r, s.snd_una, TCP_ACK | TCP_PSH, PEER_WINDOW, @d)
+    let a = s.on_segment(@seg, 110)
+    assert a.event_count == 1, "one stream event"
+    d[0] = 'Q'
+    var seen: [4]u8 = ['Q', 'x', 'y', 'z']
+    assert bytes_eq(s.event_data(@a.events[0]), @seen), "in-order bytes are the segment"
+    0
+
 [[test]]
 fn test_delayed_ack_waits_200ms_for_one_short_segment() -> i32
     var c = new_client()
@@ -327,6 +400,31 @@ fn test_every_second_full_segment_is_acked_at_once() -> i32
     assert a2.reply_count == 1 and a2.replies[0].flags == TCP_ACK, "the second is ACKed now"
     0
 
+# The ACK of the second full segment starts the count over. The third
+# waits, the same way the first did, instead of being answered at once.
+[[test]]
+fn test_third_full_segment_waits_after_the_ack() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake_offered(@&c, @&s)
+    c.set_nagle(false)
+    var payload: [2048]u8 = [0x5A; 2048]
+    let bytes: [u8] = @payload
+    let full: i64 = OUR_MSS as i64 - TIMESTAMP_OPT_BYTES
+    let piece: [u8] = bytes[0..full]
+    let first = c.on_app(AppCommand.Write(piece), 100)
+    let a1 = s.on_segment(@wire_offered(@c, @first.replies[0]), 110)
+    assert a1.reply_count == 0, "the first full segment delays"
+    let second = c.on_app(AppCommand.Write(piece), 120)
+    let a2 = s.on_segment(@wire_offered(@c, @second.replies[0]), 130)
+    assert a2.reply_count == 1 and a2.replies[0].flags == TCP_ACK, "the second is ACKed now"
+    assert s.delayed_ack_at.is_none(), "that ACK clears the delay"
+    let third = c.on_app(AppCommand.Write(piece), 140)
+    let a3 = s.on_segment(@wire_offered(@c, @third.replies[0]), 150)
+    assert a3.reply_count == 0, "the third full segment delays"
+    assert s.delayed_ack_at.is_some(), "the delay is armed again"
+    0
+
 [[test]]
 fn test_out_of_order_data_is_queued_then_delivered_in_order() -> i32
     var c = new_client()
@@ -347,6 +445,8 @@ fn test_out_of_order_data_is_queued_then_delivered_in_order() -> i32
     assert fa.event_count == 1, "one stream event for the filled run"
     var abcdef: [6]u8 = ['A', 'B', 'C', 'D', 'E', 'F']
     assert bytes_eq(s.event_data(@fa.events[0]), @abcdef), "ABC then DEF"
+    abc[0] = 'Z'
+    assert bytes_eq(s.event_data(@fa.events[0]), @abcdef), "a gap fill keeps its copy"
     assert s.rcv_nxt == seq_add(r, 6), "six bytes consumed"
     0
 
@@ -477,6 +577,332 @@ fn test_hold_window_until_accept_zeroes_the_window_until_on_accept() -> i32
     assert opened.replies[0].window == s.rcv_cap as u16, "the real receive space"
     0
 
+# An ISN at or past 2^31. seq_lt treats that half as not-before zero, so a
+# window cursor left at zero ignores every later update from this peer.
+const HIGH_ISS: u32 = 0xC0000000
+
+fn high_server() -> Conn
+    Conn.new_passive(SERVER_IP, SERVER_PORT, CLIENT_IP, CLIENT_PORT, HIGH_ISS, 2)
+
+# The passive SYN-ACK advertises zero until accept. The update that opens
+# it uses sequence ISN+1. The client must send once that update arrives,
+# including when the ISN sits in the upper half of the sequence space.
+[[test]]
+fn test_zero_window_syn_ack_opens_when_the_isn_is_past_half() -> i32
+    var c = new_client()
+    var s = high_server()
+    s.hold_window_until_accept()
+    let ca = c.on_app(AppCommand.Connect, 0)
+    let syn = wire_seg(@c, @ca.replies[0])
+    let sa = s.on_segment(@syn, 0)
+    assert sa.reply_count == 1 and sa.replies[0].window == 0, "the SYN-ACK holds the window"
+    let synack = wire_seg(@s, @sa.replies[0])
+    let cb = c.on_segment(@synack, 0)
+    assert c.state == TcpState.Established, "the client finished the handshake"
+    assert c.snd_wnd == 0, "the SYN-ACK advertised nothing"
+    let ack = wire_seg(@c, @cb.replies[0])
+    let sb = s.on_segment(@ack, 10)
+    assert s.state == TcpState.Established, "the server finished the handshake"
+    assert sb.reply_count == 1 and sb.replies[0].window == 0, "accept has not opened it"
+    let zero = wire_seg(@s, @sb.replies[0])
+    let applied_zero = c.on_segment(@zero, 10)
+    assert applied_zero.reply_count == 0, "a shut window is not answered with data"
+    let opened = s.on_accept()
+    assert opened.reply_count == 1, "accept sends a window update"
+    assert opened.replies[0].window > 0, "the update carries the real window"
+    let update = wire_seg(@s, @opened.replies[0])
+    let applied = c.on_segment(@update, 20)
+    assert applied.reply_count == 0, "learning the window sends no segment"
+    assert c.snd_wnd > 0, "the update opened the send window"
+    var payload: [8]u8 = [0x5A; 8]
+    let bytes: [u8] = @payload
+    let wrote = c.on_app(AppCommand.Write(bytes), 30)
+    assert wrote.reply_count >= 1, "the opened window lets the bytes out"
+    assert wrote.replies[0].len == 8, "all eight bytes"
+    0
+
+# Two NOPs and the 10-byte timestamps option. The peer MSS counts payload
+# only, so these bytes have to come out of it or a 1500-byte link refuses
+# the frame.
+const TIMESTAMP_OPT_BYTES: i64 = 12
+
+# The live accept path holds the window at zero until on_accept, and the
+# SYN-ACK still carries the scale option. The client's window is the
+# update that follows the shut ACK, shifted, which is the receive cap.
+[[test]]
+fn test_held_accept_opens_both_windows_to_the_receive_cap() -> i32
+    var c = new_client()
+    var s = new_server()
+    c.set_recv_cap(RCV_CAP_MAX)
+    s.set_recv_cap(RCV_CAP_MAX)
+    s.hold_window_until_accept()
+    let ca = c.on_app(AppCommand.Connect, 0)
+    let sa = s.on_segment(@wire_offered(@c, @ca.replies[0]), 0)
+    assert sa.reply_count == 1 and sa.replies[0].window == 0, "the held SYN-ACK advertises nothing"
+    let cb = c.on_segment(@wire_offered(@s, @sa.replies[0]), 0)
+    assert c.snd_wnd == 0, "the client has no window yet"
+    let sb = s.on_segment(@wire_offered(@c, @cb.replies[0]), 0)
+    assert s.snd_wnd == RCV_CAP_MAX as u32, "the client's ACK opened the server's window"
+    assert sb.reply_count >= 1 and sb.replies[0].window == 0, "accept has not opened the client's window"
+    let shut = c.on_segment(@wire_offered(@s, @sb.replies[0]), 0)
+    assert shut.reply_count == 0, "a shut window sends nothing"
+    assert c.snd_wnd == 0, "the shut window stays shut"
+    let opened = s.on_accept()
+    assert opened.reply_count == 1, "accept sends the window update"
+    c.on_segment(@wire_offered(@s, @opened.replies[0]), 0)
+    assert c.snd_wnd == RCV_CAP_MAX as u32, "the update is the scaled receive cap"
+    0
+
+# A preview after the zero SYN-ACK shifts the client to the receive cap.
+# The server's answer to the handshake ACK must not advertise zero: that
+# ACK shares the preview's sequence, and would shut the window.
+[[test]]
+fn test_preview_ack_survives_the_handshake() -> i32
+    var c = new_client()
+    var s = new_server()
+    c.set_recv_cap(RCV_CAP_MAX)
+    s.set_recv_cap(RCV_CAP_MAX)
+    s.hold_window_until_accept()
+    let ca = c.on_app(AppCommand.Connect, 0)
+    let sa = s.on_segment(@wire_offered(@c, @ca.replies[0]), 0)
+    assert sa.reply_count == 1 and sa.replies[0].window == 0, "the held SYN-ACK advertises nothing"
+    let preview = s.preview_scaled_window(0)
+    assert preview.reply_count == 1, "a negotiated scale previews the window"
+    assert preview.replies[0].window != 0, "the preview advertises space"
+    let cb = c.on_segment(@wire_offered(@s, @sa.replies[0]), 0)
+    assert c.snd_wnd == 0, "the SYN-ACK left the client shut"
+    c.on_segment(@wire_offered(@s, @preview.replies[0]), 0)
+    assert c.snd_wnd == RCV_CAP_MAX as u32, "the client shifts the preview to the receive cap"
+    let sb = s.on_segment(@wire_offered(@c, @cb.replies[0]), 0)
+    var i: i64 = 0
+    while i < sb.reply_count
+        assert sb.replies[i].window != 0, "the handshake does not shut the preview"
+        i += 1
+    let opened = s.on_accept()
+    if opened.reply_count > 0
+        c.on_segment(@wire_offered(@s, @opened.replies[0]), 0)
+    assert c.snd_wnd == RCV_CAP_MAX as u32, "the cap is still open after accept"
+    0
+
+# True when any reply carries FIN.
+fn replies_fin(a: @Actions) -> bool
+    var fin = false
+    for i in 0..a.reply_count
+        if (a.replies[i].flags & TCP_FIN) != 0
+            fin = true
+    fin
+
+# A FIN must not leave while queued bytes are still outside the send window.
+# The peer would close after one window and the rest would never be sent.
+[[test]]
+fn test_shutdown_holds_the_fin_while_bytes_sit_past_the_window() -> i32
+    var c = new_client()
+    force_established(@&c)
+    c.set_send_cap(RCV_CAP_MAX)
+    c.snd_wnd = 1000
+    c.mss = 500
+    var chunk: [500]u8 = [0x11; 500]
+    let piece: [u8] = @chunk
+    var queued: i64 = 0
+    for _ in 0..8
+        let wrote = c.on_app(AppCommand.Write(piece), 10)
+        queued += wrote.accepted
+    assert queued > c.snd_wnd as i64, "more is queued than the window"
+    let shut = c.on_app(AppCommand.Shutdown, 20)
+    assert not replies_fin(@shut), "the FIN waits for the bytes still queued"
+    0
+
+# A handshake that keeps the options each reply names.
+fn handshake_offered(c: @&Conn, s: @&Conn)
+    let ca = c.on_app(AppCommand.Connect, 0)
+    let sa = s.on_segment(@wire_offered(c, @ca.replies[0]), 0)
+    let cb = c.on_segment(@wire_offered(s, @sa.replies[0]), 0)
+    s.on_segment(@wire_offered(c, @cb.replies[0]), 0)
+    let opened = s.on_accept()
+    if opened.reply_count > 0
+        c.on_segment(@wire_offered(s, @opened.replies[0]), 0)
+
+# Timestamps take 12 bytes out of every full segment, so the payload is
+# the MSS minus those bytes. That payload is still a full segment: the
+# second one is acknowledged immediately, not after the delayed-ACK timer.
+[[test]]
+fn test_every_second_timestamped_segment_is_acked_at_once() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake_offered(@&c, @&s)
+    c.set_nagle(false)
+    var payload: [2048]u8 = [0x5A; 2048]
+    let bytes: [u8] = @payload
+    let full: i64 = OUR_MSS as i64 - TIMESTAMP_OPT_BYTES
+    let piece: [u8] = bytes[0..full]
+    let first = c.on_app(AppCommand.Write(piece), 100)
+    assert first.reply_count == 1, "one full segment"
+    assert first.replies[0].len == full, "timestamps come out of the MSS"
+    let d1 = wire_offered(@c, @first.replies[0])
+    let a1 = s.on_segment(@d1, 110)
+    assert a1.reply_count == 0, "the first full segment delays"
+    let second = c.on_app(AppCommand.Write(piece), 120)
+    assert second.reply_count == 1, "the next full segment"
+    let d2 = wire_offered(@c, @second.replies[0])
+    let a2 = s.on_segment(@d2, 130)
+    assert a2.reply_count == 1 and a2.replies[0].flags == TCP_ACK, "the second is ACKed now"
+    0
+
+# A segment that leaves less than one MSS of receive window is acknowledged
+# at once. The peer cannot send again until this ACK, so the delayed-ACK
+# timer would hold a full window shut.
+[[test]]
+fn test_a_segment_that_fills_the_window_is_acked_at_once() -> i32
+    var c = new_client()
+    var s = new_server()
+    s.set_recv_cap(MAX_SEG)
+    handshake_offered(@&c, @&s)
+    c.set_nagle(false)
+    var payload: [2048]u8 = [0x5A; 2048]
+    let bytes: [u8] = @payload
+    let full: i64 = OUR_MSS as i64 - TIMESTAMP_OPT_BYTES
+    let piece: [u8] = bytes[0..full]
+    let sent = c.on_app(AppCommand.Write(piece), 100)
+    assert sent.reply_count == 1, "one full segment"
+    let data = wire_offered(@c, @sent.replies[0])
+    let got = s.on_segment(@data, 110)
+    assert got.event_count >= 1, "the segment is delivered"
+    assert got.reply_count == 1 and got.replies[0].flags == TCP_ACK, "a filled window is ACKed now"
+    0
+
+# Bytes an Actions delivered as EV_STREAM.
+fn stream_len(acts: @Actions) -> i64
+    var n: i64 = 0
+    for i in 0..acts.event_count
+        if acts.events[i].kind == EV_STREAM
+            n += acts.events[i].length as i64
+    n
+
+# Hand `from`'s replies to `to`. `to` consumes delivered bytes at once, and
+# every answer is played back, including data an ACK frees. Returns the
+# bytes `to` gave its app.
+fn pump(from: @&Conn, to: @&Conn, acts: Actions, now: u64, depth: i64) -> i64
+    if depth > 8000 or acts.reply_count == 0
+        return 0
+    var delivered: i64 = 0
+    var i: i64 = 0
+    while i < acts.reply_count
+        let seg = wire_offered(from, @acts.replies[i])
+        let back = to.on_segment(@seg, now)
+        let n = stream_len(@back)
+        if n > 0
+            delivered += n
+            let opened = to.on_consumed(n, now)
+            delivered += pump(to, from, opened, now, depth + 1)
+        delivered += pump(to, from, back, now, depth + 1)
+        i += 1
+    delivered
+
+# Two windows of bulk data, with the receiver reading each segment as it
+# arrives. The delayed-ACK timer must not be what opens the next window:
+# a prompt reader keeps the pipe moving on the ACKs of the data.
+[[test]]
+fn test_two_windows_move_without_waiting_out_delayed_ack() -> i32
+    var c = new_client()
+    var s = new_server()
+    s.set_recv_cap(SND_CAP)
+    handshake_offered(@&c, @&s)
+    c.set_nagle(false)
+    var payload: [2048]u8 = [0x5A; 2048]
+    let bytes: [u8] = @payload
+    let full: i64 = OUR_MSS as i64 - TIMESTAMP_OPT_BYTES
+    let piece: [u8] = bytes[0..full]
+    var now: u64 = 1000
+    var delivered: i64 = 0
+    let goal: i64 = SND_CAP * 2
+    var guard: i64 = 0
+    while delivered < goal and guard < 20000
+        guard += 1
+        let wrote = c.on_app(AppCommand.Write(piece), now)
+        if wrote.accepted > 0 or wrote.reply_count > 0
+            delivered += pump(@&c, @&s, wrote, now, 0)
+        else
+            match earlier(c.next_deadline(), s.next_deadline())
+                Some(t) =>
+                    if t > now
+                        now = t
+                    let client_due = c.on_timer(now)
+                    let server_due = s.on_timer(now)
+                    delivered += pump(@&c, @&s, client_due, now, 0)
+                    delivered += pump(@&s, @&c, server_due, now, 0)
+                None =>
+                    assert false, "the transfer stopped with no timer"
+                    return 1
+    let elapsed: u64 = now - 1000
+    assert delivered >= goal, "two windows were delivered"
+    assert elapsed < 50, "the delayed-ACK timer did not gate the windows"
+    0
+
+# The default send cap stays small for these tests. A connection that asks
+# for more keeps that much unacknowledged, and a second connection's bytes
+# stay in their own buffer.
+[[test]]
+fn test_a_raised_send_cap_is_per_connection() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    c.set_nagle(false)
+    s.set_nagle(false)
+    var mark_c: [4]u8 = [1, 2, 3, 4]
+    var mark_s: [4]u8 = [5, 6, 7, 8]
+    let from_c = c.on_app(AppCommand.Write(@mark_c), 100)
+    let from_s = s.on_app(AppCommand.Write(@mark_s), 100)
+    assert from_c.reply_count >= 1 and from_s.reply_count >= 1, "each side sent its mark"
+    let pc = c.reply_payload(@from_c.replies[0])
+    let ps = s.reply_payload(@from_s.replies[0])
+    assert pc.len == 4 and ps.len == 4, "each mark is its own segment"
+    assert pc[0] == 1 and pc[3] == 4, "the client's bytes"
+    assert ps[0] == 5 and ps[3] == 8, "the server's bytes"
+    var bulk = new_client()
+    var peer = new_server()
+    handshake(@&bulk, @&peer, 0)
+    bulk.set_send_cap(SND_CAP + 4096)
+    var piece: [2048]u8 = [0x11; 2048]
+    let bytes: [u8] = @piece
+    var took: i64 = 0
+    let goal: i64 = SND_CAP + 2048
+    var guard: i64 = 0
+    while took < goal and guard < 400
+        guard += 1
+        let wrote = bulk.on_app(AppCommand.Write(bytes), 200)
+        if wrote.accepted == 0
+            break
+        took += wrote.accepted
+    assert took >= goal, "the send buffer held more than the default cap"
+    0
+
+# Both ends offer timestamps, so a full segment has to fit a 1500-byte
+# link after those options. A payload of the raw MSS is dropped before
+# the NIC and still counted as sent.
+[[test]]
+fn test_timestamped_segment_fits_a_1500_byte_link() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake_offered(@&c, @&s)
+    var payload: [2048]u8 = [0x5A; 2048]
+    let bytes: [u8] = @payload
+    let wrote = c.on_app(AppCommand.Write(bytes), 30)
+    assert wrote.reply_count >= 1, "the window lets a segment out"
+    let data_len = wrote.replies[0].len
+    assert data_len == OUR_MSS as i64 - TIMESTAMP_OPT_BYTES, "timestamps come out of the MSS"
+    let seg = wire_offered(@c, @wrote.replies[0])
+    var frame: [2048]u8 = [0; 2048]
+    let out: [u8] = @frame
+    let link = NetInfo { mac: [1, 2, 3, 4, 5, 6], link_up: 1, device_type: 1, mtu: 1500 }
+    let dst: MacAddr = [9, 9, 9, 9, 9, 9]
+    let framed = match tcp_frame_write(out, link, dst, CLIENT_IP, SERVER_IP, @seg)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "the segment fits the link MTU"
+            return 1
+    assert framed - ETH_PAYLOAD_OFF <= 1500, "the IP packet fits the MTU"
+    0
+
 [[test]]
 fn test_out_of_window_and_old_data_are_dropped_and_acked() -> i32
     var c = new_client()
@@ -501,14 +927,33 @@ fn test_out_of_window_and_old_data_are_dropped_and_acked() -> i32
     assert dup.reply_count == 1 and dup.event_count == 0, "duplicate ACKed, not delivered"
     0
 
+# One in-order segment larger than a 1500-byte LAN frame is delivered
+# whole. Cutting it at the staging arena makes the sender retransmit the
+# tail, so a jumbo MTU never moves more than one arena per round trip.
 [[test]]
-fn test_a_long_segment_cannot_overrun_the_receive_arena() -> i32
+fn test_an_in_order_segment_larger_than_a_lan_frame_is_delivered_whole() -> i32
     var c = new_client()
     var s = new_server()
     handshake(@&c, @&s, 0)
     let r = s.rcv_nxt
-    let big: [u8] = @g_data
-    let seg = Segment.new(1, 2, r, s.snd_una, TCP_ACK, PEER_WINDOW, big[0..8000])
+    let big: [u8] = @g_jumbo
+    let n: i64 = 16000
+    let seg = Segment.new(1, 2, r, s.snd_una, TCP_ACK, PEER_WINDOW, big[0..n])
+    let a = s.on_segment(@seg, 110)
+    assert a.event_count == 1, "one stream event"
+    assert a.events[0].length == n as u32, "the whole segment is delivered"
+    assert s.rcv_nxt == seq_add(r, n as u32), "the receive point advances over it"
+    0
+
+[[test]]
+fn test_a_long_segment_cannot_overrun_the_receive_arena() -> i32
+    var c = new_client()
+    var s = new_server()
+    s.set_recv_cap(100000)
+    handshake(@&c, @&s, 0)
+    let r = s.rcv_nxt
+    let big: [u8] = @g_over
+    let seg = Segment.new(1, 2, r, s.snd_una, TCP_ACK, PEER_WINDOW, big[0..40000])
     let a = s.on_segment(@seg, 110)
     assert a.event_count == 1, "one stream event"
     assert a.events[0].length == RCV_ARENA as u32, "only as much as the arena holds"
@@ -829,6 +1274,30 @@ fn test_nagle_holds_a_short_segment_until_the_ack() -> i32
     assert off.reply_count == 1 and off.replies[0].len == 3, "Nagle off sends at once"
     0
 
+# A half-close sends no more application bytes, so the short remainder
+# leaves with the FIN instead of waiting for an ACK of what is in flight.
+[[test]]
+fn test_half_close_sends_the_short_tail_while_bytes_are_unacked() -> i32
+    var c = new_client()
+    force_established(@&c)
+    let big: [u8] = @g_data
+    let first = c.on_app(AppCommand.Write(big[0..1460]), 100)
+    assert first.reply_count == 1 and first.replies[0].len == 1460, "the full segment goes"
+    var tail: [40]u8 = [7; 40]
+    let v_tail: [u8] = @tail
+    let held = c.on_app(AppCommand.Write(v_tail), 110)
+    assert held.reply_count == 0, "Nagle holds a short write with no FIN"
+    let shut = c.on_app(AppCommand.Shutdown, 120)
+    assert shut.reply_count == 2, "the tail and the FIN leave together"
+    assert shut.replies[0].len == 40, "the short remainder"
+    assert shut.replies[0].flags == (TCP_ACK | TCP_PSH), "a data segment"
+    assert shut.replies[1].len == 0, "the FIN carries no payload"
+    assert shut.replies[1].flags == (TCP_FIN | TCP_ACK), "the FIN follows"
+    assert c.state == TcpState.FinWait1, "the half-close is on the wire"
+    let payload = c.reply_payload(@shut.replies[0])
+    assert payload.len == 40 and payload[0] == 7, "the tail bytes"
+    0
+
 [[test]]
 fn test_segments_are_bounded_by_mss_and_the_peer_window() -> i32
     var c = new_client()
@@ -849,6 +1318,26 @@ fn test_segments_are_bounded_by_mss_and_the_peer_window() -> i32
     assert w2.reply_count == 3, "a wide window takes three segments"
     assert w2.replies[0].len == 1460 and w2.replies[1].len == 1460, "MSS then MSS"
     assert w2.replies[2].len == 80, "the tail"
+    0
+
+# One write stops at the reply budget. A later pass sends the next full
+# segment while that batch is still unacknowledged.
+[[test]]
+fn test_pump_sends_the_next_full_segment_without_an_ack() -> i32
+    var c = new_client()
+    force_established(@&c)
+    c.snd_wnd = 65535
+    # new_active's congestion window is ten small default segments, which
+    # stops a 1460-byte flight before the reply budget does.
+    c.cc.cwnd = 65535
+    let big: [u8] = @g_data
+    let wrote = c.on_app(AppCommand.Write(big), 100)
+    assert wrote.accepted == big.len, "the buffer takes the write"
+    assert wrote.reply_count == MAX_REPLIES, "one write stops at the reply budget"
+    assert wrote.replies[0].len == OUR_MSS as i64, "the first segment is a full MSS"
+    let more = c.pump(100)
+    assert more.reply_count == 1, "the next full segment leaves without an ACK"
+    assert more.replies[0].len == OUR_MSS as i64, "that segment is a full MSS"
     0
 
 [[test]]

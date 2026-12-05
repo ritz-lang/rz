@@ -1,0 +1,172 @@
+# The bulk transfer, apart from the socket it runs on.
+#
+# The sender writes until `-n` bytes have been accepted or, when there is
+# no byte count, until `-t` has elapsed, then half-closes and reads until
+# the peer closes. The receiver reads until that half-close, then closes
+# its own write side. Both clocks cover that whole exchange: the sender
+# does not stop when the local stack accepts the last byte, and the
+# receiver does not stop before it has told the peer the bytes are in.
+# A `push` of zero is "not yet" and is retried: a Harland write does that
+# while its ring is full, and the platform side parks before returning.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import ritzlib.timer { now_millis }
+
+import lib.summary { Summary, summarize }
+
+# Why a transfer stopped short of a clean close.
+pub enum XferError
+    Refused
+    Reset
+    TimedOut
+    Closed
+    NoService
+    Io
+
+impl XferError
+    # A short phrase for a log line.
+    pub fn message(self: XferError) -> StrView
+        match self
+            Refused => "connection refused"
+            Reset => "connection reset"
+            TimedOut => "timed out"
+            Closed => "connection closed"
+            NoService => "no network service"
+            Io => "transfer failed"
+
+# A byte pipe. `push` returns how many bytes were accepted, which may be
+# less than asked and is zero when the caller should try the same bytes
+# again. `pull` is Some(0) at end of stream, Some(n) for data, None when
+# the caller should try again. `half_close` is true once the write side
+# is shut.
+pub trait Pipe
+    fn push(self: @&Self, bytes: [u8]) -> Result<i64, XferError>
+    fn pull(self: @&Self, buf: [u8]) -> Result<Option<i64>, XferError>
+    fn half_close(self: @&Self) -> Result<bool, XferError>
+
+# How many bytes to offer next. Zero once `goal` has been met. Never more
+# than `cap`, and the whole `cap` when there is no goal.
+pub fn chunk_len(sent: i64, goal: Option<i64>, cap: i64) -> i64
+    if cap <= 0
+        return 0
+    match goal
+        Some(n) =>
+            let left: i64 = n - sent
+            if left <= 0
+                return 0
+            if left < cap
+                return left
+            cap
+        None => cap
+
+# True when a timed run (no byte goal) has used up `duration_ms`.
+pub fn time_up(elapsed_ms: i64, duration_ms: i64, goal: Option<i64>) -> bool
+    match goal
+        Some(_) => false
+        None => elapsed_ms >= duration_ms
+
+# True once a wait that started at `since` has run past `limit` ms.
+# `since` below zero means the wait has not started: record `now` and
+# do not expire. The caller reads the clock only on this path, so a
+# transfer that is already moving does not.
+pub fn wait_expired(since: @&i64, now: i64, limit: i64) -> bool
+    if *since < 0
+        *since = now
+        return false
+    now - *since > limit
+
+# Empty reads a streaming receive takes before it parks. Each one copies
+# a segment if the service has posted it. A full gap of this many is a
+# fraction of a millisecond, so missing the byte and then parking cannot
+# by itself push the receive into the next millisecond.
+pub const EMPTY_POLLS: i64 = 128
+
+# Whether the receive has seen a byte yet.
+pub enum RecvPhase
+    Waiting
+    Streaming
+
+# What an empty read does next.
+pub enum EmptyStep
+    Poll
+    Park
+
+# Park while `phase` is still Waiting, so the wait for the first byte is
+# a sleep. Once bytes have arrived, poll for the next one while `polled`
+# is under EMPTY_POLLS, then park.
+pub fn empty_step(phase: RecvPhase, polled: i64) -> EmptyStep
+    match phase
+        Waiting => EmptyStep.Park
+        Streaming =>
+            if polled < EMPTY_POLLS
+                return EmptyStep.Poll
+            EmptyStep.Park
+
+# Send `chunk`s until the goal or the deadline, then half-close and read
+# until the peer closes. The Summary's clock is that whole interval.
+# Bytes `push` accepts are the count. A byte goal does not read the clock
+# between chunks: that read is a syscall on Harland, and the deadline
+# does not apply.
+pub fn send_counted<P: Pipe>(
+    pipe: @&P,
+    chunk: [u8],
+    goal: Option<i64>,
+    duration_ms: i64,
+) -> Result<Summary, XferError>
+    let started: i64 = now_millis()
+    var sent: i64 = 0
+    loop
+        match goal
+            Some(_) => pass
+            None =>
+                let elapsed: i64 = now_millis() - started
+                if time_up(elapsed, duration_ms, None)
+                    break
+        let n: i64 = chunk_len(sent, goal, chunk.len)
+        if n <= 0
+            break
+        let wrote: i64 = pipe.push(chunk[0..n])?
+        if wrote > 0
+            sent += wrote
+    loop
+        if pipe.half_close()?
+            break
+    loop
+        match pipe.pull(chunk)?
+            Some(n) =>
+                if n == 0
+                    break
+            None => pass
+    let done: i64 = now_millis() - started
+    Ok(summarize(sent, done))
+
+# Read until end of stream, then half-close. The Summary's clock stops
+# once that close is done, so the peer can observe the end inside the
+# same transfer.
+pub fn recv_counted<P: Pipe>(pipe: @&P, buf: [u8]) -> Result<Summary, XferError>
+    let started: i64 = now_millis()
+    var got: i64 = 0
+    loop
+        match pipe.pull(buf)?
+            Some(n) =>
+                if n == 0
+                    break
+                got = got + n
+            None => pass
+    loop
+        if pipe.half_close()?
+            break
+    let done: i64 = now_millis() - started
+    Ok(summarize(got, done))
+
+# Read and discard until end of stream. The caller has already stopped
+# its clock; this only keeps the socket up until the peer closes.
+pub fn drain<P: Pipe>(pipe: @&P, buf: [u8]) -> Result<(), XferError>
+    loop
+        match pipe.pull(buf)?
+            Some(n) =>
+                if n == 0
+                    return Ok(())
+            None => pass

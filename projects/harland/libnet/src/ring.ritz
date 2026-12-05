@@ -2,8 +2,10 @@
 # "Ring-3 app exchange")
 #
 # The producer and consumer halves of one app-exchange ring, over the bytes
-# net_abi.app lays out: a SpscCtrl, APP_DEPTH AppDescs and an arena of
-# APP_DEPTH slots of APP_SLOT bytes. This is driver_abi.spsc's shape one
+# net_abi.app lays out: a SpscCtrl, a descriptor block and an arena for
+# each ring. The request ring is APP_REQ_DEPTH slots of APP_REQ_SLOT
+# bytes. The event ring is APP_DEPTH slots of APP_SLOT bytes. This is
+# driver_abi.spsc's shape one
 # layer up: an AppDesc carries a request or event's header fields (kind,
 # id, handle, port, status, addr) as well as the payload length and arena
 # offset, so stage/take move the header and the payload together. The two
@@ -20,16 +22,22 @@
 # or an Empty poll, so the actual wait (ShmWait, 229) is not this
 # module's concern.
 
-import net_abi.app { AppDesc, AppAddr, APP_DEPTH, APP_DEPTH_MASK, APP_SLOT, APP_F_NONE, APP_REQ_CTRL_OFF, APP_REQ_DESC_OFF, APP_REQ_ARENA_OFF, APP_EV_CTRL_OFF, APP_EV_DESC_OFF, APP_EV_ARENA_OFF }
+import net_abi.app { AppDesc, AppAddr, APP_DESC_CAP, APP_ARENA_SIZE, APP_REQ_DEPTH, APP_REQ_SLOT, APP_DEPTH, APP_SLOT, APP_F_NONE, APP_REQ_CTRL_OFF, APP_REQ_DESC_OFF, APP_REQ_ARENA_OFF, APP_EV_CTRL_OFF, APP_EV_DESC_OFF, APP_EV_ARENA_OFF }
 import driver_abi.frame_ring { SpscCtrl }
+import ritzlib.span { span_from_ptr }
 
-# The AppDescs of one ring, two of the four KiB net_abi reserves
-# (APP_DEPTH * sizeof(AppDesc) == 1664 bytes; the rest stays unused).
-pub type AppDescs = [APP_DEPTH]AppDesc
+# The descriptor block of one ring: APP_DESC_CAP entries. Each ring uses
+# the first `depth` of them. The block stays this wide so the arenas do
+# not move.
+pub type AppDescs = [APP_DESC_CAP]AppDesc
 # The arena of one ring, APP_ARENA_SIZE bytes.
-pub type AppArena = [APP_DEPTH * APP_SLOT]u8
+pub type AppArena = [APP_ARENA_SIZE]u8
+# Bytes one private copy holds. A stream event longer than this stays on
+# the ring; take refuses it and the caller copies the slot itself. A
+# datagram fits, because a frame is this size.
+pub const APP_COPY_MAX: u64 = 2048
 # One request or event's private payload bytes.
-pub type AppBytes = [APP_SLOT]u8
+pub type AppBytes = [APP_COPY_MAX]u8
 
 # The shared words of one app-exchange ring. Both the request and the
 # event ring use this shape; which side stores write_idx and which stores
@@ -38,28 +46,30 @@ pub struct AppRing
     ctrl: *SpscCtrl
     descs: *AppDescs
     arena: *AppArena
+    depth: u64                       # live slots; a power of two
+    slot: u64                        # payload bytes one live slot holds
 
 # Why the ring is unusable: the peer's shared index is impossible given
 # ours. The caller treats its attachment as closed; it does not exit.
 pub enum AppClose
     Backwards                        # occupancy would be negative
-    Overfull                         # occupancy is above APP_DEPTH
+    Overfull                         # occupancy is above the ring's depth
 
 # Why the consumer skipped a slot. read_idx still moves past it, so one
 # bad descriptor cannot pin the ring.
 pub enum AppReject
-    Length                           # above APP_SLOT
+    Length                           # above the ring's slot
     Flags                            # not APP_F_NONE
     Pad                              # _pad or _af not 0
-    Offset                           # not (seq & APP_DEPTH_MASK) * APP_SLOT
+    Offset                           # not (seq & (depth - 1)) * slot
 
 # What stage and publish did.
 pub enum AppPublish
     Done
-    # APP_DEPTH slots are unreleased; nothing is written. The caller
-    # waits for SPACE and retries; a full ring does not drop the request.
+    # The ring's depth slots are unreleased; nothing is written. The
+    # caller waits for SPACE and retries; a full ring does not drop it.
     Full
-    BadLength                        # payload longer than APP_SLOT
+    BadLength                        # payload longer than the ring's slot
     Close(AppClose)
 
 # What the consumer's poll saw.
@@ -75,18 +85,33 @@ pub enum AppTake
     # caller's AppBytes. read_idx is past this slot.
     Desc(AppDesc, u32)
     Rejected(AppReject)               # the slot was bad; read_idx is past it
+    # The payload is longer than AppBytes. read_idx stays, so the bytes
+    # are still in the slot for copy_from_slot.
+    TooLong
     Close(AppClose)
 
-# The arena offset slot `seq` must carry.
-pub fn app_slot_off(seq: u64) -> u64
-    (seq & APP_DEPTH_MASK) * APP_SLOT
+# The arena offset slot `seq` must carry on a ring of `depth` slots of
+# `slot` bytes. `depth` is a power of two.
+pub fn app_slot_off(seq: u64, depth: u64, slot: u64) -> u64
+    (seq & (depth - 1)) * slot
+
+# `n` bytes from `src` to `dst`. Noinline so the length stays this argument:
+# a slice of the arena is the whole array to the release compiler.
+[[noinline]]
+fn copy_bytes(dst: *u8, src: *u8, n: i64)
+    var i: i64 = 0
+    while i < n
+        *(dst + i) = *(src + i)
+        i += 1
 
 # The request ring of an app-exchange region at `region`.
 pub fn app_req_ring(region: u64) -> AppRing
     AppRing {
         ctrl: (region + APP_REQ_CTRL_OFF) as *SpscCtrl,
         descs: (region + APP_REQ_DESC_OFF) as *AppDescs,
-        arena: (region + APP_REQ_ARENA_OFF) as *AppArena
+        arena: (region + APP_REQ_ARENA_OFF) as *AppArena,
+        depth: APP_REQ_DEPTH,
+        slot: APP_REQ_SLOT
     }
 
 # The event ring of an app-exchange region at `region`.
@@ -94,33 +119,35 @@ pub fn app_ev_ring(region: u64) -> AppRing
     AppRing {
         ctrl: (region + APP_EV_CTRL_OFF) as *SpscCtrl,
         descs: (region + APP_EV_DESC_OFF) as *AppDescs,
-        arena: (region + APP_EV_ARENA_OFF) as *AppArena
+        arena: (region + APP_EV_ARENA_OFF) as *AppArena,
+        depth: APP_DEPTH,
+        slot: APP_SLOT
     }
 
 # Validate a private copy of the descriptor for sequence `seq`. Ok is the
 # validated length; the caller copies exactly that many bytes from the
 # arena offset the copy names, and reads nothing from the shared slot
 # again (net_abi: "A reader copies it once into private memory").
-pub fn app_desc_validate(d: AppDesc, seq: u64) -> Result<u32, AppReject>
+pub fn app_desc_validate(d: AppDesc, seq: u64, depth: u64, slot: u64) -> Result<u32, AppReject>
     if d.flags != APP_F_NONE
         return Err(AppReject.Flags)
-    if d.length as u64 > APP_SLOT
+    if d.length as u64 > slot
         return Err(AppReject.Length)
     if d._pad != 0
         return Err(AppReject.Pad)
     if d._af[0] != 0 or d._af[1] != 0 or d._af[2] != 0
         return Err(AppReject.Pad)
-    if d.arena_off as u64 != app_slot_off(seq)
+    if d.arena_off as u64 != app_slot_off(seq, depth, slot)
         return Err(AppReject.Offset)
     Ok(d.length)
 
 # The occupancy write - read, or why it is impossible. Compares before it
-# subtracts (Ritz traps on a wrapping subtract).
-fn app_occupancy(write: u64, read: u64) -> Result<u64, AppClose>
+# subtracts (Ritz traps on a wrapping subtract). `depth` is the ring's.
+fn app_occupancy(write: u64, read: u64, depth: u64) -> Result<u64, AppClose>
     if write < read
         return Err(AppClose.Backwards)
     let used = write - read
-    if used > APP_DEPTH
+    if used > depth
         return Err(AppClose.Overfull)
     Ok(used)
 
@@ -129,37 +156,44 @@ fn app_occupancy(write: u64, read: u64) -> Result<u64, AppClose>
 pub struct AppProducer
     ring: AppRing
     write: u64
-    staged: bool                     # slot `write` is written, not published
+    staged: u64                      # slots written at `write` and not stored yet
 
 impl AppProducer
     # A producer at index 0, the index a zeroed region starts at.
     pub fn new(ring: AppRing) -> AppProducer
-        AppProducer { ring: ring, write: 0, staged: false }
+        AppProducer { ring: ring, write: 0, staged: 0 }
 
-    # The slots the consumer has not released: the private write_idx less
-    # the peer's read_idx, or why that is impossible. The service posts an
-    # EV_DATAGRAM only while this leaves a slot for a reply.
+    # The slots the consumer has not released: the published write_idx
+    # less the peer's read_idx. Slots stage has written and commit has
+    # not stored are not in this count. The service posts an EV_DATAGRAM
+    # only while this leaves a slot for a reply.
     pub fn used(self: @AppProducer) -> Result<u64, AppClose>
-        app_occupancy(self.write, atomic_load(@self.ring.ctrl.read_idx))
+        app_occupancy(self.write, atomic_load(@self.ring.ctrl.read_idx), self.ring.depth)
 
-    # Write one AppDesc and its payload into slot `write` without storing
-    # the index, so the peer cannot see it yet. Loads only the peer's
-    # read_idx. `payload.len` above APP_SLOT fails without touching the
-    # slot or the private write index.
+    # The next sequence a stage would write: published slots plus the
+    # ones waiting for commit.
+    pub fn cursor(self: @AppProducer) -> u64
+        self.write + self.staged
+
+    # Write one AppDesc and its payload into the next unstaged slot
+    # without storing the index, so the peer cannot see it yet. A later
+    # stage appends; it does not overwrite. A failure leaves the slots
+    # already staged. Loads only the peer's read_idx. `payload.len` above
+    # the ring's slot fails without touching a slot or the private write index.
     pub fn stage(self: @&AppProducer, kind: u16, id: u32, handle: u32, port: u16, status: i16, addr: AppAddr, payload: [u8]) -> AppPublish
-        self.staged = false              # a failed stage leaves nothing to commit
-        if payload.len as u64 > APP_SLOT
+        if payload.len as u64 > self.ring.slot
             return AppPublish.BadLength
+        let seq = self.cursor()
         let read = atomic_load(@self.ring.ctrl.read_idx)
-        match app_occupancy(self.write, read)
+        match app_occupancy(seq, read, self.ring.depth)
             Err(why) => return AppPublish.Close(why)
             Ok(used) =>
-                if used == APP_DEPTH
+                if used == self.ring.depth
                     return AppPublish.Full
-        let slot = self.write & APP_DEPTH_MASK
-        let off = app_slot_off(self.write)
-        for i in 0..payload.len
-            (*self.ring.arena)[off + i as u64] = payload[i]
+        let slot = seq & (self.ring.depth - 1)
+        let off = app_slot_off(seq, self.ring.depth, self.ring.slot)
+        if payload.len > 0
+            copy_bytes(@(*self.ring.arena)[off], payload.ptr, payload.len)
         (*self.ring.descs)[slot] = AppDesc {
             kind: kind,
             flags: APP_F_NONE,
@@ -175,27 +209,34 @@ impl AppProducer
             arena_off: off as u32,
             _pad: 0
         }
-        self.staged = true
+        self.staged += 1
         AppPublish.Done
 
-    # Publish the staged slot: the seq_cst store of the private write_idx
-    # after the plain writes, then the wake word. Returns false, storing
-    # nothing, when no slot is staged.
+    # Publish every staged slot: one seq_cst store of the private
+    # write_idx after the plain writes, then one wake. Returns false,
+    # storing nothing, when no slot is staged.
     pub fn commit(self: @&AppProducer) -> bool
-        if not self.staged
+        if self.staged == 0
             return false
-        self.write += 1
-        self.staged = false
+        self.write += self.staged
+        self.staged = 0
         atomic_store(@self.ring.ctrl.write_idx, self.write)
         atomic_fetch_add(@self.ring.ctrl.wake, 1)
         true
 
-    # stage, then commit when it staged.
+    # stage, then commit when that stage appended a slot. Slots staged
+    # earlier go out in the same store, ahead of this one.
     pub fn publish(self: @&AppProducer, kind: u16, id: u32, handle: u32, port: u16, status: i16, addr: AppAddr, payload: [u8]) -> AppPublish
+        let before = self.staged
         let r = self.stage(kind, id, handle, port, status, addr, payload)
-        if self.staged
+        if self.staged > before
             self.commit()
         r
+
+# How many released slots share one read_idx store. A bulk drain tells
+# the producer about free slots in groups of this size, and flush_read
+# publishes a shorter tail when the pass ends.
+pub const READ_IDX_BATCH: u64 = 16
 
 # The consuming half. `read` is the private read_idx: the only value ever
 # stored to ctrl.read_idx.
@@ -213,24 +254,94 @@ impl AppConsumer
     # published right now, not that the caller should wait here.
     pub fn poll(self: @AppConsumer) -> AppPoll
         let write = atomic_load(@self.ring.ctrl.write_idx)
-        match app_occupancy(write, self.read)
+        match app_occupancy(write, self.read, self.ring.depth)
             Err(why) => return AppPoll.Close(why)
             Ok(used) =>
                 if used == 0
                     return AppPoll.Empty
-        AppPoll.Ready((*self.ring.descs)[self.read & APP_DEPTH_MASK])
+        AppPoll.Ready((*self.ring.descs)[self.read & (self.ring.depth - 1)])
+
+    # The write_idx the producer has published. One drain loads this once.
+    pub fn published_write(self: @AppConsumer) -> u64
+        atomic_load(@self.ring.ctrl.write_idx)
+
+    # `poll` against a write_idx the caller already loaded. A slot published
+    # after `write` stays unseen until the next load.
+    pub fn poll_at(self: @AppConsumer, write: u64) -> AppPoll
+        match app_occupancy(write, self.read, self.ring.depth)
+            Err(why) => return AppPoll.Close(why)
+            Ok(used) =>
+                if used == 0
+                    return AppPoll.Empty
+        AppPoll.Ready((*self.ring.descs)[self.read & (self.ring.depth - 1)])
+
+    # The bytes `desc` names in the arena, not a copy. Valid until `take`
+    # or `consume` moves read_idx. Empty when `desc` is not this slot.
+    # `take` copies a payload that fits the private buffer and refuses a
+    # longer one, which the caller copies with `copy_from_slot`.
+    pub fn payload(self: @AppConsumer, desc: AppDesc) -> [u8]
+        let arena: [u8] = @(*self.ring.arena)
+        let len = match app_desc_validate(desc, self.read, self.ring.depth, self.ring.slot)
+            Err(_) => return arena[0..0]
+            Ok(n) => n
+        if len == 0
+            return arena[0..0]
+        let off = desc.arena_off as i64
+        span_from_ptr<u8>(@arena[off], len as i64)
 
     # Validate `desc`, the private copy poll returned for the private
-    # read_idx, and on success copy its validated length from its arena
-    # offset into `dst`. Either way store read_idx past the slot.
+    # read_idx. A payload that fits AppBytes is copied and read_idx moves
+    # past the slot. A longer payload returns TooLong and leaves the slot,
+    # so the caller can copy it with copy_from_slot. A bad descriptor is
+    # rejected and skipped.
     pub fn take(self: @&AppConsumer, desc: AppDesc, dst: @&AppBytes) -> AppTake
-        let result = match app_desc_validate(desc, self.read)
-            Err(why) => AppTake.Rejected(why)
+        match app_desc_validate(desc, self.read, self.ring.depth, self.ring.slot)
+            Err(why) =>
+                self.read += 1
+                atomic_store(@self.ring.ctrl.read_idx, self.read)
+                AppTake.Rejected(why)
             Ok(len) =>
+                if len as u64 > APP_COPY_MAX
+                    return AppTake.TooLong
                 let off = desc.arena_off as u64
-                for i in 0..len as u64
-                    dst[i] = (*self.ring.arena)[off + i]
+                if len > 0
+                    copy_bytes(@dst[0], @(*self.ring.arena)[off], len as i64)
+                self.read += 1
+                atomic_store(@self.ring.ctrl.read_idx, self.read)
                 AppTake.Desc(desc, len)
+
+    # Copy the current slot into `dst`, starting `from` bytes into the
+    # payload. Does not move read_idx. The copy is the shorter of `dst`
+    # and the bytes still in the slot. -1 when `desc` does not validate.
+    pub fn copy_from_slot(self: @AppConsumer, desc: AppDesc, from: u32, dst: [u8]) -> i64
+        let len = match app_desc_validate(desc, self.read, self.ring.depth, self.ring.slot)
+            Err(_) => return -1
+            Ok(n) => n
+        if from as u64 > len as u64
+            return 0
+        let remain = (len - from) as i64
+        var n = dst.len
+        if remain < n
+            n = remain
+        if n > 0
+            let off = desc.arena_off as u64 + from as u64
+            copy_bytes(dst.ptr, @(*self.ring.arena)[off], n)
+        n
+
+    # Release the current slot. The caller has finished copying it.
+    pub fn consume(self: @&AppConsumer)
         self.read += 1
         atomic_store(@self.ring.ctrl.read_idx, self.read)
-        result
+
+    # Release the current slot and publish read_idx every READ_IDX_BATCH
+    # slots. The private read moves on every call. flush_read publishes
+    # a tail shorter than the group.
+    pub fn release(self: @&AppConsumer)
+        self.read += 1
+        if self.read % READ_IDX_BATCH == 0
+            atomic_store(@self.ring.ctrl.read_idx, self.read)
+
+    # Publish a private read_idx that `release` has not stored yet.
+    pub fn flush_read(self: @&AppConsumer)
+        if atomic_load(@self.ring.ctrl.read_idx) != self.read
+            atomic_store(@self.ring.ctrl.read_idx, self.read)

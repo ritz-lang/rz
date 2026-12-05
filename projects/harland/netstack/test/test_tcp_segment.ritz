@@ -6,11 +6,13 @@
 # independent implementation of RFC 1071 (the oracle the pinned bytes came
 # from). Each is parsed and re-serialised byte for byte.
 
+import netstack.checksum { inet_finish }
 import netstack.tcp.segment {
     Segment, SegError, SackBlock,
     TCP_FIN, TCP_SYN, TCP_RST, TCP_PSH, TCP_ACK, TCP_ECE, TCP_CWR,
-    parse, seq_lt, seq_le, seq_gt, seq_ge, seq_between, seq_add, seq_diff,
-    tcp_frame_write,
+    TCP_CSUM_START, TCP_CSUM_OFF,
+    parse, parse_trusted, seq_lt, seq_le, seq_gt, seq_ge, seq_between, seq_add, seq_diff,
+    tcp_frame_write, tcp_frame_write_partial,
 }
 import netstack.ethernet { MacAddr, ETH_PAYLOAD_OFF }
 import driver_abi.link { NetInfo }
@@ -211,6 +213,28 @@ fn test_builders_reproduce_the_data_segment() -> i32
             assert same(out[0..n], @DATA), "the checksum and header are the wire's"
         Err(_) =>
             assert false, "the data segment serialises"
+    0
+
+[[test]]
+fn test_a_jumbo_payload_round_trips() -> i32
+    var payload: [30000]u8
+    for i in 0..30000
+        payload[i] = 0x5A
+    let s = Segment.new(5201, 5201, 1, 1, TCP_ACK | TCP_PSH, 65535, @payload)
+    var out: [30100]u8
+    let buf: [u8] = @out
+    match s.write_to(buf, OUR_IP, PEER_IP)
+        Ok(n) =>
+            assert n == 30020, "header plus payload"
+            match parse(buf[0..n], OUR_IP, PEER_IP)
+                Ok(parsed) =>
+                    assert parsed.payload.len == 30000, "payload length"
+                    assert parsed.payload[0] == 0x5A, "first byte"
+                    assert parsed.payload[29999] == 0x5A, "last byte"
+                Err(_) =>
+                    assert false, "the jumbo segment verifies"
+        Err(_) =>
+            assert false, "the jumbo segment serialises"
     0
 
 [[test]]
@@ -461,7 +485,7 @@ fn test_sequence_arithmetic_wraps() -> i32
 [[test]]
 fn test_frame_writer_wraps_a_segment_in_ipv4() -> i32
     let empty: [0]u8 = []
-    var seg = Segment.new(44000, 80, 0x1234, 0x5678, TCP_SYN, 4096, empty)
+    var seg = Segment.new(44000, 80, 0x1234, 0x5678, TCP_SYN, 4096, @empty)
     match seg.add_mss(1460)
         Ok(_) => pass
         Err(_) => return 1
@@ -497,7 +521,7 @@ fn test_frame_writer_wraps_a_segment_in_ipv4() -> i32
     let big: [u8] = @g_out
     frame[0] = 0xEE
     let payload: [80]u8 = [7; 80]
-    let wide = Segment.new(1, 2, 0, 0, TCP_ACK, 0, payload)
+    let wide = Segment.new(1, 2, 0, 0, TCP_ACK, 0, @payload)
     match tcp_frame_write(big, small, dst_mac, OUR_IP, PEER_IP, @wide)
         Ok(_) => return 11
         Err(_) => pass
@@ -536,4 +560,86 @@ fn test_random_and_truncated_buffers_never_crash() -> i32
                 return 3
             Err(_) =>
                 pass
+    0
+
+# Virtio NEEDS_CSUM. The checksum field holds the folded pseudo-header
+# sum, and summing the segment (that field included) then complementing
+# is the checksum tcp_frame_write stores. An odd payload is the case a
+# trailing-byte sum gets wrong. A frame that was not offloaded still
+# verifies on its own.
+[[test]]
+fn test_needs_csum_finish_matches_the_full_tcp_checksum() -> i32
+    let payload: [7]u8 = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70]
+    let seg = Segment.new(44000, 80, 1, 2, TCP_PSH | TCP_ACK, 65535, @payload)
+    let link = NetInfo { mac: [1, 2, 3, 4, 5, 6], link_up: 1, device_type: 1, mtu: 9000 }
+    let dst_mac: MacAddr = [9, 9, 9, 9, 9, 9]
+    let full: [u8] = @g_out
+    let n = match tcp_frame_write(full, link, dst_mac, OUR_IP, PEER_IP, @seg)
+        Ok(n) => n
+        Err(_) => return 1
+    var part_buf: [256]u8 = [0; 256]
+    let part: [u8] = @part_buf
+    let m = match tcp_frame_write_partial(part, link, dst_mac, OUR_IP, PEER_IP, @seg)
+        Ok(m) => m
+        Err(_) => return 2
+    assert m == n, "the offload frame is the same length"
+    let tcp_at: i64 = ETH_PAYLOAD_OFF + 20
+    let field: i64 = tcp_at + TCP_CSUM_OFF as i64
+    let differs = part[field] != full[field] or part[field + 1] != full[field + 1]
+    assert differs, "the partial field is not a finished checksum"
+    match parse(part[tcp_at..m], OUR_IP, PEER_IP)
+        Ok(_) =>
+            assert false, "a partial field does not verify"
+        Err(e) =>
+            match e
+                SegError.Checksum => pass
+                _ =>
+                    assert false, "the partial field fails the checksum"
+    assert TCP_CSUM_START as i64 == tcp_at, "csum_start is the TCP header"
+    assert inet_finish(part[TCP_CSUM_START as i64..m], TCP_CSUM_OFF as i64), "the field lies inside the segment"
+    assert part[field] == full[field] and part[field + 1] == full[field + 1], "the device finish equals the full checksum"
+    match parse(part[tcp_at..m], OUR_IP, PEER_IP)
+        Ok(s) =>
+            assert s.payload.len == 7, "the odd payload is kept"
+        Err(_) =>
+            assert false, "the finished segment verifies"
+    match parse(full[tcp_at..n], OUR_IP, PEER_IP)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a frame with no offload still verifies"
+    0
+
+# The device said the checksum is good, or the header is too short to be
+# a segment. Trust skips only the checksum.
+[[test]]
+fn test_parse_trusted_skips_only_the_checksum() -> i32
+    let data: [u8] = @DATA
+    for i in 0..data.len
+        g_out[i] = data[i]
+    g_out[16] = g_out[16] ^ 0xFF
+    let bad: [u8] = @g_out
+    let body: [u8] = bad[0..data.len]
+    match parse(body, 0x0A000202, 0x0A00020F)
+        Ok(_) =>
+            assert false, "a flipped checksum is rejected"
+        Err(e) =>
+            match e
+                SegError.Checksum => pass
+                _ =>
+                    assert false, "the failure is the checksum"
+    match parse_trusted(body)
+        Ok(s) =>
+            assert s.src_port == 80 and s.dst_port == 44000, "the header is still read"
+            assert s.payload.len == 9, "the payload is still read"
+        Err(_) =>
+            assert false, "a vouched segment is accepted"
+    let short: [u8] = bad[0..10]
+    match parse_trusted(short)
+        Ok(_) =>
+            assert false, "a short header is not a segment"
+        Err(e) =>
+            match e
+                SegError.Short => pass
+                _ =>
+                    assert false, "the failure is the length"
     0

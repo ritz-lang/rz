@@ -1,0 +1,291 @@
+# rperf on Harland: the same TCP sender and receiver as the Linux build,
+# on libnet's non-blocking streams.
+#
+# Every Ok(None), short write and full ring is retried until it makes
+# progress or the stall limit passes. The exchange is global because it is
+# larger than a stack frame, and it outlives every stream. PID 1 is started
+# with an empty argv, so a command line with no `-s` or `-c` is read from
+# /sys/boot/cmdline, the words after `--`.
+
+import ritzlib.fs { read_file }
+import ritzlib.io { eprints }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
+import boot_abi.cmdline { cmdline_init_words }
+import libnet.client { NetExchange }
+import libnet.error { NetError }
+import libnet.records { net_addr }
+import libnet.ring { app_ev_ring, app_req_ring }
+import libnet.session { Session }
+import libnet.tcp { TcpListener, TcpStream }
+import lib.plan { Plan, PlanError, Role, parse_plan }
+import lib.summary { Summary, print_listening }
+import lib.xfer { Pipe, XferError, EmptyStep, RecvPhase, drain, empty_step, recv_counted, send_counted, wait_expired }
+
+# One read or write. A buffer the size of the exchange ring does not fit
+# on the user stack, so a transfer is many chunks of 64 KiB.
+const CHUNK: i64 = 65536
+const PARK_MS: u64 = 200
+const STALL_MS: i64 = 180000
+const SERVICE_POLL_MS: i64 = 10
+const SERVICE_POLLS: i64 = 12000
+const WORD_CAP: i64 = 32
+const BOOT_CMDLINE: StrView = "/sys/boot/cmdline"
+
+var g_exchange: NetExchange
+var g_session: Session
+
+struct GuestPipe
+    stream: TcpStream
+    phase: RecvPhase
+
+fn from_net(err: NetError) -> XferError
+    match err
+        Refused => XferError.Refused
+        Reset => XferError.Reset
+        TimedOut => XferError.TimedOut
+        Closed => XferError.Closed
+        NoDev => XferError.NoService
+        Unreachable => XferError.Io
+        Io => XferError.Io
+
+fn wake()
+    g_session.wake(g_exchange.take_published())
+
+fn park()
+    match g_session.park(PARK_MS)
+        Some(_) => pass
+        None => pass
+
+fn park_write()
+    match g_session.park_writer(PARK_MS)
+        Some(_) => pass
+        None => pass
+
+fn stalled(started: i64) -> bool
+    now_millis() - started > STALL_MS
+
+# A clock read is a syscall on Harland. The transfer calls push and pull
+# once per chunk, so the stall clock is taken only while a call makes no
+# progress; a chunk that is already accepted does not read it.
+fn stalled_wait(since: @&i64) -> bool
+    wait_expired(since, now_millis(), STALL_MS)
+
+impl Pipe for GuestPipe
+    fn push(self: @&GuestPipe, bytes: [u8]) -> Result<i64, XferError>
+        var since: i64 = -1
+        loop
+            match self.stream.write_all(bytes)
+                Ok(n) =>
+                    if n > 0
+                        wake()
+                        return Ok(n)
+                    if stalled_wait(@&since)
+                        return Err(XferError.TimedOut)
+                    park_write()
+                Err(e) => return Err(from_net(e))
+
+    fn pull(self: @&GuestPipe, buf: [u8]) -> Result<Option<i64>, XferError>
+        var since: i64 = -1
+        var polled: i64 = 0
+        loop
+            match self.stream.read(buf)
+                Ok(got) =>
+                    match got
+                        Some(n) =>
+                            self.phase = RecvPhase.Streaming
+                            wake()
+                            return Ok(Some(n))
+                        None =>
+                            match empty_step(self.phase, polled)
+                                EmptyStep.Poll =>
+                                    polled += 1
+                                EmptyStep.Park =>
+                                    polled = 0
+                                    if stalled_wait(@&since)
+                                        return Err(XferError.TimedOut)
+                                    wake()
+                                    park()
+                Err(e) => return Err(from_net(e))
+
+    fn half_close(self: @&GuestPipe) -> Result<bool, XferError>
+        var since: i64 = -1
+        loop
+            match self.stream.shutdown()
+                Ok(done) =>
+                    match done
+                        Some(_) =>
+                            wake()
+                            return Ok(true)
+                        None =>
+                            if stalled_wait(@&since)
+                                return Err(XferError.TimedOut)
+                            wake()
+                            park_write()
+                Err(e) => return Err(from_net(e))
+
+fn fail(err: XferError) -> i32
+    eprints("rperf: ")
+    eprints(err.message())
+    eprints("\n")
+    1
+
+fn wait_for_service() -> bool
+    for _ in 0..SERVICE_POLLS
+        match net_addr()
+            Ok(rec) =>
+                if rec.configured != 0
+                    return true
+            Err(_) => pass
+        sleep_ms(SERVICE_POLL_MS)
+    false
+
+fn attach() -> Result<(), XferError>
+    if not wait_for_service()
+        return Err(XferError.NoService)
+    match Session.attach()
+        Ok(session) =>
+            g_exchange.init(app_req_ring(session.region), app_ev_ring(session.region))
+            g_session = session
+            Ok(())
+        Err(_) => Err(XferError.NoService)
+
+fn bind_one(addr: SocketAddr) -> Result<TcpListener, XferError>
+    let started: i64 = now_millis()
+    loop
+        if stalled(started)
+            return Err(XferError.TimedOut)
+        match TcpListener.bind(@&g_exchange, addr)
+            Ok(bound) =>
+                match bound
+                    Some(listener) =>
+                        wake()
+                        return Ok(listener)
+                    None =>
+                        wake()
+                        park()
+            Err(e) => return Err(from_net(e))
+
+fn accept_one(listener: @TcpListener) -> Result<TcpStream, XferError>
+    let started: i64 = now_millis()
+    loop
+        if stalled(started)
+            return Err(XferError.TimedOut)
+        match listener.accept()
+            Ok(accepted) =>
+                match accepted
+                    Some(stream) =>
+                        wake()
+                        return Ok(stream)
+                    None =>
+                        wake()
+                        park()
+            Err(e) => return Err(from_net(e))
+
+fn connect_one(addr: SocketAddr) -> Result<TcpStream, XferError>
+    let started: i64 = now_millis()
+    loop
+        if stalled(started)
+            return Err(XferError.TimedOut)
+        match TcpStream.connect(@&g_exchange, addr)
+            Ok(opened) =>
+                match opened
+                    Some(stream) =>
+                        wake()
+                        return Ok(stream)
+                    None =>
+                        wake()
+                        park()
+            Err(e) =>
+                wake()
+                match e
+                    Refused => park()
+                    TimedOut => park()
+                    _ => return Err(from_net(e))
+
+fn serve(plan: @Plan) -> Result<Summary, XferError>
+    let any = SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([0, 0, 0, 0])), plan.port as u16)
+    let listener: TcpListener = bind_one(any)?
+    print_listening(plan.port)
+    let stream: TcpStream = accept_one(@listener)?
+    var pipe = GuestPipe { stream: stream, phase: RecvPhase.Waiting }
+    var buf: [CHUNK]u8 = [0; CHUNK]
+    let view: [u8] = @buf
+    let report: Summary = recv_counted(@&pipe, view)?
+    # The clock already closed the write side. Stay up one park so that
+    # FIN is on the wire before this process exits and the machine powers off.
+    park()
+    Ok(report)
+
+fn send_to(plan: @Plan, host: Ipv4Addr) -> Result<Summary, XferError>
+    let addr = SocketAddr.new(IpAddr.V4(host), plan.port as u16)
+    let stream: TcpStream = connect_one(addr)?
+    var pipe = GuestPipe { stream: stream, phase: RecvPhase.Waiting }
+    var chunk: [CHUNK]u8 = [0x5A; CHUNK]
+    let pattern: [u8] = @chunk
+    let report: Summary = send_counted(@&pipe, pattern, plan.byte_count, plan.duration_ms)?
+    var buf: [CHUNK]u8 = [0; CHUNK]
+    let view: [u8] = @buf
+    drain(@&pipe, view)?
+    Ok(report)
+
+fn execute(plan: Plan) -> i32
+    match attach()
+        Ok(_) => pass
+        Err(e) => return fail(e)
+    match plan.role
+        Role.Listen =>
+            match serve(@plan)
+                Ok(report) =>
+                    report.print()
+                    0
+                Err(e) => fail(e)
+        Role.Connect(host) =>
+            match send_to(@plan, host)
+                Ok(report) =>
+                    report.print()
+                    0
+                Err(e) => fail(e)
+
+fn has_role(args: Span<StrView>) -> bool
+    for i in 0..args.len
+        let word: StrView = args.get(i)
+        if word.eq("-s") or word.eq("-c")
+            return true
+    false
+
+fn run_cmdline() -> i32
+    match read_file(BOOT_CMDLINE)
+        Ok(text) =>
+            var words: [WORD_CAP]StrView
+            var n: i64 = 0
+            for i in 0..WORD_CAP
+                words[i] = ""
+            words[0] = "rperf"
+            n = 1
+            var scan = cmdline_init_words(text.as_view())
+            loop
+                if n >= WORD_CAP
+                    break
+                match scan.next()
+                    Some(word) =>
+                        words[n] = word
+                        n += 1
+                    None => break
+            execute_args(span_from_ptr<StrView>(@words[0], n))
+        Err(_) => PlanError.NoRole.reject()
+
+fn execute_args(args: Span<StrView>) -> i32
+    match parse_plan(args)
+        Ok(plan) => execute(plan)
+        Err(why) => why.reject()
+
+pub fn main(args: Span<StrView>) -> i32
+    if has_role(args)
+        return execute_args(args)
+    run_cmdline()

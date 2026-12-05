@@ -7,16 +7,16 @@
 # test/test_client.ritz; this file is only the AppProducer/AppConsumer
 # plumbing underneath it.
 
-import net_abi.app { AppDesc, AppAddr, app_addr_none, APP_DEPTH, APP_SLOT, APP_BIND, APP_SEND_TO }
-import libnet.ring { AppRing, AppProducer, AppConsumer, AppClose, AppReject, AppPublish, AppPoll, AppTake, AppBytes, app_req_ring, app_slot_off }
+import net_abi.app { AppDesc, AppAddr, app_addr_none, APP_REQ_DEPTH, APP_REQ_SLOT, APP_BIND, APP_SEND_TO, APP_REGION_SIZE, APP_REQ_ARENA_OFF }
+import libnet.ring { AppRing, AppProducer, AppConsumer, AppClose, AppReject, AppPublish, AppPoll, AppTake, AppBytes, APP_COPY_MAX, app_req_ring, app_ev_ring, app_slot_off }
 
 # One app-exchange region, u64s so the control words are 8-aligned. Big
 # enough for either ring (request and event are the same shape).
-var g_region: [0x23000 / 8]u64
+var g_region: [APP_REGION_SIZE / 8]u64
 var g_buf: AppBytes
 
 fn fresh_region() -> u64
-    for i in 0..(0x3000 / 8)          # zero the controls and descriptors only
+    for i in 0..(APP_REQ_ARENA_OFF / 8)   # zero the controls and descriptors only
         g_region[i] = 0
     @g_region as u64
 
@@ -38,6 +38,11 @@ fn is_desc(t: AppTake, len: u32) -> bool
 fn is_rejected(t: AppTake, why: AppReject) -> bool
     match t
         AppTake.Rejected(w) => w == why
+        _ => false
+
+fn is_too_long(t: AppTake) -> bool
+    match t
+        AppTake.TooLong => true
         _ => false
 
 fn is_empty(p: AppPoll) -> bool
@@ -92,6 +97,186 @@ fn test_publish_take_single_stepped() -> i32
         return 13
     0
 
+# Several stages are invisible until one commit, which publishes all of
+# them with one wake.
+[[test]]
+fn test_commit_publishes_every_staged_slot_at_once() -> i32
+    let ring = app_req_ring(fresh_region())
+    var p = AppProducer.new(ring)
+    var c = AppConsumer.new(ring)
+    let empty: [0]u8 = []
+    for i in 0..3
+        if not is_done(p.stage(APP_SEND_TO, i as u32 + 1, 1, 0, 0, no_addr(), @empty))
+            return 1
+    if atomic_load(@ring.ctrl.write_idx) != 0 or not is_empty(c.poll())
+        return 2
+    if p.cursor() != 3
+        return 3
+    if not p.commit()
+        return 4
+    if atomic_load(@ring.ctrl.write_idx) != 3 or atomic_load(@ring.ctrl.wake) != 1
+        return 5
+    if p.commit()
+        return 6
+    for i in 0..3
+        let desc = match c.poll()
+            AppPoll.Ready(d) => d
+            _ => return 7
+        if desc.id != i as u32 + 1
+            return 8
+        if not is_desc(c.take(desc, @&g_buf), 0)
+            return 9
+    if not is_empty(c.poll())
+        return 10
+    0
+
+# A full private copy, and one byte short of one, so a wide copy still has a tail.
+var g_slot: AppBytes
+
+[[test]]
+fn test_publish_take_keeps_every_byte_of_a_slot() -> i32
+    let ring = app_req_ring(fresh_region())
+    var p = AppProducer.new(ring)
+    var c = AppConsumer.new(ring)
+    let full: i64 = APP_COPY_MAX as i64
+    for i in 0..full
+        g_slot[i] = ((i * 17 + 3) % 251) as u8
+    let whole: [u8] = @g_slot
+    if not is_done(p.publish(APP_SEND_TO, 1, 1, 0, 0, no_addr(), whole))
+        return 1
+    let desc = match c.poll()
+        AppPoll.Ready(d) => d
+        _ => return 2
+    if not is_desc(c.take(desc, @&g_buf), APP_COPY_MAX as u32)
+        return 3
+    for i in 0..full
+        if g_buf[i] != g_slot[i]
+            return 4
+    let short: i64 = full - 1
+    let tail: [u8] = whole[0..short]
+    if not is_done(p.publish(APP_SEND_TO, 2, 1, 0, 0, no_addr(), tail))
+        return 5
+    let desc2 = match c.poll()
+        AppPoll.Ready(d) => d
+        _ => return 6
+    if not is_desc(c.take(desc2, @&g_buf), short as u32)
+        return 7
+    for i in 0..short
+        if g_buf[i] != g_slot[i]
+            return 8
+    0
+
+# payload borrows the slot. A later store through that view is the arena,
+# and consume is what releases it.
+[[test]]
+fn test_payload_borrows_the_slot_until_consume() -> i32
+    let ring = app_req_ring(fresh_region())
+    var p = AppProducer.new(ring)
+    var c = AppConsumer.new(ring)
+    let full: i64 = APP_COPY_MAX as i64
+    for i in 0..full
+        g_slot[i] = ((i * 17 + 3) % 251) as u8
+    let whole: [u8] = @g_slot
+    if not is_done(p.publish(APP_SEND_TO, 9, 1, 0, 0, no_addr(), whole))
+        return 1
+    let desc = match c.poll()
+        AppPoll.Ready(d) => d
+        _ => return 2
+    let view = c.payload(desc)
+    if view.len != full or view[0] != g_slot[0] or view[full - 1] != g_slot[full - 1]
+        return 3
+    view[0] = 0x5A
+    if c.payload(desc)[0] != 0x5A
+        return 4
+    c.consume()
+    if not is_empty(c.poll())
+        return 5
+    0
+
+# poll_at does not see a slot published after the write_idx it was given.
+[[test]]
+fn test_poll_at_stops_at_the_write_it_was_given() -> i32
+    let ring = app_req_ring(fresh_region())
+    var p = AppProducer.new(ring)
+    var c = AppConsumer.new(ring)
+    let empty: [0]u8 = []
+    if not is_done(p.publish(APP_SEND_TO, 1, 1, 0, 0, no_addr(), @empty))
+        return 1
+    let seen = c.published_write()
+    if not is_done(p.publish(APP_SEND_TO, 2, 1, 0, 0, no_addr(), @empty))
+        return 2
+    match c.poll_at(seen)
+        AppPoll.Ready(d) =>
+            if d.id != 1
+                return 3
+        _ => return 4
+    c.consume()
+    match c.poll_at(seen)
+        AppPoll.Empty => pass
+        _ => return 5
+    match c.poll()
+        AppPoll.Ready(d) =>
+            if d.id != 2
+                return 6
+        _ => return 7
+    0
+
+# Sixteen releases share one read_idx store. The producer hears about
+# free slots in that group, and flush_read publishes a shorter tail.
+[[test]]
+fn test_read_idx_is_published_sixteen_slots_at_a_time() -> i32
+    let ring = app_req_ring(fresh_region())
+    var p = AppProducer.new(ring)
+    var c = AppConsumer.new(ring)
+    let empty: [0]u8 = []
+    for i in 0..20
+        if not is_done(p.publish(APP_SEND_TO, i as u32 + 1, 1, 0, 0, no_addr(), @empty))
+            return 1
+    for _i in 0..15
+        match c.poll()
+            AppPoll.Ready(_) => c.release()
+            _ => return 2
+    if c.read != 15 or atomic_load(@ring.ctrl.read_idx) != 0
+        return 3
+    c.release()
+    if atomic_load(@ring.ctrl.read_idx) != 16
+        return 4
+    for _i in 0..4
+        c.release()
+    if atomic_load(@ring.ctrl.read_idx) != 16
+        return 5
+    c.flush_read()
+    if c.read != 20 or atomic_load(@ring.ctrl.read_idx) != 20
+        return 6
+    0
+
+# A full request slot fits the private copy. payload names those bytes,
+# and take copies them. A wider slot is a different ring.
+var g_jumbo: [APP_REQ_SLOT]u8
+
+[[test]]
+fn test_payload_views_a_full_slot_and_take_copies_it() -> i32
+    if APP_REQ_SLOT != APP_COPY_MAX
+        return 1
+    let ring = app_req_ring(fresh_region())
+    var p = AppProducer.new(ring)
+    var c = AppConsumer.new(ring)
+    let n: i64 = APP_REQ_SLOT as i64
+    for i in 0..n
+        g_jumbo[i] = ((i * 17 + 3) % 251) as u8
+    let whole: [u8] = @g_jumbo
+    if not is_done(p.publish(APP_SEND_TO, 9, 1, 0, 0, no_addr(), whole[0..n]))
+        return 2
+    let desc = match c.poll()
+        AppPoll.Ready(d) => d
+        _ => return 3
+    let view = c.payload(desc)
+    if view.len != n or view[0] != g_jumbo[0] or view[n - 1] != g_jumbo[n - 1]
+        return 4
+    if not is_desc(c.take(desc, @&g_buf), APP_REQ_SLOT as u32)
+        return 5
+    0
+
 # ---------------------------------------------------------------------------
 # 2. A full ring waits for read_idx; it does not drop or overwrite
 # ---------------------------------------------------------------------------
@@ -102,20 +287,20 @@ fn test_full_ring_waits_for_read_idx() -> i32
     var p = AppProducer.new(ring)
     var c = AppConsumer.new(ring)
     let empty: [0]u8 = []
-    for i in 0..APP_DEPTH
+    for i in 0..APP_REQ_DEPTH
         if not is_done(p.publish(APP_SEND_TO, i as u32 + 1, 1, 0, 0, no_addr(), @empty))
             return 1
-    if p.write != APP_DEPTH or atomic_load(@ring.ctrl.write_idx) != APP_DEPTH
+    if p.write != APP_REQ_DEPTH or atomic_load(@ring.ctrl.write_idx) != APP_REQ_DEPTH
         return 2
     match p.used()
         Ok(n) =>
-            if n != APP_DEPTH
+            if n != APP_REQ_DEPTH
                 return 9
         Err(_) => return 10
 
     if not is_full(p.publish(APP_SEND_TO, 99, 1, 0, 0, no_addr(), @empty))
         return 3
-    if atomic_load(@ring.ctrl.write_idx) != APP_DEPTH
+    if atomic_load(@ring.ctrl.write_idx) != APP_REQ_DEPTH
         return 4
 
     let d0 = match c.poll()
@@ -125,13 +310,13 @@ fn test_full_ring_waits_for_read_idx() -> i32
         return 6
     match p.used()
         Ok(n) =>
-            if n != APP_DEPTH - 1
+            if n != APP_REQ_DEPTH - 1
                 return 11
         Err(_) => return 12
 
     if not is_done(p.publish(APP_SEND_TO, 100, 1, 0, 0, no_addr(), @empty))
         return 7
-    if atomic_load(@ring.ctrl.write_idx) != APP_DEPTH + 1
+    if atomic_load(@ring.ctrl.write_idx) != APP_REQ_DEPTH + 1
         return 8
     0
 
@@ -149,10 +334,10 @@ fn test_bad_descriptors_rejected_and_skipped() -> i32
         if not is_done(p.publish(APP_BIND, i as u32 + 1, 0, 0, 0, no_addr(), @empty))
             return 1
 
-    (*ring.descs)[0].length = APP_SLOT as u32 + 1
+    (*ring.descs)[0].length = APP_REQ_SLOT as u32 + 1
     (*ring.descs)[1].flags = 1
     (*ring.descs)[2]._pad = 7
-    (*ring.descs)[3].arena_off = app_slot_off(9) as u32
+    (*ring.descs)[3].arena_off = app_slot_off(9, APP_REQ_DEPTH, APP_REQ_SLOT) as u32
     (*ring.descs)[4]._af[1] = 1
 
     let d0 = match c.poll()
@@ -209,8 +394,8 @@ fn test_impossible_occupancy_closes() -> i32
     if c.read != 1
         return 4
 
-    # Occupancy above APP_DEPTH: the peer's write_idx jumps ahead.
-    atomic_store(@ring.ctrl.write_idx, c.read + APP_DEPTH + 1)
+    # Occupancy above the request depth: the peer's write_idx jumps ahead.
+    atomic_store(@ring.ctrl.write_idx, c.read + APP_REQ_DEPTH + 1)
     match c.poll()
         AppPoll.Close(why) =>
             if why != AppClose.Overfull
@@ -227,4 +412,46 @@ fn test_impossible_occupancy_closes() -> i32
     # A close moved nothing: the private and shared read_idx stand.
     if c.read != 1 or atomic_load(@ring.ctrl.read_idx) != 1
         return 9
+    0
+
+# A payload past the private copy stays in the slot until consume.
+const WIDE: i64 = 3000
+var g_wide: [WIDE]u8
+
+[[test]]
+fn test_take_leaves_a_slot_wider_than_the_private_copy() -> i32
+    let ring = app_ev_ring(fresh_region())
+    var p = AppProducer.new(ring)
+    var c = AppConsumer.new(ring)
+    for i in 0..WIDE
+        g_wide[i] = ((i * 17 + 3) % 251) as u8
+    let whole: [u8] = @g_wide
+    if not is_done(p.publish(APP_SEND_TO, 1, 1, 0, 0, no_addr(), whole))
+        return 1
+    let desc = match c.poll()
+        AppPoll.Ready(d) => d
+        _ => return 2
+    if not is_too_long(c.take(desc, @&g_buf))
+        return 3
+    if c.read != 0 or atomic_load(@ring.ctrl.read_idx) != 0
+        return 4
+    for i in 0..WIDE
+        g_wide[i] = 0
+    let n = c.copy_from_slot(desc, 0, @g_wide)
+    if n != WIDE
+        return 5
+    for i in 0..WIDE
+        if g_wide[i] != ((i * 17 + 3) % 251) as u8
+            return 6
+    var piece: [500]u8 = [0; 500]
+    let part = c.copy_from_slot(desc, 1000, @piece)
+    if part != 500 or c.read != 0
+        return 7
+    if piece[0] != ((1000 * 17 + 3) % 251) as u8
+        return 8
+    c.consume()
+    if c.read != 1 or atomic_load(@ring.ctrl.read_idx) != 1
+        return 9
+    if not is_empty(c.poll())
+        return 10
     0

@@ -11,8 +11,8 @@
 # EV_ERROR statuses, partial writes and backpressure through EV_WRITABLE,
 # EOF, reset, listener bind/accept, half-close, keepalive and close on drop.
 
-import net_abi.app { AppDesc, AppAddr, app_addr_none, app_addr_v4, APP_SLOT, APP_DEPTH, APP_REGION_SIZE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, APP_KEEPALIVE, APP_KEEPALIVE_BYTES, AppKeepalive, APP_CLOSE, EV_STREAM, EV_BOUND, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, EV_ERROR }
-import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, app_req_ring, app_ev_ring }
+import net_abi.app { AppDesc, AppAddr, app_addr_none, app_addr_v4, APP_REQ_DEPTH, APP_REQ_SLOT, APP_REGION_SIZE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, APP_KEEPALIVE, APP_KEEPALIVE_BYTES, AppKeepalive, APP_CLOSE, EV_STREAM, EV_BOUND, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, EV_ERROR }
+import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, APP_COPY_MAX, app_req_ring, app_ev_ring }
 import libnet.client { NetExchange }
 import libnet.error { NetError, ERRNO_REFUSED, ERRNO_RESET, ERRNO_TIMEDOUT, ERRNO_UNREACHABLE }
 import ritzlib.net_addr { SocketAddr, IpAddr, Ipv4Addr }
@@ -23,6 +23,9 @@ import ritzlib.result { Result }
 var g_region: [APP_REGION_SIZE / 8]u64
 var g_exchange: NetExchange
 var g_req_bytes: AppBytes
+# One slot past a full request ring.
+const BULK_BYTES: u64 = APP_REQ_DEPTH * APP_REQ_SLOT + APP_REQ_SLOT
+var g_bulk: [BULK_BYTES]u8
 
 # Zero the region and reset the exchange onto it; returns the region's
 # address, for the fake service's own AppProducer.
@@ -63,6 +66,9 @@ fn take_req(req: @&AppConsumer) -> AppDesc
             AppPoll.Ready(desc) =>
                 match req.take(desc, @&tmp)
                     AppTake.Desc(d, _) => return d
+                    AppTake.TooLong =>
+                        req.consume()
+                        return desc
                     _ => continue
             _ => return zero_desc()
 
@@ -73,7 +79,9 @@ fn svc_drain_requests(req: @&AppConsumer)
     loop
         match req.poll()
             AppPoll.Ready(desc) =>
-                req.take(desc, @&tmp)
+                match req.take(desc, @&tmp)
+                    AppTake.TooLong => req.consume()
+                    _ => pass
             _ => return
 
 # Connect the app to `peer` while the fake service answers the handshake.
@@ -256,6 +264,246 @@ fn test_read_stream_eof_and_peer() -> i32
         Result.Err(_) => return 20
     0
 
+# One read copies every queued slot that fits in the caller's buffer.
+# A bulk receiver must not pay a wake per 2048-byte arena slot.
+[[test]]
+fn test_one_read_returns_every_queued_slot_that_fits() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let peer = sa(10, 0, 2, 2, 5201)
+    let stream = match establish(@&svc, @&req, peer, 7)
+        Result.Ok(s) => s
+        Result.Err(_) => return 1
+    let first: [10]u8 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let second: [6]u8 = [11, 12, 13, 14, 15, 16]
+    if not svc_publish(@&svc, EV_STREAM, 0, 7, 0, 0, no_addr(), @first)
+        return 2
+    if not svc_publish(@&svc, EV_STREAM, 0, 7, 0, 0, no_addr(), @second)
+        return 3
+    var buf: [32]u8 = [0; 32]
+    match stream.read(@buf)
+        Result.Ok(o) =>
+            match o
+                Some(n) =>
+                    assert n == 16, "both slots in one read"
+                    assert buf[0] == 1 and buf[9] == 10, "the first slot"
+                    assert buf[10] == 11 and buf[15] == 16, "the second slot"
+                None =>
+                    assert false, "the slots were queued"
+                    return 4
+        Result.Err(_) =>
+            assert false, "the read succeeds"
+            return 5
+    # A buffer that ends inside the second slot leaves the tail for later.
+    if not svc_publish(@&svc, EV_STREAM, 0, 7, 0, 0, no_addr(), @first)
+        return 6
+    if not svc_publish(@&svc, EV_STREAM, 0, 7, 0, 0, no_addr(), @second)
+        return 7
+    var short: [12]u8 = [0; 12]
+    match stream.read(@short)
+        Result.Ok(o) =>
+            match o
+                Some(n) =>
+                    assert n == 12, "the buffer fills from the first slot into the second"
+                    assert short[9] == 10 and short[11] == 12, "the split byte"
+                None =>
+                    assert false, "more slots were queued"
+                    return 8
+        Result.Err(_) =>
+            assert false, "the short read succeeds"
+            return 9
+    match stream.read(@short)
+        Result.Ok(o) =>
+            match o
+                Some(n) =>
+                    assert n == 4, "the rest of the second slot"
+                    assert short[0] == 13 and short[3] == 16, "those four bytes"
+                None =>
+                    assert false, "the tail was still queued"
+                    return 10
+        Result.Err(_) =>
+            assert false, "the tail read succeeds"
+            return 11
+    0
+
+# One queued slot comes back whole, including a length that is not a
+# multiple of a wide copy, and the read does not write past it.
+[[test]]
+fn test_stream_read_keeps_every_byte_of_the_queued_slot() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let peer = sa(10, 0, 2, 2, 5201)
+    let stream = match establish(@&svc, @&req, peer, 7)
+        Result.Ok(s) => s
+        Result.Err(_) =>
+            assert false, "the stream connects"
+            return 1
+    var full: [2048]u8 = [0; 2048]
+    for i in 0..2048
+        full[i] = (i % 251) as u8
+    if not svc_publish(@&svc, EV_STREAM, 0, 7, 0, 0, no_addr(), @full)
+        assert false, "the full slot publishes"
+        return 2
+    var buf: [4096]u8 = [0; 4096]
+    match stream.read(@buf)
+        Result.Ok(o) =>
+            match o
+                Some(n) =>
+                    assert n == 2048, "the whole slot"
+                    for i in 0..2048
+                        assert buf[i] == full[i], "slot byte"
+                    assert buf[2048] == 0, "nothing past the slot"
+                None =>
+                    assert false, "the slot was queued"
+                    return 3
+        Result.Err(_) =>
+            assert false, "the read succeeds"
+            return 4
+    var tail: [1001]u8 = [0; 1001]
+    for i in 0..1001
+        tail[i] = (i % 251) as u8
+    if not svc_publish(@&svc, EV_STREAM, 0, 7, 0, 0, no_addr(), @tail)
+        assert false, "the short slot publishes"
+        return 5
+    var out: [1002]u8 = [0; 1002]
+    match stream.read(@out)
+        Result.Ok(o) =>
+            match o
+                Some(n) =>
+                    assert n == 1001, "the short slot"
+                    for i in 0..1001
+                        assert out[i] == tail[i], "tail byte"
+                    assert out[1001] == 0, "nothing past the short slot"
+                None =>
+                    assert false, "the short slot was queued"
+                    return 6
+        Result.Err(_) =>
+            assert false, "the short read succeeds"
+            return 7
+    0
+
+# One jumbo segment is one event, and one read returns all of it.
+[[test]]
+fn test_one_jumbo_read_is_one_event() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let peer = sa(10, 0, 2, 2, 8080)
+    let stream = match establish(@&svc, @&req, peer, 7)
+        Result.Ok(s) => s
+        Result.Err(_) =>
+            assert false, "the stream connects"
+            return 1
+    var body: [3000]u8 = [0; 3000]
+    for i in 0..3000
+        body[i] = ((i * 17 + 3) % 251) as u8
+    assert svc_publish(@&svc, EV_STREAM, 0, 7, 0, 0, no_addr(), @body), "the jumbo event publishes"
+    let before = g_exchange.events_taken()
+    var out: [4096]u8 = [0; 4096]
+    match stream.read(@out)
+        Result.Ok(o) =>
+            match o
+                Some(n) =>
+                    assert n == 3000, "one read returns the segment"
+                    for i in 0..3000
+                        assert out[i] == body[i], "segment byte"
+                None =>
+                    assert false, "the segment was waiting"
+                    return 2
+        Result.Err(_) =>
+            assert false, "the read succeeds"
+            return 3
+    assert g_exchange.events_taken() == before + 1, "one event left the ring"
+    match stream.read(@out)
+        Result.Ok(o) =>
+            match o
+                None => pass
+                Some(_) =>
+                    assert false, "nothing follows the segment"
+                    return 4
+        Result.Err(_) =>
+            assert false, "a later read succeeds"
+            return 5
+    0
+
+# A buffer shorter than the jumbo slot copies a prefix and resumes.
+[[test]]
+fn test_a_short_buffer_resumes_the_jumbo_slot() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let peer = sa(10, 0, 2, 2, 8080)
+    let stream = match establish(@&svc, @&req, peer, 7)
+        Result.Ok(s) => s
+        Result.Err(_) =>
+            assert false, "the stream connects"
+            return 1
+    var body: [3000]u8 = [0; 3000]
+    for i in 0..3000
+        body[i] = ((i * 13 + 5) % 251) as u8
+    assert svc_publish(@&svc, EV_STREAM, 0, 7, 0, 0, no_addr(), @body), "the jumbo event publishes"
+    let before = g_exchange.events_taken()
+    var piece: [1000]u8 = [0; 1000]
+    var got: i64 = 0
+    for _ in 0..3
+        match stream.read(@piece)
+            Result.Ok(o) =>
+                match o
+                    Some(n) =>
+                        assert n == 1000, "one prefix of the slot"
+                        for i in 0..1000
+                            assert piece[i] == body[got + i], "prefix byte"
+                        got += n
+                    None =>
+                        assert false, "the slot still has bytes"
+                        return 2
+            Result.Err(_) =>
+                assert false, "the read succeeds"
+                return 3
+        if got < 3000
+            assert g_exchange.events_taken() == before, "the slot stays until it is finished"
+    assert got == 3000, "three prefixes cover the segment"
+    assert g_exchange.events_taken() == before + 1, "the slot is released once"
+    0
+
+# A 32 KiB segment is sixteen 2048-byte requests. One request for the
+# whole segment left the transfer several times slower.
+[[test]]
+fn test_a_segment_is_sixteen_requests() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let peer = sa(10, 0, 2, 2, 9)
+    let stream = match establish(@&svc, @&req, peer, 7)
+        Result.Ok(s) => s
+        Result.Err(_) =>
+            assert false, "the stream connects"
+            return 1
+    var body: [32768]u8 = [0x5A; 32768]
+    let bytes: [u8] = @body
+    let n = match stream.write_all(bytes)
+        Result.Ok(sent) => sent
+        Result.Err(_) =>
+            assert false, "the write is accepted"
+            return 2
+    assert n == 32768, "the whole segment is queued"
+    for i in 0..16
+        let d = match req.poll()
+            AppPoll.Ready(desc) => desc
+            _ =>
+                assert false, "each slot is its own request"
+                return 3
+        assert d.kind == APP_WRITE and d.length == 2048, "a request is one slot"
+        req.consume()
+    match req.poll()
+        AppPoll.Empty => pass
+        _ =>
+            assert false, "sixteen requests cover the segment"
+            return 4
+    0
+
 # ---------------------------------------------------------------------------
 # 4. Partial writes and backpressure: write_all fills the request ring and
 #    returns what it took; after the service drains and sends EV_WRITABLE,
@@ -274,17 +522,17 @@ fn test_write_backpressure_and_writable() -> i32
         Result.Ok(s) => s
         Result.Err(_) => return 1
 
-    # 33 slots' worth: the 32-slot ring cannot take it all.
-    let big: [67584]u8 = [0xAA; 67584]
-    let first = match stream.write_all(@big)
+    # One slot past the ring: it cannot take the whole buffer.
+    let big: [u8] = @g_bulk
+    let first = match stream.write_all(big)
         Result.Ok(n) => n
         Result.Err(_) => return 2
-    if first != APP_SLOT as i64 * (APP_DEPTH as i64)
+    if first != APP_REQ_SLOT as i64 * (APP_REQ_DEPTH as i64)
         return 3
 
-    # The first request is one full arena slot for this stream.
+    # The first request is one slot for this stream.
     let d = take_req(@&req)
-    if d.kind != APP_WRITE or d.id != 2 or d.handle != 7 or d.length != APP_SLOT as u32
+    if d.kind != APP_WRITE or d.id != 2 or d.handle != 7 or d.length != APP_REQ_SLOT as u32
         return 4
     svc_drain_requests(@&req)
 
@@ -590,6 +838,62 @@ fn test_accept_keeps_bytes_that_follow_the_accept() -> i32
             return 1
     var buf: [64]u8
     assert read_now(@stream, @buf) == request.len, "the request was queued, not dropped"
+    0
+
+# More stream events than the handle queue, already on the ring when
+# accept's drain runs. The bytes past the queue have to stay on the ring
+# and come out of later reads; taking them now drops them and a following
+# FIN ends the read short.
+[[test]]
+fn test_accept_keeps_a_burst_longer_than_the_queue() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let empty: [0]u8 = []
+    TcpListener.bind(@&g_exchange, sa(0, 0, 0, 0, 81))
+    take_req(@&req)
+    assert svc_publish(@&svc, EV_BOUND, 1, 3, 81, 0, no_addr(), @empty), "bound"
+    let listener = match TcpListener.bind(@&g_exchange, sa(0, 0, 0, 0, 81))
+        Result.Ok(o) =>
+            match o
+                Some(l) => l
+                None =>
+                    assert false, "the listener is bound"
+                    return 1
+        Result.Err(_) =>
+            assert false, "bind succeeds"
+            return 1
+    listener.accept()
+    let a = take_req(@&req)
+    assert a.kind == APP_ACCEPT, "the accept went out"
+    let peer = app_addr_v4(addr(10, 0, 2, 2))
+    assert svc_publish(@&svc, EV_ACCEPTED, a.id, 9, 5555, 0, peer, @empty), "accepted"
+    let burst: i64 = 40
+    var n: i64 = 0
+    while n < burst
+        var piece: [1]u8 = [0x5A; 1]
+        assert svc_publish(@&svc, EV_STREAM, 0, 9, 0, 0, no_addr(), @piece), "one byte of the burst"
+        n += 1
+    let stream = match listener.accept()
+        Result.Ok(o) =>
+            match o
+                Some(s) => s
+                None =>
+                    assert false, "the accept is answered"
+                    return 1
+        Result.Err(_) =>
+            assert false, "accept succeeds"
+            return 1
+    var buf: [64]u8
+    var got: i64 = 0
+    var spins: i64 = 0
+    while got < burst and spins < burst
+        let took = read_now(@stream, @buf)
+        if took == 0
+            break
+        got += took
+        spins += 1
+    assert got == burst, "every byte of the burst"
     0
 
 # The same for an active open: a server that speaks first (a banner).

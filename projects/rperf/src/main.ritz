@@ -1,0 +1,127 @@
+# rperf on Linux: a TCP sender (`-c`) and receiver (`-s`).
+#
+# The socket calls are blocking. The byte count and the summary come from
+# lib.xfer, which is the same loop the Harland build runs.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprints }
+import ritzlib.net { Socket, socket_tcp }
+import ritzlib.net_addr { Ipv4Addr }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.strview { StrView }
+
+import lib.plan { Plan, Role, parse_plan }
+import lib.summary { Summary, print_listening }
+import lib.xfer { Pipe, XferError, drain, recv_counted, send_counted }
+
+# shutdown(2) SHUT_WR: the peer reads end of stream, this side can still read.
+const SHUT_WR: i32 = 1
+
+const CHUNK: i64 = 16384
+
+# One connected socket plus the buffer each read appends into.
+struct LinuxPipe
+    sock: Socket
+    inbox: Vec<u8>
+
+fn from_errno(err: Errno) -> XferError
+    match err
+        ConnRefused => XferError.Refused
+        ConnReset => XferError.Reset
+        TimedOut => XferError.TimedOut
+        Pipe => XferError.Closed
+        _ => XferError.Io
+
+impl Pipe for LinuxPipe
+    fn push(self: @&LinuxPipe, bytes: [u8]) -> Result<i64, XferError>
+        if bytes.len == 0
+            return Ok(0)
+        var sock: Socket = self.sock
+        let data = span_from_ptr<u8>(@bytes[0], bytes.len)
+        match sock.send_all(data)
+            Ok(n) => Ok(n)
+            Err(e) => Err(from_errno(e))
+
+    fn pull(self: @&LinuxPipe, buf: [u8]) -> Result<Option<i64>, XferError>
+        self.inbox.clear()
+        var sock: Socket = self.sock
+        let max: i64 = buf.len
+        match sock.recv_into(@&self.inbox, max)
+            Ok(n) => Ok(Some(n))
+            Err(e) => Err(from_errno(e))
+
+    fn half_close(self: @&LinuxPipe) -> Result<bool, XferError>
+        var sock: Socket = self.sock
+        match sock.shutdown(SHUT_WR)
+            Ok(_) => Ok(true)
+            Err(e) => Err(from_errno(e))
+
+fn fail(err: XferError) -> i32
+    eprints("rperf: ")
+    eprints(err.message())
+    eprints("\n")
+    1
+
+fn serve(plan: @Plan) -> Result<Summary, XferError>
+    var listener: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(e) => return Err(from_errno(e))
+    match listener.set_reuseaddr()
+        Ok(_) => pass
+        Err(e) => return Err(from_errno(e))
+    match listener.bind("0.0.0.0", plan.port as i32)
+        Ok(_) => pass
+        Err(e) => return Err(from_errno(e))
+    match listener.listen(1)
+        Ok(_) => pass
+        Err(e) => return Err(from_errno(e))
+    let bound: i32 = match listener.local_port()
+        Ok(p) => p
+        Err(e) => return Err(from_errno(e))
+    print_listening(bound as i64)
+    let conn: Socket = match listener.accept()
+        Ok(s) => s
+        Err(e) => return Err(from_errno(e))
+    var pipe = LinuxPipe { sock: conn, inbox: vec_new<u8>() }
+    var buf: [CHUNK]u8 = [0; CHUNK]
+    let view: [u8] = @buf
+    recv_counted(@&pipe, view)
+
+fn send_to(plan: @Plan, host: Ipv4Addr) -> Result<Summary, XferError>
+    let text = host.to_string()
+    var sock: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(e) => return Err(from_errno(e))
+    match sock.connect(text.as_view(), plan.port as i32)
+        Ok(_) => pass
+        Err(e) => return Err(from_errno(e))
+    var pipe = LinuxPipe { sock: sock, inbox: vec_new<u8>() }
+    var chunk: [CHUNK]u8 = [0x5A; CHUNK]
+    let pattern: [u8] = @chunk
+    let report: Summary = send_counted(@&pipe, pattern, plan.byte_count, plan.duration_ms)?
+    var buf: [CHUNK]u8 = [0; CHUNK]
+    let view: [u8] = @buf
+    drain(@&pipe, view)?
+    Ok(report)
+
+fn execute(plan: Plan) -> i32
+    match plan.role
+        Role.Listen =>
+            match serve(@plan)
+                Ok(report) =>
+                    report.print()
+                    0
+                Err(e) => fail(e)
+        Role.Connect(host) =>
+            match send_to(@plan, host)
+                Ok(report) =>
+                    report.print()
+                    0
+                Err(e) => fail(e)
+
+pub fn main(args: Span<StrView>) -> i32
+    match parse_plan(args)
+        Ok(plan) => execute(plan)
+        Err(why) => why.reject()

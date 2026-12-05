@@ -1,0 +1,142 @@
+# The shipped Linux binary: a real listen, a real connect, a fixed -n.
+import ritzlib.fs { path_exists }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.process { Process, spawn }
+import ritzlib.span { span_empty, span_from_ptr }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { exec_capture }
+
+# The Linux build: the package link, or the debug build when there is none.
+fn our_bin() -> StrView
+    if path_exists("rperf")
+        return "./rperf"
+    "build/debug/rperf"
+
+struct Report
+    bytes: i64
+    elapsed_ms: i64
+    bits_per_sec: i64
+
+fn digits(text: StrView) -> Option<i64>
+    let parts = text.trim_start().split_digits()
+    parts.before.parse_i64()
+
+# The `rperf: N bytes S s B bits/sec` line in `text`.
+fn summary_in(text: StrView) -> Option<Report>
+    let mark: i64 = text.find(" bytes ")
+    if mark >= text.len
+        return None
+    var start: i64 = mark
+    while start > 0 and text.get(start - 1) != '\n'
+        start -= 1
+    var rest: StrView = text.skip(start)
+    let head: StrView = "rperf: "
+    if rest.starts_with(head)
+        rest = rest.skip(head.len)
+    let bytes: i64 = match digits(rest)
+        Some(n) => n
+        None => return None
+    rest = rest.trim_start().split_digits().after
+    if not rest.trim_start().starts_with("bytes")
+        return None
+    rest = rest.trim_start().skip(5)
+    let whole: i64 = match digits(rest)
+        Some(n) => n
+        None => return None
+    rest = rest.trim_start().split_digits().after
+    if rest.len < 1 or rest.get(0) != '.'
+        return None
+    rest = rest.skip(1)
+    let frac: i64 = match digits(rest)
+        Some(n) => n
+        None => return None
+    if frac > 999
+        return None
+    let elapsed_ms: i64 = whole * 1000 + frac
+    rest = rest.trim_start().split_digits().after.trim_start()
+    if rest.len < 1 or rest.get(0) != 's'
+        return None
+    if rest.len > 1 and rest.get(1) != ' ' and rest.get(1) != '\n'
+        return None
+    rest = rest.skip(1)
+    let bits_per_sec: i64 = match digits(rest)
+        Some(n) => n
+        None => return None
+    Some(Report { bytes: bytes, elapsed_ms: elapsed_ms, bits_per_sec: bits_per_sec })
+
+# Kill the server and read what it already wrote, so a full stdout pipe
+# cannot keep the child from exiting.
+[[test_helper]]
+fn stop(server: @&Process)
+    server.kill()
+    server.read_stdout_all()
+    match server.wait()
+        Ok(_) => pass
+        Err(_) => pass
+
+[[test]]
+fn test_loopback_both_ends_report_the_byte_count() -> i32
+    let server_args: [3]StrView = ["-s", "-p", "0"]
+    var server: Process = match spawn(our_bin(), span_from_ptr<StrView>(@server_args[0], 3))
+        Ok(child) => child
+        Err(_) =>
+            assert false, "the server starts"
+            return 1
+    let ready: Vec<u8> = server.read_line()
+    let ready_text: StrView = ready.as_view()
+    let listen_for: StrView = "rperf: listening "
+    let listen_at: i64 = ready_text.find(listen_for)
+    if listen_at >= ready_text.len
+        stop(@&server)
+        assert false, "the server prints the port it bound"
+        return 1
+    let port_text: StrView = ready_text.skip(listen_at + listen_for.len)
+    let port: i64 = match port_text.trim().split_digits().before.parse_i64()
+        Some(n) => n
+        None => 0
+    if port <= 0
+        stop(@&server)
+        assert false, "the bound port is a number"
+        return 1
+    var port_buf: String = string_new()
+    port_buf.push_i64(port)
+    var client_args: [6]StrView = ["-c", "127.0.0.1", "-p", "", "-n", "262144"]
+    client_args[3] = port_buf.as_view()
+    let args = span_from_ptr<StrView>(@client_args[0], 6)
+    match exec_capture(our_bin(), args, span_empty<StrView>(), span_empty<u8>())
+        Ok(captured) =>
+            if captured.status.exit_code != 0
+                stop(@&server)
+                assert false, "the client exits 0"
+                return 1
+            let client_out: StrView = captured.output().as_strview()
+            let server_rest: Vec<u8> = server.read_stdout_all()
+            match server.wait()
+                Ok(done) =>
+                    assert done.exit_code == 0, "the server exits 0"
+                Err(_) =>
+                    assert false, "the server is reaped"
+                    pass
+            match summary_in(client_out)
+                Some(client) =>
+                    assert client.bytes == 262144, "the client sent the byte count"
+                    let client_rate: i64 = client.bytes * 8 * 1000 / client.elapsed_ms
+                    assert client.bits_per_sec == client_rate, "client rate"
+                None =>
+                    assert false, "the client prints a summary"
+                    pass
+            match summary_in(server_rest.as_view())
+                Some(srv) =>
+                    assert srv.bytes == 262144, "the server received the byte count"
+                    let server_rate: i64 = srv.bytes * 8 * 1000 / srv.elapsed_ms
+                    assert srv.bits_per_sec == server_rate, "server rate"
+                None =>
+                    assert false, "the server prints a summary"
+                    pass
+        Err(_) =>
+            stop(@&server)
+            assert false, "the client runs"
+            pass
+    0
