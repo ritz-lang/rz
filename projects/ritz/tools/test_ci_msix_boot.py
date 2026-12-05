@@ -332,10 +332,14 @@ NIC_ALLOWED = (r"[nic-dma] ring-1 owner allowed: translation on, remapping on, c
 # DrvDmaAlloc runs in the NIC's domain (the kernel logs each), and the frame
 # it received lands in one of them (netd's NIC library logs the IOVA in
 # decimal: 0x1000007000 + 0x800).
-DMA_RUN_RING = r"[nic-dma] DrvDmaAlloc: pid 2, 3 page(s) at IOVA 0x1000004000 in domain 2\n"
-DMA_RUN_POOL = r"[nic-dma] DrvDmaAlloc: pid 2, 16 page(s) at IOVA 0x1000007000 in domain 2\n"
+DMA_RUN_RING = r"[nic-dma] DrvDmaAlloc: pid 2, 3 page(s) at IOVA 0x1000004000 in domain 2 phys 0x7F3000, 3 IOMMU entries\n"
+DMA_RUN_POOL = r"[nic-dma] DrvDmaAlloc: pid 2, 16 page(s) at IOVA 0x1000007000 in domain 2 phys 0x7F6000, 16 IOMMU entries\n"
+# A buffer pool of two whole 2 MiB leaves (mm/dma.ritz dma_alloc_aligned_2m):
+# one IOMMU entry per leaf.
+DMA_RUN_LEAVES = r"[nic-dma] DrvDmaAlloc: pid 2, 1024 page(s) at IOVA 0x1000200000 in domain 2 phys 0x1000000, 2 IOMMU entries\n"
 NIC_DMA = r"[virtio-net] device DMA: 602 bytes received into granted IOVA 68719507456\n"
-NIC_DMA_OK = NIC_DOMAIN + NIC_FAULT_RECORD + NIC_FAULT + NIC_ALLOWED + DMA_RUN_RING + DMA_RUN_POOL + NIC_DMA
+NIC_DMA_OK = (NIC_DOMAIN + NIC_FAULT_RECORD + NIC_FAULT + NIC_ALLOWED + DMA_RUN_RING + DMA_RUN_POOL + DMA_RUN_LEAVES
+              + NIC_DMA)
 RING1_PARKED = r"[net-ring1] /bin/netd pid 2 parked: generation 2 published\n"
 # netd on a dedicated AP (AGAST #4877): the kernel pins it to the last AP
 # (cpu 3 at -smp 4), aims the NIC's MSI-X there, and netd polls there; in
@@ -1020,6 +1024,9 @@ def test_virtio_wait_check_fails(tree, waits, want):
         (VTD_OK.replace(DMA_RUN_POOL, DMA_RUN_POOL.replace("in domain 2", "in domain 1")), "not its private domain 2"),
         (VTD_OK.replace(NIC_DMA, NIC_DMA.replace("IOVA 68719507456", "IOVA 29048832")), "below the private IOVA base"),
         (VTD_OK.replace(DMA_RUN_POOL, ""), "is in no run DrvDmaAlloc granted the driver"),
+        (VTD_OK.replace(DMA_RUN_LEAVES, DMA_RUN_LEAVES.replace("2 IOMMU entries", "1024 IOMMU entries")),
+         "is not one IOMMU entry per leaf: 1024 page(s) in 1024 IOMMU entries"),
+        (VTD_OK.replace(DMA_RUN_LEAVES, ""), "no DrvDmaAlloc run of whole 2 MiB leaves"),
         (VTD_OK.replace(NIC_ALLOWED, ""), "net_ring1_allowed is false on the translating boot"),
         # the pre-cutover verdict: the owner stayed in the kernel
         (VTD_OK.replace(NIC_ALLOWED, NIC_ALLOWED.replace("the owner is /bin/netd", "the owner stays in the kernel")),
@@ -1027,6 +1034,7 @@ def test_virtio_wait_check_fails(tree, waits, want):
     ],
     ids=["no-domain", "not-held", "no-fault", "fault-from-another-source", "no-unit-record",
          "no-device-dma", "dma-in-another-domain", "dma-at-a-ram-address", "dma-outside-the-runs",
+         "pool-in-4k-entries", "no-whole-leaf-run",
          "ring1-not-allowed", "owner-in-the-kernel"],
 )
 def test_nic_private_domain_check_fails(tree, vtd, want):
@@ -1044,6 +1052,7 @@ def test_nic_private_domain_passes_on_the_translating_boot(tree):
     assert ("PASS: the NIC DMA'd a frame into granted IOVA 0x1000007800 (domain 2, the driver's DrvDmaAlloc run "
             "at 0x1000007000)") in r.stdout
     assert "PASS: no IOMMU: the NIC stays on physical addresses" in r.stdout
+    assert "PASS: 1 DrvDmaAlloc run(s) of whole 2 MiB leaves: 1024 pages in 2 IOMMU entries" in r.stdout
 
 
 @pytest.mark.integration
