@@ -756,7 +756,7 @@ def test_the_real_tree_closes_the_boot_seed_over_its_libraries():
     reached through manifests; unrelated packages are not."""
     repo = Path(__file__).resolve().parents[3]
     named = ritz0_scope.scope(repo, step=ritz0_scope.BOOTS).named
-    for pkg in ("harland", "indium", "rzsh", "buddhafinger", "prism",
+    for pkg in ("harland", "indium", "rzsh", "buddhafinger", "prism", "rperf",
                 "ritz-lsp", "goliath", "cryptosec", "angelo", "imaging", "squeeze"):
         assert pkg in named, sorted(named)
     assert not named & {"valet", "tome", "http"}, sorted(named)

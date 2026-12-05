@@ -81,6 +81,7 @@ BOOT_CONSUMERS = tuple(
 ) + (
     INDIUM_TOOLS / "test_prism_boot.sh",
     PROJECTS / "buddhafinger" / "tools" / "test_harland_console.sh",
+    PROJECTS / "rperf" / "tools" / "test_indium_boot.sh",
 )
 
 # Where the guest's programs name an image path, as `"/bin/NAME"`.
@@ -289,7 +290,7 @@ def test_nothing_is_in_both_bin_and_test(plan):
 
 
 def test_the_toolchain_and_cli_ship_under_their_guest_names(plan):
-    """The guest's ritz1_bootstrap -> rllvm -> rld, the CLI and the editor."""
+    """The guest's ritz1_bootstrap -> rllvm -> rld, the CLI, the editor and rperf."""
     paths = plan.by_path()
     want = {
         "/bin/ritz1_bootstrap": ("ritz/ritz1", "ritz1.harland"),
@@ -300,6 +301,7 @@ def test_the_toolchain_and_cli_ship_under_their_guest_names(plan):
         "/bin/buddhafinger": ("buddhafinger", "buddhafinger.harland"),
         "/bin/bf": ("buddhafinger", "buddhafinger.harland"),
         "/bin/rg": ("coreutils", "ritzgrep"),
+        "/bin/rperf": ("rperf", "rperf.harland"),
     }
     got = {p: (paths[p].package, paths[p].bin) for p in want if p in paths}
     assert got == want

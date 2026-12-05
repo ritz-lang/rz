@@ -54,6 +54,7 @@ done
 payload="${FAKE_SERIAL:-}"
 if [ "${AHCI_WHICH:-1}" = "2" ]; then payload="${FAKE_SERIAL2:-$payload}"; fi
 if [ -n "$serial_file" ]; then printf '%b' "$payload" > "$serial_file"; fi
+if [ -n "${FAKE_QEMU_STDERR:-}" ]; then echo "$FAKE_QEMU_STDERR" >&2; exit 1; fi
 if [ "${FAKE_PERSIST:-0}" = "1" ] && [ -n "$data_img" ]; then
     python3 - "$data_img" <<'PY'
 import struct, sys
@@ -319,6 +320,19 @@ def test_empty_controller_fails_when_a_port_line_is_logged(tree):
              env_extra={"AHCI_EMPTY": "1"})
     assert r.returncode == 1, r.stdout + r.stderr
     assert "FAIL: empty controller logged a port line" in r.stdout
+
+
+@pytest.mark.integration
+def test_empty_controller_without_a_summary_shows_the_serial_tail_and_qemu_stderr(tree):
+    # A guest or qemu that stops before AHCI probes leaves no [ahci] line;
+    # the failure must say where the serial ended and what qemu said.
+    r = _run(tree, "harland loader: kernel.elf and initramfs read\n",
+             env_extra={"AHCI_EMPTY": "1", "FAKE_QEMU_STDERR": "qemu: could not load firmware"})
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "FAIL: empty controller did not log '0 disks'" in r.stdout
+    assert "serial tail" in r.stdout
+    assert "harland loader: kernel.elf and initramfs read" in r.stdout
+    assert "qemu: could not load firmware" in r.stdout
 
 
 def _plant_image(root: Path) -> None:
