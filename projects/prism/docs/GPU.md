@@ -1,0 +1,229 @@
+# A real GPU for Prism under QEMU
+
+Prism draws on the CPU today. The cube in [VULKAN.md](VULKAN.md) runs on
+Ritz's software device, and on Harland the compositor blits to the GOP
+framebuffer or to a virtio-gpu 2D resource (`src/backend/virtio_gpu.ritz`).
+This note covers the next step: Vulkan shaders on a real GPU while Harland
+runs under QEMU. It records what the two KVM hosts can do, the path we
+chose, what Harland needs for it, and the cards that follow.
+
+The evidence below was probed on 2026-12-05. Re-run the commands before
+relying on a version number.
+
+## Verdict
+
+| Path | huburght | bangerang |
+|---|---|---|
+| virtio-gpu **Venus** (Vulkan forwarded to the host) | no: no host GPU Vulkan driver, no render node, no udmabuf, no render server | **yes**, as far as a paused device goes: every host prerequisite is present, and QEMU brings up `venus=on,blob=on,hostmem=` on the NVIDIA render node |
+| virtio-gpu-gl **virgl** (OpenGL only) | software only: EGL falls back to llvmpipe | yes (NVIDIA EGL on `renderD129`) |
+| **VFIO** passthrough | no: the GPU belongs to Windows; WSL2 has no IOMMU groups | possible on paper (the RTX is in its own group with its audio function), not worth it: see below |
+
+**Chosen path: Venus on bangerang.** Harland gets one guest driver, a Venus
+protocol encoder written in Ritz over the virtio-gpu 3D and blob commands.
+That driver works on whatever Vulkan GPU the host has (Intel ANV, NVIDIA,
+AMD RADV, or lavapipe in CI), and it renders the SPIR-V Prism already ships.
+
+No Linux guest has run `vulkaninfo` or `vkcube` under Venus yet. huburght
+can't run one, and bangerang had about 6 GiB free with its slots reserved by
+rz, so the guest smoke is the first card below.
+
+## huburght
+
+huburght is a WSL2 VM on a Windows host. The only "GPU" Linux sees is
+Microsoft's paravirtual dxgkrnl device. Behind it is an NVIDIA GTX 970.
+(`projects/harland/docs/hardware/asrock-x99m-extreme4` lists the X99 with a
+GTX 1070, and the VULKAN.md table calls the X99 "via WSL". Either huburght is
+not the X99, or the card was swapped. Settle that before trusting either
+table.)
+
+```
+$ uname -r                       6.6.87.2-microsoft-standard-WSL2 (Ubuntu 25.10, 12 cores, 47 GiB)
+$ lspci -nnk | grep -A1 -E '3D|VGA'
+41f3:00:00.0 3D controller [0302]: Microsoft Corporation Basic Render Driver [1414:008e]
+        Kernel driver in use: dxgkrnl
+$ /usr/lib/wsl/lib/nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv
+NVIDIA GeForce GTX 970, 560.94, 4096 MiB
+$ qemu-system-x86_64 --version
+QEMU emulator version 10.1.0 (Debian 1:10.1.0+ds-5ubuntu2.7)
+$ ls /dev/dri /dev/udmabuf       neither exists; /dev/dxg and /dev/kvm do
+$ /proc/config.gz                CONFIG_UDMABUF is not set; CONFIG_DRM_VIRTIO_GPU is not set
+$ ls /sys/kernel/iommu_groups    empty
+```
+
+Mesa is 25.2.8 and virglrenderer is 1.1.0. `virgl_render_server` is not
+installed: it ships in `virgl-server`, which is a candidate here but not
+installed. QEMU's `virtio-gpu-gl-pci` has `venus`, `blob`, `hostmem` and
+`max_hostmem`. It has no DRM native-context option, and QEMU is built without
+rutabaga, so gfxstream is out as well.
+
+`vulkaninfo` is not installed. A ctypes probe through `libvulkan.so.1` finds
+one device:
+
+```
+llvmpipe (LLVM 20.1.8, 256 bits) vendor=0x10005 type=CPU api=1.4.318
+  VK_KHR_external_memory_fd yes   VK_EXT_external_memory_dma_buf yes
+  VK_EXT_image_drm_format_modifier NO   VK_EXT_queue_family_foreign yes
+  VK_KHR_external_semaphore_fd NO   VK_KHR_external_fence_fd NO
+```
+
+Mesa's `dzn` (Vulkan on D3D12) is not built into Ubuntu's
+`mesa-vulkan-drivers`, so the GTX 970 has no Vulkan driver inside WSL.
+
+Paused QEMU (`-S`, 128M, no guest disk), killed after a few seconds:
+
+| `-display` / `-device` | Result |
+|---|---|
+| `egl-headless` + `virtio-gpu-gl-pci` | `egl: no drm render node available` |
+| `egl-headless,rendernode=/dev/dxg` + `virtio-gpu-gl-pci,blob=on,hostmem=256M,venus=on` | starts, but the process maps `libLLVM` and not `libd3d12`: llvmpipe |
+| the same, with `GALLIUM_DRIVER=d3d12` | `egl: EGL_MESA_image_dma_buf_export not supported` |
+| `none` + `virtio-gpu-pci,blob=on` | `need rutabaga or udmabuf for blob resources` |
+
+huburght is still useful for the CPU end of the work. The host tests drive
+the wire through `virtio_gpu_mock.ritz` and need no GPU. Venus on lavapipe
+is a possible CI target once a host has the render server. The
+drm-format-modifier gap above makes that a guess until it is tried.
+
+## bangerang
+
+A ThinkPad P16 Gen 2 (i7-13850HX, 28 threads, 61 GiB) on Ubuntu 26.04,
+kernel 7.0.0-44. huburght's key is not authorised there, so the
+`adele-bangerang` room ran the probe read-only and sent the output back.
+
+```
+$ lspci -nnk
+00:02.0 VGA [0300]: Intel Raptor Lake-S UHD Graphics [8086:a788]          driver i915
+01:00.0 VGA [0300]: NVIDIA AD104GLM [RTX 3500 Ada Generation Laptop GPU] [10de:27bb]  driver nvidia
+$ ls /dev/dri /dev/udmabuf       card1 card2 renderD128 renderD129, /dev/udmabuf (CONFIG_UDMABUF=y)
+$ qemu-system-x86_64 --version
+QEMU emulator version 10.2.1 (Debian 1:10.2.1+ds-1ubuntu3.1)
+$ vulkaninfo --summary
+GPU0  Intel(R) Graphics (RPL-S)                  INTEGRATED  Mesa 26.0.3 (ANV)   api 1.4.335
+GPU1  NVIDIA RTX 3500 Ada Generation Laptop GPU  DISCRETE    NVIDIA 580.178.04   api 1.4.312
+GPU2  llvmpipe (LLVM 21.1.8, 256 bits)           CPU         Mesa 26.0.3         api 1.4.335
+```
+
+Packages: `libvirglrenderer1` 1.2.0, `virgl-server` 1.2.0 (with
+`/usr/libexec/virgl_render_server`), `qemu-system-modules-opengl` 10.2.1,
+`nvidia-driver-580-open`, `mesa-vulkan-drivers` 26.0.3. The guest-side ICD
+`virtio_icd.json` (Mesa's Venus driver) ships on both hosts.
+
+The paused QEMU (`-display egl-headless`) stays up with both
+`virtio-gpu-gl-pci` and `virtio-gpu-gl-pci,blob=on,hostmem=256M,venus=on`.
+It opens `/dev/dri/renderD129` and maps `libEGL_nvidia`, `libvirglrenderer`
+1.10.0 and `libvulkan`. The only warning is QEMU's usual `svm` CPUID notice.
+
+Kernel 7.0 is past 6.13. Before 6.13, KVM could not map host GPU memory
+that has no `struct page` (non-refcounted `VM_PFNMAP` pages) into a guest.
+Venus needs that to map host-visible `VkDeviceMemory` through the hostmem
+BAR, and NVIDIA's memory is the case that used to fail.
+
+### VFIO on bangerang
+
+The IOMMU is on (23 groups, with no `intel_iommu=` on the command line).
+The RTX sits in group 13 with only its HDA function `01:00.1`. The iGPU is
+alone in group 0. Passthrough is still the wrong path:
+
+- both GPUs are in use by the host (`i915` and `nvidia_drm` hold them); a
+  passthrough means unbinding one, which is a host config change on a
+  shared gate machine;
+- Harland would then need a native driver for that exact GPU. For the RTX
+  that means NVIDIA's GSP firmware interface. For the iGPU it means an
+  i915/Xe-class driver. Each is a project the size of Harland's whole
+  display stack, and it ties Prism to one laptop;
+- laptop dGPUs bring vBIOS and reset problems, and Raptor Lake has no GVT-g;
+  SR-IOV on the iGPU needs an out-of-tree i915.
+
+Venus gives the same shader hardware through one stable, documented
+protocol, and it works under any QEMU host with a Vulkan driver.
+
+## What Harland needs
+
+### The device: virtio-gpu with 3D and blob
+
+Prism's driver speaks the eight 2D commands today
+(`src/backend/virtio_gpu_wire.ritz`), against a mock transport. Harland has
+the virtio PCI transport (`kernel/src/drivers/virtio/common.ritz`, used by
+blk, net and input) but no GPU device, and `drivers/display/mod.ritz` only
+mentions a virtio-gpu backend as future work. Venus adds:
+
+| Piece | What it is (virtio 1.2 §5.7, plus Linux's `virtio_gpu.h` for blob and context-init) |
+|---|---|
+| Feature bits | `VIRTIO_GPU_F_VIRGL` (0), `F_RESOURCE_BLOB` (3), `F_CONTEXT_INIT` (4); `F_EDID` (1) is optional |
+| Shared memory region | the virtio PCI capability type 8 (`VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`), shmid 1 "host visible". `common.ritz` parses cap types 1 to 5 today; this BAR is where host `VkDeviceMemory` and the Venus ring get mapped |
+| Capsets | `GET_CAPSET_INFO` 0x0108, `GET_CAPSET` 0x0109; find capset id 4 (`VIRTIO_GPU_CAPSET_VENUS`) and read its wire-format and protocol version |
+| Contexts | `CTX_CREATE` 0x0200 with the capset id in `context_init`, `CTX_DESTROY` 0x0201, `CTX_ATTACH_RESOURCE` 0x0202, `CTX_DETACH_RESOURCE` 0x0203 |
+| Submission | `SUBMIT_3D` 0x0207: an opaque command stream for the context. For Venus it carries the ring setup and the commands that bypass the ring |
+| Blobs | `RESOURCE_CREATE_BLOB` 0x010c (mem `HOST3D` 2, flags `USE_MAPPABLE`), `RESOURCE_MAP_BLOB` 0x0208 (returns an offset into the shared region), `RESOURCE_UNMAP_BLOB` 0x0209, `SET_SCANOUT_BLOB` 0x010d for presenting a guest-memory blob, `RESOURCE_ASSIGN_UUID` 0x010b if images are shared across contexts |
+| Fences | `VIRTIO_GPU_FLAG_FENCE` with a `fence_id`, plus `FLAG_INFO_RING_IDX` and the header's `ring_idx` (byte 20), completed through the used ring |
+
+The 24-byte header already in the wire module is right. Its `ctx_id`,
+`ring_idx` and `fence_id` fields just go unused today. The 3D commands
+`RESOURCE_CREATE_3D` and `TRANSFER_*_3D` belong to virgl. Venus does not
+need them.
+
+The GPU belongs to `prismd`, the way the scanout does in
+[ARCHITECTURE_V2.md](ARCHITECTURE_V2.md). Clients keep rendering into SHM
+until GPU grants are designed. That design is not part of this path.
+
+### The guest Vulkan driver: a Venus encoder in Ritz
+
+Venus is a serialisation of the Vulkan API itself, not a separate GPU ISA.
+Each `vkFoo` call is encoded as a command id, flags and its arguments, with
+handles replaced by guest-chosen object ids. Commands go into a ring in a
+mapped `HOST3D` blob, and `SUBMIT_3D` kicks the ring. The host's
+`virgl_render_server` decodes each command and calls the real driver.
+Mesa's C encoder (`src/virtio/venus-protocol/vn_protocol_driver_*.h`) is
+generated from `vk.xml` plus the `VK_MESA_venus_protocol` XML in the
+venus-protocol repository.
+
+The Ritz driver should be generated the same way. A tool beside
+`tools/gen_cube_spirv.py` reads those XMLs and writes Ritz encoders, for the
+subset a triangle needs first: about forty commands (instance, physical
+device, device, queue, memory, buffer, image, image view, shader module,
+pipeline layout, graphics pipeline, render pass, framebuffer, command pool
+and buffer, the recording commands, submit, fence). `gpu/vk_types.ritz`
+already pins the Vulkan 1.0 structs. Those structs become the encoder's
+input, and the `Gpu` interface in `gpu/renderer.ritz` gains a Venus device
+next to the software device. The shaders are the SPIR-V modules Prism
+already ships; the host driver compiles them.
+
+The alternatives are worse fits. Porting Mesa's C Venus driver to Harland
+means hosting Mesa's winsys in a freestanding OS, and it breaks the
+"no concessions" rule. virgl only gives OpenGL with TGSI shaders. gfxstream
+needs rutabaga, which neither QEMU has. DRM native contexts need a
+per-vendor kernel protocol (amdgpu, msm, Intel) and so tie Harland to one
+host GPU again.
+
+### The gate
+
+A Venus gate runs only on a host like bangerang: a render node, udmabuf,
+`virgl-server`, QEMU 10.2 or later, and kernel 6.13 or later. The
+QEMU line is:
+
+```
+qemu-system-x86_64 -machine q35,accel=kvm -m 2G \
+  -object memory-backend-memfd,id=mem,size=2G,share=on -machine memory-backend=mem \
+  -display egl-headless,rendernode=/dev/dri/renderD128 \
+  -device virtio-gpu-gl-pci,blob=on,hostmem=1G,venus=on ...
+```
+
+Shared memfd guest RAM lets QEMU turn guest-memory blobs into dma-bufs
+through udmabuf, which `SET_SCANOUT_BLOB` needs. `rendernode` and
+`VK_LOADER_DRIVERS_SELECT` pin the GPU (`renderD128` is
+the Intel UHD on bangerang; ANV is the Venus reference host driver). Run it
+with NVIDIA as well before claiming the result works on any GPU. huburght
+keeps the host tests and the CPU gates.
+
+## Cards
+
+Filed in AGAST, in dependency order:
+
+| Card | AGAST | Depends on |
+|---|---|---|
+| Venus Linux-guest smoke on bangerang: `vulkaninfo` and `vkcube` in a small Linux guest, on ANV and on NVIDIA, with rz's go-ahead for the memory | #5820 | — |
+| Harland virtio-gpu device: PCI probe, feature negotiation, control queue and the shared-memory capability; Prism's 2D wire on the real virtqueue | #5821 | — |
+| virtio-gpu 3D and blob wire: capsets, `CTX_CREATE` with context-init, attach, `SUBMIT_3D`, blob create, map and unmap, fences; the mock device learns them | #5822 | #5821 |
+| Venus encoder in Ritz, generated from `vk.xml` and venus-protocol, with the ring | #5823 | #5822 |
+| First triangle on the GPU: the `prism_vk` cube through Venus under QEMU on bangerang, read back and compared with the goldens | #5824 | #5820, #5823 |
+| Compositor on the GPU: `prismd` composites surfaces as textured quads and presents with `SET_SCANOUT_BLOB` | #5825 | #5824 |
+| DOOM blit on the GPU: DOOM's frame uploaded as a texture and scaled by the GPU | #5826 | #5825 |
