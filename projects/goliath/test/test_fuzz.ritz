@@ -9,6 +9,7 @@
 
 import ritzlib.result { Result }
 import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.endian { endian_write_u16_le, endian_write_u64_le }
 import goliath.format { Hash256 }
 import goliath.ref { Ref, Codec, HASH_ALG_BLAKE2B, ref_decode, place_decode, edge_decode }
 import goliath.chunk { chunk_decode }
@@ -16,6 +17,7 @@ import goliath.record { record_check, record_decode, extent_key_decode }
 import goliath.node { decode_node, decode_node_header }
 import goliath.uberblock { uberblock_decode }
 import goliath.label { label_decode, label_verify }
+import goliath.inode { INODE_HEADER_SIZE, INLINE_MAX, inode_decode, inode_inline, inode_key_decode }
 import test.support.fuzz { fuzz_next, fuzz_fill, fuzz_fill_all_ones }
 
 const SEED: u64 = 0x9E3779B97F4A7C15
@@ -25,6 +27,7 @@ const RECORD_FUZZ_ROUNDS: i64 = 1000
 const NODE_FUZZ_ROUNDS: i64 = 128
 const UBERBLOCK_FUZZ_ROUNDS: i64 = 64
 const LABEL_FUZZ_ROUNDS: i64 = 64
+const INODE_FUZZ_ROUNDS: i64 = 1000
 
 fn random_ref(state: @&u64) -> Ref
     var hb: [32]u8
@@ -237,6 +240,60 @@ fn test_fuzz_label_never_traps() -> i32
     match label_decode(@buf)
         Ok(_) =>
             assert false, "an all-ones label is not one"
+        Err(_) =>
+            pass
+    0
+
+# Make a random header plausible: a known type, reserved bytes and flags
+# zero, permission bits only, inline, and a size that is its inline length.
+# The decoder must then accept it, so the rounds reach the accepting path.
+fn make_plausible(item: [u8], kind_pick: u64)
+    let inline_len: i64 = item.len - INODE_HEADER_SIZE
+    item[0] = (kind_pick % 3 + 1) as u8
+    item[1] = 0
+    endian_write_u16_le(item, 2, inline_len as u16)
+    item[5] = item[5] & 0x0F
+    item[6] = 0
+    item[7] = 0
+    for i in 20..32
+        item[i] = 0
+    endian_write_u64_le(item, 32, inline_len as u64)
+
+[[test]]
+fn test_fuzz_inode_never_traps() -> i32
+    var state: u64 = SEED + 7
+    let cap: i64 = INODE_HEADER_SIZE + INLINE_MAX + 8
+    var buf: Vec<u8> = vec_zeroed<u8>(cap)
+    var accepted: i64 = 0
+    for round in 0..INODE_FUZZ_ROUNDS
+        let len: i64 = (fuzz_next(@&state) % (cap as u64 + 1)) as i64
+        fill_prefix(@&buf, len, @&state)
+        let plausible: bool = (fuzz_next(@&state) & 1) == 0
+        let fits: bool = len >= INODE_HEADER_SIZE and len <= INODE_HEADER_SIZE + INLINE_MAX
+        if plausible and fits
+            make_plausible(buf[0..len], fuzz_next(@&state))
+        match inode_decode(buf[0..len])
+            Ok(node) =>
+                accepted += 1
+                match inode_inline(buf[0..len])
+                    Ok(view) =>
+                        assert view.len == len - INODE_HEADER_SIZE, "the inline bytes are the rest"
+                        assert node.size == view.len as u64, "an inline file's size is its view"
+                    Err(_) =>
+                        assert false, "an accepted item has an inline view"
+            Err(_) =>
+                assert not (plausible and fits), "a plausible header decodes"
+        match inode_key_decode(buf[0..(len % 33)])
+            Ok(_) =>
+                pass
+            Err(_) =>
+                pass
+    assert accepted > 0, "some rounds reach the accepting path"
+    let whole: [u8] = buf[0..cap]
+    fuzz_fill_all_ones(whole)
+    match inode_decode(buf[0..INODE_HEADER_SIZE])
+        Ok(_) =>
+            assert false, "type 255 is no inode"
         Err(_) =>
             pass
     0

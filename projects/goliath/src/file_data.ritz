@@ -1,0 +1,224 @@
+# file_data: create, read, write and truncate a file held inline in its
+# Inode item (docs/GOLIATH2_FORMAT.md 7)
+#
+# Each operation reads the Inode item from the open group, builds the new
+# item and stores it in the same group, so the next commit makes it
+# durable and a crash before that loses it whole. A file stays inline while
+# it is at most INLINE_MAX bytes; an operation that would grow it past that
+# is refused with NeedsRecords and changes nothing, because records are not
+# written yet.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import goliath.format { FormatError }
+import goliath.tree { NodeStore }
+import goliath.txg { Groups, Space, RootSink, TxgError }
+import goliath.inode {
+    Inode, InodeKind, INLINE_MAX, INODE_HEADER_SIZE, inode_item_size, inode_decode,
+    inode_key_encode
+}
+
+# Why a file operation did not complete.
+pub enum FileError
+    NotFound(u64)           # no inode with this number
+    Exists(u64)             # create: the number is taken
+    NotAFile(u64)           # the inode is a directory or a symbolic link
+    NeedsRecords            # the file would pass INLINE_MAX bytes
+    Format(FormatError)     # the stored item, or the one to store, is not an Inode
+    Txg(TxgError)
+
+# When a change happened and the dataset change stamp it takes.
+pub struct Stamp
+    time_ns: i64
+    change: u64
+
+# Who owns a new file and its permission bits.
+pub struct Owner
+    mode: u32
+    uid: u32
+    gid: u32
+
+fn key_of(ino: u64) -> Result<[17]u8, FileError>
+    var key: [17]u8 = [0; 17]
+    match inode_key_encode(ino, @key)
+        Ok(_) => Ok(key)
+        Err(e) => Err(FileError.Format(e))
+
+# An Inode item as stored, and the inode it decodes to.
+struct Loaded
+    node: Inode
+    item: Vec<u8>
+
+impl Loaded
+    # The inline bytes: the item past its header, which decoding checked.
+    fn data(self: @Loaded) -> [u8]
+        self.item[INODE_HEADER_SIZE..self.item.len()]
+
+fn load<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    ino: u64,
+) -> Result<Loaded, FileError>
+    let key: [17]u8 = key_of(ino)?
+    let item: Vec<u8> = match g.get(@key)
+        Ok(found) =>
+            match found
+                Some(v) => v
+                None => return Err(FileError.NotFound(ino))
+        Err(e) => return Err(FileError.Txg(e))
+    let node: Inode = match inode_decode(item[0..item.len()])
+        Ok(n) => n
+        Err(e) => return Err(FileError.Format(e))
+    Ok(Loaded { node: node, item: item })
+
+# Inode `ino`, refused unless it is a regular file.
+fn load_file<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    ino: u64,
+) -> Result<Loaded, FileError>
+    let loaded: Loaded = load(g, ino)?
+    match loaded.node.kind
+        File => Ok(loaded)
+        Directory | Symlink => Err(FileError.NotAFile(ino))
+
+# Encode `node` over `data` and store it as inode `ino`'s item in the open
+# group.
+fn store<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    ino: u64,
+    node: @Inode,
+    data: [u8],
+) -> Result<(), FileError>
+    var item: Vec<u8> = vec_zeroed<u8>(inode_item_size(data.len))
+    let bytes: [u8] = item[0..item.len()]
+    match node.encode(data, bytes)
+        Ok(_) => pass
+        Err(e) => return Err(FileError.Format(e))
+    let key: [17]u8 = key_of(ino)?
+    match g.insert(@key, bytes)
+        Ok(_) => Ok(())
+        Err(e) => Err(FileError.Txg(e))
+
+# The file's bytes resized to `size`: the first `size` of `old`, then
+# zeros. `size` is at most INLINE_MAX.
+fn resized(old: [u8], size: i64) -> Vec<u8>
+    var data: Vec<u8> = vec_zeroed<u8>(size)
+    let keep: i64 = if old.len < size then old.len else size
+    for i in 0..keep
+        data.set(i, old[i])
+    data
+
+fn touched(node: @&Inode, size: i64, at: Stamp)
+    node.size = size as u64
+    node.bytes_used = size as u64
+    node.mtime_ns = at.time_ns
+    node.ctime_ns = at.time_ns
+    node.change = at.change
+
+# Create an empty regular file as inode `ino` in the open group, owned by
+# `owner`, with one link. Refuses a number already in use.
+pub fn file_create<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    ino: u64,
+    owner: @Owner,
+    at: Stamp,
+) -> Result<Inode, FileError>
+    match load(g, ino)
+        Ok(_) => return Err(FileError.Exists(ino))
+        Err(e) =>
+            match e
+                NotFound(_) => pass
+                _ => return Err(e)
+    let node: Inode = Inode {
+        kind: InodeKind.File,
+        mode: owner.mode,
+        uid: owner.uid,
+        gid: owner.gid,
+        links: 1,
+        flags: 0,
+        record_size: 0,
+        size: 0,
+        bytes_used: 0,
+        atime_ns: at.time_ns,
+        mtime_ns: at.time_ns,
+        ctime_ns: at.time_ns,
+        btime_ns: at.time_ns,
+        change: at.change,
+        parent: 0,
+    }
+    let none: Vec<u8> = vec_zeroed<u8>(0)
+    let empty: [u8] = none[0..0]
+    store(g, ino, @node, empty)?
+    Ok(node)
+
+# Inode `ino` as the open group sees it.
+pub fn file_stat<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    ino: u64,
+) -> Result<Inode, FileError>
+    let loaded: Loaded = load(g, ino)?
+    Ok(loaded.node)
+
+# Copy the file's bytes from `off` into `out`; the count copied, which is
+# short at the end of the file and zero at or past it.
+pub fn file_read<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    ino: u64,
+    off: u64,
+    out: [u8],
+) -> Result<i64, FileError>
+    let loaded: Loaded = load_file(g, ino)?
+    let data: [u8] = loaded.data()
+    if off >= data.len as u64
+        return Ok(0)
+    let from: i64 = off as i64
+    let left: i64 = data.len - from
+    let n: i64 = if out.len < left then out.len else left
+    for i in 0..n
+        out[i] = data[from + i]
+    Ok(n)
+
+# Write `bytes` at `off`. A gap between the old end and `off` reads as
+# zeros. Refuses with NeedsRecords, changing nothing, when the file would
+# pass INLINE_MAX bytes. An empty write changes nothing.
+pub fn file_write<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    ino: u64,
+    off: u64,
+    bytes: [u8],
+    at: Stamp,
+) -> Result<(), FileError>
+    let loaded: Loaded = load_file(g, ino)?
+    if bytes.len == 0
+        return Ok(())
+    if off > INLINE_MAX as u64 or bytes.len > INLINE_MAX - off as i64
+        return Err(FileError.NeedsRecords)
+    let start: i64 = off as i64
+    let end: i64 = start + bytes.len
+    var node: Inode = loaded.node
+    let old: [u8] = loaded.data()
+    let size: i64 = if old.len > end then old.len else end
+    var data: Vec<u8> = resized(old, size)
+    for i in 0..bytes.len
+        data.set(start + i, bytes[i])
+    touched(@&node, size, at)
+    let view: [u8] = data[0..data.len()]
+    store(g, ino, @node, view)
+
+# Set the file's size to `size`: cut the bytes past it, or add zeros up to
+# it. Refuses with NeedsRecords, changing nothing, past INLINE_MAX.
+pub fn file_truncate<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    ino: u64,
+    size: u64,
+    at: Stamp,
+) -> Result<(), FileError>
+    let loaded: Loaded = load_file(g, ino)?
+    if size > INLINE_MAX as u64
+        return Err(FileError.NeedsRecords)
+    var node: Inode = loaded.node
+    let old: [u8] = loaded.data()
+    let data: Vec<u8> = resized(old, size as i64)
+    touched(@&node, size as i64, at)
+    let view: [u8] = data[0..data.len()]
+    store(g, ino, @node, view)

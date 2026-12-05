@@ -1,0 +1,458 @@
+# Files held inline in their Inode item, over the transaction groups and
+# the simulated device (docs/GOLIATH2_FORMAT.md sections 7 and 8).
+#
+# What a commit made durable is read back from a copy of the device opened
+# again at its newest verified uberblock, never from the Groups in memory.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import cryptosec.hash { HashId }
+import goliath.node { TreeKind }
+import goliath.txg { Groups, Committed, groups_create, groups_open }
+import goliath.inode { Inode, InodeKind, INLINE_MAX, inode_key_encode }
+import goliath.file_data {
+    FileError, Stamp, Owner, file_create, file_stat, file_read, file_write, file_truncate
+}
+import test.support.tree_disk {
+    TreeDisk, TableSpace, tree_disk_new, table_space, table_space_from, newest_root, disk_end
+}
+
+const INO: u64 = 7
+
+fn volume() -> Groups<TreeDisk, TableSpace>
+    groups_create(tree_disk_new(), table_space(disk_end()), TreeKind.Dataset, HashId.Blake3)
+
+fn owner() -> Owner
+    Owner { mode: 0x1A4, uid: 1000, gid: 100 }
+
+fn at(n: i64) -> Stamp
+    Stamp { time_ns: n * 1000, change: n as u64 }
+
+fn bytes_of(len: i64, seed: i64) -> Vec<u8>
+    var v: Vec<u8> = vec_zeroed<u8>(len)
+    for i in 0..len
+        v.set(i, ((i * 13 + seed) % 251 + 1) as u8)
+    v
+
+[[test_helper]]
+fn created(g: @&Groups<TreeDisk, TableSpace>, ino: u64)
+    match file_create(g, ino, @owner(), at(1))
+        Ok(node) =>
+            assert node.size == 0, "a new file is empty"
+            assert node.links == 1, "one link"
+        Err(_) =>
+            assert false, "create"
+
+[[test_helper]]
+fn wrote(g: @&Groups<TreeDisk, TableSpace>, off: u64, data: @Vec<u8>, n: i64)
+    let bytes: [u8] = data[0..data.len()]
+    match file_write(g, INO, off, bytes, at(n))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+
+[[test_helper]]
+fn committed(g: @&Groups<TreeDisk, TableSpace>)
+    match g.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "commit"
+
+# The whole of file `ino`, read through a buffer larger than any inline file.
+[[test_helper]]
+fn contents(g: @&Groups<TreeDisk, TableSpace>, ino: u64) -> Vec<u8>
+    var buf: Vec<u8> = vec_zeroed<u8>(INLINE_MAX + 16)
+    let into: [u8] = buf[0..buf.len()]
+    match file_read(g, ino, 0, into)
+        Ok(n) => buf.slice(0, n)
+        Err(_) =>
+            assert false, "read"
+            buf.slice(0, 0)
+
+[[test_helper]]
+fn size_of(g: @&Groups<TreeDisk, TableSpace>, ino: u64) -> u64
+    match file_stat(g, ino)
+        Ok(node) => node.size
+        Err(_) =>
+            assert false, "stat"
+            0
+
+[[test_helper]]
+fn same(a: @Vec<u8>, b: @Vec<u8>)
+    assert a.len() == b.len(), "the same length"
+    for i in 0..a.len()
+        assert a.get(i) == b.get(i), "the same bytes"
+
+# A copy of `g`'s device, as it stands, opened at its newest verified
+# uberblock: what a mount after a crash finds.
+[[test_helper]]
+fn remounted(g: @&Groups<TreeDisk, TableSpace>) -> Groups<TreeDisk, TableSpace>
+    var disk: TreeDisk = tree_disk_new()
+    let n: i64 = disk.dev.byte_count()
+    for b in 0..n
+        disk.dev.cache.set(b, g.device().dev.cache.get(b))
+        disk.dev.media.set(b, g.device().dev.cache.get(b))
+    let space: TableSpace = table_space_from(g.space().next, disk_end())
+    let last: Committed = match newest_root(@&disk)
+        Some(c) => c
+        None =>
+            assert false, "an uberblock verifies"
+            return volume()
+    match groups_open(disk, space, TreeKind.Dataset, HashId.Blake3, last)
+        Ok(opened) => opened
+        Err(_) =>
+            assert false, "the committed root opens"
+            volume()
+
+[[test]]
+fn test_file_data_roundtrips_across_commit_and_reopen() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let data: Vec<u8> = bytes_of(1000, 3)
+    wrote(@&g, 0, @data, 2)
+    committed(@&g)
+    var again = remounted(@&g)
+    let got: Vec<u8> = contents(@&again, INO)
+    same(@got, @data)
+    match file_stat(@&again, INO)
+        Ok(node) =>
+            assert node.kind == InodeKind.File, "a regular file"
+            assert node.size == 1000, "size"
+            assert node.bytes_used == 1000, "bytes used"
+            assert node.mode == 0x1A4, "mode"
+            assert node.uid == 1000, "uid"
+            assert node.gid == 100, "gid"
+            assert node.btime_ns == 1000, "birth time is the create's"
+            assert node.mtime_ns == 2000, "modify time is the write's"
+            assert node.change == 2, "the write's change stamp"
+        Err(_) =>
+            assert false, "stat"
+    0
+
+[[test]]
+fn test_file_data_write_at_offset_overwrites_in_place() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let first: Vec<u8> = bytes_of(100, 1)
+    wrote(@&g, 0, @first, 2)
+    let patch: Vec<u8> = bytes_of(10, 99)
+    wrote(@&g, 40, @patch, 3)
+    let got: Vec<u8> = contents(@&g, INO)
+    assert got.len() == 100, "an overwrite inside the file keeps its size"
+    for i in 0..100
+        let want: u8 = if i >= 40 and i < 50 then patch.get(i - 40) else first.get(i)
+        assert got.get(i) == want, "the patch lands at its offset"
+    let tail: Vec<u8> = bytes_of(30, 7)
+    wrote(@&g, 90, @tail, 4)
+    assert size_of(@&g, INO) == 120, "a write past the end grows the file"
+    0
+
+[[test]]
+fn test_file_data_write_past_the_end_fills_the_gap_with_zeros() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let head: Vec<u8> = bytes_of(10, 5)
+    wrote(@&g, 0, @head, 2)
+    let far: Vec<u8> = bytes_of(5, 9)
+    wrote(@&g, 2000, @far, 3)
+    committed(@&g)
+    var again = remounted(@&g)
+    let got: Vec<u8> = contents(@&again, INO)
+    assert got.len() == 2005, "the file ends at the far write"
+    for i in 0..10
+        assert got.get(i) == head.get(i), "the head"
+    for i in 10..2000
+        assert got.get(i) == 0, "the gap reads as zeros"
+    for i in 0..5
+        assert got.get(2000 + i) == far.get(i), "the far write"
+    0
+
+[[test]]
+fn test_file_data_truncate_cuts_then_zero_extends() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let data: Vec<u8> = bytes_of(500, 11)
+    wrote(@&g, 0, @data, 2)
+    match file_truncate(@&g, INO, 100, at(3))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "truncate down"
+    match file_truncate(@&g, INO, 300, at(4))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "truncate up"
+    committed(@&g)
+    var again = remounted(@&g)
+    let got: Vec<u8> = contents(@&again, INO)
+    assert got.len() == 300, "the new size"
+    for i in 0..100
+        assert got.get(i) == data.get(i), "the bytes before the cut"
+    for i in 100..300
+        assert got.get(i) == 0, "bytes cut off do not come back"
+    match file_truncate(@&again, INO, 0, at(5))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "truncate to zero"
+    assert size_of(@&again, INO) == 0, "empty"
+    0
+
+[[test]]
+fn test_file_data_holds_exactly_the_inline_limit() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let full: Vec<u8> = bytes_of(INLINE_MAX, 17)
+    wrote(@&g, 0, @full, 2)
+    committed(@&g)
+    var again = remounted(@&g)
+    let got: Vec<u8> = contents(@&again, INO)
+    same(@got, @full)
+    0
+
+[[test_helper]]
+fn needs_records(r: Result<(), FileError>)
+    match r
+        Ok(_) =>
+            assert false, "the file would pass the inline limit"
+        Err(e) =>
+            match e
+                NeedsRecords => pass
+                _ =>
+                    assert false, "NeedsRecords"
+
+[[test]]
+fn test_file_data_refuses_a_byte_past_the_inline_limit_and_changes_nothing() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let full: Vec<u8> = bytes_of(INLINE_MAX, 17)
+    wrote(@&g, 0, @full, 2)
+    let one_vec: Vec<u8> = bytes_of(1, 4)
+    let one: [u8] = one_vec[0..1]
+    needs_records(file_write(@&g, INO, INLINE_MAX as u64, one, at(3)))
+    let over_vec: Vec<u8> = bytes_of(INLINE_MAX + 1, 4)
+    let over: [u8] = over_vec[0..over_vec.len()]
+    needs_records(file_write(@&g, INO, 0, over, at(3)))
+    needs_records(file_write(@&g, INO, 0xFFFFFFFFFFFFFFFF, one, at(3)))
+    needs_records(file_truncate(@&g, INO, (INLINE_MAX + 1) as u64, at(3)))
+    let got: Vec<u8> = contents(@&g, INO)
+    same(@got, @full)
+    match file_stat(@&g, INO)
+        Ok(node) =>
+            assert node.change == 2, "a refused write takes no change stamp"
+        Err(_) =>
+            assert false, "stat"
+    0
+
+[[test]]
+fn test_file_data_names_a_missing_and_a_taken_inode() -> i32
+    var g = volume()
+    var buf: [8]u8 = [0; 8]
+    match file_read(@&g, INO, 0, @buf)
+        Ok(_) =>
+            assert false, "no inode 7 yet"
+        Err(e) =>
+            match e
+                NotFound(ino) =>
+                    assert ino == INO, "names the inode"
+                _ =>
+                    assert false, "NotFound"
+    created(@&g, INO)
+    match file_create(@&g, INO, @owner(), at(2))
+        Ok(_) =>
+            assert false, "inode 7 is taken"
+        Err(e) =>
+            match e
+                Exists(ino) =>
+                    assert ino == INO, "names the inode"
+                _ =>
+                    assert false, "Exists"
+    0
+
+[[test]]
+fn test_file_data_read_past_the_end_is_empty_and_a_short_buffer_is_filled() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let data: Vec<u8> = bytes_of(50, 2)
+    wrote(@&g, 0, @data, 2)
+    var small: [8]u8 = [0; 8]
+    match file_read(@&g, INO, 45, @small)
+        Ok(n) =>
+            assert n == 5, "the five bytes left"
+            for i in 0..5
+                assert small[i] == data.get(45 + i), "from the offset"
+        Err(_) =>
+            assert false, "read"
+    match file_read(@&g, INO, 50, @small)
+        Ok(n) =>
+            assert n == 0, "nothing at the end"
+        Err(_) =>
+            assert false, "read at the end"
+    match file_read(@&g, INO, 0xFFFFFFFFFFFFFFFF, @small)
+        Ok(n) =>
+            assert n == 0, "nothing far past the end"
+        Err(_) =>
+            assert false, "read far past the end"
+    match file_read(@&g, INO, 0, @small)
+        Ok(n) =>
+            assert n == 8, "a buffer shorter than the file fills"
+        Err(_) =>
+            assert false, "read"
+    0
+
+[[test]]
+fn test_file_data_crash_before_commit_loses_only_the_uncommitted_write() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let first: Vec<u8> = bytes_of(300, 21)
+    wrote(@&g, 0, @first, 2)
+    committed(@&g)
+    let second: Vec<u8> = bytes_of(600, 22)
+    wrote(@&g, 100, @second, 3)
+    assert size_of(@&g, INO) == 700, "the open group sees the write"
+    g.device().dev.power_loss()
+    var again = remounted(@&g)
+    let got: Vec<u8> = contents(@&again, INO)
+    same(@got, @first)
+    0
+
+[[test]]
+fn test_file_data_crash_inside_a_sync_keeps_the_last_committed_file() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let first: Vec<u8> = bytes_of(2000, 31)
+    wrote(@&g, 0, @first, 2)
+    committed(@&g)
+    let second: Vec<u8> = bytes_of(3000, 32)
+    wrote(@&g, 0, @second, 3)
+    match g.quiesce()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "quiesce"
+    g.device().dev.set_write_budget(2)
+    match g.sync()
+        Ok(_) =>
+            assert false, "the device ran out of writes"
+        Err(_) => pass
+    g.device().dev.set_write_budget(-1)
+    g.device().dev.power_loss()
+    var again = remounted(@&g)
+    let got: Vec<u8> = contents(@&again, INO)
+    same(@got, @first)
+    0
+
+[[test_helper]]
+fn not_a_file(r: Result<(), FileError>)
+    match r
+        Ok(_) =>
+            assert false, "a directory is not a file"
+        Err(e) =>
+            match e
+                NotAFile(ino) =>
+                    assert ino == INO, "names the inode"
+                _ =>
+                    assert false, "NotAFile"
+
+[[test]]
+fn test_file_data_refuses_file_operations_on_a_directory() -> i32
+    var g = volume()
+    let dir: Inode = Inode {
+        kind: InodeKind.Directory,
+        mode: 0x1ED,
+        uid: 0,
+        gid: 0,
+        links: 2,
+        flags: 0,
+        record_size: 0,
+        size: 0,
+        bytes_used: 0,
+        atime_ns: 0,
+        mtime_ns: 0,
+        ctime_ns: 0,
+        btime_ns: 0,
+        change: 1,
+        parent: 1,
+    }
+    var item: [96]u8 = [0; 96]
+    var key: [17]u8 = [0; 17]
+    let none: Vec<u8> = vec_zeroed<u8>(0)
+    match dir.encode(none[0..0], @item)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "encode"
+    match inode_key_encode(INO, @key)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "key"
+    match g.insert(@key, @item)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "insert"
+    let one_vec: Vec<u8> = bytes_of(1, 1)
+    let one: [u8] = one_vec[0..1]
+    not_a_file(file_write(@&g, INO, 0, one, at(2)))
+    not_a_file(file_truncate(@&g, INO, 0, at(2)))
+    var buf: [4]u8 = [0; 4]
+    match file_read(@&g, INO, 0, @buf)
+        Ok(_) =>
+            assert false, "a directory is not read as a file"
+        Err(e) =>
+            match e
+                NotAFile(_) => pass
+                _ =>
+                    assert false, "NotAFile"
+    match file_stat(@&g, INO)
+        Ok(node) =>
+            assert node.kind == InodeKind.Directory, "stat reads any inode"
+        Err(_) =>
+            assert false, "stat"
+    0
+
+[[test]]
+fn test_file_data_names_a_stored_item_that_is_not_an_inode() -> i32
+    var g = volume()
+    var key: [17]u8 = [0; 17]
+    match inode_key_encode(INO, @key)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "key"
+    var junk: [40]u8 = [0xFF; 40]
+    match g.insert(@key, @junk)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "insert"
+    var buf: [4]u8 = [0; 4]
+    match file_read(@&g, INO, 0, @buf)
+        Ok(_) =>
+            assert false, "40 bytes of 0xFF are no inode"
+        Err(e) =>
+            match e
+                Format(fe) =>
+                    match fe
+                        Short => pass
+                        _ =>
+                            assert false, "shorter than a header"
+                _ =>
+                    assert false, "Format"
+    0
+
+[[test]]
+fn test_file_data_create_refuses_a_mode_outside_the_permission_bits() -> i32
+    var g = volume()
+    let bad: Owner = Owner { mode: 0x8000, uid: 0, gid: 0 }
+    match file_create(@&g, INO, @bad, at(1))
+        Ok(_) =>
+            assert false, "a type bit in the mode"
+        Err(e) =>
+            match e
+                Format(fe) =>
+                    match fe
+                        Reserved => pass
+                        _ =>
+                            assert false, "Reserved"
+                _ =>
+                    assert false, "Format"
+    match file_stat(@&g, INO)
+        Ok(_) =>
+            assert false, "nothing was created"
+        Err(_) => pass
+    0
