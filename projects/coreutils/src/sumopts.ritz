@@ -1,0 +1,244 @@
+# sumopts: the command line of sha256sum, b2sum and md5sum, read and
+# refused as GNU's digest programs read and refuse it.
+
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import cryptosec.blake2 { BLAKE2B_MAX_DIGEST }
+import coreutils.gnu_args { CommandLine, FlagDef, FlagError, FlagHit, gnu_usage_error }
+import coreutils.quote { push_quoted }
+
+pub const BITS_PER_BYTE: i64 = 8
+const SHA256_BYTES: i64 = 32
+const MD5_BYTES: i64 = 16
+const FLAG_BINARY: i64 = 0
+const FLAG_CHECK: i64 = 1
+const FLAG_TAG: i64 = 2
+const FLAG_TEXT: i64 = 3
+const FLAG_ZERO: i64 = 4
+const FLAG_IGNORE_MISSING: i64 = 5
+const FLAG_QUIET: i64 = 6
+const FLAG_STATUS: i64 = 7
+const FLAG_STRICT: i64 = 8
+const FLAG_WARN: i64 = 9
+const FLAG_LENGTH: i64 = 10
+# The flags every tool takes; b2sum also takes the last, -l.
+pub const COMMON_FLAGS: i64 = 10
+
+# Indexed by the FLAG_ constants.
+pub const SUM_FLAGS: [11]FlagDef = [
+    FlagDef { short: 'b', long: "binary", takes_value: false },
+    FlagDef { short: 'c', long: "check", takes_value: false },
+    FlagDef { short: 0, long: "tag", takes_value: false },
+    FlagDef { short: 't', long: "text", takes_value: false },
+    FlagDef { short: 'z', long: "zero", takes_value: false },
+    FlagDef { short: 0, long: "ignore-missing", takes_value: false },
+    FlagDef { short: 0, long: "quiet", takes_value: false },
+    FlagDef { short: 0, long: "status", takes_value: false },
+    FlagDef { short: 0, long: "strict", takes_value: false },
+    FlagDef { short: 'w', long: "warn", takes_value: false },
+    FlagDef { short: 'l', long: "length", takes_value: true }
+]
+
+# Which program is running, and so which hash.
+pub enum SumAlgo
+    Sha256Sum
+    B2Sum
+    Md5Sum
+
+impl SumAlgo
+    # The program's name, as its messages give it.
+    pub fn tool(self: SumAlgo) -> StrView
+        match self
+            Sha256Sum => "sha256sum"
+            B2Sum => "b2sum"
+            Md5Sum => "md5sum"
+
+    # The hash's name in a --tag line and in check-mode warnings.
+    pub fn tag(self: SumAlgo) -> StrView
+        match self
+            Sha256Sum => "SHA256"
+            B2Sum => "BLAKE2b"
+            Md5Sum => "MD5"
+
+    # The digest length in bytes when -l does not shorten it.
+    pub fn full_len(self: SumAlgo) -> i64
+        match self
+            Sha256Sum => SHA256_BYTES
+            B2Sum => BLAKE2B_MAX_DIGEST
+            Md5Sum => MD5_BYTES
+
+    pub fn is_b2(self: SumAlgo) -> bool
+        match self
+            B2Sum => true
+            _ => false
+
+    pub fn usage(self: SumAlgo) -> String
+        let tool: StrView = self.tool()
+        let tag: StrView = self.tag()
+        var out: String = string_new()
+        format_into(@&out, "usage: {tool} [OPTION]... [FILE]...\nPrint or check {tag} checksums.\n")
+        format_into(@&out, "  -b, --binary  -t, --text  --tag  -z, --zero  -c, --check\n")
+        format_into(@&out, "  --ignore-missing  --quiet  --status  --strict  -w, --warn\n")
+        if self.is_b2()
+            out.push_str("  -l, --length=BITS  a digest of BITS bits, a multiple of 8\n")
+        out
+
+# How -b and -t left the line form; the last one given wins.
+pub enum Mode
+    Unset
+    Binary
+    Text
+
+# What check mode reports; the last of --quiet, --status and -w wins.
+pub enum Verbosity
+    Normal
+    Quiet       # only failures
+    Status      # nothing on stdout; the exit status says it
+    Warn        # also each improperly formatted line
+
+impl Verbosity
+    pub fn shows_ok(self: Verbosity) -> bool
+        match self
+            Normal => true
+            Warn => true
+            _ => false
+
+    pub fn shows_failures(self: Verbosity) -> bool
+        match self
+            Status => false
+            _ => true
+
+    pub fn warns_each_line(self: Verbosity) -> bool
+        match self
+            Warn => true
+            _ => false
+
+pub struct SumOptions
+    algo: SumAlgo
+    digest_len: i64             # bytes
+    length_given: bool          # -l fixed the length check lines must have
+    check: bool
+    mode: Mode
+    tag: bool
+    zero: bool
+    ignore_missing: bool
+    strict: bool
+    verbosity: Verbosity
+
+# Why a command line was refused. The views are argv's.
+pub enum SumUsage
+    Flags(FlagError)
+    Length(StrView)             # -l given no number of bits
+    LengthNotByte(StrView)      # -l given bits that are not whole bytes
+    Conflict(StrView)           # GNU's sentence for flags that don't go together
+    CheckOnly(StrView)          # a check-mode flag, given without -c
+
+impl SumUsage
+    pub fn describe(self: SumUsage, tool: StrView) -> String
+        match self
+            Flags(e) => e.describe(tool)
+            Length(text) => length_error(tool, text, false)
+            LengthNotByte(text) => length_error(tool, text, true)
+            Conflict(why) => gnu_usage_error(tool, why)
+            CheckOnly(name) =>
+                var why: String = string_new()
+                format_into(@&why, "the --{name} option is meaningful only ")
+                why.push_str("when verifying checksums")
+                gnu_usage_error(tool, why.as_view())
+
+fn length_error(tool: StrView, text: StrView, not_byte: bool) -> String
+    var out: String = string_new()
+    format_into(@&out, "{tool}: invalid length: ")
+    push_quoted(@&out, text)
+    out.push('\n')
+    if not_byte
+        format_into(@&out, "{tool}: length is not a multiple of 8\n")
+    out
+
+# The digest bytes -l asks for. 0, and anything past the hash's width,
+# mean the full width, as GNU takes them.
+fn parse_length(text: StrView) -> Result<i64, SumUsage>
+    let bits: i64 = match text.parse_i64()
+        Some(n) => n
+        None => return Err(SumUsage.Length(text))
+    if bits < 0
+        return Err(SumUsage.Length(text))
+    if bits % BITS_PER_BYTE != 0
+        return Err(SumUsage.LengthNotByte(text))
+    if bits == 0 or bits > BLAKE2B_MAX_DIGEST * BITS_PER_BYTE
+        return Ok(BLAKE2B_MAX_DIGEST)
+    Ok(bits / BITS_PER_BYTE)
+
+fn apply_flag(opts: @&SumOptions, hit: FlagHit) -> Result<(), SumUsage>
+    let flag: i64 = hit.flag
+    if flag == FLAG_BINARY
+        opts.mode = Mode.Binary
+    else if flag == FLAG_CHECK
+        opts.check = true
+    else if flag == FLAG_TAG
+        opts.tag = true
+        opts.mode = Mode.Binary
+    else if flag == FLAG_TEXT
+        opts.mode = Mode.Text
+    else if flag == FLAG_ZERO
+        opts.zero = true
+    else if flag == FLAG_IGNORE_MISSING
+        opts.ignore_missing = true
+    else if flag == FLAG_QUIET
+        opts.verbosity = Verbosity.Quiet
+    else if flag == FLAG_STATUS
+        opts.verbosity = Verbosity.Status
+    else if flag == FLAG_STRICT
+        opts.strict = true
+    else if flag == FLAG_WARN
+        opts.verbosity = Verbosity.Warn
+    else if flag == FLAG_LENGTH
+        opts.digest_len = parse_length(hit.value)?
+        opts.length_given = true
+    Ok(())
+
+# The first conflict among `opts`, in the order GNU checks them.
+fn refuse_conflicts(opts: @SumOptions) -> Result<(), SumUsage>
+    let text_mode: bool = match opts.mode
+        Text => true
+        _ => false
+    let mode_given: bool = match opts.mode
+        Unset => false
+        _ => true
+    if opts.tag and text_mode
+        return Err(SumUsage.Conflict("--tag does not support --text mode"))
+    if opts.zero and opts.check
+        return Err(SumUsage.Conflict(
+            "the --zero option is not supported when verifying checksums"))
+    if opts.tag and opts.check
+        return Err(SumUsage.Conflict(
+            "the --tag option is meaningless when verifying checksums"))
+    if mode_given and opts.check
+        return Err(SumUsage.Conflict(
+            "the --binary and --text options are meaningless when verifying checksums"))
+    if opts.check
+        return Ok(())
+    if opts.ignore_missing
+        return Err(SumUsage.CheckOnly("ignore-missing"))
+    match opts.verbosity
+        Status => return Err(SumUsage.CheckOnly("status"))
+        Warn => return Err(SumUsage.CheckOnly("warn"))
+        Quiet => return Err(SumUsage.CheckOnly("quiet"))
+        Normal => pass
+    if opts.strict
+        return Err(SumUsage.CheckOnly("strict"))
+    Ok(())
+
+impl SumAlgo
+    # This program's options from `line`, or why GNU would refuse them.
+    pub fn options(self: SumAlgo, line: @CommandLine) -> Result<SumOptions, SumUsage>
+        var opts: SumOptions = SumOptions {
+            algo: self, digest_len: self.full_len(), length_given: false, check: false,
+            mode: Mode.Unset, tag: false, zero: false, ignore_missing: false,
+            strict: false, verbosity: Verbosity.Normal
+        }
+        for i in 0..line.hits.len()
+            apply_flag(@&opts, line.hits.get(i))?
+        refuse_conflicts(@opts)?
+        Ok(opts)

@@ -1,0 +1,140 @@
+# The parts sha256sum, b2sum and md5sum share: options, digests and how a
+# name is written.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { path_join, remove_dir_all, write_file }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import coreutils.gnu_args { CommandLine, read_flags }
+import coreutils.sumhash { file_error, hash_path, needs_escape, push_name, quotef }
+import coreutils.sumopts { SUM_FLAGS, SumAlgo, SumOptions, SumUsage }
+import coreutils.tool { ToolOutput }
+import test.support.gnu { fresh_dir }
+
+const ABC_SHA256: StrView = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+# `args` (no program name) read as `algo`'s options.
+fn options_of(algo: SumAlgo, args: Span<StrView>) -> Result<SumOptions, SumUsage>
+    match read_flags(args, @SUM_FLAGS)
+        Ok(line) => algo.options(@line)
+        Err(e) => Err(SumUsage.Flags(e))
+
+[[test]]
+fn test_sum_algo_lengths_and_kind() -> i32
+    assert SumAlgo.Sha256Sum.full_len() == 32, "SHA-256 is 32 bytes"
+    assert SumAlgo.B2Sum.full_len() == 64, "BLAKE2b is 64 bytes"
+    assert SumAlgo.Md5Sum.full_len() == 16, "MD5 is 16 bytes"
+    assert SumAlgo.B2Sum.is_b2(), "b2sum takes -l"
+    assert not SumAlgo.Md5Sum.is_b2(), "md5sum does not"
+    0
+
+[[test]]
+fn test_options_set_what_check_mode_reports() -> i32
+    let quiet: [2]StrView = ["-c", "--quiet"]
+    let status: [3]StrView = ["-c", "--quiet", "--status"]
+    let warn: [2]StrView = ["-c", "-w"]
+    match options_of(SumAlgo.Sha256Sum, @quiet)
+        Ok(o) =>
+            assert not o.verbosity.shows_ok(), "--quiet hides OK"
+            assert o.verbosity.shows_failures(), "--quiet keeps FAILED"
+        Err(_) =>
+            assert false, "-c --quiet is accepted"
+    match options_of(SumAlgo.Sha256Sum, @status)
+        Ok(o) =>
+            assert not o.verbosity.shows_failures(), "the last of --quiet/--status wins"
+        Err(_) =>
+            assert false, "-c --status is accepted"
+    match options_of(SumAlgo.Sha256Sum, @warn)
+        Ok(o) =>
+            assert o.verbosity.warns_each_line(), "-w warns per line"
+            assert o.verbosity.shows_ok(), "-w still shows OK"
+        Err(_) =>
+            assert false, "-c -w is accepted"
+    0
+
+[[test]]
+fn test_options_take_a_b2_length_in_bits() -> i32
+    let short: [2]StrView = ["-l", "256"]
+    let odd: [2]StrView = ["-l", "7"]
+    match options_of(SumAlgo.B2Sum, @short)
+        Ok(o) =>
+            assert o.digest_len == 32, "256 bits is 32 bytes"
+        Err(_) =>
+            assert false, "-l 256 is accepted"
+    match options_of(SumAlgo.B2Sum, @odd)
+        Ok(_) =>
+            assert false, "-l 7 is refused"
+        Err(e) =>
+            match e
+                LengthNotByte(text) =>
+                    assert text.eq("7"), "names the length"
+                _ =>
+                    assert false, "7 bits is not whole bytes"
+    0
+
+[[test]]
+fn test_options_refuse_check_flags_without_check() -> i32
+    let strict: [1]StrView = ["--strict"]
+    match options_of(SumAlgo.Md5Sum, @strict)
+        Ok(_) =>
+            assert false, "--strict alone is refused"
+        Err(e) =>
+            match e
+                CheckOnly(name) =>
+                    assert name.eq("strict"), "names the flag"
+                _ =>
+                    assert false, "a check-only flag"
+    0
+
+[[test]]
+fn test_names_escape_backslash_newline_and_return() -> i32
+    assert needs_escape("a\\b"), "a backslash"
+    assert needs_escape("a\nb"), "a newline"
+    assert needs_escape("a\rb"), "a carriage return"
+    assert not needs_escape("a b*c"), "nothing else"
+    var out: String = string_new()
+    push_name(@&out, "a\\b\nc\rd", true)
+    assert out.as_view().eq("a\\\\b\\nc\\rd"), "each escaped"
+    0
+
+[[test]]
+fn test_quotef_quotes_only_names_that_need_it() -> i32
+    let plain: String = quotef("dir/a-b_c.txt")
+    let spaced: String = quotef("standard input")
+    assert plain.as_view().eq("dir/a-b_c.txt"), "bare"
+    assert spaced.as_view().eq("'standard input'"), "quoted"
+    0
+
+[[test]]
+fn test_hash_path_digests_a_file_and_reports_a_missing_one() -> i32
+    let dir: String = fresh_dir("sum_hash_path")
+    let path: String = path_join(dir.as_view(), "abc")
+    assert write_file(path.as_view(), "abc").is_ok(), "write"
+    let missing: String = path_join(dir.as_view(), "nope")
+    let got: Result<String, Errno> = hash_path(SumAlgo.Sha256Sum, 32, path.as_view())
+    let gone: Result<String, Errno> = hash_path(SumAlgo.Sha256Sum, 32, missing.as_view())
+    remove_dir_all(dir.as_view())
+    match got
+        Ok(hex) =>
+            assert hex.as_view().eq(ABC_SHA256), "the FIPS 180-2 vector"
+        Err(_) =>
+            assert false, "the file reads"
+    match gone
+        Ok(_) =>
+            assert false, "a missing file fails"
+        Err(e) =>
+            match e
+                NoEnt =>
+                    pass
+                _ =>
+                    assert false, "ENOENT"
+    0
+
+[[test]]
+fn test_file_error_quotes_the_name() -> i32
+    var out: ToolOutput = ToolOutput.empty()
+    file_error(@&out, "sha256sum", "a b", Errno.NoEnt)
+    assert out.err.as_view().eq("sha256sum: 'a b': No such file or directory\n"), "GNU's line"
+    0
