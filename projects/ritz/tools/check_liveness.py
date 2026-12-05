@@ -86,12 +86,6 @@ RITZLIB_ALLOWLIST = {
     "unicode/width.ritz": "terminal cell widths for Buddhafinger's cursor and "
                           "Deckard's diff/stat alignment (#5253, epic #5183); "
                           "their first importers land with them",
-    "math/exp.ritz": "the f64 exp/log API; its first production importer "
-                     "lands with the interpreters",
-    "math/pow.ritz": "the f64 x^y API; its first production importer "
-                     "lands with the interpreters",
-    "math/hyperbolic.ritz": "the f64 hyperbolic API; its first production "
-                            "importer lands with the interpreters",
     "fs/temp.ritz": "TempDir/TempFile scratch paths (AGAST #5242); its first "
                     "production importers are Deckard's checkout (epic #5181) "
                     "and squeeze, landing with them",

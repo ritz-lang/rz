@@ -529,12 +529,19 @@ denial-of-service vector (`safety.md`). A pattern that provably cannot
 backtrack may later get a linear-time fast path; that is an optimization, not
 the contract. The decision is open (Open decision 3).
 
-**Math.** `ritzlib` has no libm: no `sin`, `cos`, `tan`, `exp`, `log`, `pow`,
-`atan2`, `cbrt`, `hypot`, or the inverse trigonometry `Math` requires.
-`sqrt` and `fabs` are implementable from the ISA. The rest need a ported,
-tested f64 library with the spec's edge cases, or a card to add one to
-ritzlib; z8 must not hand-wave them with an approximation. This is Open
-decision 5, and it blocks a truthful `Math` milestone.
+**Math.** `lib/builtin/math.ritz` is the ES2023 `Math` namespace over
+`ritzlib.math` (`bits`, `exp`, `pow`, `trig`, `hyperbolic`, `round`): fdlibm /
+musl algorithms in plain double precision, each within one ulp, with the IEEE
+special values. z8 adds only what the standard defines differently from C:
+`Math.pow`'s NaN for a NaN exponent and for `(±1) ** ±Infinity`,
+`Math.round`'s ties toward +∞ with a signed zero, `max`/`min` ordering -0
+below +0, `hypot` preferring Infinity over NaN after converting every
+argument, and `fround`, `clz32` and `imul` through ToUint32.
+`test/math/math.tsv` checks every function against pinned Node, exactly where
+the standard fixes the result and within one ulp where it is
+implementation-approximated. `Math.random` is xoshiro256** seeded from
+`Host::random_seed`; the engine never picks a fixed seed itself (Open
+decision 5, settled).
 
 **Date.** `Date` is UTC-only at first: `Date.now`, construction from numbers
 and strings, `toISOString`, UTC getters/setters. Local-time getters return UTC
@@ -773,9 +780,8 @@ the CLI.
 ### ZM2 — Full ES5 and the test262 subset
 
 **Scope:** getters/setters, property descriptors, `Object` completeness,
-`Array` methods, `String` methods (UTF-16-correct), `JSON`, `Math` (once
-Open decision 5 is settled), `Date` (UTC), `RegExp` (the new engine),
-`try`/`finally` edge cases, Annex B where web compatibility needs it, and the
+`Array` methods, `String` methods (UTF-16-correct), `JSON`, `Math`, `Date`
+(UTC), `RegExp` (the new engine), `try`/`finally` edge cases, Annex B where web compatibility needs it, and the
 test262 runner. `for-in`, labels, `switch`, `with` in sloppy code.
 
 **Done when:** ES5-era test262 directories ≥ 90%; `z8 --test262` runs the
@@ -847,11 +853,10 @@ test.
    which makes one engine serve two languages and weakens its guarantee.
 4. **String representation.** Recommendation: Latin-1/UTF-16 union (§7).
    Alternative: always UTF-16 — simpler, twice the memory for ASCII.
-5. **Math transcendentals.** `ritzlib` has no libm. Recommendation: a new
-   ritzlib `float_math` (or `libm`) card with spec edge-case tests, before
-   ZM2's `Math` is called done. Alternative: restrict `Math` to the
-   ISA-implementable functions until then, and exclude the rest in test262 —
-   which is visible, so it needs Aaron's agreement.
+5. **Math transcendentals.** Settled: ritzlib gained `ritzlib.math` (exp/log/
+   pow, trigonometric and hyperbolic, rounding and decomposition) with
+   spec edge-case tests, and z8's `Math` is built on it (§7). No function is
+   excluded from test262.
 6. **Date and time zones.** Recommendation: UTC-only through ZM3, with an
    IANA database and `Host` time-zone API before ZM5. Alternative: pull the
    time-zone card into ZM2 if Tempest needs local time early.

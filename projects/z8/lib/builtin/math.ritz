@@ -1,0 +1,368 @@
+# built-in Math: the ES2023 Math namespace over ritzlib's f64 math
+# (DESIGN.md §7).
+#
+# Every function runs ToNumber on each argument, in order, before it looks
+# at any of them, so a Symbol argument throws even after a NaN. The special
+# values are the standard's, not C's: Math.pow(1, Infinity) is NaN,
+# Math.round rounds a half toward +Infinity, Math.max() is -Infinity and
+# Math.hypot(NaN, Infinity) is Infinity. The transcendental functions are
+# ritzlib.math's, within one ulp of the true value. Math.random draws from a
+# generator the embedder's Host seeds; nothing seeds it with a constant.
+
+import ritzlib.float { float_from_bits }
+import ritzlib.math.bits { copysign, is_inf, is_nan, sqrt }
+import ritzlib.math.exp { exp, expm1, log, log10, log1p, log2 }
+import ritzlib.math.hyperbolic { acosh, asinh, atanh, cosh, sinh, tanh }
+import ritzlib.math.pow { pow }
+import ritzlib.math.round { cbrt, ceil, floor, fmod, hypot, trunc }
+import ritzlib.math.trig { acos, asin, atan, atan2, cos, sin, tan }
+import ritzlib.option { Option }
+import ritzlib.rand { Rng, Xoshiro256StarStar }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import lib.builtin { BuiltinError, Intrinsics }
+import lib.host { Host }
+import lib.value { Handle, Value }
+
+# The value properties of Math, as the nearest doubles.
+const MATH_E: f64 = 2.718281828459045
+const MATH_LN10: f64 = 2.302585092994046
+const MATH_LN2: f64 = 0.6931471805599453
+const MATH_LOG10E: f64 = 0.4342944819032518
+const MATH_LOG2E: f64 = 1.4426950408889634
+const MATH_PI: f64 = 3.141592653589793
+const MATH_SQRT1_2: f64 = 0.7071067811865476
+const MATH_SQRT2: f64 = 1.4142135623730951
+
+# ToUint32 reduces modulo 2^32; ToInt32 then moves the top half below zero.
+const TWO_POW_32: f64 = 4294967296.0
+const TWO_POW_31: u32 = 0x80000000
+const UINT32_BITS: i64 = 32
+
+const POSITIVE_INFINITY_BITS: u64 = 0x7FF0000000000000
+const NEGATIVE_INFINITY_BITS: u64 = 0xFFF0000000000000
+const QUIET_NAN_BITS: u64 = 0x7FF8000000000000
+
+# Math.random's `length`; every other function's is MathFunction.length.
+const RANDOM_LENGTH: i64 = 0
+
+# A Math function property other than Math.random, which needs a generator.
+pub enum MathFunction
+    Abs
+    Acos
+    Acosh
+    Asin
+    Asinh
+    Atan
+    Atanh
+    Atan2
+    Cbrt
+    Ceil
+    Clz32
+    Cos
+    Cosh
+    Exp
+    Expm1
+    Floor
+    Fround
+    Hypot
+    Imul
+    Log
+    Log1p
+    Log10
+    Log2
+    Max
+    Min
+    Pow
+    Round
+    Sign
+    Sin
+    Sinh
+    Sqrt
+    Tan
+    Tanh
+    Trunc
+
+# Every MathFunction, in the order install defines them.
+const MATH_FUNCTIONS: [34]MathFunction = [
+    MathFunction.Abs, MathFunction.Acos, MathFunction.Acosh, MathFunction.Asin,
+    MathFunction.Asinh, MathFunction.Atan, MathFunction.Atanh, MathFunction.Atan2,
+    MathFunction.Cbrt, MathFunction.Ceil, MathFunction.Clz32, MathFunction.Cos,
+    MathFunction.Cosh, MathFunction.Exp, MathFunction.Expm1, MathFunction.Floor,
+    MathFunction.Fround, MathFunction.Hypot, MathFunction.Imul, MathFunction.Log,
+    MathFunction.Log1p, MathFunction.Log10, MathFunction.Log2, MathFunction.Max,
+    MathFunction.Min, MathFunction.Pow, MathFunction.Round, MathFunction.Sign,
+    MathFunction.Sin, MathFunction.Sinh, MathFunction.Sqrt, MathFunction.Tan,
+    MathFunction.Tanh, MathFunction.Trunc
+]
+
+impl MathFunction
+    # The property name the function is installed under.
+    pub fn name(self: MathFunction) -> StrView
+        match self
+            Abs => "abs"
+            Acos => "acos"
+            Acosh => "acosh"
+            Asin => "asin"
+            Asinh => "asinh"
+            Atan => "atan"
+            Atanh => "atanh"
+            Atan2 => "atan2"
+            Cbrt => "cbrt"
+            Ceil => "ceil"
+            Clz32 => "clz32"
+            Cos => "cos"
+            Cosh => "cosh"
+            Exp => "exp"
+            Expm1 => "expm1"
+            Floor => "floor"
+            Fround => "fround"
+            Hypot => "hypot"
+            Imul => "imul"
+            Log => "log"
+            Log1p => "log1p"
+            Log10 => "log10"
+            Log2 => "log2"
+            Max => "max"
+            Min => "min"
+            Pow => "pow"
+            Round => "round"
+            Sign => "sign"
+            Sin => "sin"
+            Sinh => "sinh"
+            Sqrt => "sqrt"
+            Tan => "tan"
+            Tanh => "tanh"
+            Trunc => "trunc"
+
+    # The function's `length`: the arguments the standard declares.
+    pub fn length(self: MathFunction) -> i64
+        match self
+            Atan2 | Hypot | Imul | Max | Min | Pow => 2
+            Abs | Acos | Acosh | Asin | Asinh | Atan | Atanh | Cbrt | Ceil => 1
+            Clz32 | Cos | Cosh | Exp | Expm1 | Floor | Fround | Log | Log1p => 1
+            Log10 | Log2 | Round | Sign | Sin | Sinh | Sqrt | Tan | Tanh | Trunc => 1
+
+    # The function installed as Math[name], or None for any other name.
+    pub fn named(name: StrView) -> Option<MathFunction>
+        for function in MATH_FUNCTIONS
+            if function.name().eq(name)
+                return Some(function)
+        None
+
+# The Math namespace object.
+pub struct MathIntrinsics
+    object: Handle
+
+impl MathIntrinsics
+    # The Math namespace object.
+    pub fn object(self: @MathIntrinsics) -> Handle
+        self.object
+
+# Install Math on a realm whose Object.prototype begin has recorded.
+pub fn install_math(i: @&Intrinsics) -> Result<MathIntrinsics, BuiltinError>
+    let object_proto: Option<Handle> = i.object_prototype()
+    let object: Handle = i.new_object_with(object_proto)?
+    i.define_constant(object, "E", Value.from_number(MATH_E))?
+    i.define_constant(object, "LN10", Value.from_number(MATH_LN10))?
+    i.define_constant(object, "LN2", Value.from_number(MATH_LN2))?
+    i.define_constant(object, "LOG10E", Value.from_number(MATH_LOG10E))?
+    i.define_constant(object, "LOG2E", Value.from_number(MATH_LOG2E))?
+    i.define_constant(object, "PI", Value.from_number(MATH_PI))?
+    i.define_constant(object, "SQRT1_2", Value.from_number(MATH_SQRT1_2))?
+    i.define_constant(object, "SQRT2", Value.from_number(MATH_SQRT2))?
+    for function in MATH_FUNCTIONS
+        math_define_method(i, object, function.name(), function.length())?
+    math_define_method(i, object, "random", RANDOM_LENGTH)?
+    Ok(MathIntrinsics { object: object })
+
+# Define `name` on `target` as a non-constructable builtin method.
+fn math_define_method(i: @&Intrinsics, target: Handle, name: StrView,
+                      length: i64) -> Result<(), BuiltinError>
+    let method: Handle = i.define_function(name, length, false)?
+    i.define(target, name, Value.from_object(method))
+
+# Math[function](...args). A ToNumber that throws ends the call with its error.
+pub fn math_call(i: @&Intrinsics, function: MathFunction,
+                 args: [Value]) -> Result<Value, BuiltinError>
+    let result: f64 = math_number(i, function, args)?
+    Ok(Value.from_number(result))
+
+fn math_number(i: @&Intrinsics, function: MathFunction,
+               args: [Value]) -> Result<f64, BuiltinError>
+    match function
+        Abs => math_unary(i, args, math_abs)
+        Acos => math_unary(i, args, acos)
+        Acosh => math_unary(i, args, acosh)
+        Asin => math_unary(i, args, asin)
+        Asinh => math_unary(i, args, asinh)
+        Atan => math_unary(i, args, atan)
+        Atanh => math_unary(i, args, atanh)
+        Atan2 => math_binary(i, args, atan2)
+        Cbrt => math_unary(i, args, cbrt)
+        Ceil => math_unary(i, args, ceil)
+        Clz32 => math_unary(i, args, math_clz32)
+        Cos => math_unary(i, args, cos)
+        Cosh => math_unary(i, args, cosh)
+        Exp => math_unary(i, args, exp)
+        Expm1 => math_unary(i, args, expm1)
+        Floor => math_unary(i, args, floor)
+        Fround => math_unary(i, args, math_fround)
+        Hypot => math_hypot(i, args)
+        Imul => math_binary(i, args, math_imul)
+        Log => math_unary(i, args, log)
+        Log1p => math_unary(i, args, log1p)
+        Log10 => math_unary(i, args, log10)
+        Log2 => math_unary(i, args, log2)
+        Max => math_max(i, args)
+        Min => math_min(i, args)
+        Pow => math_binary(i, args, math_pow)
+        Round => math_unary(i, args, math_round)
+        Sign => math_unary(i, args, math_sign)
+        Sin => math_unary(i, args, sin)
+        Sinh => math_unary(i, args, sinh)
+        Sqrt => math_unary(i, args, sqrt)
+        Tan => math_unary(i, args, tan)
+        Tanh => math_unary(i, args, tanh)
+        Trunc => math_unary(i, args, trunc)
+
+# The generator behind Math.random: xoshiro256** seeded by the Host.
+pub struct MathRandom
+    generator: Xoshiro256StarStar
+
+# A Math.random generator seeded from `host`'s random source, or the
+# host's refusal.
+pub fn math_random_seeded<H: Host>(host: @&H) -> Result<MathRandom, BuiltinError>
+    match host.random_seed()
+        Ok(seed) => Ok(MathRandom { generator: Xoshiro256StarStar.new(seed) })
+        Err(cause) => Err(BuiltinError.Host(cause))
+
+impl MathRandom
+    # Math.random(): a Number in [0, 1) from 53 random bits.
+    pub fn next(self: @&MathRandom) -> Value
+        Value.from_number(self.generator.next_f64())
+
+# --- argument handling ------------------------------------------------------
+
+# ToNumber of argument `index`; a missing argument is undefined, so NaN.
+fn math_argument(i: @&Intrinsics, args: [Value], index: i64) -> Result<f64, BuiltinError>
+    if index >= args.len
+        return Ok(float_from_bits(QUIET_NAN_BITS))
+    i.to_number(args[index])
+
+fn math_unary(i: @&Intrinsics, args: [Value],
+              op: fn(x: f64) -> f64) -> Result<f64, BuiltinError>
+    let x: f64 = math_argument(i, args, 0)?
+    Ok(op(x))
+
+fn math_binary(i: @&Intrinsics, args: [Value],
+               op: fn(x: f64, y: f64) -> f64) -> Result<f64, BuiltinError>
+    let x: f64 = math_argument(i, args, 0)?
+    let y: f64 = math_argument(i, args, 1)?
+    Ok(op(x, y))
+
+# --- the functions ritzlib does not answer as the standard does ------------
+
+fn math_abs(x: f64) -> f64
+    copysign(x, 1.0)
+
+fn math_sign(x: f64) -> f64
+    if x > 0.0
+        return 1.0
+    if x < 0.0
+        return -1.0
+    x                               # NaN, +0 and -0 are their own sign
+
+# Half toward +Infinity, keeping the sign of a zero result: round(-0.5) is
+# -0 and round(0.49999999999999994) is +0. Subtracting the floor is exact,
+# where adding 0.5 first would round 0.49999999999999994 up to 1.
+fn math_round(x: f64) -> f64
+    let below: f64 = floor(x)
+    if below == x or is_nan(x)
+        return x
+    if x < 0.0 and x >= -0.5
+        return -0.0
+    if x - below >= 0.5
+        return below + 1.0
+    below
+
+fn math_fround(x: f64) -> f64
+    (x as f32) as f64
+
+# ToUint32: the integer part of `x` modulo 2^32; NaN and the infinities are 0.
+fn to_uint32(x: f64) -> u32
+    if is_nan(x) or is_inf(x)
+        return 0
+    var reduced: f64 = fmod(trunc(x), TWO_POW_32)
+    if reduced < 0.0
+        reduced += TWO_POW_32
+    (reduced as u64) as u32
+
+fn math_clz32(x: f64) -> f64
+    let bits: u32 = to_uint32(x)
+    var zeros: i64 = 0
+    var probe: u32 = TWO_POW_31
+    while zeros < UINT32_BITS and (bits & probe) == 0
+        zeros += 1
+        probe = probe >> 1
+    zeros as f64
+
+# The low 32 bits of the product, read as a signed integer (ToInt32).
+fn math_imul(x: f64, y: f64) -> f64
+    let product: u32 = to_uint32(x) *% to_uint32(y)
+    if product >= TWO_POW_31
+        return (product as f64) - TWO_POW_32
+    product as f64
+
+# Number::exponentiate. It differs from C's pow where C answers 1: a NaN
+# exponent is always NaN, and so is (+-1) ** (+-Infinity).
+fn math_pow(base: f64, exponent: f64) -> f64
+    if is_nan(exponent)
+        return float_from_bits(QUIET_NAN_BITS)
+    if is_inf(exponent) and (base == 1.0 or base == -1.0)
+        return float_from_bits(QUIET_NAN_BITS)
+    pow(base, exponent)
+
+# Every argument converts first; then an infinity wins over a NaN.
+fn math_hypot(i: @&Intrinsics, args: [Value]) -> Result<f64, BuiltinError>
+    var sum: f64 = 0.0
+    var saw_infinity: bool = false
+    var saw_nan: bool = false
+    for arg in args
+        let x: f64 = i.to_number(arg)?
+        if is_inf(x)
+            saw_infinity = true
+        else if is_nan(x)
+            saw_nan = true
+        else
+            sum = hypot(sum, x)
+    if saw_infinity
+        return Ok(float_from_bits(POSITIVE_INFINITY_BITS))
+    if saw_nan
+        return Ok(float_from_bits(QUIET_NAN_BITS))
+    Ok(sum)
+
+# Every argument converts first; any NaN makes the answer NaN, and +0 is
+# larger than -0.
+fn math_max(i: @&Intrinsics, args: [Value]) -> Result<f64, BuiltinError>
+    var best: f64 = float_from_bits(NEGATIVE_INFINITY_BITS)
+    for arg in args
+        let x: f64 = i.to_number(arg)?
+        if is_nan(x) or is_nan(best)
+            best = float_from_bits(QUIET_NAN_BITS)
+        else if x > best or (x == 0.0 and best == 0.0 and copysign(1.0, best) < 0.0)
+            best = x
+    Ok(best)
+
+# Every argument converts first; any NaN makes the answer NaN, and -0 is
+# smaller than +0.
+fn math_min(i: @&Intrinsics, args: [Value]) -> Result<f64, BuiltinError>
+    var best: f64 = float_from_bits(POSITIVE_INFINITY_BITS)
+    for arg in args
+        let x: f64 = i.to_number(arg)?
+        if is_nan(x) or is_nan(best)
+            best = float_from_bits(QUIET_NAN_BITS)
+        else if x < best or (x == 0.0 and best == 0.0 and copysign(1.0, x) < 0.0)
+            best = x
+    Ok(best)
