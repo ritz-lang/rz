@@ -1,0 +1,211 @@
+# inode: the Inode item of a dataset tree and its key (docs/GOLIATH2_FORMAT.md 6-7)
+#
+# An Inode item is a fixed 96-byte header, integers little-endian, followed
+# by the file's inline bytes. A file of at most INLINE_MAX bytes keeps its
+# data here and has record size zero; a larger file has a record size and
+# no inline bytes. Its key is (ino, KIND_INODE, 0), big-endian like every
+# dataset key. The decoder takes bytes read from a device and checks every
+# field before it is used.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.endian {
+    endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_read_u64_be,
+    endian_write_u16_le, endian_write_u32_le, endian_write_u64_le, endian_write_u64_be
+}
+import goliath.format { FormatError, format_fits, format_transfer, format_zero }
+import goliath.record { record_size_valid }
+
+# The most file bytes an Inode item holds.
+pub const INLINE_MAX: i64 = 3072
+
+pub const INODE_HEADER_SIZE: i64 = 96
+
+pub const INODE_KIND_OFF: i64 = 0
+pub const INODE_INLINE_LEN_OFF: i64 = 2
+pub const INODE_MODE_OFF: i64 = 4
+pub const INODE_UID_OFF: i64 = 8
+pub const INODE_GID_OFF: i64 = 12
+pub const INODE_LINKS_OFF: i64 = 16
+pub const INODE_FLAGS_OFF: i64 = 20
+pub const INODE_RECORD_SIZE_OFF: i64 = 24
+pub const INODE_SIZE_OFF: i64 = 32
+pub const INODE_BYTES_USED_OFF: i64 = 40
+pub const INODE_ATIME_OFF: i64 = 48
+pub const INODE_MTIME_OFF: i64 = 56
+pub const INODE_CTIME_OFF: i64 = 64
+pub const INODE_BTIME_OFF: i64 = 72
+pub const INODE_CHANGE_OFF: i64 = 80
+pub const INODE_PARENT_OFF: i64 = 88
+
+# Reserved header bytes, zero when written: (offset, width).
+const RESERVED_A_OFF: i64 = 1
+const RESERVED_A_LEN: i64 = 1
+const RESERVED_B_OFF: i64 = 22
+const RESERVED_B_LEN: i64 = 2
+const RESERVED_C_OFF: i64 = 28
+const RESERVED_C_LEN: i64 = 4
+
+# The permission bits (rwx for owner, group and other, setuid, setgid,
+# sticky); the type is its own field, so no higher mode bit is defined.
+pub const MODE_MASK: u32 = 0xFFF
+
+# The dataset-tree kind byte of an Inode item, and its key.
+pub const KIND_INODE: u8 = 1
+pub const INODE_KEY_SIZE: i64 = 17
+const KEY_INO_OFF: i64 = 0
+const KEY_KIND_OFF: i64 = 8
+const KEY_OFFSET_OFF: i64 = 9
+
+# What an inode is. Pipes, sockets and devices are not stored (decision 11).
+pub enum InodeKind: u8
+    File = 1
+    Directory = 2
+    Symlink = 3
+
+# The fields of an Inode item's header. Times are signed nanoseconds; the
+# inline length is the item's, so it is not a field here.
+pub struct Inode
+    kind: InodeKind
+    mode: u32                   # permission bits, within MODE_MASK
+    uid: u32
+    gid: u32
+    links: u32
+    flags: u16                  # none defined; zero
+    record_size: u32            # zero while the data is inline
+    size: u64                   # bytes
+    bytes_used: u64             # bytes of data the inode holds on the device
+    atime_ns: i64
+    mtime_ns: i64
+    ctime_ns: i64
+    btime_ns: i64
+    change: u64                 # the dataset change stamp of the last change
+    parent: u64                 # a directory's parent inode; zero otherwise
+
+# Bytes of the item for an inode with `inline_len` inline bytes.
+pub fn inode_item_size(inline_len: i64) -> i64
+    INODE_HEADER_SIZE + inline_len
+
+impl Inode
+    # Write the item for this inode and its `inline` bytes into the front
+    # of `out`. Refuses an inode the decoder would refuse.
+    pub fn encode(self: @Inode, inline: [u8], out: [u8]) -> Result<(), FormatError>
+        self.check(inline.len)?
+        if not format_fits(out, 0, inode_item_size(inline.len))
+            return Err(FormatError.Short)
+        format_zero(out, 0, INODE_HEADER_SIZE)?
+        out[INODE_KIND_OFF] = self.kind as u8
+        endian_write_u16_le(out, INODE_INLINE_LEN_OFF, inline.len as u16)
+        endian_write_u32_le(out, INODE_MODE_OFF, self.mode)
+        endian_write_u32_le(out, INODE_UID_OFF, self.uid)
+        endian_write_u32_le(out, INODE_GID_OFF, self.gid)
+        endian_write_u32_le(out, INODE_LINKS_OFF, self.links)
+        endian_write_u16_le(out, INODE_FLAGS_OFF, self.flags)
+        endian_write_u32_le(out, INODE_RECORD_SIZE_OFF, self.record_size)
+        endian_write_u64_le(out, INODE_SIZE_OFF, self.size)
+        endian_write_u64_le(out, INODE_BYTES_USED_OFF, self.bytes_used)
+        endian_write_u64_le(out, INODE_ATIME_OFF, self.atime_ns as u64)
+        endian_write_u64_le(out, INODE_MTIME_OFF, self.mtime_ns as u64)
+        endian_write_u64_le(out, INODE_CTIME_OFF, self.ctime_ns as u64)
+        endian_write_u64_le(out, INODE_BTIME_OFF, self.btime_ns as u64)
+        endian_write_u64_le(out, INODE_CHANGE_OFF, self.change)
+        endian_write_u64_le(out, INODE_PARENT_OFF, self.parent)
+        format_transfer(out, INODE_HEADER_SIZE, inline, 0, inline.len)
+
+    # The checks encode and decode share: everything an item's fields must
+    # agree on, given its inline length.
+    fn check(self: @Inode, inline_len: i64) -> Result<(), FormatError>
+        if inline_len > INLINE_MAX
+            return Err(FormatError.BadLength(inline_len as u32))
+        if self.flags != 0
+            return Err(FormatError.BadFlag(self.flags))
+        if (self.mode & ~MODE_MASK) != 0
+            return Err(FormatError.Reserved)
+        if self.record_size == 0
+            if self.size != inline_len as u64
+                return Err(FormatError.BadSize(self.size))
+        else
+            if not record_size_valid(self.record_size as i64)
+                return Err(FormatError.BadLength(self.record_size))
+            if inline_len != 0
+                return Err(FormatError.BadLength(inline_len as u32))
+        Ok(())
+
+fn zero_run(item: [u8], off: i64, len: i64) -> bool
+    for i in 0..len
+        if item[off + i] != 0
+            return false
+    true
+
+# True when every reserved header byte is zero.
+fn reserved_clear(item: [u8]) -> bool
+    if not zero_run(item, RESERVED_A_OFF, RESERVED_A_LEN)
+        return false
+    if not zero_run(item, RESERVED_B_OFF, RESERVED_B_LEN)
+        return false
+    zero_run(item, RESERVED_C_OFF, RESERVED_C_LEN)
+
+# The inode an item holds. `item` must be exactly the header and the
+# inline bytes its header names.
+pub fn inode_decode(item: [u8]) -> Result<Inode, FormatError>
+    if not format_fits(item, 0, INODE_HEADER_SIZE)
+        return Err(FormatError.Short)
+    let kind_byte: u8 = item[INODE_KIND_OFF]
+    let kind: InodeKind = match InodeKind.from(kind_byte)
+        Some(k) => k
+        None => return Err(FormatError.BadKind(kind_byte))
+    if not reserved_clear(item)
+        return Err(FormatError.Reserved)
+    let inline_len: i64 = endian_read_u16_le(item, INODE_INLINE_LEN_OFF) as i64
+    if inline_len > INLINE_MAX
+        return Err(FormatError.BadLength(inline_len as u32))
+    let want: i64 = inode_item_size(inline_len)
+    if item.len < want
+        return Err(FormatError.Short)
+    if item.len > want
+        return Err(FormatError.BadLength(inline_len as u32))
+    let node: Inode = Inode {
+        kind: kind,
+        mode: endian_read_u32_le(item, INODE_MODE_OFF),
+        uid: endian_read_u32_le(item, INODE_UID_OFF),
+        gid: endian_read_u32_le(item, INODE_GID_OFF),
+        links: endian_read_u32_le(item, INODE_LINKS_OFF),
+        flags: endian_read_u16_le(item, INODE_FLAGS_OFF),
+        record_size: endian_read_u32_le(item, INODE_RECORD_SIZE_OFF),
+        size: endian_read_u64_le(item, INODE_SIZE_OFF),
+        bytes_used: endian_read_u64_le(item, INODE_BYTES_USED_OFF),
+        atime_ns: endian_read_u64_le(item, INODE_ATIME_OFF) as i64,
+        mtime_ns: endian_read_u64_le(item, INODE_MTIME_OFF) as i64,
+        ctime_ns: endian_read_u64_le(item, INODE_CTIME_OFF) as i64,
+        btime_ns: endian_read_u64_le(item, INODE_BTIME_OFF) as i64,
+        change: endian_read_u64_le(item, INODE_CHANGE_OFF),
+        parent: endian_read_u64_le(item, INODE_PARENT_OFF),
+    }
+    node.check(inline_len)?
+    Ok(node)
+
+# The inline bytes of an item, after `inode_decode` accepts it. The view is
+# the caller's buffer.
+pub fn inode_inline(item: [u8]) -> Result<[u8], FormatError>
+    inode_decode(item)?
+    Ok(item[INODE_HEADER_SIZE..item.len])
+
+# Write the dataset key of inode `ino`'s Inode item into `out`.
+pub fn inode_key_encode(ino: u64, out: [u8]) -> Result<(), FormatError>
+    if not format_fits(out, 0, INODE_KEY_SIZE)
+        return Err(FormatError.Short)
+    endian_write_u64_be(out, KEY_INO_OFF, ino)
+    out[KEY_KIND_OFF] = KIND_INODE
+    endian_write_u64_be(out, KEY_OFFSET_OFF, 0)
+    Ok(())
+
+# The inode number an Inode item's key names.
+pub fn inode_key_decode(key: [u8]) -> Result<u64, FormatError>
+    if not format_fits(key, 0, INODE_KEY_SIZE)
+        return Err(FormatError.Short)
+    let kind: u8 = key[KEY_KIND_OFF]
+    if kind != KIND_INODE
+        return Err(FormatError.BadKind(kind))
+    if endian_read_u64_be(key, KEY_OFFSET_OFF) != 0
+        return Err(FormatError.Reserved)
+    Ok(endian_read_u64_be(key, KEY_INO_OFF))

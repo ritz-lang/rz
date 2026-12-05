@@ -355,9 +355,45 @@ the proposal (5.7):
 | Intent | a truncate or clone in progress |
 | Usage | per-project or per-user usage, when enabled |
 
-`Extent` is kind 5. The other kinds take their numbers when the dataset
-tree first encodes them, and that change adds them to this table; no
-structure in this revision depends on them.
+`Inode` is kind 1 and `Extent` is kind 5. The other kinds take their
+numbers when the dataset tree first encodes them, and that change adds them
+to this table; no structure in this revision depends on them.
+
+An Inode item's key is (ino, 1, 0): its offset is zero, and a non-zero
+offset is refused (`Reserved`). Its value is a 96-byte header, integers
+little-endian, followed by the inline bytes (`src/inode.ritz`):
+
+| Offset | Width | Field |
+|---:|---:|---|
+| 0 | 1 | type: `File` 1, `Directory` 2, `Symlink` 3 |
+| 1 | 1 | reserved, zero |
+| 2 | 2 | inline length, at most 3,072 |
+| 4 | 4 | mode: permission bits only, within `0xFFF` |
+| 8 | 4 | uid |
+| 12 | 4 | gid |
+| 16 | 4 | link count |
+| 20 | 2 | flags, zero |
+| 22 | 2 | reserved, zero |
+| 24 | 4 | record size, zero while the data is inline |
+| 28 | 4 | reserved, zero |
+| 32 | 8 | size, bytes |
+| 40 | 8 | bytes used |
+| 48 | 8 | access time |
+| 56 | 8 | modify time |
+| 64 | 8 | change time |
+| 72 | 8 | birth time |
+| 80 | 8 | change stamp |
+| 88 | 8 | parent inode (a directory's), zero otherwise |
+| 96 | n | the inline bytes, n = inline length |
+
+`inode_decode` refuses a value shorter than the header (`Short`), an
+unknown type (`BadKind`), a non-zero reserved byte or a mode bit outside
+`0xFFF` (`Reserved`), a non-zero flag (`BadFlag`), an inline length past
+3,072 or bytes after the inline bytes (`BadLength`), fewer bytes than the
+inline length names (`Short`), and an inode whose record size and inline
+bytes disagree: with record size zero its size is its inline length
+(`BadSize`); with a record size, that size is valid (section 7) and there
+are no inline bytes (`BadLength`). `inode_encode` refuses the same inodes.
 
 The root directory is inode 1. Inode numbers come from a dataset counter
 and are never reused. An inode is a regular file, a directory or a
@@ -376,7 +412,11 @@ is also the `readdir` cursor.
 
 ## 7. File data
 
-- **Inline:** up to 3,072 bytes live in the inode item.
+- **Inline:** up to 3,072 bytes live in the inode item, after its header,
+  and the file's size is their length. A write or truncate that would take
+  an inline file past 3,072 bytes is refused (`FileError.NeedsRecords`)
+  until records are written, and changes nothing; a write past the end
+  fills the gap with zeros (`src/file_data.ritz`).
 - **Records:** a larger file has a record size R, a power of two from
   4 KiB to 1 MiB, fixed when it first outgrows inline. Record i covers
   bytes [i·R, (i+1)·R). A record's logical length may be less than R and
@@ -482,6 +522,7 @@ what it has been shown not to do.
 
 - **A layout test per codec.** `test/test_format_ref.ritz`,
   `test_format_chunk.ritz`, `test_format_record.ritz`,
+  `test_format_inode.ritz`,
   `test_format_node.ritz`, `test_format_uberblock.ritz` and
   `test_format_label.ritz` assert every
   size, every field offset, encode, round trip, and each refusal a decoder
@@ -489,14 +530,16 @@ what it has been shown not to do.
 - **A deterministic fuzz target per decoder.** `test/test_fuzz.ritz`
   feeds each decoder bytes from a seeded LCG (`test/support/fuzz.ritz`)
   and requires Ok or `FormatError`, never a trap, and termination: 2,000
-  rounds for Ref/Place/Edge, 1,000 for chunk and record (the Extent key,
-  `record_check` and `record_decode`), 128 for node and 64 each for the
+  rounds for Ref/Place/Edge, 1,000 for chunk, record (the Extent key,
+  `record_check` and `record_decode`) and inode (the Inode item, half the
+  rounds with a plausible header that must decode, and its key), 128 for
+  node and 64 each for the
   uberblock and the pool label, each followed by an all-ones buffer that
   must be refused. A finding replays from the seed.
 - **A coverage-guided fuzz target per codec.** `fuzz/<codec>.ritz` holds
   one `[[fuzz]]` target per decoder: `ref` (Ref, Place and Edge),
   `chunk`, `record` (the Extent key, and `record_decode` under a Ref the
-  input chooses), `node` (the envelope, then the leaf or branch body),
+  input chooses), `inode` (the Inode item and its key), `node` (the envelope, then the leaf or branch body),
   `uberblock` (decode and verify) and `label` (decode and verify).
   `fuzz/<codec>/corpus/` holds valid encodings as seeds and the inputs
   campaigns kept for new coverage. `./rz fuzz goliath` runs a campaign;
@@ -564,6 +607,14 @@ what it has been shown not to do.
   state after a power loss, a rotted node, a misdirected Place and a node
   of the wrong tree refused, and the model's files committed as items and
   read back from the device byte for byte.
+- **Inline files over the groups.** `test/test_file_data.ritz` creates,
+  writes, reads and truncates inline files through the groups and reads
+  each result back from a copy of the device opened at its newest
+  uberblock: a write at an offset, a gap filled with zeros, a cut and a
+  zero extension, exactly 3,072 bytes kept and a 3,073rd refused with the
+  file unchanged, a missing or taken inode and a directory named, and a
+  crash before the commit or inside its sync losing only the uncommitted
+  write.
 
 A decoder verifies structure only. The hash that authenticates bytes is
 checked by the layer above, which is why the model volume, not the codec,
