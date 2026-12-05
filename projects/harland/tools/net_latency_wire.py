@@ -11,7 +11,9 @@ the measured path.
     net_latency_wire.py --serial LOG --owner O --listen PORT --qemu PORT
 
 waits for the kernel's "[net-latency] ready owner=O ip=A ..." line in LOG,
-then sends WARMUP + COUNT ICMP echo requests to A, one at a time, each after
+reads the frames the hub queued on its socket since boot (a full socket
+buffer would drop the guest's ARP request for the host), then sends
+WARMUP + COUNT ICMP echo requests to A, one at a time, each after
 the previous one's reply (or its timeout) and INTERVAL later. It answers the
 guest's ARP requests for the host's address while it waits. The RTT is
 host-measured (time.perf_counter_ns from send to reply), so it includes
@@ -19,7 +21,9 @@ QEMU's hub and dgram hops: the same on every owner, so the gap between
 owners is the guest's. With --udp PORT it sends UDP datagrams to PORT
 instead (the guest's /bin/udp-echo through netd) and times each one until
 the same payload comes back. It prints one JSON object: the owner, the counts and
-min / median / p99 in microseconds over the COUNT timed echoes.
+min / median / p99 in microseconds over the COUNT timed echoes,
+which timed echoes went unanswered, the warm-ups' RTTs and how many queued
+frames it read at the ready line.
 
 With --burst B (AGAST #4876) it sends the echoes in groups of B, each
 group back-to-back without waiting for a reply, then waits for the group's
@@ -315,6 +319,22 @@ class Wire:
             if want is not None and want(frame):
                 return at
 
+    def drain(self) -> int:
+        """Read every frame already queued, answering ARP for the host, and
+        return how many. The socket is on the hub from boot and fills with
+        the guest's traffic before the ready line; a full buffer makes the
+        host drop the guest's next frame, its ARP request for us."""
+        n = 0
+        while True:
+            try:
+                frame = self.sock.recv(2048, socket.MSG_DONTWAIT)
+            except BlockingIOError:
+                return n
+            n += 1
+            arp = arp_reply_to(frame, HOST_MAC, HOST_IP)
+            if arp is not None:
+                self.send(arp)
+
 
 def wait_ready(serial_path: str, owner: str, timeout_s: float) -> str | None:
     """The guest address on `owner`'s ready line, once it is in the log."""
@@ -371,15 +391,18 @@ def main() -> int:
     if ip is None:
         print(json.dumps({"owner": args.owner, "error": "no ready line"}))
         return 1
+    stale = wire.drain()
     guest_ip = socket.inet_aton(ip)
     guest_mac = bytes.fromhex(args.guest_mac.replace(":", ""))
     body = bytes(range(56))
     if args.burst:
-        out = {"owner": args.owner, "ip": ip, "warmup": args.warmup}
+        out = {"owner": args.owner, "ip": ip, "warmup": args.warmup, "stale_frames": stale}
         out.update(run_burst(wire, args, guest_mac, guest_ip, body))
         print(json.dumps(out))
         return 0
     rtts: list[float] = []
+    lost: list[int] = []
+    warmup_us: list[float | None] = []
     for seq in range(args.warmup + args.count):
         if args.udp is None:
             frame = echo_request(
@@ -398,15 +421,21 @@ def main() -> int:
         sent_at = time.perf_counter_ns()
         wire.send(frame)
         got = wire.recv_until(sent_at + int(args.reply_timeout_ms * 1e6), is_reply)
-        if got is not None and seq >= args.warmup:
+        if seq < args.warmup:
+            warmup_us.append(None if got is None else (got - sent_at) / 1000.0)
+        elif got is None:
+            lost.append(seq - args.warmup)
+        else:
             rtts.append((got - sent_at) / 1000.0)
         # Pace from the send, and keep answering ARP while idle.
         wire.recv_until(sent_at + int(args.interval_ms * 1e6), None)
     if args.dump:
         with open(args.dump, "w") as f:
             f.writelines(f"{v:.1f}\n" for v in rtts)
-    out = {"owner": args.owner, "ip": ip, "warmup": args.warmup}
+    out = {"owner": args.owner, "ip": ip, "warmup": args.warmup, "stale_frames": stale}
     out.update(summarize(rtts, args.count))
+    out["lost_seqs"] = lost
+    out["warmup_us"] = warmup_us
     print(json.dumps(out))
     return 0
 
