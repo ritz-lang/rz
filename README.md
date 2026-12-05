@@ -135,7 +135,7 @@ summary. Two directories under `projects/` are deliberately not among them:
 | **harland** | Microkernel OS — UEFI boot, SMP, L4-style IPC, VirtIO drivers, memory-mapped I/O |
 | **prism** | Display server — Wayland-inspired compositor, GPU framebuffer, window management |
 | **angelo** | Font rendering — TrueType/OpenType parsing, hinting, subpixel rendering |
-| **iris** | Rendering engine — layout, paint, hit testing, display lists |
+| **iris** | UI toolkit — layout, paint, input, damage; see [`projects/iris/docs/DESIGN.md`](projects/iris/docs/DESIGN.md) |
 | **imaging** | Image codecs — PNG decode and encode, baseline JPEG decode, to RGBA8 |
 
 ### Browser Stack
