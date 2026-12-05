@@ -286,7 +286,7 @@ class _UseRenamer:
 
 def rename_fn_uses(node, old: str, new: str) -> None:
     """Every use of the free fn `old` under `node` names `new`, but for one a
-    local in scope shadows (import_resolver._rename_own_private_fn)."""
+    local in scope shadows (import_resolver._rename_private_fn)."""
     _UseRenamer(old, new).walk(node)
 
 

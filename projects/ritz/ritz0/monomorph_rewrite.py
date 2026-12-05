@@ -161,7 +161,7 @@ class MonoRewriteMixin:
             new_fn.generated = True
         # A twin type's symbols (AGAST #4609, import_resolver._rename_type),
         # and a private fn renamed for its compile (import_resolver.
-        # _rename_own_private_fn, AGAST #5627): both name the function's
+        # _rename_private_fn, AGAST #5627): both name the function's
         # symbol.
         for attr in ('symbol_type', 'original_fn_name'):
             if hasattr(fn, attr):

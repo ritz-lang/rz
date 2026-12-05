@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Drive /bin/resolve under two resolver profiles over the serial console.
+"""Drive /bin/resolve under two resolver profiles, and /bin/grab by name,
+over the serial console.
 
-    resolve_session.py LOG TIMEOUT DEFAULT_ANSWER CORP_ANSWER -- QEMU_ARGV...
+    resolve_session.py LOG TIMEOUT DEFAULT_ANSWER CORP_ANSWER HTTP_PORT -- QEMU_ARGV...
 
 Starts QEMU with COM1 on a unix socket, waits for rzsh's prompt and netd's
 DHCP lease, then types:
@@ -10,10 +11,14 @@ DHCP lease, then types:
   confine --resolver corp -- resolve example.test  CORP_ANSWER, exit 0
   confine --no-resolver -- resolve example.test    no resolver capability, exit 2
   confine --no-resolver -- resolve 10.0.2.2        10.0.2.2, exit 0
+  grab http://example.test:HTTP_PORT/hello         the host's file, exit 0
+  confine --no-resolver -- grab http://example.test:HTTP_PORT/hello
+                                                   no resolver capability, exit 6
 
 The two answers come from two host fixtures that test_resolve_boot.sh points
 the default and `corp` profiles at, so each answer shows which profile
-resolvd applied to the process that asked.
+resolvd applied to the process that asked. The default answer is the host,
+where test_resolve_boot.sh serves HELLO_BODY on HTTP_PORT.
 
 Every check prints one PASS or FAIL line. Exit 0 when every check passed, 1
 otherwise, 3 when QEMU could not be started.
@@ -36,6 +41,10 @@ from shell_session import (  # noqa: E402
 
 # resolve's exit status without a resolver capability (user/resolve_cli.ritz).
 EXIT_NO_RESOLVER = "2"
+# grab's exit status for a host that does not resolve (grab lib/exit.ritz).
+GRAB_EXIT_RESOLVE = "6"
+# The file test_resolve_boot.sh serves for grab.
+HELLO_BODY = "hello from the host"
 
 
 def _has(lines: list[str], needle: str) -> bool:
@@ -43,13 +52,14 @@ def _has(lines: list[str], needle: str) -> bool:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) < 6 or argv[4] != "--":
+    if len(argv) < 7 or argv[5] != "--":
         print("usage: resolve_session.py LOG TIMEOUT DEFAULT_ANSWER CORP_ANSWER "
-              "-- QEMU_ARGV...", file=sys.stderr)
+              "HTTP_PORT -- QEMU_ARGV...", file=sys.stderr)
         return 2
     log_path, timeout = argv[0], float(argv[1])
     default_answer, corp_answer = argv[2], argv[3]
-    qemu = argv[5:]
+    hello_url = f"http://example.test:{argv[4]}/hello"
+    qemu = argv[6:]
 
     # Under /tmp, not TMPDIR: a gate's TMPDIR can overrun sun_path.
     sock_dir = tempfile.mkdtemp(prefix="rz_resolve_", dir=os.environ.get("SOCK_DIR", "/tmp"))
@@ -120,6 +130,15 @@ def main(argv: list[str]) -> int:
             run("confine --no-resolver -- resolve 10.0.2.2",
                 "no capability: a literal address still resolves to itself",
                 lambda ls: "10.0.2.2" in ls and bool(ls) and ls[-1] == "0")
+
+            run(f"grab {hello_url}",
+                "grab: a name resolvd resolves is fetched",
+                lambda ls: HELLO_BODY in ls and bool(ls) and ls[-1] == "0")
+            run(f"confine --no-resolver -- grab {hello_url}",
+                "grab without the capability says so and exits 6",
+                lambda ls: (_has(ls, "no resolver capability")
+                            and not _has(ls, "not available yet")
+                            and bool(ls) and ls[-1] == GRAB_EXIT_RESOLVE))
 
             con.type_line("exit")
             tail = con.drain(timeout)
