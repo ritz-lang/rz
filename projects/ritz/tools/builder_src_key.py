@@ -207,7 +207,7 @@ def staged_roots(root: Path, commit: str = "HEAD") -> list[str]:
                     if f.startswith("known-failures/") and f.count("/") == 1
                     and f.endswith(".toml"))
     roots += sorted(f for f in files
-                    if f.startswith("projects/ritz/runtime/") and f.count("/") == 3
+                    if f.startswith("projects/ritz/runtime/")
                     and Path(f).suffix in stage_tree.RUNTIME_SUFFIXES)
     manifests = [f for f in files
                  if f.startswith("projects/") and f.rsplit("/", 1)[-1] == "ritz.toml"]

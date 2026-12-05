@@ -87,9 +87,11 @@ PYTHON_FILES = [
 
 # Single files outside any package.  projects/ritz/ritz.toml makes `ritz` a
 # package, which tempest names as a dependency (`ritz = { path = "../ritz" }`).
-# buddhafinger's test_lexer.ritz reads ritz1's keyword table, so its tests
-# pass in the image and not only against a mounted checkout (AGAST #4867).
-DATA_FILES = ["projects/ritz/ritz.toml", "projects/ritz/ritz1/src/lexer_scan_gen.ritz"]
+# buddhafinger's tests read ritz1's keyword table (test_lexer.ritz) and
+# rzsh's builtin list (test_lang_bash.ritz), so they pass in the image and
+# not only against a mounted checkout (AGAST #4867).
+DATA_FILES = ["projects/ritz/ritz.toml", "projects/ritz/ritz1/src/lexer_scan_gen.ritz",
+              "projects/rzsh/src/stage.ritz"]
 
 SELFHOSTED = "projects/ritz/ritz1/build/ritz1"
 
@@ -97,8 +99,9 @@ SELFHOSTED = "projects/ritz/ritz1/build/ritz1"
 SOURCE_SUFFIXES = {".ritz", ".ld", ".s", ".S", ".ll"}
 
 # The runtime's build inputs: the .ll shims every hosted binary links _start
-# from, and the version script a hosted link passes to the linker.
-RUNTIME_SUFFIXES = {".ll", ".ver"}
+# from, the version script a hosted link passes to the linker, and the
+# linker scripts under harland/ that each Harland bin's manifest names.
+RUNTIME_SUFFIXES = {".ll", ".ver", ".ld"}
 
 # Directories that are not a build input unless the package's manifest names
 # them in a `sources` list: zeus builds bins from examples/, mausoleum lists
@@ -249,7 +252,7 @@ def stage(root: Path, dest: Path) -> None:
     ritz = root / "projects/ritz"
     copy_sources(root, dest, ritz / "ritzlib")
     runtime = ritz / "runtime"
-    for support in sorted(p for p in runtime.iterdir() if p.suffix in RUNTIME_SUFFIXES):
+    for support in sorted(p for p in runtime.rglob("*") if p.suffix in RUNTIME_SUFFIXES):
         copy_file(root, dest, support.relative_to(root))
 
     for pkg in library_packages(root):
