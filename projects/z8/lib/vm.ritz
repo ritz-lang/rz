@@ -9,9 +9,10 @@
 #
 # Frames are bounded by the cap the Vm was built with (Fault.StackOverflow),
 # and an instruction budget lets a host run the machine in slices
-# (Fault.BudgetExhausted, with the frames kept for the next slice). The Vm
-# registers every live frame value with the heap before a collection, so the
-# collector sees exactly the roots it should.
+# (Fault.BudgetExhausted, with the frames kept for the next slice). A
+# collection's roots are the values the embedder holds and every live frame
+# value; under GcMode.Stress every allocation collects first, so a value
+# missing from those roots is freed at once rather than one day.
 #
 # The object model is not here yet: a bare object is a zero-byte heap entry,
 # a closure's payload lives in a typed side table keyed by its heap slot, and
@@ -21,7 +22,7 @@ import ritzlib.float { float_from_bits }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { span_from_vec }
+import ritzlib.span { span_empty, span_from_vec }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 
@@ -29,7 +30,7 @@ import lib.bytecode { Insn, Opcode, UNPATCHED_TARGET }
 import lib.closure {
     ClosureInfo, FunctionDef, FunctionKind, FunctionTable, function_object_bytes
 }
-import lib.gc { collect }
+import lib.gc { GcMode, LeakError, collect_to_baseline, collect_with }
 import lib.heap { Handle, Heap, HeapError, heap_new }
 import lib.value { Value, ValueTag, ValueStore, to_number }
 
@@ -106,6 +107,7 @@ enum FrameResult
 pub struct Vm
     store: Heap
     state: VmState
+    baseline: i64               # live heap entries once the realm was created
 
 struct VmState
     functions: FunctionTable
@@ -113,9 +115,12 @@ struct VmState
     max_depth: i64
     budget: i64                # instructions left; negative is unlimited
     executed: i64
+    gc: GcMode
+    collections: i64
 
 impl Vm
     # A machine with `max_depth` call frames and `max_heap_bytes` of heap.
+    # The realm allocates nothing yet, so its baseline is an empty heap.
     pub fn new(max_depth: i64, max_heap_bytes: i64) -> Vm
         Vm {
             store: heap_new(max_heap_bytes),
@@ -124,17 +129,26 @@ impl Vm
                 stack: vec_new<Frame>(),
                 max_depth: max_depth,
                 budget: UNLIMITED,
-                executed: 0
-            }
+                executed: 0,
+                gc: GcMode.OnDemand,
+                collections: 0
+            },
+            baseline: 0
         }
+
+    # Collect on demand only, or before every allocation under Stress.
+    pub fn set_gc_mode(self: @&Vm, mode: GcMode)
+        self.state.gc = mode
+
+    # Collections this Vm has run, on demand and under stress.
+    pub fn collections(self: @Vm) -> i64
+        self.state.collections
 
     # Make `def` into a function value: allocate its heap slot, record its
     # payload under that slot and return the Object Value that names it. Fails
     # with OutOfMemory when the heap cap or the side table refuses it.
     pub fn make_closure(self: @&Vm, def: FunctionDef) -> Result<Value, Fault>
-        let h: Handle = match self.store.allocate(function_object_bytes())
-            Ok(handle) => handle
-            Err(_) => return Err(Fault.OutOfMemory)
+        let h: Handle = allocate(@&self.store, @&self.state, function_object_bytes())?
         match self.state.functions.record(h, def)
             Ok(_) => Ok(Value.from_object(h))
             Err(_) =>
@@ -151,9 +165,23 @@ impl Vm
     # A bare object with no properties yet, as a zero-byte heap entry. Fails
     # with OutOfMemory when the heap refuses the entry.
     pub fn allocate_object(self: @&Vm) -> Result<Value, Fault>
-        match self.store.allocate(0)
-            Ok(h) => Ok(Value.from_object(h))
-            Err(_) => Err(Fault.OutOfMemory)
+        Ok(Value.from_object(allocate(@&self.store, @&self.state, 0)?))
+
+    # Keep `v` alive across collections until `release`: the embedder's
+    # handle table. A value that names no heap object needs no hold. Holding
+    # a held value again is a no-op; OutOfMemory when the table cannot grow.
+    pub fn hold(self: @&Vm, v: Value) -> Result<(), Fault>
+        root_value(@&self.store, v)
+
+    # Stop holding `v`, leaving it collectable. Internal when `v` names a
+    # heap object that is not held.
+    pub fn release(self: @&Vm, v: Value) -> Result<(), Fault>
+        let h: Handle = match v.handle()
+            Some(handle) => handle
+            None => return Ok(())
+        match self.store.remove_root(h)
+            Ok(_) => Ok(())
+            Err(_) => Err(Fault.Internal("the value is not held"))
 
     # Run at most `steps` further instructions before the next call to `run`
     # yields; a negative budget is unlimited.
@@ -222,12 +250,10 @@ impl Vm
             return Err(Fault.Internal("construct while a call is in progress"))
         let possible: ClosureInfo = match self.state.functions.resolve(callee)
             Some(info) => info
-            None => return Ok(Completion.Throw(type_error(@&self.store)?))
+            None => return Ok(Completion.Throw(type_error(@&self.store, @&self.state)?))
         if not possible.kind.can_construct()
-            return Ok(Completion.Throw(type_error(@&self.store)?))
-        let this: Value = match self.store.allocate(0)
-            Ok(h) => Value.from_object(h)
-            Err(_) => return Err(Fault.OutOfMemory)
+            return Ok(Completion.Throw(type_error(@&self.store, @&self.state)?))
+        let this: Value = Value.from_object(allocate(@&self.store, @&self.state, 0)?)
         let saved: i64 = self.state.budget
         self.state.budget = UNLIMITED
         let spec: CallSpec = CallSpec {
@@ -242,22 +268,55 @@ impl Vm
         self.state.stack.clear()            # a throw leaves the frames it crossed
         done
 
-    # Mark every value a live frame holds, then collect through the heap's
-    # roots, tracing each reachable function's capture. Returns how many
-    # heap entries the collector freed, or OutOfMemory if it could not run.
+    # Collect from the held values and every value a live frame holds,
+    # tracing each reachable function's capture. Returns how many heap
+    # entries the collector freed, or OutOfMemory if it could not run.
     pub fn collect(self: @&Vm) -> Result<i64, Fault>
-        self.store.clear_roots()
-        for f in 0..self.state.stack.len
-            for r in 0..self.state.stack[f].regs.len
-                root_value(@&self.store, self.state.stack[f].regs[r])?
-            root_value(@&self.store, self.state.stack[f].callee)?
-            root_value(@&self.store, self.state.stack[f].this)?
-            match self.state.stack[f].new_target
-                Some(v) => root_value(@&self.store, v)?
-                None => pass
-        match collect(@&self.store, @&self.state.functions)
-            Ok(freed) => Ok(freed)
-            Err(_) => Err(Fault.OutOfMemory)
+        collect_frames(@&self.store, @&self.state)
+
+    # The script is over: abandon any frames, drop every held value, collect
+    # from the realm's roots alone and require the live count the realm
+    # started with. Leaked names both counts when they differ.
+    pub fn end_script(self: @&Vm) -> Result<(), LeakError>
+        self.state.stack.clear()
+        self.state.collections += 1
+        let realm_roots: [Handle] = span_empty<Handle>()
+        collect_to_baseline(@&self.store, @&self.state.functions, realm_roots, self.baseline)
+
+# Store a heap entry of `bytes`, collecting first under GcMode.Stress. Every
+# allocation the VM makes goes through here, so stress mode reaches them all.
+fn allocate(store: @&Heap, state: @&VmState, bytes: i64) -> Result<Handle, Fault>
+    if state.gc == GcMode.Stress
+        collect_frames(store, state)?
+    match store.allocate(bytes)
+        Ok(h) => Ok(h)
+        Err(_) => Err(Fault.OutOfMemory)
+
+# Collect from the heap's roots (the held values) plus every value a live
+# frame holds. Frame values are roots for this collection only.
+fn collect_frames(store: @&Heap, state: @&VmState) -> Result<i64, Fault>
+    var frame_roots: Vec<Handle> = vec_new<Handle>()
+    for f in 0..state.stack.len
+        for r in 0..state.stack[f].regs.len
+            push_handle(@&frame_roots, state.stack[f].regs[r])?
+        push_handle(@&frame_roots, state.stack[f].callee)?
+        push_handle(@&frame_roots, state.stack[f].this)?
+        match state.stack[f].new_target
+            Some(v) => push_handle(@&frame_roots, v)?
+            None => pass
+    state.collections += 1
+    match collect_with(store, @&state.functions, span_from_vec<Handle>(@frame_roots))
+        Ok(freed) => Ok(freed)
+        Err(_) => Err(Fault.OutOfMemory)
+
+# Add the heap object `v` names to `roots`; any other value adds nothing.
+fn push_handle(roots: @&Vec<Handle>, v: Value) -> Result<(), Fault>
+    match v.handle()
+        Some(h) =>
+            if not roots.push(h)
+                return Err(Fault.OutOfMemory)
+        None => pass
+    Ok(())
 
 # Until the object model lands, the VM creates no String or BigInt payloads,
 # so ToNumber's object side is never reached. The answers below are placeholders
@@ -282,8 +341,8 @@ fn construct_body(store: @&Heap, state: @&VmState, spec: CallSpec) -> Result<Com
             Ok(Completion.Normal(result))
         other => Ok(other)
 
-# Add `v` to the heap's roots when it names a heap object. Two registers may
-# name one object, so already-rooted is success.
+# Add `v` to the heap's roots when it names a heap object. Already-rooted is
+# success: a root set has no counts.
 fn root_value(store: @&Heap, v: Value) -> Result<(), Fault>
     let h: Handle = match v.handle()
         Some(handle) => handle
@@ -301,7 +360,7 @@ fn root_value(store: @&Heap, v: Value) -> Result<(), Fault>
 fn push_call(store: @&Heap, state: @&VmState, spec: CallSpec) -> Result<CallOutcome, Fault>
     let info: ClosureInfo = match state.functions.resolve(spec.callee)
         Some(i) => i
-        None => return Ok(CallOutcome.Threw(type_error(store)?))
+        None => return Ok(CallOutcome.Threw(type_error(store, state)?))
     match info.kind
         Normal => pass
         Method => pass
@@ -435,10 +494,10 @@ fn add(store: @&Heap, state: @&VmState, f: i64, insn: Insn) -> Result<Option<Val
     let right: Value = get_reg(state, f, insn.c as i64)?
     let x: f64 = match to_number(left, state)
         Ok(n) => n
-        Err(_) => return Ok(Some(type_error(store)?))
+        Err(_) => return Ok(Some(type_error(store, state)?))
     let y: f64 = match to_number(right, state)
         Ok(n) => n
-        Err(_) => return Ok(Some(type_error(store)?))
+        Err(_) => return Ok(Some(type_error(store, state)?))
     set_reg(state, f, insn.a as i64, Value.from_number(x + y))?
     Ok(None)
 
@@ -477,10 +536,8 @@ fn finish_frame(state: @&VmState, value: Value) -> Result<FrameResult, Fault>
     Ok(FrameResult.Continue)
 
 # A bare object to throw where the error model will later put a TypeError.
-fn type_error(store: @&Heap) -> Result<Value, Fault>
-    match store.allocate(0)
-        Ok(h) => Ok(Value.from_object(h))
-        Err(_) => Err(Fault.OutOfMemory)
+fn type_error(store: @&Heap, state: @&VmState) -> Result<Value, Fault>
+    Ok(Value.from_object(allocate(store, state, 0)?))
 
 fn get_reg(state: @VmState, frame: i64, reg: i64) -> Result<Value, Fault>
     let n: i64 = state.stack[frame].regs.len
