@@ -1,0 +1,383 @@
+# transport/http: git's smart-HTTP transport for protocol version 2.
+#
+# Each exchange is one HTTP/1.1 request on a fresh connection over the
+# `http` package's client, the one grab uses: GET `<url>/info/refs?service=
+# git-upload-pack` for the capability advertisement, then a POST to
+# `<url>/git-upload-pack` per command, its body a request built by
+# `proto/v2` or `proto/fetch`. Every request says `Git-Protocol: version=2`.
+# A response body is fed to a `PktReader` as it arrives, never buffered
+# whole, and each packet goes straight to the command's reader. The
+# connection comes from the caller's dial function, so the same code runs
+# over Linux TCP (`dial_tcp`) or another platform's stream. Hosts are IPv4
+# literals over plain http: there is no resolver or TLS here yet.
+# gitprotocol-http(5) is the grammar.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr, SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new, strview_to_lower }
+import ritzlib.strview { StrView }
+import ritzlib.url { Url }
+
+import http.client { Client, client_new }
+import http.message { HttpError, Method, Request, Response }
+import http.stream { Stream, StreamError }
+import http.tcp { TcpStream }
+
+import lib.proto.fetch { FetchEvent, FetchOptions, FetchReader, Negotiation }
+import lib.proto.pktline { Packet, PktError, PktReader }
+import lib.proto.v2 { AdvertReader, Capabilities, LsRefsReader, LsRefsRequest }
+import lib.proto.v2 { ProtoError, Ref, RequestCaps, Step, payload_text, write_ls_refs }
+import lib.transport.credential { Credential }
+import lib.transport.sink { PackSink, SinkError }
+
+const SMART_DEFAULT_PORT: u16 = 80
+const SMART_SERVICE: StrView = "git-upload-pack"
+const SMART_ADVERT_TYPE: StrView = "application/x-git-upload-pack-advertisement"
+const SMART_RESULT_TYPE: StrView = "application/x-git-upload-pack-result"
+const SMART_REQUEST_TYPE: StrView = "application/x-git-upload-pack-request"
+const SMART_SERVICE_LINE: StrView = "# service=git-upload-pack"
+const SMART_USER_AGENT: StrView = "deckard/0.1"
+const SMART_OK: u16 = 200
+const SMART_UNAUTHORIZED: u16 = 401
+const SMART_FORBIDDEN: u16 = 403
+
+# Why a smart-HTTP exchange failed. No variant carries a request field, so a
+# credential can never reach an error message.
+pub enum TransportError
+    BadUrl(String)              # the remote URL does not parse; Url's reason
+    UnsupportedScheme(String)   # a scheme other than http
+    NoHost                      # the URL names no host
+    Unresolved(String)          # a host name: there is no resolver yet
+    UnsupportedAddress          # an IPv6 literal: the TCP below is IPv4-only
+    Connect(StreamError)        # the connection could not be opened
+    Http(HttpError)             # the reply is not HTTP, or the stream failed
+    Unauthorized(u16)           # 401 or 403: no credential, or a refused one
+    Status(u16)                 # any other status but 200
+    NotSmart                    # the reply's Content-Type is not git's smart type
+    Truncated                   # the body ended inside the answer
+    Framing(PktError)           # the body's pkt-lines are malformed
+    Proto(ProtoError)           # the packets break gitprotocol-v2
+    Unsupported(String)         # the server does not advertise this command
+    Sink(SinkError)             # the pack's receiver refused it
+
+impl TransportError
+    # One sentence naming the failure, for a command's fatal message.
+    pub fn describe(self: @TransportError) -> String
+        var out: String = string_new()
+        match *self
+            BadUrl(why) => format_into(@&out, "bad remote URL: {why.as_view()}")
+            UnsupportedScheme(scheme) =>
+                format_into(@&out, "unsupported remote scheme '{scheme.as_view()}' (only http)")
+            NoHost => format_into(@&out, "the remote URL has no host")
+            Unresolved(host) =>
+                format_into(@&out, "cannot resolve '{host.as_view()}': use an IPv4 address")
+            UnsupportedAddress => format_into(@&out, "IPv6 remotes are not connectable yet")
+            Connect(e) => format_into(@&out, "cannot connect: {e.describe().as_view()}")
+            Http(e) => format_into(@&out, "HTTP error: {e.describe().as_view()}")
+            Unauthorized(code) => format_into(@&out, "authentication failed (HTTP {code})")
+            Status(code) => format_into(@&out, "the server answered HTTP {code}")
+            NotSmart => format_into(@&out, "the server is not a smart-HTTP git server")
+            Truncated => format_into(@&out, "the server's answer ended early")
+            Framing(e) => out = e.describe()
+            Proto(e) => out = e.describe()
+            Unsupported(command) =>
+                format_into(@&out, "the server does not support '{command.as_view()}'")
+            Sink(e) => out = e.describe()
+        out
+
+# A smart-HTTP remote: where to connect, the repository's path, the
+# credential each request carries, and how a connection is opened.
+pub struct HttpRemote<S: Stream>
+    addr: SocketAddr
+    host: String                # the Host field's value
+    path: String                # the repository's path, no trailing slash
+    credential: Option<Credential>
+    dial: fn(@SocketAddr) -> Result<S, StreamError>
+
+# The remote `url_text` names, connecting with `dial` and sending
+# `credential` with every request. Err when the URL is not an http URL with
+# an IPv4 host.
+pub fn http_remote<S: Stream>(
+    url_text: StrView,
+    credential: Option<Credential>,
+    dial: fn(@SocketAddr) -> Result<S, StreamError>
+) -> Result<HttpRemote<S>, TransportError>
+    let url: Url = match Url.parse(url_text)
+        Ok(parsed) => parsed.normalise()
+        Err(e) => return Err(TransportError.BadUrl(e.describe()))
+    match url.scheme()
+        Some(scheme) =>
+            if not scheme.eq("http")
+                return Err(TransportError.UnsupportedScheme(string_from(scheme)))
+        None => return Err(TransportError.NoHost)
+    if not url.has_authority()
+        return Err(TransportError.NoHost)
+    let port: u16 = url.port().unwrap_or(SMART_DEFAULT_PORT)
+    let ip: IpAddr = match url.host_addr()
+        Some(found) => found
+        None =>
+            match url.host_name()
+                Some(name) => return Err(TransportError.Unresolved(string_from(name)))
+                None => return Err(TransportError.NoHost)
+    var host: String = match ip
+        IpAddr.V4(v4) => v4.to_string()
+        IpAddr.V6(_) => return Err(TransportError.UnsupportedAddress)
+    if port != SMART_DEFAULT_PORT
+        host.push(':')
+        host.push_i64(port as i64)
+    var path: StrView = url.path()
+    while path.ends_with("/")
+        path = path.take(path.len - 1)
+    Ok(HttpRemote<S> {
+        addr: SocketAddr.new(ip, port),
+        host: host,
+        path: string_from(path),
+        credential: credential,
+        dial: dial
+    })
+
+impl<S: Stream> HttpRemote<S>
+    # The server's capabilities, from `<url>/info/refs`.
+    pub fn advertise(self: @HttpRemote<S>) -> Result<Capabilities, TransportError>
+        var suffix: String = string_new()
+        format_into(@&suffix, "/info/refs?service={SMART_SERVICE}")
+        let request: Request = self.request(Method.Get, suffix.as_view(), "*/*")
+        var client: Client<S> = self.exchange(@request, SMART_ADVERT_TYPE)?
+        var advert = SmartAdvert { reader: AdvertReader.new(), stage: AdvertStage.Start }
+        read_answer<S, SmartAdvert>(@&client, @&advert)?
+        Ok(advert.reader.finish())
+
+    # The refs an ls-refs request lists, in the server's order.
+    # Err(Unsupported) unless `server` advertised ls-refs.
+    pub fn ls_refs(
+        self: @HttpRemote<S>,
+        server: @Capabilities,
+        caps: @RequestCaps,
+        req: @LsRefsRequest
+    ) -> Result<Vec<Ref>, TransportError>
+        require_command(server, "ls-refs")?
+        var body: Vec<u8> = vec_new<u8>()
+        match write_ls_refs(@&body, caps, req)
+            Ok(_) => pass
+            Err(e) => return Err(TransportError.Proto(e))
+        var client: Client<S> = self.post_command(span_from_vec<u8>(@body))?
+        var reader: LsRefsReader = LsRefsReader.new(caps.hash)
+        read_answer<S, LsRefsReader>(@&client, @&reader)?
+        Ok(reader.finish())
+
+    # POST `body` to `<url>/git-upload-pack`: the client, its response head
+    # read and its body still on the stream.
+    fn post_command(self: @HttpRemote<S>, body: [u8]) -> Result<Client<S>, TransportError>
+        var suffix: String = string_new()
+        format_into(@&suffix, "/{SMART_SERVICE}")
+        var request: Request = self.request(Method.Post, suffix.as_view(), SMART_RESULT_TYPE)
+        request.add_header("Content-Type", SMART_REQUEST_TYPE)
+        request.set_body(body)
+        self.exchange(@request, SMART_RESULT_TYPE)
+
+    # Connect, send `request` and read the response head: Ok when it is a
+    # 200 of `content_type`, with the body left on the stream.
+    fn exchange(
+        self: @HttpRemote<S>,
+        request: @Request,
+        content_type: StrView
+    ) -> Result<Client<S>, TransportError>
+        let dial: fn(@SocketAddr) -> Result<S, StreamError> = self.dial
+        let stream: S = match dial(@self.addr)
+            Ok(connected) => connected
+            Err(e) => return Err(TransportError.Connect(e))
+        var client: Client<S> = client_new(stream)
+        match client.send(request)
+            Ok(_) => pass
+            Err(e) => return Err(TransportError.Http(e))
+        let response: Response = match client.receive()
+            Ok(head) => head
+            Err(e) => return Err(TransportError.Http(e))
+        let status: u16 = response.status()
+        if status == SMART_UNAUTHORIZED or status == SMART_FORBIDDEN
+            return Err(TransportError.Unauthorized(status))
+        if status != SMART_OK
+            return Err(TransportError.Status(status))
+        let field: StrView = match response.header("content-type")
+            Some(found) => found
+            None => return Err(TransportError.NotSmart)
+        if not strview_to_lower(media_type(field)).as_view().eq(content_type)
+            return Err(TransportError.NotSmart)
+        Ok(client)
+
+    # A request to `<path><suffix>` with the fields every exchange carries.
+    fn request(self: @HttpRemote<S>, method: Method, suffix: StrView, accept: StrView) -> Request
+        var target: String = string_new()
+        format_into(@&target, "{self.path.as_view()}{suffix}")
+        var request: Request = Request.new(method, target.as_view())
+        request.add_header("Host", self.host.as_view())
+        request.add_header("User-Agent", SMART_USER_AGENT)
+        request.add_header("Accept", accept)
+        request.add_header("Git-Protocol", "version=2")
+        request.add_header("Connection", "close")
+        match self.credential
+            Some(credential) => request.add_header("Authorization", credential.header_value())
+            None => pass
+        request
+
+# Negotiate and receive one pack into `sink`, a round per POST, until the
+# server sends the pack; then close the sink and give it back. The caller
+# has offered its haves on `negotiation`. Err(Unsupported) unless `server`
+# advertised fetch. A free function because it is generic over the sink as
+# well as the stream, and a method cannot add a type parameter.
+pub fn fetch_pack<S: Stream, K: PackSink>(
+    remote: @HttpRemote<S>,
+    server: @Capabilities,
+    caps: @RequestCaps,
+    negotiation: @&Negotiation,
+    options: @FetchOptions,
+    sink: K
+) -> Result<K, TransportError>
+    require_command(server, "fetch")?
+    var answer = FetchAnswer { reader: FetchReader.new(caps.hash), sink: sink, ended: Ended.Round }
+    loop
+        var body: Vec<u8> = vec_new<u8>()
+        match negotiation.write_request(@&body, caps, options)
+            Ok(_) => pass
+            Err(e) => return Err(TransportError.Proto(e))
+        var client: Client<S> = remote.post_command(span_from_vec<u8>(@body))?
+        answer.reader = FetchReader.new(caps.hash)
+        read_answer<S, FetchAnswer<K>>(@&client, @&answer)?
+        match answer.ended
+            Pack => break
+            Round => pass
+        match negotiation.on_acks(answer.reader.acks())
+            Ok(_) => pass
+            Err(e) => return Err(TransportError.Proto(e))
+    match answer.sink.close()
+        Ok(_) => Ok(answer.sink)
+        Err(e) => Err(TransportError.Sink(e))
+
+# A TCP connection to `addr`, the Linux dial function.
+pub fn dial_tcp(addr: @SocketAddr) -> Result<TcpStream, StreamError>
+    match addr.ip()
+        IpAddr.V4(v4) =>
+            let host: String = v4.to_string()
+            TcpStream.connect(host.as_view(), addr.port() as i32)
+        IpAddr.V6(_) => Err(StreamError.Failed(Errno.Inval))
+
+# Something that reads one answer, packet by packet.
+trait AnswerReader
+    # Take a packet that is not NeedMore. Complete once the answer is whole.
+    fn take(self: @&Self, pkt: Packet) -> Result<Step, TransportError>
+
+impl AnswerReader for LsRefsReader
+    fn take(self: @&LsRefsReader, pkt: Packet) -> Result<Step, TransportError>
+        match self.on_packet(pkt)
+            Ok(step) => Ok(step)
+            Err(e) => Err(TransportError.Proto(e))
+
+# Where an advertisement served over HTTP has got to.
+enum AdvertStage
+    Start                       # a `# service=` line may come first
+    Service                     # inside the `# service=` section, until its flush
+    Advert                      # git's v2 advertisement
+
+# The advertisement as served over HTTP: an optional `# service=` line and
+# its flush, which a server that also speaks v0 sends first, then the v2
+# advertisement.
+struct SmartAdvert
+    reader: AdvertReader
+    stage: AdvertStage
+
+impl AnswerReader for SmartAdvert
+    fn take(self: @&SmartAdvert, pkt: Packet) -> Result<Step, TransportError>
+        match self.stage
+            Start =>
+                self.stage = AdvertStage.Advert
+                if is_service_line(pkt)
+                    self.stage = AdvertStage.Service
+                    return Ok(Step.More)
+            Service =>
+                match pkt
+                    Flush =>
+                        self.stage = AdvertStage.Advert
+                        return Ok(Step.More)
+                    _ => return Err(TransportError.Proto(ProtoError.UnexpectedPacket))
+            Advert => pass
+        match self.reader.on_packet(pkt)
+            Ok(step) => Ok(step)
+            Err(e) => Err(TransportError.Proto(e))
+
+fn is_service_line(pkt: Packet) -> bool
+    match pkt
+        Data(payload) => payload_text(payload).eq(SMART_SERVICE_LINE)
+        _ => false
+
+# How a fetch answer ended.
+enum Ended
+    Round                       # the acknowledgments closed it: another round follows
+    Pack                        # the packfile closed it: the fetch is done
+
+# One fetch answer, its pack frames handed to `sink` as they arrive.
+struct FetchAnswer<K: PackSink>
+    reader: FetchReader
+    sink: K
+    ended: Ended
+
+impl<K: PackSink> AnswerReader for FetchAnswer<K>
+    fn take(self: @&FetchAnswer<K>, pkt: Packet) -> Result<Step, TransportError>
+        let event: FetchEvent = match self.reader.on_packet(pkt)
+            Ok(found) => found
+            Err(e) => return Err(TransportError.Proto(e))
+        match event
+            More => Ok(Step.More)
+            Progress(_) => Ok(Step.More)
+            Pack(bytes) =>
+                match self.sink.accept(bytes)
+                    Ok(_) => Ok(Step.More)
+                    Err(e) => Err(TransportError.Sink(e))
+            RoundOver =>
+                self.ended = Ended.Round
+                Ok(Step.Complete)
+            PackDone =>
+                self.ended = Ended.Pack
+                Ok(Step.Complete)
+
+fn require_command(server: @Capabilities, command: StrView) -> Result<(), TransportError>
+    if server.has(command)
+        return Ok(())
+    Err(TransportError.Unsupported(string_from(command)))
+
+# A Content-Type's media type, without its parameters.
+fn media_type(field: StrView) -> StrView
+    field.take(field.find_byte(';')).trim()
+
+# Feed the response body to `reader` as it arrives, until the reader says the
+# answer is whole. Bytes after that are left unread: the connection closes.
+fn read_answer<S: Stream, R: AnswerReader>(
+    client: @&Client<S>,
+    reader: @&R
+) -> Result<(), TransportError>
+    var packets: PktReader = PktReader.new()
+    var chunk: Vec<u8> = vec_new<u8>()
+    loop
+        chunk.clear()
+        let got: i64 = match client.read_body(@&chunk)
+            Ok(n) => n
+            Err(e) => return Err(TransportError.Http(e))
+        if got == 0
+            packets.finish()
+        else
+            packets.feed(chunk.as_view().as_bytes())
+        loop
+            let pkt: Packet = match packets.next()
+                Ok(found) => found
+                Err(e) => return Err(TransportError.Framing(e))
+            match pkt
+                NeedMore => break
+                _ => pass
+            match reader.take(pkt)?
+                Complete => return Ok(())
+                More => pass
+        if got == 0
+            return Err(TransportError.Truncated)
