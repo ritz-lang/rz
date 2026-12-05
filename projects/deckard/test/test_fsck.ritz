@@ -23,6 +23,8 @@ const FSCK_GIT: StrView = "/usr/bin/git"
 const FSCK_DIR_MODE: i32 = 493
 const FSCK_FILE_MODE: i32 = 420    # 0644, so a read-only fixture can be corrupted
 const FSCK_ZERO_ID: StrView = "0000000000000000000000000000000000000000"
+const FSCK_GIT_OBJECT_ERROR: i32 = 1
+const FSCK_GIT_LEGACY_PACK: i32 = 4    # git before 2.56: a corrupt pack
 
 # The environment git runs with: no host or system configuration.
 fn fsck_git_env() -> [2]StrView
@@ -126,13 +128,22 @@ fn fsck_head_ref(root: StrView) -> String
     let cap: Captured = fsck_git_ok(@args)
     string_from(fsck_trimmed(@cap))
 
-# The exit status of `git fsck --no-dangling` at `root`.
+# The exit status of `git fsck --no-dangling` at `root`, as git 2.56 and
+# later give it.
 fn fsck_git_exit(root: StrView) -> i32
     let args: [4]StrView = ["-C", root, "fsck", "--no-dangling"]
     let env = fsck_git_env()
     match exec_capture(FSCK_GIT, @args, @env, "")
-        Ok(c) => c.status.exit_code
+        Ok(c) => fsck_without_legacy_pack_bit(c.status.exit_code)
         Err(_) => -1
+
+# A git fsck status with the pack bit older git sets moved to the object
+# bit: git 2.56 retired the pack bit and reports a corrupt pack or packed
+# object as an object error, and deckard follows it.
+fn fsck_without_legacy_pack_bit(status: i32) -> i32
+    if (status & FSCK_GIT_LEGACY_PACK) == 0
+        return status
+    (status - FSCK_GIT_LEGACY_PACK) | FSCK_GIT_OBJECT_ERROR
 
 # Run our fsck over `root` from `tips`, requiring the repository to open.
 [[test_helper]]
@@ -621,7 +632,7 @@ fn test_fsck_reports_a_bad_pack_crc() -> i32
     let report: FsckReport = fsck_report_for(root.as_view(), @tips)
     assert fsck_has_bad_pack_crc(@report), "the object's stored CRC does not match"
     assert report.exit_status() == fsck_git_exit(root.as_view()), "matching git"
-    assert report.exit_status() == 4, "a bad pack CRC is exit 4"
+    assert report.exit_status() == 1, "a bad pack CRC is an object error, exit 1"
     remove_dir_all(root.as_view())
     0
 
@@ -779,7 +790,7 @@ fn test_fsck_reports_an_object_packed_under_the_wrong_id() -> i32
     assert report.loose_objects() == 0, "everything is packed"
     assert fsck_has_corrupt_packed(@report, named), "the packed body does not hash to its ID"
     assert report.exit_status() == fsck_git_exit(root.as_view()), "matching git"
-    assert report.exit_status() == 4, "a corrupt packed object is exit 4"
+    assert report.exit_status() == 1, "a corrupt packed object is an object error, exit 1"
     remove_dir_all(root.as_view())
     0
 
@@ -807,18 +818,18 @@ fn test_fsck_report_carries_status_and_text() -> i32
     assert not missing.is_error(), "missing is a report, not an error line"
 
     let packed: Finding = Finding.CorruptPacked(id, StoredProblem.Unreadable)
-    assert packed.status_bit() == 4, "a corrupt packed object is status 4"
+    assert packed.status_bit() == 1, "a corrupt packed object is an object error"
     assert packed.describe().len() > 0, "the corrupt packed object describes itself"
 
     let crc: Finding = Finding.BadPackCrc(0, id)
-    assert crc.status_bit() == 4, "a bad pack CRC is status 4"
+    assert crc.status_bit() == 1, "a bad pack CRC is an object error"
 
     let bad_mode: Finding = Finding.MalformedTree(id, ObjectProblem.BadMode)
     assert bad_mode.status_bit() == 1, "a malformed tree is an error"
     assert bad_mode.describe().len() > 0, "the malformed tree describes itself"
 
     let pack: Finding = Finding.CorruptPack(0, PackProblem.IndexChecksum)
-    assert pack.status_bit() == 4, "an index checksum failure is status 4"
+    assert pack.status_bit() == 1, "an index checksum failure is an object error"
     assert pack.describe().len() > 0, "the corrupt pack describes itself"
 
     assert ObjectProblem.BadMode.describe().len() > 0, "a problem describes itself"
