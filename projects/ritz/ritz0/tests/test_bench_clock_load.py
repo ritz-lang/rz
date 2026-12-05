@@ -7,12 +7,20 @@ takes is counted as the routine's. On the CPU clock (`--clock cpu`) only the
 time the bench thread ran is counted.
 
 These tests build a bench whose one call spins for longer than a scheduler
-slice, then run it pinned to one CPU, first alone and then beside spinning
-processes pinned to the same CPU. The wall-clock figure is expected to
-degrade (that shows the load is real) while the CPU-clock figure holds.
+slice, then run it pinned to one CPU, alone and beside spinning processes
+pinned to the same CPU. The wall-clock figure is expected to degrade (that
+shows the load is real) while the CPU-clock figure holds.
+
+The CPU clock still counts what a shared host does to the bench's own
+instructions: a busy SMT sibling, a cache another room just flushed. That
+noise lands on the idle runs as often as the loaded ones and only ever adds
+time, so one idle/loaded pair can disagree by a third either way. The test
+alternates idle and loaded runs over several rounds and compares the best of
+each side: the noise has to hit every run of one side to move the ratio.
 """
 
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -36,7 +44,12 @@ COMPILER = "ritz0"
 SPIN_ITERATIONS = 20_000_000
 
 HOGS = 3
-BUDGET_MS = 400
+BUDGET_MS = 100
+
+# Alternating idle/loaded rounds. On a host with every other CPU busy, the
+# CPU-clock ratio of a single pair ranged over 0.75..1.34; the ratio of the
+# fastest call of five rounds a side stayed within 0.99..1.01.
+ROUNDS = 5
 
 # Beside HOGS spinners the routine gets about 1/(HOGS+1) of the CPU, so its
 # wall-clock time per call grows by about HOGS+1. Requiring half of that
@@ -92,23 +105,47 @@ def bench_exe(tmp_path_factory):
     return exe
 
 
-@contextmanager
-def _load_on(cpu: int):
-    """HOGS processes spinning on `cpu` for the duration of the block."""
-    hogs = [subprocess.Popen(["taskset", "-c", str(cpu), sys.executable,
-                              "-c", "while True: pass"])
-            for _ in range(HOGS)]
-    try:
-        time.sleep(0.2)  # let the scheduler give them their share
-        yield
-    finally:
-        for hog in hogs:
+class _Hogs:
+    """HOGS processes pinned to one CPU, spinning only while resumed."""
+
+    def __init__(self, cpu: int):
+        self.procs = [subprocess.Popen(["taskset", "-c", str(cpu),
+                                        sys.executable, "-c",
+                                        "while True: pass"])
+                      for _ in range(HOGS)]
+        self._signal(signal.SIGSTOP)
+
+    def _signal(self, sig: int):
+        for hog in self.procs:
+            hog.send_signal(sig)
+
+    @contextmanager
+    def spinning(self):
+        """The hogs compete for the CPU for the duration of the block."""
+        self._signal(signal.SIGCONT)
+        try:
+            time.sleep(0.05)  # let the scheduler give them their share
+            yield
+        finally:
+            self._signal(signal.SIGSTOP)
+
+    def kill(self):
+        for hog in self.procs:
             hog.kill()
-        for hog in hogs:
+        for hog in self.procs:
             hog.wait()
 
 
-def _median_ns(exe: str, cpu: int, clock: str) -> int:
+@contextmanager
+def _hogs_on(cpu: int):
+    hogs = _Hogs(cpu)
+    try:
+        yield hogs
+    finally:
+        hogs.kill()
+
+
+def _report(exe: str, cpu: int, clock: str) -> dict:
     proc = subprocess.run(
         ["taskset", "-c", str(cpu), exe, "--json", "--clock", clock,
          "--time", str(BUDGET_MS)],
@@ -116,8 +153,8 @@ def _median_ns(exe: str, cpu: int, clock: str) -> int:
     assert proc.returncode == 0, proc.stderr or proc.stdout
     report = bench_runner.parse_report(proc.stdout)
     assert len(report) == 1, proc.stdout
-    assert report[0]["median_ns"] > 0, proc.stdout
-    return report[0]["median_ns"]
+    assert report[0]["min_ns"] > 0, proc.stdout
+    return report[0]
 
 
 def test_an_unknown_clock_is_a_usage_error(bench_exe):
@@ -129,12 +166,22 @@ def test_an_unknown_clock_is_a_usage_error(bench_exe):
 
 def test_a_loaded_cpu_slows_the_wall_clock_but_not_the_cpu_clock(bench_exe):
     cpu = _cpu()
-    idle_wall = _median_ns(bench_exe, cpu, "wall")
-    idle_cpu = _median_ns(bench_exe, cpu, "cpu")
-    with _load_on(cpu):
-        loaded_wall = _median_ns(bench_exe, cpu, "wall")
-        loaded_cpu = _median_ns(bench_exe, cpu, "cpu")
+    idle = {"wall": [], "cpu": []}
+    loaded = {"wall": [], "cpu": []}
+    with _hogs_on(cpu) as hogs:
+        for _ in range(ROUNDS):
+            for clock in idle:
+                idle[clock].append(_report(bench_exe, cpu, clock))
+            with hogs.spinning():
+                for clock in loaded:
+                    loaded[clock].append(_report(bench_exe, cpu, clock))
 
+    # The load slows most calls, so the wall clock is judged on medians; the
+    # CPU clock on each side's fastest call, the one host noise missed.
+    idle_wall = min(r["median_ns"] for r in idle["wall"])
+    loaded_wall = min(r["median_ns"] for r in loaded["wall"])
+    idle_cpu = min(r["min_ns"] for r in idle["cpu"])
+    loaded_cpu = min(r["min_ns"] for r in loaded["cpu"])
     assert loaded_wall / idle_wall >= WALL_SLOWDOWN_FLOOR, (
         f"the load did not take: wall {idle_wall} -> {loaded_wall} ns")
     assert loaded_cpu / idle_cpu <= CPU_SLOWDOWN_CEILING, (
