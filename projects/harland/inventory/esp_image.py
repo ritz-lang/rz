@@ -16,6 +16,10 @@ alias, so callers keep mixed case and names longer than 8.3. The reader
 follows LFN entries and the NT lower-case flags, since the firmware's FAT
 driver writes both.
 
+Without --size-mib, `build` sizes the image to its files: the smallest whole
+MiB, and at least MIN_SIZE_MIB, that leaves FREE_MIB free on the ESP for what
+the firmware writes there (the harland loader's \\harland-boot.log).
+
 Usage:
     esp_image.py build OUT.img --efi HWINV.EFI [--size-mib N] [--label NAME]
     esp_image.py build OUT.img --file DEST=SRC ... [--no-readme]
@@ -45,6 +49,8 @@ VOLUME_LABEL = b"HWINV      "
 DOS_DATE = ((2026 - 1980) << 9) | (1 << 5) | 1     # 2026-01-01
 DOS_TIME = 0
 EOC = 0x0FFFFFFF
+MIN_SIZE_MIB = 64                    # the smallest image `build` makes by itself
+FREE_MIB = 8                         # room left for files the firmware writes
 
 README = (b"Ritz hardware inventory stick (AGAST #3406)\r\n"
           b"\r\n"
@@ -190,6 +196,7 @@ class _Fat32:
         return first, n
 
     def put(self, first, payload):
+        payload = memoryview(payload)      # cluster slices without copies
         for i in range(0, max(len(payload), 1), self.csize):
             self.data[first + i // self.csize] = payload[i:i + self.csize]
 
@@ -280,12 +287,45 @@ def _write_dir(fs, node, cluster, parent, label):
     fs.put(cluster, b"".join(entries))
 
 
-def _fat_partition(part_sectors, files, label):
+def _layout(part_sectors, files, label):
+    """A FAT32 of part_sectors with `files` allocated and written, unrendered."""
     fs = _Fat32(part_sectors)
     tree = _tree(files)
     fs.alloc(_dir_bytes(tree, root=True))  # the root directory: cluster 2
     _write_dir(fs, tree, 2, None, label)
-    return fs.render(label)
+    return fs
+
+
+def _part_sectors(size_mib):
+    """The ESP's first-to-last sector count in a size_mib image (MiB aligned)."""
+    total = size_mib * 1024 * 1024 // SECTOR
+    last_usable = total - 1 - 1 - GPT_ENTRY_SECTORS
+    part_end = (last_usable + 1) // PART_START * PART_START - 1
+    return part_end - PART_START + 1
+
+
+def free_bytes(size_mib, files):
+    """Bytes left free on the ESP of a size_mib image holding `files`, or -1
+    if they do not fit."""
+    try:
+        fs = _layout(_part_sectors(size_mib), files, VOLUME_LABEL)
+    except ValueError as e:
+        if str(e) != "image full":
+            raise
+        return -1
+    return (fs.clusters - (fs.next - 2)) * fs.csize
+
+
+def fit_size_mib(files):
+    """The smallest image size, at least MIN_SIZE_MIB, whose ESP holds `files`
+    with FREE_MIB to spare."""
+    mib = 1024 * 1024
+    payload = sum(len(data) for data in files.values())
+    # Nothing smaller can fit: the 1 MiB before the ESP, the files and the room.
+    size = max(MIN_SIZE_MIB, 1 + FREE_MIB + -(-payload // mib))
+    while free_bytes(size, files) < FREE_MIB * mib:
+        size += 1
+    return size
 
 
 def _gpt_header(my_lba, alt_lba, entries_lba, last_usable, entries_crc):
@@ -305,9 +345,9 @@ def build_image(out, files, size_mib=64, label=VOLUME_LABEL):
     total = size_mib * 1024 * 1024 // SECTOR
     last_lba = total - 1
     last_usable = last_lba - 1 - GPT_ENTRY_SECTORS
-    part_end = (last_usable + 1) // PART_START * PART_START - 1   # MiB aligned end
-    part_sectors = part_end - PART_START + 1
-    part = _fat_partition(part_sectors, files, label)
+    part_sectors = _part_sectors(size_mib)
+    part_end = PART_START + part_sectors - 1
+    part = _layout(part_sectors, files, label).render(label)
 
     entry = bytearray(GPT_ENTRY_SIZE)
     entry[0:16] = ESP_TYPE.bytes_le
@@ -476,7 +516,8 @@ def main(argv=None):
     b.add_argument("--no-readme", action="store_true",
                    help="omit the inventory stick's README.TXT")
     b.add_argument("--label", default="HWINV", help="FAT volume label (default HWINV)")
-    b.add_argument("--size-mib", type=int, default=64)
+    b.add_argument("--size-mib", type=int,
+                   help=f"image size (default: fit the files, at least {MIN_SIZE_MIB})")
     x = sub.add_parser("extract", help="copy every file off an image's ESP")
     x.add_argument("img")
     x.add_argument("dest")
@@ -501,10 +542,16 @@ def main(argv=None):
             ap.error("nothing to add: give --efi and/or --file")
         if not args.no_readme:
             files["README.TXT"] = README
-        build_image(args.out, files, size_mib=args.size_mib,
-                    label=_label_bytes(args.label))
+        size_mib = args.size_mib or fit_size_mib(files)
+        try:
+            build_image(args.out, files, size_mib=size_mib, label=_label_bytes(args.label))
+        except ValueError as e:
+            if str(e) != "image full":
+                raise
+            ap.error(f"the files do not fit in {size_mib} MiB: give --size-mib "
+                     f"{fit_size_mib(files)} or more, or omit it to fit them")
         payload = sum(1 for name in files if name != "README.TXT")
-        print(f"{args.out}: {args.size_mib} MiB, GPT + FAT32 ESP with {payload} file(s)")
+        print(f"{args.out}: {size_mib} MiB, GPT + FAT32 ESP with {payload} file(s)")
         return 0
     if args.cmd == "read":
         key = args.path.strip("/")

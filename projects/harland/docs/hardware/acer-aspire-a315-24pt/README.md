@@ -99,7 +99,7 @@ The stick and a dry run of the same image are the agent half (#5294); this
 is Aaron's hands-on step. Build and rehearse it before touching chungus:
 
 ```bash
-make -C projects/harland laptop-img     # build/laptop.img (~64 MiB)
+make -C projects/harland laptop-img     # build/laptop.img (sized to fit, >= 64 MiB)
 make -C projects/harland test-laptop    # boots that exact image as below
 ```
 
