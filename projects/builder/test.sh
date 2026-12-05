@@ -69,6 +69,15 @@ BUDGET_MIB=400  # unpacked; README.md, "Size"
 fails=0
 ok()  { echo "ok   - $1"; }
 bad() { echo "FAIL - $1"; fails=$((fails + 1)); }
+# The case running now. A command that stops the script under set -e names
+# it, so no case ends the run in silence.
+case_name="setup"
+# ERR also fires under set +e, where a case reads the status itself.
+on_err() {
+    [[ $- == *e* ]] || return 0
+    echo "FAIL - $case_name: '$2' exited $1 at line $3, ending the run"
+}
+trap 'on_err $? "$BASH_COMMAND" $LINENO' ERR
 
 work="$(mktemp -d)"
 boot_tag="rz-builder-bootstrap:${commit:0:12}"
@@ -109,6 +118,7 @@ build() {
 }
 
 echo "=== pass 1: bootstrap stage ==="
+case_name="pass 1: bootstrap stage"
 build --target bootstrap -t "$boot_tag"
 images+=("$boot_tag")
 sha="$(docker run --rm "$boot_tag" sha256sum projects/ritz/ritz1/build/ritz1 | cut -d' ' -f1)"
@@ -125,6 +135,7 @@ fi
 
 tag="rz-builder:${commit:0:12}-${sha:0:12}"
 echo "=== pass 2: runtime image $tag ==="
+case_name="pass 2: runtime image"
 build --build-arg "RZ_COMMIT=$commit" --build-arg "RITZ1_SHA256=$sha" -t "$tag"
 images+=("$tag")
 
@@ -133,12 +144,14 @@ images+=("$tag")
 run() { docker run --rm --network=none --entrypoint "$1" "$tag" "${@:2}"; }
 
 echo "=== checks ==="
+case_name="labels"
 label() { docker image inspect "$tag" --format "{{ index .Config.Labels \"$1\" }}"; }
 [[ "$(label dev.ritz.rz.commit)" == "$commit" ]] && ok "label dev.ritz.rz.commit is $commit" \
     || bad "label dev.ritz.rz.commit is '$(label dev.ritz.rz.commit)', want $commit"
 [[ "$(label dev.ritz.ritz1.sha256)" == "$sha" ]] && ok "label dev.ritz.ritz1.sha256 is the shipped binary's" \
     || bad "label dev.ritz.ritz1.sha256 is '$(label dev.ritz.ritz1.sha256)', want $sha"
 
+case_name="native tools"
 # Every tool the survey found a build calling (README.md, "Native tools").
 for t in clang ld.lld lld-link llvm-ar as ld readelf objcopy ar nm objdump python3; do
     if out="$(run "$t" --version 2>&1)"; then ok "$t runs: $(head -1 <<<"$out")"; else bad "$t --version: $out"; fi
@@ -148,6 +161,7 @@ if out="$(run python3 -m pytest --version 2>&1)"; then ok "pytest runs: $(head -
 major="$(run clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -1)"
 [[ "$major" == "$LLVM_MAJOR" ]] && ok "clang is LLVM $LLVM_MAJOR" || bad "clang is LLVM '$major', want $LLVM_MAJOR"
 
+case_name="ritz1 runs"
 # ritz1 has no --version: its usage line shows the loader and libc
 # resolved, and compiling a file shows it works.
 usage="$(run projects/ritz/ritz1/build/ritz1 2>&1 || true)"
@@ -155,6 +169,7 @@ grep -q '^Usage: ritz1 ' <<<"$usage" && ok "ritz1 runs (usage)" || bad "ritz1: $
 ir="$(run sh -c 'printf "fn main() -> i32\n    42\n" > /tmp/m.ritz && projects/ritz/ritz1/build/ritz1 /tmp/m.ritz -o /tmp/m.ll && grep -c "^define" /tmp/m.ll' 2>&1)" \
     && ok "ritz1 compiles a file to IR ($ir definitions)" || bad "ritz1 compile: $ir"
 
+case_name="hello"
 # hello: a package outside the image's tree, mounted read-only. The
 # entrypoint builds and tests it and writes /out. The mount must not change.
 mkdir -p "$work/hello/src" "$work/hello/test" "$work/hello-out"
@@ -210,6 +225,7 @@ else
     bad "hello binary printed '$hello_bin'"; sed 's/^/     | /' "$work/hello-bin.log"
 fi
 
+case_name="cache"
 # AGAST #4857: a persistent CAS (RZ_BUILDER_CACHE). Two runs of hello on one
 # mounted cache: the first compiles ritzlib, the second compiles nothing and
 # gives the same binary and test count. A different compiler (the image's
@@ -220,12 +236,12 @@ cached_hello() {  # <name> [command run in the container instead of the entrypoi
     mkdir -p "$work/$1-out"
     local -a cmd=(/src/projects/hello) ep=()
     [[ -n ${2:-} ]] && { ep=(--entrypoint bash); cmd=(-c "$2"); }
-    local t0=$SECONDS
+    local t0=$SECONDS rc=0
     docker run --rm --network=none --security-opt seccomp=unconfined \
         -v "$work/hello:/src/projects/hello:ro" -v "$work/$1-out:/out" \
         -v "$work/cas:/cache" -e RZ_BUILDER_CACHE=/cache "${ep[@]}" \
-        "$tag" "${cmd[@]}" >"$work/$1.log" 2>&1
-    echo "$? $((SECONDS - t0))"
+        "$tag" "${cmd[@]}" >"$work/$1.log" 2>&1 || rc=$?
+    echo "$rc $((SECONDS - t0))"
 }
 cas_field() {  # <name> <python expression over the summary `s`>
     python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' \
@@ -278,6 +294,7 @@ else
     grep '📦' "$work/other-out/build.log" | sed 's/^/     | /'
 fi
 
+case_name="cache: read-only"
 # A cache it can't write (huburght's volume before the repo is trusted, or a
 # misowned mount) runs uncached with a warning, never fails the package.
 mkdir -p "$work/ro-out"
@@ -294,6 +311,7 @@ else
     sed 's/^/     | /' "$work/ro.log" | tail -20
 fi
 
+case_name="buddhafinger"
 # buddhafinger (AGAST #4867, the epic's consumer), mounted read-only from
 # the commit's tree, on a cold private CAS: against the packed ritzlib, then
 # with a changed compiler, which refuses the archives and compiles ritzlib
@@ -308,11 +326,11 @@ bf_run() {  # <name> [RITZ1 of a changed compiler]: prints "<rc> <seconds>"
         ep=(--entrypoint bash)
         cmd=(-c 'cp /rz/projects/ritz/ritz1/build/ritz1 /tmp/r1 && printf x >> /tmp/r1 && RITZ1=/tmp/r1 exec rz-builder /src/projects/buddhafinger')
     fi
-    local t0=$SECONDS
+    local t0=$SECONDS rc=0
     docker run --rm --network=none --security-opt seccomp=unconfined \
         -v "$work/bf/projects/buddhafinger:/src/projects/buddhafinger:ro" \
-        -v "$work/$1-out:/out" "${ep[@]}" "$tag" "${cmd[@]}" >"$work/$1.log" 2>&1
-    echo "$? $((SECONDS - t0))"
+        -v "$work/$1-out:/out" "${ep[@]}" "$tag" "${cmd[@]}" >"$work/$1.log" 2>&1 || rc=$?
+    echo "$rc $((SECONDS - t0))"
 }
 read -r bf_rc bf_s < <(bf_run bf-prebuilt)
 read -r bfsrc_rc bfsrc_s < <(bf_run bf-source changed)
@@ -335,6 +353,7 @@ else
     sed 's/^/     | /' "$work/bf-source.log" | tail -30
 fi
 
+case_name="a package that does not compile"
 # A package that does not compile: non-zero exit, summary.json ok false.
 mkdir -p "$work/bad/src" "$work/bad-out"
 cat > "$work/bad/ritz.toml" <<'EOF'
@@ -367,6 +386,7 @@ else
     sed 's/^/     | /' "$work/bad-entry.log" | tail -20
 fi
 
+case_name="mounted workspace"
 # main.yml's builder-matrix form (AGAST #4847): the commit's whole tree
 # mounted read-only as RZ_ROOT, an in-tree package outside projects/, built
 # only (it has no tests), by the image's own compiler, which the checkout
@@ -391,6 +411,7 @@ else
     sed 's/^/     | /' "$work/ws-entry.log" | tail -30
 fi
 
+case_name="rz-builder os"
 # `rz-builder os` (AGAST #5070): the same mounted tree's OS layer, built
 # with the image's toolchain alone into /out/ritz1/debug/. Its MANIFEST
 # names the image's ritz1 by sha256, the tree by --tree, and the kernel,
@@ -428,6 +449,7 @@ set -e
 [[ $os_usage_rc -eq 2 ]] && ok "rz-builder os without --tree exits 2" \
     || bad "rz-builder os without --tree exited $os_usage_rc, want 2"
 
+case_name="no package argument"
 set +e
 docker run --rm --network=none --security-opt seccomp=unconfined \
     "$tag" >"$work/usage.log" 2>&1
@@ -436,12 +458,14 @@ set -e
 [[ $usage_rc -eq 2 ]] && ok "no package argument exits 2" \
     || bad "no package argument exited $usage_rc, want 2"
 
+case_name="rz0 build --all"
 if run ./rz0 build --all --compiler ritz1 > "$work/all.log" 2>&1; then
     ok "rz0 build --all under ritz1: $(grep -c '^PKG PASS' "$work/all.log") packages, every one the image ships"
 else
     bad "rz0 build --all under ritz1"; grep -E 'PKG FAIL|✗' "$work/all.log" | sed 's/^/     | /'
 fi
 
+case_name="what must not ship"
 # What must not ship.  test/ ships only where a manifest lists it as sources
 # (stage_tree.py); a corpus no manifest builds would be in one of these.
 # (Debian's own __pycache__ under /usr is its precompiled stdlib: fine.)
@@ -449,6 +473,7 @@ stray="$(run sh -c 'find / -xdev \( -name .git -o -path /src -o -path /opt/venv 
 [[ -z "$stray" ]] && ok "no .git, checkout, caches or ritzlib/example test corpora in the image" \
     || { bad "the image ships what it must not:"; sed 's/^/     | /' <<<"$stray"; }
 
+case_name="image size"
 # The budget is on the unpacked filesystem, measured inside the image:
 # `docker image inspect .Size` is the compressed content size under the
 # containerd image store and the unpacked size under overlay2, so it would

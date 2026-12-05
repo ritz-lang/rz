@@ -2367,7 +2367,13 @@ def link_freestanding_elf(bin_config: BinaryConfig, bin_path: Path,
     if bin_config.pic:
         mode.extend(["--pie", "--no-dynamic-linker"])
     linker_script = bin_config.linker_script
-    if linker_script and linker_script.exists():
+    if linker_script:
+        # Linking without the named script would still succeed, at an
+        # address the kernel does not load.
+        if not linker_script.is_file():
+            print(f"  ✗ {bin_config.name}: linker script {linker_script} not found",
+                  file=sys.stderr)
+            return False
         mode.extend(["-T", str(linker_script)])
     producer = link_producer()
     if producer is None:
