@@ -65,6 +65,7 @@ def cmd_build(args):
     # (producers.py) names the one binary it publishes, so a package's other
     # bins (rllvm's harland twin, its ir printer) are not compiled for it.
     bins = getattr(args, 'bins', None)
+    target_os = getattr(args, 'target_os', None)
     # The selector names a target within one package; it cannot mean anything
     # across a workspace. Refuse it instead of failing every other package on
     # a [[bin]] it never declared.
@@ -122,7 +123,8 @@ def cmd_build(args):
             continue
 
         result = build_package(pkg_dir, config, keep_artifacts=keep_artifacts, use_cache=use_cache, profile_name=profile_name, compiler=compiler,
-                               invoked_as=invoked_as if invoked_as else pkg_dir, bins=bins)
+                               invoked_as=invoked_as if invoked_as else pkg_dir, bins=bins,
+                               target_os=target_os)
         # `result.ok` is "every declared binary produced an artifact", NOT
         # "at least one did" — see PackageBuildResult (AGAST #1314).
         if not result.ok:
@@ -452,6 +454,9 @@ def build_parser():
     build_parser.add_argument("--bin", dest="bins", action="append", metavar="NAME",
                               help="Build only this [[bin]] (repeatable). The build fails if the "
                                    "package declares no such buildable target.")
+    build_parser.add_argument("--target-os", dest="target_os", metavar="OS",
+                              help="Build only the [[bin]]s whose target_os is OS (linux, "
+                                   "harland), and no [[lib]]s, as the native rz does.")
 
     # test
     test_parser = subparsers.add_parser("test", help="Build and test packages")

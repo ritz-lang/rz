@@ -323,17 +323,20 @@ class TestSurvey:
 
 
 class TestBuildFlags:
-    """`rz0 build` passes build.py's -g/--no-cache through (AGAST #5101).
+    """`rz0 build` passes build.py's -g/--no-cache/--target-os through (AGAST #5101).
 
     regen.sh keeps the .ll files and deploy.sh refuses the cache; both used
     to call `python3 build.py build ... -g --no-cache` directly. They now go
-    through rz0, which must forward those switches unchanged.
+    through rz0, which must forward those switches unchanged. The Indium
+    stager passes --target-os to whichever rz builds the image, the native
+    one or this (the builder image's).
     """
 
     @pytest.mark.unit
     def test_build_parser_accepts_debug_and_no_cache(self, rz):
-        ns = rz.build_parser().parse_args(["build", "p", "-g", "--no-cache"])
-        assert ns.debug and ns.no_cache
+        ns = rz.build_parser().parse_args(
+            ["build", "p", "-g", "--no-cache", "--target-os", "harland"])
+        assert ns.debug and ns.no_cache and ns.target_os == "harland"
 
     @pytest.mark.unit
     def test_build_forwards_debug_and_no_cache(self, rz, monkeypatch):
@@ -342,7 +345,9 @@ class TestBuildFlags:
         monkeypatch.setattr(
             rz, "run_build_many",
             lambda projects, extra: seen.update(projects=projects, extra=list(extra)) or 0)
-        args = rz.build_parser().parse_args(["build", "p", "-g", "--no-cache"])
+        args = rz.build_parser().parse_args(
+            ["build", "p", "-g", "--no-cache", "--target-os", "harland"])
         assert rz.cmd_build(args) == 0
         assert seen["projects"] == ["p"]
-        assert seen["extra"] == ["--compiler", "ritz1", "--debug", "--no-cache"]
+        assert seen["extra"] == ["--compiler", "ritz1", "--debug", "--no-cache",
+                                 "--target-os", "harland"]

@@ -2823,7 +2823,7 @@ def link_convenience_binary(pkg_dir: Path, name: str, bin_path: Path) -> None:
               file=sys.stderr)
 
 
-def build_package(pkg_dir: Path, config: dict, keep_artifacts: bool = False, use_cache: bool = True, profile_name: str = None, compiler: str = "ritz0", invoked_as: Path | None = None, bins: list[str] | None = None) -> PackageBuildResult:
+def build_package(pkg_dir: Path, config: dict, keep_artifacts: bool = False, use_cache: bool = True, profile_name: str = None, compiler: str = "ritz0", invoked_as: Path | None = None, bins: list[str] | None = None, target_os: str | None = None) -> PackageBuildResult:
     """Build all binaries and libraries in a package.
 
     Args:
@@ -2846,6 +2846,8 @@ def build_package(pkg_dir: Path, config: dict, keep_artifacts: bool = False, use
                      publishes; a name the package does not declare buildable
                      fails the build, so a selector can never publish nothing
                      (#5094: a second rllvm bin once doubled a cold build).
+        target_os:   Build only the [[bin]]s whose target_os is this, and no
+                     [[lib]]s (`rz build --target-os`, the Indium stager).
     """
     pkg_name = config["package"]["name"]
     profile = get_build_profile(config, profile_name)
@@ -2885,6 +2887,11 @@ def build_package(pkg_dir: Path, config: dict, keep_artifacts: bool = False, use
         by_name = {b.name: b for b in plan.buildable}
         missing_bins = [name for name in wanted if name not in by_name]
         plan.buildable = [by_name[name] for name in wanted if name in by_name]
+    # `--target-os OS`: that OS's [[bin]]s only, and no [[lib]]s, as the
+    # native rz's BinaryPlan.keep_os (projects/rz/lib/manifest_plan.ritz).
+    if target_os is not None:
+        plan.buildable = [b for b in plan.buildable if b.target_os == target_os]
+        plan.libraries = []
     # A target that could not even be resolved is a failure, not an absence.
     tally = _PackageTally(failed=[u.name for u in plan.unresolved])
     for name in missing_bins:
@@ -2923,7 +2930,7 @@ def build_package(pkg_dir: Path, config: dict, keep_artifacts: bool = False, use
 
     # A filtered build deliberately skipped the other bins, so their sources
     # are not orphans and must not be reported as such (#5094).
-    orphans = [] if bins else report_orphans(
+    orphans = [] if bins or target_os is not None else report_orphans(
         pkg_dir, attempted=bool(plan.buildable or plan.libraries),
         display_path=_display_path,
         test_reached=lambda: test_reached_modules(
