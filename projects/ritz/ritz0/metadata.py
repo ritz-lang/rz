@@ -84,6 +84,7 @@ class TraitMeta:
     """Trait metadata."""
     name: str
     methods: List[Dict[str, Any]]  # [{name, params, ret_type}]
+    type_params: List[str] = field(default_factory=list)  # `T` of `trait Conv<T>`
 
 
 @dataclass
@@ -94,6 +95,7 @@ class ImplMeta:
     type_params: List[str]  # e.g., ["T"] for impl<T>
     impl_type: Optional[str]  # Full type string with args
     methods: List[Dict[str, Any]]  # [{name, params, ret_type}]
+    trait_args: List[str] = field(default_factory=list)  # `i64` of `impl Conv<i64> for S`
 
 
 @dataclass
@@ -301,7 +303,8 @@ def extract_metadata(module: rast.Module, source_path: str) -> ModuleMetadata:
                 })
             traits.append(TraitMeta(
                 name=item.name,
-                methods=methods
+                methods=methods,
+                type_params=item.type_params or []
             ))
 
         elif isinstance(item, rast.ImplBlock):
@@ -322,7 +325,8 @@ def extract_metadata(module: rast.Module, source_path: str) -> ModuleMetadata:
                 type_name=item.type_name,
                 type_params=item.type_params or [],
                 impl_type=type_to_string(item.impl_type) if item.impl_type else None,
-                methods=methods
+                methods=methods,
+                trait_args=[type_to_string(a) for a in item.trait_args or ()]
             ))
 
         elif isinstance(item, rast.Import):

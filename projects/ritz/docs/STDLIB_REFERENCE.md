@@ -94,6 +94,7 @@ itself.
    - [heap](#heap) - Binary heap priority queue (`BinaryHeap<T: Ord>`)
    - [btree](#btree) - Ordered map and set (`BTreeMap<K, V>`, `BTreeSet<K>`)
    - [diff](#diff) - Line diff: edit scripts and unified output
+   - [children](#children) - `Children<C>`: a value that takes child values one at a time
    - [span](#span) - Non-owning memory views
 4. [String Utilities](#string-utilities)
    - [strview](#strview) - Borrowed string views (`StrView`)
@@ -1904,6 +1905,44 @@ fn test_cmp_example() -> i32
 | `o.reverse()` | `fn() -> Ordering` | `Less` and `Greater` swapped |
 | `Ord` | `trait { fn compare(self: @Self, other: @Self) -> Ordering }` | A total order, what `ritzlib.sort` needs; `i64` has one. `compare`, not `cmp`: `StrView` already has a `cmp` |
 | `cmp_i64` | `fn(a: i64, b: i64) -> Ordering` | Compare two integers |
+
+---
+
+### children
+
+**Module**: `ritzlib.children` (hosted, no imports)
+
+`Children<C>`, a generic trait (LANGUAGE_SPEC §12.3): a value that takes
+children of type `C`, one `add_child` at a time. A tree builder implements it
+for the child type it takes, and the trailing child block calls it once per
+child line. A generic asks for it as `P: Children<C>`, and `C` is inferred from
+`P`'s impl.
+
+```ritz
+import ritzlib.children
+
+struct Tally
+    sum: i64
+
+impl Children<i64> for Tally
+    fn add_child(self: @&Tally, child: i64)
+        self.sum += child
+
+fn add_two<C, P: Children<C>>(parent: @&P, a: C, b: C)
+    parent.add_child(a)
+    parent.add_child(b)
+
+[[test]]
+fn test_children_example() -> i32
+    var t = Tally { sum: 0 }
+    add_two(@&t, 2, 5)
+    assert t.sum == 7
+    0
+```
+
+| Item | Signature | Description |
+|------|-----------|-------------|
+| `Children<C>` | `trait { fn add_child(self: @&Self, child: C) }` | Takes `child`, which it owns from then on |
 
 ---
 

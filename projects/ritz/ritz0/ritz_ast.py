@@ -1185,9 +1185,10 @@ class BoundName(str):
     is written, since an unknown trait is an error at the bound (AGAST
     #3468).  A str, so every reader of `type_param_bounds` is unchanged."""
 
-    def __new__(cls, name: str, span=None):
+    def __new__(cls, name: str, span=None, args=None):
         self = super().__new__(cls, name)
         self.span = span
+        self.args = args or []   # `T` of `A: Conv<T>`, a generic trait's (§12.3)
         return self
 
 
@@ -1205,6 +1206,7 @@ class TraitDef(Item):
     name: str
     methods: List[TraitMethodSig]
     is_pub: bool = False  # pub trait - exported from module
+    type_params: List[str] = field(default_factory=list)  # `T` of `trait Conv<T>` (§12.3)
 
 
 @dataclass
@@ -1229,6 +1231,7 @@ class ImplBlock(Item):
     type_param_bounds: dict = field(default_factory=dict)  # Trait bounds
     # [[target_os]] / [[target_arch]]: the block exists only on that target.
     attrs: List[Attr] = field(default_factory=list)
+    trait_args: List[Type] = field(default_factory=list)  # `i64` of `impl Conv<i64> for S`
 
     def get_bounds(self, param: str) -> List[str]:
         """Get trait bounds for a type parameter."""

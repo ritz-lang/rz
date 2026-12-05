@@ -1305,7 +1305,8 @@ class ImportResolver:
             trait_def = rast.TraitDef(
                 span=dummy_span,
                 name=trait_meta.name,
-                methods=methods
+                methods=methods,
+                type_params=list(trait_meta.type_params)
             )
             trait_def.source_file = source_file
             if trait_meta.name not in self.traits:
@@ -1338,7 +1339,8 @@ class ImportResolver:
                 type_name=impl_meta.type_name,
                 methods=methods,
                 type_params=impl_meta.type_params if impl_meta.type_params else [],
-                impl_type=parse_type_string(impl_meta.impl_type) if impl_meta.impl_type else None
+                impl_type=parse_type_string(impl_meta.impl_type) if impl_meta.impl_type else None,
+                trait_args=[parse_type_string(a) for a in impl_meta.trait_args]
             )
             impl_block.source_file = source_file
             self.impls.append(impl_block)

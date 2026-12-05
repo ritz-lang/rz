@@ -284,13 +284,14 @@ class NameResolver:
             self._check_type(const.type)
 
     def _check_trait(self, trait: rast.TraitDef):
-        """Check trait definition."""
-        for method in trait.methods:
-            if method.ret_type:
-                self._check_type(method.ret_type)
-            for param in method.params:
-                if param.type:
-                    self._check_type(param.type)
+        """Check trait definition: its own parameters are types in it."""
+        with self._generic(trait.type_params):
+            for method in trait.methods:
+                if method.ret_type:
+                    self._check_type(method.ret_type)
+                for param in method.params:
+                    if param.type:
+                        self._check_type(param.type)
 
     def _check_impl(self, impl: rast.ImplBlock):
         """Check impl block."""

@@ -5356,6 +5356,9 @@ A bound naming no trait is an error at the bound, used or not: "unknown trait
 found: that happens after substitution (§11.4), so `a.area()` on an unbounded
 `T` compiles too, and fails at an instance whose type has no `area` (LARB R55).
 
+A bound may name a generic trait with its arguments, `A: Conv<T>` (§12.3):
+the instance's types are substituted into them before the impl is looked up.
+
 `Send` and `Sync` are marker traits the compiler knows without a declaration
 (§12.1). A type opts into one with a body-less impl; the scalar types
 implement both already. A boundary that requires `T: Send` therefore refuses
@@ -5487,6 +5490,65 @@ trait Speak
 fn loud(s: @dyn Speak) -> i32
     return s.say()
 ```
+
+### 12.3 Generic Traits
+
+A trait may take type parameters, `trait Conv<T>`. Its signatures use them
+like any type. An impl gives the arguments, and a bound asks for them:
+
+```ritz
+trait Conv<T>
+    fn conv(self: @Self) -> T
+
+struct Meters
+    n: i64
+
+impl Conv<i64> for Meters
+    fn conv(self: @Meters) -> i64
+        self.n
+
+fn convert<T, A: Conv<T>>(a: @A) -> T
+    a.conv()
+
+fn main() -> i32
+    let m = Meters { n: 3 }
+    (convert(@m) - 3) as i32
+```
+
+A generic impl spells the trait's arguments in its own parameters, `impl<T>
+Conv<T> for Box<T>`, so `Box<i64>` implements `Conv<i64>`.
+
+A bound's arguments are checked with the instance's substituted: `convert<bool,
+Meters>` is "`Meters` doesn't implement `Conv<bool>`, which `A` of `convert`
+requires", at the `Meters`. A parameter that only a bound's trait arguments
+name is inferred from that impl: `convert(@m)` above is `convert<i64,
+Meters>`, which is how a runner generic over an app, `fn run<M, A: App<M>>(app:
+A)`, learns the app's message type.
+
+A type implements a generic trait once. Methods are found by name (§12.2), so
+a second `impl Conv<bool> for Meters` would define `conv` again. It is an
+error at the trait's name: "`Meters` already implements `Conv`: a type
+implements a generic trait once (§12.3)". A trait gets as many arguments as it
+declares, at an impl and at a bound, and a plain trait gets none:
+
+```ritz expect-error=".ritz:7:6: trait `Conv` takes 1 type argument, not 0"
+trait Conv<T>
+    fn conv(self: @Self) -> T
+
+struct Meters
+    n: i64
+
+impl Conv for Meters
+    fn conv(self: @Meters) -> i64
+        self.n
+```
+
+A trait's parameter takes no bound (`trait Conv<T: Area>` is refused): the
+generic that uses the trait states what it needs.
+
+`ritzlib.children`'s `Children<C>` is the trait a builder implements to take
+child values, `fn add_child(self: @&Self, child: C)`: what the trailing child
+block (Iris L1, AGAST #5750) calls once per child line.
 
 ---
 

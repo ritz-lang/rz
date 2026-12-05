@@ -39,7 +39,7 @@ from binder_names import check_binders
 from builtin_types import check_builtin_impls, check_unknown_impl_targets
 from impl_placement import check_impl_placement
 from type_names import check_unknown_type_names
-from trait_bounds import check_unknown_bound_traits
+from trait_bounds import check_trait_args, check_unknown_bound_traits
 from reachability import check_reachable
 from no_effect import check_no_effect
 from move_checker import MoveChecker, OwnershipError
@@ -376,6 +376,7 @@ def _check_type_names(ctx: _Compile) -> bool:
     R55, AGAST #3468), at the bound, whether or not the generic is used."""
     errors = check_unknown_type_names(ctx.module, ctx.module_names)
     errors += check_unknown_bound_traits(ctx.module)
+    errors += check_trait_args(ctx.module)
     return _report(errors, "Error: ")
 
 

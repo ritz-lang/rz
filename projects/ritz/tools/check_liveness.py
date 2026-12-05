@@ -75,6 +75,9 @@ RITZLIB_ALLOWLIST = {
     "btree.ritz": "the ordered map and set for Deckard's tree entries, "
                   "references in order and index (BT1, AGAST #5228); its first "
                   "production importer lands with Deckard",
+    "children.ritz": "Children<C>, the trait the trailing child block calls "
+                     "(Iris L1/L3, AGAST #5750, #5761); its first production "
+                     "importer is Iris's Node",
     "block.ritz": "the storage volume's cipher key (FDE E1.3, AGAST #5600); its "
                   "first production importer is the Harland unlock path",
     "unicode/grapheme.ritz": "UAX #29 extended grapheme clusters for "

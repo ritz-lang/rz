@@ -1501,6 +1501,7 @@ def infer_struct_lit_args(module: rast.Module) -> None:
     report, located, as before."""
     with type_aliases(module):
         mono = Monomorphizer()
+        mono.trait_impls = TraitImpls(module.items)   # call inference reads them (§12.3)
         mono._collect_generics(module)
         fns = []
         for item in module.items:

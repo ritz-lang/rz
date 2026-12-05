@@ -479,15 +479,17 @@ class Parser:
         Returns list of trait names, each a BoundName carrying its span: an
         unknown trait is an error at the bound (§11.5).
         """
-        bounds = []
-        trait_tok = self._expect(TokenType.IDENT, "Expected trait name")
-        bounds.append(rast.BoundName(trait_tok.value, trait_tok.span))
-        # Parse additional bounds with +
+        bounds = [self._parse_trait_bound("Expected trait name")]
         while self._at(TokenType.PLUS):
             self._advance()
-            trait_tok = self._expect(TokenType.IDENT, "Expected trait name after '+'")
-            bounds.append(rast.BoundName(trait_tok.value, trait_tok.span))
+            bounds.append(self._parse_trait_bound("Expected trait name after '+'"))
         return bounds
+
+    def _parse_trait_bound(self, missing: str) -> rast.BoundName:
+        """One trait of a bound, with a generic trait's arguments: `Conv<T>`."""
+        trait_tok = self._expect(TokenType.IDENT, missing)
+        args = self._parse_type_args() if self._at(TokenType.LT) else []
+        return rast.BoundName(trait_tok.value, trait_tok.span, args)
 
     def _can_start_type(self) -> bool:
         """Check if current token can start a type expression.
@@ -2962,6 +2964,12 @@ class Parser:
         span = self._current().span
         self._expect(TokenType.TRAIT)
         name_tok = self._expect(TokenType.IDENT)
+        type_params, bounds = self._parse_type_params()
+        if bounds:
+            param = next(iter(bounds))
+            raise ParseError(f"a trait's parameter takes no bound: write `{param}`, "
+                             f"and bound it where the trait is used",
+                             bounds[param][0].span)
         self._skip_newlines()
         self._expect(TokenType.INDENT)
 
@@ -2974,7 +2982,8 @@ class Parser:
         if self._at(TokenType.DEDENT):
             self._advance()
 
-        return rast.TraitDef(span, name_tok.value, methods, is_pub=is_pub)
+        return rast.TraitDef(span, name_tok.value, methods, is_pub=is_pub,
+                             type_params=type_params)
 
     def parse_impl(self) -> rast.ImplBlock:
         """Parse an impl block.
@@ -3008,6 +3017,7 @@ class Parser:
         first_name = first_tok.value
 
         trait_name = None
+        trait_args = []
         type_name = first_name
         impl_type = None
 
@@ -3020,6 +3030,8 @@ class Parser:
         if self._at(TokenType.FOR):
             self._advance()
             trait_name = first_name
+            if impl_type is not None:
+                trait_args = impl_type.args   # `impl Conv<i64> for S` (§12.3)
             if self._at(TokenType.STAR):
                 # LARB R36's revisit (AGAST #4294): `impl Trait for *u8` is a
                 # trait impl on a built-in pointer type.  The checker admits it
@@ -3053,7 +3065,7 @@ class Parser:
         # Any other trait still needs one.
         if trait_name in ("Send", "Sync") and not self._at(TokenType.INDENT):
             block = rast.ImplBlock(span, trait_name, type_name, [], type_params, impl_type,
-                                   type_param_bounds=type_param_bounds)
+                                   type_param_bounds=type_param_bounds, trait_args=trait_args)
             block.trait_span = first_tok.span
             block.type_span = type_tok.span
             return block
@@ -3123,7 +3135,7 @@ class Parser:
                 method.is_pub = True
 
         block = rast.ImplBlock(span, trait_name, type_name, methods, type_params, impl_type,
-                               type_param_bounds=type_param_bounds)
+                               type_param_bounds=type_param_bounds, trait_args=trait_args)
         if trait_name is not None:
             block.trait_span = first_tok.span   # §7.7's impl errors are located there
         # Where the target's name is: "unknown type" is located there (#3264).
