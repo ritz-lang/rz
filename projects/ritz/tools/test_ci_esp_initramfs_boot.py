@@ -58,14 +58,18 @@ NVME_SCRIPT = "projects/harland/tools/test_nvme_boot.sh"
 TAR_SIZE = 3072
 
 # The QEMU stub writes $FAKE_SERIAL to the `-serial file:PATH` it was given
-# ($FAKE_SERIAL_RESERVE when its vvfat ESP carries harland/fault-kernel-reserve),
-# then idles until killed. Every argv goes to $STUB_LOG.
+# ($FAKE_SERIAL_RESERVE when its vvfat ESP carries harland/fault-kernel-reserve;
+# $FAKE_SERIAL_GRUB, if set, when the ESP has no harland/ directory: the grub
+# boot's), then idles until killed. Every argv goes to $STUB_LOG.
 QEMU_STUB = r"""#!/usr/bin/env bash
 echo "$@" >> "$STUB_LOG"
 serial="$FAKE_SERIAL"
 for a in "$@"; do
     case "$a" in
-        *fat:rw:*) [ -e "${a#*fat:rw:}/harland/fault-kernel-reserve" ] && serial="${FAKE_SERIAL_RESERVE:-}" ;;
+        *fat:rw:*)
+            [ -e "${a#*fat:rw:}/harland/fault-kernel-reserve" ] && serial="${FAKE_SERIAL_RESERVE:-}"
+            [ ! -d "${a#*fat:rw:}/harland" ] && [ -n "${FAKE_SERIAL_GRUB:-}" ] && serial="$FAKE_SERIAL_GRUB"
+            ;;
     esac
 done
 prev=""
@@ -104,6 +108,14 @@ SUITE_PASSED = r"  Results: 10 passed, 0 failed\n  ALL TESTS PASSED\n"
 PASSED = LOADER + FROM_MEMORY + SUITE_PASSED
 MULTIBOOT2 = r"Boot protocol: Multiboot2 (BIOS/GRUB)\n"
 GRUB_PASSED = MULTIBOOT2 + FROM_MEMORY + SUITE_PASSED
+
+
+def free(pages: int) -> str:
+    """The PMM's boot-log line for `pages` free pages."""
+    return rf"      Free pages:  {pages} ({pages // 256} MB)\n"
+
+
+FREE = free(495695)
 TOOK = r"    Boot option \\harland\\fault-kernel-reserve: took 0x100000 first: 0x0\n"
 REFUSED = (
     TOOK + r"FATAL: cannot reserve the kernel's physical range "
@@ -390,8 +402,30 @@ def test_all_runs_every_boot(tree):
     r = _run(tree, LOADER + GRUB_PASSED, mode="", reserve=LOADER + GRUB_PASSED)
     assert r.returncode == 1, r.stdout + r.stderr
     assert "FAIL (reserve)" in r.stdout
-    r = _run(tree, LOADER + GRUB_PASSED, mode="")
+    r = _run(tree, LOADER + GRUB_PASSED + FREE, mode="")
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+# (esp boot's line, grub boot's line, the verdict line the script prints)
+FREE_PAGE_CASES = [
+    (free(495623), free(495695), "PASS (esp/grub): free pages: UEFI loader 495623, GRUB 495695"),
+    (free(484014), free(495695), "FAIL (esp/grub): the UEFI loader left 484014 pages free, GRUB 495695: 45 MiB short"),
+    ("", free(495695), "FAIL (esp/grub): no \"Free pages:\" line to compare (esp: none, grub: 495695)"),
+]
+
+
+@pytest.mark.integration
+def test_all_compares_free_pages_with_grub(tree):
+    """The UEFI loader must hand the kernel as much free RAM as GRUB does,
+    within 4 MiB: boot-services pages and its scratch are free RAM. One test
+    over a table, not a matrix (tools/tools_budget.toml caps the suite)."""
+    for esp_free, grub_free, verdict in FREE_PAGE_CASES:
+        r = _run(
+            tree, LOADER + GRUB_PASSED + esp_free, mode="",
+            env_extra={"FAKE_SERIAL_GRUB": GRUB_PASSED + grub_free},
+        )
+        assert verdict in r.stdout, r.stdout + r.stderr
+        assert r.returncode == (0 if verdict.startswith("PASS") else 1), r.stdout
 
 
 # --------------------------------------------------------------------------

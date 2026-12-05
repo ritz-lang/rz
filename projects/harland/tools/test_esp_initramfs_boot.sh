@@ -30,7 +30,10 @@
 #   - init's Tier-1 suite reports ALL TESTS PASSED;
 #   - the kernel took no exception and did not panic;
 #   - reserve: the loader stopped with a FATAL naming the range it could not
-#     reserve, and never jumped to the kernel.
+#     reserve, and never jumped to the kernel;
+#   - all: the esp boot's PMM has within 4 MiB as many free pages as the grub
+#     boot's: the loader reports boot-services pages and its freed scratch
+#     as usable RAM.
 #
 # Usage: tools/test_esp_initramfs_boot.sh [esp|grub|reserve|all]   (default: all)
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
@@ -233,6 +236,29 @@ GRUBCFG
     else
         echo "FAIL (grub): the kernel did not boot over multiboot2"
         rc=1
+    fi
+fi
+
+# free_pages NAME: the PMM's "Free pages:" count in boot NAME's log.
+free_pages() {
+    grep -aoE "Free pages: +[0-9]+" "$WORK/$1-initramfs.log" | head -1 | grep -oE "[0-9]+$"
+}
+
+# Both boots ran on the same 2 GiB guest: the loader must hand the kernel as
+# much free RAM as GRUB does, boot-services pages and its own scratch
+# included, short only of what it keeps (its image, stack and page tables).
+FREE_SLACK_PAGES=1024   # 4 MiB
+if [ "$MODE" = all ]; then
+    esp_free="$(free_pages esp)"
+    grub_free="$(free_pages grub)"
+    if [ -z "$esp_free" ] || [ -z "$grub_free" ]; then
+        echo "FAIL (esp/grub): no \"Free pages:\" line to compare (esp: ${esp_free:-none}, grub: ${grub_free:-none})"
+        rc=1
+    elif [ "$esp_free" -lt $(( grub_free - FREE_SLACK_PAGES )) ]; then
+        echo "FAIL (esp/grub): the UEFI loader left $esp_free pages free, GRUB $grub_free: $(( (grub_free - esp_free) / 256 )) MiB short (want within $(( FREE_SLACK_PAGES / 256 )) MiB)"
+        rc=1
+    else
+        echo "PASS (esp/grub): free pages: UEFI loader $esp_free, GRUB $grub_free (within $(( FREE_SLACK_PAGES / 256 )) MiB)"
     fi
 fi
 
