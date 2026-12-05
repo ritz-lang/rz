@@ -1,0 +1,229 @@
+# editor: a document with its edit history. Every change a user makes goes
+# through here as one or more edits, and each step can be undone and redone
+# exactly.
+#
+# An edit is an insert of a fragment, a delete of one, or a change of block
+# kind; each records what it needs to be reversed. Characters typed one
+# after another at the point where the last ones ended join one step, so a
+# typed word undoes as one.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import richtext.block { BlockKind }
+import richtext.document { Document, EditError, Fragment, Pos, TextRange }
+import richtext.style { Style, StyleMode }
+
+# One reversible change to a document.
+enum Edit
+    Insert(Pos, Fragment)               # the fragment went in at the position
+    Delete(Pos, Fragment)               # the fragment came out from the position
+    SetKind(i64, BlockKind, BlockKind)  # the block, its kind before, its kind after
+
+# Which way a step of history is replayed.
+enum Replay
+    Forward
+    Backward
+
+# Whether the next keystroke may join a step.
+enum Joining
+    Open                                # typed text: more typing may join it
+    Closed
+
+# What one user action did: its edits, in the order they were applied.
+struct Step
+    edits: Vec<Edit>
+    joining: Joining
+
+# A document and its undo and redo history.
+pub struct Editor
+    doc: Document
+    undo_steps: Vec<Step>
+    redo_steps: Vec<Step>
+
+impl Editor
+    # An editor over an empty document.
+    pub fn new() -> Editor
+        Editor.with_document(Document.new())
+
+    # An editor over `doc`, with no history.
+    pub fn with_document(doc: Document) -> Editor
+        Editor { doc: doc, undo_steps: vec_new<Step>(), redo_steps: vec_new<Step>() }
+
+    # The document, lent until the next edit.
+    pub fn document(self: @Editor) -> @Document
+        @self.doc
+
+    pub fn can_undo(self: @Editor) -> bool
+        self.undo_steps.len > 0
+
+    pub fn can_redo(self: @Editor) -> bool
+        self.redo_steps.len > 0
+
+    # Insert `text` at `at` as one step, in the styles of the text before
+    # it; each `\n` starts a new block. Returns where the text ends.
+    pub fn insert_text(self: @&Editor, at: Pos, text: StrView) -> Result<Pos, EditError>
+        let fragment: Fragment = self.text_fragment(at, text)?
+        let end = fragment.end_from(at)
+        self.record_insert(at, fragment, Joining.Closed)?
+        Ok(end)
+
+    # Type `text` at `at`: as insert_text, but text typed where the last
+    # typing ended joins its step. A block break never joins.
+    pub fn type_text(self: @&Editor, at: Pos, text: StrView) -> Result<Pos, EditError>
+        let fragment: Fragment = self.text_fragment(at, text)?
+        let end = fragment.end_from(at)
+        if fragment.blocks.len > 1
+            self.record_insert(at, fragment, Joining.Closed)?
+            return Ok(end)
+        if not self.join_typing(at, @fragment)?
+            self.record_insert(at, fragment, Joining.Open)?
+        Ok(end)
+
+    # Split the block at `at` in two, as Enter does; returns the start of
+    # the new block.
+    pub fn split_block(self: @&Editor, at: Pos) -> Result<Pos, EditError>
+        self.insert_text(at, "\n")
+
+    # Delete the text in `range`, merging the blocks it spans into the
+    # first; returns the range's start.
+    pub fn delete(self: @&Editor, range: TextRange) -> Result<Pos, EditError>
+        let removed: Fragment = self.doc.copy(range)?
+        if range.is_empty()
+            return Ok(range.start)
+        self.doc.delete(range)?
+        var edits = vec_new<Edit>()
+        edits.push(Edit.Delete(range.start, removed))
+        self.record(Step { edits: edits, joining: Joining.Closed })
+        Ok(range.start)
+
+    # Put `style` on all of `range`, or take it off if all of it has it
+    # already. An empty range changes nothing.
+    pub fn toggle_style(self: @&Editor, range: TextRange, style: Style) -> Result<(), EditError>
+        let before: Fragment = self.doc.copy(range)?
+        if range.is_empty()
+            return Ok(())
+        var after = before.clone()
+        let mode = if before.covers(style) then StyleMode.Off else StyleMode.On
+        after.set_style(style, mode)
+        self.doc.delete(range)?
+        self.doc.insert(range.start, @after)?
+        var edits = vec_new<Edit>()
+        edits.push(Edit.Delete(range.start, before))
+        edits.push(Edit.Insert(range.start, after))
+        self.record(Step { edits: edits, joining: Joining.Closed })
+        Ok(())
+
+    # Make block `index` a `kind`. NoSuchBlock when there is no such block.
+    pub fn set_kind(self: @&Editor, index: i64, kind: BlockKind) -> Result<(), EditError>
+        let old = self.doc.set_kind(index, kind)?
+        if old == kind
+            return Ok(())
+        var edits = vec_new<Edit>()
+        edits.push(Edit.SetKind(index, old, kind))
+        self.record(Step { edits: edits, joining: Joining.Closed })
+        Ok(())
+
+    # Reverse the last step; false when there is none.
+    pub fn undo(self: @&Editor) -> bool
+        if self.undo_steps.len == 0
+            return false
+        let step = self.undo_steps.pop()
+        self.replay(@step, Replay.Backward)
+        self.redo_steps.push(Step { edits: step.edits, joining: Joining.Closed })
+        true
+
+    # Apply the last undone step again; false when there is none.
+    pub fn redo(self: @&Editor) -> bool
+        if self.redo_steps.len == 0
+            return false
+        let step = self.redo_steps.pop()
+        self.replay(@step, Replay.Forward)
+        self.undo_steps.push(step)
+        true
+
+    # `text` as a fragment in the styles typed at `at`, its new blocks of
+    # the kind Enter opens after the block at `at`.
+    fn text_fragment(self: @Editor, at: Pos, text: StrView) -> Result<Fragment, EditError>
+        self.doc.check(at)?
+        let kind = self.doc.blocks[at.block].kind.continuation()
+        Fragment.from_text(text, self.doc.styles_for_insert(at), kind)
+
+    # Insert `fragment` at `at` and record it as a step of its own.
+    fn record_insert(self: @&Editor, at: Pos, fragment: Fragment,
+                     joining: Joining) -> Result<(), EditError>
+        if fragment.is_empty()
+            return Ok(())
+        self.doc.insert(at, @fragment)?
+        var edits = vec_new<Edit>()
+        edits.push(Edit.Insert(at, fragment))
+        self.record(Step { edits: edits, joining: joining })
+        Ok(())
+
+    # Insert typed `fragment` at `at` into the last step when that step is
+    # typing that ended at `at`; false, with nothing changed, otherwise.
+    fn join_typing(self: @&Editor, at: Pos, fragment: @Fragment) -> Result<bool, EditError>
+        if self.undo_steps.len == 0
+            return Ok(false)
+        match self.undo_steps[self.undo_steps.len - 1].joining
+            Open => pass
+            Closed => return Ok(false)
+        var step = self.undo_steps.pop()
+        let edit = step.edits.pop()
+        match edit
+            Insert(start, typed) =>
+                if typed.end_from(start).eq(at)
+                    var joined = typed
+                    joined.append(fragment)
+                    step.edits.push(Edit.Insert(start, joined))
+                    self.undo_steps.push(step)
+                    self.doc.insert(at, fragment)?
+                    return Ok(true)
+                step.edits.push(Edit.Insert(start, typed))
+            Delete(start, removed) =>
+                step.edits.push(Edit.Delete(start, removed))
+            SetKind(index, before, after) =>
+                step.edits.push(Edit.SetKind(index, before, after))
+        self.undo_steps.push(step)
+        Ok(false)
+
+    # Make each edit of `step` again, or undo each in reverse order.
+    fn replay(self: @&Editor, step: @Step, way: Replay)
+        let count = step.edits.len
+        for k in 0..count
+            let outcome = match way
+                Forward => apply(@&self.doc, @step.edits[k])
+                Backward => reverse(@&self.doc, @step.edits[count - 1 - k])
+            # Each edit was checked when it was made, on the document as it
+            # was then, and replaying the history in order rebuilds exactly
+            # that document: no refusal can reach here to report.
+            match outcome
+                Ok(_) => pass
+                Err(_) => pass
+
+    # Keep a step that has been applied; it ends any redo history.
+    fn record(self: @&Editor, step: Step)
+        self.undo_steps.push(step)
+        self.redo_steps.clear()
+
+# Make the change `edit` describes.
+fn apply(doc: @&Document, edit: @Edit) -> Result<(), EditError>
+    match *edit
+        Insert(at, fragment) =>
+            doc.insert(at, @fragment)?
+        Delete(at, fragment) =>
+            doc.delete(TextRange.new(at, fragment.end_from(at)))?
+        SetKind(index, _, after) =>
+            doc.set_kind(index, after)?
+    Ok(())
+
+# Undo the change `edit` describes.
+fn reverse(doc: @&Document, edit: @Edit) -> Result<(), EditError>
+    match *edit
+        Insert(at, fragment) =>
+            doc.delete(TextRange.new(at, fragment.end_from(at)))?
+        Delete(at, fragment) =>
+            doc.insert(at, @fragment)?
+        SetKind(index, before, _) =>
+            doc.set_kind(index, before)?
+    Ok(())

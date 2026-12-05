@@ -1,0 +1,296 @@
+# document: a rich-text document as a list of blocks, the positions and
+# ranges that address it, and the two edits everything else is built from:
+# insert a fragment, delete a range.
+#
+# Delete and insert are exact inverses. Deleting a range that spans blocks
+# merges the first block with the rest of the last, keeping the first's
+# kind; the fragment it removes keeps the later blocks' kinds, so inserting
+# it back at the same position rebuilds every block as it was.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.utf8 { utf8_unit_at }
+
+import richtext.block { Block, BlockKind }
+import richtext.style { Runs, Style, StyleMode, StyleSet }
+
+# ritzlib.utf8 decodes a byte that starts no well-formed sequence as a
+# one-byte unit whose code point is 0xDC00 + the byte: U+DC80..U+DCFF.
+const ESCAPED_BYTE_FIRST: u32 = 0xDC80
+const ESCAPED_BYTE_LAST: u32 = 0xDCFF
+
+# A place between two characters: a block index and a byte offset in it.
+pub struct Pos
+    block: i64
+    offset: i64
+
+impl Pos
+    pub fn new(block: i64, offset: i64) -> Pos
+        Pos { block: block, offset: offset }
+
+    pub fn eq(self: Pos, other: Pos) -> bool
+        self.block == other.block and self.offset == other.offset
+
+    # True when this position comes before `other`.
+    pub fn before(self: Pos, other: Pos) -> bool
+        self.block < other.block or (self.block == other.block and self.offset < other.offset)
+
+# The text from `start` up to `end`, which is not before it.
+pub struct TextRange
+    start: Pos
+    end: Pos
+
+impl TextRange
+    pub fn new(start: Pos, end: Pos) -> TextRange
+        TextRange { start: start, end: end }
+
+    pub fn is_empty(self: TextRange) -> bool
+        self.start.eq(self.end)
+
+# Why an edit was refused. The document is unchanged when one is returned.
+pub enum EditError
+    NoSuchBlock(Pos)            # the block index is not in the document
+    PastEnd(Pos)                # the offset is beyond the block's text
+    InsideChar(Pos)             # the offset splits a UTF-8 sequence
+    Backwards(TextRange)        # the range ends before it starts
+    MalformedText(i64)          # the byte offset of the first bad byte of new text
+
+# Rich text cut from, or bound for, a document: one block per line of it.
+# On insert the first block's text joins the block at the position, and
+# from the second on each block brings its own kind; the first's kind is
+# not used.
+pub struct Fragment
+    blocks: Vec<Block>
+
+impl Fragment
+    # `text` in `styles`, each `\n` starting a new block of `kind`.
+    # MalformedText when `text` is not well-formed UTF-8.
+    pub fn from_text(text: StrView, styles: StyleSet,
+                     kind: BlockKind) -> Result<Fragment, EditError>
+        check_utf8(text)?
+        var blocks = vec_new<Block>()
+        var line_start: i64 = 0
+        for i in 0..text.len
+            if text.get(i) == '\n'
+                blocks.push(Block.with_text(kind, text.slice(line_start, i), styles))
+                line_start = i + 1
+        blocks.push(Block.with_text(kind, text.skip(line_start), styles))
+        Ok(Fragment { blocks: blocks })
+
+    # True when the fragment holds no text and no block break.
+    pub fn is_empty(self: @Fragment) -> bool
+        self.blocks.len == 0 or (self.blocks.len == 1 and self.blocks[0].len() == 0)
+
+    # Where the fragment ends once inserted at `at`.
+    pub fn end_from(self: @Fragment, at: Pos) -> Pos
+        let last = self.blocks.len - 1
+        if last < 0
+            return at
+        if last == 0
+            return Pos.new(at.block, at.offset + self.blocks[0].len())
+        Pos.new(at.block + last, self.blocks[last].len())
+
+    # True when every byte of the fragment carries `style`; false when it
+    # has no text.
+    pub fn covers(self: @Fragment, style: Style) -> bool
+        var any_text = false
+        for i in 0..self.blocks.len
+            let len = self.blocks[i].len()
+            if len > 0
+                any_text = true
+                if not self.blocks[i].runs.covers(0, len, style)
+                    return false
+        any_text
+
+    # Put `style` on every byte, or take it off.
+    pub fn set_style(self: @&Fragment, style: Style, mode: StyleMode)
+        for i in 0..self.blocks.len
+            let len = self.blocks[i].len()
+            self.blocks[i].set_style(0, len, style, mode)
+
+    # Join `other` onto the end, its first block running on from this
+    # fragment's last.
+    pub fn append(self: @&Fragment, other: @Fragment)
+        if other.blocks.len == 0
+            return
+        if self.blocks.len == 0
+            self.blocks.push(Block.new(BlockKind.Paragraph))
+        self.blocks[self.blocks.len - 1].append(@other.blocks[0])
+        for i in 1..other.blocks.len
+            self.blocks.push(other.blocks[i].clone())
+
+    pub fn clone(self: @Fragment) -> Fragment
+        var blocks = vec_new<Block>()
+        for i in 0..self.blocks.len
+            blocks.push(self.blocks[i].clone())
+        Fragment { blocks: blocks }
+
+# A document: never empty, it holds at least one block.
+pub struct Document
+    blocks: Vec<Block>
+
+impl Document
+    # One empty paragraph.
+    pub fn new() -> Document
+        var blocks = vec_new<Block>()
+        blocks.push(Block.new(BlockKind.Paragraph))
+        Document { blocks: blocks }
+
+    pub fn block_count(self: @Document) -> i64
+        self.blocks.len
+
+    # The block at `index`, lent until the document changes; None past the
+    # end.
+    pub fn block(self: @Document, index: i64) -> Option<@Block>
+        if index < 0 or index >= self.blocks.len
+            return None
+        Some(@self.blocks[index])
+
+    # The position after the last character.
+    pub fn end(self: @Document) -> Pos
+        let last = self.blocks.len - 1
+        Pos.new(last, self.blocks[last].len())
+
+    # Ok when `at` is in the document and on a character boundary.
+    pub fn check(self: @Document, at: Pos) -> Result<(), EditError>
+        if at.block < 0 or at.block >= self.blocks.len
+            return Err(EditError.NoSuchBlock(at))
+        let b: @Block = @self.blocks[at.block]
+        if at.offset < 0 or at.offset > b.len()
+            return Err(EditError.PastEnd(at))
+        if not b.is_boundary(at.offset)
+            return Err(EditError.InsideChar(at))
+        Ok(())
+
+    # Ok when both ends pass `check` and the range runs forwards.
+    pub fn check_range(self: @Document, range: TextRange) -> Result<(), EditError>
+        self.check(range.start)?
+        self.check(range.end)?
+        if range.end.before(range.start)
+            return Err(EditError.Backwards(range))
+        Ok(())
+
+    # The position one character before `at`, stepping back over a block
+    # break; None at the start. `at` must pass `check`.
+    pub fn prev_pos(self: @Document, at: Pos) -> Option<Pos>
+        if at.offset == 0
+            if at.block == 0
+                return None
+            return Some(Pos.new(at.block - 1, self.blocks[at.block - 1].len()))
+        var offset = at.offset - 1
+        while not self.blocks[at.block].is_boundary(offset)
+            offset -= 1
+        Some(Pos.new(at.block, offset))
+
+    # The position one character after `at`, stepping over a block break;
+    # None at the end. `at` must pass `check`.
+    pub fn next_pos(self: @Document, at: Pos) -> Option<Pos>
+        let b: @Block = @self.blocks[at.block]
+        if at.offset == b.len()
+            if at.block == self.blocks.len - 1
+                return None
+            return Some(Pos.new(at.block + 1, 0))
+        var offset = at.offset + 1
+        while not b.is_boundary(offset)
+            offset += 1
+        Some(Pos.new(at.block, offset))
+
+    # The styles text typed at `at` takes. `at` must pass `check`.
+    pub fn styles_for_insert(self: @Document, at: Pos) -> StyleSet
+        self.blocks[at.block].runs.styles_for_insert(at.offset)
+
+    # A copy of the text in `range`; Err as check_range refuses it.
+    pub fn copy(self: @Document, range: TextRange) -> Result<Fragment, EditError>
+        self.check_range(range)?
+        var blocks = vec_new<Block>()
+        let first: @Block = @self.blocks[range.start.block]
+        if range.start.block == range.end.block
+            blocks.push(first.slice(range.start.offset, range.end.offset))
+            return Ok(Fragment { blocks: blocks })
+        blocks.push(first.slice(range.start.offset, first.len()))
+        for i in (range.start.block + 1)..range.end.block
+            blocks.push(self.blocks[i].clone())
+        blocks.push(self.blocks[range.end.block].slice(0, range.end.offset))
+        Ok(Fragment { blocks: blocks })
+
+    # Insert `fragment` at `at` and return where it ends. Err, with nothing
+    # changed, as check refuses `at`.
+    pub fn insert(self: @&Document, at: Pos, fragment: @Fragment) -> Result<Pos, EditError>
+        self.check(at)?
+        let pieces = fragment.blocks.len
+        if pieces == 0
+            return Ok(at)
+        if pieces == 1
+            self.blocks[at.block].insert(at.offset, @fragment.blocks[0])
+            return Ok(fragment.end_from(at))
+        let tail = self.blocks[at.block].split_off(at.offset)
+        self.blocks[at.block].append(@fragment.blocks[0])
+        for i in 1..pieces
+            self.blocks.insert(at.block + i, fragment.blocks[i].clone())
+        let end = fragment.end_from(at)
+        self.blocks[end.block].append(@tail)
+        Ok(end)
+
+    # Delete the text in `range`. Across blocks the first block keeps its
+    # kind and takes the rest of the last. Err, with nothing changed, as
+    # check_range refuses `range`.
+    pub fn delete(self: @&Document, range: TextRange) -> Result<(), EditError>
+        self.check_range(range)?
+        let first = range.start.block
+        let last = range.end.block
+        if first == last
+            self.blocks[first].remove(range.start.offset, range.end.offset)
+            return Ok(())
+        let tail = self.blocks[last].slice(range.end.offset, self.blocks[last].len())
+        let first_len = self.blocks[first].len()
+        self.blocks[first].remove(range.start.offset, first_len)
+        self.blocks[first].append(@tail)
+        for _ in (first + 1)..(last + 1)
+            self.blocks.remove_at(first + 1)
+        Ok(())
+
+    # Make block `index` a `kind` and return the kind it was. NoSuchBlock
+    # when there is no such block.
+    pub fn set_kind(self: @&Document, index: i64, kind: BlockKind) -> Result<BlockKind, EditError>
+        self.check(Pos.new(index, 0))?
+        let old = self.blocks[index].kind
+        self.blocks[index].kind = kind
+        Ok(old)
+
+    # The plain text, a `\n` between blocks.
+    pub fn to_text(self: @Document) -> String
+        var out = string_new()
+        for i in 0..self.blocks.len
+            if i > 0
+                out.push('\n')
+            out.push_str(self.blocks[i].as_view())
+        out
+
+    pub fn clone(self: @Document) -> Document
+        var blocks = vec_new<Block>()
+        for i in 0..self.blocks.len
+            blocks.push(self.blocks[i].clone())
+        Document { blocks: blocks }
+
+    # True when every block matches in kind, text and runs.
+    pub fn eq(self: @Document, other: @Document) -> bool
+        if self.blocks.len != other.blocks.len
+            return false
+        for i in 0..self.blocks.len
+            if not self.blocks[i].eq(@other.blocks[i])
+                return false
+        true
+
+# Ok when `text` is well-formed UTF-8; the offset of the first bad byte
+# otherwise.
+fn check_utf8(text: StrView) -> Result<(), EditError>
+    let bytes = text.as_bytes()
+    var at: i64 = 0
+    while at < bytes.len
+        let unit = utf8_unit_at(bytes, at)
+        if unit.len == 1 and unit.cp >= ESCAPED_BYTE_FIRST and unit.cp <= ESCAPED_BYTE_LAST
+            return Err(EditError.MalformedText(at))
+        at += unit.len
+    Ok(())
