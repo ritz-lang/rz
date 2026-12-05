@@ -1,0 +1,311 @@
+"""Witnesses for the register assignment around cold trap blocks.
+
+ritz1 and ritz0 check every `+ - *`, index and shift: each check branches to
+a block that writes a message, exits and ends in `unreachable`, laid out
+between the hot blocks of the loop it guards. A call there clobbers every
+caller-saved register, but nothing outside the block is live after it: the
+block never returns. So the values a loop carries across such a block keep
+their registers (DESIGN.md "Optimization bar"). Each witness links rllvm's
+object and clang's, and checks stdout and exit status; the code checks count
+stack operands.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from test_opt import compile_obj, objdump, run_linked
+
+HEAD = 'target triple = "x86_64-unknown-linux-gnu"\n'
+
+PRINTF = """
+@fmt = private constant [6 x i8] c"%lld\\0A\\00"
+@msg = private constant [5 x i8] c"trap\\0A"
+declare i32 @printf(ptr, ...)
+"""
+
+# ritz1's trap: write the message to stderr, then exit(1).
+RITZ_TRAP = """
+  %m = ptrtoint ptr @msg to i64
+  %w = call i64 asm sideeffect "syscall", "=&{rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}"(i64 1, i64 2, i64 %m, i64 5)
+  %x = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},~{rcx},~{r11},~{memory}"(i64 60, i64 1)
+  unreachable
+"""
+
+# `work` sums 3*i+k over i < n for eight k live across the loop, with a
+# guard on `i` whose failure is `{trap}`. Eight carried values and the
+# counter outnumber the seven allocatable registers.
+WORK = """
+define i64 @work(i64 %n, i64 %limit) {{
+entry:
+  %k0 = add i64 %n, 1
+  %k1 = add i64 %n, 2
+  %k2 = add i64 %n, 3
+  %k3 = add i64 %n, 4
+  %k4 = add i64 %n, 5
+  %k5 = add i64 %n, 6
+  %k6 = add i64 %n, 7
+  %k7 = add i64 %n, 8
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %ok ]
+  %s = phi i64 [ 0, %entry ], [ %s9, %ok ]
+  %bad = icmp sgt i64 %i, %limit
+  br i1 %bad, label %trap, label %ok
+trap:
+{trap}
+ok:
+  %t = mul i64 %i, 3
+  %s1 = add i64 %s, %t
+  %s2 = add i64 %s1, %k0
+  %s3 = xor i64 %s2, %k1
+  %s4 = add i64 %s3, %k2
+  %s5 = sub i64 %s4, %k3
+  %s6 = add i64 %s5, %k4
+  %s7 = xor i64 %s6, %k5
+  %s8 = add i64 %s7, %k6
+  %s9 = sub i64 %s8, %k7
+  %i1 = add i64 %i, 1
+  %more = icmp slt i64 %i1, %n
+  br i1 %more, label %loop, label %done
+done:
+  ret i64 %s9
+}}
+"""
+
+MAIN = """
+define i32 @main() {{
+entry:
+  %r = call i64 @work(i64 {n}, i64 {limit})
+  %p = call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}}
+"""
+
+
+def module(trap: str, n: int = 1000, limit: int = 1 << 40) -> str:
+    return HEAD + PRINTF + WORK.format(trap=trap) + MAIN.format(n=n, limit=limit)
+
+
+def build(tool: str, tmp: Path, name: str, text: str, flags: list[str]) -> tuple[Path, int, bytes]:
+    src = tmp / f"{name}.ll"
+    src.write_text(text)
+    obj = compile_obj(tool, src, tmp / f"{name}-{Path(tool).name}.o", flags)
+    status, stdout = run_linked(obj, tmp / f"{name}-{Path(tool).name}")
+    return obj, status, stdout
+
+
+def stack_operands(obj: Path, symbol: str) -> int:
+    """Memory operands addressed off %rbp in `symbol`: slot traffic."""
+    return objdump(obj, symbol).count("(%rbp)")
+
+
+@pytest.mark.parametrize("level", ["-O0", "-O2"])
+def test_sealed_trap_costs_the_loop_no_stack_traffic(rllvm_bin, tmp_path, level):
+    """A trap block whose only call is its own costs what a `ret` there
+    costs: the loop's values stay in registers across it."""
+    trapping, status, out = build(rllvm_bin, tmp_path, "trap", module(RITZ_TRAP), ["-c", level])
+    plain, plain_status, plain_out = build(rllvm_bin, tmp_path, "plain", module("  ret i64 -1"), ["-c", level])
+    assert (status, out) == (plain_status, plain_out)
+    # The trap's own values: %m stored and read, %w and %x stored.
+    assert stack_operands(trapping, "work") <= stack_operands(plain, "work") + 4, (
+        objdump(trapping, "work"))
+
+
+@pytest.mark.parametrize("level", ["-O0", "-O2"])
+@pytest.mark.parametrize("n, limit", [(1000, 1 << 40), (1000, 500)])
+def test_trap_under_register_pressure_matches_clang(rllvm_bin, tmp_path, level, n, limit):
+    """Nine values live across the trap block, which needs scratch
+    registers of its own: the loop's sum is clang's, and a taken trap
+    exits as clang's does."""
+    text = module(RITZ_TRAP, n, limit)
+    _, status, out = build(rllvm_bin, tmp_path, "pressure", text, ["-c", level])
+    _, want_status, want_out = build("clang", tmp_path, "pressure", text, ["-c", "-O2"])
+    assert (status, out) == (want_status, want_out)
+
+
+@pytest.mark.parametrize("level", ["-O0", "-O2"])
+def test_dead_end_reading_a_loop_value_matches_clang(rllvm_bin, tmp_path, level):
+    """A dead-end block that reads a value defined outside it is not
+    sealed: that value is still there for its call to pass."""
+    trap = """
+  %code = trunc i64 %k3 to i32
+  %w = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},~{rcx},~{r11},~{memory}"(i64 60, i64 %k3)
+  unreachable
+"""
+    for limit in (1 << 40, 500):
+        text = module(trap, 1000, limit)
+        _, status, out = build(rllvm_bin, tmp_path, "unsealed", text, ["-c", level])
+        _, want_status, want_out = build("clang", tmp_path, "unsealed", text, ["-c", "-O2"])
+        assert (status, out) == (want_status, want_out)
+        if limit == 500:
+            assert status == 1004 % 256
+
+
+@pytest.mark.parametrize("level", ["-O0", "-O2"])
+def test_eviction_inside_a_loop_matches_clang(rllvm_bin, tmp_path, level):
+    """Nine values live across a loop whose header needs a scratch
+    register: a value moved to its slot there must be right on every trip,
+    not only the first (AGAST #5739)."""
+    text = module("  ret i64 -1")
+    _, status, out = build(rllvm_bin, tmp_path, "evict", text, ["-c", level])
+    _, want_status, want_out = build("clang", tmp_path, "evict", text, ["-c", "-O2"])
+    assert (status, out) == (want_status, want_out) == (0, b"3493412\n")
+
+
+# A loop whose body divides, takes a remainder and shifts by a runtime
+# count: the fixed-register forms, with the counter and the sum live across
+# each. Constant divisor and bound keep the live values within the four
+# registers outside %rax, %rdx and %rcx.
+FIXED = """
+@fmt = private constant [6 x i8] c"%lld\\0A\\00"
+declare i32 @printf(ptr, ...)
+define i64 @work() {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 1, %entry ], [ %i1, %loop ]
+  %s = phi i64 [ 0, %entry ], [ %s3, %loop ]
+  %q = udiv i64 %s, 7
+  %s1 = add i64 %s, %q
+  %r = srem i64 %i, 7
+  %k = and i64 %i, 7
+  %sh = shl i64 %r, %k
+  %s2 = add i64 %s1, %sh
+  %s3 = add i64 %s2, %i
+  %i1 = add i64 %i, 1
+  %more = icmp slt i64 %i1, 1000
+  br i1 %more, label %loop, label %done
+done:
+  ret i64 %s3
+}
+define i32 @main() {
+entry:
+  %r = call i64 @work()
+  %p = call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}
+"""
+
+
+@pytest.mark.parametrize("level", ["-O0", "-O2"])
+def test_values_keep_registers_across_a_divide_and_a_shift(rllvm_bin, tmp_path, level):
+    """A divide and a runtime shift work in %rax, %rdx and %rcx: the loop's
+    values live in other registers across them and the results are clang's,
+    with nothing on the stack."""
+    text = HEAD + FIXED
+    obj, status, out = build(rllvm_bin, tmp_path, "fixed", text, ["-c", level])
+    _, want_status, want_out = build("clang", tmp_path, "fixed", text, ["-c", "-O2"])
+    assert (status, out) == (want_status, want_out)
+    assert stack_operands(obj, "work") == 0, objdump(obj, "work")
+
+
+# Phis that trade values on the back edge: `p, q = q, p` and a rotation
+# of three. In registers, the copies form a 2-cycle and a 3-cycle.
+SWAPS = """
+@fmt = private constant [6 x i8] c"%lld\\0A\\00"
+declare i32 @printf(ptr, ...)
+define i64 @work() {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %loop ]
+  %p = phi i64 [ 4, %entry ], [ %q, %loop ]
+  %q = phi i64 [ 5, %entry ], [ %p, %loop ]
+  %x = phi i64 [ 1, %entry ], [ %y, %loop ]
+  %y = phi i64 [ 2, %entry ], [ %z, %loop ]
+  %z = phi i64 [ 3, %entry ], [ %x, %loop ]
+  %i1 = add i64 %i, 1
+  %more = icmp slt i64 %i1, 50
+  br i1 %more, label %loop, label %done
+done:
+  %xz = mul i64 %x, 100
+  %yz = mul i64 %y, 10
+  %r0 = add i64 %xz, %yz
+  %r1 = add i64 %r0, %z
+  %pq = mul i64 %p, 10000
+  %qq = mul i64 %q, 1000
+  %r2 = add i64 %r1, %pq
+  %r = add i64 %r2, %qq
+  ret i64 %r
+}
+define i32 @main() {
+entry:
+  %r = call i64 @work()
+  %p = call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}
+"""
+
+
+@pytest.mark.parametrize("level", ["-O0", "-O2"])
+def test_phis_that_trade_values_on_the_back_edge_match_clang(rllvm_bin, tmp_path, level):
+    """Each phi's register takes its incoming value on the edge, all read
+    before any is written: a swap and a three-way rotation come out as
+    clang's, with no phi copy through the stack."""
+    text = HEAD + SWAPS
+    obj, status, out = build(rllvm_bin, tmp_path, "swaps", text, ["-c", level])
+    _, want_status, want_out = build("clang", tmp_path, "swaps", text, ["-c", "-O2"])
+    assert (status, out) == (want_status, want_out)
+    assert stack_operands(obj, "work") == 0, objdump(obj, "work")
+
+
+# A loop that calls an opaque function each trip: its counter, its sum and
+# `%n` are live across the call.
+ACROSS_CALL = """
+@fmt = private constant [6 x i8] c"%lld\\0A\\00"
+declare i32 @printf(ptr, ...)
+define i64 @twice(i64 %x) noinline {
+entry:
+  %y = shl i64 %x, 1
+  ret i64 %y
+}
+define i64 @work(i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %loop ]
+  %s = phi i64 [ 0, %entry ], [ %s1, %loop ]
+  %t = call i64 @twice(i64 %i)
+  %s1 = add i64 %s, %t
+  %i1 = add i64 %i, 1
+  %more = icmp slt i64 %i1, %n
+  br i1 %more, label %loop, label %done
+done:
+  ret i64 %s1
+}
+define i32 @main() {
+entry:
+  %r = call i64 @work(i64 1000)
+  %p = call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}
+"""
+
+
+def test_values_live_across_a_call_keep_callee_saved_registers(rllvm_bin, tmp_path):
+    """The callee keeps %rbx and %r12-%r15: the loop's values stay in them
+    across each call, and the prologue saves the ones used."""
+    text = HEAD + ACROSS_CALL
+    obj, status, out = build(rllvm_bin, tmp_path, "across", text, ["-c", "-O2"])
+    _, want_status, want_out = build("clang", tmp_path, "across", text, ["-c", "-O2"])
+    assert (status, out) == (want_status, want_out)
+    work = objdump(obj, "work")
+    body = work[work.index("\tcall "):work.index("\tjmp ")]
+    # Only the call's own result goes through its slot: stored, read back.
+    assert body.count("(%rbp)") <= 2, work
+    assert "%rbx" in work, work
+
+
+def test_kernel_model_code_keeps_to_caller_saved_registers(rllvm_bin, tmp_path):
+    """A kernel frame stays small: no callee-saved register, no save slot."""
+    text = 'target triple = "x86_64-unknown-none"\n' + ACROSS_CALL.split("define i32 @main")[0].replace(
+        '@fmt = private constant [6 x i8] c"%lld\\0A\\00"\ndeclare i32 @printf(ptr, ...)\n', "")
+    src = tmp_path / "kern.ll"
+    src.write_text(text)
+    obj = compile_obj(rllvm_bin, src, tmp_path / "kern.o", ["-c", "-O2", "-mcmodel=kernel"])
+    work = objdump(obj, "work")
+    assert not any(r in work for r in ("%rbx", "%r12", "%r13", "%r14", "%r15")), work

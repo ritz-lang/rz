@@ -309,7 +309,7 @@ entry:
 STATUS_POLL = """
 @dev = global i8 64
 @ticks = global i64 0
-define i1 @tick() {
+define i1 @tick() noinline {
 entry:
   %t = load i64, ptr @ticks
   %t1 = add i64 %t, 1

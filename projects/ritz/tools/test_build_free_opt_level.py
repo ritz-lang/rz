@@ -97,6 +97,9 @@ def _bin(buildpy, pkg: Path, target: str, target_os: str = "", toml_extra: str =
 
 TARGETS = [("x86_64-unknown-none", "harland"), ("x86_64-unknown-none", ""),
            ("x86_64-unknown-uefi", "uefi")]
+# A Harland program compiles at least at HARLAND_OPT_LEVEL, so level 0 is
+# its profile's only on the others.
+UNFLOORED = [t for t in TARGETS if t[1] != "harland"]
 
 
 # --- the profile ------------------------------------------------------------
@@ -121,7 +124,7 @@ def test_a_declared_level_wins_over_the_release_default(config):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("target,target_os", TARGETS)
+@pytest.mark.parametrize("target,target_os", UNFLOORED)
 def test_every_freestanding_target_carries_the_level(buildpy, tmp_path, target, target_os):
     bin_config = _bin(buildpy, tmp_path / "p", target, target_os)
     for level in (1, 2, 3):
@@ -130,7 +133,15 @@ def test_every_freestanding_target_carries_the_level(buildpy, tmp_path, target, 
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("target,target_os", TARGETS)
+def test_a_harland_program_compiles_at_least_at_o2(buildpy, tmp_path):
+    bin_config = _bin(buildpy, tmp_path / "p", "x86_64-unknown-none", "harland")
+    for level, flag in ((0, "-O2"), (1, "-O2"), (2, "-O2"), (3, "-O3")):
+        flags = buildpy.freestanding_target(bin_config, opt_level=level).obj_flags
+        assert [f for f in flags if f.startswith("-O")] == [flag], flags
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("target,target_os", UNFLOORED)
 def test_level_zero_leaves_flags_and_store_key_unchanged(buildpy, tmp_path, target, target_os):
     bin_config = _bin(buildpy, tmp_path / "p", target, target_os)
     at_zero = buildpy.freestanding_target(bin_config, opt_level=0)
@@ -151,7 +162,7 @@ def test_the_level_is_part_of_the_binary_provenance(buildpy, tmp_path, monkeypat
     # The record names clang's version: a fresh memo asks clang for it here
     # rather than reusing another test's answer.
     monkeypatch.setattr(buildpy.producers, "_MEMO", {})
-    bin_config = _bin(buildpy, tmp_path / "p", "x86_64-unknown-none", "harland")
+    bin_config = _bin(buildpy, tmp_path / "p", "x86_64-unknown-none")
     o0 = buildpy.freestanding_provenance(bin_config, [], "ritz0", "H", tmp_path)
     o2 = buildpy.freestanding_provenance(bin_config, [], "ritz0", "H", tmp_path, opt_level=2)
     assert o0 == buildpy.freestanding_provenance(bin_config, [], "ritz0", "H", tmp_path,
@@ -200,7 +211,10 @@ def _record_objects(buildpy, tmp_path, monkeypatch):
 ], ids=["release", "debug-declares-3", "debug"])
 def test_the_profile_level_reaches_the_object_compile(
         buildpy, tmp_path, monkeypatch, compiler, release, toml_extra, level):
-    bin_config = _bin(buildpy, tmp_path / "p", "x86_64-unknown-none", "harland", toml_extra)
+    bin_config = _bin(buildpy, tmp_path / "p", "x86_64-unknown-none", "", toml_extra)
+    # clang's folding is the witness that the level arrived; a freestanding
+    # -O2 would otherwise go to rllvm.
+    monkeypatch.setenv("RITZ_OBJ_PRODUCER", "clang")
     _stub_compilers(buildpy, tmp_path, monkeypatch)
     seen = _record_objects(buildpy, tmp_path, monkeypatch)
     config = tomllib.loads((tmp_path / "p" / "ritz.toml").read_text())

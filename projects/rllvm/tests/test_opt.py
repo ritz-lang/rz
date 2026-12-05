@@ -259,9 +259,12 @@ entry:
     assert got["o0"]["stdout"] == printed(42)
     main0 = objdump(got["o0"]["obj"], "main")
     main2 = objdump(got["o2"]["obj"], "main")
-    assert "mov    %eax,-0x4(%rbp)" in main0
-    assert "mov    -0x4(%rbp),%eax" in main0
-    assert "-0x4(%rbp)" not in main2
+    # -O0 stores the i32 to the alloca's slot and reads it back; -O2 reads
+    # no 32-bit slot at all.
+    stored = re.search(r"mov    %e[a-z0-9]+,(-0x[0-9a-f]+)\(%rbp\)", main0)
+    assert stored, main0
+    assert re.search(rf"mov    {stored.group(1)}\(%rbp\),%e[a-z0-9]+", main0), main0
+    assert not re.search(r"\(%rbp\),%e[a-z0-9]+", main2), main2
     assert immediate(main2, "2a")
 
 
@@ -545,3 +548,42 @@ def test_kernel_corpus_entry_links_at_o2(rllvm_bin, tmp_path):
     assert (tmp_path / "kernel.elf").read_bytes()[:4] == b"\x7fELF"
     undefined = c.read_elf(obj).undefined()
     assert not any(bad in sym for bad in FORBIDDEN for sym in undefined), undefined
+
+
+CSE_ACROSS = PRINTF + """
+define i64 @f(i64 %x, i64 %y) {
+entry:
+  %a = mul i64 %x, 3
+  %big = icmp sgt i64 %a, %y
+  br i1 %big, label %high, label %low
+high:
+  %b = mul i64 3, %x
+  %c = add i64 %b, 1
+  br label %join
+low:
+  %d = mul i64 %y, 5
+  br label %join
+join:
+  %v = phi i64 [ %c, %high ], [ %d, %low ]
+  %e = mul i64 %y, 5
+  %r = add i64 %v, %e
+  ret i64 %r
+}
+define i32 @main() {
+entry:
+  %r1 = call i64 @f(i64 5, i64 4)
+  %r2 = call i64 @f(i64 1, i64 4)
+  %r = add i64 %r1, %r2
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}
+"""
+
+
+def test_cse_reaches_a_block_the_first_dominates(rllvm_bin, tmp_path):
+    """`3 * x` in `high` repeats `x * 3` in the entry, which dominates it.
+    `y * 5` in `low` and in `join` do not dominate one another: both stay."""
+    got = optimize(rllvm_bin, tmp_path, "cse_dom", CSE_ACROSS)
+    assert got["o2"]["stdout"] == printed(16 + 20 + 20 + 20)
+    f2 = objdump(got["o2"]["obj"], "f")
+    assert f2.count("imul") == 3, f2

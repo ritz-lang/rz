@@ -1,5 +1,8 @@
-# opt_inline: splice a single-block internal function into its caller when
-# the body is pure and short. The callee stays in the module for anyone else.
+# opt_inline: splice a short single-block function into its caller when its
+# body is arithmetic, address math and plain loads and stores, and an
+# `alwaysinline` function of several blocks. A call keeps every value its caller
+# carries across it in memory, so a hot loop's small helper is worth its
+# copy. The callee stays in the module for anyone else.
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.option { Option }
@@ -7,40 +10,272 @@ import ritzlib.strview { StrView }
 import rllvm.ir
 import rllvm.opt_ir
 
-const MAX_BODY: i64 = 8
-const MAX_INLINE: i64 = 8
+const MAX_BODY: i64 = 16
+const MAX_INLINE: i64 = 64
+# The most instructions an `alwaysinline` body of several blocks may have.
+const MAX_BLOCKS_BODY: i64 = 400
 
-# Inline eligible calls. At most eight per function.
+# Inline eligible calls. At most MAX_INLINE per function.
 pub fn inline_calls(m: @&Module) -> bool
     var changed: bool = false
     var fi: i64 = 0
     while fi < m.funcs.len
-        let f: Function = m.funcs.get(fi)
-        if has_body(@f) and inline_fn(m, @f)
+        if has_body(@m.funcs.get(fi)) and inline_fn(m, fi)
             changed = true
         fi += 1
     changed
 
-fn inline_fn(m: @&Module, f: @Function) -> bool
+# Inlining a body of several blocks changes the caller's block list, so
+# each step reads the function afresh.
+fn inline_fn(m: @&Module, fi: i64) -> bool
     var budget: i64 = MAX_INLINE
     var changed: bool = false
     var b: i64 = 0
-    while b < f.nblocks and budget > 0
-        if inline_block(m, f, b)
+    while b < m.funcs.get(fi).nblocks and budget > 0
+        if inline_block(m, fi, b)
             changed = true
             budget -= 1
         else
             b += 1
     changed
 
-fn inline_block(m: @&Module, f: @Function, b: i64) -> bool
+fn inline_block(m: @&Module, fi: i64, b: i64) -> bool
+    let f: Function = m.funcs.get(fi)
     let blk: Block = m.blocks.get(f.first_block + b)
     var k: i64 = 0
     while k < blk.count
-        if inline_at(m, f, b, blk.first + k)
+        if inline_at(m, @f, b, blk.first + k) or inline_blocks(m, fi, b, blk.first + k)
             return true
         k += 1
     false
+
+# The function `call` calls directly, by index, if it names one.
+fn callee_of(m: @Module, call: @Inst) -> Option<i64>
+    if call.op != Opcode.Call or call.count < 1
+        return None
+    let callee: IrValue = m.values.get(operand(m, call, 0))
+    if callee.kind != ValueKind.Global or sigil_name(callee.text).starts_with("llvm.")
+        return None
+    let ci: i64 = func_named(m, callee.text)
+    if ci < 0 then None else Some(ci)
+
+# Splice the `alwaysinline` function of several blocks that the call at
+# `at` names. The call's block splits there: its first half jumps to a copy
+# of the body, each `ret` in the copy jumps to the second half, and the
+# second half takes the returned value from a phi of them.
+fn inline_blocks(m: @&Module, fi: i64, b: i64, at: i64) -> bool
+    let f: Function = m.funcs.get(fi)
+    let call: Inst = m.insts.get(at)
+    let ci: i64 = match callee_of(m, @call)
+        Some(i) => i
+        None => return false
+    let cf: Function = m.funcs.get(ci)
+    if not splices_blocks(m, @cf, @f, @call)
+        return false
+    # The caller's value for each callee local, and its block for each
+    # callee block, made before any copy: a phi reads values defined below.
+    var map: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    for i in 0..cf.nparams
+        let p: Param = m.params.get(cf.first_param + i)
+        map.insert(sigil_name(p.name), operand(m, @call, i + 1))
+    let types: HashMap<StrView, i64> = use_types(m, @cf)
+    var labels: HashMap<StrView, StrView> = hashmap_new<StrView, StrView>()
+    for cb in 0..cf.nblocks
+        let src_blk: Block = m.blocks.get(cf.first_block + cb)
+        labels.insert(unquoted(src_blk.name), fresh_block(m))
+        for k in 0..src_blk.count
+            let src: Inst = m.insts.get(src_blk.first + k)
+            if src.name.len > 0
+                let ty: i64 = types.get(sigil_name(src.name)).unwrap_or(result_ty(m, @src))
+                map.insert(sigil_name(src.name), add_local(m, ty, fresh(m)))
+    let tail: StrView = fresh_block(m)
+    var order: Vec<i64> = vec_new<i64>()
+    for bb in 0..b
+        order.push(f.first_block + bb)
+    let blk: Block = m.blocks.get(f.first_block + b)
+    let entry: StrView = labels.get(unquoted(m.blocks.get(cf.first_block).name)).unwrap_or("")
+    var head: Vec<i64> = vec_new<i64>()
+    for idx in blk.first..at
+        head.push(idx)
+    head.push(jump(m, entry))
+    rebuild_block(m, f.first_block + b, @head)
+    order.push(f.first_block + b)
+    var ret_vals: Vec<i64> = vec_new<i64>()
+    var ret_from: Vec<StrView> = vec_new<StrView>()
+    var hoisted: Vec<i64> = vec_new<i64>()
+    for cb in 0..cf.nblocks
+        let src_blk: Block = m.blocks.get(cf.first_block + cb)
+        let name: StrView = labels.get(unquoted(src_blk.name)).unwrap_or("")
+        let first: i64 = m.insts.len
+        for k in 0..src_blk.count
+            let src: Inst = m.insts.get(src_blk.first + k)
+            if src.op == Opcode.Ret
+                if src.count == 1
+                    ret_vals.push(clone_operand(m, @map, @labels, operand(m, @src, 0)))
+                    ret_from.push(name)
+                jump(m, tail)
+                continue
+            var ops: Vec<i64> = vec_new<i64>()
+            for j in 0..src.count
+                ops.push(clone_operand(m, @map, @labels, operand(m, @src, j)))
+            var copy: Inst = src
+            copy.name = ""
+            if src.name.len > 0
+                copy.name = m.values.get(map.get(sigil_name(src.name)).unwrap_or(0)).text
+            let copied: i64 = emit(m, copy, @ops)
+            if src.op == Opcode.Alloca
+                hoisted.push(copied)
+        order.push(push_block(m, name, first))
+        # The allocas leave the copy: rebuilt below at the caller's entry.
+        if src_blk.count > 0 and hoisted.len > 0 and cb == 0
+            drop_allocas(m, order.get(order.len - 1))
+    let first: i64 = m.insts.len
+    if call.name.len > 0 and ret_vals.len > 1
+        var ops: Vec<i64> = vec_new<i64>()
+        for i in 0..ret_vals.len
+            ops.push(ret_vals.get(i))
+            ops.push(add_label(m, ret_from.get(i)))
+        emit(m, inst_blank(Opcode.Phi, call.name, call_ret_ty(m, @call)), @ops)
+    for idx in (at + 1)..(blk.first + blk.count)
+        let inst: Inst = m.insts.get(idx)
+        var ops: Vec<i64> = vec_new<i64>()
+        for j in 0..inst.count
+            ops.push(operand(m, @inst, j))
+        emit(m, inst, @ops)
+    order.push(push_block(m, tail, first))
+    for bb in (b + 1)..f.nblocks
+        order.push(f.first_block + bb)
+    retarget(m, fi, @order)
+    let split: Function = m.funcs.get(fi)
+    if hoisted.len > 0
+        prepend(m, split.first_block, @hoisted)
+    relabel_phis(m, @split, unquoted(blk.name), tail)
+    if call.name.len > 0 and ret_vals.len == 1
+        rauw(m, @split, call.name, ret_vals.get(0))
+    true
+
+# Can the body of `cf`, a function of several blocks, be copied into
+# `caller` in place of `call`?
+fn splices_blocks(m: @Module, cf: @Function, caller: @Function, call: @Inst) -> bool
+    if not has_body(cf) or cf.nblocks < 2 or cf.variadic
+        return false
+    # Only `alwaysinline`: short bodies of several blocks inlined without it
+    # miscompiled a Harland path (AGAST #5775).
+    if (cf.attrs & FA_ALWAYSINLINE) == 0
+        return false
+    if (cf.attrs & FA_NOINLINE) != 0 or (cf.attrs & FA_NAKED) != 0
+        return false
+    if cf.linkage == Linkage.Weak or cf.linkage == Linkage.WeakOdr
+        return false
+    if sigil_name(cf.name).eq(sigil_name(caller.name)) or call.count != cf.nparams + 1
+        return false
+    for i in 0..cf.nparams
+        if m.params.get(cf.first_param + i).name.len == 0
+            return false
+        if m.values.get(operand(m, call, i + 1)).attr != ParamAttr.Plain
+            return false
+    var returns: i64 = 0
+    var total: i64 = 0
+    for cb in 0..cf.nblocks
+        let src_blk: Block = m.blocks.get(cf.first_block + cb)
+        for k in 0..src_blk.count
+            let src: Inst = m.insts.get(src_blk.first + k)
+            # A fixed alloca at the body's entry moves to the caller's entry;
+            # any other would sit in the caller's loop.
+            if src.op == Opcode.Alloca and (cb != 0 or src.count != 0)
+                return false
+            if src.op == Opcode.Ret and src.count == 1
+                returns += 1
+            total += 1
+    total <= MAX_BLOCKS_BODY and (call.name.len == 0 or returns > 0)
+
+# A callee operand as the copy reads it: its caller value, its block's copy
+# for a label, itself for a constant or a global.
+fn clone_operand(m: @&Module, map: @HashMap<StrView, i64>,
+                 labels: @HashMap<StrView, StrView>, vid: i64) -> i64
+    let v: IrValue = m.values.get(vid)
+    if v.kind != ValueKind.Local
+        return vid
+    if v.ty == TY_LABEL
+        return add_label(m, labels.get(sigil_name(v.text)).unwrap_or(""))
+    map.get(sigil_name(v.text)).unwrap_or(vid)
+
+# `br label %block`, appended. Returns its index.
+fn jump(m: @&Module, block: StrView) -> i64
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(add_label(m, block))
+    emit(m, inst_blank(Opcode.Br, "", -1), @ops)
+
+# The type each callee local has where the callee reads it.
+fn use_types(m: @Module, cf: @Function) -> HashMap<StrView, i64>
+    var types: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    for cb in 0..cf.nblocks
+        let src_blk: Block = m.blocks.get(cf.first_block + cb)
+        for k in 0..src_blk.count
+            let src: Inst = m.insts.get(src_blk.first + k)
+            for j in 0..src.count
+                let v: IrValue = m.values.get(operand(m, @src, j))
+                if v.kind == ValueKind.Local and v.ty != TY_LABEL and v.ty >= 0
+                    types.insert(sigil_name(v.text), v.ty)
+    types
+
+# Block `bi` without its allocas.
+fn drop_allocas(m: @&Module, bi: i64)
+    let blk: Block = m.blocks.get(bi)
+    var keep: Vec<i64> = vec_new<i64>()
+    for k in 0..blk.count
+        if m.insts.get(blk.first + k).op != Opcode.Alloca
+            keep.push(blk.first + k)
+    rebuild_block(m, bi, @keep)
+
+# Block `bi` with the instructions `first` before its own.
+fn prepend(m: @&Module, bi: i64, first: @Vec<i64>)
+    let blk: Block = m.blocks.get(bi)
+    var keep: Vec<i64> = vec_new<i64>()
+    for i in 0..first.len
+        keep.push(first.get(i))
+    for k in 0..blk.count
+        keep.push(blk.first + k)
+    rebuild_block(m, bi, @keep)
+
+# The type a call returns.
+fn call_ret_ty(m: @Module, call: @Inst) -> i64
+    if call.ty >= 0 and m.types.get(m.resolve(call.ty)).kind == TypeKind.Func
+        return m.types.get(m.resolve(call.ty)).elem
+    call.ty
+
+# The type of the value `inst` defines, from the callee's own operands.
+fn result_ty(m: @Module, inst: @Inst) -> i64
+    if inst.op == Opcode.Call
+        return call_ret_ty(m, inst)
+    if inst.op == Opcode.Phi or inst.op == Opcode.Load
+        return inst.ty
+    var ops: Vec<i64> = vec_new<i64>()
+    for j in 0..inst.count
+        ops.push(operand(m, inst, j))
+    cloned_ty(m, inst, @ops)
+
+# Every phi in `f` that arrives from block `from` arrives from `to` instead.
+fn relabel_phis(m: @&Module, f: @Function, from: StrView, to: StrView)
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            let at: i64 = blk.first + k
+            let inst: Inst = m.insts.get(at)
+            if inst.op != Opcode.Phi
+                continue
+            var ops: Vec<i64> = vec_new<i64>()
+            var hit: bool = false
+            for j in 0..inst.count
+                let vid: i64 = operand(m, @inst, j)
+                let v: IrValue = m.values.get(vid)
+                if j % 2 == 1 and sigil_name(v.text).eq(from)
+                    ops.push(add_label(m, to))
+                    hit = true
+                else
+                    ops.push(vid)
+            if hit
+                set_ops(m, at, @ops)
 
 fn inline_at(m: @&Module, f: @Function, b: i64, at: i64) -> bool
     let call: Inst = m.insts.get(at)
@@ -85,7 +320,7 @@ fn inline_at(m: @&Module, f: @Function, b: i64, at: i64) -> bool
                     None => return false
             else if src.count != 0
                 return false
-        else if not pure_op(src.op) or src.is_volatile or src.is_atomic
+        else if not splices(src.op) or src.is_volatile or src.is_atomic
             return false
         else
             var ops: Vec<i64> = vec_new<i64>()
@@ -131,7 +366,8 @@ fn inline_at(m: @&Module, f: @Function, b: i64, at: i64) -> bool
 fn eligible(m: @Module, cf: @Function, caller: @Function, call: @Inst) -> bool
     if not has_body(cf) or cf.nblocks != 1 or cf.variadic
         return false
-    if cf.linkage != Linkage.Internal and cf.linkage != Linkage.Private
+    # A weak definition may be replaced at link time by another one.
+    if cf.linkage == Linkage.Weak or cf.linkage == Linkage.WeakOdr
         return false
     if (cf.attrs & FA_NOINLINE) != 0 or (cf.attrs & FA_NAKED) != 0
         return false
@@ -141,6 +377,11 @@ fn eligible(m: @Module, cf: @Function, caller: @Function, call: @Inst) -> bool
         return false
     let body: Block = m.blocks.get(cf.first_block)
     body.count > 0 and body.count <= MAX_BODY
+
+# An instruction a copy of the body may hold: one with no effect but its
+# result, or a plain load or store, whose order the splice keeps.
+fn splices(op: Opcode) -> bool
+    pure_op(op) or op == Opcode.Load or op == Opcode.Store
 
 # The value a callee-local stands for in the caller, or None when `vid`
 # names something the clone cannot see.
