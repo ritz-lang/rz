@@ -129,8 +129,127 @@ def test_an_always_inline_function_of_many_blocks_is_inlined(rllvm_bin, tmp_path
     assert "call" not in objdump(out["o2"]["obj"], "work"), objdump(out["o2"]["obj"], "work")
 
 
-def test_a_function_of_many_blocks_without_always_inline_stays_a_call(rllvm_bin, tmp_path):
-    text = 'target triple = "x86_64-unknown-linux-gnu"\n' + PRINTF + MULTI.format(attrs="", hint="")
-    obj, status, out = build(rllvm_bin, tmp_path, "multi_plain", text, ["-c", "-O2"])
-    assert (status, out) == (0, b"17\n")
+def test_a_short_function_that_returns_twice_is_inlined(rllvm_bin, tmp_path):
+    """Without `alwaysinline`, `@fill` is short and makes no call: its early
+    return and its last one meet in a phi in `work`."""
+    out = optimize(rllvm_bin, tmp_path, "multi_plain", PRINTF + MULTI.format(attrs="", hint=""))
+    assert out["o2"]["stdout"] == b"17\n"
+    assert "call" not in objdump(out["o2"]["obj"], "work"), objdump(out["o2"]["obj"], "work")
+
+
+# `@pick` returns once, after its branches have met: a short body of
+# several blocks with one `ret`.
+ONE_RETURN = """
+define i64 @pick(i64 %n, i64 %limit) {
+entry:
+  %big = icmp sgt i64 %n, %limit
+  br i1 %big, label %cap, label %join
+cap:
+  %c = sub i64 %limit, 1
+  br label %join
+join:
+  %r = phi i64 [ %c, %cap ], [ %n, %entry ]
+  ret i64 %r
+}
+define i64 @work(i64 %rounds) {
+entry:
+  br label %loop
+loop:
+  %k = phi i64 [ 0, %entry ], [ %k1, %loop ]
+  %t = phi i64 [ 0, %entry ], [ %t1, %loop ]
+  %got = call i64 @pick(i64 %k, i64 7)
+  %t1 = add i64 %t, %got
+  %k1 = add i64 %k, 1
+  %again = icmp slt i64 %k1, %rounds
+  br i1 %again, label %loop, label %end
+end:
+  ret i64 %t1
+}
+define i32 @main() {
+entry:
+  %a = call i64 @work(i64 10)
+  %p = call i32 (ptr, ...) @printf(ptr @fmt, i64 %a)
+  ret i32 0
+}
+"""
+
+
+def test_a_short_function_of_many_blocks_with_one_return_is_inlined(rllvm_bin, tmp_path):
+    """0 + 1 + ... + 7, then 6 twice: a body of branches and a phi with no
+    call, inlined without `alwaysinline`."""
+    out = optimize(rllvm_bin, tmp_path, "one_return", PRINTF + ONE_RETURN)
+    assert out["o2"]["stdout"] == b"40\n"
+    assert "call" not in objdump(out["o2"]["obj"], "work"), objdump(out["o2"]["obj"], "work")
+
+
+def test_a_short_function_that_calls_stays_a_call(rllvm_bin, tmp_path):
+    """Without `alwaysinline`, a body of several blocks that calls is not
+    copied."""
+    calling = ONE_RETURN.replace("  %c = sub i64 %limit, 1\n", "  %c = call i64 @less(i64 %limit)\n", 1)
+    calling += "define i64 @less(i64 %x) noinline {\nentry:\n  %y = sub i64 %x, 1\n  ret i64 %y\n}\n"
+    text = 'target triple = "x86_64-unknown-linux-gnu"\n' + PRINTF + calling
+    obj, status, out = build(rllvm_bin, tmp_path, "calls", text, ["-c", "-O2"])
+    assert (status, out) == (0, b"40\n")
     assert "call" in objdump(obj, "work")
+
+
+# prism's `amount(c, i, default)`: the default when `i` is out of range or
+# the parameter is below 1, else the parameter. Called with a literal `i`,
+# the copy's first branch folds, and its block then merges with the next.
+AMOUNT = """
+%Csi = type {i8, i8, [16 x i64], i64}
+define i64 @amount(ptr %c, i64 %i, i64 %default) {
+entry:
+  %neg = icmp slt i64 %i, 0
+  br i1 %neg, label %out, label %count
+count:
+  %np = getelementptr %Csi, ptr %c, i32 0, i32 3
+  %n = load i64, ptr %np
+  %past = icmp sge i64 %i, %n
+  br label %out
+out:
+  %bad = phi i1 [ true, %entry ], [ %past, %count ]
+  br i1 %bad, label %none, label %some
+none:
+  ret i64 %default
+some:
+  %ps = getelementptr %Csi, ptr %c, i32 0, i32 2
+  %pp = getelementptr [16 x i64], ptr %ps, i64 0, i64 %i
+  %p = load i64, ptr %pp
+  %low = icmp slt i64 %p, 1
+  br i1 %low, label %low_join, label %high
+high:
+  br label %low_join
+low_join:
+  %r = phi i64 [ %default, %some ], [ %p, %high ]
+  ret i64 %r
+}
+define i64 @left(ptr %c) {
+entry:
+  %a = call i64 @amount(ptr %c, i64 0, i64 1)
+  ret i64 %a
+}
+define i32 @main() {
+entry:
+  %c = alloca %Csi
+  %pp = getelementptr %Csi, ptr %c, i32 0, i32 2, i64 0
+  store i64 2, ptr %pp
+  %np = getelementptr %Csi, ptr %c, i32 0, i32 3
+  store i64 1, ptr %np
+  %two = call i64 @left(ptr %c)
+  store i64 0, ptr %np
+  %one = call i64 @left(ptr %c)
+  %tens = mul i64 %two, 10
+  %both = add i64 %tens, %one
+  %q = call i32 (ptr, ...) @printf(ptr @fmt, i64 %both)
+  ret i32 0
+}
+"""
+
+
+def test_an_inlined_early_return_keeps_the_value_after_it(rllvm_bin, tmp_path):
+    """`ESC [ 2 D` moves two columns: with one parameter, 2; with none, the
+    default 1."""
+    out = optimize(rllvm_bin, tmp_path, "amount", PRINTF + AMOUNT)
+    assert out["o2"]["stdout"] == b"21\n"
+    assert "call" not in objdump(out["o2"]["obj"], "left"), objdump(out["o2"]["obj"], "left")

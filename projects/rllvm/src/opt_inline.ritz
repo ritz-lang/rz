@@ -1,6 +1,7 @@
 # opt_inline: splice a short single-block function into its caller when its
-# body is arithmetic, address math and plain loads and stores, and an
-# `alwaysinline` function of several blocks. A call keeps every value its caller
+# body is arithmetic, address math and plain loads and stores, a short
+# function of several blocks with no call, inline asm or alloca, and an
+# `alwaysinline` function of any of them. A call keeps every value its caller
 # carries across it in memory, so a hot loop's small helper is worth its
 # copy. The callee stays in the module for anyone else.
 import ritzlib.gvec { Vec, vec_new }
@@ -12,8 +13,10 @@ import rllvm.opt_ir
 
 const MAX_BODY: i64 = 16
 const MAX_INLINE: i64 = 64
-# The most instructions an `alwaysinline` body of several blocks may have.
+# The most instructions a body of several blocks may have: an
+# `alwaysinline` one, and one with no call, inline asm or alloca.
 const MAX_BLOCKS_BODY: i64 = 400
+const MAX_PLAIN_BLOCKS_BODY: i64 = 40
 
 # Inline eligible calls. At most MAX_INLINE per function.
 pub fn inline_calls(m: @&Module) -> bool
@@ -59,8 +62,9 @@ fn callee_of(m: @Module, call: @Inst) -> Option<i64>
     let ci: i64 = func_named(m, callee.text)
     if ci < 0 then None else Some(ci)
 
-# Splice the `alwaysinline` function of several blocks that the call at
-# `at` names. The call's block splits there: its first half jumps to a copy
+# Splice the function of several blocks that the call at `at` names: an
+# `alwaysinline` one, or a short one with no call, inline asm or alloca.
+# The call's block splits there: its first half jumps to a copy
 # of the body, each `ret` in the copy jumps to the second half, and the
 # second half takes the returned value from a phi of them.
 fn inline_blocks(m: @&Module, fi: i64, b: i64, at: i64) -> bool
@@ -159,12 +163,9 @@ fn inline_blocks(m: @&Module, fi: i64, b: i64, at: i64) -> bool
 fn splices_blocks(m: @Module, cf: @Function, caller: @Function, call: @Inst) -> bool
     if not has_body(cf) or cf.nblocks < 2 or cf.variadic
         return false
-    # Only `alwaysinline`: short bodies of several blocks inlined without it
-    # miscompiled a Harland path (AGAST #5775).
-    if (cf.attrs & FA_ALWAYSINLINE) == 0
-        return false
     if (cf.attrs & FA_NOINLINE) != 0 or (cf.attrs & FA_NAKED) != 0
         return false
+    let always: bool = (cf.attrs & FA_ALWAYSINLINE) != 0
     if cf.linkage == Linkage.Weak or cf.linkage == Linkage.WeakOdr
         return false
     if sigil_name(cf.name).eq(sigil_name(caller.name)) or call.count != cf.nparams + 1
@@ -184,10 +185,15 @@ fn splices_blocks(m: @Module, cf: @Function, caller: @Function, call: @Inst) -> 
             # any other would sit in the caller's loop.
             if src.op == Opcode.Alloca and (cb != 0 or src.count != 0)
                 return false
+            # Without `alwaysinline`, only a body of arithmetic, memory and
+            # branches.
+            if not always and (src.op == Opcode.Call or src.op == Opcode.Alloca)
+                return false
             if src.op == Opcode.Ret and src.count == 1
                 returns += 1
             total += 1
-    total <= MAX_BLOCKS_BODY and (call.name.len == 0 or returns > 0)
+    let limit: i64 = if always then MAX_BLOCKS_BODY else MAX_PLAIN_BLOCKS_BODY
+    total <= limit and (call.name.len == 0 or returns > 0)
 
 # A callee operand as the copy reads it: its caller value, its block's copy
 # for a label, itself for a constant or a global.
