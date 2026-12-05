@@ -316,9 +316,9 @@ def compile_ll_to_obj(ll_path: Path, obj_path: Path, src: Path,
     AGAST #4983) goes to rllvm first, with the same flags and bounds; on its
     exit 2 (outside its subset) one line names the file and construct and
     clang compiles it. rllvm's exit 1, a signal or a timeout fails the build
-    with no fallback, as does clang failing. Hosted -O2 (rllvm is v1 -O0),
-    the kernel model (v1's code is too slow for its boots, AGAST #5055) and
-    RITZ_OBJ_PRODUCER=clang go straight to clang.
+    with no fallback, as does clang failing. A Harland program's -O2 goes to
+    rllvm's optimizing pipeline; hosted -O2 and RITZ_OBJ_PRODUCER=clang go
+    straight to clang.
 
     On failure, increments CLANG_OBJ_FAILURES, unlinks the partial object and
     returns a message naming the program, the file, the exit status (or
@@ -2155,6 +2155,20 @@ def normalize_triple(triple: str) -> str:
 OPT_LEVELS = range(0, 4)
 
 
+# The least level a Harland program compiles at: rllvm's optimizing pipeline,
+# which keeps a loop's values in registers. Under QEMU's TCG an -O0 program
+# pays for every value it keeps in memory (rz's build_free.HARLAND_OPT_LEVEL).
+HARLAND_OPT_LEVEL = 2
+
+
+def bin_opt_level(bin_config: BinaryConfig, opt_level: int) -> int:
+    """The level a freestanding [[bin]]'s modules compile at under a
+    profile's `opt_level`: a Harland program's is at least HARLAND_OPT_LEVEL."""
+    if bin_config.target_os == "harland":
+        return max(opt_level, HARLAND_OPT_LEVEL)
+    return opt_level
+
+
 def freestanding_target(bin_config: BinaryConfig, opt_level: int = 0) -> Target:
     """The Target a freestanding [[bin]] compiles its modules for at the
     profile's `opt_level`.
@@ -2168,6 +2182,7 @@ def freestanding_target(bin_config: BinaryConfig, opt_level: int = 0) -> Target:
     """
     if opt_level not in OPT_LEVELS:
         raise ValueError(f"opt-level {opt_level!r} is not one of 0-3")
+    opt_level = bin_opt_level(bin_config, opt_level)
     target = bin_config.target or "x86_64-none-elf"
     if "uefi" in target.lower():
         target = UEFI_TRIPLE

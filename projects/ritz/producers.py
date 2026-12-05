@@ -6,8 +6,9 @@ and large profiles' modules, both `_start` shims, a kernel-model
 (`-mcmodel=kernel`) module, and a UEFI bin's modules) goes to rllvm, and a
 freestanding bin's `.s` goes to razm. They write
 relocatable ELF64 that the same linkers take, or for UEFI the COFF that
-lld-link takes (DESIGN "UEFI", AGAST #4983). A hosted module's `-O2` object
-stays on clang until rllvm optimizes (`is_optimized`). Kernel-model
+lld-link takes (DESIGN "UEFI", AGAST #4983). So does a Harland program's
+`-O2` module, through rllvm's optimizing pipeline; a hosted module's `-O2`
+object stays on clang (`stays_on_clang`). Kernel-model
 (`-mcmodel=kernel`) modules route to rllvm too: its code is within the
 kernel's size and boot-speed bar (AGAST #5055). Routing:
 
@@ -18,7 +19,7 @@ kernel's size and boot-speed bar (AGAST #5055). Routing:
   same flags, after one line naming the file and the construct.
 * rllvm exit 1, a signal or a timeout: a build failure, with no fallback
   (AGAST #1731: an object failure is never silent).
-* An optimized (hosted `-O2`) compile stays on clang. UEFI went to clang
+* An optimized hosted (`-O2`) compile stays on clang. UEFI went to clang
   until rllvm wrote COFF (AGAST #4983).
 
 The back-out switches are RITZ_OBJ_PRODUCER=clang (every `.ll` to clang)
@@ -134,25 +135,32 @@ def link_producer() -> str:
     return _choice(LINK_PRODUCER_ENV, LINK_PRODUCERS)
 
 
-# The optimization levels clang runs its pass pipeline at. rllvm's v1
-# lowering is -O0 whatever level it is given (DESIGN "Optimization bar").
+# The optimization levels that run an optimizing pipeline (DESIGN
+# "Optimization bar").
 OPTIMIZED = ("-O1", "-O2", "-O3", "-Os", "-Oz")
+# The hosted object's target flag (build_pipeline.OBJ_CLANG_FLAGS).
+HOSTED_TARGET_FLAG = "--target=x86_64-unknown-linux-gnu"
 
 
 def is_optimized(flags) -> bool:
-    """True for an optimized compile: the hosted `-O2` object
-    (OBJ_CLANG_FLAGS). It stays on clang until rllvm optimizes (AGAST #4808,
-    rz's call A): at -O0 a hosted suite ran 20x or more slower
-    (buddhafinger's test_buffer.ritz: 0.4s on clang -O2's objects, over 10s
-    on rllvm's), past its per-test timeout."""
+    """True for an optimized compile."""
     return any(flag in OPTIMIZED for flag in flags)
 
 
+def stays_on_clang(flags) -> bool:
+    """True for an optimized hosted compile (OBJ_CLANG_FLAGS: the hosted
+    triple, or none named), which stays on
+    clang: hosted suites run several times slower on rllvm's -O2 objects than
+    on clang's (buddhafinger's test_buffer.ritz, AGAST #4981). A Harland
+    program's -O2 goes to rllvm (rz's build_step.stays_on_clang)."""
+    targets = [f for f in flags if f.startswith("--target=")]
+    return is_optimized(flags) and all(f == HOSTED_TARGET_FLAG for f in targets)
+
+
 def routes_to_rllvm(flags) -> bool:
-    """Whether a `.ll` compiled with `flags` goes to rllvm first: an
-    unoptimized compile (the small-PIC and large profiles, both shims, the
-    kernel model, UEFI's COFF), when RITZ_OBJ_PRODUCER does not say clang."""
-    return obj_producer() == "rllvm" and not is_optimized(flags)
+    """Whether a `.ll` compiled with `flags` goes to rllvm first: any compile
+    but a hosted optimized one, when RITZ_OBJ_PRODUCER does not say clang."""
+    return obj_producer() == "rllvm" and not stays_on_clang(flags)
 
 
 def unsupported_construct(stderr: str) -> str:

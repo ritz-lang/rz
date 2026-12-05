@@ -1,0 +1,130 @@
+# opt_dom: a function's dominator tree, by the iterative algorithm of
+# Cooper, Harvey and Kennedy ("A Simple, Fast Dominance Algorithm"): each
+# block's immediate dominator, refined in reverse postorder to a fixpoint.
+# Adjacency is flat: block b's neighbours are `items[first[b]..first[b+1]]`.
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import rllvm.ir
+import rllvm.opt_ir
+
+# A relation from each block to a list of blocks.
+pub struct Adjacency
+    first: Vec<i64>     # nblocks + 1 offsets into `items`
+    items: Vec<i64>
+
+impl Adjacency
+    pub fn count(self: @Adjacency, b: i64) -> i64
+        self.first.get(b + 1) - self.first.get(b)
+
+    pub fn at(self: @Adjacency, b: i64, k: i64) -> i64
+        self.items.get(self.first.get(b) + k)
+
+# The relation that lists, for each block, every `from[i]` with `to[i]` = it.
+fn group_by(n: i64, from: @Vec<i64>, to: @Vec<i64>) -> Adjacency
+    var first: Vec<i64> = vec_zeroed<i64>(n + 1)
+    for i in 0..to.len
+        first.set(to.get(i) + 1, first.get(to.get(i) + 1) + 1)
+    for b in 0..n
+        first.set(b + 1, first.get(b + 1) + first.get(b))
+    var fill: Vec<i64> = vec_zeroed<i64>(n)
+    var items: Vec<i64> = vec_zeroed<i64>(to.len)
+    for i in 0..to.len
+        let b: i64 = to.get(i)
+        items.set(first.get(b) + fill.get(b), from.get(i))
+        fill.set(b, fill.get(b) + 1)
+    Adjacency { first: first, items: items }
+
+# Each block's successors and predecessors.
+struct Flow
+    succ: Adjacency
+    preds: Adjacency
+
+fn flow(m: @Module, f: @Function) -> Flow
+    var src: Vec<i64> = vec_new<i64>()
+    var dst: Vec<i64> = vec_new<i64>()
+    for b in 0..f.nblocks
+        var out: Vec<i64> = vec_new<i64>()
+        edges(m, f, b, @&out)
+        for k in 0..out.len
+            src.push(b)
+            dst.push(out.get(k))
+    Flow { succ: group_by(f.nblocks, @dst, @src), preds: group_by(f.nblocks, @src, @dst) }
+
+# The blocks reachable from the entry, in postorder.
+fn postorder(succ: @Adjacency, n: i64) -> Vec<i64>
+    var order: Vec<i64> = vec_new<i64>()
+    if n == 0
+        return order
+    var seen: Vec<bool> = vec_zeroed<bool>(n)
+    var next: Vec<i64> = vec_zeroed<i64>(n)   # the next successor to visit
+    var stack: Vec<i64> = vec_new<i64>()
+    stack.push(0)
+    seen.set(0, true)
+    while stack.len > 0
+        let b: i64 = stack.get(stack.len - 1)
+        let k: i64 = next.get(b)
+        if k < succ.count(b)
+            next.set(b, k + 1)
+            let s: i64 = succ.at(b, k)
+            if not seen.get(s)
+                seen.set(s, true)
+                stack.push(s)
+        else
+            order.push(stack.pop())
+    order
+
+# For each block of `f` its immediate dominator: the entry its own, -1 for a
+# block the entry does not reach.
+pub fn immediate_dominators(m: @Module, f: @Function) -> Vec<i64>
+    let n: i64 = f.nblocks
+    var idom: Vec<i64> = vec_new<i64>()
+    var number: Vec<i64> = vec_new<i64>()     # each block's postorder number
+    for b in 0..n
+        idom.push(-1)
+        number.push(-1)
+    if n == 0
+        return idom
+    let g: Flow = flow(m, f)
+    let post: Vec<i64> = postorder(@g.succ, n)
+    for i in 0..post.len
+        number.set(post.get(i), i)
+    idom.set(0, 0)
+    var changed: bool = true
+    while changed
+        changed = false
+        var i: i64 = post.len - 1
+        while i >= 0
+            let b: i64 = post.get(i)
+            i -= 1
+            if b == 0
+                continue
+            var best: i64 = -1
+            for k in 0..g.preds.count(b)
+                let p: i64 = g.preds.at(b, k)
+                if idom.get(p) < 0
+                    continue
+                best = if best < 0 then p else intersect(@idom, @number, p, best)
+            if best >= 0 and idom.get(b) != best
+                idom.set(b, best)
+                changed = true
+    idom
+
+# The nearest common dominator of `a` and `b`, walking up from each.
+fn intersect(idom: @Vec<i64>, number: @Vec<i64>, a: i64, b: i64) -> i64
+    var x: i64 = a
+    var y: i64 = b
+    while x != y
+        while number.get(x) < number.get(y)
+            x = idom.get(x)
+        while number.get(y) < number.get(x)
+            y = idom.get(y)
+    x
+
+# Each block's children in the tree `idom` describes.
+pub fn dominator_children(idom: @Vec<i64>) -> Adjacency
+    var parent: Vec<i64> = vec_new<i64>()
+    var child: Vec<i64> = vec_new<i64>()
+    for b in 1..idom.len
+        if idom.get(b) >= 0
+            parent.push(idom.get(b))
+            child.push(b)
+    group_by(idom.len, @child, @parent)

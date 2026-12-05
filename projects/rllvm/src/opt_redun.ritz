@@ -1,13 +1,18 @@
-# opt_redun: block-local value numbering, and loop-invariant arithmetic
-# hoisted into a unique unconditional preheader. Loops here are a single
-# block that branches back to itself.
-import ritzlib.gvec { Vec, vec_new }
+# opt_redun: value numbering over the dominator tree, and loop-invariant
+# arithmetic hoisted into a unique unconditional preheader. Loops here are a
+# single block that branches back to itself.
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
 import ritzlib.strview { StrView }
 import rllvm.ir
+import rllvm.lower { int_value, opcode_name }
+import rllvm.opt_dom { Adjacency, dominator_children, immediate_dominators }
 import rllvm.opt_ir
 
-# Delete a later pure instruction that computes the same value as an earlier
-# one in the same block.
+# Replace a pure instruction with an earlier one that computes the same
+# value in its block or one that dominates it. ritz's checks split a loop
+# body into many blocks, so `c * 3` written three times is three blocks'.
 pub fn eliminate_redundancy(m: @&Module) -> bool
     var changed: bool = false
     var fi: i64 = 0
@@ -31,43 +36,93 @@ pub fn hoist_invariants(m: @&Module) -> bool
         fi += 1
     changed
 
-fn cse_fn(m: @&Module, f: @Function) -> bool
-    var changed: bool = false
-    var b: i64 = 0
-    while b < f.nblocks
-        if cse_block(m, f, b)
-            changed = true
-        b += 1
-    changed
+const FNV_OFFSET: i64 = -3750763034362895579
+const FNV_PRIME: i64 = 1099511628211
 
-fn cse_block(m: @&Module, f: @Function, b: i64) -> bool
-    let blk: Block = m.blocks.get(f.first_block + b)
-    var dead: Vec<i64> = vec_new<i64>()
-    var k: i64 = 0
-    while k < blk.count
-        let at: i64 = blk.first + k
-        let inst: Inst = m.insts.get(at)
-        if inst.name.len > 0 and pure_op(inst.op) and not marked(@dead, at)
-            var j: i64 = 0
-            while j < k
-                let prev: i64 = blk.first + j
-                if not marked(@dead, prev) and same_pure(m, m.insts.get(prev), @inst)
-                    let ty: i64 = result_ty(m, @inst)
-                    rauw(m, f, inst.name, add_local(m, ty, m.insts.get(prev).name))
-                    dead.push(at)
-                    j = k
-                j += 1
-        k += 1
-    if dead.len == 0
+fn mix(h: i64, x: i64) -> i64
+    (h ^ x) *% FNV_PRIME
+
+fn mix_text(h: i64, text: StrView) -> i64
+    var out: i64 = h
+    for b in text
+        out = mix(out, b as i64)
+    out
+
+fn operand_hash(m: @Module, vid: i64) -> i64
+    let v: IrValue = m.values.get(vid)
+    if v.kind == ValueKind.Int
+        return mix(FNV_OFFSET, int_value(v.text))
+    if v.kind == ValueKind.Local or v.kind == ValueKind.Global
+        return mix_text(FNV_OFFSET, sigil_name(v.text))
+    mix_text(FNV_OFFSET, v.text)
+
+# A hash of what `inst` computes: equal for instructions same_pure calls
+# equal, the operands of a commutative pair in either order.
+fn inst_hash(m: @Module, inst: @Inst) -> i64
+    var h: i64 = mix_text(FNV_OFFSET, opcode_name(inst.op))
+    h = mix_text(h, inst.pred)
+    h = mix(h, inst.ty)
+    for k in 0..inst.idx_count
+        h = mix(h, m.ints.get(inst.idx_first + k))
+    if inst.count == 2 and commutative(inst.op)
+        return mix(h, operand_hash(m, operand(m, inst, 0)) +% operand_hash(m, operand(m, inst, 1)))
+    for j in 0..inst.count
+        h = mix(h, operand_hash(m, operand(m, inst, j)))
+    h
+
+# Value numbering down the dominator tree: a table of the pure instructions
+# on the path from the entry, each block's entries undone when the walk
+# leaves it. A repeat is renamed to the first; eliminate_dead drops it.
+fn cse_fn(m: @&Module, f: @Function) -> bool
+    let n: i64 = f.nblocks
+    if n == 0
         return false
-    var keep: Vec<i64> = vec_new<i64>()
-    k = 0
-    while k < blk.count
-        let at: i64 = blk.first + k
-        if not marked(@dead, at)
-            keep.push(at)
-        k += 1
-    rebuild_block(m, f.first_block + b, @keep)
+    let idom: Vec<i64> = immediate_dominators(m, f)
+    let kids: Adjacency = dominator_children(@idom)
+    var table: HashMap<i64, i64> = hashmap_new<i64, i64>()   # hash -> instruction index
+    var renamed: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    var added: Vec<i64> = vec_new<i64>()      # hashes in the table, in order
+    var marks: Vec<i64> = vec_zeroed<i64>(n)  # added.len as each block was entered
+    var work: Vec<i64> = vec_new<i64>()       # 2b to enter block b, 2b + 1 to leave it
+    work.push(0)
+    while work.len > 0
+        let item: i64 = work.pop()
+        let b: i64 = item / 2
+        if item % 2 == 1
+            while added.len > marks.get(b)
+                if table.remove(added.pop())
+                    pass
+            continue
+        marks.set(b, added.len)
+        work.push(item + 1)
+        for k in 0..kids.count(b)
+            work.push(kids.at(b, k) * 2)
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            let at: i64 = blk.first + k
+            if rename_operands(m, at, @renamed)
+                pass
+            let inst: Inst = m.insts.get(at)
+            if inst.name.len == 0 or not pure_op(inst.op) or inst.is_volatile or inst.is_atomic
+                continue
+            let h: i64 = inst_hash(m, @inst)
+            match table.get(h)
+                Some(prev) =>
+                    let first: Inst = m.insts.get(prev)
+                    if same_pure(m, first, @inst)
+                        let kept: i64 = add_local(m, result_ty(m, @inst), first.name)
+                        renamed.insert(sigil_name(inst.name), kept)
+                None =>
+                    table.insert(h, at)
+                    added.push(h)
+    if renamed.len() == 0
+        return false
+    # A phi in a block the walk reached first still names a replaced value.
+    for b in 0..n
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            if rename_operands(m, blk.first + k, @renamed)
+                pass
     true
 
 fn same_pure(m: @Module, a: Inst, b: @Inst) -> bool

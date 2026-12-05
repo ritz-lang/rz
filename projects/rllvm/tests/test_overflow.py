@@ -1,0 +1,205 @@
+"""Witnesses for opt_overflow: checked add and subtract without a call.
+
+ritz checks every `+` and `-` with llvm.{s,u}{add,sub}.with.overflow. At -O1
+and above rllvm rewrites each one whose result is read field by field into
+the plain operation and a compare (DESIGN.md "Optimization bar"). The sums
+and flags on edge values must be clang's, at each width and with a constant
+on either side, and a checked loop must cost no more stack traffic than the
+same loop unchecked.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from test_opt import objdump, optimize
+from test_regs import build, stack_operands
+
+PRINT2 = """
+@fmt2 = private constant [11 x i8] c"%lld %lld\\0A\\00"
+declare i32 @printf(ptr, ...)
+"""
+
+OPS = ("sadd", "uadd", "ssub", "usub", "smul", "umul")
+
+
+def edges(bits: int) -> list[int]:
+    top = 1 << (bits - 1)
+    return [0, 1, -1, 2, -top, top - 1, -top + 1, top - 2]
+
+
+def checked(name: str, op: str, bits: int, a: str, b: str, params: str) -> str:
+    """`name(params)` prints `a op b` sign-extended and its flag."""
+    t = f"i{bits}"
+    widen = f"sext {t} %s to i64" if bits < 64 else "add i64 %s, 0"
+    return f"""
+define void @{name}({params}) {{
+entry:
+  %r = call {{{t}, i1}} @llvm.{op}.with.overflow.{t}({t} {a}, {t} {b})
+  %s = extractvalue {{{t}, i1}} %r, 0
+  %o = extractvalue {{{t}, i1}} %r, 1
+  %s64 = {widen}
+  %o64 = zext i1 %o to i64
+  %p = call i32 (ptr, ...) @printf(ptr @fmt2, i64 %s64, i64 %o64)
+  ret void
+}}
+"""
+
+
+def module(bits: int) -> str:
+    """Every op on every pair of edge values; each edge as a constant on
+    the right of a signed add or subtract and of either multiply, and on
+    the left of an add."""
+    t = f"i{bits}"
+    vals = edges(bits)
+    text = PRINT2
+    calls = []
+    for op in OPS:
+        text += f"declare {{{t}, i1}} @llvm.{op}.with.overflow.{t}({t}, {t})\n"
+        text += checked(f"{op}_vv", op, bits, "%a", "%b", f"{t} %a, {t} %b")
+        calls += [f"call void @{op}_vv({t} {x}, {t} {y})" for x in vals for y in vals]
+    for op in ("sadd", "ssub", "smul", "umul"):
+        for i, c in enumerate(vals):
+            text += checked(f"{op}_vc{i}", op, bits, "%a", str(c), f"{t} %a")
+            calls += [f"call void @{op}_vc{i}({t} {x})" for x in vals]
+    for i, c in enumerate(vals):
+        text += checked(f"sadd_cv{i}", "sadd", bits, str(c), "%b", f"{t} %b")
+        calls += [f"call void @sadd_cv{i}({t} {y})" for y in vals]
+    body = "\n  ".join(calls)
+    return text + f"""
+define i32 @main() {{
+entry:
+  {body}
+  ret i32 0
+}}
+"""
+
+
+@pytest.mark.parametrize("bits", [8, 32, 64])
+def test_checked_sums_and_flags_match_clang(rllvm_bin, tmp_path, bits):
+    out = optimize(rllvm_bin, tmp_path, f"checked{bits}", module(bits))
+    assert "llvm." not in objdump(out["o2"]["obj"])
+
+
+# A counted loop summing `i`, its two adds `{add}`: either the checked
+# calls ritz writes, each trapping on overflow, or plain adds.
+LOOP = """
+declare {{i64, i1}} @llvm.sadd.with.overflow.i64(i64, i64)
+declare void @llvm.trap()
+@fmt = private constant [6 x i8] c"%lld\\0A\\00"
+declare i32 @printf(ptr, ...)
+define i64 @work(i64 %n) {{
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %next ]
+  %s = phi i64 [ 0, %entry ], [ %s1, %next ]
+{add}
+done:
+  ret i64 %s1
+}}
+define i32 @main() {{
+entry:
+  %r = call i64 @work(i64 100000)
+  %p = call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}}
+"""
+
+CHECKED = """
+  %r = call {i64, i1} @llvm.sadd.with.overflow.i64(i64 %s, i64 %i)
+  %s1 = extractvalue {i64, i1} %r, 0
+  %o = extractvalue {i64, i1} %r, 1
+  br i1 %o, label %trap, label %count
+trap:
+  call void @llvm.trap()
+  unreachable
+count:
+  %q = call {i64, i1} @llvm.sadd.with.overflow.i64(i64 %i, i64 1)
+  %i1 = extractvalue {i64, i1} %q, 0
+  %oq = extractvalue {i64, i1} %q, 1
+  br i1 %oq, label %trap2, label %next
+trap2:
+  call void @llvm.trap()
+  unreachable
+next:
+  %more = icmp slt i64 %i1, %n
+  br i1 %more, label %loop, label %done
+"""
+
+PLAIN = """
+  %s1 = add i64 %s, %i
+  %i1 = add i64 %i, 1
+  br label %next
+next:
+  %more = icmp slt i64 %i1, %n
+  br i1 %more, label %loop, label %done
+"""
+
+
+def test_checked_loop_costs_no_stack_traffic(rllvm_bin, tmp_path):
+    head = 'target triple = "x86_64-unknown-linux-gnu"\n'
+    checked_obj, status, out = build(rllvm_bin, tmp_path, "checked", head + LOOP.format(add=CHECKED), ["-c", "-O2"])
+    plain_obj, plain_status, plain_out = build(rllvm_bin, tmp_path, "plain", head + LOOP.format(add=PLAIN), ["-c", "-O2"])
+    assert (status, out) == (plain_status, plain_out) == (0, b"4999950000\n")
+    assert stack_operands(checked_obj, "work") <= stack_operands(plain_obj, "work"), (
+        objdump(checked_obj, "work"))
+
+
+# `work` sums i*k for i < n: the multiply either checked, trapping on
+# overflow, or plain. `k`, `n`, `i` and the sum are live across it.
+MUL_LOOP = """
+declare {{i64, i1}} @llvm.umul.with.overflow.i64(i64, i64)
+declare void @llvm.trap()
+@fmt = private constant [6 x i8] c"%lld\\0A\\00"
+declare i32 @printf(ptr, ...)
+define i64 @work(i64 %n, i64 %k) {{
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %next ]
+  %s = phi i64 [ 0, %entry ], [ %s1, %next ]
+{mul}
+next:
+  %s1 = add i64 %s, %p
+  %i1 = add i64 %i, 1
+  %more = icmp slt i64 %i1, %n
+  br i1 %more, label %loop, label %done
+done:
+  ret i64 %s1
+}}
+define i32 @main() {{
+entry:
+  %r = call i64 @work(i64 100000, i64 7)
+  %p = call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}}
+"""
+
+CHECKED_MUL = """
+  %r = call {i64, i1} @llvm.umul.with.overflow.i64(i64 %i, i64 %k)
+  %p = extractvalue {i64, i1} %r, 0
+  %o = extractvalue {i64, i1} %r, 1
+  br i1 %o, label %trap, label %next
+trap:
+  call void @llvm.trap()
+  unreachable
+"""
+
+PLAIN_MUL = """
+  %p = mul i64 %i, %k
+  br label %next
+"""
+
+
+@pytest.mark.parametrize("level", ["-O0", "-O2"])
+def test_values_keep_registers_across_a_checked_multiply(rllvm_bin, tmp_path, level):
+    """The multiply's row writes only %rax, %rdx and %rcx: the loop's values
+    take other registers across it, and its own result is the only extra
+    stack traffic (stored as a pair, read field by field)."""
+    head = 'target triple = "x86_64-unknown-linux-gnu"\n'
+    checked_obj, status, out = build(rllvm_bin, tmp_path, "mul", head + MUL_LOOP.format(mul=CHECKED_MUL), ["-c", level])
+    plain_obj, plain_status, plain_out = build(rllvm_bin, tmp_path, "plainmul", head + MUL_LOOP.format(mul=PLAIN_MUL), ["-c", level])
+    assert (status, out) == (plain_status, plain_out) == (0, b"34999650000\n")
+    assert stack_operands(checked_obj, "work") <= stack_operands(plain_obj, "work") + 4, (
+        objdump(checked_obj, "work"))

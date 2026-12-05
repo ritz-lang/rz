@@ -1,0 +1,293 @@
+# opt_overflow: checked arithmetic as plain arithmetic and a compare. ritz0
+# and ritz1 check every `+`, `-` and `*` with a call to
+# llvm.{s,u}{add,sub,mul}.with.overflow and branch on its flag. To the
+# lowerer that call is a fixed-register row whose result pair goes through
+# memory, so a loop's values crowd around it. The same result and an icmp
+# say what the call says and leave them in registers (DESIGN.md
+# "Optimization bar"). A 64-bit multiply of two unknowns has no such form
+# and stays a call.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import rllvm.ir
+import rllvm.opt_ir
+
+# The checked operations this pass expands.
+enum Checked
+    SignedAdd
+    UnsignedAdd
+    SignedSub
+    UnsignedSub
+    SignedMul
+    UnsignedMul
+
+# What an expanded call leaves: its result's two fields.
+struct Expanded
+    sum: i64        # the value of field 0
+    flag: i64       # the value of field 1, an i1
+
+# Rewrite every checked add and subtract in `m` whose result is read only
+# field by field. True when anything changed.
+pub fn expand_overflow(m: @&Module) -> bool
+    var changed: bool = false
+    for fi in 0..m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and expand_fn(m, @f)
+            changed = true
+    changed
+
+# The checked operation `inst` calls, if it is one this pass expands.
+fn checked_op(m: @Module, inst: @Inst) -> Option<Checked>
+    if inst.op != Opcode.Call or inst.count != 3 or inst.name.len == 0
+        return None
+    let callee: IrValue = m.values.get(operand(m, inst, 0))
+    if callee.kind != ValueKind.Global
+        return None
+    let name: StrView = sigil_name(callee.text)
+    if not name.starts_with("llvm.") or not name.contains(".with.overflow.i")
+        return None
+    match value_bits(m, operand(m, inst, 1))
+        8 | 16 | 32 | 64 => pass
+        _ => return None
+    if name.starts_with("llvm.sadd.")
+        return Some(Checked.SignedAdd)
+    if name.starts_with("llvm.uadd.")
+        return Some(Checked.UnsignedAdd)
+    if name.starts_with("llvm.ssub.")
+        return Some(Checked.SignedSub)
+    if name.starts_with("llvm.usub.")
+        return Some(Checked.UnsignedSub)
+    let a: i64 = operand(m, inst, 1)
+    let b: i64 = operand(m, inst, 2)
+    # A 64-bit product is exact only in 128 bits: by a positive constant it
+    # is a bound on the other operand, else the call stays.
+    if value_bits(m, a) == 64 and positive_const(m, a).is_none() and positive_const(m, b).is_none()
+        return None
+    if name.starts_with("llvm.smul.")
+        return Some(Checked.SignedMul)
+    if name.starts_with("llvm.umul.")
+        return Some(Checked.UnsignedMul)
+    None
+
+# `vid` as a constant above zero, if it is one.
+fn positive_const(m: @Module, vid: i64) -> Option<i64>
+    match int_of(m, vid)
+        Some(n) =>
+            let c: i64 = canon(n, value_bits(m, vid))
+            if c > 0 then Some(c) else None
+        None => None
+
+# The field `inst` reads, when it is `extractvalue %agg, 0` or `, 1`.
+fn field_read(m: @Module, inst: @Inst) -> Option<i64>
+    if inst.op != Opcode.ExtractValue or inst.count != 1 or inst.idx_count != 1
+        return None
+    let field: i64 = m.ints.get(inst.idx_first)
+    if field == 0 or field == 1 then Some(field) else None
+
+fn bump(counts: @&HashMap<StrView, i64>, key: StrView)
+    let seen: i64 = counts.get(key).unwrap_or(0)
+    counts.insert(key, seen + 1)
+
+fn expand_fn(m: @&Module, f: @Function) -> bool
+    # Every read of each local, and those that are a field read: a call is
+    # expanded only when nothing else reads its aggregate.
+    var reads: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    var field_reads: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            let inst: Inst = m.insts.get(blk.first + k)
+            for j in 0..inst.count
+                let bare: StrView = local_bare(m, operand(m, @inst, j))
+                if bare.len > 0
+                    bump(@&reads, bare)
+            if field_read(m, @inst).is_some()
+                bump(@&field_reads, local_bare(m, operand(m, @inst, 0)))
+    var sums: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    var flags: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    for b in 0..f.nblocks
+        let bi: i64 = f.first_block + b
+        let blk: Block = m.blocks.get(bi)
+        var keep: Vec<i64> = vec_new<i64>()
+        var grew: bool = false
+        for k in 0..blk.count
+            let at: i64 = blk.first + k
+            let inst: Inst = m.insts.get(at)
+            match checked_op(m, @inst)
+                Some(op) =>
+                    let bare: StrView = sigil_name(inst.name)
+                    if reads.get(bare).unwrap_or(0) == field_reads.get(bare).unwrap_or(0)
+                        let a: i64 = operand(m, @inst, 1)
+                        let e: Expanded = expand(m, op, a, operand(m, @inst, 2), @&keep)
+                        sums.insert(bare, e.sum)
+                        flags.insert(bare, e.flag)
+                        grew = true
+                        continue
+                None => pass
+            keep.push(at)
+        if grew
+            rebuild_block(m, bi, @keep)
+    if sums.len() == 0
+        return false
+    rename_field_reads(m, f, @sums, @flags)
+    true
+
+# Drop each field read of an expanded call, and point its readers at the
+# sum or the flag the expansion defined at the call's place, which
+# dominates every one of them.
+fn rename_field_reads(m: @&Module, f: @Function, sums: @HashMap<StrView, i64>,
+                      flags: @HashMap<StrView, i64>)
+    var renamed: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    for b in 0..f.nblocks
+        let bi: i64 = f.first_block + b
+        let blk: Block = m.blocks.get(bi)
+        var keep: Vec<i64> = vec_new<i64>()
+        for k in 0..blk.count
+            let at: i64 = blk.first + k
+            let inst: Inst = m.insts.get(at)
+            match field_read(m, @inst)
+                Some(field) =>
+                    let agg: StrView = local_bare(m, operand(m, @inst, 0))
+                    let fields: @HashMap<StrView, i64> = if field == 0 then sums else flags
+                    match fields.get(agg)
+                        Some(vid) =>
+                            renamed.insert(sigil_name(inst.name), vid)
+                            continue
+                        None => pass
+                None => pass
+            keep.push(at)
+        if keep.len != blk.count
+            rebuild_block(m, bi, @keep)
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            if rename_operands(m, blk.first + k, @renamed)
+                pass
+
+# The sum `a op b` and its overflow flag, appended to `keep`.
+fn expand(m: @&Module, op: Checked, a: i64, b: i64, keep: @&Vec<i64>) -> Expanded
+    let ty: i64 = m.values.get(a).ty
+    let bits: i64 = value_bits(m, a)
+    let max: i64 = signed_max(bits)
+    let min: i64 = 0 - max - 1
+    match op
+        Checked.UnsignedAdd =>
+            let sum: i64 = binary(m, Opcode.Add, ty, a, b, keep)
+            Expanded { sum: sum, flag: compare(m, "ult", sum, a, keep) }
+        Checked.UnsignedSub =>
+            let sum: i64 = binary(m, Opcode.Sub, ty, a, b, keep)
+            Expanded { sum: sum, flag: compare(m, "ult", a, b, keep) }
+        Checked.SignedAdd =>
+            # An add is the same either way round: a constant goes right.
+            let lhs: i64 = if int_of(m, a).is_some() then b else a
+            let rhs: i64 = if int_of(m, a).is_some() then a else b
+            let sum: i64 = binary(m, Opcode.Add, ty, lhs, rhs, keep)
+            match int_of(m, rhs)
+                Some(n) =>
+                    let c: i64 = canon(n, bits)
+                    if c < 0
+                        let low: i64 = add_int(m, ty, min - c)
+                        return Expanded { sum: sum, flag: compare(m, "slt", lhs, low, keep) }
+                    let high: i64 = add_int(m, ty, max - c)
+                    Expanded { sum: sum, flag: compare(m, "sgt", lhs, high, keep) }
+                None => Expanded { sum: sum, flag: sign_flip(m, ty, lhs, rhs, sum, false, keep) }
+        Checked.SignedSub =>
+            let sum: i64 = binary(m, Opcode.Sub, ty, a, b, keep)
+            match int_of(m, b)
+                Some(n) =>
+                    let c: i64 = canon(n, bits)
+                    if c > 0
+                        let low: i64 = add_int(m, ty, min + c)
+                        return Expanded { sum: sum, flag: compare(m, "slt", a, low, keep) }
+                    let high: i64 = add_int(m, ty, max + c)
+                    Expanded { sum: sum, flag: compare(m, "sgt", a, high, keep) }
+                None => Expanded { sum: sum, flag: sign_flip(m, ty, a, b, sum, true, keep) }
+        Checked.SignedMul => multiply(m, true, ty, a, b, keep)
+        Checked.UnsignedMul => multiply(m, false, ty, a, b, keep)
+
+# `a * b` and its overflow flag. Below 64 bits the product is exact in 64
+# and overflowed when it leaves the type's range. At 64 bits one operand is
+# a positive constant `c` (checked_op), and the other overflows past c's
+# share of the range.
+fn multiply(m: @&Module, signed: bool, ty: i64, a: i64, b: i64, keep: @&Vec<i64>) -> Expanded
+    let bits: i64 = value_bits(m, a)
+    if bits < 64
+        let widen: Opcode = if signed then Opcode.SExt else Opcode.ZExt
+        let wide_a: i64 = cast(m, widen, TY_I64, a, keep)
+        let wide_b: i64 = cast(m, widen, TY_I64, b, keep)
+        let wide: i64 = binary(m, Opcode.Mul, TY_I64, wide_a, wide_b, keep)
+        let product: i64 = cast(m, Opcode.Trunc, ty, wide, keep)
+        if signed
+            let back: i64 = cast(m, Opcode.SExt, TY_I64, product, keep)
+            return Expanded { sum: product, flag: compare(m, "ne", wide, back, keep) }
+        let top: i64 = add_int(m, TY_I64, mask_bits(-1, bits))
+        return Expanded { sum: product, flag: compare(m, "ugt", wide, top, keep) }
+    let other: i64 = if positive_const(m, b).is_some() then a else b
+    let c: i64 = positive_const(m, b).unwrap_or(positive_const(m, a).unwrap_or(1))
+    let product: i64 = binary(m, Opcode.Mul, ty, a, b, keep)
+    if not signed
+        # u64 max / c, computed without leaving i64: (2^64 - 1) / c.
+        let limit: i64 = unsigned_max_over(c)
+        let bound: i64 = add_int(m, ty, limit)
+        return Expanded { sum: product, flag: compare(m, "ugt", other, bound, keep) }
+    # In range when lo <= other <= hi: one unsigned compare of other - lo.
+    let hi: i64 = signed_max(64) / c
+    let lo: i64 = (0 - signed_max(64) - 1) / c
+    let offset: i64 = binary(m, Opcode.Sub, ty, other, add_int(m, ty, lo), keep)
+    Expanded { sum: product, flag: compare(m, "ugt", offset, add_int(m, ty, hi -% lo), keep) }
+
+# (2^64 - 1) / c as the bits of a u64, for 0 < c.
+fn unsigned_max_over(c: i64) -> i64
+    # 2^64 - 1 = 2 * (2^63 - 1) + 1: divide that in two halves.
+    let half: i64 = signed_max(64)
+    let q: i64 = (half / c) *% 2
+    let r: i64 = (half % c) * 2 + 1
+    if r >= c
+        return q +% 1
+    q
+
+# The largest signed value `bits` wide.
+fn signed_max(bits: i64) -> i64
+    if bits >= 64
+        return 9223372036854775807
+    (1 << (bits - 1)) - 1
+
+# Signed overflow of `a + b` (or `a - b` when `sub`) into `sum`: the sum's
+# sign differs from `a`'s while `b`'s agrees with `a`'s (an add) or
+# differs from it (a subtract).
+fn sign_flip(m: @&Module, ty: i64, a: i64, b: i64, sum: i64, sub: bool, keep: @&Vec<i64>) -> i64
+    let moved: i64 = binary(m, Opcode.Xor, ty, a, sum, keep)
+    let left: i64 = if sub then a else b
+    let right: i64 = if sub then b else sum
+    let other: i64 = binary(m, Opcode.Xor, ty, left, right, keep)
+    let both: i64 = binary(m, Opcode.And, ty, moved, other, keep)
+    compare(m, "slt", both, add_int(m, ty, 0), keep)
+
+fn cast(m: @&Module, op: Opcode, to: i64, v: i64, keep: @&Vec<i64>) -> i64
+    let name: StrView = fresh(m)
+    let vid: i64 = add_local(m, to, name)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(v)
+    keep.push(emit(m, inst_blank(op, name, to), @ops))
+    vid
+
+fn binary(m: @&Module, op: Opcode, ty: i64, lhs: i64, rhs: i64, keep: @&Vec<i64>) -> i64
+    let name: StrView = fresh(m)
+    let vid: i64 = add_local(m, ty, name)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(lhs)
+    ops.push(rhs)
+    keep.push(emit(m, inst_blank(op, name, ty), @ops))
+    vid
+
+fn compare(m: @&Module, pred: StrView, lhs: i64, rhs: i64, keep: @&Vec<i64>) -> i64
+    let name: StrView = fresh(m)
+    let vid: i64 = add_local(m, TY_I1, name)
+    var inst: Inst = inst_blank(Opcode.ICmp, name, TY_I1)
+    inst.pred = pred
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(lhs)
+    ops.push(rhs)
+    keep.push(emit(m, inst, @ops))
+    vid
