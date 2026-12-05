@@ -14,6 +14,7 @@ a shell tool over the workspace sources; `make ritz1-tools-unit`, which
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -21,6 +22,7 @@ import pytest
 
 TOOLS = Path(__file__).resolve().parent
 RITZ = TOOLS.parents[1]
+REPO = RITZ.parents[1]
 SCRIPT = TOOLS / "mono_metrics.sh"
 BASELINE = TOOLS / "mono_baseline.tsv"
 FIXTURE = TOOLS / "mono_fixture.ritz"
@@ -30,13 +32,17 @@ BASELINE_HEADER = "# case\tir_bytes\tir_tol_pct\tfn_allowance\tprefixes\n"
 MEASURED_HEADER = "# case\tir_bytes\tprefixes\n"
 
 
-def tool(*args: object) -> subprocess.CompletedProcess[str]:
+def tool_at(script: Path, *args: object) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["bash", str(SCRIPT), *(str(a) for a in args)],
+        ["bash", str(script), *(str(a) for a in args)],
         capture_output=True,
         text=True,
         timeout=300,
     )
+
+
+def tool(*args: object) -> subprocess.CompletedProcess[str]:
+    return tool_at(SCRIPT, *args)
 
 
 def require_compiler() -> None:
@@ -113,6 +119,61 @@ def test_time_is_reported_but_never_compared():
     assert second.returncode == 0, second.stderr
     assert second.stdout == first.stdout
     assert " ms" not in BASELINE.read_text()
+
+
+def checkout_copy(root: Path) -> Path:
+    """The corpus `mono_metrics.sh` reads, copied under `root`.
+
+    The copy carries no `.git` and no `rz.toml`, so ritz1 finds no checkout
+    root to name its files from and emits each one's absolute path: the
+    measurement has to discount it.
+    """
+    for rel in ("projects/ritz/ritzlib", "projects/ritz/ritz1/tools",
+                "projects/buddhafinger"):
+        shutil.copytree(REPO / rel, root / rel)
+    return root / "projects/ritz/ritz1/tools/mono_metrics.sh"
+
+
+def test_report_is_independent_of_the_checkout_path(tmp_path: Path):
+    """Two checkouts at paths of different length report the same bytes."""
+    require_compiler()
+    reports = []
+    for name in ("w", "a-checkout-whose-path-is-much-longer-than-the-other"):
+        script = checkout_copy(tmp_path / name)
+        r = tool_at(script, "--report", "--compiler", COMPILER)
+        assert r.returncode == 0, r.stderr
+        reports.append(r.stdout)
+    assert reports[0] == reports[1]
+
+
+# A stand-in for ritz1 whose IR names its source absolutely and hashes it into
+# a private name whose hex is as long as the path: the two ways a checkout's
+# location reaches ritz1's IR when no checkout root is found.
+PATH_ECHOING_COMPILER = """#!/usr/bin/env bash
+src=$1 out=$3
+hash=$(printf '%*s' "${#src}" '' | tr ' ' a)
+{
+    printf 'define void @Arena__0x%s$Vec_drop() {\\n  ret void\\n}\\n' "$hash"
+    printf '!1 = !DIFile(filename: "f.ritz", directory: "%s")\\n' "${src%/*}"
+} >"$out"
+"""
+
+
+def test_ir_bytes_discount_the_checkout_path_and_its_hash(tmp_path: Path):
+    """The checkout's path and a private name's hash of it count no bytes."""
+    compiler = tmp_path / "ritz1"
+    compiler.write_text(PATH_ECHOING_COMPILER)
+    compiler.chmod(0o755)
+    reports = []
+    for name in ("w", "a-checkout-whose-path-is-much-longer-than-the-other"):
+        tools = tmp_path / name / "projects/ritz/ritz1/tools"
+        shutil.copytree(TOOLS, tools)
+        r = tool_at(tools / "mono_metrics.sh", "--report", "--only", "fixture",
+                    "--compiler", compiler)
+        assert r.returncode == 0, r.stderr
+        reports.append(r.stdout)
+    assert reports[0] == reports[1]
+    assert reports[0].endswith("fixture\t122\tArena=1\n"), reports[0]
 
 
 def test_compare_accepts_a_case_within_its_threshold(tmp_path: Path):
