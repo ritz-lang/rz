@@ -30,7 +30,8 @@ and exit codes are under `src/`. A package that already does a job keeps it.
 | proto | `lib/proto/pktline.ritz`, `v2.ritz`, `fetch.ritz`, `push.ritz` | pkt-line and protocol v2 as a sans-IO state machine | `lib/object`, `lib/pack` |
 | worktree | `lib/checkout.ritz`, `lib/checkout_plan.ritz`, `lib/pathsafe.ritz`, `lib/ignore.ritz` | checkout, `.gitignore` layering, path confinement | ritzlib P2 #5199, D1 #5198 |
 | repo | `lib/repo.ritz` | open/discover a repository and own its stores | every layer above |
-| commands | `src/main.ritz`, `src/cmd_*.ritz`, `src/transport/*.ritz` | argv, wiring, exit codes; HTTP and SSH drivers | `lib/*`, grab #5167, ssh #5136 |
+| transport | `lib/transport/http.ritz`, `credential.ritz`, `sink.ritz` | smart-HTTP protocol v2 round trips, the Authorization a request carries, the pack's receiver | `lib/proto`, `projects/http` (grab's client) |
+| commands | `src/main.ritz`, `src/cmd_*.ritz`, `src/transport/*.ritz` | argv, wiring, exit codes; the SSH driver | `lib/*`, ssh #5136 |
 
 A file that outgrows one job splits along a named seam (S-ORG-3); the table's
 directories are the seams chosen up front.
@@ -314,7 +315,8 @@ matching idx and its trailer; a pack it writes must pass `git verify-pack` and
 ### Protocol
 
 `lib/proto` is sans-IO. It is fed reply bytes and asked for request bytes; a
-`Remote` implementation in `src/transport/` performs the round trip. This is
+transport performs the round trip: `lib/transport/http.ritz` for smart HTTP,
+`src/transport/` for SSH. This is
 the same shape as `projects/ssh`'s layers.
 
 ```ritz
@@ -352,8 +354,11 @@ hold `push` (`update`/`delete`, `report-status-v2`). Each reader takes one
 decoded packet at a time and caps every count the server controls. The
 side-band demultiplexer routes channel 1 to pack data, 2 to progress and 3 to
 a fatal error. The tests replay real git-upload-pack sessions captured under
-`test/fixtures/proto/`. The HTTP driver (grab) and the SSH driver (`git-upload-pack`
-over `projects/ssh`) only move bytes.
+`test/fixtures/proto/`. The HTTP driver (`lib/transport/http.ritz`, over the
+`http` package's client that grab is built on) and the SSH driver
+(`git-upload-pack` over `projects/ssh`) only move bytes. The HTTP driver
+streams each response body into a `PktReader` and hands a fetch's pack frames
+to a `PackSink`; its tests run against `git http-backend` on 127.0.0.1.
 
 ### Commands
 
@@ -469,7 +474,7 @@ the command, `test/test_pathsafe.ritz` for the rule):
 | a symlink that points out of the worktree, then a write through it (CVE-2021-21300, CVE-2022-39253) | a name listed twice is refused; a non-directory where a parent goes is refused; every write walks with `O_NOFOLLOW` | `test_checkout_refuses_symlink_then_write_through`, `test_checkout_refuses_write_through_a_planted_symlink` |
 | two entries that collide only by case | reject when `core.ignorecase` is set | `test_checkout_rejects_case_collision` |
 | a repository whose `.git` belongs to another user (CVE-2022-24765) | refuse unless the path is in `safe.directory` | `test_open_rejects_foreign_owner` |
-| a URL, host or ref from a server carrying control bytes (CVE-2020-11008, CVE-2024-52006) | reject control bytes; a credential is read from a helper, never echoed, and a secret is never in an error | `test_url_rejects_control_bytes`, `test_credentials_not_logged` |
+| a URL, host or ref from a server carrying control bytes (CVE-2020-11008, CVE-2024-52006) | reject control bytes; a credential is read from a helper, never echoed, and a secret is never in an error | `test_url_rejects_control_bytes`, `test_http_credential_is_sent_and_never_described` |
 | an inflate or delta "bomb" | every declared size checked against its cap before allocating | `test_object_size_cap`, `test_pack_length_caps` |
 | an unknown repository format version or extension | refuse the repository rather than guess | `test_open_rejects_unknown_extension` |
 
