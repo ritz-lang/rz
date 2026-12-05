@@ -112,7 +112,9 @@
 #   - the frame it received landed in a run DrvDmaAlloc mapped in the NIC's
 #     private domain ("[nic-dma] DrvDmaAlloc: pid P, N page(s) at IOVA
 #     0xI in domain D", and the driver's "[virtio-net] device DMA: B bytes
-#     received into granted IOVA I" inside one of them).
+#     received into granted IOVA I" inside one of them);
+#   - each of those runs that is whole 2 MiB leaves (netd's buffer pools)
+#     is mapped one IOMMU entry per leaf ("..., E IOMMU entries").
 # Then the frame-seat handoff (AGAST #4744): after the self-test window
 # the kernel spawns nothing; it tries one DHCPRELEASE and hands the seat to
 # the netd it spawned at step 2 ("[net] seat -> netd pid P", the same P as
@@ -212,6 +214,8 @@
 #                       msix-vtd-shell.log, msix-e1000e.log,
 #                       msix-e1000e-shell.log, msix-e1000e-msi.log,
 #                       msix-e1000e-msi-shell.log) into DIR
+#        BUSY_COUNT=N   timed echoes in the busy-BSP window (default 10, at
+#                       most 28: 100 ms apart inside its 3 s)
 #        BOOTS="..."    the boots to run, in order (default: pc vtd
 #                       vtd-shell e1000e e1000e-shell e1000e-msi
 #                       e1000e-msi-shell); a pass needs them all
@@ -419,7 +423,7 @@ print(*(x.getsockname()[1] for x in s))')
 
 # How many timed echoes the busy-BSP window's wire sends (after 2 warm-up
 # ones), 100 ms apart: well inside the kernel's 3 s window.
-BUSY_COUNT=10
+BUSY_COUNT=${BUSY_COUNT:-10}
 
 # busy_checks NAME SERIAL: netd on its own AP (AGAST #4877, docs/SMP_USER.md
 # section 5): the kernel spawned it on a CPU other than the BSP and aimed
@@ -460,6 +464,7 @@ busy_checks() {
         rc=1
     elif echo "$json" | grep -qE "\"sent\": $BUSY_COUNT, \"received\": $BUSY_COUNT,"; then
         echo "PASS: netd on cpu $cpu answered $BUSY_COUNT/$BUSY_COUNT echoes while the BSP spun with interrupts off"
+        echo "  wire: $json"
     else
         echo "  wire: ${json:-$(tail -c 300 "$WORK/busy-$name.json" 2>/dev/null)}"
         echo "FAIL: netd did not answer every echo while the BSP was busy"
@@ -534,6 +539,32 @@ nic_dma_checks() {
         else
             echo "FAIL: the NIC's DMA at IOVA $(printf '0x%X' "$iova") is in no run DrvDmaAlloc granted the driver"
             rc=1
+        fi
+    fi
+    # A run of whole 2 MiB leaves is 2 MiB aligned (mm/dma.ritz
+    # dma_alloc_aligned_2m), so the domain maps it with one IOMMU entry per
+    # leaf, not one per page. netd's buffer pools are such runs.
+    if [ "$nic" = virtio-net ]; then
+        local lrun lpages lentries leaf_runs=0 leaf_pages=0 leaf_entries=0 bad=""
+        while read -r lrun; do
+            lpages=$(echo "$lrun" | sed -nE 's/.*, ([0-9]+) page\(s\) at IOVA.*/\1/p')
+            lentries=$(echo "$lrun" | sed -nE 's/.*, ([0-9]+) IOMMU entries$/\1/p')
+            [ -n "$lpages" ] && [ -n "$lentries" ] || continue
+            [ $((lpages % 512)) -eq 0 ] || continue
+            leaf_runs=$((leaf_runs + 1))
+            leaf_pages=$((leaf_pages + lpages))
+            leaf_entries=$((leaf_entries + lentries))
+            [ "$lentries" -eq $((lpages / 512)) ] || bad="$lpages page(s) in $lentries IOMMU entries"
+        done < <(grep -aoE "\[nic-dma\] DrvDmaAlloc: pid [0-9]+, [0-9]+ page\(s\) at IOVA 0x[0-9A-Fa-f]+ in domain [0-9]+ phys 0x[0-9A-Fa-f]+, [0-9]+ IOMMU entries" "$SERIAL")
+        if [ -n "$bad" ]; then
+            echo "FAIL: a DrvDmaAlloc run of whole 2 MiB leaves is not one IOMMU entry per leaf: $bad"
+            rc=1
+        elif [ "$leaf_runs" -eq 0 ]; then
+            grep -a "\[nic-dma\] DrvDmaAlloc" "$SERIAL" | head -3
+            echo "FAIL: no DrvDmaAlloc run of whole 2 MiB leaves with its IOMMU entry count: netd's pools are not 2 MiB leaves"
+            rc=1
+        else
+            echo "PASS: $leaf_runs DrvDmaAlloc run(s) of whole 2 MiB leaves: $leaf_pages pages in $leaf_entries IOMMU entries"
         fi
     fi
     if grep -aqF "[nic-dma] ring-1 owner allowed: translation on, remapping on, compatibility format blocked (read from the unit), NIC isolated; the owner is /bin/netd" "$SERIAL"; then

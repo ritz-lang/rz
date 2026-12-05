@@ -1,0 +1,137 @@
+# Harland - 2 MiB-aligned DMA runs (mm/dma.ritz dma_alloc_aligned_2m)
+#
+# A whole number of 2 MiB leaves comes back 2 MiB aligned and zeroed, the
+# frames around the alignment go back to the PMM, and a request with no
+# run large enough takes nothing. RAM is g_ram, reached through
+# vmm_set_physmap_offset, so the zeroing writes land in this test's memory.
+
+import ritzlib.option { Option }
+import mm.dma { dma_alloc_aligned_2m, dma_free_pages }
+import mm.pmm {
+    PAGE_SIZE, pmm_init, pmm_irqsave, pmm_mark_region_free, pmm_mark_region_used,
+    pmm_get_free_pages, pmm_range_has_free, pmm_fail_allocs_off
+}
+import mm.vmm { vmm_set_physmap_offset, phys_to_virt }
+
+# The kernel's is arch/x86_64/percpu.ritz cpu_index.
+pub fn cpu_index() -> i32
+    0
+
+const LEAF_PAGES: u64 = 512
+const LEAF_BYTES: u64 = 0x200000
+# Four leaves of RAM; frame 0 is never handed out.
+const PAGES: u64 = 2048
+var g_bm: [256]u8
+const RAM_BYTES: i64 = 8392704   # (PAGES + 1) * PAGE_SIZE: room to align
+var g_ram: [8392704]u8
+const JUNK: u8 = 0xA5
+
+# Fresh RAM full of junk, every frame but frame 0 free.
+fn fresh()
+    pmm_irqsave(false)
+    pmm_fail_allocs_off()
+    let base: u64 = ((@g_ram[0] as u64) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
+    for i in 0..RAM_BYTES
+        g_ram[i] = JUNK
+    vmm_set_physmap_offset(base)
+    pmm_init(@g_bm[0], PAGES)
+    pmm_mark_region_free(PAGE_SIZE, (PAGES - 1) * PAGE_SIZE)
+
+# The byte at physical address `phys`.
+fn byte_at(phys: u64) -> u8
+    *(phys_to_virt(phys) as *u8)
+
+# Every byte of `pages` frames from `phys` is zero.
+fn zeroed(phys: u64, pages: u64) -> bool
+    let words: *u64 = phys_to_virt(phys) as *u64
+    for w in 0..(pages * PAGE_SIZE / 8)
+        if *(words + w) != 0
+            return false
+    true
+
+[[test_helper]]
+fn aligned_run(pages: u64) -> u64
+    match dma_alloc_aligned_2m(pages)
+        Some(p) => p
+        None =>
+            assert false, "an aligned run"
+            0
+
+[[test]]
+fn test_one_leaf_is_2m_aligned_and_zeroed() -> i32
+    fresh()
+    # The first free run starts at frame 1, so alignment has to skip 511.
+    let phys = aligned_run(LEAF_PAGES)
+    assert phys == LEAF_BYTES, "the first 2 MiB boundary past frame 1"
+    assert zeroed(phys, LEAF_PAGES), "every byte zeroed"
+    assert byte_at(phys - 1) == JUNK, "the frame before is not touched"
+    assert byte_at(phys + LEAF_BYTES) == JUNK, "the frame after is not touched"
+    0
+
+[[test]]
+fn test_frames_around_the_alignment_go_back() -> i32
+    fresh()
+    let before = pmm_get_free_pages()
+    let phys = aligned_run(LEAF_PAGES)
+    assert pmm_get_free_pages() == before - LEAF_PAGES, "only the leaf is spent"
+    assert pmm_range_has_free(PAGE_SIZE, phys - PAGE_SIZE), "the prefix is free again"
+    assert not pmm_range_has_free(phys, LEAF_BYTES), "the leaf is in use"
+    0
+
+[[test]]
+fn test_an_aligned_start_gives_back_the_frames_past_the_run() -> i32
+    fresh()
+    # The first free run starts on a boundary: the spare 511 frames are
+    # all past the leaf.
+    pmm_mark_region_used(PAGE_SIZE, (LEAF_PAGES - 1) * PAGE_SIZE)
+    let before = pmm_get_free_pages()
+    let phys = aligned_run(LEAF_PAGES)
+    assert phys == LEAF_BYTES, "the run is where it starts"
+    assert pmm_get_free_pages() == before - LEAF_PAGES, "only the leaf is spent"
+    assert pmm_range_has_free(phys + LEAF_BYTES, LEAF_BYTES - PAGE_SIZE), "the suffix is free again"
+    0
+
+[[test]]
+fn test_two_leaves_are_one_aligned_run() -> i32
+    fresh()
+    let phys = aligned_run(2 * LEAF_PAGES)
+    assert phys % LEAF_BYTES == 0, "2 MiB aligned"
+    assert not pmm_range_has_free(phys, 2 * LEAF_BYTES), "both leaves in use"
+    assert zeroed(phys, 2 * LEAF_PAGES), "both leaves zeroed"
+    0
+
+[[test]]
+fn test_a_size_that_is_not_whole_leaves_is_refused() -> i32
+    fresh()
+    let before = pmm_get_free_pages()
+    assert dma_alloc_aligned_2m(0).is_none(), "zero pages"
+    assert dma_alloc_aligned_2m(LEAF_PAGES - 1).is_none(), "one page short of a leaf"
+    assert dma_alloc_aligned_2m(LEAF_PAGES + 1).is_none(), "one page past a leaf"
+    assert pmm_get_free_pages() == before, "a refusal takes nothing"
+    0
+
+[[test]]
+fn test_exhaustion_takes_nothing() -> i32
+    fresh()
+    # Frames 1..1534 used: the free run 1535..2047 is 513 frames, which
+    # holds no aligned leaf with room to align.
+    pmm_mark_region_used(PAGE_SIZE, 1534 * PAGE_SIZE)
+    let before = pmm_get_free_pages()
+    assert dma_alloc_aligned_2m(LEAF_PAGES).is_none(), "no run large enough"
+    assert pmm_get_free_pages() == before, "a failed request takes nothing"
+    # Four leaves never fit in four leaves less frame 0.
+    fresh()
+    assert dma_alloc_aligned_2m(4 * LEAF_PAGES).is_none(), "larger than RAM"
+    0
+
+[[test]]
+fn test_free_returns_the_whole_run() -> i32
+    fresh()
+    let before = pmm_get_free_pages()
+    let phys = aligned_run(2 * LEAF_PAGES)
+    dma_free_pages(phys, (2 * LEAF_PAGES) as u32)
+    assert pmm_get_free_pages() == before, "every frame came back"
+    assert pmm_range_has_free(phys, 2 * LEAF_BYTES), "the run is free"
+    # The same run comes back for the same request.
+    assert aligned_run(2 * LEAF_PAGES) == phys, "allocated again"
+    0
