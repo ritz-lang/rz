@@ -1423,20 +1423,21 @@ class ImportResolver:
         """Of the ungated fns of one name _fns_coexist let through, keep the
         one the file being compiled sees: its own, or else the `pub` one.
 
-        Except that when the file being compiled has its own private fn and
-        another file has a `pub` one, both stay (AGAST #5627): the `pub` one
-        under its name, because imported generic bodies emitted here call it
-        by that name (§15.1), and the private one under a name unique to its
-        file, with its own file's uses rewritten (_rename_own_private_fn).
-        A merged module has one flat namespace; without this the private fn
-        captured an imported generic's call (session's `start` shadowed
-        transport's).
+        A merged module has one flat namespace, so a private fn that must
+        stay beside the kept one moves to a name unique to its file, with
+        its file's uses rewritten (_rename_private_fn):
+
+        - the compiled file's own private fn, when another file has a `pub`
+          one (AGAST #5627).  The `pub` one keeps the name, because imported
+          generic bodies emitted here call it by it (§15.1); otherwise the
+          private fn captured an imported generic's call (session's `start`
+          shadowed transport's).
+        - another file's private fn that a generic of its file calls, since
+          the instance emitted here must reach it, not the kept one (#1858).
 
         The other fns are other files' private fns, which this file can't
         call (§15.2) and whose objects define them (internal linkage); one
-        is kept only for §15.2's error at a call. A generic of a dropped
-        fn's file whose body calls it would bind to the kept one when
-        instanced here, so that is refused rather than run wrong (#1858)."""
+        is kept only for §15.2's error at a call."""
         for name, fns in list(self.functions.items()):
             ungated = [f for f in fns if target_key(f) == (None, None)]
             if len(ungated) < 2:
@@ -1444,58 +1445,40 @@ class ImportResolver:
             own = next((f for f in ungated if f.source_file == source_path), None)
             public = next((f for f in ungated if f.is_pub), None)
             if own is not None and public is not None and not own.is_pub:
-                renamed = self._rename_own_private_fn(name, own, source_path)
-                for dropped in ungated:
-                    if dropped is not own and dropped is not public:
-                        self._refuse_dropped_generic(dropped, name, public)
-                self.functions[renamed.name] = [renamed]
-                self.functions[name] = [f for f in fns
-                                        if f is public or f not in ungated]
-                continue
-            keep = own or public or ungated[0]
+                keep = public
+                moved = [self._rename_private_fn(name, own)]
+            else:
+                keep = own or public or ungated[0]
+                moved = []
             for dropped in ungated:
-                if dropped is not keep:
-                    self._refuse_dropped_generic(dropped, name, keep)
+                if (dropped is not keep and dropped is not own
+                        and self._generic_caller(dropped.source_file, name)):
+                    moved.append(self._rename_private_fn(name, dropped))
+            for renamed in moved:
+                self.functions[renamed.name] = [renamed]
             self.functions[name] = [f for f in fns
                                     if f is keep or f not in ungated]
 
-    def _refuse_dropped_generic(self, dropped: rast.FnDef, name: str,
-                                keep: rast.FnDef) -> None:
-        """Refuse a compile where a dropped private fn's own generic would
-        bind to the kept fn of another file when instanced here (#1858)."""
-        caller = self._generic_caller(dropped.source_file, name)
-        if caller is not None:
-            raise ImportError(
-                f"generic `{caller}` in {dropped.source_file} calls its "
-                f"private `{name}`, and {keep.source_file} has another "
-                f"`{name}`: an instance here can't reach the first. "
-                f"Rename one, or mark it `pub` (AGAST #1858)")
+    def _rename_private_fn(self, name: str, fn: rast.FnDef) -> rast.FnDef:
+        """Name the private fn `name` after its file, and rewrite its uses in
+        that file's bodies (AGAST #5627, #1858).
 
-    def _rename_own_private_fn(self, name: str, own: rast.FnDef,
-                               source_path: str) -> rast.FnDef:
-        """Name the compiled file's own private `name` after its file, and
-        rewrite its uses there (AGAST #5627).
-
-        The merged module has one flat namespace, so the name a file's
-        private fn writes and a `pub` fn another file exports cannot both
-        be `name`: the `pub` one keeps it, because imported generic bodies
-        emitted here call it by it, and the private one moves to
-        `__priv_<file>_name` as an imported private const does (#5478).  A
-        local may take a fn's name and wins (§4.3), so `rename_fn_uses`
+        It moves to `__priv_<file>_name`, as a private const does (#5478).
+        A local may take a fn's name and wins (§4.3), so `rename_fn_uses`
         leaves a use a local shadows.  The item is copied so metadata, which
         is extracted from the parsed module, keeps the name the file wrote;
-        `original_fn_name` keeps the symbol that name gives, so another
-        object's instance of this file's generic still finds it."""
-        renamed = copy.copy(own)
-        renamed.name = private_name(file_digest(source_path), name)
+        `original_fn_name` keeps the symbol that name gives, the one the
+        fn's own object defines and another object's instance calls."""
+        renamed = copy.copy(fn)
+        renamed.name = private_name(file_digest(fn.source_file), name)
         renamed.original_fn_name = name
-        for item in self._own_items(source_path):
+        for item in self._file_items(fn.source_file):
             rename_fn_uses(item, name, renamed.name)
         return renamed
 
-    def _own_items(self, source_path: str) -> Iterable[rast.Item]:
-        """The compiled file's own items with bodies: its fns and impl
-        methods.  An import's bodies are its own file's and stay as written."""
+    def _file_items(self, source_path: str) -> Iterable[rast.Item]:
+        """The items with bodies of the file at `source_path`: its fns and
+        impl methods."""
         for fns in self.functions.values():
             for fn in fns:
                 if getattr(fn, 'source_file', None) == source_path:

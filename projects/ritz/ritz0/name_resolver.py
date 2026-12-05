@@ -519,7 +519,11 @@ class NameResolver:
                 self._check_type(expr.target)
 
         elif isinstance(expr, rast.StructLit):
-            self._check_type_name(expr.name, expr.span)
+            # `E.V { .. }` names the enum E; its variant V is not a type.
+            if expr.qualifier is None or expr.qualifier in self.module_names:
+                self._check_type_name(expr.name, expr.span)
+            else:
+                self._check_type_name(expr.qualifier, expr.span)
             for _field_name, field_value in expr.fields:
                 self._check_expr(field_value, scope)
 
