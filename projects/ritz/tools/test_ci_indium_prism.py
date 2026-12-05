@@ -412,22 +412,47 @@ def test_ping_boot_pings_from_the_desktop_make_prism_boots():
 
 
 @pytest.mark.unit
-def test_ping_verdict_needs_the_reply_from_the_answered_address():
-    """The ping scenario passes only on a reply from the address the
-    lease's DNS server gave; a resolver failure or another address fails."""
-    import prism_session
+def test_boot_verdicts_pass_only_what_the_scenario_proves():
+    """Each scenario's verdict from the decoded screen, as table rows.
+
+    ping: passes only on a reply from the address the lease's DNS server
+    gave; a resolver failure or another address fails.
+
+    doom walk: passes only when DOOM's tics kept 35 a second of the time it
+    was played, and the player moved what 35 walk tics a second cover in
+    the time forward was held, each within 10%."""
+    ps = _prism_session()
 
     reply = "64 bytes from 10.0.2.103: icmp_seq=1 time=0.412 ms"
     failure = "ping: host.test: Temporary failure in name resolution"
     other = "64 bytes from 10.0.2.2: icmp_seq=1 time=0.100 ms"
-    cases = [
+    ping = [
         (["rzsh> ping -c 1 host.test", reply], (True, reply)),
         (["rzsh> ping -c 1 host.test", failure], (False, failure)),
         ([other], (False, other)),
         (["rzsh> ping -c 1 host.test"], None),
     ]
-    for lines, want in cases:
-        assert prism_session.ping_verdict(lines, "host.test", "10.0.2.103") == want, lines
+    for lines, want in ping:
+        assert ps.ping_verdict(lines, "host.test", "10.0.2.103") == want, lines
+
+    walk_s = 8.0
+    # 8 s of 35 walk tics, each 25 * 2048 / 65536 map units: 218.75.
+    assert ps.doom_walk_want(walk_s) == walk_s * 35 * 25 * 2048 / 65536
+
+    def report(ms: int, tics: int, dx: int, dy: int) -> list[str]:
+        return ["rzsh> doom", f"doom: played {ms} ms, {tics} tics, moved {dx} {dy}", "rzsh>"]
+
+    walks = [
+        (report(12000, 420, 0, 219), True, ""),
+        (report(12000, 420, -150, -160), True, ""),      # the length, any direction
+        (report(12000, 60, 0, 31), False, "tics"),       # one tic a frame at 5 fps
+        (report(12000, 420, 0, 150), False, "moved"),    # forward held too short
+        (report(12000, 420, 0, 260), False, "moved"),
+    ]
+    for lines, ok, word in walks:
+        got_ok, why = ps.doom_walk_verdict(lines, walk_s)
+        assert got_ok == ok and word in why, (lines, why)
+    assert ps.doom_walk_verdict(["rzsh> doom", "rzsh>"], walk_s) is None
 
 
 @pytest.mark.unit

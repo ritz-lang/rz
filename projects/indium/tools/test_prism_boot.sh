@@ -39,7 +39,8 @@
 # and the cube keeps spinning (AGAST #5465). A DOOM boot runs `doom` from
 # the terminal: the session types the keyboard into its pty while it holds
 # the frame, Enter picks NEW GAME, frames advance, and Ctrl-C returns to a
-# prompt no DOOM key reached (AGAST #5661). Another boot runs `-- mode=prismd`:
+# prompt no DOOM key reached (AGAST #5661); held forward walks 35 tics a
+# second of clock, not one tic a frame (AGAST #5818). Another boot runs `-- mode=prismd`:
 # init starts /bin/prismd and /bin/prism_client, the client creates a surface
 # on a buffer prismd grants, prismd composites it and logs a frame time, the
 # client disconnects, and init's exit powers the machine off. Its transcript
@@ -88,6 +89,7 @@
 #        PRISMD_BOOTS=N  boot `-- mode=prismd` N times, each checked (default 1)
 #        PRISMD_ONLY=1   run only the mode=prismd boots: the stress run
 #        M1_ONLY=1       run only the `-- mode=prism-v2` stage
+#        DOOM_ONLY=1     run only the DOOM boot
 #        PRISM_ACCEL=kvm boot on KVM, where a login key's budget is 50 ms
 #                        (default tcg, 250 ms)
 #
@@ -400,12 +402,34 @@ run_split_stage() {
     return "$m1_rc"
 }
 
+# The fullscreen-client boot: `doom` from the terminal maps the frame, gets
+# the keys (Enter picks NEW GAME, Up walks, Left turns), draws frame after
+# frame, and Ctrl-C returns to a prompt no DOOM key reached. DOOM PACE: its
+# game ran 35 tics a second of play and the walk covered what 35 tics a
+# second of held forward do, each within 10%, at whatever frame rate it drew.
+run_doom_boot() {
+    local doom_rc=0 out_doom marker
+    out_doom="$(boot doom none doom)" || doom_rc=1
+    printf '%s\n' "$out_doom"
+    for marker in "DOOM MENU" "DOOM WALK" "DOOM FRAMES" "DOOM EXIT" "DOOM PACE"; do
+        if ! printf '%s\n' "$out_doom" | grep -qF "$marker"; then
+            echo "FAIL: the DOOM boot did not report '$marker' (AGAST #5661, #5818)" >&2
+            doom_rc=1
+        fi
+    done
+    return "$doom_rc"
+}
+
 if [ -n "${PRISMD_ONLY:-}" ]; then
     run_prismd_boots
     exit $?
 fi
 if [ -n "${M1_ONLY:-}" ]; then
     run_split_stage
+    exit $?
+fi
+if [ -n "${DOOM_ONLY:-}" ]; then
+    run_doom_boot
     exit $?
 fi
 
@@ -496,17 +520,7 @@ if [ "$rc" -eq 0 ]; then
     done
 fi
 
-# The fullscreen-client boot: `doom` from the terminal maps the frame, gets
-# the keys (Enter picks NEW GAME, Left turns), draws frame after frame, and
-# Ctrl-C returns to a prompt no DOOM key reached.
-out_doom="$(boot doom none doom)" || rc=1
-printf '%s\n' "$out_doom"
-for marker in "DOOM MENU" "DOOM FRAMES" "DOOM EXIT"; do
-    if ! printf '%s\n' "$out_doom" | grep -qF "$marker"; then
-        echo "FAIL: the DOOM boot did not report '$marker' (AGAST #5661)" >&2
-        rc=1
-    fi
-done
+run_doom_boot || rc=1
 
 # init starts the session and nothing else: no tool's version or usage
 # line, and no line of init's about running one, is on COM1.

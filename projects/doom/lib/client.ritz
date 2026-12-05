@@ -1,26 +1,26 @@
 # client: DOOM as a fullscreen prism client.
 #
-# One step is a 35 Hz tic: take what the display sent, run the game, draw
-# the view, and show what changed. The Display trait is all this loop needs
-# from a display connection: a prism connection implements it, and a test
-# implements it with a fake. The surface's size comes from Configure and
-# nothing else: DOOM never maps the frame.
+# One step is a frame: take what the display sent, run every 35 Hz tic due
+# by the clock, draw the view once, and show what changed. The Display trait
+# is all this loop needs from a display connection: a prism connection
+# implements it, and a test implements it with a fake. The surface's size
+# comes from Configure and nothing else: DOOM never maps the frame.
 import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
-import ritzlib.time { sleep_ms }
+import ritzlib.time { Duration, sleep_ms }
 
 import prism.protocol.event { KeyCode }
 import prism.types.rect { Rect }
 
 import lib.device { game_key_from_keycode }
 import lib.input { Held, held_none }
+import lib.pace { Pacer }
 import lib.play { Game, GameKey, Phase, hold_set }
 import lib.screen { Fit, PresentError, Repaint, RowSpan, VIEW_BYTES, VIEW_H, VIEW_W,
                     ViewHistory }
-
-const TIC_MS: i64 = 28                  # one 35 Hz tic, rounded down
 
 # The size the window manager chose and the serial to acknowledge.
 pub struct Configure
@@ -83,6 +83,7 @@ pub enum Step
 pub struct Client
     game: Game
     held: Held
+    pacer: Pacer                # the tics run, against the clock `step` is given
     view: Vec<u8>               # the 320 by 200 frame, R, G, B and a spare byte
     fit: Option<Fit>            # None until a Configure DOOM can fill
     history: ViewHistory
@@ -94,6 +95,7 @@ impl Client
         Client {
             game: game,
             held: held_none(),
+            pacer: Pacer.new(),
             view: vec_zeroed<u8>(VIEW_BYTES),
             fit: None,
             history: ViewHistory.new(),
@@ -147,8 +149,9 @@ fn apply_configure<D: Display>(client: @&Client, display: @&D, size: Configure)
         Err(_) =>
             client.fit = None
 
-# One tic on `display`: events, the game step, then the frame.
-pub fn step<D: Display>(client: @&Client, display: @&D) -> Step
+# One frame on `display` at `now`, the time since the game's clock started:
+# events, every tic due by `now`, then the frame.
+pub fn step<D: Display>(client: @&Client, display: @&D, now: Duration) -> Step
     loop
         let event: DisplayEvent = match display.poll()
             Some(e) => e
@@ -157,7 +160,7 @@ pub fn step<D: Display>(client: @&Client, display: @&D) -> Step
             return Step.Quit
     if client.game.phase() == Phase.Quit
         return Step.Quit
-    client.game.tic(client.held)
+    client.game.catch_up(@&client.pacer, now, client.held)
     client.draw()
     show(client, display)
 
@@ -172,7 +175,7 @@ fn handle<D: Display>(client: @&Client, display: @&D, event: DisplayEvent) -> St
     Step.Run
 
 # Commit what is unshown, if a buffer of the surface's size is idle. Damage
-# that cannot go out now waits for the next tic.
+# that cannot go out now waits for the next frame.
 fn show<D: Display>(client: @&Client, display: @&D) -> Step
     let fit: Fit = match client.fit
         Some(f) => f
@@ -197,9 +200,11 @@ fn show<D: Display>(client: @&Client, display: @&D) -> Step
                 DisplayError.Busy => Step.Run
                 DisplayError.Closed => Step.Quit
 
-# Step every tic until the game quits or the compositor closes the surface.
+# Step frame by frame until the game quits or the compositor closes the
+# surface, sleeping between frames until the next tic is due.
 pub fn run<D: Display>(client: @&Client, display: @&D)
+    let origin: Instant = Instant.now()
     loop
-        match step(client, display)
-            Step.Run => sleep_ms(TIC_MS)
+        match step(client, display, origin.elapsed())
+            Step.Run => sleep_ms(client.pacer.ms_until_next(origin.elapsed()))
             Step.Quit => return
