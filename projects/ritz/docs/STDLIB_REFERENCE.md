@@ -1137,6 +1137,8 @@ Modification:
 | `s.push_span(bytes)` | `fn(bytes: Span<u8>) -> bool` | Push a byte span |
 | `s.push_bytes(bytes)` | `fn(bytes: Span<u8>) -> bool` | Append a byte span; the print-sink protocol `format_into(@&s, "...")` appends through (AGAST #4555) |
 | `s.push_i64(n)` | `fn(n: i64) -> bool` | Push an integer in decimal (all of i64); replaces `itoa` |
+| `s.insert_str(at, text)` | `fn(at: i64, text: StrView) -> bool` | Insert `text` at byte offset `at` (0..=len, else exit 101); `text` may view `s` itself; false only when growing fails |
+| `s.remove_range(start, end)` | `fn(start: i64, end: i64)` | Remove the bytes in start..end (0 <= start <= end <= len, else exit 101); capacity stays |
 | `s.clear()` | `fn()` | Clear string |
 | `s.pop()` | `fn() -> u8` | Pop last byte |
 | `s.set_char(idx, c)` | `fn(idx: i64, c: u8) -> bool` | Set char at index |

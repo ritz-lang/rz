@@ -1,0 +1,289 @@
+# test/test_editor.ritz - edits through the editor: splitting, deleting,
+# toggling and re-kinding blocks, typing that coalesces, and undo and redo
+# that restore the document exactly.
+import ritzlib.rand { Rng, Xoshiro256StarStar }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import richtext.block { BlockKind }
+import richtext.document { Document, EditError, Pos, TextRange }
+import richtext.editor { Editor }
+import richtext.style { Style }
+
+import test.support.markup { doc_markup }
+
+const SEEDS: u64 = 24
+const OPS_PER_RUN: i64 = 40
+
+const PIECES: [6]StrView = ["a", "xyz", "é", "日本", "😀", " "]
+const STYLES: [4]Style = [Style.Bold, Style.Italic, Style.Underline, Style.Code]
+const KINDS: [6]BlockKind = [
+    BlockKind.Paragraph,
+    BlockKind.Heading1,
+    BlockKind.Heading2,
+    BlockKind.Heading3,
+    BlockKind.BulletItem,
+    BlockKind.NumberedItem
+]
+
+# The position an edit that must succeed returns.
+[[test_helper]]
+fn ok_pos(r: Result<Pos, EditError>) -> Pos
+    match r
+        Ok(p) => p
+        Err(_) =>
+            assert false, "the edit is accepted"
+            Pos.new(0, 0)
+
+[[test_helper]]
+fn ok(r: Result<(), EditError>)
+    match r
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the edit is accepted"
+
+fn at(block: i64, offset: i64) -> Pos
+    Pos.new(block, offset)
+
+fn span(b0: i64, o0: i64, b1: i64, o1: i64) -> TextRange
+    TextRange.new(at(b0, o0), at(b1, o1))
+
+[[test_helper]]
+fn editor_with(text: StrView) -> Editor
+    var ed = Editor.new()
+    ok_pos(ed.insert_text(at(0, 0), text))
+    ed
+
+[[test]]
+fn test_split_block_moves_the_tail_into_a_new_block() -> i32
+    var ed = editor_with("HelloWorld")
+    ok(ed.set_kind(0, BlockKind.Heading1))
+    let caret = ok_pos(ed.split_block(at(0, 5)))
+    assert caret.eq(at(1, 0)), "the caret starts the new block"
+    let doc = ed.document()
+    let text = doc.to_text()
+    assert text.eq("Hello\nWorld"), "split at the caret"
+    assert doc.blocks[0].kind == BlockKind.Heading1, "the heading stays"
+    assert doc.blocks[1].kind == BlockKind.Paragraph, "a paragraph follows a heading"
+    0
+
+[[test]]
+fn test_set_kind_undoes_to_the_kind_before() -> i32
+    var ed = editor_with("x")
+    ok(ed.set_kind(0, BlockKind.Heading3))
+    ok(ed.set_kind(0, BlockKind.BulletItem))
+    assert ed.undo(), "the second change"
+    let doc = ed.document()
+    assert doc.blocks[0].kind == BlockKind.Heading3, "the kind before it"
+    assert ed.redo(), "redo"
+    let again = ed.document()
+    assert again.blocks[0].kind == BlockKind.BulletItem, "the kind after it"
+    0
+
+[[test]]
+fn test_split_block_continues_a_list() -> i32
+    var ed = editor_with("one")
+    ok(ed.set_kind(0, BlockKind.NumberedItem))
+    ok_pos(ed.split_block(at(0, 3)))
+    let doc = ed.document()
+    assert doc.blocks[1].kind == BlockKind.NumberedItem, "the next item"
+    0
+
+[[test]]
+fn test_delete_across_blocks_keeps_the_first_kind_and_undoes() -> i32
+    var ed = editor_with("title\nbody\nitem")
+    ok(ed.set_kind(0, BlockKind.Heading2))
+    ok(ed.set_kind(2, BlockKind.BulletItem))
+    let before = ed.document().clone()
+    let caret = ok_pos(ed.delete(span(0, 3, 2, 2)))
+    assert caret.eq(at(0, 3)), "the caret at the range's start"
+    let doc = ed.document()
+    let text = doc.to_text()
+    assert text.eq("titem"), "merged"
+    assert doc.block_count() == 1, "one block left"
+    assert doc.blocks[0].kind == BlockKind.Heading2, "the first block's kind"
+    assert ed.undo(), "one step to undo"
+    assert ed.document().eq(@before), "every block back, kinds too"
+    0
+
+[[test]]
+fn test_toggle_style_on_a_partly_styled_range_styles_all_of_it() -> i32
+    var ed = editor_with("abcdef")
+    ok(ed.toggle_style(span(0, 2, 0, 4), Style.Bold))
+    let first = doc_markup(ed.document())
+    assert first.eq("ab[B:cd]ef"), "bold in the middle"
+    ok(ed.toggle_style(span(0, 1, 0, 5), Style.Bold))
+    let second = doc_markup(ed.document())
+    assert second.eq("a[B:bcde]f"), "partly bold becomes all bold"
+    ok(ed.toggle_style(span(0, 1, 0, 5), Style.Bold))
+    let third = doc_markup(ed.document())
+    assert third.eq("abcdef"), "all bold toggles off"
+    0
+
+[[test]]
+fn test_toggle_style_across_blocks_and_undo() -> i32
+    var ed = editor_with("ab\ncd")
+    ok(ed.toggle_style(span(0, 1, 1, 1), Style.Italic))
+    let styled = doc_markup(ed.document())
+    assert styled.eq("a[I:b]\n[I:c]d"), "both sides of the break"
+    assert ed.undo(), "the toggle undoes"
+    let plain = doc_markup(ed.document())
+    assert plain.eq("ab\ncd"), "plain again"
+    assert ed.redo(), "and redoes"
+    let again = doc_markup(ed.document())
+    assert again.eq("a[I:b]\n[I:c]d"), "styled again"
+    0
+
+[[test]]
+fn test_typed_text_takes_the_style_before_it() -> i32
+    var ed = editor_with("ab")
+    ok(ed.toggle_style(span(0, 0, 0, 2), Style.Code))
+    ok_pos(ed.type_text(at(0, 2), "z"))
+    let m = doc_markup(ed.document())
+    assert m.eq("[C:abz]"), "typing extends the code run"
+    0
+
+[[test]]
+fn test_typing_coalesces_into_one_step() -> i32
+    var ed = Editor.new()
+    var caret = at(0, 0)
+    for piece in PIECES
+        caret = ok_pos(ed.type_text(caret, piece))
+    let typed = ed.document().to_text()
+    assert typed.eq("axyzé日本😀 "), "every piece typed"
+    assert ed.undo(), "one undo"
+    assert ed.document().eq(@Document.new()), "takes all the typing"
+    assert not ed.can_undo(), "nothing more"
+    0
+
+[[test]]
+fn test_typing_elsewhere_starts_a_new_step() -> i32
+    var ed = Editor.new()
+    ok_pos(ed.type_text(at(0, 0), "ac"))
+    ok_pos(ed.type_text(at(0, 1), "b"))
+    let all = ed.document().to_text()
+    assert all.eq("abc"), "typed in the middle"
+    assert ed.undo(), "the middle insert"
+    let first = ed.document().to_text()
+    assert first.eq("ac"), "only the moved typing undone"
+    0
+
+[[test]]
+fn test_typing_after_another_edit_starts_a_new_step() -> i32
+    var ed = Editor.new()
+    ok_pos(ed.type_text(at(0, 0), "ab"))
+    ok(ed.toggle_style(span(0, 0, 0, 2), Style.Bold))
+    ok_pos(ed.type_text(at(0, 2), "z"))
+    assert ed.undo(), "the z"
+    let m = doc_markup(ed.document())
+    assert m.eq("[B:ab]"), "the bold stays"
+    0
+
+[[test]]
+fn test_a_block_break_is_its_own_step() -> i32
+    var ed = Editor.new()
+    var caret = ok_pos(ed.type_text(at(0, 0), "ab"))
+    caret = ok_pos(ed.type_text(caret, "\n"))
+    ok_pos(ed.type_text(caret, "cd"))
+    assert ed.undo(), "cd"
+    assert ed.undo(), "the break"
+    let left = ed.document().to_text()
+    assert left.eq("ab"), "back to the first typing"
+    0
+
+[[test]]
+fn test_a_new_edit_clears_redo() -> i32
+    var ed = editor_with("abc")
+    assert ed.undo(), "the insert"
+    assert ed.can_redo(), "it can be redone"
+    ok_pos(ed.insert_text(at(0, 0), "z"))
+    assert not ed.can_redo(), "a new edit ends the redo history"
+    assert not ed.redo(), "nothing to redo"
+    0
+
+[[test]]
+fn test_refused_edits_change_nothing() -> i32
+    var ed = editor_with("日")
+    assert ed.insert_text(at(0, 1), "x").is_err(), "inside a character"
+    assert ed.delete(span(0, 3, 0, 0)).is_err(), "a backwards range"
+    assert ed.toggle_style(span(0, 0, 1, 0), Style.Bold).is_err(), "no block 1"
+    assert ed.set_kind(3, BlockKind.Heading1).is_err(), "no block 3"
+    assert ed.undo(), "only the first insert was recorded"
+    assert not ed.can_undo(), "nothing else"
+    0
+
+[[test]]
+fn test_empty_edits_record_nothing() -> i32
+    var ed = Editor.new()
+    ok_pos(ed.insert_text(at(0, 0), ""))
+    ok_pos(ed.delete(span(0, 0, 0, 0)))
+    ok(ed.toggle_style(span(0, 0, 0, 0), Style.Bold))
+    ok(ed.set_kind(0, BlockKind.Paragraph))
+    assert not ed.can_undo(), "no step for a no-op"
+    0
+
+fn pick(rng: @&Xoshiro256StarStar, n: i64) -> i64
+    rng.range(0, n as u64) as i64
+
+# A random position on a character boundary.
+fn random_pos(rng: @&Xoshiro256StarStar, doc: @Document) -> Pos
+    let block = pick(rng, doc.block_count())
+    var offset = pick(rng, doc.blocks[block].len() + 1)
+    while not doc.blocks[block].is_boundary(offset)
+        offset -= 1
+    Pos.new(block, offset)
+
+fn random_range(rng: @&Xoshiro256StarStar, doc: @Document) -> TextRange
+    let a = random_pos(rng, doc)
+    let b = random_pos(rng, doc)
+    if b.before(a) then TextRange.new(b, a) else TextRange.new(a, b)
+
+# One random edit; the caret it leaves, for typing that follows on.
+[[test_helper]]
+fn random_edit(rng: @&Xoshiro256StarStar, ed: @&Editor, caret: Pos) -> Pos
+    let choice = pick(rng, 7)
+    let here = random_pos(rng, ed.document())
+    let r = random_range(rng, ed.document())
+    match choice
+        0 => ok_pos(ed.type_text(caret, PIECES[pick(rng, 6)]))
+        1 => ok_pos(ed.type_text(here, PIECES[pick(rng, 6)]))
+        2 => ok_pos(ed.insert_text(here, "p\nq😀\n"))
+        3 => ok_pos(ed.split_block(here))
+        4 => ok_pos(ed.delete(r))
+        5 =>
+            ok(ed.toggle_style(r, STYLES[pick(rng, 4)]))
+            caret
+        6 =>
+            ok(ed.set_kind(here.block, KINDS[pick(rng, 6)]))
+            caret
+        _ => caret
+
+# The document the random runs start from: styled text in two blocks of
+# different kinds.
+[[test_helper]]
+fn start_document() -> Document
+    var setup = editor_with("Start é日\nsecond line")
+    ok(setup.toggle_style(span(0, 0, 0, 5), Style.Bold))
+    ok(setup.set_kind(1, BlockKind.BulletItem))
+    setup.document().clone()
+
+[[test]]
+fn test_random_edits_undo_all_restores_the_original_and_redo_all_the_result() -> i32
+    for seed in 1..(SEEDS + 1)
+        var rng = Xoshiro256StarStar.new(seed)
+        let original = start_document()
+        var ed = Editor.with_document(original.clone())
+        var caret = at(0, 0)
+        for i in 0..OPS_PER_RUN
+            caret = random_edit(@&rng, @&ed, caret)
+            let state = ed.document()
+            assert state.check(caret).is_ok(), "the caret is a valid position"
+        let result = ed.document().clone()
+        while ed.can_undo()
+            assert ed.undo(), "undo"
+        assert ed.document().eq(@original), "undo-all is the original"
+        while ed.can_redo()
+            assert ed.redo(), "redo"
+        assert ed.document().eq(@result), "redo-all is the result"
+    0

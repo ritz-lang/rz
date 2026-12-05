@@ -70,7 +70,8 @@ STRING_METHODS = STRING_STATIC | {
     "eq", "eq_string", "hash", "clone", "starts_with_string",
     "ends_with_string", "contains_string", "find", "slice", "char_at",
     "set_char", "starts_with", "ends_with", "contains", "push_i64",
-    "push_char", "to_lower", "eq_strview", "deinit",
+    "push_char", "to_lower", "eq_strview", "deinit", "insert_str",
+    "remove_range",
 }
 
 

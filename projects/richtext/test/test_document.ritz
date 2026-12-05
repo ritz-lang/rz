@@ -1,0 +1,258 @@
+# test/test_document.ritz - positions, UTF-8 boundaries, and the insert and
+# delete edits on a document.
+import ritzlib.gvec { vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import richtext.block { Block, BlockKind }
+import richtext.document { Document, EditError, Fragment, Pos, TextRange }
+import richtext.style { Style, StyleMode, StyleSet }
+
+import test.support.markup { doc_markup }
+
+# A document of one block per line of `text`, each of `kind`.
+[[test_helper]]
+fn doc_of(text: StrView, kind: BlockKind) -> Document
+    var doc = Document.new()
+    let frag = plain_fragment(text, kind)
+    ended(doc.insert(Pos.new(0, 0), @frag))
+    set_kind(@&doc, 0, kind)
+    doc
+
+# The end an insert that must be accepted returns.
+[[test_helper]]
+fn ended(r: Result<Pos, EditError>) -> Pos
+    match r
+        Ok(p) => p
+        Err(_) =>
+            assert false, "the insert is accepted"
+            Pos.new(0, 0)
+
+[[test_helper]]
+fn done(r: Result<(), EditError>)
+    match r
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the edit is accepted"
+
+[[test_helper]]
+fn set_kind(doc: @&Document, index: i64, kind: BlockKind)
+    match doc.set_kind(index, kind)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the block exists"
+
+[[test_helper]]
+fn copied(doc: @Document, r: TextRange) -> Fragment
+    match doc.copy(r)
+        Ok(f) => f
+        Err(_) =>
+            assert false, "the range is in the document"
+            Fragment { blocks: vec_new<Block>() }
+
+[[test_helper]]
+fn plain_fragment(text: StrView, kind: BlockKind) -> Fragment
+    match Fragment.from_text(text, StyleSet.none(), kind)
+        Ok(f) => f
+        Err(_) =>
+            assert false, "well-formed text makes a fragment"
+            Fragment { blocks: vec_new<Block>() }
+
+fn range(b0: i64, o0: i64, b1: i64, o1: i64) -> TextRange
+    TextRange.new(Pos.new(b0, o0), Pos.new(b1, o1))
+
+[[test]]
+fn test_new_document_is_one_empty_paragraph() -> i32
+    let doc = Document.new()
+    assert doc.block_count() == 1, "one block"
+    match doc.block(0)
+        Some(b) =>
+            assert b.len() == 0, "empty"
+            assert b.kind == BlockKind.Paragraph, "a paragraph"
+        None =>
+            assert false, "block 0 exists"
+    assert doc.block(1).is_none(), "no block 1"
+    0
+
+# The name of the refusal, or "ok".
+fn verdict<T>(r: Result<T, EditError>) -> StrView
+    match r
+        Ok(_) => "ok"
+        Err(e) =>
+            match e
+                NoSuchBlock(_) => "NoSuchBlock"
+                PastEnd(_) => "PastEnd"
+                InsideChar(_) => "InsideChar"
+                Backwards(_) => "Backwards"
+                MalformedText(_) => "MalformedText"
+
+[[test]]
+fn test_check_refuses_each_bad_position() -> i32
+    let doc = doc_of("aé日", BlockKind.Paragraph)
+    assert verdict(doc.check(Pos.new(0, 0))).eq("ok"), "the start"
+    assert verdict(doc.check(Pos.new(0, 1))).eq("ok"), "before é"
+    assert verdict(doc.check(Pos.new(0, 3))).eq("ok"), "before 日"
+    assert verdict(doc.check(Pos.new(0, 6))).eq("ok"), "the end"
+    assert verdict(doc.check(Pos.new(0, 2))).eq("InsideChar"), "inside é"
+    assert verdict(doc.check(Pos.new(0, 4))).eq("InsideChar"), "inside 日"
+    assert verdict(doc.check(Pos.new(0, 7))).eq("PastEnd"), "past the end"
+    assert verdict(doc.check(Pos.new(0, -1))).eq("PastEnd"), "before the start"
+    assert verdict(doc.check(Pos.new(1, 0))).eq("NoSuchBlock"), "no block 1"
+    assert verdict(doc.check(Pos.new(-1, 0))).eq("NoSuchBlock"), "no block -1"
+    assert verdict(doc.check_range(range(0, 3, 0, 1))).eq("Backwards"), "a backwards range"
+    assert verdict(doc.check_range(range(0, 1, 0, 3))).eq("ok"), "a forwards range"
+    0
+
+fn fragment_of(text: StrView) -> Result<Fragment, EditError>
+    Fragment.from_text(text, StyleSet.none(), BlockKind.Paragraph)
+
+[[test]]
+fn test_from_text_refuses_malformed_utf8() -> i32
+    let truncated: [4]u8 = ['a', 'b', 0xC3, 'c']
+    let overlong: [3]u8 = ['x', 0xC0, 0x80]
+    assert verdict(fragment_of(strview_from_bytes(@truncated))).eq("MalformedText"), "truncated"
+    assert verdict(fragment_of(strview_from_bytes(@overlong))).eq("MalformedText"), "overlong NUL"
+    assert verdict(fragment_of("日本😀")).eq("ok"), "multi-byte text"
+    match fragment_of(strview_from_bytes(@truncated))
+        Err(e) =>
+            match e
+                MalformedText(at) =>
+                    assert at == 2, "the lone lead byte's offset"
+                NoSuchBlock | PastEnd | InsideChar | Backwards =>
+                    assert false, "MalformedText"
+        Ok(_) =>
+            assert false, "refused"
+    0
+
+[[test]]
+fn test_prev_and_next_pos_step_over_whole_characters_and_breaks() -> i32
+    let doc = doc_of("a日\n😀", BlockKind.Paragraph)
+    let after_kanji = Pos.new(0, 4)
+    match doc.prev_pos(after_kanji)
+        Some(p) =>
+            assert p.eq(Pos.new(0, 1)), "back over 3 bytes"
+        None =>
+            assert false, "there is a character before"
+    match doc.next_pos(after_kanji)
+        Some(p) =>
+            assert p.eq(Pos.new(1, 0)), "over the break"
+        None =>
+            assert false, "there is a block after"
+    match doc.next_pos(Pos.new(1, 0))
+        Some(p) =>
+            assert p.eq(Pos.new(1, 4)), "over the 4-byte emoji"
+        None =>
+            assert false, "the emoji"
+    match doc.prev_pos(Pos.new(1, 0))
+        Some(p) =>
+            assert p.eq(after_kanji), "back over the break"
+        None =>
+            assert false, "block 0 is before"
+    assert doc.prev_pos(Pos.new(0, 0)).is_none(), "nothing before the start"
+    assert doc.next_pos(doc.end()).is_none(), "nothing after the end"
+    0
+
+[[test]]
+fn test_insert_multiline_fragment_splits_the_block() -> i32
+    var doc = doc_of("headtail", BlockKind.BulletItem)
+    let frag = plain_fragment("A\nB\nC", BlockKind.NumberedItem)
+    let end = ended(doc.insert(Pos.new(0, 4), @frag))
+    assert end.eq(Pos.new(2, 1)), "ends after C"
+    let text = doc.to_text()
+    assert text.eq("headA\nB\nCtail"), "the lines in place"
+    assert doc.blocks[0].kind == BlockKind.BulletItem, "the first keeps its kind"
+    assert doc.blocks[1].kind == BlockKind.NumberedItem, "the fragment's kind"
+    assert doc.blocks[2].kind == BlockKind.NumberedItem, "the last line's kind"
+    0
+
+[[test]]
+fn test_delete_across_blocks_keeps_the_first_blocks_kind() -> i32
+    var doc = doc_of("one\ntwo\nthree", BlockKind.Paragraph)
+    set_kind(@&doc, 0, BlockKind.Heading2)
+    set_kind(@&doc, 2, BlockKind.BulletItem)
+    done(doc.delete(range(0, 2, 2, 3)))
+    assert doc.block_count() == 1, "merged into one"
+    let text = doc.to_text()
+    assert text.eq("onee"), "head of the first, tail of the last"
+    assert doc.blocks[0].kind == BlockKind.Heading2, "the first block's kind"
+    0
+
+[[test]]
+fn test_delete_then_insert_the_copy_restores_every_block() -> i32
+    var doc = doc_of("one\ntwo\nthree", BlockKind.Paragraph)
+    set_kind(@&doc, 0, BlockKind.Heading1)
+    set_kind(@&doc, 2, BlockKind.NumberedItem)
+    doc.blocks[1].set_style(0, 3, Style.Bold, StyleMode.On)
+    doc.blocks[2].set_style(1, 4, Style.Italic, StyleMode.On)
+    let before = doc.clone()
+    let r = range(0, 1, 2, 2)
+    let cut = copied(@doc, r)
+    done(doc.delete(r))
+    let merged = doc_markup(@doc)
+    assert merged.eq("o[I:re]e"), "merged, the italic carried over"
+    assert ended(doc.insert(r.start, @cut)).eq(r.end), "ends where the range did"
+    assert doc.eq(@before), "kinds, text and runs restored"
+    0
+
+[[test]]
+fn test_delete_the_break_between_blocks_joins_them() -> i32
+    var doc = doc_of("ab\ncd", BlockKind.Paragraph)
+    set_kind(@&doc, 1, BlockKind.Heading3)
+    done(doc.delete(range(0, 2, 1, 0)))
+    let text = doc.to_text()
+    assert text.eq("abcd"), "joined"
+    assert doc.blocks[0].kind == BlockKind.Paragraph, "the first block's kind"
+    0
+
+[[test]]
+fn test_edits_refuse_bad_positions_and_change_nothing() -> i32
+    var doc = doc_of("aé\nb", BlockKind.Paragraph)
+    let before = doc.clone()
+    let frag = plain_fragment("x\ny", BlockKind.Paragraph)
+    assert verdict(doc.insert(Pos.new(0, 2), @frag)).eq("InsideChar"), "insert inside é"
+    assert verdict(doc.insert(Pos.new(2, 0), @frag)).eq("NoSuchBlock"), "insert past the blocks"
+    assert verdict(doc.delete(range(1, 1, 0, 0))).eq("Backwards"), "delete backwards"
+    assert verdict(doc.delete(range(0, 0, 1, 2))).eq("PastEnd"), "delete past the end"
+    assert verdict(doc.copy(range(0, 0, 0, 2))).eq("InsideChar"), "copy into é"
+    assert verdict(doc.set_kind(5, BlockKind.Heading1)).eq("NoSuchBlock"), "kind of no block"
+    assert doc.eq(@before), "nothing changed"
+    0
+
+[[test]]
+fn test_fragment_end_from_follows_its_last_block() -> i32
+    let one = plain_fragment("abc", BlockKind.Paragraph)
+    assert one.end_from(Pos.new(2, 5)).eq(Pos.new(2, 8)), "one line: same block, further on"
+    let three = plain_fragment("abc\n\nde", BlockKind.Paragraph)
+    assert three.end_from(Pos.new(2, 5)).eq(Pos.new(4, 2)), "three lines: two blocks on"
+    let none = Fragment { blocks: vec_new<Block>() }
+    assert none.end_from(Pos.new(1, 1)).eq(Pos.new(1, 1)), "no blocks: where it started"
+    assert none.is_empty(), "no blocks is empty"
+    0
+
+[[test]]
+fn test_block_split_off_keeps_the_head_and_returns_the_tail() -> i32
+    var b = Block.with_text(BlockKind.BulletItem, "head日tail", StyleSet.none())
+    b.set_style(2, 7, Style.Bold, StyleMode.On)
+    let tail = b.split_off(7)
+    let head_text = b.as_view()
+    let tail_text = tail.as_view()
+    assert head_text.eq("head日"), "the head"
+    assert tail_text.eq("tail"), "the tail"
+    assert tail.kind == BlockKind.BulletItem, "the tail keeps the kind"
+    assert b.runs.total() == 7, "the head's runs cover the head"
+    assert tail.runs.total() == 4, "the tail's runs cover the tail"
+    assert b.runs.covers(2, 7, Style.Bold), "the bold stays on the head"
+    assert not tail.runs.covers(0, 1, Style.Bold), "and not on the tail"
+    assert not b.is_boundary(5), "inside 日"
+    assert b.is_boundary(4), "before 日"
+    0
+
+[[test]]
+fn test_block_kind_continuation_continues_lists_only() -> i32
+    assert BlockKind.BulletItem.continuation() == BlockKind.BulletItem, "bullets"
+    assert BlockKind.NumberedItem.continuation() == BlockKind.NumberedItem, "numbers"
+    assert BlockKind.Heading1.continuation() == BlockKind.Paragraph, "a heading"
+    assert BlockKind.Paragraph.continuation() == BlockKind.Paragraph, "a paragraph"
+    0

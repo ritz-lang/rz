@@ -1,0 +1,200 @@
+# style: inline styles, and the runs that lay them over a block's text.
+#
+# A block's text is covered end to end by runs: each is a length in bytes
+# and the set of styles on those bytes. Runs are kept normal: none is empty
+# and no two neighbours carry the same set, so two blocks that look alike
+# have the same runs, and a toggle that restores a style restores the runs.
+import ritzlib.gvec { Vec, vec_new }
+
+# One inline style. Its value is its bit in a StyleSet.
+pub enum Style: u8
+    Bold = 1
+    Italic = 2
+    Underline = 4
+    Code = 8
+
+# Whether a restyle puts a style on or takes it off.
+pub enum StyleMode
+    On
+    Off
+
+# A set of inline styles: a copy type.
+pub struct StyleSet
+    bits: u8
+
+impl StyleSet
+    # The empty set: plain text.
+    pub fn none() -> StyleSet
+        StyleSet { bits: 0 }
+
+    pub fn has(self: StyleSet, style: Style) -> bool
+        (self.bits & (style as u8)) != 0
+
+    # This set with `style` added.
+    pub fn with(self: StyleSet, style: Style) -> StyleSet
+        StyleSet { bits: self.bits | (style as u8) }
+
+    # This set with `style` taken out.
+    pub fn without(self: StyleSet, style: Style) -> StyleSet
+        StyleSet { bits: self.bits & ~(style as u8) }
+
+    pub fn eq(self: StyleSet, other: StyleSet) -> bool
+        self.bits == other.bits
+
+# `len` bytes of text, all carrying `styles`.
+pub struct StyleRun
+    len: i64
+    styles: StyleSet
+
+# The runs of one block, in text order. Offsets are bytes from the start of
+# the block; a caller keeps them within 0..=total().
+pub struct Runs
+    items: Vec<StyleRun>
+
+impl Runs
+    # No runs: the runs of empty text.
+    pub fn new() -> Runs
+        Runs { items: vec_new<StyleRun>() }
+
+    # One run of `len` bytes in `styles`; no runs when `len` is 0.
+    pub fn single(len: i64, styles: StyleSet) -> Runs
+        var runs = Runs.new()
+        if len > 0
+            runs.items.push(StyleRun { len: len, styles: styles })
+        runs
+
+    # The runs in text order, lent for as long as these Runs are unchanged.
+    pub fn as_span(self: @Runs) -> [StyleRun]
+        self.items[0..self.items.len]
+
+    # The bytes the runs cover.
+    pub fn total(self: @Runs) -> i64
+        var sum: i64 = 0
+        for r in self.items
+            sum += r.len
+        sum
+
+    # The styles on the byte at `offset`, which is below total().
+    pub fn styles_at(self: @Runs, offset: i64) -> StyleSet
+        var start: i64 = 0
+        for r in self.items
+            if offset < start + r.len
+                return r.styles
+            start += r.len
+        StyleSet.none()
+
+    # The styles text typed at `offset` takes: those of the byte before it,
+    # or of the first byte at the start, or none in empty text.
+    pub fn styles_for_insert(self: @Runs, offset: i64) -> StyleSet
+        if offset > 0
+            return self.styles_at(offset - 1)
+        self.styles_at(0)
+
+    # True when every byte in start..end carries `style`; false for an
+    # empty range.
+    pub fn covers(self: @Runs, start: i64, end: i64, style: Style) -> bool
+        if start >= end
+            return false
+        var run_start: i64 = 0
+        for r in self.items
+            let run_end = run_start + r.len
+            if run_end > start and run_start < end and not r.styles.has(style)
+                return false
+            run_start = run_end
+        true
+
+    # A copy of the runs over start..end.
+    pub fn slice(self: @Runs, start: i64, end: i64) -> Runs
+        var out = Runs.new()
+        var run_start: i64 = 0
+        for r in self.items
+            let run_end = run_start + r.len
+            let lo = if run_start > start then run_start else start
+            let hi = if run_end < end then run_end else end
+            if hi > lo
+                out.items.push(StyleRun { len: hi - lo, styles: r.styles })
+            run_start = run_end
+        out
+
+    # Lay `other` into these runs at `offset`, moving what follows it on.
+    pub fn insert(self: @&Runs, offset: i64, other: @Runs)
+        var at = self.split(offset)
+        for r in other.items
+            self.items.insert(at, r)
+            at += 1
+        self.normalize()
+
+    # Add `other` at the end.
+    pub fn append(self: @&Runs, other: @Runs)
+        for r in other.items
+            self.items.push(r)
+        self.normalize()
+
+    # Take out the runs over start..end, closing the gap.
+    pub fn remove(self: @&Runs, start: i64, end: i64)
+        let first = self.split(start)
+        let past = self.split(end)
+        for _ in first..past
+            self.items.remove_at(first)
+        self.normalize()
+
+    # Add `style` to every byte in start..end, or take it off when `mode`
+    # is Off.
+    pub fn set_style(self: @&Runs, start: i64, end: i64, style: Style, mode: StyleMode)
+        let first = self.split(start)
+        let past = self.split(end)
+        for i in first..past
+            let r: StyleRun = self.items[i]
+            let styles = match mode
+                On => r.styles.with(style)
+                Off => r.styles.without(style)
+            self.items.set(i, StyleRun { len: r.len, styles: styles })
+        self.normalize()
+
+    pub fn clone(self: @Runs) -> Runs
+        var out = Runs.new()
+        for r in self.items
+            out.items.push(r)
+        out
+
+    # True when both cover the same bytes with the same styles.
+    pub fn eq(self: @Runs, other: @Runs) -> bool
+        if self.items.len != other.items.len
+            return false
+        for i in 0..self.items.len
+            let a: StyleRun = self.items[i]
+            let b: StyleRun = other.items[i]
+            if a.len != b.len or not a.styles.eq(b.styles)
+                return false
+        true
+
+    # Cut the run containing `offset` in two so a run starts there; the index
+    # of that run, or the run count when `offset` is the end.
+    fn split(self: @&Runs, offset: i64) -> i64
+        var start: i64 = 0
+        for i in 0..self.items.len
+            let r: StyleRun = self.items[i]
+            if offset == start
+                return i
+            if offset < start + r.len
+                let head = offset - start
+                self.items.set(i, StyleRun { len: head, styles: r.styles })
+                self.items.insert(i + 1, StyleRun { len: r.len - head, styles: r.styles })
+                return i + 1
+            start += r.len
+        self.items.len
+
+    # Drop empty runs and merge neighbours with the same styles, in place.
+    fn normalize(self: @&Runs)
+        var kept: i64 = 0
+        for i in 0..self.items.len
+            let r: StyleRun = self.items[i]
+            if r.len == 0
+                continue
+            if kept > 0 and self.items[kept - 1].styles.eq(r.styles)
+                let last: StyleRun = self.items[kept - 1]
+                self.items.set(kept - 1, StyleRun { len: last.len + r.len, styles: r.styles })
+            else
+                self.items.set(kept, r)
+                kept += 1
+        self.items.truncate(kept)
