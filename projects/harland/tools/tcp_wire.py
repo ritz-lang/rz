@@ -679,6 +679,7 @@ class Fixture:
 
     def bulk_acked(self, key, conn: Conn, acked: int, window: int):
         b = conn.bulk
+        window_changed = window != b.peer_wnd
         b.peer_wnd = window
         limit = b.total + (1 if b.fin_sent else 0)
         if acked > b.snd_una and acked <= limit:
@@ -688,7 +689,10 @@ class Fixture:
             b.retx_at = time.monotonic() + b.rto
             if b.snd_nxt < b.snd_una:
                 b.snd_nxt = b.snd_una
-        elif acked == b.snd_una and b.snd_una < limit:
+        elif acked == b.snd_una and b.snd_nxt > b.snd_una and not window_changed:
+            # RFC 5681 section 2: a duplicate acknowledges nothing new while
+            # data is outstanding and repeats the window. A window update
+            # is not one, so the guest reopening its window resends nothing.
             b.dup_acks += 1
             if b.dup_acks == BULK_DUP_ACKS:
                 self.bulk_resend_una(key, conn)
