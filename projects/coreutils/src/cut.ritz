@@ -1,0 +1,356 @@
+# cut: print selected bytes, characters or fields of each line.
+#
+# `-b LIST` and `-c LIST` pick bytes (characters are bytes, as in GNU's C
+# locale); `-f LIST` picks fields split on `-d` (tab by default). A LIST is
+# ranges `N`, `N-M`, `N-` and `-M`, separated by commas or blanks.
+# `--complement` picks everything else, `-s` drops field-mode lines with no
+# delimiter, `--output-delimiter` joins what was picked, and `-z` makes lines
+# end with NUL. Every line printed ends with the line end, the last included.
+# Messages are GNU's.
+
+import ritzlib.cmp { Ordering, cmp_i64 }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.sort { sort_by }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import coreutils.gnu_args { CommandLine, FlagDef, gnu_usage_error, read_flags }
+import coreutils.tool {
+    EXIT_FAIL, EXIT_OK, ToolOutput, help_output, input_paths, read_input,
+    version_output
+}
+
+const CUT_USAGE: StrView = "Usage: cut OPTION... [FILE]...\nPrint selected parts of lines from each FILE to standard output.\n\nWith no FILE, or when FILE is -, read standard input.\n\n  -b, --bytes=LIST        select only these bytes\n  -c, --characters=LIST   select only these characters\n  -d, --delimiter=DELIM   use DELIM instead of TAB for field delimiter\n  -f, --fields=LIST       select only these fields\n  -n                      (ignored)\n      --complement        complement the set of selected bytes, characters\n                            or fields\n  -s, --only-delimited    do not print lines not containing delimiters\n      --output-delimiter=STRING  use STRING as the output delimiter\n  -z, --zero-terminated   line delimiter is NUL, not newline\n      --help              display this help and exit\n      --version           output version information and exit\n"
+
+const FLAG_BYTES: i64 = 0
+const FLAG_CHARACTERS: i64 = 1
+const FLAG_FIELDS: i64 = 2
+const FLAG_DELIMITER: i64 = 3
+const FLAG_IGNORED_N: i64 = 4
+const FLAG_COMPLEMENT: i64 = 5
+const FLAG_ONLY_DELIMITED: i64 = 6
+const FLAG_OUTPUT_DELIMITER: i64 = 7
+const FLAG_ZERO: i64 = 8
+const FLAG_HELP: i64 = 9
+const FLAG_VERSION: i64 = 10
+
+# Indexed by the FLAG_ constants; the three list flags come first.
+const CUT_FLAGS: [11]FlagDef = [
+    FlagDef { short: 'b', long: "bytes", takes_value: true },
+    FlagDef { short: 'c', long: "characters", takes_value: true },
+    FlagDef { short: 'f', long: "fields", takes_value: true },
+    FlagDef { short: 'd', long: "delimiter", takes_value: true },
+    FlagDef { short: 'n', long: "", takes_value: false },
+    FlagDef { short: 0, long: "complement", takes_value: false },
+    FlagDef { short: 's', long: "only-delimited", takes_value: false },
+    FlagDef { short: 0, long: "output-delimiter", takes_value: true },
+    FlagDef { short: 'z', long: "zero-terminated", takes_value: false },
+    FlagDef { short: 0, long: "help", takes_value: false },
+    FlagDef { short: 0, long: "version", takes_value: false }
+]
+
+const OPEN_END: i64 = 9223372036854775807
+const TAB: u8 = '\t'
+
+# What a LIST counts.
+enum CutUnit
+    Positions                   # -b and -c
+    Fields                      # -f
+
+# One run of selected positions or fields, numbered from 1, both ends
+# included. `hi` is OPEN_END for `N-`.
+struct Range
+    lo: i64
+    hi: i64
+
+# Why a cut command line was refused. The views are argv's.
+enum CutError
+    NoList
+    TwoLists
+    NumberedFromOne(CutUnit)
+    DecreasingRange
+    NoEndpoint
+    DoubleDash(CutUnit)
+    BadValue(CutUnit, StrView)  # the list from the first bad byte on
+    TooLarge(CutUnit, StrView)  # the number
+    DelimiterNeedsFields
+    SuppressNeedsFields
+    DelimiterTooLong
+
+impl CutError
+    # GNU's message for the error, with its pointer to --help.
+    fn describe(self: CutError) -> String
+        var why: String = string_new()
+        match self
+            NoList => why.push_str("you must specify a list of bytes, characters, or fields")
+            TwoLists => why.push_str("only one list may be specified")
+            NumberedFromOne(unit) =>
+                match unit
+                    Positions => why.push_str("byte/character positions are numbered from 1")
+                    Fields => why.push_str("fields are numbered from 1")
+            DecreasingRange => why.push_str("invalid decreasing range")
+            NoEndpoint => why.push_str("invalid range with no endpoint: -")
+            DoubleDash(unit) =>
+                match unit
+                    Positions => why.push_str("invalid byte or character range")
+                    Fields => why.push_str("invalid field range")
+            BadValue(unit, rest) =>
+                match unit
+                    Positions => format_into(@&why, "invalid byte/character position '{rest}'")
+                    Fields => format_into(@&why, "invalid field value '{rest}'")
+            TooLarge(unit, number) =>
+                match unit
+                    Positions => format_into(@&why, "byte/character offset '{number}' is too large")
+                    Fields => format_into(@&why, "field number '{number}' is too large")
+            DelimiterNeedsFields =>
+                why.push_str("an input delimiter may be specified only when operating on fields")
+            SuppressNeedsFields =>
+                why.push_str("suppressing non-delimited lines makes sense\n\tonly when operating on fields")
+            DelimiterTooLong => why.push_str("the delimiter must be a single character")
+        gnu_usage_error("cut", why.as_view())
+
+fn is_list_separator(c: u8) -> bool
+    c == ',' or c == ' ' or c == TAB
+
+fn is_digit(c: u8) -> bool
+    c >= '0' and c <= '9'
+
+# The run of digits `text` starts with.
+fn leading_digits(text: StrView) -> StrView
+    var end: i64 = 0
+    while end < text.len and is_digit(text.get(end))
+        end += 1
+    text.take(end)
+
+# The ranges `list` names, in the order given.
+fn read_ranges(list: StrView, unit: CutUnit) -> Result<Vec<Range>, CutError>
+    var ranges: Vec<Range> = vec_new<Range>()
+    var value: i64 = 0
+    var lo: i64 = 1
+    var lo_given: bool = false
+    var hi_given: bool = false
+    var dash: bool = false
+    var number_at: i64 = 0
+    var at: i64 = 0
+    loop
+        let ended: bool = at >= list.len
+        let c: u8 = if ended then ',' else list.get(at)
+        if c == '-'
+            if dash
+                return Err(CutError.DoubleDash(unit))
+            if lo_given and value == 0
+                return Err(CutError.NumberedFromOne(unit))
+            dash = true
+            lo = if lo_given then value else 1
+            value = 0
+        else if ended or is_list_separator(c)
+            if dash
+                if not lo_given and not hi_given
+                    return Err(CutError.NoEndpoint)
+                if not hi_given
+                    ranges.push(Range { lo: lo, hi: OPEN_END })
+                else if value < lo
+                    return Err(CutError.DecreasingRange)
+                else
+                    ranges.push(Range { lo: lo, hi: value })
+            else
+                if value == 0
+                    return Err(CutError.NumberedFromOne(unit))
+                ranges.push(Range { lo: value, hi: value })
+            if ended
+                return Ok(ranges)
+            dash = false
+            lo_given = false
+            hi_given = false
+            value = 0
+        else if is_digit(c)
+            let fresh: bool = if dash then not hi_given else not lo_given
+            if fresh
+                number_at = at
+            if dash
+                hi_given = true
+            else
+                lo_given = true
+            let digit: i64 = (c - '0') as i64
+            if value > (OPEN_END - 1 - digit) / 10
+                return Err(CutError.TooLarge(unit, leading_digits(list.skip(number_at))))
+            value = value * 10 + digit
+        else
+            return Err(CutError.BadValue(unit, list.skip(at)))
+        at += 1
+
+fn by_start(unused: @&i64, a: @Range, b: @Range) -> Ordering
+    cmp_i64(a.lo, b.lo)
+
+# `ranges` sorted by their start, with overlapping ones merged. Ranges that
+# only touch stay apart, as GNU keeps them: an output delimiter goes between.
+fn merged(ranges: Vec<Range>) -> Vec<Range>
+    var sorted: Vec<Range> = ranges
+    var unused: i64 = 0
+    sort_by<Range, i64>(@&sorted, @&unused, by_start)
+    var out: Vec<Range> = vec_new<Range>()
+    for i in 0..sorted.len()
+        let r: Range = sorted.get(i)
+        let last: i64 = out.len() - 1
+        if last >= 0 and r.lo <= out.get(last).hi
+            if r.hi > out.get(last).hi
+                out.set(last, Range { lo: out.get(last).lo, hi: r.hi })
+        else
+            out.push(r)
+    out
+
+# Everything from 1 on that sorted, merged `ranges` leave out.
+fn complemented(ranges: @Vec<Range>) -> Vec<Range>
+    var out: Vec<Range> = vec_new<Range>()
+    var next: i64 = 1
+    for i in 0..ranges.len()
+        let r: Range = ranges.get(i)
+        if r.lo > next
+            out.push(Range { lo: next, hi: r.lo - 1 })
+        if r.hi == OPEN_END
+            return out
+        next = r.hi + 1
+    out.push(Range { lo: next, hi: OPEN_END })
+    out
+
+# From `from` on, the index of the first range in `ranges` that ends at or
+# after `n`; `ranges.len()` when none does.
+fn range_reaching(ranges: @Vec<Range>, from: i64, n: i64) -> i64
+    var at: i64 = from
+    while at < ranges.len() and ranges.get(at).hi < n
+        at += 1
+    at
+
+# What to pick from each line, and how to print it.
+struct CutSpec
+    unit: CutUnit
+    ranges: Vec<Range>          # sorted, merged
+    delimiter: u8               # fields only
+    only_delimited: bool        # fields only
+    joiner: String              # between picked ranges or fields
+    line_end: u8
+
+impl CutSpec
+    # The picked bytes of `line`, which holds no line end.
+    fn cut_positions(self: @CutSpec, line: StrView, out: @&String)
+        for i in 0..self.ranges.len()
+            let r: Range = self.ranges.get(i)
+            if r.lo > line.len
+                break
+            if i > 0
+                out.push_str(self.joiner.as_view())
+            out.push_str(line.slice(r.lo - 1, r.hi))
+        out.push(self.line_end)
+
+    # The picked fields of `line`, which holds no line end.
+    fn cut_fields(self: @CutSpec, line: StrView, out: @&String)
+        if line.find_byte(self.delimiter) >= line.len
+            if not self.only_delimited
+                out.push_str(line)
+                out.push(self.line_end)
+            return
+        var printed: bool = false
+        var n: i64 = 1
+        var r: i64 = 0
+        var rest: StrView = line
+        loop
+            r = range_reaching(@self.ranges, r, n)
+            if r >= self.ranges.len()
+                break
+            let at: i64 = rest.find_byte(self.delimiter)
+            if self.ranges.get(r).lo <= n
+                if printed
+                    out.push_str(self.joiner.as_view())
+                printed = true
+                out.push_str(rest.take(at))
+            if at >= rest.len
+                break
+            rest = rest.skip(at + 1)
+            n += 1
+        out.push(self.line_end)
+
+    # Every line of `text` cut, each ended with the line end.
+    fn cut_text(self: @CutSpec, text: StrView, out: @&String)
+        var rest: StrView = text
+        while not rest.is_empty()
+            let end: i64 = rest.find_byte(self.line_end)
+            let line: StrView = rest.take(end)
+            match self.unit
+                Positions => self.cut_positions(line, out)
+                Fields => self.cut_fields(line, out)
+            rest = rest.skip(end + 1)
+
+# The one list given with -b, -c or -f. Err when none or two are.
+fn the_list(line: @CommandLine) -> Result<StrView, CutError>
+    var count: i64 = 0
+    var list: StrView = ""
+    for flag in FLAG_BYTES..FLAG_FIELDS + 1
+        match line.value(flag)
+            Some(v) =>
+                count += 1
+                list = v
+            None => pass
+    if count == 0
+        return Err(CutError.NoList)
+    if count > 1
+        return Err(CutError.TwoLists)
+    Ok(list)
+
+# The CutSpec `line` asks for, checked in GNU's order.
+fn cut_spec(line: @CommandLine) -> Result<CutSpec, CutError>
+    var delimiter: u8 = TAB
+    match line.value(FLAG_DELIMITER)
+        Some(d) =>
+            if d.len > 1
+                return Err(CutError.DelimiterTooLong)
+            delimiter = if d.is_empty() then 0 else d.get(0)
+        None => pass
+    let list: StrView = the_list(line)?
+    let fields: bool = line.has(FLAG_FIELDS)
+    let unit: CutUnit = if fields then CutUnit.Fields else CutUnit.Positions
+    if line.has(FLAG_DELIMITER) and not fields
+        return Err(CutError.DelimiterNeedsFields)
+    if line.has(FLAG_ONLY_DELIMITED) and not fields
+        return Err(CutError.SuppressNeedsFields)
+    let given: Vec<Range> = read_ranges(list, unit)?
+    var ranges: Vec<Range> = merged(given)
+    if line.has(FLAG_COMPLEMENT)
+        ranges = complemented(@ranges)
+    var joiner: String = string_new()
+    match line.value(FLAG_OUTPUT_DELIMITER)
+        Some(d) => joiner.push_str(d)
+        None =>
+            if fields
+                joiner.push(delimiter)
+    Ok(CutSpec {
+        unit: unit,
+        ranges: ranges,
+        delimiter: delimiter,
+        only_delimited: line.has(FLAG_ONLY_DELIMITED),
+        joiner: joiner,
+        line_end: if line.has(FLAG_ZERO) then 0 else '\n'
+    })
+
+# `cut`'s output for `args` (argv, including the program name).
+pub fn cut_collect(args: Span<StrView>) -> ToolOutput
+    let line: CommandLine = match read_flags(args.from(1), @CUT_FLAGS)
+        Ok(l) => l
+        Err(e) => return ToolOutput.new(EXIT_FAIL, string_new(), e.describe("cut"))
+    if line.has(FLAG_HELP)
+        return help_output(CUT_USAGE)
+    if line.has(FLAG_VERSION)
+        return version_output("cut", EXIT_OK)
+    let spec: CutSpec = match cut_spec(@line)
+        Ok(s) => s
+        Err(e) => return ToolOutput.new(EXIT_FAIL, string_new(), e.describe())
+    var result: ToolOutput = ToolOutput.empty()
+    let paths: Vec<StrView> = input_paths(span_from_vec<StrView>(@line.operands), 0)
+    for i in 0..paths.len()
+        let path: StrView = paths.get(i)
+        match read_input(path)
+            Ok(text) =>
+                spec.cut_text(text.as_view(), @&result.out)
+            Err(e) =>
+                result.read_error("cut", path, e)
+                result.status = EXIT_FAIL
+    result
