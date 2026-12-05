@@ -291,7 +291,7 @@ client.
 ## The client
 
 An application resolves with `resolve(name) -> Result<Vec<IpAddr>,
-ResolveError>` (`indium/user/resolve_client.ritz`): every A answer, then
+ResolveError>` (`harland/libnet/src/resolve_client.ritz`): every A answer, then
 every AAAA, asked of resolvd over the process's capability.
 `query(name, type)` returns resolvd's whole answer. A literal address
 (`"10.0.2.2"`, `"fe80::1"`) is its own answer and never reaches resolvd, so
@@ -319,7 +319,7 @@ content is exposed.
 | `profiles/<name>/rules` | the suffixes client profile `<name>` may ask for, one per line |
 
 The formatting is `projects/dns/lib/status.ritz` (host-tested); the request
-page is answered by `projects/indium/user/dns_sys.ritz`. While `resolvd` is
+page is answered by `projects/dns/harland/src/dns_sys.ritz`. While `resolvd` is
 not running a read is an `Errno`, never a hang, as for any `/sys` service.
 
 ## Non-goals and gaps

@@ -36,7 +36,7 @@ rdata are bounds into it, and a failed parse frees everything it built.
   wire sizes they are built from.
 - `lib/admin_serve.ritz`: what resolvd does with each admin request.
 - `lib/ctl.ritz`: `resolvctl`'s command line, output and exit statuses; the
-  Harland binary is `projects/indium/user/resolvctl.ritz`.
+  Harland binary is `projects/dns/harland/src/resolvctl.ritz`.
 
 The lookup half is Linux userspace, over ritzlib's UDP and TCP sockets:
 
@@ -80,6 +80,18 @@ and `test/test_parity.ritz` run it on loopback.
 Supported rdata: A, AAAA, NS, CNAME, PTR, MX, TXT, SOA, SRV, and OPT (EDNS0).
 Any other type is kept as bytes and printed as `\# <len> <hex>`.
 
+`harland/` is the package `dns-harland`: the Harland programs built on this
+codec and on harland's `libnet`. They are a package of their own because
+`libnet` depends on `dns`, so `dns` cannot depend on `libnet` back:
+
+- `dig.harland`, shipped as `/bin/dig`; `src/dig_cli.ritz` picks its servers.
+- `resolvd`, the resolver service (`src/dns_sys.ritz` answers
+  `/sys/net/dns`; `src/sys_mount.ritz` registers it), and its boot-test
+  probe `/test/resolvd_probe`.
+- `resolve`, `resolvctl` and `confine`, resolvd's clients: a lookup, the
+  admin channel (`src/resolvctl_channel.ritz`) and a narrower resolver
+  capability for a command.
+
 ## Usage
 
 ```ritz
@@ -120,6 +132,7 @@ labels, and a chain is capped at 127 pointer hops. Malformed input is a
 
 ```bash
 ./rz test dns
+./rz test projects/dns/harland   # dns-harland's host tests
 ```
 
 The codec suite covers every decoded type, round trips, golden responses
