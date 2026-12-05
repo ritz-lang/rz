@@ -1,0 +1,374 @@
+# built-in Date: the constructor, its statics and prototype methods (DESIGN.md §7).
+#
+# lib/time_value owns the time value, its arithmetic and its text; this
+# module gives it a JavaScript object. Each Date object's time value lives in
+# DateIntrinsics, keyed by its handle as RegExp's program is, so a script
+# cannot forge one and an arbitrary object is a TypeError.
+#
+# Local time is UTC: the local getters, setters and string forms answer the
+# UTC ones and getTimezoneOffset is 0, until a time-zone database (#5254)
+# backs them.
+
+import ritzlib.indexmap { IndexMap, indexmap_new }
+import ritzlib.math.round { trunc }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.builtin { BuiltinError, Intrinsics }
+import lib.host { Host }
+import lib.time_value {
+    COMPONENT_COUNT, COMPONENT_DAY, COMPONENT_HOUR, COMPONENT_MILLISECOND,
+    COMPONENT_MINUTE, COMPONENT_MONTH, COMPONENT_SECOND, COMPONENT_YEAR,
+    DateField, DateParts, DateText, date_parse_text,
+    date_parts, date_text, invalid_time, iso_string, time_clip,
+    time_from_components
+}
+import lib.value { HeapHandle, Value, ValueTag }
+
+# Date.UTC and the constructor read a two-digit year as 1900 + year.
+const TWO_DIGIT_YEAR_LIMIT: f64 = 99.0
+const TWO_DIGIT_YEAR_BASE: f64 = 1900.0
+
+# Why a Date operation threw. The VM turns Type and Range into the
+# exception of that name; Realm carries a store failure the engine reports.
+pub enum DateFault
+    Type                    # TypeError: the receiver is not a Date
+    Range                   # RangeError: toISOString of an invalid date
+    Realm(BuiltinError)     # the realm's object or string store refused
+
+impl DateFault
+    # The exception name a caller catches.
+    pub fn name(self: @DateFault) -> StrView
+        match self
+            Type => "TypeError"
+            Range => "RangeError"
+            Realm(_) => "realm"
+
+# A Date setter: the component it sets first and how many arguments it reads
+# after it (setUTCHours(h, m, s, ms) sets the hour and up to three more).
+pub enum DateSetter
+    FullYear
+    Month
+    DayOfMonth
+    Hours
+    Minutes
+    Seconds
+    Milliseconds
+
+impl DateSetter
+    # The index of the first component this setter replaces.
+    fn first_component(self: DateSetter) -> i64
+        match self
+            FullYear => COMPONENT_YEAR
+            Month => COMPONENT_MONTH
+            DayOfMonth => COMPONENT_DAY
+            Hours => COMPONENT_HOUR
+            Minutes => COMPONENT_MINUTE
+            Seconds => COMPONENT_SECOND
+            Milliseconds => COMPONENT_MILLISECOND
+
+    # How many components the setter can replace: through the day for the
+    # date setters, through the millisecond for the clock setters.
+    fn arity(self: DateSetter) -> i64
+        match self
+            FullYear => 3
+            Month => 2
+            DayOfMonth => 1
+            Hours => 4
+            Minutes => 3
+            Seconds => 2
+            Milliseconds => 1
+
+# One Date object's time value, stamped with the handle generation it was
+# made for.
+struct DateRecord
+    generation: i64
+    time: f64
+
+# The Date constructor, its prototype, and the realm's time values.
+pub struct DateIntrinsics
+    constructor: HeapHandle
+    prototype: HeapHandle
+    records: IndexMap<i64, DateRecord>
+
+impl DateIntrinsics
+    # The Date constructor function.
+    pub fn constructor(self: @DateIntrinsics) -> HeapHandle
+        self.constructor
+
+    # The Date.prototype object.
+    pub fn prototype(self: @DateIntrinsics) -> HeapHandle
+        self.prototype
+
+    # The time value of the Date `value` names, or None when it names none.
+    pub fn time_of(self: @DateIntrinsics, value: Value) -> Option<f64>
+        if value.tag != ValueTag.Object
+            return None
+        match self.records.get(value.payload.index())
+            Some(found) =>
+                if found.generation == value.payload.generation() then Some(found.time) else None
+            None => None
+
+    # thisTimeValue: the receiver's time value, or TypeError.
+    fn this_time(self: @DateIntrinsics, value: Value) -> Result<f64, DateFault>
+        match self.time_of(value)
+            Some(t) => Ok(t)
+            None => Err(DateFault.Type)
+
+    # getTime, valueOf: the receiver's time value, or TypeError.
+    pub fn value_of(self: @DateIntrinsics, this: Value) -> Result<f64, DateFault>
+        self.this_time(this)
+
+    # A get(UTC)<field> method: the field of the receiver's time value, or
+    # NaN for an invalid date.
+    pub fn get(self: @DateIntrinsics, this: Value, field: DateField) -> Result<f64, DateFault>
+        let time: f64 = self.this_time(this)?
+        match date_parts(time)
+            Some(parts) => Ok(parts.field(field) as f64)
+            None => Ok(invalid_time())
+
+    # getTimezoneOffset(): 0, local time being UTC; NaN for an invalid date.
+    pub fn timezone_offset(self: @DateIntrinsics, this: Value) -> Result<f64, DateFault>
+        let time: f64 = self.this_time(this)?
+        if time != time
+            return Ok(time)
+        Ok(0.0)
+
+    # Store `time` as the time value of `handle`.
+    fn put(self: @&DateIntrinsics, handle: HeapHandle, time: f64)
+        self.records.insert(handle.index(),
+                            DateRecord { generation: handle.generation(), time: time })
+
+# ============================================================================
+# The builtin surface
+# ============================================================================
+
+# The fault a realm store failure raises: a Symbol cannot become a number,
+# which is a TypeError; everything else is the engine's.
+fn date_fault(cause: BuiltinError) -> DateFault
+    match cause
+        SymbolToNumber => DateFault.Type
+        SymbolToString => DateFault.Type
+        _ => DateFault.Realm(cause)
+
+fn date_number(i: @&Intrinsics, value: Value) -> Result<f64, DateFault>
+    match i.to_number(value)
+        Ok(n) => Ok(n)
+        Err(cause) => Err(date_fault(cause))
+
+fn date_string_value(i: @&Intrinsics, text: StrView) -> Result<Value, DateFault>
+    match i.string_value(text)
+        Ok(value) => Ok(value)
+        Err(cause) => Err(date_fault(cause))
+
+# The host clock, TimeClipped.
+fn date_host_now<H: Host>(host: @H) -> Result<f64, DateFault>
+    match host.now_ms()
+        Ok(ms) => Ok(time_clip(ms))
+        Err(cause) => Err(DateFault.Realm(BuiltinError.Host(cause)))
+
+# The time value of Date.UTC's arguments, which the constructor shares: a
+# missing month is 0, a missing day 1, a missing clock field 0, and a year
+# 0..=99 is 1900 + year.
+fn time_from_args(i: @&Intrinsics, args: [Value]) -> Result<f64, DateFault>
+    var c: [7]f64 = [invalid_time(), 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    for at in 0..COMPONENT_COUNT
+        if at < args.len
+            c[at] = date_number(i, args[at])?
+    let year: f64 = c[COMPONENT_YEAR]
+    if year == year
+        let whole: f64 = trunc(year)
+        if whole >= 0.0 and whole <= TWO_DIGIT_YEAR_LIMIT
+            c[COMPONENT_YEAR] = TWO_DIGIT_YEAR_BASE + whole
+    Ok(time_from_components(@c))
+
+# Date.now(): the host clock in milliseconds.
+pub fn date_now<H: Host>(host: @H) -> Result<f64, DateFault>
+    date_host_now(host)
+
+# Date.parse(string): ToString of the argument, read as a date.
+pub fn date_parse(i: @&Intrinsics, value: Value) -> Result<f64, DateFault>
+    let text: String = match i.display_string(value)
+        Ok(found) => found
+        Err(cause) => return Err(date_fault(cause))
+    Ok(date_parse_text(text.as_view()))
+
+# Date.UTC(year, month, ...): the time value of the components, UTC.
+pub fn date_utc(i: @&Intrinsics, args: [Value]) -> Result<f64, DateFault>
+    time_from_args(i, args)
+
+# Date() called as a function: the host clock as toString text; the
+# arguments are ignored.
+pub fn date_call<H: Host>(i: @&Intrinsics, host: @H) -> Result<Value, DateFault>
+    let now: f64 = date_host_now(host)?
+    let text: String = date_text(now, DateText.Full)
+    date_string_value(i, text.as_view())
+
+# new Date(...): no argument reads the host clock; one is a Date's time
+# value, a string to parse, or a number; two or more are local components,
+# which here are UTC.
+pub fn date_construct<H: Host>(i: @&Intrinsics, dates: @&DateIntrinsics, host: @H,
+                               args: [Value]) -> Result<HeapHandle, DateFault>
+    var time: f64 = invalid_time()
+    if args.len == 0
+        time = date_host_now(host)?
+    else if args.len == 1
+        let arg: Value = args[0]
+        match dates.time_of(arg)
+            Some(t) => time = t
+            None =>
+                if arg.tag == ValueTag.String
+                    time = date_parse(i, arg)?
+                else
+                    let number: f64 = date_number(i, arg)?
+                    time = time_clip(number)
+    else
+        time = time_from_args(i, args)?
+    let handle: HeapHandle = match i.new_object_with(Some(dates.prototype()))
+        Ok(found) => found
+        Err(cause) => return Err(date_fault(cause))
+    dates.put(handle, time)
+    Ok(handle)
+
+# setTime(time): the receiver takes TimeClip(ToNumber(time)).
+pub fn date_set_time(i: @&Intrinsics, dates: @&DateIntrinsics, this: Value,
+                     args: [Value]) -> Result<f64, DateFault>
+    dates.this_time(this)?
+    let arg: Value = if args.len > 0 then args[0] else Value.from_undefined()
+    let number: f64 = date_number(i, arg)?
+    let time: f64 = time_clip(number)
+    dates.put(this.payload, time)
+    Ok(time)
+
+# A set(UTC)<field> method: replace the components `setter` names with the
+# arguments given, keep the rest, and store the recomposed time value. An
+# invalid date stays invalid, except under setFullYear, which starts from +0.
+pub fn date_set(i: @&Intrinsics, dates: @&DateIntrinsics, this: Value, setter: DateSetter,
+                args: [Value]) -> Result<f64, DateFault>
+    let before: f64 = dates.this_time(this)?
+    let first: i64 = setter.first_component()
+    let count: i64 = setter.arity()
+    var given: [4]f64 = [invalid_time(), invalid_time(), invalid_time(), invalid_time()]
+    for k in 0..count
+        if k < args.len
+            given[k] = date_number(i, args[k])?
+    var base: f64 = before
+    if base != base
+        match setter
+            FullYear => base = 0.0
+            _ => return Ok(invalid_time())
+    let parts: DateParts = match date_parts(base)
+        Some(found) => found
+        None => return Ok(invalid_time())
+    var c: [7]f64 = parts.components()
+    c[first] = given[0]
+    for k in 1..count
+        if k < args.len
+            c[first + k] = given[k]
+    let time: f64 = time_from_components(@c)
+    dates.put(this.payload, time)
+    Ok(time)
+
+# toISOString(): the ISO text, or RangeError for an invalid date.
+pub fn date_to_iso_string(i: @&Intrinsics, dates: @DateIntrinsics,
+                          this: Value) -> Result<Value, DateFault>
+    let time: f64 = dates.this_time(this)?
+    match iso_string(time)
+        Some(text) => date_string_value(i, text.as_view())
+        None => Err(DateFault.Range)
+
+# toJSON(key): the ISO text, or null for an invalid date. The spec's
+# generic form invokes `toISOString` on any object; until the VM can call
+# back into a script this reads a Date receiver only.
+pub fn date_to_json(i: @&Intrinsics, dates: @DateIntrinsics,
+                    this: Value) -> Result<Value, DateFault>
+    let time: f64 = dates.this_time(this)?
+    match iso_string(time)
+        Some(text) => date_string_value(i, text.as_view())
+        None => Ok(Value.from_null())
+
+# toString, toDateString, toTimeString, toUTCString: the receiver as `form`.
+pub fn date_to_string(i: @&Intrinsics, dates: @DateIntrinsics, this: Value,
+                      form: DateText) -> Result<Value, DateFault>
+    let time: f64 = dates.this_time(this)?
+    let text: String = date_text(time, form)
+    date_string_value(i, text.as_view())
+
+# ============================================================================
+# Installation
+# ============================================================================
+
+# A method name and its `length`.
+struct DateMethod
+    name: StrView
+    arity: i64
+
+const DATE_STATICS: [3]DateMethod = [
+    DateMethod { name: "now", arity: 0 },
+    DateMethod { name: "parse", arity: 1 },
+    DateMethod { name: "UTC", arity: 7 }
+]
+
+const DATE_PROTOTYPE_METHODS: [40]DateMethod = [
+    DateMethod { name: "getTime", arity: 0 },
+    DateMethod { name: "valueOf", arity: 0 },
+    DateMethod { name: "getFullYear", arity: 0 },
+    DateMethod { name: "getUTCFullYear", arity: 0 },
+    DateMethod { name: "getMonth", arity: 0 },
+    DateMethod { name: "getUTCMonth", arity: 0 },
+    DateMethod { name: "getDate", arity: 0 },
+    DateMethod { name: "getUTCDate", arity: 0 },
+    DateMethod { name: "getDay", arity: 0 },
+    DateMethod { name: "getUTCDay", arity: 0 },
+    DateMethod { name: "getHours", arity: 0 },
+    DateMethod { name: "getUTCHours", arity: 0 },
+    DateMethod { name: "getMinutes", arity: 0 },
+    DateMethod { name: "getUTCMinutes", arity: 0 },
+    DateMethod { name: "getSeconds", arity: 0 },
+    DateMethod { name: "getUTCSeconds", arity: 0 },
+    DateMethod { name: "getMilliseconds", arity: 0 },
+    DateMethod { name: "getUTCMilliseconds", arity: 0 },
+    DateMethod { name: "getTimezoneOffset", arity: 0 },
+    DateMethod { name: "setTime", arity: 1 },
+    DateMethod { name: "setMilliseconds", arity: 1 },
+    DateMethod { name: "setUTCMilliseconds", arity: 1 },
+    DateMethod { name: "setSeconds", arity: 2 },
+    DateMethod { name: "setUTCSeconds", arity: 2 },
+    DateMethod { name: "setMinutes", arity: 3 },
+    DateMethod { name: "setUTCMinutes", arity: 3 },
+    DateMethod { name: "setHours", arity: 4 },
+    DateMethod { name: "setUTCHours", arity: 4 },
+    DateMethod { name: "setDate", arity: 1 },
+    DateMethod { name: "setUTCDate", arity: 1 },
+    DateMethod { name: "setMonth", arity: 2 },
+    DateMethod { name: "setUTCMonth", arity: 2 },
+    DateMethod { name: "setFullYear", arity: 3 },
+    DateMethod { name: "setUTCFullYear", arity: 3 },
+    DateMethod { name: "toISOString", arity: 0 },
+    DateMethod { name: "toJSON", arity: 1 },
+    DateMethod { name: "toString", arity: 0 },
+    DateMethod { name: "toUTCString", arity: 0 },
+    DateMethod { name: "toDateString", arity: 0 },
+    DateMethod { name: "toTimeString", arity: 0 }
+]
+
+fn date_define_methods(i: @&Intrinsics, target: HeapHandle,
+                       methods: [DateMethod]) -> Result<(), BuiltinError>
+    for method in methods
+        let function: HeapHandle = i.define_function(method.name, method.arity, false)?
+        i.define(target, method.name, Value.from_object(function))?
+    Ok(())
+
+# Install Date on a realm whose Object.prototype begin has recorded.
+pub fn install_date(i: @&Intrinsics) -> Result<DateIntrinsics, BuiltinError>
+    let prototype: HeapHandle = i.new_object_with(i.object_prototype())?
+    let constructor: HeapHandle = i.define_constructor("Date", 7, prototype)?
+    date_define_methods(i, constructor, @DATE_STATICS)?
+    date_define_methods(i, prototype, @DATE_PROTOTYPE_METHODS)?
+    Ok(DateIntrinsics {
+        constructor: constructor,
+        prototype: prototype,
+        records: indexmap_new<i64, DateRecord>()
+    })

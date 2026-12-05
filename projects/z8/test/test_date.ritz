@@ -1,0 +1,582 @@
+# test_date: built-in Date against Node 22 under TZ=UTC.
+#
+# Every expected value was printed by the pinned Node (v22.11.0) with TZ=UTC.
+# Two rows follow ECMA-262 where V8 does not: "-000000-01-01" and
+# "2020-02-30" are not instances of the date-time string format, so
+# Date.parse answers NaN; V8's legacy fallback parser accepts both.
+
+import ritzlib.float { float_bits, float_from_bits }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.builtin { Intrinsics, intrinsics_new }
+import lib.builtin.date {
+    DateFault, DateIntrinsics, DateSetter, date_call, date_construct, date_now,
+    date_parse, date_set, date_set_time, date_to_iso_string, date_to_json,
+    date_to_string, date_utc
+}
+import lib.builtin.global { GlobalIntrinsics, install }
+import lib.host { Host, HostError, TimerId }
+import lib.time_value {
+    DateField, DateParts, DateText, date_parse_text, date_parts, date_text,
+    invalid_time, iso_string, make_date, make_day, make_time, time_clip,
+    time_from_components
+}
+import lib.value { HeapHandle, Value, ValueTag }
+
+const NEG_ZERO_BITS: u64 = 0x8000000000000000
+
+# 2001-09-09T01:46:40.000Z, a Sunday.
+const BILLION_SECONDS_MS: f64 = 1000000000000.0
+
+# A host whose clock reads `now`.
+struct ClockHost
+    now: f64
+
+impl Host for ClockHost
+    fn write_console(self: @&ClockHost, text: StrView) -> Result<(), HostError>
+        Ok(())
+
+    fn now_ms(self: @ClockHost) -> Result<f64, HostError>
+        Ok(self.now)
+
+    fn schedule_timer(self: @&ClockHost, delay_ms: i64) -> Result<TimerId, HostError>
+        Ok(TimerId.new(delay_ms))
+
+    fn fetch_module(self: @&ClockHost, specifier: StrView,
+                    referrer: StrView) -> Result<String, HostError>
+        Ok(string_new())
+
+# A host whose clock cannot be read.
+struct BrokenClock
+    reads: i64
+
+impl Host for BrokenClock
+    fn write_console(self: @&BrokenClock, text: StrView) -> Result<(), HostError>
+        Ok(())
+
+    fn now_ms(self: @BrokenClock) -> Result<f64, HostError>
+        Err(HostError.Clock)
+
+    fn schedule_timer(self: @&BrokenClock, delay_ms: i64) -> Result<TimerId, HostError>
+        Ok(TimerId.new(delay_ms))
+
+    fn fetch_module(self: @&BrokenClock, specifier: StrView,
+                    referrer: StrView) -> Result<String, HostError>
+        Ok(string_new())
+
+fn nan() -> f64
+    invalid_time()
+
+# True when `got` is `want`, NaN matching NaN and +0 not matching -0.
+fn same_number(got: f64, want: f64) -> bool
+    if want != want
+        return got != got
+    float_bits(got) == float_bits(want)
+
+# A realm and its installed intrinsics.
+struct Realm
+    i: Intrinsics
+    globals: GlobalIntrinsics
+
+# A realm with the default intrinsics, or None when they do not install.
+fn realm() -> Option<Realm>
+    var intrinsics: Intrinsics = intrinsics_new(1_048_576, 4096)
+    match install(@&intrinsics)
+        Ok(globals) => Some(Realm { i: intrinsics, globals: globals })
+        Err(_) => None
+
+# The argument list holding the Number `n`.
+fn number_arg(n: f64) -> Vec<Value>
+    var args: Vec<Value> = vec_new<Value>()
+    args.push(Value.from_number(n))
+    args
+
+# A Date object built from `args`.
+[[test_helper]]
+fn new_date(r: @&Realm, host: @ClockHost, args: @Vec<Value>) -> Value
+    match date_construct(@&r.i, r.globals.date_mut(), host, span_from_vec(args))
+        Ok(handle) => Value.from_object(handle)
+        Err(_) =>
+            assert false, "new Date builds an object"
+            Value.from_undefined()
+
+# A Date object holding time value `time`.
+[[test_helper]]
+fn date_at(r: @&Realm, time: f64) -> Value
+    let host: ClockHost = ClockHost { now: 0.0 }
+    let args: Vec<Value> = number_arg(time)
+    new_date(r, @host, @args)
+
+# The receiver's time value.
+[[test_helper]]
+fn time_of(r: @Realm, date: Value) -> f64
+    match r.globals.date().value_of(date)
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the receiver is a Date"
+            0.0
+
+# The text a String value holds.
+[[test_helper]]
+fn text_of(r: @Realm, value: Value) -> String
+    if value.tag != ValueTag.String
+        assert false, "the value is a String"
+        return string_new()
+    match r.i.strings().text(value.payload)
+        Some(stored) => stored.to_utf8()
+        None =>
+            assert false, "the string handle is live"
+            string_new()
+
+# ============================================================================
+# The time-value arithmetic
+# ============================================================================
+
+struct UtcCase
+    args: [7]f64
+    count: i64
+    want: f64
+
+[[test]]
+fn test_date_utc_matches_node() -> i32
+    var r: Realm = match realm()
+        Some(found) => found
+        None =>
+            assert false, "the realm installs"
+            return 1
+    let cases: [11]UtcCase = [
+        UtcCase {
+            args: [2000.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            count: 3, want: 946684800000.0
+        },
+        UtcCase {
+            args: [1970.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            count: 1, want: 0.0
+        },
+        UtcCase {
+            args: [2024.0, 1.0, 29.0, 12.0, 30.0, 45.0, 123.0],
+            count: 7, want: 1709209845123.0
+        },
+        UtcCase {
+            args: [2023.0, 12.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            count: 3, want: 1704067200000.0
+        },
+        UtcCase {
+            args: [2023.0, -1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            count: 3, want: 1669852800000.0
+        },
+        UtcCase {
+            args: [99.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            count: 2, want: 915148800000.0
+        },
+        UtcCase {
+            args: [275760.0, 8.0, 13.0, 0.0, 0.0, 0.0, 0.0],
+            count: 3, want: 8640000000000000.0
+        },
+        UtcCase {
+            args: [275760.0, 8.0, 13.0, 0.0, 0.0, 0.0, 1.0],
+            count: 7, want: nan()
+        },
+        UtcCase {
+            args: [-271821.0, 3.0, 20.0, 0.0, 0.0, 0.0, 0.0],
+            count: 3, want: -8640000000000000.0
+        },
+        UtcCase {
+            args: [nan(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            count: 1, want: nan()
+        },
+        UtcCase {
+            args: [2020.0, 0.0, 1.9, 0.0, 0.0, 0.0, 0.0],
+            count: 3, want: 1577836800000.0
+        }
+    ]
+    for case in cases
+        var args: Vec<Value> = vec_new<Value>()
+        for k in 0..case.count
+            args.push(Value.from_number(case.args[k]))
+        match date_utc(@&r.i, span_from_vec(@args))
+            Ok(t) =>
+                assert same_number(t, case.want), "Date.UTC matches Node"
+            Err(_) =>
+                assert false, "Date.UTC of numbers does not throw"
+    var none: Vec<Value> = vec_new<Value>()
+    match date_utc(@&r.i, span_from_vec(@none))
+        Ok(t) =>
+            assert t != t, "Date.UTC() is NaN"
+        Err(_) =>
+            assert false, "Date.UTC() does not throw"
+    0
+
+[[test]]
+fn test_time_clip_truncates_and_bounds() -> i32
+    assert same_number(time_clip(1.5), 1.0), "1.5 truncates to 1"
+    assert same_number(time_clip(-1.5), -1.0), "-1.5 truncates to -1"
+    assert same_number(time_clip(float_from_bits(NEG_ZERO_BITS)), 0.0), "-0 clips to +0"
+    assert same_number(time_clip(8.64e15), 8.64e15), "the largest time value is kept"
+    assert time_clip(8.64e15 + 1.0) != time_clip(8.64e15 + 1.0), "past it is NaN"
+    assert time_clip(nan()) != time_clip(nan()), "NaN stays NaN"
+    assert same_number(make_time(25.0, 61.0, 61.0, 1001.0), 93722001.0), "MakeTime carries"
+    assert make_day(1e300, 0.0, 1.0) != make_day(1e300, 0.0, 1.0), "a huge year is NaN"
+    assert same_number(make_day(1970.0, 0.0, 1.0), 0.0), "1970-01-01 is day 0"
+    assert same_number(make_day(1969.0, 12.0, 1.0), 0.0), "month 12 is next January"
+    assert same_number(make_date(1.0, 1.0), 86400001.0), "MakeDate is day * msPerDay + time"
+    assert make_date(nan(), 0.0) != make_date(nan(), 0.0), "MakeDate of NaN is NaN"
+    0
+
+[[test]]
+fn test_date_parts_floor_before_the_epoch() -> i32
+    match date_parts(-1.0)
+        Some(parts) =>
+            assert parts.year == 1969, "the year before the epoch"
+            assert parts.month == 11, "December is month 11"
+            assert parts.day == 31, "the last day"
+            assert parts.weekday == 3, "1969-12-31 was a Wednesday"
+            assert parts.hour == 23, "the last hour"
+            assert parts.millisecond == 999, "the last millisecond"
+        None =>
+            assert false, "-1 is a valid time value"
+    assert date_parts(8.64e15 + 1.0).is_none(), "past the range has no fields"
+    assert date_parts(nan()).is_none(), "NaN has no fields"
+    0
+
+[[test]]
+fn test_date_components_round_trip() -> i32
+    match date_parts(1709209845123.0)
+        Some(parts) =>
+            let components: [7]f64 = parts.components()
+            assert same_number(components[1], 1.0), "the month is 0-based"
+            assert same_number(time_from_components(@components), 1709209845123.0), "they round-trip"
+        None =>
+            assert false, "a valid time value has fields"
+    0
+
+# ============================================================================
+# Date.parse and the text forms
+# ============================================================================
+
+struct ParseCase
+    text: StrView
+    want: f64
+
+[[test]]
+fn test_date_parse_matches_node() -> i32
+    let cases: [17]ParseCase = [
+        ParseCase { text: "2020-02-29T12:34:56.789Z", want: 1582979696789.0 },
+        ParseCase { text: "2020", want: 1577836800000.0 },
+        ParseCase { text: "2020-06", want: 1590969600000.0 },
+        ParseCase { text: "+002020-06-01", want: 1590969600000.0 },
+        ParseCase { text: "-000001-01-01T00:00:00Z", want: -62198755200000.0 },
+        ParseCase { text: "-000000-01-01", want: nan() },
+        ParseCase { text: "2020-01-01T10:00+05:30", want: 1577853000000.0 },
+        ParseCase { text: "2020-01-01T10:00", want: 1577872800000.0 },
+        ParseCase { text: "2020-13-01", want: nan() },
+        ParseCase { text: "2020-02-30", want: nan() },
+        ParseCase { text: "2020-01-01T24:00:00Z", want: 1577923200000.0 },
+        ParseCase { text: "2020-01-01T24:00:01Z", want: nan() },
+        ParseCase { text: "x", want: nan() },
+        ParseCase { text: "2020-01-01T10:00:00.5Z", want: 1577872800500.0 },
+        ParseCase { text: "2020-01-01Z", want: nan() },
+        ParseCase { text: "Sun, 09 Sep 2001 01:46:40 GMT", want: BILLION_SECONDS_MS },
+        ParseCase { text: "+275760-09-13T00:00:00.001Z", want: nan() }
+    ]
+    for case in cases
+        assert same_number(date_parse_text(case.text), case.want), "Date.parse matches Node"
+    0
+
+struct IsoCase
+    time: f64
+    want: StrView
+
+[[test]]
+fn test_iso_string_matches_node() -> i32
+    let cases: [6]IsoCase = [
+        IsoCase { time: 0.0, want: "1970-01-01T00:00:00.000Z" },
+        IsoCase { time: -1.0, want: "1969-12-31T23:59:59.999Z" },
+        IsoCase { time: 8.64e15, want: "+275760-09-13T00:00:00.000Z" },
+        IsoCase { time: -8.64e15, want: "-271821-04-20T00:00:00.000Z" },
+        IsoCase { time: -62198755200000.0, want: "-000001-01-01T00:00:00.000Z" },
+        IsoCase { time: BILLION_SECONDS_MS, want: "2001-09-09T01:46:40.000Z" }
+    ]
+    for case in cases
+        match iso_string(case.time)
+            Some(text) =>
+                assert text.as_view().eq(case.want), "toISOString matches Node"
+            None =>
+                assert false, "a valid time value has ISO text"
+    assert iso_string(nan()).is_none(), "an invalid date has no ISO text"
+    0
+
+[[test]]
+fn test_date_text_forms_match_node() -> i32
+    let full: String = date_text(BILLION_SECONDS_MS, DateText.Full)
+    let want_full: StrView = "Sun Sep 09 2001 01:46:40 GMT+0000 (Coordinated Universal Time)"
+    assert full.as_view().eq(want_full), "toString"
+    let utc: String = date_text(BILLION_SECONDS_MS, DateText.Utc)
+    assert utc.as_view().eq("Sun, 09 Sep 2001 01:46:40 GMT"), "toUTCString"
+    let date_only: String = date_text(BILLION_SECONDS_MS, DateText.DateOnly)
+    assert date_only.as_view().eq("Sun Sep 09 2001"), "toDateString"
+    let time_only: String = date_text(BILLION_SECONDS_MS, DateText.TimeOnly)
+    let want_time: StrView = "01:46:40 GMT+0000 (Coordinated Universal Time)"
+    assert time_only.as_view().eq(want_time), "toTimeString"
+    let bc: String = date_text(-62198755200000.0, DateText.Utc)
+    assert bc.as_view().eq("Fri, 01 Jan -0001 00:00:00 GMT"), "a negative year keeps its sign"
+    let invalid: String = date_text(nan(), DateText.Full)
+    assert invalid.as_view().eq("Invalid Date"), "NaN is Invalid Date"
+    0
+
+# ============================================================================
+# The constructor, getters and setters
+# ============================================================================
+
+[[test]]
+fn test_date_constructor_matches_node() -> i32
+    var r: Realm = match realm()
+        Some(found) => found
+        None =>
+            assert false, "the realm installs"
+            return 1
+    let host: ClockHost = ClockHost { now: BILLION_SECONDS_MS }
+    let none: Vec<Value> = vec_new<Value>()
+    let now: Value = new_date(@&r, @host, @none)
+    assert same_number(time_of(@r, now), BILLION_SECONDS_MS), "new Date() reads the host clock"
+    match date_now(@host)
+        Ok(t) =>
+            assert same_number(t, BILLION_SECONDS_MS), "Date.now reads the host clock"
+        Err(_) =>
+            assert false, "the clock reads"
+    let numbers: [5]f64 = [1.5, -1.5, float_from_bits(NEG_ZERO_BITS), 8.64e15 + 1.0, 1e12]
+    let wants: [5]f64 = [1.0, -1.0, 0.0, nan(), BILLION_SECONDS_MS]
+    for k in 0..5
+        let date: Value = date_at(@&r, numbers[k])
+        assert same_number(time_of(@r, date), wants[k]), "new Date(number) matches Node"
+    var copy_args: Vec<Value> = vec_new<Value>()
+    copy_args.push(now)
+    let copy: Value = new_date(@&r, @host, @copy_args)
+    assert same_number(time_of(@r, copy), BILLION_SECONDS_MS), "new Date(date) copies it"
+    var text_args: Vec<Value> = vec_new<Value>()
+    match r.i.string_value("2020-01-01")
+        Ok(text) => text_args.push(text)
+        Err(_) =>
+            assert false, "the realm stores the text"
+    let parsed: Value = new_date(@&r, @host, @text_args)
+    assert same_number(time_of(@r, parsed), 1577836800000.0), "new Date(string) parses"
+    match date_parse(@&r.i, text_args[0])
+        Ok(t) =>
+            assert same_number(t, 1577836800000.0), "Date.parse reads a String value"
+        Err(_) =>
+            assert false, "Date.parse of a string does not throw"
+    var component_args: Vec<Value> = number_arg(2020.0)
+    component_args.push(Value.from_number(0.0))
+    let components: Value = new_date(@&r, @host, @component_args)
+    assert same_number(time_of(@r, components), 1577836800000.0), "new Date(y, m) is UTC"
+    0
+
+[[test]]
+fn test_date_reads_a_failing_host_clock_as_a_fault() -> i32
+    let host: BrokenClock = BrokenClock { reads: 0 }
+    match date_now(@host)
+        Ok(_) =>
+            assert false, "a broken clock is not a time"
+        Err(fault) =>
+            assert fault.name().eq("realm"), "the host's failure is the engine's"
+    0
+
+[[test]]
+fn test_date_call_is_the_now_string() -> i32
+    var r: Realm = match realm()
+        Some(found) => found
+        None =>
+            assert false, "the realm installs"
+            return 1
+    let host: ClockHost = ClockHost { now: BILLION_SECONDS_MS }
+    match date_call(@&r.i, @host)
+        Ok(value) =>
+            let text: String = text_of(@r, value)
+            let want: StrView = "Sun Sep 09 2001 01:46:40 GMT+0000 (Coordinated Universal Time)"
+            assert text.as_view().eq(want), "Date() is toString of now"
+        Err(_) =>
+            assert false, "Date() does not throw"
+    0
+
+struct GetCase
+    field: DateField
+    want: f64
+
+[[test]]
+fn test_date_getters_match_node() -> i32
+    var r: Realm = match realm()
+        Some(found) => found
+        None =>
+            assert false, "the realm installs"
+            return 1
+    let date: Value = date_at(@&r, 1709209845123.0)
+    let cases: [8]GetCase = [
+        GetCase { field: DateField.FullYear, want: 2024.0 },
+        GetCase { field: DateField.Month, want: 1.0 },
+        GetCase { field: DateField.DayOfMonth, want: 29.0 },
+        GetCase { field: DateField.Weekday, want: 4.0 },
+        GetCase { field: DateField.Hours, want: 12.0 },
+        GetCase { field: DateField.Minutes, want: 30.0 },
+        GetCase { field: DateField.Seconds, want: 45.0 },
+        GetCase { field: DateField.Milliseconds, want: 123.0 }
+    ]
+    for case in cases
+        match r.globals.date().get(date, case.field)
+            Ok(got) =>
+                assert same_number(got, case.want), "the getter matches Node"
+            Err(_) =>
+                assert false, "a Date's getter does not throw"
+    let sunday: Value = date_at(@&r, BILLION_SECONDS_MS)
+    match r.globals.date().get(sunday, DateField.Weekday)
+        Ok(got) =>
+            assert same_number(got, 0.0), "Sunday is day 0"
+        Err(_) =>
+            assert false, "a Date's getter does not throw"
+    let before_epoch: Value = date_at(@&r, -1.0)
+    match r.globals.date().get(before_epoch, DateField.Milliseconds)
+        Ok(got) =>
+            assert same_number(got, 999.0), "a negative time value floors"
+        Err(_) =>
+            assert false, "a Date's getter does not throw"
+    let invalid: Value = date_at(@&r, nan())
+    match r.globals.date().get(invalid, DateField.FullYear)
+        Ok(got) =>
+            assert got != got, "an invalid date's field is NaN"
+        Err(_) =>
+            assert false, "an invalid Date's getter does not throw"
+    match r.globals.date().timezone_offset(date)
+        Ok(got) =>
+            assert same_number(got, 0.0), "local time is UTC"
+        Err(_) =>
+            assert false, "getTimezoneOffset does not throw"
+    match r.globals.date().timezone_offset(invalid)
+        Ok(got) =>
+            assert got != got, "an invalid date's offset is NaN"
+        Err(_) =>
+            assert false, "getTimezoneOffset does not throw"
+    0
+
+[[test]]
+fn test_date_methods_refuse_a_non_date_receiver() -> i32
+    var r: Realm = match realm()
+        Some(found) => found
+        None =>
+            assert false, "the realm installs"
+            return 1
+    let plain: Value = Value.from_number(0.0)
+    match r.globals.date().get(plain, DateField.FullYear)
+        Ok(_) =>
+            assert false, "a Number is not a Date"
+        Err(fault) =>
+            assert fault.name().eq("TypeError"), "the receiver check is a TypeError"
+    let object: Value = Value.from_object(r.globals.date().prototype())
+    match r.globals.date().value_of(object)
+        Ok(_) =>
+            assert false, "Date.prototype is not a Date"
+        Err(fault) =>
+            assert fault.name().eq("TypeError"), "the receiver check is a TypeError"
+    0
+
+struct SetCase
+    start: f64
+    setter: DateSetter
+    args: [4]f64
+    count: i64
+    want: f64
+
+[[test]]
+fn test_date_setters_match_node() -> i32
+    var r: Realm = match realm()
+        Some(found) => found
+        None =>
+            assert false, "the realm installs"
+            return 1
+    let cases: [6]SetCase = [
+        SetCase {
+            start: BILLION_SECONDS_MS, setter: DateSetter.Month,
+            args: [13.0, 0.0, 0.0, 0.0], count: 1, want: 1013219200000.0
+        },
+        SetCase {
+            start: BILLION_SECONDS_MS, setter: DateSetter.FullYear,
+            args: [2001.0, 1.0, 29.0, 0.0], count: 3, want: 983411200000.0
+        },
+        SetCase {
+            start: nan(), setter: DateSetter.FullYear,
+            args: [2001.0, 0.0, 0.0, 0.0], count: 1, want: 978307200000.0
+        },
+        SetCase {
+            start: nan(), setter: DateSetter.Hours,
+            args: [1.0, 0.0, 0.0, 0.0], count: 1, want: nan()
+        },
+        SetCase {
+            start: BILLION_SECONDS_MS, setter: DateSetter.Hours,
+            args: [25.0, 61.0, 61.0, 1001.0], count: 4, want: 1000087322001.0
+        },
+        SetCase {
+            start: BILLION_SECONDS_MS, setter: DateSetter.Milliseconds,
+            args: [0.0, 0.0, 0.0, 0.0], count: 0, want: nan()
+        }
+    ]
+    for case in cases
+        let date: Value = date_at(@&r, case.start)
+        var args: Vec<Value> = vec_new<Value>()
+        for k in 0..case.count
+            args.push(Value.from_number(case.args[k]))
+        match date_set(@&r.i, r.globals.date_mut(), date, case.setter, span_from_vec(@args))
+            Ok(got) =>
+                assert same_number(got, case.want), "the setter returns Node's time value"
+            Err(_) =>
+                assert false, "a Date's setter does not throw"
+        assert same_number(time_of(@r, date), case.want), "the setter stores Node's time value"
+    let date: Value = date_at(@&r, 0.0)
+    let time_args: Vec<Value> = number_arg(-1.5)
+    match date_set_time(@&r.i, r.globals.date_mut(), date, span_from_vec(@time_args))
+        Ok(got) =>
+            assert same_number(got, -1.0), "setTime clips its argument"
+        Err(_) =>
+            assert false, "setTime does not throw"
+    0
+
+[[test]]
+fn test_date_iso_and_json_text() -> i32
+    var r: Realm = match realm()
+        Some(found) => found
+        None =>
+            assert false, "the realm installs"
+            return 1
+    let date: Value = date_at(@&r, BILLION_SECONDS_MS)
+    match date_to_iso_string(@&r.i, r.globals.date(), date)
+        Ok(value) =>
+            let text: String = text_of(@r, value)
+            assert text.as_view().eq("2001-09-09T01:46:40.000Z"), "toISOString matches Node"
+        Err(_) =>
+            assert false, "a valid Date has ISO text"
+    match date_to_json(@&r.i, r.globals.date(), date)
+        Ok(value) =>
+            let text: String = text_of(@r, value)
+            assert text.as_view().eq("2001-09-09T01:46:40.000Z"), "toJSON is the ISO text"
+        Err(_) =>
+            assert false, "toJSON does not throw"
+    match date_to_string(@&r.i, r.globals.date(), date, DateText.Utc)
+        Ok(value) =>
+            let text: String = text_of(@r, value)
+            assert text.as_view().eq("Sun, 09 Sep 2001 01:46:40 GMT"), "toUTCString matches Node"
+        Err(_) =>
+            assert false, "toUTCString does not throw"
+    let invalid: Value = date_at(@&r, nan())
+    match date_to_iso_string(@&r.i, r.globals.date(), invalid)
+        Ok(_) =>
+            assert false, "an invalid Date has no ISO text"
+        Err(fault) =>
+            assert fault.name().eq("RangeError"), "toISOString of NaN is a RangeError"
+    match date_to_json(@&r.i, r.globals.date(), invalid)
+        Ok(value) =>
+            assert value.tag == ValueTag.Null, "toJSON of an invalid Date is null"
+        Err(_) =>
+            assert false, "toJSON does not throw"
+    0
