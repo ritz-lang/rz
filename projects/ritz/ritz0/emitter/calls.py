@@ -109,7 +109,7 @@ class CallEmitter:
                 ritz_type = resolve_alias_in(self.ritz_types[fname], self.type_aliases)
                 if isinstance(ritz_type, rast.FnType):
                     if not self._ret_is_a_value(ritz_type.ret):   # AGAST #2260, #3286
-                        self._reject_procedure_value(call, fname)
+                        self._resolved_to_procedure(call, fname)
                     self._check_fn_type_arity(call, fname, ritz_type)
                     # This is a function pointer - indirect call
                     # Get the function pointer value

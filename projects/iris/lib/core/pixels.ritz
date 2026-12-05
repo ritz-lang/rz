@@ -1,0 +1,169 @@
+# iris.core pixels: boxes of physical pixels, and the RGBA buffer a surface
+# lends Iris to paint into. Iris never owns a surface's pixels: prismd (or a
+# test) owns them and lends a view for one frame.
+import ritzlib.math.round { ceil, floor }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+
+import iris.core.color { Color }
+import iris.core.geom { Rect }
+
+pub const RGBA_BYTES: i64 = 4
+
+# A box of physical pixels, half-open: columns x0..x1, rows y0..y1. Empty
+# when either span is.
+pub struct PixelRect
+    x0: i64
+    y0: i64
+    x1: i64
+    y1: i64
+
+impl PixelRect
+    # Columns `x0..x1`, rows `y0..y1`.
+    pub fn new(x0: i64, y0: i64, x1: i64, y1: i64) -> PixelRect
+        PixelRect { x0: x0, y0: y0, x1: x1, y1: y1 }
+
+    # The physical pixels `r` touches at `scale`: edges round outward, so a
+    # damage box always covers every pixel the rect can change.
+    pub fn covering(r: @Rect, scale: f32) -> PixelRect
+        let s: f64 = scale as f64
+        PixelRect {
+            x0: floor(r.x as f64 * s) as i64,
+            y0: floor(r.y as f64 * s) as i64,
+            x1: ceil((r.x + r.width) as f64 * s) as i64,
+            y1: ceil((r.y + r.height) as f64 * s) as i64
+        }
+
+    # The physical pixels whose centres lie inside `r` at `scale`. Fills use
+    # this, so two rects that share an edge never paint the same pixel.
+    pub fn inside(r: @Rect, scale: f32) -> PixelRect
+        let s: f64 = scale as f64
+        PixelRect {
+            x0: first_pixel_at(r.x as f64 * s),
+            y0: first_pixel_at(r.y as f64 * s),
+            x1: first_pixel_at((r.x + r.width) as f64 * s),
+            y1: first_pixel_at((r.y + r.height) as f64 * s)
+        }
+
+    # No pixels.
+    pub fn empty() -> PixelRect
+        PixelRect { x0: 0, y0: 0, x1: 0, y1: 0 }
+
+    # True when the box holds no pixel.
+    pub fn is_empty(self: @PixelRect) -> bool
+        self.x1 <= self.x0 or self.y1 <= self.y0
+
+    # Columns across; 0 when empty.
+    pub fn width(self: @PixelRect) -> i64
+        if self.is_empty() then 0 else self.x1 - self.x0
+
+    # Rows down; 0 when empty.
+    pub fn height(self: @PixelRect) -> i64
+        if self.is_empty() then 0 else self.y1 - self.y0
+
+    # True when both hold the same pixels: every empty box is equal.
+    pub fn eq(self: @PixelRect, other: @PixelRect) -> bool
+        if self.is_empty() and other.is_empty()
+            return true
+        let same_start: bool = self.x0 == other.x0 and self.y0 == other.y0
+        same_start and self.x1 == other.x1 and self.y1 == other.y1
+
+    # The pixels in both boxes; empty when they don't meet.
+    pub fn intersect(self: @PixelRect, other: @PixelRect) -> PixelRect
+        PixelRect {
+            x0: max_i64(self.x0, other.x0),
+            y0: max_i64(self.y0, other.y0),
+            x1: min_i64(self.x1, other.x1),
+            y1: min_i64(self.y1, other.y1)
+        }
+
+    # The smallest box holding both; an empty box adds nothing.
+    pub fn union(self: @PixelRect, other: @PixelRect) -> PixelRect
+        if self.is_empty()
+            return *other
+        if other.is_empty()
+            return *self
+        PixelRect {
+            x0: min_i64(self.x0, other.x0),
+            y0: min_i64(self.y0, other.y0),
+            x1: max_i64(self.x1, other.x1),
+            y1: max_i64(self.y1, other.y1)
+        }
+
+    # True when the boxes share a pixel.
+    pub fn overlaps(self: @PixelRect, other: @PixelRect) -> bool
+        not self.intersect(other).is_empty()
+
+fn min_i64(a: i64, b: i64) -> i64
+    if a < b then a else b
+
+fn max_i64(a: i64, b: i64) -> i64
+    if a > b then a else b
+
+# The first pixel whose centre is at or past `edge`.
+fn first_pixel_at(edge: f64) -> i64
+    ceil(edge - 0.5) as i64
+
+# Why a buffer can't be painted into.
+pub enum PixelsError
+    BadSize                     # a side is not positive, or the scale is not
+    TooSmall                    # fewer bytes than width * height * 4
+
+# `width` x `height` premultiplied RGBA8 pixels, rows top to bottom with no
+# padding, painted at `scale` physical pixels per logical pixel. The bytes
+# belong to the lender and must outlive the buffer.
+pub struct PixelBuffer
+    bytes: [u8]
+    width: i64
+    height: i64
+    scale: f32
+
+impl PixelBuffer
+    # Lends `bytes` as a `width` x `height` surface at `scale`. BadSize when a
+    # side or the scale is not positive; TooSmall when `bytes` is short.
+    pub fn lend(
+        bytes: [u8],
+        width: i64,
+        height: i64,
+        scale: f32
+    ) -> Result<PixelBuffer, PixelsError>
+        if width <= 0 or height <= 0 or not (scale > 0.0)
+            return Err(PixelsError.BadSize)
+        if bytes.len / RGBA_BYTES / width < height
+            return Err(PixelsError.TooSmall)
+        Ok(PixelBuffer { bytes: bytes, width: width, height: height, scale: scale })
+
+    # The whole surface.
+    pub fn area(self: @PixelBuffer) -> PixelRect
+        PixelRect.new(0, 0, self.width, self.height)
+
+    # Pixel (x, y)'s four bytes. The caller keeps (x, y) inside `area()`.
+    pub fn at(self: @PixelBuffer, x: i64, y: i64) -> [u8]
+        let i: i64 = (y * self.width + x) * RGBA_BYTES
+        self.bytes[i..(i + RGBA_BYTES)]
+
+    # The colour at (x, y), or None outside the surface.
+    pub fn pixel(self: @PixelBuffer, x: i64, y: i64) -> Option<Color>
+        if x < 0 or y < 0 or x >= self.width or y >= self.height
+            return None
+        let p: [u8] = self.at(x, y)
+        Some(Color { r: p[0], g: p[1], b: p[2], a: p[3] })
+
+    # Composites `c` over every pixel of `r` that lies on the surface.
+    pub fn fill(self: @&PixelBuffer, r: @PixelRect, c: Color)
+        let box: PixelRect = r.intersect(@self.area())
+        if box.is_empty()
+            return
+        for y in box.y0..box.y1
+            for x in box.x0..box.x1
+                c.blend_over(self.at(x, y))
+
+    # Makes every pixel of `r` transparent.
+    pub fn clear(self: @&PixelBuffer, r: @PixelRect)
+        let box: PixelRect = r.intersect(@self.area())
+        if box.is_empty()
+            return
+        for y in box.y0..box.y1
+            let row: i64 = (y * self.width + box.x0) * RGBA_BYTES
+            self.bytes[row..(row + box.width() * RGBA_BYTES)].zero()

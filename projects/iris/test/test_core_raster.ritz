@@ -1,0 +1,240 @@
+# test/test_core_raster.ritz - a paint list rasterised into a lent buffer:
+# each operation's pixels, scale, clipping to damage, and that repainting
+# only the damage gives the same pixels as repainting everything.
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.string { string_from }
+
+import imaging.image { Image }
+import iris.core.color { Color }
+import iris.core.geom { Rect }
+import iris.core.paint { Damage, PaintKey, PaintList, PaintOp }
+import iris.core.pixels { PixelBuffer, PixelRect, PixelsError, RGBA_BYTES }
+import iris.core.raster { rasterize }
+import iris.core.theme { Radius, Surface, Theme, Tone, TypeRole }
+import test.support.scene { BarGlyphs, SCENE_H, SCENE_W, icons, rect, scene }
+
+# A lent buffer over `bytes`; fails the test when it does not lend.
+[[test_helper]]
+fn lent(bytes: [u8], width: i64, height: i64, scale: f32) -> PixelBuffer
+    match PixelBuffer.lend(bytes, width, height, scale)
+        Ok(buf) => buf
+        Err(_) =>
+            assert false, "the buffer lends"
+            PixelBuffer { bytes: bytes, width: 0, height: 0, scale: 1.0 }
+
+# `list` painted whole into a fresh `w` x `h` buffer at `scale`.
+fn painted(list: @PaintList, w: i64, h: i64, scale: f32) -> Vec<u8>
+    var bytes: Vec<u8> = vec_zeroed<u8>(w * h * RGBA_BYTES)
+    var out: PixelBuffer = lent(bytes[0..bytes.len()], w, h, scale)
+    var glyphs: BarGlyphs = BarGlyphs.new()
+    let images: Vec<Image> = icons()
+    rasterize(list, @Theme.default(), images[0..images.len()], @&glyphs, @Damage.whole(w, h), @&out)
+    bytes
+
+[[test_helper]]
+fn pixel_is(buf: @PixelBuffer, x: i64, y: i64, want: Color)
+    match buf.pixel(x, y)
+        Some(c) =>
+            assert c.r == want.r
+            assert c.g == want.g
+            assert c.b == want.b
+            assert c.a == want.a
+        None =>
+            assert false, "the pixel is on the surface"
+
+fn same(a: [u8], b: [u8]) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if a[i] != b[i]
+            return false
+    true
+
+# The error `PixelBuffer.lend` refuses with; fails the test when it lends.
+[[test_helper]]
+fn refused(bytes: [u8], width: i64, height: i64, scale: f32) -> PixelsError
+    match PixelBuffer.lend(bytes, width, height, scale)
+        Ok(_) =>
+            assert false, "the buffer is refused"
+            PixelsError.BadSize
+        Err(e) => e
+
+[[test]]
+fn test_lend_refuses_a_short_buffer_and_a_bad_size() -> i32
+    var bytes: Vec<u8> = vec_zeroed<u8>(15)
+    assert refused(bytes[0..15], 2, 2, 1.0) == PixelsError.TooSmall, "15 bytes can't hold 2x2"
+    assert refused(bytes[0..15], 0, 2, 1.0) == PixelsError.BadSize, "a zero width"
+    assert refused(bytes[0..15], 1, 1, 0.0) == PixelsError.BadSize, "a zero scale"
+    assert refused(bytes[0..15], 1, 4, 1.0) == PixelsError.TooSmall, "one pixel short"
+    0
+
+[[test]]
+fn test_fill_covers_its_box_scaled() -> i32
+    var list: PaintList = PaintList.new()
+    list.push(PaintKey.new(1), rect(1.0, 1.0, 2.0, 1.0), PaintOp.Fill(Surface.Selected))
+    var bytes: Vec<u8> = painted(@list, 8, 4, 2.0)
+    let buf: PixelBuffer = lent(bytes[0..bytes.len()], 8, 4, 2.0)
+    let sel: Color = Theme.default().surface(Surface.Selected)
+    pixel_is(@buf, 2, 2, sel)
+    pixel_is(@buf, 5, 3, sel)
+    pixel_is(@buf, 1, 2, Color.transparent())
+    pixel_is(@buf, 6, 2, Color.transparent())
+    pixel_is(@buf, 2, 1, Color.transparent())
+    0
+
+[[test]]
+fn test_rounded_fill_clears_corners_and_fills_middle() -> i32
+    var list: PaintList = PaintList.new()
+    let rounded: PaintOp = PaintOp.RoundedFill(Surface.Selected, Radius.M)
+    list.push(PaintKey.new(1), rect(0.0, 0.0, 32.0, 16.0), rounded)
+    var bytes: Vec<u8> = painted(@list, 32, 16, 1.0)
+    let buf: PixelBuffer = lent(bytes[0..bytes.len()], 32, 16, 1.0)
+    pixel_is(@buf, 0, 0, Color.transparent())
+    pixel_is(@buf, 31, 15, Color.transparent())
+    pixel_is(@buf, 16, 8, Theme.default().surface(Surface.Selected))
+    pixel_is(@buf, 16, 0, Theme.default().surface(Surface.Selected))
+    pixel_is(@buf, 0, 8, Theme.default().surface(Surface.Selected))
+    match buf.pixel(1, 1)
+        Some(c) =>
+            assert c.a > 0 and c.a < 255, "an edge pixel is partly covered"
+        None =>
+            assert false, "on the surface"
+    0
+
+[[test]]
+fn test_border_is_inside_the_box_and_scales() -> i32
+    var list: PaintList = PaintList.new()
+    list.push(PaintKey.new(1), rect(0.0, 0.0, 4.0, 4.0), PaintOp.Border(Tone.Accent, 1.0))
+    var bytes: Vec<u8> = painted(@list, 8, 8, 2.0)
+    let buf: PixelBuffer = lent(bytes[0..bytes.len()], 8, 8, 2.0)
+    let ink: Color = Theme.default().tone(Tone.Accent)
+    pixel_is(@buf, 0, 0, ink)
+    pixel_is(@buf, 1, 1, ink)
+    pixel_is(@buf, 7, 4, ink)
+    pixel_is(@buf, 2, 2, Color.transparent())
+    pixel_is(@buf, 5, 5, Color.transparent())
+    0
+
+[[test]]
+fn test_text_draws_glyphs_at_the_physical_size() -> i32
+    var list: PaintList = PaintList.new()
+    let ab: PaintOp = PaintOp.Text(string_from("ab"), Tone.Strong, TypeRole.Small)
+    list.push(PaintKey.new(1), rect(0.0, 0.0, 40.0, 20.0), ab)
+    var bytes: Vec<u8> = painted(@list, 80, 40, 2.0)
+    let buf: PixelBuffer = lent(bytes[0..bytes.len()], 80, 40, 2.0)
+    let ink: Color = Theme.default().tone(Tone.Strong)
+    # Small is 12 logical px: 24 physical, so each bar is 12 wide and 24 tall.
+    pixel_is(@buf, 0, 0, ink)
+    pixel_is(@buf, 11, 23, ink)
+    pixel_is(@buf, 12, 0, Color.transparent())
+    pixel_is(@buf, 24, 0, ink)
+    pixel_is(@buf, 0, 24, Color.transparent())
+    0
+
+[[test]]
+fn test_text_is_clipped_to_its_box() -> i32
+    var list: PaintList = PaintList.new()
+    let ab: PaintOp = PaintOp.Text(string_from("ab"), Tone.Strong, TypeRole.Small)
+    list.push(PaintKey.new(1), rect(0.0, 0.0, 8.0, 20.0), ab)
+    var bytes: Vec<u8> = painted(@list, 40, 20, 1.0)
+    let buf: PixelBuffer = lent(bytes[0..bytes.len()], 40, 20, 1.0)
+    pixel_is(@buf, 5, 0, Theme.default().tone(Tone.Strong))
+    pixel_is(@buf, 12, 0, Color.transparent())
+    0
+
+[[test]]
+fn test_image_is_scaled_by_nearest_pixel_and_premultiplied() -> i32
+    var list: PaintList = PaintList.new()
+    list.push(PaintKey.new(1), rect(0.0, 0.0, 4.0, 4.0), PaintOp.Image(0))
+    list.push(PaintKey.new(2), rect(4.0, 0.0, 4.0, 4.0), PaintOp.Image(7))
+    var bytes: Vec<u8> = painted(@list, 8, 4, 1.0)
+    let buf: PixelBuffer = lent(bytes[0..bytes.len()], 8, 4, 1.0)
+    pixel_is(@buf, 0, 0, Color.hex(0xFF0000))
+    pixel_is(@buf, 3, 1, Color.hex(0x00FF00))
+    pixel_is(@buf, 1, 3, Color.hex(0x0000FF))
+    pixel_is(@buf, 3, 3, Color.rgba(255, 255, 255, 128))
+    pixel_is(@buf, 5, 1, Color.transparent())
+    0
+
+fn paint_checker(out: @&PixelBuffer, box: PixelRect, clip: PixelRect)
+    out.fill(@clip, Color.hex(0x123456))
+
+[[test]]
+fn test_canvas_paints_only_inside_its_clip() -> i32
+    var list: PaintList = PaintList.new()
+    list.push(PaintKey.new(1), rect(0.0, 0.0, 8.0, 8.0), PaintOp.Canvas(paint_checker, 1))
+    var bytes: Vec<u8> = vec_zeroed<u8>(8 * 8 * RGBA_BYTES)
+    var out: PixelBuffer = lent(bytes[0..bytes.len()], 8, 8, 1.0)
+    var glyphs: BarGlyphs = BarGlyphs.new()
+    var dmg: Damage = Damage.none()
+    dmg.add(PixelRect.new(0, 0, 4, 4))
+    let images: Vec<Image> = icons()
+    rasterize(@list, @Theme.default(), images[0..images.len()], @&glyphs, @dmg, @&out)
+    pixel_is(@out, 3, 3, Color.hex(0x123456))
+    pixel_is(@out, 4, 4, Color.transparent())
+    0
+
+[[test]]
+fn test_semitransparent_surface_composites_over_what_is_below() -> i32
+    var list: PaintList = PaintList.new()
+    list.push(PaintKey.new(1), rect(0.0, 0.0, 2.0, 2.0), PaintOp.Fill(Surface.Selected))
+    list.push(PaintKey.new(2), rect(0.0, 0.0, 1.0, 2.0), PaintOp.Fill(Surface.Overlay))
+    var bytes: Vec<u8> = painted(@list, 2, 2, 1.0)
+    let buf: PixelBuffer = lent(bytes[0..bytes.len()], 2, 2, 1.0)
+    var want: Vec<u8> = vec_zeroed<u8>(4)
+    Theme.default().surface(Surface.Selected).blend_over(want[0..4])
+    Theme.default().surface(Surface.Overlay).blend_over(want[0..4])
+    pixel_is(@buf, 0, 0, Color { r: want[0], g: want[1], b: want[2], a: want[3] })
+    0
+
+# Paints `before` whole, then `after` inside its damage since `before` only, and
+# checks the buffer is what painting `after` whole gives.
+[[test_helper]]
+fn repaint_matches_full_paint(before: @PaintList, after: @PaintList, scale: f32)
+    let w: i64 = SCENE_W * scale as i64
+    let h: i64 = SCENE_H * scale as i64
+    var bytes: Vec<u8> = painted(before, w, h, scale)
+    var out: PixelBuffer = lent(bytes[0..bytes.len()], w, h, scale)
+    var glyphs: BarGlyphs = BarGlyphs.new()
+    let images: Vec<Image> = icons()
+    let dmg: Damage = after.damage_since(before, scale)
+    rasterize(after, @Theme.default(), images[0..images.len()], @&glyphs, @dmg, @&out)
+    let full: Vec<u8> = painted(after, w, h, scale)
+    let repainted: [u8] = bytes[0..bytes.len()]
+    assert same(repainted, full[0..full.len()]), "a damage repaint equals a full repaint"
+
+[[test]]
+fn test_damage_repaint_equals_full_repaint() -> i32
+    let typed: PaintList = scene("fi", 0)
+    let typed_more: PaintList = scene("fil", 0)
+    let moved: PaintList = scene("fi", 1)
+    repaint_matches_full_paint(@typed, @typed_more, 1.0)
+    repaint_matches_full_paint(@typed, @typed_more, 2.0)
+    repaint_matches_full_paint(@typed, @moved, 1.0)
+    repaint_matches_full_paint(@typed, @moved, 2.0)
+    repaint_matches_full_paint(@typed_more, @typed, 1.0)
+    0
+
+[[test]]
+fn test_damage_repaint_touches_nothing_outside_the_damage() -> i32
+    let before: PaintList = scene("fi", 0)
+    let after: PaintList = scene("fil", 0)
+    var bytes: Vec<u8> = vec_zeroed<u8>(SCENE_W * SCENE_H * RGBA_BYTES)
+    var out: PixelBuffer = lent(bytes[0..bytes.len()], SCENE_W, SCENE_H, 1.0)
+    var glyphs: BarGlyphs = BarGlyphs.new()
+    let images: Vec<Image> = icons()
+    let dmg: Damage = after.damage_since(@before, 1.0)
+    rasterize(@after, @Theme.default(), images[0..images.len()], @&glyphs, @dmg, @&out)
+    pixel_is(@out, 30, 50, Color.transparent())
+    pixel_is(@out, 0, 0, Color.transparent())
+    assert glyphs.asked == 3, "only the field's text is shaped"
+    0
+
+[[test]]
+fn test_damage_repaint_clears_a_dropped_node() -> i32
+    var shown: PaintList = PaintList.new()
+    shown.push(PaintKey.new(1), rect(4.0, 4.0, 8.0, 8.0), PaintOp.Fill(Surface.Selected))
+    let gone: PaintList = PaintList.new()
+    repaint_matches_full_paint(@shown, @gone, 1.0)
+    repaint_matches_full_paint(@shown, @gone, 2.0)
+    0

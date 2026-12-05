@@ -42,6 +42,7 @@ from monomorph_core import (  # noqa: F401 -- re-exported: monomorph's public na
 from monomorph_infer import MonoInferMixin
 from trait_bounds import TraitImpls, bound_error, type_name
 from instance_site import InstanceSite
+from move_state import MoveTypes
 from monomorph_rewrite import MonoRewriteMixin
 
 
@@ -190,6 +191,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
     def monomorphize(self, module: rast.Module) -> rast.Module:
         """Monomorphize a module, returning a new module with generics specialized."""
         self._typed = typed_of(module)
+        self._moves = MoveTypes(module)
 
         # Phase 0: Collect trait implementations for bound checking
         self.trait_impls = TraitImpls(module.items)
@@ -601,7 +603,11 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         # Check if it's a Vec<T> type
         if var_type.name == 'Vec' and var_type.args:
             self._site_span = expr.span
-            self._want_method(var_type, 'slice')
+            # A move-only T has no copy to make: its slice is only ever a
+            # view in a Span slot, which needs no Vec<T>.slice, and the
+            # instance would fail the move check on `*(data + i)`.
+            if not self._moves.is_move_only(var_type.args[0]):
+                self._want_method(var_type, 'slice')
             self._want_method(var_type, 'len')
 
     def _note_tuple_lit_let(self, stmt) -> None:

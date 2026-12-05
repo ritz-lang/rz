@@ -1,0 +1,231 @@
+# iris.core paint: the paint list a frame's nodes produce, and the damage
+# between two frames' lists (docs/DESIGN.md §6.2). Paint walks the laid-out
+# tree into a PaintList; iris.core.raster turns the list into pixels;
+# `damage_since` compares this frame's list with the last one, so only what
+# changed is repainted and sent.
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.hashmap { HashMapI64, hashmap_i64_with_cap }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+
+import iris.core.geom { Rect }
+import iris.core.pixels { PixelBuffer, PixelRect }
+import iris.core.theme { Radius, Surface, Tone, TypeRole }
+
+# A node's identity across frames, as the diff matched it.
+pub struct PaintKey
+    raw: u64
+
+impl PaintKey
+    # The key `raw`: any value that stays with one node from frame to frame.
+    pub fn new(raw: u64) -> PaintKey
+        PaintKey { raw: raw }
+
+    # True when both name the same node.
+    pub fn eq(self: PaintKey, other: PaintKey) -> bool
+        self.raw == other.raw
+
+    # The id's bits as a map key.
+    fn key(self: PaintKey) -> i64
+        self.raw as i64
+
+# How a `canvas` leaf paints its own pixels: given the buffer it paints into
+# and its box there and the part of that box it may write, in physical pixels.
+pub type CanvasFn = fn(@&PixelBuffer, PixelRect, PixelRect)
+
+# One drawing operation, in the node's box.
+pub enum PaintOp
+    Fill(Surface)
+    RoundedFill(Surface, Radius)
+    Border(Tone, f32)           # a stroke this many logical px wide, inside the box
+    Text(String, Tone, TypeRole)    # one line, its baseline the face's ascent below the box top
+    Image(i64)                  # an index into the images the raster is given
+    Canvas(CanvasFn, u64)       # the leaf's painter, and a revision bumped when its pixels change
+    FocusRing
+
+impl PaintOp
+    # True when both draw the same thing.
+    pub fn eq(self: @PaintOp, other: @PaintOp) -> bool
+        match *self
+            PaintOp.Fill(s) =>
+                match *other
+                    PaintOp.Fill(t) => s == t
+                    _ => false
+            PaintOp.RoundedFill(s, r) =>
+                match *other
+                    PaintOp.RoundedFill(t, q) => s == t and r == q
+                    _ => false
+            PaintOp.Border(tone, w) =>
+                match *other
+                    PaintOp.Border(t, v) => tone == t and w == v
+                    _ => false
+            PaintOp.Text(text, tone, role) =>
+                match *other
+                    PaintOp.Text(t, u, v) =>
+                        text.as_view().eq(t.as_view()) and tone == u and role == v
+                    _ => false
+            PaintOp.Image(i) =>
+                match *other
+                    PaintOp.Image(j) => i == j
+                    _ => false
+            PaintOp.Canvas(f, rev) =>
+                match *other
+                    PaintOp.Canvas(g, r) => f == g and rev == r
+                    _ => false
+            PaintOp.FocusRing =>
+                match *other
+                    PaintOp.FocusRing => true
+                    _ => false
+
+# One operation, the node that painted it and the box it paints in.
+pub struct PaintItem
+    node: PaintKey
+    bounds: Rect
+    op: PaintOp
+
+impl PaintItem
+    # True when both are the same node's same drawing in the same box.
+    pub fn eq(self: @PaintItem, other: @PaintItem) -> bool
+        self.node.eq(other.node) and self.bounds.eq(@other.bounds) and self.op.eq(@other.op)
+
+# A frame's drawing, back to front. A node's items need not be adjacent: a
+# container's border follows its children.
+pub struct PaintList
+    items: Vec<PaintItem>
+
+impl PaintList
+    # An empty list: a frame that draws nothing.
+    pub fn new() -> PaintList
+        PaintList { items: vec_new<PaintItem>() }
+
+    # Appends `op`, drawn by `node` in `bounds`, above everything before it.
+    pub fn push(self: @&PaintList, node: PaintKey, bounds: Rect, op: PaintOp)
+        self.items.push(PaintItem { node: node, bounds: bounds, op: op })
+
+    # How many items the list holds.
+    pub fn len(self: @PaintList) -> i64
+        self.items.len()
+
+    # Item `i`. The caller keeps `i` in 0..len().
+    pub fn get(self: @PaintList, i: i64) -> @PaintItem
+        @self.items[i]
+
+    # The pixels that differ between painting `before` and painting this list
+    # at `scale`. An item is matched by its node and its place among that
+    # node's items; a matched item that is unchanged adds nothing, a changed
+    # one adds its old and new boxes, and an unmatched one its own box.
+    pub fn damage_since(self: @PaintList, before: @PaintList, scale: f32) -> Damage
+        let old: NodeChains = NodeChains.of(before)
+        let new: NodeChains = NodeChains.of(self)
+        var d: Damage = Damage.none()
+        for i in 0..self.len()
+            let item: @PaintItem = self.get(i)
+            match old.nth(item.node, new.ordinal[i])
+                Some(j) =>
+                    let was: @PaintItem = before.get(j)
+                    if not was.eq(item)
+                        d.add(PixelRect.covering(@was.bounds, scale))
+                        d.add(PixelRect.covering(@item.bounds, scale))
+                None =>
+                    d.add(PixelRect.covering(@item.bounds, scale))
+        for i in 0..before.len()
+            let gone: @PaintItem = before.get(i)
+            match new.nth(gone.node, old.ordinal[i])
+                Some(_) => pass
+                None => d.add(PixelRect.covering(@gone.bounds, scale))
+        d
+
+# Each node's items in one list, in paint order, so a frame's item can be
+# matched with the last frame's in constant time per item.
+struct NodeChains
+    first: HashMapI64           # node -> index of its first item
+    next: Vec<Option<i64>>      # item -> index of the same node's next item
+    ordinal: Vec<i64>           # item -> how many of its node's items come before it
+
+impl NodeChains
+    fn of(list: @PaintList) -> NodeChains
+        let n: i64 = list.len()
+        var first: HashMapI64 = hashmap_i64_with_cap(n)
+        var last: HashMapI64 = hashmap_i64_with_cap(n)
+        var count: HashMapI64 = hashmap_i64_with_cap(n)
+        var next: Vec<Option<i64>> = vec_with_cap<Option<i64>>(n)
+        var ordinal: Vec<i64> = vec_with_cap<i64>(n)
+        for i in 0..n
+            let key: i64 = list.get(i).node.key()
+            next.push(None)
+            match last.get(key)
+                Some(prev) => next[prev] = Some(i)
+                None => first.insert(key, i)
+            last.insert(key, i)
+            let seen: i64 = count.get(key).unwrap_or(0)
+            ordinal.push(seen)
+            count.insert(key, seen + 1)
+        NodeChains { first: first, next: next, ordinal: ordinal }
+
+    # The index of `node`'s `nth` item (from 0), or None.
+    fn nth(self: @NodeChains, node: PaintKey, nth: i64) -> Option<i64>
+        var at: i64 = self.first.get(node.key())?
+        for _ in 0..nth
+            at = self.next[at]?
+        Some(at)
+
+# The physical pixels a frame must repaint and send: a few disjoint boxes.
+pub struct Damage
+    rects: Vec<PixelRect>
+
+impl Damage
+    # No damage: nothing to repaint or send.
+    pub fn none() -> Damage
+        Damage { rects: vec_new<PixelRect>() }
+
+    # Everything: a first frame, a resize, a theme change.
+    pub fn whole(width: i64, height: i64) -> Damage
+        var d: Damage = Damage.none()
+        d.add(PixelRect.new(0, 0, width, height))
+        d
+
+    # True when nothing changed.
+    pub fn is_empty(self: @Damage) -> bool
+        self.rects.len() == 0
+
+    # How many disjoint boxes the damage is.
+    pub fn len(self: @Damage) -> i64
+        self.rects.len()
+
+    # Box `i`. The caller keeps `i` in 0..len().
+    pub fn get(self: @Damage, i: i64) -> PixelRect
+        self.rects[i]
+
+    # Adds `r`, merging it with every box it overlaps so the boxes stay
+    # disjoint and no pixel is painted twice.
+    pub fn add(self: @&Damage, r: PixelRect)
+        if r.is_empty()
+            return
+        var grown: PixelRect = r
+        var merged: bool = true
+        while merged
+            merged = false
+            var i: i64 = 0
+            while i < self.rects.len()
+                if self.rects[i].overlaps(@grown)
+                    grown = grown.union(@self.rects[i])
+                    self.rects.remove(i)
+                    merged = true
+                else
+                    i += 1
+        self.rects.push(grown)
+
+    # One box around all the damage: what a compositor that takes a single
+    # rect is sent.
+    pub fn bounds(self: @Damage) -> PixelRect
+        var all: PixelRect = PixelRect.empty()
+        for i in 0..self.rects.len()
+            all = all.union(@self.rects[i])
+        all
+
+    # True when any damage box touches `r`.
+    pub fn touches(self: @Damage, r: @PixelRect) -> bool
+        for i in 0..self.rects.len()
+            if self.rects[i].overlaps(r)
+                return true
+        false
