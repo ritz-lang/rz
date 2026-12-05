@@ -14,6 +14,8 @@
 # boots, so the rehearsal and CI see what Aaron writes.
 #
 # Usage: tools/build_laptop_image.sh [OUT.img] [SIZE_MIB]
+#        SIZE_MIB              image size (default: fit the files, as
+#                              inventory/esp_image.py build does)
 #        COMPILER=NAME         compiler whose OS layer to build (default
 #                              ritz1_bootstrap; ritz0 only when named)
 #        SKIP_BUILD=1          consume an existing out/ tree read-only
@@ -32,7 +34,8 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 command -v python3 >/dev/null || setup_error "python3 not found"
 
 OUT="${1:-$HARLAND_DIR/build/laptop.img}"
-SIZE_MIB="${2:-64}"
+size_args=()
+[ -n "${2:-}" ] && size_args=(--size-mib "$2")
 TAR="$HARLAND_DIR/build/laptop-initramfs.tar"
 
 # out/<compiler>/<profile>/: the kernel, the loader and the staged /bin ELFs.
@@ -50,7 +53,7 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" \
     --init init_interactive --output "$TAR" >/dev/null \
     || { echo "FAIL: building the shell initramfs failed" >&2; exit 1; }
 
-python3 "$HARLAND_DIR/inventory/esp_image.py" build "$OUT" --size-mib "$SIZE_MIB" \
+python3 "$HARLAND_DIR/inventory/esp_image.py" build "$OUT" "${size_args[@]}" \
     --label RITZBOOT --no-readme \
     --efi "$LOADER_EFI" \
     --file "harland/kernel.elf=$KERNEL_ELF" \
@@ -58,5 +61,5 @@ python3 "$HARLAND_DIR/inventory/esp_image.py" build "$OUT" --size-mib "$SIZE_MIB
     || { echo "FAIL: building the stick image failed" >&2; exit 1; }
 
 bytes=$(stat -c %s "$OUT")
-echo "laptop-img: $OUT ($bytes bytes, $SIZE_MIB MiB)"
+echo "laptop-img: $OUT ($bytes bytes, $(( bytes / (1024 * 1024) )) MiB)"
 echo "  write it: sudo dd if=$OUT of=/dev/sdX bs=4M conv=fsync status=progress"
