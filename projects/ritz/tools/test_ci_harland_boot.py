@@ -338,6 +338,7 @@ def tree(tmp_path):
     # ...which sources the OS-image helper (AGAST #5062) and the shared
     # socket-dir picker (AGAST #4282).
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
+    shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
     (root / "projects/ritz/tools").mkdir(parents=True)
     shutil.copy(REPO / "projects/ritz/tools/sock_dir.sh", root / "projects/ritz/tools/sock_dir.sh")
     (tools / "mkinitramfs.py").write_text(MKINITRAMFS_STUB)
@@ -423,6 +424,7 @@ def _run(
         "PATH": path,
         "HOME": str(tree["tmp"]),
         "SKIP_BUILD": "1",
+        "ACCEL": "kvm",
         "BOOT_TIMEOUT": "3",
         "OVMF_CODE": str(tree["ovmf"]),
         "STUB_LOG": str(tree["tmp"] / "stub.log"),

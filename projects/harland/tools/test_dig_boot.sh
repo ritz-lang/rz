@@ -71,9 +71,7 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
 . "$SCRIPT_DIR/accel.sh"
-if [ -z "${ACCEL:-}" ]; then
-    detect_accel
-fi
+accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
 # The kernel, loader, staged initramfs and the host DNS fixture are the
@@ -152,8 +150,8 @@ run_nic() {
     echo "=== Boot ($name): /bin/dig against the fixture on 127.0.0.1:$port"
     timeout "$TIMEOUT" python3 "$SCRIPT_DIR/dig_session.py" \
         "$serial" "$TIMEOUT" "$port" -- \
-        qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split -accel "$ACCEL" \
-        -cpu Haswell-v1 -smp 4 -m 2G \
+        qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" \
+        -smp 4 -m 2G \
         -device intel-iommu,intremap=on,eim=on \
         -display none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
@@ -220,8 +218,8 @@ run_lease() {
     echo "=== Boot ($name): /bin/dig with no @server on fakelan ($listen <-> $guest)"
     timeout "$TIMEOUT" python3 "$SCRIPT_DIR/dig_session.py" \
         "$serial" "$TIMEOUT" lease -- \
-        qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split -accel "$ACCEL" \
-        -cpu Haswell-v1 -smp 4 -m 2G \
+        qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" \
+        -smp 4 -m 2G \
         -device intel-iommu,intremap=on,eim=on \
         -display none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \

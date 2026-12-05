@@ -26,7 +26,9 @@
 #
 # Usage: tools/test_nvme_ap_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
-#        BOOT_TIMEOUT=N seconds for the boot (default 120)
+#        BOOT_TIMEOUT=N seconds for the boot (default 120; TCG: x4)
+#        ACCEL=kvm|tcg  the accelerator (default: KVM where it works, else
+#                       TCG; tools/accel.sh)
 #        KEEP_WORK=DIR  copy the serial log (nvme-ap.log) into DIR
 #        OVMF_CODE=F    OVMF firmware to use (default: search the usual paths)
 #
@@ -40,7 +42,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
-TIMEOUT="${BOOT_TIMEOUT:-120}"
 # Same packages as test_tier1_boot.sh: init's suite spawns all of them.
 
 EXIT_SETUP=3
@@ -61,6 +62,10 @@ OVMF_VARS=""
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
+
+. "$SCRIPT_DIR/accel.sh"
+accel_setup
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-120}")
 
 # The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
@@ -106,7 +111,7 @@ if [ -n "$OVMF_VARS" ]; then
 fi
 SERIAL="$WORK/nvme-ap.log"
 : > "$SERIAL"
-timeout "$TIMEOUT" qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 2 -m 2G \
+timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 2 -m 2G \
     -display none -no-reboot -monitor none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
     -drive "format=raw,file=fat:rw:$WORK/esp" \

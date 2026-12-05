@@ -9,7 +9,9 @@
 #
 # Usage: tools/test_hda_boot.sh [msi|poll]
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image
-#        BOOT_TIMEOUT=N seconds for the boot (default 120)
+#        BOOT_TIMEOUT=N seconds for the boot (default 120; TCG: x4)
+#        ACCEL=kvm|tcg  the accelerator (default: KVM where it works, else
+#                       TCG; tools/accel.sh)
 #        KEEP_WORK=DIR  copy the serial log and the wav into DIR
 #
 # Exit: 0 = pass; 1 = the boot or a check failed; 3 = a required tool is
@@ -25,7 +27,6 @@ esac
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
-TIMEOUT="${BOOT_TIMEOUT:-120}"
 PLAY_MS=200
 
 EXIT_SETUP=3
@@ -46,6 +47,10 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
 qemu-system-x86_64 -device help 2>/dev/null | grep -q 'ich9-intel-hda' || setup_error "this QEMU has no ich9-intel-hda device"
+
+. "$SCRIPT_DIR/accel.sh"
+accel_setup
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-120}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
@@ -86,7 +91,7 @@ WAV="$WORK/out.wav"
 # whatever the voice has not written when the stream stops. Compat mode
 # writes each chunk as the codec pulls it, so the captured duration stays
 # within 10% of the tone.
-timeout "$TIMEOUT" qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 1 -m 2G \
+timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 1 -m 2G \
     -machine q35 -display none -no-reboot -monitor none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
     -drive "format=raw,file=fat:rw:$ESP" \

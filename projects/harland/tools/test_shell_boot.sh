@@ -43,7 +43,9 @@
 # Usage: tools/test_shell_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N  seconds to wait for each prompt (default 300: OVMF
-#                        and the boot come first, under TCG)
+#                        and the boot come first; TCG: x4)
+#        ACCEL=kvm|tcg   the accelerator (default: KVM where it works, else
+#                        TCG; tools/accel.sh)
 #        KEEP_WORK=DIR   write the serial transcript (shell.log) into DIR
 #        OVMF_CODE=F     OVMF firmware to use (default: search the usual paths)
 #        SHELL_CMDLINE=S the boot command line (default `-- mode=shell`; an
@@ -61,7 +63,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
-TIMEOUT="${BOOT_TIMEOUT:-300}"
 SHELL_CMDLINE="${SHELL_CMDLINE:--- mode=shell}"
 
 EXIT_SETUP=3
@@ -78,6 +79,10 @@ else
     done
     [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
 fi
+
+. "$SCRIPT_DIR/accel.sh"
+accel_setup
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
 # The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
@@ -131,7 +136,7 @@ done
 
 # shell_session.py adds the serial port (a unix socket it listens on).
 python3 "$SCRIPT_DIR/shell_session.py" "$SHELL_LOG" "$TIMEOUT" -- \
-    qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 4 -m 2G \
+    qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G \
     -display none -no-reboot -monitor none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
     -drive "format=raw,file=fat:rw:$WORK/esp" \

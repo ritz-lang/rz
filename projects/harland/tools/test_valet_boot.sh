@@ -56,9 +56,7 @@ else
     [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
 fi
 . "$SCRIPT_DIR/accel.sh"
-if [ -z "${ACCEL:-}" ]; then
-    detect_accel
-fi
+accel_setup
 NIC="${NIC:-both}"
 
 STAGE="$PROJECTS_DIR/indium/tools/indium_build.py"
@@ -122,8 +120,8 @@ run_nic() {
 
     echo "=== Boot ($name): valet as /bin/init on $nic_dev, host port $port"
     timeout "$(accel_timeout "${BOOT_TIMEOUT:-600}")" qemu-system-x86_64 -audio none \
-        -machine q35,kernel-irqchip=split -accel "$ACCEL" \
-        -cpu Haswell-v1 -smp 2 -m 2G \
+        -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" \
+        -smp 2 -m 2G \
         -device intel-iommu,intremap=on,eim=on \
         -display none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \

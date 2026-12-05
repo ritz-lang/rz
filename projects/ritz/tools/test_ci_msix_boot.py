@@ -522,6 +522,7 @@ def tree(tmp_path):
     (tools / "net_latency_wire.py").write_text(WIRE_STUB)
     (tools / "mkinitramfs.py").write_text(MKINITRAMFS_STUB)
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
+    shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
     shutil.copy(REPO / "projects/indium/tools/os_build.py",
                 root / "projects/indium/tools/os_build.py")
@@ -573,6 +574,7 @@ def _run(tree, serial: str = "", *, qemu=True, qemu_img=True, full_path=True,
         "PATH": path,
         "HOME": str(tree["tmp"]),
         "SKIP_BUILD": "1",
+        "ACCEL": "kvm",
         "BOOT_TIMEOUT": "3",
         "BOOTS": boots,
         "OVMF_CODE": str(tree["ovmf"]),
@@ -1475,14 +1477,14 @@ def test_e1000e_msi_boots_ask_for_msi_on_the_x99s_apic_mode(tree):
     assert r.returncode == 0, r.stdout + r.stderr
     _pc, _vtd, _shell, e1k, e1k_shell, msi, msi_shell = (tree["tmp"] / "stub.log").read_text().splitlines()
     for line in (msi, msi_shell):
-        assert "-cpu Haswell-v1,-x2apic " in line
+        assert "-cpu host,-x2apic " in line
         assert "-device intel-iommu,intremap=on,eim=off " in line
         assert "-device e1000e,netdev=net0,romfile= " in line
     assert "fat:rw:" in msi and "/esp-msi " in msi + " " and "/esp-msi-shell " in msi_shell + " "
     assert "initramfs-shell.qcow2" in msi_shell and "hostfwd=udp:127.0.0.1:" in msi_shell
     # the other boots keep their machine
     for line in (e1k, e1k_shell):
-        assert "-cpu Haswell-v1 " in line and "eim=on" in line and "esp-msi" not in line
+        assert "-cpu host " in line and "eim=on" in line and "esp-msi" not in line
 
 
 @pytest.mark.integration
