@@ -199,7 +199,7 @@ def test_struct_ptr_arg_mismatch_rejected(compiler, case, tmp_path):
     assert "wrong type" in out, f"{compiler}: rejected, but not as a type mismatch:\n{out[-2000:]}"
 
 
-SLOT_FIRST = {"addr_of_local", "growbuf_as_vec", "member", "method", "mut_ref", "ufcs"}
+SLOT_FIRST = {"addr_of_local", "growbuf_as_vec", "member", "method", "mut_ref", "static", "ufcs"}
 OTHER_REFERENT = "a reference to one type doesn't fit a reference to another: cast it with `as`"
 
 

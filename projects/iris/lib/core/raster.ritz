@@ -1,0 +1,182 @@
+# iris.core raster: turns a paint list into pixels in a lent buffer, inside the
+# damaged boxes only. Inside a damaged box the result is exactly what a full
+# repaint gives: the box is cleared and every item touching it repaints,
+# back to front, clipped to it.
+import ritzlib.gvec { Vec }
+import ritzlib.math.bits { sqrt }
+import ritzlib.math.round { round }
+import ritzlib.option { Option }
+import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
+
+import imaging.image { Image }
+import iris.core.color { Color }
+import iris.core.geom { Rect }
+import iris.core.paint { Damage, PaintItem, PaintList, PaintOp }
+import iris.core.pixels { PixelBuffer, PixelRect }
+import iris.core.theme { Theme }
+
+const FOCUS_RING_WIDTH: f32 = 2.0
+
+# One glyph's coverage at one physical size.
+pub struct GlyphMask
+    coverage: Vec<u8>           # width * height alpha bytes, rows top to bottom
+    width: i64
+    height: i64
+    left: i64                   # from the pen to the mask's left column
+    top: i64                    # from the baseline up to the mask's top row
+    advance: f32                # physical pixels to the next pen position
+
+# Where text's glyphs come from: a face, asked at physical sizes so text is
+# rasterised crisp at every scale. `iris.core.text` adapts an angelo font.
+pub trait GlyphSource
+    # The distance from a line's top down to its baseline at `size_px`.
+    fn ascent(self: @&Self, size_px: i64) -> i64
+    # The mask for `codepoint` at `size_px`; None when the face lacks it.
+    fn glyph(self: @&Self, codepoint: u32, size_px: i64) -> Option<GlyphMask>
+
+# Paints `list` into `out` inside each box of `damage`. Colours come from
+# `theme`; `PaintOp.Image(i)` draws `images[i]`; text is drawn with `glyphs`.
+pub fn rasterize<G: GlyphSource>(
+    list: @PaintList,
+    theme: @Theme,
+    images: [Image],
+    glyphs: @&G,
+    damage: @Damage,
+    out: @&PixelBuffer
+)
+    for k in 0..damage.len()
+        let clip: PixelRect = damage.get(k).intersect(@out.area())
+        if not clip.is_empty()
+            out.clear(@clip)
+            for i in 0..list.len()
+                let item: @PaintItem = list.get(i)
+                if PixelRect.covering(@item.bounds, out.scale).overlaps(@clip)
+                    paint_item(item, theme, images, glyphs, @clip, out)
+
+fn paint_item<G: GlyphSource>(
+    item: @PaintItem,
+    theme: @Theme,
+    images: [Image],
+    glyphs: @&G,
+    clip: @PixelRect,
+    out: @&PixelBuffer
+)
+    let scale: f32 = out.scale
+    let box: PixelRect = PixelRect.inside(@item.bounds, scale)
+    match item.op
+        PaintOp.Fill(surface) =>
+            out.fill(@box.intersect(clip), theme.surface(surface))
+        PaintOp.RoundedFill(surface, radius) =>
+            fill_rounded(@item.bounds, theme.radius(radius), theme.surface(surface), clip, out)
+        PaintOp.Border(tone, width) =>
+            stroke(@box, width, theme.tone(tone), clip, out)
+        PaintOp.Text(text, tone, role) =>
+            let size_px: i64 = round((theme.type_size(role) * scale) as f64) as i64
+            let ink: Color = theme.tone(tone)
+            let inside: PixelRect = box.intersect(clip)
+            draw_text(text.as_view().as_bytes(), @box, size_px, ink, glyphs, @inside, out)
+        PaintOp.Image(index) =>
+            if index >= 0 and index < images.len
+                blit(@images[index], @box, @box.intersect(clip), out)
+        PaintOp.Canvas(paint_canvas, _) =>
+            paint_canvas(out, box, box.intersect(clip))
+        PaintOp.FocusRing =>
+            stroke(@box, FOCUS_RING_WIDTH, theme.focus_ring, clip, out)
+
+# A stroke `width` logical pixels wide (at least one physical pixel) along
+# the inside of `box`.
+fn stroke(box: @PixelRect, width: f32, c: Color, clip: @PixelRect, out: @&PixelBuffer)
+    var w: i64 = round((width * out.scale) as f64) as i64
+    if w < 1
+        w = 1
+    let top: PixelRect = PixelRect.new(box.x0, box.y0, box.x1, box.y0 + w)
+    let bottom: PixelRect = PixelRect.new(box.x0, box.y1 - w, box.x1, box.y1)
+    let left: PixelRect = PixelRect.new(box.x0, box.y0 + w, box.x0 + w, box.y1 - w)
+    let right: PixelRect = PixelRect.new(box.x1 - w, box.y0 + w, box.x1, box.y1 - w)
+    out.fill(@top.intersect(clip), c)
+    out.fill(@bottom.intersect(clip), c)
+    out.fill(@left.intersect(clip), c)
+    out.fill(@right.intersect(clip), c)
+
+# `bounds` filled with corners of `radius` logical pixels, antialiased by
+# each pixel centre's distance from the corner's arc.
+fn fill_rounded(bounds: @Rect, radius: f32, c: Color, clip: @PixelRect, out: @&PixelBuffer)
+    let s: f64 = out.scale as f64
+    let fx0: f64 = bounds.x as f64 * s
+    let fy0: f64 = bounds.y as f64 * s
+    let fx1: f64 = (bounds.x + bounds.width) as f64 * s
+    let fy1: f64 = (bounds.y + bounds.height) as f64 * s
+    let r: f64 = min_f64(radius as f64 * s, min_f64((fx1 - fx0) / 2.0, (fy1 - fy0) / 2.0))
+    let area: PixelRect = PixelRect.inside(bounds, out.scale).intersect(clip).intersect(@out.area())
+    for y in area.y0..area.y1
+        let py: f64 = y as f64 + 0.5
+        let dy: f64 = py - clamp_f64(py, fy0 + r, fy1 - r)
+        for x in area.x0..area.x1
+            let px: f64 = x as f64 + 0.5
+            let dx: f64 = px - clamp_f64(px, fx0 + r, fx1 - r)
+            if dx == 0.0 and dy == 0.0
+                c.blend_over(out.at(x, y))
+            else
+                let cover: f64 = clamp_f64(r - sqrt(dx * dx + dy * dy) + 0.5, 0.0, 1.0)
+                if cover > 0.0
+                    c.at_coverage(round(cover * 255.0) as u8).blend_over(out.at(x, y))
+
+# One line of UTF-8 `text` at `size_px`, its first pen position at `box`'s
+# left and its baseline the face's ascent below `box`'s top; only pixels
+# inside `clip` are touched.
+fn draw_text<G: GlyphSource>(
+    text: [u8],
+    box: @PixelRect,
+    size_px: i64,
+    ink: Color,
+    glyphs: @&G,
+    clip: @PixelRect,
+    out: @&PixelBuffer
+)
+    let baseline: i64 = box.y0 + glyphs.ascent(size_px)
+    var pen: f32 = box.x0 as f32
+    var i: i64 = 0
+    while i < text.len
+        let unit: Utf8Unit = utf8_unit_at(text, i)
+        i += unit.len
+        match glyphs.glyph(unit.cp, size_px)
+            Some(mask) =>
+                let x0: i64 = round(pen as f64) as i64 + mask.left
+                let y0: i64 = baseline - mask.top
+                draw_mask(@mask, x0, y0, ink, clip, out)
+                pen += mask.advance
+            None => pass
+
+fn draw_mask(mask: @GlyphMask, x0: i64, y0: i64, ink: Color, clip: @PixelRect, out: @&PixelBuffer)
+    let placed: PixelRect = PixelRect.new(x0, y0, x0 + mask.width, y0 + mask.height)
+    let area: PixelRect = placed.intersect(clip).intersect(@out.area())
+    for y in area.y0..area.y1
+        for x in area.x0..area.x1
+            let cover: u8 = mask.coverage[(y - y0) * mask.width + (x - x0)]
+            if cover != 0
+                ink.at_coverage(cover).blend_over(out.at(x, y))
+
+# `img` scaled to `box` by nearest pixel, drawn where it meets `clip`.
+fn blit(img: @Image, box: @PixelRect, clip: @PixelRect, out: @&PixelBuffer)
+    let area: PixelRect = clip.intersect(@out.area())
+    let w: i64 = box.width()
+    let h: i64 = box.height()
+    if w == 0 or h == 0
+        return
+    for y in area.y0..area.y1
+        let sy: i64 = (y - box.y0) * img.height / h
+        for x in area.x0..area.x1
+            let sx: i64 = (x - box.x0) * img.width / w
+            match img.pixel(sx, sy)
+                Some(p) => Color.rgba(p.r, p.g, p.b, p.a).blend_over(out.at(x, y))
+                None => pass
+
+fn min_f64(a: f64, b: f64) -> f64
+    if a < b then a else b
+
+fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64
+    if v < lo
+        return lo
+    if v > hi
+        return hi
+    v
