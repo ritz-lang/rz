@@ -26,19 +26,29 @@ Usage
 -----
 
     python3 tools/ci_local.py --list              # what CI declares
-    python3 tools/ci_local.py                     # run the `bootstrap` job
+    python3 tools/ci_local.py                     # run the bootstrap jobs
     python3 tools/ci_local.py --job build-all
+    python3 tools/ci_local.py --job selfhosted-test   # and the toolchain job
     python3 tools/ci_local.py --job build-all --job test-all \
-        --job tools-tests --job bootstrap \
+        --job tools-tests --job toolchain ... \
         --parallel                                # the room gate, concurrently
                                                   # (one checkout per job)
     python3 tools/ci_local.py --jobs              # every job
 
-`bootstrap` is the default because it is the compiler gate -- doc examples,
-harness self-tests, ritz0 unit tests, the bootstrap chain, the regression
-matrix and the differential corpus. It is the job a compiler change must not
-break. `tools-tests` is its own job because the tools/ suite is the bootstrap
-chain's largest step and depends on none of it (AGAST #5409).
+The bootstrap jobs (BOOTSTRAP_JOBS) are the default because they are the
+compiler gate -- doc examples, harness self-tests, ritz0 unit tests, the
+bootstrap chain, the regression matrix and the differential corpus. They are
+what a compiler change must not break. `tools-tests` is its own job because
+the tools/ suite was the bootstrap chain's largest step and depends on none
+of it (AGAST #5409).
+
+`needs:` (AGAST #5901). The bootstrap chain is a `toolchain` job, which
+builds ritz1_bootstrap + ritz1 and packs the build into a hand-off directory
+(scripts/toolchain-handoff.sh), and jobs that `needs: toolchain` and seed
+it. A selected job brings the jobs it needs, as on GitHub; the sequential
+runner runs a job after them, and neither runner starts a job whose need did
+not pass. The run makes one hand-off directory ($RZ_TOOLCHAIN_HANDOFF),
+shared by every job's checkout, unless the caller names one.
 
 Environment-setup steps are skipped by default: they are the runner's job, and
 running them locally would rewrite the developer's machine or venv. Python,
@@ -66,7 +76,12 @@ per-step reporting.
 
 `--parallel` runs each selected job in its own process group, concurrently,
 instead of one after another (AGAST #5057). GitHub runs the jobs in parallel,
-so the gate's wall time should be its slowest job, not their sum. `--fail-fast`
+so the gate's wall time should be its slowest chain of jobs, not their sum.
+A job starts once every job it needs has passed; the jobs that wait on one
+job start together (AGAST #5901). Each job started gets a share of the gate's
+-j (RZ_GATE_JOBS, else the CPUs, divided by the jobs then running) under
+every knob a tool reads, and the host's boot pool is split between the jobs
+that boot, so concurrent jobs do not each size themselves for the whole host. `--fail-fast`
 works across groups: a failing step in one job's group SIGTERMs the others.
 Each job's output goes to its own log section (the `[<step>] END <iso> <secs>s`
 lines stay), and the run ends with the concurrent wall time. The caller is
@@ -88,9 +103,9 @@ bootstrap from the tree's release seed (AGAST #5074). The ritz0 unit suite's lik
 a train gate still gets fast ritz0 feedback on the changed files. `release`
 runs every step, the exhaustive suite a tag or release requires.
 
-`--job` is repeatable; the selected jobs run in workflow order. The gate runner
-runs `--job build-all --job test-all --job tools-tests --job bootstrap`.
-Bootstrap alone is the
+`--job` is repeatable; the selected jobs run in workflow order, each after the
+jobs it needs. The gate runner runs build-all, test-all, tools-tests and the
+bootstrap jobs. The bootstrap jobs alone are the
 compiler gate, but a compiler change can break an ecosystem package -- #2124
 broke angelo, gated green, and turned main's build-all red for nine runs
 (AGAST #2141). test-all (`./rz test --all`, one `PKG <VERDICT> <id>` line per
@@ -100,7 +115,8 @@ CI after the push to main (AGAST #3969).
 Likely failures first (AGAST #3456, LARB review/5 tooling F4). The ritz0
 pytest step starts ~6 minutes into a gate, so the 10 of 18 red gates that
 failed there reported 550-674 s in. When the selected jobs include that step,
-ci_local first runs the step it needs ("Build ritz1_bootstrap + ritz1"), then
+ci_local first runs the step it needs ("Build ritz1_bootstrap + ritz1", or in a
+job that needs the toolchain job, the step that seeds its build), then
 the pytest step's own command on the files tools/likely_tests.py picks (the
 test files the last commits changed), with --maxfail=1, as the step "ritz0
 unit tests (likely failures first)". The full step then --ignore's those
@@ -190,7 +206,25 @@ WORKFLOW = REPO_ROOT / ".github" / "workflows" / "main.yml"
 # step's `name`, case-insensitively, as a substring.
 SETUP_STEP_MARKERS = ("install toolchain", "install ritz0 dependencies", "install test tools")
 
-DEFAULT_JOB = "bootstrap"
+# AGAST #5901: the bootstrap chain, which was one serial `bootstrap` job.
+# `toolchain` builds ritz1_bootstrap + ritz1 and hands the build on; the
+# others `needs: toolchain` and run side by side.  The default selection, and
+# the set run-gate.sh drops when no change can reach the compiler.
+BOOTSTRAP_JOBS = ("toolchain", "compiler-suites", "selfhosted-build",
+                  "selfhosted-test", "selfhosted-os")
+DEFAULT_JOBS = BOOTSTRAP_JOBS
+
+# The directory the toolchain job packs its build into and the jobs that need
+# it seed from (scripts/toolchain-handoff.sh).  CI's is under RUNNER_TEMP,
+# carried between runners as an artifact; ci_local makes one for the run,
+# shared by every job's checkout, unless the caller names one.
+HANDOFF_ENV = "RZ_TOOLCHAIN_HANDOFF"
+HANDOFF_SEED_STEP = "Seed the toolchain job's build"
+
+# The names a gate's parallelism reaches each tool under (run-gate.sh, AGAST
+# #4971).  --parallel sets each to a running job's share (AGAST #5901).
+SHARE_KNOBS = ("RZ_GATE_JOBS", "RITZ1_JOBS", "PYTEST_J", "RATCHETS_J",
+               "REGRESSION_JOBS")
 
 # Tiers (AGAST #5061).  The train gate runs the `train` tier: fast iteration
 # that skips the release-only steps -- ritz0's Tier-1 boot, the full ritz0
@@ -375,6 +409,85 @@ def jobs_in(steps: list[Step]) -> list[str]:
     return seen
 
 
+def load_needs(workflow: Path | None = None) -> dict[str, list[str]]:
+    """{job: the jobs it `needs:`}, for every job; a bare string is one job."""
+    spec = yaml.safe_load((workflow or WORKFLOW).read_text())
+    needs: dict[str, list[str]] = {}
+    for job, jobspec in (spec.get("jobs") or {}).items():
+        raw = (jobspec or {}).get("needs") or []
+        needs[job] = [raw] if isinstance(raw, str) else [str(n) for n in raw]
+    return needs
+
+
+def with_needs(wanted: list[str], needs: dict[str, list[str]]) -> list[str]:
+    """`wanted` plus every job it needs, transitively (GitHub never runs a job
+    without them, and a job that seeds the toolchain build has nothing to seed
+    from without the job that packs it)."""
+    out = list(wanted)
+    for job in out:  # grows while it is walked: a breadth-first closure
+        out.extend(n for n in needs.get(job, []) if n not in out)
+    return out
+
+
+def needs_order(selected: list[str], needs: dict[str, list[str]]) -> list[str]:
+    """`selected` in workflow order, except that a job comes after every job
+    it needs (a stable topological sort; the sequential runner's order)."""
+    out: list[str] = []
+    pending = list(selected)
+    while pending:
+        ready = next((j for j in pending
+                      if all(n in out or n not in selected for n in needs.get(j, []))),
+                     pending[0])  # a cycle: GitHub refuses it, keep going
+        out.append(ready)
+        pending.remove(ready)
+    return out
+
+
+def gate_jobs_total() -> int:
+    """The gate's whole -j budget: RZ_GATE_JOBS, else this process's CPUs."""
+    raw = os.environ.get("RZ_GATE_JOBS", "")
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:  # pragma: no cover - non-Linux
+        return os.cpu_count() or 1
+
+
+def job_share(total: int, running: int) -> int:
+    """A job's -j when `running` jobs share `total` (>= 1)."""
+    return max(1, total // max(1, running))
+
+
+def share_env(share: int) -> dict[str, str]:
+    """`share` under every parallelism knob a job's tools read."""
+    return {k: str(share) for k in SHARE_KNOBS}
+
+
+def boot_pool_shares(width: int, counts: dict[str, int]) -> dict[str, int]:
+    """Split the host's boot pool (`width` guests) between the jobs that
+    boot, by their number of boot steps, each at least one guest.
+
+    Every boot-carrying job runs its own pool (`run_job`); without a split
+    each would size it for the whole host.  `counts` is {job: boot steps};
+    the shares sum to `width` unless there are more jobs than guests."""
+    jobs = {j: c for j, c in counts.items() if c > 0}
+    if not jobs:
+        return {}
+    shares = {j: 1 for j in jobs}
+    spare = width - len(jobs)
+    total = sum(jobs.values())
+    if spare > 0:
+        for j, c in jobs.items():
+            shares[j] += spare * c // total
+        # Integer division leaves a remainder: the jobs with the most boots
+        # take it, one guest each.
+        left = width - sum(shares.values())
+        for j in sorted(jobs, key=lambda j: -jobs[j])[:left]:
+            shares[j] += 1
+    return shares
+
+
 def _now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
@@ -504,6 +617,22 @@ def keep_cost_history(report: Path) -> None:
     os.replace(tmp, dst)
 
 
+def pytest_prereqs(steps: list[Step]) -> list[Step]:
+    """The steps the likely-first pre-pass needs run before it: the compiler
+    build, or, in a job that `needs: toolchain` (AGAST #5901), the step that
+    seeds that job's build.  Without either the pytest controller would
+    bootstrap ritz1_bootstrap itself."""
+    pytest_step = next((s for s in steps if s.name == PYTEST_STEP), None)
+    if pytest_step is None:
+        return []
+    # The first: read-set-audit builds the compilers too, under the same name.
+    build = next((s for s in steps if s.name == PYTEST_PREREQ), None)
+    if build is not None:
+        return [build]
+    return [s for s in steps
+            if s.name == HANDOFF_SEED_STEP and s.job == pytest_step.job]
+
+
 def plan_likely_first(steps: list[Step], skip: list[str]) -> tuple[list[Step], Step | None]:
     """(steps to run before the first step, the full pytest step to rewrite).
 
@@ -529,7 +658,7 @@ def plan_likely_first(steps: list[Step], skip: list[str]) -> tuple[list[Step], S
           f"{order}, then the rest of {PYTEST_STEP!r} without them:")
     for f in files:
         print(f"  {f}")
-    early = [s for s in steps if s.name == PYTEST_PREREQ and s.name not in skip]
+    early = [s for s in pytest_prereqs(steps) if s.name not in skip]
     early.append(_with_addopts(pytest_step, PYTEST_STEP + PREPASS_SUFFIX,
                                # AGAST #3623: not as file arguments, which
                                # pytest collects at ~0.14 s per argument
@@ -669,8 +798,8 @@ def plan_boot_order(steps: list[Step], boot_names: set[str], *,
     """Order `steps` so the boots run before the rest of their job (G8).
 
     A boot needs only the steps that build its image (the OS build and the
-    compilers it links, whose names start "Build ", plus the setup steps that
-    install QEMU/OVMF).  When `--diff-base` says a change can reach the boots
+    compilers it links, whose names start "Build ", the step that seeds the
+    toolchain job's compilers, and the setup steps that install QEMU/OVMF).  When `--diff-base` says a change can reach the boots
     (`likely`), those prerequisites run, then the boots, then everything
     else -- so a kernel change that breaks a boot goes red early instead of
     after the job's whole suite.  Without a likely verdict the declared order
@@ -689,7 +818,8 @@ def plan_boot_order(steps: list[Step], boot_names: set[str], *,
             continue
         first = next(i for i, s in enumerate(js) if s.name in boot_names)
         prereqs = [s for s in js[:first]
-                   if s.is_setup or s.name.startswith("Build ")]
+                   if s.is_setup or s.name.startswith("Build ")
+                   or s.name == HANDOFF_SEED_STEP]
         rest = [s for s in js if s not in boots and s not in prereqs]
         out.extend(prereqs + boots + rest)
     return out
@@ -1047,7 +1177,7 @@ def _remove_checkouts(trees: dict[str, Path], scratch: Path | None) -> None:
 
 def _reap_jobs(procs: dict[str, tuple[subprocess.Popen, Path, Path]], args,
                outcomes: dict[str, int], killed: set[str],
-               grace: float) -> dict[str, str]:
+               grace: float, on_exit=None) -> dict[str, str]:
     """Wait for every job child, cancelling the others on the first failure.
 
     AGAST #5632.  --fail-fast cancels the remaining process groups with
@@ -1056,6 +1186,11 @@ def _reap_jobs(procs: dict[str, tuple[subprocess.Popen, Path, Path]], args,
     escalate to SIGKILL and, if even that does not land, return those jobs by
     name rather than hang the gate.  `outcomes` and `killed` are filled in
     for the caller.
+
+    AGAST #5901: `on_exit(job, rc)` is called as each job exits, unless a
+    cancel is under way; the jobs it starts (`{job: Popen}`, also added to
+    `procs` by the caller) are waited on too.  That is how a job that
+    `needs:` another starts once its needs have passed.
     """
     remaining = {job: proc for job, (proc, _, _) in procs.items()}
     cancel_phase = None  # None -> "term" -> "kill"
@@ -1083,6 +1218,8 @@ def _reap_jobs(procs: dict[str, tuple[subprocess.Popen, Path, Path]], args,
                 signal_remaining(signal.SIGTERM)
                 cancel_phase = "term"
                 cancel_at = time.monotonic() + grace
+            if on_exit is not None and cancel_phase is None:
+                remaining.update(on_exit(job, rc))
         if not remaining:
             break
         now = time.monotonic()
@@ -1110,8 +1247,9 @@ def _job_child(spec_path: Path) -> int:
     not as a fork of itself: the gate's caller is threaded (an xdist worker,
     the tools tests), and fork() there can deadlock the child.  The spec
     carries everything the parent decided (the job's steps, its options, the
-    scoping, its checkout), so the child plans nothing.  Exits 1 on a failed
-    step, else EXIT_SETUP or EXIT_BUDGET for those results, else 0.
+    scoping, its checkout, its share of the host), so the child plans
+    nothing.  Exits 1 on a failed step, else EXIT_SETUP or EXIT_BUDGET for
+    those results, else 0.
     """
     global REPO_ROOT
     # Default dispositions, unblocked (AGAST #5632): an ignored or blocked
@@ -1122,6 +1260,8 @@ def _job_child(spec_path: Path) -> int:
     signal.pthread_sigmask(signal.SIG_UNBLOCK, fatal)
     spec = json.loads(spec_path.read_text())
     REPO_ROOT = Path(spec["repo_root"])
+    # The job's -j and boot-pool shares (AGAST #5901), for every step.
+    os.environ.update(spec.get("env") or {})
     steps = []
     for fields in spec["steps"]:
         step = Step.__new__(Step)
@@ -1139,10 +1279,30 @@ def _job_child(spec_path: Path) -> int:
     return EXIT_BUDGET if result["budgets"] else 0
 
 
+def _passed(rc: int) -> bool:
+    """Whether a job child's exit lets the jobs that need it start: every
+    test passed (a budget result included).  A setup error verified
+    nothing, so, as on GitHub, its dependents do not run."""
+    return rc in (0, EXIT_BUDGET)
+
+
+def _boot_counts(selected: list[str], chosen: list[Step], args,
+                 plan_skip: list[str]) -> dict[str, int]:
+    """{job: boot steps it will run}, for splitting the boot pool."""
+    counts = {job: 0 for job in selected}
+    for s in chosen:
+        if (is_boot_step(s.name) and s.name not in plan_skip
+                and not (is_release_only(s) and args.tier == "train")
+                and not (s.is_setup and not args.with_setup)):
+            counts[s.job] += 1
+    return counts
+
+
 def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
                        scoped_out: list[str], plan_skip: list[str],
                        boots_likely: bool, cas_log: Path | None,
-                       cas_log_is_artifact: bool) -> int:
+                       cas_log_is_artifact: bool,
+                       needs: dict[str, list[str]] | None = None) -> int:
     """Run each selected job concurrently, in its own process group and tree.
 
     AGAST #5057. Each child runs `run_job` for one job with its stdout/stderr
@@ -1151,42 +1311,89 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
     job's section in workflow order and reports the concurrent wall time.
     Each job gets a checkout of its own (`_job_checkouts`), so their builds
     cannot race, and the wall time is the slowest job, not their sum.
+
+    AGAST #5901: a job starts once every selected job it `needs:` has passed,
+    so the toolchain job runs first and the jobs that need it then run side
+    by side; a job whose need did not pass never starts.  Each job started
+    gets `job_share` of the gate's -j for the jobs running at that moment,
+    and the host's boot pool is split between the jobs that boot.
     """
+    needs = needs or {}
     by_job = {job: [s for s in chosen if s.job == job] for job in selected}
+    total_jobs = gate_jobs_total()
+    boot_shares = boot_pool_shares(boot_pool.pool_width(),
+                                   _boot_counts(selected, chosen, args, plan_skip))
     trees, scratch = _job_checkouts(selected)
     tmp = Path(tempfile.mkdtemp(prefix="ritz-ci-local-jobs-"))
     procs: dict[str, tuple[subprocess.Popen, Path, Path]] = {}
     t0 = time.monotonic()
     outcomes: dict[str, int] = {}
     killed: set[str] = set()
-    try:
-        for job in selected:
-            result_path = tmp / f"{job}.result.json"
-            log_path = tmp / f"{job}.log"
-            tree = trees.get(job)
-            spec_path = tmp / f"{job}.spec.json"
-            spec_path.write_text(json.dumps({
-                "job": job,
-                "steps": [vars(st) for st in by_job[job]],
-                "args": vars(args),
-                "scoped_out": scoped_out,
-                "plan_skip": plan_skip,
-                "boots_likely": boots_likely,
-                "repo_root": str(tree if tree is not None else REPO_ROOT),
-                "result": str(result_path),
-            }))
-            # Its own process group, so a cancel kills the job's whole tree,
-            # not just the Python wrapper; its own log; its own checkout.
-            with open(log_path, "wb") as log:
-                proc = subprocess.Popen(
-                    [sys.executable, str(Path(__file__).resolve()),
-                     "--job-child", str(spec_path)],
-                    stdin=subprocess.DEVNULL, stdout=log,
-                    stderr=subprocess.STDOUT, cwd=tree, process_group=0)
-            procs[job] = (proc, result_path, log_path)
+    blocked: dict[str, str] = {}  # job -> the needs that did not pass
+    waiting = list(selected)
 
+    def ready(job: str) -> bool:
+        return all(n in outcomes and _passed(outcomes[n])
+                   for n in needs.get(job, []) if n in selected)
+
+    def start(job: str, share: int) -> subprocess.Popen:
+        result_path = tmp / f"{job}.result.json"
+        log_path = tmp / f"{job}.log"
+        tree = trees.get(job)
+        spec_path = tmp / f"{job}.spec.json"
+        env = share_env(share)
+        if job in boot_shares:
+            env["RZ_BOOT_POOL"] = str(boot_shares[job])
+        spec_path.write_text(json.dumps({
+            "job": job,
+            "steps": [vars(st) for st in by_job[job]],
+            "args": vars(args),
+            "scoped_out": scoped_out,
+            "plan_skip": plan_skip,
+            "boots_likely": boots_likely,
+            "repo_root": str(tree if tree is not None else REPO_ROOT),
+            "result": str(result_path),
+            "env": env,
+        }))
+        # Its own process group, so a cancel kills the job's whole tree,
+        # not just the Python wrapper; its own log; its own checkout.
+        with open(log_path, "wb") as log:
+            proc = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()),
+                 "--job-child", str(spec_path)],
+                stdin=subprocess.DEVNULL, stdout=log,
+                stderr=subprocess.STDOUT, cwd=tree, process_group=0)
+        procs[job] = (proc, result_path, log_path)
+        return proc
+
+    def start_ready(running: int) -> dict[str, subprocess.Popen]:
+        """Start every waiting job whose needs have passed; mark the ones
+        whose needs failed as blocked."""
+        for job in list(waiting):
+            bad = [n for n in needs.get(job, [])
+                   if n in selected and (n in blocked or
+                                         (n in outcomes and not _passed(outcomes[n])))]
+            if bad:
+                blocked[job] = ", ".join(bad)
+                waiting.remove(job)
+        batch = [job for job in waiting if ready(job)]
+        for job in batch:
+            waiting.remove(job)
+        share = job_share(total_jobs, running + len(batch))
+        return {job: start(job, share) for job in batch}
+
+    def on_exit(job: str, rc: int) -> dict[str, subprocess.Popen]:
+        running = sum(1 for p, _, _ in procs.values() if p.poll() is None)
+        started = start_ready(running)
+        if started:
+            print(f"[ci-local] {job} passed: starting {', '.join(started)}",
+                  flush=True)
+        return started
+
+    try:
+        start_ready(0)
         grace = float(os.environ.get("RZ_CI_LOCAL_KILL_GRACE_S", KILL_GRACE_S))
-        gave_up = _reap_jobs(procs, args, outcomes, killed, grace)
+        gave_up = _reap_jobs(procs, args, outcomes, killed, grace, on_exit)
         wall = time.monotonic() - t0
     finally:
         _remove_checkouts(trees, scratch)
@@ -1201,6 +1408,14 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
     not_run: list[str] = []
     timings: list[tuple[str, float, int]] = []
     for job in selected:
+        if job not in procs:
+            if job in blocked:
+                not_run.append(f"[{job}] (not started: needs {blocked[job]}, "
+                               f"which did not pass)")
+            else:
+                not_run.append(f"[{job}] (not started: fail-fast after another "
+                               f"job failed)")
+            continue
         _, result_path, log_path = procs[job]
         result = None
         if result_path.is_file():
@@ -1242,7 +1457,8 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--job", action="append", default=[],
-                   help=f"run this job (repeatable; default: {DEFAULT_JOB})")
+                   help="run this job, and the jobs it needs (repeatable; "
+                        f"default: {', '.join(DEFAULT_JOBS)})")
     p.add_argument("--jobs", action="store_true", help="run every job")
     p.add_argument("--tier", choices=TIERS, default=DEFAULT_TIER,
                    help="which gate tier to run: 'train' (the default) skips "
@@ -1285,6 +1501,7 @@ def main(argv: list[str] | None = None) -> int:
 
     steps = load_steps()
     available = jobs_in(steps)
+    needs = load_needs()
 
     if args.list:
         for job in available:
@@ -1302,14 +1519,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.jobs:
         selected = available
     else:
-        wanted = args.job or [DEFAULT_JOB]
+        wanted = args.job or list(DEFAULT_JOBS)
         bad = [j for j in wanted if j not in available]
         if bad:
             print(f"unknown job {', '.join(repr(j) for j in bad)}; "
                   f"available: {', '.join(available)}", file=sys.stderr)
             return 2
+        # AGAST #5901: a job runs with the jobs it needs, as on GitHub.
+        for job in wanted:
+            extra = [n for n in with_needs([job], needs)[1:] if n not in wanted]
+            if extra:
+                print(f"[ci-local] --job {job} needs {', '.join(extra)}: "
+                      f"running it too", flush=True)
+                wanted = wanted + extra
         # Workflow order, not argv order: the same run whichever way it's typed.
         selected = [j for j in available if j in wanted]
+    # After the jobs it needs: the toolchain job before the jobs it feeds.
+    selected = needs_order(selected, needs)
 
     # A --skip that matches nothing would be a silent no-op the day the step
     # is renamed, and the gate would quietly pay for it again (AGAST #1897).
@@ -1321,6 +1547,25 @@ def main(argv: list[str] | None = None) -> int:
               f"{', '.join(repr(n) for n in known)}", file=sys.stderr)
         return 2
 
+    # AGAST #5901: one hand-off directory for the run, outside every job's
+    # checkout, where the toolchain job packs its build and the jobs that
+    # need it seed from (scripts/toolchain-handoff.sh).
+    handoff = None
+    if not args.dry_run and not os.environ.get(HANDOFF_ENV):
+        handoff = Path(tempfile.mkdtemp(prefix="ritz-toolchain-handoff-"))
+        os.environ[HANDOFF_ENV] = str(handoff)
+    try:
+        return _run_selected(args, steps, selected, needs)
+    finally:
+        if handoff is not None:
+            os.environ.pop(HANDOFF_ENV, None)
+            shutil.rmtree(handoff, ignore_errors=True)
+
+
+def _run_selected(args, steps: list[Step], selected: list[str],
+                  needs: dict[str, list[str]]) -> int:
+    """Run the selected jobs' steps: concurrently under --parallel, else in
+    order, a job after the jobs it needs."""
     cas_log = None
     cas_log_is_artifact = False
     if not args.dry_run and not os.environ.get("RITZ_CAS_STATS_LOG"):
@@ -1335,6 +1580,10 @@ def main(argv: list[str] | None = None) -> int:
     skipped_by_request: list[str] = []
     skipped_tier: list[str] = []
     timings: list[tuple[str, float, int]] = []
+    # AGAST #5901: jobs with a failed or setup-error step, and the jobs that
+    # need one of them, which do not start.
+    unpassed: set[str] = set()
+    blocked: set[str] = set()
 
     def run(s: Step) -> None:
         if failures and args.fail_fast:
@@ -1346,13 +1595,27 @@ def main(argv: list[str] | None = None) -> int:
         if verdict == "setup":
             # The machine's fault: no verdict on the code, so no fail-fast.
             setup_errors.append(f"[{s.job}] {s.name} (exit {rc})")
+            unpassed.add(s.job)
         elif verdict == "budget":
             # Correctness passed, only the CPU cap was exceeded: no fail-fast.
             budgets.append(f"[{s.job}] {s.name} (exit {rc})")
         elif verdict == "failure":
             failures.append(f"[{s.job}] {s.name} (exit {rc})")
+            unpassed.add(s.job)
 
-    chosen = [s for s in steps if s.job in selected]
+    def needs_failed(job: str) -> bool:
+        """Whether a job this one needs did not pass; says so once."""
+        bad = [n for n in needs.get(job, [])
+               if n in selected and (n in unpassed or n in blocked)]
+        if bad and job not in blocked:
+            blocked.add(job)
+            not_run.append(f"[{job}] (not started: needs {', '.join(bad)}, "
+                           f"which did not pass)")
+        return bool(bad)
+
+    # Job order, then each job's declaration order (AGAST #5901: a job after
+    # the jobs it needs).
+    chosen = [s for job in selected for s in steps if s.job == job]
     # AGAST #4027, #4206: a gate that knows its base may leave out a step no
     # change can reach (ritz0 unit tests, the regression harness self-tests,
     # the differential corpus regression; each by its own measured inputs).
@@ -1388,7 +1651,8 @@ def main(argv: list[str] | None = None) -> int:
     plan_skip = args.skip + scoped_out
     if args.parallel and len(selected) > 1 and not args.dry_run:
         return _run_jobs_parallel(selected, chosen, args, scoped_out, plan_skip,
-                                  boots_likely, cas_log, cas_log_is_artifact)
+                                  boots_likely, cas_log, cas_log_is_artifact,
+                                  needs)
     early, rest = ([], None) if args.no_likely_first else \
         plan_likely_first(chosen, plan_skip)
     ran_early = {s.name for s in early}
@@ -1442,7 +1706,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n{'=' * 70}", flush=True)
         print(f"[boot pool] {len(group)} boot step(s) from "
               f"{', '.join(dict.fromkeys(s.job for s in group))}", flush=True)
-        jobs = pool_boot_jobs(group)
+        jobs = pool_boot_jobs(group, dry_run=args.dry_run)
         results = boot_pool.run_pool(jobs, pool_width,
                                      stop_on_failure=args.fail_fast)
         for r in results:
@@ -1455,12 +1719,16 @@ def main(argv: list[str] | None = None) -> int:
             verdict = classify(s, r.rc)
             if verdict == "setup":
                 setup_errors.append(f"[{s.job}] {s.name} (exit {r.rc})")
+                unpassed.add(s.job)
             elif verdict == "budget":
                 budgets.append(f"[{s.job}] {s.name} (exit {r.rc})")
             elif verdict == "failure":
                 failures.append(f"[{s.job}] {s.name} (exit {r.rc})")
+                unpassed.add(s.job)
 
     for s in order:
+        if needs_failed(s.job):
+            continue
         if s.name in boot_by_name:
             if s.name in ran_boots:
                 continue

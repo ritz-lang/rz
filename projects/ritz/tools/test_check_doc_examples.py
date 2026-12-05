@@ -721,10 +721,12 @@ DOC_TARGET = "check-doc-examples-ritz1"
 
 
 @pytest.mark.unit
-def test_bootstrap_job_checks_doc_examples_under_ritz1_after_the_build():
+def test_bootstrap_jobs_check_doc_examples_under_ritz1_after_the_build():
     import ci_local
 
-    steps = [s for s in ci_local.load_steps() if s.job == "bootstrap"]
+    # The bootstrap jobs in run order: the toolchain job, then the jobs
+    # that need it (AGAST #5901).
+    steps = [s for s in ci_local.load_steps() if s.job in ci_local.BOOTSTRAP_JOBS]
     runs = [s.run.strip() for s in steps]
     names = [s.name for s in steps]
     assert f"make {DOC_TARGET}" in runs, runs

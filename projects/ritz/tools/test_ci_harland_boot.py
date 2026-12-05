@@ -8,7 +8,7 @@ EXCEPTION. Until #1845 nothing ran it but a person, so nothing went red when
 harland stopped booting.
 
 It is a step in main.yml's build-all job, after `./rz build --all`. ci_local.py
-parses main.yml, so every room's gate (`--job build-all --job bootstrap`) boots
+parses main.yml, so every room's gate (build-all and the bootstrap jobs) boots
 harland too. These tests pin two things:
 
   * the wiring: the step exists, gates for real, has a timeout, and its serial
@@ -1099,13 +1099,14 @@ BUILD_STEP = "Build ritz1_bootstrap + ritz1"
 
 
 # --------------------------------------------------------------------------
-# Wiring: main.yml's bootstrap job
+# Wiring: main.yml's bootstrap jobs (AGAST #5901: the toolchain job, then
+# selfhosted-os, which needs it and boots the images)
 # --------------------------------------------------------------------------
 
 
 def _bootstrap() -> list[dict]:
     spec = yaml.safe_load(ci_local.WORKFLOW.read_text())
-    return spec["jobs"]["bootstrap"]["steps"]
+    return [s for j in ci_local.BOOTSTRAP_JOBS for s in spec["jobs"][j]["steps"]]
 
 
 def _boot_steps(steps: list[dict]) -> dict[str, int]:
@@ -1134,12 +1135,15 @@ def test_boots_come_after_the_compilers_are_built():
     assert all(i > build[0] for i in _boot_steps(steps).values())
 
 
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_boot_step_is_a_real_gate(compiler):
+def test_boot_step_is_a_real_gate():
     """Both boots (native and GRUB), no escape hatch, a bound, and not a step
-    ci_local would skip as setup."""
+    ci_local would skip as setup, for each compiler."""
     steps = _bootstrap()
-    step = steps[_boot_steps(steps)[compiler]]
+    for compiler in COMPILERS:
+        _assert_real_boot_gate(steps[_boot_steps(steps)[compiler]])
+
+
+def _assert_real_boot_gate(step: dict) -> None:
     assert not step.get("continue-on-error", False)
     assert "|| true" not in step["run"]
     assert "SKIP_BUILD=1" in step["run"], "the step must consume the OS image, not build it"
@@ -1149,7 +1153,7 @@ def test_boot_step_is_a_real_gate(compiler):
     assert "test_tier1_boot.sh grub" not in step["run"]
     parsed = [
         s for s in ci_local.load_steps()
-        if s.job == "bootstrap" and s.name == step["name"]
+        if s.job in ci_local.BOOTSTRAP_JOBS and s.name == step["name"]
     ]
     assert len(parsed) == 1 and not parsed[0].is_setup
 
@@ -1161,7 +1165,7 @@ def test_boot_tools_installed_in_bootstrap_as_a_setup_step():
     assert installs[0] < min(_boot_steps(steps).values())
     parsed = [
         s for s in ci_local.load_steps()
-        if s.job == "bootstrap" and INSTALL_SCRIPT in s.run
+        if s.job in ci_local.BOOTSTRAP_JOBS and INSTALL_SCRIPT in s.run
     ]
     assert len(parsed) == 1 and parsed[0].is_setup
 

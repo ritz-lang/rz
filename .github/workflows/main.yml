@@ -740,7 +740,23 @@ jobs:
   # Neither subsumes the other: matrix-full covers language features the
   # corpus does not exercise, and regression.sh covers multi-module programs
   # the repros do not. Both must pass.
-  bootstrap:
+  #
+  # AGAST #5901: the bootstrap chain was one serial job of ~30 steps, the
+  # gate's critical path (5,013 s on train-51e9fe58ad9a).  Most of its steps
+  # need only the two compilers, so `toolchain` builds them once (and
+  # nothing else that is slow), hands the build on, and four jobs that
+  # `needs: toolchain` run the rest side by side:
+  #
+  #   compiler-suites    the compiler's own suites: docs, examples, the
+  #                      harness, ritz1-unit, ritz0, matrix-full, regression.sh
+  #   selfhosted-build   ritzlib and every package built by the self-hosted
+  #                      compilers, and the builder-matrix suites
+  #   selfhosted-test    every package's tests under ritz1_bootstrap
+  #   selfhosted-os      the OS image built by each, and booted
+  #
+  # tools/ci_local.py --parallel honours `needs:` the same way: toolchain
+  # first, then the four at once, each in its own checkout.
+  toolchain:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -766,45 +782,6 @@ jobs:
       # because a host's shared venv is not the commit's to change. <1 s.
       - name: Python dependencies match requirements.lock
         run: python tools/python_deps.py
-        working-directory: projects/ritz
-
-      # AGAST #1311. Compile every fenced ```ritz block in the language
-      # documentation with ritz0, the reference compiler.
-      #
-      # Runs before the unit tests because it is ~15s and catches the class
-      # of breakage (a doc teaching syntax the compiler rejects) that is
-      # cheapest to read about first.
-      - name: Documentation examples compile
-        run: make check-doc-examples
-        working-directory: projects/ritz
-
-      # AGAST #1837. docs/RITZ_TOML_SPEC.md is generated from manifest.py, the
-      # schema every ritz.toml / rz.toml is validated against; fail on drift.
-      - name: Manifest spec matches schema
-        run: make check-manifest-spec
-        working-directory: projects/ritz
-
-      # AGAST #3729. Every examples/**/test/*.ritz [[test]] suite, with ritz0.
-      # Nothing else runs them: rz.toml excludes examples from `rz test --all`
-      # (Test workspace), and regression.sh runs each example's test.sh, not
-      # its test/*.ritz. Known failures are listed in tools/example_tests.py,
-      # each citing its ticket; one that passes is stale and fails the step,
-      # as does a test file on disk that did not run. ~40 s cold.
-      - name: Example [[test]] suites
-        run: make example-tests
-        working-directory: projects/ritz
-
-      # Self-tests for scripts/regression.sh itself, which is the gate the
-      # "Differential corpus regression" step below runs. Cheap (well under a
-      # minute, compiles nothing) and placed before the bootstrap so a broken
-      # harness is reported early rather than after a 20-minute build.
-      #
-      # scripts/test-regression-stage5.sh had existed for some time wired into
-      # nothing at all. Both holes these cover — Stage 5's allowlist escape
-      # hatch and #1359's rotted example allowlist — were states in which the
-      # end-to-end regression run printed green.
-      - name: Regression harness self-tests
-        run: make harness-selftest
         working-directory: projects/ritz
 
       # AGAST #5072: if a toolchain-<key> is published for this commit's
@@ -869,6 +846,87 @@ jobs:
         if: ${{ github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && github.event.inputs.tier == 'release') }}
         run: bash projects/ritz/scripts/release-seed-check.sh
 
+      # AGAST #5901: the build above, handed to the jobs below that
+      # `needs: toolchain` (scripts/toolchain-handoff.sh): each seeds it
+      # instead of bootstrapping again.  A toolchain-<key> artifact, the
+      # format a published toolchain uses; ~11 s to pack, ~20 MB.
+      - name: Hand the toolchain build to the jobs that need it
+        run: bash projects/ritz/scripts/toolchain-handoff.sh pack
+
+      - name: Upload the toolchain build
+        uses: actions/upload-artifact@v4
+        with:
+          name: rz-toolchain-handoff
+          path: ${{ runner.temp }}/rz-toolchain-handoff/toolchain-*
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  # The compiler's own suites (AGAST #5901): ~680 s of the old serial chain.
+  compiler-suites:
+    needs: [toolchain]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python, toolchain and ritz0 dependencies
+        uses: ./.github/actions/setup
+        with:
+          clang-version: ${{ env.CLANG_VERSION }}
+
+      - name: Download the toolchain job's build
+        uses: actions/download-artifact@v4
+        with:
+          name: rz-toolchain-handoff
+          path: ${{ runner.temp }}/rz-toolchain-handoff
+
+      # The toolchain job's ritz1_bootstrap + ritz1 build, seeded with fresh
+      # mtimes (scripts/toolchain-handoff.sh), so this job's
+      # `make ritz1-bootstrap` is a no-op rather than a second bootstrap.
+      # Under ci_local the download is a `uses:` step it skips, and the
+      # hand-off directory is the one ci_local shares between its jobs.
+      - name: Seed the toolchain job's build
+        run: bash projects/ritz/scripts/toolchain-handoff.sh seed
+
+      # AGAST #1311. Compile every fenced ```ritz block in the language
+      # documentation with ritz0, the reference compiler.
+      #
+      # Runs before the unit tests because it is ~15s and catches the class
+      # of breakage (a doc teaching syntax the compiler rejects) that is
+      # cheapest to read about first.
+      - name: Documentation examples compile
+        run: make check-doc-examples
+        working-directory: projects/ritz
+
+      # AGAST #1837. docs/RITZ_TOML_SPEC.md is generated from manifest.py, the
+      # schema every ritz.toml / rz.toml is validated against; fail on drift.
+      - name: Manifest spec matches schema
+        run: make check-manifest-spec
+        working-directory: projects/ritz
+
+      # AGAST #3729. Every examples/**/test/*.ritz [[test]] suite, with ritz0.
+      # Nothing else runs them: rz.toml excludes examples from `rz test --all`
+      # (Test workspace), and regression.sh runs each example's test.sh, not
+      # its test/*.ritz. Known failures are listed in tools/example_tests.py,
+      # each citing its ticket; one that passes is stale and fails the step,
+      # as does a test file on disk that did not run. ~40 s cold.
+      - name: Example [[test]] suites
+        run: make example-tests
+        working-directory: projects/ritz
+
+      # Self-tests for scripts/regression.sh itself, which is the gate the
+      # "Differential corpus regression" step below runs. Cheap (well under a
+      # minute, compiles nothing) and placed before the regression steps so a
+      # broken harness is reported before the corpus runs.
+      #
+      # scripts/test-regression-stage5.sh had existed for some time wired into
+      # nothing at all. Both holes these cover — Stage 5's allowlist escape
+      # hatch and #1359's rotted example allowlist — were states in which the
+      # end-to-end regression run printed green.
+      - name: Regression harness self-tests
+        run: make harness-selftest
+        working-directory: projects/ritz
+
       # AGAST #1556. ritz1's own unit suites (ritz1/test/*.ritz: nfa, regex,
       # lexer), built by ritz0 and run as [[test]] files. Red on a file
       # that runs zero tests and on finding zero files: the 23 programs that
@@ -885,48 +943,6 @@ jobs:
         run: make enum-layout-diff
         working-directory: projects/ritz
 
-      # AGAST #3805. ritzlib/tests under ritz1_bootstrap and ritz1. The
-      # regression matrix was the only ritz1_bootstrap run, and two whole ritzlib test
-      # files rotted under ritz1_bootstrap unseen (#3766). ritz0 runs them in the
-      # test job's `rz test --all` and the train's package step (#3909). ~40 s.
-      - name: ritzlib tests (ritz1_bootstrap + ritz1)
-        run: make ritzlib-tests-ritz1
-        working-directory: projects/ritz
-
-      # AGAST #4272, #4317. Every workspace package built by ritz1_bootstrap and by
-      # ritz1: the build-all job's `./rz build --all` again under
-      # each self-hosted compiler. angelo was the last failure (#4245); before
-      # this, nothing would have noticed it breaking again. A package one of
-      # them cannot build is a known-failures/ `build` entry naming that
-      # compiler ("ritz1_bootstrap" or "ritz1").
-      - name: Build every package with ritz1_bootstrap + ritz1
-        run: make build-all-ritz1
-        working-directory: projects/ritz
-
-      # AGAST #5340. The builder-matrix packages whose failure would turn
-      # main red, built and tested the way builder-matrix does after a merge:
-      # `rz build`, then `rz test`, under ritz1. The gate built
-      # buddhafinger and booted it on Harland but ran none of its ritzunit
-      # suite, so train rz-train/bf0424a7b27c passed EXIT=0 and landed main
-      # red (#5338: test_save.ritz, ritz1's `store %T`). The list is
-      # builder_matrix.gate_packages() (MATRIX_PACKAGES less the non-gating
-      # skeleton epics, AGAST #5194); tools/test_selfhosted_gate.py holds the
-      # Makefile target's list to it. Runs before the ritz1_bootstrap sweep
-      # so a red suite stops the job early.
-      - name: Test builder-matrix packages with ritz1
-        run: make builder-matrix-suites
-        working-directory: projects/ritz
-
-      # AGAST #4591. M1.1's criterion: every package's tests pass under ritz1_bootstrap
-      # as under ritz0 (test-all's `rz test --all`). After the ritz1_bootstrap build
-      # sweep, so a package ritz1_bootstrap cannot build is reported there first. A
-      # package that builds but whose tests fail only under ritz1_bootstrap is a
-      # known-failures/ `parity` entry naming ritz1_bootstrap and its ticket (PKG
-      # KNOWN); one that then passes is PKG XPASS and fails the step until
-      # it is delisted. ~2.5 min warm for the whole workspace.
-      - name: Test every package with ritz1_bootstrap
-        run: ./rz test --all --compiler ritz1_bootstrap -j "${RZ_GATE_JOBS:-$(nproc)}"
-
       # AGAST #3928. The documentation examples again, under ritz1_bootstrap and
       # ritz1 (the step above "Documentation examples compile" is
       # ritz0's). Known ritz1_bootstrap failures each name an open ticket and fail the
@@ -934,51 +950,6 @@ jobs:
       - name: Documentation examples compile (ritz1_bootstrap + ritz1)
         run: make check-doc-examples-ritz1
         working-directory: projects/ritz
-
-      # AGAST #1848 (M2.2): the self-hosted compilers build the OS. build-all
-      # boots harland built by RZ_OS_COMPILER (#1845); these two steps build the OS
-      # image (kernel ELF + BOOTX64.EFI + every initramfs package) once each
-      # with ritz1_bootstrap, then ritz1, into out/<compiler>/<profile>/ with
-      # a MANIFEST, and run the same two boots (native UEFI and GRUB-EFI) to
-      # init's ALL TESTS PASSED. COMPILER= makes the boot consume
-      # out/<compiler>/<profile>/ read-only and refuse a stale MANIFEST.
-      # ~40 s each locally (build + 2 boots). Exit 3 = SETUP ERROR, as in
-      # build-all; tools/test_ci_harland_boot.py pins the wiring.
-      - name: Install test tools (QEMU, OVMF, GRUB-EFI for the ritz1_bootstrap-built boots)
-        run: bash .github/scripts/install_boot_tools.sh
-        timeout-minutes: 10
-
-      - name: Build the OS image (ritz1_bootstrap)
-        run: bash projects/indium/tools/build_os.sh ritz1_bootstrap
-        timeout-minutes: 30
-
-      - name: Build the OS image (ritz1)
-        run: bash projects/indium/tools/build_os.sh ritz1
-        timeout-minutes: 30
-
-      - name: Boot harland built by ritz1_bootstrap (native + GRUB-EFI, init Tier-1 suite)
-        run: |
-          rm -rf projects/harland/build/boot-logs/ritz1_bootstrap
-          mkdir -p projects/harland/build/boot-logs/ritz1_bootstrap
-          COMPILER=ritz1_bootstrap KEEP_WORK="$PWD/projects/harland/build/boot-logs/ritz1_bootstrap" SKIP_BUILD=1 bash projects/harland/tools/test_tier1_boot.sh
-        # The script's own BOOT_TIMEOUT, as in build-all's boot (#5030).
-        timeout-minutes: 10
-
-      - name: Boot harland built by ritz1 (native + GRUB-EFI, init Tier-1 suite)
-        run: |
-          rm -rf projects/harland/build/boot-logs/ritz1
-          mkdir -p projects/harland/build/boot-logs/ritz1
-          COMPILER=ritz1 KEEP_WORK="$PWD/projects/harland/build/boot-logs/ritz1" SKIP_BUILD=1 bash projects/harland/tools/test_tier1_boot.sh
-        # The script's own BOOT_TIMEOUT, as in build-all's boot (#5030).
-        timeout-minutes: 10
-
-      - name: Upload ritz1_bootstrap-built harland boot serial logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: harland-ritz1_bootstrap-boot-serial-logs
-          path: projects/harland/build/boot-logs
-          if-no-files-found: warn
 
       # AGAST #1327. Tests must build what they need rather than skip when an
       # artifact is missing: the 10 cache-identity tests from #1279 never
@@ -1085,6 +1056,174 @@ jobs:
         env:
           RITZ_VERIFY_IR: '1'
 
+  # ritzlib and the workspace built by the self-hosted compilers (AGAST
+  # #5901): ~1,330 s of the old serial chain.
+  selfhosted-build:
+    needs: [toolchain]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python, toolchain and ritz0 dependencies
+        uses: ./.github/actions/setup
+        with:
+          clang-version: ${{ env.CLANG_VERSION }}
+
+      - name: Download the toolchain job's build
+        uses: actions/download-artifact@v4
+        with:
+          name: rz-toolchain-handoff
+          path: ${{ runner.temp }}/rz-toolchain-handoff
+
+      # The toolchain job's ritz1_bootstrap + ritz1 build, seeded with fresh
+      # mtimes (scripts/toolchain-handoff.sh), so this job's
+      # `make ritz1-bootstrap` is a no-op rather than a second bootstrap.
+      # Under ci_local the download is a `uses:` step it skips, and the
+      # hand-off directory is the one ci_local shares between its jobs.
+      - name: Seed the toolchain job's build
+        run: bash projects/ritz/scripts/toolchain-handoff.sh seed
+
+      # AGAST #3805. ritzlib/tests under ritz1_bootstrap and ritz1. The
+      # regression matrix was the only ritz1_bootstrap run, and two whole ritzlib test
+      # files rotted under ritz1_bootstrap unseen (#3766). ritz0 runs them in the
+      # test job's `rz test --all` and the train's package step (#3909). ~40 s.
+      - name: ritzlib tests (ritz1_bootstrap + ritz1)
+        run: make ritzlib-tests-ritz1
+        working-directory: projects/ritz
+
+      # AGAST #5340. The builder-matrix packages whose failure would turn
+      # main red, built and tested the way builder-matrix does after a merge:
+      # `rz build`, then `rz test`, under ritz1. The gate built
+      # buddhafinger and booted it on Harland but ran none of its ritzunit
+      # suite, so train rz-train/bf0424a7b27c passed EXIT=0 and landed main
+      # red (#5338: test_save.ritz, ritz1's `store %T`). The list is
+      # builder_matrix.gate_packages() (MATRIX_PACKAGES less the non-gating
+      # skeleton epics, AGAST #5194); tools/test_selfhosted_gate.py holds the
+      # Makefile target's list to it. Runs before the package build sweep
+      # so a red suite stops the job early.
+      - name: Test builder-matrix packages with ritz1
+        run: make builder-matrix-suites
+        working-directory: projects/ritz
+
+      # AGAST #4272, #4317. Every workspace package built by ritz1_bootstrap and by
+      # ritz1: the build-all job's `./rz build --all` again under
+      # each self-hosted compiler. angelo was the last failure (#4245); before
+      # this, nothing would have noticed it breaking again. A package one of
+      # them cannot build is a known-failures/ `build` entry naming that
+      # compiler ("ritz1_bootstrap" or "ritz1").
+      - name: Build every package with ritz1_bootstrap + ritz1
+        run: make build-all-ritz1
+        working-directory: projects/ritz
+
+  # Every package's tests under ritz1_bootstrap (AGAST #5901): ~2,030 s, the
+  # slowest job after the toolchain and so the gate's critical path.
+  selfhosted-test:
+    needs: [toolchain]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python, toolchain and ritz0 dependencies
+        uses: ./.github/actions/setup
+        with:
+          clang-version: ${{ env.CLANG_VERSION }}
+
+      - name: Download the toolchain job's build
+        uses: actions/download-artifact@v4
+        with:
+          name: rz-toolchain-handoff
+          path: ${{ runner.temp }}/rz-toolchain-handoff
+
+      # The toolchain job's ritz1_bootstrap + ritz1 build, seeded with fresh
+      # mtimes (scripts/toolchain-handoff.sh), so this job's
+      # `make ritz1-bootstrap` is a no-op rather than a second bootstrap.
+      # Under ci_local the download is a `uses:` step it skips, and the
+      # hand-off directory is the one ci_local shares between its jobs.
+      - name: Seed the toolchain job's build
+        run: bash projects/ritz/scripts/toolchain-handoff.sh seed
+
+      # AGAST #4591. M1.1's criterion: every package's tests pass under ritz1_bootstrap
+      # as under ritz0 (test-all's `rz test --all`). A package ritz1_bootstrap
+      # cannot build is also reported by selfhosted-build's sweep. A
+      # package that builds but whose tests fail only under ritz1_bootstrap is a
+      # known-failures/ `parity` entry naming ritz1_bootstrap and its ticket (PKG
+      # KNOWN); one that then passes is PKG XPASS and fails the step until
+      # it is delisted. ~2.5 min warm for the whole workspace.
+      - name: Test every package with ritz1_bootstrap
+        run: ./rz test --all --compiler ritz1_bootstrap -j "${RZ_GATE_JOBS:-$(nproc)}"
+
+  # The OS built by each self-hosted compiler, and booted (AGAST #5901):
+  # ~870 s of the old serial chain.
+  selfhosted-os:
+    needs: [toolchain]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python, toolchain and ritz0 dependencies
+        uses: ./.github/actions/setup
+        with:
+          clang-version: ${{ env.CLANG_VERSION }}
+
+      - name: Download the toolchain job's build
+        uses: actions/download-artifact@v4
+        with:
+          name: rz-toolchain-handoff
+          path: ${{ runner.temp }}/rz-toolchain-handoff
+
+      # The toolchain job's ritz1_bootstrap + ritz1 build, seeded with fresh
+      # mtimes (scripts/toolchain-handoff.sh), so this job's
+      # `make ritz1-bootstrap` is a no-op rather than a second bootstrap.
+      # Under ci_local the download is a `uses:` step it skips, and the
+      # hand-off directory is the one ci_local shares between its jobs.
+      - name: Seed the toolchain job's build
+        run: bash projects/ritz/scripts/toolchain-handoff.sh seed
+
+      # AGAST #1848 (M2.2): the self-hosted compilers build the OS. build-all
+      # boots harland built by RZ_OS_COMPILER (#1845); these two steps build the OS
+      # image (kernel ELF + BOOTX64.EFI + every initramfs package) once each
+      # with ritz1_bootstrap, then ritz1, into out/<compiler>/<profile>/ with
+      # a MANIFEST, and run the same two boots (native UEFI and GRUB-EFI) to
+      # init's ALL TESTS PASSED. COMPILER= makes the boot consume
+      # out/<compiler>/<profile>/ read-only and refuse a stale MANIFEST.
+      # ~40 s each locally (build + 2 boots). Exit 3 = SETUP ERROR, as in
+      # build-all; tools/test_ci_harland_boot.py pins the wiring.
+      - name: Install test tools (QEMU, OVMF, GRUB-EFI for the ritz1_bootstrap-built boots)
+        run: bash .github/scripts/install_boot_tools.sh
+        timeout-minutes: 10
+
+      - name: Build the OS image (ritz1_bootstrap)
+        run: bash projects/indium/tools/build_os.sh ritz1_bootstrap
+        timeout-minutes: 30
+
+      - name: Build the OS image (ritz1)
+        run: bash projects/indium/tools/build_os.sh ritz1
+        timeout-minutes: 30
+
+      - name: Boot harland built by ritz1_bootstrap (native + GRUB-EFI, init Tier-1 suite)
+        run: |
+          rm -rf projects/harland/build/boot-logs/ritz1_bootstrap
+          mkdir -p projects/harland/build/boot-logs/ritz1_bootstrap
+          COMPILER=ritz1_bootstrap KEEP_WORK="$PWD/projects/harland/build/boot-logs/ritz1_bootstrap" SKIP_BUILD=1 bash projects/harland/tools/test_tier1_boot.sh
+        # The script's own BOOT_TIMEOUT, as in build-all's boot (#5030).
+        timeout-minutes: 10
+
+      - name: Boot harland built by ritz1 (native + GRUB-EFI, init Tier-1 suite)
+        run: |
+          rm -rf projects/harland/build/boot-logs/ritz1
+          mkdir -p projects/harland/build/boot-logs/ritz1
+          COMPILER=ritz1 KEEP_WORK="$PWD/projects/harland/build/boot-logs/ritz1" SKIP_BUILD=1 bash projects/harland/tools/test_tier1_boot.sh
+        # The script's own BOOT_TIMEOUT, as in build-all's boot (#5030).
+        timeout-minutes: 10
+
+      - name: Upload ritz1_bootstrap-built harland boot serial logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: harland-ritz1_bootstrap-boot-serial-logs
+          path: projects/harland/build/boot-logs
+          if-no-files-found: warn
+
   # AGAST #5074: a compiler release (`ritz1-v1`, ...) seeds the next release's
   # tree (projects/ritz/docs/RELEASE.md). On a `ritz1-v*` tag, once the
   # release tier above is green on the tagged SHA, this attaches the
@@ -1092,7 +1231,7 @@ jobs:
   # push to main that built it) to the GitHub release, where the cache's
   # eviction cannot reach it. `SEED=<name>` fetches it from there.
   release-seed:
-    needs: [build-all, test-all, tools-tests, bootstrap]
+    needs: [build-all, test-all, tools-tests, toolchain, compiler-suites, selfhosted-build, selfhosted-test, selfhosted-os]
     if: startsWith(github.ref, 'refs/tags/ritz1-v')
     runs-on: ubuntu-latest
     timeout-minutes: 10

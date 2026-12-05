@@ -119,13 +119,17 @@ def test_the_non_gating_epics_do_not_pin_the_compiler():
 
 
 def _bootstrap_steps() -> list[dict]:
+    """The bootstrap jobs' steps in run order: the toolchain job, then the
+    jobs that need it (AGAST #5901)."""
     spec = yaml.safe_load(WORKFLOW.read_text())
-    return spec["jobs"]["bootstrap"]["steps"]
+    jobs = ["toolchain"] + [j for j, v in spec["jobs"].items()
+                            if v.get("needs") == ["toolchain"]]
+    return [s for j in jobs for s in spec["jobs"][j]["steps"]]
 
 
 @pytest.mark.integration
-def test_the_gate_step_is_in_the_bootstrap_job():
-    """The bootstrap job is ci_local's default and one of run-gate.sh's
+def test_the_gate_step_is_in_the_bootstrap_jobs():
+    """The bootstrap jobs are ci_local's default and in run-gate.sh's
     --job list, so the step needs no train.sh change (AGAST #5285, #5257
     are queued on it)."""
     steps = _bootstrap_steps()
@@ -138,8 +142,8 @@ def test_the_gate_step_is_in_the_bootstrap_job():
 
 @pytest.mark.integration
 def test_the_gate_step_runs_after_the_compilers_are_built():
-    """The target needs ritz1; the bootstrap job builds it once,
-    early (AGAST #1802), and this step must come after that."""
+    """The target needs ritz1; the toolchain job builds it once
+    (AGAST #1802, #5901), and this step must come after that."""
     names = [s.get("name") for s in _bootstrap_steps()]
     build = names.index("Build ritz1_bootstrap + ritz1")
     me = names.index(STEP)

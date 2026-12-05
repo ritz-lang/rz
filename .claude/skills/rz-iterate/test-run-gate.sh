@@ -519,6 +519,7 @@ l18="$(gate_hdr "$W18" t18)"
 check '[[ -z "$(base_of "$l18")" ]] && grep -qx "BASE=" "$l18"' "no origin/main, no RZ_GATE_BASE: an empty BASE= line"
 check '! cmd_of "$l18" | grep -q -- --diff-base' "and no --diff-base in the command"
 check 'grep -q "ci-local ARGS=--fail-fast --parallel --skip Smoke --job build-all" "$RZ_TEST_ORDER.make"' "make ci-local ran without --diff-base"
+check 'grep -q -- "--job tools-tests --job toolchain --job compiler-suites --job selfhosted-build --job selfhosted-test --job selfhosted-os" "$RZ_TEST_ORDER.make"' "and runs the toolchain job and the four that need it (#5901)"
 # A room gate: its merge-base with origin/main.
 git -C "$W18" update-ref refs/remotes/origin/main "$B18"
 rm -f "$RZ_TEST_ORDER.make"
@@ -534,8 +535,8 @@ check '[[ "$(base_of "$l18")" == "$H18" ]]' "RZ_GATE_BASE wins, resolved to a fu
 rm -f "$RZ_TEST_ORDER.make"
 l18="$(RZ_GATE_BASE=no-such-rev gate_hdr "$W18" t18)"
 check '[[ -z "$(base_of "$l18")" ]] && ! grep -q -- --diff-base "$RZ_TEST_ORDER.make"' "an unresolvable RZ_GATE_BASE is dropped"
-# A userland-scoped gate drops the bootstrap job (compiler_scope succeeds,
-# #5476), and with it --skip Smoke: that names a step in bootstrap only, and
+# A userland-scoped gate drops the bootstrap jobs (compiler_scope succeeds,
+# #5476), and with them --skip Smoke: that names a step in toolchain only, and
 # ci-local refuses a --skip matching no selected step (a deckard/prism train
 # died before its first step on this).
 mkdir -p "$W18/projects/ritz/tools"
@@ -543,7 +544,8 @@ printf '#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n' > "$W18/projects/ritz
 rm -f "$RZ_TEST_ORDER.make"
 l18="$(RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
 check 'grep -q -- "--job build-all --job test-all --job tools-tests" "$RZ_TEST_ORDER.make"' "a userland gate keeps the three userland jobs"
-check '! grep -q -- "--job bootstrap" "$RZ_TEST_ORDER.make"' "and drops the bootstrap job"
+check '! grep -q -- "--job toolchain" "$RZ_TEST_ORDER.make"' "and drops the toolchain job"
+check '! grep -q -- "--job selfhosted-test" "$RZ_TEST_ORDER.make"' "and the jobs that need it"
 check '! grep -q -- "--skip Smoke" "$RZ_TEST_ORDER.make"' "and drops --skip Smoke with it"
 rm -rf "$W18/projects"
 rm -f "$T/bin/make"

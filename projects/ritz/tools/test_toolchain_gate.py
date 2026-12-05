@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import shutil
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -351,6 +352,9 @@ def _build_tree_artifact(tmp_path: Path) -> Path:
     (build / "main.ll").write_text("; ir\n")
     (build / "main_sh.o").write_bytes(b"SH")
     (build / "main.d").write_text("build/main.ll: src/main.ritz\n")
+    # Stamps every .ll depends on, which sort after it (AGAST #5901).
+    (build / "ritz0.hash").write_text("h\n")
+    (build / "seed.stamp").write_text("ritz0 auto\n")
     bindir = toolchain / "usr" / "bin"
     bindir.mkdir(parents=True)
     (bindir / "clang").write_text("#!/bin/sh\n")
@@ -358,10 +362,19 @@ def _build_tree_artifact(tmp_path: Path) -> Path:
     return tmp_path / "artifact"
 
 
-def test_seed_installs_the_whole_build_tree(tmp_path: Path) -> None:
+def test_seed_installs_the_whole_build_tree(tmp_path: Path, monkeypatch) -> None:
     artifact = _build_tree_artifact(tmp_path)
     checkout = tmp_path / "checkout"
     checkout.mkdir()
+    # A real tree is ~500 files and takes ~1 s to copy: let the clock move
+    # between copies, as it does there.
+    copy2 = gate.shutil.copy2
+
+    def slow_copy2(src, dst, *a, **k):
+        time.sleep(0.02)
+        return copy2(src, dst, *a, **k)
+
+    monkeypatch.setattr(gate.shutil, "copy2", slow_copy2)
     gate.seed("unused", key=KEY, cache=tmp_path / "cache",
               tarball=str(artifact / tt.tarball_name(KEY)),
               sha256=_sha(artifact), checkout=checkout)
@@ -373,6 +386,11 @@ def test_seed_installs_the_whole_build_tree(tmp_path: Path) -> None:
     # Newer than the checkout's sources, or make would rebuild the same bytes.
     assert (build / "main.o").stat().st_mtime >= \
         (checkout / "projects").stat().st_mtime
+    # And no seeded file newer than another (AGAST #5901): every .ll depends
+    # on ritz0.hash and seed.stamp, which sort after it; stamped one by one
+    # as copied, they came out newer and make rebuilt all 330 modules.
+    stamps = {f.stat().st_mtime_ns for f in build.iterdir() if f.is_file()}
+    assert len(stamps) == 1, stamps
 
 
 def test_seed_falls_back_to_the_binaries_of_a_runtime_artifact(

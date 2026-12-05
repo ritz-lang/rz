@@ -424,7 +424,7 @@ def test_each_boot_step_has_no_build_action():
     """Every boot step consumes out/ read-only: SKIP_BUILD=1 and no rz build
     or stager build in its run block."""
     offenders = []
-    for job in ("build-all", "bootstrap"):
+    for job in ("build-all", "selfhosted-os"):
         for s in _steps(job):
             run = str(s.get("run", ""))
             if "projects/harland/tools/" not in run or ".sh" not in run:
@@ -441,16 +441,16 @@ def test_each_boot_step_has_no_build_action():
     assert not offenders, "\n".join(offenders)
 
 
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
-def test_one_os_build_step_per_compiler(compiler):
+def test_one_os_build_step_per_compiler():
     """The OS is built once per compiler, before the boots consume it."""
-    steps = _steps("bootstrap")
-    builds = [s for s in steps
-              if (run := str(s.get("run", ""))) and BUILD_OS in run
-              and run.split()[-1] == compiler]
-    assert len(builds) == 1, [
-        (s.get("name"), s.get("run")) for s in steps if BUILD_OS in str(s.get("run", ""))
-    ]
+    steps = _steps("selfhosted-os")
+    for compiler in ("ritz1_bootstrap", "ritz1"):
+        builds = [s for s in steps
+                  if (run := str(s.get("run", ""))) and BUILD_OS in run
+                  and run.split()[-1] == compiler]
+        assert len(builds) == 1, [
+            (s.get("name"), s.get("run")) for s in steps
+            if BUILD_OS in str(s.get("run", ""))]
 
 
 def test_build_all_builds_one_os_image_naming_no_compiler():
@@ -463,7 +463,7 @@ def test_build_all_builds_one_os_image_naming_no_compiler():
 
 
 def test_os_build_steps_come_before_the_boots():
-    steps = _steps("bootstrap")
+    steps = _steps("selfhosted-os")
     first_build = min(i for i, s in enumerate(steps) if BUILD_OS in str(s.get("run", "")))
     boots = [i for i, s in enumerate(steps)
              if "projects/harland/tools/" in str(s.get("run", ""))

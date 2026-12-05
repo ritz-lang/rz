@@ -92,8 +92,8 @@ class TestDiskFloor:
 
 def test_gate_runs_it():
     # A gate that is in no workflow is the bug this file exists for. The
-    # bootstrap job is what ci-local (and so every room gate) runs.
+    # bootstrap jobs are what ci-local (and so every room gate) runs.
     import ci_local
 
-    steps = [s for s in ci_local.load_steps() if s.job == "bootstrap"]
+    steps = [s for s in ci_local.load_steps() if s.job in ci_local.BOOTSTRAP_JOBS]
     assert any("make example-tests" in s.run for s in steps)

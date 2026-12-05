@@ -23,14 +23,16 @@ TARGET = "ritzlib-tests-ritz1"
 
 
 def _bootstrap_runs() -> list[str]:
-    return [s.run.strip() for s in ci_local.load_steps() if s.job == "bootstrap"]
+    return [s.run.strip() for s in ci_local.load_steps()
+            if s.job in ci_local.BOOTSTRAP_JOBS]
 
 
 def test_bootstrap_job_runs_the_target_after_both_compilers_are_built():
     # A gate that is in no workflow is the bug this ticket exists for; the
-    # bootstrap job is what ci-local runs.  It must come after the step that
-    # builds ritz1_bootstrap + ritz1, or it pays a cold serial build.
-    steps = [s for s in ci_local.load_steps() if s.job == "bootstrap"]
+    # bootstrap jobs are what ci-local runs.  It must come after the step that
+    # builds ritz1_bootstrap + ritz1 (the toolchain job, which every other
+    # bootstrap job needs), or it pays a cold serial build.
+    steps = [s for s in ci_local.load_steps() if s.job in ci_local.BOOTSTRAP_JOBS]
     runs = [s.run.strip() for s in steps]
     names = [s.name for s in steps]
     assert f"make {TARGET}" in runs

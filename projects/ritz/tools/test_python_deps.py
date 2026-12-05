@@ -80,7 +80,7 @@ def test_main_yml_runs_the_drift_check_so_the_gate_does_too():
     gated job runs python_deps.py, from projects/ritz, right after the smoke tier
     (Smoke stays the first gate step, #1803; ci-local skips Smoke but runs this)."""
     spec = yaml.safe_load(MAIN_YML.read_text())
-    steps = spec["jobs"]["bootstrap"]["steps"]
+    steps = spec["jobs"]["toolchain"]["steps"]
     names = [s.get("name") for s in steps]
     found = [s for s in steps if "tools/python_deps.py" in str(s.get("run", ""))]
     assert len(found) == 1, names

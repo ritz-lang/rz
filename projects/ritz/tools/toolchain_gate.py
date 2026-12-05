@@ -51,6 +51,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
@@ -368,6 +369,11 @@ def seed_build_tree(root: Path, checkout: Path) -> Path:
         raise GateError(f"{root}: no rz/{BUILD_REL} (not a build-tree artifact)")
     dest = checkout / BUILD_REL
     dest.mkdir(parents=True, exist_ok=True)
+    # One timestamp for every file: stamped one by one as they were copied,
+    # build/ritz0.hash and build/seed.stamp (which every .ll depends on, and
+    # which sort after most of them) came out newer than the objects, and
+    # make rebuilt the whole compiler (AGAST #5901).
+    now = time.time_ns()
     for path in sorted(src.rglob("*")):
         target = dest / path.relative_to(src)
         if path.is_dir():
@@ -383,7 +389,7 @@ def seed_build_tree(root: Path, checkout: Path) -> Path:
             # The tarball is content-addressed with mtime 0; the checkout's
             # sources were written after it.  Make must see the artifacts as
             # newer, or it rebuilds the same bytes.
-            os.utime(target, None)
+            os.utime(target, ns=(now, now))
     return dest
 
 

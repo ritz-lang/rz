@@ -87,7 +87,7 @@ vouches that the subsystems you changed pass **in full** on that commit.
    timeout 540 bash "$W/.claude/skills/rz-iterate/run-gate.sh" --wait "$LOG"
    ```
    Repeat the wait on exit 124. Only exit 0 passes, with one exception: if
-   the only failing step is `[bootstrap] ritz0 unit tests`, the log prints
+   the only failing step is `[compiler-suites] ritz0 unit tests`, the log prints
    `test budget: … breach(es)` and pytest reports `0 failed`, the
    budget-only verdict is terminal. Quote it as `EXIT=2 budget-only: <raw> /
    factor <f> = <norm> vs cap` and do not re-gate. `test budget: no
