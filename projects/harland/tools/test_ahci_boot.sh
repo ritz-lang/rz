@@ -174,7 +174,7 @@ run_qemu() {
         -drive "if=none,id=esp,format=raw,file=fat:rw:$WORK/esp" \
         -device usb-storage,drive=esp,bus=xhci.0,bootindex=0 \
         "${disks[@]}" \
-        -serial "file:$serial" >/dev/null 2>&1 &
+        -serial "file:$serial" >/dev/null 2>"${serial%.log}-qemu.log" &
     local pid=$!
     timed_out=1
     local _i
@@ -209,6 +209,13 @@ if [ "$EMPTY" = "1" ]; then
     if grep -aqE "\[ahci\] [0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]: 0 disks" "$SERIAL"; then
         note "PASS: empty ich9-ahci logged one summary line"
     else
+        # No timeout and no summary: qemu or the guest stopped early. Say
+        # where the serial ended and what qemu printed.
+        echo "----- serial tail (last 40 lines) -----"
+        tail -n 40 "$SERIAL"
+        echo "----- qemu stderr -----"
+        cat "${SERIAL%.log}-qemu.log" 2>/dev/null
+        echo "---------------------------------------"
         note "FAIL: empty controller did not log '0 disks'"
         rc=1
     fi
