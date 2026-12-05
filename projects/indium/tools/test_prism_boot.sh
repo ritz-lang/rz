@@ -477,6 +477,24 @@ if [ "$rc" -eq 0 ]; then
     fi
 fi
 
+# Alt+Tab recolours the two panes' rims and nothing else: the
+# session's two Alt+Tabs each log a rims-only frame, `prism: frame rims
+# <n>px`, a sliver of the screen, never a whole repaint.
+if [ "$rc" -eq 0 ]; then
+    rims="$(grep -aoE 'prism: frame rims [0-9]+px' "$WORK/serial.log" | grep -oE '[0-9]+')"
+    screen_px=$((GOP_WIDTH * GOP_HEIGHT))
+    if [ "$(printf '%s\n' "$rims" | grep -c .)" -lt 2 ]; then
+        echo "FAIL: two Alt+Tabs logged fewer than two rims-only frames (AGAST #5743)" >&2
+        rc=1
+    fi
+    for px in $rims; do
+        if [ "$px" -ge $((screen_px / 10)) ]; then
+            echo "FAIL: a focus change repainted ${px}px of ${screen_px}px, not the rims (AGAST #5743)" >&2
+            rc=1
+        fi
+    done
+fi
+
 # The fullscreen-client boot: `doom` from the terminal maps the frame, gets
 # the keys (Enter picks NEW GAME, Left turns), draws frame after frame, and
 # Ctrl-C returns to a prompt no DOOM key reached.
@@ -534,6 +552,7 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS: the shell echoed keys before Enter, the editor inserted at the caret, and clear left only a prompt"
     echo "PASS: one Ctrl-C stopped a running ping and returned the prompt"
     echo "PASS: over PS/2 alone, with no virtio keyboard, the login, the shell and Super+Space / Alt+Tab work"
+    echo "PASS: Alt+Tab repaints only the two rims"
     echo "PASS: Alt+Enter tiles terminals, Alt+Space cycles the layout, Alt+1..Alt+0 switch among ten desktops, exit retiles, and Alt+\` launches into a tile"
     echo "PASS: vkcube splits the screen, resizes with the layout, and spins"
     echo "PASS: rz, ssh, ssh-keygen, deckard and grab are in the initramfs; init ran none at boot"

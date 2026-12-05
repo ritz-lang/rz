@@ -153,6 +153,20 @@ def test_prism_target_boots_the_translating_machine_on_a_display():
     # default -vga std.
     assert f"-device {VIDEO_DEV}" in qemu, qemu
     assert "-vga std" not in qemu, qemu
+    # KVM where QEMU starts under it, else TCG (AGAST #5731): the line runs
+    # through tools/prism_qemu.sh, which appends harland's accel.sh choice,
+    # and names no accelerator or CPU of its own.
+    assert "./tools/prism_qemu.sh Haswell-v1" in r.stdout, r.stdout
+    words = qemu.split()
+    assert not {"-cpu", "-accel", "-enable-kvm"} & set(words), qemu
+    for accel, args in (("kvm", "-accel kvm -cpu host"), ("tcg", "-accel tcg -cpu Haswell-v1")):
+        run = subprocess.run(
+            ["bash", str(INDIUM / "tools" / "prism_qemu.sh"), "Haswell-v1", "echo", "qemu"],
+            capture_output=True, text=True, check=False,
+            env={"PATH": "/usr/bin:/bin", "ACCEL": accel},
+        )
+        assert run.returncode == 0, run.stderr
+        assert run.stdout.splitlines()[-1] == f"qemu {args}", run.stdout
 
 
 def _boot_script_devices() -> list[str]:

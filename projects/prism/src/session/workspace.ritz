@@ -20,7 +20,7 @@ import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
 import api.display_protocol { DESKTOP_COUNT }
-import backend.scanout { Scanout }
+import backend.scanout { RamFrame, Scanout, present_frame }
 import input.chords { ChordAction, Dispatch, GrabTable }
 import input.key_event { InputEvent, KeyBytes, KEY_REPEAT, key_bytes, keycode }
 import input.keyboard { KeyboardState, ScrollKey }
@@ -30,7 +30,7 @@ import launcher.registry { Registry }
 import pump { DRAIN_BUDGET, Drained, drain }
 import protocol.event { KeyCode, KeyEvent, Modifiers }
 import session.art { paint_backdrop }
-import session.chrome { paint_tile_at }
+import session.chrome { paint_tile_at, paint_tile_rim, tile_rim_pixels }
 import session.desk { ACCENT, Session, session_paint_pane }
 import session.launch { PaneLaunch, launch_items }
 import term.terminal { Terminal, TerminalError, shell_start, terminal_start }
@@ -57,6 +57,25 @@ struct Pane
     rect: Rect
     shown: bool
 
+# What of the desktop's chrome (the wallpaper, the dots, the tiles and their
+# rims) the next paint must redraw, least to most.
+enum Chrome
+    Clean       # all of it is on the frame
+    Rims        # only the focus moved: the rims change colour
+    Whole       # the layout changed: every pixel, composed off the screen
+
+impl Chrome
+    # The more of the two.
+    fn with(self, other: Chrome) -> Chrome
+        match self
+            Chrome.Whole => Chrome.Whole
+            Chrome.Rims =>
+                match other
+                    Chrome.Whole => Chrome.Whole
+                    Chrome.Rims => Chrome.Rims
+                    Chrome.Clean => Chrome.Rims
+            Chrome.Clean => other
+
 pub struct Workspace
     width: i64
     height: i64
@@ -70,7 +89,8 @@ pub struct Workspace
     apps: Registry          # the launcher's apps
     programs: Executables   # the launcher's programs, listed from PATH_DIR once
     wallpaper: Picture      # behind the tiles, covering the screen from its top left
-    chrome_stale: bool      # the wallpaper, tiles and rims must be repainted
+    chrome: Chrome          # what of the chrome the next paint redraws
+    back: RamFrame          # where a whole repaint is composed before it is shown
     dirty: bool
     logged_out: bool        # the last pane's shell exited: the user logged out
 
@@ -93,7 +113,8 @@ impl Workspace
             apps: Registry.builtins(),
             programs: listed_programs(),
             wallpaper: wallpaper,
-            chrome_stale: true,
+            chrome: Chrome.Whole,
+            back: RamFrame.new(width, height),
             dirty: true,
             logged_out: false
         }
@@ -211,8 +232,7 @@ impl Workspace
 
     # The launcher went away: what it covered is repainted.
     fn launcher_closed(self: @&Workspace)
-        self.chrome_stale = true
-        self.dirty = true
+        self.redraw(Chrome.Whole)
 
     # Run `command` in a new pane on the shown desktop.
     fn launch(self: @&Workspace, command: StrView)
@@ -324,15 +344,21 @@ impl Workspace
 
     # Whether the frame must be repainted.
     pub fn needs_paint(self: @Workspace) -> bool
-        self.dirty or self.chrome_stale
+        match self.chrome
+            Chrome.Clean => self.dirty
+            _ => true
+
+    # Mark `chrome` for the next paint, on top of what is already marked.
+    fn redraw(self: @&Workspace, chrome: Chrome)
+        self.chrome = self.chrome.with(chrome)
+        self.dirty = true
 
     # Repaint everything once (the frame a client owned is the session's again).
     pub fn invalidate(self: @&Workspace)
         for i in 0..self.panes.len()
             let p: @&Pane = @&*self.panes.get_ptr(i)
             p.session.invalidate()
-        self.chrome_stale = true
-        self.dirty = true
+        self.redraw(Chrome.Whole)
 
     # Whether any pane has a guest tile up, so the caller animates it.
     pub fn has_guest(self: @&Workspace) -> bool
@@ -380,6 +406,7 @@ impl Workspace
         let _closed: bool = self.tiling.close(gone.surface)
         self.renumber_owners(i)
         self.retile()
+        self.redraw(Chrome.Whole)
 
     # A new pane for `surface`, which the tiling just opened, at its place
     # on the shown desktop, running `command` or, with None, a shell.
@@ -393,25 +420,33 @@ impl Workspace
             session: Session.pane(rect), terminal: -1, surface: surface, rect: rect, shown: true
         })
         self.retile()
+        self.redraw(Chrome.Whole)
         let _started: bool = self.start_terminal(slot, command)
 
     # Lay every pane out where the tiling puts it: the shown desktop's panes
-    # at their places, resized when the place moved; the rest hidden. The
+    # at their places, resized when the place moved; the rest hidden. When
+    # no pane was shown, hidden or moved (the focus moved) only the rims are
+    # redrawn; otherwise the whole desktop is. A pane opened or closed is
+    # the caller's to mark: the list it changed is all retile sees. The
     # state goes on the console, so a transcript shows each change.
     fn retile(self: @&Workspace)
         let places: Vec<Place> = self.tiling.places()
+        var moved: bool = false
         for i in 0..self.panes.len()
             let p: @&Pane = @&*self.panes.get_ptr(i)
-            match place_of(@places, p.surface)
+            let shown: bool = match place_of(@places, p.surface)
                 Some(place) =>
-                    p.shown = place.visible()
                     if not same_rect(p.rect, place.rect())
                         p.rect = place.rect()
                         p.session.relayout(p.rect)
                         self.resize_terminal(i)
-                None => p.shown = false
-        self.chrome_stale = true
-        self.dirty = true
+                        moved = true
+                    place.visible()
+                None => false
+            if shown != p.shown
+                p.shown = shown
+                moved = true
+        self.redraw(if moved then Chrome.Whole else Chrome.Rims)
         let desktop: i64 = self.tiling.active() + 1
         let shown: i64 = self.tiling.count_on(self.tiling.active())
         let layout: StrView = preset_name(self.tiling.preset())
@@ -422,7 +457,10 @@ impl Workspace
         match self.tiling.apply(action)
             TileChange.Opened(surface) => self.add_pane(surface, None)
             TileChange.Full => pass
-            TileChange.Switched(_) => self.retile()
+            TileChange.Switched(_) =>
+                # The desktop dots change with the desktop shown.
+                self.retile()
+                self.redraw(Chrome.Whole)
             TileChange.Cycled(_) => self.retile()
             TileChange.Focused => self.retile()
             TileChange.Launcher => self.toggle_launcher()
@@ -499,33 +537,75 @@ fn renumber_terminals(w: @&Workspace, gone: i64)
         if pk.terminal > gone
             pk.terminal = pk.terminal - 1
 
-# Repaint the wallpaper, the desktop dots, the shown tiles and their rims,
-# then each shown pane's grid. The painter is generic over Scanout, and the
-# compiler has no method generics, so it is a free function.
+# Bring the frame up to date. A whole repaint (the wallpaper, the desktop
+# dots, the shown tiles and their rims, then each shown pane's grid and the
+# launcher) is composed in the workspace's back frame and put on `out` in
+# one pass, so no layer of it is ever seen alone. A focus change writes only
+# the rims; then each shown pane's grid paints the cells that changed,
+# straight onto `out`. The painter is generic over Scanout, and the compiler
+# has no method generics, so it is a free function.
 pub fn workspace_paint<S: Scanout>(w: @&Workspace, out: @&S)
-    let focus: u64 = match w.tiling.focused()
-        Some(surface) => surface.raw()
-        None => 0
-    if w.chrome_stale
-        paint_backdrop(@w.wallpaper, out, Rect.new(0, 0, w.width as u32, w.height as u32))
-        paint_desktop_dots(w, out)
-        for i in 0..w.panes.len()
-            let p: @&Pane = @&*w.panes.get_ptr(i)
+    match w.chrome
+        Chrome.Whole =>
+            paint_whole(w)
+            present_frame(@w.back, out)
+            print("prism: frame whole {w.width * w.height}px\n")
+        Chrome.Rims =>
+            let wrote: i64 = paint_rims(w, out)
+            paint_panes(w, out)
+            print("prism: frame rims {wrote}px\n")
+        Chrome.Clean => paint_panes(w, out)
+    w.chrome = Chrome.Clean
+    w.dirty = false
+
+# Every pixel of the desktop into the back frame.
+fn paint_whole(w: @&Workspace)
+    let back: @&RamFrame = @&w.back
+    paint_backdrop(@w.wallpaper, back, Rect.new(0, 0, w.width as u32, w.height as u32))
+    paint_desktop_dots(w, back)
+    let focus: Option<SurfaceId> = w.tiling.focused()
+    for i in 0..w.panes.len()
+        let p: @&Pane = @&*w.panes.get_ptr(i)
+        p.session.invalidate()
+        # A pane with a guest paints its own two tiles inside the pane;
+        # the outer tile would be wrong beside them.
+        if p.shown and not p.session.has_guest()
+            let tile: Tile = Tile.from_rect(p.rect)
+            paint_tile_at(@tile, back, rim_of(p, focus), @w.wallpaper)
+    paint_panes(w, back)
+
+# Each shown pane's rim in its focus colour; a pane with a guest repaints
+# its own split instead. The pixels it wrote.
+fn paint_rims<S: Scanout>(w: @&Workspace, out: @&S) -> i64
+    let focus: Option<SurfaceId> = w.tiling.focused()
+    var wrote: i64 = 0
+    for i in 0..w.panes.len()
+        let p: @&Pane = @&*w.panes.get_ptr(i)
+        if not p.shown
+            continue
+        if p.session.has_guest()
             p.session.invalidate()
-            # A pane with a guest paints its own two tiles inside the pane;
-            # the outer tile would be wrong beside them.
-            if p.shown and not p.session.has_guest()
-                let tile: Tile = Tile.from_rect(p.rect)
-                let rim: u32 = if p.surface.raw() == focus then ACCENT else TILE_BORDER
-                paint_tile_at(@tile, out, rim, @w.wallpaper)
-        w.chrome_stale = false
+            wrote += p.rect.area() as i64
+        else
+            let tile: Tile = Tile.from_rect(p.rect)
+            paint_tile_rim(@tile, out, rim_of(p, focus), @w.wallpaper)
+            wrote += tile_rim_pixels(@tile)
+    wrote
+
+# Each shown pane's grid, then the launcher over them.
+fn paint_panes<S: Scanout>(w: @&Workspace, out: @&S)
+    let focus: Option<SurfaceId> = w.tiling.focused()
     for j in 0..w.panes.len()
         let p: @&Pane = @&*w.panes.get_ptr(j)
         if p.shown
-            let rim: u32 = if p.surface.raw() == focus then ACCENT else TILE_BORDER
-            session_paint_pane(@&p.session, out, rim, @w.wallpaper)
+            session_paint_pane(@&p.session, out, rim_of(p, focus), @w.wallpaper)
     launcher_paint(@w.launcher, out)
-    w.dirty = false
+
+# The rim colour of `p` when `focus` is the focused pane's name.
+fn rim_of(p: @Pane, focus: Option<SurfaceId>) -> u32
+    match focus
+        Some(f) => if p.surface.raw() == f.raw() then ACCENT else TILE_BORDER
+        None => TILE_BORDER
 
 # One dot per desktop: the shown one in the accent, one with panes lighter
 # than an empty one.
