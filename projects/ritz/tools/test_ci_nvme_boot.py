@@ -15,6 +15,11 @@ translate 512-byte sectors to 4 KiB LBAs (read-modify-write for unaligned
 writes) and describe multi-page transfers with PRP2 / PRP lists. The driver
 logs the LBA size it found, so the 4 KiB step cannot pass on 512-byte LBAs.
 
+AGAST #5898: each step boots a third time with \\harland\\fault-nvme, which
+makes the driver give up on the first write just before its completion
+arrives. The driver must drop that late completion, reset the queue, retry,
+and still save the image without clobbering the sectors beside it.
+
 These tests pin, as test_ci_msix_boot.py does for its boot:
 
   * the wiring: the step exists after the MSI-X boot and before the log
@@ -51,7 +56,9 @@ MSIX_SCRIPT = "projects/harland/tools/test_msix_boot.sh"
 # The QEMU stub models the kernel's storage guard (AGAST #4883): an ESP
 # without \harland\storage-format is the guard boot, which gets
 # $FAKE_GUARD_SERIAL (default: kfs refusing harland-data) and writes nothing
-# to the data drive unless FAKE_GUARD_WRITE=1. Otherwise it writes
+# to the data drive unless FAKE_GUARD_WRITE=1. An ESP with
+# \harland\fault-nvme is the fault boot (AGAST #5898), which gets
+# $FAKE_FAULT_SERIAL and logs "FAULT BOOT" to $STUB_LOG. Otherwise it writes
 # $FAKE_SERIAL to the `-serial file:PATH` it was given; with FAKE_PERSIST=1
 # it also writes a goliath block-store header (sector 0:
 # "GOLIATHB", version 2, 512-byte sectors, image at sector 2, 100 bytes) and
@@ -66,6 +73,9 @@ for a in "$@"; do
     case "$prev $a" in "-drive format=raw,file=fat:rw:"*)
         if [ ! -e "${a#format=raw,file=fat:rw:}/harland/storage-format" ]; then
             serial="${FAKE_GUARD_SERIAL-$GUARD_SERIAL}" persist="${FAKE_GUARD_WRITE:-0}"
+        fi
+        if [ -e "${a#format=raw,file=fat:rw:}/harland/fault-nvme" ]; then
+            serial="$FAKE_FAULT_SERIAL"; echo "FAULT BOOT" >> "$STUB_LOG"
         fi ;;
     esac
     prev="$a"
@@ -99,11 +109,11 @@ open(out, "wb").close()
 """
 
 
-def _pattern_fnv() -> int:
-    """FNV-1a (32-bit) of LBAs 1-200 of the data disk, from the pattern's
-    definition: sector N is ("LBA" + u32le(N) + "!") * 64."""
+def _pattern_fnv(first: int = 1) -> int:
+    """FNV-1a (32-bit) of 200 sectors of the data disk from `first`, from
+    the pattern's definition: sector N is ("LBA" + u32le(N) + "!") * 64."""
     h = 0x811C9DC5
-    for n in range(1, 201):
+    for n in range(first, first + 200):
         for b in (b"LBA" + struct.pack("<I", n) + b"!") * 64:
             h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
     return h
@@ -124,6 +134,24 @@ NET_SKIPPED = r"[net] Network self-tests skipped: boot option off\n"
 SUITE_PASSED = r"  Results: 10 passed, 0 failed\n  ALL TESTS PASSED\n"
 PASSED = NET_SKIPPED + nvme_line() + INITRAMFS + PERSIST + SUITE_PASSED
 # The guard boot (no \harland\storage-format): kfs leaves harland-data alone.
+# The fault boot's own lines (AGAST #5898): the driver gave up on cid 14,
+# dropped its late completion, reset the queue and retried; the read of the
+# disk's end afterwards hashes the pattern.
+FAULT_GAVE_UP = r"[nvme] fault-nvme: gave up on cid 14 just before its completion\n"
+FAULT_DROPPED = r"[nvme] harland-data queue 1: dropped the completion of cid 14, no longer outstanding\n"
+FAULT_RESET = r"[nvme] harland-data I/O queue 1: reset after a timeout, retrying\n"
+
+
+def tail_line(fnv: int | None = None) -> str:
+    fnv = _pattern_fnv(8192 - 200) if fnv is None else fnv
+    return rf"[msix] nvme harland-data nsid 1: LBA 7992-8191 fnv1a={fnv}\n"
+
+
+FAULT_LINES = FAULT_GAVE_UP + FAULT_DROPPED + FAULT_RESET + tail_line()
+# What the unfixed driver logged in the gate (AGAST #5898): the late
+# completion answers the next command, and every one after it.
+DESYNC = (FAULT_GAVE_UP + r"[nvme] command 0x1 timed out\n"
+          r"[nvme] completion for cid 14, expected 15\n")
 GUARD_SERIAL = (r"kfs: block device 1 holds data that is not a goliath image; not using it\n"
                 r"  [!!] Persistent storage (disk holds other data; boot option storage-format formats it)\n")
 
@@ -215,7 +243,7 @@ def _stub(stubs: Path, name: str, body: str) -> None:
 
 
 def _run(tree, serial: str = "", *, persist=True, qemu=True,
-         env_extra=None) -> subprocess.CompletedProcess:
+         fault: str | None = None, env_extra=None) -> subprocess.CompletedProcess:
     stubs = tree["stubs"]
     _stub(stubs, "qemu-img", QEMU_IMG_STUB)
     if qemu:
@@ -234,6 +262,8 @@ def _run(tree, serial: str = "", *, persist=True, qemu=True,
         "OVMF_CODE": str(tree["ovmf"]),
         "STUB_LOG": str(tree["tmp"] / "stub.log"),
         "FAKE_SERIAL": serial,
+        # The fault boot logs what the main boot does, plus its own lines
+        "FAKE_FAULT_SERIAL": serial + FAULT_LINES if fault is None else fault,
         "FAKE_PERSIST": "1" if persist else "0",
         "GUARD_SERIAL": GUARD_SERIAL,
         **(env_extra or {}),
@@ -263,8 +293,12 @@ def test_all_checks_pass_on_two_nvme_disks_and_no_virtio_blk(tree):
     # harland-root must come first: it is block device 0, the initramfs.
     assert argv.index("harland-root") < argv.index("harland-data")
     assert "virtio-blk" not in argv
-    # Two boots: the guard boot, then the one with storage-format.
-    assert len(argv.splitlines()) == 2
+    # Three boots: the guard boot, the one with storage-format, then the
+    # fault boot, which alone has fault-nvme.
+    assert len(argv.splitlines()) == 4
+    assert argv.splitlines()[3] == "FAULT BOOT"
+    assert "PASS (fault): the late completion of cid 14 was dropped" in r.stdout
+    assert "fault-nvme" in (keep / "nvme-fault.log").read_text()
     assert "PASS (guard): kfs refused harland-data" in r.stdout
     assert "PASS (guard): harland-data still holds the pattern" in r.stdout
     assert "not using it" in (keep / "nvme-guard.log").read_text()
@@ -293,15 +327,14 @@ def test_guard_boot_that_writes_the_data_disk_fails(tree):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("line", [
-    pytest.param(nvme_line(fnv=_pattern_fnv() ^ 1), id="wrong-data"),
-    pytest.param(nvme_line(sectors=8191), id="wrong-size"),
-    pytest.param("", id="no-namespace"),
-])
-def test_bad_or_missing_pattern_read_fails(tree, line):
-    r = _run(tree, line + INITRAMFS + PERSIST + SUITE_PASSED)
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert "FAIL: harland-data" in r.stdout
+def test_bad_or_missing_pattern_read_fails(tree):
+    rows = [("wrong-data", nvme_line(fnv=_pattern_fnv() ^ 1)),
+            ("wrong-size", nvme_line(sectors=8191)),
+            ("no-namespace", "")]
+    for row, line in rows:
+        r = _run(tree, line + INITRAMFS + PERSIST + SUITE_PASSED)
+        assert r.returncode == 1, f"{row}: " + r.stdout + r.stderr
+        assert "FAIL: harland-data" in r.stdout, f"{row}: " + r.stdout
 
 
 @pytest.mark.integration
@@ -427,3 +460,42 @@ def _plant_image(root: Path) -> None:
         "source_tree": "", "files": files,
     }))
 
+
+
+# --------------------------------------------------------------------------
+# AGAST #5898: one command times out, and nothing after it may suffer
+# --------------------------------------------------------------------------
+
+
+def _fault_rows() -> list[tuple[str, str, str]]:
+    """(row, the fault boot's serial, a line the verdict must print)."""
+    passed = NET_SKIPPED + nvme_line() + INITRAMFS + PERSIST + SUITE_PASSED
+    wrong_tail = FAULT_GAVE_UP + FAULT_DROPPED + FAULT_RESET + tail_line(_pattern_fnv(8192 - 200) ^ 1)
+    return [
+        # The unfixed driver: the timed-out write's completion is taken as
+        # the next command's, and the save fails.
+        ("desync", DESYNC + NET_SKIPPED + nvme_line() + INITRAMFS + SUITE_PASSED,
+         "FAIL (fault): a late completion answered a later command"),
+        ("fault-never-fired", passed + FAULT_LINES.replace(FAULT_GAVE_UP, ""),
+         "FAIL (fault): no '[nvme] fault-nvme: gave up"),
+        ("late-completion-kept", passed + FAULT_LINES.replace(FAULT_DROPPED, ""),
+         "FAIL (fault): no '[nvme] harland-data queue Q: dropped"),
+        ("queue-never-reset", passed + FAULT_LINES.replace(FAULT_RESET, ""),
+         "FAIL (fault): no '[nvme] harland-data I/O queue Q: reset"),
+        ("no-read-after-the-fault", passed + FAULT_LINES.replace(tail_line(), ""),
+         "FAIL (fault): want"),
+        ("wrong-read-after-the-fault", passed + wrong_tail, "FAIL (fault): want"),
+        # The driver recovered in the log, but the save never reached the disk.
+        ("save-failed", NET_SKIPPED + nvme_line() + INITRAMFS + SUITE_PASSED + FAULT_LINES,
+         "did not save a goliath image"),
+    ]
+
+
+@pytest.mark.integration
+def test_fault_boot_that_does_not_recover_fails(tree):
+    """AGAST #5898: one row per way the fault boot can go wrong, each run
+    after a main boot that passes."""
+    for row, fault, want in _fault_rows():
+        r = _run(tree, PASSED, fault=fault)
+        assert r.returncode == 1, f"{row}: " + r.stdout + r.stderr
+        assert want in r.stdout, f"{row}: " + r.stdout
