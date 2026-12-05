@@ -33,7 +33,7 @@ import lib.compile_bind { Bindings, bindings_for, comp_slot_needed, comprehensio
 import lib.compiled { CompiledCode, CompiledModule, compiled_module }
 import lib.compile_block { Block, CompVar, LoopFrame, Place, Range, Unwind, fast_place,
                            global_place, named_place }
-import lib.compile_error { CompileError, items_of, text_of }
+import lib.compile_error { CompileError, items_of, ast_text }
 import lib.compile_literal { binary_op_code, compare_op_code, parse_integer }
 import lib.compile_surface
 import lib.symtable { BindingScope, Scope, ScopeId, ScopeKind, SymTable, Symbol }
@@ -129,9 +129,9 @@ impl Compiler
         var frees: Vec<StrView> = vec_new<StrView>()
         for sym in s.symbols()
             if sym.is_parameter()
-                vars.push(text_of(ast, sym.name())?)
+                vars.push(ast_text(ast, sym.name())?)
         for sym in s.symbols()
-            let shown: StrView = text_of(ast, sym.name())?
+            let shown: StrView = ast_text(ast, sym.name())?
             match sym.resolution()
                 Local =>
                     if not sym.is_parameter()
@@ -145,7 +145,7 @@ impl Compiler
         match self.bindings.comp_names_of(scope)
             Some(names) =>
                 for i in 0..names.len()
-                    comp_names.push(text_of(ast, names.get(i))?)
+                    comp_names.push(ast_text(ast, names.get(i))?)
             None => pass
         self.block().declare(ast, @vars, temp_n, @comp_names, @cells, @frees)
 
@@ -225,7 +225,8 @@ impl Compiler
                 self.compile_raise(ast, table, exc, cause)?
             Yield { value } => return Err(CompileError.Unsupported("yield"))
             YieldFrom { value } => return Err(CompileError.Unsupported("yield from"))
-            Assert { test, msg } => return Err(CompileError.Unsupported("assert statement"))
+            Assert { test, msg } =>
+                self.compile_assert(ast, table, test, msg)?
             Import { names } =>
                 self.compile_import(ast, table, names)?
             ImportFrom { module, names, level } =>
@@ -346,7 +347,7 @@ impl Compiler
         match ctx
             Load =>
                 self.compile_node(ast, table, value)?
-                let text: StrView = text_of(ast, attr)?
+                let text: StrView = ast_text(ast, attr)?
                 let at: i64 = self.block().name_index(text)
                 self.block().emit(Opcode.LoadAttr, at)?
             Store => return Err(CompileError.Unsupported("attribute in store context"))
@@ -393,7 +394,7 @@ impl Compiler
         let sym: @Symbol = match s.find(name)
             Some(x) => x
             None => return Err(CompileError.UnresolvedName(name))
-        let text: StrView = text_of(ast, name)?
+        let text: StrView = ast_text(ast, name)?
         let fast: bool = self.block().fast_locals()
         let slot: Option<i64> = match sym.resolution()
             Local =>
@@ -420,7 +421,7 @@ impl Compiler
 
     fn delete_name(self: @&Compiler, ast: @&Ast, table: @&SymTable,
                    name: TextId) -> Result<(), CompileError>
-        let text: StrView = text_of(ast, name)?
+        let text: StrView = ast_text(ast, name)?
         self.block().emit_helper(DELETE_NAME)?
         self.block().emit_const(Constant.Text(text))?
         self.block().emit(Opcode.Call, 1)?
@@ -457,7 +458,7 @@ impl Compiler
             Name { id, ctx } => self.store_name(ast, table, id)?
             Attribute { value, attr, ctx } =>
                 self.compile_node(ast, table, value)?
-                let text: StrView = text_of(ast, attr)?
+                let text: StrView = ast_text(ast, attr)?
                 let at: i64 = self.block().name_index(text)
                 self.block().emit(Opcode.StoreAttr, at)?
             Subscript { value, slice, ctx } =>
@@ -509,7 +510,7 @@ impl Compiler
                            rhs: NodeId) -> Result<(), CompileError>
         let object: Place = self.block().temp(ast, node_id, 0)?
         let result: Place = self.block().temp(ast, node_id, 1)?
-        let at: i64 = self.block().name_index(text_of(ast, attr)?)
+        let at: i64 = self.block().name_index(ast_text(ast, attr)?)
         self.compile_node(ast, table, value)?
         self.block().store(object)?
         self.block().load(object)?
@@ -673,13 +674,31 @@ impl Compiler
 
     fn delete_attribute(self: @&Compiler, ast: @&Ast, table: @&SymTable,
                         value: NodeId, attr: TextId) -> Result<(), CompileError>
-        let text: StrView = text_of(ast, attr)?
+        let text: StrView = ast_text(ast, attr)?
         self.block().emit_helper(DELETE_ATTR)?
         self.compile_node(ast, table, value)?
         self.block().emit_const(Constant.Text(text))?
         self.block().emit(Opcode.Call, 2)?
         self.block().emit(Opcode.PopTop, 0)?
         Ok(())
+
+    # `assert test` and `assert test, message` lower to a jump over
+    # `raise AssertionError` or `raise AssertionError(message)`.
+    fn compile_assert(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                      test: NodeId, msg: Seq) -> Result<(), CompileError>
+        self.compile_node(ast, table, test)?
+        let skip: i64 = self.block().emit_jump(Opcode.JumpIfTrue)?
+        self.block().emit_helper(RAISE)?
+        self.block().emit_helper("AssertionError")?
+        let messages: [NodeId] = items_of(ast, msg)?
+        if messages.len == 1
+            self.compile_node(ast, table, messages[0])?
+            self.block().emit(Opcode.Call, 1)?
+        else
+            self.block().emit(Opcode.Call, 0)?
+        self.block().emit(Opcode.Call, 1)?
+        self.block().emit(Opcode.PopTop, 0)?
+        self.block().patch_here(skip)
 
     fn compile_raise(self: @&Compiler, ast: @&Ast, table: @&SymTable,
                      exc: Seq, cause: Seq) -> Result<(), CompileError>
@@ -842,7 +861,7 @@ impl Compiler
                         let names: [TextId] = match ast.text_items(arg)
                             Some(x) => x
                             None => return Err(CompileError.Malformed)
-                        let shown: StrView = if names.len == 1 then text_of(ast, names[0])? else ""
+                        let shown: StrView = if names.len == 1 then ast_text(ast, names[0])? else ""
                         self.block().emit_const(Constant.Text(shown))?
                         self.compile_node(ast, table, value)?
                     _ => return Err(CompileError.Malformed)
@@ -945,16 +964,16 @@ impl Compiler
                 Field { value, conversion, format_spec } => break
         if next == at + 1
             match string_part(ast, parts[at])?
-                Text(id) => self.block().emit_const(Constant.Text(text_of(ast, id)?))?
+                Text(id) => self.block().emit_const(Constant.Text(ast_text(ast, id)?))?
                 Field { value, conversion, format_spec } => pass
             return Ok(next)
         var run: String = string_new()
         for i in at..next
             match string_part(ast, parts[i])?
-                Text(id) => run.push_str(text_of(ast, id)?)
+                Text(id) => run.push_str(ast_text(ast, id)?)
                 Field { value, conversion, format_spec } => pass
         let merged: TextId = ast.intern(run.as_view())
-        self.block().emit_const(Constant.Text(text_of(ast, merged)?))?
+        self.block().emit_const(Constant.Text(ast_text(ast, merged)?))?
         Ok(next)
 
     # ---------------------------------------------------------------- imports
@@ -968,7 +987,7 @@ impl Compiler
                 None => return Err(CompileError.DanglingNode(alias))
             match node
                 Alias { name, asname } =>
-                    let module_text: StrView = text_of(ast, name)?
+                    let module_text: StrView = ast_text(ast, name)?
                     let written: [TextId] = match ast.text_items(asname)
                         Some(x) => x
                         None => return Err(CompileError.Malformed)
@@ -1009,7 +1028,7 @@ impl Compiler
                 None => return Err(CompileError.DanglingNode(alias))
             match node
                 Alias { name, asname } =>
-                    let shown: StrView = text_of(ast, name)?
+                    let shown: StrView = ast_text(ast, name)?
                     let written: [TextId] = match ast.text_items(asname)
                         Some(x) => x
                         None => return Err(CompileError.Malformed)
@@ -1245,7 +1264,7 @@ impl Compiler
         let decs: [NodeId] = items_of(ast, decorators)?
         for dec in decs
             self.compile_node(ast, table, dec)?
-        let label: StrView = text_of(ast, name)?
+        let label: StrView = ast_text(ast, name)?
         let scope: ScopeId = self.nested_scope(id)?
         self.block().emit_helper(MAKE_FUNCTION)?
         let code_id: i64 = self.compile_block(
@@ -1265,7 +1284,7 @@ impl Compiler
         let kw_items: [NodeId] = items_of(ast, keywords)?
         for dec in decs
             self.compile_node(ast, table, dec)?
-        let label: StrView = text_of(ast, name)?
+        let label: StrView = ast_text(ast, name)?
         let scope: ScopeId = self.nested_scope(id)?
         self.block().emit_helper(BUILD_CLASS)?
         let code_id: i64 = self.compile_block(
@@ -1293,7 +1312,7 @@ impl Compiler
                 let names: [TextId] = match ast.text_items(arg)
                     Some(x) => x
                     None => return Err(CompileError.Malformed)
-                let shown: StrView = if names.len == 1 then text_of(ast, names[0])? else ""
+                let shown: StrView = if names.len == 1 then ast_text(ast, names[0])? else ""
                 self.block().emit_const(Constant.Text(shown))?
                 self.compile_node(ast, table, value)
             _ => Err(CompileError.Malformed)
@@ -1470,7 +1489,7 @@ impl Compiler
     fn comprehension_place(self: @&Compiler, ast: @&Ast, table: @&SymTable,
                            name: TextId) -> Result<Place, CompileError>
         if comp_slot_needed(table, self.block().scope(), name)
-            return match self.block().comp_slot(text_of(ast, name)?)
+            return match self.block().comp_slot(ast_text(ast, name)?)
                 Some(slot) => Ok(slot)
                 None => Err(CompileError.Malformed)
         self.name_place(ast, table, name)
@@ -1497,7 +1516,8 @@ impl Compiler
         let start: i64 = self.block().len()
         let jump_end: i64 = self.block().emit_jump(Opcode.ForIter)?
         self.store_target(ast, table, parts.target)?
-        for cond in items_of(ast, parts.filters)?
+        let conds: [NodeId] = items_of(ast, parts.filters)?
+        for cond in conds
             self.compile_node(ast, table, cond)?
             let jump: i64 = self.block().emit_jump(Opcode.JumpIfFalse)?
             self.block().patch(jump, start)?
@@ -1598,10 +1618,10 @@ fn merged_string(ast: @&Ast, parts: [NodeId]) -> Result<StrView, CompileError>
     var text: String = string_new()
     for part in parts
         match string_part(ast, part)?
-            Text(id) => text.push_str(text_of(ast, id)?)
+            Text(id) => text.push_str(ast_text(ast, id)?)
             Field { value, conversion, format_spec } => return Err(CompileError.Malformed)
     let merged: TextId = ast.intern(text.as_view())
-    text_of(ast, merged)
+    ast_text(ast, merged)
 
 fn is_starred(ast: @&Ast, id: NodeId) -> bool
     match ast.get(id)
@@ -1620,9 +1640,9 @@ fn join_text_ids(ast: @&Ast, ids: TextSeq,
     for i in 0..items.len
         if i > 0
             out.push_str(sep)
-        out.push_str(text_of(ast, items[i])?)
+        out.push_str(ast_text(ast, items[i])?)
     let id: TextId = ast.intern(out.as_view())
-    text_of(ast, id)
+    ast_text(ast, id)
 
 fn join_aliases(ast: @&Ast, names: Seq) -> Result<StrView, CompileError>
     let items: [NodeId] = items_of(ast, names)?
@@ -1634,16 +1654,16 @@ fn join_aliases(ast: @&Ast, names: Seq) -> Result<StrView, CompileError>
             Some(n) => n
             None => return Err(CompileError.DanglingNode(items[i]))
         match node
-            Alias { name, asname } => out.push_str(text_of(ast, name)?)
+            Alias { name, asname } => out.push_str(ast_text(ast, name)?)
             _ => return Err(CompileError.Malformed)
     let id: TextId = ast.intern(out.as_view())
-    text_of(ast, id)
+    ast_text(ast, id)
 
 fn arg_name(ast: @&Ast, arg: NodeId) -> Result<StrView, CompileError>
     match ast.get(arg)
         Some(node) =>
             match node
-                Arg { name, annotation } => text_of(ast, name)
+                Arg { name, annotation } => ast_text(ast, name)
                 _ => Err(CompileError.Malformed)
         None => Err(CompileError.DanglingNode(arg))
 
