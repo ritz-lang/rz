@@ -1,0 +1,238 @@
+# iris.core flex: rows and columns (docs/DESIGN.md §5.2).
+#
+# The flex subset Iris supports: grow, shrink, basis, min and max, gap,
+# justify, align, align_self and wrap. A `Fr(n)` length on an item's main
+# axis is `grow(n)` from a zero basis, so `spacer(Fr(1))` takes a share of
+# the free space. Shrinking is weighted by each item's size, as in CSS.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+
+import iris.core.geom { Axis, Length, Rect, Size, at_least_zero, larger }
+import iris.core.layout { Measure, arrange_node, measure_node }
+import iris.core.style { Align, Justify, Style }
+import iris.core.tree { LayoutTree, NodeId }
+
+# One flex child: its hypothetical main size and the one it was given.
+struct FlexItem
+    id: NodeId
+    hypothetical: f32
+    grow: f32
+    shrink: f32
+    size: f32
+
+# A run of `FlexItem`s laid out on one line.
+struct FlexLine
+    first: i64
+    count: i64
+
+# Where an item starts from on the main axis, and how much it grows.
+struct FlexBasis
+    basis: f32
+    grow: f32
+
+# The content size of a flex container's children, laid out along `axis`
+# inside `inner`: the longest line by the lines stacked with their gaps.
+pub fn flex_content<M: Measure>(
+    tree: @&LayoutTree,
+    id: NodeId,
+    st: @Style,
+    axis: Axis,
+    inner: Size,
+    measurer: @&M
+) -> Size
+    let items: Vec<FlexItem> = flex_items(tree, id, axis, inner, measurer)
+    let lines: Vec<FlexLine> = flex_lines(@items, st.wrap, inner.along(axis), st.gap)
+    var main: f32 = 0.0
+    var cross: f32 = 0.0
+    for line in @lines
+        main = larger(main, line_main(@items, line, st.gap))
+        cross += line_cross_content(tree, @items, line, axis, inner.along(axis.cross()), measurer)
+    if lines.len() > 1
+        cross += st.gap * ((lines.len() - 1) as f32)
+    Size.on_axis(axis, main, cross)
+
+# Arranges a flex container's children inside `inner` along `axis`.
+pub fn arrange_flex<M: Measure>(
+    tree: @&LayoutTree,
+    id: NodeId,
+    st: @Style,
+    axis: Axis,
+    inner: Rect,
+    measurer: @&M
+)
+    let space: Size = inner.size()
+    let inner_main: f32 = space.along(axis)
+    var items: Vec<FlexItem> = flex_items(tree, id, axis, space, measurer)
+    let lines: Vec<FlexLine> = flex_lines(@items, st.wrap, inner_main, st.gap)
+    var cross_at: f32 = 0.0
+    for line in @lines
+        resolve_line(tree, @&items, line, axis, inner_main, st.gap)
+        var line_cross: f32 = space.along(axis.cross())
+        if lines.len() > 1
+            line_cross = line_cross_content(tree, @items, line, axis, line_cross, measurer)
+        let leftover: f32 = inner_main - line_main(@items, line, st.gap)
+        var main_at: f32 = 0.0
+        var between: f32 = st.gap
+        match st.justify
+            Start => pass
+            Center => main_at = leftover / 2.0
+            End => main_at = leftover
+            SpaceBetween =>
+                if leftover > 0.0 and line.count > 1
+                    between = st.gap + leftover / ((line.count - 1) as f32)
+        for i in line.first..line.first + line.count
+            let item: FlexItem = items.get(i)
+            let how: Align = tree.align_in(item.id, st.align)
+            let cross_len: f32 = item_cross(tree, @item, axis, how, line_cross, measurer)
+            let cross_at_item: f32 = cross_at + how.offset(line_cross, cross_len)
+            let offset: Size = Size.on_axis(axis, main_at, cross_at_item)
+            let size: Size = Size.on_axis(axis, item.size, cross_len)
+            arrange_node(tree, item.id, inner.part(offset, size), measurer)
+            main_at += item.size + between
+        cross_at += line_cross + st.gap
+
+fn flex_items<M: Measure>(
+    tree: @&LayoutTree,
+    id: NodeId,
+    axis: Axis,
+    inner: Size,
+    measurer: @&M
+) -> Vec<FlexItem>
+    var items: Vec<FlexItem> = vec_new<FlexItem>()
+    let inner_main: f32 = inner.along(axis)
+    var at: Option<NodeId> = tree.first_child(id)
+    loop
+        match at
+            Some(child) =>
+                let cst: Style = tree.style(child)
+                let start: FlexBasis = item_basis(tree, child, @cst, axis, inner, measurer)
+                let hypothetical: f32 = cst.clamp(axis, start.basis, inner_main)
+                items.push(FlexItem {
+                    id: child,
+                    hypothetical: hypothetical,
+                    grow: start.grow,
+                    shrink: cst.shrink,
+                    size: hypothetical
+                })
+                at = tree.next_sibling(child)
+            None => break
+    items
+
+# The item's `basis` if definite, else its main length: zero and that
+# share of growth for `Fr`, the length for `Px`/`Pct`, its measure for `Auto`.
+fn item_basis<M: Measure>(
+    tree: @&LayoutTree,
+    child: NodeId,
+    cst: @Style,
+    axis: Axis,
+    inner: Size,
+    measurer: @&M
+) -> FlexBasis
+    let inner_main: f32 = inner.along(axis)
+    match cst.basis.definite(inner_main)
+        Some(b) => return FlexBasis { basis: b, grow: cst.grow }
+        None => pass
+    let main: Length = cst.length(axis)
+    match main
+        Fr(share) => FlexBasis { basis: 0.0, grow: share }
+        Auto | Px | Pct =>
+            match main.definite(inner_main)
+                Some(v) => FlexBasis { basis: v, grow: cst.grow }
+                None =>
+                    let measured: Size = measure_node(tree, child, inner, measurer)
+                    FlexBasis { basis: measured.along(axis), grow: cst.grow }
+
+# The items split into lines: one line, or as many as `wraps` needs to keep
+# each within `inner_main`.
+fn flex_lines(items: @Vec<FlexItem>, wraps: bool, inner_main: f32, gap: f32) -> Vec<FlexLine>
+    var lines: Vec<FlexLine> = vec_new<FlexLine>()
+    if not wraps
+        lines.push(FlexLine { first: 0, count: items.len() })
+        return lines
+    var first: i64 = 0
+    var used: f32 = 0.0
+    for i in 0..items.len()
+        let len: f32 = items.get(i).hypothetical
+        if i == first
+            used = len
+        else if used + gap + len > inner_main
+            lines.push(FlexLine { first: first, count: i - first })
+            first = i
+            used = len
+        else
+            used += gap + len
+    if items.len() > first
+        lines.push(FlexLine { first: first, count: items.len() - first })
+    lines
+
+# The main-axis length of a line's items and the gaps between them.
+fn line_main(items: @Vec<FlexItem>, line: FlexLine, gap: f32) -> f32
+    var sum: f32 = 0.0
+    for i in line.first..line.first + line.count
+        sum += items.get(i).size
+    if line.count > 1
+        sum += gap * ((line.count - 1) as f32)
+    sum
+
+# Grows or shrinks a line's items to fill `inner_main`, then clamps each.
+fn resolve_line(
+    tree: @LayoutTree,
+    items: @&Vec<FlexItem>,
+    line: FlexLine,
+    axis: Axis,
+    inner_main: f32,
+    gap: f32
+)
+    let free: f32 = inner_main - line_main(items, line, gap)
+    var total_grow: f32 = 0.0
+    var total_shrink: f32 = 0.0
+    for i in line.first..line.first + line.count
+        let item: FlexItem = items.get(i)
+        total_grow += item.grow
+        total_shrink += item.shrink * item.hypothetical
+    for i in line.first..line.first + line.count
+        var item: FlexItem = items.get(i)
+        var size: f32 = item.hypothetical
+        if free > 0.0 and total_grow > 0.0
+            size += free * item.grow / total_grow
+        else if free < 0.0 and total_shrink > 0.0
+            size += free * item.shrink * item.hypothetical / total_shrink
+        item.size = at_least_zero(tree.style(item.id).clamp(axis, size, inner_main))
+        items.set(i, item)
+
+# A child's cross size on a line `line_cross` deep, its main size settled.
+fn item_cross<M: Measure>(
+    tree: @&LayoutTree,
+    item: @FlexItem,
+    axis: Axis,
+    how: Align,
+    line_cross: f32,
+    measurer: @&M
+) -> f32
+    let cross: Axis = axis.cross()
+    let cst: Style = tree.style(item.id)
+    let wanted: f32 = match cst.length(cross).definite(line_cross)
+        Some(v) => v
+        None =>
+            match how
+                Stretch => line_cross
+                Start | Center | End =>
+                    let given: Size = Size.on_axis(axis, item.size, line_cross)
+                    measure_node(tree, item.id, given, measurer).along(cross)
+    cst.clamp(cross, wanted, line_cross)
+
+# The deepest preferred cross size among a line's items.
+fn line_cross_content<M: Measure>(
+    tree: @&LayoutTree,
+    items: @Vec<FlexItem>,
+    line: FlexLine,
+    axis: Axis,
+    inner_cross: f32,
+    measurer: @&M
+) -> f32
+    var deepest: f32 = 0.0
+    for i in line.first..line.first + line.count
+        let item: FlexItem = items.get(i)
+        deepest = larger(deepest, item_cross(tree, @item, axis, Align.Start, inner_cross, measurer))
+    deepest

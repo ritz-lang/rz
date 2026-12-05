@@ -1,0 +1,298 @@
+# iris.core node tree: the boxes layout arranges, kept in one arena.
+#
+# A node is an index into `LayoutTree.nodes`; its children are a linked run
+# through `first_child` and `next_sibling`, so a node is a copy value and
+# walking the tree moves nothing. Each node remembers its last arranged rect
+# and measurement, and a `dirty` flag that `mark_dirty` raises on the node and
+# every ancestor: layout re-runs only where that flag is up (docs/DESIGN.md §5,
+# §6.1).
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span
+
+import iris.core.geom { Length, Rect, Size }
+import iris.core.style { Align, Style }
+
+# A node of a `LayoutTree`. Only the tree that returned it can read it.
+pub struct NodeId
+    index: i64
+
+impl NodeId
+    # True when both name the same node.
+    pub fn eq(self: NodeId, other: NodeId) -> bool
+        self.index == other.index
+
+# A run of track lengths in `LayoutTree.tracks`: a grid's columns or rows.
+pub struct Tracks
+    first: i64
+    count: i64
+
+# What a node is, and so how its children are laid out.
+pub enum Kind
+    Row                     # flex, main axis horizontal
+    Column                  # flex, main axis vertical
+    Grid(Tracks, Tracks)    # columns, then rows
+    Stack                   # children on top of each other, each aligned
+    Leaf(i64)               # content a `Measure` sizes, named by the caller
+
+impl Kind
+    # True when both are the same variant, whatever their payloads.
+    pub fn same_variant(self: Kind, other: Kind) -> bool
+        self.variant_index() == other.variant_index()
+
+    fn variant_index(self: Kind) -> i64
+        match self
+            Row => 0
+            Column => 1
+            Grid => 2
+            Stack => 3
+            Leaf => 4
+
+# A node's size for one available size, kept until the node goes dirty.
+pub struct Measured
+    available: Size
+    size: Size
+
+# One box of the tree. Read through `LayoutTree`'s methods.
+pub struct Node
+    kind: Kind
+    style: Style
+    key: Option<i64>
+    parent: Option<NodeId>
+    first_child: Option<NodeId>
+    last_child: Option<NodeId>
+    next_sibling: Option<NodeId>
+    child_count: i64
+    dirty: bool
+    placed: Option<Rect>        # the border box the last arrange gave it
+    measured: Option<Measured>
+
+# The arena that owns every node of one tree, and the grid track lists.
+pub struct LayoutTree
+    nodes: Vec<Node>
+    tracks: Vec<Length>
+    arranged: i64               # nodes the last layout pass arranged
+
+# An empty tree.
+pub fn layout_tree_new() -> LayoutTree
+    LayoutTree { nodes: vec_new<Node>(), tracks: vec_new<Length>(), arranged: 0 }
+
+impl LayoutTree
+    # A new parentless node: dirty, never arranged.
+    pub fn add(self: @&LayoutTree, kind: Kind, style: Style) -> NodeId
+        let id: NodeId = NodeId { index: self.nodes.len() }
+        self.nodes.push(Node {
+            kind: kind,
+            style: style,
+            key: None,
+            parent: None,
+            first_child: None,
+            last_child: None,
+            next_sibling: None,
+            child_count: 0,
+            dirty: true,
+            placed: None,
+            measured: None
+        })
+        id
+
+    # A new row: a flex container laid out left to right.
+    pub fn row(self: @&LayoutTree, style: Style) -> NodeId
+        self.add(Kind.Row, style)
+
+    # A new column: a flex container laid out top to bottom.
+    pub fn column(self: @&LayoutTree, style: Style) -> NodeId
+        self.add(Kind.Column, style)
+
+    # A new stack: children over each other, each aligned.
+    pub fn stack(self: @&LayoutTree, style: Style) -> NodeId
+        self.add(Kind.Stack, style)
+
+    # A leaf whose size `Measure.measure` gives for `content`.
+    pub fn leaf(self: @&LayoutTree, content: i64, style: Style) -> NodeId
+        self.add(Kind.Leaf(content), style)
+
+    # A grid with these column and row tracks. Items past the last row add
+    # `Auto` rows.
+    pub fn grid(self: @&LayoutTree, cols: [Length], rows: [Length], style: Style) -> NodeId
+        let col_run: Tracks = self.push_tracks(cols)
+        let row_run: Tracks = self.push_tracks(rows)
+        self.add(Kind.Grid(col_run, row_run), style)
+
+    fn push_tracks(self: @&LayoutTree, lengths: [Length]) -> Tracks
+        let first: i64 = self.tracks.len()
+        for i in 0..lengths.len
+            self.tracks.push(lengths[i])
+        Tracks { first: first, count: lengths.len }
+
+    # The length of track `i` of `run`.
+    pub fn track(self: @LayoutTree, run: Tracks, i: i64) -> Length
+        self.tracks.get(run.first + i)
+
+    # Appends `child`, a parentless node, as the last child of `parent`.
+    pub fn add_child(self: @&LayoutTree, parent: NodeId, child: NodeId)
+        var p: Node = self.node(parent)
+        match p.last_child
+            Some(last) =>
+                var prev: Node = self.node(last)
+                prev.next_sibling = Some(child)
+                self.nodes.set(last.index, prev)
+            None =>
+                p.first_child = Some(child)
+        p.last_child = Some(child)
+        p.child_count += 1
+        self.nodes.set(parent.index, p)
+        var c: Node = self.node(child)
+        c.parent = Some(parent)
+        self.nodes.set(child.index, c)
+        self.mark_dirty(parent)
+
+    # Gives `id` the key the keyed diff matches it by among its siblings.
+    pub fn set_key(self: @&LayoutTree, id: NodeId, key: i64)
+        var n: Node = self.node(id)
+        n.key = Some(key)
+        self.nodes.set(id.index, n)
+
+    # Replaces the node's style. A different style dirties it.
+    pub fn set_style(self: @&LayoutTree, id: NodeId, style: Style)
+        var n: Node = self.node(id)
+        if n.style.eq(@style)
+            return
+        n.style = style
+        self.nodes.set(id.index, n)
+        self.mark_dirty(id)
+
+    # Flags `id` and each ancestor for re-layout and forgets their
+    # measurements. Stops early at an ancestor already dirty and unmeasured.
+    pub fn mark_dirty(self: @&LayoutTree, id: NodeId)
+        var at: Option<NodeId> = Some(id)
+        var going: bool = true
+        while going
+            match at
+                Some(cur) =>
+                    var n: Node = self.node(cur)
+                    if n.dirty and n.measured.is_none() and not cur.eq(id)
+                        going = false
+                    else
+                        n.dirty = true
+                        n.measured = None
+                        self.nodes.set(cur.index, n)
+                        at = n.parent
+                None =>
+                    going = false
+
+    # Flags every node, for a full re-layout.
+    pub fn mark_all_dirty(self: @&LayoutTree)
+        for i in 0..self.nodes.len()
+            var n: Node = self.nodes.get(i)
+            n.dirty = true
+            n.measured = None
+            self.nodes.set(i, n)
+
+    # A copy of the node `id` names.
+    pub fn node(self: @LayoutTree, id: NodeId) -> Node
+        self.nodes.get(id.index)
+
+    # What `id` is.
+    pub fn kind(self: @LayoutTree, id: NodeId) -> Kind
+        self.node(id).kind
+
+    # The style `id` lays out by.
+    pub fn style(self: @LayoutTree, id: NodeId) -> Style
+        self.node(id).style
+
+    # How `id` is aligned in its container: its own `align_self`, else the
+    # container's `align`.
+    pub fn align_in(self: @LayoutTree, id: NodeId, container: Align) -> Align
+        self.node(id).style.align_self.unwrap_or(container)
+
+    # The key `id` is matched by, or None for a node matched by position.
+    pub fn key(self: @LayoutTree, id: NodeId) -> Option<i64>
+        self.node(id).key
+
+    # The node `id` was added to, or None for a root.
+    pub fn parent(self: @LayoutTree, id: NodeId) -> Option<NodeId>
+        self.node(id).parent
+
+    # The first child of `id`, or None for a node with none.
+    pub fn first_child(self: @LayoutTree, id: NodeId) -> Option<NodeId>
+        self.node(id).first_child
+
+    # The child after `id` in its parent, or None after the last.
+    pub fn next_sibling(self: @LayoutTree, id: NodeId) -> Option<NodeId>
+        self.node(id).next_sibling
+
+    # How many children `id` has.
+    pub fn child_count(self: @LayoutTree, id: NodeId) -> i64
+        self.node(id).child_count
+
+    # The child at `index` among `id`'s children, or None past the last.
+    pub fn child(self: @LayoutTree, id: NodeId, index: i64) -> Option<NodeId>
+        var at: Option<NodeId> = self.first_child(id)
+        var left: i64 = index
+        while left > 0
+            match at
+                Some(cur) => at = self.next_sibling(cur)
+                None => return None
+            left -= 1
+        at
+
+    # True when `id` must be laid out again.
+    pub fn is_dirty(self: @LayoutTree, id: NodeId) -> bool
+        self.node(id).dirty
+
+    # The border box the last layout gave `id`, or None before its first.
+    pub fn rect(self: @LayoutTree, id: NodeId) -> Option<Rect>
+        self.node(id).placed
+
+    # How many nodes the last layout pass arranged; clean subtrees it kept
+    # as they were don't count.
+    pub fn arranged_last_pass(self: @LayoutTree) -> i64
+        self.arranged
+
+    # The size `id` last measured at `available`, if it is still valid.
+    pub fn cached_measure(self: @LayoutTree, id: NodeId, available: Size) -> Option<Size>
+        match self.node(id).measured
+            Some(m) => if m.available.eq(@available) then Some(m.size) else None
+            None => None
+
+    # Layout's record of a measurement, valid until `id` goes dirty.
+    pub fn remember_measure(self: @&LayoutTree, id: NodeId, available: Size, size: Size)
+        var n: Node = self.node(id)
+        n.measured = Some(Measured { available: available, size: size })
+        self.nodes.set(id.index, n)
+
+    # True when `id` is clean and already sits at `rect`: arranging it again
+    # would change nothing in its subtree.
+    pub fn is_settled_at(self: @LayoutTree, id: NodeId, rect: @Rect) -> bool
+        let n: Node = self.node(id)
+        if n.dirty
+            return false
+        match n.placed
+            Some(r) => r.eq(rect)
+            None => false
+
+    # Layout's record that `id` was arranged at `rect`: the node is clean.
+    pub fn place(self: @&LayoutTree, id: NodeId, rect: Rect)
+        var n: Node = self.node(id)
+        n.placed = Some(rect)
+        n.dirty = false
+        self.nodes.set(id.index, n)
+        self.arranged += 1
+
+    # The diff's hand-over from the last frame's matching node: its rect and
+    # measurement, kept only when `id` is clean.
+    pub fn adopt_layout(self: @&LayoutTree, id: NodeId, from: @Node, dirty: bool)
+        var n: Node = self.node(id)
+        n.placed = from.placed
+        n.dirty = dirty
+        if dirty
+            n.measured = None
+        else
+            n.measured = from.measured
+        self.nodes.set(id.index, n)
+
+    # Starts a layout pass's count of arranged nodes.
+    pub fn begin_pass(self: @&LayoutTree)
+        self.arranged = 0

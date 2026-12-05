@@ -1,0 +1,162 @@
+# iris.core keyed diff: carry the last frame's layout into the next tree.
+#
+# Each frame's `view` builds a new tree. `reconcile` matches it against the
+# last one, child by child: by key where a node has one, otherwise by
+# position and kind (docs/DESIGN.md §6.1). A matched node keeps its rect and
+# measurement; it is dirty when its kind, style or children changed, or when
+# any descendant is. Unmatched nodes are created or dropped. Layout then
+# re-arranges only the dirty subtrees and whatever they moved.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+
+import iris.core.geom { Length }
+import iris.core.tree { Kind, LayoutTree, Node, NodeId, Tracks }
+
+# What `reconcile` found: nodes carried over, new and gone.
+pub struct Reconciled
+    matched: i64
+    created: i64
+    dropped: i64
+
+# Matches `next`'s tree under `next_root` against `last`'s under `last_root`
+# and marks in `next` what layout must redo. `last` is only read.
+pub fn reconcile(
+    last: @LayoutTree,
+    last_root: NodeId,
+    next: @&LayoutTree,
+    next_root: NodeId
+) -> Reconciled
+    var found: Reconciled = Reconciled { matched: 0, created: 0, dropped: 0 }
+    if last.kind(last_root).same_variant(next.kind(next_root))
+        match_pair(last, last_root, next, next_root, @&found)
+    else
+        found.created = subtree_size(next, next_root)
+        found.dropped = subtree_size(last, last_root)
+    found
+
+# Matches `n` to `o` and their children; true when `n` is left dirty.
+fn match_pair(
+    last: @LayoutTree,
+    o: NodeId,
+    next: @&LayoutTree,
+    n: NodeId,
+    found: @&Reconciled
+) -> bool
+    found.matched += 1
+    let before: Node = last.node(o)
+    let after: Node = next.node(n)
+    let same_props: bool = same_kind(last, before.kind, next, after.kind) and
+        before.style.eq(@after.style)
+    var dirty: bool = not same_props or before.child_count != after.child_count
+    var taken: Vec<bool> = vec_new<bool>()
+    for _slot in 0..before.child_count
+        taken.push(false)
+    var index: i64 = 0
+    var at: Option<NodeId> = after.first_child
+    loop
+        match at
+            Some(child) =>
+                match partner(last, o, @taken, next, child, index)
+                    Some(slot) =>
+                        taken.set(slot, true)
+                        let old_child: NodeId = last.child(o, slot).unwrap_or(o)
+                        let child_dirty: bool = match_pair(last, old_child, next, child, found)
+                        dirty = dirty or slot != index or child_dirty
+                    None =>
+                        found.created += subtree_size(next, child)
+                        dirty = true
+                index += 1
+                at = next.next_sibling(child)
+            None => break
+    for slot in 0..before.child_count
+        if not taken.get(slot)
+            found.dropped += subtree_size(last, last.child(o, slot).unwrap_or(o))
+            dirty = true
+    next.adopt_layout(n, @before, dirty)
+    dirty
+
+# The slot among `o`'s children that `child`, at `index` in its new parent,
+# matches: the untaken one with its key, or for an unkeyed child the
+# unkeyed one at the same index with the same kind.
+fn partner(
+    last: @LayoutTree,
+    o: NodeId,
+    taken: @Vec<bool>,
+    next: @LayoutTree,
+    child: NodeId,
+    index: i64
+) -> Option<i64>
+    match next.key(child)
+        Some(key) => keyed_partner(last, o, taken, key)
+        None => positional_partner(last, o, taken, next.kind(child), index)
+
+fn keyed_partner(last: @LayoutTree, o: NodeId, taken: @Vec<bool>, key: i64) -> Option<i64>
+    var slot: i64 = 0
+    var at: Option<NodeId> = last.first_child(o)
+    loop
+        match at
+            Some(old_child) =>
+                match last.key(old_child)
+                    Some(k) =>
+                        if k == key and not taken.get(slot)
+                            return Some(slot)
+                    None => pass
+                slot += 1
+                at = last.next_sibling(old_child)
+            None => break
+    None
+
+fn positional_partner(
+    last: @LayoutTree,
+    o: NodeId,
+    taken: @Vec<bool>,
+    kind: Kind,
+    index: i64
+) -> Option<i64>
+    match last.child(o, index)
+        Some(old_child) =>
+            let unkeyed: bool = last.key(old_child).is_none()
+            let same: bool = last.kind(old_child).same_variant(kind)
+            if unkeyed and same and not taken.get(index) then Some(index) else None
+        None => None
+
+# True when two kinds would lay out alike: the same variant, the same leaf
+# content, the same grid tracks.
+fn same_kind(last: @LayoutTree, before: Kind, next: @LayoutTree, after: Kind) -> bool
+    if not before.same_variant(after)
+        return false
+    match before
+        Leaf(was) =>
+            match after
+                Leaf(now) => was == now
+                Row | Column | Grid | Stack => false
+        Grid(was_cols, was_rows) =>
+            match after
+                Grid(cols, rows) =>
+                    same_tracks(last, was_cols, next, cols) and
+                        same_tracks(last, was_rows, next, rows)
+                Row | Column | Stack | Leaf => false
+        Row | Column | Stack => true
+
+fn same_tracks(last: @LayoutTree, was: Tracks, next: @LayoutTree, now: Tracks) -> bool
+    if was.count != now.count
+        return false
+    for i in 0..was.count
+        let a: Length = last.track(was, i)
+        let b: Length = next.track(now, i)
+        if not a.eq(b)
+            return false
+    true
+
+# How many nodes `id`'s subtree holds, itself included.
+fn subtree_size(tree: @LayoutTree, id: NodeId) -> i64
+    var count: i64 = 1
+    var at: Option<NodeId> = tree.first_child(id)
+    loop
+        match at
+            Some(child) =>
+                count += subtree_size(tree, child)
+                at = tree.next_sibling(child)
+            None => break
+    count
