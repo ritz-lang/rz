@@ -29,6 +29,7 @@ superseded; §11 says what survives.
 | 6 | Rendering | **Retained tree with damage; theme tokens.** Iris diffs the new tree against the last by key, re-lays out only dirty subtrees, repaints only what moved or changed, and submits damage rects to prismd (#5731). Layout is in logical pixels with a per-surface scale factor for HiDPI. |
 | 7 | Input and accessibility | **All four, staged:** hit testing and pointer input, focus with keyboard navigation, an accessibility tree, and IME/compose. The first three ship with the first consumer; IME is its own milestone. |
 | 8 | Proof | **The ALT+` launcher** is the worked example (§9) and the first consumer, followed by the greeter, prism-open's chooser and Buddhafinger's graphical driver (#5588). |
+| 9 | Closures | **None.** R56 (closures removed) and R80 (no `dyn`) stand. Events are message values plus `fn(T) -> M` pointers (§4.5); Iris neither needs nor waits on any closure form, including inline block arguments. |
 
 ## 2. Why
 
@@ -203,8 +204,9 @@ nothing to register and no lifecycle.
 
 ### 4.5 Events without closures
 
-Ritz has no closures (`|x| ...` is refused), so an event carries a **message
-value**, not a callback:
+Ritz has no closures (`|x| ...` is refused, LARB R56), and a stored callback
+would need the type erasure R80 rules out. Decision 9 keeps it that way, so an
+event carries a **message value**, not a callback:
 
 - `.on_click(Msg.Pick(index))`: the message is built while `view` runs, with
   the data it needs already inside it.
