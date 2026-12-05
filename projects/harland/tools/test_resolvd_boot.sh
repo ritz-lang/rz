@@ -2,13 +2,13 @@
 # Boot Harland with a slirp user network and resolve through resolvd, the
 # ring-3 resolver service, against a hermetic DNS fixture.
 #
-# The fixture (projects/dns's `fixture`) listens on the host's
-# 127.0.0.1:PORT and answers a canned example.test zone; QEMU's user network
-# maps the guest's 10.0.2.2 to the host's loopback, so no internet is
-# needed. The image's /etc/resolve.toml names 10.0.2.2:PORT as the default
-# server. init_interactive starts /bin/resolvd, and the guest runs the
-# /test/resolvd_probe client, which reaches resolvd over its resolver
-# capability:
+# The fixture (projects/dns's `fixture`, started by tools/dns_fixture.sh)
+# listens on a host port it picks, 127.0.0.1:PORT, and answers a canned
+# example.test zone; QEMU's user network maps the guest's 10.0.2.2 to the
+# host's loopback, so no internet is needed. The image's /etc/resolve.toml
+# names 10.0.2.2:PORT as the default server. init_interactive starts
+# /bin/resolvd, and the guest runs the /test/resolvd_probe client, which
+# reaches resolvd over its resolver capability:
 #
 #   resolvd_probe example.test A      twice: the second is a cache hit
 #   resolvd_probe example.test MX
@@ -25,6 +25,9 @@
 # question twice (the first lookup, whose repeat is resolvd's cache, and the
 # one after the rule is deleted) and the second fixture once (the lookup
 # under the rule).
+#
+# A fixture that does not start says how: its exit status and log, or that
+# it was silent for the boot cap (FIXTURE_START_TIMEOUT overrides it).
 #
 # Both NIC lines run: a modern virtio-net and an e1000e, each behind the
 # IOMMU, the machines netd's ring-2 exchanges run on (docs/RING2_NET.md).
@@ -64,6 +67,7 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
 . "$SCRIPT_DIR/accel.sh"
+. "$SCRIPT_DIR/dns_fixture.sh"
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
@@ -90,51 +94,37 @@ if [ -n "$OVMF_VARS" ]; then
     vars=(-drive "if=pflash,format=raw,file=$WORK/vars.fd")
 fi
 
-# A free host UDP port for the fixture; slirp keeps the same port on the
-# guest's 10.0.2.2.
-free_port() {
-    python3 -I -c 'import socket
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()'
-}
-
 run_nic() {
     local name="$1" nic_dev="$2"
     local serial="$WORK/$name.log"
     local fixture_log="$WORK/fixture-$name.log"
     local split_log="$WORK/split-$name.log"
-    local port split_port
-    port=$(free_port) || { echo "FAIL ($name): no free port"; return 1; }
-    split_port=$(free_port) || { echo "FAIL ($name): no free port"; return 1; }
-    [ "$split_port" != "$port" ] || split_port=$(free_port)
+    local fixture split port split_port
+
+    # Each boot's image carries /etc/resolve.toml naming the fixture's port,
+    # so the fixtures start first.
+    fixture_start "$fixture_log" || { echo "FAIL ($name): the DNS fixture did not start"; return 1; }
+    fixture=$FIXTURE_PID
+    port=$FIXTURE_PORT
+    if ! fixture_start "$split_log"; then
+        echo "FAIL ($name): the split DNS fixture did not start"
+        kill "$fixture" 2>/dev/null
+        wait "$fixture" 2>/dev/null
+        return 1
+    fi
+    split=$FIXTURE_PID
+    split_port=$FIXTURE_PORT
 
     : > "$serial"
-    # The fixture's port is only known now, so each boot gets its own image
-    # carrying /etc/resolve.toml.
     printf '[default]\nservers = ["10.0.2.2:%s"]\n' "$port" > "$WORK/resolve-$name.toml"
-    python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
+    if ! python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
         --init init_interactive --file "$WORK/resolve-$name.toml:/etc/resolve.toml" \
-        --output "$WORK/initramfs-$name.qcow2" >/dev/null \
-        || { echo "FAIL ($name): mkinitramfs failed"; return 1; }
-    "$FIXTURE" "$port" >"$fixture_log" 2>&1 &
-    local fixture=$!
-    "$FIXTURE" "$split_port" >"$split_log" 2>&1 &
-    local split=$!
-    local i log
-    for log in "$fixture_log" "$split_log"; do
-        for i in $(seq 1 50); do
-            grep -q "fixture: listening" "$log" && break
-            sleep 0.1
-        done
-        if ! grep -q "fixture: listening" "$log"; then
-            echo "FAIL ($name): a DNS fixture did not start"
-            cat "$log" 2>/dev/null
-            kill "$fixture" "$split" 2>/dev/null
-            return 1
-        fi
-    done
+        --output "$WORK/initramfs-$name.qcow2" >/dev/null; then
+        echo "FAIL ($name): mkinitramfs failed"
+        kill "$fixture" "$split" 2>/dev/null
+        wait "$fixture" "$split" 2>/dev/null
+        return 1
+    fi
 
     echo "=== Boot ($name): resolvd against the fixture on 127.0.0.1:$port"
     timeout "$TIMEOUT" python3 "$SCRIPT_DIR/resolvd_session.py" \

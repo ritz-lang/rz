@@ -404,8 +404,8 @@ def test_shellcheck_clean():
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("bad", ["0", "x", "-1"])
-def test_repeat_must_be_positive(fake, bad):
-    r = run(fake, "--repeat", bad, "--dry-run")
-    assert r.returncode == 2
-    assert "--repeat" in r.stderr
+def test_repeat_must_be_positive(fake):
+    for bad in ("0", "x", "-1"):
+        r = run(fake, "--repeat", bad, "--dry-run")
+        assert r.returncode == 2, bad
+        assert "--repeat" in r.stderr, bad

@@ -2,7 +2,8 @@
 # Boot Harland and resolve one name through resolvd under two client profiles
 # (AGAST #5131, docs/DNS.md).
 #
-# Two hermetic fixtures (projects/dns's `fixture`) listen on the host and
+# Two hermetic fixtures (projects/dns's `fixture`, started by
+# tools/dns_fixture.sh on ports they pick) listen on the host and
 # answer the same example.test A with different addresses. The staged
 # /etc/resolve.toml sends the default profile to the first and the `corp`
 # profile to the second, so the answer tells which profile resolvd applied:
@@ -51,6 +52,7 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
 . "$SCRIPT_DIR/accel.sh"
+. "$SCRIPT_DIR/dns_fixture.sh"
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
@@ -73,36 +75,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# A free host UDP port; slirp keeps the same port on the guest's 10.0.2.2.
-free_port() {
-    python3 -I -c 'import socket
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()'
-}
-
-# Start a fixture on `port` answering `addr`, logging to `log`; fail when it
-# does not report it is listening within five seconds.
-start_fixture() {
-    local port="$1" addr="$2" log="$3"
-    "$FIXTURE" "$port" "$addr" >"$log" 2>&1 &
-    fixtures+=("$!")
-    local i
-    for i in $(seq 1 50); do
-        grep -q "fixture: listening" "$log" && return 0
-        kill -0 "$!" 2>/dev/null || break
-        sleep 0.1
-    done
-    echo "FAIL: the DNS fixture on $port did not start"
-    cat "$log" 2>/dev/null
-    return 1
-}
-
-default_port=$(free_port) || { echo "FAIL: no free port"; exit 1; }
-corp_port=$(free_port) || { echo "FAIL: no free port"; exit 1; }
-start_fixture "$default_port" "$DEFAULT_ANSWER" "$WORK/fixture-default.log" || exit 1
-start_fixture "$corp_port" "$CORP_ANSWER" "$WORK/fixture-corp.log" || exit 1
+fixture_start "$WORK/fixture-default.log" "$DEFAULT_ANSWER" || exit 1
+fixtures+=("$FIXTURE_PID")
+default_port=$FIXTURE_PORT
+fixture_start "$WORK/fixture-corp.log" "$CORP_ANSWER" || exit 1
+fixtures+=("$FIXTURE_PID")
+corp_port=$FIXTURE_PORT
 
 cat >"$WORK/resolve.toml" <<TOML
 [default]
