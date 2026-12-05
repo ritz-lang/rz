@@ -34,7 +34,7 @@ from shell_session import (  # noqa: E402
     _listing, _ok,
 )
 
-# resolve's exit status without a resolver capability (user/resolve_cli.ritz).
+# resolve's exit status without a resolver capability (dns/harland src/resolve_cli.ritz).
 EXIT_NO_RESOLVER = "2"
 
 
