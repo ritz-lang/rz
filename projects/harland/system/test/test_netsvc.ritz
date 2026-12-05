@@ -34,8 +34,9 @@ import netstack.tcp.conn { DELAYED_ACK_MS, TIME_WAIT_MS, APP_ECONNRESET, APP_ECO
 import netstack.tcp.rto { INITIAL_RTO_MS }
 import netstack.tcp.table { MAX_CONN, MAX_HALF_OPEN }
 import netstack.ipv6 { Ipv6Chain, NextHeader, IPV6_HEADER_LEN, ipv6_header_write, ipv6_chain }
-import netstack.ndp { NDP_HOP_LIMIT }
-import netstack.mcast { solicited_node, multicast_mac }
+import netstack.ndp { NDP_HOP_LIMIT, NdpMessage, NdpOption, ndp_parse }
+import netstack.neighbor { ns_write }
+import netstack.mcast { ALL_NODES, solicited_node, multicast_mac }
 import ritzlib.net_addr { Ipv6Addr }
 import netstack.arp { ARP_RETRY_INTERVAL_MS, ARP_RETRY_LIMIT }
 import netstack.dhcp { DHCP_MAGIC, DhcpState }
@@ -2578,6 +2579,117 @@ fn test_inbound_icmpv6_echo_request_is_answered() -> i32
                         _ => return 9
                 Err(_) => return 10
         _ => return 11
+    0
+
+# A Neighbor Solicitation from `src` (link-layer address peer_mac(), sent
+# as its Source Link-Layer Address option unless `src` is unspecified)
+# asking for `target`'s, to `target`'s solicited-node group.
+fn drv_neighbor_solicitation(src: Ipv6Addr, target: Ipv6Addr) -> bool
+    let f: [u8] = @g_frame
+    let msg_at = ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
+    let group: Ipv6Addr = solicited_node(@target)
+    let group_mac: MacAddr = match multicast_mac(@group)
+        Some(m) => m
+        None => return false
+    let len = match ns_write(@src, peer_mac(), target, @group, f[msg_at..f.len])
+        Ok(m) => m
+        Err(_) => return false
+    let packet: [u8] = f[ETH_PAYLOAD_OFF..f.len]
+    match ipv6_header_write(packet, src, group, NextHeader.Icmpv6, NDP_HOP_LIMIT, len)
+        Ok(_) => pass
+        Err(_) => return false
+    match eth_header_write(f, group_mac, peer_mac(), EtherType.Ipv6)
+        Ok(_) => pass
+        Err(_) => return false
+    drv_publish(f[0..ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + len])
+
+# The frame netsvc sent is a Neighbor Advertisement for our_v6() with our
+# link-layer address, from our_v6() to `dst` at `dst_mac`, hop limit 255,
+# with the solicited flag `solicited` and the override flag set: 0, or the
+# first check that failed.
+fn got_advertisement(n: i64, dst: Ipv6Addr, dst_mac: MacAddr, solicited: bool) -> i32
+    let g = got()
+    if be16_get(g, 12) != 0x86DD
+        return 1
+    if not mac_eq(got_mac(0), dst_mac) or not mac_eq(got_mac(6), our_mac())
+        return 2
+    let pkt = match ipv6_chain(g[ETH_PAYLOAD_OFF..n])
+        Ok(p) => p
+        Err(_) => return 3
+    let ours = our_v6()
+    if not pkt.src.equals(@ours) or not pkt.dst.equals(@dst)
+        return 4
+    let upper: [u8] = match pkt.chain
+        Ipv6Chain.Upper(next, body) =>
+            if next != NextHeader.Icmpv6
+                return 5
+            body
+        _ => return 6
+    match ndp_parse(pkt.hop_limit, @pkt.src, @pkt.dst, upper)
+        Ok(m) =>
+            match m
+                NdpMessage.NeighborAdvertisement(router, s, o, target, options) =>
+                    if router or s != solicited or not o
+                        return 7
+                    if not target.equals(@ours)
+                        return 8
+                    match options.get(0)
+                        Some(option) =>
+                            match option
+                                NdpOption.TargetLinkLayerAddress(mac) =>
+                                    if not mac_eq(mac, our_mac())
+                                        return 9
+                                _ => return 10
+                        None => return 11
+                _ => return 12
+        Err(_) => return 13
+    0
+
+# A solicitation for this host's address is answered with a solicited,
+# overriding advertisement carrying its MAC, sent straight to the
+# solicitor's link-layer address (RFC 4861 section 7.2.4). Without it a
+# neighbour that has not already learned our MAC cannot reach us.
+[[test]]
+fn test_neighbor_solicitation_for_our_address_is_advertised() -> i32
+    let svc = bound(0)
+    drv_take_all()
+    if not drv_neighbor_solicitation(peer_v6(), our_v6())
+        return 100
+    svc.service(10)
+    let n = drv_take()
+    if n == 0
+        return 101
+    got_advertisement(n, peer_v6(), peer_mac(), true)
+
+# Duplicate address detection solicits from the unspecified address, which
+# cannot be answered directly: the advertisement goes to all-nodes and is
+# not marked solicited (RFC 4861 section 7.2.4).
+[[test]]
+fn test_dad_solicitation_for_our_address_is_advertised_to_all_nodes() -> i32
+    let svc = bound(0)
+    drv_take_all()
+    if not drv_neighbor_solicitation(Ipv6Addr.from_segments([0; 8]), our_v6())
+        return 100
+    svc.service(10)
+    let n = drv_take()
+    if n == 0
+        return 101
+    let all_nodes_mac: MacAddr = match multicast_mac(@ALL_NODES)
+        Some(m) => m
+        None => return 102
+    got_advertisement(n, ALL_NODES, all_nodes_mac, false)
+
+# A solicitation for someone else's address goes unanswered.
+[[test]]
+fn test_neighbor_solicitation_for_another_address_is_not_answered() -> i32
+    let svc = bound(0)
+    drv_take_all()
+    let other = Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 0x99])
+    if not drv_neighbor_solicitation(peer_v6(), other)
+        return 1
+    svc.service(10)
+    if drv_take() != 0
+        return 2
     0
 
 # ---------------------------------------------------------------------------
