@@ -229,12 +229,14 @@ def test_matrix_packages_are_not_inputs():
         assert f"projects/{pkg}" not in roots
 
 
-def test_key_is_a_stable_short_hex_string(repo):
+def test_each_key_is_a_stable_short_hex_string(repo):
+    """The src key and the toolchain key: 16 hex digits, the same twice."""
     root, sha = repo
-    key = builder_src_key.src_key(root, sha)
-    assert len(key) == 16
-    assert all(c in "0123456789abcdef" for c in key)
-    assert key == builder_src_key.src_key(root, sha)
+    for key_of in (builder_src_key.src_key, builder_src_key.toolchain_key):
+        key = key_of(root, sha)
+        assert len(key) == 16
+        assert all(c in "0123456789abcdef" for c in key)
+        assert key == key_of(root, sha)
 
 
 # --- the toolchain key is layer 1 of the split (AGAST #5072) --------------
@@ -302,14 +304,6 @@ def test_src_key_includes_the_toolchain_key(repo):
     assert (builder_src_key.toolchain_key(root, sha_a)
             != builder_src_key.toolchain_key(root, sha_b))
     assert builder_src_key.src_key(root, sha_a) != builder_src_key.src_key(root, sha_b)
-
-
-def test_toolchain_key_is_a_stable_short_hex_string(repo):
-    root, sha = repo
-    key = builder_src_key.toolchain_key(root, sha)
-    assert len(key) == 16
-    assert all(c in "0123456789abcdef" for c in key)
-    assert key == builder_src_key.toolchain_key(root, sha)
 
 
 # --- the seed replaces ritz0 in layer 1 (B5, AGAST #5073) ------------------
