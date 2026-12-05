@@ -52,7 +52,8 @@ SECTOR_BYTES = 512
 # A volume needs room for both header regions and at least one sector.
 MIN_BYTES = 2 * HEADER_REGION_BYTES + SECTOR_BYTES
 TEST_KEY_BYTES = 32
-MAX_PASSPHRASE_BYTES = 4096
+# The unlock prompt takes at most this many bytes (cryptosec fde_unlock).
+MAX_PASSPHRASE_BYTES = 128
 
 EXIT_FAIL = 1
 EXIT_USAGE = 2

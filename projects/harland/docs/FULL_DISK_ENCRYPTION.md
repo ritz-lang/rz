@@ -178,7 +178,8 @@ on that id and holds the prepared key. v1 has two.
 **ChaCha20** (id 1) is the portable fallback, for a CPU without AES-NI.
 
 - Key: 32 bytes. Nonce: 12 bytes, a 4-byte random volume id from the
-  header followed by the 8-byte big-endian sector number. Counter starts
+  header (the volume UUID's first four bytes, `Header.cipher_volume_id`)
+  followed by the 8-byte big-endian sector number. Counter starts
   at zero for each sector, so every sector is independently addressable
   and a torn multi-sector write cannot corrupt its neighbours.
 - No padding and no per-sector tag: a 512-byte sector is exactly 32

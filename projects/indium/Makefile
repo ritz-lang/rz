@@ -165,8 +165,8 @@ STORAGE = $(BUILD_DIR)/storage.qcow2
 # FDE_BUILD, and differ only in where the passphrase comes from.
 #
 # The formatter is cryptosec's hosted `fde_format` from E3.1 (AGAST #5608),
-# built by `./rz build cryptosec`; until it lands, this target names the
-# dependency instead of blocking on it. FDE_FORMAT overrides the path.
+# built by `./rz build cryptosec`; without it this target names the
+# dependency. FDE_FORMAT overrides the path.
 FDE_DIR = $(BUILD_DIR)/fde
 FDE_STORAGE = $(FDE_DIR)/storage.raw
 FDE_TEST_STORAGE = $(FDE_DIR)/storage-test.raw

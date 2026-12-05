@@ -184,10 +184,12 @@ class TestWorkspaceManifests:
     """The real packages: the September audit went stale in eight weeks."""
 
     @pytest.mark.unit
-    def test_cryptosec_compiles_all_of_lib_and_no_binary(self):
+    def test_cryptosec_compiles_all_of_lib_and_only_the_fde_formatter(self):
+        """fde_format is the one binary: the Indium image build runs it."""
         pkg = WORKSPACE / "projects" / "cryptosec"
         plan = build.plan_binaries(pkg, _config(pkg))
-        assert plan.buildable == []
+        assert [(b.name, b.src_path) for b in plan.buildable] == [
+            ("fde_format", pkg / "src" / "fde_format" / "main.ritz")]
         assert _modules(pkg, plan) == {"cryptosec": sorted(
             str(m.relative_to(pkg)) for m in (pkg / "lib").rglob("*.ritz"))}
 
