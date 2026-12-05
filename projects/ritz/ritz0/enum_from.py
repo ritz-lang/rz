@@ -18,7 +18,7 @@ each fn body with its lexical scopes and refuses there -- as ritz1's
 reserve enum *type* names, so the shadow is legal and must compile.
 """
 
-from typing import List
+from typing import Callable, List
 
 import ritz_ast as rast
 from parser import enum_from_name
@@ -30,12 +30,12 @@ def _no_from(enum_name: str) -> str:
             f"import ritzlib.option")
 
 
-def rewrite_enum_from(module: rast.Module) -> List[str]:
-    """Rewrite `E.from(...)` in place; return located errors."""
-    enums = {it.name for it in module.items if isinstance(it, rast.EnumDef)}
-    fns = {it.name for it in module.items if isinstance(it, rast.FnDef)}
-    errors: List[str] = []
-
+def rewrite_scoped(module: rast.Module, rewrite: Callable) -> None:
+    """Walk every item of `module` post-order, replacing each node `x` with
+    `rewrite(x, shadowed)`; `shadowed(name)` is true where a local or param
+    of that name is in scope.  The shared walk of this pass and
+    variant_fns.py: each rewrites a form whose meaning a binding of the
+    enum's name would change."""
     # Lexical frames, innermost last. A binding is added when its `let`/`var`
     # is reached (after its initialiser, as it reads) and vanishes with its
     # block, so a name free again after its scope ends is rewritten again.
@@ -59,7 +59,7 @@ def rewrite_enum_from(module: rast.Module) -> List[str]:
         return any(name in frame for frame in reversed(scopes))
 
     def visit(x):
-        """Rewrite `E.from` in `x` (post-order) and return the node."""
+        """Rewrite in `x` (post-order) and return the node."""
         if x is None or isinstance(x, rast.Type):
             return x
         if isinstance(x, list):
@@ -107,20 +107,6 @@ def rewrite_enum_from(module: rast.Module) -> List[str]:
             x.body = visit(x.body)
             scopes.pop()
             return x
-        if isinstance(x, rast.MethodCall):
-            x.expr = visit(x.expr)
-            for i, arg in enumerate(x.args):
-                x.args[i] = visit(arg)
-            if (x.method == "from" and isinstance(x.expr, rast.Ident)
-                    and x.expr.name in enums
-                    and not shadowed(x.expr.name)):
-                target = enum_from_name(x.expr.name)
-                if target not in fns:
-                    errors.append(f"{x.span}: {_no_from(x.expr.name)}")
-                    return x
-                return rast.Call(x.span, rast.Ident(x.expr.span, target),
-                                 x.args)
-            return x
 
         # A plain __dict__ walk: dataclasses.fields() per node made this pass
         # a quarter of a large file's parse time. Types hold no calls (and a
@@ -131,10 +117,29 @@ def rewrite_enum_from(module: rast.Module) -> List[str]:
             new = visit(value)
             if new is not value:
                 setattr(x, key, new)
-        return x
+        return rewrite(x, shadowed)
 
-    if not enums:
-        return errors
     for i, item in enumerate(module.items):
         module.items[i] = visit(item)
+
+
+def rewrite_enum_from(module: rast.Module) -> List[str]:
+    """Rewrite `E.from(...)` in place; return located errors."""
+    enums = {it.name for it in module.items if isinstance(it, rast.EnumDef)}
+    fns = {it.name for it in module.items if isinstance(it, rast.FnDef)}
+    errors: List[str] = []
+
+    def rewrite(x, shadowed):
+        if (isinstance(x, rast.MethodCall) and x.method == "from"
+                and isinstance(x.expr, rast.Ident) and x.expr.name in enums
+                and not shadowed(x.expr.name)):
+            target = enum_from_name(x.expr.name)
+            if target not in fns:
+                errors.append(f"{x.span}: {_no_from(x.expr.name)}")
+                return x
+            return rast.Call(x.span, rast.Ident(x.expr.span, target), x.args)
+        return x
+
+    if enums:
+        rewrite_scoped(module, rewrite)
     return errors

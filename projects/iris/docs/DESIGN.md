@@ -210,16 +210,10 @@ event carries a **message value**, not a callback:
 - `.on_click(Msg.Pick(index))`: the message is built while `view` runs, with
   the data it needs already inside it.
 - An event that produces data (a field's new text, a slider's value) takes
-  a `fn(T) -> M` pointer and Iris calls it with the data:
-
-  ```ritz
-  fn on_query(text: String) -> Msg
-      Msg.QueryChanged(text)
-  ```
-
-  With language feature L2 (§10), the variant can be passed directly as
-  `text_field(@s.query, Msg.QueryChanged)`. Until then the one-line fn above is
-  the form.
+  a `fn(T) -> M` pointer and Iris calls it with the data. A variant with that
+  payload is such a fn (L2, §10), so it is passed directly:
+  `text_field(@s.query, Msg.QueryChanged)`. A named `fn(T) -> M` is for a
+  message that needs more than the data.
 - A key the focused widget doesn't consume bubbles up to the nearest
   `.on_key(fn(Key) -> Option<M>)`. That is how a list gets Up/Down and an app
   gets Escape.
@@ -557,7 +551,7 @@ section each:
 | Id | Feature | Why | Needed by |
 |---|---|---|---|
 | **L1** | **Trailing child block**: an indented block under an expression statement whose type implements `Children<C>` desugars to `add_child` calls; `for`/`if`/`let` allowed inside; leading `.` lines continue the modifier chain. | The tree reads as its shape (§4.3). Without it the tree is method chains or bracketed arrays, which Aaron declined. | I1 onward |
-| L2 | **An enum variant is a fn value**: `Msg.QueryChanged` where a `fn(String) -> Msg` is expected. | Removes the one-line adapter fns (§4.5). | nice to have; I3 |
+| L2 | **An enum variant is a fn value**: `Msg.QueryChanged` where a `fn(String) -> Msg` is expected. Landed: `LANGUAGE_SPEC.md` §10.2, "A variant as a fn value". | Removes the one-line adapter fns (§4.5). | nice to have; I3 |
 | L3 | **A generic trait** `App<M>` with `view`/`update`, if `impl Trait<T> for S` is not already supported in both compilers. | The runner is generic over the app and its message type. | I3 |
 | R1 | `ritzlib` `f32` helpers the layout math needs (`min`, `max`, `clamp`, `round`, `floor`), if missing. | Layout is float math in logical px. | I1 |
 
