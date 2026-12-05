@@ -579,7 +579,7 @@ queue, and each drop waited a full RTO. The 1% loss case is unchanged.
 
 | Guest, TCG, 16 MiB each way in turn | Up (guest to host) | Down (host to guest) |
 |---|---|---|
-| virtio-net, clean | 0.55-1.55 s, 10.3-29.0 MiB/s | 24.0-27.2 s, 0.59-0.67 MiB/s |
+| virtio-net, clean | 2.26-2.77 s, 5.8-7.1 MiB/s | 0.48-0.70 s, 23.0-33.1 MiB/s |
 | virtio-net, default faults | 185 s, 0.09 MiB/s | 32.1 s, 0.50 MiB/s |
 | e1000e, clean | 1.7 s, 9.3 MiB/s | 3.4 s, 4.7 MiB/s |
 | e1000e, default faults | 163 s, 0.10 MiB/s | 31.0 s, 0.52 MiB/s |
@@ -587,11 +587,15 @@ queue, and each drop waited a full RTO. The 1% loss case is unchanged.
 The virtio-net clean row is two runs with the RFC 6298 estimator,
 NewReno and SACK (`NIC=virtio` and every `BULK_*` fault at 0 in
 `tools/test_tcp_boot.sh`); before them it was 1.8 s, 8.8 MiB/s up and
-2.6 s, 6.2 MiB/s down. Up runs the guest's core as the sender and is
-faster, though TCG makes it vary threefold between runs. Down is slower:
-the fixture logs 156 and 165 retransmits on a link that loses nothing,
-and each costs the fixture's 200 ms RTO; why the guest's receiver leaves
-them unacknowledged is not yet known. The e1000e
+2.6 s, 6.2 MiB/s down. The fixture logs no retransmit down, and the
+guest's window never leaves its 64 KiB ceiling. Down once took 24-27 s
+with 136-165 spurious retransmits: the segment that filled the guest's
+window waited out the 200 ms delayed-ACK timer, the fixture's 200 ms RTO
+fired first, and every window repeated that stall. The receiver now
+ACKs at once a segment that leaves less than one MSS of window, and the
+fixture no longer counts a window update as a duplicate ACK
+(RFC 5681 section 2). Up runs the guest's core as the sender; TCG makes
+it vary between runs. The e1000e
 clean row still predates the estimator, NewReno and SACK. The faulted
 rows are with them, and no better than the earlier 158 s and 148 s up,
 29.5 s and 29.3 s down. Up is the guest's
