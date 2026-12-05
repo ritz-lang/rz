@@ -52,6 +52,19 @@ const PATHS = [
   'URIError',
 
   'console', 'console.log', 'console.error', 'console.warn', 'console.info',
+
+  'Date', 'Date.prototype', 'Date.now', 'Date.parse', 'Date.UTC',
+  'Date.prototype.getTime', 'Date.prototype.valueOf',
+  'Date.prototype.getUTCFullYear', 'Date.prototype.getUTCMonth',
+  'Date.prototype.getUTCDate', 'Date.prototype.getUTCDay',
+  'Date.prototype.getUTCHours', 'Date.prototype.getUTCMinutes',
+  'Date.prototype.getUTCSeconds', 'Date.prototype.getUTCMilliseconds',
+  'Date.prototype.getFullYear', 'Date.prototype.getTimezoneOffset',
+  'Date.prototype.setTime', 'Date.prototype.setUTCFullYear',
+  'Date.prototype.setUTCHours', 'Date.prototype.setUTCMilliseconds',
+  'Date.prototype.toISOString', 'Date.prototype.toJSON',
+  'Date.prototype.toString', 'Date.prototype.toUTCString',
+  'Date.prototype.toDateString', 'Date.prototype.toTimeString',
 ];
 
 function resolve(path) {

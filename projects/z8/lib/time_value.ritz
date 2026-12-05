@@ -1,0 +1,488 @@
+# time_value: ECMA-262's time value, its calendar arithmetic, parse and text.
+#
+# A time value (§21.4.1) is f64 milliseconds since 1970-01-01T00:00:00Z, an
+# integer within +/-8.64e15, or NaN for an invalid date. MakeTime, MakeDay,
+# MakeDate and TimeClip are the spec's f64 arithmetic; the civil calendar
+# under MakeDay and under the field getters is ritzlib.datetime's. Nothing
+# here touches a realm: lib/builtin/date gives these a Date object.
+
+import ritzlib.datetime { CivilDate, UtcDateTime, UnixTime, civil_from_days,
+                          days_from_civil, parse_http_date }
+import ritzlib.float { float_from_bits }
+import ritzlib.fmt.digits { fmt_i64_into }
+import ritzlib.math.round { trunc }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_with_cap }
+import ritzlib.strview { StrView }
+
+const DATE_QUIET_NAN_BITS: u64 = 0x7FF8000000000000
+
+# The largest time value magnitude TimeClip keeps: 10^8 days in ms.
+const MAX_TIME_VALUE: f64 = 8.64e15
+
+const MS_PER_SECOND: i64 = 1000
+const MS_PER_MINUTE: i64 = 60000
+const MS_PER_HOUR: i64 = 3600000
+const MS_PER_DAY: i64 = 86400000
+const MONTHS_PER_YEAR: i64 = 12
+const DAYS_PER_WEEK: i64 = 7
+
+# The Gregorian calendar's cycle: 400 years of exactly 146097 days.
+const YEARS_PER_CYCLE: i64 = 400
+const DAYS_PER_CYCLE: i64 = 146097
+
+# 1970-01-01 was a Thursday: day 0's weekday, Sunday first.
+const EPOCH_WEEKDAY: i64 = 4
+
+# Past this magnitude an f64 integer no longer converts to i64 exactly, and
+# any year or month there is far outside the time-value range.
+const MAX_EXACT_INTEGER: f64 = 9007199254740992.0
+
+# A year outside this range starts no month within +/-10^8 days.
+const MAX_MAKE_DAY_YEAR: f64 = 400000.0
+
+
+# The ISO format writes a year outside 0..=9999 with a sign and six digits.
+const ISO_MAX_PLAIN_YEAR: i64 = 9999
+const ISO_EXPANDED_YEAR_DIGITS: i64 = 6
+
+# Hour 24 is valid in the date-time string only as the end of a day.
+const END_OF_DAY_HOUR: i64 = 24
+const LAST_MINUTE: i64 = 59
+const LAST_SECOND: i64 = 59
+const LAST_OFFSET_HOUR: i64 = 23
+
+# The components a time value is made of, in Date.UTC's argument order.
+pub const COMPONENT_COUNT: i64 = 7
+pub const COMPONENT_YEAR: i64 = 0
+pub const COMPONENT_MONTH: i64 = 1
+pub const COMPONENT_DAY: i64 = 2
+pub const COMPONENT_HOUR: i64 = 3
+pub const COMPONENT_MINUTE: i64 = 4
+pub const COMPONENT_SECOND: i64 = 5
+pub const COMPONENT_MILLISECOND: i64 = 6
+
+const INVALID_DATE: StrView = "Invalid Date"
+const UTC_ZONE_SUFFIX: StrView = " GMT+0000 (Coordinated Universal Time)"
+
+# A field a Date getter reads.
+pub enum DateField
+    FullYear
+    Month                   # 0..=11, January first
+    DayOfMonth              # 1..=31
+    Weekday                 # 0..=6, Sunday first
+    Hours
+    Minutes
+    Seconds
+    Milliseconds
+
+# Which text form a Date's string method writes.
+pub enum DateText
+    Full                    # toString: "Sun Sep 09 2001 01:46:40 GMT+0000 (...)"
+    DateOnly                # toDateString: "Sun Sep 09 2001"
+    TimeOnly                # toTimeString: "01:46:40 GMT+0000 (...)"
+    Utc                     # toUTCString: "Sun, 09 Sep 2001 01:46:40 GMT"
+
+# A valid time value split into its UTC calendar and clock fields.
+pub struct DateParts
+    year: i64
+    month: i64              # 0..=11, January first
+    day: i64                # 1..=31
+    weekday: i64            # 0..=6, Sunday first
+    hour: i64
+    minute: i64
+    second: i64
+    millisecond: i64
+
+impl DateParts
+    # The fields as the seven components Date.UTC takes, in its order.
+    pub fn components(self: @DateParts) -> [7]f64
+        [
+            self.year as f64, self.month as f64, self.day as f64,
+            self.hour as f64, self.minute as f64, self.second as f64,
+            self.millisecond as f64
+        ]
+
+    # The value of `field`.
+    pub fn field(self: @DateParts, which: DateField) -> i64
+        match which
+            FullYear => self.year
+            Month => self.month
+            DayOfMonth => self.day
+            Weekday => self.weekday
+            Hours => self.hour
+            Minutes => self.minute
+            Seconds => self.second
+            Milliseconds => self.millisecond
+
+# ============================================================================
+# The time-value arithmetic (ECMA-262 §21.4.1)
+# ============================================================================
+
+# The time value of an invalid date: NaN.
+pub fn invalid_time() -> f64
+    float_from_bits(DATE_QUIET_NAN_BITS)
+
+fn date_is_finite(x: f64) -> bool
+    x == x and x - x == 0.0
+
+fn date_magnitude(x: f64) -> f64
+    if x < 0.0 then -x else x
+
+# TimeClip: NaN outside +/-8.64e15, else the value truncated, with -0 as +0.
+pub fn time_clip(time: f64) -> f64
+    if not date_is_finite(time)
+        return invalid_time()
+    if date_magnitude(time) > MAX_TIME_VALUE
+        return invalid_time()
+    trunc(time) + 0.0
+
+# MakeTime: the milliseconds of `hour:minute:second.ms`, each truncated, on
+# f64 as the spec's operators compute it. NaN when any is not finite.
+pub fn make_time(hour: f64, minute: f64, second: f64, ms: f64) -> f64
+    let finite: bool = date_is_finite(hour) and date_is_finite(minute) and
+        date_is_finite(second) and date_is_finite(ms)
+    if not finite
+        return invalid_time()
+    let h: f64 = trunc(hour) * (MS_PER_HOUR as f64)
+    let m: f64 = trunc(minute) * (MS_PER_MINUTE as f64)
+    let s: f64 = trunc(second) * (MS_PER_SECOND as f64)
+    h + m + s + trunc(ms)
+
+# MakeDay: the day number of day `date` of month `month` (0-based, any
+# integer: 12 is next January) of `year`. NaN when any is not finite or the
+# month begins outside the calendar's +/-10^8 days.
+pub fn make_day(year: f64, month: f64, date: f64) -> f64
+    if not (date_is_finite(year) and date_is_finite(month) and date_is_finite(date))
+        return invalid_time()
+    let y: f64 = trunc(year)
+    let m: f64 = trunc(month)
+    if date_magnitude(y) > MAX_EXACT_INTEGER
+        return invalid_time()
+    if date_magnitude(m) > MAX_EXACT_INTEGER
+        return invalid_time()
+    let month_index: i64 = m as i64
+    let year_shift: i64 = date_floor_div(month_index, MONTHS_PER_YEAR)
+    let whole_year: f64 = y + (year_shift as f64)
+    if date_magnitude(whole_year) > MAX_MAKE_DAY_YEAR
+        return invalid_time()
+    let month_in_year: i64 = month_index - year_shift * MONTHS_PER_YEAR
+    match civil_day_number(whole_year as i64, month_in_year + 1, 1)
+        Some(first) => (first as f64) + trunc(date) - 1.0
+        None => invalid_time()
+
+# The day number of a valid calendar date (month 1-based), or None when the
+# month or day is out of range. The Gregorian calendar repeats every 400
+# years, so the date is moved into 0..400 for ritzlib's bounded calendar and
+# the cycles are added back: a month may begin outside +/-10^8 days and still
+# hold days inside it.
+fn civil_day_number(year: i64, month: i64, day: i64) -> Option<i64>
+    let cycles: i64 = date_floor_div(year, YEARS_PER_CYCLE)
+    let year_in_cycle: i64 = year - cycles * YEARS_PER_CYCLE
+    match days_from_civil(year_in_cycle, month, day)
+        Ok(days) => Some(days + cycles * DAYS_PER_CYCLE)
+        Err(_) => None
+
+# MakeDate: the time value of `time` milliseconds into day `day`. NaN when
+# either is not finite.
+pub fn make_date(day: f64, time: f64) -> f64
+    if not (date_is_finite(day) and date_is_finite(time))
+        return invalid_time()
+    let tv: f64 = day * (MS_PER_DAY as f64) + time
+    if not date_is_finite(tv)
+        return invalid_time()
+    tv
+
+fn date_floor_div(a: i64, b: i64) -> i64
+    let q: i64 = a / b
+    if (a % b != 0) and ((a < 0) != (b < 0))
+        return q - 1
+    q
+
+# The UTC fields of time value `time`, or None for NaN or a value TimeClip
+# would refuse.
+pub fn date_parts(time: f64) -> Option<DateParts>
+    if time_clip(time) != time
+        return None
+    let ms: i64 = time as i64
+    let day: i64 = date_floor_div(ms, MS_PER_DAY)
+    let within: i64 = ms - day * MS_PER_DAY
+    let civil: CivilDate = match civil_from_days(day)
+        Ok(found) => found
+        Err(_) => return None
+    let shifted: i64 = day + EPOCH_WEEKDAY
+    let weekday: i64 = shifted - date_floor_div(shifted, DAYS_PER_WEEK) * DAYS_PER_WEEK
+    Some(DateParts {
+        year: civil.year,
+        month: civil.month - 1,
+        day: civil.day,
+        weekday: weekday,
+        hour: within / MS_PER_HOUR,
+        minute: (within / MS_PER_MINUTE) % 60,
+        second: (within / MS_PER_SECOND) % 60,
+        millisecond: within % MS_PER_SECOND
+    })
+
+# The time value of seven components in Date.UTC's order, TimeClipped.
+pub fn time_from_components(c: @[7]f64) -> f64
+    let day: f64 = make_day(c[COMPONENT_YEAR], c[COMPONENT_MONTH], c[COMPONENT_DAY])
+    let time: f64 = make_time(c[COMPONENT_HOUR], c[COMPONENT_MINUTE],
+                              c[COMPONENT_SECOND], c[COMPONENT_MILLISECOND])
+    time_clip(make_date(day, time))
+
+# ============================================================================
+# Date.parse: the date-time string format (ECMA-262 §21.4.1.32)
+# ============================================================================
+
+# A cursor over the text Date.parse reads.
+struct DateScan
+    text: StrView
+    at: i64
+
+impl DateScan
+    fn done(self: @DateScan) -> bool
+        self.at >= self.text.len
+
+    # Consume `want` when it is the next byte.
+    fn eat(self: @&DateScan, want: u8) -> bool
+        if self.at < self.text.len and self.text.get(self.at) == want
+            self.at += 1
+            return true
+        false
+
+    # Exactly `count` decimal digits as a number.
+    fn digits(self: @&DateScan, count: i64) -> Option<i64>
+        if self.text.len - self.at < count
+            return None
+        var n: i64 = 0
+        for k in 0..count
+            let b: u8 = self.text.get(self.at + k)
+            if b < '0' or b > '9'
+                return None
+            n = n * 10 + ((b - '0') as i64)
+        self.at += count
+        Some(n)
+
+    # A fraction of a second: one or more digits, the first three as
+    # milliseconds.
+    fn fraction_ms(self: @&DateScan) -> Option<i64>
+        var ms: i64 = 0
+        var scale: i64 = 100
+        var count: i64 = 0
+        while self.at < self.text.len
+            let b: u8 = self.text.get(self.at)
+            if b < '0' or b > '9'
+                break
+            ms += ((b - '0') as i64) * scale
+            scale = scale / 10
+            count += 1
+            self.at += 1
+        if count == 0
+            return None
+        Some(ms)
+
+    # The year: four digits, or a sign and six. "-000000" is not a year.
+    fn year(self: @&DateScan) -> Option<i64>
+        if self.eat('+')
+            return self.digits(ISO_EXPANDED_YEAR_DIGITS)
+        if self.eat('-')
+            let magnitude: i64 = self.digits(ISO_EXPANDED_YEAR_DIGITS)?
+            if magnitude == 0
+                return None
+            return Some(-magnitude)
+        self.digits(4)
+
+    # `±HH:mm` as signed milliseconds east of UTC.
+    fn offset_ms(self: @&DateScan, negative: bool) -> Option<i64>
+        let hours: i64 = self.digits(2)?
+        if not self.eat(':')
+            return None
+        let minutes: i64 = self.digits(2)?
+        if hours > LAST_OFFSET_HOUR or minutes > LAST_MINUTE
+            return None
+        let ms: i64 = hours * MS_PER_HOUR + minutes * MS_PER_MINUTE
+        Some(if negative then -ms else ms)
+
+# The time value of the date-time string format, or None when `text` is not
+# an instance of it. A date-only form is UTC; a date-time with no offset is
+# local time, which is UTC here.
+fn date_parse_iso(text: StrView) -> Option<f64>
+    var scan: DateScan = DateScan { text: text, at: 0 }
+    let year: i64 = scan.year()?
+    var month: i64 = 1
+    var day: i64 = 1
+    if scan.eat('-')
+        month = scan.digits(2)?
+        if scan.eat('-')
+            day = scan.digits(2)?
+    let days: i64 = civil_day_number(year, month, day)?
+    var clock_ms: i64 = 0
+    var offset: i64 = 0
+    if scan.eat('T')
+        let hour: i64 = scan.digits(2)?
+        if not scan.eat(':')
+            return None
+        let minute: i64 = scan.digits(2)?
+        var second: i64 = 0
+        var ms: i64 = 0
+        if scan.eat(':')
+            second = scan.digits(2)?
+            if scan.eat('.')
+                ms = scan.fraction_ms()?
+        if minute > LAST_MINUTE or second > LAST_SECOND or hour > END_OF_DAY_HOUR
+            return None
+        if hour == END_OF_DAY_HOUR and (minute != 0 or second != 0 or ms != 0)
+            return None
+        clock_ms = hour * MS_PER_HOUR + minute * MS_PER_MINUTE + second * MS_PER_SECOND + ms
+        if scan.eat('Z')
+            offset = 0
+        else if scan.eat('+')
+            offset = scan.offset_ms(false)?
+        else if scan.eat('-')
+            offset = scan.offset_ms(true)?
+    if not scan.done()
+        return None
+    let local: f64 = make_date(days as f64, clock_ms as f64)
+    Some(time_clip(local - (offset as f64)))
+
+# The time value of toUTCString's form, which Date.parse must read back.
+fn parse_utc_string(text: StrView) -> Option<f64>
+    let utc: UtcDateTime = match parse_http_date(text)
+        Ok(found) => found
+        Err(_) => return None
+    let unix: UnixTime = match utc.to_unix()
+        Ok(found) => found
+        Err(_) => return None
+    Some(time_clip((unix.seconds * MS_PER_SECOND) as f64))
+
+# Date.parse(text): the time value `text` names, or NaN. Reads the ISO
+# date-time string format and the toUTCString form.
+pub fn date_parse_text(text: StrView) -> f64
+    match date_parse_iso(text)
+        Some(iso) => iso
+        None =>
+            match parse_utc_string(text)
+                Some(utc) => utc
+                None => invalid_time()
+
+# ============================================================================
+# Text forms
+# ============================================================================
+
+fn date_push_padded(out: @&String, n: i64, width: i64)
+    var buf: [20]u8
+    let digits: StrView = fmt_i64_into(@buf, n)
+    var pad: i64 = width - digits.len
+    while pad > 0
+        out.push('0')
+        pad -= 1
+    out.push_str(digits)
+
+# A year as DateString writes it: a sign only when negative, then four
+# digits at least.
+fn date_push_year(out: @&String, year: i64)
+    if year < 0
+        out.push('-')
+        date_push_padded(out, -year, 4)
+    else
+        date_push_padded(out, year, 4)
+
+fn date_push_clock(out: @&String, parts: @DateParts)
+    date_push_padded(out, parts.hour, 2)
+    out.push(':')
+    date_push_padded(out, parts.minute, 2)
+    out.push(':')
+    date_push_padded(out, parts.second, 2)
+
+# toISOString's text of `time`: "YYYY-MM-DDTHH:mm:ss.sssZ", with a signed
+# six-digit year outside 0..=9999. None for an invalid date.
+pub fn iso_string(time: f64) -> Option<String>
+    let parts: DateParts = date_parts(time)?
+    var out: String = string_with_cap(27)
+    if parts.year < 0
+        out.push('-')
+        date_push_padded(@&out, -parts.year, ISO_EXPANDED_YEAR_DIGITS)
+    else if parts.year > ISO_MAX_PLAIN_YEAR
+        out.push('+')
+        date_push_padded(@&out, parts.year, ISO_EXPANDED_YEAR_DIGITS)
+    else
+        date_push_padded(@&out, parts.year, 4)
+    out.push('-')
+    date_push_padded(@&out, parts.month + 1, 2)
+    out.push('-')
+    date_push_padded(@&out, parts.day, 2)
+    out.push('T')
+    date_push_clock(@&out, @parts)
+    out.push('.')
+    date_push_padded(@&out, parts.millisecond, 3)
+    out.push('Z')
+    Some(out)
+
+# The text `form` writes for `time`; "Invalid Date" for NaN.
+pub fn date_text(time: f64, form: DateText) -> String
+    let parts: DateParts = match date_parts(time)
+        Some(found) => found
+        None => return string_from(INVALID_DATE)
+    var out: String = string_with_cap(64)
+    let weekday: StrView = weekday_name(parts.weekday)
+    let month: StrView = month_name(parts.month)
+    match form
+        Full =>
+            date_push_calendar_date(@&out, @parts, weekday, month)
+            out.push(' ')
+            date_push_clock(@&out, @parts)
+            out.push_str(UTC_ZONE_SUFFIX)
+        DateOnly =>
+            date_push_calendar_date(@&out, @parts, weekday, month)
+        TimeOnly =>
+            date_push_clock(@&out, @parts)
+            out.push_str(UTC_ZONE_SUFFIX)
+        Utc =>
+            out.push_str(weekday)
+            out.push_str(", ")
+            date_push_padded(@&out, parts.day, 2)
+            out.push(' ')
+            out.push_str(month)
+            out.push(' ')
+            date_push_year(@&out, parts.year)
+            out.push(' ')
+            date_push_clock(@&out, @parts)
+            out.push_str(" GMT")
+    out
+
+# The three-letter name of weekday `n`, Sunday first.
+fn weekday_name(n: i64) -> StrView
+    match n
+        0 => "Sun"
+        1 => "Mon"
+        2 => "Tue"
+        3 => "Wed"
+        4 => "Thu"
+        5 => "Fri"
+        _ => "Sat"
+
+# The three-letter name of month `n`, January as 0.
+fn month_name(n: i64) -> StrView
+    match n
+        0 => "Jan"
+        1 => "Feb"
+        2 => "Mar"
+        3 => "Apr"
+        4 => "May"
+        5 => "Jun"
+        6 => "Jul"
+        7 => "Aug"
+        8 => "Sep"
+        9 => "Oct"
+        10 => "Nov"
+        _ => "Dec"
+
+# "Www Mmm DD YYYY", DateString's form.
+fn date_push_calendar_date(out: @&String, parts: @DateParts, weekday: StrView, month: StrView)
+    out.push_str(weekday)
+    out.push(' ')
+    out.push_str(month)
+    out.push(' ')
+    date_push_padded(out, parts.day, 2)
+    out.push(' ')
+    date_push_year(out, parts.year)
