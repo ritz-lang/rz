@@ -1,7 +1,9 @@
 #!/bin/bash
 # Boot the Indium desktop, the command line `make prism` boots
 # (`print-prism-cmdline`), on fakelan's hermetic LAN, log in, and run `ping -c 1 host.test` in the user's terminal: the name must
-# resolve through resolvd and the reply come from the address DNS gave.
+# resolve through resolvd and the reply come from the address DNS gave. Then
+# `grab http://host.test/` in the same terminal must get past the lookup
+# (fakelan serves no HTTP), so the session hands grab the resolver too.
 #
 # fakelan (projects/fakelan) is the guest's whole network: its DHCP lease
 # names DNS server 10.0.2.3, which answers an A query with its own address
@@ -64,7 +66,8 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
 fi
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/prism_session.elf" "$INITRAMFS_BIN/rzsh.elf" \
-         "$INITRAMFS_BIN/resolvd.elf" "$INITRAMFS_BIN/ping.elf" "$FAKELAN"; do
+         "$INITRAMFS_BIN/resolvd.elf" "$INITRAMFS_BIN/ping.elf" \
+         "$INITRAMFS_BIN/grab.elf" "$FAKELAN"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -155,3 +158,4 @@ if [ "$rc" -ne 0 ]; then
     exit 1
 fi
 echo "PASS: the Indium desktop's terminal pings $NAME by name"
+echo "PASS: grab in the same terminal resolves $NAME through resolvd"

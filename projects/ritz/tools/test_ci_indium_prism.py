@@ -398,9 +398,11 @@ def test_ping_boot_pings_from_the_desktop_make_prism_boots():
 
 
 @pytest.mark.unit
-def test_ping_verdict_needs_the_reply_from_the_answered_address():
+def test_lookup_verdicts_need_ping_answered_and_grab_past_the_lookup():
     """The ping scenario passes only on a reply from the address the
-    lease's DNS server gave; a resolver failure or another address fails."""
+    lease's DNS server gave; a resolver failure or another address fails.
+    Its grab passes on any failure after the lookup (the LAN serves no
+    HTTP) and fails when the name did not resolve."""
     import prism_session
 
     reply = "64 bytes from 10.0.2.103: icmp_seq=1 time=0.412 ms"
@@ -414,6 +416,16 @@ def test_ping_verdict_needs_the_reply_from_the_answered_address():
     ]
     for lines, want in cases:
         assert prism_session.ping_verdict(lines, "host.test", "10.0.2.103") == want, lines
+
+    timed_out = "grab: timed out"
+    unresolved = "grab: cannot resolve 'host.test': this process has no resolver capability"
+    grab_cases = [
+        (["rzsh> grab --max-time 3 http://host.test/", timed_out], (True, timed_out)),
+        (["rzsh> grab --max-time 3 http://host.test/", unresolved], (False, unresolved)),
+        (["rzsh> grab --max-time 3 http://host.test/"], None),
+    ]
+    for lines, want in grab_cases:
+        assert prism_session.grab_verdict(lines) == want, lines
 
 
 @pytest.mark.unit

@@ -78,7 +78,9 @@ boot's serial LOG, types `ping -c 1 NAME` and requires the reply line from
 ADDR on screen. test_prism_ping_boot.sh runs it on fakelan, so the name
 resolves through resolvd in the desktop `make prism` boots. Prints
 `PING TERMINAL`, `RESOLVD` (or a `NOTE` when the lease line never came),
-`PING` and `PASS`.
+`PING`, `GRAB` and `PASS`. The `GRAB` step then types `grab --max-time N
+http://NAME/`: fakelan serves no HTTP, so grab must fail, but past the
+lookup, which proves the session's shell hands grab its resolver capability.
 """
 
 from __future__ import annotations
@@ -275,11 +277,17 @@ SSH_HOST = "10.0.2.2"
 PING_REPLY_RE = re.compile(r"^\d+ bytes from (\S+): icmp_seq=1 time=\d+\.\d{3} ms$")
 LEASE_SERVERS = "[resolvd] lease servers:"
 PING_LEASE_WAIT_S = 60.0
+# The --ping scenario's grab: bounded, since fakelan answers no TCP, and the
+# prefix of the one diagnostic that means the lookup itself failed.
+GRAB_MAX_TIME_S = 3
+GRAB_UNRESOLVED = "grab: cannot resolve"
+GRAB_RESULT_TIMEOUT_S = 30.0
 # The qcodes a typed command line needs beyond a-z and 0-9.
 QCODES = {
     " ": "spc", "/": "slash", "-": "minus", ".": "dot",
     ";": "semicolon", "=": "equal", "$": "shift-4", "?": "shift-slash",
     "_": "shift-minus", "(": "shift-9", ")": "shift-0", "*": "shift-8",
+    ":": "shift-semicolon",
 }
 # The interactive session: a line whose output only a remote shell that ran
 # it can show (the typed text is `$((6*7))`, never 42, and a remote pty
@@ -975,6 +983,18 @@ def ping_verdict(lines: list[str], name: str, want: str) -> tuple[bool, str] | N
     return None
 
 
+def grab_verdict(lines: list[str]) -> tuple[bool, str] | None:
+    """How `grab http://NAME/` ended on screen against a LAN with no HTTP:
+    (True, its diagnostic) when grab got past the lookup, (False, the line)
+    when the lookup failed; None while grab has printed nothing."""
+    for line in lines:
+        if line.startswith(GRAB_UNRESOLVED):
+            return (False, line)
+        if line.startswith("grab: "):
+            return (True, line)
+    return None
+
+
 def last_line_is(lines: list[str], want: str) -> bool:
     shown = [line for line in lines if line]
     return bool(shown) and shown[-1] == want
@@ -1349,9 +1369,28 @@ def watch(args: argparse.Namespace) -> int:
                         why = f"ping -c 1 {ping_name} in the Prism terminal: {line}"
                         break
                     print(f"PING {line}")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(
+                        typed_line(f"grab --max-time {GRAB_MAX_TIME_S} http://{ping_name}/")))
+                    grab_by = time.monotonic() + GRAB_RESULT_TIMEOUT_S
+                    phase = "lookup-grab"
+                time.sleep(0.1)
+                continue
+            if phase == "lookup-grab":
+                verdict = grab_verdict(lines)
+                if verdict is not None:
+                    ok, line = verdict
+                    save(shots, "lookup-grab", shot, text)
+                    if not ok:
+                        why = f"grab http://{ping_name}/ in the Prism terminal: {line}"
+                        break
+                    print(f"GRAB resolved {ping_name}, then: {line}")
                     print("PASS")
                     rc = 0
                     why = "pass"
+                    break
+                if time.monotonic() >= grab_by:
+                    save(shots, "lookup-grab", shot, text)
+                    why = f"grab http://{ping_name}/ printed nothing in {GRAB_RESULT_TIMEOUT_S:.0f}s"
                     break
                 time.sleep(0.1)
                 continue
