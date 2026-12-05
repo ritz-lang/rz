@@ -1,0 +1,229 @@
+# private_fn.ritz - a private fn moved to its file's own name
+#
+# A merged module has one flat namespace of fns, and a generic's instance is
+# emitted in the object of the file that instantiates it, so a call in it
+# binds by name to whichever fn holds that name there.  When keep_one_fn has
+# to keep a private fn beside another file's fn of the same name, the private
+# one moves to `__priv_<file tag>_<name>` and its own file's calls follow it.
+# Its symbol stays the one its file's object defines (FnDef.written,
+# fn_symbol).  ritz0's twin is import_resolver._rename_private_fn.
+#
+# A local may take a fn's name, and wins (LANGUAGE_SPEC §4.3): a use a local
+# in scope shadows is the local's and keeps its name.
+
+import ritzlib.gvec
+import ritzlib.memory
+import ritzlib.option
+import ritzlib.string
+import ritzlib.strview
+
+import ast
+import ast_expr_syntax   # arm_bind_count, arm_select_bind
+import emitter_core      # fn_file_tag
+
+# Which of a file's bodies a walk reads.
+enum Bodies
+    Templates     # its generic fns and the methods of its generic impls
+    All
+
+# One walk over a file's bodies: the uses of `old` it finds, each renamed to
+# `to` when there is one.
+struct FnRename
+    old: StrView
+    to: Option<StrView>
+    uses: i64
+    scope: Vec<StrView>   # the locals in scope, innermost last
+
+impl FnRename
+    fn shadowed(self: @FnRename) -> bool
+        var i: i64 = self.scope.len()
+        while i > 0
+            i -= 1
+            if self.scope.get(i).eq(self.old)
+                return true
+        false
+
+    fn bind(self: @&FnRename, name: StrView)
+        if name.len > 0
+            self.scope.push(name)
+
+    # The name to write over `name` when it is a use of the fn, which is
+    # counted; None when it is no use, or the walk only counts.
+    fn renamed(self: @&FnRename, name: StrView) -> Option<StrView>
+        if not name.eq(self.old) or self.shadowed()
+            return None
+        self.uses += 1
+        self.to
+
+    fn exprs(self: @&FnRename, first: *Expr)
+        var e: *Expr = first
+        while e != null
+            self.expr(e)
+            e = e.next
+
+    fn expr(self: @&FnRename, e: *Expr)
+        if e == null
+            return
+        match e.kind
+            ExprKind.Ident =>
+                match self.renamed(e.ident)
+                    Some(to) =>
+                        e.ident = to
+                    None => pass
+            ExprKind.Call =>
+                match self.renamed(e.func_name)
+                    Some(to) =>
+                        e.func_name = to
+                    None => pass
+                self.exprs(e.args)
+            ExprKind.Method | ExprKind.ArrayLit =>
+                self.expr(e.left)
+                self.exprs(e.args)
+            ExprKind.Match | ExprKind.If =>
+                self.expr(e.left)
+                self.arms(e.args as *MatchArm)
+            ExprKind.StructLit =>
+                var fi: *FieldInit = e.args as *FieldInit
+                while fi != null
+                    self.expr(fi.value)
+                    fi = fi.next
+            ExprKind.Unary | ExprKind.Await =>
+                self.expr(e.operand)
+            _ =>
+                self.expr(e.left)
+                self.expr(e.right)
+
+    fn arms(self: @&FnRename, first: *MatchArm)
+        var arm: *MatchArm = first
+        while arm != null
+            let mark: i64 = self.scope.len()
+            if arm.pattern_kind == PAT_VARIANT
+                for k in 0..arm_bind_count(arm)
+                    arm_select_bind(arm, k)
+                    if arm.pattern_inner_kind == PAT_IDENT
+                        self.bind(arm.pattern_inner_name)
+                arm_select_bind(arm, 0)
+            else if arm.pattern_kind == PAT_IDENT
+                self.bind(arm.pattern_name)
+            self.block(arm.body_stmts)
+            self.expr(arm.body)
+            self.scope.truncate(mark)
+            arm = arm.next
+
+    # A block: what it binds goes out of scope at its end.
+    fn block(self: @&FnRename, first: *Stmt)
+        let mark: i64 = self.scope.len()
+        var s: *Stmt = first
+        while s != null
+            self.stmt(s)
+            s = s.next
+        self.scope.truncate(mark)
+
+    fn stmt(self: @&FnRename, s: *Stmt)
+        match s.kind
+            StmtKind.VarDecl =>
+                self.expr(s.var_init)
+                self.bind(s.var_name)
+            StmtKind.TupleDecl =>
+                self.expr(s.var_init)
+                self.bind(s.var_name)
+                self.bind(s.assign_target)
+                var tn: *TupleName = s.tuple_more
+                while tn != null
+                    self.bind(tn.name)
+                    tn = tn.next
+            StmtKind.For =>
+                self.expr(s.for_start)
+                self.expr(s.for_end)
+                let mark: i64 = self.scope.len()
+                self.bind(s.for_var)
+                self.block(s.for_body)
+                self.scope.truncate(mark)
+            StmtKind.If =>
+                self.expr(s.if_cond)
+                self.block(s.if_then)
+                self.block(s.if_else)
+            StmtKind.While =>
+                self.expr(s.while_cond)
+                self.block(s.while_body)
+            StmtKind.Loop | StmtKind.Defer | StmtKind.Unsafe =>
+                self.block(s.while_body)
+            StmtKind.Match =>
+                self.expr(s.if_cond)
+                self.arms(s.if_then as *MatchArm)
+            StmtKind.Return =>
+                self.expr(s.return_value)
+            StmtKind.Expr =>
+                self.expr(s.expr)
+            StmtKind.Assert =>
+                self.expr(s.if_cond)
+            _ =>
+                if is_assignment(s.kind)
+                    self.expr(s.if_cond)       # the place, when it is no name
+                    self.expr(s.while_cond)    # an index
+                    self.expr(s.assign_value)
+
+    fn fn_body(self: @&FnRename, f: *FnDef)
+        self.scope.clear()
+        var p: *Param = f.params
+        while p != null
+            self.bind(p.name)
+            p = p.next
+        self.block(f.body)
+
+fn is_assignment(kind: StmtKind) -> bool
+    match kind
+        StmtKind.Assign | StmtKind.MemberAssign | StmtKind.MemberIndexAssign => true
+        StmtKind.IndexAssign | StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign => true
+        _ => false
+
+# True when `f` is in `bodies`: a generic fn, or a method of a generic impl
+# (`generic_impl`), for Bodies.Templates.
+fn reads(bodies: Bodies, f: *FnDef, generic_impl: bool) -> bool
+    if f.body == null
+        return false
+    match bodies
+        Bodies.All => true
+        Bodies.Templates => f.type_params != null or generic_impl
+
+# Walk the `bodies` of file `file` in `m`: its fns and its impls' methods.
+fn walk_file(m: *Module, file: StrView, walk: @&FnRename, bodies: Bodies)
+    var f: *FnDef = m.functions
+    while f != null
+        if f.def_file.eq(file) and reads(bodies, f, false)
+            walk.fn_body(f)
+        f = f.next
+    var ib: *ImplBlock = m.impls
+    while ib != null
+        if ib.def_file.eq(file)
+            var method: *FnDef = ib.methods
+            while method != null
+                if reads(bodies, method, ib.type_params != null)
+                    walk.fn_body(method)
+                method = method.next
+        ib = ib.next
+
+fn fn_rename_new(old: StrView, to: Option<StrView>) -> FnRename
+    FnRename { old: old, to: to, uses: 0, scope: vec_new<StrView>() }
+
+# True when a generic template of `f`'s file calls `f` by name: an instance
+# of it emitted in this compile must reach `f`, not the fn kept under the name.
+pub fn private_fn_has_generic_caller(m: *Module, f: *FnDef) -> bool
+    var walk: FnRename = fn_rename_new(f.name, None)
+    walk_file(m, f.def_file, @&walk, Bodies.Templates)
+    walk.uses > 0
+
+# Move private fn `f` to its file's own name, `__priv_<file tag>_<name>`, and
+# rename its uses in its file's bodies.  `f` keeps the name its file wrote in
+# `written`, for its symbol.
+pub fn private_fn_move(m: *Module, f: *FnDef)
+    let tag: String = fn_file_tag(f)
+    var moved: String = string_from("__priv_")
+    moved.push_str(tag.as_view())
+    moved.push('_')
+    moved.push_str(f.name)
+    let moved_name: StrView = moved.into_view()
+    var walk: FnRename = fn_rename_new(f.name, Some(moved_name))
+    walk_file(m, f.def_file, @&walk, Bodies.All)
+    f.written = f.name
+    f.name = moved_name

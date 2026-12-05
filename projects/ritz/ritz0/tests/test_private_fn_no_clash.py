@@ -203,17 +203,11 @@ def test_calling_one_of_two_private_be16s_is_a_located_error(compiler, tmp_path)
 # m's generic calls m's private `helper`, and is instanced in t's object,
 # where another file's `helper` holds the name: the instance still reaches
 # m's (grab's `pub fn exchange` beside dns resolver's private one).
-# ritz1 binds the instance's call to the kept `helper`: silently to a `pub`
-# one, or refused as private to the importer (#5748).
-GENERIC_COMPILERS = ["ritz0"] + [
-    pytest.param(c, marks=pytest.mark.xfail(strict=True, reason="#5748"))
-    for c in ("ritz1_bootstrap", "ritz1")]
-
 M_GENERIC = ("fn helper() -> i32\n    7\n\n"
              "pub fn f<T>(v: i32) -> i32\n    helper() + v\n")
 
 
-@pytest.mark.parametrize("compiler", GENERIC_COMPILERS)
+@pytest.mark.parametrize("compiler", COMPILERS)
 def test_an_imported_generic_reaches_its_private_beside_a_pub(compiler, tmp_path):
     _write(tmp_path, {
         "m": M_GENERIC,
@@ -222,7 +216,7 @@ def test_an_imported_generic_reaches_its_private_beside_a_pub(compiler, tmp_path
     assert _run(compiler, tmp_path, ["m", "p", "t"]) == 28
 
 
-@pytest.mark.parametrize("compiler", GENERIC_COMPILERS)
+@pytest.mark.parametrize("compiler", COMPILERS)
 def test_an_imported_generic_reaches_its_private_beside_the_importers(compiler, tmp_path):
     _write(tmp_path, {
         "m": M_GENERIC,
@@ -231,7 +225,7 @@ def test_an_imported_generic_reaches_its_private_beside_the_importers(compiler, 
     assert _run(compiler, tmp_path, ["m", "t"]) == 38
 
 
-@pytest.mark.parametrize("compiler", GENERIC_COMPILERS)
+@pytest.mark.parametrize("compiler", COMPILERS)
 def test_an_imported_generic_reaches_its_private_beside_both(compiler, tmp_path):
     """t's own private `helper` and p's `pub` one (t doesn't import p)."""
     _write(tmp_path, {
@@ -241,3 +235,22 @@ def test_an_imported_generic_reaches_its_private_beside_both(compiler, tmp_path)
         "t": "import m\nimport q\n\nfn helper() -> i32\n    30\n\n"
              "fn main() -> i32\n    f<i32>(1) + helper() + h()\n"})
     assert _run(compiler, tmp_path, ["m", "p", "q", "t"]) == 58
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_an_imported_generic_method_reaches_its_private_past_a_local(compiler, tmp_path):
+    """A generic impl method's call moves with m's `helper` too, and t's own
+    moved `helper` leaves a param of that name the param's."""
+    _write(tmp_path, {
+        "m": "fn helper() -> i32\n    7\n\n"
+             "pub struct Box<T>\n    v: T\n\n"
+             "impl<T> Box<T>\n"
+             "    pub fn get(self: @Box<T>) -> i32\n        helper()\n\n"
+             "pub fn boxed<T>(v: T) -> Box<T>\n    Box<T> { v: v }\n",
+        "p": "pub fn helper() -> i32\n    20\n\npub fn g() -> i32\n    helper()\n",
+        "q": "import p\n\npub fn h() -> i32\n    g()\n",
+        "t": "import m\nimport q\n\nfn helper() -> i32\n    30\n\n"
+             "fn twice(helper: i32) -> i32\n    helper * 2\n\n"
+             "fn main() -> i32\n    let b: Box<i32> = boxed<i32>(1)\n"
+             "    b.get() + twice(helper()) + h() - 60\n"})
+    assert _run(compiler, tmp_path, ["m", "p", "q", "t"]) == 27
