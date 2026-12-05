@@ -423,9 +423,11 @@ class Console:
 
 
 # What `exit` prints, in order: rzsh, then init's shell mode back from its
-# sys_wait (#1882), then the kernel as init itself exits.
+# sys_wait (#1882), then the kernel as init itself exits, wiping the cipher
+# keys on its way to ACPI poweroff (fs/key_end.ritz).
 EXIT_MARKERS = (b"Goodbye!", b"[init] Shell exited",
-                b"[exit] init exited with code 0, powering off")
+                b"[exit] init exited with code 0, powering off",
+                b"[fde] block keys wiped before poweroff")
 
 
 def _in_order(data: bytes, markers) -> bool:
@@ -981,9 +983,9 @@ def main(argv: list[str]) -> int:
                 qrc = None
             if ok_exit and qrc == 0:
                 print("PASS: `exit`: rzsh returns to init's shell mode "
-                      "(\"[init] Shell exited\"), then init exits and the VM powers off")
+                      "(\"[init] Shell exited\"), then init exits, the keys are wiped and the VM powers off")
             else:
-                print(f"FAIL: `exit`: want Goodbye!, [init] Shell exited, init's exit, in that "
+                print(f"FAIL: `exit`: want Goodbye!, [init] Shell exited, init's exit, the key wipe, in that "
                       f"order, and a power-off "
                       f"(QEMU status 0); got QEMU status {qrc}, "
                       f"tail {tail[-200:].decode(errors='replace')!r}")

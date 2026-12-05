@@ -32,8 +32,9 @@
 #                         projects/hello/build/debug/hello, exit 0
 #     rz run hello     -> Hello, world!, exit 0 (AGAST #5110)
 #     exit             -> Goodbye!, "[init] Shell exited", "[exit] init
-#                         exited with code 0, powering off", in that order,
-#                         and QEMU exits by itself with status 0.
+#                         exited with code 0, powering off", "[fde] block
+#                         keys wiped before poweroff", in that order, and
+#                         QEMU exits by itself with status 0.
 #
 # rzsh is init's child, so its exit wakes init's sys_wait (#1882's
 # per-process table); init's shell mode reports it and returns, and init's own
