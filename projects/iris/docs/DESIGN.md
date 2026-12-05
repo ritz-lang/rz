@@ -1,8 +1,7 @@
 # Iris: the Ritz UI toolkit
 
-Status: **API sketch for sign-off.** The decisions in §1 were accepted on
-2026-12-05. No Iris code is written against this design until Aaron signs
-off on the API in §4 and the launcher in §9.
+Status: **API signed off (2026-12-05).** The decisions in §1 and the API in
+§4 and §9 are accepted; §13 lists what remains open.
 
 Iris is how a Ritz program draws a user interface. You describe what the
 screen *is* as a tree of components built from your state, and Iris works out
@@ -599,14 +598,12 @@ both. The launcher (I4) is the sign-off of the whole design: if the launcher
 isn't clearly shorter and clearer than today's file, the API is wrong and
 changes before I5.
 
-## 13. Open points for sign-off
+## 13. Sign-off
 
-1. **The API sketch in §4 and §9**: builder functions, positional required
-   props with chained modifiers, the trailing child block, messages as values,
-   and `fn(T) -> M` pointers for data-carrying events.
-2. **Leading-`.` modifier lines (§4.3).** These let props sit under the node's
-   name instead of on one long line. The alternative is to keep all modifiers
-   on the call's line and wrap with the language's normal continuation.
-3. **Named arguments** stay out (Ritz has none). Optional props are modifiers.
-   If named arguments are wanted for Ritz generally, that's a separate language
-   decision, and Iris would adopt them when they exist.
+1. **Accepted:** the API sketch in §4 and §9 (builder functions, positional
+   required props with chained modifiers, the trailing child block, messages
+   as values, and `fn(T) -> M` pointers for data-carrying events).
+2. **Accepted:** leading-`.` modifier lines (§4.3), as part of L1's grammar.
+3. **Open: named arguments.** Ritz has none, so optional props are
+   modifiers. Whether Ritz should have named arguments at all is a separate
+   language decision; Iris adopts them if they land.
