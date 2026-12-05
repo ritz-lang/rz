@@ -1,0 +1,184 @@
+# platform/raster.ritz - the editor's frame as pixels: its cell grid onto a lent RGBA surface.
+#
+# A Raster paints the grid core/paint composes (Painter.frame, then
+# Painter.grid) with angelo's baked monospace faces onto a premultiplied
+# RGBA8888 Surface the caller lends, a row strip at a time: the row's
+# paper, then each cell's background, glyph, underline and the cursor. It
+# keeps the cells and the cursor it last painted, so a frame repaints only
+# the rows whose cells or cursor changed, and returns them for the caller to
+# commit. It holds no connection to a display.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.termsession { Color, Style }
+
+import angelo.mono { FONT_FIRST, FONT_LAST, Face }
+import angelo.pixel { opaque_rgb }
+import angelo.surface { Lettering, Slant, Surface, Weight }
+
+import core.modes { CursorShape }
+import core.screen { Caret, Cell, Grid, Size, grid_new }
+import core.theme { index_rgb }
+
+# A bar cursor's width and an underline cursor's height, in pixels.
+const CARET_BAR_W: i64 = 2
+const CARET_UNDERLINE_H: i64 = 2
+# How far a placeholder box for a character the face lacks sits inside its
+# cell, in pixels.
+const PLACEHOLDER_INSET: i64 = 2
+# Bold brightens the eight ANSI colors to their bright pairs, as a terminal does.
+const ANSI_BRIGHT: u8 = 8
+
+# The colors of a cell left to the terminal's defaults, and of the cursor,
+# each 0xRRGGBB.
+pub struct Palette
+    fg: u32
+    bg: u32
+    caret: u32
+
+impl Palette
+    # Light text on a dark background: prism's terminal colors, for the
+    # dark theme.
+    pub fn dark() -> Palette
+        Palette { fg: 0xCCCCCC, bg: 0x1E1E1E, caret: 0xCCCCCC }
+
+    # Dark text on a white background, for the light theme.
+    pub fn light() -> Palette
+        Palette { fg: 0x000000, bg: 0xFFFFFF, caret: 0x000000 }
+
+# Paints frames of a cell grid onto a surface that keeps the last one.
+pub struct Raster
+    face: Face
+    palette: Palette
+    shown: Grid             # the cells the surface holds, when `last` is Some
+    last: Option<Caret>     # the cursor the surface holds; None: nothing this raster drew
+
+impl Raster
+    # A raster drawing in `face` and `palette` that has painted nothing.
+    pub fn new(face: Face, palette: Palette) -> Raster
+        let empty = grid_new(Size { rows: 0, cols: 0 })
+        Raster { face: face, palette: palette, shown: empty, last: None }
+
+    # The surface's contents are unknown (it was lost or replaced): the next
+    # paint repaints every row.
+    pub fn invalidate(self: @&Raster)
+        self.last = None
+
+    # Bring `out` up to date with `grid` and the cursor at `caret`; return
+    # the rows repainted, top first. `out` must hold what this raster last
+    # painted, unless that was invalidated; then, and for the first frame or
+    # a grid of another size, every row is repainted. Row r covers pixel
+    # rows r * cell_h up to (r + 1) * cell_h, columns 0 up to cols * cell_w,
+    # clipped to `out`; nothing outside the grid is touched.
+    pub fn paint(self: @&Raster, grid: @Grid, caret: Caret, out: @Surface) -> Vec<i64>
+        let resized: bool = grid.rows != self.shown.rows or grid.cols != self.shown.cols
+        if resized
+            self.shown = grid_new(Size { rows: grid.rows as i32, cols: grid.cols as i32 })
+        var damaged: Vec<i64> = vec_new<i64>()
+        for r in 0..grid.rows
+            let caret_rows: bool = match self.last
+                Some(before) => caret_moved(before, caret) and (r == before.row or r == caret.row)
+                None => true
+            if resized or caret_rows or self.row_changed(grid, r)
+                self.paint_row(grid, r, caret, out)
+                damaged.push(r)
+        self.last = Some(caret)
+        damaged
+
+    # True when row `r` of `grid` differs from the row the surface holds.
+    fn row_changed(self: @Raster, grid: @Grid, r: i64) -> bool
+        for c in 0..grid.cols
+            let want: Cell = grid.get(r, c)
+            if not want.eq(self.shown.get(r, c))
+                return true
+        false
+
+    # Row `r`'s strip: the palette's paper, then each cell over it. The
+    # surface then holds the row as `grid` has it.
+    fn paint_row(self: @&Raster, grid: @Grid, r: i64, caret: Caret, out: @Surface)
+        let cell_w: i64 = self.face.cell_w()
+        let cell_h: i64 = self.face.cell_h()
+        let y0: i64 = r * cell_h
+        out.fill(0, y0, grid.cols * cell_w, cell_h, opaque_rgb(self.palette.bg))
+        for c in 0..grid.cols
+            let cell: Cell = grid.get(r, c)
+            let on_cell: bool = caret.row == r and caret.col == c
+            let here: Option<CursorShape> = if on_cell then Some(caret.shape) else None
+            self.paint_cell(cell, c * cell_w, y0, here, out)
+            self.shown.set(r, c, cell)
+
+    # One cell at (x0, y0) over the row's paper: its background, glyph and
+    # underline, then the cursor when `caret` says it is on the cell. A
+    # block cursor is the cell in the cursor's color with the glyph carved
+    # out of it in the cell's background.
+    fn paint_cell(
+        self: @Raster, cell: Cell, x0: i64, y0: i64, caret: Option<CursorShape>, out: @Surface
+    )
+        let style: Style = cell.style
+        var fg: u32 = color_rgb(style.fg, self.palette.fg, style.bold)
+        var bg: u32 = color_rgb(style.bg, self.palette.bg, false)
+        if style.reverse
+            let swap: u32 = fg
+            fg = bg
+            bg = swap
+        let block: bool = match caret
+            Some(shape) => shape == CursorShape.Block
+            None => false
+        if block
+            fg = bg
+            bg = self.palette.caret
+        let cell_w: i64 = self.face.cell_w()
+        let cell_h: i64 = self.face.cell_h()
+        let paper: u32 = opaque_rgb(bg)
+        let ink: u32 = opaque_rgb(fg)
+        if bg != self.palette.bg
+            out.fill(x0, y0, cell_w, cell_h, paper)
+        let look = Lettering {
+            paper: paper,
+            ink: ink,
+            weight: if style.bold then Weight.Bold else Weight.Regular,
+            slant: if style.italic then Slant.Italic else Slant.Upright,
+        }
+        self.paint_glyph(cell.ch, x0, y0, look, out)
+        if style.underline
+            out.fill(x0, y0 + cell_h - 1, cell_w, 1, ink)
+        let caret_word: u32 = opaque_rgb(self.palette.caret)
+        match caret
+            Some(shape) =>
+                match shape
+                    CursorShape.Block => pass
+                    CursorShape.Bar => out.fill(x0, y0, CARET_BAR_W, cell_h, caret_word)
+                    CursorShape.Underline =>
+                        let top: i64 = y0 + cell_h - CARET_UNDERLINE_H
+                        out.fill(x0, top, cell_w, CARET_UNDERLINE_H, caret_word)
+            None => pass
+
+    # Code point `ch` in the cell at (x0, y0): the face's glyph, nothing for
+    # a space, and an outlined box for a character the face lacks.
+    fn paint_glyph(self: @Raster, ch: u32, x0: i64, y0: i64, look: Lettering, out: @Surface)
+        if ch == ' ' as u32
+            return
+        if ch >= FONT_FIRST as u32 and ch <= FONT_LAST as u32
+            out.glyph(self.face, ch as u8, x0, y0, look)
+            return
+        let inset: i64 = PLACEHOLDER_INSET
+        let left: i64 = x0 + inset
+        let top: i64 = y0 + inset
+        let w: i64 = self.face.cell_w() - 2 * inset
+        let h: i64 = self.face.cell_h() - 2 * inset
+        out.fill(left, top, w, 1, look.ink)
+        out.fill(left, top + h - 1, w, 1, look.ink)
+        out.fill(left, top, 1, h, look.ink)
+        out.fill(left + w - 1, top, 1, h, look.ink)
+
+# True when the cursor `after` is not `before`: moved, or another shape.
+fn caret_moved(before: Caret, after: Caret) -> bool
+    before.row != after.row or before.col != after.col or before.shape != after.shape
+
+# `c` as 0xRRGGBB: `default` for the terminal's own color, else its palette
+# entry (bold lifting the eight ANSI colors to their bright pairs) or RGB.
+fn color_rgb(c: Color, default: u32, bold: bool) -> u32
+    match c
+        Color.Default => default
+        Color.Index(i) => index_rgb(if bold and i < ANSI_BRIGHT then i + ANSI_BRIGHT else i)
+        Color.Rgb(r, g, b) => ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)

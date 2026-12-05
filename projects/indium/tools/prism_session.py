@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drive the Prism session through QMP screendumps.
 
-The session paints JetBrains Mono NL (projects/prism/src/term/font.ritz)
+The session paints JetBrains Mono NL (projects/angelo/src/mono.ritz)
 at 1:1 with one of two baked faces, the larger above 1280 pixels wide. This
 is not the kernel 8x16 console: that decoder reads a Prism frame as blank.
 
@@ -93,8 +93,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 FBCON_TOOLS = HERE.parents[1] / "harland" / "tools"
-FONT_SRC = ROOT / "projects" / "prism" / "src" / "term" / "font.ritz"
-FONT_DATA_SRC = ROOT / "projects" / "prism" / "src" / "term" / "font_data.ritz"
+FONT_SRC = ROOT / "projects" / "angelo" / "src" / "mono.ritz"
+FONT_DATA_SRC = ROOT / "projects" / "angelo" / "src" / "mono_data.ritz"
 TILE_SRC = ROOT / "projects" / "prism" / "src" / "session" / "tile.ritz"
 THEME_SRC = ROOT / "projects" / "prism" / "src" / "term" / "theme.ritz"
 DESK_SRC = ROOT / "projects" / "prism" / "src" / "session" / "desk.ritz"
