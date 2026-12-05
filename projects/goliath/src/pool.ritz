@@ -1,0 +1,402 @@
+# pool: format a Goliath 2 pool on a set of devices, and what checking and
+# dumping one share (docs/GOLIATH2_FORMAT.md sections 2, 3, 5 and 8)
+#
+# The engine behind the hosted `goliath2` tool, over any device that is both
+# a LabelDevice (labels and the uberblock ring) and a NodeStore (the tree).
+# The device set is a span so a Mirror(2) pool is an addition; this stage
+# formats and reads a single device and refuses more as Unsupported.
+# pool_check and pool_dump read what pool_format writes.
+#
+# A pool's blocks are laid out as the format names them: four labels, and
+# between the front and end labels whole chunks of the size the label
+# records, each with its bitmap at its front. Logical block n is block n of
+# the device. The chunk items live in the chunk table block (chunk_table)
+# that uberblock bootstrap entry 0 names.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+import cryptosec.hash { HashId }
+import goliath.format {
+    FormatError, BLOCK_SIZE, LABEL_GAP, LABEL_SIZE, LABEL_COUNT, FRONT_LABELS, hash256_zero
+}
+import goliath.ref { Edge, Laddr, HASH_ALG_DEFAULT }
+import goliath.label { PoolLabel }
+import goliath.uberblock { Uberblock, BootstrapEntry, MAX_BOOTSTRAP }
+import goliath.uberblock_ring {
+    DeviceError, LabelDevice, RingError, Ring, label_byte, ring_commit
+}
+import goliath.chunk { ChunkItem, ChunkUse, ProfileKind, ChunkState, Stripe, BitmapPage }
+import goliath.chunk_bitmap { ChunkBitmap, SpaceError }
+import goliath.chunk_table { ChunkTable, TableError, MAX_TABLE_CHUNKS }
+import goliath.node { TreeKind }
+import goliath.tree { NodeStore, StoreError, TreeError, NODE_BLOCKS, tree_new, tree_write_node }
+import goliath.node { NodeView }
+import goliath.tree_block { BlockFault, node_open }
+import goliath.tree_body { BodyError }
+
+# The group format commits: the pool's first state.
+pub const FIRST_TXG: u64 = 1
+
+# The id of a pool's first device.
+pub const FIRST_DEVICE: u64 = 1
+
+# The first block past the front labels, where chunk 0 starts.
+pub const DATA_START: i64 = (LABEL_GAP + FRONT_LABELS * LABEL_SIZE) / BLOCK_SIZE
+
+# Chunk sizes in blocks: 16 MiB on a small device, 256 MiB otherwise.
+pub const SMALL_CHUNK_BLOCKS: i64 = 4096
+pub const LARGE_CHUNK_BLOCKS: i64 = 65536
+
+# A device with room for fewer large chunks than this takes small ones.
+const LARGE_CHUNKS_MIN: i64 = 4
+
+# The pool tree this stage writes.
+pub const POOL_TREE: TreeKind = TreeKind.Root
+
+# Why the pool could not be formatted, checked or dumped at all.
+pub enum PoolError
+    NoDevice                    # the device set is empty
+    Unsupported(i64)            # a set of this many devices; one is supported
+    TooSmall(i64)               # a device of this many bytes holds no whole chunk
+    TooBig(i64)                 # this many chunks: more than the chunk table holds
+    Io(DeviceError)
+    Ring(RingError)
+    Format(FormatError)
+    Space(SpaceError)
+    Table(TableError)
+    Tree(TreeError)
+
+# What format writes beyond what the device decides: given, so a test can
+# make an image byte for byte the same twice.
+pub struct FormatOptions
+    pool_id: [16]u8
+    time_ns: u64
+
+# How a device is cut into chunks.
+struct Geometry
+    chunk_blocks: i64
+    chunks: i64
+
+# A device's refusal as a PoolError.
+pub fn pool_io(r: Result<(), DeviceError>) -> Result<(), PoolError>
+    match r
+        Ok(_) => Ok(())
+        Err(why) => Err(PoolError.Io(why))
+
+fn space<T>(r: Result<T, SpaceError>) -> Result<T, PoolError>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(PoolError.Space(why))
+
+fn tree_step<T>(r: Result<T, TreeError>) -> Result<T, PoolError>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(PoolError.Tree(why))
+
+fn ring_step<T>(r: Result<T, RingError>) -> Result<T, PoolError>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(PoolError.Ring(why))
+
+fn table_step<T>(r: Result<T, TableError>) -> Result<T, PoolError>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(PoolError.Table(why))
+
+# Ok for a device set this stage formats and reads: exactly one device.
+pub fn pool_single<D>(devs: [D]) -> Result<(), PoolError>
+    if devs.len == 0
+        return Err(PoolError.NoDevice)
+    if devs.len > 1
+        return Err(PoolError.Unsupported(devs.len))
+    Ok(())
+
+# The chunks between the front and end labels of a device of `bytes`.
+fn geometry(bytes: i64) -> Result<Geometry, PoolError>
+    let end_labels: i64 = match label_byte(bytes, FRONT_LABELS)
+        Some(at) => at
+        None => return Err(PoolError.TooSmall(bytes))
+    let usable: i64 = end_labels / BLOCK_SIZE - DATA_START
+    let small: bool = usable < LARGE_CHUNKS_MIN * LARGE_CHUNK_BLOCKS
+    let chunk_blocks: i64 = if small then SMALL_CHUNK_BLOCKS else LARGE_CHUNK_BLOCKS
+    let chunks: i64 = usable / chunk_blocks
+    if chunks < 1
+        return Err(PoolError.TooSmall(bytes))
+    if chunks > MAX_TABLE_CHUNKS
+        return Err(PoolError.TooBig(chunks))
+    Ok(Geometry { chunk_blocks: chunk_blocks, chunks: chunks })
+
+fn chunk_start(chunk_blocks: i64, chunk: i64) -> i64
+    DATA_START + chunk * chunk_blocks
+
+# The item of a single-device chunk at `start`, before its bitmap is
+# committed into it.
+fn chunk_item_at(start: i64, purpose: ChunkUse) -> ChunkItem
+    let none: Stripe = Stripe { device: 0, block: 0 }
+    let blank: BitmapPage = BitmapPage { txg: 0, hash: hash256_zero() }
+    var stripes: [4]Stripe = [none, none, none, none]
+    stripes[0] = Stripe { device: FIRST_DEVICE, block: start as u64 }
+    ChunkItem {
+        purpose: purpose,
+        profile: ProfileKind.Single,
+        mirror_n: 0,
+        stripe_count: 1,
+        bitmap_page_count: 0,
+        free_blocks: 0,
+        largest_free_run: 0,
+        state: ChunkState.Active,
+        shared: false,
+        stripes: stripes,
+        bitmap_pages: [blank, blank, blank, blank],
+    }
+
+# A run of `count` blocks from the lowest chunk with room, as a pool block.
+fn alloc_blocks(
+    bitmaps: @&Vec<ChunkBitmap>,
+    geo: @Geometry,
+    count: i64,
+) -> Result<u64, PoolError>
+    for c in 0..bitmaps.len()
+        match bitmaps[c].alloc(count)
+            Ok(rel) => return Ok((chunk_start(geo.chunk_blocks, c) + rel) as u64)
+            Err(why) =>
+                match why
+                    SpaceError.NoSpace => pass
+                    _ => return Err(PoolError.Space(why))
+    Err(PoolError.Space(SpaceError.NoSpace))
+
+fn pool_uberblock(opts: @FormatOptions, root: Edge, table_block: u64) -> Uberblock
+    var devices: [16]u64 = [0; 16]
+    devices[0] = FIRST_DEVICE
+    let none: BootstrapEntry = BootstrapEntry { device: 0, block: 0 }
+    var bootstrap: [8]BootstrapEntry
+    for i in 0..MAX_BOOTSTRAP
+        bootstrap[i] = none
+    bootstrap[0] = BootstrapEntry { device: FIRST_DEVICE, block: table_block }
+    var signature: [64]u8 = [0; 64]
+    Uberblock {
+        flags: 0,
+        pool_id: opts.pool_id,
+        txg: FIRST_TXG,
+        lineage: 0,
+        config_gen: 1,
+        device_count: 1,
+        bootstrap_count: 1,
+        writer_version: 1,
+        time_ns: opts.time_ns,
+        root: root,
+        devices: devices,
+        bootstrap: bootstrap,
+        hash: hash256_zero(),
+        signature: signature,
+    }
+
+# Make the device a new, empty pool: four labels, an empty tree, the chunk
+# bitmaps and table, and the first uberblock in every label's ring. Ok
+# once the whole state is durable.
+pub fn pool_format<D: LabelDevice + NodeStore>(
+    devs: [D],
+    opts: @FormatOptions,
+) -> Result<(), PoolError>
+    pool_single<D>(devs)?
+    let bytes: i64 = devs[0].byte_count()
+    let geo: Geometry = geometry(bytes)?
+
+    let label: PoolLabel = PoolLabel {
+        hash_alg: HASH_ALG_DEFAULT,
+        compat: 0,
+        ro_compat: 0,
+        incompat: 0,
+        pool_id: opts.pool_id,
+        device_id: FIRST_DEVICE,
+        device_bytes: bytes as u64,
+        chunk_blocks: geo.chunk_blocks as u64,
+        hash: [0; 32],
+    }
+    var block: [4096]u8 = [0; 4096]
+    match label.seal(@block)
+        Ok(_) => pass
+        Err(why) => return Err(PoolError.Format(why))
+    for l in 0..LABEL_COUNT
+        let at: i64 = match label_byte(bytes, l)
+            Some(b) => b
+            None => return Err(PoolError.TooSmall(bytes))
+        pool_io(devs[0].write_at(at, @block))?
+
+    var bitmaps: Vec<ChunkBitmap> = vec_new<ChunkBitmap>()
+    for _ in 0..geo.chunks
+        bitmaps.push(space(ChunkBitmap.new(geo.chunk_blocks))?)
+    let table_block: u64 = alloc_blocks(@&bitmaps, @geo, 1)?
+
+    var tree = tree_new(POOL_TREE, HashId.Blake3, FIRST_TXG)
+    let dirty = tree.dirty_postorder(tree.root())
+    for i in 0..dirty.len()
+        let at: u64 = alloc_blocks(@&bitmaps, @geo, NODE_BLOCKS as i64)?
+        tree.set_address(dirty[i], Laddr { block: at })
+    for i in 0..dirty.len()
+        tree_step(tree_write_node(@&tree, @&devs[0], dirty[i], FIRST_TXG))?
+    let root: Edge = match tree.edge_of(tree.root())
+        Some(e) => e
+        None => return Err(PoolError.Tree(TreeError.Unwritten))
+
+    var table: ChunkTable = ChunkTable { txg: FIRST_TXG, items: vec_new<ChunkItem>() }
+    for c in 0..geo.chunks
+        let start: i64 = chunk_start(geo.chunk_blocks, c)
+        let purpose: ChunkUse = if c == 0 then ChunkUse.Meta else ChunkUse.Data
+        var item: ChunkItem = chunk_item_at(start, purpose)
+        for p in 0..bitmaps[c].page_count()
+            let rel: i64 = space(bitmaps[c].commit_page(p, FIRST_TXG, @&item, @block))?
+            pool_io(devs[0].write_at((start + rel) * BLOCK_SIZE, @block))?
+        table.items.push(item)
+    table_step(table.seal(@block))?
+    pool_io(devs[0].write_at(table_block as i64 * BLOCK_SIZE, @block))?
+
+    let uber: Uberblock = pool_uberblock(opts, root, table_block)
+    var ring: Ring = Ring.new()
+    ring_step(ring_commit<D>(@&ring, devs, @uber))
+
+# ============================================================================
+# Reading
+# ============================================================================
+
+# Why the node an Edge names could not be believed.
+pub enum NodeFault
+    Unreadable(StoreError)
+    Damaged(BlockFault)         # the block is not the node the Edge names
+
+# The node `edge` names, read into `block` (NODE_SIZE bytes) and verified
+# against the Edge's Ref. The view points into `block`.
+pub fn node_verified<D: NodeStore>(
+    dev: @&D,
+    edge: @Edge,
+    block: [u8],
+) -> Result<NodeView, NodeFault>
+    let at: Laddr = edge.hint.at
+    match dev.read_node(at, block)
+        Ok(_) => pass
+        Err(why) => return Err(NodeFault.Unreadable(why))
+    match node_open(block, @edge.want, at, POOL_TREE)
+        Ok(v) => Ok(v)
+        Err(why) => Err(NodeFault.Damaged(why))
+
+# The byte offset of `count` blocks from `block` when they all lie inside a
+# device of `device_bytes`; None for a run past the end, whatever a block
+# number read from the device says.
+pub fn block_byte(block: u64, count: i64, device_bytes: i64) -> Option<i64>
+    let blocks: i64 = device_bytes / BLOCK_SIZE
+    if count < 0 or count > blocks or block > (blocks - count) as u64
+        return None
+    Some(block as i64 * BLOCK_SIZE)
+
+# ============================================================================
+# Names
+# ============================================================================
+
+# A phrase naming `why`, for a Finding or a PoolError message.
+pub fn device_error_name(why: DeviceError) -> StrView
+    match why
+        DeviceError.Offline => "offline"
+        DeviceError.OutOfRange => "out of range"
+        DeviceError.Failed => "failed"
+
+# A phrase naming `why`, for a Finding or a PoolError message.
+pub fn store_error_name(why: StoreError) -> StrView
+    match why
+        StoreError.Io => "i/o error"
+        StoreError.OutOfRange => "out of range"
+
+# A phrase naming `why`, for a Finding or a PoolError message.
+pub fn ring_error_text(why: RingError) -> String
+    var out: String = string_new()
+    match why
+        RingError.Io(e) => format_into(@&out, "device {device_error_name(e)}")
+        RingError.NoDevice => format_into(@&out, "no device")
+        RingError.TooSmall => format_into(@&out, "device too small for four labels")
+        RingError.Format(_) => format_into(@&out, "uberblock does not encode")
+        RingError.Hash => format_into(@&out, "unknown uberblock hash id")
+        RingError.BadTxg => format_into(@&out, "txg not newer than the newest")
+        RingError.RecentSlot => format_into(@&out, "slot holds a recent state")
+        RingError.NoState => format_into(@&out, "no uberblock verifies")
+        RingError.Diverged(txg) => format_into(@&out, "two states claim txg {txg}")
+    out
+
+# A phrase naming `why`, for a Finding or a PoolError message.
+pub fn block_fault_text(why: BlockFault) -> String
+    var out: String = string_new()
+    match why
+        BlockFault.Format(_) => format_into(@&out, "envelope does not decode")
+        BlockFault.HashId(id) => format_into(@&out, "unknown hash id {id}")
+        BlockFault.Compressed => format_into(@&out, "compressed node")
+        BlockFault.Length(n) => format_into(@&out, "stored length {n} is not the header and body")
+        BlockFault.Hash => format_into(@&out, "hash mismatch")
+        BlockFault.Trailer => format_into(@&out, "trailer check fails")
+        BlockFault.Misplaced(at) => format_into(@&out, "trailer names block {at}")
+        BlockFault.Kind(k) => format_into(@&out, "node of tree kind {k}")
+    out
+
+# A phrase naming `why`, for a Finding or a PoolError message.
+pub fn body_error_text(why: BodyError) -> String
+    var out: String = string_new()
+    match why
+        BodyError.Format(_) => format_into(@&out, "a Ref or Place does not decode")
+        BodyError.PastBody(i) => format_into(@&out, "item {i} runs past the body")
+        BodyError.KeyTooLong(i) => format_into(@&out, "item {i} key too long")
+        BodyError.TooBig(i) => format_into(@&out, "item {i} too big")
+        BodyError.KeyOrder(i) => format_into(@&out, "item {i} key out of order")
+        BodyError.PlaceNotZero(i) => format_into(@&out, "item {i} has a Place")
+        BodyError.Trailing => format_into(@&out, "bytes after the last item")
+    out
+
+# A phrase naming `why`, for a Finding or a PoolError message.
+pub fn table_error_text(why: TableError) -> String
+    var out: String = string_new()
+    match why
+        TableError.Format(_) => format_into(@&out, "does not decode")
+        TableError.TooMany(n) => format_into(@&out, "{n} chunks, more than a block holds")
+        TableError.Hash => format_into(@&out, "hash mismatch")
+        TableError.Stale(txg) => format_into(@&out, "written at txg {txg}, not the uberblock's")
+    out
+
+# A phrase naming `why`, for a Finding or a PoolError message.
+pub fn space_error_text(why: SpaceError) -> String
+    var out: String = string_new()
+    match why
+        SpaceError.BadSize(n) => format_into(@&out, "no bitmap layout for {n} blocks")
+        SpaceError.BadRun(n) => format_into(@&out, "run of {n} blocks")
+        SpaceError.NoSpace => format_into(@&out, "no space")
+        SpaceError.NoMemory => format_into(@&out, "out of memory")
+        SpaceError.OutOfRange(b) => format_into(@&out, "run at block {b} leaves the chunk")
+        SpaceError.Header(b) => format_into(@&out, "run at block {b} covers the bitmap")
+        SpaceError.NotAllocated(b) => format_into(@&out, "block {b} already free")
+        SpaceError.Overlap(b) => format_into(@&out, "block {b} held twice")
+        SpaceError.NoPage(p) => format_into(@&out, "no page {p}")
+        SpaceError.BadBuffer(n) => format_into(@&out, "buffer of {n} bytes")
+        SpaceError.Stale(p) => format_into(@&out, "page {p} matches neither slot")
+        SpaceError.Summary => format_into(@&out, "summary disagrees with the pages")
+        SpaceError.Leaked(b) => format_into(@&out, "block {b} allocated but held by nothing")
+        SpaceError.Unrecorded(b) => format_into(@&out, "block {b} held but free in the bitmap")
+        SpaceError.Hash(_) => format_into(@&out, "page hash refused")
+    out
+
+impl PoolError
+    # One line naming why the tool stopped.
+    pub fn message(self: @PoolError) -> String
+        var out: String = string_with_cap(64)
+        match *self
+            PoolError.NoDevice => format_into(@&out, "no device")
+            PoolError.Unsupported(n) => format_into(@&out, "{n} devices: only one is supported")
+            PoolError.TooSmall(n) =>
+                format_into(@&out, "a device of {n} bytes holds no whole chunk")
+            PoolError.TooBig(n) => format_into(@&out, "{n} chunks: more than the chunk table holds")
+            PoolError.Io(why) => format_into(@&out, "device {device_error_name(why)}")
+            PoolError.Ring(why) =>
+                format_into(@&out, "uberblock ring: {ring_error_text(why).as_view()}")
+            PoolError.Format(_) => format_into(@&out, "a structure does not encode")
+            PoolError.Space(why) => format_into(@&out, "space: {space_error_text(why).as_view()}")
+            PoolError.Table(why) =>
+                format_into(@&out, "chunk table: {table_error_text(why).as_view()}")
+            PoolError.Tree(_) => format_into(@&out, "the tree could not be written")
+        out

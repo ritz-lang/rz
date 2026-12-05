@@ -127,12 +127,36 @@ printf 'after the squatter\n' > "$TMP/race/late"
 expect put_tmp_taken 0     '^[0-9a-f]{64}$'  -- "$BIN" put "$TMP/race/late"
 expect ls_tmp_taken  0     ' late$'          -- "$BIN" ls /late
 
+# goliath2: format, check and dump a pool image. check exits 0 for a clean
+# pool, 1 when it finds a fault, 2 when it cannot run at all.
+G2=$PWD/build/debug/goliath2
+[ -x "$G2" ] || fail "$G2 not built"
+expect g2_help       0       'usage'            -- "$G2" --help
+expect g2_no_args    nonzero 'usage'            -- "$G2"
+expect g2_unknown    nonzero 'unknown command'  -- "$G2" no-such-command
+expect g2_bad_size   nonzero 'size'             -- "$G2" format "$TMP/pool.img" --size 12X
+expect g2_bad_part   nonzero 'dump part'        -- "$G2" dump "$TMP/pool.img" --nodes
+expect g2_format     0       ''                 -- "$G2" format "$TMP/pool.img" --size 20M
+expect g2_check      0       ''                 -- "$G2" check "$TMP/pool.img"
+expect g2_dump       0       '^  node 147 level 0' -- "$G2" dump "$TMP/pool.img" --tree
+expect g2_no_image   nonzero 'image file'       -- "$G2" check "$TMP/no-such.img"
+# One flipped byte in the root node (block 147, the body length): exit 1.
+printf '\x01' | dd of="$TMP/pool.img" bs=1 seek=$((147 * 4096 + 8)) conv=notrunc status=none
+"$G2" check "$TMP/pool.img" > "$TMP/g2.out" 2>&1; rc=$?
+if [ $rc -eq 1 ] && grep -q '^node 147: hash mismatch$' "$TMP/g2.out"; then
+    echo "ok: g2_check_finds"
+else
+    fail "g2_check_finds: exit $rc, want 1: $(cat "$TMP/g2.out")"
+fi
+
 # Freestanding core (AGAST #1881): the kernel builds goliath, so only the
-# hosted glue (hosted.ritz: the default allocator; file_store.ritz: a host
-# file; main.ritz: the CLI) may use the hosted ritzlib. The rest takes its
+# hosted glue (hosted.ritz: the default allocator; file_store.ritz and
+# image_device.ritz: a host file; pool_image.ritz: the pool tools over
+# images; main.ritz and goliath2_main.ritz: the CLIs) may use the hosted
+# ritzlib. The rest takes its
 # memory from an Allocator (ritzlib.memory's type, imported alone) and its disk
 # from a BlockDevice.
-HOSTED_OK="main.ritz hosted.ritz file_store.ritz"
+HOSTED_OK="main.ritz hosted.ritz file_store.ritz image_device.ritz pool_image.ritz goliath2_main.ritz"
 core=0
 declare -A seen=() via=()
 # closure_walk MODULE IMPORTER marks MODULE and everything it imports as

@@ -60,7 +60,10 @@ usable. This tree holds stage 0, the specification and its oracle:
   (`src/tree.ritz`; its item encoding in `src/tree_body.ritz`, a node as
   a sealed and verified block in `src/tree_block.ritz`) and the
   transaction-group cycle that writes it (`src/txg.ritz`), tested in
-  `test/test_tree.ritz` and `test/test_txg.ritz`.
+  `test/test_tree.ritz` and `test/test_txg.ritz`;
+- the hosted pool tools: `goliath2 format | check | dump` over an image
+  file (`src/pool.ritz` over the host-file device in
+  `src/image_device.ritz`), tested in `test/test_pool.ritz` and `test.sh`.
 
 The model volume hashes every block with
 BLAKE3-256, hash id 2, the default for a new pool (`HASH_ALG_DEFAULT` in
@@ -96,8 +99,8 @@ These are the limits that Goliath 2 removes:
 - the whole store lives in RAM.
 
 The core builds freestanding. Memory comes from an `Allocator` and a disk is
-a `BlockDevice`. Only `hosted.ritz`, `file_store.ritz` and the CLI use the
-hosted ritzlib.
+a `BlockDevice`. Only `hosted.ritz`, `file_store.ritz`, `image_device.ritz`,
+`pool_image.ritz` and the two CLIs use the hosted ritzlib.
 
 ## Documents
 
@@ -155,6 +158,18 @@ A file that is not a complete, intact store is refused, never half-read.
 Two things are missing: the CLI has no `mkdir`, so it fills only `/`, and
 there is no garbage collection across `put`s, so the store keeps every
 superseded root directory and grows.
+
+## The pool tools (Goliath 2)
+
+```bash
+goliath2 format pool.img --size 64M    # four labels, an empty tree, txg 1
+goliath2 check pool.img                # one line per fault; exit 1 if any
+goliath2 dump pool.img --tree          # or --labels, --uberblocks; all by default
+```
+
+`check` and `dump` open the image read-only. `check` exits 0 for a clean
+pool, 1 when it finds a fault and 2 when it cannot run at all. One device
+for now; a `Mirror(2)` pool will take two image paths.
 
 ## License
 

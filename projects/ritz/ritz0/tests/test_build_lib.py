@@ -194,13 +194,16 @@ class TestWorkspaceManifests:
             str(m.relative_to(pkg)) for m in (pkg / "lib").rglob("*.ritz"))}
 
     @pytest.mark.unit
-    def test_goliath_keeps_its_binary_alongside_its_library(self):
-        """goliath has a real main and relied on the default arm for it."""
+    def test_goliath_keeps_its_binaries_alongside_its_library(self):
+        """goliath has two real mains, kept out of its library."""
         pkg = WORKSPACE / "projects" / "goliath"
         plan = build.plan_binaries(pkg, _config(pkg))
         assert [(b.name, b.src_path) for b in plan.buildable] == [
-            ("goliath", pkg / "src" / "main.ritz")]
-        assert "src/main.ritz" not in _modules(pkg, plan)["goliath"]
+            ("goliath", pkg / "src" / "main.ritz"),
+            ("goliath2", pkg / "src" / "goliath2_main.ritz")]
+        modules = _modules(pkg, plan)["goliath"]
+        assert "src/main.ritz" not in modules
+        assert "src/goliath2_main.ritz" not in modules
 
     @pytest.mark.unit
     def test_zeus_library_excludes_tests_and_entry_points(self):

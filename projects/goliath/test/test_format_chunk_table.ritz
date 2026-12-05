@@ -1,0 +1,124 @@
+# Layout and round-trip tests for the chunk table block
+# (docs/GOLIATH2_FORMAT.md section 3, "The chunk table"). The offsets are
+# normative.
+
+import ritzlib.gvec { Vec, vec_new }
+import goliath.format { FormatError, hash256_zero }
+import goliath.chunk { ChunkItem, ChunkUse, ProfileKind, ChunkState, Stripe, BitmapPage }
+import goliath.chunk_table {
+    ChunkTable, TableError, TABLE_MAGIC_OFF, TABLE_VERSION_OFF, TABLE_COUNT_OFF, TABLE_TXG_OFF,
+    TABLE_HASH_OFF, TABLE_ITEMS_OFF, MAX_TABLE_CHUNKS, chunk_table_open
+}
+
+fn item_at(block: u64) -> ChunkItem
+    let none: Stripe = Stripe { device: 0, block: 0 }
+    let blank: BitmapPage = BitmapPage { txg: 0, hash: hash256_zero() }
+    var stripes: [4]Stripe = [none, none, none, none]
+    stripes[0] = Stripe { device: 1, block: block }
+    ChunkItem {
+        purpose: ChunkUse.Data,
+        profile: ProfileKind.Single,
+        mirror_n: 0,
+        stripe_count: 1,
+        bitmap_page_count: 0,
+        free_blocks: 7,
+        largest_free_run: 5,
+        state: ChunkState.Active,
+        shared: false,
+        stripes: stripes,
+        bitmap_pages: [blank, blank, blank, blank],
+    }
+
+fn table_of(txg: u64, chunks: i64) -> ChunkTable
+    var items: Vec<ChunkItem> = vec_new<ChunkItem>()
+    for i in 0..chunks
+        items.push(item_at(144 + i as u64 * 4096))
+    ChunkTable { txg: txg, items: items }
+
+[[test]]
+fn test_chunk_table_layout_is_normative() -> i32
+    assert TABLE_MAGIC_OFF == 0, "magic"
+    assert TABLE_VERSION_OFF == 4, "version"
+    assert TABLE_COUNT_OFF == 6, "count"
+    assert TABLE_TXG_OFF == 8, "txg"
+    assert TABLE_HASH_OFF == 16, "hash"
+    assert TABLE_ITEMS_OFF == 48, "items follow the hash"
+    assert MAX_TABLE_CHUNKS == 16, "sixteen 252-byte items fit a block"
+    0
+
+[[test]]
+fn test_chunk_table_round_trips() -> i32
+    let table: ChunkTable = table_of(5, 3)
+    var block: [4096]u8 = [0; 4096]
+    assert table.seal(@block).is_ok(), "seals"
+    assert block[0] == 0x47, "magic GCT2, little-endian"
+    assert block[TABLE_TXG_OFF] == 5, "txg"
+    match chunk_table_open(@block, 5)
+        Ok(got) =>
+            assert got.txg == 5, "txg"
+            assert got.items.len() == 3, "three chunks"
+            assert got.items[2].stripes[0].block == 144 + 2 * 4096, "chunk 2's stripe"
+            assert got.items[1].free_blocks == 7, "summary"
+        Err(_) =>
+            assert false, "the sealed table opens"
+    0
+
+[[test]]
+fn test_chunk_table_refuses_a_flipped_byte() -> i32
+    let table: ChunkTable = table_of(5, 1)
+    var block: [4096]u8 = [0; 4096]
+    assert table.seal(@block).is_ok(), "seals"
+    block[TABLE_ITEMS_OFF + 9] = block[TABLE_ITEMS_OFF + 9] ^ 1
+    match chunk_table_open(@block, 5)
+        Ok(_) =>
+            assert false, "a rotted table is refused"
+        Err(why) =>
+            match why
+                TableError.Hash => pass
+                _ =>
+                    assert false, "a hash mismatch"
+    0
+
+[[test]]
+fn test_chunk_table_refuses_another_groups_table() -> i32
+    let table: ChunkTable = table_of(4, 1)
+    var block: [4096]u8 = [0; 4096]
+    assert table.seal(@block).is_ok(), "seals"
+    match chunk_table_open(@block, 5)
+        Ok(_) =>
+            assert false, "a stale table is refused"
+        Err(why) =>
+            match why
+                TableError.Stale(txg) =>
+                    assert txg == 4, "names the txg it was written at"
+                _ =>
+                    assert false, "Stale"
+    0
+
+[[test]]
+fn test_chunk_table_refuses_more_chunks_than_a_block_holds() -> i32
+    let table: ChunkTable = table_of(1, MAX_TABLE_CHUNKS + 1)
+    var block: [4096]u8 = [0; 4096]
+    match table.seal(@block)
+        Ok(_) =>
+            assert false, "seventeen chunks do not fit"
+        Err(why) =>
+            match why
+                TableError.TooMany(n) =>
+                    assert n == MAX_TABLE_CHUNKS + 1, "names the count"
+                _ =>
+                    assert false, "TooMany"
+    0
+
+[[test]]
+fn test_chunk_table_refuses_a_blank_block() -> i32
+    var block: [4096]u8 = [0; 4096]
+    match chunk_table_open(@block, 1)
+        Ok(_) =>
+            assert false, "a blank block is no table"
+        Err(why) =>
+            match why
+                TableError.Hash => pass
+                _ =>
+                    assert false, "a blank block fails its hash"
+    0

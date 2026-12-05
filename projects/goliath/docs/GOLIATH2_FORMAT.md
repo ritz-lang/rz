@@ -208,6 +208,43 @@ hash over the whole block. A load refuses a page whose hash matches
 neither slot, a header block marked free, a pad bit set, and free and
 largest-run counts that disagree with the pages.
 
+**The chunk table** (`src/chunk_table.ritz`). Until the chunk tree is
+built, a pool's chunk items live in one 4 KiB block that uberblock
+bootstrap entry 0 names:
+
+| Offset | Width | Field |
+|---:|---:|---|
+| 0 | 4 | magic `0x32544347` (`GCT2`) |
+| 4 | 2 | version, 1 |
+| 6 | 2 | chunk count, at most 16 |
+| 8 | 8 | txg that wrote the table |
+| 16 | 32 | hash: the pool hash over the block with this field zero |
+| 48 | 252 × count | chunk items, chunk 0 first |
+
+The block is zero past the last item. `chunk_table_open` refuses a block
+whose hash does not verify (`Hash`), a txg other than the uberblock's
+(`Stale`), and a header, item or tail that does not decode. The table
+block is allocated in its chunk's bitmap like any other block.
+
+**A pool's layout** (`src/pool.ritz`). Logical block n is block n of the
+device. Chunks start at block 144, just past the front labels, and are
+laid out whole up to the end labels: 16 MiB chunks on a device with room
+for fewer than four of 256 MiB, 256 MiB chunks otherwise. `format` writes
+the four labels; allocates the chunk table and the tree's empty root leaf
+from chunk 0 (so a fresh pool has its bitmap slots at blocks 144 and 145,
+the table at 146 and the root node at 147); commits every bitmap page into
+its chunk's item; writes the table; and commits txg 1 through the ring.
+A device past 16 chunks is refused (`TooBig`) until the chunk tree lifts
+the table's limit.
+
+`check` (`pool_check`) verifies every label and ring slot, walks the tree
+from the chosen uberblock verifying each node against its parent's Ref and
+level, opens the chunk table, loads each chunk's bitmap and compares it
+with the runs the tree and the table hold (`ChunkBitmap.check`). Each
+fault is a `Finding` with a `message()`; the hosted `goliath2` tool exits
+1 when there is any. `dump` prints the labels, the valid ring slots and
+the tree in a stable text form (`test/snapshots/test_pool_dump_*`).
+
 ## 4. Pointers: Ref and Place
 
 Every pointer to a tree node or a data record has two parts.

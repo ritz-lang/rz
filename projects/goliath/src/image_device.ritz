@@ -1,0 +1,115 @@
+# image_device: a host file as a Goliath 2 device, for the hosted tools
+#
+# Byte n of the device is byte n of the file. A write is durable once a
+# later flush (fsync) returns Ok. The device is a LabelDevice, so the
+# uberblock ring commits and imports on it, and a NodeStore, so the tree
+# reads and writes its nodes there.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_open, O_RDONLY, O_RDWR, O_CREAT, O_TRUNC, O_CLOEXEC, SEEK_SET, SEEK_END }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import goliath.format { BLOCK_SIZE }
+import goliath.ref { Laddr }
+import goliath.tree { NodeStore, StoreError }
+import goliath.uberblock_ring { DeviceError, LabelDevice }
+
+# rw-r--r--, for an image format creates.
+const IMAGE_MODE: i32 = 420
+
+# What the tool may do to an image it opens.
+pub enum Access
+    ReadOnly
+    ReadWrite
+
+# An open image file and its size in bytes.
+pub struct ImageDevice
+    fd: Fd
+    bytes: i64
+
+impl Drop for ImageDevice
+    fn drop(self: @&ImageDevice)
+        # Nothing is left to report a failed close to; a write that mattered
+        # was flushed first.
+        match self.fd.close()
+            Ok(_) => pass
+            Err(_) => pass
+
+impl ImageDevice
+    # A new image of `bytes` zero bytes at `path`, replacing any file there.
+    pub fn create(path: StrView, bytes: i64) -> Result<ImageDevice, Errno>
+        let fd: Fd = fd_open(path, O_RDWR + O_CREAT + O_TRUNC + O_CLOEXEC, IMAGE_MODE)?
+        var dev: ImageDevice = ImageDevice { fd: fd, bytes: bytes }
+        dev.fd.truncate(bytes)?
+        Ok(dev)
+
+    # The image at `path`, at the size the file has.
+    pub fn open(path: StrView, access: Access) -> Result<ImageDevice, Errno>
+        let flags: i32 = match access
+            ReadOnly => O_RDONLY + O_CLOEXEC
+            ReadWrite => O_RDWR + O_CLOEXEC
+        let fd: Fd = fd_open(path, flags, 0)?
+        var dev: ImageDevice = ImageDevice { fd: fd, bytes: 0 }
+        dev.bytes = dev.fd.seek(0, SEEK_END)?
+        Ok(dev)
+
+    # `into.len` bytes from byte `at`.
+    fn read_bytes(self: @ImageDevice, at: i64, into: [u8]) -> Result<(), DeviceError>
+        if at < 0 or at > self.bytes - into.len
+            return Err(DeviceError.OutOfRange)
+        match self.fd.seek(at, SEEK_SET)
+            Ok(_) => pass
+            Err(_) => return Err(DeviceError.Failed)
+        match self.fd.read_exact(into)
+            Ok(_) => Ok(())
+            Err(_) => Err(DeviceError.Failed)
+
+    # `from` written at byte `at`.
+    fn write_bytes(self: @ImageDevice, at: i64, from: [u8]) -> Result<(), DeviceError>
+        if at < 0 or at > self.bytes - from.len
+            return Err(DeviceError.OutOfRange)
+        match self.fd.seek(at, SEEK_SET)
+            Ok(_) => pass
+            Err(_) => return Err(DeviceError.Failed)
+        match self.fd.write_all(from)
+            Ok(_) => Ok(())
+            Err(_) => Err(DeviceError.Failed)
+
+impl LabelDevice for ImageDevice
+    fn byte_count(self: @ImageDevice) -> i64
+        self.bytes
+
+    fn read_at(self: @&ImageDevice, byte: i64, into: [u8]) -> Result<(), DeviceError>
+        self.read_bytes(byte, into)
+
+    fn write_at(self: @&ImageDevice, byte: i64, from: [u8]) -> Result<(), DeviceError>
+        self.write_bytes(byte, from)
+
+    fn flush(self: @&ImageDevice) -> Result<(), DeviceError>
+        match self.fd.fsync()
+            Ok(_) => Ok(())
+            Err(_) => Err(DeviceError.Failed)
+
+fn store_error(why: DeviceError) -> StoreError
+    match why
+        DeviceError.OutOfRange => StoreError.OutOfRange
+        DeviceError.Offline => StoreError.Io
+        DeviceError.Failed => StoreError.Io
+
+# The byte of block `at`, or OutOfRange when it is past any i64 offset.
+fn node_byte(at: Laddr) -> Result<i64, StoreError>
+    let blocks_max: u64 = (0x7FFFFFFFFFFFFFFF / BLOCK_SIZE) as u64
+    if at.block >= blocks_max
+        return Err(StoreError.OutOfRange)
+    Ok(at.block as i64 * BLOCK_SIZE)
+
+impl NodeStore for ImageDevice
+    fn read_node(self: @&ImageDevice, at: Laddr, into: [u8]) -> Result<(), StoreError>
+        match self.read_bytes(node_byte(at)?, into)
+            Ok(_) => Ok(())
+            Err(why) => Err(store_error(why))
+
+    fn write_node(self: @&ImageDevice, at: Laddr, from: [u8]) -> Result<(), StoreError>
+        match self.write_bytes(node_byte(at)?, from)
+            Ok(_) => Ok(())
+            Err(why) => Err(store_error(why))
