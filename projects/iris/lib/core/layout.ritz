@@ -1,0 +1,151 @@
+# iris.core layout: measure and arrange a `LayoutTree` (docs/DESIGN.md §5).
+#
+# Layout is two passes. **Measure** gives a node's border-box size for the
+# space available to it: a leaf asks the `Measure` it is given, a container
+# sums or stacks its children. **Arrange** gives each node its rect, top
+# down, and skips any subtree that is clean and given the rect it already
+# has, so a second layout of an unchanged tree arranges nothing. Rows and
+# columns are in `iris.core.flex`, grids in `iris.core.grid`; a stack, which
+# aligns each child in its whole content box, is here.
+
+import ritzlib.option { Option }
+
+import iris.core.flex { arrange_flex, flex_content }
+import iris.core.geom { Axis, Rect, Size, at_least_zero, larger, smaller }
+import iris.core.grid { arrange_grid, grid_content }
+import iris.core.style { Align, Style }
+import iris.core.tree { Kind, LayoutTree, NodeId }
+
+# Sizes leaf content: text through angelo, an image by its natural size, a
+# test's fixed table. `available` is the space the leaf may use; content
+# that wraps measures at its width.
+pub trait Measure
+    fn measure(self: @&Self, content: i64, available: Size) -> Size
+
+# Lays out `root` and its subtree into `viewport`, which `root` fills.
+pub fn layout<M: Measure>(tree: @&LayoutTree, root: NodeId, viewport: Size, measurer: @&M)
+    tree.begin_pass()
+    let whole: Rect = Rect { x: 0.0, y: 0.0, width: viewport.width, height: viewport.height }
+    arrange_node(tree, root, whole, measurer)
+
+# The border-box size of `id` given `available` space: its own width and
+# height where they are definite, else its content's, then its aspect ratio
+# and its min and max.
+pub fn measure_node<M: Measure>(
+    tree: @&LayoutTree,
+    id: NodeId,
+    available: Size,
+    measurer: @&M
+) -> Size
+    match tree.cached_measure(id, available)
+        Some(size) => return size
+        None => pass
+    let st: Style = tree.style(id)
+    let fixed_w: Option<f32> = st.width.definite(available.width)
+    let fixed_h: Option<f32> = st.height.definite(available.height)
+    let pad_x: f32 = st.pad.horizontal()
+    let pad_y: f32 = st.pad.vertical()
+    let inner: Size = Size {
+        width: at_least_zero(fixed_w.unwrap_or(available.width) - pad_x),
+        height: at_least_zero(fixed_h.unwrap_or(available.height) - pad_y)
+    }
+    let content: Size = measure_content(tree, id, @st, inner, measurer)
+    var w: f32 = fixed_w.unwrap_or(content.width + pad_x)
+    var h: f32 = fixed_h.unwrap_or(content.height + pad_y)
+    match st.aspect
+        Some(ratio) =>
+            if fixed_h.is_some() and fixed_w.is_none()
+                w = h * ratio
+            else if fixed_h.is_none()
+                h = w / ratio
+        None => pass
+    let size: Size = Size {
+        width: st.clamp(Axis.Horizontal, w, available.width),
+        height: st.clamp(Axis.Vertical, h, available.height)
+    }
+    tree.remember_measure(id, available, size)
+    size
+
+# Arranges `id` at `rect` and its children inside it, unless it is settled.
+pub fn arrange_node<M: Measure>(tree: @&LayoutTree, id: NodeId, rect: Rect, measurer: @&M)
+    if tree.is_settled_at(id, @rect)
+        return
+    tree.place(id, rect)
+    let st: Style = tree.style(id)
+    let inner: Rect = rect.inset(@st.pad)
+    match tree.kind(id)
+        Leaf => pass
+        Row => arrange_flex(tree, id, @st, Axis.Horizontal, inner, measurer)
+        Column => arrange_flex(tree, id, @st, Axis.Vertical, inner, measurer)
+        Grid(cols, rows) => arrange_grid(tree, id, @st, cols, rows, inner, measurer)
+        Stack => arrange_stack(tree, id, @st, inner, measurer)
+
+# Arranges `child` inside `area`, aligned by `how` on both axes: stretched
+# to fill it, or at its preferred size cut to the area.
+pub fn place_aligned<M: Measure>(
+    tree: @&LayoutTree,
+    child: NodeId,
+    area: @Rect,
+    how: Align,
+    measurer: @&M
+)
+    let cst: Style = tree.style(child)
+    let space: Size = area.size()
+    var fit: Size = space
+    match how
+        Stretch => pass
+        Start | Center | End =>
+            let preferred: Size = measure_node(tree, child, space, measurer)
+            fit = Size {
+                width: smaller(preferred.width, space.width),
+                height: smaller(preferred.height, space.height)
+            }
+    let want_w: f32 = cst.width.definite(space.width).unwrap_or(fit.width)
+    let want_h: f32 = cst.height.definite(space.height).unwrap_or(fit.height)
+    let size: Size = Size {
+        width: cst.clamp(Axis.Horizontal, want_w, space.width),
+        height: cst.clamp(Axis.Vertical, want_h, space.height)
+    }
+    let offset: Size = Size {
+        width: how.offset(space.width, size.width),
+        height: how.offset(space.height, size.height)
+    }
+    arrange_node(tree, child, area.part(offset, size), measurer)
+
+fn measure_content<M: Measure>(
+    tree: @&LayoutTree,
+    id: NodeId,
+    st: @Style,
+    inner: Size,
+    measurer: @&M
+) -> Size
+    match tree.kind(id)
+        Leaf(content) => measurer.measure(content, inner)
+        Row => flex_content(tree, id, st, Axis.Horizontal, inner, measurer)
+        Column => flex_content(tree, id, st, Axis.Vertical, inner, measurer)
+        Grid(cols, rows) => grid_content(tree, id, st, cols, rows, inner, measurer)
+        Stack => stack_content(tree, id, inner, measurer)
+
+# A stack is as big as its biggest child.
+fn stack_content<M: Measure>(tree: @&LayoutTree, id: NodeId, inner: Size, measurer: @&M) -> Size
+    var w: f32 = 0.0
+    var h: f32 = 0.0
+    var at: Option<NodeId> = tree.first_child(id)
+    loop
+        match at
+            Some(child) =>
+                let size: Size = measure_node(tree, child, inner, measurer)
+                w = larger(w, size.width)
+                h = larger(h, size.height)
+                at = tree.next_sibling(child)
+            None => break
+    Size { width: w, height: h }
+
+fn arrange_stack<M: Measure>(tree: @&LayoutTree, id: NodeId, st: @Style, inner: Rect, measurer: @&M)
+    var at: Option<NodeId> = tree.first_child(id)
+    loop
+        match at
+            Some(child) =>
+                place_aligned(tree, child, @inner, tree.align_in(child, st.align), measurer)
+                at = tree.next_sibling(child)
+            None => break

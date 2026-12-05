@@ -1,0 +1,390 @@
+# Tests for iris.core.layout: flex, grid, stack, the measure protocol and
+# re-layout of dirty subtrees only. Expected rects follow DESIGN.md §5.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+
+import iris.core.geom { Insets, Length, Rect, Size }
+import iris.core.layout { layout, measure_node }
+import iris.core.style { Align, Justify, Style }
+import iris.core.tree { LayoutTree, NodeId, layout_tree_new }
+import test.support.measure { FixedSizes, WrappingText, expect_rect, fixed_sizes, placed, rect_new }
+
+fn viewport(width: f32, height: f32) -> Size
+    Size { width: width, height: height }
+
+[[test]]
+fn test_row_places_children_after_pad_with_gap_and_stretches_them() -> i32
+    var m: FixedSizes = fixed_sizes()
+    var t: LayoutTree = layout_tree_new()
+    let root: NodeId = t.row(Style.new().pad(Insets.all(5.0)).gap(10.0))
+    let a: NodeId = t.leaf(m.content(50.0, 20.0), Style.new())
+    let b: NodeId = t.leaf(m.content(50.0, 20.0), Style.new())
+    t.add_child(root, a)
+    t.add_child(root, b)
+    layout(@&t, root, viewport(300.0, 100.0), @&m)
+    expect_rect(@t, root, rect_new(0.0, 0.0, 300.0, 100.0))
+    expect_rect(@t, a, rect_new(5.0, 5.0, 50.0, 90.0))
+    expect_rect(@t, b, rect_new(65.0, 5.0, 50.0, 90.0))
+    0
+
+[[test]]
+fn test_row_shares_free_space_by_grow() -> i32
+    var m: FixedSizes = fixed_sizes()
+    var t: LayoutTree = layout_tree_new()
+    let root: NodeId = t.row(Style.new())
+    let fixed: NodeId = t.leaf(m.content(0.0, 0.0), Style.new().width(Length.Px(100.0)))
+    let one: NodeId = t.leaf(m.content(0.0, 0.0), Style.new().grow(1.0))
+    let three: NodeId = t.leaf(m.content(0.0, 0.0), Style.new().grow(3.0))
+    t.add_child(root, fixed)
+    t.add_child(root, one)
+    t.add_child(root, three)
+    layout(@&t, root, viewport(400.0, 10.0), @&m)
+    expect_rect(@t, fixed, rect_new(0.0, 0.0, 100.0, 10.0))
+    expect_rect(@t, one, rect_new(100.0, 0.0, 75.0, 10.0))
+    expect_rect(@t, three, rect_new(175.0, 0.0, 225.0, 10.0))
+    0
+
+[[test]]
+fn test_column_fr_spacers_place_a_panel_a_quarter_down() -> i32
+    var m: FixedSizes = fixed_sizes()
+    var t: LayoutTree = layout_tree_new()
+    let root: NodeId = t.column(Style.new().align(Align.Center))
+    let above: NodeId = t.leaf(m.content(0.0, 0.0), Style.new().height(Length.Fr(1.0)))
+    let card: Style = Style.new().width(Length.Px(200.0)).height(Length.Px(100.0))
+    let panel: NodeId = t.leaf(m.content(0.0, 0.0), card)
+    let below: NodeId = t.leaf(m.content(0.0, 0.0), Style.new().height(Length.Fr(3.0)))
+    t.add_child(root, above)
+    t.add_child(root, panel)
+    t.add_child(root, below)
+    layout(@&t, root, viewport(600.0, 500.0), @&m)
+    expect_rect(@t, panel, rect_new(200.0, 100.0, 200.0, 100.0))
+    expect_rect(@t, below, rect_new(300.0, 200.0, 0.0, 300.0))
+    0
+
+[[test]]
+fn test_row_shrinks_overflowing_children_by_their_size() -> i32
+    var m: FixedSizes = fixed_sizes()
+    var t: LayoutTree = layout_tree_new()
+    let root: NodeId = t.row(Style.new())
+    let wide: NodeId = t.leaf(m.content(150.0, 10.0), Style.new())
+    let narrow: NodeId = t.leaf(m.content(50.0, 10.0), Style.new())
+    let rigid: NodeId = t.leaf(m.content(20.0, 10.0), Style.new().shrink(0.0))
+    t.add_child(root, wide)
+    t.add_child(root, narrow)
+    t.add_child(root, rigid)
+    layout(@&t, root, viewport(120.0, 10.0), @&m)
+    # 100 too wide: the shrinkable 200 px give it back 3:1.
+    expect_rect(@t, wide, rect_new(0.0, 0.0, 75.0, 10.0))
+    expect_rect(@t, narrow, rect_new(75.0, 0.0, 25.0, 10.0))
+    expect_rect(@t, rigid, rect_new(100.0, 0.0, 20.0, 10.0))
+    0
+
+[[test]]
+fn test_row_clamps_grown_children_to_max_and_min() -> i32
+    var m: FixedSizes = fixed_sizes()
+    var t: LayoutTree = layout_tree_new()
+    let root: NodeId = t.row(Style.new())
+    let capped_style: Style = Style.new().grow(1.0).max_width(Length.Px(50.0))
+    let capped: NodeId = t.leaf(m.content(0.0, 0.0), capped_style)
+    let floor: NodeId = t.leaf(m.content(0.0, 0.0), Style.new().min_width(Length.Px(30.0)))
+    t.add_child(root, capped)
+    t.add_child(root, floor)
+    layout(@&t, root, viewport(200.0, 10.0), @&m)
+    assert placed(@t, capped).width == 50.0
+    assert placed(@t, floor).x == 50.0
+    assert placed(@t, floor).width == 30.0
+    0
+
+[[test]]
+fn test_row_justify_places_the_leftover_space() -> i32
+    var m: FixedSizes = fixed_sizes()
+    let item: i64 = m.content(20.0, 10.0)
+    var t: LayoutTree = layout_tree_new()
+    let center: NodeId = t.row(Style.new().justify(Justify.Center))
+    let end: NodeId = t.row(Style.new().justify(Justify.End))
+    let between: NodeId = t.row(Style.new().justify(Justify.SpaceBetween))
+    let c1: NodeId = t.leaf(item, Style.new())
+    let e1: NodeId = t.leaf(item, Style.new())
+    let b1: NodeId = t.leaf(item, Style.new())
+    let b2: NodeId = t.leaf(item, Style.new())
+    t.add_child(center, c1)
+    t.add_child(end, e1)
+    t.add_child(between, b1)
+    t.add_child(between, b2)
+    layout(@&t, center, viewport(100.0, 10.0), @&m)
+    layout(@&t, end, viewport(100.0, 10.0), @&m)
+    layout(@&t, between, viewport(100.0, 10.0), @&m)
+    assert placed(@t, c1).x == 40.0
+    assert placed(@t, e1).x == 80.0
+    assert placed(@t, b1).x == 0.0
+    assert placed(@t, b2).x == 80.0
+    0
+
+[[test]]
+fn test_row_align_and_align_self_place_children_on_the_cross_axis() -> i32
+    var m: FixedSizes = fixed_sizes()
+    let item: i64 = m.content(10.0, 20.0)
+    var t: LayoutTree = layout_tree_new()
+    let root: NodeId = t.row(Style.new().align(Align.Center))
+    let centred: NodeId = t.leaf(item, Style.new())
+    let ended: NodeId = t.leaf(item, Style.new().align_self(Align.End))
+    let stretched: NodeId = t.leaf(item, Style.new().align_self(Align.Stretch))
+    t.add_child(root, centred)
+    t.add_child(root, ended)
+    t.add_child(root, stretched)
+    layout(@&t, root, viewport(100.0, 100.0), @&m)
+    expect_rect(@t, centred, rect_new(0.0, 40.0, 10.0, 20.0))
+    expect_rect(@t, ended, rect_new(10.0, 80.0, 10.0, 20.0))
+    expect_rect(@t, stretched, rect_new(20.0, 0.0, 10.0, 100.0))
+    0
+
+[[test]]
+fn test_row_wrap_starts_a_line_when_the_next_child_overflows() -> i32
+    var m: FixedSizes = fixed_sizes()
+    let item: i64 = m.content(40.0, 20.0)
+    var t: LayoutTree = layout_tree_new()
+    let root: NodeId = t.row(Style.new().wrap(true).gap(10.0).align(Align.Start))
+    let a: NodeId = t.leaf(item, Style.new())
+    let b: NodeId = t.leaf(item, Style.new())
+    let c: NodeId = t.leaf(item, Style.new())
+    t.add_child(root, a)
+    t.add_child(root, b)
+    t.add_child(root, c)
+    layout(@&t, root, viewport(100.0, 100.0), @&m)
+    expect_rect(@t, a, rect_new(0.0, 0.0, 40.0, 20.0))
+    expect_rect(@t, b, rect_new(50.0, 0.0, 40.0, 20.0))
+    expect_rect(@t, c, rect_new(0.0, 30.0, 40.0, 20.0))
+    0
+
+[[test]]
+fn test_pct_is_of_the_parent_content_box() -> i32
+    var m: FixedSizes = fixed_sizes()
+    var t: LayoutTree = layout_tree_new()
+    let root: NodeId = t.row(Style.new().pad(Insets.all(10.0)))
+    let half: NodeId = t.leaf(m.content(0.0, 0.0), Style.new().width(Length.Pct(50.0)))
+    t.add_child(root, half)
+    layout(@&t, root, viewport(220.0, 50.0), @&m)
+    expect_rect(@t, half, rect_new(10.0, 10.0, 100.0, 30.0))
+    0
+
+[[test]]
+fn test_container_sizes_to_its_measured_children() -> i32
+    var m: FixedSizes = fixed_sizes()
+    var t: LayoutTree = layout_tree_new()
+    let root: NodeId = t.column(Style.new().align(Align.Center))
+    let line: NodeId = t.row(Style.new().gap(5.0).pad(Insets.all(2.0)))
+    let a: NodeId = t.leaf(m.content(30.0, 10.0), Style.new())
+    let b: NodeId = t.leaf(m.content(40.0, 12.0), Style.new())
+    t.add_child(root, line)
+    t.add_child(line, a)
+    t.add_child(line, b)
+    layout(@&t, root, viewport(200.0, 100.0), @&m)
+    # 30 + 5 + 40 wide and 12 tall, plus 2 px of padding each side.
+    expect_rect(@t, line, rect_new(60.5, 0.0, 79.0, 16.0))
+    expect_rect(@t, b, rect_new(97.5, 2.0, 40.0, 12.0))
+    0
+
+[[test]]
+fn test_leaf_measures_at_the_width_it_is_given() -> i32
+    var text: WrappingText = WrappingText { text_width: 250.0, line_height: 10.0 }
+    var t: LayoutTree = layout_tree_new()
+    let root: NodeId = t.column(Style.new().width(Length.Px(100.0)))
+    let para: NodeId = t.leaf(0, Style.new())
+    let after: NodeId = t.leaf(0, Style.new().height(Length.Px(5.0)))
+    t.add_child(root, para)
+    t.add_child(root, after)
+    layout(@&t, root, viewport(100.0, 200.0), @&text)
+    # 250 px of text in 100 px is three lines.
+    expect_rect(@t, para, rect_new(0.0, 0.0, 100.0, 30.0))
+    expect_rect(@t, after, rect_new(0.0, 30.0, 100.0, 5.0))
+    0
+
+[[test]]
+fn test_aspect_derives_the_free_axis() -> i32
+    var m: FixedSizes = fixed_sizes()
+    var t: LayoutTree = layout_tree_new()
+    let root: NodeId = t.column(Style.new().align(Align.Start))
+    let video: NodeId = t.leaf(m.content(0.0, 0.0), Style.new().width(Length.Px(160.0)).aspect(2.0))
+    t.add_child(root, video)
+    layout(@&t, root, viewport(400.0, 400.0), @&m)
+    expect_rect(@t, video, rect_new(0.0, 0.0, 160.0, 80.0))
+    0
+
+[[test]]
+fn test_grid_sizes_px_auto_and_fr_tracks_and_auto_places_items() -> i32
+    var m: FixedSizes = fixed_sizes()
+    let label: i64 = m.content(50.0, 20.0)
+    let field: i64 = m.content(100.0, 30.0)
+    let cols: [3]Length = [Length.Px(80.0), Length.Fr(1.0), Length.Auto]
+    let rows: [1]Length = [Length.Auto]
+    var t: LayoutTree = layout_tree_new()
+    let root: NodeId = t.grid(@cols, @rows, Style.new().gap(10.0))
+    let l1: NodeId = t.leaf(label, Style.new())
+    let f1: NodeId = t.leaf(field, Style.new())
+    let tag: NodeId = t.leaf(label, Style.new())
+    let l2: NodeId = t.leaf(label, Style.new())
+    t.add_child(root, l1)
+    t.add_child(root, f1)
+    t.add_child(root, tag)
+    t.add_child(root, l2)
+    layout(@&t, root, viewport(400.0, 300.0), @&m)
+    # Columns 80, 400 - 80 - 50 - 20 = 250, and 50 (the tag); rows 30, then
+    # an implicit auto row of 20 for the fourth item.
+    expect_rect(@t, l1, rect_new(0.0, 0.0, 80.0, 30.0))
+    expect_rect(@t, f1, rect_new(90.0, 0.0, 250.0, 30.0))
+    expect_rect(@t, tag, rect_new(350.0, 0.0, 50.0, 30.0))
+    expect_rect(@t, l2, rect_new(0.0, 40.0, 80.0, 20.0))
+    0
+
+[[test]]
+fn test_grid_cell_and_span_cover_their_tracks() -> i32
+    var m: FixedSizes = fixed_sizes()
+    let cols: [2]Length = [Length.Fr(1.0), Length.Fr(1.0)]
+    let rows: [2]Length = [Length.Fr(2.0), Length.Fr(1.0)]
+    var t: LayoutTree = layout_tree_new()
+    let root: NodeId = t.grid(@cols, @rows, Style.new())
+    let master: NodeId = t.leaf(m.content(0.0, 0.0), Style.new().cell(0, 0).span(2, 1))
+    let corner: NodeId = t.leaf(m.content(0.0, 0.0), Style.new().cell(1, 1))
+    let centred: Style = Style.new().cell(0, 1).align_self(Align.Center)
+    let small: NodeId = t.leaf(m.content(10.0, 10.0), centred)
+    t.add_child(root, master)
+    t.add_child(root, corner)
+    t.add_child(root, small)
+    layout(@&t, root, viewport(200.0, 300.0), @&m)
+    expect_rect(@t, master, rect_new(0.0, 0.0, 200.0, 200.0))
+    expect_rect(@t, corner, rect_new(100.0, 200.0, 100.0, 100.0))
+    expect_rect(@t, small, rect_new(45.0, 245.0, 10.0, 10.0))
+    0
+
+[[test]]
+fn test_stack_lays_children_over_each_other_by_align_self() -> i32
+    var m: FixedSizes = fixed_sizes()
+    var t: LayoutTree = layout_tree_new()
+    let root: NodeId = t.stack(Style.new().pad(Insets.all(10.0)))
+    let back: NodeId = t.leaf(m.content(5.0, 5.0), Style.new())
+    let popup: NodeId = t.leaf(m.content(50.0, 20.0), Style.new().align_self(Align.Center))
+    let badge: NodeId = t.leaf(m.content(8.0, 8.0), Style.new().align_self(Align.End))
+    t.add_child(root, back)
+    t.add_child(root, popup)
+    t.add_child(root, badge)
+    layout(@&t, root, viewport(220.0, 120.0), @&m)
+    expect_rect(@t, back, rect_new(10.0, 10.0, 200.0, 100.0))
+    expect_rect(@t, popup, rect_new(85.0, 50.0, 50.0, 20.0))
+    expect_rect(@t, badge, rect_new(202.0, 102.0, 8.0, 8.0))
+    0
+
+# A two-panel screen: a header row and a body grid, eight nodes in all.
+fn sample_screen(t: @&LayoutTree, m: @&FixedSizes) -> NodeId
+    let cols: [2]Length = [Length.Px(120.0), Length.Fr(1.0)]
+    let rows: [1]Length = [Length.Fr(1.0)]
+    let root: NodeId = t.column(Style.new().gap(8.0).pad(Insets.all(4.0)))
+    let header: NodeId = t.row(Style.new().gap(4.0).align(Align.Center))
+    let body: NodeId = t.grid(@cols, @rows, Style.new().gap(6.0).height(Length.Fr(1.0)))
+    t.add_child(root, header)
+    t.add_child(root, body)
+    let icon: NodeId = t.leaf(m.content(24.0, 24.0), Style.new())
+    let title: NodeId = t.leaf(m.content(90.0, 16.0), Style.new().grow(1.0))
+    let button: NodeId = t.leaf(m.content(40.0, 20.0), Style.new())
+    let list: NodeId = t.leaf(m.content(100.0, 400.0), Style.new())
+    let detail: NodeId = t.leaf(m.content(300.0, 200.0), Style.new().align_self(Align.Start))
+    t.add_child(header, icon)
+    t.add_child(header, title)
+    t.add_child(header, button)
+    t.add_child(body, list)
+    t.add_child(body, detail)
+    root
+
+# Every rect of the tree, in node order.
+[[test_helper]]
+fn all_rects(t: @LayoutTree, count: i64) -> Vec<Rect>
+    var out: Vec<Rect> = vec_new<Rect>()
+    for i in 0..count
+        out.push(placed(t, NodeId { index: i }))
+    out
+
+[[test]]
+fn test_layout_twice_is_a_fixed_point() -> i32
+    var m: FixedSizes = fixed_sizes()
+    var t: LayoutTree = layout_tree_new()
+    let root: NodeId = sample_screen(@&t, @&m)
+    let count: i64 = 8
+    layout(@&t, root, viewport(640.0, 480.0), @&m)
+    assert t.arranged_last_pass() == count
+    let first: Vec<Rect> = all_rects(@t, count)
+    layout(@&t, root, viewport(640.0, 480.0), @&m)
+    assert t.arranged_last_pass() == 0, "a clean tree arranges nothing"
+    t.mark_all_dirty()
+    layout(@&t, root, viewport(640.0, 480.0), @&m)
+    assert t.arranged_last_pass() == count
+    for i in 0..count
+        let again: Rect = placed(@t, NodeId { index: i })
+        assert again.eq(@first.get(i)), "every rect is the same after a full re-layout"
+    0
+
+[[test]]
+fn test_a_new_viewport_rearranges_only_the_boxes_it_moves() -> i32
+    var m: FixedSizes = fixed_sizes()
+    var t: LayoutTree = layout_tree_new()
+    let root: NodeId = sample_screen(@&t, @&m)
+    layout(@&t, root, viewport(640.0, 480.0), @&m)
+    let header: NodeId = t.child(root, 0).unwrap_or(root)
+    let button: NodeId = t.child(header, 2).unwrap_or(root)
+    let button_before: Rect = placed(@t, button)
+    layout(@&t, root, viewport(800.0, 480.0), @&m)
+    # root, header, body, the growing title and the button it pushes right;
+    # the icon, the list column and the start-aligned detail stay put.
+    assert t.arranged_last_pass() == 5
+    expect_rect(@t, root, rect_new(0.0, 0.0, 800.0, 480.0))
+    assert placed(@t, button).x == button_before.x + 160.0
+    0
+
+[[test]]
+fn test_a_style_change_rearranges_only_its_path_and_what_moved() -> i32
+    var m: FixedSizes = fixed_sizes()
+    var t: LayoutTree = layout_tree_new()
+    let root: NodeId = sample_screen(@&t, @&m)
+    layout(@&t, root, viewport(640.0, 480.0), @&m)
+    # The header's last leaf, 40 px wide, becomes 60: the grow leaf beside it
+    # gives up 20 px, the icon and the body don't move.
+    let header: NodeId = t.child(root, 0).unwrap_or(root)
+    let icon: NodeId = t.child(header, 0).unwrap_or(root)
+    let title: NodeId = t.child(header, 1).unwrap_or(root)
+    let button: NodeId = t.child(header, 2).unwrap_or(root)
+    let title_before: Rect = placed(@t, title)
+    t.set_style(button, Style.new().width(Length.Px(60.0)))
+    assert t.is_dirty(button)
+    assert t.is_dirty(header), "dirt propagates to the parent"
+    assert t.is_dirty(root), "and to the root"
+    assert not t.is_dirty(icon), "a sibling stays clean"
+    layout(@&t, root, viewport(640.0, 480.0), @&m)
+    # root, header, title (narrower), button: not the icon, not the body.
+    assert t.arranged_last_pass() == 4
+    assert placed(@t, title).width == title_before.width - 20.0
+    assert not t.is_dirty(root)
+    0
+
+[[test]]
+fn test_basis_overrides_the_measured_main_size() -> i32
+    var m: FixedSizes = fixed_sizes()
+    var t: LayoutTree = layout_tree_new()
+    let root: NodeId = t.row(Style.new())
+    let item: NodeId = t.leaf(m.content(80.0, 10.0), Style.new().basis(Length.Px(30.0)).shrink(0.0))
+    let next: NodeId = t.leaf(m.content(5.0, 10.0), Style.new())
+    t.add_child(root, item)
+    t.add_child(root, next)
+    layout(@&t, root, viewport(200.0, 10.0), @&m)
+    assert placed(@t, item).width == 30.0
+    assert placed(@t, next).x == 30.0
+    0
+
+[[test]]
+fn test_measure_node_adds_padding_to_the_content() -> i32
+    var m: FixedSizes = fixed_sizes()
+    var t: LayoutTree = layout_tree_new()
+    let root: NodeId = t.column(Style.new().pad(Insets.all(3.0)).gap(2.0))
+    t.add_child(root, t.leaf(m.content(40.0, 10.0), Style.new()))
+    t.add_child(root, t.leaf(m.content(20.0, 5.0), Style.new()))
+    let size: Size = measure_node(@&t, root, viewport(500.0, 500.0), @&m)
+    assert size.width == 46.0, "the widest child and 3 px each side"
+    assert size.height == 23.0, "10 + 2 + 5, and 3 px top and bottom"
+    0

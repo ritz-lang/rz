@@ -1,0 +1,252 @@
+# iris.core grid: track grids (docs/DESIGN.md §5.3).
+#
+# `Px` and `Pct` tracks are as given, an `Auto` track fits its single-span
+# items, and `Fr` tracks share what is left. Measuring sizes `Fr` tracks to
+# their content instead, since there is nothing to share yet. Items without
+# a `cell` take the next free one, row by row; rows past the declared ones
+# are `Auto`. Each item is aligned in its cell by `align_self`, stretched by
+# default.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+
+import iris.core.geom { Axis, Length, Rect, Size, at_least_zero, larger }
+import iris.core.layout { Measure, measure_node, place_aligned }
+import iris.core.style { Align, Cell, Style }
+import iris.core.tree { LayoutTree, NodeId, Tracks }
+
+# Where one grid item sits: its first column and row and how many it spans.
+struct Placement
+    id: NodeId
+    col: i64
+    row: i64
+    cols: i64
+    rows: i64
+
+impl Placement
+    # The first track it covers on `axis`.
+    fn first(self: @Placement, axis: Axis) -> i64
+        match axis
+            Horizontal => self.col
+            Vertical => self.row
+
+    # How many tracks it covers on `axis`.
+    fn spanned(self: @Placement, axis: Axis) -> i64
+        match axis
+            Horizontal => self.cols
+            Vertical => self.rows
+
+# How a track list is sized: to content alone (measuring), or with `Fr`
+# tracks sharing what the container has left (arranging).
+enum Sizing
+    Content
+    Fill
+
+# The tracks being sized: which list, how many, along which axis.
+struct TrackRun
+    run: Tracks
+    count: i64
+    axis: Axis
+
+# The content size of a grid's items: its tracks sized to their content.
+pub fn grid_content<M: Measure>(
+    tree: @&LayoutTree,
+    id: NodeId,
+    st: @Style,
+    cols: Tracks,
+    rows: Tracks,
+    inner: Size,
+    measurer: @&M
+) -> Size
+    let ncols: i64 = column_count(cols)
+    let placed: Vec<Placement> = place_items(tree, id, ncols)
+    let col_run: TrackRun = TrackRun { run: cols, count: ncols, axis: Axis.Horizontal }
+    let nrows: i64 = row_count(rows, @placed)
+    let row_run: TrackRun = TrackRun { run: rows, count: nrows, axis: Axis.Vertical }
+    let gap: f32 = st.gap
+    let none: Vec<f32> = vec_new<f32>()
+    let how: Sizing = Sizing.Content
+    let widths: Vec<f32> = track_sizes(tree, @placed, col_run, inner, gap, @none, how, measurer)
+    let heights: Vec<f32> = track_sizes(tree, @placed, row_run, inner, gap, @widths, how, measurer)
+    Size {
+        width: span_length(@widths, 0, ncols, gap),
+        height: span_length(@heights, 0, nrows, gap)
+    }
+
+# Arranges a grid's items in the cells of its tracks inside `inner`.
+pub fn arrange_grid<M: Measure>(
+    tree: @&LayoutTree,
+    id: NodeId,
+    st: @Style,
+    cols: Tracks,
+    rows: Tracks,
+    inner: Rect,
+    measurer: @&M
+)
+    let space: Size = inner.size()
+    let ncols: i64 = column_count(cols)
+    let placed: Vec<Placement> = place_items(tree, id, ncols)
+    let col_run: TrackRun = TrackRun { run: cols, count: ncols, axis: Axis.Horizontal }
+    let nrows: i64 = row_count(rows, @placed)
+    let row_run: TrackRun = TrackRun { run: rows, count: nrows, axis: Axis.Vertical }
+    let gap: f32 = st.gap
+    let none: Vec<f32> = vec_new<f32>()
+    let how: Sizing = Sizing.Fill
+    let widths: Vec<f32> = track_sizes(tree, @placed, col_run, space, gap, @none, how, measurer)
+    let heights: Vec<f32> = track_sizes(tree, @placed, row_run, space, gap, @widths, how, measurer)
+    let col_at: Vec<f32> = offsets(@widths, gap)
+    let row_at: Vec<f32> = offsets(@heights, gap)
+    for p in placed
+        let area: Rect = Rect {
+            x: inner.x + col_at.get(p.col),
+            y: inner.y + row_at.get(p.row),
+            width: span_length(@widths, p.col, p.cols, gap),
+            height: span_length(@heights, p.row, p.rows, gap)
+        }
+        place_aligned(tree, p.id, @area, tree.align_in(p.id, Align.Stretch), measurer)
+
+# The grid's columns, at least one.
+fn column_count(cols: Tracks) -> i64
+    if cols.count > 0 then cols.count else 1
+
+# Each child's cell: its own `cell`, or the next free one row by row.
+fn place_items(tree: @LayoutTree, id: NodeId, ncols: i64) -> Vec<Placement>
+    var placed: Vec<Placement> = vec_new<Placement>()
+    var next_free: AutoPlace = AutoPlace { col: 0, row: 0 }
+    var at: Option<NodeId> = tree.first_child(id)
+    loop
+        match at
+            Some(child) =>
+                placed.push(placement(child, @tree.style(child), ncols, @&next_free))
+                at = tree.next_sibling(child)
+            None => break
+    placed
+
+# The next free cell for an item, row by row.
+struct AutoPlace
+    col: i64
+    row: i64
+
+impl AutoPlace
+    # The cell for an item `cols` wide, moving on past it.
+    fn take(self: @&AutoPlace, cols: i64, ncols: i64) -> Cell
+        if self.col + cols > ncols
+            self.col = 0
+            self.row += 1
+        let cell: Cell = Cell { col: self.col, row: self.row }
+        self.col += cols
+        cell
+
+# Where `child` goes. A span is cut to the columns there are, and a cell
+# moved in to fit it.
+fn placement(child: NodeId, cst: @Style, ncols: i64, next_free: @&AutoPlace) -> Placement
+    let cols: i64 = clamp_count(cst.span.cols, 1, ncols)
+    let rows: i64 = clamp_count(cst.span.rows, 1, cst.span.rows)
+    let cell: Cell = match cst.cell
+        Some(c) =>
+            Cell { col: clamp_count(c.col, 0, ncols - cols), row: clamp_count(c.row, 0, c.row) }
+        None => next_free.take(cols, ncols)
+    Placement { id: child, col: cell.col, row: cell.row, cols: cols, rows: rows }
+
+# `n` held to `lo..=hi`; `lo` wins when `hi` is below it.
+fn clamp_count(n: i64, lo: i64, hi: i64) -> i64
+    if n > hi and hi >= lo
+        return hi
+    if n < lo then lo else n
+
+# The rows the items need: the declared ones, and more for items below them.
+fn row_count(rows: Tracks, placed: @Vec<Placement>) -> i64
+    var count: i64 = rows.count
+    for p in placed
+        if p.row + p.rows > count
+            count = p.row + p.rows
+    count
+
+# Track `i` of `run`; tracks past the declared ones are `Auto`.
+fn track_at(tree: @LayoutTree, run: Tracks, i: i64) -> Length
+    if i < run.count then tree.track(run, i) else Length.Auto
+
+# The sum of `count` tracks from `first`, with the gaps between them.
+fn span_length(sizes: @Vec<f32>, first: i64, count: i64, gap: f32) -> f32
+    if count < 1
+        return 0.0
+    var sum: f32 = gap * ((count - 1) as f32)
+    for i in first..first + count
+        sum += sizes.get(i)
+    sum
+
+# Where each track starts, from the first.
+fn offsets(sizes: @Vec<f32>, gap: f32) -> Vec<f32>
+    var out: Vec<f32> = vec_new<f32>()
+    var at: f32 = 0.0
+    for size in sizes
+        out.push(at)
+        at += size + gap
+    out
+
+# The sizes of the tracks of `tracks` inside `inner`. Row tracks measure
+# their items at the width of the columns `col_sizes` gives them.
+fn track_sizes<M: Measure>(
+    tree: @&LayoutTree,
+    placed: @Vec<Placement>,
+    tracks: TrackRun,
+    inner: Size,
+    gap: f32,
+    col_sizes: @Vec<f32>,
+    sizing: Sizing,
+    measurer: @&M
+) -> Vec<f32>
+    let inner_len: f32 = inner.along(tracks.axis)
+    var sizes: Vec<f32> = vec_new<f32>()
+    for t in 0..tracks.count
+        sizes.push(track_at(tree, tracks.run, t).definite(inner_len).unwrap_or(0.0))
+    for p in placed
+        let first: i64 = p.first(tracks.axis)
+        let track: Length = track_at(tree, tracks.run, first)
+        if p.spanned(tracks.axis) == 1 and sized_by_content(track, sizing)
+            let width: f32 = match tracks.axis
+                Horizontal => inner.width
+                Vertical => span_length(col_sizes, p.col, p.cols, gap)
+            let given: Size = Size { width: width, height: inner.height }
+            let wanted: Size = measure_node(tree, p.id, given, measurer)
+            sizes.set(first, larger(sizes.get(first), wanted.along(tracks.axis)))
+    match sizing
+        Content => pass
+        Fill => share_free_space(tree, tracks, @&sizes, inner_len, gap)
+    sizes
+
+# True when a track of this length takes its size from its items.
+fn sized_by_content(track: Length, sizing: Sizing) -> bool
+    match track
+        Auto => true
+        Fr =>
+            match sizing
+                Content => true
+                Fill => false
+        Px | Pct => false
+
+# Gives each `Fr` track its share of the length the other tracks and the
+# gaps leave.
+fn share_free_space(
+    tree: @LayoutTree,
+    tracks: TrackRun,
+    sizes: @&Vec<f32>,
+    inner_len: f32,
+    gap: f32
+)
+    var fixed: f32 = 0.0
+    var total_fr: f32 = 0.0
+    for t in 0..tracks.count
+        match track_at(tree, tracks.run, t)
+            Fr(share) =>
+                total_fr += share
+            Auto | Px | Pct =>
+                fixed += sizes.get(t)
+    if total_fr <= 0.0
+        return
+    let gaps: f32 = if tracks.count > 1 then gap * ((tracks.count - 1) as f32) else 0.0
+    let free: f32 = at_least_zero(inner_len - fixed - gaps)
+    for t in 0..tracks.count
+        match track_at(tree, tracks.run, t)
+            Fr(share) => sizes.set(t, free * share / total_fr)
+            Auto | Px | Pct => pass
