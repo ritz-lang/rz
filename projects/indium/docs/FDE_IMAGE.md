@@ -62,25 +62,30 @@ committed file contains it. `make clean` removes it with the rest of
 
 ## Formatter contract
 
-The formatter is E3.1 (AGAST **#5608**), cryptosec's hosted `fde_format`.
-The recipe is written against this contract and does not block on it: until
-`./rz build cryptosec` produces the binary, `make fde` fails with a message
-naming #5608 and the formatter path. The pin test drives a stub that
-implements the same contract.
+The formatter is E3.1 (AGAST **#5608**), cryptosec's hosted `fde_format`,
+built by `./rz build cryptosec`. Without that binary, `make fde` fails with
+a message naming #5608 and the formatter path. The recipe's pin test drives
+a stub that implements the same contract; the formatter's own tests
+(`cryptosec/test/test_fde_format.ritz`) run this exact line and mount the
+result with the unlock client's code.
 
 ```text
 fde_format format --volume PATH --size BYTES --passphrase-stdin
 ```
 
 * Reads the passphrase from stdin as one line. The trailing newline is a
-  terminator, not part of the secret; the passphrase may contain no newline.
+  terminator, not part of the secret; the passphrase may contain no newline
+  and may be at most 128 bytes, the most the unlock prompt takes.
 * `PATH` is a raw image the recipe already created at exactly `BYTES`, with
   `BYTES` a multiple of 512 and at least 128 KiB + one sector.
 * Draws a random master key and volume uuid, derives the KEK with Argon2id
   and its calibrated parameters, and writes the primary header at offset 0
   and the backup at `BYTES - 65536` (`HEADER_REGION_BYTES` in
   `cryptosec/lib/fde_header.ritz`).
-* Prints nothing secret. Exits 0 on success.
+* Refuses a volume that already holds a valid header unless given
+  `--force`, and one whose header it cannot read even then.
+* Prints nothing secret. Exits 0 on success. `--recovery` adds a second
+  keyslot and prints its code, once; the recipe never passes it.
 
 After it returns, `fde_image.py` reads `RZFDE001` at both offsets. A
 formatter that wrote nothing, or only the primary copy, fails the build then

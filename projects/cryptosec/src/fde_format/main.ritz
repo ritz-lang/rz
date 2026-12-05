@@ -1,0 +1,310 @@
+# src/fde_format/main.ritz - create an encrypted FDE volume.
+#
+#     fde_format format --volume PATH [--size BYTES] --passphrase-stdin
+#                       [--force] [--recovery] [cost flags]
+#
+# The command line is the contract the Indium image build calls
+# (projects/indium/docs/FDE_IMAGE.md). It opens the volume read-write,
+# maps its header regions through HeaderIo, reads the passphrase as one
+# line from stdin, and calls `cryptosec.fde_format`. --force and
+# --recovery are the formatter's policy; --memory-kib, --passes and --lanes
+# fix the Argon2id cost, and when none is given the pass count is
+# calibrated to --target-ms.
+#
+# Nothing secret reaches argv or the output, except the recovery code, which
+# is printed once and only with --recovery. The passphrase is read into one
+# fixed buffer on the stack, never the heap, and wiped on every path.
+
+import ritzlib.argspec { ArgSpec, ParsedArgs, argspec_new }
+import ritzlib.errno { Errno }
+import ritzlib.fd {
+    Fd, SEEK_SET, O_RDWR, fd_open, fd_stdin
+}
+import ritzlib.hex { hex_encode_upper }
+import ritzlib.io { eprintln, eprints, println, prints }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import cryptosec.fde_format {
+    FormatError, FormatOptions, FormatReport, Overwrite, RecoveryCode,
+    calibrate_passes, format_volume
+}
+import cryptosec.fde_header {
+    HeaderCopy, HeaderError, HeaderIo, KdfParams, HEADER_REGION_BYTES
+}
+import cryptosec.fde_unlock { MAX_PASSPHRASE_BYTES }
+
+const EXIT_OK: i32 = 0
+const EXIT_FAIL: i32 = 1
+const EXIT_USAGE: i32 = 2
+
+const MAX_U32: i64 = 4_294_967_295
+# The passphrase, its CR and LF, and one byte more to tell a longer one.
+const STDIN_CAP: i64 = MAX_PASSPHRASE_BYTES + 3
+const NEWLINE: u8 = 10
+const CARRIAGE_RETURN: u8 = 13
+
+# The device behind HeaderIo: a file or block device whose first and last
+# 64 KiB are the header regions.
+struct DeviceIo
+    file: Fd
+    device: u64
+    sector: u32
+
+impl DeviceIo
+    # The byte offset of a header copy: the primary at zero, the backup in
+    # the device's last header region.
+    fn offset(self: @DeviceIo, copy: HeaderCopy) -> i64
+        match copy
+            HeaderCopy.Primary => 0
+            HeaderCopy.Backup =>
+                let header_sectors: u64 = HEADER_REGION_BYTES as u64 / self.sector as u64
+                ((self.device - header_sectors) * self.sector as u64) as i64
+
+impl HeaderIo for DeviceIo
+    fn device_sectors(self: @DeviceIo) -> u64
+        self.device
+
+    fn sector_bytes(self: @DeviceIo) -> u32
+        self.sector
+
+    fn read_header(self: @&DeviceIo, copy: HeaderCopy, out: [u8]) -> Result<i64, HeaderError>
+        match self.file.seek(self.offset(copy), SEEK_SET)
+            Ok(_) => pass
+            Err(_) => return Err(HeaderError.Io)
+        match self.file.read(out)
+            Ok(n) => Ok(n)
+            Err(_) => Err(HeaderError.Io)
+
+    fn write_header(self: @&DeviceIo, copy: HeaderCopy, data: [u8]) -> Result<(), HeaderError>
+        match self.file.seek(self.offset(copy), SEEK_SET)
+            Ok(_) => pass
+            Err(_) => return Err(HeaderError.Io)
+        match self.file.write_all(data)
+            Ok(_) => Ok(())
+            Err(_) => Err(HeaderError.Io)
+
+    fn flush(self: @&DeviceIo) -> Result<(), HeaderError>
+        match self.file.fsync()
+            Ok(_) => Ok(())
+            Err(_) => Err(HeaderError.Io)
+
+# "fde_format: <message>" on stderr; the failure status.
+fn fail(message: StrView) -> i32
+    eprints("fde_format: ")
+    eprints(message)
+    eprintln("")
+    EXIT_FAIL
+
+fn report_failure(e: FormatError) -> i32
+    let why: String = e.describe()
+    fail(why.as_view())
+
+# Read `input` into `buffer` until end of input or the buffer is full; the
+# number of bytes read.
+fn read_input(input: @Fd, buffer: [u8]) -> Result<i64, Errno>
+    var used: i64 = 0
+    while used < buffer.len
+        let n: i64 = input.read(buffer.from(used))?
+        if n == 0
+            return Ok(used)
+        used += n
+    Ok(used)
+
+# The passphrase in `line`: one trailing newline, and a CR before it, end
+# the line and are not part of it. None when what is left is still more
+# than one line.
+fn one_line(line: StrView) -> Option<StrView>
+    var view: StrView = line
+    if view.len > 0 and view.get(view.len - 1) == NEWLINE
+        view = view.take(view.len - 1)
+    if view.len > 0 and view.get(view.len - 1) == CARRIAGE_RETURN
+        view = view.take(view.len - 1)
+    if view.find_byte(NEWLINE) < view.len or view.find_byte(CARRIAGE_RETURN) < view.len
+        return None
+    Some(view)
+
+fn to_u32(value: i64) -> Option<u32>
+    if value < 0 or value > MAX_U32
+        None
+    else
+        Some(value as u32)
+
+# A numeric option as a u32, or None when its text is not one.
+fn option_u32(parsed: @ParsedArgs, name: StrView) -> Option<u32>
+    match parsed.int(name)
+        Ok(value) => to_u32(value)
+        Err(_) => None
+
+fn build_spec() -> ArgSpec
+    var spec: ArgSpec = argspec_new("fde_format format",
+        "Create an encrypted FDE volume and a passphrase keyslot")
+    spec.option('v', "volume", "PATH", "Block device or image file to format", None)
+    spec.option('z', "size", "BYTES",
+        "The volume's size; required when stat reports none, else must agree", None)
+    spec.switch('i', "passphrase-stdin", "Read the passphrase as one line from stdin")
+    spec.switch('f', "force", "Replace an existing valid header")
+    spec.switch('r', "recovery", "Create a recovery-code slot and print the code")
+    spec.option('t', "target-ms", "MS", "Calibration target in milliseconds", Some("500"))
+    spec.option('m', "memory-kib", "KIB",
+        "Argon2id memory; any of -m/-P/-l fixes the cost instead of calibrating",
+        Some("65536"))
+    spec.option('P', "passes", "N", "Argon2id passes", Some("3"))
+    spec.option('l', "lanes", "N", "Argon2id lanes", Some("4"))
+    spec.option('s', "sector-bytes", "BYTES", "Device sector size", Some("512"))
+    spec
+
+# The cost to store in the slots: the flags when any was given, else a
+# calibrated pass count at the default memory and lane count.
+fn choose_params(parsed: @ParsedArgs) -> Result<KdfParams, FormatError>
+    let memory: u32 = match option_u32(parsed, "memory-kib")
+        Some(v) => v
+        None => return Err(FormatError.BadCalibrationTarget)
+    let passes: u32 = match option_u32(parsed, "passes")
+        Some(v) => v
+        None => return Err(FormatError.BadCalibrationTarget)
+    let lanes: u32 = match option_u32(parsed, "lanes")
+        Some(v) => v
+        None => return Err(FormatError.BadCalibrationTarget)
+    let explicit: bool = parsed.is_set("memory-kib") or
+        parsed.is_set("passes") or parsed.is_set("lanes")
+    if explicit
+        match KdfParams.new(memory, passes, lanes)
+            Ok(params) => Ok(params)
+            Err(_) => Err(FormatError.BadCalibrationTarget)
+    else
+        let target: i64 = match parsed.int("target-ms")
+            Ok(v) => v
+            Err(_) => return Err(FormatError.BadCalibrationTarget)
+        calibrate_passes(memory, lanes, target)
+
+# The volume's size in sectors: --size, checked against what stat reports
+# for a regular file, else stat's size. A block device reports none, so it
+# needs --size.
+fn device_sectors(parsed: @ParsedArgs, file: @Fd, sector_bytes: u32) -> Result<u64, StrView>
+    let reported: i64 = match file.stat()
+        Ok(st) => st.st_size
+        Err(_) => 0
+    var bytes: i64 = reported
+    if parsed.is_set("size")
+        bytes = match parsed.int("size")
+            Ok(v) => v
+            Err(_) => return Err("--size is not a number of bytes")
+        if bytes <= 0
+            return Err("--size must be positive")
+        if reported > 0 and reported != bytes
+            return Err("--size disagrees with the volume's size")
+    if bytes <= 0
+        return Err("the volume reports no size; pass --size")
+    if bytes % sector_bytes as i64 != 0
+        return Err("the volume's size is not a whole number of sectors")
+    Ok((bytes / sector_bytes as i64) as u64)
+
+fn print_report(volume: StrView, report: @FormatReport)
+    let uuid: [16]u8 = report.volume_uuid()
+    let uuid_text: String = hex_encode_upper(@uuid)
+    let cost: KdfParams = report.params()
+    let memory: u32 = cost.memory_kib()
+    let passes: u32 = cost.passes()
+    let lanes: u32 = cost.lanes()
+    let payload: u64 = report.payload_sectors()
+    let sector: u32 = report.sector_bytes()
+    let slots: i64 = report.keyslot_count()
+    prints("fde_format: formatted ")
+    prints(volume)
+    println("")
+    prints("  volume uuid: ")
+    prints(uuid_text.as_view())
+    println("")
+    print("  payload: {payload} sectors of {sector} bytes\n")
+    print("  argon2id: {memory} KiB, {passes} passes, {lanes} lanes\n")
+    print("  keyslots: {slots}\n")
+
+fn print_recovery_code(report: FormatReport)
+    match report.into_recovery_code()
+        Some(code) =>
+            prints("recovery code: ")
+            prints(code.as_view())
+            println("")
+        None =>
+            pass
+
+# Format the volume with the passphrase already read into `credential`.
+fn format_with(parsed: @ParsedArgs, volume: StrView, credential: StrView) -> i32
+    let passphrase: StrView = match one_line(credential)
+        Some(line) => line
+        None => return fail("the passphrase is more than one line")
+    if passphrase.len == 0
+        return fail("the passphrase is empty")
+
+    let sector: u32 = match option_u32(parsed, "sector-bytes")
+        Some(v) => v
+        None => return fail("--sector-bytes is not a sector size")
+    if sector == 0
+        return fail("--sector-bytes must be positive")
+
+    let file: Fd = match fd_open(volume, O_RDWR, 0)
+        Ok(f) => f
+        Err(_) => return fail("cannot open the volume read-write")
+    var io: DeviceIo = DeviceIo { file: file, device: 0, sector: sector }
+    defer io.file.close()
+    io.device = match device_sectors(parsed, @io.file, sector)
+        Ok(n) => n
+        Err(why) => return fail(why)
+
+    let params: KdfParams = match choose_params(parsed)
+        Ok(p) => p
+        Err(e) => return report_failure(e)
+
+    var options: FormatOptions = FormatOptions.new(span_from_strview(passphrase), params)
+    if parsed.switch("force")
+        options = options.with_overwrite(Overwrite.Force)
+    if parsed.switch("recovery")
+        options = options.with_recovery()
+
+    match format_volume(@&io, @options)
+        Ok(report) =>
+            print_report(volume, @report)
+            print_recovery_code(report)
+            EXIT_OK
+        Err(e) =>
+            report_failure(e)
+
+fn run(parsed: @ParsedArgs) -> i32
+    let volume: StrView = match parsed.value("volume")
+        Some(path) => path
+        None => return fail("--volume is required")
+    if not parsed.switch("passphrase-stdin")
+        return fail("pass --passphrase-stdin: the passphrase is read from stdin, never argv")
+
+    var buffer: [STDIN_CAP]u8 = [0; STDIN_CAP]
+    let bytes: [u8] = @buffer
+    defer bytes.secure_zero()
+    let input: Fd = fd_stdin()
+    let used: i64 = match read_input(@input, bytes)
+        Ok(n) => n
+        Err(_) => return fail("cannot read the passphrase from stdin")
+    format_with(parsed, volume, strview_from_bytes(bytes.to(used)))
+
+fn usage() -> i32
+    eprintln("usage: fde_format format --volume PATH [--size BYTES] --passphrase-stdin [options]")
+    eprintln("       fde_format format --help")
+    EXIT_USAGE
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len < 2 or not args[1].eq("format")
+        return usage()
+    var spec: ArgSpec = build_spec()
+    let status: i32 = match spec.parse(args.from(2))
+        Ok(parsed) =>
+            var p: ParsedArgs = parsed
+            let code: i32 = run(@p)
+            p.deinit()
+            code
+        Err(e) =>
+            spec.error_print(@e)
+            EXIT_USAGE
+    spec.deinit()
+    status

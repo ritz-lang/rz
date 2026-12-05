@@ -35,6 +35,11 @@ Cryptosec is also used by Goliath (content-addressable filesystem) for content h
   ChaCha20-Poly1305 wrap whose associated data binds the volume identity.
   `fde_cipher` dispatches the payload on the header's cipher id: ChaCha20
   or AES-256-XTS
+- An FDE formatter (`fde_format`, binary `fde_format format`): draws the
+  master key and volume UUID, writes both header copies and seals a
+  passphrase keyslot at a calibrated Argon2id cost, with an optional
+  printed recovery code. The Indium image build calls it
+  (`projects/indium/docs/FDE_IMAGE.md`)
 - A cipher bench (`bench/fde_cipher.ritz`, `./rz bench cryptosec`) timing
   both payload ciphers on 512-byte sectors
 - Certificate validation

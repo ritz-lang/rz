@@ -1,0 +1,970 @@
+# test/test_fde_format.ritz - creating an encrypted volume.
+#
+# Drives the formatter through the same HeaderIo seam the codec test uses,
+# then reads the bytes back two ways: by hand (derive the KEK from the slot's
+# stored cost and unwrap the master key), and through the unlock client's own
+# `unlock` and `FdeCipher`, which is how the volume mounts. The device cases
+# are the policy: a valid header is refused without --force, a header that
+# cannot be read is refused even with it, and a failure before the write
+# leaves both copies untouched.
+
+import ritzlib.endian
+import ritzlib.fd { Fd, SEEK_SET, fd_open, O_RDONLY, O_RDWR, O_CREAT, O_TRUNC }
+import ritzlib.fs { unlink }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span {
+    Span, span_empty, span_from_strview, span_from_vec
+}
+import ritzlib.string { String }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib {
+    Captured, buf_contains, exec_capture, sandbox_path
+}
+
+import cryptosec.argon2 { Argon2Inputs, Argon2Params }
+import cryptosec.fde_cipher { FdeCipher }
+import cryptosec.fde_format {
+    FormatError, FormatOptions, FormatReport, Overwrite, RecoveryCode,
+    RECOVERY_CODE_CHARS, calibrate_passes, format_volume
+}
+import cryptosec.fde_header
+import cryptosec.fde_unlock { CipherKey, MAX_PASSPHRASE_BYTES, unlock }
+import cryptosec.mem { mem_eq }
+import cryptosec.random { random_test_force_failure }
+
+const SECTOR_BYTES: u32 = 512
+const HEADER_SECTORS: u64 = 128
+const DEVICE_SECTORS: u64 = 1024
+const PAYLOAD_SECTORS: u64 = 768
+const DEVICE_BYTES: i64 = 524288
+const ORDER_EVENTS: i64 = 8
+const PASSPHRASE_TEXT: StrView = "correct horse battery staple"
+const OTHER_PASSPHRASE_TEXT: StrView = "a different passphrase"
+const CLI_PASSPHRASE: StrView = "open sesame"
+const FDE_FORMAT_BIN: StrView = "./build/debug/fde_format"
+
+# A device of two header regions and a payload, in memory.
+struct MemoryIo
+    device: u64
+    sector: u32
+    primary: [HEADER_MAX_BYTES]u8
+    backup: [HEADER_MAX_BYTES]u8
+    primary_len: i64
+    backup_len: i64
+    order: [ORDER_EVENTS]u8
+    writes: i64
+    flushes: i64
+    fail_read: bool
+    fail_write: bool
+
+impl HeaderIo for MemoryIo
+    fn device_sectors(self: @MemoryIo) -> u64
+        self.device
+
+    fn sector_bytes(self: @MemoryIo) -> u32
+        self.sector
+
+    fn read_header(self: @&MemoryIo, copy: HeaderCopy, out: [u8]) -> Result<i64, HeaderError>
+        if self.fail_read
+            return Err(HeaderError.Io)
+        match copy
+            HeaderCopy.Primary =>
+                var n: i64 = self.primary_len
+                if n > out.len
+                    n = out.len
+                for i in 0..n
+                    out[i] = self.primary[i]
+                Ok(n)
+            HeaderCopy.Backup =>
+                var n: i64 = self.backup_len
+                if n > out.len
+                    n = out.len
+                for i in 0..n
+                    out[i] = self.backup[i]
+                Ok(n)
+
+    fn write_header(self: @&MemoryIo, copy: HeaderCopy, data: [u8]) -> Result<(), HeaderError>
+        if self.fail_write
+            return Err(HeaderError.Io)
+        match copy
+            HeaderCopy.Primary =>
+                for i in 0..data.len
+                    self.primary[i] = data[i]
+                self.primary_len = data.len
+                if self.writes < ORDER_EVENTS
+                    self.order[self.writes] = 1
+            HeaderCopy.Backup =>
+                for i in 0..data.len
+                    self.backup[i] = data[i]
+                self.backup_len = data.len
+                if self.writes < ORDER_EVENTS
+                    self.order[self.writes] = 2
+        self.writes += 1
+        Ok(())
+
+    fn flush(self: @&MemoryIo) -> Result<(), HeaderError>
+        self.flushes += 1
+        Ok(())
+
+# 64 KiB, one pass and one lane: the smallest valid cost, so the tests that
+# exercise Argon2id stay fast. The production default is calibrated.
+[[test_helper]]
+fn small_params() -> KdfParams
+    match KdfParams.new(64, 1, 1)
+        Ok(p) => p
+        Err(_) =>
+            assert false, "64 KiB, one pass, one lane is a valid cost"
+            KdfParams.new(8, 1, 1).unwrap()
+
+fn mem_io() -> MemoryIo
+    MemoryIo { device: DEVICE_SECTORS, sector: SECTOR_BYTES }
+
+fn passphrase_bytes(text: StrView) -> [u8]
+    span_from_strview(text)
+
+fn options_for(text: StrView) -> FormatOptions
+    FormatOptions.new(span_from_strview(text), small_params())
+
+fn blank_header() -> Header
+    match Header.format([0; 16], SECTOR_BYTES, 1, CipherId.ChaCha20, KdfId.Argon2id)
+        Ok(header) => header
+        Err(_) => return Header.format([1; 16], 512, 1, CipherId.ChaCha20, KdfId.Argon2id).unwrap()
+
+[[test_helper]]
+fn formatted(io: @&MemoryIo, options: @FormatOptions) -> FormatReport
+    match format_volume(io, options)
+        Ok(report) => report
+        Err(_) =>
+            assert false, "a blank device formats"
+            format_volume(io, options).unwrap()
+
+# The header two copies attach to, as a reader sees it.
+[[test_helper]]
+fn attached(io: @&MemoryIo) -> Header
+    var primary: [HEADER_MAX_BYTES]u8 = io.primary
+    var backup: [HEADER_MAX_BYTES]u8 = io.backup
+    let pn: i64 = io.primary_len
+    let bn: i64 = io.backup_len
+    let pview: [u8] = @primary
+    let bview: [u8] = @backup
+    match headers_attach(pview.to(pn), bview.to(bn), io.device, io.sector)
+        Ok(header) => header
+        Err(_) =>
+            assert false, "the written pair attaches"
+            blank_header()
+
+# The KEK an unlock client derives from a credential and the slot's stored
+# parameters, independently of the formatter's own helper.
+[[test_helper]]
+fn derive_kek(credential: [u8], slot: @Keyslot) -> [32]u8
+    var salt: [16]u8 = slot.salt()
+    let cost: KdfParams = slot.params()
+    var params: Argon2Params = Argon2Params.new()
+    params = params.with_memory_kib(cost.memory_kib())
+    params = params.with_passes(cost.passes())
+    params = params.with_lanes(cost.lanes())
+    let salt_view: [u8] = @salt
+    let inputs: Argon2Inputs = Argon2Inputs.new(credential, salt_view)
+    match inputs.derive_key(@params)
+        Ok(kek) => kek
+        Err(_) =>
+            assert false, "the stored cost derives a KEK"
+            [0; 32]
+
+# The master key slot `index` unwraps to under `credential`.
+[[test_helper]]
+fn unwrapped(header: @Header, credential: [u8], index: i64) -> [32]u8
+    let slot: Keyslot = match header.slot(index)
+        Some(s) => s
+        None =>
+            assert false, "the slot exists"
+            Keyslot.new(KdfId.Argon2id, [0; 16], small_params(), [0; 12])
+    let kek: [32]u8 = derive_kek(credential, @slot)
+    match keyslot_open(kek, index, header, @slot)
+        Ok(master) =>
+            var out: [32]u8 = [0; 32]
+            match master.copy_to(@out)
+                Ok(_) => out
+                Err(_) =>
+                    assert false, "a 32-byte destination takes the master key"
+                    out
+        Err(_) =>
+            assert false, "the credential unwraps the slot"
+            [0; 32]
+
+fn same32(a: [32]u8, b: [32]u8) -> bool
+    mem_eq(@a[0], @b[0], 32) == 1
+
+fn zero32() -> [32]u8
+    [0; 32]
+
+fn all_zero32(a: [32]u8) -> bool
+    let zeros: [32]u8 = zero32()
+    mem_eq(@a[0], @zeros[0], 32) == 1
+
+# The cipher key the unlock client derives from `typed` at slot `index`.
+[[test_helper]]
+fn unlocked_key(header: @Header, typed: StrView, index: i64) -> [32]u8
+    var out: [32]u8 = [0; 32]
+    match unlock(span_from_strview(typed), header, index)
+        Ok(key) =>
+            match key.copy_to(@out)
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "a 32-byte destination takes the cipher key"
+        Err(_) =>
+            assert false, "the unlock client opens the slot"
+    out
+
+# The report's recovery code, or a test failure.
+[[test_helper]]
+fn reported_code(report: FormatReport) -> RecoveryCode
+    match report.into_recovery_code()
+        Some(code) => code
+        None =>
+            assert false, "the recovery code is reported"
+            RecoveryCode { text: [0; RECOVERY_CODE_CHARS] }
+
+fn is_upper_hex(text: StrView) -> bool
+    for b in text
+        let digit: bool = b >= '0' and b <= '9'
+        let letter: bool = b >= 'A' and b <= 'F'
+        if not digit and not letter
+            return false
+    true
+
+# ============================================================================
+# What a fresh format writes
+# ============================================================================
+
+[[test]]
+fn test_fde_format_writes_both_copies_spare_first() -> i32
+    var io: MemoryIo = mem_io()
+    let report: FormatReport = formatted(@&io, @options_for(PASSPHRASE_TEXT))
+    assert io.writes == 2, "both copies are written"
+    assert io.flushes == 2, "each copy is durable before the next"
+    assert io.order[0] == 2, "the backup is the spare"
+    assert io.order[1] == 1, "the primary is updated second"
+    assert report.generation() == 1, "a new volume is generation 1"
+    assert report.keyslot_count() == 1, "the passphrase slot"
+    0
+
+[[test]]
+fn test_fde_format_header_carries_the_reported_identity() -> i32
+    var io: MemoryIo = mem_io()
+    let report: FormatReport = formatted(@&io, @options_for(PASSPHRASE_TEXT))
+    let header: Header = attached(@&io)
+    assert header.generation() == report.generation(), "one header record"
+    assert header.keyslot_count() == report.keyslot_count(), "one keyslot count"
+    let report_uuid: [16]u8 = report.volume_uuid()
+    let header_uuid: [16]u8 = header.volume_uuid()
+    assert mem_eq(@report_uuid[0], @header_uuid[0], 16) == 1, "the volume uuid"
+    0
+
+[[test]]
+fn test_fde_format_payload_is_the_device_between_the_headers() -> i32
+    var io: MemoryIo = mem_io()
+    let report: FormatReport = formatted(@&io, @options_for(PASSPHRASE_TEXT))
+    assert report.payload_sectors() == PAYLOAD_SECTORS, "device minus two headers"
+    assert report.payload_first_sector() == HEADER_SECTORS, "the report names the start"
+    assert report.sector_bytes() == SECTOR_BYTES, "the report names the sector size"
+    let header: Header = attached(@&io)
+    assert header.payload_first_sector() == HEADER_SECTORS, "the payload starts at 128"
+    assert header.payload_sector_count() == PAYLOAD_SECTORS, "and runs to the backup"
+    0
+
+[[test]]
+fn test_fde_format_draws_a_fresh_volume_uuid() -> i32
+    var io: MemoryIo = mem_io()
+    let first: FormatReport = formatted(@&io, @options_for(PASSPHRASE_TEXT))
+    let forced: FormatOptions = options_for(PASSPHRASE_TEXT).with_overwrite(Overwrite.Force)
+    let second: FormatReport = formatted(@&io, @forced)
+    let a: [16]u8 = first.volume_uuid()
+    let b: [16]u8 = second.volume_uuid()
+    assert mem_eq(@a[0], @b[0], 16) == 0, "a reformat is a different volume"
+    assert second.generation() == 2, "the existing header advanced"
+    0
+
+# ============================================================================
+# The passphrase slot
+# ============================================================================
+
+[[test]]
+fn test_fde_format_passphrase_unlocks_the_master_key() -> i32
+    var io: MemoryIo = mem_io()
+    formatted(@&io, @options_for(PASSPHRASE_TEXT))
+    let header: Header = attached(@&io)
+    let master: [32]u8 = unwrapped(@header, passphrase_bytes(PASSPHRASE_TEXT), 0)
+    assert not all_zero32(master), "a drawn master key is not all zero"
+    let slot: Keyslot = match header.slot(0)
+        Some(s) => s
+        None =>
+            assert false, "slot 0 exists"
+            Keyslot.new(KdfId.Argon2id, [0; 16], small_params(), [0; 12])
+    let wrapped: [32]u8 = slot.wrapped_key()
+    assert mem_eq(@wrapped[0], @master[0], 32) == 0, "the key is wrapped, not stored"
+    0
+
+[[test]]
+fn test_fde_format_wrong_passphrase_produces_no_key() -> i32
+    var io: MemoryIo = mem_io()
+    formatted(@&io, @options_for(PASSPHRASE_TEXT))
+    let header: Header = attached(@&io)
+    let slot: Keyslot = match header.slot(0)
+        Some(s) => s
+        None =>
+            assert false, "slot 0 exists"
+            Keyslot.new(KdfId.Argon2id, [0; 16], small_params(), [0; 12])
+    let wrong_kek: [32]u8 = derive_kek(passphrase_bytes(OTHER_PASSPHRASE_TEXT), @slot)
+    match keyslot_open(wrong_kek, 0, @header, @slot)
+        Ok(_) =>
+            assert false, "the wrong passphrase must not unwrap"
+        Err(e) =>
+            match e
+                HeaderError.SlotAuthenticationFailed => pass
+                _ =>
+                    assert false, "the tag refuses"
+    0
+
+[[test]]
+fn test_fde_format_stores_the_cost_the_slot_needs() -> i32
+    var io: MemoryIo = mem_io()
+    let report: FormatReport = formatted(@&io, @options_for(PASSPHRASE_TEXT))
+    let header: Header = attached(@&io)
+    let slot: Keyslot = match header.slot(0)
+        Some(s) => s
+        None =>
+            assert false, "slot 0 exists"
+            Keyslot.new(KdfId.Argon2id, [0; 16], small_params(), [0; 12])
+    let stored: KdfParams = slot.params()
+    assert stored.memory_kib() == 64, "memory"
+    assert stored.passes() == 1, "passes"
+    assert stored.lanes() == 1, "lanes"
+    let reported: KdfParams = report.params()
+    assert reported.memory_kib() == stored.memory_kib(), "the report agrees"
+    0
+
+[[test]]
+fn test_fde_format_master_key_is_not_in_the_header() -> i32
+    var io: MemoryIo = mem_io()
+    formatted(@&io, @options_for(PASSPHRASE_TEXT))
+    let header: Header = attached(@&io)
+    let master: [32]u8 = unwrapped(@header, passphrase_bytes(PASSPHRASE_TEXT), 0)
+    let master_view: [u8] = @master
+    var primary: [HEADER_MAX_BYTES]u8 = io.primary
+    var backup: [HEADER_MAX_BYTES]u8 = io.backup
+    let pn: i64 = io.primary_len
+    let bn: i64 = io.backup_len
+    let pview: [u8] = @primary
+    let bview: [u8] = @backup
+    assert not buf_contains(pview.to(pn), master_view), "not in the primary"
+    assert not buf_contains(bview.to(bn), master_view), "not in the backup"
+    0
+
+[[test]]
+fn test_fde_format_recovery_slot_is_optional() -> i32
+    var without: MemoryIo = mem_io()
+    let plain: FormatReport = formatted(@&without, @options_for(PASSPHRASE_TEXT))
+    assert plain.keyslot_count() == 1, "one slot without a recovery code"
+    match plain.into_recovery_code()
+        Some(_) =>
+            assert false, "no recovery code was asked for"
+        None =>
+            pass
+    var with: MemoryIo = mem_io()
+    let asked: FormatOptions = options_for(PASSPHRASE_TEXT).with_recovery()
+    let report: FormatReport = formatted(@&with, @asked)
+    assert report.keyslot_count() == 2, "the passphrase and recovery slots"
+    match report.into_recovery_code()
+        Some(_) =>
+            pass
+        None =>
+            assert false, "the recovery code is reported"
+    0
+
+[[test]]
+fn test_fde_format_recovery_code_is_printable_hex() -> i32
+    var io: MemoryIo = mem_io()
+    let asked: FormatOptions = options_for(PASSPHRASE_TEXT).with_recovery()
+    let report: FormatReport = formatted(@&io, @asked)
+    let code: RecoveryCode = reported_code(report)
+    assert code.as_view().len == RECOVERY_CODE_CHARS, "64 characters"
+    assert is_upper_hex(code.as_view()), "uppercase hex the user can type"
+    0
+
+[[test]]
+fn test_fde_format_recovery_code_as_typed_unlocks_the_volume() -> i32
+    var io: MemoryIo = mem_io()
+    let asked: FormatOptions = options_for(PASSPHRASE_TEXT).with_recovery()
+    let report: FormatReport = formatted(@&io, @asked)
+    let code: RecoveryCode = reported_code(report)
+    let header: Header = attached(@&io)
+    let from_passphrase: [32]u8 = unlocked_key(@header, PASSPHRASE_TEXT, 0)
+    let from_recovery: [32]u8 = unlocked_key(@header, code.as_view(), 1)
+    assert same32(from_passphrase, from_recovery), "both slots open one volume"
+    0
+
+# ============================================================================
+# Refusals
+# ============================================================================
+
+[[test]]
+fn test_fde_format_refuses_an_existing_valid_header() -> i32
+    var io: MemoryIo = mem_io()
+    formatted(@&io, @options_for(PASSPHRASE_TEXT))
+    match format_volume(@&io, @options_for(OTHER_PASSPHRASE_TEXT))
+        Ok(_) =>
+            assert false, "a valid header is not overwritten by default"
+        Err(e) =>
+            match e
+                FormatError.AlreadyFormatted => pass
+                _ =>
+                    assert false, "the refusal names --force"
+    assert io.writes == 2, "nothing was written"
+    let header: Header = attached(@&io)
+    let master: [32]u8 = unwrapped(@header, passphrase_bytes(PASSPHRASE_TEXT), 0)
+    assert not all_zero32(master), "the original passphrase still unlocks"
+    0
+
+[[test]]
+fn test_fde_format_force_replaces_a_valid_header() -> i32
+    var io: MemoryIo = mem_io()
+    formatted(@&io, @options_for(PASSPHRASE_TEXT))
+    let forced: FormatOptions = options_for(OTHER_PASSPHRASE_TEXT).with_overwrite(Overwrite.Force)
+    let report: FormatReport = formatted(@&io, @forced)
+    assert report.generation() == 2, "the replacement advances the generation"
+    let header: Header = attached(@&io)
+    let master: [32]u8 = unwrapped(@header, passphrase_bytes(OTHER_PASSPHRASE_TEXT), 0)
+    assert not all_zero32(master), "the new passphrase unlocks"
+    let slot: Keyslot = match header.slot(0)
+        Some(s) => s
+        None =>
+            assert false, "slot 0 exists"
+            Keyslot.new(KdfId.Argon2id, [0; 16], small_params(), [0; 12])
+    let old_kek: [32]u8 = derive_kek(passphrase_bytes(PASSPHRASE_TEXT), @slot)
+    match keyslot_open(old_kek, 0, @header, @slot)
+        Ok(_) =>
+            assert false, "the replaced passphrase no longer unlocks"
+        Err(_) =>
+            pass
+    0
+
+[[test]]
+fn test_fde_format_refuses_a_header_it_cannot_read_even_with_force() -> i32
+    var io: MemoryIo = mem_io()
+    formatted(@&io, @options_for(PASSPHRASE_TEXT))
+    endian_write_u16_be(@io.primary, FIXED_HEADER_BYTES, 0xFFFF)
+    let forced: FormatOptions = options_for(PASSPHRASE_TEXT).with_overwrite(Overwrite.Force)
+    match format_volume(@&io, @forced)
+        Ok(_) =>
+            assert false, "an unreadable keyslot is never overwritten"
+        Err(e) =>
+            match e
+                FormatError.UnreadableHeader => pass
+                _ =>
+                    assert false, "the refusal names the header"
+    assert io.writes == 2, "nothing was written"
+    let header: Header = attached(@&io)
+    assert header.generation() == 1, "the damaged copy is still the old record"
+    0
+
+[[test]]
+fn test_fde_format_refuses_a_read_error_before_writing() -> i32
+    var io: MemoryIo = mem_io()
+    io.fail_read = true
+    match format_volume(@&io, @options_for(PASSPHRASE_TEXT))
+        Ok(_) =>
+            assert false, "a device that cannot be read is not formatted"
+        Err(e) =>
+            match e
+                FormatError.UnreadableHeader => pass
+                _ =>
+                    assert false, "the refusal is the read"
+    assert io.writes == 0, "nothing was written"
+    0
+
+[[test]]
+fn test_fde_format_rejects_an_empty_passphrase() -> i32
+    var io: MemoryIo = mem_io()
+    let empty: [u8] = span_empty<u8>()
+    let options: FormatOptions = FormatOptions.new(empty, small_params())
+    match format_volume(@&io, @options)
+        Ok(_) =>
+            assert false, "an empty passphrase is not a credential"
+        Err(e) =>
+            match e
+                FormatError.EmptyPassphrase => pass
+                _ =>
+                    assert false, "the refusal names it"
+    assert io.writes == 0, "nothing was written"
+    0
+
+[[test]]
+fn test_fde_format_rejects_a_passphrase_the_unlock_client_refuses() -> i32
+    var io: MemoryIo = mem_io()
+    var long: [129]u8 = [0x61; 129]
+    let long_view: [u8] = @long
+    let options: FormatOptions = FormatOptions.new(long_view, small_params())
+    match format_volume(@&io, @options)
+        Ok(_) =>
+            assert false, "a volume nobody can unlock is not created"
+        Err(e) =>
+            match e
+                FormatError.PassphraseTooLong(len) =>
+                    assert len == MAX_PASSPHRASE_BYTES + 1, "the length is named"
+                _ =>
+                    assert false, "the refusal names the length"
+    assert io.writes == 0, "nothing was written"
+    0
+
+[[test]]
+fn test_fde_format_takes_the_longest_passphrase_the_client_accepts() -> i32
+    var io: MemoryIo = mem_io()
+    var longest: [128]u8 = [0x61; 128]
+    let longest_view: [u8] = @longest
+    let options: FormatOptions = FormatOptions.new(longest_view, small_params())
+    formatted(@&io, @options)
+    let header: Header = attached(@&io)
+    let typed: StrView = strview_from_bytes(longest_view)
+    assert not all_zero32(unlocked_key(@header, typed, 0)), "the client opens it"
+    0
+
+[[test]]
+fn test_fde_format_rejects_a_device_without_payload() -> i32
+    var io: MemoryIo = mem_io()
+    io.device = 2 * HEADER_SECTORS
+    match format_volume(@&io, @options_for(PASSPHRASE_TEXT))
+        Ok(_) =>
+            assert false, "there is nowhere to put the payload"
+        Err(e) =>
+            match e
+                FormatError.DeviceTooSmall(sectors) =>
+                    assert sectors == 2 * HEADER_SECTORS, "the size is named"
+                _ =>
+                    assert false, "too small is named"
+    assert io.writes == 0, "nothing was written"
+    0
+
+[[test]]
+fn test_fde_format_rejects_a_sector_size_the_region_cannot_split() -> i32
+    var io: MemoryIo = mem_io()
+    io.sector = 1000
+    match format_volume(@&io, @options_for(PASSPHRASE_TEXT))
+        Ok(_) =>
+            assert false, "64 KiB does not divide into 1000-byte sectors"
+        Err(e) =>
+            match e
+                FormatError.Header(detail) =>
+                    match detail
+                        HeaderError.BadSectorSize(size) =>
+                            assert size == 1000, "the size is named"
+                        _ =>
+                            assert false, "the sector size is refused"
+                _ =>
+                    assert false, "the header layer names the sector size"
+    assert io.writes == 0, "nothing was written"
+    0
+
+[[test]]
+fn test_fde_format_fails_closed_when_randomness_fails() -> i32
+    var io: MemoryIo = mem_io()
+    random_test_force_failure(1)
+    let request: FormatOptions = options_for(PASSPHRASE_TEXT)
+    let outcome: Result<FormatReport, FormatError> = format_volume(@&io, @request)
+    random_test_force_failure(0)
+    match outcome
+        Ok(_) =>
+            assert false, "a formatter never proceeds without randomness"
+        Err(e) =>
+            match e
+                FormatError.Random => pass
+                _ =>
+                    assert false, "the refusal names the source"
+    assert io.writes == 0, "nothing was written"
+    0
+
+# ============================================================================
+# Calibration
+# ============================================================================
+
+[[test]]
+fn test_fde_format_calibration_honours_a_zero_target() -> i32
+    match calibrate_passes(64, 1, 0)
+        Ok(params) =>
+            assert params.passes() == 1, "no wait is asked for"
+            assert params.memory_kib() == 64, "the memory is kept"
+            assert params.lanes() == 1, "the lanes are kept"
+        Err(_) =>
+            assert false, "64 KiB, one lane and no target calibrates"
+    0
+
+[[test]]
+fn test_fde_format_calibration_stays_within_the_slots_limits() -> i32
+    match calibrate_passes(64, 1, 60000)
+        Ok(params) =>
+            assert params.passes() == MAX_KDF_PASSES, "the pass count is capped"
+            assert params.memory_kib() <= MAX_KDF_MEMORY_KIB, "the memory is bounded"
+        Err(_) =>
+            assert false, "a huge target still calibrates"
+    0
+
+[[test]]
+fn test_fde_format_calibration_rejects_an_impossible_memory() -> i32
+    match calibrate_passes(0, 1, 10)
+        Ok(_) =>
+            assert false, "zero memory is not a cost"
+        Err(e) =>
+            match e
+                FormatError.BadCalibrationTarget => pass
+                _ =>
+                    assert false, "the refusal names the target"
+    0
+
+[[test]]
+fn test_fde_format_calibration_rejects_values_outside_the_slot_limits() -> i32
+    match calibrate_passes(64, 1, -1)
+        Ok(_) =>
+            assert false, "a negative target is not a wait"
+        Err(e) =>
+            match e
+                FormatError.BadCalibrationTarget => pass
+                _ =>
+                    assert false, "the negative target is refused"
+    match calibrate_passes(16, 4, 10)
+        Ok(_) =>
+            assert false, "16 KiB cannot hold four lanes"
+        Err(e) =>
+            match e
+                FormatError.BadCalibrationTarget => pass
+                _ =>
+                    assert false, "memory below eight bytes a lane is refused"
+    match calibrate_passes(64, MAX_KDF_LANES + 1, 10)
+        Ok(_) =>
+            assert false, "more lanes than a slot may store is not a cost"
+        Err(e) =>
+            match e
+                FormatError.BadCalibrationTarget => pass
+                _ =>
+                    assert false, "too many lanes are refused"
+    match calibrate_passes(MAX_KDF_MEMORY_KIB + 1, 1, 10)
+        Ok(_) =>
+            assert false, "more memory than a slot may store is not a cost"
+        Err(e) =>
+            match e
+                FormatError.BadCalibrationTarget => pass
+                _ =>
+                    assert false, "too much memory is refused"
+    0
+
+# ============================================================================
+# The formatter binary, on a real file, through the Indium contract line
+# ============================================================================
+
+const SECTOR_PATTERN_SEED: i64 = 7
+const MARKED_SECTOR: u64 = 3
+
+fn create_image(path: StrView, bytes: i64) -> bool
+    var file: Fd = match fd_open(path, O_RDWR + O_CREAT + O_TRUNC, 384)
+        Ok(f) => f
+        Err(_) => return false
+    defer file.close()
+    match file.truncate(bytes)
+        Ok(_) => true
+        Err(_) => false
+
+# `fde_format format --volume IMAGE --size DEVICE_BYTES --passphrase-stdin`
+# at the smallest cost, then `extra`, fed `stdin`.
+fn run_formatter(image: StrView, extra: [StrView], stdin: StrView) -> Option<Captured>
+    var args: Vec<StrView> = vec_new<StrView>()
+    let base: [12]StrView = [
+        "format", "--volume", image, "--size", "524288", "--passphrase-stdin",
+        "--memory-kib", "64", "--passes", "1", "--lanes", "1"
+    ]
+    for word in base
+        args.push(word)
+    for word in extra
+        args.push(word)
+    run_args(span_from_vec<StrView>(@args), stdin)
+
+fn no_flags() -> [StrView]
+    span_empty<StrView>()
+
+fn run_args(args: Span<StrView>, stdin: StrView) -> Option<Captured>
+    match exec_capture(FDE_FORMAT_BIN, args, span_empty<StrView>(), span_from_strview(stdin))
+        Ok(captured) => Some(captured)
+        Err(_) => None
+
+fn exit_code(captured: @Option<Captured>) -> i32
+    match *captured
+        Some(c) => c.status.exit_code
+        None => -1
+
+fn says(captured: @Option<Captured>, text: StrView) -> bool
+    match *captured
+        Some(c) => buf_contains(c.output(), span_from_strview(text))
+        None => false
+
+fn remove(path: StrView)
+    match unlink(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+# The two header copies of the image at `path`, attached as the unlock
+# client attaches them.
+fn read_header(path: StrView) -> Option<Header>
+    var file: Fd = match fd_open(path, O_RDONLY, 0)
+        Ok(f) => f
+        Err(_) => return None
+    defer file.close()
+    var primary: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    var backup: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let pn: i64 = match file.read(@primary)
+        Ok(n) => n
+        Err(_) => return None
+    let backup_offset: i64 = ((DEVICE_SECTORS - HEADER_SECTORS) * SECTOR_BYTES as u64) as i64
+    match file.seek(backup_offset, SEEK_SET)
+        Ok(_) => pass
+        Err(_) => return None
+    let bn: i64 = match file.read(@backup)
+        Ok(n) => n
+        Err(_) => return None
+    let pview: [u8] = @primary
+    let bview: [u8] = @backup
+    match headers_attach(pview.to(pn), bview.to(bn), DEVICE_SECTORS, SECTOR_BYTES)
+        Ok(h) => Some(h)
+        Err(_) => None
+
+# A mounted volume: the payload cipher the unlock client keys, and where
+# the payload starts.
+struct Mounted
+    cipher: FdeCipher
+    first_byte: i64
+
+# Unlock slot `index` of the image with `typed` and key the payload cipher,
+# as the guest does before it attaches the crypt layer.
+fn mount(path: StrView, typed: StrView, index: i64) -> Option<Mounted>
+    let header: Header = read_header(path)?
+    let key: CipherKey = match unlock(span_from_strview(typed), @header, index)
+        Ok(k) => k
+        Err(_) => return None
+    var wide: [64]u8 = [0; 64]
+    let wide_view: [u8] = @wide
+    defer wide_view.secure_zero()
+    match key.copy_to(wide_view.to(32))
+        Ok(_) => pass
+        Err(_) => return None
+    let cipher: FdeCipher = match FdeCipher.new(header.cipher(), wide, header.cipher_volume_id())
+        Ok(c) => c
+        Err(_) => return None
+    let first: u64 = header.payload_first_sector() * SECTOR_BYTES as u64
+    Some(Mounted { cipher: cipher, first_byte: first as i64 })
+
+fn sector_pattern() -> [512]u8
+    var plain: [512]u8 = [0; 512]
+    for i in 0..512
+        plain[i] = (i * SECTOR_PATTERN_SEED + 3) as u8
+    plain
+
+# Write the pattern to payload sector MARKED_SECTOR through one mount, then
+# read it back through a second, independent mount. True when it decrypts
+# to the pattern and the bytes on disk are not the pattern.
+fn payload_round_trip(path: StrView, typed: StrView, index: i64) -> bool
+    var writer: Mounted = match mount(path, typed, index)
+        Some(m) => m
+        None => return false
+    let plain: [512]u8 = sector_pattern()
+    var sector: [512]u8 = plain
+    match writer.cipher.encrypt_sector(MARKED_SECTOR, @sector)
+        Ok(_) => pass
+        Err(_) => return false
+    let offset: i64 = writer.first_byte + MARKED_SECTOR as i64 * SECTOR_BYTES as i64
+    var file: Fd = match fd_open(path, O_RDWR, 0)
+        Ok(f) => f
+        Err(_) => return false
+    defer file.close()
+    match file.seek(offset, SEEK_SET)
+        Ok(_) => pass
+        Err(_) => return false
+    match file.write_all(@sector)
+        Ok(_) => pass
+        Err(_) => return false
+    var reader: Mounted = match mount(path, typed, index)
+        Some(m) => m
+        None => return false
+    var on_disk: [512]u8 = [0; 512]
+    match file.seek(offset, SEEK_SET)
+        Ok(_) => pass
+        Err(_) => return false
+    match file.read(@on_disk)
+        Ok(n) =>
+            if n != 512
+                return false
+        Err(_) => return false
+    let encrypted: bool = mem_eq(@on_disk[0], @plain[0], 512) == 0
+    match reader.cipher.decrypt_sector(MARKED_SECTOR, @on_disk)
+        Ok(_) => pass
+        Err(_) => return false
+    encrypted and mem_eq(@on_disk[0], @plain[0], 512) == 1
+
+# The code after "recovery code: " in the formatter's output, a view into
+# `captured`.
+fn printed_code(captured: @Option<Captured>) -> Option<StrView>
+    match *captured
+        Some(c) =>
+            let out: StrView = strview_from_bytes(c.output())
+            let at: i64 = out.find("recovery code: ")
+            if at < 0
+                return None
+            Some(out.skip(at + 15).take(RECOVERY_CODE_CHARS))
+        None => None
+
+# True when no header magic was written at the image's start.
+fn primary_is_blank(path: StrView) -> bool
+    var file: Fd = match fd_open(path, O_RDONLY, 0)
+        Ok(f) => f
+        Err(_) => return false
+    defer file.close()
+    var head: [8]u8 = [0xFF; 8]
+    match file.read(@head)
+        Ok(_) => pass
+        Err(_) => return false
+    for b in head
+        if b != 0
+            return false
+    true
+
+[[test]]
+fn test_fde_format_cli_volume_mounts_with_its_passphrase() -> i32
+    let image: String = sandbox_path("fde", "img")
+    let path: StrView = image.as_view()
+    let created: bool = create_image(path, DEVICE_BYTES)
+    let ran: Option<Captured> = run_formatter(path, no_flags(), "open sesame\n")
+    let round_trip: bool = payload_round_trip(path, CLI_PASSPHRASE, 0)
+    let wrong: bool = mount(path, OTHER_PASSPHRASE_TEXT, 0).is_some()
+    remove(path)
+    assert created, "the image was created"
+    assert exit_code(@ran) == 0, "the formatter exits 0"
+    assert says(@ran, "formatted"), "it reports the new volume"
+    assert not says(@ran, "open sesame"), "the passphrase is never printed"
+    assert round_trip, "a payload sector written through one mount reads back through another"
+    assert not wrong, "another passphrase does not mount it"
+    0
+
+[[test]]
+fn test_fde_format_cli_takes_the_indium_contract_line_alone() -> i32
+    let image: String = sandbox_path("fde", "contract_img")
+    let path: StrView = image.as_view()
+    let created: bool = create_image(path, DEVICE_BYTES)
+    let args: [6]StrView = [
+        "format", "--volume", path, "--size", "524288", "--passphrase-stdin"
+    ]
+    let ran: Option<Captured> = run_args(@args, "open sesame\n")
+    let round_trip: bool = payload_round_trip(path, CLI_PASSPHRASE, 0)
+    remove(path)
+    assert created, "the image was created"
+    assert exit_code(@ran) == 0, "the calibrated format exits 0"
+    assert round_trip, "the calibrated volume mounts"
+    0
+
+[[test]]
+fn test_fde_format_cli_prints_a_recovery_code_only_when_asked() -> i32
+    let image: String = sandbox_path("fde", "recovery_img")
+    let path: StrView = image.as_view()
+    let created: bool = create_image(path, DEVICE_BYTES)
+    let plain: Option<Captured> = run_formatter(path, no_flags(), "open sesame\n")
+    let flags: [2]StrView = ["--force", "--recovery"]
+    let asked: Option<Captured> = run_formatter(path, @flags, "open sesame\n")
+    var code_mounts: bool = false
+    match printed_code(@asked)
+        Some(code) => code_mounts = payload_round_trip(path, code, 1)
+        None => pass
+    let passphrase_mounts: bool = payload_round_trip(path, CLI_PASSPHRASE, 0)
+    remove(path)
+    assert created, "the image was created"
+    assert exit_code(@plain) == 0, "the plain format exits 0"
+    assert not says(@plain, "recovery code"), "no code is printed by default"
+    assert exit_code(@asked) == 0, "the recovery format exits 0"
+    assert code_mounts, "the printed code, as typed, mounts the volume"
+    assert passphrase_mounts, "the passphrase still mounts it"
+    0
+
+[[test]]
+fn test_fde_format_cli_refuses_an_existing_header_without_force() -> i32
+    let image: String = sandbox_path("fde", "force_img")
+    let path: StrView = image.as_view()
+    let created: bool = create_image(path, DEVICE_BYTES)
+    let first: Option<Captured> = run_formatter(path, no_flags(), "open sesame\n")
+    let again: Option<Captured> = run_formatter(path, no_flags(), "a different passphrase\n")
+    let kept: bool = payload_round_trip(path, CLI_PASSPHRASE, 0)
+    let force: [1]StrView = ["--force"]
+    let forced: Option<Captured> = run_formatter(path, @force, "a different passphrase\n")
+    let replaced: bool = payload_round_trip(path, OTHER_PASSPHRASE_TEXT, 0)
+    let old_gone: bool = mount(path, CLI_PASSPHRASE, 0).is_none()
+    remove(path)
+    assert created, "the image was created"
+    assert exit_code(@first) == 0, "the blank device formats"
+    assert exit_code(@again) == 1, "the second run refuses"
+    assert says(@again, "--force"), "the refusal says how to proceed"
+    assert kept, "the refused run left the volume as it was"
+    assert exit_code(@forced) == 0, "--force replaces it"
+    assert replaced, "the new passphrase mounts the new volume"
+    assert old_gone, "the old passphrase does not"
+    0
+
+[[test]]
+fn test_fde_format_cli_refuses_a_passphrase_it_cannot_use() -> i32
+    let image: String = sandbox_path("fde", "line_img")
+    let path: StrView = image.as_view()
+    let created: bool = create_image(path, DEVICE_BYTES)
+    let two_lines: Option<Captured> = run_formatter(path, no_flags(), "open\nsesame\n")
+    let empty: Option<Captured> = run_formatter(path, no_flags(), "\n")
+    var long: [129]u8 = [0x61; 129]
+    let too_long: Option<Captured> = run_formatter(path, no_flags(), strview_from_bytes(@long))
+    let blank: bool = primary_is_blank(path)
+    remove(path)
+    assert created, "the image was created"
+    assert exit_code(@two_lines) == 1, "two lines are refused"
+    assert says(@two_lines, "one line"), "the refusal names the line"
+    assert exit_code(@empty) == 1, "an empty line is refused"
+    assert exit_code(@too_long) == 1, "a passphrase the prompt refuses is refused"
+    assert says(@too_long, "at most 128"), "the refusal names the bound"
+    assert blank, "nothing was written"
+    0
+
+[[test]]
+fn test_fde_format_cli_refuses_a_size_the_volume_does_not_have() -> i32
+    let image: String = sandbox_path("fde", "size_img")
+    let path: StrView = image.as_view()
+    let created: bool = create_image(path, DEVICE_BYTES)
+    let args: [12]StrView = [
+        "format", "--volume", path, "--size", "1048576", "--passphrase-stdin",
+        "--memory-kib", "64", "--passes", "1", "--lanes", "1"
+    ]
+    let ran: Option<Captured> = run_args(@args, "open sesame\n")
+    let blank: bool = primary_is_blank(path)
+    remove(path)
+    assert created, "the image was created"
+    assert exit_code(@ran) == 1, "a disagreeing size is refused"
+    assert says(@ran, "--size disagrees"), "the refusal names the flag"
+    assert blank, "nothing was written"
+    0
+
+[[test]]
+fn test_fde_format_cli_reads_the_passphrase_only_from_stdin() -> i32
+    let image: String = sandbox_path("fde", "stdin_img")
+    let path: StrView = image.as_view()
+    let created: bool = create_image(path, DEVICE_BYTES)
+    let args: [5]StrView = ["format", "--volume", path, "--size", "524288"]
+    let ran: Option<Captured> = run_args(@args, "open sesame\n")
+    let no_verb: [2]StrView = ["--volume", path]
+    let bare: Option<Captured> = run_args(@no_verb, "open sesame\n")
+    let blank: bool = primary_is_blank(path)
+    remove(path)
+    assert created, "the image was created"
+    assert exit_code(@ran) == 1, "without --passphrase-stdin there is no passphrase"
+    assert says(@ran, "--passphrase-stdin"), "the refusal names the flag"
+    assert exit_code(@bare) == 2, "the format verb is required"
+    assert blank, "nothing was written"
+    0
