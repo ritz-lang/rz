@@ -1,0 +1,143 @@
+# greeter_frame: prism-greeter's first frame and its key-to-frame, with no
+# display, for the in-OS profiler (projects/harland/docs/PROFILING.md).
+#
+# Usage: greeter_frame first|key
+#
+# `first` repeats what prism-greeter does from its start to its first
+# committed frame: read and decode the splash art, build the greeter, refit
+# it to the output prismd configures, paint the splash and copy the whole
+# canvas into a buffer. `key` builds that greeter once and shows the login,
+# then repeats a typed key and its rub-out, each painted and copied as the
+# greeter commits it: only the field's damage. Both repeat for at least
+# RUN_MS of wall time, so the sampler's 100 Hz tick collects enough samples,
+# and print the rounds and the mean microseconds of one.
+# projects/prism/tools/profile_greeter.sh boots it under /bin/prof.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+
+import greeter.app { SPLASH_STEPS }
+import greeter.core { Greeter, copy_area }
+import session.art { ArtError, SPLASH_ART, load_picture }
+import term.render { Surface, row_bytes }
+import types.picture { Picture }
+import types.rect { Rect }
+
+const USAGE: StrView = "usage: greeter_frame first|key\n"
+const EXIT_USAGE: i32 = 2
+const EXIT_FAILED: i32 = 1
+const RUN_MS: i64 = 4000
+# How many times the greeter's build the key loop runs for: nine tenths of
+# the key profile's samples are then keys.
+const KEY_SHARE: i64 = 9
+# prism-greeter's surface hint, and the output prismd configures it to:
+# the 1600x900 mode the Prism boots give the VGA device.
+const HINT_W: i64 = 1280
+const HINT_H: i64 = 720
+const OUTPUT_W: i64 = 1600
+const OUTPUT_H: i64 = 900
+const KEY_TYPED: u8 = 'x'
+const KEY_RUBOUT: u8 = 0x7F
+
+# One granted buffer's worth of pixels, which a frame is copied into.
+struct Buffer
+    bytes: Vec<u8>
+
+impl Buffer
+    fn new() -> Buffer
+        Buffer { bytes: vec_zeroed<u8>(row_bytes(OUTPUT_W) * OUTPUT_H) }
+
+    fn surface(self: @Buffer) -> Surface
+        Surface.new(span_from_vec(@self.bytes), OUTPUT_W, OUTPUT_H, row_bytes(OUTPUT_W))
+
+# prism-greeter from its start to its splash painted at the output's size.
+# Art that can't be loaded is an error: prism-greeter would show a plain
+# colour, which this run would not measure.
+fn first_paint() -> Result<Greeter, ArtError>
+    let art: Picture = load_picture(SPLASH_ART)?
+    var greeter: Greeter = Greeter.new(art, HINT_W, HINT_H)
+    greeter.configure(OUTPUT_W, OUTPUT_H)
+    greeter.set_progress(0, SPLASH_STEPS)
+    greeter.paint()
+    Ok(greeter)
+
+# Paint what changed and copy its damage into `out`, as greet_frame does.
+fn present(greeter: @&Greeter, out: @Surface, area: Rect)
+    greeter.paint()
+    let damage: Rect = area.union(greeter.take_damage())
+    copy_area(greeter.canvas(), out, damage)
+
+# What a run measured: its rounds and the wall time they took.
+struct Run
+    rounds: i64
+    micros: i64
+
+# The first frame, again and again: each round is a fresh greeter.
+fn run_first(out: @Surface) -> Result<Run, ArtError>
+    let whole: Rect = Rect.new(0, 0, OUTPUT_W as u32, OUTPUT_H as u32)
+    let start: Instant = Instant.now()
+    var rounds: i64 = 0
+    while rounds == 0 or start.elapsed().as_millis() < RUN_MS
+        var greeter: Greeter = first_paint()?
+        present(@&greeter, out, whole)
+        rounds += 1
+    Ok(Run { rounds: rounds, micros: start.elapsed().as_micros() })
+
+# One greeter on its login, and a key typed and rubbed out, again and
+# again: each is one key-to-frame, so a round is two. The keys run for
+# KEY_SHARE times as long as the greeter took to build, so the sampler
+# sees mostly keys.
+fn run_key(out: @Surface) -> Result<Run, ArtError>
+    let built: Instant = Instant.now()
+    var greeter: Greeter = first_paint()?
+    greeter.show_login()
+    present(@&greeter, out, Rect.zero())
+    let setup_ms: i64 = built.elapsed().as_millis()
+    let run_ms: i64 = if setup_ms * KEY_SHARE > RUN_MS then setup_ms * KEY_SHARE else RUN_MS
+    let start: Instant = Instant.now()
+    var rounds: i64 = 0
+    while rounds == 0 or start.elapsed().as_millis() < run_ms
+        let _ = greeter.key(KEY_TYPED)
+        present(@&greeter, out, Rect.zero())
+        let _ = greeter.key(KEY_RUBOUT)
+        present(@&greeter, out, Rect.zero())
+        rounds += 1
+    Ok(Run { rounds: rounds, micros: start.elapsed().as_micros() })
+
+enum Mode
+    First
+    Key
+
+fn parse_mode(text: StrView) -> Option<Mode>
+    if text.eq("first")
+        return Some(Mode.First)
+    if text.eq("key")
+        return Some(Mode.Key)
+    None
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len != 2
+        eprint("{USAGE}")
+        return EXIT_USAGE
+    let mode: Mode = match parse_mode(args[1])
+        Some(m) => m
+        None =>
+            eprint("{USAGE}")
+            return EXIT_USAGE
+    let buffer: Buffer = Buffer.new()
+    let out: Surface = buffer.surface()
+    let ran: Result<Run, ArtError> = match mode
+        First => run_first(@out)
+        Key => run_key(@out)
+    match ran
+        Ok(run) =>
+            let each: i64 = run.micros / run.rounds
+            print("[greeter_frame] {args[1]}: {run.rounds} rounds, {each} us each\n")
+            0
+        Err(e) =>
+            eprint("greeter_frame: {SPLASH_ART}: {e.describe().as_view()}\n")
+            EXIT_FAILED
