@@ -5,18 +5,18 @@ projects/harland/tools/test_selfbuild_boot.sh boots the dev-box image (the
 OS build in out/, the toolchain's link inputs in /lib, the monorepo at
 /src/rz with /share/ritzlib linked into it) with `-- run=/test/selfbuild_check`.
 The guest's rz builds /src/rz/projects/ritz/ritz1 with ritz1_bootstrap ->
-rllvm -> rld and writes the ELF to COM1 as base64 lines;
-tools/selfbuild_copyout.py rebuilds it on the host, checked against the
-guest's size and sha256.
+rllvm -> rld and saves the ELF to /var, which kfs writes to the boot's data
+disk; tools/selfbuild_copyout.py takes it out of the disk's goliath image on
+the host, checked against the guest's size and sha256.
 
 These tests pin:
 
   * the wiring and the script's contract, in one table: the step runs after
     the self-host boot and before the log upload, gates for real, SKIPs
     without KVM and has a timeout; the script consumes out/ read-only,
-    stages the dev-box inputs, boots the guest program and hands the log to
-    the decoder;
-  * the decoder's verdicts on a transcript, with no QEMU.
+    stages the dev-box inputs, boots the guest program with a data disk and
+    hands the log and the disk to the copy-out;
+  * the copy-out's verdicts on a log and a disk, with no QEMU.
 
 Run with:
     python3 -m pytest projects/ritz/tools/test_ci_selfbuild_boot.py -q
@@ -24,8 +24,8 @@ Run with:
 
 from __future__ import annotations
 
-import base64
 import hashlib
+import struct
 import importlib.util
 import subprocess
 import sys
@@ -51,36 +51,42 @@ copyout = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = copyout
 _spec.loader.exec_module(copyout)
 
-# The guest's line payload: 3000 bytes, 4000 base64 characters.
-LINE_BYTES = 3000
+GOLIATH = REPO / "projects/goliath/build/debug/goliath"
+ELF_BYTES = b"\x7fELF" + bytes(range(256)) * 40
 
 
-def transcript(elf: bytes, *, between: str = "", drop: int | None = None,
-               sha: str | None = None, size: int | None = None) -> bytes:
-    """A serial log as selfbuild_check writes it. `between` lands after the
-    first b64 line (a kernel log line); `drop` loses that line."""
-    chunks = [elf[i:i + LINE_BYTES] for i in range(0, len(elf), LINE_BYTES)]
-    lines = [f"[selfbuild] b64 {base64.b64encode(c).decode()}" for c in chunks]
-    sent = len(lines)
-    if drop is not None:
-        del lines[drop]
-    if between:
-        lines.insert(1, between)
+def transcript(elf: bytes, *, sha: str | None = None, size: int | None = None,
+               saved: bool = True) -> bytes:
+    """A serial log as selfbuild_check writes it."""
     digest = sha or hashlib.sha256(elf).hexdigest()
-    body = "\r\n".join([
+    lines = [
         "[selfbuild] building /src/rz/projects/ritz/ritz1 on the guest",
         "Building ritz1",
         "[selfbuild] build ok in 123456 ms",
         f"[selfbuild] elf {size if size is not None else len(elf)} bytes sha256 {digest}",
-        *lines,
-        f"[selfbuild] end {sent} lines in 4321 ms",
-        "[selfbuild] ALL PASSED",
-        "[init] run /test/selfbuild_check exited 0",
-    ])
-    return (body + "\r\n").encode()
+    ]
+    if saved:
+        lines.append("[selfbuild] saved /var/ritz1.harland in 4321 ms")
+    lines += ["[selfbuild] ALL PASSED", "[init] run /test/selfbuild_check exited 0"]
+    return ("\r\n".join(lines) + "\r\n").encode()
 
 
-ELF_BYTES = b"\x7fELF" + bytes(range(256)) * 40   # 10,244 bytes: four lines
+def slot_header(gen: int, lba: int, length: int, *, version: int = 2) -> bytes:
+    """One slot header as goliath's block_store writes it."""
+    head = copyout.MAGIC + struct.pack("<IIQQQ", version, copyout.SECTOR, gen, lba, length)
+    head = head.ljust(copyout.CHECKSUM_AT, b"\0")
+    return head + struct.pack("<Q", copyout.fnv1a64(head))
+
+
+def disk(images: list[tuple[int, bytes]], sectors: int = 64) -> bytes:
+    """A data disk holding each (generation, image), one per slot header."""
+    out = bytearray(sectors * copyout.SECTOR)
+    lba = copyout.HEADERS
+    for slot, (gen, image) in enumerate(images):
+        out[slot * copyout.SECTOR:(slot + 1) * copyout.SECTOR] = slot_header(gen, lba, len(image))
+        out[lba * copyout.SECTOR:lba * copyout.SECTOR + len(image)] = image
+        lba += -(-len(image) // copyout.SECTOR)
+    return bytes(out)
 
 
 # --------------------------------------------------------------------------
@@ -103,9 +109,9 @@ def test_the_step_script_and_guest_keep_their_contract():
 
     The script consumes out/ read-only, stages the dev-box inputs, boots the
     guest program at the dev box's 2G, holds the boot's peak memory use (the
-    kernel's free pages at boot less its low water) to a budget, and decodes
-    its log; the guest builds ritz1 with rz
-    and sends lines that each fit COM1's 4096-byte ring."""
+    kernel's free pages at boot less its low water) to a budget, gives it a
+    blank data disk as virtio-blk device 1 and reads the ELF off that disk;
+    the guest builds ritz1 with rz and saves it to /var with a sync."""
     script = (REPO / SCRIPT).read_text()
     guest = GUEST.read_text()
     steps = _build_all()
@@ -139,58 +145,105 @@ def test_the_step_script_and_guest_keep_their_contract():
             ":/lib/ritz_start.o", ":/lib/linker_pie.ld",
             "run=/test/selfbuild_check", "selfbuild_copyout.py", "ritz1.harland",
             "GUEST_MEM=2G", '-m "$GUEST_MEM"', "Free pages:", "-vga none",
-            "[exit] free pages low water", "PEAK_BUDGET_MIB")],
+            "[exit] free pages low water", "PEAK_BUDGET_MIB",
+            "data.img", "drive=data", '--goliath "$GOLIATH"')],
         *[(f"guest {w}", (guest, w)) for w in (
             '"/bin/rz"', '"build"', '"/src/rz/projects/ritz/ritz1"',
-            f"const LINE_BYTES: i64 = {LINE_BYTES}")],
+            '"/var/ritz1.harland"', "sync()")],
     ])
-    assert len(copyout.B64) + LINE_BYTES * 4 // 3 + 1 <= 4096
 
 
-def _corrupt(log: bytes) -> bytes:
-    at = log.index(b"[selfbuild] b64 ") + len(b"[selfbuild] b64 ") + 10
-    return log[:at] + b"!" + log[at + 1:]
+def test_disk_image_is_the_newest_valid_slot():
+    """The image the newest valid header names; a header with a bad magic,
+    checksum, version, generation or an image past the disk's end is
+    skipped, and a disk with none is refused."""
+    old, new = b"old image", b"new image"
+
+    def names(raw, want):
+        assert copyout.disk_image(raw) == want
+
+    def damaged(raw):
+        with pytest.raises(copyout.CopyoutError, match="no valid goliath slot header"):
+            copyout.disk_image(raw)
+
+    newest = disk([(1, old), (2, new)])
+    bad_sum = bytearray(newest)
+    bad_sum[copyout.SECTOR + 16] ^= 1           # slot 1's generation, after the checksum
+    assert_rows(names, [
+        ("newest", (newest, new)),
+        ("newest in slot 0", (disk([(3, new), (2, old)]), new)),
+        ("bad checksum skipped", (bytes(bad_sum), old)),
+    ])
+    one = slot_header(1, 2, 5).ljust(copyout.SECTOR, b"\0")
+    assert_rows(damaged, [
+        ("blank", (bytes(64 * copyout.SECTOR),)),
+        ("bad magic", (b"X" + newest[1:copyout.SECTOR] + bytes(63 * copyout.SECTOR),)),
+        ("version", (slot_header(1, 2, 5, version=1).ljust(4 * copyout.SECTOR, b"\0"),)),
+        ("generation 0", (slot_header(0, 2, 5).ljust(4 * copyout.SECTOR, b"\0"),)),
+        ("past the end", (one + bytes(copyout.SECTOR),)),
+    ])
 
 
-def test_decode_accepts_only_a_whole_verified_copy():
-    """Kernel text between or in front of b64 lines is skipped; a lost line,
-    a wrong size or sha256, a corrupt line or a failed build is refused."""
-    whole = transcript(ELF_BYTES)
-    got = copyout.decode(whole)
-    assert got.sha256 == hashlib.sha256(ELF_BYTES).hexdigest()
-    assert (got.build_ms, got.send_ms, got.lines) == (123456, 4321, 4)
-
-    def accepts(log):
-        assert copyout.decode(log).elf == ELF_BYTES
+def test_guest_report_needs_the_build_and_the_save():
+    """The guest's size and sha256 and its two times; no elf or saved line
+    is refused."""
+    assert copyout.guest_report(transcript(ELF_BYTES)) == (
+        len(ELF_BYTES), hashlib.sha256(ELF_BYTES).hexdigest(), 123456, 4321)
 
     def refuses(log, why):
-        with pytest.raises(copyout.CopyOutError, match=why):
-            copyout.decode(log)
+        with pytest.raises(copyout.CopyoutError, match=why):
+            copyout.guest_report(log)
 
-    assert_rows(accepts, [
-        ("whole", (whole,)),
-        ("kernel line between", (transcript(
-            ELF_BYTES, between="[+12.345] [klog] virtio-blk: request done"),)),
-        ("open kernel line in front", (whole.replace(
-            b"[selfbuild] b64 ", b"[+1.0] partial[selfbuild] b64 ", 1),)),
-    ])
     assert_rows(refuses, [
-        ("lost line", (transcript(ELF_BYTES, drop=2), "3 b64 lines arrived, the guest sent 4")),
-        ("size", (transcript(ELF_BYTES, size=len(ELF_BYTES) + 1), "decoded 10244 bytes")),
-        ("sha256", (transcript(ELF_BYTES, sha="0" * 64), "decoded sha256")),
-        ("corrupt", (_corrupt(whole), "does not decode")),
-        ("failed build", (b"[selfbuild] FAIL rz build exited 1\r\n[selfbuild] FAILED\r\n",
-                          "`build ok`")),
+        ("failed build", (b"[selfbuild] FAIL rz build exited 1\r\n", "did not build")),
+        ("not saved", (transcript(ELF_BYTES, saved=False), "did not save")),
+    ])
+
+
+@pytest.fixture(scope="module")
+def var_disk(tmp_path_factory) -> bytes:
+    """A data disk whose image holds /ritz1.harland = ELF_BYTES, made by the
+    goliath CLI the boot reads it with."""
+    build = subprocess.run(["./rz", "build", "goliath"], cwd=REPO, capture_output=True, text=True)
+    assert build.returncode == 0, build.stdout + build.stderr
+    work = tmp_path_factory.mktemp("var")
+    (work / "ritz1.harland").write_bytes(ELF_BYTES)
+    store = work / "var.store"
+    put = subprocess.run([str(GOLIATH), "put", str(work / "ritz1.harland")],
+                         env={"GOLIATH_STORE": str(store)}, capture_output=True, text=True)
+    assert put.returncode == 0, put.stdout + put.stderr
+    image = store.read_bytes()
+    return disk([(1, image)], sectors=copyout.HEADERS + len(image) // copyout.SECTOR + 1)
+
+
+@pytest.mark.integration
+def test_copyout_accepts_only_the_guests_elf(var_disk):
+    """The ELF from the disk when its size and sha256 are the guest's."""
+    elf, summary = copyout.copyout(transcript(ELF_BYTES), var_disk, str(GOLIATH))
+    assert elf == ELF_BYTES
+    assert "saved to /var in 4321 ms" in summary
+
+    def refuses(log, raw, why):
+        with pytest.raises(copyout.CopyoutError, match=why):
+            copyout.copyout(log, raw, str(GOLIATH))
+
+    assert_rows(refuses, [
+        ("size", (transcript(ELF_BYTES, size=len(ELF_BYTES) + 1), var_disk, "bytes, the guest's")),
+        ("sha256", (transcript(ELF_BYTES, sha="0" * 64), var_disk, "sha256 .*, the guest's")),
+        ("not an image", (transcript(ELF_BYTES), disk([(1, b"not a goliath image")]),
+                          "not in the disk's image")),
     ])
 
 
 @pytest.mark.integration
-def test_cli_writes_the_elf(tmp_path):
+def test_cli_writes_the_elf(tmp_path, var_disk):
     log = tmp_path / "selfbuild.log"
     log.write_bytes(transcript(ELF_BYTES))
+    raw = tmp_path / "data.img"
+    raw.write_bytes(var_disk)
     out = tmp_path / "ritz1.harland"
-    r = subprocess.run([sys.executable, str(COPYOUT), str(log), str(out)],
-                       capture_output=True, text=True)
+    r = subprocess.run([sys.executable, str(COPYOUT), str(log), str(raw), str(out),
+                        "--goliath", str(GOLIATH)], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
     assert out.read_bytes() == ELF_BYTES
-    assert "guest build 123456 ms" in r.stdout and "10244 bytes" in r.stdout
+    assert "guest build 123456 ms" in r.stdout and f"{len(ELF_BYTES)} bytes" in r.stdout

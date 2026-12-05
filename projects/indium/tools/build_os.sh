@@ -14,7 +14,8 @@
 # harland/tools/os_out.sh).
 #
 # It also builds projects/dns's host-side `fixture`, the hermetic DNS server
-# the dig boot runs on the host (AGAST #5123).
+# the dig boot runs on the host (AGAST #5123), and projects/goliath's CLI,
+# which the selfbuild boot reads the guest's /var disk image with.
 #
 # A build with nothing to do prints one summary line and exits 0: the MANIFEST
 # already names this tree and every file hashes as it records, so nothing is
@@ -91,6 +92,11 @@ COMPILER="$COMPILER" python3 "$SCRIPT_DIR/indium_build.py" stage --no-build \
 # (AGAST #5123).
 (cd "$ROOT_DIR" && ./rz build dns --compiler "$COMPILER") \
     || { echo "FAIL: building the DNS fixture failed"; exit 1; }
+
+# The selfbuild boot reads ritz1.harland out of the guest's /var disk image
+# with the host goliath CLI.
+(cd "$ROOT_DIR" && ./rz build goliath --compiler "$COMPILER") \
+    || { echo "FAIL: building the goliath CLI failed"; exit 1; }
 
 # The MANIFEST: compiler identity, object profile, source-tree key, and the
 # sha256 of every file in out/. Written from inside OUT_DIR so the file paths
