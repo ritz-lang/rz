@@ -244,6 +244,12 @@ but cannot run its test files: ritzunit's runner needs Linux process APIs,
 so a package with tests reports a setup error (exit 3) rather than a pass.
 There is no silent fallback and no hang, and the routing is in the binary.
 
+On Linux, `rz build --image-root DIR PACKAGE` runs that same guest build,
+with the tools of an image laid out at `DIR` (`DIR/bin`, `DIR/lib`,
+`DIR/share`). With the Linux `ritz1_bootstrap`, `rllvm` and `rld` there, it
+makes the program the guest makes: harland's `test_selfbuild_boot.sh`
+compares the guest's self-built `ritz1.harland` with it by sha256.
+
 ## Usage
 
 You do not run this binary by hand: `./rz` runs it for the native routes.

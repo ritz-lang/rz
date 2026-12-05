@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""CI must build ritz1 on the Harland guest and take the binary out (M1.6).
+"""CI must build ritz1 on the Harland guest, byte-identical to the host (M1.6).
 
 projects/harland/tools/test_selfbuild_boot.sh boots the dev-box image (the
 OS build in out/, the toolchain's link inputs in /lib, the monorepo at
 /src/rz with /share/ritzlib linked into it) with `-- run=/test/selfbuild_check`.
 The guest's rz builds /src/rz/projects/ritz/ritz1 with ritz1_bootstrap ->
-rllvm -> rld and saves the ELF to /var, which kfs writes to the boot's data
-disk; tools/selfbuild_copyout.py takes it out of the disk's goliath image on
-the host, checked against the guest's size and sha256.
+rllvm -> rld, prints the ELF's sha256 as `SELFBUILD_SHA256 <hex>` and saves
+the ELF to /var, which kfs writes to the boot's data disk. The host builds
+the same layer with the guest's plan (`rz build --image-root`) and the Linux
+tools, and the two sha256s must match. tools/selfbuild_copyout.py takes the
+guest's ELF out of the disk's goliath image on the host, checked against the
+guest's size and sha256.
 
 These tests pin:
 
@@ -107,11 +110,13 @@ def test_the_step_script_and_guest_keep_their_contract():
     that SKIPs without KVM; the script's own cap ends a hung guest before the
     step's timeout kills it, so the serial tail is printed.
 
-    The script consumes out/ read-only, stages the dev-box inputs, boots the
+    The script consumes out/ read-only, stages the dev-box inputs, builds the
+    host's reference from the same layer with the guest's plan, boots the
     guest program at the dev box's 2G, holds the boot's peak memory use (the
     kernel's free pages at boot less its low water) to a budget, gives it a
-    blank data disk as virtio-blk device 1 and reads the ELF off that disk;
-    the guest builds ritz1 with rz and saves it to /var with a sync."""
+    blank data disk as virtio-blk device 1, compares the guest's sha256 with
+    the reference's and reads the ELF off that disk; the guest builds ritz1
+    with rz, prints its sha256 and saves it to /var with a sync."""
     script = (REPO / SCRIPT).read_text()
     guest = GUEST.read_text()
     steps = _build_all()
@@ -146,10 +151,12 @@ def test_the_step_script_and_guest_keep_their_contract():
             "run=/test/selfbuild_check", "selfbuild_copyout.py", "ritz1.harland",
             "GUEST_MEM=2G", '-m "$GUEST_MEM"', "Free pages:", "-vga none",
             "[exit] free pages low water", "PEAK_BUDGET_MIB",
-            "data.img", "drive=data", '--goliath "$GOLIATH"')],
+            "data.img", "drive=data", '--goliath "$GOLIATH"',
+            "build --image-root", "SELFBUILD_SHA256",
+            "guest sha256 $guest_sha, host sha256 $REF_SHA")],
         *[(f"guest {w}", (guest, w)) for w in (
             '"/bin/rz"', '"build"', '"/src/rz/projects/ritz/ritz1"',
-            '"/var/ritz1.harland"', "sync()")],
+            '"/var/ritz1.harland"', "sync()", '"SELFBUILD_SHA256 {sha')],
     ])
 
 
