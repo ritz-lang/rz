@@ -53,7 +53,10 @@
 #                                        #5284)
 #   projects/ritz/test/**                ritz-tests matrix
 #   projects/ritz/examples/**            examples
-#   projects/ritz/tools/**               tools-unit
+#   projects/ritz/tools/**               tools-unit, plus ritz1-bootstrap
+#                                        pkg:ritz/tools/<p> under a nested
+#                                        package (ritzgen: its test/ suites
+#                                        ran only by hand, #5828)
 #   projects/ritz/scripts/**             harness-selftest
 #   projects/ritz/<anything else>        unit tools-unit (build.py & co.)
 #   projects/builder/**                  builder (projects/builder/test.sh:
@@ -259,7 +262,7 @@ pins_of() {
 
 # targets_of <path>: the targets one changed path needs (see the header).
 targets_of() {
-    local p="$1" rest
+    local p="$1" rest t
     pins_of "$p"
     # A workspace member change: adding or removing a ritz.toml under
     # projects/ moves the deps-env corpus every project is pinned against,
@@ -292,7 +295,12 @@ targets_of() {
         projects/ritz/ritzlib/*)  echo ritzlib; echo ritzlib-ritz1; echo matrix; echo build-all-ritz1 ;;
         projects/ritz/test/*)     echo ritz-tests; echo matrix ;;
         projects/ritz/examples/*) echo examples ;;
-        projects/ritz/tools/*)    echo tools-unit ;;
+        projects/ritz/tools/*)    echo tools-unit
+                                  # A workspace member under tools/
+                                  # (ritzgen, crc32-gen) is a package: its
+                                  # build and test/ suites (#5828).
+                                  t="$(pkg_of "$p")"
+                                  [[ -z "$t" ]] || { echo ritz1-bootstrap; echo "$t"; } ;;
         projects/ritz/scripts/*)  echo harness-selftest ;;
         projects/ritz/*)          echo unit; echo tools-unit ;;
         projects/builder/*)       echo builder ;;

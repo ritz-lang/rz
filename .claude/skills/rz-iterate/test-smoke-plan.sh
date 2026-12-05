@@ -188,6 +188,22 @@ eq "$(targets)" "smoke tools-ratchets suite-count ritz1-bootstrap unit pkg:harla
 nest="$(git rev-parse HEAD~2)"; git mv -k projects/harland/netstack/ritz.toml projects/harland/netstack/x.toml; git commit -qm unnest
 eq "$(targets "$nest^!")" "smoke tools-ratchets suite-count ritz1-bootstrap unit pkg:harland pkg:harland/netstack" "the planned commit's tree decides, not the work tree"
 git reset -q --hard HEAD~1
+# AGAST #5828: a workspace member under projects/ritz/tools/ (ritzgen) is a
+# package like any other: its own build and test/ suites run, under its path
+# id (`./rz test ritzgen` finds no such project).  A tools/ file outside one
+# is tools-unit's alone, and so is a tools/ dir with no ritz.toml.
+mark="$(git rev-parse HEAD)"
+change projects/ritz/tools/ritzgen/ritz.toml projects/ritz/tools/crc32-gen/ritz.toml >/dev/null
+change projects/ritz/tools/ritzgen/src/main.ritz >/dev/null
+eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap tools-unit pkg:ritz/tools/ritzgen" "a tools/ member's source plans its package"
+has "$(bash "$SP" plan | grep '^pkg:ritz/tools/ritzgen	')" "\./rz test ritz/tools/ritzgen --compiler ritz1_bootstrap" "and tests it under its path id"
+change projects/ritz/tools/ritzgen/test/test_peg.ritz projects/ritz/tools/crc32-gen/src/m.ritz >/dev/null
+eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap tools-unit pkg:ritz/tools/crc32-gen pkg:ritz/tools/ritzgen" "any tools/ member, not ritzgen by name"
+change projects/ritz/tools/smoke.py >/dev/null
+eq "$(targets)" "smoke tools-ratchets tools-unit" "a tools/*.py plans no package"
+change projects/ritz/tools/fixtures/f.ritz >/dev/null
+eq "$(targets)" "smoke tools-ratchets tools-unit" "a tools/ dir with no ritz.toml plans no package"
+git reset -q --hard "$mark"   # keep later ranges ($toml^..HEAD) as they were
 # AGAST #4813: a top-level package rz.toml excludes (buddhafinger: built with
 # ritz1 only) runs its dedicated entry, never pkg:'s
 # three-compiler build, which is the sweep the exclusion keeps it out of.
