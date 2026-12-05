@@ -1,0 +1,133 @@
+# pace: game time follows the clock at 35 tics a second, whatever the frame rate.
+import ritzlib.strview { StrView }
+import ritzlib.time { Duration, duration_ms }
+
+import lib.input { Held, held_none }
+import lib.pace { Pacer, TICRATE }
+import lib.play { Game, GameKey, Phase, game_from_file }
+
+const WAD: StrView = "test/fixtures/e1m1.wad"
+const WALK_STEP: i64 = 25 * 2048        # one walk tic, in 16.16 map units
+
+[[test_helper]]
+fn playing() -> Game
+    match game_from_file(WAD)
+        Ok(loaded) =>
+            var game: Game = loaded
+            game.on_key(GameKey.Enter)
+            assert game.phase() == Phase.Play, "Enter on the menu starts a game"
+            game
+        Err(_) =>
+            assert false, "e1m1.wad loads"
+            game_from_file(WAD).unwrap()
+
+fn hold_up() -> Held
+    var held: Held = held_none()
+    held.up = true
+    held
+
+# The squared distance from (`x0`, `y0`) to the player, over the squared
+# distance of `tics` walk steps.
+fn walked_ratio2(game: @Game, x0: i64, y0: i64, tics: i64) -> f64
+    let dx: f64 = (game.player_x() - x0) as f64
+    let dy: f64 = (game.player_y() - y0) as f64
+    let want: f64 = (tics * WALK_STEP) as f64
+    (dx * dx + dy * dy) / (want * want)
+
+# The play loop with a fake clock: `frames` frames, each `frame_ms` long,
+# holding `held`. The tics the loop ran.
+fn drive(game: @&Game, frames: i64, frame_ms: i64, held: Held) -> i64
+    var pacer: Pacer = Pacer.new()
+    var ran: i64 = 0
+    for f in 1..frames + 1
+        ran += game.catch_up(@&pacer, duration_ms(f * frame_ms), held)
+    ran
+
+[[test]]
+fn test_one_second_at_5_fps_runs_35_tics() -> i32
+    var game: Game = playing()
+    assert drive(@&game, 5, 200, hold_up()) == TICRATE, "35 tics in 1 s of 200 ms frames"
+    0
+
+[[test]]
+fn test_one_second_at_60_fps_runs_35_tics() -> i32
+    var game: Game = playing()
+    assert drive(@&game, 60, 1000 / 60 + 1, held_none()) == TICRATE, "35 tics in 60 short frames"
+    0
+
+[[test]]
+fn test_a_frame_shorter_than_a_tic_runs_none() -> i32
+    var pacer: Pacer = Pacer.new()
+    assert pacer.due(duration_ms(28)) == 0, "a tic is 1000 / 35 ms, over 28"
+    assert pacer.due(duration_ms(29)) == 1, "the first tic at 29 ms"
+    assert pacer.due(duration_ms(29)) == 0, "a tic runs once"
+    0
+
+[[test]]
+fn test_ten_seconds_at_any_rate_run_350_tics() -> i32
+    var rates: [4]i64 = [3, 7, 35, 144]
+    for fps in rates
+        var pacer: Pacer = Pacer.new()
+        var ran: i64 = 0
+        for f in 1..10 * fps + 1
+            ran += pacer.due(duration_ms(f * 1000 / fps))
+        assert ran == 10 * TICRATE, "350 tics in 10 s"
+    0
+
+[[test]]
+fn test_a_stall_runs_at_most_a_second_of_tics() -> i32
+    var pacer: Pacer = Pacer.new()
+    assert pacer.due(duration_ms(5000)) == TICRATE, "a 5 s stall catches up 1 s"
+    assert pacer.due(duration_ms(5200)) == 7, "then 200 ms is 7 tics again"
+    0
+
+[[test]]
+fn test_ms_until_next_is_the_wait_for_the_next_tic() -> i32
+    var pacer: Pacer = Pacer.new()
+    assert pacer.ms_until_next(duration_ms(0)) == 29, "the first tic is 28.57 ms in"
+    assert pacer.due(duration_ms(30)) == 1, "one tic at 30 ms"
+    assert pacer.ms_until_next(duration_ms(30)) == 28, "the second is 57.14 ms in"
+    assert pacer.ms_until_next(duration_ms(57)) == 1, "a part millisecond is a whole one"
+    assert pacer.ms_until_next(duration_ms(90)) == 0, "late: no wait"
+    0
+
+[[test]]
+fn test_held_forward_walks_35_steps_a_second_at_5_fps() -> i32
+    var game: Game = playing()
+    let x0: i64 = game.player_x()
+    let y0: i64 = game.player_y()
+    let ran: i64 = drive(@&game, 5, 200, hold_up())
+    let r2: f64 = walked_ratio2(@game, x0, y0, ran)
+    assert r2 > 0.98 and r2 < 1.02, "35 walk steps, unblocked"
+    0
+
+[[test]]
+fn test_the_boot_walk_is_clear_of_walls_and_foes() -> i32
+    # The Prism boot test holds forward for 12 s from the start, then stands
+    # while it turns; nothing on the map may stop or kill the player.
+    var game: Game = playing()
+    let x0: i64 = game.player_x()
+    let y0: i64 = game.player_y()
+    let ran: i64 = drive(@&game, 60, 200, hold_up())
+    assert ran == 12 * TICRATE, "420 tics in 12 s"
+    assert game.phase() == Phase.Play, "still playing"
+    assert walked_ratio2(@game, x0, y0, ran) > 0.98, "every step went through"
+    0
+
+[[test]]
+fn test_a_tap_waits_for_a_tic_then_lets_go() -> i32
+    var game: Game = playing()
+    var pacer: Pacer = Pacer.new()
+    var taps: Held = hold_up()
+    let x0: i64 = game.player_x()
+    let y0: i64 = game.player_y()
+    assert game.catch_up_taps(@&pacer, duration_ms(10), held_none(), @&taps) == 0, "no tic yet"
+    assert taps.up, "a tap no tic ran with is still held"
+    assert game.catch_up_taps(@&pacer, duration_ms(200), held_none(), @&taps) == 7, "7 tics"
+    assert not taps.up, "the tap is let go once tics ran with it"
+    let r2: f64 = walked_ratio2(@game, x0, y0, 7)
+    assert r2 > 0.98 and r2 < 1.02, "every tic of the frame walked"
+    let x1: i64 = game.player_x()
+    assert game.catch_up_taps(@&pacer, duration_ms(400), held_none(), @&taps) == 7, "7 more"
+    assert game.player_x() == x1, "no key, no walk"
+    0

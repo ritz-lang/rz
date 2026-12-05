@@ -1,7 +1,9 @@
 # harland: Freedoom's first map on the Prism framebuffer.
 # The frame is mapped and filled before the wad is read. Keys move, and the
 # picture stays up until the menu's Quit or Ctrl-C. A missing map keeps that
-# first frame.
+# first frame. The game runs 35 tics a second of clock however fast frames
+# draw; on quit it prints how long it was played, the tics that ran in that
+# time and how far the player moved.
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.gvec { Vec, vec_zeroed }
@@ -11,19 +13,21 @@ import ritzlib.strview { StrView }
 import ritzlib.result { Result }
 import ritzlib.termsession { KeyDecoder, TermSession, key_decoder, term_enter_raw }
 import ritzlib.timedread { wait_readable }
-import ritzlib.time { sleep_ms }
+import ritzlib.instant { Instant }
+import ritzlib.time { Duration, sleep_ms }
 
 import prism.backend.gop { GopMode, PixelOrder }
 import prism.backend.harland_fb { fb_info, fb_map }
 
 import lib.device { hold_event }
 import lib.input { Held, held_none }
-import lib.play { Game, GameKey, Phase, game_from_file, game_key_from, held_or, hold_key }
+import lib.pace { Pacer }
+import lib.play { Game, GameKey, Phase, game_from_file, game_key_from, hold_key }
+import lib.play_log { PlayLog }
 import lib.raster { present_nearest }
 
 const VIEW_W: i64 = 320
 const VIEW_H: i64 = 200
-const TIC_MS: i64 = 29
 
 pub fn main(args: Span<StrView>) -> i32
     let path: StrView = if args.len >= 2 then args[1] else "/share/doom/e1m1.wad"
@@ -62,21 +66,36 @@ fn play(loaded: Game, mode: GopMode, frame: Span<u32>, rgbx: bool) -> i32
     var game: Game = loaded
     var color: Vec<u8> = vec_zeroed<u8>(VIEW_W * VIEW_H * 4)
     var sticky: Held = held_none()
+    var pulse: Held = held_none()
     var decoder: KeyDecoder = key_decoder()
     let input: Fd = fd_stdin()
+    let origin: Instant = Instant.now()
+    var pacer: Pacer = Pacer.new()
+    var log: PlayLog = PlayLog.new()
     loop
-        var pulse: Held = held_none()
         read_device(@&game, @&sticky)
         read_bytes(@&game, @&decoder, @&pulse, input)
         if game.phase() == Phase.Quit
+            report(@log, @game)
             return 0
-        game.tic(held_or(sticky, pulse))
+        let now: Duration = origin.elapsed()
+        log.watch(@game, now)
+        let ran: i64 = game.catch_up_taps(@&pacer, now, sticky, @&pulse)
+        log.count(@game, ran)
         if game.phase() == Phase.Quit
+            report(@log, @game)
             return 0
         if game.draw(span_from_vec<u8>(@color), VIEW_W, VIEW_H)
             if not present_nearest(span_from_vec<u8>(@color), VIEW_W, VIEW_H, frame, mode.width, mode.height, mode.stride, rgbx)
                 pass
-        sleep_ms(TIC_MS)
+        sleep_ms(pacer.ms_until_next(origin.elapsed()))
+
+# Print the time in play, its tics and the player's move in map units, for
+# the Prism boot test.
+fn report(log: @PlayLog, game: @Game)
+    match log.summary(game)
+        Some(s) => print("doom: played {s.ms} ms, {s.tics} tics, moved {s.dx} {s.dy}\n")
+        None => pass
 
 # The first frame is already up. Stay until Escape or Ctrl-C.
 fn wait_for_quit() -> i32
