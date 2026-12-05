@@ -206,6 +206,11 @@ def test_a_plain_literal_and_a_pointer_compare_are_not():
     assert c_text_forms(text) == []
 
 
+def test_the_generated_lexer_is_counted_at_zero():
+    row = rt.measure(rt.DEFAULT_SRC)["lexer_scan_gen"]
+    assert row == dict.fromkeys(rt.COLUMNS, 0)
+
+
 def test_no_c_literal_text_outside_the_emitter():
     found = [
         f"{p.name}: {line}"
