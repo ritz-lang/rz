@@ -1,0 +1,287 @@
+# sumcheck: -c for sha256sum, b2sum and md5sum. Each line of a list names
+# a file and its digest, in any form the programs write (`HASH  NAME`,
+# `HASH *NAME`, `TAG (NAME) = HASH`, or BSD's `HASH NAME`); each file is
+# hashed and reported `NAME: OK` or `NAME: FAILED`, and the list closes
+# with GNU's warnings.
+
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import cryptosec.blake2 { BLAKE2B_MAX_DIGEST }
+import coreutils.sumhash { STDIN_PATH, file_error, hash_path, needs_escape, push_name, quotef }
+import coreutils.sumopts { BITS_PER_BYTE, SumOptions, Verbosity }
+import coreutils.tool { ToolOutput, read_input }
+
+const STDIN_SHOWN: StrView = "standard input"
+
+
+# How the untagged lines of a run name their files. GNU takes the first
+# such line's form and refuses the other from then on, so a name with a
+# leading space or `*` can't be read two ways.
+pub enum Layout
+    Unknown
+    ModeChar                    # `HASH  NAME` / `HASH *NAME`
+    Reversed                    # `HASH NAME`, as BSD writes it
+
+# One well-formed check line. `hex` views the list's text.
+struct CheckLine
+    hex: StrView
+    name: String                # unescaped
+    digest_len: i64             # bytes
+
+# What one list's lines came to.
+struct Tally
+    formatted: i64
+    misformatted: i64
+    unreadable: i64
+    mismatched: i64
+    matched: i64
+
+fn is_blank(b: u8) -> bool
+    b == ' ' or b == '\t'
+
+fn is_hex_digit(b: u8) -> bool
+    (b >= '0' and b <= '9') or (b >= 'a' and b <= 'f') or (b >= 'A' and b <= 'F')
+
+fn hex_prefix_len(text: StrView) -> i64
+    var n: i64 = 0
+    while n < text.len and is_hex_digit(text.get(n))
+        n += 1
+    n
+
+fn skip_blanks(text: StrView, from: i64) -> i64
+    var at: i64 = from
+    while at < text.len and is_blank(text.get(at))
+        at += 1
+    at
+
+# `raw` as the file name it spells: unchanged, or with `\\`, `\n` and `\r`
+# undone when the line was marked escaped. None for any other escape.
+fn unescape_name(raw: StrView, escaped: bool) -> Option<String>
+    var name: String = string_new()
+    if not escaped
+        name.push_str(raw)
+        return Some(name)
+    var at: i64 = 0
+    while at < raw.len
+        let b: u8 = raw.get(at)
+        at += 1
+        if b != '\\'
+            name.push(b)
+            continue
+        if at >= raw.len
+            return None
+        let code: u8 = raw.get(at)
+        at += 1
+        if code == 'n'
+            name.push('\n')
+        else if code == 'r'
+            name.push('\r')
+        else if code == '\\'
+            name.push('\\')
+        else
+            return None
+    Some(name)
+
+fn check_line(hex: StrView, raw_name: StrView, escaped: bool, digest_len: i64) -> Option<CheckLine>
+    match unescape_name(raw_name, escaped)
+        Some(name) => Some(CheckLine { hex: hex, name: name, digest_len: digest_len })
+        None => None
+
+fn digit_run(text: StrView) -> i64
+    var n: i64 = 0
+    while n < text.len and text.get(n) >= '0' and text.get(n) <= '9'
+        n += 1
+    n
+
+# `TAG (NAME) = HASH`, from `rest` just past the tag word.
+fn parse_tagged(rest: StrView, opts: @SumOptions, escaped: bool) -> Option<CheckLine>
+    var digest_len: i64 = opts.digest_len
+    var at: i64 = 0
+    if opts.algo.is_b2() and rest.starts_with("-")
+        let digits: i64 = digit_run(rest.skip(1))
+        let bits: i64 = match rest.slice(1, 1 + digits).parse_i64()
+            Some(n) => n
+            None => return None
+        if bits == 0 or bits % BITS_PER_BYTE != 0 or bits > BLAKE2B_MAX_DIGEST * BITS_PER_BYTE
+            return None
+        digest_len = bits / BITS_PER_BYTE
+        at = 1 + digits
+    if at < rest.len and rest.get(at) == ' '
+        at += 1
+    if at >= rest.len or rest.get(at) != '('
+        return None
+    let body: StrView = rest.skip(at + 1)
+    let close: i64 = body.rfind(")")
+    if close >= body.len
+        return None
+    let eq: i64 = skip_blanks(body, close + 1)
+    if eq >= body.len or body.get(eq) != '='
+        return None
+    let hex: StrView = body.skip(skip_blanks(body, eq + 1))
+    if hex.len != digest_len * 2 or hex_prefix_len(hex) != hex.len
+        return None
+    check_line(hex, body.take(close), escaped, digest_len)
+
+# `HASH  NAME`, `HASH *NAME` or `HASH NAME`, as GNU's split_3 reads it.
+fn parse_untagged(
+    text: StrView,
+    opts: @SumOptions,
+    escaped: bool,
+    layout: @&Layout
+) -> Option<CheckLine>
+    var hex_len: i64 = opts.digest_len * 2
+    if opts.algo.is_b2() and not opts.length_given
+        hex_len = hex_prefix_len(text)
+        if hex_len < 2 or hex_len % 2 != 0 or hex_len > BLAKE2B_MAX_DIGEST * 2
+            return None
+    if text.len < hex_len + 2
+        return None
+    let hex: StrView = text.take(hex_len)
+    if hex_prefix_len(hex) != hex_len or not is_blank(text.get(hex_len))
+        return None
+    var at: i64 = hex_len + 1
+    let next: u8 = text.get(at)
+    if text.len - at == 1 or (next != ' ' and next != '*')
+        match *layout
+            ModeChar => return None
+            _ => *layout = Layout.Reversed
+    else
+        match *layout
+            Reversed => pass
+            _ =>
+                *layout = Layout.ModeChar
+                at += 1
+    check_line(hex, text.skip(at), escaped, hex_len / 2)
+
+# One line of a list, without its newline, as a CheckLine; None when it is
+# not one.
+fn parse_check_line(line: StrView, opts: @SumOptions, layout: @&Layout) -> Option<CheckLine>
+    var at: i64 = skip_blanks(line, 0)
+    let escaped: bool = at < line.len and line.get(at) == '\\'
+    if escaped
+        at += 1
+    let rest: StrView = line.skip(at)
+    let tag: StrView = opts.algo.tag()
+    if rest.starts_with(tag)
+        return parse_tagged(rest.skip(tag.len), opts, escaped)
+    parse_untagged(rest, opts, escaped, layout)
+
+# `NAME: {verdict}`, the name escaped as in a sumfile line.
+fn report(out: @&ToolOutput, name: StrView, verdict: StrView)
+    let escape: bool = needs_escape(name)
+    var line: String = string_new()
+    if escape
+        line.push('\\')
+    push_name(@&line, name, escape)
+    format_into(@&line, ": {verdict}\n")
+    out.emit(line.as_view())
+
+fn verify(opts: @SumOptions, entry: @CheckLine, tally: @&Tally, out: @&ToolOutput)
+    let name: StrView = entry.name.as_view()
+    let shows_failures: bool = opts.verbosity.shows_failures()
+    match hash_path(opts.algo, entry.digest_len, name)
+        Ok(hex) =>
+            if hex_matches(hex.as_view(), entry.hex)
+                tally.matched += 1
+                if opts.verbosity.shows_ok()
+                    report(out, name, "OK")
+            else
+                tally.mismatched += 1
+                if shows_failures
+                    report(out, name, "FAILED")
+        Err(e) =>
+            let missing: bool = match e
+                NoEnt => true
+                _ => false
+            if opts.ignore_missing and missing
+                return
+            tally.unreadable += 1
+            file_error(out, opts.algo.tool(), name, e)
+            if shows_failures
+                report(out, name, "FAILED open or read")
+
+# Whether our lowercase `ours` is the digest `theirs` spells in either case.
+fn hex_matches(ours: StrView, theirs: StrView) -> bool
+    if ours.len != theirs.len
+        return false
+    for i in 0..ours.len
+        var b: u8 = theirs.get(i)
+        if b >= 'A' and b <= 'F'
+            b = b - 'A' + 'a'
+        if b != ours.get(i)
+            return false
+    true
+
+fn warn_count(out: @&ToolOutput, tool: StrView, n: i64, one: StrView, many: StrView)
+    if n == 0
+        return
+    let what: StrView = if n == 1 then one else many
+    var line: String = string_new()
+    format_into(@&line, "{tool}: WARNING: {n} {what}\n")
+    out.error(line.as_view())
+
+# GNU's closing warnings for one list; true when the list passed.
+fn summarize(opts: @SumOptions, list: StrView, tally: @Tally, out: @&ToolOutput) -> bool
+    let tool: StrView = opts.algo.tool()
+    let shown: String = quotef(if list.eq(STDIN_PATH) then STDIN_SHOWN else list)
+    var line: String = string_new()
+    if tally.formatted == 0
+        format_into(@&line, "{tool}: {shown.as_view()}: ")
+        line.push_str("no properly formatted checksum lines found\n")
+        out.error(line.as_view())
+    else if opts.verbosity.shows_failures()
+        warn_count(out, tool, tally.misformatted,
+            "line is improperly formatted", "lines are improperly formatted")
+        warn_count(out, tool, tally.unreadable,
+            "listed file could not be read", "listed files could not be read")
+        warn_count(out, tool, tally.mismatched,
+            "computed checksum did NOT match", "computed checksums did NOT match")
+        if opts.ignore_missing and tally.matched == 0
+            line.clear()
+            format_into(@&line, "{tool}: {shown.as_view()}: no file was verified\n")
+            out.error(line.as_view())
+    let clean: bool = tally.mismatched == 0 and tally.unreadable == 0
+    let strict_ok: bool = not opts.strict or tally.misformatted == 0
+    let verified: bool = not opts.ignore_missing or tally.matched > 0
+    tally.formatted > 0 and clean and strict_ok and verified
+
+# Check every line of the list `list`; true when it passed. `layout`
+# carries the untagged form across the lists of one run.
+pub fn check_list(opts: @SumOptions, list: StrView, layout: @&Layout, out: @&ToolOutput) -> bool
+    let text: String = match read_input(list)
+        Ok(t) => t
+        Err(e) =>
+            file_error(out, opts.algo.tool(), list, e)
+            return false
+    var tally: Tally = Tally {
+        formatted: 0, misformatted: 0, unreadable: 0, mismatched: 0, matched: 0
+    }
+    var rest: StrView = text.as_view()
+    var number: i64 = 0
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('\n')
+        var line: StrView = rest.take(end)
+        rest = rest.skip(if end < rest.len then end + 1 else end)
+        number += 1
+        if line.starts_with("#")
+            continue
+        if line.ends_with("\r")
+            line = line.take(line.len - 1)
+        if line.is_empty()
+            continue
+        match parse_check_line(line, opts, layout)
+            Some(entry) =>
+                tally.formatted += 1
+                verify(opts, @entry, @&tally, out)
+            None =>
+                tally.misformatted += 1
+                if opts.verbosity.warns_each_line()
+                    let shown: String = quotef(list)
+                    let tool: StrView = opts.algo.tool()
+                    let tag: StrView = opts.algo.tag()
+                    var warning: String = string_new()
+                    format_into(@&warning, "{tool}: {shown.as_view()}: {number}: ")
+                    format_into(@&warning, "improperly formatted {tag} checksum line\n")
+                    out.error(warning.as_view())
+    summarize(opts, list, @tally, out)

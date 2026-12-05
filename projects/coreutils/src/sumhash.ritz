@@ -1,0 +1,133 @@
+# sumhash: the digests sha256sum, b2sum and md5sum print, from cryptosec,
+# and the names they print them beside, written as GNU writes them.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_open, fd_stdin, O_RDONLY }
+import ritzlib.hex { hex_encode }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import cryptosec.blake2 { Blake2b, Blake2bDigest, Blake2bParams }
+import cryptosec.md5 { Md5 }
+import cryptosec.sha256 { Sha256 }
+import coreutils.quote { shell_quote }
+import coreutils.sumopts { SumAlgo }
+import coreutils.tool { ToolOutput }
+
+# The operand that names standard input.
+pub const STDIN_PATH: StrView = "-"
+# Bytes GNU's quotef leaves unquoted, beside letters and digits.
+const PLAIN_PUNCT: StrView = "%+,-./:=@_"
+
+trait SumHasher
+    fn absorb(self: @&Self, data: [u8])
+    fn hex_digest(self: @Self) -> String
+
+impl SumHasher for Sha256
+    fn absorb(self: @&Sha256, data: [u8])
+        self.update(data)
+
+    fn hex_digest(self: @Sha256) -> String
+        let digest: [32]u8 = self.finish()
+        hex_encode(@digest)
+
+impl SumHasher for Md5
+    fn absorb(self: @&Md5, data: [u8])
+        self.update(data)
+
+    fn hex_digest(self: @Md5) -> String
+        let digest: [16]u8 = self.finish()
+        hex_encode(@digest)
+
+impl SumHasher for Blake2b
+    fn absorb(self: @&Blake2b, data: [u8])
+        self.update(data)
+
+    fn hex_digest(self: @Blake2b) -> String
+        let digest: Blake2bDigest = self.finish()
+        hex_encode(digest.as_slice())
+
+fn digest_fd<H: SumHasher>(hasher: @&H, fd: @Fd) -> Result<String, Errno>
+    var buf: [4096]u8
+    loop
+        let n: i64 = fd.read(@buf)?
+        if n <= 0
+            return Ok(hasher.hex_digest())
+        let all: [u8] = @buf
+        hasher.absorb(all[0..n])
+
+# The lowercase hex digest, `digest_len` bytes long, of what `fd` holds.
+fn hash_fd(algo: SumAlgo, digest_len: i64, fd: @Fd) -> Result<String, Errno>
+    match algo
+        Sha256Sum =>
+            var sha: Sha256 = Sha256.new()
+            digest_fd(@&sha, fd)
+        Md5Sum =>
+            var md: Md5 = Md5.new()
+            digest_fd(@&md, fd)
+        B2Sum =>
+            let defaults: Blake2bParams = Blake2bParams.new()
+            let params: Blake2bParams = defaults.with_digest_len(digest_len)
+            # read_options and the check-line parser keep the length within
+            # 1..64 bytes, the only thing an unkeyed Blake2b refuses.
+            match Blake2b.new(@params)
+                Ok(made) =>
+                    var b2: Blake2b = made
+                    digest_fd(@&b2, fd)
+                Err(_) => Err(Errno.Inval)
+
+# The hex digest of the file `path`, or of standard input for `-`.
+pub fn hash_path(algo: SumAlgo, digest_len: i64, path: StrView) -> Result<String, Errno>
+    if path.eq(STDIN_PATH)
+        let input: Fd = fd_stdin()
+        return hash_fd(algo, digest_len, @input)
+    var fd: Fd = fd_open(path, O_RDONLY, 0)?
+    let result: Result<String, Errno> = hash_fd(algo, digest_len, @fd)
+    match fd.close()
+        Ok(_) => pass
+        Err(_) => pass
+    result
+
+
+# Whether a sumfile line must escape `name`.
+pub fn needs_escape(name: StrView) -> bool
+    for b in name
+        if b == '\\' or b == '\n' or b == '\r'
+            return true
+    false
+
+pub fn push_name(out: @&String, name: StrView, escape: bool)
+    if not escape
+        out.push_str(name)
+        return
+    for b in name
+        if b == '\\'
+            out.push_str("\\\\")
+        else if b == '\n'
+            out.push_str("\\n")
+        else if b == '\r'
+            out.push_str("\\r")
+        else
+            out.push(b)
+
+fn is_plain(b: u8) -> bool
+    let alpha: bool = (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')
+    alpha or (b >= '0' and b <= '9') or PLAIN_PUNCT.find_byte(b) < PLAIN_PUNCT.len
+
+# `name` as GNU's error messages give it: bare when every byte is plain,
+# else shell-quoted.
+pub fn quotef(name: StrView) -> String
+    if name.is_empty()
+        return shell_quote(name)
+    for b in name
+        if not is_plain(b)
+            return shell_quote(name)
+    string_from(name)
+
+# `{tool}: {path}: {why}`, after the output so far.
+pub fn file_error(out: @&ToolOutput, tool: StrView, path: StrView, e: Errno)
+    let shown: String = quotef(path)
+    let why: StrView = e.message()
+    var line: String = string_new()
+    format_into(@&line, "{tool}: {shown.as_view()}: {why}\n")
+    out.error(line.as_view())

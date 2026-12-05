@@ -1,0 +1,94 @@
+# sumfile: sha256sum, b2sum and md5sum, which share GNU's sumfile format.
+#
+# Without -c each input gets one line: `HASH  NAME`, `HASH *NAME` with -b,
+# or `TAG (NAME) = HASH` with --tag. A name holding a backslash, newline or
+# carriage return is written escaped (`\\`, `\n`, `\r`) on a line that
+# starts with a backslash, unless -z ends each line with NUL instead. With
+# -c each operand is a list of such lines: every file it names is hashed
+# and reported `NAME: OK` or `NAME: FAILED`, then GNU's warnings for the
+# list. No operands, and `-`, mean standard input. The hashes are
+# cryptosec's.
+
+import ritzlib.gvec { Vec }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import coreutils.gnu_args { CommandLine, FlagDef, read_flags }
+import coreutils.sumcheck { Layout, check_list }
+import coreutils.sumhash { file_error, hash_path, needs_escape, push_name }
+import coreutils.sumopts {
+    BITS_PER_BYTE, COMMON_FLAGS, Mode, SUM_FLAGS, SumAlgo, SumOptions, SumUsage
+}
+import coreutils.tool {
+    EXIT_FAIL, ToolOutput, help_output, input_paths, print_output, wants_help
+}
+
+fn sum_line(opts: @SumOptions, hex: StrView, name: StrView) -> String
+    let escape: bool = not opts.zero and needs_escape(name)
+    var line: String = string_new()
+    if escape
+        line.push('\\')
+    if opts.tag
+        line.push_str(opts.algo.tag())
+        if opts.digest_len != opts.algo.full_len()
+            let bits: i64 = opts.digest_len * BITS_PER_BYTE
+            format_into(@&line, "-{bits}")
+        line.push_str(" (")
+        push_name(@&line, name, escape)
+        format_into(@&line, ") = {hex}")
+    else
+        line.push_str(hex)
+        line.push(' ')
+        let binary: bool = match opts.mode
+            Binary => true
+            _ => false
+        line.push(if binary then '*' else ' ')
+        push_name(@&line, name, escape)
+    line.push(if opts.zero then 0 else '\n')
+    line
+
+fn hash_inputs(opts: @SumOptions, paths: @Vec<StrView>, out: @&ToolOutput)
+    for i in 0..paths.len()
+        let path: StrView = paths.get(i)
+        match hash_path(opts.algo, opts.digest_len, path)
+            Ok(hex) =>
+                let line: String = sum_line(opts, hex.as_view(), path)
+                out.emit(line.as_view())
+            Err(e) =>
+                file_error(out, opts.algo.tool(), path, e)
+                out.status = EXIT_FAIL
+
+fn sum_with(algo: SumAlgo, args: Span<StrView>, live: bool) -> ToolOutput
+    if wants_help(args)
+        return help_output(algo.usage().as_view())
+    let all: [FlagDef] = @SUM_FLAGS
+    let defs: [FlagDef] = if algo.is_b2() then all else all[0..COMMON_FLAGS]
+    let line: CommandLine = match read_flags(args.from(1), defs)
+        Ok(l) => l
+        Err(e) => return refused(algo, SumUsage.Flags(e))
+    let opts: SumOptions = match algo.options(@line)
+        Ok(o) => o
+        Err(e) => return refused(algo, e)
+    let paths: Vec<StrView> = input_paths(span_from_vec<StrView>(@line.operands), 0)
+    var result: ToolOutput = if live then ToolOutput.live() else ToolOutput.empty()
+    if not opts.check
+        hash_inputs(@opts, @paths, @&result)
+        return result
+    var layout: Layout = Layout.Unknown
+    for i in 0..paths.len()
+        if not check_list(@opts, paths.get(i), @&layout, @&result)
+            result.status = EXIT_FAIL
+    result
+
+fn refused(algo: SumAlgo, why: SumUsage) -> ToolOutput
+    ToolOutput.new(EXIT_FAIL, string_new(), why.describe(algo.tool()))
+
+# `algo`'s program run on `args` (argv, the program name first), its output
+# collected.
+pub fn sum_run(algo: SumAlgo, args: Span<StrView>) -> ToolOutput
+    sum_with(algo, args, false)
+
+# `algo`'s program run on `args`, each line written as it is made, and its
+# exit status: the programs' `main`.
+pub fn sum_stream(algo: SumAlgo, args: Span<StrView>) -> i32
+    print_output(sum_with(algo, args, true))
