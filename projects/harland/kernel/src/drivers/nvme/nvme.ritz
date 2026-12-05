@@ -42,6 +42,16 @@
 # waits on the same wait queue, so a parked command's bounce pages cannot be
 # overwritten.
 #
+# Timeouts. Each command has a wall-clock (TSC) deadline, longer for a
+# Flush. A completion is matched to its command by identifier, never taken
+# as the next one's: one for a command no longer waiting is dropped. A
+# command whose deadline passes may still complete, and move data through
+# the bounce pages, at any time, so its I/O queue pair is reset before
+# anything else uses it: deleting the SQ ends every command on it, the CQ is
+# drained, and both are created again; then the command is tried once more.
+# A queue that cannot be reset, or a controller whose admin command timed
+# out, goes out of service and fails every later command.
+#
 # The block interface speaks 512-byte sectors whatever the namespace's LBA
 # size (AGAST #4088): a request is widened to whole native LBAs, and a write
 # that does not cover them all reads the span first (read-modify-write).
@@ -63,6 +73,8 @@
 # Reference: NVM Express Base Specification 1.4, sections 3 (registers),
 # 4 (queues), 5 (admin commands) and the NVM Command Set (read/write).
 
+import ritzlib.option { Option }
+import ritzlib.result { Result }
 import klog { klog, klog_dec, klog_udec, klog_hex }
 import io { memory_barrier, read_barrier, cpu_pause, interrupts_enabled, sti_hlt }
 import drivers.irq_wait { irq_wait_vector }
@@ -72,6 +84,8 @@ import mm.heap { kalloc, kfree }
 import mm.vmm { vmm_map_mmio, phys_to_virt }
 import mm.pmm { pmm_alloc_page, PAGE_SIZE }
 import arch.x86_64.cpu_map { num_cpus, cpu_apic_ids, cpu_index_of_apic_id }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import sync.spin { SpinLock, SpinGuard, spin_new, spin_lock, spin_unlock }
 
 # Current CPU's Local APIC ID (arch/x86_64/apic.ritz)
 extern fn lapic_id() -> u32
@@ -118,7 +132,9 @@ const NVME_CSTS_CFS: u32 = 0x2
 # Commands
 # ============================================================================
 
+const NVME_ADMIN_DELETE_SQ: u32 = 0x00
 const NVME_ADMIN_CREATE_SQ: u32 = 0x01
+const NVME_ADMIN_DELETE_CQ: u32 = 0x04
 const NVME_ADMIN_CREATE_CQ: u32 = 0x05
 const NVME_ADMIN_IDENTIFY: u32 = 0x06
 # Flush (NVMe base spec, I/O command 00h): every write the controller has
@@ -162,9 +178,27 @@ const NVME_MAX_LBADS: u32 = 12
 # Sectors 1-200 are read and fingerprinted when a namespace comes up.
 const NVME_PROBE_SECTORS: u64 = 200
 
-# Polling budgets (iterations; each one reads device memory or a register).
-const NVME_READY_SPINS: u32 = 20000000
-const NVME_CMD_SPINS: u32 = 20000000
+# Command deadlines, in microseconds of wall-clock (TSC) time. A Flush
+# returns once the media holds every completed write (a host fsync under
+# QEMU), which takes seconds on some drives and longer on a loaded host.
+const NVME_ADMIN_TIMEOUT_US: u64 = 30000000
+const NVME_IO_TIMEOUT_US: u64 = 10000000
+const NVME_FLUSH_TIMEOUT_US: u64 = 60000000
+# CAP.TO (bits 31:24), the longest CSTS.RDY takes to follow CC.EN, counts
+# 500 ms units.
+const NVME_CAP_TO_SHIFT: u32 = 24
+const NVME_CAP_TO_UNIT_US: u64 = 500000
+# Tries of an I/O command whose deadline passes; its queue is reset after
+# each, so a late completion never answers the next command.
+const NVME_IO_TRIES: u32 = 2
+
+# Completion queue entry, dword 3: command identifier (bits 15:0), phase
+# tag (bit 16) and status (bits 31:17: SCT and SC, 0 = success).
+const NVME_CQE_DW3: u64 = 12
+const NVME_CID_MASK: u32 = 0xFFFF
+const NVME_CQE_PHASE_SHIFT: u32 = 16
+const NVME_CQE_STATUS_SHIFT: u32 = 17
+const NVME_CQE_STATUS_MASK: u32 = 0x7FFF
 
 # An interrupt wait gives up after NVME_IRQ_WATCHDOG_ROUNDS runs of the LAPIC
 # watchdog, each NVME_IRQ_WATCHDOG_TICKS of bus clock / 16 (~0.27 s at
@@ -185,20 +219,43 @@ const NVME_MAX_IO_QUEUES: i32 = 16
 # Structures
 # ============================================================================
 
-# One I/O queue pair and the CPU it belongs to (AGAST #4220). The queue, its
-# PRP list and its bounce pages are private to that CPU.
-pub struct NvmeIoQueue
-    qid: u32                # controller queue id, 1 + cpu
-    cpu: u32                # CPU index in the MADT order
-    apic: u32               # APIC ID the CQ's MSI-X entry reaches
+# A submission queue and the completion queue it posts to, as the driver
+# drives them: the admin pair (qid 0) or an I/O pair.
+pub struct NvmeRing
+    qid: u32
     sq: u64                 # SQ base (physical; CPU via phys_to_virt)
     cq: u64                 # CQ base (physical)
     sq_tail: u32
     cq_head: u32
     cq_phase: u32           # phase tag that marks a new CQE
-    next_cid: u32
+    next_cid: u32           # identifier of the next command, 16 bits
+
+# The SQE fields a command sets (NVMe 1.4 section 4.2); the rest are zero.
+struct NvmeCmd
+    opc: u32
+    nsid: u32
+    prp1: u64
+    prp2: u64
+    cdw10: u32
+    cdw11: u32
+    cdw12: u32
+
+# Why an NVMe command did not succeed.
+enum NvmeError
+    Status(u32)             # completed with this nonzero status (SCT and SC)
+    TimedOut                # no completion for its identifier by its deadline
+    Down                    # its queue or controller is out of service
+
+# One I/O queue pair and the CPU it belongs to (AGAST #4220). The queue, its
+# PRP list and its bounce pages are private to that CPU.
+pub struct NvmeIoQueue
+    ring: NvmeRing          # qid 1 + cpu
+    cpu: u32                # CPU index in the MADT order
+    entry: u32              # MSI-X table entry its CQ signals
+    apic: u32               # APIC ID the CQ's MSI-X entry reaches
     vec: u8                 # CPU-local IDT vector for this CQ (0 = polled)
     busy: u8                # a command is in flight on this queue
+    down: bool              # out of service: a reset after a timeout failed
     prp_list: u64           # PRP list page, for transfers over two pages
     bounce: [16]u64         # NVME_BOUNCE_PAGES data pages (physical)
 
@@ -207,12 +264,10 @@ pub struct NvmeController
     bar: u64                # BAR0, mapped through the MMIO window
     db_stride: u64          # Doorbell stride in bytes (4 << CAP.DSTRD)
     depth: u32              # Entries per queue
-    admin_cid: u32          # Next admin command identifier
-    admin_sq: u64           # Admin SQ base (physical; CPU via phys_to_virt)
-    admin_cq: u64           # Admin CQ base (physical)
-    admin_tail: u32
-    admin_head: u32
-    admin_phase: u32
+    ready_timeout_us: u64   # CAP.TO: how long CSTS.RDY may take to follow CC.EN
+    admin: NvmeRing
+    admin_lock: SpinLock    # any CPU's I/O queue reset issues admin commands
+    down: bool              # out of service: an admin command timed out
     admin_vec: u8           # BSP-global IDT vector for the admin CQ
     bsp_apic: u32           # APIC ID the admin CQ's entry targets
     ioq: [16]NvmeIoQueue    # per-CPU I/O queues, one per CPU index
@@ -242,6 +297,9 @@ var nvme_irq_missed: u64 = 0
 # hlts those waits slept in until an interrupt woke the CPU (parked waits do
 # not count: they let another process run instead)
 var nvme_irq_halts: u64 = 0
+# The fault-nvme boot option: the next write is given up on just before its
+# completion arrives (nvme_inject_timeout, nvme_fault_take)
+var nvme_fault_armed: bool = false
 
 # ============================================================================
 # Register and memory access
@@ -282,20 +340,21 @@ fn alloc_zeroed_page() -> u64
         zero_page(p)
     return p
 
-# Wait until (CSTS & mask) == want. Returns 0, or -1 on timeout or fatal status.
-fn nvme_wait_csts(c: *NvmeController, mask: u32, want: u32) -> i32
-    var spins: u32 = 0
-    while spins < NVME_READY_SPINS
+# Wait until (CSTS & mask) == want, for at most CAP.TO. False on a timeout,
+# a fatal status or a controller that has gone (all-ones reads).
+fn nvme_wait_csts(c: *NvmeController, mask: u32, want: u32) -> bool
+    let deadline: u64 = deadline_after_us(c.ready_timeout_us)
+    while true
         let csts: u32 = nvme_r32(c, NVME_REG_CSTS)
         if csts == 0xFFFFFFFF
-            return -1
+            return false
         if (csts & mask) == want
-            return 0
+            return true
         if want != 0 and (csts & NVME_CSTS_CFS) != 0
-            return -1
+            return false
+        if deadline_passed(deadline)
+            return false
         cpu_pause()
-        spins = spins + 1
-    return -1
 
 # ============================================================================
 # Interrupt wait
@@ -356,144 +415,236 @@ fn nvme_ioq_index_for_apic(c: *NvmeController, apic: u32) -> i32
         i = i + 1
     return -1
 
-# One command on the admin queue, polled. Returns 0 on success, the NVMe
-# status (positive) on a command error, or -1 on timeout.
-fn nvme_admin_cmd(c: *NvmeController, opc: u32, nsid: u32, prp1: u64, prp2: u64, cdw10: u32, cdw11: u32, cdw12: u32) -> i32
-    let cid: u32 = (*c).admin_cid & 0xFFFF
-    (*c).admin_cid = (*c).admin_cid + 1
-    if (*c).admin_cid > 0xFFFF
-        (*c).admin_cid = 0
+# A command with no data: `opc` on queue id `qid` (CDW10), as the queue
+# create and delete commands take it.
+fn nvme_cmd(opc: u32, cdw10: u32, cdw11: u32, prp1: u64) -> NvmeCmd
+    NvmeCmd { opc: opc, nsid: 0, prp1: prp1, prp2: 0, cdw10: cdw10, cdw11: cdw11, cdw12: 0 }
 
-    let sqe: u64 = (*c).admin_sq + ((*c).admin_tail as u64) * NVME_SQE_SIZE
+# Write `cmd` into r's next SQ slot under the next command identifier and
+# ring the SQ doorbell. Returns the identifier.
+fn nvme_submit(c: *NvmeController, r: *NvmeRing, cmd: @NvmeCmd) -> u32
+    let cid: u32 = r.next_cid
+    r.next_cid = (cid + 1) & NVME_CID_MASK
+    let sqe: u64 = r.sq + (r.sq_tail as u64) * NVME_SQE_SIZE
     var i: u64 = 0
     while i < NVME_SQE_SIZE
         mem_w32(sqe + i, 0)
         i = i + 4
-    mem_w32(sqe + 0, opc | (cid << 16))
-    mem_w32(sqe + 4, nsid)
-    mem_w32(sqe + 24, (prp1 & 0xFFFFFFFF) as u32)
-    mem_w32(sqe + 28, (prp1 >> 32) as u32)
-    mem_w32(sqe + 32, (prp2 & 0xFFFFFFFF) as u32)
-    mem_w32(sqe + 36, (prp2 >> 32) as u32)
-    mem_w32(sqe + 40, cdw10)
-    mem_w32(sqe + 44, cdw11)
-    mem_w32(sqe + 48, cdw12)
+    mem_w32(sqe + 0, cmd.opc | (cid << 16))
+    mem_w32(sqe + 4, cmd.nsid)
+    mem_w32(sqe + 24, (cmd.prp1 & 0xFFFFFFFF) as u32)
+    mem_w32(sqe + 28, (cmd.prp1 >> 32) as u32)
+    mem_w32(sqe + 32, (cmd.prp2 & 0xFFFFFFFF) as u32)
+    mem_w32(sqe + 36, (cmd.prp2 >> 32) as u32)
+    mem_w32(sqe + 40, cmd.cdw10)
+    mem_w32(sqe + 44, cmd.cdw11)
+    mem_w32(sqe + 48, cmd.cdw12)
+    r.sq_tail = r.sq_tail + 1
+    if r.sq_tail >= (*c).depth
+        r.sq_tail = 0
+    nvme_doorbell(c, r.qid, 0, r.sq_tail)
+    cid
 
-    (*c).admin_tail = (*c).admin_tail + 1
-    if (*c).admin_tail >= (*c).depth
-        (*c).admin_tail = 0
-    nvme_doorbell(c, NVME_ADMIN_Q as u32, 0, (*c).admin_tail)
+# Dword 3 of the CQE at r's head, if the controller has posted one there
+# (its phase tag is the ring's current phase).
+fn nvme_peek(r: *NvmeRing) -> Option<u32>
+    let dw3: u32 = mem_r32(r.cq + (r.cq_head as u64) * NVME_CQE_SIZE + NVME_CQE_DW3)
+    if ((dw3 >> NVME_CQE_PHASE_SHIFT) & 1) != r.cq_phase
+        return None
+    read_barrier()
+    Some(dw3)
 
-    var spins: u32 = 0
-    while spins < NVME_CMD_SPINS
-        let cqe: u64 = (*c).admin_cq + ((*c).admin_head as u64) * NVME_CQE_SIZE
-        let dw3: u32 = mem_r32(cqe + 12)
-        if ((dw3 >> 16) & 1) == (*c).admin_phase
-            read_barrier()
-            (*c).admin_head = (*c).admin_head + 1
-            if (*c).admin_head >= (*c).depth
-                (*c).admin_head = 0
-                (*c).admin_phase = (*c).admin_phase ^ 1
-            nvme_doorbell(c, NVME_ADMIN_Q as u32, 1, (*c).admin_head)
-            let status: u32 = (dw3 >> 17) & 0x7FFF
-            if (dw3 & 0xFFFF) != cid
-                klog("[nvme] completion for cid ")
-                klog_dec((dw3 & 0xFFFF) as i64)
-                klog(", expected ")
-                klog_dec(cid as i64)
-                klog("\n")
-                return -1
-            if status != 0
-                klog("[nvme] command 0x")
-                klog_hex(opc as u64)
-                klog(" failed, status 0x")
-                klog_hex(status as u64)
-                klog("\n")
-                return status as i32
-            return 0
-        cpu_pause()
-        spins = spins + 1
+# Hand the CQE at r's head back to the controller.
+fn nvme_consume(c: *NvmeController, r: *NvmeRing)
+    r.cq_head = r.cq_head + 1
+    if r.cq_head >= (*c).depth
+        r.cq_head = 0
+        r.cq_phase = r.cq_phase ^ 1
+    nvme_doorbell(c, r.qid, 1, r.cq_head)
 
+# Consume the CQE at r's head, which answers no command still waiting: one
+# given up on, whose completion came late.
+fn nvme_drop(c: *NvmeController, r: *NvmeRing, dw3: u32)
+    nvme_consume(c, r)
+    klog("[nvme] ")
+    nvme_print_serial(c)
+    klog(" queue ")
+    klog_dec(r.qid as i64)
+    klog(": dropped the completion of cid ")
+    klog_dec((dw3 & NVME_CID_MASK) as i64)
+    klog(", no longer outstanding\n")
+
+# Consume the CQE at r's head, `cmd`'s completion, whose dword 3 is `dw3`:
+# Ok, or the status it failed with.
+fn nvme_complete(c: *NvmeController, r: *NvmeRing, dw3: u32, cmd: @NvmeCmd) -> Result<(), NvmeError>
+    nvme_consume(c, r)
+    let status: u32 = (dw3 >> NVME_CQE_STATUS_SHIFT) & NVME_CQE_STATUS_MASK
+    if status == 0
+        return Ok(())
     klog("[nvme] command 0x")
-    klog_hex(opc as u64)
-    klog(" timed out\n")
-    return -1
+    klog_hex(cmd.opc as u64)
+    klog(" failed, status 0x")
+    klog_hex(status as u64)
+    klog("\n")
+    Err(NvmeError.Status(status))
 
-# One command on CPU index `qi`'s I/O queue. In MSI-X mode, with interrupts
-# deliverable here, the queue's vector firing is the completion signal; its
-# count is sampled before the doorbell, so the interrupt cannot slip past
-# unseen. Returns 0, the NVMe status (positive), or -1.
-fn nvme_io_cmd(c: *NvmeController, qi: i32, opc: u32, nsid: u32, prp1: u64, prp2: u64, cdw10: u32, cdw11: u32, cdw12: u32) -> i32
+# Wait until `deadline` (a TSC value) for the completion of command `cid`,
+# `cmd`, on r. Completions are matched by identifier: one for any other
+# command is the late answer to a command already given up on, so it is
+# dropped, never taken as this one's. `give_up` is the fault-nvme hook:
+# report a timeout on seeing this command's completion, and leave it posted
+# as a late one.
+fn nvme_reap(c: *NvmeController, r: *NvmeRing, cid: u32, cmd: @NvmeCmd, deadline: u64,
+             give_up: bool) -> Result<(), NvmeError>
+    while true
+        match nvme_peek(r)
+            Some(dw3) =>
+                if (dw3 & NVME_CID_MASK) != cid
+                    nvme_drop(c, r, dw3)
+                else if not give_up
+                    return nvme_complete(c, r, dw3, cmd)
+                else
+                    klog("[nvme] fault-nvme: gave up on cid ")
+                    klog_dec(cid as i64)
+                    klog(" just before its completion\n")
+                    break
+            None =>
+                if deadline_passed(deadline)
+                    break
+                cpu_pause()
+    klog("[nvme] command 0x")
+    klog_hex(cmd.opc as u64)
+    klog(" timed out (cid ")
+    klog_dec(cid as i64)
+    klog(")\n")
+    Err(NvmeError.TimedOut)
+
+fn nvme_timed_out(r: @Result<(), NvmeError>) -> bool
+    match r.err()
+        Some(e) =>
+            match e
+                NvmeError.TimedOut => true
+                _ => false
+        None => false
+
+# One command on the admin queue, polled, under the admin lock (an I/O
+# queue reset on any CPU issues admin commands). An admin command that times
+# out takes the controller out of service: only a controller reset can
+# resynchronise the admin queue, and until then a late completion there
+# could answer a later command.
+fn nvme_admin_cmd(c: *NvmeController, cmd: NvmeCmd) -> Result<(), NvmeError>
+    if c.down
+        return Err(NvmeError.Down)
+    let guard: SpinGuard = spin_lock(@(*c).admin_lock)
+    let cid: u32 = nvme_submit(c, @(*c).admin, @cmd)
+    let deadline: u64 = deadline_after_us(NVME_ADMIN_TIMEOUT_US)
+    let r: Result<(), NvmeError> = nvme_reap(c, @(*c).admin, cid, @cmd, deadline, false)
+    if nvme_timed_out(@r)
+        (*c).down = true
+        klog("[nvme] ")
+        nvme_print_serial(c)
+        klog(": admin queue out of sync; controller out of service\n")
+    spin_unlock(@(*c).admin_lock, guard)
+    r
+
+# The fault-nvme hook: true once, for the first write after it is armed.
+fn nvme_fault_take(opc: u32) -> bool
+    if not nvme_fault_armed or opc != NVME_CMD_WRITE
+        return false
+    nvme_fault_armed = false
+    true
+
+fn nvme_io_timeout_us(opc: u32) -> u64
+    if opc == NVME_CMD_FLUSH
+        return NVME_FLUSH_TIMEOUT_US
+    NVME_IO_TIMEOUT_US
+
+# One try of `cmd` on CPU index `qi`'s I/O queue. In MSI-X mode, with
+# interrupts deliverable here, the queue's vector firing is the completion
+# signal; its count is sampled before the doorbell, so the interrupt cannot
+# slip past unseen.
+fn nvme_io_try(c: *NvmeController, qi: i32, cmd: @NvmeCmd) -> Result<(), NvmeError>
     let q: *NvmeIoQueue = @(*c).ioq[qi]
-    let cid: u32 = (*q).next_cid & 0xFFFF
-    (*q).next_cid = (*q).next_cid + 1
-    if (*q).next_cid > 0xFFFF
-        (*q).next_cid = 0
-
-    let sqe: u64 = (*q).sq + ((*q).sq_tail as u64) * NVME_SQE_SIZE
-    var i: u64 = 0
-    while i < NVME_SQE_SIZE
-        mem_w32(sqe + i, 0)
-        i = i + 4
-    mem_w32(sqe + 0, opc | (cid << 16))
-    mem_w32(sqe + 4, nsid)
-    mem_w32(sqe + 24, (prp1 & 0xFFFFFFFF) as u32)
-    mem_w32(sqe + 28, (prp1 >> 32) as u32)
-    mem_w32(sqe + 32, (prp2 & 0xFFFFFFFF) as u32)
-    mem_w32(sqe + 36, (prp2 >> 32) as u32)
-    mem_w32(sqe + 40, cdw10)
-    mem_w32(sqe + 44, cdw11)
-    mem_w32(sqe + 48, cdw12)
-
-    (*q).sq_tail = (*q).sq_tail + 1
-    if (*q).sq_tail >= (*c).depth
-        (*q).sq_tail = 0
-
-    let vec: u8 = (*q).vec
+    let deadline: u64 = deadline_after_us(nvme_io_timeout_us(cmd.opc))
+    let vec: u8 = q.vec
     var irq_wait: bool = false
     var irqs: u64 = 0
     if vec != 0 and interrupts_enabled()
-        if lapic_id() == (*q).apic
+        if lapic_id() == q.apic
             irq_wait = true
             irqs = msix_vector_count(vec)
-    nvme_doorbell(c, (*q).qid, 0, (*q).sq_tail)
+    let cid: u32 = nvme_submit(c, @(*q).ring, cmd)
     if irq_wait
         nvme_wait_irq(vec, irqs)
+    nvme_reap(c, @(*q).ring, cid, cmd, deadline, nvme_fault_take(cmd.opc))
 
-    var spins: u32 = 0
-    while spins < NVME_CMD_SPINS
-        let cqe: u64 = (*q).cq + ((*q).cq_head as u64) * NVME_CQE_SIZE
-        let dw3: u32 = mem_r32(cqe + 12)
-        if ((dw3 >> 16) & 1) == (*q).cq_phase
-            read_barrier()
-            (*q).cq_head = (*q).cq_head + 1
-            if (*q).cq_head >= (*c).depth
-                (*q).cq_head = 0
-                (*q).cq_phase = (*q).cq_phase ^ 1
-            nvme_doorbell(c, (*q).qid, 1, (*q).cq_head)
-            let status: u32 = (dw3 >> 17) & 0x7FFF
-            if (dw3 & 0xFFFF) != cid
-                klog("[nvme] completion for cid ")
-                klog_dec((dw3 & 0xFFFF) as i64)
-                klog(", expected ")
-                klog_dec(cid as i64)
-                klog("\n")
-                return -1
-            if status != 0
-                klog("[nvme] command 0x")
-                klog_hex(opc as u64)
-                klog(" failed, status 0x")
-                klog_hex(status as u64)
-                klog("\n")
-                return status as i32
-            return 0
-        cpu_pause()
-        spins = spins + 1
+# Create q's CQ and SQ on the controller, empty, on q's pages: the CQ on
+# MSI-X entry q.entry with interrupts on, both physically contiguous.
+fn nvme_create_rings(c: *NvmeController, q: *NvmeIoQueue) -> Result<(), NvmeError>
+    zero_page(q.ring.cq)
+    (*q).ring.sq_tail = 0
+    (*q).ring.cq_head = 0
+    (*q).ring.cq_phase = 1
+    let qid: u32 = q.ring.qid
+    let qsize: u32 = ((*c).depth - 1) << 16
+    let cq_flags: u32 = (q.entry << 16) | NVME_CQ_IEN | NVME_CQ_PC
+    nvme_admin_cmd(c, nvme_cmd(NVME_ADMIN_CREATE_CQ, qsize | qid, cq_flags, q.ring.cq))?
+    # Create SQ: CDW11 bits 31:16 are the CQID, bits 15:0 the SQ flags (PC).
+    let sq_flags: u32 = (qid << 16) | NVME_CQ_PC
+    nvme_admin_cmd(c, nvme_cmd(NVME_ADMIN_CREATE_SQ, qsize | qid, sq_flags, q.ring.sq))
 
-    klog("[nvme] command 0x")
-    klog_hex(opc as u64)
-    klog(" timed out\n")
-    return -1
+# Delete q's SQ, which ends every command on it: the controller completes
+# or aborts each before the delete completes, so none of them moves data
+# afterwards. Then drop what that left in the CQ and create both again.
+fn nvme_recreate_rings(c: *NvmeController, q: *NvmeIoQueue) -> Result<(), NvmeError>
+    let qid: u32 = q.ring.qid
+    nvme_admin_cmd(c, nvme_cmd(NVME_ADMIN_DELETE_SQ, qid, 0, 0))?
+    var n: u32 = 0
+    while n < (*c).depth
+        match nvme_peek(@(*q).ring)
+            Some(dw3) => nvme_drop(c, @(*q).ring, dw3)
+            None => break
+        n = n + 1
+    nvme_admin_cmd(c, nvme_cmd(NVME_ADMIN_DELETE_CQ, qid, 0, 0))?
+    nvme_create_rings(c, q)
+
+# Reset CPU index `qi`'s I/O queue after a command on it timed out. A queue
+# that cannot be reset goes out of service: with a command of unknown fate
+# on it, its next completion could answer the wrong command.
+fn nvme_reset_io_queue(c: *NvmeController, qi: i32, retrying: bool) -> Result<(), NvmeError>
+    let q: *NvmeIoQueue = @(*c).ioq[qi]
+    let r: Result<(), NvmeError> = nvme_recreate_rings(c, q)
+    klog("[nvme] ")
+    nvme_print_serial(c)
+    klog(" I/O queue ")
+    klog_dec(q.ring.qid as i64)
+    if r.is_err()
+        (*q).down = true
+        klog(": reset after a timeout failed; queue out of service\n")
+    else if retrying
+        klog(": reset after a timeout, retrying\n")
+    else
+        klog(": reset after a timeout\n")
+    r
+
+# `cmd` on CPU index `qi`'s I/O queue, which the caller holds (nvme_q_lock).
+# A command whose deadline passes may still complete, and move its data,
+# at any time, so its queue is reset before anything else uses it, and the
+# command is tried again: a read, a write or a flush done twice is done
+# once. An error is the last try's.
+fn nvme_io_cmd(c: *NvmeController, qi: i32, cmd: NvmeCmd) -> Result<(), NvmeError>
+    var tries: u32 = 0
+    while true
+        if (*c).ioq[qi].down or c.down
+            return Err(NvmeError.Down)
+        let r: Result<(), NvmeError> = nvme_io_try(c, qi, @cmd)
+        if not nvme_timed_out(@r)
+            return r
+        tries = tries + 1
+        let retrying: bool = tries < NVME_IO_TRIES
+        nvme_reset_io_queue(c, qi, retrying)?
+        if not retrying
+            return r
 
 # ============================================================================
 # Controller bring-up
@@ -511,39 +662,30 @@ fn nvme_fail(c: *NvmeController, what: StrView) -> *NvmeController
     return 0 as *NvmeController
 
 # Set up CPU index `cpu`'s I/O queue pair (qid 1 + cpu) on MSI-X table entry
-# `entry`, physically contiguous, interrupts on. Returns 0, or -1 when the
-# pages are gone.
-fn nvme_create_io_queue(c: *NvmeController, cpu: i32, entry: u32) -> i32
+# `entry`, physically contiguous, interrupts on. False when the pages are
+# gone or the controller refused it.
+fn nvme_create_io_queue(c: *NvmeController, cpu: i32, entry: u32) -> bool
     let q: *NvmeIoQueue = @(*c).ioq[cpu]
-    (*q).qid = (1 + cpu) as u32
+    (*q).ring.qid = (1 + cpu) as u32
+    (*q).ring.next_cid = 0
     (*q).cpu = cpu as u32
+    (*q).entry = entry
     (*q).apic = 0
     (*q).vec = 0
     (*q).busy = 0
-    (*q).next_cid = 0
-    (*q).sq = alloc_zeroed_page()
-    (*q).cq = alloc_zeroed_page()
+    (*q).down = false
+    (*q).ring.sq = alloc_zeroed_page()
+    (*q).ring.cq = alloc_zeroed_page()
     (*q).prp_list = alloc_zeroed_page()
-    if (*q).sq == 0 or (*q).cq == 0 or (*q).prp_list == 0
-        return -1
+    if q.ring.sq == 0 or q.ring.cq == 0 or q.prp_list == 0
+        return false
     var b: i32 = 0
     while b < NVME_BOUNCE_PAGES as i32
         (*q).bounce[b] = alloc_zeroed_page()
         if (*q).bounce[b] == 0
-            return -1
+            return false
         b = b + 1
-    (*q).sq_tail = 0
-    (*q).cq_head = 0
-    (*q).cq_phase = 1
-
-    let qsize: u32 = ((*c).depth - 1) << 16
-    let cq_flags: u32 = (entry << 16) | NVME_CQ_IEN | NVME_CQ_PC
-    if nvme_admin_cmd(c, NVME_ADMIN_CREATE_CQ, 0, (*q).cq, 0, qsize | (*q).qid, cq_flags, 0) != 0
-        return -1
-    # Create SQ: CDW11 bits 31:16 are the CQID, bits 15:0 the SQ flags (PC).
-    if nvme_admin_cmd(c, NVME_ADMIN_CREATE_SQ, 0, (*q).sq, 0, qsize | (*q).qid, ((*q).qid << 16) | NVME_CQ_PC, 0) != 0
-        return -1
-    return 0
+    nvme_create_rings(c, q).is_ok()
 
 fn nvme_init_controller(pci: *PciDevice) -> *NvmeController
     let bar_phys: u64 = (*pci).bar[0]
@@ -572,7 +714,10 @@ fn nvme_init_controller(pci: *PciDevice) -> *NvmeController
         return c
     (*c).pci = pci
     (*c).bar = bar
-    (*c).admin_cid = 0
+    (*c).admin.qid = NVME_ADMIN_Q as u32
+    (*c).admin.next_cid = 0
+    (*c).admin_lock = spin_new()
+    (*c).down = false
     (*c).admin_vec = 0
     (*c).bsp_apic = 0
     (*c).ioq_count = 0
@@ -593,37 +738,42 @@ fn nvme_init_controller(pci: *PciDevice) -> *NvmeController
     let mqes: u32 = (cap_lo & 0xFFFF) + 1
     if mqes < (*c).depth
         (*c).depth = mqes
+    var cap_to: u64 = ((cap_lo >> NVME_CAP_TO_SHIFT) & 0xFF) as u64
+    if cap_to == 0
+        cap_to = 1
+    (*c).ready_timeout_us = cap_to * NVME_CAP_TO_UNIT_US
 
     # Reset: clear CC.EN and wait for CSTS.RDY to drop.
     let cc: u32 = nvme_r32(c, NVME_REG_CC)
     if (cc & NVME_CC_EN) != 0
         nvme_w32(c, NVME_REG_CC, cc & 0xFFFFFFFE)
-    if nvme_wait_csts(c, NVME_CSTS_RDY, 0) != 0
+    if not nvme_wait_csts(c, NVME_CSTS_RDY, 0)
         return nvme_fail(c, "reset timed out")
 
-    (*c).admin_sq = alloc_zeroed_page()
-    (*c).admin_cq = alloc_zeroed_page()
+    (*c).admin.sq = alloc_zeroed_page()
+    (*c).admin.cq = alloc_zeroed_page()
     (*c).buf = alloc_zeroed_page()
-    if (*c).admin_sq == 0 or (*c).admin_cq == 0 or (*c).buf == 0
+    if c.admin.sq == 0 or c.admin.cq == 0 or c.buf == 0
         return nvme_fail(c, "out of pages")
-    (*c).admin_tail = 0
-    (*c).admin_head = 0
-    (*c).admin_phase = 1
+    (*c).admin.sq_tail = 0
+    (*c).admin.cq_head = 0
+    (*c).admin.cq_phase = 1
 
     # Admin queue, then enable: NVM command set, 4 KiB pages, 64/16-byte entries.
     # INTMS masks pin-based interrupts while we poll (MSI-X ignores it).
     nvme_w32(c, NVME_REG_INTMS, 0xFFFFFFFF)
     nvme_w32(c, NVME_REG_AQA, (((*c).depth - 1) << 16) | ((*c).depth - 1))
-    nvme_w64(c, NVME_REG_ASQ_LO, (*c).admin_sq)
-    nvme_w64(c, NVME_REG_ACQ_LO, (*c).admin_cq)
+    nvme_w64(c, NVME_REG_ASQ_LO, c.admin.sq)
+    nvme_w64(c, NVME_REG_ACQ_LO, c.admin.cq)
     memory_barrier()
     nvme_w32(c, NVME_REG_CC, NVME_CC_EN | NVME_CC_IOSQES_64 | NVME_CC_IOCQES_16)
-    if nvme_wait_csts(c, NVME_CSTS_RDY, NVME_CSTS_RDY) != 0
+    if not nvme_wait_csts(c, NVME_CSTS_RDY, NVME_CSTS_RDY)
         return nvme_fail(c, "enable timed out")
 
     # Identify Controller: serial number (bytes 4-23), MDTS (byte 77), NN
     # (bytes 516-519).
-    if nvme_admin_cmd(c, NVME_ADMIN_IDENTIFY, 0, (*c).buf, 0, NVME_CNS_CONTROLLER, 0, 0) != 0
+    let identify: NvmeCmd = nvme_cmd(NVME_ADMIN_IDENTIFY, NVME_CNS_CONTROLLER, 0, c.buf)
+    if nvme_admin_cmd(c, identify).is_err()
         return nvme_fail(c, "identify controller")
     var i: u32 = 0
     while i < 20
@@ -647,7 +797,7 @@ fn nvme_init_controller(pci: *PciDevice) -> *NvmeController
     var io_entry: u32 = 0
     if nvme_msix_table_on(c) == 0
         io_entry = NVME_MSIX_IO_ENTRY as u32
-    if nvme_create_io_queue(c, 0, io_entry) != 0
+    if not nvme_create_io_queue(c, 0, io_entry)
         return nvme_fail(c, "create I/O queue")
     (*c).ioq_count = 1
 
@@ -724,7 +874,9 @@ fn nvme_announce(ns: *NvmeNamespace)
 fn nvme_scan_namespaces(c: *NvmeController)
     var nsid: u32 = 1
     while nsid <= (*c).nn and nsid <= MAX_NSID_SCAN and nvme_ns_count < MAX_NVME_NAMESPACES
-        if nvme_admin_cmd(c, NVME_ADMIN_IDENTIFY, nsid, (*c).buf, 0, NVME_CNS_NAMESPACE, 0, 0) == 0
+        var identify: NvmeCmd = nvme_cmd(NVME_ADMIN_IDENTIFY, NVME_CNS_NAMESPACE, 0, c.buf)
+        identify.nsid = nsid
+        if nvme_admin_cmd(c, identify).is_ok()
             # NSZE (bytes 0-7, in LBAs); FLBAS (byte 26) picks an LBA format
             # at 128 + 4n, whose LBADS (bits 23:16) is log2 of the LBA size.
             let nsze: u64 = *((phys_to_virt((*c).buf)) as *u64)
@@ -785,7 +937,8 @@ pub fn nvme_ns_sectors(ns: *NvmeNamespace) -> u64
 # offset `off` of queue `qi`'s bounce pages (off + bytes <= max_pages *
 # PAGE_SIZE). PRP1 is the first page plus the offset; PRP2 is the second
 # page, or the PRP list of every page after the first.
-fn nvme_io(c: *NvmeController, qi: i32, opc: u32, nsid: u32, off: u64, bytes: u64, lba: u64, nlb: u32) -> i32
+fn nvme_io(c: *NvmeController, qi: i32, opc: u32, nsid: u32, off: u64, bytes: u64, lba: u64,
+           nlb: u32) -> Result<(), NvmeError>
     let q: *NvmeIoQueue = @(*c).ioq[qi]
     let first: u64 = off / PAGE_SIZE
     let last: u64 = (off + bytes - 1) / PAGE_SIZE
@@ -799,7 +952,10 @@ fn nvme_io(c: *NvmeController, qi: i32, opc: u32, nsid: u32, off: u64, bytes: u6
             *((phys_to_virt((*q).prp_list) + (k - first - 1) * 8) as *u64) = (*q).bounce[k as i32]
             k = k + 1
         prp2 = (*q).prp_list
-    return nvme_io_cmd(c, qi, opc, nsid, prp1, prp2, (lba & 0xFFFFFFFF) as u32, (lba >> 32) as u32, nlb - 1)
+    let cmd: NvmeCmd = NvmeCmd { opc: opc, nsid: nsid, prp1: prp1, prp2: prp2,
+                                 cdw10: (lba & 0xFFFFFFFF) as u32, cdw11: (lba >> 32) as u32,
+                                 cdw12: nlb - 1 }
+    nvme_io_cmd(c, qi, cmd)
 
 # Copy `len` bytes between `user` and byte offset `off` of queue `qi`'s
 # bounce pages, which are not contiguous: into the bounce pages when
@@ -830,7 +986,9 @@ fn nvme_bounce_copy(c: *NvmeController, qi: i32, off: u64, user: *u8, len: u64, 
 # CPU's bounce pages. Each command covers whole native LBAs, at most
 # max_pages pages; the wanted sectors start `head` bytes into its first LBA.
 # A write that leaves part of its first or last LBA uncovered reads the span
-# first and writes the sectors over it (read-modify-write). The CPU's queue
+# first and writes the sectors over it (read-modify-write); only a read that
+# completed without error, for its own command, fills the bounce pages the
+# write sends back, so a failed read fails the write. The CPU's queue
 # is locked for the whole transfer, so a parked transfer's bounce pages
 # survive. Returns 0, or a negative error.
 fn nvme_ns_rw(ns: *NvmeNamespace, sector: u64, count: u32, buf: *u8, write: bool) -> i32
@@ -865,11 +1023,11 @@ fn nvme_ns_rw(ns: *NvmeNamespace, sector: u64, count: u32, buf: *u8, write: bool
         let user: *u8 = buf + (done * SECTOR_SIZE) as i64
         if write
             if span != bytes
-                if nvme_io(c, qi, NVME_CMD_READ, (*ns).nsid, 0, span, lba, nlb) != 0
+                if nvme_io(c, qi, NVME_CMD_READ, (*ns).nsid, 0, span, lba, nlb).is_err()
                     rc = -5
                     break
             nvme_bounce_copy(c, qi, head, user, bytes, true)
-        if nvme_io(c, qi, opc, (*ns).nsid, 0, span, lba, nlb) != 0
+        if nvme_io(c, qi, opc, (*ns).nsid, 0, span, lba, nlb).is_err()
             rc = -5
             break
         if not write
@@ -899,7 +1057,9 @@ pub fn nvme_ns_flush(ns: *NvmeNamespace) -> i32
     let q: *NvmeIoQueue = @(*c).ioq[qi]
     nvme_q_lock(q)
     var rc: i32 = 0
-    if nvme_io_cmd(c, qi, NVME_CMD_FLUSH, (*ns).nsid, 0, 0, 0, 0, 0) != 0
+    var flush: NvmeCmd = nvme_cmd(NVME_CMD_FLUSH, 0, 0, 0)
+    flush.nsid = (*ns).nsid
+    if nvme_io_cmd(c, qi, flush).is_err()
         rc = -5
     nvme_q_unlock(q)
     return rc
@@ -964,7 +1124,7 @@ fn nvme_setup_msix(c: *NvmeController) -> i32
         if (*c).msix.table_size <= entry
             break
         if cpu > 0
-            if nvme_create_io_queue(c, cpu, entry as u32) != 0
+            if not nvme_create_io_queue(c, cpu, entry as u32)
                 queue_fail = cpu
                 break
             (*c).ioq_count = cpu + 1
@@ -1089,6 +1249,14 @@ pub fn nvme_ap_probe() -> i32
     klog_dec(apic as i64)
     klog(": no MSI-X I/O queue\n")
     return -1
+
+# The fault-nvme boot option: when `armed`, the driver gives up on the next
+# write as timed out just as its completion arrives, so the boot test sees
+# the driver recover from a timeout. Call before nvme_probe.
+pub fn nvme_inject_timeout(armed: bool)
+    nvme_fault_armed = armed
+    if armed
+        klog("[nvme] fault-nvme set: the first write times out\n")
 
 # MSI-X interrupts delivered by every NVMe controller so far
 pub fn nvme_irq_count() -> u64

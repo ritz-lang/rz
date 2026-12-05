@@ -111,9 +111,10 @@ MAIN_SLOC_BEFORE = 595
 # itself is boot_line.ritz); #5468: the boot-stick crash test adds its two
 # (the import and kernel_tail's crash-usb call after the seat handoff); the
 # SIMD bring-up adds its two (the simd import and the boot call after the
-# virtual memory is up, before SMP); the cap holds the rest of main.ritz at
-# 381.
-MAIN_SLOC_AFTER_MAX = 393
+# virtual memory is up, before SMP); #5898: the fault-nvme boot option adds
+# its two (the nvme import and the arm call before the block devices come
+# up); the cap holds the rest of main.ritz at 381.
+MAIN_SLOC_AFTER_MAX = 395
 
 
 def _code(path):
