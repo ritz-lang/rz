@@ -138,8 +138,9 @@ text(hit.label()).grow(1).tone(Tone.Strong)
 
 ### 4.3 Children are an indented block (language feature L1)
 
-An indented block under a call whose type implements `Children<C>` supplies
-that node's children, one per expression line:
+An indented block under a call whose type has `add_child(self: @&T, child: C)`
+(`Children<C>` once generic traits land, L3) supplies that node's children, one
+per expression line (LANGUAGE_SPEC §7.12):
 
 ```ritz
 column()
@@ -152,7 +153,7 @@ column()
 ```
 
 The block is ordinary Ritz. `let`, `if` and `for` work in it, and each
-expression statement of type `C` becomes the next child:
+expression statement becomes the next child:
 
 ```ritz
 column()
@@ -559,8 +560,11 @@ section each:
 | L3 | **A generic trait** `App<M>` with `view`/`update`, if `impl Trait<T> for S` is not already supported in both compilers. | The runner is generic over the app and its message type. | I3 |
 | R1 | `ritzlib` `f32` helpers the layout math needs (`min`, `max`, `clamp`, `round`, `floor`), if missing. | Layout is float math in logical px. | I1 |
 
-L2 and L3 get confirmed against the spec while L1 is designed. Each that
-turns out to exist already is dropped from the list.
+L1 is LANGUAGE_SPEC §7.12, in both compilers. L2, L3 and R1 were checked
+against the spec and both compilers while L1 was built, and none exists yet:
+L2 is AGAST #5760 (ritz0 refuses it; ritz1 miscompiles it), L3 is #5761 (no
+generic traits in either parser) and R1 is #5762 (ritzlib has only `f64`
+`floor`/`round`, and no `min`/`max`/`clamp`).
 
 ## 11. What happens to the existing Iris code
 

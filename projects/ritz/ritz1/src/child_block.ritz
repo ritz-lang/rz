@@ -1,0 +1,144 @@
+# ritz1/src/child_block.ritz - the trailing child block (LANGUAGE_SPEC §7.12)
+#
+# An expression statement followed by a deeper-indented block:
+#
+#     column()                    var __children_L_C = column().gap(1)
+#         .gap(1)           =>    __children_L_C.add_child(text(a))
+#         text(a)                 __children_L_C
+#
+# The block's leading `.` lines continue the expression's postfix chain.
+# Each expression statement after them, and each one in the bodies of an
+# `if` or a loop among them, becomes an `add_child` call on a `var` holding
+# the node, and the statement ends with the node as its value.  The
+# statements are spliced into the enclosing block, not a scope of their own,
+# so the node is that block's value when the child block is its last
+# statement.  ritz0's _parse_child_block (parser.py) is the same rule.
+
+import ast
+import diag
+import ritzlib.string { String }
+import ritzlib.strview
+import ast_expr_syntax
+import ast_type_syntax
+import ast_stmt_syntax
+
+const DOT_AFTER_CHILD: StrView = "a `.` line continues the node only before its first child"
+const CHILD_NODE_PREFIX: StrView = "__children_"
+const CHILD_NODE_NAME_CAP: i64 = 32      # the prefix, two i32s in decimal and a `_`
+
+# What follows an expression statement's line: its `.` lines and its
+# children, either of them null when absent.
+pub struct ChildBlock
+    dots: *PostfixOp
+    body: *Stmt
+
+pub fn child_block_new(p: *Parser, dots: *PostfixOp, body: *Stmt) -> *ChildBlock
+    let b: *ChildBlock = parser_new<ChildBlock>(p)
+    b.dots = dots
+    b.body = body
+    b
+
+# `first`'s ops, then `rest`'s: two `.` lines as one postfix chain.
+pub fn postfix_append(first: *PostfixOp, rest: *PostfixOp) -> *PostfixOp
+    var last: *PostfixOp = first
+    while last.next != null
+        last = last.next
+    last.next = rest
+    first
+
+# The children that follow a `.` line after the first child: refused at the
+# `.`, which is reported once and dropped.
+pub fn child_dot_refused(p: *Parser, line: i32, col: i32, before: *Stmt, after: *Stmt) -> *Stmt
+    if p.skip_item == 0
+        diag_error(p.ctx.parse_file, diag_span(line, col), DOT_AFTER_CHILD)
+        p.ctx.attr_errors = p.ctx.attr_errors + 1
+    if before == null
+        return after
+    stmt_link(before, after)
+
+# The statements an expression statement `e` stands for with the block `b`
+# under it (null when there is none): one statement, or a linked run of them.
+pub fn child_block_stmt(p: *Parser, e: *Expr, b: *ChildBlock) -> *Stmt
+    let line: i32 = e.span.line
+    let col: i32 = e.span.col
+    if b == null
+        return stmt_expr(p, e, line, col)
+    var node: *Expr = e
+    if b.dots != null
+        node = apply_postfix_p(p, e, b.dots)
+    if b.body == null
+        return stmt_expr(p, node, line, col)
+    let name: StrView = child_node_name(p, line, col)
+    let decl: *Stmt = stmt_var_decl(p, name, null, node, line, col)
+    decl.name_span = diag_span(line, col)
+    decl.child_made = true
+    let value: *Stmt = stmt_expr(p, expr_ident(p, name, line, col), line, col)
+    decl.next = childify_list(p, b.body, name)
+    stmt_link(decl, value)
+
+# `__children_<line>_<col>`: unique to the statement, and no name a program
+# can write clashes with it.
+fn child_node_name(p: *Parser, line: i32, col: i32) -> StrView
+    var name: String = parser_chain_new(p, CHILD_NODE_NAME_CAP)
+    parser_chain_push(name, CHILD_NODE_PREFIX)
+    parser_chain_push_i64(name, line as i64)
+    parser_chain_push_byte(name, '_')
+    parser_chain_push_i64(name, col as i64)
+    parser_chain_view(name)
+
+# Each statement of `first`'s list childified for the node `name`, in order.
+fn childify_list(p: *Parser, first: *Stmt, name: StrView) -> *Stmt
+    var head: *Stmt = null
+    var tail: *Stmt = null
+    var s: *Stmt = first
+    while s != null
+        let next: *Stmt = s.next
+        let made: *Stmt = childify(p, s, name)
+        made.next = null
+        if tail == null
+            head = made
+        else
+            tail.next = made
+        tail = made
+        s = next
+    head
+
+# `s` as a statement of the child block of `name`: an expression statement
+# is the next child; the bodies of a block `if` and of a loop are searched
+# for more.  A statement already made by a nested child block is kept as it is.
+fn childify(p: *Parser, s: *Stmt, name: StrView) -> *Stmt
+    if s.child_made
+        return s
+    var made: *Stmt = s
+    match s.kind
+        StmtKind.Expr =>
+            made = add_child_stmt(p, name, s.expr)
+        StmtKind.Match =>
+            let m: *Expr = expr_match(p, s.if_cond, s.if_then as *MatchArm, s.span.line, s.span.col)
+            made = add_child_stmt(p, name, m)
+        StmtKind.If =>
+            s.if_then = childify_list(p, s.if_then, name)
+            s.if_else = childify_list(p, s.if_else, name)
+        StmtKind.For =>
+            s.for_body = childify_list(p, s.for_body, name)
+        StmtKind.While =>
+            s.while_body = childify_list(p, s.while_body, name)
+        StmtKind.Loop =>
+            s.while_body = childify_list(p, s.while_body, name)
+        _ => pass
+    made.child_made = true
+    made
+
+# `name.add_child(child)`, located at the child.
+fn add_child_stmt(p: *Parser, name: StrView, child: *Expr) -> *Stmt
+    let line: i32 = child.span.line
+    let col: i32 = child.span.col
+    let call: *Expr = parser_new<Expr>(p)
+    call.kind = ExprKind.Method
+    call.span = child.span
+    call.left = expr_ident(p, name, line, col)
+    call.ident = "add_child"
+    call.args = child
+    call.next = null
+    child.next = null
+    stmt_expr(p, call, line, col)

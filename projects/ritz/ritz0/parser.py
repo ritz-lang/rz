@@ -61,6 +61,58 @@ def decl_key(tokens: List[Token], start: int, end: int) -> int:
 CLOSURE_REFUSED = ("closures aren't supported: write a named fn and pass it by "
                    "name (§5.5)")
 
+# A `.` line in a trailing child block after its first child (§7.12).
+DOT_AFTER_CHILD = "a `.` line continues the node only before its first child"
+
+
+def _spliced(stmt: rast.Stmt) -> List[rast.Stmt]:
+    """`stmt` as the statements it stands for in its block: a trailing
+    child block's are its own, then its node as an expression statement."""
+    if (isinstance(stmt, rast.ExprStmt) and isinstance(stmt.expr, rast.Block)
+            and stmt.expr.child_splice):
+        return stmt.expr.stmts + [rast.ExprStmt(stmt.span, stmt.expr.expr)]
+    return [stmt]
+
+
+def _add_child(node: str, child: rast.Expr) -> rast.Stmt:
+    receiver = rast.Ident(child.span, node)
+    call = rast.MethodCall(child.span, receiver, "add_child", [child])
+    return rast.ExprStmt(child.span, call, added_child=True)
+
+
+def _childify_block(node: str, block: rast.Block) -> None:
+    """Make each expression statement of `block`, its value included, a
+    child of `node`; the block is left with no value."""
+    stmts = []
+    for stmt in block.stmts:
+        stmts.extend(_childify(node, stmt))
+    if block.expr is not None:
+        stmts.extend(_childify(node, rast.ExprStmt(block.expr.span, block.expr)))
+    block.stmts = stmts
+    block.expr = None
+
+
+def _childify(node: str, stmt: rast.Stmt) -> List[rast.Stmt]:
+    """`stmt` of a trailing child block of `node` (LANGUAGE_SPEC §7.12).
+
+    An expression statement is the next child; the branches of an `if`
+    and the body of a loop are searched for more.  A nested child block's own
+    statements are already done: only its node is a child of this one.
+    """
+    if isinstance(stmt, rast.ExprStmt) and not stmt.added_child:
+        expr = stmt.expr
+        if isinstance(expr, rast.Block) and expr.child_splice:
+            return expr.stmts + [_add_child(node, expr.expr)]
+        if isinstance(expr, rast.If):
+            _childify_block(node, expr.then_block)
+            if expr.else_block is not None:
+                _childify_block(node, expr.else_block)
+            return [stmt]
+        return [_add_child(node, expr)]
+    if isinstance(stmt, (rast.WhileStmt, rast.ForStmt)):
+        _childify_block(node, stmt.body)
+    return [stmt]
+
 
 def _defer_escape(node, in_loop: bool) -> Optional[str]:
     """The first `return`, `?`, `break` or `continue` that would leave a
@@ -1261,7 +1313,10 @@ class Parser:
         # Don't allow postfix operators to continue - they belong to next statement.
         if isinstance(expr, (rast.If, rast.Match)):
             return expr
+        return self._parse_postfix_ops(expr)
 
+    def _parse_postfix_ops(self, expr: rast.Expr) -> rast.Expr:
+        """The calls, indexes, fields, methods and `?` after `expr`."""
         while True:
             if self._at(TokenType.LPAREN):
                 # Function call - check if the expr has type_args attached
@@ -1897,7 +1952,7 @@ class Parser:
         stmts = []
         while not self._at(TokenType.DEDENT, TokenType.EOF):
             stmt = self.parse_stmt()
-            stmts.append(stmt)
+            stmts.extend(_spliced(stmt))
             self._expect_stmt_end()
             self._skip_newlines()  # Skip newlines after each statement
 
@@ -2038,7 +2093,50 @@ class Parser:
                 return rast.AssignStmt(span, expr, value, op)
             return rast.AssignStmt(span, expr, value)
 
+        if self._at_child_block():
+            return self._parse_child_block(span, expr)
         return rast.ExprStmt(span, expr)
+
+    def _at_child_block(self) -> bool:
+        """An expression statement's line is followed by a deeper one."""
+        return (self._at(TokenType.NEWLINE)
+                and self._peek(1).type == TokenType.INDENT
+                and self._peek(1).value != UNMATCHED_INDENT)
+
+    def _parse_child_block(self, span: Span, node: rast.Expr) -> rast.Stmt:
+        """The trailing child block under `node` (LANGUAGE_SPEC §7.12).
+
+        Its leading `.` lines continue `node`'s postfix chain.  Each line
+        after them is a statement whose expression statements become
+        `add_child` calls on a `var` holding the node, which ends the
+        splice as its value:
+
+            column()            var n = column().gap(1)
+                .gap(1)    =>   n.add_child(text(a))
+                text(a)         n
+        """
+        self._advance()  # NEWLINE
+        self._advance()  # INDENT
+        while self._at(TokenType.DOT):
+            node = self._parse_postfix_ops(node)
+            self._expect_stmt_end()
+            self._skip_newlines()
+        if self._at(TokenType.DEDENT, TokenType.EOF):
+            if self._at(TokenType.DEDENT):
+                self._advance()
+            return rast.ExprStmt(span, node)
+        name = f"__children_{span.line}_{span.column}"
+        stmts: List[rast.Stmt] = [rast.VarStmt(span, name, None, node, span)]
+        while not self._at(TokenType.DEDENT, TokenType.EOF):
+            if self._at(TokenType.DOT):
+                raise ParseError(DOT_AFTER_CHILD, self._current().span)
+            stmts.extend(_childify(name, self.parse_stmt()))
+            self._expect_stmt_end()
+            self._skip_newlines()
+        if self._at(TokenType.DEDENT):
+            self._advance()
+        return rast.ExprStmt(span, rast.Block(span, stmts, rast.Ident(span, name),
+                                              child_splice=True))
 
     def parse_defer(self) -> rast.DeferStmt:
         """`defer <stmt>` or `defer` + an indented block (LANGUAGE_SPEC §13.7).
