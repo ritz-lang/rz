@@ -121,8 +121,9 @@ pub fn main() -> i32
 | `json.ritz` | `ritzlib.json` | JSON parser and writer: json_parse(StrView) -> Result<Json, JsonError> |
 | `ls.ritz` | `ritzlib.ls` | a POSIX-style `ls`: listing and formatting (AGAST #5093) |
 | `mapping.ritz` | `ritzlib.mapping` | mmap_anon, mmap_anon_shared, mmap_read, mmap_shared and munmap: mappings |
-| `math/bits.ritz` | `ritzlib.math.bits` | IEEE-754 double bit primitives and 2^n scaling |
+| `math/bits.ritz` | `ritzlib.math.bits` | IEEE-754 float bit primitives and 2^n scaling |
 | `math/exp.ritz` | `ritzlib.math.exp` | exponential and logarithm family for f64 |
+| `math/f32.ritz` | `ritzlib.math.f32` | f32 rounding, min, max and clamp for layout math |
 | `math/hyperbolic.ritz` | `ritzlib.math.hyperbolic` | the hyperbolic functions for f64 |
 | `math/pow.ritz` | `ritzlib.math.pow` | x^y for f64, with the full IEEE-754 special cases |
 | `math/round.ritz` | `ritzlib.math.round` | f64 rounding, decomposition and exact operations |

@@ -143,7 +143,8 @@ itself.
    - [os.env](#osenv) - Environment variables
    - [os.user](#osuser) - The user id (Linux and Harland)
 10. [Mathematics](#mathematics)
-    - [math.bits](#mathbits) - Double bits, classification, `scalbn`, `sqrt`
+    - [math.bits](#mathbits) - Float bits, classification, `scalbn`, `sqrt`
+    - [math.f32](#mathf32) - f32 rounding, min, max and clamp for layout math
     - [math.exp](#mathexp) - exp, log and expm1 family for `f64`
     - [math.pow](#mathpow) - `pow(x, y)` = x^y
     - [math.trig](#mathtrig) - sin, cos, tan, their inverses, atan2
@@ -5192,6 +5193,8 @@ libm.
 |----------|-----------|-------------|
 | `f64_to_bits` | `fn(x: f64) -> u64` | The IEEE-754 bit pattern |
 | `bits_to_f64` | `fn(bits: u64) -> f64` | The double with that pattern |
+| `f32_to_bits` | `fn(x: f32) -> u32` | The single's IEEE-754 bit pattern |
+| `bits_to_f32` | `fn(bits: u32) -> f32` | The single with that pattern |
 | `is_nan` / `is_inf` / `is_finite` | `fn(x: f64) -> bool` | Classification |
 | `signbit` | `fn(x: f64) -> bool` | True for negative zero too |
 | `copysign` | `fn(x: f64, sign_src: f64) -> f64` | Magnitude of `x`, sign of `sign_src` |
@@ -5206,6 +5209,36 @@ import ritzlib.math.bits { f64_to_bits, sqrt }
 
 fn main() -> i32
     if f64_to_bits(1.0) == 0x3FF0000000000000 and sqrt(4.0) == 2.0
+        0
+    else
+        1
+```
+
+### math.f32
+
+**Module**: `ritzlib.math.f32`
+
+The single-precision helpers layout math needs. Rounding works on the bits, so
+it is exact for every `f32`: NaN and the infinities pass through, a zero keeps
+its sign (`ceil_f32(-0.5)` is `-0.0`), and a value of magnitude 2^23 or more is
+already an integer and comes back unchanged. The compiler's `x.floor()` and
+`x.round()` go through an `i64` and lose both. `min_f32` and `max_f32` are IEEE
+754 `minimumNumber` / `maximumNumber`: one NaN operand is ignored, and `-0.0`
+orders below `+0.0`.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `trunc_f32` / `floor_f32` / `ceil_f32` | `fn(x: f32) -> f32` | Round toward zero, down, up |
+| `round_f32` | `fn(x: f32) -> f32` | Nearest integer, ties away from zero |
+| `min_f32` / `max_f32` | `fn(a: f32, b: f32) -> f32` | The smaller / larger; NaN only when both are |
+| `clamp_f32` | `fn(x: f32, lo: f32, hi: f32) -> f32` | `x` limited to `[lo, hi]`; `lo` wins when `lo > hi`; a NaN bound is no bound |
+
+```ritz
+import ritzlib.math.f32 { clamp_f32, floor_f32, round_f32 }
+
+fn main() -> i32
+    let width: f32 = clamp_f32(640.0, 120.0, 480.0)
+    if width == 480.0 and floor_f32(-2.5) == -3.0 and round_f32(2.5) == 3.0
         0
     else
         1
