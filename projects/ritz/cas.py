@@ -80,6 +80,7 @@ import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -548,6 +549,59 @@ class BuildFailed(Exception):
     stored, the lock is released, and the caller gets the message back."""
 
 
+# The edge-counter slot an instrumented unit (`--fuzz-counters` or
+# `--fuzz-table`) reads at every block entry. No store key is an
+# instrumented build's: the fuzz runner compiles those uncached. So an
+# object with this symbol is a compiler serving instrumented IR for a plain
+# request, and linking it fails on `__ritz_edges_*` or ships the counters.
+# The driver's accessors (`__ritz_edges_install`, ...) are not markers:
+# ritzunit's fuzz_coverage names them in a plain build. Only a symbol counts,
+# never bytes elsewhere: ritz1's emitter holds the name in string literals.
+_EDGE_SLOT = b"__ritz_edges_cells"
+_IR_EDGE_SLOT = re.compile(rb"^@" + _EDGE_SLOT + rb" = ", re.M)
+_ELF_MAGIC = b"\x7fELF"
+_SHT_SYMTAB = 2
+
+
+def _elf_symbol_names(content: bytes) -> bytes:
+    """The string table of a little-endian ELF64 object's symbol table, or
+    b"" when there is none or the header does not parse."""
+    if content[4:6] != b"\x02\x01":          # ELFCLASS64, ELFDATA2LSB
+        return b""
+    try:
+        shoff, = struct.unpack_from("<Q", content, 0x28)
+        shentsize, shnum = struct.unpack_from("<HH", content, 0x3A)
+        for i in range(shnum):
+            sh = shoff + i * shentsize
+            sh_type, = struct.unpack_from("<I", content, sh + 4)
+            if sh_type != _SHT_SYMTAB:
+                continue
+            link, = struct.unpack_from("<I", content, sh + 40)
+            strtab = shoff + link * shentsize
+            off, size = struct.unpack_from("<QQ", content, strtab + 24)
+            return content[off:off + size]
+    except struct.error:
+        pass
+    return b""
+
+
+def instrumentation_marker(content: bytes) -> str:
+    """The edge-counter symbol `content` (an ELF object or LLVM IR) defines
+    or refers to, or "" when it is uninstrumented."""
+    if content.startswith(_ELF_MAGIC):
+        if b"\0" + _EDGE_SLOT + b"\0" in _elf_symbol_names(content):
+            return _EDGE_SLOT.decode()
+        return ""
+    return _EDGE_SLOT.decode() if _IR_EDGE_SLOT.search(content) else ""
+
+
+def _file_marker(path: Path) -> str:
+    try:
+        return instrumentation_marker(Path(path).read_bytes())
+    except OSError:
+        return ""
+
+
 class ArtifactStore:
     """Immutable key -> file store. See the module docstring."""
 
@@ -654,14 +708,14 @@ class ArtifactStore:
         artifact.
         """
         p = self.path(key, ext)
-        if p.is_file():
+        if p.is_file() and not self._evict_instrumented(p):
             return self._hit(p), False
         lock = self.lock_path(key)
         lock.parent.mkdir(parents=True, exist_ok=True)
         with open(lock, "a") as lf:
             fcntl.flock(lf, fcntl.LOCK_EX)
             try:
-                if p.is_file():
+                if p.is_file() and not self._evict_instrumented(p):
                     # Somebody built it while we waited for the lock.
                     return self._hit(p), False
                 try:
@@ -672,6 +726,13 @@ class ArtifactStore:
                 STATS.misses += 1
                 if ext not in files:
                     raise ValueError(f"build_fn for {key[:12]} produced {sorted(files)}, not {ext!r}")
+                marker = _file_marker(files[ext])
+                if marker:
+                    STATS.failed.append([key, ext, identity, str(self.root)])
+                    raise BuildFailed(
+                        f"{identity or key[:12]}: the compiler returned an edge-instrumented "
+                        f"object ({marker}) for an uninstrumented build; not stored. "
+                        "A compiler cache is serving --fuzz-counters output (AGAST #5796).")
                 reason = self.classify_miss(identity, meta) if meta is not None else ""
                 for e in files:
                     self.put(key, e, files[e], identity=identity if e == ext else "",
@@ -712,6 +773,20 @@ class ArtifactStore:
                     raise  # the destination is missing, not the stored object
         raise FileNotFoundError(f"{key[:12]}.{ext} vanished from {self.root} "
                                 f"{_FETCH_ATTEMPTS} times between hit and copy")
+
+    def _evict_instrumented(self, p: Path) -> bool:
+        """Remove `p` if it is edge-instrumented (see instrumentation_marker),
+        so the caller rebuilds it as a miss. True when it was removed."""
+        marker = _file_marker(p)
+        if not marker:
+            return False
+        print(f"  ⚠ cas: evicting {p.name}: edge-instrumented ({marker}) under a "
+              "plain key (AGAST #5796)", file=sys.stderr)
+        try:
+            p.unlink()
+        except FileNotFoundError:
+            pass
+        return True
 
     def _hit(self, p: Path) -> Path:
         STATS.hits += 1
