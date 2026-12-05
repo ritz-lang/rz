@@ -3,25 +3,18 @@
 # Reachability starts at the ref tips (HEAD, refs/heads, refs/tags and
 # packed-refs) and walks the loose store through commits, trees and tags.
 # Only reachable loose objects are packed; a loose object nothing reaches is
-# reported and left alone, never deleted. The pack and index are written to
-# temporary files, fsynced, and renamed in this order:
-#
-#   1. pack.tmp  -> pack    (a complete pack with no index is ignored)
-#   2. idx.tmp   -> idx     (readers now find a complete pack beside it)
-#
-# So a reader that finds the index always finds the pack, and until the index
-# appears the loose objects it replaces are still there. Loose files are
-# removed only after both renames, so an interrupted gc leaves every object
-# reachable through at least one store.
+# reported and left alone, never deleted. `pack/install` publishes the pack
+# before its index, so until the index appears the loose objects it replaces
+# are still there. Loose files are removed only after both renames, so an
+# interrupted gc leaves every object reachable through at least one store.
 
 import ritzlib.errno { Errno }
-import ritzlib.fd { Fd, O_CREAT, O_TRUNC, O_WRONLY, fd_open }
-import ritzlib.fs { is_dir, list_dir, path_join, read_file, rename, unlink }
+import ritzlib.fs { is_dir, list_dir, path_join, read_file, unlink }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
-import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.string { String, string_new, string_with_cap }
 import ritzlib.strview { StrView }
 
 import lib.object.commit { parse_commit }
@@ -31,14 +24,12 @@ import lib.object.tag { parse_tag }
 import lib.object.tree { parse_tree }
 import lib.odb.loose { LooseStore }
 import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+import lib.pack.install { install_index, install_pack, pack_file_name }
 import lib.pack.writer { PackObject, WriteError, write_pack }
 import lib.repo { RepoError, discover_git_dir_here }
 
 const GC_OBJECTS_DIR: StrView = "objects"
 const GC_PACK_DIR: StrView = "pack"
-const GC_PACK_SUFFIX: StrView = ".pack"
-const GC_IDX_SUFFIX: StrView = ".idx"
-const GC_TEMP_SUFFIX: StrView = ".tmp"
 
 const GC_HEAD_FILE: StrView = "HEAD"
 const GC_REFS_HEADS: StrView = "refs/heads"
@@ -49,7 +40,6 @@ const GC_MAX_SYMREF_DEPTH: i64 = 5
 
 const GC_HEX_FANOUT: i64 = 2
 const GC_DIR_MODE: i32 = 493        # 0755
-const GC_FILE_MODE: i32 = 420       # 0644
 
 const GC_LF: u8 = 10
 const GC_SPACE: u8 = 32
@@ -244,75 +234,6 @@ fn gc_owned(body: [u8]) -> Vec<u8>
     out.push_span(body)
     out
 
-# The file name git gives a pack: `pack-<hex>` where the hex is the pack's
-# trailing checksum, which is the hash of every byte before it.
-pub fn pack_file_name(kind: HashKind, pack: [u8]) -> Result<String, GcError>
-    let raw_len: i64 = kind.raw_len()
-    if pack.len < raw_len
-        return Err(GcError.BadPack)
-    let raw: [u8] = pack.slice(pack.len - raw_len, pack.len)
-    match ObjectId.from_raw(kind, raw)
-        Ok(id) =>
-            var name: String = string_from("pack-")
-            let hex: String = id.to_hex()
-            name.push_str(hex.as_view())
-            Ok(name)
-        Err(_) => Err(GcError.BadPack)
-
-# Write `bytes` to `path`, fsync it, and return Ok; the caller renames it.
-fn gc_write_synced(path: StrView, bytes: [u8]) -> Result<(), GcError>
-    var file: Fd = match fd_open(path, O_WRONLY | O_CREAT | O_TRUNC, GC_FILE_MODE)
-        Ok(value) => value
-        Err(e) => return Err(GcError.Io(e))
-    defer file.close()
-    match file.write_all(bytes)
-        Ok(_) => pass
-        Err(e) => return Err(GcError.Io(e))
-    match file.fsync()
-        Ok(_) => pass
-        Err(e) => return Err(GcError.Io(e))
-    Ok(())
-
-# Delete a temporary file, ignoring a failure (it may already be renamed away).
-fn gc_remove_temp(path: StrView)
-    match unlink(path)
-        Ok(_) => pass
-        Err(_) => pass
-
-# Which half of a pack pair a path names.
-enum PackHalf
-    Pack
-    Index
-
-# The full path of one half of a pack pair: `<pack_dir>/<name><suffix>`.
-fn gc_pack_path(pack_dir: StrView, name: StrView, half: PackHalf) -> String
-    var path: String = path_join(pack_dir, name)
-    match half
-        Pack => path.push_str(GC_PACK_SUFFIX)
-        Index => path.push_str(GC_IDX_SUFFIX)
-    path
-
-# Write `final` through a fsynced temporary and rename it into place.
-fn gc_install_file(final: StrView, bytes: [u8]) -> Result<(), GcError>
-    var tmp: String = string_from(final)
-    tmp.push_str(GC_TEMP_SUFFIX)
-    defer gc_remove_temp(tmp.as_view())
-    gc_write_synced(tmp.as_view(), bytes)?
-    match rename(tmp.as_view(), final)
-        Ok(_) => Ok(())
-        Err(e) => Err(GcError.Io(e))
-
-# Publish the pack before its index: a pack without an index is ignored, and
-# the loose copies are still present until both are in place.
-pub fn install_pack(pack_dir: StrView, name: StrView, bytes: [u8]) -> Result<(), GcError>
-    let final: String = gc_pack_path(pack_dir, name, PackHalf.Pack)
-    gc_install_file(final.as_view(), bytes)
-
-# Publish the index after the pack it describes.
-pub fn install_index(pack_dir: StrView, name: StrView, bytes: [u8]) -> Result<(), GcError>
-    let final: String = gc_pack_path(pack_dir, name, PackHalf.Index)
-    gc_install_file(final.as_view(), bytes)
-
 # Pack the loose objects reachable from `tips`, install the pack and its index,
 # then remove the loose copies the pack now holds. Unreachable loose objects
 # are reported and kept.
@@ -353,12 +274,18 @@ pub fn gc_repository(
     let written = match write_pack(@&objects, kind)
         Ok(value) => value
         Err(e) => return Err(GcError.Write(e))
-    let name: String = pack_file_name(kind, written.pack())?
+    let name: String = match pack_file_name(kind, written.pack())
+        Some(value) => value
+        None => return Err(GcError.BadPack)
     let objects_dir: String = path_join(git_dir, GC_OBJECTS_DIR)
     let pack_dir: String = path_join(objects_dir.as_view(), GC_PACK_DIR)
 
-    install_pack(pack_dir.as_view(), name.as_view(), written.pack())?
-    install_index(pack_dir.as_view(), name.as_view(), written.index())?
+    match install_pack(pack_dir.as_view(), name.as_view(), written.pack())
+        Ok(_) => pass
+        Err(e) => return Err(GcError.Io(e))
+    match install_index(pack_dir.as_view(), name.as_view(), written.index())
+        Ok(_) => pass
+        Err(e) => return Err(GcError.Io(e))
 
     for i in 0..packed.len
         let path: String = store.path_for(packed.get(i))

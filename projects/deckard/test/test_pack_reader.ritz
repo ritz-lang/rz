@@ -20,7 +20,8 @@ import squeeze.compress { Level, zlib_encode }
 import lib.object.id { HashKind, ObjectId }
 import lib.odb.store { ObjectBuf }
 import lib.pack.idx { PackEntry }
-import lib.pack.reader { PackError, PackFile, PackObjectType }
+import lib.pack.reader { PackError, PackFile, PackObjectType, checksum_matches }
+import lib.pack.reader { pack_type_of, read_entry_header_at, read_ofs_distance_at, read_pack_header }
 
 const OFS_PACK: StrView = "test/fixtures/pack/ofs.pack"
 const OFS_MANIFEST: StrView = "test/fixtures/pack/ofs.manifest"
@@ -720,3 +721,84 @@ fn test_pack_fuzz_never_panics() -> i32
     assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
     0
 
+
+[[test]]
+fn test_read_pack_header_checks_magic_version_and_count() -> i32
+    let good: [12]u8 = ['P', 'A', 'C', 'K', 0, 0, 0, 2, 0, 0, 0, 7]
+    match read_pack_header(@good)
+        Ok(count) =>
+            assert count == 7, "the count field"
+        Err(_) =>
+            assert false, "a v2 header reads"
+    let magic: [12]u8 = ['P', 'A', 'C', 'X', 0, 0, 0, 2, 0, 0, 0, 7]
+    match read_pack_header(@magic)
+        Err(e) =>
+            match e
+                BadMagic => pass
+                _ =>
+                    assert false, "BadMagic"
+        Ok(_) =>
+            assert false, "PACX is refused"
+    let version: [12]u8 = ['P', 'A', 'C', 'K', 0, 0, 0, 3, 0, 0, 0, 7]
+    match read_pack_header(@version)
+        Err(e) =>
+            match e
+                UnsupportedVersion(v) =>
+                    assert v == 3, "the version field"
+                _ =>
+                    assert false, "UnsupportedVersion"
+        Ok(_) =>
+            assert false, "version 3 is refused"
+    let all: [u8] = @good
+    let short: [u8] = all.slice(0, 11)
+    assert read_pack_header(short).is_err(), "eleven bytes are no header"
+    0
+
+[[test]]
+fn test_pack_type_of_refuses_the_reserved_codes() -> i32
+    assert pack_type_of(0).is_none(), "0 is invalid"
+    assert pack_type_of(5).is_none(), "5 is reserved"
+    match pack_type_of(7)
+        Some(kind) =>
+            assert kind.name().eq("ref-delta"), "7 is REF_DELTA"
+        None =>
+            assert false, "7 is a type"
+    0
+
+[[test]]
+fn test_read_entry_header_at_reads_the_size_varint() -> i32
+    # A blob of 0x123 bytes: low nibble 3, then 0x12 in the next byte.
+    let bytes: [14]u8 = ['P', 'A', 'C', 'K', 0, 0, 0, 2, 0, 0, 0, 1, 0xb3, 0x12]
+    match read_entry_header_at(@bytes, 12, 14)
+        Ok(header) =>
+            assert header.type_code == 3, "blob"
+            assert header.size == 0x123, "the size"
+            assert header.at == 14, "the body follows"
+        Err(_) =>
+            assert false, "the header reads"
+    assert read_entry_header_at(@bytes, 12, 13).is_err(), "the varint runs past the end"
+    assert read_entry_header_at(@bytes, 11, 14).is_err(), "an offset inside the pack header"
+    0
+
+[[test]]
+fn test_read_ofs_distance_at_adds_one_per_continuation() -> i32
+    # 0x81 0x00 is ((1 + 1) << 7) | 0 = 256, as git encodes it.
+    let bytes: [2]u8 = [0x81, 0x00]
+    match read_ofs_distance_at(@bytes, 0, 0, 2)
+        Ok(found) =>
+            assert found.0 == 256, "the distance"
+            assert found.1 == 2, "the stream follows"
+        Err(_) =>
+            assert false, "the distance reads"
+    assert read_ofs_distance_at(@bytes, 0, 0, 1).is_err(), "cut short"
+    0
+
+[[test]]
+fn test_checksum_matches_only_the_sha1_of_the_content() -> i32
+    let content: StrView = "abc"
+    let digest: [20]u8 = sha1_plain(content.as_bytes())
+    assert checksum_matches(HashKind.Sha1, content.as_bytes(), @digest), "the SHA-1 of abc"
+    var wrong: [20]u8 = digest
+    wrong[19] = wrong[19] ^ 1
+    assert not checksum_matches(HashKind.Sha1, content.as_bytes(), @wrong), "one bit off"
+    0

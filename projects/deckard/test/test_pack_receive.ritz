@@ -1,0 +1,605 @@
+# test/test_pack_receive.ritz - receiving a fetched pack (lib/pack/receive).
+#
+# The good paths take a real `git upload-pack --stateless-rpc` answer to a
+# protocol v2 fetch, built in the test from a scratch repository, and hand
+# the installed pack to `git verify-pack` and `git fsck`. The bad paths each
+# feed one defect, from a real pack or one built byte by byte, and check the
+# named error and that the pack directory is still empty.
+
+import ritzlib.fs { list_dir, mkdir_all, path_join, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprintln }
+import ritzlib.option { Option }
+import ritzlib.process { ProcessResult }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, exec_capture, sandbox_path }
+
+import squeeze.compress { Level, zlib_encode }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { Object, ObjectKind }
+import lib.odb.db { ObjectDb }
+import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+import lib.pack.idx_write { hash_bytes }
+import lib.pack.reader { PackError }
+import lib.pack.receive { MAX_RECEIVED_PACK_BYTES, PackReceiver, ReceiveError, VerifiedPack }
+import lib.pack.receive { receive_fetch_answer, receive_pack, verify_pack }
+import lib.pack.writer { append_whole_entry }
+import lib.proto.pktline { write_data, write_delim, write_flush, write_line }
+import test.support.twin { git_ok, twin_env }
+
+const GIT: StrView = "/usr/bin/git"
+const SHA1_LEN: i64 = 20
+const REF_DELTA_TYPE: u8 = 0x70
+const OFS_DELTA_TYPE: u8 = 0x60
+const BLOB_TYPE: u8 = 0x30
+const BAND_PACK: u8 = 1
+const BAND_FATAL: u8 = 3
+
+# A store with no objects: every outside base is missing.
+struct NoObjects
+
+impl ObjectStore for NoObjects
+    fn read(self: @NoObjects, id: ObjectId, buf: @&ObjectBuf) -> Result<Object, OdbError>
+        Err(OdbError.NotFound(id))
+
+    fn contains(self: @NoObjects, id: ObjectId) -> Result<bool, OdbError>
+        Ok(false)
+
+fn no_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+# A fresh directory under the sandbox.
+[[test_helper]]
+fn scratch_dir(suffix: StrView) -> String
+    let root: String = sandbox_path("receive", suffix)
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    assert mkdir_all(root.as_view()).is_ok(), "the scratch directory is created"
+    root
+
+# A repository at a fresh scratch path, on `main`.
+[[test_helper]]
+fn scratch_repo(suffix: StrView) -> String
+    let root: String = scratch_dir(suffix)
+    let init: [4]StrView = ["init", "-q", "-b", "main"]
+    git_ok(root.as_view(), @init)
+    root
+
+# A body long enough for git to store its successor as a delta.
+fn body_with(change: StrView) -> String
+    var text: String = string_new()
+    for i in 0..40
+        format_into(@&text, "line {i} of a file that changes a little per commit\n")
+    format_into(@&text, "{change}\n")
+    text
+
+# Commit `file` holding `text` in `root`.
+[[test_helper]]
+fn commit_file(root: StrView, file: StrView, text: StrView, message: StrView)
+    let path: String = path_join(root, file)
+    assert write_file(path.as_view(), text).is_ok(), "the file is written"
+    let add: [2]StrView = ["add", file]
+    git_ok(root, @add)
+    let commit: [4]StrView = ["commit", "-q", "-m", message]
+    git_ok(root, @commit)
+
+# The id `rev` names in `root`.
+[[test_helper]]
+fn rev_parse(root: StrView, rev: StrView) -> ObjectId
+    let args: [2]StrView = ["rev-parse", rev]
+    let c: Captured = git_ok(root, @args)
+    match ObjectId.parse(c.out.as_view().take(HashKind.Sha1.hex_len()))
+        Ok(id) => id
+        Err(_) =>
+            assert false, "rev-parse prints an id"
+            ObjectId.zero(HashKind.Sha1)
+
+[[test_helper]]
+fn line(out: @&Vec<u8>, text: StrView)
+    assert write_line(out, text).is_ok(), "the request line fits"
+
+[[test_helper]]
+fn id_line(out: @&Vec<u8>, verb: StrView, id: ObjectId)
+    let hex: String = id.to_hex()
+    var text: String = string_new()
+    format_into(@&text, "{verb} {hex.as_view()}")
+    line(out, text.as_view())
+
+# A v2 fetch request for `want`, offering `have` when given, ending in done.
+[[test_helper]]
+fn fetch_request(want: ObjectId, have: Option<ObjectId>) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    line(@&out, "command=fetch")
+    write_delim(@&out)
+    line(@&out, "ofs-delta")
+    line(@&out, "no-progress")
+    id_line(@&out, "want", want)
+    match have
+        Some(id) =>
+            line(@&out, "thin-pack")
+            id_line(@&out, "have", id)
+        None => pass
+    line(@&out, "done")
+    write_flush(@&out)
+    out
+
+# `git upload-pack --stateless-rpc` on `repo`, answering `request` in
+# protocol v2.
+[[test_helper]]
+fn upload_pack(repo: StrView, request: @Vec<u8>) -> Vec<u8>
+    let base: [9]StrView = twin_env()
+    var env: Vec<StrView> = vec_new<StrView>()
+    for e in base
+        env.push(e)
+    env.push("GIT_PROTOCOL=version=2")
+    let args: [3]StrView = ["upload-pack", "--stateless-rpc", repo]
+    let input: [u8] = request.as_view().as_bytes()
+    match exec_capture(GIT, @args, span_from_vec<StrView>(@env), input)
+        Ok(c) =>
+            assert c.status.exit_code == 0, "upload-pack answers"
+            c.out
+        Err(_) =>
+            assert false, "upload-pack spawns"
+            vec_new<u8>()
+
+# The raw pack `git pack-objects` writes for everything `rev` reaches.
+[[test_helper]]
+fn git_pack(root: StrView, rev: StrView) -> Vec<u8>
+    let base: [9]StrView = twin_env()
+    var stdin: String = string_from(rev)
+    stdin.push_str("\n")
+    let dir: String = path_join(root, ".git")
+    var git_dir: String = string_from("--git-dir=")
+    git_dir.push_str(dir.as_view())
+    let args: [4]StrView = [git_dir.as_view(), "pack-objects", "--stdout", "--revs"]
+    match exec_capture(GIT, @args, @base, stdin.as_view().as_bytes())
+        Ok(c) =>
+            assert c.status.exit_code == 0, "pack-objects writes a pack"
+            c.out
+        Err(_) =>
+            assert false, "pack-objects spawns"
+            vec_new<u8>()
+
+# A server repository with three commits of one slowly changing file.
+[[test_helper]]
+fn server_with_history(suffix: StrView) -> String
+    let root: String = scratch_repo(suffix)
+    for i in 0..3
+        var change: String = string_new()
+        format_into(@&change, "change number {i}")
+        let text: String = body_with(change.as_view())
+        commit_file(root.as_view(), "file.txt", text.as_view(), change.as_view())
+    root
+
+# `root`'s `objects/pack`, created if absent.
+[[test_helper]]
+fn pack_dir_of(git_dir: StrView) -> String
+    let dir: String = path_join(git_dir, "objects/pack")
+    assert mkdir_all(dir.as_view()).is_ok(), "the pack directory exists"
+    dir
+
+# How many files `dir` holds.
+fn file_count(dir: StrView) -> i64
+    match list_dir(dir)
+        Ok(names) => names.len
+        Err(_) => -1
+
+# Run git with `args` in `root`; the exit status.
+fn git_status(root: StrView, args: Span<StrView>) -> i64
+    let env: [9]StrView = twin_env()
+    var full: Vec<StrView> = vec_new<StrView>()
+    full.push("-C")
+    full.push(root)
+    for i in 0..args.len
+        full.push(args.get(i))
+    match exec_capture(GIT, span_from_vec<StrView>(@full), @env, "")
+        Ok(c) => c.status.exit_code as i64
+        Err(_) => -1
+
+# `git verify-pack` on the installed pair, then `git fsck` with `tip` as a
+# branch so every object must be reachable and whole.
+[[test_helper]]
+fn git_accepts(repo: StrView, git_dir: StrView, verified: @VerifiedPack, tip: ObjectId)
+    let pack_dir: String = path_join(git_dir, "objects/pack")
+    var idx_name: String = string_from(verified.name())
+    idx_name.push_str(".idx")
+    let idx: String = path_join(pack_dir.as_view(), idx_name.as_view())
+    let verify: [2]StrView = ["verify-pack", idx.as_view()]
+    assert git_status(repo, @verify) == 0, "git verify-pack accepts the pack"
+    let hex: String = tip.to_hex()
+    let update: [3]StrView = ["update-ref", "refs/heads/fetched", hex.as_view()]
+    assert git_status(repo, @update) == 0, "the tip is a branch"
+    let fsck: [3]StrView = ["fsck", "--strict", "--no-dangling"]
+    assert git_status(repo, @fsck) == 0, "git fsck accepts the repository"
+
+# The error `receive_pack` gives for `bytes`, with an empty store, checking
+# that it leaves nothing in the pack directory.
+[[test_helper]]
+fn refused(bytes: [u8], suffix: StrView) -> ReceiveError
+    let dir: String = scratch_dir(suffix)
+    var receiver: PackReceiver = PackReceiver.new(HashKind.Sha1)
+    assert receiver.feed(bytes).is_ok(), "the bytes are under the limit"
+    let store: NoObjects = NoObjects {}
+    let outcome: Result<VerifiedPack, ReceiveError> = receive_pack(@receiver, dir.as_view(), @store)
+    let left: i64 = file_count(dir.as_view())
+    assert left == 0, "a refused pack leaves no file"
+    match outcome
+        Ok(_) =>
+            assert false, "the pack is refused"
+            ReceiveError.NoPack
+        Err(e) => e
+
+# The PackError inside `e`.
+[[test_helper]]
+fn pack_error(e: ReceiveError) -> PackError
+    match e
+        Pack(inner) => inner
+        _ =>
+            assert false, "a pack error"
+            PackError.Collision
+
+# `entries` behind a pack header claiming `count` objects, then the SHA-1
+# trailer over both.
+fn pack_of(count: u32, entries: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    out.push_view("PACK")
+    for b in [0 as u8, 0, 0, 2]
+        out.push(b)
+    out.push(((count >> 24) & 0xff) as u8)
+    out.push(((count >> 16) & 0xff) as u8)
+    out.push(((count >> 8) & 0xff) as u8)
+    out.push((count & 0xff) as u8)
+    out.push_span(entries)
+    let trailer: Vec<u8> = hash_bytes(HashKind.Sha1, out.as_view().as_bytes())
+    out.push_span(trailer.as_view().as_bytes())
+    out
+
+# A delta that inserts "abc" over a 3-byte base.
+fn small_delta() -> Vec<u8>
+    var delta: Vec<u8> = vec_new<u8>()
+    for b in [3 as u8, 3, 3, 'a', 'b', 'c']
+        delta.push(b)
+    delta
+
+fn zlib_of(bytes: [u8]) -> Vec<u8>
+    match zlib_encode(bytes, Level.Default)
+        Ok(value) => value
+        Err(_) => vec_new<u8>()
+
+[[test]]
+fn test_receive_fetch_answer_installs_a_pack_git_accepts() -> i32
+    let server: String = server_with_history("full-server")
+    let tip: ObjectId = rev_parse(server.as_view(), "HEAD")
+    let request: Vec<u8> = fetch_request(tip, None)
+    let answer: Vec<u8> = upload_pack(server.as_view(), @request)
+
+    let client: String = scratch_repo("full-client")
+    let git_dir: String = path_join(client.as_view(), ".git")
+    let pack_dir: String = pack_dir_of(git_dir.as_view())
+    let store: ObjectDb = match ObjectDb.open(git_dir.as_view(), HashKind.Sha1)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the client's store opens"
+            return 1
+    let wire: [u8] = answer.as_view().as_bytes()
+    let limit: i64 = MAX_RECEIVED_PACK_BYTES
+    let received = receive_fetch_answer(wire, HashKind.Sha1, limit, pack_dir.as_view(), @store)
+    let verified: VerifiedPack = match received
+        Ok(value) => value
+        Err(e) =>
+            let why: String = e.describe()
+            eprintln("{why.as_view()}")
+            assert false, "the answer's pack is received"
+            return 1
+    assert verified.objects() == 9, "three commits, trees and blobs"
+    assert verified.appended() == 0, "a full pack needs no outside base"
+    assert file_count(pack_dir.as_view()) == 2, "the pack and its index, no temporaries"
+    git_accepts(client.as_view(), git_dir.as_view(), @verified, tip)
+    0
+
+[[test]]
+fn test_receive_fetch_answer_completes_a_thin_pack_from_the_store() -> i32
+    let server: String = server_with_history("thin-server")
+    let old: ObjectId = rev_parse(server.as_view(), "HEAD")
+    let client: String = scratch_dir("thin-client")
+    let clone: [5]StrView = ["clone", "-q", "--bare", server.as_view(), client.as_view()]
+    git_ok(server.as_view(), @clone)
+    let text: String = body_with("a change only the server has")
+    commit_file(server.as_view(), "file.txt", text.as_view(), "later")
+    let tip: ObjectId = rev_parse(server.as_view(), "HEAD")
+
+    let request: Vec<u8> = fetch_request(tip, Some(old))
+    let answer: Vec<u8> = upload_pack(server.as_view(), @request)
+    let pack_dir: String = pack_dir_of(client.as_view())
+    let store: ObjectDb = match ObjectDb.open(client.as_view(), HashKind.Sha1)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the client's store opens"
+            return 1
+    let wire: [u8] = answer.as_view().as_bytes()
+    let limit: i64 = MAX_RECEIVED_PACK_BYTES
+    let received = receive_fetch_answer(wire, HashKind.Sha1, limit, pack_dir.as_view(), @store)
+    let verified: VerifiedPack = match received
+        Ok(value) => value
+        Err(e) =>
+            let why: String = e.describe()
+            eprintln("{why.as_view()}")
+            assert false, "the thin pack is received"
+            return 1
+    assert verified.appended() > 0, "the thin pack's bases are appended"
+    git_accepts(client.as_view(), client.as_view(), @verified, tip)
+    0
+
+[[test]]
+fn test_receive_pack_refuses_a_corrupt_trailer() -> i32
+    let server: String = server_with_history("trailer")
+    var pack: Vec<u8> = git_pack(server.as_view(), "HEAD")
+    let last: i64 = pack.len - 1
+    pack.set(last, pack.get(last) ^ 1)
+    let e: PackError = pack_error(refused(pack.as_view().as_bytes(), "trailer-dir"))
+    match e
+        BadChecksum => pass
+        _ =>
+            assert false, "BadChecksum: the trailer does not hash the pack"
+    0
+
+[[test]]
+fn test_receive_pack_refuses_a_truncated_pack() -> i32
+    let server: String = server_with_history("truncated")
+    let pack: Vec<u8> = git_pack(server.as_view(), "HEAD")
+    let whole: [u8] = pack.as_view().as_bytes()
+    let cut: [u8] = whole.slice(0, whole.len - SHA1_LEN - 7)
+    let e: PackError = pack_error(refused(cut, "truncated-dir"))
+    match e
+        Truncated => pass
+        _ =>
+            assert false, "Truncated: the last entry runs past the end"
+    let header_only: PackError = pack_error(refused(whole.slice(0, 10), "header-dir"))
+    match header_only
+        Truncated => pass
+        _ =>
+            assert false, "Truncated: a header cut short"
+    0
+
+[[test]]
+fn test_receive_pack_refuses_a_ref_delta_with_no_base() -> i32
+    let delta: Vec<u8> = small_delta()
+    var entry: Vec<u8> = vec_new<u8>()
+    entry.push(REF_DELTA_TYPE | (delta.len as u8))
+    for _ in 0..SHA1_LEN
+        entry.push(0x11)
+    let stream: Vec<u8> = zlib_of(delta.as_view().as_bytes())
+    entry.push_span(stream.as_view().as_bytes())
+    let pack: Vec<u8> = pack_of(1, entry.as_view().as_bytes())
+    let e: PackError = pack_error(refused(pack.as_view().as_bytes(), "ref-base"))
+    match e
+        MissingBase(id) =>
+            let hex: String = id.to_hex()
+            assert hex.as_view().eq("1111111111111111111111111111111111111111"), "the missing id"
+        _ =>
+            assert false, "MissingBase"
+    0
+
+[[test]]
+fn test_receive_pack_refuses_an_ofs_delta_into_no_entry() -> i32
+    var entries: Vec<u8> = vec_new<u8>()
+    assert append_whole_entry(@&entries, ObjectKind.Blob, "abc".as_bytes()).is_ok(), "a base"
+    let delta: Vec<u8> = small_delta()
+    let second: i64 = 12 + entries.len
+    let at: i64 = entries.len
+    entries.push(OFS_DELTA_TYPE | (delta.len as u8))
+    entries.push(((second - 12) - 1) as u8)
+    let stream: Vec<u8> = zlib_of(delta.as_view().as_bytes())
+    entries.push_span(stream.as_view().as_bytes())
+    let pack: Vec<u8> = pack_of(2, entries.as_view().as_bytes())
+    let e: PackError = pack_error(refused(pack.as_view().as_bytes(), "ofs-base"))
+    match e
+        BadObjectHeader(offset) =>
+            assert offset == 12 + at, "the delta's offset"
+        _ =>
+            assert false, "BadObjectHeader: the delta's base is not an entry"
+    0
+
+[[test]]
+fn test_receive_pack_applies_an_ofs_delta_in_the_pack() -> i32
+    var entries: Vec<u8> = vec_new<u8>()
+    assert append_whole_entry(@&entries, ObjectKind.Blob, "xyz".as_bytes()).is_ok(), "a base"
+    let delta: Vec<u8> = small_delta()
+    let distance: i64 = entries.len
+    entries.push(OFS_DELTA_TYPE | (delta.len as u8))
+    entries.push(distance as u8)
+    let stream: Vec<u8> = zlib_of(delta.as_view().as_bytes())
+    entries.push_span(stream.as_view().as_bytes())
+    let pack: Vec<u8> = pack_of(2, entries.as_view().as_bytes())
+    var receiver: PackReceiver = PackReceiver.new(HashKind.Sha1)
+    assert receiver.feed(pack.as_view().as_bytes()).is_ok(), "fed"
+    let store: NoObjects = NoObjects {}
+    match verify_pack(@receiver, @store)
+        Ok(verified) =>
+            assert verified.objects() == 2, "the base and its delta"
+            assert verified.index().len > 0, "an index is built"
+        Err(_) =>
+            assert false, "the pack verifies"
+    0
+
+[[test]]
+fn test_receive_pack_refuses_two_copies_of_one_object() -> i32
+    var entries: Vec<u8> = vec_new<u8>()
+    assert append_whole_entry(@&entries, ObjectKind.Blob, "same".as_bytes()).is_ok(), "one"
+    assert append_whole_entry(@&entries, ObjectKind.Blob, "same".as_bytes()).is_ok(), "two"
+    let pack: Vec<u8> = pack_of(2, entries.as_view().as_bytes())
+    match refused(pack.as_view().as_bytes(), "duplicate")
+        DuplicateObject(_) => pass
+        _ =>
+            assert false, "DuplicateObject"
+    0
+
+[[test]]
+fn test_receive_pack_refuses_bytes_after_the_last_entry() -> i32
+    var entries: Vec<u8> = vec_new<u8>()
+    assert append_whole_entry(@&entries, ObjectKind.Blob, "abc".as_bytes()).is_ok(), "one"
+    entries.push(0)
+    let pack: Vec<u8> = pack_of(1, entries.as_view().as_bytes())
+    match refused(pack.as_view().as_bytes(), "trailing")
+        TrailingBytes(count) =>
+            assert count == 1, "one stray byte"
+        _ =>
+            assert false, "TrailingBytes"
+    0
+
+[[test]]
+fn test_receive_pack_refuses_a_declared_size_past_the_cap() -> i32
+    var entry: Vec<u8> = vec_new<u8>()
+    for b in [0x80 as u8 | BLOB_TYPE | 0x0f, 0xff, 0xff, 0xff, 0x7f]
+        entry.push(b)
+    let stream: Vec<u8> = zlib_of("abc".as_bytes())
+    entry.push_span(stream.as_view().as_bytes())
+    let pack: Vec<u8> = pack_of(1, entry.as_view().as_bytes())
+    match pack_error(refused(pack.as_view().as_bytes(), "oversize-object"))
+        ObjectTooLarge(_) => pass
+        _ =>
+            assert false, "ObjectTooLarge"
+    let many: Vec<u8> = pack_of(0xffffffff, "".as_bytes())
+    match pack_error(refused(many.as_view().as_bytes(), "oversize-count"))
+        TooManyObjects(_) => pass
+        _ =>
+            assert false, "TooManyObjects"
+    0
+
+[[test]]
+fn test_receive_pack_refuses_a_size_the_stream_does_not_match() -> i32
+    var entry: Vec<u8> = vec_new<u8>()
+    entry.push(BLOB_TYPE | 4)
+    let stream: Vec<u8> = zlib_of("abc".as_bytes())
+    entry.push_span(stream.as_view().as_bytes())
+    let pack: Vec<u8> = pack_of(1, entry.as_view().as_bytes())
+    match pack_error(refused(pack.as_view().as_bytes(), "size"))
+        SizeMismatch(declared, inflated) =>
+            assert declared == 4, "declared"
+            assert inflated == 3, "inflated"
+        _ =>
+            assert false, "SizeMismatch"
+    0
+
+[[test]]
+fn test_pack_receiver_refuses_bytes_past_its_limit() -> i32
+    var receiver: PackReceiver = PackReceiver.with_limit(HashKind.Sha1, 8)
+    assert receiver.feed("PACK".as_bytes()).is_ok(), "under the limit"
+    match receiver.feed("12345".as_bytes())
+        Ok(_) =>
+            assert false, "the ninth byte is refused"
+        Err(e) =>
+            match e
+                TooLarge(limit) =>
+                    assert limit == 8, "the limit is named"
+                _ =>
+                    assert false, "TooLarge"
+    assert receiver.received() == 4, "nothing past the limit is kept"
+    0
+
+# `receive_fetch_answer` on `answer` with a store that holds nothing.
+fn fetch_with_no_store(
+    answer: @Vec<u8>,
+    limit: i64,
+    dir: StrView
+) -> Result<VerifiedPack, ReceiveError>
+    let store: NoObjects = NoObjects {}
+    receive_fetch_answer(answer.as_view().as_bytes(), HashKind.Sha1, limit, dir, @store)
+
+# A fetch answer: the packfile header, then `frames`, then a flush.
+fn answer_of(frames: @Vec<Vec<u8>>) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    match write_line(@&out, "packfile")
+        Ok(_) => pass
+        Err(_) => pass
+    for i in 0..frames.len
+        let frame: [u8] = frames[i].as_view().as_bytes()
+        match write_data(@&out, frame)
+            Ok(_) => pass
+            Err(_) => pass
+    write_flush(@&out)
+    out
+
+[[test]]
+fn test_receive_fetch_answer_reports_the_servers_fatal_message() -> i32
+    var frames: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+    var fatal: Vec<u8> = vec_new<u8>()
+    fatal.push(BAND_FATAL)
+    fatal.push_view("upload-pack: not our ref")
+    frames.push(fatal)
+    let answer: Vec<u8> = answer_of(@frames)
+    let dir: String = scratch_dir("fatal")
+    match fetch_with_no_store(@answer, 1024, dir.as_view())
+        Ok(_) =>
+            assert false, "a fatal band ends the fetch"
+        Err(e) =>
+            match e
+                Remote(message) =>
+                    assert message.as_view().eq("upload-pack: not our ref"), "the server's words"
+                _ =>
+                    assert false, "Remote"
+    assert file_count(dir.as_view()) == 0, "nothing is installed"
+    0
+
+[[test]]
+fn test_receive_fetch_answer_caps_the_pack_it_buffers() -> i32
+    var frames: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+    for _ in 0..3
+        var frame: Vec<u8> = vec_new<u8>()
+        frame.push(BAND_PACK)
+        for _ in 0..1000
+            frame.push('x')
+        frames.push(frame)
+    let answer: Vec<u8> = answer_of(@frames)
+    let dir: String = scratch_dir("cap")
+    match fetch_with_no_store(@answer, 2500, dir.as_view())
+        Ok(_) =>
+            assert false, "the pack is over the cap"
+        Err(e) =>
+            match e
+                TooLarge(limit) =>
+                    assert limit == 2500, "the cap"
+                _ =>
+                    assert false, "TooLarge"
+    0
+
+[[test]]
+fn test_receive_fetch_answer_refuses_an_oversized_pkt_line() -> i32
+    var answer: Vec<u8> = vec_new<u8>()
+    match write_line(@&answer, "packfile")
+        Ok(_) => pass
+        Err(_) => pass
+    answer.push_view("fff0")
+    let dir: String = scratch_dir("pkt")
+    match fetch_with_no_store(@answer, 1024, dir.as_view())
+        Ok(_) =>
+            assert false, "the length is refused"
+        Err(e) =>
+            match e
+                Framing(_) => pass
+                _ =>
+                    assert false, "Framing"
+    0
+
+[[test]]
+fn test_receive_fetch_answer_without_a_pack_is_refused() -> i32
+    var answer: Vec<u8> = vec_new<u8>()
+    match write_line(@&answer, "packfile")
+        Ok(_) => pass
+        Err(_) => pass
+    let dir: String = scratch_dir("nopack")
+    match fetch_with_no_store(@answer, 1024, dir.as_view())
+        Ok(_) =>
+            assert false, "an answer cut before its flush"
+        Err(e) =>
+            match e
+                NoPack => pass
+                _ =>
+                    assert false, "NoPack"
+    0
