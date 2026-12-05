@@ -1,0 +1,139 @@
+# merge/commits: merge two commits as git's ort strategy merges them.
+#
+# The merge base comes from merge_bases. A single base is used as it is.
+# Two bases (a criss-cross) are first merged with each other, against their
+# own merge base, into a virtual base tree; that inner merge must be clean.
+# The three trees are then merged (merge_trees) and each file both sides
+# changed is merged line by line (resolve_contents).
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.merge.base { MergeBaseError, merge_bases }
+import lib.merge.content { ContentMergeError, Labels, ResolvedMerge, resolve_contents }
+import lib.merge.tree { MergedTree, TreeMergeError, merge_trees }
+import lib.object.commit { CommitObject, parse_commit }
+import lib.object.id { ObjectId }
+import lib.object.object { Object, ObjectKind }
+import lib.odb.loose { LooseStore }
+import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+import lib.tree_build { TreeError, TreeIds, build_tree }
+
+const MAX_VIRTUAL_BASES: i64 = 2
+const INNER_OURS: StrView = "Temporary merge branch 1"
+const INNER_THEIRS: StrView = "Temporary merge branch 2"
+
+# Why two commits could not be merged.
+pub enum CommitMergeError
+    Base(MergeBaseError)        # the merge bases could not be found
+    Tree(TreeMergeError)        # the trees could not be merged
+    Content(ContentMergeError)  # a file could not be merged
+    Build(TreeError)            # the virtual base tree could not be written
+    Odb(OdbError)               # a commit could not be read
+    NotACommit(ObjectId)        # the ID names a blob, tree or tag
+    BadCommit(ObjectId)         # the commit does not parse
+    VirtualBaseConflict         # the merge bases conflict with each other
+    TooManyBases(i64)           # more merge bases than a virtual base folds
+
+impl CommitMergeError
+    # One sentence naming what was wrong, for a command's fatal message.
+    pub fn describe(self: CommitMergeError) -> String
+        var out: String = string_new()
+        match self
+            Base(e) =>
+                let inner: String = e.describe()
+                out.push_str(inner.as_view())
+            Tree(e) =>
+                let inner: String = e.describe()
+                out.push_str(inner.as_view())
+            Content(e) =>
+                let inner: String = e.describe()
+                out.push_str(inner.as_view())
+            Build(e) =>
+                let inner: String = e.describe()
+                out.push_str(inner.as_view())
+            Odb(e) =>
+                let inner: String = e.describe()
+                out.push_str(inner.as_view())
+            NotACommit(id) =>
+                let hex: String = id.to_hex()
+                format_into(@&out, "object {hex.as_view()} is not a commit")
+            BadCommit(id) =>
+                let hex: String = id.to_hex()
+                format_into(@&out, "commit {hex.as_view()} does not parse")
+            VirtualBaseConflict =>
+                format_into(@&out, "the merge bases conflict with each other")
+            TooManyBases(count) =>
+                format_into(@&out, "{count} merge bases; at most two are supported")
+        out
+
+# The tree commit `id` records.
+fn tree_of_commit<S: ObjectStore>(store: @S, id: ObjectId) -> Result<ObjectId, CommitMergeError>
+    var buf: ObjectBuf = ObjectBuf.new()
+    let object: Object = match store.read(id, @&buf)
+        Ok(o) => o
+        Err(e) => return Err(CommitMergeError.Odb(e))
+    if object.kind() != ObjectKind.Commit
+        return Err(CommitMergeError.NotACommit(id))
+    match parse_commit(object.body(), id.kind())
+        Ok(commit) => Ok(commit.tree())
+        Err(_) => Err(CommitMergeError.BadCommit(id))
+
+fn merge_bases_of<S: ObjectStore>(store: @S, one: ObjectId,
+                            two: ObjectId) -> Result<Vec<ObjectId>, CommitMergeError>
+    match merge_bases(store, one, two)
+        Ok(bases) => Ok(bases)
+        Err(e) => Err(CommitMergeError.Base(e))
+
+# Merge three trees, then the contents of what both sides changed.
+fn merged_tree_ids<S: ObjectStore>(store: @S, writer: @LooseStore, base: Option<ObjectId>,
+                                  ours: ObjectId, theirs: ObjectId,
+                                  labels: @Labels) -> Result<ResolvedMerge, CommitMergeError>
+    let merged: MergedTree = match merge_trees(store, base, ours, theirs)
+        Ok(value) => value
+        Err(e) => return Err(CommitMergeError.Tree(e))
+    match resolve_contents(store, writer, @merged, labels)
+        Ok(value) => Ok(value)
+        Err(e) => Err(CommitMergeError.Content(e))
+
+# The tree to merge against for `bases`: None for none, the base's own tree
+# for one, and for two the tree of their clean merge, written to `writer`.
+fn virtual_base<S: ObjectStore>(store: @S, writer: @LooseStore,
+                             bases: @Vec<ObjectId>) -> Result<Option<ObjectId>, CommitMergeError>
+    if bases.len() == 0
+        return Ok(None)
+    if bases.len() == 1
+        return Ok(Some(tree_of_commit(store, bases.get(0))?))
+    if bases.len() > MAX_VIRTUAL_BASES
+        return Err(CommitMergeError.TooManyBases(bases.len()))
+    let one: ObjectId = bases.get(0)
+    let two: ObjectId = bases.get(1)
+    let inner: Vec<ObjectId> = merge_bases_of(store, one, two)?
+    let inner_base: Option<ObjectId> = virtual_base(store, writer, @inner)?
+    let labels: Labels = Labels { ours: INNER_OURS, theirs: INNER_THEIRS }
+    let one_tree: ObjectId = tree_of_commit(store, one)?
+    let two_tree: ObjectId = tree_of_commit(store, two)?
+    let folded: ResolvedMerge = merged_tree_ids(store, writer, inner_base, one_tree, two_tree,
+                                                @labels)?
+    if not folded.is_clean()
+        return Err(CommitMergeError.VirtualBaseConflict)
+    match build_tree(folded.index(), writer)
+        Ok(ids) => Ok(Some(ids.root()))
+        Err(e) => Err(CommitMergeError.Build(e))
+
+# Merge commit `theirs` into commit `ours`. Blobs and trees are read from
+# `store`; merged blobs and any virtual base tree are written to `writer`.
+# Conflict markers carry `labels`. Err when a commit, tree or blob cannot
+# be read or written, or when a criss-cross's bases cannot be folded into
+# one clean virtual base.
+pub fn merge_commits<S: ObjectStore>(store: @S, writer: @LooseStore, ours: ObjectId,
+                                     theirs: ObjectId,
+                                     labels: @Labels) -> Result<ResolvedMerge, CommitMergeError>
+    let bases: Vec<ObjectId> = merge_bases_of(store, ours, theirs)?
+    let base: Option<ObjectId> = virtual_base(store, writer, @bases)?
+    let ours_tree: ObjectId = tree_of_commit(store, ours)?
+    let theirs_tree: ObjectId = tree_of_commit(store, theirs)?
+    merged_tree_ids(store, writer, base, ours_tree, theirs_tree, labels)

@@ -1,0 +1,207 @@
+# test/test_merge_content.ritz - the file-level merge after the tree merge.
+#
+# Small trees in a scratch loose store, merged by merge_trees and then by
+# resolve_contents: changes to different lines merge into a new blob at
+# stage 0; overlapping changes keep stages 1-3 and git's conflict markers;
+# an add/add and a modify/delete are reported as such. merge_commits refuses
+# an ID that is not a commit. The command-level comparison with git is
+# test_merge_cmd.
+
+import ritzlib.fs { mkdir, path_join, remove_dir_all }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import lib.index { Index, index_new }
+import lib.merge.base { MergeBaseError }
+import lib.merge.commits { CommitMergeError, merge_commits }
+import lib.merge.content { Labels, Outcome, PathOutcome, ResolvedMerge, resolve_contents }
+import lib.merge.tree { MergedTree, merge_trees }
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { ObjectKind }
+import lib.object.tree { FileMode, TreeEntry, encode_tree }
+import lib.odb.loose { LooseStore }
+
+const DIR_MODE: i32 = 493
+const BASE_TEXT: StrView = "1\n2\n3\n"
+
+# A scratch `.git` with an empty objects directory; the caller removes it.
+[[test_helper]]
+fn scratch_git(suffix: StrView) -> String
+    let dir: String = sandbox_path("5764content", suffix)
+    match remove_dir_all(dir.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match mkdir(dir.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch directory is made"
+    let objects: String = path_join(dir.as_view(), "objects")
+    match mkdir(objects.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the objects directory is made"
+    dir
+
+fn remove_scratch(dir: StrView)
+    match remove_dir_all(dir)
+        Ok(_) => pass
+        Err(_) => pass
+
+[[test_helper]]
+fn open_store(git_dir: StrView) -> LooseStore
+    match LooseStore.open(git_dir, HashKind.Sha1)
+        Ok(store) => store
+        Err(_) =>
+            assert false, "the scratch store opens"
+            LooseStore { objects_dir: string_new(), kind: HashKind.Sha1 }
+
+[[test_helper]]
+fn store_object(store: @LooseStore, kind: ObjectKind, body: [u8]) -> ObjectId
+    match store.write(kind, body)
+        Ok(id) => id
+        Err(_) =>
+            assert false, "the object writes"
+            var zeros: [20]u8
+            ObjectId.Sha1(zeros)
+
+# A tree holding `n.txt` with `text`, or an empty tree for an empty `text`.
+[[test_helper]]
+fn tree_with(store: @LooseStore, text: StrView) -> ObjectId
+    var list: Vec<TreeEntry> = vec_new<TreeEntry>()
+    if not text.is_empty()
+        let id: ObjectId = store_object(store, ObjectKind.Blob, text.as_bytes())
+        list.push(TreeEntry { mode: FileMode.Regular, name: "n.txt", id: id })
+    let body: Vec<u8> = encode_tree(@list)
+    store_object(store, ObjectKind.Tree, body.as_view().as_bytes())
+
+# Merge `n.txt` three ways: `base` empty merges against no base tree.
+[[test_helper]]
+fn resolve(store: @LooseStore, base: StrView, ours: StrView, theirs: StrView) -> ResolvedMerge
+    var base_tree: Option<ObjectId> = None
+    if not base.is_empty()
+        base_tree = Some(tree_with(store, base))
+    let tree: MergedTree = match merge_trees(store, base_tree, tree_with(store, ours),
+                                             tree_with(store, theirs))
+        Ok(m) => m
+        Err(_) =>
+            assert false, "the trees merge"
+            MergedTree { index: index_new(2, HashKind.Sha1), conflicts: 0 }
+    let labels: Labels = Labels { ours: "HEAD", theirs: "side" }
+    match resolve_contents(store, store, @tree, @labels)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the contents merge"
+            let nothing: Vec<PathOutcome> = vec_new<PathOutcome>()
+            ResolvedMerge { index: index_new(2, HashKind.Sha1), outcomes: nothing, conflicts: 0 }
+
+# The one outcome `resolved` reports, for `n.txt`.
+[[test_helper]]
+fn only_outcome(resolved: @ResolvedMerge) -> @PathOutcome
+    let outcomes: @Vec<PathOutcome> = resolved.outcomes()
+    assert outcomes.len() == 1, "one path both sides changed"
+    assert outcomes[0].path.as_view().eq("n.txt"), "the path is n.txt"
+    @outcomes[0]
+
+# The stages `index` holds, in order.
+fn stages_of(index: @Index) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    for i in 0..index.entry_count()
+        match index.entry(i)
+            Some(e) => out.push(e.stage)
+            None => pass
+    out
+
+[[test]]
+fn test_resolve_contents_merges_changes_to_different_lines() -> i32
+    let git: String = scratch_git("clean")
+    let store: LooseStore = open_store(git.as_view())
+    let resolved: ResolvedMerge = resolve(@store, BASE_TEXT, "one\n2\n3\n", "1\n2\nthree\n")
+    assert resolved.is_clean(), "nothing conflicts"
+    let outcome: @PathOutcome = only_outcome(@resolved)
+    match outcome.outcome
+        Outcome.AutoMerged => pass
+        _ =>
+            assert false, "n.txt is auto-merged"
+    let merged: StrView = "one\n2\nthree\n"
+    let expected: ObjectId = store_object(@store, ObjectKind.Blob, merged.as_bytes())
+    let stages: Vec<u8> = stages_of(resolved.index())
+    assert stages.len() == 1, "one entry"
+    assert stages[0] == 0, "at stage 0"
+    match resolved.index().entry(0)
+        Some(e) =>
+            assert e.id.same(expected), "the entry is the merged blob"
+        None =>
+            assert false, "the index has the entry"
+    remove_scratch(git.as_view())
+    0
+
+[[test]]
+fn test_resolve_contents_marks_overlapping_changes_and_keeps_stages() -> i32
+    let git: String = scratch_git("conflict")
+    let store: LooseStore = open_store(git.as_view())
+    let resolved: ResolvedMerge = resolve(@store, BASE_TEXT, "1\nmine\n3\n", "1\nyours\n3\n")
+    assert not resolved.is_clean(), "the change overlaps"
+    let outcome: @PathOutcome = only_outcome(@resolved)
+    match outcome.outcome
+        Outcome.Content => pass
+        _ =>
+            assert false, "a content conflict"
+    match outcome.text
+        Some(text) =>
+            let marked: StrView = "1\n<<<<<<< HEAD\nmine\n=======\nyours\n>>>>>>> side\n3\n"
+            assert text.as_view().eq(marked), "git's markers with both labels"
+        None =>
+            assert false, "the conflict has marked text"
+    let stages: Vec<u8> = stages_of(resolved.index())
+    assert stages.len() == 3, "three stages"
+    assert stages[0] == 1 and stages[1] == 2 and stages[2] == 3, "stages 1, 2 and 3"
+    remove_scratch(git.as_view())
+    0
+
+[[test]]
+fn test_resolve_contents_reports_add_add_and_modify_delete() -> i32
+    let git: String = scratch_git("kinds")
+    let store: LooseStore = open_store(git.as_view())
+    let added: ResolvedMerge = resolve(@store, "", "mine\n", "yours\n")
+    match only_outcome(@added).outcome
+        Outcome.AddAdd => pass
+        _ =>
+            assert false, "two different adds are add/add"
+
+    let deleted: ResolvedMerge = resolve(@store, BASE_TEXT, "1\n2\n3\n4\n", "")
+    let outcome: @PathOutcome = only_outcome(@deleted)
+    match outcome.outcome
+        Outcome.DeletedByThem => pass
+        _ =>
+            assert false, "theirs deleted what ours changed"
+    assert outcome.text.is_none(), "no merged text"
+    assert outcome.outcome.is_conflict(), "a modify/delete is a conflict"
+    let stages: Vec<u8> = stages_of(deleted.index())
+    assert stages.len() == 2, "the base and ours"
+    remove_scratch(git.as_view())
+    0
+
+[[test]]
+fn test_merge_commits_refuses_an_id_that_is_not_a_commit() -> i32
+    let git: String = scratch_git("not-commit")
+    let store: LooseStore = open_store(git.as_view())
+    let tree: ObjectId = tree_with(@store, BASE_TEXT)
+    let labels: Labels = Labels { ours: "HEAD", theirs: "side" }
+    match merge_commits(@store, @store, tree, tree, @labels)
+        Ok(_) =>
+            assert false, "a tree is not merged as a commit"
+        Err(e) =>
+            match e
+                CommitMergeError.Base(inner) =>
+                    match inner
+                        MergeBaseError.NotACommit(id) =>
+                            assert id.same(tree), "the tree is named"
+                        _ =>
+                            assert false, "the merge base walk refuses the tree"
+                _ =>
+                    assert false, "the refusal comes from the merge base walk"
+    remove_scratch(git.as_view())
+    0

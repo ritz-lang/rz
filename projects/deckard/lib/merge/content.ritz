@@ -1,0 +1,238 @@
+# merge/content: merge the files a tree merge left unmerged, line by line.
+#
+# merge_trees settles every path one side can win whole; a path both sides
+# changed is left at stages 1-3. Each such path whose two sides are files is
+# merged here with ritzlib.merge3, as git's ort strategy merges it: a clean
+# result is written as a blob and staged at 0, and a conflict keeps its
+# stages along with the marked-up text the worktree gets. A path one side
+# deleted, or whose sides are not both regular files, stays unmerged. Each
+# such path's outcome is reported, for git's `Auto-merging` and `CONFLICT`
+# lines.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.merge3 { MergeOptions, MergeResult, merge3, merge_options_default }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import lib.index { Index, IndexEntry, index_entry_new, index_new }
+import lib.merge.tree { MergedTree }
+import lib.object.id { ObjectId }
+import lib.object.object { Object, ObjectKind }
+import lib.object.tree { FileMode }
+import lib.odb.loose { LooseStore }
+import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+
+const BASE_STAGE: i64 = 1
+const OURS_STAGE: i64 = 2
+const THEIRS_STAGE: i64 = 3
+const STAGE_SLOTS: i64 = 4
+
+# Why the contents could not be merged.
+pub enum ContentMergeError
+    Odb(OdbError)               # a blob could not be read or written
+    NotABlob(ObjectId)          # a file's ID names a tree, commit or tag
+
+impl ContentMergeError
+    # One sentence naming what was wrong, for a command's fatal message.
+    pub fn describe(self: ContentMergeError) -> String
+        var out: String = string_new()
+        match self
+            Odb(e) =>
+                let message: String = e.describe()
+                out.push_str(message.as_view())
+            NotABlob(id) =>
+                let hex: String = id.to_hex()
+                format_into(@&out, "object {hex.as_view()} is not a blob")
+        out
+
+# What the content merge made of one path both sides changed.
+pub enum Outcome
+    AutoMerged                  # both sides' changes merged cleanly
+    Content                     # the changes overlap; the text is marked
+    AddAdd                      # both added it differently; marked against nothing
+    DeletedByUs                 # ours deleted it and theirs changed it
+    DeletedByThem               # theirs deleted it and ours changed it
+    Unmergeable                 # a side is not a regular file, or the modes clash
+
+impl Outcome
+    # True for every outcome but a clean merge.
+    pub fn is_conflict(self: Outcome) -> bool
+        match self
+            AutoMerged => false
+            Content => true
+            AddAdd => true
+            DeletedByUs => true
+            DeletedByThem => true
+            Unmergeable => true
+
+# One path both sides changed, what became of it, and the merged text the
+# worktree gets when there is one (with conflict markers for a conflict).
+pub struct PathOutcome
+    path: String
+    outcome: Outcome
+    text: Option<String>
+
+# The merge's index and what became of each path both sides changed.
+pub struct ResolvedMerge
+    index: Index
+    outcomes: Vec<PathOutcome>
+    conflicts: i64
+
+impl ResolvedMerge
+    # The index: stage 0 for each merged path, stages 1-3 for each conflict,
+    # in path then stage order.
+    pub fn index(self: @ResolvedMerge) -> @Index
+        @self.index
+
+    # Each path both sides changed, in path order.
+    pub fn outcomes(self: @ResolvedMerge) -> @Vec<PathOutcome>
+        @self.outcomes
+
+    # True when every path merged.
+    pub fn is_clean(self: @ResolvedMerge) -> bool
+        self.conflicts == 0
+
+# The label each conflict marker carries: `<<<<<<< ours` and
+# `>>>>>>> theirs`.
+pub struct Labels
+    ours: StrView
+    theirs: StrView
+
+fn is_file_mode(mode: u32) -> bool
+    mode == FileMode.Regular as u32 or mode == FileMode.Executable as u32
+
+# The merged file's mode: a side that kept the base's mode takes the other's.
+# None when both sides changed it differently, or added it with two modes.
+fn merge_mode(base: Option<u32>, ours: u32, theirs: u32) -> Option<u32>
+    if ours == theirs
+        return Some(ours)
+    match base
+        Some(b) =>
+            if b == ours
+                return Some(theirs)
+            if b == theirs
+                return Some(ours)
+            None
+        None => None
+
+# The text of blob `id`, viewing `buf`.
+fn read_blob_text<S: ObjectStore>(store: @S, id: ObjectId,
+                             buf: @&ObjectBuf) -> Result<StrView, ContentMergeError>
+    let object: Object = match store.read(id, buf)
+        Ok(o) => o
+        Err(e) => return Err(ContentMergeError.Odb(e))
+    if object.kind() != ObjectKind.Blob
+        return Err(ContentMergeError.NotABlob(id))
+    Ok(strview_from_bytes(object.body()))
+
+# The entry at stage `stage` of one path's stages, or None.
+fn stage_entry(index: @Index, stages: [4]Option<i64>, stage: i64) -> Option<@IndexEntry>
+    match stages[stage]
+        Some(at) => index.entry(at)
+        None => None
+
+# Copy one path's stages from `index` into `out` unchanged.
+fn keep_stages(index: @Index, stages: [4]Option<i64>, out: @&Index)
+    for stage in BASE_STAGE..STAGE_SLOTS
+        match stage_entry(index, stages, stage)
+            Some(entry) => out.add(entry.copy())
+            None => pass
+
+# Content-merge one unmerged path, given which entries of `index` hold its
+# stages, into `out` and `outcomes`.
+fn merge_file_stages<S: ObjectStore>(store: @S, writer: @LooseStore, index: @Index,
+                                     path: StrView, stages: [4]Option<i64>, labels: @Labels,
+                                     out: @&Index,
+                                     outcomes: @&Vec<PathOutcome>) -> Result<(), ContentMergeError>
+    let ours: @IndexEntry = match stage_entry(index, stages, OURS_STAGE)
+        Some(e) => e
+        None => return keep_unmerged(index, stages, path, Outcome.DeletedByUs, out, outcomes)
+    let theirs: @IndexEntry = match stage_entry(index, stages, THEIRS_STAGE)
+        Some(e) => e
+        None => return keep_unmerged(index, stages, path, Outcome.DeletedByThem, out, outcomes)
+    if not is_file_mode(ours.stat.mode) or not is_file_mode(theirs.stat.mode)
+        return keep_unmerged(index, stages, path, Outcome.Unmergeable, out, outcomes)
+
+    var base_buf: ObjectBuf = ObjectBuf.new()
+    var ours_buf: ObjectBuf = ObjectBuf.new()
+    var theirs_buf: ObjectBuf = ObjectBuf.new()
+    var base_text: StrView = ""
+    var base_mode: Option<u32> = None
+    var conflict: Outcome = Outcome.AddAdd
+    match stage_entry(index, stages, BASE_STAGE)
+        Some(base) =>
+            if is_file_mode(base.stat.mode)
+                base_text = read_blob_text(store, base.id, @&base_buf)?
+            base_mode = Some(base.stat.mode)
+            conflict = Outcome.Content
+        None => pass
+    let ours_text: StrView = read_blob_text(store, ours.id, @&ours_buf)?
+    let theirs_text: StrView = read_blob_text(store, theirs.id, @&theirs_buf)?
+
+    var opts: MergeOptions = merge_options_default()
+    opts.set_labels(labels.ours, "", labels.theirs)
+    let result: MergeResult = merge3(base_text, ours_text, theirs_text, opts)
+    let merged: String = string_from(result.text())
+    match merge_mode(base_mode, ours.stat.mode, theirs.stat.mode)
+        Some(mode) =>
+            if not result.has_conflicts()
+                let id: ObjectId = match writer.write(ObjectKind.Blob, merged.as_view().as_bytes())
+                    Ok(value) => value
+                    Err(e) => return Err(ContentMergeError.Odb(e))
+                out.add(index_entry_new(path, id, mode))
+                outcomes.push(path_outcome(path, Outcome.AutoMerged, Some(merged)))
+                return Ok(())
+        None => conflict = Outcome.Unmergeable
+    keep_stages(index, stages, out)
+    outcomes.push(path_outcome(path, conflict, Some(merged)))
+    Ok(())
+
+# Leave `path` unmerged, with no merged text, as `outcome`.
+fn keep_unmerged(index: @Index, stages: [4]Option<i64>, path: StrView, outcome: Outcome,
+                 out: @&Index, outcomes: @&Vec<PathOutcome>) -> Result<(), ContentMergeError>
+    keep_stages(index, stages, out)
+    outcomes.push(path_outcome(path, outcome, None))
+    Ok(())
+
+fn path_outcome(path: StrView, outcome: Outcome, text: Option<String>) -> PathOutcome
+    PathOutcome { path: string_from(path), outcome: outcome, text: text }
+
+# Merge the contents of every path `merged` leaves unmerged. Blobs are read
+# from `store`; each cleanly merged file is written to `writer` and staged
+# at 0, and each conflict keeps its stages. Err when
+# a blob cannot be read or written.
+pub fn resolve_contents<S: ObjectStore>(store: @S, writer: @LooseStore, merged: @MergedTree,
+                                        labels: @Labels) -> Result<ResolvedMerge, ContentMergeError>
+    let index: @Index = merged.index()
+    var out: Index = index_new(index.version(), index.hash_kind())
+    var outcomes: Vec<PathOutcome> = vec_new<PathOutcome>()
+    let count: i64 = index.entry_count()
+    var at: i64 = 0
+    while at < count
+        let first: @IndexEntry = match index.entry(at)
+            Some(e) => e
+            None => break
+        if first.stage == 0
+            out.add(first.copy())
+            at += 1
+            continue
+        let path: StrView = first.path.as_view()
+        var stages: [4]Option<i64> = [None, None, None, None]
+        var end: i64 = at
+        while end < count
+            match index.entry(end)
+                Some(e) =>
+                    if not e.path.as_view().eq(path)
+                        break
+                    stages[e.stage as i64] = Some(end)
+                None => break
+            end += 1
+        merge_file_stages(store, writer, index, path, stages, labels, @&out, @&outcomes)?
+        at = end
+    var conflicts: i64 = 0
+    for i in 0..outcomes.len()
+        if outcomes[i].outcome.is_conflict()
+            conflicts += 1
+    Ok(ResolvedMerge { index: out, outcomes: outcomes, conflicts: conflicts })

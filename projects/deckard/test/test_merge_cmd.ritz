@@ -1,0 +1,296 @@
+# test/test_merge_cmd.ritz - `deckard merge` checked against real git.
+#
+# Each case builds the same history in a deckard repository and a git
+# control, merges with each, and compares what git reads back: the branch
+# and its reflogs byte for byte (so a merge commit has git's ID), the index
+# as `git ls-files -s` lists it and the worktree as `git status` sees it.
+
+import ritzlib.fs { path_join, read_file }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, buf_contains, buf_eq }
+
+import test.support.twin {
+    Twin,
+    commit_both,
+    deckard_ok,
+    deckard_try,
+    git_both,
+    git_file_absent,
+    git_ok,
+    git_try,
+    same_git_answer,
+    same_git_file,
+    same_streams,
+    twin_with_history,
+}
+
+# Switch both repositories to branch `name`.
+[[test_helper]]
+fn checkout_both(twin: @Twin, name: StrView)
+    let args: [3]StrView = ["checkout", "-q", name]
+    git_both(twin, @args)
+
+# Create branch `name` at HEAD in both repositories and switch to it.
+[[test_helper]]
+fn branch_both(twin: @Twin, name: StrView)
+    let args: [4]StrView = ["checkout", "-q", "-b", name]
+    git_both(twin, @args)
+
+# Delete `file` and commit that in both repositories.
+[[test_helper]]
+fn delete_both(twin: @Twin, file: StrView, message: StrView)
+    let rm: [3]StrView = ["rm", "-q", file]
+    git_both(twin, @rm)
+    let commit: [4]StrView = ["commit", "-q", "-m", message]
+    git_both(twin, @commit)
+
+# Merge `rev` with git in both repositories: shared history.
+[[test_helper]]
+fn merge_both(twin: @Twin, rev: StrView)
+    let args: [3]StrView = ["merge", "-q", rev]
+    git_both(twin, @args)
+
+# `merge <rev>` by deckard in ours and by git in theirs; both must exit 0.
+[[test_helper]]
+fn merge_each(twin: @Twin, rev: StrView)
+    let args: [2]StrView = ["merge", rev]
+    deckard_ok(twin.ours(), @args)
+    git_ok(twin.theirs(), @args)
+
+# True when the index, the worktree and `branch` with its reflogs read the
+# same in both repositories.
+[[test_helper]]
+fn same_result(twin: @Twin, branch: StrView) -> bool
+    let stages: [2]StrView = ["ls-files", "-s"]
+    let status: [3]StrView = ["status", "--porcelain", "--untracked-files=all"]
+    let tree: [3]StrView = ["rev-parse", "HEAD^{tree}", branch]
+    let same_index: bool = same_git_answer(twin, @stages)
+    let same_worktree: bool = same_git_answer(twin, @status)
+    let same_trees: bool = same_git_answer(twin, @tree)
+    same_index and same_worktree and same_trees and same_git_file(twin, "logs/HEAD")
+
+# The bytes of worktree file `rel` under `root`.
+[[test_helper]]
+fn worktree_file(root: StrView, rel: StrView) -> String
+    let path: String = path_join(root, rel)
+    match read_file(path.as_view())
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the worktree file exists"
+            path
+
+# True when worktree file `rel` holds the same bytes in both repositories.
+[[test_helper]]
+fn same_worktree_file(twin: @Twin, rel: StrView) -> bool
+    let a: String = worktree_file(twin.ours(), rel)
+    let b: String = worktree_file(twin.theirs(), rel)
+    buf_eq(a.as_view().as_bytes(), b.as_view().as_bytes())
+
+# `merge <rev>` by deckard and by git, each expected to stop on a conflict
+# (exit 1), printing the same report.
+[[test_helper]]
+fn conflict_each(twin: @Twin, rev: StrView)
+    let args: [2]StrView = ["merge", rev]
+    let ours: Captured = deckard_try(twin.ours(), @args)
+    let theirs: Captured = git_try(twin.theirs(), @args)
+    assert theirs.status.exit_code == 1, "git stops on the conflict"
+    assert ours.status.exit_code == 1, "deckard stops on the conflict"
+    assert same_streams(@ours, @theirs), "the CONFLICT lines are git's"
+
+# True when the merge state files read the same in both repositories.
+[[test_helper]]
+fn same_merge_state(twin: @Twin) -> bool
+    let heads: bool = same_git_file(twin, "MERGE_HEAD") and same_git_file(twin, "ORIG_HEAD")
+    let message: bool = same_git_file(twin, "MERGE_MSG") and same_git_file(twin, "MERGE_MODE")
+    let result: bool = same_git_file(twin, "AUTO_MERGE") and same_git_file(twin, "refs/heads/main")
+    heads and message and result
+
+# Both sides change the middle line of n.txt; main is checked out.
+[[test_helper]]
+fn twin_with_content_conflict(prefix: StrView) -> Twin
+    let twin: Twin = twin_with_history(prefix)
+    commit_both(@twin, "n.txt", "1\n2\n3\n", "numbers")
+    branch_both(@twin, "side")
+    commit_both(@twin, "n.txt", "1\nside\n3\n", "side changes two")
+    checkout_both(@twin, "main")
+    commit_both(@twin, "n.txt", "1\nmain\n3\n", "main changes two")
+    twin
+
+[[test]]
+fn test_merge_fast_forwards_onto_a_descendant() -> i32
+    let twin: Twin = twin_with_history("5764merge-ff")
+    branch_both(@twin, "side")
+    commit_both(@twin, "c.txt", "c\n", "three")
+    checkout_both(@twin, "main")
+    merge_each(@twin, "side")
+    assert same_result(@twin, "main"), "main moves to side's commit"
+    assert same_git_file(@twin, "refs/heads/main"), "the branch holds side's ID"
+    assert same_git_file(@twin, "logs/refs/heads/main"), "the reflog says it fast-forwarded"
+    assert same_git_file(@twin, "ORIG_HEAD"), "ORIG_HEAD is the old tip"
+    assert git_file_absent(twin.ours(), "MERGE_HEAD"), "a fast-forward leaves no MERGE_HEAD"
+    twin.remove()
+    0
+
+[[test]]
+fn test_merge_of_an_ancestor_is_already_up_to_date() -> i32
+    let twin: Twin = twin_with_history("5764merge-uptodate")
+    let args: [2]StrView = ["merge", "HEAD~1"]
+    let ours: Captured = deckard_ok(twin.ours(), @args)
+    let theirs: Captured = git_ok(twin.theirs(), @args)
+    assert same_streams(@ours, @theirs), "both say `Already up to date.`"
+    assert same_result(@twin, "main"), "nothing moves"
+    assert git_file_absent(twin.ours(), "ORIG_HEAD"), "nothing is recorded"
+    twin.remove()
+    0
+
+[[test]]
+fn test_merge_commits_a_clean_three_way_merge_with_both_parents() -> i32
+    let twin: Twin = twin_with_history("5764merge-clean")
+    branch_both(@twin, "side")
+    commit_both(@twin, "c.txt", "c\n", "side adds c")
+    delete_both(@twin, "b.txt", "side drops b")
+    checkout_both(@twin, "main")
+    commit_both(@twin, "a.txt", "a\nmore a\n", "main grows a")
+    merge_each(@twin, "side")
+    assert same_result(@twin, "main"), "the merged tree is git's"
+    assert same_git_file(@twin, "refs/heads/main"), "the merge commit has git's ID"
+    assert same_git_file(@twin, "logs/refs/heads/main"), "the reflog names the ort strategy"
+    assert same_git_file(@twin, "ORIG_HEAD"), "ORIG_HEAD is main's old tip"
+    assert git_file_absent(twin.ours(), "MERGE_HEAD"), "a committed merge leaves no MERGE_HEAD"
+    twin.remove()
+    0
+
+[[test]]
+fn test_merge_combines_changes_to_different_lines_of_one_file() -> i32
+    let twin: Twin = twin_with_history("5764merge-content")
+    commit_both(@twin, "n.txt", "1\n2\n3\n4\n5\n6\n", "numbers")
+    branch_both(@twin, "side")
+    commit_both(@twin, "n.txt", "1\n2\n3\n4\n5\nsix\n", "side changes six")
+    checkout_both(@twin, "main")
+    commit_both(@twin, "n.txt", "one\n2\n3\n4\n5\n6\n", "main changes one")
+    merge_each(@twin, "side")
+    assert same_result(@twin, "main"), "n.txt holds both changes"
+    assert same_git_file(@twin, "refs/heads/main"), "the merge commit has git's ID"
+    twin.remove()
+    0
+
+[[test]]
+fn test_merge_names_the_branch_it_merges_into() -> i32
+    let twin: Twin = twin_with_history("5764merge-into")
+    branch_both(@twin, "side")
+    commit_both(@twin, "c.txt", "c\n", "side adds c")
+    checkout_both(@twin, "main~1")
+    branch_both(@twin, "feat")
+    commit_both(@twin, "f.txt", "f\n", "feat adds f")
+    merge_each(@twin, "side")
+    assert same_git_file(@twin, "refs/heads/feat"), "the message ends `into feat`"
+    twin.remove()
+    0
+
+[[test]]
+fn test_merge_resolves_a_criss_cross_through_a_virtual_base() -> i32
+    let twin: Twin = twin_with_history("5764merge-criss")
+    commit_both(@twin, "n.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n", "numbers")
+    branch_both(@twin, "side")
+    commit_both(@twin, "n.txt", "1\n2\n3\n4\n5\n6\n7\n8\nnine\n", "side changes nine")
+    checkout_both(@twin, "main")
+    commit_both(@twin, "n.txt", "one\n2\n3\n4\n5\n6\n7\n8\n9\n", "main changes one")
+    branch_both(@twin, "pivot")
+    merge_both(@twin, "side")
+    checkout_both(@twin, "side")
+    merge_both(@twin, "main")
+    commit_both(@twin, "s.txt", "s\n", "side adds s")
+    checkout_both(@twin, "pivot")
+    commit_both(@twin, "n.txt", "1\n2\n3\n4\n5\n6\n7\n8\nnine\n", "pivot reverts one")
+    merge_each(@twin, "side")
+    assert same_result(@twin, "pivot"), "the revert survives: the base is both bases merged"
+    assert same_git_file(@twin, "refs/heads/pivot"), "the merge commit has git's ID"
+    twin.remove()
+    0
+
+[[test]]
+fn test_merge_refuses_to_overwrite_a_local_change() -> i32
+    let twin: Twin = twin_with_history("5764merge-dirty")
+    branch_both(@twin, "side")
+    commit_both(@twin, "a.txt", "a\nside\n", "side changes a")
+    checkout_both(@twin, "main")
+    commit_both(@twin, "c.txt", "c\n", "main adds c")
+    let ls: [2]StrView = ["rev-parse", "HEAD"]
+    let before: Captured = git_ok(twin.ours(), @ls)
+    let args: [2]StrView = ["merge", "side"]
+    let edit: [3]StrView = ["update-index", "--chmod=+x", "a.txt"]
+    git_ok(twin.ours(), @edit)
+    let refused: Captured = deckard_try(twin.ours(), @args)
+    assert refused.status.exit_code != 0, "a staged change to a merged path is refused"
+    let after: Captured = git_ok(twin.ours(), @ls)
+    assert same_streams(@before, @after), "HEAD did not move"
+    assert git_file_absent(twin.ours(), "ORIG_HEAD"), "nothing is recorded"
+    twin.remove()
+    0
+
+[[test]]
+fn test_merge_without_a_revision_is_a_usage_error() -> i32
+    let twin: Twin = twin_with_history("5764merge-usage")
+    let args: [1]StrView = ["merge"]
+    let refused: Captured = deckard_try(twin.ours(), @args)
+    assert refused.status.exit_code == 129, "usage exits 129"
+    let unknown: [2]StrView = ["merge", "no-such-rev"]
+    let missing: Captured = deckard_try(twin.ours(), @unknown)
+    assert missing.status.exit_code == 1, "an unknown revision is refused as git refuses it"
+    let named: StrView = "no-such-rev"
+    assert buf_contains(missing.output(), named.as_bytes()), "the revision is named"
+    twin.remove()
+    0
+
+[[test]]
+fn test_merge_leaves_a_content_conflict_marked_and_staged() -> i32
+    let twin: Twin = twin_with_content_conflict("5764merge-conflict")
+    conflict_each(@twin, "side")
+    assert same_result(@twin, "main"), "stages 1-3 and an unmoved HEAD"
+    assert same_worktree_file(@twin, "n.txt"), "n.txt holds git's conflict markers"
+    assert same_merge_state(@twin), "the MERGE_* files, ORIG_HEAD and AUTO_MERGE are git's"
+    twin.remove()
+    0
+
+[[test]]
+fn test_merge_stages_add_add_and_modify_delete_as_git_does() -> i32
+    let twin: Twin = twin_with_history("5764merge-kinds")
+    commit_both(@twin, "d.txt", "d\n", "add d")
+    branch_both(@twin, "side")
+    commit_both(@twin, "c.txt", "side c\n", "side adds c")
+    delete_both(@twin, "b.txt", "side drops b")
+    commit_both(@twin, "d.txt", "side d\n", "side changes d")
+    checkout_both(@twin, "main")
+    commit_both(@twin, "c.txt", "main c\n", "main adds c")
+    commit_both(@twin, "b.txt", "main b\n", "main changes b")
+    delete_both(@twin, "d.txt", "main drops d")
+    conflict_each(@twin, "side")
+    assert same_result(@twin, "main"), "each path's stages are git's"
+    assert same_worktree_file(@twin, "c.txt"), "add/add is marked against an empty base"
+    assert same_worktree_file(@twin, "b.txt"), "our modified b.txt is left in the tree"
+    assert same_worktree_file(@twin, "d.txt"), "their modified d.txt is left in the tree"
+    assert same_merge_state(@twin), "the merge state is git's"
+    twin.remove()
+    0
+
+[[test]]
+fn test_merge_abort_restores_head_index_and_worktree() -> i32
+    let twin: Twin = twin_with_content_conflict("5764merge-abort")
+    conflict_each(@twin, "side")
+    let abort: [2]StrView = ["merge", "--abort"]
+    deckard_ok(twin.ours(), @abort)
+    git_ok(twin.theirs(), @abort)
+    assert same_result(@twin, "main"), "the index and worktree are HEAD's again"
+    assert same_worktree_file(@twin, "n.txt"), "n.txt lost its markers"
+    assert git_file_absent(twin.ours(), "MERGE_HEAD"), "MERGE_HEAD is gone"
+    assert git_file_absent(twin.ours(), "MERGE_MSG"), "MERGE_MSG is gone"
+    assert git_file_absent(twin.ours(), "MERGE_MODE"), "MERGE_MODE is gone"
+    assert git_file_absent(twin.ours(), "AUTO_MERGE"), "AUTO_MERGE is gone"
+
+    let again: Captured = deckard_try(twin.ours(), @abort)
+    let control: Captured = git_try(twin.theirs(), @abort)
+    assert again.status.exit_code == 128, "no merge to abort is fatal"
+    assert same_streams(@again, @control), "the refusal is git's"
+    twin.remove()
+    0
