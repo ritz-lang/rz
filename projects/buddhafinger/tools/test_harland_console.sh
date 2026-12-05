@@ -60,6 +60,7 @@ EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
+. "$HARLAND_DIR/tools/qemu_epoll.sh"
 command -v qemu-img >/dev/null || setup_error "qemu-img not found (qemu-utils)"
 command -v python3 >/dev/null || setup_error "python3 not found"
 if [ -n "${OVMF_CODE:-}" ]; then

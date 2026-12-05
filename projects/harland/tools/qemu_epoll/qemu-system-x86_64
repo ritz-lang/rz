@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""qemu-system-x86_64 with its main loop on epoll, not io_uring.
+
+QEMU 10.2 moved the main loop's fd monitoring onto io_uring inside the glib
+event loop, and that path loses wakeups: a block request that a vCPU thread
+starts from an MMIO write (xhci's usb-storage, AHCI, NVMe) completes, but the
+main loop sleeps through it until some other event wakes it. Under TCG the
+emulated LAPIC/PIT timers wake the loop every few milliseconds and hide the
+loss; under KVM those timers live in the kernel, nothing wakes the loop, and
+OVMF's 5 s USB/AHCI timeouts fire ("BdsDxe: failed to load Boot0002 ... Not
+Found", or a BDS that never reaches the loader). Upstream fixed it after
+10.2.1 (2ae361ef1d "aio-posix: notify main loop when SQEs are queued",
+961fcc0f22 "fdmon-io_uring: check CQ ring directly in gsource_check").
+
+QEMU has no switch for the main loop's fd monitor, but it falls back to
+epoll when io_uring_setup fails. This shim installs a seccomp filter that
+fails io_uring_setup with ENOSYS, as on a kernel without io_uring, and execs
+the next qemu-system-x86_64 on PATH with the same arguments. The filter is
+inherited across exec and touches no other syscall.
+
+tools/qemu_epoll.sh puts this directory first on PATH.
+"""
+
+import ctypes
+import os
+import struct
+import sys
+
+NAME = "qemu-system-x86_64"
+
+PR_SET_NO_NEW_PRIVS = 38
+PR_SET_SECCOMP = 22
+SECCOMP_MODE_FILTER = 2
+SECCOMP_RET_ALLOW = 0x7FFF0000
+SECCOMP_RET_ERRNO = 0x00050000
+AUDIT_ARCH_X86_64 = 0xC000003E
+NR_IO_URING_SETUP = 425          # x86_64
+ENOSYS = 38
+
+BPF_LD_W_ABS = 0x20
+BPF_JEQ_K = 0x15
+BPF_RET_K = 0x06
+SECCOMP_DATA_NR = 0
+SECCOMP_DATA_ARCH = 4
+
+
+def _insn(code: int, jt: int, jf: int, k: int) -> bytes:
+    return struct.pack("<HBBI", code, jt, jf, k)
+
+
+# On x86_64, io_uring_setup returns ENOSYS; every other syscall, and every
+# syscall on another architecture, is allowed.
+FILTER = b"".join([
+    _insn(BPF_LD_W_ABS, 0, 0, SECCOMP_DATA_ARCH),
+    _insn(BPF_JEQ_K, 0, 3, AUDIT_ARCH_X86_64),
+    _insn(BPF_LD_W_ABS, 0, 0, SECCOMP_DATA_NR),
+    _insn(BPF_JEQ_K, 0, 1, NR_IO_URING_SETUP),
+    _insn(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | ENOSYS),
+    _insn(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
+])
+
+
+def refuse_io_uring() -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    prctl = libc.prctl
+    prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,
+                      ctypes.c_ulong, ctypes.c_ulong]
+    prog = ctypes.create_string_buffer(FILTER, len(FILTER))
+    fprog = ctypes.create_string_buffer(
+        struct.pack("<H6xQ", len(FILTER) // 8, ctypes.addressof(prog)))
+    if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl(PR_SET_NO_NEW_PRIVS)")
+    if prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.addressof(fprog), 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl(PR_SET_SECCOMP)")
+
+
+def real_qemu() -> str | None:
+    """The first qemu-system-x86_64 on PATH that is not this shim."""
+    me = os.path.realpath(__file__)
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        cand = os.path.join(d or ".", NAME)
+        if (os.path.isfile(cand) and os.access(cand, os.X_OK)
+                and os.path.realpath(cand) != me):
+            return cand
+    return None
+
+
+def main() -> int:
+    qemu = real_qemu()
+    if qemu is None:
+        print(f"{NAME} (qemu_epoll shim): no {NAME} on PATH", file=sys.stderr)
+        return 127
+    try:
+        refuse_io_uring()
+    except OSError as e:
+        print(f"{NAME} (qemu_epoll shim): cannot install the seccomp filter: {e}",
+              file=sys.stderr)
+        return 126
+    os.execv(qemu, [qemu, *sys.argv[1:]])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

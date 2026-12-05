@@ -11,10 +11,13 @@
 # the mode up front as `boot: KVM` or `boot: TCG (<why>)`. An explicit ACCEL
 # in the environment wins over the probe; REQUIRE_KVM=1 turns a TCG
 # accel_setup into `SKIP: KVM unavailable (REQUIRE_KVM=1)` and exit 0.
-# accel_timeout scales a boot cap for the chosen mode.
+# accel_timeout scales a boot cap for the chosen mode. Sourcing it also
+# sources qemu_epoll.sh: QEMU's main loop runs on epoll, not io_uring.
 #
 # tools/test_harland_accel_probe.py (projects/ritz/tools) holds every boot
 # script to this.
+
+. "$(dirname "${BASH_SOURCE[0]}")/qemu_epoll.sh"
 
 # detect_accel: ACCEL=kvm if QEMU really starts under KVM, else ACCEL=tcg
 # and ACCEL_WHY saying what stopped it.

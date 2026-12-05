@@ -16,6 +16,9 @@ from pathlib import Path
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from case_table import assert_rows  # noqa: E402
+
 PKG_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = PKG_DIR.parents[1]
 RZ_PATH = REPO_ROOT / "rz0"
@@ -54,9 +57,13 @@ def test_rz_offers_only_the_kept_commands():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("symbol", DELETED_RZ_SYMBOLS)
-def test_rz_dead_symbol_is_gone(symbol):
-    assert not hasattr(_load_rz(), symbol)
+def test_rz_dead_symbols_are_gone():
+    rz = _load_rz()
+
+    def gone(symbol):
+        assert not hasattr(rz, symbol), f"rz defines {symbol} again"
+
+    assert_rows(gone, [(symbol, (symbol,)) for symbol in DELETED_RZ_SYMBOLS])
 
 
 @pytest.mark.unit
