@@ -92,10 +92,10 @@ import netstack.ipv6 {
     ipv6_chain, ipv6_header_write,
 }
 import netstack.neighbor {
-    NeighborTable, NeighborObserved, neighbor_table_new, ns_write,
+    NeighborTable, NeighborObserved, NaReply, neighbor_table_new, na_reply, na_write, ns_write,
     REACHABLE_TIME_MS, RETRANS_TIMER_MS,
 }
-import netstack.ndp { NDP_HOP_LIMIT, NdpMessage, ndp_parse }
+import netstack.ndp { NDP_HOP_LIMIT, NdpMessage, NdpOptions, ndp_parse }
 import netstack.mcast { solicited_node, multicast_mac }
 import netstack.icmp { IcmpRx, IcmpType, icmp_parse, icmp_should_reply, icmp_reply_next_hop, icmp_echo_reply_frame_write, icmp_echo_request_frame_write }
 import netstack.icmpv6 {
@@ -282,8 +282,7 @@ fn slirp_v6_addr() -> Ipv6Addr
 # The next hop's MAC for an on-link IPv6 destination whose neighbour entry
 # is not resolved. QEMU's user network answers every on-link address itself
 # behind one host MAC and does not need a solicitation; the neighbour
-# cache above wins when a real link has advertised one. Emitting a
-# solicitation on a miss is the remaining NDP work, not wired here.
+# cache above wins when a real link has advertised one.
 const SLIRP_GATEWAY_MAC: MacAddr = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]
 
 # What happened to one send.
@@ -1454,10 +1453,39 @@ impl<N: Nic> NetSvc<N>
             Err(_) =>
                 self.on_icmpv6_echo(src, dst, message, packet, now)
                 return
+        match ndp
+            NdpMessage.NeighborSolicitation(target, options) =>
+                self.advertise_v6(src, target, @options)
+                return
+            _ => pass
         match self.neighbors.observe(ndp, src, now)
             NeighborObserved.Ignored =>
                 self.counters.rx_drops += 1
             _ => pass
+
+    # Answer a Neighbor Solicitation for this host's address with the
+    # advertisement na_reply decides on.
+    fn advertise_v6(self: @&NetSvc<N>, src: Ipv6Addr, target: Ipv6Addr, options: @NdpOptions)
+        let ours: Ipv6Addr = slirp_v6_addr()
+        let reply: NaReply = match na_reply(src, target, options, ours)
+            Some(r) => r
+            None => return
+        let dst_mac: MacAddr = match reply.dst_mac
+            Some(mac) => mac
+            None => self.next_hop_mac(reply.dst)
+        let out: [u8] = self.out_buf()
+        let msg_at = ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
+        let n = match na_write(ours, self.link.mac, reply.flags, @reply.dst, out[msg_at..out.len])
+            Ok(n) => n
+            Err(_) => return
+        let packet: [u8] = out[ETH_PAYLOAD_OFF..out.len]
+        match ipv6_header_write(packet, ours, reply.dst, NextHeader.Icmpv6, NDP_HOP_LIMIT, n)
+            Ok(_) => pass
+            Err(_) => return
+        match eth_header_write(out, dst_mac, self.link.mac, EtherType.Ipv6)
+            Ok(_) => pass
+            Err(_) => return
+        self.send_frame(out[0..ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + n])
 
     # An ICMPv6 echo request or reply (RFC 4443 section 4.2). A request
     # addressed to this host is answered from that address; a reply
