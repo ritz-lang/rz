@@ -63,13 +63,13 @@ MUTATION_FILE = Path("ritz1/src/main.ritz")
 MUTATION_FROM = (
     "    let m: *Module = parse_module(p)\n"
     "\n"
-    "    if p.error != 0\n"
+    "    if p.error\n"
 )
 MUTATION_TO = (
     "    parse_module(p)\n"
     "    let m: *Module = p.module  # AGAST #1322 mutant: keep the partial module\n"
     "\n"
-    "    if p.error != p.error\n"
+    "    if p.error and not p.error\n"
 )
 
 # --- The two fixture implementations, as literal source ----------------------
