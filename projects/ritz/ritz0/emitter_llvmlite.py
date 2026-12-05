@@ -5877,7 +5877,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         A fn renamed in this compile keeps the symbol its written name gives
         (`original_fn_name`), so importers, which compute it from the name
-        they read, agree (import_resolver._rename_own_private_fn, #5627)."""
+        they read, agree (import_resolver._rename_private_fn, #5627)."""
         name = getattr(fn_def, 'original_fn_name', None) or fn_def.name
         digest = hashlib.sha256(
             symbol_file_key(fn_def.source_file).encode()).hexdigest()[:8]

@@ -198,3 +198,46 @@ def test_calling_one_of_two_private_be16s_is_a_located_error(compiler, tmp_path)
     assert "`be16` is private to m" in out, out
     assert f"{tmp_path / 't.ritz'}:6:" in out or "t.ritz:6:" in out, out
     assert CONFLICT not in out, out
+
+
+# m's generic calls m's private `helper`, and is instanced in t's object,
+# where another file's `helper` holds the name: the instance still reaches
+# m's (grab's `pub fn exchange` beside dns resolver's private one).
+# ritz1 binds the instance's call to the kept `helper`: silently to a `pub`
+# one, or refused as private to the importer (#5748).
+GENERIC_COMPILERS = ["ritz0"] + [
+    pytest.param(c, marks=pytest.mark.xfail(strict=True, reason="#5748"))
+    for c in ("ritz1_bootstrap", "ritz1")]
+
+M_GENERIC = ("fn helper() -> i32\n    7\n\n"
+             "pub fn f<T>(v: i32) -> i32\n    helper() + v\n")
+
+
+@pytest.mark.parametrize("compiler", GENERIC_COMPILERS)
+def test_an_imported_generic_reaches_its_private_beside_a_pub(compiler, tmp_path):
+    _write(tmp_path, {
+        "m": M_GENERIC,
+        "p": "pub fn helper() -> i32\n    20\n",
+        "t": "import m\nimport p\n\nfn main() -> i32\n    f<i32>(1) + helper()\n"})
+    assert _run(compiler, tmp_path, ["m", "p", "t"]) == 28
+
+
+@pytest.mark.parametrize("compiler", GENERIC_COMPILERS)
+def test_an_imported_generic_reaches_its_private_beside_the_importers(compiler, tmp_path):
+    _write(tmp_path, {
+        "m": M_GENERIC,
+        "t": "import m\n\nfn helper() -> i32\n    30\n\n"
+             "fn main() -> i32\n    f<i32>(1) + helper()\n"})
+    assert _run(compiler, tmp_path, ["m", "t"]) == 38
+
+
+@pytest.mark.parametrize("compiler", GENERIC_COMPILERS)
+def test_an_imported_generic_reaches_its_private_beside_both(compiler, tmp_path):
+    """t's own private `helper` and p's `pub` one (t doesn't import p)."""
+    _write(tmp_path, {
+        "m": M_GENERIC,
+        "p": "pub fn helper() -> i32\n    20\n\npub fn g() -> i32\n    helper()\n",
+        "q": "import p\n\npub fn h() -> i32\n    g()\n",
+        "t": "import m\nimport q\n\nfn helper() -> i32\n    30\n\n"
+             "fn main() -> i32\n    f<i32>(1) + helper() + h()\n"})
+    assert _run(compiler, tmp_path, ["m", "p", "q", "t"]) == 58

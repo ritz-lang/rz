@@ -416,7 +416,9 @@ def test_boot_verdicts_pass_only_what_the_scenario_proves():
     """Each scenario's verdict from the decoded screen, as table rows.
 
     ping: passes only on a reply from the address the lease's DNS server
-    gave; a resolver failure or another address fails.
+    gave; a resolver failure or another address fails. Its grab passes on
+    any failure after the lookup (the LAN serves no HTTP) and fails when
+    the name did not resolve.
 
     doom walk: passes only when DOOM's tics kept 35 a second of the time it
     was played, and the player moved what 35 walk tics a second cover in
@@ -434,6 +436,16 @@ def test_boot_verdicts_pass_only_what_the_scenario_proves():
     ]
     for lines, want in ping:
         assert ps.ping_verdict(lines, "host.test", "10.0.2.103") == want, lines
+
+    timed_out = "grab: timed out"
+    unresolved = "grab: cannot resolve 'host.test': this process has no resolver capability"
+    grab_cases = [
+        (["rzsh> grab --max-time 3 http://host.test/", timed_out], (True, timed_out)),
+        (["rzsh> grab --max-time 3 http://host.test/", unresolved], (False, unresolved)),
+        (["rzsh> grab --max-time 3 http://host.test/"], None),
+    ]
+    for lines, want in grab_cases:
+        assert ps.grab_verdict(lines) == want, lines
 
     walk_s = 8.0
     # 8 s of 35 walk tics, each 25 * 2048 / 65536 map units: 218.75.
