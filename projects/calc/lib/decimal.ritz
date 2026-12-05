@@ -1,0 +1,485 @@
+# decimal: exact decimal numbers for the calculator.
+#
+# A Decimal is sign x coefficient x 10^exponent, the coefficient at most
+# PRECISION decimal digits: IEEE 754 decimal128's precision and exponent
+# range. Decimal fractions are exact, so 0.1 + 0.2 is 0.3; a result with more
+# than 34 digits (a quotient, a long product) rounds half-even. Every value is
+# kept in its shortest form (no trailing zero in the coefficient; zero is
+# unsigned with exponent 0), so equal values have equal fields. A result
+# whose leading digit is above 10^MAX_EXPONENT is DecimalError.Overflow; one
+# below 10^MIN_EXPONENT rounds to zero.
+#
+# The digits live in a fixed run of base-10^9 limbs wide enough for a full
+# product and for any alignment `add` makes, so a Decimal is a copy type and
+# nothing allocates until `format` builds its String.
+import ritzlib.cmp { Ordering }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# Significant digits a Decimal keeps.
+pub const PRECISION: i64 = 34
+
+# The decimal exponent of a value's leading digit lies in this range.
+const MAX_EXPONENT: i64 = 6144
+const MIN_EXPONENT: i64 = -6143
+
+const LIMBS: i64 = 10
+const LIMB_DIGITS: i64 = 9
+const LIMB_BASE: u64 = 1000000000
+const TEN: u64 = 10
+const POWERS_OF_TEN: [9]u64 = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000]
+
+# A value whose leading digit is below 10^SMALLEST_PLAIN_TOP is formatted in
+# scientific notation: a plain form would spend the display on leading zeros.
+const SMALLEST_PLAIN_TOP: i64 = -8
+# Display positions an exponent (`e+NN`) takes from scientific notation.
+const EXPONENT_ROOM: i64 = 4
+const GROUP: i64 = 3
+const GROUP_SEPARATOR: u8 = ','
+const HALF: u64 = 5             # the dropped digit that is exactly half a unit
+# Digits below a full-precision last unit that `add` keeps before it stands
+# in for a term too small to matter.
+const ALIGN_GUARD: i64 = 3
+
+# Why an operation has no Decimal.
+pub enum DecimalError
+    Overflow                    # the result is too large to represent
+    DivideByZero
+
+impl DecimalError
+    # The failure as a calculator shows it.
+    pub fn describe(self: DecimalError) -> StrView
+        match self
+            Overflow => "Overflow"
+            DivideByZero => "Cannot divide by zero"
+
+# A non-negative integer of up to LIMBS * LIMB_DIGITS (90) decimal digits.
+# Callers keep every value inside that; a carry past it is lost.
+struct Digits
+    limbs: [LIMBS]u64           # base 10^9, least significant first
+
+# `kept` is the integer with its `dropped` low digits removed; `first` is the
+# most significant digit removed and `rest` whether any other was nonzero.
+struct Cut
+    kept: Digits
+    first: u64
+    rest: bool
+
+# Whether a run of digits is the whole value or a little short of it.
+enum Tail
+    Exact
+    Inexact                     # a nonzero remainder lies past the last digit
+
+fn digits_zero() -> Digits
+    Digits { limbs: [0; LIMBS] }
+
+fn digits_from_u64(n: u64) -> Digits
+    var d: Digits = digits_zero()
+    var rest: u64 = n
+    var i: i64 = 0
+    while rest != 0
+        d.limbs[i] = rest % LIMB_BASE
+        rest = rest / LIMB_BASE
+        i += 1
+    d
+
+impl Digits
+    fn is_zero(self: @Digits) -> bool
+        for limb in self.limbs
+            if limb != 0
+                return false
+        true
+
+    # How many decimal digits the value has; zero has none.
+    fn count(self: @Digits) -> i64
+        var top: i64 = LIMBS - 1
+        while top >= 0 and self.limbs[top] == 0
+            top -= 1
+        if top < 0
+            return 0
+        var n: i64 = top * LIMB_DIGITS
+        for power in POWERS_OF_TEN
+            if power <= self.limbs[top]
+                n += 1
+        n
+
+    # The digit worth 10^place; zero past either end.
+    fn digit(self: @Digits, place: i64) -> u64
+        if place < 0 or place >= LIMBS * LIMB_DIGITS
+            return 0
+        (self.limbs[place / LIMB_DIGITS] / POWERS_OF_TEN[place % LIMB_DIGITS]) % TEN
+
+    fn is_odd(self: @Digits) -> bool
+        (self.limbs[0] & 1) == 1        # LIMB_BASE is even
+
+    fn cmp(self: @Digits, other: @Digits) -> Ordering
+        var i: i64 = LIMBS - 1
+        while i >= 0
+            if self.limbs[i] > other.limbs[i]
+                return Ordering.Greater
+            if self.limbs[i] < other.limbs[i]
+                return Ordering.Less
+            i -= 1
+        Ordering.Equal
+
+    fn at_least(self: @Digits, other: @Digits) -> bool
+        match self.cmp(other)
+            Less => false
+            Equal | Greater => true
+
+    fn add(self: @Digits, other: @Digits) -> Digits
+        var sum: Digits = digits_zero()
+        var carry: u64 = 0
+        for i in 0..LIMBS
+            let t: u64 = self.limbs[i] + other.limbs[i] + carry
+            sum.limbs[i] = t % LIMB_BASE
+            carry = t / LIMB_BASE
+        sum
+
+    # self - other, for self >= other.
+    fn sub(self: @Digits, other: @Digits) -> Digits
+        var diff: Digits = digits_zero()
+        var borrow: u64 = 0
+        for i in 0..LIMBS
+            let take: u64 = other.limbs[i] + borrow
+            if self.limbs[i] >= take
+                diff.limbs[i] = self.limbs[i] - take
+                borrow = 0
+            else
+                diff.limbs[i] = self.limbs[i] + LIMB_BASE - take
+                borrow = 1
+        diff
+
+    # self * m + carry_in, for m and carry_in at most LIMB_BASE.
+    fn mul_add_small(self: @Digits, m: u64, carry_in: u64) -> Digits
+        var out: Digits = digits_zero()
+        var carry: u64 = carry_in
+        for i in 0..LIMBS
+            let t: u64 = self.limbs[i] * m + carry
+            out.limbs[i] = t % LIMB_BASE
+            carry = t / LIMB_BASE
+        out
+
+    fn mul(self: @Digits, other: @Digits) -> Digits
+        var out: Digits = digits_zero()
+        for i in 0..LIMBS
+            if self.limbs[i] == 0
+                continue
+            var carry: u64 = 0
+            for j in 0..(LIMBS - i)
+                let t: u64 = out.limbs[i + j] + self.limbs[i] * other.limbs[j] + carry
+                out.limbs[i + j] = t % LIMB_BASE
+                carry = t / LIMB_BASE
+        out
+
+    # self * 10^places.
+    fn shift_up(self: @Digits, places: i64) -> Digits
+        let whole: i64 = places / LIMB_DIGITS
+        var out: Digits = digits_zero()
+        var i: i64 = LIMBS - 1
+        while i >= whole
+            out.limbs[i] = self.limbs[i - whole]
+            i -= 1
+        out.mul_add_small(POWERS_OF_TEN[places % LIMB_DIGITS], 0)
+
+    # self / 10, and the digit that falls off.
+    fn shift_down_one(self: @Digits) -> (Digits, u64)
+        var out: Digits = digits_zero()
+        var rem: u64 = 0
+        var i: i64 = LIMBS - 1
+        while i >= 0
+            let t: u64 = rem * LIMB_BASE + self.limbs[i]
+            out.limbs[i] = t / TEN
+            rem = t % TEN
+            i -= 1
+        (out, rem)
+
+    # The value with its `dropped` lowest digits removed, and what they were.
+    fn cut(self: @Digits, dropped: i64) -> Cut
+        var kept: Digits = *self
+        var first: u64 = 0
+        var rest: bool = false
+        for _ in 0..dropped
+            if first != 0
+                rest = true
+            let (q, d) = kept.shift_down_one()
+            kept = q
+            first = d
+        Cut { kept: kept, first: first, rest: rest }
+
+    # Subtracts `den` from self while it fits; how many times it did.
+    fn reduce(self: @&Digits, den: @Digits) -> u64
+        var times: u64 = 0
+        while self.at_least(den)
+            *self = self.sub(den)
+            times += 1
+        times
+
+impl Cut
+    # Half-even: up when what was dropped is over half a unit, or exactly
+    # half and the kept value is odd. Past the dropped digits, an Inexact
+    # tail makes an exact half a little more.
+    fn rounds_up(self: @Cut, tail: Tail) -> bool
+        if self.first != HALF
+            return self.first > HALF
+        match tail
+            Inexact => true
+            Exact => self.rest or self.kept.is_odd()
+
+# A coefficient and exponent after rounding, in the shortest form.
+struct Rounded
+    coefficient: Digits
+    exponent: i64
+
+impl Digits
+    # self x 10^exponent with its `dropped` low digits rounded away and no
+    # trailing zero.
+    fn round_off(self: @Digits, exponent: i64, dropped: i64, tail: Tail) -> Rounded
+        let c: Cut = self.cut(dropped)
+        var kept: Digits = c.kept
+        var e: i64 = exponent + dropped
+        if c.rounds_up(tail)
+            kept = kept.mul_add_small(1, 1)
+        # Stripping zeros also turns a carry to 10^n back into 1.
+        while not kept.is_zero() and kept.digit(0) == 0
+            let (q, _) = kept.shift_down_one()
+            kept = q
+            e += 1
+        Rounded { coefficient: kept, exponent: e }
+
+# A Decimal: see the module header.
+pub struct Decimal
+    negative: bool              # never true for zero
+    coefficient: Digits         # at most PRECISION digits, no trailing zero
+    exponent: i64               # 0 for zero
+
+impl Decimal
+    # 0, with no sign.
+    pub fn zero() -> Decimal
+        Decimal { negative: false, coefficient: digits_zero(), exponent: 0 }
+
+    # n exactly: an i64 has fewer digits than PRECISION.
+    pub fn from_i64(n: i64) -> Decimal
+        # -(n + 1) cannot overflow, even for the most negative i64.
+        let magnitude: u64 = if n < 0 then ((0 - (n + 1)) as u64) + 1 else n as u64
+        let whole: Decimal = Decimal {
+            negative: n < 0,
+            coefficient: digits_from_u64(magnitude),
+            exponent: 0
+        }
+        whole.shortest()
+
+    # coefficient / 10^places: a typed number, which always fits.
+    pub fn with_places(coefficient: i64, places: u8) -> Decimal
+        var d: Decimal = Decimal.from_i64(coefficient)
+        if not d.is_zero()
+            d.exponent -= places as i64
+        d
+
+    # coefficient x 10^exponent, or Overflow when it is too large.
+    pub fn with_exponent(coefficient: i64, exponent: i64) -> Result<Decimal, DecimalError>
+        let whole: Decimal = Decimal.from_i64(coefficient)
+        if whole.is_zero() or exponent < MIN_EXPONENT - PRECISION
+            return Ok(Decimal.zero())
+        if exponent > MAX_EXPONENT
+            return Err(DecimalError.Overflow)
+        finish(whole.negative, @whole.coefficient, whole.exponent + exponent, Tail.Exact)
+
+    # True for 0, which has no sign.
+    pub fn is_zero(self: @Decimal) -> bool
+        self.coefficient.is_zero()
+
+    # True below zero.
+    pub fn is_negative(self: @Decimal) -> bool
+        self.negative
+
+    # The same value, so two equal values compare equal field by field.
+    pub fn eq(self: @Decimal, other: @Decimal) -> bool
+        if self.negative != other.negative or self.exponent != other.exponent
+            return false
+        match self.coefficient.cmp(@other.coefficient)
+            Equal => true
+            Less | Greater => false
+
+    # -self; zero stays unsigned.
+    pub fn neg(self: @Decimal) -> Decimal
+        var d: Decimal = *self
+        d.negative = not self.negative and not self.is_zero()
+        d
+
+    # self + other, rounded to PRECISION digits; Overflow when out of range.
+    pub fn add(self: @Decimal, other: @Decimal) -> Result<Decimal, DecimalError>
+        if self.is_zero()
+            return Ok(*other)
+        if other.is_zero()
+            return Ok(*self)
+        let self_is_big: bool = self.top() >= other.top()
+        let big: Decimal = if self_is_big then *self else *other
+        var low: Decimal = if self_is_big then *other else *self
+        # A term wholly below 10^floor is far under half of big's last unit,
+        # even after a borrow moves that unit down a digit: it only nudges
+        # the rounding, as any other amount that small would. Stand in
+        # 10^floor for it, so the alignment below stays inside a Digits.
+        let floor: i64 = big.top() - PRECISION - ALIGN_GUARD
+        if low.top() < floor
+            low.coefficient = digits_from_u64(1)
+            low.exponent = floor
+        let base: i64 = if big.exponent < low.exponent then big.exponent else low.exponent
+        let a: Digits = big.coefficient.shift_up(big.exponent - base)
+        let b: Digits = low.coefficient.shift_up(low.exponent - base)
+        if big.negative == low.negative
+            return finish(big.negative, @a.add(@b), base, Tail.Exact)
+        match a.cmp(@b)
+            Greater => finish(big.negative, @a.sub(@b), base, Tail.Exact)
+            Less => finish(low.negative, @b.sub(@a), base, Tail.Exact)
+            Equal => Ok(Decimal.zero())
+
+    # self - other, rounded to PRECISION digits; Overflow when out of range.
+    pub fn sub(self: @Decimal, other: @Decimal) -> Result<Decimal, DecimalError>
+        self.add(@other.neg())
+
+    # self x other, rounded to PRECISION digits; Overflow when out of range.
+    pub fn mul(self: @Decimal, other: @Decimal) -> Result<Decimal, DecimalError>
+        if self.is_zero() or other.is_zero()
+            return Ok(Decimal.zero())
+        let product: Digits = self.coefficient.mul(@other.coefficient)
+        let exponent: i64 = self.exponent + other.exponent
+        finish(self.negative != other.negative, @product, exponent, Tail.Exact)
+
+    # self / other, rounded to PRECISION digits; DivideByZero when other is
+    # zero (0 / 0 too), Overflow when out of range.
+    pub fn div(self: @Decimal, other: @Decimal) -> Result<Decimal, DecimalError>
+        if other.is_zero()
+            return Err(DecimalError.DivideByZero)
+        if self.is_zero()
+            return Ok(Decimal.zero())
+        # Scale the dividend so the quotient has a digit past PRECISION;
+        # the remainder then only breaks a tie.
+        let scale: i64 = PRECISION + 1 + other.coefficient.count() - self.coefficient.count()
+        var quotient: Digits = digits_zero()
+        var rem: Digits = digits_zero()
+        let digits: i64 = self.coefficient.count()
+        for i in 0..(digits + scale)
+            let place: i64 = digits - 1 - i
+            rem = rem.mul_add_small(TEN, self.coefficient.digit(place))
+            quotient = quotient.mul_add_small(TEN, rem.reduce(@other.coefficient))
+        let exponent: i64 = self.exponent - other.exponent - scale
+        let tail: Tail = if rem.is_zero() then Tail.Exact else Tail.Inexact
+        finish(self.negative != other.negative, @quotient, exponent, tail)
+
+    # The remainder of truncating division: self - other x trunc(self / other),
+    # with self's sign. Exact, however far apart the operands are.
+    pub fn rem(self: @Decimal, other: @Decimal) -> Result<Decimal, DecimalError>
+        if other.is_zero()
+            return Err(DecimalError.DivideByZero)
+        if self.is_zero() or self.top() < other.top()
+            return Ok(*self)
+        let base: i64 = if self.exponent < other.exponent then self.exponent else other.exponent
+        # other.top() <= self.top(), so this is at most 2 x PRECISION digits.
+        let den: Digits = other.coefficient.shift_up(other.exponent - base)
+        var rem: Digits = digits_zero()
+        let digits: i64 = self.coefficient.count()
+        for i in 0..(digits + self.exponent - base)
+            rem = rem.mul_add_small(TEN, self.coefficient.digit(digits - 1 - i))
+            rem.reduce(@den)
+        finish(self.negative, @rem, base, Tail.Exact)
+
+    # The value for a display `width` digits wide: plain, with its integer
+    # digits grouped in threes and its fraction rounded to fit; scientific
+    # (`1.5e+20`) when the integer part does not fit or the value is tiny.
+    pub fn format(self: @Decimal, width: i64) -> String
+        var out: String = string_new()
+        if self.is_zero()
+            out.push('0')
+            return out
+        let top: i64 = self.top()
+        if top >= width or top < SMALLEST_PLAIN_TOP
+            self.push_scientific(@&out, width)
+            return out
+        let integer_digits: i64 = if top >= 0 then top + 1 else 1
+        let fraction: i64 = width - integer_digits
+        let r: Decimal = self.rounded_at(0 - fraction)
+        if r.top() >= width
+            r.push_scientific(@&out, width)
+        else
+            r.push_plain(@&out)
+        out
+
+    # The decimal exponent of the leading digit.
+    fn top(self: @Decimal) -> i64
+        self.exponent + self.coefficient.count() - 1
+
+    fn shortest(self: @Decimal) -> Decimal
+        self.rounded_at(self.exponent)
+
+    # Rounded half-even to no digit below 10^exponent, in the shortest form.
+    fn rounded_at(self: @Decimal, exponent: i64) -> Decimal
+        let dropped: i64 = if exponent > self.exponent then exponent - self.exponent else 0
+        let r: Rounded = self.coefficient.round_off(self.exponent, dropped, Tail.Exact)
+        if r.coefficient.is_zero()
+            return Decimal.zero()
+        Decimal { negative: self.negative, coefficient: r.coefficient, exponent: r.exponent }
+
+    fn push_plain(self: @Decimal, out: @&String)
+        if self.negative
+            out.push('-')
+        let top: i64 = self.top()
+        var place: i64 = if top > 0 then top else 0
+        while place >= 0
+            push_integer_digit(out, self.digit_char(place), place)
+            place -= 1
+        if self.exponent < 0
+            out.push('.')
+            while place >= self.exponent
+                out.push(self.digit_char(place))
+                place -= 1
+
+    fn push_scientific(self: @Decimal, out: @&String, width: i64)
+        let mantissa: i64 = if width - EXPONENT_ROOM > 1 then width - EXPONENT_ROOM else 1
+        let r: Decimal = self.rounded_at(self.top() - mantissa + 1)
+        if r.negative
+            out.push('-')
+        let top: i64 = r.top()
+        out.push(r.digit_char(top))
+        if r.exponent < top
+            out.push('.')
+            var place: i64 = top - 1
+            while place >= r.exponent
+                out.push(r.digit_char(place))
+                place -= 1
+        out.push('e')
+        out.push(if top < 0 then '-' else '+')
+        out.push_i64(if top < 0 then 0 - top else top)
+
+    # The ASCII digit worth 10^place in this value.
+    fn digit_char(self: @Decimal, place: i64) -> u8
+        '0' + (self.coefficient.digit(place - self.exponent) as u8)
+
+# One ASCII digit of an integer part, worth 10^place, and the separator
+# after it when it ends a group of three. Shared with the calculator's entry
+# so typed and computed numbers group alike.
+pub fn push_integer_digit(out: @&String, digit: u8, place: i64)
+    out.push(digit)
+    if place > 0 and place % GROUP == 0
+        out.push(GROUP_SEPARATOR)
+
+# sign x coefficient x 10^exponent rounded to PRECISION digits and checked
+# against the exponent range.
+fn finish(
+    negative: bool,
+    coefficient: @Digits,
+    exponent: i64,
+    tail: Tail
+) -> Result<Decimal, DecimalError>
+    let n: i64 = coefficient.count()
+    let dropped: i64 = if n > PRECISION then n - PRECISION else 0
+    let r: Rounded = coefficient.round_off(exponent, dropped, tail)
+    if r.coefficient.is_zero()
+        return Ok(Decimal.zero())
+    let top: i64 = r.exponent + r.coefficient.count() - 1
+    if top > MAX_EXPONENT
+        return Err(DecimalError.Overflow)
+    if top < MIN_EXPONENT
+        return Ok(Decimal.zero())
+    Ok(Decimal { negative: negative, coefficient: r.coefficient, exponent: r.exponent })
