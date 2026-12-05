@@ -781,8 +781,9 @@ the plan's names with the names staged before the change.
 | Today in `projects/indium/user` | What it is | Goes to |
 |---|---|---|
 | `init_interactive`, `init_prism` | the distribution's inits | one `init` in `projects/indium/src/` with both behaviours as modes (section 7) |
-| `init` (Tier-1 runner), the `/test` fixtures (`hello`, `true`, `false`, `exitcode`, `seq10`, `spin`, `fd_*`, `mmap_*`, `cap_*`, `pipe_test`, `pty_test`, `tcp_test`, `sys_test`, `writefile`, ...), `minimal_syscall`, `portable_getpid` | the kernel's acceptance suite | new package `projects/harland/tier1`, `[indium] dir = "/test"`; the runner becomes `/test/tier1` |
+| `init` (Tier-1 runner), the `/test` fixtures (`hello`, `true`, `false`, `exitcode`, `seq10`, `spin`, `fd_*`, `mmap_*`, `cap_*`, `pipe_test`, `pty_test`, `tcp_test`, `tcp_serve_test`, `sys_test`, `writefile`, ...), `minimal_syscall`, `portable_getpid` | the kernel's acceptance suite | new package `projects/harland/tier1`, `[indium] dir = "/test"`; the runner becomes `/test/tier1` |
 | `ritz_check`, `src_check`, `paste_check`, `toolchain_check` | inits and fixtures of harland's boot scripts | `projects/harland/tier1`. `toolchain_check` moves from `/bin` to `/test` |
+| `prof`, `prof_target` | the in-OS profiler's runner and the hot spot its boot test profiles | new package `projects/harland/proftools`, beside `prof_abi`; `prof_target` keeps `/test/prof_target` by its install line (done) |
 | `cat`, `mkdir` | duplicates of coreutils' Harland `cat` and `mkdir` | deleted; coreutils' own become `/bin/cat`, `/bin/mkdir` |
 | `echo`, `ps` | core tools | `projects/coreutils` |
 | `tool_io.ritz` | a helper shared by the above | with its users; anything general goes to ritzlib |

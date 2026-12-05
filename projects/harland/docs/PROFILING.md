@@ -12,7 +12,7 @@ went through (caller -> callee edges). `rdb` consumes the same samples.
 | Session (owner, target, drain), CPUID leaf 0xA decode, counter MSR values | `prof_abi/src/session.ritz`, `pmu.ritz` | done |
 | Kernel sampler: timer tick and PMU overflow into the session, start/stop/drain syscalls | `kernel/src/prof/sampler.ritz`, `kernel/src/syscall/runtime/prof.ritz` | done |
 | Console frames (`@prof` lines) and the host's collector | `prof_abi/src/frame.ritz`, `collect.ritz` | done |
-| `/bin/prof`: run a program, drain its samples onto the console | `indium/user/prof.ritz`, over `ritzlib.profiler` | done |
+| `/bin/prof`: run a program, drain its samples onto the console | `proftools/src/prof.ritz`, over `ritzlib.profiler` | done |
 | `rprof`: the report and callgrind output, named by symbols and DWARF lines | `rdb/src/rprof.ritz`, `rdb/lib/profile.ritz` | done |
 
 ## The sample

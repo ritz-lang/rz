@@ -82,7 +82,7 @@ PINS = {
     # (command + Child.wait, AGAST #4955) is the Harland spawn, so
     # user/init_prism.ritz starts Prism through it and adds no sys_spawn /
     # sys_wait (AGAST #5115).
-    "indium": 49,
+    "indium": 43,
     "larb": 0,
     "lexis": 0,
     # exec (2): test_integration / test_multi_collection fork+exec the built

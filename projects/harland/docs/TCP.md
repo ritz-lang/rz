@@ -547,7 +547,7 @@ Making a tun device needs `CAP_NET_ADMIN`; without it the script prints
 neither the capability nor a readable kernel image to boot a Linux peer
 in QEMU instead, so this runs on a developer machine with the capability.
 
-**Guest.** `tools/test_tcp_boot.sh`'s `bulk` check: indium's `tcp_test`
+**Guest.** `tools/test_tcp_boot.sh`'s `bulk` check: tier1's `tcp_test`
 sends 16 MiB to `tools/tcp_wire.py`'s port 7004, closes its half and
 reads 16 MiB back, checking every byte; the fixture checks the 16 MiB it
 receives, verifies every segment's checksums and retransmits what it
