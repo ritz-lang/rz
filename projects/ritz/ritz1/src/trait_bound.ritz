@@ -15,6 +15,10 @@
 #     call when the arguments were inferred:
 #       `Nope` doesn't implement `Area`, which `T` of `total` requires
 #     An impl's bounds are on its type's args, named `impl W`.
+#   * A generic trait (§12.3) is given as many arguments as it declares, at
+#     each bound and impl, and a type implements it once; a bound's
+#     arguments, substituted, are the ones the impl gives:
+#       `S` doesn't implement `Conv<bool>`, which `A` of `get` requires
 #
 # The instances are monomorph's trackers, so every instance is judged,
 # inferred or transitive.  Where one was first written comes from
@@ -28,11 +32,13 @@ import ritzlib.str
 import ritzlib.sys
 import ritzlib.gvec    # an instance's args, Vec<StrView> (instance_args, AGAST #4991)
 import ritzlib.option
+import ritzlib.strview   # strview_empty
 
 import ast
 import ast_helpers
 import diag
 import monomorph
+import mono_clone   # substitute_params_in_mangled: a bound's trait arguments
 import sema
 
 fn tb_eq(a: StrView, b: StrView) -> i32
@@ -71,6 +77,63 @@ fn tb_trait_known(ctx: *ParseCtx, name_sv: StrView) -> bool
         return true
     false
 
+# How many arguments the trait takes; None when it is unknown.
+fn tb_arity(ctx: *ParseCtx, name_sv: StrView) -> Option<i32>
+    if is_compiler_trait(name_sv)
+        return Some(0)
+    trait_arity(ctx, name_sv)
+
+# `trait `Conv` takes 1 type argument, not 0`, at `at`; true if reported.
+fn tb_arity_check(sm: *Sema, file: StrView, at: SrcSpan, name_sv: StrView, got: i32) -> bool
+    let want: i32 = tb_arity(sm.pctx, name_sv).unwrap_or(got)
+    if want == got
+        return false
+    diag_error_at(tb_file(sm, file), at)
+    eprints("trait `")
+    tb_write(name_sv)
+    eprints("` takes ")
+    eprint_i64(want as i64)
+    if want == 1
+        eprints(" type argument, not ")
+    else
+        eprints(" type arguments, not ")
+    eprint_i64(got as i64)
+    eprints("\n")
+    sm.error_count = sm.error_count + 1
+    true
+
+# Each impl's trait gets its arity, and a generic trait one impl per type:
+# its methods are found by name (§12.2), so a second impl would define each
+# again.  An impl with no trait_span was not parsed here.
+fn tb_impl_args_check(sm: *Sema)
+    var ib: *ImplBlock = sm.module.impls
+    while ib != null
+        if ib.trait_name.ptr != null and ib.trait_span.line > 0
+            let n: i32 = ib.trait_arg_count
+            if not tb_arity_check(sm, ib.def_file, ib.trait_span, ib.trait_name, n) and n > 0
+                tb_second_impl_check(sm, ib)
+        ib = ib.next
+
+# An impl of the same trait for the same type before `ib` makes `ib` the
+# second.
+fn tb_second_impl_check(sm: *Sema, ib: *ImplBlock)
+    var prev: *ImplBlock = sm.module.impls
+    while prev != ib
+        if tb_impl_of(prev, ib.trait_name, ib.type_name)
+            diag_error_at(tb_file(sm, ib.def_file), ib.trait_span)
+            eprint_char('`')
+            tb_write(ib.type_name)
+            eprints("` already implements `")
+            tb_write(ib.trait_name)
+            eprints("`: a type implements a generic trait once (§12.3)\n")
+            sm.error_count = sm.error_count + 1
+            return
+        prev = prev.next
+
+# Is `ib` an impl of the trait `tname` for the type named `type_name`?
+fn tb_impl_of(ib: *ImplBlock, tname_sv: StrView, type_name: StrView) -> bool
+    ib.trait_name.ptr != null and tb_eq(ib.trait_name, tname_sv) == 1 and tb_eq(ib.type_name, type_name) == 1
+
 fn tb_unknown_in(sm: *Sema, tps: *TypeParam)
     var tp: *TypeParam = tps
     while tp != null
@@ -84,6 +147,8 @@ fn tb_unknown_in(sm: *Sema, tps: *TypeParam)
                 tb_write(tp.name)
                 eprints("`\n")
                 sm.error_count = sm.error_count + 1
+            else
+                tb_arity_check(sm, b.file, b.span, b.name, b.arg_count)
             b = b.next
         tp = tp.next
 
@@ -104,20 +169,24 @@ fn tb_unknown_check(sm: *Sema)
     while ib != null
         tb_unknown_in(sm, ib.type_params)
         ib = ib.next
+    tb_impl_args_check(sm)
 
 # ----------------------------------------------------------------------------
 # Which types implement which traits
 # ----------------------------------------------------------------------------
 
-# A bound an instance misses: type parameter `param` (its index) and the
-# bound of it its argument doesn't implement.
+# A bound an instance misses: type parameter `param` (its index), the
+# bound of it its argument doesn't implement, and that bound's trait
+# arguments with the instance's substituted (`$bool`; empty for a plain
+# trait).
 struct UnmetBound
     param: i32
     bound: *TraitBound
+    want: StrView
 
 # The first bound of `tps` that the args of `suffix` miss; None when every
 # bound is met or the suffix doesn't split.
-fn tb_unmet(ctx: *ParseCtx, m: *Module, tps: *TypeParam, suffix_sv: StrView) -> Option<UnmetBound>
+fn tb_unmet(mono: *MonoCtx, ctx: *ParseCtx, m: *Module, tps: *TypeParam, suffix_sv: StrView) -> Option<UnmetBound>
     let n: i32 = count_type_params(tps)
     if n == 0 or not tb_has_bounds(tps)
         return None
@@ -130,8 +199,11 @@ fn tb_unmet(ctx: *ParseCtx, m: *Module, tps: *TypeParam, suffix_sv: StrView) -> 
         let arg: StrView = args.get(i as i64).skip(1)
         var b: *TraitBound = tp.bounds
         while b != null
-            if not tb_implements(ctx, m, arg, b.name)
-                return Some(UnmetBound { param: i, bound: b })
+            var want: StrView = b.args
+            if b.arg_count > 0
+                want = substitute_params_in_mangled(mono, tps, @args, b.args)
+            if not tb_implements(mono, ctx, m, arg, b.name, want)
+                return Some(UnmetBound { param: i, bound: b, want: want })
             b = b.next
         tp = tp.next
         i = i + 1
@@ -149,27 +221,40 @@ fn tb_is_scalar(arg: StrView) -> bool
         return true
     false
 
-# Does the type `arg` (mangled: `Sq`, `Bag$Sq`, `ptr_Sq`) implement `trait`?
+# Does the type `arg` (mangled: `Sq`, `Bag$Sq`, `ptr_Sq`) implement `trait`,
+# with the trait arguments `want` (mangled: `$i64`; empty for a plain trait)?
 # Exactly, by a non-generic impl for its name, or through a generic impl of
 # its generic type whose own bounds its args meet (§12.2: an impl covers
 # every instantiation).  A pointer, reference or array has none.  `Send` and
 # `Sync` are opt-in markers: the scalars are both, and every other type says
 # `impl Send for T` / `impl Sync for T`.
-fn tb_implements(ctx: *ParseCtx, m: *Module, arg: StrView, tname_sv: StrView) -> bool
+fn tb_implements(mono: *MonoCtx, ctx: *ParseCtx, m: *Module, arg: StrView, tname_sv: StrView, want: StrView) -> bool
     if (tname_sv.eq("Send") or tname_sv.eq("Sync")) and tb_is_scalar(arg)
         return true
     let k: i32 = tb_dollar(arg)
+    let has_args: bool = k < arg.len
     var ib: *ImplBlock = m.impls
     while ib != null
-        if ib.trait_name.ptr != null and tb_eq(ib.trait_name, tname_sv) == 1 and tb_eq(ib.type_name, arg.take(k)) == 1
-            if k == arg.len and ib.type_params == null
-                return true
-            if k < arg.len and ib.type_params != null
-                if tb_unmet(ctx, m, ib.type_params, arg.skip(k)).is_none()
-                    return true
+        if tb_impl_of(ib, tname_sv, arg.take(k)) and has_args == (ib.type_params != null)
+            let given: StrView = impl_trait_args_at(mono, ctx, m, ib, arg.skip(k)).unwrap_or(strview_empty())
+            if tb_eq(given, want) == 0
                 return false
+            if not has_args
+                return true
+            return tb_unmet(mono, ctx, m, ib.type_params, arg.skip(k)).is_none()
         ib = ib.next
     false
+
+# The trait arguments `ib` gives the instance of its type whose arguments
+# are `type_args` (a suffix, `$i64`; empty for a non-generic impl): its own,
+# with a generic impl's parameters substituted (`impl<T> Conv<T> for Box<T>`
+# gives `Box<i64>` `$i64`).  None when `type_args` doesn't split.
+pub fn impl_trait_args_at(mono: *MonoCtx, ctx: *ParseCtx, m: *Module, ib: *ImplBlock, type_args: StrView) -> Option<StrView>
+    if ib.trait_arg_count == 0 or ib.type_params == null
+        return Some(ib.trait_args)
+    let n: i32 = count_type_params(ib.type_params)
+    let targs: Vec<StrView> = instance_args(ctx, m, type_args, n)?
+    Some(substitute_params_in_mangled(mono, ib.type_params, @targs, ib.trait_args))
 
 # ----------------------------------------------------------------------------
 # Spelling a mangled type as written: `Bag$Nope` is `Bag<Nope>`
@@ -205,6 +290,20 @@ fn tb_eprint_type(ctx: *ParseCtx, m: *Module, s: StrView)
                 tb_eprint_type(ctx, m, args.get(i).skip(1))
             eprint_char('>')
         None => tb_write(s.skip(k))
+
+# A generic trait's arguments as written: `$bool` is `<bool>`.
+fn tb_eprint_args(ctx: *ParseCtx, m: *Module, want: StrView, n: i32)
+    if n == 0
+        return
+    match instance_args(ctx, m, want, n)
+        Some(args) =>
+            eprint_char('<')
+            for i in 0..args.len()
+                if i > 0
+                    eprints(", ")
+                tb_eprint_type(ctx, m, args.get(i).skip(1))
+            eprint_char('>')
+        None => tb_write(want)
 
 # ----------------------------------------------------------------------------
 # One instance
@@ -245,16 +344,18 @@ fn tb_use_in_generic(ctx: *ParseCtx, m: *Module, name_sv: StrView) -> *GenericUs
 # Judge one instance `name` + `suffix` of a generic whose parameters are
 # `tps`, named `owner` (with `impl ` before it when `is_impl`).  Reports the
 # first unmet bound; returns 1 if it did.
-fn tb_check_instance(sm: *Sema, owner_sv: StrView, is_impl: i32, tps: *TypeParam, name_sv: StrView, suffix_sv: StrView) -> bool
+fn tb_check_instance(mono: *MonoCtx, sm: *Sema, owner_sv: StrView, is_impl: i32, tps: *TypeParam, name_sv: StrView, suffix_sv: StrView) -> bool
     let m: *Module = sm.module
     if not tb_has_bounds(tps) or tb_has_free_param(sm.pctx, m, suffix_sv)
         return false
     var i: i32 = 0
     var bound: *TraitBound = null
-    match tb_unmet(sm.pctx, m, tps, suffix_sv)
+    var want: StrView = strview_empty()
+    match tb_unmet(mono, sm.pctx, m, tps, suffix_sv)
         Some(ub) =>
             i = ub.param
             bound = ub.bound
+            want = ub.want
         None =>
             return false
     var tp: *TypeParam = tps
@@ -288,6 +389,7 @@ fn tb_check_instance(sm: *Sema, owner_sv: StrView, is_impl: i32, tps: *TypeParam
     tb_eprint_type(sm.pctx, m, arg)
     eprints("` doesn't implement `")
     tb_write(bound.name)
+    tb_eprint_args(sm.pctx, m, want, bound.arg_count)
     eprints("`, which `")
     tb_write(tp.name)
     eprints("` of `")
@@ -307,13 +409,13 @@ fn tb_generic_fn(m: *Module, name_sv: StrView) -> *FnDef
     null
 
 # A generic type's instance: its own bounds, then each generic impl's.
-fn tb_check_type_instance(sm: *Sema, tps: *TypeParam, name_sv: StrView, suffix_sv: StrView)
-    if tps != null and tb_check_instance(sm, name_sv, 0, tps, name_sv, suffix_sv)
+fn tb_check_type_instance(mono: *MonoCtx, sm: *Sema, tps: *TypeParam, name_sv: StrView, suffix_sv: StrView)
+    if tps != null and tb_check_instance(mono, sm, name_sv, 0, tps, name_sv, suffix_sv)
         return
     var ib: *ImplBlock = sm.module.impls
     while ib != null
         if ib.type_params != null and tb_eq(ib.type_name, name_sv) == 1
-            if tb_check_instance(sm, name_sv, 1, ib.type_params, name_sv, suffix_sv)
+            if tb_check_instance(mono, sm, name_sv, 1, ib.type_params, name_sv, suffix_sv)
                 return
         ib = ib.next
 
@@ -329,7 +431,7 @@ pub fn trait_bound_check(mono: *MonoCtx, sm: *Sema)
         let st: *StructDef = find_generic_struct(m, name_sv)
         if st != null
             tps = st.type_params
-        tb_check_type_instance(sm, tps, name_sv, get_struct_instantiation_suffix(mono, i))
+        tb_check_type_instance(mono, sm, tps, name_sv, get_struct_instantiation_suffix(mono, i))
     # A generic enum's instances (`Slot$Nope`) are recorded as enums.
     for ei in 0..enum_count(sm.pctx)
         let ename: StrView = enum_name_at(sm.pctx, ei)
@@ -338,9 +440,9 @@ pub fn trait_bound_check(mono: *MonoCtx, sm: *Sema)
             let base_sv: StrView = ename.take(k as i64)
             let base: i32 = enum_find(sm.pctx, base_sv).unwrap_or(-1)
             if base >= 0 and enum_is_generic(sm.pctx, base) == 1
-                tb_check_instance(sm, base_sv, 0, generic_enum_params(sm.pctx, base), base_sv, ename.skip(k as i64))
+                tb_check_instance(mono, sm, base_sv, 0, generic_enum_params(sm.pctx, base), base_sv, ename.skip(k as i64))
     for i in 0..get_instantiation_count(mono)
         let name_sv: StrView = get_instantiation_name(mono, i)
         let f: *FnDef = tb_generic_fn(m, name_sv)
         if f != null
-            tb_check_instance(sm, name_sv, 0, f.type_params, name_sv, get_instantiation_suffix(mono, i))
+            tb_check_instance(mono, sm, name_sv, 0, f.type_params, name_sv, get_instantiation_suffix(mono, i))

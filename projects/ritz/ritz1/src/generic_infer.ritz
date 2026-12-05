@@ -37,6 +37,7 @@ import diag          # the error prefix (AGAST #3445)
 import ast_helpers
 import monomorph
 import mono_clone   # AGAST #1818: cloning moved out of monomorph
+import trait_bound  # impl_trait_args_at: what a generic trait's impl gives (§12.3)
 
 # The type of an expression, as far as this pass can tell.  kind is a TYPE_*;
 # name is the struct's mangled name for TypeKind.Struct, and the pointee struct's
@@ -820,6 +821,69 @@ fn gi_value_type(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
         return t
     gi_array_lit_type(mono, m, e)
 
+# The arguments the impl of the generic trait `trait` for the type `ty`
+# (mangled) gives, as a suffix (`$i64` of `impl Conv<i64> for S`); None
+# without one.  A type implements a generic trait once (§12.3), so the first
+# impl found is the one.
+fn gi_trait_args_of(mono: *MonoCtx, m: *Module, ty: StrView, trait_sv: StrView) -> Option<StrView>
+    var k: i32 = 0
+    while k < ty.len and ty.get(k) != '$'
+        k = k + 1
+    let has_args: bool = k < ty.len
+    var ib: *ImplBlock = m.impls
+    while ib != null
+        let named: bool = ib.trait_name.eq(trait_sv) and ib.type_name.eq(ty.take(k))
+        if named and ib.trait_arg_count > 0 and has_args == (ib.type_params != null)
+            return impl_trait_args_at(mono, mono.pctx, m, ib, ty.skip(k))
+        ib = ib.next
+    None
+
+# Bind each parameter a bound names as a trait argument (`T` of `A:
+# Conv<T>`) from the impl of its bound type, once that type is bound
+# (§12.3): `get(@s)` is `get<i64, S>` with `impl Conv<i64> for S`.  A
+# parameter already bound keeps its binding; one binding can bind the next.
+fn gi_bind_from_bounds(mono: *MonoCtx, m: *Module, tps: *TypeParam, b: *GiBind)
+    var changed: bool = true
+    while changed
+        changed = false
+        var tp: *TypeParam = tps
+        var i: i32 = 0
+        while tp != null
+            let ty: StrView = *(b.names + i)
+            if ty.ptr != null and gi_bind_param_bounds(mono, m, tps, tp.bounds, ty, b)
+                changed = true
+            tp = tp.next
+            i = i + 1
+
+# Each generic trait of one parameter's bound, whose type is `ty`, binds
+# what it can.  True if anything was bound.
+fn gi_bind_param_bounds(mono: *MonoCtx, m: *Module, tps: *TypeParam, bounds: *TraitBound, ty: StrView, b: *GiBind) -> bool
+    var bound_one: bool = false
+    var tb: *TraitBound = bounds
+    while tb != null
+        if tb.arg_count > 0
+            match gi_trait_args_of(mono, m, ty, tb.name)
+                Some(given) =>
+                    if gi_bind_trait_args(mono, m, tps, tb, given, b).unwrap_or(false)
+                        bound_one = true
+                None => pass
+        tb = tb.next
+    bound_one
+
+# A bound's written arguments against the ones its impl gives: each written
+# as a bare parameter that is still unbound is bound.  Some(true) if one
+# was; None when either list doesn't split.
+fn gi_bind_trait_args(mono: *MonoCtx, m: *Module, tps: *TypeParam, tb: *TraitBound, given: StrView, b: *GiBind) -> Option<bool>
+    let want: Vec<StrView> = instance_args(mono.pctx, m, tb.args, tb.arg_count)?
+    let got: Vec<StrView> = instance_args(mono.pctx, m, given, tb.arg_count)?
+    var bound_one: bool = false
+    for j in 0..want.len()
+        let idx: i32 = type_param_index(tps, want.get(j).skip(1)).unwrap_or(-1)
+        if idx >= 0 and (*(b.names + idx)).ptr == null
+            gi_bind(b, idx, got.get(j).skip(1))
+            bound_one = true
+    Some(bound_one)
+
 fn gi_infer_call(mono: *MonoCtx, m: *Module, e: *Expr)
     if e.call_type_suffix.len > 0
         return
@@ -842,6 +906,7 @@ fn gi_infer_call(mono: *MonoCtx, m: *Module, e: *Expr)
                 None => pass
         p = p.next
         arg = arg.next
+    gi_bind_from_bounds(mono, m, f.type_params, @b)
     # The suffix: "$" and each binding, in the callee's param order.
     var total: i32 = 0
     var tp: *TypeParam = f.type_params

@@ -337,6 +337,7 @@ class MonoInferMixin:
         bound, conflict = bind_type_params(
             params, [(param.type, arg, self._type_of(arg))
                      for param, arg in zip(fn_def.params, call.args)])
+        self.trait_impls.bind_from_bounds(params, fn_def.type_param_bounds or {}, bound)
         for tp in params:
             if tp not in bound or tp in conflict:
                 raise GenericInferError(
