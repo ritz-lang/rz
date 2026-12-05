@@ -28,8 +28,8 @@ ported file pins 0 in every column, and a count above its pin fails
 
 `--update` only lowers (the first one writes the file, and the first one after
 a column is added seeds that column): it refuses to write a count above its
-pin.  Generated modules (lexer_scan_gen, parser_gen, tokens_gen) are not
-counted.
+pin.  The generated parser_gen and tokens_gen are not counted; the generated
+lexer_scan_gen is, at 0, so ritzgen's lexer stays Ritz.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ from standard_report import count_c_literals  # noqa: E402  (needs the path inse
 
 DEFAULT_SRC = _TOOLS.parent / "ritz1" / "src"
 DEFAULT_BASELINE = _TOOLS / "ritz1_text_baseline.json"
-GENERATED_MODULES = ("lexer_scan_gen", "parser_gen", "tokens_gen")
+GENERATED_MODULES = ("parser_gen", "tokens_gen")
 COLUMNS = ("c_literals", "emit_str", "malloc", "realloc", "free", "u8_params", "u8_locals", "u8_fields")
 
 _FN_LINE = re.compile(r"^\s*(?:pub\s+)?fn\s")
