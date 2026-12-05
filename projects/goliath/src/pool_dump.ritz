@@ -1,0 +1,176 @@
+# pool_dump: a Goliath 2 pool's structures as stable text
+# (docs/GOLIATH2_FORMAT.md sections 2 and 5)
+#
+# One line per label, per ring slot that verifies and per node, each field
+# named, so two dumps diff cleanly and a test can pin one as a snapshot.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.hex { hex_encode }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import goliath.format { BLOCK_SIZE, NODE_SIZE, LABEL_COUNT, UBERBLOCK_SLOTS }
+import goliath.ref { Edge, Laddr }
+import goliath.label { PoolLabel, label_verify }
+import goliath.uberblock { Uberblock }
+import goliath.uberblock_ring {
+    LabelDevice, label_byte, ring_slot_byte, ring_import, uberblock_verify
+}
+import goliath.node { NodeView }
+import goliath.tree { NodeStore, NODE_BLOCKS }
+import goliath.tree_body { decode_leaf_body, decode_branch_body }
+import goliath.pool {
+    PoolError, NodeFault, pool_single, pool_io, node_verified, store_error_name, ring_error_text,
+    block_fault_text, body_error_text
+}
+
+# Which structures `pool_dump` prints.
+pub enum DumpPart
+    All
+    Labels
+    Uberblocks
+    Tree
+
+impl DumpPart
+    # True when this part includes `section`.
+    fn shows(self: DumpPart, section: DumpPart) -> bool
+        match self
+            DumpPart.All => true
+            DumpPart.Labels => section == DumpPart.Labels
+            DumpPart.Uberblocks => section == DumpPart.Uberblocks
+            DumpPart.Tree => section == DumpPart.Tree
+
+# The structures `part` names, labels then ring slots then the tree.
+pub fn pool_dump<D: LabelDevice + NodeStore>(
+    devs: [D],
+    part: DumpPart,
+) -> Result<String, PoolError>
+    pool_single<D>(devs)?
+    var out: String = string_new()
+    if part.shows(DumpPart.Labels)
+        out.push_str("labels\n")
+        for d in 0..devs.len
+            dump_labels<D>(@&devs[d], d, @&out)?
+    if part.shows(DumpPart.Uberblocks)
+        out.push_str("uberblocks\n")
+        for d in 0..devs.len
+            dump_rings<D>(@&devs[d], d, @&out)?
+    if part.shows(DumpPart.Tree)
+        dump_tree<D>(devs, @&out)
+    Ok(out)
+
+fn dump_labels<D: LabelDevice>(dev: @&D, d: i64, out: @&String) -> Result<(), PoolError>
+    let bytes: i64 = dev.byte_count()
+    var block: [4096]u8 = [0; 4096]
+    for l in 0..LABEL_COUNT
+        let at: i64 = match label_byte(bytes, l)
+            Some(b) => b
+            None => return Err(PoolError.TooSmall(bytes))
+        pool_io(dev.read_at(at, @block))?
+        format_into(out, "  device {d} label {l} at {at}:")
+        match label_verify(@block)
+            Some(lb) => dump_label(@lb, out)
+            None => out.push_str(" invalid\n")
+    Ok(())
+
+fn dump_label(lb: @PoolLabel, out: @&String)
+    let pool = hex_encode(@lb.pool_id)
+    let sum = hex_encode(@lb.hash)
+    format_into(out, " pool {pool.as_view()} device {lb.device_id} size {lb.device_bytes}")
+    format_into(out, " chunk {lb.chunk_blocks} hash-id {lb.hash_alg} compat {lb.compat}")
+    format_into(out, " ro-compat {lb.ro_compat} incompat {lb.incompat} sum {sum.as_view()}\n")
+
+fn dump_rings<D: LabelDevice>(dev: @&D, d: i64, out: @&String) -> Result<(), PoolError>
+    let bytes: i64 = dev.byte_count()
+    var block: [4096]u8 = [0; 4096]
+    for l in 0..LABEL_COUNT
+        for s in 0..UBERBLOCK_SLOTS
+            let at: i64 = match ring_slot_byte(bytes, l, s)
+                Some(b) => b
+                None => return Err(PoolError.TooSmall(bytes))
+            pool_io(dev.read_at(at, @block))?
+            match uberblock_verify(@block)
+                Some(u) =>
+                    format_into(out, "  device {d} label {l} slot {s}:")
+                    dump_uberblock(@u, out)
+                None => pass
+    Ok(())
+
+fn dump_uberblock(u: @Uberblock, out: @&String)
+    let root = hex_encode(@u.root.want.hash.bytes)
+    let sum = hex_encode(@u.hash.bytes)
+    format_into(out, " txg {u.txg} lineage {u.lineage} config {u.config_gen}")
+    format_into(out, " devices {u.device_count} time {u.time_ns} root {u.root.hint.at.block}")
+    format_into(out, " root-hash {root.as_view()} table {u.bootstrap[0].block}")
+    format_into(out, " sum {sum.as_view()}\n")
+
+# The tree of the newest state, one line per node and one per item, depth
+# first in key order. Stops at as many nodes as the device holds: a tree
+# that names more revisits some.
+fn dump_tree<D: LabelDevice + NodeStore>(devs: [D], out: @&String)
+    out.push_str("tree\n")
+    let scan = match ring_import<D>(devs, None)
+        Ok(s) => s
+        Err(why) =>
+            format_into(out, "  no state: {ring_error_text(why).as_view()}\n")
+            return
+    let uber: Uberblock = match scan.choice()
+        Ok(u) => u
+        Err(why) =>
+            format_into(out, "  no state: {ring_error_text(why).as_view()}\n")
+            return
+    format_into(out, "  txg {uber.txg}\n")
+    let max_nodes: i64 = devs[0].byte_count() / (NODE_BLOCKS as i64 * BLOCK_SIZE)
+    var visited: i64 = 0
+    var block: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
+    var todo: Vec<Edge> = vec_new<Edge>()
+    todo.push(uber.root)
+    while todo.len() > 0
+        if visited >= max_nodes
+            format_into(out, "  more than {max_nodes} nodes: the tree revisits some\n")
+            return
+        visited += 1
+        let edge: Edge = todo.pop()
+        let at: Laddr = edge.hint.at
+        let view = match node_verified<D>(@&devs[0], @edge, block[0..NODE_SIZE])
+            Ok(v) => v
+            Err(fault) =>
+                match fault
+                    NodeFault.Unreadable(why) =>
+                        format_into(out, "  node {at.block}: {store_error_name(why)}\n")
+                    NodeFault.Damaged(why) =>
+                        let text = block_fault_text(why)
+                        format_into(out, "  node {at.block}: {text.as_view()}\n")
+                continue
+        let sum = hex_encode(@edge.want.hash.bytes)
+        let count: i64 = view.header.count as i64
+        format_into(out, "  node {at.block} level {view.header.level} items {count}")
+        format_into(out, " born {edge.hint.born.raw} written {edge.hint.written.raw}")
+        format_into(out, " hash {sum.as_view()}\n")
+        dump_items(@view, out, @&todo)
+
+# One line per item of `view`; a branch's children go on `todo`, last first,
+# so the walk visits them in key order.
+fn dump_items(view: @NodeView, out: @&String, todo: @&Vec<Edge>)
+    let count: i64 = view.header.count as i64
+    if view.header.level == 0
+        match decode_leaf_body(view.body, view.places, count)
+            Ok(items) =>
+                for i in 0..items.len()
+                    let key = hex_encode(items[i].key)
+                    let len: i64 = items[i].value.len
+                    format_into(out, "    key {key.as_view()} value {len} bytes\n")
+            Err(why) => format_into(out, "    {body_error_text(why).as_view()}\n")
+        return
+    let children = match decode_branch_body(view.body, view.places, count)
+        Ok(c) => c
+        Err(why) =>
+            format_into(out, "    {body_error_text(why).as_view()}\n")
+            return
+    for i in 0..children.len()
+        let key = hex_encode(children[i].key)
+        let child_at: u64 = children[i].hint.at.block
+        format_into(out, "    child {key.as_view()} at {child_at}\n")
+    var i: i64 = children.len()
+    while i > 0
+        i -= 1
+        todo.push(Edge { want: children[i].want, hint: children[i].hint })

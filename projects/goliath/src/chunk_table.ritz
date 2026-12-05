@@ -1,0 +1,119 @@
+# chunk_table: the chunk items of a pool that has no chunk tree yet
+# (docs/GOLIATH2_FORMAT.md section 3, "The chunk table")
+#
+# A pool's chunk items live in one block, named by uberblock bootstrap
+# entry 0. The block carries the txg that wrote it and its own hash, so a
+# rotted or torn table fails its hash and one left from another group is
+# refused as stale. Integers little-endian:
+#
+#   0    magic      u32           (GCT2)
+#   4    version    u16           (1)
+#   6    count      u16           (chunks, at most MAX_TABLE_CHUNKS)
+#   8    txg        u64
+#   16   hash       32 x u8       (the pool hash, over the block with this field zero)
+#   48   items      count x CHUNK_ITEM_SIZE
+#   zero to 4096
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.endian {
+    endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_write_u16_le,
+    endian_write_u32_le, endian_write_u64_le
+}
+import cryptosec.hash { hash_256 }
+import goliath.format { FormatError, BLOCK_SIZE, HASH_LEN, format_fits, format_zero }
+import goliath.chunk { ChunkItem, CHUNK_ITEM_SIZE, chunk_encode, chunk_decode }
+import goliath.ref { HASH_ALG_DEFAULT }
+
+pub const TABLE_MAGIC: u32 = 0x32544347
+pub const TABLE_VERSION: u16 = 1
+
+pub const TABLE_MAGIC_OFF: i64 = 0
+pub const TABLE_VERSION_OFF: i64 = 4
+pub const TABLE_COUNT_OFF: i64 = 6
+pub const TABLE_TXG_OFF: i64 = 8
+pub const TABLE_HASH_OFF: i64 = 16
+pub const TABLE_ITEMS_OFF: i64 = TABLE_HASH_OFF + HASH_LEN
+
+# The items one block holds.
+pub const MAX_TABLE_CHUNKS: i64 = (BLOCK_SIZE - TABLE_ITEMS_OFF) / CHUNK_ITEM_SIZE
+
+# Why a block is not the chunk table an uberblock names.
+pub enum TableError
+    Format(FormatError)     # the header or an item does not decode
+    TooMany(i64)            # more chunks than one block holds
+    Hash                    # the block does not hash to the hash it carries
+    Stale(u64)              # the table of this txg, not the uberblock's
+
+# Every chunk of a pool, as of one transaction group.
+pub struct ChunkTable
+    txg: u64
+    items: Vec<ChunkItem>   # chunk i is items[i]
+
+fn lift(r: Result<(), FormatError>) -> Result<(), TableError>
+    match r
+        Ok(_) => Ok(())
+        Err(why) => Err(TableError.Format(why))
+
+# The pool hash of a table block with its hash field zero.
+fn table_digest(block: [u8]) -> Result<[32]u8, TableError>
+    if not format_fits(block, 0, BLOCK_SIZE)
+        return Err(TableError.Format(FormatError.Short))
+    var scratch: [4096]u8
+    for i in 0..BLOCK_SIZE
+        scratch[i] = block[i]
+    lift(format_zero(@scratch, TABLE_HASH_OFF, HASH_LEN))?
+    var digest: [32]u8
+    match hash_256(HASH_ALG_DEFAULT, @scratch, @digest)
+        Ok(_) => Ok(digest)
+        Err(_) => Err(TableError.Format(FormatError.BadHashAlg(HASH_ALG_DEFAULT)))
+
+impl ChunkTable
+    # The table encoded into the first BLOCK_SIZE bytes of `out`, with its
+    # hash filled in.
+    pub fn seal(self: @ChunkTable, out: [u8]) -> Result<(), TableError>
+        let count: i64 = self.items.len()
+        if count > MAX_TABLE_CHUNKS
+            return Err(TableError.TooMany(count))
+        lift(format_zero(out, 0, BLOCK_SIZE))?
+        endian_write_u32_le(out, TABLE_MAGIC_OFF, TABLE_MAGIC)
+        endian_write_u16_le(out, TABLE_VERSION_OFF, TABLE_VERSION)
+        endian_write_u16_le(out, TABLE_COUNT_OFF, count as u16)
+        endian_write_u64_le(out, TABLE_TXG_OFF, self.txg)
+        for i in 0..count
+            let at: i64 = TABLE_ITEMS_OFF + i * CHUNK_ITEM_SIZE
+            lift(chunk_encode(@self.items[i], out[at..at + CHUNK_ITEM_SIZE]))?
+        let digest: [32]u8 = table_digest(out)?
+        for i in 0..HASH_LEN
+            out[TABLE_HASH_OFF + i] = digest[i]
+        Ok(())
+
+# The table in `block` if its hash verifies, it decodes and it was written
+# at `txg`, the group of the uberblock that names it.
+pub fn chunk_table_open(block: [u8], txg: u64) -> Result<ChunkTable, TableError>
+    let digest: [32]u8 = table_digest(block)?
+    for i in 0..HASH_LEN
+        if digest[i] != block[TABLE_HASH_OFF + i]
+            return Err(TableError.Hash)
+    if endian_read_u32_le(block, TABLE_MAGIC_OFF) != TABLE_MAGIC
+        return Err(TableError.Format(FormatError.BadMagic))
+    let version: u16 = endian_read_u16_le(block, TABLE_VERSION_OFF)
+    if version != TABLE_VERSION
+        return Err(TableError.Format(FormatError.BadVersion(version)))
+    let count: u16 = endian_read_u16_le(block, TABLE_COUNT_OFF)
+    if count as i64 > MAX_TABLE_CHUNKS
+        return Err(TableError.Format(FormatError.BadCount(count)))
+    let written: u64 = endian_read_u64_le(block, TABLE_TXG_OFF)
+    if written != txg
+        return Err(TableError.Stale(written))
+    let end: i64 = TABLE_ITEMS_OFF + count as i64 * CHUNK_ITEM_SIZE
+    for i in end..BLOCK_SIZE
+        if block[i] != 0
+            return Err(TableError.Format(FormatError.Reserved))
+    var items: Vec<ChunkItem> = vec_new<ChunkItem>()
+    for i in 0..count as i64
+        let at: i64 = TABLE_ITEMS_OFF + i * CHUNK_ITEM_SIZE
+        match chunk_decode(block[at..at + CHUNK_ITEM_SIZE])
+            Ok(item) => items.push(item)
+            Err(why) => return Err(TableError.Format(why))
+    Ok(ChunkTable { txg: txg, items: items })
