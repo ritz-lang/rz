@@ -1,0 +1,127 @@
+# test/test_zlib_prefix.ritz - a zlib stream decoded from the front of a
+# longer input, as a pack entry's body is: where it ends is found by decoding.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.strview { StrView }
+
+import lib.compress { Level, zlib_encode }
+import lib.decompress { SqueezeError, ZlibPrefix, zlib_decode_prefix }
+import lib.inflate { DeflateError, InflatedPrefix, inflate_prefix }
+
+const TEXT: StrView = "a line that repeats, a line that repeats, a line that repeats\n"
+const TAIL: StrView = "PACK-entry-follows"
+
+# "hello" as Python's zlib.compress(b"hello") writes it.
+fn hello_stream() -> [13]u8
+    [0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x06, 0x2c, 0x02, 0x15]
+
+# `text` compressed at `level`, then `tail` after it.
+fn stream_then(text: StrView, level: Level, tail: StrView) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    match zlib_encode(text.as_bytes(), level)
+        Ok(encoded) => out.push_span(encoded.as_view().as_bytes())
+        Err(_) => pass
+    out.push_view(tail)
+    out
+
+[[test_helper]]
+fn decoded(input: [u8], limit: i64) -> ZlibPrefix
+    match zlib_decode_prefix(input, limit)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the stream at the front decodes"
+            ZlibPrefix { bytes: vec_new<u8>(), consumed: 0 }
+
+[[test_helper]]
+fn bytes_are(got: [u8], want: StrView)
+    assert got.len == want.len, "decoded length"
+    for i in 0..want.len
+        assert got[i] == want.get(i), "decoded byte"
+
+[[test_helper]]
+fn fails_with(input: [u8], limit: i64, want: SqueezeError)
+    match zlib_decode_prefix(input, limit)
+        Ok(_) =>
+            assert false, "the stream is refused"
+        Err(e) =>
+            assert e == want, "the named failure"
+
+[[test]]
+fn test_zlib_decode_prefix_stops_at_the_trailer() -> i32
+    let hello: [13]u8 = hello_stream()
+    var input: Vec<u8> = vec_new<u8>()
+    input.push_span(@hello)
+    input.push_view(TAIL)
+    let got: ZlibPrefix = decoded(input.as_view().as_bytes(), 64)
+    bytes_are(got.bytes.as_view().as_bytes(), "hello")
+    assert got.consumed == 13, "the consumed count ends at the Adler-32"
+    0
+
+[[test]]
+fn test_zlib_decode_prefix_finds_the_end_of_each_block_type() -> i32
+    let stored: Vec<u8> = stream_then(TEXT, Level.Store, TAIL)
+    let packed: Vec<u8> = stream_then(TEXT, Level.Default, TAIL)
+    let fast: Vec<u8> = stream_then(TEXT, Level.Fast, TAIL)
+    let inputs: [3][u8] = [
+        stored.as_view().as_bytes(),
+        packed.as_view().as_bytes(),
+        fast.as_view().as_bytes()
+    ]
+    for input in inputs
+        let got: ZlibPrefix = decoded(input, 1024)
+        bytes_are(got.bytes.as_view().as_bytes(), TEXT)
+        assert got.consumed == input.len - TAIL.len, "the tail is left unread"
+    0
+
+[[test]]
+fn test_zlib_decode_prefix_takes_a_stream_with_nothing_after_it() -> i32
+    let hello: [13]u8 = hello_stream()
+    let got: ZlibPrefix = decoded(@hello, 64)
+    assert got.consumed == 13, "the whole input"
+    0
+
+[[test]]
+fn test_zlib_decode_prefix_refuses_a_cut_trailer() -> i32
+    let hello: [13]u8 = hello_stream()
+    let input: [u8] = @hello
+    fails_with(input.slice(0, 11), 64, SqueezeError.Truncated)
+    fails_with(input.slice(0, 5), 64, SqueezeError.Truncated)
+    fails_with(input.slice(0, 1), 64, SqueezeError.Truncated)
+    0
+
+[[test]]
+fn test_zlib_decode_prefix_checks_the_adler32() -> i32
+    var hello: [13]u8 = hello_stream()
+    hello[12] = hello[12] ^ 1
+    fails_with(@hello, 64, SqueezeError.BadChecksum)
+    0
+
+[[test]]
+fn test_zlib_decode_prefix_refuses_output_past_the_limit() -> i32
+    let packed: Vec<u8> = stream_then(TEXT, Level.Default, TAIL)
+    fails_with(packed.as_view().as_bytes(), TEXT.len - 1, SqueezeError.OutputLimitExceeded)
+    0
+
+[[test]]
+fn test_zlib_decode_prefix_refuses_a_bad_header() -> i32
+    var hello: [13]u8 = hello_stream()
+    hello[1] = hello[1] ^ 1
+    fails_with(@hello, 64, SqueezeError.BadHeader)
+    0
+
+[[test]]
+fn test_inflate_prefix_stops_where_the_last_block_ends() -> i32
+    # The deflate body of the hello vector, then bytes that are not its.
+    let stream: [10]u8 = [0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0xff, 0xff, 0xff]
+    match inflate_prefix(@stream, 64)
+        Ok(got) =>
+            bytes_are(got.bytes.as_view().as_bytes(), "hello")
+            assert got.consumed == 7, "the stream is seven bytes"
+        Err(_) =>
+            assert false, "the stream inflates"
+    match inflate_prefix("".as_bytes(), 64)
+        Ok(_) =>
+            assert false, "no bytes is no stream"
+        Err(e) =>
+            assert e == DeflateError.Truncated, "Truncated"
+    0

@@ -109,6 +109,32 @@ pub fn zlib_decode(input: [u8], output_limit: i64) -> Result<Vec<u8>, SqueezeErr
     Ok(out)
 
 
+# A zlib stream decoded from the front of a longer input.
+pub struct ZlibPrefix
+    bytes: Vec<u8>              # the decoded stream, owned by the caller
+    consumed: i64               # the input bytes the stream took, trailer included
+
+
+# Decode the zlib stream at the front of `input`, which may carry more bytes
+# after it, as a pack carries its next entry; `consumed` says where the
+# stream's Adler-32 trailer ended. `output_limit` caps the uncompressed size
+# and is not allocated up front.
+pub fn zlib_decode_prefix(input: [u8], output_limit: i64) -> Result<ZlibPrefix, SqueezeError>
+    check_zlib_header(input)?
+    let payload: [u8] = input.slice(ZLIB_HEADER_SIZE, input.len)
+    let max_out: i64 = if output_limit < 0 then 0 else output_limit
+    let inflated: InflatedPrefix = match inflate_prefix(payload, max_out)
+        Ok(value) => value
+        Err(e) => return Err(squeeze_error(e))
+    let trailer_at: i64 = ZLIB_HEADER_SIZE + inflated.consumed
+    if trailer_at + ZLIB_TRAILER_SIZE > input.len
+        return Err(SqueezeError.Truncated)
+    let out: Vec<u8> = inflated.bytes
+    if adler32(out.as_ptr(), out.len()) != read_u32_be(input, trailer_at)
+        return Err(SqueezeError.BadChecksum)
+    Ok(ZlibPrefix { bytes: out, consumed: trailer_at + ZLIB_TRAILER_SIZE })
+
+
 # Decode a raw deflate stream (RFC 1951), with no container header or trailer.
 # `output_limit` caps the uncompressed size.
 pub fn deflate_decode(input: [u8], output_limit: i64) -> Result<Vec<u8>, SqueezeError>
@@ -290,6 +316,20 @@ fn zlib_parts(input: [u8]) -> Result<ZlibParts, SqueezeError>
     if n < ZLIB_MIN_LEN
         return Err(SqueezeError.Truncated)
 
+    check_zlib_header(input)?
+    let data_end: i64 = n - ZLIB_TRAILER_SIZE
+    Ok(ZlibParts {
+        data_start: ZLIB_HEADER_SIZE,
+        data_end: data_end,
+        expected_adler: read_u32_be(input, data_end)
+    })
+
+
+# The two zlib header bytes at the front of `input`: deflate, a window zlib
+# allows, a header check that holds and no preset dictionary.
+fn check_zlib_header(input: [u8]) -> Result<(), SqueezeError>
+    if input.len < ZLIB_HEADER_SIZE
+        return Err(SqueezeError.Truncated)
     let cmf: u8 = input.get(0)
     if (cmf & 0x0f) != ZLIB_CM_DEFLATE
         return Err(SqueezeError.BadHeader)
@@ -301,13 +341,7 @@ fn zlib_parts(input: [u8]) -> Result<ZlibParts, SqueezeError>
         return Err(SqueezeError.BadHeader)
     if (flg & ZLIB_FDICT) != 0
         return Err(SqueezeError.BadHeader)
-
-    let data_end: i64 = n - ZLIB_TRAILER_SIZE
-    Ok(ZlibParts {
-        data_start: ZLIB_HEADER_SIZE,
-        data_end: data_end,
-        expected_adler: read_u32_be(input, data_end)
-    })
+    Ok(())
 
 
 # The position just past a NUL-terminated field that starts at `start`.

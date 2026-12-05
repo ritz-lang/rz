@@ -1,0 +1,663 @@
+# pack/receive: take the pack a fetch sends, prove it whole, then install it.
+#
+# A fetch answer's packfile section is side-band-64k frames; `proto/fetch`
+# routes them, and band 1's bytes are fed to a PackReceiver in order. Nothing
+# is written until the whole pack is checked the way git's index-pack checks
+# it: the header and its count, each entry's type and declared size against
+# what its zlib stream inflates to, each delta's base (an earlier entry, an
+# id in the pack, or for a thin pack an object the caller's store holds),
+# each resolved object's id, and the trailing checksum. A thin pack is
+# completed by appending each outside base whole, as `index-pack --fix-thin`
+# does, so the installed pack stands alone. `pack/install` then publishes the
+# pack and its `.idx` through temporaries; a failure at any step leaves no
+# file.
+#
+# Every length the sender controls is capped before it is used: the bytes
+# received by the receiver's limit, the object count by MAX_PACK_OBJECTS,
+# each declared size by MAX_OBJECT_BYTES, a delta chain by MAX_DELTA_DEPTH.
+# No buffer is sized from a declared length.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { unlink }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import squeeze.decompress { SqueezeError, ZlibPrefix, zlib_decode_prefix }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { ObjectKind, hash_object }
+import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+import lib.pack.base_cache { BaseCache }
+import lib.pack.delta { apply }
+import lib.pack.idx_write { IdxEntry, IdxError, build_index, entry_crc, hash_bytes }
+import lib.pack.install { install_index, install_pack, pack_file_name, pack_path }
+import lib.pack.reader { DELTA_CACHE_BYTES, EntryHeader, MAX_DELTA_DEPTH, MAX_PACK_OBJECTS }
+import lib.pack.reader { PACK_HEADER_LEN, PackError, PackObjectType, checksum_matches }
+import lib.pack.reader { pack_type_of, read_entry_header_at, read_ofs_distance_at }
+import lib.pack.reader { read_pack_header }
+import lib.pack.writer { WriteError, append_whole_entry }
+import lib.proto.fetch { FetchEvent, FetchReader }
+import lib.proto.pktline { Packet, PktError, PktReader }
+import lib.proto.v2 { ProtoError }
+
+# The most pack bytes a receiver takes unless it is given its own limit.
+pub const MAX_RECEIVED_PACK_BYTES: i64 = 4294967296
+
+# Where a pack header's object count sits.
+const COUNT_FIELD_AT: i64 = 8
+
+# Why a received pack was refused. Nothing is installed on any of them.
+pub enum ReceiveError
+    TooLarge(i64)                   # the received bytes passed this limit
+    Pack(PackError)                 # the pack is malformed or does not hash
+    TrailingBytes(i64)              # bytes between the last entry and the trailer
+    DuplicateObject(ObjectId)       # two entries resolve to one id
+    Store(OdbError)                 # a thin pack's base could not be read
+    Write(WriteError)               # a thin pack's base could not be appended
+    Index(IdxError)                 # the .idx could not be built
+    Io(Errno)                       # installing the files failed
+    Framing(PktError)               # the answer's pkt-lines
+    Protocol(ProtoError)            # the answer's sections
+    Remote(String)                  # side-band 3: the server's fatal message
+    NoPack                          # the answer ended without a pack
+
+impl ReceiveError
+    # One sentence naming what was wrong, for a command's fatal message.
+    pub fn describe(self: ReceiveError) -> String
+        var out: String = string_new()
+        match self
+            TooLarge(limit) =>
+                format_into(@&out, "the pack is larger than {limit} bytes")
+            Pack(why) =>
+                let inner: String = why.describe()
+                format_into(@&out, "{inner.as_view()}")
+            TrailingBytes(count) =>
+                format_into(@&out, "the pack has {count} bytes after its last object")
+            DuplicateObject(id) =>
+                let hex: String = id.to_hex()
+                format_into(@&out, "object {hex.as_view()} is in the pack twice")
+            Store(why) =>
+                let inner: String = why.describe()
+                format_into(@&out, "a delta base could not be read: {inner.as_view()}")
+            Write(why) =>
+                let inner: String = why.describe()
+                format_into(@&out, "a delta base could not be appended: {inner.as_view()}")
+            Index(why) =>
+                let inner: String = why.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Io(e) =>
+                format_into(@&out, "{e.message()}")
+            Framing(why) =>
+                let inner: String = why.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Protocol(why) =>
+                let inner: String = why.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Remote(message) =>
+                format_into(@&out, "the server failed: {message.as_view()}")
+            NoPack =>
+                format_into(@&out, "the answer carries no pack")
+        out
+
+# The bytes of one pack as they arrive, held until the pack is checked.
+pub struct PackReceiver
+    kind: HashKind
+    limit: i64
+    bytes: Vec<u8>
+
+impl PackReceiver
+    # A receiver for a pack of `kind` ids, of at most MAX_RECEIVED_PACK_BYTES.
+    pub fn new(kind: HashKind) -> PackReceiver
+        PackReceiver.with_limit(kind, MAX_RECEIVED_PACK_BYTES)
+
+    # A receiver that refuses a pack longer than `limit` bytes.
+    pub fn with_limit(kind: HashKind, limit: i64) -> PackReceiver
+        PackReceiver { kind: kind, limit: limit, bytes: vec_new<u8>() }
+
+    # Take the next run of pack bytes, a copy of `bytes`. Err(TooLarge) once
+    # the pack would pass the limit; nothing past it is kept.
+    pub fn feed(self: @&PackReceiver, bytes: [u8]) -> Result<(), ReceiveError>
+        if bytes.len > self.limit - self.bytes.len
+            return Err(ReceiveError.TooLarge(self.limit))
+        self.bytes.push_span(bytes)
+        Ok(())
+
+    # How many bytes have been fed.
+    pub fn received(self: @PackReceiver) -> i64
+        self.bytes.len
+
+# A pack that passed every check, completed if it was thin, with its index.
+pub struct VerifiedPack
+    name: String                    # pack-<hex of the trailer>
+    pack: Vec<u8>
+    index: Vec<u8>
+    objects: i64
+    appended: i64                   # outside bases appended to a thin pack
+
+impl VerifiedPack
+    # The name the pair is installed under, `pack-<hex>`.
+    pub fn name(self: @VerifiedPack) -> StrView
+        self.name.as_view()
+
+    # The `.pack` bytes, trailer included.
+    pub fn pack(self: @VerifiedPack) -> [u8]
+        self.pack.as_view().as_bytes()
+
+    # The `.idx` bytes.
+    pub fn index(self: @VerifiedPack) -> [u8]
+        self.index.as_view().as_bytes()
+
+    # How many objects the pack holds, appended bases included.
+    pub fn objects(self: @VerifiedPack) -> i64
+        self.objects
+
+    # How many bases a thin pack needed from the store; 0 for a whole pack.
+    pub fn appended(self: @VerifiedPack) -> i64
+        self.appended
+
+    # Write the pack, then its index, into `pack_dir`. On Err no file of the
+    # pair is left behind.
+    pub fn install(self: @VerifiedPack, pack_dir: StrView) -> Result<(), ReceiveError>
+        match install_pack(pack_dir, self.name.as_view(), self.pack())
+            Ok(_) => pass
+            Err(e) => return Err(ReceiveError.Io(e))
+        match install_index(pack_dir, self.name.as_view(), self.index())
+            Ok(_) => Ok(())
+            Err(e) =>
+                remove_installed_pack(pack_dir, self.name.as_view())
+                Err(ReceiveError.Io(e))
+
+# Check the pack `receiver` holds, resolving a thin pack's outside bases from
+# `store`, and build its index. Writes nothing. A free fn, as the two below
+# are, because a method cannot be generic over the store.
+pub fn verify_pack<S: ObjectStore>(
+    receiver: @PackReceiver,
+    store: @S
+) -> Result<VerifiedPack, ReceiveError>
+    let bytes: [u8] = receiver.bytes.as_view().as_bytes()
+    var indexer: Indexer = Indexer.new(receiver.kind, bytes)
+    indexer.read_entries()?
+    resolve_all(@&indexer, store)?
+    indexer.finish()
+
+# Check the pack `receiver` holds and install it into `pack_dir`, the
+# repository's `objects/pack`. Returns what was installed.
+pub fn receive_pack<S: ObjectStore>(
+    receiver: @PackReceiver,
+    pack_dir: StrView,
+    store: @S
+) -> Result<VerifiedPack, ReceiveError>
+    let verified: VerifiedPack = verify_pack(receiver, store)?
+    verified.install(pack_dir)?
+    Ok(verified)
+
+# Read a whole protocol v2 fetch answer, `answer`, whose packfile section is
+# side-band-64k, and install its pack into `pack_dir`. Progress is dropped;
+# band 3 is Err(Remote). The pack is capped at `limit` bytes.
+pub fn receive_fetch_answer<S: ObjectStore>(
+    answer: [u8],
+    kind: HashKind,
+    limit: i64,
+    pack_dir: StrView,
+    store: @S
+) -> Result<VerifiedPack, ReceiveError>
+    var receiver: PackReceiver = PackReceiver.with_limit(kind, limit)
+    var packets: PktReader = PktReader.new()
+    packets.feed(answer)
+    packets.finish()
+    var fetch: FetchReader = FetchReader.new(kind)
+    var done: bool = false
+    while not done
+        let packet: Packet = match packets.next()
+            Ok(value) => value
+            Err(why) => return Err(ReceiveError.Framing(why))
+        match packet
+            NeedMore => return Err(ReceiveError.NoPack)
+            _ => pass
+        let event: FetchEvent = match fetch.on_packet(packet)
+            Ok(value) => value
+            Err(why) => return Err(protocol_error(why))
+        match event
+            Pack(bytes) => receiver.feed(bytes)?
+            PackDone => done = true
+            RoundOver => return Err(ReceiveError.NoPack)
+            More => pass
+            Progress(_) => pass
+    receive_pack(@receiver, pack_dir, store)
+
+# A fetch reader's failure, with the server's own fatal message kept apart.
+fn protocol_error(why: ProtoError) -> ReceiveError
+    match why
+        Fatal(message) => ReceiveError.Remote(message)
+        other => ReceiveError.Protocol(other)
+
+# Remove a pack whose index could not follow it, so no half pair is left.
+fn remove_installed_pack(pack_dir: StrView, name: StrView)
+    let path: String = pack_path(pack_dir, name)
+    match unlink(path.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+
+# How an entry's object is stored.
+enum EntryForm
+    Whole(ObjectKind)
+    OfsDelta(i64)                   # the base entry's offset
+    RefDelta(ObjectId)              # the base object's id
+
+# One entry as the walk found it.
+struct Entry
+    offset: i64
+    stream_at: i64                  # where its zlib stream starts
+    end: i64                        # the first byte after the stream
+    size: i64                       # the inflated size its header declares
+    form: EntryForm
+    crc: u32                        # over the entry's bytes, offset to end
+
+# An entry and its inflated stream, as the walk reads them.
+struct Walked
+    entry: Entry
+    data: Vec<u8>
+
+# An entry's object once its delta chain is resolved.
+struct Known
+    id: ObjectId
+    kind: ObjectKind
+
+# A thin pack's base, read from the store.
+struct Outside
+    id: ObjectId
+    kind: ObjectKind
+    body: Vec<u8>
+
+# A resolved object's kind and body, which the caller owns.
+struct Resolved
+    kind: ObjectKind
+    body: Vec<u8>
+
+# The state of one pack's check: its entries in offset order, what each
+# resolves to, and the bases from outside it.
+struct Indexer
+    kind: HashKind
+    pack: [u8]                      # the received bytes, trailer included
+    data_end: i64                   # where the trailer starts
+    count: i64                      # objects the header declares
+    entries: Vec<Entry>
+    known: Vec<Option<Known>>       # per entry, once resolved
+    by_id: HashMap<ObjectId, i64>   # resolved id -> entry index
+    outside: Vec<Outside>
+    outside_by_id: HashMap<ObjectId, i64>
+    cache: BaseCache
+
+impl Indexer
+    fn new(kind: HashKind, pack: [u8]) -> Indexer
+        Indexer {
+            kind: kind,
+            pack: pack,
+            data_end: 0,
+            count: 0,
+            entries: vec_new<Entry>(),
+            known: vec_new<Option<Known>>(),
+            by_id: hashmap_new<ObjectId, i64>(),
+            outside: vec_new<Outside>(),
+            outside_by_id: hashmap_new<ObjectId, i64>(),
+            cache: BaseCache.with_limit(DELTA_CACHE_BYTES)
+        }
+
+    # Walk the header's count of entries, inflating each to check its size,
+    # then the trailer: it must follow the last entry and hash what precedes
+    # it. A whole object's id is known from here on.
+    fn read_entries(self: @&Indexer) -> Result<(), ReceiveError>
+        let raw_len: i64 = self.kind.raw_len()
+        self.count = match read_pack_header(self.pack)
+            Ok(value) => value
+            Err(why) => return Err(ReceiveError.Pack(why))
+        if self.pack.len < PACK_HEADER_LEN + raw_len
+            return Err(ReceiveError.Pack(PackError.Truncated))
+        let entries_end: i64 = self.pack.len - raw_len
+        var at: i64 = PACK_HEADER_LEN
+        for _ in 0..self.count
+            if at >= entries_end
+                return Err(ReceiveError.Pack(PackError.Truncated))
+            let walked: Walked = self.read_entry(at, entries_end)?
+            let entry: Entry = walked.entry
+            at = entry.end
+            self.entries.push(entry)
+            self.known.push(None)
+            match entry.form
+                Whole(kind) =>
+                    let body: [u8] = walked.data.as_view().as_bytes()
+                    self.record(self.entries.len - 1, kind, body)?
+                OfsDelta(_) => pass
+                RefDelta(_) => pass
+        if at < entries_end
+            return Err(ReceiveError.TrailingBytes(entries_end - at))
+        self.data_end = entries_end
+        let content: [u8] = self.pack.slice(0, entries_end)
+        let trailer: [u8] = self.pack.slice(entries_end, self.pack.len)
+        if not checksum_matches(self.kind, content, trailer)
+            return Err(ReceiveError.Pack(PackError.BadChecksum))
+        Ok(())
+
+    # The entry at `offset`, whose zlib stream must end by `limit`, and what
+    # the stream inflates to: inflating finds where it ends and checks the
+    # declared size.
+    fn read_entry(self: @Indexer, offset: i64, limit: i64) -> Result<Walked, ReceiveError>
+        let header: EntryHeader = match read_entry_header_at(self.pack, offset, limit)
+            Ok(value) => value
+            Err(why) => return Err(ReceiveError.Pack(why))
+        let kind: PackObjectType = match pack_type_of(header.type_code)
+            Some(value) => value
+            None => return Err(ReceiveError.Pack(PackError.UnknownObjectType(header.type_code)))
+        var stream_at: i64 = header.at
+        let form: EntryForm = match kind
+            Commit => EntryForm.Whole(ObjectKind.Commit)
+            Tree => EntryForm.Whole(ObjectKind.Tree)
+            Blob => EntryForm.Whole(ObjectKind.Blob)
+            Tag => EntryForm.Whole(ObjectKind.Tag)
+            OfsDelta =>
+                let found = read_ofs_distance_at(self.pack, offset, header.at, limit)
+                let parsed: (i64, i64) = match found
+                    Ok(value) => value
+                    Err(why) => return Err(ReceiveError.Pack(why))
+                stream_at = parsed.1
+                let base: i64 = offset - parsed.0
+                if parsed.0 <= 0 or base < PACK_HEADER_LEN or not self.is_entry_offset(base)
+                    return Err(ReceiveError.Pack(PackError.BadObjectHeader(offset)))
+                EntryForm.OfsDelta(base)
+            RefDelta =>
+                let raw_len: i64 = self.kind.raw_len()
+                if header.at > limit - raw_len
+                    return Err(ReceiveError.Pack(PackError.Truncated))
+                stream_at = header.at + raw_len
+                match ObjectId.from_raw(self.kind, self.pack.slice(header.at, stream_at))
+                    Ok(id) => EntryForm.RefDelta(id)
+                    Err(_) => return Err(ReceiveError.Pack(PackError.BadObjectHeader(offset)))
+        let stream: [u8] = self.pack.slice(stream_at, limit)
+        let inflated: ZlibPrefix = match zlib_decode_prefix(stream, header.size)
+            Ok(value) => value
+            Err(why) => return Err(inflate_error(offset, why))
+        if inflated.bytes.len != header.size
+            return Err(ReceiveError.Pack(PackError.SizeMismatch(header.size, inflated.bytes.len)))
+        let end: i64 = stream_at + inflated.consumed
+        let entry: Entry = Entry {
+            offset: offset,
+            stream_at: stream_at,
+            end: end,
+            size: header.size,
+            form: form,
+            crc: entry_crc(self.pack.slice(offset, end))
+        }
+        Ok(Walked { entry: entry, data: inflated.bytes })
+
+    # The inflated bytes of `entry`'s stream: a whole object's body, or a
+    # delta's instructions. The walk already proved they inflate.
+    fn inflate(self: @Indexer, entry: @Entry) -> Result<Vec<u8>, ReceiveError>
+        let stream: [u8] = self.pack.slice(entry.stream_at, entry.end)
+        match zlib_decode_prefix(stream, entry.size)
+            Ok(value) => Ok(value.bytes)
+            Err(why) => Err(inflate_error(entry.offset, why))
+
+    # Hash entry `index`'s resolved body and remember its id; a second entry
+    # with the same id is refused.
+    fn record(self: @&Indexer, index: i64, kind: ObjectKind, body: [u8]) -> Result<(), ReceiveError>
+        let id: ObjectId = match hash_object(self.kind, kind, body)
+            Ok(value) => value
+            Err(_) => return Err(ReceiveError.Pack(PackError.Collision))
+        if self.by_id.contains(id)
+            return Err(ReceiveError.DuplicateObject(id))
+        self.by_id.insert(id, index)
+        self.known.set(index, Some(Known { id: id, kind: kind }))
+        Ok(())
+
+    # True once entry `index`'s base has an id, so the entry can resolve.
+    fn base_ready(self: @Indexer, index: i64) -> bool
+        match self.entries.get(index).form
+            Whole(_) => true
+            OfsDelta(base) =>
+                match self.offset_index(base)
+                    Some(at) => self.known.get(at).is_some()
+                    None => false
+            RefDelta(id) => self.by_id.contains(id) or self.outside_by_id.contains(id)
+
+    # Resolve one pass: every unresolved entry whose base is ready. Returns
+    # how many resolved.
+    fn resolve_pass(self: @&Indexer) -> Result<i64, ReceiveError>
+        var resolved: i64 = 0
+        for i in 0..self.entries.len
+            if self.known.get(i).is_none() and self.base_ready(i)
+                let object: Resolved = self.body_of(i, 0)?
+                self.record(i, object.kind, object.body.as_view().as_bytes())?
+                resolved += 1
+        Ok(resolved)
+
+    # The object entry `index` resolves to, following its chain through the
+    # cache. `depth` counts the deltas above it.
+    fn body_of(self: @&Indexer, index: i64, depth: i64) -> Result<Resolved, ReceiveError>
+        let entry: Entry = self.entries.get(index)
+        match self.cache.lookup(entry.offset)
+            Some(cached) =>
+                var owned: Vec<u8> = vec_new<u8>()
+                owned.push_span(self.cache.body(cached))
+                return Ok(Resolved { kind: cached.kind, body: owned })
+            None => pass
+        let data: Vec<u8> = self.inflate(@entry)?
+        let resolved: Resolved = match entry.form
+            Whole(kind) => Resolved { kind: kind, body: data }
+            OfsDelta(base) =>
+                let at: i64 = match self.offset_index(base)
+                    Some(value) => value
+                    None => return Err(ReceiveError.Pack(PackError.BadObjectHeader(entry.offset)))
+                self.apply_delta(entry.offset, at, depth, data)?
+            RefDelta(id) => self.apply_ref_delta(entry.offset, id, depth, data)?
+        self.cache.store(entry.offset, resolved.kind, resolved.body.as_view().as_bytes())
+        Ok(resolved)
+
+    # Apply `delta` to the object entry `base` resolves to.
+    fn apply_delta(
+        self: @&Indexer,
+        offset: i64,
+        base: i64,
+        depth: i64,
+        delta: Vec<u8>
+    ) -> Result<Resolved, ReceiveError>
+        if depth >= MAX_DELTA_DEPTH
+            return Err(ReceiveError.Pack(PackError.DeltaTooDeep(MAX_DELTA_DEPTH)))
+        let source: Resolved = self.body_of(base, depth + 1)?
+        delta_onto(offset, source.kind, source.body.as_view().as_bytes(), delta)
+
+    # Apply `delta` to the object `id` names: an entry of the pack, or a
+    # base read from outside it.
+    fn apply_ref_delta(
+        self: @&Indexer,
+        offset: i64,
+        id: ObjectId,
+        depth: i64,
+        delta: Vec<u8>
+    ) -> Result<Resolved, ReceiveError>
+        match self.by_id.get(id)
+            Some(base) => return self.apply_delta(offset, base, depth, delta)
+            None => pass
+        match self.outside_by_id.get(id)
+            Some(at) =>
+                let base: @Outside = @self.outside[at]
+                delta_onto(offset, base.kind, base.body.as_view().as_bytes(), delta)
+            None => Err(ReceiveError.Pack(PackError.MissingBase(id)))
+
+    # The REF_DELTA bases no entry has resolved to yet, each once.
+    fn wanted_bases(self: @Indexer) -> Vec<ObjectId>
+        var wanted: Vec<ObjectId> = vec_new<ObjectId>()
+        var seen: HashMap<ObjectId, bool> = hashmap_new<ObjectId, bool>()
+        for i in 0..self.entries.len
+            match self.missing_base(i)
+                Some(id) =>
+                    if not seen.contains(id)
+                        seen.insert(id, true)
+                        wanted.push(id)
+                None => pass
+        wanted
+
+    # The id entry `index` waits on when it is an unresolved REF_DELTA whose
+    # base neither the pack nor the store has given yet.
+    fn missing_base(self: @Indexer, index: i64) -> Option<ObjectId>
+        if self.known.get(index).is_some()
+            return None
+        match self.entries.get(index).form
+            RefDelta(id) =>
+                if self.by_id.contains(id) or self.outside_by_id.contains(id)
+                    return None
+                Some(id)
+            Whole(_) => None
+            OfsDelta(_) => None
+
+    # Take `id` from outside the pack.
+    fn add_outside(self: @&Indexer, id: ObjectId, kind: ObjectKind, body: [u8])
+        var owned: Vec<u8> = vec_new<u8>()
+        owned.push_span(body)
+        self.outside_by_id.insert(id, self.outside.len)
+        self.outside.push(Outside { id: id, kind: kind, body: owned })
+
+    # The entry starting at `offset`, by binary search of the offset order.
+    fn offset_index(self: @Indexer, offset: i64) -> Option<i64>
+        var lo: i64 = 0
+        var hi: i64 = self.entries.len
+        while lo < hi
+            let mid: i64 = lo + (hi - lo) / 2
+            let value: i64 = self.entries.get(mid).offset
+            if value == offset
+                return Some(mid)
+            if value < offset
+                lo = mid + 1
+            else
+                hi = mid
+        None
+
+    fn is_entry_offset(self: @Indexer, offset: i64) -> bool
+        self.offset_index(offset).is_some()
+
+    # Ok when every entry resolved; an entry still waiting names its offset.
+    fn check_all_resolved(self: @Indexer) -> Result<(), ReceiveError>
+        for i in 0..self.entries.len
+            if self.known.get(i).is_none()
+                return Err(unresolved(self.entries.get(i).offset))
+        Ok(())
+
+    # The pack to install, its thin bases appended, and its index.
+    fn finish(self: @&Indexer) -> Result<VerifiedPack, ReceiveError>
+        var rows: Vec<IdxEntry> = vec_new<IdxEntry>()
+        for i in 0..self.entries.len
+            let known: Known = match self.known.get(i)
+                Some(value) => value
+                None => return Err(unresolved(self.entries.get(i).offset))
+            let entry: Entry = self.entries.get(i)
+            rows.push(IdxEntry.new(known.id, entry.crc, entry.offset))
+        var pack: Vec<u8> = vec_new<u8>()
+        var appended: i64 = 0
+        let used: Vec<i64> = self.outside_to_append()
+        if used.len == 0
+            pack.push_span(self.pack)
+        else
+            pack.push_span(self.pack.slice(0, self.data_end))
+            for i in 0..used.len
+                let base: @Outside = @self.outside[used.get(i)]
+                let offset: i64 = pack.len
+                match append_whole_entry(@&pack, base.kind, base.body.as_view().as_bytes())
+                    Ok(_) => pass
+                    Err(why) => return Err(ReceiveError.Write(why))
+                let crc: u32 = entry_crc(pack.as_view().as_bytes().slice(offset, pack.len))
+                rows.push(IdxEntry.new(base.id, crc, offset))
+            appended = used.len
+            let total: i64 = self.count + appended
+            if total > MAX_PACK_OBJECTS
+                return Err(ReceiveError.Pack(PackError.TooManyObjects(total)))
+            set_u32_be(pack.as_view().as_bytes(), COUNT_FIELD_AT, total as u32)
+            let checksum: Vec<u8> = hash_bytes(self.kind, pack.as_view().as_bytes())
+            pack.push_span(checksum.as_view().as_bytes())
+        let raw_len: i64 = self.kind.raw_len()
+        let trailer: [u8] = pack.as_view().as_bytes().slice(pack.len - raw_len, pack.len)
+        let index: Vec<u8> = match build_index(self.kind, @&rows, trailer)
+            Ok(value) => value
+            Err(why) => return Err(ReceiveError.Index(why))
+        let name: String = match pack_file_name(self.kind, pack.as_view().as_bytes())
+            Some(value) => value
+            None => return Err(ReceiveError.Pack(PackError.Truncated))
+        Ok(VerifiedPack {
+            name: name,
+            pack: pack,
+            index: index,
+            objects: rows.len,
+            appended: appended
+        })
+
+    # The outside bases a delta used that the pack does not itself hold.
+    fn outside_to_append(self: @Indexer) -> Vec<i64>
+        var used: Vec<i64> = vec_new<i64>()
+        for i in 0..self.outside.len
+            let id: ObjectId = self.outside[i].id
+            if not self.by_id.contains(id)
+                used.push(i)
+        used
+
+# Resolve every delta: in-pack bases first, pass by pass, then for whatever
+# is still waiting, the bases `store` holds, as index-pack does for a thin
+# pack. Err(MissingBase) when neither has a base.
+fn resolve_all<S: ObjectStore>(indexer: @&Indexer, store: @S) -> Result<(), ReceiveError>
+    var buf: ObjectBuf = ObjectBuf.new()
+    while true
+        while indexer.resolve_pass()? > 0
+            pass
+        let wanted: Vec<ObjectId> = indexer.wanted_bases()
+        if wanted.len == 0
+            return indexer.check_all_resolved()
+        var fetched: i64 = 0
+        for i in 0..wanted.len
+            if fetch_base(indexer, store, wanted.get(i), @&buf)?
+                fetched += 1
+        if fetched == 0
+            return Err(ReceiveError.Pack(PackError.MissingBase(wanted.get(0))))
+
+# Take `id` from `store` as an outside base: true when the store has it.
+fn fetch_base<S: ObjectStore>(
+    indexer: @&Indexer,
+    store: @S,
+    id: ObjectId,
+    buf: @&ObjectBuf
+) -> Result<bool, ReceiveError>
+    match store.read(id, buf)
+        Ok(object) =>
+            indexer.add_outside(id, object.kind(), object.body())
+            Ok(true)
+        Err(why) =>
+            match why
+                NotFound(_) => Ok(false)
+                _ => Err(ReceiveError.Store(why))
+
+# An entry whose chain never resolved, named by its offset.
+fn unresolved(offset: i64) -> ReceiveError
+    ReceiveError.Pack(PackError.BadObjectHeader(offset))
+
+# Apply `delta` to a `kind` base's `body`, as the entry at `offset`.
+fn delta_onto(
+    offset: i64,
+    kind: ObjectKind,
+    body: [u8],
+    delta: Vec<u8>
+) -> Result<Resolved, ReceiveError>
+    match apply(body, delta.as_view().as_bytes())
+        Ok(value) => Ok(Resolved { kind: kind, body: value })
+        Err(why) => Err(ReceiveError.Pack(PackError.Delta(offset, why)))
+
+# A zlib failure at `offset`: a stream cut short is a truncated pack.
+fn inflate_error(offset: i64, why: SqueezeError) -> ReceiveError
+    match why
+        Truncated => ReceiveError.Pack(PackError.Truncated)
+        _ => ReceiveError.Pack(PackError.Inflate(offset, why))
+
+fn set_u32_be(bytes: [u8], at: i64, value: u32)
+    bytes[at] = ((value >> 24) & 0xff) as u8
+    bytes[at + 1] = ((value >> 16) & 0xff) as u8
+    bytes[at + 2] = ((value >> 8) & 0xff) as u8
+    bytes[at + 3] = (value & 0xff) as u8

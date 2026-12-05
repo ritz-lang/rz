@@ -1,0 +1,85 @@
+# pack/install: put a finished pack and its index into `objects/pack`.
+#
+# Each file is written to a temporary beside its final name, fsynced, and
+# renamed into place, the pack before its index:
+#
+#   1. pack.tmp  -> pack    (a complete pack with no index is ignored)
+#   2. idx.tmp   -> idx     (readers now find a complete pack beside it)
+#
+# So a reader that finds the index always finds the pack, and a write that
+# fails leaves no temporary behind.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_CREAT, O_TRUNC, O_WRONLY, fd_open }
+import ritzlib.fs { path_join, rename, unlink }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.object.id { HashKind, ObjectId }
+
+const PACK_SUFFIX: StrView = ".pack"
+const IDX_SUFFIX: StrView = ".idx"
+const TEMP_SUFFIX: StrView = ".tmp"
+const FILE_MODE: i32 = 420       # 0644
+
+# The file name git gives a pack, `pack-<hex>`, where the hex is the pack's
+# trailing checksum: the hash of every byte before it. None when `pack` is
+# shorter than one checksum.
+pub fn pack_file_name(kind: HashKind, pack: [u8]) -> Option<String>
+    let raw_len: i64 = kind.raw_len()
+    if pack.len < raw_len
+        return None
+    let raw: [u8] = pack.slice(pack.len - raw_len, pack.len)
+    match ObjectId.from_raw(kind, raw)
+        Ok(id) =>
+            var name: String = string_from("pack-")
+            let hex: String = id.to_hex()
+            name.push_str(hex.as_view())
+            Some(name)
+        Err(_) => None
+
+# The path of the pack `name` in `pack_dir`: `<pack_dir>/<name>.pack`.
+pub fn pack_path(pack_dir: StrView, name: StrView) -> String
+    var path: String = path_join(pack_dir, name)
+    path.push_str(PACK_SUFFIX)
+    path
+
+# The path of the index `name` in `pack_dir`: `<pack_dir>/<name>.idx`.
+pub fn index_path(pack_dir: StrView, name: StrView) -> String
+    var path: String = path_join(pack_dir, name)
+    path.push_str(IDX_SUFFIX)
+    path
+
+# Publish the pack before its index: a pack without an index is ignored.
+pub fn install_pack(pack_dir: StrView, name: StrView, bytes: [u8]) -> Result<(), Errno>
+    let final: String = pack_path(pack_dir, name)
+    install_file(final.as_view(), bytes)
+
+# Publish the index after the pack it describes.
+pub fn install_index(pack_dir: StrView, name: StrView, bytes: [u8]) -> Result<(), Errno>
+    let final: String = index_path(pack_dir, name)
+    install_file(final.as_view(), bytes)
+
+# Write `final` through a fsynced temporary and rename it into place.
+fn install_file(final: StrView, bytes: [u8]) -> Result<(), Errno>
+    var tmp: String = string_from(final)
+    tmp.push_str(TEMP_SUFFIX)
+    defer remove_temp(tmp.as_view())
+    write_synced(tmp.as_view(), bytes)?
+    rename(tmp.as_view(), final)
+
+# Write `bytes` to `path` and fsync it; the caller renames it.
+fn write_synced(path: StrView, bytes: [u8]) -> Result<(), Errno>
+    var file: Fd = fd_open(path, O_WRONLY | O_CREAT | O_TRUNC, FILE_MODE)?
+    defer file.close()
+    file.write_all(bytes)?
+    file.fsync()?
+    Ok(())
+
+# Delete a temporary, ignoring a failure: once renamed it is gone.
+fn remove_temp(path: StrView)
+    match unlink(path)
+        Ok(_) => pass
+        Err(_) => pass
