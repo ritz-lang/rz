@@ -23,22 +23,36 @@
 # unmatched exception propagates frame by frame to the call instruction in the
 # caller, and out of `run` as `VmError.Python` if no frame handles it.
 #
-# Attributes need the object model in `lib/objects.ritz`; until it lands,
-# LOAD_ATTR and STORE_ATTR raise AttributeError. Cells are laid out in the
-# frame's localsplus after the fast locals, ready for the cell opcodes the
-# compiler will add.
+# Cells and free variables sit in `localsplus` after the fast locals. A slot
+# there holds a cell id; the cell's value lives in `Vm.cells`, shared by every
+# frame that captured it. Attributes, calls and the compiler's runtime helpers
+# are resolved here once `prepare` has installed the builtins.
 
 import ritzlib.bigint { BigInt, BigIntError, bigint_from_i64, bigint_from_u64 }
 import ritzlib.cmp { Ordering }
 import ritzlib.float { parse_f64 }
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.io { prints }
 import ritzlib.math.bits { f64_to_bits, is_inf, is_nan }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.string { String }
+import ritzlib.string { String, string_from, string_from_i64, string_new, string_with_cap }
 import ritzlib.strview { StrView }
 
 import lib.bytecode { Code, Constant, ExceptionEntry, Instruction, Opcode }
+import lib.builtin.exceptions { EXCEPTION_CLASSES, EXCEPTION_COUNT }
+import lib.compile_surface { CO_VARARGS }
+import lib.objects.access {
+    ObjectError, dict_entries, iter_values, len_of, list_items, store_dict, store_list,
+    store_set, store_string, store_tuple, text_of, tuple_items,
+}
+import lib.objects.bounds { normalize_index }
+import lib.objects.compare { value_repr }
+import lib.objects.containers {
+    DictDelete, dict_delete, dict_insert, dict_lookup, list_append, list_slice, list_sort,
+    set_add, tuple_slice,
+}
+import lib.objects.text { str_index, str_slice }
 import lib.value {
     DictEntry, ObjId, ObjKind, Object, Value, ValueHeap, ValueError, obj_id,
     unbound_value,
@@ -48,32 +62,35 @@ import lib.value {
 # it raises RecursionError inside the caller; no Ritz stack grows per call.
 pub const RECURSION_LIMIT: i64 = 1000
 
-# The binary operators a BINARY_OP argument names.
+# The binary operators a BINARY_OP argument names. The numbers are the
+# compiler's (`lib.compile_literal`), which follow CPython's nb_ops order.
 pub enum BinaryOperator: u8
     Add = 0
     Sub = 1
     Mul = 2
-    FloorDiv = 3
-    Mod = 4
-    TrueDiv = 5
-    And = 6
-    Or = 7
-    Xor = 8
-    LShift = 9
-    RShift = 10
+    MatMult = 3
+    TrueDiv = 4
+    Mod = 5
+    Pow = 6
+    LShift = 7
+    RShift = 8
+    Or = 9
+    Xor = 10
+    And = 11
+    FloorDiv = 12
 
-# The comparison operators a COMPARE_OP argument names.
+# The comparison operators a COMPARE_OP argument names, in the compiler's order.
 pub enum CompareOperator: u8
-    Less = 0
-    LessEqual = 1
-    Equal = 2
-    NotEqual = 3
+    Equal = 0
+    NotEqual = 1
+    Less = 2
+    LessEqual = 3
     Greater = 4
     GreaterEqual = 5
-    Is = 6
-    IsNot = 7
-    In = 8
-    NotIn = 9
+    In = 6
+    NotIn = 7
+    Is = 8
+    IsNot = 9
 
 # The Python exception a raise carries. The class hierarchy, causes and
 # tracebacks arrive with `lib/builtin.ritz`; an unwinding VM only needs the
@@ -90,6 +107,9 @@ pub enum PyException: u8
     RecursionError = 8
     StopIteration = 9
     RuntimeError = 10
+    IndexError = 11
+    KeyError = 12
+    AssertionError = 13
 
 impl PyException
     # The Python class name, as a traceback prints it.
@@ -106,6 +126,9 @@ impl PyException
             RecursionError => "RecursionError"
             StopIteration => "StopIteration"
             RuntimeError => "RuntimeError"
+            IndexError => "IndexError"
+            KeyError => "KeyError"
+            AssertionError => "AssertionError"
 
 # Why a run could not produce a value: an uncaught Python exception, or a
 # malformed program the compiler should never have emitted.
@@ -132,12 +155,101 @@ struct Frame
     lasti: i64
     stack: Vec<Value>
     localsplus: Vec<LocalSlot>
+    ns: i64                 # -1 writes the module globals; else a class namespace
 
-# One function the VM can call: its code and how many positional arguments it
-# takes. A Python `Value` of kind Function names an entry here.
+# One function the VM can call. A Python `Value` of kind Function names an
+# entry here. `native` is -1 for Python code. Defaults, keyword defaults and
+# captured cells live in the parallel `fn_extra` table, so this stays a copy.
 struct VmFunction
     code: i64
     argcount: i64
+    posonly: i64
+    kwonly: i64
+    flags: i64
+    native: i64
+    self_bound: bool
+    self_value: Value
+    class_index: i64
+
+# What a native function does. The discriminant is stored in `VmFunction.native`.
+enum Native: u8
+    Print = 0
+    Len = 1
+    Range = 2
+    Sorted = 3
+    Sum = 4
+    Repr = 5
+    MakeFunction = 6
+    BuildClass = 7
+    Import = 8
+    CallKeywords = 9
+    BuildList = 10
+    BuildTuple = 11
+    BuildSet = 12
+    BuildDict = 13
+    BuildSlice = 14
+    Collect = 15
+    CollectPair = 16
+    BuildGenerator = 17
+    GetItem = 18
+    SetItem = 19
+    Raise = 20
+    ExceptMatch = 21
+    Reraise = 22
+    Star = 23
+    GetIter = 24
+    UnaryNeg = 25
+    Exit = 26
+    Append = 27
+    DeleteName = 28
+    DeleteItem = 29
+    UnaryPos = 30
+    Invert = 31
+
+# Defaults and cells for one function. Parallel to `Vm.functions`.
+struct FnExtra
+    defaults: Vec<Value>
+    kw_names: Vec<String>
+    kw_values: Vec<Value>
+    free_cells: Vec<i64>
+
+# A class, module, builtin type or exception type.
+enum TyKind
+    Exc
+    Class
+    Module
+    Builtin
+
+# Names and values kept in insertion order.
+struct Attrs
+    names: Vec<String>
+    values: Vec<Value>
+
+struct TyRec
+    name: String
+    kind: TyKind
+    parent: i64
+    attrs: Attrs
+
+# An instance or a raised exception. The handle is a dict; `inst_of` maps
+# that dict's heap index to this record.
+struct InstRec
+    ty: i64
+    message: String
+    attrs: Attrs
+
+# A slice value. The marker is a distinct None handle; getitem recognises it
+# by that handle's index.
+struct SliceRec
+    index: i64
+    lower: Value
+    upper: Value
+    step: Value
+
+# A starred value. The marker is a distinct None handle.
+struct StarRec
+    index: i64
+    inner: Value
 
 # One live iterator over a container value. A `Value` of kind Generator names
 # an entry here until generators land.
@@ -166,10 +278,29 @@ pub struct Vm
     values: ValueHeap
     codes: Vec<Code>
     functions: Vec<VmFunction>
+    fn_extra: Vec<FnExtra>
     iterators: Vec<VmIterator>
     globals: Vec<GlobalBinding>
     frames: Vec<Frame>
     max_frames: i64
+    cells: Vec<LocalSlot>
+    tys: Vec<TyRec>
+    insts: Vec<InstRec>
+    inst_of: Vec<i64>
+    slices: Vec<SliceRec>
+    stars: Vec<StarRec>
+    namespaces: Vec<Attrs>
+    next_ns: i64
+    pending: Value
+    pending_set: bool
+    raised_name: String
+    raised_message: String
+    halted: bool
+    halt_code: i32
+    stop_depth: i64
+    unwind_floor: i64
+    owned_names: Vec<String>    # storage for builtin names the globals borrow
+    stop_native: bool           # a nested call already unwound; the outer raise is a no-op
 
 # An interpreter with CPython's default recursion limit.
 pub fn vm_new() -> Vm
@@ -182,10 +313,29 @@ pub fn vm_with_recursion_limit(limit: i64) -> Vm
         values: ValueHeap.new(),
         codes: vec_new<Code>(),
         functions: vec_new<VmFunction>(),
+        fn_extra: vec_new<FnExtra>(),
         iterators: vec_new<VmIterator>(),
         globals: vec_new<GlobalBinding>(),
         frames: vec_new<Frame>(),
         max_frames: limit,
+        cells: vec_new<LocalSlot>(),
+        tys: vec_new<TyRec>(),
+        insts: vec_new<InstRec>(),
+        inst_of: vec_new<i64>(),
+        slices: vec_new<SliceRec>(),
+        stars: vec_new<StarRec>(),
+        namespaces: vec_new<Attrs>(),
+        next_ns: -1,
+        pending: unbound_value(),
+        pending_set: false,
+        raised_name: string_from(""),
+        raised_message: string_from(""),
+        halted: false,
+        halt_code: 0,
+        stop_depth: -1,
+        unwind_floor: 0,
+        owned_names: vec_new<String>(),
+        stop_native: false,
     }
 
 impl Vm
@@ -209,10 +359,18 @@ impl Vm
         let code: *Code = self.codes.get_ptr(code_index)
         if argcount > code.varnames.len()
             return Err(VmError.BadOperand(argcount))
-        if not self.functions.push(VmFunction { code: code_index, argcount: argcount })
-            return Err(VmError.Python(PyException.MemoryError))
-        let index: i64 = self.functions.len() - 1
-        Ok(Value.handle(obj_id(index as u32, ObjKind.Function)))
+        let entry: VmFunction = VmFunction {
+            code: code_index,
+            argcount: argcount,
+            posonly: 0,
+            kwonly: 0,
+            flags: 0,
+            native: -1,
+            self_bound: false,
+            self_value: unbound_value(),
+            class_index: -1,
+        }
+        self.push_function(entry, Vm.fn_extra_new())
 
     # Bind `name` to `value` in the module globals, replacing an earlier
     # binding in place. Err(MemoryError) when the table cannot grow.
@@ -291,18 +449,38 @@ impl Vm
                 return Err(VmError.Python(PyException.MemoryError))
         for i in 0..args.len
             localsplus.set(i, LocalSlot.Bound(args.get(i)))
+        let ns: i64 = self.next_ns
+        self.next_ns = -1
+        let ncells: i64 = code.cellvars.len()
+        for c in 0..ncells
+            let cell_name: StrView = code.cellvars.get(c)
+            var initial: LocalSlot = LocalSlot.Unbound
+            var p: i64 = 0
+            while p < args.len and p < local_count
+                if code.varnames.get(p).eq(cell_name)
+                    initial = LocalSlot.Bound(args.get(p))
+                p += 1
+            let cell_id: i64 = self.cells.len()
+            if not self.cells.push(initial)
+                return Err(VmError.Python(PyException.MemoryError))
+            match Value.small_int(cell_id)
+                Some(marker) => localsplus.set(local_count + c, LocalSlot.Bound(marker))
+                None => return Err(VmError.BadOperand(cell_id))
         Ok(Frame {
             code: code_index,
             ip: 0,
             lasti: 0,
             stack: vec_new<Value>(),
             localsplus: localsplus,
+            ns: ns,
         })
 
     # Run the dispatch loop, clearing every frame on a non-Python failure so
     # the VM is idle again when the caller sees the error.
     fn execute(self: @&Vm) -> Result<Value, VmError>
         let outcome: Result<Value, VmError> = self.dispatch()
+        if self.halted
+            self.drop_frames_above(0)
         match outcome
             Ok(value) => Ok(value)
             Err(error) =>
@@ -313,6 +491,8 @@ impl Vm
     # exception table, advances the frame past itself, then acts.
     fn dispatch(self: @&Vm) -> Result<Value, VmError>
         loop
+            if self.halted
+                return self.none_value()
             if self.frames.len() == 0
                 return Err(VmError.BadBytecode(0))
             let fi: i64 = self.frames.len() - 1
@@ -338,40 +518,39 @@ impl Vm
                 LoadConst =>
                     let value: Value = self.constant_value(code_index, ins.arg)?
                     self.push_value(fi, value)?
-                LoadName | LoadGlobal =>
+                LoadName =>
+                    let name: StrView = self.name_at(code_index, ins.arg)?
+                    self.load_name(fi, name)?
+                LoadGlobal =>
                     let name: StrView = self.name_at(code_index, ins.arg)?
                     match self.find_global(name)
                         Some(value) => self.push_value(fi, value)?
-                        None => self.raise_or_fail(fi, PyException.NameError)?
-                StoreName | StoreGlobal =>
+                        None => self.raise_named(fi, PyException.NameError, name)?
+                StoreName =>
+                    let name: StrView = self.name_at(code_index, ins.arg)?
+                    let value: Value = self.pop_value(fi)?
+                    self.store_name(fi, name, value)?
+                StoreGlobal =>
                     let name: StrView = self.name_at(code_index, ins.arg)?
                     let value: Value = self.pop_value(fi)?
                     if not self.store_global(name, value)
                         return Err(VmError.Python(PyException.MemoryError))
                 LoadFast =>
-                    let slot: LocalSlot = self.local_at(fi, code_index, ins.arg)?
-                    match slot
-                        LocalSlot.Unbound =>
-                            self.raise_or_fail(fi, PyException.UnboundLocalError)?
-                        LocalSlot.Bound(value) => self.push_value(fi, value)?
+                    self.load_fast(fi, code_index, ins.arg)?
                 LoadFastAndClear =>
-                    let slot: LocalSlot = self.local_at(fi, code_index, ins.arg)?
-                    match slot
-                        LocalSlot.Unbound =>
-                            self.push_value(fi, unbound_value())?
-                        LocalSlot.Bound(value) =>
-                            self.frames.get_ptr(fi).localsplus.set(ins.arg, LocalSlot.Unbound)
-                            self.push_value(fi, value)?
+                    self.load_fast_and_clear(fi, code_index, ins.arg)?
                 StoreFast =>
                     let value: Value = self.pop_value(fi)?
-                    self.store_local(fi, code_index, ins.arg, value)?
+                    self.store_fast(fi, code_index, ins.arg, value)?
                 LoadAttr =>
-                    let ignored: Value = self.pop_value(fi)?
-                    self.raise_or_fail(fi, PyException.AttributeError)?
+                    let object: Value = self.pop_value(fi)?
+                    let name: StrView = self.name_at(code_index, ins.arg)?
+                    self.load_attr(fi, object, name)?
                 StoreAttr =>
-                    let ignored_value: Value = self.pop_value(fi)?
-                    let ignored_object: Value = self.pop_value(fi)?
-                    self.raise_or_fail(fi, PyException.AttributeError)?
+                    let object: Value = self.pop_value(fi)?
+                    let value: Value = self.pop_value(fi)?
+                    let name: StrView = self.name_at(code_index, ins.arg)?
+                    self.store_attr(fi, object, name, value)?
                 BinaryOp =>
                     let right: Value = self.pop_value(fi)?
                     let left: Value = self.pop_value(fi)?
@@ -397,6 +576,8 @@ impl Vm
                     let closed: Frame = self.frames.pop()
                     if self.frames.len() == 0
                         return Ok(value)
+                    if self.stop_depth >= 0 and self.frames.len() == self.stop_depth
+                        return Ok(value)
                     self.push_value(self.frames.len() - 1, value)?
                 ForIter =>
                     self.run_for_iter(fi, ins.arg)?
@@ -406,7 +587,8 @@ impl Vm
                     return Err(VmError.BadBytecode(ip))
 
     # CALL: pop the positional arguments, restore their order, pop the
-    # callable and push a frame for it.
+    # callable and push a frame for it. A native runs here and pushes its
+    # result; a Python function pushes a frame the loop enters next.
     fn run_call(self: @&Vm, fi: i64, nargs: i64) -> Result<(), VmError>
         var args: Vec<Value> = vec_with_cap<Value>(nargs)
         if nargs > 0 and args.cap() == 0
@@ -417,23 +599,7 @@ impl Vm
                 return Err(VmError.Python(PyException.MemoryError))
         reverse_values(@&args)
         let callable: Value = self.pop_value(fi)?
-        let id: ObjId = match callable.as_obj_id()
-            Some(found) => found
-            None => return self.raise_or_fail(fi, PyException.TypeError)
-        if id.kind() != ObjKind.Function
-            return self.raise_or_fail(fi, PyException.TypeError)
-        let fn_index: i64 = id.index() as i64
-        if fn_index < 0 or fn_index >= self.functions.len()
-            return Err(VmError.InvalidFunction(fn_index))
-        let function_entry: VmFunction = self.functions.get(fn_index)
-        if function_entry.argcount != nargs
-            return self.raise_or_fail(fi, PyException.TypeError)
-        if self.frames.len() >= self.max_frames
-            return self.raise_or_fail(fi, PyException.RecursionError)
-        let frame: Frame = self.frame_new(function_entry.code, @args)?
-        if not self.frames.push(frame)
-            return Err(VmError.Python(PyException.MemoryError))
-        Ok(())
+        self.invoke(fi, callable, @args)
 
     # FOR_ITER: keep the iterator on the stack, push its next item, or pop it
     # and jump to the target when it is exhausted. The first iteration turns
@@ -493,12 +659,14 @@ impl Vm
             Some(found) => found
             None => return Err(PyException.TypeError)
         match op
-            Add => self.from_value(left.add(@&self.values, right))
+            Add => self.binary_add(left, right)
             Sub => self.from_value(left.sub(@&self.values, right))
-            Mul => self.from_value(left.mul(@&self.values, right))
+            Mul => self.binary_mul(left, right)
             FloorDiv => self.from_value(left.floor_div(@&self.values, right))
-            Mod => self.from_value(left.mod_floor(@&self.values, right))
+            Mod => self.binary_mod(left, right)
             TrueDiv => self.from_value(left.true_div(@&self.values, right))
+            Pow => self.binary_pow(left, right)
+            MatMult => Err(PyException.TypeError)
             And | Or | Xor | LShift | RShift => self.bitwise(op, left, right)
 
     # Integer bitwise and shift operations, arbitrary precision.
@@ -515,7 +683,7 @@ impl Vm
             Or => self.from_value(self.values.big_int(a.bit_or(@b)))
             Xor => self.from_value(self.values.big_int(a.bit_xor(@b)))
             LShift | RShift => self.shift_big(op, a, b)
-            Add | Sub | Mul | FloorDiv | Mod | TrueDiv =>
+            Add | Sub | Mul | FloorDiv | Mod | TrueDiv | Pow | MatMult =>
                 Err(PyException.TypeError)
 
     # Integral shift by a count that must fit an i64 and be non-negative.
@@ -846,6 +1014,10 @@ impl Vm
     # Unwind `exc` from frame `fi`; Ok when a handler took it, else the
     # uncaught Python error.
     fn raise_or_fail(self: @&Vm, fi: i64, exc: PyException) -> Result<(), VmError>
+        if self.stop_native
+            self.stop_native = false
+            return Ok(())
+        self.note_builtin(exc)
         if self.unwind(fi, exc)?
             return Ok(())
         Err(VmError.Python(exc))
@@ -886,6 +1058,8 @@ impl Vm
                     if frame.stack.len() < entry.depth
                         return Err(VmError.BadBytecode(entry.target))
                     frame.stack.truncate(entry.depth)
+                    if not frame.stack.push(self.pending)
+                        return Err(VmError.Python(PyException.MemoryError))
                     if entry.push_lasti
                         match Value.small_int(lasti)
                             Some(offset) =>
@@ -894,10 +1068,11 @@ impl Vm
                             None => return Err(VmError.BadBytecode(lasti))
                     frame.ip = entry.target
                     self.drop_frames_above(index + 1)
+                    self.pending_set = false
                     return Ok(true)
                 None =>
-                    if index == 0
-                        self.drop_frames_above(0)
+                    if index == self.unwind_floor
+                        self.drop_frames_above(index)
                         return Ok(false)
                     index -= 1
 
@@ -1083,6 +1258,2564 @@ impl Vm
             Ok(value) => Ok(value)
             Err(error) => Err(py_exception_of(error))
 
+    # The same mapping, as a VM error. Allocation failure is MemoryError.
+    fn from_vm(self: @&Vm, outcome: Result<Value, ValueError>) -> Result<Value, VmError>
+        match outcome
+            Ok(value) => Ok(value)
+            Err(_) => Err(VmError.Python(PyException.MemoryError))
+
+    fn none_value(self: @&Vm) -> Result<Value, VmError>
+        self.from_vm(self.values.nothing())
+
+    fn bool_value(self: @&Vm, flag: bool) -> Result<Value, VmError>
+        self.from_vm(self.values.boolean(flag))
+
+    fn int_value(self: @&Vm, n: i64) -> Result<Value, VmError>
+        self.from_vm(self.values.int(n))
+
+    # True when a run stopped because `sys.exit` asked it to.
+    pub fn halted(self: @Vm) -> bool
+        self.halted
+
+    # The status `sys.exit` asked for. Meaningful when `halted` is true.
+    pub fn halt_code(self: @Vm) -> i32
+        self.halt_code
+
+    # The final stderr line of an uncaught exception: `Name` or `Name: message`.
+    pub fn exception_text(self: @Vm) -> String
+        if self.raised_message.len() == 0
+            if self.raised_name.len() == 0
+                return string_from("Exception")
+            return string_from(self.raised_name.as_view())
+        var line: String = string_new()
+        format_into(@&line, "{self.raised_name.as_view()}: {self.raised_message.as_view()}")
+        line
+
+    fn fn_extra_new() -> FnExtra
+        FnExtra {
+            defaults: vec_new<Value>(),
+            kw_names: vec_new<String>(),
+            kw_values: vec_new<Value>(),
+            free_cells: vec_new<i64>(),
+        }
+
+    fn push_function(self: @&Vm, entry: VmFunction,
+                     extra: FnExtra) -> Result<Value, VmError>
+        if not self.functions.push(entry)
+            return Err(VmError.Python(PyException.MemoryError))
+        if not self.fn_extra.push(extra)
+            return Err(VmError.Python(PyException.MemoryError))
+        let index: i64 = self.functions.len() - 1
+        Ok(Value.handle(obj_id(index as u32, ObjKind.Function)))
+
+    fn attrs_new() -> Attrs
+        Attrs { names: vec_new<String>(), values: vec_new<Value>() }
+
+    fn bind_global(self: @&Vm, name: StrView, value: Value) -> Result<(), VmError>
+        if not self.owned_names.push(string_from(name))
+            return Err(VmError.Python(PyException.MemoryError))
+        let owned: StrView = self.owned_names.get_ptr(self.owned_names.len() - 1).as_view()
+        if not self.store_global(owned, value)
+            return Err(VmError.Python(PyException.MemoryError))
+        Ok(())
+
+    fn install_native(self: @&Vm, name: StrView, which: Native) -> Result<(), VmError>
+        let entry: VmFunction = VmFunction {
+            code: -1,
+            argcount: 0,
+            posonly: 0,
+            kwonly: 0,
+            flags: 0,
+            native: native_code(which),
+            self_bound: false,
+            self_value: unbound_value(),
+            class_index: -1,
+        }
+        let value: Value = self.push_function(entry, Vm.fn_extra_new())?
+        self.bind_global(name, value)
+
+    fn bound_native(self: @&Vm, which: Native, owner: Value) -> Result<Value, VmError>
+        let entry: VmFunction = VmFunction {
+            code: -1,
+            argcount: 0,
+            posonly: 0,
+            kwonly: 0,
+            flags: 0,
+            native: native_code(which),
+            self_bound: true,
+            self_value: owner,
+            class_index: -1,
+        }
+        self.push_function(entry, Vm.fn_extra_new())
+
+    # Install the builtins compiled code calls. Idempotent: a second call
+    # leaves the tables already built.
+    pub fn prepare(self: @&Vm) -> Result<(), VmError>
+        if self.tys.len() > 0
+            return Ok(())
+        self.install_exceptions()?
+        self.install_builtin_types()?
+        self.install_helpers()?
+        self.bind_global("None", self.none_value()?)?
+        self.bind_global("True", self.bool_value(true)?)?
+        self.bind_global("False", self.bool_value(false)?)?
+        self.install_sys()
+
+    fn install_exceptions(self: @&Vm) -> Result<(), VmError>
+        var row: i64 = 0
+        while row < EXCEPTION_COUNT
+            let shown: StrView = EXCEPTION_CLASSES[row].name
+            let raw_parent: i16 = EXCEPTION_CLASSES[row].parent
+            let parent: i64 = if raw_parent < 0 then -1 else raw_parent as i64
+            if not self.tys.push(TyRec {
+                name: string_from(shown),
+                kind: TyKind.Exc,
+                parent: parent,
+                attrs: Vm.attrs_new(),
+            })
+                return Err(VmError.Python(PyException.MemoryError))
+            let handle: Value = Value.handle(obj_id(row as u32, ObjKind.Type))
+            self.bind_global(shown, handle)?
+            row += 1
+        Ok(())
+
+    fn install_builtin_types(self: @&Vm) -> Result<(), VmError>
+        self.install_type("int")?
+        self.install_type("str")?
+        self.install_type("list")?
+        self.install_type("dict")?
+        self.install_type("tuple")?
+        self.install_type("set")?
+        self.install_type("bool")?
+        self.install_type("float")?
+        self.install_type("type")
+
+    fn install_type(self: @&Vm, name: StrView) -> Result<(), VmError>
+        let index: i64 = self.tys.len()
+        if not self.tys.push(TyRec {
+            name: string_from(name),
+            kind: TyKind.Builtin,
+            parent: -1,
+            attrs: Vm.attrs_new(),
+        })
+            return Err(VmError.Python(PyException.MemoryError))
+        let handle: Value = Value.handle(obj_id(index as u32, ObjKind.Type))
+        self.bind_global(name, handle)
+
+    fn install_helpers(self: @&Vm) -> Result<(), VmError>
+        self.install_native("print", Native.Print)?
+        self.install_native("len", Native.Len)?
+        self.install_native("range", Native.Range)?
+        self.install_native("sorted", Native.Sorted)?
+        self.install_native("sum", Native.Sum)?
+        self.install_native("repr", Native.Repr)?
+        self.install_native("__make_function__", Native.MakeFunction)?
+        self.install_native("__build_class__", Native.BuildClass)?
+        self.install_native("__import__", Native.Import)?
+        self.install_native("__call_with_keywords__", Native.CallKeywords)?
+        self.install_native("__build_list__", Native.BuildList)?
+        self.install_native("__build_tuple__", Native.BuildTuple)?
+        self.install_native("__build_set__", Native.BuildSet)?
+        self.install_native("__build_dict__", Native.BuildDict)?
+        self.install_native("__build_slice__", Native.BuildSlice)?
+        self.install_native("__collect__", Native.Collect)?
+        self.install_native("__collect_pair__", Native.CollectPair)?
+        self.install_native("__build_generator__", Native.BuildGenerator)?
+        self.install_native("__getitem__", Native.GetItem)?
+        self.install_native("__setitem__", Native.SetItem)?
+        self.install_native("__delete_name__", Native.DeleteName)?
+        self.install_native("__delete_item__", Native.DeleteItem)?
+        self.install_native("__raise__", Native.Raise)?
+        self.install_native("__raise_from__", Native.Raise)?
+        self.install_native("__except_match__", Native.ExceptMatch)?
+        self.install_native("__reraise__", Native.Reraise)?
+        self.install_native("__star__", Native.Star)?
+        self.install_native("__get_iter__", Native.GetIter)?
+        self.install_native("__unary_negative__", Native.UnaryNeg)?
+        self.install_native("__unary_positive__", Native.UnaryPos)?
+        self.install_native("__unary_invert__", Native.Invert)
+
+    fn install_sys(self: @&Vm) -> Result<(), VmError>
+        let entry: VmFunction = VmFunction {
+            code: -1,
+            argcount: 0,
+            posonly: 0,
+            kwonly: 0,
+            flags: 0,
+            native: native_code(Native.Exit),
+            self_bound: false,
+            self_value: unbound_value(),
+            class_index: -1,
+        }
+        let exit_fn: Value = self.push_function(entry, Vm.fn_extra_new())?
+        var attrs: Attrs = Vm.attrs_new()
+        if not Vm.attrs_put(@&attrs, "exit", exit_fn)
+            return Err(VmError.Python(PyException.MemoryError))
+        let index: i64 = self.tys.len()
+        if not self.tys.push(TyRec {
+            name: string_from("sys"),
+            kind: TyKind.Module,
+            parent: -1,
+            attrs: attrs,
+        })
+            return Err(VmError.Python(PyException.MemoryError))
+        let _handle: Value = Value.handle(obj_id(index as u32, ObjKind.Type))
+        Ok(())
+
+    fn ty_named(self: @&Vm, name: StrView) -> Option<i64>
+        var i: i64 = 0
+        while i < self.tys.len()
+            let rec: *TyRec = self.tys.get_ptr(i)
+            let rec_name: StrView = rec.name.as_view()
+            if rec_name.eq(name)
+                return Some(i)
+            i += 1
+        None
+
+    fn module_named(self: @&Vm, name: StrView) -> Option<i64>
+        var i: i64 = 0
+        while i < self.tys.len()
+            let rec: *TyRec = self.tys.get_ptr(i)
+            let rec_name: StrView = rec.name.as_view()
+            if rec.kind == TyKind.Module and rec_name.eq(name)
+                return Some(i)
+            i += 1
+        None
+
+    fn attrs_put(attrs: @&Attrs, name: StrView, value: Value) -> bool
+        var i: i64 = 0
+        while i < attrs.names.len()
+            if attrs.names.get_ptr(i).as_view().eq(name)
+                attrs.values.set(i, value)
+                return true
+            i += 1
+        if not attrs.names.push(string_from(name))
+            return false
+        attrs.values.push(value)
+
+    fn attrs_find(attrs: @&Attrs, name: StrView) -> Option<Value>
+        var i: i64 = 0
+        while i < attrs.names.len()
+            if attrs.names.get_ptr(i).as_view().eq(name)
+                return Some(attrs.values.get(i))
+            i += 1
+        None
+
+    fn attrs_copy(attrs: @&Attrs) -> Result<Attrs, VmError>
+        var out: Attrs = Vm.attrs_new()
+        var i: i64 = 0
+        while i < attrs.names.len()
+            if not out.names.push(string_from(attrs.names.get_ptr(i).as_view()))
+                return Err(VmError.Python(PyException.MemoryError))
+            if not out.values.push(attrs.values.get(i))
+                return Err(VmError.Python(PyException.MemoryError))
+            i += 1
+        Ok(out)
+
+    # Record `exc` as the active exception unless a raise already did.
+    fn note_builtin(self: @&Vm, exc: PyException)
+        if self.pending_set
+            return
+        self.place_pending(exc, exc.name(), string_from(default_message(exc)))
+
+    fn fail_with(self: @&Vm, exc: PyException, message: StrView)
+        if self.pending_set
+            return
+        self.place_pending(exc, exc.name(), string_from(message))
+
+    fn fail_named(self: @&Vm, exc: PyException, shown: StrView, message: StrView)
+        if self.pending_set
+            return
+        self.place_pending(exc, shown, string_from(message))
+
+    fn fail_owned(self: @&Vm, exc: PyException, message: String)
+        if self.pending_set
+            return
+        self.place_pending(exc, exc.name(), message)
+
+    fn place_pending(self: @&Vm, exc: PyException, shown: StrView, message: String)
+        if self.pending_set
+            return
+        self.raised_name = string_from(shown)
+        self.raised_message = message
+        self.pending_set = true
+        let text: StrView = self.raised_message.as_view()
+        match self.ty_named(shown)
+            Some(ty) =>
+                match self.make_instance(ty, string_from(text))
+                    Ok(value) => self.pending = value
+                    Err(_) => self.pending = unbound_value()
+            None => self.pending = unbound_value()
+
+    fn make_instance(self: @&Vm, ty: i64, message: String) -> Result<Value, VmError>
+        let blank: Vec<DictEntry> = vec_new<DictEntry>()
+        let handle: Value = match store_dict(@&self.values, blank)
+            Ok(value) => value
+            Err(_) => return Err(VmError.Python(PyException.MemoryError))
+        let rec: i64 = self.insts.len()
+        if not self.insts.push(InstRec { ty: ty, message: message, attrs: Vm.attrs_new() })
+            return Err(VmError.Python(PyException.MemoryError))
+        if not self.remember_inst(handle, rec)
+            return Err(VmError.Python(PyException.MemoryError))
+        Ok(handle)
+
+    fn remember_inst(self: @&Vm, handle: Value, rec: i64) -> bool
+        let id: ObjId = match handle.as_obj_id()
+            Some(found) => found
+            None => return false
+        let at: i64 = id.index() as i64
+        while self.inst_of.len() <= at
+            if not self.inst_of.push(-1)
+                return false
+        self.inst_of.set(at, rec)
+        true
+
+    fn inst_index(self: @Vm, value: Value) -> i64
+        match value.as_obj_id()
+            Some(id) =>
+                if id.kind() != ObjKind.Dict
+                    return -1
+                let at: i64 = id.index() as i64
+                if at < 0 or at >= self.inst_of.len()
+                    return -1
+                self.inst_of.get(at)
+            None => -1
+
+    fn is_none(self: @Vm, value: Value) -> bool
+        match value.as_obj_id()
+            Some(id) => id.kind() == ObjKind.NoneType
+            None => false
+
+    fn is_str(self: @Vm, value: Value) -> bool
+        match value.as_obj_id()
+            Some(id) => id.kind() == ObjKind.Str
+            None => false
+
+    fn kind_is(self: @Vm, value: Value, kind: ObjKind) -> bool
+        match value.as_obj_id()
+            Some(id) => id.kind() == kind
+            None => false
+
+    fn int_i64(self: @&Vm, value: Value) -> Result<i64, PyException>
+        match value.as_small_int()
+            Some(n) => return Ok(n)
+            None => pass
+        match self.number_bigint(value)
+            Some(number) =>
+                match number.to_i64()
+                    Some(n) => Ok(n)
+                    None =>
+                        self.fail_with(PyException.OverflowError, "integer too large")
+                        Err(PyException.OverflowError)
+            None =>
+                self.fail_with(PyException.TypeError, "")
+                Err(PyException.TypeError)
+
+    fn take_int(self: @&Vm, fi: i64, value: Value) -> Result<i64, VmError>
+        match self.int_i64(value)
+            Ok(n) => Ok(n)
+            Err(exc) =>
+                self.raise_or_fail(fi, exc)?
+                Err(VmError.Python(exc))
+
+    fn require_text(self: @&Vm, value: Value) -> Result<StrView, PyException>
+        match text_of(@&self.values, value)
+            Ok(text) => Ok(text)
+            Err(_) =>
+                self.fail_with(PyException.TypeError, "")
+                Err(PyException.TypeError)
+
+    fn load_name(self: @&Vm, fi: i64, name: StrView) -> Result<(), VmError>
+        let ns: i64 = self.frames.get_ptr(fi).ns
+        if ns >= 0 and ns < self.namespaces.len()
+            match Vm.attrs_find(self.namespaces.get_ptr(ns), name)
+                Some(value) => return self.push_value(fi, value)
+                None => pass
+        match self.find_global(name)
+            Some(value) => self.push_value(fi, value)
+            None => self.raise_named(fi, PyException.NameError, name)
+
+    fn store_name(self: @&Vm, fi: i64, name: StrView, value: Value) -> Result<(), VmError>
+        let ns: i64 = self.frames.get_ptr(fi).ns
+        if ns >= 0 and ns < self.namespaces.len()
+            if not Vm.attrs_put(self.namespaces.get_ptr(ns), name, value)
+                return Err(VmError.Python(PyException.MemoryError))
+            return Ok(())
+        if not self.store_global(name, value)
+            return Err(VmError.Python(PyException.MemoryError))
+        Ok(())
+
+    fn raise_named(self: @&Vm, fi: i64, exc: PyException, name: StrView) -> Result<(), VmError>
+        var message: String = string_new()
+        format_into(@&message, "name '{name}' is not defined")
+        self.fail_owned(exc, message)
+        self.raise_or_fail(fi, exc)
+
+    fn slot_count(self: @&Vm, code_index: i64) -> Result<i64, VmError>
+        if code_index < 0 or code_index >= self.codes.len()
+            return Err(VmError.NoCode(code_index))
+        let code: *Code = self.codes.get_ptr(code_index)
+        Ok(code.varnames.len() + code.cellvars.len() + code.freevars.len())
+
+    fn load_fast(self: @&Vm, fi: i64, code_index: i64, idx: i64) -> Result<(), VmError>
+        let span: i64 = self.slot_count(code_index)?
+        if idx < 0 or idx >= span
+            return Err(VmError.BadOperand(idx))
+        let locals: i64 = self.codes.get_ptr(code_index).varnames.len()
+        if idx < locals
+            match self.local_at(fi, code_index, idx)?
+                LocalSlot.Bound(value) => self.push_value(fi, value)
+                Unbound =>
+                    self.fail_with(PyException.UnboundLocalError, "local variable referenced before assignment")
+                    self.raise_or_fail(fi, PyException.UnboundLocalError)
+        else
+            self.load_cell(fi, idx)
+
+    fn load_cell(self: @&Vm, fi: i64, idx: i64) -> Result<(), VmError>
+        match self.frames.get_ptr(fi).localsplus.get(idx)
+            LocalSlot.Bound(marker) =>
+                match marker.as_small_int()
+                    Some(cell) => self.push_cell(fi, cell)
+                    None => Err(VmError.BadOperand(idx))
+            Unbound =>
+                self.fail_with(PyException.UnboundLocalError, "local variable referenced before assignment")
+                self.raise_or_fail(fi, PyException.UnboundLocalError)
+
+    fn push_cell(self: @&Vm, fi: i64, cell: i64) -> Result<(), VmError>
+        if cell < 0 or cell >= self.cells.len()
+            return Err(VmError.BadOperand(cell))
+        match self.cells.get(cell)
+            LocalSlot.Bound(value) => self.push_value(fi, value)
+            Unbound =>
+                self.fail_with(PyException.UnboundLocalError, "local variable referenced before assignment")
+                self.raise_or_fail(fi, PyException.UnboundLocalError)
+
+    fn load_fast_and_clear(self: @&Vm, fi: i64, code_index: i64, idx: i64) -> Result<(), VmError>
+        let span: i64 = self.slot_count(code_index)?
+        if idx < 0 or idx >= span
+            return Err(VmError.BadOperand(idx))
+        let locals: i64 = self.codes.get_ptr(code_index).varnames.len()
+        if idx < locals
+            match self.frames.get_ptr(fi).localsplus.get(idx)
+                LocalSlot.Bound(value) =>
+                    self.frames.get_ptr(fi).localsplus.set(idx, LocalSlot.Unbound)
+                    self.push_value(fi, value)
+                Unbound => self.push_value(fi, unbound_value())
+        else
+            self.clear_cell(fi, idx)
+
+    fn clear_cell(self: @&Vm, fi: i64, idx: i64) -> Result<(), VmError>
+        match self.frames.get_ptr(fi).localsplus.get(idx)
+            LocalSlot.Bound(marker) =>
+                match marker.as_small_int()
+                    Some(cell) =>
+                        if cell < 0 or cell >= self.cells.len()
+                            return Err(VmError.BadOperand(cell))
+                        match self.cells.get(cell)
+                            LocalSlot.Bound(value) =>
+                                self.cells.set(cell, LocalSlot.Unbound)
+                                self.push_value(fi, value)
+                            Unbound => self.push_value(fi, unbound_value())
+                    None => Err(VmError.BadOperand(idx))
+            Unbound => self.push_value(fi, unbound_value())
+
+    fn store_fast(self: @&Vm, fi: i64, code_index: i64, idx: i64,
+                  value: Value) -> Result<(), VmError>
+        let span: i64 = self.slot_count(code_index)?
+        if idx < 0 or idx >= span
+            return Err(VmError.BadOperand(idx))
+        let locals: i64 = self.codes.get_ptr(code_index).varnames.len()
+        if idx < locals
+            return self.store_local(fi, code_index, idx, value)
+        match self.frames.get_ptr(fi).localsplus.get(idx)
+            LocalSlot.Bound(marker) =>
+                match marker.as_small_int()
+                    Some(cell) => self.store_cell(cell, value)
+                    None => Err(VmError.BadOperand(idx))
+            Unbound => Err(VmError.BadOperand(idx))
+
+    fn store_cell(self: @&Vm, cell: i64, value: Value) -> Result<(), VmError>
+        if cell < 0 or cell >= self.cells.len()
+            return Err(VmError.BadOperand(cell))
+        if value.is_unbound()
+            self.cells.set(cell, LocalSlot.Unbound)
+            return Ok(())
+        self.cells.set(cell, LocalSlot.Bound(value))
+        Ok(())
+
+    fn load_attr(self: @&Vm, fi: i64, object: Value, name: StrView) -> Result<(), VmError>
+        let inst: i64 = self.inst_index(object)
+        if inst >= 0
+            return self.load_inst_attr(fi, inst, object, name)
+        match object.as_obj_id()
+            Some(id) =>
+                if id.kind() == ObjKind.Type
+                    return self.load_type_attr(fi, id.index() as i64, name)
+                if id.kind() == ObjKind.List and name.eq("append")
+                    let bound: Value = self.bound_native(Native.Append, object)?
+                    return self.push_value(fi, bound)
+            None => pass
+        self.fail_with(PyException.AttributeError, "")
+        self.raise_or_fail(fi, PyException.AttributeError)
+
+    fn load_inst_attr(self: @&Vm, fi: i64, inst: i64, object: Value,
+                      name: StrView) -> Result<(), VmError>
+        match Vm.attrs_find(@&self.insts.get_ptr(inst).attrs, name)
+            Some(value) => return self.push_value(fi, value)
+            None => pass
+        let ty: i64 = self.insts.get_ptr(inst).ty
+        match self.find_attr(ty, name)
+            Some(value) =>
+                let bound: Value = self.bind_method(value, object)?
+                self.push_value(fi, bound)
+            None =>
+                self.fail_with(PyException.AttributeError, "")
+                self.raise_or_fail(fi, PyException.AttributeError)
+
+    fn load_type_attr(self: @&Vm, fi: i64, ty: i64, name: StrView) -> Result<(), VmError>
+        match self.find_attr(ty, name)
+            Some(value) => return self.push_value(fi, value)
+            None => pass
+        if name.eq("__name__")
+            let shown: String = string_from(self.tys.get_ptr(ty).name.as_view())
+            let value: Value = self.from_vm(self.values.string(shown.as_view()))?
+            return self.push_value(fi, value)
+        self.fail_with(PyException.AttributeError, "")
+        self.raise_or_fail(fi, PyException.AttributeError)
+
+    fn find_attr(self: @&Vm, ty: i64, name: StrView) -> Option<Value>
+        var at: i64 = ty
+        var guard: i64 = 0
+        while at >= 0 and guard < 64
+            match Vm.attrs_find(@&self.tys.get_ptr(at).attrs, name)
+                Some(value) => return Some(value)
+                None => pass
+            at = self.tys.get_ptr(at).parent
+            guard += 1
+        None
+
+    fn store_attr(self: @&Vm, fi: i64, object: Value, name: StrView,
+                  value: Value) -> Result<(), VmError>
+        let inst: i64 = self.inst_index(object)
+        if inst >= 0
+            if not Vm.attrs_put(@&self.insts.get_ptr(inst).attrs, name, value)
+                return Err(VmError.Python(PyException.MemoryError))
+            return Ok(())
+        match object.as_obj_id()
+            Some(id) =>
+                if id.kind() == ObjKind.Type
+                    let ty: i64 = id.index() as i64
+                    if ty >= 0 and ty < self.tys.len()
+                        if not Vm.attrs_put(@&self.tys.get_ptr(ty).attrs, name, value)
+                            return Err(VmError.Python(PyException.MemoryError))
+                        return Ok(())
+            None => pass
+        self.fail_with(PyException.AttributeError, "")
+        self.raise_or_fail(fi, PyException.AttributeError)
+
+    fn bind_method(self: @&Vm, func: Value, owner: Value) -> Result<Value, VmError>
+        let id: ObjId = match func.as_obj_id()
+            Some(found) => found
+            None => return Ok(func)
+        if id.kind() != ObjKind.Function
+            return Ok(func)
+        let index: i64 = id.index() as i64
+        if index < 0 or index >= self.functions.len()
+            return Err(VmError.InvalidFunction(index))
+        let entry: VmFunction = self.functions.get(index)
+        let extra: FnExtra = self.clone_extra(index)?
+        let bound: VmFunction = VmFunction {
+            code: entry.code,
+            argcount: entry.argcount,
+            posonly: entry.posonly,
+            kwonly: entry.kwonly,
+            flags: entry.flags,
+            native: entry.native,
+            self_bound: true,
+            self_value: owner,
+            class_index: entry.class_index,
+        }
+        self.push_function(bound, extra)
+
+    fn clone_extra(self: @&Vm, index: i64) -> Result<FnExtra, VmError>
+        let src: *FnExtra = self.fn_extra.get_ptr(index)
+        var defaults: Vec<Value> = vec_new<Value>()
+        var di: i64 = 0
+        while di < src.defaults.len()
+            if not defaults.push(src.defaults.get(di))
+                return Err(VmError.Python(PyException.MemoryError))
+            di += 1
+        var kw_names: Vec<String> = vec_new<String>()
+        var kw_values: Vec<Value> = vec_new<Value>()
+        var ki: i64 = 0
+        while ki < src.kw_names.len()
+            if not kw_names.push(string_from(src.kw_names.get_ptr(ki).as_view()))
+                return Err(VmError.Python(PyException.MemoryError))
+            if not kw_values.push(src.kw_values.get(ki))
+                return Err(VmError.Python(PyException.MemoryError))
+            ki += 1
+        var free_cells: Vec<i64> = vec_new<i64>()
+        var fi: i64 = 0
+        while fi < src.free_cells.len()
+            if not free_cells.push(src.free_cells.get(fi))
+                return Err(VmError.Python(PyException.MemoryError))
+            fi += 1
+        Ok(FnExtra {
+            defaults: defaults,
+            kw_names: kw_names,
+            kw_values: kw_values,
+            free_cells: free_cells,
+        })
+
+    fn binary_add(self: @&Vm, left: Value, right: Value) -> Result<Value, PyException>
+        if self.is_str(left) and self.is_str(right)
+            return self.concat_text(left, right)
+        self.from_value(left.add(@&self.values, right))
+
+    fn binary_mul(self: @&Vm, left: Value, right: Value) -> Result<Value, PyException>
+        if self.is_str(left) and is_int_value(right)
+            let count: i64 = self.int_i64(right)?
+            let text: StrView = self.require_text(left)?
+            return self.repeat_text(text, count)
+        if self.is_str(right) and is_int_value(left)
+            let count: i64 = self.int_i64(left)?
+            let text: StrView = self.require_text(right)?
+            return self.repeat_text(text, count)
+        self.from_value(left.mul(@&self.values, right))
+
+    fn binary_mod(self: @&Vm, left: Value, right: Value) -> Result<Value, PyException>
+        if self.is_str(left)
+            let fmt: StrView = self.require_text(left)?
+            return self.format_mod(fmt, right)
+        self.from_value(left.mod_floor(@&self.values, right))
+
+    fn binary_pow(self: @&Vm, left: Value, right: Value) -> Result<Value, PyException>
+        if not is_int_value(left) or not is_int_value(right)
+            return Err(PyException.TypeError)
+        let exp: i64 = self.int_i64(right)?
+        if exp < 0
+            let positive: Value = self.ipow(left, 0 - exp)?
+            let one: Value = self.from_value(self.values.float(1.0))?
+            return self.from_value(one.true_div(@&self.values, positive))
+        self.ipow(left, exp)
+
+    fn ipow(self: @&Vm, base: Value, exp: i64) -> Result<Value, PyException>
+        if exp == 0
+            return self.from_value(self.values.int(1))
+        var result: Value = self.from_value(self.values.int(1))?
+        var factor: Value = base
+        var e: i64 = exp
+        while e > 0
+            if e % 2 == 1
+                result = self.from_value(result.mul(@&self.values, factor))?
+            if e > 1
+                factor = self.from_value(factor.mul(@&self.values, factor))?
+            e = e / 2
+        Ok(result)
+
+    fn concat_text(self: @&Vm, left: Value, right: Value) -> Result<Value, PyException>
+        let a: StrView = self.require_text(left)?
+        let b: StrView = self.require_text(right)?
+        var out: String = string_with_cap(a.len + b.len)
+        if not out.push_str(a) or not out.push_str(b)
+            return Err(PyException.MemoryError)
+        match store_string(@&self.values, out.as_view())
+            Ok(value) => Ok(value)
+            Err(_) => Err(PyException.MemoryError)
+
+    fn repeat_text(self: @&Vm, text: StrView, count: i64) -> Result<Value, PyException>
+        if count <= 0
+            return match store_string(@&self.values, "")
+                Ok(value) => Ok(value)
+                Err(_) => Err(PyException.MemoryError)
+        if count > 1000000
+            return Err(PyException.MemoryError)
+        var out: String = string_new()
+        var n: i64 = 0
+        while n < count
+            if not out.push_str(text)
+                return Err(PyException.MemoryError)
+            n += 1
+        match store_string(@&self.values, out.as_view())
+            Ok(value) => Ok(value)
+            Err(_) => Err(PyException.MemoryError)
+
+    fn format_mod(self: @&Vm, fmt: StrView, right: Value) -> Result<Value, PyException>
+        var args: Vec<Value> = vec_new<Value>()
+        if self.kind_is(right, ObjKind.Tuple)
+            let items: Vec<Value> = match tuple_items(@&self.values, right)
+                Ok(found) => found
+                Err(_) => return Err(PyException.TypeError)
+            var i: i64 = 0
+            while i < items.len
+                if not args.push(items.get(i))
+                    return Err(PyException.MemoryError)
+                i += 1
+        else
+            if not args.push(right)
+                return Err(PyException.MemoryError)
+        self.format_text(fmt, @args)
+
+    fn format_text(self: @&Vm, fmt: StrView, args: @Vec<Value>) -> Result<Value, PyException>
+        var out: String = string_new()
+        var at: i64 = 0
+        var ai: i64 = 0
+        while at < fmt.len
+            let b: u8 = fmt.get(at)
+            if b != '%'
+                if not out.push(b)
+                    return Err(PyException.MemoryError)
+                at += 1
+            else if at + 1 >= fmt.len
+                self.fail_with(PyException.ValueError, "incomplete format")
+                return Err(PyException.ValueError)
+            else
+                let spec: u8 = fmt.get(at + 1)
+                if spec == '%'
+                    if not out.push('%')
+                        return Err(PyException.MemoryError)
+                else
+                    if ai >= args.len
+                        self.fail_with(PyException.TypeError, "not enough arguments for format string")
+                        return Err(PyException.TypeError)
+                    let piece: String = self.format_spec(spec, args.get(ai))?
+                    if not out.push_str(piece.as_view())
+                        return Err(PyException.MemoryError)
+                    ai += 1
+                at += 2
+        if ai != args.len
+            self.fail_with(PyException.TypeError, "not all arguments converted during string formatting")
+            return Err(PyException.TypeError)
+        match store_string(@&self.values, out.as_view())
+            Ok(value) => Ok(value)
+            Err(_) => Err(PyException.MemoryError)
+
+    fn format_spec(self: @&Vm, spec: u8, value: Value) -> Result<String, PyException>
+        if spec == 'd' or spec == 'i'
+            if not is_int_value(value)
+                self.fail_with(PyException.TypeError, "%d format: a real number is required")
+                return Err(PyException.TypeError)
+            match value.to_str(@self.values)
+                Ok(text) => return Ok(text)
+                Err(_) => return Err(PyException.TypeError)
+        if spec == 's'
+            return self.display(value)
+        if spec == 'r'
+            return self.repr_text(value)
+        self.fail_with(PyException.ValueError, "unsupported format character")
+        Err(PyException.ValueError)
+
+    # Call `callable` with `args` (source order). A type pushes its result.
+    # A native runs and pushes unless it already raised or halted. A Python
+    # function pushes a frame the dispatch loop enters next.
+    fn invoke(self: @&Vm, fi: i64, callable: Value, args: [Value]) -> Result<(), VmError>
+        match callable.as_obj_id()
+            Some(id) =>
+                if id.kind() == ObjKind.Type
+                    return self.call_type(fi, id.index() as i64, args)
+                if id.kind() == ObjKind.Function
+                    let fn_index: i64 = id.index() as i64
+                    if fn_index < 0 or fn_index >= self.functions.len()
+                        return Err(VmError.InvalidFunction(fn_index))
+                    let entry: VmFunction = self.functions.get(fn_index)
+                    if entry.native >= 0
+                        return self.finish_native(fi, fn_index, args)
+                    return self.finish_python(fi, fn_index, args)
+            None => pass
+        self.fail_with(PyException.TypeError, "'object' object is not callable")
+        self.raise_or_fail(fi, PyException.TypeError)
+
+    fn finish_native(self: @&Vm, fi: i64, fn_index: i64, args: [Value]) -> Result<(), VmError>
+        match self.exec_native(fi, fn_index, args)
+            Ok(native_out) =>
+                match native_out
+                    None => Ok(())
+                    Some(produced) =>
+                        if self.halted
+                            return Ok(())
+                        self.push_value(fi, produced)
+            Err(failure) => Err(failure)
+
+    fn finish_python(self: @&Vm, fi: i64, fn_index: i64, args: [Value]) -> Result<(), VmError>
+        match self.prepare_call(fi, fn_index, args)?
+            None => Ok(())
+            Some(prepared) =>
+                let frees: Vec<i64> = self.copy_free_ids(fn_index)?
+                self.push_python(fi, fn_index, @prepared, @frees)
+
+    # Run native `fn_index`. `Ok(None)` means the result is already on the
+    # stack, an exception was delivered, or the VM halted.
+    fn exec_native(self: @&Vm, fi: i64, fn_index: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if fn_index < 0 or fn_index >= self.functions.len()
+            return Err(VmError.InvalidFunction(fn_index))
+        let entry: VmFunction = self.functions.get(fn_index)
+        let which: Native = match Native.from(entry.native as u8)
+            Some(found) => found
+            None => return Err(VmError.InvalidFunction(fn_index))
+        var call_args: Vec<Value> = vec_new<Value>()
+        if entry.self_bound and not entry.self_value.is_unbound()
+            if not call_args.push(entry.self_value)
+                return Err(VmError.Python(PyException.MemoryError))
+        var arg_i: i64 = 0
+        while arg_i < args.len
+            if not call_args.push(args.get(arg_i))
+                return Err(VmError.Python(PyException.MemoryError))
+            arg_i += 1
+        match which
+            Print => self.native_print(fi, @call_args)
+            Len => self.native_len(fi, @call_args)
+            Range => self.native_range(fi, @call_args)
+            Sorted => self.native_sorted(fi, @call_args)
+            Sum => self.native_sum(fi, @call_args)
+            Repr => self.native_repr(fi, @call_args)
+            MakeFunction => self.native_make_function(fi, @call_args)
+            BuildClass => self.native_build_class(fi, @call_args)
+            Import => self.native_import(fi, @call_args)
+            CallKeywords => self.native_keywords(fi, @call_args)
+            BuildList => self.native_build_seq(fi, @call_args, ObjKind.List)
+            BuildTuple => self.native_build_seq(fi, @call_args, ObjKind.Tuple)
+            BuildSet => self.native_build_seq(fi, @call_args, ObjKind.Set)
+            BuildDict => self.native_build_dict(fi, @call_args)
+            BuildSlice => self.native_build_slice(fi, @call_args)
+            Collect => self.native_collect(fi, @call_args)
+            CollectPair => self.native_collect_pair(fi, @call_args)
+            BuildGenerator => self.native_generator(fi, @call_args)
+            GetItem => self.native_getitem(fi, @call_args)
+            SetItem => self.native_setitem(fi, @call_args)
+            Raise => self.native_raise(fi, @call_args)
+            ExceptMatch => self.native_except(fi, @call_args)
+            Reraise => self.native_raise(fi, @call_args)
+            Star => self.native_star(fi, @call_args)
+            GetIter => self.native_iter(fi, @call_args)
+            UnaryNeg => self.native_unary(fi, @call_args, Native.UnaryNeg)
+            Exit => self.native_exit(fi, @call_args)
+            Append => self.native_append(fi, @call_args)
+            DeleteName => self.native_delete_name(fi, @call_args)
+            DeleteItem => self.native_delete_item(fi, @call_args)
+            UnaryPos => self.native_unary(fi, @call_args, Native.UnaryPos)
+            Invert => self.native_unary(fi, @call_args, Native.Invert)
+
+    # Positional arguments for `fn_index`, defaults filled in. `None` means a
+    # TypeError was already delivered to a handler.
+    fn prepare_call(self: @&Vm, fi: i64, fn_index: i64, args: [Value]) -> Result<Option<Vec<Value>>, VmError>
+        if fn_index < 0 or fn_index >= self.functions.len()
+            return Err(VmError.InvalidFunction(fn_index))
+        let entry: VmFunction = self.functions.get(fn_index)
+        let defaults: Vec<Value> = self.copy_defaults(fn_index)?
+        var given: Vec<Value> = vec_new<Value>()
+        if entry.self_bound and not entry.self_value.is_unbound()
+            if not given.push(entry.self_value)
+                return Err(VmError.Python(PyException.MemoryError))
+        var take_i: i64 = 0
+        while take_i < args.len
+            if not given.push(args.get(take_i))
+                return Err(VmError.Python(PyException.MemoryError))
+            take_i += 1
+        let have: i64 = given.len
+        let need: i64 = entry.argcount
+        let ndef: i64 = defaults.len
+        var required: i64 = need - ndef
+        if required < 0
+            required = 0
+        if have < required
+            self.fail_with(PyException.TypeError, "missing required positional argument")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        let vararg: bool = (entry.flags & CO_VARARGS) != 0
+        if have > need
+            if not vararg
+                self.fail_with(PyException.TypeError, "too many positional arguments")
+                self.raise_or_fail(fi, PyException.TypeError)?
+                return Ok(None)
+            var packed: Vec<Value> = vec_new<Value>()
+            var pack_i: i64 = need
+            while pack_i < given.len
+                if not packed.push(given.get(pack_i))
+                    return Err(VmError.Python(PyException.MemoryError))
+                pack_i += 1
+            given.truncate(need)
+            let extra_tuple: Value = self.store_tuple_vm(packed)?
+            if not given.push(extra_tuple)
+                return Err(VmError.Python(PyException.MemoryError))
+        else
+            var fill_i: i64 = ndef - (need - have)
+            while fill_i < ndef
+                if not given.push(defaults.get(fill_i))
+                    return Err(VmError.Python(PyException.MemoryError))
+                fill_i += 1
+            if vararg
+                let empty_tuple: Value = self.store_tuple_vm(vec_new<Value>())?
+                if not given.push(empty_tuple)
+                    return Err(VmError.Python(PyException.MemoryError))
+        if not self.fill_kw_defaults(fn_index, @&given)?
+            self.fail_with(PyException.TypeError, "missing required keyword-only argument")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        Ok(Some(given))
+
+    fn copy_defaults(self: @&Vm, fn_index: i64) -> Result<Vec<Value>, VmError>
+        var out: Vec<Value> = vec_new<Value>()
+        if fn_index < 0 or fn_index >= self.fn_extra.len()
+            return Ok(out)
+        let n: i64 = self.fn_extra.get_ptr(fn_index).defaults.len()
+        var copy_i: i64 = 0
+        while copy_i < n
+            if not out.push(self.fn_extra.get_ptr(fn_index).defaults.get(copy_i))
+                return Err(VmError.Python(PyException.MemoryError))
+            copy_i += 1
+        Ok(out)
+
+    fn copy_free_ids(self: @&Vm, fn_index: i64) -> Result<Vec<i64>, VmError>
+        var out: Vec<i64> = vec_new<i64>()
+        if fn_index < 0 or fn_index >= self.fn_extra.len()
+            return Ok(out)
+        let n: i64 = self.fn_extra.get_ptr(fn_index).free_cells.len()
+        var copy_i: i64 = 0
+        while copy_i < n
+            if not out.push(self.fn_extra.get_ptr(fn_index).free_cells.get(copy_i))
+                return Err(VmError.Python(PyException.MemoryError))
+            copy_i += 1
+        Ok(out)
+
+    # Append keyword-only defaults. False when a required keyword-only
+    # parameter has no default: a plain call cannot supply it.
+    fn fill_kw_defaults(self: @&Vm, fn_index: i64, given: @&Vec<Value>) -> Result<bool, VmError>
+        if fn_index < 0 or fn_index >= self.functions.len()
+            return Err(VmError.InvalidFunction(fn_index))
+        let entry: VmFunction = self.functions.get(fn_index)
+        if entry.kwonly == 0
+            return Ok(true)
+        if fn_index >= self.fn_extra.len()
+            return Ok(false)
+        let n: i64 = self.fn_extra.get_ptr(fn_index).kw_values.len()
+        if n != entry.kwonly
+            return Ok(false)
+        var kw_i: i64 = 0
+        while kw_i < n
+            if not given.push(self.fn_extra.get_ptr(fn_index).kw_values.get(kw_i))
+                return Err(VmError.Python(PyException.MemoryError))
+            kw_i += 1
+        Ok(true)
+
+    fn push_python(self: @&Vm, fi: i64, fn_index: i64, args: [Value], frees: @Vec<i64>) -> Result<(), VmError>
+        if self.frames.len() >= self.max_frames
+            self.fail_with(PyException.RecursionError, "maximum recursion depth exceeded")
+            self.raise_or_fail(fi, PyException.RecursionError)?
+            return Ok(())
+        let entry: VmFunction = self.functions.get(fn_index)
+        var frame: Frame = self.frame_new(entry.code, args)?
+        self.write_free_ids(@&frame, entry.code, frees)?
+        if not self.frames.push(frame)
+            return Err(VmError.Python(PyException.MemoryError))
+        Ok(())
+
+    # Run `code_index` to completion on top of the current frames. Restores
+    # the nested-call marks even when the call raises.
+    fn call_code(self: @&Vm, code_index: i64, args: [Value], frees: @Vec<i64>) -> Result<Option<Value>, VmError>
+        if self.frames.len() >= self.max_frames
+            let caller: i64 = self.frames.len() - 1
+            self.fail_with(PyException.RecursionError, "maximum recursion depth exceeded")
+            self.raise_or_fail(caller, PyException.RecursionError)?
+            return Ok(None)
+        let saved_stop: i64 = self.stop_depth
+        let saved_floor: i64 = self.unwind_floor
+        let at: i64 = self.frames.len()
+        self.stop_depth = at
+        self.unwind_floor = at
+        let outcome: Result<Option<Value>, VmError> = self.dispatch_code(code_index, args, frees)
+        self.stop_depth = saved_stop
+        self.unwind_floor = saved_floor
+        outcome
+
+    fn dispatch_code(self: @&Vm, code_index: i64, args: [Value], frees: @Vec<i64>) -> Result<Option<Value>, VmError>
+        var frame: Frame = self.frame_new(code_index, args)?
+        self.write_free_ids(@&frame, code_index, frees)?
+        if not self.frames.push(frame)
+            return Err(VmError.Python(PyException.MemoryError))
+        match self.dispatch()
+            Ok(value) => Ok(Some(value))
+            Err(failure) => Err(failure)
+
+    fn write_free_ids(self: @&Vm, frame: @&Frame, code_index: i64, frees: @Vec<i64>) -> Result<(), VmError>
+        if code_index < 0 or code_index >= self.codes.len()
+            return Err(VmError.NoCode(code_index))
+        let base: i64 = self.codes.get_ptr(code_index).varnames.len() + self.codes.get_ptr(code_index).cellvars.len()
+        var free_i: i64 = 0
+        while free_i < frees.len
+            let cell: i64 = frees.get(free_i)
+            match Value.small_int(cell)
+                Some(marker) => frame.localsplus.set(base + free_i, LocalSlot.Bound(marker))
+                None => return Err(VmError.BadOperand(cell))
+            free_i += 1
+        Ok(())
+
+    # Cell ids in the calling frame for each free name of `code_index`.
+    fn capture_frees(self: @&Vm, fi: i64, code_index: i64) -> Result<Vec<i64>, VmError>
+        var out: Vec<i64> = vec_new<i64>()
+        if code_index < 0 or code_index >= self.codes.len()
+            return Err(VmError.NoCode(code_index))
+        let nfree: i64 = self.codes.get_ptr(code_index).freevars.len()
+        var free_i: i64 = 0
+        while free_i < nfree
+            let name: StrView = self.codes.get_ptr(code_index).freevars.get(free_i)
+            match self.cell_id_in_frame(fi, name)
+                Some(cell) =>
+                    if not out.push(cell)
+                        return Err(VmError.Python(PyException.MemoryError))
+                None =>
+                    self.fail_with(PyException.NameError, "free variable referenced before assignment")
+                    return Err(VmError.Python(PyException.NameError))
+            free_i += 1
+        Ok(out)
+
+    fn cell_id_in_frame(self: @&Vm, fi: i64, name: StrView) -> Option<i64>
+        if fi < 0 or fi >= self.frames.len()
+            return None
+        let code_index: i64 = self.frames.get_ptr(fi).code
+        if code_index < 0 or code_index >= self.codes.len()
+            return None
+        let code: *Code = self.codes.get_ptr(code_index)
+        let locals: i64 = code.varnames.len()
+        let ncells: i64 = code.cellvars.len()
+        var cell_i: i64 = 0
+        while cell_i < ncells
+            let cell_name: StrView = code.cellvars.get(cell_i)
+            if cell_name.eq(name)
+                return self.slot_cell_id(fi, locals + cell_i)
+            cell_i += 1
+        let nfree: i64 = code.freevars.len()
+        var free_i: i64 = 0
+        while free_i < nfree
+            let free_name: StrView = code.freevars.get(free_i)
+            if free_name.eq(name)
+                return self.slot_cell_id(fi, locals + ncells + free_i)
+            free_i += 1
+        None
+
+    fn slot_cell_id(self: @&Vm, fi: i64, slot: i64) -> Option<i64>
+        if slot < 0 or slot >= self.frames.get_ptr(fi).localsplus.len()
+            return None
+        match self.frames.get_ptr(fi).localsplus.get(slot)
+            LocalSlot.Bound(marker) => marker.as_small_int()
+            Unbound => None
+
+    fn call_type(self: @&Vm, fi: i64, ty: i64, args: [Value]) -> Result<(), VmError>
+        if ty < 0 or ty >= self.tys.len()
+            return Err(VmError.BadOperand(ty))
+        let kind: TyKind = self.tys.get_ptr(ty).kind
+        let shown: StrView = self.tys.get_ptr(ty).name.as_view()
+        match kind
+            Builtin => self.call_builtin(fi, shown, args)
+            Exc => self.call_exception(fi, ty, args)
+            Class => self.call_user_class(fi, ty, args)
+            Module =>
+                self.fail_with(PyException.TypeError, "'module' object is not callable")
+                self.raise_or_fail(fi, PyException.TypeError)
+
+    fn call_builtin(self: @&Vm, fi: i64, name: StrView, args: [Value]) -> Result<(), VmError>
+        if name.eq("int")
+            match self.builtin_int(args)
+                Ok(value) => return self.push_value(fi, value)
+                Err(exc) => return self.raise_or_fail(fi, exc)
+        if name.eq("str")
+            match self.builtin_str(args)
+                Ok(value) => return self.push_value(fi, value)
+                Err(exc) => return self.raise_or_fail(fi, exc)
+        if name.eq("list")
+            match self.builtin_list(args)
+                Ok(value) => return self.push_value(fi, value)
+                Err(exc) => return self.raise_or_fail(fi, exc)
+        if name.eq("tuple")
+            match self.builtin_tuple(args)
+                Ok(value) => return self.push_value(fi, value)
+                Err(exc) => return self.raise_or_fail(fi, exc)
+        if name.eq("dict")
+            match self.builtin_dict(args)
+                Ok(value) => return self.push_value(fi, value)
+                Err(exc) => return self.raise_or_fail(fi, exc)
+        if name.eq("set")
+            match self.builtin_set(args)
+                Ok(value) => return self.push_value(fi, value)
+                Err(exc) => return self.raise_or_fail(fi, exc)
+        if name.eq("bool")
+            match self.builtin_bool(args)
+                Ok(value) => return self.push_value(fi, value)
+                Err(exc) => return self.raise_or_fail(fi, exc)
+        if name.eq("float")
+            match self.builtin_float(args)
+                Ok(value) => return self.push_value(fi, value)
+                Err(exc) => return self.raise_or_fail(fi, exc)
+        if name.eq("type")
+            match self.builtin_type(args)
+                Ok(value) => return self.push_value(fi, value)
+                Err(exc) => return self.raise_or_fail(fi, exc)
+        self.fail_with(PyException.TypeError, "object is not callable")
+        self.raise_or_fail(fi, PyException.TypeError)
+
+    fn call_exception(self: @&Vm, fi: i64, ty: i64, args: [Value]) -> Result<(), VmError>
+        match self.exception_message(fi, args)?
+            None => Ok(())
+            Some(message) =>
+                let inst: Value = self.make_instance(ty, message)?
+                self.push_value(fi, inst)
+
+    fn exception_message(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<String>, VmError>
+        if args.len == 0
+            return Ok(Some(string_from("")))
+        if args.len == 1
+            match self.display(args.get(0))
+                Ok(text) => return Ok(Some(text))
+                Err(exc) =>
+                    self.raise_or_fail(fi, exc)?
+                    return Ok(None)
+        var joined: String = string_new()
+        var join_i: i64 = 0
+        while join_i < args.len
+            if join_i > 0
+                if not joined.push_str(", ")
+                    return Err(VmError.Python(PyException.MemoryError))
+            match self.display(args.get(join_i))
+                Ok(text) =>
+                    if not joined.push_str(text.as_view())
+                        return Err(VmError.Python(PyException.MemoryError))
+                Err(exc) =>
+                    self.raise_or_fail(fi, exc)?
+                    return Ok(None)
+            join_i += 1
+        Ok(Some(joined))
+
+    fn call_user_class(self: @&Vm, fi: i64, ty: i64, args: [Value]) -> Result<(), VmError>
+        let inst: Value = self.make_instance(ty, string_from(""))?
+        match self.find_attr(ty, "__init__")
+            None => self.push_value(fi, inst)
+            Some(func) =>
+                var argv: Vec<Value> = vec_new<Value>()
+                if not self.function_is_bound(func)
+                    if not argv.push(inst)
+                        return Err(VmError.Python(PyException.MemoryError))
+                var arg_i: i64 = 0
+                while arg_i < args.len
+                    if not argv.push(args.get(arg_i))
+                        return Err(VmError.Python(PyException.MemoryError))
+                    arg_i += 1
+                match self.call_callable_wait(fi, func, @argv)
+                    Ok(init_out) =>
+                        match init_out
+                            None => Ok(())
+                            Some(_) => self.push_value(fi, inst)
+                    Err(failure) =>
+                        if self.pending_set
+                            self.raise_or_fail(fi, PyException.RuntimeError)?
+                            Ok(())
+                        else
+                            Err(failure)
+
+    fn function_is_bound(self: @&Vm, func: Value) -> bool
+        match func.as_obj_id()
+            Some(id) =>
+                if id.kind() != ObjKind.Function
+                    return false
+                let index: i64 = id.index() as i64
+                if index < 0 or index >= self.functions.len()
+                    return false
+                let entry: VmFunction = self.functions.get(index)
+                entry.self_bound and not entry.self_value.is_unbound()
+            None => false
+
+    fn call_callable_wait(self: @&Vm, fi: i64, func: Value, args: [Value]) -> Result<Option<Value>, VmError>
+        match func.as_obj_id()
+            Some(id) =>
+                if id.kind() == ObjKind.Function
+                    let index: i64 = id.index() as i64
+                    if index < 0 or index >= self.functions.len()
+                        return Err(VmError.InvalidFunction(index))
+                    let entry: VmFunction = self.functions.get(index)
+                    if entry.native >= 0
+                        return self.exec_native(fi, index, args)
+                    return self.call_function_wait(fi, index, args)
+            None => pass
+        self.fail_with(PyException.TypeError, "object is not callable")
+        self.raise_or_fail(fi, PyException.TypeError)?
+        Ok(None)
+
+    fn call_function_wait(self: @&Vm, fi: i64, fn_index: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        match self.prepare_call(fi, fn_index, args)?
+            None => Ok(None)
+            Some(prepared) =>
+                let frees: Vec<i64> = self.copy_free_ids(fn_index)?
+                let entry: VmFunction = self.functions.get(fn_index)
+                self.call_code(entry.code, @prepared, @frees)
+
+    fn builtin_int(self: @&Vm, args: [Value]) -> Result<Value, PyException>
+        if args.len == 0
+            return self.from_value(self.values.int(0))
+        if args.len != 1
+            self.fail_with(PyException.TypeError, "int() takes at most 1 argument")
+            return Err(PyException.TypeError)
+        let value: Value = args.get(0)
+        if self.kind_is(value, ObjKind.Bool)
+            let flag: bool = match self.bool_of(value)
+                Some(found) => found
+                None => false
+            let bit: i64 = if flag then 1 else 0
+            return self.from_value(self.values.int(bit))
+        if is_int_value(value)
+            return Ok(value)
+        if self.is_str(value)
+            let text: StrView = self.require_text(value)?
+            match text.parse_i64()
+                Some(n) => return self.from_value(self.values.int(n))
+                None =>
+                    let shown: String = match value.to_repr(@self.values)
+                        Ok(rendered) => rendered
+                        Err(_) => string_from("''")
+                    var message: String = string_new()
+                    format_into(@&message, "invalid literal for int() with base 10: {shown.as_view()}")
+                    self.fail_owned(PyException.ValueError, message)
+                    return Err(PyException.ValueError)
+        if is_float_value(value)
+            match self.int_as_f64(value)
+                Some(number) => return self.from_value(self.values.int(number as i64))
+                None =>
+                    self.fail_with(PyException.ValueError, "could not convert float to int")
+                    return Err(PyException.ValueError)
+        self.fail_with(PyException.TypeError, "int() argument must be a string or a number")
+        Err(PyException.TypeError)
+
+    fn builtin_str(self: @&Vm, args: [Value]) -> Result<Value, PyException>
+        if args.len == 0
+            return self.store_text_py("")
+        if args.len != 1
+            self.fail_with(PyException.TypeError, "str() takes at most 1 argument")
+            return Err(PyException.TypeError)
+        let text: String = self.display(args.get(0))?
+        self.store_text_py(text.as_view())
+
+    fn builtin_list(self: @&Vm, args: [Value]) -> Result<Value, PyException>
+        self.builtin_collect(args, ObjKind.List)
+
+    fn builtin_tuple(self: @&Vm, args: [Value]) -> Result<Value, PyException>
+        self.builtin_collect(args, ObjKind.Tuple)
+
+    fn builtin_set(self: @&Vm, args: [Value]) -> Result<Value, PyException>
+        self.builtin_collect(args, ObjKind.Set)
+
+    fn builtin_dict(self: @&Vm, args: [Value]) -> Result<Value, PyException>
+        if args.len != 0
+            self.fail_with(PyException.TypeError, "dict() takes no arguments")
+            return Err(PyException.TypeError)
+        self.store_dict_py(vec_new<DictEntry>())
+
+    fn builtin_collect(self: @&Vm, args: [Value], kind: ObjKind) -> Result<Value, PyException>
+        if args.len > 1
+            self.fail_with(PyException.TypeError, "expected at most 1 argument")
+            return Err(PyException.TypeError)
+        var items: Vec<Value> = vec_new<Value>()
+        if args.len == 1
+            items = match iter_values(@&self.values, args.get(0))
+                Ok(found) => found
+                Err(error) =>
+                    self.fail_object(error, "object is not iterable")
+                    return Err(py_object(error))
+        self.store_kind_py(kind, items)
+
+    fn builtin_bool(self: @&Vm, args: [Value]) -> Result<Value, PyException>
+        if args.len > 1
+            self.fail_with(PyException.TypeError, "bool() takes at most 1 argument")
+            return Err(PyException.TypeError)
+        let flag: bool = if args.len == 0 then false else self.truthy_value(args.get(0))
+        self.from_value(self.values.boolean(flag))
+
+    fn builtin_float(self: @&Vm, args: [Value]) -> Result<Value, PyException>
+        if args.len == 0
+            return self.from_value(self.values.float(0.0))
+        if args.len != 1
+            self.fail_with(PyException.TypeError, "float() takes at most 1 argument")
+            return Err(PyException.TypeError)
+        let value: Value = args.get(0)
+        if is_float_value(value)
+            return Ok(value)
+        match self.int_as_f64(value)
+            Some(number) => return self.from_value(self.values.float(number))
+            None => pass
+        if self.is_str(value)
+            let text: StrView = self.require_text(value)?
+            match parse_f64(text)
+                Ok(number) => return self.from_value(self.values.float(number))
+                Err(_) =>
+                    self.fail_with(PyException.ValueError, "could not convert string to float")
+                    return Err(PyException.ValueError)
+        self.fail_with(PyException.TypeError, "float() argument must be a string or a number")
+        Err(PyException.TypeError)
+
+    fn builtin_type(self: @&Vm, args: [Value]) -> Result<Value, PyException>
+        if args.len != 1
+            self.fail_with(PyException.TypeError, "type() takes 1 argument")
+            return Err(PyException.TypeError)
+        match self.type_index_of(args.get(0))
+            Some(index) => Ok(Value.handle(obj_id(index as u32, ObjKind.Type)))
+            None =>
+                self.fail_with(PyException.TypeError, "type() argument has no type")
+                Err(PyException.TypeError)
+
+    fn type_index_of(self: @&Vm, value: Value) -> Option<i64>
+        let inst: i64 = self.inst_index(value)
+        if inst >= 0
+            return Some(self.insts.get_ptr(inst).ty)
+        if self.kind_is(value, ObjKind.Bool)
+            return self.ty_named("bool")
+        if is_int_value(value) or value.is_small_int()
+            return self.ty_named("int")
+        if self.kind_is(value, ObjKind.Str)
+            return self.ty_named("str")
+        if self.kind_is(value, ObjKind.List)
+            return self.ty_named("list")
+        if self.kind_is(value, ObjKind.Tuple)
+            return self.ty_named("tuple")
+        if self.kind_is(value, ObjKind.Set)
+            return self.ty_named("set")
+        if self.kind_is(value, ObjKind.Dict)
+            return self.ty_named("dict")
+        if is_float_value(value)
+            return self.ty_named("float")
+        if self.is_none(value)
+            return self.ty_named("NoneType")
+        if self.kind_is(value, ObjKind.Type)
+            return self.ty_named("type")
+        None
+
+    fn type_handle_index(self: @Vm, value: Value) -> Option<i64>
+        match value.as_obj_id()
+            Some(id) =>
+                if id.kind() == ObjKind.Type
+                    return Some(id.index() as i64)
+                None
+            None => None
+
+    # `str(value)`: an instance's `__str__`, then its `__repr__`, then the
+    # value model's text. Containers use Python's repr spacing.
+    fn display(self: @&Vm, value: Value) -> Result<String, PyException>
+        match self.dunder_text(value, "__str__")
+            Ok(str_out) =>
+                match str_out
+                    Some(text) => return Ok(text)
+                    None => pass
+            Err(str_exc) => return Err(str_exc)
+        match self.dunder_text(value, "__repr__")
+            Ok(repr_out) =>
+                match repr_out
+                    Some(repr_shown) => return Ok(repr_shown)
+                    None => pass
+            Err(repr_exc) => return Err(repr_exc)
+        let inst: i64 = self.inst_index(value)
+        if inst >= 0
+            return Ok(self.default_instance_text(inst))
+        self.scalar_text(value, false)
+
+    fn repr_text(self: @&Vm, value: Value) -> Result<String, PyException>
+        match self.dunder_text(value, "__repr__")
+            Ok(only_repr) =>
+                match only_repr
+                    Some(shown) => return Ok(shown)
+                    None => pass
+            Err(repr_err) => return Err(repr_err)
+        let inst: i64 = self.inst_index(value)
+        if inst >= 0
+            return Ok(self.default_instance_text(inst))
+        self.scalar_text(value, true)
+
+    fn dunder_text(self: @&Vm, owner: Value, dunder: StrView) -> Result<Option<String>, PyException>
+        let inst: i64 = self.inst_index(owner)
+        if inst < 0
+            return Ok(None)
+        let ty: i64 = self.insts.get_ptr(inst).ty
+        let func: Value = match self.find_attr(ty, dunder)
+            Some(found) => found
+            None => return Ok(None)
+        if self.frames.len() == 0
+            return Err(PyException.RuntimeError)
+        var argv: Vec<Value> = vec_new<Value>()
+        if not argv.push(owner)
+            return Err(PyException.MemoryError)
+        let caller: i64 = self.frames.len() - 1
+        match self.call_callable_wait(caller, func, @argv)
+            Ok(called) =>
+                match called
+                    None =>
+                        self.stop_native = true
+                        Err(PyException.RuntimeError)
+                    Some(produced) =>
+                        match text_of(@&self.values, produced)
+                            Ok(text) => Ok(Some(string_from(text)))
+                            Err(_) =>
+                                self.fail_with(PyException.TypeError, "__str__ returned non-string")
+                                Err(PyException.TypeError)
+            Err(call_err) =>
+                match call_err
+                    Python(caught) => Err(caught)
+                    _ => Err(PyException.RuntimeError)
+
+    fn default_instance_text(self: @&Vm, inst: i64) -> String
+        let ty: i64 = self.insts.get_ptr(inst).ty
+        let shown: StrView = self.tys.get_ptr(ty).name.as_view()
+        var out: String = string_new()
+        format_into(@&out, "<{shown} object>")
+        out
+
+    fn scalar_text(self: @&Vm, value: Value, repr: bool) -> Result<String, PyException>
+        if repr
+            match value.to_repr(@self.values)
+                Ok(text) => return Ok(text)
+                Err(repr_err) =>
+                    match repr_err
+                        NotScalar => pass
+                        _ => return Err(PyException.TypeError)
+        else
+            match value.to_str(@self.values)
+                Ok(shown) => return Ok(shown)
+                Err(str_err) =>
+                    match str_err
+                        NotScalar => pass
+                        _ => return Err(PyException.TypeError)
+        match value_repr(@&self.values, value)
+            Ok(text) => Ok(text)
+            Err(error) =>
+                self.fail_object(error, "")
+                Err(py_object(error))
+
+    fn native_print(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        var line: String = string_new()
+        var print_i: i64 = 0
+        while print_i < args.len
+            if print_i > 0
+                if not line.push(' ')
+                    return Err(VmError.Python(PyException.MemoryError))
+            match self.display(args.get(print_i))
+                Ok(text) =>
+                    if not line.push_str(text.as_view())
+                        return Err(VmError.Python(PyException.MemoryError))
+                Err(exc) =>
+                    self.raise_or_fail(fi, exc)?
+                    return Ok(None)
+            print_i += 1
+        if not line.push('\n')
+            return Err(VmError.Python(PyException.MemoryError))
+        prints(line.as_view())
+        let blank: Value = self.none_value()?
+        Ok(Some(blank))
+
+    fn native_len(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len != 1
+            self.fail_with(PyException.TypeError, "len() takes exactly one argument")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        match len_of(@&self.values, args.get(0))
+            Ok(n) =>
+                let value: Value = self.int_value(n)?
+                Ok(Some(value))
+            Err(error) =>
+                self.fail_object(error, "object has no len()")
+                self.raise_or_fail(fi, py_object(error))?
+                Ok(None)
+
+    fn native_range(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        var start: i64 = 0
+        var stop: i64 = 0
+        var step: i64 = 1
+        if args.len == 1
+            stop = match self.read_i64(args.get(0))
+                Ok(n) => n
+                Err(exc) =>
+                    self.raise_or_fail(fi, exc)?
+                    return Ok(None)
+        else if args.len == 2
+            start = match self.read_i64(args.get(0))
+                Ok(n) => n
+                Err(exc) =>
+                    self.raise_or_fail(fi, exc)?
+                    return Ok(None)
+            stop = match self.read_i64(args.get(1))
+                Ok(n) => n
+                Err(exc) =>
+                    self.raise_or_fail(fi, exc)?
+                    return Ok(None)
+        else if args.len == 3
+            start = match self.read_i64(args.get(0))
+                Ok(n) => n
+                Err(exc) =>
+                    self.raise_or_fail(fi, exc)?
+                    return Ok(None)
+            stop = match self.read_i64(args.get(1))
+                Ok(n) => n
+                Err(exc) =>
+                    self.raise_or_fail(fi, exc)?
+                    return Ok(None)
+            step = match self.read_i64(args.get(2))
+                Ok(n) => n
+                Err(exc) =>
+                    self.raise_or_fail(fi, exc)?
+                    return Ok(None)
+        else
+            self.fail_with(PyException.TypeError, "range expected at most 3 arguments")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        if step == 0
+            self.fail_with(PyException.ValueError, "range() arg 3 must not be zero")
+            self.raise_or_fail(fi, PyException.ValueError)?
+            return Ok(None)
+        var items: Vec<Value> = vec_new<Value>()
+        var cursor: i64 = start
+        var count: i64 = 0
+        while (step > 0 and cursor < stop) or (step < 0 and cursor > stop)
+            let item: Value = match self.values.int(cursor)
+                Ok(made) => made
+                Err(_) => return Err(VmError.Python(PyException.MemoryError))
+            if not items.push(item)
+                return Err(VmError.Python(PyException.MemoryError))
+            count += 1
+            if count > 1000000
+                self.fail_with(PyException.MemoryError, "")
+                self.raise_or_fail(fi, PyException.MemoryError)?
+                return Ok(None)
+            cursor = cursor + step
+        match self.store_list_py(items)
+            Ok(value) => Ok(Some(value))
+            Err(exc) =>
+                self.raise_or_fail(fi, exc)?
+                Ok(None)
+
+    fn native_sorted(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len != 1
+            self.fail_with(PyException.TypeError, "sorted() takes exactly one argument")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        let items: Vec<Value> = match iter_values(@&self.values, args.get(0))
+            Ok(found) => found
+            Err(error) =>
+                self.fail_object(error, "object is not iterable")
+                self.raise_or_fail(fi, py_object(error))?
+                return Ok(None)
+        let listed: Value = match self.store_list_py(items)
+            Ok(value) => value
+            Err(exc) =>
+                self.raise_or_fail(fi, exc)?
+                return Ok(None)
+        match list_sort(@&self.values, listed)
+            Ok(value) => Ok(Some(value))
+            Err(error) =>
+                self.fail_object(error, "not sortable")
+                self.raise_or_fail(fi, py_object(error))?
+                Ok(None)
+
+    fn native_sum(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len != 1
+            self.fail_with(PyException.TypeError, "sum() takes exactly one argument")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        let items: Vec<Value> = match iter_values(@&self.values, args.get(0))
+            Ok(found) => found
+            Err(error) =>
+                self.fail_object(error, "object is not iterable")
+                self.raise_or_fail(fi, py_object(error))?
+                return Ok(None)
+        var total: Value = match self.values.int(0)
+            Ok(zero) => zero
+            Err(_) => return Err(VmError.Python(PyException.MemoryError))
+        var sum_i: i64 = 0
+        while sum_i < items.len
+            match total.add(@&self.values, items.get(sum_i))
+                Ok(next) => total = next
+                Err(error) =>
+                    self.fail_with(py_exception_of(error), "")
+                    self.raise_or_fail(fi, py_exception_of(error))?
+                    return Ok(None)
+            sum_i += 1
+        Ok(Some(total))
+
+    fn native_repr(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len != 1
+            self.fail_with(PyException.TypeError, "repr() takes exactly one argument")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        match self.repr_text(args.get(0))
+            Ok(text) =>
+                match self.store_text_py(text.as_view())
+                    Ok(value) => Ok(Some(value))
+                    Err(exc) =>
+                        self.raise_or_fail(fi, exc)?
+                        Ok(None)
+            Err(exc) =>
+                self.raise_or_fail(fi, exc)?
+                Ok(None)
+
+    fn read_i64(self: @&Vm, value: Value) -> Result<i64, PyException>
+        match value.as_small_int()
+            Some(n) => return Ok(n)
+            None => pass
+        match self.number_bigint(value)
+            Some(number) =>
+                match number.to_i64()
+                    Some(n) => Ok(n)
+                    None =>
+                        self.fail_with(PyException.OverflowError, "integer too large")
+                        Err(PyException.OverflowError)
+            None =>
+                self.fail_with(PyException.TypeError, "an integer is required")
+                Err(PyException.TypeError)
+
+    fn native_make_function(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len < 7
+            self.fail_with(PyException.TypeError, "make_function")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        let code_index: i64 = match self.read_i64(args.get(0))
+            Ok(n) => n
+            Err(exc) =>
+                self.raise_or_fail(fi, exc)?
+                return Ok(None)
+        let argcount: i64 = match self.read_i64(args.get(2))
+            Ok(n) => n
+            Err(exc) =>
+                self.raise_or_fail(fi, exc)?
+                return Ok(None)
+        let posonly: i64 = match self.read_i64(args.get(3))
+            Ok(n) => n
+            Err(exc) =>
+                self.raise_or_fail(fi, exc)?
+                return Ok(None)
+        let kwonly: i64 = match self.read_i64(args.get(4))
+            Ok(n) => n
+            Err(exc) =>
+                self.raise_or_fail(fi, exc)?
+                return Ok(None)
+        let flags: i64 = match self.read_i64(args.get(5))
+            Ok(n) => n
+            Err(exc) =>
+                self.raise_or_fail(fi, exc)?
+                return Ok(None)
+        let ndefaults: i64 = match self.read_i64(args.get(6))
+            Ok(n) => n
+            Err(exc) =>
+                self.raise_or_fail(fi, exc)?
+                return Ok(None)
+        if ndefaults < 0 or 7 + ndefaults > args.len
+            self.fail_with(PyException.TypeError, "make_function defaults")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        var defaults: Vec<Value> = vec_new<Value>()
+        var def_i: i64 = 0
+        while def_i < ndefaults
+            if not defaults.push(args.get(7 + def_i))
+                return Err(VmError.Python(PyException.MemoryError))
+            def_i += 1
+        var kw_names: Vec<String> = vec_new<String>()
+        var kw_values: Vec<Value> = vec_new<Value>()
+        var kw_at: i64 = 7 + ndefaults
+        while kw_at + 1 < args.len
+            match self.require_text(args.get(kw_at))
+                Ok(kw_name) =>
+                    if not kw_names.push(string_from(kw_name))
+                        return Err(VmError.Python(PyException.MemoryError))
+                Err(exc) =>
+                    self.raise_or_fail(fi, exc)?
+                    return Ok(None)
+            if not kw_values.push(args.get(kw_at + 1))
+                return Err(VmError.Python(PyException.MemoryError))
+            kw_at += 2
+        let free_cells: Vec<i64> = match self.capture_frees(fi, code_index)
+            Ok(found) => found
+            Err(capture_err) =>
+                match capture_err
+                    Python(caught) =>
+                        self.raise_or_fail(fi, caught)?
+                        return Ok(None)
+                    _ => return Err(capture_err)
+        let made: VmFunction = VmFunction {
+            code: code_index,
+            argcount: argcount,
+            posonly: posonly,
+            kwonly: kwonly,
+            flags: flags,
+            native: -1,
+            self_bound: false,
+            self_value: unbound_value(),
+            class_index: -1,
+        }
+        let extra: FnExtra = FnExtra {
+            defaults: defaults,
+            kw_names: kw_names,
+            kw_values: kw_values,
+            free_cells: free_cells,
+        }
+        let value: Value = self.push_function(made, extra)?
+        Ok(Some(value))
+
+    fn native_build_class(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len < 3
+            self.fail_with(PyException.TypeError, "build_class")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        let code_index: i64 = match self.read_i64(args.get(0))
+            Ok(n) => n
+            Err(exc) =>
+                self.raise_or_fail(fi, exc)?
+                return Ok(None)
+        let shown: String = match self.require_text(args.get(1))
+            Ok(text) => string_from(text)
+            Err(exc) =>
+                self.raise_or_fail(fi, exc)?
+                return Ok(None)
+        let nbases: i64 = match self.read_i64(args.get(2))
+            Ok(n) => n
+            Err(exc) =>
+                self.raise_or_fail(fi, exc)?
+                return Ok(None)
+        if not self.namespaces.push(Vm.attrs_new())
+            return Err(VmError.Python(PyException.MemoryError))
+        let ns: i64 = self.namespaces.len() - 1
+        self.next_ns = ns
+        let no_args: Vec<Value> = vec_new<Value>()
+        let no_frees: Vec<i64> = vec_new<i64>()
+        match self.call_code(code_index, @no_args, @no_frees)
+            Ok(body_out) =>
+                match body_out
+                    None => return Ok(None)
+                    Some(_) => pass
+            Err(failure) =>
+                if self.pending_set
+                    self.raise_or_fail(fi, PyException.RuntimeError)?
+                    return Ok(None)
+                return Err(failure)
+        let attrs: Attrs = Vm.attrs_copy(self.namespaces.get_ptr(ns))?
+        var parent: i64 = -1
+        if nbases >= 1 and args.len > 3
+            match self.type_handle_index(args.get(3))
+                Some(base) => parent = base
+                None => pass
+        if not self.tys.push(TyRec {
+            name: shown,
+            kind: TyKind.Class,
+            parent: parent,
+            attrs: attrs,
+        })
+            return Err(VmError.Python(PyException.MemoryError))
+        let index: i64 = self.tys.len() - 1
+        Ok(Some(Value.handle(obj_id(index as u32, ObjKind.Type))))
+
+    fn native_import(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len != 3
+            self.fail_with(PyException.TypeError, "import")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        let module: StrView = match self.require_text(args.get(0))
+            Ok(text) => text
+            Err(exc) =>
+                self.raise_or_fail(fi, exc)?
+                return Ok(None)
+        if module.eq("sys")
+            match self.module_named("sys")
+                Some(index) => return Ok(Some(Value.handle(obj_id(index as u32, ObjKind.Type))))
+                None => pass
+        var message: String = string_new()
+        format_into(@&message, "No module named '{module}'")
+        self.fail_named(PyException.RuntimeError, "ModuleNotFoundError", message.as_view())
+        self.raise_or_fail(fi, PyException.RuntimeError)?
+        Ok(None)
+
+    fn native_keywords(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len < 2
+            self.fail_with(PyException.TypeError, "call")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        let npos: i64 = match self.read_i64(args.get(0))
+            Ok(n) => n
+            Err(exc) =>
+                self.raise_or_fail(fi, exc)?
+                return Ok(None)
+        let callable: Value = args.get(1)
+        if npos < 0 or 2 + npos > args.len
+            self.fail_with(PyException.TypeError, "call")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        var positionals: Vec<Value> = vec_new<Value>()
+        var pos_i: i64 = 0
+        while pos_i < npos
+            let item: Value = args.get(2 + pos_i)
+            match self.star_inner(item)
+                Some(inner) =>
+                    match iter_values(@&self.values, inner)
+                        Ok(parts) =>
+                            var part_i: i64 = 0
+                            while part_i < parts.len
+                                if not positionals.push(parts.get(part_i))
+                                    return Err(VmError.Python(PyException.MemoryError))
+                                part_i += 1
+                        Err(error) =>
+                            self.fail_object(error, "object is not iterable")
+                            self.raise_or_fail(fi, py_object(error))?
+                            return Ok(None)
+                None =>
+                    if not positionals.push(item)
+                        return Err(VmError.Python(PyException.MemoryError))
+            pos_i += 1
+        match callable.as_obj_id()
+            Some(id) =>
+                if id.kind() == ObjKind.Type
+                    self.call_type(fi, id.index() as i64, @positionals)?
+                    return Ok(None)
+                if id.kind() == ObjKind.Function
+                    let fn_index: i64 = id.index() as i64
+                    return self.keyword_function(fi, fn_index, @positionals, args, 2 + npos)
+            None => pass
+        self.fail_with(PyException.TypeError, "object is not callable")
+        self.raise_or_fail(fi, PyException.TypeError)?
+        Ok(None)
+
+    fn keyword_function(self: @&Vm, fi: i64, fn_index: i64, positionals: [Value],
+                        args: [Value], kw_at: i64) -> Result<Option<Value>, VmError>
+        if fn_index < 0 or fn_index >= self.functions.len()
+            return Err(VmError.InvalidFunction(fn_index))
+        let entry: VmFunction = self.functions.get(fn_index)
+        if entry.native >= 0
+            return self.exec_native(fi, fn_index, positionals)
+        let need: i64 = entry.argcount
+        var slots: Vec<LocalSlot> = vec_new<LocalSlot>()
+        var slot_i: i64 = 0
+        while slot_i < need
+            if not slots.push(LocalSlot.Unbound)
+                return Err(VmError.Python(PyException.MemoryError))
+            slot_i += 1
+        var cursor: i64 = 0
+        if entry.self_bound and not entry.self_value.is_unbound()
+            if need == 0
+                self.fail_with(PyException.TypeError, "too many positional arguments")
+                self.raise_or_fail(fi, PyException.TypeError)?
+                return Ok(None)
+            slots.set(0, LocalSlot.Bound(entry.self_value))
+            cursor = 1
+        var pos_i: i64 = 0
+        while pos_i < positionals.len
+            if cursor < need
+                match slots.get(cursor)
+                    LocalSlot.Bound(_) =>
+                        self.fail_with(PyException.TypeError, "got multiple values for argument")
+                        self.raise_or_fail(fi, PyException.TypeError)?
+                        return Ok(None)
+                    Unbound => slots.set(cursor, LocalSlot.Bound(positionals.get(pos_i)))
+                cursor += 1
+            else
+                self.fail_with(PyException.TypeError, "too many positional arguments")
+                self.raise_or_fail(fi, PyException.TypeError)?
+                return Ok(None)
+            pos_i += 1
+        var pair_at: i64 = kw_at
+        while pair_at + 1 < args.len
+            let kw_name: StrView = match self.require_text(args.get(pair_at))
+                Ok(text) => text
+                Err(exc) =>
+                    self.raise_or_fail(fi, exc)?
+                    return Ok(None)
+            let kw_value: Value = args.get(pair_at + 1)
+            if kw_name.len == 0
+                self.fail_with(PyException.TypeError, "unsupported **argument")
+                self.raise_or_fail(fi, PyException.TypeError)?
+                return Ok(None)
+            match self.param_index(entry.code, kw_name, need)
+                Some(at) =>
+                    match slots.get(at)
+                        LocalSlot.Bound(_) =>
+                            self.fail_with(PyException.TypeError, "got multiple values for argument")
+                            self.raise_or_fail(fi, PyException.TypeError)?
+                            return Ok(None)
+                        Unbound => slots.set(at, LocalSlot.Bound(kw_value))
+                None =>
+                    self.fail_with(PyException.TypeError, "unexpected keyword argument")
+                    self.raise_or_fail(fi, PyException.TypeError)?
+                    return Ok(None)
+            pair_at += 2
+        let defaults: Vec<Value> = self.copy_defaults(fn_index)?
+        let ndef: i64 = defaults.len
+        var fill_i: i64 = 0
+        while fill_i < need
+            match slots.get(fill_i)
+                LocalSlot.Bound(_) => pass
+                Unbound =>
+                    let def_at: i64 = fill_i - (need - ndef)
+                    if def_at < 0 or def_at >= ndef
+                        self.fail_with(PyException.TypeError, "missing required argument")
+                        self.raise_or_fail(fi, PyException.TypeError)?
+                        return Ok(None)
+                    slots.set(fill_i, LocalSlot.Bound(defaults.get(def_at)))
+            fill_i += 1
+        var prepared: Vec<Value> = vec_new<Value>()
+        var out_i: i64 = 0
+        while out_i < need
+            match slots.get(out_i)
+                LocalSlot.Bound(value) =>
+                    if not prepared.push(value)
+                        return Err(VmError.Python(PyException.MemoryError))
+                Unbound =>
+                    self.fail_with(PyException.TypeError, "missing required argument")
+                    self.raise_or_fail(fi, PyException.TypeError)?
+                    return Ok(None)
+            out_i += 1
+        let frees: Vec<i64> = self.copy_free_ids(fn_index)?
+        self.call_code(entry.code, @prepared, @frees)
+
+    fn param_index(self: @&Vm, code_index: i64, name: StrView, argcount: i64) -> Option<i64>
+        if code_index < 0 or code_index >= self.codes.len()
+            return None
+        var name_i: i64 = 0
+        let code: *Code = self.codes.get_ptr(code_index)
+        let n: i64 = code.varnames.len()
+        while name_i < n and name_i < argcount
+            let param_name: StrView = code.varnames.get(name_i)
+            if param_name.eq(name)
+                return Some(name_i)
+            name_i += 1
+        None
+
+    fn native_build_seq(self: @&Vm, fi: i64, args: [Value], kind: ObjKind) -> Result<Option<Value>, VmError>
+        var items: Vec<Value> = vec_new<Value>()
+        var item_i: i64 = 0
+        while item_i < args.len
+            let item: Value = args.get(item_i)
+            match self.star_inner(item)
+                Some(inner) =>
+                    match iter_values(@&self.values, inner)
+                        Ok(parts) =>
+                            var part_i: i64 = 0
+                            while part_i < parts.len
+                                if not items.push(parts.get(part_i))
+                                    return Err(VmError.Python(PyException.MemoryError))
+                                part_i += 1
+                        Err(error) =>
+                            self.fail_object(error, "object is not iterable")
+                            self.raise_or_fail(fi, py_object(error))?
+                            return Ok(None)
+                None =>
+                    if not items.push(item)
+                        return Err(VmError.Python(PyException.MemoryError))
+            item_i += 1
+        match self.store_kind_py(kind, items)
+            Ok(value) => Ok(Some(value))
+            Err(exc) =>
+                self.raise_or_fail(fi, exc)?
+                Ok(None)
+
+    fn native_build_dict(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len % 2 != 0
+            self.fail_with(PyException.TypeError, "dict build")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        var current: Value = match self.store_dict_py(vec_new<DictEntry>())
+            Ok(value) => value
+            Err(exc) =>
+                self.raise_or_fail(fi, exc)?
+                return Ok(None)
+        var pair_i: i64 = 0
+        while pair_i < args.len
+            let key: Value = args.get(pair_i)
+            let value: Value = args.get(pair_i + 1)
+            match self.star_inner(key)
+                Some(inner) =>
+                    match dict_entries(@&self.values, inner)
+                        Ok(entries) =>
+                            var ent_i: i64 = 0
+                            while ent_i < entries.len
+                                let entry: DictEntry = entries.get(ent_i)
+                                match dict_insert(@&self.values, current, entry.key, entry.value)
+                                    Ok(next) => current = next
+                                    Err(error) =>
+                                        self.fail_object(error, "dict update")
+                                        self.raise_or_fail(fi, py_object(error))?
+                                        return Ok(None)
+                                ent_i += 1
+                        Err(error) =>
+                            self.fail_object(error, "object is not a mapping")
+                            self.raise_or_fail(fi, py_object(error))?
+                            return Ok(None)
+                None =>
+                    match dict_insert(@&self.values, current, key, value)
+                        Ok(next) => current = next
+                        Err(error) =>
+                            self.fail_object(error, "dict key")
+                            self.raise_or_fail(fi, py_object(error))?
+                            return Ok(None)
+            pair_i += 2
+        Ok(Some(current))
+
+    fn native_build_slice(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len != 3
+            self.fail_with(PyException.TypeError, "slice")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        let marker: Value = self.none_value()?
+        let index: i64 = match marker.as_obj_id()
+            Some(id) => id.index() as i64
+            None => return Err(VmError.BadOperand(0))
+        if not self.slices.push(SliceRec {
+            index: index,
+            lower: args.get(0),
+            upper: args.get(1),
+            step: args.get(2),
+        })
+            return Err(VmError.Python(PyException.MemoryError))
+        Ok(Some(marker))
+
+    fn native_star(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len != 1
+            self.fail_with(PyException.TypeError, "star")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        let marker: Value = self.none_value()?
+        let index: i64 = match marker.as_obj_id()
+            Some(id) => id.index() as i64
+            None => return Err(VmError.BadOperand(0))
+        if not self.stars.push(StarRec { index: index, inner: args.get(0) })
+            return Err(VmError.Python(PyException.MemoryError))
+        Ok(Some(marker))
+
+    fn native_collect(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len != 2
+            self.fail_with(PyException.TypeError, "collect")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        let collection: Value = args.get(0)
+        let item: Value = args.get(1)
+        if self.kind_is(collection, ObjKind.List)
+            match list_append(@&self.values, collection, item)
+                Ok(value) => return Ok(Some(value))
+                Err(error) =>
+                    self.fail_object(error, "collect")
+                    self.raise_or_fail(fi, py_object(error))?
+                    return Ok(None)
+        if self.kind_is(collection, ObjKind.Set)
+            match set_add(@&self.values, collection, item)
+                Ok(value) => return Ok(Some(value))
+                Err(error) =>
+                    self.fail_object(error, "collect")
+                    self.raise_or_fail(fi, py_object(error))?
+                    return Ok(None)
+        self.fail_with(PyException.TypeError, "collect")
+        self.raise_or_fail(fi, PyException.TypeError)?
+        Ok(None)
+
+    fn native_collect_pair(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len != 3
+            self.fail_with(PyException.TypeError, "collect")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        match dict_insert(@&self.values, args.get(0), args.get(1), args.get(2))
+            Ok(value) => Ok(Some(value))
+            Err(error) =>
+                self.fail_object(error, "dict key")
+                self.raise_or_fail(fi, py_object(error))?
+                Ok(None)
+
+    fn native_generator(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len != 2
+            self.fail_with(PyException.TypeError, "generator")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        let code_index: i64 = match self.read_i64(args.get(0))
+            Ok(n) => n
+            Err(exc) =>
+                self.raise_or_fail(fi, exc)?
+                return Ok(None)
+        let frees: Vec<i64> = match self.capture_frees(fi, code_index)
+            Ok(found) => found
+            Err(capture_err) =>
+                match capture_err
+                    Python(caught) =>
+                        self.raise_or_fail(fi, caught)?
+                        return Ok(None)
+                    _ => return Err(capture_err)
+        var argv: Vec<Value> = vec_new<Value>()
+        if not argv.push(args.get(1))
+            return Err(VmError.Python(PyException.MemoryError))
+        self.call_code(code_index, @argv, @frees)
+
+    fn native_getitem(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len != 2
+            self.fail_with(PyException.TypeError, "getitem")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        match self.subscript(args.get(0), args.get(1))
+            Ok(value) => Ok(Some(value))
+            Err(exc) =>
+                self.raise_or_fail(fi, exc)?
+                Ok(None)
+
+    fn subscript(self: @&Vm, object: Value, key: Value) -> Result<Value, PyException>
+        match self.slice_at(key)
+            Some(at) => self.slice_get(object, at)
+            None => self.index_get(object, key)
+
+    fn slice_get(self: @&Vm, object: Value, at: i64) -> Result<Value, PyException>
+        let rec: SliceRec = self.slices.get(at)
+        let start: Option<i64> = self.optional_index(rec.lower)?
+        let stop: Option<i64> = self.optional_index(rec.upper)?
+        let step_bound: Option<i64> = self.optional_index(rec.step)?
+        let step: i64 = match step_bound
+            Some(n) => n
+            None => 1
+        if step == 0
+            self.fail_with(PyException.ValueError, "slice step cannot be zero")
+            return Err(PyException.ValueError)
+        if self.kind_is(object, ObjKind.List)
+            return match list_slice(@&self.values, object, start, stop, step)
+                Ok(value) => Ok(value)
+                Err(error) =>
+                    self.fail_object(error, "list index out of range")
+                    Err(py_object(error))
+        if self.kind_is(object, ObjKind.Tuple)
+            return match tuple_slice(@&self.values, object, start, stop, step)
+                Ok(value) => Ok(value)
+                Err(error) =>
+                    self.fail_object(error, "tuple index out of range")
+                    Err(py_object(error))
+        if self.kind_is(object, ObjKind.Str)
+            return match str_slice(@&self.values, object, start, stop, step)
+                Ok(value) => Ok(value)
+                Err(error) =>
+                    self.fail_object(error, "string index out of range")
+                    Err(py_object(error))
+        self.fail_with(PyException.TypeError, "object is not subscriptable")
+        Err(PyException.TypeError)
+
+    fn index_get(self: @&Vm, object: Value, key: Value) -> Result<Value, PyException>
+        if self.kind_is(object, ObjKind.List)
+            let index: i64 = self.read_i64(key)?
+            let items: Vec<Value> = match list_items(@&self.values, object)
+                Ok(found) => found
+                Err(error) =>
+                    self.fail_object(error, "list index out of range")
+                    return Err(py_object(error))
+            match normalize_index(items.len, index)
+                Ok(at) => return Ok(items.get(at))
+                Err(error) =>
+                    self.fail_object(error, "list index out of range")
+                    return Err(py_object(error))
+        if self.kind_is(object, ObjKind.Tuple)
+            let index: i64 = self.read_i64(key)?
+            let items: Vec<Value> = match tuple_items(@&self.values, object)
+                Ok(found) => found
+                Err(error) =>
+                    self.fail_object(error, "tuple index out of range")
+                    return Err(py_object(error))
+            match normalize_index(items.len, index)
+                Ok(at) => return Ok(items.get(at))
+                Err(error) =>
+                    self.fail_object(error, "tuple index out of range")
+                    return Err(py_object(error))
+        if self.kind_is(object, ObjKind.Str)
+            let index: i64 = self.read_i64(key)?
+            return match str_index(@&self.values, object, index)
+                Ok(value) => Ok(value)
+                Err(error) =>
+                    self.fail_object(error, "string index out of range")
+                    Err(py_object(error))
+        if self.kind_is(object, ObjKind.Dict)
+            return match dict_lookup(@&self.values, object, key)
+                Ok(value) => Ok(value)
+                Err(error) =>
+                    self.fail_object(error, "key")
+                    Err(py_object(error))
+        self.fail_with(PyException.TypeError, "object is not subscriptable")
+        Err(PyException.TypeError)
+
+    fn optional_index(self: @&Vm, value: Value) -> Result<Option<i64>, PyException>
+        if self.is_none(value)
+            return Ok(None)
+        match self.read_i64(value)
+            Ok(n) => Ok(Some(n))
+            Err(exc) => Err(exc)
+
+    fn native_setitem(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len != 3
+            self.fail_with(PyException.TypeError, "setitem")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        let object: Value = args.get(0)
+        let key: Value = args.get(1)
+        let value: Value = args.get(2)
+        if self.kind_is(object, ObjKind.Dict)
+            match dict_insert(@&self.values, object, key, value)
+                Ok(next) =>
+                    if not self.values.transplant(object, next)
+                        return Err(VmError.Python(PyException.MemoryError))
+                    let blank: Value = self.none_value()?
+                    return Ok(Some(blank))
+                Err(error) =>
+                    self.fail_object(error, "dict key")
+                    self.raise_or_fail(fi, py_object(error))?
+                    return Ok(None)
+        if self.kind_is(object, ObjKind.List)
+            let index: i64 = match self.read_i64(key)
+                Ok(n) => n
+                Err(exc) =>
+                    self.raise_or_fail(fi, exc)?
+                    return Ok(None)
+            let items_result: Result<Vec<Value>, ObjectError> = list_items(@&self.values, object)
+            var items: Vec<Value> = match items_result
+                Ok(found) => found
+                Err(error) =>
+                    self.fail_object(error, "list index out of range")
+                    self.raise_or_fail(fi, py_object(error))?
+                    return Ok(None)
+            let at: i64 = match normalize_index(items.len, index)
+                Ok(found) => found
+                Err(error) =>
+                    self.fail_object(error, "list assignment index out of range")
+                    self.raise_or_fail(fi, py_object(error))?
+                    return Ok(None)
+            items.set(at, value)
+            match self.store_list_py(items)
+                Ok(next) =>
+                    if not self.values.transplant(object, next)
+                        return Err(VmError.Python(PyException.MemoryError))
+                    let blank: Value = self.none_value()?
+                    return Ok(Some(blank))
+                Err(exc) =>
+                    self.raise_or_fail(fi, exc)?
+                    return Ok(None)
+        self.fail_with(PyException.TypeError, "object does not support item assignment")
+        self.raise_or_fail(fi, PyException.TypeError)?
+        Ok(None)
+
+    fn native_append(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len != 2
+            self.fail_with(PyException.TypeError, "append")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        match list_append(@&self.values, args.get(0), args.get(1))
+            Ok(next) =>
+                if not self.values.transplant(args.get(0), next)
+                    return Err(VmError.Python(PyException.MemoryError))
+                let blank: Value = self.none_value()?
+                Ok(Some(blank))
+            Err(error) =>
+                self.fail_object(error, "append")
+                self.raise_or_fail(fi, py_object(error))?
+                Ok(None)
+
+    fn native_raise(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len != 1
+            self.fail_with(PyException.TypeError, "raise")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        let exc: Value = args.get(0)
+        if self.is_none(exc)
+            if self.raised_name.len() == 0
+                self.fail_with(PyException.RuntimeError, "No active exception to reraise")
+            else
+                let shown: String = string_from(self.raised_name.as_view())
+                let message: String = string_from(self.raised_message.as_view())
+                self.place_pending(PyException.RuntimeError, shown.as_view(), message)
+            self.raise_or_fail(fi, PyException.RuntimeError)?
+            return Ok(None)
+        if self.adopt_raised(exc)
+            self.raise_or_fail(fi, PyException.RuntimeError)?
+            return Ok(None)
+        match self.type_handle_index(exc)
+            Some(ty) =>
+                match self.make_instance(ty, string_from(""))
+                    Ok(inst) =>
+                        if self.adopt_raised(inst)
+                            self.raise_or_fail(fi, PyException.RuntimeError)?
+                            return Ok(None)
+                    Err(failure) => return Err(failure)
+            None => pass
+        self.fail_with(PyException.TypeError, "exceptions must derive from BaseException")
+        self.raise_or_fail(fi, PyException.TypeError)?
+        Ok(None)
+
+    fn adopt_raised(self: @&Vm, value: Value) -> bool
+        let inst: i64 = self.inst_index(value)
+        if inst < 0
+            return false
+        let ty: i64 = self.insts.get_ptr(inst).ty
+        if ty < 0 or ty >= self.tys.len()
+            return false
+        self.raised_name = string_from(self.tys.get_ptr(ty).name.as_view())
+        self.raised_message = string_from(self.insts.get_ptr(inst).message.as_view())
+        self.pending = value
+        self.pending_set = true
+        true
+
+    fn native_except(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len != 2
+            self.fail_with(PyException.TypeError, "except")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        let hit: bool = self.except_hits(args.get(0), args.get(1))
+        let value: Value = self.bool_value(hit)?
+        Ok(Some(value))
+
+    fn except_hits(self: @&Vm, exc: Value, spec: Value) -> bool
+        if self.is_none(spec)
+            return true
+        if self.kind_is(spec, ObjKind.Tuple)
+            match tuple_items(@&self.values, spec)
+                Ok(items) =>
+                    var item_i: i64 = 0
+                    while item_i < items.len
+                        if self.except_hits(exc, items.get(item_i))
+                            return true
+                        item_i += 1
+                    false
+                Err(_) => false
+        else
+            self.type_matches(exc, spec)
+
+    fn type_matches(self: @&Vm, exc: Value, spec: Value) -> bool
+        let wanted: i64 = match self.type_handle_index(spec)
+            Some(index) => index
+            None => return false
+        let inst: i64 = self.inst_index(exc)
+        if inst < 0
+            return false
+        var at: i64 = self.insts.get_ptr(inst).ty
+        var guard: i64 = 0
+        while at >= 0 and guard < 64
+            if at == wanted
+                return true
+            if at >= self.tys.len()
+                return false
+            at = self.tys.get_ptr(at).parent
+            guard += 1
+        false
+
+    fn native_iter(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len != 1
+            self.fail_with(PyException.TypeError, "iter")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        match self.make_iterator(args.get(0))
+            Ok(value) => Ok(Some(value))
+            Err(exc) =>
+                self.fail_with(exc, "object is not iterable")
+                self.raise_or_fail(fi, exc)?
+                Ok(None)
+
+    fn native_unary(self: @&Vm, fi: i64, args: [Value], which: Native) -> Result<Option<Value>, VmError>
+        if args.len != 1
+            self.fail_with(PyException.TypeError, "unary")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        match self.apply_unary(which, args.get(0))
+            Ok(value) => Ok(Some(value))
+            Err(exc) =>
+                self.raise_or_fail(fi, exc)?
+                Ok(None)
+
+    fn apply_unary(self: @&Vm, which: Native, value: Value) -> Result<Value, PyException>
+        match which
+            UnaryNeg => self.from_value(value.neg(@&self.values))
+            UnaryPos =>
+                if is_int_value(value) or is_float_value(value)
+                    return Ok(value)
+                self.fail_with(PyException.TypeError, "bad operand type for unary +")
+                Err(PyException.TypeError)
+            Invert =>
+                match self.number_bigint(value)
+                    Some(number) => self.from_value(self.values.big_int(number.bit_not()))
+                    None =>
+                        self.fail_with(PyException.TypeError, "bad operand type for unary ~")
+                        Err(PyException.TypeError)
+            Print | Len | Range | Sorted | Sum | Repr | MakeFunction | BuildClass | Import | CallKeywords | BuildList | BuildTuple | BuildSet | BuildDict | BuildSlice | Collect | CollectPair | BuildGenerator | GetItem | SetItem | Raise | ExceptMatch | Reraise | Star | GetIter | Exit | Append | DeleteName | DeleteItem =>
+                Err(PyException.TypeError)
+
+    fn native_exit(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        var code: i32 = 0
+        if args.len >= 1
+            match self.read_i64(args.get(0))
+                Ok(n) => code = n as i32
+                Err(_) =>
+                    self.pending_set = false
+                    code = 1
+        self.halted = true
+        self.halt_code = code
+        let blank: Value = self.none_value()?
+        Ok(Some(blank))
+
+    fn native_delete_name(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len != 1
+            self.fail_with(PyException.TypeError, "delete")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        let name: StrView = match self.require_text(args.get(0))
+            Ok(text) => text
+            Err(exc) =>
+                self.raise_or_fail(fi, exc)?
+                return Ok(None)
+        if not self.unbind_name(fi, name)
+            var message: String = string_new()
+            format_into(@&message, "name '{name}' is not defined")
+            self.fail_owned(PyException.NameError, message)
+            self.raise_or_fail(fi, PyException.NameError)?
+            return Ok(None)
+        let blank: Value = self.none_value()?
+        Ok(Some(blank))
+
+    fn unbind_name(self: @&Vm, fi: i64, name: StrView) -> bool
+        var found: bool = false
+        if fi >= 0 and fi < self.frames.len()
+            let code_index: i64 = self.frames.get_ptr(fi).code
+            if code_index >= 0 and code_index < self.codes.len()
+                let code: *Code = self.codes.get_ptr(code_index)
+                let nvars: i64 = code.varnames.len()
+                var var_i: i64 = 0
+                while var_i < nvars
+                    let var_name: StrView = code.varnames.get(var_i)
+                    if var_name.eq(name)
+                        match self.frames.get_ptr(fi).localsplus.get(var_i)
+                            LocalSlot.Bound(_) =>
+                                self.frames.get_ptr(fi).localsplus.set(var_i, LocalSlot.Unbound)
+                                found = true
+                            Unbound => pass
+                    var_i += 1
+                let ncells: i64 = code.cellvars.len()
+                var cell_i: i64 = 0
+                while cell_i < ncells
+                    let cell_name: StrView = code.cellvars.get(cell_i)
+                    if cell_name.eq(name)
+                        match self.slot_cell_id(fi, nvars + cell_i)
+                            Some(cell) =>
+                                if cell >= 0 and cell < self.cells.len()
+                                    self.cells.set(cell, LocalSlot.Unbound)
+                                    found = true
+                            None => pass
+                    cell_i += 1
+            let ns: i64 = self.frames.get_ptr(fi).ns
+            if ns >= 0 and ns < self.namespaces.len()
+                if Vm.attrs_remove(self.namespaces.get_ptr(ns), name)
+                    found = true
+        if self.unbind_global(name)
+            found = true
+        found
+
+    fn unbind_global(self: @&Vm, name: StrView) -> bool
+        var glob_i: i64 = 0
+        while glob_i < self.globals.len()
+            if self.globals.get(glob_i).name.eq(name)
+                self.globals.remove_at(glob_i)
+                return true
+            glob_i += 1
+        false
+
+    fn native_delete_item(self: @&Vm, fi: i64, args: [Value]) -> Result<Option<Value>, VmError>
+        if args.len != 2
+            self.fail_with(PyException.TypeError, "delete")
+            self.raise_or_fail(fi, PyException.TypeError)?
+            return Ok(None)
+        let object: Value = args.get(0)
+        let key: Value = args.get(1)
+        if self.kind_is(object, ObjKind.Dict)
+            match dict_delete(@&self.values, object, key)
+                Ok(removed) =>
+                    if not self.values.transplant(object, removed.dict)
+                        return Err(VmError.Python(PyException.MemoryError))
+                    let blank: Value = self.none_value()?
+                    return Ok(Some(blank))
+                Err(error) =>
+                    self.fail_object(error, "key")
+                    self.raise_or_fail(fi, py_object(error))?
+                    return Ok(None)
+        self.fail_with(PyException.TypeError, "object does not support item deletion")
+        self.raise_or_fail(fi, PyException.TypeError)?
+        Ok(None)
+
+    fn slice_at(self: @Vm, key: Value) -> Option<i64>
+        match key.as_obj_id()
+            Some(id) =>
+                if id.kind() != ObjKind.NoneType
+                    return None
+                let marker: i64 = id.index() as i64
+                var slice_i: i64 = 0
+                while slice_i < self.slices.len()
+                    if self.slices.get(slice_i).index == marker
+                        return Some(slice_i)
+                    slice_i += 1
+                None
+            None => None
+
+    fn star_inner(self: @Vm, value: Value) -> Option<Value>
+        match value.as_obj_id()
+            Some(id) =>
+                if id.kind() != ObjKind.NoneType
+                    return None
+                let marker: i64 = id.index() as i64
+                var star_i: i64 = 0
+                while star_i < self.stars.len()
+                    if self.stars.get(star_i).index == marker
+                        return Some(self.stars.get(star_i).inner)
+                    star_i += 1
+                None
+            None => None
+
+    fn fail_object(self: @&Vm, error: ObjectError, index_message: StrView)
+        match error
+            IndexError => self.fail_with(PyException.IndexError, index_message)
+            KeyError => self.fail_with(PyException.KeyError, index_message)
+            BadValue => self.fail_with(PyException.ValueError, "slice step cannot be zero")
+            Unhashable => self.fail_with(PyException.TypeError, "unhashable type")
+            AttributeError => self.fail_with(PyException.AttributeError, "")
+            OutOfMemory => self.fail_with(PyException.MemoryError, "")
+            TypeError => self.fail_with(PyException.TypeError, index_message)
+
+    fn attrs_remove(attrs: @&Attrs, name: StrView) -> bool
+        var attr_i: i64 = 0
+        while attr_i < attrs.names.len()
+            if attrs.names.get_ptr(attr_i).as_view().eq(name)
+                attrs.names.remove_at(attr_i)
+                attrs.values.remove_at(attr_i)
+                return true
+            attr_i += 1
+        false
+
+    fn store_text_py(self: @&Vm, text: StrView) -> Result<Value, PyException>
+        match store_string(@&self.values, text)
+            Ok(value) => Ok(value)
+            Err(_) => Err(PyException.MemoryError)
+
+    fn store_list_py(self: @&Vm, items: Vec<Value>) -> Result<Value, PyException>
+        match store_list(@&self.values, items)
+            Ok(value) => Ok(value)
+            Err(_) => Err(PyException.MemoryError)
+
+    fn store_dict_py(self: @&Vm, entries: Vec<DictEntry>) -> Result<Value, PyException>
+        match store_dict(@&self.values, entries)
+            Ok(value) => Ok(value)
+            Err(_) => Err(PyException.MemoryError)
+
+    fn store_tuple_vm(self: @&Vm, items: Vec<Value>) -> Result<Value, VmError>
+        match store_tuple(@&self.values, items)
+            Ok(value) => Ok(value)
+            Err(_) => Err(VmError.Python(PyException.MemoryError))
+
+    fn store_kind_py(self: @&Vm, kind: ObjKind, items: Vec<Value>) -> Result<Value, PyException>
+        match kind
+            List => self.store_list_py(items)
+            Tuple =>
+                match store_tuple(@&self.values, items)
+                    Ok(value) => Ok(value)
+                    Err(_) => Err(PyException.MemoryError)
+            Set =>
+                var current: Value = match store_set(@&self.values, vec_new<Value>())
+                    Ok(value) => value
+                    Err(_) => return Err(PyException.MemoryError)
+                var set_i: i64 = 0
+                while set_i < items.len
+                    match set_add(@&self.values, current, items.get(set_i))
+                        Ok(next) => current = next
+                        Err(_) => return Err(PyException.TypeError)
+                    set_i += 1
+                Ok(current)
+            Int | Float | Str | Bytes | Dict | Function | Type | Generator | NoneType | Bool =>
+                Err(PyException.TypeError)
+
 
 # ============================================================================
 # Free helpers
@@ -1097,6 +3830,71 @@ fn py_exception_of(error: ValueError) -> PyException
         OutOfMemory => PyException.MemoryError
         Unhashable => PyException.TypeError
         NotScalar => PyException.TypeError
+
+# The native tag stored on a function entry.
+fn native_code(which: Native) -> i64
+    match which
+        Print => 0
+        Len => 1
+        Range => 2
+        Sorted => 3
+        Sum => 4
+        Repr => 5
+        MakeFunction => 6
+        BuildClass => 7
+        Import => 8
+        CallKeywords => 9
+        BuildList => 10
+        BuildTuple => 11
+        BuildSet => 12
+        BuildDict => 13
+        BuildSlice => 14
+        Collect => 15
+        CollectPair => 16
+        BuildGenerator => 17
+        GetItem => 18
+        SetItem => 19
+        Raise => 20
+        ExceptMatch => 21
+        Reraise => 22
+        Star => 23
+        GetIter => 24
+        UnaryNeg => 25
+        Exit => 26
+        Append => 27
+        DeleteName => 28
+        DeleteItem => 29
+        UnaryPos => 30
+        Invert => 31
+
+# The message a builtin exception carries when the raiser gave none.
+fn default_message(exc: PyException) -> StrView
+    match exc
+        ZeroDivisionError => "division by zero"
+        RecursionError => "maximum recursion depth exceeded"
+        TypeError => ""
+        NameError => ""
+        UnboundLocalError => ""
+        AttributeError => ""
+        ValueError => ""
+        OverflowError => ""
+        MemoryError => ""
+        StopIteration => ""
+        RuntimeError => ""
+        IndexError => ""
+        KeyError => ""
+        AssertionError => ""
+
+# The Python exception an object-model failure becomes.
+fn py_object(error: ObjectError) -> PyException
+    match error
+        TypeError => PyException.TypeError
+        IndexError => PyException.IndexError
+        KeyError => PyException.KeyError
+        BadValue => PyException.ValueError
+        Unhashable => PyException.TypeError
+        AttributeError => PyException.AttributeError
+        OutOfMemory => PyException.MemoryError
 
 # Reverse a run of values in place.
 fn reverse_values(items: @&Vec<Value>)

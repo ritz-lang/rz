@@ -232,19 +232,22 @@ class Emitter:
 
     def node(self, expression: str) -> str:
         var = self.var("v")
-        inline = f"let {var}: NodeId = ast.add({expression})"
+        temp = self.var("n")
+        # add_in reads the local. add() would copy the 120-byte node here,
+        # and a builder that does that hundreds of times does not finish
+        # under clang -O2.
+        inline = f"let {temp}: Node = {expression}"
         if len(inline) + 4 <= 100 or " { " not in expression:
             self.line(inline)
-            return var
-        head, body = expression.split(" { ", 1)
-        fields = body[:-2].split(", ")
-        temp = self.var("n")
-        self.line(f"let {temp}: Node = {head} {{")
-        for index, field in enumerate(fields):
-            comma = "," if index + 1 < len(fields) else ""
-            self.line(f"    {field}{comma}")
-        self.line("}")
-        self.line(f"let {var}: NodeId = ast.add({temp})")
+        else:
+            head, body = expression.split(" { ", 1)
+            fields = body[:-2].split(", ")
+            self.line(f"let {temp}: Node = {head} {{")
+            for index, field in enumerate(fields):
+                comma = "," if index + 1 < len(fields) else ""
+                self.line(f"    {field}{comma}")
+            self.line("}")
+        self.line(f"let {var}: NodeId = ast.add_in(@{temp})")
         return var
 
     def maybe_seq(self, expression: str | None) -> str:
@@ -640,7 +643,8 @@ def support_module(fixtures: pathlib.Path, header: str) -> tuple[str, list[pathl
     for index, stem in enumerate(stems):
         dispatcher.append(f"    if at == {index}")
         dispatcher.append(f"        return build_{stem}(ast)")
-    dispatcher.append("    ast.add(Node.Pass)")
+    dispatcher.append("    let skipped: Node = Node.Pass")
+    dispatcher.append("    ast.add_in(@skipped)")
     text = header + "\n" + "\n".join(builders) + "\n" + "\n".join(dispatcher) + "\n"
     return text, [fixtures / f"{stem}.py" for stem in stems]
 

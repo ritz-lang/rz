@@ -1,0 +1,101 @@
+# run: compile one source and execute it on the VM.
+#
+# The code's text views point into the AST, so the parsed tree is declared
+# before the VM and outlives it.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.ast { NodeId }
+import lib.bytecode { Code }
+import lib.compile { compile }
+import lib.compiled { CompiledCode, CompiledModule }
+import lib.parse { Parsed, parse_source }
+import lib.symtable { SymTable, analyze }
+import lib.vm { Vm, VmError, vm_new }
+
+# How a source finished. `Done` is the process status. `Failed` is one line
+# for stderr, with no trailing newline: a syntax error, an uncaught
+# exception, or an internal failure.
+pub enum RunStop
+    Done(i32)
+    Failed(String)
+
+fn failed_line(prefix: StrView, detail: StrView) -> RunStop
+    var message: String = string_new()
+    format_into(@&message, "{prefix}{detail}")
+    RunStop.Failed(message)
+
+fn internal(detail: StrView) -> RunStop
+    failed_line("rythoz: internal error: ", detail)
+
+fn load_module(vm: @&Vm, compiled: @CompiledModule) -> Result<i64, StrView>
+    for ni in 0..compiled.nested_len()
+        let block: @CompiledCode = match compiled.nested_at(ni)
+            Some(found) => found
+            None => return Err("missing block")
+        let block_code: @Code = block.code()
+        let copy: Code = match block_code.cloned()
+            Some(code) => code
+            None => return Err("code copy")
+        match vm.add_code(copy)
+            Ok(_) => pass
+            Err(_) => return Err("code table")
+    let root_block: @CompiledCode = compiled.root()
+    let root_code: @Code = root_block.code()
+    let root_copy: Code = match root_code.cloned()
+        Some(copied) => copied
+        None => return Err("root copy")
+    match vm.add_code(root_copy)
+        Ok(index) => Ok(index)
+        Err(_) => Err("root table")
+
+fn stop_of(vm: @Vm, outcome: Result<i64, VmError>) -> RunStop
+    match outcome
+        Ok(code) => RunStop.Done(code as i32)
+        Err(stopped) =>
+            match stopped
+                Python(_) => RunStop.Failed(vm.exception_text())
+                NoCode(_) => internal("no code")
+                BadBytecode(_) => internal("bad bytecode")
+                BadOperand(_) => internal("bad operand")
+                InvalidFunction(_) => internal("invalid function")
+                InvalidIterator(_) => internal("invalid iterator")
+
+# Compile `source` and run it. `Done(0)` is a program that returns. A
+# `sys.exit` status is `Done` with that status. An uncaught exception is
+# `Failed` with `Name: message` (or the name alone when the message is empty).
+pub fn execute_source(source: StrView) -> RunStop
+    var parsed: Parsed = match parse_source(source)
+        Ok(tree) => tree
+        Err(parse_fault) =>
+            let detail: String = parse_fault.describe()
+            return failed_line("SyntaxError: ", detail.as_view())
+    let root_id: NodeId = parsed.root()
+    var table: SymTable = match analyze(parsed.ast_mut(), root_id)
+        Ok(symbols) => symbols
+        Err(sym_fault) =>
+            let detail: String = sym_fault.describe(parsed.ast())
+            return failed_line("SyntaxError: ", detail.as_view())
+    var compiled: CompiledModule = match compile(parsed.ast_mut(), @&table, root_id)
+        Ok(module) => module
+        Err(compile_fault) =>
+            let detail: String = compile_fault.describe(parsed.ast())
+            return failed_line("SyntaxError: ", detail.as_view())
+    var vm: Vm = vm_new()
+    let root_index: i64 = match load_module(@&vm, @compiled)
+        Ok(index) => index
+        Err(detail) => return internal(detail)
+    match vm.prepare()
+        Ok(_) => pass
+        Err(_) => return internal("prepare")
+    let outcome: Result<i64, VmError> = match vm.run(root_index)
+        Ok(_) =>
+            if vm.halted()
+                Ok(vm.halt_code() as i64)
+            else
+                Ok(0)
+        Err(stopped) => Err(stopped)
+    stop_of(@vm, outcome)
