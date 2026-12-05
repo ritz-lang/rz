@@ -1,0 +1,498 @@
+# cmd_merge: `deckard merge <rev>` and `deckard merge --abort`.
+#
+# A revision HEAD already contains is up to date. One that contains HEAD is
+# a fast-forward: the worktree, the index and the branch move to it. Any
+# other is merged three ways (lib.merge.commits). A clean merge is
+# committed with HEAD and the revision as parents and checked out as a
+# fast-forward to that commit would be. A merge that conflicts leaves HEAD
+# where it is: the worktree gets every merged file, each conflicted file
+# with its markers, and the index gets stages 1-3 for each conflict, with
+# MERGE_HEAD, MERGE_MSG, MERGE_MODE and AUTO_MERGE recording the merge for
+# the commit that concludes it, or for `--abort`. The reflogs, the state
+# files and the lines printed are git's.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { is_file, unlink, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.checkout { CheckoutEntry }
+import lib.config { ConfigError, ConfigSet }
+import lib.index { Index, IndexEntry, index_entry_new, index_new }
+import lib.merge.base { MergeBaseError, merge_bases }
+import lib.merge.commits { CommitMergeError, merge_commits }
+import lib.merge.content { Labels, Outcome, PathOutcome, ResolvedMerge }
+import lib.object.commit { CommitFields }
+import lib.object.id { ObjectId }
+import lib.object.object { ObjectKind }
+import lib.object.tree { FileMode }
+import lib.odb.store { OdbError }
+import lib.refs { HeadValue, ReflogEntry }
+import lib.refs.error { RefError }
+import lib.tree_build { CommitIds, TreeError, build_tree, create_commit }
+import lib.worktree_stat { join }
+
+import src.cmd_checkout { CheckoutCmdError, move_files, move_to, reset_merge }
+import src.cmd_repo {
+    CtxError,
+    RepoContext,
+    abbreviate,
+    load_user_config,
+    open_context,
+    short_ref_name,
+}
+import src.ident { IdentError, IdentRole, Identity }
+import src.objects { DbError, Repo, open_repo }
+
+const HEAD_NAME: StrView = "HEAD"
+const HEADS_PREFIX: StrView = "refs/heads/"
+const ORIG_HEAD_FILE: StrView = "ORIG_HEAD"
+const MERGE_HEAD_FILE: StrView = "MERGE_HEAD"
+const MERGE_MSG_FILE: StrView = "MERGE_MSG"
+const MERGE_MODE_FILE: StrView = "MERGE_MODE"
+const AUTO_MERGE_FILE: StrView = "AUTO_MERGE"
+const STRATEGY_LINE: StrView = "Merge made by the 'ort' strategy."
+const UP_TO_DATE: StrView = "Already up to date.\n"
+const RESET_LINE: StrView = "reset: moving to HEAD"
+const FAILED_LINE: StrView = "Automatic merge failed; fix conflicts and then commit the result.\n"
+const INDEX_VERSION: u32 = 2
+const SUMMARY_ABBREV: i64 = 7
+const OURS_STAGE: u8 = 2
+const THEIRS_STAGE: u8 = 3
+
+# Why `merge` did not merge.
+pub enum MergeCmdError
+    Ctx(CtxError)                   # the repository could not be opened
+    Db(DbError)                     # an object could not be read
+    Odb(OdbError)                   # a conflicted file's blob could not be written
+    Ref(RefError)                   # a ref could not be read or moved
+    Config(ConfigError)             # the identity config could not be read
+    Ident(IdentError)               # the author or committer is unknown
+    Base(MergeBaseError)            # the merge base could not be found
+    Merge(CommitMergeError)         # the two commits could not be merged
+    Commit(TreeError)               # a merge commit or tree could not be written
+    Move(CheckoutCmdError)          # the worktree could not move to the result
+    State(String, Errno)            # a `.git` state file could not be written
+    BadMode(String, u32)            # the merge staged a mode no tree can hold
+    NotMergeable(String)            # the revision names no commit
+    Unborn                          # HEAD names a branch with no commit
+    MergeInProgress                 # MERGE_HEAD exists: a merge is unfinished
+    NoMergeToAbort                  # `--abort` with no MERGE_HEAD
+
+impl MergeCmdError
+    # One sentence naming the failure, for a command's fatal message.
+    pub fn describe(self: MergeCmdError) -> String
+        var out: String = string_new()
+        match self
+            Ctx(e) => out.push_str(e.describe().as_view())
+            Db(e) => out.push_str(e.describe().as_view())
+            Odb(e) => out.push_str(e.describe().as_view())
+            Ref(e) => out.push_str(e.describe().as_view())
+            Config(e) => out.push_str(e.describe().as_view())
+            Ident(e) => out.push_str(e.describe().as_view())
+            Base(e) => out.push_str(e.describe().as_view())
+            Merge(e) => out.push_str(e.describe().as_view())
+            Commit(e) => out.push_str(e.describe().as_view())
+            Move(e) => out.push_str(e.describe().as_view())
+            State(name, e) =>
+                format_into(@&out, "cannot write {name.as_view()}: {e.message()}")
+            BadMode(path, mode) =>
+                format_into(@&out, "`{path.as_view()}` has mode {mode}, which no tree can hold")
+            NotMergeable(rev) =>
+                format_into(@&out, "merge: {rev.as_view()} - not something we can merge")
+            Unborn =>
+                format_into(@&out, "merging into an unborn branch is not supported")
+            MergeInProgress =>
+                format_into(@&out, "You have not concluded your merge (MERGE_HEAD exists).")
+            NoMergeToAbort =>
+                format_into(@&out, "There is no merge to abort (MERGE_HEAD missing).")
+        out
+
+# What a merge printed, and whether it ended in a commit or a conflict.
+pub struct MergeReport
+    text: String                    # git's stdout for the merge
+    clean: bool                     # false when the merge stopped on conflicts
+
+# Where HEAD points: the ref a merge moves (a branch, or HEAD itself when
+# detached) and the commit it holds.
+struct Tip
+    ref_name: String
+    branch: Option<String>          # the short branch name; None when detached
+    commit: ObjectId
+
+fn merge_head_tip(repo: @&Repo) -> Result<Tip, MergeCmdError>
+    let head: HeadValue = match repo.head.read_head()
+        Ok(value) => value
+        Err(e) => return Err(MergeCmdError.Ref(e))
+    match head
+        HeadValue.Detached(id) =>
+            Ok(Tip { ref_name: string_from(HEAD_NAME), branch: None, commit: id })
+        HeadValue.Symbolic(name) =>
+            let commit: ObjectId = match repo.refs.resolve(name.as_view())
+                Ok(found) =>
+                    match found
+                        Some(id) => id
+                        None => return Err(MergeCmdError.Unborn)
+                Err(e) => return Err(MergeCmdError.Ref(e))
+            let short: String = string_from(short_ref_name(name.as_view()))
+            Ok(Tip { ref_name: name, branch: Some(short), commit: commit })
+
+# The commit `rev` names, or NotMergeable.
+fn merge_target(repo: @&Repo, rev: StrView) -> Result<ObjectId, MergeCmdError>
+    let id: ObjectId = match repo.resolve_rev(rev)
+        Ok(value) => value
+        Err(_) => return Err(MergeCmdError.NotMergeable(string_from(rev)))
+    match repo.peel_commit(id)
+        Ok(commit) => Ok(commit)
+        Err(_) => Err(MergeCmdError.NotMergeable(string_from(rev)))
+
+fn holds_id(ids: @Vec<ObjectId>, id: ObjectId) -> bool
+    for i in 0..ids.len()
+        if ids.get(i).same(id)
+            return true
+    false
+
+# True when `rev` is the name of a branch.
+fn is_branch(repo: @&Repo, rev: StrView) -> bool
+    var name: String = string_from(HEADS_PREFIX)
+    name.push_str(rev)
+    match repo.refs.resolve(name.as_view())
+        Ok(found) => found.is_some()
+        Err(_) => false
+
+# git's merge message: `Merge branch 'side'` or `Merge commit '<rev>'`, with
+# ` into <branch>` unless the branch is `main` or `master`.
+fn merge_message(repo: @&Repo, rev: StrView, tip: @Tip) -> String
+    var out: String = string_new()
+    if is_branch(repo, rev)
+        format_into(@&out, "Merge branch '{rev}'")
+    else
+        format_into(@&out, "Merge commit '{rev}'")
+    match tip.branch
+        Some(branch) =>
+            let name: StrView = branch.as_view()
+            if not name.eq("main") and not name.eq("master")
+                format_into(@&out, " into {name}")
+        None => pass
+    out.push_str("\n")
+    out
+
+fn identity(ctx: @RepoContext, role: IdentRole) -> Result<Identity, MergeCmdError>
+    let config: ConfigSet = match load_user_config(ctx.git_dir())
+        Ok(value) => value
+        Err(e) => return Err(MergeCmdError.Config(e))
+    match Identity.resolve(@config, role)
+        Ok(value) => Ok(value)
+        Err(e) => Err(MergeCmdError.Ident(e))
+
+# Write `.git/<name>` holding `text`.
+fn write_state(ctx: @RepoContext, name: StrView, text: StrView) -> Result<(), MergeCmdError>
+    let path: String = join(ctx.git_dir(), name)
+    match write_file(path.as_view(), text)
+        Ok(_) => Ok(())
+        Err(e) => Err(MergeCmdError.State(string_from(name), e))
+
+# Write `.git/<name>` holding `id` and a newline, as git writes a pseudo-ref.
+fn write_state_id(ctx: @RepoContext, name: StrView, id: ObjectId) -> Result<(), MergeCmdError>
+    var line: String = id.to_hex()
+    line.push_str("\n")
+    write_state(ctx, name, line.as_view())
+
+fn state_exists(ctx: @RepoContext, name: StrView) -> bool
+    let path: String = join(ctx.git_dir(), name)
+    is_file(path.as_view())
+
+# Remove `.git/<name>`; one already gone is not an error.
+fn remove_state(ctx: @RepoContext, name: StrView) -> Result<(), MergeCmdError>
+    let path: String = join(ctx.git_dir(), name)
+    match unlink(path.as_view())
+        Ok(_) => Ok(())
+        Err(e) =>
+            match e
+                Errno.NoEnt => Ok(())
+                _ => Err(MergeCmdError.State(string_from(name), e))
+
+# A reflog line by `who`, whose `Name <email>` is `ident`. Borrows both.
+fn reflog_entry(ident: @String, who: @Identity, message: StrView) -> ReflogEntry
+    ReflogEntry { ident: ident.as_view(), date: who.date, message: message }
+
+# Move the worktree and index from `tip` to `to`, then the ref and HEAD's
+# reflog, recording `tip` in ORIG_HEAD. `action` follows `merge <rev>: ` in
+# the reflog.
+fn advance_to_merge(ctx: @RepoContext, repo: @&Repo, tip: @Tip, to: ObjectId, rev: StrView,
+                    action: StrView) -> Result<(), MergeCmdError>
+    match move_to(ctx, repo, Some(tip.commit), to)
+        Ok(_) => pass
+        Err(e) => return Err(MergeCmdError.Move(e))
+    write_state_id(ctx, ORIG_HEAD_FILE, tip.commit)?
+    let who: Identity = identity(ctx, IdentRole.Committer)?
+    let ident: String = who.ident_line()
+    var message: String = string_new()
+    format_into(@&message, "merge {rev}: {action}")
+    let entry: ReflogEntry = reflog_entry(@ident, @who, message.as_view())
+    match repo.refs.update(tip.ref_name.as_view(), to, Some(tip.commit), Some(entry))
+        Ok(_) => pass
+        Err(e) => return Err(MergeCmdError.Ref(e))
+    if tip.branch.is_none()
+        return Ok(())
+    let head_entry: ReflogEntry = reflog_entry(@ident, @who, message.as_view())
+    match repo.refs.append_reflog(HEAD_NAME, Some(tip.commit), to, @head_entry)
+        Ok(_) => Ok(())
+        Err(e) => Err(MergeCmdError.Ref(e))
+
+# git's lines for each path both sides changed: `Auto-merging` for a
+# content merge, then a `CONFLICT` line when it did not merge.
+fn report_outcomes(resolved: @ResolvedMerge, theirs: StrView) -> String
+    var out: String = string_new()
+    let outcomes: @Vec<PathOutcome> = resolved.outcomes()
+    for i in 0..outcomes.len()
+        let p: StrView = outcomes[i].path.as_view()
+        match outcomes[i].outcome
+            Outcome.AutoMerged =>
+                format_into(@&out, "Auto-merging {p}\n")
+            Outcome.Content =>
+                format_into(@&out, "Auto-merging {p}\nCONFLICT (content): Merge conflict in {p}\n")
+            Outcome.AddAdd =>
+                format_into(@&out, "Auto-merging {p}\nCONFLICT (add/add): Merge conflict in {p}\n")
+            Outcome.DeletedByUs =>
+                push_modify_delete(@&out, p, HEAD_NAME, theirs)
+            Outcome.DeletedByThem =>
+                push_modify_delete(@&out, p, theirs, HEAD_NAME)
+            Outcome.Unmergeable =>
+                format_into(@&out, "CONFLICT (content): Merge conflict in {p}\n")
+    out
+
+# git's modify/delete line: `path` deleted on side `gone`, kept by `kept`.
+fn push_modify_delete(out: @&String, path: StrView, gone: StrView, kept: StrView)
+    format_into(out, "CONFLICT (modify/delete): {path} deleted in {gone} and modified in {kept}.")
+    format_into(out, "  Version {kept} of {path} left in tree.\n")
+
+# The file one index entry stands for.
+fn entry_file(entry: @IndexEntry) -> Result<CheckoutEntry, MergeCmdError>
+    let path: String = string_from(entry.path.as_view())
+    match FileMode.from(entry.stat.mode)
+        Some(mode) => Ok(CheckoutEntry { path: path, mode: mode, id: entry.id })
+        None => Err(MergeCmdError.BadMode(path, entry.stat.mode))
+
+# The file the worktree gets for a conflicted path whose stages 2 and 3 are
+# `ours` and `theirs`: the merged text with its markers, written as a blob,
+# in the mode of the side that has the path; or, with no merged text, the
+# file of the side that kept it. None when neither side has the path.
+fn conflict_file(repo: @&Repo, outcome: @PathOutcome, ours: Option<@IndexEntry>,
+                 theirs: Option<@IndexEntry>) -> Result<Option<CheckoutEntry>, MergeCmdError>
+    let kept: @IndexEntry = match ours
+        Some(e) => e
+        None =>
+            match theirs
+                Some(e) => e
+                None => return Ok(None)
+    var file: CheckoutEntry = entry_file(kept)?
+    match outcome.text
+        Some(text) =>
+            file.id = match repo.objects.loose.write(ObjectKind.Blob, text.as_view().as_bytes())
+                Ok(id) => id
+                Err(e) => return Err(MergeCmdError.Odb(e))
+        None => pass
+    Ok(Some(file))
+
+# The files the worktree holds after a conflicted merge, in index order.
+fn conflicted_worktree(repo: @&Repo,
+                       resolved: @ResolvedMerge) -> Result<Vec<CheckoutEntry>, MergeCmdError>
+    let index: @Index = resolved.index()
+    let outcomes: @Vec<PathOutcome> = resolved.outcomes()
+    var outcome_at: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    for i in 0..outcomes.len()
+        outcome_at.insert(outcomes[i].path.as_view(), i)
+    var files: Vec<CheckoutEntry> = vec_new<CheckoutEntry>()
+    let count: i64 = index.entry_count()
+    var at: i64 = 0
+    while at < count
+        let first: @IndexEntry = match index.entry(at)
+            Some(e) => e
+            None => break
+        if first.stage == 0
+            files.push(entry_file(first)?)
+            at += 1
+            continue
+        let path: StrView = first.path.as_view()
+        var ours: Option<@IndexEntry> = None
+        var theirs: Option<@IndexEntry> = None
+        while at < count
+            let e: @IndexEntry = match index.entry(at)
+                Some(value) => value
+                None => break
+            if not e.path.as_view().eq(path)
+                break
+            if e.stage == OURS_STAGE
+                ours = Some(e)
+            if e.stage == THEIRS_STAGE
+                theirs = Some(e)
+            at += 1
+        match outcome_at.get(path)
+            Some(i) =>
+                match conflict_file(repo, @outcomes[i], ours, theirs)?
+                    Some(file) => files.push(file)
+                    None => pass
+            None => pass
+    Ok(files)
+
+# The tree of `files`, written as git writes AUTO_MERGE's.
+fn files_tree(repo: @&Repo, files: @Vec<CheckoutEntry>) -> Result<ObjectId, MergeCmdError>
+    var index: Index = index_new(INDEX_VERSION, repo.kind())
+    for i in 0..files.len()
+        index.add(index_entry_new(files[i].path.as_view(), files[i].id, files[i].mode as u32))
+    match build_tree(@index, @repo.objects.loose)
+        Ok(ids) => Ok(ids.root())
+        Err(e) => Err(MergeCmdError.Commit(e))
+
+# The index after a conflicted merge: each stage-0 entry as the moved
+# worktree now holds it, and each conflict's stages from `resolved`.
+fn conflicted_index(moved: @Index, resolved: @ResolvedMerge) -> Index
+    var at_path: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    for i in 0..moved.entry_count()
+        match moved.entry(i)
+            Some(e) => at_path.insert(e.path.as_view(), i)
+            None => pass
+    let merged: @Index = resolved.index()
+    var out: Index = index_new(moved.version(), merged.hash_kind())
+    for i in 0..merged.entry_count()
+        let entry: @IndexEntry = match merged.entry(i)
+            Some(e) => e
+            None => break
+        if entry.stage != 0
+            out.add(entry.copy())
+            continue
+        match at_path.get(entry.path.as_view())
+            Some(m) =>
+                match moved.entry(m)
+                    Some(stat_entry) => out.add(stat_entry.copy())
+                    None => out.add(entry.copy())
+            None => out.add(entry.copy())
+    out
+
+# The MERGE_MSG of a conflicted merge: the message, then a comment naming
+# each conflicted path.
+fn conflict_message(message: StrView, resolved: @ResolvedMerge) -> String
+    var out: String = string_from(message)
+    out.push_str("\n# Conflicts:\n")
+    let outcomes: @Vec<PathOutcome> = resolved.outcomes()
+    for i in 0..outcomes.len()
+        if outcomes[i].outcome.is_conflict()
+            format_into(@&out, "#\t{outcomes[i].path.as_view()}\n")
+    out
+
+# Stop a merge on its conflicts: the worktree and index get the merge's
+# files and stages, and the state files record it. HEAD does not move.
+fn stop_on_conflicts(ctx: @RepoContext, repo: @&Repo, tip: @Tip, theirs: ObjectId,
+                     rev: StrView, resolved: @ResolvedMerge) -> Result<(), MergeCmdError>
+    let files: Vec<CheckoutEntry> = conflicted_worktree(repo, resolved)?
+    let auto_merge: ObjectId = files_tree(repo, @files)?
+    let moved: Index = match move_files(ctx, repo, Some(tip.commit), @files)
+        Ok(value) => value
+        Err(e) => return Err(MergeCmdError.Move(e))
+    let index: Index = conflicted_index(@moved, resolved)
+    match ctx.save_index(@index)
+        Ok(_) => pass
+        Err(e) => return Err(MergeCmdError.Ctx(e))
+    let message: String = merge_message(repo, rev, tip)
+    let merge_msg: String = conflict_message(message.as_view(), resolved)
+    write_state_id(ctx, ORIG_HEAD_FILE, tip.commit)?
+    write_state_id(ctx, MERGE_HEAD_FILE, theirs)?
+    write_state(ctx, MERGE_MSG_FILE, merge_msg.as_view())?
+    write_state(ctx, MERGE_MODE_FILE, "")?
+    write_state_id(ctx, AUTO_MERGE_FILE, auto_merge)
+
+# Merge `theirs` into `tip` three ways: commit a clean result, or stop on
+# the conflicts.
+fn merge_three_way(ctx: @RepoContext, repo: @&Repo, tip: @Tip, theirs: ObjectId,
+                   rev: StrView) -> Result<MergeReport, MergeCmdError>
+    let labels: Labels = Labels { ours: HEAD_NAME, theirs: rev }
+    let resolved: ResolvedMerge = match merge_commits(@repo.objects, @repo.objects.loose,
+                                                      tip.commit, theirs, @labels)
+        Ok(value) => value
+        Err(e) => return Err(MergeCmdError.Merge(e))
+    var text: String = report_outcomes(@resolved, rev)
+    if not resolved.is_clean()
+        stop_on_conflicts(ctx, repo, tip, theirs, rev, @resolved)?
+        text.push_str(FAILED_LINE)
+        return Ok(MergeReport { text: text, clean: false })
+
+    let author: Identity = identity(ctx, IdentRole.Author)?
+    let who: Identity = identity(ctx, IdentRole.Committer)?
+    let message: String = merge_message(repo, rev, tip)
+    var parents: Vec<ObjectId> = vec_new<ObjectId>()
+    parents.push(tip.commit)
+    parents.push(theirs)
+    let fields: CommitFields = CommitFields.new(span_from_vec<ObjectId>(@parents),
+        author.signature(), who.signature(), message.as_view().as_bytes())
+    let ids: CommitIds = match create_commit(resolved.index(), @repo.objects.loose, @fields)
+        Ok(value) => value
+        Err(e) => return Err(MergeCmdError.Commit(e))
+    advance_to_merge(ctx, repo, tip, ids.commit(), rev, STRATEGY_LINE)?
+    text.push_str(STRATEGY_LINE)
+    text.push_str("\n")
+    Ok(MergeReport { text: text, clean: true })
+
+# Merge `rev` into HEAD. The report holds what git prints on stdout: the
+# up-to-date line, the fast-forward's `Updating` lines, or each path's merge
+# lines and then the strategy line or the conflict summary. Err when a merge
+# is already in progress, when a local change would be overwritten, or when
+# the repository, a ref or an object cannot be read or written.
+pub fn run_merge(rev: StrView) -> Result<MergeReport, MergeCmdError>
+    let ctx: RepoContext = match open_context()
+        Ok(value) => value
+        Err(e) => return Err(MergeCmdError.Ctx(e))
+    var repo: Repo = match open_repo()
+        Ok(value) => value
+        Err(e) => return Err(MergeCmdError.Db(e))
+    if state_exists(@ctx, MERGE_HEAD_FILE)
+        return Err(MergeCmdError.MergeInProgress)
+    let tip: Tip = merge_head_tip(@&repo)?
+    let theirs: ObjectId = merge_target(@&repo, rev)?
+    let bases: Vec<ObjectId> = match merge_bases(@repo.objects, tip.commit, theirs)
+        Ok(value) => value
+        Err(e) => return Err(MergeCmdError.Base(e))
+    if holds_id(@bases, theirs)
+        return Ok(MergeReport { text: string_from(UP_TO_DATE), clean: true })
+    if not holds_id(@bases, tip.commit)
+        return merge_three_way(@ctx, @&repo, @tip, theirs, rev)
+
+    advance_to_merge(@ctx, @&repo, @tip, theirs, rev, "Fast-forward")?
+    let from: String = abbreviate(tip.commit, SUMMARY_ABBREV)
+    let to: String = abbreviate(theirs, SUMMARY_ABBREV)
+    var text: String = string_new()
+    format_into(@&text, "Updating {from.as_view()}..{to.as_view()}\nFast-forward\n")
+    Ok(MergeReport { text: text, clean: true })
+
+# Abandon a merge that stopped on conflicts: the worktree and index go back
+# to HEAD (`git reset --merge`, logged as git logs it) and the merge's state
+# files are removed.
+# Err(NoMergeToAbort) when no merge is in progress.
+pub fn abort_merge() -> Result<(), MergeCmdError>
+    let ctx: RepoContext = match open_context()
+        Ok(value) => value
+        Err(e) => return Err(MergeCmdError.Ctx(e))
+    var repo: Repo = match open_repo()
+        Ok(value) => value
+        Err(e) => return Err(MergeCmdError.Db(e))
+    if not state_exists(@ctx, MERGE_HEAD_FILE)
+        return Err(MergeCmdError.NoMergeToAbort)
+    let tip: Tip = merge_head_tip(@&repo)?
+    match reset_merge(@ctx, @&repo, tip.commit)
+        Ok(_) => pass
+        Err(e) => return Err(MergeCmdError.Move(e))
+    let who: Identity = identity(@ctx, IdentRole.Committer)?
+    let ident: String = who.ident_line()
+    let entry: ReflogEntry = reflog_entry(@ident, @who, RESET_LINE)
+    match repo.refs.append_reflog(HEAD_NAME, Some(tip.commit), tip.commit, @entry)
+        Ok(_) => pass
+        Err(e) => return Err(MergeCmdError.Ref(e))
+    remove_state(@ctx, MERGE_HEAD_FILE)?
+    remove_state(@ctx, MERGE_MSG_FILE)?
+    remove_state(@ctx, MERGE_MODE_FILE)?
+    remove_state(@ctx, AUTO_MERGE_FILE)

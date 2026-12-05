@@ -342,7 +342,7 @@ fn commit_files(
 
 # Move the worktree and index from commit `from` to commit `to`, or refuse
 # with nothing written. HEAD is the caller's to move.
-fn move_to(
+pub fn move_to(
     ctx: @RepoContext,
     repo: @&Repo,
     from: Option<ObjectId>,
@@ -357,10 +357,23 @@ fn move_to(
             @repo.objects, repo.kind(), commit.tree(), @policy)
         Ok(value) => value
         Err(e) => return Err(CheckoutCmdError.Checkout(e))
+    let index: Index = move_files(ctx, repo, from, @new)?
+    save(ctx, @index)
+
+# Move the worktree from commit `from` to the files `new` lists, in index
+# order, or refuse with nothing written. Ok is the index that matches the
+# worktree afterwards; saving it, and moving HEAD, are the caller's.
+pub fn move_files(
+    ctx: @RepoContext,
+    repo: @&Repo,
+    from: Option<ObjectId>,
+    new: @Vec<CheckoutEntry>
+) -> Result<Index, CheckoutCmdError>
+    var buf: ObjectBuf = ObjectBuf.new()
     let old: Vec<CheckoutEntry> = commit_files(repo, from)?
     let refresh: Refresh = refresh_index(repo.index(), ctx.worktree(), stamp(ctx))
     let worktree: Worktree = open_worktree(ctx)?
-    let plan: MovePlan = match plan_move(@worktree, @refresh, @old, @new)
+    let plan: MovePlan = match plan_move(@worktree, @refresh, @old, new)
         Ok(value) => value
         Err(e) => return Err(CheckoutCmdError.Plan(e))
 
@@ -375,7 +388,47 @@ fn move_to(
     for at in 0..plan.writes.len()
         let w: i64 = plan.writes[at]
         write_target(repo, @worktree, @new[w], @&buf)?
-    let index: Index = plan.next_index(@worktree, @refresh, @old, @new)
+    Ok(plan.next_index(@worktree, @refresh, @old, new))
+
+# Put the worktree and index back to commit `to` after a merge stopped on
+# conflicts, as `git reset --merge` does: every path the index holds
+# unmerged, or at an object other than `to`'s, is written from `to` or
+# removed, and every path `to` records is staged. Paths the merge left as
+# `to` has them keep their index entries.
+pub fn reset_merge(ctx: @RepoContext, repo: @&Repo, to: ObjectId) -> Result<(), CheckoutCmdError>
+    let target: Vec<CheckoutEntry> = commit_files(repo, Some(to))?
+    let worktree: Worktree = open_worktree(ctx)?
+    let current: @Index = repo.index()
+    var wanted: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    for t in 0..target.len()
+        wanted.insert(target[t].path.as_view(), t)
+    var kept: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    for i in 0..current.entry_count()
+        let entry: @IndexEntry = match current.entry(i)
+            Some(value) => value
+            None => break
+        let path: StrView = entry.path.as_view()
+        match wanted.get(path)
+            Some(t) =>
+                if entry.stage == 0 and entry.id.same(target[t].id)
+                    kept.insert(path, i)
+            None => remove_path(@worktree, path)?
+
+    var buf: ObjectBuf = ObjectBuf.new()
+    var index: Index = index_new(current.version(), repo.kind())
+    for t in 0..target.len()
+        let path: StrView = target[t].path.as_view()
+        match kept.get(path)
+            Some(i) =>
+                match current.entry(i)
+                    Some(entry) =>
+                        index.add(entry.copy())
+                        continue
+                    None => pass
+            None => pass
+        remove_path(@worktree, path)?
+        write_target(repo, @worktree, @target[t], @&buf)?
+        index.add(worktree.index_entry(@target[t]))
     save(ctx, @index)
 
 # Write `target` from its blob. A gitlink is an empty directory: its commit
