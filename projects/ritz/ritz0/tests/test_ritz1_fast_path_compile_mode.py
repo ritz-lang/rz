@@ -71,6 +71,7 @@ MODES = {
     "default": [],
     "test_mode": ["--test-table"],
     "target_os": ["--target-os", "harland"],
+    "fuzz_counters": ["--fuzz-counters"],
 }
 
 MODE_PAIRS = [(a, b) for a in MODES for b in MODES if a != b]
@@ -184,6 +185,19 @@ def test_test_mode_output_is_not_vouched_for_by_default_sig(mode_src, tmp_path):
     _compile(mode_src, out, ["--test-table"], cache)
     _compile(mode_src, out, [], cache)
     assert out.read_text() == _cold(mode_src, [], tmp_path, "default")
+
+
+def test_fuzz_counters_sig_is_not_spliced_into_a_plain_output(mode_src, tmp_path):
+    """A `--fuzz-counters` compile (the fuzz runner's dependencies) stamps the
+    sig with instrumented IR; a later plain compile into a fresh path must
+    not splice it in.  The build stores that output in the CAS under the
+    plain key, and every later plain link fails on `__ritz_edges_*`."""
+    cache = tmp_path / "cache"
+    _compile(mode_src, tmp_path / "fuzz.ll", ["--fuzz-counters"], cache)
+    plain = tmp_path / "plain.ll"
+    _compile(mode_src, plain, [], cache)
+    assert "__ritz_edges_" not in plain.read_text()
+    assert plain.read_text() == _cold(mode_src, [], tmp_path, "default")
 
 
 def test_output_rewritten_behind_the_sig_is_not_trusted(mode_src, tmp_path):

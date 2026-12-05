@@ -11,7 +11,11 @@ The file's `main`, if any, is dropped as in test mode; the driver supplies
 it, and `_start` is emitted without a local definition.
 """
 
+import importlib
 import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -161,3 +165,37 @@ def test_fuzz_counters_instrument_a_dependency_without_a_table(tmp_path):
     assert "@_start" not in ir, "a dependency has no entry point"
     # The global slots belong to the fuzz-mode root.
     assert "__ritz_edges_install" not in ir
+
+
+NAMES_THE_SLOT = """\
+pub fn slot_decl() -> StrView
+    "@__ritz_edges_cells = external global ptr"
+"""
+
+
+def _object(tmp_path: Path, src: str, name: str, *args: str) -> bytes:
+    proc, ll = _compile(tmp_path, src, name, "--no-runtime", *args)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    obj = tmp_path / f"{name}.o"
+    r = subprocess.run(["clang", "-c", "-O2", str(ll), "-o", str(obj)],
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    return obj.read_bytes()
+
+
+@pytest.mark.skipif(shutil.which("clang") is None, reason="needs clang")
+def test_the_build_cache_tells_a_fuzz_counters_object_from_a_plain_one(tmp_path):
+    """cas.instrumentation_marker, which keeps edge-counted objects out of
+    the build cache, marks a `--fuzz-counters` object; not the same module
+    plain, nor a plain one holding the slot's name as text (ritz1's
+    emitter does)."""
+    if str(RITZ_ROOT) not in sys.path:
+        sys.path.insert(0, str(RITZ_ROOT))
+    cas = importlib.import_module("cas")
+    fuzzed = _object(tmp_path, DEPENDENCY_SOURCE, "fuzzed", "--fuzz-counters")
+    plain = _object(tmp_path, DEPENDENCY_SOURCE, "plain")
+    text = _object(tmp_path, NAMES_THE_SLOT, "text")
+    assert b"__ritz_edges_cells" in text, "precondition: the name is in the object's bytes"
+    assert cas.instrumentation_marker(fuzzed) == "__ritz_edges_cells"
+    assert cas.instrumentation_marker(plain) == ""
+    assert cas.instrumentation_marker(text) == ""
