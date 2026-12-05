@@ -82,6 +82,7 @@ SOURCES = \
 	emitter_ir \
 	frame_limit \
 	binder_check \
+	private_fn \
 	type_name_check \
 	named_variants \
 	narrowing \

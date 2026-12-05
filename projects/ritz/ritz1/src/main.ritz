@@ -59,6 +59,7 @@ import fn_cache
 import ritzlib.fd   # every path is a StrView up to fd_open (AGAST #4774)
 import iface_text   # interface texts ritz1 writes (AGAST #2113)
 import emitter_core
+import private_fn     # keep_one_fn moves a private fn to its file's name
 
 # =============================================================================
 # Error Reporting Helpers
@@ -890,12 +891,14 @@ fn fns_coexist(a: *FnDef, b: *FnDef) -> i32
     if sees then 0 else 1
 
 # Of the ungated fns of one name fns_coexist let through, keep the one the
-# input sees: its own (is_local), or else the `pub` one, or else the first.
-# The others are other files' private fns: the input can't call them
-# (§15.2, call_check's error needs the one kept) and their own objects define
-# them (internal linkage).  An instance of a dropped fn's file's generic that
-# calls it binds to the kept one, which call_check refuses as private to the
-# kept one's file, at the call in the generic.
+# input sees under that name: its own (is_local), or else the `pub` one, or
+# else the first.  Beside a `pub` one, though, the input's own private fn
+# moves to its file's own name (private_fn.ritz) and the `pub` one keeps the
+# name, which imported generic bodies emitted here call (§15.1).  The others
+# are other files' private fns: the input can't call them (§15.2, call_check's
+# error needs the one kept) and their own objects define them, so each is
+# unlinked, unless a generic of its file calls it.  An instance of that
+# generic, emitted here, must reach it, so it moves to its file's name too.
 fn keep_one_candidate(f: *FnDef) -> bool
     if f.target_gated == 0 and f.body != null and f.from_generated == 0
         return true
@@ -905,37 +908,52 @@ fn keep_one_fn(m: *Module)
     var f: *FnDef = m.functions
     while f != null
         # Every group of two or more has a private member: start from it.
-        var removed: i32 = 0
-        if f.is_pub == 0 and keep_one_candidate(f)
-            var best: *FnDef = f
-            var count: i32 = 0
-            var g: *FnDef = m.functions
-            while g != null
-                if keep_one_candidate(g) and bytes_same(g.name, f.name)
-                    count += 1
-                    if best.is_local == 0 and (g.is_local == 1 or (g.is_pub == 1 and best.is_pub == 0))
-                        best = g
-                g = g.next
-            if count > 1
-                # Unlink every other one of f's name.
-                var prev: *FnDef = null
-                var h: *FnDef = m.functions
-                while h != null
-                    let nxt: *FnDef = h.next
-                    if h != best and keep_one_candidate(h) and bytes_same(h.name, best.name)
-                        if prev == null
-                            m.functions = nxt
-                        else
-                            prev.next = nxt
-                    else
-                        prev = h
-                    h = nxt
-                removed = 1
-        # A group is rare: start over rather than track f's predecessor.
-        if removed == 1
-            f = m.functions
+        if f.is_pub == 0 and keep_one_candidate(f) and keep_one_of(m, f.name)
+            f = m.functions   # a group is rare: start over
         else
             f = f.next
+
+# keep_one_fn's rule for the fns named `name`.  True when there were two or
+# more, and all but one left the name.
+fn keep_one_of(m: *Module, name: StrView) -> bool
+    var count: i32 = 0
+    var first: *FnDef = null
+    var own: *FnDef = null
+    var public: *FnDef = null
+    var g: *FnDef = m.functions
+    while g != null
+        if keep_one_candidate(g) and bytes_same(g.name, name)
+            count += 1
+            if first == null
+                first = g
+            if own == null and g.is_local == 1
+                own = g
+            if public == null and g.is_pub == 1
+                public = g
+        g = g.next
+    if count < 2
+        return false
+    var keep: *FnDef = first
+    if own != null and (own.is_pub == 1 or public == null)
+        keep = own
+    else if public != null
+        keep = public
+    var prev: *FnDef = null
+    var h: *FnDef = m.functions
+    while h != null
+        let nxt: *FnDef = h.next
+        if h != keep and keep_one_candidate(h) and bytes_same(h.name, name)
+            if h == own or private_fn_has_generic_caller(m, h)
+                private_fn_move(m, h)
+                prev = h
+            else if prev == null
+                m.functions = nxt
+            else
+                prev.next = nxt
+        else
+            prev = h
+        h = nxt
+    true
 
 # AGAST #5027: keep_one_fn's rule for globals.  Of the globals of one name,
 # keep the input's own, else the `pub` one, else the first; the others are
