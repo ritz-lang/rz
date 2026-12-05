@@ -200,6 +200,11 @@ def test_guest_report_needs_the_build_and_the_save():
     ])
 
 
+# Both var_disk tests run on one xdist worker: the fixture is per worker, and
+# two workers' `./rz build goliath` race on ritz1's build directory.
+VAR_DISK = pytest.mark.xdist_group("selfbuild_var_disk")
+
+
 @pytest.fixture(scope="module")
 def var_disk(tmp_path_factory) -> bytes:
     """A data disk whose image holds /ritz1.harland = ELF_BYTES, made by the
@@ -216,6 +221,7 @@ def var_disk(tmp_path_factory) -> bytes:
     return disk([(1, image)], sectors=copyout.HEADERS + len(image) // copyout.SECTOR + 1)
 
 
+@VAR_DISK
 @pytest.mark.integration
 def test_copyout_accepts_only_the_guests_elf(var_disk):
     """The ELF from the disk when its size and sha256 are the guest's."""
@@ -235,6 +241,7 @@ def test_copyout_accepts_only_the_guests_elf(var_disk):
     ])
 
 
+@VAR_DISK
 @pytest.mark.integration
 def test_cli_writes_the_elf(tmp_path, var_disk):
     log = tmp_path / "selfbuild.log"

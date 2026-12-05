@@ -252,8 +252,6 @@ TX_BURST_OK = r"[net] TX burst: sent=300/300 replies=300\n"
 MODERN_OK = NET_MODERN + RX_CAPPED + DHCP_OK + TX_BURST_OK
 
 
-
-
 def _nvme_pattern_fnv() -> int:
     """FNV-1a (32-bit) of the last 200 512-byte sectors (32568-32767) of the
     16 MiB NVMe image the script writes: sector N is ("LBA" + N as u32 LE +
@@ -271,8 +269,10 @@ NVME_READ = rf"[msix] nvme harland-msix nsid 1: LBA 32568-32767 fnv1a={NVME_FNV}
 
 
 def nvme_interrupts(n: int, missed: int = 0, waited: int = 3) -> str:
-    return (rf"[msix] nvme interrupts: {n}, commands waited: {waited}, "
-            rf"completions without one: {missed}\n")
+    return (
+        rf"[msix] nvme interrupts: {n}, commands waited: {waited}, "
+        rf"completions without one: {missed}\n"
+    )
 
 
 # hlts the commands' interrupt waits slept in: only logged, 0 is legal when
@@ -296,8 +296,10 @@ INPUT_ON = r"[msix] virtio-input: MSI-X on, vector 64\n"
 
 
 def blk_waits(n: int = 17, waited: int = 8, data: str = "same") -> str:
-    return (rf"[msix] virtio-blk interrupts: {n}, requests waited: {waited}, "
-            rf"halted: 8, data: {data}\n")
+    return (
+        rf"[msix] virtio-blk interrupts: {n}, requests waited: {waited}, "
+        rf"halted: 8, data: {data}\n"
+    )
 
 
 def net_rx_waits(waits: int = 880, halts: int = 880) -> str:
@@ -311,23 +313,40 @@ WAITS_OK = BLK_MODERN + BLK_ON + INPUT_ON + blk_waits() + net_rx_waits()
 # the allowed one).
 NIC_REFUSED = r"[nic-dma] ring-1 owner refused: the NIC is not isolated on this boot; the owner stays in the kernel\n"
 
-PASSED = NVME_TABLE + MODERN_OK + NIC_ON + interrupts(8) + NVME_OK + WAITS_OK + NIC_REFUSED + SUITE_PASSED
+PASSED = (
+    NVME_TABLE
+    + MODERN_OK
+    + NIC_ON
+    + interrupts(8)
+    + NVME_OK
+    + WAITS_OK
+    + NIC_REFUSED
+    + SUITE_PASSED
+)
 
 # The translating boot's own lines (AGAST #4723): interrupt remapping, TE
 # with identity contexts, and the NIC's bit 33.
 IR_ON = r"      Interrupt remapping: VT-d on, 1 unit(s), table at 0x7E000, 8-bit xAPIC destinations\n"
 # AGAST #4724: the line also counts the requesters held for a private domain.
-TE_ON = (r"      [vtd] translation on: identity domain for every requester on 1 PCI segment(s), RAM below 0x80000000, "
-         r"0 RMRR(s), 1 requester(s) held for a private domain\n")
-NET_PLATFORM = r"[virtio-net] VIRTIO_F_ACCESS_PLATFORM negotiated: DMA through the IOMMU\n"
+TE_ON = (
+    r"      [vtd] translation on: identity domain for every requester on 1 PCI segment(s), RAM below 0x80000000, "
+    r"0 RMRR(s), 1 requester(s) held for a private domain\n"
+)
+NET_PLATFORM = (
+    r"[virtio-net] VIRTIO_F_ACCESS_PLATFORM negotiated: DMA through the IOMMU\n"
+)
 # The NIC's private domain (AGAST #4724): held out of identity at TE, its
 # own domain before bus master, the fault probe, a frame DMA'd into a
 # granted IOVA, and net_ring1_allowed.
 NIC_DOMAIN = r"[nic-dma] private domain 2 for 0000:00:04.0 and 0 alias(es), never in the identity map; bus master on\n"
-NIC_FAULT_RECORD = r"[nic-dma] fault record: source 0000:00:04.0 IOVA 0x1000006000 reason 6 (read)\n"
+NIC_FAULT_RECORD = (
+    r"[nic-dma] fault record: source 0000:00:04.0 IOVA 0x1000006000 reason 6 (read)\n"
+)
 NIC_FAULT = r"[nic-dma] fault probe: the NIC's DMA to unmapped IOVA 0x1000006000 faulted with its source ID 0000:00:04.0\n"
-NIC_ALLOWED = (r"[nic-dma] ring-1 owner allowed: translation on, remapping on, compatibility format blocked (read from the unit), "
-               r"NIC isolated; the owner is /bin/netd\n")
+NIC_ALLOWED = (
+    r"[nic-dma] ring-1 owner allowed: translation on, remapping on, compatibility format blocked (read from the unit), "
+    r"NIC isolated; the owner is /bin/netd\n"
+)
 # The cutover (AGAST #4735, #4875): on the translating boot /bin/netd owns
 # the NIC, its driver a library inside it (D9). Its rings and pools are
 # DrvDmaAlloc runs in the NIC's domain (the kernel logs each), and the frame
@@ -339,8 +358,16 @@ DMA_RUN_POOL = r"[nic-dma] DrvDmaAlloc: pid 2, 16 page(s) at IOVA 0x1000007000 i
 # one IOMMU entry per leaf.
 DMA_RUN_LEAVES = r"[nic-dma] DrvDmaAlloc: pid 2, 1024 page(s) at IOVA 0x1000200000 in domain 2 phys 0x1000000, 2 IOMMU entries\n"
 NIC_DMA = r"[virtio-net] device DMA: 602 bytes received into granted IOVA 68719507456\n"
-NIC_DMA_OK = (NIC_DOMAIN + NIC_FAULT_RECORD + NIC_FAULT + NIC_ALLOWED + DMA_RUN_RING + DMA_RUN_POOL + DMA_RUN_LEAVES
-              + NIC_DMA)
+NIC_DMA_OK = (
+    NIC_DOMAIN
+    + NIC_FAULT_RECORD
+    + NIC_FAULT
+    + NIC_ALLOWED
+    + DMA_RUN_RING
+    + DMA_RUN_POOL
+    + DMA_RUN_LEAVES
+    + NIC_DMA
+)
 RING1_PARKED = r"[net-ring1] /bin/netd pid 2 parked: generation 2 published\n"
 # netd on a dedicated AP (AGAST #4877): the kernel pins it to the last AP
 # (cpu 3 at -smp 4), aims the NIC's MSI-X there, and netd polls there; in
@@ -349,16 +376,21 @@ RING1_PARKED = r"[net-ring1] /bin/netd pid 2 parked: generation 2 published\n"
 NETD_ON_AP = r"[net-ring1] /bin/netd pid 2 on cpu 3\n"
 NETD_AIMED = r"[msix] NIC entries 0-2 aimed at cpu 3 (APIC ID 3) for netd\n"
 NETD_POLLS = r"[netd] polling on cpu 3: parks after 75 us idle\n"
-BUSY_DONE = r"[net-latency] done owner=netd-busy switches=13 cr3=0 syscalls=13 parks=13\n"
+BUSY_DONE = (
+    r"[net-latency] done owner=netd-busy switches=13 cr3=0 syscalls=13 parks=13\n"
+)
 NETD_AP_OK = NETD_ON_AP + NETD_AIMED + NETD_POLLS + BUSY_DONE
 # The wire's verdict (tools/net_latency_wire.py's JSON line): the stub in
 # the tree prints $FAKE_BUSY_JSON, or this.
 BUSY_ANSWERED = '{"owner": "netd-busy", "ip": "10.0.2.15", "warmup": 2, "sent": 10, "received": 10, "lost": 0}'
-WIRE_STUB = r"""import os, sys
+WIRE_STUB = (
+    r"""import os, sys
 with open(os.environ["STUB_WIRE_LOG"], "a") as f:
     f.write(" ".join(sys.argv[1:]) + "\n")
 print(os.environ.get("FAKE_BUSY_JSON", %r))
-""" % BUSY_ANSWERED
+"""
+    % BUSY_ANSWERED
+)
 DRIVER_UP = r"[virtio-net] up: MAC published, 32 RX buffers posted\n"
 # The frame-seat handoff (AGAST #4744, #4875): after the self-test window
 # the kernel spawns nothing, tries one DHCPRELEASE, and hands the seat to
@@ -374,8 +406,10 @@ SEAT_OK = SEAT_RELEASE + SEAT_NETD + NETD_CONFIGURED
 # each replacement brings the NIC back to a lease; the fourth death spends
 # the budget.
 RESTART_SPENT = r"[net] netd restart budget spent: NetAddr stays NoDev until reboot\n"
-RESTART_SETTLED = (r"[net-restart] NetAddr still NoDev 2000 ms after the budget was spent\n"
-                   r"[net-restart] /sys/net is an Errno after netd died\n")
+RESTART_SETTLED = (
+    r"[net-restart] NetAddr still NoDev 2000 ms after the budget was spent\n"
+    r"[net-restart] /sys/net is an Errno after netd died\n"
+)
 
 
 def nic_reset(pid: int, status: int = 0) -> str:
@@ -383,19 +417,33 @@ def nic_reset(pid: int, status: int = 0) -> str:
 
 
 def netd_killed(pid: int) -> str:
-    return (rf"[net-restart] killing netd pid {pid} after its lease\n" + nic_reset(pid)
-            + rf"[net] netd pid {pid} died (status 137): NetAddr NoDev, its NIC reset and its attachments retired\n"
-            rf"[net-restart] NetAddr NoDev after netd pid {pid} died\n")
+    return (
+        rf"[net-restart] killing netd pid {pid} after its lease\n"
+        + nic_reset(pid)
+        + rf"[net] netd pid {pid} died (status 137): NetAddr NoDev, its NIC reset and its attachments retired\n"
+        rf"[net-restart] NetAddr NoDev after netd pid {pid} died\n"
+    )
 
 
 def netd_restarted(n: int, pid: int) -> str:
     ms = 250 << (n - 1)
-    return (rf"[net] netd restart {n} of 3 in {ms} ms\n"
-            rf"[net] netd restart {n}: pid {pid}\n" + NETD_CONFIGURED)
+    return (
+        rf"[net] netd restart {n} of 3 in {ms} ms\n"
+        rf"[net] netd restart {n}: pid {pid}\n" + NETD_CONFIGURED
+    )
 
 
-RESTART_OK = (netd_killed(2) + netd_restarted(1, 3) + netd_killed(3) + netd_restarted(2, 4)
-              + netd_killed(4) + netd_restarted(3, 5) + netd_killed(5) + RESTART_SPENT + RESTART_SETTLED)
+RESTART_OK = (
+    netd_killed(2)
+    + netd_restarted(1, 3)
+    + netd_killed(3)
+    + netd_restarted(2, 4)
+    + netd_killed(4)
+    + netd_restarted(3, 5)
+    + netd_killed(5)
+    + RESTART_SPENT
+    + RESTART_SETTLED
+)
 
 
 def driver_parks(p: int) -> str:
@@ -423,10 +471,33 @@ SYS_NETD_E1000E = r"[sys_test] pci 0000:00:04.0 driver netd vendor 0x8086\n"
 # #5097): sys_net_test read its counters, pinged the gateway and saw
 # rx_packets grow.
 SYS_NET_TEST = r"[sys_net_test] PASS: /sys/net rx_packets 3 -> 4\n"
-VTD_OK = (NVME_TABLE.replace(PCI_PORT_IO, "") + IR_ON + TE_ON + NET_MODERN + NIC_DMA_OK + NIC_ON
-          + RING1_PARKED + NET_PLATFORM + RX_CAPPED + DRIVER_UP + DHCP_OK + TX_BURST_OK + interrupts(8)
-          + driver_parks(41) + NVME_OK + BLK_MODERN + BLK_ON + INPUT_ON + blk_waits() + SEAT_OK + NETD_AP_OK + RESTART_OK
-          + SYS_NETD_VIRTIO + SYS_NET_TEST + SUITE_PASSED)
+VTD_OK = (
+    NVME_TABLE.replace(PCI_PORT_IO, "")
+    + IR_ON
+    + TE_ON
+    + NET_MODERN
+    + NIC_DMA_OK
+    + NIC_ON
+    + RING1_PARKED
+    + NET_PLATFORM
+    + RX_CAPPED
+    + DRIVER_UP
+    + DHCP_OK
+    + TX_BURST_OK
+    + interrupts(8)
+    + driver_parks(41)
+    + NVME_OK
+    + BLK_MODERN
+    + BLK_ON
+    + INPUT_ON
+    + blk_waits()
+    + SEAT_OK
+    + NETD_AP_OK
+    + RESTART_OK
+    + SYS_NETD_VIRTIO
+    + SYS_NET_TEST
+    + SUITE_PASSED
+)
 
 
 # The e1000e boot (AGAST #4893): the same machine as vtd with QEMU's 82574L
@@ -444,7 +515,14 @@ E1000E_UP = r"[e1000e] up: MAC published, 31 RX buffers posted\n"
 # QEMU's DRHD lists its devices; the X99's adds " (INCLUDE_PCI_ALL)".
 E1000E_DMAR = r"[nic-dma] e1000e is behind the DMAR unit at 0xFED90000\n"
 E1000E_LINK = r"[e1000e] link up, 1000 Mb/s full duplex\n"
-E1000E_DMA_OK = NIC_DOMAIN + NIC_FAULT_RECORD + NIC_FAULT + NIC_ALLOWED + DMA_RUN_RING + DMA_RUN_POOL
+E1000E_DMA_OK = (
+    NIC_DOMAIN
+    + NIC_FAULT_RECORD
+    + NIC_FAULT
+    + NIC_ALLOWED
+    + DMA_RUN_RING
+    + DMA_RUN_POOL
+)
 
 
 def e1000e_interrupts(n: int) -> str:
@@ -455,22 +533,52 @@ def e1000e_parks(p: int) -> str:
     return rf"[msix] e1000e driver parks: {p}\n"
 
 
-E1000E_OK = (NVME_TABLE.replace(PCI_PORT_IO, "") + IR_ON + TE_ON + E1000E_PROBE + E1000E_DMA_OK + E1000E_DMAR + E1000E_ON
-             + E1000E_BAR0 + RING1_PARKED + E1000E_UP + E1000E_LINK + DHCP_OK + TX_BURST_OK + e1000e_interrupts(9)
-             + e1000e_parks(24) + NVME_OK + BLK_MODERN + BLK_ON + INPUT_ON + blk_waits() + SEAT_OK + NETD_AP_OK + RESTART_OK
-             + SYS_NETD_E1000E + SYS_NET_TEST + SUITE_PASSED)
+E1000E_OK = (
+    NVME_TABLE.replace(PCI_PORT_IO, "")
+    + IR_ON
+    + TE_ON
+    + E1000E_PROBE
+    + E1000E_DMA_OK
+    + E1000E_DMAR
+    + E1000E_ON
+    + E1000E_BAR0
+    + RING1_PARKED
+    + E1000E_UP
+    + E1000E_LINK
+    + DHCP_OK
+    + TX_BURST_OK
+    + e1000e_interrupts(9)
+    + e1000e_parks(24)
+    + NVME_OK
+    + BLK_MODERN
+    + BLK_ON
+    + INPUT_ON
+    + blk_waits()
+    + SEAT_OK
+    + NETD_AP_OK
+    + RESTART_OK
+    + SYS_NETD_E1000E
+    + SYS_NET_TEST
+    + SUITE_PASSED
+)
 SHELL_E1000E_OK = (RING1_PARKED + E1000E_UP + SEAT_OK).replace(r"\n", "\r\n")
 
 # The e1000e-msi boots (AGAST #4895): the e1000e boots with nic-msi, on the
 # X99's APIC mode. The 82574L's one MSI message in place of its MSI-X
 # entries, the LAPIC in xAPIC mode (IR_ON is already 8-bit destinations).
-E1000E_MSI_ON = (r"[msix] e1000e: MSI on, MSI-X off, vector 66 for rx, tx and link (one message, 64-bit, "
-                 r"no per-vector masking), routed to the BSP through IRTE 194\n")
+E1000E_MSI_ON = (
+    r"[msix] e1000e: MSI on, MSI-X off, vector 66 for rx, tx and link (one message, 64-bit, "
+    r"no per-vector masking), routed to the BSP through IRTE 194\n"
+)
 LAPIC_XAPIC = r"      LAPIC mode: xAPIC\n"
 # On MSI (#4895) the one message follows netd to its AP, through its IRTE.
 NETD_MSI_AIMED = r"[msix] NIC MSI aimed at cpu 3 (APIC ID 3) for netd\n"
-E1000E_MSI_OK = LAPIC_XAPIC + E1000E_OK.replace(E1000E_ON, E1000E_MSI_ON).replace(NETD_AIMED, NETD_MSI_AIMED)
-SHELL_E1000E_MSI_OK = (LAPIC_XAPIC + IR_ON + E1000E_MSI_ON + RING1_PARKED + E1000E_UP + SEAT_OK).replace(r"\n", "\r\n")
+E1000E_MSI_OK = LAPIC_XAPIC + E1000E_OK.replace(E1000E_ON, E1000E_MSI_ON).replace(
+    NETD_AIMED, NETD_MSI_AIMED
+)
+SHELL_E1000E_MSI_OK = (
+    LAPIC_XAPIC + IR_ON + E1000E_MSI_ON + RING1_PARKED + E1000E_UP + SEAT_OK
+).replace(r"\n", "\r\n")
 
 
 # --------------------------------------------------------------------------
@@ -484,7 +592,9 @@ def _build_all() -> list[dict]:
 
 def _step_index(steps: list[dict], script: str) -> int:
     hits = [i for i, s in enumerate(steps) if script in str(s.get("run", ""))]
-    assert len(hits) == 1, f"want exactly one build-all step running {script}, got {hits}"
+    assert len(hits) == 1, (
+        f"want exactly one build-all step running {script}, got {hits}"
+    )
     return hits[0]
 
 
@@ -496,7 +606,9 @@ def test_msix_boot_runs_after_the_tier1_boot_and_before_the_log_upload():
     steps = _build_all()
     msix = _step_index(steps, MSIX_SCRIPT)
     assert msix > _step_index(steps, TIER1_SCRIPT)
-    uploads = [i for i, s in enumerate(steps) if "upload-artifact" in str(s.get("uses", ""))]
+    uploads = [
+        i for i, s in enumerate(steps) if "upload-artifact" in str(s.get("uses", ""))
+    ]
     assert uploads and min(uploads) > msix, "msix.log must be uploaded too"
 
 
@@ -507,7 +619,9 @@ def test_msix_step_is_a_real_gate_with_a_timeout():
     assert step.get("timeout-minutes")
     assert "boot-logs" in step["run"]
     # A self-contained step: ci_local may one day run steps out of order.
-    assert "SKIP_BUILD=1" in step["run"], "the step must consume the OS image, not build it"
+    assert "SKIP_BUILD=1" in step["run"], (
+        "the step must consume the OS image, not build it"
+    )
     [parsed] = [s for s in ci_local.load_steps() if MSIX_SCRIPT in s.run]
     assert not parsed.is_setup
 
@@ -529,26 +643,38 @@ def tree(tmp_path):
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
     shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
-    shutil.copy(REPO / "projects/indium/tools/os_build.py",
-                root / "projects/indium/tools/os_build.py")
-    shutil.copy(REPO / "projects/indium/tools/build_os.sh",
-                root / "projects/indium/tools/build_os.sh")
+    shutil.copy(
+        REPO / "projects/indium/tools/os_build.py",
+        root / "projects/indium/tools/os_build.py",
+    )
+    shutil.copy(
+        REPO / "projects/indium/tools/build_os.sh",
+        root / "projects/indium/tools/build_os.sh",
+    )
     _plant_image(root)
 
     # ...and stages the image through indium's planner, which ships every
     # Harland [[bin]] of the workspace: here, indium's init.
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
     for name in ("indium_build.py", "phase.py"):
-        shutil.copy(REPO / "projects/indium/tools" / name, root / "projects/indium/tools" / name)
+        shutil.copy(
+            REPO / "projects/indium/tools" / name, root / "projects/indium/tools" / name
+        )
     (root / "rz.toml").write_text('[workspace]\nmembers = ["projects/*"]\n')
     (root / "projects/indium/ritz.toml").write_text(
-        '[package]\nname = "indium"\n\n[[bin]]\nname = "init"\ntarget_os = "harland"\n')
+        '[package]\nname = "indium"\n\n[[bin]]\nname = "init"\ntarget_os = "harland"\n'
+    )
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     ovmf = tmp_path / "OVMF_CODE.fd"
     ovmf.write_bytes(b"")
-    return {"root": root, "script": tools / "test_msix_boot.sh", "stubs": stubs,
-            "ovmf": ovmf, "tmp": tmp_path}
+    return {
+        "root": root,
+        "script": tools / "test_msix_boot.sh",
+        "stubs": stubs,
+        "ovmf": ovmf,
+        "tmp": tmp_path,
+    }
 
 
 def _stub(stubs: Path, name: str, body: str) -> None:
@@ -557,8 +683,16 @@ def _stub(stubs: Path, name: str, body: str) -> None:
     p.chmod(0o755)
 
 
-def _run(tree, serial: str = "", *, qemu=True, qemu_img=True, full_path=True,
-         env_extra=None, boots: str = "pc") -> subprocess.CompletedProcess:
+def _run(
+    tree,
+    serial: str = "",
+    *,
+    qemu=True,
+    qemu_img=True,
+    full_path=True,
+    env_extra=None,
+    boots: str = "pc",
+) -> subprocess.CompletedProcess:
     """Run the script against the stub QEMU with only `boots` (AGAST #5059).
 
     Default "pc": most tests assert a check on the primary boot. A test that
@@ -597,8 +731,13 @@ def _run(tree, serial: str = "", *, qemu=True, qemu_img=True, full_path=True,
         "SHELL_NET_SETTLE": "0",
         **(env_extra or {}),
     }
-    return subprocess.run(["/bin/bash", str(tree["script"])], env=env,
-                          capture_output=True, text=True, timeout=60)
+    return subprocess.run(
+        ["/bin/bash", str(tree["script"])],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
 
 
 @pytest.mark.integration
@@ -647,7 +786,9 @@ def test_all_checks_pass_and_the_serial_log_is_kept(tree):
     assert "PASS: virtio-net delivered 8 interrupts on its vector" in r.stdout
     assert "interrupts: 8" in (keep / "msix.log").read_text()
     assert "[vtd] translation on" in (keep / "msix-vtd.log").read_text()
-    assert "9 bytes from 10.0.2.2: icmp_seq=1" in (keep / "msix-vtd-shell.log").read_text()
+    assert (
+        "9 bytes from 10.0.2.2: icmp_seq=1" in (keep / "msix-vtd-shell.log").read_text()
+    )
     assert "PASS: VT-d DMA translation is on" in r.stdout
 
 
@@ -770,17 +911,24 @@ def test_boots_pc_then_q35_with_the_nic_behind_intel_iommu(tree):
     with iommu_platform=on. The first stays pc with no IOMMU."""
     r = _run(tree, PASSED, boots=ALL_BOOTS)
     assert r.returncode == 0, r.stdout + r.stderr
-    pc, vtd, _shell, _e1k, _e1k_shell, _msi, _msi_shell = (tree["tmp"] / "stub.log").read_text().splitlines()
+    pc, vtd, _shell, _e1k, _e1k_shell, _msi, _msi_shell = (
+        (tree["tmp"] / "stub.log").read_text().splitlines()
+    )
     assert "-machine pc " in pc and "iommu" not in pc
     assert "-machine q35,kernel-irqchip=split " in vtd
     assert "-device intel-iommu,intremap=on,eim=on " in vtd
     # before the PCI devices it translates
     assert vtd.index("intel-iommu") < vtd.index("virtio-blk-pci")
-    assert ("virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on"
-            in vtd)
+    assert (
+        "virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on"
+        in vtd
+    )
     # the same devices on both
-    for dev in ("virtio-blk-pci,drive=initramfs,disable-legacy=on", "-device virtio-keyboard-pci",
-                "-device nvme,serial=harland-msix"):
+    for dev in (
+        "virtio-blk-pci,drive=initramfs,disable-legacy=on",
+        "-device virtio-keyboard-pci",
+        "-device nvme,serial=harland-msix",
+    ):
         assert dev in pc and dev in vtd, dev
     assert "-netdev user,id=net0" in pc
 
@@ -793,14 +941,22 @@ def test_translating_boots_put_the_nic_on_a_hub_with_the_wire(tree):
     The pc boot and the shell boots keep the plain user netdev."""
     r = _run(tree, PASSED, boots=ALL_BOOTS)
     assert r.returncode == 0, r.stdout + r.stderr
-    pc, vtd, shell, e1k, e1k_shell, msi, msi_shell = (tree["tmp"] / "stub.log").read_text().splitlines()
+    pc, vtd, shell, e1k, e1k_shell, msi, msi_shell = (
+        (tree["tmp"] / "stub.log").read_text().splitlines()
+    )
     wires = (tree["tmp"] / "wire.log").read_text().splitlines()
     assert len(wires) == 3
     for boot, wire in ((vtd, wires[0]), (e1k, wires[1]), (msi, wires[2])):
         assert "-netdev hubport,id=net0,hubid=0 " in boot
-        assert "-netdev user,id=slirp0 -netdev hubport,id=hp1,hubid=0,netdev=slirp0 " in boot
-        m = re.search(r"dgram,id=wire0,local.type=inet,local.host=127.0.0.1,local.port=(\d+),"
-                      r"remote.type=inet,remote.host=127.0.0.1,remote.port=(\d+)", boot)
+        assert (
+            "-netdev user,id=slirp0 -netdev hubport,id=hp1,hubid=0,netdev=slirp0 "
+            in boot
+        )
+        m = re.search(
+            r"dgram,id=wire0,local.type=inet,local.host=127.0.0.1,local.port=(\d+),"
+            r"remote.type=inet,remote.host=127.0.0.1,remote.port=(\d+)",
+            boot,
+        )
         assert m, boot
         assert f"--listen {m.group(2)} --qemu {m.group(1)} " in wire
         assert "--owner netd-busy " in wire
@@ -812,19 +968,49 @@ def test_translating_boots_put_the_nic_on_a_hub_with_the_wire(tree):
 @pytest.mark.parametrize(
     "serial, wire, want",
     [
-        (VTD_OK.replace(NETD_ON_AP, r"[net-ring1] /bin/netd pid 2 on cpu 0\n"), None,
-         "netd was not pinned to an AP"),
-        (VTD_OK.replace(NETD_AIMED, ""), None, "the NIC's MSI-X was not aimed at netd's cpu 3"),
-        (VTD_OK.replace(NETD_POLLS, r"[netd] polling on cpu 3: never parks (netd-spin)\n"), None,
-         "netd did not report polling on cpu 3"),
-        (VTD_OK.replace(BUSY_DONE, ""), None, "the busy-BSP window did not open and close"),
-        (VTD_OK, BUSY_ANSWERED.replace('"received": 10, "lost": 0', '"received": 0, "lost": 10'),
-         "netd did not answer every echo while the BSP was busy"),
-        (VTD_OK, '{"owner": "netd-busy", "error": "no ready line"}',
-         "netd did not answer every echo while the BSP was busy"),
+        (
+            VTD_OK.replace(NETD_ON_AP, r"[net-ring1] /bin/netd pid 2 on cpu 0\n"),
+            None,
+            "netd was not pinned to an AP",
+        ),
+        (
+            VTD_OK.replace(NETD_AIMED, ""),
+            None,
+            "the NIC's MSI-X was not aimed at netd's cpu 3",
+        ),
+        (
+            VTD_OK.replace(
+                NETD_POLLS, r"[netd] polling on cpu 3: never parks (netd-spin)\n"
+            ),
+            None,
+            "netd did not report polling on cpu 3",
+        ),
+        (
+            VTD_OK.replace(BUSY_DONE, ""),
+            None,
+            "the busy-BSP window did not open and close",
+        ),
+        (
+            VTD_OK,
+            BUSY_ANSWERED.replace(
+                '"received": 10, "lost": 0', '"received": 0, "lost": 10'
+            ),
+            "netd did not answer every echo while the BSP was busy",
+        ),
+        (
+            VTD_OK,
+            '{"owner": "netd-busy", "error": "no ready line"}',
+            "netd did not answer every echo while the BSP was busy",
+        ),
     ],
-    ids=["netd-on-the-bsp", "msix-not-aimed", "netd-spins-by-default", "no-busy-window",
-         "echoes-lost-while-the-bsp-is-busy", "no-ready-line"],
+    ids=[
+        "netd-on-the-bsp",
+        "msix-not-aimed",
+        "netd-spins-by-default",
+        "no-busy-window",
+        "echoes-lost-while-the-bsp-is-busy",
+        "no-ready-line",
+    ],
 )
 def test_netd_on_its_ap_check_fails(tree, serial, wire, want):
     """AGAST #4877: each part of netd on a dedicated AP is its own verdict."""
@@ -847,8 +1033,12 @@ def test_netd_on_its_ap_check_fails(tree, serial, wire, want):
     ids=["no-interrupt-remapping", "no-translation", "nic-without-bit-33"],
 )
 def test_translating_boot_check_missing_fails(tree, drop, want):
-    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": VTD_OK.replace(drop, "")},
-             boots="vtd")
+    r = _run(
+        tree,
+        PASSED,
+        env_extra={"FAKE_SERIAL_VTD": VTD_OK.replace(drop, "")},
+        boots="vtd",
+    )
     assert r.returncode == 1, r.stdout + r.stderr
     assert want in r.stdout
 
@@ -857,23 +1047,43 @@ def test_translating_boot_check_missing_fails(tree, drop, want):
 def test_translating_boot_keeps_every_device_check(tree):
     """A check that fails only on the translating boot fails the script: the
     storage, NVMe and NIC assertions run on both boots."""
-    r = _run(tree, PASSED.replace(blk_waits(), ""),
-             env_extra={"FAKE_SERIAL_VTD": VTD_OK.replace(blk_waits(), "")},
-             boots="pc vtd")
+    r = _run(
+        tree,
+        PASSED.replace(blk_waits(), ""),
+        env_extra={"FAKE_SERIAL_VTD": VTD_OK.replace(blk_waits(), "")},
+        boots="pc vtd",
+    )
     assert r.returncode == 1
     # both boots report it, each under its own header
     assert r.stdout.count("no virtio-blk MSI-X read check logged") == 2
-    assert "===== msix boot (pc) =====" in r.stdout and "===== msix boot (vtd) =====" in r.stdout
+    assert (
+        "===== msix boot (pc) =====" in r.stdout
+        and "===== msix boot (vtd) =====" in r.stdout
+    )
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("drop", [DHCP_OK, TX_BURST_OK, NIC_ON, interrupts(8), NET_MODERN, RX_CAPPED],
-                         ids=["no-dhcp", "no-burst", "no-msix", "no-interrupts", "legacy", "queue-not-capped"])
+@pytest.mark.parametrize(
+    "drop",
+    [DHCP_OK, TX_BURST_OK, NIC_ON, interrupts(8), NET_MODERN, RX_CAPPED],
+    ids=[
+        "no-dhcp",
+        "no-burst",
+        "no-msix",
+        "no-interrupts",
+        "legacy",
+        "queue-not-capped",
+    ],
+)
 def test_translating_boot_keeps_every_nic_check(tree, drop):
     """AGAST #4735: the NIC checks hold through the ring-1 driver: a lease,
     the burst, MSI-X on with interrupts delivered, modern, RX capped."""
-    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": VTD_OK.replace(drop, "")},
-             boots="vtd")
+    r = _run(
+        tree,
+        PASSED,
+        env_extra={"FAKE_SERIAL_VTD": VTD_OK.replace(drop, "")},
+        boots="vtd",
+    )
     assert r.returncode == 1, r.stdout + r.stderr
     assert "===== msix boot (vtd) =====" in r.stdout.split("FAIL:")[0]
 
@@ -889,7 +1099,10 @@ def test_translation_claimed_on_pc_fails(tree):
 def test_pci_left_port_io_without_an_mcfg_fails(tree):
     r = _run(tree, PASSED.replace(PCI_PORT_IO, ""))
     assert r.returncode == 1, r.stdout + r.stderr
-    assert 'FAIL: no "[pci] no MCFG: segment 0 only, port I/O" on the pc machine' in r.stdout
+    assert (
+        'FAIL: no "[pci] no MCFG: segment 0 only, port I/O" on the pc machine'
+        in r.stdout
+    )
 
 
 @pytest.mark.integration
@@ -909,19 +1122,38 @@ def test_nvme_interrupts_pass(tree):
     r = _run(tree, PASSED)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "PASS: NVMe is in MSI-X mode" in r.stdout
-    assert "PASS: NVMe delivered 5 MSI-X interrupts, 3 commands waited for theirs, none missed" in r.stdout
-    assert "PASS: NVMe idle interrupt wait slept: halted 1 times in one watchdog round" in r.stdout
+    assert (
+        "PASS: NVMe delivered 5 MSI-X interrupts, 3 commands waited for theirs, none missed"
+        in r.stdout
+    )
+    assert (
+        "PASS: NVMe idle interrupt wait slept: halted 1 times in one watchdog round"
+        in r.stdout
+    )
     # The script computed the pattern's fingerprint itself and it matched
-    assert f"PASS: NVMe read LBAs 32568-32767 under MSI-X (fnv1a={NVME_FNV})" in r.stdout
+    assert (
+        f"PASS: NVMe read LBAs 32568-32767 under MSI-X (fnv1a={NVME_FNV})" in r.stdout
+    )
 
 
 @pytest.mark.integration
 def test_nvme_commands_that_never_halted_still_pass(tree):
     """Every command's interrupt beat its wait's first check (H = 0): legal,
     the idle wait still proves the wait sleeps (AGAST #4246)"""
-    serial = (NVME_TABLE + MODERN_OK + NIC_ON + interrupts(8) + NVME_ON + NVME_READ
-              + nvme_interrupts(5) + r"[msix] nvme waits halted: 0\n" + nvme_idle(1) + WAITS_OK
-              + NIC_REFUSED + SUITE_PASSED)
+    serial = (
+        NVME_TABLE
+        + MODERN_OK
+        + NIC_ON
+        + interrupts(8)
+        + NVME_ON
+        + NVME_READ
+        + nvme_interrupts(5)
+        + r"[msix] nvme waits halted: 0\n"
+        + nvme_idle(1)
+        + WAITS_OK
+        + NIC_REFUSED
+        + SUITE_PASSED
+    )
     r = _run(tree, serial)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "PASS: NVMe idle interrupt wait slept" in r.stdout
@@ -934,28 +1166,64 @@ def test_nvme_commands_that_never_halted_still_pass(tree):
         # Still polled: no table programmed
         (NVME_READ + nvme_interrupts(5), "NVMe did not come up in MSI-X mode"),
         # Entries programmed but nothing delivered (masked, or no IEN on the CQ)
-        (NVME_ON + NVME_READ + nvme_interrupts(0), "NVMe MSI-X interrupt counter is 0, want > 0"),
+        (
+            NVME_ON + NVME_READ + nvme_interrupts(0),
+            "NVMe MSI-X interrupt counter is 0, want > 0",
+        ),
         (NVME_ON + NVME_READ, "NVMe MSI-X interrupt counter is missing"),
         # Some completions only seen by polling: e.g. the I/O CQ without IEN
-        (NVME_ON + NVME_READ + nvme_interrupts(2, 3), "3 NVMe completions arrived without an interrupt"),
+        (
+            NVME_ON + NVME_READ + nvme_interrupts(2, 3),
+            "3 NVMe completions arrived without an interrupt",
+        ),
         # Interrupts delivered but the driver never waited for one: still polled
-        (NVME_ON + NVME_READ + nvme_interrupts(5, 0, 0), "no NVMe command waited for its MSI-X interrupt"),
+        (
+            NVME_ON + NVME_READ + nvme_interrupts(5, 0, 0),
+            "no NVMe command waited for its MSI-X interrupt",
+        ),
         # The idle wait was not run or logged
-        (NVME_ON + NVME_READ + nvme_interrupts(5) + NVME_HALTED, "no NVMe idle interrupt wait logged"),
+        (
+            NVME_ON + NVME_READ + nvme_interrupts(5) + NVME_HALTED,
+            "no NVMe idle interrupt wait logged",
+        ),
         # The idle wait spun on the counter instead of sleeping in hlt...
-        (NVME_ON + NVME_READ + nvme_interrupts(5) + nvme_idle(0), "NVMe idle interrupt wait never halted"),
+        (
+            NVME_ON + NVME_READ + nvme_interrupts(5) + nvme_idle(0),
+            "NVMe idle interrupt wait never halted",
+        ),
         # ...or spun while still counting its rounds as hlts
-        (NVME_ON + NVME_READ + nvme_interrupts(5) + nvme_idle(550028),
-         "NVMe idle interrupt wait halted 550028 times (> 64)"),
+        (
+            NVME_ON + NVME_READ + nvme_interrupts(5) + nvme_idle(550028),
+            "NVMe idle interrupt wait halted 550028 times (> 64)",
+        ),
         # The read under MSI-X failed or returned the wrong data
         (NVME_ON + nvme_interrupts(5), "no NVMe read under MSI-X"),
-        (NVME_ON + r"[msix] nvme harland-msix nsid 1: LBA 32568-32767 read failed\n" + nvme_interrupts(5),
-         "no NVMe read under MSI-X"),
-        (NVME_ON + r"[msix] nvme harland-msix nsid 1: LBA 32568-32767 fnv1a=12345\n" + nvme_interrupts(5),
-         f"want fnv1a={NVME_FNV}"),
+        (
+            NVME_ON
+            + r"[msix] nvme harland-msix nsid 1: LBA 32568-32767 read failed\n"
+            + nvme_interrupts(5),
+            "no NVMe read under MSI-X",
+        ),
+        (
+            NVME_ON
+            + r"[msix] nvme harland-msix nsid 1: LBA 32568-32767 fnv1a=12345\n"
+            + nvme_interrupts(5),
+            f"want fnv1a={NVME_FNV}",
+        ),
     ],
-    ids=["polled", "zero-interrupts", "no-counter", "completions-without-interrupt", "never-waited",
-         "no-idle-wait", "idle-never-halted", "idle-spun-counting", "no-read", "read-failed", "wrong-data"],
+    ids=[
+        "polled",
+        "zero-interrupts",
+        "no-counter",
+        "completions-without-interrupt",
+        "never-waited",
+        "no-idle-wait",
+        "idle-never-halted",
+        "idle-spun-counting",
+        "no-read",
+        "read-failed",
+        "wrong-data",
+    ],
 )
 def test_nvme_msix_check_fails(tree, nvme, want):
     serial = NVME_TABLE + MODERN_OK + NIC_ON + interrupts(8) + nvme + SUITE_PASSED
@@ -973,7 +1241,10 @@ def test_nvme_msix_check_fails(tree, nvme, want):
 def test_virtio_waits_pass(tree):
     r = _run(tree, PASSED)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "PASS: virtio-blk delivered 17 MSI-X interrupts, 8 requests waited for theirs" in r.stdout
+    assert (
+        "PASS: virtio-blk delivered 17 MSI-X interrupts, 8 requests waited for theirs"
+        in r.stdout
+    )
     assert "PASS: virtio-input is in MSI-X mode" in r.stdout
     assert "PASS: virtio-net RX waited on its vector 880 times, halted 880" in r.stdout
 
@@ -982,78 +1253,168 @@ def test_virtio_waits_pass(tree):
 @pytest.mark.parametrize(
     "waits, want",
     [
-        (BLK_ON + INPUT_ON + blk_waits() + net_rx_waits(),
-         "virtio-blk was not driven over the modern (MMIO) transport"),
-        (BLK_MODERN + INPUT_ON + blk_waits() + net_rx_waits(),
-         "virtio-blk did not come up in MSI-X mode"),
+        (
+            BLK_ON + INPUT_ON + blk_waits() + net_rx_waits(),
+            "virtio-blk was not driven over the modern (MMIO) transport",
+        ),
+        (
+            BLK_MODERN + INPUT_ON + blk_waits() + net_rx_waits(),
+            "virtio-blk did not come up in MSI-X mode",
+        ),
         # Requests polled although the vector fired
-        (BLK_MODERN + BLK_ON + INPUT_ON + blk_waits(waited=0) + net_rx_waits(),
-         "no virtio-blk request waited"),
-        (BLK_MODERN + BLK_ON + INPUT_ON + blk_waits(data="DIFFERENT") + net_rx_waits(),
-         "returned data: DIFFERENT"),
-        (BLK_MODERN + BLK_ON + blk_waits() + net_rx_waits(),
-         "virtio-input did not come up in MSI-X mode"),
+        (
+            BLK_MODERN + BLK_ON + INPUT_ON + blk_waits(waited=0) + net_rx_waits(),
+            "no virtio-blk request waited",
+        ),
+        (
+            BLK_MODERN
+            + BLK_ON
+            + INPUT_ON
+            + blk_waits(data="DIFFERENT")
+            + net_rx_waits(),
+            "returned data: DIFFERENT",
+        ),
+        (
+            BLK_MODERN + BLK_ON + blk_waits() + net_rx_waits(),
+            "virtio-input did not come up in MSI-X mode",
+        ),
         # The DHCP window back on a fixed delay
-        (BLK_MODERN + BLK_ON + INPUT_ON + blk_waits() + net_rx_waits(0, 0),
-         "never waited on the RX vector"),
+        (
+            BLK_MODERN + BLK_ON + INPUT_ON + blk_waits() + net_rx_waits(0, 0),
+            "never waited on the RX vector",
+        ),
         # Waits that spin on the counter instead of hlt
-        (BLK_MODERN + BLK_ON + INPUT_ON + blk_waits() + net_rx_waits(880, 0),
-         "never halted: they spin"),
+        (
+            BLK_MODERN + BLK_ON + INPUT_ON + blk_waits() + net_rx_waits(880, 0),
+            "never halted: they spin",
+        ),
     ],
-    ids=["blk-legacy", "blk-polled", "blk-never-waited", "blk-wrong-data", "input-polled",
-         "net-no-rx-wait", "net-rx-spins"],
+    ids=[
+        "blk-legacy",
+        "blk-polled",
+        "blk-never-waited",
+        "blk-wrong-data",
+        "input-polled",
+        "net-no-rx-wait",
+        "net-rx-spins",
+    ],
 )
 def test_virtio_wait_check_fails(tree, waits, want):
-    serial = NVME_TABLE + MODERN_OK + NIC_ON + interrupts(8) + NVME_OK + waits + SUITE_PASSED
+    serial = (
+        NVME_TABLE + MODERN_OK + NIC_ON + interrupts(8) + NVME_OK + waits + SUITE_PASSED
+    )
     r = _run(tree, serial)
     assert r.returncode == 1, r.stdout + r.stderr
     assert want in r.stdout, r.stdout
 
 
+# Each claim of the NIC's private domain, broken one at a time on the
+# translating boot: (row id, the vtd serial, the verdict it must print).
+NIC_DOMAIN_BREAKS = [
+    (
+        "no-domain",
+        VTD_OK.replace(NIC_DOMAIN, ""),
+        "the NIC got no private DMA domain before its bus master",
+    ),
+    (
+        "not-held",
+        VTD_OK.replace(
+            TE_ON, TE_ON.replace("1 requester(s) held", "0 requester(s) held")
+        ),
+        "was not held out of the identity domain",
+    ),
+    (
+        "no-fault",
+        VTD_OK.replace(NIC_FAULT, ""),
+        "no fault record with the NIC's source ID (0000:00:04.0)",
+    ),
+    (
+        "fault-from-another-source",
+        VTD_OK.replace(
+            NIC_FAULT, NIC_FAULT.replace("ID 0000:00:04.0", "ID 0000:00:05.0")
+        ),
+        "no fault record with the NIC's source ID (0000:00:04.0)",
+    ),
+    (
+        "no-unit-record",
+        VTD_OK.replace(NIC_FAULT_RECORD, ""),
+        "was not logged from the unit",
+    ),
+    ("no-device-dma", VTD_OK.replace(NIC_DMA, ""), "no device DMA into a granted page"),
+    (
+        "dma-in-another-domain",
+        VTD_OK.replace(
+            DMA_RUN_POOL, DMA_RUN_POOL.replace("in domain 2", "in domain 1")
+        ),
+        "not its private domain 2",
+    ),
+    (
+        "dma-at-a-ram-address",
+        VTD_OK.replace(NIC_DMA, NIC_DMA.replace("IOVA 68719507456", "IOVA 29048832")),
+        "below the private IOVA base",
+    ),
+    (
+        "dma-outside-the-runs",
+        VTD_OK.replace(DMA_RUN_POOL, ""),
+        "is in no run DrvDmaAlloc granted the driver",
+    ),
+    (
+        "pool-in-4k-entries",
+        VTD_OK.replace(
+            DMA_RUN_LEAVES,
+            DMA_RUN_LEAVES.replace("2 IOMMU entries", "1024 IOMMU entries"),
+        ),
+        "is not one IOMMU entry per leaf: 1024 page(s) in 1024 IOMMU entries",
+    ),
+    (
+        "no-whole-leaf-run",
+        VTD_OK.replace(DMA_RUN_LEAVES, ""),
+        "no DrvDmaAlloc run of whole 2 MiB leaves",
+    ),
+    (
+        "ring1-not-allowed",
+        VTD_OK.replace(NIC_ALLOWED, ""),
+        "net_ring1_allowed is false on the translating boot",
+    ),
+    # the pre-cutover verdict: the owner stayed in the kernel
+    (
+        "owner-in-the-kernel",
+        VTD_OK.replace(
+            NIC_ALLOWED,
+            NIC_ALLOWED.replace(
+                "the owner is /bin/netd", "the owner stays in the kernel"
+            ),
+        ),
+        "net_ring1_allowed is false on the translating boot",
+    ),
+]
+
+
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    "vtd, want",
-    [
-        (VTD_OK.replace(NIC_DOMAIN, ""), "the NIC got no private DMA domain before its bus master"),
-        (VTD_OK.replace(TE_ON, TE_ON.replace("1 requester(s) held", "0 requester(s) held")),
-         "was not held out of the identity domain"),
-        (VTD_OK.replace(NIC_FAULT, ""), "no fault record with the NIC's source ID (0000:00:04.0)"),
-        (VTD_OK.replace(NIC_FAULT, NIC_FAULT.replace("ID 0000:00:04.0", "ID 0000:00:05.0")),
-         "no fault record with the NIC's source ID (0000:00:04.0)"),
-        (VTD_OK.replace(NIC_FAULT_RECORD, ""), "was not logged from the unit"),
-        (VTD_OK.replace(NIC_DMA, ""), "no device DMA into a granted page"),
-        (VTD_OK.replace(DMA_RUN_POOL, DMA_RUN_POOL.replace("in domain 2", "in domain 1")), "not its private domain 2"),
-        (VTD_OK.replace(NIC_DMA, NIC_DMA.replace("IOVA 68719507456", "IOVA 29048832")), "below the private IOVA base"),
-        (VTD_OK.replace(DMA_RUN_POOL, ""), "is in no run DrvDmaAlloc granted the driver"),
-        (VTD_OK.replace(DMA_RUN_LEAVES, DMA_RUN_LEAVES.replace("2 IOMMU entries", "1024 IOMMU entries")),
-         "is not one IOMMU entry per leaf: 1024 page(s) in 1024 IOMMU entries"),
-        (VTD_OK.replace(DMA_RUN_LEAVES, ""), "no DrvDmaAlloc run of whole 2 MiB leaves"),
-        (VTD_OK.replace(NIC_ALLOWED, ""), "net_ring1_allowed is false on the translating boot"),
-        # the pre-cutover verdict: the owner stayed in the kernel
-        (VTD_OK.replace(NIC_ALLOWED, NIC_ALLOWED.replace("the owner is /bin/netd", "the owner stays in the kernel")),
-         "net_ring1_allowed is false on the translating boot"),
-    ],
-    ids=["no-domain", "not-held", "no-fault", "fault-from-another-source", "no-unit-record",
-         "no-device-dma", "dma-in-another-domain", "dma-at-a-ram-address", "dma-outside-the-runs",
-         "pool-in-4k-entries", "no-whole-leaf-run",
-         "ring1-not-allowed", "owner-in-the-kernel"],
-)
-def test_nic_private_domain_check_fails(tree, vtd, want):
+def test_nic_private_domain_check_fails(tree):
     """AGAST #4724: each claim of the NIC's private domain is checked on the
-    translating boot."""
-    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": vtd}, boots="vtd")
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert want in r.stdout
+    translating boot. One test over a table: a failure names its row."""
+    wrong = []
+    for row, vtd, want in NIC_DOMAIN_BREAKS:
+        r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": vtd}, boots="vtd")
+        if r.returncode != 1 or want not in r.stdout:
+            wrong.append(f"{row}: rc={r.returncode}, wanted {want!r}")
+    assert not wrong, "\n".join(wrong)
 
 
 @pytest.mark.integration
 def test_nic_private_domain_passes_on_the_translating_boot(tree):
     r = _run(tree, PASSED, boots="pc vtd")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert ("PASS: the NIC DMA'd a frame into granted IOVA 0x1000007800 (domain 2, the driver's DrvDmaAlloc run "
-            "at 0x1000007000)") in r.stdout
+    assert (
+        "PASS: the NIC DMA'd a frame into granted IOVA 0x1000007800 (domain 2, the driver's DrvDmaAlloc run "
+        "at 0x1000007000)"
+    ) in r.stdout
     assert "PASS: no IOMMU: the NIC stays on physical addresses" in r.stdout
-    assert "PASS: 1 DrvDmaAlloc run(s) of whole 2 MiB leaves: 1024 pages in 2 IOMMU entries" in r.stdout
+    assert (
+        "PASS: 1 DrvDmaAlloc run(s) of whole 2 MiB leaves: 1024 pages in 2 IOMMU entries"
+        in r.stdout
+    )
 
 
 @pytest.mark.integration
@@ -1061,7 +1422,10 @@ def test_nic_private_domain_passes_on_the_translating_boot(tree):
     "pc, want",
     [
         (PASSED + NIC_DOMAIN, "a private NIC DMA domain on the pc machine"),
-        (PASSED.replace(NIC_REFUSED, ""), 'no "[nic-dma] ring-1 owner refused" on the pc machine'),
+        (
+            PASSED.replace(NIC_REFUSED, ""),
+            'no "[nic-dma] ring-1 owner refused" on the pc machine',
+        ),
     ],
     ids=["domain-on-pc", "no-refusal-on-pc"],
 )
@@ -1082,7 +1446,10 @@ def test_ring1_owner_passes_on_the_translating_boot(tree):
     r = _run(tree, PASSED, boots="pc vtd")
     assert r.returncode == 0, r.stdout + r.stderr
     vtd = r.stdout.split("===== msix boot (vtd) =====")[1]
-    assert "PASS: the kernel spawned /bin/netd (pid 2) and it parked with generation 2 published" in vtd
+    assert (
+        "PASS: the kernel spawned /bin/netd (pid 2) and it parked with generation 2 published"
+        in vtd
+    )
     assert "PASS: no /bin/virtio-net: the driver is netd's library" in vtd
     assert "PASS: netd's virtio-net library brought the NIC up" in vtd
     assert "PASS: virtio_net_init did not run: netd is the NIC's only owner" in vtd
@@ -1096,23 +1463,49 @@ def test_ring1_owner_passes_on_the_translating_boot(tree):
 @pytest.mark.parametrize(
     "vtd, want",
     [
-        (VTD_OK.replace(RING1_PARKED, ""), "/bin/netd was not spawned, or did not park"),
-        (VTD_OK.replace(RING1_PARKED, RING1_PARKED.replace("generation 2", "generation 0")),
-         "/bin/netd was not spawned, or did not park"),
+        (
+            VTD_OK.replace(RING1_PARKED, ""),
+            "/bin/netd was not spawned, or did not park",
+        ),
+        (
+            VTD_OK.replace(
+                RING1_PARKED, RING1_PARKED.replace("generation 2", "generation 0")
+            ),
+            "/bin/netd was not spawned, or did not park",
+        ),
         # D9: the driver binary is gone
-        (VTD_OK.replace(RING1_PARKED, RING1_PARKED.replace("/bin/netd", "/bin/virtio-net")),
-         "the log names /bin/virtio-net"),
+        (
+            VTD_OK.replace(
+                RING1_PARKED, RING1_PARKED.replace("/bin/netd", "/bin/virtio-net")
+            ),
+            "the log names /bin/virtio-net",
+        ),
         (VTD_OK.replace(DRIVER_UP, ""), 'no "[virtio-net] up: MAC published"'),
         # both owners on one boot
         (VTD_OK.replace(DRIVER_UP, DRIVER_UP + KERNEL_NETDEV), "ran beside netd"),
         (VTD_OK.replace(DRIVER_UP, DRIVER_UP + KERNEL_NIC_UP), "ran beside netd"),
         # the park counter replaces halted > 0
         (VTD_OK.replace(driver_parks(41), ""), "no NIC owner park count logged"),
-        (VTD_OK.replace(driver_parks(41), driver_parks(0)), "never parked in DrvIrqWait"),
-        (VTD_OK.replace(driver_parks(41), net_rx_waits()), "no NIC owner park count logged"),
+        (
+            VTD_OK.replace(driver_parks(41), driver_parks(0)),
+            "never parked in DrvIrqWait",
+        ),
+        (
+            VTD_OK.replace(driver_parks(41), net_rx_waits()),
+            "no NIC owner park count logged",
+        ),
     ],
-    ids=["not-spawned", "unpublished", "driver-binary", "no-driver-banner", "netdev-banner-too",
-         "kernel-banner-too", "no-park-count", "never-parked", "halts-instead-of-parks"],
+    ids=[
+        "not-spawned",
+        "unpublished",
+        "driver-binary",
+        "no-driver-banner",
+        "netdev-banner-too",
+        "kernel-banner-too",
+        "no-park-count",
+        "never-parked",
+        "halts-instead-of-parks",
+    ],
 )
 def test_ring1_owner_check_fails(tree, vtd, want):
     r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": vtd}, boots="vtd")
@@ -1136,7 +1529,10 @@ def test_seat_handoff_passes_on_the_translating_boot(tree):
     assert r.returncode == 0, r.stdout + r.stderr
     vtd = r.stdout.split("===== msix boot (vtd) =====")[1]
     assert "PASS: the kernel handed the frame seat to /bin/netd (pid 2)" in vtd
-    assert "PASS: the seat went to the netd the kernel spawned at boot (pid 2): no second spawn" in vtd
+    assert (
+        "PASS: the seat went to the netd the kernel spawned at boot (pid 2): no second spawn"
+        in vtd
+    )
     assert "PASS: netd configured 10.0.2.15 itself, after the handoff" in vtd
 
 
@@ -1144,16 +1540,25 @@ def test_seat_handoff_passes_on_the_translating_boot(tree):
 @pytest.mark.parametrize(
     "vtd, want",
     [
-        (VTD_OK.replace(SEAT_NETD, ""), "the kernel did not hand the frame seat to /bin/netd"),
+        (
+            VTD_OK.replace(SEAT_NETD, ""),
+            "the kernel did not hand the frame seat to /bin/netd",
+        ),
         # D9: the handoff spawns nothing, so the seat goes to step 2's netd
-        (VTD_OK.replace(SEAT_NETD, SEAT_NETD.replace("pid 2", "pid 3")),
-         "the seat went to pid 3, not the netd spawned at boot (pid 2)"),
+        (
+            VTD_OK.replace(SEAT_NETD, SEAT_NETD.replace("pid 2", "pid 3")),
+            "the seat went to pid 3, not the netd spawned at boot (pid 2)",
+        ),
         (VTD_OK.replace(NETD_CONFIGURED, ""), "netd logged no lease of its own"),
         # netd's lease must come after the seat moved: before it, the kernel
         # still owned TX (and without the restart run, whose replacements
         # log leases of their own after it)
-        (VTD_OK.replace(RESTART_OK, "").replace(SEAT_OK, NETD_CONFIGURED + SEAT_RELEASE + SEAT_NETD),
-         "netd logged no lease of its own"),
+        (
+            VTD_OK.replace(RESTART_OK, "").replace(
+                SEAT_OK, NETD_CONFIGURED + SEAT_RELEASE + SEAT_NETD
+            ),
+            "netd logged no lease of its own",
+        ),
     ],
     ids=["no-handoff", "second-spawn", "no-netd-lease", "lease-before-handoff"],
 )
@@ -1167,7 +1572,9 @@ def test_seat_handoff_check_fails(tree, vtd, want):
 def test_the_release_is_best_effort(tree):
     """DHCPRELEASE is one try (RING2_NET.md "Frame seat"): a release that
     could not be sent still hands the seat over and passes."""
-    vtd = VTD_OK.replace(SEAT_RELEASE, r"[net] DHCPRELEASE not sent: the TX ring is full\n")
+    vtd = VTD_OK.replace(
+        SEAT_RELEASE, r"[net] DHCPRELEASE not sent: the TX ring is full\n"
+    )
     r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": vtd}, boots="vtd")
     assert r.returncode == 0, r.stdout + r.stderr
 
@@ -1176,7 +1583,10 @@ def test_the_release_is_best_effort(tree):
 def test_an_untranslated_boot_spawns_no_netd(tree):
     r = _run(tree, PASSED + SEAT_NETD)
     assert r.returncode == 1, r.stdout + r.stderr
-    assert "FAIL: the pc machine handed the frame seat to netd: an untranslated boot spawns none" in r.stdout
+    assert (
+        "FAIL: the pc machine handed the frame seat to netd: an untranslated boot spawns none"
+        in r.stdout
+    )
 
 
 @pytest.mark.integration
@@ -1186,9 +1596,15 @@ def test_netd_restart_passes_on_the_translating_boot(tree):
     vtd = r.stdout.split("===== msix boot (vtd) =====")[1]
     assert "PASS: NetAddr answered NoDev after each of netd's 4 deaths" in vtd
     for n, ms in ((1, 250), (2, 500), (3, 1000)):
-        assert f"PASS: netd restart {n} after {ms} ms reached configured again: the NIC came back" in vtd
+        assert (
+            f"PASS: netd restart {n} after {ms} ms reached configured again: the NIC came back"
+            in vtd
+        )
     for pid in (2, 3, 4, 5):
-        assert f"PASS: netd pid {pid}'s death reset the NIC (status read back 0) before its restart" in vtd
+        assert (
+            f"PASS: netd pid {pid}'s death reset the NIC (status read back 0) before its restart"
+            in vtd
+        )
     assert "PASS: the restart budget was spent and NetAddr stayed NoDev" in vtd
 
 
@@ -1197,31 +1613,76 @@ def test_netd_restart_passes_on_the_translating_boot(tree):
     "vtd, want",
     [
         (VTD_OK.replace(RESTART_OK, ""), "pid 1 killed netd 0 times"),
-        (VTD_OK.replace(r"[net-restart] NetAddr NoDev after netd pid 4 died\n", ""),
-         "NetAddr answered NoDev after 3 of netd's 4 deaths"),
+        (
+            VTD_OK.replace(r"[net-restart] NetAddr NoDev after netd pid 4 died\n", ""),
+            "NetAddr answered NoDev after 3 of netd's 4 deaths",
+        ),
         # D9: each death resets the NIC before the restart
-        (VTD_OK.replace(nic_reset(3), ""), "netd pid 3's death (kill 2) did not quiesce the NIC"),
-        (VTD_OK.replace(nic_reset(3), nic_reset(3, 2)), "netd pid 3's NIC reset did not read back 0"),
-        (VTD_OK.replace(netd_killed(3) + netd_restarted(2, 4),
-                        netd_killed(3).replace(nic_reset(3), "") + netd_restarted(2, 4) + nic_reset(3)),
-         "netd pid 3's NIC reset came after its restart line"),
+        (
+            VTD_OK.replace(nic_reset(3), ""),
+            "netd pid 3's death (kill 2) did not quiesce the NIC",
+        ),
+        (
+            VTD_OK.replace(nic_reset(3), nic_reset(3, 2)),
+            "netd pid 3's NIC reset did not read back 0",
+        ),
+        (
+            VTD_OK.replace(
+                netd_killed(3) + netd_restarted(2, 4),
+                netd_killed(3).replace(nic_reset(3), "")
+                + netd_restarted(2, 4)
+                + nic_reset(3),
+            ),
+            "netd pid 3's NIC reset came after its restart line",
+        ),
         # A replacement that never got a lease
-        (VTD_OK.replace(netd_restarted(2, 4), netd_restarted(2, 4).replace(NETD_CONFIGURED, "")),
-         "netd restart 2 did not reach configured"),
+        (
+            VTD_OK.replace(
+                netd_restarted(2, 4), netd_restarted(2, 4).replace(NETD_CONFIGURED, "")
+            ),
+            "netd restart 2 did not reach configured",
+        ),
         # Restart 1 killed between its publish and its lease line (#4855)
-        (VTD_OK.replace(netd_restarted(1, 3) + netd_killed(3),
-                        netd_restarted(1, 3).replace(NETD_CONFIGURED, "") + netd_killed(3) + NETD_CONFIGURED),
-         "netd restart 1 did not reach configured ([netd] configured A) before it was killed"),
+        (
+            VTD_OK.replace(
+                netd_restarted(1, 3) + netd_killed(3),
+                netd_restarted(1, 3).replace(NETD_CONFIGURED, "")
+                + netd_killed(3)
+                + NETD_CONFIGURED,
+            ),
+            "netd restart 1 did not reach configured ([netd] configured A) before it was killed",
+        ),
         # The second restart came after the wrong backoff
-        (VTD_OK.replace("restart 2 of 3 in 500 ms", "restart 2 of 3 in 250 ms"),
-         "no \"[net] netd restart 2 of 3 in 500 ms\""),
-        (VTD_OK.replace(RESTART_SPENT, ""), "the kernel did not log the spent restart budget"),
+        (
+            VTD_OK.replace("restart 2 of 3 in 500 ms", "restart 2 of 3 in 250 ms"),
+            'no "[net] netd restart 2 of 3 in 500 ms"',
+        ),
+        (
+            VTD_OK.replace(RESTART_SPENT, ""),
+            "the kernel did not log the spent restart budget",
+        ),
         (VTD_OK.replace(RESTART_SETTLED, ""), "NetAddr did not stay NoDev"),
-        (VTD_OK.replace(RESTART_SETTLED, r"[net-restart] FAIL: netd pid 6 never reached configured\n"),
-         "[net-restart] FAIL"),
+        (
+            VTD_OK.replace(
+                RESTART_SETTLED,
+                r"[net-restart] FAIL: netd pid 6 never reached configured\n",
+            ),
+            "[net-restart] FAIL",
+        ),
     ],
-    ids=["no-kills", "no-nodev", "no-reset", "reset-not-zero", "reset-after-restart", "no-lease",
-         "lease-after-kill", "wrong-backoff", "no-budget-log", "no-settle", "test-fail"],
+    ids=[
+        "no-kills",
+        "no-nodev",
+        "no-reset",
+        "reset-not-zero",
+        "reset-after-restart",
+        "no-lease",
+        "lease-after-kill",
+        "wrong-backoff",
+        "no-budget-log",
+        "no-settle",
+        "test-fail",
+    ],
 )
 def test_netd_restart_check_fails(tree, vtd, want):
     r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": vtd}, boots="vtd")
@@ -1233,7 +1694,10 @@ def test_netd_restart_check_fails(tree, vtd, want):
 def test_an_untranslated_boot_runs_no_netd_restart(tree):
     r = _run(tree, PASSED + netd_killed(2))
     assert r.returncode == 1, r.stdout + r.stderr
-    assert "FAIL: the pc machine ran the netd restart test: an untranslated boot has no netd" in r.stdout
+    assert (
+        "FAIL: the pc machine ran the netd restart test: an untranslated boot has no netd"
+        in r.stdout
+    )
 
 
 @pytest.mark.unit
@@ -1262,13 +1726,19 @@ def test_the_boot_images_carry_the_driver():
 def test_vtd_shell_boots_init_interactive_with_a_udp_hostfwd(tree):
     r = _run(tree, PASSED, boots=ALL_BOOTS)
     assert r.returncode == 0, r.stdout + r.stderr
-    _pc, vtd, shell, _e1k, _e1k_shell, _msi, _msi_shell = (tree["tmp"] / "stub.log").read_text().splitlines()
+    _pc, vtd, shell, _e1k, _e1k_shell, _msi, _msi_shell = (
+        (tree["tmp"] / "stub.log").read_text().splitlines()
+    )
     assert "-device intel-iommu,intremap=on,eim=on " in shell
     assert "initramfs-shell.qcow2" in shell and "initramfs-shell" not in vtd
     assert "esp-shell" in shell
     port = shell.split("hostfwd=udp:127.0.0.1:")[1].split("-:")[0]
     assert f"hostfwd=udp:127.0.0.1:{port}-:{port}" in shell
-    assert "-chardev socket,id=con," in shell and "baudbase=921600" in shell and "isa-serial" in shell
+    assert (
+        "-chardev socket,id=con," in shell
+        and "baudbase=921600" in shell
+        and "isa-serial" in shell
+    )
     # AGAST #5013: below the ephemeral range, so no bind(0), this session's
     # HostUdp or another's, can be handed the hostfwd's port.
     assert int(port) < _ephemeral_low(), port
@@ -1279,7 +1749,9 @@ def _ephemeral_low() -> int:
 
 
 def _session_module():
-    spec = importlib.util.spec_from_file_location("shell_session", REPO / SESSION_SCRIPT)
+    spec = importlib.util.spec_from_file_location(
+        "shell_session", REPO / SESSION_SCRIPT
+    )
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -1325,7 +1797,9 @@ def test_msix_script_does_not_probe_and_release_a_port():
 def test_vtd_shell_net_session_passes(tree):
     r = _run(tree, PASSED, boots="vtd-shell")
     assert r.returncode == 0, r.stdout + r.stderr
-    shell = r.stdout.split("===== msix boot (vtd-shell): ring-3 networking =====")[1].split("=====")[0]
+    shell = r.stdout.split("===== msix boot (vtd-shell): ring-3 networking =====")[
+        1
+    ].split("=====")[0]
     assert "PASS: `ping -c 3 10.0.2.2`" in shell
     assert "PASS: `ping -6 -c 3 fec0::2`" in shell
     assert "PASS: the host listener on" in shell and "got one datagram `hello`" in shell
@@ -1337,7 +1811,10 @@ def test_vtd_shell_net_session_passes(tree):
     assert "a second bind of live port" in shell and "FAIL" not in shell
     assert shell.count("from a new process rebinds the port") == 6
     assert "PASS: the kernel handed the frame seat to /bin/netd (pid 2)" in shell
-    assert "PASS: the seat went to the netd the kernel spawned at boot (pid 2): no second spawn" in shell
+    assert (
+        "PASS: the seat went to the netd the kernel spawned at boot (pid 2): no second spawn"
+        in shell
+    )
     assert "PASS: `exit`: rzsh returns to init's shell mode" in shell
 
 
@@ -1347,18 +1824,27 @@ def test_vtd_shell_net_session_passes(tree):
     [
         ({"FAKE_PING": "ping: timeout"}, "FAIL: `ping -c 3 10.0.2.2`"),
         ({"FAKE_PING6": "ping: timeout"}, "FAIL: `ping -6 -c 3 fec0::2`"),
-        ({"FAKE_EXIST": "udp-recv: net_bind: Errno.Io (-5)"},
-         "answered Errno.Exist"),
-        ({"FAKE_SHELL_BANNER": SHELL_OK.replace("[net] seat -> netd pid 2\r\n", "")},
-         "FAIL: the kernel did not hand the frame seat to /bin/netd"),
+        ({"FAKE_EXIST": "udp-recv: net_bind: Errno.Io (-5)"}, "answered Errno.Exist"),
+        (
+            {"FAKE_SHELL_BANNER": SHELL_OK.replace("[net] seat -> netd pid 2\r\n", "")},
+            "FAIL: the kernel did not hand the frame seat to /bin/netd",
+        ),
         ({"FAKE_SHELL_BANNER": ""}, "FAIL: netd logged no lease"),
     ],
-    ids=["no-ping-reply", "no-ping6-reply", "second-bind-not-exist", "no-seat-handoff", "no-netd-lease"],
+    ids=[
+        "no-ping-reply",
+        "no-ping6-reply",
+        "second-bind-not-exist",
+        "no-seat-handoff",
+        "no-netd-lease",
+    ],
 )
 def test_vtd_shell_check_fails(tree, env, want):
     r = _run(tree, PASSED, env_extra=env, boots="vtd-shell")
     assert r.returncode == 1, r.stdout + r.stderr
-    shell = r.stdout.split("===== msix boot (vtd-shell): ring-3 networking =====")[1].split("=====")[0]
+    shell = r.stdout.split("===== msix boot (vtd-shell): ring-3 networking =====")[
+        1
+    ].split("=====")[0]
     assert want in shell, shell
 
 
@@ -1368,11 +1854,15 @@ def test_vtd_shell_check_fails(tree, env, want):
 
 
 def _e1000e_section(out: str) -> str:
-    return out.split("===== msix boot (e1000e) =====")[1].split("===== msix boot (e1000e-shell)")[0]
+    return out.split("===== msix boot (e1000e) =====")[1].split(
+        "===== msix boot (e1000e-shell)"
+    )[0]
 
 
 def _msi_section(out: str) -> str:
-    return out.split("===== msix boot (e1000e-msi) =====")[1].split("===== msix boot (e1000e-msi-shell)")[0]
+    return out.split("===== msix boot (e1000e-msi) =====")[1].split(
+        "===== msix boot (e1000e-msi-shell)"
+    )[0]
 
 
 @pytest.mark.integration
@@ -1382,13 +1872,17 @@ def test_e1000e_boots_qemus_82574l_behind_the_iommu(tree):
     e1000e always DMAs through the IOMMU); the fifth is the shell boot."""
     r = _run(tree, PASSED, boots=ALL_BOOTS)
     assert r.returncode == 0, r.stdout + r.stderr
-    _pc, vtd, _shell, e1k, e1k_shell, _msi, _msi_shell = (tree["tmp"] / "stub.log").read_text().splitlines()
+    _pc, vtd, _shell, e1k, e1k_shell, _msi, _msi_shell = (
+        (tree["tmp"] / "stub.log").read_text().splitlines()
+    )
     for line in (e1k, e1k_shell):
         assert "-machine q35,kernel-irqchip=split " in line
         assert "-device intel-iommu,intremap=on,eim=on " in line
         assert "-device e1000e,netdev=net0,romfile= " in line
         assert "virtio-net-pci" not in line and "iommu_platform" not in line
-    assert "initramfs-shell.qcow2" in e1k_shell and "hostfwd=udp:127.0.0.1:" in e1k_shell
+    assert (
+        "initramfs-shell.qcow2" in e1k_shell and "hostfwd=udp:127.0.0.1:" in e1k_shell
+    )
     assert "initramfs-shell" not in e1k
     assert "-device e1000e" not in vtd
 
@@ -1398,21 +1892,29 @@ def test_e1000e_boot_passes(tree):
     r = _run(tree, PASSED, boots="e1000e e1000e-shell")
     assert r.returncode == 0, r.stdout + r.stderr
     e1k = _e1000e_section(r.stdout)
-    for want in ("PASS: the kernel probed the 82574L (8086:10d3) for netd",
-                 "PASS: BAR0 is netd's one 128 KiB window; the MSI-X table (BAR3) is not granted",
-                 "PASS: netd's e1000e library posted the ring's 31 RX buffers",
-                 "PASS: DHCP got a lease over the e1000e NIC",
-                 "PASS: TX burst sent 300/300 frames",
-                 "PASS: e1000e is in MSI-X mode",
-                 "PASS: e1000e delivered 9 interrupts on its vector",
-                 "PASS: the NIC's DMA to unmapped IOVA 0x1000006000 faulted with its source ID",
-                 "PASS: netd's e1000e library brought the NIC up",
-                 "PASS: netd parked 24 times in DrvIrqWait",
-                 "PASS: the restart budget was spent and NetAddr stayed NoDev"):
+    for want in (
+        "PASS: the kernel probed the 82574L (8086:10d3) for netd",
+        "PASS: BAR0 is netd's one 128 KiB window; the MSI-X table (BAR3) is not granted",
+        "PASS: netd's e1000e library posted the ring's 31 RX buffers",
+        "PASS: DHCP got a lease over the e1000e NIC",
+        "PASS: TX burst sent 300/300 frames",
+        "PASS: e1000e is in MSI-X mode",
+        "PASS: e1000e delivered 9 interrupts on its vector",
+        "PASS: the NIC's DMA to unmapped IOVA 0x1000006000 faulted with its source ID",
+        "PASS: netd's e1000e library brought the NIC up",
+        "PASS: netd parked 24 times in DrvIrqWait",
+        "PASS: the restart budget was spent and NetAddr stayed NoDev",
+    ):
         assert want in e1k, want
     # virtio-net's own lines are not asked of an e1000e
-    assert "FAIL" not in e1k and "virtio-net is driven" not in e1k and "ACCESS_PLATFORM" not in e1k.split("-----")[-1]
-    shell = r.stdout.split("===== msix boot (e1000e-shell): ring-3 networking =====")[1].split("===== msix boot (e1000e-msi)")[0]
+    assert (
+        "FAIL" not in e1k
+        and "virtio-net is driven" not in e1k
+        and "ACCESS_PLATFORM" not in e1k.split("-----")[-1]
+    )
+    shell = r.stdout.split("===== msix boot (e1000e-shell): ring-3 networking =====")[
+        1
+    ].split("===== msix boot (e1000e-msi)")[0]
     assert "PASS: `ping -c 3 10.0.2.2`" in shell
     assert shell.count("from a new process rebinds the port") == 6
     assert "PASS: e1000e-shell: netd's e1000e library drove the NIC" in shell
@@ -1422,25 +1924,48 @@ def test_e1000e_boot_passes(tree):
 @pytest.mark.parametrize(
     "drop, want",
     [
-        (E1000E_PROBE, "FAIL: the kernel did not probe the e1000e for the ring-1 driver"),
+        (
+            E1000E_PROBE,
+            "FAIL: the kernel did not probe the e1000e for the ring-1 driver",
+        ),
         (E1000E_BAR0, "FAIL: the e1000e's BAR0 was not granted as one 128 KiB window"),
         (E1000E_UP, "FAIL: netd's e1000e did not come up with 31 RX buffers posted"),
-        (E1000E_DMAR, "FAIL: the kernel did not name the DMAR unit the e1000e is behind"),
+        (
+            E1000E_DMAR,
+            "FAIL: the kernel did not name the DMAR unit the e1000e is behind",
+        ),
         (E1000E_LINK, "FAIL: netd did not log the e1000e's link speed and duplex"),
         (E1000E_ON, "FAIL: e1000e did not come up in MSI-X mode"),
         (e1000e_interrupts(9), "FAIL: e1000e MSI-X interrupt counter is missing"),
-        (e1000e_parks(24), "FAIL: no NIC owner park count logged ([msix] e1000e driver parks: P)"),
+        (
+            e1000e_parks(24),
+            "FAIL: no NIC owner park count logged ([msix] e1000e driver parks: P)",
+        ),
         (DHCP_OK, "FAIL: DHCP got no lease over the e1000e NIC"),
         (NIC_FAULT, "FAIL: no fault record with the NIC's source ID"),
         (nic_reset(3), "FAIL: netd pid 3's death (kill 2) did not quiesce the NIC"),
     ],
-    ids=["no-probe", "no-bar0-grant", "no-up", "no-dmar-unit", "no-link-speed", "no-msix", "no-interrupts", "no-parks",
-         "no-lease", "no-fault-probe", "no-reset-before-restart"],
+    ids=[
+        "no-probe",
+        "no-bar0-grant",
+        "no-up",
+        "no-dmar-unit",
+        "no-link-speed",
+        "no-msix",
+        "no-interrupts",
+        "no-parks",
+        "no-lease",
+        "no-fault-probe",
+        "no-reset-before-restart",
+    ],
 )
 def test_e1000e_boot_check_fails(tree, drop, want):
-    r = _run(tree, PASSED,
-             env_extra={"FAKE_SERIAL_E1000E": E1000E_OK.replace(drop, "", 1)},
-             boots="e1000e")
+    r = _run(
+        tree,
+        PASSED,
+        env_extra={"FAKE_SERIAL_E1000E": E1000E_OK.replace(drop, "", 1)},
+        boots="e1000e",
+    )
     assert r.returncode == 1, r.stdout + r.stderr
     assert want in _e1000e_section(r.stdout), r.stdout
 
@@ -1448,7 +1973,10 @@ def test_e1000e_boot_check_fails(tree, drop, want):
 @pytest.mark.integration
 def test_e1000e_boot_probing_a_virtio_net_too_fails(tree):
     """One NIC a boot: the e1000e boot has no virtio-net to probe."""
-    serial = E1000E_OK.replace(E1000E_PROBE, E1000E_PROBE + r"[virtio-net] Probing device at 0:3.0 for the ring-1 driver\n")
+    serial = E1000E_OK.replace(
+        E1000E_PROBE,
+        E1000E_PROBE + r"[virtio-net] Probing device at 0:3.0 for the ring-1 driver\n",
+    )
     r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_E1000E": serial}, boots="e1000e")
     assert r.returncode == 1, r.stdout + r.stderr
     assert "FAIL: the e1000e boot probed a virtio-net too: one NIC a boot" in r.stdout
@@ -1456,11 +1984,17 @@ def test_e1000e_boot_probing_a_virtio_net_too_fails(tree):
 
 @pytest.mark.integration
 def test_e1000e_shell_without_its_driver_fails(tree):
-    banner = SHELL_E1000E_OK.replace("[e1000e] up: MAC published, 31 RX buffers posted\r\n", "")
-    r = _run(tree, PASSED, env_extra={"FAKE_SHELL_BANNER_E1000E": banner},
-             boots="e1000e-shell")
+    banner = SHELL_E1000E_OK.replace(
+        "[e1000e] up: MAC published, 31 RX buffers posted\r\n", ""
+    )
+    r = _run(
+        tree,
+        PASSED,
+        env_extra={"FAKE_SHELL_BANNER_E1000E": banner},
+        boots="e1000e-shell",
+    )
     assert r.returncode == 1, r.stdout + r.stderr
-    assert "FAIL: e1000e-shell: no \"[e1000e] up: MAC published\" from netd" in r.stdout
+    assert 'FAIL: e1000e-shell: no "[e1000e] up: MAC published" from netd' in r.stdout
 
 
 @pytest.mark.integration
@@ -1485,13 +2019,21 @@ def test_e1000e_msi_boots_ask_for_msi_on_the_x99s_apic_mode(tree):
     eim=off: the X99's xAPIC mode, which QEMU's DMAR can't ask for."""
     r = _run(tree, PASSED, boots=ALL_BOOTS)
     assert r.returncode == 0, r.stdout + r.stderr
-    _pc, _vtd, _shell, e1k, e1k_shell, msi, msi_shell = (tree["tmp"] / "stub.log").read_text().splitlines()
+    _pc, _vtd, _shell, e1k, e1k_shell, msi, msi_shell = (
+        (tree["tmp"] / "stub.log").read_text().splitlines()
+    )
     for line in (msi, msi_shell):
         assert "-cpu host,-x2apic " in line
         assert "-device intel-iommu,intremap=on,eim=off " in line
         assert "-device e1000e,netdev=net0,romfile= " in line
-    assert "fat:rw:" in msi and "/esp-msi " in msi + " " and "/esp-msi-shell " in msi_shell + " "
-    assert "initramfs-shell.qcow2" in msi_shell and "hostfwd=udp:127.0.0.1:" in msi_shell
+    assert (
+        "fat:rw:" in msi
+        and "/esp-msi " in msi + " "
+        and "/esp-msi-shell " in msi_shell + " "
+    )
+    assert (
+        "initramfs-shell.qcow2" in msi_shell and "hostfwd=udp:127.0.0.1:" in msi_shell
+    )
     # the other boots keep their machine
     for line in (e1k, e1k_shell):
         assert "-cpu host " in line and "eim=on" in line and "esp-msi" not in line
@@ -1503,7 +2045,10 @@ def test_the_msi_esps_carry_the_nic_msi_marker():
     assert ': > "$WORK/esp-msi/harland/nic-msi"' in src
     assert ': > "$WORK/esp-msi-shell/harland/nic-msi"' in src
     # only theirs: the other boots' ESPs never ask for MSI
-    assert '"$WORK/esp/harland/nic-msi"' not in src and '"$WORK/esp-shell/harland/nic-msi"' not in src
+    assert (
+        '"$WORK/esp/harland/nic-msi"' not in src
+        and '"$WORK/esp-shell/harland/nic-msi"' not in src
+    )
 
 
 @pytest.mark.integration
@@ -1511,21 +2056,25 @@ def test_e1000e_msi_boot_passes(tree):
     r = _run(tree, PASSED, boots="e1000e-msi e1000e-msi-shell")
     assert r.returncode == 0, r.stdout + r.stderr
     msi = _msi_section(r.stdout)
-    for want in ("PASS: the e1000e is on MSI (one 64-bit message, no per-vector masking: the I218-V's shape), "
-                 "MSI-X off, routed to the BSP through an IRTE",
-                 "PASS: the e1000e's MSI-X stayed off",
-                 "PASS: the LAPIC is in xAPIC mode, as the X99's DMAR asks",
-                 "PASS: remapping is on with 8-bit xAPIC IRTE destinations, the LAPIC's mode",
-                 "PASS: e1000e delivered 9 interrupts on its vector",
-                 "PASS: DHCP got a lease over the e1000e NIC",
-                 "PASS: netd parked 24 times in DrvIrqWait",
-                 # #4877 with #4895: the one MSI message follows netd to its AP.
-                 "PASS: the NIC's MSI is aimed at netd's cpu 3",
-                 "PASS: netd on cpu 3 answered 10/10 echoes while the BSP spun with interrupts off",
-                 "PASS: the restart budget was spent and NetAddr stayed NoDev"):
+    for want in (
+        "PASS: the e1000e is on MSI (one 64-bit message, no per-vector masking: the I218-V's shape), "
+        "MSI-X off, routed to the BSP through an IRTE",
+        "PASS: the e1000e's MSI-X stayed off",
+        "PASS: the LAPIC is in xAPIC mode, as the X99's DMAR asks",
+        "PASS: remapping is on with 8-bit xAPIC IRTE destinations, the LAPIC's mode",
+        "PASS: e1000e delivered 9 interrupts on its vector",
+        "PASS: DHCP got a lease over the e1000e NIC",
+        "PASS: netd parked 24 times in DrvIrqWait",
+        # #4877 with #4895: the one MSI message follows netd to its AP.
+        "PASS: the NIC's MSI is aimed at netd's cpu 3",
+        "PASS: netd on cpu 3 answered 10/10 echoes while the BSP spun with interrupts off",
+        "PASS: the restart budget was spent and NetAddr stayed NoDev",
+    ):
         assert want in msi, want
     assert "FAIL" not in msi and "e1000e is in MSI-X mode" not in msi
-    shell = r.stdout.split("===== msix boot (e1000e-msi-shell): ring-3 networking =====")[1]
+    shell = r.stdout.split(
+        "===== msix boot (e1000e-msi-shell): ring-3 networking ====="
+    )[1]
     assert "PASS: `ping -c 3 10.0.2.2`" in shell
     assert "PASS: the e1000e's MSI-X stayed off" in shell and "FAIL" not in shell
 
@@ -1534,24 +2083,56 @@ def test_e1000e_msi_boot_passes(tree):
 @pytest.mark.parametrize(
     "old, new, want",
     [
-        (E1000E_MSI_ON, "", "FAIL: the e1000e did not come up on MSI at the BSP through an IRTE"),
-        (E1000E_MSI_ON, E1000E_MSI_ON.replace(" through IRTE 194", ""),
-         "FAIL: the e1000e did not come up on MSI at the BSP through an IRTE"),
-        (E1000E_MSI_ON, E1000E_MSI_ON + E1000E_ON, "FAIL: the e1000e's MSI-X came on under nic-msi"),
-        (LAPIC_XAPIC, LAPIC_XAPIC.replace("xAPIC", "x2APIC"), "FAIL: the LAPIC is not in xAPIC mode"),
-        (IR_ON, IR_ON.replace("8-bit xAPIC", "32-bit x2APIC"),
-         "FAIL: remapping is not on in the xAPIC destination format"),
+        (
+            E1000E_MSI_ON,
+            "",
+            "FAIL: the e1000e did not come up on MSI at the BSP through an IRTE",
+        ),
+        (
+            E1000E_MSI_ON,
+            E1000E_MSI_ON.replace(" through IRTE 194", ""),
+            "FAIL: the e1000e did not come up on MSI at the BSP through an IRTE",
+        ),
+        (
+            E1000E_MSI_ON,
+            E1000E_MSI_ON + E1000E_ON,
+            "FAIL: the e1000e's MSI-X came on under nic-msi",
+        ),
+        (
+            LAPIC_XAPIC,
+            LAPIC_XAPIC.replace("xAPIC", "x2APIC"),
+            "FAIL: the LAPIC is not in xAPIC mode",
+        ),
+        (
+            IR_ON,
+            IR_ON.replace("8-bit xAPIC", "32-bit x2APIC"),
+            "FAIL: remapping is not on in the xAPIC destination format",
+        ),
         (e1000e_interrupts(9), "", "FAIL: e1000e MSI-X interrupt counter is missing"),
         # #4877 with #4895: the MSI-X entries' line is no proof on MSI.
-        (NETD_MSI_AIMED, NETD_AIMED, "FAIL: the NIC's MSI was not aimed at netd's cpu 3"),
+        (
+            NETD_MSI_AIMED,
+            NETD_AIMED,
+            "FAIL: the NIC's MSI was not aimed at netd's cpu 3",
+        ),
     ],
-    ids=["no-msi", "msi-not-remapped", "msix-on-too", "x2apic", "ir-x2apic-format", "no-interrupts",
-         "msi-not-aimed"],
+    ids=[
+        "no-msi",
+        "msi-not-remapped",
+        "msix-on-too",
+        "x2apic",
+        "ir-x2apic-format",
+        "no-interrupts",
+        "msi-not-aimed",
+    ],
 )
 def test_e1000e_msi_boot_check_fails(tree, old, new, want):
-    r = _run(tree, PASSED,
-             env_extra={"FAKE_SERIAL_E1000E_MSI": E1000E_MSI_OK.replace(old, new, 1)},
-             boots="e1000e-msi")
+    r = _run(
+        tree,
+        PASSED,
+        env_extra={"FAKE_SERIAL_E1000E_MSI": E1000E_MSI_OK.replace(old, new, 1)},
+        boots="e1000e-msi",
+    )
     assert r.returncode == 1, r.stdout + r.stderr
     assert want in _msi_section(r.stdout), r.stdout
 
@@ -1559,10 +2140,16 @@ def test_e1000e_msi_boot_check_fails(tree, old, new, want):
 @pytest.mark.integration
 def test_e1000e_msi_shell_without_msi_fails(tree):
     banner = SHELL_E1000E_MSI_OK.replace(E1000E_MSI_ON.replace(r"\n", "\r\n"), "")
-    r = _run(tree, PASSED, env_extra={"FAKE_SHELL_BANNER_E1000E_MSI": banner},
-             boots="e1000e-msi-shell")
+    r = _run(
+        tree,
+        PASSED,
+        env_extra={"FAKE_SHELL_BANNER_E1000E_MSI": banner},
+        boots="e1000e-msi-shell",
+    )
     assert r.returncode == 1, r.stdout + r.stderr
-    shell = r.stdout.split("===== msix boot (e1000e-msi-shell): ring-3 networking =====")[1]
+    shell = r.stdout.split(
+        "===== msix boot (e1000e-msi-shell): ring-3 networking ====="
+    )[1]
     assert "FAIL: the e1000e did not come up on MSI at the BSP through an IRTE" in shell
 
 
@@ -1570,18 +2157,32 @@ def _plant_image(root: Path) -> None:
     """The OS image the boot consumes: out/ritz1_bootstrap/debug/ + MANIFEST (AGAST #5062)."""
     import hashlib
     import json as _json
+
     out = root / "out" / "ritz1_bootstrap" / "debug"
     (out / "initramfs").mkdir(parents=True, exist_ok=True)
     files = {}
-    for rel in ("harland.elf", "BOOTX64.EFI", "HWINV.EFI",
-                "initramfs/init.elf", "initramfs/init_interactive.elf",
-                "initramfs/rzsh.elf", "initramfs/ritz1_bootstrap.elf",
-                "initramfs/ritz-lsp.elf", "initramfs/ritz_check.elf"):
+    for rel in (
+        "harland.elf",
+        "BOOTX64.EFI",
+        "HWINV.EFI",
+        "initramfs/init.elf",
+        "initramfs/init_interactive.elf",
+        "initramfs/rzsh.elf",
+        "initramfs/ritz1_bootstrap.elf",
+        "initramfs/ritz-lsp.elf",
+        "initramfs/ritz_check.elf",
+    ):
         p = out / rel
         p.write_bytes(b"\x7fELF")
         files[rel] = hashlib.sha256(b"\x7fELF").hexdigest()
-    (out / "MANIFEST").write_text(_json.dumps({
-        "version": 1, "compiler": "ritz1_bootstrap", "profile": "debug",
-        "source_tree": "", "files": files,
-    }))
-
+    (out / "MANIFEST").write_text(
+        _json.dumps(
+            {
+                "version": 1,
+                "compiler": "ritz1_bootstrap",
+                "profile": "debug",
+                "source_tree": "",
+                "files": files,
+            }
+        )
+    )
