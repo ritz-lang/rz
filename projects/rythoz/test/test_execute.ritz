@@ -1,0 +1,150 @@
+# rythoz: the shipped binary runs a program the way CPython 3.15.2 does.
+#
+# These tests exec `build/debug/rythoz` on every `test/diff` program, on
+# `-c`, and on the official corpus, and the pinned interpreter on the same
+# arguments, then compare stdout, the final stderr line and the exit status.
+# A `test/diff` program in `known-failures.toml` must still differ.
+# The official corpus is copied from three Lib/test modules:
+# `test_grammar.py` (a pass), `test_exceptions.py` (an exception) and
+# `test_sys_settrace.py` (a pass).
+
+import ritzlib.fs { list_dir, path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import lib.corpus { CorpusVerdict, KnownFailure, corpus_verdict, find_known, parse_known_failures }
+import lib.diff { Comparison, compare }
+import lib.exec { ExecResult, ExecStatus, limits_none, exec_bounded }
+
+# The pinned interpreter: `RITZ_REF_CPYTHON` when the gate names one, else
+# the copy `tools/vendor_python.py` installs under the user's cache.
+fn pinned_python() -> String
+    match env_get("RITZ_REF_CPYTHON")
+        Some(path) =>
+            if not path.is_empty()
+                return String.from(path)
+        None => pass
+    match env_get("HOME")
+        Some(home) =>
+            var path: String = String.from(home)
+            path.push_str("/.cache/rythoz/cpython/cpython-3.15.2/bin/python3")
+            path
+        None => String.from("")
+
+# Fail the caller unless `python` is CPython 3.15.2.
+[[test_helper]]
+fn reference_is_pinned(python: StrView)
+    let probe: [2]StrView = ["-c", "import sys; raise SystemExit(0 if sys.version.startswith('3.15.2') else 1)"]
+    match exec_bounded(python, @probe, "", 20000, limits_none())
+        Ok(result) =>
+            match result.status
+                Exited(code) =>
+                    assert code == 0, "the reference is CPython 3.15.2"
+                _ =>
+                    assert false, "the reference is CPython 3.15.2"
+        Err(_) =>
+            assert false, "the reference interpreter runs"
+
+# `ours` and `reference` agree on `args`, or differ when `known` excuses the
+# program. Prints the streams when the verdict fails.
+[[test_helper]]
+fn agree(reference: StrView, ours: StrView, args: [StrView], known: Option<@KnownFailure>)
+    let ref_run: ExecResult = match exec_bounded(reference, args, "", 30000, limits_none())
+        Ok(ref_got) => ref_got
+        Err(_) =>
+            assert false, "cpython runs the program"
+            return
+    let our_run: ExecResult = match exec_bounded(ours, args, "", 30000, limits_none())
+        Ok(our_got) => our_got
+        Err(_) =>
+            assert false, "rythoz runs the program"
+            return
+    let comparison: Comparison = compare(@ref_run, @our_run)
+    let verdict: CorpusVerdict = corpus_verdict(known, @comparison)
+    if not verdict.is_failure()
+        return
+    eprint("verdict: {verdict.name()}, reason: {comparison.reason()}\n")
+    eprint("cpython stdout: {ref_run.stdout.as_view()}\n")
+    eprint("rythoz stdout: {our_run.stdout.as_view()}\n")
+    eprint("rythoz stderr: {our_run.stderr.as_view()}\n")
+    assert false, "stdout, the final stderr line and the exit status match"
+
+# The differential corpus's known failures.
+[[test_helper]]
+fn diff_known_failures() -> Vec<KnownFailure>
+    let text: String = match read_file("test/diff/known-failures.toml")
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the known-failures list reads"
+            return vec_new<KnownFailure>()
+    match parse_known_failures(text.as_view())
+        Ok(list) => list
+        Err(_) =>
+            assert false, "the known-failures list parses"
+            vec_new<KnownFailure>()
+
+# Run every `*.py` in `dir` and require the verdict `known` allows.
+[[test_helper]]
+fn agree_dir(python: StrView, dir: StrView, known: @Vec<KnownFailure>)
+    var names: Vec<String> = match list_dir(dir)
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the directory lists"
+            return
+    var seen: i64 = 0
+    var index: i64 = 0
+    while index < names.len()
+        let name: StrView = names.get_ptr(index).as_view()
+        if name.ends_with(".py")
+            let path: String = path_join(dir, name)
+            let args: [1]StrView = [path.as_view()]
+            agree(python, "build/debug/rythoz", @args, find_known(known, name))
+            seen += 1
+        index += 1
+    assert seen > 0, "the directory has programs"
+
+# The exit status of `args` under `program`, or -1 when it does not exit.
+[[test_helper]]
+fn exit_status(program: StrView, args: [StrView]) -> i32
+    match exec_bounded(program, args, "", 30000, limits_none())
+        Ok(result) =>
+            match result.status
+                Exited(code) => code
+                _ =>
+                    assert false, "the program exits"
+                    -1
+        Err(_) =>
+            assert false, "the program runs"
+            -1
+
+[[test]]
+fn test_shipped_rythoz_matches_cpython_on_the_diff_corpus() -> i32
+    let python: String = pinned_python()
+    reference_is_pinned(python.as_view())
+    let known: Vec<KnownFailure> = diff_known_failures()
+    agree_dir(python.as_view(), "test/diff", @known)
+    0
+
+[[test]]
+fn test_shipped_rythoz_matches_the_official_libtest_corpus() -> i32
+    let python: String = pinned_python()
+    reference_is_pinned(python.as_view())
+    let none_known: Vec<KnownFailure> = vec_new<KnownFailure>()
+    agree_dir(python.as_view(), "test/official", @none_known)
+    let grammar: [1]StrView = ["test/official/test_grammar_assert.py"]
+    assert exit_status(python.as_view(), @grammar) == 0, "test_grammar.py passes"
+    assert exit_status("build/debug/rythoz", @grammar) == 0, "grammar stays a pass"
+    let raised: [1]StrView = ["test/official/test_exceptions_assert.py"]
+    assert exit_status(python.as_view(), @raised) != 0, "test_exceptions.py raises"
+    assert exit_status("build/debug/rythoz", @raised) != 0, "the exception stays an exception"
+    0
+
+[[test]]
+fn test_shipped_rythoz_command_matches_cpython() -> i32
+    let python: String = pinned_python()
+    reference_is_pinned(python.as_view())
+    let command: [2]StrView = ["-c", "print(\"hello\")"]
+    agree(python.as_view(), "build/debug/rythoz", @command, None)
+    0
