@@ -1,0 +1,342 @@
+# A premultiplied RGBA8888 pixel surface over a lent buffer, and the cell
+# painting a monospace grid needs: fill a rectangle, draw a baked glyph.
+#
+# Pixel order is pixel.ritz's: red in the low byte, alpha in the high, one
+# row every `stride` bytes. Prism's terminal (prism/src/term/render.ritz) and
+# the editor's raster painter (buddhafinger/src/platform/raster.ritz) both
+# rasterise their grids through this one surface.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { Span, span_from_ptr, span_from_vec }
+
+import mono { Face }
+import pixel { mix_premultiplied, opaque_rgb }
+
+# A row starts on a 64-byte boundary: prism's display protocol
+# (prism/src/api/display_buffer.ritz) is the definition of that stride.
+const ROW_ALIGNMENT: i64 = 64
+# A glyph's coverage is 4 bits a pixel: 16 levels, 17 apart on 0..255.
+const COVERAGE_LEVELS: i64 = 16
+const COVERAGE_STEP: i64 = 17
+# An italic glyph leans one pixel right for every ITALIC_RUN rows it rises.
+const ITALIC_RUN: i64 = 6
+
+# The bytes one row of `width` pixels needs: width * 4, rounded up to 64.
+pub fn row_bytes(width: i64) -> i64
+    let bytes: i64 = width * 4
+    ((bytes + ROW_ALIGNMENT - 1) / ROW_ALIGNMENT) * ROW_ALIGNMENT
+
+# How heavy a glyph's strokes are.
+pub enum Weight
+    Regular
+    Bold            # one pixel wider: each pixel takes the stronger of it and its left one
+
+# Whether a glyph stands upright or leans.
+pub enum Slant
+    Upright
+    Italic          # sheared right above the cell's middle row and left below it
+
+# How one glyph is drawn: its ink over its paper, both premultiplied words,
+# in a weight and a slant.
+pub struct Lettering
+    paper: u32
+    ink: u32
+    weight: Weight
+    slant: Slant
+
+impl Lettering
+    # `ink` over `paper`, regular and upright.
+    pub fn plain(paper: u32, ink: u32) -> Lettering
+        Lettering { paper: paper, ink: ink, weight: Weight.Regular, slant: Slant.Upright }
+
+# A writable pixel surface over a lent buffer.
+pub struct Surface
+    width: i64
+    height: i64
+    stride: i64
+    pixels: Span<u8>
+
+impl Surface
+    # A surface over `pixels`, which must hold `stride * height` bytes, with
+    # `stride` at least `width * 4` and a multiple of 4.
+    pub fn new(pixels: Span<u8>, width: i64, height: i64, stride: i64) -> Surface
+        Surface { width: width, height: height, stride: stride, pixels: pixels }
+
+    # The surface's width in pixels.
+    pub fn width(self: @Surface) -> i64
+        self.width
+
+    pub fn height(self: @Surface) -> i64
+        self.height
+
+    pub fn stride(self: @Surface) -> i64
+        self.stride
+
+    # The premultiplied RGBA8888 word at (x, y), or 0 outside the surface.
+    pub fn pixel(self: @Surface, x: i64, y: i64) -> u32
+        if x < 0 or y < 0 or x >= self.width or y >= self.height
+            return 0
+        let at: i64 = y * self.stride + x * 4
+        let r: u32 = self.pixels.get(at) as u32
+        let g: u32 = self.pixels.get(at + 1) as u32
+        let b: u32 = self.pixels.get(at + 2) as u32
+        let a: u32 = self.pixels.get(at + 3) as u32
+        r | (g << 8) | (b << 16) | (a << 24)
+
+    # The 0xRRGGBB colour `rgb`, fully opaque, at (x, y). Nothing outside
+    # the surface is written.
+    pub fn put_opaque(self: @Surface, x: i64, y: i64, rgb: u32)
+        if x < 0 or y < 0 or x >= self.width or y >= self.height
+            return
+        self.store(y * self.stride + x * 4, opaque_rgb(rgb))
+
+    # Fill the w-by-h rectangle at (x, y) with one premultiplied word,
+    # clipped to the surface: the first row word by word, every other row a
+    # copy of it.
+    pub fn fill(self: @Surface, x: i64, y: i64, w: i64, h: i64, word: u32)
+        let x0: i64 = clamp(x, 0, self.width)
+        let x1: i64 = clamp(x + w, 0, self.width)
+        let y0: i64 = clamp(y, 0, self.height)
+        let y1: i64 = clamp(y + h, 0, self.height)
+        if x1 <= x0 or y1 <= y0
+            return
+        let first: Span<u32> = self.row_words(y0, x0, x1)
+        first.fill(word)
+        for yy in y0 + 1..y1
+            let _copied: i64 = self.row_words(yy, x0, x1).copy_from(first)
+
+    # Move the pixel rows `from..height` up to start at row 0; the rows
+    # they leave at the bottom keep their old pixels for the caller to
+    # repaint. Nothing moves when `from` is not inside the surface.
+    pub fn move_rows_up(self: @Surface, from: i64)
+        if from <= 0 or from >= self.height
+            return
+        let total: i64 = self.height * self.stride
+        let start: i64 = from * self.stride
+        let dest: Span<u8> = self.pixels.slice(0, total - start)
+        let _moved: i64 = dest.copy_from(self.pixels.slice(start, total))
+
+    # Glyph `c` of `face` in the cell whose top-left corner is (x0, y0),
+    # drawn as `look` says over pixels already holding its paper. Only ink
+    # is written, clipped to the cell and the surface; a character the face
+    # does not hold draws nothing. The 15 partial coverage levels are
+    # blended once per glyph, so the per-pixel path neither blends nor
+    # divides.
+    pub fn glyph(self: @Surface, face: Face, c: u8, x0: i64, y0: i64, look: Lettering)
+        let cell_w: i64 = face.cell_w()
+        let cell_h: i64 = face.cell_h()
+        let packed = face.glyph(c)
+        let bytes = packed.bytes()
+        if bytes.len == 0 or x0 < 0 or y0 < 0
+            return
+        let w: i64 = min(cell_w, self.width - x0)
+        let h: i64 = min(cell_h, self.height - y0)
+        if w <= 0 or h <= 0
+            return
+        var shades: [COVERAGE_LEVELS]u32
+        for level in 1..COVERAGE_LEVELS
+            shades[level] = mix_premultiplied(look.paper, look.ink, (level * COVERAGE_STEP) as u8)
+        shades[COVERAGE_LEVELS - 1] = look.ink
+        let bold: bool = look.weight == Weight.Bold
+        let first: i64 = packed.first_pixel()
+        for gy in 0..h
+            let lean: i64 = lean_of(look.slant, gy, cell_h)
+            let row: Span<u32> = self.row_words(y0 + gy, x0, x0 + w)
+            let base: i64 = first + gy * cell_w
+            for gx in 0..w
+                let sx: i64 = gx - lean
+                var level: u8 = coverage_level(bytes, base, sx, cell_w)
+                if bold
+                    let left: u8 = coverage_level(bytes, base, sx - 1, cell_w)
+                    if left > level
+                        level = left
+                if level != 0
+                    row[gx] = shades[level as i64]
+
+    # The pixels x0..x1 of row `y` as words, red in the low byte as a
+    # little-endian load reads the buffer. The caller has clipped the span
+    # to the surface.
+    fn row_words(self: @Surface, y: i64, x0: i64, x1: i64) -> Span<u32>
+        span_from_ptr<u32>(self.pixels.get_ptr(y * self.stride + x0 * 4) as *u32, x1 - x0)
+
+    # `word` at byte `at`, which is in the surface and 4-byte aligned.
+    fn store(self: @Surface, at: i64, word: u32)
+        *(self.pixels.get_ptr(at) as *u32) = word
+
+# How many pixels row `gy` of a `cell_h`-row glyph leans right: none
+# upright; italic, more the higher the row, and left below the middle.
+fn lean_of(slant: Slant, gy: i64, cell_h: i64) -> i64
+    match slant
+        Slant.Upright => 0
+        Slant.Italic => (cell_h / 2 - gy) / ITALIC_RUN
+
+# The coverage level, 0..15, of column `sx` of the glyph row starting at
+# pixel `base` of `bytes`; 0 for a column outside the cell.
+fn coverage_level(bytes: [u8], base: i64, sx: i64, cell_w: i64) -> u8
+    if sx < 0 or sx >= cell_w
+        return 0
+    let at: i64 = base + sx
+    let byte: u8 = bytes[at >> 1]
+    if (at & 1) == 0 then byte >> 4 else byte & 0x0F
+
+# The smaller of `a` and `b`.
+fn min(a: i64, b: i64) -> i64
+    if a < b then a else b
+
+# `n` limited to lo..hi.
+fn clamp(n: i64, lo: i64, hi: i64) -> i64
+    if n < lo
+        return lo
+    if n > hi
+        return hi
+    n
+
+# ============================================================================
+# Tests: each checks the painted pixels against Face.coverage, the face's
+# per-pixel lookup, not against this file's scan.
+# ============================================================================
+
+const PAPER: u32 = 0xFF000000
+const INK: u32 = 0xFFFFFFFF
+
+# A width x height surface of paper over `pixels`, which it sizes.
+fn paper_surface(pixels: @&Vec<u8>, width: i64, height: i64) -> Surface
+    let stride: i64 = row_bytes(width)
+    pixels.clear()
+    for i in 0..stride * height
+        pixels.push(0)
+    let s = Surface.new(span_from_vec<u8>(pixels), width, height, stride)
+    s.fill(0, 0, width, height, PAPER)
+    s
+
+# The column of the first pixel of row `y` in 0..width more ink than
+# paper, or width when the row has none.
+fn first_ink(s: @Surface, y: i64, width: i64) -> i64
+    for x in 0..width
+        if (s.pixel(x, y) & 0xFF) > 0x80
+            return x
+    width
+
+[[test]]
+fn test_surface_glyph_inks_exactly_the_full_coverage() -> i32
+    let face = Face.Small
+    var pixels: Vec<u8> = vec_new<u8>()
+    let s = paper_surface(@&pixels, face.cell_w(), face.cell_h())
+    s.glyph(face, 'A', 0, 0, Lettering.plain(PAPER, INK))
+    for y in 0..face.cell_h()
+        for x in 0..face.cell_w()
+            let cov: u8 = face.coverage('A', x, y)
+            if cov == 255
+                assert s.pixel(x, y) == INK, "full coverage is ink"
+            if cov == 0
+                assert s.pixel(x, y) == PAPER, "no coverage is paper"
+    0
+
+[[test]]
+fn test_surface_bold_glyph_takes_its_left_neighbours_ink() -> i32
+    let face = Face.Small
+    var pixels: Vec<u8> = vec_new<u8>()
+    let s = paper_surface(@&pixels, face.cell_w(), face.cell_h())
+    let look = Lettering { paper: PAPER, ink: INK, weight: Weight.Bold, slant: Slant.Upright }
+    s.glyph(face, 'l', 0, 0, look)
+    var widened: i64 = 0
+    for y in 0..face.cell_h()
+        for x in 1..face.cell_w()
+            let here: u8 = face.coverage('l', x, y)
+            let left: u8 = face.coverage('l', x - 1, y)
+            if here == 255 or left == 255
+                assert s.pixel(x, y) == INK, "ink here or to the left"
+            if here == 0 and left == 0
+                assert s.pixel(x, y) == PAPER, "no ink here or to the left"
+            if here == 0 and left == 255
+                widened += 1
+    assert widened > 0, "bold adds a column of ink"
+    0
+
+[[test]]
+fn test_surface_italic_glyph_leans_right_at_the_top() -> i32
+    let face = Face.Small
+    let cell_h: i64 = face.cell_h()
+    var upright_px: Vec<u8> = vec_new<u8>()
+    let upright = paper_surface(@&upright_px, face.cell_w(), cell_h)
+    upright.glyph(face, '|', 0, 0, Lettering.plain(PAPER, INK))
+    var italic_px: Vec<u8> = vec_new<u8>()
+    let italic = paper_surface(@&italic_px, face.cell_w(), cell_h)
+    let look = Lettering { paper: PAPER, ink: INK, weight: Weight.Regular, slant: Slant.Italic }
+    italic.glyph(face, '|', 0, 0, look)
+    let mid: i64 = cell_h / 2
+    # The bar's first inked row and last, upright.
+    var top: i64 = 0
+    while top < cell_h and first_ink(@upright, top, face.cell_w()) == face.cell_w()
+        top += 1
+    var bottom: i64 = cell_h - 1
+    while bottom > 0 and first_ink(@upright, bottom, face.cell_w()) == face.cell_w()
+        bottom -= 1
+    assert top < mid and bottom > mid, "the bar spans the middle row"
+    let w = face.cell_w()
+    assert first_ink(@italic, mid, w) == first_ink(@upright, mid, w), "the middle row stays"
+    assert first_ink(@italic, top, w) > first_ink(@upright, top, w), "the top leans right"
+    assert first_ink(@italic, bottom, w) < first_ink(@upright, bottom, w), "the bottom leans left"
+    0
+
+[[test]]
+fn test_surface_glyph_outside_the_face_draws_nothing() -> i32
+    let face = Face.Small
+    var pixels: Vec<u8> = vec_new<u8>()
+    let s = paper_surface(@&pixels, face.cell_w(), face.cell_h())
+    s.glyph(face, 7, 0, 0, Lettering.plain(PAPER, INK))
+    s.glyph(face, 200, 0, 0, Lettering.plain(PAPER, INK))
+    for y in 0..face.cell_h()
+        for x in 0..face.cell_w()
+            assert s.pixel(x, y) == PAPER, "paper everywhere"
+    0
+
+[[test]]
+fn test_surface_glyph_is_clipped_to_the_surface() -> i32
+    let face = Face.Small
+    var pixels: Vec<u8> = vec_new<u8>()
+    # Half a cell wide and tall: the glyph's other half has nowhere to go.
+    let s = paper_surface(@&pixels, face.cell_w() / 2, face.cell_h() / 2)
+    s.glyph(face, 'M', 0, 0, Lettering.plain(PAPER, INK))
+    for y in 0..face.cell_h() / 2
+        for x in 0..face.cell_w() / 2
+            if face.coverage('M', x, y) == 255
+                assert s.pixel(x, y) == INK, "the part inside is drawn"
+    assert pixels.len() == row_bytes(face.cell_w() / 2) * (face.cell_h() / 2)
+    0
+
+[[test]]
+fn test_surface_fill_clips_to_the_surface() -> i32
+    var pixels: Vec<u8> = vec_new<u8>()
+    let s = paper_surface(@&pixels, 4, 3)
+    s.fill(-2, 1, 4, 10, INK)
+    assert s.pixel(0, 0) == PAPER, "above the rectangle"
+    assert s.pixel(0, 1) == INK
+    assert s.pixel(1, 2) == INK
+    assert s.pixel(2, 1) == PAPER, "right of the rectangle"
+    0
+
+[[test]]
+fn test_surface_put_opaque_writes_one_pixel_inside_only() -> i32
+    var pixels: Vec<u8> = vec_new<u8>()
+    let s = paper_surface(@&pixels, 3, 2)
+    s.put_opaque(1, 1, 0x123456)
+    s.put_opaque(3, 0, 0xFFFFFF)
+    s.put_opaque(-1, 0, 0xFFFFFF)
+    assert s.pixel(1, 1) == 0xFF563412, "red in the low byte, opaque"
+    assert s.pixel(0, 0) == PAPER, "outside writes nothing"
+    assert s.pixel(2, 0) == PAPER
+    0
+
+[[test]]
+fn test_surface_move_rows_up_scrolls_and_keeps_the_bottom() -> i32
+    var pixels: Vec<u8> = vec_new<u8>()
+    let s = paper_surface(@&pixels, 2, 3)
+    s.fill(0, 1, 2, 1, INK)
+    s.move_rows_up(1)
+    assert s.pixel(0, 0) == INK, "row 1 is now row 0"
+    assert s.pixel(1, 1) == PAPER, "row 2 is now row 1"
+    assert s.pixel(0, 2) == PAPER, "the last row keeps its pixels"
+    s.move_rows_up(3)
+    assert s.pixel(0, 0) == INK, "a whole-surface move moves nothing"
+    0

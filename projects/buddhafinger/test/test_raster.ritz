@@ -1,0 +1,389 @@
+# test/test_raster.ritz - platform/raster: the editor's cell grid as RGBA pixels.
+#
+# The golden images in test/golden/ are a 20x5 grid in every style the
+# grid carries, once per cursor shape; each was checked by eye when it was
+# made. A mismatch writes the frame it got under $TMPDIR and names it, so
+# a deliberate change is blessed by copying that file over the golden.
+# The other tests pin the damage: which rows a frame repaints.
+
+import ritzlib.fs { path_join, read_file, write_file_bytes }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.termsession { Color, Style, style_plain }
+import ritzlib.testlib { sandbox_path }
+
+import angelo.mono { Face }
+import angelo.pixel { opaque_rgb }
+import angelo.surface { Surface, row_bytes }
+import imaging.image { Image, Rgba }
+import imaging.png_decode { png_decode }
+import imaging.png_encode { png_encode }
+
+import core.editor { Editor, editor_open }
+import core.modes { CursorShape, Mode }
+import core.paint { painter_new }
+import core.screen { Caret, Cell, Grid, Size, grid_new }
+import core.theme { index_rgb }
+import core.utf8 { utf8_decode, utf8_next }
+import platform.raster { Palette, Raster }
+
+const ROWS: i32 = 5
+const COLS: i32 = 20
+const FACE: Face = Face.Small
+
+# ============================================================================
+# Builders
+# ============================================================================
+
+# A surface sized for a ROWS x COLS grid of FACE, over `pixels`.
+fn grid_surface(pixels: @&Vec<u8>) -> Surface
+    let width: i64 = COLS as i64 * FACE.cell_w()
+    let height: i64 = ROWS as i64 * FACE.cell_h()
+    let stride: i64 = row_bytes(width)
+    pixels.clear()
+    for i in 0..stride * height
+        pixels.push(0)
+    Surface.new(span_from_vec<u8>(pixels), width, height, stride)
+
+fn caret(row: i64, col: i64, shape: CursorShape) -> Caret
+    Caret { row: row, col: col, shape: shape }
+
+# `text`'s code points from (r, c) in `style`.
+fn put(g: @&Grid, r: i64, c: i64, text: StrView, style: Style)
+    let bytes: [u8] = span_from_strview(text)
+    var col: i64 = c
+    var i: i64 = 0
+    while i < bytes.len
+        g.set(r, col, Cell { ch: utf8_decode(bytes, i), style: style })
+        col += 1
+        i = utf8_next(bytes, i)
+
+# The golden scene: one row per kind of style the grid carries.
+fn scene() -> Grid
+    var g = grid_new(Size { rows: ROWS, cols: COLS })
+    let plain = style_plain()
+    put(@&g, 0, 0, "plain {Ritz} text_0", plain)
+    var bold = style_plain()
+    bold.bold = true
+    bold.fg = Color.Index(1)
+    put(@&g, 1, 0, "bold red", bold)
+    var rgb = style_plain()
+    rgb.fg = Color.Rgb(0x39, 0xE9, 0xA8)
+    put(@&g, 1, 9, "rgb green", rgb)
+    var italic = style_plain()
+    italic.italic = true
+    italic.fg = Color.Index(3)
+    put(@&g, 2, 0, "italic", italic)
+    var under = style_plain()
+    under.underline = true
+    put(@&g, 2, 7, "underlined", under)
+    var reversed = style_plain()
+    reversed.reverse = true
+    put(@&g, 3, 0, "reverse", reversed)
+    var on_blue = style_plain()
+    on_blue.bg = Color.Rgb(0, 0, 175)
+    on_blue.fg = Color.Index(15)
+    put(@&g, 3, 8, "on blue", on_blue)
+    var all = style_plain()
+    all.bold = true
+    all.italic = true
+    all.underline = true
+    all.fg = Color.Index(214)
+    put(@&g, 4, 0, "all three", all)
+    put(@&g, 4, 10, "é●│", plain)
+    g
+
+# The RGBA8 pixel of premultiplied word `w`, which is opaque.
+fn rgba_of(w: u32) -> Rgba
+    let r: u8 = (w & 0xFF) as u8
+    let g: u8 = ((w >> 8) & 0xFF) as u8
+    let b: u8 = ((w >> 16) & 0xFF) as u8
+    Rgba { r: r, g: g, b: b, a: (w >> 24) as u8 }
+
+# `out` as an RGBA8 image, row by row.
+[[test_helper]]
+fn image_of(out: @Surface) -> Image
+    var img: Image = match Image.blank(out.width(), out.height())
+        Ok(i) => i
+        Err(_) =>
+            assert false, "an image the surface's size"
+            return Image { width: 0, height: 0, pixels: vec_new<u8>() }
+    for y in 0..out.height()
+        for x in 0..out.width()
+            assert img.set_pixel(x, y, rgba_of(out.pixel(x, y))), "inside the image"
+    img
+
+# True when `a` and `b` hold the same bytes.
+fn same_bytes(a: [u8], b: [u8]) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if a[i] != b[i]
+            return false
+    true
+
+# Writes `img` as a PNG under $TMPDIR and names it, for a golden that
+# doesn't match it.
+fn keep_actual(name: StrView, img: @Image)
+    var prefix = string_from("raster_")
+    prefix.push_str(name)
+    let path: String = sandbox_path(prefix.as_view(), ".png")
+    match png_encode(img)
+        Ok(png) =>
+            match write_file_bytes(path.as_view(), span_from_vec<u8>(@png))
+                Ok(_) => print("golden {name}: the frame painted is {path.as_view()}\n")
+                Err(_) => print("golden {name}: could not write {path.as_view()}\n")
+        Err(_) => print("golden {name}: could not encode the frame\n")
+
+# True when `out` is test/golden/raster_<name>.png pixel for pixel.
+[[test_helper]]
+fn matches_golden(name: StrView, out: @Surface) -> bool
+    let got: Image = image_of(out)
+    var file = string_from("raster_")
+    file.push_str(name)
+    file.push_str(".png")
+    let path: String = path_join("test/golden", file.as_view())
+    let same: bool = match read_file(path.as_view())
+        Ok(bytes) =>
+            match png_decode(span_from_strview(bytes.as_view()))
+                Ok(want) =>
+                    let same_size: bool = want.width == got.width and want.height == got.height
+                    same_size and same_bytes(want.bytes(), got.bytes())
+                Err(_) => false
+        Err(_) => false
+    if not same
+        keep_actual(name, @got)
+    same
+
+# ============================================================================
+# Golden images
+# ============================================================================
+
+[[test]]
+fn test_raster_golden_styles_with_a_block_cursor() -> i32
+    var pixels: Vec<u8> = vec_new<u8>()
+    let out = grid_surface(@&pixels)
+    var r = Raster.new(FACE, Palette.dark())
+    let g = scene()
+    let _rows = r.paint(@g, caret(1, 2, CursorShape.Block), @out)
+    assert matches_golden("block", @out)
+    0
+
+[[test]]
+fn test_raster_golden_bar_cursor() -> i32
+    var pixels: Vec<u8> = vec_new<u8>()
+    let out = grid_surface(@&pixels)
+    var r = Raster.new(FACE, Palette.dark())
+    let g = scene()
+    let _rows = r.paint(@g, caret(1, 2, CursorShape.Bar), @out)
+    assert matches_golden("bar", @out)
+    0
+
+[[test]]
+fn test_raster_golden_underline_cursor() -> i32
+    var pixels: Vec<u8> = vec_new<u8>()
+    let out = grid_surface(@&pixels)
+    var r = Raster.new(FACE, Palette.dark())
+    let g = scene()
+    let _rows = r.paint(@g, caret(1, 2, CursorShape.Underline), @out)
+    assert matches_golden("underline", @out)
+    0
+
+# ============================================================================
+# The pixels each part of a cell is, from the palette
+# ============================================================================
+
+[[test]]
+fn test_raster_each_cursor_shape_covers_its_part_of_the_cell() -> i32
+    let palette = Palette.dark()
+    let cw: i64 = FACE.cell_w()
+    let ch: i64 = FACE.cell_h()
+    let g = grid_new(Size { rows: ROWS, cols: COLS })
+    let x0: i64 = 3 * cw
+    let y0: i64 = 2 * ch
+    var block_px: Vec<u8> = vec_new<u8>()
+    let block = grid_surface(@&block_px)
+    var rb = Raster.new(FACE, palette)
+    let _b = rb.paint(@g, caret(2, 3, CursorShape.Block), @block)
+    let caret_word: u32 = opaque_rgb(palette.caret)
+    assert block.pixel(x0 + cw / 2, y0 + ch / 2) == caret_word, "a block fills the cell"
+    var bar_px: Vec<u8> = vec_new<u8>()
+    let bar = grid_surface(@&bar_px)
+    var rr = Raster.new(FACE, palette)
+    let _r = rr.paint(@g, caret(2, 3, CursorShape.Bar), @bar)
+    assert bar.pixel(x0, y0 + ch / 2) == caret_word, "a bar at the left edge"
+    assert bar.pixel(x0 + cw / 2, y0 + ch / 2) == opaque_rgb(palette.bg), "not across the cell"
+    var under_px: Vec<u8> = vec_new<u8>()
+    let under = grid_surface(@&under_px)
+    var ru = Raster.new(FACE, palette)
+    let _u = ru.paint(@g, caret(2, 3, CursorShape.Underline), @under)
+    assert under.pixel(x0 + cw / 2, y0 + ch - 1) == caret_word, "an underline at the bottom"
+    assert under.pixel(x0 + cw / 2, y0 + ch / 2) == opaque_rgb(palette.bg), "not up the cell"
+    0
+
+[[test]]
+fn test_raster_colors_come_from_the_style_then_the_palette() -> i32
+    let palette = Palette.dark()
+    var g = grid_new(Size { rows: ROWS, cols: COLS })
+    var blue = style_plain()
+    blue.bg = Color.Rgb(0, 0, 175)
+    var reversed = style_plain()
+    reversed.reverse = true
+    var indexed = style_plain()
+    indexed.bg = Color.Index(196)
+    put(@&g, 0, 0, " ", blue)
+    put(@&g, 0, 1, " ", reversed)
+    put(@&g, 0, 2, " ", indexed)
+    var pixels: Vec<u8> = vec_new<u8>()
+    let out = grid_surface(@&pixels)
+    var r = Raster.new(FACE, palette)
+    let _rows = r.paint(@g, caret(4, 0, CursorShape.Block), @out)
+    let cw: i64 = FACE.cell_w()
+    assert out.pixel(cw / 2, 1) == opaque_rgb(0x0000AF), "an RGB background"
+    assert out.pixel(cw + cw / 2, 1) == opaque_rgb(palette.fg), "reversed: the ink is the paper"
+    assert out.pixel(2 * cw + cw / 2, 1) == opaque_rgb(0xFF0000), "xterm's entry 196"
+    assert out.pixel(3 * cw + cw / 2, 1) == opaque_rgb(palette.bg), "the default background"
+    0
+
+# ============================================================================
+# Damage: the rows a frame repaints
+# ============================================================================
+
+[[test]]
+fn test_raster_first_frame_damages_every_row() -> i32
+    var pixels: Vec<u8> = vec_new<u8>()
+    let out = grid_surface(@&pixels)
+    var r = Raster.new(FACE, Palette.dark())
+    let g = scene()
+    let rows = r.paint(@g, caret(0, 0, CursorShape.Block), @out)
+    assert rows.len() == ROWS as i64
+    for i in 0..rows.len()
+        assert rows[i] == i, "top row first"
+    0
+
+[[test]]
+fn test_raster_same_frame_again_damages_nothing() -> i32
+    var pixels: Vec<u8> = vec_new<u8>()
+    let out = grid_surface(@&pixels)
+    var r = Raster.new(FACE, Palette.dark())
+    let g = scene()
+    let _first = r.paint(@g, caret(1, 2, CursorShape.Block), @out)
+    let again = r.paint(@g, caret(1, 2, CursorShape.Block), @out)
+    assert again.len() == 0
+    0
+
+[[test]]
+fn test_raster_one_cell_change_damages_one_row() -> i32
+    var pixels: Vec<u8> = vec_new<u8>()
+    let out = grid_surface(@&pixels)
+    var r = Raster.new(FACE, Palette.dark())
+    var g = scene()
+    let _first = r.paint(@g, caret(1, 2, CursorShape.Block), @out)
+    put(@&g, 3, 17, "x", style_plain())
+    let rows = r.paint(@g, caret(1, 2, CursorShape.Block), @out)
+    assert rows.len() == 1
+    assert rows[0] == 3
+    # The repainted row is what a fresh raster paints for the changed grid.
+    var fresh_px: Vec<u8> = vec_new<u8>()
+    let fresh = grid_surface(@&fresh_px)
+    var whole = Raster.new(FACE, Palette.dark())
+    let _all = whole.paint(@g, caret(1, 2, CursorShape.Block), @fresh)
+    assert same_bytes(span_from_vec<u8>(@pixels), span_from_vec<u8>(@fresh_px)), "the same pixels"
+    0
+
+[[test]]
+fn test_raster_caret_moving_damages_the_rows_it_left_and_entered() -> i32
+    var pixels: Vec<u8> = vec_new<u8>()
+    let out = grid_surface(@&pixels)
+    var r = Raster.new(FACE, Palette.dark())
+    let g = scene()
+    let _first = r.paint(@g, caret(1, 2, CursorShape.Block), @out)
+    let moved = r.paint(@g, caret(3, 4, CursorShape.Block), @out)
+    assert moved.len() == 2
+    assert moved[0] == 1
+    assert moved[1] == 3
+    let along = r.paint(@g, caret(3, 9, CursorShape.Block), @out)
+    assert along.len() == 1, "along its row: one row"
+    assert along[0] == 3
+    let reshaped = r.paint(@g, caret(3, 9, CursorShape.Bar), @out)
+    assert reshaped.len() == 1, "a new shape repaints its row"
+    assert reshaped[0] == 3
+    0
+
+[[test]]
+fn test_raster_invalidated_or_resized_repaints_every_row() -> i32
+    var pixels: Vec<u8> = vec_new<u8>()
+    let out = grid_surface(@&pixels)
+    var r = Raster.new(FACE, Palette.dark())
+    let g = scene()
+    let _first = r.paint(@g, caret(1, 2, CursorShape.Block), @out)
+    r.invalidate()
+    let all = r.paint(@g, caret(1, 2, CursorShape.Block), @out)
+    assert all.len() == ROWS as i64, "the surface was lost"
+    let smaller = grid_new(Size { rows: 3, cols: COLS })
+    let resized = r.paint(@smaller, caret(0, 0, CursorShape.Block), @out)
+    assert resized.len() == 3, "a new grid size"
+    0
+
+# ============================================================================
+# The editor's own frame
+# ============================================================================
+
+[[test]]
+fn test_raster_paints_the_editors_frame_with_its_modes_cursor() -> i32
+    var ed: Editor = editor_open("a.txt", span_from_strview("one\ntwo\n"))
+    var p = painter_new(Size { rows: ROWS, cols: COLS })
+    ed.mode = Mode.Insert
+    let at: Caret = p.frame(@&ed, "", "")
+    assert at.shape == CursorShape.Bar, "Insert draws a bar"
+    assert at.row == 0
+    assert at.col == 4, "past the gutter"
+    var pixels: Vec<u8> = vec_new<u8>()
+    let out = grid_surface(@&pixels)
+    let palette = Palette.dark()
+    var r = Raster.new(FACE, palette)
+    let rows = r.paint(p.grid(), at, @out)
+    assert rows.len() == ROWS as i64
+    let y: i64 = FACE.cell_h() / 2
+    assert out.pixel(4 * FACE.cell_w(), y) == opaque_rgb(palette.caret), "the bar before `o`"
+    0
+
+[[test]]
+fn test_cursor_shape_is_vims_for_each_mode() -> i32
+    assert Mode.Normal.cursor_shape() == CursorShape.Block
+    assert Mode.Visual.cursor_shape() == CursorShape.Block
+    assert Mode.CommandLine.cursor_shape() == CursorShape.Block
+    assert Mode.Insert.cursor_shape() == CursorShape.Bar
+    assert Mode.Complete.cursor_shape() == CursorShape.Bar, "completing while inserting"
+    assert Mode.Replace.cursor_shape() == CursorShape.Underline
+    0
+
+[[test]]
+fn test_index_rgb_is_xterms_palette() -> i32
+    assert index_rgb(0) == 0x000000
+    assert index_rgb(9) == 0xFF0000, "bright red"
+    assert index_rgb(15) == 0xFFFFFF
+    assert index_rgb(16) == 0x000000, "the cube's first"
+    assert index_rgb(21) == 0x0000FF
+    assert index_rgb(231) == 0xFFFFFF, "the cube's last"
+    assert index_rgb(232) == 0x080808, "the first grey"
+    assert index_rgb(255) == 0xEEEEEE, "the last grey"
+    0
+
+[[test]]
+fn test_raster_light_palette_paints_dark_on_white() -> i32
+    let palette = Palette.light()
+    var g = grid_new(Size { rows: ROWS, cols: COLS })
+    var reversed = style_plain()
+    reversed.reverse = true
+    put(@&g, 0, 1, " ", reversed)
+    var pixels: Vec<u8> = vec_new<u8>()
+    let out = grid_surface(@&pixels)
+    var r = Raster.new(FACE, palette)
+    let _rows = r.paint(@g, caret(4, 0, CursorShape.Block), @out)
+    let cw: i64 = FACE.cell_w()
+    assert out.pixel(cw / 2, 1) == opaque_rgb(0xFFFFFF), "white paper"
+    assert out.pixel(cw + cw / 2, 1) == opaque_rgb(0x000000), "reversed: black"
+    0

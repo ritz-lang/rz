@@ -6,7 +6,7 @@ Two renderers live here:
   * ``--session`` draws the Prism session (the PT4 canvas and terminal tile)
     pixel for pixel: the geometry and colours are read from the Ritz sources
     (``src/session/tile.ritz``, ``desk.ritz``) and the glyphs from the baked
-    coverage in ``src/term/font_data.ritz``. It needs only the standard
+    coverage in angelo's ``src/mono_data.ritz``. It needs only the standard
     library and writes ``output/session_preview.ppm`` and ``.png``.
 
   * the default mode renders a font sample sheet of the text pipeline, which
@@ -24,11 +24,12 @@ import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PRISM = os.path.dirname(HERE)
+ANGELO = os.path.join(os.path.dirname(PRISM), "angelo")
 OUTPUT = os.path.join(PRISM, "output")
 
 
-def read_source(name, subdir="session"):
-    with open(os.path.join(PRISM, "src", subdir, name), encoding="utf-8") as f:
+def read_source(name, subdir="session", package=PRISM):
+    with open(os.path.join(package, "src", subdir, name), encoding="utf-8") as f:
         return f.read()
 
 
@@ -54,22 +55,22 @@ def font_coverage(text, size):
         rf"FONT_COVERAGE_{size}:\s*\[\d+\]u8\s*=\s*\[(.*?)\]", text, re.S
     )
     if not block:
-        raise SystemExit(f"font_data.ritz: no FONT_COVERAGE_{size}")
+        raise SystemExit(f"mono_data.ritz: no FONT_COVERAGE_{size}")
     return bytes(int(b, 16) for b in re.findall(r"0x([0-9A-Fa-f]{2})", block.group(1)))
 
 
 class Session:
     """The geometry and glyphs of the Prism session, read from the sources.
 
-    Mirrors src/session/tile.ritz, desk.ritz and font.ritz; a change to any
+    Mirrors src/session/tile.ritz, desk.ritz and angelo's mono.ritz; a change to any
     of them is picked up here without a second copy of the numbers.
     """
 
     def __init__(self, width, height):
         tile = read_source("tile.ritz")
         desk = read_source("desk.ritz")
-        font = read_source("font.ritz", "term")
-        font_data = read_source("font_data.ritz", "term")
+        font = read_source("mono.ritz", "", ANGELO)
+        font_data = read_source("mono_data.ritz", "", ANGELO)
 
         theme = constants(read_source("theme.ritz", "term"))
         c = constants(tile, theme)
@@ -94,7 +95,7 @@ class Session:
                       max(tw - 2 * self.pad, 0), max(th - 2 * self.pad, 0))
 
         # The face a screen width draws with, at 1:1: the same choice
-        # term/font.ritz makes.
+        # angelo's mono.ritz makes.
         self.large_at = int(re.search(r"pub const LARGE_AT: i64 = (\d+)", font).group(1))
         self.face = "LARGE" if width > self.large_at else "SMALL"
         self.font_w = c[f"FONT_CELL_W_{self.face}"]

@@ -6,29 +6,18 @@
 # only the rows that entered or were written since are rasterised: a page of
 # output costs a page of new cells, not a screen per line.
 #
-# Pixel order is the display protocol's: red in the low byte, alpha in the
-# high, one row every `stride` bytes, with the stride rounded up to 64.
+# The surface and its glyph painting are angelo's (angelo/src/surface.ritz):
+# red in the low byte, alpha in the high, one row every `stride` bytes, with
+# the stride rounded up to 64.
 
-import ritzlib.span { Span, span_from_ptr }
-
-import api.display_buffer { mix_premultiplied, pack_pixel, pack_rgba }
+pub import angelo.surface { Surface, row_bytes }
+import angelo.surface { Lettering }
+import angelo.pixel { opaque_rgb, pack_pixel }
 import term.cell { ATTR_BOLD, ATTR_REVERSE, ATTR_UNDERLINE, Cell }
 import term.font { Face }
 import term.screen { CellRect, Cells, PaintPlan }
 import term.theme { GLASS_ALPHA, TERM_BACKGROUND, TERM_CURSOR, TERM_FOREGROUND }
 import types.rect { Rect }
-
-# A row starts on a 64-byte boundary; api.display_buffer is the wire's
-# definition of that stride.
-const ROW_ALIGNMENT: i64 = 64
-# A glyph's coverage is 4 bits a pixel: 16 levels, 17 apart on 0..255.
-const COVERAGE_LEVELS: i64 = 16
-const COVERAGE_STEP: i64 = 17
-
-# The bytes one row of `width` pixels needs: width * 4, rounded up to 64.
-pub fn row_bytes(width: i64) -> i64
-    let bytes: i64 = width * 4
-    ((bytes + ROW_ALIGNMENT - 1) / ROW_ALIGNMENT) * ROW_ALIGNMENT
 
 # The foreground, background and cursor a terminal paints in, as 0xRRGGBB,
 # and how opaque the background is. Only the theme's own background is
@@ -59,90 +48,6 @@ impl Theme
         let rgb: u32 = self.bg
         pack_pixel(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8,
                    (rgb & 0xFF) as u8, self.alpha)
-
-# An opaque buffer word from a 0xRRGGBB colour.
-fn opaque(rgb: u32) -> u32
-    pack_rgba(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8, 255)
-
-# A writable pixel surface over a granted buffer.
-pub struct Surface
-    width: i64
-    height: i64
-    stride: i64
-    pixels: Span<u8>
-
-impl Surface
-    # A surface over `pixels`, which must hold `stride * height` bytes.
-    pub fn new(pixels: Span<u8>, width: i64, height: i64, stride: i64) -> Surface
-        Surface { width: width, height: height, stride: stride, pixels: pixels }
-
-    # The surface's width in pixels.
-    pub fn width(self: @Surface) -> i64
-        self.width
-
-    pub fn height(self: @Surface) -> i64
-        self.height
-
-    pub fn stride(self: @Surface) -> i64
-        self.stride
-
-    # The premultiplied RGBA8888 word at (x, y), or 0 outside the surface.
-    # A test reads it back; the renderer writes through put.
-    pub fn pixel(self: @Surface, x: i64, y: i64) -> u32
-        if x < 0 or y < 0 or x >= self.width or y >= self.height
-            return 0
-        let at: i64 = y * self.stride + x * 4
-        let r: u32 = self.pixels.get(at) as u32
-        let g: u32 = self.pixels.get(at + 1) as u32
-        let b: u32 = self.pixels.get(at + 2) as u32
-        let a: u32 = self.pixels.get(at + 3) as u32
-        r | (g << 8) | (b << 16) | (a << 24)
-
-    # The 0xRRGGBB colour `rgb`, fully opaque, at (x, y). Nothing outside
-    # the surface is written.
-    pub fn put_opaque(self: @Surface, x: i64, y: i64, rgb: u32)
-        self.put(x, y, opaque(rgb))
-
-    # One premultiplied RGBA8888 word at (x, y).
-    fn put(self: @Surface, x: i64, y: i64, word: u32)
-        if x < 0 or y < 0 or x >= self.width or y >= self.height
-            return
-        self.store(y * self.stride + x * 4, word)
-
-    # Fill the w-by-h rectangle at (x, y) with one premultiplied word: the
-    # first row word by word, every other row a copy of it.
-    fn fill(self: @Surface, x: i64, y: i64, w: i64, h: i64, word: u32)
-        let x0: i64 = clamp(x, 0, self.width)
-        let x1: i64 = clamp(x + w, 0, self.width)
-        let y0: i64 = clamp(y, 0, self.height)
-        let y1: i64 = clamp(y + h, 0, self.height)
-        if x1 <= x0 or y1 <= y0
-            return
-        let first: Span<u32> = self.row_words(y0, x0, x1)
-        first.fill(word)
-        for yy in y0 + 1..y1
-            let _copied: i64 = self.row_words(yy, x0, x1).copy_from(first)
-
-    # The pixels x0..x1 of row `y` as words, red in the low byte as a
-    # little-endian load reads the buffer. The caller has clipped the span
-    # to the surface.
-    fn row_words(self: @Surface, y: i64, x0: i64, x1: i64) -> Span<u32>
-        span_from_ptr<u32>(self.pixels.get_ptr(y * self.stride + x0 * 4) as *u32, x1 - x0)
-
-    # Move the pixel rows `from..height` up to start at row 0; the rows
-    # they leave at the bottom keep their old pixels for the caller to
-    # repaint. Nothing moves when `from` is not inside the surface.
-    fn move_rows_up(self: @Surface, from: i64)
-        if from <= 0 or from >= self.height
-            return
-        let total: i64 = self.height * self.stride
-        let start: i64 = from * self.stride
-        let dest: Span<u8> = self.pixels.slice(0, total - start)
-        let _moved: i64 = dest.copy_from(self.pixels.slice(start, total))
-
-    # `word` at byte `at`, which is in the surface and 4-byte aligned.
-    fn store(self: @Surface, at: i64, word: u32)
-        *(self.pixels.get_ptr(at) as *u32) = word
 
 # What one render changed: the surface-local area to commit, and how many
 # cells it rasterised to get there.
@@ -244,8 +149,8 @@ impl Renderer
             bg = self.theme.cursor
         # Only the theme's own background, left where it is, is translucent.
         let glass: bool = cell.bg.is_default() and not reversed and not cursor
-        let ink: u32 = opaque(fg)
-        let paper: u32 = if glass then self.theme.background() else opaque(bg)
+        let ink: u32 = opaque_rgb(fg)
+        let paper: u32 = if glass then self.theme.background() else opaque_rgb(bg)
         let cell_w: i64 = self.face.cell_w()
         let cell_h: i64 = self.face.cell_h()
         let x0: i64 = col * cell_w
@@ -253,41 +158,9 @@ impl Renderer
         if paper != self.theme.background()
             out.fill(x0, y0, cell_w, cell_h, paper)
         if cell.ch != ' ' and ink != paper
-            self.paint_glyph(cell.ch, x0, y0, paper, ink, out)
+            out.glyph(self.face, cell.ch, x0, y0, Lettering.plain(paper, ink))
         if (cell.attrs & ATTR_UNDERLINE) != 0
-            for gx in 0..cell_w
-                out.put(x0 + gx, y0 + cell_h - 1, ink)
-
-    # `c`'s ink over `bg`, both premultiplied words, one surface pixel per
-    # coverage level, clipped to the surface. The 15 partial levels are
-    # blended once per cell and the packed table is scanned a byte at a
-    # time, so the per-pixel path neither blends nor divides.
-    fn paint_glyph(
-        self: @Renderer, c: u8, x0: i64, y0: i64, bg: u32, fg: u32, out: @Surface
-    )
-        let cell_w: i64 = self.face.cell_w()
-        let packed = self.face.glyph(c)
-        let bytes = packed.bytes()
-        if bytes.len == 0 or x0 < 0 or y0 < 0
-            return
-        let w: i64 = min(cell_w, out.width() - x0)
-        let h: i64 = min(self.face.cell_h(), out.height() - y0)
-        if w <= 0 or h <= 0
-            return
-        var shades: [COVERAGE_LEVELS]u32
-        for level in 1..COVERAGE_LEVELS
-            shades[level] = mix_premultiplied(bg, fg, (level * COVERAGE_STEP) as u8)
-        shades[COVERAGE_LEVELS - 1] = fg
-        let first: i64 = packed.first_pixel()
-        for gy in 0..h
-            let row: Span<u32> = out.row_words(y0 + gy, x0, x0 + w)
-            let base: i64 = first + gy * cell_w
-            for gx in 0..w
-                let at: i64 = base + gx
-                let byte: u8 = bytes[at >> 1]
-                let level: u8 = if (at & 1) == 0 then byte >> 4 else byte & 0x0F
-                if level != 0
-                    row[gx] = shades[level as i64]
+            out.fill(x0, y0 + cell_h - 1, cell_w, 1, ink)
 
 # The caret cell `at` when it lies outside rows lo..hi, which a render has
 # already repainted with the caret where it is now.
@@ -301,15 +174,3 @@ fn widen(so_far: Option<Rect>, rect: Rect) -> Rect
     match so_far
         Some(r) => r.union(rect)
         None => rect
-
-# The smaller of `a` and `b`.
-fn min(a: i64, b: i64) -> i64
-    if a < b then a else b
-
-# `n` limited to lo..hi.
-fn clamp(n: i64, lo: i64, hi: i64) -> i64
-    if n < lo
-        return lo
-    if n > hi
-        return hi
-    n

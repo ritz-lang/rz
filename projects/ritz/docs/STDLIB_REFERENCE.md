@@ -5003,7 +5003,7 @@ program as `Key.Ctrl('c')`. `Errno` comes with the import.
 | `key_decoder` | `fn() -> KeyDecoder` | The byte-at-a-time decoder: `.feed(b) -> Option<Key>`, `.take_held()` (ESC then `x` is two keys), `.pending()`, `.flush()` (what a timeout does), `.reset()` |
 | `Key` | enum | `Char(u32)` (UTF-8 decoded), `Ctrl(u8)` (the lower-case letter), `Enter`, `Tab`, `Backspace`, `Escape`, arrows, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `Delete`, `F(u8)`, `Unknown`; `.eq(other)` |
 | `term_out` | `fn() -> TermOut` | A buffer of text and sequences: `.text`, `.cursor_up/down/left/right(n)`, `.cursor_column(c)`, `.cursor_to(row, col)`, `.clear_screen`, `.clear_to_eol`, `.save_cursor`, `.restore_cursor`, `.hide_cursor`, `.show_cursor`, `.enter_alt_screen`, `.leave_alt_screen`, `.style(Style)`, `.reset_style`, `.as_view`, `.flush(fd) -> Result<(), Errno>` |
-| `style_plain` | `fn() -> Style` | `Style { fg, bg: Color, bold, underline, reverse }`; `Color.Default` or `Color.Index(n)` (256 colors) |
+| `style_plain` | `fn() -> Style` | `Style { fg, bg: Color, bold, italic, underline, reverse }`; `Color.Default`, `Color.Index(n)` (256 colors) or `Color.Rgb(r, g, b)` |
 
 ```ritz
 import ritzlib.termsession
