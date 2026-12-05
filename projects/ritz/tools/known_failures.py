@@ -98,6 +98,13 @@ GATES: dict[str, tuple[tuple[str, ...], str]] = {
     "refusal": (("ritz1_bootstrap",),
                 "a ritz0 test id `tests/test_x.py::name[param]` "
                 "(tools/refusal_parity.py)"),
+    # A check a boot script makes of the guest, under the compiler its OS
+    # image was built with (harland/tools/os_out.sh's OS_COMPILER). The
+    # script asks `verdict` when the check fails, so a failure it excuses
+    # is advisory and a pass makes the entry stale.
+    "boot": (COMPILERS,
+             "`<script under projects/> <check>`, the check the script names "
+             "(projects/harland/tools/test_selfbuild_boot.sh)"),
 }
 
 NEVER_EXCUSED = {
@@ -110,6 +117,7 @@ NEVER_EXCUSED = {
 
 FIELDS = ("gate", "compiler", "unit", "reason", "agast")
 _DOC_UNIT_RE = re.compile(r"\S+\.md [0-9a-f]{12}")
+_BOOT_UNIT_RE = re.compile(r"\S+\.sh [a-z0-9-]+")
 
 
 class KnownFailuresError(ValueError):
@@ -166,6 +174,8 @@ def _check(path: Path, n: int, raw: object) -> Entry:
     if gate == "doc" and not _DOC_UNIT_RE.fullmatch(unit):
         raise KnownFailuresError(f"{where}: unit {unit!r} is not {what}: "
                                  f"`<DOC.md> <12-hex digest>`")
+    if gate == "boot" and not _BOOT_UNIT_RE.fullmatch(unit):
+        raise KnownFailuresError(f"{where}: unit {unit!r} is not {what}")
     if gate == "matrix" and unit.count("::") > 1:
         raise KnownFailuresError(f"{where}: unit {unit!r} is not {what}")
     return Entry(gate, compiler, unit, raw["reason"].strip(), agast, path)

@@ -14,134 +14,23 @@
 # package with tests is a setup error, never a silent pass.
 
 import ritzlib.fmt
-import ritzlib.fs { is_dir, is_file, path_join, remove_dir_all }
-import ritzlib.gvec { Vec, vec_new }
-import ritzlib.option { Option }
-import ritzlib.path { path_absolute }
+import ritzlib.fs { is_dir, path_join, remove_dir_all }
+import ritzlib.gvec { Vec }
 import ritzlib.span { Span, span_empty }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
-import lib.manifest { Manifest, manifest_load }
+import lib.manifest { Manifest }
 import src.args { Args }
-import src.guest_build { Plan, Toolchain, harland_toolchain, plan_build, run_program }
-import src.guest_progress { Progress }
-import src.jobs { cpu_count, resolve_jobs }
+import src.guest_build { Plan, Toolchain, harland_toolchain, run_program }
+import src.guest_packages {
+    EXIT_USAGE, build_package, build_packages, chosen_packages, load, load_and_build,
+    one_package, refuse_release, step_jobs
+}
 import src.test_discovery { discover_test_files }
-import src.workspace { discover_projects }
 
 # The exit status for "the guest cannot do this part of the command"
 # (build_pipeline.EXIT_SETUP).
 const EXIT_SETUP: i32 = 3
-
-# The exit status for an option the guest refuses, as for a usage error.
-const EXIT_USAGE: i32 = 2
-
-# ============================================================================
-# Choosing packages
-# ============================================================================
-
-# `path` made absolute, when it holds a ritz.toml.
-fn manifest_dir(path: StrView) -> Option<String>
-    let dir: String = match path_absolute(path)
-        Ok(d) => d
-        Err(_) => return None
-    if is_file(path_join(dir.as_view(), "ritz.toml").as_view())
-        return Some(dir)
-    None
-
-# The absolute directory of the package `arg` names: the working directory
-# when there is none, else `arg` itself, else the workspace's
-# projects/<arg>. None when that directory has no ritz.toml.
-fn package_dir(arg: Option<StrView>) -> Option<String>
-    let name: StrView = match arg
-        Some(a) => a
-        None => return manifest_dir(".")
-    match manifest_dir(name)
-        Some(found) => Some(found)
-        None => manifest_dir(path_join("projects", name).as_view())
-
-# The packages a command works on, each an absolute directory, or the error
-# printed and None. --all is every workspace project.
-fn chosen_packages(args: @Args) -> Option<Vec<String>>
-    var dirs: Vec<String> = vec_new<String>()
-    if args.all_projects
-        let ids: Vec<String> = match discover_projects()
-            Ok(found) => found
-            Err(msg) =>
-                eprint("Error: {msg.as_view()}\n")
-                return None
-        for i in 0..ids.len
-            match manifest_dir(path_join("projects", ids[i].as_view()).as_view())
-                Some(dir) => dirs.push(dir)
-                None => pass
-        return Some(dirs)
-    dirs.push(one_package(args)?)
-    Some(dirs)
-
-# The package the positional argument names, or the error printed and None.
-fn one_package(args: @Args) -> Option<String>
-    match package_dir(args.project)
-        Some(dir) => Some(dir)
-        None =>
-            match args.project
-                Some(p) => eprint("Error: Project '{p}' not found (no ritz.toml there)\n")
-                None => eprint("Error: no ritz.toml here: cd into a package, or name one\n")
-            None
-
-# The guest builds the debug profile only; a --release build that quietly
-# made a debug one would claim work it did not do. Prints why, and returns
-# the exit status.
-fn refuse_release() -> i32
-    eprint("Error: Harland builds debug only: --release is refused\n")
-    EXIT_USAGE
-
-# ============================================================================
-# One package
-# ============================================================================
-
-# The manifest at `dir`, or the error printed and None.
-fn load(dir: StrView) -> Option<Manifest>
-    match manifest_load(dir)
-        Ok(m) => Some(m)
-        Err(e) =>
-            let where: String = path_join(dir, "ritz.toml")
-            eprint("Error: {e.render(where.as_view()).as_view()}\n")
-            None
-
-# How many steps a build runs at once: -j N, else one per CPU. None, with
-# the reason printed, when -j is not a positive integer.
-fn step_jobs(args: @Args) -> Option<i64>
-    match resolve_jobs(args.jobs, "", cpu_count())
-        Ok(n) => Some(n)
-        Err(e) =>
-            eprint("Error: {e.message()}\n")
-            None
-
-# Build the package `manifest` describes, `jobs` steps at once, and return
-# its plan, whose programs now exist. None, with the reason printed, when it
-# does not build.
-fn build_package(manifest: @Manifest, jobs: i64) -> Option<Plan>
-    let tools: Toolchain = harland_toolchain()
-    let plan: Plan = match plan_build(manifest.package(), @tools)
-        Ok(p) => p
-        Err(e) =>
-            eprint("Error: {e.message().as_view()}\n")
-            return None
-    var progress: Progress = Progress.start(manifest.package().name())
-    progress.building()
-    match plan.run(jobs, @&progress)
-        Ok(_) => pass
-        Err(e) =>
-            eprint("Error: {e.message().as_view()}\n")
-            return None
-    progress.summary()
-    Some(plan)
-
-# Build the package at `dir`. None, with the reason printed, when it does
-# not load or build.
-fn load_and_build(dir: StrView, jobs: i64) -> Option<Plan>
-    let manifest: Manifest = load(dir)?
-    build_package(@manifest, jobs)
 
 # Build the package at `dir`, then report the test files the guest cannot
 # run. 0 when it builds and has none.
@@ -149,7 +38,8 @@ fn test_package(dir: StrView, jobs: i64) -> i32
     let manifest: Manifest = match load(dir)
         Some(m) => m
         None => return 1
-    if build_package(@manifest, jobs).is_none()
+    let tools: Toolchain = harland_toolchain()
+    if build_package(@manifest, @tools, jobs).is_none()
         return 1
     match discover_test_files(dir, manifest.package(), manifest.document())
         Ok(files) =>
@@ -180,19 +70,8 @@ fn clean_package(dir: StrView) -> i32
 
 # `build [PROJECT | --all]`.
 pub fn cmd_build(args: Args) -> i32
-    if args.release_mode
-        return refuse_release()
-    let jobs: i64 = match step_jobs(@args)
-        Some(n) => n
-        None => return EXIT_USAGE
-    let dirs: Vec<String> = match chosen_packages(@args)
-        Some(d) => d
-        None => return 1
-    var status: i32 = 0
-    for i in 0..dirs.len
-        if load_and_build(dirs[i].as_view(), jobs).is_none()
-            status = 1
-    status
+    let tools: Toolchain = harland_toolchain()
+    build_packages(args, @tools)
 
 # `run [PROJECT] [-- ARGS]`: build, then run the first [[bin]] with ARGS and
 # exit with its code.
@@ -205,7 +84,8 @@ pub fn cmd_run(args: Args, all: Span<StrView>) -> i32
     let dir: String = match one_package(@args)
         Some(d) => d
         None => return 1
-    let plan: Plan = match load_and_build(dir.as_view(), jobs)
+    let tools: Toolchain = harland_toolchain()
+    let plan: Plan = match load_and_build(dir.as_view(), @tools, jobs)
         Some(p) => p
         None => return 1
     if plan.programs.len == 0

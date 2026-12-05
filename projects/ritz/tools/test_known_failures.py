@@ -23,6 +23,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import known_failures as kf  # noqa: E402
+from case_table import assert_rows  # noqa: E402
 
 WORKSPACE = TOOLS.parents[2]
 CLI = TOOLS / "known_failures.py"
@@ -153,6 +154,11 @@ def test_every_checked_in_entry_names_something_that_exists():
             assert re.search(rf"def {re.escape(fn)}\b", src.read_text()), e
             assert "ritz1_bootstrap" not in src.read_text(), (
                 f"{e}: {rel} now runs ritz1, so the replay no longer judges it")
+        elif e.gate == "boot":
+            # The script exists and still makes the check it names.
+            script, check = e.unit.split()
+            assert (WORKSPACE / "projects" / script).is_file(), e
+            assert check in (WORKSPACE / "projects" / script).read_text(), e
         elif e.gate == "regression":
             keys = {str(p.relative_to(ritz / "examples")).replace("/", "_")
                     for p in (ritz / "examples").glob("**/") if "build" not in p.parts}
@@ -341,6 +347,26 @@ def test_cli_verdict(regression_dir, compiler, unit, status, want):
             kf_dir=regression_dir)
     assert r.returncode == 0, r.stderr
     assert r.stdout.split("\t")[0].strip() == want
+
+
+@pytest.mark.integration
+def test_boot_units_name_a_script_and_its_check(tmp_path):
+    """A boot unit is `<script>.sh <check>`; anything else fails closed."""
+    def verdict(unit, ok):
+        d = tmp_path / unit.replace("/", "_").replace(" ", "_")
+        write(d, "9.toml", entry(gate="boot", compiler="ritz1_bootstrap", unit=unit, agast=9))
+        r = cli("verdict", "--gate", "boot", "--compiler", "ritz1_bootstrap", unit, "fail",
+                kf_dir=d)
+        if ok:
+            assert r.returncode == 0 and r.stdout.startswith("known"), r.stdout + r.stderr
+        else:
+            assert r.returncode == 2 and r.stdout == "", r.stdout
+
+    assert_rows(verdict, [
+        ("script and check", ("harland/tools/test_x_boot.sh selfbuild-sha256", True)),
+        ("no check", ("harland/tools/test_x_boot.sh", False)),
+        ("not a script", ("harland/tools/test_x_boot.py sha", False)),
+    ])
 
 
 @pytest.mark.integration

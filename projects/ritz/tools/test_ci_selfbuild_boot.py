@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""CI must build ritz1 on the Harland guest and take the binary out (M1.6).
+"""CI must build ritz1 on the Harland guest, byte-identical to the host (M1.6).
 
 projects/harland/tools/test_selfbuild_boot.sh boots the dev-box image (the
 OS build in out/, the toolchain's link inputs in /lib, the monorepo at
 /src/rz with /share/ritzlib linked into it) with `-- run=/test/selfbuild_check`.
 The guest's rz builds /src/rz/projects/ritz/ritz1 with ritz1_bootstrap ->
-rllvm -> rld and writes the ELF to COM1 as base64 lines;
-tools/selfbuild_copyout.py rebuilds it on the host, checked against the
+rllvm -> rld and prints the ELF's sha256 as `SELFBUILD_SHA256 <hex>`; the
+host builds the same layer with the guest's plan (`rz build --image-root`)
+and the Linux tools, and the two sha256s must match. With COPY_OUT=1 the
+guest also writes the ELF to COM1 as base64 lines, which
+tools/selfbuild_copyout.py rebuilds on the host, checked against the
 guest's size and sha256.
 
 These tests pin:
@@ -101,11 +104,13 @@ def test_the_step_script_and_guest_keep_their_contract():
     that SKIPs without KVM; the script's own cap ends a hung guest before the
     step's timeout kills it, so the serial tail is printed.
 
-    The script consumes out/ read-only, stages the dev-box inputs, boots the
+    The script consumes out/ read-only, stages the dev-box inputs, builds the
+    host's reference from the same layer with the guest's plan, boots the
     guest program at the dev box's 2G, holds the boot's peak memory use (the
-    kernel's free pages at boot less its low water) to a budget, and decodes
-    its log; the guest builds ritz1 with rz
-    and sends lines that each fit COM1's 4096-byte ring."""
+    kernel's free pages at boot less its low water) to a budget, and compares
+    the guest's sha256 with the reference's, decoding the copy-out only when
+    asked; the guest builds ritz1 with rz, prints its sha256 and, with
+    --copy-out, sends lines that each fit COM1's 4096-byte ring."""
     script = (REPO / SCRIPT).read_text()
     guest = GUEST.read_text()
     steps = _build_all()
@@ -139,10 +144,13 @@ def test_the_step_script_and_guest_keep_their_contract():
             ":/lib/ritz_start.o", ":/lib/linker_pie.ld",
             "run=/test/selfbuild_check", "selfbuild_copyout.py", "ritz1.harland",
             "GUEST_MEM=2G", '-m "$GUEST_MEM"', "Free pages:", "-vga none",
-            "[exit] free pages low water", "PEAK_BUDGET_MIB")],
+            "[exit] free pages low water", "PEAK_BUDGET_MIB",
+            "build --image-root", "SELFBUILD_SHA256", 'COPY_OUT" = "1"', "--copy-out",
+            "guest sha256 $guest_sha, host sha256 $REF_SHA")],
         *[(f"guest {w}", (guest, w)) for w in (
             '"/bin/rz"', '"build"', '"/src/rz/projects/ritz/ritz1"',
-            f"const LINE_BYTES: i64 = {LINE_BYTES}")],
+            f"const LINE_BYTES: i64 = {LINE_BYTES}", '"SELFBUILD_SHA256 {sha',
+            '"--copy-out"')],
     ])
     assert len(copyout.B64) + LINE_BYTES * 4 // 3 + 1 <= 4096
 

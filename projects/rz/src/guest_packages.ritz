@@ -1,0 +1,147 @@
+# guest_packages.ritz - the packages a guest build works on, and building
+# them with a guest toolchain.
+#
+# The guest's `rz build`, `run`, `test` and `clean` (src.build_harland) choose
+# packages here and build them with src.guest_build's plan. The plan runs
+# with any Toolchain: the image's own on Harland, or on Linux the tools of an
+# image staged on disk (`rz build --image-root DIR`), which makes the
+# program the guest makes.
+
+import ritzlib.fmt
+import ritzlib.fs { is_file, path_join }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.path { path_absolute }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import lib.manifest { Manifest, manifest_load }
+import src.args { Args }
+import src.guest_build { Plan, Toolchain, plan_build }
+import src.guest_progress { Progress }
+import src.jobs { cpu_count, resolve_jobs }
+import src.workspace { discover_projects }
+
+# The exit status for an option the guest refuses, as for a usage error.
+pub const EXIT_USAGE: i32 = 2
+
+# ============================================================================
+# Choosing packages
+# ============================================================================
+
+# `path` made absolute, when it holds a ritz.toml.
+fn manifest_dir(path: StrView) -> Option<String>
+    let dir: String = match path_absolute(path)
+        Ok(d) => d
+        Err(_) => return None
+    if is_file(path_join(dir.as_view(), "ritz.toml").as_view())
+        return Some(dir)
+    None
+
+# The absolute directory of the package `arg` names: the working directory
+# when there is none, else `arg` itself, else the workspace's
+# projects/<arg>. None when that directory has no ritz.toml.
+fn package_dir(arg: Option<StrView>) -> Option<String>
+    let name: StrView = match arg
+        Some(a) => a
+        None => return manifest_dir(".")
+    match manifest_dir(name)
+        Some(found) => Some(found)
+        None => manifest_dir(path_join("projects", name).as_view())
+
+# The packages a command works on, each an absolute directory, or the error
+# printed and None. --all is every workspace project.
+pub fn chosen_packages(args: @Args) -> Option<Vec<String>>
+    var dirs: Vec<String> = vec_new<String>()
+    if args.all_projects
+        let ids: Vec<String> = match discover_projects()
+            Ok(found) => found
+            Err(msg) =>
+                eprint("Error: {msg.as_view()}\n")
+                return None
+        for i in 0..ids.len
+            match manifest_dir(path_join("projects", ids[i].as_view()).as_view())
+                Some(dir) => dirs.push(dir)
+                None => pass
+        return Some(dirs)
+    dirs.push(one_package(args)?)
+    Some(dirs)
+
+# The package the positional argument names, or the error printed and None.
+pub fn one_package(args: @Args) -> Option<String>
+    match package_dir(args.project)
+        Some(dir) => Some(dir)
+        None =>
+            match args.project
+                Some(p) => eprint("Error: Project '{p}' not found (no ritz.toml there)\n")
+                None => eprint("Error: no ritz.toml here: cd into a package, or name one\n")
+            None
+
+# The guest builds the debug profile only; a --release build that quietly
+# made a debug one would claim work it did not do. Prints why, and returns
+# the exit status.
+pub fn refuse_release() -> i32
+    eprint("Error: Harland builds debug only: --release is refused\n")
+    EXIT_USAGE
+
+# ============================================================================
+# Building
+# ============================================================================
+
+# The manifest at `dir`, or the error printed and None.
+pub fn load(dir: StrView) -> Option<Manifest>
+    match manifest_load(dir)
+        Ok(m) => Some(m)
+        Err(e) =>
+            let where: String = path_join(dir, "ritz.toml")
+            eprint("Error: {e.render(where.as_view()).as_view()}\n")
+            None
+
+# How many steps a build runs at once: -j N, else one per CPU. None, with
+# the reason printed, when -j is not a positive integer.
+pub fn step_jobs(args: @Args) -> Option<i64>
+    match resolve_jobs(args.jobs, "", cpu_count())
+        Ok(n) => Some(n)
+        Err(e) =>
+            eprint("Error: {e.message()}\n")
+            None
+
+# Build the package `manifest` describes with `tools`, `jobs` steps at once,
+# and return its plan, whose programs now exist. None, with the reason
+# printed, when it does not build.
+pub fn build_package(manifest: @Manifest, tools: @Toolchain, jobs: i64) -> Option<Plan>
+    let plan: Plan = match plan_build(manifest.package(), tools)
+        Ok(p) => p
+        Err(e) =>
+            eprint("Error: {e.message().as_view()}\n")
+            return None
+    var progress: Progress = Progress.start(manifest.package().name())
+    progress.building()
+    match plan.run(jobs, @&progress)
+        Ok(_) => pass
+        Err(e) =>
+            eprint("Error: {e.message().as_view()}\n")
+            return None
+    progress.summary()
+    Some(plan)
+
+# Build the package at `dir` with `tools`. None, with the reason printed,
+# when it does not load or build.
+pub fn load_and_build(dir: StrView, tools: @Toolchain, jobs: i64) -> Option<Plan>
+    let manifest: Manifest = load(dir)?
+    build_package(@manifest, tools, jobs)
+
+# Build each package `args` chooses with `tools`: 0 when every one builds.
+pub fn build_packages(args: Args, tools: @Toolchain) -> i32
+    if args.release_mode
+        return refuse_release()
+    let jobs: i64 = match step_jobs(@args)
+        Some(n) => n
+        None => return EXIT_USAGE
+    let dirs: Vec<String> = match chosen_packages(@args)
+        Some(d) => d
+        None => return 1
+    var status: i32 = 0
+    for i in 0..dirs.len
+        if load_and_build(dirs[i].as_view(), tools, jobs).is_none()
+            status = 1
+    status
