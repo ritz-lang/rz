@@ -1,0 +1,155 @@
+# proto/push_objects: what a push sends. The objects reachable from the new
+# tips and from no advertised tip the local store holds, packed with
+# `pack/writer`. Advertised tips the store lacks are history this client
+# never saw; they hide nothing.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.result { Result }
+import ritzlib.span
+
+import lib.object.commit { CommitObject, parse_commit }
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { Object, ObjectKind }
+import lib.object.tag { TagObject, parse_tag }
+import lib.object.tree { FileMode, Tree, parse_tree }
+import lib.odb.store { ObjectBuf, ObjectStore }
+import lib.pack.writer { PackObject, WrittenPack, write_pack }
+import lib.proto.push { Advertisement, PushError, RefUpdate }
+
+struct ObjectWalk
+    seen: HashMap<ObjectId, bool>
+    stack: Vec<ObjectId>
+    order: Vec<ObjectId>        # each object reached, in the order it was first met
+
+impl ObjectWalk
+    fn new() -> ObjectWalk
+        ObjectWalk {
+            seen: hashmap_new<ObjectId, bool>(),
+            stack: vec_new<ObjectId>(),
+            order: vec_new<ObjectId>()
+        }
+
+    fn queue(self: @&ObjectWalk, id: ObjectId)
+        match self.seen.get(id)
+            Some(_) => pass
+            None =>
+                self.seen.insert(id, true)
+                self.stack.push(id)
+
+    # Queue every entry of `tree` but a submodule's commit, which lives in
+    # another repository.
+    fn queue_entries(self: @&ObjectWalk, tree: @Tree)
+        for i in 0..tree.count()
+            match tree.get(i)
+                Some(entry) =>
+                    if entry.mode() != FileMode.Submodule
+                        self.queue(entry.id())
+                None => pass
+
+    # Queue what `obj`, the object `id`, names.
+    fn queue_children(
+        self: @&ObjectWalk,
+        obj: @Object,
+        id: ObjectId,
+        hash: HashKind
+    ) -> Result<(), PushError>
+        match obj.kind()
+            Blob => pass
+            Tree =>
+                let tree: Tree = match parse_tree(obj.body(), hash)
+                    Ok(value) => value
+                    Err(_) => return Err(PushError.BadObject(id))
+                self.queue_entries(@tree)
+            Commit =>
+                let commit: CommitObject = match parse_commit(obj.body(), hash)
+                    Ok(value) => value
+                    Err(_) => return Err(PushError.BadObject(id))
+                self.queue(commit.tree())
+                let parents: @Vec<ObjectId> = commit.parents()
+                for i in 0..parents.len()
+                    self.queue(parents[i])
+            Tag =>
+                let tag: TagObject = match parse_tag(obj.body(), hash)
+                    Ok(value) => value
+                    Err(_) => return Err(PushError.BadObject(id))
+                self.queue(tag.object())
+        Ok(())
+
+# Follow every object `walk` has queued to the end of what it reaches,
+# except into objects `stop` holds. Err when an object is missing or does
+# not parse.
+fn walk_run<S: ObjectStore>(
+    walk: @&ObjectWalk,
+    store: @S,
+    hash: HashKind,
+    stop: @HashMap<ObjectId, bool>
+) -> Result<(), PushError>
+    var buf: ObjectBuf = ObjectBuf.new()
+    while walk.stack.len() > 0
+        let id: ObjectId = walk.stack.pop()
+        match stop.get(id)
+            Some(_) => continue
+            None => pass
+        walk.order.push(id)
+        let obj: Object = match store.read(id, @&buf)
+            Ok(value) => value
+            Err(e) => return Err(PushError.Odb(e))
+        walk.queue_children(@obj, id, hash)?
+    Ok(())
+
+# Every object the server needs for `updates`: reachable from a new tip and
+# from no advertised tip or `.have` the store holds. Advertised tips the
+# store lacks are history this client never saw; they hide nothing.
+pub fn objects_to_send<S: ObjectStore>(
+    store: @S,
+    advert: @Advertisement,
+    updates: [RefUpdate]
+) -> Result<Vec<ObjectId>, PushError>
+    var known: ObjectWalk = ObjectWalk.new()
+    for i in 0..advert.refs.len()
+        queue_if_held(store, @&known, advert.refs[i].id)?
+    for i in 0..advert.haves.len()
+        queue_if_held(store, @&known, advert.haves[i])?
+    let nothing: HashMap<ObjectId, bool> = hashmap_new<ObjectId, bool>()
+    walk_run(@&known, store, advert.hash, @nothing)?
+
+    var wanted: ObjectWalk = ObjectWalk.new()
+    for i in 0..updates.len
+        if not updates[i].is_delete()
+            wanted.queue(updates[i].new)
+    walk_run(@&wanted, store, advert.hash, @known.seen)?
+    Ok(wanted.order)
+
+fn queue_if_held<S: ObjectStore>(
+    store: @S,
+    walk: @&ObjectWalk,
+    id: ObjectId
+) -> Result<(), PushError>
+    match store.contains(id)
+        Ok(present) =>
+            if present
+                walk.queue(id)
+            Ok(())
+        Err(e) => Err(PushError.Odb(e))
+
+# A pack of `ids`, read from `store`, in the order given.
+pub fn build_pack<S: ObjectStore>(
+    store: @S,
+    ids: [ObjectId],
+    hash: HashKind
+) -> Result<WrittenPack, PushError>
+    var objects: Vec<PackObject> = vec_new<PackObject>()
+    var buf: ObjectBuf = ObjectBuf.new()
+    for i in 0..ids.len
+        let obj: Object = match store.read(ids[i], @&buf)
+            Ok(value) => value
+            Err(e) => return Err(PushError.Odb(e))
+        var body: Vec<u8> = vec_new<u8>()
+        body.push_span(obj.body())
+        objects.push(PackObject.new(ids[i], obj.kind(), body))
+    match write_pack(@&objects, hash)
+        Ok(written) => Ok(written)
+        Err(e) => Err(PushError.Pack(e))
+
+# Which status report the request asks for.

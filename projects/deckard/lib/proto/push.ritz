@@ -1,0 +1,403 @@
+# proto/push: the client's half of git-receive-pack, sans-IO.
+#
+# A push reads the server's ref advertisement (`PushAdvertReader`), plans one
+# ref-update command per refspec (`plan_updates`: a non-fast-forward is
+# refused unless forced), packs the objects the server lacks
+# (`proto/push_objects`), writes the commands and the pack
+# (`write_push_request`), then reads the server's report-status or
+# report-status-v2 answer (`proto/push_report`). The server is untrusted:
+# every count it controls is capped, every ID must be of the session's hash,
+# and every ref name must pass check-ref-format. The grammar is
+# gitprotocol-pack(5).
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.merge.base { MergeBaseError, merge_bases }
+import lib.object.id { HashKind, ObjectId }
+import lib.odb.store { ObjectStore, OdbError }
+import lib.pack.writer { WriteError }
+import lib.proto.pktline { Packet, write_data, write_flush }
+import lib.proto.v2 { MAX_CAPABILITIES, MAX_REFS, ProtoError, payload_text, parse_wire_id }
+import lib.proto.v2 { refuse_err_line }
+import lib.refs.name { check_ref_name }
+
+const NUL: u8 = 0
+pub const SPACE: u8 = 32
+const CAPABILITIES_REF: StrView = "capabilities^{}"
+const HAVE_REF: StrView = ".have"
+const AGENT_CAP: StrView = "agent=deckard"
+
+# Why a push cannot be planned, packed or understood.
+pub enum PushError
+    NonFastForward(String)      # the ref, whose remote tip the new one does not descend from
+    NoSuchRef(String)           # a delete of a ref the server does not have
+    DuplicateRef(String)        # two refspecs, or two report lines, name one ref
+    Odb(OdbError)               # a local object could not be read
+    BadObject(ObjectId)         # a local object that does not parse
+    Ancestry(MergeBaseError)    # the fast-forward check could not walk history
+    Pack(WriteError)            # the pack could not be written
+    Proto(ProtoError)           # the server's bytes break the protocol
+    UnrequestedRef(String)      # a report line for a ref the request did not name
+    Incomplete                  # the report ended before every ref was reported
+
+impl PushError
+    # One sentence naming the failure, for a command's fatal message. Server
+    # text is unfiltered: escape it before it reaches a terminal.
+    pub fn describe(self: PushError) -> String
+        var out: String = string_new()
+        match self
+            NonFastForward(name) =>
+                format_into(@&out, "{name.as_view()} is not a fast-forward of the remote's tip")
+            NoSuchRef(name) => format_into(@&out, "the remote has no {name.as_view()} to delete")
+            DuplicateRef(name) => format_into(@&out, "{name.as_view()} is named twice")
+            Odb(e) => out = e.describe()
+            BadObject(id) =>
+                let hex: String = id.to_hex()
+                format_into(@&out, "object {hex.as_view()} does not parse")
+            Ancestry(e) => out = e.describe()
+            Pack(e) => out = e.describe()
+            Proto(e) => out = e.describe()
+            UnrequestedRef(name) =>
+                format_into(@&out, "the server reported on {name.as_view()}, which was not pushed")
+            Incomplete => format_into(@&out, "the server's report left a ref unreported")
+        out
+
+# `e` as a PushError.
+pub fn wire_error(e: ProtoError) -> PushError
+    PushError.Proto(e)
+
+# Err(Proto(Remote)) when `line` is an `ERR` packet.
+pub fn refuse_remote_err(line: StrView) -> Result<(), PushError>
+    match refuse_err_line(line)
+        Ok(_) => Ok(())
+        Err(e) => Err(wire_error(e))
+
+# One ref the server advertised.
+pub struct RemoteRef
+    name: String
+    id: ObjectId
+
+impl RemoteRef
+    pub fn name(self: @RemoteRef) -> StrView
+        self.name.as_view()
+
+    pub fn id(self: @RemoteRef) -> ObjectId
+        self.id
+
+# What receive-pack advertised: its refs, the extra tips it already has
+# (`.have`), and its capabilities.
+pub struct Advertisement
+    hash: HashKind
+    refs: Vec<RemoteRef>
+    haves: Vec<ObjectId>
+    caps: Vec<String>
+
+impl Advertisement
+    # An empty advertisement under `hash`, for a caller that builds one.
+    pub fn new(hash: HashKind) -> Advertisement
+        Advertisement {
+            hash: hash,
+            refs: vec_new<RemoteRef>(),
+            haves: vec_new<ObjectId>(),
+            caps: vec_new<String>()
+        }
+
+    # Record that the server has `name` at `id`.
+    pub fn add_ref(self: @&Advertisement, name: StrView, id: ObjectId)
+        self.refs.push(RemoteRef { name: string_from(name), id: id })
+
+    # Record a capability the server offered.
+    pub fn add_capability(self: @&Advertisement, cap: StrView)
+        self.caps.push(string_from(cap))
+
+    pub fn ref_count(self: @Advertisement) -> i64
+        self.refs.len()
+
+    # The advertised ref at `i`, in the server's order.
+    pub fn ref_at(self: @Advertisement, i: i64) -> Option<@RemoteRef>
+        if i < 0 or i >= self.refs.len()
+            return None
+        Some(@self.refs[i])
+
+    # The ID the server has `name` at, or None when it lacks the ref.
+    pub fn find(self: @Advertisement, name: StrView) -> Option<ObjectId>
+        for i in 0..self.refs.len()
+            if self.refs[i].name.as_view().eq(name)
+                return Some(self.refs[i].id)
+        None
+
+    # True when the server offered `cap`, a bare capability word.
+    pub fn has(self: @Advertisement, cap: StrView) -> bool
+        for i in 0..self.caps.len()
+            if self.caps[i].as_view().eq(cap)
+                return true
+        false
+
+# Reads receive-pack's protocol v0 ref advertisement.
+pub struct PushAdvertReader
+    advert: Advertisement
+    lines: i64
+    done: bool
+
+impl PushAdvertReader
+    # A reader for an advertisement whose IDs are of `hash`.
+    pub fn new(hash: HashKind) -> PushAdvertReader
+        PushAdvertReader { advert: Advertisement.new(hash), lines: 0, done: false }
+
+    # Take the next packet. Complete at the flush that ends the list.
+    pub fn on_packet(self: @&PushAdvertReader, pkt: Packet) -> Result<AdvertStep, PushError>
+        if self.done
+            return Err(wire_error(ProtoError.UnexpectedPacket))
+        match pkt
+            NeedMore => Ok(AdvertStep.More)
+            Data(payload) =>
+                self.on_line(payload)?
+                Ok(AdvertStep.More)
+            Flush =>
+                self.done = true
+                Ok(AdvertStep.Complete)
+            Delim | ResponseEnd => Err(wire_error(ProtoError.UnexpectedPacket))
+
+    # The advertisement, once Complete.
+    pub fn advertisement(self: @PushAdvertReader) -> @Advertisement
+        @self.advert
+
+    # `<id> SP <name>`, the first line with `NUL <capabilities>` after it.
+    fn on_line(self: @&PushAdvertReader, payload: [u8]) -> Result<(), PushError>
+        if self.lines >= MAX_REFS
+            return Err(wire_error(ProtoError.TooMany(MAX_REFS)))
+        let first: bool = self.lines == 0
+        self.lines += 1
+        let nul: i64 = find_byte(payload, NUL)
+        if nul < payload.len and not first
+            return Err(wire_error(ProtoError.BadLine))
+        let line: StrView = payload_text(payload.slice(0, nul))
+        refuse_remote_err(line)?
+        if nul < payload.len
+            self.on_capabilities(payload_text(payload.slice(nul + 1, payload.len)))?
+        let hex_len: i64 = self.advert.hash.hex_len()
+        if line.len <= hex_len + 1 or line.get(hex_len) != SPACE
+            return Err(wire_error(ProtoError.BadLine))
+        let id: ObjectId = match parse_wire_id(line.take(hex_len), self.advert.hash)
+            Ok(value) => value
+            Err(e) => return Err(wire_error(e))
+        let name: StrView = line.skip(hex_len + 1)
+        if first and name.eq(CAPABILITIES_REF) and id.is_zero()
+            return Ok(())
+        if name.eq(HAVE_REF)
+            self.advert.haves.push(id)
+            return Ok(())
+        match check_ref_name(name)
+            Ok(_) => pass
+            Err(e) => return Err(wire_error(ProtoError.BadRefName(e)))
+        self.advert.add_ref(name, id)
+        Ok(())
+
+    fn on_capabilities(self: @&PushAdvertReader, text: StrView) -> Result<(), PushError>
+        var rest: StrView = text
+        while rest.len > 0
+            let end: i64 = rest.find_byte(SPACE)
+            let word: StrView = rest.take(end)
+            if word.len > 0
+                if self.advert.caps.len() >= MAX_CAPABILITIES
+                    return Err(wire_error(ProtoError.TooMany(MAX_CAPABILITIES)))
+                self.advert.add_capability(word)
+            rest = if end < rest.len then rest.skip(end + 1) else rest.skip(rest.len)
+        Ok(())
+
+# Whether the advertisement reader wants more packets.
+pub enum AdvertStep
+    More
+    Complete
+
+# The index of the first `byte` in `bytes`, or bytes.len when absent.
+fn find_byte(bytes: [u8], byte: u8) -> i64
+    for i in 0..bytes.len
+        if bytes[i] == byte
+            return i
+    bytes.len
+
+# What one refspec asks of the remote ref `dst`.
+pub enum PushSource
+    Update(ObjectId)            # point it at this local object
+    Delete                      # remove it
+
+# One local refspec, resolved: what to send, where, and whether a
+# non-fast-forward is allowed.
+pub struct PushSpec
+    source: PushSource
+    dst: String
+    force: bool
+
+impl PushSpec
+    # Point the remote's `dst` at `id`.
+    pub fn update(id: ObjectId, dst: StrView, force: bool) -> PushSpec
+        PushSpec { source: PushSource.Update(id), dst: string_from(dst), force: force }
+
+    # Delete the remote's `dst`.
+    pub fn delete(dst: StrView) -> PushSpec
+        PushSpec { source: PushSource.Delete, dst: string_from(dst), force: false }
+
+# One ref-update command: `old new name`. A zero `old` creates the ref; a
+# zero `new` deletes it.
+pub struct RefUpdate
+    old: ObjectId
+    new: ObjectId
+    name: String
+
+impl RefUpdate
+    pub fn old(self: @RefUpdate) -> ObjectId
+        self.old
+
+    pub fn new_id(self: @RefUpdate) -> ObjectId
+        self.new
+
+    pub fn name(self: @RefUpdate) -> StrView
+        self.name.as_view()
+
+    pub fn is_delete(self: @RefUpdate) -> bool
+        self.new.is_zero()
+
+# The commands that carry out `specs` against `advert`, in spec order. A ref
+# already at its target gets no command. Err(NonFastForward) when an
+# unforced update's remote tip is not an ancestor of the new one (or is not
+# in `store`, so ancestry cannot be shown); Err(NoSuchRef) for a delete of a
+# ref the server lacks; Err(DuplicateRef) when two specs name one ref.
+pub fn plan_updates<S: ObjectStore>(
+    store: @S,
+    advert: @Advertisement,
+    specs: [PushSpec]
+) -> Result<Vec<RefUpdate>, PushError>
+    var updates: Vec<RefUpdate> = vec_new<RefUpdate>()
+    for i in 0..specs.len
+        let spec: @PushSpec = @specs[i]
+        let name: StrView = spec.dst.as_view()
+        match check_ref_name(name)
+            Ok(_) => pass
+            Err(e) => return Err(wire_error(ProtoError.BadRefName(e)))
+        for j in 0..i
+            if specs[j].dst.as_view().eq(name)
+                return Err(PushError.DuplicateRef(string_from(name)))
+        let remote: Option<ObjectId> = advert.find(name)
+        match spec.source
+            Delete =>
+                match remote
+                    Some(old) => updates.push(RefUpdate {
+                        old: old,
+                        new: ObjectId.zero(advert.hash),
+                        name: string_from(name)
+                    })
+                    None => return Err(PushError.NoSuchRef(string_from(name)))
+            Update(new) =>
+                match remote
+                    Some(old) =>
+                        if not old.same(new)
+                            if not spec.force and not is_ancestor(store, old, new)?
+                                return Err(PushError.NonFastForward(string_from(name)))
+                            updates.push(RefUpdate { old: old, new: new, name: string_from(name) })
+                    None => updates.push(RefUpdate {
+                        old: ObjectId.zero(advert.hash),
+                        new: new,
+                        name: string_from(name)
+                    })
+    Ok(updates)
+
+# True when `old` is `new` or one of its ancestors. A tip the store lacks
+# cannot be shown to be one, so it is not.
+fn is_ancestor<S: ObjectStore>(store: @S, old: ObjectId, new: ObjectId) -> Result<bool, PushError>
+    match store.contains(old)
+        Ok(present) =>
+            if not present
+                return Ok(false)
+        Err(e) => return Err(PushError.Odb(e))
+    let bases: Vec<ObjectId> = match merge_bases(store, old, new)
+        Ok(value) => value
+        Err(e) => return Err(PushError.Ancestry(e))
+    for i in 0..bases.len()
+        if bases[i].same(old)
+            return Ok(true)
+    Ok(false)
+
+# A reachability walk over a store: a visited set and a frontier.
+pub enum ReportKind
+    Silent                      # no report: the push is fire-and-forget
+    V1                          # report-status
+    V2                          # report-status-v2, which adds option lines
+
+# The capabilities a push request asks for: each only if the server offered it.
+pub struct PushCaps
+    report: ReportKind
+    side_band: bool             # side-band-64k: the report arrives in band 1
+    ofs_delta: bool             # the pack may hold offset deltas
+    atomic: bool                # all the updates land, or none do
+
+impl PushCaps
+    # Everything this client speaks that `advert` offers. report-status-v2
+    # is preferred to report-status.
+    pub fn negotiate(advert: @Advertisement, atomic: bool) -> PushCaps
+        var report: ReportKind = ReportKind.Silent
+        if advert.has("report-status")
+            report = ReportKind.V1
+        if advert.has("report-status-v2")
+            report = ReportKind.V2
+        PushCaps {
+            report: report,
+            side_band: advert.has("side-band-64k"),
+            ofs_delta: advert.has("ofs-delta"),
+            atomic: atomic and advert.has("atomic")
+        }
+
+    # Append the capability words, space-separated.
+    fn write_words(self: @PushCaps, line: @&Vec<u8>)
+        line.push_view(AGENT_CAP)
+        match self.report
+            Silent => pass
+            V1 => line.push_view(" report-status")
+            V2 => line.push_view(" report-status-v2")
+        if self.side_band
+            line.push_view(" side-band-64k")
+        if self.atomic
+            line.push_view(" atomic")
+        if self.ofs_delta
+            line.push_view(" ofs-delta")
+
+# Append the push request: one command per update, the first carrying
+# `caps` after a NUL, a flush, then `pack` unless every update is a delete.
+# An empty `updates` is a lone flush, which tells the server there is
+# nothing to do.
+pub fn write_push_request(
+    out: @&Vec<u8>,
+    updates: [RefUpdate],
+    caps: @PushCaps,
+    pack: [u8]
+) -> Result<(), PushError>
+    var any_update: bool = false
+    for i in 0..updates.len
+        let update: @RefUpdate = @updates[i]
+        let old: String = update.old.to_hex()
+        let new: String = update.new.to_hex()
+        var line: Vec<u8> = vec_new<u8>()
+        line.push_view(old.as_view())
+        line.push(SPACE)
+        line.push_view(new.as_view())
+        line.push(SPACE)
+        line.push_view(update.name.as_view())
+        if i == 0
+            line.push(NUL)
+            caps.write_words(@&line)
+        match write_data(out, line.as_view().as_bytes())
+            Ok(_) => pass
+            Err(e) => return Err(wire_error(ProtoError.Framing(e)))
+        if not update.is_delete()
+            any_update = true
+    write_flush(out)
+    if any_update
+        out.push_span(pack)
+    Ok(())
+
+# The server's verdict on one ref.

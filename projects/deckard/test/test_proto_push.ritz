@@ -1,0 +1,649 @@
+# test/test_proto_push.ritz - push planning and the receive-pack exchange
+# (lib/proto/push).
+#
+# Histories are written into a deckard loose store, so each plan is checked
+# against commits whose ancestry the test chose. The pack a push builds must
+# pass `git index-pack --strict`, and a whole push runs against a real
+# `git receive-pack` over its stdin and stdout, after which the bare remote
+# must pass `git fsck` with its ref where the push put it.
+
+import ritzlib.fs { mkdir, path_join, remove_dir_all, write_file_bytes }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.process { ProcessResult }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib { Captured, exec_capture, sandbox_path }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { ObjectKind }
+import lib.odb.loose { LooseStore }
+import lib.pack.writer { WrittenPack }
+import lib.proto.pktline { Packet, PktReader, write_data, write_flush, write_line }
+import lib.proto.push {
+    PushAdvertReader,
+    AdvertStep,
+    Advertisement,
+    PushCaps,
+    PushError,
+    PushSpec,
+    RefUpdate,
+    plan_updates,
+    write_push_request,
+}
+import lib.proto.push_objects { build_pack, objects_to_send }
+import lib.proto.push_report { RefStatus, Report, ReportEvent, ReportReader }
+import lib.repo { init_repository }
+
+const PUSH_GIT: StrView = "/usr/bin/git"
+const PUSH_DIR_MODE: i32 = 493
+const MAIN: StrView = "refs/heads/main"
+const TOPIC: StrView = "refs/heads/topic"
+
+fn git_env() -> [2]StrView
+    ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"]
+
+fn empty_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+# Run git with `args` and `stdin`, requiring exit 0.
+[[test_helper]]
+fn git_ok(args: Span<StrView>, stdin: [u8]) -> Captured
+    let env: [2]StrView = git_env()
+    match exec_capture(PUSH_GIT, args, @env, stdin)
+        Ok(c) =>
+            assert c.status.exit_code == 0, "git exits 0"
+            c
+        Err(_) =>
+            assert false, "git spawns"
+            empty_capture()
+
+# A fresh sandbox directory, removed first if a run left it.
+[[test_helper]]
+fn fresh_dir(suffix: StrView) -> String
+    let root: String = sandbox_path("5788", suffix)
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    assert mkdir(root.as_view(), PUSH_DIR_MODE).is_ok(), "the sandbox is created"
+    root
+
+# A deckard repository at a fresh sandbox, and its loose store.
+[[test_helper]]
+fn fresh_store(suffix: StrView) -> LooseStore
+    let root: String = fresh_dir(suffix)
+    assert init_repository(root.as_view(), "main").is_ok(), "the repository initialises"
+    let git_dir: String = path_join(root.as_view(), ".git")
+    match LooseStore.open(git_dir.as_view(), HashKind.Sha1)
+        Ok(store) => store
+        Err(_) =>
+            assert false, "the store opens"
+            LooseStore.open(git_dir.as_view(), HashKind.Sha1).unwrap()
+
+[[test_helper]]
+fn put(store: @LooseStore, kind: ObjectKind, body: [u8]) -> ObjectId
+    match store.write(kind, body)
+        Ok(id) => id
+        Err(_) =>
+            assert false, "the object writes"
+            ObjectId.zero(HashKind.Sha1)
+
+# A commit of one file `f` holding `content`, on `parent` unless it is zero.
+[[test_helper]]
+fn commit(store: @LooseStore, content: StrView, parent: ObjectId) -> ObjectId
+    let blob: ObjectId = put(store, ObjectKind.Blob, content.as_bytes())
+    var tree: Vec<u8> = vec_new<u8>()
+    tree.push_view("100644 f")
+    tree.push(0)
+    blob.write_raw(@&tree)
+    let tree_id: ObjectId = put(store, ObjectKind.Tree, tree.as_view().as_bytes())
+    let tree_hex: String = tree_id.to_hex()
+    var body: String = string_new()
+    format_into(@&body, "tree {tree_hex.as_view()}\n")
+    if not parent.is_zero()
+        let parent_hex: String = parent.to_hex()
+        format_into(@&body, "parent {parent_hex.as_view()}\n")
+    format_into(@&body, "author A <a@example.com> 1700000000 +0000\n")
+    format_into(@&body, "committer C <c@example.com> 1700000000 +0000\n\n{content}")
+    put(store, ObjectKind.Commit, body.as_view().as_bytes())
+
+fn zero() -> ObjectId
+    ObjectId.zero(HashKind.Sha1)
+
+fn advert_with(name: StrView, id: ObjectId) -> Advertisement
+    var advert: Advertisement = Advertisement.new(HashKind.Sha1)
+    advert.add_ref(name, id)
+    advert
+
+fn plan_one(store: @LooseStore, advert: @Advertisement, spec: PushSpec) -> Result<Vec<RefUpdate>, PushError>
+    var specs: Vec<PushSpec> = vec_new<PushSpec>()
+    specs.push(spec)
+    plan_updates(store, advert, span_from_vec<PushSpec>(@specs))
+
+[[test_helper]]
+fn plan_ok(store: @LooseStore, advert: @Advertisement, spec: PushSpec) -> Vec<RefUpdate>
+    match plan_one(store, advert, spec)
+        Ok(updates) => updates
+        Err(e) =>
+            let why: String = e.describe()
+            assert false, "the push plans"
+            vec_new<RefUpdate>()
+
+[[test]]
+fn test_plan_new_branch_creates_from_zero() -> i32
+    let store: LooseStore = fresh_store("new")
+    let c1: ObjectId = commit(@store, "one\n", zero())
+    let advert: Advertisement = advert_with(MAIN, c1)
+    let updates: Vec<RefUpdate> = plan_ok(@store, @advert, PushSpec.update(c1, TOPIC, false))
+    assert updates.len() == 1, "one command"
+    assert updates[0].old().is_zero(), "a new ref's old id is zero"
+    assert updates[0].new_id().same(c1), "the new id is the local tip"
+    assert updates[0].name().eq(TOPIC), "the command names the ref"
+    0
+
+[[test]]
+fn test_plan_fast_forward_is_accepted() -> i32
+    let store: LooseStore = fresh_store("ff")
+    let c1: ObjectId = commit(@store, "one\n", zero())
+    let c2: ObjectId = commit(@store, "two\n", c1)
+    let c3: ObjectId = commit(@store, "three\n", c2)
+    let advert: Advertisement = advert_with(MAIN, c1)
+    let updates: Vec<RefUpdate> = plan_ok(@store, @advert, PushSpec.update(c3, MAIN, false))
+    assert updates.len() == 1, "one command"
+    assert updates[0].old().same(c1), "old is the remote tip"
+    assert updates[0].new_id().same(c3), "new is the local tip"
+    0
+
+[[test]]
+fn test_plan_up_to_date_ref_sends_no_command() -> i32
+    let store: LooseStore = fresh_store("same")
+    let c1: ObjectId = commit(@store, "one\n", zero())
+    let advert: Advertisement = advert_with(MAIN, c1)
+    let updates: Vec<RefUpdate> = plan_ok(@store, @advert, PushSpec.update(c1, MAIN, false))
+    assert updates.len() == 0, "nothing to do"
+    0
+
+[[test]]
+fn test_plan_non_fast_forward_is_refused_unless_forced() -> i32
+    let store: LooseStore = fresh_store("nonff")
+    let base: ObjectId = commit(@store, "base\n", zero())
+    let theirs: ObjectId = commit(@store, "theirs\n", base)
+    let ours: ObjectId = commit(@store, "ours\n", base)
+    let advert: Advertisement = advert_with(MAIN, theirs)
+    match plan_one(@store, @advert, PushSpec.update(ours, MAIN, false))
+        Ok(_) =>
+            assert false, "a diverged push is refused"
+        Err(e) =>
+            match e
+                NonFastForward(name) =>
+                    assert name.as_view().eq(MAIN), "the error names the ref"
+                _ =>
+                    assert false, "the error is NonFastForward"
+    let forced: Vec<RefUpdate> = plan_ok(@store, @advert, PushSpec.update(ours, MAIN, true))
+    assert forced.len() == 1, "a forced push plans"
+    assert forced[0].old().same(theirs), "it replaces the remote tip"
+    0
+
+[[test]]
+fn test_plan_rewind_and_unknown_remote_tip_are_non_fast_forward() -> i32
+    let store: LooseStore = fresh_store("rewind")
+    let c1: ObjectId = commit(@store, "one\n", zero())
+    let c2: ObjectId = commit(@store, "two\n", c1)
+    let rewind: Advertisement = advert_with(MAIN, c2)
+    match plan_one(@store, @rewind, PushSpec.update(c1, MAIN, false))
+        Ok(_) =>
+            assert false, "moving a ref backwards is refused"
+        Err(_) => pass
+    let unseen: ObjectId = ObjectId.parse("1111111111111111111111111111111111111111").unwrap()
+    let foreign: Advertisement = advert_with(MAIN, unseen)
+    match plan_one(@store, @foreign, PushSpec.update(c2, MAIN, false))
+        Ok(_) =>
+            assert false, "a remote tip this side never saw is not overwritten"
+        Err(_) => pass
+    0
+
+[[test]]
+fn test_plan_delete_needs_the_remote_ref() -> i32
+    let store: LooseStore = fresh_store("delete")
+    let c1: ObjectId = commit(@store, "one\n", zero())
+    let advert: Advertisement = advert_with(TOPIC, c1)
+    let updates: Vec<RefUpdate> = plan_ok(@store, @advert, PushSpec.delete(TOPIC))
+    assert updates.len() == 1, "one command"
+    assert updates[0].old().same(c1), "old is the remote tip"
+    assert updates[0].is_delete(), "new is zero"
+    match plan_one(@store, @advert, PushSpec.delete(MAIN))
+        Ok(_) =>
+            assert false, "deleting a ref the remote lacks is refused"
+        Err(e) =>
+            match e
+                NoSuchRef(_) => pass
+                _ =>
+                    assert false, "the error is NoSuchRef"
+    0
+
+[[test]]
+fn test_plan_refuses_a_ref_named_twice_and_a_bad_name() -> i32
+    let store: LooseStore = fresh_store("twice")
+    let c1: ObjectId = commit(@store, "one\n", zero())
+    let advert: Advertisement = Advertisement.new(HashKind.Sha1)
+    var specs: Vec<PushSpec> = vec_new<PushSpec>()
+    specs.push(PushSpec.update(c1, MAIN, false))
+    specs.push(PushSpec.delete(MAIN))
+    assert plan_updates(@store, @advert, span_from_vec<PushSpec>(@specs)).is_err(), "twice is refused"
+    assert plan_one(@store, @advert, PushSpec.update(c1, "refs/heads/a..b", false)).is_err(), "a bad name is refused"
+    0
+
+[[test]]
+fn test_objects_to_send_stop_at_the_remote_history() -> i32
+    let store: LooseStore = fresh_store("objects")
+    let c1: ObjectId = commit(@store, "one\n", zero())
+    let c2: ObjectId = commit(@store, "two\n", c1)
+    let advert: Advertisement = advert_with(MAIN, c1)
+    let updates: Vec<RefUpdate> = plan_ok(@store, @advert, PushSpec.update(c2, MAIN, false))
+    let ids: Vec<ObjectId> = match objects_to_send(@store, @advert, span_from_vec<RefUpdate>(@updates))
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the object set is found"
+            vec_new<ObjectId>()
+    assert ids.len() == 3, "the new commit, its tree and its blob"
+    for i in 0..ids.len()
+        assert not ids[i].same(c1), "the remote's commit is not sent"
+    assert ids[0].same(c2), "the walk starts at the new tip"
+    let fresh: Advertisement = Advertisement.new(HashKind.Sha1)
+    let all: Vec<ObjectId> = objects_to_send(@store, @fresh, span_from_vec<RefUpdate>(@updates)).unwrap()
+    assert all.len() == 6, "an empty remote gets both commits, trees and blobs"
+    0
+
+# The packet stream in `bytes`, fed whole.
+fn reader_of(bytes: [u8]) -> PktReader
+    var reader: PktReader = PktReader.new()
+    reader.feed(bytes)
+    reader.finish()
+    reader
+
+[[test_helper]]
+fn read_advert(reader: @&PktReader) -> Advertisement
+    var advert: PushAdvertReader = PushAdvertReader.new(HashKind.Sha1)
+    while true
+        let pkt: Packet = match reader.next()
+            Ok(value) => value
+            Err(_) =>
+                assert false, "the advertisement frames"
+                return Advertisement.new(HashKind.Sha1)
+        match advert.on_packet(pkt)
+            Ok(step) =>
+                match step
+                    Complete => break
+                    More => pass
+            Err(_) =>
+                assert false, "the advertisement parses"
+                return Advertisement.new(HashKind.Sha1)
+    let parsed: @Advertisement = advert.advertisement()
+    var copy: Advertisement = Advertisement.new(HashKind.Sha1)
+    for i in 0..parsed.ref_count()
+        match parsed.ref_at(i)
+            Some(r) => copy.add_ref(r.name(), r.id())
+            None => pass
+    let known: [5]StrView = ["report-status", "report-status-v2", "side-band-64k", "ofs-delta", "atomic"]
+    for cap in known
+        if parsed.has(cap)
+            copy.add_capability(cap)
+    copy
+
+[[test]]
+fn test_advert_reads_refs_and_capabilities() -> i32
+    var wire: Vec<u8> = vec_new<u8>()
+    var first: Vec<u8> = vec_new<u8>()
+    first.push_view("1111111111111111111111111111111111111111 refs/heads/main")
+    first.push(0)
+    first.push_view("report-status side-band-64k agent=git/2\n")
+    assert write_data(@&wire, first.as_view().as_bytes()).is_ok(), "frames"
+    assert write_line(@&wire, "2222222222222222222222222222222222222222 refs/tags/v1").is_ok(), "frames"
+    write_flush(@&wire)
+    var reader: PktReader = reader_of(wire.as_view().as_bytes())
+    let advert: Advertisement = read_advert(@&reader)
+    assert advert.ref_count() == 2, "two refs"
+    assert advert.find(MAIN).is_some(), "main is listed"
+    assert advert.has("report-status"), "report-status offered"
+    assert advert.has("side-band-64k"), "side-band offered"
+    assert not advert.has("atomic"), "atomic not offered"
+    0
+
+[[test]]
+fn test_advert_of_an_empty_repository_has_no_refs() -> i32
+    var wire: Vec<u8> = vec_new<u8>()
+    var first: Vec<u8> = vec_new<u8>()
+    first.push_view("0000000000000000000000000000000000000000 capabilities^{}")
+    first.push(0)
+    first.push_view("report-status atomic\n")
+    assert write_data(@&wire, first.as_view().as_bytes()).is_ok(), "frames"
+    write_flush(@&wire)
+    var reader: PktReader = reader_of(wire.as_view().as_bytes())
+    let advert: Advertisement = read_advert(@&reader)
+    assert advert.ref_count() == 0, "no refs"
+    assert advert.has("atomic"), "atomic offered"
+    0
+
+# The parse of one advertisement line, `line`.
+[[test_helper]]
+fn advert_line_result(line: StrView) -> Result<AdvertStep, PushError>
+    var wire: Vec<u8> = vec_new<u8>()
+    assert write_line(@&wire, line).is_ok(), "frames"
+    var reader: PktReader = reader_of(wire.as_view().as_bytes())
+    var advert: PushAdvertReader = PushAdvertReader.new(HashKind.Sha1)
+    advert.on_packet(reader.next().unwrap())
+
+[[test]]
+fn test_advert_refuses_bad_lines() -> i32
+    assert advert_line_result("1111111111111111111111111111111111111111 refs/heads/a..b").is_err(), "bad ref name"
+    assert advert_line_result("1111 refs/heads/main").is_err(), "short id"
+    assert advert_line_result("1111111111111111111111111111111111111111").is_err(), "no name"
+    assert advert_line_result("ERR access denied").is_err(), "ERR line"
+    0
+
+[[test]]
+fn test_request_puts_capabilities_on_the_first_command() -> i32
+    let c1: ObjectId = ObjectId.parse("1111111111111111111111111111111111111111").unwrap()
+    let c2: ObjectId = ObjectId.parse("2222222222222222222222222222222222222222").unwrap()
+    var advert: Advertisement = advert_with(MAIN, c1)
+    advert.add_capability("report-status")
+    advert.add_capability("ofs-delta")
+    let caps: PushCaps = PushCaps.negotiate(@advert, false)
+    var updates: Vec<RefUpdate> = vec_new<RefUpdate>()
+    updates.push(RefUpdate { old: c1, new: c2, name: string_from(MAIN) })
+    var out: Vec<u8> = vec_new<u8>()
+    assert write_push_request(@&out, span_from_vec<RefUpdate>(@updates), @caps, "PACK").is_ok(), "writes"
+    let text: StrView = out.as_view()
+    let command: StrView = "1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 refs/heads/main"
+    assert text.skip(4).starts_with(command), "the command line"
+    let caps_at: i64 = 4 + command.len
+    assert text.get(caps_at) == 0, "a NUL before the capabilities"
+    assert text.skip(caps_at + 1).starts_with("agent=deckard report-status ofs-delta0000PACK"), "capabilities, flush, pack"
+    0
+
+[[test]]
+fn test_request_of_deletes_only_carries_no_pack() -> i32
+    let c1: ObjectId = ObjectId.parse("1111111111111111111111111111111111111111").unwrap()
+    let advert: Advertisement = advert_with(MAIN, c1)
+    let caps: PushCaps = PushCaps.negotiate(@advert, false)
+    var updates: Vec<RefUpdate> = vec_new<RefUpdate>()
+    updates.push(RefUpdate { old: c1, new: zero(), name: string_from(MAIN) })
+    var out: Vec<u8> = vec_new<u8>()
+    assert write_push_request(@&out, span_from_vec<RefUpdate>(@updates), @caps, "PACK").is_ok(), "writes"
+    assert out.as_view().ends_with("0000"), "the flush ends the request"
+    0
+
+[[test_helper]]
+fn two_updates() -> Vec<RefUpdate>
+    let c1: ObjectId = ObjectId.parse("1111111111111111111111111111111111111111").unwrap()
+    var updates: Vec<RefUpdate> = vec_new<RefUpdate>()
+    updates.push(RefUpdate { old: zero(), new: c1, name: string_from(MAIN) })
+    updates.push(RefUpdate { old: zero(), new: c1, name: string_from(TOPIC) })
+    updates
+
+fn caps_for(words: [StrView]) -> PushCaps
+    var advert: Advertisement = Advertisement.new(HashKind.Sha1)
+    for word in words
+        advert.add_capability(word)
+    PushCaps.negotiate(@advert, false)
+
+# Read the report in `wire` to its end: the report, or the reader's error.
+fn read_report(wire: [u8], caps: @PushCaps, updates: @Vec<RefUpdate>) -> Result<Report, PushError>
+    var reader: PktReader = reader_of(wire)
+    var report: ReportReader = ReportReader.new(HashKind.Sha1, caps, span_from_vec<RefUpdate>(updates))
+    while true
+        let pkt: Packet = match reader.next()
+            Ok(value) => value
+            Err(_) => return Err(PushError.Incomplete)
+        match pkt
+            NeedMore => return Err(PushError.Incomplete)
+            _ => pass
+        match report.on_packet(pkt)?
+            Complete => break
+            More => pass
+            Progress(_) => pass
+    Ok(report.into_report())
+
+[[test]]
+fn test_report_v1_gives_each_ref_its_verdict() -> i32
+    var wire: Vec<u8> = vec_new<u8>()
+    assert write_line(@&wire, "unpack ok").is_ok(), "frames"
+    assert write_line(@&wire, "ok refs/heads/main").is_ok(), "frames"
+    assert write_line(@&wire, "ng refs/heads/topic pre-receive hook declined").is_ok(), "frames"
+    write_flush(@&wire)
+    let offered: [1]StrView = ["report-status"]
+    let caps: PushCaps = caps_for(@offered)
+    let updates: Vec<RefUpdate> = two_updates()
+    let report: Report = read_report(wire.as_view().as_bytes(), @caps, @updates).unwrap()
+    assert report.unpack_error().is_none(), "unpacked"
+    assert report.ref_count() == 2, "two verdicts"
+    let main_status: @RefStatus = report.find(MAIN).unwrap()
+    assert main_status.is_ok(), "main updated"
+    let topic: @RefStatus = report.find(TOPIC).unwrap()
+    assert not topic.is_ok(), "topic rejected"
+    assert topic.reason().unwrap().eq("pre-receive hook declined"), "the reason"
+    assert not report.all_ok(), "not all ok"
+    0
+
+[[test]]
+fn test_report_v2_options_in_side_band() -> i32
+    var inner: Vec<u8> = vec_new<u8>()
+    assert write_line(@&inner, "unpack ok").is_ok(), "frames"
+    assert write_line(@&inner, "ok refs/heads/main").is_ok(), "frames"
+    assert write_line(@&inner, "option forced-update").is_ok(), "frames"
+    assert write_line(@&inner, "ok refs/heads/topic").is_ok(), "frames"
+    assert write_line(@&inner, "option refname refs/heads/topic").is_ok(), "frames"
+    write_flush(@&inner)
+    # Split the report across two band-1 frames, with progress between.
+    let bytes: StrView = inner.as_view()
+    var wire: Vec<u8> = vec_new<u8>()
+    var frame: Vec<u8> = vec_new<u8>()
+    frame.push(1)
+    frame.push_view(bytes.take(10))
+    assert write_data(@&wire, frame.as_view().as_bytes()).is_ok(), "frames"
+    assert write_data(@&wire, "\x02remote: hello\n".as_bytes()).is_ok(), "frames"
+    var rest: Vec<u8> = vec_new<u8>()
+    rest.push(1)
+    rest.push_view(bytes.skip(10))
+    assert write_data(@&wire, rest.as_view().as_bytes()).is_ok(), "frames"
+    write_flush(@&wire)
+    let offered: [2]StrView = ["report-status-v2", "side-band-64k"]
+    let caps: PushCaps = caps_for(@offered)
+    let updates: Vec<RefUpdate> = two_updates()
+    let report: Report = read_report(wire.as_view().as_bytes(), @caps, @updates).unwrap()
+    assert report.all_ok(), "all ok"
+    let main_status: @RefStatus = report.find(MAIN).unwrap()
+    let topic_status: @RefStatus = report.find(TOPIC).unwrap()
+    assert main_status.forced(), "main's forced-update option is kept"
+    assert not topic_status.forced(), "topic was not forced"
+    0
+
+# Which way reading the report in `wire` fails, by variant name; "ok" when
+# it does not.
+fn report_failure(wire: [u8], caps: @PushCaps, updates: @Vec<RefUpdate>) -> StrView
+    match read_report(wire, caps, updates)
+        Ok(_) => "ok"
+        Err(e) =>
+            match e
+                UnrequestedRef(_) => "UnrequestedRef"
+                DuplicateRef(_) => "DuplicateRef"
+                Incomplete => "Incomplete"
+                Proto(_) => "Proto"
+                _ => "other"
+
+[[test]]
+fn test_report_refuses_what_was_not_asked() -> i32
+    let offered: [1]StrView = ["report-status"]
+    let caps: PushCaps = caps_for(@offered)
+    let updates: Vec<RefUpdate> = two_updates()
+    var unasked: Vec<u8> = vec_new<u8>()
+    assert write_line(@&unasked, "unpack ok").is_ok(), "frames"
+    assert write_line(@&unasked, "ok refs/heads/other").is_ok(), "frames"
+    write_flush(@&unasked)
+    assert report_failure(unasked.as_view().as_bytes(), @caps, @updates).eq("UnrequestedRef"), "unrequested ref"
+    var twice: Vec<u8> = vec_new<u8>()
+    assert write_line(@&twice, "unpack ok").is_ok(), "frames"
+    assert write_line(@&twice, "ok refs/heads/main").is_ok(), "frames"
+    assert write_line(@&twice, "ok refs/heads/main").is_ok(), "frames"
+    write_flush(@&twice)
+    assert report_failure(twice.as_view().as_bytes(), @caps, @updates).eq("DuplicateRef"), "a ref reported twice"
+    var short: Vec<u8> = vec_new<u8>()
+    assert write_line(@&short, "unpack ok").is_ok(), "frames"
+    assert write_line(@&short, "ok refs/heads/main").is_ok(), "frames"
+    write_flush(@&short)
+    assert report_failure(short.as_view().as_bytes(), @caps, @updates).eq("Incomplete"), "a ref left unreported"
+    var no_unpack: Vec<u8> = vec_new<u8>()
+    assert write_line(@&no_unpack, "ok refs/heads/main").is_ok(), "frames"
+    write_flush(@&no_unpack)
+    assert report_failure(no_unpack.as_view().as_bytes(), @caps, @updates).eq("Proto"), "no unpack line"
+    var stray_option: Vec<u8> = vec_new<u8>()
+    assert write_line(@&stray_option, "unpack ok").is_ok(), "frames"
+    assert write_line(@&stray_option, "option forced-update").is_ok(), "frames"
+    write_flush(@&stray_option)
+    assert report_failure(stray_option.as_view().as_bytes(), @caps, @updates).eq("Proto"), "an option before any ref"
+    0
+
+[[test]]
+fn test_report_keeps_the_unpack_failure() -> i32
+    var wire: Vec<u8> = vec_new<u8>()
+    assert write_line(@&wire, "unpack index-pack abnormal exit").is_ok(), "frames"
+    assert write_line(@&wire, "ng refs/heads/main unpacker error").is_ok(), "frames"
+    assert write_line(@&wire, "ng refs/heads/topic unpacker error").is_ok(), "frames"
+    write_flush(@&wire)
+    let offered: [1]StrView = ["report-status"]
+    let caps: PushCaps = caps_for(@offered)
+    let updates: Vec<RefUpdate> = two_updates()
+    let report: Report = read_report(wire.as_view().as_bytes(), @caps, @updates).unwrap()
+    assert report.unpack_error().unwrap().eq("index-pack abnormal exit"), "the unpack reason"
+    assert not report.all_ok(), "a failed unpack is not ok"
+    0
+
+# A local repository with two commits, `main` at the second.
+struct Local
+    root: String
+    store: LooseStore
+    c1: ObjectId
+    c2: ObjectId
+
+[[test_helper]]
+fn local_repo(suffix: StrView) -> Local
+    let root: String = sandbox_path("5788", suffix)
+    let store: LooseStore = fresh_store(suffix)
+    let c1: ObjectId = commit(@store, "one\n", zero())
+    let c2: ObjectId = commit(@store, "two\n", c1)
+    Local { root: root, store: store, c1: c1, c2: c2 }
+
+[[test]]
+fn test_push_pack_passes_index_pack_strict() -> i32
+    let local: Local = local_repo("indexpack")
+    let advert: Advertisement = Advertisement.new(HashKind.Sha1)
+    let updates: Vec<RefUpdate> = plan_ok(@local.store, @advert, PushSpec.update(local.c2, MAIN, false))
+    let ids: Vec<ObjectId> = objects_to_send(@local.store, @advert, span_from_vec<RefUpdate>(@updates)).unwrap()
+    let pack: WrittenPack = build_pack(@local.store, span_from_vec<ObjectId>(@ids), HashKind.Sha1).unwrap()
+    let path: String = path_join(local.root.as_view(), "push.pack")
+    assert write_file_bytes(path.as_view(), pack.pack()).is_ok(), "the pack is writable"
+    let git_dir: String = path_join(local.root.as_view(), ".git")
+    let args: [4]StrView = ["--git-dir", git_dir.as_view(), "index-pack", "--strict"]
+    var full: Vec<StrView> = vec_new<StrView>()
+    for a in args
+        full.push(a)
+    full.push(path.as_view())
+    git_ok(span_from_vec<StrView>(@full), "")
+    0
+
+# Push `spec` from `local` to the bare repository at `remote` through
+# `git receive-pack`, and return the report.
+[[test_helper]]
+fn push_to(local: @Local, remote: StrView, spec: PushSpec) -> Report
+    let advertise: [3]StrView = ["receive-pack", "--advertise-refs", remote]
+    let listing: Captured = git_ok(@advertise, "")
+    var first: PktReader = reader_of(listing.out.as_view().as_bytes())
+    let advert: Advertisement = read_advert(@&first)
+    let updates: Vec<RefUpdate> = plan_ok(@local.store, @advert, spec)
+    let update_span: [RefUpdate] = span_from_vec<RefUpdate>(@updates)
+    let ids: Vec<ObjectId> = objects_to_send(@local.store, @advert, update_span).unwrap()
+    let pack: WrittenPack = build_pack(@local.store, span_from_vec<ObjectId>(@ids), HashKind.Sha1).unwrap()
+    let caps: PushCaps = PushCaps.negotiate(@advert, true)
+    var request: Vec<u8> = vec_new<u8>()
+    assert write_push_request(@&request, update_span, @caps, pack.pack()).is_ok(), "the request writes"
+
+    let serve: [2]StrView = ["receive-pack", remote]
+    let answer: Captured = git_ok(@serve, request.as_view().as_bytes())
+    var reader: PktReader = reader_of(answer.out.as_view().as_bytes())
+    read_advert(@&reader)
+    var report: ReportReader = ReportReader.new(HashKind.Sha1, @caps, update_span)
+    while true
+        let pkt: Packet = reader.next().unwrap()
+        match pkt
+            NeedMore =>
+                assert false, "the report is whole"
+                break
+            _ => pass
+        match report.on_packet(pkt)
+            Ok(event) =>
+                match event
+                    Complete => break
+                    More => pass
+                    Progress(_) => pass
+            Err(_) =>
+                assert false, "the report parses"
+                break
+    report.into_report()
+
+fn words(items: [StrView]) -> Vec<StrView>
+    var out: Vec<StrView> = vec_new<StrView>()
+    for item in items
+        out.push(item)
+    out
+
+# `--git-dir <git_dir>` and then `args`.
+fn in_repo(git_dir: StrView, args: [StrView]) -> Vec<StrView>
+    var out: Vec<StrView> = vec_new<StrView>()
+    out.push("--git-dir")
+    out.push(git_dir)
+    for arg in args
+        out.push(arg)
+    out
+
+[[test_helper]]
+fn git_out(args: Vec<StrView>) -> String
+    let c: Captured = git_ok(span_from_vec<StrView>(@args), "")
+    string_from(strview_from_bytes(c.out.as_view().as_bytes()).trim())
+
+[[test]]
+fn test_push_end_to_end_against_git_receive_pack() -> i32
+    let local: Local = local_repo("e2e")
+    let remote: String = path_join(local.root.as_view(), "remote.git")
+    let init: [3]StrView = ["init", "-q", "--bare"]
+    var init_args: Vec<StrView> = words(@init)
+    init_args.push(remote.as_view())
+    git_ok(span_from_vec<StrView>(@init_args), "")
+
+    let created: Report = push_to(@local, remote.as_view(), PushSpec.update(local.c1, MAIN, false))
+    assert created.all_ok(), "the new branch is accepted"
+    let moved: Report = push_to(@local, remote.as_view(), PushSpec.update(local.c2, MAIN, false))
+    assert moved.all_ok(), "the fast-forward is accepted"
+    let tagged: Report = push_to(@local, remote.as_view(), PushSpec.update(local.c1, TOPIC, false))
+    assert tagged.all_ok(), "a second branch at an old commit is accepted"
+
+    let fsck: [3]StrView = ["fsck", "--strict", "--no-dangling"]
+    let fsck_args: Vec<StrView> = in_repo(remote.as_view(), @fsck)
+    git_ok(span_from_vec<StrView>(@fsck_args), "")
+    let main_rev: [2]StrView = ["rev-parse", MAIN]
+    let main_tip: String = git_out(in_repo(remote.as_view(), @main_rev))
+    let c2_hex: String = local.c2.to_hex()
+    assert main_tip.as_view().eq(c2_hex.as_view()), "main is at the pushed commit"
+    let topic_rev: [2]StrView = ["rev-parse", TOPIC]
+    let topic_tip: String = git_out(in_repo(remote.as_view(), @topic_rev))
+    let c1_hex: String = local.c1.to_hex()
+    assert topic_tip.as_view().eq(c1_hex.as_view()), "topic is at the pushed commit"
+
+    let deleted: Report = push_to(@local, remote.as_view(), PushSpec.delete(TOPIC))
+    assert deleted.all_ok(), "the delete is accepted"
+    let list: [2]StrView = ["for-each-ref", "--format=%(refname)"]
+    let refs: String = git_out(in_repo(remote.as_view(), @list))
+    assert refs.as_view().eq(MAIN), "only main is left"
+    0
