@@ -1,0 +1,461 @@
+# test/test_fde_recovery.ritz - the recovery-code credential.
+#
+# A code is generated from a fake CSPRNG so its text is known, printed,
+# parsed back, damaged one character or one pair at a time, and finally
+# sealed into a keyslot with keyslot_add and used to unlock the volume.
+
+import cryptosec.fde_header
+import cryptosec.fde_keyslots
+import cryptosec.fde_recovery
+import cryptosec.mem { mem_eq }
+import cryptosec.random { Csprng, CsprngError }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+const DEVICE: u64 = 1256
+const PAYLOAD: u64 = 1000
+const SECTOR: u32 = 512
+
+# A CSPRNG stand-in that hands out 0, 1, 2, ... or always fails.
+struct CountingSource
+    next: u8
+    broken: bool
+
+impl Csprng for CountingSource
+    fn fill_secret(self: @&CountingSource, out: [u8]) -> Result<(), CsprngError>
+        if self.broken
+            return Err(CsprngError.Unavailable)
+        for i in 0..out.len
+            out[i] = self.next
+            self.next = self.next +% 1
+        Ok(())
+
+fn counting_source(start: u8) -> CountingSource
+    CountingSource { next: start, broken: false }
+
+[[test_helper]]
+fn generated(start: u8) -> RecoveryCode
+    var source: CountingSource = counting_source(start)
+    match generate_recovery_code(@&source)
+        Ok(code) => code
+        Err(_) =>
+            assert false, "a working source yields a code"
+            RecoveryCode.from_secret([0; RECOVERY_SECRET_BYTES])
+
+# The code `text` parses to. Fails the calling test otherwise.
+[[test_helper]]
+fn parsed(text: StrView) -> RecoveryCode
+    match RecoveryCode.parse(text)
+        Ok(code) => code
+        Err(_) =>
+            assert false, "the printed code parses"
+            RecoveryCode.from_secret([0; RECOVERY_SECRET_BYTES])
+
+fn expected_secret(start: u8) -> [RECOVERY_SECRET_BYTES]u8
+    var out: [RECOVERY_SECRET_BYTES]u8 = [0; RECOVERY_SECRET_BYTES]
+    for i in 0..RECOVERY_SECRET_BYTES
+        out[i] = start +% (i as u8)
+    out
+
+[[test_helper]]
+fn assert_secret_is(code: @RecoveryCode, start: u8)
+    let want: [RECOVERY_SECRET_BYTES]u8 = expected_secret(start)
+    let got: [u8] = code.secret()
+    assert got.len == RECOVERY_SECRET_BYTES, "the secret is 256 bits"
+    assert mem_eq(@got[0], @want[0], RECOVERY_SECRET_BYTES) == 1, "the secret round-trips"
+
+# The text of `code`, copied so a test can damage it.
+fn text_copy(code: @RecoveryCode) -> [RECOVERY_TEXT_CHARS]u8
+    let text: RecoveryText = code.text()
+    let view: StrView = text.as_view()
+    var out: [RECOVERY_TEXT_CHARS]u8 = [0; RECOVERY_TEXT_CHARS]
+    for i in 0..RECOVERY_TEXT_CHARS
+        out[i] = view.get(i)
+    out
+
+# Where symbol `n` (0..63) of a group-separated text sits.
+fn text_position(n: i64) -> i64
+    n + n / RECOVERY_GROUP_CHARS
+
+# Fails unless parsing `text` names `group` as the damaged one.
+[[test_helper]]
+fn assert_names_group(text: StrView, group: i64)
+    match RecoveryCode.parse(text)
+        Ok(_) =>
+            assert false, "a damaged code is refused"
+        Err(e) =>
+            match e
+                RecoveryError.BadGroup(index) =>
+                    assert index == group, "the damaged group is named"
+                RecoveryError.WrongLength(_) =>
+                    assert false, "a same-length typo is not a length error"
+                RecoveryError.Random(_) =>
+                    assert false, "parse never draws randomness"
+
+# ============================================================================
+# Generate and text form
+# ============================================================================
+
+[[test]]
+fn test_generate_takes_256_bits_from_the_source() -> i32
+    let code: RecoveryCode = generated(7)
+    assert_secret_is(@code, 7)
+    0
+
+[[test]]
+fn test_generate_reports_a_failed_source() -> i32
+    var source: CountingSource = CountingSource { next: 0, broken: true }
+    match generate_recovery_code(@&source)
+        Ok(_) =>
+            assert false, "a broken source yields no code"
+        Err(e) =>
+            match e
+                RecoveryError.Random(_) => pass
+                RecoveryError.WrongLength(_) =>
+                    assert false, "the failure is the source's"
+                RecoveryError.BadGroup(_) =>
+                    assert false, "the failure is the source's"
+    0
+
+[[test]]
+fn test_text_is_eight_dashed_groups_of_eight() -> i32
+    let code: RecoveryCode = generated(0)
+    let text: RecoveryText = code.text()
+    let view: StrView = text.as_view()
+    assert view.len == RECOVERY_TEXT_CHARS, "64 symbols and 7 dashes"
+    for i in 0..view.len
+        let c: u8 = view.get(i)
+        if (i + 1) % (RECOVERY_GROUP_CHARS + 1) == 0
+            assert c == '-', "groups are separated by dashes"
+        else
+            assert c != '-', "a group holds no dash"
+            assert c != 'I' and c != 'L' and c != 'O' and c != 'U', "no ambiguous letters"
+            let digit: bool = c >= '0' and c <= '9'
+            assert digit or (c >= 'A' and c <= 'Z'), "symbols are digits and capitals"
+    0
+
+# The bytes 0, 1, ..., 31, encoded by hand from the description in
+# fde_recovery's header.
+[[test]]
+fn test_text_matches_the_known_answer() -> i32
+    let code: RecoveryCode = generated(0)
+    let text: RecoveryText = code.text()
+    let want: StrView = "00020G3C-020A1G7C-040J2GB8-060T3GFC-08124GKP-0A1A5GQP-0C1J6GVJ-0E1T7GZY"
+    assert text.as_view().eq(want), "the printed form"
+    0
+
+[[test]]
+fn test_text_round_trips() -> i32
+    for start in 0..8
+        let code: RecoveryCode = generated((start * 37) as u8)
+        let text: RecoveryText = code.text()
+        let back: RecoveryCode = parsed(text.as_view())
+        assert_secret_is(@back, (start * 37) as u8)
+    0
+
+[[test]]
+fn test_an_all_ones_secret_round_trips() -> i32
+    let code: RecoveryCode = RecoveryCode.from_secret([0xFF; RECOVERY_SECRET_BYTES])
+    let text: RecoveryText = code.text()
+    let back: RecoveryCode = parsed(text.as_view())
+    let got: [u8] = back.secret()
+    for i in 0..RECOVERY_SECRET_BYTES
+        assert got[i] == 0xFF, "every bit survives"
+    0
+
+[[test]]
+fn test_recovery_error_messages_name_no_secret() -> i32
+    let random: RecoveryError = RecoveryError.Random(CsprngError.Unavailable)
+    assert random.message().eq("the system random source failed"), "random"
+    assert RecoveryError.WrongLength(63).message().contains("64 symbols"), "length"
+    assert RecoveryError.BadGroup(2).message().contains("mistyped"), "group"
+    0
+
+# ============================================================================
+# Tolerance
+# ============================================================================
+
+[[test]]
+fn test_parse_ignores_case_spaces_and_dashes() -> i32
+    let code: RecoveryCode = generated(90)
+    var text: [RECOVERY_TEXT_CHARS]u8 = text_copy(@code)
+    for i in 0..RECOVERY_TEXT_CHARS
+        if text[i] == '-'
+            text[i] = ' '
+        else if text[i] >= 'A' and text[i] <= 'Z'
+            text[i] = text[i] + 32
+    let back: RecoveryCode = parsed(strview_from_bytes(@text))
+    assert_secret_is(@back, 90)
+    0
+
+[[test]]
+fn test_parse_takes_the_symbols_without_separators() -> i32
+    let code: RecoveryCode = generated(3)
+    let text: [RECOVERY_TEXT_CHARS]u8 = text_copy(@code)
+    var packed: [64]u8 = [0; 64]
+    var n: i64 = 0
+    for c in text
+        if c != '-'
+            packed[n] = c
+            n += 1
+    let back: RecoveryCode = parsed(strview_from_bytes(@packed))
+    assert_secret_is(@back, 3)
+    0
+
+[[test]]
+fn test_parse_counts_symbols_for_a_wrong_length() -> i32
+    let code: RecoveryCode = generated(3)
+    let text: RecoveryText = code.text()
+    let view: StrView = text.as_view()
+    match RecoveryCode.parse(view.take(RECOVERY_TEXT_CHARS - 1))
+        Ok(_) =>
+            assert false, "a short code is refused"
+        Err(e) =>
+            match e
+                RecoveryError.WrongLength(n) =>
+                    assert n == 63, "the symbols present are counted"
+                RecoveryError.BadGroup(_) =>
+                    assert false, "a dropped symbol is a length error"
+                RecoveryError.Random(_) =>
+                    assert false, "parse never draws randomness"
+    match RecoveryCode.parse("")
+        Ok(_) =>
+            assert false, "an empty code is refused"
+        Err(e) =>
+            match e
+                RecoveryError.WrongLength(n) =>
+                    assert n == 0, "no symbols"
+                RecoveryError.BadGroup(_) =>
+                    assert false, "empty is a length error"
+                RecoveryError.Random(_) =>
+                    assert false, "parse never draws randomness"
+    0
+
+[[test]]
+fn test_parse_refuses_a_trailing_symbol() -> i32
+    let code: RecoveryCode = generated(3)
+    let text: [RECOVERY_TEXT_CHARS]u8 = text_copy(@code)
+    var longer: [RECOVERY_TEXT_CHARS + 1]u8 = [0; RECOVERY_TEXT_CHARS + 1]
+    for i in 0..RECOVERY_TEXT_CHARS
+        longer[i] = text[i]
+    longer[RECOVERY_TEXT_CHARS] = '0'
+    match RecoveryCode.parse(strview_from_bytes(@longer))
+        Ok(_) =>
+            assert false, "a long code is refused"
+        Err(e) =>
+            match e
+                RecoveryError.WrongLength(n) =>
+                    assert n == 65, "the extra symbol is counted"
+                RecoveryError.BadGroup(_) =>
+                    assert false, "an added symbol is a length error"
+                RecoveryError.Random(_) =>
+                    assert false, "parse never draws randomness"
+    0
+
+# ============================================================================
+# Typos name their group
+# ============================================================================
+
+# Every symbol, replaced by every other symbol or by a character outside
+# the alphabet, names its own group.
+[[test]]
+fn test_each_single_character_typo_names_its_group() -> i32
+    let code: RecoveryCode = generated(200)
+    let clean: [RECOVERY_TEXT_CHARS]u8 = text_copy(@code)
+    let alphabet: StrView = "0123456789ABCDEFGHJKMNPQRSTVWXYZIOLU!"
+    for n in 0..64
+        let at: i64 = text_position(n)
+        for a in 0..alphabet.len
+            let replacement: u8 = alphabet.get(a)
+            if replacement != clean[at]
+                var text: [RECOVERY_TEXT_CHARS]u8 = clean
+                text[at] = replacement
+                assert_names_group(strview_from_bytes(@text), n / RECOVERY_GROUP_CHARS)
+    0
+
+[[test]]
+fn test_each_adjacent_transposition_names_its_group() -> i32
+    for seed in 0..4
+        let code: RecoveryCode = generated((seed * 61) as u8)
+        let clean: [RECOVERY_TEXT_CHARS]u8 = text_copy(@code)
+        for n in 0..64
+            if n % RECOVERY_GROUP_CHARS != RECOVERY_GROUP_CHARS - 1
+                let at: i64 = text_position(n)
+                if clean[at] != clean[at + 1]
+                    var text: [RECOVERY_TEXT_CHARS]u8 = clean
+                    text[at] = clean[at + 1]
+                    text[at + 1] = clean[at]
+                    assert_names_group(strview_from_bytes(@text), n / RECOVERY_GROUP_CHARS)
+    0
+
+[[test]]
+fn test_any_transposition_within_a_group_names_it() -> i32
+    let code: RecoveryCode = generated(17)
+    let clean: [RECOVERY_TEXT_CHARS]u8 = text_copy(@code)
+    for n in 0..64
+        for m in (n + 1)..64
+            if n / RECOVERY_GROUP_CHARS == m / RECOVERY_GROUP_CHARS
+                let i: i64 = text_position(n)
+                let j: i64 = text_position(m)
+                if clean[i] != clean[j]
+                    var text: [RECOVERY_TEXT_CHARS]u8 = clean
+                    text[i] = clean[j]
+                    text[j] = clean[i]
+                    assert_names_group(strview_from_bytes(@text), n / RECOVERY_GROUP_CHARS)
+    0
+
+[[test]]
+fn test_swapped_groups_are_named() -> i32
+    let code: RecoveryCode = generated(44)
+    let clean: [RECOVERY_TEXT_CHARS]u8 = text_copy(@code)
+    var text: [RECOVERY_TEXT_CHARS]u8 = clean
+    let second: i64 = RECOVERY_GROUP_CHARS + 1
+    for i in 0..RECOVERY_GROUP_CHARS
+        text[i] = clean[second + i]
+        text[second + i] = clean[i]
+    assert_names_group(strview_from_bytes(@text), 0)
+    0
+
+# Only the text a code prints parses: every first-and-check symbol pair
+# that is accepted prints back as exactly what was typed, so two texts never
+# name one secret.
+[[test]]
+fn test_parse_accepts_only_canonical_text() -> i32
+    let code: RecoveryCode = generated(250)
+    let clean: [RECOVERY_TEXT_CHARS]u8 = text_copy(@code)
+    let alphabet: StrView = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    let check_at: i64 = RECOVERY_GROUP_CHARS - 1
+    for first in 0..alphabet.len
+        for check in 0..alphabet.len
+            var text: [RECOVERY_TEXT_CHARS]u8 = clean
+            text[0] = alphabet.get(first)
+            text[check_at] = alphabet.get(check)
+            match RecoveryCode.parse(strview_from_bytes(@text))
+                Ok(accepted) =>
+                    let printed: RecoveryText = accepted.text()
+                    let typed: StrView = strview_from_bytes(@text)
+                    assert printed.as_view().eq(typed), "an accepted text is the one it prints"
+                Err(_) => pass
+    0
+
+# ============================================================================
+# Unlocking a volume
+# ============================================================================
+
+struct Device
+    primary: [HEADER_MAX_BYTES]u8
+    backup: [HEADER_MAX_BYTES]u8
+    primary_len: i64
+    backup_len: i64
+
+impl HeaderIo for Device
+    fn device_sectors(self: @Device) -> u64
+        DEVICE
+
+    fn sector_bytes(self: @Device) -> u32
+        SECTOR
+
+    fn read_header(self: @&Device, copy: HeaderCopy,
+                   out: [u8]) -> Result<i64, HeaderError>
+        let len: i64 = match copy
+            HeaderCopy.Primary => self.primary_len
+            HeaderCopy.Backup => self.backup_len
+        let n: i64 = if len > out.len then out.len else len
+        for i in 0..n
+            out[i] = match copy
+                HeaderCopy.Primary => self.primary[i]
+                HeaderCopy.Backup => self.backup[i]
+        Ok(n)
+
+    fn write_header(self: @&Device, copy: HeaderCopy,
+                    data: [u8]) -> Result<(), HeaderError>
+        for i in 0..data.len
+            match copy
+                HeaderCopy.Primary => self.primary[i] = data[i]
+                HeaderCopy.Backup => self.backup[i] = data[i]
+        match copy
+            HeaderCopy.Primary => self.primary_len = data.len
+            HeaderCopy.Backup => self.backup_len = data.len
+        Ok(())
+
+    fn flush(self: @&Device) -> Result<(), HeaderError>
+        Ok(())
+
+fn master_bytes() -> [32]u8
+    var out: [32]u8 = [0; 32]
+    for i in 0..32
+        out[i] = 0x90 + (i as u8)
+    out
+
+fn cheap_slot(seed: u8) -> Keyslot
+    var salt: [16]u8 = [0; 16]
+    var nonce: [12]u8 = [0; 12]
+    for i in 0..16
+        salt[i] = seed + (i as u8)
+    for i in 0..12
+        nonce[i] = seed + 100 + (i as u8)
+    Keyslot.new(KdfId.Argon2id, salt, KdfParams.new(8, 1, 1).unwrap(), nonce)
+
+# The KEK `secret` derives for `slot`.
+[[test_helper]]
+fn kek_for(secret: [u8], slot: @Keyslot) -> [32]u8
+    match credential_kek(secret, slot)
+        Ok(kek) => kek
+        Err(_) =>
+            assert false, "the fixture credential derives"
+            [0; 32]
+
+# A volume whose only credential is "disk passphrase" in slot 0.
+[[test_helper]]
+fn passphrase_volume(dev: @&Device) -> Header
+    var uuid: [16]u8 = [0; 16]
+    for i in 0..16
+        uuid[i] = i as u8
+    let blank: Header = Header.format(uuid, SECTOR, PAYLOAD,
+                                      CipherId.ChaCha20, KdfId.Argon2id).unwrap()
+    let slot: Keyslot = cheap_slot(1)
+    let kek: [32]u8 = kek_for("disk passphrase", @slot)
+    let master: MasterKey = MasterKey.from_bytes(master_bytes())
+    let sealed: Keyslot = keyslot_seal(kek, @master, 0, @blank, @slot).unwrap()
+    let header: Header = blank.add_slot(sealed).unwrap()
+    headers_write(dev, @header).unwrap()
+
+[[test]]
+fn test_a_parsed_code_unlocks_the_slot_keyslot_add_sealed() -> i32
+    var dev: Device = Device {}
+    let header: Header = passphrase_volume(@&dev)
+    let code: RecoveryCode = generated(123)
+    let printed: RecoveryText = code.text()
+    let auth: Credential = Credential.new(0, "disk passphrase")
+    let added: Header = keyslot_add(@&dev, @header, @auth, @cheap_slot(50), code.secret()).unwrap()
+    assert added.live_keyslot_count() == 2, "the recovery slot is live"
+
+    let typed: RecoveryCode = parsed(printed.as_view())
+    let slot: Keyslot = added.slot(1).unwrap()
+    let kek: [32]u8 = kek_for(typed.secret(), @slot)
+    let key: MasterKey = keyslot_open(kek, 1, @added, @slot).unwrap()
+    var got: [32]u8 = [0; 32]
+    key.copy_to(@got).unwrap()
+    let want: [32]u8 = master_bytes()
+    assert mem_eq(@got[0], @want[0], 32) == 1, "the recovery code unwraps the master key"
+
+    let recovery: Credential = Credential.new(1, typed.secret())
+    let with_key: Header = keyslot_add(@&dev, @added, @recovery, @cheap_slot(90),
+                                       "key file bytes").unwrap()
+    assert with_key.live_keyslot_count() == 3, "the recovery code authorizes an add"
+    0
+
+[[test]]
+fn test_the_text_itself_does_not_unlock_the_slot() -> i32
+    var dev: Device = Device {}
+    let header: Header = passphrase_volume(@&dev)
+    let code: RecoveryCode = generated(9)
+    let printed: RecoveryText = code.text()
+    let auth: Credential = Credential.new(0, "disk passphrase")
+    let added: Header = keyslot_add(@&dev, @header, @auth, @cheap_slot(50), code.secret()).unwrap()
+    let slot: Keyslot = added.slot(1).unwrap()
+    let kek: [32]u8 = kek_for(printed.as_view().as_bytes(), @slot)
+    match keyslot_open(kek, 1, @added, @slot)
+        Ok(_) =>
+            assert false, "the slot's secret is the code's bytes, not its text"
+        Err(_) => pass
+    0

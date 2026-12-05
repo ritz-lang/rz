@@ -366,7 +366,8 @@ def comment_verdict(path: str, stats: dict, new_file: bool) -> str:
 # --------------------------------------------------------------------------
 
 def git(repo: Path, *args: str, check: bool = True) -> str:
-    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True,
+                       errors="replace")
     if check and r.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip()}")
     return r.stdout

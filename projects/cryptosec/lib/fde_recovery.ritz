@@ -1,0 +1,228 @@
+# lib/fde_recovery.ritz - the recovery-code credential of an FDE volume.
+#
+# A recovery code is 256 bits from the caller's CSPRNG, printed for a human
+# to keep and type back. Its bytes, not its text, are the slot's secret: the
+# code is sealed and opened like any credential, under the slot's Argon2id
+# cost, by fde_keyslots.
+#
+# The text is eight groups of eight symbols from Crockford's base-32
+# alphabet (no I, L, O or U), separated by dashes. A group carries four
+# secret bytes in seven symbols, the first of which holds only two bits, and
+# a check symbol. The check is a weighted sum over GF(32) with a distinct
+# nonzero weight per position and a distinct target per group, so any one
+# wrong symbol, any two symbols of a group swapped, and two whole groups
+# swapped are each caught and blamed on the group, before any KDF runs.
+import ritzlib.memory
+import ritzlib.span
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import random { Csprng, CsprngError }
+
+# The secret's size: 256 bits.
+pub const RECOVERY_SECRET_BYTES: i64 = 32
+# The printed groups, and the symbols in each.
+pub const RECOVERY_GROUPS: i64 = 8
+pub const RECOVERY_GROUP_CHARS: i64 = 8
+# Every symbol of a code, separators not counted.
+pub const RECOVERY_SYMBOLS: i64 = 64
+# The printed form: every symbol, and a dash between groups.
+pub const RECOVERY_TEXT_CHARS: i64 = 71
+
+const GROUP_BYTES: i64 = 4
+const DATA_SYMBOLS: i64 = 7
+const CHECK_POSITION: i64 = 7
+# The first symbol of a group carries the top two bits of its 32.
+const FIRST_SYMBOL_MAX: u8 = 3
+const SYMBOL_BITS: u32 = 5
+const SYMBOL_MASK: u32 = 0x1F
+const SEPARATOR: u8 = '-'
+# Where parse keeps a character outside the alphabet, so its group fails.
+const NOT_A_SYMBOL: u8 = 0xFF
+
+const ALPHABET: StrView = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+# The bit that turns an ASCII capital into its lowercase; digits already
+# carry it, so folding a symbol with it is a no-op for them.
+const ASCII_LOWER_BIT: u8 = 0x20
+
+# GF(32) is GF(2)[x] / (x^5 + x^2 + 1). Doubling an element with x^4 set
+# drops x^5 and adds x^2 + 1.
+const GF32_HIGH_BIT: u8 = 0x10
+const GF32_REDUCE: u8 = 0x05
+# The weight of each data symbol: alpha^1 .. alpha^7 for alpha = x. The
+# check symbol's weight is alpha^0 = 1; all eight are distinct and nonzero.
+const DATA_WEIGHTS: [7]u8 = [0x02, 0x04, 0x08, 0x10, 0x05, 0x0A, 0x14]
+
+# Why there is no recovery code. Neither variant carries any of the code.
+pub enum RecoveryError
+    Random(CsprngError)         # generating: the CSPRNG failed
+    WrongLength(i64)            # parsing: the symbols found, separators not counted
+    BadGroup(i64)               # parsing: the group, from 0, that does not check
+
+impl RecoveryError
+    # Stable, human-readable description for logs and error messages.
+    pub fn message(self: RecoveryError) -> StrView
+        match self
+            RecoveryError.Random(_) => "the system random source failed"
+            RecoveryError.WrongLength(_) => "a recovery code has 64 symbols in 8 groups"
+            RecoveryError.BadGroup(_) => "a group of the recovery code is mistyped"
+
+# A recovery code's 256-bit secret, wiped when it is dropped.
+pub struct RecoveryCode
+    secret: [RECOVERY_SECRET_BYTES]u8
+
+impl Drop for RecoveryCode
+    fn drop(self: @&RecoveryCode)
+        let view: [u8] = @self.secret
+        view.secure_zero()
+
+# A recovery code as printed, wiped when it is dropped.
+pub struct RecoveryText
+    chars: [RECOVERY_TEXT_CHARS]u8
+
+impl Drop for RecoveryText
+    fn drop(self: @&RecoveryText)
+        let view: [u8] = @self.chars
+        view.secure_zero()
+
+impl RecoveryText
+    # The printed code, a view into this value.
+    pub fn as_view(self: @RecoveryText) -> StrView
+        strview_from_bytes(@self.chars)
+
+# The symbol values parse read, wiped when parse returns.
+struct TypedSymbols
+    values: [RECOVERY_SYMBOLS]u8
+
+impl Drop for TypedSymbols
+    fn drop(self: @&TypedSymbols)
+        let view: [u8] = @self.values
+        view.secure_zero()
+
+impl RecoveryCode
+    # The code whose secret is `bytes`. The caller wipes its own copy.
+    pub fn from_secret(bytes: [RECOVERY_SECRET_BYTES]u8) -> RecoveryCode
+        RecoveryCode { secret: bytes }
+
+    # The slot secret: a view into this value, valid while it lives.
+    pub fn secret(self: @RecoveryCode) -> [u8]
+        @self.secret
+
+    # The code as a human types it: `XXXXXXXX-XXXXXXXX-...`.
+    pub fn text(self: @RecoveryCode) -> RecoveryText
+        var out: RecoveryText = RecoveryText { chars: [0; RECOVERY_TEXT_CHARS] }
+        var at: i64 = 0
+        for group in 0..RECOVERY_GROUPS
+            if group > 0
+                out.chars[at] = SEPARATOR
+                at += 1
+            var symbols: [RECOVERY_GROUP_CHARS]u8 = group_symbols(@self.secret, group)
+            for value in symbols
+                out.chars[at] = ALPHABET.get(value as i64)
+                at += 1
+            let symbols_view: [u8] = @symbols
+            symbols_view.secure_zero()
+        out
+
+    # The code typed as `text`. Spaces and dashes anywhere are ignored and
+    # case does not matter; any other character outside the alphabet, or a
+    # group whose check fails, is Err(BadGroup) naming the first such group.
+    # Err(WrongLength) when there are not exactly 64 symbols.
+    pub fn parse(text: StrView) -> Result<RecoveryCode, RecoveryError>
+        var symbols: TypedSymbols = TypedSymbols { values: [0; RECOVERY_SYMBOLS] }
+        var count: i64 = 0
+        for c in text
+            if c == ' ' or c == SEPARATOR
+                continue
+            if count < RECOVERY_SYMBOLS
+                symbols.values[count] = symbol_value(c).unwrap_or(NOT_A_SYMBOL)
+            count += 1
+        if count != RECOVERY_SYMBOLS
+            return Err(RecoveryError.WrongLength(count))
+
+        var code: RecoveryCode = RecoveryCode { secret: [0; RECOVERY_SECRET_BYTES] }
+        for group in 0..RECOVERY_GROUPS
+            let start: i64 = group * RECOVERY_GROUP_CHARS
+            let all: [u8] = @symbols.values
+            let group_view: [u8] = all.slice(start, start + RECOVERY_GROUP_CHARS)
+            if not group_checks(group_view, group)
+                return Err(RecoveryError.BadGroup(group))
+            var word: u32 = 0
+            for i in 0..DATA_SYMBOLS
+                word = (word << SYMBOL_BITS) | (group_view[i] as u32)
+            for i in 0..GROUP_BYTES
+                let shift: u32 = ((GROUP_BYTES - 1 - i) * 8) as u32
+                code.secret[group * GROUP_BYTES + i] = ((word >> shift) & 0xFF) as u8
+        Ok(code)
+
+# A fresh recovery code: 256 bits from `rng`. Err(Random) when it fails.
+pub fn generate_recovery_code<R: Csprng>(rng: @&R) -> Result<RecoveryCode, RecoveryError>
+    var code: RecoveryCode = RecoveryCode { secret: [0; RECOVERY_SECRET_BYTES] }
+    match rng.fill_secret(@code.secret)
+        Ok(_) => Ok(code)
+        Err(e) => Err(RecoveryError.Random(e))
+
+# The product of two GF(32) elements, without a branch on either.
+fn gf32_mul(a: u8, b: u8) -> u8
+    var product: u8 = 0
+    var doubled: u8 = a
+    for bit in 0..SYMBOL_BITS
+        let take: u8 = 0 -% ((b >> (bit as u8)) & 1)
+        product = product ^ (doubled & take)
+        let carry: u8 = 0 -% ((doubled & GF32_HIGH_BIT) >> 4)
+        doubled = ((doubled << 1) & (SYMBOL_MASK as u8)) ^ (GF32_REDUCE & carry)
+    product
+
+# The value every valid group's weighted sum comes to: distinct per group,
+# so a group in another group's place does not check.
+fn group_target(group: i64) -> u8
+    (group + 1) as u8
+
+# The weighted sum of a group's seven data symbols.
+fn data_sum(symbols: [u8]) -> u8
+    var sum: u8 = 0
+    for i in 0..DATA_SYMBOLS
+        sum = sum ^ gf32_mul(DATA_WEIGHTS[i], symbols[i])
+    sum
+
+# True when the eight symbol values of `group` are all symbols, the first
+# within its two bits, and they check.
+fn group_checks(symbols: [u8], group: i64) -> bool
+    for value in symbols
+        if value == NOT_A_SYMBOL
+            return false
+    if symbols[0] > FIRST_SYMBOL_MAX
+        return false
+    (data_sum(symbols) ^ symbols[CHECK_POSITION]) == group_target(group)
+
+# The eight symbol values of `group`: its four bytes, most significant
+# first, then the check.
+fn group_symbols(secret: [u8], group: i64) -> [RECOVERY_GROUP_CHARS]u8
+    var word: u32 = 0
+    for i in 0..GROUP_BYTES
+        word = (word << 8) | (secret[group * GROUP_BYTES + i] as u32)
+    var out: [RECOVERY_GROUP_CHARS]u8 = [0; RECOVERY_GROUP_CHARS]
+    for i in 0..DATA_SYMBOLS
+        let shift: u32 = ((DATA_SYMBOLS - 1 - i) as u32) * SYMBOL_BITS
+        out[i] = ((word >> shift) & SYMBOL_MASK) as u8
+    let check: u8 = data_sum(@out) ^ group_target(group)
+    out[CHECK_POSITION] = check
+    out
+
+# The value of the symbol `c`, either case, or None outside the alphabet.
+# Compares against every symbol so the time does not depend on which it is.
+fn symbol_value(c: u8) -> Option<u8>
+    var found: u8 = 0
+    var value: u8 = 0
+    for i in 0..ALPHABET.len
+        let symbol: u8 = ALPHABET.get(i)
+        let hit: u8 = byte_eq_mask(c, symbol) | byte_eq_mask(c, symbol | ASCII_LOWER_BIT)
+        found = found | hit
+        value = value | (hit & (i as u8))
+    if found == 0
+        return None
+    Some(value)
+
+# 0xFF when `a` equals `b`, else 0, without a branch.
+fn byte_eq_mask(a: u8, b: u8) -> u8
+    let diff: u16 = (a ^ b) as u16
+    ((diff -% 1) >> 8) as u8
