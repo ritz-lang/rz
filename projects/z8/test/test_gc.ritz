@@ -1,8 +1,11 @@
 # gc tests: mark-sweep collection over a reference graph.
 
-import lib.gc { GcError, Trace, collect, enqueue }
-import lib.heap { Heap, Handle, heap_new }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_empty, span_from_vec }
+import ritzlib.string { String }
+
+import lib.gc { GcError, LeakError, Trace, collect, collect_to_baseline, collect_with, enqueue }
+import lib.heap { Heap, Handle, heap_new }
 
 const LIMIT: i64 = 4096
 const PAYLOAD: i64 = 64
@@ -236,4 +239,99 @@ fn test_gc_stress_keeps_the_live_heap_bounded() -> i32
 [[test]]
 fn test_gc_error_describes_each_failure() -> i32
     assert GcError.OutOfMemory.describe().len() > 0, "OutOfMemory"
+    0
+
+# ============================================================================
+# collect_with: roots for one collection only
+# ============================================================================
+
+[[test]]
+fn test_gc_keeps_extra_roots_and_what_they_reach() -> i32
+    var store: Heap = heap_new(LIMIT)
+    var graph: Graph = graph_new()
+    let handles: Vec<Handle> = alloc_n(@&store, 3, PAYLOAD)
+    if handles.len != 3
+        assert false, "the test store has room"
+        return 1
+    graph.link(handles[0], handles[1])
+    var extra: Vec<Handle> = vec_new<Handle>()
+    extra.push(handles[0])
+    match collect_with(@&store, @&graph, span_from_vec<Handle>(@extra))
+        Ok(freed) =>
+            assert freed == 1, "only the entry no root reaches is swept"
+        Err(_) =>
+            assert false, "the gray stack reserves"
+    assert store.deref(handles[1]).is_ok(), "an extra root's reference survives"
+    assert store.deref(handles[2]).is_err(), "the unreached entry is stale"
+    assert store.root_count() == 0, "an extra root is not added to the heap's roots"
+    0
+
+# ============================================================================
+# collect_to_baseline: the end-of-script leak check
+# ============================================================================
+
+[[test]]
+fn test_gc_baseline_check_passes_when_only_the_realm_survives() -> i32
+    var store: Heap = heap_new(LIMIT)
+    var graph: Graph = graph_new()
+    let handles: Vec<Handle> = alloc_n(@&store, 3, PAYLOAD)
+    if handles.len != 3 or not rooted(@&store, handles[2])
+        assert false, "the test store allocates and roots"
+        return 1
+    var realm: Vec<Handle> = vec_new<Handle>()
+    realm.push(handles[0])
+    match collect_to_baseline(@&store, @&graph, span_from_vec<Handle>(@realm), 1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the realm's one entry is the baseline"
+    assert store.root_count() == 0, "the embedder's roots are dropped"
+    assert store.live_count() == 1, "only the realm's entry is live"
+    0
+
+[[test]]
+fn test_gc_baseline_check_names_a_leak() -> i32
+    var store: Heap = heap_new(LIMIT)
+    var graph: Graph = graph_new()
+    let handles: Vec<Handle> = alloc_n(@&store, 2, PAYLOAD)
+    if handles.len != 2
+        assert false, "the test store has room"
+        return 1
+    graph.link(handles[0], handles[1])
+    var realm: Vec<Handle> = vec_new<Handle>()
+    realm.push(handles[0])
+    match collect_to_baseline(@&store, @&graph, span_from_vec<Handle>(@realm), 1)
+        Ok(_) =>
+            assert false, "an entry the realm still reaches is over the baseline"
+        Err(e) =>
+            match e
+                LeakError.Leaked { baseline, live } =>
+                    assert baseline == 1, "the realm's count"
+                    assert live == 2, "the count after the final collection"
+                LeakError.CollectFailed(_) =>
+                    assert false, "the collection runs"
+    0
+
+[[test]]
+fn test_gc_baseline_check_of_an_empty_realm_frees_everything() -> i32
+    var store: Heap = heap_new(LIMIT)
+    var graph: Graph = graph_new()
+    let handles: Vec<Handle> = alloc_n(@&store, 4, PAYLOAD)
+    if handles.len != 4 or not rooted(@&store, handles[0])
+        assert false, "the test store allocates and roots"
+        return 1
+    match collect_to_baseline(@&store, @&graph, span_empty<Handle>(), 0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "with no realm roots nothing survives"
+    assert store.live_count() == 0, "every entry is freed"
+    0
+
+[[test]]
+fn test_gc_leak_error_describes_each_failure() -> i32
+    let leaked: LeakError = LeakError.Leaked { baseline: 1, live: 3 }
+    let text: String = leaked.describe()
+    assert text.as_view().starts_with("3 heap entries are live after the final collection; "), "the live count"
+    assert text.as_view().ends_with("the realm accounts for 1"), "the baseline"
+    let failed: LeakError = LeakError.CollectFailed(GcError.OutOfMemory)
+    assert failed.describe().eq("the collector is out of memory"), "CollectFailed names its cause"
     0

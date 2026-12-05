@@ -5,10 +5,17 @@
 # without changing the algorithm. Marking is iterative with an explicit gray
 # stack; there is no native stack scan. See docs/DESIGN.md §5.2.
 
-import lib.heap { Handle, Heap }
 import ritzlib.gvec { Vec, vec_with_cap }
 import ritzlib.option { Option }
+import ritzlib.span { span_empty }
 import ritzlib.string { String, string_new }
+
+import lib.heap { Handle, Heap }
+
+# When the collector runs.
+pub enum GcMode
+    OnDemand                    # only when the VM or the embedder asks
+    Stress                      # a full collection before every allocation
 
 # Why a collection could not run.
 pub enum GcError
@@ -20,6 +27,25 @@ impl GcError
         var out: String = string_new()
         match self
             OutOfMemory => format_into(@&out, "the collector is out of memory")
+        out
+
+# Why the heap failed its end-of-script check.
+pub enum LeakError
+    Leaked                      # entries the realm's roots do not account for
+        baseline: i64           # live entries once the realm was created
+        live: i64               # live entries after the final collection
+    CollectFailed(GcError)      # the final collection could not run
+
+impl LeakError
+    # A sentence naming the failure, for a diagnostic.
+    pub fn describe(self: LeakError) -> String
+        var out: String = string_new()
+        match self
+            Leaked { baseline, live } =>
+                format_into(@&out, "{live} heap entries are live after the final collection; ")
+                format_into(@&out, "the realm accounts for {baseline}")
+            CollectFailed(cause) =>
+                out = cause.describe()
         out
 
 # An object model the collector can trace: for object `h`, add every handle
@@ -37,10 +63,16 @@ pub fn enqueue(store: @&Heap, gray: @&Vec<Handle>, h: Handle)
 
 # Mark every entry reachable from the heap's roots, tracing each through
 # `graph`, then sweep the unmarked entries. Returns how many were freed.
-# The gray stack is reserved for every slot before marking starts, so a push
-# never reallocates; Err(OutOfMemory) when that reservation fails, before
-# anything is marked or freed.
+# Err(OutOfMemory) when the gray stack cannot be reserved, before anything is
+# marked or freed.
 pub fn collect<T: Trace>(store: @&Heap, graph: @&T) -> Result<i64, GcError>
+    collect_with<T>(store, graph, span_empty<Handle>())
+
+# `collect`, with `extra` as roots beside the heap's own: the values a caller
+# holds only for this collection, such as live frame registers. The gray
+# stack is reserved for every slot before marking starts, so a push never
+# reallocates.
+pub fn collect_with<T: Trace>(store: @&Heap, graph: @&T, extra: [Handle]) -> Result<i64, GcError>
     let need: i64 = store.slot_count()
     var gray: Vec<Handle> = vec_with_cap<Handle>(need)
     if gray.cap() < need
@@ -50,7 +82,24 @@ pub fn collect<T: Trace>(store: @&Heap, graph: @&T) -> Result<i64, GcError>
         match store.root_at(i)
             Some(root) => enqueue(store, @&gray, root)
             None => pass
+    for root in extra
+        enqueue(store, @&gray, root)
     while gray.len > 0
         let h: Handle = gray.pop()
         graph.trace(h, store, @&gray)
     Ok(store.sweep())
+
+# The end-of-script check: drop every embedder root, collect from
+# `realm_roots` alone, and require exactly `baseline` live entries, the count
+# once the realm was created. More is Leaked: an entry nothing but a lost
+# root or a marking bug keeps alive.
+pub fn collect_to_baseline<T: Trace>(
+        store: @&Heap, graph: @&T, realm_roots: [Handle], baseline: i64) -> Result<(), LeakError>
+    store.clear_roots()
+    match collect_with<T>(store, graph, realm_roots)
+        Ok(_) => pass
+        Err(cause) => return Err(LeakError.CollectFailed(cause))
+    let live: i64 = store.live_count()
+    if live != baseline
+        return Err(LeakError.Leaked { baseline: baseline, live: live })
+    Ok(())
