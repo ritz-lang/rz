@@ -27,6 +27,7 @@ from lexer import Lexer, LexerError
 from parser import Parser, ParseError
 from enum_from import rewrite_enum_from
 from named_variants import rewrite_named_variants
+from variant_fns import rewrite_variant_fns
 from emitter_llvmlite import emit as emit_llvmlite, EmitError, debug_source_dir
 from instantiate import check_instances, monomorphize_module, raise_instance_errors
 from import_resolver import ImportResolver, ImportError as RitzImportError
@@ -363,6 +364,14 @@ def _rewrite_named_variants(ctx: _Compile) -> bool:
     return _report(rewrite_named_variants(ctx.module), "Error: ")
 
 
+def _rewrite_variant_fns(ctx: _Compile) -> bool:
+    """`E.V` of a payload variant, not called -> the generated `E__V`, its
+    constructor as a fn value (LANGUAGE_SPEC §10.2).  After
+    _rewrite_named_variants, so a named literal is already a call."""
+    rewrite_variant_fns(ctx.module)
+    return True
+
+
 def _eval_array_sizes(ctx: _Compile) -> bool:
     """Evaluate constant expressions in array sizes.  This must happen
     before name resolution since it transforms the AST."""
@@ -600,8 +609,8 @@ def _write(ctx: _Compile) -> bool:
 
 # The compile, in order: parse -> resolve -> check[] -> monomorph -> emit
 # (LARB review/5 N2, AGAST #3449).  The order is load-bearing: the lowering
-# passes (_rewrite_enum_from, _rewrite_named_variants, _eval_array_sizes) run
-# between the first checks, and _infer_struct_lit_args, monomorph's first
+# passes (_rewrite_enum_from, _rewrite_named_variants, _rewrite_variant_fns,
+# _eval_array_sizes) run between the first checks, and _infer_struct_lit_args, monomorph's first
 # step, runs before the typing pass (_type) the type and ownership checks
 # read.  The rest of monomorphisation (_monomorph) and the checks that judge
 # each generic instance (_check_instances) run after the source-level checks,
@@ -613,6 +622,7 @@ PASSES = (
     _check_impl_targets,
     _rewrite_enum_from,
     _rewrite_named_variants,
+    _rewrite_variant_fns,
     _eval_array_sizes,
     _check_type_names,
     _check_binders,

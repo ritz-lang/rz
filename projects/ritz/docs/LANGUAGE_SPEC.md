@@ -2100,7 +2100,8 @@ Function pointers lower to opaque LLVM `ptr`, so `null` ([§3.2](#32-pointer-and
 fits a fn-pointer slot, and a fn pointer compares with `null` by `==` / `!=`
 (AGAST #3601): `h.handler = null`, `if h.handler != null`. A named function is a
 value of its `fn(...)` type: pass it as an argument, bind it to a local, and
-call either one. The type may be written inline or through a type alias:
+call either one. So is a variant with a payload, named through its enum
+(`Msg.Count`, [§10.2](#102-usage)). The type may be written inline or through a type alias:
 
 ```ritz
 type BinaryOp = fn(i32, i32) -> i32
@@ -4875,6 +4876,41 @@ still one enum. A carrier's constructor is the other exception: `Some` /
 `None` / `Ok` / `Err` in an `Option` / `Result` slot is that carrier's,
 however many user enums declare the name, and `Ok(())`, with a payload, is
 never a user enum's unit `Ok` (AGAST #4945).
+
+**A variant as a fn value.** A variant with a payload, named through its
+enum and not called, is a fn value: its constructor, of type
+`fn(<payload types>) -> E`, exactly as a named fn would be (§5.5). `Msg.Count`
+below is a `fn(i32) -> Msg`, and a struct-declared variant's fields are its
+parameters in declaration order. Pass it, bind it, store it in a `fn` field
+and call it like any fn value:
+
+```ritz
+enum Msg
+    Count(i32)
+    Resize
+        width: i32
+        height: i32
+    Quit
+
+fn apply(f: fn(i32) -> Msg, n: i32) -> Msg
+    f(n)
+
+fn area(m: Msg) -> i32
+    match m
+        Count(n) => n
+        Resize(w, h) => w * h
+        Quit => 0
+
+fn main() -> i32
+    let resize: fn(i32, i32) -> Msg = Msg.Resize
+    area(apply(Msg.Count, 7)) + area(resize(2, 3)) - 13
+```
+
+A unit variant (`Msg.Quit`) is still a value of its enum, not a fn. Only the
+qualified form is a fn value, and only of a concrete enum: a generic enum's
+variant has no single constructor to name. Each compiler
+generates the constructor as an ordinary fn, `E__V`, internal to each object
+that uses it, so a call through the value takes the fn ABI (AGAST #5760).
 
 A local or parameter can't be named like a variant (§4.3), so a bare `B` is
 never a local: a name with two meanings is an error at the binding (AGAST

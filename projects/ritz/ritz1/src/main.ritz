@@ -189,6 +189,11 @@ fn tokenize(ctx: *ParseCtx, path: StrView, src: StrView, tokens: *Vec<Token>) ->
 
 fn parse_tokens(ctx: *ParseCtx, tokens: *Vec<Token>) -> *Module
     var p: Parser
+    parse_tokens_into(@p, ctx, tokens)
+
+# parse_tokens with the caller's parser, for a caller that builds more nodes
+# on its arena after the parse (add_variant_fns).
+fn parse_tokens_into(p: *Parser, ctx: *ParseCtx, tokens: *Vec<Token>) -> *Module
     # Arena for AST nodes, sized to the input (AGAST #1730).  A fixed 4 MB
     # was NOT plenty: ritz1's own emitter_stmt.ritz overran it, and with no
     # bound check the overrun silently corrupted the heap.  Use interp.ritz's
@@ -201,15 +206,15 @@ fn parse_tokens(ctx: *ParseCtx, tokens: *Vec<Token>) -> *Module
     if not arena.valid()
         eprintln("Error: Failed to allocate parser arena")
         return null
-    parser_init(@p, ctx, tokens.data, tokens.len as i32, arena)
+    parser_init(p, ctx, tokens.data, tokens.len as i32, arena)
 
-    let m: *Module = parse_module(@p)
+    let m: *Module = parse_module(p)
 
     if p.error != 0
         # Every failure module_require_eof produces is already reported at
         # a line and column; only an unreported one gets a (located) line
         # here, never a second, unlocated "Parse error at pos N" (#3691).
-        parser_report_unreported(@p)
+        parser_report_unreported(p)
         return null
 
     m
@@ -263,6 +268,81 @@ fn add_enum_from_fns(ctx: *ParseCtx, m: *Module, path: StrView) -> bool
         gf.is_local = 1
         gf = gf.next
     merge_module_into(m, gm)
+    true
+
+# =============================================================================
+# A variant as a fn value (LANGUAGE_SPEC §10.2)
+# =============================================================================
+
+# Source of the constructor fn `req` names, from its enum's line so a
+# position in it points there: `fn E__V(a0: i64, ..) -> E` returning
+# `E.V(a0, ..)`.  Its params are typed i64 until variant_fn_params gives each
+# its payload field's type, which has no source text of its own.
+fn variant_fn_source(req: @VariantFnReq, out: @&String)
+    for _ in 1..req.enum_def.line
+        out.push_str("\n")
+    let fname: StrView = req.name
+    let ename: StrView = req.enum_def.name
+    let vname: StrView = req.variant.name
+    format_into(out, "fn {fname}(")
+    var args: String = string_new()
+    var f: *StructField = req.variant.fields
+    var i: i64 = 0
+    while f != null
+        if i > 0
+            out.push_str(", ")
+            args.push_str(", ")
+        format_into(out, "a{i}: i64")
+        format_into(@&args, "a{i}")
+        i += 1
+        f = f.next
+    let arg_list: StrView = args.as_view()
+    format_into(out, ") -> {ename}\n    {ename}.{vname}({arg_list})\n")
+
+# `written`, the generated constructor's params, each retyped as the payload
+# field it takes was written.
+fn variant_fn_params(p: *Parser, written: *Param, fields: *StructField) -> *Param
+    var head: *Param = null
+    var tail: *Param = null
+    var w: *Param = written
+    var f: *StructField = fields
+    while w != null and f != null
+        let typed: *Param = param_of_type(p, w.name, f.field_ty)
+        typed.name_span = w.name_span
+        if head == null
+            head = typed
+        else
+            tail.next = typed
+        tail = typed
+        w = w.next
+        f = f.next
+    head
+
+# Add to `m` the constructor fn of each payload variant monomorph found named
+# as a fn value (rewrite_variant_fn_value), as ritz0's variant_fns.py does:
+# local to this object and internal, as a generated `E__from` is.  After
+# monomorph and before Sema, which types and checks it as any other fn.
+# False on a lex/parse failure of the generated text.
+fn add_variant_fns(ctx: *ParseCtx, m: *Module, mono: *MonoCtx) -> bool
+    for req in mono.variant_fns
+        if find_fn_in_module(m, req.name) != null
+            continue
+        var text: String = string_new()
+        variant_fn_source(@req, @&text)
+        var tokens: Vec<Token> = vec_with_cap<Token>(64)
+        if tokenize(ctx, req.enum_def.def_file, text.as_view(), @tokens) > 0
+            return err2("Lexer errors in the generated constructor: ", req.name)
+        var p: Parser
+        let gm: *Module = parse_tokens_into(@p, ctx, @tokens)
+        if gm == null
+            return err2("Parse error in the generated constructor: ", req.name)
+        # The AST slices the text: it lives as long as the compile.
+        keep_source_alive(text)
+        let f: *FnDef = gm.functions
+        f.params = variant_fn_params(@p, f.params, req.variant.fields)
+        f.from_generated = 1
+        f.is_local = 1
+        merge_module_into(m, gm)
     true
 
 # =============================================================================
@@ -1906,6 +1986,8 @@ pub fn main(argv: Span<StrView>) -> i32
     struct_index_set_file(args.input_path)
     monomorphize_module(mono, m)
     if struct_index_errors() > 0 or monomorph_errors(mono) > 0
+        return 1
+    if not add_variant_fns(ctx, m, mono)
         return 1
 
     # The checking phase (AGAST #3462, #1816): every check on Sema, over the
