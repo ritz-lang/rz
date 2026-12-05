@@ -36,7 +36,7 @@ import ritzlib.float { float_bits }
 
 import lib.ast {
     Ast, Node, NodeId, BinOp, UnOp, UpdateOp, UpdateFixity, AssignOp,
-    VarKind, FunctionKind, ChildRun
+    VarKind, FunctionKind, ChildRun, PropertyKind
 }
 import lib.bytecode {
     Opcode, Insn, Function, FrameShape, SourceSpan, PatchError,
@@ -710,7 +710,7 @@ impl Compiler
                 self.compile_expression_statement(id, depth)
             ObjectLiteral(_) =>
                 self.compile_expression_statement(id, depth)
-            Property(_, _) =>
+            Property(_, _, _) =>
                 self.compile_expression_statement(id, depth)
             Spread(_) =>
                 self.compile_expression_statement(id, depth)
@@ -963,7 +963,7 @@ impl Compiler
                 self.emit2(Opcode.MakeClosure, dst, function_index)?
                 self.release(dst + 1)
                 Ok(dst)
-            Property(_, _) =>
+            Property(_, _, _) =>
                 Err(CompileError.UnsupportedNode("a property outside an object literal"))
             Spread(_) =>
                 Err(CompileError.UnsupportedNode("a spread outside a literal"))
@@ -1470,8 +1470,8 @@ impl Compiler
             match self.ast.node(member)
                 Some(member_node) =>
                     match member_node
-                        Property(key_id, value_id) =>
-                            self.compile_property(dst, key_id, value_id, depth)?
+                        Property(kind, key_id, value_id) =>
+                            self.compile_property(dst, kind, key_id, value_id, depth)?
                         Spread(inner) =>
                             let source: i64 = self.compile_expression(inner, depth + 1)?
                             self.emit2(Opcode.SpreadObject, dst, source)?
@@ -1482,27 +1482,60 @@ impl Compiler
         self.release(dst + 1)
         Ok(dst)
 
-    # Define one property on the object literal in `dst`.
-    fn compile_property(self: @&Compiler, dst: i64, key_id: NodeId,
+    # Define one property of `kind` on the object literal in `dst`. A getter
+    # or setter's value must be its Function node.
+    fn compile_property(self: @&Compiler, dst: i64, kind: PropertyKind, key_id: NodeId,
                         value_id: NodeId, depth: i64) -> Result<(), CompileError>
+        match kind
+            PropertyKind.Init => pass
+            PropertyKind.Get => self.require_function(value_id, "a getter that is not a function")?
+            PropertyKind.Set => self.require_function(value_id, "a setter that is not a function")?
+        let ops: PropertyOps = property_ops(kind)
         match self.ast.node(key_id)
             Some(key_node) =>
                 match key_node
                     Identifier(name) =>
                         let key: i64 = self.intern_text(name)?
                         let value_reg: i64 = self.compile_expression(value_id, depth + 1)?
-                        self.emit3(Opcode.DefinePropertyConst, dst, value_reg, key)?
+                        self.emit3(ops.by_name, dst, value_reg, key)?
                     StringLiteral(text) =>
                         let key: i64 = self.intern_text(text)?
                         let value_reg: i64 = self.compile_expression(value_id, depth + 1)?
-                        self.emit3(Opcode.DefinePropertyConst, dst, value_reg, key)?
+                        self.emit3(ops.by_name, dst, value_reg, key)?
                     _ =>
                         let key_reg: i64 = self.compile_expression(key_id, depth + 1)?
                         let value_reg: i64 = self.compile_expression(value_id, depth + 1)?
-                        self.emit3(Opcode.DefinePropertyComputed, dst, key_reg, value_reg)?
+                        self.emit3(ops.computed, dst, key_reg, value_reg)?
             None =>
                 return Err(CompileError.MissingBinding("a property key"))
         Ok(())
+
+    # UnsupportedNode(`what`) unless `id` is a Function node.
+    fn require_function(self: @Compiler, id: NodeId, what: StrView) -> Result<(), CompileError>
+        match self.ast.node(id)
+            Some(node) =>
+                match node
+                    Function(_, _, _, _) => Ok(())
+                    _ => Err(CompileError.UnsupportedNode(what))
+            None => Err(CompileError.MissingBinding("a property value"))
+
+# The two instructions that define one kind of object literal member: by a
+# constant name, and by a computed key.
+struct PropertyOps
+    by_name: Opcode
+    computed: Opcode
+
+fn property_ops(kind: PropertyKind) -> PropertyOps
+    match kind
+        PropertyKind.Init =>
+            PropertyOps {
+                by_name: Opcode.DefinePropertyConst,
+                computed: Opcode.DefinePropertyComputed
+            }
+        PropertyKind.Get =>
+            PropertyOps { by_name: Opcode.DefineGetterConst, computed: Opcode.DefineGetterComputed }
+        PropertyKind.Set =>
+            PropertyOps { by_name: Opcode.DefineSetterConst, computed: Opcode.DefineSetterComputed }
 
 # The instruction a non-logical BinOp lowers to.
 fn bin_opcode(operator: BinOp) -> Result<Opcode, CompileError>

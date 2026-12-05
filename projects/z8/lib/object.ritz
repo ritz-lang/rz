@@ -11,13 +11,21 @@
 # insertion order; a delete moves the affected object to the dictionary and
 # leaves every other object sharing its shape untouched. The indexed store
 # and its kind transitions live in lib/elements.
+#
+# A named property (lib/property) is a data slot (a value) or an accessor slot
+# (a getter and a setter); its shape node records which. The store cannot call a function,
+# so [[Get]] and [[Set]] (`lookup`, `put`) return the getter or setter for the
+# caller to call, and [[DefineOwnProperty]] (`define_own`) is ECMA-262
+# §10.1.6.3 ValidateAndApplyPropertyDescriptor.
 
 pub import lib.elements
+import lib.property { PropertyContent, PropertyDescriptor, PropertySlot }
 import lib.shape {
     Attributes,
     PropertyKey,
     ShapeId,
     ShapeTable,
+    SlotKind,
     attributes_data,
     shape_table_new
 }
@@ -47,6 +55,9 @@ pub enum ObjectError
     PrototypeCycle      # the prototype link would close a cycle
     InvalidLength       # an array length outside 0..=MAX_ARRAY_LENGTH
     NotAnArray          # the object has no length internal slot
+    NoSetter            # an assignment reached an accessor without a setter
+    NeedsCall           # the property is an accessor: the caller must call it
+    ElementAttributes   # an array element only holds a plain writable value
     OutOfMemory         # a table could not grow
 
 impl ObjectError
@@ -60,6 +71,9 @@ impl ObjectError
             PrototypeCycle => "the prototype link would close a cycle"
             InvalidLength => "the array length is invalid"
             NotAnArray => "the object has no array length"
+            NoSetter => "the accessor property has no setter"
+            NeedsCall => "the property is an accessor and must be called"
+            ElementAttributes => "an array element cannot take these attributes"
             OutOfMemory => "the object table is out of memory"
 
 # An array's length internal slot, kept apart from ordinary properties.
@@ -73,19 +87,21 @@ pub enum InternalSlots
     Array(ArraySlots)
     Function
 
-# One named property in dictionary mode: its value and its attributes.
-struct PropertySlot
-    value: Value
-    attributes: Attributes
+# What [[Get]] found: the value, or the getter to call with the receiver.
+pub enum PropertyRead
+    Value(Value)
+    Getter(Handle)
 
-# A property slot with `value` and `attributes`.
-fn property_slot(value: Value, attributes: Attributes) -> PropertySlot
-    PropertySlot { value: value, attributes: attributes }
+# What [[Set]] did: stored the value, or found the setter to call with the
+# receiver and the value.
+pub enum PropertyWrite
+    Stored
+    Setter(Handle)
 
 # One object of the side table, named by its Handle index.
 struct Object
     shape: ShapeId
-    slots: Vec<Value>                       # fast properties, by shape offset
+    slots: Vec<PropertyContent>                        # fast properties, by shape offset
     elements: Elements
     dictionary: IndexMap<PropertyKey, PropertySlot>   # authoritative when dictionary_mode
     dictionary_mode: bool
@@ -149,41 +165,23 @@ fn dictionary_mut(entry: @&Object) -> Option<@&IndexMap<PropertyKey, PropertySlo
 fn attributes_in(shapes: @ShapeTable, shape: ShapeId, key: PropertyKey) -> Attributes
     shapes.attributes_of(shape, key).unwrap_or(attributes_data())
 
-# The fast named property `key` holds, or None when it is absent.
-fn fast_named(shapes: @ShapeTable, entry: @Object, key: PropertyKey) -> Option<Value>
+# The fast named property `key`, or None when it is absent.
+fn fast_named(shapes: @ShapeTable, entry: @Object, key: PropertyKey) -> Option<PropertySlot>
     match shapes.offset_of(entry.shape, key)
         Some(offset) =>
             if offset < 0 or offset >= entry.slots.len
                 return None
-            Some(entry.slots[offset])
+            Some(PropertySlot.new(entry.slots[offset], attributes_in(shapes, entry.shape, key)))
         None => None
 
-# The own named property `key` holds, or None when it is absent.
-fn own_named(shapes: @ShapeTable, entry: @Object, key: PropertyKey) -> Option<Value>
+# The own named property `key`, or None when it is absent.
+fn own_named(shapes: @ShapeTable, entry: @Object, key: PropertyKey) -> Option<PropertySlot>
     match dictionary(entry)
         Some(map) =>
             match map.get(key)
-                Some(slot) => Some(slot.value)
+                Some(found) => Some(*found)
                 None => None
         None => fast_named(shapes, entry, key)
-
-# Set a named property on an object already in dictionary mode.
-fn dictionary_set(entry: @&Object, key: PropertyKey, value: Value,
-                  extensible: bool) -> Result<(), ObjectError>
-    let map: @&IndexMap<PropertyKey, PropertySlot> = match dictionary_mut(entry)
-        Some(found) => found
-        None => return Err(ObjectError.OutOfMemory)
-    match map.get(key)
-        Some(slot) =>
-            if not slot.attributes.writable
-                return Err(ObjectError.NotWritable)
-            map.insert(key, property_slot(value, slot.attributes))
-            Ok(())
-        None =>
-            if not extensible
-                return Err(ObjectError.NotExtensible)
-            map.insert(key, property_slot(value, attributes_data()))
-            Ok(())
 
 # Delete a named property from an object already in dictionary mode.
 fn dictionary_delete(entry: @&Object, key: PropertyKey) -> Result<bool, ObjectError>
@@ -198,30 +196,27 @@ fn dictionary_delete(entry: @&Object, key: PropertyKey) -> Result<bool, ObjectEr
             Ok(true)
         None => Ok(true)
 
-# Define a named property on an object already in dictionary mode. A new key
-# needs an extensible object; an existing non-configurable one only takes a
-# compatible redefine.
-fn dictionary_define(entry: @&Object, key: PropertyKey, value: Value,
-                     attributes: Attributes) -> Result<(), ObjectError>
-    let map: @&IndexMap<PropertyKey, PropertySlot> = match dictionary_mut(entry)
-        Some(found) => found
-        None => return Err(ObjectError.OutOfMemory)
-    match map.get(key)
-        Some(slot) =>
-            if not slot.attributes.configurable and not attributes_equal(slot.attributes, attributes)
-                return Err(ObjectError.NotConfigurable)
-            map.insert(key, property_slot(value, attributes))
+# Store `property` at `key` on an object already in dictionary mode.
+fn dictionary_store(entry: @&Object, key: PropertyKey,
+                    property: PropertySlot) -> Result<(), ObjectError>
+    match dictionary_mut(entry)
+        Some(map) =>
+            map.insert(key, property)
             Ok(())
-        None =>
-            if not entry.extensible
-                return Err(ObjectError.NotExtensible)
-            map.insert(key, property_slot(value, attributes))
-            Ok(())
+        None => Err(ObjectError.OutOfMemory)
 
-# The own property `key` names, dispatching an index key to the elements.
-fn own_value(shapes: @ShapeTable, entry: @Object, key: PropertyKey) -> Option<Value>
+# A writable, enumerable, configurable data property holding `value`: what an
+# assignment creates and what an element always is.
+fn plain_data(value: Value) -> PropertySlot
+    PropertySlot.new(PropertyContent.Data(value), attributes_data())
+
+# The own property `key` names, dispatching an index key to the elements,
+# whose properties are always plain writable data.
+fn own_property(shapes: @ShapeTable, entry: @Object, key: PropertyKey) -> Option<PropertySlot>
     if key.is_index()
-        return entry.elements.get(key.id())
+        match entry.elements.get(key.id())
+            Some(value) => return Some(plain_data(value))
+            None => return None
     own_named(shapes, entry, key)
 
 # Move `entry` to dictionary mode: every fast key becomes an ordered entry and
@@ -235,30 +230,45 @@ fn to_dictionary(shapes: @&ShapeTable, entry: @&Object)
         if i < entry.slots.len
             let found: Option<Attributes> = shapes.attributes_of(entry.shape, keys[i])
             let attributes: Attributes = found.unwrap_or(attributes_data())
-            map.insert(keys[i], property_slot(entry.slots[i], attributes))
+            map.insert(keys[i], PropertySlot.new(entry.slots[i], attributes))
     entry.dictionary = map
     entry.dictionary_mode = true
-    entry.slots = vec_new<Value>()
+    entry.slots = vec_new<PropertyContent>()
     entry.shape = shapes.base_shape(entry.prototype)
 
 # Add a named property that `entry` does not already own. It goes to the
 # dictionary when the fast store is full or the object is already in
 # dictionary mode; otherwise one shape transition extends the fast store.
-fn add_named(shapes: @&ShapeTable, entry: @&Object, key: PropertyKey, value: Value,
-             attributes: Attributes) -> Result<(), ObjectError>
+fn add_named(shapes: @&ShapeTable, entry: @&Object, key: PropertyKey,
+             property: PropertySlot) -> Result<(), ObjectError>
     if not entry.extensible
         return Err(ObjectError.NotExtensible)
     if entry.dictionary_mode or shapes.key_count(entry.shape) >= FAST_PROPERTY_MAX
         to_dictionary(shapes, entry)
-        match dictionary_mut(entry)
-            Some(map) =>
-                map.insert(key, property_slot(value, attributes))
-                return Ok(())
-            None => return Err(ObjectError.OutOfMemory)
-    let next: ShapeId = shapes.transition(entry.shape, key, attributes)
-    if not entry.slots.push(value)
+        return dictionary_store(entry, key, property)
+    let kind: SlotKind = property.content.kind()
+    let next: ShapeId = shapes.extend(entry.shape, key, kind, property.attributes)
+    if not entry.slots.push(property.content)
         return Err(ObjectError.OutOfMemory)
     entry.shape = next
+    Ok(())
+
+# Store a defined element: only a plain writable, enumerable, configurable
+# value fits the indexed store.
+fn define_element(entry: @&Object, index: i64,
+                  property: PropertySlot) -> Result<(), ObjectError>
+    let value: Value = match property.content
+        PropertyContent.Data(found) => found
+        PropertyContent.Accessor(_) => return Err(ObjectError.ElementAttributes)
+    if not attributes_equal(property.attributes, attributes_data())
+        return Err(ObjectError.ElementAttributes)
+    if index < 0 or index >= MAX_ARRAY_LENGTH
+        return Err(ObjectError.InvalidLength)
+    let is_array: bool = object_is_array(entry)
+    if not entry.elements.set(index, value)
+        return Err(ObjectError.OutOfMemory)
+    if is_array
+        grow_array_length(entry, index + 1)
     Ok(())
 
 # Resize the indexed store when an array's length changes.
@@ -322,7 +332,7 @@ impl ObjectStore
         let index: i64 = self.objects.len
         let entry: Object = Object {
             shape: self.shapes.base_shape(prototype),
-            slots: vec_new<Value>(),
+            slots: vec_new<PropertyContent>(),
             elements: elements_new(),
             dictionary: indexmap_new<PropertyKey, PropertySlot>(),
             dictionary_mode: false,
@@ -344,22 +354,52 @@ impl ObjectStore
                         prototype: Option<Handle>) -> Result<Handle, ObjectError>
         self.create(prototype, InternalSlots.Array(ArraySlots { length: 0 }))
 
-    # The value of `key`, following the prototype chain; undefined when the
-    # chain has no such property. A chain deeper than PROTOTYPE_CHAIN_MAX is
-    # a cycle and is refused rather than walked forever.
-    pub fn get(self: @ObjectStore, target: Handle, key: PropertyKey) -> Result<Value, ObjectError>
+    # The property `key` names on `target` or the nearest prototype that owns
+    # it, or None when the chain has none. A chain deeper than
+    # PROTOTYPE_CHAIN_MAX is a cycle and is refused rather than walked forever.
+    fn find(self: @ObjectStore, target: Handle,
+            key: PropertyKey) -> Result<Option<PropertySlot>, ObjectError>
         var current: Handle = target
         var depth: i64 = 0
         while depth <= PROTOTYPE_CHAIN_MAX
             let entry: @Object = self.object_at(current)?
-            match own_value(@self.shapes, entry, key)
-                Some(found) => return Ok(found)
+            match own_property(@self.shapes, entry, key)
+                Some(found) => return Ok(Some(found))
                 None => pass
             match entry.prototype
                 Some(parent) => current = parent
-                None => return Ok(Value.from_undefined())
+                None => return Ok(None)
             depth = depth + 1
         Err(ObjectError.PrototypeCycle)
+
+    # [[Get]] without the call: the value of `key` along the prototype chain,
+    # undefined when absent or an accessor without a getter, or the getter
+    # the caller must call with the receiver as `this`.
+    pub fn lookup(self: @ObjectStore, target: Handle,
+                  key: PropertyKey) -> Result<PropertyRead, ObjectError>
+        match self.find(target, key)?
+            Some(found) =>
+                match found.content
+                    PropertyContent.Data(value) => Ok(PropertyRead.Value(value))
+                    PropertyContent.Accessor(pair) =>
+                        match pair.getter
+                            Some(getter) => Ok(PropertyRead.Getter(getter))
+                            None => Ok(PropertyRead.Value(Value.from_undefined()))
+            None => Ok(PropertyRead.Value(Value.from_undefined()))
+
+    # The value of `key`, following the prototype chain; undefined when the
+    # chain has no such property. A getter is NeedsCall: a caller that can
+    # run JavaScript uses `lookup`.
+    pub fn get(self: @ObjectStore, target: Handle, key: PropertyKey) -> Result<Value, ObjectError>
+        match self.lookup(target, key)?
+            PropertyRead.Value(value) => Ok(value)
+            PropertyRead.Getter(_) => Err(ObjectError.NeedsCall)
+
+    # [[GetOwnProperty]]: the property `target` itself owns at `key`, or None.
+    pub fn own(self: @ObjectStore, target: Handle,
+               key: PropertyKey) -> Result<Option<PropertySlot>, ObjectError>
+        let entry: @Object = self.object_at(target)?
+        Ok(own_property(@self.shapes, entry, key))
 
     # True when `key` is present on the object or its prototype chain.
     pub fn has(self: @ObjectStore, target: Handle, key: PropertyKey) -> Result<bool, ObjectError>
@@ -367,7 +407,7 @@ impl ObjectStore
         var depth: i64 = 0
         while depth <= PROTOTYPE_CHAIN_MAX
             let entry: @Object = self.object_at(current)?
-            match own_value(@self.shapes, entry, key)
+            match own_property(@self.shapes, entry, key)
                 Some(_) => return Ok(true)
                 None => pass
             match entry.prototype
@@ -380,53 +420,105 @@ impl ObjectStore
     pub fn has_own(self: @ObjectStore, target: Handle,
                    key: PropertyKey) -> Result<bool, ObjectError>
         let entry: @Object = self.object_at(target)?
-        match own_value(@self.shapes, entry, key)
+        match own_property(@self.shapes, entry, key)
             Some(_) => Ok(true)
             None => Ok(false)
 
-    # Store `value` at `key`. An existing writable property updates in place;
-    # an absent one is added when the object is extensible. An index key goes
-    # to the elements, where an array's length follows it.
+    # [[Set]] (OrdinarySet, §10.1.9.2) with `target` as the receiver, without
+    # the call. A writable data property on `target` updates in place; an
+    # inherited writable one or none is shadowed by a new own property when
+    # `target` is extensible. A non-writable data property anywhere on the
+    # chain is NotWritable, an accessor without a setter is NoSetter, and an
+    # accessor's setter is returned for the caller to call with the receiver
+    # and `value`. An index key goes to the elements, where an array's length
+    # follows it.
+    pub fn put(self: @&ObjectStore, target: Handle, key: PropertyKey,
+               value: Value) -> Result<PropertyWrite, ObjectError>
+        if key.is_index()
+            self.set_element(target, key.id(), value)?
+            return Ok(PropertyWrite.Stored)
+        match self.find(target, key)?
+            Some(found) =>
+                match found.content
+                    PropertyContent.Accessor(pair) =>
+                        match pair.setter
+                            Some(setter) => return Ok(PropertyWrite.Setter(setter))
+                            None => return Err(ObjectError.NoSetter)
+                    PropertyContent.Data(_) =>
+                        if not found.attributes.writable
+                            return Err(ObjectError.NotWritable)
+            None => pass
+        let entry: @&Object = self.object_at_mut(target)?
+        if entry.dictionary_mode
+            match dictionary(entry)
+                Some(map) =>
+                    match map.get(key)
+                        Some(own) =>
+                            let attributes: Attributes = own.attributes
+                            let stored: PropertySlot = PropertySlot.new(PropertyContent.Data(value),
+                                                                        attributes)
+                            dictionary_store(entry, key, stored)?
+                            return Ok(PropertyWrite.Stored)
+                        None => pass
+                None => pass
+        else
+            match self.shapes.data_offset_of(entry.shape, key)
+                Some(offset) =>
+                    entry.slots.set(offset, PropertyContent.Data(value))
+                    return Ok(PropertyWrite.Stored)
+                None => pass
+        add_named(@&self.shapes, entry, key, plain_data(value))?
+        Ok(PropertyWrite.Stored)
+
+    # Store `value` at `key` as `put` does. A setter is NeedsCall: a caller
+    # that can run JavaScript uses `put`.
     pub fn set(self: @&ObjectStore, target: Handle, key: PropertyKey,
                value: Value) -> Result<(), ObjectError>
-        if key.is_index()
-            return self.set_element(target, key.id(), value)
+        match self.put(target, key, value)?
+            PropertyWrite.Stored => Ok(())
+            PropertyWrite.Setter(_) => Err(ObjectError.NeedsCall)
+
+    # Define `key` as a data property holding `value` with every attribute
+    # given, as a builtin install does.
+    pub fn define(self: @&ObjectStore, target: Handle, key: PropertyKey, value: Value,
+                  attributes: Attributes) -> Result<(), ObjectError>
+        self.define_own(target, key, PropertyDescriptor.data(value, attributes))
+
+    # [[DefineOwnProperty]] (ValidateAndApplyPropertyDescriptor, §10.1.6.3).
+    # A new key needs an extensible object; a non-configurable property only
+    # takes a descriptor that changes nothing it forbids, and NotConfigurable
+    # names every refusal. Values compare by handle (`same_value_by_handle`).
+    # An index key holds only a plain writable data element; any other
+    # descriptor for one is ElementAttributes. Changing a fast property's
+    # attributes or kind moves the object to the dictionary.
+    pub fn define_own(self: @&ObjectStore, target: Handle, key: PropertyKey,
+                      desc: PropertyDescriptor) -> Result<(), ObjectError>
         let entry: @&Object = self.object_at_mut(target)?
-        let extensible: bool = entry.extensible
+        let current: Option<PropertySlot> = own_property(@self.shapes, entry, key)
+        match current
+            Some(existing) =>
+                if not existing.attributes.configurable and not existing.accepts(@desc)
+                    return Err(ObjectError.NotConfigurable)
+            None =>
+                if not entry.extensible
+                    return Err(ObjectError.NotExtensible)
+        let next: PropertySlot = desc.apply_to(current)
+        if key.is_index()
+            return define_element(entry, key.id(), next)
         if entry.dictionary_mode
-            return dictionary_set(entry, key, value, extensible)
+            return dictionary_store(entry, key, next)
         match self.shapes.offset_of(entry.shape, key)
             Some(offset) =>
                 let attributes: Attributes = attributes_in(@self.shapes, entry.shape, key)
-                if not attributes.writable
-                    return Err(ObjectError.NotWritable)
-                entry.slots.set(offset, value)
-                return Ok(())
-            None => pass
-        add_named(@&self.shapes, entry, key, value, attributes_data())
-
-    # Define `key` with explicit `attributes`, as Object.defineProperty does.
-    # Changing a fast property's attributes moves the object to the dictionary,
-    # and an existing non-configurable property only takes a compatible
-    # redefine.
-    pub fn define(self: @&ObjectStore, target: Handle, key: PropertyKey, value: Value,
-                  attributes: Attributes) -> Result<(), ObjectError>
-        if key.is_index()
-            return self.set_element(target, key.id(), value)
-        let entry: @&Object = self.object_at_mut(target)?
-        if entry.dictionary_mode
-            return dictionary_define(entry, key, value, attributes)
-        match self.shapes.offset_of(entry.shape, key)
-            Some(offset) =>
-                let current: Attributes = attributes_in(@self.shapes, entry.shape, key)
-                if attributes_equal(current, attributes)
-                    entry.slots.set(offset, value)
+                let same_layout: bool = attributes_equal(attributes, next.attributes) and
+                    self.shapes.kind_of(entry.shape, key).unwrap_or(SlotKind.Data) ==
+                        next.content.kind()
+                if same_layout
+                    entry.slots.set(offset, next.content)
                     return Ok(())
-                if not current.configurable
-                    return Err(ObjectError.NotConfigurable)
                 to_dictionary(@&self.shapes, entry)
-                dictionary_define(entry, key, value, attributes)
-            None => add_named(@&self.shapes, entry, key, value, attributes)
+                dictionary_store(entry, key, next)
+            None => add_named(@&self.shapes, entry, key, next)
 
     # Delete the own property `key`. True when nothing (or nothing deletable
     # was there); false when the property is not configurable. Deleting a
@@ -487,22 +579,23 @@ impl ObjectStore
         let view: @Object = self.object_at(target)?
         let is_dictionary: bool = view.dictionary_mode
         let keys: Vec<PropertyKey> = self.shapes.keys(view.shape)
-        var values: Vec<Value> = vec_with_cap<Value>(keys.len)
+        var values: Vec<PropertyContent> = vec_with_cap<PropertyContent>(keys.len)
         var attributes: Vec<Attributes> = vec_with_cap<Attributes>(keys.len)
         for i in 0..keys.len
             if i < view.slots.len
                 values.push(view.slots[i])
             else
-                values.push(Value.from_undefined())
+                values.push(PropertyContent.Data(Value.from_undefined()))
             let found: Option<Attributes> = self.shapes.attributes_of(view.shape, keys[i])
             attributes.push(found.unwrap_or(attributes_data()))
         let entry: @&Object = self.object_at_mut(target)?
         entry.prototype = prototype
         if not is_dictionary
             entry.shape = self.shapes.base_shape(prototype)
-            entry.slots = vec_new<Value>()
+            entry.slots = vec_new<PropertyContent>()
             for j in 0..keys.len
-                let next: ShapeId = self.shapes.transition(entry.shape, keys[j], attributes[j])
+                let next: ShapeId = self.shapes.extend(entry.shape, keys[j], values[j].kind(),
+                                                       attributes[j])
                 entry.slots.push(values[j])
                 entry.shape = next
         self.shapes.invalidate()

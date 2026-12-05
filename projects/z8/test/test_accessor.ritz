@@ -1,0 +1,679 @@
+# accessor tests: accessor properties and property descriptors in the object
+# store ([[Get]], [[Set]], ValidateAndApplyPropertyDescriptor) and in the
+# Object builtins that read and write descriptors. Each expectation is what
+# Node 22 does for the same JavaScript, quoted beside the test.
+
+import lib.builtin { BuiltinError, Intrinsics, intrinsics_new }
+import lib.builtin.global { install }
+import lib.builtin.object {
+    object_define_properties, object_define_property, object_freeze, object_is_frozen,
+    object_get_own_property_descriptor, object_get_own_property_descriptors,
+    to_property_descriptor
+}
+import lib.object { ObjectError, ObjectStore, PropertyRead, PropertyWrite, object_store_new }
+import lib.property { AccessorPair, PropertyContent, PropertyDescriptor, PropertySlot }
+import lib.shape { Attributes, PropertyKey, attributes_accessor, attributes_data }
+import lib.value { Handle, Value, ValueTag }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+const X: i64 = 1
+const Y: i64 = 2
+
+# The words `outcome` reports: "ok", or the store's description of the error.
+fn outcome(result: Result<(), ObjectError>) -> StrView
+    match result
+        Ok(_) => "ok"
+        Err(cause) => cause.describe()
+
+[[test_helper]]
+fn ordinary(store: @&ObjectStore, prototype: Option<Handle>) -> Handle
+    match store.create_ordinary(prototype)
+        Ok(h) => h
+        Err(_) =>
+            assert false, "an ordinary object is created"
+            Handle.new(0, 0)
+
+# An accessor descriptor with `getter` and `setter` and every flag absent.
+fn accessor_only(getter: Option<Handle>, setter: Option<Handle>) -> PropertyDescriptor
+    var desc: PropertyDescriptor = PropertyDescriptor.empty()
+    desc.getter = Some(getter)
+    desc.setter = Some(setter)
+    desc
+
+# The own property `id` of `target`; fails the calling test when absent.
+[[test_helper]]
+fn own(store: @ObjectStore, target: Handle, id: i64) -> PropertySlot
+    match store.own(target, PropertyKey.string(id))
+        Ok(found) =>
+            match found
+                Some(property) => property
+                None =>
+                    assert false, "the property is owned"
+                    PropertySlot { content: PropertyContent.Data(Value.from_undefined()),
+                                   attributes: attributes_data() }
+        Err(_) =>
+            assert false, "own reads"
+            PropertySlot { content: PropertyContent.Data(Value.from_undefined()),
+                           attributes: attributes_data() }
+
+# The getter of an accessor property; fails the calling test for data.
+[[test_helper]]
+fn pair_of(property: PropertySlot) -> AccessorPair
+    match property.content
+        PropertyContent.Accessor(pair) => pair
+        PropertyContent.Data(_) =>
+            assert false, "the property is an accessor"
+            AccessorPair { getter: None, setter: None }
+
+# The number a data property holds; fails the calling test otherwise.
+[[test_helper]]
+fn data_number(property: PropertySlot) -> f64
+    match property.content
+        PropertyContent.Data(value) =>
+            match value.as_number()
+                Some(n) => n
+                None =>
+                    assert false, "the value is a number"
+                    0.0
+        PropertyContent.Accessor(_) =>
+            assert false, "the property is data"
+            0.0
+
+[[test_helper]]
+fn define(store: @&ObjectStore, target: Handle, id: i64, desc: PropertyDescriptor)
+    match store.define_own(target, PropertyKey.string(id), desc)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the descriptor applies"
+
+# Object.defineProperty({}, "x", {get: g}) -> {get: g, set: undefined,
+# enumerable: false, configurable: false}; o.x calls g.
+[[test]]
+fn test_define_own_creates_an_accessor_with_false_defaults() -> i32
+    var store: ObjectStore = object_store_new()
+    let target: Handle = ordinary(@&store, None)
+    let getter: Handle = ordinary(@&store, None)
+    var desc: PropertyDescriptor = PropertyDescriptor.empty()
+    desc.getter = Some(Some(getter))
+    define(@&store, target, X, desc)
+    let property: PropertySlot = own(@store, target, X)
+    assert pair_of(property).getter.is_some(), "the getter is stored"
+    assert pair_of(property).setter.is_none(), "an absent set is undefined"
+    assert not property.attributes.enumerable, "enumerable defaults to false"
+    assert not property.attributes.configurable, "configurable defaults to false"
+    assert not store.is_dictionary(target).unwrap(), "a new accessor stays in the fast store"
+    match store.lookup(target, PropertyKey.string(X))
+        Ok(read) =>
+            match read
+                PropertyRead.Getter(found) =>
+                    assert found.index() == getter.index(), "the getter"
+                PropertyRead.Value(_) =>
+                    assert false, "an accessor read is a call"
+        Err(_) =>
+            assert false, "lookup reads"
+    assert outcome(
+            store.set(target, PropertyKey.string(X), Value.from_number(1.0))
+        ).eq(ObjectError.NoSetter.describe()), "no setter"
+    match store.get(target, PropertyKey.string(X))
+        Ok(_) =>
+            assert false, "get cannot call a getter"
+        Err(cause) =>
+            assert cause.describe().eq(ObjectError.NeedsCall.describe()), "NeedsCall"
+    0
+
+# Object.defineProperty({}, "x", {set: s}).x === undefined
+[[test]]
+fn test_an_accessor_without_a_getter_reads_undefined() -> i32
+    var store: ObjectStore = object_store_new()
+    let target: Handle = ordinary(@&store, None)
+    let setter: Handle = ordinary(@&store, None)
+    define(@&store, target, X, accessor_only(None, Some(setter)))
+    match store.get(target, PropertyKey.string(X))
+        Ok(found) =>
+            assert found.tag == ValueTag.Undefined, "undefined"
+        Err(_) =>
+            assert false, "an accessor without a getter reads"
+    0
+
+# var p = {set x(v) {}}; var o = Object.create(p); o.x = 1 calls the setter
+# with o, and o gets no own x.
+[[test]]
+fn test_put_finds_an_inherited_setter_and_adds_no_own_property() -> i32
+    var store: ObjectStore = object_store_new()
+    let proto: Handle = ordinary(@&store, None)
+    let setter: Handle = ordinary(@&store, None)
+    define(@&store, proto, X, accessor_only(None, Some(setter)))
+    let child: Handle = ordinary(@&store, Some(proto))
+    match store.put(child, PropertyKey.string(X), Value.from_number(1.0))
+        Ok(write) =>
+            match write
+                PropertyWrite.Setter(found) =>
+                    assert found.index() == setter.index(), "the setter"
+                PropertyWrite.Stored =>
+                    assert false, "a setter is called, not shadowed"
+        Err(_) =>
+            assert false, "put reads"
+    assert not store.has_own(child, PropertyKey.string(X)).unwrap(), "no own property"
+    assert outcome(
+            store.set(child, PropertyKey.string(X), Value.from_number(1.0))
+        ).eq(ObjectError.NeedsCall.describe()), "set cannot call"
+    0
+
+# "use strict"; var p = Object.defineProperty({}, "x", {value: 1});
+# Object.create(p).x = 2 throws TypeError; a writable one is shadowed.
+[[test]]
+fn test_put_respects_an_inherited_data_property() -> i32
+    var store: ObjectStore = object_store_new()
+    let proto: Handle = ordinary(@&store, None)
+    var read_only: PropertyDescriptor = PropertyDescriptor.empty()
+    read_only.value = Some(Value.from_number(1.0))
+    define(@&store, proto, X, read_only)
+    define(@&store, proto, Y, PropertyDescriptor.data(Value.from_number(1.0), attributes_data()))
+    let child: Handle = ordinary(@&store, Some(proto))
+    assert outcome(
+            store.set(child, PropertyKey.string(X), Value.from_number(2.0))
+        ).eq(ObjectError.NotWritable.describe()), "inherited read-only"
+    assert not store.has_own(child, PropertyKey.string(X)).unwrap(), "nothing shadowed"
+    assert outcome(
+            store.set(child, PropertyKey.string(Y), Value.from_number(2.0))
+        ).eq("ok"), "writable is shadowed"
+    assert data_number(own(@store, child, Y)) == 2.0, "the child's own value"
+    assert data_number(own(@store, proto, Y)) == 1.0, "the prototype keeps its value"
+    0
+
+# var o = Object.defineProperty({}, "x", {value: 1}); redefining x with
+# {value: 1} succeeds; {value: 2}, {writable: true}, {configurable: true},
+# {enumerable: true} and {get: f} each throw TypeError.
+[[test]]
+fn test_a_frozen_data_property_takes_only_a_no_op_redefine() -> i32
+    var store: ObjectStore = object_store_new()
+    let target: Handle = ordinary(@&store, None)
+    let key: PropertyKey = PropertyKey.string(X)
+    var fixed: PropertyDescriptor = PropertyDescriptor.empty()
+    fixed.value = Some(Value.from_number(1.0))
+    define(@&store, target, X, fixed)
+    let refused: StrView = ObjectError.NotConfigurable.describe()
+    assert outcome(store.define_own(target, key, fixed)).eq("ok"), "the same value"
+    var other: PropertyDescriptor = PropertyDescriptor.empty()
+    other.value = Some(Value.from_number(2.0))
+    assert outcome(store.define_own(target, key, other)).eq(refused), "another value"
+    var writable: PropertyDescriptor = PropertyDescriptor.empty()
+    writable.writable = Some(true)
+    assert outcome(store.define_own(target, key, writable)).eq(refused), "writable"
+    var configurable: PropertyDescriptor = PropertyDescriptor.empty()
+    configurable.configurable = Some(true)
+    assert outcome(store.define_own(target, key, configurable)).eq(refused), "configurable"
+    var enumerable: PropertyDescriptor = PropertyDescriptor.empty()
+    enumerable.enumerable = Some(true)
+    assert outcome(store.define_own(target, key, enumerable)).eq(refused), "enumerable"
+    let getter: Handle = ordinary(@&store, None)
+    assert outcome(
+            store.define_own(target, key, accessor_only(Some(getter), None))
+        ).eq(refused), "to accessor"
+    assert data_number(own(@store, target, X)) == 1.0, "the value is unchanged"
+    0
+
+# var o = Object.defineProperty({}, "x", {value: 1, writable: true});
+# {value: 2} then {writable: false} both succeed on the non-configurable x.
+[[test]]
+fn test_a_writable_non_configurable_property_may_change_value_and_lock() -> i32
+    var store: ObjectStore = object_store_new()
+    let target: Handle = ordinary(@&store, None)
+    let key: PropertyKey = PropertyKey.string(X)
+    var open: PropertyDescriptor = PropertyDescriptor.empty()
+    open.value = Some(Value.from_number(1.0))
+    open.writable = Some(true)
+    define(@&store, target, X, open)
+    var next: PropertyDescriptor = PropertyDescriptor.empty()
+    next.value = Some(Value.from_number(2.0))
+    assert outcome(store.define_own(target, key, next)).eq("ok"), "a new value"
+    var lock: PropertyDescriptor = PropertyDescriptor.empty()
+    lock.writable = Some(false)
+    assert outcome(store.define_own(target, key, lock)).eq("ok"), "writable to false"
+    let property: PropertySlot = own(@store, target, X)
+    assert data_number(property) == 2.0, "the new value"
+    assert not property.attributes.writable, "now read-only"
+    0
+
+# var o = Object.defineProperty({}, "x", {get: f}); {get: f} succeeds,
+# {get: g} and {set: g} throw TypeError.
+[[test]]
+fn test_a_non_configurable_accessor_keeps_its_functions() -> i32
+    var store: ObjectStore = object_store_new()
+    let target: Handle = ordinary(@&store, None)
+    let key: PropertyKey = PropertyKey.string(X)
+    let f: Handle = ordinary(@&store, None)
+    let g: Handle = ordinary(@&store, None)
+    var same: PropertyDescriptor = PropertyDescriptor.empty()
+    same.getter = Some(Some(f))
+    define(@&store, target, X, same)
+    let refused: StrView = ObjectError.NotConfigurable.describe()
+    assert outcome(store.define_own(target, key, same)).eq("ok"), "the same getter"
+    var other: PropertyDescriptor = PropertyDescriptor.empty()
+    other.getter = Some(Some(g))
+    assert outcome(store.define_own(target, key, other)).eq(refused), "another getter"
+    var setter: PropertyDescriptor = PropertyDescriptor.empty()
+    setter.setter = Some(Some(g))
+    assert outcome(store.define_own(target, key, setter)).eq(refused), "a setter"
+    var to_data: PropertyDescriptor = PropertyDescriptor.empty()
+    to_data.value = Some(Value.from_number(1.0))
+    assert outcome(store.define_own(target, key, to_data)).eq(refused), "to data"
+    0
+
+# var o = {x: 1}; Object.defineProperty(o, "x", {get: f}) gives
+# {get: f, set: undefined, enumerable: true, configurable: true}; then
+# {value: 2} gives {value: 2, writable: false, enumerable: true, configurable: true}.
+[[test]]
+fn test_changing_kind_keeps_only_enumerable_and_configurable() -> i32
+    var store: ObjectStore = object_store_new()
+    let target: Handle = ordinary(@&store, None)
+    let key: PropertyKey = PropertyKey.string(X)
+    match store.set(target, key, Value.from_number(1.0))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "x is assigned"
+    let f: Handle = ordinary(@&store, None)
+    var getter: PropertyDescriptor = PropertyDescriptor.empty()
+    getter.getter = Some(Some(f))
+    define(@&store, target, X, getter)
+    let as_accessor: PropertySlot = own(@store, target, X)
+    assert pair_of(as_accessor).getter.is_some(), "now an accessor"
+    assert pair_of(as_accessor).setter.is_none(), "set is undefined"
+    assert as_accessor.attributes.enumerable, "enumerable kept"
+    assert as_accessor.attributes.configurable, "configurable kept"
+    var data: PropertyDescriptor = PropertyDescriptor.empty()
+    data.value = Some(Value.from_number(2.0))
+    define(@&store, target, X, data)
+    let as_data: PropertySlot = own(@store, target, X)
+    assert data_number(as_data) == 2.0, "the value"
+    assert not as_data.attributes.writable, "writable defaults to false"
+    assert as_data.attributes.enumerable, "enumerable kept again"
+    0
+
+# Object.defineProperty({x: 1}, "x", {enumerable: false}) keeps value 1 and
+# writable true.
+[[test]]
+fn test_a_generic_descriptor_changes_only_the_flags_it_has() -> i32
+    var store: ObjectStore = object_store_new()
+    let target: Handle = ordinary(@&store, None)
+    match store.set(target, PropertyKey.string(X), Value.from_number(1.0))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "x is assigned"
+    var hide: PropertyDescriptor = PropertyDescriptor.empty()
+    hide.enumerable = Some(false)
+    assert hide.is_generic(), "a flags-only descriptor is generic"
+    define(@&store, target, X, hide)
+    let property: PropertySlot = own(@store, target, X)
+    assert data_number(property) == 1.0, "the value is kept"
+    assert property.attributes.writable, "writable is kept"
+    assert not property.attributes.enumerable, "enumerable changed"
+    0
+
+# Object.defineProperty(Object.preventExtensions({}), "x", {get: f}) throws.
+[[test]]
+fn test_a_non_extensible_object_refuses_a_new_accessor() -> i32
+    var store: ObjectStore = object_store_new()
+    let target: Handle = ordinary(@&store, None)
+    let f: Handle = ordinary(@&store, None)
+    match store.set_extensible(target, false)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the object is sealed off"
+    let result: Result<(), ObjectError> = store.define_own(target, PropertyKey.string(X),
+                                                           accessor_only(Some(f), None))
+    assert outcome(result).eq(ObjectError.NotExtensible.describe()), "NotExtensible"
+    0
+
+# An element holds only a plain writable value until the indexed store
+# carries attributes.
+[[test]]
+fn test_an_element_accessor_is_refused() -> i32
+    var store: ObjectStore = object_store_new()
+    let target: Handle = ordinary(@&store, None)
+    let f: Handle = ordinary(@&store, None)
+    let refused: StrView = ObjectError.ElementAttributes.describe()
+    assert outcome(
+            store.define_own(target, PropertyKey.index(0), accessor_only(Some(f), None))
+        ).eq(refused), "an accessor element"
+    let fixed: Attributes = Attributes { enumerable: true, writable: false, configurable: true }
+    let one: Value = Value.from_number(1.0)
+    assert outcome(
+            store.define_own(target, PropertyKey.index(0), PropertyDescriptor.data(one, fixed))
+        ).eq(refused), "a read-only element"
+    let plain: PropertyDescriptor = PropertyDescriptor.data(one, attributes_data())
+    let plain_outcome: StrView = outcome(store.define_own(target, PropertyKey.index(0), plain))
+    assert plain_outcome.eq("ok"), "a plain element"
+    0
+
+# A prototype change rebuilds the fast store; an accessor survives as one.
+[[test]]
+fn test_changing_the_prototype_keeps_an_accessor() -> i32
+    var store: ObjectStore = object_store_new()
+    let target: Handle = ordinary(@&store, None)
+    let proto: Handle = ordinary(@&store, None)
+    let f: Handle = ordinary(@&store, None)
+    let pair: AccessorPair = AccessorPair { getter: Some(f), setter: None }
+    define(@&store, target, X, PropertyDescriptor.accessor(pair, attributes_accessor(true, true)))
+    match store.set_prototype(target, Some(proto))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the prototype changes"
+    assert pair_of(own(@store, target, X)).getter.is_some(), "still an accessor"
+    0
+
+# --- the Object builtins ---
+
+[[test_helper]]
+fn realm() -> Intrinsics
+    var intrinsics: Intrinsics = intrinsics_new(1_048_576, 4096)
+    match install(@&intrinsics)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the realm's intrinsics install"
+    intrinsics
+
+[[test_helper]]
+fn name(i: @&Intrinsics, text: StrView) -> Value
+    match i.string_value(text)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the realm stores the text"
+            Value.from_undefined()
+
+[[test_helper]]
+fn key(i: @&Intrinsics, text: StrView) -> PropertyKey
+    match i.name_id(text)
+        Ok(id) => PropertyKey.string(id)
+        Err(_) =>
+            assert false, "the name interns"
+            PropertyKey.string(0)
+
+[[test_helper]]
+fn new_object(i: @&Intrinsics) -> Handle
+    match i.new_object()
+        Ok(h) => h
+        Err(_) =>
+            assert false, "an object is created"
+            Handle.new(0, 0)
+
+[[test_helper]]
+fn function(i: @&Intrinsics) -> Value
+    match i.define_function("f", 0, false)
+        Ok(h) => Value.from_object(h)
+        Err(_) =>
+            assert false, "a function is created"
+            Value.from_undefined()
+
+[[test_helper]]
+fn put(i: @&Intrinsics, target: Handle, field: StrView, value: Value)
+    let field_key: PropertyKey = key(i, field)
+    match i.object_set(target, field_key, value)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the field is stored"
+
+# The own field `field` of `target`, or None.
+[[test_helper]]
+fn field(i: @&Intrinsics, target: Value, text: StrView) -> Option<Value>
+    let field_key: PropertyKey = key(i, text)
+    match i.object_own_property(target.payload, field_key)
+        Ok(found) =>
+            match found
+                Some(property) =>
+                    match property.content
+                        PropertyContent.Data(value) => Some(value)
+                        PropertyContent.Accessor(_) => None
+                None => None
+        Err(_) =>
+            assert false, "the field reads"
+            None
+
+# The descriptor ToPropertyDescriptor refuses, as its description.
+fn refusal(result: Result<PropertyDescriptor, BuiltinError>) -> StrView
+    match result
+        Ok(_) => "ok"
+        Err(cause) =>
+            match cause
+                BuiltinError.BadDescriptor => "bad"
+                BuiltinError.NotCallable => "not callable"
+                BuiltinError.MixedDescriptor => "mixed"
+                _ => "other"
+
+# Object.defineProperty(o, "x", 1), ({get: 5}) and ({get: f, value: 1}) each
+# throw TypeError; ({set: undefined}) is an accessor descriptor.
+[[test]]
+fn test_to_property_descriptor_refuses_malformed_descriptors() -> i32
+    var i: Intrinsics = realm()
+    assert refusal(to_property_descriptor(@&i, Value.from_number(1.0))).eq("bad"), "a number"
+    let five: Handle = new_object(@&i)
+    put(@&i, five, "get", Value.from_number(5.0))
+    let five_refused: StrView = refusal(to_property_descriptor(@&i, Value.from_object(five)))
+    assert five_refused.eq("not callable"), "get: 5"
+    let mixed: Handle = new_object(@&i)
+    let getter: Value = function(@&i)
+    put(@&i, mixed, "get", getter)
+    put(@&i, mixed, "value", Value.from_number(1.0))
+    let mixed_refused: StrView = refusal(to_property_descriptor(@&i, Value.from_object(mixed)))
+    assert mixed_refused.eq("mixed"), "get and value"
+    let unset: Handle = new_object(@&i)
+    put(@&i, unset, "set", Value.from_undefined())
+    match to_property_descriptor(@&i, Value.from_object(unset))
+        Ok(desc) =>
+            assert desc.is_accessor(), "set: undefined makes an accessor descriptor"
+            assert desc.setter.is_some(), "the set field is present"
+        Err(_) =>
+            assert false, "set: undefined is valid"
+    0
+
+# "x" in Object.create({x: 1}) is true; "y" in it is false.
+[[test]]
+fn test_object_has_follows_the_prototype_chain() -> i32
+    var i: Intrinsics = realm()
+    let base: Handle = new_object(@&i)
+    put(@&i, base, "x", Value.from_number(1.0))
+    let derived: Handle = match i.new_object_with(Some(base))
+        Ok(h) => h
+        Err(_) => return 1
+    let x: PropertyKey = key(@&i, "x")
+    let y: PropertyKey = key(@&i, "y")
+    assert i.object_has(derived, x).unwrap(), "an inherited x"
+    assert not i.object_has(derived, y).unwrap(), "no y anywhere"
+    0
+
+# Object.defineProperty({}, "x", Object.create({enumerable: true})) makes
+# an enumerable x: a descriptor's fields may be inherited.
+[[test]]
+fn test_to_property_descriptor_reads_inherited_fields() -> i32
+    var i: Intrinsics = realm()
+    let base: Handle = new_object(@&i)
+    put(@&i, base, "enumerable", Value.from_bool(true))
+    let derived: Handle = match i.new_object_with(Some(base))
+        Ok(h) => h
+        Err(_) => return 1
+    match to_property_descriptor(@&i, Value.from_object(derived))
+        Ok(desc) =>
+            assert desc.enumerable.unwrap_or(false), "the inherited flag"
+        Err(_) =>
+            assert false, "the descriptor reads"
+    0
+
+# Object.getOwnPropertyDescriptor(Object.defineProperty({}, "x", {get: f}), "x")
+# is {get: f, set: undefined, enumerable: false, configurable: false}.
+[[test]]
+fn test_define_property_then_get_own_property_descriptor_round_trips_an_accessor() -> i32
+    var i: Intrinsics = realm()
+    let target: Value = Value.from_object(new_object(@&i))
+    let f: Value = function(@&i)
+    let descriptor: Handle = new_object(@&i)
+    put(@&i, descriptor, "get", f)
+    let x_name: Value = name(@&i, "x")
+    match object_define_property(@&i, target, x_name, Value.from_object(descriptor))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "defineProperty accepts a getter"
+    let read: Value = match object_get_own_property_descriptor(@&i, target, x_name)
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the descriptor reads"
+            return 1
+    assert read.tag == ValueTag.Object, "an object"
+    match field(@&i, read, "get")
+        Some(got) =>
+            assert got.payload.index() == f.payload.index(), "get is f"
+        None =>
+            assert false, "a get field"
+    match field(@&i, read, "set")
+        Some(got) =>
+            assert got.tag == ValueTag.Undefined, "set is undefined"
+        None =>
+            assert false, "a set field"
+    assert field(@&i, read, "value").is_none(), "no value field"
+    assert field(@&i, read, "writable").is_none(), "no writable field"
+    match field(@&i, read, "configurable")
+        Some(got) =>
+            assert not got.as_bool().unwrap_or(true), "configurable false"
+        None =>
+            assert false, "a configurable field"
+    0
+
+# Object.getOwnPropertyDescriptor({}, "x") is undefined;
+# Object.getOwnPropertyDescriptor(null, "x") throws TypeError.
+[[test]]
+fn test_get_own_property_descriptor_of_nothing() -> i32
+    var i: Intrinsics = realm()
+    let target: Value = Value.from_object(new_object(@&i))
+    let x_name: Value = name(@&i, "x")
+    match object_get_own_property_descriptor(@&i, target, x_name)
+        Ok(found) =>
+            assert found.tag == ValueTag.Undefined, "undefined"
+        Err(_) =>
+            assert false, "an absent key reads"
+    match object_get_own_property_descriptor(@&i, Value.from_null(), x_name)
+        Ok(_) =>
+            assert false, "null has no properties"
+        Err(_) => pass
+    0
+
+# Object.defineProperties(o, {a: {value: 1}, b: {get: 5}}) throws and o has
+# no a: every descriptor is checked before the first is applied.
+[[test]]
+fn test_define_properties_is_all_or_nothing() -> i32
+    var i: Intrinsics = realm()
+    let target: Handle = new_object(@&i)
+    let good: Handle = new_object(@&i)
+    put(@&i, good, "value", Value.from_number(1.0))
+    let bad: Handle = new_object(@&i)
+    put(@&i, bad, "get", Value.from_number(5.0))
+    let props: Handle = new_object(@&i)
+    put(@&i, props, "a", Value.from_object(good))
+    put(@&i, props, "b", Value.from_object(bad))
+    match object_define_properties(@&i, Value.from_object(target), Value.from_object(props))
+        Ok(_) =>
+            assert false, "a bad descriptor throws"
+        Err(_) => pass
+    assert not i.object_has_own(target, key(@&i, "a")).unwrap(), "nothing defined"
+    let fine: Handle = new_object(@&i)
+    put(@&i, fine, "a", Value.from_object(good))
+    match object_define_properties(@&i, Value.from_object(target), Value.from_object(fine))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a good descriptor applies"
+    assert i.object_has_own(target, key(@&i, "a")).unwrap(), "a is defined"
+    0
+
+# Object.getOwnPropertyDescriptors({a: 1}).a is {value: 1, writable: true,
+# enumerable: true, configurable: true}.
+[[test]]
+fn test_get_own_property_descriptors_maps_every_key() -> i32
+    var i: Intrinsics = realm()
+    let source: Handle = new_object(@&i)
+    put(@&i, source, "a", Value.from_number(1.0))
+    let all: Value = match object_get_own_property_descriptors(@&i, Value.from_object(source))
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the descriptors read"
+            return 1
+    let entry: Value = match field(@&i, all, "a")
+        Some(found) => found
+        None =>
+            assert false, "a has a descriptor"
+            return 1
+    match field(@&i, entry, "value")
+        Some(got) =>
+            assert got.as_number().unwrap_or(0.0) == 1.0, "value 1"
+        None =>
+            assert false, "a value field"
+    match field(@&i, entry, "writable")
+        Some(got) =>
+            assert got.as_bool().unwrap_or(false), "writable true"
+        None =>
+            assert false, "a writable field"
+    0
+
+# var o = Object.defineProperty({}, "s", {value: "ab"}); redefining s with
+# {value: "a" + "b"} succeeds: SameValue compares the text.
+[[test]]
+fn test_a_read_only_string_redefines_with_equal_text() -> i32
+    var i: Intrinsics = realm()
+    let target: Handle = new_object(@&i)
+    var first: PropertyDescriptor = PropertyDescriptor.empty()
+    first.value = Some(name(@&i, "ab"))
+    let s: PropertyKey = key(@&i, "s")
+    match i.object_define_own(target, s, first)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "s is defined"
+    var again: PropertyDescriptor = PropertyDescriptor.empty()
+    again.value = Some(name(@&i, "ab"))
+    match i.object_define_own(target, s, again)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "equal text is the same value"
+    var other: PropertyDescriptor = PropertyDescriptor.empty()
+    other.value = Some(name(@&i, "ba"))
+    match i.object_define_own(target, s, other)
+        Ok(_) =>
+            assert false, "other text is refused"
+        Err(_) => pass
+    0
+
+# var o = Object.defineProperty({}, "x", {get: f, configurable: true,
+# enumerable: true}); Object.freeze(o) leaves {get: f, set: undefined,
+# enumerable: true, configurable: false}, and Object.isFrozen(o) is true.
+[[test]]
+fn test_freeze_locks_an_accessor_without_calling_it() -> i32
+    var i: Intrinsics = realm()
+    let target: Handle = new_object(@&i)
+    let f: Value = function(@&i)
+    let pair: AccessorPair = AccessorPair { getter: Some(f.payload), setter: None }
+    let x: PropertyKey = key(@&i, "x")
+    let flags: Attributes = attributes_accessor(true, true)
+    let open: PropertyDescriptor = PropertyDescriptor.accessor(pair, flags)
+    match i.object_define_own(target, x, open)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "x is defined"
+    match object_freeze(@&i, Value.from_object(target))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an object with a getter freezes"
+    match i.object_own_property(target, x)
+        Ok(found) =>
+            match found
+                Some(property) =>
+                    assert pair_of(property).getter.is_some(), "still the getter"
+                    assert property.attributes.enumerable, "enumerable kept"
+                    assert not property.attributes.configurable, "no longer configurable"
+                None =>
+                    assert false, "x is still owned"
+        Err(_) =>
+            assert false, "x reads"
+    match object_is_frozen(@&i, Value.from_object(target))
+        Ok(frozen) =>
+            assert frozen, "the object is frozen"
+        Err(_) =>
+            assert false, "isFrozen reads"
+    0

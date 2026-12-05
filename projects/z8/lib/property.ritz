@@ -1,0 +1,213 @@
+# property: one own property of a z8 object and the descriptors that define
+# it (ECMA-262 §6.2.6).
+#
+# A property is a data slot (a value) or an accessor slot (a getter and a
+# setter), with its attributes. A descriptor is the partial form
+# Object.defineProperty takes; `accepts` and `apply_to` are the two halves of
+# ValidateAndApplyPropertyDescriptor (§10.1.6.3) that do not touch the store.
+
+import lib.shape { Attributes, SlotKind, attributes_accessor }
+import lib.value { Handle, Value, ValueTag }
+import ritzlib.float { float_bits }
+import ritzlib.option { Option }
+
+# The functions an accessor property calls; None where it has none.
+pub struct AccessorPair
+    getter: Option<Handle>
+    setter: Option<Handle>
+
+# What one property holds: a value, or an accessor's functions.
+pub enum PropertyContent
+    Data(Value)
+    Accessor(AccessorPair)
+
+impl PropertyContent
+    # The shape-level kind of this content.
+    pub fn kind(self: @PropertyContent) -> SlotKind
+        match self
+            PropertyContent.Data(_) => SlotKind.Data
+            PropertyContent.Accessor(_) => SlotKind.Accessor
+
+# One own property: what it holds and its attributes. A dictionary stores it
+# whole; a fast object splits it between its slots and its shape.
+pub struct PropertySlot
+    content: PropertyContent
+    attributes: Attributes
+
+# A property descriptor: each field absent or present. A getter or setter
+# field is `Some(None)` for an explicit `undefined`. It is a data descriptor
+# when `value` or `writable` is present, an accessor descriptor when `getter`
+# or `setter` is, and generic otherwise; ToPropertyDescriptor never builds one
+# that is both.
+pub struct PropertyDescriptor
+    value: Option<Value>
+    writable: Option<bool>
+    getter: Option<Option<Handle>>
+    setter: Option<Option<Handle>>
+    enumerable: Option<bool>
+    configurable: Option<bool>
+
+# SameValue for what a property can see of a value: numbers by §7.2.11,
+# every heap value by handle. Two equal strings in different handles differ
+# here; a realm that compares text normalises the value first.
+fn same_value_by_handle(a: Value, b: Value) -> bool
+    if a.tag != b.tag
+        return false
+    match a.tag
+        ValueTag.Undefined => true
+        ValueTag.Null => true
+        ValueTag.Boolean => a.number == b.number
+        ValueTag.Number =>
+            if a.number != a.number and b.number != b.number
+                return true
+            if a.number == 0.0 and b.number == 0.0
+                return float_bits(a.number) == float_bits(b.number)
+            a.number == b.number
+        ValueTag.String => a.payload.index() == b.payload.index()
+        ValueTag.Symbol => a.payload.index() == b.payload.index()
+        ValueTag.BigInt => a.payload.index() == b.payload.index()
+        ValueTag.Object => a.payload.index() == b.payload.index()
+
+# True when two optional functions name the same one, or both none.
+fn same_function(a: Option<Handle>, b: Option<Handle>) -> bool
+    match a
+        Some(first) =>
+            match b
+                Some(second) => first.index() == second.index()
+                None => false
+        None => b.is_none()
+
+# True when `field`, if present, names the same function as `held`.
+fn keeps_function(field: Option<Option<Handle>>, held: Option<Handle>) -> bool
+    match field
+        Some(given) => same_function(given, held)
+        None => true
+
+impl PropertySlot
+    # A property holding `content` with `attributes`.
+    pub fn new(content: PropertyContent, attributes: Attributes) -> PropertySlot
+        PropertySlot { content: content, attributes: attributes }
+
+    # The complete descriptor of this property.
+    pub fn descriptor(self: @PropertySlot) -> PropertyDescriptor
+        match self.content
+            PropertyContent.Data(value) => PropertyDescriptor.data(value, self.attributes)
+            PropertyContent.Accessor(pair) => PropertyDescriptor.accessor(pair, self.attributes)
+
+    # True when `desc` may be applied over this property while it is not
+    # configurable (§10.1.6.3 step 5): it makes nothing configurable, flips
+    # no enumerable, keeps the kind, and changes a function or a read-only
+    # value only to the same one.
+    pub fn accepts(self: @PropertySlot, desc: @PropertyDescriptor) -> bool
+        if desc.configurable.unwrap_or(false)
+            return false
+        if desc.enumerable.unwrap_or(self.attributes.enumerable) != self.attributes.enumerable
+            return false
+        match self.content
+            PropertyContent.Accessor(pair) =>
+                not desc.is_data() and keeps_function(desc.getter, pair.getter) and
+                    keeps_function(desc.setter, pair.setter)
+            PropertyContent.Data(value) =>
+                if desc.is_accessor()
+                    return false
+                if self.attributes.writable
+                    return true
+                if desc.writable.unwrap_or(false)
+                    return false
+                match desc.value
+                    Some(next) => same_value_by_handle(next, value)
+                    None => true
+
+impl PropertyDescriptor
+    # The descriptor with no fields.
+    pub fn empty() -> PropertyDescriptor
+        PropertyDescriptor {
+            value: None,
+            writable: None,
+            getter: None,
+            setter: None,
+            enumerable: None,
+            configurable: None
+        }
+
+    # The complete data descriptor for `value` with `attributes`.
+    pub fn data(value: Value, attributes: Attributes) -> PropertyDescriptor
+        PropertyDescriptor {
+            value: Some(value),
+            writable: Some(attributes.writable),
+            getter: None,
+            setter: None,
+            enumerable: Some(attributes.enumerable),
+            configurable: Some(attributes.configurable)
+        }
+
+    # The complete accessor descriptor for `pair` with `attributes`.
+    pub fn accessor(pair: AccessorPair, attributes: Attributes) -> PropertyDescriptor
+        PropertyDescriptor {
+            value: None,
+            writable: None,
+            getter: Some(pair.getter),
+            setter: Some(pair.setter),
+            enumerable: Some(attributes.enumerable),
+            configurable: Some(attributes.configurable)
+        }
+
+    # IsAccessorDescriptor: a getter or a setter field is present.
+    pub fn is_accessor(self: @PropertyDescriptor) -> bool
+        self.getter.is_some() or self.setter.is_some()
+
+    # IsDataDescriptor: a value or a writable field is present.
+    pub fn is_data(self: @PropertyDescriptor) -> bool
+        self.value.is_some() or self.writable.is_some()
+
+    # IsGenericDescriptor: neither a data nor an accessor descriptor.
+    pub fn is_generic(self: @PropertyDescriptor) -> bool
+        not self.is_accessor() and not self.is_data()
+
+    # The property this descriptor makes of `current`, or of nothing when
+    # `current` is None: present fields replace, absent ones keep what was
+    # there or default to undefined and false. A change between data and
+    # accessor keeps only the enumerable and configurable attributes.
+    pub fn apply_to(self: @PropertyDescriptor, current: Option<PropertySlot>) -> PropertySlot
+        var kept: PropertySlot = PropertySlot.new(PropertyContent.Data(Value.from_undefined()),
+            Attributes { enumerable: false, writable: false, configurable: false })
+        match current
+            Some(existing) => kept = existing
+            None => pass
+        let enumerable: bool = self.enumerable.unwrap_or(kept.attributes.enumerable)
+        let configurable: bool = self.configurable.unwrap_or(kept.attributes.configurable)
+        match kept.content
+            PropertyContent.Accessor(pair) =>
+                if self.is_data()
+                    return self.as_new_data(enumerable, configurable)
+                PropertySlot.new(PropertyContent.Accessor(self.functions_over(pair)),
+                                 attributes_accessor(enumerable, configurable))
+            PropertyContent.Data(value) =>
+                if self.is_accessor()
+                    let none: AccessorPair = AccessorPair { getter: None, setter: None }
+                    return PropertySlot.new(PropertyContent.Accessor(self.functions_over(none)),
+                                            attributes_accessor(enumerable, configurable))
+                let attributes: Attributes = Attributes {
+                    enumerable: enumerable,
+                    writable: self.writable.unwrap_or(kept.attributes.writable),
+                    configurable: configurable
+                }
+                PropertySlot.new(PropertyContent.Data(self.value.unwrap_or(value)), attributes)
+
+    # The data property this descriptor makes from nothing but the two flags.
+    fn as_new_data(self: @PropertyDescriptor, enumerable: bool,
+                   configurable: bool) -> PropertySlot
+        let attributes: Attributes = Attributes {
+            enumerable: enumerable,
+            writable: self.writable.unwrap_or(false),
+            configurable: configurable
+        }
+        PropertySlot.new(PropertyContent.Data(self.value.unwrap_or(Value.from_undefined())),
+                         attributes)
+
+    # `pair` with this descriptor's present getter and setter fields in place.
+    fn functions_over(self: @PropertyDescriptor, pair: AccessorPair) -> AccessorPair
+        AccessorPair {
+            getter: self.getter.unwrap_or(pair.getter),
+            setter: self.setter.unwrap_or(pair.setter)
+        }
