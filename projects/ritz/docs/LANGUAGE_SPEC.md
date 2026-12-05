@@ -3935,6 +3935,130 @@ fn main() -> i32
     0
 ```
 
+### 7.11 Trailing Child Blocks
+
+An expression statement may be followed by a block indented under it. The
+block builds a tree: each expression statement in it becomes a child of the
+node the statement made, by a call to the node's `add_child` method, in
+order. The node, with its children added, is the statement's value, so a
+function can end in one:
+
+```ritz
+# A node that counts its children and sums their weights.
+struct Box
+    weight: i64
+    kids: i64
+
+fn leaf(weight: i64) -> Box
+    Box { weight: weight, kids: 0 }
+
+impl Box
+    fn heavier(self: Box, extra: i64) -> Box
+        Box { weight: self.weight + extra, kids: self.kids }
+
+    fn add_child(self: @&Box, child: Box)
+        self.weight += child.weight
+        self.kids += 1
+
+fn shelf(n: i64, with_lid: bool) -> Box
+    leaf(1)
+        .heavier(10)
+        leaf(2)
+        leaf(0)
+            leaf(3)
+            leaf(4)
+        for i in 0..n
+            leaf(i)
+        if with_lid
+            leaf(100)
+
+fn main() -> i32
+    let s: Box = shelf(3, true)
+    (s.weight - 123 + s.kids - 6) as i32    # 11 + 2 + 7 + 0 + 1 + 2 + 100; six children
+```
+
+The rules:
+
+- **Leading `.` lines continue the node.** Lines that start with `.`, before
+  the first child, carry on the statement's call and method chain, so a
+  node's properties sit under its name. A block of only `.` lines adds no
+  children and needs no `add_child`: it is a chain written down the page.
+- **Each expression statement is a child.** That includes a `match` and a
+  one-line `if c then a else b`, each of which is one child; a child with a
+  block of its own is built first and then added whole.
+- **`if`, `for`, `while` and `loop` look inside.** The expression statements
+  of a block `if`'s branches and of a loop's body are children of the same
+  node, so a branch adds its children only when it is taken and a loop adds
+  one per pass.
+- **Other statements stay statements.** A `let`, `var`, assignment,
+  `return`, `break`, `continue` or `assert` in the block runs where it
+  stands. A name it binds is visible after the node's statement too: the
+  block is part of the enclosing one, not a scope of its own.
+- **Only an expression statement.** The block goes under a statement that is
+  an expression; under a `let` or an assignment an indented line is an error.
+
+It is shorthand for a `var` and the calls, with nothing allocated that the
+written-out form wouldn't allocate. `shelf` above is:
+
+```ritz
+struct Box
+    weight: i64
+    kids: i64
+
+fn leaf(weight: i64) -> Box
+    Box { weight: weight, kids: 0 }
+
+impl Box
+    fn heavier(self: Box, extra: i64) -> Box
+        Box { weight: self.weight + extra, kids: self.kids }
+
+    fn add_child(self: @&Box, child: Box)
+        self.weight += child.weight
+        self.kids += 1
+
+fn shelf(n: i64, with_lid: bool) -> Box
+    var node: Box = leaf(1).heavier(10)
+    node.add_child(leaf(2))
+    var inner: Box = leaf(0)
+    inner.add_child(leaf(3))
+    inner.add_child(leaf(4))
+    node.add_child(inner)
+    for i in 0..n
+        node.add_child(leaf(i))
+    if with_lid
+        node.add_child(leaf(100))
+    node
+
+fn main() -> i32
+    let s: Box = shelf(3, true)
+    (s.weight - 123 + s.kids - 6) as i32
+```
+
+There are no closures behind it and nothing is type-directed: any type with
+an `add_child(self: @&T, child: C)` method takes a child block (a UI node, an
+HTML or TOML builder, a test fixture), and an expression statement whose type
+is not `C` is refused at that call like any other argument. A `.` line after
+the first child is an error:
+
+```ritz expect-error="a `.` line continues the node only before its first child"
+struct Box
+    weight: i64
+
+impl Box
+    fn heavier(self: Box, extra: i64) -> Box
+        Box { weight: self.weight + extra }
+
+    fn add_child(self: @&Box, child: Box)
+        self.weight += child.weight
+
+fn main() -> i32
+    let b: Box = Box { weight: 1 }
+    b
+        Box { weight: 2 }
+        .heavier(3)
+    0
+```
+
 ---
 
 ## 8. Pattern Matching

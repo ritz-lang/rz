@@ -34,6 +34,7 @@ SOURCES = \
 	ast_expr_syntax \
 	ast_type_syntax \
 	ast_stmt_syntax \
+	child_block \
 	ast_query \
 	async_ast \
 	async_try \

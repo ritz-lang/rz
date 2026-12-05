@@ -428,6 +428,9 @@ class Block(Expr):
     """Block expression: sequence of statements, optional final expression."""
     stmts: List['Stmt']
     expr: Optional[Expr]  # trailing expression (value of block)
+    # A trailing child block's statements (§7.11): the parser splices them
+    # into the enclosing block, never leaving one in the tree.
+    child_splice: bool = field(default=False, compare=False, repr=False)
 
 
 @dataclass
@@ -705,6 +708,9 @@ class VarStmt(Stmt):
 class ExprStmt(Stmt):
     """Expression statement."""
     expr: Expr
+    # An `add_child` call a trailing child block made (§7.11): a child
+    # already, never wrapped as one again.
+    added_child: bool = field(default=False, compare=False, repr=False)
 
 
 @dataclass
