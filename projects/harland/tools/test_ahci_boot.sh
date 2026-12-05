@@ -71,9 +71,7 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
 done
 
 . "$SCRIPT_DIR/accel.sh"
-# OVMF fails to load BOOTX64.EFI from a usb-storage ESP about 1 boot in 3
-# under KVM, never under TCG (AGAST #5746).
-accel_tcg "OVMF loses the usb-storage boot entry under KVM (AGAST #5746)"
+accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-240}")
 
 # The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
