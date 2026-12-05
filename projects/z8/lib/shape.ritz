@@ -86,7 +86,14 @@ impl Eq for PropertyKey
     pub fn equals(self: @PropertyKey, other: @PropertyKey) -> bool
         self.kind == other.kind and self.id == other.id
 
-# A property's attributes, as a shape transition records them.
+# What a property slot holds: a value, or the getter and setter an accessor
+# calls. A cache may only read or write a Data slot in place.
+pub enum SlotKind: u8
+    Data = 0
+    Accessor = 1
+
+# A property's attributes, as a shape transition records them. An accessor's
+# `writable` is always false: it has no [[Writable]].
 pub struct Attributes
     enumerable: bool
     writable: bool
@@ -114,6 +121,11 @@ pub fn attributes_fixed() -> Attributes
 pub fn attributes_constant() -> Attributes
     Attributes { enumerable: false, writable: false, configurable: false }
 
+# The attributes an accessor property gets: `enumerable` and `configurable`
+# as given, never writable.
+pub fn attributes_accessor(enumerable: bool, configurable: bool) -> Attributes
+    Attributes { enumerable: enumerable, writable: false, configurable: configurable }
+
 # The attributes as the three bits a transition is keyed by.
 fn attribute_bits(attributes: Attributes) -> i64
     var bits: i64 = 0
@@ -130,6 +142,7 @@ fn attribute_bits(attributes: Attributes) -> i64
 pub struct Shape
     parent: Option<ShapeId>
     key: Option<PropertyKey>     # the property this transition adds; None at a root
+    kind: SlotKind
     attributes: Attributes
     offset: i64                  # the fast slot this property occupies; -1 at a root
     count: i64                   # fast properties in this chain
@@ -139,6 +152,10 @@ impl Shape
     # The property this transition adds; None at a root shape.
     pub fn key(self: @Shape) -> Option<PropertyKey>
         self.key
+
+    # Whether the property this transition adds is a data or an accessor slot.
+    pub fn kind(self: @Shape) -> SlotKind
+        self.kind
 
     # The attributes this transition records.
     pub fn attributes(self: @Shape) -> Attributes
@@ -167,6 +184,7 @@ struct TransitionKey
     base: i64
     kind: KeyKind
     key: i64
+    slot: SlotKind
     attributes: i64
 
 impl Hash for TransitionKey
@@ -174,12 +192,14 @@ impl Hash for TransitionKey
         var h: u64 = fnv1a_i64(seed, self.base)
         h = fnv1a_i64(h, self.kind as i64)
         h = fnv1a_i64(h, self.key)
+        h = fnv1a_i64(h, self.slot as i64)
         fnv1a_i64(h, self.attributes)
 
 impl Eq for TransitionKey
     pub fn equals(self: @TransitionKey, other: @TransitionKey) -> bool
         self.base == other.base and self.kind == other.kind and
-            self.key == other.key and self.attributes == other.attributes
+            self.key == other.key and self.slot == other.slot and
+            self.attributes == other.attributes
 
 # Every shape of one realm, the interned transitions between them, and the
 # validity cell a property cache compares before trusting a (shape, offset).
@@ -237,6 +257,7 @@ impl ShapeTable
         let root: Shape = Shape {
             parent: None,
             key: None,
+            kind: SlotKind.Data,
             attributes: attributes_data(),
             offset: -1,
             count: 0,
@@ -246,15 +267,24 @@ impl ShapeTable
         self.roots.insert(key, id)
         id
 
-    # The shape reached from `base` by adding `key` with `attributes`. The
-    # first caller creates and interns it; every later caller with equal
-    # (base, key, attributes) gets the same id. `base` must be a live id.
+    # The shape reached from `base` by adding the data property `key` with
+    # `attributes`. The first caller creates and interns it; every later
+    # caller with equal (base, key, attributes) gets the same id. `base` must
+    # be a live id.
     pub fn transition(self: @&ShapeTable, base: ShapeId, key: PropertyKey,
                       attributes: Attributes) -> ShapeId
+        self.extend(base, key, SlotKind.Data, attributes)
+
+    # The shape reached from `base` by adding `key` as a `kind` slot with
+    # `attributes`, interned as `transition` is: a data and an accessor
+    # property of one key are different edges.
+    pub fn extend(self: @&ShapeTable, base: ShapeId, key: PropertyKey, kind: SlotKind,
+                  attributes: Attributes) -> ShapeId
         let edge: TransitionKey = TransitionKey {
             base: base.index,
             kind: key.kind,
             key: key.id,
+            slot: kind,
             attributes: attribute_bits(attributes)
         }
         match self.transitions.get(edge)
@@ -265,6 +295,7 @@ impl ShapeTable
         let next: Shape = Shape {
             parent: Some(base),
             key: Some(key),
+            kind: kind,
             attributes: attributes,
             offset: parent.offset + 1,
             count: parent.count + 1,
@@ -289,6 +320,23 @@ impl ShapeTable
     pub fn offset_of(self: @ShapeTable, id: ShapeId, key: PropertyKey) -> Option<i64>
         match find_key(@self.shapes, id, key)
             Some(node) => Some(node.offset)
+            None => None
+
+    # The slot `key` occupies when it is a data property of `id`, or None
+    # when it is absent or an accessor. An inline cache fills from this, so
+    # it never reads or overwrites an accessor's getter and setter as a value.
+    pub fn data_offset_of(self: @ShapeTable, id: ShapeId, key: PropertyKey) -> Option<i64>
+        match find_key(@self.shapes, id, key)
+            Some(node) =>
+                match node.kind
+                    SlotKind.Data => Some(node.offset)
+                    SlotKind.Accessor => None
+            None => None
+
+    # Whether `key` is a data or an accessor slot of `id`, or None when absent.
+    pub fn kind_of(self: @ShapeTable, id: ShapeId, key: PropertyKey) -> Option<SlotKind>
+        match find_key(@self.shapes, id, key)
+            Some(node) => Some(node.kind)
             None => None
 
     # True when `key` is a fast property of `id`.

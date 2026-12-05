@@ -12,7 +12,8 @@ import ritzlib.string { String, string_new, string_with_cap }
 import ritzlib.strview { StrView }
 
 import lib.builtin { BuiltinError, Intrinsics }
-import lib.shape { Attributes, PropertyKey, attributes_constant }
+import lib.property { PropertyContent, PropertyDescriptor, PropertySlot }
+import lib.shape { PropertyKey }
 import lib.value { Handle, Value, ValueTag }
 
 # The Object constructor and its prototype object.
@@ -53,6 +54,9 @@ pub fn install_object(i: @&Intrinsics) -> Result<ObjectIntrinsics, BuiltinError>
     define_method(i, constructor, "isFrozen", 1)?
     define_method(i, constructor, "create", 2)?
     define_method(i, constructor, "defineProperty", 3)?
+    define_method(i, constructor, "defineProperties", 2)?
+    define_method(i, constructor, "getOwnPropertyDescriptor", 2)?
+    define_method(i, constructor, "getOwnPropertyDescriptors", 1)?
     define_method(i, constructor, "getPrototypeOf", 1)?
     Ok(ObjectIntrinsics { constructor: constructor, prototype: prototype })
 
@@ -118,19 +122,28 @@ pub fn object_assign(i: @&Intrinsics, target: Value,
 pub fn object_is(i: @Intrinsics, a: Value, b: Value) -> bool
     i.same_value(a, b)
 
-# Object.freeze(value): make every named property non-writable and stop the
-# object gaining properties. Element properties keep their attributes.
+# Object.freeze(value): make every named data property non-writable, every
+# named property non-configurable, and stop the object gaining properties.
+# An accessor keeps its functions. Element properties keep their attributes.
 pub fn object_freeze(i: @&Intrinsics, value: Value) -> Result<Value, BuiltinError>
     if value.tag != ValueTag.Object
         return Err(BuiltinError.NotObject)
     let handle: Handle = value.payload
     let keys: Vec<PropertyKey> = i.object_own_keys(handle)?
+    var data: PropertyDescriptor = PropertyDescriptor.empty()
+    data.writable = Some(false)
+    data.configurable = Some(false)
+    var accessor: PropertyDescriptor = PropertyDescriptor.empty()
+    accessor.configurable = Some(false)
     for at in 0..keys.len
         if keys[at].is_index()
             continue
-        let current: Value = i.object_get(handle, keys[at])?
-        let frozen: Attributes = attributes_constant()
-        i.object_define(handle, keys[at], current, frozen)?
+        match i.object_own_property(handle, keys[at])?
+            Some(property) =>
+                match property.content
+                    PropertyContent.Data(_) => i.object_define_own(handle, keys[at], data)?
+                    PropertyContent.Accessor(_) => i.object_define_own(handle, keys[at], accessor)?
+            None => pass
     i.object_set_extensible(handle, false)?
     Ok(value)
 
@@ -163,44 +176,148 @@ pub fn object_create(i: @&Intrinsics, prototype: Value) -> Result<Handle, Builti
         return i.new_object_with(Some(prototype.payload))
     Err(BuiltinError.NotObject)
 
-# The own `field` of the descriptor object, or None when it is absent.
+# The `field` of the descriptor object, own or inherited (HasProperty), or
+# None when it is absent.
 fn descriptor_field(i: @&Intrinsics, descriptor: Handle,
                     field: StrView) -> Result<Option<Value>, BuiltinError>
-    let id: i64 = i.name_id(field)?
-    let key: PropertyKey = PropertyKey.string(id)
-    if i.object_has_own(descriptor, key)?
+    let key: PropertyKey = PropertyKey.string(i.name_id(field)?)
+    if i.object_has(descriptor, key)?
         return Ok(Some(i.object_get(descriptor, key)?))
     Ok(None)
 
-# The boolean `field` of a descriptor, false when absent.
+# The boolean `field` of a descriptor (ToBoolean), or None when absent.
 fn descriptor_flag(i: @&Intrinsics, descriptor: Handle,
-                   field: StrView) -> Result<bool, BuiltinError>
+                   field: StrView) -> Result<Option<bool>, BuiltinError>
     match descriptor_field(i, descriptor, field)?
-        Some(found) => Ok(i.to_boolean(found))
-        None => Ok(false)
+        Some(found) => Ok(Some(i.to_boolean(found)))
+        None => Ok(None)
 
-# Object.defineProperty(target, key, descriptor): define one property with the
-# descriptor's attributes, defaulting each to false.
+# The `get` or `set` field of a descriptor: None when absent, Some(None) for
+# undefined, Some(Some(f)) for a function, and NotCallable for anything else.
+fn descriptor_function(i: @&Intrinsics, descriptor: Handle,
+                       field: StrView) -> Result<Option<Option<Handle>>, BuiltinError>
+    match descriptor_field(i, descriptor, field)?
+        Some(found) =>
+            if found.tag == ValueTag.Undefined
+                return Ok(Some(None))
+            if not i.is_function_value(found)
+                return Err(BuiltinError.NotCallable)
+            Ok(Some(Some(found.payload)))
+        None => Ok(None)
+
+# ToPropertyDescriptor (§6.2.6.5): BadDescriptor for a non-object,
+# NotCallable for a get or set that is not a function or undefined, and
+# MixedDescriptor for one with both get/set and value/writable. Each is a
+# TypeError in JavaScript.
+pub fn to_property_descriptor(i: @&Intrinsics,
+                              descriptor: Value) -> Result<PropertyDescriptor, BuiltinError>
+    if descriptor.tag != ValueTag.Object
+        return Err(BuiltinError.BadDescriptor)
+    let from: Handle = descriptor.payload
+    var desc: PropertyDescriptor = PropertyDescriptor.empty()
+    desc.enumerable = descriptor_flag(i, from, "enumerable")?
+    desc.configurable = descriptor_flag(i, from, "configurable")?
+    desc.value = descriptor_field(i, from, "value")?
+    desc.writable = descriptor_flag(i, from, "writable")?
+    desc.getter = descriptor_function(i, from, "get")?
+    desc.setter = descriptor_function(i, from, "set")?
+    if desc.is_accessor() and desc.is_data()
+        return Err(BuiltinError.MixedDescriptor)
+    Ok(desc)
+
+# A function field of a descriptor object: the function, or undefined.
+fn function_value(function: Option<Handle>) -> Value
+    match function
+        Some(handle) => Value.from_object(handle)
+        None => Value.from_undefined()
+
+# FromPropertyDescriptor (§6.2.6.4) for an existing property: a fresh object
+# with value and writable, or get and set, then enumerable and configurable.
+fn from_property_descriptor(i: @&Intrinsics,
+                                property: PropertySlot) -> Result<Value, BuiltinError>
+    let desc: PropertyDescriptor = property.descriptor()
+    let out: Handle = i.new_object()?
+    match desc.value
+        Some(value) => set_field(i, out, "value", value)?
+        None => pass
+    match desc.writable
+        Some(writable) => set_field(i, out, "writable", Value.from_bool(writable))?
+        None => pass
+    match desc.getter
+        Some(getter) => set_field(i, out, "get", function_value(getter))?
+        None => pass
+    match desc.setter
+        Some(setter) => set_field(i, out, "set", function_value(setter))?
+        None => pass
+    set_field(i, out, "enumerable", Value.from_bool(desc.enumerable.unwrap_or(false)))?
+    set_field(i, out, "configurable", Value.from_bool(desc.configurable.unwrap_or(false)))?
+    Ok(Value.from_object(out))
+
+# Store `value` as the plain data property `name` of a fresh object.
+fn set_field(i: @&Intrinsics, target: Handle, name: StrView,
+             value: Value) -> Result<(), BuiltinError>
+    i.object_set(target, PropertyKey.string(i.name_id(name)?), value)
+
+# Object.defineProperty(target, key, descriptor): [[DefineOwnProperty]] of
+# the descriptor on `target`; every refusal is a TypeError.
 pub fn object_define_property(i: @&Intrinsics, target: Value, key: Value,
                               descriptor: Value) -> Result<Value, BuiltinError>
     if target.tag != ValueTag.Object
         return Err(BuiltinError.NotObject)
-    if descriptor.tag != ValueTag.Object
-        return Err(BuiltinError.BadDescriptor)
     let property: PropertyKey = i.key_of(key)?
-    let value: Value = match descriptor_field(i, descriptor.payload, "value")?
-        Some(found) => found
-        None => Value.from_undefined()
-    let writable: bool = descriptor_flag(i, descriptor.payload, "writable")?
-    let enumerable: bool = descriptor_flag(i, descriptor.payload, "enumerable")?
-    let configurable: bool = descriptor_flag(i, descriptor.payload, "configurable")?
-    let attributes: Attributes = Attributes {
-        enumerable: enumerable,
-        writable: writable,
-        configurable: configurable
-    }
-    i.object_define(target.payload, property, value, attributes)?
+    let desc: PropertyDescriptor = to_property_descriptor(i, descriptor)?
+    i.object_define_own(target.payload, property, desc)?
     Ok(target)
+
+# Object.defineProperties(target, properties): every own enumerable property
+# of `properties` is a descriptor. All are read and checked before the first
+# is defined, as ObjectDefineProperties does.
+pub fn object_define_properties(i: @&Intrinsics, target: Value,
+                                properties: Value) -> Result<Value, BuiltinError>
+    if target.tag != ValueTag.Object
+        return Err(BuiltinError.NotObject)
+    if properties.tag != ValueTag.Object
+        return Err(BuiltinError.NotObject)
+    let keys: Vec<PropertyKey> = i.enumerable_keys(properties)?
+    var descriptors: Vec<PropertyDescriptor> = vec_new<PropertyDescriptor>()
+    for at in 0..keys.len
+        let field: Value = i.object_get(properties.payload, keys[at])?
+        descriptors.push(to_property_descriptor(i, field)?)
+    for at in 0..keys.len
+        i.object_define_own(target.payload, keys[at], descriptors[at])?
+    Ok(target)
+
+# Object.getOwnPropertyDescriptor(value, key): the descriptor object of the
+# own property, or undefined when there is none. A nullish value is
+# NotObject; another primitive has no own named property here.
+pub fn object_get_own_property_descriptor(i: @&Intrinsics, value: Value,
+                                          key: Value) -> Result<Value, BuiltinError>
+    if value.tag == ValueTag.Undefined or value.tag == ValueTag.Null
+        return Err(BuiltinError.NotObject)
+    let property: PropertyKey = i.key_of(key)?
+    if value.tag != ValueTag.Object
+        return Ok(Value.from_undefined())
+    match i.object_own_property(value.payload, property)?
+        Some(found) => from_property_descriptor(i, found)
+        None => Ok(Value.from_undefined())
+
+# Object.getOwnPropertyDescriptors(value): an object mapping every own key to
+# its descriptor object.
+pub fn object_get_own_property_descriptors(i: @&Intrinsics,
+                                           value: Value) -> Result<Value, BuiltinError>
+    if value.tag == ValueTag.Undefined or value.tag == ValueTag.Null
+        return Err(BuiltinError.NotObject)
+    let out: Handle = i.new_object()?
+    if value.tag != ValueTag.Object
+        return Ok(Value.from_object(out))
+    let keys: Vec<PropertyKey> = i.object_own_keys(value.payload)?
+    for at in 0..keys.len
+        match i.object_own_property(value.payload, keys[at])?
+            Some(found) =>
+                let descriptor: Value = from_property_descriptor(i, found)?
+                i.object_set(out, keys[at], descriptor)?
+            None => pass
+    Ok(Value.from_object(out))
 
 # Object.getPrototypeOf(value): the prototype link, or null when there is
 # none. A nullish value has no object form and is refused.
