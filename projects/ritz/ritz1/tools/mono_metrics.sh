@@ -21,6 +21,7 @@ set -u -o pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 RITZ_DIR=$(cd -- "$SCRIPT_DIR/../.." && pwd)          # projects/ritz
 REPO_ROOT=$(cd -- "$RITZ_DIR/../.." && pwd)           # the workspace root
+REPO_ROOT_PHYS=$(cd -- "$REPO_ROOT" && pwd -P)        # the same, symlinks resolved
 
 DEFAULT_COMPILER="$RITZ_DIR/ritz1/build/ritz1"
 DEFAULT_BASELINE="$SCRIPT_DIR/mono_baseline.tsv"
@@ -128,6 +129,31 @@ mono_prefixes() {
     '
 }
 
+# The size of one module's IR with the checkout's own path taken out of it.
+# Debug metadata names a file relative to its checkout root; where ritz1 finds
+# no root (no .git, no rz.toml) it names it absolutely, and a private name
+# carries a hash of that name (`Arena__0xf92a...`) whose hex width varies with
+# it.  A byte count must not depend on where the tree is checked out.
+ir_bytes() {
+    LC_ALL=C awk -v root="$REPO_ROOT/" -v phys="$REPO_ROOT_PHYS/" '
+        function strip(line, prefix,    i, n, kept) {
+            n = length(prefix)
+            kept = ""
+            while ((i = index(line, prefix)) > 0) {
+                kept = kept substr(line, 1, i - 1)
+                line = substr(line, i + n)
+            }
+            return kept line
+        }
+        {
+            line = strip(strip($0, root), phys)
+            gsub(/__0x[0-9a-f]+/, "__0x", line)
+            total += length(line) + 1
+        }
+        END { print total + 0 }
+    ' "$1"
+}
+
 measure() {
     [ -x "$compiler" ] || {
         echo "mono_metrics: no compiler at $compiler (run make -C projects/ritz ritz1-bootstrap)" >&2
@@ -162,7 +188,7 @@ measure() {
         fi
         t1=$(date +%s%N)
         ms=$(( (t1 - t0) / 1000000 ))
-        bytes=$(wc -c <"$out" | tr -d ' ')
+        bytes=$(ir_bytes "$out")
         prefixes=$(mono_prefixes "$out")
         printf '%s\t%s\t%s\n' "$name" "$bytes" "$prefixes"
         printf 'mono_metrics: time %s %s ms\n' "$name" "$ms" >&2
