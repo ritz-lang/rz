@@ -2,8 +2,9 @@
 # test/fixture_server.py - the hermetic HTTP server the live grab tests fetch.
 #
 # Binds 127.0.0.1 on an ephemeral port, prints that port as its first line,
-# then serves until killed or 60 seconds pass (so a failed test cannot leave
-# a server behind). Every endpoint is a fixed response; no network, no files.
+# then serves until killed or its lifetime passes (so a failed test cannot
+# leave a server behind): 60 seconds, or `--lifetime SECS` for a boot test
+# that must outlast a VM's boot. Every endpoint is a fixed response; no network, no files.
 # Stateful endpoints (a 500 then a 200, a reset then a 200) and a per-path
 # hit counter let a test prove how many attempts a fetch made.
 
@@ -258,11 +259,22 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
 
 
+DEFAULT_LIFETIME = 60
+
+
+def lifetime(args):
+    """Seconds to serve: `--lifetime SECS` in `args`, else the default."""
+    for i, value in enumerate(args):
+        if value == "--lifetime" and i + 1 < len(args):
+            return float(args[i + 1])
+    return DEFAULT_LIFETIME
+
+
 def main():
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     print(server.server_address[1], flush=True)
-    threading.Timer(60, lambda: os._exit(0)).start()
+    threading.Timer(lifetime(sys.argv[1:]), lambda: os._exit(0)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

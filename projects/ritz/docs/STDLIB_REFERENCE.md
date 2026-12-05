@@ -3676,7 +3676,9 @@ creates `<path>.lock` with `O_CREAT|O_EXCL`; `commit` fsyncs the lock, renames
 it over the target and fsyncs the target's directory, so a crash leaves either
 the old file or the new one, never a torn one. Dropping a `LockFile` without
 committing unlinks the lock and leaves the target as it was. `write_atomic` is
-the whole sequence. Linux-only (`O_EXCL`, `fsync`).
+the whole sequence on Linux. `LockFile` is Linux-only (`O_EXCL`, `fsync`); on
+Harland, whose kernel commits a written file whole at its close,
+`write_atomic` is a plain write with the same old-or-new guarantee.
 
 | Item | Signature | Description |
 |------|-----------|-------------|
