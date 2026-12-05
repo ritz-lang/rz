@@ -587,3 +587,105 @@ def test_cse_reaches_a_block_the_first_dominates(rllvm_bin, tmp_path):
     assert got["o2"]["stdout"] == printed(16 + 20 + 20 + 20)
     f2 = objdump(got["o2"]["obj"], "f")
     assert f2.count("imul") == 3, f2
+
+
+# `%z` is false, so `entry` stops reaching `join`; `mid` then merges into
+# `entry` and becomes `join`'s only predecessor. A phi input left on the
+# dropped edge would arrive from the merged block beside `mid`'s.
+FOLDED_EDGE = """
+define i64 @f(i64 %x) noinline {
+entry:
+  %z = icmp slt i64 0, 0
+  br i1 %z, label %join, label %mid
+mid:
+  %q = icmp sge i64 0, %x
+  br label %join
+join:
+  %p = phi i1 [ true, %entry ], [ %q, %mid ]
+  br i1 %p, label %yes, label %no
+yes:
+  ret i64 1
+no:
+  ret i64 2
+}
+define i32 @main() {
+entry:
+  %a = call i64 @f(i64 5)
+  %b = call i64 @f(i64 -1)
+  %tens = mul i64 %a, 10
+  %r = add i64 %tens, %b
+  %p = call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}
+"""
+
+
+def test_a_folded_branch_drops_the_phi_input_on_its_dead_edge(rllvm_bin, tmp_path):
+    got = optimize(rllvm_bin, tmp_path, "folded_edge", PRINTF + FOLDED_EDGE)
+    assert got["o2"]["stdout"] == printed(21)
+
+
+# `mid` branches on `%c` and is reached only when `%c` holds, so threading
+# makes it jump to `yes`: `out` then arrives from `entry` alone.
+THREADED_EDGE = """
+define i64 @g(i1 %c, i64 %v) {
+entry:
+  br i1 %c, label %mid, label %out
+mid:
+  %w = add i64 %v, 1
+  br i1 %c, label %yes, label %out
+yes:
+  ret i64 %w
+out:
+  %r = phi i64 [ 0, %entry ], [ %w, %mid ]
+  ret i64 %r
+}
+"""
+
+
+def test_a_threaded_branch_drops_the_phi_input_on_its_dead_edge(rllvm_ir_bin, tmp_path):
+    src = tmp_path / "threaded_edge.ll"
+    src.write_text(HEAD + THREADED_EDGE)
+    p = run([rllvm_ir_bin, "-O2", str(src)])
+    assert p.returncode == 0, p.stderr
+    assert "phi" not in p.stdout, p.stdout
+
+
+def test_rllvm_ir_without_a_level_prints_the_module_unoptimized(rllvm_ir_bin, tmp_path):
+    src = tmp_path / "threaded_edge.ll"
+    src.write_text(HEAD + THREADED_EDGE)
+    p = run([rllvm_ir_bin, str(src)])
+    assert p.returncode == 0, p.stderr
+    assert "[ %w, %mid ]" in p.stdout, p.stdout
+
+
+# Both cases of the switch reach `join`, one phi input per edge. The
+# switch folds to one jump, which `join` arrives on once.
+FOLDED_SWITCH = """
+define i64 @h(i64 %x) noinline {
+entry:
+  %k = add i64 0, 2
+  switch i64 %k, label %other [ i64 1, label %join
+                                i64 2, label %join ]
+other:
+  br label %join
+join:
+  %r = phi i64 [ %x, %entry ], [ %x, %entry ], [ 9, %other ]
+  ret i64 %r
+}
+define i32 @main() {
+entry:
+  %a = call i64 @h(i64 7)
+  %p = call i32 (ptr, ...) @printf(ptr @fmt, i64 %a)
+  ret i32 0
+}
+"""
+
+
+def test_a_folded_switch_keeps_one_phi_input_from_its_block(rllvm_bin, rllvm_ir_bin, tmp_path):
+    got = optimize(rllvm_bin, tmp_path, "folded_switch", PRINTF + FOLDED_SWITCH)
+    assert got["o2"]["stdout"] == printed(7)
+    src = tmp_path / "folded_switch.ll"
+    p = run([rllvm_ir_bin, "-O2", str(src)])
+    assert p.returncode == 0, p.stderr
+    assert "ret i64 %x" in p.stdout, p.stdout
