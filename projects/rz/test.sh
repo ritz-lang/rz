@@ -840,13 +840,19 @@ sys.stdout.buffer.write(("\n".join(out) + ("\n" if out else "")).encode("utf-8",
 PY
 }
 # The exit codes are the check, so a mismatch is the whole report unless the
-# runs say why: name the failed verdicts and the tails that carry them.
+# runs say why: name the failed verdicts, each failed test with its assertion
+# (the indented block under a file's ✗ line), and the tails that carry them.
+failed_verdicts() {
+    awk '/^ *(✗|Σ|✓ All)/ { print; in_fail = /^    ✗ /; next }
+         in_fail && /^        / { print; next }
+         { in_fail = 0 }' "$1" | tail -n 40
+}
 why_differ() {
     echo "---- $1 under $PYRZ ----"
-    grep -E '^ *(✗|Σ|✓ All|✗ Some)' "$TMP/r0-$1.out" | tail -n 12
+    failed_verdicts "$TMP/r0-$1.out"
     tail -n 10 "$TMP/r0-$1.out"
     echo "---- $1 under $BIN ----"
-    grep -E '^ *(✗|Σ|✓ All|✗ Some)' "$TMP/nm-$1.out" | tail -n 12
+    failed_verdicts "$TMP/nm-$1.out"
     tail -n 10 "$TMP/nm-$1.out"
 }
 # Both packages gate under ritz0 (their Makefiles' COMPILER) until they are
