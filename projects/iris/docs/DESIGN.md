@@ -1,7 +1,7 @@
 # Iris: the Ritz UI toolkit
 
 Status: **API signed off (2026-12-05).** The decisions in §1 and the API in
-§4 and §9 are accepted; §13 lists what remains open.
+§4 and §9 are accepted (§13). Nothing is open.
 
 Iris is how a Ritz program draws a user interface. You describe what the
 screen *is* as a tree of components built from your state, and Iris works out
@@ -604,6 +604,6 @@ changes before I5.
    required props with chained modifiers, the trailing child block, messages
    as values, and `fn(T) -> M` pointers for data-carrying events).
 2. **Accepted:** leading-`.` modifier lines (§4.3), as part of L1's grammar.
-3. **Open: named arguments.** Ritz has none, so optional props are
-   modifiers. Whether Ritz should have named arguments at all is a separate
-   language decision; Iris adopts them if they land.
+3. **Accepted: no named arguments.** Ritz stays positional; optional props
+   are modifiers. Revisit as a language question only if ritzlib shows many
+   unreadable bool or number call sites.
