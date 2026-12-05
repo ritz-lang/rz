@@ -63,18 +63,22 @@ def _info(tmp_path: Path, profiles=("hosted",), deps=None) -> packages.PackageIn
     return packages.PackageInfo(tmp_path, "q", "1.0.0", "s" * 64, {}, deps or {}, arcs)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("key_flags,compiler,fp,needle", [
+# Each cheap check, as (key_flags, compiler, compiler_fp, what its reason says).
+CHEAP_CHECKS = [
     ({"freestanding": True, "target_os": "harland", "clang": []}, "ritz0", "f" * 64,
      "no harland-"),
     (None, "ritz1_bootstrap", "f" * 64, "packed by ritz0, this build uses ritz1"),
     (None, "ritz0", "e" * 64, "packed by ritz0 ffffffffffff, this ritz0 is eeeeeeeeeeee"),
-])
-def test_the_cheap_checks_name_their_reason(tmp_path, key_flags, compiler, fp, needle):
-    arc, why = package_link.check(_info(tmp_path), [], key_of=lambda p: None,
-                                  compiler=compiler, compiler_fp=fp, key_flags=key_flags,
-                                  in_build={})
-    assert arc is None and needle in why, why
+]
+
+
+@pytest.mark.unit
+def test_the_cheap_checks_name_their_reason(tmp_path):
+    for key_flags, compiler, fp, needle in CHEAP_CHECKS:
+        arc, why = package_link.check(_info(tmp_path), [], key_of=lambda p: None,
+                                      compiler=compiler, compiler_fp=fp, key_flags=key_flags,
+                                      in_build={})
+        assert arc is None and needle in why, (needle, why)
 
 
 @pytest.mark.unit

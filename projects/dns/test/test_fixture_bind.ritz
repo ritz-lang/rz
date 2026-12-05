@@ -1,0 +1,110 @@
+# test_fixture_bind: the fixture takes the port it is given, or one the
+# kernel picks for port 0, over both carriers, and says why when it can't.
+
+import ritzlib.gvec { Vec }
+import ritzlib.net { Socket, socket_tcp, socket_udp }
+import ritzlib.process { Process }
+import ritzlib.span { span_from_ptr }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import test.support.fixture_server {
+    FixtureServer, exit_within, listening_port, spawn_fixture, start_fixture,
+}
+
+# How long a fixture that refuses to start may take to exit.
+const EXIT_MS: i64 = 5000
+
+# True when a socket of ours can bind 127.0.0.1:`port` over UDP.
+fn udp_port_free(port: i32) -> bool
+    var sock: Socket = socket_udp().unwrap()
+    defer sock.close()
+    sock.bind("127.0.0.1", port).is_ok()
+
+# True when a socket of ours can bind 127.0.0.1:`port` over TCP.
+fn tcp_port_free(port: i32) -> bool
+    var sock: Socket = socket_tcp().unwrap()
+    defer sock.close()
+    sock.bind("127.0.0.1", port).is_ok()
+
+# The exit code of the fixture run with `arg`; a failed assertion when it
+# could not be spawned or was still running after EXIT_MS.
+[[test_helper]]
+fn refused_exit_code(arg: StrView) -> i32
+    let args: [1]StrView = [arg]
+    var process: Process = match spawn_fixture(span_from_ptr<StrView>(@args[0], 1))
+        Some(p) => p
+        None =>
+            assert false, "spawn the fixture"
+            return -1
+    defer process.close_pipes()
+    match exit_within(@&process, EXIT_MS)
+        Some(r) => r.exit_code
+        None =>
+            assert false, "the fixture exits instead of serving"
+            -1
+
+[[test]]
+fn test_listening_port_reads_the_port_from_the_line() -> i32
+    let line: StrView = "fixture: listening on 127.0.0.1:40123, answering 93.184.216.34\n"
+    assert listening_port(line).unwrap_or(0) == 40123, "the port"
+    assert listening_port("fixture: listening on 127.0.0.1:, answering").is_none(), "no digits"
+    assert listening_port("fixture: cannot bind").is_none(), "not the line"
+    0
+
+[[test]]
+fn test_fixture_on_port_zero_holds_the_port_it_names_over_both_carriers() -> i32
+    var server: FixtureServer = match start_fixture()
+        Some(s) => s
+        None =>
+            assert false, "start the fixture on port 0"
+            return 1
+    defer server.stop()
+    assert server.port() > 0, "a real port"
+    assert not udp_port_free(server.port()), "the fixture holds it over UDP"
+    assert not tcp_port_free(server.port()), "the fixture holds it over TCP"
+    0
+
+[[test]]
+fn test_fixture_says_why_it_cannot_bind_a_held_port() -> i32
+    var holder: Socket = socket_tcp().unwrap()
+    defer holder.close()
+    holder.bind("127.0.0.1", 0).unwrap()
+    holder.listen(1).unwrap()
+    let port: i32 = holder.local_port().unwrap()
+    let port_text: String = String.from_i64(port as i64)
+    let args: [1]StrView = [port_text.as_view()]
+    var process: Process = spawn_fixture(span_from_ptr<StrView>(@args[0], 1)).unwrap()
+    defer process.close_pipes()
+    match exit_within(@&process, EXIT_MS)
+        Some(r) =>
+            assert r.exit_code == 1, "exit status 1"
+        None =>
+            assert false, "the fixture exits instead of serving"
+    let err: Vec<u8> = process.read_stderr_all()
+    assert err.as_view().starts_with("fixture: cannot bind"), "stderr says why"
+    assert err.as_view().contains(port_text.as_view()), "and names the port"
+    0
+
+[[test]]
+fn test_fixture_refuses_a_port_out_of_range() -> i32
+    assert refused_exit_code("65536") == 2, "65536 is not a port"
+    assert refused_exit_code("-1") == 2, "nor is -1"
+    0
+
+[[test]]
+fn test_two_fixtures_on_port_zero_get_ports_of_their_own() -> i32
+    var first: FixtureServer = match start_fixture()
+        Some(s) => s
+        None =>
+            assert false, "start the first fixture"
+            return 1
+    defer first.stop()
+    var second: FixtureServer = match start_fixture()
+        Some(s) => s
+        None =>
+            assert false, "start the second fixture beside it"
+            return 1
+    defer second.stop()
+    assert first.port() != second.port(), "two ports"
+    0

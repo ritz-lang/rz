@@ -1,20 +1,28 @@
 # test/support/fixture_server.ritz - the fixture binary as a running server
 #
-# Starts `build/debug/fixture` (src/fixture/main.ritz) on a free loopback
-# port, so a test can point a dig at the same UDP and TCP server the Harland
-# boot test uses.  The server is ready once it has printed its listening
-# line, and it is killed when the test stops it.
+# Starts `build/debug/fixture` (src/fixture/main.ritz) on port 0, so the
+# fixture takes a loopback port the kernel picks and a test can point a dig
+# at the same UDP and TCP server the Harland boot test uses. The server is
+# ready once it has printed its listening line, which names the port it got,
+# and it is killed when the test stops it.
 
 import ritzlib.gvec { Vec }
-import ritzlib.net { Socket, socket_udp }
 import ritzlib.option { Option }
-import ritzlib.process { Process, spawn }
+import ritzlib.process { Process, ProcessResult, spawn }
 import ritzlib.span { span_from_ptr }
-import ritzlib.string { String }
 import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
 
-const FIXTURE_BIN: StrView = "./build/debug/fixture"
-const READY_LINE: StrView = "fixture: listening"
+pub const FIXTURE_BIN: StrView = "./build/debug/fixture"
+
+# The listening line up to the port it names.
+const READY_PREFIX: StrView = "fixture: listening on 127.0.0.1:"
+
+# How often exit_within looks at the child.
+const EXIT_POLL_MS: i64 = 10
+
+# The largest port the listening line can name.
+const MAX_PORT: i64 = 65535
 
 # A running fixture server and the port it serves on.
 pub struct FixtureServer
@@ -28,49 +36,51 @@ impl FixtureServer
 
     # Kill the server and reap it.
     pub fn stop(self: @&FixtureServer)
-        self.process.kill()
-        match self.process.wait()
-            Ok(_) => pass
-            Err(_) => pass
-        self.process.close_pipes()
+        stop_process(@&self.process)
 
-# A loopback port no UDP socket holds right now: the kernel's pick for a
-# socket bound to port 0, released again.
-fn free_port() -> Option<i32>
-    var sock: Socket = match socket_udp()
-        Ok(s) => s
-        Err(_) => return None
-    defer sock.close()
-    match sock.bind("127.0.0.1", 0)
+# Kill `process`, reap it and close its pipes.
+fn stop_process(process: @&Process)
+    process.kill()
+    match process.wait()
         Ok(_) => pass
-        Err(_) => return None
-    match sock.local_port()
+        Err(_) => pass
+    process.close_pipes()
+
+# The port a fixture's listening `line` names, or None when it is not one.
+pub fn listening_port(line: StrView) -> Option<i32>
+    if not line.starts_with(READY_PREFIX)
+        return None
+    let digits: StrView = line.skip(READY_PREFIX.len()).split_digits().before
+    let port: i64 = digits.parse_i64()?
+    if port < 1 or port > MAX_PORT
+        return None
+    Some(port as i32)
+
+# The fixture run with `args`, or None when it could not be spawned.
+pub fn spawn_fixture(args: [StrView]) -> Option<Process>
+    match spawn(FIXTURE_BIN, args)
         Ok(p) => Some(p)
         Err(_) => None
 
-# How many free ports to try: another process may take the port between the
-# probe and the fixture's bind.
-const START_ATTEMPTS: i64 = 3
-
-# The fixture server, started and ready, or None when it did not start.
-pub fn start_fixture() -> Option<FixtureServer>
-    for _ in 0..START_ATTEMPTS
-        match start_on_free_port()
-            Some(server) => return Some(server)
+# How `process` exited, waiting at most `ms`; None, the child killed and
+# reaped, when it was still running.
+pub fn exit_within(process: @&Process, ms: i64) -> Option<ProcessResult>
+    for _ in 0..(ms / EXIT_POLL_MS)
+        match process.try_wait()
+            Some(r) => return Some(r)
             None => pass
+        sleep_ms(EXIT_POLL_MS)
+    stop_process(process)
     None
 
-# The fixture on one free port, or None when it did not come up there.
-fn start_on_free_port() -> Option<FixtureServer>
-    let port: i32 = free_port()?
-    let port_text: String = String.from_i64(port as i64)
-    let args: [1]StrView = [port_text.as_view()]
-    var process: Process = match spawn(FIXTURE_BIN, span_from_ptr<StrView>(@args[0], 1))
-        Ok(p) => p
-        Err(_) => return None
+# The fixture server on a kernel-picked port, ready, or None when it did not
+# start.
+pub fn start_fixture() -> Option<FixtureServer>
+    let args: [1]StrView = ["0"]
+    var process: Process = spawn_fixture(span_from_ptr<StrView>(@args[0], 1))?
     let line: Vec<u8> = process.read_line()
-    var server: FixtureServer = FixtureServer { process: process, port: port }
-    if not line.as_view().starts_with(READY_LINE)
-        server.stop()
-        return None
-    Some(server)
+    match listening_port(line.as_view())
+        Some(port) => Some(FixtureServer { process: process, port: port })
+        None =>
+            stop_process(@&process)
+            None

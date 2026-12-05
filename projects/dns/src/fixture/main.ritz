@@ -3,7 +3,13 @@
 # `fixture [port] [address]` binds 127.0.0.1:<port> over UDP and TCP and
 # answers every query until killed, so a guest under QEMU's user network can
 # reach it at 10.0.2.2:<port> without the internet, and a Linux test can
-# reach it on loopback. The canned zones are example.test and corp.test:
+# reach it on loopback. Port 0 takes a port the kernel picks, free over both
+# carriers. Once both are bound it prints
+#
+#   fixture: listening on 127.0.0.1:<port>, answering <address>
+#
+# naming the port it got; when it can't bind it says why on stderr and exits
+# 1. The canned zones are example.test and corp.test:
 #
 #   example.test A          <address>, 93.184.216.34 when absent
 #   *.corp.test A           <address>
@@ -26,6 +32,7 @@
 # several ports, each with its own address, let a test tell which server a
 # resolver asked: the default, a split-DNS server or a filtering profile's.
 
+import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
 import ritzlib.net { Socket, socket_tcp, socket_udp }
 import ritzlib.net_addr { Ipv4Addr }
@@ -48,9 +55,15 @@ import dns.wire { parse_dns_message }
 
 const USAGE: StrView = "Usage: fixture [port] [address]\n"
 
-# The port used when the argument is absent, and the largest UDP port.
+# The port used when the argument is absent, the port that asks the kernel
+# for one, and the largest UDP port.
 const DEFAULT_PORT: i64 = 5353
+const ANY_PORT: i64 = 0
 const MAX_UDP_PORT: i64 = 65535
+
+# How many kernel-picked ports to try: the kernel picks one free over UDP,
+# and a TCP socket may already hold it.
+const BIND_ATTEMPTS: i64 = 16
 
 # The A record the fixture answers with when no address is given.
 const FIXTURE_A: [4]u8 = [93, 184, 216, 34]
@@ -110,6 +123,18 @@ enum StreamPlay
     StrayFirst              # a reply under another ID, then the reply in two writes
     HangUp                  # close without a reply
     Silence                 # say nothing for SILENCE_MS, then close
+
+# Why the fixture could not take its port.
+enum BindError
+    Udp(Errno)              # the UDP socket could not bind it
+    Tcp(Errno)              # the TCP listener could not bind it
+    Busy                    # every kernel-picked port was held over TCP
+
+# The UDP socket and the TCP listener serving one port.
+struct Carriers
+    udp: Socket
+    tcp: Socket
+    port: i64
 
 # Which carrier a query came over.
 enum Carrier
@@ -302,17 +327,15 @@ fn kind_text(kind: Answer) -> StrView
         Answer.Truncated => "TC"
         Answer.NoData => "NODATA"
 
-# The port from `args`, or DEFAULT_PORT. A port outside the UDP range is
-# refused rather than truncated into one.
-fn port_of(args: Span<StrView>) -> i64
+# The port from `args`: DEFAULT_PORT when absent, ANY_PORT for 0, or None
+# when it is not a UDP port.
+fn port_of(args: Span<StrView>) -> Option<i64>
     if args.len < 2
-        return DEFAULT_PORT
-    match args[1].parse_i64()
-        Some(port) =>
-            if port < 1 or port > MAX_UDP_PORT
-                return DEFAULT_PORT
-            port
-        None => DEFAULT_PORT
+        return Some(DEFAULT_PORT)
+    let port: i64 = args[1].parse_i64()?
+    if port < ANY_PORT or port > MAX_UDP_PORT
+        return None
+    Some(port)
 
 # The reply to one `query` that arrived over `carrier`, answering A with
 # `address`, logged; an empty Vec when the query does not parse or carries
@@ -439,44 +462,76 @@ fn send_frame(conn: @&Socket, message: [u8], split: bool)
         Err(_) => pass
 
 # A UDP socket bound to 127.0.0.1:`port`, waking every UDP_POLL_MS.
-fn bind_udp(port: i64) -> Option<Socket>
-    var sock: Socket = match socket_udp()
-        Ok(s) => s
-        Err(_) => return None
+fn bind_udp(port: i64) -> Result<Socket, Errno>
+    var sock: Socket = socket_udp()?
     match sock.bind("127.0.0.1", port as i32)
         Ok(_) => pass
-        Err(_) =>
+        Err(e) =>
             sock.close()
-            return None
+            return Err(e)
     match sock.set_io_timeout(UDP_POLL_MS)
-        Ok(_) => Some(sock)
-        Err(_) =>
+        Ok(_) => Ok(sock)
+        Err(e) =>
             sock.close()
-            None
+            Err(e)
 
 # A TCP listener on 127.0.0.1:`port`; its receive timeout bounds accept(2).
-fn bind_tcp(port: i64) -> Option<Socket>
-    var sock: Socket = match socket_tcp()
-        Ok(s) => s
-        Err(_) => return None
+fn bind_tcp(port: i64) -> Result<Socket, Errno>
+    var sock: Socket = socket_tcp()?
     match sock.set_reuseaddr()
         Ok(_) => pass
         Err(_) => pass
-    match sock.bind("127.0.0.1", port as i32)
-        Ok(_) => pass
-        Err(_) =>
+    match listen_on(@&sock, port)
+        Ok(_) => Ok(sock)
+        Err(e) =>
             sock.close()
-            return None
-    match sock.listen(LISTEN_BACKLOG)
-        Ok(_) => pass
-        Err(_) =>
-            sock.close()
-            return None
-    match sock.set_io_timeout(ACCEPT_POLL_MS)
-        Ok(_) => Some(sock)
-        Err(_) =>
-            sock.close()
-            None
+            Err(e)
+
+# Bind `sock` to 127.0.0.1:`port` and listen, accept(2) waking every
+# ACCEPT_POLL_MS.
+fn listen_on(sock: @&Socket, port: i64) -> Result<(), Errno>
+    sock.bind("127.0.0.1", port as i32)?
+    sock.listen(LISTEN_BACKLOG)?
+    sock.set_io_timeout(ACCEPT_POLL_MS)
+
+# Both carriers on one port: `port`, or the UDP socket's kernel-picked one
+# for ANY_PORT.
+fn bind_pair(port: i64) -> Result<Carriers, BindError>
+    var udp: Socket = match bind_udp(port)
+        Ok(s) => s
+        Err(e) => return Err(BindError.Udp(e))
+    let bound: i64 = match udp.local_port()
+        Ok(p) => p as i64
+        Err(e) =>
+            udp.close()
+            return Err(BindError.Udp(e))
+    match bind_tcp(bound)
+        Ok(tcp) => Ok(Carriers { udp: udp, tcp: tcp, port: bound })
+        Err(e) =>
+            udp.close()
+            Err(BindError.Tcp(e))
+
+# Both carriers on `port`; for ANY_PORT, on the first kernel-picked port TCP
+# can take too.
+fn bind_carriers(port: i64) -> Result<Carriers, BindError>
+    if port != ANY_PORT
+        return bind_pair(port)
+    for _ in 0..BIND_ATTEMPTS
+        match bind_pair(ANY_PORT)
+            Ok(c) => return Ok(c)
+            Err(e) =>
+                match e
+                    Tcp(_) => pass
+                    Udp(_) => return Err(e)
+                    Busy => return Err(e)
+    Err(BindError.Busy)
+
+# Say on stderr why `port` could not be served.
+fn report_bind_error(port: i64, err: BindError)
+    match err
+        Udp(e) => eprint("fixture: cannot bind UDP 127.0.0.1:{port}: {e.message()}\n")
+        Tcp(e) => eprint("fixture: cannot bind TCP 127.0.0.1:{port}: {e.message()}\n")
+        Busy => eprint("fixture: no kernel-picked port was free over both UDP and TCP\n")
 
 # The A address from `args`, FIXTURE_A when absent, or None when the
 # argument is not a dotted quad.
@@ -492,20 +547,23 @@ pub fn main(args: Span<StrView>) -> i32
     if args.len > 1 and (args[1].eq("--help") or args[1].eq("-h"))
         print("{USAGE}")
         return 0
-    let port: i64 = port_of(args)
+    let port: i64 = match port_of(args)
+        Some(p) => p
+        None =>
+            eprint("{USAGE}")
+            return 2
     let address: Ipv4Addr = match address_of(args)
         Some(a) => a
         None =>
             eprint("{USAGE}")
             return 2
-    var udp: Socket = match bind_udp(port)
-        Some(s) => s
-        None => return 1
-    var tcp: Socket = match bind_tcp(port)
-        Some(s) => s
-        None => return 1
+    var carriers: Carriers = match bind_carriers(port)
+        Ok(c) => c
+        Err(e) =>
+            report_bind_error(port, e)
+            return 1
     let address_text: String = address.to_string()
-    print("fixture: listening on 127.0.0.1:{port}, answering {address_text.as_view()}\n")
+    print("fixture: listening on 127.0.0.1:{carriers.port}, answering {address_text.as_view()}\n")
     loop
-        serve_udp(@&udp, address)
-        serve_tcp(@&tcp, address)
+        serve_udp(@&carriers.udp, address)
+        serve_tcp(@&carriers.tcp, address)

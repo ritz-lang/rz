@@ -2,7 +2,8 @@
 # Boot Harland with a slirp user network and run /bin/dig in rzsh against a
 # hermetic DNS fixture (AGAST #5123).
 #
-# The fixture (projects/dns's `fixture`, built Ritz) listens on the host's
+# The fixture (projects/dns's `fixture`, built Ritz, started by
+# tools/dns_fixture.sh on a port it picks) listens on the host's
 # 127.0.0.1:PORT over UDP and TCP and answers a canned example.test zone:
 # A, MX, PTR, NXDOMAIN, a truncated answer, and big.example.test, whose 40 A
 # records come truncated over UDP and whole over TCP. QEMU's user network
@@ -71,6 +72,7 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
 . "$SCRIPT_DIR/accel.sh"
+. "$SCRIPT_DIR/dns_fixture.sh"
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
@@ -102,8 +104,7 @@ if [ -n "$OVMF_VARS" ]; then
     vars=(-drive "if=pflash,format=raw,file=$WORK/vars.fd")
 fi
 
-# A host port free for both UDP and TCP, since the fixture listens on both;
-# slirp keeps the same port on the guest's 10.0.2.2.
+# A host port free for both UDP and TCP, for fakelan's two ends.
 free_port() {
     python3 -I -c 'import socket
 for _ in range(100):
@@ -128,24 +129,9 @@ run_nic() {
     local name="$1" nic_dev="$2"
     local serial="$WORK/$name.log"
     local fixture_log="$WORK/fixture-$name.log"
-    local port
-    port=$(free_port) || { echo "FAIL ($name): no free port"; return 1; }
-
     : > "$serial"
-    "$FIXTURE" "$port" >"$fixture_log" 2>&1 &
-    local fixture=$!
-    local i
-    for i in $(seq 1 50); do
-        grep -q "fixture: listening" "$fixture_log" && break
-        kill -0 "$fixture" 2>/dev/null || break
-        sleep 0.1
-    done
-    if ! grep -q "fixture: listening" "$fixture_log"; then
-        echo "FAIL ($name): the DNS fixture did not start"
-        cat "$fixture_log" 2>/dev/null
-        kill "$fixture" 2>/dev/null
-        return 1
-    fi
+    fixture_start "$fixture_log" || { echo "FAIL ($name): the DNS fixture did not start"; return 1; }
+    local fixture=$FIXTURE_PID port=$FIXTURE_PORT
 
     echo "=== Boot ($name): /bin/dig against the fixture on 127.0.0.1:$port"
     timeout "$TIMEOUT" python3 "$SCRIPT_DIR/dig_session.py" \
