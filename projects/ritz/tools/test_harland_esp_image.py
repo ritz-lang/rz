@@ -50,38 +50,64 @@ def image(tmp_path: Path) -> Path:
     })
 
 
-def test_read_prints_one_files_bytes(image, capsysbinary):
-    rc = esp_image.main(["read", str(image), "harland/kernel.elf"])
-    captured = capsysbinary.readouterr()
-    assert rc == 0
-    assert captured.out == b"\x7fELF-kernel"
-
-
-def test_read_of_a_missing_file_exits_nonzero(image, capsys):
+def test_read_prints_one_file_and_fails_on_a_missing_one(image, capsysbinary):
+    assert esp_image.main(["read", str(image), "harland/kernel.elf"]) == 0
+    assert capsysbinary.readouterr().out == b"\x7fELF-kernel"
     assert esp_image.main(["read", str(image), "harland-boot.log"]) == 1
-    assert "harland-boot.log" in capsys.readouterr().err
+    assert b"harland-boot.log" in capsysbinary.readouterr().err
 
 
-def test_put_adds_a_file_and_keeps_the_others(image, tmp_path, capsys):
+def test_put_adds_and_replaces_keeping_the_others_the_label_and_size(image, tmp_path):
+    before = image.stat().st_size
+    label_before = esp_image.partition_bytes(image)[71:82]
     marker = tmp_path / "empty"
     marker.write_bytes(b"")
     assert esp_image.main(["put", str(image), "harland/fault-kernel-reserve", str(marker)]) == 0
-
-    files = esp_image.read_files(image)
-    assert files["harland/fault-kernel-reserve"] == b""
-    assert files["EFI/BOOT/BOOTX64.EFI"] == b"MZ-loader"
-    assert files["harland/kernel.elf"] == b"\x7fELF-kernel"
-    assert files["harland/initramfs.tar"] == b"tar-bytes-here"
-
-
-def test_put_replaces_a_file_and_keeps_the_label_and_size(image, tmp_path):
-    before = image.stat().st_size
-    label_before = esp_image.partition_bytes(image)[71:82]
     new = tmp_path / "log"
     new.write_bytes(b"=== boot @0 ===\nfatal: reserve\n")
     assert esp_image.main(["put", str(image), "harland-boot.log", str(new)]) == 0
+    new.write_bytes(b"=== boot @1 ===\n")
+    assert esp_image.main(["put", str(image), "harland-boot.log", str(new)]) == 0
 
     files = esp_image.read_files(image)
-    assert files["harland-boot.log"].startswith(b"=== boot @0 ===")
+    assert files["harland/fault-kernel-reserve"] == b""
+    assert files["harland-boot.log"] == b"=== boot @1 ===\n", "put replaces"
+    assert files["EFI/BOOT/BOOTX64.EFI"] == b"MZ-loader"
+    assert files["harland/kernel.elf"] == b"\x7fELF-kernel"
+    assert files["harland/initramfs.tar"] == b"tar-bytes-here"
     assert image.stat().st_size == before, "put rewrites in place, same image size"
     assert esp_image.partition_bytes(image)[71:82] == label_before, "volume label survives"
+
+
+MIB = 1024 * 1024
+
+
+def test_build_without_a_size_fits_the_files_with_room_for_the_log(tmp_path):
+    # The laptop stick's initramfs (the whole OS /bin) outgrew the old fixed
+    # 64 MiB image, and `build` failed with "image full" before QEMU started.
+    src = tmp_path / "big.tar"
+    src.write_bytes(bytes(80 * MIB))
+    out = tmp_path / "stick.img"
+    assert esp_image.main(["build", str(out), "--no-readme",
+                           "--file", f"harland/initramfs.tar={src}"]) == 0
+    assert esp_image.read_files(out)["harland/initramfs.tar"] == src.read_bytes()
+
+    files = {"harland/initramfs.tar": src.read_bytes()}
+    mib = out.stat().st_size // MIB
+    assert esp_image.FREE_MIB >= 1, "the loader's log needs room on the stick"
+    assert esp_image.free_bytes(mib, files) >= esp_image.FREE_MIB * MIB
+    assert esp_image.free_bytes(mib - 1, files) < esp_image.FREE_MIB * MIB, "smallest fit"
+
+    tiny, small = tmp_path / "tiny.efi", tmp_path / "small.img"
+    tiny.write_bytes(b"MZ")
+    assert esp_image.main(["build", str(small), "--efi", str(tiny)]) == 0
+    assert small.stat().st_size == esp_image.MIN_SIZE_MIB * MIB, "small payloads keep the floor"
+
+
+def test_an_explicit_size_too_small_is_refused_with_the_size_needed(tmp_path, capsys):
+    src = tmp_path / "big.tar"
+    src.write_bytes(bytes(80 * MIB))
+    with pytest.raises(SystemExit):
+        esp_image.main(["build", str(tmp_path / "s.img"), "--size-mib", "64",
+                        "--file", f"harland/initramfs.tar={src}"])
+    assert "--size-mib" in capsys.readouterr().err
