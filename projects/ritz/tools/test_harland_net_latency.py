@@ -16,13 +16,20 @@ pieces a wrong number would come from, without QEMU:
   * the statistics: min / median / p99 by nearest rank, warm-up excluded;
   * the serial log: the kernel's [net-latency] ready / done / echoes lines;
   * the tail: how many timed echoes took longer than a threshold.
+  * the backlog: the frames the hub queued since boot are read before the
+    first echo, so the guest's ARP request for the host is not dropped.
 
 Runs in `make tools-unit`.
 """
 
 import importlib.util
+import json
+import select
+import socket
 import struct
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -234,3 +241,82 @@ def test_burst_summary_rate_and_group_times(wire):
     assert s["echoes_per_s"] == pytest.approx(127 / 0.006)
     assert (s["group_min_us"], s["group_median_us"]) == (2000.0, 3000.0)
     assert wire.burst_summary([], received=0, sent=0, burst=64)["echoes_per_s"] == 0.0
+
+
+# The wire's socket is on the QEMU hub from boot, so it receives every frame
+# the guest sends long before the ready line: DHCP, the TX burst. Unread,
+# the socket's buffer fills, and under host load the host drops what comes
+# next before the wire has read the backlog: netd's ARP request for the
+# wire's address among it. netd retries ARP a second later and the echoes
+# in between go unanswered (lost 3 of 10, the warm-ups with them). The wire
+# reads the backlog before its first echo, so that echo goes out on an
+# empty socket.
+
+FLOOD_FRAMES = 4000
+
+
+def _echo_guest(sock, wire_port, stop):
+    """Answer each echo request the wire sends."""
+    while not stop.is_set():
+        ready, _, _ = select.select([sock], [], [], 0.05)
+        if not ready:
+            continue
+        frame = sock.recv(2048)
+        if len(frame) >= 42 and frame[12:14] == b"\x08\x00" and frame[34] == 8:
+            sock.sendto(_reply(*struct.unpack("!HH", frame[38:42])), ("127.0.0.1", wire_port))
+
+
+def test_first_echo_goes_out_on_a_drained_socket(wire, tmp_path, monkeypatch, capsys):
+    guest = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    guest.bind(("127.0.0.1", 0))
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe.bind(("127.0.0.1", 0))
+    wire_port = probe.getsockname()[1]
+    probe.close()
+    serial = tmp_path / "serial.log"
+    serial.write_bytes(b"")
+    monkeypatch.setattr(sys, "argv", [
+        "net_latency_wire.py", "--serial", str(serial), "--owner", "netd-busy",
+        "--listen", str(wire_port), "--qemu", str(guest.getsockname()[1]),
+        "--count", "3", "--warmup", "1", "--interval-ms", "20",
+        "--reply-timeout-ms", "200", "--ready-timeout", "10",
+    ])
+    # Whether anything was queued on the wire's socket at its first send.
+    backlog_at_first_send = []
+    real_send = wire.Wire.send
+
+    def send(self, frame):
+        if not backlog_at_first_send:
+            try:
+                self.sock.recv(2048, socket.MSG_DONTWAIT | socket.MSG_PEEK)
+                backlog_at_first_send.append(True)
+            except BlockingIOError:
+                backlog_at_first_send.append(False)
+        real_send(self, frame)
+
+    monkeypatch.setattr(wire.Wire, "send", send)
+
+    # The boot: the wire is bound and waiting; the guest floods it, then
+    # logs the ready line and answers.
+    def boot():
+        time.sleep(0.2)
+        stale = b"\xff" * 6 + GUEST_MAC + b"\x08\x00" + b"\0" * 1386
+        for _ in range(FLOOD_FRAMES):
+            guest.sendto(stale, ("127.0.0.1", wire_port))
+        serial.write_bytes(b"[net-latency] ready owner=netd-busy ip=10.0.2.15 window_ms=3000\n")
+        _echo_guest(guest, wire_port, stop)
+
+    stop = threading.Event()
+    t = threading.Thread(target=boot)
+    t.start()
+    try:
+        assert wire.main() == 0
+    finally:
+        stop.set()
+        t.join()
+        guest.close()
+    out = capsys.readouterr().out
+    result = json.loads([line for line in out.splitlines() if line.startswith("{")][-1])
+    assert backlog_at_first_send == [False], "the first echo went out with the boot's frames still queued"
+    assert result["stale_frames"] > 0, result
+    assert (result["sent"], result["received"]) == (3, 3), result
