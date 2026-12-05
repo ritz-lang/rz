@@ -5,9 +5,12 @@
 # Like fixture_server.py, but binds two loopback ports: plain HTTP and an
 # OpenSSL-backed HTTPS listener that serves the certificate and key named on
 # the command line. It prints the plain port, then the TLS port, one per
-# line, then serves until killed or 60 seconds pass. The extra endpoints let
-# a plain request redirect to https and an https request redirect back to
-# http, so a fetch can cross the scheme boundary either way.
+# line, then serves until killed or its lifetime passes (`--lifetime SECS`,
+# default 60). The extra endpoints let a plain request redirect to https and
+# an https request redirect back to http, so a fetch can cross the scheme
+# boundary either way; each redirect names the host the request did, so a
+# guest that reaches the fixture by another address follows it there.
+# Given `--ca FILE`, `/ca.pem` serves that bundle over either port.
 
 import os
 import ssl
@@ -16,17 +19,26 @@ import threading
 from http.server import ThreadingHTTPServer
 
 from fixture_server import Handler as BaseHandler
+from fixture_server import lifetime
 
 
 class Handler(BaseHandler):
     http_port = 0
     tls_port = 0
+    ca_pem = None
+
+    def asked_host(self):
+        """The host part of the request's Host header (IPv4 or a name)."""
+        host = self.headers.get("Host", "127.0.0.1")
+        return host.rsplit(":", 1)[0]
 
     def respond(self, head):
         if self.path == "/to-tls":
-            self.redirect(302, "https://127.0.0.1:%d/body" % self.tls_port)
+            self.redirect(302, "https://%s:%d/body" % (self.asked_host(), self.tls_port))
         elif self.path == "/to-http":
-            self.redirect(302, "http://127.0.0.1:%d/body" % self.http_port)
+            self.redirect(302, "http://%s:%d/body" % (self.asked_host(), self.http_port))
+        elif self.path == "/ca.pem" and self.ca_pem is not None:
+            self.plain(200, self.ca_pem, head)
         else:
             super().respond(head)
 
@@ -62,8 +74,13 @@ def main():
     cert = argument("--cert")
     key = argument("--key")
     if cert is None or key is None:
-        print("usage: tls_fixture_server.py --cert FILE --key FILE", file=sys.stderr)
+        print("usage: tls_fixture_server.py --cert FILE --key FILE"
+              " [--ca FILE] [--lifetime SECS]", file=sys.stderr)
         return 2
+    ca = argument("--ca")
+    if ca is not None:
+        with open(ca, "rb") as f:
+            Handler.ca_pem = f.read()
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     httpd.daemon_threads = True
@@ -79,7 +96,7 @@ def main():
     print(Handler.http_port, flush=True)
     print(Handler.tls_port, flush=True)
 
-    threading.Timer(60, lambda: os._exit(0)).start()
+    threading.Timer(lifetime(sys.argv[1:]), lambda: os._exit(0)).start()
     threading.Thread(target=tlsd.serve_forever, daemon=True).start()
     try:
         httpd.serve_forever()

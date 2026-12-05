@@ -1,0 +1,132 @@
+# test/test_cli.ritz - grab's command line, end to end, against the fixture.
+#
+# `cli.run` is the whole program: each case hands it an argv and the Linux
+# dial function and checks the exit code the binary would return, for a
+# real outcome against test/fixture_server.py on 127.0.0.1.
+
+import ritzlib.fs { read_file, unlink }
+import ritzlib.gvec { Vec }
+import ritzlib.process { Process, spawn }
+import ritzlib.span { span_from_ptr }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import http.tcp { TcpStream }
+
+import lib.cli { run }
+import lib.exit { ExitCode }
+import lib.tcp_dial { dial_tcp }
+
+# Port 1 (tcpmux): no test host serves it, so a connect is refused.
+const CLOSED_URL: StrView = "http://127.0.0.1:1/body"
+
+# The fixture's base URL, `http://127.0.0.1:PORT`.
+[[test_helper]]
+fn fixture_base(child: @&Process) -> String
+    let port_line: Vec<u8> = child.read_line()
+    let port: i64 = port_line.as_view().trim().parse_i64().unwrap_or(0)
+    assert port > 0, "the fixture prints its port"
+    var base: String = string_from("http://127.0.0.1:")
+    base.push_i64(port)
+    base
+
+fn with_path(base: @String, path: StrView) -> String
+    var out: String = base.clone()
+    out.push_str(path)
+    out
+
+# The code grab exits with for `args` (the program name first).
+fn exit_of(args: [StrView]) -> i32
+    let code: ExitCode = run<TcpStream>(args, dial_tcp)
+    code.code()
+
+[[test]]
+fn test_cli_writes_the_body_and_exits_0() -> i32
+    let argv: [1]StrView = ["test/fixture_server.py"]
+    var child: Process = match spawn("python3", span_from_ptr<StrView>(@argv[0], 1))
+        Ok(process) => process
+        Err(_) =>
+            assert false, "python3 runs the fixture server"
+            return 1
+    defer child.cleanup()
+    let base: String = fixture_base(@&child)
+    let out_path: String = sandbox_path("grab_cli_ok", ".out")
+    unlink(out_path.as_view())
+
+    let url: String = with_path(@base, "/redirect1")
+    let args: [5]StrView = ["grab", "-s", "-o", out_path.as_view(), url.as_view()]
+    let code: i32 = exit_of(@args)
+    let written = read_file(out_path.as_view())
+    unlink(out_path.as_view())
+    assert code == 0, "a redirected 200 exits 0"
+    match written
+        Ok(text) =>
+            assert text.eq("hello grab\n"), "-o holds the final body"
+            pass
+        Err(_) =>
+            assert false, "-o wrote the body"
+            pass
+    0
+
+[[test]]
+fn test_cli_usage_errors_exit_2() -> i32
+    let no_url: [2]StrView = ["grab", "-s"]
+    assert exit_of(@no_url) == 2, "no URL"
+    let unknown: [3]StrView = ["grab", "--no-such-option", "http://127.0.0.1/"]
+    assert exit_of(@unknown) == 2, "an unknown option"
+    let scheme: [3]StrView = ["grab", "-s", "ftp://127.0.0.1/"]
+    assert exit_of(@scheme) == 2, "an unsupported scheme"
+    0
+
+[[test]]
+fn test_cli_help_exits_0() -> i32
+    let args: [2]StrView = ["grab", "--help"]
+    assert exit_of(@args) == 0, "--help"
+    0
+
+[[test]]
+fn test_cli_failures_exit_with_their_documented_code() -> i32
+    let argv: [1]StrView = ["test/fixture_server.py"]
+    var child: Process = match spawn("python3", span_from_ptr<StrView>(@argv[0], 1))
+        Ok(process) => process
+        Err(_) =>
+            assert false, "python3 runs the fixture server"
+            return 1
+    defer child.cleanup()
+    let base: String = fixture_base(@&child)
+
+    let name_host: [3]StrView = ["grab", "-s", "http://grab.example.test/"]
+    assert exit_of(@name_host) == 6, "a host name has no resolver: 6"
+
+    let refused: [3]StrView = ["grab", "-s", CLOSED_URL]
+    assert exit_of(@refused) == 7, "a refused connect: 7"
+
+    let loop_url: String = with_path(@base, "/loop")
+    let looping: [3]StrView = ["grab", "-s", loop_url.as_view()]
+    assert exit_of(@looping) == 8, "a redirect loop past the cap: 8"
+
+    let missing_url: String = with_path(@base, "/notfound")
+    let failing: [4]StrView = ["grab", "-s", "--fail", missing_url.as_view()]
+    assert exit_of(@failing) == 22, "--fail on a 404: 22"
+    let tolerated: [5]StrView = ["grab", "-s", "-o", "/dev/null", missing_url.as_view()]
+    assert exit_of(@tolerated) == 0, "a 404 without --fail is a reply: 0"
+
+    let body_url: String = with_path(@base, "/body")
+    var unwritable: String = sandbox_path("grab_cli_write", "")
+    unwritable.push_str("/no-such-dir/out")
+    let write_args: [5]StrView = ["grab", "-s", "-o", unwritable.as_view(), body_url.as_view()]
+    assert exit_of(@write_args) == 23, "-o into a missing directory: 23"
+
+    let slow_url: String = with_path(@base, "/slow")
+    let timing: [5]StrView = ["grab", "-s", "--max-time", "1", slow_url.as_view()]
+    assert exit_of(@timing) == 28, "a slow server past --max-time: 28"
+
+    var https_url: String = string_from("https")
+    https_url.push_str(body_url.as_view().skip(4))
+    let no_bundle: String = sandbox_path("grab_cli_cacert", ".missing.pem")
+    let tls_args: [5]StrView = [
+        "grab", "-s", "--cacert", no_bundle.as_view(), https_url.as_view(),
+    ]
+    assert exit_of(@tls_args) == 60, "an unreadable --cacert bundle: 60"
+    0
