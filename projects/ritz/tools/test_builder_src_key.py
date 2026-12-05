@@ -20,8 +20,10 @@ plumbing cannot hide behind another test going green.
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -216,6 +218,61 @@ def test_runtime_version_script_is_a_staged_input():
     roots = set(builder_src_key.staged_roots(REPO_ROOT, "HEAD"))
     assert "projects/ritz/runtime/hosted_hide.ver" in roots
     assert "projects/ritz/runtime/ritz_start.x86_64.ll" in roots
+    # The Harland linker scripts ship too, one directory down.
+    assert "projects/ritz/runtime/harland/linker_pie.ld" in roots
+
+
+@pytest.fixture(scope="module")
+def staged_tree(tmp_path_factory) -> Path:
+    """stage_tree.stage() of this checkout: what the image's /rz holds.
+    The checkout need not have built ritz1, so the shipped binary is
+    stood in for by a file every checkout has."""
+    stage_tree = builder_src_key.stage_tree
+    dest = tmp_path_factory.mktemp("stage")
+    saved = stage_tree.SELFHOSTED
+    stage_tree.SELFHOSTED = "projects/ritz/ritz.toml"
+    try:
+        stage_tree.stage(REPO_ROOT, dest)
+    finally:
+        stage_tree.SELFHOSTED = saved
+    return dest
+
+
+def _linker_scripts(manifest: Path) -> list[str]:
+    """Every `[bin.NAME.linker] script` a ritz.toml names."""
+    bins = tomllib.loads(manifest.read_text()).get("bin", [])
+    return [b[b["name"]]["linker"]["script"] for b in bins
+            if "linker" in b.get(b.get("name", ""), {})
+            and "script" in b[b["name"]]["linker"]]
+
+
+# A file outside its package a test reads, named the way the tests name
+# one: `const NAME: StrView = "../<project>/..."`. A bare "../x" literal is
+# usually a path-traversal input, not a read.
+SIBLING_READ = re.compile(r'^const \w+: StrView = "(\.\./[^"]+)"', re.MULTILINE)
+
+
+def test_the_image_has_every_file_a_build_or_a_matrix_test_reads(staged_tree):
+    """What the image's builds and builder_matrix.py's tests open outside a
+    package must be staged with it:
+
+    - the script each freestanding bin's manifest names, which `rz build
+      --all` links with: the Harland scripts under
+      projects/ritz/runtime/harland/ above all;
+    - a sibling file a matrix package's tests read: each is mounted alone
+      beside the image's /rz/projects (stage_tree.DATA_FILES)."""
+    named = 0
+    for manifest in sorted((staged_tree / "projects").rglob("ritz.toml")):
+        for script in _linker_scripts(manifest):
+            named += 1
+            assert (manifest.parent / script).resolve().is_file(), \
+                f"{manifest.relative_to(staged_tree)} names {script}, which the image lacks"
+    assert named > 10  # a floor: a survey that finds no script proves nothing
+    for pkg in builder_matrix.MATRIX_PACKAGES:
+        for src in sorted((REPO_ROOT / "projects" / pkg / "test").rglob("*.ritz")):
+            for rel in SIBLING_READ.findall(src.read_text()):
+                assert (staged_tree / "projects" / pkg / rel).resolve().is_file(), \
+                    f"{src.relative_to(REPO_ROOT)} reads {rel}, which the image lacks"
 
 
 def test_matrix_packages_are_not_inputs():

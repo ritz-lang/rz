@@ -125,6 +125,30 @@ def test_archives_link_after_the_objects(tmp_path, monkeypatch):
 
 
 @pytest.mark.unit
+def test_a_named_linker_script_that_is_missing_fails_the_link(tmp_path, monkeypatch, capsys):
+    """A bin whose manifest names a script the tree lacks fails with the
+    path, under either producer, instead of linking at the no-script
+    layout."""
+    rld = tmp_path / "rld"
+    rld.write_text("#!/bin/sh\n")
+    rld.chmod(0o755)
+    monkeypatch.setenv("RITZ_RLD", str(rld))
+    cmds = _capture_steps(monkeypatch)
+    for producer in ("rld", "ld"):
+        monkeypatch.setenv("RITZ_LINK_PRODUCER", producer)
+        script = tmp_path / f"{producer}.ld"
+        cfg = bp.BinaryConfig(name="k", src_path=tmp_path / "k.ritz", additional_sources=[],
+                              freestanding=True, linker_script=script)
+        cmds.clear()
+        assert not bp.link_freestanding_elf(cfg, tmp_path / "k.elf", [tmp_path / "x.o"])
+        assert cmds == []
+        assert str(script) in capsys.readouterr().err
+        script.write_text("ENTRY(main)\n")
+        assert bp.link_freestanding_elf(cfg, tmp_path / "k.elf", [tmp_path / "x.o"])
+        assert cmds[0][cmds[0].index("-T") + 1] == str(script)
+
+
+@pytest.mark.unit
 def test_archives_link_in_a_group_after_the_objects_under_ld(tmp_path, monkeypatch):
     monkeypatch.setenv("RITZ_LINK_PRODUCER", "ld")
     cmds = _capture_steps(monkeypatch)
