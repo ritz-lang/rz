@@ -51,9 +51,7 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
 . "$SCRIPT_DIR/accel.sh"
-if [ -z "${ACCEL:-}" ]; then
-    detect_accel
-fi
+accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
@@ -143,8 +141,8 @@ serial="$WORK/$NIC.log"
 echo "=== Boot ($NIC): resolve under two profiles (fixtures on $default_port and $corp_port)"
 timeout "$TIMEOUT" python3 "$SCRIPT_DIR/resolve_session.py" \
     "$serial" "$TIMEOUT" "$DEFAULT_ANSWER" "$CORP_ANSWER" -- \
-    qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split -accel "$ACCEL" \
-    -cpu Haswell-v1 -smp 4 -m 2G \
+    qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" \
+    -smp 4 -m 2G \
     -device intel-iommu,intremap=on,eim=on \
     -display none -no-reboot -monitor none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \

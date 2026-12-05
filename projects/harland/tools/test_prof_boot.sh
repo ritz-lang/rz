@@ -18,7 +18,8 @@
 #     prof_target.ritz, and the callgrind file carries its cost under
 #     fn=hot_loop.
 #
-# KVM (-accel kvm -cpu host) where /dev/kvm opens, else TCG, said up front;
+# KVM where QEMU can start under it (tools/accel.sh), else TCG at four
+# times the cap, said up front;
 # the timer samples either way.
 #
 # rprof is a host tool the boot only runs: build the rdb package first.
@@ -40,7 +41,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
-TIMEOUT="${BOOT_TIMEOUT:-180}"
 RPROF="$PROJECTS_DIR/rdb/build/debug/rprof"
 TARGET_SOURCE="prof_target.ritz"
 
@@ -59,16 +59,9 @@ else
     [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
 fi
 
-ACCEL=(-cpu Haswell-v1) MODE=TCG
-if ( exec 3<>/dev/kvm ) 2>/dev/null \
-    && printf 'quit\n' | timeout 60 qemu-system-x86_64 -accel kvm -machine none \
-        -display none -nodefaults -monitor stdio >/dev/null 2>&1; then
-    ACCEL=(-accel kvm -cpu host) MODE=KVM
-    echo "boot: KVM"
-else
-    TIMEOUT=$((TIMEOUT * 4))
-    echo "boot: TCG (KVM unavailable)"
-fi
+. "$SCRIPT_DIR/accel.sh"
+accel_setup
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-180}")
 
 # The OS image in out/<compiler>/<profile>/, built once per compiler per
 # gate by indium/tools/build_os.sh and consumed read-only here.
@@ -104,7 +97,7 @@ done
 
 LOG="$WORK/prof_boot.log"
 echo "--- boot: prof /test/prof_target (timeout ${TIMEOUT}s)"
-timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL[@]}" -smp 2 -m 2G \
+timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 2 -m 2G \
     -display none -no-reboot -monitor none -serial "file:$LOG" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
     -drive "format=raw,file=fat:rw:$ESP" \
@@ -187,5 +180,5 @@ if [ "$rc" -ne 0 ]; then
     echo "-----------------------"
     exit 1
 fi
-echo "PASS: /test/prof_target profiled on Harland and rendered on the host ($MODE)"
+echo "PASS: /test/prof_target profiled on Harland and rendered on the host ($ACCEL)"
 exit 0

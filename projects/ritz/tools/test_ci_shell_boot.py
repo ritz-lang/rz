@@ -359,6 +359,7 @@ def tree(tmp_path):
     (root / "projects/rzsh/ritz.toml").write_text(
         '[package]\nname = "rzsh"\n\n[[bin]]\nname = "rzsh"\ntarget_os = "harland"\n')
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
+    shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
     shutil.copy(REPO / "projects/indium/tools/os_build.py",
                 root / "projects/indium/tools/os_build.py")
@@ -395,6 +396,7 @@ def _run(tree, *, replies=None, tty_replies=None, qemu=True,
         "PATH": path,
         "HOME": str(tree["tmp"]),
         "SKIP_BUILD": "1",
+        "ACCEL": "kvm",
         "BOOT_TIMEOUT": "5",
         "SHELL_TYPE_DELAY": "0",
         "OVMF_CODE": str(tree["ovmf"]),
@@ -465,6 +467,7 @@ def test_a_step_killed_at_its_timeout_keeps_its_serial_log(tree):
         "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}",
         "HOME": str(tree["tmp"]),
         "SKIP_BUILD": "1",
+        "ACCEL": "kvm",
         "BOOT_TIMEOUT": "120",
         "OVMF_CODE": str(tree["ovmf"]),
         "STUB_LOG": str(tree["tmp"] / "stub.log"),

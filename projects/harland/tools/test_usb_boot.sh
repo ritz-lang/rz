@@ -83,7 +83,9 @@
 # Usage: tools/test_usb_boot.sh [enumerate|keyboard|keyboard-msi|keyboard-poll|keyboard-hub]
 #                                                       (default enumerate)
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
-#        BOOT_TIMEOUT=N seconds for the boot (default 120)
+#        BOOT_TIMEOUT=N seconds for the boot (default 120; TCG: x4)
+#        ACCEL=kvm|tcg  the accelerator (default: KVM where it works, else
+#                       TCG; tools/accel.sh)
 #        KEEP_WORK=DIR  copy the serial log (usb.log), or the keyboard boot's
 #                       screens (usb-kbd-screens.txt), into DIR
 #        OVMF_CODE=F    OVMF firmware to use (default: search the usual paths)
@@ -109,7 +111,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
-TIMEOUT="${BOOT_TIMEOUT:-120}"
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -129,6 +130,10 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
 qemu-system-x86_64 -device help 2>/dev/null | grep -q '"qemu-xhci"' || setup_error "this QEMU has no qemu-xhci device"
+
+. "$SCRIPT_DIR/accel.sh"
+accel_setup
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-120}")
 
 # The initramfs ships every Harland [[bin]] by rule
 # (indium/tools/indium_build.py; indium docs/DISTRIBUTION.md section 5).
@@ -188,8 +193,11 @@ if [ "$KBD" = 1 ]; then
     # The keyboard's slot: behind the hub it is the second device.
     KSLOT=1
     [ "$MODE" = keyboard-hub ] && KSLOT=2
+    # The keyboard can come up after rzsh's prompt (behind the hub, under
+    # KVM), and the kernel's USB log then lands on the prompt's line: once
+    # it is ready, Enter gives a prompt on a line of its own.
     common=(
-        --expect "\\[usb\\] hc1 slot $KSLOT: keyboard ready \\(endpoint 0x81, interval [0-9]+, $VIA\\)"
+        --send "\\[usb\\] hc1 slot $KSLOT: keyboard ready \\(endpoint 0x81, interval [0-9]+, $VIA\\)" 'ret'
         --send '(?m)^rzsh>$' 'e c h o spc h i ret'
         --expect '(?m)^rzsh> echo hi\nhi$'
         --send '(?m)^hi\nrzsh>$' 'slash t e s t slash s p i n ret'
@@ -241,7 +249,7 @@ if [ "$KBD" = 1 ]; then
     python3 "$SCRIPT_DIR/fbcon_screen.py" watch --qmp "$WORK/qmp.sock" --shots "$WORK/kbd" \
         --timeout "$TIMEOUT" "${steps[@]}" \
         --absent 'KERNEL PANIC|!!! EXCEPTION !!!' -- \
-        qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 1 -m 2G \
+        qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 1 -m 2G \
         -machine q35,i8042=off -serial none -display none -vga std -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
         -drive "format=raw,file=fat:rw:$ESP" \
@@ -259,7 +267,7 @@ if [ "$KBD" = 1 ]; then
 fi
 SERIAL="$WORK/usb.log"
 : > "$SERIAL"
-timeout "$TIMEOUT" qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 2 -m 2G \
+timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 2 -m 2G \
     -display none -no-reboot -monitor none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
     -drive "format=raw,file=fat:rw:$ESP" \

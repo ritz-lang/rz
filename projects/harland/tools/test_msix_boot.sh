@@ -205,7 +205,9 @@
 #
 # Usage: tools/test_msix_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
-#        BOOT_TIMEOUT=N seconds for the boot (default 120)
+#        BOOT_TIMEOUT=N seconds for the boot (default 120; TCG: x4)
+#        ACCEL=kvm|tcg  the accelerator (default: KVM where it works, else
+#                       TCG; tools/accel.sh)
 #        KEEP_WORK=DIR  copy the serial logs (msix.log, msix-vtd.log,
 #                       msix-vtd-shell.log, msix-e1000e.log,
 #                       msix-e1000e-shell.log, msix-e1000e-msi.log,
@@ -225,7 +227,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
-TIMEOUT="${BOOT_TIMEOUT:-120}"
 BOOTS="${BOOTS:-pc vtd vtd-shell e1000e e1000e-shell e1000e-msi e1000e-msi-shell}"
 
 EXIT_SETUP=3
@@ -246,6 +247,10 @@ OVMF_VARS=""
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
+
+. "$SCRIPT_DIR/accel.sh"
+accel_setup
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-120}")
 
 # Same packages as test_tier1_boot.sh, from the one list: init's suite
 # spawns them, and harland/system builds /bin/netd, the vtd boot's NIC
@@ -320,7 +325,7 @@ EOF
 # The e1000e-msi boots (AGAST #4895) run the X99's APIC mode: xAPIC, with
 # 8-bit IRTE destinations.
 qemu_cmd() {
-    local name="$1" esp="$2" initramfs="$3" netdev="$4" nic="${5:-virtio}" wire="${6:-}" machine=(-machine pc) iommu=() platform="" vars=() nic_dev net cpu=Haswell-v1
+    local name="$1" esp="$2" initramfs="$3" netdev="$4" nic="${5:-virtio}" wire="${6:-}" machine=(-machine pc) iommu=() platform="" vars=() nic_dev net accel=("${ACCEL_ARGS[@]}")
     if [ "$name" != pc ]; then
         # intremap=on wants the split irqchip; eim=on because the kernel
         # runs the LAPIC in x2APIC mode (32-bit IRTE destinations). The
@@ -328,8 +333,9 @@ qemu_cmd() {
         machine=(-machine q35,kernel-irqchip=split)
         iommu=(-device intel-iommu,intremap=on,eim=on)
         # ... except on the X99's APIC mode: no x2APIC on the CPU (QEMU's
-        # DMAR has no opt-out to ask for xAPIC) and 8-bit destinations.
-        case "$name" in e1000e-msi*) iommu=(-device intel-iommu,intremap=on,eim=off); cpu=Haswell-v1,-x2apic ;; esac
+        # DMAR has no opt-out to ask for xAPIC) and 8-bit destinations. The
+        # CPU model is ACCEL_ARGS' last word.
+        case "$name" in e1000e-msi*) iommu=(-device intel-iommu,intremap=on,eim=off); accel[-1]+=,-x2apic ;; esac
         platform=",iommu_platform=on"
     fi
     if [ -n "$OVMF_VARS" ]; then
@@ -350,7 +356,7 @@ qemu_cmd() {
             -netdev "dgram,id=wire0,local.type=inet,local.host=127.0.0.1,local.port=${wire%%:*},remote.type=inet,remote.host=127.0.0.1,remote.port=${wire##*:}"
             -netdev hubport,id=hp2,hubid=0,netdev=wire0)
     fi
-    qemu=(qemu-system-x86_64 -audio none "${machine[@]}" -cpu "$cpu" -smp 4 -m 2G
+    qemu=(qemu-system-x86_64 -audio none "${machine[@]}" "${accel[@]}" -smp 4 -m 2G
         "${iommu[@]}"
         -display none -no-reboot -monitor none
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}"
