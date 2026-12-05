@@ -8,16 +8,19 @@
 # tools/fbcon_screen.py takes a QMP screendump every second and decodes the
 # console's text with the kernel's own font table. Two boots:
 #
-#   console  init_interactive as /bin/init. The screen must show the boot
-#            banner (replayed from the klog ring when the console starts),
-#            the kernel's "No COM1" line and rzsh's `rzsh> ` prompt, and
-#            then CPU 0 must go idle (HLT=1): rzsh is blocked in read(0),
-#            which before #4868 spun for ever on LSR's floating data-ready
-#            bit, feeding 0xFF into the line discipline. No panic on screen.
+#   console  init_interactive as /bin/init. The screen must show rzsh's
+#            `rzsh> ` prompt, and then CPU 0 must go idle (HLT=1): rzsh is
+#            blocked in read(0), which before #4868 spun for ever on LSR's
+#            floating data-ready bit, feeding 0xFF into the line discipline.
+#            No panic on screen.
 #   panic    the same disk plus \harland\panic-test: the kernel raises #UD
 #            once the console is up. The screen must show the KERNEL PANIC
 #            banner, the exception ("Invalid Opcode"), the register dump and
-#            the recent-log tail, drawn with interrupts off.
+#            the recent-log tail, drawn with interrupts off. That tail is
+#            where the boot banner, the "No COM1" line and the console's own
+#            start line are checked: the panic screen stays up, while on the
+#            console boot hello_gfx clears them and the log scrolls them
+#            away within a second, too soon for a screendump poll under KVM.
 #
 # Usage: tools/test_fbcon_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
@@ -52,9 +55,7 @@ else
 fi
 
 . "$SCRIPT_DIR/accel.sh"
-# The kernel banner is on screen only until hello_gfx clears it. Under KVM
-# that is too short for a screendump poll on a loaded host (AGAST #5740).
-accel_tcg "the kernel banner is on screen too briefly under KVM to screendump"
+accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
 # The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
@@ -89,12 +90,8 @@ boot() {
             break
         fi
     done
-    # Poll four times a second: the kernel banner and the "No COM1" line are
-    # replayed when the console starts and init's hello_gfx clears the screen
-    # ~0.4 s later, so the 1 s default can step over them (seen on a loaded
-    # gate host: both lines "never on screen", the boot otherwise fine).
     python3 "$SCRIPT_DIR/fbcon_screen.py" watch --qmp "$dir/qmp.sock" --shots "$dir" \
-        --timeout "$TIMEOUT" --poll 0.25 "$@" -- \
+        --timeout "$TIMEOUT" "$@" -- \
         qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 1 -m 2G \
         -serial none -display none -vga std -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
@@ -115,19 +112,21 @@ boot() {
 
 rc=0
 boot console \
-    --expect 'Hello from Harland!' \
-    --expect 'No COM1 \(serial probe\)' \
-    --expect 'Console: framebuffer text console on' \
     --expect '(?m)^rzsh>' \
     --idle-after '(?m)^rzsh>' \
     --absent 'KERNEL PANIC|!!! EXCEPTION !!!' || rc=1
 
+# The log lines are matched after the tail's heading, so only the panic
+# screen's copy of them counts.
+TAIL='--- recent kernel log ---[\s\S]*'
 touch "$WORK/esp/harland/panic-test"
 boot panic \
+    --expect "${TAIL}Hello from Harland!" \
+    --expect "${TAIL}No COM1 \\(serial probe\\)" \
+    --expect "${TAIL}Console: framebuffer text console on" \
     --expect '\*\*\* KERNEL PANIC \*\*\*  Harland has stopped\.' \
     --expect 'Vector: 6 \(Invalid Opcode\)' \
     --expect 'RIP: ' \
-    --expect '--- recent kernel log ---' \
     --expect '\[panic-test\] raising #UD' || rc=1
 
 [ "$rc" -eq 0 ] && echo "PASS: harland's framebuffer console with no COM1"
