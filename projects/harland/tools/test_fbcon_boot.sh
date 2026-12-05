@@ -21,7 +21,7 @@
 #
 # Usage: tools/test_fbcon_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
-#        BOOT_TIMEOUT=N  seconds each boot may take (default 300)
+#        BOOT_TIMEOUT=N  seconds each boot may take (default 300; TCG: x4)
 #        KEEP_WORK=DIR   copy each boot's screens (fbcon-*.txt) into DIR
 #        OVMF_CODE=F     OVMF firmware to use (default: search the usual paths)
 #
@@ -34,7 +34,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
-TIMEOUT="${BOOT_TIMEOUT:-300}"
 SHELL_INIT=init_interactive
 
 EXIT_SETUP=3
@@ -51,6 +50,12 @@ else
     done
     [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
 fi
+
+. "$SCRIPT_DIR/accel.sh"
+# The kernel banner is on screen only until hello_gfx clears it. Under KVM
+# that is too short for a screendump poll on a loaded host (AGAST #5740).
+accel_tcg "the kernel banner is on screen too briefly under KVM to screendump"
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
 # The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
@@ -90,7 +95,7 @@ boot() {
     # gate host: both lines "never on screen", the boot otherwise fine).
     python3 "$SCRIPT_DIR/fbcon_screen.py" watch --qmp "$dir/qmp.sock" --shots "$dir" \
         --timeout "$TIMEOUT" --poll 0.25 "$@" -- \
-        qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 1 -m 2G \
+        qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 1 -m 2G \
         -serial none -display none -vga std -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
         -drive "format=raw,file=fat:rw:$WORK/esp" \

@@ -115,6 +115,7 @@ def _tree(root: Path) -> Path:
     # ...which sources the OS-image helper (AGAST #5062) and the shared
     # socket-dir picker (AGAST #4282).
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
+    shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
     sock_dir_sh = root / "projects" / "ritz" / "tools" / SOCK_DIR_SH.name
     sock_dir_sh.parent.mkdir(parents=True)
     shutil.copy(SOCK_DIR_SH, sock_dir_sh)
@@ -173,7 +174,7 @@ def test_tier1_monitor_socket_fits_sun_path_under_long_tmpdir(tmp_path):
     mon_file = tmp_path / "mon.path"
     for hang, rc, line in CASES:
         env = dict(os.environ, TMPDIR=str(tmpdir), PATH=f"{bins}:{os.environ['PATH']}",
-                   SKIP_BUILD="1", OVMF_CODE=str(ovmf), BOOT_TIMEOUT="20",
+                   SKIP_BUILD="1", ACCEL="kvm", OVMF_CODE=str(ovmf), BOOT_TIMEOUT="20",
                    BOOT_STALL="2", POWEROFF_WAIT="5", FAKE_QEMU_MON=str(mon_file),
                    FAKE_QEMU_HANG=hang)
         r = subprocess.run(["bash", str(script), "native"], capture_output=True,

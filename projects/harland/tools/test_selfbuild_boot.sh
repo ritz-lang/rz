@@ -30,9 +30,9 @@
 # copy-out time and line count, the ELF's size and sha256, and the boot's
 # wall time.
 #
-# KVM (-accel kvm -cpu host) where QEMU's KVM accelerator starts
-# (tools/accel.sh), else TCG at four times the cap; REQUIRE_KVM=1 makes TCG
-# a SKIP (exit 0) instead, for the gate.
+# KVM where QEMU can start under it (tools/accel.sh), else TCG at four
+# times the cap; REQUIRE_KVM=1 makes TCG a SKIP (exit 0) instead, for the
+# gate.
 #
 # Usage: tools/test_selfbuild_boot.sh
 #        SKIP_BUILD=1    consume the existing out/<compiler>/<profile>/ image
@@ -68,20 +68,7 @@ fi
 
 # shellcheck source=SCRIPTDIR/accel.sh
 . "$SCRIPT_DIR/accel.sh"
-if [ -z "${ACCEL:-}" ]; then
-    detect_accel
-fi
-if [ "$ACCEL" = kvm ]; then
-    ACCEL_ARGS=(-accel kvm -cpu host)
-    echo "boot: KVM"
-else
-    if [ "${REQUIRE_KVM:-0}" = 1 ]; then
-        echo "SKIP: KVM unavailable (REQUIRE_KVM=1)"
-        exit 0
-    fi
-    ACCEL_ARGS=(-cpu Haswell-v1)
-    echo "boot: TCG (KVM unavailable)"
-fi
+accel_setup
 # A KVM boot took 739 s: 292 s building, 414 s sending the ELF over COM1 at
 # ~40 KB/s. 1200 s is 1.6x that. Down to ~600 once the copy-out is fast
 # (AGAST #5715). The guest has no display (-vga none): fbcon drawing 16 MB

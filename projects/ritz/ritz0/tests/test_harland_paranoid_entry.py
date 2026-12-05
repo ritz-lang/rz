@@ -51,6 +51,7 @@ SYSRET_CATCH = SRC / "arch" / "x86_64" / "sysret_catch.ritz"
 CPU_SMP = SRC / "arch" / "x86_64" / "cpu_smp.ritz"
 POSTINIT = SRC / "postinit.ritz"
 TIER1 = HARLAND / "tools" / "test_tier1_boot.sh"
+ACCEL_SH = HARLAND / "tools" / "accel.sh"
 MAIN_YML = REPO / ".github" / "workflows" / "main.yml"
 
 
@@ -212,13 +213,15 @@ def test_tier1_has_a_kvm_mode_that_skips_without_kvm():
     # Skipped, not failed, where KVM can't run, and decided before any build.
     # tools/test_tier1_boot_kvm_skip.py drives each skip (absent, unopenable,
     # accelerator fails) and the FAIL of a broken boot under working KVM.
-    gate = sh.index('[ "$MODE" = kvm ]; then\n    KVM_DEV=')
+    gate = sh.index('[ "$MODE" = kvm ]; then\n    detect_accel\n    [ "$ACCEL" = kvm ] || skip_kvm')
     # AGAST #5062: the one build is os_out_build (os_out.sh), sourced after
     # this gate; the boot itself never builds.
     build = re.search(r"^os_out_build$", sh, re.M)
     assert build and gate < build.start()
-    assert '( exec 3<>"$KVM_DEV" )' in sh, "open the device read-write, not [ -r ]/[ -w ]"
-    assert "-accel kvm" in sh
+    # accel.sh's probe opens the device and starts QEMU's KVM accelerator.
+    probe = ACCEL_SH.read_text()
+    assert '( exec 3<>"$dev" )' in probe, "open the device read-write, not [ -r ]/[ -w ]"
+    assert "-accel kvm" in probe
     # It requires the real non-canonical exit's fault in ring 0.
     assert "sysret_ring0 kvm" in sh
     fn = sh[sh.index("sysret_ring0() {"):]

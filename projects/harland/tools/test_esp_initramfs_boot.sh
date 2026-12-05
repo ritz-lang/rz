@@ -34,7 +34,9 @@
 #
 # Usage: tools/test_esp_initramfs_boot.sh [esp|grub|reserve|all]   (default: all)
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
-#        BOOT_TIMEOUT=N seconds for the boot (default 120)
+#        BOOT_TIMEOUT=N seconds for the boot (default 120; TCG: x4)
+#        ACCEL=kvm|tcg  the accelerator (default: KVM where it works, else
+#                       TCG; tools/accel.sh)
 #        KEEP_WORK=DIR  copy the serial logs (esp-initramfs.log,
 #                       grub-initramfs.log, reserve-initramfs.log) into DIR
 #        OVMF_CODE=F    OVMF firmware to use (default: search the usual paths)
@@ -50,7 +52,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
-TIMEOUT="${BOOT_TIMEOUT:-120}"
 
 MODE="${1:-all}"
 
@@ -77,6 +78,10 @@ OVMF_VARS=""
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
+
+. "$SCRIPT_DIR/accel.sh"
+accel_setup
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-120}")
 
 # The initramfs ships every Harland [[bin]] by rule
 # (indium/tools/indium_build.py; indium docs/DISTRIBUTION.md section 5).
@@ -111,7 +116,7 @@ boot() {
     fi
     local serial="$WORK/$1-initramfs.log"
     : > "$serial"
-    timeout "$TIMEOUT" qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 4 -m 2G \
+    timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G \
         -display none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
         -drive "format=raw,file=fat:rw:$2" \

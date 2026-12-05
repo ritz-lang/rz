@@ -40,7 +40,9 @@
 #
 # Usage: tools/test_virtio_keyboard_boot.sh
 #        SKIP_BUILD=1     consume the existing out/<compiler>/<profile>/ image
-#        BOOT_TIMEOUT=N   seconds the boot may take (default 300)
+#        BOOT_TIMEOUT=N   seconds the boot may take (default 300; TCG: x4)
+#        ACCEL=kvm|tcg    the accelerator (default: KVM where it works, else
+#                         TCG; tools/accel.sh)
 #        POWEROFF_WAIT=N  seconds QEMU gets to power off after the verdict
 #                         (default 15)
 #        KEEP_WORK=DIR    copy serial.log into DIR
@@ -53,7 +55,6 @@ set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
-TIMEOUT="${BOOT_TIMEOUT:-300}"
 POWEROFF_WAIT="${POWEROFF_WAIT:-15}"
 
 # sendkey name and the evdev code virtio-input must deliver.
@@ -78,6 +79,10 @@ OVMF_VARS=""
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
+
+. "$SCRIPT_DIR/accel.sh"
+accel_setup
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
 # The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
 # compiler per gate by projects/indium/tools/build_os.sh.
@@ -106,8 +111,8 @@ fi
 # q35 with the PS/2 controller off, no USB controller and no other input
 # device: virtio-keyboard-pci is the machine's only keyboard.
 python3 - "$WORK/serial.log" "$TIMEOUT" "$POWEROFF_WAIT" "$KEYS" -- \
-    qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 1 -m 512M \
-    -machine q35,accel=tcg,i8042=off \
+    qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 1 -m 512M \
+    -machine q35,i8042=off \
     -display none -no-reboot \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
     -drive "format=raw,file=fat:rw:$WORK/esp" \

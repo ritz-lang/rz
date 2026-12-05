@@ -25,7 +25,7 @@
 # remapping on in extended interrupt mode (drivers/iommu/vtd.ritz), and
 # MSI-X entries and redirection entries carry IRT handles whose entries hold
 # 32-bit destinations, so APIC ID 256 is no longer rerouted. Under KVM the
-# IOMMU needs kernel-irqchip=split (ACCEL=kvm); TCG takes it as is.
+# IOMMU needs kernel-irqchip=split; TCG takes it as is.
 # QEMU validates each IRTE's source ID (a wrong requester ID loses the NVMe
 # interrupts), but passes compatibility-format MSIs through whatever CFI
 # says, so "nothing bypasses the table" is pinned at source level only
@@ -71,9 +71,10 @@
 #
 # Usage: tools/test_irq_dest_boot.sh
 #        IRQ_DEST_BOOTS="plain vtd amdvi"  which boots to run (default all)
-#        ACCEL=kvm      boot under KVM (default TCG)
+#        ACCEL=kvm|tcg  the accelerator (default: KVM where it works, else
+#                       TCG; tools/accel.sh)
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
-#        BOOT_TIMEOUT=N seconds for the boot (default 240)
+#        BOOT_TIMEOUT=N seconds for the boot (default 240; TCG: x4)
 #        KEEP_WORK=DIR  copy the serial logs (irq-dest.log, irq-dest-vtd.log,
 #                       irq-dest-amdvi.log) into DIR
 #        OVMF_CODE=F    OVMF firmware to use (default: search the usual paths)
@@ -88,7 +89,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
-TIMEOUT="${BOOT_TIMEOUT:-240}"
 # Same packages as test_tier1_boot.sh: init's suite spawns all of them.
 # The CPU the AP gets: APIC ID = socket 1 << 8 (core IDs take 8 bits).
 AP_APIC_ID=256
@@ -115,6 +115,13 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
 
+# x2APIC on the CPU: APIC ID 256 is out of xAPIC's reach. The cold-plugged
+# AP is the same model as the BSP (ACCEL_ARGS' last word, without flags).
+. "$SCRIPT_DIR/accel.sh"
+accel_setup Haswell-v1,+x2apic
+AP_CPU="${ACCEL_ARGS[-1]%%,*}-x86_64-cpu"
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-240}")
+
 # The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
 . "$HARLAND_DIR/tools/os_out.sh"
@@ -138,11 +145,8 @@ python3 -c 'import sys; open(sys.argv[1], "wb").truncate(16 << 20)' "$WORK/nvme.
 
 # boot NAME SERIAL: boot the machine, NAME "vtd" / "amdvi" with that IOMMU.
 boot() {
-    local name="$1" serial="$2" machine="q35" accel=() iommu=() vars=() pxb=()
-    if [ "${ACCEL:-}" = kvm ]; then
-        accel=(-accel kvm)
-        [ "$name" != plain ] && machine="q35,kernel-irqchip=split"
-    fi
+    local name="$1" serial="$2" machine="q35" iommu=() vars=() pxb=()
+    [ "$ACCEL" = kvm ] && [ "$name" != plain ] && machine="q35,kernel-irqchip=split"
     # The IOMMU first: it must exist before the PCI devices it remaps.
     [ "$name" = vtd ] && iommu=(-device intel-iommu,intremap=on,eim=on)
     [ "$name" = amdvi ] && iommu=(-device amd-iommu,intremap=on,xtsup=on)
@@ -155,9 +159,9 @@ boot() {
         vars=(-drive "if=pflash,format=raw,file=$WORK/vars-$name.fd")
     fi
     : > "$serial"
-    timeout "$TIMEOUT" qemu-system-x86_64 -audio none -machine "$machine" "${accel[@]}" -cpu Haswell-v1,+x2apic \
+    timeout "$TIMEOUT" qemu-system-x86_64 -audio none -machine "$machine" "${ACCEL_ARGS[@]}" \
         -smp 1,sockets=2,cores=200,maxcpus=400 \
-        -device Haswell-v1-x86_64-cpu,socket-id=1,core-id=0,thread-id=0 \
+        -device "$AP_CPU,socket-id=1,core-id=0,thread-id=0" \
         "${iommu[@]}" \
         -m 2G -display none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
