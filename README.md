@@ -85,7 +85,7 @@ authoritative list; [`PROJECTS.md`](PROJECTS.md) describes each one.
 | Workspace tooling | `rz` (native CLI), `builder` (builder image) |
 | Native toolchain | `razm` (assembler), `rllvm` (IR), `rld` (linker), `rdb` (debugger) |
 | Operating system | `harland` (microkernel), `indium` (distribution), `coreutils`, `ls`, `dash`, `rzsh` |
-| Desktop and graphics | `prism` (display server), `iris` (rendering), `angelo` (fonts), `imaging` (codecs) |
+| Desktop and graphics | `prism` (display server), `iris` (UI toolkit: layout, paint, input), `angelo` (fonts), `imaging` (codecs) |
 | Web and network | `valet` (HTTP server), `zeus` (process runner), `spire` (framework), `http`, `dns`, `ssh`, `grab`, `fakelan` |
 | Data and storage | `goliath` (filesystem), `mausoleum` (document DB), `tome` (in-memory store) |
 | Cryptography and compression | `cryptosec`, `squeeze` |

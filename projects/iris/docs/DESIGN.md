@@ -1,0 +1,610 @@
+# Iris: the Ritz UI toolkit
+
+Status: **API sketch for sign-off.** The decisions in §1 were accepted on
+2026-12-05. No Iris code is written against this design until Aaron signs
+off on the API in §4 and the launcher in §9.
+
+Iris is how a Ritz program draws a user interface. You describe what the
+screen *is* as a tree of components built from your state, and Iris works out
+where everything goes, paints it, routes input back to you, and sends Prism
+only the pixels that changed. App code never writes a pixel offset.
+
+The model is modern React's (functional components, one-way data, one store),
+written in Ritz's own shape: an indented tree of plain function calls, enums for
+messages, and no closures, hooks or garbage collector.
+
+This replaces `projects/iris/DESIGN.md`, which described Iris as Tempest's CSS
+render tree. That code (17 files, 4 tests, `i32` constants for enums) is
+superseded; §11 says what survives.
+
+## 1. Decisions (accepted 2026-12-05)
+
+| # | Question | Answer |
+|---|---|---|
+| 1 | Scope | **One shared core.** `iris.core` is the box/flex/grid layout, paint, damage, hit-test and focus engine; `iris.ui` is the app toolkit on top. prism-wm's tiling is laid out by `iris.core`. Tempest lowers CSS boxes onto `iris.core` and keeps only CSS-only behaviour (inline flow, floats, margin collapse) in its own layer. |
+| 2 | State and events | **Elm-style messages into one store.** `view(@State) -> Node<Msg>` builds a value tree; widgets emit `Msg` values; `update(@&State, Msg)` is the only place app state changes. |
+| 3 | Layout | **Flex + grid, no offsets.** A flex subset and a track grid; intrinsic sizes from angelo (text) and imaging (images). The only escape hatch is a `canvas` leaf that owns its own pixels. |
+| 4 | Syntax | **Indented builder functions.** An indented block under a call supplies that node's children. This needs one language feature (§10, L1). |
+| 5 | Components | **Props functions plus the store, no hooks.** A component is `fn name(props..) -> Node<Msg>`. Purely visual state (hover, pressed, caret, selection-in-field, scroll offset) belongs to the Iris widget, keyed by node identity. |
+| 6 | Rendering | **Retained tree with damage; theme tokens.** Iris diffs the new tree against the last by key, re-lays out only dirty subtrees, repaints only what moved or changed, and submits damage rects to prismd (#5731). Layout is in logical pixels with a per-surface scale factor for HiDPI. |
+| 7 | Input and accessibility | **All four, staged:** hit testing and pointer input, focus with keyboard navigation, an accessibility tree, and IME/compose. The first three ship with the first consumer; IME is its own milestone. |
+| 8 | Proof | **The ALT+` launcher** is the worked example (§9) and the first consumer, followed by the greeter, prism-open's chooser and Buddhafinger's graphical driver (#5588). |
+
+## 2. Why
+
+Every Prism screen to date places its pixels by hand. `prism/src/wm/launcher.ritz`
+carries `PANEL_MAX_W = 560`, `FIELD_H = 52`, `ROW_H = 36`, `TEXT_PAD = 12` and
+`SCREEN_MARGIN = 48`. Its `panel_rect` works out geometry, `launcher_paint`
+draws that geometry, and `click` maps a click back through the same
+arithmetic. That's three copies of one layout, kept consistent by hand.
+The greeter has a fourth. Each new screen (prism-open's chooser,
+Buddhafinger's graphical driver, settings, the browser chrome) would repeat
+it, and none of them would be keyboard-navigable or readable by a screen
+reader or a test.
+
+prism-wm already proves the alternative: its workspace is a tree of splits with
+weights (`wm/layout.ritz`), which is a one-axis flex container. Iris
+generalises that tree into a toolkit and gives every screen the same one.
+
+## 3. Layering
+
+```
+  app (launcher, greeter, chooser, buddhafinger, settings, ...)
+     │ view(@State) -> Node<Msg>          update(@&State, Msg)
+     ▼                                         ▲
+  iris.ui ── widgets (text, field, button, list, ...), App runner, Theme
+     │                                         │ Msg
+     ▼                                         │
+  iris.core ── node tree · diff by key · layout (flex, grid, measure)
+              · paint list · damage · hit test · focus · a11y tree
+     │            │               │                 ▲
+     ▼            ▼               ▼                 │ input events
+  angelo       imaging     prismd surface (shm buffer + damage rects)
+  (shape,      (decode     ── one Iris surface per app window/layer
+   measure,     to RGBA8)
+   raster)
+
+  prism-wm ── uses iris.core layout only: a workspace is a flex/grid
+              container whose leaves are client surfaces, not widgets.
+  tempest ──  lowers styled DOM boxes to iris.core boxes; inline flow,
+              floats and margin collapse stay in tempest.
+```
+
+`iris.core` has no knowledge of Prism. It lays out and paints into an RGBA
+buffer it is lent, and it reports damage. That keeps it host-testable: a layout
+or paint test runs on Linux with no display server, and a golden image is a
+byte comparison. `iris.ui`'s `App` runner is the one piece that talks to
+prismd, through a `DisplayPort` trait that the greeter (`greeter/app.ritz`)
+already uses as its display seam.
+
+## 4. The programming model
+
+### 4.1 One store, one writer
+
+```ritz
+# The launcher's whole state. Nothing else in the app changes.
+struct Launcher
+    query: String
+    hits: Vec<LaunchItem>
+    selected: i64
+
+# Everything a user can do to the launcher.
+enum Msg
+    QueryChanged(String)
+    Move(i64)               # +1 down, -1 up
+    Pick(i64)               # a row, by index
+    Run                     # Enter on the selection
+    Dismiss                 # Escape, or a click outside
+
+impl App<Msg> for Launcher
+    fn view(self: @Launcher) -> Node<Msg>
+        ...
+    fn update(self: @&Launcher, msg: Msg) -> Effect
+        ...
+```
+
+A frame goes one way:
+
+```
+input event ─► hit test / focus ─► Msg ─► update(@&State, Msg) ─► Effect
+                                                     │
+            prismd ◄─ damage ◄─ paint ◄─ layout ◄─ diff ◄─ view(@State)
+```
+
+`update` is the only `@&State` in the program. `view` reads state through
+`@State` and returns an owned tree, so it can't change anything. There's no
+two-way binding: a text field shows the `query` it was given and reports an
+edit as `QueryChanged`. The tree owns its nodes, the store owns the state,
+and the borrow rules have nothing shared to argue about.
+
+`update` returns an `Effect` for work that leaves the app: `Effect.None`,
+`Effect.Close`, `Effect.Request(...)` for a capability call such as a launch.
+`Effect` keeps `update` testable as a pure function: a test feeds messages and
+checks the state and the effects, with no display.
+
+### 4.2 Nodes are values
+
+```ritz
+pub struct Node<M>          # opaque: kind, props, modifiers, children, key
+```
+
+An element function returns a `Node<M>`. Its required inputs are positional
+arguments. Everything optional is a chained modifier that consumes and returns
+the node, which compiles today:
+
+```ritz
+text(hit.label()).grow(1).tone(Tone.Strong)
+```
+
+### 4.3 Children are an indented block (language feature L1)
+
+An indented block under a call whose type implements `Children<C>` supplies
+that node's children, one per expression line:
+
+```ritz
+column()
+    .gap(Space.M)
+    .pad(Space.L)
+    text_field(@s.query, on_query)
+    row().align(Align.Center)
+        icon(Icon.Search)
+        text(hint).tone(Tone.Muted)
+```
+
+The block is ordinary Ritz. `let`, `if` and `for` work in it, and each
+expression statement of type `C` becomes the next child:
+
+```ritz
+column()
+    for i in 0..s.hits.len()
+        hit_row(s.hits.get(i), i == s.selected, i)
+    if s.hits.len() == 0
+        text(HINT).tone(Tone.Muted)
+```
+
+Lines that begin with `.` before the first child continue the call's modifier
+chain, as above, so a node's props sit directly under its name.
+
+It desugars to a `var` and `add_child` calls, with no allocation the plain
+form wouldn't make:
+
+```ritz
+var n: Node<Msg> = column()
+n = n.gap(Space.M)
+for i in 0..s.hits.len()
+    n.add_child(hit_row(s.hits.get(i), i == s.selected, i))
+n
+```
+
+That is all the "DSL" is. The feature is general: anything with
+`add_child` (an HTML builder in valet, a test fixture, a TOML writer) gets the
+same syntax. It goes into the compiler first, with tests on both compilers,
+before any Iris code uses it (§10).
+
+### 4.4 Components are functions
+
+```ritz
+# One result row. `index` is what a click on it reports.
+fn hit_row(hit: @LaunchItem, selected: bool, index: i64) -> Node<Msg>
+    row()
+        .key(index)
+        .gap(Space.S)
+        .pad(Space.S)
+        .surface(if selected then Surface.Selected else Surface.Plain)
+        .on_click(Msg.Pick(index))
+        .role(Role.Option)
+        text(hit.label()).grow(1)
+        text(hit.command()).tone(Tone.Muted).truncate(Truncate.Middle)
+```
+
+A component takes props, returns a node and holds no state. To share one,
+call it. To give it new behaviour, pass a different message. There is
+nothing to register and no lifecycle.
+
+### 4.5 Events without closures
+
+Ritz has no closures (`|x| ...` is refused), so an event carries a **message
+value**, not a callback:
+
+- `.on_click(Msg.Pick(index))`: the message is built while `view` runs, with
+  the data it needs already inside it.
+- An event that produces data (a field's new text, a slider's value) takes
+  a `fn(T) -> M` pointer and Iris calls it with the data:
+
+  ```ritz
+  fn on_query(text: String) -> Msg
+      Msg.QueryChanged(text)
+  ```
+
+  With language feature L2 (§10), the variant can be passed directly as
+  `text_field(@s.query, Msg.QueryChanged)`. Until then the one-line fn above is
+  the form.
+- A key the focused widget doesn't consume bubbles up to the nearest
+  `.on_key(fn(Key) -> Option<M>)`. That is how a list gets Up/Down and an app
+  gets Escape.
+
+### 4.6 Widget-local visual state
+
+Hover, pressed, the caret, the selection inside a field, a list's scroll
+offset and an animation's progress don't belong in the app store, and putting
+them there would make every app re-implement a text field. Iris keeps each in
+the retained node, found again by the node's key path on the next frame. App
+state is what the app means; visual state is what the toolkit draws. If an app
+needs one of these as data (for example, "scroll to the selection"), it states
+it as a prop (`.scroll_to(index)`), and Iris applies it.
+
+## 5. Layout
+
+### 5.1 Model
+
+Every node is a box with padding and an optional border. App code never
+sets `x`, `y` or a pixel size. Units:
+
+```ritz
+pub enum Length
+    Auto                    # from content (intrinsic size)
+    Px(f32)                 # logical pixels; scaled per surface
+    Fr(f32)                 # a share of the free space (flex grow / grid fr)
+    Pct(f32)                # of the parent's content box
+```
+
+Spacing, radii and type sizes come from theme tokens (`Space.S/M/L`,
+`Radius.M`, `Type.Body`), so a screen built only from tokens rescales and
+rethemes without edits. `Px` exists for the rare fixed thing (an icon's 24 px).
+
+### 5.2 Flex
+
+`row()` and `column()` are flex containers. The supported set is CSS flexbox
+without its legacy corners:
+
+| Container | Item |
+|---|---|
+| `.gap(Space)` | `.grow(f32)`, `.shrink(f32)`, `.basis(Length)` |
+| `.pad(Space)`, `.pad_x`, `.pad_y` | `.width(Length)`, `.height(Length)` |
+| `.align(Align)`: cross axis | `.min_w/.max_w/.min_h/.max_h(Length)` |
+| `.justify(Justify)`: main axis | `.align_self(Align)` |
+| `.wrap(bool)` | `.aspect(f32)` |
+
+There's no `order` and no negative margins. `margin` exists only as `gap` and
+`pad`.
+
+### 5.3 Grid
+
+`grid(cols, rows)` takes track lists (`[Length]`, `Fr` for shares), with
+`.cell(col, row)` and `.span(cols, rows)` on items. That covers forms (label
+column + field column), icon grids, the chooser's app tiles and prism-wm's
+Bento preset.
+
+### 5.4 Overlays without offsets
+
+`stack()` lays its children on top of each other in the same box, each
+aligned by `.align_self`. A popover is a `stack` with the popup aligned to an
+**anchor** node by key (`.anchor(key, Edge.Below)`), not placed at a
+coordinate. The launcher's "a quarter of the way down the screen" is a
+column with a `Fr(1)` spacer above and a `Fr(3)` spacer below.
+
+### 5.5 Intrinsic size
+
+Layout is two passes over dirty subtrees: **measure** (min-content and
+max-content per axis, under the parent's constraints) and then **arrange**.
+Leaves measure themselves:
+
+- `text` asks angelo to shape the string at the theme's face and size, and
+  returns the line box. Wrapping text measures at the available width.
+- `image` reports its decoded natural size (imaging), scaled per `fit`.
+- `canvas(fn ...)` takes a size from its props and paints itself (a terminal
+  grid, DOOM's framebuffer, a game). It is the only node that sees pixels.
+
+### 5.6 prism-wm on the same engine
+
+A workspace becomes an `iris.core` box tree whose leaves are client surfaces.
+`Vsplit` is a row of `Fr(1)` leaves, `Hsplit` a column, `Bento` a grid with a
+`Fr(2)` master, and `Full` a stack. The `GAP` constant becomes the container's
+`gap`. `places()` and `configure_all` keep their contract (one `Rect` per live
+surface) and are computed by `iris.core.layout`, so the tests in
+`test_wm_layout.ritz` stay as they are and act as the regression gate.
+
+## 6. Rendering
+
+### 6.1 Retained tree, diff by key
+
+Iris keeps the last frame's tree. A new `view` result is matched to it
+child by child: by `.key` where one is given, and by position and kind
+otherwise. Each matched node compares its props:
+
+- no change: its layout and pixels are reused;
+- paint-only change (colour, surface, text of equal measure): the node is
+  repainted;
+- size-affecting change: measure re-runs up to the first ancestor whose size
+  does not change, then arrange runs down from there.
+
+Unmatched nodes are created or dropped, and their widget-local state goes with
+them. Lists that reorder must set `.key`. The diff reports a missing key on a
+`for`-built child as a warning in debug builds.
+
+### 6.2 Paint and damage
+
+Paint walks dirty nodes into a paint list (fill rect, rounded rect, border,
+glyph run, image blit, canvas) and rasterises it into the surface's buffer,
+clipped to the damaged rects. The union of the rects that changed is sent to
+prismd with the buffer (#5731's damage model). The greeter's rule from #5724
+holds for every Iris app: park on events, not timers, and damage only what
+changed. A caret blink or a hover damages one small rect.
+
+Pixels are premultiplied RGBA (as prismterm's #5577), so `Surface` tokens may be
+semitransparent and composite correctly over the workspace.
+
+### 6.3 Theme
+
+```ritz
+pub struct Theme
+    surfaces: SurfaceColors     # Plain, Raised, Sunken, Selected, Overlay
+    tones: ToneColors           # Strong, Normal, Muted, Accent, Danger
+    space: SpaceScale           # S, M, L, XL in logical px
+    radius: RadiusScale
+    type_ramp: TypeRamp         # Body, Small, Title, Mono: face + size
+    focus_ring: Color
+```
+
+Components refer to **roles** (`Surface.Selected`, `Tone.Muted`, `Space.M`),
+never colours. The App runner resolves roles against the session's `Theme`, so
+a theme change damages the whole surface and nothing else in the app changes.
+The launcher's six `LAUNCHER_*` colour constants become the default theme.
+
+### 6.4 Scale
+
+Layout runs in logical pixels. Each surface has a scale factor (1.0, 1.25,
+1.5, 2.0) from prismd. Iris multiplies at paint time and asks angelo for
+glyphs at the physical size, so text is crisp rather than scaled bitmaps.
+Hit testing divides back.
+
+## 7. Input
+
+### 7.1 Pointer
+
+prismd delivers pointer events in surface coordinates. Iris hit-tests the
+retained layout, top-most first and respecting clips and `stack` order. It
+updates hover and pressed state (visual state, §4.6) and fires the node's
+`.on_click` / `.on_scroll` / `.on_drag` message. A press captures the pointer to
+its node until release. A click outside every node of a `.modal()` root
+fires that root's `.on_outside(Msg)`; the launcher's dismiss uses this.
+
+### 7.2 Focus and the keyboard
+
+Focusable widgets (fields, buttons, list options, anything marked
+`.focusable()`) form a focus order in tree order. Tab and Shift+Tab move
+through it, and `.focus_scope()` traps it inside a popup. A widget handles
+the keys that are its job: a field edits text, moves the caret and selects;
+a button takes Space and Enter; a `list` moves its active option with
+Up/Down/Home/End/PageUp/PageDown and reports the change as a message. Keys
+it doesn't use bubble up to `.on_key`. `.autofocus()` says where focus starts
+when the surface maps. The focus ring is drawn by Iris from the theme, so no
+app forgets it.
+
+### 7.3 The accessibility tree
+
+Every node has a role (`Button`, `TextField`, `List`, `Option`, `Heading`, `Image`,
+...), an accessible name (its text, or `.label(...)` where there's no visible
+text), and state (focused, selected, disabled, expanded, value). Iris derives
+it from the tree it already has. It serves two consumers:
+
+1. **Tests.** `ui.find(Role.Option, "Terminal")`, `ui.focused()`,
+   `ui.press(Key.Down)`, `ui.click(node)` drive an app headlessly, by meaning
+   rather than coordinates. This is the API every Iris consumer's tests use.
+2. **Assistive technology**, through a prismd endpoint, later. The tree's
+   shape is fixed now so that endpoint is a transport, not a redesign.
+
+### 7.4 IME and compose
+
+A text field holds a **pre-edit** span: text that is composed but not yet
+committed, drawn underlined at the caret. It gets a protocol with prismd for
+the candidate window's anchor rect. Until the IME milestone, fields take
+committed text only, but the field's state machine has the pre-edit slot from
+day one so adding IME does not change the widget's API.
+
+## 8. The widget set for the first consumers
+
+| Widget | Kind | First user |
+|---|---|---|
+| `row`, `column`, `grid`, `stack`, `spacer` | layout | all |
+| `text`, `icon`, `image` | leaf | all |
+| `text_field`, `password_field` | focusable | launcher, greeter |
+| `button` | focusable | greeter, chooser |
+| `list` + `option` | focusable, keyed, scrolls | launcher, chooser |
+| `scroll` | container | chooser, Buddhafinger |
+| `canvas` | leaf, owns pixels | Buddhafinger, prismterm, DOOM |
+
+Each widget is a component in `iris.ui` written against `iris.core`, the same
+way an app would write one. Nothing in the set is privileged.
+
+## 9. Worked example: the launcher
+
+This is the whole UI of the ALT+` launcher in the proposed API: what
+`panel_rect`, `launcher_paint`, `click`, `move_selection` and the field
+editing in `type_key` (about 200 lines) become. Ranking and the registry
+(`launcher/rank.ritz`, `registry.ritz`) don't change. The launch still goes
+to prism-session through `LaunchHost`, now as an `Effect`.
+
+```ritz
+# The launcher: a resident floating panel that runs a command by name.
+import ritzlib.gvec { Vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import iris.ui { App, Effect, Node, column, row, spacer, text, text_field, list, option }
+import iris.ui { Align, Fr, Key, Role, Space, Surface, Tone, Truncate }
+import launcher.rank { rank }
+import launcher.registry { Registry }
+import wm.launch { LaunchItem, LaunchRequest }
+
+const PANEL_WIDTH: f32 = 560.0
+const VISIBLE_ROWS: i64 = 8
+const HINT: StrView = "type a command"
+
+# The launcher's whole state: the field, the ranked hits, the active row.
+pub struct Launcher
+    registry: Registry
+    query: String
+    hits: Vec<LaunchItem>
+    active: i64
+
+pub enum Msg
+    QueryChanged(String)
+    Activate(i64)           # the list's active row moved here
+    Pick(i64)               # a row was clicked or Entered
+    Dismiss
+
+fn on_query(text: String) -> Msg
+    Msg.QueryChanged(text)
+
+fn on_active(index: i64) -> Msg
+    Msg.Activate(index)
+
+# Escape anywhere in the panel dismisses it.
+fn panel_keys(key: Key) -> Option<Msg>
+    match key
+        Key.Escape => Some(Msg.Dismiss)
+        _ => None
+
+impl App<Msg> for Launcher
+    # The panel: a card a quarter of the way down, a field over the hits.
+    fn view(self: @Launcher) -> Node<Msg>
+        column().align(Align.Center).modal().on_outside(Msg.Dismiss)
+            spacer(Fr(1.0))
+            column()
+                .width(Px(PANEL_WIDTH))
+                .surface(Surface.Overlay)
+                .pad(Space.M)
+                .gap(Space.S)
+                .on_key(panel_keys)
+                .focus_scope()
+                text_field(@self.query, on_query)
+                    .placeholder(HINT)
+                    .autofocus()
+                    .label("Run")
+                hit_list(@self.hits, self.active)
+            spacer(Fr(3.0))
+
+    fn update(self: @&Launcher, msg: Msg) -> Effect
+        match msg
+            QueryChanged(q) =>
+                self.query = q
+                self.hits = rank(@self.registry, self.query.as_view())
+                self.active = 0
+                Effect.None
+            Activate(i) =>
+                self.active = i
+                Effect.None
+            Pick(i) =>
+                let item: @LaunchItem = self.hits.get(i)
+                Effect.Request(LaunchRequest.new(item.command()))
+            Dismiss =>
+                Effect.Close
+
+# The ranked hits, at most VISIBLE_ROWS tall, scrolled to the active row.
+fn hit_list(hits: @Vec<LaunchItem>, active: i64) -> Node<Msg>
+    list(active, on_active)
+        .max_rows(VISIBLE_ROWS)
+        .on_choose(Msg.Pick(active))
+        for i in 0..hits.len()
+            hit_row(hits.get(i), i)
+
+# One hit: its name, and the command line it runs, dimmed.
+fn hit_row(hit: @LaunchItem, index: i64) -> Node<Msg>
+    option()
+        .key(index)
+        .on_click(Msg.Pick(index))
+        row().gap(Space.M).align(Align.Center)
+            text(hit.label()).grow(1.0)
+            text(hit.command()).tone(Tone.Muted).truncate(Truncate.Middle)
+```
+
+What you no longer write:
+
+- **Geometry.** `PANEL_MAX_W`, `FIELD_H`, `ROW_H`, `TEXT_PAD`, `BORDER` and
+  `SCREEN_MARGIN` are gone. The field's height is its font's line box plus
+  `Space.S`, a row's height is its text, and the panel is placed by two spacers.
+- **Hit testing.** `click(x, y, area)` is gone; `.on_click` is on the row.
+- **Field editing and selection.** The caret, typing, backspace, Up/Down,
+  Home/End and scrolling the list to the active row belong to `text_field` and
+  `list`.
+- **Painting.** No `launcher_paint`; the theme's `Overlay` surface replaces
+  the six colour constants.
+- **Damage.** Typing a character damages the field and the rows whose text
+  changed, without code in the launcher to say so.
+
+How it is tested:
+
+```ritz
+[[test]]
+fn test_launcher_down_then_enter_launches_the_second_hit() -> i32
+    var ui: TestUi<Launcher, Msg> = TestUi.new(launcher_with(["terminal", "doom"]))
+    ui.type_text("t")
+    ui.press(Key.Down)
+    let effect: Effect = ui.press(Key.Enter)
+    assert ui.focused_role() == Role.TextField, "focus stays in the field"
+    assert effect.requests_launch_of("doom"), "the second hit runs"
+    0
+```
+
+## 10. Language and ritzlib prerequisites
+
+No Concessions: Iris doesn't work around the language. These land in
+`projects/ritz` first, with tests on ritz0 and ritz1, and a `LANGUAGE_SPEC.md`
+section each:
+
+| Id | Feature | Why | Needed by |
+|---|---|---|---|
+| **L1** | **Trailing child block**: an indented block under an expression statement whose type implements `Children<C>` desugars to `add_child` calls; `for`/`if`/`let` allowed inside; leading `.` lines continue the modifier chain. | The tree reads as its shape (§4.3). Without it the tree is method chains or bracketed arrays, which Aaron declined. | I1 onward |
+| L2 | **An enum variant is a fn value**: `Msg.QueryChanged` where a `fn(String) -> Msg` is expected. | Removes the one-line adapter fns (§4.5). | nice to have; I3 |
+| L3 | **A generic trait** `App<M>` with `view`/`update`, if `impl Trait<T> for S` is not already supported in both compilers. | The runner is generic over the app and its message type. | I3 |
+| R1 | `ritzlib` `f32` helpers the layout math needs (`min`, `max`, `clamp`, `round`, `floor`), if missing. | Layout is float math in logical px. | I1 |
+
+L2 and L3 get confirmed against the spec while L1 is designed. Each that
+turns out to exist already is dropped from the list.
+
+## 11. What happens to the existing Iris code
+
+The current `lib/` (style types as `i32` constants, a block-layout start, a
+render-node tree and a layer stub) predates the standard and models a CSS
+cascade, not an app toolkit. It is replaced, not migrated:
+
+- `lib/layout/box.ritz`'s box model and `lib/composite/layer.ritz`'s idea of
+  layers for transforms and opacity carry into `iris.core` as typed enums and
+  structs.
+- `lib/style/` (computed CSS styles) moves to Tempest's side of the line, when
+  Tempest's lowering is built (milestone I9).
+- The root `DESIGN.md` is deleted in favour of this document, and the README is
+  rewritten to describe Iris as the UI toolkit.
+
+## 12. Milestones
+
+| Id | Milestone | Gate |
+|---|---|---|
+| I0 | Language prerequisites L1 (and L2/L3/R1 as confirmed) in ritz0 and ritz1 | spec section, tests on both compilers |
+| I1 | `iris.core` layout: boxes, flex, grid, stack, measure protocol, diff by key, dirty propagation | host tests of layout results; a property test that arranging twice is a fixed point |
+| I2 | `iris.core` paint: paint list, raster into a lent RGBA buffer, damage rects, theme roles, scale; text through angelo and images through imaging | golden-image tests at 1.0 and 2.0 scale; a test that one-node changes damage only that node |
+| I3 | `iris.ui` runtime: `App<M>`, `Effect`, the runner on a prismd surface through `DisplayPort`, pointer, focus, keyboard nav, the accessibility tree, `TestUi` | headless tests through `TestUi`; one QEMU boot that maps an Iris surface |
+| I4 | **The launcher on Iris** (first consumer); `wm/launcher.ritz` loses its geometry | launcher tests rewritten on `TestUi`; QEMU gate: ALT+`, type, Down, Enter launches |
+| I5 | Greeter and prism-open's chooser (#5587) on Iris | their existing QEMU gates stay green |
+| I6 | prism-wm's workspace layout computed by `iris.core` | `test_wm_layout.ritz` unchanged and green |
+| I7 | Buddhafinger's graphical driver (#5588) as an Iris app with a `canvas` text grid | Buddhafinger opens and edits a file in Prism |
+| I8 | IME and compose: pre-edit, candidate anchor, a compose-key input method | a test composing a non-Latin string |
+| I9 | Tempest lowers CSS boxes onto `iris.core` (under the parked P9 browser milestone) | Tempest renders a flex page through Iris |
+
+I1 and I2 are host-only and can run in parallel once I0's L1 lands. I3 needs
+both. The launcher (I4) is the sign-off of the whole design: if the launcher
+isn't clearly shorter and clearer than today's file, the API is wrong and
+changes before I5.
+
+## 13. Open points for sign-off
+
+1. **The API sketch in §4 and §9**: builder functions, positional required
+   props with chained modifiers, the trailing child block, messages as values,
+   and `fn(T) -> M` pointers for data-carrying events.
+2. **Leading-`.` modifier lines (§4.3).** These let props sit under the node's
+   name instead of on one long line. The alternative is to keep all modifiers
+   on the call's line and wrap with the language's normal continuation.
+3. **Named arguments** stay out (Ritz has none). Optional props are modifiers.
+   If named arguments are wanted for Ritz generally, that's a separate language
+   decision, and Iris would adopt them when they exist.
