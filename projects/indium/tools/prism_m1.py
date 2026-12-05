@@ -72,17 +72,14 @@ sys.path.insert(0, str(FBCON_TOOLS))
 
 import fbcon_screen  # noqa: E402  (QMP, PPM, send-key)
 import prism_session  # noqa: E402  (font faces and the text decoder)
+from prism_session import (  # noqa: E402  (the login's key-to-frame budget)
+    KEY_BUDGET_KVM_MS, KEY_BUDGET_TCG_MS, KEY_SHOW_TIMEOUT_S,
+    key_budget_ms, key_tokens, keylag_verdict, rect_rgb, uses_kvm,
+)
 
 EXIT_FAIL = 1
 EXIT_SETUP = 3
 POLL_S = 0.2
-
-# The longest a typed key may take to reach the screen, from send-key to the
-# screendump that shows it, by the machine's accelerator.
-KEY_BUDGET_TCG_MS = 250.0
-KEY_BUDGET_KVM_MS = 50.0
-# How long one key may take to show at all before the phase gives up.
-KEY_SHOW_TIMEOUT_S = 10.0
 
 # prismd's readiness announcement, as init reads it. One line, naming both
 # the server and the state; init's own chatter ("starting prismd") is not.
@@ -180,41 +177,10 @@ def type_keys(text: str) -> str:
     return " ".join(tokens)
 
 
-def uses_kvm(qemu_argv: list[str]) -> bool:
-    """Whether a QEMU command line runs on KVM rather than TCG."""
-    for i, arg in enumerate(qemu_argv):
-        if arg == "-enable-kvm":
-            return True
-        if arg in ("-accel", "-machine", "-M") and i + 1 < len(qemu_argv):
-            opts = qemu_argv[i + 1].split(",")
-            if opts[0] == "kvm" or "accel=kvm" in opts or any(
-                o.startswith("accel=kvm") for o in opts
-            ):
-                return True
-    return False
-
-
-def key_budget_ms(qemu_argv: list[str], override: float | None) -> float:
-    """The key-to-frame budget for this machine: `override`, else by accelerator."""
-    if override is not None:
-        return override
-    return KEY_BUDGET_KVM_MS if uses_kvm(qemu_argv) else KEY_BUDGET_TCG_MS
-
-
-def key_tokens(keys: str) -> list[str]:
-    """The keys of a send-key sequence that type into the field: all but Enter."""
-    return [k for k in keys.split() if k != "ret"]
-
-
 def field_bytes(frame: "Frame") -> bytes:
     """The RGB bytes of the login field's rect, row after row."""
     stage = _art().stage(frame.width, frame.height, _frame_face(frame))
-    fx, fy, fw, fh = stage.field
-    rows = []
-    for y in range(fy, fy + fh):
-        start = (y * frame.width + fx) * 3
-        rows.append(frame.rgb[start:start + fw * 3])
-    return b"".join(rows)
+    return rect_rgb(frame.width, frame.rgb, stage.field)
 
 
 def reddish(pixel: tuple[int, int, int]) -> bool:
@@ -601,14 +567,11 @@ class Watch:
                 return False
             # The key's release (send-key's hold time) lands before the next.
             time.sleep(fbcon_screen.KEY_GAP_S)
-        worst = max(lags)
-        shown = ", ".join(f"{ms:.0f}" for ms in lags)
-        if worst > self.key_budget_ms:
-            print(f"FAIL: {tag}: key-to-frame {worst:.0f} ms over the "
-                  f"{self.key_budget_ms:.0f} ms budget (keys: {shown} ms)")
+        ok, line = keylag_verdict(tag.lower(), lags, self.key_budget_ms)
+        if not ok:
+            print(f"FAIL: {line}")
             return False
-        print(f"KEYLAG {tag.lower()}: key-to-frame max {worst:.0f} ms, "
-              f"budget {self.key_budget_ms:.0f} ms (keys: {shown} ms)")
+        print(line)
         self.send(qmp, "ret")
         return True
 

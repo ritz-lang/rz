@@ -642,18 +642,14 @@ def _prism_session():
 
 
 @pytest.mark.unit
-def test_boot_driver_waits_for_the_last_numbered_line_and_the_prompt():
+def test_boot_driver_waits_for_the_numbered_lines_then_reads_scrollback():
+    """The last numbered line and the prompt end the output; an earlier line
+    is read only once the screen has scrolled back."""
     ps = _prism_session()
     live = [f"line {n}" for n in range(178, 201)] + ["rzsh>"]
     assert ps.numbered_done(live)
     assert not ps.numbered_done(live[:-1]), "output still streaming: no prompt yet"
     assert not ps.numbered_done(["line 1", "rzsh>"])
-
-
-@pytest.mark.unit
-def test_boot_driver_reads_an_earlier_line_only_once_scrolled_back():
-    ps = _prism_session()
-    live = [f"line {n}" for n in range(178, 201)] + ["rzsh>"]
     lowest = min(ps.numbered_lines(live))
     assert ps.scrolled_back(live, lowest) is None, "the live screen is not scrollback"
     page_up = [f"line {n}" for n in range(155, 179)]
@@ -986,3 +982,51 @@ def test_wallpaper_check_skips_the_desktop_indicator():
     assert ps.Art.wallpaper_shown(Plain(), width, height, bytes(frame))
     paint(0, 0, (0xFF, 0, 0))
     assert not ps.Art.wallpaper_shown(Plain(), width, height, bytes(frame))
+
+
+# --------------------------------------------------------------------------
+# Key-to-frame at the v1 login, the one `make prism` boots (AGAST #5733)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_v1_login_times_each_key_of_both_wrong_passwords():
+    """The session boots (`make prism`'s mode) type each wrong password one
+    key at a time, timed send-key to frame, at the first login and at the
+    login after the logout; the gate requires both KEYLAG lines, and
+    PRISM_ACCEL=kvm boots them on KVM too. The budget is 250 ms under TCG,
+    50 ms under KVM; prism_m1.py shares the helpers."""
+    ps = _prism_session()
+    for argv, kvm in ((["-cpu", "Haswell-v1"], False), (["-enable-kvm"], True),
+                      (["-accel", "kvm"], True), (["-accel", "tcg"], False),
+                      (["-machine", "q35,accel=kvm"], True),
+                      (["-machine", "q35,kernel-irqchip=split"], False)):
+        assert ps.uses_kvm(argv) == kvm, argv
+    assert ps.key_budget_ms(["-enable-kvm"], None) == 50.0
+    assert ps.key_budget_ms([], None) == 250.0
+    assert ps.key_budget_ms([], 75.0) == 75.0
+    assert ps.key_tokens("n o p e ret") == ["n", "o", "p", "e"]
+
+    ok, line = ps.keylag_verdict("login", [12.0, 40.4, 9.0], 250.0)
+    assert ok and line == "KEYLAG login: key-to-frame max 40 ms, budget 250 ms (keys: 12, 40, 9 ms)", line
+    ok, line = ps.keylag_verdict("relogin", [12.0, 260.0], 250.0)
+    assert not ok and line.startswith("relogin: key-to-frame 260 ms over the 250 ms budget"), line
+
+    # The field's pixels, row after row: a change outside it is not a key.
+    w = 4
+    rgb = bytes(range(w * 3 * 3))
+    want = rgb[(1 * w + 1) * 3:(1 * w + 3) * 3] + rgb[(2 * w + 1) * 3:(2 * w + 3) * 3]
+    assert ps.rect_rgb(w, rgb, (1, 1, 2, 2)) == want
+
+    source = (INDIUM / "tools" / "prism_session.py").read_text()
+    for tag in ("login", "relogin"):
+        call = f'type_timed(qmp, shots, art, face, WRONG, "{tag}", key_budget, deadline)'
+        assert source.count(call) == 1, tag
+    assert "fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(WRONG))" not in source
+    text = BOOT_SCRIPT.read_text()
+    assert '"KEYLAG login" "KEYLAG relogin"' in text, text
+    boot = text[text.index("boot() {"):text.index("# M1.5: the split session")]
+    assert "accel" in boot, boot
+    m1 = (INDIUM / "tools" / "prism_m1.py").read_text()
+    for name in ("def uses_kvm", "def key_budget_ms", "def key_tokens", "KEY_BUDGET_TCG_MS = "):
+        assert name not in m1, f"prism_m1.py duplicates {name}"
