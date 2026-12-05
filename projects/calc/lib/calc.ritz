@@ -1,0 +1,318 @@
+# calc: the calculator as Elm-style state. A `Calc` is the whole state, a
+# `Msg` is one button press, `update` is the only thing that changes a Calc
+# and `display` is what the screen shows. Nothing here draws, and nothing
+# allocates but the display's String.
+#
+# It is a conventional four-function calculator with immediate execution
+# (2 + 3 x 4 = is 20): an operator applies the pending one; = after = repeats
+# the last operation; an operator right after another replaces it; a digit
+# after = starts over; % takes a percentage of the left operand for + and -
+# and is a hundredth otherwise. An error (overflow, division by zero) stops
+# the calculator until C.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+
+import calc.decimal { Decimal, DecimalError, push_integer_digit }
+
+# Digits on the display, and so the longest number a user can type.
+pub const DISPLAY_WIDTH: i64 = 16
+
+const HUNDRED: i64 = 100
+const RADIX: i64 = 10
+const MAX_DIGIT: u8 = 9
+
+# An arithmetic button.
+pub enum Op
+    Add
+    Sub
+    Mul
+    Div
+
+impl Op
+    # left op right.
+    pub fn apply(
+        self: Op,
+        left: @Decimal,
+        right: @Decimal
+    ) -> Result<Decimal, DecimalError>
+        match self
+            Add => left.add(right)
+            Sub => left.sub(right)
+            Mul => left.mul(right)
+            Div => left.div(right)
+
+# One button press.
+pub enum Msg
+    Digit(u8)                   # 0 to 9; anything else is ignored
+    Point
+    Op(Op)
+    Equals
+    Percent
+    Negate
+    Clear                       # everything but the memory
+    ClearEntry                  # the number being typed
+    Backspace
+    MemoryAdd
+    MemorySub
+    MemoryRecall
+    MemoryClear
+
+# What the display shows, and so what the next press does.
+enum Phase
+    Typing                      # the entry; a digit extends it
+    Value                       # `operand`, from %, negate or recall; a digit replaces it
+    Operator                    # `acc`, just after an operator; a digit starts the right operand
+    Answer                      # `acc`, just after =; a digit starts over
+    Failed(DecimalError)        # only C leaves
+
+# The number being typed, as typed: "1.50" stays "1.50" until it is used.
+struct Entry
+    digits: [DISPLAY_WIDTH]u8   # ASCII digits, without the point
+    count: i64
+    point: Option<i64>          # how many digits precede the point
+    negative: bool
+
+# The operation = repeats: the last operator and its right operand.
+struct Repeat
+    op: Op
+    operand: Decimal
+
+# A calculator: what it shows, what is pending and what it remembers.
+pub struct Calc
+    phase: Phase
+    entry: Entry
+    operand: Decimal
+    acc: Decimal                # the left operand, or the last answer
+    pending: Option<Op>         # waiting for its right operand
+    repeat: Option<Repeat>
+    memory: Decimal
+
+fn entry_new() -> Entry
+    Entry { digits: [0; DISPLAY_WIDTH], count: 0, point: None, negative: false }
+
+impl Entry
+    fn is_empty(self: @Entry) -> bool
+        self.count == 0 and self.point.is_none()
+
+    fn push_digit(self: @&Entry, d: u8)
+        if self.count == DISPLAY_WIDTH
+            return
+        if self.count == 1 and self.point.is_none() and self.digits[0] == '0'
+            self.count = 0
+        self.digits[self.count] = '0' + d
+        self.count += 1
+
+    fn push_point(self: @&Entry)
+        if self.point.is_some()
+            return
+        if self.count == 0
+            self.push_digit(0)
+        self.point = Some(self.count)
+
+    fn pop(self: @&Entry)
+        match self.point
+            Some(before) =>
+                if before == self.count
+                    self.point = None
+                else
+                    self.count -= 1
+            None =>
+                if self.count > 0
+                    self.count -= 1
+        if self.is_empty()
+            self.negative = false
+
+    fn value(self: @Entry) -> Decimal
+        var coefficient: i64 = 0
+        for i in 0..self.count
+            coefficient = coefficient * RADIX + ((self.digits[i] - '0') as i64)
+        if self.negative
+            coefficient = 0 - coefficient
+        let places: i64 = match self.point
+            Some(before) => self.count - before
+            None => 0
+        Decimal.with_places(coefficient, places as u8)
+
+    # As typed, with the integer digits grouped in threes.
+    fn push_text(self: @Entry, out: @&String)
+        if self.negative
+            out.push('-')
+        if self.count == 0
+            out.push('0')
+        let integer: i64 = match self.point
+            Some(before) => before
+            None => self.count
+        for i in 0..integer
+            push_integer_digit(out, self.digits[i], integer - 1 - i)
+        if self.point.is_some()
+            out.push('.')
+            for i in integer..self.count
+                out.push(self.digits[i])
+
+impl Calc
+    # A calculator showing 0, with nothing pending and an empty memory.
+    pub fn new() -> Calc
+        Calc {
+            phase: Phase.Typing,
+            entry: entry_new(),
+            operand: Decimal.zero(),
+            acc: Decimal.zero(),
+            pending: None,
+            repeat: None,
+            memory: Decimal.zero()
+        }
+
+    # The calculator after one button press.
+    pub fn update(self: @&Calc, m: Msg)
+        match self.phase
+            Failed(_) =>
+                match m
+                    Clear => self.clear()
+                    _ => pass
+                return
+            Typing | Value | Operator | Answer => pass
+        match m
+            Digit(d) =>
+                if d <= MAX_DIGIT
+                    self.start_entry()
+                    self.entry.push_digit(d)
+            Point =>
+                self.start_entry()
+                self.entry.push_point()
+            Op(op) => self.press_op(op)
+            Equals => self.equals()
+            Percent => self.percent()
+            Negate => self.negate()
+            Clear => self.clear()
+            ClearEntry =>
+                self.entry = entry_new()
+                self.phase = Phase.Typing
+            Backspace =>
+                match self.phase
+                    Typing => self.entry.pop()
+                    Value | Operator | Answer | Failed => pass
+            MemoryAdd => self.store(Op.Add)
+            MemorySub => self.store(Op.Sub)
+            MemoryRecall =>
+                self.operand = self.memory
+                self.phase = Phase.Value
+            MemoryClear => self.memory = Decimal.zero()
+
+    # What the screen shows: the entry as typed, a number rounded to the
+    # display, or what went wrong.
+    pub fn display(self: @Calc) -> String
+        match self.phase
+            Typing =>
+                var out: String = string_new()
+                self.entry.push_text(@&out)
+                out
+            Value => self.operand.format(DISPLAY_WIDTH)
+            Operator | Answer => self.acc.format(DISPLAY_WIDTH)
+            Failed(e) => string_from(e.describe())
+
+    # The number on the display.
+    fn current(self: @Calc) -> Decimal
+        match self.phase
+            Typing => self.entry.value()
+            Value => self.operand
+            Operator | Answer => self.acc
+            Failed => Decimal.zero()
+
+    # A digit or point after anything but the entry begins a new one. After
+    # = nothing is pending, so the new number starts a new calculation.
+    fn start_entry(self: @&Calc)
+        match self.phase
+            Typing => pass
+            Value | Operator | Answer | Failed =>
+                self.entry = entry_new()
+                self.phase = Phase.Typing
+
+    # `r` becomes the answer shown in `next`, or the calculator fails.
+    fn settle(self: @&Calc, r: Result<Decimal, DecimalError>, next: Phase)
+        match r
+            Ok(v) =>
+                self.acc = v
+                self.phase = next
+            Err(e) => self.phase = Phase.Failed(e)
+
+    fn press_op(self: @&Calc, op: Op)
+        match self.phase
+            Typing | Value =>
+                let x: Decimal = self.current()
+                match self.pending
+                    Some(p) => self.settle(p.apply(@self.acc, @x), Phase.Operator)
+                    None => self.settle(Ok(x), Phase.Operator)
+            Answer => self.phase = Phase.Operator
+            Operator | Failed => pass
+        self.pending = Some(op)
+
+    fn equals(self: @&Calc)
+        match self.phase
+            Typing | Value => self.equals_on(self.current())
+            Operator => self.equals_on(self.acc)
+            Answer =>
+                match self.repeat
+                    Some(r) => self.settle(r.op.apply(@self.acc, @r.operand), Phase.Answer)
+                    None => pass
+            Failed => pass
+        self.pending = None
+
+    # = with `x` as the right operand: of the pending operator, which = will
+    # then repeat, or else of the operation = last repeated.
+    fn equals_on(self: @&Calc, x: Decimal)
+        match self.pending
+            Some(p) =>
+                self.repeat = Some(Repeat { op: p, operand: x })
+                self.settle(p.apply(@self.acc, @x), Phase.Answer)
+            None =>
+                match self.repeat
+                    Some(r) => self.settle(r.op.apply(@x, @r.operand), Phase.Answer)
+                    None => self.settle(Ok(x), Phase.Answer)
+
+    fn percent(self: @&Calc)
+        match self.percent_of(self.current())
+            Ok(v) =>
+                self.operand = v
+                self.phase = Phase.Value
+            Err(e) => self.phase = Phase.Failed(e)
+
+    # x percent: of the left operand when adding or subtracting, else x / 100.
+    fn percent_of(self: @Calc, x: Decimal) -> Result<Decimal, DecimalError>
+        let hundred: Decimal = Decimal.from_i64(HUNDRED)
+        let base: Decimal = match self.pending
+            Some(op) =>
+                match op
+                    Add | Sub => self.acc.mul(@x)?
+                    Mul | Div => x
+            None => x
+        base.div(@hundred)
+
+    fn negate(self: @&Calc)
+        match self.phase
+            Typing => self.entry.negative = not self.entry.negative
+            Value => self.operand = self.operand.neg()
+            Operator =>
+                self.operand = self.acc.neg()
+                self.phase = Phase.Value
+            Answer => self.acc = self.acc.neg()
+            Failed => pass
+
+    fn clear(self: @&Calc)
+        let memory: Decimal = self.memory
+        *self = Calc.new()
+        self.memory = memory
+
+    # M+ (op Add) or M- (op Sub): the displayed number into the memory. A
+    # typed number is then a value, so the next digit starts a new one.
+    fn store(self: @&Calc, op: Op)
+        let x: Decimal = self.current()
+        match op.apply(@self.memory, @x)
+            Ok(m) =>
+                self.memory = m
+                match self.phase
+                    Typing =>
+                        self.operand = x
+                        self.phase = Phase.Value
+                    Value | Operator | Answer | Failed => pass
+            Err(e) => self.phase = Phase.Failed(e)
