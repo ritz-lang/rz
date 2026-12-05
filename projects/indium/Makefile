@@ -505,8 +505,10 @@ rdb-smoke: shell-image
 # framebuffer-console path until the session maps the frame, so there are no
 # byte-at-a-time serial port writes on the graphics path. PRISM_LOG=1 keeps
 # build/prism-serial.log for debugging, still not on this terminal. Close the
-# window to quit: without mon:stdio there is no Ctrl-A x.
-PRISM_QEMU = $(QEMU) $(QEMU_CPU) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
+# window to quit: without mon:stdio there is no Ctrl-A x. QEMU runs under KVM
+# where it starts under it, else TCG on QEMU_CPU (tools/prism_qemu.sh, by
+# harland's tools/accel.sh; ACCEL=kvm|tcg overrides the probe).
+PRISM_QEMU = $(QEMU) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
 	$(PRISM_VIDEO) -device $(PRISM_KEYBOARD) \
 	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
 	-drive file=fat:$(PRISM_BOOT),format=raw,if=none,id=boot,readonly=on \
@@ -517,7 +519,8 @@ PRISM_QEMU = $(QEMU) $(QEMU_CPU) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
 prism: prism-image
 	@if [ -z "$(OVMF_CODE)" ]; then echo "ERROR: OVMF not found. Install ovmf package."; exit 1; fi
 	@$(PHASE) "=== Booting straight into Prism (close the window to quit) ==="
-	$(PRISM_QEMU) -serial $(PRISM_SERIAL) $(QEMU_DISPLAY) -no-reboot
+	bash ./tools/prism_qemu.sh $(word 2,$(QEMU_CPU)) \
+		$(PRISM_QEMU) -serial $(PRISM_SERIAL) $(QEMU_DISPLAY) -no-reboot
 
 # `mapfile -t qemu < <(make -s -C projects/indium print-shell-qemu ...)`
 # gives shell_session.py the shell machine's argv; NETDEV adds QEMU's UDP

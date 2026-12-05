@@ -42,6 +42,7 @@ import api.display_protocol {
 }
 import backend.gop { Gop }
 import backend.scanout { Scanout }
+import prismd.damage_stage { DamageStage }
 import prismd.frame { open_frame }
 import prismd.handles { GrantError, Mode, parse_mode, read_granted }
 import prismd.outbox { Flush, Outbox, flush }
@@ -90,7 +91,6 @@ struct HeldSurface
     buffer: u32                 # the buffer id CreateBuffer named
     shm: Shm
     attached: Option<u32>       # the serial of the last Attach, until Commit
-    damage: Option<Rect>        # what that Attach changed, surface-local; None is all of it
 
 # The server's state: what it paints into, what it paints, the client it
 # answers, and the broker that names that client.
@@ -109,6 +109,7 @@ struct Server
     next_buffer: u32
     next_serial: u32
     pending: Vec<FrameCallback>     # commits waiting for the next composite
+    staged: DamageStage             # what each Attach changed, until its Commit
     redraw: bool                    # the scene changed with no commit behind it
     switch: Switch
     running: bool
@@ -141,6 +142,7 @@ impl Server
             next_buffer: 1,
             next_serial: 1,
             pending: vec_new<FrameCallback>(),
+            staged: DamageStage.new(),
             redraw: false,
             switch: Switch.idle(),
             running: true,
@@ -364,7 +366,6 @@ impl Server
         let object_bytes: i64 = shm.size()
         self.held.push(HeldSurface {
             id: c.surface, node: node, x: x, y: y, buffer: buffer, shm: shm, attached: None,
-            damage: None,
         })
         print("prismd: surface {c.surface} {width}x{height} role {role} stride {stride}\n")
         self.send(ServerMessage.CreateBuffer(CreateBuffer {
@@ -392,6 +393,7 @@ impl Server
                 var held: HeldSurface = self.held.remove(i)
                 let _ = self.scene.remove_surface(held.node)
                 let _ = held.shm.revoke()
+                self.staged.forget(id)
                 self.redraw = true
             None => print("prismd: destroy for unknown surface {id}\n")
 
@@ -419,7 +421,8 @@ impl Server
                     self.redraw = true
             None => print("prismd: SetDesktop for unknown surface {wire.surface}\n")
 
-    # Remember the serial the next Commit's FrameCallback echoes.
+    # Remember the serial the next Commit's FrameCallback echoes and the
+    # areas it changed, replacing an earlier Attach's.
     fn attach(self: @&Server, a: @Attach)
         match self.find(a.surface)
             Some(i) =>
@@ -428,7 +431,7 @@ impl Server
                     print("prismd: surface {a.surface} attached buffer {a.buffer}, not its own\n")
                     return
                 held.attached = Some(a.serial)
-                held.damage = damage_bounds(@a.damage)
+                self.staged.stage(a.surface, a.damage[0..a.damage.len()])
             None => print("prismd: attach for unknown surface {a.surface}\n")
 
     # The client drew a new frame into its buffer: repaint what its Attach
@@ -447,10 +450,8 @@ impl Server
                 print("prismd: commit with nothing attached on surface {id}\n")
                 return
         held.attached = None
-        let in_scene: bool = match held.damage
-            Some(area) => self.scene.damage_surface_area(held.node, area)
-            None => self.scene.damage_surface(held.node)
-        if in_scene
+        let areas: Vec<Rect> = self.staged.take(id)
+        if self.scene.damage_surface_areas(held.node, areas[0..areas.len()])
             self.pending.push(FrameCallback { surface: id, serial: serial })
 
     # True when the client's connection lets a layer surface cover the
@@ -476,6 +477,7 @@ impl Server
             let _ = self.scene.remove_surface(held.node)
             let _ = held.shm.revoke()
         self.pending.clear()
+        self.staged.clear()
         self.outbox = Outbox.new()
         self.peer = 0
         match self.client
@@ -602,16 +604,6 @@ impl Server
             Flush.Drained => pass
             Flush.Pending => pass
             Flush.Gone => self.disconnect()
-
-# The bounding box of an Attach's damage rects; None when it named none,
-# which means the whole surface.
-fn damage_bounds(damage: @Vec<Rect>) -> Option<Rect>
-    if damage.len() == 0
-        return None
-    var bounds: Rect = Rect.zero()
-    for i in 0..damage.len()
-        bounds = bounds.union(damage.get(i))
-    Some(bounds)
 
 # True when `e` is the empty-queue answer a poll always sees.
 fn drained(e: Errno) -> bool
