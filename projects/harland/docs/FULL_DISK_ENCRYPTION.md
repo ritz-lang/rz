@@ -270,6 +270,15 @@ wipe the cipher key; the next unlock re-derives it. Suspend-to-RAM keeps
 the key in RAM, as every FDE system does. Never write the key to disk or
 to a crash dump.
 
+The kernel side is `fs/key_end.ritz`: ACPI poweroff and every runtime
+kernel panic wipe the block-key store first, a panic before its report
+reaches the crash ring, and log `[fde] block keys wiped before <end>`.
+`tools/test_shell_boot.sh` checks the line on poweroff;
+`tools/test_crash_export_boot.sh` panics holding a marker key and checks
+that the wipe ran before the report and that no byte of the key reached
+serial or the export. Harland has no reboot path yet; one must call
+`keys_wipe_at_end` too.
+
 ## Performance
 
 The crypt layer runs on every block read and write, in the caller's

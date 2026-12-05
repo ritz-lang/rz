@@ -157,6 +157,18 @@ need("[crash-export] raising #UD with the ring to export" in export,
      "the export lacks the crash-export trigger line")
 need("!!! EXCEPTION !!!" in export, "the export lacks the exception report")
 
+# The trigger installed a marker key (postinit.ritz): the panic wipes it
+# before its report, and no form of it reaches serial or the export.
+WIPED = "[fde] block keys wiped before panic: one installed"
+need(WIPED in serial, "serial has no key wipe on the panic path")
+need(WIPED in export, "the export has no key wipe line")
+need(WIPED in export and export.find(WIPED) < export.find("!!! EXCEPTION !!!"),
+     "the keys were not wiped before the panic report")
+marker = bytes(range(0xC0, 0xE0))
+for name, data in (("serial", open(serial_path, "rb").read()), ("export", export_bytes)):
+    need(marker[:8] not in data, "the %s holds the marker key's bytes" % name)
+    need(marker[:8].hex().encode() not in data.lower(), "the %s holds the marker key in hex" % name)
+
 lines = [line for line in export.splitlines() if line.strip()]
 tail = lines[-12:]
 missing = [line for line in tail if line not in serial]

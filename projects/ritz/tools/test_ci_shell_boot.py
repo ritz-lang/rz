@@ -98,7 +98,8 @@ while True:
         s.sendall(b"^C\r\n")
         line = b""
         if window_kills:
-            s.sendall(b"[init] Shell exited\r\n[exit] init exited with code 0, powering off\r\n")
+            s.sendall(b"[init] Shell exited\r\n[exit] init exited with code 0, powering off\r\n"
+                      b"[fde] block keys wiped before poweroff: none installed\r\n")
             s.close()
             sys.exit(0)
         continue
@@ -264,10 +265,12 @@ TTY_PASSES = (
     "PASS: an 8192-byte paste into a busy reader arrives whole",
     "PASS: a 20000-byte paste: the queue keeps 16384",
 )
+# The kernel wipes the cipher keys on its way to ACPI poweroff.
+KEYS_WIPED = "[fde] block keys wiped before poweroff: none installed\r\n"
 EXIT = ("Goodbye!\r\n[init] Shell exited\r\n"
-        "[exit] init exited with code 0, powering off\r\n")
+        "[exit] init exited with code 0, powering off\r\n" + KEYS_WIPED)
 # Before #1882 the kernel took rzsh's exit as init's: no "[init] Shell exited".
-EXIT_AS_INIT = "Goodbye!\r\n[exit] init exited with code 0, powering off\r\n"
+EXIT_AS_INIT = "Goodbye!\r\n[exit] init exited with code 0, powering off\r\n" + KEYS_WIPED
 
 
 # --------------------------------------------------------------------------
@@ -537,7 +540,15 @@ def test_exit_that_skips_init_interactive_fails(tree):
 def test_init_exit_before_shell_exited_fails(tree):
     """The order matters: init_interactive reports the shell, then init exits."""
     r = _run(tree, env_extra={"FAKE_EXIT": "Goodbye!\r\n[exit] init exited with code 0, "
-                              "powering off\r\n[init] Shell exited\r\n"})
+                              "powering off\r\n" + KEYS_WIPED + "[init] Shell exited\r\n"})
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "FAIL: `exit`" in r.stdout
+
+
+@pytest.mark.integration
+def test_poweroff_without_the_key_wipe_fails(tree):
+    """A poweroff that does not wipe the block keys first fails the exit check."""
+    r = _run(tree, env_extra={"FAKE_EXIT": EXIT[: -len(KEYS_WIPED)]})
     assert r.returncode == 1, r.stdout + r.stderr
     assert "FAIL: `exit`" in r.stdout
 
