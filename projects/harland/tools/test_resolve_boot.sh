@@ -1,16 +1,21 @@
 #!/bin/bash
 # Boot Harland and resolve one name through resolvd under two client profiles
-# (AGAST #5131, docs/DNS.md).
+# (docs/DNS.md), then fetch from it by name with the shipped grab.
 #
 # Two hermetic fixtures (projects/dns's `fixture`) listen on the host and
 # answer the same example.test A with different addresses. The staged
 # /etc/resolve.toml sends the default profile to the first and the `corp`
-# profile to the second, so the answer tells which profile resolvd applied:
+# profile to the second, so the answer tells which profile resolvd applied.
+# The default fixture answers with 10.0.2.2, the host as QEMU's user network
+# shows it, where a static HTTP server serves one file:
 #
-#   resolve example.test                              192.0.2.1  (default)
+#   resolve example.test                              10.0.2.2   (default)
 #   confine --resolver corp -- resolve example.test   192.0.2.2  (corp)
 #   confine --no-resolver -- resolve example.test     no resolver capability, exit 2
 #   confine --no-resolver -- resolve 10.0.2.2         10.0.2.2   (a literal asks no one)
+#   grab http://example.test:PORT/hello               the file, exit 0
+#   confine --no-resolver -- grab http://example.test:PORT/hello
+#                                                     no resolver capability, exit 6
 #
 # tools/resolve_session.py types those in rzsh and checks each answer.
 #
@@ -28,8 +33,9 @@ HARLAND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECTS_DIR="$(cd "$HARLAND_DIR/.." && pwd)"
 NIC="${NIC:-virtio}"
 
-# The A answer each profile's fixture gives for example.test.
-DEFAULT_ANSWER="192.0.2.1"
+# The A answer each profile's fixture gives for example.test. The default's
+# is the host, so grab can fetch from the name.
+DEFAULT_ANSWER="10.0.2.2"
 CORP_ANSWER="192.0.2.2"
 
 EXIT_SETUP=3
@@ -59,7 +65,8 @@ os_out_build
 FIXTURE="$PROJECTS_DIR/dns/build/debug/fixture"
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init_interactive.elf" \
          "$INITRAMFS_BIN/resolvd.elf" "$INITRAMFS_BIN/resolve.elf" \
-         "$INITRAMFS_BIN/confine.elf" "$INITRAMFS_BIN/rzsh.elf" "$FIXTURE"; do
+         "$INITRAMFS_BIN/confine.elf" "$INITRAMFS_BIN/rzsh.elf" \
+         "$INITRAMFS_BIN/grab.elf" "$FIXTURE"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -104,6 +111,20 @@ corp_port=$(free_port) || { echo "FAIL: no free port"; exit 1; }
 start_fixture "$default_port" "$DEFAULT_ANSWER" "$WORK/fixture-default.log" || exit 1
 start_fixture "$corp_port" "$CORP_ANSWER" "$WORK/fixture-corp.log" || exit 1
 
+# The file grab fetches by name, served from the host's loopback.
+mkdir -p "$WORK/www"
+printf 'hello from the host\n' >"$WORK/www/hello"
+http_port=$(free_port) || { echo "FAIL: no free port"; exit 1; }
+python3 -I -m http.server --bind 127.0.0.1 --directory "$WORK/www" "$http_port" \
+    >"$WORK/http.log" 2>&1 &
+fixtures+=("$!")
+for _ in $(seq 1 50); do
+    python3 -I -c 'import socket, sys
+socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1).close()' "$http_port" \
+        2>/dev/null && break
+    sleep 0.1
+done
+
 cat >"$WORK/resolve.toml" <<TOML
 [default]
 servers = ["10.0.2.2:$default_port"]
@@ -138,9 +159,9 @@ esac
 
 serial="$WORK/$NIC.log"
 : >"$serial"
-echo "=== Boot ($NIC): resolve under two profiles (fixtures on $default_port and $corp_port)"
+echo "=== Boot ($NIC): resolve under two profiles (fixtures on $default_port and $corp_port), grab on $http_port"
 timeout "$TIMEOUT" python3 "$SCRIPT_DIR/resolve_session.py" \
-    "$serial" "$TIMEOUT" "$DEFAULT_ANSWER" "$CORP_ANSWER" -- \
+    "$serial" "$TIMEOUT" "$DEFAULT_ANSWER" "$CORP_ANSWER" "$http_port" -- \
     qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" \
     -smp 4 -m 2G \
     -device intel-iommu,intremap=on,eim=on \
@@ -161,12 +182,15 @@ grep -aqF "example.test type 1 -> A" "$WORK/fixture-default.log" \
     || { echo "FAIL: the default profile's fixture was never asked"; ok=0; }
 grep -aqF "example.test type 1 -> A" "$WORK/fixture-corp.log" \
     || { echo "FAIL: the corp profile's fixture was never asked"; ok=0; }
+grep -aqF "GET /hello" "$WORK/http.log" \
+    || { echo "FAIL: grab never reached the host's HTTP server"; ok=0; }
 if [ "$ok" -eq 0 ]; then
     echo "--- serial (tail) ---"
     tail -n 100 "$serial" 2>/dev/null
     echo "--- fixtures ---"
-    cat "$WORK"/fixture-*.log 2>/dev/null
+    cat "$WORK"/fixture-*.log "$WORK"/http.log 2>/dev/null
     exit 1
 fi
 echo "PASS: resolve answers per profile through resolvd; no capability is NoResolver"
+echo "PASS: grab fetches from a name resolvd resolves; without the capability it says so"
 exit 0

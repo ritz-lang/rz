@@ -8,9 +8,10 @@
 # resolves the URL, opens a TCP connection with the platform's dial function
 # (TLS over it for https), exchanges one message, and either follows a
 # Location on a fresh connection or returns the decoded body. An https ->
-# http redirect is refused unless --allow-downgrade names it. Resolution is
-# getaddrinfo-free: an IP-literal host is used as it is; a reg-name has no
-# resolver wired yet, so it is a clean Resolve error, never a crash.
+# http redirect is refused unless --allow-downgrade names it. An IP-literal
+# host is used as it is; a reg-name goes through the platform's host lookup
+# (dns.lookup), and its first IPv4 address is dialled, since both TCPs are
+# IPv4-only.
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { fd_stderr }
@@ -25,7 +26,7 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.tty { is_terminal }
 import ritzlib.url { Url }
-import ritzlib.net_addr { IpAddr, SocketAddr }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
 
 import http.client { Client, client_new }
 import http.limits { H1_MAX_DECOMPRESSED_BODY }
@@ -33,6 +34,8 @@ import http.message { HttpError, Method, Request, Response }
 import http.stream { Stream, StreamError }
 
 import cryptosec.tls13_stream { TlsError }
+
+import dns.lookup { LookupError }
 
 import lib.dial { Endpoint }
 import lib.exit { ExitCode }
@@ -57,8 +60,10 @@ pub enum FetchError
     BadRedirect(String)            # a Location that would not join; the Location
     UnsupportedScheme(String)      # not http or https
     NoAuthority                    # a relative reference, or an empty host
-    Unresolved(String)             # a reg-name: no resolver is wired yet
-    UnsupportedAddress             # an IPv6 literal: the Linux TCP is IPv4-only
+    Unresolved                     # the host lookup found no address
+        host: String
+        why: LookupError
+    UnsupportedAddress             # only IPv6 to dial: grab's TCP is IPv4-only
     Connect(StreamError)           # the socket or the connect failed
     Protocol(HttpError)            # the peer's bytes were not HTTP
     TooManyRedirects(i64)          # the cap was reached
@@ -92,10 +97,9 @@ impl FetchError
                 out
             NoAuthority =>
                 string_from("the URL has no host")
-            Unresolved(host) =>
-                var out: String = string_from("cannot resolve '")
-                out.push_str(host.as_view())
-                out.push_str("': name resolution is not available yet (use an IP address)")
+            Unresolved { host, why } =>
+                var out: String = string_new()
+                format_into(@&out, "cannot resolve '{host.as_view()}': {why.describe().as_view()}")
                 out
             UnsupportedAddress =>
                 string_from("IPv6 addresses are not connectable yet (ritzlib net is IPv4-only)")
@@ -164,7 +168,7 @@ impl FetchError
             UnsupportedScheme(_) => ExitCode.Usage
             NoAuthority => ExitCode.Usage
             BadRedirect(_) => ExitCode.Protocol
-            Unresolved(_) => ExitCode.Resolve
+            Unresolved(_, _) => ExitCode.Resolve
             UnsupportedAddress => ExitCode.Connect
             Connect(why) =>
                 if stream_timed_out(why) then ExitCode.TimedOut else ExitCode.Connect
@@ -182,8 +186,8 @@ impl FetchError
                 if tls_timed_out(why) then ExitCode.TimedOut else ExitCode.Tls
             DowngradeRefused => ExitCode.Protocol
 
-# Where to connect: an IPv4 address and port, the address as text (the TLS
-# server name), and whether the scheme is TLS.
+# Where to connect: an IPv4 address and port, the host as the URL names it
+# (the TLS server name), and whether the scheme is TLS.
 struct ResolvedAddr
     addr: SocketAddr
     host: String
@@ -385,9 +389,13 @@ fn read_upload(path: StrView) -> Result<String, FetchError>
 # request carries the method, body and range `opts` names; a -C download
 # plans its offset from the local file before the first connection. The
 # final response's body is decoded; the URL it came from is in the result.
-# `dial` opens each hop's connection on the platform's TCP.
+# `dial` opens each hop's connection on the platform's TCP, and `lookup`
+# resolves each hop's host name on the platform's resolver.
 pub fn fetch<S: Stream>(
-    url_text: StrView, opts: @Options, dial: fn(@Endpoint) -> Result<S, StreamError>
+    url_text: StrView,
+    opts: @Options,
+    dial: fn(@Endpoint) -> Result<S, StreamError>,
+    lookup: fn(StrView) -> Result<Vec<IpAddr>, LookupError>
 ) -> Result<Fetched, FetchError>
     let start: Url = match Url.parse(url_text)
         Ok(parsed) => parsed.normalise()
@@ -422,7 +430,7 @@ pub fn fetch<S: Stream>(
     var send_body: bool = has_body
     var redirects: i64 = 0
     loop
-        let target: ResolvedAddr = resolve_host(@url)?
+        let target: ResolvedAddr = resolve_host(@url, lookup)?
         let endpoint: Endpoint = Endpoint { addr: target.addr, max_time_ms: opts.max_time_ms }
         let stream: S = match dial(@endpoint)
             Ok(connected) => connected
@@ -465,9 +473,12 @@ pub fn fetch<S: Stream>(
                     range_ignored: ignored,
                 })
 
-# The connect address for `url`: an IPv4 literal, or the error that says why
-# there is none. Runs before any socket is opened.
-fn resolve_host(url: @Url) -> Result<ResolvedAddr, FetchError>
+# The connect address for `url`: an IPv4 literal, or the first IPv4 address
+# `lookup` gives its host name, or the error that says why there is none.
+# Runs before any socket is opened.
+fn resolve_host(
+    url: @Url, lookup: fn(StrView) -> Result<Vec<IpAddr>, LookupError>
+) -> Result<ResolvedAddr, FetchError>
     let tls: bool = match url.scheme()
         Some(scheme) =>
             if scheme.eq("http")
@@ -485,14 +496,29 @@ fn resolve_host(url: @Url) -> Result<ResolvedAddr, FetchError>
         Some(ip) =>
             match ip
                 IpAddr.V4(v4) =>
-                    let host: String = v4.to_string()
                     let addr: SocketAddr = SocketAddr.new(ip, port_value)
-                    Ok(ResolvedAddr { addr: addr, host: host, tls: tls })
+                    Ok(ResolvedAddr { addr: addr, host: v4.to_string(), tls: tls })
                 IpAddr.V6(_) => Err(FetchError.UnsupportedAddress)
         None =>
-            match url.host_name()
-                Some(name) => Err(FetchError.Unresolved(String.from(name)))
-                None => Err(FetchError.NoAuthority)
+            let name: StrView = match url.host_name()
+                Some(text) => text
+                None => return Err(FetchError.NoAuthority)
+            let found: Vec<IpAddr> = match lookup(name)
+                Ok(ips) => ips
+                Err(why) => return Err(FetchError.Unresolved { host: String.from(name), why: why })
+            match first_v4(@found)
+                Some(v4) =>
+                    let addr: SocketAddr = SocketAddr.new(IpAddr.V4(v4), port_value)
+                    Ok(ResolvedAddr { addr: addr, host: String.from(name), tls: tls })
+                None => Err(FetchError.UnsupportedAddress)
+
+# The first IPv4 address in `ips`, or None when every one is IPv6.
+fn first_v4(ips: @Vec<IpAddr>) -> Option<Ipv4Addr>
+    for i in 0..ips.len
+        match ips[i]
+            V4(v4) => return Some(v4)
+            V6(_) => pass
+    None
 
 # Why setting up the TLS half of a connection failed, as a fetch failure.
 fn tls_setup_error(why: TlsSetupError) -> FetchError

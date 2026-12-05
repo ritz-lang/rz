@@ -2,11 +2,12 @@
 # error mapping without a socket, and the errors fetch raises before connect.
 
 import ritzlib.errno { Errno }
+import ritzlib.net_addr { IpAddr, SocketAddr }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_ptr }
-import ritzlib.string { string_from, string_new }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.url { Url }
 
@@ -17,6 +18,10 @@ import http.tcp { TcpStream }
 
 import cryptosec.tls13_stream { TlsError }
 
+import dns.lookup { LookupError }
+import dns.resolver { ResolveError }
+
+import lib.dial { Endpoint }
 import lib.exit { ExitCode }
 import lib.fetch { Exchange, FetchError, Wire, exchange, fetch }
 import lib.protocol { RangeSpec }
@@ -248,7 +253,8 @@ fn test_exit_code_maps_every_failure() -> i32
     assert code_of(FetchError.UnsupportedScheme(string_from("ftp"))) == 2, "scheme is usage"
     assert code_of(FetchError.NoAuthority) == 2, "no host is usage"
     assert code_of(FetchError.BadRedirect(string_from("x"))) == 8, "bad Location is protocol"
-    assert code_of(FetchError.Unresolved(string_from("h"))) == 6, "a name is resolve"
+    let missing = FetchError.Unresolved { host: string_from("h"), why: LookupError.NotFound }
+    assert code_of(missing) == 6, "a name is resolve"
     assert code_of(FetchError.UnsupportedAddress) == 7, "IPv6 is connect"
     let refused = code_of(FetchError.Connect(StreamError.Failed(Errno.ConnRefused)))
     assert refused == 7, "refused is connect"
@@ -281,8 +287,6 @@ fn test_describe_names_the_failure() -> i32
     assert store.describe().eq("cannot load trusted certificates: no bundle"), "CA store"
     let downgrade: FetchError = FetchError.DowngradeRefused
     assert downgrade.describe().contains("--allow-downgrade"), "the opt-in is named"
-    let name = FetchError.Unresolved(string_from("example.com")).describe()
-    assert name.contains("cannot resolve 'example.com'"), "a name explains resolution"
     let again = StreamError.Failed(Errno.Again)
     let timeout = FetchError.Protocol(HttpError.Io(again)).describe()
     assert timeout.eq("timed out"), "EAGAIN reads as a timeout"
@@ -292,44 +296,130 @@ fn test_describe_names_the_failure() -> i32
 # Errors raised before any socket
 # ============================================================================
 
-[[test]]
-fn test_fetch_routes_https_to_the_transport() -> i32
-    # A reg-name still has no resolver, but the scheme is now accepted: the
-    # failure is resolution, not "https is unsupported".
+# ============================================================================
+# Host names, through a scripted lookup
+# ============================================================================
+
+const NAMED_HOST: StrView = "files.test"
+const NAMED_V4: StrView = "192.0.2.7"
+const NAMED_V6: StrView = "2001:db8::7"
+
+# files.test as a resolver lists it, AAAA before A, so which address is
+# dialled is the fetcher's choice and not the answer's order. Any other name
+# does not exist.
+fn lookup_files_test(name: StrView) -> Result<Vec<IpAddr>, LookupError>
+    if not name.eq(NAMED_HOST)
+        return Err(LookupError.NotFound)
+    var out: Vec<IpAddr> = vec_new<IpAddr>()
+    out.push(IpAddr.parse(NAMED_V6).unwrap())
+    out.push(IpAddr.parse(NAMED_V4).unwrap())
+    Ok(out)
+
+# A name that has only an IPv6 address.
+fn lookup_only_v6(name: StrView) -> Result<Vec<IpAddr>, LookupError>
+    var out: Vec<IpAddr> = vec_new<IpAddr>()
+    out.push(IpAddr.parse(NAMED_V6).unwrap())
+    Ok(out)
+
+fn lookup_no_capability(name: StrView) -> Result<Vec<IpAddr>, LookupError>
+    Err(LookupError.Resolve(ResolveError.NoResolver))
+
+fn lookup_timing_out(name: StrView) -> Result<Vec<IpAddr>, LookupError>
+    Err(LookupError.Resolve(ResolveError.Timeout))
+
+# A lookup an IP-literal URL must never reach.
+fn lookup_never(name: StrView) -> Result<Vec<IpAddr>, LookupError>
+    Err(LookupError.Resolve(ResolveError.Malformed))
+
+# A 200 "ok" from files.test's IPv4 address on port 80; a refused connect
+# from anywhere else.
+fn dial_files_test(at: @Endpoint) -> Result<CannedStream, StreamError>
+    let want: SocketAddr = SocketAddr.new(IpAddr.parse(NAMED_V4).unwrap(), 80)
+    if not at.addr.equals(@want)
+        return Err(StreamError.Failed(Errno.ConnRefused))
+    let reply = bytes_of("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    Ok(CannedStream { input: reply, pos: 0 })
+
+# The failure `fetch` of `url` under `lookup` ended with; the test fails
+# when the fetch succeeds.
+[[test_helper]]
+fn unresolved(
+    url: StrView, lookup: fn(StrView) -> Result<Vec<IpAddr>, LookupError>
+) -> FetchError
     let opts = default_opts()
-    match fetch<TcpStream>("https://example.com/", @opts, dial_tcp)
-        Err(why) =>
-            match why
-                FetchError.Unresolved(host) =>
-                    assert host.eq("example.com"), "the name is reported"
-                _ =>
-                    assert false, "https is routed to the transport"
-                    pass
+    match fetch<CannedStream>(url, @opts, dial_files_test, lookup)
+        Err(why) => why
         Ok(_) =>
-            assert false, "a reg-name is not fetched"
-            pass
+            assert false, "the name does not resolve"
+            FetchError.NoAuthority
+
+[[test]]
+fn test_fetch_resolves_a_name_and_dials_its_ipv4_address() -> i32
+    let opts = default_opts()
+    match fetch<CannedStream>("http://files.test/", @opts, dial_files_test, lookup_files_test)
+        Ok(fetched) =>
+            assert fetched.status == 200, "the named host answered"
+            assert fetched.body.len == 2, "its body"
+        Err(why) =>
+            eprint("{why.describe().as_view()}\n")
+            assert false, "files.test resolves and fetches"
     0
 
 [[test]]
-fn test_fetch_refuses_a_name_host() -> i32
+fn test_fetch_dials_an_ip_literal_without_a_lookup() -> i32
     let opts = default_opts()
-    match fetch<TcpStream>("http://example.com/", @opts, dial_tcp)
-        Err(why) =>
-            match why
-                FetchError.Unresolved(host) =>
-                    assert host.eq("example.com"), "the name is reported"
-                _ =>
-                    assert false, "a reg-name has no resolver yet"
-                    pass
-        Ok(_) =>
-            assert false, "a reg-name is not fetched"
+    match fetch<CannedStream>("http://192.0.2.7/", @opts, dial_files_test, lookup_never)
+        Ok(fetched) =>
+            assert fetched.status == 200, "the literal answered"
+        Err(_) =>
+            assert false, "a literal is its own address"
+    0
+
+# Whether `failure` is a lookup failure for `host`.
+fn unresolved_for(failure: @FetchError, host: StrView) -> bool
+    match failure
+        Unresolved(name, _) => name.eq(host)
+        _ => false
+
+[[test]]
+fn test_fetch_reports_a_name_that_does_not_exist() -> i32
+    let failure: FetchError = unresolved("https://missing.test/", lookup_files_test)
+    assert unresolved_for(@failure, "missing.test"), "the name is reported"
+    assert code_of(failure) == 6, "a lookup failure is resolve"
+    let text: String = unresolved("https://missing.test/", lookup_files_test).describe()
+    let want: StrView = "cannot resolve 'missing.test': no address for this host"
+    assert text.eq(want), "says it has no address"
+    0
+
+[[test]]
+fn test_fetch_reports_a_process_without_a_resolver() -> i32
+    let failure: FetchError = unresolved("http://files.test/", lookup_no_capability)
+    assert unresolved_for(@failure, "files.test"), "the name is reported"
+    let text: String = failure.describe()
+    assert text.contains("no resolver capability"), "says the capability is missing"
+    0
+
+[[test]]
+fn test_fetch_reports_a_lookup_timeout() -> i32
+    let failure: FetchError = unresolved("http://files.test/", lookup_timing_out)
+    assert unresolved_for(@failure, "files.test"), "the name is reported"
+    let text: String = failure.describe()
+    assert text.contains("deadline"), "says no server answered in time"
+    0
+
+[[test]]
+fn test_fetch_refuses_a_name_with_only_an_ipv6_address() -> i32
+    match unresolved("http://files.test/", lookup_only_v6)
+        FetchError.UnsupportedAddress => pass
+        _ =>
+            assert false, "an AAAA-only host has no IPv4 transport"
             pass
     0
 
 [[test]]
 fn test_fetch_refuses_another_scheme() -> i32
     let opts = default_opts()
-    match fetch<TcpStream>("ftp://127.0.0.1/", @opts, dial_tcp)
+    match fetch<TcpStream>("ftp://127.0.0.1/", @opts, dial_tcp, lookup_never)
         Err(why) =>
             match why
                 FetchError.UnsupportedScheme(scheme) =>
@@ -345,7 +435,7 @@ fn test_fetch_refuses_another_scheme() -> i32
 [[test]]
 fn test_fetch_refuses_ipv6_before_connect() -> i32
     let opts = default_opts()
-    match fetch<TcpStream>("http://[::1]/", @opts, dial_tcp)
+    match fetch<TcpStream>("http://[::1]/", @opts, dial_tcp, lookup_never)
         Err(why) =>
             match why
                 FetchError.UnsupportedAddress => pass
@@ -360,7 +450,7 @@ fn test_fetch_refuses_ipv6_before_connect() -> i32
 [[test]]
 fn test_fetch_refuses_a_malformed_url() -> i32
     let opts = default_opts()
-    match fetch<TcpStream>("http://[::1", @opts, dial_tcp)
+    match fetch<TcpStream>("http://[::1", @opts, dial_tcp, lookup_never)
         Err(why) =>
             match why
                 FetchError.BadUrl(_) => pass
@@ -375,7 +465,7 @@ fn test_fetch_refuses_a_malformed_url() -> i32
 [[test]]
 fn test_fetch_refuses_a_relative_url() -> i32
     let opts = default_opts()
-    match fetch<TcpStream>("/relative", @opts, dial_tcp)
+    match fetch<TcpStream>("/relative", @opts, dial_tcp, lookup_never)
         Err(why) =>
             match why
                 FetchError.NoAuthority => pass
