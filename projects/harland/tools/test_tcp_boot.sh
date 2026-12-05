@@ -1,7 +1,7 @@
 #!/bin/bash
 # Boot Harland with /bin/netd owning a NIC behind the IOMMU and a host
 # fixture that is the guest's DHCP server, ARP peer and TCP peer. Runs
-# indium's tcp_test as /bin/init: it drives libnet's TcpStream against
+# tier1's tcp_test as /bin/init: it drives libnet's TcpStream against
 # tools/tcp_wire.py and prints a PASS line per check (docs/TCP.md).
 #
 #   bash projects/harland/tools/test_tcp_boot.sh
@@ -30,7 +30,7 @@
 #   <check> table, after echo, reset, refused and timeout: netd's table
 #            holds no connection still in use (TIME_WAIT aside)
 #
-# Passive open (AGAST #5148), indium's tcp_serve_test as /bin/init:
+# Passive open (AGAST #5148), tier1's tcp_serve_test as /bin/init:
 #   clients  20 real host clients reach a guest echo server through QEMU's
 #            user-network hostfwd; each round-trips 64 KiB and checks it.
 #   flood    the dgram fixture sends 1000 raw SYNs from distinct ports,
@@ -82,7 +82,7 @@ BULK_SEED="${BULK_SEED:-5152}"
 STAGE="$PROJECTS_DIR/indium/tools/indium_build.py"
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     (cd "$ROOT_DIR" && ./rz build harland) || { echo "FAIL: building harland"; exit 1; }
-    (cd "$ROOT_DIR" && ./rz build projects/indium) || { echo "FAIL: building indium"; exit 1; }
+    (cd "$ROOT_DIR" && ./rz build projects/harland/tier1) || { echo "FAIL: building tier1"; exit 1; }
     python3 "$STAGE" stage --build-only
     brc=$?
     [ "$brc" -eq 3 ] && { echo "SETUP ERROR: a toolchain binary is missing" >&2; exit 3; }
@@ -212,7 +212,7 @@ print(*(x.getsockname()[1] for x in s))')
     return 1
 }
 
-# The passive-open boot: indium's tcp_serve_test as /bin/init listens on
+# The passive-open boot: tier1's tcp_serve_test as /bin/init listens on
 # SERVE_PORT and echoes every accepted stream. In `clients` mode twenty
 # real host clients reach it through QEMU's user-network hostfwd; in
 # `flood` mode the dgram fixture sends 1000 raw SYNs first, then one

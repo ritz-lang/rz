@@ -62,7 +62,7 @@ BULK_PORT = 7004
 # The bulk pattern: byte i of a stream is BULK_BLOCK[i % BULK_PERIOD] ^ tag,
 # where block byte j is the top byte of j * BULK_MUL modulo 2^64. The period
 # is prime, so a segment delivered at the wrong offset by any whole number
-# of MSS-sized segments reads wrong. indium's tcp_test computes the same.
+# of MSS-sized segments reads wrong. tier1's tcp_test computes the same.
 BULK_PERIOD = 65521
 BULK_MUL = 0x9E3779B97F4A7C15
 BULK_GUEST_TAG = 0x5A                   # guest to host
