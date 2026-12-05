@@ -1,4 +1,4 @@
-# A volume over the simulated device: commit a state, mount the latest one
+# A volume over simulated devices: commit a state, mount the latest one
 # that survived (docs/GOLIATH2_FORMAT.md section 10, "A model filesystem on
 # a simulated device").
 #
@@ -9,6 +9,12 @@
 # uberblock ring, which flushes, writes it to every label and flushes
 # again. Mount imports the ring and takes the newest state whose record
 # also verifies, falling back below it otherwise.
+#
+# A volume is one device or a `Mirror(2)` of two. Each side of a mirror is
+# a whole copy at the same addresses: a commit writes the record and the
+# uberblock to both and is Ok only when both are durable. Mount reads the
+# rings of the sides that answer and takes a record from the first side
+# whose copy verifies, so one side offline, torn or rotted still serves.
 #
 # This is the durability contract under test, kept as small as it can be:
 # the real ring, hash and write order, with the tree replaced by one record
@@ -27,12 +33,15 @@ import goliath.format {
 import goliath.ref { Ref, Place, Edge, Laddr, Txg, Codec, HASH_ALG_DEFAULT }
 import goliath.record { record_check }
 import goliath.uberblock { Uberblock, BootstrapEntry, MAX_BOOTSTRAP }
-import goliath.uberblock_ring { RingError, Ring, RingScan, ring_commit, ring_import }
-import test.support.sim_device { SimDevice, IoError, sim_new }
-import test.support.sim_labels { SimLabels }
+import goliath.uberblock_ring { RingError, Ring, RingScan, ring_commit, ring_scan }
+import test.support.sim_device { SimDevice, IoError }
+import test.support.sim_labels { SimLabels, sim_labels }
 
 # A device with room for the four labels and the record slots.
 pub const VOLUME_SECTORS: i64 = 4096
+
+# The sides of a `Mirror(2)` volume.
+pub const MIRROR_SIDES: i64 = 2
 
 # The record slots start where the front labels end.
 pub const RECORD_BASE: i64 = LABEL_GAP + FRONT_LABELS * LABEL_SIZE
@@ -49,7 +58,7 @@ pub fn record_byte(txg: u64) -> i64
 # that is `Corrupt` or names an unknown `Hash` and tries the state before;
 # `Io` and `Ring` stop it.
 pub enum VolumeError
-    Io(IoError)                 # the device refused a record read or write
+    Io(IoError)                 # a side refused a record write, or no side read one
     Ring(RingError)             # the ring refused the commit or the import
     Corrupt                     # a record's hash, length or Ref did not check
     TooBig                      # the state does not fit one record
@@ -68,10 +77,12 @@ fn hash_equal(a: @Hash256, b: @Hash256) -> bool
             return false
     true
 
-# The uberblock of a one-device pool at `txg` whose root is `root`.
-fn uberblock_for(txg: u64, root: Edge) -> Uberblock
+# The uberblock at `txg` whose root is `root`, for a pool of `sides`
+# devices numbered from 1.
+fn uberblock_for(txg: u64, root: Edge, sides: i64) -> Uberblock
     var devices: [16]u64 = [0; 16]
-    devices[0] = 1
+    for i in 0..sides
+        devices[i] = (i + 1) as u64
     var bootstrap: [8]BootstrapEntry
     for i in 0..MAX_BOOTSTRAP
         bootstrap[i] = BootstrapEntry { device: 0, block: 0 }
@@ -83,7 +94,7 @@ fn uberblock_for(txg: u64, root: Edge) -> Uberblock
         txg: txg,
         lineage: 0,
         config_gen: 1,
-        device_count: 1,
+        device_count: sides as u16,
         bootstrap_count: 0,
         writer_version: 1,
         time_ns: 0,
@@ -114,34 +125,45 @@ fn record_edge(txg: u64, hash: Hash256) -> Edge
         },
     }
 
-# One simulated device and the ring the next commit continues.
+# The sides of a volume and the ring the next commit continues.
 pub struct Volume
-    devs: Vec<SimLabels>        # one device: the set the ring commits to
+    devs: Vec<SimLabels>        # every side, each a whole copy
     ring: Ring
 
 impl Volume
-    # A volume on a blank device of VOLUME_SECTORS.
+    # A volume on one blank device of VOLUME_SECTORS.
     pub fn new() -> Volume
-        Volume.open(sim_new(VOLUME_SECTORS))
-
-    # A volume on `dev` as it stands. Mount it before committing, so the
-    # ring knows which slots hold the newest states.
-    pub fn open(dev: SimDevice) -> Volume
         var devs: Vec<SimLabels> = vec_new<SimLabels>()
-        devs.push(SimLabels { sim: dev })
+        devs.push(sim_labels(VOLUME_SECTORS))
+        Volume.open(devs)
+
+    # A `Mirror(2)` volume on two blank devices of VOLUME_SECTORS.
+    pub fn mirror() -> Volume
+        var devs: Vec<SimLabels> = vec_new<SimLabels>()
+        for _ in 0..MIRROR_SIDES
+            devs.push(sim_labels(VOLUME_SECTORS))
+        Volume.open(devs)
+
+    # A volume on `devs` as they stand, one side each. Mount it before
+    # committing, so the ring knows which slots hold the newest states.
+    pub fn open(devs: Vec<SimLabels>) -> Volume
         Volume { devs: devs, ring: Ring.new() }
 
-    # The device, so a test can inject its faults.
-    pub fn sim(self: @&Volume) -> @&SimDevice
-        @&self.devs[0].sim
+    pub fn side_count(self: @Volume) -> i64
+        self.devs.len()
 
-    # Give the device back, as a power-off and a move to another host.
-    pub fn close(self: Volume) -> SimDevice
-        var devs: Vec<SimLabels> = self.devs
-        devs.pop().sim
+    # The device of `side`, below side_count(), so a test can inject its
+    # faults.
+    pub fn device(self: @&Volume, side: i64) -> @&SimDevice
+        @&self.devs[side].sim
 
-    # Commit `state` as transaction group `txg`: the record to its slot,
-    # then the uberblock through the ring. Ok means both are durable.
+    # Give the devices back, as a power-off and a move to another host.
+    pub fn close(self: Volume) -> Vec<SimLabels>
+        self.devs
+
+    # Commit `state` as transaction group `txg`: the record to its slot on
+    # every side, then the uberblock through the ring. Ok means both are
+    # durable on every side.
     pub fn commit(self: @&Volume, txg: u64, state: [u8]) -> Result<(), VolumeError>
         if state.len > RECORD_PAYLOAD_MAX
             return Err(VolumeError.TooBig)
@@ -153,26 +175,24 @@ impl Volume
         for i in 0..state.len
             record[RECORD_HEADER + i] = state[i]
         let hash: Hash256 = digest(HASH_ALG_DEFAULT, @record)?
-        match self.devs[0].sim.write(record_byte(txg) / SECTOR_SIZE, @record)
-            Ok(_) => pass
-            Err(why) => return Err(VolumeError.Io(why))
-        let uber: Uberblock = uberblock_for(txg, record_edge(txg, hash))
+        for side in 0..self.devs.len()
+            match self.devs[side].sim.write(record_byte(txg) / SECTOR_SIZE, @record)
+                Ok(_) => pass
+                Err(why) => return Err(VolumeError.Io(why))
+        let uber: Uberblock = uberblock_for(txg, record_edge(txg, hash), self.devs.len())
         let devs: [SimLabels] = span_from_vec<SimLabels>(@self.devs)
         match ring_commit<SimLabels>(@&self.ring, devs, @uber)
             Ok(_) => Ok(())
             Err(why) => Err(VolumeError.Ring(why))
 
     # The state of the newest transaction group whose uberblock and record
-    # both verify. A record that fails its hash is not state: mount falls
-    # back to the state before it rather than returning half a state.
-    # Leaves the ring as found on disk, for the next commit.
+    # both verify. A record that fails its hash on every side is not state:
+    # mount falls back to the state before it rather than returning half a
+    # state. Leaves the ring as found on disk, for the next commit.
     pub fn mount(self: @&Volume) -> Result<Vec<u8>, VolumeError>
         var below: Option<u64> = None
         while true
-            let devs: [SimLabels] = span_from_vec<SimLabels>(@self.devs)
-            let scan: RingScan = match ring_import<SimLabels>(devs, below)
-                Ok(s) => s
-                Err(why) => return Err(VolumeError.Ring(why))
+            let scan: RingScan = self.import_ring(below)?
             self.ring = scan.ring()
             let u: Uberblock = match scan.choice()
                 Ok(v) => v
@@ -185,18 +205,58 @@ impl Volume
                         _ => pass
             below = Some(u.txg)
 
-    # The state `edge` points at, if the record reads back and its hash
-    # verifies.
+    # The rings of every side that answers, bounded by `below`. A side that
+    # cannot be read is left out: each committed state is on every side, so
+    # the others hold it, and a commit cut before it reached them is one
+    # mount may lose. Refuses only when no side answers.
+    fn import_ring(self: @&Volume, below: Option<u64>) -> Result<RingScan, VolumeError>
+        var scan: RingScan = match below
+            Some(txg) => RingScan.older_than(txg)
+            None => RingScan.new()
+        var refusal: RingError = RingError.NoDevice
+        var answered: bool = false
+        for side in 0..self.devs.len()
+            match ring_scan<SimLabels>(@&self.devs[side], @&scan)
+                Ok(_) => answered = true
+                Err(why) =>
+                    match why
+                        RingError.Io(_) => refusal = why
+                        _ => return Err(VolumeError.Ring(why))
+        if not answered
+            return Err(VolumeError.Ring(refusal))
+        Ok(scan)
+
+    # The state `edge` points at, from the first side whose copy reads back
+    # and verifies. `Corrupt` when a side read a copy and none verified,
+    # `Io` when no side could read one.
     fn load_record(self: @&Volume, edge: @Edge) -> Result<Vec<u8>, VolumeError>
         let want: Ref = edge.want
-        let block: i64 = edge.hint.at.block as i64
-        if block < 0 or block >= self.devs[0].sim.byte_count() / BLOCK_SIZE
-            return Err(VolumeError.Corrupt)
         match record_check(@want, RECORD_SLOT_SIZE, RECORD_SLOT_SIZE)
             Ok(_) => pass
             Err(_) => return Err(VolumeError.Corrupt)
+        var failure: VolumeError = VolumeError.Corrupt
+        var read_any: bool = false
+        for side in 0..self.devs.len()
+            match self.load_copy(side, edge)
+                Ok(state) => return Ok(state)
+                Err(why) =>
+                    match why
+                        VolumeError.Io(_) =>
+                            if not read_any
+                                failure = why
+                        _ =>
+                            read_any = true
+                            failure = why
+        Err(failure)
+
+    # `side`'s copy of the record `edge` points at, if it verifies.
+    fn load_copy(self: @&Volume, side: i64, edge: @Edge) -> Result<Vec<u8>, VolumeError>
+        let want: Ref = edge.want
+        let block: i64 = edge.hint.at.block as i64
+        if block < 0 or block >= self.devs[side].sim.byte_count() / BLOCK_SIZE
+            return Err(VolumeError.Corrupt)
         var record: [4096]u8
-        match self.devs[0].sim.read(block * BLOCK_SIZE / SECTOR_SIZE, @record)
+        match self.devs[side].sim.read(block * BLOCK_SIZE / SECTOR_SIZE, @record)
             Ok(_) => pass
             Err(why) => return Err(VolumeError.Io(why))
         let got_hash: Hash256 = digest(want.hash_alg, @record)?

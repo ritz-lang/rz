@@ -15,7 +15,10 @@ import goliath.format { HASH_LEN, SECTOR_SIZE, UBERBLOCK_SLOTS, LABEL_COUNT }
 import goliath.ref { HASH_ALG_BLAKE3 }
 import goliath.uberblock { Uberblock, uberblock_slot, uberblock_decode }
 import goliath.uberblock_ring { RingError, ring_slot_byte }
-import test.support.volume { Volume, VolumeError, RECORD_HEADER, VOLUME_SECTORS, record_byte }
+import test.support.sim_device { SIM_UNLIMITED, SIM_NO_ROT }
+import test.support.volume {
+    Volume, VolumeError, MIRROR_SIDES, RECORD_HEADER, VOLUME_SECTORS, record_byte
+}
 
 # The bytes of `text`, for a model file or a volume state.
 fn bytes_of(text: StrView) -> [u8]
@@ -159,12 +162,12 @@ fn test_model_serialize_is_the_observable_state() -> i32
 [[test]]
 fn test_volume_commit_then_mount_returns_the_newest_state() -> i32
     var vol: Volume = Volume.new()
-    assert vol.sim().sector_count() == VOLUME_SECTORS, "the volume's device"
+    assert vol.device(0).sector_count() == VOLUME_SECTORS, "the volume's device"
     commit_ok(@&vol, 1, bytes_of("first state"))
-    assert vol.sim().flush_count() == 2, "a commit flushes the record and the uberblock"
+    assert vol.device(0).flush_count() == 2, "a commit flushes the record and the uberblock"
     mount_equals(@&vol, bytes_of("first state"))
     commit_ok(@&vol, 2, bytes_of("second state"))
-    assert vol.sim().flush_count() == 4, "two commits, four flushes"
+    assert vol.device(0).flush_count() == 4, "two commits, four flushes"
     mount_equals(@&vol, bytes_of("second state"))
     0
 
@@ -173,7 +176,7 @@ fn test_volume_hashes_a_new_pool_with_blake3() -> i32
     var vol: Volume = Volume.new()
     commit_ok(@&vol, 1, bytes_of("blake3"))
     var ring: [4096]u8
-    match vol.sim().read(slot_byte(0, 1) / SECTOR_SIZE, @ring)
+    match vol.device(0).read(slot_byte(0, 1) / SECTOR_SIZE, @ring)
         Ok(_) => pass
         Err(_) =>
             assert false, "read the uberblock"
@@ -184,7 +187,7 @@ fn test_volume_hashes_a_new_pool_with_blake3() -> i32
             return 1
     assert uber.root.want.hash_alg == HASH_ALG_BLAKE3, "the root Ref names BLAKE3"
     var record: [4096]u8
-    match vol.sim().read(record_byte(1) / SECTOR_SIZE, @record)
+    match vol.device(0).read(record_byte(1) / SECTOR_SIZE, @record)
         Ok(_) => pass
         Err(_) =>
             assert false, "read the record"
@@ -217,7 +220,7 @@ fn test_volume_refuses_a_state_too_big_and_txg_zero() -> i32
 fn test_volume_survives_a_power_loss_after_both_flushes() -> i32
     var vol: Volume = Volume.new()
     commit_ok(@&vol, 1, bytes_of("durable"))
-    vol.sim().power_loss()
+    vol.device(0).power_loss()
     mount_equals(@&vol, bytes_of("durable"))
     0
 
@@ -225,7 +228,7 @@ fn test_volume_survives_a_power_loss_after_both_flushes() -> i32
 fn test_volume_write_failure_keeps_the_previous_state() -> i32
     var vol: Volume = Volume.new()
     commit_ok(@&vol, 1, bytes_of("kept"))
-    vol.sim().set_write_budget(0)
+    vol.device(0).set_write_budget(0)
     commit_fails(@&vol, 2, bytes_of("lost"))
     mount_equals(@&vol, bytes_of("kept"))
     0
@@ -234,10 +237,10 @@ fn test_volume_write_failure_keeps_the_previous_state() -> i32
 fn test_volume_offline_device_refuses_to_commit_or_mount() -> i32
     var vol: Volume = Volume.new()
     commit_ok(@&vol, 1, bytes_of("offline"))
-    vol.sim().set_offline(true)
+    vol.device(0).set_offline(true)
     commit_fails(@&vol, 2, bytes_of("refused"))
     mount_fails(@&vol)
-    vol.sim().set_offline(false)
+    vol.device(0).set_offline(false)
     mount_equals(@&vol, bytes_of("offline"))
     0
 
@@ -247,8 +250,8 @@ fn test_volume_torn_uberblock_is_not_state() -> i32
     commit_ok(@&vol, 1, bytes_of("kept"))
     # The record writes its eight sectors, then the uberblock write runs out
     # of budget and tears mid-sector.
-    vol.sim().set_write_budget(8)
-    vol.sim().set_torn(true)
+    vol.device(0).set_write_budget(8)
+    vol.device(0).set_torn(true)
     commit_fails(@&vol, 2, bytes_of("torn"))
     mount_equals(@&vol, bytes_of("kept"))
     0
@@ -258,7 +261,7 @@ fn test_volume_rotted_record_falls_back_to_the_older_txg() -> i32
     var vol: Volume = Volume.new()
     commit_ok(@&vol, 1, bytes_of("old"))
     commit_ok(@&vol, 2, bytes_of("new"))
-    vol.sim().rot_byte(record_byte(2) + RECORD_HEADER, 255)
+    vol.device(0).rot_byte(record_byte(2) + RECORD_HEADER, 255)
     mount_equals(@&vol, bytes_of("old"))
     0
 
@@ -268,9 +271,9 @@ fn test_volume_lying_flush_then_power_loss_falls_back() -> i32
     commit_ok(@&vol, 1, bytes_of("old"))
     # The record's flush acknowledges but commits nothing; the uberblock's
     # flush then lands, so the ring points at a record that was never durable.
-    vol.sim().set_lose_next_flush(true)
+    vol.device(0).set_lose_next_flush(true)
     commit_ok(@&vol, 2, bytes_of("lie"))
-    vol.sim().power_loss()
+    vol.device(0).power_loss()
     mount_equals(@&vol, bytes_of("old"))
     0
 
@@ -280,7 +283,7 @@ fn test_volume_writes_the_uberblock_to_every_label() -> i32
     commit_ok(@&vol, 1, bytes_of("everywhere"))
     for label in 0..LABEL_COUNT
         var block: [4096]u8
-        match vol.sim().read(slot_byte(label, 1) / SECTOR_SIZE, @block)
+        match vol.device(0).read(slot_byte(label, 1) / SECTOR_SIZE, @block)
             Ok(_) => pass
             Err(_) =>
                 assert false, "read a label's copy"
@@ -295,11 +298,11 @@ fn test_volume_writes_the_uberblock_to_every_label() -> i32
 [[test_helper]]
 fn blank_copy(vol: @&Volume, label: i64, txg: u64)
     var zeros: [4096]u8 = [0; 4096]
-    match vol.sim().write(slot_byte(label, txg) / SECTOR_SIZE, @zeros)
+    match vol.device(0).write(slot_byte(label, txg) / SECTOR_SIZE, @zeros)
         Ok(_) => pass
         Err(_) =>
             assert false, "blank a copy"
-    match vol.sim().flush()
+    match vol.device(0).flush()
         Ok(_) => pass
         Err(_) =>
             assert false, "flush the blank copy"
@@ -370,7 +373,7 @@ fn test_model_filesystem_runs_on_the_simulated_device() -> i32
     assert model_put(@&m, "d", "/b", bytes_of("gamma")), "second file"
     let s2: Vec<u8> = model_serialize(@m)
     commit_ok(@&vol, 2, s2[0..s2.len()])
-    vol.sim().power_loss()
+    vol.device(0).power_loss()
     match vol.mount()
         Ok(back) =>
             assert bytes_equal(@back, @s2), "the newest state survives a power loss"
@@ -386,4 +389,210 @@ fn test_model_filesystem_runs_on_the_simulated_device() -> i32
         Err(_) =>
             assert false, "mount the third commit"
     assert not bytes_equal(@s2, @s3), "the rollback removed a file"
+    0
+
+# --- Mirror(2): two devices, each a whole copy -------------------------------
+
+# Make the first sector of `side`'s copy of `txg`'s record a torn write: half
+# of it garbage, durably, as a write cut by a power loss leaves it.
+[[test_helper]]
+fn tear_record(vol: @&Volume, side: i64, txg: u64)
+    var garbage: [512]u8 = [165; 512]
+    vol.device(side).set_write_budget(0)
+    vol.device(side).set_torn(true)
+    match vol.device(side).write(record_byte(txg) / SECTOR_SIZE, @garbage)
+        Ok(_) =>
+            assert false, "a write out of budget fails"
+        Err(_) => pass
+    vol.device(side).set_write_budget(SIM_UNLIMITED)
+    vol.device(side).set_torn(false)
+    match vol.device(side).flush()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "flush the torn sector"
+
+[[test]]
+fn test_mirror_commit_writes_the_record_and_every_label_on_both_sides() -> i32
+    var vol: Volume = Volume.mirror()
+    assert vol.side_count() == MIRROR_SIDES, "a mirror has two sides"
+    commit_ok(@&vol, 1, bytes_of("both"))
+    for side in 0..MIRROR_SIDES
+        assert vol.device(side).flush_count() == 2, "each side flushes the record and the uberblock"
+        var record: [4096]u8
+        match vol.device(side).read(record_byte(1) / SECTOR_SIZE, @record)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "read a side's record"
+        var want: [32]u8
+        match hash_256(HASH_ID_BLAKE3, @record, @want)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "BLAKE3 hashes the record"
+        for label in 0..LABEL_COUNT
+            var block: [4096]u8
+            match vol.device(side).read(slot_byte(label, 1) / SECTOR_SIZE, @block)
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "read a side's label"
+            match uberblock_decode(@block)
+                Ok(u) =>
+                    assert u.txg == 1, "each label of each side holds txg 1"
+                    assert u.device_count == 2, "the uberblock names both devices"
+                    assert u.devices[0] == 1, "device one"
+                    assert u.devices[1] == 2, "device two"
+                    for i in 0..HASH_LEN
+                        assert u.root.want.hash.bytes[i] == want[i], "the root names this record"
+                Err(_) =>
+                    assert false, "each label's copy decodes"
+    0
+
+[[test]]
+fn test_mirror_sides_take_faults_independently() -> i32
+    var vol: Volume = Volume.mirror()
+    commit_ok(@&vol, 1, bytes_of("independent"))
+    let at: i64 = record_byte(1) + RECORD_HEADER
+    vol.device(0).rot_byte(at, 255)
+    vol.device(1).set_offline(true)
+    let clean: u8 = bytes_of("independent")[0]
+    var sector0: [512]u8
+    match vol.device(0).read(at / SECTOR_SIZE, @sector0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "side 0 stays online when side 1 goes offline"
+    assert sector0[at % SECTOR_SIZE] == (clean ^ 255), "side 0 reads its rotted byte"
+    vol.device(1).set_offline(false)
+    var sector1: [512]u8
+    match vol.device(1).read(at / SECTOR_SIZE, @sector1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "side 1 is back online"
+    assert sector1[at % SECTOR_SIZE] == clean, "side 1 does not see side 0's rot"
+    0
+
+[[test]]
+fn test_mirror_rotted_record_on_one_side_mounts_from_the_other() -> i32
+    var vol: Volume = Volume.mirror()
+    commit_ok(@&vol, 1, bytes_of("old"))
+    commit_ok(@&vol, 2, bytes_of("new"))
+    vol.device(0).rot_byte(record_byte(2) + RECORD_HEADER, 255)
+    mount_equals(@&vol, bytes_of("new"))
+    vol.device(0).rot_byte(SIM_NO_ROT, 0)
+    vol.device(1).rot_byte(record_byte(2) + RECORD_HEADER, 255)
+    mount_equals(@&vol, bytes_of("new"))
+    vol.device(0).rot_byte(record_byte(2) + RECORD_HEADER, 255)
+    mount_equals(@&vol, bytes_of("old"))
+    0
+
+[[test]]
+fn test_mirror_torn_record_on_one_side_mounts_from_the_other() -> i32
+    var vol: Volume = Volume.mirror()
+    commit_ok(@&vol, 1, bytes_of("old"))
+    commit_ok(@&vol, 2, bytes_of("new"))
+    tear_record(@&vol, 0, 2)
+    mount_equals(@&vol, bytes_of("new"))
+    tear_record(@&vol, 1, 2)
+    mount_equals(@&vol, bytes_of("old"))
+    0
+
+[[test]]
+fn test_mirror_offline_side_mounts_from_the_other() -> i32
+    var vol: Volume = Volume.mirror()
+    commit_ok(@&vol, 1, bytes_of("old"))
+    commit_ok(@&vol, 2, bytes_of("new"))
+    for side in 0..MIRROR_SIDES
+        vol.device(side).set_offline(true)
+        mount_equals(@&vol, bytes_of("new"))
+        vol.device(side).set_offline(false)
+    vol.device(0).set_offline(true)
+    vol.device(1).set_offline(true)
+    mount_fails(@&vol)
+    vol.device(1).set_offline(false)
+    mount_equals(@&vol, bytes_of("new"))
+    0
+
+[[test]]
+fn test_mirror_commit_needs_both_sides() -> i32
+    var vol: Volume = Volume.mirror()
+    commit_ok(@&vol, 1, bytes_of("kept"))
+    vol.device(1).set_offline(true)
+    commit_fails(@&vol, 2, bytes_of("half a mirror"))
+    mount_equals(@&vol, bytes_of("kept"))
+    vol.device(1).set_offline(false)
+    # side 1's record lands, then its first label's uberblock tears
+    vol.device(1).set_write_budget(8)
+    vol.device(1).set_torn(true)
+    commit_fails(@&vol, 2, bytes_of("torn"))
+    for side in 0..MIRROR_SIDES
+        vol.device(side).power_loss()
+    mount_equals(@&vol, bytes_of("kept"))
+    vol.device(1).set_write_budget(SIM_UNLIMITED)
+    vol.device(1).set_torn(false)
+    commit_ok(@&vol, 3, bytes_of("whole"))
+    mount_equals(@&vol, bytes_of("whole"))
+    0
+
+[[test]]
+fn test_mirror_offline_side_and_rotted_side_fall_back_to_the_older_txg() -> i32
+    var vol: Volume = Volume.mirror()
+    commit_ok(@&vol, 1, bytes_of("old"))
+    commit_ok(@&vol, 2, bytes_of("new"))
+    vol.device(0).set_offline(true)
+    vol.device(1).rot_byte(record_byte(2) + RECORD_HEADER, 255)
+    mount_equals(@&vol, bytes_of("old"))
+    0
+
+[[test]]
+fn test_mirror_opened_again_continues_on_both_sides() -> i32
+    var vol: Volume = Volume.mirror()
+    commit_ok(@&vol, 1, bytes_of("before"))
+    var again: Volume = Volume.open(vol.close())
+    assert again.side_count() == MIRROR_SIDES, "both sides come back"
+    mount_equals(@&again, bytes_of("before"))
+    commit_ok(@&again, 2, bytes_of("after"))
+    again.device(0).set_offline(true)
+    mount_equals(@&again, bytes_of("after"))
+    0
+
+[[test]]
+fn test_model_filesystem_runs_on_a_mirror() -> i32
+    var m: Model = model_new()
+    assert model_add_dataset(@&m, "d"), "dataset"
+    assert model_put(@&m, "d", "/a", bytes_of("alpha")), "put"
+    assert model_snapshot(@&m, "d", "before"), "snapshot"
+    let s1: Vec<u8> = model_serialize(@m)
+    var vol: Volume = Volume.mirror()
+    commit_ok(@&vol, 1, s1[0..s1.len()])
+
+    assert model_put(@&m, "d", "/a", bytes_of("beta")), "rewrite"
+    assert model_put(@&m, "d", "/b", bytes_of("gamma")), "second file"
+    let s2: Vec<u8> = model_serialize(@m)
+    commit_ok(@&vol, 2, s2[0..s2.len()])
+    vol.device(0).power_loss()
+    vol.device(1).power_loss()
+
+    vol.device(0).rot_byte(record_byte(2) + RECORD_HEADER, 1)
+    match vol.mount()
+        Ok(back) =>
+            assert bytes_equal(@back, @s2), "side 1 serves the state side 0 rotted"
+        Err(_) =>
+            assert false, "mount with side 0 rotted"
+    vol.device(1).set_offline(true)
+    match vol.mount()
+        Ok(back) =>
+            assert bytes_equal(@back, @s1), "side 1 offline, side 0 rotted: the state before"
+        Err(_) =>
+            assert false, "mount the fallback"
+    vol.device(1).set_offline(false)
+    vol.device(0).rot_byte(SIM_NO_ROT, 0)
+
+    assert model_rollback(@&m, "d", "before"), "rollback"
+    let s3: Vec<u8> = model_serialize(@m)
+    assert bytes_equal(@s1, @s3), "the rollback restores the first state"
+    commit_ok(@&vol, 3, s3[0..s3.len()])
+    tear_record(@&vol, 0, 3)
+    match vol.mount()
+        Ok(back) =>
+            assert bytes_equal(@back, @s3), "side 1 serves the state side 0 tore"
+        Err(_) =>
+            assert false, "mount with side 0 torn"
     0

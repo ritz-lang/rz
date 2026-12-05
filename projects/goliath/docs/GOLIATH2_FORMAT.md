@@ -512,7 +512,8 @@ what it has been shown not to do.
   torn sector, a flush that lies, a rotted byte on every read, a power
   loss that discards everything not flushed, and one that keeps a chosen
   set of unflushed sectors, as a cache that writes back out of order does.
-  Everything is deterministic.
+  Each device carries its own faults, so a pool of two simulated devices
+  fails one side while the other stays whole. Everything is deterministic.
 - **The uberblock ring under torn writes.** `test/test_uberblock_ring.ritz`
   pins the label geometry, the seal and its verification, the
   flush-write-flush order of a commit on one device and on a mirror, the
@@ -536,7 +537,17 @@ what it has been shown not to do.
   newer refused, a volume opened again continuing the ring it finds, and a
   model whose snapshots and rollback round-trip through the device, and
   that a committed root Ref names BLAKE3 and carries the record's
-  BLAKE3-256.
+  BLAKE3-256. The same volume runs `Mirror(2)` (decision 13) on two
+  simulated devices: a commit writes the record and every label on both
+  sides and is Ok only when both are durable, and mount reads the rings of
+  the sides that answer and takes the record from the first side whose
+  copy verifies. The tests write both sides, inject faults into one side
+  only, and mount the newest state from the other when one side's record
+  is torn or rotted or the side is offline; they fall back to the state
+  before only when no side holds a good copy, refuse a commit with a side
+  offline or torn, and run the model's snapshots and rollback through the
+  mirror with one side failing. Scrub and resilver, which repair the bad
+  side, are later stages (proposal section 14) and not tested here.
 
 - **The tree and its groups.** `test/test_tree_body.ritz` checks the
   item encoding and each refusal; `test/test_tree_block.ritz` checks that
