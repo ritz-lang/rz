@@ -74,9 +74,9 @@
 #                                        package (its own ritz.toml, not in
 #                                        rz.toml's [workspace.exclude]);
 #     in a diff that also touches the    parity:<pkg> instead (./rz build
-#     language (ritz0/, ritz1/,          under ritz0, ritz1_bootstrap and
-#     grammars/, runtime/, ritzlib/      ritz1, then ./rz test under ritz1
-#     under projects/ritz)               and ritz1_bootstrap, #4917)
+#     language (moves ritz1's build      under ritz0, ritz1_bootstrap and
+#     closure: tools/compiler_closure.py ritz1, then ./rz test under ritz1
+#     the gate's rule, #5903)            and ritz1_bootstrap, #4917)
 #     but a top-level package that       ritz1-bootstrap entry:<pkg>  (`make
 #     [workspace.exclude] names          -C projects/<pkg> test`, its
 #                                        dedicated entry: buddhafinger is
@@ -312,10 +312,26 @@ targets_of() {
     esac
 }
 
-# The language: the compilers, their grammars and runtime, and ritzlib.  A
-# diff that touches it plans parity:<pkg> where any other plans pkg:<pkg>
-# (#5656), an extended regex over `git diff --name-only`.
-LANGUAGE='^projects/ritz/(ritz0|ritz1|grammars|runtime|ritzlib)/'
+# The language: a diff that moves ritz1's build closure (the compilers,
+# their grammar and runtime, the ritzlib modules ritz1 imports) plans
+# parity:<pkg> where any other plans pkg:<pkg> (#5656).  The rule is the
+# gate's own, tools/compiler_closure.py (#5903), run from this script's
+# tree against $ROOT so a scratch repo is judged by today's rule; a missing
+# tool or any failure counts as a change.
+CLOSURE="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)/projects/ritz/tools/compiler_closure.py"
+
+# touches_language <range...>: whether the range moves the compiler closure.
+# The range's near end is the base (X^! -> X^, A..B -> A, A B -> A) and
+# $TIP its far end (plan_targets).
+touches_language() {
+    local base="$1"
+    case "$base" in
+        *^!) base="${base%^!}^" ;;
+        *..*) base="${base%%..*}"; base="${base:-HEAD}" ;;
+    esac
+    [[ -f "$CLOSURE" ]] || return 0
+    ! python3 "$CLOSURE" --repo "$ROOT" --tip "$TIP" "$base" >/dev/null 2>&1
+}
 
 # The fixed order targets run and are quoted in: the ritz0-only targets,
 # cheap and broad first, then ritz1-bootstrap, then every target that runs
@@ -379,7 +395,7 @@ plan_targets() {
     # A diff that touches the language builds its packages under all three
     # compilers (parity:); any other diff under ritz1_bootstrap alone
     # (pkg:, #5656).
-    if grep -qE "$LANGUAGE" <<<"$files"; then
+    if touches_language "$@"; then
         for t in "${!want[@]}"; do
             [[ "$t" == pkg:* ]] || continue
             unset 'want[$t]'; want[parity:${t#pkg:}]=1

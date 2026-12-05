@@ -105,9 +105,14 @@ eq "$(targets)" "smoke doc-examples tools-ratchets build-all-ritz1" "a language 
 change projects/ritz/docs/TESTING.md >/dev/null
 eq "$(targets)" "smoke doc-examples tools-ratchets" "other ritz docs do not"
 # AGAST #5656: ritz0 and ritz1 are at parity, so a diff that does not touch
-# the language (the compilers, the grammars, the runtime, ritzlib) builds and
-# tests a package under ritz1_bootstrap alone: pkg:.  A diff that does gets
-# parity:, the package under all three compilers (#4777, #4917).
+# the language builds and tests a package under ritz1_bootstrap alone: pkg:.
+# A diff that does gets parity:, the package under all three compilers
+# (#4777, #4917).  "Touches the language" is the gate's own rule (#5903):
+# the diff moves ritz1's build closure (tools/compiler_closure.py: the
+# compilers, the grammar, the runtime, the ritzlib modules ritz1 imports).
+mkdir -p projects/ritz/ritz1/src
+printf 'import ritzlib.v\n' > projects/ritz/ritz1/src/main.ritz
+git add -A; git commit -qm "ritz1 imports ritzlib.v"
 change projects/harland/netstack/src/arp.ritz >/dev/null
 pk="$(bash "$SP" plan | grep '^pkg:harland	')"
 has "$pk" "\./rz build harland --compiler ritz1_bootstrap" "a package builds under ritz1_bootstrap"
@@ -125,6 +130,11 @@ mark="$(git rev-parse HEAD)"
 change projects/indium/src/i.ritz >/dev/null
 eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap pkg:indium" "a pure indium diff plans pkg:indium"
 eq "$(bash "$SP" plan | grep -c 'ritz0')" 0 "and names no ritz0 command"
+eq "$(RZ_GATE_COMPILER=1 targets | grep -o 'parity:indium')" "parity:indium" "RZ_GATE_COMPILER=1 plans parity: whatever the diff"
+git reset -q --hard "$mark"
+change projects/ritz/ritzlib/net.ritz projects/indium/src/i.ritz >/dev/null
+has "$(targets)" " pkg:indium( |$)" "a ritzlib module ritz1 does not import leaves the closure alone: pkg:"
+has "$(targets)" "ritzlib-ritz1" "and still runs ritzlib's own tests under ritz1"
 has "$(bash "$SP" plan +parity:indium)" "^parity:indium	" "a room may still add parity: as an extra"
 git reset -q --hard "$mark"   # keep later ranges ($toml^..HEAD) as they were
 # Run the commands against stubs: rz logs its args (and fails a ritz1 build),

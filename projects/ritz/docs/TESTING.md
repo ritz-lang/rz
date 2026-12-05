@@ -302,8 +302,10 @@ vs. clean rebuilds, when matrix-full is needed, hard rules).
 ### Which compiler tests a package (AGAST #5656)
 
 ritz0 and ritz1 are at parity, so ritz0 only needs to build a package when
-the language changes: the compilers, the grammars, the runtime or ritzlib
-(`projects/ritz/{ritz0,ritz1,grammars,runtime,ritzlib}/`). Any other change
+the language changes: when a diff moves ritz1's build closure (the
+compilers, the grammar, the runtime, the ritzlib modules ritz1 imports, and
+the compiler gate's corpus; `tools/compiler_closure.py <base>` exits 1).
+The train gate skips the compiler steps on the same verdict (below). Any other change
 builds and tests a package under ritz1_bootstrap, and boots the OS that
 ritz1_bootstrap or ritz1 built:
 
@@ -324,6 +326,23 @@ ritz1_bootstrap, `parity:<p>` under all three compilers for a language
 diff), and so does the train gate: unless `tools/compiler_scope.py` finds
 no change that can reach the compiler, `ci_local.py` sets
 `RZ_OS_COMPILER=ritz0` for the build-all job's OS image and boots.
+
+### When the gate runs the compiler steps (AGAST #5903)
+
+The compiler steps (`ci_local.py`'s `COMPILER_STEPS`: the ritz0 and ritz1
+unit suites, `make matrix-full`, the enum-layout and three-way
+differentials, the workspace test under ritz1_bootstrap) prove the
+compilers. A train whose closure key (`tools/compiler_closure.py key`)
+equals its base's cannot change what they prove. With `--compiler-gate
+auto` the gate skips them and prints both keys; ritz1's build, the package
+sweeps under ritz1, ritzlib's tests, the OS image and its boots still run. A
+step that `tools/ritz0_scope.py` finds reachable from a package outside
+`projects/ritz` (the ritz0 suite reads harland's tree) runs anyway. The
+default is `run` until every package is tested under ritz1 (AGAST #5899);
+`RZ_GATE_COMPILER=0` asks a gate for `auto`, and `RZ_GATE_COMPILER=1` forces
+the full compiler gate (a bug hunt, a language change). The merge train
+plans on the same verdict: a car that moves the closure rides a compiler
+train of its own, so the others do not pay for it.
 
 ### Time budgets
 

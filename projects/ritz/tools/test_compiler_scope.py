@@ -100,27 +100,28 @@ def decide(r: Path, base: str | None):
 # Skips: every changed path is userland.
 # --------------------------------------------------------------------------
 
-@pytest.mark.parametrize("edits", [
-    pytest.param([("projects/prism/src/main.ritz", "fn main() -> i32\n    1\n")],
-                 id="userland-source"),
-    pytest.param([("projects/prism/src/new.ritz", "fn g() -> i32\n    0\n")],
-                 id="userland-added"),
-    pytest.param([("projects/prism/docs/design.md", None)], id="userland-deleted"),
-    pytest.param([("projects/coreutils/src/true.ritz", "fn main() -> i32\n    1\n")],
-                 id="second-userland-project"),
-    pytest.param([("projects/harland/src/main.ritz", "fn main() -> i32\n    1\n")],
-                 id="os-package"),
-    pytest.param([("docs/guide.md", "# new\n")], id="root-docs"),
-    pytest.param([("archive/old.txt", "older\n")], id="archive"),
-    pytest.param([("bench/run.txt", "more\n")], id="bench"),
-    pytest.param([("projects/prism/src/main.ritz", "fn main() -> i32\n    1\n"),
-                  ("docs/guide.md", "# new\n")], id="mixed-userland"),
-])
-def test_a_userland_only_diff_skips_the_bootstrap(repo, edits):
-    r, base = repo
-    change(r, *edits)
-    d = decide(r, base)
-    assert d.skip, d.lines
+# Userland edits, each judged against its own parent: table rows, not a
+# matrix (docs/TESTING.md).  Each row's text differs from the rows before.
+USERLAND = [
+    [("projects/prism/src/main.ritz", "fn main() -> i32\n    1\n")],      # a source
+    [("projects/prism/src/new.ritz", "fn g() -> i32\n    0\n")],         # added
+    [("projects/prism/docs/design.md", None)],                           # deleted
+    [("projects/coreutils/src/true.ritz", "fn main() -> i32\n    1\n")],  # a second project
+    [("projects/harland/src/main.ritz", "fn main() -> i32\n    1\n")],    # the OS
+    [("docs/guide.md", "# new\n")],                                      # root docs
+    [("archive/old.txt", "older\n")],
+    [("bench/run.txt", "more\n")],
+    [("projects/prism/src/main.ritz", "fn main() -> i32\n    2\n"),       # mixed
+     ("docs/guide.md", "# newer\n")],
+]
+
+
+def test_a_userland_only_diff_skips_the_bootstrap(repo):
+    r, _ = repo
+    for edits in USERLAND:
+        change(r, *edits)
+        d = decide(r, git(r, "rev-parse", "HEAD^"))
+        assert d.skip, (edits, d.lines)
 
 
 def test_the_skip_line_names_the_inputs_and_the_base(repo):
@@ -141,7 +142,8 @@ def test_the_skip_line_names_the_inputs_and_the_base(repo):
 # Runs: anything under a compiler project, or anything not measured.
 # --------------------------------------------------------------------------
 
-@pytest.mark.parametrize("path", [
+# Paths that may reach the compiler build, each changed on its own.
+MAY_REACH = [
     "projects/ritz/ritz0/parser.py",
     "projects/ritz/ritz1/src/main.ritz",
     "projects/ritz/ritzlib/io.ritz",
@@ -161,14 +163,17 @@ def test_the_skip_line_names_the_inputs_and_the_base(repo):
     "README.md",
     "rz.toml",
     "newtop/thing.txt",
-])
-def test_a_path_that_may_reach_the_compiler_runs_the_bootstrap(repo, path):
-    r, base = repo
-    change(r, (path, "changed\n"))
-    d = decide(r, base)
-    assert not d.skip, d.lines
-    assert path in d.lines[0], d.lines
-    assert any(f"may reach it: {path}" in ln for ln in d.lines[1:]), d.lines
+]
+
+
+def test_a_path_that_may_reach_the_compiler_runs_the_bootstrap(repo):
+    r, _ = repo
+    for path in MAY_REACH:
+        change(r, (path, "changed\n"))
+        d = decide(r, git(r, "rev-parse", "HEAD^"))
+        assert not d.skip, (path, d.lines)
+        assert path in d.lines[0], d.lines
+        assert any(f"may reach it: {path}" in ln for ln in d.lines[1:]), d.lines
 
 
 def test_an_added_or_deleted_compiler_path_runs(repo):

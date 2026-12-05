@@ -2186,3 +2186,149 @@ def test_the_os_image_compiler_comes_from_rz_os_compiler():
     assert "--compiler ritz0" not in build_os, "the DNS fixture follows the image"
     os_out = (root / "projects/harland/tools/os_out.sh").read_text()
     assert 'OS_COMPILER="${COMPILER:-${RZ_OS_COMPILER:-ritz1_bootstrap}}"' in os_out
+
+
+# --------------------------------------------------------------------------
+# AGAST #5903: the compiler steps run only when a change moves ritz1's build
+# closure (tools/compiler_closure.py; its own tests pin the verdict).  With
+# `--compiler-gate auto` and a base, an unchanged closure skips them and says
+# so with both keys; packages, the OS image and its boots still run.  `run`,
+# COMPILER_GATE_DEFAULT until packages are tested under ritz1 (#5899), keeps
+# every step.
+# --------------------------------------------------------------------------
+
+CLOSURE_WF = """\
+jobs:
+  bootstrap:
+    steps:
+      - name: Build ritz1_bootstrap + ritz1
+        run: echo build >> {log}
+      - name: ritz1 unit suites
+        run: echo ritz1unit >> {log}
+      - name: Build every package with ritz1_bootstrap + ritz1
+        run: echo sweep >> {log}
+      - name: Test every package with ritz1_bootstrap
+        run: echo pkgtest >> {log}
+      - name: Build the OS image (ritz1)
+        run: echo os >> {log}
+      - name: Bootstrap chain + regression matrix
+        run: echo matrix >> {log}
+"""
+
+
+@pytest.fixture
+def closure(tmp_path, monkeypatch):
+    log = tmp_path / "log"
+    wf = tmp_path / "main.yml"
+    wf.write_text(CLOSURE_WF.format(log=log))
+    monkeypatch.setattr(ci_local, "WORKFLOW", wf)
+    state = {"changed": False, "asked": []}
+
+    def fake(repo, base, tip="HEAD"):
+        state["asked"].append(base)
+        word = "changed" if state["changed"] else "unchanged"
+        return ci_local.compiler_closure.Decision(
+            state["changed"], [f"compiler closure {word}: K1 at T, K1 at base B"])
+
+    monkeypatch.setattr(ci_local.compiler_closure, "decide", fake)
+    state["ran"] = lambda: log.read_text().split() if log.exists() else []
+    return state
+
+
+@pytest.mark.integration
+def test_an_unchanged_closure_skips_the_compiler_steps(closure, capsys):
+    assert ci_local.main(["--job", "bootstrap", "--diff-base", BASE,
+                          "--compiler-gate", "auto"]) == 0
+    assert closure["asked"] == [BASE]
+    assert closure["ran"]() == ["build", "sweep", "os"]
+    out = capsys.readouterr().out
+    assert "compiler closure unchanged: K1 at T, K1 at base B" in out
+    for name in ("ritz1 unit suites", "Test every package with ritz1_bootstrap",
+                 "Bootstrap chain + regression matrix"):
+        assert f"SKIPPED {name}: the compiler closure is unchanged" in out
+        assert f"[bootstrap] {name}" in out[out.index("step timings:"):]
+
+
+@pytest.mark.integration
+def test_a_changed_closure_runs_every_compiler_step(closure, capsys):
+    closure["changed"] = True
+    assert ci_local.main(["--job", "bootstrap", "--diff-base", BASE,
+                          "--compiler-gate", "auto"]) == 0
+    assert closure["ran"]() == ["build", "ritz1unit", "sweep", "pkgtest", "os", "matrix"]
+    assert "compiler closure changed: K1" in capsys.readouterr().out
+
+
+@pytest.mark.integration
+def test_the_compiler_steps_run_unless_auto_with_a_base(closure):
+    for argv in (["--compiler-gate", "run", "--diff-base", BASE],  # RZ_GATE_COMPILER=1
+                 ["--compiler-gate", "auto"],                      # no base: CI on main
+                 ["--diff-base", BASE]):                           # the default, until #5899
+        (Path(ci_local.WORKFLOW).parent / "log").unlink(missing_ok=True)
+        assert ci_local.main(["--job", "bootstrap", *argv]) == 0
+        assert closure["asked"] == [], argv
+        assert closure["ran"]() == ["build", "ritz1unit", "sweep", "pkgtest", "os",
+                                    "matrix"], argv
+
+
+@pytest.mark.integration
+def test_no_closure_check_when_no_compiler_step_would_run(closure):
+    skips = [x for n in ci_local.COMPILER_STEPS for x in ("--skip", n)
+             if n in CLOSURE_WF]
+    assert ci_local.main(["--job", "bootstrap", "--diff-base", BASE,
+                          "--compiler-gate", "auto", *skips]) == 0
+    assert closure["asked"] == []
+
+
+@pytest.mark.unit
+def test_the_compiler_gate_default_is_one_switch_still_off():
+    """Off until the workspace is tested under ritz1 in every gate (#5899):
+    the skip drops the ritz1_bootstrap workspace test, the only package run
+    under a self-hosted compiler until then."""
+    assert ci_local.COMPILER_GATE_DEFAULT == "run"
+
+
+@pytest.mark.unit
+def test_every_compiler_step_is_a_bootstrap_step_and_packages_are_not():
+    """A renamed step would silently fall out of the skip; and the steps
+    that always run (ritz1's build, the package sweeps under ritz1, ritzlib
+    under ritz1, the OS image and its boots) must never be in it."""
+    steps = {s.name: s for s in ci_local.load_steps() if s.job == "bootstrap"}
+    for name in ci_local.COMPILER_STEPS:
+        assert name in steps, name
+    for name in steps:
+        if (name.startswith(("Build ", "Boot ")) or "ritzlib" in name
+                or "builder-matrix" in name):
+            assert name not in ci_local.COMPILER_STEPS, name
+
+
+@pytest.mark.integration
+def test_a_step_ritz0_scope_reaches_from_outside_projects_ritz_still_runs(
+        closure, monkeypatch, tmp_path, capsys):
+    """The ritz0 suite and the differential read package trees the closure
+    key does not cover (tools/ritz0_scope.py measures them); a change there
+    that can reach the step keeps it, whatever the closure says.  A path
+    inside projects/ritz is the closure key's to judge."""
+    log = tmp_path / "log"
+    step = ci_local.ritz0_scope.REGRESSION.name
+    (tmp_path / "main.yml").write_text(f"""\
+jobs:
+  bootstrap:
+    steps:
+      - name: Build ritz1_bootstrap + ritz1
+        run: echo build >> {log}
+      - name: {step}
+        run: echo regression >> {log}
+""")
+    for reach, ran in ((["projects/harland/kernel/a.ritz"], ["build", "regression"]),
+                       (["projects/ritz/tools/x.py"], ["build"])):
+        log.unlink(missing_ok=True)
+        monkeypatch.setattr(
+            ci_local.ritz0_scope, "decide",
+            lambda repo, base, s=None, reach=reach: ci_local.ritz0_scope.Decision(
+                False, [f"running {s.name}: {reach[0]} may reach it"], reach))
+        assert ci_local.main(["--job", "bootstrap", "--diff-base", BASE,
+                              "--compiler-gate", "auto"]) == 0
+        assert closure["ran"]() == ran, reach
+        out = capsys.readouterr().out
+        outside = f"running {step}: {reach[0]} is outside the compiler closure"
+        assert (outside in out) == (len(ran) == 2), out

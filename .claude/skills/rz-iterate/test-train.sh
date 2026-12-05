@@ -1917,7 +1917,8 @@ fakedist "$T/rsite-hosty" rzfake_a 1.0; fakedist "$T/rsite-hosty" rzfake-b 2.0; 
 rm -f "$T"/host-host[xy].env; export RZ_TRAIN_HOSTS="localbox hostx hosty"
 fetch; git -C "$M" checkout -q main
 lk="$(room vl1 projects/ritz/requirements.lock "$(printf '# pins\nrzfake-a==1.0\nrzfake-b==2.0  # x\n\nrzfake-missing==1.0')")"
-v2="$(room vl2 s/vl2 X)"; fetch; git -C "$M" checkout -q main
+# vl1's lock is a compiler input (#5903): vl2 is one too, so both ride one train.
+v2="$(room vl2 projects/ritz/ritz0/vl2 X)"; fetch; git -C "$M" checkout -q main
 bash "$TR" build "vl1:$lk" "vl2:$v2" >"$T/out21" 2>&1 \
     || { bad "section 21's train builds"; sed 's/^/     | /' "$T/out21"; bash "$TR" show | sed 's/^/     | /'; }
 tv="$(tipn 1)"
@@ -2185,5 +2186,28 @@ out="$(bash "$TR" discard local 2>&1)"; rc=$?
     || bad "discard local with no local gate does nothing (rc=$rc, out '$out', systemctl: '$(stops)')"
 # 24e. The train re-gates and lands as usual.
 outl="$(gland 2>&1)"; has "$outl" "^MERGED +xa1 " "the cancelled train re-gates and lands"
+
+# 25. Compiler cars ride their own trains (AGAST #5903): a car whose commit
+# moves ritz1's build closure (tools/compiler_closure.py) boards after every
+# other car of the build, starting a train of its own, so the cars that
+# leave the compiler alone land on a gate that may skip the compiler steps.
+fetch; git -C "$M" checkout -q main
+u1="$(room cu1 s/cu1 X)"; k1="$(room ck1 projects/ritz/ritz0/x.py X)"
+u2="$(room cu2 s/cu2 X)"; k2="$(room ck2 projects/ritz/runtime/r.ll X)"
+fetch; git -C "$M" checkout -q main
+out="$(bash "$TR" build "cu1:$u1" "ck1:$k1" "cu2:$u2" "ck2:$k2" 2>&1)"
+order="$(sed -nE 's/^(APPLIED|KEPT) +([a-z0-9]+) .*/\2/p' <<<"$out" | paste -sd' ')"
+eq "$order" "cu1 cu2 ck1 ck2" "the cars that leave the closure alone board first"
+has "$out" "^TRAIN 1 .*n=2 gate=needed$" "they form train 1, with no compiler car"
+has "$out" "^TRAIN 2 .*n=2 gate=needed compiler$" "the compiler cars form train 2 on its tail, marked compiler"
+has "$(bash "$TR" show 2>&1)" "^KIND=compiler$" "the train's state names its kind"
+out="$(bash "$TR" build "ck1:$k1" "cu1:$u1" 2>&1)"
+has "$out" "^TRAIN 1 .*n=1 gate=needed$" "a lone userland car is train 1"
+has "$out" "^TRAIN 2 .*n=1 gate=needed compiler$" "and a lone compiler car train 2"
+out="$(RZ_GATE_COMPILER=1 bash "$TR" build "cu1:$u1" "cu2:$u2" 2>&1)"
+has "$out" "^TRAIN 1 .*n=2 gate=needed compiler$" "RZ_GATE_COMPILER=1 makes every car a compiler car: one train"
+out="$(bash "$TR" build "cu1:$u1" "cu2:$u2" 2>&1)"
+[[ "$(grep -c '^TRAIN' <<<"$out")" == 1 ]] && ok "no compiler car: one train, as before" \
+    || bad "no compiler car: one train, as before"
 
 echo;[[ $fails -eq 0 ]] && echo "all passed" || { echo "$fails failed"; exit 1; }

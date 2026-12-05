@@ -545,6 +545,30 @@ l18="$(RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
 check 'grep -q -- "--job build-all --job test-all --job tools-tests" "$RZ_TEST_ORDER.make"' "a userland gate keeps the three userland jobs"
 check '! grep -q -- "--job bootstrap" "$RZ_TEST_ORDER.make"' "and drops the bootstrap job"
 check '! grep -q -- "--skip Smoke" "$RZ_TEST_ORDER.make"' "and drops --skip Smoke with it"
+# RZ_GATE_COMPILER (#5903): 1 forces the full compiler gate, the bootstrap
+# job even on a userland diff and every compiler step (--compiler-gate run);
+# 0 asks ci-local to skip the compiler steps on an unchanged ritz1 build
+# closure (--compiler-gate auto); unset leaves ci-local's default.
+rm -f "$RZ_TEST_ORDER.make"
+l18="$(RZ_GATE_COMPILER=1 RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
+check 'grep -q -- "--job bootstrap" "$RZ_TEST_ORDER.make" && grep -q -- "--compiler-gate run" "$RZ_TEST_ORDER.make"' "RZ_GATE_COMPILER=1 keeps the bootstrap job and runs every compiler step"
+check 'grep -qx "COMPILER=forced" "$l18"' "and the header says forced"
+rm -f "$RZ_TEST_ORDER.make"
+l18="$(RZ_GATE_COMPILER=0 RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
+check 'grep -q -- "--compiler-gate auto" "$RZ_TEST_ORDER.make"' "RZ_GATE_COMPILER=0 lets ci-local skip the compiler steps on an unchanged closure"
+rm -f "$RZ_TEST_ORDER.make"
+l18="$(RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
+check '! grep -q -- "--compiler-gate" "$RZ_TEST_ORDER.make"' "unset, ci-local's own default stands"
+# A published toolchain for HEAD's key seeds the bytes and drops the
+# bootstrap job (#5072); a forced compiler gate builds it here instead.
+printf '#!/usr/bin/env python3\nprint("bootstrap=0 key=k5903")\n' > "$W18/projects/ritz/tools/toolchain_gate.py"
+rm -f "$RZ_TEST_ORDER.make"
+l18="$(RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
+check '! grep -q -- "--job bootstrap" "$RZ_TEST_ORDER.make" && grep -qx "COMPILER=fetch" "$l18"' "a published toolchain drops the bootstrap job"
+rm -f "$RZ_TEST_ORDER.make"
+l18="$(RZ_GATE_COMPILER=1 RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
+check 'grep -q -- "--job bootstrap" "$RZ_TEST_ORDER.make" && grep -qx "COMPILER=forced" "$l18"' "RZ_GATE_COMPILER=1 builds it here whatever is published"
+rm -f "$W18/projects/ritz/tools/toolchain_gate.py"
 rm -rf "$W18/projects"
 rm -f "$T/bin/make"
 
