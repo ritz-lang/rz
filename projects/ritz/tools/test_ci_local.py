@@ -99,8 +99,8 @@ def test_pytest_step_carries_its_working_directory():
     )
 
 
-def test_default_job_is_declared_by_the_workflow():
-    assert ci_local.DEFAULT_JOB in ci_local.jobs_in(ci_local.load_steps())
+def test_default_jobs_are_declared_by_the_workflow():
+    assert set(ci_local.DEFAULT_JOBS) <= set(ci_local.jobs_in(ci_local.load_steps()))
 
 
 # --------------------------------------------------------------------------
@@ -190,7 +190,7 @@ jobs:
 """)
     monkeypatch.setattr(ci_local, "WORKFLOW", wf)
     monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(ci_local, "DEFAULT_JOB", "alpha")
+    monkeypatch.setattr(ci_local, "DEFAULT_JOBS", ("alpha",))
     assert ci_local.main([]) == 1
     err = capsys.readouterr().err
     assert "working-directory does not exist" in err
@@ -220,7 +220,7 @@ def three_steps(tmp_path, monkeypatch):
     wf.write_text(THREE_STEPS.format(marker=marker))
     monkeypatch.setattr(ci_local, "WORKFLOW", wf)
     monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(ci_local, "DEFAULT_JOB", "alpha")
+    monkeypatch.setattr(ci_local, "DEFAULT_JOBS", ("alpha",))
     return marker
 
 
@@ -320,25 +320,27 @@ def test_skip_must_name_a_step_in_the_selected_job(tmp_path, monkeypatch, capsys
 
 
 def test_real_bootstrap_job_has_the_step_the_gate_skips():
-    names = [s.name for s in ci_local.load_steps() if s.job == ci_local.DEFAULT_JOB]
+    names = [s.name for s in ci_local.load_steps() if s.job == "toolchain"]
     assert "Smoke" in names, names
 
 
-def test_ritz1_is_built_before_pytest_in_the_bootstrap_job():
+def test_ritz1_is_built_before_pytest_in_the_bootstrap_jobs():
     """pytest's ~80 module fixtures must find ritz1 already built, not each
-    race a cold serial build (design §2)."""
-    names = [s.name for s in ci_local.load_steps() if s.job == "bootstrap"]
-    build = [i for i, n in enumerate(names)
-             if n.lower().startswith("build ritz1")]
-    pytest_ix = [i for i, n in enumerate(names)
-                 if "ritz0 unit tests" in n.lower()]
-    assert build and pytest_ix, names
-    assert build[0] < pytest_ix[0], names
+    race a cold serial build (design §2): the toolchain job builds it, and
+    the pytest step's job needs that job and seeds its build first (#5901)."""
+    steps = ci_local.load_steps()
+    assert any(s.job == "toolchain" and s.name.lower().startswith("build ritz1")
+               for s in steps)
+    pytest_step = next(s for s in steps if s.name == ci_local.PYTEST_STEP)
+    assert ci_local.load_needs()[pytest_step.job] == ["toolchain"]
+    names = [s.name for s in steps if s.job == pytest_step.job]
+    assert names.index(ci_local.HANDOFF_SEED_STEP) < names.index(
+        ci_local.PYTEST_STEP), names
 
 
 def test_ritz1_build_step_is_parallel():
     step = next(s for s in ci_local.load_steps()
-                if s.job == "bootstrap" and "build ritz1" in s.name.lower())
+                if s.job == "toolchain" and "build ritz1" in s.name.lower())
     assert ("ritz1-bootstrap" in step.run or "-j" in step.run
             or "toolchain-build" in step.run), step.run
 
@@ -403,8 +405,8 @@ def test_gate_runner_runs_build_all_test_all_and_bootstrap():
     jobs_line = next(line for line in text.splitlines()
                      if line.startswith("TOOLCHAIN_JOBS="))
     jobs = set(re.findall(r"--job ([A-Za-z0-9-]+)", jobs_line))
-    assert compiler_jobs | jobs == {"build-all", "test-all", "bootstrap",
-                                    "tools-tests"}, jobs_line
+    assert compiler_jobs | jobs == {"build-all", "test-all", "tools-tests",
+                                    *ci_local.BOOTSTRAP_JOBS}, jobs_line
     fetch_line = next(line for line in text.splitlines()
                       if line.strip().startswith('TOOLCHAIN_JOBS="$COMPILER_JOBS"'))
     assert fetch_line, "the publish/scope paths must drop the bootstrap"
@@ -474,7 +476,7 @@ def toolchain_wf(tmp_path, monkeypatch):
     wf.write_text(TOOLCHAIN_WF.format(bindir=bindir))
     monkeypatch.setattr(ci_local, "WORKFLOW", wf)
     monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(ci_local, "DEFAULT_JOB", "alpha")
+    monkeypatch.setattr(ci_local, "DEFAULT_JOBS", ("alpha",))
     monkeypatch.setattr(ci_local, "LLVM_BINDIR", str(tmp_path / "llvm-{version}" / "bin"))
     return bindir
 
@@ -511,7 +513,7 @@ def test_real_bootstrap_job_pins_the_workflow_clang():
     wf = yaml.safe_load(ci_local.WORKFLOW.read_text())
     version = str(wf["env"]["CLANG_VERSION"])
     pytest_step = next(s for s in ci_local.load_steps()
-                       if s.job == "bootstrap" and s.name == "ritz0 unit tests")
+                       if s.job == "compiler-suites" and s.name == "ritz0 unit tests")
     assert pytest_step.llvm_bindir == ci_local.LLVM_BINDIR.format(version=version)
 
 
@@ -534,7 +536,7 @@ def test_step_does_not_inherit_makefile_ritz_path(monkeypatch, tmp_path):
 
 def test_real_verify_ir_steps_carry_their_env():
     verified = [s.name for s in ci_local.load_steps()
-                if s.job == "bootstrap" and s.env.get("RITZ_VERIFY_IR") == "1"]
+                if s.job in ci_local.BOOTSTRAP_JOBS and s.env.get("RITZ_VERIFY_IR") == "1"]
     assert len(verified) >= 2, verified
 
 
@@ -1262,20 +1264,22 @@ def test_callers_pytest_addopts_are_kept(likely, monkeypatch):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("why, argv, select", [
-    ("nothing selected", GATE, []),
-    ("opted out", GATE + ["--no-likely-first"], ["test_a.py"]),
-    ("pytest step skipped", GATE + ["--skip", "ritz0 unit tests"], ["test_a.py"]),
-    ("pytest job not selected", ["--fail-fast", "--job", "build-all"], ["test_a.py"]),
-])
-def test_no_pre_pass(likely, monkeypatch, capsys, why, argv, select):
-    monkeypatch.setattr(ci_local.likely_tests, "select", lambda root: select)
-    assert ci_local.main(argv) == 0
-    out = capsys.readouterr().out
-    assert "likely failures first)] START" not in out, why
-    for ln in likely.lines():
-        assert "--ignore" not in ln and "--maxfail" not in ln, why
-    assert len([ln for ln in likely.lines() if ln == "build"]) <= 1, why
+def test_no_pre_pass(likely, monkeypatch, capsys, tmp_path):
+    # Table rows, not a matrix (the tools/ suite's test cap).
+    for why, argv, select in [
+            ("nothing selected", GATE, []),
+            ("opted out", GATE + ["--no-likely-first"], ["test_a.py"]),
+            ("pytest step skipped", GATE + ["--skip", "ritz0 unit tests"], ["test_a.py"]),
+            ("pytest job not selected", ["--fail-fast", "--job", "build-all"],
+             ["test_a.py"])]:
+        (tmp_path / "log").unlink(missing_ok=True)
+        monkeypatch.setattr(ci_local.likely_tests, "select", lambda root: select)
+        assert ci_local.main(argv) == 0, why
+        out = capsys.readouterr().out
+        assert "likely failures first)] START" not in out, why
+        for ln in likely.lines():
+            assert "--ignore" not in ln and "--maxfail" not in ln, why
+        assert len([ln for ln in likely.lines() if ln == "build"]) <= 1, why
 
 
 @pytest.mark.integration
@@ -1287,7 +1291,7 @@ def test_a_failed_build_stops_a_fail_fast_gate_before_the_pre_pass(likely, tmp_p
 
 
 def test_real_workflow_has_the_steps_the_pre_pass_runs():
-    names = {s.name for s in ci_local.load_steps() if s.job == "bootstrap"}
+    names = {s.name for s in ci_local.load_steps() if s.job in ci_local.BOOTSTRAP_JOBS}
     assert ci_local.PYTEST_STEP in names
     assert ci_local.PYTEST_PREREQ in names
     step = next(s for s in ci_local.load_steps() if s.name == ci_local.PYTEST_STEP)
@@ -1478,7 +1482,7 @@ jobs:
     log = tmp_path / "log"
     monkeypatch.setattr(ci_local, "WORKFLOW", wf)
     monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(ci_local, "DEFAULT_JOB", "alpha")
+    monkeypatch.setattr(ci_local, "DEFAULT_JOBS", ("alpha",))
     assert ci_local.main(["--job", "alpha"]) == 0
     assert log.read_text().split() == ["train"]
     out = capsys.readouterr().out
@@ -1699,16 +1703,17 @@ def test_a_skipped_by_request_step_is_not_scoped(scoped):
 @pytest.mark.unit
 def test_the_gate_builds_every_package_under_ritz1():
     """AGAST #4272: goal 2 of the self-hosting loop is "ritz1 builds every
-    package ritz0 builds".  The gate's bootstrap job sweeps `rz build --all
-    --compiler ritz1_bootstrap` once ritz1 exists -- --all, not a list, so a new package
+    package ritz0 builds".  The gate's selfhosted-build job sweeps `rz build
+    --all --compiler ritz1_bootstrap` once it has seeded the toolchain job's
+    ritz1 -- --all, not a list, so a new package
     is covered the day it lands; a package ritz1 cannot build is a
     known-failures/ `build` entry naming ritz1 and its ticket."""
-    steps = [s for s in ci_local.load_steps() if s.job == "bootstrap"]
+    steps = [s for s in ci_local.load_steps() if s.job == "selfhosted-build"]
     names = [s.name for s in steps]
     sweep = [i for i, s in enumerate(steps)
              if re.search(r"\bmake build-all-ritz1\b", s.run)]
     assert len(sweep) == 1, names
-    assert names.index(ci_local.PYTEST_PREREQ) < sweep[0]
+    assert names.index(ci_local.HANDOFF_SEED_STEP) < sweep[0]
     assert steps[sweep[0]].workdir == "projects/ritz"
     makefile = (ci_local.REPO_ROOT / "projects/ritz/Makefile").read_text()
     m = re.search(r"^build-all-ritz1:.*\n((?:\t.*\n)+)", makefile, re.M)
@@ -1741,21 +1746,19 @@ def test_the_ritz1_sweep_is_never_scoped_out(tmp_path, monkeypatch):
 @pytest.mark.unit
 def test_the_gate_tests_every_package_under_ritz1():
     """AGAST #4591: M1.1's criterion is that every package's tests pass under
-    ritz1 as under ritz0.  The bootstrap job sweeps `rz test --all --compiler
-    ritz1_bootstrap` once ritz1 is built (after the ritz1 build sweep, so a package
-    ritz1 cannot build is reported there first), from the workspace root,
+    ritz1 as under ritz0.  The selfhosted-test job sweeps `rz test --all
+    --compiler ritz1_bootstrap` once it has seeded the toolchain job's build
+    (#5901), from the workspace root,
     and no per-step read set may scope it out.  A ritz1-only test failure is
     a known-failures/ `parity` entry naming ritz1 and its ticket."""
-    steps = [s for s in ci_local.load_steps() if s.job == "bootstrap"]
+    steps = [s for s in ci_local.load_steps() if s.job == "selfhosted-test"]
     names = [s.name for s in steps]
     sweep = [i for i, s in enumerate(steps)
              if re.search(r"(^|\s)\./rz test --all --compiler ritz1_bootstrap(\s|$)", s.run)]
     assert len(sweep) == 1, names
     step = steps[sweep[0]]
     assert step.workdir == ".", step
-    build = next(i for i, s in enumerate(steps)
-                 if re.search(r"\bmake build-all-ritz1\b", s.run))
-    assert names.index(ci_local.PYTEST_PREREQ) < build < sweep[0]
+    assert names.index(ci_local.HANDOFF_SEED_STEP) < sweep[0]
     assert step.name not in {s.name for s in ci_local.ritz0_scope.STEPS}
 
 
@@ -2189,3 +2192,158 @@ def test_the_os_image_compiler_comes_from_rz_os_compiler():
     assert "--compiler ritz0" not in build_os, "the DNS fixture follows the image"
     os_out = (root / "projects/harland/tools/os_out.sh").read_text()
     assert 'OS_COMPILER="${COMPILER:-${RZ_OS_COMPILER:-ritz1_bootstrap}}"' in os_out
+
+
+# --------------------------------------------------------------------------
+# AGAST #5901: `needs:`.  The bootstrap chain is a short `toolchain` job and
+# jobs that `needs: toolchain`.  --parallel starts a job only once every job
+# it needs has passed, runs the jobs that wait on one job side by side, and
+# gives each running job a share of the host's -j and boot pool instead of
+# all of it.  Table rows, not a matrix: the tools/ suite has a test cap.
+# --------------------------------------------------------------------------
+
+NEEDS_JOBS = """\
+jobs:
+  first:
+    steps:
+      - name: Boot f
+        run: {f}
+  left:
+    needs: [first]
+    steps:
+      - name: L
+        run: {l}
+  right:
+    needs: first
+    steps:
+      - name: R
+        run: {r}
+  loner:
+    steps:
+      - name: Boot o
+        run: {o}
+"""
+
+
+def _needs_jobs(tmp_path, monkeypatch, f="'true'", l="'true'", r="'true'", o="'true'"):
+    wf = tmp_path / "main.yml"
+    wf.write_text(NEEDS_JOBS.format(f=f, l=l, r=r, o=o))
+    monkeypatch.setattr(ci_local, "WORKFLOW", wf)
+    monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
+
+
+@pytest.mark.unit
+def test_needs_and_the_shares_of_the_host(tmp_path, monkeypatch):
+    _needs_jobs(tmp_path, monkeypatch)
+    needs = ci_local.load_needs()
+    # A list or a single job; a job runs after, and with, what it needs.
+    assert needs == {"first": [], "left": ["first"], "right": ["first"], "loner": []}
+    assert ci_local.with_needs(["left"], needs) == ["left", "first"]
+    assert ci_local.needs_order(["left", "loner", "first"], needs) == [
+        "loner", "first", "left"]
+    # A running job's -j: (total, running jobs) -> share, at least 1.
+    for total, running, share in [(12, 4, 3), (12, 6, 2), (12, 1, 12),
+                                  (12, 5, 2), (3, 8, 1)]:
+        assert ci_local.job_share(total, running) == share, (total, running)
+    monkeypatch.setenv("RZ_GATE_JOBS", "10")
+    assert ci_local.gate_jobs_total() == 10
+    monkeypatch.delenv("RZ_GATE_JOBS")
+    assert ci_local.gate_jobs_total() == len(os.sched_getaffinity(0))
+    # Under every name a gate's parallelism reaches a tool (AGAST #4971).
+    assert ci_local.share_env(3) == {k: "3" for k in (
+        "RZ_GATE_JOBS", "RITZ1_JOBS", "PYTEST_J", "RATCHETS_J", "REGRESSION_JOBS")}
+    # Two jobs that boot at once split the host's pool by their boots, each
+    # at least one guest, rather than each taking all of it.
+    for width, counts, shares in [
+            (6, {"build-all": 25, "selfhosted-os": 2},
+             {"build-all": 5, "selfhosted-os": 1}),
+            (4, {"a": 1, "b": 1}, {"a": 2, "b": 2}),
+            (1, {"a": 3, "b": 1}, {"a": 1, "b": 1}),
+            (8, {"a": 4, "c": 0}, {"a": 8}),
+            (8, {}, {})]:
+        assert ci_local.boot_pool_shares(width, counts) == shares, (width, counts)
+
+
+@pytest.mark.integration
+def test_the_handoff_script_refuses_what_it_cannot_hand_off(tmp_path):
+    # scripts/toolchain-handoff.sh: no directory to use, no compilers to
+    # pack, nothing (or not one thing) to seed from.  Each a named error,
+    # never a pack of half a build or a seed of the wrong one.
+    script = HERE.parent / "scripts" / "toolchain-handoff.sh"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    base = {k: v for k, v in os.environ.items()
+            if k not in ("RZ_TOOLCHAIN_HANDOFF", "RUNNER_TEMP")}
+    handoff = tmp_path / "handoff"
+    for why, argv, env, rc, says in [
+            ("no directory", ["seed"], {}, 2, "set RZ_TOOLCHAIN_HANDOFF"),
+            ("no subcommand", ["unpack"], {"RZ_TOOLCHAIN_HANDOFF": str(handoff)}, 2, "usage"),
+            ("nothing built", ["pack"], {"RUNNER_TEMP": str(tmp_path)}, 1,
+             "no projects/ritz/ritz1/build/ritz1_bootstrap"),
+            ("nothing packed", ["seed"], {"RZ_TOOLCHAIN_HANDOFF": str(handoff)}, 1,
+             "found 0; did the toolchain job run?")]:
+        r = subprocess.run(["bash", str(script), *argv], cwd=repo, env={**base, **env},
+                           capture_output=True, text=True)
+        assert r.returncode == rc and says in r.stderr, (why, r.returncode, r.stderr)
+
+
+@pytest.mark.integration
+def test_parallel_runs_a_job_after_its_needs_with_a_share_and_the_handoff(
+        tmp_path, monkeypatch, capsys):
+    # first and loner start together on 12: 6 each.  left and right start
+    # once first has passed, together (their barrier is crossed only if both
+    # are alive at once), with loner still running (it waits for left): 3
+    # running jobs, 4 each.  first and loner each boot once, so they split
+    # the pool of 3: 2 and 1.  first packs into the run's one hand-off
+    # directory and left finds it there; it is gone after the run.
+    monkeypatch.delenv(ci_local.HANDOFF_ENV, raising=False)
+    monkeypatch.setenv("RZ_GATE_JOBS", "12")
+    monkeypatch.setenv("RZ_BOOT_POOL", "3")
+    done, up = tmp_path / "first.done", tmp_path / "left.up"
+    lr, rr = tmp_path / "left.ready", tmp_path / "right.ready"
+    barrier = ("touch {me}; test -e " + str(done) + " && timeout 30 bash -c "
+               "'until [ -e {peer} ]; do sleep 0.02; done'")
+    _needs_jobs(
+        tmp_path, monkeypatch,
+        f=json.dumps(f"sleep 0.3; echo F=$RZ_GATE_JOBS/$PYTEST_J/$RZ_BOOT_POOL; "
+                     f"echo HANDOFF=$RZ_TOOLCHAIN_HANDOFF; "
+                     f"touch $RZ_TOOLCHAIN_HANDOFF/packed {done}"),
+        l=json.dumps(barrier.format(me=lr, peer=rr)
+                     + "; test -e $RZ_TOOLCHAIN_HANDOFF/packed"
+                     + f" && echo L=$RZ_GATE_JOBS:$RZ_TOOLCHAIN_HANDOFF; touch {up}"),
+        r=json.dumps(barrier.format(me=rr, peer=lr) + "; echo R=$RZ_GATE_JOBS"),
+        o=json.dumps(f"echo O=$RZ_GATE_JOBS/$RZ_BOOT_POOL; timeout 30 bash -c "
+                     f"'until [ -e {up} ]; do sleep 0.02; done'"))
+    assert ci_local.main(["--parallel", "--job", "left", "--job", "right",
+                          "--job", "loner"]) == 0
+    out = capsys.readouterr().out
+    assert "[ci-local] --job left needs first: running it too" in out
+    assert "[ci-local] first passed: starting left, right" in out
+    assert "all steps passed for: first, left, right, loner" in out
+    assert "F=6/6/2" in out and "O=6/1" in out and "R=4" in out
+    handoff = re.search(r"HANDOFF=(\S+)", out).group(1)
+    assert f"L=4:{handoff}" in out
+    assert not Path(handoff).exists(), "the hand-off directory outlived the run"
+
+
+@pytest.mark.integration
+def test_a_job_whose_need_failed_never_starts(tmp_path, monkeypatch, capsys):
+    # No --fail-fast: an independent job runs on; a dependent cannot, in
+    # either runner.  Selecting it alone selects what it needs, first.
+    ran = tmp_path / "dependent-ran"
+    _needs_jobs(tmp_path, monkeypatch, f="exit 1",
+                l=f"'touch {ran}'", r=f"'touch {ran}'")
+    every = ["--job", "first", "--job", "left", "--job", "right", "--job", "loner"]
+    for argv in (["--parallel"] + every, every):
+        assert ci_local.main(argv) == 1, argv
+        out = capsys.readouterr().out
+        assert not ran.exists(), argv
+        assert "[Boot o] START" in out, argv
+        for job in ("left", "right"):
+            assert f"  - [{job}] (not started: needs first, which did not pass)" in out
+        assert "failed:\n  - [first] Boot f (exit 1)" in out
+    assert ci_local.main(["--dry-run", "--job", "right"]) == 0
+    out = capsys.readouterr().out
+    assert out.index("[Boot f] START") < out.index("[R] START")
+    assert "[L] START" not in out and "[Boot o] START" not in out

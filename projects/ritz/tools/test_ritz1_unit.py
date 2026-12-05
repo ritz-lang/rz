@@ -100,10 +100,10 @@ def test_suite_on_disk_is_only_test_files():
 
 
 def test_bootstrap_job_runs_the_gate():
-    """The step exists in CI's bootstrap job (what ci-local and the room
-    gate run), and its make target exists."""
+    """The step exists in CI's compiler-suites job (a bootstrap job, which
+    ci-local and the room gate run), and its make target exists."""
     wf = yaml.safe_load((REPO / ".github/workflows/main.yml").read_text())
-    steps = wf["jobs"]["bootstrap"]["steps"]
+    steps = wf["jobs"]["compiler-suites"]["steps"]
     runs = [(s.get("run", ""), s.get("working-directory")) for s in steps]
     assert ("make ritz1-unit", "projects/ritz") in runs
     makefile = (RITZ / "Makefile").read_text()

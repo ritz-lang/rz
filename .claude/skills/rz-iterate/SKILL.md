@@ -724,8 +724,8 @@ reap ritz-task-1450 1a2b3c4
 `.github/workflows/main.yml` is the compiler workflow, and it runs on push to
 `main`, i.e. **after** the merge. Before the merge, the only check is the gate:
 `make -C projects/ritz ci-local` over main.yml's `build-all`, `test-all`,
-`tools-tests` and `bootstrap` jobs (room gate and train gate, both through
-run-gate.sh's default command), at the `train` tier (AGAST #5061): it skips the
+`tools-tests` and bootstrap jobs (`toolchain` and the four that need it;
+room gate and train gate, both through run-gate.sh's default command), at the `train` tier (AGAST #5061): it skips the
 release-only steps — ritz0's Tier-1 boot, the full ritz0 unit suite (its
 likely-first pre-pass still runs), the ritz0/key seed cross-check (#5073)
 and the bootstrap from the tree's release seed (#5074). A tag or release runs
@@ -737,7 +737,11 @@ those four back. So:
 | `build-all` (`./rz build --all`) | yes (#2141) | yes |
 | `test-all` (`./rz test --all`) | yes (#3969, Aaron 2026-11-18) | yes |
 | `tools-tests` (the tools/ suite, own job) | yes (#5409: ~266 s leaves the bootstrap chain, so the gate's wall is the slowest job) | yes |
-| `bootstrap` (matrix-full, regression.sh, ...) | yes | yes |
+| `toolchain` (smoke, then builds ritz1_bootstrap + ritz1 once and hands the build to the four jobs below, which `needs: toolchain` and run side by side) | yes (#5901: the old serial `bootstrap` job, split) | yes |
+| `compiler-suites` (docs, examples, harness, ritz1-unit, ritz0, matrix-full, regression.sh) | yes | yes |
+| `selfhosted-build` (ritzlib tests, builder-matrix suites, every package built by the self-hosted compilers) | yes | yes |
+| `selfhosted-test` (every package's tests under ritz1_bootstrap) | yes | yes |
+| `selfhosted-os` (the OS built by each self-hosted compiler, and booted) | yes | yes |
 | `read-set-audit` (strace of the two scoped regression steps) | no (#4315: ~15 min traced; it checks the gate's own skip rule, not the change) | yes |
 | `gitea-push` (pushes main to `ritz-lang/rz` on git.fucken.ninja, whose webhook starts `.woodpecker/builder.yml`; secret `GITEA_PUSH_TOKEN`, a warning and no push without it) | no (#4846: a push to another forge, which only a push to main does) | yes, on a push to main |
 | `builder-fleet` (asks huburght's Woodpecker whether it can run the builder matrix, after a `gitea-push` that pushed; the hosted `builder-packages` / `builder-matrix` run only when it can't) | no (#4846: an HTTP probe of `ci.fucken.ninja`, which the room gate's sandbox has no network for) | yes |
@@ -748,7 +752,7 @@ those four back. So:
 | `builder-matrix` (one run per package in `builder-image`'s image, the checkout mounted as its workspace; buddhafinger is #4826's first opt-in; hosted only when `builder-fleet` finds Woodpecker down or `builder-watch` sees it not start the commit, else `.woodpecker/builder.yml` runs the same list on huburght, #4846) | no (#4825, #4826, #4847: runs Docker, which the room gate's sandbox doesn't give it) | yes, on a push to main |
 
 The matrix's **gating** packages are the exception to that last row (#5340):
-the bootstrap job's "Test builder-matrix packages with ritz1"
+the selfhosted-build job's "Test builder-matrix packages with ritz1"
 step runs `rz build` + `rz test` for each of `builder_matrix.gate_packages()`
 (today buddhafinger) before the merge, so a suite that would turn main red
 cannot ride a green train. The skeleton epics are non-gating (#5194) and are
@@ -765,7 +769,7 @@ to main (#4846), for huburght's Woodpecker. Before a merge that touches `project
 smoke-plan.sh's `builder` target runs the same test.sh.
 
 **A budget-only gate verdict is terminal, and `rz` accepts that REAP.** A gate
-can end `EXIT=2` with the only failing step `[bootstrap] ritz0 unit tests`, the
+can end `EXIT=2` with the only failing step `[compiler-suites] ritz0 unit tests`, the
 log printing a `test budget: … breach(es)` line, and pytest reporting `0
 failed`: correctness passed and only the CPU budget cap was exceeded. The room
 pushes and REAPs quoting `EXIT=2 budget-only: <raw> / factor <f> = <norm> vs

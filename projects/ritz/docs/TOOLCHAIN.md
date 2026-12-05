@@ -197,11 +197,13 @@ the stage-2 == stage-3 check again.
 **Who publishes, who fetches (AGAST #5072).** Only a trusted run publishes:
 CI on a push to `main` exports the tarball and saves it in the Actions
 cache under `rz-toolchain-<key>`. A pull request, the merge train and a
-room gate only fetch -- the `bootstrap` job restores the cache, seeds the
-bytes, and runs no bootstrap. `projects/ritz/scripts/toolchain-build.sh` is
+room gate only fetch -- the `toolchain` job restores the cache, seeds the
+bytes, and runs no bootstrap.  That job then hands its build to the jobs
+that `needs: toolchain` (`scripts/toolchain-handoff.sh`, AGAST #5901), in the
+same `toolchain-<key>` format, so none of them bootstraps either. `projects/ritz/scripts/toolchain-build.sh` is
 that build-or-seed step, and `run-gate.sh` asks the same question via
 `toolchain_gate.py plan`: with a published artifact it seeds and drops the
-bootstrap job, otherwise it runs the full gate. A gate or train host given
+bootstrap jobs, otherwise it runs the full gate. A gate or train host given
 `RZ_TOOLCHAIN_PUBLISH_DIR` (or `RZ_TOOLCHAIN_URL`) pointing at a mirror of
 `toolchain-<key>.{tar.gz,json}` fetches it the same way. The gate host's own
 clang stays on `PATH`; only the compiler bytes come from the artifact, so a

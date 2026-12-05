@@ -125,7 +125,7 @@ the Linux half should be clean first.
 
 `make check-doc-examples` extracts every fenced ` ```ritz ` block from the
 language documentation and compiles it with ritz0, the reference compiler. It
-takes about 15 seconds and gates in CI's `bootstrap` job.
+takes about 15 seconds and gates in CI's `compiler-suites` job.
 
 "Compiles" means ritz0 exits 0 **and** the `.ll` it wrote parses and passes
 LLVM's verifier (AGAST #1358). A block whose IR is invalid fails as a

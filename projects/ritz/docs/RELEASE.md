@@ -53,7 +53,7 @@ only if its bytes hash to the pin, whatever a mirror's descriptor says.
    green:
 
    ```bash
-   make -C projects/ritz ci-local ARGS="--tier release --job build-all --job test-all --job tools-tests --job bootstrap"
+   make -C projects/ritz ci-local ARGS="--tier release --job build-all --job test-all --job tools-tests --job toolchain --job compiler-suites --job selfhosted-build --job selfhosted-test --job selfhosted-os"
    ```
 
 2. **Tag it and push the tag**: `git tag -a ritz1-v1 <commit> -m ritz1-v1`.

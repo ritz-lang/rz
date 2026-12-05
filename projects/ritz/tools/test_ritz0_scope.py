@@ -1247,9 +1247,9 @@ def _job_steps(job: str) -> list[dict]:
 @pytest.mark.parametrize("step", ritz0_scope.STEPS[1:], ids=lambda s: s.name)
 def test_ci_traces_each_scoped_step_exactly_as_the_gate_runs_it(step):
     """The read-set-audit job traces the very command, env and directory of
-    the bootstrap step it audits, under the step's own name."""
+    the compiler-suites step it audits, under the step's own name."""
     import shlex
-    gated = next(s for s in _job_steps("bootstrap") if s.get("name") == step.name)
+    gated = next(s for s in _job_steps("compiler-suites") if s.get("name") == step.name)
     traced = [s for s in _job_steps("read-set-audit")
               if f"--trace {shlex.quote(step.name)} -- " in s.get("run", "")
               or f'--trace "{step.name}" -- ' in s.get("run", "")]

@@ -21,6 +21,8 @@ What these tests pin, and why:
 * scripts/regression.sh is shellcheck-clean.
 * The "Gate coverage" section main.yml cites exists: it states that
   test-all never runs before a merge.
+* The bootstrap chain is a short `toolchain` job and jobs that `needs:` it
+  (AGAST #5901): the toolchain is built once and handed on, never rebuilt.
 """
 
 import subprocess
@@ -212,3 +214,59 @@ def test_every_step_trap_that_removes_a_dir_makes_it_removable_first():
     assert traps, "no step trap removes a dir: the ritz0 step's BASETEMP trap moved?"
     bad = [t for t in traps if f"chmod -R u+rwx {t[4]}" not in t[3].split("rm -rf")[0]]
     assert not bad, bad
+
+
+@pytest.mark.unit
+def test_the_bootstrap_chain_is_a_toolchain_job_and_jobs_that_need_it():
+    """AGAST #5901: the serial bootstrap job was the gate's critical path.
+    `toolchain` builds the compilers and hands the build on as an artifact;
+    at least three jobs `needs: toolchain`, each seeding that build before
+    any other step and none building the compilers again."""
+    import ci_local
+
+    jobs = yaml.safe_load((WORKFLOWS / "main.yml").read_text())["jobs"]
+    toolchain = jobs["toolchain"]
+    assert "needs" not in toolchain
+    runs = [str(s.get("run", "")) for s in toolchain["steps"]]
+    names = [s.get("name") for s in toolchain["steps"]]
+    assert names.index("Build ritz1_bootstrap + ritz1") < next(
+        i for i, r in enumerate(runs) if "toolchain-handoff.sh pack" in r)
+    upload = next(s for s in toolchain["steps"]
+                  if s.get("uses") == "actions/upload-artifact@v4"
+                  and s["with"]["name"] == "rz-toolchain-handoff")
+    assert "rz-toolchain-handoff/" in upload["with"]["path"]
+    dependents = [j for j, v in jobs.items() if v.get("needs") == ["toolchain"]]
+    assert len(dependents) >= 3, dependents
+    assert ["toolchain", *dependents] == list(ci_local.BOOTSTRAP_JOBS)
+    for job in dependents:
+        steps = jobs[job]["steps"]
+        assert steps[2].get("uses") == "actions/download-artifact@v4", job
+        assert steps[2]["with"]["name"] == "rz-toolchain-handoff", job
+        assert steps[3]["name"] == ci_local.HANDOFF_SEED_STEP, job
+        assert steps[3]["run"].strip() == (
+            "bash projects/ritz/scripts/toolchain-handoff.sh seed"), job
+        for s in steps:
+            run = str(s.get("run", ""))
+            assert "toolchain-build.sh" not in run, (job, s.get("name"))
+            assert run.strip() != "make ritz1-bootstrap", (job, s.get("name"))
+    # The step names ci_local, run-gate.sh and the tests key on are unique
+    # across the chain, so a job split moves a step rather than copying it.
+    chain = [s.get("name") for j in ci_local.BOOTSTRAP_JOBS for s in jobs[j]["steps"]
+             if "run" in s and s.get("name") != ci_local.HANDOFF_SEED_STEP]
+    assert len(chain) == len(set(chain)), chain
+    # The likely-first pre-pass follows compiler-suites' seed (else pytest's
+    # controller bootstraps ritz1 itself); with the toolchain job selected,
+    # it follows the build.  Boots first keeps selfhosted-os's seed before
+    # its OS build.
+    steps = ci_local.load_steps()
+    suites = [s for s in steps if s.job == "compiler-suites"]
+    assert [s.name for s in ci_local.pytest_prereqs(suites)] == [
+        ci_local.HANDOFF_SEED_STEP]
+    every = [s for s in steps if s.job in ci_local.BOOTSTRAP_JOBS]
+    assert [s.name for s in ci_local.pytest_prereqs(every)] == [
+        ci_local.PYTEST_PREREQ]
+    os_steps = [s for s in steps if s.job == "selfhosted-os"]
+    boots = {s.name for s in os_steps if ci_local.is_boot_step(s.name)}
+    order = [s.name for s in ci_local.plan_boot_order(os_steps, boots, likely=True)]
+    assert order.index(ci_local.HANDOFF_SEED_STEP) < order.index(
+        "Build the OS image (ritz1_bootstrap)")

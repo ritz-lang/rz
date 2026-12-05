@@ -411,9 +411,9 @@ def test_makefile_has_smoke_target():
 
 
 @pytest.mark.unit
-def test_smoke_is_first_gate_step_in_ci_bootstrap():
+def test_smoke_is_first_gate_step_in_ci_toolchain_job():
     gates = [s for s in ci_local.load_steps()
-             if s.job == "bootstrap" and not s.is_setup]
+             if s.job == "toolchain" and not s.is_setup]
     assert gates[0].name == "Smoke"
     assert gates[0].run.strip() == "make smoke"
     assert gates[0].workdir == "projects/ritz"
@@ -430,10 +430,11 @@ def test_run_gate_runs_smoke_before_ci_local():
     # Still a clean gate: the wipe comes before anything builds.
     assert cmd.index("rm -rf") < cmd.index("smoke")
     # AGAST #1897: ci-local must not run main.yml's Smoke step a second time.
-    # #5532: Smoke is a bootstrap step, so the flag is conditional on that job.
+    # #5532: Smoke is a toolchain-job step (#5901), so the flag is
+    # conditional on that job.
     assert re.search(r'^SKIP_SMOKE="--skip Smoke"$', text, re.M)
     assert 'SKIP_SMOKE=""' in text, "a userland scope must drop the flag with the job"
-    assert '"--job bootstrap"' in text
+    assert '"--job toolchain"' in text
     assert "${SKIP_SMOKE:+$SKIP_SMOKE }" in cmd, cmd
     assert "--fail-fast" in cmd[cmd.index("ci-local"):]
 
