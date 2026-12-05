@@ -63,35 +63,10 @@ def _sum16(data: bytes) -> int:
     return total
 
 
-def test_echo_request_has_valid_checksums(wire):
-    frame = wire.echo_request(
-        HOST_MAC, GUEST_MAC, HOST_IP, GUEST_IP, 0x4C54, 7, b"x" * 56
-    )
-    assert frame[0:6] == GUEST_MAC and frame[6:12] == HOST_MAC
-    assert frame[12:14] == b"\x08\x00"
-    ip = frame[14:34]
-    assert ip[9] == 1 and ip[12:16] == HOST_IP and ip[16:20] == GUEST_IP
-    assert struct.unpack("!H", ip[2:4])[0] == 20 + 8 + 56
-    assert _sum16(ip) == 0xFFFF
-    icmp = frame[34:]
-    assert icmp[0] == 8 and struct.unpack("!HH", icmp[4:8]) == (0x4C54, 7)
-    assert _sum16(icmp) == 0xFFFF
-
-
 def _reply(id_, seq, src=GUEST_IP, dst=HOST_IP, kind=0):
     icmp = struct.pack("!BBHHH", kind, 0, 0, id_, seq) + b"x" * 8
     ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(icmp), 0, 0, 64, 1, 0, src, dst)
     return HOST_MAC + GUEST_MAC + b"\x08\x00" + ip + icmp
-
-
-def test_echo_reply_matches_only_its_echo(wire):
-    assert wire.echo_reply_of(_reply(0x4C54, 7), HOST_IP) == (0x4C54, 7)
-    # An echo request (type 8), or a reply to someone else, is not ours.
-    assert wire.echo_reply_of(_reply(0x4C54, 7, kind=8), HOST_IP) is None
-    assert (
-        wire.echo_reply_of(_reply(0x4C54, 7, dst=bytes([10, 0, 2, 2])), HOST_IP) is None
-    )
-    assert wire.echo_reply_of(b"\0" * 20, HOST_IP) is None
 
 
 def _arp_request(target):
@@ -113,7 +88,7 @@ def test_arp_reply_only_for_the_hosts_address(wire):
     )
 
 
-def test_summary_nearest_rank(wire):
+def test_summary_ranks_counts_loss_and_the_slow_tail(wire):
     rtts = [float(v) for v in range(1, 201)]  # 1..200 us
     s = wire.summarize(rtts, sent=200)
     assert (s["min_us"], s["median_us"], s["p99_us"]) == (1.0, 100.5, 198.0)
@@ -126,13 +101,11 @@ def test_summary_nearest_rank(wire):
         1,
     )
     assert wire.summarize([], sent=3)["received"] == 0
-
-
-def test_summary_counts_the_slow_tail(wire):
-    s = wire.summarize(
+    # Only samples strictly over 10 ms count: 10000.0 itself does not.
+    tail = wire.summarize(
         [100.0] * 195 + [12000.0, 25000.0, 9999.0, 10000.0, 30000.0], sent=200
     )
-    assert s["over_10ms"] == 3
+    assert tail["over_10ms"] == 3
 
 
 SERIAL = b"""\
@@ -171,7 +144,19 @@ def _udp_sum(src, dst, udp):
     return _sum16(pseudo + udp)
 
 
-def test_udp_request_has_valid_checksums(wire):
+def test_echo_and_udp_requests_have_valid_checksums(wire):
+    frame = wire.echo_request(
+        HOST_MAC, GUEST_MAC, HOST_IP, GUEST_IP, 0x4C54, 7, b"x" * 56
+    )
+    assert frame[0:6] == GUEST_MAC and frame[6:12] == HOST_MAC
+    assert frame[12:14] == b"\x08\x00"
+    ip = frame[14:34]
+    assert ip[9] == 1 and ip[12:16] == HOST_IP and ip[16:20] == GUEST_IP
+    assert struct.unpack("!H", ip[2:4])[0] == 20 + 8 + 56
+    assert _sum16(ip) == 0xFFFF
+    icmp = frame[34:]
+    assert icmp[0] == 8 and struct.unpack("!HH", icmp[4:8]) == (0x4C54, 7)
+    assert _sum16(icmp) == 0xFFFF
     payload = wire.udp_payload(7, 56)
     assert len(payload) == 56
     frame = wire.udp_request(HOST_MAC, GUEST_MAC, HOST_IP, GUEST_IP, 40000, 7, payload)
@@ -195,7 +180,14 @@ def _udp_reply(payload, sport=7, dport=40000, src=GUEST_IP, dst=HOST_IP):
     return HOST_MAC + GUEST_MAC + b"\x08\x00" + ip + udp
 
 
-def test_udp_reply_matches_only_its_datagram(wire):
+def test_echo_and_udp_replies_match_only_their_own(wire):
+    assert wire.echo_reply_of(_reply(0x4C54, 7), HOST_IP) == (0x4C54, 7)
+    # An echo request (type 8), or a reply to someone else, is not ours.
+    assert wire.echo_reply_of(_reply(0x4C54, 7, kind=8), HOST_IP) is None
+    assert (
+        wire.echo_reply_of(_reply(0x4C54, 7, dst=bytes([10, 0, 2, 2])), HOST_IP) is None
+    )
+    assert wire.echo_reply_of(b"\0" * 20, HOST_IP) is None
     p = wire.udp_payload(7, 56)
     assert wire.udp_reply_of(_udp_reply(p), HOST_IP, 7, 40000) == p
     # The wrong ports, or a datagram to another address, are not ours.
@@ -263,7 +255,9 @@ def _echo_guest(sock, wire_port, stop):
             continue
         frame = sock.recv(2048)
         if len(frame) >= 42 and frame[12:14] == b"\x08\x00" and frame[34] == 8:
-            sock.sendto(_reply(*struct.unpack("!HH", frame[38:42])), ("127.0.0.1", wire_port))
+            sock.sendto(
+                _reply(*struct.unpack("!HH", frame[38:42])), ("127.0.0.1", wire_port)
+            )
 
 
 def test_first_echo_goes_out_on_a_drained_socket(wire, tmp_path, monkeypatch, capsys):
@@ -275,12 +269,31 @@ def test_first_echo_goes_out_on_a_drained_socket(wire, tmp_path, monkeypatch, ca
     probe.close()
     serial = tmp_path / "serial.log"
     serial.write_bytes(b"")
-    monkeypatch.setattr(sys, "argv", [
-        "net_latency_wire.py", "--serial", str(serial), "--owner", "netd-busy",
-        "--listen", str(wire_port), "--qemu", str(guest.getsockname()[1]),
-        "--count", "3", "--warmup", "1", "--interval-ms", "20",
-        "--reply-timeout-ms", "200", "--ready-timeout", "10",
-    ])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "net_latency_wire.py",
+            "--serial",
+            str(serial),
+            "--owner",
+            "netd-busy",
+            "--listen",
+            str(wire_port),
+            "--qemu",
+            str(guest.getsockname()[1]),
+            "--count",
+            "3",
+            "--warmup",
+            "1",
+            "--interval-ms",
+            "20",
+            "--reply-timeout-ms",
+            "200",
+            "--ready-timeout",
+            "10",
+        ],
+    )
     # Whether anything was queued on the wire's socket at its first send.
     backlog_at_first_send = []
     real_send = wire.Wire.send
@@ -303,7 +316,9 @@ def test_first_echo_goes_out_on_a_drained_socket(wire, tmp_path, monkeypatch, ca
         stale = b"\xff" * 6 + GUEST_MAC + b"\x08\x00" + b"\0" * 1386
         for _ in range(FLOOD_FRAMES):
             guest.sendto(stale, ("127.0.0.1", wire_port))
-        serial.write_bytes(b"[net-latency] ready owner=netd-busy ip=10.0.2.15 window_ms=3000\n")
+        serial.write_bytes(
+            b"[net-latency] ready owner=netd-busy ip=10.0.2.15 window_ms=3000\n"
+        )
         _echo_guest(guest, wire_port, stop)
 
     stop = threading.Event()
@@ -317,6 +332,8 @@ def test_first_echo_goes_out_on_a_drained_socket(wire, tmp_path, monkeypatch, ca
         guest.close()
     out = capsys.readouterr().out
     result = json.loads([line for line in out.splitlines() if line.startswith("{")][-1])
-    assert backlog_at_first_send == [False], "the first echo went out with the boot's frames still queued"
+    assert backlog_at_first_send == [False], (
+        "the first echo went out with the boot's frames still queued"
+    )
     assert result["stale_frames"] > 0, result
     assert (result["sent"], result["received"]) == (3, 3), result
