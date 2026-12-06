@@ -1,0 +1,192 @@
+# lib/resample.ritz - any rate, mono or stereo, to the output format: 48 kHz
+# stereo s16 (projects/harland/docs/HDA.md).
+#
+# A polyphase windowed-sinc resampler. Output frame k falls at input time
+# k * rate / 48000; with that ratio reduced to `step / den`, the instant is
+# kept exactly as a whole input frame `pos` plus `num / den` of one, so it
+# never drifts however long the stream. Each output is the inputs around
+# its instant weighted by `SincTable`'s kernel, which also low-passes below
+# the lower of the two Nyquist frequencies, so downsampling does not alias.
+#
+# Mono is mixed to stereo by sending it to both channels at full level, as
+# a mono source sounds through two speakers. The convolution runs in f64 and
+# each output sample is rounded once, to nearest with ties to even.
+#
+# Output frame 0 is input frame 0's instant: the filter's delay is taken out
+# by starting with HALF_TAPS - 1 frames of silence before the input, and
+# `finish` adds HALF_TAPS after it to flush the last outputs.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+
+import decoder { MAX_RATE, MIN_RATE }
+import filter { HALF_TAPS, Phase, SincTable, TAPS }
+import sample { round_to_s16 }
+
+pub const OUTPUT_RATE: i64 = 48000
+pub const OUTPUT_CHANNELS: i64 = 2
+
+const MAX_CHANNELS: i64 = 2
+# The low-pass cutoff as a fraction of the lower Nyquist frequency, leaving
+# the kernel's transition band room to reach its stop band before Nyquist.
+const ROLLOFF: f64 = 0.9
+# A cutoff of the whole band, for a stream already at the output rate: the
+# kernel at offset 0 is then the identity.
+const FULL_BAND: f64 = 1.0
+
+
+# Why a stream cannot be resampled.
+pub enum ResampleError
+    UnsupportedRate(i64)        # outside MIN_RATE..=MAX_RATE
+    UnsupportedChannels(i64)    # neither mono nor stereo
+    PartialFrame(i64)           # a push whose sample count is not whole frames
+    OutOfMemory
+
+impl ResampleError
+    # One line for a person: what is wrong with the stream or the call.
+    pub fn describe(self: ResampleError) -> String
+        var out: String = string_new()
+        match self
+            UnsupportedRate(rate) => format_into(@&out, "a rate of {rate} Hz is not supported")
+            UnsupportedChannels(n) => format_into(@&out, "{n} channels: only mono and stereo")
+            PartialFrame(n) => format_into(@&out, "{n} samples are not whole frames")
+            OutOfMemory => format_into(@&out, "out of memory")
+        out
+
+
+# Converts a stream of interleaved s16 frames at one rate and channel count
+# to 48 kHz stereo s16, a push at a time.
+pub struct Resampler
+    channels: i64
+    step: i64                   # input frames per `den` output frames
+    den: i64
+    table: SincTable
+    pending: Vec<f64>           # stereo frames from `base` on, interleaved
+    base: i64                   # the input frame pending starts at
+    pos: i64                    # the input frame at or before the next output instant
+    num: i64                    # the next output instant is num / den frames after pos
+
+
+impl Resampler
+    # A resampler for `channels` (1 or 2) at `rate` frames per second.
+    # UnsupportedRate for a rate outside MIN_RATE..=MAX_RATE, UnsupportedChannels,
+    # OutOfMemory when the kernel table cannot be allocated.
+    pub fn new(rate: i64, channels: i64) -> Result<Resampler, ResampleError>
+        if rate < MIN_RATE or rate > MAX_RATE
+            return Err(ResampleError.UnsupportedRate(rate))
+        if channels < 1 or channels > MAX_CHANNELS
+            return Err(ResampleError.UnsupportedChannels(channels))
+        let common: i64 = gcd(rate, OUTPUT_RATE)
+        let table: SincTable = match SincTable.new(cutoff_for(rate))
+            Some(t) => t
+            None => return Err(ResampleError.OutOfMemory)
+        var r = Resampler {
+            channels: channels,
+            step: rate / common,
+            den: OUTPUT_RATE / common,
+            table: table,
+            pending: vec_new<f64>(),
+            base: 1 - HALF_TAPS,
+            pos: 0,
+            num: 0
+        }
+        r.push_silence(HALF_TAPS - 1)?
+        Ok(r)
+
+    # Takes `input`, interleaved frames of the resampler's channel count, and
+    # appends to `out` every 48 kHz stereo frame they complete. Output lags
+    # input by HALF_TAPS frames of it until `finish`. PartialFrame when
+    # `input` is not whole frames (nothing is taken); OutOfMemory when a
+    # buffer cannot grow.
+    pub fn push(self: @&Resampler, input: [i16], out: @&Vec<i16>) -> Result<(), ResampleError>
+        if input.len % self.channels != 0
+            return Err(ResampleError.PartialFrame(input.len))
+        let frames: i64 = input.len / self.channels
+        for f in 0..frames
+            let first: i64 = f * self.channels
+            let last: i64 = first + self.channels - 1     # the same sample for mono
+            let left: f64 = input[first] as f64
+            let right: f64 = input[last] as f64
+            self.push_frame(left, right)?
+        self.emit(out)
+
+    # Appends to `out` the frames still owed: the output's length is then
+    # ceil(frames pushed * 48000 / rate). Consumes the resampler.
+    # OutOfMemory when a buffer cannot grow.
+    pub fn finish(self, out: @&Vec<i16>) -> Result<(), ResampleError>
+        var last: Resampler = self
+        last.push_silence(HALF_TAPS)?
+        last.emit(out)
+
+    # Appends `frames` frames of silence that are not part of the stream.
+    fn push_silence(self: @&Resampler, frames: i64) -> Result<(), ResampleError>
+        for _ in 0..frames
+            self.push_frame(0.0, 0.0)?
+        Ok(())
+
+    fn push_frame(self: @&Resampler, left: f64, right: f64) -> Result<(), ResampleError>
+        if not self.pending.push(left) or not self.pending.push(right)
+            return Err(ResampleError.OutOfMemory)
+        Ok(())
+
+    # Every output whose instant lies inside the stream and whose kernel's
+    # inputs are all pending, then the pending frames no later output reaches
+    # dropped.
+    fn emit(self: @&Resampler, out: @&Vec<i16>) -> Result<(), ResampleError>
+        let end: i64 = self.base + self.pending.len() / OUTPUT_CHANNELS
+        while self.pos + HALF_TAPS < end
+            let phase: Phase = self.table.at((self.num as f64) / (self.den as f64))
+            let first: i64 = (self.pos - HALF_TAPS + 1 - self.base) * OUTPUT_CHANNELS
+            var left: f64 = 0.0
+            var right: f64 = 0.0
+            for tap in 0..TAPS
+                let w: f64 = self.table.weight(phase, tap)
+                left += w * self.pending[first + tap * OUTPUT_CHANNELS]
+                right += w * self.pending[first + tap * OUTPUT_CHANNELS + 1]
+            if not out.push(round_to_s16(left)) or not out.push(round_to_s16(right))
+                return Err(ResampleError.OutOfMemory)
+            self.advance()
+        self.drop_consumed()
+        Ok(())
+
+    # Moves the output instant on by step / den input frames.
+    fn advance(self: @&Resampler)
+        self.num += self.step
+        self.pos += self.num / self.den
+        self.num = self.num % self.den
+
+    # Drops the pending frames before the first one the next output needs.
+    fn drop_consumed(self: @&Resampler)
+        let frames: i64 = self.pending.len() / OUTPUT_CHANNELS
+        var drop: i64 = self.pos - HALF_TAPS + 1 - self.base
+        if drop > frames
+            drop = frames
+        if drop <= 0
+            return
+        let kept: i64 = (frames - drop) * OUTPUT_CHANNELS
+        let from: i64 = drop * OUTPUT_CHANNELS
+        for i in 0..kept
+            self.pending.set(i, self.pending[from + i])
+        self.pending.truncate(kept)
+        self.base += drop
+
+
+# The low-pass cutoff, as a fraction of the input's Nyquist frequency, that
+# keeps every frequency both rates can carry and nothing the output cannot.
+fn cutoff_for(rate: i64) -> f64
+    if rate == OUTPUT_RATE
+        return FULL_BAND
+    if rate < OUTPUT_RATE
+        return ROLLOFF
+    ROLLOFF * (OUTPUT_RATE as f64) / (rate as f64)
+
+
+fn gcd(a: i64, b: i64) -> i64
+    var x: i64 = a
+    var y: i64 = b
+    while y != 0
+        let r: i64 = x % y
+        x = y
+        y = r
+    x

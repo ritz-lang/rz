@@ -1,0 +1,257 @@
+# lib/wav.ritz - the WAV (RIFF/WAVE) decoder.
+#
+# A WAV file is `RIFF`, a length, `WAVE`, then chunks: a four-letter id, a
+# little-endian length and that many bytes, padded to an even length. The
+# decoder needs `fmt ` (how samples are stored) and `data` (the samples), in
+# either order, and skips every other chunk (LIST, fact, cue, ...). It reads
+# PCM at 8 (unsigned), 16, 24 and 32 bits and IEEE float at 32 bits, mono
+# or stereo, in the plain and the WAVE_FORMAT_EXTENSIBLE `fmt ` layouts.
+#
+# A `data` chunk whose length runs past the file is read as far as the file
+# goes, in whole frames: that is what a recording cut off mid-write looks
+# like, and it is still worth playing.
+
+import ritzlib.endian { endian_read_u16_le, endian_read_u32_le }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import decoder { AudioFormat, Decoder, DecodeError, MAX_RATE, MIN_RATE }
+import sample { SampleEncoding, f32_bits_to_s16, narrow_to_s16, u8_to_s16 }
+
+const MAX_CHANNELS: i64 = 2
+
+# Chunk ids as their four ASCII bytes read little-endian.
+const ID_RIFF: u32 = 0x46464952
+const ID_WAVE: u32 = 0x45564157
+const ID_FMT: u32 = 0x20746D66
+const ID_DATA: u32 = 0x61746164
+
+const RIFF_HEADER_LEN: i64 = 12         # `RIFF`, its length, `WAVE`
+const RIFF_LEN_AT: i64 = 4
+const FORM_AT: i64 = 8
+const CHUNK_HEADER_LEN: i64 = 8         # id, length
+const CHUNK_LEN_AT: i64 = 4
+
+const TAG_PCM: u16 = 1
+const TAG_FLOAT: u16 = 3
+const TAG_EXTENSIBLE: u16 = 0xFFFE
+
+# Offsets in a `fmt ` chunk's data (WAVEFORMATEX, then WAVEFORMATEXTENSIBLE).
+const FMT_TAG_AT: i64 = 0
+const FMT_CHANNELS_AT: i64 = 2
+const FMT_RATE_AT: i64 = 4
+const FMT_BLOCK_ALIGN_AT: i64 = 12
+const FMT_BITS_AT: i64 = 14
+const FMT_BASE_LEN: i64 = 16
+const FMT_VALID_BITS_AT: i64 = 18
+const FMT_SUBFORMAT_AT: i64 = 24
+const FMT_GUID_TAIL_AT: i64 = 26
+const FMT_EXTENSIBLE_LEN: i64 = 40
+
+# The 14 bytes after the format tag in every KSDATAFORMAT_SUBTYPE GUID
+# (00000000-0010-0080-00AA00389B71).
+const GUID_TAIL: [14]u8 = [
+    0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
+]
+
+const SHIFT_24_TO_16: i64 = 8
+const SHIFT_32_TO_16: i64 = 16
+const S24_SIGN: i64 = 0x800000
+const S24_RANGE: i64 = 0x1000000
+const S32_SIGN: i64 = 0x80000000
+const S32_RANGE: i64 = 0x100000000
+
+
+# Decodes a WAV file held in memory. Borrows the file's bytes, which must
+# outlive it; allocates nothing.
+pub struct WavDecoder
+    data: [u8]                  # the `data` chunk's whole frames, in the caller's bytes
+    format: AudioFormat
+    frame_bytes: i64
+    pos: i64                    # the next frame `read` returns
+
+
+impl WavDecoder
+    # A decoder at the first frame of the WAV file `bytes`. Err names the
+    # first thing wrong: the RIFF/WAVE header, a missing chunk (Truncated
+    # instead when a chunk that runs past the file hid it), or the `fmt `
+    # chunk's tag, bits, channels, rate or block size.
+    pub fn new(bytes: [u8]) -> Result<WavDecoder, DecodeError>
+        let chunks: Chunks = find_chunks(bytes)?
+        let fmt: [u8] = match chunks.fmt
+            Some(f) => f
+            None => return Err(missing(chunks, DecodeError.MissingFormat))
+        let format: StoredFormat = parse_fmt(fmt)?
+        let data: [u8] = match chunks.data
+            Some(d) => d
+            None => return Err(missing(chunks, DecodeError.MissingData))
+        let frame_bytes: i64 = format.channels * format.encoding.bytes()
+        let frames: i64 = data.len / frame_bytes
+        let info = AudioFormat {
+            rate: format.rate,
+            channels: format.channels,
+            frames: frames,
+            encoding: format.encoding
+        }
+        let whole: [u8] = data[0..(frames * frame_bytes)]
+        Ok(WavDecoder { data: whole, format: info, frame_bytes: frame_bytes, pos: 0 })
+
+    # The sample at byte `at` of the data, as s16.
+    fn sample_at(self: @WavDecoder, at: i64) -> i16
+        match self.format.encoding
+            Unsigned8 => u8_to_s16(self.data[at])
+            Signed16 => endian_read_u16_le(self.data, at) as i16
+            Signed24 => narrow_to_s16(read_s24(self.data, at), SHIFT_24_TO_16)
+            Signed32 => narrow_to_s16(read_s32(self.data, at), SHIFT_32_TO_16)
+            Float32 => f32_bits_to_s16(endian_read_u32_le(self.data, at))
+
+
+impl Decoder for WavDecoder
+    fn format(self: @WavDecoder) -> AudioFormat
+        self.format
+
+    fn read(self: @&WavDecoder, out: [i16]) -> Result<i64, DecodeError>
+        let left: i64 = self.format.frames - self.pos
+        if left == 0
+            return Ok(0)
+        let fit: i64 = out.len / self.format.channels
+        if fit == 0
+            return Err(DecodeError.BufferTooSmall(out.len))
+        let frames: i64 = if fit < left then fit else left
+        let samples: i64 = frames * self.format.channels
+        let first: i64 = self.pos * self.frame_bytes
+        let step: i64 = self.format.encoding.bytes()
+        for i in 0..samples
+            out[i] = self.sample_at(first + i * step)
+        self.pos += frames
+        Ok(samples)
+
+    fn seek(self: @&WavDecoder, frame: i64) -> Result<(), DecodeError>
+        if frame < 0 or frame > self.format.frames
+            return Err(DecodeError.SeekPastEnd(frame))
+        self.pos = frame
+        Ok(())
+
+
+# The `fmt ` facts the decoder keeps, checked against each other.
+struct StoredFormat
+    encoding: SampleEncoding
+    channels: i64
+    rate: i64
+
+
+# The two chunks the decoder reads, as views of the file, and whether the
+# walk stopped at a chunk running past the file, which may have hidden one.
+struct Chunks
+    fmt: Option<[u8]>
+    data: Option<[u8]>
+    cut: bool
+
+
+# `absent` unless the walk was cut short, when the chunk may be in the part
+# that is missing.
+fn missing(chunks: Chunks, absent: DecodeError) -> DecodeError
+    if chunks.cut
+        return DecodeError.Truncated
+    absent
+
+
+# Walks the chunks after the RIFF/WAVE header up to the RIFF length or the
+# end of the file, whichever comes first, keeping the first `fmt ` and
+# `data`. A `data` chunk that runs past the end is kept up to the end.
+fn find_chunks(bytes: [u8]) -> Result<Chunks, DecodeError>
+    if bytes.len < RIFF_HEADER_LEN
+        return Err(DecodeError.Truncated)
+    if endian_read_u32_le(bytes, 0) != ID_RIFF
+        return Err(DecodeError.NotRiff)
+    if endian_read_u32_le(bytes, FORM_AT) != ID_WAVE
+        return Err(DecodeError.NotWave)
+    let riff_end: i64 = CHUNK_HEADER_LEN + (endian_read_u32_le(bytes, RIFF_LEN_AT) as i64)
+    let end: i64 = if riff_end < bytes.len then riff_end else bytes.len
+
+    var chunks = Chunks { fmt: None, data: None, cut: false }
+    var at: i64 = RIFF_HEADER_LEN
+    while end - at >= CHUNK_HEADER_LEN
+        let id: u32 = endian_read_u32_le(bytes, at)
+        let len: i64 = endian_read_u32_le(bytes, at + CHUNK_LEN_AT) as i64
+        let body: i64 = at + CHUNK_HEADER_LEN
+        if len > end - body
+            if id == ID_DATA and chunks.data.is_none()
+                chunks.data = Some(bytes[body..end])
+            chunks.cut = true
+            return Ok(chunks)
+        if id == ID_FMT and chunks.fmt.is_none()
+            chunks.fmt = Some(bytes[body..(body + len)])
+        if id == ID_DATA and chunks.data.is_none()
+            chunks.data = Some(bytes[body..(body + len)])
+        at = body + len + (len & 1)
+    Ok(chunks)
+
+
+# The encoding, channels and rate a `fmt ` chunk's data declares.
+fn parse_fmt(fmt: [u8]) -> Result<StoredFormat, DecodeError>
+    if fmt.len < FMT_BASE_LEN
+        return Err(DecodeError.BadFormat)
+    let declared: u16 = endian_read_u16_le(fmt, FMT_TAG_AT)
+    let channels: i64 = endian_read_u16_le(fmt, FMT_CHANNELS_AT) as i64
+    let rate: i64 = endian_read_u32_le(fmt, FMT_RATE_AT) as i64
+    let block_align: i64 = endian_read_u16_le(fmt, FMT_BLOCK_ALIGN_AT) as i64
+    let bits: i64 = endian_read_u16_le(fmt, FMT_BITS_AT) as i64
+
+    var tag: u16 = declared
+    if declared == TAG_EXTENSIBLE
+        tag = extensible_tag(fmt, bits)?
+    let encoding: SampleEncoding = encoding_of(tag, bits)?
+    if channels < 1 or channels > MAX_CHANNELS
+        return Err(DecodeError.UnsupportedChannels(channels))
+    if rate < MIN_RATE or rate > MAX_RATE
+        return Err(DecodeError.UnsupportedRate(rate))
+    if block_align != channels * encoding.bytes()
+        return Err(DecodeError.BadFormat)
+    Ok(StoredFormat { encoding: encoding, channels: channels, rate: rate })
+
+
+# The real format tag inside a WAVE_FORMAT_EXTENSIBLE `fmt `: the first two
+# bytes of its sub-format GUID, whose other bytes are fixed.
+fn extensible_tag(fmt: [u8], container_bits: i64) -> Result<u16, DecodeError>
+    if fmt.len < FMT_EXTENSIBLE_LEN
+        return Err(DecodeError.BadFormat)
+    let valid_bits: i64 = endian_read_u16_le(fmt, FMT_VALID_BITS_AT) as i64
+    if valid_bits > container_bits
+        return Err(DecodeError.BadFormat)
+    for i in 0..GUID_TAIL.len
+        if fmt[FMT_GUID_TAIL_AT + i] != GUID_TAIL[i]
+            return Err(DecodeError.UnsupportedEncoding(TAG_EXTENSIBLE))
+    Ok(endian_read_u16_le(fmt, FMT_SUBFORMAT_AT))
+
+
+# The encoding a format tag and sample width name.
+fn encoding_of(tag: u16, bits: i64) -> Result<SampleEncoding, DecodeError>
+    if tag == TAG_PCM
+        return match bits
+            8 => Ok(SampleEncoding.Unsigned8)
+            16 => Ok(SampleEncoding.Signed16)
+            24 => Ok(SampleEncoding.Signed24)
+            32 => Ok(SampleEncoding.Signed32)
+            _ => Err(DecodeError.UnsupportedBits(bits))
+    if tag == TAG_FLOAT
+        if bits == 32
+            return Ok(SampleEncoding.Float32)
+        return Err(DecodeError.UnsupportedBits(bits))
+    Err(DecodeError.UnsupportedEncoding(tag))
+
+
+# The signed 24-bit little-endian sample at `at`.
+fn read_s24(data: [u8], at: i64) -> i64
+    let raw: i64 = (data[at] as i64) | ((data[at + 1] as i64) << 8) | ((data[at + 2] as i64) << 16)
+    if raw >= S24_SIGN
+        return raw - S24_RANGE
+    raw
+
+
+# The signed 32-bit little-endian sample at `at`.
+fn read_s32(data: [u8], at: i64) -> i64
+    let raw: i64 = endian_read_u32_le(data, at) as i64
+    if raw >= S32_SIGN
+        return raw - S32_RANGE
+    raw

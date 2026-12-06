@@ -1,0 +1,119 @@
+# lib/filter.ritz - the windowed-sinc low-pass kernels the resampler convolves with.
+#
+# An output sample that falls `offset` (0 <= offset <= 1) input samples after
+# input `n` is the sum over the TAPS inputs n - HALF_TAPS + 1 .. n + HALF_TAPS
+# of each one times the kernel at its distance from the output instant. The
+# kernel is an ideal low-pass (a sinc) cut off at `cutoff` times the input's
+# Nyquist frequency, shaped by a Kaiser window so it ends at +-HALF_TAPS.
+#
+# `SincTable` holds the kernel's TAPS weights at PHASES + 1 evenly spaced
+# offsets and interpolates linearly between the two rows either side of the
+# offset asked for, so any rate ratio, rational or not, costs the same
+# table. Every row is scaled to sum to 1, so a constant input comes out as
+# the same constant: unity gain at DC, whatever the cutoff.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.math.bits { sqrt }
+import ritzlib.math.trig { sin }
+import ritzlib.option { Option }
+
+# Input samples each side of the output instant that the kernel reaches.
+pub const HALF_TAPS: i64 = 32
+pub const TAPS: i64 = 64
+# Offsets between two input samples the table holds a row for.
+const PHASES: i64 = 256
+# The Kaiser window's shape: about 90 dB of stop-band rejection.
+const KAISER_BETA: f64 = 9.0
+# I0's power series stops when a term adds less than this, relative to the sum.
+const BESSEL_EPSILON: f64 = 1.0e-12
+const PI: f64 = 3.14159265358979323846
+
+
+# An offset between two input samples, as a table row and the fraction of
+# the way to the next one.
+pub struct Phase
+    row: i64
+    frac: f64
+
+
+# The low-pass kernel at PHASES + 1 offsets, interpolated between them.
+pub struct SincTable
+    rows: Vec<f64>              # (PHASES + 1) rows of TAPS weights
+
+
+impl SincTable
+    # The table for a low-pass at `cutoff` times the input's Nyquist
+    # frequency, 0 < cutoff <= 1. A cutoff of exactly 1 at offset 0 is the
+    # identity: the weight on the input at the output instant is 1 and every
+    # other is 0. None when the table cannot be allocated.
+    pub fn new(cutoff: f64) -> Option<SincTable>
+        var rows: Vec<f64> = vec_zeroed<f64>((PHASES + 1) * TAPS)
+        if rows.len() == 0
+            return None
+        for phase in 0..=PHASES
+            let offset: f64 = (phase as f64) / (PHASES as f64)
+            let row: i64 = phase * TAPS
+            var sum: f64 = 0.0
+            for tap in 0..TAPS
+                let w: f64 = kernel(tap_distance(offset, tap), cutoff)
+                rows.set(row + tap, w)
+                sum += w
+            for tap in 0..TAPS
+                rows.set(row + tap, rows[row + tap] / sum)
+        Some(SincTable { rows: rows })
+
+    # Where an output `offset` (0 <= offset < 1) input samples after input
+    # n falls between the table's rows.
+    pub fn at(self: @SincTable, offset: f64) -> Phase
+        let position: f64 = offset * (PHASES as f64)
+        var row: i64 = position as i64
+        if row >= PHASES
+            row = PHASES - 1
+        Phase { row: row, frac: position - (row as f64) }
+
+    # The weight of input n - HALF_TAPS + 1 + tap, 0 <= tap < TAPS, for an
+    # output at `phase`.
+    pub fn weight(self: @SincTable, phase: Phase, tap: i64) -> f64
+        let lo: f64 = self.rows[phase.row * TAPS + tap]
+        let hi: f64 = self.rows[(phase.row + 1) * TAPS + tap]
+        lo + phase.frac * (hi - lo)
+
+
+# How far input n - HALF_TAPS + 1 + tap lies from an output instant `offset`
+# after input n, in input samples.
+fn tap_distance(offset: f64, tap: i64) -> f64
+    offset - ((tap - HALF_TAPS + 1) as f64)
+
+
+# The windowed sinc at `distance` input samples, cut off at `cutoff` times
+# the input's Nyquist frequency; zero at and past the window's edge.
+fn kernel(distance: f64, cutoff: f64) -> f64
+    let edge: f64 = HALF_TAPS as f64
+    if distance <= -edge or distance >= edge
+        return 0.0
+    let x: f64 = distance / edge
+    let window: f64 = bessel_i0(KAISER_BETA * sqrt(1.0 - x * x)) / bessel_i0(KAISER_BETA)
+    cutoff * sinc(cutoff * distance) * window
+
+
+# sin(pi x) / (pi x), 1 at 0.
+fn sinc(x: f64) -> f64
+    if x == 0.0
+        return 1.0
+    sin(PI * x) / (PI * x)
+
+
+# The zeroth-order modified Bessel function of the first kind, by its power
+# series: the sum of ((x/2)^k / k!)^2.
+fn bessel_i0(x: f64) -> f64
+    let half: f64 = x / 2.0
+    var term: f64 = 1.0
+    var sum: f64 = 1.0
+    var k: f64 = 1.0
+    loop
+        term = term * (half / k) * (half / k)
+        sum += term
+        if term < sum * BESSEL_EPSILON
+            break
+        k += 1.0
+    sum
