@@ -5,7 +5,8 @@
 # turn, on every desktop, so all keep running; only the focused pane of the
 # shown desktop gets typed keys. Every key event goes through the WM's grab
 # table first (`input.chords`): Alt+Enter (or Super+Space) opens a pane
-# tiled beside the others, Alt+Space cycles the layout, Alt+] and Alt+[
+# tiled beside the others, Alt+Space (or Alt+\) cycles the layout and shows
+# its name over the tiles for a moment, Alt+] and Alt+[
 # (or Alt+Tab) move the focus, Alt+Shift+] and Alt+Shift+[ move the focused
 # pane along the order, and Alt+1..Alt+9, Alt+0 show desktops 1..10.
 # `session.tiling` owns where each pane goes. `exit` in a pane closes it and
@@ -14,6 +15,7 @@
 # chord, and what it launches runs in a new pane on the shown desktop.
 
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
@@ -34,6 +36,7 @@ import session.art { paint_backdrop }
 import session.chrome { paint_tile_at, paint_tile_rim, tile_rim_pixels }
 import session.desk { ACCENT, Session, session_paint_pane }
 import session.launch { PaneLaunch, launch_items }
+import session.layout_osd { LayoutOsd, osd_paint }
 import term.terminal { Terminal, TerminalError, shell_start, terminal_start }
 import session.tile {
     DOT_EMPTY, DOT_OCCUPIED, TILE_BORDER, Tile, desktop_dot, tile_rect
@@ -43,7 +46,7 @@ import types.id { SurfaceId }
 import types.picture { Picture }
 import types.rect { Rect }
 import wm.launcher { KeyOutcome, LaunchItem, Launcher, launcher_key, launcher_paint }
-import wm.layout { Place, Preset }
+import wm.layout { Place }
 
 # One read from a shell's terminal; a burst is several, up to DRAIN_BUDGET.
 const SHELL_READ_CHUNK: i64 = 4096
@@ -87,6 +90,7 @@ pub struct Workspace
     grabs: GrabTable        # the WM's chords, matched before anything else
     router: InputRouter
     launcher: Launcher
+    osd: LayoutOsd          # the layout's name, just after a cycle
     apps: Registry          # the launcher's apps
     programs: Executables   # the launcher's programs, listed from PATH_DIR once
     wallpaper: Picture      # behind the tiles, covering the screen from its top left
@@ -111,6 +115,7 @@ impl Workspace
             router: InputRouter.new(),
             # The session paints the launcher itself: it has no layer surface.
             launcher: Launcher.new(SurfaceId.invalid()),
+            osd: LayoutOsd.new(),
             apps: Registry.builtins(),
             programs: listed_programs(),
             wallpaper: wallpaper,
@@ -363,6 +368,14 @@ impl Workspace
     pub fn logged_out(self: @Workspace) -> bool
         self.logged_out
 
+    # Take the layout's name down once its time is up, and mark what it
+    # covered for repainting. True when the frame changed.
+    pub fn expire_overlays(self: @&Workspace) -> bool
+        if not self.osd.expire(Instant.now())
+            return false
+        self.redraw(Chrome.Whole)
+        true
+
     # Whether the frame must be repainted.
     pub fn needs_paint(self: @Workspace) -> bool
         match self.chrome
@@ -470,7 +483,7 @@ impl Workspace
         self.redraw(if moved then Chrome.Whole else Chrome.Rims)
         let desktop: i64 = self.tiling.active() + 1
         let shown: i64 = self.tiling.count_on(self.tiling.active())
-        let layout: StrView = preset_name(self.tiling.preset())
+        let layout: StrView = self.tiling.preset().name()
         print("prism: desktop {desktop}, {shown} panes, {layout}\n")
 
     # A chord the grab table took.
@@ -482,7 +495,10 @@ impl Workspace
                 # The desktop dots change with the desktop shown.
                 self.retile()
                 self.redraw(Chrome.Whole)
-            TileChange.Cycled(_) => self.retile()
+            TileChange.Cycled(preset) =>
+                self.retile()
+                self.osd.show(preset, Instant.now())
+                self.dirty = true
             TileChange.Focused => self.retile()
             TileChange.Moved => self.retile()
             TileChange.Launcher => self.toggle_launcher()
@@ -543,14 +559,6 @@ fn place_of(places: @Vec<Place>, surface: SurfaceId) -> Option<Place>
 
 fn same_rect(a: Rect, b: Rect) -> bool
     a.x == b.x and a.y == b.y and a.width == b.width and a.height == b.height
-
-# The layout's name in the console's state line.
-fn preset_name(preset: Preset) -> StrView
-    match preset
-        Preset.Vsplit => "columns"
-        Preset.Hsplit => "rows"
-        Preset.Bento => "bento"
-        Preset.Full => "full"
 
 # Point the panes that owned a terminal after `gone` one index lower.
 fn renumber_terminals(w: @&Workspace, gone: i64)
@@ -614,13 +622,14 @@ fn paint_rims<S: Scanout>(w: @&Workspace, out: @&S) -> i64
             wrote += tile_rim_pixels(@tile)
     wrote
 
-# Each shown pane's grid, then the launcher over them.
+# Each shown pane's grid, then the layout's name and the launcher over them.
 fn paint_panes<S: Scanout>(w: @&Workspace, out: @&S)
     let focus: Option<SurfaceId> = w.tiling.focused()
     for j in 0..w.panes.len()
         let p: @&Pane = @&*w.panes.get_ptr(j)
         if p.shown
             session_paint_pane(@&p.session, out, rim_of(p, focus), @w.wallpaper)
+    osd_paint(@w.osd, out)
     launcher_paint(@w.launcher, out)
 
 # The rim colour of `p` when `focus` is the focused pane's name.
