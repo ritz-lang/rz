@@ -19,6 +19,8 @@ printed:
   /ca.pem fetched with -o, then https --cacert it   the body, 0
   http -> https redirect with --cacert              the body, 0
   https with only the system roots                  60
+  http://[fec0::2]:HTTP_PORT/body, when the host     the body, 0
+    serves [::1] (slirp maps fec0::2 to it)
 
 The https checks verify the fixture's leaf (issued to 10.0.2.2 by a
 throwaway CA) against the guest's wall clock, so they also prove the clock
@@ -112,6 +114,22 @@ def grab_checks(run, http_port: int, tls_port: int) -> None:
     run(f"grab -s {https}/body ; echo $?",
         "grab https: a CA outside the trusted roots is refused, exit 60",
         lambda ls: _ends(ls, ["60"]))
+
+    if _serves_v6(http_port):
+        run(f"grab -s http://[fec0::2]:{http_port}/body ; echo $?",
+            "grab http over IPv6: [fec0::2] (the host's ::1) gives the body, exit 0",
+            lambda ls: _ends(ls, [BODY, "0"]))
+    else:
+        print("INFO: the fixture has no [::1] listener; grab over IPv6 not asked")
+
+
+def _serves_v6(port: int) -> bool:
+    """Whether the fixture's plain HTTP answers on the host's [::1]."""
+    try:
+        with socket.create_connection(("::1", port), timeout=2):
+            return True
+    except OSError:
+        return False
 
 
 def main(argv: list[str]) -> int:

@@ -15,7 +15,9 @@
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import netstack.ethernet { SendError }
-import netstack.ipv4 { Ipv4Config, IpProto, IPV4_HEADER_MIN, ipv4_parse, ipv4_header_write }
+import netstack.ipv4 {
+    Ipv4Config, IpProto, IPV4_HEADER_MIN, ipv4_parse, ipv4_header_write, ip_to_v4,
+}
 import netstack.linksim { Link, LinkError, LINK_FRAME_MAX }
 import netstack.tcp.segment { Segment, SegError, parse }
 import netstack.tcp.conn {
@@ -37,6 +39,12 @@ pub enum BulkError
     Serialise(SegError)                  # a reply's TCP segment would not serialise
     Header(SendError)                    # its IPv4 header would not
     Refused(LinkError)                   # the link refused the packet
+    NotIpv4                              # the connection's addresses are IPv6
+
+# A connection's local and remote IPv4 addresses.
+struct V4Ends
+    local: u32
+    remote: u32
 
 # One direction of a peer's traffic: the pattern's tag and the byte count.
 pub struct BulkStream
@@ -97,7 +105,8 @@ impl BulkPeer
     # flipped bit, or not for us) is counted in `dropped` and never reaches
     # the core.
     pub fn on_packet(self: @&BulkPeer, packet: [u8], out: @&Link, now: u64) -> Result<(), BulkError>
-        let cfg = Ipv4Config { addr: Some(self.conn.local_ip), netmask: None, gateway: None }
+        let ends = self.v4_ends()?
+        let cfg = Ipv4Config { addr: Some(ends.local), netmask: None, gateway: None }
         let ip = match ipv4_parse(packet, cfg)
             Ok(rx) => rx
             Err(_) =>
@@ -106,7 +115,7 @@ impl BulkPeer
         let is_tcp = match ip.protocol
             IpProto.Tcp => true
             _ => false
-        if not is_tcp or ip.src != self.conn.remote_ip
+        if not is_tcp or ip.src != ends.remote
             self.dropped += 1
             return Ok(())
         let seg = match parse(ip.body, ip.src, ip.dst)
@@ -180,7 +189,18 @@ impl BulkPeer
             self.send_reply(@update.replies[k], out, now)?
         Ok(())
 
+    # The connection's two IPv4 addresses: the peer speaks IPv4 packets only.
+    fn v4_ends(self: @BulkPeer) -> Result<V4Ends, BulkError>
+        let local = match ip_to_v4(@self.conn.local_ip)
+            Some(a) => a
+            None => return Err(BulkError.NotIpv4)
+        let remote = match ip_to_v4(@self.conn.remote_ip)
+            Some(a) => a
+            None => return Err(BulkError.NotIpv4)
+        Ok(V4Ends { local: local, remote: remote })
+
     fn send_reply(self: @&BulkPeer, r: @Reply, out: @&Link, now: u64) -> Result<(), BulkError>
+        let ends = self.v4_ends()?
         let c = @self.conn
         let payload = c.reply_payload(r)
         var seg = Segment.new(c.local_port, c.remote_port, r.seq, r.ack, r.flags, r.window, payload)
@@ -190,11 +210,11 @@ impl BulkPeer
                 Err(e) => return Err(BulkError.Serialise(e))
         let packet: [u8] = @self.packet
         let body = packet[IPV4_HEADER_MIN..packet.len]
-        let n = match seg.write_to(body, c.local_ip, c.remote_ip)
+        let n = match seg.write_to(body, ends.local, ends.remote)
             Ok(len) => len
             Err(e) => return Err(BulkError.Serialise(e))
         let mtu = BULK_PACKET_MTU
-        let total = match ipv4_header_write(packet, IpProto.Tcp, c.local_ip, c.remote_ip, n, mtu)
+        let total = match ipv4_header_write(packet, IpProto.Tcp, ends.local, ends.remote, n, mtu)
             Ok(len) => len
             Err(e) => return Err(BulkError.Header(e))
         match out.send(packet[0..total], now)

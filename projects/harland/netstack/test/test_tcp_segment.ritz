@@ -10,15 +10,28 @@ import netstack.checksum { inet_finish }
 import netstack.tcp.segment {
     Segment, SegError, SackBlock,
     TCP_FIN, TCP_SYN, TCP_RST, TCP_PSH, TCP_ACK, TCP_ECE, TCP_CWR,
-    TCP_CSUM_START, TCP_CSUM_OFF,
-    parse, parse_trusted, seq_lt, seq_le, seq_gt, seq_ge, seq_between, seq_add, seq_diff,
-    tcp_frame_write, tcp_frame_write_partial,
+    TCP_CSUM_START, TCP6_CSUM_START, TCP_CSUM_OFF,
+    parse, parse_v6, parse_trusted, seq_lt, seq_le, seq_gt, seq_ge, seq_between, seq_add, seq_diff,
+    tcp_frame_write, tcp_frame_write_partial, tcp6_frame_write, tcp6_frame_write_partial,
 }
 import netstack.ethernet { MacAddr, ETH_PAYLOAD_OFF }
+import netstack.ipv6 { Ipv6Chain, NextHeader, IPV6_HEADER_LEN, ipv6_chain }
+import netstack.ipv6_checksum { tcp_checksum_verify }
 import driver_abi.link { NetInfo }
+import ritzlib.net_addr { Ipv6Addr }
 
 const OUR_IP: u32 = 0x0A00020F       # 10.0.2.15
 const PEER_IP: u32 = 0x0A000202      # 10.0.2.2
+
+# DATA's checksum when it travels fec0::2 -> fec0::15 over IPv6, from an
+# independent RFC 1071 sum over the RFC 8200 section 8.1 pseudo-header.
+const DATA_V6_CHECKSUM: u16 = 0xB737
+
+fn our_v6() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 0x15])
+
+fn peer_v6() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 2])
 
 # SYN, 44000 -> 80, all four options in Linux's order. data offset 10.
 const SYN: [40]u8 = [
@@ -642,4 +655,132 @@ fn test_parse_trusted_skips_only_the_checksum() -> i32
                 SegError.Short => pass
                 _ =>
                     assert false, "the failure is the length"
+    0
+
+# ---------------------------------------------------------------------------
+# IPv6: the RFC 8200 section 8.1 pseudo-header and the IPv6 frame writer.
+
+[[test]]
+fn test_v6_checksum_matches_the_known_answer() -> i32
+    let peer = peer_v6()
+    let ours = our_v6()
+    let v4 = match parse(@DATA, PEER_IP, OUR_IP)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the golden segment parses"
+            return 1
+    let out: [u8] = @g_out
+    let n = match v4.write_to_v6(out, @peer, @ours)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "the segment fits"
+            return 2
+    assert n == 29, "the same segment length"
+    let got: u16 = ((out[16] as u16) << 8) | (out[17] as u16)
+    assert got == DATA_V6_CHECKSUM, "the IPv6 pseudo-header checksum"
+    match parse_v6(out[0..n], @peer, @ours)
+        Ok(s) =>
+            assert s.payload.len == 9 and s.has(TCP_PSH), "the segment reads back"
+        Err(_) =>
+            assert false, "the checksum verifies over the same addresses"
+    match tcp_checksum_verify(out[0..n], @peer, @ours)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "ipv6_checksum agrees"
+    0
+
+[[test]]
+fn test_v6_parse_refuses_the_wrong_pseudo_header() -> i32
+    let peer = peer_v6()
+    let ours = our_v6()
+    let v4 = match parse(@DATA, PEER_IP, OUR_IP)
+        Ok(s) => s
+        Err(_) => return 1
+    let out: [u8] = @g_out
+    let n = match v4.write_to_v6(out, @peer, @ours)
+        Ok(n) => n
+        Err(_) => return 2
+    let other = Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 3])
+    assert dropped(parse_v6(out[0..n], @other, @ours), SegError.Checksum), "another source"
+    # The IPv4 checksum is not the IPv6 one.
+    assert dropped(parse_v6(@DATA, @peer, @ours), SegError.Checksum), "an IPv4 checksum"
+    0
+
+[[test]]
+fn test_v6_frame_writer_wraps_a_segment_in_ipv6() -> i32
+    let empty: [0]u8 = []
+    var seg = Segment.new(44000, 80, 0x1234, 0x5678, TCP_SYN, 4096, @empty)
+    match seg.add_mss(1440)
+        Ok(_) => pass
+        Err(_) => return 1
+    let ours = our_v6()
+    let peer = peer_v6()
+    let frame: [u8] = @g_out
+    let link = NetInfo { mac: [1, 2, 3, 4, 5, 6], link_up: 1, device_type: 1, mtu: 1500 }
+    let dst_mac: MacAddr = [9, 9, 9, 9, 9, 9]
+    let n = match tcp6_frame_write(frame, link, dst_mac, @ours, @peer, @seg)
+        Ok(n) => n
+        Err(_) => return 2
+    let want_len = ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + seg.header_len()
+    assert n == want_len, "Ethernet, IPv6 and the segment"
+    assert frame[12] == 0x86 and frame[13] == 0xDD, "the IPv6 ethertype"
+    assert frame[0] == 9 and frame[6] == 1, "the next hop's MAC and ours"
+    let pkt = match ipv6_chain(frame[ETH_PAYLOAD_OFF..n])
+        Ok(p) => p
+        Err(_) =>
+            assert false, "the IPv6 header parses"
+            return 3
+    assert pkt.src.equals(@ours) and pkt.dst.equals(@peer), "the addresses"
+    match pkt.chain
+        Ipv6Chain.Upper(next, upper) =>
+            assert next == NextHeader.Tcp, "next header TCP"
+            match parse_v6(upper, @ours, @peer)
+                Ok(s) =>
+                    assert s.src_port == 44000 and s.dst_port == 80, "the ports"
+                    assert s.has(TCP_SYN), "the SYN flag"
+                    assert mss_is(s.mss(), 1440), "the MSS option"
+                Err(_) =>
+                    assert false, "the checksum verifies"
+        _ =>
+            assert false, "a TCP upper layer"
+    # A segment the link MTU cannot carry is refused and writes nothing.
+    var small = link
+    small.mtu = 100
+    frame[0] = 0xEE
+    let payload: [50]u8 = [7; 50]
+    let wide = Segment.new(1, 2, 0, 0, TCP_ACK, 0, @payload)
+    match tcp6_frame_write(frame, small, dst_mac, @ours, @peer, @wide)
+        Ok(_) =>
+            assert false, "40 + 20 + 50 is over a 100-byte MTU"
+        Err(_) => pass
+    assert frame[0] == 0xEE, "nothing written"
+    0
+
+[[test]]
+fn test_v6_needs_csum_finish_matches_the_full_checksum() -> i32
+    let payload: [7]u8 = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70]
+    let seg = Segment.new(44000, 80, 1, 2, TCP_PSH | TCP_ACK, 65535, @payload)
+    let ours = our_v6()
+    let peer = peer_v6()
+    let link = NetInfo { mac: [1, 2, 3, 4, 5, 6], link_up: 1, device_type: 1, mtu: 9000 }
+    let dst_mac: MacAddr = [9, 9, 9, 9, 9, 9]
+    let full: [u8] = @g_out
+    let n = match tcp6_frame_write(full, link, dst_mac, @ours, @peer, @seg)
+        Ok(n) => n
+        Err(_) => return 1
+    var part_buf: [256]u8 = [0; 256]
+    let part: [u8] = @part_buf
+    let m = match tcp6_frame_write_partial(part, link, dst_mac, @ours, @peer, @seg)
+        Ok(m) => m
+        Err(_) => return 2
+    assert m == n, "the offload frame is the same length"
+    let tcp_at: i64 = ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
+    assert TCP6_CSUM_START as i64 == tcp_at, "csum_start is the TCP header"
+    let field: i64 = tcp_at + TCP_CSUM_OFF as i64
+    let unfinished = parse_v6(part[tcp_at..m], @ours, @peer)
+    assert dropped(unfinished, SegError.Checksum), "a partial field does not verify"
+    let from_csum_start: [u8] = part[TCP6_CSUM_START as i64..m]
+    assert inet_finish(from_csum_start, TCP_CSUM_OFF as i64), "the field lies inside the segment"
+    let same_field = part[field] == full[field] and part[field + 1] == full[field + 1]
+    assert same_field, "the device finish equals the full checksum"
     0

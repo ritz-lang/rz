@@ -4161,6 +4161,9 @@ struct Datagram
 | `socket_tcp` | `fn() -> Result<Socket, Errno>` | A TCP socket, or `Err(errno)` from socket(2) (e.g. `Other(24)`, EMFILE) |
 | `socket_tcp_nonblock` | `fn() -> Result<Socket, Errno>` | A non-blocking TCP socket, or `Err(errno)` |
 | `socket_udp` | `fn() -> Result<Socket, Errno>` | A UDP socket, or `Err(errno)` |
+| `socket_tcp_for` | `fn(addr: @SocketAddr) -> Result<Socket, Errno>` | A TCP socket of `addr`'s family, IPv4 or IPv6 |
+| `socket_tcp_nonblock_for` | `fn(addr: @SocketAddr) -> Result<Socket, Errno>` | `socket_tcp_for`, non-blocking, for `start_connect` |
+| `socket_udp_for` | `fn(addr: @SocketAddr) -> Result<Socket, Errno>` | A UDP socket of `addr`'s family, IPv4 or IPv6 |
 | `socket_from_raw` | `fn(fd: i32) -> Socket` | Adopt a TCP fd opened elsewhere (e.g. accepted by the io_uring runtime); the same fd, not a dup |
 
 | Method | Signature | Description |
@@ -4189,6 +4192,7 @@ struct Datagram
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `s.bind(addr, port)` | `fn(addr: StrView, port: i32) -> Result<(), Errno>` | Bind; `Err(Inval)` for a bad address, else `Err(errno)` |
+| `s.bind_to(@at)` | `fn(at: @SocketAddr) -> Result<(), Errno>` | Bind to an IPv4 or IPv6 `SocketAddr`; `Err(Inval)` when not the socket's family, else `Err(errno)` |
 | `s.listen(backlog)` | `fn(backlog: i32) -> Result<(), Errno>` | Start listening; `Err(errno)` |
 | `s.accept()` | `fn() -> Result<Socket, Errno>` | Accept (blocking); `Err(errno)`, e.g. `Inval` if not listening |
 | `s.accept_nonblock()` | `fn() -> Result<Socket, Errno>` | Accept without blocking (peer is non-blocking too); `Err(Again)` if none pending |
@@ -4199,14 +4203,17 @@ struct Datagram
 |--------|-----------|-------------|
 | `s.connect(addr, port)` | `fn(addr: StrView, port: i32) -> Result<(), Errno>` | Connect; `Err(Inval)` for a bad address, else `Err(errno)` |
 | `s.connect_timeout(addr, port, timeout_ms)` | `fn(addr: StrView, port: i32, timeout_ms: i32) -> Result<(), Errno>` | Connect within `timeout_ms`; `Err(Inval)` bad address, `Err(TimedOut)`, else `Err(errno)` |
-| `s.connect_to_blocking(@to)` | `fn(to: @SocketAddr) -> Result<(), Errno>` | Connect to a `SocketAddr`, as long as connect(2) waits; `Err(Inval)` for IPv6, else `Err(errno)` |
-| `s.connect_to(@to, timeout_ms)` | `fn(to: @SocketAddr, timeout_ms: i32) -> Result<(), Errno>` | Connect to a `SocketAddr` within `timeout_ms`; `Err(Inval)` for IPv6, `Err(TimedOut)`, else `Err(errno)` |
+| `s.connect_to_blocking(@to)` | `fn(to: @SocketAddr) -> Result<(), Errno>` | Connect to a `SocketAddr`, IPv4 or IPv6, as long as connect(2) waits; `Err(Inval)` when not the socket's family, else `Err(errno)` |
+| `s.connect_to(@to, timeout_ms)` | `fn(to: @SocketAddr, timeout_ms: i32) -> Result<(), Errno>` | Connect to a `SocketAddr` within `timeout_ms`; `Err(Inval)` when not the socket's family, `Err(TimedOut)`, else `Err(errno)` |
+| `s.start_connect(@to)` | `fn(to: @SocketAddr) -> Result<Connecting, Errno>` | Begin a connect on a non-blocking socket: `Ok(Connected)` or `Ok(InProgress)` (poll for `POLLOUT`, then `connect_result`) |
+| `s.connect_result()` | `fn() -> Result<(), Errno>` | How an `InProgress` connect ended: `Ok(())`, or the errno SO_ERROR holds, e.g. `ConnRefused` |
+| `s.set_blocking()` | `fn() -> Result<(), Errno>` | Clear O_NONBLOCK |
 | `s.send_all(data)` | `fn(data: Span<u8>) -> Result<i64, Errno>` | Send every byte (retries short writes and EINTR) |
 | `s.send_str(s)` | `fn(s: StrView) -> Result<i64, Errno>` | `s.send_all` for text |
 | `s.recv_into(buf, max)` | `fn(buf: @&Vec<u8>, max: i64) -> Result<i64, Errno>` | Append up to `max` bytes; `Ok(0)` at EOF |
 | `s.send(data)` | `fn(data: Span<u8>) -> Result<i64, Errno>` | Alias for `s.send_all(data)` |
 | `s.recv(buf, max)` | `fn(buf: @&Vec<u8>, max: i64) -> Result<i64, Errno>` | Alias for `s.recv_into(buf, max)` |
-| `s.send_to(data, to)` | `fn(data: Span<u8>, to: @SocketAddr) -> Result<i64, Errno>` | Send one UDP datagram to `to`; `Err(Inval)` for an IPv6 address (an AF_INET socket) |
+| `s.send_to(data, to)` | `fn(data: Span<u8>, to: @SocketAddr) -> Result<i64, Errno>` | Send one UDP datagram to `to`, IPv4 or IPv6; `Err(Inval)` when not the socket's family |
 | `s.recv_from(buf, max)` | `fn(buf: @&Vec<u8>, max: i64) -> Result<Datagram, Errno>` | Append one datagram and report its sender; with a receive timeout set, `Err(Again)` when it expires |
 
 **Epoll Operations**:
@@ -4218,6 +4225,39 @@ struct Datagram
 | `epoll_del` | `fn(epfd: i32, fd: i32) -> Result<(), Errno>` | Stop watching fd; `Err(NoEnt)` if not watched |
 | `epoll_mod` | `fn(epfd: i32, fd: i32, events: u32) -> Result<(), Errno>` | Change events; `Err(NoEnt)` if not watched |
 | `epoll_wait_events` | `fn(epfd: i32, events: @&EpollEvent, maxevents: i32, timeout_ms: i32) -> Result<i32, Errno>` | Wait: `Ok(ready fds)`, `Ok(0)` on timeout, `Err(errno)` e.g. `Intr` |
+
+---
+
+### happy_eyeballs
+
+**Module**: `ritzlib.happy_eyeballs`
+
+Happy Eyeballs v2 (RFC 8305) for TCP: a name's addresses are interleaved so
+the families alternate, starting with the first address's family (§4), and
+connects are raced in that order, a new attempt every Connection Attempt
+Delay (250 ms by default, held within 100 ms .. 2 s) or at once when the last
+one fails. The first to connect wins; the others are closed.
+
+```ritz
+import ritzlib.happy_eyeballs { DialError, HappyEyeballs }
+import ritzlib.net { Socket }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.result { Result }
+
+# A socket to whichever of `addrs` answers first within five seconds.
+fn dial(addrs: [SocketAddr]) -> Result<Socket, DialError>
+    HappyEyeballs.new().with_timeout(5000).connect(addrs)
+```
+
+| Item | Signature | Description |
+|------|-----------|-------------|
+| `interleave` | `fn(addrs: [SocketAddr]) -> Vec<SocketAddr>` | The attempt order: families alternate from the first address's; each keeps its order |
+| `clamp_attempt_delay` | `fn(delay_ms: i64) -> i64` | `delay_ms` within `MIN_ATTEMPT_DELAY_MS` (100) .. `MAX_ATTEMPT_DELAY_MS` (2000) |
+| `HappyEyeballs.new()` | `fn() -> HappyEyeballs` | `DEFAULT_ATTEMPT_DELAY_MS` (250), no overall timeout |
+| `he.with_attempt_delay(ms)` | `fn(delay_ms: i64) -> HappyEyeballs` | The Connection Attempt Delay, clamped |
+| `he.with_timeout(ms)` | `fn(timeout_ms: i64) -> HappyEyeballs` | Bound the whole race |
+| `he.connect(addrs)` | `fn(addrs: [SocketAddr]) -> Result<Socket, DialError>` | A blocking socket to the winner; `Err(NoAddresses)`, `Err(TimedOut)`, `Err(Failed(last errno))` or `Err(Poll(errno))` |
+| `e.message()` | `fn() -> StrView` | A `DialError` in words |
 
 ---
 

@@ -9,9 +9,15 @@
 #   fixture: listening on 127.0.0.1:<port>, answering <address>
 #
 # naming the port it got; when it can't bind it says why on stderr and exits
-# 1. The canned zones are example.test and corp.test:
+# 1. It also answers UDP on [::1]:<port> when the host has IPv6 loopback,
+# which a guest reaches at fec0::2:<port>, and then says
+#
+#   fixture: also on [::1]:<port> over UDP
+#
+# The canned zones are example.test and corp.test:
 #
 #   example.test A          <address>, 93.184.216.34 when absent
+#   example.test AAAA       2001:db8::5eed
 #   *.corp.test A           <address>
 #   example.test MX         10 mail.example.test, with the zone's NS in
 #                           AUTHORITY and mail's A in ADDITIONAL
@@ -34,8 +40,8 @@
 
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
-import ritzlib.net { Socket, socket_tcp, socket_udp }
-import ritzlib.net_addr { Ipv4Addr }
+import ritzlib.net { Socket, socket_tcp, socket_udp, socket_udp_for }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
@@ -48,8 +54,8 @@ import dns.name { in_zone }
 import dns.tcp_frame { FrameRead, framer_new, write_frame }
 import dns.text { name_text }
 import dns.types {
-    CLASS_IN, DnsError, Message, Question, TYPE_A, TYPE_MX, TYPE_NS, TYPE_PTR,
-    TYPE_SOA,
+    CLASS_IN, DnsError, Message, Question, TYPE_A, TYPE_AAAA, TYPE_MX, TYPE_NS,
+    TYPE_PTR, TYPE_SOA,
 }
 import dns.wire { parse_dns_message }
 
@@ -65,8 +71,13 @@ const MAX_UDP_PORT: i64 = 65535
 # and a TCP socket may already hold it.
 const BIND_ATTEMPTS: i64 = 16
 
-# The A record the fixture answers with when no address is given.
+# The A record the fixture answers with when no address is given, and the
+# zone's AAAA record, in the documentation prefix (RFC 3849).
 const FIXTURE_A: [4]u8 = [93, 184, 216, 34]
+const FIXTURE_AAAA: [8]u16 = [0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x5eed]
+
+# IPv6 loopback, the address the IPv6 UDP carrier binds.
+const LOOPBACK_V6: [8]u16 = [0, 0, 0, 0, 0, 0, 0, 1]
 
 # The zone's names.
 const ZONE: StrView = "example.test"
@@ -130,10 +141,12 @@ enum BindError
     Tcp(Errno)              # the TCP listener could not bind it
     Busy                    # every kernel-picked port was held over TCP
 
-# The UDP socket and the TCP listener serving one port.
+# The UDP socket and the TCP listener serving one port, and the IPv6 UDP
+# socket on the same port when the host has IPv6 loopback.
 struct Carriers
     udp: Socket
     tcp: Socket
+    udp6: Option<Socket>
     port: i64
 
 # Which carrier a query came over.
@@ -144,6 +157,7 @@ enum Carrier
 # What to answer for one question.
 enum Answer
     A
+    Aaaa
     Mx
     Ptr
     Big
@@ -178,6 +192,8 @@ fn answer_for(name: StrView, qtype: u16, carrier: Carrier) -> Answer
     if name.eq(ZONE) or in_zone(name, CORP_ZONE)
         if qtype == TYPE_A
             return Answer.A
+        if qtype == TYPE_AAAA
+            return Answer.Aaaa
         if qtype == TYPE_MX
             return Answer.Mx
         return Answer.NoData
@@ -286,6 +302,11 @@ fn response(query: [u8], kind: Answer, address: Ipv4Addr) -> Vec<u8>
             match put_answer(@&out, name.as_view(), TYPE_A, @octets)
                 Ok(_) => pass
                 Err(_) => return vec_new<u8>()
+        Answer.Aaaa =>
+            let bytes: [16]u8 = Ipv6Addr.from_segments(FIXTURE_AAAA).to_bytes()
+            match put_answer(@&out, name.as_view(), TYPE_AAAA, @bytes)
+                Ok(_) => pass
+                Err(_) => return vec_new<u8>()
         Answer.Mx =>
             let rdata: Vec<u8> = mx_rdata()
             let ns: Vec<u8> = name_rdata(NS_NAME)
@@ -320,6 +341,7 @@ fn response(query: [u8], kind: Answer, address: Ipv4Addr) -> Vec<u8>
 fn kind_text(kind: Answer) -> StrView
     match kind
         Answer.A => "A"
+        Answer.Aaaa => "AAAA"
         Answer.Mx => "MX"
         Answer.Ptr => "PTR"
         Answer.Big => "BIG"
@@ -475,6 +497,22 @@ fn bind_udp(port: i64) -> Result<Socket, Errno>
             sock.close()
             Err(e)
 
+# A UDP socket bound to [::1]:`port`, waking every UDP_POLL_MS, or the
+# errno that says the host cannot.
+fn bind_udp6(port: i64) -> Result<Socket, Errno>
+    let at: SocketAddr = SocketAddr.new(IpAddr.V6(Ipv6Addr.from_segments(LOOPBACK_V6)), port as u16)
+    var sock: Socket = socket_udp_for(@at)?
+    match sock.bind_to(@at)
+        Ok(_) => pass
+        Err(e) =>
+            sock.close()
+            return Err(e)
+    match sock.set_io_timeout(UDP_POLL_MS)
+        Ok(_) => Ok(sock)
+        Err(e) =>
+            sock.close()
+            Err(e)
+
 # A TCP listener on 127.0.0.1:`port`; its receive timeout bounds accept(2).
 fn bind_tcp(port: i64) -> Result<Socket, Errno>
     var sock: Socket = socket_tcp()?
@@ -506,10 +544,18 @@ fn bind_pair(port: i64) -> Result<Carriers, BindError>
             udp.close()
             return Err(BindError.Udp(e))
     match bind_tcp(bound)
-        Ok(tcp) => Ok(Carriers { udp: udp, tcp: tcp, port: bound })
+        Ok(tcp) => Ok(Carriers { udp: udp, tcp: tcp, udp6: optional_udp6(bound), port: bound })
         Err(e) =>
             udp.close()
             Err(BindError.Tcp(e))
+
+# The IPv6 UDP carrier on `port`, or None on a host without IPv6 loopback
+# or with the port taken there: the IPv4 carriers are the fixture's
+# promise, this one is extra.
+fn optional_udp6(port: i64) -> Option<Socket>
+    match bind_udp6(port)
+        Ok(s) => Some(s)
+        Err(_) => None
 
 # Both carriers on `port`; for ANY_PORT, on the first kernel-picked port TCP
 # can take too.
@@ -564,6 +610,15 @@ pub fn main(args: Span<StrView>) -> i32
             return 1
     let address_text: String = address.to_string()
     print("fixture: listening on 127.0.0.1:{carriers.port}, answering {address_text.as_view()}\n")
+    let udp6: Option<Socket> = carriers.udp6
+    match udp6
+        Some(_) => print("fixture: also on [::1]:{carriers.port} over UDP\n")
+        None => pass
     loop
         serve_udp(@&carriers.udp, address)
+        match udp6
+            Some(s) =>
+                var six: Socket = s
+                serve_udp(@&six, address)
+            None => pass
         serve_tcp(@&carriers.tcp, address)

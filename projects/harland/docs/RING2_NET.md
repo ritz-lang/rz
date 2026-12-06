@@ -75,7 +75,7 @@ The frame path is a direct call between netd's stack and its NIC library (D9). T
 
 The service binary is `/bin/netd`. Its source is `projects/harland/system/src/netd.ritz`, the `[[bin]] netd` target of the Harland system package below. The kernel spawns it on the same path as the driver: `proc_new_child`, `sched_prepare_user` with the ordinary CPL-3 frame (CS `0x23`, SS `0x1B`) and entry arguments the kernel chose, and `proc_start`. It grants the frame object and the address page as `CAP_TYPE_SHM`, and passes those initial handles in the entry arguments.
 
-The kernel writes netd's handles beside its address record, because the frame region's advisory span already holds the driver's `DriverBoot`. Before netd first runs, the kernel maps the address page into it at `DRV_RING_BASE` and writes one `ServiceBoot` (`driver_abi/src/boot.ritz`, magic `NSB1`) at `ADDR_BOOT_OFF` (0x180), past the record and its seqlock word, which are the only bytes `NetPublish` samples. The record holds the frame handle, the address handle and the kernel's TSC rate, `tsc_hz`. Harland has no user clock, and `ShmWait`'s deadline is relative for that reason, so netd times DHCP and ARP with the TSC (CR4.TSD is clear) divided by `tsc_hz / 1000`. netd copies the record once and checks it: the magic, `tsc_hz` of at least 1 MHz, and the address handle's `ShmMap` returning `DRV_RING_BASE`. Then it maps the frame object. Its host-tested loop body is `system/src/netsvc.ritz`.
+The kernel writes netd's handles beside its address record, because the frame region's advisory span already holds the driver's `DriverBoot`. Before netd first runs, the kernel maps the address page into it at `DRV_RING_BASE` and writes one `ServiceBoot` (`driver_abi/src/boot.ritz`, magic `NSB1`) at `ADDR_BOOT_OFF` (0x1C0), past the record and its seqlock word, which are the only bytes `NetPublish` samples. The record holds the frame handle, the address handle and the kernel's TSC rate, `tsc_hz`. Harland has no user clock, and `ShmWait`'s deadline is relative for that reason, so netd times DHCP and ARP with the TSC (CR4.TSD is clear) divided by `tsc_hz / 1000`. netd copies the record once and checks it: the magic, `tsc_hz` of at least 1 MHz, and the address handle's `ShmMap` returning `DRV_RING_BASE`. Then it maps the frame object. Its host-tested loop body is `system/src/netsvc.ritz`.
 
 The kernel restarts `netd` when it exits or faults. Each death first runs the exit-or-fault path in the frame-seat section. That path invalidates the snapshot, closes every attachment, and retires the frame object. The kernel allows three restarts per boot, one after each of the first three deaths, with a doubling backoff before each restart: 250 ms after the first death, 500 ms after the second, and 1 s after the third. Each restart gets a new frame object, a new address page, and an empty attachment list, the same as a first spawn. The fourth death starts no process. The kernel logs that the restart budget is spent, `NetAddr` keeps returning `Errno.NoDev`, and networking stays down until reboot. The count is per boot and does not reset after a long healthy run. A boot that is still within its budget is down only for the backoff and the new process's start.
 
@@ -291,7 +291,7 @@ flowchart TB
 
 Receive accepts version 4. The header length is at least 20 bytes and no greater than the IPv4 total length. That total length, not the Ethernet frame length, is the end of the packet. Padding past it is ignored. The header checksum is checked, and a bad one is dropped. `handle_ipv4_packet` does not check the checksum today and does not bound the packet by total length.
 
-A fragment, the more-fragments bit set or a non-zero fragment offset, is dropped before the protocol is read. This draft does not reassemble.
+An IPv4 fragment, the more-fragments bit set or a non-zero fragment offset, is dropped before the protocol is read. IPv4 is not reassembled; IPv6 is (below).
 
 While the address record is unconfigured, the only admitted packet is the DHCP bootstrap in the UDP section: UDP from port 67 to port 68 whose transaction matches. Once configured, the destination is our address or a broadcast. Other destinations are dropped. Today every well-formed IPv4 packet is demuxed, with no destination check.
 
@@ -398,10 +398,30 @@ The service stores only the options the ACK contains. A missing router leaves th
 
 An `0x86DD` frame goes to `netstack/src/ipv6.ritz`'s `ipv6_chain`, which
 walks past the extension headers and hands on the upper layer by next
-header. UDP (17) goes to `udp6_parse`. ICMPv6 (58) is first tried as
-Neighbor/Router Discovery (`ndp_parse`) and fed to the neighbour cache;
-an echo request or reply then goes to `icmpv6_parse`. Any other upper
-layer, a fragment, and an ESP payload are dropped and counted.
+header. UDP (17) goes to `udp6_parse`, TCP (6) to the connection table
+(docs/TCP.md). ICMPv6 (58) is first tried as Neighbor/Router Discovery
+(`ndp_parse`) and fed to the neighbour cache and SLAAC; an echo request
+or reply, or an error, then goes to `icmpv6_parse`. Any other upper layer
+and an ESP payload are dropped and counted.
+
+A fragment joins its datagram in `netstack/src/ipv6_frag.ritz`'s fixed
+table (RFC 8200 section 4.5, RFC 5722 overlaps dropped, a 60-second
+timer). A completed datagram is rebuilt as one packet, its fragment's
+next header in a fresh fixed header, and walked again, so it reaches UDP,
+TCP or ICMPv6 like any other packet. A non-final fragment whose length is
+not a multiple of eight is answered with a Parameter Problem.
+
+netd sends the ICMPv6 errors RFC 4443 asks of a host: Port Unreachable
+for a UDP datagram no attachment serves, and Parameter Problem for a
+chain `ipv6_chain` rejects with a pointer (an unrecognised next header,
+a bad extension header or option). It sends none for a packet that was
+itself an ICMPv6 error, came from an unspecified or multicast source, or
+went to a multicast group (except an option that asks for one), and at
+most `ICMPV6_ERROR_RATE` (10) a second. A received Packet Too Big about a
+packet netd sent lowers that destination's path MTU (RFC 8201, never
+under 1280, for ten minutes): TCP connections to it shrink their segments
+and resend, a new connection's MSS fits it, and a UDP send over it fails
+to its sender, since netd does not fragment what it sends.
 
 The IPv6 UDP checksum is mandatory (RFC 8200 section 8.1): it covers a
 pseudo-header of the source and destination addresses, the payload
@@ -427,9 +447,33 @@ to its solicited-node group, which resolves the next hop's MAC and, by
 its Source Link-Layer Address option, tells the next hop this host's
 (RFC 4861 section 7.2.3). The user network needs that second half -- it
 holds the reply in its NDP table until it learns the guest's MAC -- so
-the echo follows the solicitation. The QEMU fixture puts the guest at
-`fec0::15`, the gateway at `fec0::2` and the DNS server at `fec0::3` on
-the `fec0::/64` link; SLAAC (#5373) will replace that static source.
+the echo follows the solicitation. The QEMU fixture's router is `fe80::2`
+behind that MAC, advertising the `fec0::/64` link with the gateway at
+`fec0::2` and the DNS server at `fec0::3`.
+
+## IPv6 address configuration
+
+netd turns IPv6 on (`NetSvc.set_ipv6`) and configures it with
+`netstack/src/slaac.ritz` (RFC 4862). Link up forms the link-local
+address from an RFC 7217 stable identifier, keyed by a secret drawn from
+netd's seed (stable for the boot: netd has no store to keep one across
+boots), and probes it at once: DAD's Neighbor Solicitation from `::` to
+its solicited-node group. A router solicitation follows within a random
+second, up to three four seconds apart, from the link-local address once
+its DAD has finished. Each autonomous /64 a router advertisement carries
+forms one more address, probed the same way; a tentative address is
+never a source and is not answered for, and a Neighbor Advertisement for
+it, or another host's probe, disables it. The lifetimes deprecate and
+expire addresses, and netd's park wakes for them. Each IPv6 send takes
+its source by RFC 6724 among the usable addresses
+(`Slaac.pick_source`); with none, the send fails.
+
+The advertisement's RDNSS and DNSSL options (RFC 8106) are netd's IPv6
+DNS lease, kept until their lifetimes end. The address record carries it
+beside the DHCP lease: `address6` (the preferred global address),
+`dns6_count` servers of `dns6`, and the DNSSL names in `search` when
+DHCP named none. `/sys/net/eth0/addr6` lists the usable addresses and
+`/sys/net/eth0/dns6` the RDNSS servers, one per line in RFC 5952 form.
 
 ## ICMPv6 echo over the app exchange
 

@@ -160,6 +160,10 @@ def run(cmd):
             "rtt min/avg/max = 0.512/0.613/0.714 ms",
         ], 0
     # /sys/net, served by netd through the kernel's service mount (#5097).
+    if argv == ["cat", "/sys/net/eth0/addr6"]:
+        return ["fe80::5c3d:730a:251a:56a7", "fec0::375a:8941:c03c:4a56"], 0
+    if argv == ["sleep", "1"]:
+        return [], 0
     if argv == ["cat", "/sys/net/eth0/rx_packets"]:
         return [str(rx[0])], 0
     if argv == ["cat", "/sys/net/eth0/mac"]:
@@ -182,7 +186,8 @@ def run(cmd):
         # opens, net included.
         return ["boot", "cpu", "irq", "klog", "mem", "net", "pci", "proc"], 0
     if argv == ["ls", "-1", "/sys/net/eth0"]:
-        return ["addr", "drops", "mac", "rx_bytes", "rx_packets", "tx_bytes", "tx_packets"], 0
+        return ["addr", "addr6", "dns6", "drops", "mac", "rx_bytes", "rx_packets",
+                "tx_bytes", "tx_packets"], 0
     if argv[:2] == ["udp-send", "10.0.2.2"]:
         u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         u.sendto(argv[3].encode(), ("127.0.0.1", int(argv[2])))
@@ -1801,6 +1806,7 @@ def test_vtd_shell_net_session_passes(tree):
         1
     ].split("=====")[0]
     assert "PASS: `ping -c 3 10.0.2.2`" in shell
+    assert "PASS: `cat /sys/net/eth0/addr6`" in shell
     assert "PASS: `ping -6 -c 3 fec0::2`" in shell
     assert "PASS: the host listener on" in shell and "got one datagram `hello`" in shell
     # The supported inbound path (AGAST #5447): the host's datagram crosses

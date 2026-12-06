@@ -468,8 +468,22 @@ with host `curl` through QEMU's `hostfwd`, 50 requests at a time.
 
 ## 7. Out of scope
 
-IPv6, TCP Fast Open, ECN negotiation and marking (ECE/CWR are carried as
+TCP Fast Open, ECN negotiation and marking (ECE/CWR are carried as
 header bits and otherwise ignored), CUBIC and BBR are later work.
+
+**IPv6** runs the same core. A connection's addresses are
+`ritzlib.net_addr.IpAddr`, so one table holds both families and an IPv4
+tuple never matches an IPv6 one. `segment.ritz`'s `_v6` functions verify
+and fill the checksum over the RFC 8200 section 8.1 pseudo-header and
+frame a segment in a 40-byte IPv6 header with no extension headers. netd
+advertises an MSS of the MTU less 60 (never under 1220), accepts an IPv6
+segment to any of its IPv6 addresses, and sends to the neighbour cache's
+MAC for the peer. An `APP_CONNECT` to an IPv6 address opens from the
+source address chosen for it; a listener takes SYNs of both families, and
+one whose `APP_LISTEN` named an IPv6 address needs no DHCP lease.
+`EV_CONNECTED` and `EV_ACCEPTED` carry the peer's address. An ICMPv6
+Packet Too Big lowers the MSS through `on_frag_needed`, which subtracts
+the family's header.
 
 **Congestion control** is NewReno (`netstack/src/tcp/congestion.ritz`):
 RFC 6928's initial window (ten segments, at most 14600 bytes; the 4 MiB

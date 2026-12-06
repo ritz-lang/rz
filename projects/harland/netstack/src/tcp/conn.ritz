@@ -49,8 +49,10 @@ import netstack.tcp.segment {
 }
 import netstack.tcp.sack { SeqRanges }
 import netstack.ipv4 { IPV4_HEADER_MIN }
+import netstack.ipv6 { IPV6_HEADER_LEN }
 import netstack.tcp.rto { RtoEstimator, Handshake, RFC_MIN_RTO_MS, MAX_RTO_MS }
 import netstack.tcp.congestion { Congestion, NewReno, SendState, LossAction, Timeout }
+import ritzlib.net_addr { IpAddr }
 import ritzlib.span { span_from_ptr }
 
 # ---------------------------------------------------------------------------
@@ -136,6 +138,7 @@ pub const KEEPALIVE_INT_MS: u64 = 75000      # between probes
 pub const KEEPALIVE_PROBES: i64 = 9          # unanswered probes before the drop
 
 pub const MIN_MSS: u16 = 536             # IPv4's required minimum, the PMTU floor
+pub const MIN_MSS_V6: u16 = 1220         # IPv6's 1280-byte minimum link MTU less 60
 
 # Two NOPs plus the 10-byte timestamps option. The peer MSS counts payload
 # only; these bytes share the IP datagram.
@@ -617,9 +620,9 @@ pub struct Conn
     window_previewed: bool           # a scaled ACK already told the peer the cap
     rx_window_cap: i64               # bytes the app's event ring can still take
 
-    local_ip: u32
+    local_ip: IpAddr                 # either family; both ends share it
     local_port: u16
-    remote_ip: u32
+    remote_ip: IpAddr
     remote_port: u16
 
     iss: u32
@@ -672,8 +675,8 @@ impl Conn
     # A connection that will actively open to `remote`. It starts Closed;
     # on_app(Connect) emits the SYN from `iss`.
     pub fn new_active(
-        local_ip: u32, local_port: u16,
-        remote_ip: u32, remote_port: u16,
+        local_ip: IpAddr, local_port: u16,
+        remote_ip: IpAddr, remote_port: u16,
         iss: u32, handle: u32
     ) -> Conn
         var c = Conn {
@@ -736,8 +739,8 @@ impl Conn
     # its window at zero until the app accepts (hold_window_until_accept);
     # the core alone lets the peer send, as RFC 9293 expects.
     pub fn new_passive(
-        local_ip: u32, local_port: u16,
-        remote_ip: u32, remote_port: u16,
+        local_ip: IpAddr, local_port: u16,
+        remote_ip: IpAddr, remote_port: u16,
         iss: u32, handle: u32
     ) -> Conn
         var c = Conn.new_active(local_ip, local_port, remote_ip, remote_port, iss, handle)
@@ -1073,22 +1076,30 @@ impl Conn
         self.add_options(@&a, now_ms)
         a
 
-    # An ICMP Fragmentation Needed for a datagram we sent: the next hop's
-    # MTU is `next_hop_mtu`. Lower the segment size to fit it, never below
-    # MIN_MSS, then resend the oldest unacknowledged bytes at the new size.
-    # IPv4 sets DF, so nothing fragments and the drop is the only feedback.
+    # An ICMP Fragmentation Needed (or ICMPv6 Packet Too Big) for a
+    # datagram we sent: the next hop's MTU is `next_hop_mtu`. Lower the
+    # segment size to fit it after the family's IP and TCP headers, never
+    # below the family's floor (MIN_MSS, MIN_MSS_V6), then resend the
+    # oldest unacknowledged bytes at the new size. IPv4 sets DF and IPv6
+    # routers never fragment, so the drop is the only feedback.
     pub fn on_frag_needed(self: @&Conn, next_hop_mtu: u32, now_ms: u64) -> Actions
         var a = no_actions()
         self.recv.begin_call()
         match self.state
             Closed | Listen | SynSent | SynReceived | TimeWait => return a
             _ => pass
-        let headers: u32 = (IPV4_HEADER_MIN + TCP_HEADER_MIN) as u32
+        let ip_header: i64 = match self.remote_ip
+            V4(_) => IPV4_HEADER_MIN
+            V6(_) => IPV6_HEADER_LEN
+        let floor: u16 = match self.remote_ip
+            V4(_) => MIN_MSS
+            V6(_) => MIN_MSS_V6
+        let headers: u32 = (ip_header + TCP_HEADER_MIN) as u32
         if next_hop_mtu <= headers
             return a
         var fit = next_hop_mtu - headers
-        if fit < MIN_MSS as u32
-            fit = MIN_MSS as u32
+        if fit < floor as u32
+            fit = floor as u32
         if fit >= self.mss as u32
             return a                     # the peer already asked for less
         self.mss = fit as u16

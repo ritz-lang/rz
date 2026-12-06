@@ -111,6 +111,9 @@ PING_REPLY_RE = re.compile(r"^9 bytes from 10\.0\.2\.2: icmp_seq=[1-3] time=\d+\
 # fec0::2 on its fec0::/64 user-mode network.
 PING6_REPLY_RE = re.compile(r"^8 bytes from fec0::2: icmp_seq=[1-3] time=\d+\.\d{3} ms$")
 PING_LOSS = "3 packets transmitted, 3 received, 0% packet loss"
+# How many times the net session reads /sys/net/eth0/addr6, a second apart,
+# waiting for SLAAC's global address.
+ADDR6_POLLS = 15
 PING_RTT_RE = re.compile(r"^rtt min/avg/max = \d+\.\d{3}/\d+\.\d{3}/\d+\.\d{3} ms$")
 # A MAC as /sys/net/eth0/mac prints it.
 MAC_RE = re.compile(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
@@ -727,8 +730,28 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
                  "`ping -c 3 10.0.2.2`: three echoes through netd, the "
                  "3/3/0%-loss and rtt lines, and exit 0", out)
 
+    # IPv6 address configuration: netd forms its link-local address, solicits
+    # slirp's router and forms a fec0::/64 address from the advertisement
+    # (SLAAC with DAD). The RS delay and two DAD timers take a few seconds
+    # after link up, so the listing is polled. slirp's advertisement carries
+    # no RDNSS option, so /sys/net/eth0/dns6 is host-tested only
+    # (test_netsvc.ritz).
+    addr6: list[str] = []
+    for _ in range(ADDR6_POLLS):
+        con.type_line("cat /sys/net/eth0/addr6")
+        out = con.expect(PROMPT, timeout)
+        addr6 = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
+        if any(line.startswith("fec0::") for line in addr6):
+            break
+        con.type_line("sleep 1")
+        con.expect(PROMPT, timeout)
+    fails += _ok(any(line.startswith("fe80::") for line in addr6)
+                 and any(line.startswith("fec0::") for line in addr6),
+                 "`cat /sys/net/eth0/addr6`: a link-local address and a fec0::/64 "
+                 "address SLAAC formed from slirp's router advertisement", out)
+
     # IPv6: the same path over ICMPv6 to slirp's gateway fec0::2 (AGAST
-    # #5392). netd stamps the source address (fec0::15) and answers.
+    # #5392), from the SLAAC address.
     con.type_line("ping -6 -c 3 fec0::2 ; echo $?")
     out = con.expect(PROMPT, timeout)
     pinged6 = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
@@ -795,7 +818,7 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     con.type_line("ls -1 /sys/net/eth0")
     out = con.expect(PROMPT, timeout)
     entries = _entries(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
-    fails += _ok(entries == {"addr", "mac", "rx_packets", "tx_packets", "rx_bytes", "tx_bytes", "drops"},
+    fails += _ok(entries == {"addr", "addr6", "dns6", "mac", "rx_packets", "tx_packets", "rx_bytes", "tx_bytes", "drops"},
                  "`ls -1 /sys/net/eth0` lists the interface's files", out)
     # The parent lists the service's prefix (AGAST #5439): /sys/net is a
     # child of /sys that opens, so a listing of /sys must name it, and only

@@ -1,0 +1,260 @@
+# ritzlib.net over IPv6: sockets of an address's family, bind_to,
+# connect_to, send_to and recv_from on ::1, and the non-blocking connect
+# (start_connect, connect_result) Happy Eyeballs races with.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { PollFd, POLLOUT, poll }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net {
+    Connecting, Socket, socket_tcp, socket_tcp_for, socket_tcp_nonblock_for,
+    socket_udp_for,
+}
+import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr }
+
+const LOOPBACK_V6: [8]u16 = [0, 0, 0, 0, 0, 0, 0, 1]
+const POLL_MS: i32 = 2000
+
+# [::1]:`port`.
+fn v6_loopback(port: u16) -> SocketAddr
+    SocketAddr.new(IpAddr.V6(Ipv6Addr.from_segments(LOOPBACK_V6)), port)
+
+# 127.0.0.1:`port`.
+fn v4_loopback(port: u16) -> SocketAddr
+    SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([127, 0, 0, 1])), port)
+
+# A TCP listener on `at` (port 0: the kernel picks one).
+fn listen_on(at: @SocketAddr) -> Result<Socket, Errno>
+    var sock: Socket = socket_tcp_for(at)?
+    sock.bind_to(at)?
+    sock.listen(4)?
+    Ok(sock)
+
+# The port `sock` is bound to; 0 when getsockname fails, which no test
+# connects to.
+fn port_of(sock: @Socket) -> u16
+    sock.local_port().unwrap_or(0) as u16
+
+# A port nothing listens on: one the kernel gave a listener just closed.
+fn closed_port(at: @SocketAddr) -> Result<u16, Errno>
+    var sock: Socket = listen_on(at)?
+    let port: u16 = port_of(@sock)
+    sock.close()?
+    Ok(port)
+
+[[test]]
+fn test_net_v6_tcp_connect_to_reaches_a_v6_listener() -> i32
+    var listener: Socket = match listen_on(@v6_loopback(0))
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a listener on [::1]"
+            return 1
+    let to: SocketAddr = v6_loopback(port_of(@listener))
+    var client: Socket = match socket_tcp_for(@to)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "an IPv6 TCP socket"
+            return 1
+    assert client.connect_to(@to, POLL_MS).is_ok(), "connect_to [::1] within the timeout"
+    match listener.accept()
+        Ok(peer) =>
+            var conn: Socket = peer
+            assert conn.send_str("hi").is_ok(), "the accepted socket writes"
+            conn.close()
+        Err(_) =>
+            assert false, "the listener accepts the connection"
+    var buf: Vec<u8> = vec_new<u8>()
+    match client.recv(@&buf, 16)
+        Ok(n) =>
+            assert n == 2
+        Err(_) =>
+            assert false, "the client reads what the server wrote"
+    assert buf.as_view().eq("hi"), "the bytes the server wrote"
+    client.close()
+    listener.close()
+    0
+
+[[test]]
+fn test_net_v6_connect_to_blocking_reaches_a_v6_listener() -> i32
+    var listener: Socket = match listen_on(@v6_loopback(0))
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a listener on [::1]"
+            return 1
+    let to: SocketAddr = v6_loopback(port_of(@listener))
+    var client: Socket = match socket_tcp_for(@to)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "an IPv6 TCP socket"
+            return 1
+    assert client.connect_to_blocking(@to).is_ok(), "connect_to_blocking [::1]"
+    client.close()
+    listener.close()
+    0
+
+[[test]]
+fn test_net_v6_refused_port_is_conn_refused() -> i32
+    let to: SocketAddr = match closed_port(@v6_loopback(0))
+        Ok(port) => v6_loopback(port)
+        Err(_) =>
+            assert false, "a port nothing listens on"
+            return 1
+    var client: Socket = match socket_tcp_for(@to)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "an IPv6 TCP socket"
+            return 1
+    match client.connect_to_blocking(@to)
+        Ok(_) =>
+            assert false, "nothing listens there"
+        Err(e) =>
+            assert is_refused(e), "the connect was refused"
+    client.close()
+    0
+
+[[test]]
+fn test_net_v6_family_mismatch_is_inval() -> i32
+    var v4: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) =>
+            assert false, "an IPv4 TCP socket"
+            return 1
+    let v6_peer: SocketAddr = v6_loopback(9)
+    match v4.connect_to_blocking(@v6_peer)
+        Ok(_) =>
+            assert false, "an AF_INET socket cannot reach [::1]"
+        Err(e) =>
+            assert is_inval(e), "Err(Inval)"
+    match v4.bind_to(@v6_peer)
+        Ok(_) =>
+            assert false, "an AF_INET socket cannot bind [::1]"
+        Err(e) =>
+            assert is_inval(e), "Err(Inval)"
+    v4.close()
+    0
+
+[[test]]
+fn test_net_v6_udp_round_trip_reports_the_v6_sender() -> i32
+    let any: SocketAddr = v6_loopback(0)
+    var sock: Socket = match socket_udp_for(@any)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "an IPv6 UDP socket"
+            return 1
+    assert sock.bind_to(@any).is_ok(), "bind_to [::1]:0"
+    assert sock.set_io_timeout(1000).is_ok(), "a receive timeout"
+    let port: u16 = port_of(@sock)
+    let to: SocketAddr = v6_loopback(port)
+    match sock.send_to("ping", @to)
+        Ok(n) =>
+            assert n == 4
+        Err(_) =>
+            assert false, "send_to [::1]"
+    var buf: Vec<u8> = vec_new<u8>()
+    match sock.recv_from(@&buf, 64)
+        Ok(d) =>
+            assert d.len() == 4
+            assert buf.as_view().eq("ping"), "the datagram's bytes"
+            let from: SocketAddr = d.from()
+            assert from.equals(@to), "the sender is [::1] on the bound port"
+        Err(_) =>
+            assert false, "recv_from gets the datagram"
+    sock.close()
+    0
+
+[[test]]
+fn test_net_v4_udp_round_trip_still_reports_the_v4_sender() -> i32
+    let any: SocketAddr = v4_loopback(0)
+    var sock: Socket = match socket_udp_for(@any)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "an IPv4 UDP socket"
+            return 1
+    assert sock.bind_to(@any).is_ok(), "bind_to 127.0.0.1:0"
+    assert sock.set_io_timeout(1000).is_ok(), "a receive timeout"
+    let to: SocketAddr = v4_loopback(port_of(@sock))
+    assert sock.send_to("v4", @to).is_ok(), "send_to 127.0.0.1"
+    var buf: Vec<u8> = vec_new<u8>()
+    match sock.recv_from(@&buf, 64)
+        Ok(d) =>
+            let from: SocketAddr = d.from()
+            assert from.equals(@to), "the sender is 127.0.0.1 on the bound port"
+        Err(_) =>
+            assert false, "recv_from gets the datagram"
+    sock.close()
+    0
+
+fn is_refused(e: Errno) -> bool
+    match e
+        ConnRefused => true
+        _ => false
+
+fn is_inval(e: Errno) -> bool
+    match e
+        Inval => true
+        _ => false
+
+# Poll `sock` for the end of its connect; true when poll reported it.
+fn connect_settled(sock: @Socket) -> bool
+    var fds: [1]PollFd
+    fds[0] = PollFd { fd: sock.raw(), events: POLLOUT, revents: 0 }
+    match poll(span_from_ptr<PollFd>(@fds[0], 1), POLL_MS)
+        Ok(n) => n == 1
+        Err(_) => false
+
+[[test]]
+fn test_net_v6_start_connect_then_connect_result_connects() -> i32
+    var listener: Socket = match listen_on(@v6_loopback(0))
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a listener on [::1]"
+            return 1
+    let to: SocketAddr = v6_loopback(port_of(@listener))
+    var client: Socket = match socket_tcp_nonblock_for(@to)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a non-blocking IPv6 TCP socket"
+            return 1
+    match client.start_connect(@to)
+        Ok(state) =>
+            match state
+                Connecting.Connected => pass
+                Connecting.InProgress =>
+                    assert connect_settled(@client), "the connect settles"
+                    assert client.connect_result().is_ok(), "SO_ERROR is clear"
+        Err(_) =>
+            assert false, "start_connect begins the connect"
+    assert client.set_blocking().is_ok(), "the socket blocks again"
+    client.close()
+    listener.close()
+    0
+
+[[test]]
+fn test_net_start_connect_to_a_closed_port_reports_conn_refused() -> i32
+    let to: SocketAddr = match closed_port(@v4_loopback(0))
+        Ok(port) => v4_loopback(port)
+        Err(_) =>
+            assert false, "a port nothing listens on"
+            return 1
+    var client: Socket = match socket_tcp_nonblock_for(@to)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a non-blocking IPv4 TCP socket"
+            return 1
+    match client.start_connect(@to)
+        Ok(state) =>
+            match state
+                Connecting.Connected =>
+                    assert false, "nothing listens there"
+                Connecting.InProgress =>
+                    assert connect_settled(@client), "the refusal arrives"
+                    match client.connect_result()
+                        Ok(_) =>
+                            assert false, "the connect was refused"
+                        Err(e) =>
+                            assert is_refused(e), "the connect was refused"
+        Err(e) =>
+            assert is_refused(e), "the connect was refused"
+    client.close()
+    0

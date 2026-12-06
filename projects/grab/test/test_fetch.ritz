@@ -255,7 +255,6 @@ fn test_exit_code_maps_every_failure() -> i32
     assert code_of(FetchError.BadRedirect(string_from("x"))) == 8, "bad Location is protocol"
     let missing = FetchError.Unresolved { host: string_from("h"), why: LookupError.NotFound }
     assert code_of(missing) == 6, "a name is resolve"
-    assert code_of(FetchError.UnsupportedAddress) == 7, "IPv6 is connect"
     let refused = code_of(FetchError.Connect(StreamError.Failed(Errno.ConnRefused)))
     assert refused == 7, "refused is connect"
     assert code_of(FetchError.Protocol(HttpError.BadStatusLine)) == 8, "HTTP parse is protocol"
@@ -321,6 +320,10 @@ fn lookup_only_v6(name: StrView) -> Result<Vec<IpAddr>, LookupError>
     out.push(IpAddr.parse(NAMED_V6).unwrap())
     Ok(out)
 
+# A lookup that answers with no address at all.
+fn lookup_empty(name: StrView) -> Result<Vec<IpAddr>, LookupError>
+    Ok(vec_new<IpAddr>())
+
 fn lookup_no_capability(name: StrView) -> Result<Vec<IpAddr>, LookupError>
     Err(LookupError.Resolve(ResolveError.NoResolver))
 
@@ -331,14 +334,29 @@ fn lookup_timing_out(name: StrView) -> Result<Vec<IpAddr>, LookupError>
 fn lookup_never(name: StrView) -> Result<Vec<IpAddr>, LookupError>
     Err(LookupError.Resolve(ResolveError.Malformed))
 
-# A 200 "ok" from files.test's IPv4 address on port 80; a refused connect
-# from anywhere else.
+fn canned_ok() -> CannedStream
+    let reply = bytes_of("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    CannedStream { input: reply, pos: 0 }
+
+# A 200 "ok" when files.test's IPv4 address on port 80 is among the
+# endpoint's addresses; a refused connect otherwise.
 fn dial_files_test(at: @Endpoint) -> Result<CannedStream, StreamError>
     let want: SocketAddr = SocketAddr.new(IpAddr.parse(NAMED_V4).unwrap(), 80)
-    if not at.addr.equals(@want)
+    for addr in at.addrs
+        if addr.equals(@want)
+            return Ok(canned_ok())
+    Err(StreamError.Failed(Errno.ConnRefused))
+
+# A 200 "ok" only when the endpoint is exactly files.test's AAAA then its A,
+# both on port 80: every address the lookup gave, in its order.
+fn dial_wants_both_families(at: @Endpoint) -> Result<CannedStream, StreamError>
+    let v6: SocketAddr = SocketAddr.new(IpAddr.parse(NAMED_V6).unwrap(), 80)
+    let v4: SocketAddr = SocketAddr.new(IpAddr.parse(NAMED_V4).unwrap(), 80)
+    if at.addrs.len != 2
+        return Err(StreamError.Failed(Errno.Inval))
+    if not at.addrs[0].equals(@v6) or not at.addrs[1].equals(@v4)
         return Err(StreamError.Failed(Errno.ConnRefused))
-    let reply = bytes_of("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-    Ok(CannedStream { input: reply, pos: 0 })
+    Ok(canned_ok())
 
 # The failure `fetch` of `url` under `lookup` ended with; the test fails
 # when the fetch succeeds.
@@ -408,12 +426,34 @@ fn test_fetch_reports_a_lookup_timeout() -> i32
     0
 
 [[test]]
-fn test_fetch_refuses_a_name_with_only_an_ipv6_address() -> i32
+fn test_fetch_hands_the_dial_every_address_in_lookup_order() -> i32
+    let opts = default_opts()
+    let got = fetch<CannedStream>(
+        "http://files.test/", @opts, dial_wants_both_families, lookup_files_test
+    )
+    match got
+        Ok(fetched) =>
+            assert fetched.status == 200, "the dial saw AAAA then A"
+        Err(why) =>
+            eprint("{why.describe().as_view()}\n")
+            assert false, "the endpoint carries both families"
+    0
+
+[[test]]
+fn test_fetch_dials_a_name_with_only_an_ipv6_address() -> i32
     match unresolved("http://files.test/", lookup_only_v6)
-        FetchError.UnsupportedAddress => pass
+        FetchError.Connect(_) => pass
         _ =>
-            assert false, "an AAAA-only host has no IPv4 transport"
+            assert false, "an AAAA-only host is dialled, not refused"
             pass
+    0
+
+[[test]]
+fn test_fetch_reports_a_lookup_with_no_address() -> i32
+    let failure: FetchError = unresolved("http://files.test/", lookup_empty)
+    assert unresolved_for(@failure, "files.test"), "the name is reported"
+    let text: String = failure.describe()
+    assert text.contains("no address"), "says it has no address"
     0
 
 [[test]]
@@ -433,17 +473,17 @@ fn test_fetch_refuses_another_scheme() -> i32
     0
 
 [[test]]
-fn test_fetch_refuses_ipv6_before_connect() -> i32
+fn test_fetch_connects_to_an_ipv6_literal() -> i32
     let opts = default_opts()
-    match fetch<TcpStream>("http://[::1]/", @opts, dial_tcp, lookup_never)
+    match fetch<TcpStream>("http://[::1]:1/", @opts, dial_tcp, lookup_never)
         Err(why) =>
             match why
-                FetchError.UnsupportedAddress => pass
+                FetchError.Connect(_) => pass
                 _ =>
-                    assert false, "IPv6 has no transport yet"
+                    assert false, "the [::1] connect is tried and refused"
                     pass
         Ok(_) =>
-            assert false, "IPv6 is not fetched"
+            assert false, "nothing listens on [::1]:1"
             pass
     0
 

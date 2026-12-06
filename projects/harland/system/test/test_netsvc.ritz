@@ -22,21 +22,25 @@ import netstack.ipv4 { IPV4_HEADER_MIN, IPV4_BROADCAST }
 import netstack.udp { UDP_HEADER_LEN, udp_frame_write, udp6_frame_write, udp6_header_write, udp6_parse }
 import netstack.icmp { icmp_echo_request_write, icmp_echo_reply_write }
 import netstack.icmpv6 {
-    ICMPV6_MIN_MSG, Icmpv6Kind, Icmpv6Message, icmpv6_echo_request_write,
-    icmpv6_echo_reply_write, icmpv6_parse, icmpv6_checksum_valid,
+    ICMPV6_MIN_MSG, Icmpv6Kind, Icmpv6Message, UnreachableCode, ParameterProblemCode,
+    icmpv6_echo_request_write, icmpv6_echo_reply_write, icmpv6_parse, icmpv6_write,
+    icmpv6_checksum_valid,
 }
 import netstack.ipv4 { IpProto, ipv4_frame_write }
 import netstack.tcp.segment {
     Segment, TCP_SYN, TCP_ACK, TCP_RST, TCP_PSH, TCP_FIN,
-    seq_add, seq_diff, seq_ge, parse, tcp_frame_write,
+    seq_add, seq_diff, seq_ge, parse, parse_v6, tcp_frame_write, tcp6_frame_write,
 }
 import netstack.tcp.conn { DELAYED_ACK_MS, TIME_WAIT_MS, APP_ECONNRESET, APP_ECONNREFUSED, MAX_REPLIES }
 import netstack.tcp.rto { INITIAL_RTO_MS }
 import netstack.tcp.table { MAX_CONN, MAX_HALF_OPEN }
 import netstack.ipv6 { Ipv6Chain, NextHeader, IPV6_HEADER_LEN, ipv6_header_write, ipv6_chain }
-import netstack.ndp { NDP_HOP_LIMIT, NdpMessage, NdpOption, ndp_parse }
-import netstack.neighbor { ns_write }
-import netstack.mcast { ALL_NODES, solicited_node, multicast_mac }
+import netstack.ndp {
+    NDP_HOP_LIMIT, NdpMessage, NdpOption, NdpOptions, PrefixInformation, PrefixFlags,
+    RouterFlags, RouterPreference, RdnsOption, ndp_parse, ndp_write,
+}
+import netstack.neighbor { NaFlags, ns_write, na_write }
+import netstack.mcast { ALL_NODES, ALL_ROUTERS, solicited_node, multicast_mac }
 import ritzlib.net_addr { Ipv6Addr }
 import netstack.arp { ARP_RETRY_INTERVAL_MS, ARP_RETRY_LIMIT }
 import netstack.dhcp { DHCP_MAGIC, DhcpState }
@@ -45,6 +49,7 @@ import system.netsvc {
     RX_FLUSHES, TX_KICK_BATCH, BULK_BYTES, bulk_seen, PassPhases, pass_phases_new,
     STREAM_NOTIFY, g_app_ping,
     OWED_RETRY_MS, OWED_CAP, TCP_BACKLOG, TCP_RCV_CAP, addr_record,
+    ICMPV6_ERROR_RATE, ICMPV6_ERROR_WINDOW_MS, PMTU_AGE_MS, IPV6_MIN_MTU,
 }
 import net_abi.app {
     AppDesc, AppAddr, app_addr_none, app_addr_v4, app_addr_v6, APP_ADDR_V4,
@@ -292,6 +297,11 @@ fn bound(now: u64) -> @&NetSvc<LoopNic>
 
 fn bound_tx(now: u64, tx_limit: u32) -> @&NetSvc<LoopNic>
     let svc = started_tx(now, tx_limit)
+    dhcp_bind(svc, now)
+    svc
+
+# Offer, request, ack at `now`; the wire drained and the publish taken.
+fn dhcp_bind(svc: @&NetSvc<LoopNic>, now: u64)
     drv_take_all()
     drv_dhcp(2, 3600)
     svc.service(now)
@@ -300,7 +310,6 @@ fn bound_tx(now: u64, tx_limit: u32) -> @&NetSvc<LoopNic>
     svc.service(now)
     drv_take_all()
     svc.take_publish_due()
-    svc
 
 fn sample() -> AddrSample
     addr_sample(page())
@@ -2040,7 +2049,8 @@ fn test_sys_net_lists_the_interface_the_arp_table_sockets_and_tcp() -> i32
     let out = sys_out()
     if not is_listing(svc.sys_list("/sys/net", out, 0), "eth0/\narp\nsockets\ntcp\n")
         return 1
-    if not is_listing(svc.sys_list("/sys/net/eth0", out, 0), "addr\nmac\nrx_packets\ntx_packets\nrx_bytes\ntx_bytes\ndrops\n")
+    let files: StrView = "addr\naddr6\ndns6\nmac\nrx_packets\ntx_packets\nrx_bytes\ntx_bytes\ndrops\n"
+    if not is_listing(svc.sys_list("/sys/net/eth0", out, 0), files)
         return 2
     if not is_dir(svc.sys_get("/sys/net", out, 0))
         return 3
@@ -2186,12 +2196,552 @@ fn test_sys_net_sockets_lists_bound_endpoints() -> i32
     0
 
 # ---------------------------------------------------------------------------
+# IPv6 address configuration: SLAAC from QEMU slirp's router advertisement
+# ---------------------------------------------------------------------------
+
+# slirp's router: fe80::2 behind the host MAC, advertising fec0::/64 and
+# the DNS server fec0::3.
+fn router_v6() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFE80, 0, 0, 0, 0, 0, 0, 2])
+
+fn slirp_prefix() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 0])
+
+fn slirp_dns_v6() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 3])
+
+# When bound_v6()'s link-local DAD and three router solicitations are over,
+# its advertisement has formed a preferred global address and the record
+# carries it: the v6 tests start here.
+const V6_AT: u64 = 11000
+const RA_AT: u64 = 9500
+
+# A router advertisement for slirp_prefix() (valid and preferred for
+# `lifetime` seconds) and RDNSS slirp_dns_v6() (also for `lifetime`) from
+# router_v6() to all-nodes, on the RX ring.
+fn drv_ra(lifetime: u32) -> bool
+    var options = NdpOptions.new()
+    let prefix = PrefixInformation {
+        prefix: slirp_prefix(),
+        prefix_len: 64,
+        flags: PrefixFlags { on_link: true, autonomous: true },
+        valid_lifetime: lifetime,
+        preferred_lifetime: lifetime,
+    }
+    var rdns = RdnsOption.new(lifetime)
+    match rdns.add_server(slirp_dns_v6())
+        Ok(_) => pass
+        Err(_) => return false
+    match options.push(NdpOption.SourceLinkLayerAddress(server_mac()))
+        Ok(_) => pass
+        Err(_) => return false
+    match options.push(NdpOption.PrefixInformation(prefix))
+        Ok(_) => pass
+        Err(_) => return false
+    match options.push(NdpOption.Rdns(rdns))
+        Ok(_) => pass
+        Err(_) => return false
+    let ra = NdpMessage.RouterAdvertisement {
+        cur_hop_limit: 64,
+        flags: RouterFlags {
+            managed: false,
+            other: false,
+            home_agent: false,
+            preference: RouterPreference.Medium,
+        },
+        router_lifetime: 1800,
+        reachable_time: 0,
+        retrans_timer: 0,
+        options: options,
+    }
+    let f: [u8] = @g_frame
+    let msg_at = ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
+    let src = router_v6()
+    let len = match ndp_write(f[msg_at..f.len], @src, @ALL_NODES, ra)
+        Ok(m) => m
+        Err(_) => return false
+    let packet: [u8] = f[ETH_PAYLOAD_OFF..f.len]
+    match ipv6_header_write(packet, src, ALL_NODES, NextHeader.Icmpv6, NDP_HOP_LIMIT, len)
+        Ok(_) => pass
+        Err(_) => return false
+    let group_mac: MacAddr = match multicast_mac(@ALL_NODES)
+        Some(m) => m
+        None => return false
+    match eth_header_write(f, group_mac, server_mac(), EtherType.Ipv6)
+        Ok(_) => pass
+        Err(_) => return false
+    drv_publish(f[0..ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + len])
+
+# DHCP bound at 0 with IPv6 on: the link-local address's DAD and every
+# router solicitation run, then slirp's advertisement at RA_AT forms the
+# global address, whose DAD finishes before V6_AT. The wire is drained.
+fn bound_v6() -> @&NetSvc<LoopNic>
+    configured_v6(true)
+
+# The same, with the DHCP exchange only when `dhcp` is set.
+fn configured_v6(dhcp: bool) -> @&NetSvc<LoopNic>
+    let svc = fresh()
+    svc.set_ipv6(true)
+    svc.ready(link_info(1))
+    svc.set_link(link_info(1), 0)
+    if dhcp
+        dhcp_bind(svc, 0)
+    var t: u64 = 1000
+    while t < RA_AT
+        svc.service(t)
+        drv_take_all()
+        t += 1000
+    drv_ra(3600)
+    svc.service(RA_AT)
+    drv_take_all()
+    svc.service(V6_AT - 1)
+    drv_take_all()
+    svc.take_publish_due()
+    svc
+
+# Every frame on the wire, until one is the ICMPv6 message of `kind` (its
+# length, g_got holding it), or 0 when none is.
+fn drv_take_icmpv6(kind: u8) -> i64
+    loop
+        let n = drv_take()
+        if n == 0
+            return 0
+        let g = got()
+        let is_icmpv6: bool = be16_get(g, 12) == 0x86DD and g[ETH_PAYLOAD_OFF + 6] == 58
+        if is_icmpv6 and g[ETH_PAYLOAD_OFF + IPV6_HEADER_LEN] == kind
+            return n
+
+# The IPv6 source and destination of the frame in g_got.
+fn got_v6_src() -> Ipv6Addr
+    let g = got()
+    var b: [16]u8
+    for i in 0..16
+        b[i] = g[ETH_PAYLOAD_OFF + 8 + i]
+    Ipv6Addr.from_bytes(b)
+
+fn got_v6_dst() -> Ipv6Addr
+    let g = got()
+    var b: [16]u8
+    for i in 0..16
+        b[i] = g[ETH_PAYLOAD_OFF + 24 + i]
+    Ipv6Addr.from_bytes(b)
+
+fn got_ns_target() -> Ipv6Addr
+    let g = got()
+    var b: [16]u8
+    for i in 0..16
+        b[i] = g[ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + 8 + i]
+    Ipv6Addr.from_bytes(b)
+
+# Link up with IPv6 on: DAD probes the link-local address from the
+# unspecified source at once, then a router solicitation goes to
+# all-routers within the RFC 4861 random delay, from the link-local address
+# once its DAD has finished.
+[[test]]
+fn test_link_up_probes_link_local_then_solicits_a_router() -> i32
+    let svc = fresh()
+    svc.set_ipv6(true)
+    svc.ready(link_info(1))
+    svc.set_link(link_info(1), 0)
+    assert drv_take_icmpv6(135) > 0, "a DAD neighbor solicitation at link up"
+    assert got_v6_src().is_unspecified(), "DAD solicits from ::"
+    let ll: Ipv6Addr = got_ns_target()
+    assert ll.is_link_local(), "the probed address is link-local"
+    assert got_v6_dst().equals(@solicited_node(@ll)), "to its solicited-node group"
+    svc.service(1000)
+    assert drv_take_icmpv6(133) > 0, "a router solicitation by the first second"
+    assert got_v6_dst().equals(@ALL_ROUTERS), "to all-routers"
+    assert got_v6_src().equals(@ll), "from the link-local address once DAD is done"
+    0
+
+# Off, link up sends no IPv6 at all.
+[[test]]
+fn test_link_up_without_ipv6_sends_no_ndp() -> i32
+    let svc = started(0)
+    svc.service(2000)
+    assert drv_take_icmpv6(135) == 0, "no DAD"
+    0
+
+# slirp's advertisement forms fec0::/64 plus the stable identifier, and
+# the address record carries it and the RDNSS server fec0::3.
+[[test]]
+fn test_router_advertisement_configures_address_and_dns() -> i32
+    let svc = bound_v6()
+    let ours = our_v6()
+    let seg: [8]u16 = ours.segments()
+    assert seg[0] == 0xFEC0 and seg[1] == 0 and seg[2] == 0 and seg[3] == 0, "the advertised /64"
+    let s = sample()
+    assert s.generation > 0, "published"
+    let rec = s.addr
+    assert rec.configured == 1, "the DHCP lease is kept"
+    let want: [16]u8 = ours.to_bytes()
+    for i in 0..16
+        assert rec.address6[i] == want[i], "address6 is the global address"
+    assert rec.dns6_count == 1, "one RDNSS server"
+    let dns: [16]u8 = slirp_dns_v6().to_bytes()
+    for i in 0..16
+        assert rec.dns6[0][i] == dns[i], "the RDNSS server is fec0::3"
+    0
+
+# The global address is probed before it is used: until its DAD timer runs
+# out nothing is sent from it, and a send to a v6 peer fails.
+[[test]]
+fn test_global_address_waits_for_dad() -> i32
+    let svc = fresh()
+    svc.set_ipv6(true)
+    svc.ready(link_info(1))
+    svc.set_link(link_info(1), 0)
+    dhcp_bind(svc, 0)
+    drv_take_all()
+    drv_ra(3600)
+    svc.service(5000)
+    assert drv_take_icmpv6(135) > 0, "the global address's DAD probe"
+    assert got_v6_src().is_unspecified(), "from ::"
+    let target: Ipv6Addr = got_ns_target()
+    assert not target.is_link_local(), "the formed global address"
+    match multicast_mac(@solicited_node(@target))
+        Some(group) =>
+            assert mac_eq(svc.nic.mc_last, group), "its solicited-node group is joined first"
+        None =>
+            assert false, "a solicited-node group has a MAC"
+    assert svc.v6_global.is_none(), "tentative: not published"
+    svc.service(6000)
+    match svc.v6_global
+        Some(g) =>
+            assert g.equals(@target), "preferred once DAD is done"
+        None =>
+            assert false, "the address is configured"
+    0
+
+# A neighbor advertisement for the tentative address is a duplicate: the
+# address is never configured.
+[[test]]
+fn test_dad_conflict_disables_the_global_address() -> i32
+    let svc = fresh()
+    svc.set_ipv6(true)
+    svc.ready(link_info(1))
+    svc.set_link(link_info(1), 0)
+    dhcp_bind(svc, 0)
+    drv_take_all()
+    drv_ra(3600)
+    svc.service(5000)
+    assert drv_take_icmpv6(135) > 0, "the global address's DAD probe"
+    let target: Ipv6Addr = got_ns_target()
+    # Another host answers for it.
+    let f: [u8] = @g_frame
+    let msg_at = ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
+    let flags = NaFlags { router: false, solicited: false, override: true }
+    let len = match na_write(target, peer_mac(), flags, @ALL_NODES, f[msg_at..f.len])
+        Ok(m) => m
+        Err(_) => return 1
+    let packet: [u8] = f[ETH_PAYLOAD_OFF..f.len]
+    match ipv6_header_write(packet, target, ALL_NODES, NextHeader.Icmpv6, NDP_HOP_LIMIT, len)
+        Ok(_) => pass
+        Err(_) => return 2
+    let group_mac: MacAddr = match multicast_mac(@ALL_NODES)
+        Some(m) => m
+        None => return 3
+    match eth_header_write(f, group_mac, peer_mac(), EtherType.Ipv6)
+        Ok(_) => pass
+        Err(_) => return 4
+    drv_publish(f[0..ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + len])
+    svc.service(5100)
+    svc.service(7000)
+    assert svc.v6_global.is_none(), "a duplicate is never used"
+    assert not svc.slaac.is_usable(@target, 7000), "the duplicate is disabled"
+    0
+
+# A zero-lifetime advertisement withdraws the prefix and the RDNSS server,
+# and the record is published without them.
+[[test]]
+fn test_router_advertisement_withdraws_address_and_dns() -> i32
+    let svc = bound_v6()
+    drv_ra(0)
+    svc.service(V6_AT)
+    assert svc.take_publish_due(), "the record moved"
+    let rec = sample().addr
+    assert rec.dns6_count == 0, "the RDNSS server is withdrawn"
+    for i in 0..16
+        assert rec.address6[i] == 0, "no global address"
+    assert svc.v6_global.is_none(), "the prefix is withdrawn"
+    0
+
+# The RDNSS lifetime ends: the record drops the server.
+[[test]]
+fn test_rdnss_server_expires_with_its_lifetime() -> i32
+    let svc = bound_v6()
+    drv_ra(30)
+    svc.service(V6_AT)
+    assert sample().addr.dns6_count == 1, "refreshed"
+    assert svc.deadline(V6_AT) <= 30000, "the park wakes for the lifetime"
+    svc.service(V6_AT + 30000)
+    assert sample().addr.dns6_count == 0, "expired"
+    0
+
+# Link down forgets the IPv6 configuration with the lease.
+[[test]]
+fn test_link_down_clears_the_ipv6_configuration() -> i32
+    let svc = bound_v6()
+    svc.set_link(link_info(0), V6_AT)
+    let rec = sample().addr
+    assert rec.dns6_count == 0, "no RDNSS server"
+    assert svc.v6_global.is_none(), "no global address"
+    assert svc.slaac.len() == 0, "no link-local address"
+    0
+
+# /sys/net/eth0/addr6 lists the usable IPv6 addresses, dns6 the RDNSS
+# servers, one per line in RFC 5952 form.
+[[test]]
+fn test_sys_net_lists_ipv6_addresses_and_dns() -> i32
+    let svc = bound_v6()
+    let out = sys_out()
+    let text: StrView = match svc.sys_get("/sys/net/eth0/addr6", out, V6_AT)
+        SysLookup.File(n) => out.slice(0, n).as_strview()
+        _ => return 1
+    assert text.starts_with("fe80::"), "the link-local address first"
+    assert text.contains("\nfec0::"), "then the global address"
+    let out2 = sys_out()
+    assert is_file(svc.sys_get("/sys/net/eth0/dns6", out2, V6_AT), "fec0::3\n"), "the RDNSS server"
+    0
+
+# ---------------------------------------------------------------------------
+# IPv6 fragment reassembly, ICMPv6 errors and Packet Too Big
+# ---------------------------------------------------------------------------
+
+var g_dgram: [256]u8
+
+# A UDP datagram from peer_v6():4000 to us at `dst_port` carrying `body`,
+# whole (header and checksum) in g_dgram.
+fn udp6_datagram(dst_port: u16, body: [u8]) -> [u8]
+    let d: [u8] = @g_dgram
+    for i in 0..body.len
+        d[UDP_HEADER_LEN + i] = body[i]
+    match udp6_header_write(d, peer_v6(), our_v6(), 4000, dst_port, body.len)
+        Ok(n) => d[0..n]
+        Err(_) => d[0..0]
+
+# One fragment of datagram `id` from peer_v6() to `dst`: `piece` at byte
+# `offset`, `more` set when others follow, next header UDP.
+fn drv_fragment_to(dst: Ipv6Addr, id: u32, offset: i64, more: bool, piece: [u8]) -> bool
+    let f: [u8] = @g_frame
+    match eth_header_write(f, our_mac(), peer_mac(), EtherType.Ipv6)
+        Ok(_) => pass
+        Err(_) => return false
+    let ip = f[ETH_PAYLOAD_OFF..f.len]
+    let frag_at = IPV6_HEADER_LEN
+    ip[frag_at] = 17                 # next header: UDP
+    ip[frag_at + 1] = 0
+    let more_bit: u16 = if more then 1 else 0
+    be16_put(ip, frag_at + 2, ((offset as u16) & 0xFFF8) | more_bit)
+    be32_put(ip, frag_at + 4, id)
+    for i in 0..piece.len
+        ip[frag_at + 8 + i] = piece[i]
+    match ipv6_header_write(ip, peer_v6(), dst, NextHeader.Fragment, 64, 8 + piece.len)
+        Ok(_) => pass
+        Err(_) => return false
+    drv_publish(f[0..ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + 8 + piece.len])
+
+fn drv_fragment(id: u32, offset: i64, more: bool, piece: [u8]) -> bool
+    drv_fragment_to(our_v6(), id, offset, more, piece)
+
+# The ICMPv6 message in g_got (n bytes), parsed against its own addresses.
+[[test_helper]]
+fn got_icmpv6(n: i64) -> Icmpv6Message
+    let g = got()
+    let src: Ipv6Addr = got_v6_src()
+    let dst: Ipv6Addr = got_v6_dst()
+    match icmpv6_parse(@src, @dst, g[ETH_PAYLOAD_OFF + IPV6_HEADER_LEN..n])
+        Ok(m) => m
+        Err(_) =>
+            assert false, "a well-formed ICMPv6 message"
+            Icmpv6Message.EchoRequest { id: 0, seq: 0, data: g[0..0] }
+
+# A datagram in two fragments, the last first, is delivered once as the
+# whole datagram.
+[[test]]
+fn test_fragmented_udp_datagram_is_reassembled_and_delivered() -> i32
+    let svc = bound_v6()
+    app_attach(svc)
+    app_bind(1, 9999)
+    svc.service(V6_AT)
+    assert app_event() and ev_is(EV_BOUND, 1, 0), "bound"
+    let dgram: [u8] = udp6_datagram(9999, "0123456789abcdefghijklmnopqrstuvwxyzABCD")
+    assert dgram.len == 48, "eight header bytes and forty of body"
+    assert drv_fragment(0x51, 24, false, dgram[24..48]), "the last fragment"
+    svc.service(V6_AT + 1)
+    assert not app_event(), "half a datagram is held"
+    assert drv_fragment(0x51, 0, true, dgram[0..24]), "the first fragment"
+    svc.service(V6_AT + 2)
+    assert app_event(), "the datagram is delivered"
+    assert ev_is(EV_DATAGRAM, 0, 0) and g_evd.length == 40, "the whole body"
+    assert g_evd.family == APP_ADDR_V6 and g_evd.port == 4000, "from the peer"
+    assert g_evbuf[0] == '0' as u8 and g_evbuf[39] == 'D' as u8, "in order"
+    assert not app_event(), "once"
+    0
+
+# A non-final fragment whose length is not a multiple of eight is answered
+# with a Parameter Problem, code 0, at the Payload Length field.
+[[test]]
+fn test_unaligned_non_final_fragment_is_a_parameter_problem() -> i32
+    let svc = bound_v6()
+    let dgram: [u8] = udp6_datagram(9999, "0123456789abcdefghijklmnopqrstuvwxyzABCD")
+    assert drv_fragment(0x52, 0, true, dgram[0..20]), "twenty bytes, more to come"
+    svc.service(V6_AT)
+    let n = drv_take_icmpv6(Icmpv6Kind.ParameterProblem as u8)
+    assert n > 0, "a Parameter Problem"
+    assert got_v6_dst().equals(@peer_v6()), "to the sender"
+    assert got_v6_src().equals(@our_v6()), "from the address it reached"
+    match got_icmpv6(n)
+        Icmpv6Message.ParameterProblem(code, pointer, invoking) =>
+            assert code == ParameterProblemCode.ErroneousHeaderField, "code 0"
+            assert pointer == 4, "the Payload Length field"
+            assert invoking.len >= IPV6_HEADER_LEN and invoking[6] == 44, "the fragment it is about"
+        _ =>
+            assert false, "a Parameter Problem"
+    0
+
+# A datagram for a port no one serves is answered with Port Unreachable,
+# carrying the datagram.
+[[test]]
+fn test_udp6_to_an_unbound_port_is_port_unreachable() -> i32
+    let svc = bound_v6()
+    assert drv_udp6(4000, 7777, "nobody"), "a datagram"
+    svc.service(V6_AT)
+    let n = drv_take_icmpv6(Icmpv6Kind.DestinationUnreachable as u8)
+    assert n > 0, "a Destination Unreachable"
+    assert got_v6_dst().equals(@peer_v6()), "to the sender"
+    assert got_v6_src().equals(@our_v6()), "from the address it reached"
+    match got_icmpv6(n)
+        Icmpv6Message.DestinationUnreachable(code, invoking) =>
+            assert code == UnreachableCode.PortUnreachable, "code 4"
+            assert invoking.len == IPV6_HEADER_LEN + UDP_HEADER_LEN + 6, "the whole datagram"
+            assert invoking[0] == 0x60 and invoking[6] == 17, "its IPv6 header first"
+        _ =>
+            assert false, "a Destination Unreachable"
+    0
+
+# Errors are rate-limited: a burst of datagrams to an unbound port gets
+# ICMPV6_ERROR_RATE answers in a window, then more after it.
+[[test]]
+fn test_icmpv6_errors_are_rate_limited() -> i32
+    let svc = bound_v6()
+    for i in 0..ICMPV6_ERROR_RATE + 3
+        drv_udp6(4000, 7777, "nobody")
+        svc.service(V6_AT)
+    var errors: i64 = 0
+    while drv_take_icmpv6(Icmpv6Kind.DestinationUnreachable as u8) > 0
+        errors += 1
+    assert errors == ICMPV6_ERROR_RATE, "the rate's worth"
+    drv_udp6(4000, 7777, "nobody")
+    svc.service(V6_AT + ICMPV6_ERROR_WINDOW_MS)
+    assert drv_take_icmpv6(Icmpv6Kind.DestinationUnreachable as u8) > 0, "the next window answers"
+    0
+
+# A packet naming a protocol this stack does not know is answered with a
+# Parameter Problem, code 1, at the fixed header's Next Header.
+[[test]]
+fn test_unknown_next_header_is_a_parameter_problem() -> i32
+    let svc = bound_v6()
+    let f: [u8] = @g_frame
+    match eth_header_write(f, our_mac(), peer_mac(), EtherType.Ipv6)
+        Ok(_) => pass
+        Err(_) => return 1
+    let ip = f[ETH_PAYLOAD_OFF..f.len]
+    match ipv6_header_write(ip, peer_v6(), our_v6(), NextHeader.Udp, 64, 8)
+        Ok(_) => pass
+        Err(_) => return 2
+    ip[6] = 253                      # RFC 3692 experimentation: unknown here
+    drv_publish(f[0..ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + 8])
+    svc.service(V6_AT)
+    let n = drv_take_icmpv6(Icmpv6Kind.ParameterProblem as u8)
+    assert n > 0, "a Parameter Problem"
+    match got_icmpv6(n)
+        Icmpv6Message.ParameterProblem(code, pointer, _) =>
+            assert code == ParameterProblemCode.UnrecognizedNextHeader, "code 1"
+            assert pointer == 6, "the Next Header field"
+        _ =>
+            assert false, "a Parameter Problem"
+    0
+
+# Nothing answers a datagram sent to a multicast group.
+[[test]]
+fn test_udp6_to_a_group_is_not_answered() -> i32
+    let svc = bound_v6()
+    let dgram: [u8] = udp6_datagram(7777, "group")
+    assert drv_fragment_to(ALL_NODES, 0x53, 0, false, dgram), "an atomic fragment to all-nodes"
+    svc.service(V6_AT)
+    assert drv_take_icmpv6(Icmpv6Kind.DestinationUnreachable as u8) == 0, "no error"
+    0
+
+# A Packet Too Big about a packet this host sent to `dst`, naming `mtu`.
+fn drv_packet_too_big(sender: Ipv6Addr, dst: Ipv6Addr, mtu: u32) -> bool
+    var invoking: [48]u8 = [0; 48]
+    let inv: [u8] = @invoking
+    match ipv6_header_write(inv, sender, dst, NextHeader.Udp, 64, 8)
+        Ok(_) => pass
+        Err(_) => return false
+    let f: [u8] = @g_frame
+    let msg_at = ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
+    let src = peer_v6()
+    let ours = our_v6()
+    let ptb = Icmpv6Message.PacketTooBig { mtu: mtu, invoking: inv }
+    let len = match icmpv6_write(f[msg_at..f.len], @src, @ours, ptb)
+        Ok(m) => m
+        Err(_) => return false
+    match ipv6_header_write(f[ETH_PAYLOAD_OFF..f.len], src, ours, NextHeader.Icmpv6, 64, len)
+        Ok(_) => pass
+        Err(_) => return false
+    match eth_header_write(f, our_mac(), peer_mac(), EtherType.Ipv6)
+        Ok(_) => pass
+        Err(_) => return false
+    drv_publish(f[0..msg_at + len])
+
+# Packet Too Big lowers the path's MTU, never under 1280, and only for a
+# packet this host sent; a datagram over it then fails to its sender.
+[[test]]
+fn test_packet_too_big_lowers_the_path_mtu() -> i32
+    let svc = bound_v6()
+    let far = Ipv6Addr.from_segments([0x2001, 0x0DB8, 0, 0, 0, 0, 0, 9])
+    assert svc.path_mtu_v6(@far, V6_AT) == 1500, "the link's MTU"
+    drv_packet_too_big(peer_v6(), far, 1400)
+    svc.service(V6_AT)
+    assert svc.path_mtu_v6(@far, V6_AT) == 1500, "not our packet: ignored"
+    drv_packet_too_big(our_v6(), far, 1400)
+    svc.service(V6_AT)
+    assert svc.path_mtu_v6(@far, V6_AT) == 1400, "the reported MTU"
+    drv_packet_too_big(our_v6(), far, 600)
+    svc.service(V6_AT)
+    assert svc.path_mtu_v6(@far, V6_AT) == IPV6_MIN_MTU, "raised to the IPv6 minimum"
+    assert svc.path_mtu_v6(@far, V6_AT + PMTU_AGE_MS) == 1500, "forgotten after it ages"
+    # A send over it fails; one under it goes.
+    app_attach(svc)
+    app_bind(1, 5000)
+    svc.service(V6_AT + 1)
+    app_event()
+    drv_take_all()
+    let peer = app_addr_v6(far.to_bytes(), 0)
+    let big: [u8] = @g_frame
+    app_req(APP_SEND_TO, 0, 1, 7000, peer, big[0..1300])
+    svc.service(V6_AT + 2)
+    let a = match svc.app_slot(APP_H)
+        Some(s) => s
+        None => 0
+    assert svc.apps[a].counters.send_drops == 1, "over the path MTU"
+    app_req(APP_SEND_TO, 0, 1, 7000, peer, big[0..1000])
+    svc.service(V6_AT + 3)
+    assert svc.apps[a].counters.send_drops == 1 and drv_take() > 0, "under it"
+    0
+
+# ---------------------------------------------------------------------------
 # IPv6 UDP: the ethertype, the extension chain, the pseudo-header checksum
 # and the family-neutral peer address.
 # ---------------------------------------------------------------------------
 
+# The global address SLAAC formed from bound_v6()'s advertisement.
 fn our_v6() -> Ipv6Addr
-    Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 0x15])
+    match g_svc.v6_global
+        Some(a) => a
+        None => Ipv6Addr.from_segments([0; 8])
 
 fn peer_v6() -> Ipv6Addr
     Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 3])
@@ -2207,16 +2757,16 @@ fn drv_udp6(src_port: u16, dst_port: u16, body: [u8]) -> bool
 
 [[test]]
 fn test_udp_v6_datagram_is_delivered() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     app_attach(svc)
     app_bind(1, 9999)
-    svc.service(1)
+    svc.service(V6_AT + 1)
     if not app_event() or not ev_is(EV_BOUND, 1, 0)
         return 1
     svc.take_notify()
     if not drv_udp6(4000, 9999, "hello")
         return 2
-    svc.service(2)
+    svc.service(V6_AT + 2)
     if not app_event()
         return 3
     if not ev_is(EV_DATAGRAM, 0, 0) or g_evd.handle != 1 or g_evd.port != 4000 or g_evd.length != 5
@@ -2233,10 +2783,10 @@ fn test_udp_v6_datagram_is_delivered() -> i32
 
 [[test]]
 fn test_ipv6_extension_header_is_dispatched() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     app_attach(svc)
     app_bind(1, 9999)
-    svc.service(1)
+    svc.service(V6_AT + 1)
     if not app_event() or not ev_is(EV_BOUND, 1, 0)
         return 1
     svc.take_notify()
@@ -2264,7 +2814,7 @@ fn test_ipv6_extension_header_is_dispatched() -> i32
     let n = udp_at + UDP_HEADER_LEN + 3
     if not drv_publish(f[0..n])
         return 5
-    svc.service(2)
+    svc.service(V6_AT + 2)
     if not app_event()
         return 6
     if not ev_is(EV_DATAGRAM, 0, 0) or g_evd.handle != 1 or g_evd.port != 4000 or g_evd.length != 3
@@ -2275,10 +2825,10 @@ fn test_ipv6_extension_header_is_dispatched() -> i32
 
 [[test]]
 fn test_send_to_v6_builds_ipv6_udp() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     app_attach(svc)
     app_bind(1, 5000)
-    svc.service(1)
+    svc.service(V6_AT + 1)
     if not app_event() or not ev_is(EV_BOUND, 1, 0)
         return 1
     drv_take_all()
@@ -2286,14 +2836,14 @@ fn test_send_to_v6_builds_ipv6_udp() -> i32
     let peer = app_addr_v6(peer_v6().to_bytes(), 0)
     if not app_req(APP_SEND_TO, 0, 1, 7000, peer, body)
         return 2
-    svc.service(2)
+    svc.service(V6_AT + 2)
     let n = drv_take()
     if n == 0
         return 3
     let g = got()
     if be16_get(g, 12) != 0x86DD
         return 4
-    # Sent from fec0::15 to fec0::3, next header UDP.
+    # Sent from our SLAAC address to fec0::3, next header UDP.
     match ipv6_chain(g[ETH_PAYLOAD_OFF..n])
         Ok(pkt) =>
             let sb: [16]u8 = pkt.src.to_bytes()
@@ -2384,13 +2934,13 @@ fn drv_echo_request_v6(id: u16, seq: u16, data: [u8]) -> bool
 # is what a QEMU user network needs before it can deliver the echo reply.
 [[test]]
 fn test_ping_v6_solicits_an_unresolved_peer_first() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     app_attach(svc)
     let ours = our_v6()
     let peer = peer_v6()
     let group: Ipv6Addr = solicited_node(@peer)
     app_ping_v6(1, 7, "stamp123")
-    svc.service(100)
+    svc.service(V6_AT + 100)
     let n = drv_take()
     if n == 0
         return 1
@@ -2444,12 +2994,12 @@ fn test_ping_v6_solicits_an_unresolved_peer_first() -> i32
 # the `match` into return codes.
 [[test]]
 fn test_ping_v6_sends_echo_request_and_reports_the_reply() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     app_attach(svc)
     let ours = our_v6()
     let peer = peer_v6()
     app_ping_v6(1, 7, "stamp123")
-    svc.service(100)
+    svc.service(V6_AT + 100)
     # The unresolved peer is solicited first; the echo follows it.
     if drv_take() == 0
         return 23
@@ -2479,11 +3029,11 @@ fn test_ping_v6_sends_echo_request_and_reports_the_reply() -> i32
                         _ => return 8
                 Err(_) => return 9
         _ => return 10
-    if svc.deadline(100) != PING_DEADLINE_MS
+    if svc.deadline(V6_AT + 100) != PING_DEADLINE_MS
         return 11
     if not drv_echo_reply_v6(ECHO_ID, 7, "stamp123")
         return 12
-    svc.service(200)
+    svc.service(V6_AT + 200)
     if not app_event()
         return 13
     if not ev_is(EV_PING_REPLY, 1, 0)
@@ -2515,44 +3065,44 @@ fn test_ping_v6_sends_echo_request_and_reports_the_reply() -> i32
 
 [[test]]
 fn test_ping_v6_deadline_is_one_eio() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     app_attach(svc)
     app_ping_v6(1, 7, "stamp123")
-    svc.service(100)
+    svc.service(V6_AT + 100)
     if drv_take() == 0
         return 1
     if app_event()
         return 2
-    svc.service(100 + PING_DEADLINE_MS - 1)
+    svc.service(V6_AT + 100 + PING_DEADLINE_MS - 1)
     if app_event()
         return 3
-    svc.service(100 + PING_DEADLINE_MS)
+    svc.service(V6_AT + 100 + PING_DEADLINE_MS)
     if not app_event() or not ev_is(EV_ERROR, 1, -5) or app_event()
         return 4
     0
 
 [[test]]
 fn test_ping_v6_reply_for_another_sequence_is_dropped() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     app_attach(svc)
     app_ping_v6(1, 7, "stamp123")
-    svc.service(100)
+    svc.service(V6_AT + 100)
     drv_take_all()
     drv_echo_reply_v6(ECHO_ID, 6, "stamp123")
-    svc.service(200)
+    svc.service(V6_AT + 200)
     if app_event()
         return 1
     0
 
 [[test]]
 fn test_inbound_icmpv6_echo_request_is_answered() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     drv_take_all()
     let ours = our_v6()
     let peer = peer_v6()
     if not drv_echo_request_v6(0x77, 3, "pong")
         return 1
-    svc.service(10)
+    svc.service(V6_AT + 10)
     let n = drv_take()
     if n == 0
         return 2
@@ -2651,11 +3201,11 @@ fn got_advertisement(n: i64, dst: Ipv6Addr, dst_mac: MacAddr, solicited: bool) -
 # neighbour that has not already learned our MAC cannot reach us.
 [[test]]
 fn test_neighbor_solicitation_for_our_address_is_advertised() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     drv_take_all()
     if not drv_neighbor_solicitation(peer_v6(), our_v6())
         return 100
-    svc.service(10)
+    svc.service(V6_AT + 10)
     let n = drv_take()
     if n == 0
         return 101
@@ -2666,11 +3216,11 @@ fn test_neighbor_solicitation_for_our_address_is_advertised() -> i32
 # not marked solicited (RFC 4861 section 7.2.4).
 [[test]]
 fn test_dad_solicitation_for_our_address_is_advertised_to_all_nodes() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     drv_take_all()
     if not drv_neighbor_solicitation(Ipv6Addr.from_segments([0; 8]), our_v6())
         return 100
-    svc.service(10)
+    svc.service(V6_AT + 10)
     let n = drv_take()
     if n == 0
         return 101
@@ -2682,12 +3232,12 @@ fn test_dad_solicitation_for_our_address_is_advertised_to_all_nodes() -> i32
 # A solicitation for someone else's address goes unanswered.
 [[test]]
 fn test_neighbor_solicitation_for_another_address_is_not_answered() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     drv_take_all()
     let other = Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 0x99])
     if not drv_neighbor_solicitation(peer_v6(), other)
         return 1
-    svc.service(10)
+    svc.service(V6_AT + 10)
     if drv_take() != 0
         return 2
     0
@@ -4190,3 +4740,238 @@ fn test_tcp_one_pass_sends_full_segments_from_short_writes() -> i32
     assert sent.bytes == HELD_MSS * 2, "each of those segments is one MSS"
     0
 
+
+# ---------------------------------------------------------------------------
+# TCP over IPv6: the same connection table, framed in IPv6 with the RFC
+# 8200 pseudo-header checksum, between our_v6() and peer_v6().
+# ---------------------------------------------------------------------------
+
+# The MSS a 1500-byte link carries over IPv6: 40 bytes of IPv6 header and
+# 20 of TCP header come off the MTU.
+const V6_MSS: u16 = 1440
+
+fn app_connect_v6(id: u32, port: u16) -> bool
+    let none: [u8] = @g_evbuf
+    app_req(APP_CONNECT, id, 0, port, app_addr_v6(peer_v6().to_bytes(), 0), none[0..0])
+
+fn app_listen_v6(id: u32, port: u16) -> bool
+    let none: [u8] = @g_evbuf
+    app_req(APP_LISTEN, id, 0, port, app_addr_v6([0; 16], 0), none[0..0])
+
+# One TCP segment from peer_v6() to `dst` on the RX ring, over IPv6.
+fn drv_tcp6_to(dst: Ipv6Addr, seg: @Segment) -> bool
+    let f: [u8] = @g_frame
+    let peer = NetInfo { mac: peer_mac(), link_up: 1, device_type: 1, mtu: 1500 }
+    let src = peer_v6()
+    match tcp6_frame_write(f, peer, our_mac(), @src, @dst, seg)
+        Ok(n) => drv_publish(f[0..n])
+        Err(_) => false
+
+fn drv_tcp6(
+    src_port: u16, dst_port: u16, seq: u32, ack: u32,
+    flags: u8, window: u16
+) -> bool
+    let empty: [0]u8 = []
+    let seg = Segment.new(src_port, dst_port, seq, ack, flags, window, @empty)
+    drv_tcp6_to(our_v6(), @seg)
+
+# The IPv6 TCP segment drv_take copied into g_got, sent from our_v6() to
+# peer_v6() through the slirp gateway's MAC, its checksum verified over
+# the IPv6 pseudo-header. None for anything else.
+fn got_tcp6(n: i64) -> Option<Segment>
+    if n < ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
+        return None
+    let frame: [u8] = @g_got
+    if be16_get(frame, 12) != 0x86DD or not mac_eq(got_mac(0), server_mac())
+        return None
+    let pkt = match ipv6_chain(frame[ETH_PAYLOAD_OFF..n])
+        Ok(p) => p
+        Err(_) => return None
+    let ours = our_v6()
+    let peer = peer_v6()
+    if not pkt.src.equals(@ours) or not pkt.dst.equals(@peer)
+        return None
+    match pkt.chain
+        Ipv6Chain.Upper(next, upper) =>
+            if next != NextHeader.Tcp
+                return None
+            match parse_v6(upper, @ours, @peer)
+                Ok(s) => Some(s)
+                Err(_) => None
+        _ => None
+
+# True when the event in g_evd names peer_v6() as its address.
+fn ev_peer_is_v6() -> bool
+    if g_evd.family != APP_ADDR_V6
+        return false
+    let want: [16]u8 = peer_v6().to_bytes()
+    for i in 0..16
+        if g_evd.addr[i] != want[i]
+            return false
+    true
+
+[[test]]
+fn test_tcp_v6_connect_sends_a_syn_in_ipv6_and_reports_connected() -> i32
+    let svc = bound_v6()
+    app_attach(svc)
+    assert app_connect_v6(1, 80), "the CONNECT is published"
+    svc.service(V6_AT + 10)
+    let syn = match got_tcp6(drv_take())
+        Some(s) => s
+        None =>
+            assert false, "an IPv6 SYN with a valid checksum"
+            return 1
+    assert syn.has(TCP_SYN) and not syn.has(TCP_ACK), "a bare SYN"
+    assert syn.dst_port == 80 and syn.src_port >= 49152, "to the port, from an ephemeral one"
+    match syn.mss()
+        Some(m) =>
+            assert m == V6_MSS, "the MSS is the MTU less 60"
+        None =>
+            assert false, "the SYN carries an MSS"
+    let empty: [0]u8 = []
+    let synack = Segment.new(
+        80, syn.src_port, 0x5000, seq_add(syn.seq, 1), TCP_SYN | TCP_ACK, 4096, @empty
+    )
+    assert drv_tcp6_to(our_v6(), @synack), "the SYN-ACK is on the RX ring"
+    svc.service(V6_AT + 12)
+    assert app_event() and ev_is(EV_CONNECTED, 1, 0), "EV_CONNECTED"
+    assert g_evd.handle != 0, "a stream handle"
+    assert ev_peer_is_v6(), "the event names the IPv6 peer"
+    let ack = match got_tcp6(drv_take())
+        Some(s) => s
+        None =>
+            assert false, "the handshake's ACK goes out over IPv6"
+            return 2
+    assert ack.has(TCP_ACK) and ack.ack == 0x5001, "it acknowledges the SYN-ACK"
+    assert svc.tcp_live_connections() == 1, "one connection"
+    0
+
+[[test]]
+fn test_tcp_v6_listener_answers_a_syn_with_a_syn_ack_over_ipv6() -> i32
+    let svc = bound_v6()
+    app_attach(svc)
+    assert app_listen(1, 8080), "the LISTEN is published"
+    svc.service(V6_AT + 10)
+    assert app_event() and ev_is(EV_BOUND, 1, 0), "EV_BOUND"
+    let listener = g_evd.handle
+    assert drv_tcp6(40000, 8080, 0x7000, 0, TCP_SYN, 4096), "the SYN is on the RX ring"
+    svc.service(V6_AT + 11)
+    let sa = match got_tcp6(drv_take())
+        Some(s) => s
+        None =>
+            assert false, "an IPv6 SYN-ACK with a valid checksum"
+            return 1
+    assert sa.has(TCP_SYN) and sa.has(TCP_ACK), "a SYN-ACK"
+    assert sa.src_port == 8080 and sa.dst_port == 40000, "the reversed ports"
+    assert sa.ack == seq_add(0x7000, 1), "it acknowledges the SYN"
+    match sa.mss()
+        Some(m) =>
+            assert m == V6_MSS, "the MSS is the MTU less 60"
+        None =>
+            assert false, "the SYN-ACK carries an MSS"
+    assert drv_tcp6(40000, 8080, seq_add(0x7000, 1), seq_add(sa.seq, 1), TCP_ACK, 4096), "the ACK"
+    svc.service(V6_AT + 12)
+    assert app_accept(2, listener), "the ACCEPT is published"
+    svc.service(V6_AT + 13)
+    assert app_event() and ev_is(EV_ACCEPTED, 2, 0), "EV_ACCEPTED"
+    assert g_evd.handle != 0 and g_evd.port == 40000, "the stream and its peer port"
+    assert ev_peer_is_v6(), "the event names the IPv6 peer"
+    0
+
+# An IPv6 listen does not wait for a DHCP lease: IPv6 has its own address.
+[[test]]
+fn test_tcp_v6_listen_needs_no_ipv4_lease() -> i32
+    let svc = configured_v6(false)
+    assert svc.address().is_none(), "no IPv4 lease"
+    app_attach(svc)
+    assert app_listen_v6(1, 8080), "the LISTEN is published"
+    svc.service(V6_AT + 10)
+    assert app_event() and ev_is(EV_BOUND, 1, 0), "EV_BOUND without a lease"
+    drv_take_all()
+    assert drv_tcp6(40000, 8080, 0x7000, 0, TCP_SYN, 4096), "the SYN is on the RX ring"
+    svc.service(V6_AT + 11)
+    var found = false
+    loop
+        let n = drv_take()
+        if n == 0
+            break
+        match got_tcp6(n)
+            Some(s) =>
+                found = s.has(TCP_SYN) and s.has(TCP_ACK)
+            None => pass
+    assert found, "the SYN-ACK goes out over IPv6"
+    0
+
+[[test]]
+fn test_tcp_v6_segment_for_no_connection_gets_a_rst_over_ipv6() -> i32
+    let svc = bound_v6()
+    assert drv_tcp6(40000, 9, 0x100, 0x2222, TCP_ACK, 0), "a stray ACK"
+    svc.service(V6_AT + 11)
+    let rst = match got_tcp6(drv_take())
+        Some(s) => s
+        None =>
+            assert false, "an IPv6 RST with a valid checksum"
+            return 1
+    assert rst.has(TCP_RST) and not rst.has(TCP_ACK), "a bare RST"
+    assert rst.seq == 0x2222, "its sequence is the stray ACK's"
+    assert rst.src_port == 9 and rst.dst_port == 40000, "the reversed ports"
+    0
+
+[[test]]
+fn test_tcp_v6_segment_for_another_address_is_dropped() -> i32
+    let svc = bound_v6()
+    let empty: [0]u8 = []
+    let seg = Segment.new(40000, 9, 0x100, 0x2222, TCP_ACK, 0, @empty)
+    let other = Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 0x99])
+    assert drv_tcp6_to(other, @seg), "a segment for another host"
+    svc.service(V6_AT + 11)
+    assert drv_take() == 0, "no RST for a packet that was not ours"
+    0
+
+# An ICMPv6 Packet Too Big for our path to the peer: the dropped bytes go
+# again in segments that fit a 1280-byte MTU with the 60 bytes of IPv6 and
+# TCP headers.
+[[test]]
+fn test_tcp_v6_packet_too_big_shrinks_the_resent_segment() -> i32
+    let svc = bound_v6()
+    app_attach(svc)
+    assert app_connect_v6(1, 80), "the CONNECT is published"
+    svc.service(V6_AT + 10)
+    let syn = match got_tcp6(drv_take())
+        Some(s) => s
+        None =>
+            assert false, "an IPv6 SYN"
+            return 1
+    let empty: [0]u8 = []
+    var synack = Segment.new(
+        80, syn.src_port, 0x5000, seq_add(syn.seq, 1), TCP_SYN | TCP_ACK, 65535, @empty
+    )
+    match synack.add_mss(V6_MSS)
+        Ok(_) => pass
+        Err(_) => return 2
+    assert drv_tcp6_to(our_v6(), @synack), "the SYN-ACK"
+    svc.service(V6_AT + 12)
+    assert app_event() and ev_is(EV_CONNECTED, 1, 0), "EV_CONNECTED"
+    let handle = g_evd.handle
+    drv_take_all()
+    let body: [2000]u8 = [0x5A; 2000]
+    assert app_write(2, handle, @body), "the WRITE is published"
+    svc.service(V6_AT + 20)
+    let first = match got_tcp6(drv_take())
+        Some(s) => s
+        None =>
+            assert false, "the first data segment"
+            return 3
+    assert first.payload.len == V6_MSS as i64, "a full segment at the peer's MSS"
+    let first_seq = first.seq
+    drv_take_all()
+    assert drv_packet_too_big(our_v6(), peer_v6(), 1280), "a Packet Too Big from the path"
+    svc.service(V6_AT + 30)
+    let resent = match got_tcp6(drv_take())
+        Some(s) => s
+        None =>
+            assert false, "the dropped bytes are resent"
+            return 4
+    assert resent.seq == first_seq, "from the oldest unacknowledged byte"
+    assert resent.payload.len == 1220, "at 1280 less 60 bytes of headers"
+    0

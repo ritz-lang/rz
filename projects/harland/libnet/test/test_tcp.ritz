@@ -11,11 +11,16 @@
 # EV_ERROR statuses, partial writes and backpressure through EV_WRITABLE,
 # EOF, reset, listener bind/accept, half-close, keepalive and close on drop.
 
-import net_abi.app { AppDesc, AppAddr, app_addr_none, app_addr_v4, APP_REQ_DEPTH, APP_REQ_SLOT, APP_REGION_SIZE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, APP_KEEPALIVE, APP_KEEPALIVE_BYTES, AppKeepalive, APP_CLOSE, EV_STREAM, EV_BOUND, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, EV_ERROR }
+import net_abi.app {
+    AppDesc, AppAddr, app_addr_none, app_addr_v4, app_addr_v6, APP_ADDR_V6,
+    APP_REQ_DEPTH, APP_REQ_SLOT, APP_REGION_SIZE, APP_CONNECT, APP_WRITE, APP_LISTEN,
+    APP_ACCEPT, APP_SHUTDOWN, APP_KEEPALIVE, APP_KEEPALIVE_BYTES, AppKeepalive, APP_CLOSE,
+    EV_STREAM, EV_BOUND, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, EV_ERROR,
+}
 import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, APP_COPY_MAX, app_req_ring, app_ev_ring }
 import libnet.client { NetExchange }
 import libnet.error { NetError, ERRNO_REFUSED, ERRNO_RESET, ERRNO_TIMEDOUT, ERRNO_UNREACHABLE }
-import ritzlib.net_addr { SocketAddr, IpAddr, Ipv4Addr }
+import ritzlib.net_addr { SocketAddr, IpAddr, Ipv4Addr, Ipv6Addr }
 import libnet.tcp { TcpStream, TcpListener, Keepalive, KeepaliveTuning }
 import ritzlib.option
 import ritzlib.result { Result }
@@ -975,4 +980,90 @@ fn test_events_taken_counts_every_routed_event() -> i32
     assert read_now(@second, @buf) == 0, "nothing new"
     assert g_exchange.events_taken() == before + 1, "an empty drain takes nothing"
     assert read_now(@first, @buf) == 3, "the first stream's bytes were queued"
+    0
+
+# ---------------------------------------------------------------------------
+# IPv6 streams: a connect names the IPv6 peer on the wire, and an accept
+# reports the IPv6 peer the service saw.
+# ---------------------------------------------------------------------------
+
+fn peer_v6() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 2])
+
+[[test]]
+fn test_connect_v6_names_the_ipv6_peer() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let peer = SocketAddr.new(IpAddr.V6(peer_v6()), 443)
+    let empty: [0]u8 = []
+    match TcpStream.connect(@&g_exchange, peer)
+        Result.Ok(o) =>
+            assert o.is_none(), "the handshake is not finished yet"
+        Result.Err(_) =>
+            assert false, "the CONNECT is published"
+    let d = take_req(@&req)
+    assert d.kind == APP_CONNECT and d.port == 443, "an APP_CONNECT to the port"
+    assert d.family == APP_ADDR_V6, "the IPv6 family"
+    let want: [16]u8 = peer_v6().to_bytes()
+    for i in 0..16
+        assert d.addr[i] == want[i], "the IPv6 address"
+    let reply = app_addr_v6(want, 0)
+    assert svc_publish(@&svc, EV_CONNECTED, d.id, 7, 0, 0, reply, @empty), "EV_CONNECTED"
+    match TcpStream.connect(@&g_exchange, peer)
+        Result.Ok(o) =>
+            match o
+                Some(s) =>
+                    let seen = s.peer()
+                    let want_ip = IpAddr.V6(peer_v6())
+                    assert seen.ip().equals(@want_ip) and seen.port() == 443, "the IPv6 peer"
+                None =>
+                    assert false, "connected"
+        Result.Err(_) =>
+            assert false, "the connect succeeds"
+    0
+
+[[test]]
+fn test_listener_accepts_an_ipv6_peer() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let listen_at = SocketAddr.new(IpAddr.V6(Ipv6Addr.from_segments([0; 8])), 8080)
+    let empty: [0]u8 = []
+    match TcpListener.bind(@&g_exchange, listen_at)
+        Result.Ok(_) => pass
+        Result.Err(_) =>
+            assert false, "the LISTEN is published"
+    let d = take_req(@&req)
+    assert d.kind == APP_LISTEN and d.family == APP_ADDR_V6, "an IPv6 APP_LISTEN"
+    assert svc_publish(@&svc, EV_BOUND, d.id, 3, 8080, 0, no_addr(), @empty), "EV_BOUND"
+    let listener = match TcpListener.bind(@&g_exchange, listen_at)
+        Result.Ok(o) =>
+            match o
+                Some(l) => l
+                None =>
+                    assert false, "bound"
+                    return 1
+        Result.Err(_) =>
+            assert false, "the bind succeeds"
+            return 2
+    match listener.accept()
+        Result.Ok(_) => pass
+        Result.Err(_) =>
+            assert false, "the ACCEPT is published"
+    let a = take_req(@&req)
+    assert a.kind == APP_ACCEPT, "an APP_ACCEPT"
+    let peer = app_addr_v6(peer_v6().to_bytes(), 0)
+    assert svc_publish(@&svc, EV_ACCEPTED, a.id, 9, 5555, 0, peer, @empty), "EV_ACCEPTED"
+    match listener.accept()
+        Result.Ok(o) =>
+            match o
+                Some(s) =>
+                    let seen = s.peer()
+                    let want_ip = IpAddr.V6(peer_v6())
+                    assert seen.ip().equals(@want_ip) and seen.port() == 5555, "the IPv6 peer"
+                None =>
+                    assert false, "a stream was accepted"
+        Result.Err(_) =>
+            assert false, "the accept succeeds"
     0

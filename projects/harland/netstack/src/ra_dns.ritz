@@ -1,0 +1,127 @@
+# Harland netstack: the DNS lease router advertisements carry (RFC 8106)
+#
+# slaac.ritz hands each RDNSS and DNSSL option to a DnsLease; this is the
+# one netd keeps. It holds at most RA_DNS_MAX servers and one search list,
+# each until its lifetime ends, and remembers that something changed so the
+# caller republishes. The options carry no clock, so the caller names the
+# advertisement's arrival with `arrived` before applying it. Fixed-size and
+# heap-free.
+
+import ritzlib.net_addr { Ipv6Addr }
+import ritzlib.option { Option }
+
+import netstack.ndp { DnsslOption, RdnsOption }
+import netstack.slaac { DnsLease, SLAAC_INFINITE_MS }
+
+# The servers one lease keeps; later ones in an option are ignored.
+pub const RA_DNS_MAX: i64 = 4
+
+# The longest search list kept: the DNSSL names in RFC 1035 label form, as
+# the address record's search field holds them.
+pub const RA_SEARCH_MAX: i64 = 255
+
+# An RFC 8106 lifetime of all ones: the option never expires.
+const LIFETIME_INFINITE_S: u32 = 0xFFFF_FFFF
+const MS_PER_S: u64 = 1000
+
+pub struct RaDnsLease
+    now: u64                         # the advertisement being applied arrived then
+    servers: [4]Ipv6Addr             # RA_DNS_MAX
+    count: i64
+    servers_until: u64
+    search: [255]u8                  # RA_SEARCH_MAX
+    search_len: i64
+    search_until: u64
+    changed: bool
+
+impl RaDnsLease
+    # No servers and no search list.
+    pub fn new() -> RaDnsLease
+        RaDnsLease { count: 0, search_len: 0, changed: false }
+
+    # The advertisement about to be applied arrived at `now`: its options'
+    # lifetimes count from there.
+    pub fn arrived(self: @&RaDnsLease, now: u64)
+        self.now = now
+
+    # Forget everything, as on link loss.
+    pub fn clear(self: @&RaDnsLease)
+        self.count = 0
+        self.search_len = 0
+        self.changed = true
+
+    # Drop what has outlived its lifetime at `now`.
+    pub fn expire(self: @&RaDnsLease, now: u64)
+        if self.count > 0 and now >= self.servers_until
+            self.count = 0
+            self.changed = true
+        if self.search_len > 0 and now >= self.search_until
+            self.search_len = 0
+            self.changed = true
+
+    # When the earlier of the two lifetimes still running ends; None when
+    # neither will.
+    pub fn next_deadline(self: @RaDnsLease) -> Option<u64>
+        var at: u64 = SLAAC_INFINITE_MS
+        if self.count > 0
+            at = self.servers_until
+        if self.search_len > 0 and self.search_until < at
+            at = self.search_until
+        if at == SLAAC_INFINITE_MS
+            return None
+        Some(at)
+
+    # How many servers the lease holds.
+    pub fn len(self: @RaDnsLease) -> i64
+        self.count
+
+    # The `index`-th server, in the option's order, or None.
+    pub fn server(self: @RaDnsLease, index: i64) -> Option<Ipv6Addr>
+        if index < 0 or index >= self.count
+            return None
+        Some(self.servers[index])
+
+    # The search list's label bytes; empty when there is none.
+    pub fn search(self: @RaDnsLease) -> [u8]
+        let all: [u8] = @self.search
+        all[0..self.search_len]
+
+    # True once since anything the lease holds changed.
+    pub fn take_changed(self: @&RaDnsLease) -> bool
+        let was: bool = self.changed
+        self.changed = false
+        was
+
+impl DnsLease for RaDnsLease
+    fn set_rdnss(self: @&RaDnsLease, option: @RdnsOption)
+        self.changed = true
+        if option.lifetime == 0
+            self.count = 0
+            return
+        var n: i64 = 0
+        for i in 0..option.len()
+            if n == RA_DNS_MAX
+                break
+            match option.server(i)
+                Some(server) =>
+                    self.servers[n] = server
+                    n += 1
+                None => pass
+        self.count = n
+        self.servers_until = lifetime_end(self.now, option.lifetime)
+
+    fn set_dnssl(self: @&RaDnsLease, option: @DnsslOption)
+        self.changed = true
+        if option.lifetime == 0 or option.names.len > RA_SEARCH_MAX
+            self.search_len = 0
+            return
+        for i in 0..option.names.len
+            self.search[i] = option.names[i]
+        self.search_len = option.names.len
+        self.search_until = lifetime_end(self.now, option.lifetime)
+
+# The instant an RFC 8106 lifetime of `seconds` ends, counted from `now`.
+fn lifetime_end(now: u64, seconds: u32) -> u64
+    if seconds == LIFETIME_INFINITE_S
+        return SLAAC_INFINITE_MS
+    now + (seconds as u64) * MS_PER_S

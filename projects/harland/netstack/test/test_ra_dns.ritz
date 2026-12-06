@@ -1,0 +1,116 @@
+# Host tests of the router advertisements' DNS lease (netstack/src/ra_dns.ritz,
+# RFC 8106).
+
+import ritzlib.net_addr { Ipv6Addr }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_strview }
+
+import netstack.ndp { DnsslOption, RdnsOption }
+import netstack.ra_dns { RaDnsLease, RA_DNS_MAX, RA_SEARCH_MAX }
+import netstack.slaac { DnsLease }
+
+fn server_n(n: u16) -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, n])
+
+# An RDNSS option naming `count` servers fec0::1, fec0::2, ...
+[[test_helper]]
+fn rdnss(lifetime: u32, count: i64) -> RdnsOption
+    var option = RdnsOption.new(lifetime)
+    for i in 0..count
+        match option.add_server(server_n((i + 1) as u16))
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "the option has room"
+    option
+
+# "example.com" in label form, terminator included.
+fn example_names() -> [u8]
+    span_from_strview("\x07example\x03com\x00")
+
+[[test]]
+fn test_rdnss_servers_are_kept_in_order_until_their_lifetime() -> i32
+    var lease = RaDnsLease.new()
+    lease.arrived(1000)
+    let option = rdnss(30, 2)
+    lease.set_rdnss(@option)
+    assert lease.len() == 2, "both servers"
+    match lease.server(1)
+        Some(s) =>
+            assert s.equals(@server_n(2)), "the option's order"
+        None =>
+            assert false, "a second server"
+    assert lease.server(2).is_none(), "one past the end"
+    assert lease.next_deadline().unwrap_or(0) == 31000, "thirty seconds after arrival"
+    lease.expire(30999)
+    assert lease.len() == 2, "still live"
+    lease.expire(31000)
+    assert lease.len() == 0, "expired"
+    0
+
+[[test]]
+fn test_rdnss_keeps_at_most_ra_dns_max_servers() -> i32
+    var lease = RaDnsLease.new()
+    let option = rdnss(30, RA_DNS_MAX + 2)
+    lease.set_rdnss(@option)
+    assert lease.len() == RA_DNS_MAX, "the rest are ignored"
+    0
+
+[[test]]
+fn test_zero_lifetime_withdraws_the_servers() -> i32
+    var lease = RaDnsLease.new()
+    let option = rdnss(30, 1)
+    lease.set_rdnss(@option)
+    let gone = rdnss(0, 1)
+    lease.set_rdnss(@gone)
+    assert lease.len() == 0, "withdrawn"
+    assert lease.next_deadline().is_none(), "nothing left to expire"
+    0
+
+[[test]]
+fn test_infinite_lifetime_never_expires() -> i32
+    var lease = RaDnsLease.new()
+    let option = rdnss(0xFFFF_FFFF, 1)
+    lease.set_rdnss(@option)
+    assert lease.next_deadline().is_none(), "no deadline"
+    lease.expire(0xFFFF_FFFF_FFFF)
+    assert lease.len() == 1, "kept"
+    0
+
+[[test]]
+fn test_dnssl_names_are_kept_and_expire_first_when_shorter() -> i32
+    var lease = RaDnsLease.new()
+    let servers = rdnss(60, 1)
+    lease.set_rdnss(@servers)
+    let names = DnsslOption.with_names(10, example_names())
+    lease.set_dnssl(@names)
+    assert lease.search().len == 13, "the label bytes"
+    assert lease.search()[0] == 7, "the first label's length"
+    assert lease.next_deadline().unwrap_or(0) == 10000, "the shorter lifetime"
+    lease.expire(10000)
+    assert lease.search().len == 0, "the search list expired"
+    assert lease.len() == 1, "the servers did not"
+    0
+
+[[test]]
+fn test_take_changed_reports_each_change_once() -> i32
+    var lease = RaDnsLease.new()
+    assert not lease.take_changed(), "nothing yet"
+    let option = rdnss(30, 1)
+    lease.set_rdnss(@option)
+    assert lease.take_changed(), "the servers arrived"
+    assert not lease.take_changed(), "reported once"
+    lease.expire(30000)
+    assert lease.take_changed(), "the expiry"
+    lease.clear()
+    assert lease.take_changed(), "a clear"
+    0
+
+[[test]]
+fn test_search_list_past_the_cap_is_refused() -> i32
+    var big: [300]u8 = [1; 300]
+    let all: [u8] = @big
+    var lease = RaDnsLease.new()
+    let option = DnsslOption { lifetime: 30, count: 1, names: all[0..RA_SEARCH_MAX + 1] }
+    lease.set_dnssl(@option)
+    assert lease.search().len == 0, "too long for the record"
+    0

@@ -1,0 +1,191 @@
+# ritzlib.happy_eyeballs: RFC 8305 address interleaving, the Connection
+# Attempt Delay's bounds, and the connect race over loopback listeners on
+# ::1 and 127.0.0.1.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec }
+import ritzlib.happy_eyeballs {
+    DialError, HappyEyeballs, DEFAULT_ATTEMPT_DELAY_MS, MAX_ATTEMPT_DELAY_MS,
+    MIN_ATTEMPT_DELAY_MS, clamp_attempt_delay, interleave,
+}
+import ritzlib.net { Socket, socket_tcp_for }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+
+const RACE_TIMEOUT_MS: i64 = 3000
+
+fn v6(last: u16, port: u16) -> SocketAddr
+    SocketAddr.new(IpAddr.V6(Ipv6Addr.from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, last])), port)
+
+fn v4(last: u8, port: u16) -> SocketAddr
+    SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([192, 0, 2, last])), port)
+
+fn v6_loopback(port: u16) -> SocketAddr
+    SocketAddr.new(IpAddr.V6(Ipv6Addr.from_segments([0, 0, 0, 0, 0, 0, 0, 1])), port)
+
+fn v4_loopback(port: u16) -> SocketAddr
+    SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([127, 0, 0, 1])), port)
+
+# `got` and `want` hold the same addresses in the same order.
+[[test_helper]]
+fn same_order(got: @Vec<SocketAddr>, want: [SocketAddr]) -> bool
+    assert got.len == want.len
+    for i in 0..want.len
+        if not got[i].equals(@want[i])
+            return false
+    true
+
+[[test]]
+fn test_interleave_alternates_starting_with_v6() -> i32
+    var input: [3]SocketAddr = [v6(1, 80), v6(2, 80), v4(1, 80)]
+    var want: [3]SocketAddr = [v6(1, 80), v4(1, 80), v6(2, 80)]
+    let got: Vec<SocketAddr> = interleave(@input)
+    assert same_order(@got, @want), "v6a, v4a, v6b"
+    0
+
+[[test]]
+fn test_interleave_starts_with_the_first_answers_family() -> i32
+    var input: [4]SocketAddr = [v4(1, 80), v4(2, 80), v6(1, 80), v6(2, 80)]
+    var want: [4]SocketAddr = [v4(1, 80), v6(1, 80), v4(2, 80), v6(2, 80)]
+    let got: Vec<SocketAddr> = interleave(@input)
+    assert same_order(@got, @want), "v4a, v6a, v4b, v6b"
+    0
+
+[[test]]
+fn test_interleave_keeps_a_single_family_in_order() -> i32
+    var input: [3]SocketAddr = [v4(3, 80), v4(1, 80), v4(2, 80)]
+    let got: Vec<SocketAddr> = interleave(@input)
+    assert same_order(@got, @input), "one family is left as it came"
+    0
+
+[[test]]
+fn test_interleave_of_nothing_is_empty() -> i32
+    var input: [0]SocketAddr = []
+    let got: Vec<SocketAddr> = interleave(@input)
+    assert got.len == 0
+    0
+
+[[test]]
+fn test_clamp_attempt_delay_keeps_the_rfc_bounds() -> i32
+    assert clamp_attempt_delay(10) == MIN_ATTEMPT_DELAY_MS
+    assert clamp_attempt_delay(MIN_ATTEMPT_DELAY_MS) == 100
+    assert clamp_attempt_delay(DEFAULT_ATTEMPT_DELAY_MS) == 250
+    assert clamp_attempt_delay(MAX_ATTEMPT_DELAY_MS) == 2000
+    assert clamp_attempt_delay(60000) == MAX_ATTEMPT_DELAY_MS
+    let he: HappyEyeballs = HappyEyeballs.new().with_attempt_delay(5)
+    assert he.attempt_delay_ms == MIN_ATTEMPT_DELAY_MS
+    assert HappyEyeballs.new().attempt_delay_ms == DEFAULT_ATTEMPT_DELAY_MS
+    0
+
+# A TCP listener on `at` (port 0: the kernel picks one).
+fn listen_on(at: @SocketAddr) -> Result<Socket, Errno>
+    var sock: Socket = socket_tcp_for(at)?
+    sock.bind_to(at)?
+    sock.listen(4)?
+    Ok(sock)
+
+# A port nothing listens on, at `at`'s address: one a listener just gave up.
+fn closed_port(at: @SocketAddr) -> Result<u16, Errno>
+    var sock: Socket = listen_on(at)?
+    let port: u16 = sock.local_port()? as u16
+    sock.close()?
+    Ok(port)
+
+[[test]]
+fn test_connect_prefers_the_first_address_when_both_answer() -> i32
+    var l6: Socket = match listen_on(@v6_loopback(0))
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a listener on [::1]"
+            return 1
+    var l4: Socket = match listen_on(@v4_loopback(0))
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a listener on 127.0.0.1"
+            return 1
+    let p6: u16 = l6.local_port().unwrap_or(0) as u16
+    let p4: u16 = l4.local_port().unwrap_or(0) as u16
+    var addrs: [2]SocketAddr = [v6_loopback(p6), v4_loopback(p4)]
+    let he: HappyEyeballs = HappyEyeballs.new().with_timeout(RACE_TIMEOUT_MS)
+    match he.connect(@addrs)
+        Ok(sock) =>
+            var conn: Socket = sock
+            match l6.accept_nonblock()
+                Ok(peer) =>
+                    var accepted: Socket = peer
+                    accepted.close()
+                Err(_) =>
+                    assert false, "the [::1] listener has the connection"
+            conn.close()
+        Err(_) =>
+            assert false, "the race connects"
+    l6.close()
+    l4.close()
+    0
+
+[[test]]
+fn test_connect_falls_back_to_v4_when_v6_is_refused() -> i32
+    let dead6: u16 = match closed_port(@v6_loopback(0))
+        Ok(p) => p
+        Err(_) =>
+            assert false, "a closed [::1] port"
+            return 1
+    var l4: Socket = match listen_on(@v4_loopback(0))
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a listener on 127.0.0.1"
+            return 1
+    let p4: u16 = l4.local_port().unwrap_or(0) as u16
+    var addrs: [2]SocketAddr = [v6_loopback(dead6), v4_loopback(p4)]
+    let he: HappyEyeballs = HappyEyeballs.new().with_timeout(RACE_TIMEOUT_MS)
+    match he.connect(@addrs)
+        Ok(sock) =>
+            var conn: Socket = sock
+            assert l4.accept().is_ok(), "the 127.0.0.1 listener has the connection"
+            conn.close()
+        Err(_) =>
+            assert false, "the IPv4 address answers"
+    l4.close()
+    0
+
+[[test]]
+fn test_connect_reports_the_last_failure_when_all_refuse() -> i32
+    let dead6: u16 = match closed_port(@v6_loopback(0))
+        Ok(p) => p
+        Err(_) =>
+            assert false, "a closed [::1] port"
+            return 1
+    let dead4: u16 = match closed_port(@v4_loopback(0))
+        Ok(p) => p
+        Err(_) =>
+            assert false, "a closed 127.0.0.1 port"
+            return 1
+    var addrs: [2]SocketAddr = [v6_loopback(dead6), v4_loopback(dead4)]
+    let he: HappyEyeballs = HappyEyeballs.new().with_timeout(RACE_TIMEOUT_MS)
+    match he.connect(@addrs)
+        Ok(_) =>
+            assert false, "nothing listens"
+        Err(e) =>
+            match e
+                DialError.Failed(errno) =>
+                    match errno
+                        ConnRefused => pass
+                        _ =>
+                            assert false, "the refusal's errno"
+                _ =>
+                    assert false, "Err(Failed(ConnRefused))"
+    0
+
+[[test]]
+fn test_connect_with_no_addresses_is_no_addresses() -> i32
+    var addrs: [0]SocketAddr = []
+    match HappyEyeballs.new().connect(@addrs)
+        Ok(_) =>
+            assert false, "nothing to connect to"
+        Err(e) =>
+            match e
+                DialError.NoAddresses => pass
+                _ =>
+                    assert false, "Err(NoAddresses)"
+    0

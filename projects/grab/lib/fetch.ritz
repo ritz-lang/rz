@@ -10,8 +10,8 @@
 # Location on a fresh connection or returns the decoded body. An https ->
 # http redirect is refused unless --allow-downgrade names it. An IP-literal
 # host is used as it is; a reg-name goes through the platform's host lookup
-# (dns.lookup), and its first IPv4 address is dialled, since both TCPs are
-# IPv4-only.
+# (dns.lookup), and the dial function is handed every address it found, IPv6
+# and IPv4, to choose among.
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { fd_stderr }
@@ -21,12 +21,12 @@ import ritzlib.instant { Instant }
 import ritzlib.io { eprints }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Span }
+import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.tty { is_terminal }
 import ritzlib.url { Url }
-import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.net_addr { IpAddr, SocketAddr }
 
 import http.client { Client, client_new }
 import http.limits { H1_MAX_DECOMPRESSED_BODY }
@@ -63,7 +63,6 @@ pub enum FetchError
     Unresolved                     # the host lookup found no address
         host: String
         why: LookupError
-    UnsupportedAddress             # only IPv6 to dial: grab's TCP is IPv4-only
     Connect(StreamError)           # the socket or the connect failed
     Protocol(HttpError)            # the peer's bytes were not HTTP
     TooManyRedirects(i64)          # the cap was reached
@@ -101,8 +100,6 @@ impl FetchError
                 var out: String = string_new()
                 format_into(@&out, "cannot resolve '{host.as_view()}': {why.describe().as_view()}")
                 out
-            UnsupportedAddress =>
-                string_from("IPv6 addresses are not connectable yet (ritzlib net is IPv4-only)")
             Connect(why) =>
                 if stream_timed_out(why)
                     string_from("timed out")
@@ -169,7 +166,6 @@ impl FetchError
             NoAuthority => ExitCode.Usage
             BadRedirect(_) => ExitCode.Protocol
             Unresolved(_, _) => ExitCode.Resolve
-            UnsupportedAddress => ExitCode.Connect
             Connect(why) =>
                 if stream_timed_out(why) then ExitCode.TimedOut else ExitCode.Connect
             Protocol(why) =>
@@ -186,10 +182,11 @@ impl FetchError
                 if tls_timed_out(why) then ExitCode.TimedOut else ExitCode.Tls
             DowngradeRefused => ExitCode.Protocol
 
-# Where to connect: an IPv4 address and port, the host as the URL names it
-# (the TLS server name), and whether the scheme is TLS.
+# Where to connect: every address and port the host has (never empty), the
+# host as the URL names it (the TLS server name), and whether the scheme is
+# TLS.
 struct ResolvedAddr
-    addr: SocketAddr
+    addrs: Vec<SocketAddr>
     host: String
     tls: bool
 
@@ -431,7 +428,9 @@ pub fn fetch<S: Stream>(
     var redirects: i64 = 0
     loop
         let target: ResolvedAddr = resolve_host(@url, lookup)?
-        let endpoint: Endpoint = Endpoint { addr: target.addr, max_time_ms: opts.max_time_ms }
+        let endpoint: Endpoint = Endpoint {
+            addrs: span_from_vec<SocketAddr>(@target.addrs), max_time_ms: opts.max_time_ms
+        }
         let stream: S = match dial(@endpoint)
             Ok(connected) => connected
             Err(why) => return Err(FetchError.Connect(why))
@@ -473,9 +472,9 @@ pub fn fetch<S: Stream>(
                     range_ignored: ignored,
                 })
 
-# The connect address for `url`: an IPv4 literal, or the first IPv4 address
-# `lookup` gives its host name, or the error that says why there is none.
-# Runs before any socket is opened.
+# The connect addresses for `url`: its IP literal, or every address `lookup`
+# gives its host name in the order given, or the error that says why there
+# is none. Runs before any socket is opened.
 fn resolve_host(
     url: @Url, lookup: fn(StrView) -> Result<Vec<IpAddr>, LookupError>
 ) -> Result<ResolvedAddr, FetchError>
@@ -494,11 +493,9 @@ fn resolve_host(
     let port_value: u16 = url.port().unwrap_or(default_port)
     match url.host_addr()
         Some(ip) =>
-            match ip
-                IpAddr.V4(v4) =>
-                    let addr: SocketAddr = SocketAddr.new(ip, port_value)
-                    Ok(ResolvedAddr { addr: addr, host: v4.to_string(), tls: tls })
-                IpAddr.V6(_) => Err(FetchError.UnsupportedAddress)
+            var addrs: Vec<SocketAddr> = vec_new<SocketAddr>()
+            addrs.push(SocketAddr.new(ip, port_value))
+            Ok(ResolvedAddr { addrs: addrs, host: ip.to_string(), tls: tls })
         None =>
             let name: StrView = match url.host_name()
                 Some(text) => text
@@ -506,19 +503,13 @@ fn resolve_host(
             let found: Vec<IpAddr> = match lookup(name)
                 Ok(ips) => ips
                 Err(why) => return Err(FetchError.Unresolved { host: String.from(name), why: why })
-            match first_v4(@found)
-                Some(v4) =>
-                    let addr: SocketAddr = SocketAddr.new(IpAddr.V4(v4), port_value)
-                    Ok(ResolvedAddr { addr: addr, host: String.from(name), tls: tls })
-                None => Err(FetchError.UnsupportedAddress)
-
-# The first IPv4 address in `ips`, or None when every one is IPv6.
-fn first_v4(ips: @Vec<IpAddr>) -> Option<Ipv4Addr>
-    for i in 0..ips.len
-        match ips[i]
-            V4(v4) => return Some(v4)
-            V6(_) => pass
-    None
+            if found.len == 0
+                let none: LookupError = LookupError.NotFound
+                return Err(FetchError.Unresolved { host: String.from(name), why: none })
+            var addrs: Vec<SocketAddr> = vec_new<SocketAddr>()
+            for i in 0..found.len
+                addrs.push(SocketAddr.new(found[i], port_value))
+            Ok(ResolvedAddr { addrs: addrs, host: String.from(name), tls: tls })
 
 # Why setting up the TLS half of a connection failed, as a fetch failure.
 fn tls_setup_error(why: TlsSetupError) -> FetchError
