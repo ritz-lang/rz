@@ -1,13 +1,14 @@
 # test/test_jpeg_parts.ritz - the JPEG decoder's pieces on hand-worked
-# inputs: Huffman tables, the entropy bit reader, the IDCT, chroma
-# upsampling and YCbCr conversion.
+# inputs: Huffman tables, the entropy bit reader, a progressive scan's
+# parameters and passes, the IDCT, chroma upsampling and YCbCr conversion.
 
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 
 import imaging.image { ImageError, Rgba }
 import imaging.jpeg_colour { Plane, ycc_to_rgba }
 import imaging.jpeg_huffman { JpegBits, JpegHuffman, build_huffman }
-import imaging.jpeg_idct { idct_block }
+import imaging.jpeg_idct { ZIGZAG, idct_block }
+import imaging.jpeg_progressive { Pass, Progression }
 
 
 # A table with codes 0 (1 bit) -> 'a', 10 -> 'b', 11 -> 'c'.
@@ -167,4 +168,132 @@ fn test_plane_upsample_replicates_a_narrow_plane() -> i32
             assert full.at(2, 1) == 80, "cropped to three columns"
         Err(_) =>
             assert false, "upsampling allocates"
+    0
+
+
+# A table with codes 0, 10 and 11 for `zero`, `one` and `two`.
+[[test_helper]]
+fn three_code_table(zero: u8, one: u8, two: u8) -> JpegHuffman
+    var counts: [16]u8 = [0; 16]
+    counts[0] = 1
+    counts[1] = 2
+    let symbols: [3]u8 = [zero, one, two]
+    match build_huffman(@counts, @symbols)
+        Ok(t) => t
+        Err(_) =>
+            assert false, "a valid table builds"
+            JpegHuffman.empty()
+
+
+# The progression a scan's Ss, Se and Ah/Al make, failing the test when it
+# is refused.
+[[test_helper]]
+fn progression(start: u8, end: u8, approximation: u8, components: i64) -> Progression
+    match Progression.parse(start, end, approximation, components)
+        Ok(p) => p
+        Err(_) =>
+            assert false, "valid scan parameters"
+            Progression.whole_block()
+
+
+[[test_helper]]
+fn refused(start: u8, end: u8, approximation: u8, components: i64)
+    match Progression.parse(start, end, approximation, components)
+        Ok(_) =>
+            assert false, "invalid scan parameters are refused"
+        Err(e) =>
+            match e
+                ImageError.BadHeader => pass
+                _ =>
+                    assert false, "is BadHeader"
+
+
+[[test]]
+fn test_progression_parse_names_each_pass() -> i32
+    assert progression(0, 0, 0x01, 3).pass() == Pass.DcFirst, "DC, Al 1"
+    assert progression(0, 0, 0x10, 3).pass() == Pass.DcRefine, "DC, Ah 1 Al 0"
+    assert progression(1, 63, 0x02, 1).pass() == Pass.AcFirst, "AC 1..63, Al 2"
+    assert progression(6, 6, 0x21, 1).pass() == Pass.AcRefine, "AC 6..6, Ah 2 Al 1"
+    assert progression(0, 0, 0, 1).is_dc(), "a DC band"
+    assert not progression(1, 5, 0, 1).is_dc(), "an AC band"
+    let whole: Progression = Progression.whole_block()
+    assert whole.is_dc(), "a sequential scan sends DC"
+    assert whole.pass() == Pass.DcFirst, "and every bit of it"
+    0
+
+
+[[test]]
+fn test_progression_parse_refuses_bad_parameters() -> i32
+    refused(0, 5, 0, 1)                        # a DC band holds one coefficient
+    refused(1, 63, 0, 2)                       # an AC band is one component's
+    refused(6, 5, 0, 1)                        # Ss past Se
+    refused(1, 64, 0, 1)                       # Se past the block
+    refused(0, 0, 0x0E, 1)                     # Al past 13
+    refused(0, 0, 0x20, 1)                     # a refinement of two bits
+    0
+
+
+# DC first with Al = 1 sends the value's high bits; a refinement adds bit 0.
+[[test]]
+fn test_progression_decode_block_dc_first_then_refine() -> i32
+    let categories: JpegHuffman = three_code_table(0, 1, 2)
+    # 11 (category 2) 11 (+3), then the refinement bit 1: 1111 1000.
+    let data: [1]u8 = [0xF8]
+    var bits: JpegBits = JpegBits.new(@data, 0)
+    var block: Vec<i16> = vec_zeroed<i16>(64)
+    var pred: i64 = 0
+    var first: Progression = progression(0, 0, 0x01, 1)
+    assert first.decode_block(@&bits, @categories, @categories, @&pred, block[0..64]).is_ok(), "DC"
+    assert pred == 3, "the prediction holds the point-transformed value"
+    assert block[0] == 6, "3 << 1"
+    var refine: Progression = progression(0, 0, 0x10, 1)
+    assert refine.decode_block(@&bits, @categories, @categories, @&pred, block[0..64]).is_ok(), "bit 0"
+    assert block[0] == 7, "6 | 1"
+    0
+
+
+# An end-of-band run covers the blocks after the one that codes it, which
+# then read no bits.
+[[test]]
+fn test_progression_decode_block_ac_first_end_of_band_run() -> i32
+    # 0 -> run 1 size 1, 10 -> EOB1 (two blocks plus one bit), 11 -> EOB.
+    let ac: JpegHuffman = three_code_table(0x11, 0x10, 0x00)
+    # Block 1: 0, sign bit 1 (+1), then 10 and run bit 1: a run of three.
+    # Block 4: 11. So 0 1 10 1 11 and a padding 0: 0110 1110.
+    let data: [1]u8 = [0x6E]
+    var bits: JpegBits = JpegBits.new(@data, 0)
+    var p: Progression = progression(1, 63, 0x01, 1)
+    var pred: i64 = 0
+    var blocks: Vec<i16> = vec_zeroed<i16>(4 * 64)
+    for b in 0..4
+        let block: [i16] = blocks[(b * 64)..((b + 1) * 64)]
+        assert p.decode_block(@&bits, @ac, @ac, @&pred, block).is_ok(), "each block decodes"
+    assert blocks[ZIGZAG[2]] == 2, "zigzag 2 is +1 << Al"
+    var nonzero: i64 = 0
+    for i in 0..(4 * 64)
+        if blocks[i] != 0
+            nonzero += 1
+    assert nonzero == 1, "the run's blocks and the last are empty"
+    assert bits.bits(1) == 0, "the padding bit is next: block 4 read 11"
+    0
+
+
+# A refinement corrects the nonzero coefficients it passes and places a new
+# one of magnitude 1 after the zeros its run counts.
+[[test]]
+fn test_progression_decode_block_ac_refine_corrects_and_adds() -> i32
+    # 0 -> run 0 size 1, 10 -> unused, 11 -> EOB.
+    let ac: JpegHuffman = three_code_table(0x01, 0xF0, 0x00)
+    # 0, sign bit 1 (+1), correction bit 1 for zigzag 1; then 11: 0111 1000.
+    let data: [1]u8 = [0x78]
+    var bits: JpegBits = JpegBits.new(@data, 0)
+    var block: Vec<i16> = vec_zeroed<i16>(64)
+    block[ZIGZAG[1]] = 2
+    block[ZIGZAG[3]] = -2
+    var p: Progression = progression(1, 63, 0x10, 1)
+    var pred: i64 = 0
+    assert p.decode_block(@&bits, @ac, @ac, @&pred, block[0..64]).is_ok(), "the block decodes"
+    assert block[ZIGZAG[1]] == 3, "2 corrected away from zero"
+    assert block[ZIGZAG[2]] == 1, "the new coefficient at the first zero"
+    assert block[ZIGZAG[3]] == -2, "the EOB run reads 0 for its correction"
     0

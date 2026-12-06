@@ -1,13 +1,15 @@
-# lib/jpeg_decode.ritz - baseline JPEG bytes to an RGBA8 Image.
+# lib/jpeg_decode.ritz - baseline and progressive JPEG bytes to an RGBA8 Image.
 #
-# Reads the marker segments of a JFIF/baseline file (ITU T.81): the
-# quantization and Huffman tables, the frame header (SOF0 or SOF1, 8-bit, one
-# grey or three YCbCr components, any integral sampling factors) and each
-# sequential Huffman scan, interleaved or not, with restart intervals. Each
-# block is decoded (jpeg_huffman), dequantized and inverse-transformed
-# (jpeg_idct) into its component's plane; jpeg_colour then upsamples the
-# chroma and converts to RGBA. Progressive, lossless, hierarchical and
-# arithmetic-coded files, and CMYK, are refused as Unsupported.
+# Reads the marker segments of a JFIF file (ITU T.81): the quantization and
+# Huffman tables, the frame header (SOF0, SOF1 or SOF2, 8-bit, one grey or
+# three YCbCr components, any integral sampling factors) and each Huffman
+# scan, interleaved or not, with restart intervals. A sequential scan's
+# blocks are decoded (jpeg_huffman), dequantized and inverse-transformed
+# (jpeg_idct) into their component's plane as they arrive. A progressive
+# frame keeps each component's coefficients until its last scan
+# (jpeg_progressive) and transforms them then. jpeg_colour upsamples the
+# chroma and converts to RGBA. Lossless, hierarchical and arithmetic-coded
+# files, and CMYK, are refused as Unsupported.
 
 import ritzlib.endian { endian_read_u16_be }
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
@@ -17,7 +19,8 @@ import ritzlib.result { Result }
 import image { Image, ImageError, check_dimensions }
 import jpeg_colour { Plane, planes_to_image }
 import jpeg_huffman { JpegBits, JpegHuffman, MARKER_PREFIX, RST0, RST7, build_huffman }
-import jpeg_idct { BLOCK_LEN, idct_block }
+import jpeg_idct { BLOCK_LEN, ZIGZAG, idct_block }
+import jpeg_progressive { Pass, Progression }
 
 const SOI: u8 = 0xD8
 const EOI: u8 = 0xD9
@@ -54,15 +57,6 @@ const SOS_COMPONENT_LEN: i64 = 2
 const HIGH_NIBBLE: u8 = 4       # the shift to a byte's high four bits
 const LOW_NIBBLE: u8 = 0x0F
 
-# Coefficient k in zigzag order sits at ZIGZAG[k] in the natural 8x8 order.
-const ZIGZAG: [64]i64 = [
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
-    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
-    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
-    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
-]
-
-
 # One quantization table.
 struct QuantTable
     factors: [64]i64            # natural order
@@ -84,6 +78,15 @@ struct Component
     v: i64                      # vertical sampling factor
     quant: i64                  # quantization table slot
     plane: Plane
+    # A progressive frame's quantized coefficients, 64 per block in natural
+    # order, one block for each of the plane's; empty in a sequential frame.
+    coefficients: Vec<i16>
+    blocks_across: i64
+    # The quantization table as the component's first scan found it, which
+    # a progressive frame's coefficients are dequantized with; undefined
+    # until that scan.
+    latched: QuantTable
+    dc_sent: bool               # a scan has sent its DC coefficients
 
 
 impl Component
@@ -95,9 +98,34 @@ impl Component
         let origin: i64 = by * BLOCK_SIZE * stride + bx * BLOCK_SIZE
         idct_block(coefficients, self.plane.samples[0..self.plane.samples.len()], origin, stride)
 
+    # The coefficients of the block at block column `bx`, row `by` of a
+    # progressive frame.
+    fn block(self: @&Component, bx: i64, by: i64) -> [i16]
+        let at: i64 = (by * self.blocks_across + bx) * BLOCK_LEN
+        self.coefficients[at..(at + BLOCK_LEN)]
+
+    # Dequantizes and inverse-transforms every block of a progressive
+    # frame's coefficients into the plane.
+    fn transform_blocks(self: @&Component)
+        let blocks_down: i64 = self.plane.samples.len() / (self.plane.stride * BLOCK_SIZE)
+        for by in 0..blocks_down
+            for bx in 0..self.blocks_across
+                let at: i64 = (by * self.blocks_across + bx) * BLOCK_LEN
+                var dequantized: [64]i64 = [0; 64]
+                for k in 0..BLOCK_LEN
+                    dequantized[k] = (self.coefficients[at + k] as i64) * self.latched.factors[k]
+                self.write_block(@dequantized, bx, by)
+
+
+# How a frame's scans code its blocks.
+enum Coding
+    Sequential                  # SOF0, SOF1: each block whole, in one scan
+    Progressive                 # SOF2: bands and bits of each block over many scans
+
 
 # The frame header and its components.
 struct Frame
+    coding: Coding
     width: i64
     height: i64
     h_max: i64
@@ -105,6 +133,23 @@ struct Frame
     mcus_x: i64
     mcus_y: i64
     components: Vec<Component>
+
+
+impl Frame
+    fn is_progressive(self: @Frame) -> bool
+        match self.coding
+            Coding.Sequential => false
+            Coding.Progressive => true
+
+    # Records that `scan` codes its components: each latches its
+    # quantization table at its first scan, and a DC scan sends its DC.
+    fn begin_scan(self: @&Frame, scan: @Scan, tables: @Tables)
+        for j in 0..scan.members.len()
+            var c: @&Component = @&self.components[scan.members[j].index]
+            if not c.latched.defined
+                c.latched = tables.quant[c.quant]
+            if scan.progression.is_dc()
+                c.dc_sent = true
 
 
 # One component as a scan codes it.
@@ -118,25 +163,33 @@ struct ScanMember
 # The components a scan codes, in the order its MCUs hold them.
 struct Scan
     members: Vec<ScanMember>
+    progression: Progression    # in a progressive frame, what the scan sends
 
 
 impl Scan
-    # Starts each component's DC prediction from zero, as a scan and each
-    # restart interval do.
-    fn reset_predictions(self: @&Scan)
+    # Starts each component's DC prediction from zero and ends any
+    # end-of-band run, as a scan and each restart interval do.
+    fn restart(self: @&Scan)
         for j in 0..self.members.len()
             self.members[j].pred = 0
+        self.progression.restart()
 
 
-# Decode the baseline JPEG in `bytes` to RGBA8. The image owns its pixels;
-# `bytes` is only borrowed.
+# Decode the baseline or progressive JPEG in `bytes` to RGBA8. The image owns
+# its pixels; `bytes` is only borrowed.
+#
+# A progressive file the data cuts short, once its first scan is whole, is
+# drawn from what it holds, as libjpeg draws it: the scan in progress has
+# refined the blocks before the cut and none after.
 #
 # Errors: UnknownFormat without the SOI marker; Truncated when the data ends
-# before a segment or a scan does; BadHeader for a malformed segment;
-# BadDimensions for a frame past the limits; Unsupported for a progressive,
-# lossless, hierarchical, arithmetic-coded, 12-bit or CMYK file; MissingChunk
-# without a frame, a scan, or a table a scan uses; BadHuffman for an invalid
-# table or code; BadImageData for a missing restart marker.
+# before a segment or a scan does (in a progressive file, before the first
+# scan does); BadHeader for a malformed segment or scan parameters, or an AC
+# scan before its component's DC; BadDimensions for a frame past the limits;
+# Unsupported for a lossless, hierarchical, arithmetic-coded, 12-bit or CMYK
+# file; MissingChunk without a frame, a scan, or a table a scan uses;
+# BadHuffman for an invalid table or code; BadImageData for a missing
+# restart marker.
 pub fn jpeg_decode(bytes: [u8]) -> Result<Image, ImageError>
     if not is_jpeg(bytes)
         return Err(ImageError.UnknownFormat)
@@ -153,15 +206,42 @@ pub fn jpeg_decode(bytes: [u8]) -> Result<Image, ImageError>
             break
         if segment.kind == SOS
             var scan: Scan = parse_scan(@frame, @tables, segment.data)?
-            markers.at = decode_scan(@&frame, @tables, @&scan, bytes, markers.at)?
+            frame.begin_scan(@scan, @tables)
+            let decoded: Result<i64, ImageError> = decode_scan(
+                @&frame, @tables, @&scan, bytes, markers.at)
+            match scan_end(@frame, scans, decoded)?
+                Some(at) => markers.at = at
+                None => break
             scans += 1
-        else if segment.kind == SOF0 or segment.kind == SOF1
+        else if is_frame(segment.kind)
             return Err(ImageError.BadHeader)
         else
             apply_segment(@&tables, @segment)?
     if scans == 0
         return Err(ImageError.MissingChunk("no JPEG scan"))
+    if frame.is_progressive()
+        for i in 0..frame.components.len()
+            frame.components[i].transform_blocks()
     assemble(@frame)
+
+
+# Where the data after a decoded scan starts; None when a progressive file
+# ends inside a scan after `scans_before` whole ones, so the decode stops and
+# draws what it has; the scan's error otherwise.
+fn scan_end(
+    frame: @Frame,
+    scans_before: i64,
+    decoded: Result<i64, ImageError>,
+) -> Result<Option<i64>, ImageError>
+    match decoded
+        Ok(end) => Ok(Some(end))
+        Err(e) =>
+            match e
+                ImageError.Truncated =>
+                    if frame.is_progressive() and scans_before > 0
+                        return Ok(None)
+                    Err(e)
+                _ => Err(e)
 
 
 # One marker and its segment's data; the data is empty for a marker that
@@ -205,8 +285,8 @@ fn read_to_frame(markers: @&MarkerReader, tables: @&Tables) -> Result<Frame, Ima
             return Err(ImageError.MissingChunk("no JPEG frame header"))
         if segment.kind == SOS
             return Err(ImageError.MissingChunk("a scan before the frame header"))
-        if segment.kind == SOF0 or segment.kind == SOF1
-            return parse_frame(segment.data)
+        if is_frame(segment.kind)
+            return parse_frame(segment.data, coding_of(segment.kind))
         apply_segment(tables, @segment)?
 
 
@@ -214,8 +294,6 @@ fn read_to_frame(markers: @&MarkerReader, tables: @&Tables) -> Result<Frame, Ima
 # decoder does not read; skips everything else (APPn, COM, ...).
 fn apply_segment(tables: @&Tables, segment: @Segment) -> Result<(), ImageError>
     let kind: u8 = segment.kind
-    if kind == SOF2
-        return Err(ImageError.Unsupported("a progressive JPEG"))
     if is_other_frame(kind)
         return Err(ImageError.Unsupported("a lossless, hierarchical or arithmetic-coded JPEG"))
     if kind == DQT
@@ -232,6 +310,16 @@ fn apply_segment(tables: @&Tables, segment: @Segment) -> Result<(), ImageError>
 # True when `bytes` starts with a JPEG's SOI marker.
 pub fn is_jpeg(bytes: [u8]) -> bool
     bytes.len >= 2 and bytes[0] == MARKER_PREFIX and bytes[1] == SOI
+
+
+# A frame header this decoder reads: SOF0, SOF1 or SOF2.
+fn is_frame(marker: u8) -> bool
+    marker == SOF0 or marker == SOF1 or marker == SOF2
+
+
+# How the scans of a frame with header `marker` (is_frame) code its blocks.
+fn coding_of(marker: u8) -> Coding
+    if marker == SOF2 then Coding.Progressive else Coding.Sequential
 
 
 # A frame type this decoder does not read: SOF3, SOF5-7, SOF9-11, SOF13-15.
@@ -323,9 +411,11 @@ fn parse_huffman(tables: @&Tables, segment: [u8]) -> Result<(), ImageError>
     Ok(())
 
 
-# SOF0/SOF1: the size, the components and their sampling, with a zeroed
-# plane for each sized to whole MCUs.
-fn parse_frame(segment: [u8]) -> Result<Frame, ImageError>
+# SOF0/SOF1/SOF2: the size, the components and their sampling, with a zeroed
+# plane for each sized to whole MCUs and, when the coding is progressive,
+# zeroed coefficients for each of the plane's blocks: two bytes a sample, so
+# the frame's limits bound them as they bound the planes.
+fn parse_frame(segment: [u8], coding: Coding) -> Result<Frame, ImageError>
     if segment.len < SOF_HEADER_LEN
         return Err(ImageError.BadHeader)
     if segment[0] != SAMPLE_PRECISION
@@ -353,6 +443,7 @@ fn parse_frame(segment: [u8]) -> Result<Frame, ImageError>
         v_max = if v > v_max then v else v_max
 
     var frame: Frame = Frame {
+        coding: coding,
         width: width,
         height: height,
         h_max: h_max,
@@ -368,8 +459,21 @@ fn parse_frame(segment: [u8]) -> Result<Frame, ImageError>
         if h_max % h != 0 or v_max % v != 0
             return Err(ImageError.Unsupported("a JPEG with non-integral chroma sampling"))
         let plane: Plane = component_plane(@frame, h, v)?
-        let quant: i64 = segment[at + 2] as i64
-        let c: Component = Component { id: segment[at], h: h, v: v, quant: quant, plane: plane }
+        let coefficient_count: i64 = if frame.is_progressive() then plane.samples.len() else 0
+        let coefficients: Vec<i16> = vec_zeroed<i16>(coefficient_count)
+        if coefficients.len() != coefficient_count
+            return Err(ImageError.OutOfMemory)
+        let c: Component = Component {
+            id: segment[at],
+            h: h,
+            v: v,
+            quant: segment[at + 2] as i64,
+            blocks_across: plane.stride / BLOCK_SIZE,
+            plane: plane,
+            coefficients: coefficients,
+            latched: QuantTable { factors: [0; 64], defined: false },
+            dc_sent: false,
+        }
         if not frame.components.push(c)
             return Err(ImageError.OutOfMemory)
     Ok(frame)
@@ -396,10 +500,12 @@ fn ceil_div(a: i64, b: i64) -> i64
     (a + b - 1) / b
 
 
-# SOS: the components the scan codes and their tables. BadHeader for an
-# unknown or repeated component, a table slot out of range, an MCU over ten
-# blocks or spectral bounds other than a sequential scan's; MissingChunk when
-# a table it names was never defined.
+# SOS: the components the scan codes, their tables and, in a progressive
+# frame, what the scan sends of them. BadHeader for an unknown or repeated
+# component, a table slot out of range, an MCU over ten blocks, scan
+# parameters the frame does not allow (Progression.parse; a sequential scan
+# sends all 64 coefficients whole) or an AC scan of a component whose DC no
+# scan has sent; MissingChunk when a table it uses was never defined.
 fn parse_scan(frame: @Frame, tables: @Tables, segment: [u8]) -> Result<Scan, ImageError>
     if segment.len < 1
         return Err(ImageError.BadHeader)
@@ -407,7 +513,19 @@ fn parse_scan(frame: @Frame, tables: @Tables, segment: [u8]) -> Result<Scan, Ima
     let spectral: i64 = 1 + SOS_COMPONENT_LEN * count
     if count < 1 or count > frame.components.len() or segment.len != spectral + 3
         return Err(ImageError.BadHeader)
-    var scan: Scan = Scan { members: vec_new<ScanMember>() }
+    let first: u8 = segment[spectral]
+    let last: u8 = segment[spectral + 1]
+    let approximation: u8 = segment[spectral + 2]
+    var progression: Progression = Progression.whole_block()
+    if frame.is_progressive()
+        progression = Progression.parse(first, last, approximation, count)?
+    else if first != 0 or (last as i64) != LAST_COEFFICIENT or approximation != 0
+        return Err(ImageError.BadHeader)
+    # A sequential scan uses both tables; a progressive one only its pass's.
+    let uses_dc: bool = not frame.is_progressive() or progression.pass() == Pass.DcFirst
+    let uses_ac: bool = not frame.is_progressive() or not progression.is_dc()
+
+    var scan: Scan = Scan { members: vec_new<ScanMember>(), progression: progression }
     var blocks: i64 = 0
     for i in 0..count
         let at: i64 = 1 + SOS_COMPONENT_LEN * i
@@ -421,20 +539,17 @@ fn parse_scan(frame: @Frame, tables: @Tables, segment: [u8]) -> Result<Scan, Ima
         let ac: i64 = (segment[at + 1] & LOW_NIBBLE) as i64
         if dc >= MAX_TABLES or ac >= MAX_TABLES
             return Err(ImageError.BadHeader)
-        if not tables.dc[dc].defined or not tables.ac[ac].defined
-            return Err(ImageError.MissingChunk("a Huffman table the scan uses"))
         let c: @Component = @frame.components[index]
+        if frame.is_progressive() and not progression.is_dc() and not c.dc_sent
+            return Err(ImageError.BadHeader)
+        if (uses_dc and not tables.dc[dc].defined) or (uses_ac and not tables.ac[ac].defined)
+            return Err(ImageError.MissingChunk("a Huffman table the scan uses"))
         if not tables.quant[c.quant].defined
             return Err(ImageError.MissingChunk("a quantization table the scan uses"))
         blocks += c.h * c.v
         if not scan.members.push(ScanMember { index: index, dc: dc, ac: ac, pred: 0 })
             return Err(ImageError.OutOfMemory)
     if count > 1 and blocks > MAX_BLOCKS_PER_MCU
-        return Err(ImageError.BadHeader)
-    let first: u8 = segment[spectral]
-    let last: i64 = segment[spectral + 1] as i64
-    let approximation: u8 = segment[spectral + 2]
-    if first != 0 or last != LAST_COEFFICIENT or approximation != 0
         return Err(ImageError.BadHeader)
     Ok(scan)
 
@@ -446,10 +561,10 @@ fn component_index(frame: @Frame, id: u8) -> Option<i64>
     None
 
 
-# Decodes the entropy-coded data at `bytes[at]` into the scan's planes and
-# returns the offset of the marker after it. Truncated when the scan needs
-# bits past the end of the data or past the next marker; BadImageData for a
-# missing or wrong restart marker.
+# Decodes the entropy-coded data at `bytes[at]` into the scan's planes, or
+# a progressive frame's coefficients, and returns the offset of the marker
+# after it. Truncated when the scan needs bits past the end of the data or
+# past the next marker; BadImageData for a missing or wrong restart marker.
 fn decode_scan(
     frame: @&Frame,
     tables: @Tables,
@@ -458,7 +573,24 @@ fn decode_scan(
     at: i64,
 ) -> Result<i64, ImageError>
     var bits: JpegBits = JpegBits.new(bytes, at)
-    scan.reset_predictions()
+    match decode_mcus(@&bits, frame, tables, scan)
+        Ok(_) => pass
+        # Past the end of the data the reader supplies zeros, which may not
+        # decode; the error is then the data's end, not a bad code.
+        Err(e) => return Err(if bits.overran() then ImageError.Truncated else e)
+    if bits.overran()
+        return Err(ImageError.Truncated)
+    Ok(bits.end_of_scan())
+
+
+# Decodes each MCU of the scan, minding restart intervals.
+fn decode_mcus(
+    bits: @&JpegBits,
+    frame: @&Frame,
+    tables: @Tables,
+    scan: @&Scan,
+) -> Result<(), ImageError>
+    scan.restart()
 
     # A scan of one component codes each of its blocks as an MCU of its own,
     # covering only the blocks that hold image samples.
@@ -476,20 +608,14 @@ fn decode_scan(
             if not bits.restart(next_restart)
                 return Err(ImageError.BadImageData)
             next_restart = (next_restart + 1) % RESTART_MARKERS
-            scan.reset_predictions()
+            scan.restart()
         if bits.overran()
             return Err(ImageError.Truncated)
         if single
-            var c: @&Component = @&frame.components[only]
-            let quant: @QuantTable = @tables.quant[c.quant]
-            let member: @&ScanMember = @&scan.members[0]
-            let coefficients: [64]i64 = decode_coefficients(@&bits, tables, member, quant)?
-            c.write_block(@coefficients, n % across, n / across)
+            decode_block(bits, tables, scan, 0, frame, n % across, n / across)?
         else
-            decode_mcu(@&bits, tables, scan, frame, n % across, n / across)?
-    if bits.overran()
-        return Err(ImageError.Truncated)
-    Ok(bits.end_of_scan())
+            decode_mcu(bits, tables, scan, frame, n % across, n / across)?
+    Ok(())
 
 
 # Decodes the interleaved MCU at column `mx`, row `my`: each member's h x v
@@ -503,13 +629,36 @@ fn decode_mcu(
     my: i64,
 ) -> Result<(), ImageError>
     for j in 0..scan.members.len()
-        var c: @&Component = @&frame.components[scan.members[j].index]
-        for by in 0..c.v
-            for bx in 0..c.h
-                let quant: @QuantTable = @tables.quant[c.quant]
-                let member: @&ScanMember = @&scan.members[j]
-                let coefficients: [64]i64 = decode_coefficients(bits, tables, member, quant)?
-                c.write_block(@coefficients, mx * c.h + bx, my * c.v + by)
+        let c: @Component = @frame.components[scan.members[j].index]
+        let h: i64 = c.h
+        let v: i64 = c.v
+        for by in 0..v
+            for bx in 0..h
+                decode_block(bits, tables, scan, j, frame, mx * h + bx, my * v + by)?
+    Ok(())
+
+
+# Decodes scan member `j`'s block at block column `bx`, row `by` of its
+# component: into the plane in a sequential frame, into the coefficients in
+# a progressive one.
+fn decode_block(
+    bits: @&JpegBits,
+    tables: @Tables,
+    scan: @&Scan,
+    j: i64,
+    frame: @&Frame,
+    bx: i64,
+    by: i64,
+) -> Result<(), ImageError>
+    let member: @&ScanMember = @&scan.members[j]
+    var c: @&Component = @&frame.components[member.index]
+    if frame.is_progressive()
+        let dc: @JpegHuffman = @tables.dc[member.dc]
+        let ac: @JpegHuffman = @tables.ac[member.ac]
+        return scan.progression.decode_block(bits, dc, ac, @&member.pred, c.block(bx, by))
+    let quant: @QuantTable = @tables.quant[c.quant]
+    let coefficients: [64]i64 = decode_coefficients(bits, tables, member, quant)?
+    c.write_block(@coefficients, bx, by)
     Ok(())
 
 

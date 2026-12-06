@@ -1,0 +1,232 @@
+# test/test_jpeg_progressive.ritz - progressive JPEG (SOF2) decoding.
+#
+# Each fixture is a progressive file with a baseline twin holding the same
+# coefficients (tools/make_fixtures.py: jpegtran scan scripts, and
+# `cjpeg -progressive`), so its pixels must be the twin's, which match
+# libjpeg-turbo's decode byte for byte.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String }
+
+import imaging.image { Image, ImageError }
+import imaging.jpeg_decode { jpeg_decode }
+import test.support.fixture { fixture_file }
+import test.support.rgb { decodes_like, matches_rgb }
+
+const MARKER_PREFIX: u8 = 0xFF
+const SOS: u8 = 0xDA
+const EOI_LEN: i64 = 2
+const BLOCK_SIZE: i64 = 8
+const RGBA_BYTES: i64 = 4
+# Where a scan header's fields sit after its marker, for `n` components:
+# FF DA, length (2), Ns, n x (Cs, Td/Ta), Ss, Se, Ah/Al.
+const SOS_FIELDS_AT: i64 = 5
+const SOS_COMPONENT_LEN: i64 = 2
+
+
+[[test]]
+fn test_jpeg_progressive_cjpeg_matches_its_baseline_twin() -> i32
+    decodes_like("jpeg_prog_cjpeg_base", "jpeg_prog_cjpeg_base", 45, 29)
+    decodes_like("jpeg_prog_cjpeg", "jpeg_prog_cjpeg_base", 45, 29)
+    0
+
+
+[[test]]
+fn test_jpeg_progressive_spectral_selection() -> i32
+    decodes_like("jpeg_prog_spectral", "jpeg_444", 37, 23)
+    0
+
+
+[[test]]
+fn test_jpeg_progressive_successive_approximation() -> i32
+    decodes_like("jpeg_prog_approx", "jpeg_420_even", 64, 48)
+    decodes_like("jpeg_prog_420", "jpeg_420", 37, 23)
+    decodes_like("jpeg_progressive", "jpeg_progressive", 16, 16)
+    0
+
+
+[[test]]
+fn test_jpeg_progressive_restart_intervals_and_separate_dc_scans() -> i32
+    decodes_like("jpeg_prog_restart", "jpeg_422", 37, 23)
+    0
+
+
+[[test]]
+fn test_jpeg_progressive_greyscale() -> i32
+    decodes_like("jpeg_prog_grey", "jpeg_grey", 21, 13)
+    0
+
+
+# The grey sample at (x, y) of a greyscale decode.
+fn grey(img: @Image, x: i64, y: i64) -> i64
+    img.bytes()[(y * img.width + x) * RGBA_BYTES] as i64
+
+
+# A file of DC coefficients alone draws each block flat, at the block's mean
+# in the full image.
+[[test]]
+fn test_jpeg_progressive_dc_only_draws_flat_blocks() -> i32
+    let dc_jpg: String = fixture_file("jpeg_prog_dc_only", ".jpg")
+    let full_jpg: String = fixture_file("jpeg_grey", ".jpg")
+    let dc: Image = match jpeg_decode(dc_jpg.as_view().as_bytes())
+        Ok(img) => img
+        Err(_) =>
+            assert false, "the DC-only file decodes"
+            return 1
+    let full: Image = match jpeg_decode(full_jpg.as_view().as_bytes())
+        Ok(img) => img
+        Err(_) =>
+            assert false, "its twin decodes"
+            return 1
+    assert dc.width == 21 and dc.height == 13, "the frame's size"
+    for y in 0..dc.height
+        for x in 0..dc.width
+            let corner: i64 = grey(@dc, x - x % BLOCK_SIZE, y - y % BLOCK_SIZE)
+            assert grey(@dc, x, y) == corner, "each block is one value"
+    # The blocks wholly inside the image: the top row's first two.
+    for bx in 0..2
+        var sum: i64 = 0
+        for y in 0..BLOCK_SIZE
+            for x in 0..BLOCK_SIZE
+                sum += grey(@full, bx * BLOCK_SIZE + x, y)
+        let mean: i64 = (sum + 32) / 64
+        let flat: i64 = grey(@dc, bx * BLOCK_SIZE, 0)
+        assert flat - mean <= 1 and mean - flat <= 1, "the block's mean"
+    0
+
+
+# A copy of `bytes` with the byte at `at` set to `value`.
+fn patched(bytes: [u8], at: i64, value: u8) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    if out.push_span(bytes)
+        out[at] = value
+    out
+
+
+# The offset of the `n`th (from 0) SOS marker in `bytes`, or bytes.len.
+fn scan_at(bytes: [u8], n: i64) -> i64
+    var seen: i64 = 0
+    for i in 0..(bytes.len - 1)
+        if bytes[i] == MARKER_PREFIX and bytes[i + 1] == SOS
+            if seen == n
+                return i
+            seen += 1
+    bytes.len
+
+
+# Offset of the Ss field of the scan header at `sos`.
+fn spectral_at(bytes: [u8], sos: i64) -> i64
+    let count: i64 = bytes[sos + 4] as i64
+    sos + SOS_FIELDS_AT + SOS_COMPONENT_LEN * count
+
+
+# The error `bytes` decode to; fails the test when they decode.
+[[test_helper]]
+fn decode_error(bytes: [u8]) -> ImageError
+    match jpeg_decode(bytes)
+        Ok(_) =>
+            assert false, "a malformed progressive JPEG is refused"
+            ImageError.UnknownFormat
+        Err(e) => e
+
+
+[[test_helper]]
+fn refused_as_bad_header(bytes: [u8])
+    match decode_error(bytes)
+        ImageError.BadHeader => pass
+        _ =>
+            assert false, "BadHeader"
+
+
+# T.81 G.1.1.1.1 and G.1.1.1.2: the scan parameters a progressive scan may
+# carry.
+[[test]]
+fn test_jpeg_progressive_refuses_bad_scan_parameters() -> i32
+    let jpg: String = fixture_file("jpeg_prog_approx", ".jpg")
+    let bytes: [u8] = jpg.as_view().as_bytes()
+    # Scan 0 is the interleaved DC scan "0,1,2: 0 0 0 2".
+    let dc: i64 = spectral_at(bytes, scan_at(bytes, 0))
+    let dc_with_ac: Vec<u8> = patched(bytes, dc + 1, 5)
+    refused_as_bad_header(dc_with_ac[0..dc_with_ac.len()])
+    let shift_too_far: Vec<u8> = patched(bytes, dc + 2, 0x0E)
+    refused_as_bad_header(shift_too_far[0..shift_too_far.len()])
+    let refine_skips_a_bit: Vec<u8> = patched(bytes, dc + 2, 0x31)
+    refused_as_bad_header(refine_skips_a_bit[0..refine_skips_a_bit.len()])
+    # Scan 5 is "0,1,2: 0 0 2 1", after every DC first scan: an AC band
+    # interleaves no components.
+    let refine: i64 = spectral_at(bytes, scan_at(bytes, 5))
+    var interleaved_ac: Vec<u8> = patched(bytes, refine, 1)
+    interleaved_ac[refine + 1] = 63
+    refused_as_bad_header(interleaved_ac[0..interleaved_ac.len()])
+    # Scan 1 is "0: 1 8 0 3".
+    let ac: i64 = spectral_at(bytes, scan_at(bytes, 1))
+    let start_past_end: Vec<u8> = patched(bytes, ac, 9)
+    refused_as_bad_header(start_past_end[0..start_past_end.len()])
+    let end_past_block: Vec<u8> = patched(bytes, ac + 1, 64)
+    refused_as_bad_header(end_past_block[0..end_past_block.len()])
+    0
+
+
+# An AC scan of a component whose DC no scan has sent yet is out of order.
+[[test]]
+fn test_jpeg_progressive_refuses_ac_before_dc() -> i32
+    let jpg: String = fixture_file("jpeg_prog_restart", ".jpg")
+    let bytes: [u8] = jpg.as_view().as_bytes()
+    # Scan 1 is Cb's DC scan, "1: 0 0 0 1"; make it an AC scan.
+    let at: i64 = spectral_at(bytes, scan_at(bytes, 1))
+    var ac_first: Vec<u8> = patched(bytes, at, 1)
+    ac_first[at + 1] = 63
+    refused_as_bad_header(ac_first[0..ac_first.len()])
+    0
+
+
+# A progressive file the data cuts short is drawn from what it holds once its
+# first scan is whole: without EOI it is the full image; cut inside a later
+# scan, the blocks that scan reached are refined and the rest are not.
+[[test]]
+fn test_jpeg_progressive_truncated_draws_the_scans_present() -> i32
+    let jpg: String = fixture_file("jpeg_prog_approx", ".jpg")
+    let bytes: [u8] = jpg.as_view().as_bytes()
+    match jpeg_decode(bytes[0..(bytes.len - EOI_LEN)])
+        Ok(img) => matches_rgb(@img, "jpeg_420_even", 64, 48)
+        Err(_) =>
+            assert false, "a file without EOI decodes"
+
+    let full: Image = match jpeg_decode(bytes)
+        Ok(img) => img
+        Err(_) =>
+            assert false, "the whole file decodes"
+            return 1
+    # Halfway through the last scan, "0: 1 63 1 0": Y's last bit of its AC
+    # coefficients.
+    let last: i64 = scan_at(bytes, 13)
+    match jpeg_decode(bytes[0..(last + (bytes.len - last) / 2)])
+        Ok(img) =>
+            assert img.width == 64 and img.height == 48, "the frame's size"
+            var off: i64 = 0
+            var top_off: i64 = 0
+            for i in 0..img.bytes().len
+                let a: i64 = img.bytes()[i] as i64
+                let b: i64 = full.bytes()[i] as i64
+                if a != b
+                    off += 1
+                    if i < img.bytes().len / 4
+                        top_off += 1
+            assert off > 0, "the cut scan's last refinements are missing"
+            assert top_off == 0, "the blocks before the cut are refined"
+        Err(_) =>
+            assert false, "a file cut in a later scan decodes"
+    0
+
+
+[[test]]
+fn test_jpeg_progressive_cut_in_first_scan_is_truncated() -> i32
+    let jpg: String = fixture_file("jpeg_prog_approx", ".jpg")
+    let bytes: [u8] = jpg.as_view().as_bytes()
+    let first: i64 = scan_at(bytes, 0)
+    let header: i64 = spectral_at(bytes, first) + 3
+    match decode_error(bytes[0..(header + 4)])
+        ImageError.Truncated => pass
+        _ =>
+            assert false, "a file cut in its first scan is Truncated"
+    0

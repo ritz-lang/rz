@@ -12,6 +12,11 @@ match byte for byte.
 The large fixture (`indium_splash.png`, 1920x1080) is checked by the SHA-256
 of its RGBA, written to `indium_splash.sha256`, to keep the tree small.
 
+The progressive JPEG fixtures are lossless transcodes of baseline ones by
+libjpeg-turbo's `jpegtran` with scan scripts, so each has a baseline twin
+with the same coefficients, plus one file `cjpeg -progressive` writes. They
+need `cjpeg` and `jpegtran` (libjpeg-turbo-progs) on PATH.
+
 Needs Pillow: `python3 -m venv /tmp/v && /tmp/v/bin/pip install pillow`,
 then `/tmp/v/bin/python tools/make_fixtures.py` from projects/imaging.
 """
@@ -20,6 +25,7 @@ import hashlib
 import io
 import os
 import struct
+import subprocess
 import sys
 import zlib
 
@@ -294,12 +300,107 @@ def jpeg_fixtures():
     jpeg_case("jpeg_progressive", "RGB", (16, 16), quality=90, progressive=True)
 
 
+# Scan scripts for jpegtran (T.81 G.1.1: components: Ss Se Ah Al).
+SPECTRAL_SCANS = """
+0,1,2: 0 0 0 0;
+0: 1 5 0 0;
+2: 1 63 0 0;
+1: 1 63 0 0;
+0: 6 63 0 0;
+"""
+APPROXIMATION_SCANS = """
+0,1,2: 0 0 0 2;
+0: 1 8 0 3;
+0: 9 63 0 3;
+1: 1 63 0 2;
+2: 1 63 0 2;
+0,1,2: 0 0 2 1;
+0: 1 63 3 2;
+0: 1 63 2 1;
+1: 1 63 2 1;
+2: 1 63 2 1;
+0,1,2: 0 0 1 0;
+1: 1 63 1 0;
+2: 1 63 1 0;
+0: 1 63 1 0;
+"""
+# Non-interleaved DC scans, used with restart intervals.
+SEPARATE_DC_SCANS = """
+0: 0 0 0 1;
+1: 0 0 0 1;
+2: 0 0 0 1;
+0: 1 63 0 1;
+1: 1 63 0 0;
+2: 1 63 0 0;
+0: 0 0 1 0;
+1: 0 0 1 0;
+2: 0 0 1 0;
+0: 1 63 1 0;
+"""
+DC_ONLY_SCANS = """
+0: 0 0 0 0;
+"""
+
+
+def run(args, data):
+    return subprocess.run(args, input=data, stdout=subprocess.PIPE, check=True).stdout
+
+
+def transcode(name, base, *args, scans=None):
+    """`<name>.jpg`: baseline fixture `base` made progressive by jpegtran,
+    with `scans` as its scan script. Its pixels are its twin's, `<base>.rgb`."""
+    with open(os.path.join(OUT, base + ".jpg"), "rb") as f:
+        data = f.read()
+    flags = list(args)
+    if scans is None:
+        flags.append("-progressive")
+    else:
+        script = os.path.join(OUT, "..", name + ".scans")
+        with open(script, "w") as f:
+            f.write(scans)
+        flags += ["-scans", script]
+    try:
+        out = run(["jpegtran", "-copy", "none", *flags], data)
+    finally:
+        if scans is not None:
+            os.remove(script)
+    write(name + ".jpg", out)
+
+
+def cjpeg_case(name, size, *args, expected=True):
+    """`<name>.jpg` written by cjpeg from the fixture gradient, with `args`,
+    and when `expected`, `<name>.rgb` its decode."""
+    w, h = size
+    img = Image.new("RGB", size)
+    img.putdata([((x * 255) // max(1, w - 1), (y * 255) // max(1, h - 1), ((x + y) * 97) & 255)
+                 for y in range(h) for x in range(w)])
+    ppm = io.BytesIO()
+    img.save(ppm, "PPM")
+    out = run(["cjpeg", *args], ppm.getvalue())
+    write(name + ".jpg", out)
+    if expected:
+        write(name + ".rgb", Image.open(io.BytesIO(out)).convert("RGB").tobytes())
+
+
+def progressive_fixtures():
+    cjpeg_case("jpeg_prog_cjpeg_base", (45, 29), "-quality", "80", "-sample", "2x2")
+    cjpeg_case("jpeg_prog_cjpeg", (45, 29), "-quality", "80", "-sample", "2x2", "-progressive",
+               expected=False)
+    transcode("jpeg_prog_420", "jpeg_420")
+    transcode("jpeg_prog_spectral", "jpeg_444", scans=SPECTRAL_SCANS)
+    transcode("jpeg_prog_approx", "jpeg_420_even", scans=APPROXIMATION_SCANS)
+    transcode("jpeg_prog_restart", "jpeg_422", "-restart", "2B", scans=SEPARATE_DC_SCANS)
+    transcode("jpeg_prog_grey", "jpeg_grey")
+    transcode("jpeg_prog_dc_only", "jpeg_grey", scans=DC_ONLY_SCANS)
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     png_fixtures()
     bad_png_fixtures()
     indium_splash()
     jpeg_fixtures()
+    progressive_fixtures()
     return 0
 
 

@@ -1,0 +1,241 @@
+# lib/jpeg_progressive.ritz - the scans of a progressive JPEG (ITU T.81 G.1.2).
+#
+# A progressive file sends each block's quantized coefficients over several
+# scans: a scan carries one spectral band (the DC coefficient, or a run
+# Ss..Se of AC coefficients in zigzag order), and either the high bits of its
+# coefficients from bit Al up (a first scan) or the single bit Al of
+# coefficients an earlier scan sent (a refinement, successive approximation).
+# `Progression` validates a scan's parameters and decodes its bits for one
+# block into the block's coefficients, kept across scans in natural order.
+
+import ritzlib.result { Result }
+
+import image { ImageError }
+import jpeg_huffman { JpegBits, JpegHuffman }
+import jpeg_idct { ZIGZAG }
+
+const LAST_COEFFICIENT: i64 = 63
+# T.81 G.1.1.1.2: an 8-bit sample's point transform is at most 13 bits.
+const MAX_POINT_TRANSFORM: i64 = 13
+const MAX_DC_CATEGORY: u8 = 11
+const HIGH_NIBBLE: u8 = 4
+const LOW_NIBBLE: u8 = 0x0F
+# The run field of ZRL, the AC symbol that skips 16 zeros; any shorter run
+# with size 0 is an end-of-band run.
+const ZRL_RUN: i64 = 15
+# A coefficient is stored in 16 bits, as libjpeg stores it; only corrupt
+# data reaches past them, and it is clamped.
+const MIN_COEFFICIENT: i64 = -32768
+const MAX_COEFFICIENT: i64 = 32767
+
+
+# What a scan sends of its spectral band.
+pub enum Pass
+    DcFirst                     # DC coefficients' high bits
+    DcRefine                    # one more bit of each DC coefficient
+    AcFirst                     # AC coefficients' high bits
+    AcRefine                    # one more bit of each AC coefficient
+
+
+# A progressive scan's spectral band and bit position, and the end-of-band
+# run its blocks are part of.
+pub struct Progression
+    start: i64                  # Ss: the band's first coefficient, zigzag order
+    end: i64                    # Se: its last
+    high: i64                   # Ah: the bit the band's last scan stopped at; 0 at first
+    low: i64                    # Al: the lowest bit this scan sends
+    eob_run: i64                # blocks left with nothing more in the band
+
+
+impl Progression
+    # The parameters of a scan of `components` components: Ss, Se, and Ah/Al
+    # packed in one byte. BadHeader unless a DC scan (Ss = Se = 0) or an AC
+    # scan of one component (1 <= Ss <= Se <= 63), with Al at most 13 and a
+    # refinement's Ah one bit above its Al (T.81 G.1.1.1).
+    pub fn parse(
+        start: u8,
+        end: u8,
+        approximation: u8,
+        components: i64,
+    ) -> Result<Progression, ImageError>
+        let ss: i64 = start as i64
+        let se: i64 = end as i64
+        let high: i64 = (approximation >> HIGH_NIBBLE) as i64
+        let low: i64 = (approximation & LOW_NIBBLE) as i64
+        let dc_ok: bool = ss == 0 and se == 0
+        let ac_ok: bool = ss >= 1 and ss <= se and se <= LAST_COEFFICIENT and components == 1
+        if not dc_ok and not ac_ok
+            return Err(ImageError.BadHeader)
+        if low > MAX_POINT_TRANSFORM or (high != 0 and high != low + 1)
+            return Err(ImageError.BadHeader)
+        Ok(Progression { start: ss, end: se, high: high, low: low, eob_run: 0 })
+
+    # The band of a sequential scan, which sends every coefficient whole.
+    pub fn whole_block() -> Progression
+        Progression { start: 0, end: LAST_COEFFICIENT, high: 0, low: 0, eob_run: 0 }
+
+    # What the scan sends: its band (DC or AC) and whether a first scan or a
+    # refinement.
+    pub fn pass(self: @Progression) -> Pass
+        if self.start == 0
+            return if self.high == 0 then Pass.DcFirst else Pass.DcRefine
+        if self.high == 0 then Pass.AcFirst else Pass.AcRefine
+
+    # True for a scan that sends DC coefficients.
+    pub fn is_dc(self: @Progression) -> bool
+        self.start == 0
+
+    # Ends the end-of-band run, as a restart marker does.
+    pub fn restart(self: @&Progression)
+        self.eob_run = 0
+
+    # Decodes this scan's bits for one block into `block`, its 64
+    # coefficients in natural order. `dc` and `ac` are the block's
+    # component's tables (only those the pass uses are read) and `pred` its
+    # DC prediction. BadHuffman for a code no table matches, a DC category
+    # past 11, a run past the band's end or a refinement of more than one bit.
+    pub fn decode_block(
+        self: @&Progression,
+        bits: @&JpegBits,
+        dc: @JpegHuffman,
+        ac: @JpegHuffman,
+        pred: @&i64,
+        block: [i16],
+    ) -> Result<(), ImageError>
+        match self.pass()
+            Pass.DcFirst => decode_dc_first(bits, dc, pred, block, self.low)
+            Pass.DcRefine =>
+                if bits.bits(1) == 1
+                    block[0] = coefficient((block[0] as i64) | (1 << self.low))
+                Ok(())
+            Pass.AcFirst => self.decode_ac_first(bits, ac, block)
+            Pass.AcRefine => self.decode_ac_refine(bits, ac, block)
+
+    # T.81 G.1.2.2: the band's coefficients from bit Al up, or one block of
+    # an end-of-band run.
+    fn decode_ac_first(
+        self: @&Progression,
+        bits: @&JpegBits,
+        ac: @JpegHuffman,
+        block: [i16],
+    ) -> Result<(), ImageError>
+        if self.eob_run > 0
+            self.eob_run -= 1
+            return Ok(())
+        var k: i64 = self.start
+        while k <= self.end
+            let rs: u8 = bits.symbol(ac)?
+            let run: i64 = (rs >> HIGH_NIBBLE) as i64
+            let size: i64 = (rs & LOW_NIBBLE) as i64
+            if size == 0
+                if run < ZRL_RUN
+                    self.eob_run = end_of_band_run(bits, run) - 1
+                    return Ok(())
+                k += 16
+            else
+                k += run
+                if k > self.end
+                    return Err(ImageError.BadHuffman)
+                block[ZIGZAG[k]] = coefficient(bits.signed(size) * (1 << self.low))
+                k += 1
+        Ok(())
+
+    # T.81 G.1.2.3: bit Al of the band's coefficients. A coefficient an
+    # earlier scan made nonzero gets a correction bit; one this scan makes
+    # nonzero is coded like a first scan's, with magnitude 1.
+    fn decode_ac_refine(
+        self: @&Progression,
+        bits: @&JpegBits,
+        ac: @JpegHuffman,
+        block: [i16],
+    ) -> Result<(), ImageError>
+        let one: i64 = 1 << self.low
+        var k: i64 = self.start
+        if self.eob_run == 0
+            while k <= self.end
+                let rs: u8 = bits.symbol(ac)?
+                let zeros: i64 = (rs >> HIGH_NIBBLE) as i64
+                let size: i64 = (rs & LOW_NIBBLE) as i64
+                var value: i64 = 0
+                if size == 1
+                    value = if bits.bits(1) == 1 then one else -one
+                else if size != 0
+                    return Err(ImageError.BadHuffman)
+                else if zeros < ZRL_RUN
+                    self.eob_run = end_of_band_run(bits, zeros)
+                    break
+                k = self.refine_past_zeros(bits, block, k, zeros)
+                if value != 0
+                    if k > self.end
+                        return Err(ImageError.BadHuffman)
+                    block[ZIGZAG[k]] = value as i16
+                k += 1
+        if self.eob_run > 0
+            for at in k..(self.end + 1)
+                if block[ZIGZAG[at]] != 0
+                    refine(bits, block, ZIGZAG[at], one)
+            self.eob_run -= 1
+        Ok(())
+
+    # From coefficient `k`, passes `zeros` coefficients that are still zero,
+    # correcting each nonzero one on the way, and stops at the next zero one
+    # or past the band's end. Returns where it stopped.
+    fn refine_past_zeros(
+        self: @Progression,
+        bits: @&JpegBits,
+        block: [i16],
+        k: i64,
+        zeros: i64,
+    ) -> i64
+        let one: i64 = 1 << self.low
+        var at: i64 = k
+        var left: i64 = zeros
+        while at <= self.end
+            let natural: i64 = ZIGZAG[at]
+            if block[natural] != 0
+                refine(bits, block, natural, one)
+            else
+                if left == 0
+                    return at
+                left -= 1
+            at += 1
+        at
+
+
+# T.81 G.1.2.1: a DC coefficient's high bits, from bit `low` up.
+fn decode_dc_first(
+    bits: @&JpegBits,
+    table: @JpegHuffman,
+    pred: @&i64,
+    block: [i16],
+    low: i64,
+) -> Result<(), ImageError>
+    let category: u8 = bits.symbol(table)?
+    if category > MAX_DC_CATEGORY
+        return Err(ImageError.BadHuffman)
+    *pred += bits.signed(category as i64)
+    block[0] = coefficient(*pred * (1 << low))
+    Ok(())
+
+
+# The length of the end-of-band run whose symbol has run field `r`
+# (EOBr): 2^r blocks plus r more bits' worth.
+fn end_of_band_run(bits: @&JpegBits, r: i64) -> i64
+    (1 << r) + bits.bits(r)
+
+
+# Reads the correction bit of the nonzero coefficient `block[at]` and, when
+# it is set and the coefficient lacks bit `one`, adds it away from zero.
+fn refine(bits: @&JpegBits, block: [i16], at: i64, one: i64)
+    let c: i64 = block[at] as i64
+    if bits.bits(1) == 1 and (c & one) == 0
+        block[at] = coefficient(if c >= 0 then c + one else c - one)
+
+
+# `v` stored in a coefficient's 16 bits, clamped.
+fn coefficient(v: i64) -> i16
+    if v < MIN_COEFFICIENT
+        return MIN_COEFFICIENT as i16
+    if v > MAX_COEFFICIENT
+        return MAX_COEFFICIENT as i16
+    v as i16
