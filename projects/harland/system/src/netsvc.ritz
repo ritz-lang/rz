@@ -86,7 +86,10 @@ import netstack.arp {
     ARP_HOP_CAP, ARP_BROADCAST_MAC,
     arp_parse, arp_request_write, arp_reply_write, arp_should_reply,
 }
-import netstack.ipv4 { Ipv4Config, Ipv4Rx, IpProto, IPV4_HEADER_MIN, IPV4_BROADCAST, DHCP_SERVER_PORT, DHCP_CLIENT_PORT, ipv4_parse, ipv4_next_hop }
+import netstack.ipv4 {
+    Ipv4Config, Ipv4Rx, IpProto, IPV4_HEADER_MIN, IPV4_BROADCAST, DHCP_SERVER_PORT,
+    DHCP_CLIENT_PORT, ipv4_parse, ipv4_next_hop, ip_from_v4,
+}
 import netstack.ipv6 {
     Ipv6Chain, NextHeader, IPV6_HEADER_LEN, IPV6_DEFAULT_HOP_LIMIT,
     ipv6_chain, ipv6_header_write,
@@ -113,8 +116,9 @@ import netstack.app {
 import netstack.tcp.stats { TcpStats }
 import netstack.tcp.segment {
     Segment, SegError, TCP_SYN, TCP_FIN, TCP_RST, TCP_ACK,
-    TCP_CSUM_START, TCP_CSUM_OFF,
-    parse, parse_trusted, tcp_frame_write, tcp_frame_write_partial,
+    TCP_CSUM_START, TCP6_CSUM_START, TCP_CSUM_OFF,
+    parse, parse_v6, parse_trusted, tcp_frame_write, tcp_frame_write_partial,
+    tcp6_frame_write, tcp6_frame_write_partial,
 }
 import netstack.tcp.conn {
     Conn, AppCommand, Actions, Reply, Event, Rng,
@@ -136,7 +140,7 @@ import libnet.ring { AppConsumer, AppProducer, AppPoll, AppTake, AppPublish, App
 import ritzlib.span
 import ritzlib.strview { StrView }
 import ritzlib.fmt.digits { fmt_u64_into }
-import ritzlib.net_addr { Ipv6Addr }
+import ritzlib.net_addr { IpAddr, Ipv6Addr }
 import ritzlib.rand { SplitMix64 }
 import sys_abi.sys { SYS_E_NOENT, SYS_E_NOTDIR, SYS_E_ISDIR, SYS_E_INVAL }
 import sys_abi.serve { SysAnswer, SysOp, SysPage, sys_reply, sys_reply_region, sys_request }
@@ -378,18 +382,35 @@ pub struct AppNotify
 
 # A listening TCP port: the attachment that owns it, the stream handle the
 # app knows it by, and the accept reply owed while no connection is ready.
+# A listener takes SYNs of both families on its port: an IPv6 SYN to any
+# of our IPv6 addresses, and an IPv4 SYN once it has `local_v4`. An
+# APP_LISTEN that names an IPv6 address needs no lease and may have none.
 pub struct ListenState
     live: bool
     att: i64
     handle: u32
     port: u16
-    local_ip: u32
+    local_v4: Option<u32>
     backlog: i64
     accept_id: u32                   # 0: no APP_ACCEPT waiting
+
+# The two ends an active open runs between, one family.
+struct TcpEnds
+    local: IpAddr
+    remote: IpAddr
 
 # The most connections one listening port holds before new SYNs are
 # refused. The table's MAX_CONN bounds it in practice.
 pub const TCP_BACKLOG: i64 = 20
+
+# What an MSS leaves off the link MTU: the IP header and TCP's own.
+const TCP_V4_OVERHEAD: i64 = 40
+const TCP_V6_OVERHEAD: i64 = 60
+# The smallest MSS each family must carry: IPv4's 576-byte datagram and
+# IPv6's 1280-byte link MTU (RFC 8200 section 5), less the headers.
+const TCP_V4_MIN_MSS: i64 = 536
+const TCP_V6_MIN_MSS: i64 = 1220
+const TCP_MSS_MAX: i64 = 65535
 
 # Bytes one connection may buffer ahead of its app. Set on the conn
 # before the handshake so the window scale covers it. The app ring holds
@@ -492,6 +513,19 @@ fn opt_ip_bytes(ip: Option<u32>) -> [4]u8
 # The four IPv4 octets of a request's family-neutral address.
 fn desc_v4(d: AppDesc) -> [4]u8
     [d.addr[0], d.addr[1], d.addr[2], d.addr[3]]
+
+# `mss` when it lies in floor..=TCP_MSS_MAX, else `fallback`.
+fn mss_within(mss: i64, floor: i64, fallback: u16) -> u16
+    if mss >= floor and mss <= TCP_MSS_MAX
+        mss as u16
+    else
+        fallback
+
+# `ip` as the exchange's wire address.
+fn app_addr_of(ip: @IpAddr) -> AppAddr
+    match *ip
+        V4(v) => app_addr_v4(v.octets())
+        V6(v) => app_addr_v6(v.to_bytes(), 0)
 
 # The address record a lease writes, or the cleared one (configured 0).
 pub fn addr_record(lease: Option<DhcpLease>) -> NetAddr
@@ -1424,6 +1458,7 @@ impl<N: Nic> NetSvc<N>
             Ipv6Chain.Upper(next, upper) =>
                 match next
                     NextHeader.Udp => self.on_udp6(pkt.src, pkt.dst, upper)
+                    NextHeader.Tcp => self.on_tcp6(pkt.src, pkt.dst, upper, now)
                     NextHeader.Icmpv6 =>
                         # The fixed header's declared payload bounds the
                         # packet, not the frame's Ethernet padding.
@@ -1588,6 +1623,15 @@ impl<N: Nic> NetSvc<N>
                 return false
         true
 
+    # Our IPv6 source address for a packet to `dst`, or None while no IPv6
+    # address is usable.
+    fn our_v6(self: @NetSvc<N>, dst: @Ipv6Addr) -> Option<Ipv6Addr>
+        Some(slirp_v6_addr())
+
+    # True when `a` is one of our IPv6 unicast addresses.
+    fn is_our_v6(self: @NetSvc<N>, a: @Ipv6Addr) -> bool
+        a.equals(@slirp_v6_addr())
+
     # The next hop's MAC for `dst`: its resolved neighbour entry, or the
     # slirp gateway when no advertisement has reached us.
     fn next_hop_mac(self: @&NetSvc<N>, dst: Ipv6Addr) -> MacAddr
@@ -1610,12 +1654,30 @@ impl<N: Nic> NetSvc<N>
     # TCP (docs/TCP.md section 1): the connection table and the wire
     # ------------------------------------------------------------------
 
-    # One received TCP segment. A parse failure is a counted drop; a
-    # matched connection's actions are sent and posted; a SYN to a live
-    # listener opens a passive connection; anything else is answered with
-    # RFC 9293's RST.
+    # One received TCP segment over IPv4. ipv4_parse has already checked
+    # that it is addressed to us.
     fn on_tcp(self: @&NetSvc<N>, ip: Ipv4Rx, csum_ok: bool, now: u64)
         let parsed = if csum_ok then parse_trusted(ip.body) else parse(ip.body, ip.src, ip.dst)
+        self.on_tcp_segment(parsed, ip_from_v4(ip.src), ip_from_v4(ip.dst), now)
+
+    # One received TCP segment over IPv6: dropped unless it is for one of
+    # our addresses, which may be any of them, link-local or global.
+    fn on_tcp6(self: @&NetSvc<N>, src: Ipv6Addr, dst: Ipv6Addr, body: [u8], now: u64)
+        if not self.is_our_v6(@dst)
+            self.counters.rx_drops += 1
+            return
+        self.on_tcp_segment(parse_v6(body, @src, @dst), IpAddr.V6(src), IpAddr.V6(dst), now)
+
+    # One parsed TCP segment from `src` to `dst`, of either family. A parse
+    # failure is a counted drop; a matched connection's actions are sent
+    # and posted; a SYN to a live listener opens a passive connection;
+    # anything else is answered with RFC 9293's RST.
+    fn on_tcp_segment(
+        self: @&NetSvc<N>,
+        parsed: Result<Segment, SegError>,
+        src: IpAddr, dst: IpAddr,
+        now: u64
+    )
         let seg = match parsed
             Ok(s) => s
             Err(e) =>
@@ -1626,7 +1688,7 @@ impl<N: Nic> NetSvc<N>
                 return
         if seg.has(TCP_RST)
             self.tcp.note_reset_received()
-        match g_tcp.lookup(ip.dst, seg.dst_port, ip.src, seg.src_port)
+        match g_tcp.lookup(@dst, seg.dst_port, @src, seg.src_port)
             Some(i) =>
                 let c: @Conn = g_tcp.conn(i)
                 if c.is_passive() and not self.tcp_slots[i].accepted
@@ -1642,23 +1704,24 @@ impl<N: Nic> NetSvc<N>
                         self.counters.rx_drops += 1
                         return
                 self.cap_window(i, now)
-                let routed: Routed = g_tcp.on_segment(@seg, ip.src, ip.dst, now)
+                let routed: Routed = g_tcp.on_segment(@seg, @src, @dst, now)
                 self.tcp_actions(routed.index, routed.actions, now)
                 if self.tcp_slots[routed.index].pend_len > 0
                     self.tcp_flush_pending(routed.index, now)
                 self.tcp_reap(routed.index)
             None =>
                 if seg.has(TCP_SYN) and not seg.has(TCP_ACK)
-                    if self.tcp_passive_open(ip, seg, now)
+                    if self.tcp_passive_open(src, dst, seg, now)
                         return
                     self.tcp.note_drop_no_listener()
                 let acts: Actions = rst_actions(@seg)
-                self.tcp_unmatched(ip, seg, acts, now)
+                self.tcp_unmatched(dst, src, seg, acts, now)
 
     # A SYN for a listening port opens a passive connection on its
     # attachment. True when the segment was consumed (a connection was
-    # inserted, or the backlog refused it); false for no listener.
-    fn tcp_passive_open(self: @&NetSvc<N>, ip: Ipv4Rx, seg: Segment, now: u64) -> bool
+    # inserted, or the backlog refused it); false for no listener, or an
+    # IPv4 SYN to a listener with no IPv4 address.
+    fn tcp_passive_open(self: @&NetSvc<N>, src: IpAddr, dst: IpAddr, seg: Segment, now: u64) -> bool
         var l: i64 = -1
         for i in 0..MAX_LISTENERS
             if self.listeners[i].live and self.listeners[i].port == seg.dst_port
@@ -1666,6 +1729,12 @@ impl<N: Nic> NetSvc<N>
                 break
         if l < 0
             return false
+        let local: IpAddr = match dst
+            V4(_) =>
+                match self.listeners[l].local_v4
+                    Some(a) => ip_from_v4(a)
+                    None => return false
+            V6(_) => dst
         # A flood of SYNs must not take every connection slot: over the
         # global half-open cap the SYN is dropped (no SYN cookies yet).
         if g_tcp.half_open_count() >= MAX_HALF_OPEN
@@ -1684,10 +1753,8 @@ impl<N: Nic> NetSvc<N>
         self.tcp_rng = rng
         let att: i64 = self.listeners[l].att
         let handle: u32 = self.ports.alloc_handle(att)
-        let opened = g_tcp.insert(Conn.new_passive(
-            self.listeners[l].local_ip, seg.dst_port,
-            ip.src, seg.src_port, iss, handle
-        ))
+        let conn = Conn.new_passive(local, seg.dst_port, src, seg.src_port, iss, handle)
+        let opened = g_tcp.insert(conn)
         let slot = match opened
             Some(s) => s
             None =>
@@ -1709,7 +1776,7 @@ impl<N: Nic> NetSvc<N>
         # until APP_ACCEPT has a handle to deliver the peer's bytes under.
         g_tcp.conn(slot).hold_window_until_accept()
         self.cap_window(slot, now)
-        let routed: Routed = g_tcp.on_segment(@seg, ip.src, ip.dst, now)
+        let routed: Routed = g_tcp.on_segment(@seg, @src, @dst, now)
         self.tcp_actions(routed.index, routed.actions, now)
         # An accept is already waiting and scaling was negotiated: the
         # SYN-ACK window stays zero, and one following ACK carries the
@@ -1721,14 +1788,17 @@ impl<N: Nic> NetSvc<N>
         self.tcp_reap(routed.index)
         true
 
-    # The RST for a segment no connection and no listener owns.
-    fn tcp_unmatched(self: @&NetSvc<N>, ip: Ipv4Rx, seg: Segment, acts: Actions, now: u64)
+    # The RST for a segment no connection and no listener owns, sent from
+    # `local` (where it arrived) back to `remote`.
+    fn tcp_unmatched(
+        self: @&NetSvc<N>, local: IpAddr, remote: IpAddr, seg: Segment, acts: Actions, now: u64
+    )
         let empty: [0]u8 = []
         for i in 0..acts.reply_count
             let r: Reply = acts.replies[i]
             if (r.flags & TCP_RST) != 0
                 self.tcp.note_reset_sent()
-            self.tcp_send(ip.dst, seg.dst_port, ip.src, seg.src_port, r, @empty, now)
+            self.tcp_send(local, seg.dst_port, remote, seg.src_port, r, @empty, now)
 
     # Serialise and send a connection's replies, then post its events. The
     # reply payload stays in the connection's send ring, so it is read
@@ -1738,34 +1808,60 @@ impl<N: Nic> NetSvc<N>
             let r: Reply = acts.replies[i]
             if (r.flags & TCP_RST) != 0
                 self.tcp.note_reset_sent()
-            let local_ip: u32 = match self.dhcp.config().addr
-                Some(x) => x
-                None => 0
-            if local_ip != 0
-                let c = g_tcp.conn(slot)
-                let payload: [u8] = c.reply_payload(@r)
-                self.tcp_send(local_ip, c.local_port, c.remote_ip, c.remote_port, r, payload, now)
+            let c = g_tcp.conn(slot)
+            match self.tcp_source(@c.local_ip)
+                Some(local) =>
+                    let payload: [u8] = c.reply_payload(@r)
+                    self.tcp_send(local, c.local_port, c.remote_ip, c.remote_port, r, payload, now)
+                None => pass
         for j in 0..acts.event_count
             self.tcp_event(slot, acts.events[j], now)
 
-    # One TCP segment on the IPv4/ARP send path. `dst_mac` is filled by
-    # send_ip once the next hop resolves; until then the frame waits.
+    # The source a connection bound to `local` sends from now: over IPv4
+    # the current lease's address (None without one), over IPv6 the
+    # address the connection was opened on.
+    fn tcp_source(self: @NetSvc<N>, local: @IpAddr) -> Option<IpAddr>
+        match *local
+            V4(_) =>
+                match self.dhcp.config().addr
+                    Some(x) => Some(ip_from_v4(x))
+                    None => None
+            V6(_) => Some(*local)
+
+    # One TCP segment from `local` to `remote`, on the family's send path.
+    # The two addresses are one family; a mixed pair is a counted failure.
     fn tcp_send(
         self: @&NetSvc<N>,
-        local_ip: u32, local_port: u16,
-        remote_ip: u32, remote_port: u16,
+        local: IpAddr, local_port: u16,
+        remote: IpAddr, remote_port: u16,
         r: Reply, payload: [u8], now: u64
     )
-        let hop = match ipv4_next_hop(self.dhcp.config(), remote_ip)
-            Ok(h) => h
+        var out = r
+        if out.emit_mss
+            out.mss = self.tcp_mss(@remote)
+        let seg = match out.to_segment(local_port, remote_port, payload)
+            Ok(s) => s
             Err(_) =>
                 self.counters.send_fails += 1
                 return
-        var out = r
-        if out.emit_mss
-            out.mss = self.tcp_mss()
-        let seg = match out.to_segment(local_port, remote_port, payload)
-            Ok(s) => s
+        match local
+            V4(from) =>
+                match remote
+                    V4(to) => self.tcp_send_v4(from.to_u32(), to.to_u32(), @seg, now)
+                    V6(_) =>
+                        self.counters.send_fails += 1
+            V6(from) =>
+                match remote
+                    V6(to) => self.tcp_send_v6(from, to, @seg)
+                    V4(_) =>
+                        self.counters.send_fails += 1
+
+    # One TCP segment on the IPv4/ARP send path. The destination MAC is
+    # filled by send_ip once the next hop resolves; until then the frame
+    # waits.
+    fn tcp_send_v4(self: @&NetSvc<N>, local_ip: u32, remote_ip: u32, seg: @Segment, now: u64)
+        let hop = match ipv4_next_hop(self.dhcp.config(), remote_ip)
+            Ok(h) => h
             Err(_) =>
                 self.counters.send_fails += 1
                 return
@@ -1777,8 +1873,12 @@ impl<N: Nic> NetSvc<N>
         # for the device. A short segment, and anything waiting on ARP,
         # carries the complemented checksum.
         let frame_len: i64 = TCP_CSUM_START as i64 + seg.header_len() + seg.payload.len
-        let offload: bool = self.nic.tx_csum_offload() and frame_len > FRAME_MAX as i64 and self.arp.lookup(hop, now).is_some()
-        let written = if offload then tcp_frame_write_partial(frame, self.link, no_mac, local_ip, remote_ip, @seg) else tcp_frame_write(frame, self.link, no_mac, local_ip, remote_ip, @seg)
+        let resolved: bool = self.arp.lookup(hop, now).is_some()
+        let offload: bool = self.nic.tx_csum_offload() and frame_len > FRAME_MAX as i64 and resolved
+        let written = if offload
+            tcp_frame_write_partial(frame, self.link, no_mac, local_ip, remote_ip, seg)
+        else
+            tcp_frame_write(frame, self.link, no_mac, local_ip, remote_ip, seg)
         match written
             Ok(n) =>
                 if offload
@@ -1792,14 +1892,50 @@ impl<N: Nic> NetSvc<N>
             Err(_) =>
                 self.counters.send_fails += 1
 
-    # The MSS we advertise: the link MTU less IPv4 and TCP's headers, and
-    # never below IPv4's required 536 (docs/TCP.md section 3).
-    fn tcp_mss(self: @&NetSvc<N>) -> u16
-        let mss: i64 = self.link.mtu as i64 - 40
-        if mss >= 536 and mss <= 65535
-            mss as u16
+    # One TCP segment over IPv6, to the next hop next_hop_mac names. The
+    # MAC is known when the frame is built, so nothing waits; a jumbo frame
+    # leaves the pseudo-header sum for a device that offers to finish it.
+    fn tcp_send_v6(self: @&NetSvc<N>, local: Ipv6Addr, remote: Ipv6Addr, seg: @Segment)
+        let mac: MacAddr = self.next_hop_mac(remote)
+        let frame: [u8] = self.out_buf()
+        let frame_len: i64 = TCP6_CSUM_START as i64 + seg.header_len() + seg.payload.len
+        let offload: bool = self.nic.tx_csum_offload() and frame_len > FRAME_MAX as i64
+        let written = if offload
+            tcp6_frame_write_partial(frame, self.link, mac, @local, @remote, seg)
         else
-            OUR_MSS
+            tcp6_frame_write(frame, self.link, mac, @local, @remote, seg)
+        match written
+            Ok(n) =>
+                if offload
+                    self.tx_csum_start = TCP6_CSUM_START
+                    self.tx_csum_off = TCP_CSUM_OFF
+                match self.send_out(n)
+                    Sent.Failed =>
+                        self.tx_csum_start = 0
+                        self.tx_csum_off = 0
+                    _ => pass
+            Err(_) =>
+                self.counters.send_fails += 1
+
+    # An ICMPv6 Packet Too Big from the path to `dst`: every connection to
+    # `dst` lowers its segment size to fit `mtu` and resends what the
+    # router dropped.
+    pub fn tcp_packet_too_big_v6(self: @&NetSvc<N>, dst: Ipv6Addr, mtu: u32, now: u64)
+        let peer = IpAddr.V6(dst)
+        for i in 0..MAX_CONN
+            if g_tcp.is_used(i) and g_tcp.conn(i).remote_ip.equals(@peer)
+                let acts: Actions = g_tcp.conn(i).on_frag_needed(mtu, now)
+                self.tcp_actions(i, acts, now)
+
+    # The MSS we advertise to `remote`: the link MTU less its family's IP
+    # and TCP headers. A link MTU under the family's minimum is not one we
+    # trust: IPv4 then offers OUR_MSS (docs/TCP.md section 3), IPv6 the
+    # minimum its 1280-byte links carry.
+    fn tcp_mss(self: @&NetSvc<N>, remote: @IpAddr) -> u16
+        let mtu: i64 = self.link.mtu as i64
+        match *remote
+            V4(_) => mss_within(mtu - TCP_V4_OVERHEAD, TCP_V4_MIN_MSS, OUR_MSS)
+            V6(_) => mss_within(mtu - TCP_V6_OVERHEAD, TCP_V6_MIN_MSS, TCP_V6_MIN_MSS as u16)
 
     # One event from a connection's actions, posted to the owning
     # attachment. EV_CONNECTED on a passive connection becomes an
@@ -1823,7 +1959,8 @@ impl<N: Nic> NetSvc<N>
                 let id: u32 = self.tcp_slots[slot].req
                 self.tcp_slots[slot].req = 0
                 self.tcp.note_established()
-                self.publish_stream(a, EV_CONNECTED, id, e.handle, 0, app_addr_none(), 0, @empty)
+                let peer: AppAddr = app_addr_of(@g_tcp.conn(slot).remote_ip)
+                self.publish_stream(a, EV_CONNECTED, id, e.handle, 0, peer, 0, @empty)
             else
                 self.tcp.note_established()
                 self.tcp_established_passive(slot, now)
@@ -1849,7 +1986,7 @@ impl<N: Nic> NetSvc<N>
         let c = g_tcp.conn(slot)
         let port: u16 = c.local_port
         let handle: u32 = c.handle
-        let peer_ip: u32 = c.remote_ip
+        let peer: AppAddr = app_addr_of(@c.remote_ip)
         let peer_port: u16 = c.remote_port
         var l: i64 = -1
         for i in 0..MAX_LISTENERS
@@ -1861,7 +1998,7 @@ impl<N: Nic> NetSvc<N>
             let id: u32 = self.listeners[l].accept_id
             self.listeners[l].accept_id = 0
             self.tcp_slots[slot].accepted = true
-            self.owe_at(a, EV_ACCEPTED, id, handle, peer_port, 0, app_addr_v4(ip_bytes(peer_ip)))
+            self.owe_at(a, EV_ACCEPTED, id, handle, peer_port, 0, peer)
             # The app owns the stream now: open the zero window held
             # until accept so the peer may send.
             let acts: Actions = g_tcp.conn(slot).on_accept()
@@ -2278,24 +2415,12 @@ impl<N: Nic> NetSvc<N>
     # ------------------------------------------------------------------
 
     fn tcp_connect(self: @&NetSvc<N>, a: i64, id: u32, d: AppDesc, now: u64)
-        let cfg = self.dhcp.config()
-        let local: u32 = match cfg.addr
-            Some(x) => x
-            None =>
-                self.owe(a, EV_ERROR, id, 0, 0, APP_EIO)
-                return
-        if d.family != APP_ADDR_V4
-            self.owe(a, EV_ERROR, id, 0, 0, APP_EIO)
-            return
-        let remote: u32 = ip_of(desc_v4(d))
-        match ipv4_next_hop(cfg, remote)
-            Ok(_) => pass
-            Err(_) =>
-                self.owe(a, EV_ERROR, id, 0, 0, APP_EHOSTUNREACH)
-                return
+        let ends = match self.connect_ends(a, id, d)
+            Some(e) => e
+            None => return
         let handle: u32 = self.ports.alloc_handle(a)
         var rng = self.tcp_rng
-        let opened = table_open_active(@&g_tcp, local, remote, d.port, handle, @&rng)
+        let opened = table_open_active(@&g_tcp, ends.local, ends.remote, d.port, handle, @&rng)
         self.tcp_rng = rng
         let slot = match opened
             Some(s) => s
@@ -2319,6 +2444,40 @@ impl<N: Nic> NetSvc<N>
         if self.tcp_slots[slot].pend_len > 0
             self.tcp_flush_pending(slot, now)
         self.tcp_reap(slot)
+
+    # The addresses an APP_CONNECT to `d` opens between, or None once the
+    # app is owed the EV_ERROR that says why not: EIO with no address of
+    # the family to send from (or an unknown family), EHOSTUNREACH for a
+    # destination no route or no unicast host answers.
+    fn connect_ends(self: @&NetSvc<N>, a: i64, id: u32, d: AppDesc) -> Option<TcpEnds>
+        match d.family
+            APP_ADDR_V4 =>
+                let cfg = self.dhcp.config()
+                let local: u32 = match cfg.addr
+                    Some(x) => x
+                    None =>
+                        self.owe(a, EV_ERROR, id, 0, 0, APP_EIO)
+                        return None
+                let remote: u32 = ip_of(desc_v4(d))
+                match ipv4_next_hop(cfg, remote)
+                    Ok(_) => Some(TcpEnds { local: ip_from_v4(local), remote: ip_from_v4(remote) })
+                    Err(_) =>
+                        self.owe(a, EV_ERROR, id, 0, 0, APP_EHOSTUNREACH)
+                        None
+            APP_ADDR_V6 =>
+                let remote = Ipv6Addr.from_bytes(d.addr)
+                if remote.is_multicast() or remote.is_unspecified()
+                    self.owe(a, EV_ERROR, id, 0, 0, APP_EHOSTUNREACH)
+                    return None
+                match self.our_v6(@remote)
+                    Some(local) =>
+                        Some(TcpEnds { local: IpAddr.V6(local), remote: IpAddr.V6(remote) })
+                    None =>
+                        self.owe(a, EV_ERROR, id, 0, 0, APP_EIO)
+                        None
+            _ =>
+                self.owe(a, EV_ERROR, id, 0, 0, APP_EIO)
+                None
 
     fn tcp_write(self: @&NetSvc<N>, a: i64, id: u32, handle: u32, len: u32, now: u64)
         let slot = match self.tcp_slot(a, handle)
@@ -2389,13 +2548,13 @@ impl<N: Nic> NetSvc<N>
             Some(k) => g_tcp.conn(slot).set_keepalive(keepalive_from(@k), now)
             None => self.owe(a, EV_ERROR, id, handle, 0, APP_EINVAL)
 
-    fn tcp_listen(self: @&NetSvc<N>, a: i64, id: u32, port: u16)
-        let cfg = self.dhcp.config()
-        let local: u32 = match cfg.addr
-            Some(x) => x
-            None =>
-                self.owe(a, EV_ERROR, id, 0, 0, APP_EIO)
-                return
+    # APP_LISTEN on `port`. The listener takes both families (ListenState);
+    # one whose request named an IPv4 address, or none, needs the lease.
+    fn tcp_listen(self: @&NetSvc<N>, a: i64, id: u32, port: u16, family: u8)
+        let local_v4: Option<u32> = self.dhcp.config().addr
+        if family != APP_ADDR_V6 and local_v4.is_none()
+            self.owe(a, EV_ERROR, id, 0, 0, APP_EIO)
+            return
         let bound = self.ports.bind(a, port)
         let b = match bound
             Ok(b) => b
@@ -2409,7 +2568,7 @@ impl<N: Nic> NetSvc<N>
             if not self.listeners[l].live
                 self.listeners[l] = ListenState {
                     live: true, att: a, handle: b.handle, port: b.port,
-                    local_ip: local, backlog: TCP_BACKLOG, accept_id: 0,
+                    local_v4: local_v4, backlog: TCP_BACKLOG, accept_id: 0,
                 }
                 self.owe(a, EV_BOUND, id, b.handle, b.port, 0)
                 return
@@ -2433,9 +2592,9 @@ impl<N: Nic> NetSvc<N>
             self.tcp_slots[slot].accepted = true
             let c = g_tcp.conn(slot)
             let handle: u32 = c.handle
-            let peer_ip: u32 = c.remote_ip
+            let peer: AppAddr = app_addr_of(@c.remote_ip)
             let peer_port: u16 = c.remote_port
-            self.owe_at(a, EV_ACCEPTED, id, handle, peer_port, 0, app_addr_v4(ip_bytes(peer_ip)))
+            self.owe_at(a, EV_ACCEPTED, id, handle, peer_port, 0, peer)
             # The app owns the stream now: open the zero window held
             # until accept so the peer may send.
             let acts: Actions = g_tcp.conn(slot).on_accept()
@@ -2771,7 +2930,7 @@ impl<N: Nic> NetSvc<N>
             AppReq.Ping(id) => self.ping_start(a, id, d, len, now)
             AppReq.Connect(id) => self.tcp_connect(a, id, d, now)
             AppReq.Write(id, handle) => self.tcp_write(a, id, handle, len, now)
-            AppReq.Listen(id, port) => self.tcp_listen(a, id, port)
+            AppReq.Listen(id, port) => self.tcp_listen(a, id, port, d.family)
             AppReq.Accept(id, listener) => self.tcp_accept(a, id, listener, now)
             AppReq.Shutdown(id, handle) => self.tcp_shutdown(a, id, handle, now)
             AppReq.Keepalive(id, handle) => self.tcp_keepalive(a, id, handle, len, now)

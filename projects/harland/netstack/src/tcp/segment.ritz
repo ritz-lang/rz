@@ -1,17 +1,20 @@
 # Harland netstack: TCP segment codec (docs/TCP.md section 1)
 #
-# Parse and serialise one TCP segment from the IPv4 body: ports, sequence
-# and acknowledgement numbers, the data offset, every flag bit, window,
-# checksum and urgent pointer, plus the option area. The checksum covers
-# the IPv4 pseudo-header, so a segment verifies only against the addresses
-# it was sent between. Parse keeps the option area exactly as it sits on
-# the wire, padding included, so a segment parses and serialises back byte
-# for byte; the typed accessors (MSS, window scale, SACK, timestamps) read
-# it without a copy.
+# Parse and serialise one TCP segment from the IPv4 or IPv6 body: ports,
+# sequence and acknowledgement numbers, the data offset, every flag bit,
+# window, checksum and urgent pointer, plus the option area. The checksum
+# covers the family's pseudo-header (RFC 9293 section 3.1 for IPv4, RFC
+# 8200 section 8.1 for IPv6), so a segment verifies only against the
+# addresses it was sent between. The `_v6` functions are the IPv6 twins
+# of the IPv4 ones; the segment bytes are the same in both families.
+# Parse keeps the option area exactly as it sits on the wire, padding
+# included, so a segment parses and serialises back byte for byte; the
+# typed accessors (MSS, window scale, SACK, timestamps) read it without a
+# copy.
 #
 # Untrusted input: every length is checked before it is indexed. A data
 # offset under 5 or past the segment, an option length under 2, an option
-# past the option area, and a segment longer than an IPv4 packet can carry
+# past the option area, and a segment longer than an IP packet can carry
 # are typed errors, never a read past the end. Unknown options are skipped
 # by their length, which is what RFC 9293 requires of a receiver.
 #
@@ -19,10 +22,12 @@
 # the helpers at the end of this file, never with `<` or `+`.
 
 import netstack.bytes { be16_get, be16_put, be32_get, be32_put }
-import netstack.checksum { inet_sum, inet_sum_word, inet_fold, inet_fold_raw }
-import netstack.ethernet { MacAddr, SendError, ETH_PAYLOAD_OFF }
+import netstack.checksum { inet_sum, inet_sum_word, inet_fold, inet_fold_raw, inet_v6_pseudo_sum }
+import netstack.ethernet { MacAddr, EtherType, SendError, ETH_PAYLOAD_OFF, eth_header_write }
 import netstack.ipv4 { IPPROTO_TCP, IPV4_HEADER_MIN, IPV4_TOTAL_MAX, IpProto, ipv4_frame_write }
+import netstack.ipv6 { NextHeader, IPV6_HEADER_LEN, IPV6_DEFAULT_HOP_LIMIT, ipv6_header_write }
 import driver_abi.link { NetInfo }
+import ritzlib.net_addr { Ipv6Addr }
 import ritzlib.span
 
 pub const TCP_HEADER_MIN: i64 = 20
@@ -31,6 +36,8 @@ pub const TCP_HEADER_MIN: i64 = 20
 # starts after Ethernet and the 20-byte IPv4 header; the checksum is 16
 # bytes into the TCP header.
 pub const TCP_CSUM_START: u16 = (ETH_PAYLOAD_OFF + IPV4_HEADER_MIN) as u16
+# The same for an IPv6 frame with no extension headers.
+pub const TCP6_CSUM_START: u16 = (ETH_PAYLOAD_OFF + IPV6_HEADER_LEN) as u16
 pub const TCP_CSUM_OFF: u16 = 16
 pub const TCP_OPTIONS_MAX: i64 = 40
 pub const TCP_MAX_SACK_BLOCKS: i64 = 4
@@ -68,7 +75,7 @@ pub enum SegError
     Short                            # under TCP_HEADER_MIN bytes
     Offset                           # data offset under 5, or the header past the segment
     OptionLength                     # an option length under 2, or an option past the area
-    Length                           # longer than an IPv4 packet can carry
+    Length                           # longer than an IP packet can carry
     Checksum                         # the pseudo-header checksum does not verify
     TooBig                           # serialise: the segment does not fit `out`
     BlockCount                       # serialise: a SACK option with 0 or over 4 blocks
@@ -137,19 +144,41 @@ impl Segment
         (self.flags & flag) != 0
 
     # Write the header, options and payload into the start of `out`,
-    # filling the checksum over the pseudo-header `src` to `dst`, and
+    # filling the checksum over the IPv4 pseudo-header `src` to `dst`, and
     # return the segment length. Nothing is written when it does not fit.
     pub fn write_to(self: @Segment, out: [u8], src: u32, dst: u32) -> Result<i64, SegError>
-        self.write_sum(out, src, dst, false)
+        let n = self.write_unsummed(out)?
+        finish_sum(out[0..n], tcp_pseudo_sum(src, dst, n), false)
+        Ok(n)
 
     # write_to, except the checksum field holds the folded pseudo-header
     # sum and not its complement. A virtio device that was asked
     # (NEEDS_CSUM) finishes the field. The length and every other byte
     # match write_to.
     pub fn write_partial(self: @Segment, out: [u8], src: u32, dst: u32) -> Result<i64, SegError>
-        self.write_sum(out, src, dst, true)
+        let n = self.write_unsummed(out)?
+        finish_sum(out[0..n], tcp_pseudo_sum(src, dst, n), true)
+        Ok(n)
 
-    fn write_sum(self: @Segment, out: [u8], src: u32, dst: u32, partial: bool) -> Result<i64, SegError>
+    # write_to over the IPv6 pseudo-header `src` to `dst`.
+    pub fn write_to_v6(
+        self: @Segment, out: [u8], src: @Ipv6Addr, dst: @Ipv6Addr
+    ) -> Result<i64, SegError>
+        let n = self.write_unsummed(out)?
+        finish_sum(out[0..n], tcp6_pseudo_sum(src, dst, n), false)
+        Ok(n)
+
+    # write_partial over the IPv6 pseudo-header `src` to `dst`.
+    pub fn write_partial_v6(
+        self: @Segment, out: [u8], src: @Ipv6Addr, dst: @Ipv6Addr
+    ) -> Result<i64, SegError>
+        let n = self.write_unsummed(out)?
+        finish_sum(out[0..n], tcp6_pseudo_sum(src, dst, n), true)
+        Ok(n)
+
+    # The segment at the start of `out` with a zero checksum field, and its
+    # length. Nothing is written when it does not fit.
+    fn write_unsummed(self: @Segment, out: [u8]) -> Result<i64, SegError>
         let opt_len = option_area_len(self.options_len)
         if opt_len > TCP_OPTIONS_MAX
             return Err(SegError.TooBig)
@@ -173,11 +202,6 @@ impl Segment
             out[TCP_HEADER_MIN + i] = opts[i]
         if self.payload.len > 0
             out[header_len..total].copy_from(self.payload)
-        let segment: [u8] = out[0..total]
-        if partial
-            be16_put(out, 16, inet_fold_raw(tcp_pseudo_sum(src, dst, segment.len)))
-        else
-            be16_put(out, 16, inet_fold(tcp_sum(src, dst, segment)))
         Ok(total)
 
     # The negotiated MSS, when the peer sent a well-formed one.
@@ -332,7 +356,15 @@ impl Segment
 # is a SegError.Checksum.
 pub fn parse(bytes: [u8], src: u32, dst: u32) -> Result<Segment, SegError>
     let segment = parse_header(bytes)?
-    if inet_fold(tcp_sum(src, dst, bytes)) != 0
+    if inet_fold(inet_sum(tcp_pseudo_sum(src, dst, bytes.len), bytes)) != 0
+        return Err(SegError.Checksum)
+    Ok(segment)
+
+# parse for a segment carried in IPv6 (the upper-layer bytes after the
+# extension headers), verified over the IPv6 pseudo-header.
+pub fn parse_v6(bytes: [u8], src: @Ipv6Addr, dst: @Ipv6Addr) -> Result<Segment, SegError>
+    let segment = parse_header(bytes)?
+    if inet_fold(inet_sum(tcp6_pseudo_sum(src, dst, bytes.len), bytes)) != 0
         return Err(SegError.Checksum)
     Ok(segment)
 
@@ -406,6 +438,49 @@ fn tcp_frame_put(
         return Err(SendError.TooBig)
     ipv4_frame_write(frame, link, dst_mac, IpProto.Tcp, src, dst, n)
 
+# Build one IPv6 Ethernet frame carrying `seg` from `src` to `dst`, sent
+# to `dst_mac` (the next hop's, from the neighbour cache). The segment
+# follows a 40-byte fixed header with no extension headers; the limits are
+# tcp_frame_write's. Ok is the frame length.
+pub fn tcp6_frame_write(
+    frame: [u8], link: NetInfo, dst_mac: MacAddr,
+    src: @Ipv6Addr, dst: @Ipv6Addr, seg: @Segment
+) -> Result<i64, SendError>
+    tcp6_frame_put(frame, link, dst_mac, src, dst, seg, false)
+
+# tcp6_frame_write, with the TCP checksum left as the folded pseudo-header
+# sum. The virtio header's csum_start is TCP6_CSUM_START and its
+# csum_offset is TCP_CSUM_OFF.
+pub fn tcp6_frame_write_partial(
+    frame: [u8], link: NetInfo, dst_mac: MacAddr,
+    src: @Ipv6Addr, dst: @Ipv6Addr, seg: @Segment
+) -> Result<i64, SendError>
+    tcp6_frame_put(frame, link, dst_mac, src, dst, seg, true)
+
+fn tcp6_frame_put(
+    frame: [u8], link: NetInfo, dst_mac: MacAddr,
+    src: @Ipv6Addr, dst: @Ipv6Addr, seg: @Segment, partial: bool
+) -> Result<i64, SendError>
+    let tcp_at = ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
+    if frame.len <= tcp_at
+        return Err(SendError.TooBig)
+    let out = frame[tcp_at..frame.len]
+    let written = if partial
+        seg.write_partial_v6(out, src, dst)
+    else
+        seg.write_to_v6(out, src, dst)
+    let n = match written
+        Ok(n) => n
+        Err(_) => return Err(SendError.TooBig)
+    if IPV6_HEADER_LEN + n > link.mtu as i64
+        return Err(SendError.TooBig)
+    let packet = frame[ETH_PAYLOAD_OFF..frame.len]
+    match ipv6_header_write(packet, *src, *dst, NextHeader.Tcp, IPV6_DEFAULT_HOP_LIMIT, n)
+        Ok(_) => pass
+        Err(_) => return Err(SendError.TooBig)
+    eth_header_write(frame, dst_mac, link.mac, EtherType.Ipv6)?
+    Ok(tcp_at + n)
+
 # The one's-complement sum of the IPv4 pseudo-header for a TCP segment
 # of `segment_len` bytes, before the segment itself is added.
 fn tcp_pseudo_sum(src: u32, dst: u32, segment_len: i64) -> u32
@@ -416,10 +491,18 @@ fn tcp_pseudo_sum(src: u32, dst: u32, segment_len: i64) -> u32
     sum = inet_sum_word(sum, IPPROTO_TCP as u16)
     inet_sum_word(sum, segment_len as u16)
 
-# The one's-complement sum of the pseudo-header and `segment`, its
-# checksum field as it stands, before the final fold.
-fn tcp_sum(src: u32, dst: u32, segment: [u8]) -> u32
-    inet_sum(tcp_pseudo_sum(src, dst, segment.len), segment)
+# The same over the IPv6 pseudo-header (RFC 8200 section 8.1).
+fn tcp6_pseudo_sum(src: @Ipv6Addr, dst: @Ipv6Addr, segment_len: i64) -> u32
+    inet_v6_pseudo_sum(0, src.to_bytes(), dst.to_bytes(), NextHeader.Tcp as u8, segment_len as u32)
+
+# Fill the checksum field of `segment`, whose field is zero, from the
+# pseudo-header sum `pseudo`: the complemented checksum, or for `partial`
+# the folded pseudo-header sum a NEEDS_CSUM device finishes.
+fn finish_sum(segment: [u8], pseudo: u32, partial: bool)
+    if partial
+        be16_put(segment, TCP_CSUM_OFF as i64, inet_fold_raw(pseudo))
+    else
+        be16_put(segment, TCP_CSUM_OFF as i64, inet_fold(inet_sum(pseudo, segment)))
 
 # Check the option area's structure: EOL ends it, NOP is one byte, every
 # other kind has a length of at least 2 that stays inside the area.

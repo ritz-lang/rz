@@ -3,6 +3,8 @@
 # answered with the RFC 9293 RST; an active open takes its ephemeral port
 # and ISN from the caller's Rng.
 
+import ritzlib.net_addr { IpAddr, Ipv6Addr }
+import netstack.ipv4 { ip_from_v4 }
 import netstack.tcp.segment { Segment, TCP_SYN, TCP_RST, TCP_ACK }
 import netstack.tcp.conn {
     Conn, TcpState, AppCommand, Rng,
@@ -19,6 +21,18 @@ const SERVER_PORT: u16 = 80
 
 var g_table: ConnTable
 
+fn client_ip() -> IpAddr
+    ip_from_v4(CLIENT_IP)
+
+fn server_ip() -> IpAddr
+    ip_from_v4(SERVER_IP)
+
+fn client_ip6() -> IpAddr
+    IpAddr.V6(Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 0x15]))
+
+fn server_ip6() -> IpAddr
+    IpAddr.V6(Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 2]))
+
 struct SeededRng
     s: u32
 
@@ -32,13 +46,19 @@ impl Rng for SeededRng
         x
 
 fn ours(handle: u32) -> Conn
-    Conn.new_active(CLIENT_IP, CLIENT_PORT, SERVER_IP, SERVER_PORT, 1000, handle)
+    Conn.new_active(
+        ip_from_v4(CLIENT_IP), CLIENT_PORT, ip_from_v4(SERVER_IP), SERVER_PORT, 1000, handle
+    )
 
 fn theirs(handle: u32) -> Conn
-    Conn.new_passive(SERVER_IP, SERVER_PORT, CLIENT_IP, CLIENT_PORT, 5000, handle)
+    Conn.new_passive(
+        ip_from_v4(SERVER_IP), SERVER_PORT, ip_from_v4(CLIENT_IP), CLIENT_PORT, 5000, handle
+    )
 
 [[test]]
 fn test_insert_lookup_and_count() -> i32
+    let cl = client_ip()
+    let sv = server_ip()
     g_table.init()
     assert g_table.count() == 0, "an empty table"
     let a = match g_table.insert(ours(1))
@@ -51,24 +71,26 @@ fn test_insert_lookup_and_count() -> i32
     assert g_table.count() == 2, "two live connections"
     assert g_table.is_used(a) and g_table.is_used(b), "both slots are live"
     assert not g_table.is_used(MAX_CONN), "an out-of-range slot is not live"
-    let client = g_table.lookup(CLIENT_IP, CLIENT_PORT, SERVER_IP, SERVER_PORT)
-    let server = g_table.lookup(SERVER_IP, SERVER_PORT, CLIENT_IP, CLIENT_PORT)
+    let client = g_table.lookup(@cl, CLIENT_PORT, @sv, SERVER_PORT)
+    let server = g_table.lookup(@sv, SERVER_PORT, @cl, CLIENT_PORT)
     assert client.is_some(), "the client's tuple"
     assert server.is_some(), "the server's tuple"
-    assert g_table.lookup(CLIENT_IP, 1, SERVER_IP, SERVER_PORT).is_none(), "a tuple no one owns"
+    assert g_table.lookup(@cl, 1, @sv, SERVER_PORT).is_none(), "a tuple no one owns"
     0
 
 [[test]]
 fn test_listen_registers_a_port_once() -> i32
     g_table.init()
     assert not g_table.port_listening(SERVER_PORT), "not listening yet"
-    assert g_table.listen(SERVER_IP, SERVER_PORT, 4), "the first listen succeeds"
+    assert g_table.listen(server_ip(), SERVER_PORT, 4), "the first listen succeeds"
     assert g_table.port_listening(SERVER_PORT), "the port is live"
-    assert not g_table.listen(SERVER_IP, SERVER_PORT, 4), "a second listen on it is refused"
+    assert not g_table.listen(server_ip(), SERVER_PORT, 4), "a second listen on it is refused"
     0
 
 [[test]]
 fn test_half_open_count_tracks_only_the_syn_received_entries() -> i32
+    let cl = client_ip()
+    let sv = server_ip()
     g_table.init()
     assert g_table.half_open_count() == 0, "an empty table"
     let i = match g_table.insert(theirs(2))
@@ -77,7 +99,7 @@ fn test_half_open_count_tracks_only_the_syn_received_entries() -> i32
     assert g_table.half_open_count() == 0, "a spawned listener slot is not half-open"
     let empty: [0]u8 = []
     let syn = Segment.new(CLIENT_PORT, SERVER_PORT, 1000, 0, TCP_SYN, 4096, @empty)
-    g_table.on_segment(@syn, CLIENT_IP, SERVER_IP, 0)
+    g_table.on_segment(@syn, @cl, @sv, 0)
     assert g_table.half_open_count() == 1, "the SYN moved it to SYN-RECEIVED"
     g_table.remove(i)
     assert g_table.half_open_count() == 0, "a removed slot is not counted"
@@ -95,14 +117,16 @@ impl Rng for ZeroRng
 [[test]]
 fn test_active_open_does_not_reuse_a_time_wait_tuple() -> i32
     g_table.init()
-    var stale = Conn.new_active(CLIENT_IP, EPHEMERAL_MIN, SERVER_IP, SERVER_PORT, 1000, 1)
+    var stale = Conn.new_active(
+        ip_from_v4(CLIENT_IP), EPHEMERAL_MIN, ip_from_v4(SERVER_IP), SERVER_PORT, 1000, 1
+    )
     stale.state = TcpState.TimeWait
     let i = match g_table.insert(stale)
         Some(i) => i
         None => return 1
     var rng = ZeroRng { draw: 0 }
     let opened = match table_open_active<ZeroRng>(
-        @&g_table, CLIENT_IP, SERVER_IP, SERVER_PORT, 2, @&rng
+        @&g_table, client_ip(), server_ip(), SERVER_PORT, 2, @&rng
     )
         Some(s) => s
         None => return 2
@@ -113,25 +137,29 @@ fn test_active_open_does_not_reuse_a_time_wait_tuple() -> i32
 
 [[test]]
 fn test_remove_frees_the_four_tuple() -> i32
+    let cl = client_ip()
+    let sv = server_ip()
     g_table.init()
     let i = match g_table.insert(ours(1))
         Some(i) => i
         None => return 1
     g_table.remove(i)
     assert g_table.count() == 0, "no connections left"
-    let gone = g_table.lookup(CLIENT_IP, CLIENT_PORT, SERVER_IP, SERVER_PORT)
+    let gone = g_table.lookup(@cl, CLIENT_PORT, @sv, SERVER_PORT)
     assert gone.is_none(), "the tuple is free"
     0
 
 [[test]]
 fn test_a_matching_segment_reaches_its_connection() -> i32
+    let cl = client_ip()
+    let sv = server_ip()
     g_table.init()
     let i = match g_table.insert(theirs(2))
         Some(i) => i
         None => return 1
     let empty: [0]u8 = []
     let syn = Segment.new(CLIENT_PORT, SERVER_PORT, 1000, 0, TCP_SYN, 4096, @empty)
-    let r = g_table.on_segment(@syn, CLIENT_IP, SERVER_IP, 0)
+    let r = g_table.on_segment(@syn, @cl, @sv, 0)
     assert r.index == i, "the routed slot"
     assert r.actions.reply_count == 1, "the connection answered"
     assert r.actions.replies[0].flags == (TCP_SYN | TCP_ACK), "a SYN-ACK"
@@ -140,23 +168,25 @@ fn test_a_matching_segment_reaches_its_connection() -> i32
 
 [[test]]
 fn test_no_connection_gets_the_rfc_rst() -> i32
+    let cl = client_ip()
+    let sv = server_ip()
     g_table.init()
     let empty: [0]u8 = []
     # A plain ACK: the RST names its acknowledgement as the sequence.
     let ack = Segment.new(1, 2, 100, 0x2222, TCP_ACK, 0, @empty)
-    let r = g_table.on_segment(@ack, CLIENT_IP, SERVER_IP, 0)
+    let r = g_table.on_segment(@ack, @cl, @sv, 0)
     assert r.index == -1, "no slot"
     assert r.actions.reply_count == 1, "one segment back"
     assert r.actions.replies[0].flags == TCP_RST, "a bare RST"
     assert r.actions.replies[0].seq == 0x2222, "from the offending ACK"
     # A segment without ACK: RST|ACK acknowledging its last byte.
     let plain = Segment.new(1, 2, 4000, 0, 0, 0, @empty)
-    let p = g_table.on_segment(@plain, CLIENT_IP, SERVER_IP, 0)
+    let p = g_table.on_segment(@plain, @cl, @sv, 0)
     assert p.actions.replies[0].flags == (TCP_RST | TCP_ACK), "RST and ACK"
     assert p.actions.replies[0].ack == 4000, "acknowledges the segment"
     # A RST is never answered.
     let rst = Segment.new(1, 2, 4000, 0, TCP_RST, 0, @empty)
-    let q = g_table.on_segment(@rst, CLIENT_IP, SERVER_IP, 0)
+    let q = g_table.on_segment(@rst, @cl, @sv, 0)
     assert q.index == -1 and q.actions.reply_count == 0, "no RST for a RST"
     0
 
@@ -164,10 +194,10 @@ fn test_no_connection_gets_the_rfc_rst() -> i32
 fn test_active_open_takes_a_port_and_isn_from_the_rng() -> i32
     g_table.init()
     var rng = SeededRng { s: 0x0BADC0DE }
-    let first = match table_open_active(@&g_table, CLIENT_IP, SERVER_IP, SERVER_PORT, 1, @&rng)
+    let first = match table_open_active(@&g_table, client_ip(), server_ip(), SERVER_PORT, 1, @&rng)
         Some(i) => i
         None => return 1
-    let second = match table_open_active(@&g_table, CLIENT_IP, SERVER_IP, SERVER_PORT, 2, @&rng)
+    let second = match table_open_active(@&g_table, client_ip(), server_ip(), SERVER_PORT, 2, @&rng)
         Some(i) => i
         None => return 2
     assert first != second, "two slots"
@@ -194,4 +224,73 @@ fn test_next_deadline_and_timer_reach_the_connection() -> i32
     assert at == 1100, "the initial RTO after the SYN"
     let a = g_table.on_timer(i, at)
     assert a.reply_count == 1 and a.replies[0].flags == TCP_SYN, "the SYN is retransmitted"
+    0
+
+# An IPv6 tuple matches only its own family: the same ports between IPv4
+# addresses are another connection.
+[[test]]
+fn test_v6_tuple_lookup_keeps_the_families_apart() -> i32
+    let cl = client_ip()
+    let sv = server_ip()
+    let cl6 = client_ip6()
+    let sv6 = server_ip6()
+    g_table.init()
+    let v4 = match g_table.insert(ours(1))
+        Some(i) => i
+        None => return 1
+    let v6 = match g_table.insert(Conn.new_active(
+        client_ip6(), CLIENT_PORT, server_ip6(), SERVER_PORT, 1000, 2)
+    )
+        Some(i) => i
+        None => return 2
+    match g_table.lookup(@cl6, CLIENT_PORT, @sv6, SERVER_PORT)
+        Some(i) =>
+            assert i == v6, "the IPv6 slot"
+        None =>
+            assert false, "the IPv6 tuple is found"
+    match g_table.lookup(@cl, CLIENT_PORT, @sv, SERVER_PORT)
+        Some(i) =>
+            assert i == v4, "the IPv4 slot"
+        None =>
+            assert false, "the IPv4 tuple is found"
+    let other = IpAddr.V6(Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 3]))
+    assert g_table.lookup(@cl6, CLIENT_PORT, @other, SERVER_PORT).is_none(), "another IPv6 peer"
+    assert g_table.lookup(@cl6, CLIENT_PORT, @sv, SERVER_PORT).is_none(), "a mixed tuple"
+    0
+
+[[test]]
+fn test_v6_segment_reaches_its_connection() -> i32
+    let cl = client_ip()
+    let sv = server_ip()
+    let cl6 = client_ip6()
+    let sv6 = server_ip6()
+    g_table.init()
+    let i = match g_table.insert(Conn.new_passive(
+        server_ip6(), SERVER_PORT, client_ip6(), CLIENT_PORT, 5000, 2)
+    )
+        Some(i) => i
+        None => return 1
+    let empty: [0]u8 = []
+    let syn = Segment.new(CLIENT_PORT, SERVER_PORT, 1000, 0, TCP_SYN, 4096, @empty)
+    let r = g_table.on_segment(@syn, @cl6, @sv6, 0)
+    assert r.index == i, "the routed IPv6 slot"
+    assert r.actions.replies[0].flags == (TCP_SYN | TCP_ACK), "a SYN-ACK"
+    # The same ports from the IPv4 peer find nothing and get the RST.
+    let q = g_table.on_segment(@syn, @cl, @sv, 0)
+    assert q.index == -1, "no IPv4 connection"
+    0
+
+[[test]]
+fn test_v6_active_open_keeps_its_addresses() -> i32
+    let cl6 = client_ip6()
+    let sv6 = server_ip6()
+    g_table.init()
+    var rng = SeededRng { s: 0x0BADC0DE }
+    let i = match table_open_active(@&g_table, client_ip6(), server_ip6(), SERVER_PORT, 1, @&rng)
+        Some(i) => i
+        None => return 1
+    let c = g_table.conn(i)
+    assert c.local_ip.equals(@cl6) and c.remote_ip.equals(@sv6), "the IPv6 ends"
+    let port = c.local_port
+    assert g_table.lookup(@cl6, port, @sv6, SERVER_PORT).is_some(), "found by its tuple"
     0
