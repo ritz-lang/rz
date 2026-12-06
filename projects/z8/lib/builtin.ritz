@@ -9,7 +9,7 @@
 #
 # A property name is interned to a small integer here, and that integer is the
 # id shape.PropertyKey.string takes. No raw pointer or heap address ever names
-# a builtin: a caller passes a Handle or a Value.
+# a builtin: a caller passes a HeapHandle or a Value.
 
 import ritzlib.float { float_bits, float_from_bits }
 import ritzlib.gvec { Vec, vec_new }
@@ -24,6 +24,8 @@ import lib.object {
     InternalSlots,
     ObjectError,
     ObjectStore,
+    PropertyRead,
+    PropertyWrite,
     object_store_new
 }
 import lib.property { PropertyContent, PropertyDescriptor, PropertySlot }
@@ -40,7 +42,7 @@ import lib.string {
     StringStore,
     string_store_new
 }
-import lib.value { Handle, Value, ValueTag, number_to_string, string_to_number }
+import lib.value { HeapHandle, Value, ValueTag, number_to_string, string_to_number }
 
 # Bit patterns for the f64 special values the builtins expose.
 const REG_QUIET_NAN_BITS: u64 = 0x7FF8000000000000
@@ -146,12 +148,12 @@ struct FunctionSlot
 pub struct Intrinsics
     objects: ObjectStore
     strings: StringStore
-    names: Vec<Handle>           # names[i] is the interned String handle for id i
+    names: Vec<HeapHandle>           # names[i] is the interned String handle for id i
     functions: Vec<FunctionSlot>
-    object_prototype: Option<Handle>
-    function_prototype: Option<Handle>
-    array_prototype: Option<Handle>
-    global: Option<Handle>
+    object_prototype: Option<HeapHandle>
+    function_prototype: Option<HeapHandle>
+    array_prototype: Option<HeapHandle>
+    global: Option<HeapHandle>
 
 # A realm with empty stores and no intrinsics installed yet. The string store
 # holds at most `max_string_heap_bytes` payload bytes and `max_interned`
@@ -161,7 +163,7 @@ pub fn intrinsics_new(max_string_heap_bytes: i64,
     Intrinsics {
         objects: object_store_new(),
         strings: string_store_new(max_string_heap_bytes, max_interned),
-        names: vec_new<Handle>(),
+        names: vec_new<HeapHandle>(),
         functions: vec_new<FunctionSlot>(),
         object_prototype: None,
         function_prototype: None,
@@ -179,25 +181,25 @@ impl Intrinsics
         @self.strings
 
     # The global object, or None before the global install runs.
-    pub fn global(self: @Intrinsics) -> Option<Handle>
+    pub fn global(self: @Intrinsics) -> Option<HeapHandle>
         self.global
 
     # The realm's Object.prototype, or None before begin.
-    pub fn object_prototype(self: @Intrinsics) -> Option<Handle>
+    pub fn object_prototype(self: @Intrinsics) -> Option<HeapHandle>
         self.object_prototype
 
     # The realm's Function.prototype, or None before begin.
-    pub fn function_prototype(self: @Intrinsics) -> Option<Handle>
+    pub fn function_prototype(self: @Intrinsics) -> Option<HeapHandle>
         self.function_prototype
 
     # The realm's Array.prototype, or None until the array install runs.
-    pub fn array_prototype(self: @Intrinsics) -> Option<Handle>
+    pub fn array_prototype(self: @Intrinsics) -> Option<HeapHandle>
         self.array_prototype
 
     # Record the base prototypes begin builds. A second call is
     # AlreadyInstalled.
-    pub fn begin(self: @&Intrinsics, object_proto: Handle,
-                 function_proto: Handle) -> Result<(), BuiltinError>
+    pub fn begin(self: @&Intrinsics, object_proto: HeapHandle,
+                 function_proto: HeapHandle) -> Result<(), BuiltinError>
         if self.object_prototype.is_some() or self.function_prototype.is_some()
             return Err(BuiltinError.AlreadyInstalled)
         self.object_prototype = Some(object_proto)
@@ -205,11 +207,11 @@ impl Intrinsics
         Ok(())
 
     # Record `proto` as the realm's Array.prototype.
-    pub fn set_array_prototype(self: @&Intrinsics, proto: Handle)
+    pub fn set_array_prototype(self: @&Intrinsics, proto: HeapHandle)
         self.array_prototype = Some(proto)
 
     # Record `global` as the realm's global object.
-    pub fn set_global(self: @&Intrinsics, global: Handle)
+    pub fn set_global(self: @&Intrinsics, global: HeapHandle)
         self.global = Some(global)
 
     # The property-name id for `text`, interning it on first sight. The id is
@@ -222,7 +224,7 @@ impl Intrinsics
                         return Ok(i)
                 None => pass
         let js: JSString = JSString.from_utf8(text)
-        let handle: Handle = match self.strings.intern(@js)
+        let handle: HeapHandle = match self.strings.intern(@js)
             Ok(found) => found
             Err(cause) => return Err(BuiltinError.Intern(cause))
         if not self.names.push(handle)
@@ -244,7 +246,7 @@ impl Intrinsics
                         if same
                             return Ok(i)
                 None => pass
-        let handle: Handle = match self.strings.intern(text)
+        let handle: HeapHandle = match self.strings.intern(text)
             Ok(found) => found
             Err(cause) => return Err(BuiltinError.Intern(cause))
         if not self.names.push(handle)
@@ -275,7 +277,7 @@ impl Intrinsics
 
     # A fresh heap string holding `text`. The caller owns the handle through
     # the realm's string store.
-    pub fn make_string(self: @&Intrinsics, text: StrView) -> Result<Handle, BuiltinError>
+    pub fn make_string(self: @&Intrinsics, text: StrView) -> Result<HeapHandle, BuiltinError>
         match self.strings.alloc(JSString.from_utf8(text))
             Ok(handle) => Ok(handle)
             Err(cause) => Err(BuiltinError.Heap(cause))
@@ -292,37 +294,37 @@ impl Intrinsics
             Err(cause) => Err(BuiltinError.Heap(cause))
 
     # An ordinary object whose prototype is the realm's Object.prototype.
-    pub fn new_object(self: @&Intrinsics) -> Result<Handle, BuiltinError>
+    pub fn new_object(self: @&Intrinsics) -> Result<HeapHandle, BuiltinError>
         self.new_object_with(self.object_prototype)
 
     # An ordinary object with exactly `prototype` (None for no prototype).
     pub fn new_object_with(self: @&Intrinsics,
-                           prototype: Option<Handle>) -> Result<Handle, BuiltinError>
+                           prototype: Option<HeapHandle>) -> Result<HeapHandle, BuiltinError>
         match self.objects.create(prototype, InternalSlots.Ordinary)
             Ok(handle) => Ok(handle)
             Err(cause) => Err(BuiltinError.Object(cause))
 
     # A function object with `prototype` and no metadata yet.
     pub fn new_function_object(self: @&Intrinsics,
-                               prototype: Option<Handle>) -> Result<Handle, BuiltinError>
+                               prototype: Option<HeapHandle>) -> Result<HeapHandle, BuiltinError>
         match self.objects.create(prototype, InternalSlots.Function)
             Ok(handle) => Ok(handle)
             Err(cause) => Err(BuiltinError.Object(cause))
 
     # An array whose prototype is the realm's Array.prototype, or an ordinary
     # object when the array install has not run.
-    pub fn new_array(self: @&Intrinsics) -> Result<Handle, BuiltinError>
+    pub fn new_array(self: @&Intrinsics) -> Result<HeapHandle, BuiltinError>
         match self.objects.create_array(self.array_prototype)
             Ok(handle) => Ok(handle)
             Err(cause) => Err(BuiltinError.Object(cause))
 
     # Record the metadata of `handle` and define its `name` and `length`.
     fn make_function(self: @&Intrinsics, name: StrView, arity: i64,
-                     constructable: bool) -> Result<Handle, BuiltinError>
-        let proto: Handle = match self.function_prototype
+                     constructable: bool) -> Result<HeapHandle, BuiltinError>
+        let proto: HeapHandle = match self.function_prototype
             Some(found) => found
             None => return Err(BuiltinError.MissingPrototype)
-        let handle: Handle = self.new_function_object(Some(proto))?
+        let handle: HeapHandle = self.new_function_object(Some(proto))?
         let name_id: i64 = self.name_id(name)?
         self.record_function(handle, name_id, arity, constructable)?
         self.define_fixed(handle, "name", self.name_value(name_id)?)?
@@ -331,21 +333,21 @@ impl Intrinsics
 
     # A builtin method: a function with `name`, `arity` and `constructable`.
     pub fn define_function(self: @&Intrinsics, name: StrView, arity: i64,
-                           constructable: bool) -> Result<Handle, BuiltinError>
+                           constructable: bool) -> Result<HeapHandle, BuiltinError>
         self.make_function(name, arity, constructable)
 
     # A constructor: its own `.prototype` is `prototype_obj`, which gets the
     # matching `.constructor` back-reference.
     pub fn define_constructor(self: @&Intrinsics, name: StrView, arity: i64,
-                              prototype_obj: Handle) -> Result<Handle, BuiltinError>
-        let handle: Handle = self.make_function(name, arity, true)?
+                              prototype_obj: HeapHandle) -> Result<HeapHandle, BuiltinError>
+        let handle: HeapHandle = self.make_function(name, arity, true)?
         self.define_constant(handle, "prototype", Value.from_object(prototype_obj))?
         self.define(prototype_obj, "constructor", Value.from_object(handle))
         Ok(handle)
 
     # Give function slot `at` its metadata. A slot beyond the table grows it
     # with empty entries.
-    fn record_function(self: @&Intrinsics, handle: Handle, name_id: i64,
+    fn record_function(self: @&Intrinsics, handle: HeapHandle, name_id: i64,
                        arity: i64, constructable: bool) -> Result<(), BuiltinError>
         let at: i64 = handle.index()
         while self.functions.len <= at
@@ -399,25 +401,25 @@ impl Intrinsics
                 if self.is_function_value(value) then "function" else "object"
 
     # Define `name` on `object` as a builtin method or writable global.
-    pub fn define(self: @&Intrinsics, object: Handle, name: StrView,
+    pub fn define(self: @&Intrinsics, object: HeapHandle, name: StrView,
                   value: Value) -> Result<(), BuiltinError>
         let id: i64 = self.name_id(name)?
         self.object_define(object, PropertyKey.string(id), value, attributes_hidden())
 
     # Define `name` on `object` with the fixed builtin attribute set.
-    pub fn define_fixed(self: @&Intrinsics, object: Handle, name: StrView,
+    pub fn define_fixed(self: @&Intrinsics, object: HeapHandle, name: StrView,
                         value: Value) -> Result<(), BuiltinError>
         let id: i64 = self.name_id(name)?
         self.object_define(object, PropertyKey.string(id), value, attributes_fixed())
 
     # Define `name` on `object` as an immutable builtin constant.
-    pub fn define_constant(self: @&Intrinsics, object: Handle, name: StrView,
+    pub fn define_constant(self: @&Intrinsics, object: HeapHandle, name: StrView,
                            value: Value) -> Result<(), BuiltinError>
         let id: i64 = self.name_id(name)?
         self.object_define(object, PropertyKey.string(id), value, attributes_constant())
 
     # Define `key` on `object` as an immutable builtin constant.
-    pub fn define_constant_key(self: @&Intrinsics, object: Handle,
+    pub fn define_constant_key(self: @&Intrinsics, object: HeapHandle,
                                key: PropertyKey, value: Value) -> Result<(), BuiltinError>
         self.object_define(object, key, value, attributes_constant())
 
@@ -426,7 +428,7 @@ impl Intrinsics
     pub fn key_string(self: @&Intrinsics, key: PropertyKey) -> Result<Value, BuiltinError>
         if key.is_index()
             let text: String = string_from_i64(key.id())
-            let handle: Handle = self.make_string(text.as_view())?
+            let handle: HeapHandle = self.make_string(text.as_view())?
             return Ok(Value.from_string(handle))
         return self.name_value(key.id())
 
@@ -448,7 +450,7 @@ impl Intrinsics
         var out: Vec<PropertyKey> = vec_new<PropertyKey>()
         match value.tag
             ValueTag.Object =>
-                let handle: Handle = value.payload
+                let handle: HeapHandle = value.payload
                 let all: Vec<PropertyKey> = self.object_own_keys(handle)?
                 for i in 0..all.len
                     let key: PropertyKey = all[i]
@@ -476,7 +478,7 @@ impl Intrinsics
 
     # The String value holding code unit `index` of the string at `handle`, or
     # undefined past its end.
-    pub fn string_unit(self: @&Intrinsics, handle: Handle,
+    pub fn string_unit(self: @&Intrinsics, handle: HeapHandle,
                        index: i64) -> Result<Value, BuiltinError>
         let stored: @JSString = match self.strings.text(handle)
             Some(found) => found
@@ -593,7 +595,7 @@ impl Intrinsics
     # The comma join of `array`'s elements, with undefined and null reading as
     # the empty string. This is Array.prototype.toString and the array half of
     # ToString.
-    pub fn array_text(self: @&Intrinsics, array: Handle,
+    pub fn array_text(self: @&Intrinsics, array: HeapHandle,
                       depth: i64) -> Result<String, BuiltinError>
         var out: String = string_with_cap(16)
         let length: i64 = self.object_array_length(array)?
@@ -613,21 +615,37 @@ impl Intrinsics
 
     # The value of `key` on `target`, following prototypes; nested arrays
     # answer their `length`.
-    pub fn object_get(self: @Intrinsics, target: Handle,
+    pub fn object_get(self: @Intrinsics, target: HeapHandle,
                       key: PropertyKey) -> Result<Value, BuiltinError>
         match self.objects.get(target, key)
             Ok(found) => Ok(found)
             Err(cause) => Err(BuiltinError.Object(cause))
 
+    # [[Get]] without the call: the value of `key` along `target`'s chain,
+    # or the getter the caller runs with its receiver.
+    pub fn object_lookup(self: @Intrinsics, target: HeapHandle,
+                         key: PropertyKey) -> Result<PropertyRead, BuiltinError>
+        match self.objects.lookup(target, key)
+            Ok(found) => Ok(found)
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # [[Set]] without the call: stored, or the setter the caller runs with
+    # its receiver and `value`.
+    pub fn object_put(self: @&Intrinsics, target: HeapHandle, key: PropertyKey,
+                      value: Value) -> Result<PropertyWrite, BuiltinError>
+        match self.objects.put(target, key, value)
+            Ok(done) => Ok(done)
+            Err(cause) => Err(BuiltinError.Object(cause))
+
     # Store `value` at `key` on `target`.
-    pub fn object_set(self: @&Intrinsics, target: Handle,
+    pub fn object_set(self: @&Intrinsics, target: HeapHandle,
                       key: PropertyKey, value: Value) -> Result<(), BuiltinError>
         match self.objects.set(target, key, value)
             Ok(_) => Ok(())
             Err(cause) => Err(BuiltinError.Object(cause))
 
     # Define `key` on `target` with explicit attributes.
-    pub fn object_define(self: @&Intrinsics, target: Handle, key: PropertyKey,
+    pub fn object_define(self: @&Intrinsics, target: HeapHandle, key: PropertyKey,
                          value: Value, attributes: Attributes) -> Result<(), BuiltinError>
         match self.objects.define(target, key, value, attributes)
             Ok(_) => Ok(())
@@ -636,7 +654,7 @@ impl Intrinsics
     # [[DefineOwnProperty]] of `desc` on `target`. A value equal by SameValue
     # to a non-writable property's current value is the current one, so equal
     # strings in different handles redefine as the same value.
-    pub fn object_define_own(self: @&Intrinsics, target: Handle, key: PropertyKey,
+    pub fn object_define_own(self: @&Intrinsics, target: HeapHandle, key: PropertyKey,
                              desc: PropertyDescriptor) -> Result<(), BuiltinError>
         var next: PropertyDescriptor = desc
         match self.object_own_property(target, key)?
@@ -655,14 +673,14 @@ impl Intrinsics
             Err(cause) => Err(BuiltinError.Object(cause))
 
     # [[GetOwnProperty]]: the property `target` itself owns at `key`, or None.
-    pub fn object_own_property(self: @Intrinsics, target: Handle,
+    pub fn object_own_property(self: @Intrinsics, target: HeapHandle,
                                key: PropertyKey) -> Result<Option<PropertySlot>, BuiltinError>
         match self.objects.own(target, key)
             Ok(found) => Ok(found)
             Err(cause) => Err(BuiltinError.Object(cause))
 
     # True when `key` is on `target` or its prototype chain.
-    pub fn object_has(self: @Intrinsics, target: Handle,
+    pub fn object_has(self: @Intrinsics, target: HeapHandle,
                       key: PropertyKey) -> Result<bool, BuiltinError>
         match self.objects.has(target, key)
             Ok(found) => Ok(found)
@@ -670,7 +688,7 @@ impl Intrinsics
 
     # Delete the own property `key` from `target`. True when nothing (or
     # nothing deletable) was there, false when the property is non-configurable.
-    pub fn object_delete(self: @&Intrinsics, target: Handle,
+    pub fn object_delete(self: @&Intrinsics, target: HeapHandle,
                          key: PropertyKey) -> Result<bool, BuiltinError>
         match self.objects.delete(target, key)
             Ok(found) => Ok(found)
@@ -679,20 +697,20 @@ impl Intrinsics
     # Every own property key of `target`: indices ascending, then names in
     # insertion order.
     pub fn object_own_keys(self: @Intrinsics,
-                           target: Handle) -> Result<Vec<PropertyKey>, BuiltinError>
+                           target: HeapHandle) -> Result<Vec<PropertyKey>, BuiltinError>
         match self.objects.own_keys(target)
             Ok(keys) => Ok(keys)
             Err(cause) => Err(BuiltinError.Object(cause))
 
     # The own attributes of `key`, or None when the object does not own it.
-    pub fn object_attributes(self: @Intrinsics, target: Handle,
+    pub fn object_attributes(self: @Intrinsics, target: HeapHandle,
                              key: PropertyKey) -> Result<Option<Attributes>, BuiltinError>
         match self.objects.attributes(target, key)
             Ok(found) => Ok(found)
             Err(cause) => Err(BuiltinError.Object(cause))
 
     # True when `target` owns `key`, without following prototypes.
-    pub fn object_has_own(self: @Intrinsics, target: Handle,
+    pub fn object_has_own(self: @Intrinsics, target: HeapHandle,
                           key: PropertyKey) -> Result<bool, BuiltinError>
         match self.objects.has_own(target, key)
             Ok(found) => Ok(found)
@@ -700,41 +718,41 @@ impl Intrinsics
 
     # True when `target` has an array length internal slot.
     pub fn object_is_array(self: @Intrinsics,
-                           target: Handle) -> Result<bool, BuiltinError>
+                           target: HeapHandle) -> Result<bool, BuiltinError>
         match self.objects.is_array(target)
             Ok(found) => Ok(found)
             Err(cause) => Err(BuiltinError.Object(cause))
 
     # The length internal slot of `target`, or NotAnArray.
     pub fn object_array_length(self: @Intrinsics,
-                               target: Handle) -> Result<i64, BuiltinError>
+                               target: HeapHandle) -> Result<i64, BuiltinError>
         match self.objects.array_length(target)
             Ok(found) => Ok(found)
             Err(cause) => Err(BuiltinError.Object(cause))
 
     # Set `target`'s array length.
-    pub fn object_set_array_length(self: @&Intrinsics, target: Handle,
+    pub fn object_set_array_length(self: @&Intrinsics, target: HeapHandle,
                                    length: i64) -> Result<(), BuiltinError>
         match self.objects.set_array_length(target, length)
             Ok(_) => Ok(())
             Err(cause) => Err(BuiltinError.Object(cause))
 
     # The element at `index`, or undefined for a hole.
-    pub fn object_get_element(self: @Intrinsics, target: Handle,
+    pub fn object_get_element(self: @Intrinsics, target: HeapHandle,
                               index: i64) -> Result<Value, BuiltinError>
         match self.objects.get_element(target, index)
             Ok(found) => Ok(found)
             Err(cause) => Err(BuiltinError.Object(cause))
 
     # Store `value` at element `index`, growing an array's length.
-    pub fn object_set_element(self: @&Intrinsics, target: Handle, index: i64,
+    pub fn object_set_element(self: @&Intrinsics, target: HeapHandle, index: i64,
                               value: Value) -> Result<(), BuiltinError>
         match self.objects.set_element(target, index, value)
             Ok(_) => Ok(())
             Err(cause) => Err(BuiltinError.Object(cause))
 
     # Delete element `index`, leaving a hole.
-    pub fn object_delete_element(self: @&Intrinsics, target: Handle,
+    pub fn object_delete_element(self: @&Intrinsics, target: HeapHandle,
                                  index: i64) -> Result<(), BuiltinError>
         match self.objects.delete_element(target, index)
             Ok(_) => Ok(())
@@ -742,13 +760,13 @@ impl Intrinsics
 
     # True while `target` may gain a property.
     pub fn object_is_extensible(self: @Intrinsics,
-                                target: Handle) -> Result<bool, BuiltinError>
+                                target: HeapHandle) -> Result<bool, BuiltinError>
         match self.objects.is_extensible(target)
             Ok(found) => Ok(found)
             Err(cause) => Err(BuiltinError.Object(cause))
 
     # Stop `target` accepting new properties.
-    pub fn object_set_extensible(self: @&Intrinsics, target: Handle,
+    pub fn object_set_extensible(self: @&Intrinsics, target: HeapHandle,
                                  extensible: bool) -> Result<(), BuiltinError>
         match self.objects.set_extensible(target, extensible)
             Ok(_) => Ok(())
@@ -756,14 +774,14 @@ impl Intrinsics
 
     # The prototype link of `target`.
     pub fn object_prototype_of(self: @Intrinsics,
-                               target: Handle) -> Result<Option<Handle>, BuiltinError>
+                               target: HeapHandle) -> Result<Option<HeapHandle>, BuiltinError>
         match self.objects.prototype(target)
             Ok(found) => Ok(found)
             Err(cause) => Err(BuiltinError.Object(cause))
 
     # Point `target` at `prototype` (None detaches it).
-    pub fn object_set_prototype(self: @&Intrinsics, target: Handle,
-                                prototype: Option<Handle>) -> Result<(), BuiltinError>
+    pub fn object_set_prototype(self: @&Intrinsics, target: HeapHandle,
+                                prototype: Option<HeapHandle>) -> Result<(), BuiltinError>
         match self.objects.set_prototype(target, prototype)
             Ok(_) => Ok(())
             Err(cause) => Err(BuiltinError.Object(cause))

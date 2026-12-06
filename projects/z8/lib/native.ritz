@@ -1,0 +1,481 @@
+# native: the realm's builtin functions, callable from bytecode.
+#
+# A builtin is an ordinary function object in the realm's object store; the
+# per-kind modules under lib/builtin define them and implement their bodies.
+# This module joins the two: after install it finds each builtin by where
+# install put it (a holder object and a property name), records which
+# operation that function object performs, and runs the operation for a
+# call. A builtin that needs to call back into JavaScript (a replacer, a
+# reviver, a regex replacement function) has no binding yet, so calling it
+# is the TypeError an unbound builtin throws.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.builtin { BuiltinError, Intrinsics }
+import lib.builtin.array { array_is_array, array_join, array_pop, array_push, array_to_string }
+import lib.builtin.console { console_log }
+import lib.builtin.error { error_call, error_to_string }
+import lib.builtin.global {
+    GlobalIntrinsics, boolean_call, boolean_to_string, boolean_value_of
+}
+import lib.builtin.json {
+    JsonFailure, JsonFailureKind, JsonOutput, JsonSpace, json_parse_js, json_space,
+    json_stringify_in
+}
+import lib.builtin.math { MATH_FUNCTIONS, MathFunction, MathRandom, math_call, math_random_seeded }
+import lib.builtin.number {
+    number_call, number_proto_to_string, number_proto_value_of,
+    number_value_is_finite, number_value_is_integer, number_value_is_nan,
+    number_value_is_safe_integer
+}
+import lib.builtin.object {
+    object_assign, object_create, object_define_properties, object_define_property,
+    object_entries, object_freeze, object_get_own_property_descriptor,
+    object_get_own_property_descriptors, object_get_prototype_of, object_is,
+    object_is_frozen, object_keys, object_proto_has_own_property,
+    object_proto_to_string, object_proto_value_of, object_values
+}
+import lib.builtin.string {
+    string_call, string_char_at, string_char_code_at, string_concat,
+    string_from_char_code, string_from_code_point, string_includes,
+    string_index_of, string_repeat, string_slice, string_substring,
+    string_to_lower, string_to_string, string_to_upper, string_trim,
+    string_value_of
+}
+import lib.host { Host }
+import lib.object { MAX_ARRAY_LENGTH, ObjectError }
+import lib.shape { PropertyKey }
+import lib.string { JSString }
+import lib.value { HeapHandle, Value, ValueTag }
+
+# The JavaScript error constructor a failure throws an instance of.
+pub enum ErrorClass
+    Error
+    TypeError
+    RangeError
+    ReferenceError
+    SyntaxError
+
+# Why a native call produced no value: a JavaScript error to throw, or the
+# engine out of memory.
+pub enum NativeFailure
+    Throw(ErrorClass, String)       # the class and the message
+    OutOfMemory
+
+# Every builtin operation a function object can perform.
+pub enum Native
+    ObjectConstructor
+    ObjectKeys
+    ObjectValues
+    ObjectEntries
+    ObjectAssign
+    ObjectIs
+    ObjectFreeze
+    ObjectIsFrozen
+    ObjectCreate
+    ObjectDefineProperty
+    ObjectDefineProperties
+    ObjectGetOwnPropertyDescriptor
+    ObjectGetOwnPropertyDescriptors
+    ObjectGetPrototypeOf
+    ObjectHasOwnProperty
+    ObjectToString
+    ObjectValueOf
+    ArrayConstructor
+    ArrayIsArray
+    ArrayPush
+    ArrayPop
+    ArrayJoin
+    ArrayToString
+    StringConstructor
+    StringFromCharCode
+    StringFromCodePoint
+    StringCharAt
+    StringCharCodeAt
+    StringSlice
+    StringSubstring
+    StringConcat
+    StringIncludes
+    StringIndexOf
+    StringToUpperCase
+    StringToLowerCase
+    StringTrim
+    StringRepeat
+    StringToString
+    StringValueOf
+    NumberConstructor
+    NumberIsInteger
+    NumberIsNaN
+    NumberIsFinite
+    NumberIsSafeInteger
+    NumberToString
+    NumberValueOf
+    BooleanConstructor
+    BooleanToString
+    BooleanValueOf
+    ErrorConstructor(HeapHandle)        # the prototype its instances link to
+    ErrorToString
+    ConsoleLog
+    JsonParse
+    JsonStringify
+    Math(MathFunction)
+    MathRandom
+
+# The operation of every bound builtin, by function-object handle index,
+# and the Math.random generator, seeded from the host on its first call.
+pub struct Natives
+    bound: Vec<Option<Native>>
+    random: Option<MathRandom>
+
+impl Natives
+    # The operation `callee` performs, or None for a value that is not a
+    # bound builtin.
+    pub fn find(self: @Natives, callee: Value) -> Option<Native>
+        if callee.tag != ValueTag.Object
+            return None
+        let at: i64 = callee.payload.index()
+        if at < 0 or at >= self.bound.len
+            return None
+        self.bound[at]
+
+# Bind every builtin `install` defined on the realm. Fails when a holder
+# lacks a property install defines, which only a mismatched install causes.
+pub fn natives_bind(i: @&Intrinsics, g: @GlobalIntrinsics) -> Result<Natives, BuiltinError>
+    var n: Natives = Natives { bound: vec_new<Option<Native>>(), random: None }
+    let object_ctor: HeapHandle = g.object().constructor()
+    let object_proto: HeapHandle = g.object().prototype()
+    bind_handle(@&n, object_ctor, Native.ObjectConstructor)?
+    bind(@&n, i, object_ctor, "keys", Native.ObjectKeys)?
+    bind(@&n, i, object_ctor, "values", Native.ObjectValues)?
+    bind(@&n, i, object_ctor, "entries", Native.ObjectEntries)?
+    bind(@&n, i, object_ctor, "assign", Native.ObjectAssign)?
+    bind(@&n, i, object_ctor, "is", Native.ObjectIs)?
+    bind(@&n, i, object_ctor, "freeze", Native.ObjectFreeze)?
+    bind(@&n, i, object_ctor, "isFrozen", Native.ObjectIsFrozen)?
+    bind(@&n, i, object_ctor, "create", Native.ObjectCreate)?
+    bind(@&n, i, object_ctor, "defineProperty", Native.ObjectDefineProperty)?
+    bind(@&n, i, object_ctor, "defineProperties", Native.ObjectDefineProperties)?
+    bind(@&n, i, object_ctor, "getOwnPropertyDescriptor", Native.ObjectGetOwnPropertyDescriptor)?
+    bind(@&n, i, object_ctor, "getOwnPropertyDescriptors", Native.ObjectGetOwnPropertyDescriptors)?
+    bind(@&n, i, object_ctor, "getPrototypeOf", Native.ObjectGetPrototypeOf)?
+    bind(@&n, i, object_proto, "hasOwnProperty", Native.ObjectHasOwnProperty)?
+    bind(@&n, i, object_proto, "toString", Native.ObjectToString)?
+    bind(@&n, i, object_proto, "valueOf", Native.ObjectValueOf)?
+
+    let array_ctor: HeapHandle = g.array().constructor()
+    let array_proto: HeapHandle = g.array().prototype()
+    bind_handle(@&n, array_ctor, Native.ArrayConstructor)?
+    bind(@&n, i, array_ctor, "isArray", Native.ArrayIsArray)?
+    bind(@&n, i, array_proto, "push", Native.ArrayPush)?
+    bind(@&n, i, array_proto, "pop", Native.ArrayPop)?
+    bind(@&n, i, array_proto, "join", Native.ArrayJoin)?
+    bind(@&n, i, array_proto, "toString", Native.ArrayToString)?
+
+    let string_ctor: HeapHandle = g.string().constructor()
+    let string_proto: HeapHandle = g.string().prototype()
+    bind_handle(@&n, string_ctor, Native.StringConstructor)?
+    bind(@&n, i, string_ctor, "fromCharCode", Native.StringFromCharCode)?
+    bind(@&n, i, string_ctor, "fromCodePoint", Native.StringFromCodePoint)?
+    bind(@&n, i, string_proto, "charAt", Native.StringCharAt)?
+    bind(@&n, i, string_proto, "charCodeAt", Native.StringCharCodeAt)?
+    bind(@&n, i, string_proto, "slice", Native.StringSlice)?
+    bind(@&n, i, string_proto, "substring", Native.StringSubstring)?
+    bind(@&n, i, string_proto, "concat", Native.StringConcat)?
+    bind(@&n, i, string_proto, "includes", Native.StringIncludes)?
+    bind(@&n, i, string_proto, "indexOf", Native.StringIndexOf)?
+    bind(@&n, i, string_proto, "toUpperCase", Native.StringToUpperCase)?
+    bind(@&n, i, string_proto, "toLowerCase", Native.StringToLowerCase)?
+    bind(@&n, i, string_proto, "trim", Native.StringTrim)?
+    bind(@&n, i, string_proto, "repeat", Native.StringRepeat)?
+    bind(@&n, i, string_proto, "toString", Native.StringToString)?
+    bind(@&n, i, string_proto, "valueOf", Native.StringValueOf)?
+
+    let number_ctor: HeapHandle = g.number().constructor()
+    let number_proto: HeapHandle = g.number().prototype()
+    bind_handle(@&n, number_ctor, Native.NumberConstructor)?
+    bind(@&n, i, number_ctor, "isInteger", Native.NumberIsInteger)?
+    bind(@&n, i, number_ctor, "isNaN", Native.NumberIsNaN)?
+    bind(@&n, i, number_ctor, "isFinite", Native.NumberIsFinite)?
+    bind(@&n, i, number_ctor, "isSafeInteger", Native.NumberIsSafeInteger)?
+    bind(@&n, i, number_proto, "toString", Native.NumberToString)?
+    bind(@&n, i, number_proto, "valueOf", Native.NumberValueOf)?
+
+    let boolean_proto: HeapHandle = g.boolean().prototype()
+    bind_handle(@&n, g.boolean().constructor(), Native.BooleanConstructor)?
+    bind(@&n, i, boolean_proto, "toString", Native.BooleanToString)?
+    bind(@&n, i, boolean_proto, "valueOf", Native.BooleanValueOf)?
+
+    let errors: [7]HeapHandle = [
+        g.error().error_kind().constructor(),
+        g.error().type_error_kind().constructor(),
+        g.error().range_error_kind().constructor(),
+        g.error().reference_error_kind().constructor(),
+        g.error().syntax_error_kind().constructor(),
+        g.error().eval_error_kind().constructor(),
+        g.error().uri_error_kind().constructor()
+    ]
+    let error_protos: [7]HeapHandle = [
+        g.error().error_kind().prototype(),
+        g.error().type_error_kind().prototype(),
+        g.error().range_error_kind().prototype(),
+        g.error().reference_error_kind().prototype(),
+        g.error().syntax_error_kind().prototype(),
+        g.error().eval_error_kind().prototype(),
+        g.error().uri_error_kind().prototype()
+    ]
+    for at in 0..7
+        bind_handle(@&n, errors[at], Native.ErrorConstructor(error_protos[at]))?
+    bind(@&n, i, g.error().error_kind().prototype(), "toString", Native.ErrorToString)?
+
+    let console: HeapHandle = g.console().object()
+    bind(@&n, i, console, "log", Native.ConsoleLog)?
+    bind(@&n, i, console, "error", Native.ConsoleLog)?
+    bind(@&n, i, console, "warn", Native.ConsoleLog)?
+    bind(@&n, i, console, "info", Native.ConsoleLog)?
+
+    let json: HeapHandle = g.json().object()
+    bind(@&n, i, json, "parse", Native.JsonParse)?
+    bind(@&n, i, json, "stringify", Native.JsonStringify)?
+
+    let math: HeapHandle = g.math().object()
+    for function in MATH_FUNCTIONS
+        bind(@&n, i, math, function.name(), Native.Math(function))?
+    bind(@&n, i, math, "random", Native.MathRandom)?
+    Ok(n)
+
+# Record that the function object at `holder.name` performs `native`.
+fn bind(n: @&Natives, i: @&Intrinsics, holder: HeapHandle, name: StrView,
+        native: Native) -> Result<(), BuiltinError>
+    let id: i64 = i.name_id(name)?
+    let found: Value = i.object_get(holder, PropertyKey.string(id))?
+    if found.tag != ValueTag.Object
+        return Err(BuiltinError.NotCallable)
+    bind_handle(n, found.payload, native)
+
+fn bind_handle(n: @&Natives, function: HeapHandle, native: Native) -> Result<(), BuiltinError>
+    let at: i64 = function.index()
+    while n.bound.len <= at
+        if not n.bound.push(None)
+            return Err(BuiltinError.OutOfMemory)
+    n.bound.set(at, Some(native))
+    Ok(())
+
+# Argument `at`, or undefined past the end.
+fn arg(args: [Value], at: i64) -> Value
+    if at < args.len
+        return args[at]
+    Value.from_undefined()
+
+# The arguments after the first `skip`.
+fn rest(args: [Value], skip: i64) -> [Value]
+    if args.len <= skip
+        return args.from(args.len)
+    args.from(skip)
+
+# Run `native` with receiver `this` and `args`. A constructor answers `new`
+# and a plain call alike.
+pub fn call_native<H: Host>(n: @&Natives, i: @&Intrinsics, host: @&H, native: Native,
+                            this: Value, args: [Value]) -> Result<Value, NativeFailure>
+    match perform_native(n, i, host, native, this, args)
+        Ok(v) => Ok(v)
+        Err(cause) => Err(failure_of(cause))
+
+fn perform_native<H: Host>(n: @&Natives, i: @&Intrinsics, host: @&H, native: Native,
+                       this: Value, args: [Value]) -> Result<Value, CallError>
+    match native
+        ObjectConstructor => builtin(object_constructor(i, arg(args, 0)))
+        ObjectKeys => object_result(object_keys(i, arg(args, 0)))
+        ObjectValues => object_result(object_values(i, arg(args, 0)))
+        ObjectEntries => object_result(object_entries(i, arg(args, 0)))
+        ObjectAssign => builtin(object_assign(i, arg(args, 0), rest(args, 1)))
+        ObjectIs => Ok(Value.from_bool(object_is(i, arg(args, 0), arg(args, 1))))
+        ObjectFreeze => builtin(object_freeze(i, arg(args, 0)))
+        ObjectIsFrozen => bool_result(object_is_frozen(i, arg(args, 0)))
+        ObjectCreate => builtin(object_create_with(i, arg(args, 0), arg(args, 1)))
+        ObjectDefineProperty =>
+            builtin(object_define_property(i, arg(args, 0), arg(args, 1), arg(args, 2)))
+        ObjectDefineProperties => builtin(object_define_properties(i, arg(args, 0), arg(args, 1)))
+        ObjectGetOwnPropertyDescriptor =>
+            builtin(object_get_own_property_descriptor(i, arg(args, 0), arg(args, 1)))
+        ObjectGetOwnPropertyDescriptors =>
+            builtin(object_get_own_property_descriptors(i, arg(args, 0)))
+        ObjectGetPrototypeOf => builtin(object_get_prototype_of(i, arg(args, 0)))
+        ObjectHasOwnProperty => bool_result(object_proto_has_own_property(i, this, arg(args, 0)))
+        ObjectToString => builtin(object_proto_to_string(i, this))
+        ObjectValueOf => Ok(object_proto_value_of(this))
+        ArrayConstructor => builtin(array_constructor(i, args))
+        ArrayIsArray => Ok(Value.from_bool(array_is_array(i, arg(args, 0))))
+        ArrayPush => builtin(array_push(i, this, args))
+        ArrayPop => builtin(array_pop(i, this))
+        ArrayJoin => builtin(array_join_with(i, this, arg(args, 0)))
+        ArrayToString => builtin(array_to_string(i, this))
+        StringConstructor => builtin(string_call(i, args))
+        StringFromCharCode => builtin(string_from_char_code(i, args))
+        StringFromCodePoint => builtin(string_from_code_point(i, args))
+        StringCharAt => builtin(string_char_at(i, this, args))
+        StringCharCodeAt => builtin(string_char_code_at(i, this, args))
+        StringSlice => builtin(string_slice(i, this, args))
+        StringSubstring => builtin(string_substring(i, this, args))
+        StringConcat => builtin(string_concat(i, this, args))
+        StringIncludes => builtin(string_includes(i, this, args))
+        StringIndexOf => builtin(string_index_of(i, this, args))
+        StringToUpperCase => builtin(string_to_upper(i, this))
+        StringToLowerCase => builtin(string_to_lower(i, this))
+        StringTrim => builtin(string_trim(i, this))
+        StringRepeat => builtin(string_repeat(i, this, args))
+        StringToString => builtin(string_to_string(i, this))
+        StringValueOf => builtin(string_value_of(i, this))
+        NumberConstructor => builtin(number_call(i, args))
+        NumberIsInteger => Ok(Value.from_bool(number_value_is_integer(arg(args, 0))))
+        NumberIsNaN => Ok(Value.from_bool(number_value_is_nan(arg(args, 0))))
+        NumberIsFinite => Ok(Value.from_bool(number_value_is_finite(arg(args, 0))))
+        NumberIsSafeInteger => Ok(Value.from_bool(number_value_is_safe_integer(arg(args, 0))))
+        NumberToString => builtin(number_proto_to_string(i, this))
+        NumberValueOf => builtin(number_proto_value_of(this))
+        BooleanConstructor => Ok(boolean_call(i, args))
+        BooleanToString => builtin(boolean_to_string(i, this))
+        BooleanValueOf => builtin(boolean_value_of(this))
+        ErrorConstructor(prototype) => object_result(error_call(i, prototype, args))
+        ErrorToString => builtin(error_to_string(i, this))
+        ConsoleLog =>
+            match console_log(i, host, args)
+                Ok(_) => Ok(Value.from_undefined())
+                Err(cause) => Err(CallError.Builtin(cause))
+        JsonParse => json_parse_value(i, arg(args, 0))
+        JsonStringify => json_stringify_value(i, arg(args, 0), arg(args, 2))
+        Math(function) => builtin(math_call(i, function, args))
+        MathRandom => math_random(n, host)
+
+# Why a native's body failed, before it is a NativeFailure.
+enum CallError
+    Builtin(BuiltinError)
+    Json(JsonFailure)
+
+fn builtin(result: Result<Value, BuiltinError>) -> Result<Value, CallError>
+    match result
+        Ok(v) => Ok(v)
+        Err(cause) => Err(CallError.Builtin(cause))
+
+fn object_result(result: Result<HeapHandle, BuiltinError>) -> Result<Value, CallError>
+    match result
+        Ok(h) => Ok(Value.from_object(h))
+        Err(cause) => Err(CallError.Builtin(cause))
+
+fn bool_result(result: Result<bool, BuiltinError>) -> Result<Value, CallError>
+    match result
+        Ok(b) => Ok(Value.from_bool(b))
+        Err(cause) => Err(CallError.Builtin(cause))
+
+# Object(value): an object is itself; anything else is a fresh object. A
+# primitive is not boxed yet: wrapper objects arrive with their prototypes'
+# internal slots.
+fn object_constructor(i: @&Intrinsics, value: Value) -> Result<Value, BuiltinError>
+    if value.tag == ValueTag.Object
+        return Ok(value)
+    Ok(Value.from_object(i.new_object_with(i.object_prototype())?))
+
+# Object.create(prototype, properties).
+fn object_create_with(i: @&Intrinsics, prototype: Value,
+                      properties: Value) -> Result<Value, BuiltinError>
+    let created: Value = Value.from_object(object_create(i, prototype)?)
+    if properties.tag == ValueTag.Undefined
+        return Ok(created)
+    object_define_properties(i, created, properties)
+
+# Array(...items), and Array(n) for an array of length n.
+fn array_constructor(i: @&Intrinsics, args: [Value]) -> Result<Value, BuiltinError>
+    let array: HeapHandle = i.new_array()?
+    if args.len == 1 and args[0].tag == ValueTag.Number
+        let n: f64 = args[0].number
+        let length: i64 = n as i64
+        if length < 0 or length as f64 != n or length > MAX_ARRAY_LENGTH
+            return Err(BuiltinError.Range)
+        i.object_set_array_length(array, length)?
+        return Ok(Value.from_object(array))
+    for at in 0..args.len
+        i.object_set_element(array, at, args[at])?
+    Ok(Value.from_object(array))
+
+# Array.prototype.join(separator), "," when the separator is undefined.
+fn array_join_with(i: @&Intrinsics, this: Value, separator: Value) -> Result<Value, BuiltinError>
+    if separator.tag == ValueTag.Undefined
+        return array_join(i, this, ",")
+    let text: String = i.display_string(separator)?
+    array_join(i, this, text.as_view())
+
+fn json_parse_value(i: @&Intrinsics, text: Value) -> Result<Value, CallError>
+    let source: JSString = match js_text(i, text)
+        Ok(found) => found
+        Err(cause) => return Err(CallError.Builtin(cause))
+    match json_parse_js(i, @source)
+        Ok(v) => Ok(v)
+        Err(cause) => Err(CallError.Json(cause))
+
+fn json_stringify_value(i: @&Intrinsics, value: Value, space: Value) -> Result<Value, CallError>
+    let layout: JsonSpace = match json_space(i, space)
+        Ok(found) => found
+        Err(cause) => return Err(CallError.Json(cause))
+    match json_stringify_in(i, value, layout)
+        Ok(output) =>
+            match output
+                JsonOutput.Text(text) => builtin(i.string_value(text.as_view()))
+                JsonOutput.Undefined => Ok(Value.from_undefined())
+        Err(cause) => Err(CallError.Json(cause))
+
+# ToString of `value` as a JSString: a String's own code units, any other
+# value's display text.
+fn js_text(i: @&Intrinsics, value: Value) -> Result<JSString, BuiltinError>
+    if value.tag == ValueTag.String
+        match i.strings().text(value.payload)
+            Some(stored) => return Ok(stored.clone())
+            None => return Err(BuiltinError.NotAString)
+    let text: String = i.display_string(value)?
+    Ok(JSString.from_utf8(text.as_view()))
+
+fn math_random<H: Host>(n: @&Natives, host: @&H) -> Result<Value, CallError>
+    match n.random
+        Some(_) => pass
+        None =>
+            match math_random_seeded(host)
+                Ok(generator) => n.random = Some(generator)
+                Err(cause) => return Err(CallError.Builtin(cause))
+    match n.random
+        Some(generator) =>
+            var next: MathRandom = generator
+            let v: Value = next.next()
+            n.random = Some(next)
+            Ok(v)
+        None => Err(CallError.Builtin(BuiltinError.OutOfMemory))
+
+# The JavaScript error a failed builtin throws.
+fn failure_of(cause: CallError) -> NativeFailure
+    match cause
+        CallError.Json(e) =>
+            let class: ErrorClass = match e.kind()
+                JsonFailureKind.SyntaxError => ErrorClass.SyntaxError
+                JsonFailureKind.TypeError => ErrorClass.TypeError
+                JsonFailureKind.RangeError => ErrorClass.RangeError
+            NativeFailure.Throw(class, e.describe())
+        CallError.Builtin(e) => builtin_failure(e)
+
+# The JavaScript error a BuiltinError is: a full table is OutOfMemory, a
+# range is a RangeError, and every refusal of an object operation is a
+# TypeError.
+pub fn builtin_failure(e: BuiltinError) -> NativeFailure
+    let class: ErrorClass = match e
+        BuiltinError.Heap(_) => return NativeFailure.OutOfMemory
+        BuiltinError.Intern(_) => return NativeFailure.OutOfMemory
+        BuiltinError.OutOfMemory => return NativeFailure.OutOfMemory
+        BuiltinError.Object(cause) =>
+            match cause
+                ObjectError.OutOfMemory => return NativeFailure.OutOfMemory
+                ObjectError.InvalidLength => ErrorClass.RangeError
+                _ => ErrorClass.TypeError
+        BuiltinError.Range => ErrorClass.RangeError
+        BuiltinError.Host(_) => ErrorClass.Error
+        _ => ErrorClass.TypeError
+    NativeFailure.Throw(class, e.describe())

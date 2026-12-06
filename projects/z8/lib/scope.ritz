@@ -1,0 +1,144 @@
+# scope: the runtime scope chain the VM's binding opcodes walk.
+#
+# The compiler resolves every name it can to a (depth, slot) pair: depth
+# counts records outward from the innermost, slot indexes the record. A
+# record is pushed by PushScope, popped by PopScope, and captured by
+# MakeClosure, so a closure keeps the records it was created under alive.
+# Records live in one arena and are named by their index; nothing here
+# frees a record, which is the collector's job once it traces scopes.
+#
+# A `let` or `const` slot starts in the temporal dead zone: a read or a
+# write before its InitBinding is the ReferenceError the VM throws, and a
+# write to an initialized `const` is the TypeError.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.value { Value }
+
+# How a slot may be used, which decides what a read or write finds.
+pub enum SlotState
+    Live                        # initialized and writable
+    Uninitialized               # a `let` in its temporal dead zone
+    UninitializedConst          # a `const` in its temporal dead zone
+    Constant                    # an initialized `const`
+
+# What DeclareBinding's kind operand asks for. The wire codes are the
+# compiler's: 0 initialized, 1 let, 2 const.
+pub enum DeclareKind: u8
+    Initialized = 0
+    Let = 1
+    Const = 2
+
+# Why a binding operation could not complete as the script asked.
+pub enum ScopeError
+    NoScope                     # the depth walks past the outermost record
+    NoSlot                      # the slot is outside its record
+    TemporalDeadZone            # the binding is not initialized yet
+    AssignToConstant            # a write to an initialized `const`
+
+struct Slot
+    value: Value
+    state: SlotState
+
+struct Record
+    parent: Option<i64>
+    slots: Vec<Slot>
+
+# Every scope record of one VM, named by index.
+pub struct ScopeArena
+    records: Vec<Record>
+
+impl ScopeArena
+    # An arena with no records.
+    pub fn new() -> ScopeArena
+        ScopeArena { records: vec_new<Record>() }
+
+    # A record of `size` undefined, live slots inside `parent`, by index.
+    # None when the arena cannot grow.
+    pub fn push(self: @&ScopeArena, parent: Option<i64>, size: i64) -> Option<i64>
+        var slots: Vec<Slot> = vec_new<Slot>()
+        for _ in 0..size
+            if not slots.push(Slot { value: Value.from_undefined(), state: SlotState.Live })
+                return None
+        let at: i64 = self.records.len
+        if not self.records.push(Record { parent: parent, slots: slots })
+            return None
+        Some(at)
+
+    # The record `scope` is nested in, or None for an outermost record.
+    pub fn parent(self: @ScopeArena, scope: i64) -> Option<i64>
+        if scope < 0 or scope >= self.records.len
+            return None
+        self.records[scope].parent
+
+    # How many records the arena holds.
+    pub fn len(self: @ScopeArena) -> i64
+        self.records.len
+
+    # Put `slot` of `scope` into the state DeclareBinding's `kind` names.
+    pub fn declare(self: @&ScopeArena, scope: i64, slot: i64,
+                   kind: DeclareKind) -> Result<(), ScopeError>
+        let state: SlotState = match kind
+            DeclareKind.Initialized => SlotState.Live
+            DeclareKind.Let => SlotState.Uninitialized
+            DeclareKind.Const => SlotState.UninitializedConst
+        self.check(scope, slot)?
+        self.records[scope].slots.set(slot, Slot { value: Value.from_undefined(), state: state })
+        Ok(())
+
+    # Give `slot` of `scope` its first value, leaving the dead zone. A
+    # `const` becomes Constant; anything else is Live.
+    pub fn initialize(self: @&ScopeArena, scope: i64, slot: i64,
+                      value: Value) -> Result<(), ScopeError>
+        self.check(scope, slot)?
+        let state: SlotState = match self.records[scope].slots[slot].state
+            SlotState.UninitializedConst => SlotState.Constant
+            SlotState.Constant => SlotState.Constant
+            SlotState.Live => SlotState.Live
+            SlotState.Uninitialized => SlotState.Live
+        self.records[scope].slots.set(slot, Slot { value: value, state: state })
+        Ok(())
+
+    # The value of `slot` in the record `depth` steps out from `scope`.
+    pub fn load(self: @ScopeArena, scope: i64, depth: i64,
+                slot: i64) -> Result<Value, ScopeError>
+        let at: i64 = self.walk(scope, depth)?
+        self.check(at, slot)?
+        let held: Slot = self.records[at].slots[slot]
+        match held.state
+            SlotState.Live => Ok(held.value)
+            SlotState.Constant => Ok(held.value)
+            SlotState.Uninitialized => Err(ScopeError.TemporalDeadZone)
+            SlotState.UninitializedConst => Err(ScopeError.TemporalDeadZone)
+
+    # Assign `value` to `slot` in the record `depth` steps out from `scope`.
+    pub fn store(self: @&ScopeArena, scope: i64, depth: i64, slot: i64,
+                 value: Value) -> Result<(), ScopeError>
+        let at: i64 = self.walk(scope, depth)?
+        self.check(at, slot)?
+        match self.records[at].slots[slot].state
+            SlotState.Live => pass
+            SlotState.Constant => return Err(ScopeError.AssignToConstant)
+            SlotState.Uninitialized => return Err(ScopeError.TemporalDeadZone)
+            SlotState.UninitializedConst => return Err(ScopeError.TemporalDeadZone)
+        self.records[at].slots.set(slot, Slot { value: value, state: SlotState.Live })
+        Ok(())
+
+    fn walk(self: @ScopeArena, scope: i64, depth: i64) -> Result<i64, ScopeError>
+        var at: i64 = scope
+        for _ in 0..depth
+            match self.parent(at)
+                Some(outer) => at = outer
+                None => return Err(ScopeError.NoScope)
+        if at < 0 or at >= self.records.len
+            return Err(ScopeError.NoScope)
+        Ok(at)
+
+    fn check(self: @ScopeArena, scope: i64, slot: i64) -> Result<(), ScopeError>
+        if scope < 0 or scope >= self.records.len
+            return Err(ScopeError.NoScope)
+        if slot < 0 or slot >= self.records[scope].slots.len
+            return Err(ScopeError.NoSlot)
+        Ok(())

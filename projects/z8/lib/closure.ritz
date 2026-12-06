@@ -11,7 +11,7 @@ import ritzlib.result { Result }
 
 import lib.bytecode { Function }
 import lib.gc { enqueue, Trace }
-import lib.heap { Handle, Heap }
+import lib.heap { HeapHandle, Heap }
 import lib.value { Value }
 
 # What a function object is: which operations may call it and which may
@@ -46,7 +46,7 @@ impl FunctionKind
 pub struct FunctionDef
     code: Function
     env: Option<i64>
-    home_object: Option<Handle>
+    home_object: Option<HeapHandle>
     kind: FunctionKind
     strict: bool
     this: Value
@@ -75,7 +75,7 @@ impl FunctionDef
         }
 
     # This definition with `home` as the object `super` resolves through.
-    pub fn with_home_object(self: FunctionDef, home: Option<Handle>) -> FunctionDef
+    pub fn with_home_object(self: FunctionDef, home: Option<HeapHandle>) -> FunctionDef
         FunctionDef {
             code: self.code,
             env: self.env,
@@ -113,7 +113,17 @@ impl FunctionDef
 struct Closure
     code: i64
     env: Option<i64>
-    home_object: Option<Handle>
+    home_object: Option<HeapHandle>
+    kind: FunctionKind
+    strict: bool
+    this: Value
+
+# What binding a function object to code already in a FunctionTable needs:
+# the code index, the capture, and the parts a FunctionDef would carry.
+pub struct BoundCode
+    code: i64
+    env: Option<i64>
+    home_object: Option<HeapHandle>
     kind: FunctionKind
     strict: bool
     this: Value
@@ -124,7 +134,7 @@ struct Closure
 pub struct ClosureInfo
     kind: FunctionKind
     env: Option<i64>
-    home_object: Option<Handle>
+    home_object: Option<HeapHandle>
     strict: bool
     arity: i64
     this: Value
@@ -158,36 +168,69 @@ impl FunctionTable
 
     # Record `def` as the function object `h` names, taking its code. Fails
     # with OutOfMemory when a table cannot grow; nothing is recorded then.
-    pub fn record(self: @&FunctionTable, h: Handle, def: FunctionDef) -> Result<(), TableError>
+    pub fn record(self: @&FunctionTable, h: HeapHandle, def: FunctionDef) -> Result<(), TableError>
         let env: Option<i64> = def.env
-        let home: Option<Handle> = def.home_object
+        let home: Option<HeapHandle> = def.home_object
         let kind: FunctionKind = def.kind
         let strict: bool = def.strict
         let captured: Value = def.this
+        let code: i64 = self.add_code(def.code)?
+        self.bind_code(h, BoundCode {
+            code: code,
+            env: env,
+            home_object: home,
+            kind: kind,
+            strict: strict,
+            this: captured
+        })
+
+    # Take `code` into the table and return the index a function object
+    # binds it by. OutOfMemory when the table cannot grow.
+    pub fn add_code(self: @&FunctionTable, code: Function) -> Result<i64, TableError>
+        let at: i64 = self.codes.len
+        if not self.codes.push(code)
+            return Err(TableError.OutOfMemory)
+        Ok(at)
+
+    # Make the function object `h` run code already in the table, so many
+    # closures of one function share it. OutOfMemory when the side table
+    # cannot grow; Err(OutOfMemory) too for a code index the table lacks,
+    # which only an engine bug produces.
+    pub fn bind_code(self: @&FunctionTable, h: HeapHandle,
+                     bound: BoundCode) -> Result<(), TableError>
+        if bound.code < 0 or bound.code >= self.codes.len
+            return Err(TableError.OutOfMemory)
         let at: i64 = h.index()
         while self.entries.len <= at
             if not self.entries.push(ClosureEntry { generation: 0, closure: None })
                 return Err(TableError.OutOfMemory)
-        let code: i64 = self.codes.len
-        if not self.codes.push(def.code)
-            return Err(TableError.OutOfMemory)
         self.entries.set(at, ClosureEntry {
             generation: h.generation(),
             closure: Some(Closure {
-                code: code,
-                env: env,
-                home_object: home,
-                kind: kind,
-                strict: strict,
-                this: captured
+                code: bound.code,
+                env: bound.env,
+                home_object: bound.home_object,
+                kind: bound.kind,
+                strict: bound.strict,
+                this: bound.this
             })
         })
         Ok(())
 
+    # The compiled code at `index`, or None outside the table.
+    pub fn code_at(self: @FunctionTable, index: i64) -> Option<@Function>
+        if index < 0 or index >= self.codes.len
+            return None
+        Some(@self.codes[index])
+
+    # How many compiled functions the table holds.
+    pub fn code_count(self: @FunctionTable) -> i64
+        self.codes.len
+
     # What `value` is, when it is a function; None for every other value and
     # for a handle whose slot has been reused.
     pub fn resolve(self: @FunctionTable, value: Value) -> Option<ClosureInfo>
-        let h: Handle = match value.handle()
+        let h: HeapHandle = match value.handle()
             Some(handle) => handle
             None => return None
         let closure: Closure = match closure_at(self, h)
@@ -208,7 +251,7 @@ impl FunctionTable
 # A function value references its home object and its captured `this`; no
 # other heap reference exists until the object model lands.
 impl Trace for FunctionTable
-    fn trace(self: @&FunctionTable, h: Handle, store: @&Heap, gray: @&Vec<Handle>)
+    fn trace(self: @&FunctionTable, h: HeapHandle, store: @&Heap, gray: @&Vec<HeapHandle>)
         let closure: Closure = match closure_at(self, h)
             Some(c) => c
             None => return
@@ -220,7 +263,7 @@ impl Trace for FunctionTable
             None => pass
 
 # The function payload `h` names, when its slot still holds that function.
-fn closure_at(table: @FunctionTable, h: Handle) -> Option<Closure>
+fn closure_at(table: @FunctionTable, h: HeapHandle) -> Option<Closure>
     let at: i64 = h.index()
     if at < 0 or at >= table.entries.len
         return None

@@ -41,8 +41,9 @@ sage's expected value disagreed with Node, Node's answer is kept:
 
 ## Until z8 runs JavaScript
 
-`z8 file.js` does not execute scripts yet, so every case is a tracked
-expected failure in `../test.sh`, listed by name and citing epic #5183. The
+`z8 file.js` does not execute scripts yet: the VM runs compiled programs,
+but there is no JavaScript parser (#5973). Every case is a tracked expected
+failure in `../test.sh`, listed by name and citing #5973. The
 runner fails on an unexpected pass (XPASS), so a case is promoted out of the
 expected-failure set the moment the engine makes it green.
 
