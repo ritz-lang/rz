@@ -1,0 +1,96 @@
+# lib/request.ritz - the request one fetch hop sends.
+#
+# A Wire names what changes from hop to hop (the method, the body, the
+# range); build_request adds grab's default fields to it, each one unless -H
+# already names it, then the -H fields themselves.
+
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.url { Url }
+
+import http.message { Method, Request }
+
+import lib.options { BodyKind, Header, Options }
+import lib.protocol { RangeSpec, host_header, request_target }
+
+# One request's method, body and range. The body borrows the caller's bytes,
+# so the same Wire can be rebuilt for each redirect hop at no copy.
+pub struct Wire
+    method: Method
+    body: [u8]                  # read only when has_body is true
+    has_body: bool
+    range: Option<RangeSpec>    # the Range asked for, for 206/416 checking
+    if_range: Option<StrView>   # views the caller's formatted date
+
+# The request for one exchange, with grab's defaults unless `-H` replaced
+# one of them. The body decides Content-Length, which http's serializer adds;
+# the writer has no chunked upload, so a body is always length-framed.
+pub fn build_request(url: @Url, wire: Wire, opts: @Options) -> Request
+    let target: String = request_target(url)
+    var request: Request = Request.new(wire.method, target.as_view())
+    if not has_custom(opts, "Host")
+        let host: String = host_header(url)
+        request.add_header("Host", host.as_view())
+    if not has_custom(opts, "User-Agent")
+        request.add_header("User-Agent", "grab/0.1")
+    if not has_custom(opts, "Connection")
+        request.add_header("Connection", "close")
+    if opts.compressed and not has_custom(opts, "Accept-Encoding")
+        request.add_header("Accept-Encoding", "gzip, deflate")
+    if wire.has_body
+        request.set_body(wire.body)
+        if wire.body.len == 0
+            request.add_header("Content-Length", "0")
+        add_default_body_headers(@&request, opts)
+    match wire.range
+        Some(spec) =>
+            if not has_custom(opts, "Range")
+                let field: String = spec.format()
+                request.add_header("Range", field.as_view())
+        None => pass
+    match wire.if_range
+        Some(value) =>
+            if not has_custom(opts, "If-Range")
+                request.add_header("If-Range", value)
+        None => pass
+    for i in 0..opts.headers.len
+        let field: Header = opts.headers.get(i)
+        request.add_header(field.name, field.value)
+    request
+
+# The Content-Type and Accept a body option implies, unless -H sets them.
+fn add_default_body_headers(request: @&Request, opts: @Options)
+    match opts.body_kind
+        BodyKind.Json =>
+            if not has_custom(opts, "Content-Type")
+                request.add_header("Content-Type", "application/json")
+            if not has_custom(opts, "Accept")
+                request.add_header("Accept", "application/json")
+        BodyKind.Upload =>
+            if not has_custom(opts, "Content-Type")
+                request.add_header("Content-Type", "application/octet-stream")
+        _ =>
+            if not has_custom(opts, "Content-Type")
+                request.add_header("Content-Type", "application/x-www-form-urlencoded")
+
+# Whether `-H` already names `name`, so grab does not send its own.
+fn has_custom(opts: @Options, name: StrView) -> bool
+    for i in 0..opts.headers.len
+        if eq_ci(opts.headers.get(i).name, name)
+            return true
+    false
+
+# Case-insensitive ASCII equality.
+fn eq_ci(a: StrView, b: StrView) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if lower(a.get(i)) != lower(b.get(i))
+            return false
+    true
+
+fn lower(c: u8) -> u8
+    if c >= 'A' and c <= 'Z'
+        return c + 32
+    c

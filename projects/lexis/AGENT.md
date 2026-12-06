@@ -98,21 +98,21 @@ If Ritz can't express something cleanly, fix Ritz. Don't work around limitations
 
 ```
 lexis/
-├── src/
+├── lib/
+│   ├── lexis.ritz              # HtmlParser, css_parse, style engine entry points
+│   ├── event.ritz              # EventSink trait and the DOM events
 │   ├── html/
-│   │   ├── tokenizer.ritz  # HTML5 tokenizer
-│   │   ├── parser.ritz     # Tree builder
-│   │   └── entities.ritz   # HTML entities
-│   ├── css/
-│   │   ├── tokenizer.ritz  # CSS tokenizer
-│   │   ├── parser.ritz     # CSS parser
-│   │   ├── selector.ritz   # Selector matching
-│   │   └── cascade.ritz    # Style resolution
-│   └── dom/
-│       ├── node.ritz       # DOM nodes
-│       ├── element.ritz    # Element nodes
-│       └── document.ritz   # Document root
-├── tests/
+│   │   ├── token.ritz          # HTML tokens
+│   │   ├── tokenizer.ritz      # HTML5 tokenizer state machine
+│   │   ├── entities.ritz       # named character references (generated)
+│   │   ├── categories.ritz     # element groups: scopes, end-tag kinds, headings
+│   │   └── tree_builder.ritz   # insertion modes, emits DOM events
+│   ├── css/                    # CSS tokenizer, parser, selectors, values
+│   ├── dom/                    # tags, attributes, node info
+│   └── style/                  # selector map, matching, bloom filter, cascade
+├── src/main.ritz               # demo binary
+├── test/                       # ./rz test lexis
+├── tools/gen_entities.py       # writes lib/html/entities.ritz
 └── ritz.toml
 ```
 
