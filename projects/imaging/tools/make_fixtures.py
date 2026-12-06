@@ -368,13 +368,299 @@ def mjpeg_fixtures():
     write("mjpeg_fields.rgb", bytes(woven))
 
 
+# GIF fixtures: a reference LZW encoder and compositor, so the expected RGBA
+# follows from the GIF89a spec. Pillow decodes each file as a cross-check of
+# the encoder: every frame of a still, the first frame of an animation, and
+# the animation's frame count, delays and loop count.
+
+GIF_MAX_CODES = 4096
+GIF_INTERLACE = [(0, 8), (4, 8), (2, 4), (1, 2)]
+
+
+def lzw_encode(indices, min_size, *, clear_after=None, defer_clear=True):
+    """Variable-width LZW as GIF codes it, LSB-first. `clear_after` emits a
+    clear code once the table reaches that many codes; otherwise, with
+    `defer_clear`, a full table is kept and coding goes on at 12 bits."""
+    clear, eoi = 1 << min_size, (1 << min_size) + 1
+    out, acc, nbits = bytearray(), 0, 0
+
+    def emit(code, size):
+        nonlocal acc, nbits
+        acc |= code << nbits
+        nbits += size
+        while nbits >= 8:
+            out.append(acc & 0xFF)
+            acc >>= 8
+            nbits -= 8
+
+    def reset():
+        return {}, eoi + 1, min_size + 1
+
+    table, next_code, size = reset()
+    emit(clear, size)
+    w = None
+    for k in indices:
+        if w is None:
+            w = k
+            continue
+        if (w, k) in table:
+            w = table[(w, k)]
+            continue
+        emit(w, size)
+        if next_code < GIF_MAX_CODES:
+            table[(w, k)] = next_code
+            next_code += 1
+            if next_code > (1 << size) and size < 12:
+                size += 1
+        elif not defer_clear:
+            emit(clear, size)
+            table, next_code, size = reset()
+        if clear_after is not None and next_code >= clear_after:
+            emit(clear, size)
+            table, next_code, size = reset()
+        w = k
+    if w is not None:
+        emit(w, size)
+        if next_code < GIF_MAX_CODES:
+            next_code += 1
+            if next_code > (1 << size) and size < 12:
+                size += 1
+    emit(eoi, size)
+    if nbits:
+        out.append(acc & 0xFF)
+    return bytes(out)
+
+
+def sub_blocks(data, piece=255):
+    out = bytearray()
+    for i in range(0, len(data), piece):
+        part = data[i:i + piece]
+        out += bytes([len(part)]) + part
+    return bytes(out) + b"\x00"
+
+
+def table_bits(n):
+    """The colour-table size field for at least `n` entries: 2^(bits+1)."""
+    bits = 0
+    while (2 << bits) < n:
+        bits += 1
+    return bits
+
+
+def colour_table(colours):
+    bits = table_bits(len(colours))
+    padded = list(colours) + [(0, 0, 0)] * ((2 << bits) - len(colours))
+    return bits, b"".join(bytes(c) for c in padded)
+
+
+class GifFrame:
+    def __init__(self, x, y, w, h, indices, *, local=None, interlace=False, transparent=None,
+                 delay=0, disposal=0, gce=True, clear_after=None, defer_clear=True, min_size=None):
+        self.x, self.y, self.w, self.h = x, y, w, h
+        self.indices = indices          # row-major, top to bottom
+        self.local, self.interlace = local, interlace
+        self.transparent, self.delay, self.disposal, self.gce = transparent, delay, disposal, gce
+        self.clear_after, self.defer_clear, self.min_size = clear_after, defer_clear, min_size
+
+
+def interlaced_rows(h):
+    return [y for y0, dy in GIF_INTERLACE for y in range(y0, h, dy)]
+
+
+def encode_gif(width, height, frames, *, palette=None, version=b"89a", loop=None, background=0):
+    out = bytearray(b"GIF" + version)
+    flags = 0
+    if palette is not None:
+        bits, gct = colour_table(palette)
+        flags = 0x80 | (bits << 4) | bits
+    out += struct.pack("<HHBBB", width, height, flags, background, 0)
+    if palette is not None:
+        out += gct
+    if loop is not None:
+        out += b"\x21\xFF\x0BNETSCAPE2.0\x03\x01" + struct.pack("<H", loop) + b"\x00"
+    out += b"\x21\xFE" + sub_blocks(b"made by make_fixtures.py")
+    for f in frames:
+        if f.gce:
+            packed = (f.disposal << 2) | (1 if f.transparent is not None else 0)
+            out += b"\x21\xF9\x04" + struct.pack("<BHB", packed, f.delay, f.transparent or 0) + b"\x00"
+        flags = 0x40 if f.interlace else 0
+        table = f.local if f.local is not None else palette
+        if f.local is not None:
+            bits, lct = colour_table(f.local)
+            flags |= 0x80 | bits
+        out += b"\x2C" + struct.pack("<HHHHB", f.x, f.y, f.w, f.h, flags)
+        if f.local is not None:
+            out += lct
+        order = interlaced_rows(f.h) if f.interlace else range(f.h)
+        stream = [f.indices[y * f.w + x] for y in order for x in range(f.w)]
+        min_size = f.min_size or max(2, table_bits(len(table)) + 1)
+        out += bytes([min_size]) + sub_blocks(
+            lzw_encode(stream, min_size, clear_after=f.clear_after, defer_clear=f.defer_clear))
+    return bytes(out + b"\x3B")
+
+
+def composite_gif(width, height, frames, palette):
+    """Every frame as a full RGBA canvas, per GIF89a disposal: the canvas
+    starts transparent, and "restore to background" clears to transparent."""
+    canvas = bytearray(width * height * 4)
+    shown = []
+    for f in frames:
+        saved = bytes(canvas)
+        table = f.local if f.local is not None else palette
+        for fy in range(f.h):
+            for fx in range(f.w):
+                x, y = f.x + fx, f.y + fy
+                k = f.indices[fy * f.w + fx]
+                if x >= width or y >= height or k == f.transparent:
+                    continue
+                at = (y * width + x) * 4
+                canvas[at:at + 4] = bytes(table[k]) + b"\xFF"
+        shown.append(bytes(canvas))
+        if f.disposal == 2:
+            for y in range(f.y, min(height, f.y + f.h)):
+                for x in range(f.x, min(width, f.x + f.w)):
+                    canvas[(y * width + x) * 4:(y * width + x) * 4 + 4] = bytes(4)
+        elif f.disposal == 3:
+            canvas = bytearray(saved)
+    return shown
+
+
+def gif_palette(n, seed):
+    return [((i * 37 + seed) & 255, (i * 91 + 17 + seed) & 255, (255 - i * 13 - seed) & 255)
+            for i in range(n)]
+
+
+def gif_indices(w, h, n, seed):
+    """Runs and gradients, so the coder meets repeats (KwKwK) and new strings."""
+    out = []
+    for y in range(h):
+        for x in range(w):
+            if y % 4 == 3:
+                out.append((seed + y) % n)
+            else:
+                out.append((x * 5 + y * 3 + seed + ((x * y * 2654435761) >> 7)) % n)
+    return out
+
+
+def gif_noise(w, h, n, seed):
+    v, out = seed, []
+    for _ in range(w * h):
+        v = (v * 1103515245 + 12345) & 0x7FFFFFFF
+        out.append((v >> 16) % n)
+    return out
+
+
+def pillow_rgba(data):
+    """Pillow's RGBA of a GIF's first frame, with each fully transparent pixel
+    as transparent black: Pillow keeps the palette colour under alpha 0."""
+    rgba = Image.open(io.BytesIO(data)).convert("RGBA").tobytes()
+    return b"".join(rgba[i:i + 4] if rgba[i + 3] else bytes(4) for i in range(0, len(rgba), 4))
+
+
+def gif_still(name, width, height, frame, *, palette=None, version=b"89a", pillow_check=True):
+    data = encode_gif(width, height, [frame], palette=palette, version=version)
+    want = composite_gif(width, height, [frame], palette)[0]
+    write(name + ".gif", data)
+    write(name + ".rgba", want)
+    if pillow_check:
+        assert pillow_rgba(data) == want, name
+
+
+def gif_fixtures():
+    pal16 = gif_palette(16, 0)
+    gif_still("gif87a", 13, 11, GifFrame(0, 0, 13, 11, gif_indices(13, 11, 16, 1), gce=False),
+              palette=pal16, version=b"87a")
+    gif_still("gif_local_table", 13, 11,
+              GifFrame(0, 0, 13, 11, gif_indices(13, 11, 4, 2), local=gif_palette(4, 99)),
+              palette=pal16)
+    gif_still("gif_transparent", 13, 11,
+              GifFrame(0, 0, 13, 11, gif_indices(13, 11, 16, 3), transparent=5), palette=pal16)
+    gif_still("gif_interlaced", 13, 19,
+              GifFrame(0, 0, 13, 19, gif_indices(13, 19, 16, 4), interlace=True), palette=pal16)
+    gif_still("gif_two_colours", 9, 5,
+              GifFrame(0, 0, 9, 5, gif_indices(9, 5, 2, 5)), palette=gif_palette(2, 7))
+    # Pillow grows the canvas to fit a frame that overhangs it; the spec, and
+    # this decoder, clip the frame to the canvas.
+    gif_still("gif_overhang", 10, 8, GifFrame(6, 5, 6, 5, gif_indices(6, 5, 16, 6)), palette=pal16,
+              pillow_check=False)
+    pal256 = gif_palette(256, 3)
+    gif_still("gif_deferred_clear", 100, 100,
+              GifFrame(0, 0, 100, 100, gif_noise(100, 100, 256, 7)), palette=pal256)
+    gif_still("gif_early_clear", 100, 100,
+              GifFrame(0, 0, 100, 100, gif_noise(100, 100, 256, 8), clear_after=600), palette=pal256)
+
+    # Four frames on a 16x12 canvas: a full backdrop (disposal none), a
+    # rectangle restored to background, a transparent-holed rectangle
+    # restored to previous, then a last rectangle drawn over what is left.
+    w, h = 16, 12
+    frames = [
+        GifFrame(0, 0, w, h, gif_indices(w, h, 16, 10), delay=10, disposal=1),
+        GifFrame(2, 1, 6, 5, gif_indices(6, 5, 16, 11), delay=20, disposal=2),
+        GifFrame(5, 4, 7, 6, gif_indices(7, 6, 16, 12), delay=30, disposal=3, transparent=3),
+        GifFrame(9, 7, 7, 5, gif_indices(7, 5, 4, 13), delay=40, local=gif_palette(4, 50)),
+    ]
+    data = encode_gif(w, h, frames, palette=pal16, loop=0)
+    shown = composite_gif(w, h, frames, pal16)
+    write("gif_anim.gif", data)
+    write("gif_anim.rgba", b"".join(shown))
+    im = Image.open(io.BytesIO(data))
+    assert im.n_frames == 4 and im.info.get("loop") == 0
+    assert pillow_rgba(data) == shown[0]
+    delays = []
+    for i in range(im.n_frames):
+        im.seek(i)
+        delays.append(im.info["duration"])
+    assert delays == [100, 200, 300, 400], delays
+
+    bad_gif_fixtures(pal16)
+
+
+def bad_gif_fixtures(pal16):
+    def still(width=4, height=3, *, indices=None, palette=pal16, **kw):
+        frame = GifFrame(0, 0, width, height, indices or [1] * (width * height), **kw)
+        return encode_gif(width, height, [frame], palette=palette)
+
+    good = still()
+    write("gif_bad_zero_width.gif", good[:6] + struct.pack("<H", 0) + good[8:])
+    write("gif_bad_huge.gif", good[:6] + struct.pack("<HH", 40000, 40000) + good[10:])
+    write("gif_bad_no_palette.gif", encode_gif_no_table())
+    write("gif_bad_code_size.gif", still(min_size=12))
+    write("gif_bad_palette_index.gif", still(indices=[0, 1, 2, 3] * 3, palette=gif_palette(2, 1),
+                                             min_size=2))
+    write("gif_bad_truncated.gif", good[:len(good) - 8])
+    header = good[:13 + 48]
+    write("gif_bad_no_frames.gif", header + b"\x3B")
+    write("gif_bad_block.gif", header + b"\x00" + good[13 + 48:])
+    # A code past the next free table slot: after clear (4) and a literal,
+    # the first free code is 6; 7 names nothing.
+    write("gif_bad_lzw.gif", lzw_stream_gif((4 | 1 << 3 | 7 << 6).to_bytes(2, "little")))
+    # The stream ends (end code) after four pixels of twelve.
+    write("gif_bad_short_lzw.gif", lzw_stream_gif(lzw_encode([1, 1, 1, 1], 2)))
+
+
+def lzw_stream_gif(stream):
+    """A 4x3 still with the given LZW bytes (minimum code size 2) as its data."""
+    bits, gct = colour_table(gif_palette(4, 0))
+    return (b"GIF89a" + struct.pack("<HHBBB", 4, 3, 0x80 | (bits << 4) | bits, 0, 0) + gct
+            + b"\x2C" + struct.pack("<HHHHB", 0, 0, 4, 3, 0) + b"\x02" + sub_blocks(stream) + b"\x3B")
+
+
+def encode_gif_no_table():
+    return (b"GIF89a" + struct.pack("<HHBBB", 4, 3, 0, 0, 0)
+            + b"\x2C" + struct.pack("<HHHHB", 0, 0, 4, 3, 0) + b"\x02"
+            + sub_blocks(lzw_encode([1] * 12, 2)) + b"\x3B")
+
+
+GROUPS = {"png": lambda: (png_fixtures(), bad_png_fixtures(), indium_splash()),
+          "jpeg": lambda: jpeg_fixtures(), "mjpeg": lambda: mjpeg_fixtures(),
+          "gif": lambda: gif_fixtures()}
+
+
 def main():
+    """Writes every group, or only those named: `make_fixtures.py gif`."""
     os.makedirs(OUT, exist_ok=True)
-    png_fixtures()
-    bad_png_fixtures()
-    indium_splash()
-    jpeg_fixtures()
-    mjpeg_fixtures()
+    for name in sys.argv[1:] or list(GROUPS):
+        GROUPS[name]()
     return 0
 
 

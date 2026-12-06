@@ -1,0 +1,173 @@
+# lib/gif_lzw.ritz - GIF's variable-width LZW: an image's code bytes to its
+# colour indices.
+#
+# Codes are packed least-significant bit first. They start one bit wider
+# than the minimum code size and grow a bit each time the table fills the
+# current width, up to 12 bits. Once all 4096 codes are defined the table is
+# kept as it is (the "deferred clear"): coding goes on at 12 bits, adding
+# nothing, until the encoder sends a clear code. The input is untrusted, so
+# every code is checked against the table before it is followed.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import image { ImageError }
+
+const MIN_CODE_SIZE: i64 = 2
+const MAX_MIN_CODE_SIZE: i64 = 8    # 256 colours, the most a GIF table holds
+const MAX_CODE_BITS: i64 = 12
+const MAX_CODES: i64 = 4096
+const BYTE_BITS: i64 = 8
+
+
+# The strings the codes stand for. Code `c` is the string of code
+# `prefix[c]` followed by `suffix[c]`, `length[c]` indices long, starting
+# with `first[c]`; a literal is its own one-index string.
+struct LzwTable
+    prefix: [4096]u16
+    suffix: [4096]u8
+    first: [4096]u8
+    length: [4096]u16
+
+
+impl LzwTable
+    # A table whose `literals` codes each stand for their own index.
+    fn with_literals(literals: i64) -> LzwTable
+        var table: LzwTable = LzwTable {
+            prefix: [0; 4096],
+            suffix: [0; 4096],
+            first: [0; 4096],
+            length: [0; 4096],
+        }
+        for c in 0..literals
+            table.suffix[c] = c as u8
+            table.first[c] = c as u8
+            table.length[c] = 1
+        table
+
+    # Defines `code` as the string of `prefix` followed by `last`.
+    fn define(self: @&LzwTable, code: i64, prefix: i64, last: u8)
+        self.prefix[code] = prefix as u16
+        self.suffix[code] = last
+        self.first[code] = self.first[prefix]
+        self.length[code] = self.length[prefix] + 1
+
+    # Writes the string of `code` into `out` from index `at`, dropping what
+    # falls past its end. Returns the index after the string.
+    fn write(self: @LzwTable, code: i64, out: [u8], at: i64) -> i64
+        let end: i64 = at + (self.length[code] as i64)
+        var c: i64 = code
+        var i: i64 = end - 1
+        while i >= at
+            if i < out.len
+                out[i] = self.suffix[c]
+            c = self.prefix[c] as i64
+            i -= 1
+        end
+
+
+# The codes in a run of bytes, least-significant bit first.
+struct CodeReader
+    data: [u8]
+    at: i64                     # the next byte to load
+    bits: i64                   # loaded bits not yet read, low first
+    count: i64                  # how many of them there are
+
+
+impl CodeReader
+    # The next `size`-bit code, or None when the data ends first.
+    fn next(self: @&CodeReader, size: i64) -> Option<i64>
+        while self.count < size
+            if self.at >= self.data.len
+                return None
+            self.bits = self.bits | ((self.data[self.at] as i64) << self.count)
+            self.at += 1
+            self.count += BYTE_BITS
+        let code: i64 = self.bits & ((1 << size) - 1)
+        self.bits = self.bits >> size
+        self.count -= size
+        Some(code)
+
+
+# The first `pixels` colour indices that `data`, an image's LZW stream with
+# minimum code size `min_code_size`, decodes to. Indices past `pixels` are
+# dropped, as other decoders do; the stream may end without an end code once
+# every pixel has its index.
+#
+# Errors: BadImageData for a minimum code size outside 2..8, a negative
+# `pixels`, a code the table does not define yet, or an end code before the
+# last pixel; Truncated when the data runs out first, or is too short to
+# hold `pixels` indices at all, which is checked before anything is
+# allocated; OutOfMemory when the indices cannot be allocated.
+pub fn lzw_decode(data: [u8], min_code_size: i64, pixels: i64) -> Result<Vec<u8>, ImageError>
+    if min_code_size < MIN_CODE_SIZE or min_code_size > MAX_MIN_CODE_SIZE or pixels < 0
+        return Err(ImageError.BadImageData)
+    # No code stands for more than MAX_CODES indices.
+    let codes: i64 = data.len * BYTE_BITS / (min_code_size + 1)
+    if pixels / MAX_CODES > codes
+        return Err(ImageError.Truncated)
+    var out: Vec<u8> = vec_zeroed<u8>(pixels)
+    if out.len() != pixels
+        return Err(ImageError.OutOfMemory)
+    decode_into(data, min_code_size, out[0..pixels])?
+    Ok(out)
+
+
+# Fills `indices` from the code stream `data`.
+fn decode_into(data: [u8], min_code_size: i64, indices: [u8]) -> Result<(), ImageError>
+    let clear: i64 = 1 << min_code_size
+    let end: i64 = clear + 1
+    var codes: CodeState = CodeState {
+        table: LzwTable.with_literals(clear),
+        size: min_code_size + 1,
+        next_free: end + 1,
+    }
+    var reader: CodeReader = CodeReader { data: data, at: 0, bits: 0, count: 0 }
+    var prev: Option<i64> = None
+    var written: i64 = 0
+    while written < indices.len
+        let code: i64 = match reader.next(codes.size)
+            Some(c) => c
+            None => return Err(ImageError.Truncated)
+        if code == clear
+            codes.size = min_code_size + 1
+            codes.next_free = end + 1
+            prev = None
+            continue
+        if code == end
+            return Err(ImageError.BadImageData)
+        match prev
+            None =>
+                if code > clear
+                    return Err(ImageError.BadImageData)
+            Some(p) => codes.follow(p, code)?
+        written = codes.table.write(code, indices, written)
+        prev = Some(code)
+    Ok(())
+
+
+# The table and the code width as a stream defines them.
+struct CodeState
+    table: LzwTable
+    size: i64                   # bits in the next code
+    next_free: i64              # the code the next definition takes
+
+
+impl CodeState
+    # Defines the next code from `prev`, the code before `code`, and widens
+    # codes when the table fills the current width. A full table stays as it
+    # is. BadImageData when `code` is past the table.
+    fn follow(self: @&CodeState, prev: i64, code: i64) -> Result<(), ImageError>
+        if code > self.next_free
+            return Err(ImageError.BadImageData)
+        if self.next_free == MAX_CODES
+            return Ok(())
+        # A code equal to next_free is the one this step defines: the
+        # previous string and its own first index.
+        let source: i64 = if code == self.next_free then prev else code
+        self.table.define(self.next_free, prev, self.table.first[source])
+        self.next_free += 1
+        if self.next_free == (1 << self.size) and self.size < MAX_CODE_BITS
+            self.size += 1
+        Ok(())

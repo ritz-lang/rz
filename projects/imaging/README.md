@@ -1,7 +1,7 @@
 # imaging
 
-Image codecs for the Ritz stack: PNG decode and encode, and baseline JPEG
-and MJPEG and BMP decode. Every decoder returns the same thing, an `Image` of 8-bit RGBA
+Image codecs for the Ritz stack: PNG decode and encode, baseline JPEG,
+MJPEG and BMP decode, and GIF decode with animation. Every decoder returns the same thing, an `Image` of 8-bit RGBA
 pixels, so Indium's splash and wallpaper, Prism's compositor and Tempest's
 renderer handle one pixel format. It is a package of its own, not part of
 ritzlib, and depends on ritzlib and on `squeeze` for zlib.
@@ -18,7 +18,7 @@ imaging = { path = "../imaging" }
 import imaging.decode { decode_image }
 import imaging.image { Image }
 
-# `file` is a PNG, JPEG or BMP read by the caller.
+# `file` is a PNG, JPEG, BMP or GIF read by the caller.
 fn show_splash(file: [u8])
     match decode_image(file)
         Ok(img) => blit(img.width, img.height, img.bytes())
@@ -36,6 +36,8 @@ fn show_splash(file: [u8])
 | `imaging.mjpeg` | `MjpegDecoder` (`new()`, `decode_into(packet, @&frame)`); `field_order(bytes) -> FieldOrder` |
 | `imaging.bmp_decode` | `bmp_decode(bytes) -> Result<Image, ImageError>` |
 | `imaging.bmp_header` | `is_bmp(bytes)`, `parse_bmp_header(bytes) -> Result<BmpHeader, ImageError>` |
+| `imaging.gif_decode` | `gif_decode(bytes) -> Result<Image, ImageError>` (the first frame), `is_gif(bytes)`, `Animation.new(bytes)` (`width`, `height`, `looping`, `next() -> Result<Option<GifFrame>, ImageError>`), `GifFrame` (`image`, `delay_ms`), `Looping` |
+| `imaging.gif_lzw` | `lzw_decode(data, min_code_size, pixels) -> Result<Vec<u8>, ImageError>` |
 
 `Image.bytes()` is `width * height * 4` bytes, rows top to bottom, no
 padding: pixel (x, y) starts at `(y * width + x) * 4`, in R, G, B, A order,
@@ -100,15 +102,45 @@ bytes) and JPEG, PNG or alpha-bit-field compression are `Unsupported`; an
 RLE run or delta that leaves the image is `BadImageData`, and a stream
 without its end-of-bitmap is `Truncated`.
 
+**GIF decode**: GIF87a and GIF89a, global and local colour tables,
+interlaced images, LZW with code-size growth, clear codes and the deferred
+clear (a full table kept until the encoder clears it). The Graphic Control
+Extension gives each frame its transparent index, delay and disposal; the
+NETSCAPE2.0 extension gives the loop count (`Looping.Once` without it).
+`decode_image` and `gif_decode` return the first frame; `Animation` yields
+every frame as the whole canvas, composited the way browsers do it: the
+canvas starts transparent, a frame is clipped to it, "restore to
+background" clears to transparent and "restore to previous" puts back what
+was under the frame. Comments, plain text and other application extensions
+are skipped; a file that ends after a whole frame without its trailer ends
+the animation there.
+
+```ritz
+import imaging.gif_decode { Animation, GifFrame }
+import imaging.image { ImageError }
+
+# `file` is a GIF; it must outlive `anim`, which borrows it.
+fn play(file: [u8]) -> Result<(), ImageError>
+    var anim: Animation = Animation.new(file)?
+    loop
+        match anim.next()?
+            Some(frame) => show(frame.image.bytes(), frame.delay_ms)
+            None => return Ok(())
+```
+
 ## Limits and hostile input
 
 Decoders treat their input as hostile. A width or height over
 `MAX_DIMENSION` (32768) or more than `MAX_PIXELS` (64 Mi) pixels is refused
 before anything is allocated; inflated PNG data is capped at exactly the size
-the header implies; every length and index is checked against what is left.
+the header implies; LZW data is refused before its indices are allocated
+when it is too short to hold the frame, and a GIF's canvas is allocated only
+once its first frame has decoded, so a caller can refuse `Animation.width` x
+`height` first; every length, code and index is checked against what is left.
 A malformed file returns an `ImageError`, never a crash. `fuzz/decode.ritz`
-drives every decoder, the MJPEG decoder and a PNG round trip; `./rz test imaging` replays its
-corpus and findings, and `./rz fuzz imaging decode` runs a campaign.
+drives every decoder, the MJPEG decoder and a PNG round trip, `fuzz/gif.ritz` plays
+GIFs to the end; `./rz test imaging` replays their corpora and findings, and
+`./rz fuzz imaging <target>` runs a campaign.
 
 ## Tests and fixtures
 
@@ -129,4 +161,10 @@ expected frame weaves libjpeg-turbo's decode of each field. The BMP
 fixtures come from a reference encoder in `tools/make_bmp_fixtures.py`
 (standard library only), from known pixels, so their expected RGBA follows
 from the format; they cover every depth and header, bit fields, RLE
-escapes, top-down rows and each way a file can be malformed.
+escapes, top-down rows and each way a file can be malformed. The GIF
+fixtures come from a reference LZW encoder and compositor in
+`make_fixtures.py`, Pillow decoding each as a cross-check; they cover both
+versions, local tables, transparency, interlacing, a frame overhanging the
+canvas, a 256-colour image that fills the code table under each clear
+regime, a four-frame animation with each disposal, and each way a file can
+be malformed. `make_fixtures.py gif` rewrites only those.

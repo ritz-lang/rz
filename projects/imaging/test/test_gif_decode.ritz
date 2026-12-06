@@ -1,0 +1,272 @@
+# test/test_gif_decode.ritz - GIF decoding against fixtures whose RGBA
+# follows from the GIF89a spec (tools/make_fixtures.py): GIF87a and 89a,
+# global and local colour tables, transparency, interlacing, both clear-code
+# regimes, an animation with each disposal, and each way a file can be
+# malformed.
+
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import imaging.decode { ImageFormat, decode_image, sniff_format }
+import imaging.gif_decode { Animation, GifFrame, Looping, gif_decode, is_gif }
+import imaging.image { Image, ImageError, RGBA_BYTES }
+import test.support.fixture { fixture, fixture_file, same_bytes }
+
+
+# Decodes `<name>.gif` and checks its pixels against `<name>.rgba`.
+[[test_helper]]
+fn decodes_to_expected(name: StrView, width: i64, height: i64)
+    let gif: String = fixture_file(name, ".gif")
+    let want: String = fixture_file(name, ".rgba")
+    match gif_decode(gif.as_view().as_bytes())
+        Ok(img) =>
+            assert img.width == width, "width"
+            assert img.height == height, "height"
+            let expected: [u8] = want.as_view().as_bytes()
+            assert same_bytes(img.bytes(), expected), "pixels match the expected RGBA"
+        Err(_) =>
+            assert false, "the fixture decodes"
+
+
+[[test]]
+fn test_gif_decode_reads_87a_and_89a() -> i32
+    decodes_to_expected("gif87a", 13, 11)
+    decodes_to_expected("gif_two_colours", 9, 5)
+    0
+
+
+[[test]]
+fn test_gif_decode_local_table_overrides_global() -> i32
+    decodes_to_expected("gif_local_table", 13, 11)
+    0
+
+
+[[test]]
+fn test_gif_decode_transparent_index_leaves_canvas_clear() -> i32
+    decodes_to_expected("gif_transparent", 13, 11)
+    0
+
+
+[[test]]
+fn test_gif_decode_interlaced_rows() -> i32
+    decodes_to_expected("gif_interlaced", 13, 19)
+    0
+
+
+[[test]]
+fn test_gif_decode_clips_frame_to_canvas() -> i32
+    decodes_to_expected("gif_overhang", 10, 8)
+    0
+
+
+# A 256-colour image long enough to fill the 4096-code table: one encoder
+# keeps coding at 12 bits with the table full (the deferred clear), the
+# other clears it every 600 codes.
+[[test]]
+fn test_gif_decode_full_table_and_clear_codes() -> i32
+    decodes_to_expected("gif_deferred_clear", 100, 100)
+    decodes_to_expected("gif_early_clear", 100, 100)
+    0
+
+
+# The `index`th canvas of gif_anim.rgba, four 16x12 frames end to end.
+fn anim_canvas(all: [u8], index: i64) -> [u8]
+    let len: i64 = 16 * 12 * RGBA_BYTES
+    all[(index * len)..((index + 1) * len)]
+
+
+# The frame `anim` yields next; fails the calling test at the end or on an error.
+[[test_helper]]
+fn next_frame(anim: @&Animation) -> GifFrame
+    match anim.next()
+        Ok(next) =>
+            match next
+                Some(frame) => frame
+                None =>
+                    assert false, "another frame"
+                    GifFrame { image: Image.blank(1, 1).unwrap(), delay_ms: 0 }
+        Err(_) =>
+            assert false, "the frame decodes"
+            GifFrame { image: Image.blank(1, 1).unwrap(), delay_ms: 0 }
+
+
+# Four frames: a backdrop (keep), a rectangle restored to background, a
+# holed rectangle restored to previous, a last rectangle with a local table.
+[[test]]
+fn test_gif_animation_composites_each_disposal() -> i32
+    let gif: String = fixture("gif_anim.gif")
+    let want: String = fixture("gif_anim.rgba")
+    let expected: [u8] = want.as_view().as_bytes()
+    var anim: Animation = match Animation.new(gif.as_view().as_bytes())
+        Ok(a) => a
+        Err(_) =>
+            assert false, "the animation opens"
+            return 1
+    assert anim.width == 16, "canvas width"
+    assert anim.height == 12, "canvas height"
+    match anim.looping
+        Looping.Forever => pass
+        _ =>
+            assert false, "NETSCAPE loop count 0 is Forever"
+    for i in 0..4
+        let frame: GifFrame = next_frame(@&anim)
+        assert frame.delay_ms == (i + 1) * 100, "the frame's delay"
+        assert frame.image.width == 16, "a frame is the whole canvas"
+        assert same_bytes(frame.image.bytes(), anim_canvas(expected, i)), "the composited canvas"
+    for _ in 0..2
+        match anim.next()
+            Ok(next) =>
+                assert next.is_none(), "the trailer ends the animation"
+            Err(_) =>
+                assert false, "the end is not an error"
+    0
+
+
+[[test]]
+fn test_gif_animation_without_netscape_plays_once() -> i32
+    let gif: String = fixture("gif87a.gif")
+    match Animation.new(gif.as_view().as_bytes())
+        Ok(anim) =>
+            match anim.looping
+                Looping.Once => pass
+                _ =>
+                    assert false, "no NETSCAPE block plays once"
+        Err(_) =>
+            assert false, "the still opens"
+    0
+
+
+# A file that stops after a whole frame, without the trailer, still decodes.
+[[test]]
+fn test_gif_animation_ends_without_trailer() -> i32
+    let gif: String = fixture("gif87a.gif")
+    let want: String = fixture("gif87a.rgba")
+    let bytes: [u8] = gif.as_view().as_bytes()
+    var anim: Animation = match Animation.new(bytes[0..(bytes.len - 1)])
+        Ok(a) => a
+        Err(_) =>
+            assert false, "the still opens"
+            return 1
+    let frame: GifFrame = next_frame(@&anim)
+    assert same_bytes(frame.image.bytes(), want.as_view().as_bytes()), "the frame"
+    match anim.next()
+        Ok(next) =>
+            assert next.is_none(), "the end of the data ends the animation"
+        Err(_) =>
+            assert false, "a missing trailer is not an error"
+    0
+
+
+# decode_image recognises a GIF and returns its first frame.
+[[test]]
+fn test_decode_image_reads_first_gif_frame() -> i32
+    let gif: String = fixture("gif_anim.gif")
+    let want: String = fixture("gif_anim.rgba")
+    let bytes: [u8] = gif.as_view().as_bytes()
+    assert is_gif(bytes), "the signature"
+    match sniff_format(bytes)
+        Some(f) =>
+            match f
+                ImageFormat.Gif => pass
+                _ =>
+                    assert false, "a GIF is sniffed as a GIF"
+        None =>
+            assert false, "a GIF is recognised"
+    match decode_image(bytes)
+        Ok(img) =>
+            assert same_bytes(img.bytes(), anim_canvas(want.as_view().as_bytes(), 0)), "frame one"
+        Err(_) =>
+            assert false, "the GIF decodes"
+    assert not is_gif("GIF88a".as_bytes()), "an unknown version"
+    assert not is_gif("GIF8".as_bytes()), "a short signature"
+    0
+
+
+# The error `name` decodes to; fails the test when it decodes.
+[[test_helper]]
+fn decode_error(name: StrView) -> ImageError
+    let gif: String = fixture(name)
+    match gif_decode(gif.as_view().as_bytes())
+        Ok(_) =>
+            assert false, "a malformed GIF is refused"
+            ImageError.UnknownFormat
+        Err(e) => e
+
+
+[[test]]
+fn test_gif_decode_refuses_bad_canvas() -> i32
+    match decode_error("gif_bad_zero_width.gif")
+        ImageError.BadDimensions(w, h) =>
+            assert w == 0, "the width"
+            assert h == 3, "the height"
+        _ =>
+            assert false, "zero width is BadDimensions"
+    match decode_error("gif_bad_huge.gif")
+        ImageError.BadDimensions(w, _) =>
+            assert w == 40000, "the width"
+        _ =>
+            assert false, "40000 x 40000 is BadDimensions"
+    0
+
+
+[[test]]
+fn test_gif_decode_refuses_corrupt_lzw() -> i32
+    match decode_error("gif_bad_lzw.gif")
+        ImageError.BadImageData => pass
+        _ =>
+            assert false, "a code past the table is BadImageData"
+    match decode_error("gif_bad_short_lzw.gif")
+        ImageError.BadImageData => pass
+        _ =>
+            assert false, "an end code four pixels in is BadImageData"
+    match decode_error("gif_bad_code_size.gif")
+        ImageError.BadImageData => pass
+        _ =>
+            assert false, "minimum code size 12 is BadImageData"
+    0
+
+
+[[test]]
+fn test_gif_decode_refuses_missing_or_short_palette() -> i32
+    match decode_error("gif_bad_no_palette.gif")
+        ImageError.MissingChunk(_) => pass
+        _ =>
+            assert false, "no colour table"
+    match decode_error("gif_bad_palette_index.gif")
+        ImageError.BadPalette => pass
+        _ =>
+            assert false, "index 2 of a 2-entry table"
+    0
+
+
+[[test]]
+fn test_gif_decode_refuses_bad_structure() -> i32
+    match decode_error("gif_bad_truncated.gif")
+        ImageError.Truncated => pass
+        _ =>
+            assert false, "a file cut inside a frame is Truncated"
+    match decode_error("gif_bad_no_frames.gif")
+        ImageError.MissingChunk(_) => pass
+        _ =>
+            assert false, "a GIF without an image"
+    match decode_error("gif_bad_block.gif")
+        ImageError.BadHeader => pass
+        _ =>
+            assert false, "an unknown block introducer"
+    match gif_decode("GIF89a".as_bytes())
+        Ok(_) =>
+            assert false, "a bare signature"
+        Err(e) =>
+            match e
+                ImageError.Truncated => pass
+                _ =>
+                    assert false, "a bare signature is Truncated"
+    match gif_decode("GIF88a-and-more-bytes".as_bytes())
+        Ok(_) =>
+            assert false, "an unknown version"
+        Err(e) =>
+            match e
+                ImageError.UnknownFormat => pass
+                _ =>
+                    assert false, "an unknown version is UnknownFormat"
+    0

@@ -1,0 +1,484 @@
+# lib/gif_decode.ritz - GIF87a and GIF89a bytes to RGBA8: a file's first
+# frame, or every frame of an animation composited onto its canvas.
+#
+# Reads the logical screen and its global colour table, then the blocks in
+# order: each image's descriptor, local colour table and LZW data
+# (gif_lzw), interlaced or not; the Graphic Control Extension before an
+# image (transparent index, delay, disposal); and the NETSCAPE2.0
+# application extension's loop count. Comments, plain text and other
+# application extensions are skipped.
+#
+# The canvas starts fully transparent. A frame is drawn over it, clipped to
+# it, skipping its transparent index. Before the next frame, the frame's
+# disposal is applied: kept, cleared to transparent ("restore to
+# background", as browsers do it), or restored to the canvas as it was
+# before the frame.
+
+import ritzlib.gvec { Vec, vec_new, vec_with_cap, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import gif_lzw { lzw_decode }
+import image { Image, ImageError, RGBA_BYTES, Rgba, check_dimensions }
+
+const SIGNATURE_LEN: i64 = 6
+const SCREEN_DESCRIPTOR_LEN: i64 = 7
+const IMAGE_DESCRIPTOR_LEN: i64 = 9
+const GRAPHIC_CONTROL_LEN: i64 = 4
+const NETSCAPE_LOOP_LEN: i64 = 3
+
+const IMAGE_SEPARATOR: u8 = 0x2C
+const EXTENSION_INTRODUCER: u8 = 0x21
+const TRAILER: u8 = 0x3B
+const GRAPHIC_CONTROL_LABEL: u8 = 0xF9
+const APPLICATION_LABEL: u8 = 0xFF
+const NETSCAPE_LOOP_ID: u8 = 1
+
+const TABLE_FLAG: u8 = 0x80
+const INTERLACE_FLAG: u8 = 0x40
+const TABLE_SIZE_MASK: u8 = 0x07
+const TRANSPARENT_FLAG: u8 = 0x01
+const DISPOSAL_SHIFT: u8 = 2
+const DISPOSAL_MASK: u8 = 0x07
+const COLOUR_BYTES: i64 = 3
+const OPAQUE: u8 = 255
+const MS_PER_CENTISECOND: i64 = 10
+
+
+# How often an animation plays.
+pub enum Looping
+    Once                        # no NETSCAPE2.0 extension
+    Forever                     # its loop count is 0
+    Times(i64)                  # its loop count, 1..65535
+
+
+# One frame of an animation, as it is shown.
+pub struct GifFrame
+    image: Image                # the whole canvas with this frame drawn
+    delay_ms: i64               # how long to show it, 0 when the file gives none
+
+
+# What happens to a frame's area before the next frame is drawn.
+enum Disposal
+    Keep                        # 0 (unspecified), 1 and the reserved 4..7
+    Background                  # 2: cleared to transparent
+    Previous                    # 3: restored to what was under it
+
+
+# A Graphic Control Extension: how the image after it is drawn and shown.
+struct GraphicControl
+    disposal: Disposal
+    delay_ms: i64
+    transparent: Option<u8>     # the index not drawn
+
+
+const PLAIN_CONTROL: GraphicControl = GraphicControl {
+    disposal: Disposal.Keep,
+    delay_ms: 0,
+    transparent: None,
+}
+
+
+# A frame's rectangle on the canvas.
+struct Area
+    x: i64
+    y: i64
+    width: i64
+    height: i64
+
+
+impl Area
+    # The part of the area on a `width` x `height` canvas; empty when it lies
+    # wholly off it.
+    fn clipped_to(self: Area, width: i64, height: i64) -> Area
+        if self.x >= width or self.y >= height
+            return NOWHERE
+        Area {
+            x: self.x,
+            y: self.y,
+            width: min_i64(self.width, width - self.x),
+            height: min_i64(self.height, height - self.y),
+        }
+
+
+const NOWHERE: Area = Area { x: 0, y: 0, width: 0, height: 0 }
+
+
+# The colours an image is drawn with.
+struct Ink
+    palette: [Rgba]             # the image's colour table
+    transparent: Option<u8>     # the index left undrawn
+
+
+impl Ink
+    # The colour index `k` paints; None for the transparent index.
+    # BadPalette for an index past the table.
+    fn colour(self: @Ink, k: u8) -> Result<Option<Rgba>, ImageError>
+        match self.transparent
+            Some(t) =>
+                if k == t
+                    return Ok(None)
+            None => pass
+        if (k as i64) >= self.palette.len
+            return Err(ImageError.BadPalette)
+        Ok(Some(self.palette[k as i64]))
+
+
+# Rows of an interlaced image are stored in four passes: every 8th row from
+# 0, every 8th from 4, every 4th from 2, every 2nd from 1.
+struct Pass
+    first: i64
+    step: i64
+
+
+const INTERLACED: [4]Pass = [
+    Pass { first: 0, step: 8 },
+    Pass { first: 4, step: 8 },
+    Pass { first: 2, step: 4 },
+    Pass { first: 1, step: 2 },
+]
+
+
+# The blocks of a GIF, read from the front.
+struct BlockReader
+    bytes: [u8]
+    at: i64
+
+
+impl BlockReader
+    fn peek(self: @BlockReader) -> Option<u8>
+        if self.at >= self.bytes.len
+            return None
+        Some(self.bytes[self.at])
+
+    # Steps over the byte `peek` returned.
+    fn skip_byte(self: @&BlockReader)
+        self.at += 1
+
+    fn byte(self: @&BlockReader) -> Result<u8, ImageError>
+        if self.at >= self.bytes.len
+            return Err(ImageError.Truncated)
+        self.at += 1
+        Ok(self.bytes[self.at - 1])
+
+    fn take(self: @&BlockReader, n: i64) -> Result<[u8], ImageError>
+        if n > self.bytes.len - self.at
+            return Err(ImageError.Truncated)
+        self.at += n
+        Ok(self.bytes[(self.at - n)..self.at])
+
+    # The next data sub-block; empty at the terminator that ends the run.
+    fn sub_block(self: @&BlockReader) -> Result<[u8], ImageError>
+        let n: i64 = self.byte()? as i64
+        self.take(n)
+
+    fn skip_sub_blocks(self: @&BlockReader) -> Result<(), ImageError>
+        loop
+            if self.sub_block()?.len == 0
+                return Ok(())
+
+    # Every sub-block up to the terminator, joined.
+    fn joined_sub_blocks(self: @&BlockReader) -> Result<Vec<u8>, ImageError>
+        var out: Vec<u8> = vec_new<u8>()
+        loop
+            let block: [u8] = self.sub_block()?
+            if block.len == 0
+                return Ok(out)
+            if not out.push_span(block)
+                return Err(ImageError.OutOfMemory)
+
+
+fn le_u16(b: [u8], at: i64) -> i64
+    (b[at] as i64) | ((b[at + 1] as i64) << 8)
+
+
+# True when `bytes` start with a GIF87a or GIF89a signature.
+pub fn is_gif(bytes: [u8]) -> bool
+    if bytes.len < SIGNATURE_LEN
+        return false
+    let signature: StrView = strview_from_bytes(bytes[0..SIGNATURE_LEN])
+    signature.eq("GIF87a") or signature.eq("GIF89a")
+
+
+# The frames of a GIF, decoded one at a time. Borrows the file's bytes,
+# which must outlive it.
+pub struct Animation
+    width: i64                  # the canvas
+    height: i64
+    looping: Looping            # complete once the frames before it are read
+    reader: BlockReader         # a view of the caller's bytes
+    global: Vec<Rgba>           # the global colour table, empty when absent
+    canvas: Vec<u8>             # RGBA8 rows; empty until the first frame decodes
+    control: GraphicControl     # for the next image
+    shown: Area                 # the last frame's area
+    disposal: Disposal          # and its disposal, applied before the next
+    saved: Vec<u8>              # the canvas under `shown`, for Previous
+    done: bool
+
+
+impl Animation
+    # Reads the header, the global colour table and the blocks before the
+    # first image. Allocates no pixels: the canvas is allocated when the
+    # first frame's data has decoded, so a caller can refuse `width` x
+    # `height` before any memory is committed.
+    #
+    # Errors: UnknownFormat without a GIF signature; Truncated when the file
+    # ends inside a block; BadDimensions for a canvas outside the limits;
+    # BadHeader for an unknown block or a malformed extension.
+    pub fn new(bytes: [u8]) -> Result<Animation, ImageError>
+        if not is_gif(bytes)
+            return Err(ImageError.UnknownFormat)
+        var reader: BlockReader = BlockReader { bytes: bytes, at: SIGNATURE_LEN }
+        let screen: [u8] = reader.take(SCREEN_DESCRIPTOR_LEN)?
+        let width: i64 = le_u16(screen, 0)
+        let height: i64 = le_u16(screen, 2)
+        check_dimensions(width, height)?
+        let flags: u8 = screen[4]
+        var global: Vec<Rgba> = vec_new<Rgba>()
+        if (flags & TABLE_FLAG) != 0
+            global = read_colour_table(@&reader, flags)?
+        var anim: Animation = Animation {
+            width: width,
+            height: height,
+            looping: Looping.Once,
+            reader: reader,
+            global: global,
+            canvas: vec_new<u8>(),
+            control: PLAIN_CONTROL,
+            shown: NOWHERE,
+            disposal: Disposal.Keep,
+            saved: vec_new<u8>(),
+            done: false,
+        }
+        anim.read_to_image()?
+        Ok(anim)
+
+    # The next frame, None after the last. A file that ends after a whole
+    # frame without its trailer ends the animation there.
+    #
+    # Errors: Truncated when the file ends inside a block; BadHeader for an
+    # unknown block or a malformed extension; BadDimensions for a frame
+    # outside the limits; MissingChunk when neither a local nor a global
+    # colour table applies; BadImageData or Truncated for LZW data that
+    # does not decode (gif_lzw); BadPalette for an index past the table;
+    # OutOfMemory, including for the canvas. After an error the animation
+    # is over.
+    pub fn next(self: @&Animation) -> Result<Option<GifFrame>, ImageError>
+        if self.done
+            return Ok(None)
+        match self.read_frame()
+            Ok(frame) =>
+                if frame.is_none()
+                    self.done = true
+                Ok(frame)
+            Err(e) =>
+                self.done = true
+                Err(e)
+
+    fn read_frame(self: @&Animation) -> Result<Option<GifFrame>, ImageError>
+        if not self.read_to_image()?
+            return Ok(None)
+        self.reader.skip_byte()
+        self.dispose()
+        let control: GraphicControl = self.control
+        self.control = PLAIN_CONTROL
+        self.draw_image(@control)?
+        let pixels: Vec<u8> = self.canvas.clone()
+        if pixels.len() != self.canvas.len()
+            return Err(ImageError.OutOfMemory)
+        let image: Image = Image.with_pixels(self.width, self.height, pixels)?
+        Ok(Some(GifFrame { image: image, delay_ms: control.delay_ms }))
+
+    # Reads extensions up to the next image separator, which it leaves
+    # unread. False at the trailer or the end of the data.
+    fn read_to_image(self: @&Animation) -> Result<bool, ImageError>
+        loop
+            let block: u8 = match self.reader.peek()
+                Some(b) => b
+                None => return Ok(false)
+            if block == IMAGE_SEPARATOR
+                return Ok(true)
+            if block == TRAILER
+                return Ok(false)
+            if block != EXTENSION_INTRODUCER
+                return Err(ImageError.BadHeader)
+            self.reader.skip_byte()
+            self.read_extension()?
+
+    fn read_extension(self: @&Animation) -> Result<(), ImageError>
+        let label: u8 = self.reader.byte()?
+        if label == GRAPHIC_CONTROL_LABEL
+            self.control = parse_graphic_control(self.reader.sub_block()?)?
+        else if label == APPLICATION_LABEL
+            let id: StrView = strview_from_bytes(self.reader.sub_block()?)
+            if id.eq("NETSCAPE2.0")
+                let data: [u8] = self.reader.sub_block()?
+                if data.len == NETSCAPE_LOOP_LEN and data[0] == NETSCAPE_LOOP_ID
+                    self.looping = looping_of(le_u16(data, 1))
+                if data.len == 0
+                    return Ok(())
+        self.reader.skip_sub_blocks()
+
+    # Applies the last frame's disposal to the canvas.
+    fn dispose(self: @&Animation)
+        let area: Area = self.shown
+        let row_len: i64 = area.width * RGBA_BYTES
+        for r in 0..area.height
+            let span: [u8] = self.canvas_span(area, r)
+            match self.disposal
+                Disposal.Keep => pass
+                Disposal.Background => span.zero()
+                Disposal.Previous =>
+                    span.copy_from(self.saved[(r * row_len)..((r + 1) * row_len)])
+
+    # Reads an image descriptor, its colour table and data, and draws it.
+    fn draw_image(self: @&Animation, control: @GraphicControl) -> Result<(), ImageError>
+        let descriptor: [u8] = self.reader.take(IMAGE_DESCRIPTOR_LEN)?
+        let left: i64 = le_u16(descriptor, 0)
+        let top: i64 = le_u16(descriptor, 2)
+        let width: i64 = le_u16(descriptor, 4)
+        let height: i64 = le_u16(descriptor, 6)
+        let flags: u8 = descriptor[8]
+        check_dimensions(width, height)?
+        var local: Vec<Rgba> = vec_new<Rgba>()
+        if (flags & TABLE_FLAG) != 0
+            local = read_colour_table(@&self.reader, flags)?
+        let min_code_size: i64 = self.reader.byte()? as i64
+        let data: Vec<u8> = self.reader.joined_sub_blocks()?
+        let indices: Vec<u8> = lzw_decode(data[0..data.len()], min_code_size, width * height)?
+        let palette: [Rgba] = active_table(@local, @self.global)?
+        let ink: Ink = Ink { palette: palette, transparent: control.transparent }
+        if self.canvas.is_empty()
+            self.canvas = vec_zeroed<u8>(self.width * self.height * RGBA_BYTES)
+            if self.canvas.is_empty()
+                return Err(ImageError.OutOfMemory)
+
+        let frame: Area = Area { x: left, y: top, width: width, height: height }
+        self.shown = frame.clipped_to(self.width, self.height)
+        self.disposal = control.disposal
+        self.save_shown()?
+        let interlaced: bool = (flags & INTERLACE_FLAG) != 0
+        for stored in 0..height
+            let y: i64 = if interlaced then interlaced_row(stored, height) else stored
+            let row: [u8] = indices[(stored * width)..((stored + 1) * width)]
+            self.draw_row(row, left, top + y, @ink)?
+        Ok(())
+
+    # Row `r` of `area`'s bytes on the canvas; `area` lies on the canvas.
+    fn canvas_span(self: @Animation, area: Area, r: i64) -> [u8]
+        let from: i64 = ((area.y + r) * self.width + area.x) * RGBA_BYTES
+        self.canvas[from..(from + area.width * RGBA_BYTES)]
+
+    # Copies the canvas under the frame about to be drawn, when its
+    # disposal will want it back.
+    fn save_shown(self: @&Animation) -> Result<(), ImageError>
+        self.saved.clear()
+        match self.disposal
+            Disposal.Previous => pass
+            _ => return Ok(())
+        let area: Area = self.shown
+        for r in 0..area.height
+            if not self.saved.push_span(self.canvas_span(area, r))
+                return Err(ImageError.OutOfMemory)
+        Ok(())
+
+    # Draws one row of indices from canvas column `x` on row `y`, skipping
+    # the transparent index and whatever lies off the canvas. BadPalette for
+    # an index past the table, on or off the canvas.
+    fn draw_row(
+        self: @&Animation,
+        indices: [u8],
+        x: i64,
+        y: i64,
+        ink: @Ink,
+    ) -> Result<(), ImageError>
+        let on_canvas: bool = y < self.height
+        let row_start: i64 = y * self.width * RGBA_BYTES
+        for i in 0..indices.len
+            let paint: Option<Rgba> = ink.colour(indices[i])?
+            let col: i64 = x + i
+            if on_canvas and col < self.width
+                match paint
+                    Some(p) =>
+                        let at: i64 = row_start + col * RGBA_BYTES
+                        self.canvas[at] = p.r
+                        self.canvas[at + 1] = p.g
+                        self.canvas[at + 2] = p.b
+                        self.canvas[at + 3] = OPAQUE
+                    None => pass
+        Ok(())
+
+
+# The first frame of the GIF in `bytes`, composited onto its canvas: the
+# canvas size, transparent where the frame does not draw.
+#
+# Errors: those of Animation.new and Animation.next, and MissingChunk for a
+# GIF with no image.
+pub fn gif_decode(bytes: [u8]) -> Result<Image, ImageError>
+    var anim: Animation = Animation.new(bytes)?
+    match anim.next()?
+        Some(frame) => Ok(frame.image)
+        None => Err(ImageError.MissingChunk("no image in the GIF"))
+
+
+# A colour table of 2^(size + 1) entries, its size field the low bits of `flags`.
+fn read_colour_table(reader: @&BlockReader, flags: u8) -> Result<Vec<Rgba>, ImageError>
+    let entries: i64 = 2 << ((flags & TABLE_SIZE_MASK) as i64)
+    let data: [u8] = reader.take(entries * COLOUR_BYTES)?
+    var table: Vec<Rgba> = vec_with_cap<Rgba>(entries)
+    for i in 0..entries
+        let at: i64 = i * COLOUR_BYTES
+        if not table.push(Rgba { r: data[at], g: data[at + 1], b: data[at + 2], a: OPAQUE })
+            return Err(ImageError.OutOfMemory)
+    Ok(table)
+
+
+# The colour table an image uses: its local table, else the global one.
+# MissingChunk when it has neither.
+fn active_table(local: @Vec<Rgba>, global: @Vec<Rgba>) -> Result<[Rgba], ImageError>
+    if not local.is_empty()
+        return Ok(local[0..local.len()])
+    if not global.is_empty()
+        return Ok(global[0..global.len()])
+    Err(ImageError.MissingChunk("no colour table for a GIF image"))
+
+
+# A Graphic Control Extension's one sub-block. BadHeader when it is not
+# four bytes long.
+fn parse_graphic_control(data: [u8]) -> Result<GraphicControl, ImageError>
+    if data.len != GRAPHIC_CONTROL_LEN
+        return Err(ImageError.BadHeader)
+    let packed: u8 = data[0]
+    let disposal: Disposal = match (packed >> DISPOSAL_SHIFT) & DISPOSAL_MASK
+        2 => Disposal.Background
+        3 => Disposal.Previous
+        _ => Disposal.Keep
+    let transparent: Option<u8> = if (packed & TRANSPARENT_FLAG) != 0 then Some(data[3]) else None
+    Ok(GraphicControl {
+        disposal: disposal,
+        delay_ms: le_u16(data, 1) * MS_PER_CENTISECOND,
+        transparent: transparent,
+    })
+
+
+fn looping_of(count: i64) -> Looping
+    if count == 0 then Looping.Forever else Looping.Times(count)
+
+
+# The image row that the `stored`th row of an interlaced image `height` rows
+# high belongs on.
+fn interlaced_row(stored: i64, height: i64) -> i64
+    var left: i64 = stored
+    for pass in INTERLACED
+        let after_first: i64 = height - pass.first - 1
+        let rows: i64 = if after_first < 0 then 0 else after_first / pass.step + 1
+        if left < rows
+            return pass.first + left * pass.step
+        left -= rows
+    stored
+
+
+fn min_i64(a: i64, b: i64) -> i64
+    if a < b then a else b
+
