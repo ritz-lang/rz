@@ -91,7 +91,7 @@ GATES: dict[str, tuple[tuple[str, ...], str]] = {
     # compiler's test sweep has no excuse (NEVER_EXCUSED["test"]).
     "parity": (("ritz1_bootstrap", "ritz1"),
                "an rz project id whose tests pass under ritz0 "
-               "(`rz test --all --compiler ritz1_bootstrap`)"),
+               "(`rz test --all --compiler ritz1`)"),
     # AGAST #4669: a ritz0-only test whose program ritz0 refuses and ritz1
     # does not refuse at the same line (tools/refusal_parity.py, run by the
     # "ritz0 unit tests" step).  ritz1 only: the replay compiles with it.

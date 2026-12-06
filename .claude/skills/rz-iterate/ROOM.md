@@ -71,9 +71,10 @@ vouches that the subsystems you changed pass **in full** on that commit.
    say why in your REAP's one line.
 
    **Packages and the OS under ritz1, not ritz0** (#5656). A diff that
-   does not touch the language (`projects/ritz/{ritz0,ritz1,grammars,
-   runtime,ritzlib}/`) plans `pkg:<p>`: its build and tests under
-   ritz1_bootstrap. A diff that does plans `parity:<p>`, all three
+   does not touch the language (leaves ritz1's build closure as it was:
+   `python3 projects/ritz/tools/compiler_closure.py origin/main` exits 0,
+   the gate's own rule, #5903) plans `pkg:<p>`: its build and tests under
+   ritz1, the compiler the gate tests every package with. A diff that does plans `parity:<p>`, all three
    compilers. Boot tests you run by hand (`test_prism_boot.sh`, harland's
    `test_*_boot.sh`) and `build_os.sh` default to the ritz1_bootstrap
    image; give them `COMPILER=ritz0` (and `build_os.sh ritz0`) only when

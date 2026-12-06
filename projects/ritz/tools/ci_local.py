@@ -149,6 +149,17 @@ no change under <inputs> (base <sha7>)` and listed in the summary; otherwise
 the line says which path may reach it. The gate runner passes its base (a room's merge-base with origin/main,
 a train's BASE). No --diff-base, as on CI, runs everything.
 
+The compiler steps (AGAST #5903, COMPILER_STEPS: the ritz0 and ritz1 unit
+suites, the enum-layout and three-way differentials and `make matrix-full`)
+prove the compilers, which a
+change that leaves ritz1's build closure byte-identical cannot move.
+`--compiler-gate auto` with a `--diff-base` asks tools/compiler_closure.py
+and, when the closure key at HEAD equals the base's, skips them, printing
+both keys and a `SKIPPED <step>` line each.  ritz1's build, the package
+sweeps under ritz1, ritzlib's tests, the OS image and its boots still run.
+`run` keeps them; it is the default (COMPILER_GATE_DEFAULT) until every
+package is tested under ritz1 (AGAST #5899).
+
 The boots also run as one pool (AGAST #5063): each writes its own KEEP_WORK
 directory under the boot-logs root, and tools/boot_pool.py sizes the width
 from /dev/kvm, the CPU count and the cgroup's memory headroom (width 1
@@ -195,6 +206,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boot_pool
+import compiler_closure
 import compiler_scope
 import likely_tests
 import ritz0_scope
@@ -239,6 +251,27 @@ DEFAULT_TIER = "train"
 # `if:` is main.yml's single declaration of the tier; ci_local reads it rather
 # than restating the step names.
 RELEASE_MARKER = "github.ref_type == 'tag'"
+
+# The compiler steps (AGAST #5903): what proves ritz0, ritz1_bootstrap and
+# ritz1 themselves.  A gate that knows its base runs them only when a change
+# moves ritz1's build closure (tools/compiler_closure.py); ritz1's build,
+# the package sweeps under ritz1, ritzlib's tests, the OS image and its
+# boots run every time.  The workflow's exact names: a test pins each to a
+# bootstrap step.
+COMPILER_STEPS = (
+    "ritz0 unit tests",
+    "ritz1 unit suites",
+    "Enum layout differential (ritz0 vs ritz1)",
+    "Bootstrap chain + regression matrix",
+    "Differential corpus regression (ritz0 vs ritz1_bootstrap vs self-hosted)",
+)
+
+# `--compiler-gate`: `auto` skips COMPILER_STEPS on an unchanged closure,
+# `run` keeps them (run-gate.sh passes it for RZ_GATE_COMPILER=1).  The
+# default is the one switch: `run` until the gate tests every package under
+# ritz1 (AGAST #5899) on main as well as on a train.
+COMPILER_GATE_MODES = ("auto", "run")
+COMPILER_GATE_DEFAULT = "run"
 
 # A step's exit code for "a toolchain binary is missing" -- rz's and
 # build.py's EXIT_SETUP (AGAST #2141).
@@ -791,6 +824,39 @@ def scope_os_compiler(steps: list[Step], diff_base: str | None) -> list[str]:
         s.env.setdefault(OS_COMPILER_ENV, COMPILER_CHANGE_OS_COMPILER)
     return [f"build-all: the OS image and its boots under "
             f"{COMPILER_CHANGE_OS_COMPILER}, not {DEFAULT_OS_COMPILER} ({why})"]
+
+
+def scope_compiler_steps(steps: list[Step], diff_base: str | None, mode: str,
+                         skip: list[str], reach: dict[str, list[str]]
+                         ) -> tuple[list[str], list[str]]:
+    """(COMPILER_STEPS to leave out, lines to print) for this gate.
+
+    Only `auto` with a base asks tools/compiler_closure.py, and only when a
+    compiler step would otherwise run; an unchanged closure leaves out every
+    such step, each with a SKIPPED line under the verdict, which names both
+    keys.  Anything else leaves them all in.
+
+    `reach` is tools/ritz0_scope.py's measure, per step it scopes, of the
+    changed paths that may reach it.  Those steps also read package trees
+    outside projects/ritz (harland, indium, ...), which the closure does
+    not cover, so a change there that reaches one keeps it."""
+    names = [s.name for s in steps if s.name in COMPILER_STEPS and s.name not in skip]
+    if mode != "auto" or not diff_base or not names:
+        return [], []
+    decision = compiler_closure.decide(REPO_ROOT, diff_base)
+    if decision.changed:
+        return [], decision.lines
+    out, lines = [], list(decision.lines)
+    for n in names:
+        outside = [p for p in reach.get(n, []) if not p.startswith(f"{compiler_closure.RITZ}/")]
+        if outside:
+            lines.append(f"running {n}: {outside[0]} is outside the compiler closure "
+                         "and may reach it (tools/ritz0_scope.py)")
+            continue
+        out.append(n)
+        lines.append(f"SKIPPED {n}: the compiler closure is unchanged "
+                     "(tools/compiler_closure.py)")
+    return out, lines
 
 
 def plan_boot_order(steps: list[Step], boot_names: set[str], *,
@@ -1485,6 +1551,12 @@ def main(argv: list[str] | None = None) -> int:
                         "harland boot step when no change can reach the OS, "
                         "ritzlib or a compiler "
                         "(tools/ritz0_scope.py; AGAST #4027, #4206, #5060)")
+    p.add_argument("--compiler-gate", choices=COMPILER_GATE_MODES,
+                   default=COMPILER_GATE_DEFAULT,
+                   help="'auto': with --diff-base, skip the compiler steps when "
+                        "ritz1's build closure is unchanged "
+                        "(tools/compiler_closure.py, AGAST #5903); 'run': always "
+                        f"run them (default: {COMPILER_GATE_DEFAULT})")
     p.add_argument("--skip", action="append", default=[], metavar="STEP",
                    help="do not run the step with this exact name (repeatable); "
                         "an unknown name is an error")
@@ -1622,6 +1694,7 @@ def _run_selected(args, steps: list[Step], selected: list[str],
     # Only asked when the step would otherwise run; any doubt means run.
     scoped_out: list[str] = []
     boots_likely = False  # G8: --diff-base says a boot could break
+    reach: dict[str, list[str]] = {}
     if args.diff_base:
         names = {s.name for s in chosen if s.name not in args.skip}
         for step in ritz0_scope.STEPS:
@@ -1631,6 +1704,7 @@ def _run_selected(args, steps: list[Step], selected: list[str],
             print("\n".join(decision.lines), flush=True)
             if decision.skip:
                 scoped_out.append(step.name)
+            reach[step.name] = decision.reach
         # AGAST #5060: the harland boots are one group, judged by one read
         # set (the OS, ritzlib, a compiler).  Skip all of them together only
         # when nothing since the base can reach it.
@@ -1646,6 +1720,12 @@ def _run_selected(args, steps: list[Step], selected: list[str],
                 # The read set is reachable: a boot may be the thing this
                 # change breaks, so run the boots first (AGAST #5064).
                 boots_likely = True
+    closure_out, lines = scope_compiler_steps(chosen, args.diff_base,
+                                              args.compiler_gate,
+                                              args.skip + scoped_out, reach)
+    if lines:
+        print("\n".join(lines), flush=True)
+    scoped_out.extend(closure_out)
     for line in scope_os_compiler(chosen, args.diff_base):
         print(line, flush=True)
     plan_skip = args.skip + scoped_out

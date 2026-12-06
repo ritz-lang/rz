@@ -105,13 +105,18 @@ eq "$(targets)" "smoke doc-examples tools-ratchets build-all-ritz1" "a language 
 change projects/ritz/docs/TESTING.md >/dev/null
 eq "$(targets)" "smoke doc-examples tools-ratchets" "other ritz docs do not"
 # AGAST #5656: ritz0 and ritz1 are at parity, so a diff that does not touch
-# the language (the compilers, the grammars, the runtime, ritzlib) builds and
-# tests a package under ritz1_bootstrap alone: pkg:.  A diff that does gets
-# parity:, the package under all three compilers (#4777, #4917).
+# the language builds and tests a package under ritz1 alone: pkg:.
+# A diff that does gets parity:, the package under all three compilers
+# (#4777, #4917).  "Touches the language" is the gate's own rule (#5903):
+# the diff moves ritz1's build closure (tools/compiler_closure.py: the
+# compilers, the grammar, the runtime, the ritzlib modules ritz1 imports).
+mkdir -p projects/ritz/ritz1/src
+printf 'import ritzlib.v\n' > projects/ritz/ritz1/src/main.ritz
+git add -A; git commit -qm "ritz1 imports ritzlib.v"
 change projects/harland/netstack/src/arp.ritz >/dev/null
 pk="$(bash "$SP" plan | grep '^pkg:harland	')"
-has "$pk" "\./rz build harland --compiler ritz1_bootstrap" "a package builds under ritz1_bootstrap"
-has "$pk" "\./rz test harland --compiler ritz1_bootstrap" "and runs its tests under ritz1_bootstrap"
+has "$pk" "\./rz build harland --compiler ritz1 " "a package builds under ritz1"
+has "$pk" "\./rz test harland --compiler ritz1 " "and runs its tests under ritz1"
 eq "$(bash "$SP" plan | grep -c 'ritz0')" 0 "a package-only diff names no ritz0 command"
 for lang in projects/ritz/ritz0/x.py projects/ritz/ritz1/src/m.ritz projects/ritz/grammars/g.grammar \
             projects/ritz/runtime/r.c projects/ritz/ritzlib/v.ritz; do
@@ -125,36 +130,41 @@ mark="$(git rev-parse HEAD)"
 change projects/indium/src/i.ritz >/dev/null
 eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap pkg:indium" "a pure indium diff plans pkg:indium"
 eq "$(bash "$SP" plan | grep -c 'ritz0')" 0 "and names no ritz0 command"
+eq "$(RZ_GATE_COMPILER=1 targets | grep -o 'parity:indium')" "parity:indium" "RZ_GATE_COMPILER=1 plans parity: whatever the diff"
+git reset -q --hard "$mark"
+change projects/ritz/ritzlib/net.ritz projects/indium/src/i.ritz >/dev/null
+has "$(targets)" " pkg:indium( |$)" "a ritzlib module ritz1 does not import leaves the closure alone: pkg:"
+has "$(targets)" "ritzlib-ritz1" "and still runs ritzlib's own tests under ritz1"
 has "$(bash "$SP" plan +parity:indium)" "^parity:indium	" "a room may still add parity: as an extra"
 git reset -q --hard "$mark"   # keep later ranges ($toml^..HEAD) as they were
 # Run the commands against stubs: rz logs its args (and fails a ritz1 build),
 # known_failures.py excuses harland under ritz1 only.
 mkdir -p "$T/stub/projects/ritz/tools"
-printf '#!/usr/bin/env bash\necho "$*" >> rz.log\n[[ "$*" != "build harland --compiler ritz1_bootstrap" ]]\n' > "$T/stub/rz"
+printf '#!/usr/bin/env bash\necho "$*" >> rz.log\n[[ "$*" != "build harland --compiler ritz1" ]]\n' > "$T/stub/rz"
 chmod +x "$T/stub/rz"
 printf 'print("")\n' > "$T/stub/projects/ritz/tools/known_failures.py"
 (cd "$T/stub" && bash -c "$(cut -f2 <<<"$pk")" >out.log 2>&1); rc=$?
-eq "$(paste -sd'|' "$T/stub/rz.log")" "build harland --compiler ritz1_bootstrap|test harland --compiler ritz1_bootstrap" \
-    "pkg: builds and tests under ritz1_bootstrap alone, in full"
+eq "$(paste -sd'|' "$T/stub/rz.log")" "build harland --compiler ritz1|test harland --compiler ritz1" \
+    "pkg: builds and tests under ritz1 alone, in full"
 eq "$rc" 1 "a failed build fails the target"
-printf '#!/usr/bin/env bash\necho "$*" >> rz.log\n[[ "$*" != "test harland --compiler ritz1_bootstrap" ]]\n' > "$T/stub/rz"
+printf '#!/usr/bin/env bash\necho "$*" >> rz.log\n[[ "$*" != "test harland --compiler ritz1" ]]\n' > "$T/stub/rz"
 : > "$T/stub/rz.log"
 (cd "$T/stub" && bash -c "$(cut -f2 <<<"$pk")" >out.log 2>&1); rc=$?
 eq "$rc" 1 "failing tests fail the target"
-# A known-failures/ entry naming ritz1_bootstrap excuses what it names, as
-# `rz build --all` and `rz test --all --compiler ritz1_bootstrap` excuse it:
+# A known-failures/ entry naming ritz1 excuses what it names, as
+# `rz build --all` and `rz test --all --compiler ritz1` excuse it:
 # a `build` entry the build and the tests, a `parity` entry the tests.
 printf '#!/usr/bin/env bash\necho "$*" >> rz.log\n' > "$T/stub/rz"
 for g in build parity; do
-    printf 'import sys\nif sys.argv[-3:] == ["%s", "--compiler", "ritz1_bootstrap"]:\n    print("harland\\tAGAST #1: stub")\n' "$g" \
+    printf 'import sys\nif sys.argv[-3:] == ["%s", "--compiler", "ritz1"]:\n    print("harland\\tAGAST #1: stub")\n' "$g" \
         > "$T/stub/projects/ritz/tools/known_failures.py"
     : > "$T/stub/rz.log"
     (cd "$T/stub" && bash -c "$(cut -f2 <<<"$pk")" >out.log 2>&1); rc=$?
-    eq "$rc" 0 "a ritz1_bootstrap \`$g\` entry excuses the package"
+    eq "$rc" 0 "a ritz1 \`$g\` entry excuses the package"
     eq "$(grep -c -- '^test harland' "$T/stub/rz.log")" 0 "and its tests do not run ($g)"
     has "$(cat "$T/stub/out.log")" "excused by known-failures/" "and it says so ($g)"
 done
-eq "$(paste -sd'|' "$T/stub/rz.log")" "build harland --compiler ritz1_bootstrap" "a parity entry still builds the package"
+eq "$(paste -sd'|' "$T/stub/rz.log")" "build harland --compiler ritz1" "a parity entry still builds the package"
 # parity: is the three-compiler sweep: each build in full, an excused
 # compiler skipped, then the tests under ritz1 and ritz1_bootstrap.
 pp="$(bash "$SP" plan +parity:harland | grep '^parity:harland	')"
@@ -196,7 +206,7 @@ mark="$(git rev-parse HEAD)"
 change projects/ritz/tools/ritzgen/ritz.toml projects/ritz/tools/crc32-gen/ritz.toml >/dev/null
 change projects/ritz/tools/ritzgen/src/main.ritz >/dev/null
 eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap tools-unit pkg:ritz/tools/ritzgen" "a tools/ member's source plans its package"
-has "$(bash "$SP" plan | grep '^pkg:ritz/tools/ritzgen	')" "\./rz test ritz/tools/ritzgen --compiler ritz1_bootstrap" "and tests it under its path id"
+has "$(bash "$SP" plan | grep '^pkg:ritz/tools/ritzgen	')" "\./rz test ritz/tools/ritzgen --compiler ritz1 " "and tests it under its path id"
 change projects/ritz/tools/ritzgen/test/test_peg.ritz projects/ritz/tools/crc32-gen/src/m.ritz >/dev/null
 eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap tools-unit pkg:ritz/tools/crc32-gen pkg:ritz/tools/ritzgen" "any tools/ member, not ritzgen by name"
 change projects/ritz/tools/smoke.py >/dev/null

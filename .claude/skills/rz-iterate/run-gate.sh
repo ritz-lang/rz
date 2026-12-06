@@ -377,6 +377,15 @@ fi
 # toolchain is still seeded first, #5072).  The classifier fails safe: any
 # doubt, no base, or an unknown path keeps the full bootstrap.  Set
 # RZ_GATE_ALWAYS_BOOTSTRAP=1 to force it (recovery, and the delta baseline).
+#
+# The compiler steps (AGAST #5903): inside the bootstrap jobs, ci-local's
+# --compiler-gate auto skips the ritz0 and ritz1 suites, the matrix and the
+# differentials when ritz1's build closure at HEAD hashes the same as at the
+# base (tools/compiler_closure.py, the rule smoke-plan.sh and train.sh's
+# planning share).  RZ_GATE_COMPILER=1 is the full compiler gate whatever the
+# diff (a bug hunt, a language-standard change): the toolchain jobs and every
+# compiler step.  RZ_GATE_COMPILER=0 asks for auto; unset, ci-local's
+# default stands (COMPILER_GATE_DEFAULT).
 BASE="${RZ_GATE_BASE:-}"
 [[ -n "$BASE" ]] || BASE="$(git -C "$WT" merge-base origin/main HEAD 2>/dev/null)" || BASE=""
 BASE="$(git -C "$WT" rev-parse --verify --quiet "${BASE:-none}^{commit}" 2>/dev/null)" || BASE=""
@@ -398,7 +407,10 @@ COMPILER_JOBS="--job build-all --job test-all --job tools-tests"
 TOOLCHAIN_JOBS="$COMPILER_JOBS --job toolchain --job compiler-suites --job selfhosted-build --job selfhosted-test --job selfhosted-os"
 TOOLCHAIN_KEY=""
 TOOLCHAIN_CACHE=""
-if [[ -z "${RZ_GATE_CMD:-}" && -f "$WT/projects/ritz/tools/toolchain_gate.py" ]]; then
+# RZ_GATE_COMPILER=1 builds it here whatever is published: a forced compiler
+# gate proves this commit's bootstrap, not a recorded one.
+if [[ -z "${RZ_GATE_CMD:-}" && "${RZ_GATE_COMPILER:-}" != 1 \
+        && -f "$WT/projects/ritz/tools/toolchain_gate.py" ]]; then
     # AGAST #5073.  Prefer the artifact for this commit's ritz0-seeded key
     # (the #5072 cache-hit path).  Only if that is not published does the
     # default seed come in: the newest published toolchain, whose key this
@@ -458,7 +470,7 @@ COMPILER_NOTE=""
 if [[ "$TOOLCHAIN_FETCH" = 1 ]]; then
     COMPILER_SCOPE="fetch"
 elif [[ -z "${RZ_GATE_CMD:-}" && -n "$BASE" \
-        && "${RZ_GATE_ALWAYS_BOOTSTRAP:-0}" != 1 \
+        && "${RZ_GATE_ALWAYS_BOOTSTRAP:-0}" != 1 && "${RZ_GATE_COMPILER:-}" != 1 \
         && -f "$WT/projects/ritz/tools/compiler_scope.py" ]]; then
     if COMPILER_NOTE="$(python3 "$WT/projects/ritz/tools/compiler_scope.py" "$BASE" 2>&1)"; then
         COMPILER_SCOPE="userland"
@@ -466,9 +478,14 @@ elif [[ -z "${RZ_GATE_CMD:-}" && -n "$BASE" \
     else
         COMPILER_SCOPE="changed"
     fi
-elif [[ "${RZ_GATE_ALWAYS_BOOTSTRAP:-0}" = 1 ]]; then
+elif [[ "${RZ_GATE_ALWAYS_BOOTSTRAP:-0}" = 1 || "${RZ_GATE_COMPILER:-}" = 1 ]]; then
     COMPILER_SCOPE="forced"
 fi
+COMPILER_GATE=""
+case "${RZ_GATE_COMPILER:-}" in
+    1) COMPILER_GATE="--compiler-gate run" ;;
+    0) COMPILER_GATE="--compiler-gate auto" ;;
+esac
 # The seed runs after the wipes below and before make: the checkout's
 # sources are its own, only the compiled bytes come from the artifact.
 SEED=""
@@ -481,7 +498,7 @@ fi
 # train gated only userland jobs and the gate died before its first step.
 SKIP_SMOKE="--skip Smoke"
 [[ "$TOOLCHAIN_JOBS" == *"--job toolchain"* ]] || SKIP_SMOKE=""
-CMD="${RZ_GATE_CMD:-rm -rf projects/ritz/.regression projects/ritz/ritz1/build && ${SEED}make -C projects/ritz smoke && make -C projects/ritz ci-local ARGS=\"--fail-fast --parallel ${SKIP_SMOKE:+$SKIP_SMOKE }${BASE:+--diff-base $BASE }${TOOLCHAIN_JOBS}\"}"
+CMD="${RZ_GATE_CMD:-rm -rf projects/ritz/.regression projects/ritz/ritz1/build && ${SEED}make -C projects/ritz smoke && make -C projects/ritz ci-local ARGS=\"--fail-fast --parallel ${SKIP_SMOKE:+$SKIP_SMOKE }${BASE:+--diff-base $BASE }${COMPILER_GATE:+$COMPILER_GATE }${TOOLCHAIN_JOBS}\"}"
 UNIT="ritz-gate-$NAME"
 TREE="$GATES/.trees/$UNIT"
 # The gate's own exec-able TMPDIR, beside its checkout (AGAST #3704).

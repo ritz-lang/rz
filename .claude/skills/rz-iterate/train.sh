@@ -111,6 +111,14 @@
 # .train-waiting; stops a remote SPEC gate and deletes its ref: CANCELLED
 # lines), and promotes train k+1.  The 8-car cap is per gate, not per land.
 #
+# Compiler trains (AGAST #5903): a car whose own diff moves ritz1's build
+# closure (tools/compiler_closure.py, the rule the gate skips its compiler
+# steps by) makes its whole train pay for the compiler gate.  So `build`
+# boards the other cars first, in queue order, then the compiler cars, in
+# queue order, from a new train on their tail: its TRAIN line ends
+# ` compiler` and its state holds KIND=compiler.  RZ_GATE_COMPILER=1 makes
+# every car a compiler car.
+#
 # `build` prints one line per item, then a summary per train:
 #   APPLIED  <branch> <sha12> as <new12>   (cherry-picked; same patch.  Also
 #                                          a car its room rebased cleanly
@@ -334,6 +342,9 @@ field() { sed -n "s/^$1=//p" "$2"; }
 # build (enq) and land (car: gate span and push).  A recording failure is a
 # warning, never a build or (after main moves) a land failure.
 LAT="$HERE/latency.sh"
+# The compiler-closure rule the gate and smoke-plan.sh share (AGAST #5903),
+# from this script's tree, judging $MAIN_WT's commits.
+CLOSURE="$(cd "$HERE/../../.." && pwd -P)/projects/ritz/tools/compiler_closure.py"
 LATLOG="${RZ_LATENCY_LOG:-$GATES/latency.tsv}"
 lat_span() { bash "$LAT" span "$1" 2>/dev/null || echo "- -"; }
 lat_rec() { bash "$LAT" "$@" >/dev/null 2>&1 || echo "warning: latency record failed: $*" >&2; }
@@ -770,12 +781,21 @@ start_train() {
     g reset -q --hard
     g checkout -q --detach "$2"
     printf 'BASE=%s\nBUILT=%s\n' "$2" "$(date +%s)" > "$(state)"
-    TBASE="$2"; n=0; picked=0; k=$((k + 1)); slots+=("$1")
+    TBASE="$2"; TKIND=""; n=0; picked=0; k=$((k + 1)); slots+=("$1")
+}
+
+# moves_closure <commit>: whether the car moves ritz1's build closure (its
+# own diff, <commit>^..<commit>).  A missing tool or any failure says yes,
+# as the gate's would.
+moves_closure() {
+    [[ -f "$CLOSURE" ]] || return 0
+    ! python3 "$CLOSURE" --repo "$MAIN_WT" --tip "$1" "$1^" >/dev/null 2>&1
 }
 
 # finish_train: the summary.  A later train nothing boarded is dropped.
+# A compiler train (a car that moves the closure, AGAST #5903) says so last.
 finish_train() {
-    local st need=needed; st="$(state)"
+    local st need=needed kind=""; st="$(state)"
     # Every train with a car needs a full gate (AGAST #4580 item 9: rooms
     # REAP on a subsystem smoke check, so a KEPT car's room may never have
     # run the full gate; main never moves without one).  A room's own full
@@ -783,7 +803,8 @@ finish_train() {
     # pass its log to `land`.  Only a train with no car is not-needed.
     [[ $n -eq 0 ]] && need=not-needed
     printf 'TIP=%s\nGATE=%s\n' "$(g rev-parse HEAD)" "$need" >> "$st"
-    echo "TRAIN $k base=${TBASE:0:12} tip=$(g rev-parse --short=12 HEAD) n=$n gate=$need"
+    if [[ "$TKIND" == compiler ]]; then kind=" compiler"; echo "KIND=compiler" >> "$st"; fi
+    echo "TRAIN $k base=${TBASE:0:12} tip=$(g rev-parse --short=12 HEAD) n=$n gate=$need$kind"
     if [[ $n -eq 0 && $k -gt 1 ]]; then
         rm -f "$st"; unset 'slots[-1]'; echo "         (empty: dropped)"
     else
@@ -904,6 +925,17 @@ build_on() {
         fi
         items+=("$branch:$full")
     done
+    # Compiler cars ride their own trains (AGAST #5903): one car that moves
+    # ritz1's build closure makes its whole gate run the compiler steps, so
+    # the cars that do not board first, in queue order, and the compiler
+    # cars after them, in queue order, from a new train.
+    local user=() comp=()
+    local -A compiler=()
+    for item in ${items[@]+"${items[@]}"}; do
+        full="${item#*:}"; full="${full%%:*}"
+        if moves_closure "$full"; then compiler[$item]=1; comp+=("$item"); else user+=("$item"); fi
+    done
+    items=(${user[@]+"${user[@]}"} ${comp[@]+"${comp[@]}"})
     local old=() s base i
     mapfile -t old < <(queue)
     slots=(); k=0
@@ -977,10 +1009,13 @@ build_on() {
             fi
             pick="${left[0]}"
         fi
-        if [[ $n -ge $MAX ]]; then
+        local car_kind=""
+        [[ -z "${compiler[$item]:-}" ]] || car_kind=compiler
+        if [[ $n -ge $MAX || ( $n -gt 0 && "$car_kind" != "$TKIND" ) ]]; then
             finish_train
             start_train "$(free_slot)" "$(g rev-parse HEAD)"
         fi
+        TKIND="$car_kind"
         parent="$(g rev-parse "$pick^")"
         if [[ "$parent" == "$(g rev-parse HEAD)" && -z "$reaped" ]]; then
             # On the tail already: keep its SHA, so a room's full gate of it
