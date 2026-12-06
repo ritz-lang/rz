@@ -299,6 +299,10 @@ A workspace becomes an `iris.core` box tree whose leaves are client surfaces.
 surface) and are computed by `iris.core.layout`, so the tests in
 `test_wm_layout.ritz` stay as they are and act as the regression gate.
 
+Apps as Iris components in their own processes, floating windows and the
+WM's chrome are prism-wm's design:
+[WM_COMPONENTS.md](../../prism/docs/WM_COMPONENTS.md).
+
 ## 6. Rendering
 
 ### 6.1 Retained tree, diff by key
