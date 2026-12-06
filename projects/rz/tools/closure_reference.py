@@ -59,8 +59,10 @@ def main(argv: list[str]) -> int:
     corpus = json.loads(Path(argv[0]).read_text().replace("<ROOT>", argv[1]))
     shapes = corpus["shapes"]
     queries = [dict(shapes[i], entry=entry) for i, entry in corpus["queries"][part::parts]]
+    # One query per task: a few queries (deckard's main) take ~3 s alone, and
+    # batching others behind them on one worker sets the part's wall time.
     with ProcessPoolExecutor(WORKERS) as pool:
-        answers = list(pool.map(answer, queries, chunksize=4))
+        answers = list(pool.map(answer, queries, chunksize=1))
     print(json.dumps([{"query": q, "answer": a} for q, a in zip(queries, answers)]))
     return 0
 
