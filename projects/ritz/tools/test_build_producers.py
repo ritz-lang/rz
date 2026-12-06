@@ -515,15 +515,15 @@ def _pic_bin(build, tmp_path: Path, *, pic: bool, script: bool, target="x86_64-n
 
 
 def test_link_hosted_runs_rld_hosted(build, fakes, tmp_path):
-    """The runtime object first, the objects, then the archives (rld
-    resolves them as a group). -march, -O, -g and -flto don't change the
-    file, and rld takes none of them."""
+    """--gc-sections, then the runtime object, the objects and the archives
+    (rld resolves them as a group). -march, -O, -g and -flto don't change
+    the file, and rld takes none of them."""
     rt, a, b, lib = (tmp_path / n for n in ("rt.o", "a.o", "b.o", "libp.a"))
     out = tmp_path / "prog"
     profile = {"opt_level": 2, "debug": True, "lto": True}
     assert build.link_hosted(out, rt, [a, b], profile, archives=[lib])
     (call,) = fakes.calls("rld")
-    assert call["args"] == ["--hosted", "-o", str(out), str(rt), str(a), str(b), str(lib)]
+    assert call["args"] == ["--hosted", "--gc-sections", "-o", str(out), str(rt), str(a), str(b), str(lib)]
     assert fakes.calls("clang") == []
 
 
