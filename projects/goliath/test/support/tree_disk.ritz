@@ -1,15 +1,15 @@
 # A device for the tree and its groups: nodes, flushes and committed roots
 # on the simulated device, and a space map that reuses blocks at once.
 #
-# TreeDisk keeps nodes at block NODE_AREA and up, and commits a root by
+# TreeDisk keeps nodes and file records at block NODE_AREA and up, and commits a root by
 # writing an uberblock, hashed like the real one, to the ring slot of its
 # group. `newest_root` is the mount rule in small: the verified uberblock
 # with the highest group. Every write, flush and commit is logged in order,
 # so a test can check the commit sequence.
 #
-# TableSpace hands out node-sized runs and takes the most recently released
-# first, so a block freed too early is overwritten at the next sync and the
-# tree that still needed it fails its hash.
+# TableSpace hands out runs of any size and takes the most recently released
+# run of the size asked for first, so a block freed too early is overwritten
+# at the next sync and the tree or file that still needed it fails its hash.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -23,7 +23,7 @@ import goliath.uberblock {
 }
 import goliath.tree { NodeStore, StoreError, NODE_BLOCKS }
 import goliath.tree_block { VerifiedNode }
-import goliath.txg { Space, RootSink, Committed }
+import goliath.txg { Space, RootSink, RecordStore, Committed }
 import test.support.sim_device { SimDevice, sim_new }
 
 pub const RING_BASE: i64 = 69632
@@ -35,6 +35,7 @@ const SECTORS_PER_BLOCK: i64 = BLOCK_SIZE / SECTOR_SIZE
 # What the device was asked to do, in order.
 pub enum DiskEvent
     NodeWrite
+    RecordWrite
     Flush
     Commit(u64)
 
@@ -71,6 +72,20 @@ impl NodeStore for TreeDisk
 
     fn keep_node(self: @&TreeDisk, node: VerifiedNode)
         pass
+
+impl RecordStore for TreeDisk
+    fn read_blocks(self: @&TreeDisk, at: Laddr, into: [u8]) -> Result<(), StoreError>
+        let lba: i64 = lba_of(@self.dev, at, into.len)?
+        match self.dev.read(lba, into)
+            Ok(_) => Ok(())
+            Err(_) => Err(StoreError.Io)
+
+    fn write_blocks(self: @&TreeDisk, at: Laddr, from: [u8]) -> Result<(), StoreError>
+        let lba: i64 = lba_of(@self.dev, at, from.len)?
+        self.log.push(DiskEvent.RecordWrite)
+        match self.dev.write(lba, from)
+            Ok(_) => Ok(())
+            Err(_) => Err(StoreError.Io)
 
 impl RootSink for TreeDisk
     fn flush(self: @&TreeDisk) -> Result<(), StoreError>
@@ -156,24 +171,33 @@ pub fn newest_root(disk: @&TreeDisk) -> Option<Committed>
                     pass
     best
 
-# Node-sized runs from NODE_AREA up to `end`, the last released first.
+struct Run
+    at: u64
+    blocks: u64
+
+# Runs from NODE_AREA up to `end`, the last released of the size first.
 pub struct TableSpace
     next: u64
     end: u64
-    free: Vec<u64>
-    released: Vec<u64>         # every release, in order
+    free: Vec<Run>
+    released: Vec<u64>         # the first block of every release, in order
 
 pub fn table_space(end: u64) -> TableSpace
-    TableSpace { next: NODE_AREA, end: end, free: vec_new<u64>(), released: vec_new<u64>() }
+    table_space_from(NODE_AREA, end)
 
 # A space map for a volume opened again: blocks below `next` are in use.
 pub fn table_space_from(next: u64, end: u64) -> TableSpace
-    TableSpace { next: next, end: end, free: vec_new<u64>(), released: vec_new<u64>() }
+    TableSpace { next: next, end: end, free: vec_new<Run>(), released: vec_new<u64>() }
 
 impl Space for TableSpace
     fn alloc(self: @&TableSpace, blocks: u64) -> Option<Laddr>
-        if self.free.len() > 0
-            return Some(Laddr { block: self.free.pop() })
+        var i: i64 = self.free.len() - 1
+        while i >= 0
+            let run: Run = self.free[i]
+            if run.blocks == blocks
+                self.free.remove_at(i)
+                return Some(Laddr { block: run.at })
+            i -= 1
         if self.next + blocks > self.end
             return None
         let at: u64 = self.next
@@ -181,7 +205,7 @@ impl Space for TableSpace
         Some(Laddr { block: at })
 
     fn release(self: @&TableSpace, at: Laddr, blocks: u64)
-        self.free.push(at.block)
+        self.free.push(Run { at: at.block, blocks: blocks })
         self.released.push(at.block)
 
 # The block past the last node the disk can hold.
