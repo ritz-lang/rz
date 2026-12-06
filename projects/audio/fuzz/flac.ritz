@@ -1,0 +1,71 @@
+# fuzz/flac.ritz - the FLAC decoder and the resampler against arbitrary bytes.
+#
+# A FLAC file is untrusted input: any bytes must answer Ok or Err, never a
+# crash, an overflow stop, an overread or a hang. A stream that opens and
+# decodes in full must hand out exactly the frames its STREAMINFO declares,
+# seek anywhere in range and read the same frames from there, and convert
+# to the output format at the length the rate ratio gives.
+
+import ritzlib.gvec { Vec }
+
+import audio.convert { decode_to_output }
+import audio.decoder { AudioFormat, Decoder }
+import audio.flac { FlacDecoder }
+import audio.resample { OUTPUT_CHANNELS, OUTPUT_RATE }
+
+# A seek-and-read pass reads this many samples a time: small, so the read
+# loop and its frame boundaries are exercised.
+const READ_SAMPLES: i64 = 7
+
+# What a read to the end found.
+enum Outcome
+    Exact                       # Ok(0) after exactly the samples expected
+    Refused                     # an Err: corrupt input, a fair answer
+    Wrong                       # the wrong number of samples
+
+
+[[fuzz]]
+fn fuzz_flac(input: [u8]) -> i32
+    var dec: FlacDecoder = match FlacDecoder.new(input)
+        Ok(d) => d
+        Err(_) => return 0
+    let info: AudioFormat = dec.format()
+    let total: i64 = info.frames * info.channels
+    match read_to_end(@&dec, total)
+        Exact => pass
+        Refused => return 0
+        Wrong => return 1
+    let half: i64 = info.frames / 2
+    match dec.seek(half)
+        Ok(_) => pass
+        Err(_) => return 1
+    match read_to_end(@&dec, (info.frames - half) * info.channels)
+        Exact => pass
+        Refused => return 1
+        Wrong => return 1
+    match dec.seek(0)
+        Ok(_) => pass
+        Err(_) => return 1
+    let out: Vec<i16> = match decode_to_output(@&dec)
+        Ok(o) => o
+        Err(_) => return 1
+    let want_frames: i64 = (info.frames * OUTPUT_RATE + info.rate - 1) / info.rate
+    if out.len() != want_frames * OUTPUT_CHANNELS
+        return 1
+    0
+
+
+# Reads `dec` from its position to the end, which must come after exactly
+# `samples` samples.
+fn read_to_end(dec: @&FlacDecoder, samples: i64) -> Outcome
+    var buf: [READ_SAMPLES]i16 = [0; READ_SAMPLES]
+    var total: i64 = 0
+    loop
+        match dec.read(@buf)
+            Ok(n) =>
+                if n == 0
+                    return if total == samples then Outcome.Exact else Outcome.Wrong
+                total += n
+                if total > samples
+                    return Outcome.Wrong
+            Err(_) => return Outcome.Refused
