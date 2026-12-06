@@ -47,7 +47,7 @@ import syscall.errno { Errno, errno_result }
 import syscall.runtime.memory { USER_STACK_TOP, alloc_user_stack }
 import syscall.runtime.net { NETD_RESTARTS, net_service_exited, net_service_death, net_restart_backoff_ms }
 import net.ring1 { Respawn, net_netd_respawn }
-import syscall.runtime.argv { ArgvStatus, ArgvCapture, ArgsLayout, argv_capture, args_layout }
+import syscall.runtime.argv { ArgvStatus, ArgvCapture, ArgsLayout, EnvStatus, EnvCapture, argv_capture, args_layout, env_capture, env_reset }
 import proc.table {
     Proc, BLOCK_CHILD, PROC_CHILD_EXITED, PROC_CHILD_LIVE, proc_table_reset,
     proc_enter_init, proc_current, proc_current_pid, proc_current_slot,
@@ -169,6 +169,29 @@ fn spawn_capture_argv(argv: **u8, argc: i32) -> i64
         return argv_status_errno(cap.status)
     return cap.bytes
 
+# The errno env_capture's status maps to. A bad entry is Inval: the child
+# is not started with a partial environment.
+fn env_status_errno(s: EnvStatus) -> i64
+    match s
+        TooMany => Errno.TooBig as i64
+        TooBig => Errno.TooBig as i64
+        Fault => Errno.Fault as i64
+        Invalid => Errno.Inval as i64
+        BadEntry => Errno.Inval as i64
+        _ => 0
+
+# Capture the caller's extra environment before spawn_process switches page
+# tables. Returns the captured byte count, or a negative errno. envc 0
+# leaves the child with ENVIRON only.
+fn spawn_capture_env(envp: **u8, envc: i32) -> i64
+    let cap: EnvCapture = env_capture(envp, envc, uptr_check_read)
+    if cap.status != EnvStatus.Ok
+        klog("[spawn_args] env capture failed: ")
+        klog(cap.status.reason())
+        klog("\n")
+        return env_status_errno(cap.status)
+    return cap.bytes
+
 # Seed `caps` (a spawn's explicit handles) into child `child_pid`, in list
 # order, before the ambient capabilities it inherits. 0, or the errno with
 # nothing changed: Errno.Inval for a count past SPAWN_CAP_MAX, Errno.Srch
@@ -265,8 +288,8 @@ fn spawn_child_begin(parent_pid: u64, inherit_caps: bool, stdio: Option<SpawnStd
     slot as i64
 
 # Start `path` as a child of the running process, with argc/argv (argc 0:
-# an empty argv) and the kernel's environment (argv.ritz ENVIRON) in
-# _start's RDI/RSI/RDX. The child is runnable when this returns: its pid,
+# an empty argv) and the environment (argv.ritz ENVIRON, plus the last
+# env_capture) in _start's RDI/RSI/RDX. The child is runnable when this returns: its pid,
 # or a negative errno with nothing changed. A sys_spawn child inherits the
 # parent's ambient capabilities (`inherit_caps`); a kernel spawn does not.
 #
@@ -330,7 +353,7 @@ fn spawn_process(path_view: StrView, argc: i32, argv_bytes: i64, inherit_caps: b
         spawn_undo(slot, parent_pid)
         return Errno.NoMem as i64
 
-    # argv and the environment (ENVIRON, AGAST #4957) at the stack's top
+    # argv and the environment (ENVIRON plus the last capture) at the stack's top
     let args: ArgsLayout = args_layout(USER_STACK_TOP + PAGE_SIZE, argc, total_string_bytes)
     vmm_switch_pml4(parent_pml4)
 
@@ -353,6 +376,7 @@ fn spawn_process(path_view: StrView, argc: i32, argv_bytes: i64, inherit_caps: b
 pub fn process_spawn_program(path: StrView) -> Result<u64, Errno>
     if proc_current() == 0 as *Proc
         return Err(Errno.Srch)
+    env_reset()
     errno_result(spawn_process(path, 0, 0, false, PROC_BSP_CPU, true, None, spawn_caps_empty()))
 
 # process_spawn_program, homed on CPU `cpu` (SMP_USER.md §5): kernel-only
@@ -363,6 +387,7 @@ pub fn process_spawn_program(path: StrView) -> Result<u64, Errno>
 pub fn process_spawn_program_on(path: StrView, cpu: i32) -> Result<u64, Errno>
     if proc_current() == 0 as *Proc
         return Err(Errno.Srch)
+    env_reset()
     errno_result(spawn_process(path, 0, 0, false, cpu, true, None, spawn_caps_empty()))
 
 # process_spawn_program, held (AGAST #4877): the child is made, loaded and
@@ -375,6 +400,7 @@ pub fn process_spawn_program_on(path: StrView, cpu: i32) -> Result<u64, Errno>
 pub fn process_spawn_program_held(path: StrView) -> Result<u64, Errno>
     if proc_current() == 0 as *Proc
         return Err(Errno.Srch)
+    env_reset()
     errno_result(spawn_process(path, 0, 0, false, PROC_BSP_CPU, false, None, spawn_caps_empty()))
 
 # Start held child `pid` on CPU `cpu` (place_pinned's answer): its home is
@@ -487,6 +513,7 @@ fn wait_for_child(pid: u64, code: *i64) -> i32
 # sys_wait to collect the status; a negative exit code fails the spawn with
 # -1 instead, and the child is reaped here since no wait will come.
 fn spawn_and_block(path: StrView, argc: i32, argv_bytes: i64) -> i64
+    env_reset()
     let pid: i64 = spawn_process(path, argc, argv_bytes, true, PROC_BSP_CPU, true, Some(spawn_stdio_inherit()), spawn_caps_empty())
     if pid <= 0
         return pid
@@ -820,13 +847,14 @@ pub fn sys_spawn_args_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
 # the child's pid comes back at once, both run (#3629), and wait(pid)
 # collects its exit code.
 pub fn sys_spawn_bg_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
-    return spawn_bg_from_user(rdi, rsi, rdx, Some(spawn_stdio_inherit()), spawn_caps_empty(), true)
+    return spawn_bg_from_user(rdi, rsi, rdx, Some(spawn_stdio_inherit()), spawn_caps_empty(), true, 0 as **u8, 0)
 
 # spawn_bg's, spawn_io's and spawn_traced's body: path `rdi`, argv `rsi`,
 # argc `rdx` from the caller, the child's fds 0-2 under `stdio` and its
-# seed capabilities under `caps` (already copied in). A child not `start`ed
-# is held, PROC_NEW, for process_start_on.
-fn spawn_bg_from_user(rdi: u64, rsi: u64, rdx: u64, stdio: Option<SpawnStdio>, caps: SpawnCaps, start: bool) -> i64
+# seed capabilities under `caps` (already copied in). `envp`/`envc` are the
+# extra NAME=VALUE entries, copied once here; envc 0 leaves ENVIRON only.
+# A child not `start`ed is held, PROC_NEW, for process_start_on.
+fn spawn_bg_from_user(rdi: u64, rsi: u64, rdx: u64, stdio: Option<SpawnStdio>, caps: SpawnCaps, start: bool, envp: **u8, envc: i32) -> i64
     let path_result: i64 = uptr_validate_string(rdi as *u8, 4096)
     if path_result < 0
         return Errno.Fault as i64
@@ -839,6 +867,12 @@ fn spawn_bg_from_user(rdi: u64, rsi: u64, rdx: u64, stdio: Option<SpawnStdio>, c
         argv_bytes = spawn_capture_argv(rsi as **u8, argc)
         if argv_bytes < 0
             return argv_bytes
+    # The previous spawn's extras must not reach this child.
+    env_reset()
+    if envc != 0
+        let env_bytes: i64 = spawn_capture_env(envp, envc)
+        if env_bytes < 0
+            return env_bytes
     return spawn_process(
         strview_from_ptr(rdi as *u8, path_result), argc, argv_bytes, true,
         PROC_BSP_CPU, start, stdio, caps)
@@ -854,7 +888,7 @@ pub fn sys_spawn_io_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if uptr_check_read(r10 as *u8, sizeof(SpawnIo) as u64) != 0
         return Errno.Fault as i64
     let rec: SpawnIo = *(r10 as *SpawnIo)
-    return spawn_bg_from_user(rdi, rsi, rdx, Some(rec.stdio), rec.caps, true)
+    return spawn_bg_from_user(rdi, rsi, rdx, Some(rec.stdio), rec.caps, true, rec.envp as **u8, rec.envc)
 
 # spawn_traced(path, argv, argc, *SpawnIo): spawn_io, with the child held
 # while the debug stub (debug/rdb.ritz) plants a breakpoint at its entry in
@@ -869,7 +903,7 @@ pub fn sys_spawn_traced_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if uptr_check_read(r10 as *u8, sizeof(SpawnIo) as u64) != 0
         return Errno.Fault as i64
     let rec: SpawnIo = *(r10 as *SpawnIo)
-    let spawned: i64 = spawn_bg_from_user(rdi, rsi, rdx, Some(rec.stdio), rec.caps, false)
+    let spawned: i64 = spawn_bg_from_user(rdi, rsi, rdx, Some(rec.stdio), rec.caps, false, rec.envp as **u8, rec.envc)
     if spawned < 0
         return spawned
     let pid: u64 = spawned as u64

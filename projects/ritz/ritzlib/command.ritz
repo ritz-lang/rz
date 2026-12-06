@@ -31,8 +31,8 @@
 # memory_limit(bytes) caps the child's address space (RLIMIT_AS) before it
 # execs; it is Linux-only (Harland spawn is Err(NoSys) with a limit set).
 # environment(entries) gives the child exactly those "KEY=VALUE" entries
-# instead of the caller's; it is Linux-only too, since Harland's spawn gives
-# every process the kernel's environment (Err(NoSys) when set).
+# instead of the caller's. On Harland the kernel still places TMPDIR=/tmp
+# first, and a supplied copy of that same entry is not written twice.
 # trace() starts the child under Harland's debug stub (spawn_traced, 99): it
 # stops before its first instruction for a debugger on COM2. It is
 # Harland-only (Linux spawn is Err(NoSys) once traced), and Harland's
@@ -102,11 +102,14 @@ fn spawn_caps_empty() -> SpawnCaps
     var handles: [8]u64 = [0; 8]
     SpawnCaps { count: 0, handles: handles }
 
-# Harland's spawn_io/spawn_traced record: the child's stdio and the
-# capabilities seeded into its table. The kernel's SpawnIo mirrored.
+# Harland's spawn_io/spawn_traced record: the child's stdio, the
+# capabilities seeded into its table, and the extra environment (envc 0
+# leaves TMPDIR=/tmp only). The kernel's SpawnIo mirrored.
 struct SpawnIo
     stdio: SpawnStdio
     caps: SpawnCaps
+    envc: i32
+    envp: u64
 
 # A program to start: Command.spawn starts it, as often as asked.
 pub struct Command
@@ -115,7 +118,7 @@ pub struct Command
     stdio: SpawnStdio
     caps: SpawnCaps            # seeded into the child before entry (Harland)
     memory_limit_bytes: i64    # 0: no limit (Linux only)
-    env: Option<Span<StrView>> # None: the caller's environment (Linux only)
+    env: Option<Span<StrView>> # None: the caller's on Linux; only TMPDIR=/tmp on Harland
     traced: bool               # under the debug stub (Harland only)
     own_terminal: bool         # stdin becomes the child's controlling terminal
 
@@ -174,9 +177,8 @@ impl Command
         self.memory_limit_bytes = bytes
 
     # Give the child exactly `entries` ("KEY=VALUE" views, which must outlive
-    # the spawn) as its environment, not the caller's. Linux only: spawn
-    # returns Err(NoSys) on Harland when it is set, so a child never runs
-    # with an environment it was not given.
+    # the spawn) as its environment, not the caller's. On Harland the kernel
+    # still gives the child TMPDIR=/tmp ahead of these entries.
     pub fn environment(self: @&Command, entries: Span<StrView>)
         self.env = Some(entries)
 
@@ -443,9 +445,23 @@ fn command_start(
 ) -> Result<Child, Errno>
     if memory_limit_bytes > 0 or own_terminal
         return Err(Errno.NoSys)        # no setrlimit or TIOCSCTTY on Harland
-    if env.is_some()
-        return Err(Errno.NoSys)        # spawn_io takes no environment
-    var rec: SpawnIo = SpawnIo { stdio: stdio, caps: caps }
+    var env_vec: CStrVec = CStrVec { buf: string_new(), ptrs: vec_new<*u8>(), ok: true }
+    var envc: i32 = 0
+    var envp: u64 = 0
+    match env
+        Some(entries) =>
+            # The kernel refuses more than 64. A longer span must not be
+            # narrowed into envc: a truncated count would copy the wrong bytes.
+            if entries.len < 0 or entries.len > 64
+                return Err(Errno.TooBig)
+            env_vec = cstr_vec(entries)
+            if not env_vec.ok
+                return Err(Errno.NoMem)
+            envc = entries.len as i32
+            if envc != 0
+                envp = env_vec.ptrs.as_ptr() as u64
+        None => pass
+    var rec: SpawnIo = SpawnIo { stdio: stdio, caps: caps, envc: envc, envp: envp }
     let call: i64 = if traced then SYS_SPAWN_TRACED else SYS_SPAWN_IO
     let rc: i64 = syscall4(call, path as i64, argv.ptrs.as_ptr() as i64, argc, @rec as i64)
     if rc < 0

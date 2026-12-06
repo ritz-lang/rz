@@ -6,8 +6,8 @@
 # copy, so what the child received was never exactly what was validated.
 #
 # argv_capture does it in ONE pass: for each string it validates the page it
-# is about to read (through an injected checker, so this module has no
-# imports and links in a hosted test), then copies the bytes it just read
+# is about to read (through an injected checker, so the capture links in a
+# hosted test), then copies the bytes it just read
 # into one bounded buffer. Nothing is read twice, and the copy stops at
 # ARGV_BYTES_MAX instead of trusting a length found earlier.
 #
@@ -16,6 +16,7 @@
 # touched again: args_layout writes them, with the environment, onto the
 # child's stack.
 
+import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 
 # A spawn's argv budget: room for a link of a few hundred objects (ritz1's
@@ -82,10 +83,13 @@ pub fn argv_capture(argv: **u8, argc: i32, check: fn(*u8, u64) -> i64) -> ArgvCa
         var j: i64 = 0
         var done: bool = false
         while not done
-            # Validate the page holding this byte once, then read it. The
+            # Validate the page holding this byte, then read it. A check at
+            # the first byte covers only the rest of that page, so the next
+            # page is checked again when the address crosses onto it. The
             # copy below is the only fetch: no length pass precedes it.
-            if (j & 4095) == 0
-                let page_off: u64 = ((arg + j) as u64) & 4095
+            let addr: u64 = (arg + j) as u64
+            if j == 0 or (addr & 4095) == 0
+                let page_off: u64 = addr & 4095
                 if check(arg + j, 4096 - page_off) != 0
                     out.status = ArgvStatus.Fault
                     return out
@@ -109,12 +113,145 @@ pub fn argv_capture(argv: **u8, argc: i32, check: fn(*u8, u64) -> i64) -> ArgvCa
 # The child's stack: argv and the environment (AGAST #4957)
 # ============================================================================
 
-# Every process's environment, fixed by the kernel. TMPDIR names the
-# RAM-only scratch directory (fs/route.ritz TMP_DIR), so a program's
-# scratch files never reach the storage device. Harland has no setenv and
-# no spawn with an environment, so a child's is its parent's because both
-# are this one.
+# The entry every process receives. TMPDIR names the RAM-only scratch
+# directory (fs/route.ritz TMP_DIR), so a program's scratch files never
+# reach the storage device. A spawn may add entries beside it. It is never
+# dropped, and a supplied copy of this same entry is not written twice.
 pub const ENVIRON: [1]StrView = ["TMPDIR=/tmp"]
+
+# A spawn's extra environment, beside ENVIRON. An OAuth token is one short
+# entry; the cap is still a small slice of the child's 2 MiB stack.
+pub const ENV_BYTES_MAX: i64 = 16384
+pub const ENV_COUNT_MAX: i32 = 64
+
+# The last extra-environment capture: its strings with their NULs, and
+# where each one starts. Empty until env_capture, and empty again after
+# env_reset or a capture that fails.
+pub var env_buf: [ENV_BYTES_MAX]u8
+pub var env_offsets: [ENV_COUNT_MAX]i64
+pub var env_count: i32 = 0
+
+# Why an environment capture failed (or Ok).
+pub enum EnvStatus
+    Ok
+    Invalid       # envc < 0
+    TooMany       # envc > ENV_COUNT_MAX
+    Fault         # the checker rejected the array or an entry's page
+    TooBig        # the entries (with their terminators) exceed ENV_BYTES_MAX
+    BadEntry      # an entry is not NAME=VALUE, or the name is empty
+
+# Why one entry is not acceptable. The caller reports it; the bytes are not
+# an environment.
+pub enum EnvError
+    BadEntry
+
+impl EnvStatus
+    # The status as a few words for the kernel log.
+    pub fn reason(self: EnvStatus) -> StrView
+        match self
+            Ok => "captured"
+            Invalid => "negative envc"
+            TooMany => "more than ENV_COUNT_MAX (64) entries"
+            Fault => "unreadable environment"
+            TooBig => "more than ENV_BYTES_MAX (16 KiB) of entries"
+            BadEntry => "an entry is not NAME=VALUE"
+
+pub struct EnvCapture
+    status: EnvStatus
+    bytes: i64    # total copied bytes, terminators included, when Ok
+
+# Forget the last extra-environment capture. A spawn that supplies none
+# calls this so the child does not receive the previous spawn's entries.
+pub fn env_reset()
+    env_count = 0
+
+# True for `NAME=VALUE`: a non-empty name, then `=`, then any value. The
+# view is the caller's. An entry with no `=` or an empty name is refused.
+pub fn check_env_entry(text: StrView) -> Result<(), EnvError>
+    let eq: i64 = text.find_byte('=')
+    if eq <= 0 or eq >= text.len
+        return Err(EnvError.BadEntry)
+    Ok(())
+
+# Capture envc entries from the caller's envp into env_buf, the same one
+# pass as argv_capture. `check` validates that [ptr, ptr+len) is readable
+# user memory (0 = ok). A bad entry fails the capture and leaves nothing.
+pub fn env_capture(envp: **u8, envc: i32, check: fn(*u8, u64) -> i64) -> EnvCapture
+    var out: EnvCapture
+    out.status = EnvStatus.Ok
+    out.bytes = 0
+    env_count = 0
+
+    if envc < 0
+        out.status = EnvStatus.Invalid
+        return out
+    if envc > ENV_COUNT_MAX
+        out.status = EnvStatus.TooMany
+        return out
+    if envc == 0
+        return out
+
+    if check(envp as *u8, (envc as u64) * 8) != 0
+        out.status = EnvStatus.Fault
+        return out
+
+    var total: i64 = 0
+    var i: i32 = 0
+    while i < envc
+        let entry: *u8 = *(envp + i)
+        env_offsets[i] = total
+        var j: i64 = 0
+        var done: bool = false
+        while not done
+            # The check at the first byte covers only the rest of that page.
+            # Recheck when the address crosses onto the next page, before
+            # the load: a missing page is Fault, not a kernel fault.
+            let addr: u64 = (entry + j) as u64
+            if j == 0 or (addr & 4095) == 0
+                let page_off: u64 = addr & 4095
+                if check(entry + j, 4096 - page_off) != 0
+                    out.status = EnvStatus.Fault
+                    env_count = 0
+                    return out
+            if total + j >= ENV_BYTES_MAX
+                out.status = EnvStatus.TooBig
+                env_count = 0
+                return out
+            let b: u8 = *(entry + j)
+            env_buf[(total + j) as i32] = b
+            if b == 0
+                done = true
+            else
+                j = j + 1
+        let text: StrView = StrView { ptr: @env_buf[total as i32], len: j }
+        match check_env_entry(text)
+            Ok(_) => pass
+            Err(_) =>
+                out.status = EnvStatus.BadEntry
+                env_count = 0
+                return out
+        total = total + j + 1
+        i = i + 1
+
+    env_count = envc
+    out.bytes = total
+    return out
+
+# The captured extra entry `i`, a view into env_buf. `i` is in range.
+fn captured_text(i: i32) -> StrView
+    let start: i64 = env_offsets[i]
+    var len: i64 = 0
+    while env_buf[(start + len) as i32] != 0
+        len = len + 1
+    StrView { ptr: @env_buf[start as i32], len: len }
+
+# True when `text` is already one of ENVIRON, so the layout does not write
+# the kernel entry a second time.
+fn is_kernel_entry(text: StrView) -> bool
+    for e in ENVIRON
+        if text.eq(e)
+            return true
+    false
 
 # Where args_layout put things, as user addresses: the child's RSP and the
 # argv and envp vectors its _start gets in RSI and RDX.
@@ -135,17 +272,26 @@ fn put_cstr(at: u64, s: StrView) -> u64
 fn put_word(at: u64, i: i64, v: u64)
     *((at + (i as u64) * 8) as *u64) = v
 
-# Lay out the last capture (`argc` strings, `string_bytes` of them with their
-# NULs) and ENVIRON below `top`, the first address past the child's stack,
-# in the address space that is current: the strings at the top, below them
-# envp and argv, each NULL-terminated, 16-aligned. At most ARGV_BYTES_MAX
-# plus ENVIRON and the two vectors (about 72 KiB) below `top`.
+# Lay out the last argv capture (`argc` strings, `string_bytes` of them
+# with their NULs), ENVIRON, and the last env_capture below `top`, the
+# first address past the child's stack, in the address space that is
+# current: the strings at the top, below them envp and argv, each
+# NULL-terminated, 16-aligned. ENVIRON comes first. A captured entry that
+# repeats one of those strings is not written again. At most ARGV_BYTES_MAX
+# plus ENV_BYTES_MAX, ENVIRON, and the two vectors below `top`.
 pub fn args_layout(top: u64, argc: i32, string_bytes: i64) -> ArgsLayout
     var env_bytes: i64 = 0
     var envc: i64 = 0
     for e in ENVIRON
         env_bytes = env_bytes + e.len() + 1
         envc = envc + 1
+    var n: i32 = 0
+    while n < env_count
+        let extra: StrView = captured_text(n)
+        if not is_kernel_entry(extra)
+            env_bytes = env_bytes + extra.len() + 1
+            envc = envc + 1
+        n = n + 1
     let strings: u64 = (top - (string_bytes + env_bytes) as u64) & 0xFFFFFFFFFFFFFFF0
     let envp: u64 = (strings - ((envc + 1) * 8) as u64) & 0xFFFFFFFFFFFFFFF0
     let argv: u64 = (envp - ((argc as i64 + 1) * 8) as u64) & 0xFFFFFFFFFFFFFFF0
@@ -165,5 +311,13 @@ pub fn args_layout(top: u64, argc: i32, string_bytes: i64) -> ArgsLayout
         put_word(envp, k, at)
         at = put_cstr(at, e)
         k = k + 1
-    put_word(envp, envc, 0)
+    n = 0
+    while n < env_count
+        let extra: StrView = captured_text(n)
+        if not is_kernel_entry(extra)
+            put_word(envp, k, at)
+            at = put_cstr(at, extra)
+            k = k + 1
+        n = n + 1
+    put_word(envp, k, 0)
     ArgsLayout { rsp: argv, envp: envp, argv: argv }

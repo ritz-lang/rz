@@ -4752,7 +4752,7 @@ close-on-exec. A file fd is a stream on Linux only (Harland: `Err(BadF)`).
 |--------|-----------|-------------|
 | `stdin_from` / `stdout_to` / `stderr_to` | `fn(self: @&Command, fd: @Fd)` | The child's fd 0, 1 or 2 is `fd` |
 | `memory_limit` | `fn(self: @&Command, bytes: i64)` | Cap the child's address space (RLIMIT_AS, soft and hard) before it execs; a child that reaches it fails its next allocation. Linux only: Harland's `spawn` is `Err(NoSys)` with a limit set, so a capped child never runs uncapped |
-| `environment` | `fn(self: @&Command, entries: Span<StrView>)` | Give the child exactly `entries` (`"KEY=VALUE"` views, alive until the spawn) as its environment instead of ours. Linux only: Harland's `spawn` is `Err(NoSys)` when set, since its spawn gives every process the kernel's environment |
+| `environment` | `fn(self: @&Command, entries: Span<StrView>)` | Give the child `entries` (`"KEY=VALUE"` views, alive until the spawn). On Linux that list replaces the caller's environment. On Harland the kernel still places `TMPDIR=/tmp` first and does not write a supplied copy of that same entry again; more than 64 entries is `Err(TooBig)` |
 | `trace` | `fn(self: @&Command)` | Start the child under Harland's debug stub (`spawn_traced`): it stops before its first instruction for the debugger on COM2 (`projects/rdb/DESIGN.md`). Harland only: Linux's `spawn` is `Err(NoSys)` once traced; Harland's is `Err(Again)` while another program is traced |
 | `controlling_terminal` | `fn(self: @&Command)` | Start the child in a session of its own with its stdin, which must be a terminal (a pty's slave), as its controlling terminal, so it gets the terminal's signals (SIGWINCH, Ctrl-C). A stdin that is not a terminal makes the child exit 127. Linux only: Harland's `spawn` is `Err(NoSys)` with it set |
 | `spawn` | `fn(self: @Command) -> Result<Child, Errno>` | Start it: `Err(NoEnt)`, `Err(Acces)` for a program that can't run or a directory (Linux checks before forking), `Err(BadF)` for a closed stream fd |
@@ -5165,8 +5165,10 @@ ritz1 compiles this module: `77_args` and the tier2 examples ported to it in
 **Module**: `ritzlib.os.env`
 
 Environment variable access from any function, whatever `main`'s signature.
-The first call reads `/proc/self/environ` once and caches it; every key and
-value is a zero-copy `StrView` into that cache.
+The first call reads the envp `_start` stored, or `/proc/self/environ` when
+that pointer is null, and caches it. Every key and value is a zero-copy
+`StrView` into that cache. On Harland the list starts with `TMPDIR=/tmp`;
+a spawn may add entries after it, and `env_get` returns the first match.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|

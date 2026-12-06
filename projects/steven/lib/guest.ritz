@@ -1,0 +1,96 @@
+# guest: one Messages prompt, with the bearer in the request the transport sees.
+#
+# The Harland entry and the offline tests call guest_reply. A missing or
+# empty bearer fails before any transport call, and this module never asks
+# the disconnected fixture. The transport returns the response body; it is
+# the only thing that speaks to a peer.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.api { Reply, StopKind, parse_reply }
+import lib.session { LoopError, Session, session_new }
+import lib.transport { Transport }
+
+# The model a live call uses. Haiku keeps a short hello cheap.
+pub const LIVE_MODEL: StrView = "claude-haiku-4-5-20251001"
+
+# The system string a Claude Code client sends.
+pub const LIVE_SYSTEM: StrView = "You are Claude Code, Anthropic's official CLI for Claude."
+
+const LIVE_MAX_TOKENS: i64 = 64
+
+const OAUTH_BETA: StrView = "claude-code-20250219,oauth-2025-04-20"
+
+# Why a guest prompt did not produce assistant text.
+pub enum GuestError
+    NoToken
+    EmptyToken
+    Turn(LoopError)
+
+impl GuestError
+    # The failure as one line. It does not include a bearer.
+    pub fn describe(self: GuestError) -> String
+        var out: String = string_new()
+        match self
+            NoToken => out.push_str("CLAUDE_CODE_OAUTH_TOKEN is not set")
+            EmptyToken => out.push_str("CLAUDE_CODE_OAUTH_TOKEN is empty")
+            Turn(e) =>
+                let text: String = e.describe()
+                out.push_str(text.as_view())
+        out
+
+# Assistant text from one Messages reply, and why generation stopped.
+pub struct GuestAnswer
+    text: String
+    stop: StopKind
+
+# Send `prompt` as the user text, with `token` as the bearer. None and an
+# empty token fail without calling `transport`. Ok is the assistant text.
+pub fn guest_reply<T: Transport>(
+    token: Option<StrView>, prompt: StrView, transport: @&T
+) -> Result<GuestAnswer, GuestError>
+    let bearer: StrView = match token
+        Some(value) => value
+        None => return Err(GuestError.NoToken)
+    if bearer.is_empty()
+        return Err(GuestError.EmptyToken)
+    var session: Session = session_new(LIVE_MODEL, LIVE_MAX_TOKENS, 1)
+    session.set_system(LIVE_SYSTEM)
+    session.push_user(prompt)
+    let body: String = session.request_json()
+    let wire: String = messages_http(bearer, body.as_view())
+    let raw: String = match transport.complete(wire.as_view())
+        Ok(got) => got
+        Err(e) => return Err(GuestError.Turn(LoopError.Transport(e)))
+    let reply: Reply = match parse_reply(raw.as_view())
+        Ok(parsed) => parsed
+        Err(e) => return Err(GuestError.Turn(LoopError.Reply(e)))
+    let words: String = reply.text()
+    Ok(GuestAnswer { text: words, stop: reply.stop })
+
+# The HTTP request `bearer` and the JSON `body` make. The bearer is the
+# Authorization value, so a scripted transport can see it without a socket.
+fn messages_http(bearer: StrView, body: StrView) -> String
+    var out: String = string_new()
+    out.push_str("POST /v1/messages HTTP/1.1\r\n")
+    out.push_str("Host: api.anthropic.com\r\n")
+    out.push_str("Connection: close\r\n")
+    out.push_str("Content-Type: application/json\r\n")
+    out.push_str("Accept: application/json\r\n")
+    out.push_str("anthropic-version: 2023-06-01\r\n")
+    out.push_str("anthropic-beta: ")
+    out.push_str(OAUTH_BETA)
+    out.push_str("\r\n")
+    out.push_str("User-Agent: claude-cli/2.1.0 (external, cli)\r\n")
+    out.push_str("x-app: cli\r\n")
+    out.push_str("Authorization: Bearer ")
+    out.push_str(bearer)
+    out.push_str("\r\n")
+    out.push_str("Content-Length: ")
+    out.push_i64(body.len())
+    out.push_str("\r\n\r\n")
+    out.push_str(body)
+    out
