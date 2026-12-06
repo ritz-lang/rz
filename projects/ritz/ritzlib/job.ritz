@@ -1,0 +1,159 @@
+# ritzlib/job.ritz - jobs: nested groups of processes (Harland)
+#
+# Every Harland process belongs to exactly one job, set when it is spawned
+# and never changed (harland docs/USERS.md part 2). A Job is a JOB
+# capability handle: with its rights the holder starts processes inside
+# the job, makes child jobs, ends the job and everything under it, or lists
+# who is in it. A child is born into its parent's job unless the spawn
+# names another (Command.in_job).
+#
+#     match root.create_child()                  # Result<Job, Errno>
+#         Ok(job) =>
+#             var cmd: Command = command("/bin/app", args)
+#             cmd.in_job(@job)
+#             let child: Child = cmd.spawn()?    # app runs inside `job`
+#             ...
+#             job.end()?                         # app and all it started exit
+#         Err(e) => ...                          # Perm: no CREATE right
+#
+# job_of(pid) answers which job a process is in: the kernel's
+# /sys/proc/<pid>/job, which no process can forge.
+#
+# Linux has no jobs; there every call answers Err(NoSys).
+
+import ritzlib.sys
+import ritzlib.option { Option }
+import ritzlib.result
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.fs { read_file }
+import ritzlib.cap { CapHandle }
+pub import ritzlib.errno
+
+# The capability type of a job handle (CapHandle.is_type).
+pub const CAP_TYPE_JOB: u8 = 6
+
+# A job handle's rights (the kernel's cap/types.ritz).
+pub const JOB_RIGHT_GRANT: u32 = 8       # pass the handle on (seed or grant it)
+pub const JOB_RIGHT_DERIVE: u32 = 16     # make a narrower copy (narrow)
+pub const JOB_RIGHT_SPAWN: u32 = 128     # start a process inside the job
+pub const JOB_RIGHT_KILL: u32 = 256      # end the job and its child jobs (end)
+pub const JOB_RIGHT_CREATE: u32 = 512    # make a child job (create_child)
+pub const JOB_RIGHT_INSPECT: u32 = 8192  # list the job's processes (pids)
+
+# The root job's id: init's job, which never ends.
+pub const ROOT_JOB_ID: u64 = 1
+
+# A JOB capability in the caller's table.
+pub struct Job
+    handle: CapHandle
+
+impl Job
+    # The job a handle names: one the caller was seeded or granted, or made.
+    pub fn from_handle(handle: CapHandle) -> Job
+        Job { handle: handle }
+
+    # The handle, to seed into a child (Command.seed_cap) or grant.
+    pub fn handle(self: @Job) -> CapHandle
+        self.handle
+
+    # The job's id, as job_of reports it. Err(Perm) when the caller does
+    # not hold the handle.
+    pub fn id(self: @Job) -> Result<u64, Errno>
+        match self.handle.object_id()
+            Some(id) => Ok(id)
+            None => Err(job_unsupported_or(Errno.Perm))
+
+    # A new job nested under this one, with every right. Err(Perm) without
+    # JOB_RIGHT_CREATE, Err(Srch) once this job has ended, Err(Again) when
+    # the kernel's job table is full.
+    pub fn create_child(self: @Job) -> Result<Job, Errno>
+        let handle: CapHandle = job_sys_create(@self.handle)?
+        Ok(Job { handle: handle })
+
+    # A copy of this handle holding only `rights` of the ones it has, to
+    # hand to a process that should do less. Err(BadF) without
+    # JOB_RIGHT_DERIVE.
+    pub fn narrow(self: @Job, rights: u32) -> Result<Job, Errno>
+        let handle: CapHandle = job_sys_derive(@self.handle, rights)?
+        Ok(Job { handle: handle })
+
+    # End the job: every process in it and in its child jobs exits, and
+    # this returns once they all have. Their capabilities go with them. A
+    # caller inside the job exits too, after the rest. Err(Perm) without
+    # JOB_RIGHT_KILL or for the root job, Err(Srch) once it has ended.
+    pub fn end(self: @Job) -> Result<(), Errno>
+        job_sys_kill(@self.handle)
+
+    # The pids of the processes in this job itself (not its child jobs),
+    # the first out.len() of them written to `out`: how many there are.
+    # Err(Perm) without JOB_RIGHT_INSPECT, Err(Srch) once it has ended.
+    pub fn pids(self: @Job, out: Span<u64>) -> Result<i64, Errno>
+        job_sys_list(@self.handle, out)
+
+# The id of the job process `pid` is in. Err(NoEnt) for no such process.
+pub fn job_of(pid: i32) -> Result<u64, Errno>
+    var path: String = string_from("/sys/proc/")
+    if not path.push_i64(pid as i64) or not path.push_str("/job")
+        return Err(Errno.NoMem)
+    let text: String = read_file(path.as_view())?
+    match text.as_view().trim().parse_i64()
+        Some(id) =>
+            if id <= 0
+                return Err(Errno.Inval)
+            Ok(id as u64)
+        None => Err(Errno.Inval)
+
+# `e` on Harland; NoSys on Linux, where no call can succeed.
+[[target_os = "harland"]]
+fn job_unsupported_or(e: Errno) -> Errno
+    e
+
+[[target_os = "linux"]]
+fn job_unsupported_or(e: Errno) -> Errno
+    Errno.NoSys
+
+[[target_os = "harland"]]
+fn job_sys_create(parent: @CapHandle) -> Result<CapHandle, Errno>
+    let rc: i64 = syscall1(SYS_JOB_CREATE, parent.packed() as i64)
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(CapHandle.from_packed(rc as u64))
+
+[[target_os = "linux"]]
+fn job_sys_create(parent: @CapHandle) -> Result<CapHandle, Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+fn job_sys_derive(handle: @CapHandle, rights: u32) -> Result<CapHandle, Errno>
+    let rc: i64 = syscall2(SYS_CAP_DERIVE, handle.packed() as i64, rights as i64)
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(CapHandle.from_packed(rc as u64))
+
+[[target_os = "linux"]]
+fn job_sys_derive(handle: @CapHandle, rights: u32) -> Result<CapHandle, Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+fn job_sys_kill(job: @CapHandle) -> Result<(), Errno>
+    let rc: i64 = syscall1(SYS_JOB_KILL, job.packed() as i64)
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(())
+
+[[target_os = "linux"]]
+fn job_sys_kill(job: @CapHandle) -> Result<(), Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+fn job_sys_list(job: @CapHandle, out: Span<u64>) -> Result<i64, Errno>
+    let rc: i64 = syscall3(SYS_JOB_LIST, job.packed() as i64, out.as_ptr() as i64, out.len())
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(rc)
+
+[[target_os = "linux"]]
+fn job_sys_list(job: @CapHandle, out: Span<u64>) -> Result<i64, Errno>
+    Err(Errno.NoSys)

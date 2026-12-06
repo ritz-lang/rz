@@ -79,6 +79,7 @@ import ritzlib.os.env
 import ritzlib.fs { access, is_dir }
 import ritzlib.term { make_controlling_tty, new_session }
 import ritzlib.cap { CapHandle }
+import ritzlib.job { Job }
 
 # Where the child's fds 0, 1 and 2 come from: each the caller's fd it gets.
 # Also Harland's spawn_io record (the kernel's fs/syscall.ritz SpawnStdio):
@@ -102,11 +103,13 @@ fn spawn_caps_empty() -> SpawnCaps
     var handles: [8]u64 = [0; 8]
     SpawnCaps { count: 0, handles: handles }
 
-# Harland's spawn_io/spawn_traced record: the child's stdio and the
-# capabilities seeded into its table. The kernel's SpawnIo mirrored.
+# Harland's spawn_io/spawn_traced record: the child's stdio, the
+# capabilities seeded into its table and the job it starts in (a packed
+# JOB handle, 0 for the caller's own). The kernel's SpawnIo mirrored.
 struct SpawnIo
     stdio: SpawnStdio
     caps: SpawnCaps
+    job: u64
 
 # A program to start: Command.spawn starts it, as often as asked.
 pub struct Command
@@ -114,6 +117,7 @@ pub struct Command
     args: Span<StrView>
     stdio: SpawnStdio
     caps: SpawnCaps            # seeded into the child before entry (Harland)
+    job: u64                   # the packed JOB handle it starts in, 0: ours (Harland)
     memory_limit_bytes: i64    # 0: no limit (Linux only)
     env: Option<Span<StrView>> # None: the caller's environment (Linux only)
     traced: bool               # under the debug stub (Harland only)
@@ -132,6 +136,7 @@ pub fn command(path: StrView, args: Span<StrView>) -> Command
         args: args,
         stdio: SpawnStdio { stdin: 0, stdout: 1, stderr: 2 },
         caps: spawn_caps_empty(),
+        job: 0,
         memory_limit_bytes: 0,
         env: None,
         traced: false,
@@ -165,6 +170,13 @@ impl Command
         self.caps.handles[self.caps.count as i32] = handle.packed()
         self.caps.count = self.caps.count + 1
         Ok(())
+
+    # Start the child in `job` instead of the caller's own job. The caller
+    # must hold the handle with JOB_RIGHT_SPAWN: spawn is Err(Perm) without
+    # it and Err(Srch) once the job has ended, with nothing started.
+    # Harland only: spawn returns Err(NoSys) on Linux.
+    pub fn in_job(self: @&Command, job: @Job)
+        self.job = job.handle().packed()
 
     # Cap the child's address space at `bytes` (RLIMIT_AS, soft and hard)
     # before it execs. A child that reaches the cap fails its next allocation;
@@ -209,7 +221,7 @@ impl Command
         if pathp == null
             return Err(Errno.NoMem)
         command_start(
-            pathp, @&argv, self.args.len, self.stdio, self.caps,
+            pathp, @&argv, self.args.len, self.stdio, self.caps, self.job,
             self.memory_limit_bytes, self.env, self.traced, self.own_terminal)
 
 impl Child
@@ -346,6 +358,7 @@ fn command_start(
     argc: i64,
     stdio: SpawnStdio,
     caps: SpawnCaps,
+    job: u64,
     memory_limit_bytes: i64,
     env: Option<Span<StrView>>,
     traced: bool,
@@ -355,6 +368,8 @@ fn command_start(
         return Err(Errno.NoSys)        # no debug stub on Linux
     if caps.count != 0
         return Err(Errno.NoSys)        # no capability seeding on Linux
+    if job != 0
+        return Err(Errno.NoSys)        # no jobs on Linux
     let acc: i32 = sys_access(path, X_OK)
     if acc < 0
         return Err(errno_from_raw(acc))
@@ -436,6 +451,7 @@ fn command_start(
     argc: i64,
     stdio: SpawnStdio,
     caps: SpawnCaps,
+    job: u64,
     memory_limit_bytes: i64,
     env: Option<Span<StrView>>,
     traced: bool,
@@ -445,7 +461,7 @@ fn command_start(
         return Err(Errno.NoSys)        # no setrlimit or TIOCSCTTY on Harland
     if env.is_some()
         return Err(Errno.NoSys)        # spawn_io takes no environment
-    var rec: SpawnIo = SpawnIo { stdio: stdio, caps: caps }
+    var rec: SpawnIo = SpawnIo { stdio: stdio, caps: caps, job: job }
     let call: i64 = if traced then SYS_SPAWN_TRACED else SYS_SPAWN_IO
     let rc: i64 = syscall4(call, path as i64, argv.ptrs.as_ptr() as i64, argc, @rec as i64)
     if rc < 0

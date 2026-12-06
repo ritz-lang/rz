@@ -203,6 +203,9 @@ ABI = {
     # ProfStart (242), ProfStop (243) and ProfDrain (244): the profiler
     # session and its wire records (prof/sampler.ritz, docs/PROFILING.md).
     "ProfStart": 242, "ProfStop": 243, "ProfDrain": 244,
+    # JobCreate (245), JobKill (246) and JobList (247): the JOB capability's
+    # calls (syscall/runtime/job.ritz, docs/USERS.md part 2).
+    "JobCreate": 245, "JobKill": 246, "JobList": 247,
     "Smp": 254,
     # The smp-user boot test (AGAST #4881): one forwarded, one SYS_LOCAL.
     "SmpUser": 253, "SmpUserLocal": 252,
@@ -230,7 +233,7 @@ DISPATCHED = {
     "GetRandom", "Openat", "Mkdirat", "SysfsRegister",
     "PcmPlay", "ShmCreate", "ResolverServe", "ResolverAttach", "ResolverNarrow",
     "BlockKeyInstall", "BlockKeyWipe", "ProfStart", "ProfStop", "ProfDrain",
-    "Reboot",
+    "Reboot", "JobCreate", "JobKill", "JobList",
 }
 
 

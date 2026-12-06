@@ -22,7 +22,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys` | Dir | Dir | the kernel view's root |
 | `/sys/klog` | File | Klog | the whole kernel log ring, oldest first (dmesg) |
 | `/sys/proc` | Dir | Dir | one directory per live process, named by pid |
-| `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state, cwd, cpu, cmdline |
+| `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state, cwd, cpu, cmdline, job |
 | `/sys/proc/<pid>/name` | File | ProcName | the process's name |
 | `/sys/proc/<pid>/pid` | File | ProcPid | the process's pid |
 | `/sys/proc/<pid>/ppid` | File | ProcPpid | the pid of its parent, 0 for init |
@@ -30,6 +30,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/proc/<pid>/cwd` | File | ProcCwd | the process's working directory |
 | `/sys/proc/<pid>/cpu` | File | ProcCpu | the APIC ID of the CPU it last ran on |
 | `/sys/proc/<pid>/cmdline` | File | ProcCmdline | its arguments, NUL-separated; empty when spawned with none |
+| `/sys/proc/<pid>/job` | File | ProcJob | the id of the job it belongs to, set at spawn; 1 is init's root job |
 | `/sys/cpu` | Dir | Dir | one directory per CPU, plus count |
 | `/sys/cpu/count` | File | CpuCount | the CPUs the MADT recorded |
 | `/sys/cpu/<n>` | Dir | Dir | a CPU's files: apic_id, started, busy_ns, idle_ns |
@@ -69,7 +70,10 @@ with, `argv[0]` included, each argument separated from the next by a NUL
 (`sleep 5` reads the bytes `sleep`, NUL, `5`, newline). The kernel keeps
 the first 256 bytes; a longer line keeps its first 253 and ends in `...`. A
 process the kernel started with no arguments (init, netd) has an empty
-cmdline: show its name. `/sys/pci/<addr>/irq` is the function's interrupt
+cmdline: show its name. `/sys/proc/<pid>/job` is the id of the job the
+process belongs to (`USERS.md` part 2): set when it is spawned, never
+changed after, and not something the process can write, so it is how
+another process learns which job a pid is in. Ids are never reused. `/sys/pci/<addr>/irq` is the function's interrupt
 line from config space (`0xff` when firmware assigned none); a device using
 MSI-X raises its own vectors instead. `/sys/irq/<n>/count` counts each
 delivery of IDT vector `n` at dispatch, so it moves on the timer vector

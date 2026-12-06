@@ -2903,6 +2903,8 @@ The rights a channel endpoint handle can carry are the `u32` constants
 | `h.is_valid()` | `fn() -> bool` | False for the kernel's invalid handle |
 | `h.grant(target_pid, rights)` | `fn(u32, u32) -> Result<CapHandle, Errno>` | Give `target_pid` a copy intersected with `rights`; `Err(Perm)` without `CAP_RIGHT_GRANT` or when the target has no table, `Err(NoMem)` when it is full |
 | `h.revoke()` | `fn() -> Result<(), Errno>` | Drop this handle; other processes' copies stay. `Err(Perm)` when the caller no longer holds it |
+| `h.is_type(cap_type)` | `fn(u8) -> bool` | True when the caller holds this handle and it is of that type |
+| `h.object_id()` | `fn() -> Option<u64>` | The kernel object the handle names (a job's id); `None` when the caller does not hold it, and on Linux |
 
 ```ritz
 import ritzlib.cap
@@ -2914,6 +2916,61 @@ import ritzlib.result
 fn hand_sending_end(child_pid: u32) -> Result<CapHandle, Errno>
     let pair: ChannelPair = channel_create()?
     pair.endpoint_b.grant(child_pid, CAP_RIGHT_SEND)
+```
+
+### job
+
+**Module**: `ritzlib.job`
+
+Jobs on Harland (harland `docs/USERS.md` part 2): every process belongs to
+exactly one job, set when it is spawned and never changed, and jobs nest
+under init's root job. A `Job` is a JOB capability handle; its rights say
+what the holder may do: `JOB_RIGHT_CREATE` (512) make a child job,
+`JOB_RIGHT_SPAWN` (128) start a process inside it (`Command.in_job`),
+`JOB_RIGHT_KILL` (256) end it and every job under it, `JOB_RIGHT_INSPECT`
+(8192) list its processes, `JOB_RIGHT_GRANT` (8) pass the handle on and
+`JOB_RIGHT_DERIVE` (16) make a narrower copy. `CAP_TYPE_JOB` is 6 and
+`ROOT_JOB_ID` is 1.
+
+**Targets**: Linux has no jobs: every call is `Err(NoSys)` there.
+
+```ritz
+import ritzlib.cap { CapHandle }
+
+pub struct Job
+    handle: CapHandle
+```
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `job_of` | `fn(i32) -> Result<u64, Errno>` | The id of the job process `pid` is in (`/sys/proc/<pid>/job`); `Err(NoEnt)` for no such process |
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `Job.from_handle(h)` | `fn(CapHandle) -> Job` | The job a held handle names |
+| `j.handle()` | `fn() -> CapHandle` | The handle, to seed or grant |
+| `j.id()` | `fn() -> Result<u64, Errno>` | The job's id; `Err(Perm)` when the caller does not hold the handle |
+| `j.create_child()` | `fn() -> Result<Job, Errno>` | A new job nested under this one, every right. `Err(Perm)` without CREATE, `Err(Srch)` once this job has ended, `Err(Again)` when the kernel's job table is full |
+| `j.narrow(rights)` | `fn(u32) -> Result<Job, Errno>` | A copy holding only `rights` of this handle's; `Err(BadF)` without DERIVE |
+| `j.end()` | `fn() -> Result<(), Errno>` | End the job and every job under it; returns once their processes have exited. `Err(Perm)` without KILL or for the root job, `Err(Srch)` once ended |
+| `j.pids(out)` | `fn(Span<u64>) -> Result<i64, Errno>` | How many processes are in this job itself, the first `out.len()` pids written. `Err(Perm)` without INSPECT |
+
+```ritz
+import ritzlib.command
+import ritzlib.errno
+import ritzlib.job
+import ritzlib.result
+import ritzlib.span
+import ritzlib.strview
+
+# Run `path` in a job of its own under `parent`, then end that job: the
+# program and everything it started exit.
+fn run_contained(parent: @Job, path: StrView, args: Span<StrView>) -> Result<(), Errno>
+    let job: Job = parent.create_child()?
+    var cmd: Command = command(path, args)
+    cmd.in_job(@job)
+    cmd.spawn()?
+    job.end()
 ```
 
 ### shm
@@ -4776,6 +4833,7 @@ close-on-exec. A file fd is a stream on Linux only (Harland: `Err(BadF)`).
 |--------|-----------|-------------|
 | `stdin_from` / `stdout_to` / `stderr_to` | `fn(self: @&Command, fd: @Fd)` | The child's fd 0, 1 or 2 is `fd` |
 | `memory_limit` | `fn(self: @&Command, bytes: i64)` | Cap the child's address space (RLIMIT_AS, soft and hard) before it execs; a child that reaches it fails its next allocation. Linux only: Harland's `spawn` is `Err(NoSys)` with a limit set, so a capped child never runs uncapped |
+| `in_job` | `fn(self: @&Command, job: @Job)` | Start the child in `job` (`ritzlib.job`) instead of the caller's own job; the caller holds it with `JOB_RIGHT_SPAWN`, else `spawn` is `Err(Perm)`, and `Err(Srch)` once the job has ended. Harland only: `Err(NoSys)` on Linux |
 | `environment` | `fn(self: @&Command, entries: Span<StrView>)` | Give the child exactly `entries` (`"KEY=VALUE"` views, alive until the spawn) as its environment instead of ours. Linux only: Harland's `spawn` is `Err(NoSys)` when set, since its spawn gives every process the kernel's environment |
 | `trace` | `fn(self: @&Command)` | Start the child under Harland's debug stub (`spawn_traced`): it stops before its first instruction for the debugger on COM2 (`projects/rdb/DESIGN.md`). Harland only: Linux's `spawn` is `Err(NoSys)` once traced; Harland's is `Err(Again)` while another program is traced |
 | `controlling_terminal` | `fn(self: @&Command)` | Start the child in a session of its own with its stdin, which must be a terminal (a pty's slave), as its controlling terminal, so it gets the terminal's signals (SIGWINCH, Ctrl-C). A stdin that is not a terminal makes the child exit 127. Linux only: Harland's `spawn` is `Err(NoSys)` with it set |

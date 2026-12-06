@@ -110,6 +110,7 @@ fn sys_pipe(fds: *[2]i32) -> i32
 struct SpawnIo
     stdio: SpawnStdio          # { stdin: i32, stdout: i32, stderr: i32 }
     caps: SpawnCaps            # { count: u32, handles: [8]u64 }
+    job: u64                   # a packed JOB handle, or 0: the caller's job
 fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, io: *SpawnIo) -> i64
 ```
 
@@ -123,9 +124,13 @@ fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, io: *SpawnIo) -> i64
   handle i is the child's table index i with generation i+1. Each must be
   one the caller holds with CAP_RIGHT_GRANT; a device capability is the
   kernel's to grant and is refused. `count` above 8 is EINVAL.
+- `job` names the job the child starts in (see Jobs below): a JOB handle
+  the caller holds with CAP_RIGHT_SPAWN. 0 starts it in the caller's own
+  job; no handle packs to 0, since generations start at 1.
 - **Returns**: as SYS_SPAWN_BG, and EBADF (nothing started) for a stdio fd
-  that is not open or is a file, EPERM for a seed the caller cannot pass on,
-  ENOMEM when the child's table is full
+  that is not open or is a file, EPERM for a seed the caller cannot pass on
+  or a `job` handle without SPAWN, ESRCH for a job that has ended or is
+  ending, ENOMEM when the child's table is full
 
 #### SYS_PTY_OPEN (96)
 
@@ -407,6 +412,57 @@ fn sys_ipc_call(
 - **Atomic**: Combines send + receive atomically
 
 ---
+
+### Jobs
+
+Every process belongs to exactly one job (`USERS.md` part 2,
+`kernel/src/proc/job.ritz`). A child is born into its parent's job unless
+the spawn names another (SYS_SPAWN_IO's `job`); nothing moves a process to
+another job afterwards. Jobs nest, and the root job (id 1) is init's: init
+starts with a `CAP_TYPE_JOB` (6) handle on it holding every right, at
+index 6, generation 7. No other process holds a JOB capability unless one
+is passed to it. The kernel knows no users: which person a job belongs to
+is userspace's to record.
+
+A JOB handle's object is the job's id. Its rights:
+
+| Right | Bit | What it allows |
+|---|---|---|
+| CREATE | 512 | SYS_JOB_CREATE: make a child job |
+| SPAWN | 128 | start a process inside the job (SYS_SPAWN_IO's `job`) |
+| KILL | 256 | SYS_JOB_KILL: end the job and its child jobs, and wait |
+| GRANT | 8 | pass the handle on (seed or grant it), as on every type |
+| INSPECT | 8192 | SYS_JOB_LIST: list the job's processes |
+
+`/sys/proc/<pid>/job` is a process's job id. Ids are never reused, so a
+handle on an ended job names nothing (ESRCH).
+
+#### SYS_JOB_CREATE (245), SYS_JOB_KILL (246), SYS_JOB_LIST (247)
+
+```ritz
+fn sys_job_create(parent: u64) -> i64                    # a packed JOB handle
+fn sys_job_kill(job: u64) -> i64                         # 0
+fn sys_job_list(job: u64, pids: *u64, max: i64) -> i64   # the count
+```
+
+- SYS_JOB_CREATE makes a job under `parent` (CREATE) and returns a handle
+  on it with every right. EPERM without CREATE or for a handle that is not
+  a JOB, ESRCH for an ended parent, EAGAIN when the kernel's 64 jobs are
+  in use, ENOMEM when the caller's table is full.
+- SYS_JOB_KILL (KILL) marks the job and every job under it as ending, so no
+  spawn or job lands in them, marks each of their processes to exit (137,
+  as SYS_KILL does), and returns once none is left. Each process's
+  capabilities go with its exit, so whatever its processes were granted
+  ends with the job. Zombies stay for their parents' wait. A caller inside
+  the job is spared until the rest have exited, then exits itself at its
+  return to user. EPERM without KILL or for the root job, ESRCH for a job
+  already ended.
+- SYS_JOB_LIST (INSPECT) writes the pids of the live processes whose job
+  is `job` itself (not its child jobs), at most `max`, and returns how many
+  there are. EINVAL for a negative `max`, EFAULT for a buffer the caller
+  cannot write.
+- `ritzlib.job` is the typed API: `Job.create_child`, `end`, `pids`,
+  `narrow`, `job_of(pid)`, and `Command.in_job`.
 
 ### Capability Syscalls
 

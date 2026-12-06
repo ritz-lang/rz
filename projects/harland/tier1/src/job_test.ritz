@@ -1,0 +1,253 @@
+# job_test: jobs end as a whole, nest, and hold their processes.
+#
+# init seeds its root JOB handle into this test (index 0). The test makes a
+# job J under the root and a job K under J, and starts /test/job_child:
+# A and B in J, D in K, E in J (E starts grandchild G with no job named),
+# and C with no job named. Every child's stdin is one pipe nobody writes,
+# so each runs until something ends it. Then:
+#
+#   1-4   the handle, the root job and the new jobs are what they claim
+#   5-11  each child's /sys/proc/<pid>/job: A, B, E and G in J, D in K, C
+#         in the root (a child is born into its parent's job)
+#   12    E could not make a job of its own: a process cannot leave its job
+#   13    J lists exactly its own four processes (INSPECT)
+#   14    a handle on J without SPAWN cannot start a process there (Perm)
+#   15-20 ending J returns once A, B, D, E and G have exited (137 each),
+#         K with them
+#   21-23 C, outside J, still runs; K and J take no new process (Srch)
+#
+# Exit 0 only if every step holds; a step number is the failure.
+
+import ritzlib.cap { CapHandle, seeded_handle }
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.job {
+    Job, CAP_TYPE_JOB, ROOT_JOB_ID, JOB_RIGHT_KILL, JOB_RIGHT_INSPECT, JOB_RIGHT_GRANT, job_of,
+}
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_of_bytes }
+import ritzlib.strview { StrView }
+
+const CHILD: StrView = "/test/job_child"
+
+# Start `job_child <mode>` with `stdin` as its stdin, in `job` (None: the
+# test's own job).
+fn start(mode: StrView, job: Option<Job>, stdin: @Fd) -> Result<Child, Errno>
+    let args: [2]StrView = [CHILD, mode]
+    var cmd: Command = command(CHILD, @args)
+    cmd.stdin_from(stdin)
+    match job
+        Some(j) => cmd.in_job(@j)
+        None => pass
+    cmd.spawn()
+
+fn fail(step: StrView, e: Errno, code: i32) -> i32
+    eprint("job_test: {step}: {e.message()}\n")
+    code
+
+# Process `pid` is in job `want`: 0, else `code` after saying why.
+fn check_job(name: StrView, pid: i32, want: u64, code: i32) -> i32
+    match job_of(pid)
+        Ok(got) =>
+            if got == want
+                return 0
+            eprint("job_test: {name} (pid {pid}) is in job {got}, not {want}\n")
+            code
+        Err(e) => fail(name, e, code)
+
+# `child` was ended by its job: it exited 137. 0, else `code`.
+fn check_ended(name: StrView, child: @&Child, code: i32) -> i32
+    match child.wait()
+        Ok(status) =>
+            if status == 137
+                return 0
+            eprint("job_test: {name} exited {status}, not 137\n")
+            code
+        Err(e) => fail(name, e, code)
+
+# The children job_test starts, and G, the one E starts.
+struct Fleet
+    a: Child
+    b: Child
+    c: Child
+    d: Child
+    e: Child
+    g_pid: i32
+    refused: i64            # the errno E's own job_create got
+
+# Steps 7-12: each process is in the job it was started in, or born into.
+fn check_members(f: @Fleet, j_id: u64, k_id: u64) -> i32
+    var step: i32 = check_job("A", f.a.pid(), j_id, 7)
+    if step == 0
+        step = check_job("B", f.b.pid(), j_id, 8)
+    if step == 0
+        step = check_job("C", f.c.pid(), ROOT_JOB_ID, 9)
+    if step == 0
+        step = check_job("D", f.d.pid(), k_id, 10)
+    if step == 0
+        step = check_job("E", f.e.pid(), j_id, 11)
+    if step == 0
+        step = check_job("G", f.g_pid, j_id, 11)
+    if step != 0
+        return step
+    if f.refused != Errno.Perm.code() as i64
+        eprint("job_test: E made a job with a CHANNEL handle (errno {f.refused})\n")
+        return 12
+    0
+
+# Steps 13-14: J lists its own four processes, and a handle on J without
+# SPAWN starts nothing there.
+fn check_rights(j: @Job, hold: @Fd) -> i32
+    var listed: [8]u64 = [0; 8]
+    match j.pids(@listed)
+        Ok(n) =>
+            if n != 4
+                eprint("job_test: J lists {n} processes, not A, B, E and G\n")
+                return 13
+        Err(err) => return fail("list J", err, 13)
+    let no_spawn: Job = match j.narrow(JOB_RIGHT_KILL | JOB_RIGHT_INSPECT | JOB_RIGHT_GRANT)
+        Ok(job) => job
+        Err(err) => return fail("narrow J", err, 14)
+    match start("wait", Some(no_spawn), hold)
+        Ok(_) =>
+            eprint("job_test: a handle without SPAWN started a process in J\n")
+            14
+        Err(err) =>
+            if err.code() != Errno.Perm.code()
+                return fail("spawn without SPAWN", err, 14)
+            0
+
+# Steps 15-20: ending J returns once A, B, D, E and G have exited.
+fn check_end(f: @&Fleet, j: @Job) -> i32
+    match j.end()
+        Ok(_) => pass
+        Err(err) => return fail("end J", err, 15)
+    var step: i32 = check_ended("A", @&f.a, 16)
+    if step == 0
+        step = check_ended("B", @&f.b, 17)
+    if step == 0
+        step = check_ended("D", @&f.d, 18)
+    if step == 0
+        step = check_ended("E", @&f.e, 19)
+    if step != 0
+        return step
+    match job_of(f.g_pid)
+        Ok(_) =>
+            eprint("job_test: G outlived its job\n")
+            20
+        Err(_) => 0
+
+# Steps 21-23: C, outside J, still runs, and neither J nor K, ended with
+# it, takes anything new. C is ended here.
+fn check_aftermath(f: @&Fleet, j: @Job, k: @Job, hold: @Fd) -> i32
+    match f.c.try_wait()
+        Ok(status) =>
+            match status
+                Some(_) =>
+                    eprint("job_test: C, outside J, did not survive its end\n")
+                    return 21
+                None => pass
+        Err(err) => return fail("C's status", err, 21)
+    match k.end()
+        Ok(_) =>
+            eprint("job_test: K outlived J\n")
+            return 22
+        Err(err) =>
+            if err.code() != Errno.Srch.code()
+                return fail("end K", err, 22)
+    match start("wait", Some(*j), hold)
+        Ok(_) =>
+            eprint("job_test: a process started in an ended job\n")
+            return 23
+        Err(err) =>
+            if err.code() != Errno.Srch.code()
+                return fail("spawn into ended J", err, 23)
+    match f.c.kill()
+        Ok(_) => pass
+        Err(err) => return fail("kill C", err, 21)
+    match f.c.wait()
+        Ok(_) => 0
+        Err(err) => fail("wait C", err, 21)
+
+# Steps 5-6: start A-E with `hold` as their stdin, and read G's pid and
+# E's refusal from E.
+fn start_fleet(j: @Job, k: @Job, hold: @Fd) -> Result<Fleet, i32>
+    var report: Pipe = match pipe()
+        Ok(p) => p
+        Err(err) => return Err(fail("pipe", err, 5))
+    let a: Child = match start("wait", Some(*j), hold)
+        Ok(child) => child
+        Err(err) => return Err(fail("start A", err, 5))
+    let b: Child = match start("wait", Some(*j), hold)
+        Ok(child) => child
+        Err(err) => return Err(fail("start B", err, 5))
+    let c: Child = match start("wait", None, hold)
+        Ok(child) => child
+        Err(err) => return Err(fail("start C", err, 5))
+    let d: Child = match start("wait", Some(*k), hold)
+        Ok(child) => child
+        Err(err) => return Err(fail("start D", err, 5))
+    let nest_args: [2]StrView = [CHILD, "nest"]
+    var nest: Command = command(CHILD, @nest_args)
+    nest.stdin_from(hold)
+    nest.stdout_to(@report.write)
+    nest.in_job(j)
+    let e: Child = match nest.spawn()
+        Ok(child) => child
+        Err(err) => return Err(fail("start E", err, 5))
+    match report.write.close()
+        Ok(_) => pass
+        Err(err) => return Err(fail("close report", err, 5))
+    var g_pid: i64 = 0
+    var refused: i64 = 0
+    match report.read.read_exact(span_of_bytes<i64>(@&g_pid))
+        Ok(_) => pass
+        Err(err) => return Err(fail("read G's pid", err, 6))
+    match report.read.read_exact(span_of_bytes<i64>(@&refused))
+        Ok(_) => pass
+        Err(err) => return Err(fail("read E's refusal", err, 6))
+    Ok(Fleet { a: a, b: b, c: c, d: d, e: e, g_pid: g_pid as i32, refused: refused })
+
+pub fn main() -> i32
+    let root: Job = Job.from_handle(seeded_handle(0))
+    if not root.handle().is_type(CAP_TYPE_JOB)
+        eprint("job_test: init seeded no JOB handle at index 0\n")
+        return 1
+    match root.id()
+        Ok(id) =>
+            if id != ROOT_JOB_ID
+                eprint("job_test: the root job is {id}\n")
+                return 2
+        Err(e) => return fail("root id", e, 2)
+    let j: Job = match root.create_child()
+        Ok(job) => job
+        Err(e) => return fail("create J", e, 3)
+    let k: Job = match j.create_child()
+        Ok(job) => job
+        Err(e) => return fail("create K", e, 4)
+    let j_id: u64 = match j.id()
+        Ok(id) => id
+        Err(e) => return fail("J's id", e, 4)
+    let k_id: u64 = match k.id()
+        Ok(id) => id
+        Err(e) => return fail("K's id", e, 4)
+
+    var hold: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) => return fail("pipe", e, 5)
+    var fleet: Fleet = match start_fleet(@j, @k, @hold.read)
+        Ok(f) => f
+        Err(step) => return step
+    var step: i32 = check_members(@fleet, j_id, k_id)
+    if step == 0
+        step = check_rights(@j, @hold.read)
+    if step == 0
+        step = check_end(@&fleet, @j)
+    if step == 0
+        step = check_aftermath(@&fleet, @j, @k, @hold.read)
+    if step != 0
+        return step
+    print("[job_test] PASS: a job ends as a whole with its child jobs, and holds its processes\n")
+    0

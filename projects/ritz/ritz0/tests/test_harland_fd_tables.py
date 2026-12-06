@@ -1017,7 +1017,7 @@ def test_spawn_gives_the_child_a_table_and_undoes_it_on_failure():
     assert start < begin.index("fs_process_select(parent_pid)") < begin.index("vmm_create_user_pml4()")
     # (a sys_spawn child inherits the parent's ambient capabilities; the
     # kernel's process_spawn_program passes false, #4735)
-    assert body.index("spawn_child_begin(parent_pid, inherit_caps, stdio, caps)") < body.index("vmm_switch_pml4(child_pml4)")
+    assert body.index("spawn_child_begin(parent_pid, inherit_caps, stdio, caps, job)") < body.index("vmm_switch_pml4(child_pml4)")
     # every later failure path gives it back: spawn_undo ends the child's table
     fails = re.findall(r"vmm_switch_pml4\(parent_pml4\)\n(\s+)(\S.*)\n", body)
     fail_lines = [line for _, line in fails]
@@ -1031,7 +1031,7 @@ def test_spawn_gives_the_child_a_table_and_undoes_it_on_failure():
     # #4881)
     assert "spawn_image(image, arg0, arg1, PROC_BSP_CPU)" in _fn(PROCESS, "process_spawn_image")
     image = _fn(PROCESS, "spawn_image")
-    assert "spawn_child_begin(parent_pid, false, None, spawn_caps_empty())" in image
+    assert "spawn_child_begin(parent_pid, false, None, spawn_caps_empty(), None)" in image
     assert begin.index("if inherit_caps") < begin.index("cap_inherit_ambient(")
     assert begin.index("spawn_seed_caps(") < begin.index("cap_inherit_ambient("), "seeds precede inheritance"
     # every failure after the child exists gives its slot back

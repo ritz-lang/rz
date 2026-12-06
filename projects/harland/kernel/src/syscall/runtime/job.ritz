@@ -1,0 +1,185 @@
+# Harland Syscall Runtime - jobs (docs/USERS.md part 2, "Jobs")
+#
+# The kernel's one job table (proc/job.ritz) and the syscalls on a JOB
+# capability:
+#
+#   job_create(parent) -> a JOB handle with every right on a new child job
+#                         of `parent`; needs CREATE on `parent`
+#   job_kill(job)      -> 0 once every process of `job` and its child jobs
+#                         has exited; needs KILL
+#   job_list(job, pids, max) -> how many processes are in `job` itself, the
+#                         first `max` of their pids written to `pids`;
+#                         needs INSPECT
+#
+# A spawn names the job its child starts in through SpawnIo.job (a JOB
+# handle with SPAWN; job_for_spawn), else the child is born into its
+# parent's. Nothing moves a process to another job afterwards.
+#
+# Ending a job: begin_end marks it and its child jobs Ending, so no spawn or
+# job_create lands in them, then every live process inside is marked to
+# exit (proc_mark_exit) and the caller sleeps (BLOCK_JOB) until none is
+# left; each exit wakes it (job_process_exited). Their capabilities go as
+# each exits. A caller inside the job it ends is spared until the rest have
+# gone, then marked too: it exits at its return to user.
+#
+# Each handler is a `fn(rdi, rsi, rdx, r10) -> i64` registered in
+# syscall/runtime/entry.ritz: syscall_table_init.
+
+import io { disable_interrupts, enable_interrupts }
+import mm.uptr { uptr_check_write }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr }
+import syscall.errno { Errno }
+import proc.job { JobTable, JobError, ROOT_JOB }
+import proc.table {
+    MAX_PROCS, PROC_FREE, PROC_ZOMBIE, BLOCK_JOB, proc_at, proc_state, proc_job, proc_set_job,
+    proc_current, proc_current_slot, proc_current_pid, proc_block, proc_wake, proc_mark_exit,
+    proc_reap_pending,
+}
+import proc.sched { sched_block }
+import cap.table { CapTable, cap_table_get, cap_table_lookup, cap_table_insert }
+import cap.types {
+    CapHandle, CapEntry, CAP_TYPE_JOB, CAP_RIGHT_ALL, CAP_RIGHT_CREATE, CAP_RIGHT_SPAWN,
+    CAP_RIGHT_KILL, CAP_RIGHT_INSPECT, cap_handle_pack, cap_handle_unpack, cap_handle_is_valid,
+}
+
+var g_jobs: JobTable
+
+# Boot: only the root job, and init (the running process) in it. After
+# process_create_init made init.
+pub fn jobs_boot()
+    g_jobs.reset()
+    proc_set_job(proc_current_slot(), ROOT_JOB)
+
+# The id of the job `packed` names in the caller's table, when the handle
+# is a JOB capability holding `right`: Err(Perm) otherwise, Err(Srch) when
+# that job has ended or is ending.
+fn held_job(packed: u64, right: u32) -> Result<u64, Errno>
+    let table: *CapTable = cap_table_get(proc_current_pid() as u32)
+    if table == null
+        return Err(Errno.Perm)
+    let entry: *CapEntry = cap_table_lookup(table, cap_handle_unpack(packed))
+    if entry == null or entry.cap_type != CAP_TYPE_JOB or (entry.rights & right) != right
+        return Err(Errno.Perm)
+    if not g_jobs.is_live(entry.object_id)
+        return Err(Errno.Srch)
+    Ok(entry.object_id)
+
+# The job a spawn puts its child in: None for SpawnIo.job 0 (the parent's
+# own), else the job of that JOB handle, which needs SPAWN (Err(Perm)
+# without it, Err(Srch) for a job that has ended).
+pub fn job_for_spawn(packed: u64) -> Result<Option<u64>, Errno>
+    if packed == 0
+        return Ok(None)
+    Ok(Some(held_job(packed, CAP_RIGHT_SPAWN)?))
+
+# A new process may start in job `job`: it is live, not ending.
+pub fn job_takes_process(job: u64) -> bool
+    g_jobs.is_live(job)
+
+# A process has exited: whoever is ending a job looks again.
+pub fn job_process_exited()
+    proc_wake(BLOCK_JOB)
+
+# The process in slot `slot` is live and inside job `job` or a job under it.
+fn slot_in_job(slot: i32, job: u64) -> bool
+    let st: u8 = proc_state(slot)
+    st != PROC_FREE and st != PROC_ZOMBIE and g_jobs.within(proc_job(slot), job)
+
+# Mark every live process of `job` and its child jobs to exit, the caller
+# left out: how many are still live.
+fn mark_job(job: u64, me: i32) -> i32
+    var live: i32 = 0
+    for i in 0..MAX_PROCS
+        if i != me and slot_in_job(i, job)
+            match proc_mark_exit(proc_at(i).pid)
+                Ok(_) => pass
+                Err(_) => pass
+            live += 1
+    live
+
+# Sleep until no process of `job` but the caller is live. False if the
+# caller was itself told to exit meanwhile.
+fn wait_job_empty(job: u64, me: i32) -> bool
+    disable_interrupts()
+    var left: i32 = mark_job(job, me)
+    while left > 0 and not proc_reap_pending(proc_current())
+        proc_block(BLOCK_JOB, 0)
+        sched_block()
+        left = mark_job(job, me)
+    enable_interrupts()
+    left == 0
+
+fn job_errno(e: JobError) -> Errno
+    match e
+        JobError.Full => Errno.Again
+        JobError.NoJob => Errno.Srch
+        JobError.Root => Errno.Perm
+
+# job_create(parent): a new job under the one `parent` names. Its packed
+# handle, every right; Errno.Perm without CREATE, Errno.Srch for an ended
+# parent, Errno.Again when the job table is full, Errno.NoMem when the
+# caller's capability table is.
+pub fn sys_job_create_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let parent: u64 = match held_job(rdi, CAP_RIGHT_CREATE)
+        Ok(id) => id
+        Err(e) => return e as i64
+    let job: u64 = match g_jobs.create(parent)
+        Ok(id) => id
+        Err(e) => return job_errno(e) as i64
+    let table: *CapTable = cap_table_get(proc_current_pid() as u32)
+    let handle: CapHandle = cap_table_insert(table, CAP_TYPE_JOB, CAP_RIGHT_ALL, job)
+    if not cap_handle_is_valid(handle)
+        g_jobs.finish_end(job)
+        return Errno.NoMem as i64
+    cap_handle_pack(handle) as i64
+
+# job_kill(job): end the job `job` names and every job under it, and wait
+# until each of their processes has exited. 0; Errno.Perm without KILL or
+# for the root job, Errno.Srch for a job already ended, Errno.Again when the
+# caller is itself told to exit while it waits (its exit follows). A caller inside the job
+# exits at its return to user.
+pub fn sys_job_kill_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let job: u64 = match held_job(rdi, CAP_RIGHT_KILL)
+        Ok(id) => id
+        Err(e) => return e as i64
+    match g_jobs.begin_end(job)
+        Ok(_) => pass
+        Err(e) => return job_errno(e) as i64
+    let me: i32 = proc_current_slot()
+    if not wait_job_empty(job, me)
+        return Errno.Again as i64
+    let inside: bool = g_jobs.within(proc_job(me), job)
+    g_jobs.finish_end(job)
+    if inside
+        match proc_mark_exit(proc_current_pid())
+            Ok(_) => pass
+            Err(_) => pass
+    0
+
+# job_list(job, pids, max): the live processes whose job is `job` itself
+# (not its child jobs): their count, the first `max` pids written to
+# `pids` as u64s. Errno.Perm without INSPECT, Errno.Srch for an ended job,
+# Errno.Inval for a negative `max`, Errno.Fault for a buffer the caller
+# cannot write.
+pub fn sys_job_list_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let job: u64 = match held_job(rdi, CAP_RIGHT_INSPECT)
+        Ok(id) => id
+        Err(e) => return e as i64
+    var room: i64 = rdx as i64
+    if room < 0
+        return Errno.Inval as i64
+    if room > MAX_PROCS as i64
+        room = MAX_PROCS as i64
+    if room > 0 and uptr_check_write(rsi as *u8, (room * 8) as u64) != 0
+        return Errno.Fault as i64
+    let out: Span<u64> = span_from_ptr<u64>(rsi as *u64, room)
+    var n: i64 = 0
+    for i in 0..MAX_PROCS
+        let st: u8 = proc_state(i)
+        if st != PROC_FREE and st != PROC_ZOMBIE and proc_job(i) == job
+            if n < room
+                out[n] = proc_at(i).pid
+            n += 1
+    n
