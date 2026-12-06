@@ -13,7 +13,7 @@ own code with no display instead:
 
 | Mode | What one round is |
 |---|---|
-| `first` | read and decode `/usr/share/indium/indium.png`, `Greeter.new` at the 1280x720 surface hint, `configure` to the 1600x900 output prismd gives, set the bar, paint, copy the whole canvas into a buffer (`copy_area`, as `greet_frame` does) |
+| `first` | load `/usr/share/indium/indium.xrgb` (pre-decoded; the measurements below read and decoded `indium.png`), `Greeter.new` at the 1280x720 surface hint, `configure` to the 1600x900 output prismd gives, set the bar, paint (the art is fitted here, once), copy the whole canvas into a buffer (`copy_area`, as `greet_frame` does) |
 | `key` | on a greeter built once and showing the login: type `x`, paint, copy the damage; rub it out, paint, copy the damage (two key-to-frames) |
 
 Each mode repeats for at least 4 s of wall time; `key` runs for nine times
@@ -42,6 +42,15 @@ The two images are the same tree, except that #5728 (Harland guests at
 |---|---|---|---|---|
 | base (unoptimised guests) | 49.4 s | 4.18-4.71 s | 5.2 ms | 1.10-1.52 ms |
 | with #5728 (`-O2`) | 11.3 s | 2.64 s | 6.0 ms | 0.89 ms |
+| `-O2`, splash pre-decoded, fitted once, no re-zeroing | 1.41 s | 0.45 s | | |
+
+The last row is the fix for the findings below: the splash ships as
+`indium.xrgb` and is read straight into a picture, the greeter fits the art
+and allocates its canvas at its first paint (so at prismd's size, once), and
+`calloc` no longer zeroes a block the kernel already zeroed. Its first-frame
+top 10 under KVM has no inflate, PNG or `memset` function in it:
+`cover_picture` (one call) leads the program's own time at 18%, then
+`copy_area`'s per-pixel `Rect.right` and `put_opaque`.
 
 The KVM first frame is the number to watch: TCG time is wall-clock
 emulation and moves with the host's load.

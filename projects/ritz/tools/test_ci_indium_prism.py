@@ -968,9 +968,12 @@ def test_art_mix_matches_the_session():
 
 
 @pytest.mark.unit
-def test_art_png_decoder_reads_filtered_rows():
+def test_art_png_decoder_reads_filtered_rows_and_writes_xrgb(tmp_path):
     """The harness's PNG decoder on a 2x2 RGB PNG whose rows use the Sub
-    and Paeth filters, and on its RGBA form."""
+    and Paeth filters, and on its RGBA form; and the same picture as the
+    pre-decoded splash the image ships (prism session/art.ritz's `.xrgb`):
+    XRGB, the edges as little-endian u32, then each pixel as a
+    little-endian 0x00RRGGBB word."""
     import struct
     import zlib
 
@@ -995,6 +998,12 @@ def test_art_png_decoder_reads_filtered_rows():
     assert art_png.decode_png(png(6, rgba_rows)) == (2, 2, want)
     with pytest.raises(ValueError):
         art_png.decode_png(b"GIF89a")
+    src = tmp_path / "art.png"
+    src.write_bytes(png(2, rgb_rows))
+    out = tmp_path / "art.xrgb"
+    assert art_png.main(["xrgb", str(src), str(out)]) == 0
+    words = bytes([30, 20, 10, 0, 35, 25, 15, 0, 31, 21, 11, 0, 36, 26, 16, 0])
+    assert out.read_bytes() == b"XRGB" + bytes([2, 0, 0, 0, 2, 0, 0, 0]) + words
 
 
 @pytest.mark.unit

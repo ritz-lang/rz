@@ -5,12 +5,15 @@ import ritzlib.fs { unlink, write_file_bytes }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.result { Result }
 import ritzlib.string { String }
+import ritzlib.strview { StrView }
 import ritzlib.testlib { sandbox_path }
 
 import imaging.image { Image, ImageError, Rgba }
 import imaging.png_encode { png_encode }
 
-import session.art { ArtError, Scenery, backdrop_pixel, load_picture, scenery_for, wallpaper_for }
+import session.art {
+    ArtError, Scenery, XrgbError, backdrop_pixel, load_picture, scenery_for, wallpaper_for,
+}
 import session.tile { CANVAS }
 import types.picture { Picture }
 
@@ -22,6 +25,117 @@ fn load_bytes(content: [u8]) -> Result<Picture, ArtError>
     let loaded: Result<Picture, ArtError> = load_picture(path.as_view())
     let _removed: Result<i32, Errno> = unlink(path.as_view())
     loaded
+
+# What loading a scratch `.xrgb` file holding `content` gives.
+fn load_xrgb_bytes(content: [u8]) -> Result<Picture, ArtError>
+    let path: String = sandbox_path("prism_art", ".xrgb")
+    let _written: Result<i64, Errno> = write_file_bytes(path.as_view(), content)
+    let loaded: Result<Picture, ArtError> = load_picture(path.as_view())
+    let _removed: Result<i32, Errno> = unlink(path.as_view())
+    loaded
+
+fn push_le32(out: @&Vec<u8>, v: u32)
+    out.push((v & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push(((v >> 16) & 0xFF) as u8)
+    out.push(((v >> 24) & 0xFF) as u8)
+
+# Pre-decoded art as the image build writes it: `XRGB`, the width and the
+# height as little-endian u32, then each 0x00RRGGBB word, little-endian, rows
+# top to bottom.
+fn xrgb_file(width: u32, height: u32, pixels: [u32]) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    out.push('X')
+    out.push('R')
+    out.push('G')
+    out.push('B')
+    push_le32(@&out, width)
+    push_le32(@&out, height)
+    for p in pixels
+        push_le32(@&out, p)
+    out
+
+# The XrgbError loading `content` gives; fails the calling test otherwise.
+[[test_helper]]
+fn xrgb_error(content: [u8]) -> XrgbError
+    match load_xrgb_bytes(content)
+        Ok(_) =>
+            assert false, "the bytes are not pre-decoded art"
+            XrgbError.BadMagic
+        Err(e) =>
+            assert not e.describe().is_empty(), "the reason can be printed"
+            match e
+                Xrgb(why) => why
+                Read(_) =>
+                    assert false, "the file was read"
+                    XrgbError.BadMagic
+                Decode(_) =>
+                    assert false, "a .xrgb file is never decoded as PNG"
+                    XrgbError.BadMagic
+
+[[test_helper]]
+fn assert_wrong_length(content: [u8])
+    match xrgb_error(content)
+        WrongLength => pass
+        _ =>
+            assert false, "the length is not the header and width * height words"
+
+[[test]]
+fn test_load_picture_reads_pre_decoded_art() -> i32
+    let pix: [3]u32 = [0x00102030, 0x00405060, 0x00A0B0C0]
+    let file: Vec<u8> = xrgb_file(3, 1, @pix)
+    match load_xrgb_bytes(file[0..file.len()])
+        Ok(p) =>
+            assert p.width() == 3
+            assert p.height() == 1
+            assert p.pixel(0, 0) == 0x00102030
+            assert p.pixel(1, 0) == 0x00405060
+            assert p.pixel(2, 0) == 0x00A0B0C0
+        Err(_) =>
+            assert false, "the file holds a picture"
+    0
+
+[[test]]
+fn test_load_picture_refuses_pre_decoded_art_without_its_magic() -> i32
+    let pix: [1]u32 = [0x00102030]
+    var file: Vec<u8> = xrgb_file(1, 1, @pix)
+    file[0] = 'P'
+    match xrgb_error(file[0..file.len()])
+        BadMagic => pass
+        _ =>
+            assert false, "the magic is wrong"
+    0
+
+[[test]]
+fn test_load_picture_refuses_pre_decoded_art_of_the_wrong_length() -> i32
+    let pix: [4]u32 = [1, 2, 3, 4]
+    let words: [u32] = @pix
+    let short: Vec<u8> = xrgb_file(2, 2, words.slice(0, 3))
+    assert_wrong_length(short[0..short.len()])
+    let long: Vec<u8> = xrgb_file(1, 3, @pix)
+    assert_wrong_length(long[0..long.len()])
+    let header: Vec<u8> = xrgb_file(1, 1, words.slice(0, 1))
+    assert_wrong_length(header[0..7])
+    0
+
+[[test]]
+fn test_load_picture_refuses_pre_decoded_art_with_an_edge_out_of_range() -> i32
+    let no_pixels: Vec<u32> = vec_new<u32>()
+    let none: [u32] = no_pixels[0..0]
+    let flat: Vec<u8> = xrgb_file(0, 5, none)
+    match xrgb_error(flat[0..flat.len()])
+        BadSize(w, h) =>
+            assert w == 0
+            assert h == 5
+        _ =>
+            assert false, "an empty edge"
+    let huge: Vec<u8> = xrgb_file(1, 0xFFFFFFFF, none)
+    match xrgb_error(huge[0..huge.len()])
+        BadSize(_, h) =>
+            assert h == 0xFFFFFFFF, "an edge no screen has, refused before any allocation"
+        _ =>
+            assert false, "a huge edge"
+    0
 
 # A 1x2 PNG: (1, 2, 3) over (4, 5, 6), half transparent below.
 fn two_pixel_png() -> Vec<u8>
@@ -48,9 +162,9 @@ fn test_load_picture_decodes_a_png_file() -> i32
             assert false, "the file holds a picture"
     0
 
-[[test]]
-fn test_load_picture_names_a_file_it_cannot_read() -> i32
-    let path: String = sandbox_path("prism_art_missing", ".png")
+[[test_helper]]
+fn assert_unreadable(suffix: StrView)
+    let path: String = sandbox_path("prism_art_missing", suffix)
     match load_picture(path.as_view())
         Ok(_) =>
             assert false, "there is no file"
@@ -59,7 +173,14 @@ fn test_load_picture_names_a_file_it_cannot_read() -> i32
                 Read(_) => pass
                 Decode(_) =>
                     assert false, "a missing file is a read error"
+                Xrgb(_) =>
+                    assert false, "a missing file is a read error"
             assert not e.describe().is_empty(), "the reason can be printed"
+
+[[test]]
+fn test_load_picture_names_a_file_it_cannot_read() -> i32
+    assert_unreadable(".png")
+    assert_unreadable(".xrgb")
     0
 
 [[test]]
@@ -77,6 +198,8 @@ fn test_load_picture_names_bytes_that_are_not_an_image() -> i32
                             assert false, "the signature is wrong"
                 Read(_) =>
                     assert false, "the file was read"
+                Xrgb(_) =>
+                    assert false, "a .png file is never read as pre-decoded art"
             assert e.describe().as_view().eq("not a PNG or JPEG image")
     0
 
@@ -112,6 +235,24 @@ fn test_scenery_covers_the_screen_and_no_art_allocates_nothing() -> i32
     let none: Picture = Picture.solid(0, 0, 0)
     let empty: Scenery = scenery_for(@none, 40, 30)
     assert empty.backdrop().is_empty(), "no art, no backdrop"
+    0
+
+# A scenery laid out but not fitted has the fitted one's stage and no
+# backdrop; fitting it gives the fitted one's backdrop, and only once.
+[[test]]
+fn test_scenery_fits_its_art_once_when_asked() -> i32
+    let art: Picture = Picture.solid(4, 4, 0x00102030)
+    let fitted: Scenery = scenery_for(@art, 40, 30)
+    var later: Scenery = Scenery.unfitted(@art, 40, 30)
+    assert later.stage().bar().top() == fitted.stage().bar().top(), "the same stage"
+    assert later.stage().field().left() == fitted.stage().field().left()
+    assert later.backdrop().is_empty(), "nothing scaled yet"
+    later.fit(@art)
+    assert later.backdrop().width() == 40
+    assert later.backdrop().pixel(39, 29) == fitted.backdrop().pixel(39, 29), "the same backdrop"
+    let other: Picture = Picture.solid(4, 4, 0x00FFFFFF)
+    later.fit(@other)
+    assert later.backdrop().pixel(0, 0) == 0x00102030, "a fitted scenery is not fitted again"
     0
 
 # A cloned scenery is the same stage over the same backdrop.

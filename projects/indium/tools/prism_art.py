@@ -8,12 +8,19 @@ that arithmetic, with the constants read from the Ritz sources, so the boot
 harness can say what any screen pixel of the splash, the login or the
 desktop must be. Only what the art uses is decoded: 8-bit truecolour (RGB
 or RGBA, alpha dropped), not interlaced.
+
+It also writes the splash the image ships pre-decoded, which session/art.ritz
+reads with nothing to inflate:
+
+    python3 prism_art.py xrgb IN.png OUT.xrgb
 """
 
 from __future__ import annotations
 
+import os
 import re
 import struct
+import sys
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +33,10 @@ DESK_SRC = SESSION_SRC / "desk.ritz"
 ASSETS = ROOT / "projects" / "indium" / "assets"
 SPLASH_PNG = ASSETS / "indium.png"
 WALLPAPER_PNG = ASSETS / "indium-wallpaper.png"
+
+# session/art.ritz's pre-decoded art: this magic, the width and the height as
+# little-endian u32, then each pixel as a little-endian 0x00RRGGBB word.
+XRGB_MAGIC = b"XRGB"
 
 FRAC_BITS = 8
 FRAC_ONE = 1 << FRAC_BITS
@@ -306,3 +317,28 @@ def unfilter(kind: int, line: bytearray, prev: bytearray, bpp: int) -> None:
 def load_picture(path: Path) -> Picture:
     width, height, rgb = decode_png(path.read_bytes())
     return Picture(width, height, rgb)
+
+
+def xrgb_bytes(pic: Picture) -> bytes:
+    """`pic` as pre-decoded art: a 0x00RRGGBB word, little-endian, is the
+    bytes blue, green, red, 0."""
+    pixels = bytearray(pic.width * pic.height * 4)
+    pixels[0::4] = pic.rgb[2::3]
+    pixels[1::4] = pic.rgb[1::3]
+    pixels[2::4] = pic.rgb[0::3]
+    return XRGB_MAGIC + struct.pack("<II", pic.width, pic.height) + bytes(pixels)
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 3 or argv[0] != "xrgb":
+        print("usage: prism_art.py xrgb IN.png OUT.xrgb", file=sys.stderr)
+        return 2
+    out = Path(argv[2])
+    scratch = out.with_name(out.name + ".new")
+    scratch.write_bytes(xrgb_bytes(load_picture(Path(argv[1]))))
+    os.replace(scratch, out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

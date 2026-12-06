@@ -2004,6 +2004,7 @@ struct Span<T>
 | `s.to(end)` | `fn(end: i64) -> Span<T>` | From the beginning to `end` |
 | `s.copy_from(src)` | `fn(src: Span<T>) -> i64` | Copy `min(s.len, src.len)` elements of `src` to the front of `s`, overlap-safe; returns the count. Replaces `memcpy`/`memmove` |
 | `s.fill(v)` | `fn(v: T)` | Set every element to `v`. Replaces `memset` |
+| `s.as_bytes()` | `fn() -> Span<u8>` | The elements' bytes, `len * sizeof(T)` of them, viewing the same memory: read a file straight into a buffer of plain-data words |
 | `s.zero()` | `fn()` | Zero every byte (`len * sizeof(T)`). Replaces `memzero(p, n)` |
 | `s.secure_zero()` | `fn()` | Zero every byte with volatile stores the optimiser cannot remove: wipe keys with `key.secure_zero()`. Replaces `secure_zero(p, n)` |
 
