@@ -98,7 +98,6 @@ FONT_SRC = ROOT / "projects" / "angelo" / "src" / "mono.ritz"
 FONT_DATA_SRC = ROOT / "projects" / "angelo" / "src" / "mono_data.ritz"
 TILE_SRC = ROOT / "projects" / "prism" / "src" / "session" / "tile.ritz"
 THEME_SRC = ROOT / "projects" / "prism" / "src" / "term" / "theme.ritz"
-DESK_SRC = ROOT / "projects" / "prism" / "src" / "session" / "desk.ritz"
 LAUNCHER_SRC = ROOT / "projects" / "prism" / "src" / "wm" / "launcher.ritz"
 sys.path.insert(0, str(FBCON_TOOLS))
 
@@ -480,9 +479,9 @@ def load_tile(
 
 
 MARGIN, PAD, GAP, TILE_BG, TILE_BORDER = load_tile()
-# The painter's ink (session/desk.ritz INK, the theme's foreground): the
-# cursor block is this colour.
-INK = colour_const("INK", DESK_SRC.read_text(), THEME_SRC)
+# The cursor block's colour (term/theme.ritz TERM_CURSOR, which
+# session/desk.ritz paints the cursor cell with).
+CURSOR = colour_const("TERM_CURSOR", THEME_SRC.read_text())
 
 
 def load_dots(src: Path = TILE_SRC) -> tuple[int, int, tuple[int, int, int]]:
@@ -846,7 +845,7 @@ def caret_cells(
 ) -> list[tuple[int, int]]:
     """The grid cells the painter filled with the cursor block, in reading
     order. The cursor is the cell with its colours swapped; at a blank insert
-    point that is a solid INK fill, so every sampled pixel matches INK."""
+    point that is a solid CURSOR fill, so every sampled pixel matches it."""
     font_w, font_h, _ = face
     cols, rows = grid_size(width, height, font_w, font_h)
     ox, oy = tile_origin(width, height)
@@ -855,7 +854,7 @@ def caret_cells(
         for col in range(cols):
             x0, y0 = ox + col * font_w, oy + row * font_h
             if all(
-                pixel(rgb, width, x0 + gx, y0 + gy) == INK
+                pixel(rgb, width, x0 + gx, y0 + gy) == CURSOR
                 for gy in range(font_h)
                 for gx in range(font_w)
             ):
