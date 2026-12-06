@@ -502,13 +502,14 @@ lexis/
 
 ### Phase 1: Foundation
 - [ ] DOM types (Node, Element, Text, Attribute)
-- [ ] HTML tag enum
-- [ ] Basic HTML tokenizer (enough for simple tags)
-- [ ] Basic tree builder (no complex insertion modes)
+- [x] HTML tag enum
+- [x] Basic HTML tokenizer (enough for simple tags)
+- [x] Basic tree builder (no complex insertion modes)
 
 ### Phase 2: HTML Compliance
-- [ ] Full tokenizer state machine
-- [ ] Character entity decoding
+- [ ] Full tokenizer state machine (RCDATA, RAWTEXT, script data and PLAINTEXT
+      are done; escaped script data, CDATA and DOCTYPE public/system ids are not)
+- [x] Character entity decoding
 - [ ] All insertion modes
 - [ ] Adoption agency algorithm
 - [ ] Parse error handling

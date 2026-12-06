@@ -999,7 +999,8 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
 
             # A call through a local or global function pointer
             if fn_name in self.locals or fn_name in self.globals:
-                callee = self._lookup_var(fn_name)
+                # Through an alias of one too (`type Pick = fn(i32) -> i32`).
+                callee = self._resolve_alias(self._lookup_var(fn_name))
                 slots = callee.params if isinstance(callee, rast.FnType) else []
                 lent = callee.lent if isinstance(callee, rast.FnType) else ()
                 for i, arg in enumerate(expr.args):

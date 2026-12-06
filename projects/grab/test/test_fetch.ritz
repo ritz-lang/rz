@@ -23,9 +23,10 @@ import dns.resolver { ResolveError }
 
 import lib.dial { Endpoint }
 import lib.exit { ExitCode }
-import lib.fetch { Exchange, FetchError, Wire, exchange, fetch }
+import lib.fetch { Exchange, FetchError, Fetched, exchange, fetch }
 import lib.protocol { RangeSpec }
-import lib.options { BodyKind, Header, Options, Output }
+import lib.request { Wire }
+import lib.options { Options }
 import lib.tcp_dial { dial_tcp }
 
 # "hello", `gzip.compress(b"hello", 9, mtime=0)` in Python.
@@ -72,16 +73,7 @@ fn url_of(text: StrView) -> Url
 
 [[test_helper]]
 fn default_opts() -> Options
-    Options {
-        url: "", output: Output.Stdout,
-        headers: vec_new<Header>(), head: false, silent: false,
-        verbose: false, compressed: false, fail_on_status: false,
-        max_time_ms: None, max_redirects: 10,
-        retry: 0, retry_delay_ms: None, retry_max_time_ms: None,
-        method: None, body: string_new(), body_kind: BodyKind.None,
-        upload: None, continue_at: None, range: None,
-        cacert: None, insecure: false, allow_downgrade: false,
-    }
+    Options.for_url("")
 
 # A GET request with no body or range.
 [[test_helper]]
@@ -101,7 +93,7 @@ fn test_exchange_reads_a_content_length_body() -> i32
     match exchange(@&client, @url, wire_of(Method.Get), @opts)
         Ok(result) =>
             match result
-                Exchange.Reply(status, head, body, _, _) =>
+                Exchange.Reply(status, head, body, _, _, _) =>
                     assert status == 200, "status"
                     assert head.starts_with("HTTP/1.1 200"), "head"
                     assert body.as_view().eq("hello"), "body"
@@ -110,6 +102,50 @@ fn test_exchange_reads_a_content_length_body() -> i32
                     pass
         Err(_) =>
             assert false, "the 200 exchange succeeds"
+            pass
+    0
+
+[[test]]
+fn test_exchange_keeps_the_content_type() -> i32
+    let input = bytes_of(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok"
+    )
+    var client: Client<CannedStream> = client_from(input)
+    let url = url_of("http://127.0.0.1/")
+    let opts = default_opts()
+    match exchange(@&client, @url, wire_of(Method.Get), @opts)
+        Ok(result) =>
+            match result
+                Exchange.Reply(_, _, _, content_type, _, _) =>
+                    match content_type
+                        Some(value) =>
+                            assert value.eq("text/plain"), "the field's value"
+                        None =>
+                            assert false, "the Content-Type is kept"
+                _ =>
+                    assert false, "a 200 exchange is a reply"
+                    pass
+        Err(_) =>
+            assert false, "the exchange succeeds"
+            pass
+    0
+
+[[test]]
+fn test_exchange_without_a_content_type_has_none() -> i32
+    let input = bytes_of("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    var client: Client<CannedStream> = client_from(input)
+    let url = url_of("http://127.0.0.1/")
+    let opts = default_opts()
+    match exchange(@&client, @url, wire_of(Method.Get), @opts)
+        Ok(result) =>
+            match result
+                Exchange.Reply(_, _, _, content_type, _, _) =>
+                    assert content_type.is_none(), "no field, no value"
+                _ =>
+                    assert false, "a 200 exchange is a reply"
+                    pass
+        Err(_) =>
+            assert false, "the exchange succeeds"
             pass
     0
 
@@ -124,7 +160,7 @@ fn test_exchange_decodes_a_chunked_body() -> i32
     match exchange(@&client, @url, wire_of(Method.Get), @opts)
         Ok(result) =>
             match result
-                Exchange.Reply(status, head, body, _, _) =>
+                Exchange.Reply(status, head, body, _, _, _) =>
                     assert status == 200, "status"
                     assert head.contains("chunked"), "chunked head"
                     assert body.as_view().eq("hello"), "chunked body"
@@ -147,7 +183,7 @@ fn test_exchange_decodes_a_gzip_body() -> i32
     match exchange(@&client, @url, wire_of(Method.Get), @opts)
         Ok(result) =>
             match result
-                Exchange.Reply(status, head, body, _, _) =>
+                Exchange.Reply(status, head, body, _, _, _) =>
                     assert status == 200, "status"
                     assert head.contains("Content-Encoding: gzip"), "gzip head"
                     assert body.as_view().eq("hello"), "gzip is undone"
@@ -168,7 +204,7 @@ fn test_exchange_head_reads_no_body() -> i32
     match exchange(@&client, @url, wire_of(Method.Head), @opts)
         Ok(result) =>
             match result
-                Exchange.Reply(status, head, body, _, _) =>
+                Exchange.Reply(status, head, body, _, _, _) =>
                     assert status == 200, "status"
                     assert head.starts_with("HTTP/1.1 200"), "head"
                     assert body.is_empty(), "HEAD has no body"
@@ -209,7 +245,7 @@ fn test_exchange_keeps_a_404_body() -> i32
     match exchange(@&client, @url, wire_of(Method.Get), @opts)
         Ok(result) =>
             match result
-                Exchange.Reply(status, head, body, _, _) =>
+                Exchange.Reply(status, head, body, _, _, _) =>
                     assert status == 404, "status"
                     assert head.starts_with("HTTP/1.1 404"), "head"
                     assert body.as_view().eq("missing"), "the error body is read"
@@ -381,6 +417,30 @@ fn test_fetch_resolves_a_name_and_dials_its_ipv4_address() -> i32
         Err(why) =>
             eprint("{why.describe().as_view()}\n")
             assert false, "files.test resolves and fetches"
+    0
+
+# A 200 text/html "hi" from any address.
+fn dial_html(at: @Endpoint) -> Result<CannedStream, StreamError>
+    var input: Vec<u8> = vec_new<u8>()
+    input.push_view("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n")
+    input.push_view("Content-Length: 2\r\n\r\nhi")
+    Ok(CannedStream { input: input, pos: 0 })
+
+[[test]]
+fn test_fetch_returns_the_content_type_with_the_body() -> i32
+    let opts = default_opts()
+    let got = fetch<CannedStream>("http://192.0.2.7/", @opts, dial_html, lookup_never)
+    let fetched: Fetched = match got
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the literal fetches"
+            return 1
+    assert fetched.body.as_view().eq("hi"), "the body"
+    match fetched.content_type_value()
+        Some(value) =>
+            assert value.eq("text/html; charset=utf-8"), "the Content-Type"
+        None =>
+            assert false, "the reply's Content-Type is kept"
     0
 
 [[test]]
@@ -558,7 +618,7 @@ fn test_exchange_sends_a_post_body_with_its_length() -> i32
     match exchange(@&client, @url, wire, @opts)
         Ok(result) =>
             match result
-                Exchange.Reply { status, head, body, content_disposition, retry_after } =>
+                Exchange.Reply(status, _, body, _, _, _) =>
                     assert status == 200, "status"
                     assert body.as_view().eq("ok"), "the reply body"
                 _ =>
@@ -590,7 +650,7 @@ fn test_exchange_sends_range_and_if_range() -> i32
     match exchange(@&client, @url, wire, @opts)
         Ok(result) =>
             match result
-                Exchange.Reply { status, head, body, content_disposition, retry_after } =>
+                Exchange.Reply(status, _, body, _, _, _) =>
                     assert status == 206, "status"
                     assert body.as_view().eq("hello"), "the named bytes"
                 _ =>

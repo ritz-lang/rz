@@ -1,0 +1,111 @@
+# test/test_load.ritz - loading a page from a file, or over HTTP from
+# test/page_server.py on 127.0.0.1. No public address is touched.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.process { Process, spawn }
+import ritzlib.span { span_from_ptr }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import grab.fetch { FetchError }
+import lib.load { LoadError, Source, is_web_address, load }
+
+# A page_server.py child and the base URL it serves on.
+struct Server
+    child: Process
+    base: String
+
+[[test_helper]]
+fn start_server() -> Server
+    let argv: [1]StrView = ["test/page_server.py"]
+    var child: Process = match spawn("python3", span_from_ptr<StrView>(@argv[0], 1))
+        Ok(process) => process
+        Err(_) =>
+            assert false, "python3 runs the page server"
+            var none: Process
+            return Server { child: none, base: string_new() }
+    let port_line: Vec<u8> = child.read_line()
+    let port: i64 = port_line.as_view().trim().parse_i64().unwrap_or(0)
+    assert port > 0, "the server prints its port"
+    var base: String = string_new()
+    format_into(@&base, "http://127.0.0.1:{port}")
+    Server { child: child, base: base }
+
+fn url_at(server: @Server, path: StrView) -> String
+    var url: String = string_new()
+    format_into(@&url, "{server.base.as_view()}{path}")
+    url
+
+[[test]]
+fn test_is_web_address_takes_http_and_https_only() -> i32
+    assert is_web_address("http://example.com/")
+    assert is_web_address("https://example.com/")
+    assert not is_web_address("page.html")
+    assert not is_web_address("pages/http://x")
+    assert not is_web_address("ftp://example.com/")
+    assert is_web_address("HTTPS://example.com/"), "a scheme is case-insensitive"
+    assert not is_web_address("http:"), "shorter than any prefix"
+    0
+
+[[test]]
+fn test_load_reads_a_local_file() -> i32
+    match load("test/fixtures/links.html")
+        Ok(source) =>
+            assert source.html.starts_with("<p>See <a href=\"/about\">")
+            assert source.content_type_value().is_none()
+            assert source.base().is_none()
+        Err(_) =>
+            assert false, "the fixture loads"
+    0
+
+[[test]]
+fn test_load_names_a_missing_file() -> i32
+    match load("test/fixtures/no-such-page.html")
+        Ok(_) =>
+            assert false, "a missing file does not load"
+        Err(why) =>
+            assert why.describe().eq("cannot read it: No such file or directory")
+    0
+
+[[test]]
+fn test_load_fetches_gzip_follows_redirects_and_refuses_errors() -> i32
+    var server = start_server()
+    let moved = url_at(@server, "/moved")
+    match load(moved.as_view())
+        Ok(source) =>
+            assert source.html.starts_with("<html><head><title>t</title>"), "the gzip body, decoded"
+            match source.content_type_value()
+                Some(value) =>
+                    assert value.eq("text/html; charset=utf-8")
+                None =>
+                    assert false, "the Content-Type is kept"
+            match source.base()
+                Some(url) =>
+                    let want = url_at(@server, "/page")
+                    assert url.to_string().eq(want.as_view()), "the base is where the redirect ended"
+                None =>
+                    assert false, "a fetch has a base"
+        Err(_) =>
+            assert false, "/moved loads"
+    let missing = url_at(@server, "/missing")
+    match load(missing.as_view())
+        Ok(_) =>
+            assert false, "a 404 is not a page"
+        Err(why) =>
+            assert why.describe().eq("the server answered HTTP 404")
+    server.child.kill()
+    server.child.cleanup()
+    0
+
+[[test]]
+fn test_load_reports_a_failed_fetch() -> i32
+    match load("http://127.0.0.1:1/")
+        Ok(_) =>
+            assert false, "nothing listens on port 1"
+        Err(why) =>
+            match why
+                Fetch(_) => pass
+                Status | Read =>
+                    assert false, "a refused connection is a fetch error"
+    0

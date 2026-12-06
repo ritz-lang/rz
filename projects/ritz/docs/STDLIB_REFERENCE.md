@@ -162,7 +162,7 @@ itself.
     - [regex](#regex) - Regular expressions, linear time
     - [glob](#glob) - Shell-style path patterns (`**/*.ritz`) and git wildmatch
     - [shlex](#shlex) - POSIX shell word splitting and quoting
-    - [utf8](#utf8) - Decoding UTF-8 one code point at a time
+    - [utf8](#utf8) - Decoding and encoding UTF-8 one code point at a time
     - [suggest](#suggest) - Edit distance and closest-match suggestions
     - [unicode](#unicode) - Character properties: category, identifiers, case, digits
     - [unicode_normalization](#unicode_normalization) - NFC, NFD, NFKC and NFKD normalization
@@ -6260,6 +6260,10 @@ doesn't start a well-formed sequence is a unit of length 1 with code point
 forward. `regex` and `glob` read text through it.
 `utf8_count(text)` is the number of units in `text`: its code points when
 it is well-formed, one per malformed byte otherwise.
+`utf8_encode_cp(cp)` goes the other way without allocating: a
+`Utf8Bytes { bytes: [4]u8, len: i64 }` whose first `len` bytes are `cp` in
+UTF-8. A value past U+10FFFF is encoded as U+FFFD; a surrogate is written in
+its three-byte WTF-8 form.
 
 ```ritz
 import ritzlib.span
@@ -6271,6 +6275,8 @@ fn test_utf8_example() -> i32
     let u = utf8_unit_at(text, 1)
     assert u.cp == 0xE9 and u.len == 2
     assert utf8_count(text) == 2
+    let e = utf8_encode_cp(0xE9)
+    assert e.len == 2 and e.bytes[0] == 0xC3 and e.bytes[1] == 0xA9
     0
 ```
 
