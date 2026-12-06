@@ -1,0 +1,194 @@
+# clock: the playback clock. The audio sink's play position is the master;
+# video frames are paced against it, shown when due and dropped when late,
+# with pause, seek and the end of the stream.
+import ritzlib.int_ops { checked_add, checked_sub }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+const MICROS_PER_SECOND: i64 = 1000000
+const LAST_US: i64 = 9223372036854775807   # the latest media time an i64 holds
+
+# The master clock: an audio sink's play position. A PCM sink implements it;
+# a test's fake moves only when told.
+pub trait Clock
+    # Sample frames the sink has played. It stands still while the sink is
+    # paused or has nothing to play.
+    fn played(self: @Self) -> i64
+    # Sample frames a second.
+    fn rate(self: @Self) -> i64
+
+# How a codec's frames refer to each other, which says what a late frame may
+# leave undecoded.
+pub enum Coding
+    Intra           # no frame refers to another (MJPEG): a late frame is not decoded
+    Keyframed       # a frame refers back no further than its keyframe (MPEG-4 Part 2, VP8)
+    Chained         # a frame may refer past a keyframe: every frame is decoded
+
+# What AvSync.new refuses.
+pub enum SyncError
+    BadRate             # the clock's rate is not positive
+    BadFrameDuration    # the frame duration is not positive
+
+# A video frame as the clock sees it.
+pub struct VideoFrame
+    time_us: i64        # its presentation time, in media microseconds
+    keyframe: bool
+
+# What to do with a video frame now.
+pub enum FrameAction
+    Wait(i64)       # not due: ask again in this many microseconds
+    Show            # decode it and present it now
+    DecodeOnly      # late, but later frames refer to it: decode it, don't present it
+    Skip            # late, and nothing needs it decoded: neither
+    Hold            # the clock is stopped (paused, or seeking): ask again when it runs
+
+# Where playback is.
+pub enum PlayState
+    Playing
+    Paused
+    Seeking         # waiting for the audio to start
+    Ended
+
+enum Mode
+    Running
+    Paused(i64)     # the media time it stopped at
+    Seeking(i64)    # the media time video resumes from
+
+# A/V sync over the clock `C`, which it owns: the media time the audio has
+# reached, and what each video frame should do at it.
+pub struct AvSync<C: Clock>
+    clock: C
+    rate: i64               # the clock's sample frames a second
+    frame_us: i64           # one video frame's duration
+    coding: Coding
+    mode: Mode
+    anchor_us: i64          # the media time sample `anchor_played` plays
+    anchor_played: i64
+    preroll_until_us: i64   # where the audio resumed: earlier frames are preroll
+    skip_to_keyframe: bool  # a Keyframed frame was skipped: its dependents can't decode
+    end_us: Option<i64>     # where the media ends, once the demuxer has said
+
+impl<C: Clock> AvSync<C>
+    # A sync over `clock` for video frames of `frame_us` microseconds in
+    # `coding`. It starts Seeking at 0: video holds until audio_started.
+    # Err when the clock's rate or the frame duration is not positive.
+    pub fn new(clock: C, frame_us: i64, coding: Coding) -> Result<AvSync<C>, SyncError>
+        let rate: i64 = clock.rate()
+        if rate <= 0
+            return Err(SyncError.BadRate)
+        if frame_us <= 0
+            return Err(SyncError.BadFrameDuration)
+        Ok(AvSync {
+            clock: clock,
+            rate: rate,
+            frame_us: frame_us,
+            coding: coding,
+            mode: Mode.Seeking(0),
+            anchor_us: 0,
+            anchor_played: 0,
+            preroll_until_us: 0,
+            skip_to_keyframe: false,
+            end_us: None
+        })
+
+    # The clock, to drive it (a test's fake) or ask it directly.
+    pub fn clock(self: @&AvSync<C>) -> @&C
+        @&self.clock
+
+    # The media time the audio has reached, in microseconds: frozen while
+    # paused, the resume point while seeking.
+    pub fn position_us(self: @AvSync<C>) -> i64
+        match self.mode
+            Running => self.running_position_us()
+            Paused(t) => t
+            Seeking(t) => t
+
+    # Where playback is: Ended once the position reaches the end_of_stream time.
+    pub fn state(self: @AvSync<C>) -> PlayState
+        match self.mode
+            Running => if self.at_end() then PlayState.Ended else PlayState.Playing
+            Paused(_) => PlayState.Paused
+            Seeking(_) => PlayState.Seeking
+
+    # True while the sink should be fed audio: playing or seeking, not paused
+    # and not past the end.
+    pub fn audio_wanted(self: @AvSync<C>) -> bool
+        match self.state()
+            Playing | Seeking => true
+            Paused | Ended => false
+
+    # Anchor the clock: the sink sample after the ones played so far plays
+    # media time `time_us`. Call it once the sink is flushed and the first
+    # audio after a seek (or the start) is queued. Seeking turns to running;
+    # a pause stays paused, at `time_us`.
+    pub fn audio_started(self: @&AvSync<C>, time_us: i64)
+        self.anchor_us = time_us
+        self.anchor_played = self.clock.played()
+        self.preroll_until_us = time_us
+        match self.mode
+            Running | Seeking => self.mode = Mode.Running
+            Paused(_) => self.mode = Mode.Paused(time_us)
+
+    # Stop the position where it is. The caller pauses the sink.
+    pub fn pause(self: @&AvSync<C>)
+        match self.mode
+            Running => self.mode = Mode.Paused(self.running_position_us())
+            Paused | Seeking => pass
+
+    # Run on from where pause stopped.
+    pub fn resume(self: @&AvSync<C>)
+        match self.mode
+            Paused(t) =>
+                self.anchor_us = t
+                self.anchor_played = self.clock.played()
+                self.mode = Mode.Running
+            Running | Seeking => pass
+
+    # Resume from the keyframe at `keyframe_us`, which the demuxer has moved
+    # to: video holds until audio_started says where the audio resumes.
+    # The caller flushes the sink first.
+    pub fn seek(self: @&AvSync<C>, keyframe_us: i64)
+        self.mode = Mode.Seeking(keyframe_us)
+        self.skip_to_keyframe = false
+
+    # The media ends at `end_us`: state turns Ended when the position gets there.
+    pub fn end_of_stream(self: @&AvSync<C>, end_us: i64)
+        self.end_us = Some(end_us)
+
+    # What to do with `frame` now. A frame is due at its time and late once
+    # the next frame is due too. A late frame is dropped: Skip when nothing
+    # will refer to it, else DecodeOnly. A late non-keyframe of a Keyframed
+    # codec is skipped, and so is every frame after it up to the next
+    # keyframe, unless it leads up to where the audio resumed after a seek.
+    pub fn frame_action(self: @&AvSync<C>, frame: VideoFrame) -> FrameAction
+        match self.mode
+            Running => pass
+            Paused | Seeking => return FrameAction.Hold
+        if self.skip_to_keyframe
+            if not frame.keyframe
+                return FrameAction.Skip
+            self.skip_to_keyframe = false
+        let late_us: i64 = checked_sub(self.running_position_us(), frame.time_us).unwrap_or(LAST_US)
+        if late_us < 0
+            return FrameAction.Wait(-late_us)
+        if late_us < self.frame_us
+            return FrameAction.Show
+        match self.coding
+            Intra => FrameAction.Skip
+            Chained => FrameAction.DecodeOnly
+            Keyframed => self.late_keyframed(frame)
+
+    fn late_keyframed(self: @&AvSync<C>, frame: VideoFrame) -> FrameAction
+        if frame.keyframe or frame.time_us < self.preroll_until_us
+            return FrameAction.DecodeOnly
+        self.skip_to_keyframe = true
+        FrameAction.Skip
+
+    fn running_position_us(self: @AvSync<C>) -> i64
+        let since_anchor: i64 = self.clock.played() - self.anchor_played
+        checked_add(self.anchor_us, since_anchor * MICROS_PER_SECOND / self.rate).unwrap_or(LAST_US)
+
+    fn at_end(self: @AvSync<C>) -> bool
+        match self.end_us
+            Some(end) => self.running_position_us() >= end
+            None => false

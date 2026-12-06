@@ -1,0 +1,329 @@
+# test/test_clock.ritz - the playback clock against a fake audio sink: frame
+# pacing and the drop policy under a slow consumer, pause, seek and the end.
+
+import media.clock { AvSync, Clock, Coding, FrameAction, PlayState, SyncError, VideoFrame }
+
+const MICROS_PER_SECOND: i64 = 1000000
+const AUDIO_RATE: i64 = 48000
+const FRAME_US: i64 = 40000                 # 25 fps
+const SLOW_SHOW_US: i64 = 100000            # a consumer that shows 10 frames a second
+const GOP: i64 = 4                          # a keyframe every 4 frames
+
+
+# An audio sink's play position that moves only when the test says so.
+struct FakeSink
+    played: i64
+    rate: i64
+
+impl Clock for FakeSink
+    fn played(self: @FakeSink) -> i64
+        self.played
+
+    fn rate(self: @FakeSink) -> i64
+        self.rate
+
+impl FakeSink
+    # Play `us` microseconds more, rounded up to a whole sample.
+    fn advance_us(self: @&FakeSink, us: i64)
+        self.played += (us * self.rate + MICROS_PER_SECOND - 1) / MICROS_PER_SECOND
+
+
+# A sync over a fake sink at sample 0, its audio anchored at media time 0.
+[[test_helper]]
+fn started(coding: Coding) -> AvSync<FakeSink>
+    let sink = FakeSink { played: 0, rate: AUDIO_RATE }
+    var sync: AvSync<FakeSink> = match AvSync.new(sink, FRAME_US, coding)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a 48 kHz sink and 25 fps make a sync"
+            AvSync.new(FakeSink { played: 0, rate: AUDIO_RATE }, FRAME_US, coding).unwrap()
+    sync.audio_started(0)
+    sync
+
+
+# Frame `n` of a 25 fps stream with a keyframe every GOP frames.
+fn frame(n: i64) -> VideoFrame
+    VideoFrame { time_us: n * FRAME_US, keyframe: n % GOP == 0 }
+
+
+# What a consumer that takes SLOW_SHOW_US to show a frame sees, frame by frame.
+struct SlowRun
+    shown: i64
+    skipped: i64
+    decoded_only: i64
+    worst_offset_us: i64        # how far the clock was past a frame it showed
+
+
+# Feed frames first..last to `sync` as a consumer that waits when told and
+# takes SLOW_SHOW_US to show a frame and the same to decode one unshown.
+# Fails the calling test on a Hold.
+[[test_helper]]
+fn run_slow(sync: @&AvSync<FakeSink>, first: i64, last: i64) -> SlowRun
+    var run = SlowRun { shown: 0, skipped: 0, decoded_only: 0, worst_offset_us: 0 }
+    for n in first..=last
+        let f: VideoFrame = frame(n)
+        loop
+            match sync.frame_action(f)
+                Wait(us) =>
+                    assert us > 0, "a wait is for some time"
+                    sync.clock().advance_us(us)
+                Show =>
+                    let offset: i64 = sync.position_us() - f.time_us
+                    assert offset >= 0, "never shown early"
+                    if offset > run.worst_offset_us
+                        run.worst_offset_us = offset
+                    run.shown += 1
+                    sync.clock().advance_us(SLOW_SHOW_US)
+                    break
+                DecodeOnly =>
+                    run.decoded_only += 1
+                    sync.clock().advance_us(SLOW_SHOW_US)
+                    break
+                Skip =>
+                    run.skipped += 1
+                    break
+                Hold =>
+                    assert false, "a running clock never holds"
+                    break
+    run
+
+
+[[test]]
+fn test_clock_new_refuses_a_bad_rate_or_frame_duration() -> i32
+    match AvSync.new(FakeSink { played: 0, rate: 0 }, FRAME_US, Coding.Intra)
+        Ok(_) =>
+            assert false, "a sink without a rate is no clock"
+        Err(e) =>
+            match e
+                BadRate => pass
+                BadFrameDuration =>
+                    assert false, "the rate is the bad one"
+    match AvSync.new(FakeSink { played: 0, rate: AUDIO_RATE }, 0, Coding.Intra)
+        Ok(_) =>
+            assert false, "a frame lasts some time"
+        Err(e) =>
+            match e
+                BadFrameDuration => pass
+                BadRate =>
+                    assert false, "the frame duration is the bad one"
+    0
+
+
+[[test]]
+fn test_clock_holds_video_until_audio_starts() -> i32
+    var sync = match AvSync.new(FakeSink { played: 0, rate: AUDIO_RATE }, FRAME_US, Coding.Intra)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the sync is made"
+            return 1
+    match sync.state()
+        Seeking => pass
+        Playing | Paused | Ended =>
+            assert false, "nothing plays before the audio starts"
+    sync.clock().advance_us(SLOW_SHOW_US)
+    match sync.frame_action(frame(0))
+        Hold => pass
+        Wait | Show | DecodeOnly | Skip =>
+            assert false, "the first frame waits for the audio"
+    assert sync.audio_wanted(), "the audio is wanted, to start the clock"
+    sync.audio_started(0)
+    match sync.frame_action(frame(0))
+        Show => pass
+        Wait | Hold | DecodeOnly | Skip =>
+            assert false, "frame 0 is due once the audio is at 0"
+    0
+
+
+[[test]]
+fn test_clock_paces_frames_by_the_audio_position() -> i32
+    var sync = started(Coding.Intra)
+    match sync.frame_action(frame(1))
+        Wait(us) =>
+            assert us == FRAME_US, "frame 1 is one frame away"
+        Show | Hold | DecodeOnly | Skip =>
+            assert false, "frame 1 is not due at 0"
+    sync.clock().advance_us(FRAME_US - 1000)
+    match sync.frame_action(frame(1))
+        Wait(us) =>
+            assert us == 1000, "1 ms to go"
+        Show | Hold | DecodeOnly | Skip =>
+            assert false, "frame 1 is not due 1 ms early"
+    sync.clock().advance_us(1000)
+    assert sync.position_us() == FRAME_US, "the position is samples over the rate"
+    match sync.frame_action(frame(1))
+        Show => pass
+        Wait | Hold | DecodeOnly | Skip =>
+            assert false, "frame 1 shows at its time"
+    0
+
+
+[[test]]
+fn test_clock_slow_consumer_drops_frames_and_stays_in_sync() -> i32
+    var sync = started(Coding.Intra)
+    let run: SlowRun = run_slow(@&sync, 0, 49)
+    assert run.skipped > 0, "a 10 fps consumer can't show 25 fps"
+    assert run.shown + run.skipped == 50, "each frame is shown or skipped"
+    assert run.decoded_only == 0, "an intra codec decodes no frame it doesn't show"
+    assert run.shown >= 18, "it shows about as many frames as it can"
+    assert run.worst_offset_us < FRAME_US, "audio and video stay within a frame (40 ms)"
+    0
+
+
+[[test]]
+fn test_clock_frame_one_frame_late_is_dropped() -> i32
+    var sync = started(Coding.Intra)
+    sync.clock().advance_us(FRAME_US - 1000)
+    match sync.frame_action(frame(0))
+        Show => pass
+        Wait | Hold | DecodeOnly | Skip =>
+            assert false, "under a frame late still shows"
+    sync.clock().advance_us(1000 + FRAME_US)
+    assert sync.position_us() == 2 * FRAME_US, "frame 1 is exactly one frame late"
+    match sync.frame_action(frame(1))
+        Skip => pass
+        Wait | Hold | DecodeOnly | Show =>
+            assert false, "a frame late, with the next due, is dropped"
+    0
+
+
+[[test]]
+fn test_clock_chained_codec_decodes_every_late_frame() -> i32
+    var sync = started(Coding.Chained)
+    let run: SlowRun = run_slow(@&sync, 0, 49)
+    assert run.skipped == 0, "a chained codec skips nothing"
+    assert run.decoded_only > 0, "late frames are decoded unshown"
+    assert run.worst_offset_us < FRAME_US, "what shows is within a frame"
+    0
+
+
+[[test]]
+fn test_clock_keyframed_codec_skips_to_the_next_keyframe() -> i32
+    var sync = started(Coding.Keyframed)
+    sync.clock().advance_us(3 * FRAME_US)
+    match sync.frame_action(frame(1))
+        Skip => pass
+        Wait | Hold | DecodeOnly | Show =>
+            assert false, "a late non-keyframe is skipped"
+    match sync.frame_action(frame(3))
+        Skip => pass
+        Wait | Hold | DecodeOnly | Show =>
+            assert false, "an on-time non-keyframe after a skip has lost its reference"
+    match sync.frame_action(frame(4))
+        Wait(us) =>
+            assert us == FRAME_US, "the keyframe ends the skip and waits its turn"
+        Skip | Hold | DecodeOnly | Show =>
+            assert false, "the next keyframe is decoded"
+    sync.clock().advance_us(3 * FRAME_US)
+    match sync.frame_action(frame(4))
+        DecodeOnly => pass
+        Wait | Hold | Skip | Show =>
+            assert false, "a late keyframe is still decoded: later frames need it"
+    0
+
+
+[[test]]
+fn test_clock_pause_freezes_audio_and_video() -> i32
+    var sync = started(Coding.Intra)
+    sync.clock().advance_us(FRAME_US)
+    sync.pause()
+    match sync.state()
+        Paused => pass
+        Playing | Seeking | Ended =>
+            assert false, "paused"
+    assert not sync.audio_wanted(), "no audio is fed while paused"
+    sync.clock().advance_us(SLOW_SHOW_US)
+    assert sync.position_us() == FRAME_US, "the position stops at the pause"
+    match sync.frame_action(frame(2))
+        Hold => pass
+        Wait | Show | DecodeOnly | Skip =>
+            assert false, "no frame advances while paused"
+    sync.resume()
+    assert sync.audio_wanted(), "the audio is fed again"
+    assert sync.position_us() == FRAME_US, "play resumes where it paused"
+    match sync.frame_action(frame(2))
+        Wait(us) =>
+            assert us == FRAME_US, "frame 2 is still a frame away"
+        Hold | Show | DecodeOnly | Skip =>
+            assert false, "frame 2 waits its turn"
+    sync.clock().advance_us(FRAME_US)
+    match sync.frame_action(frame(2))
+        Show => pass
+        Wait | Hold | DecodeOnly | Skip =>
+            assert false, "frame 2 shows after the resume"
+    0
+
+
+[[test]]
+fn test_clock_seek_resyncs_within_one_frame() -> i32
+    var sync = started(Coding.Intra)
+    let before: SlowRun = run_slow(@&sync, 0, 9)
+    assert before.shown > 0, "it played before the seek"
+    let keyframe: i64 = 20                  # the keyframe the demuxer resumes at
+    let audio_frame: i64 = 23               # the first audio after the seek starts here
+    sync.seek(frame(keyframe).time_us)
+    assert sync.position_us() == frame(keyframe).time_us, "the position is the keyframe's"
+    sync.clock().advance_us(SLOW_SHOW_US)
+    match sync.frame_action(frame(keyframe))
+        Hold => pass
+        Wait | Show | DecodeOnly | Skip =>
+            assert false, "video holds until the audio catches up"
+    sync.audio_started(frame(audio_frame).time_us)
+    let after: SlowRun = run_slow(@&sync, keyframe, audio_frame)
+    assert after.skipped == audio_frame - keyframe, "the frames before the audio are skipped"
+    assert after.shown == 1, "the frame at the audio shows"
+    assert after.worst_offset_us < FRAME_US, "resynced within one frame"
+    0
+
+
+[[test]]
+fn test_clock_seek_decodes_the_keyframed_preroll() -> i32
+    var sync = started(Coding.Keyframed)
+    sync.seek(frame(GOP).time_us)
+    sync.audio_started(frame(GOP + 3).time_us)
+    for n in GOP..(GOP + 3)
+        match sync.frame_action(frame(n))
+            DecodeOnly => pass
+            Wait | Hold | Skip | Show =>
+                assert false, "the frames from the keyframe to the audio are decoded unshown"
+    match sync.frame_action(frame(GOP + 3))
+        Show => pass
+        Wait | Hold | Skip | DecodeOnly =>
+            assert false, "the frame at the audio shows: its references were decoded"
+    0
+
+
+[[test]]
+fn test_clock_ends_when_the_position_reaches_the_end() -> i32
+    var sync = started(Coding.Intra)
+    sync.end_of_stream(2 * FRAME_US)
+    sync.clock().advance_us(FRAME_US)
+    match sync.state()
+        Playing => pass
+        Paused | Seeking | Ended =>
+            assert false, "still playing before the end"
+    sync.clock().advance_us(FRAME_US)
+    match sync.state()
+        Ended => pass
+        Playing | Paused | Seeking =>
+            assert false, "ended at the end"
+    assert not sync.audio_wanted(), "no audio is wanted after the end"
+    0
+
+
+[[test]]
+fn test_clock_survives_times_at_the_ends_of_i64() -> i32
+    let latest: i64 = 9223372036854775807
+    var sync = started(Coding.Intra)
+    sync.clock().advance_us(FRAME_US)
+    match sync.frame_action(VideoFrame { time_us: -latest, keyframe: true })
+        Skip => pass
+        Wait | Hold | DecodeOnly | Show =>
+            assert false, "a frame from before time is late"
+    sync.audio_started(latest - 1)
+    sync.clock().advance_us(SLOW_SHOW_US)
+    assert sync.position_us() == latest, "the position stops at the last time there is"
+    match sync.frame_action(VideoFrame { time_us: latest, keyframe: true })
+        Show => pass
+        Wait | Hold | DecodeOnly | Skip =>
+            assert false, "the last time there is is due"
+    0
