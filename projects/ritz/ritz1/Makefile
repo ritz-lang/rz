@@ -95,6 +95,7 @@ SOURCES = \
 	emitter_dispatch \
 	emitter_expr_arith \
 	emitter_expr_access \
+	emitter_method_recv \
 	emitter_expr_call \
 	emitter_print \
 	emitter_expr \
