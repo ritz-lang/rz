@@ -132,6 +132,9 @@ ABI = {
     "ChannelCreate": 100,
     "Sync": 162,
     "AcpiPoweroff": 200,
+    # Reboot (201): POWER-gated like AcpiPoweroff; wipes the block keys,
+    # then resets the machine.
+    "Reboot": 201,
     "FbInfo": 210, "FbMap": 211,
     # FbEpoch (212): how many times a process has mapped the frame, for a
     # session to tell that a client it ran took the frame (AGAST #5444).
@@ -227,6 +230,7 @@ DISPATCHED = {
     "GetRandom", "Openat", "Mkdirat", "SysfsRegister",
     "PcmPlay", "ShmCreate", "ResolverServe", "ResolverAttach", "ResolverNarrow",
     "BlockKeyInstall", "BlockKeyWipe", "ProfStart", "ProfStop", "ProfDrain",
+    "Reboot",
 }
 
 

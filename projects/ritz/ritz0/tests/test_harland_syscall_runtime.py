@@ -55,6 +55,7 @@ AREAS = {
         "sys_spawn_bg_handler", "sys_spawn_io_handler", "sys_spawn_traced_handler", "spawn_bg_from_user", "spawn_process", "wait_for_child",
         "spawn_child_begin", "process_spawn_image", "process_wait",
         "sys_wait_handler", "sys_wait_nohang_handler", "sys_kill_handler", "sys_getpid_handler", "sys_yield_handler", "sys_acpi_poweroff_handler",
+        "sys_reboot_handler",
     ],
     "file": [
         "sys_readdir_impl",
@@ -298,8 +299,8 @@ def test_table_registers_handlers_imported_from_their_area():
     # input attachment); 80 with ShmCreate (235, #5549); 84 with Ftruncate,
     # Link, Utimensat and Statfs (77, 86, 280, 137); 86 with BlockKeyInstall
     # and BlockKeyWipe (240, 241, #5600); 89 with ProfStart, ProfStop and
-    # ProfDrain (242-244, #5648).
-    assert len(regs) == 89, regs
+    # ProfDrain (242-244, #5648); 90 with Reboot (201, #5811).
+    assert len(regs) == 90, regs
     for _, handler in regs:
         owner = [a for a, fns in AREAS.items() if handler in fns]
         assert len(owner) == 1, f"{handler} is defined in no area module"

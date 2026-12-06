@@ -99,7 +99,7 @@ The dispatch table gets a per-syscall flag, `SYS_LOCAL`. On the BSP every syscal
 | Smp (254) | the #4192 self-test barrier. Every CPU is spinning in that handler, the BSP included, so a forwarded call would never be served (the survey's point 1) |
 | SmpUserLocal (252) | the smp-user boot test's local half (§6): it bumps only its CPU's own counter. Its forwarded twin, SmpUser (253), bumps a BSP-owned one |
 
-Everything else is forwarded: Exit, the fs and tty syscalls, Spawn/SpawnArgs/SpawnBg/Wait, IPC and channels, CapGrant/CapRevoke, Input, Fb, Drv{MmioMap,DmaAlloc,DmaFree}, the Net seat (NetInfo, NetAddr, NetPublish, NetAttach), ShmMap, Sync, AcpiPoweroff. None is on netd's echo path (#4877).
+Everything else is forwarded: Exit, the fs and tty syscalls, Spawn/SpawnArgs/SpawnBg/Wait, IPC and channels, CapGrant/CapRevoke, Input, Fb, Drv{MmioMap,DmaAlloc,DmaFree}, the Net seat (NetInfo, NetAddr, NetPublish, NetAttach), ShmMap, Sync, AcpiPoweroff, Reboot. None is on netd's echo path (#4877).
 
 **How a forwarded syscall runs: the process goes to the BSP.** A forwarded handler must be able to block (Wait, a tty read), so it cannot run in an IRQ or as a message handler. It runs in the caller itself, on the caller's own kernel stack, which moves to the BSP for the syscall:
 

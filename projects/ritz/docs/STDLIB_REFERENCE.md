@@ -143,6 +143,7 @@ itself.
    - [argspec](#argspec) - Argument parsing
    - [os.env](#osenv) - Environment variables
    - [os.user](#osuser) - The user id (Linux and Harland)
+   - [os.power](#ospower) - Restart the machine (Harland)
 10. [Mathematics](#mathematics)
     - [math.bits](#mathbits) - Float bits, classification, `scalbn`, `sqrt`
     - [math.f32](#mathf32) - f32 rounding, min, max and clamp for layout math
@@ -5238,6 +5239,14 @@ forked child (AGAST #4648).
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `user_id` | `fn() -> u32` | This process's real user id: getuid(2) on Linux; 0 on Harland, which has no users |
+
+### os.power
+
+**Module**: `ritzlib.os.power` (Harland; refused on Linux)
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `reboot` | `fn() -> Errno` | Restart the machine: Harland's kernel saves what waits for the disk, wipes its cipher keys and resets. Returns only when it did not: `Perm` without the POWER capability (init, and the console shell init passes it to, hold it); `NoSys` on Linux, whose programs do not restart their host |
 
 ---
 

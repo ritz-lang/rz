@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drive a scripted rzsh session over a guest's serial console (AGAST #4252, #4254).
 
-    shell_session.py [--net auto] LOG TIMEOUT -- QEMU_ARGV...
+    shell_session.py [--net auto | --reboot] LOG TIMEOUT -- QEMU_ARGV...
 
 Listens on a unix socket, starts QEMU with its first serial port connected to
 it (`-chardev socket,id=con,path=SOCK -serial none -device
@@ -71,6 +71,12 @@ the host cannot ping the guest. udp-recv checks that the forward is
 installed and reaches the guest.
 
 Then `exit` as above.
+
+--reboot plays only `reboot` at the first prompt: rzsh holds init's POWER
+capability, so the kernel takes the request ("[syscall] reboot requested"),
+wipes the cipher keys ("[fde] block keys wiped before reboot") and then
+resets the machine ("[reboot] resetting ..."), in that order, without
+powering off; under -no-reboot QEMU then exits by itself with status 0.
 """
 
 from __future__ import annotations
@@ -421,6 +427,31 @@ class Console:
             except (BrokenPipeError, ConnectionResetError):
                 return
             time.sleep(TYPE_DELAY)
+
+
+# What `reboot` prints, in order: the kernel takes the request, wipes the
+# cipher keys and only then resets the machine (power/reboot.ritz).
+REBOOT_MARKERS = (b"[syscall] reboot requested",
+                  b"[fde] block keys wiped before reboot",
+                  b"[reboot] resetting")
+
+
+def reboot_session(con: Console, proc: subprocess.Popen, timeout: float) -> int:
+    """`reboot` at the prompt: the markers in order, no power-off, and QEMU
+    (-no-reboot) exits by itself with status 0. 0 = pass, 1 = fail."""
+    con.type_line("reboot")
+    tail = con.drain(timeout)
+    try:
+        qrc = proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        qrc = None
+    if _in_order(tail, REBOOT_MARKERS) and b"powering off" not in tail and qrc == 0:
+        print("PASS: `reboot`: the kernel wipes the keys, then resets the machine and QEMU exits")
+        return 0
+    print(f"FAIL: `reboot`: want {[m.decode() for m in REBOOT_MARKERS]} in that order, no "
+          f"power-off, and QEMU status 0; got QEMU status {qrc}, "
+          f"tail {tail[-300:].decode(errors='replace')!r}")
+    return 1
 
 
 # What `exit` prints, in order: rzsh, then init's shell mode back from its
@@ -921,8 +952,11 @@ def main(argv: list[str]) -> int:
     net = argv[:2] == ["--net", "auto"]
     if net:
         argv = argv[2:]
+    reboot = argv[:1] == ["--reboot"]
+    if reboot:
+        argv = argv[1:]
     if len(argv) < 4 or argv[2] != "--":
-        print("usage: shell_session.py [--net auto] LOG TIMEOUT -- QEMU_ARGV...", file=sys.stderr)
+        print("usage: shell_session.py [--net auto | --reboot] LOG TIMEOUT -- QEMU_ARGV...", file=sys.stderr)
         return 2
     log_path, timeout, qemu = argv[0], float(argv[1]), argv[3:]
     try:
@@ -976,6 +1010,8 @@ def main(argv: list[str]) -> int:
                       f"{timeout:.0f}s; the guest stopped, panicked or hung up)")
                 return 1
             print("PASS: rzsh prompt on the serial console")
+            if reboot:
+                return reboot_session(con, proc, timeout)
             if host is not None:
                 if net_session(con, host, timeout):
                     rc = 1
