@@ -29,7 +29,7 @@ import netstack.icmpv6 {
 import netstack.ipv4 { IpProto, ipv4_frame_write }
 import netstack.tcp.segment {
     Segment, TCP_SYN, TCP_ACK, TCP_RST, TCP_PSH, TCP_FIN,
-    seq_add, seq_diff, seq_ge, parse, tcp_frame_write,
+    seq_add, seq_diff, seq_ge, parse, parse_v6, tcp_frame_write, tcp6_frame_write,
 }
 import netstack.tcp.conn { DELAYED_ACK_MS, TIME_WAIT_MS, APP_ECONNRESET, APP_ECONNREFUSED, MAX_REPLIES }
 import netstack.tcp.rto { INITIAL_RTO_MS }
@@ -2269,11 +2269,16 @@ fn drv_ra(lifetime: u32) -> bool
 # router solicitation run, then slirp's advertisement at RA_AT forms the
 # global address, whose DAD finishes before V6_AT. The wire is drained.
 fn bound_v6() -> @&NetSvc<LoopNic>
+    configured_v6(true)
+
+# The same, with the DHCP exchange only when `dhcp` is set.
+fn configured_v6(dhcp: bool) -> @&NetSvc<LoopNic>
     let svc = fresh()
     svc.set_ipv6(true)
     svc.ready(link_info(1))
     svc.set_link(link_info(1), 0)
-    dhcp_bind(svc, 0)
+    if dhcp
+        dhcp_bind(svc, 0)
     var t: u64 = 1000
     while t < RA_AT
         svc.service(t)
@@ -4720,3 +4725,238 @@ fn test_tcp_one_pass_sends_full_segments_from_short_writes() -> i32
     assert sent.bytes == HELD_MSS * 2, "each of those segments is one MSS"
     0
 
+
+# ---------------------------------------------------------------------------
+# TCP over IPv6: the same connection table, framed in IPv6 with the RFC
+# 8200 pseudo-header checksum, between our_v6() and peer_v6().
+# ---------------------------------------------------------------------------
+
+# The MSS a 1500-byte link carries over IPv6: 40 bytes of IPv6 header and
+# 20 of TCP header come off the MTU.
+const V6_MSS: u16 = 1440
+
+fn app_connect_v6(id: u32, port: u16) -> bool
+    let none: [u8] = @g_evbuf
+    app_req(APP_CONNECT, id, 0, port, app_addr_v6(peer_v6().to_bytes(), 0), none[0..0])
+
+fn app_listen_v6(id: u32, port: u16) -> bool
+    let none: [u8] = @g_evbuf
+    app_req(APP_LISTEN, id, 0, port, app_addr_v6([0; 16], 0), none[0..0])
+
+# One TCP segment from peer_v6() to `dst` on the RX ring, over IPv6.
+fn drv_tcp6_to(dst: Ipv6Addr, seg: @Segment) -> bool
+    let f: [u8] = @g_frame
+    let peer = NetInfo { mac: peer_mac(), link_up: 1, device_type: 1, mtu: 1500 }
+    let src = peer_v6()
+    match tcp6_frame_write(f, peer, our_mac(), @src, @dst, seg)
+        Ok(n) => drv_publish(f[0..n])
+        Err(_) => false
+
+fn drv_tcp6(
+    src_port: u16, dst_port: u16, seq: u32, ack: u32,
+    flags: u8, window: u16
+) -> bool
+    let empty: [0]u8 = []
+    let seg = Segment.new(src_port, dst_port, seq, ack, flags, window, @empty)
+    drv_tcp6_to(our_v6(), @seg)
+
+# The IPv6 TCP segment drv_take copied into g_got, sent from our_v6() to
+# peer_v6() through the slirp gateway's MAC, its checksum verified over
+# the IPv6 pseudo-header. None for anything else.
+fn got_tcp6(n: i64) -> Option<Segment>
+    if n < ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
+        return None
+    let frame: [u8] = @g_got
+    if be16_get(frame, 12) != 0x86DD or not mac_eq(got_mac(0), server_mac())
+        return None
+    let pkt = match ipv6_chain(frame[ETH_PAYLOAD_OFF..n])
+        Ok(p) => p
+        Err(_) => return None
+    let ours = our_v6()
+    let peer = peer_v6()
+    if not pkt.src.equals(@ours) or not pkt.dst.equals(@peer)
+        return None
+    match pkt.chain
+        Ipv6Chain.Upper(next, upper) =>
+            if next != NextHeader.Tcp
+                return None
+            match parse_v6(upper, @ours, @peer)
+                Ok(s) => Some(s)
+                Err(_) => None
+        _ => None
+
+# True when the event in g_evd names peer_v6() as its address.
+fn ev_peer_is_v6() -> bool
+    if g_evd.family != APP_ADDR_V6
+        return false
+    let want: [16]u8 = peer_v6().to_bytes()
+    for i in 0..16
+        if g_evd.addr[i] != want[i]
+            return false
+    true
+
+[[test]]
+fn test_tcp_v6_connect_sends_a_syn_in_ipv6_and_reports_connected() -> i32
+    let svc = bound_v6()
+    app_attach(svc)
+    assert app_connect_v6(1, 80), "the CONNECT is published"
+    svc.service(V6_AT + 10)
+    let syn = match got_tcp6(drv_take())
+        Some(s) => s
+        None =>
+            assert false, "an IPv6 SYN with a valid checksum"
+            return 1
+    assert syn.has(TCP_SYN) and not syn.has(TCP_ACK), "a bare SYN"
+    assert syn.dst_port == 80 and syn.src_port >= 49152, "to the port, from an ephemeral one"
+    match syn.mss()
+        Some(m) =>
+            assert m == V6_MSS, "the MSS is the MTU less 60"
+        None =>
+            assert false, "the SYN carries an MSS"
+    let empty: [0]u8 = []
+    let synack = Segment.new(
+        80, syn.src_port, 0x5000, seq_add(syn.seq, 1), TCP_SYN | TCP_ACK, 4096, @empty
+    )
+    assert drv_tcp6_to(our_v6(), @synack), "the SYN-ACK is on the RX ring"
+    svc.service(V6_AT + 12)
+    assert app_event() and ev_is(EV_CONNECTED, 1, 0), "EV_CONNECTED"
+    assert g_evd.handle != 0, "a stream handle"
+    assert ev_peer_is_v6(), "the event names the IPv6 peer"
+    let ack = match got_tcp6(drv_take())
+        Some(s) => s
+        None =>
+            assert false, "the handshake's ACK goes out over IPv6"
+            return 2
+    assert ack.has(TCP_ACK) and ack.ack == 0x5001, "it acknowledges the SYN-ACK"
+    assert svc.tcp_live_connections() == 1, "one connection"
+    0
+
+[[test]]
+fn test_tcp_v6_listener_answers_a_syn_with_a_syn_ack_over_ipv6() -> i32
+    let svc = bound_v6()
+    app_attach(svc)
+    assert app_listen(1, 8080), "the LISTEN is published"
+    svc.service(V6_AT + 10)
+    assert app_event() and ev_is(EV_BOUND, 1, 0), "EV_BOUND"
+    let listener = g_evd.handle
+    assert drv_tcp6(40000, 8080, 0x7000, 0, TCP_SYN, 4096), "the SYN is on the RX ring"
+    svc.service(V6_AT + 11)
+    let sa = match got_tcp6(drv_take())
+        Some(s) => s
+        None =>
+            assert false, "an IPv6 SYN-ACK with a valid checksum"
+            return 1
+    assert sa.has(TCP_SYN) and sa.has(TCP_ACK), "a SYN-ACK"
+    assert sa.src_port == 8080 and sa.dst_port == 40000, "the reversed ports"
+    assert sa.ack == seq_add(0x7000, 1), "it acknowledges the SYN"
+    match sa.mss()
+        Some(m) =>
+            assert m == V6_MSS, "the MSS is the MTU less 60"
+        None =>
+            assert false, "the SYN-ACK carries an MSS"
+    assert drv_tcp6(40000, 8080, seq_add(0x7000, 1), seq_add(sa.seq, 1), TCP_ACK, 4096), "the ACK"
+    svc.service(V6_AT + 12)
+    assert app_accept(2, listener), "the ACCEPT is published"
+    svc.service(V6_AT + 13)
+    assert app_event() and ev_is(EV_ACCEPTED, 2, 0), "EV_ACCEPTED"
+    assert g_evd.handle != 0 and g_evd.port == 40000, "the stream and its peer port"
+    assert ev_peer_is_v6(), "the event names the IPv6 peer"
+    0
+
+# An IPv6 listen does not wait for a DHCP lease: IPv6 has its own address.
+[[test]]
+fn test_tcp_v6_listen_needs_no_ipv4_lease() -> i32
+    let svc = configured_v6(false)
+    assert svc.address().is_none(), "no IPv4 lease"
+    app_attach(svc)
+    assert app_listen_v6(1, 8080), "the LISTEN is published"
+    svc.service(V6_AT + 10)
+    assert app_event() and ev_is(EV_BOUND, 1, 0), "EV_BOUND without a lease"
+    drv_take_all()
+    assert drv_tcp6(40000, 8080, 0x7000, 0, TCP_SYN, 4096), "the SYN is on the RX ring"
+    svc.service(V6_AT + 11)
+    var found = false
+    loop
+        let n = drv_take()
+        if n == 0
+            break
+        match got_tcp6(n)
+            Some(s) =>
+                found = s.has(TCP_SYN) and s.has(TCP_ACK)
+            None => pass
+    assert found, "the SYN-ACK goes out over IPv6"
+    0
+
+[[test]]
+fn test_tcp_v6_segment_for_no_connection_gets_a_rst_over_ipv6() -> i32
+    let svc = bound_v6()
+    assert drv_tcp6(40000, 9, 0x100, 0x2222, TCP_ACK, 0), "a stray ACK"
+    svc.service(V6_AT + 11)
+    let rst = match got_tcp6(drv_take())
+        Some(s) => s
+        None =>
+            assert false, "an IPv6 RST with a valid checksum"
+            return 1
+    assert rst.has(TCP_RST) and not rst.has(TCP_ACK), "a bare RST"
+    assert rst.seq == 0x2222, "its sequence is the stray ACK's"
+    assert rst.src_port == 9 and rst.dst_port == 40000, "the reversed ports"
+    0
+
+[[test]]
+fn test_tcp_v6_segment_for_another_address_is_dropped() -> i32
+    let svc = bound_v6()
+    let empty: [0]u8 = []
+    let seg = Segment.new(40000, 9, 0x100, 0x2222, TCP_ACK, 0, @empty)
+    let other = Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 0x99])
+    assert drv_tcp6_to(other, @seg), "a segment for another host"
+    svc.service(V6_AT + 11)
+    assert drv_take() == 0, "no RST for a packet that was not ours"
+    0
+
+# An ICMPv6 Packet Too Big for our path to the peer: the dropped bytes go
+# again in segments that fit a 1280-byte MTU with the 60 bytes of IPv6 and
+# TCP headers.
+[[test]]
+fn test_tcp_v6_packet_too_big_shrinks_the_resent_segment() -> i32
+    let svc = bound_v6()
+    app_attach(svc)
+    assert app_connect_v6(1, 80), "the CONNECT is published"
+    svc.service(V6_AT + 10)
+    let syn = match got_tcp6(drv_take())
+        Some(s) => s
+        None =>
+            assert false, "an IPv6 SYN"
+            return 1
+    let empty: [0]u8 = []
+    var synack = Segment.new(
+        80, syn.src_port, 0x5000, seq_add(syn.seq, 1), TCP_SYN | TCP_ACK, 65535, @empty
+    )
+    match synack.add_mss(V6_MSS)
+        Ok(_) => pass
+        Err(_) => return 2
+    assert drv_tcp6_to(our_v6(), @synack), "the SYN-ACK"
+    svc.service(V6_AT + 12)
+    assert app_event() and ev_is(EV_CONNECTED, 1, 0), "EV_CONNECTED"
+    let handle = g_evd.handle
+    drv_take_all()
+    let body: [2000]u8 = [0x5A; 2000]
+    assert app_write(2, handle, @body), "the WRITE is published"
+    svc.service(V6_AT + 20)
+    let first = match got_tcp6(drv_take())
+        Some(s) => s
+        None =>
+            assert false, "the first data segment"
+            return 3
+    assert first.payload.len == V6_MSS as i64, "a full segment at the peer's MSS"
+    let first_seq = first.seq
+    drv_take_all()
+    assert drv_packet_too_big(our_v6(), peer_v6(), 1280), "a Packet Too Big from the path"
+    svc.service(V6_AT + 30)
+    let resent = match got_tcp6(drv_take())
+        Some(s) => s
+        None =>
+            assert false, "the dropped bytes are resent"
+            return 4
+    assert resent.seq == first_seq, "from the oldest unacknowledged byte"
+    assert resent.payload.len == 1220, "at 1280 less 60 bytes of headers"
+    0

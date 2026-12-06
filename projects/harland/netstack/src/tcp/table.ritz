@@ -2,8 +2,9 @@
 #
 # The 4-tuple table netd routes to. It owns MAX_CONN fixed connection
 # slots and a small listener registry; a segment is matched on
-# (local_ip, local_port, remote_ip, remote_port) and a segment for no
-# connection is answered with the RFC 9293 RST (conn.rst_actions).
+# (local_ip, local_port, remote_ip, remote_port), the addresses of either
+# family, and a segment for no connection is answered with the RFC 9293
+# RST (conn.rst_actions). An IPv4 and an IPv6 tuple never match each other.
 #
 # A found connection's Actions name its send buffer through the slot the
 # routed result carries: the caller reads the bytes with
@@ -14,6 +15,7 @@
 # Ephemeral ports and initial sequence numbers come from a caller-owned
 # Rng, never from a clock or a static counter inside the table.
 
+import ritzlib.net_addr { IpAddr }
 import netstack.tcp.segment { Segment }
 import netstack.tcp.conn {
     Conn, TcpState, Actions, Rng,
@@ -36,7 +38,7 @@ pub const EPHEMERAL_MAX: u16 = 65535
 # the table only knows a port is listening.
 struct Listener
     used: bool
-    local_ip: u32
+    local_ip: IpAddr
     port: u16
     backlog: i64
 
@@ -96,16 +98,17 @@ impl ConnTable
     # The slot whose 4-tuple matches, if any.
     pub fn lookup(
         self: @ConnTable,
-        local_ip: u32, local_port: u16,
-        remote_ip: u32, remote_port: u16
+        local_ip: @IpAddr, local_port: u16,
+        remote_ip: @IpAddr, remote_port: u16
     ) -> Option<i64>
         for i in 0..MAX_CONN
             if self.used[i]
                 let c: @Conn = @self.conns[i]
-                let same_local = c.local_ip == local_ip and c.local_port == local_port
-                let same_peer = c.remote_ip == remote_ip and c.remote_port == remote_port
-                if same_local and same_peer
-                    return Some(i)
+                # The ports first: they rule out almost every slot without
+                # comparing sixteen-byte addresses.
+                if c.local_port == local_port and c.remote_port == remote_port
+                    if c.local_ip.equals(local_ip) and c.remote_ip.equals(remote_ip)
+                        return Some(i)
         None
 
     # Put `c` in a free slot and return it, or None when the table is full.
@@ -127,7 +130,7 @@ impl ConnTable
 
     # Listen on `port` for `local_ip`, with at most `backlog` connections.
     # False when the same port is already listening or the registry is full.
-    pub fn listen(self: @&ConnTable, local_ip: u32, port: u16, backlog: i64) -> bool
+    pub fn listen(self: @&ConnTable, local_ip: IpAddr, port: u16, backlog: i64) -> bool
         if self.port_listening(port)
             return false
         for i in 0..MAX_LISTENERS
@@ -148,11 +151,11 @@ impl ConnTable
         false
 
     # Route one segment: the matching connection's actions, or the RST for
-    # no connection. `src_ip`/`dst_ip` are wire-order addresses.
+    # no connection. `src_ip`/`dst_ip` are the packet's addresses.
     pub fn on_segment(
         self: @&ConnTable,
         seg: @Segment,
-        src_ip: u32, dst_ip: u32,
+        src_ip: @IpAddr, dst_ip: @IpAddr,
         now_ms: u64
     ) -> Routed
         match self.lookup(dst_ip, seg.dst_port, src_ip, seg.src_port)
@@ -183,14 +186,15 @@ impl ConnTable
 # table is full.
 pub fn table_open_active<R: Rng>(
     t: @&ConnTable,
-    local_ip: u32, remote_ip: u32, remote_port: u16,
+    local_ip: IpAddr, remote_ip: IpAddr, remote_port: u16,
     handle: u32, rng: @&R
 ) -> Option<i64>
     let span: u32 = (EPHEMERAL_MAX - EPHEMERAL_MIN) as u32 + 1
     let start: u32 = rng.next_u32() % span
     for i in 0..span
         let port: u16 = (EPHEMERAL_MIN as u32 + (start + i) % span) as u16
-        if t.lookup(local_ip, port, remote_ip, remote_port).is_none() and not t.port_listening(port)
+        let taken = t.lookup(@local_ip, port, @remote_ip, remote_port).is_some()
+        if not taken and not t.port_listening(port)
             let iss = rng.next_u32()
             return t.insert(Conn.new_active(local_ip, port, remote_ip, remote_port, iss, handle))
     None
