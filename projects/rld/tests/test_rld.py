@@ -495,3 +495,33 @@ def test_absolute_relocations_a_pie_cannot_load(rld, tmp_path, source, message):
     assert message in r.stderr
     # The same object links as the no-script executable.
     assert link_rld(rld, objs, tmp_path / "exe").returncode == 0
+
+
+def test_gc_sections_drops_an_unreferenced_function(rld, tmp_path):
+    """`--gc-sections` drops a function nothing calls, and the bytes with it.
+    The default link keeps both. The program still exits 0."""
+    src = tmp_path / "gc.s"
+    src.write_text(
+        "    .text\n"
+        "    .global _start\n"
+        "_start:\n"
+        "    mov $60, %eax\n"
+        "    xor %edi, %edi\n"
+        "    syscall\n"
+        "    .section .text.unused, \"ax\", @progbits\n"
+        "    .global unused\n"
+        "unused:\n"
+        "    mov $0x13579bdf, %eax\n"
+        "    ret\n")
+    obj = assemble("as", src, tmp_path / "gc.o")
+    kept = tmp_path / "kept"
+    linked = link_rld(rld, [obj], kept)
+    assert linked.returncode == 0, linked.stderr
+    assert b"\xb8\xdf\x9b\x57\x13" in kept.read_bytes()
+    assert "unused" in read_executable(kept).symbols
+    dropped = tmp_path / "dropped"
+    linked = link_rld(rld, [obj], dropped, ["--gc-sections"])
+    assert linked.returncode == 0, linked.stderr
+    assert run(dropped).status == 0
+    assert b"\xb8\xdf\x9b\x57\x13" not in dropped.read_bytes()
+    assert "unused" not in read_executable(dropped).symbols

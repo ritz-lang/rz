@@ -1,0 +1,339 @@
+# opt_size: drop an internal function nothing outside it names, and fold
+# two internal functions that are the same and are only called into one.
+# Runs after inlining, only when the pipeline is optimizing. A comdat, a
+# function whose address is taken, and anything another module can name stay.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import rllvm.ir
+import rllvm.lower { opcode_name }
+import rllvm.opt_ir { has_body, operand, set_ops }
+
+# The signed spelling of FNV-1a's offset basis. Wrapping is the hash.
+const FNV_OFFSET: i64 = -3750763034362895579
+const FNV_PRIME: i64 = 1099511628211
+
+# Names seen while spelling one function, so two copies rename in the same order.
+struct Seen
+    locals: HashMap<StrView, i64>
+    labels: HashMap<StrView, i64>
+    nlocal: i64
+    nlabel: i64
+
+fn seen_new() -> Seen
+    Seen {
+        locals: hashmap_new<StrView, i64>(),
+        labels: hashmap_new<StrView, i64>(),
+        nlocal: 0,
+        nlabel: 0,
+    }
+
+fn fnv(text: StrView) -> i64
+    var h: i64 = FNV_OFFSET
+    for b in text
+        h = (h ^ (b as i64)) *% FNV_PRIME
+    h
+
+fn local_linkage(l: Linkage) -> bool
+    match l
+        Linkage.Internal => true
+        Linkage.Private => true
+        _ => false
+
+# A value whose operands are themselves values: the walk goes into them.
+fn walks_children(k: ValueKind) -> bool
+    match k
+        ValueKind.Struct => true
+        ValueKind.Array => true
+        ValueKind.Vector => true
+        ValueKind.Gep => true
+        ValueKind.PtrToInt => true
+        _ => false
+
+# A body this pass may delete: local, not a comdat, and still defined.
+fn shrinkable(f: @Function) -> bool
+    has_body(f) and local_linkage(f.linkage) and not f.comdat
+
+fn sigil_of(f: @Function) -> StrView
+    sigil_name(f.name)
+
+# True when `vid` is, or contains, a global named `name`.
+fn contains_name(m: @Module, vid: i64, name: StrView) -> bool
+    if vid < 0 or vid >= m.values.len
+        return false
+    let v: IrValue = m.values.get(vid)
+    match v.kind
+        ValueKind.Global => sigil_name(v.text).eq(name)
+        _ =>
+            if not walks_children(v.kind)
+                return false
+            for i in 0..v.count
+                if contains_name(m, m.value_lists.get(v.first + i), name)
+                    return true
+            false
+
+fn mentions_in(m: @Module, f: @Function, name: StrView) -> i64
+    var n: i64 = 0
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            let inst: Inst = m.insts.get(blk.first + k)
+            for i in 0..inst.count
+                if contains_name(m, operand(m, @inst, i), name)
+                    n += 1
+    n
+
+# Uses of function `fi` from anywhere but its own body. A global initializer
+# counts, so a function named only there stays.
+fn outside_uses(m: @Module, fi: i64) -> i64
+    let func: Function = m.funcs.get(fi)
+    let name: StrView = sigil_of(@func)
+    var n: i64 = 0
+    for g in 0..m.globals.len
+        let global: Global = m.globals.get(g)
+        if global.init >= 0 and contains_name(m, global.init, name)
+            n += 1
+    for j in 0..m.funcs.len
+        if j != fi
+            let other: Function = m.funcs.get(j)
+            if has_body(@other)
+                n += mentions_in(m, @other, name)
+    n
+
+fn drop_unused(m: @&Module) -> bool
+    var changed: bool = false
+    loop
+        var dropped: bool = false
+        for i in 0..m.funcs.len
+            var f: Function = m.funcs.get(i)
+            if shrinkable(@f) and outside_uses(m, i) == 0
+                f.is_decl = true
+                f.nblocks = 0
+                m.funcs.set(i, f)
+                dropped = true
+                changed = true
+        if not dropped
+            break
+    changed
+
+# True when something other than a direct call names `fi`: a global, a nested
+# operand, or any operand that is not the callee.
+fn address_taken(m: @Module, fi: i64) -> bool
+    let func: Function = m.funcs.get(fi)
+    let name: StrView = sigil_of(@func)
+    for g in 0..m.globals.len
+        let global: Global = m.globals.get(g)
+        if global.init >= 0 and contains_name(m, global.init, name)
+            return true
+    for j in 0..m.funcs.len
+        let other: Function = m.funcs.get(j)
+        if has_body(@other) and taken_in(m, @other, name)
+            return true
+    false
+
+fn taken_in(m: @Module, f: @Function, name: StrView) -> bool
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            let inst: Inst = m.insts.get(blk.first + k)
+            for i in 0..inst.count
+                if operand_takes(m, @inst, i, name)
+                    return true
+    false
+
+fn operand_takes(m: @Module, inst: @Inst, k: i64, name: StrView) -> bool
+    let vid: i64 = operand(m, inst, k)
+    if vid < 0 or vid >= m.values.len
+        return false
+    let v: IrValue = m.values.get(vid)
+    if v.kind == ValueKind.Global and sigil_name(v.text).eq(name)
+        return not (inst.op == Opcode.Call and k == 0)
+    contains_name(m, vid, name)
+
+fn sz_remember(seen: @&Seen, label: bool, name: StrView) -> i64
+    if label
+        match seen.labels.get(name)
+            Some(id) => return id
+            None => pass
+        let id: i64 = seen.nlabel
+        seen.nlabel += 1
+        seen.labels.insert(name, id)
+        return id
+    match seen.locals.get(name)
+        Some(id) => return id
+        None => pass
+    let id: i64 = seen.nlocal
+    seen.nlocal += 1
+    seen.locals.insert(name, id)
+    id
+
+# One character for an sret or byval attribute. Plain is a dot, so two
+# values that differ only there still compare unequal.
+fn attr_mark(a: ParamAttr) -> StrView
+    match a
+        ParamAttr.Plain => "."
+        ParamAttr.Sret => "s"
+        ParamAttr.Byval => "b"
+
+fn append_abi(buf: @&String, attr: ParamAttr, ty: i64, align: i64)
+    buf.push_str(attr_mark(attr))
+    format_into(buf, "{ty}:{align}")
+
+fn append_value_body(m: @Module, buf: @&String, seen: @&Seen, v: @IrValue)
+    match v.kind
+        ValueKind.Local =>
+            let id: i64 = sz_remember(seen, v.ty == TY_LABEL, sigil_name(v.text))
+            if v.ty == TY_LABEL
+                format_into(buf, "L{id}")
+            else
+                format_into(buf, "l{id}")
+        ValueKind.Global => format_into(buf, "g{sigil_name(v.text)}")
+        ValueKind.Int => format_into(buf, "i{v.text}")
+        ValueKind.Float => format_into(buf, "f{v.text}")
+        ValueKind.Null => buf.push_str("null")
+        ValueKind.Undef => buf.push_str("undef")
+        ValueKind.Zero => buf.push_str("zero")
+        ValueKind.Bytes => format_into(buf, "c{v.text}")
+        ValueKind.Asm => format_into(buf, "asm{v.text}|{v.text2}")
+        _ =>
+            if not walks_children(v.kind)
+                buf.push('?')
+                return
+            format_into(buf, "({v.ty},{v.src_ty}")
+            if v.inbounds
+                buf.push_str(",in")
+            for i in 0..v.count
+                buf.push(',')
+                append_value(m, buf, seen, m.value_lists.get(v.first + i))
+            buf.push(')')
+
+fn append_value(m: @Module, buf: @&String, seen: @&Seen, vid: i64)
+    if vid < 0 or vid >= m.values.len
+        buf.push_str("?")
+        return
+    let v: IrValue = m.values.get(vid)
+    append_value_body(m, buf, seen, @v)
+    append_abi(buf, v.attr, v.attr_ty, v.attr_align)
+
+fn append_inst(m: @Module, buf: @&String, seen: @&Seen, inst: @Inst)
+    buf.push('|')
+    buf.push_str(opcode_name(inst.op))
+    format_into(buf, ",{inst.ty},{inst.align},{inst.pred}")
+    buf.push(if inst.is_volatile then 'v' else '.')
+    buf.push(if inst.is_atomic then 'a' else '.')
+    buf.push(if inst.inbounds then 'i' else '.')
+    buf.push(if inst.win64 then 'w' else '.')
+    for n in 0..inst.idx_count
+        format_into(buf, ",#{m.ints.get(inst.idx_first + n)}")
+    for i in 0..inst.count
+        buf.push(',')
+        append_value(m, buf, seen, operand(m, inst, i))
+
+# What makes two bodies the same call. The function's own global name is
+# kept, so a self-call does not match a different function's self-call.
+# Attrs, target-features, win64cc and sret/byval are part of that: two
+# copies that differ only there are not the same call.
+fn fingerprint(m: @Module, fi: i64) -> String
+    let f: Function = m.funcs.get(fi)
+    var buf: String = string_new()
+    format_into(@&buf, "p{f.nparams},r{f.ret_ty},a{f.attrs},F{f.features},")
+    buf.push(if f.variadic then 'v' else '.')
+    for i in 0..f.nparams
+        let p: Param = m.params.get(f.first_param + i)
+        format_into(@&buf, ",t{p.ty}")
+        append_abi(@&buf, p.attr, p.attr_ty, p.attr_align)
+    format_into(@&buf, ",b{f.nblocks}")
+    var seen: Seen = seen_new()
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            let inst: Inst = m.insts.get(blk.first + k)
+            append_inst(m, @&buf, @&seen, @inst)
+    buf
+
+fn global_id(m: @&Module, name: StrView) -> i64
+    for i in 0..m.values.len
+        let v: IrValue = m.values.get(i)
+        if v.kind == ValueKind.Global and sigil_name(v.text).eq(name)
+            return i
+    var text: StrView = ""
+    for fi in 0..m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if sigil_name(f.name).eq(name)
+            text = f.name
+            break
+    m.add_value(value_new(ValueKind.Global, TY_PTR, text))
+
+# Point one direct call of `from_name` at the keeper's global `kid`.
+fn retarget_at(m: @&Module, at: i64, from_name: StrView, kid: i64)
+    let inst: Inst = m.insts.get(at)
+    if inst.op != Opcode.Call or inst.count <= 0
+        return
+    let vid: i64 = operand(m, @inst, 0)
+    if vid < 0 or vid >= m.values.len
+        return
+    let v: IrValue = m.values.get(vid)
+    if v.kind != ValueKind.Global or not sigil_name(v.text).eq(from_name)
+        return
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(kid)
+    for j in 1..inst.count
+        ops.push(operand(m, @inst, j))
+    set_ops(m, at, @ops)
+
+fn sz_retarget(m: @&Module, from_name: StrView, keeper: StrView)
+    let kid: i64 = global_id(m, keeper)
+    for fi in 0..m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f)
+            for b in 0..f.nblocks
+                let blk: Block = m.blocks.get(f.first_block + b)
+                for k in 0..blk.count
+                    retarget_at(m, blk.first + k, from_name, kid)
+
+# Merge `fi` into the earlier identical function, when the fingerprints
+# agree. A hash collision that is not the same body is left alone.
+fn fold_duplicate(m: @&Module, seen: @&HashMap<i64, i64>, fi: i64) -> bool
+    let f: Function = m.funcs.get(fi)
+    let fp: String = fingerprint(m, fi)
+    let h: i64 = fnv(fp.as_view())
+    match seen.get(h)
+        Some(keeper) =>
+            let kept: String = fingerprint(m, keeper)
+            if not kept.as_view().eq(fp.as_view())
+                return false
+            let keeper_fn: Function = m.funcs.get(keeper)
+            sz_retarget(m, sigil_of(@f), sigil_of(@keeper_fn))
+            hide(m, fi)
+            true
+        None =>
+            seen.insert(h, fi)
+            false
+
+fn hide(m: @&Module, fi: i64)
+    var f: Function = m.funcs.get(fi)
+    f.is_decl = true
+    f.nblocks = 0
+    m.funcs.set(fi, f)
+
+fn merge_same(m: @&Module) -> bool
+    var changed: bool = false
+    var seen: HashMap<i64, i64> = hashmap_new<i64, i64>()
+    for i in 0..m.funcs.len
+        let f: Function = m.funcs.get(i)
+        if shrinkable(@f) and not address_taken(m, i)
+            if fold_duplicate(m, @&seen, i)
+                changed = true
+    changed
+
+# Delete unreachable local functions, then keep one copy of each identical
+# direct-call local function. True when the module changed.
+pub fn shrink(m: @&Module) -> bool
+    var changed: bool = false
+    if drop_unused(m)
+        changed = true
+    if merge_same(m)
+        changed = true
+    changed

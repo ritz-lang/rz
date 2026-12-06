@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 import corpus as c
+from conftest import run
 
 PKG = Path(__file__).resolve().parent.parent
 EXIT_UNSUPPORTED = 2
@@ -188,6 +189,30 @@ def test_oracle_ritz0_twin_runs_alike(oracle_runs, name):
 def test_rllvm_run_matches_oracle(build, oracle_runs, rllvm, tmp_path, name):
     objs = [rllvm_compile(rllvm, rel, tmp_path) for rel in RUNS[name][0]]
     assert c.run(build.hosted(objs, f"{name}.rllvm")) == oracle_runs[name]
+
+
+def _os_flags(profile: str) -> list[str]:
+    return ["-Os" if flag == "-O2" else flag for flag in c.PROFILE_FLAGS[profile]]
+
+
+@pytest.mark.parametrize("name", RUNS)
+def test_rllvm_os_run_matches_clang(build, rllvm, tmp_path, name):
+    """The same programs at -Os: rllvm's stdout and exit match clang's."""
+    ours: list[Path] = []
+    clang_objs: list[Path] = []
+    for rel in RUNS[name][0]:
+        entry = c.entry(rel)
+        flags = _os_flags(entry.profile)
+        obj = tmp_path / f"{entry.stem}.os.o"
+        compiled = run([*rllvm, *flags, str(entry.path), "-o", str(obj)])
+        assert compiled.returncode == 0, f"rllvm {rel}: {compiled.stderr}"
+        ours.append(obj)
+        clang_obj = tmp_path / f"{entry.stem}.clang.os.o"
+        compiled = run(["clang", *flags, str(entry.path), "-o", str(clang_obj)])
+        assert compiled.returncode == 0, f"clang {rel}: {compiled.stderr}"
+        clang_objs.append(clang_obj)
+    assert c.run(build.hosted(ours, f"{name}.rllvm.os")) == c.run(
+        build.hosted(clang_objs, f"{name}.clang.os"))
 
 
 @pytest.mark.parametrize("rel", DISASSEMBLY)
