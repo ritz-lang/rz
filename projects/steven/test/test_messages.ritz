@@ -1,0 +1,110 @@
+# A scripted SSE stream and the matching JSON body are the same reply.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { json_emit_string, json_parse }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.api { Reply, StopKind, assemble_sse, parse_reply }
+
+const TEXT_JSON: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"Hello there\"}],\"stop_reason\":\"end_turn\"}"
+
+const TOOL_JSON: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"write\",\"input\":{\"path\":\"note.txt\"}}],\"stop_reason\":\"tool_use\"}"
+
+fn push_event(out: @&String, data: StrView)
+    out.push_str("data: ")
+    out.push_str(data)
+    out.push_str("\n\n")
+
+fn text_sse() -> String
+    var out: String = string_new()
+    push_event(@&out, "{\"type\":\"message_start\",\"message\":{\"stop_reason\":null}}")
+    push_event(@&out, "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}")
+    push_event(@&out, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}")
+    push_event(@&out, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" there\"}}")
+    push_event(@&out, "{\"type\":\"content_block_stop\",\"index\":0}")
+    push_event(@&out, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}")
+    push_event(@&out, "{\"type\":\"message_stop\"}")
+    out
+
+fn tool_sse() -> String
+    var out: String = string_new()
+    push_event(@&out, "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"write\",\"input\":{}}}")
+    var data: String = string_new()
+    data.push_str("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":")
+    var encoded: Vec<u8> = vec_new<u8>()
+    json_emit_string("{\"path\":\"note.txt\"}", @&encoded)
+    data.push_bytes(span_from_vec<u8>(@encoded))
+    data.push_str("}}")
+    push_event(@&out, data.as_view())
+    push_event(@&out, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}")
+    out
+
+fn input_path_is(reply: @Reply, want: StrView) -> bool
+    if reply.blocks.len() == 0
+        return false
+    match reply.blocks[0].tool_input_text()
+        Some(text) =>
+            match json_parse(text.as_view())
+                Ok(input) =>
+                    match input.get_field("path")
+                        Some(value) =>
+                            match value.get_string()
+                                Some(got) => got.eq(want)
+                                None => false
+                        None => false
+                Err(_) => false
+        None => false
+
+[[test]]
+fn test_sse_text_matches_the_json_body() -> i32
+    let sse: String = text_sse()
+    match parse_reply(TEXT_JSON)
+        Ok(json_reply) =>
+            match assemble_sse(sse.as_view())
+                Ok(sse_reply) =>
+                    let json_text: String = json_reply.text()
+                    let sse_text: String = sse_reply.text()
+                    assert json_text.as_view().eq(sse_text.as_view()), "sse matches the json body"
+                    assert json_text.as_view().eq("Hello there"), "the assistant text"
+                    assert json_reply.stop == StopKind.EndTurn, "json stop"
+                    assert sse_reply.stop == StopKind.EndTurn, "sse stop"
+                Err(_) =>
+                    assert false, "the sse stream assembles"
+        Err(_) =>
+            assert false, "the json body parses"
+    0
+
+[[test]]
+fn test_sse_tool_use_matches_the_json_body() -> i32
+    let sse: String = tool_sse()
+    match parse_reply(TOOL_JSON)
+        Ok(json_reply) =>
+            match assemble_sse(sse.as_view())
+                Ok(sse_reply) =>
+                    assert json_reply.stop == StopKind.ToolUse, "json stop"
+                    assert sse_reply.stop == StopKind.ToolUse, "sse stop"
+                    assert json_reply.blocks.len() == 1, "one json block"
+                    assert sse_reply.blocks.len() == 1, "one sse block"
+                    match sse_reply.blocks[0].tool_name()
+                        Some(name) =>
+                            assert name.eq("write"), "sse tool name"
+                        None =>
+                            assert false, "sse block is tool_use"
+                    match json_reply.blocks[0].tool_name()
+                        Some(name) =>
+                            assert name.eq("write"), "json tool name"
+                        None =>
+                            assert false, "json block is tool_use"
+                    match sse_reply.blocks[0].tool_id()
+                        Some(id) =>
+                            assert id.eq("t1"), "tool id"
+                        None =>
+                            assert false, "tool id"
+                    assert input_path_is(@sse_reply, "note.txt"), "sse input path"
+                    assert input_path_is(@json_reply, "note.txt"), "json input path"
+                Err(_) =>
+                    assert false, "the sse stream assembles"
+        Err(_) =>
+            assert false, "the json body parses"
+    0

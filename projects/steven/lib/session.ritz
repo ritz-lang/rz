@@ -1,0 +1,168 @@
+# session: one user turn against a Transport, running tools until the model
+# stops or the iteration bound is hit.
+#
+# The transcript stays on the session, so a later turn still carries the
+# earlier ones. The transport is the only source of model bytes; this
+# module does not open a connection.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.api {
+    ApiError, Block, Reply, Role, StopKind, Turn, parse_reply, turn_text,
+}
+import lib.encode { encode_request }
+import lib.skills { SkillBook, skill_book_new }
+import lib.tools { Registry, ToolOutcome, registry_new }
+import lib.transport { Transport }
+
+# The system string a turn starts from when the caller sets none.
+const BASE_SYSTEM: StrView = "You are Steven, a coding assistant. Use tools when they help."
+
+# Why a turn did not finish with assistant text.
+pub enum LoopError
+    Transport(ApiError)         # the transport failed
+    Reply(ApiError)             # the body was not a reply
+    IterationBound              # the model kept asking for tools
+
+impl LoopError
+    # The failure as one line.
+    pub fn describe(self: LoopError) -> String
+        var out: String = string_new()
+        match self
+            Transport(e) =>
+                let text: String = e.describe()
+                out.push_str(text.as_view())
+            Reply(e) =>
+                let text: String = e.describe()
+                out.push_str(text.as_view())
+            IterationBound => out.push_str("stopped at the iteration bound")
+        out
+
+# The conversation, the tools, and the skills one client holds.
+pub struct Session
+    model: String
+    max_tokens: i64
+    max_iters: i64
+    system: String
+    turns: Vec<Turn>
+    tools: Registry
+    skills: SkillBook
+
+# A session with the Steven system prompt, no tools and no skills.
+# `max_iters` is how many model replies one user turn may take.
+pub fn session_new(model: StrView, max_tokens: i64, max_iters: i64) -> Session
+    Session {
+        model: string_from(model),
+        max_tokens: max_tokens,
+        max_iters: max_iters,
+        system: string_from(BASE_SYSTEM),
+        turns: vec_new<Turn>(),
+        tools: registry_new(),
+        skills: skill_book_new(),
+    }
+
+impl Session
+    # Replace the system prompt. A selected skill's body is still appended.
+    pub fn set_system(self: @&Session, text: StrView)
+        self.system = string_from(text)
+
+    pub fn add_read(self: @&Session)
+        self.tools.add_read()
+
+    pub fn add_write(self: @&Session)
+        self.tools.add_write()
+
+    pub fn add_ping(self: @&Session)
+        self.tools.add_ping()
+
+    # The directory read and write are confined to.
+    pub fn set_root(self: @&Session, root: StrView)
+        self.tools.set_root(root)
+
+    # Keep `text` when it is a skill file. False when it is not.
+    pub fn add_skill(self: @&Session, text: StrView) -> bool
+        self.skills.add_text(text)
+
+# Append `user_text`, then call the model until it stops without asking for
+# tools, or until `max_iters` model replies have been used. A tool_use reply
+# runs every tool_use block, including an unknown name or a tool that fails,
+# and sends one tool_result per id. The returned string is the final
+# assistant text.
+pub fn run_user_turn<T: Transport>(
+    session: @&Session, transport: @&T, user_text: StrView
+) -> Result<String, LoopError>
+    let system: String = system_text(session, user_text)
+    session.turns.push(turn_text(Role.User, user_text))
+    var iters: i64 = 0
+    loop
+        if iters >= session.max_iters
+            return Err(LoopError.IterationBound)
+        iters += 1
+        let body: String = encode_request(
+            session.model.as_view(),
+            session.max_tokens,
+            system.as_view(),
+            @session.turns,
+            @session.tools,
+        )
+        let raw: String = match transport.complete(body.as_view())
+            Ok(s) => s
+            Err(e) => return Err(LoopError.Transport(e))
+        let reply: Reply = match parse_reply(raw.as_view())
+            Ok(parsed) => parsed
+            Err(e) => return Err(LoopError.Reply(e))
+        let stop: StopKind = reply.stop
+        let text: String = reply.text()
+        let results: Vec<Block> = match stop
+            StopKind.ToolUse => execute_tools(@session.tools, @reply.blocks)
+            _ => vec_new<Block>()
+        let ran: bool = results.len() > 0
+        session.turns.push(Turn { role: Role.Assistant, blocks: reply.blocks })
+        match stop
+            StopKind.ToolUse =>
+                if ran
+                    session.turns.push(Turn { role: Role.User, blocks: results })
+                    continue
+                return Ok(text)
+            _ => return Ok(text)
+
+fn system_text(session: @Session, user_text: StrView) -> String
+    var out: String = string_from(session.system.as_view())
+    match session.skills.selected(user_text)
+        Some(skill) =>
+            if not skill.body.as_view().is_empty()
+                out.push_str("\n\n")
+                out.push_str(skill.body.as_view())
+        None => pass
+    out
+
+fn execute_tools(tools: @Registry, blocks: @Vec<Block>) -> Vec<Block>
+    var out: Vec<Block> = vec_new<Block>()
+    for i in 0..blocks.len()
+        match one_result(tools, @blocks[i])
+            Some(block) => out.push(block)
+            None => pass
+    out
+
+fn one_result(tools: @Registry, block: @Block) -> Option<Block>
+    match block.tool_name()
+        Some(name) =>
+            let id: StrView = block.tool_id().unwrap_or("")
+            let rendered: String = match block.tool_input_text()
+                Some(text) => text
+                None => return None
+            let input: Json = match json_parse(rendered.as_view())
+                Ok(value) => value
+                Err(_) => return None
+            let outcome: ToolOutcome = tools.run(name, @input)
+            Some(Block.ToolResult {
+                tool_use_id: string_from(id),
+                output: outcome.text,
+                is_error: outcome.is_error,
+            })
+        None => None

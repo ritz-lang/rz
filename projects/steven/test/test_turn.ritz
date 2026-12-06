@@ -1,0 +1,349 @@
+# The turn loop against a scripted transport: no socket, the real tools.
+import ritzlib.fs { mkdir, path_join, read_file, remove_dir_all }
+import ritzlib.json { Json, json_parse }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import lib.fixture { FIXTURE_REPLY, Fixture, fixture_new, run_recorded }
+import lib.session { LoopError, Session, run_user_turn, session_new }
+import lib.scripted { Scripted, scripted_new }
+
+const DIR_MODE: i32 = 493
+const TEXT_REPLY: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"plain text\"}],\"stop_reason\":\"end_turn\"}"
+const WRITE_REPLY: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"write\",\"input\":{\"path\":\"note.txt\",\"content\":\"HELLO_FIXTURE\"}}],\"stop_reason\":\"tool_use\"}"
+const READ_REPLY: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"r1\",\"name\":\"read\",\"input\":{\"path\":\"note.txt\"}}],\"stop_reason\":\"tool_use\"}"
+const SAW_REPLY: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"saw the note\"}],\"stop_reason\":\"end_turn\"}"
+const UNKNOWN_REPLY: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"u1\",\"name\":\"nope\",\"input\":{}}],\"stop_reason\":\"tool_use\"}"
+const CONTINUED_REPLY: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"continued\"}],\"stop_reason\":\"end_turn\"}"
+const MISS_REPLY: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"m1\",\"name\":\"read\",\"input\":{\"path\":\"missing.txt\"}}],\"stop_reason\":\"tool_use\"}"
+const AFTER_MISS: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"after the miss\"}],\"stop_reason\":\"end_turn\"}"
+const AGAIN_REPLY: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"a1\",\"name\":\"again\",\"input\":{}}],\"stop_reason\":\"tool_use\"}"
+const ONE_REPLY: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"one\"}],\"stop_reason\":\"end_turn\"}"
+const TWO_REPLY: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"two\"}],\"stop_reason\":\"end_turn\"}"
+
+const READ_DESC: StrView = "Read a UTF-8 file under the workspace root."
+const WRITE_DESC: StrView = "Write a UTF-8 file under the workspace root."
+
+fn str_field(value: @Json, key: StrView) -> StrView
+    match value.get_field(key)
+        Some(field) => field.get_string().unwrap_or("")
+        None => ""
+
+fn message_count(root: @Json) -> i64
+    match root.get_field("messages")
+        Some(messages) => messages.array_len()
+        None => 0
+
+fn text_at(root: @Json, i: i64) -> StrView
+    match root.get_field("messages")
+        Some(messages) =>
+            match messages.get_index(i)
+                Some(msg) =>
+                    match msg.get_field("content")
+                        Some(content) =>
+                            match content.get_index(0)
+                                Some(block) => str_field(block, "text")
+                                None => ""
+                        None => ""
+                None => ""
+        None => ""
+
+fn role_at(root: @Json, i: i64) -> StrView
+    match root.get_field("messages")
+        Some(messages) =>
+            match messages.get_index(i)
+                Some(msg) => str_field(msg, "role")
+                None => ""
+        None => ""
+
+fn tool_count(root: @Json) -> i64
+    match root.get_field("tools")
+        Some(tools) => tools.array_len()
+        None => 0
+
+fn tool_at(root: @Json, i: i64) -> @Json
+    match root.get_field("tools")
+        Some(tools) =>
+            match tools.get_index(i)
+                Some(tool) => tool
+                None => root
+        None => root
+
+fn schema_has(tool: @Json, field: StrView) -> bool
+    match tool.get_field("input_schema")
+        Some(schema) =>
+            match schema.get_field("properties")
+                Some(props) =>
+                    match props.get_field(field)
+                        Some(_) => true
+                        None => false
+                None => false
+        None => false
+
+fn required_has(tool: @Json, name: StrView) -> bool
+    match tool.get_field("input_schema")
+        Some(schema) =>
+            match schema.get_field("required")
+                Some(required) =>
+                    var j: i64 = 0
+                    while j < required.array_len()
+                        match required.get_index(j)
+                            Some(item) =>
+                                match item.get_string()
+                                    Some(text) =>
+                                        if text.eq(name)
+                                            return true
+                                    None => pass
+                            None => pass
+                        j += 1
+                    false
+                None => false
+        None => false
+
+fn result_content(root: @Json, id: StrView) -> StrView
+    match root.get_field("messages")
+        Some(messages) =>
+            var i: i64 = 0
+            while i < messages.array_len()
+                match messages.get_index(i)
+                    Some(msg) =>
+                        match msg.get_field("content")
+                            Some(content) =>
+                                var j: i64 = 0
+                                while j < content.array_len()
+                                    match content.get_index(j)
+                                        Some(block) =>
+                                            if str_field(block, "tool_use_id").eq(id)
+                                                return str_field(block, "content")
+                                        None => pass
+                                    j += 1
+                            None => pass
+                    None => pass
+                i += 1
+            ""
+        None => ""
+
+fn result_failed(root: @Json, id: StrView) -> bool
+    match root.get_field("messages")
+        Some(messages) =>
+            var i: i64 = 0
+            while i < messages.array_len()
+                match messages.get_index(i)
+                    Some(msg) =>
+                        match msg.get_field("content")
+                            Some(content) =>
+                                var j: i64 = 0
+                                while j < content.array_len()
+                                    match content.get_index(j)
+                                        Some(block) =>
+                                            if str_field(block, "tool_use_id").eq(id)
+                                                match block.get_field("is_error")
+                                                    Some(flag) => return flag.get_bool().unwrap_or(false)
+                                                    None => return false
+                                        None => pass
+                                    j += 1
+                            None => pass
+                    None => pass
+                i += 1
+            false
+        None => false
+
+[[test]]
+fn test_turn_returns_assistant_text() -> i32
+    var session: Session = session_new("test-model", 32, 4)
+    var transport: Scripted = scripted_new()
+    transport.push_reply(TEXT_REPLY)
+    match run_user_turn(@&session, @&transport, "say something")
+        Ok(text) =>
+            assert text.as_view().eq("plain text"), "the assistant text"
+        Err(_) =>
+            assert false, "a text turn finishes"
+    assert transport.calls() == 1, "one model call"
+    0
+
+[[test]]
+fn test_request_lists_the_registered_tools() -> i32
+    var session: Session = session_new("test-model", 32, 4)
+    session.add_read()
+    session.add_write()
+    var transport: Scripted = scripted_new()
+    transport.push_reply(TEXT_REPLY)
+    match run_user_turn(@&session, @&transport, "list tools")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the turn finishes"
+    match json_parse(transport.request(0))
+        Ok(root) =>
+            assert tool_count(@root) == 2, "read and write, and nothing else"
+            let read_tool: @Json = tool_at(@root, 0)
+            let write_tool: @Json = tool_at(@root, 1)
+            assert str_field(read_tool, "name").eq("read"), "read is first"
+            assert str_field(read_tool, "description").eq(READ_DESC), "read description"
+            assert schema_has(read_tool, "path"), "read takes a path"
+            assert required_has(read_tool, "path"), "path is required"
+            assert not schema_has(read_tool, "content"), "read has no content field"
+            assert str_field(write_tool, "name").eq("write"), "write is second"
+            assert str_field(write_tool, "description").eq(WRITE_DESC), "write description"
+            assert schema_has(write_tool, "path"), "write takes a path"
+            assert schema_has(write_tool, "content"), "write takes content"
+            assert required_has(write_tool, "path"), "write path is required"
+            assert required_has(write_tool, "content"), "write content is required"
+        Err(_) =>
+            assert false, "the request is json"
+    0
+
+[[test]]
+fn test_turn_writes_then_reads_a_scratch_file() -> i32
+    let dir: String = sandbox_path("steven", "rw")
+    match mkdir(dir.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch directory is creatable"
+            return 1
+    defer remove_dir_all(dir.as_view())
+    var session: Session = session_new("test-model", 64, 4)
+    session.add_read()
+    session.add_write()
+    session.set_root(dir.as_view())
+    var transport: Scripted = scripted_new()
+    transport.push_reply(WRITE_REPLY)
+    transport.push_reply(READ_REPLY)
+    transport.push_reply(SAW_REPLY)
+    match run_user_turn(@&session, @&transport, "save a note")
+        Ok(text) =>
+            assert text.as_view().eq("saw the note"), "the final assistant text"
+        Err(_) =>
+            assert false, "the tool round finishes"
+    assert transport.calls() == 3, "write, read, then end_turn"
+    let note: String = path_join(dir.as_view(), "note.txt")
+    match read_file(note.as_view())
+        Ok(body) =>
+            assert body.as_view().eq("HELLO_FIXTURE"), "the file holds what write was given"
+        Err(_) =>
+            assert false, "write created the file"
+    match json_parse(transport.request(1))
+        Ok(root) =>
+            assert result_content(@root, "w1").starts_with("wrote"), "the write result went back"
+            assert not result_failed(@root, "w1"), "the write succeeded"
+        Err(_) =>
+            assert false, "the second request is json"
+    match json_parse(transport.request(2))
+        Ok(root) =>
+            assert result_content(@root, "r1").eq("HELLO_FIXTURE"), "read returned the file"
+            assert not result_failed(@root, "r1"), "the read succeeded"
+        Err(_) =>
+            assert false, "the third request is json"
+    0
+
+[[test]]
+fn test_turn_reports_an_unknown_tool_and_continues() -> i32
+    var session: Session = session_new("test-model", 32, 4)
+    var transport: Scripted = scripted_new()
+    transport.push_reply(UNKNOWN_REPLY)
+    transport.push_reply(CONTINUED_REPLY)
+    match run_user_turn(@&session, @&transport, "use a missing tool")
+        Ok(text) =>
+            assert text.as_view().eq("continued"), "the loop reaches the next reply"
+        Err(_) =>
+            assert false, "an unknown tool does not abort the turn"
+    match json_parse(transport.request(1))
+        Ok(root) =>
+            assert result_failed(@root, "u1"), "the result is an error"
+            assert result_content(@root, "u1").eq("unknown tool: nope"), "the name is reported"
+        Err(_) =>
+            assert false, "the follow-up request is json"
+    0
+
+[[test]]
+fn test_turn_reports_a_failed_read_and_continues() -> i32
+    let dir: String = sandbox_path("steven", "miss")
+    match mkdir(dir.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch directory is creatable"
+            return 1
+    defer remove_dir_all(dir.as_view())
+    var session: Session = session_new("test-model", 32, 4)
+    session.add_read()
+    session.set_root(dir.as_view())
+    var transport: Scripted = scripted_new()
+    transport.push_reply(MISS_REPLY)
+    transport.push_reply(AFTER_MISS)
+    match run_user_turn(@&session, @&transport, "read a missing file")
+        Ok(text) =>
+            assert text.as_view().eq("after the miss"), "the loop continues after a tool error"
+        Err(_) =>
+            assert false, "a failed read does not abort the turn"
+    match json_parse(transport.request(1))
+        Ok(root) =>
+            assert result_failed(@root, "m1"), "the result is an error"
+            assert result_content(@root, "m1").contains("missing.txt"), "the path is named"
+        Err(_) =>
+            assert false, "the follow-up request is json"
+    0
+
+[[test]]
+fn test_turn_stops_at_the_iteration_bound() -> i32
+    var session: Session = session_new("test-model", 32, 2)
+    var transport: Scripted = scripted_new()
+    transport.push_reply(AGAIN_REPLY)
+    transport.push_reply(AGAIN_REPLY)
+    transport.push_reply(AGAIN_REPLY)
+    match run_user_turn(@&session, @&transport, "keep going")
+        Ok(_) =>
+            assert false, "a model that never ends is stopped"
+        Err(e) =>
+            match e
+                LoopError.IterationBound => pass
+                _ =>
+                    assert false, "the error is the iteration bound"
+    assert transport.calls() == 2, "exactly the bound, and no further call"
+    0
+
+[[test]]
+fn test_turn_keeps_earlier_turns() -> i32
+    var session: Session = session_new("test-model", 32, 4)
+    var transport: Scripted = scripted_new()
+    transport.push_reply(ONE_REPLY)
+    transport.push_reply(TWO_REPLY)
+    match run_user_turn(@&session, @&transport, "what is one")
+        Ok(text) =>
+            assert text.as_view().eq("one"), "the first answer"
+        Err(_) =>
+            assert false, "the first turn finishes"
+    match run_user_turn(@&session, @&transport, "and two")
+        Ok(text) =>
+            assert text.as_view().eq("two"), "the second answer"
+        Err(_) =>
+            assert false, "the second turn finishes"
+    match json_parse(transport.request(1))
+        Ok(root) =>
+            assert message_count(@root) == 3, "the earlier turns are still there"
+            assert role_at(@root, 0).eq("user"), "first role"
+            assert text_at(@root, 0).eq("what is one"), "the first user turn"
+            assert role_at(@root, 1).eq("assistant"), "assistant role"
+            assert text_at(@root, 1).eq("one"), "the first answer is in the history"
+            assert role_at(@root, 2).eq("user"), "the new turn"
+            assert text_at(@root, 2).eq("and two"), "the new user text"
+        Err(_) =>
+            assert false, "the second request is json"
+    0
+
+[[test]]
+fn test_fixture_runs_ping_before_the_ready_text() -> i32
+    var transport: Fixture = fixture_new()
+    match run_recorded("hello", @&transport)
+        Ok(text) =>
+            assert text.as_view().eq(FIXTURE_REPLY), "the fixture's final text"
+        Err(_) =>
+            assert false, "the fixture turn finishes"
+    assert transport.calls() == 2, "ping, then the final text"
+    assert transport.request(1).contains("pong"), "the ping result was sent back"
+    match json_parse(transport.request(0))
+        Ok(root) =>
+            assert tool_count(@root) == 1, "only ping is registered"
+            assert str_field(tool_at(@root, 0), "name").eq("ping"), "the tool is ping"
+        Err(_) =>
+            assert false, "the first request is json"
+    0

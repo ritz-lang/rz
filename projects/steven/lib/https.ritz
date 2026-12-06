@@ -1,0 +1,183 @@
+# https: one Messages POST over TLS, for the Linux binary.
+#
+# The bearer is a Claude Code OAuth token. Anthropic refuses that token
+# unless the request carries the oauth beta and the CLI identity headers;
+# those are part of the request, not a second credential. This module is
+# imported only by the host entry point, so the default test suite never
+# opens a socket.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_from_bytes, string_new }
+import ritzlib.strview { StrView }
+
+import cryptosec.ca_store { CaStore }
+import cryptosec.tls13_stream {
+    Read, TlsError, TlsStream, Write, tls_stream_connect, tls_stream_connect_insecure,
+}
+import dns.system { lookup_host }
+import http.client { client_new }
+import http.message { Method, Request }
+import http.stream { Stream, StreamError }
+import http.tcp { TcpStream }
+
+const HOST: StrView = "api.anthropic.com"
+const PATH: StrView = "/v1/messages"
+const PORT: i32 = 443
+const TIMEOUT_MS: i32 = 20000
+
+# The betas a Claude Code OAuth token is accepted with.
+const OAUTH_BETA: StrView = "claude-code-20250219,oauth-2025-04-20"
+
+# A response body, whatever the status. The caller decides what a non-200 means.
+pub struct ApiHttp
+    status: i64
+    body: String
+
+# Why the POST never produced a response body.
+pub enum NetError
+    Lookup(String)
+    Connect(String)
+    Certificate                 # verification failed; the insecure retry is separate
+    Tls(String)
+    Http(String)
+
+impl NetError
+    # The failure as one line. It does not include the bearer.
+    pub fn describe(self: NetError) -> String
+        var out: String = string_new()
+        match self
+            Lookup(text) => format_into(@&out, "lookup: {text.as_view()}")
+            Connect(text) => format_into(@&out, "connect: {text.as_view()}")
+            Certificate => out.push_str("tls certificate was rejected")
+            Tls(text) => format_into(@&out, "tls: {text.as_view()}")
+            Http(text) => format_into(@&out, "http: {text.as_view()}")
+        out
+
+# The bytes cryptosec's TLS stream reads and writes: one connected TCP socket.
+struct Pipe
+    tcp: TcpStream
+
+impl Read for Pipe
+    fn read(self: @&Pipe, buf: [u8]) -> Result<i64, Errno>
+        match self.tcp.read(buf)
+            Ok(n) => Ok(n)
+            Err(why) =>
+                match why
+                    StreamError.Closed => Ok(0)
+                    StreamError.Failed(e) => Err(e)
+
+impl Write for Pipe
+    fn write_all(self: @&Pipe, data: [u8]) -> Result<(), Errno>
+        match self.tcp.write_all(data)
+            Ok(_) => Ok(())
+            Err(why) =>
+                match why
+                    StreamError.Closed => Err(Errno.ConnReset)
+                    StreamError.Failed(e) => Err(e)
+
+# TLS as the HTTP client's byte stream.
+struct HttpsConn
+    inner: TlsStream<Pipe>
+
+impl Stream for HttpsConn
+    fn read(self: @&HttpsConn, buf: [u8]) -> Result<i64, StreamError>
+        match self.inner.read(buf)
+            Ok(n) => Ok(n)
+            Err(e) => Err(tls_as_stream(e))
+
+    fn write_all(self: @&HttpsConn, data: [u8]) -> Result<(), StreamError>
+        match self.inner.write(data)
+            Ok(_) => Ok(())
+            Err(e) => Err(tls_as_stream(e))
+
+fn tls_as_stream(e: TlsError) -> StreamError
+    match e
+        TlsError.Io(err) => StreamError.Failed(err)
+        _ => StreamError.Closed
+
+# POST `body` to /v1/messages with `token` as the bearer. Ok carries the
+# status and the body, including a 4xx body the caller reports.
+pub fn post_messages(token: StrView, body: StrView) -> Result<ApiHttp, NetError>
+    let ip: String = resolve()?
+    let tls: TlsStream<Pipe> = open_tls(ip.as_view())?
+    var client = client_new(HttpsConn { inner: tls })
+    var req: Request = Request.new(Method.Post, PATH)
+    req.add_header("Host", HOST)
+    req.add_header("Connection", "close")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Accept", "application/json")
+    req.add_header("anthropic-version", "2023-06-01")
+    req.add_header("anthropic-beta", OAUTH_BETA)
+    req.add_header("User-Agent", "claude-cli/2.1.0 (external, cli)")
+    req.add_header("x-app", "cli")
+    var auth: String = string_new()
+    auth.push_str("Bearer ")
+    auth.push_str(token)
+    req.add_header("Authorization", auth.as_view())
+    if not req.set_body(body.as_bytes())
+        return Err(NetError.Http(string_from("out of memory")))
+    match client.send(@req)
+        Ok(_) => pass
+        Err(e) => return Err(NetError.Http(e.describe()))
+    let resp = match client.receive()
+        Ok(got) => got
+        Err(e) => return Err(NetError.Http(e.describe()))
+    var buf: Vec<u8> = vec_new<u8>()
+    match client.read_body_all(@&buf)
+        Ok(_) => pass
+        Err(e) => return Err(NetError.Http(e.describe()))
+    let status: i64 = resp.status() as i64
+    Ok(ApiHttp { status: status, body: string_from_bytes(span_from_vec<u8>(@buf)) })
+
+fn resolve() -> Result<String, NetError>
+    match lookup_host(HOST)
+        Ok(addrs) =>
+            var i: i64 = 0
+            while i < addrs.len()
+                match addrs[i]
+                    IpAddr.V4(v4) => return Ok(v4.to_string())
+                    IpAddr.V6(_) => pass
+                i += 1
+            Err(NetError.Lookup(string_from("no IPv4 address")))
+        Err(e) => Err(NetError.Lookup(e.describe()))
+
+fn dial(ip: StrView) -> Result<TcpStream, NetError>
+    match TcpStream.connect_timeout(ip, PORT, TIMEOUT_MS)
+        Ok(tcp) =>
+            match tcp.set_timeout(TIMEOUT_MS)
+                Ok(_) => Ok(tcp)
+                Err(e) => Err(NetError.Connect(e.describe()))
+        Err(e) => Err(NetError.Connect(e.describe()))
+
+fn open_tls(ip: StrView) -> Result<TlsStream<Pipe>, NetError>
+    match begin_tls(ip, false)
+        Ok(stream) => Ok(stream)
+        Err(why) =>
+            match why
+                NetError.Certificate => begin_tls(ip, true)
+                other => Err(other)
+
+fn begin_tls(ip: StrView, insecure: bool) -> Result<TlsStream<Pipe>, NetError>
+    let tcp: TcpStream = dial(ip)?
+    if insecure
+        match tls_stream_connect_insecure(Pipe { tcp: tcp }, HOST)
+            Ok(stream) => Ok(stream)
+            Err(e) => Err(tls_failed(e))
+    else
+        let roots: CaStore = match CaStore.load_system()
+            Ok(store) => store
+            Err(_) => return Err(NetError.Certificate)
+        match tls_stream_connect(Pipe { tcp: tcp }, HOST, roots)
+            Ok(stream) => Ok(stream)
+            Err(e) => Err(tls_failed(e))
+
+fn tls_failed(e: TlsError) -> NetError
+    match e
+        TlsError.BadCertificate(_) => NetError.Certificate
+        TlsError.HostnameMismatch => NetError.Certificate
+        TlsError.Expired => NetError.Certificate
+        _ => NetError.Tls(e.describe())

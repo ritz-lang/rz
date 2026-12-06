@@ -1,0 +1,180 @@
+# tools: the tools a turn offers the model, and how a tool_use block runs.
+#
+# read and write stay inside a workspace root: an absolute path, an empty
+# component or a `..` component is an error result, not a path the kernel
+# opens. ping answers "pong" and touches nothing; the disconnected fixture
+# uses it so a launch can prove the tool round without a file.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { path_join, read_file, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+const READ_DESC: StrView = "Read a UTF-8 file under the workspace root."
+const WRITE_DESC: StrView = "Write a UTF-8 file under the workspace root."
+const PING_DESC: StrView = "Answer a fixture probe. Takes no input."
+
+const READ_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}"
+const WRITE_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}"
+const PING_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{}}"
+
+# One tool the request lists: name, description, and the input_schema object.
+pub struct ToolSpec
+    name: String
+    description: String
+    schema: String
+
+# The tools registered for a session, and the directory read and write use.
+pub struct Registry
+    specs: Vec<ToolSpec>
+    root: String
+
+# What a tool returned. `is_error` is the tool_result flag.
+pub struct ToolOutcome
+    text: String
+    is_error: bool
+
+# An empty registry. read and write refuse every path until set_root.
+pub fn registry_new() -> Registry
+    Registry { specs: vec_new<ToolSpec>(), root: string_new() }
+
+impl Registry
+    # How many tools a request will list.
+    pub fn len(self: @Registry) -> i64
+        self.specs.len()
+
+    pub fn name_at(self: @Registry, i: i64) -> StrView
+        self.specs[i].name.as_view()
+
+    pub fn description_at(self: @Registry, i: i64) -> StrView
+        self.specs[i].description.as_view()
+
+    # The input_schema object, as JSON text.
+    pub fn schema_at(self: @Registry, i: i64) -> StrView
+        self.specs[i].schema.as_view()
+
+    # True when `name` is registered.
+    pub fn has(self: @Registry, name: StrView) -> bool
+        for i in 0..self.specs.len()
+            if self.specs[i].name.as_view().eq(name)
+                return true
+        false
+
+    # The directory read and write join paths onto.
+    pub fn set_root(self: @&Registry, root: StrView)
+        self.root = string_from(root)
+
+    pub fn add_read(self: @&Registry)
+        self.add("read", READ_DESC, READ_SCHEMA)
+
+    pub fn add_write(self: @&Registry)
+        self.add("write", WRITE_DESC, WRITE_SCHEMA)
+
+    pub fn add_ping(self: @&Registry)
+        self.add("ping", PING_DESC, PING_SCHEMA)
+
+    fn add(self: @&Registry, name: StrView, description: StrView, schema: StrView)
+        if self.has(name)
+            return
+        self.specs.push(ToolSpec {
+            name: string_from(name),
+            description: string_from(description),
+            schema: string_from(schema),
+        })
+
+    # Run `name` against `input`. An unknown name is an error result, not a
+    # failure of the turn: the loop sends it back and continues.
+    pub fn run(self: @Registry, name: StrView, input: @Json) -> ToolOutcome
+        if not self.has(name)
+            return unknown(name)
+        if name.eq("read")
+            return run_read(self, input)
+        if name.eq("write")
+            return run_write(self, input)
+        if name.eq("ping")
+            return ToolOutcome { text: string_from("pong"), is_error: false }
+        unknown(name)
+
+fn unknown(name: StrView) -> ToolOutcome
+    var text: String = string_new()
+    format_into(@&text, "unknown tool: {name}")
+    ToolOutcome { text: text, is_error: true }
+
+fn fail(msg: StrView) -> ToolOutcome
+    ToolOutcome { text: string_from(msg), is_error: true }
+
+fn field_str(input: @Json, key: StrView) -> Option<StrView>
+    match input.get_field(key)
+        Some(v) => v.get_string()
+        None => None
+
+# A relative path under `root`, or why it is not one.
+fn under_root(root: StrView, rel: StrView) -> Result<String, StrView>
+    if root.is_empty()
+        return Err("no workspace")
+    if not safe_rel(rel)
+        return Err("path escapes the workspace")
+    Ok(path_join(root, rel))
+
+fn safe_rel(rel: StrView) -> bool
+    if rel.is_empty() or rel.starts_with("/")
+        return false
+    var rest: StrView = rel
+    while not rest.is_empty()
+        let cut: i64 = rest.find_byte('/')
+        let name: StrView = rest.take(cut)
+        if name.is_empty() or name.eq("..") or name.eq(".")
+            return false
+        var i: i64 = 0
+        while i < name.len()
+            if name.get(i) == 0
+                return false
+            i += 1
+        if cut >= rest.len()
+            return true
+        rest = rest.skip(cut + 1)
+    false
+
+fn run_read(tools: @Registry, input: @Json) -> ToolOutcome
+    let rel: StrView = match field_str(input, "path")
+        Some(p) => p
+        None => return fail("read needs a path")
+    let full: String = match under_root(tools.root.as_view(), rel)
+        Ok(path) => path
+        Err(why) => return fail(why)
+    match read_file(full.as_view())
+        Ok(text) => ToolOutcome { text: text, is_error: false }
+        Err(e) => read_failed(rel, e)
+
+fn read_failed(rel: StrView, e: Errno) -> ToolOutcome
+    var text: String = string_new()
+    format_into(@&text, "cannot read {rel}: {e.message()}")
+    ToolOutcome { text: text, is_error: true }
+
+fn run_write(tools: @Registry, input: @Json) -> ToolOutcome
+    let rel: StrView = match field_str(input, "path")
+        Some(p) => p
+        None => return fail("write needs a path")
+    let content: StrView = match field_str(input, "content")
+        Some(c) => c
+        None => return fail("write needs content")
+    let full: String = match under_root(tools.root.as_view(), rel)
+        Ok(path) => path
+        Err(why) => return fail(why)
+    match write_file(full.as_view(), content)
+        Ok(n) => wrote(n)
+        Err(e) => write_failed(rel, e)
+
+fn wrote(n: i64) -> ToolOutcome
+    var text: String = string_new()
+    format_into(@&text, "wrote {n}")
+    ToolOutcome { text: text, is_error: false }
+
+fn write_failed(rel: StrView, e: Errno) -> ToolOutcome
+    var text: String = string_new()
+    format_into(@&text, "cannot write {rel}: {e.message()}")
+    ToolOutcome { text: text, is_error: true }
