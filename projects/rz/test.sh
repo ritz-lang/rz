@@ -132,6 +132,28 @@ else
     echo "FAIL: run-passthru: exit $rc (want 9: 6 stdin bytes + 3 argv)"; fails=$((fails+1))
 fi
 
+# `rz test` names the run's compiler to a package's test.sh in
+# RZ_TEST_COMPILER (AGAST #5905): a test-only fixture whose test.sh records it.
+SW=$TMP/testshws
+mkdir -p "$SW/projects/shpkg"
+printf '%s\n' '[workspace]' 'name = "testshfixture"' 'version = "0.1.0"' \
+    'members = ["projects/*"]' >"$SW/rz.toml"
+printf '%s\n' '[package]' 'name = "shpkg"' 'version = "0.1.0"' '' \
+    '[build]' 'test_only = true' >"$SW/projects/shpkg/ritz.toml"
+printf '%s\n' 'printf "%s" "${RZ_TEST_COMPILER-unset}" > seen' \
+    >"$SW/projects/shpkg/test.sh"
+for c in ritz0 ritz1; do
+    rm -f "$SW/projects/shpkg/seen"
+    ( cd "$SW" && timeout 60 "$BIN" test shpkg --compiler "$c" ) >"$TMP/testsh.out" 2>&1; rc=$?
+    seen=$(cat "$SW/projects/shpkg/seen" 2>/dev/null)
+    if [ $rc -eq 0 ] && [ "$seen" = "$c" ]; then
+        echo "ok: test-sh-compiler-$c"
+    else
+        echo "FAIL: test-sh-compiler-$c: exit $rc, test.sh saw '$seen': $(tail -4 "$TMP/testsh.out")"
+        fails=$((fails+1))
+    fi
+done
+
 # A command missing its project is an error, and spawns nothing.
 for sub in build; do
     expect "$sub-noproject" nonzero 'Error: Specify a project' -- inws "$sub"
@@ -770,8 +792,20 @@ fi
 # (once per implementation), which is minutes of compilation, not seconds:
 # the 300 s per-run default reddened under a loaded gate and hid the real
 # error behind a timeout (AGAST #5540).  Give the build cases room.
+#
+# This stage and test-real-* below compare against rz0 under ritz0, which is
+# the same work whatever compiler the sweep is for, and most of this script's
+# time. They run when `rz test` names ritz0 (`./rz test rz --compiler
+# ritz0`, the CI parity step) or names none (bash test.sh by hand); a sweep
+# under another compiler skips them.
 PYRZ=$ROOT/rz0
-if [ ! -x "$PYRZ" ]; then
+PARITY_COMPILER=${RZ_TEST_COMPILER:-ritz0}
+skip_parity() {
+    echo "skip: $1 (ritz0 parity; this run is for $PARITY_COMPILER: ./rz test rz --compiler ritz0 runs it)"
+}
+if [ "$PARITY_COMPILER" != ritz0 ]; then
+    skip_parity parity
+elif [ ! -x "$PYRZ" ]; then
     echo "FAIL: parity: no Python rz0 at $PYRZ"; fails=$((fails+1))
 elif ! command -v python3 >/dev/null 2>&1; then
     echo "FAIL: parity: python3 not found"; fails=$((fails+1))
@@ -860,6 +894,10 @@ why_differ() {
 # also pass: a package that no longer builds must not hide behind a matching
 # exit code.
 for p in deckard rythoz; do
+    if [ "$PARITY_COMPILER" != ritz0 ]; then
+        skip_parity "test-real-$p"
+        continue
+    fi
     (cd "$ROOT" && "$PYRZ" test "$p" --compiler ritz0) >"$TMP/r0-$p.out" 2>&1; rc0=$?
     (cd "$ROOT" && "$BIN" test "$p" --compiler ritz0) >"$TMP/nm-$p.out" 2>&1; rcn=$?
     summ "$TMP/r0-$p.out" >"$TMP/r0-$p.sum"

@@ -178,3 +178,36 @@ def test_unit_file_entry_point_passes_the_compiler_on(
     calls = stub_ritz0.read_text().splitlines()
     want = f"--test {tfile}" + ("" if compiler == "ritz0" else f" --compiler {compiler}")
     assert calls == [want]
+
+
+def _compiler_echo_test_sh(pkg: Path, out: Path) -> None:
+    """A test.sh that records the compiler its runner named."""
+    (pkg / "test.sh").write_text(f'printf "%s" "${{RZ_TEST_COMPILER-unset}}" > "{out}"\n')
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+def test_test_sh_is_told_the_compiler(
+    buildpy, stub_ritz0, test_only_pkg, tmp_path, monkeypatch, compiler
+):
+    # AGAST #5905: a test.sh with a compiler-specific stage (rz's ritz0
+    # parity) must know which compiler this run is for.
+    out = tmp_path / "seen"
+    _compiler_echo_test_sh(test_only_pkg, out)
+    assert _run(buildpy, monkeypatch, test_only_pkg, compiler) == 0
+    assert out.read_text() == compiler
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+def test_unit_test_sh_entry_point_passes_the_compiler_on(
+    buildpy, test_only_pkg, tmp_path, monkeypatch, compiler
+):
+    # `rz test --all -j N` runs test.sh as its own `--unit-test-sh` unit.
+    out = tmp_path / "seen"
+    _compiler_echo_test_sh(test_only_pkg, out)
+    monkeypatch.setattr(sys, "argv", [
+        "build.py", "test", str(test_only_pkg), "--compiler", compiler, "--unit-test-sh",
+    ])
+    assert (buildpy.main() or 0) == 0
+    assert out.read_text() == compiler

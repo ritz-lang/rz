@@ -580,13 +580,20 @@ def test_run_dir(pkg_dir: Path, config: dict, out_dir: Path) -> Path:
     return run_dir
 
 
-def run_test_sh(pkg_dir: Path) -> bool:
+# The environment variable that names the run's compiler to test.sh, which
+# has no --compiler of its own.
+TEST_SH_COMPILER_ENV = "RZ_TEST_COMPILER"
+
+
+def run_test_sh(pkg_dir: Path, compiler: str) -> bool:
     """Run pkg_dir/test.sh (caller checks it exists) with cwd pkg_dir, which
-    is test_run_dir's dir; print its verdict."""
+    is test_run_dir's dir, and RZ_TEST_COMPILER set to `compiler`; print its
+    verdict."""
     print(f"  🧪 Running test.sh...")
     result = bounded_run.child(
         ["bash", str(pkg_dir / "test.sh")],
         cwd=pkg_dir,
+        env={**os.environ, TEST_SH_COMPILER_ENV: compiler},
         capture_output=True, text=True
     )
     if result.returncode == 0:
@@ -662,7 +669,7 @@ def run_tests(pkg_dir: Path, config: dict, compiler: str = "ritz0",
     # Run test.sh if it exists
     if (pkg_dir / "test.sh").exists():
         tests_found = True
-        if not run_test_sh(run_dir):
+        if not run_test_sh(run_dir, compiler):
             all_passed = False
 
     if not tests_found:

@@ -229,7 +229,7 @@ def cmd_test(args):
             return unit_fuzz(pkg_dir, compiler)
         if unit == "bench":
             return unit_bench(pkg_dir, compiler)
-        return 0 if run_test_sh(run_dir(pkg_dir, config, invoked_as)) else 1
+        return 0 if run_test_sh(run_dir(pkg_dir, config, invoked_as), compiler) else 1
 
     all_passed = True
     for pkg_dir, config in targets:
