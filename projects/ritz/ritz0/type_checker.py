@@ -1529,6 +1529,10 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                 self._error(f"tuple fields must be numeric indices, got '{expr.field}'", expr.span)
                 return rast.NamedType(expr.span, 'unknown', [])
 
+        # `xs.len` of an `[N]T` is the constant N (§3.3).
+        if isinstance(inner_type, rast.ArrayType) and expr.field == 'len':
+            return rast.NamedType(expr.span, 'i64', [])
+
         if not isinstance(inner_type, rast.NamedType):
             self._error(f"cannot access field on {self._type_str(base_type)}", expr.span)
             return rast.NamedType(expr.span, 'unknown', [])

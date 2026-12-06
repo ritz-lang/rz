@@ -1999,14 +1999,19 @@ class ImportResolver:
         Constants with [[target_os]] / [[target_arch]] can have multiple
         definitions with the same name, one per target pair, so the name
         maps to a list.  A `pub` const takes the name from an imported
-        private const's legacy view (AGAST #5478); a private view does not
-        conflict with the compiled file's own private const of the name,
-        which the file reads (its list entry comes last)."""
-        if item.is_pub:
+        private const's legacy view (AGAST #5478).  So does the compiled
+        file's own const, for its target: the view is for other files, and
+        the imported file's own bodies read its per-file name, so keeping
+        both emitted two globals of one name.  A view for another target
+        stays (fd.ritz's Harland-only O_NONBLOCK leaves sys's for Linux)."""
+        own = self._is_main_file(getattr(item, 'source_file', '') or '')
+        if item.is_pub or own:
             existing = self.constants.get(item.name)
             if existing is not None:
                 existing[:] = [c for c in existing
-                               if not getattr(c, 'is_private_view', False)]
+                               if not getattr(c, 'is_private_view', False)
+                               or (own and not item.is_pub
+                                   and target_key(c) != target_key(item))]
                 if not existing:
                     del self.constants[item.name]
         has_target = target_key(item) != (None, None)

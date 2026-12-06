@@ -105,7 +105,7 @@ let xs: [4]i64 = [1, 2, 3, 4]
 var total: i64 = 0
 for x in xs                     # the elements: arrays, Vec, Span, StrView bytes
     total += x
-for i in 0..4                   # the indexes; an array has no `.len` (a `[T]` of it does)
+for i in 0..xs.len              # the indexes; `.len` of an `[N]T` is N (§3.3)
     total += xs[i] * i
 for i in 0..=3                  # an inclusive range
     total -= i
