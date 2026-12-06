@@ -26,6 +26,7 @@ from tail_value import arm_diverges, slot_tails, value_gap, value_tails
 import array_rules
 from qualified_access import module_item_access_removed
 from type_slots import CARRIER_VARIANTS
+from variant_fns import variant_fn_name
 from builtin_types import (BUILTIN_TYPES, PRIMITIVES, is_builtin_target,
                            target_spelling)
 import index_rules
@@ -1972,6 +1973,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             variant = expr.field                            # `E.V`
         elif isinstance(expr, rast.Ident):
             variant = expr.name                             # `V`
+            # `E.V` of a payload variant reaches here as its constructor fn,
+            # `E__V` (variant_fns.py): name the variant it builds.
+            prefix = variant_fn_name(enum_name, "")
+            if variant.startswith(prefix) and self._has_enum_variant(enum_name, variant[len(prefix):]):
+                variant = variant[len(prefix):]
         if variant is None or not self._has_enum_variant(enum_name, variant):
             refuse(_GLOBAL_NON_CONSTANT)
         if constructed or self._get_enum_variant(enum_name, variant).fields:
