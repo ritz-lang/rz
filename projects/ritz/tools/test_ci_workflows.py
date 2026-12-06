@@ -231,6 +231,15 @@ def test_the_bootstrap_chain_is_a_toolchain_job_and_jobs_that_need_it():
     names = [s.get("name") for s in toolchain["steps"]]
     assert names.index("Build ritz1_bootstrap + ritz1") < next(
         i for i, r in enumerate(runs) if "toolchain-handoff.sh pack" in r)
+    # AGAST #5902: the build is checked for its fixed point before it is
+    # handed on, and the checker's self-test runs first.
+    fixed = names.index("Fixed point (ritz1 rebuilds itself byte for byte)")
+    assert names.index("Build ritz1_bootstrap + ritz1") < fixed < next(
+        i for i, r in enumerate(runs) if "toolchain-handoff.sh pack" in r)
+    assert runs[fixed].split() == [
+        "bash", "projects/builder/test_check_fixed_point.sh",
+        "bash", "projects/builder/check_fixed_point.sh"]
+    assert "if" not in toolchain["steps"][fixed]
     upload = next(s for s in toolchain["steps"]
                   if s.get("uses") == "actions/upload-artifact@v4"
                   and s["with"]["name"] == "rz-toolchain-handoff")
