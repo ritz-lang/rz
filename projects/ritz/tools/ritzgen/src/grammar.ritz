@@ -20,6 +20,8 @@ pub enum SymbolKind
     Plus            # `x+`
     Lookahead       # `&x`: match x, then rewind
     NotLookahead    # `!x`: match when x cannot, then rewind
+    Asi             # `ASI`: a `;`, or one inserted before a line break, `}` or the end
+    NoNewline       # `NO_NEWLINE`: fail when a line break precedes the next token
 
 # The `&` / `!` prefix of a grammar symbol.
 enum LookKind
@@ -41,6 +43,13 @@ pub struct SoftKeyword
     name: StrView
     text: StrView
 
+# One `%rescan` line: where the grammar expects `target` and the lexer gave
+# `from`, the parser asks the lexer's `hook` method to read that token again.
+pub struct Rescan
+    target: StrView
+    from: StrView
+    hook: StrView
+
 # One `%tokens` / `%skip` definition.
 pub struct TokenDef
     name: StrView
@@ -60,12 +69,14 @@ pub struct GrammarAlt
     sym_count: i64
     action: Option<StrView>
 
-# One rule: a range of `Grammar.alts`.
+# One rule: a range of `Grammar.alts`. A `%cover` rule has one alternative,
+# its cover rule, and the hook that reads the cover's value again.
 pub struct GrammarRule
     name: StrView
     return_type: Option<StrView>
     alt_start: i64
     alt_count: i64
+    reinterpret: Option<StrView>
 
 # One `%recovery` declaration: a rule and the tokens it may resynchronise to.
 pub struct RecoveryRule
@@ -85,6 +96,10 @@ pub struct Grammar
     symbols: Vec<GrammarSymbol>
     recovery: Vec<RecoveryRule>
     recovery_tokens: Vec<StrView>
+    asi_tokens: Vec<StrView>    # the `%asi` semicolon, then the tokens it may be omitted before
+    rescans: Vec<Rescan>
+    max_depth: i64              # the `%depth` nesting cap; 0 for none
+    start: Option<StrView>      # the `%start` rule the `parse` entry point reads
 
 impl Grammar
     # The token whose text a soft keyword is compared against: the name on the
@@ -142,6 +157,39 @@ impl Grammar
     # True when the grammar declares a lexer mode.
     pub fn declares_modes(self: @Grammar) -> bool
         self.modes.len > 0
+
+    # True when the parser pulls tokens from the lexer as it goes, rather than
+    # reading a pre-lexed array: a mode switch or a re-scan changes what the
+    # lexer reads next. Such a grammar also numbers its own tokens.
+    pub fn pulls_tokens(self: @Grammar) -> bool
+        self.declares_modes() or self.rescans.len > 0
+
+    # True when the lexer's `%rescan` hook, not its scanner, produces `name`.
+    pub fn is_rescan_target(self: @Grammar, name: StrView) -> bool
+        for i in 0..self.rescans.len
+            if self.rescans.get(i).target.eq(name)
+                return true
+        false
+
+    # True when a token carries `newline_before`: ASI and NO_NEWLINE read it.
+    pub fn tracks_newlines(self: @Grammar) -> bool
+        if self.asi_tokens.len > 0
+            return true
+        for i in 0..self.symbols.len
+            match self.symbols.get(i).kind
+                Asi | NoNewline => return true
+                _ => pass
+        false
+
+    # True when a parse can fail with a SyntaxError value rather than only an
+    # expected-token set: a nesting cap, a cover, a re-scan or an entry point.
+    pub fn has_syntax_errors(self: @Grammar) -> bool
+        var any: bool = self.max_depth > 0 or self.rescans.len > 0
+        any = any or self.start.is_some()
+        for i in 0..self.rules.len
+            if self.rules.get(i).reinterpret.is_some()
+                any = true
+        any
 
     # The index of the mode named `name`, or None. `DEFAULT` is mode 0.
     pub fn mode_index(self: @Grammar, name: StrView) -> Option<i64>
@@ -374,18 +422,7 @@ impl GrammarParser
         self.pos += name.len
         self.skip_ws()
 
-        var return_type: Option<StrView> = None
-        if self.match_str("->")
-            self.skip_ws()
-            var at: i64 = self.pos
-            if at < self.text.len and self.text.get(at) == '*'
-                at += 1
-            if at < self.text.len and is_alpha(self.text.get(at))
-                at += 1
-                while at < self.text.len and is_alnum(self.text.get(at))
-                    at += 1
-                return_type = Some(self.text.slice(self.pos, at))
-                self.pos = at
+        let return_type: Option<StrView> = self.parse_return_type()
 
         self.skip_ws()
         if not self.match_str(":")
@@ -407,6 +444,7 @@ impl GrammarParser
             return_type: return_type,
             alt_start: alt_start,
             alt_count: alt_count,
+            reinterpret: None,
         })
         true
 
@@ -470,6 +508,12 @@ impl GrammarParser
             g.symbols.push(GrammarSymbol { kind: kind, name: name })
             return true
 
+        if name.eq("ASI")
+            g.symbols.push(GrammarSymbol { kind: SymbolKind.Asi, name: name })
+            return true
+        if name.eq("NO_NEWLINE")
+            g.symbols.push(GrammarSymbol { kind: SymbolKind.NoNewline, name: name })
+            return true
         var kind: SymbolKind = SymbolKind.Nonterminal
         if name_is_upper(name)
             kind = SymbolKind.Terminal
@@ -502,6 +546,116 @@ impl GrammarParser
             self.pos += 1
         self.text.slice(start, self.pos - 1).trim()
 
+    # Spaces and tabs, not a line break: a directive's operands end at the line.
+    fn skip_blank(self: @&GrammarParser)
+        while self.pos < self.text.len
+            let c: u8 = self.text.get(self.pos)
+            if c != ' ' and c != '\t' and c != '\r'
+                return
+            self.pos += 1
+
+    # `%asi SEMICOLON CLOSER...`: the semicolon token ASI reads, then the
+    # tokens before which it may be left out (the end of input always is).
+    fn parse_asi(self: @&GrammarParser, g: @&Grammar)
+        while true
+            self.skip_blank()
+            let name: StrView = scan_upper_ident(self.text, self.pos)
+            if name.len == 0
+                return
+            g.asi_tokens.push(name)
+            self.pos += name.len
+
+    # `TARGET = FROM hook` lines after `%rescan`, until the next directive.
+    fn parse_rescans(self: @&GrammarParser, g: @&Grammar)
+        while true
+            self.skip_ws()
+            let target: StrView = scan_upper_ident(self.text, self.pos)
+            if target.len == 0
+                return
+            self.pos += target.len
+            self.skip_ws()
+            if not self.match_str("=")
+                return
+            self.skip_ws()
+            let from: StrView = scan_upper_ident(self.text, self.pos)
+            self.pos += from.len
+            self.skip_ws()
+            let hook: StrView = scan_lower_ident(self.text, self.pos)
+            self.pos += hook.len
+            if from.len == 0 or hook.len == 0
+                return
+            g.rescans.push(Rescan { target: target, from: from, hook: hook })
+
+    # `name [-> Type] = cover_rule hook` lines after `%cover`. Each is a rule of
+    # one alternative, the cover rule, whose value the hook reads again.
+    fn parse_covers(self: @&GrammarParser, g: @&Grammar)
+        while true
+            self.skip_ws()
+            let name: StrView = scan_lower_ident(self.text, self.pos)
+            if name.len == 0
+                return
+            self.pos += name.len
+            self.skip_ws()
+            let return_type: Option<StrView> = self.parse_return_type()
+            self.skip_ws()
+            if not self.match_str("=")
+                return
+            self.skip_ws()
+            let cover: StrView = scan_lower_ident(self.text, self.pos)
+            self.pos += cover.len
+            self.skip_ws()
+            let hook: StrView = scan_lower_ident(self.text, self.pos)
+            self.pos += hook.len
+            if cover.len == 0 or hook.len == 0
+                return
+            let alt_start: i64 = g.alts.len
+            g.alts.push(GrammarAlt { sym_start: g.symbols.len, sym_count: 1, action: None })
+            g.symbols.push(GrammarSymbol { kind: SymbolKind.Nonterminal, name: cover })
+            g.rules.push(GrammarRule {
+                name: name,
+                return_type: return_type,
+                alt_start: alt_start,
+                alt_count: 1,
+                reinterpret: Some(hook),
+            })
+
+    # `%depth N`: the nesting the generated parser allows.
+    fn parse_depth(self: @&GrammarParser, g: @&Grammar)
+        self.skip_blank()
+        var n: i64 = 0
+        while self.pos < self.text.len
+            let c: u8 = self.text.get(self.pos)
+            if c < '0' or c > '9' or n > 1_000_000
+                break
+            n = n * 10 + ((c - '0') as i64)
+            self.pos += 1
+        g.max_depth = n
+
+    # `%start rule`: the rule the generated `parse` entry point reads.
+    fn parse_start(self: @&GrammarParser, g: @&Grammar)
+        self.skip_blank()
+        let name: StrView = scan_lower_ident(self.text, self.pos)
+        if name.len > 0
+            g.start = Some(name)
+            self.pos += name.len
+
+    # A rule's `-> Type`, a pointer one included, or None when there is none.
+    fn parse_return_type(self: @&GrammarParser) -> Option<StrView>
+        if not self.match_str("->")
+            return None
+        self.skip_ws()
+        var at: i64 = self.pos
+        if at < self.text.len and self.text.get(at) == '*'
+            at += 1
+        if at >= self.text.len or not is_alpha(self.text.get(at))
+            return None
+        at += 1
+        while at < self.text.len and is_alnum(self.text.get(at))
+            at += 1
+        let rt: StrView = self.text.slice(self.pos, at)
+        self.pos = at
+        Some(rt)
+
     # `%mode NAME`, which switches the mode the following token definitions
     # land in. A mode is declared once, in the order its id is assigned.
     # `DEFAULT` switches back to the mode 0 set rather than declaring one.
@@ -532,6 +686,10 @@ impl GrammarParser
             symbols: vec_new<GrammarSymbol>(),
             recovery: vec_new<RecoveryRule>(),
             recovery_tokens: vec_new<StrView>(),
+            asi_tokens: vec_new<StrView>(),
+            rescans: vec_new<Rescan>(),
+            max_depth: 0,
+            start: None,
         }
         push_builtin(@&g, "EOF", "", false)
         push_builtin(@&g, "ERROR", "", false)
@@ -571,6 +729,27 @@ impl GrammarParser
                 in_soft = false
                 self.parse_mode(@&g)
                 continue
+            if self.match_str("%asi")
+                in_skip = false
+                in_soft = false
+                self.parse_asi(@&g)
+                continue
+            if self.match_str("%rescan")
+                in_skip = false
+                in_soft = false
+                self.parse_rescans(@&g)
+                continue
+            if self.match_str("%cover")
+                in_skip = false
+                in_soft = false
+                self.parse_covers(@&g)
+                continue
+            if self.match_str("%depth")
+                self.parse_depth(@&g)
+                continue
+            if self.match_str("%start")
+                self.parse_start(@&g)
+                continue
             if self.match_str("%recovery")
                 in_skip = false
                 in_soft = false
@@ -591,7 +770,21 @@ impl GrammarParser
                 None =>
                     if self.pos == start
                         break
+        type_covers(@&g)
         g
+
+# An untyped `%cover` rule's value has its cover rule's type.
+fn type_covers(g: @&Grammar)
+    for i in 0..g.rules.len
+        var rule: GrammarRule = g.rules.get(i)
+        if rule.reinterpret.is_none() or rule.return_type.is_some()
+            continue
+        let cover: StrView = g.symbols.get(g.alts.get(rule.alt_start).sym_start).name
+        match g.rule_index(cover)
+            Some(ci) =>
+                rule.return_type = g.rules.get(ci).return_type
+                g.rules.set(i, rule)
+            None => pass
 
 # Parse the grammar in `text`.
 pub fn parse_grammar(text: StrView) -> Grammar

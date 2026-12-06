@@ -1,0 +1,423 @@
+# ritzgen's constructs for JavaScript: automatic semicolon insertion and
+# restricted productions, token re-scans, cover grammars, a nesting cap and a
+# `Result` entry point; with soft keywords and ordered choice in a grammar
+# that pulls its tokens.
+import ritzlib.fs { read_file }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import grammar { Grammar, GrammarAlt, GrammarRule, GrammarSymbol, parse_grammar }
+import gen_common {
+    GenError, build_first, build_nullable, extension_error, first_of, grammar_id,
+    symbol_nullable,
+}
+import gen_extensions {
+    emit_extension_helpers, emit_extension_imports, emit_syntax_init, generate_depth_wrapper,
+}
+import gen_mode_lexer { generate_mode_lexer }
+import gen_mode_parser { generate_mode_parser }
+import gen_parser { generate_parser }
+import gen_tokens { generate_tokens }
+
+const JS: StrView = "test/support/js.grammar"
+const SAMPLE: StrView = "test/support/sample.grammar"
+
+[[test_helper]]
+fn read_grammar(path: StrView) -> String
+    match read_file(path)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "read the support grammar"
+            string_new()
+
+[[test_helper]]
+fn first_alt(g: @Grammar, name: StrView) -> GrammarAlt
+    match g.rule_index(name)
+        Some(ri) => g.alt_at(ri, 0)
+        None =>
+            assert false, "the grammar has the rule"
+            g.alt_at(0, 0)
+
+[[test_helper]]
+fn tokens_or_fail(g: @Grammar) -> String
+    match generate_tokens(g)
+        Ok(code) => code
+        Err(_) =>
+            assert false, "tokens generation failed"
+            string_new()
+
+[[test_helper]]
+fn id_of(g: @Grammar, name: StrView) -> i32
+    match grammar_id(g, name)
+        Some(id) => id
+        None =>
+            assert false, "the token has an id"
+            -1
+
+# The extension error a grammar written as `text` is refused with.
+fn refusal(text: StrView) -> Option<GenError>
+    let g: Grammar = parse_grammar(text)
+    extension_error(@g)
+
+[[test]]
+fn test_js_grammar_reads_every_directive() -> i32
+    let text: String = read_grammar(JS)
+    let g: Grammar = parse_grammar(text.as_view())
+    assert g.asi_tokens.len == 2, "SEMICOLON and RBRACE"
+    assert g.asi_tokens.get(0).eq("SEMICOLON"), "the first %asi token is the semicolon"
+    assert g.rescans.len == 4, "two REGEX and two template re-scans"
+    assert g.rescans.get(1).from.eq("SLASH_ASSIGN"), "a target may be re-read from two tokens"
+    assert g.rescans.get(2).hook.eq("rescan_template"), "the lexer method the parser calls"
+    assert g.max_depth == 200, "the %depth cap"
+    match g.start
+        Some(name) =>
+            assert name.eq("program"), "the %start rule"
+        None =>
+            assert false, "the grammar names a start rule"
+    assert g.pulls_tokens(), "a re-scan needs the lexer at parse time"
+    match extension_error(@g)
+        Some(_) =>
+            assert false, "the grammar is well formed"
+        None => pass
+    0
+
+[[test]]
+fn test_asi_and_no_newline_are_zero_width_symbols() -> i32
+    let text: String = read_grammar(JS)
+    let g: Grammar = parse_grammar(text.as_view())
+    let ret: GrammarAlt = first_alt(@g, "stmt")
+    let no_nl: GrammarSymbol = g.symbol_at(@ret, 1)
+    let asi: GrammarSymbol = g.symbol_at(@ret, 3)
+    match no_nl.kind
+        NoNewline => pass
+        _ =>
+            assert false, "NO_NEWLINE is the restricted-production marker"
+    match asi.kind
+        Asi => pass
+        _ =>
+            assert false, "ASI is the virtual semicolon"
+    let nullable = build_nullable(@g)
+    assert symbol_nullable(@g, @nullable, asi), "an inserted semicolon consumes nothing"
+    assert symbol_nullable(@g, @nullable, no_nl), "NO_NEWLINE consumes nothing"
+    0
+
+[[test]]
+fn test_parser_inserts_a_semicolon_by_the_three_rules() -> i32
+    let text: String = read_grammar(JS)
+    let g: Grammar = parse_grammar(text.as_view())
+    let code: String = generate_mode_parser(@g)
+    assert code.contains("fn p_asi(p: *Parser)"), "the virtual-semicolon helper"
+    let real: StrView = "    if k == TOK_SEMICOLON\n        p_advance(p)"
+    assert code.contains(real), "a real `;` is consumed"
+    var inserted: String = string_new()
+    inserted.push_str("if k == TOK_RBRACE or k == TOK_EOF")
+    inserted.push_str(" or p_current_token(p).newline_before")
+    assert code.contains(inserted.as_view()), "inserted before `}`, at the end and after a break"
+    assert code.contains("    p_record_fail(p, TOK_SEMICOLON)"), "otherwise `;` was expected"
+    assert code.contains("    p_asi(p)\n"), "the statement rules call it"
+    0
+
+[[test]]
+fn test_parser_refuses_a_line_break_in_a_restricted_production() -> i32
+    let text: String = read_grammar(JS)
+    let g: Grammar = parse_grammar(text.as_view())
+    let code: String = generate_mode_parser(@g)
+    var check: String = string_new()
+    check.push_str("    if p.error == 0 and p_current_token(p).newline_before\n")
+    check.push_str("        p.error = 1\n")
+    assert code.contains(check.as_view()), "NO_NEWLINE fails on a token after a line break"
+    0
+
+[[test]]
+fn test_pulled_tokens_carry_newline_before() -> i32
+    let text: String = read_grammar(JS)
+    let g: Grammar = parse_grammar(text.as_view())
+    let tokens: String = tokens_or_fail(@g)
+    assert tokens.contains("    newline_before: bool\n"), "a Token records a preceding line break"
+    assert tokens.contains("        newline_before: false"), "token_new starts it false"
+    let parser: String = generate_mode_parser(@g)
+    assert parser.contains("let newline: bool = lexer_skip_trivia(p.lex)"), "the host skips trivia"
+    assert parser.contains("t.newline_before = newline"), "and the parser records the break"
+    let host: StrView = "import lex { lexer_skip_trivia, rescan_regex, rescan_template }"
+    assert parser.contains(host), "from the host lexer, with the re-scan hooks"
+    0
+
+[[test]]
+fn test_a_grammar_without_asi_keeps_ritz1_token_shape() -> i32
+    let text: String = read_grammar(SAMPLE)
+    let g: Grammar = parse_grammar(text.as_view())
+    let tokens: String = tokens_or_fail(@g)
+    assert not tokens.contains("newline_before"), "ritz1's Token is unchanged"
+    assert not tokens.contains("SyntaxError"), "and has no SyntaxError"
+    let parser: String = generate_parser(@g)
+    assert not parser.contains("p_asi"), "no ASI helper"
+    assert not parser.contains("p_enter"), "no depth counting"
+    assert not parser.contains("p.syntax"), "no hard-error slot"
+    0
+
+[[test]]
+fn test_asi_needs_an_asi_declaration() -> i32
+    match refusal("%tokens\nA = \"a\"\n%grammar\ntop : A ASI ;\n")
+        Some(e) =>
+            match e
+                AsiUndeclared => pass
+                _ =>
+                    assert false, "ASI without %asi"
+        None =>
+            assert false, "ASI names no semicolon token"
+    0
+
+[[test]]
+fn test_rescan_target_is_entered_from_its_source_tokens() -> i32
+    let text: String = read_grammar(JS)
+    let g: Grammar = parse_grammar(text.as_view())
+    let nullable = build_nullable(@g)
+    let first = build_first(@g, @nullable)
+    let firsts = first_of(@g, @first, "primary")
+    assert firsts.has(id_of(@g, "REGEX")), "a rescanned REGEX is in FIRST"
+    assert firsts.has(id_of(@g, "SLASH")), "so is the SLASH it is re-read from"
+    assert firsts.has(id_of(@g, "SLASH_ASSIGN")), "and `/=`"
+    0
+
+[[test]]
+fn test_parser_rescans_a_token_through_the_named_hook() -> i32
+    let text: String = read_grammar(JS)
+    let g: Grammar = parse_grammar(text.as_view())
+    let code: String = generate_mode_parser(@g)
+    assert code.contains("fn p_rescan_REGEX(p: *Parser)"), "one helper per target"
+    assert code.contains("if t.kind == TOK_SLASH or t.kind == TOK_SLASH_ASSIGN"), "its sources"
+    assert code.contains("match rescan_regex(p.lex, t)"), "the hook the grammar names"
+    assert code.contains("match rescan_template(p.lex, t)"), "the template hook"
+    assert code.contains("Err(e) => p_fail_hard(p, e)"), "a failed re-read is the hook's error"
+    let take: StrView = "p_rescan_REGEX(p)\n        let result_a3_1: Token = p_take(p, TOK_REGEX)"
+    assert code.contains(take), "the terminal re-reads before it takes"
+    assert code.contains("p.tokens.truncate((p.pos as i64) + 1)"), "scanned lookahead is dropped"
+    assert code.contains("p_memo_from(p, p.pos)"), "and so are memo cells that saw the old token"
+    0
+
+[[test]]
+fn test_rescanned_tokens_carry_their_source_offset() -> i32
+    let text: String = read_grammar(JS)
+    let g: Grammar = parse_grammar(text.as_view())
+    let tokens: String = tokens_or_fail(@g)
+    assert tokens.contains("    start: i64\n"), "a hook re-reads from the token's offset"
+    let parser: String = generate_mode_parser(@g)
+    assert parser.contains("t.start = start"), "the parser records it as it pulls"
+    let sample: String = read_grammar(SAMPLE)
+    let plain: Grammar = parse_grammar(sample.as_view())
+    let plain_tokens: String = tokens_or_fail(@plain)
+    assert not plain_tokens.contains("start: i64"), "ritz1's Token is unchanged"
+    0
+
+[[test]]
+fn test_the_lexer_never_scans_a_rescan_target() -> i32
+    let text: String = read_grammar(JS)
+    let g: Grammar = parse_grammar(text.as_view())
+    match generate_mode_lexer(@g)
+        Ok(code) =>
+            assert not code.contains("lexer_regex_REGEX"), "the lexer does not guess a regex"
+            assert not code.contains("lexer_regex_TEMPLATE_TAIL"), "nor a template continuation"
+            assert code.contains("lexer_regex_IDENT"), "other regex tokens are still scanned"
+        Err(_) =>
+            assert false, "lexer generation succeeds"
+    0
+
+[[test]]
+fn test_rescan_names_declared_tokens() -> i32
+    var text: String = string_new()
+    text.push_str("%tokens\nSLASH = \"/\"\n%rescan\nREGEX = SLASH rescan_regex\n")
+    text.push_str("%grammar\ntop : REGEX ;\n")
+    match refusal(text.as_view())
+        Some(e) =>
+            match e
+                UnknownToken(name) =>
+                    assert name.eq("REGEX"), "the undeclared target"
+                _ =>
+                    assert false, "an undeclared token"
+        None =>
+            assert false, "REGEX is not a token"
+    0
+
+[[test]]
+fn test_cover_is_a_rule_read_through_its_hook() -> i32
+    let text: String = read_grammar(JS)
+    let g: Grammar = parse_grammar(text.as_view())
+    match g.rule_index("assign_target")
+        Some(ri) =>
+            let rule: GrammarRule = g.rules.get(ri)
+            match rule.reinterpret
+                Some(hook) =>
+                    assert hook.eq("reinterpret_assign_target"), "the named hook"
+                None =>
+                    assert false, "a cover rule has a hook"
+            match rule.return_type
+                Some(rt) =>
+                    assert rt.eq("i32"), "an untyped cover takes its cover rule's type"
+                None =>
+                    assert false, "the type is filled in"
+        None =>
+            assert false, "a %cover declares a rule"
+    let code: String = generate_mode_parser(@g)
+    assert code.contains("let result_1: i32 = parse_paren_cover(p)"), "the cover parses once"
+    assert code.contains("match reinterpret_arrow_params(p, result_1)"), "then is read again"
+    assert code.contains("Ok(v) => return v"), "as the reinterpreted value"
+    assert code.contains("Err(e) => p_fail_hard(p, e)"), "or as the hook's SyntaxError"
+    0
+
+[[test]]
+fn test_cover_names_a_known_rule() -> i32
+    var text: String = string_new()
+    text.push_str("%tokens\nA = \"a\"\n%cover\nparams = nothing reinterpret_params\n")
+    text.push_str("%grammar\ntop : params ;\n")
+    match refusal(text.as_view())
+        Some(e) =>
+            match e
+                UnknownRule(name) =>
+                    assert name.eq("nothing"), "the missing cover rule"
+                _ =>
+                    assert false, "an unknown rule"
+        None =>
+            assert false, "the cover rule does not exist"
+    0
+
+[[test]]
+fn test_hard_errors_are_syntax_error_values() -> i32
+    let text: String = read_grammar(JS)
+    let g: Grammar = parse_grammar(text.as_view())
+    let tokens: String = tokens_or_fail(@g)
+    assert tokens.contains("pub enum SyntaxError"), "one error type for the parse"
+    assert tokens.contains("    Unexpected(Token)"), "no rule matched"
+    assert tokens.contains("    TooDeep(Token)"), "nested past the cap"
+    assert tokens.contains("    BadToken(Token, StrView)"), "the lexer could not re-read"
+    assert tokens.contains("    Invalid(Token, StrView)"), "a hook refused a cover"
+    let code: String = generate_mode_parser(@g)
+    let fail: StrView = "fn p_fail_hard(p: *Parser, e: SyntaxError)"
+    assert code.contains(fail), "the first hard error is kept"
+    assert code.contains("    p.syntax = None"), "parser_init clears it"
+    0
+
+[[test]]
+fn test_parser_caps_nesting_depth() -> i32
+    let text: String = read_grammar(JS)
+    let g: Grammar = parse_grammar(text.as_view())
+    let code: String = generate_mode_parser(@g)
+    assert code.contains("const MAX_PARSE_DEPTH: i64 = 200"), "the configured cap"
+    assert code.contains("fn p_enter(p: *Parser) -> bool"), "the depth check"
+    assert code.contains("p_fail_hard(p, SyntaxError.TooDeep(p_current_token(p)))"), "a SyntaxError"
+    var wrap: String = string_new()
+    wrap.push_str("pub fn parse_expr(p: *Parser) -> i32\n")
+    wrap.push_str("    if not p_enter(p)\n        return 0\n")
+    wrap.push_str("    let depth_result: i32 = parse_expr_body(p)\n")
+    wrap.push_str("    p.depth = p.depth - 1\n")
+    assert code.contains(wrap.as_view()), "every rule counts its nesting"
+    let inner: StrView = "fn parse_paren_cover_inner(p: *Parser) -> i32\n    if not p_enter(p)"
+    assert code.contains(inner), "a memoised rule counts inside its memo wrapper"
+    assert code.contains("fn parse_paren_cover_inner_body(p: *Parser) -> i32"), "its body"
+    assert code.contains("    p.depth = 0"), "parser_init starts at the top"
+    0
+
+[[test]]
+fn test_start_rule_gives_a_result_entry_point() -> i32
+    let text: String = read_grammar(JS)
+    let g: Grammar = parse_grammar(text.as_view())
+    let code: String = generate_mode_parser(@g)
+    assert code.contains("pub fn parse(p: *Parser) -> Result<i32, SyntaxError>"), "the entry"
+    assert code.contains("    let value: i32 = parse_program(p)"), "parses the start rule"
+    assert code.contains("if p.error == 0 and p_peek(p) != TOK_EOF"), "and nothing after it"
+    assert code.contains("return Err(SyntaxError.Unexpected(p_failure_token(p)))"), "else fails"
+    assert code.contains("import ritzlib.result { Result }"), "Result is imported"
+    0
+
+[[test]]
+fn test_start_names_a_known_rule() -> i32
+    match refusal("%tokens\nA = \"a\"\n%start missing\n%grammar\ntop : A ;\n")
+        Some(e) =>
+            match e
+                UnknownRule(name) =>
+                    assert name.eq("missing"), "the missing start rule"
+                _ =>
+                    assert false, "an unknown rule"
+        None =>
+            assert false, "the start rule does not exist"
+    0
+
+[[test]]
+fn test_ordered_choice_tries_alternatives_in_order_and_rewinds() -> i32
+    let text: String = read_grammar(JS)
+    let g: Grammar = parse_grammar(text.as_view())
+    let parser: String = generate_mode_parser(@g)
+    let code: StrView = parser.as_view()
+    # The first alternative that matches returns; a later one runs only after
+    # the cursor and the error are reset to the rule's start.
+    let first: i64 = code.find("p_expect(p, TOK_RETURN)")
+    assert first < code.len, "return-with-value is tried"
+    let rest: StrView = code.skip(first + 1)
+    let rewind: i64 = rest.find("    p_rewind(p, start_pos)\n")
+    let second: i64 = rest.find("p_expect(p, TOK_RETURN)")
+    assert rewind < second, "and rewound before the bare return is tried"
+    assert second < rest.len, "the bare return exists"
+    0
+
+[[test]]
+fn test_soft_keyword_matches_by_text_in_a_pulled_grammar() -> i32
+    let text: String = read_grammar(JS)
+    let g: Grammar = parse_grammar(text.as_view())
+    assert id_of(@g, "ASYNC") == id_of(@g, "IDENT"), "async is an identifier to the lexer"
+    let code: String = generate_mode_parser(@g)
+    assert code.contains("p_expect_soft(p, \"async\")"), "the parser reads it by text"
+    match generate_mode_lexer(@g)
+        Ok(lexer) =>
+            assert not lexer.contains("\"async\""), "the lexer never reserves it"
+        Err(_) =>
+            assert false, "lexer generation succeeds"
+    0
+
+[[test]]
+fn test_grammar_says_which_extensions_it_uses() -> i32
+    let text: String = read_grammar(JS)
+    let g: Grammar = parse_grammar(text.as_view())
+    assert g.is_rescan_target("REGEX"), "REGEX is re-read"
+    assert not g.is_rescan_target("SLASH"), "SLASH is what it is re-read from"
+    assert g.tracks_newlines(), "ASI reads line breaks"
+    assert g.has_syntax_errors(), "covers, re-scans and the cap fail with a SyntaxError"
+    let sample: String = read_grammar(SAMPLE)
+    let plain: Grammar = parse_grammar(sample.as_view())
+    assert not plain.tracks_newlines(), "a ritz1-shaped grammar does not"
+    assert not plain.has_syntax_errors(), "nor fails with a SyntaxError"
+    let marker: Grammar = parse_grammar("%tokens\nA = \"a\"\n%grammar\ntop : A NO_NEWLINE A ;\n")
+    assert marker.tracks_newlines(), "NO_NEWLINE alone reads line breaks"
+    0
+
+[[test]]
+fn test_extension_emitters_write_nothing_for_a_plain_grammar() -> i32
+    let sample: String = read_grammar(SAMPLE)
+    let plain: Grammar = parse_grammar(sample.as_view())
+    var out: String = string_new()
+    emit_extension_imports(@&out, @plain)
+    emit_extension_helpers(@&out, @plain)
+    assert out.len() == 0, "ritz1's parser gains nothing"
+    let text: String = read_grammar(JS)
+    let g: Grammar = parse_grammar(text.as_view())
+    emit_extension_imports(@&out, @g)
+    emit_extension_helpers(@&out, @g)
+    emit_syntax_init(@&out)
+    assert out.contains("import ritzlib.result { Result }"), "the entry point's Result"
+    assert out.contains("fn p_asi(p: *Parser)"), "the ASI helper"
+    assert out.contains("fn p_rescan_TEMPLATE_TAIL(p: *Parser)"), "a helper per re-scan target"
+    assert out.contains("    p.depth = 0\n    p.syntax = None"), "the init lines"
+    0
+
+[[test]]
+fn test_depth_wrapper_counts_around_the_named_body() -> i32
+    let text: String = read_grammar(JS)
+    let g: Grammar = parse_grammar(text.as_view())
+    let ri: i64 = match g.rule_index("primary")
+        Some(ri) => ri
+        None => 0
+    let rule: GrammarRule = g.rules.get(ri)
+    var out: String = string_new()
+    generate_depth_wrapper(@&out, @rule, "_inner", false)
+    assert out.contains("fn parse_primary_inner(p: *Parser) -> i32"), "the wrapper's name"
+    assert out.contains("= parse_primary_inner_body(p)"), "calls the body"
+    assert not out.contains("pub fn"), "a wrapper inside a memo wrapper is private"
+    0
