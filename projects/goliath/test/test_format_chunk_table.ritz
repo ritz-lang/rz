@@ -3,16 +3,21 @@
 # normative.
 
 import ritzlib.gvec { Vec, vec_new }
-import goliath.format { FormatError, hash256_zero }
-import goliath.chunk { ChunkItem, ChunkUse, ProfileKind, ChunkState, Stripe, BitmapPage }
+import goliath.format { FormatError, BLOCK_SIZE, HASH_LEN, TAG_LEN, hash256_zero }
+import goliath.chunk {
+    ChunkItem, ChunkUse, ProfileKind, ChunkState, Stripe, BitmapPage, CHUNK_ITEM_SIZE
+}
 import goliath.chunk_table {
     ChunkTable, TableError, TABLE_MAGIC_OFF, TABLE_VERSION_OFF, TABLE_COUNT_OFF, TABLE_TXG_OFF,
-    TABLE_HASH_OFF, TABLE_ITEMS_OFF, MAX_TABLE_CHUNKS, chunk_table_open
+    TABLE_HASH_OFF, TABLE_KEY_INDEX_OFF, TABLE_RESERVED_OFF, TABLE_COUNTER_OFF, TABLE_TAG_OFF,
+    TABLE_ITEMS_OFF, TABLE_VERSION, MAX_TABLE_CHUNKS, chunk_table_open
 }
+import cryptosec.hash { hash_256 }
+import goliath.ref { HASH_ALG_DEFAULT }
 
 fn item_at(block: u64) -> ChunkItem
     let none: Stripe = Stripe { device: 0, block: 0 }
-    let blank: BitmapPage = BitmapPage { txg: 0, hash: hash256_zero() }
+    let blank: BitmapPage = BitmapPage.plain(0, hash256_zero())
     var stripes: [4]Stripe = [none, none, none, none]
     stripes[0] = Stripe { device: 1, block: block }
     ChunkItem {
@@ -42,8 +47,13 @@ fn test_chunk_table_layout_is_normative() -> i32
     assert TABLE_COUNT_OFF == 6, "count"
     assert TABLE_TXG_OFF == 8, "txg"
     assert TABLE_HASH_OFF == 16, "hash"
-    assert TABLE_ITEMS_OFF == 48, "items follow the hash"
-    assert MAX_TABLE_CHUNKS == 16, "sixteen 252-byte items fit a block"
+    assert TABLE_KEY_INDEX_OFF == 48, "key index"
+    assert TABLE_RESERVED_OFF == 52, "reserved"
+    assert TABLE_COUNTER_OFF == 56, "counter"
+    assert TABLE_TAG_OFF == 64, "tag"
+    assert TABLE_ITEMS_OFF == 80, "items follow the tag"
+    assert TABLE_VERSION == 2, "version 2 carries the key fields"
+    assert MAX_TABLE_CHUNKS == 11, "eleven 364-byte items fit a block"
     0
 
 [[test]]
@@ -52,7 +62,10 @@ fn test_chunk_table_round_trips() -> i32
     var block: [4096]u8 = [0; 4096]
     assert table.seal(@block).is_ok(), "seals"
     assert block[0] == 0x47, "magic GCT2, little-endian"
+    assert block[TABLE_VERSION_OFF] == 2, "version"
     assert block[TABLE_TXG_OFF] == 5, "txg"
+    for i in TABLE_KEY_INDEX_OFF..TABLE_ITEMS_OFF
+        assert block[i] == 0, "a plain table names no key"
     match chunk_table_open(@block, 5)
         Ok(got) =>
             assert got.txg == 5, "txg"
@@ -101,7 +114,7 @@ fn test_chunk_table_refuses_more_chunks_than_a_block_holds() -> i32
     var block: [4096]u8 = [0; 4096]
     match table.seal(@block)
         Ok(_) =>
-            assert false, "seventeen chunks do not fit"
+            assert false, "one past the limit does not fit"
         Err(why) =>
             match why
                 TableError.TooMany(n) =>
@@ -121,4 +134,85 @@ fn test_chunk_table_refuses_a_blank_block() -> i32
                 TableError.Hash => pass
                 _ =>
                     assert false, "a blank block fails its hash"
+    0
+
+# `block` with its hash recomputed, so only the field checks can refuse it.
+[[test_helper]]
+fn rehashed(block: @&[4096]u8)
+    for i in 0..HASH_LEN
+        block[TABLE_HASH_OFF + i] = 0
+    var digest: [32]u8
+    match hash_256(HASH_ALG_DEFAULT, @*block, @digest)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "hash"
+    for i in 0..HASH_LEN
+        block[TABLE_HASH_OFF + i] = digest[i]
+
+[[test]]
+fn test_chunk_table_refuses_a_sealed_table() -> i32
+    let fields: [3]i64 = [TABLE_KEY_INDEX_OFF, TABLE_COUNTER_OFF, TABLE_TAG_OFF + TAG_LEN - 1]
+    for at in fields
+        var block: [4096]u8 = [0; 4096]
+        assert table_of(5, 1).seal(@block).is_ok(), "seals"
+        block[at] = 1
+        rehashed(@&block)
+        match chunk_table_open(@block, 5)
+            Ok(_) =>
+                assert false, "a table under a key is not read as plaintext"
+            Err(why) =>
+                match why
+                    TableError.Sealed => pass
+                    _ =>
+                        assert false, "Sealed"
+    0
+
+[[test]]
+fn test_chunk_table_refuses_a_reserved_field_or_an_old_version() -> i32
+    var block: [4096]u8 = [0; 4096]
+    assert table_of(5, 1).seal(@block).is_ok(), "seals"
+    block[TABLE_RESERVED_OFF + 3] = 1
+    rehashed(@&block)
+    match chunk_table_open(@block, 5)
+        Ok(_) =>
+            assert false, "a reserved field is zero"
+        Err(why) =>
+            match why
+                TableError.Format(f) =>
+                    match f
+                        FormatError.Reserved => pass
+                        _ =>
+                            assert false, "Reserved"
+                _ =>
+                    assert false, "a format error"
+    block = [0; 4096]
+    assert table_of(5, 1).seal(@block).is_ok(), "seals"
+    block[TABLE_VERSION_OFF] = 1
+    rehashed(@&block)
+    match chunk_table_open(@block, 5)
+        Ok(_) =>
+            assert false, "a version 1 table has 252-byte items"
+        Err(why) =>
+            match why
+                TableError.Format(f) =>
+                    match f
+                        FormatError.BadVersion(v) =>
+                            assert v == 1, "names the version"
+                        _ =>
+                            assert false, "BadVersion"
+                _ =>
+                    assert false, "a format error"
+    0
+
+[[test]]
+fn test_chunk_table_fills_a_block_at_its_limit() -> i32
+    let table: ChunkTable = table_of(2, MAX_TABLE_CHUNKS)
+    var block: [4096]u8 = [0; 4096]
+    assert table.seal(@block).is_ok(), "the most chunks a block holds"
+    assert TABLE_ITEMS_OFF + MAX_TABLE_CHUNKS * CHUNK_ITEM_SIZE <= BLOCK_SIZE, "they fit"
+    match chunk_table_open(@block, 2)
+        Ok(got) =>
+            assert got.items.len() == MAX_TABLE_CHUNKS, "every chunk"
+        Err(_) =>
+            assert false, "a full table opens"
     0

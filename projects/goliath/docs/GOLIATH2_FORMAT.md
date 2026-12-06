@@ -168,7 +168,7 @@ both sit above the ring.
 
 The pool's logical space is cut into chunks of a power-of-two size fixed
 at format time (256 MiB by default, 16 MiB on small devices). The chunk
-tree maps each chunk id to a chunk item. The item is 252 bytes:
+tree maps each chunk id to a chunk item. The item is 364 bytes:
 
 | Offset | Width | Field |
 |---:|---:|---|
@@ -183,7 +183,17 @@ tree maps each chunk id to a chunk item. The item is 252 bytes:
 | 25 | 1 | shared, 0 or 1 |
 | 26 | 2 | reserved, zero |
 | 28 | 64 | stripes: 4 × {device u64, block u64} |
-| 92 | 160 | bitmap pages: 4 × {txg u64, hash [32]u8} |
+| 92 | 272 | bitmap pages: 4 × the 68-byte slot below |
+
+Each bitmap page slot is:
+
+| Offset | Width | Field |
+|---:|---:|---|
+| 0 | 8 | txg that wrote the page |
+| 8 | 4 | key index, zero for a plain page |
+| 12 | 8 | counter, the nonce; zero for a plain page |
+| 20 | 32 | hash: the pool hash over the stored block |
+| 52 | 16 | tag: the AEAD tag; zero for a plain page |
 
 Only the first `stripe_count` stripes and first `bitmap_page_count` pages
 are meaningful; the rest are zero. `chunk_checked` refuses a count past
@@ -209,6 +219,14 @@ hash over the whole block. A load refuses a page whose hash matches
 neither slot, a header block marked free, a pad bit set, and free and
 largest-run counts that disagree with the pages.
 
+A page is *sealed* when its slot's key index, counter or tag is non-zero
+(section 12, F7). A sealed page is the 4,096-byte ciphertext of the bits
+under the machine key named by the key index, with the counter as its
+nonce; the tag sits in the slot, so the page stays one block. The hash is
+over the ciphertext, so check and scrub verify a page without the key.
+Pages are written plain today, and `ChunkBitmap.load` refuses a sealed
+page (`Sealed`) rather than read ciphertext as bits.
+
 **The chunk table** (`src/chunk_table.ritz`). Until the chunk tree is
 built, a pool's chunk items live in one 4 KiB block that uberblock
 bootstrap entry 0 names:
@@ -216,16 +234,27 @@ bootstrap entry 0 names:
 | Offset | Width | Field |
 |---:|---:|---|
 | 0 | 4 | magic `0x32544347` (`GCT2`) |
-| 4 | 2 | version, 1 |
-| 6 | 2 | chunk count, at most 16 |
+| 4 | 2 | version, 2 |
+| 6 | 2 | chunk count, at most 11 |
 | 8 | 8 | txg that wrote the table |
 | 16 | 32 | hash: the pool hash over the block with this field zero |
-| 48 | 252 × count | chunk items, chunk 0 first |
+| 48 | 4 | key index, zero for a plain table |
+| 52 | 4 | reserved, zero |
+| 56 | 8 | counter, the nonce; zero for a plain table |
+| 64 | 16 | tag: the AEAD tag over the items; zero for a plain table |
+| 80 | 364 × count | chunk items, chunk 0 first |
 
 The block is zero past the last item. `chunk_table_open` refuses a block
 whose hash does not verify (`Hash`), a txg other than the uberblock's
-(`Stale`), and a header, item or tail that does not decode. The table
-block is allocated in its chunk's bitmap like any other block.
+(`Stale`), a non-zero reserved field, a version other than 2 (version 1
+held 252-byte items with no key fields, and G1's images are test images
+that are not migrated), and a header, item or tail that does not decode.
+A table whose key index, counter or tag is non-zero is sealed: bytes 80 to
+4,096 are ciphertext under the machine key, the header is plaintext and
+authenticated with them, and the hash is over the stored block. Tables are
+written plain today and `chunk_table_open` refuses a sealed one
+(`Sealed`). The table block is allocated in its chunk's bitmap like any
+other block.
 
 **A pool's layout** (`src/pool.ritz`). Logical block n is block n of the
 device. Chunks start at block 144, just past the front labels, and are
@@ -235,7 +264,7 @@ the four labels; allocates the chunk table and the tree's empty root leaf
 from chunk 0 (so a fresh pool has its bitmap slots at blocks 144 and 145,
 the table at 146 and the root node at 147); commits every bitmap page into
 its chunk's item; writes the table; and commits txg 1 through the ring.
-A device past 16 chunks is refused (`TooBig`) until the chunk tree lifts
+A device past 11 chunks is refused (`TooBig`) until the chunk tree lifts
 the table's limit.
 
 `check` (`pool_check`) verifies every label and ring slot, walks the tree
@@ -700,8 +729,11 @@ test in the same commit (section 10).
 | F4 | Machine key table | A new plaintext block (magic `GKT2`): the header, then (key index u32, generation u32, salt [16]u8) per entry. It is copied on write like any block, and its hash is in the F3 Ref. | Yes. It is a new structure | K2 #6004 |
 | F5 | Pool label (section 2) | Incompatible feature bit 0, *encryption*. Machine-key keyslots (passphrase, recovery, TPM) in bytes 112 to 4,096, which are zero today and covered by the label hash. A keyslot change rewrites the four labels one at a time, and any one that verifies will do. | Yes. Bytes 112 to 4,096 are refused when non-zero today | K6 #6007 (passphrase and recovery slots), K7 #6008 (TPM slot) |
 | F6 | Root tree items (section 6) | The dataset record gains the key family id, the master key generation, a MAC under the dataset's key, and for a drop box the drop public key and an Edge to the staging tree. New items: a key table per key family, a member slot per (dataset, member key id) holding an X25519 sealed box, and the re-key cursor. | Yes. G1 encodes no root-tree item yet | K3 #6005 (record, key table), K5 #6006 (member and drop slots, rotation cursor) |
-| F7 | Chunk table and bitmap pages (section 3) | Encrypted under the machine key. | **No.** They are raw blocks with no Ref. The chunk item's bitmap slot is {txg, hash} and has no room for a key index, a nonce or a tag, and the chunk table header has none either | Decision #6023, then K2 #6004 |
+| F7 | Chunk table and bitmap pages (section 3) | Encrypted under the machine key. A bitmap page is sealed in place: its slot in the chunk item carries the key index, the counter and the 16-byte tag, so the page stays one block. The chunk table's items are sealed with its header as associated data; the header carries the key index, counter and tag. Both hashes are over the stored bytes. | Not in G1: its 40-byte slot and 48-byte table header had no room for a key index, a nonce or a tag. Decision #6023 (Option A) revised the format: the slot is 68 bytes, the item 364, and the table is version 2 with an 80-byte header and at most 11 items. G1 images are not migrated | K2 #6004 |
 | F8 | Intent log records (proposal 5.9) | Encrypted under the dataset's key, header plain, as section 6.16 says. | Yes. Their layout is not fixed in this revision | K3 #6005 |
 
-Until #6023 is decided, a pool with the encryption feature bit is not
-specified, and no writer sets the bit.
+Until K2 seals them, a sealed bitmap page or chunk table is refused
+(`SpaceError.Sealed`, `TableError.Sealed`), and no writer sets the
+encryption feature bit. The chunk table holds at most 11 chunks; the
+chunk tree replaces it, and takes its encryption from the Ref (F1, F2),
+before a pool past that size ships.
