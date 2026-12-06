@@ -898,16 +898,31 @@ impl Conn
         let in_flight = seq_diff(self.snd_nxt, self.snd_una) as i64
         self.send.len - in_flight
 
-    # True while application data may still be sent on this connection.
+    # True while a data segment may go out: new data before the FIN, or
+    # the bytes below a FIN already sent that a timeout went back to.
     fn data_sendable(self: @Conn) -> bool
-        let open = self.state == TcpState.Established or self.state == TcpState.CloseWait
-        not self.fin_sent and open
+        if self.fin_sent
+            return self.fin_outstanding() and seq_lt(self.snd_nxt, self.fin_seq)
+        self.state == TcpState.Established or self.state == TcpState.CloseWait
+
+    # True in the states whose FIN is sent and not yet acknowledged.
+    fn fin_outstanding(self: @Conn) -> bool
+        match self.state
+            FinWait1 | Closing | LastAck => true
+            _ => false
+
+    # True when a timeout went back below the FIN and the resend has
+    # reached it, so the FIN goes again.
+    fn fin_due_again(self: @Conn) -> bool
+        self.fin_sent and self.fin_outstanding() and self.snd_nxt == self.fin_seq
 
     # True when `pump_within` might queue a segment: unsent payload, or a
     # FIN that did not fit in the actions that asked for it. An idle
     # receiver is false, so a poll does not scan transmit buffers for it.
     pub fn may_emit(self: @Conn) -> bool
         if self.fin_pending and not self.fin_sent
+            return true
+        if self.fin_due_again()
             return true
         self.data_sendable() and self.unsent() > 0
 
@@ -1442,8 +1457,15 @@ impl Conn
         self.rto.handshake_done(how)
         self.cc.start(self.mss as u32, how)
 
-    # Emit the FIN once every queued byte has been handed to the wire.
+    # Emit the FIN once every queued byte has been handed to the wire, and
+    # again when a timeout's resend of the bytes below it reaches it.
     fn maybe_send_fin(self: @&Conn, now_ms: u64, a: @&Actions)
+        if self.fin_due_again()
+            if a.reply_count < MAX_REPLIES
+                a.push_reply(reply(TCP_FIN | TCP_ACK, self.fin_seq, self.rcv_nxt, self.window()))
+                self.snd_nxt = seq_add(self.fin_seq, 1)
+                self.time_send(self.fin_seq, self.snd_nxt, now_ms)
+            return
         if not self.fin_pending or self.fin_sent
             return
         if self.unsent() > 0

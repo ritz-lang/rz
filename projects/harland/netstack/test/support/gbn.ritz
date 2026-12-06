@@ -1,0 +1,203 @@
+# A receiver shaped like tools/tcp_wire.py's bulk service, up direction
+# (docs/TCP.md section 9, "Guest"): it offers only an MSS, so the core
+# sends without SACK or timestamps; it keeps no out-of-order data, so
+# every segment past a hole is discarded; and it answers every data
+# segment with a cumulative ACK of what it holds. One BulkPeer sends it
+# a stream over a seeded lossy link pair on a simulated clock: the guest
+# boot test's up phase without TCG's timing.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import netstack.ipv4 { Ipv4Config, IpProto, IPV4_HEADER_MIN, ipv4_parse, ipv4_header_write }
+import netstack.linksim { Link, LinkFaults, LinkCounters, LINK_FRAME_MAX }
+import netstack.tcp.segment { Segment, TCP_SYN, TCP_ACK, TCP_FIN, TCP_RST, parse, seq_add }
+import netstack.tcp.conn { earlier }
+import netstack.tcp.bulk { BulkPeer, BulkStream, BulkError, bulk_byte, BULK_PACKET_MTU }
+import test.support.transfer {
+    CLIENT_IP, SERVER_IP, CLIENT_PORT, SERVER_PORT, CLIENT_TAG,
+    SIM_LIMIT_MS, SPIN_LIMIT, SERVER_SEED_MIX, client_conn,
+}
+
+pub const FIXTURE_MSS: u16 = 1460            # tools/tcp_wire.py's MSS and WINDOW
+pub const FIXTURE_WINDOW: u16 = 65535
+const FIXTURE_ISS: u32 = 0x4000_0000
+
+# Why an up transfer did not finish intact.
+pub enum UpError
+    Sender(BulkError)                       # what went wrong at the sending core
+    Receiver(BulkError)                     # a wrong byte, or a reply that would not go
+    Stalled(u64)                            # nothing in flight and nothing timed, at ms
+    Spinning(u64)                           # no progress at one instant, at ms
+    TimedOut                                # SIM_LIMIT_MS passed
+
+# What a finished up transfer measured.
+pub struct UpReport
+    done_ms: u64                            # the FIN in order at the receiver
+    received: i64
+    longest_gap_ms: u64                     # the longest wait for in-order bytes
+    c2s: LinkCounters
+    s2c: LinkCounters
+
+impl UpReport
+    # A report of nothing, for a run that has already failed its test.
+    pub fn empty() -> UpReport
+        let none = LinkCounters {
+            sent: 0, delivered: 0, lost: 0, corrupted: 0,
+            duplicated: 0, reordered: 0, overflowed: 0,
+        }
+        UpReport { done_ms: 0, received: 0, longest_gap_ms: 0, c2s: none, s2c: none }
+
+# The receiving end: a go-back-N receiver that holds only in-order bytes.
+pub struct GbnReceiver
+    rcv_nxt: u32
+    synced: bool
+    received: i64
+    total: i64                              # the stream's length; a byte past it is an overrun
+    fin: bool
+    last_progress_ms: u64
+    longest_gap_ms: u64
+    packet: [LINK_FRAME_MAX]u8
+
+impl GbnReceiver
+    # A receiver expecting `total` bytes of the client's pattern.
+    pub fn new(total: i64) -> GbnReceiver
+        GbnReceiver {
+            rcv_nxt: 0,
+            synced: false,
+            received: 0,
+            total: total,
+            fin: false,
+            last_progress_ms: 0,
+            longest_gap_ms: 0,
+        }
+
+    # One packet from the sender; the answer, if any, goes on `out`. A
+    # packet that does not parse is dropped, as the fixture drops it.
+    pub fn on_packet(self: @&GbnReceiver, packet: [u8], out: @&Link, now: u64) -> Result<(), BulkError>
+        let cfg = Ipv4Config { addr: Some(SERVER_IP), netmask: None, gateway: None }
+        let ip = match ipv4_parse(packet, cfg)
+            Ok(rx) => rx
+            Err(_) => return Ok(())
+        let seg = match parse(ip.body, ip.src, ip.dst)
+            Ok(s) => s
+            Err(_) => return Ok(())
+        if seg.has(TCP_RST)
+            return Ok(())
+        if seg.has(TCP_SYN)
+            self.rcv_nxt = seq_add(seg.seq, 1)
+            self.synced = true
+            var synack = self.segment(TCP_SYN | TCP_ACK, FIXTURE_ISS)
+            match synack.add_mss(FIXTURE_MSS)
+                Ok(_) => pass
+                Err(e) => return Err(BulkError.Serialise(e))
+            return self.send(@synack, out, now)
+        if not self.synced
+            return Ok(())
+        let len = seg.payload.len as u32
+        if len > 0 and seg.seq == self.rcv_nxt
+            self.take(seg.payload, now)?
+            self.rcv_nxt = seq_add(self.rcv_nxt, len)
+        let fin_in_order = seg.has(TCP_FIN) and seq_add(seg.seq, len) == self.rcv_nxt
+        if fin_in_order and not self.fin
+            self.fin = true
+            self.note_progress(now)
+            self.rcv_nxt = seq_add(self.rcv_nxt, 1)
+        if len == 0 and not seg.has(TCP_FIN)
+            return Ok(())
+        let ack = self.segment(TCP_ACK, seq_add(FIXTURE_ISS, 1))
+        self.send(@ack, out, now)
+
+    fn take(self: @&GbnReceiver, data: [u8], now: u64) -> Result<(), BulkError>
+        if self.received + data.len > self.total
+            return Err(BulkError.Overrun(self.received + data.len))
+        for i in 0..data.len
+            if data[i] != bulk_byte(CLIENT_TAG, self.received + i)
+                return Err(BulkError.Mismatch(self.received + i))
+        self.received += data.len
+        self.note_progress(now)
+        Ok(())
+
+    fn note_progress(self: @&GbnReceiver, now: u64)
+        let gap = now - self.last_progress_ms
+        if gap > self.longest_gap_ms
+            self.longest_gap_ms = gap
+        self.last_progress_ms = now
+
+    # A bare segment from the fixture's port, acknowledging what it holds.
+    fn segment(self: @GbnReceiver, flags: u8, seq: u32) -> Segment
+        let empty: [0]u8 = []
+        Segment.new(SERVER_PORT, CLIENT_PORT, seq, self.rcv_nxt, flags, FIXTURE_WINDOW, @empty)
+
+    fn send(self: @&GbnReceiver, seg: @Segment, out: @&Link, now: u64) -> Result<(), BulkError>
+        let packet: [u8] = @self.packet
+        let body = packet[IPV4_HEADER_MIN..packet.len]
+        let n = match seg.write_to(body, SERVER_IP, CLIENT_IP)
+            Ok(len) => len
+            Err(e) => return Err(BulkError.Serialise(e))
+        let mtu = BULK_PACKET_MTU
+        let total = match ipv4_header_write(packet, IpProto.Tcp, SERVER_IP, CLIENT_IP, n, mtu)
+            Ok(len) => len
+            Err(e) => return Err(BulkError.Header(e))
+        match out.send(packet[0..total], now)
+            Ok(_) => Ok(())
+            Err(e) => Err(BulkError.Refused(e))
+
+# Send `bytes` up from a fresh core to a GbnReceiver over links with
+# `faults` drawn from `seed`, until the receiver holds the FIN.
+pub fn run_up(bytes: i64, faults: LinkFaults, seed: u64) -> Result<UpReport, UpError>
+    let up = BulkStream { tag: CLIENT_TAG, total: bytes }
+    let nothing_back = BulkStream { tag: 0, total: 0 }
+    var sender = BulkPeer.new(client_conn(), up, nothing_back)
+    var receiver = GbnReceiver.new(bytes)
+    var c2s = Link.new(faults, seed)
+    var s2c = Link.new(faults, seed ^ SERVER_SEED_MIX)
+    var now: u64 = 0
+    var spins: i64 = 0
+    var rx_buf: [LINK_FRAME_MAX]u8 = [0; LINK_FRAME_MAX]
+    let rx: [u8] = @rx_buf
+
+    sending(sender.connect(@&c2s, now))?
+    while not receiver.fin
+        if now > SIM_LIMIT_MS
+            return Err(UpError.TimedOut)
+        loop
+            let packet = match c2s.receive(now, rx)
+                Some(p) => p
+                None => break
+            receiving(receiver.on_packet(packet, @&s2c, now))?
+        loop
+            let packet = match s2c.receive(now, rx)
+                Some(p) => p
+                None => break
+            sending(sender.on_packet(packet, @&c2s, now))?
+        sending(sender.on_due_timer(@&c2s, now))?
+        sending(sender.pump(@&c2s, now))?
+        if receiver.fin
+            break
+        match earlier(earlier(c2s.next_due(), s2c.next_due()), sender.next_deadline())
+            Some(at) =>
+                if at > now
+                    now = at
+                    spins = 0
+                else
+                    spins += 1
+                    if spins > SPIN_LIMIT
+                        return Err(UpError.Spinning(now))
+            None => return Err(UpError.Stalled(now))
+    Ok(UpReport {
+        done_ms: now,
+        received: receiver.received,
+        longest_gap_ms: receiver.longest_gap_ms,
+        c2s: c2s.counters,
+        s2c: s2c.counters,
+    })
+
+fn sending(r: Result<(), BulkError>) -> Result<(), UpError>
+    match r
+        Ok(_) => Ok(())
+        Err(e) => Err(UpError.Sender(e))
+
+fn receiving(r: Result<(), BulkError>) -> Result<(), UpError>
+    match r
+        Ok(_) => Ok(())
+        Err(e) => Err(UpError.Receiver(e))

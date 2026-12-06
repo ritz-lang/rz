@@ -1,0 +1,71 @@
+# Harland netstack: the guest boot test's up phase on a simulated clock
+# (docs/TCP.md section 9, "Guest"). The core streams 16 MiB to a receiver
+# shaped like tools/tcp_wire.py's bulk service, with no SACK, no
+# timestamps and no out-of-order queue, through tools/test_tcp_boot.sh's
+# default faults. Every loss costs the rest of the window, so the sender
+# goes back to SND.UNA often, the FIN already sent included. Each seed
+# must finish with no wait for in-order bytes that a backed-off RTO
+# stretches past STALL_CEILING_MS.
+
+import netstack.linksim { LinkFaults }
+import test.support.gbn { UpError, UpReport, run_up }
+
+const MIB: i64 = 1048576
+const BULK: i64 = 16 * MIB
+const FIRST_SEED: u64 = 5152                # tools/test_tcp_boot.sh's BULK_SEED
+const SEEDS: u64 = 16
+
+# tools/test_tcp_boot.sh's BULK_* defaults, in parts per million.
+const BOOT_LOSS_PPM: u64 = 5000
+const BOOT_CORRUPT_PPM: u64 = 2000
+const BOOT_DUP_PPM: u64 = 5000
+const BOOT_REORDER_PPM: u64 = 5000
+const BOOT_REORDER_MS: u64 = 5
+const BOOT_DELAY_MS: u64 = 1
+
+# The slowest of these seeds delivers in 229 s with a longest wait of
+# 24 s; each ceiling is that plus a quarter. A tail resent one segment
+# per backed-off RTO waits a minute at a time and runs for half an hour.
+const UP_CEILING_MS: u64 = 286000
+const STALL_CEILING_MS: u64 = 30000
+
+fn boot_faults() -> LinkFaults
+    var f = LinkFaults.clean(BOOT_DELAY_MS)
+    f.loss_ppm = BOOT_LOSS_PPM
+    f.corrupt_ppm = BOOT_CORRUPT_PPM
+    f.dup_ppm = BOOT_DUP_PPM
+    f.reorder_ppm = BOOT_REORDER_PPM
+    f.reorder_ms = BOOT_REORDER_MS
+    f
+
+# The finished run's report. Fails the calling test, naming why, otherwise.
+[[test_helper]]
+fn finished(seed: u64) -> UpReport
+    match run_up(BULK, boot_faults(), seed)
+        Ok(r) =>
+            print("[tcp-gbn] seed {seed}: {r.done_ms} ms, longest wait {r.longest_gap_ms} ms\n")
+            r
+        Err(e) =>
+            match e
+                Sender(_) =>
+                    assert false, "the sender's core reported an error"
+                Receiver(_) =>
+                    assert false, "the receiver read a wrong byte or could not answer"
+                Stalled(_) =>
+                    assert false, "nothing in flight and nothing timed"
+                Spinning(_) =>
+                    assert false, "no progress at one instant"
+                TimedOut =>
+                    assert false, "the run outlived SIM_LIMIT_MS"
+            UpReport.empty()
+
+[[test]]
+fn test_tcp_gbn_up_through_the_boot_faults_never_stalls() -> i32
+    for i in 0..SEEDS
+        let seed = FIRST_SEED + i
+        let r = finished(seed)
+        assert r.received == BULK, "the receiver got every byte"
+        assert r.c2s.lost > 0 and r.s2c.lost > 0, "both directions lost frames"
+        assert r.longest_gap_ms <= STALL_CEILING_MS, "no wait outgrows the RTO's early backoff"
+        assert r.done_ms <= UP_CEILING_MS, "within the up baseline"
+    0
