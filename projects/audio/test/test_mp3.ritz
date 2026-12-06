@@ -1,0 +1,317 @@
+# test/test_mp3.ritz - the MP3 decoder against LAME-encoded and crafted
+# fixtures and FFmpeg's floating-point decode of each
+# (tools/make_mp3_fixtures.py): every sample rate of MPEG-1, 2 and 2.5,
+# mono, dual channel, joint (mid/side and intensity) and plain stereo, CBR
+# and VBR, every block type, gapless trimming, a stream without its tag, a
+# cut-off stream, CRC-protected frames, seeking, and each way a file is
+# refused.
+
+import ritzlib.endian { endian_read_u16_le }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import audio.decoder { AudioFormat, Decoder, DecodeError }
+import audio.mp3 { Mp3Decoder }
+import audio.sample { SampleEncoding }
+import test.support.fixture { fixture, fixture_file }
+
+const READ_BUFFER: i64 = 4096
+# ISO 11172-4's bound is an RMS error; FFmpeg's float decoder and this one
+# agree far closer than that, to one step of s16 at every sample.
+const TOLERANCE: i64 = 1
+# l3_crc_bad breaks the CRC of this audio frame of l3_crc (1152 samples a frame).
+const BAD_CRC_FRAME: i64 = 4
+const MPEG1_FRAME: i64 = 1152
+
+
+# The `.s16` fixture's samples.
+fn expected_samples(file: [u8]) -> Vec<i16>
+    var out: Vec<i16> = vec_zeroed<i16>(file.len / 2)
+    for i in 0..out.len()
+        out.set(i, endian_read_u16_le(file, i * 2) as i16)
+    out
+
+
+# Every sample `dec` reads from its position, in reads of `chunk` samples.
+[[test_helper]]
+fn read_all(dec: @&Mp3Decoder, chunk: i64) -> Vec<i16>
+    var all: Vec<i16> = vec_zeroed<i16>(0)
+    var buf: [4096]i16 = [0; 4096]
+    let window: [i16] = @&buf
+    loop
+        let n: i64 = match dec.read(window[0..chunk])
+            Ok(n) => n
+            Err(_) =>
+                assert false, "a read with room for a frame succeeds"
+                return all
+        if n == 0
+            break
+        for i in 0..n
+            all.push(buf[i])
+    all
+
+
+# The largest difference between `got` and `want` from `want`'s sample `from`.
+fn worst_difference(got: @Vec<i16>, want: @Vec<i16>, from: i64) -> i64
+    var worst: i64 = 0
+    for i in 0..got.len()
+        let d: i64 = (got.get(i) as i64) - (want.get(from + i) as i64)
+        let m: i64 = if d < 0 then -d else d
+        if m > worst
+            worst = m
+    worst
+
+
+# A decoder over `file`; fails the calling test when it does not open.
+[[test_helper]]
+fn open(file: @String) -> Mp3Decoder
+    match Mp3Decoder.new(file.as_view().as_bytes())
+        Ok(d) => d
+        Err(_) =>
+            assert false, "the fixture decodes"
+            Mp3Decoder.new(file.as_view().as_bytes()).unwrap()
+
+
+# Decodes `<name>.mp3` in reads of `chunk` samples and checks its format and
+# every sample against `<name>.s16`.
+[[test_helper]]
+fn decodes_near(name: StrView, rate: i64, channels: i64, chunk: i64)
+    let mp3: String = fixture_file(name, ".mp3")
+    let want_file: String = fixture_file(name, ".s16")
+    let want: Vec<i16> = expected_samples(want_file.as_view().as_bytes())
+    var dec: Mp3Decoder = open(@mp3)
+    let info: AudioFormat = dec.format()
+    assert info.rate == rate, "rate"
+    assert info.channels == channels, "channels"
+    assert info.frames * channels == want.len(), "length in frames"
+    let got: Vec<i16> = read_all(@&dec, chunk)
+    assert got.len() == want.len(), "every sample read"
+    assert worst_difference(@got, @want, 0) <= TOLERANCE, "within one step of the reference"
+
+
+[[test]]
+fn test_mp3_decodes_mpeg1() -> i32
+    decodes_near("l3_44k_joint", 44100, 2, READ_BUFFER)
+    decodes_near("l3_48k_mono_vbr", 48000, 1, READ_BUFFER)
+    decodes_near("l3_48k_320", 48000, 2, READ_BUFFER)
+    decodes_near("l3_32k_stereo", 32000, 2, READ_BUFFER)
+    0
+
+
+[[test]]
+fn test_mp3_decodes_mpeg2() -> i32
+    decodes_near("l3_22k_stereo", 22050, 2, READ_BUFFER)
+    decodes_near("l3_24k_mono", 24000, 1, READ_BUFFER)
+    decodes_near("l3_16k_stereo", 16000, 2, READ_BUFFER)
+    0
+
+
+[[test]]
+fn test_mp3_decodes_mpeg25() -> i32
+    decodes_near("l3_11k_mono", 11025, 1, READ_BUFFER)
+    decodes_near("l3_12k_stereo", 12000, 2, READ_BUFFER)
+    decodes_near("l3_8k_mono", 8000, 1, READ_BUFFER)
+    0
+
+
+# The crafted streams (tools/craft_mp3.py) reach what LAME never writes.
+[[test]]
+fn test_mp3_decodes_intensity_stereo() -> i32
+    decodes_near("l3_x_is_ms", 44100, 2, READ_BUFFER)
+    decodes_near("l3_x_is", 32000, 2, READ_BUFFER)
+    decodes_near("l3_x_lsf_is_ms", 22050, 2, READ_BUFFER)
+    decodes_near("l3_x_25_is", 12000, 2, READ_BUFFER)
+    0
+
+
+[[test]]
+fn test_mp3_decodes_mixed_blocks_and_dual_channel() -> i32
+    decodes_near("l3_x_dual_mixed", 44100, 2, READ_BUFFER)
+    decodes_near("l3_x_lsf_mixed", 24000, 1, READ_BUFFER)
+    0
+
+
+[[test]]
+fn test_mp3_reads_in_odd_chunks() -> i32
+    decodes_near("l3_44k_joint", 44100, 2, 6)
+    decodes_near("l3_24k_mono", 24000, 1, 7)
+    0
+
+
+[[test]]
+fn test_mp3_untagged_stream_is_not_trimmed() -> i32
+    decodes_near("l3_notag", 44100, 2, READ_BUFFER)
+    0
+
+
+[[test]]
+fn test_mp3_cut_stream_keeps_its_whole_frames() -> i32
+    decodes_near("l3_cut", 44100, 2, READ_BUFFER)
+    0
+
+
+[[test]]
+fn test_mp3_decodes_crc_protected_frames() -> i32
+    decodes_near("l3_crc", 44100, 2, READ_BUFFER)
+    0
+
+
+[[test]]
+fn test_mp3_frame_with_wrong_crc_is_silenced() -> i32
+    let good_file: String = fixture("l3_crc.mp3")
+    let bad_file: String = fixture("l3_crc_bad.mp3")
+    var good: Mp3Decoder = open(@good_file)
+    var bad: Mp3Decoder = open(@bad_file)
+    let a: Vec<i16> = read_all(@&good, READ_BUFFER)
+    let b: Vec<i16> = read_all(@&bad, READ_BUFFER)
+    assert a.len() == b.len(), "the same length"
+    # In decoded samples (trimmed output starts 1105 into the stream: the
+    # 576 delay Lavf writes and 529). The bad frame's second granule has
+    # neither lines nor overlap, so once the polyphase filter's 512 samples
+    # of history pass it is silent. Everything a frame and the filter delay
+    # away from it matches.
+    let front: i64 = 576 + 529
+    let bad_mid: i64 = (BAD_CRC_FRAME * MPEG1_FRAME + MPEG1_FRAME - 16 - front) * 2
+    assert b.get(bad_mid) == 0, "the muted frame is silent"
+    assert b.get(bad_mid + 1) == 0, "both channels"
+    assert a.get(bad_mid) != 0, "the good stream is not"
+    let clean_from: i64 = ((BAD_CRC_FRAME + 3) * MPEG1_FRAME - front) * 2
+    for i in 0..((BAD_CRC_FRAME - 1) * MPEG1_FRAME - front) * 2
+        assert a.get(i) == b.get(i), "before the bad frame"
+    for i in clean_from..a.len()
+        assert a.get(i) == b.get(i), "after the bad frame"
+    0
+
+
+[[test]]
+fn test_mp3_seek_gives_the_samples_of_a_straight_read() -> i32
+    let file: String = fixture("l3_44k_joint.mp3")
+    var dec: Mp3Decoder = open(@file)
+    let all: Vec<i16> = read_all(@&dec, READ_BUFFER)
+    let frames: i64 = dec.format().frames
+    let targets: [5]i64 = [0, 1, 1151, 5000, frames - 3]
+    for t in targets
+        match dec.seek(t)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "an in-range seek succeeds"
+        let rest: Vec<i16> = read_all(@&dec, 1000)
+        assert rest.len() == (frames - t) * 2, "reads to the end"
+        assert worst_difference(@rest, @all, t * 2) == 0, "the same samples"
+    0
+
+
+[[test]]
+fn test_mp3_seek_past_end_is_refused() -> i32
+    let file: String = fixture("l3_24k_mono.mp3")
+    var dec: Mp3Decoder = open(@file)
+    let frames: i64 = dec.format().frames
+    match dec.seek(frames + 1)
+        Ok(_) =>
+            assert false, "past the end"
+        Err(e) =>
+            match e
+                SeekPastEnd(f) =>
+                    assert f == frames + 1, "names the frame"
+                _ =>
+                    assert false, "SeekPastEnd"
+    match dec.seek(-1)
+        Ok(_) =>
+            assert false, "negative"
+        Err(_) => pass
+    match dec.seek(frames)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the end itself"
+    var buf: [8]i16 = [0; 8]
+    match dec.read(@&buf)
+        Ok(n) =>
+            assert n == 0, "nothing after the end"
+        Err(_) =>
+            assert false, "reading at the end"
+    0
+
+
+[[test]]
+fn test_mp3_small_buffer_is_refused() -> i32
+    let file: String = fixture("l3_22k_stereo.mp3")
+    var dec: Mp3Decoder = open(@file)
+    var buf: [1]i16 = [0; 1]
+    match dec.read(@&buf)
+        Ok(_) =>
+            assert false, "one sample holds no stereo frame"
+        Err(e) =>
+            match e
+                BufferTooSmall(n) =>
+                    assert n == 1, "the buffer's length"
+                _ =>
+                    assert false, "BufferTooSmall"
+    0
+
+
+[[test]]
+fn test_mp3_format_reports_layer3() -> i32
+    let file: String = fixture("l3_48k_mono_vbr.mp3")
+    let dec: Mp3Decoder = open(@file)
+    match dec.format().encoding
+        MpegLayer3 => pass
+        _ =>
+            assert false, "MpegLayer3"
+    0
+
+
+# The error `Mp3Decoder.new` gives for `bytes`; fails the test when it opens.
+[[test_helper]]
+fn refusal(bytes: [u8]) -> DecodeError
+    match Mp3Decoder.new(bytes)
+        Ok(_) =>
+            assert false, "refused"
+            DecodeError.NotMpeg
+        Err(e) => e
+
+
+[[test]]
+fn test_mp3_refuses_what_is_not_layer3() -> i32
+    var empty: [0]u8 = []
+    match refusal(@&empty)
+        NotMpeg => pass
+        _ =>
+            assert false, "nothing is NotMpeg"
+    var noise: [64]u8 = [0x55; 64]
+    match refusal(@&noise)
+        NotMpeg => pass
+        _ =>
+            assert false, "noise is NotMpeg"
+    # MPEG-1 Layer III, bitrate index 0, 44.1 kHz.
+    var free: [64]u8 = [0; 64]
+    free[0] = 0xFF
+    free[1] = 0xFB
+    free[2] = 0x00
+    match refusal(@&free)
+        FreeFormat => pass
+        _ =>
+            assert false, "free format is refused by name"
+    # MPEG-1 Layer II, 128 kbit/s.
+    var layer2: [64]u8 = [0; 64]
+    layer2[0] = 0xFF
+    layer2[1] = 0xFD
+    layer2[2] = 0x90
+    match refusal(@&layer2)
+        UnsupportedLayer(n) =>
+            assert n == 2, "Layer II"
+        _ =>
+            assert false, "UnsupportedLayer"
+    # An ID3v2 tag of 1000 bytes in a file of 64.
+    var tag: [64]u8 = [0; 64]
+    tag[0] = 'I'
+    tag[1] = 'D'
+    tag[2] = '3'
+    tag[3] = 4
+    tag[8] = 7
+    tag[9] = 0x68
+    match refusal(@&tag)
+        Truncated => pass
+        _ =>
+            assert false, "a tag past the end is Truncated"
+    0

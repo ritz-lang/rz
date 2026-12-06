@@ -1,0 +1,178 @@
+# lib/mp3_side.ritz - Layer III side information: where a frame's main data
+# begins, and how each granule of each channel is coded (ISO 11172-3
+# 2.4.1.7, ISO 13818-3 2.4.1.7).
+
+import ritzlib.result { Result }
+
+import mp3_bands { GRANULE_LINES, LONG_BANDS, LongPart, SHORT_WINDOWS }
+import mp3_bands { long_band_start, short_band_start }
+import mp3_bits { Mp3Bits }
+import mp3_header { FrameHeader }
+
+pub const MAX_CHANNELS: i64 = 2
+pub const MAX_GRANULES: i64 = 2
+# scfsi groups of long bands in MPEG-1.
+pub const SCFSI_GROUPS: i64 = 4
+const REGIONS: i64 = 3
+const SWITCHED_TABLES: i64 = 2
+
+const MPEG1_BEGIN_BITS: i64 = 9
+const LSF_BEGIN_BITS: i64 = 8
+const MPEG1_PRIVATE_MONO: i64 = 5
+const MPEG1_PRIVATE_STEREO: i64 = 3
+const LSF_PRIVATE_MONO: i64 = 1
+const LSF_PRIVATE_STEREO: i64 = 2
+const PART2_3_BITS: i64 = 12
+const BIG_VALUES_BITS: i64 = 9
+const GLOBAL_GAIN_BITS: i64 = 8
+const MPEG1_COMPRESS_BITS: i64 = 4
+const LSF_COMPRESS_BITS: i64 = 9
+const BLOCK_TYPE_BITS: i64 = 2
+const TABLE_BITS: i64 = 5
+const SUBBLOCK_GAIN_BITS: i64 = 3
+const REGION0_BITS: i64 = 4
+const REGION1_BITS: i64 = 3
+# big_values counts pairs of lines.
+const MAX_BIG_VALUES: i64 = 288
+
+# block_type values when window switching is on; 0 is forbidden there.
+const BLOCK_START: i64 = 1
+const BLOCK_SHORT: i64 = 2
+const BLOCK_STOP: i64 = 3
+# The long band that ends region 0 of a switched long granule.
+const SWITCHED_REGION0_BANDS: i64 = 8
+
+
+# The block a granule is coded in, which picks its bands and IMDCT window.
+pub enum Block
+    Normal                      # one long block
+    Start                       # long, leading into short blocks
+    Short                       # three short blocks
+    Mixed                       # long below line 36, short above
+    Stop                        # long, leading out of short blocks
+
+impl Block
+    # Which of the granule's lines are long.
+    pub fn long_part(self: Block) -> LongPart
+        match self
+            Normal | Start | Stop => LongPart.AllLong
+            Short => LongPart.NoLong
+            Mixed => LongPart.MixedLong
+
+
+# How one granule of one channel is coded.
+pub struct GranuleInfo
+    part2_3_length: i64         # bits of scale factors and Huffman data
+    big_values: i64             # pairs of lines coded by the big-values tables
+    global_gain: i64
+    scalefac_compress: i64
+    block: Block
+    table_select: [3]i64        # the Huffman table of each big-values region
+    subblock_gain: [3]i64       # a short window's gain, in steps of 2^-2
+    region1_start: i64          # the first line of region 1
+    region2_start: i64          # the first line of region 2
+    preflag: bool               # add the pre-emphasis table to the scale factors
+    scalefac_scale: bool        # scale factors step by 2^-1 rather than 2^-0.5
+    count1_b: bool              # count1 quadruples use table B, not A
+
+
+# A frame's side information.
+pub struct SideInfo
+    main_data_begin: i64        # bytes of earlier frames' main data this frame starts with
+    scfsi: [8]bool              # [channel * 4 + group]: reuse granule 0's scale factors
+    granules: [4]GranuleInfo    # [granule * 2 + channel]
+
+
+impl SideInfo
+    # How `channel` is coded in `granule`.
+    pub fn granule(self: @SideInfo, granule: i64, channel: i64) -> GranuleInfo
+        self.granules[granule * MAX_CHANNELS + channel]
+
+    # True when granule 1 of `channel` reuses scale factor group `group`.
+    pub fn reuses(self: @SideInfo, channel: i64, group: i64) -> bool
+        self.scfsi[channel * SCFSI_GROUPS + group]
+
+
+# Which granule of which channel.
+pub struct GranuleSlot
+    granule: i64
+    channel: i64
+
+
+# Why side information does not describe a decodable frame.
+pub enum SideFault
+    BadBlockType                # window switching with block type 0
+    TooManyBigValues(i64)       # more than 576 lines of big values
+
+
+# The side information of the frame with header `header`, from `bits`, a
+# reader at its first bit.
+pub fn parse_side_info(bits: @&Mp3Bits, header: @FrameHeader) -> Result<SideInfo, SideFault>
+    let channels: i64 = header.channels()
+    let lsf: bool = header.lsf()
+    var side = SideInfo { main_data_begin: 0 }
+    if lsf
+        side.main_data_begin = bits.take(LSF_BEGIN_BITS)
+        bits.take(if channels == 1 then LSF_PRIVATE_MONO else LSF_PRIVATE_STEREO)
+    else
+        side.main_data_begin = bits.take(MPEG1_BEGIN_BITS)
+        bits.take(if channels == 1 then MPEG1_PRIVATE_MONO else MPEG1_PRIVATE_STEREO)
+        for ch in 0..channels
+            for g in 0..SCFSI_GROUPS
+                side.scfsi[ch * SCFSI_GROUPS + g] = bits.bit() == 1
+    for gr in 0..header.granules()
+        for ch in 0..channels
+            side.granules[gr * MAX_CHANNELS + ch] = parse_granule(bits, header)?
+    Ok(side)
+
+
+fn parse_granule(bits: @&Mp3Bits, header: @FrameHeader) -> Result<GranuleInfo, SideFault>
+    let lsf: bool = header.lsf()
+    var g = GranuleInfo { block: Block.Normal }
+    g.part2_3_length = bits.take(PART2_3_BITS)
+    g.big_values = bits.take(BIG_VALUES_BITS)
+    if g.big_values > MAX_BIG_VALUES
+        return Err(SideFault.TooManyBigValues(g.big_values))
+    g.global_gain = bits.take(GLOBAL_GAIN_BITS)
+    g.scalefac_compress = bits.take(if lsf then LSF_COMPRESS_BITS else MPEG1_COMPRESS_BITS)
+    let rate_index: i64 = header.rate_index
+    if bits.bit() == 1
+        let block_type: i64 = bits.take(BLOCK_TYPE_BITS)
+        let mixed: bool = bits.bit() == 1
+        g.block = match block_type
+            BLOCK_START => Block.Start
+            BLOCK_SHORT => if mixed then Block.Mixed else Block.Short
+            BLOCK_STOP => Block.Stop
+            _ => return Err(SideFault.BadBlockType)
+        for i in 0..SWITCHED_TABLES
+            g.table_select[i] = bits.take(TABLE_BITS)
+        for w in 0..SHORT_WINDOWS
+            g.subblock_gain[w] = bits.take(SUBBLOCK_GAIN_BITS)
+        g.region1_start = switched_region1_start(rate_index, g.block)
+        g.region2_start = GRANULE_LINES
+    else
+        for i in 0..REGIONS
+            g.table_select[i] = bits.take(TABLE_BITS)
+        let region0: i64 = bits.take(REGION0_BITS)
+        let region1: i64 = bits.take(REGION1_BITS)
+        g.region1_start = long_band_start(rate_index, region0 + 1)
+        let region2_band: i64 = region0 + region1 + 2
+        g.region2_start = GRANULE_LINES
+        if region2_band < LONG_BANDS
+            g.region2_start = long_band_start(rate_index, region2_band)
+    if lsf
+        g.preflag = false
+    else
+        g.preflag = bits.bit() == 1
+    g.scalefac_scale = bits.bit() == 1
+    g.count1_b = bits.bit() == 1
+    Ok(g)
+
+
+# Region 1's first line in a window-switched granule: after three short
+# bands (in all three windows) when the granule is short or mixed, else
+# after eight long bands.
+fn switched_region1_start(rate_index: i64, block: Block) -> i64
+    match block
+        Short | Mixed => SHORT_WINDOWS * short_band_start(rate_index, SHORT_WINDOWS)
+        Normal | Start | Stop => long_band_start(rate_index, SWITCHED_REGION0_BANDS)

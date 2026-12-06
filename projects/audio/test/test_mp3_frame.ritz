@@ -1,0 +1,313 @@
+# test/test_mp3_frame.ritz - what surrounds the Layer III data: frame
+# headers, the frame CRC, ID3v2 tags, the bit reader and the scale factor
+# band layouts, each against values from the standards.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import audio.mp3_bands { Bands, LongPart, long_band_start, short_band_start }
+import audio.mp3_bits { Mp3Bits }
+import audio.mp3_header { ChannelMode, FrameHeader, HeaderFault, MpegVersion }
+import audio.mp3_header { crc16_byte, crc_matches }
+import audio.mp3_header { id3v2_len, parse_header, parse_info_tag }
+
+
+# The header parsed from four bytes; fails the test when they are refused.
+[[test_helper]]
+fn header_of(b: [4]u8) -> FrameHeader
+    match parse_header(@b, 0)
+        Ok(h) => h
+        Err(_) =>
+            assert false, "the header parses"
+            parse_header(@b, 0).unwrap()
+
+
+# The fault four bytes give; fails the test when they parse.
+[[test_helper]]
+fn fault_of(b: [4]u8) -> HeaderFault
+    match parse_header(@b, 0)
+        Ok(_) =>
+            assert false, "the header is refused"
+            HeaderFault.NoSync
+        Err(f) => f
+
+
+[[test]]
+fn test_mp3_header_reads_mpeg1() -> i32
+    # 128 kbit/s, 44.1 kHz, unpadded, joint stereo with mid/side.
+    let h: FrameHeader = header_of([0xFF, 0xFB, 0x90, 0x64])
+    match h.version
+        Mpeg1 => pass
+        Mpeg2 | Mpeg25 =>
+            assert false, "MPEG-1"
+    assert not h.protected, "no CRC"
+    assert h.bitrate == 128000, "bitrate"
+    assert h.rate() == 44100, "rate"
+    assert h.channels() == 2, "stereo"
+    assert h.mid_side(), "mid/side"
+    assert not h.intensity(), "no intensity"
+    assert h.length() == 417, "144 * 128000 / 44100"
+    assert h.samples() == 1152, "two granules"
+    assert h.side_len() == 32, "stereo side information"
+    assert h.main_at() == 36, "after header and side information"
+    0
+
+
+[[test]]
+fn test_mp3_header_reads_lsf_versions() -> i32
+    # MPEG-2, CRC, 64 kbit/s, 22.05 kHz, padded, mono.
+    let two: FrameHeader = header_of([0xFF, 0xF2, 0x82, 0xC0])
+    assert two.lsf(), "MPEG-2 is LSF"
+    assert two.protected, "a CRC"
+    assert two.rate() == 22050, "rate"
+    assert two.channels() == 1, "mono"
+    assert two.length() == 72 * 64000 / 22050 + 1, "72 slots per bitrate, padded"
+    assert two.samples() == 576, "one granule"
+    assert two.side_at() == 6, "after the CRC"
+    assert two.main_at() == 15, "nine bytes of mono side information"
+    # MPEG 2.5, 8 kbit/s, 8 kHz, dual channel.
+    let two_five: FrameHeader = header_of([0xFF, 0xE3, 0x18, 0x80])
+    match two_five.version
+        Mpeg25 => pass
+        Mpeg1 | Mpeg2 =>
+            assert false, "MPEG 2.5"
+    assert two_five.rate() == 8000, "rate"
+    match two_five.mode
+        DualChannel => pass
+        Stereo | JointStereo | Mono =>
+            assert false, "dual channel"
+    assert two_five.length() == 72, "72 * 8000 / 8000"
+    0
+
+
+[[test]]
+fn test_mp3_header_refuses_what_is_not_layer3() -> i32
+    match fault_of([0xFF, 0x7B, 0x90, 0x64])
+        NoSync => pass
+        _ =>
+            assert false, "a broken sync"
+    match fault_of([0xFF, 0xEB, 0x90, 0x64])
+        Reserved => pass
+        _ =>
+            assert false, "the reserved version"
+    match fault_of([0xFF, 0xFB, 0xF0, 0x64])
+        Reserved => pass
+        _ =>
+            assert false, "bitrate index 15"
+    match fault_of([0xFF, 0xFB, 0x9C, 0x64])
+        Reserved => pass
+        _ =>
+            assert false, "rate index 3"
+    match fault_of([0xFF, 0xFB, 0x00, 0x64])
+        FreeFormat => pass
+        _ =>
+            assert false, "bitrate index 0"
+    match fault_of([0xFF, 0xFF, 0x90, 0x64])
+        OtherLayer(n) =>
+            assert n == 1, "Layer I"
+        _ =>
+            assert false, "Layer I"
+    let short: [3]u8 = [0xFF, 0xFB, 0x90]
+    match parse_header(@short, 0)
+        Ok(_) =>
+            assert false, "three bytes"
+        Err(_) => pass
+    0
+
+
+[[test]]
+fn test_mp3_header_same_stream_needs_rate_and_channels() -> i32
+    let a: FrameHeader = header_of([0xFF, 0xFB, 0x90, 0x64])
+    let other_bitrate: FrameHeader = header_of([0xFF, 0xFB, 0xA2, 0x04])
+    let mono: FrameHeader = header_of([0xFF, 0xFB, 0x90, 0xC4])
+    let other_rate: FrameHeader = header_of([0xFF, 0xFB, 0x94, 0x64])
+    assert a.same_stream(@other_bitrate), "bitrate and padding may change"
+    assert not a.same_stream(@mono), "channels may not"
+    assert not a.same_stream(@other_rate), "rate may not"
+    0
+
+
+[[test]]
+fn test_mp3_crc16_matches_its_check_value() -> i32
+    # CRC-16 with polynomial 0x8005 from 0xFFFF, unreflected (CRC-16/CMS):
+    # its catalogued check value over "123456789" is 0xAEE7.
+    var crc: u32 = 0xFFFF
+    for b in "123456789"
+        crc = crc16_byte(crc, b)
+    assert crc == 0xAEE7, "the check value"
+    0
+
+
+[[test]]
+fn test_mp3_id3v2_len_reads_the_syncsafe_size() -> i32
+    # Size 0x0201 in 7-bit bytes is 257; with a footer, 10 more.
+    var tag: [12]u8 = ['I', 'D', '3', 4, 0, 0, 0, 0, 2, 1, 0, 0]
+    match id3v2_len(@tag, 0)
+        Some(n) =>
+            assert n == 10 + 257, "header and body"
+        None =>
+            assert false, "a tag"
+    tag[5] = 0x10
+    match id3v2_len(@tag, 0)
+        Some(n) =>
+            assert n == 10 + 257 + 10, "with its footer"
+        None =>
+            assert false, "a tag"
+    tag[8] = 0x80
+    assert id3v2_len(@tag, 0).is_none(), "a size byte with its top bit set"
+    let not_tag: [12]u8 = ['T', 'A', 'G', 4, 0, 0, 0, 0, 2, 1, 0, 0]
+    assert id3v2_len(@not_tag, 0).is_none(), "no ID3"
+    0
+
+
+[[test]]
+fn test_mp3_bits_read_most_significant_first() -> i32
+    let data: [2]u8 = [0b10110010, 0b01000000]
+    var bits = Mp3Bits.new(@data)
+    assert bits.read(3) == 0b101, "the top three"
+    assert bits.read(7) == 0b1001001, "across the byte boundary"
+    assert bits.position() == 10, "ten read"
+    assert not bits.overrun(), "inside the data"
+    assert bits.read(6) == 0, "the rest"
+    assert bits.read(4) == 0, "zeros past the end"
+    assert bits.overrun(), "past the end"
+    0
+
+
+[[test]]
+fn test_mp3_bands_follow_the_tables() -> i32
+    assert long_band_start(0, 21) == 418, "44.1 kHz: 576 less the last band's 158"
+    assert long_band_start(8, 17) == 2 * 288 - 10, "8 kHz: five 2-line bands at the top"
+    assert short_band_start(3, 3) == 12, "22.05 kHz: three 4-line bands"
+    let long: Bands = Bands.with_layout(0, LongPart.AllLong)
+    assert long.count == 22, "22 long bands"
+    assert long.long_count == 22, "all long"
+    let short: Bands = Bands.with_layout(0, LongPart.NoLong)
+    assert short.count == 39, "13 bands in 3 windows"
+    assert short.start[4] == 3 * 4 + 4, "band 1, window 1, in decoded order"
+    assert short.window[4] == 1, "window 1"
+    assert short.start[38] == 3 * 136 + 2 * 56, "band 12, window 2"
+    0
+
+
+[[test]]
+fn test_mp3_bands_of_a_mixed_block() -> i32
+    let mixed: Bands = Bands.with_layout(0, LongPart.MixedLong)
+    assert mixed.long_count == 8, "eight long bands make 36 lines at 44.1 kHz"
+    assert mixed.start[8] == 36, "short bands from line 36"
+    assert mixed.sfb[8] == 3, "starting at short band 3"
+    assert mixed.count == 38, "8 long and 10 short in 3 windows"
+    # At 8 kHz three 12-line bands make 36; short band 1 (8..16) is cut at 12.
+    let eight: Bands = Bands.with_layout(8, LongPart.MixedLong)
+    assert eight.long_count == 3, "three long bands"
+    assert eight.freq[3] == 12, "the short part starts at line 12 of each window"
+    assert eight.width[3] == 4, "what is left of band 1"
+    0
+
+
+# An MPEG-2 mono frame with a CRC: the header, the CRC, then nine bytes of
+# side information. 0x7A70 is the CRC-16 (0x8005 from 0xFFFF) of the
+# header's last two bytes and those nine.
+fn protected_frame(crc_high: u8, crc_low: u8) -> [15]u8
+    [
+        0xFF, 0xF2, 0x82, 0xC0, crc_high, crc_low,
+        0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x11
+    ]
+
+
+[[test]]
+fn test_mp3_crc_matches_the_header_and_side_information() -> i32
+    let good: [15]u8 = protected_frame(0x7A, 0x70)
+    let h: FrameHeader = header_of([0xFF, 0xF2, 0x82, 0xC0])
+    assert crc_matches(@good, @h), "the frame's own CRC"
+    var bad: [15]u8 = protected_frame(0x7A, 0x70)
+    bad[10] = 0x9B
+    assert not crc_matches(@bad, @h), "a changed side information byte"
+    let wrong: [15]u8 = protected_frame(0x7A, 0x71)
+    assert not crc_matches(@wrong, @h), "a changed CRC"
+    let short: [15]u8 = protected_frame(0x7A, 0x70)
+    let cut: [u8] = @short
+    assert not crc_matches(cut[0..12], @h), "side information past the end"
+    let plain: FrameHeader = header_of([0xFF, 0xF3, 0x82, 0xC0])
+    assert crc_matches(@bad, @plain), "an unprotected frame has nothing to check"
+    0
+
+
+# A 417-byte MPEG-1 stereo frame (128 kbit/s, 44.1 kHz) with `id` where an
+# Info tag would start, 36 bytes in.
+fn tag_frame(id: [4]u8, flags: u8) -> [417]u8
+    var f: [417]u8 = [0; 417]
+    f[0] = 0xFF
+    f[1] = 0xFB
+    f[2] = 0x90
+    f[3] = 0x64
+    for i in 0..4
+        f[36 + i] = id[i]
+    f[43] = flags
+    f
+
+
+[[test]]
+fn test_mp3_info_tag_gives_frames_and_gapless_trim() -> i32
+    # Info with all four fields (frames, bytes, a 100-byte TOC, quality),
+    # then a LAME extension whose 21st byte starts delay 576, padding 1071.
+    var f: [417]u8 = tag_frame(['I', 'n', 'f', 'o'], 0x0F)
+    f[47] = 100
+    let lame: i64 = 36 + 8 + 4 + 4 + 100 + 4
+    f[lame] = 'L'
+    f[lame + 1] = 'A'
+    f[lame + 2] = 'M'
+    f[lame + 3] = 'E'
+    f[lame + 21] = 0x24
+    f[lame + 22] = 0x04
+    f[lame + 23] = 0x2F
+    let h: FrameHeader = header_of([0xFF, 0xFB, 0x90, 0x64])
+    match parse_info_tag(@f, @h)
+        Some(tag) =>
+            assert tag.frames.unwrap_or(0) == 100, "the frame count"
+            match tag.gapless
+                Some(g) =>
+                    assert g.delay == 576, "the delay"
+                    assert g.padding == 1071, "the padding"
+                None =>
+                    assert false, "a LAME extension"
+        None =>
+            assert false, "an Info frame"
+    0
+
+
+[[test]]
+fn test_mp3_info_tag_without_extension_or_audio() -> i32
+    let h: FrameHeader = header_of([0xFF, 0xFB, 0x90, 0x64])
+    let xing: [417]u8 = tag_frame(['X', 'i', 'n', 'g'], 0x00)
+    match parse_info_tag(@xing, @h)
+        Some(tag) =>
+            assert tag.frames.is_none(), "no frame count"
+            assert tag.gapless.is_none(), "no LAME extension"
+        None =>
+            assert false, "a Xing frame"
+    var vbri: [417]u8 = tag_frame(['-', '-', '-', '-'], 0x00)
+    vbri[36] = 'V'
+    vbri[37] = 'B'
+    vbri[38] = 'R'
+    vbri[39] = 'I'
+    assert parse_info_tag(@vbri, @h).is_some(), "a VBRI frame is not audio"
+    let audio: [417]u8 = tag_frame([0, 0, 0, 0], 0x00)
+    assert parse_info_tag(@audio, @h).is_none(), "an audio frame"
+    0
+
+
+[[test]]
+fn test_mp3_info_tag_of_a_protected_frame_is_found_either_side_of_the_crc() -> i32
+    # The same frame with its protection bit cleared (a CRC follows the
+    # header): the tag at 36 is where it would be without the CRC.
+    let h: FrameHeader = header_of([0xFF, 0xFA, 0x90, 0x64])
+    let before: [417]u8 = tag_frame(['I', 'n', 'f', 'o'], 0x00)
+    assert parse_info_tag(@before, @h).is_some(), "without room for the CRC"
+    var after: [417]u8 = [0; 417]
+    after[38] = 'X'
+    after[39] = 'i'
+    after[40] = 'n'
+    after[41] = 'g'
+    assert parse_info_tag(@after, @h).is_some(), "after the CRC"
+    0
