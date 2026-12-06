@@ -12,9 +12,10 @@ decoders in `src/` implement what this document says. A change to an
 answer changes the decoder, its layout test and this page in the same
 commit, and section 15 of the proposal wins over this page.
 
-The key table (encryption keyslots) is not specified in this revision; it
-is the subject of a later ticket. The Ref fields it will use are laid out
-here and are zero in a pool without encryption.
+Encryption is not yet part of this revision. Section 12 lists what it
+adds to the format, whether G1's layout leaves room for each addition, and
+the card that owns it. The Ref fields it uses are laid out here and are zero
+in a pool without encryption.
 
 ## 1. Conventions
 
@@ -313,7 +314,7 @@ Header, integers little-endian:
 | 16 | 1 | codec: `Raw` 0 or `Lz4` 1 |
 | 17 | 1 | flags, zero |
 | 18 | 2 | reserved, zero |
-| 20 | 1 | reserved, zero |
+| 20 | 12 | reserved, zero |
 
 Tree kinds: `Root` 1, `Chunk` 2, `Dataset` 3, `Refcount` 4, `Object` 5.
 
@@ -369,7 +370,8 @@ descent impossible to construct.
 | Root | (snapshot, birth bucket) | deadlist segments |
 | Root | (txg, sequence) | deferred frees |
 | Root | (dataset, inode, offset) | damage records |
-| Root | master key id | key table |
+| Root | key family id | key table: key index to (generation, salt) |
+| Root | (dataset, member key id) | member slot: the dataset's master key sealed to a member |
 | Root | scrub and move cursors | progress of background work |
 | Chunk | chunk id; (device, block) | chunk items; device space |
 | Dataset | (object, kind, offset) | everything in one dataset |
@@ -678,3 +680,28 @@ document applies each. None is open.
 | 12 | Tunables | Accepted: group interval 5 s, 3 intact states, ring 32, node 16 KiB, default record 128 KiB, inline limit 3 KiB. | Sections 1, 2, 5, 7, 8 |
 | 13 | First hardware target | `Mirror(2)` on two devices. | Section 3 (`Mirror`, `mirror_n` 2) |
 | 14 | A damaged newest state | Mount the previous state read-only and wait for an explicit rollback. | Section 2, rule 5 |
+
+## 12. Encryption: the format deltas
+
+Proposal section 6.16 encrypts each block once, under its owner's key: pool
+metadata and the system dataset under the machine key, each user or shared
+dataset under its own master key. Nothing in sections 2 to 8 is encrypted
+yet. Each delta below is checked against what G1 already writes
+(`src/label.ritz`, `uberblock.ritz`, `ref.ritz`, `node.ritz`,
+`chunk.ritz`, `chunk_table.ritz`, `chunk_bitmap.ritz`). Each delta's card
+fixes its byte layout and changes this page, the decoder and its layout
+test in the same commit (section 10).
+
+| # | Structure | Delta | Fits G1's format? | Card |
+|---|---|---|---|---|
+| F1 | Ref (section 4) | An encrypted Ref's stored bytes are the ciphertext and a 16-byte tag. `Raw`: stored = logical + 16. `Lz4`: stored ≤ logical + 16. `ref_decode` relaxes its length rule only when the encrypted flag is set. | Yes. The encrypted flag, key index and counter are already laid out and zero today | K2 #6004 |
+| F2 | Tree node (section 5) | Header flag bit 0, *encrypted*. The stored body is the ciphertext of the items, a 16-byte tag, and a plaintext copy of each Ref in the body (56 bytes each, in Place order). The parent's Ref covers all of it. A reader refuses a node whose decrypted Ref differs from its copy. Under the flag, a `Raw` node's stored length is its raw length + 16 + 56 × Refs. | Yes. The flags byte at 17 is refused when non-zero today, so an older reader refuses an encrypted node | K2 #6004 (pool trees), K3 #6005 (dataset trees) |
+| F3 | Uberblock (section 2) | An Edge (80 bytes) to the machine key's key-table block, at the start of the reserved region (offset 400). | Yes. It takes 80 of the 560 reserved bytes | K2 #6004 |
+| F4 | Machine key table | A new plaintext block (magic `GKT2`): the header, then (key index u32, generation u32, salt [16]u8) per entry. It is copied on write like any block, and its hash is in the F3 Ref. | Yes. It is a new structure | K2 #6004 |
+| F5 | Pool label (section 2) | Incompatible feature bit 0, *encryption*. Machine-key keyslots (passphrase, recovery, TPM) in bytes 112 to 4,096, which are zero today and covered by the label hash. A keyslot change rewrites the four labels one at a time, and any one that verifies will do. | Yes. Bytes 112 to 4,096 are refused when non-zero today | K6 #6007 (passphrase and recovery slots), K7 #6008 (TPM slot) |
+| F6 | Root tree items (section 6) | The dataset record gains the key family id, the master key generation, a MAC under the dataset's key, and for a drop box the drop public key and an Edge to the staging tree. New items: a key table per key family, a member slot per (dataset, member key id) holding an X25519 sealed box, and the re-key cursor. | Yes. G1 encodes no root-tree item yet | K3 #6005 (record, key table), K5 #6006 (member and drop slots, rotation cursor) |
+| F7 | Chunk table and bitmap pages (section 3) | Encrypted under the machine key. | **No.** They are raw blocks with no Ref. The chunk item's bitmap slot is {txg, hash} and has no room for a key index, a nonce or a tag, and the chunk table header has none either | Decision #6023, then K2 #6004 |
+| F8 | Intent log records (proposal 5.9) | Encrypted under the dataset's key, header plain, as section 6.16 says. | Yes. Their layout is not fixed in this revision | K3 #6005 |
+
+Until #6023 is decided, a pool with the encryption feature bit is not
+specified, and no writer sets the bit.
