@@ -1,5 +1,10 @@
 # Syscall Abstraction Layer Design
 
+> **Superseded** by [`POSIX_PERSONALITY.md`](POSIX_PERSONALITY.md) §5: one
+> native ABI module (`ritzlib.harland.abi`) and ritzlib's three tiers. The
+> `[[target_os]]` split described below exists; the draft numbers do not.
+> Kept for history.
+
 > **Goal**: Ritz programs run unchanged on Linux, Harland, and future platforms
 
 ## Overview

@@ -1,5 +1,9 @@
 # POSIX Compatibility Strategy for Harland
 
+> **Superseded** by [`POSIX_PERSONALITY.md`](POSIX_PERSONALITY.md): Harland
+> runs Linux binaries under lx, a guest kernel, instead of offering POSIX at
+> the source level. Kept for history.
+
 > **Guiding Principle**: POSIX compatibility where it serves us, Ritz-native design where it doesn't.
 
 ---
