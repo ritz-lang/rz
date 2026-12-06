@@ -26,7 +26,7 @@
 # localhost` asks slirp's own forwarder; its answer is logged but not
 # required (it needs the host's resolver).
 #
-# slirp runs with ipv6=on, and when the host has IPv6 loopback the fixture
+# slirp offers IPv6 by default, and when the host has IPv6 loopback the fixture
 # also answers UDP on [::1]:PORT, which the guest reaches at fec0::2. The
 # guest then runs `dig @fec0::2 -p PORT example.test AAAA` and must get
 # 2001:db8::5eed over IPv6; slirp's IPv6 forwarder fec0::3 is asked too,
@@ -157,7 +157,7 @@ run_nic() {
         -device virtio-blk-pci,drive=initramfs,disable-legacy=on \
         -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs" \
         -device "$nic_dev" \
-        -netdev "user,id=net0,ipv6=on"
+        -netdev "user,id=net0"
     local drc=$?
     kill "$fixture" 2>/dev/null
     wait "$fixture" 2>/dev/null
