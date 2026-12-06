@@ -224,7 +224,8 @@ def cmd_test(args):
         # run dir; recomputed rather than read from the plan.
         if unit == "file":
             return unit_file(run_dir(pkg_dir, config, invoked_as), Path(args.unit_file),
-                             Path(args.unit_result), compiler, use_cache=use_cache)
+                             Path(args.unit_result), compiler, use_cache=use_cache,
+                             update_snapshots=update_snapshots)
         if unit == "fuzz":
             return unit_fuzz(pkg_dir, compiler)
         if unit == "bench":

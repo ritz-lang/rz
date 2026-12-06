@@ -65,7 +65,8 @@ def stub_ritz0(tmp_path, monkeypatch, buildpy):
         with open(log, "a") as f:
             for path in files:
                 f.write(f"--test {path}"
-                        + ("" if compiler == "ritz0" else f" --compiler {compiler}") + "\n")
+                        + ("" if compiler == "ritz0" else f" --compiler {compiler}")
+                        + (" --update-snapshots" if update_snapshots else "") + "\n")
         print("1 passed, 0 failed")
         return 0
     monkeypatch.setattr(buildpy._test_runner(), "run_files", run_files)
@@ -162,22 +163,26 @@ def test_normal_package_threads_compiler_to_run_tests(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
-def test_unit_file_entry_point_passes_the_compiler_on(
-    buildpy, stub_ritz0, test_only_pkg, tmp_path, monkeypatch, compiler
+@pytest.mark.parametrize("compiler, flags", [
+    ("ritz0", []),
+    ("ritz1_bootstrap", ["--update-snapshots"]),
+])
+def test_unit_file_entry_point_passes_its_flags_on(
+    buildpy, stub_ritz0, test_only_pkg, tmp_path, monkeypatch, compiler, flags
 ):
-    # `rz test --compiler X` fans files out through `--unit-file`; that entry
-    # point must hand X to the harness, or rz's ritz1 runs are silently ritz0.
+    # The native `rz test` runs every file through `--unit-file`; that entry
+    # point must hand the harness the compiler (else rz's ritz1 runs are
+    # silently ritz0) and --update-snapshots (else no snapshot is written).
     result = tmp_path / "result.json"
     tfile = test_only_pkg / "test" / "test_a.ritz"
     monkeypatch.setattr(sys, "argv", [
-        "build.py", "test", str(test_only_pkg), "--compiler", compiler,
+        "build.py", "test", str(test_only_pkg), "--compiler", compiler, *flags,
         "--unit-file", str(tfile), "--unit-result", str(result),
     ])
     assert (buildpy.main() or 0) == 0
     calls = stub_ritz0.read_text().splitlines()
     want = f"--test {tfile}" + ("" if compiler == "ritz0" else f" --compiler {compiler}")
-    assert calls == [want]
+    assert calls == [" ".join([want, *flags])]
 
 
 def _compiler_echo_test_sh(pkg: Path, out: Path) -> None:

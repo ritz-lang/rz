@@ -248,6 +248,48 @@ if inws test nope 2>&1 </dev/null | grep -q '^ARGV:'; then
     echo "FAIL: test-unknown: delegated to ./rz0"; fails=$((fails+1))
 fi
 
+# --update-snapshots rewrites one reviewed package's snapshots: as in rz0, a
+# sweep refuses it before running anything.
+expect test-update-snapshots-all 2 '^Error: --update-snapshots takes one project, not --all$' \
+    -- inws test --all --update-snapshots
+
+# --- --update-snapshots reaches each file run -------------------------------
+# The native runner builds and runs each test file through
+# `build.py test --unit-file`; a fake build.py records whether it was told to
+# rewrite snapshots.
+SNAP=$TMP/snap
+mkdir -p "$SNAP/projects/ritz" "$SNAP/projects/snappkg/test"
+cp "$BIN" "$SNAP/bin-rz"   # rz finds build.py above its own binary
+cat >"$SNAP/projects/ritz/build.py" <<'PY'
+#!/usr/bin/env python3
+"""Fake build.py: record whether a --unit-file run was asked to rewrite
+snapshots, and report a pass."""
+import json, os, sys
+
+argv = sys.argv
+if len(argv) > 1 and argv[1] == "test" and "--unit-file" in argv:
+    with open(os.environ["SNAP_LOG"], "a") as f:
+        f.write(("update" if "--update-snapshots" in argv else "check") + "\n")
+    with open(argv[argv.index("--unit-result") + 1], "w") as f:
+        f.write(json.dumps({"status": "pass", "passed": 1, "failed": 0,
+                            "skipped": 0, "wall_ms": 1}))
+sys.exit(0)
+PY
+printf '%s\n' '[package]' 'name = "snappkg"' 'version = "0.1.0"' '' '[build]' 'test_only = true' \
+    >"$SNAP/projects/snappkg/ritz.toml"
+printf '%s\n' '[[test]]' 'fn t() -> i32' '    0' >"$SNAP/projects/snappkg/test/test_snap.ritz"
+for mode in check update; do
+    flag=(); [ "$mode" = update ] && flag=(--update-snapshots)
+    : >"$SNAP/log"
+    out=$(cd "$SNAP" && SNAP_LOG=$SNAP/log "$SNAP/bin-rz" test snappkg "${flag[@]}" 2>&1 </dev/null); rc=$?
+    if [ $rc -eq 0 ] && [ "$(cat "$SNAP/log")" = "$mode" ]; then
+        echo "ok: test-snapshots-$mode"
+    else
+        echo "FAIL: test-snapshots-$mode: rc=$rc runs=$(tr '\n' ' ' <"$SNAP/log"): $out"
+        fails=$((fails+1))
+    fi
+done
+
 # --- concurrent runs must not share one outcome file (AGAST #5432) ----------
 # Every file run writes its verdict to $TMPDIR/rz-test/unit-result*.json, and
 # ci-local's parallel jobs share one TMPDIR. A fixed path let one `rz test`
