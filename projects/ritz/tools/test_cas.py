@@ -637,3 +637,18 @@ def test_path_bound_modules_skips_package_modules(tmp_path):
     plain.write_text(marked.read_text())
     assert bp._path_bound_modules(marked, []) == []
     assert bp._path_bound_modules(plain, []) == [str(plain.resolve())]
+
+
+def test_search_entry_key_is_the_path_below_the_longest_entry(tmp_path):
+    """`search_entry_key` (AGAST #5803), ritz1's diag_below_search_entry:
+    the longest entry holding the file wins; a name that only starts like an entry, the
+    filesystem root and an empty entry hold nothing."""
+    root = tmp_path.resolve()
+    share = root / "share"
+    src = str(share / "ritzlib" / "cstr.ritz")
+    assert cas.search_entry_key(src, ["/nowhere", str(root), f"{share}/"]) \
+        == "ritzlib/cstr.ritz"
+    assert cas.search_entry_key(src, [str(share / "ritzlib"), str(share)]) == "cstr.ritz"
+    assert cas.search_entry_key(f"{share}x/a.ritz", [str(share)]) is None
+    assert cas.search_entry_key(src, ["/", ""]) is None
+    assert cas.search_entry_key(str(share), [str(share)]) is None

@@ -192,10 +192,12 @@ def test_two_checkouts_share_the_store_and_link(compiler, tmp_path, tmp_path_fac
     assert len(objects[1] - objects[0]) == 1, sorted(objects[1] - objects[0])
 
 
-def _helper_symbol(compiler: str, wt: Path) -> str:
-    """The symbol `wt/lib/a.ritz`'s `--no-runtime` object defines for `helper`."""
+def _helper_symbol(compiler: str, wt: Path, on_path: bool = True) -> str:
+    """The symbol `wt/lib/a.ritz`'s `--no-runtime` object defines for
+    `helper`, compiled with `wt` on RITZ_PATH unless `on_path` is false."""
     src, out = wt / "lib" / "a.ritz", wt / "a.ll"
-    env = dict(os.environ, RITZ_PATH=f"{wt}:{RITZ_ROOT}")
+    ritz_path = f"{wt}:{RITZ_ROOT}" if on_path else str(RITZ_ROOT)
+    env = dict(os.environ, RITZ_PATH=ritz_path)
     if compiler == "ritz0":
         proc = run_ritz0([str(src), "-o", str(out), "--no-runtime"],
                          cwd=wt, env=env, timeout=300)
@@ -214,14 +216,15 @@ def _helper_symbol(compiler: str, wt: Path) -> str:
 def test_private_symbol_is_relative_to_its_checkout(compiler, tmp_path):
     """Two checkouts (a `.git`, as a worktree has) name a file's private fn
     alike, so the store's repository-relative key is enough for them; two
-    plain directories still do not, which is why their path joins the key."""
+    plain directories on no search path still do not, which is why their
+    path joins the key."""
     for name in ("wt1", "wt2", "plain1", "plain2"):
         _worktree(tmp_path / name, TEST_FILE)
     for name in ("wt1", "wt2"):
         (tmp_path / name / ".git").write_text("gitdir: /nowhere\n")
     assert _helper_symbol(compiler, tmp_path / "wt1") == _helper_symbol(compiler, tmp_path / "wt2")
-    assert (_helper_symbol(compiler, tmp_path / "plain1")
-            != _helper_symbol(compiler, tmp_path / "plain2"))
+    assert (_helper_symbol(compiler, tmp_path / "plain1", on_path=False)
+            != _helper_symbol(compiler, tmp_path / "plain2", on_path=False))
 
 
 def _emitted_ir(compiler: str, wt: Path) -> str:
@@ -297,9 +300,39 @@ def test_private_symbol_is_relative_to_its_workspace_root(compiler, tmp_path):
     (tmp_path / "checkout" / ".git").write_text("gitdir: /nowhere\n")
     assert _helper_symbol(compiler, tmp_path / "img") == mangled("lib/a.ritz")
     assert _helper_symbol(compiler, tmp_path / "checkout") == mangled("lib/a.ritz")
-    # Without either marker the absolute path still names the symbol.
-    assert (_helper_symbol(compiler, tmp_path / "plain")
+    # Without either marker or a search-path entry holding it, the absolute
+    # path still names the symbol.
+    assert (_helper_symbol(compiler, tmp_path / "plain", on_path=False)
             != mangled("lib/a.ritz"))
+
+
+# AGAST #5803 (M1.6): ritzlib installed outside any checkout, as the
+# Harland dev box's /share/ritzlib, is found through `-I /share`; the host
+# builds the same plan with `-I <image root>/share`.  The file key named the
+# absolute path, so the two ritz1 binaries differed in `.debug_line` and in
+# the private symbols.  A file under no checkout or package is named below
+# the search-path entry holding it.
+def _install(root: Path) -> Path:
+    """`lib/a.ritz` installed at `root/share`, with no marker above it."""
+    share = root / "share"
+    (share / "lib").mkdir(parents=True)
+    (share / "lib" / "a.ritz").write_text(LIB_A)
+    return share
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_two_install_roots_emit_one_ll(compiler, tmp_path):
+    """One source installed under two roots, each compiled with its own root
+    on RITZ_PATH, emits the same `.ll` and names its private fn below that
+    entry."""
+    irs = [_emitted_ir(compiler, _install(tmp_path / n)) for n in ("host", "guest")]
+    assert irs[0] == irs[1], (
+        f"{compiler}: emitted IR differs between two install roots\n"
+        + "".join(line + "\n" for line in difflib.unified_diff(
+            irs[0].splitlines(), irs[1].splitlines(), "host/a.ll", "guest/a.ll", n=2)))
+    want = "helper__" + hashlib.sha256(b"lib/a.ritz").hexdigest()[:8]
+    assert re.search(rf"^define [^@]*@\"?{want}\b", irs[0], re.M), irs[0]
+    assert str(tmp_path) not in irs[0]
 
 
 def test_file_anchor_names_a_workspace_root_without_git(tmp_path):
@@ -363,7 +396,8 @@ def test_private_symbol_is_named_by_its_package(tmp_path):
         assert _helper_symbol(compiler, root / "pkg1") == mangled("pkg/lib/a.ritz")
         assert _helper_symbol(compiler, root / "pkg2") == mangled("pkg/lib/a.ritz")
         nameless = (root / "nameless" / "lib" / "a.ritz").resolve()
-        assert _helper_symbol(compiler, root / "nameless") == mangled(str(nameless))
+        assert (_helper_symbol(compiler, root / "nameless", on_path=False)
+                == mangled(str(nameless)))
     _each_compiler(tmp_path, check)
 
 
