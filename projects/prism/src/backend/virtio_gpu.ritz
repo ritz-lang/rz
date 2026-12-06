@@ -6,7 +6,9 @@
 # device: TRANSFER_TO_HOST_2D copies it from the backing into the host
 # resource, RESOURCE_FLUSH puts it on the scanout. Opening the device
 # reads scanout 0's mode, creates one B8G8R8X8 resource of that size,
-# attaches the frame as its backing and binds it to scanout 0.
+# attaches the frame as its backing and binds it to scanout 0. When the
+# device raises a display event, virtio_gpu_display_changed reads the new
+# mode and virtio_gpu_resize rebuilds that resource at its size.
 #
 # The queue is a GpuTransport: the virtqueue on Harland, the byte-level
 # device of backend/virtio_gpu_mock.ritz in the host tests.
@@ -18,15 +20,23 @@ import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_new }
 
+import api.display_protocol { DisplayChanged }
 import backend.scanout { Scanout, clamp_i64 }
 import backend.virtio_gpu_wire {
     COMMAND_MAX_BYTES, DISPLAY_INFO_BYTES, PIXEL_BYTES,
-    GpuCommand, GpuFormat, GpuRect, GpuRequest, GpuResponse, MemEntries, MemEntry,
+    DisplayMode, GpuCommand, GpuEvents, GpuFormat, GpuRect, GpuRequest, GpuResponse,
+    MemEntries, MemEntry,
     header_code, read_display_mode,
 }
 
-# The one resource the driver creates. Resource id 0 means "none".
+# The one resource the driver creates.
 const FRAME_RESOURCE: u32 = 1
+# The resource id that names no resource: binding it turns a scanout off.
+const NO_RESOURCE: u32 = 0
+# The widest and tallest mode the driver takes, as QEMU's virtio-gpu
+# caps it. A larger one from the device is refused before any size
+# arithmetic.
+const MAX_MODE_EDGE: u32 = 16384
 # The scanout the frame is shown on.
 const FRAME_SCANOUT: u32 = 0
 
@@ -35,6 +45,9 @@ pub trait GpuTransport
     # Hand the device `cmd` and return once it has written its response
     # into `resp`.
     fn submit(self: @&Self, cmd: [u8], resp: [u8])
+
+    # The events the device raised since the last call, which clears them.
+    fn take_events(self: @&Self) -> GpuEvents
 
 # Memory both the driver and the device reach.
 pub struct DmaRegion
@@ -49,6 +62,7 @@ pub enum GpuError
     Garbled(GpuCommand)     # the response to this command is no virtio-gpu response
     NoDisplay               # scanout 0 is off, or reports an empty mode
     SmallFrame(i64)         # the DMA region holds only this many bytes, too few for the mode
+    ModeTooLarge(GpuRect)   # a mode with an edge past MAX_MODE_EDGE
 
 impl GpuError
     # One line for the console, naming what was refused.
@@ -60,6 +74,8 @@ impl GpuError
             Garbled(command) => format_into(@&out, "no valid response to command {command as u32}")
             NoDisplay => format_into(@&out, "scanout 0 has no display")
             SmallFrame(n) => format_into(@&out, "a frame of {n} bytes is too small for the mode")
+            ModeTooLarge(mode) =>
+                format_into(@&out, "a {mode.width}x{mode.height} mode is too large")
         out
 
 # The frame the compositor paints, and what of it the device has not seen.
@@ -145,36 +161,92 @@ pub fn virtio_gpu_open<T: GpuTransport>(dev: @&T, frame: DmaRegion) -> Result<Vi
         cmd: vec_zeroed<u8>(COMMAND_MAX_BYTES),
         resp: vec_zeroed<u8>(DISPLAY_INFO_BYTES),
     }
-    gpu_call(dev, @&gpu, GpuRequest.GetDisplayInfo, GpuResponse.OkDisplayInfo)?
-    let mode = match read_display_mode(span_from_vec(@gpu.resp), FRAME_SCANOUT as i64)
+    let mode: GpuRect = scanout_mode(dev, @&gpu)?
+    bind_frame(dev, @&gpu, frame, mode)?
+    gpu.dirty = None
+    Ok(gpu)
+
+# The new size of scanout 0 when the device raised a display event and the
+# mode it reports differs from the frame's; None when it raised none or the
+# size is the same. A display that went away is GpuError.NoDisplay.
+pub fn virtio_gpu_display_changed<T: GpuTransport>(
+    dev: @&T, gpu: @&VirtioGpu
+) -> Result<Option<DisplayChanged>, GpuError>
+    if not dev.take_events().display()
+        return Ok(None)
+    let mode: GpuRect = scanout_mode(dev, gpu)?
+    if mode.width as i64 == gpu.width and mode.height as i64 == gpu.height
+        return Ok(None)
+    Ok(Some(DisplayChanged.new(mode.width, mode.height)))
+
+# Rebuild scanout 0 at `change`'s size over `frame`, the caller's new back
+# buffer: the old resource is unbound, detached and released, a new one is
+# created, backed by `frame` and bound, and the whole of it is dirty so the
+# next present sends every pixel. A frame too small for the size
+# (GpuError.SmallFrame) or a size too large (GpuError.ModeTooLarge) leaves
+# the device as it was.
+pub fn virtio_gpu_resize<T: GpuTransport>(
+    dev: @&T, gpu: @&VirtioGpu, frame: DmaRegion, change: DisplayChanged
+) -> Result<(), GpuError>
+    let mode: GpuRect = GpuRect.new(0, 0, change.width(), change.height())
+    check_frame(frame, mode)?
+    gpu_call(dev, gpu, GpuRequest.SetScanout {
+        rect: GpuRect.new(0, 0, 0, 0), scanout: FRAME_SCANOUT, resource: NO_RESOURCE,
+    }, GpuResponse.OkNodata)?
+    gpu_call(dev, gpu, GpuRequest.DetachBacking(FRAME_RESOURCE), GpuResponse.OkNodata)?
+    gpu_call(dev, gpu, GpuRequest.ResourceUnref(FRAME_RESOURCE), GpuResponse.OkNodata)?
+    bind_frame(dev, gpu, frame, mode)
+
+# Scanout 0's size as the device reports it, at the origin; an off or
+# empty mode is GpuError.NoDisplay.
+fn scanout_mode<T: GpuTransport>(dev: @&T, gpu: @&VirtioGpu) -> Result<GpuRect, GpuError>
+    gpu_call(dev, gpu, GpuRequest.GetDisplayInfo, GpuResponse.OkDisplayInfo)?
+    let mode: DisplayMode = match read_display_mode(span_from_vec(@gpu.resp), FRAME_SCANOUT as i64)
         Some(m) => m
         None => return Err(GpuError.Garbled(GpuCommand.GetDisplayInfo))
     if not mode.enabled or mode.rect.is_empty()
         return Err(GpuError.NoDisplay)
-    let width: i64 = mode.rect.width as i64
-    let height: i64 = mode.rect.height as i64
-    let size: i64 = width * height * PIXEL_BYTES
+    Ok(GpuRect.new(0, 0, mode.rect.width, mode.rect.height))
+
+# GpuError.ModeTooLarge for a mode past MAX_MODE_EDGE, GpuError.SmallFrame
+# when `frame` holds fewer bytes than `mode` needs.
+fn check_frame(frame: DmaRegion, mode: GpuRect) -> Result<(), GpuError>
+    if mode.width > MAX_MODE_EDGE or mode.height > MAX_MODE_EDGE
+        return Err(GpuError.ModeTooLarge(mode))
+    let size: i64 = (mode.width as i64) * (mode.height as i64) * PIXEL_BYTES
     if frame.bytes.len() < size
         return Err(GpuError.SmallFrame(frame.bytes.len()))
-    gpu.width = width
-    gpu.height = height
-    let full: GpuRect = GpuRect.new(0, 0, mode.rect.width, mode.rect.height)
-    gpu_call(dev, @&gpu, GpuRequest.ResourceCreate2d {
+    Ok(())
+
+# Make `frame` the `mode`-sized picture on scanout 0: create the resource,
+# attach the frame as its backing and bind it. The whole frame is dirty.
+fn bind_frame<T: GpuTransport>(
+    dev: @&T, gpu: @&VirtioGpu, frame: DmaRegion, mode: GpuRect
+) -> Result<(), GpuError>
+    check_frame(frame, mode)?
+    let width: i64 = mode.width as i64
+    let height: i64 = mode.height as i64
+    let size: i64 = width * height * PIXEL_BYTES
+    gpu_call(dev, gpu, GpuRequest.ResourceCreate2d {
         resource: FRAME_RESOURCE,
         format: GpuFormat.B8G8R8X8 as u32,
-        width: mode.rect.width,
-        height: mode.rect.height,
+        width: mode.width,
+        height: mode.height,
     }, GpuResponse.OkNodata)?
     var run_bytes: Vec<u8> = vec_new<u8>()
     var runs: Vec<MemEntry> = vec_zeroed<MemEntry>(1)
     runs.set(0, MemEntry { addr: frame.phys, length: size as u32 })
     let entries: MemEntries = MemEntries.write(@&run_bytes, span_from_vec(@runs))
     let attach = GpuRequest.AttachBacking { resource: FRAME_RESOURCE, entries: entries }
-    gpu_call(dev, @&gpu, attach, GpuResponse.OkNodata)?
-    gpu_call(dev, @&gpu, GpuRequest.SetScanout {
-        rect: full, scanout: FRAME_SCANOUT, resource: FRAME_RESOURCE,
+    gpu_call(dev, gpu, attach, GpuResponse.OkNodata)?
+    gpu_call(dev, gpu, GpuRequest.SetScanout {
+        rect: mode, scanout: FRAME_SCANOUT, resource: FRAME_RESOURCE,
     }, GpuResponse.OkNodata)?
-    Ok(gpu)
+    gpu.frame = frame
+    gpu.width = width
+    gpu.height = height
+    gpu.dirty = Some(rect_of(0, 0, width, height))
+    Ok(())
 
 # Show what was painted since the last present: transfer the dirty
 # rectangle into the host resource, then flush it to the scanout. Sends

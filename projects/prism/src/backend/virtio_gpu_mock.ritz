@@ -7,7 +7,9 @@
 # copying backing into a resource, SET_SCANOUT binding one to scanout 0,
 # RESOURCE_FLUSH putting a rectangle of it on the screen. A test drives a
 # frame through it and reads back the screen's bytes, which hold only what
-# was transferred and then flushed.
+# was transferred and then flushed. `change_display` plugs in a display of
+# another size and raises VIRTIO_GPU_EVENT_DISPLAY, as a host window resize
+# does on QEMU.
 
 import ritzlib.endian { endian_read_u32_le }
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
@@ -17,7 +19,8 @@ import ritzlib.span { span_from_vec }
 import backend.virtio_gpu { DmaRegion, GpuTransport }
 import backend.virtio_gpu_wire {
     DISPLAY_INFO_BYTES, HEADER_BYTES, PIXEL_BYTES,
-    DisplayMode, GpuCommand, GpuFormat, GpuRect, GpuRequest, GpuResponse, MemEntries, MemEntry,
+    DisplayMode, GpuCommand, GpuEvents, GpuFormat, GpuRect, GpuRequest, GpuResponse,
+    MemEntries, MemEntry,
     write_display_info, write_header,
 }
 
@@ -50,6 +53,7 @@ pub struct MockGpu
     log: Vec<GpuCommand>        # each command it decoded, in order
     last_transfer: Option<GpuRect>
     last_flush: Option<GpuRect>
+    events: GpuEvents           # raised and not yet taken by the driver
 
 impl MockGpu
     # A device whose scanout 0 is a width-by-height display, black until
@@ -64,11 +68,19 @@ impl MockGpu
             log: vec_new<GpuCommand>(),
             last_transfer: None,
             last_flush: None,
+            events: GpuEvents.none(),
         }
 
     # A device with no display attached: scanout 0 is reported off.
     pub fn without_display(ram: DmaRegion) -> MockGpu
         MockGpu.new(0, 0, ram)
+
+    # Scanout 0 becomes a width-by-height display, black, and the device
+    # raises a display event. A zero size unplugs it.
+    pub fn change_display(self: @&MockGpu, width: u32, height: u32)
+        self.mode = GpuRect.new(0, 0, width, height)
+        self.screen = vec_zeroed<u8>((width as i64) * (height as i64) * PIXEL_BYTES)
+        self.events = self.events.with_display()
 
     # The bytes on screen, row after row, as the resource's format laid them.
     pub fn screen(self: @MockGpu) -> [u8]
@@ -279,6 +291,13 @@ impl GpuTransport for MockGpu
                 self.log.push(req.command())
                 self.execute(req, resp)
             None => write_header(resp, GpuResponse.ErrUnspec as u32)
+
+    # The raised events; taking them clears them, as the driver's write of
+    # events_clear does.
+    fn take_events(self: @&MockGpu) -> GpuEvents
+        let raised: GpuEvents = self.events
+        self.events = GpuEvents.none()
+        raised
 
 # The bytes the runs of a backing add up to.
 fn backing_bytes(runs: @Vec<MemEntry>) -> i64
