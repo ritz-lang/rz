@@ -60,7 +60,8 @@ import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import mm.vmm { vmm_switch_pml4, vmm_get_current_pml4, vmm_load_kernel_pml4 }
 import arch.x86_64.gdt { gdt_set_kernel_stack_cpu }
 import arch.x86_64.percpu { cpu_index, cpu_stack_top, CPU_IDLE }
-import arch.x86_64.cpu_map { MAX_CPUS }
+import arch.x86_64.cpu_map { MAX_CPUS, cpu_map_mark_cpu_started }
+import proc.cputime { cputime_join, cputime_enter_idle, cputime_leave_idle }
 import sync.idle { cpu_idle_begin, cpu_idle_cancel, cpu_idle_sleep }
 import sync.mbox { MboxMsg, MBOX_FORWARD, MBOX_RETURN, mbox_msg, mbox_post, mbox_has_work, mbox_drain }
 import arch.x86_64.apic { lapic_timer_start, lapic_timer_stop, lapic_tick_advance, lapic_watchdog_expired, lapic_local_tick_start, lapic_local_tick_stop }
@@ -177,8 +178,11 @@ fn sched_switch_to(next: i32)
         save_at = @(*proc_at(prev)).ksp
     if next < 0
         proc_set_current(-1)
+        cputime_enter_idle(cpu, rdtsc())
         sched_switch(save_at, sched_idle_ksp[cpu])
         return
+    if prev < 0
+        cputime_leave_idle(cpu, rdtsc())
     let p: *Proc = proc_at(next)
     proc_set_current(next)
     if p.pml4 != vmm_get_current_pml4()
@@ -316,6 +320,7 @@ pub fn sched_ap_enter()
     disable_interrupts()
     let cpu: i32 = cpu_index()
     sched_make_idle(cpu)
+    cputime_enter_idle(cpu, rdtsc())
     var left: u64 = 0
     sched_switch(@left, sched_idle_ksp[cpu])
 
@@ -368,9 +373,11 @@ fn sched_make_idle(cpu: i32)
     *(sw + SWITCH_RET) = sched_idle_main as u64
     sched_idle_ksp[cpu] = sw as u64
     sched_idle_made[cpu] = true
+    cputime_join(cpu, rdtsc())
 
 # init (the running process, slot `slot`) is about to enter ring 3: it runs
-# on its own kernel stack, and the periodic tick starts. Idempotent: once
+# on its own kernel stack, the periodic tick starts and the CPU reads as
+# started in /sys/cpu/<n>/started. Idempotent: once
 # the scheduler runs, a second call changes nothing (RING1_DRIVER.md §9:
 # pid 1 may start it before run_init does).
 pub fn sched_start(slot: i32)
@@ -381,6 +388,7 @@ pub fn sched_start(slot: i32)
     sched_use_kstack(slot)
     lapic_timer_start(SCHED_HZ)
     sched_running[cpu] = true
+    cpu_map_mark_cpu_started(cpu)
 
 # The periodic tick drives preemption on this CPU: sched_start ran and
 # sched_stop has not undone it.

@@ -31,9 +31,11 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/proc/<pid>/cpu` | File | ProcCpu | the APIC ID of the CPU it last ran on |
 | `/sys/cpu` | Dir | Dir | one directory per CPU, plus count |
 | `/sys/cpu/count` | File | CpuCount | the CPUs the MADT recorded |
-| `/sys/cpu/<n>` | Dir | Dir | a CPU's files: apic_id, started |
+| `/sys/cpu/<n>` | Dir | Dir | a CPU's files: apic_id, started, busy_ns, idle_ns |
 | `/sys/cpu/<n>/apic_id` | File | CpuApicId | that CPU's Local APIC ID |
-| `/sys/cpu/<n>/started` | File | CpuStarted | 1 once the AP has started, else 0 |
+| `/sys/cpu/<n>/started` | File | CpuStarted | 1 once the CPU has started, else 0 |
+| `/sys/cpu/<n>/busy_ns` | File | CpuBusyNs | ns busy since the CPU joined the scheduler |
+| `/sys/cpu/<n>/idle_ns` | File | CpuIdleNs | ns idle since the CPU joined the scheduler |
 | `/sys/mem` | Dir | Dir | the memory counters |
 | `/sys/mem/free_pages` | File | MemFreePages | pages free now |
 | `/sys/mem/total_pages` | File | MemTotalPages | pages the allocator manages |
