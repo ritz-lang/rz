@@ -116,12 +116,19 @@ class TempPlace(ValueError):
         self.call = call
 
 
+# A value with no place of its own: a call's result, or the payload `?`
+# unwraps from one (`mk()?`). A store into it is lost, and `@` of it lives
+# only as long as the call it is lent to (LANGUAGE_SPEC §13).
+TEMP_ROOTS = (rast.Call, rast.MethodCall, rast.TryOp)
+
+
 def temp_root(expr: rast.Expr) -> Optional[rast.Expr]:
-    """The call at the root of `expr`'s field / index chain (`mk()` of
-    `mk().n[1].x`, or `expr` itself), if there is one. Not through `*`."""
+    """The temporary at the root of `expr`'s field / index chain (`mk()`
+    of `mk().n[1].x`, `mk()?` of `mk()?.x`, or `expr` itself), if there is
+    one. Not through `*`."""
     while isinstance(expr, (rast.Field, rast.Index)):
         expr = expr.expr
-    return expr if isinstance(expr, (rast.Call, rast.MethodCall)) else None
+    return expr if isinstance(expr, TEMP_ROOTS) else None
 
 
 def _render_lent(expr: rast.Expr) -> str:
@@ -11510,8 +11517,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
             base = self._emit_expr(expr.expr)
             index = index_of()
-            if isinstance(base.type, ir.ArrayType) and isinstance(
-                    expr.expr, (rast.Call, rast.MethodCall)):
+            if isinstance(base.type, ir.ArrayType) and isinstance(expr.expr, TEMP_ROOTS):
                 # `mka()[1]`, an array returned by value: a read spills it,
                 # as `mk().n[1]` does (AGAST #3234); a store or `@` is into a
                 # temporary, as for a field of one (#2518, #3050).
@@ -11560,7 +11566,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 finally:
                     self._index_use = None
                 return self._field_addr(root, expr.field, 1)
-            if not rvalue_root and isinstance(expr.expr, (rast.Call, rast.MethodCall)):
+            if not rvalue_root and isinstance(expr.expr, TEMP_ROOTS):
                 # AGAST #2879: a field of a `*S` call's result is a place,
                 # `sp(@s).arr[2] = 5`: the call yields the struct's address.
                 # A struct returned by value has none to store into (#2518).
@@ -11572,9 +11578,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 return self._field_addr(base, expr.field, 1)
             return self._field_addr(self._emit_lvalue_addr(expr.expr, rvalue_root),
                                     expr.field, 1)
-        elif rvalue_root and isinstance(expr, (rast.Call, rast.MethodCall)):
+        elif rvalue_root and isinstance(expr, TEMP_ROOTS):
             return self._spill_call_root(expr)
-        elif isinstance(expr, (rast.Call, rast.MethodCall)):
+        elif isinstance(expr, TEMP_ROOTS):
             # A call's value: a store into it is lost, and an `@` of it
             # outlives it unless it's lent to a call (AGAST #2518, #3050).
             if not self._lending_temp:
@@ -12296,7 +12302,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         outer = self._lending_temp
         self._lending_temp = getattr(expr, 'lent_arg', False)
         try:
-            if isinstance(expr.operand, (rast.Call, rast.MethodCall)):
+            if isinstance(expr.operand, TEMP_ROOTS):
                 val = self._emit_expr(expr.operand)
                 if isinstance(val.type, ir.PointerType):
                     return val      # as before: `@` of a pointer call is it
@@ -12382,9 +12388,17 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     raise EmitError(array_rules.NOT_A_POINTER, expr.operand.span)  # AGAST #2885
                 return ptr
             else:
-                # For more complex expressions, emit the value (might be a pointer already)
+                # Any other operand is a value: a pointer is its own address,
+                # an array literal's `[N]T` is built in a slot (`f(@[x])`),
+                # and anything else (`@(a + 1)`, `@S { .. }`) has none.
                 operand = self._emit_expr(expr.operand)
-                return operand
+                if isinstance(operand.type, ir.PointerType):
+                    return operand
+                if isinstance(expr.operand, rast.ArrayLit):
+                    slot = self._alloca_in_entry_block(operand.type, "array.lit")
+                    self.builder.store(operand, slot)
+                    return slot
+                raise EmitError(ref_rules.ADDR_OF_VALUE, expr.span)
 
         operand = self._emit_expr(expr.operand)
 

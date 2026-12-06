@@ -809,6 +809,8 @@ class MoveWalk:
             self._restore(snap)
         else:
             self._check_unwritten_drop(None, expr.span)
+        # The payload nobody takes is a temporary, as a call's value is.
+        self._mark_temporary(expr, is_move_context)
 
     def _expr_cast(self, expr: rast.Cast, is_move_context: bool) -> None:
         # `v as T` hands its operand's value on: it moves wherever the

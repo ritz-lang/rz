@@ -18,6 +18,9 @@ Aaron's ruling (#2518, LARB review 4 "The three settled answers"):
   drop counts are in test_ownership_free_count.py (`lent_temp_*`).
 - A call returning `*R` yields a real place: `mkp().x = 1` and `@mkp().x`
   store and point into the struct it points at (test_store_through_call_pointer.py).
+- The payload `?` unwraps from a call is a temporary too (AGAST #5997):
+  ritz0 passed `@mkr()?` as the struct value where the callee wanted its
+  address, an IR type mismatch, and ritz1 said "cannot take address".
 
 Each run program returns 0, or the number of the first check that failed.
 """
@@ -133,6 +136,12 @@ fn mra() -> [2]R
 enum K
     U
     V(i32)
+
+enum Fail
+    Never
+
+fn mkr() -> Result<R, Fail>
+    Ok(mk())
 
 impl K
     fn tag(self: @K) -> i32
@@ -251,8 +260,82 @@ RUNS = {
 _CALLS = {"arg_method_temp": 1, "arg_nested": 2, "arg_in_let": 2}
 
 
+def _try_prog(body: str, calls: int = 1) -> str:
+    """`body` in a `-> Result<i32, Fail>` fn, so it can use `?`: its line 1
+    is _FIRST, as _prog's is. It returns `Ok(n)` for failed check n."""
+    lines = "".join("    " + line + "\n" for line in body.splitlines())
+    return (PRELUDE + "fn row() -> Result<i32, Fail>\n" + lines + "    Ok(0)\n\n"
+            "pub fn main() -> i32\n    let n: i32 = match row()\n        Ok(v) => v\n"
+            "        Err(_) => 8\n    if n != 0\n        return n\n"
+            f"    if calls != {calls}\n        return 9\n    return 0\n")
+
+
+# `@` of `mkr()?`, and stores into it, as of `mk()` (#5997).
+TRY_REFUSED = {
+    "try_addr_let": ("let p: @R = ^@mkr()?\nif p.x != 1\n    return Ok(1)", ref_rules.ADDR_OF_TEMP),
+    "try_addr_elem_let": ("let p: *i32 = ^@mkr()?.n[1]\nif *p != 20\n    return Ok(1)",
+                          ref_rules.ADDR_OF_TEMP),
+    "try_store_field": ("^mkr()?.x = 1", ref_rules.STORE_INTO_TEMP),
+}
+
+# `@` of a value that is no call's temporary has nothing to point at. ritz0
+# handed the value itself to the callee as its address, an IR type mismatch
+# (#5997); ritz1 refuses it as "cannot take address".
+NO_PLACE = {
+    "no_place_arith": "if at(^@(calls + 1)) != 1\n    return 1",
+    "no_place_if_value": "if look(^@(if calls == 0 then mk() else mk())) != 1\n    return 1",
+}
+_NO_PLACE_WORDS = {"ritz0": ref_rules.ADDR_OF_VALUE}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("name", sorted(NO_PLACE))
+def test_at_of_a_value_with_no_place_is_refused(compile_with, name, compiler):
+    body, where = _located(NO_PLACE[name])
+    comp, ll, _ = compile_with(compiler, name, _prog(body, 0))
+    out = comp.stdout + comp.stderr
+    assert comp.returncode != 0 and not ll.exists(), f"{compiler} took {name}:\n{out[-1500:]}"
+    assert "Traceback" not in out, out[-2000:]
+    assert _NO_PLACE_WORDS.get(compiler, "cannot take address") in out, out[-1500:]
+    assert f"main.ritz:{where}:" in out, f"wanted {where}:\n{out[-1500:]}"
+
+
+TRY_RUNS = {
+    "try_arg_whole": "if look(@mkr()?) != 1\n    return Ok(1)",
+    "try_arg_mut": "if poke(@&mkr()?) != 6\n    return Ok(1)",
+    "try_arg_field": "if at(@mkr()?.x) != 1\n    return Ok(1)",
+    "try_arg_elem": "if at(@mkr()?.n[1]) != 20\n    return Ok(1)",
+    "try_arg_of_method": "var s = Sink { k: 100 }\nif s.see(@mkr()?) != 101\n    return Ok(1)",
+    # The ticket's shape: an `if` expression with a `?` in each arm.
+    "try_arg_in_if_arms": "let v: i32 = if calls == 0 then look(@mkr()?) else two(@mkr()?, 3)\n"
+                          "if v != 1\n    return Ok(1)",
+}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("name", sorted(TRY_REFUSED))
+def test_a_store_or_lasting_at_into_a_try_payload_is_refused(compile_with, name, compiler):
+    marked, message = TRY_REFUSED[name]
+    body, where = _located(marked)
+    comp, ll, _ = compile_with(compiler, name, _try_prog(body))
+    out = comp.stdout + comp.stderr
+    assert comp.returncode != 0 and not ll.exists(), f"{compiler} took {name}:\n{out[-1500:]}"
+    assert "Traceback" not in out, out[-2000:]
+    assert message in out, out[-1500:]
+    assert f"main.ritz:{where}:" in out, f"wanted {where}:\n{out[-1500:]}"
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize("name", sorted(RUNS))
 def test_a_read_or_an_argument_of_a_calls_temporary_runs(run_with, name, compiler):
     assert run_with(compiler, name, _prog(RUNS[name], _CALLS.get(name, 1))) == 0
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("name", sorted(TRY_RUNS))
+def test_a_try_payload_lent_to_a_call_runs(run_with, name, compiler):
+    assert run_with(compiler, name, _try_prog(TRY_RUNS[name])) == 0

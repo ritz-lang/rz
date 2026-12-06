@@ -247,6 +247,50 @@ fn main() -> i32
     (e.grab() + e.grab_through()) as i32
 """
 
+# AGAST #5997: `@f()?` lent to a call, in a generic instantiated from
+# another module.  ritz0 passed the payload where `width` wants its address
+# (clang: `%Chunk* != %Chunk`); ritz1 said "cannot take address".
+FMT_TRY_LENT = """\
+pub trait Src
+    fn size(self: @Self) -> i64
+
+pub struct Chunk
+    at: i64
+
+pub enum Fail
+    Short
+
+fn chunk_of<S: Src>(s: @&S) -> Result<Chunk, Fail>
+    if s.size() < 1
+        return Err(Fail.Short)
+    Ok(Chunk { at: s.size() })
+
+fn width(c: @Chunk) -> Result<i64, Fail>
+    Ok(c.at * 10)
+
+pub fn read<S: Src>(s: @&S, wide: bool) -> Result<i64, Fail>
+    let w: i64 = if wide then width(@chunk_of(s)?)? else width(@chunk_of(s)?)? + 1
+    Ok(w)
+"""
+
+MAIN_TRY_LENT = """\
+import fmt
+
+struct Mem
+    n: i64
+
+impl Src for Mem
+    fn size(self: @Mem) -> i64
+        self.n
+
+pub fn main() -> i32
+    var m = Mem { n: 4 }
+    match read(@&m, false)
+        Ok(n) => n as i32
+        Err(_) => 99
+"""
+
+
 CASES = {
     "two_file_repro": ({"main.ritz": MAIN_SQ, "shape.ritz": SHAPE_SQ}, 9),
     "every_return_shape": ({"main.ritz": MAIN_ALL, "shape.ritz": SHAPE_ALL}, None),
@@ -254,6 +298,8 @@ CASES = {
     "ritzlib_socket": ({"main.ritz": MAIN_SOCKET}, None),
     "cross_module_field_method_local": (
         {"main.ritz": MAIN_FIELD_METHOD, "store.ritz": STORE_WITH_FIELD_METHOD}, 7),
+    "cross_module_generic_lends_try_payload": (
+        {"main.ritz": MAIN_TRY_LENT, "fmt.ritz": FMT_TRY_LENT}, 41),
 }
 
 
