@@ -1,0 +1,209 @@
+# playlist: the tracks, the order they play in, and what follows the last.
+#
+# Tracks are named by their index in the list. `order` holds every index
+# once, in play order: the list's own order, or a seeded shuffle of it.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.rand { Rng, SplitMix64 }
+import ritzlib.result { Result }
+
+import jamz.track { Track }
+
+# What plays after a track ends.
+pub enum RepeatMode
+    Off                         # the next one in order; nothing after the last
+    One                         # the same track again
+    All                         # the next one in order; the first after the last
+
+# Which way to move through the order.
+pub enum Step
+    Ended                       # the current track played to its end
+    Forward                     # the listener skipped ahead
+    Back                        # the listener went back
+
+# Why a playlist edit was refused.
+pub enum PlaylistError
+    NoSuchTrack(i64)            # the index, which is not in the list
+
+# Tracks in a play order, with a current one whenever the list is not empty.
+pub struct Playlist
+    tracks: Vec<Track>
+    order: Vec<i64>
+    current: Option<i64>        # the track playing, or the one Play starts
+    repeat: RepeatMode
+    shuffled: bool
+
+impl Playlist
+    # An empty list, in list order, repeating nothing.
+    pub fn new() -> Playlist
+        Playlist {
+            tracks: vec_new<Track>(),
+            order: vec_new<i64>(),
+            current: None,
+            repeat: RepeatMode.Off,
+            shuffled: false,
+        }
+
+    # How many tracks the list holds.
+    pub fn len(self: @Playlist) -> i64
+        self.tracks.len
+
+    # The track at `index`, or None past the end.
+    pub fn track(self: @Playlist, index: i64) -> Option<@Track>
+        if index < 0 or index >= self.tracks.len
+            return None
+        Some(@self.tracks[index])
+
+    # The track playing, or the one Play starts; None for an empty list.
+    pub fn current(self: @Playlist) -> Option<i64>
+        self.current
+
+    # What plays after a track ends.
+    pub fn repeat(self: @Playlist) -> RepeatMode
+        self.repeat
+
+    # Choose what plays after a track ends.
+    pub fn set_repeat(self: @&Playlist, mode: RepeatMode)
+        self.repeat = mode
+
+    # Append `track`, last in play order too; its index. The first track
+    # added becomes the current one.
+    pub fn add(self: @&Playlist, track: Track) -> i64
+        let index: i64 = self.tracks.len
+        self.tracks.push(track)
+        self.order.push(index)
+        if self.current.is_none()
+            self.current = Some(index)
+        index
+
+    # Take the track at `index` out of the list and give it back. When it
+    # was the current one, the track after it in play order is current now,
+    # or the first when it was the last.
+    pub fn remove(self: @&Playlist, index: i64) -> Result<Track, PlaylistError>
+        if index < 0 or index >= self.tracks.len
+            return Err(PlaylistError.NoSuchTrack(index))
+        let at: i64 = self.order_position(index)
+        self.order.remove_at(at)
+        for i in 0..self.order.len
+            if self.order[i] > index
+                self.order[i] = self.order[i] - 1
+        self.current = match self.current
+            Some(c) => self.current_after_removal(c, index, at)
+            None => None
+        Ok(self.tracks.remove(index))
+
+    # Move the track at `from` so it sits at `to`, shifting the ones between.
+    # The current track stays current, wherever it moved to.
+    pub fn move_track(self: @&Playlist, from: i64, to: i64) -> Result<(), PlaylistError>
+        if from < 0 or from >= self.tracks.len
+            return Err(PlaylistError.NoSuchTrack(from))
+        if to < 0 or to >= self.tracks.len
+            return Err(PlaylistError.NoSuchTrack(to))
+        let moving: Track = self.tracks.remove(from)
+        self.tracks.insert(to, moving)
+        if self.shuffled
+            for i in 0..self.order.len
+                self.order[i] = index_after_move(self.order[i], from, to)
+        self.current = match self.current
+            Some(c) => Some(index_after_move(c, from, to))
+            None => None
+        Ok(())
+
+    # Make the track at `index` current.
+    pub fn select(self: @&Playlist, index: i64) -> Result<(), PlaylistError>
+        if index < 0 or index >= self.tracks.len
+            return Err(PlaylistError.NoSuchTrack(index))
+        self.current = Some(index)
+        Ok(())
+
+    # Play in an order drawn from `seed`: the same seed gives the same
+    # order. The current track leads it, so a cycle through the order plays
+    # every track once, starting with the one playing.
+    pub fn shuffle(self: @&Playlist, seed: u64)
+        var rng = SplitMix64.new(seed)
+        var i: i64 = self.order.len - 1
+        while i > 0
+            let j: i64 = rng.range(0, (i + 1) as u64) as i64
+            self.order.swap(i, j)
+            i -= 1
+        match self.current
+            Some(c) => self.order.swap(0, self.order_position(c))
+            None => pass
+        self.shuffled = true
+
+    # Play in list order again.
+    pub fn unshuffle(self: @&Playlist)
+        for i in 0..self.order.len
+            self.order[i] = i
+        self.shuffled = false
+
+    # True while the order is a shuffle.
+    pub fn is_shuffled(self: @Playlist) -> bool
+        self.shuffled
+
+    # The track a `step` from the current one would land on, or None when
+    # there is none: past either end with repeat off, or an empty list.
+    # Ended honours RepeatMode.One; the listener's Forward and Back move on
+    # whatever the mode, wrapping only under All.
+    pub fn peek(self: @Playlist, step: Step) -> Option<i64>
+        let c: i64 = match self.current
+            Some(c) => c
+            None => return None
+        let wraps: bool = match self.repeat
+            All => true
+            Off | One => false
+        let at: i64 = self.order_position(c)
+        match step
+            Ended =>
+                match self.repeat
+                    One => Some(c)
+                    Off | All => self.order_after(at, wraps)
+            Forward => self.order_after(at, wraps)
+            Back => self.order_before(at, wraps)
+
+    # Move a `step` and make that track current; it, or None (and nothing
+    # moves) when `peek` has nothing.
+    pub fn advance(self: @&Playlist, step: Step) -> Option<i64>
+        let next: Option<i64> = self.peek(step)
+        match next
+            Some(n) => self.current = Some(n)
+            None => pass
+        next
+
+    fn order_before(self: @Playlist, at: i64, wraps: bool) -> Option<i64>
+        if at > 0
+            return Some(self.order[at - 1])
+        if wraps then Some(self.order[self.order.len - 1]) else None
+
+    fn order_after(self: @Playlist, at: i64, wraps: bool) -> Option<i64>
+        if at + 1 < self.order.len
+            return Some(self.order[at + 1])
+        if wraps then Some(self.order[0]) else None
+
+    # Where track `index` sits in the play order. Every index is in it.
+    fn order_position(self: @Playlist, index: i64) -> i64
+        for i in 0..self.order.len
+            if self.order[i] == index
+                return i
+        self.order.len
+
+    # The current track once `removed`, which sat at `at` in the order, is
+    # gone: renumbered, or the one that took its place in the order.
+    fn current_after_removal(self: @Playlist, c: i64, removed: i64, at: i64) -> Option<i64>
+        if c < removed
+            return Some(c)
+        if c > removed
+            return Some(c - 1)
+        if at < self.order.len
+            return Some(self.order[at])
+        if self.order.len > 0 then Some(self.order[0]) else None
+
+# Where a track's index goes when the track at `from` moves to `to`.
+fn index_after_move(index: i64, from: i64, to: i64) -> i64
+    if index == from
+        return to
+    if from < to and index > from and index <= to
+        return index - 1
+    if to < from and index >= to and index < from
+        return index + 1
+    index

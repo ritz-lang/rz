@@ -1,0 +1,306 @@
+# Tests for jamz.deck: the pump from a track source to a PcmSink.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import jamz.deck { Deck, DeckError, Pumped }
+import jamz.player { Effect, Msg, Player }
+import jamz.playlist { RepeatMode }
+import jamz.sink { FakeSink, SinkError }
+import jamz.source { SourceError }
+import jamz.track { Track }
+import jamz.transport { PlayState }
+import test.support.ramp { Ramp, RampShelf, ramp_left }
+
+# The deck every test drives: ramps from a shelf into a fake sink.
+type RampDeck = Deck<Ramp, RampShelf, FakeSink>
+
+const BLOCK_FRAMES: i64 = 64
+# More pumps than any test's audio needs: a stuck pump fails, not hangs.
+const MAX_PUMPS: i64 = 1000
+
+const A_FIRST: i64 = 1000
+const A_FRAMES: i64 = 250
+const B_FIRST: i64 = 5000
+const B_FRAMES: i64 = 130
+
+# A player with tracks "a" and "b" queued, and a shelf holding their ramps.
+fn two_tracks(player: @&Player) -> RampShelf
+    var shelf = RampShelf.new()
+    shelf.put("a", A_FIRST, A_FRAMES)
+    shelf.put("b", B_FIRST, B_FRAMES)
+    player.add(Track.new("a", None))
+    player.add(Track.new("b", None))
+    shelf
+
+# Tell the deck `msg`; the test fails on a DeckError.
+[[test_helper]]
+fn send(deck: @&RampDeck, player: @&Player, msg: Msg)
+    match deck.send(player, msg)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the deck carries out the message"
+
+# One pump; the frames the sink took, or -1 for Idle. Fails on a DeckError.
+[[test_helper]]
+fn pump_once(deck: @&RampDeck, player: @&Player) -> i64
+    match deck.pump(player)
+        Ok(p) =>
+            match p
+                Wrote(frames) => frames
+                Idle => -1
+        Err(_) =>
+            assert false, "the pump runs"
+            0
+
+# Pump until the deck goes idle; how many pumps wrote.
+[[test_helper]]
+fn pump_dry(deck: @&RampDeck, player: @&Player) -> i64
+    for n in 0..MAX_PUMPS
+        if pump_once(deck, player) < 0
+            return n
+    assert false, "the deck goes idle"
+    MAX_PUMPS
+
+[[test]]
+fn test_deck_joins_two_tracks_sample_exact() -> i32
+    var player = Player.new()
+    let shelf = two_tracks(@&player)
+    var deck: RampDeck = Deck.new(shelf, FakeSink.new(), BLOCK_FRAMES)
+    send(@&deck, @&player, Msg.Play)
+    pump_dry(@&deck, @&player)
+    let got = deck.sink().samples()
+    assert got.len == (A_FRAMES + B_FRAMES) * 2, "every frame of both, nothing between"
+    for f in 0..A_FRAMES
+        assert got[f * 2] == ramp_left(A_FIRST, f), "track a, in order"
+        assert got[f * 2 + 1] == 0 - ramp_left(A_FIRST, f), "track a's right channel"
+    for f in 0..B_FRAMES
+        assert got[(A_FRAMES + f) * 2] == ramp_left(B_FIRST, f), "track b straight after a"
+    assert player.transport.state == PlayState.Stopped, "the playlist ran out"
+    0
+
+[[test]]
+fn test_deck_crosses_tracks_inside_one_block() -> i32
+    var player = Player.new()
+    let shelf = two_tracks(@&player)
+    var deck: RampDeck = Deck.new(shelf, FakeSink.new(), BLOCK_FRAMES)
+    send(@&deck, @&player, Msg.Play)
+    let blocks_in_a: i64 = A_FRAMES / BLOCK_FRAMES
+    for _i in 0..blocks_in_a
+        assert pump_once(@&deck, @&player) == BLOCK_FRAMES, "whole blocks of a"
+    assert pump_once(@&deck, @&player) == BLOCK_FRAMES, "a's tail and b's head make one full block"
+    assert player.playlist.current().unwrap_or(-1) == 1, "b is current"
+    assert player.transport.duration == B_FRAMES, "b's duration"
+    let a_tail: i64 = A_FRAMES - blocks_in_a * BLOCK_FRAMES
+    assert player.transport.position == BLOCK_FRAMES - a_tail, "b's frames so far"
+    0
+
+[[test]]
+fn test_deck_seek_lands_within_one_block() -> i32
+    var shelf = RampShelf.new()
+    shelf.put("long", 0, 10000)
+    var player = Player.new()
+    player.add(Track.new("long", None))
+    var deck: RampDeck = Deck.new(shelf, FakeSink.new(), BLOCK_FRAMES)
+    send(@&deck, @&player, Msg.Play)
+    pump_once(@&deck, @&player)
+    pump_once(@&deck, @&player)
+    let before: i64 = deck.sink().samples().len
+    send(@&deck, @&player, Msg.Seek(5000))
+    assert player.transport.position == 5000, "the transport shows the target"
+    pump_once(@&deck, @&player)
+    assert deck.sink().samples()[before] == ramp_left(0, 5000), "the next block starts at the target"
+    0
+
+[[test]]
+fn test_deck_seek_past_the_end_holds_at_the_end() -> i32
+    var player = Player.new()
+    let shelf = two_tracks(@&player)
+    var deck: RampDeck = Deck.new(shelf, FakeSink.new(), BLOCK_FRAMES)
+    send(@&deck, @&player, Msg.Play)
+    send(@&deck, @&player, Msg.Seek(A_FRAMES + 1000))
+    assert player.transport.position == A_FRAMES, "held at a's end"
+    pump_once(@&deck, @&player)
+    assert deck.sink().samples()[0] == ramp_left(B_FIRST, 0), "a has ended; b plays"
+    0
+
+[[test]]
+fn test_deck_pause_stops_the_pump() -> i32
+    var player = Player.new()
+    let shelf = two_tracks(@&player)
+    var deck: RampDeck = Deck.new(shelf, FakeSink.new(), BLOCK_FRAMES)
+    send(@&deck, @&player, Msg.Play)
+    pump_once(@&deck, @&player)
+    send(@&deck, @&player, Msg.Pause)
+    let writes: i64 = deck.sink().writes()
+    let position: i64 = player.transport.position
+    for _i in 0..3
+        assert pump_once(@&deck, @&player) == -1, "paused: idle"
+    assert deck.sink().writes() == writes, "nothing offered to the sink"
+    assert player.transport.position == position, "nothing read"
+    send(@&deck, @&player, Msg.Play)
+    pump_once(@&deck, @&player)
+    let resumed: i16 = deck.sink().samples()[BLOCK_FRAMES * 2]
+    assert resumed == ramp_left(A_FIRST, BLOCK_FRAMES), "resumes where it paused"
+    0
+
+[[test]]
+fn test_deck_offers_what_the_sink_refused_again() -> i32
+    var player = Player.new()
+    let shelf = two_tracks(@&player)
+    var deck: RampDeck = Deck.new(shelf, FakeSink.with_room(10), BLOCK_FRAMES)
+    send(@&deck, @&player, Msg.Play)
+    assert pump_once(@&deck, @&player) == 10, "the sink takes ten frames"
+    pump_dry(@&deck, @&player)
+    let got = deck.sink().samples()
+    assert got.len == (A_FRAMES + B_FRAMES) * 2, "every frame arrives"
+    for f in 0..A_FRAMES
+        assert got[f * 2] == ramp_left(A_FIRST, f), "in order, none lost or repeated"
+    0
+
+[[test]]
+fn test_deck_scales_by_the_volume() -> i32
+    var player = Player.new()
+    let shelf = two_tracks(@&player)
+    var deck: RampDeck = Deck.new(shelf, FakeSink.new(), BLOCK_FRAMES)
+    send(@&deck, @&player, Msg.SetVolume(50))
+    send(@&deck, @&player, Msg.Play)
+    pump_once(@&deck, @&player)
+    assert deck.sink().samples()[0] == 500, "1000 at half volume"
+    assert deck.sink().samples()[1] == -500, "the right channel too"
+    0
+
+[[test]]
+fn test_deck_stop_unloads_and_idles() -> i32
+    var player = Player.new()
+    let shelf = two_tracks(@&player)
+    var deck: RampDeck = Deck.new(shelf, FakeSink.with_room(10), BLOCK_FRAMES)
+    send(@&deck, @&player, Msg.Play)
+    pump_once(@&deck, @&player)
+    send(@&deck, @&player, Msg.Stop)
+    assert pump_once(@&deck, @&player) == -1, "stopped: the rest of the block is dropped"
+    send(@&deck, @&player, Msg.Play)
+    pump_once(@&deck, @&player)
+    assert deck.sink().samples()[20] == ramp_left(A_FIRST, 0), "Play starts the track over"
+    0
+
+[[test]]
+fn test_deck_reports_a_track_it_cannot_open() -> i32
+    var player = Player.new()
+    player.add(Track.new("missing", None))
+    var deck: RampDeck = Deck.new(RampShelf.new(), FakeSink.new(), BLOCK_FRAMES)
+    match deck.send(@&player, Msg.Play)
+        Ok(_) =>
+            assert false, "no ramp is shelved as `missing`"
+        Err(_) => pass
+    assert player.transport.state == PlayState.Stopped, "nothing open, so not playing"
+    match deck.send(@&player, Msg.Play)
+        Ok(_) =>
+            assert false, "still not shelved"
+        Err(e) =>
+            match e
+                Source(s) =>
+                    match s
+                        Unreadable(_) => pass
+                        Corrupt | PastEnd =>
+                            assert false, "the open fails"
+                Sink | NoSuchTrack =>
+                    assert false, "a source error"
+    0
+
+[[test]]
+fn test_deck_reports_a_corrupt_read() -> i32
+    var shelf = RampShelf.new()
+    shelf.put_corrupt("bad", 0, 500, 100)
+    var player = Player.new()
+    player.add(Track.new("bad", None))
+    var deck: RampDeck = Deck.new(shelf, FakeSink.new(), BLOCK_FRAMES)
+    send(@&deck, @&player, Msg.Play)
+    pump_once(@&deck, @&player)
+    match deck.pump(@&player)
+        Ok(_) =>
+            assert false, "frame 100 is corrupt"
+        Err(e) =>
+            match e
+                Source(s) =>
+                    match s
+                        Corrupt(frame) =>
+                            assert frame == 100, "the bad frame"
+                        Unreadable | PastEnd =>
+                            assert false, "a corrupt stream"
+                Sink | NoSuchTrack =>
+                    assert false, "a source error"
+    0
+
+[[test]]
+fn test_deck_reports_a_failing_sink() -> i32
+    var player = Player.new()
+    let shelf = two_tracks(@&player)
+    var deck: RampDeck = Deck.new(shelf, FakeSink.new(), BLOCK_FRAMES)
+    send(@&deck, @&player, Msg.Play)
+    deck.sink_mut().fail_with(SinkError.Closed)
+    match deck.pump(@&player)
+        Ok(_) =>
+            assert false, "the sink is closed"
+        Err(e) =>
+            match e
+                Sink(s) =>
+                    match s
+                        Closed => pass
+                        Device =>
+                            assert false, "the sink's own error"
+                Source | NoSuchTrack =>
+                    assert false, "a sink error"
+    0
+
+[[test]]
+fn test_deck_refuses_a_track_the_playlist_lacks() -> i32
+    var player = Player.new()
+    let shelf = two_tracks(@&player)
+    var deck: RampDeck = Deck.new(shelf, FakeSink.new(), BLOCK_FRAMES)
+    match deck.apply(@&player, Effect.Load(7))
+        Ok(_) =>
+            assert false, "there is no track 7"
+        Err(e) =>
+            match e
+                NoSuchTrack(index) =>
+                    assert index == 7, "the index"
+                Source | Sink =>
+                    assert false, "the missing track"
+    0
+
+[[test]]
+fn test_deck_stops_when_every_track_is_empty() -> i32
+    var shelf = RampShelf.new()
+    shelf.put("empty", 0, 0)
+    shelf.put("also empty", 0, 0)
+    var player = Player.new()
+    player.add(Track.new("empty", None))
+    player.add(Track.new("also empty", None))
+    player.update(Msg.SetRepeat(RepeatMode.All))
+    var deck: RampDeck = Deck.new(shelf, FakeSink.new(), BLOCK_FRAMES)
+    send(@&deck, @&player, Msg.Play)
+    assert pump_once(@&deck, @&player) == -1, "nothing to play"
+    assert player.transport.state == PlayState.Stopped, "stopped, not spinning"
+    0
+
+[[test]]
+fn test_deck_scales_frames_read_before_a_failed_open() -> i32
+    var shelf = RampShelf.new()
+    shelf.put("short", 1000, 10)
+    var player = Player.new()
+    player.add(Track.new("short", None))
+    player.add(Track.new("missing", None))
+    var deck: RampDeck = Deck.new(shelf, FakeSink.new(), BLOCK_FRAMES)
+    send(@&deck, @&player, Msg.SetVolume(0))
+    send(@&deck, @&player, Msg.Play)
+    match deck.pump(@&player)
+        Ok(_) =>
+            assert false, "the second track does not open"
+        Err(_) => pass
+    for _i in 0..3
+        match deck.pump(@&player)
+            Ok(_) => pass
+            Err(_) => pass
+    for s in deck.sink().samples()
+        assert s == 0, "silent at volume 0"
+    0

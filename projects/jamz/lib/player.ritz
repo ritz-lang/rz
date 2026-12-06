@@ -1,0 +1,161 @@
+# player: jamz's state and the one function that changes it.
+#
+# The UI and the pump both speak in Msgs. `update` is pure: it changes the
+# Player and returns the Effect the deck (deck.ritz) carries out on the
+# audio, so a test drives it with no decoder and no device.
+import ritzlib.option { Option }
+
+import jamz.playlist { Playlist, RepeatMode, Step }
+import jamz.track { Track }
+import jamz.transport { PlayState, Transport, Volume, VOLUME_UNITY }
+
+# Something that happened: a control used, or the pump reporting.
+pub enum Msg
+    Play                        # start, or resume from pause
+    Pause
+    Stop
+    Next
+    Prev
+    Select(i64)                 # play this track (or make it current, stopped)
+    Seek(i64)                   # the frame to play from
+    SetVolume(i64)              # percent
+    SetRepeat(RepeatMode)
+    Shuffle(u64)                # the seed of the new order
+    Unshuffle
+    Remove(i64)
+    Move                        # a track to a new place in the list
+        from: i64
+        to: i64
+    Loaded(i64)                 # the deck opened the current track: its frames
+    Played(i64)                 # the deck pumped this many frames of it
+    TrackEnded                  # the current track has no more frames
+
+# What `update` asks of the deck.
+pub enum Effect
+    Nothing
+    Load(i64)                   # open this track and play it from the start
+    Seek(i64)                   # play the open track from this frame
+    Unload                      # close the open track
+
+# Everything the controls show: the playlist, the transport, the volume.
+pub struct Player
+    playlist: Playlist
+    transport: Transport
+    volume: Volume
+
+impl Player
+    # Stopped, with an empty playlist, at unity volume.
+    pub fn new() -> Player
+        Player {
+            playlist: Playlist.new(),
+            transport: Transport.new(),
+            volume: Volume.new(VOLUME_UNITY),
+        }
+
+    # Append a track to the playlist; its index.
+    pub fn add(self: @&Player, track: Track) -> i64
+        self.playlist.add(track)
+
+    # Apply `msg` to the state; the Effect the deck must carry out.
+    pub fn update(self: @&Player, msg: Msg) -> Effect
+        match msg
+            Play => self.play()
+            Pause =>
+                if self.transport.is_playing()
+                    self.transport.state = PlayState.Paused
+                Effect.Nothing
+            Stop => self.stop()
+            Next => self.step(Step.Forward)
+            Prev => self.step(Step.Back)
+            Select(index) =>
+                match self.playlist.select(index)
+                    Ok(_) => self.load_current()
+                    Err(_) => Effect.Nothing        # a stale index: the UI redraws
+            Seek(frame) => self.seek(frame)
+            SetVolume(percent) =>
+                self.volume = Volume.new(percent)
+                Effect.Nothing
+            SetRepeat(mode) =>
+                self.playlist.set_repeat(mode)
+                Effect.Nothing
+            Shuffle(seed) =>
+                self.playlist.shuffle(seed)
+                Effect.Nothing
+            Unshuffle =>
+                self.playlist.unshuffle()
+                Effect.Nothing
+            Remove(index) => self.remove(index)
+            Move { from, to } =>
+                match self.playlist.move_track(from, to)
+                    Ok(_) => pass
+                    Err(_) => pass                  # a stale index: the UI redraws
+                Effect.Nothing
+            Loaded(frames) =>
+                self.transport.duration = frames
+                self.transport.position = 0
+                Effect.Nothing
+            Played(frames) =>
+                self.transport.position += frames
+                Effect.Nothing
+            TrackEnded =>
+                match self.playlist.advance(Step.Ended)
+                    Some(index) => Effect.Load(index)
+                    None => self.stop()
+
+    fn play(self: @&Player) -> Effect
+        match self.transport.state
+            Playing => Effect.Nothing
+            Paused =>
+                self.transport.state = PlayState.Playing
+                Effect.Nothing
+            Stopped =>
+                match self.playlist.current()
+                    Some(index) =>
+                        self.transport.state = PlayState.Playing
+                        Effect.Load(index)
+                    None => Effect.Nothing
+
+    fn stop(self: @&Player) -> Effect
+        self.transport = Transport.new()
+        Effect.Unload
+
+    fn step(self: @&Player, step: Step) -> Effect
+        match self.playlist.advance(step)
+            Some(_) => self.load_current()
+            None => Effect.Nothing
+
+    # Play the current track from its start, unless stopped: then it only
+    # waits for Play.
+    fn load_current(self: @&Player) -> Effect
+        let index: i64 = match self.playlist.current()
+            Some(i) => i
+            None => return Effect.Nothing
+        match self.transport.state
+            Stopped => Effect.Nothing
+            Playing | Paused => Effect.Load(index)
+
+    # Jump to `frame`, held inside the track.
+    fn seek(self: @&Player, frame: i64) -> Effect
+        let end: i64 = self.transport.duration
+        let target: i64 = if frame < 0 then 0 else if frame > end then end else frame
+        match self.transport.state
+            Stopped => Effect.Nothing
+            Playing | Paused =>
+                self.transport.position = target
+                Effect.Seek(target)
+
+    # Drop a track from the list. Removing the one playing plays the one
+    # that took its place, or stops when it was the last to play.
+    fn remove(self: @&Player, index: i64) -> Effect
+        let was_current: bool = match self.playlist.current()
+            Some(c) => c == index
+            None => false
+        let ran_out: bool = self.playlist.peek(Step.Forward).is_none()
+        match self.playlist.remove(index)
+            Ok(_) => pass
+            Err(_) => return Effect.Nothing         # a stale index: the UI redraws
+        if not was_current
+            return Effect.Nothing
+        if ran_out or self.playlist.current().is_none()
+            return self.stop()
+        self.load_current()
