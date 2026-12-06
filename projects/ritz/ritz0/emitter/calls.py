@@ -948,7 +948,8 @@ class CallEmitter:
         if (rvalue_field and self._mutates_self(fn_def)
                 and not isinstance(receiver_probe.type, ir.PointerType)):
             raise EmitError(ref_rules.MUT_SELF_ON_TEMP, expr.expr.span)
-        if (isinstance(expr.expr, (rast.Call, rast.MethodCall))
+        # `mk()?.bump()` too: the payload `?` unwraps is the call's temporary.
+        if (isinstance(expr.expr, (rast.Call, rast.MethodCall, rast.TryOp))
                 and (getattr(self_param, 'borrow', None) == rast.Borrow.MUTABLE
                      or (isinstance(self_param.type, rast.RefType) and self_param.type.mutable))):
             probe = receiver_probe if receiver_probe is not None else self._emit_expr(expr.expr)

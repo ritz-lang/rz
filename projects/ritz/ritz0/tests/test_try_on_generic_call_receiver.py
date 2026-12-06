@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import pytest
 
+import ref_rules
 from test_ref_into_value import COMPILERS
-from test_table_rows import assert_runs
+from test_table_rows import assert_refusals, assert_runs
 
 _PRELUDE = """\
 import ritzlib.result
@@ -98,8 +99,8 @@ RUNS = {
     "result_concrete_payload": (_result("Ok(pt_of<i32>(1)?.code())"), 9),
     "non_generic_call": (_result("Ok(plain()?.get())"), 8),
     "user_enum_payload": (_result("Ok(kind_of<i32>(1)?.code())"), 11),
-    "mutating_method": (_result("Ok(counter_of<i32>(1)?.bump())"), 3),
-    "method_call_operand": (_result("let c = Counter { n: 4 }\n    Ok(c.wrapped()?.bump())"), 5),
+    # A method that writes `self` takes the payload once it is bound.
+    "mutating_method_on_a_local": (_result("var c = counter_of<i32>(1)?\n    Ok(c.bump())"), 3),
     "scalar_payload": (_result("Ok(num<i32>(1)?.popcnt() as i32)"), 3),
     "option_turbofish": (_option("Some(find<i32>(6)?.get())"), 6),
     # `?` still returns the error before the method runs.
@@ -107,7 +108,24 @@ RUNS = {
 }
 
 
+# The payload `?` unwraps is a call's temporary (#5997), so a method that
+# writes `self` is refused on it as on `mk().bump()`. The refusal names the
+# method's `@&` receiver, so the receiver was typed first.
+# name -> (program with `^` at the error, message)
+REFUSED = {
+    "mutating_method": (_result("Ok(^counter_of<i32>(1)?.bump())"), ref_rules.MUT_SELF_ON_TEMP),
+    "method_call_operand": (_result("let c = Counter { n: 4 }\n    Ok(^c.wrapped()?.bump())"),
+                            ref_rules.MUT_SELF_ON_TEMP),
+}
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_method_on_a_tried_generic_call(compiler, tmp_path):
     assert_runs(compiler, tmp_path, RUNS)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_method_that_writes_self_is_refused_on_a_tried_call(compiler, tmp_path):
+    assert_refusals(compiler, tmp_path, REFUSED)
