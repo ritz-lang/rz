@@ -1,0 +1,149 @@
+# avi_header: an AVI's `hdrl` list, read into its main header and streams.
+#
+#     LIST hdrl
+#         avih                        MainHeader
+#         LIST strl                   one per stream, in stream-number order
+#             strh                    type, handler, scale, rate, ...
+#             strf                    BITMAPINFOHEADER or WAVEFORMATEX
+#             indx, JUNK, vprp, ...   skipped
+#
+# Only the fields a demuxer needs are read; each chunk must hold at least
+# the bytes those fields span.
+import ritzlib.endian { endian_read_u16_le, endian_read_u32_le }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+
+import media.avi_types {
+    AudioFormat, AviError, MainHeader, Stream, StreamKind, VideoFormat, chunk_at, list_is
+}
+import media.riff { Chunk, FourCC, fourcc }
+import media.source { ByteSource }
+
+# Two decimal digits number a stream's chunks (00dc, 01wb).
+pub const MAX_STREAMS: i64 = 100
+
+const AVIH_LEN: i64 = 40                # through dwHeight
+const STRH_LEN: i64 = 48                # through dwSampleSize
+const BITMAPINFO_LEN: i64 = 20          # through biCompression
+const WAVEFORMAT_LEN: i64 = 14          # through nBlockAlign
+const PCMWAVEFORMAT_LEN: i64 = 16       # with wBitsPerSample
+const HEAD_BUF_LEN: i64 = 64            # the most of any header chunk read
+
+# The parsed hdrl.
+pub struct Hdrl
+    header: MainHeader
+    streams: Vec<Stream>
+
+
+# The first `min(chunk.size, buf.len)` bytes of `chunk`'s payload, read into
+# `buf`. Err(ShortChunk) when the chunk holds fewer than `need`.
+fn read_head<S: ByteSource>(
+    src: @&S, chunk: @Chunk, need: i64, buf: Span<u8>
+) -> Result<[u8], AviError>
+    if chunk.size < need
+        return Err(AviError.ShortChunk(chunk.id))
+    let len: i64 = if chunk.size < buf.len then chunk.size else buf.len
+    let head: Span<u8> = buf.slice(0, len)
+    match src.read_at(chunk.data_at(), head)
+        Ok(_) => Ok(head)
+        Err(e) => Err(AviError.Io(e))
+
+fn u32_at(bytes: [u8], at: i64) -> i64
+    endian_read_u32_le(bytes, at) as i64        # u32 into i64: no loss
+
+fn i32_at(bytes: [u8], at: i64) -> i64
+    (endian_read_u32_le(bytes, at) as i32) as i64     # a signed field, kept signed
+
+fn u16_at(bytes: [u8], at: i64) -> i64
+    endian_read_u16_le(bytes, at) as i64
+
+
+fn main_header<S: ByteSource>(src: @&S, avih: @Chunk) -> Result<MainHeader, AviError>
+    var buf: [64]u8 = [0; 64]
+    let b: [u8] = read_head(src, avih, AVIH_LEN, @buf)?
+    Ok(MainHeader {
+        micros_per_frame: u32_at(b, 0), total_frames: u32_at(b, 16), width: u32_at(b, 32),
+        height: u32_at(b, 36)
+    })
+
+
+fn video_format<S: ByteSource>(src: @&S, strf: @Chunk) -> Result<StreamKind, AviError>
+    var buf: [64]u8 = [0; 64]
+    let b: [u8] = read_head(src, strf, BITMAPINFO_LEN, @buf)?
+    let codec = FourCC { code: endian_read_u32_le(b, 16) }
+    Ok(StreamKind.Video(VideoFormat {
+        codec: codec, width: i32_at(b, 4), height: i32_at(b, 8), bit_count: u16_at(b, 14)
+    }))
+
+
+fn audio_format<S: ByteSource>(src: @&S, strf: @Chunk) -> Result<StreamKind, AviError>
+    var buf: [64]u8 = [0; 64]
+    let b: [u8] = read_head(src, strf, WAVEFORMAT_LEN, @buf)?
+    let bits: i64 = if b.len >= PCMWAVEFORMAT_LEN then u16_at(b, 14) else 0
+    Ok(StreamKind.Audio(AudioFormat {
+        format_tag: u16_at(b, 0), channels: u16_at(b, 2), sample_rate: u32_at(b, 4),
+        byte_rate: u32_at(b, 8), block_align: u16_at(b, 12), bits_per_sample: bits
+    }))
+
+
+# Stream `number` from its strl list.
+fn read_strl<S: ByteSource>(src: @&S, strl: @Chunk, number: i64) -> Result<Stream, AviError>
+    var strh: Option<Chunk> = None
+    var strf: Option<Chunk> = None
+    var at: i64 = strl.children_at()
+    while at < strl.data_end()
+        let c: Chunk = chunk_at(src, at, strl.data_end())?
+        if c.id.eq(fourcc("strh")) and strh.is_none()
+            strh = Some(c)
+        else if c.id.eq(fourcc("strf")) and strf.is_none()
+            strf = Some(c)
+        at = c.next_at(strl.data_end())
+    let strh_chunk: Chunk = match strh
+        Some(c) => c
+        None => return Err(AviError.Missing(fourcc("strh")))
+    var buf: [64]u8 = [0; 64]
+    let h: [u8] = read_head(src, @strh_chunk, STRH_LEN, @buf)?
+    let kind_code = FourCC { code: endian_read_u32_le(h, 0) }
+    let scale: i64 = u32_at(h, 20)
+    let rate: i64 = u32_at(h, 24)
+    if scale == 0 or rate == 0
+        return Err(AviError.BadRate(number))
+    let is_video: bool = kind_code.eq(fourcc("vids"))
+    let is_audio: bool = kind_code.eq(fourcc("auds"))
+    var kind: StreamKind = StreamKind.Other(kind_code)
+    if is_video or is_audio
+        let strf_chunk: Chunk = match strf
+            Some(c) => c
+            None => return Err(AviError.Missing(fourcc("strf")))
+        if is_video
+            kind = video_format(src, @strf_chunk)?
+        else
+            kind = audio_format(src, @strf_chunk)?
+    Ok(Stream {
+        kind: kind, handler: FourCC { code: endian_read_u32_le(h, 4) }, scale: scale, rate: rate,
+        start: u32_at(h, 28), length: u32_at(h, 32), sample_size: u32_at(h, 44)
+    })
+
+
+# The main header and streams in `hdrl`. Err(Missing) without an avih;
+# Err(TooManyStreams) past MAX_STREAMS; any strl's error as it is.
+pub fn read_hdrl<S: ByteSource>(src: @&S, hdrl: @Chunk) -> Result<Hdrl, AviError>
+    var header: Option<MainHeader> = None
+    var streams = vec_new<Stream>()
+    var at: i64 = hdrl.children_at()
+    while at < hdrl.data_end()
+        let c: Chunk = chunk_at(src, at, hdrl.data_end())?
+        if c.id.eq(fourcc("avih")) and header.is_none()
+            header = Some(main_header(src, @c)?)
+        else if list_is(src, @c, fourcc("strl"))?
+            if streams.len() >= MAX_STREAMS
+                return Err(AviError.TooManyStreams)
+            let s: Stream = read_strl(src, @c, streams.len())?
+            if not streams.push(s)
+                return Err(AviError.OutOfMemory)
+        at = c.next_at(hdrl.data_end())
+    match header
+        Some(h) => Ok(Hdrl { header: h, streams: streams })
+        None => Err(AviError.Missing(fourcc("avih")))

@@ -1,0 +1,91 @@
+# source: where a container's bytes come from, read by range.
+#
+# A demuxer asks for the bytes it needs at the offsets it needs them, so a
+# file is never read whole: `FileSource` seeks and reads, and `MemSource`
+# views bytes the caller already holds (tests, fuzzing, a file in memory).
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_RDONLY, SEEK_SET, fd_open }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+# Why a range did not read.
+pub enum SourceError
+    Io(Errno)                   # the operating system refused the read
+    OutOfRange(i64)             # the offset asked for: the range runs past the end
+
+# Bytes read by offset. `size` does not change while the source is open.
+pub trait ByteSource
+    fn size(self: @Self) -> i64
+    fn read_at(self: @&Self, offset: i64, buf: Span<u8>) -> Result<(), SourceError>
+
+
+# ============================================================================
+# MemSource: bytes in memory
+# ============================================================================
+
+# A view of bytes the caller owns; they must outlive the source.
+pub struct MemSource
+    bytes: [u8]
+
+impl MemSource
+    # A source over `bytes`, borrowed.
+    pub fn new(bytes: [u8]) -> MemSource
+        MemSource { bytes: bytes }
+
+impl ByteSource for MemSource
+    # The number of bytes viewed.
+    fn size(self: @MemSource) -> i64
+        self.bytes.len
+
+    # Copy `buf.len` bytes from `offset` into `buf`. Err(OutOfRange) when
+    # any of them lies outside the bytes.
+    fn read_at(self: @&MemSource, offset: i64, buf: Span<u8>) -> Result<(), SourceError>
+        if offset < 0 or offset > self.bytes.len or buf.len > self.bytes.len - offset
+            return Err(SourceError.OutOfRange(offset))
+        buf.copy_from(self.bytes[offset..(offset + buf.len)])
+        Ok(())
+
+
+# ============================================================================
+# FileSource: a file read by range
+# ============================================================================
+
+# An open file, read with a seek and a read per range. Closed when dropped.
+pub struct FileSource
+    file: Fd
+    len: i64                    # the size when opened
+
+impl FileSource
+    # The file at `path`, opened to read. Err with the errno of the open or
+    # of the fstat.
+    pub fn open(path: StrView) -> Result<FileSource, Errno>
+        var file: Fd = fd_open(path, O_RDONLY, 0)?
+        match file.stat()
+            Ok(st) => Ok(FileSource { file: file, len: st.st_size })
+            Err(e) =>
+                file.close()
+                Err(e)
+
+impl ByteSource for FileSource
+    # The file's size when it was opened.
+    fn size(self: @FileSource) -> i64
+        self.len
+
+    # Read `buf.len` bytes from `offset` into `buf`. Err(OutOfRange) when the
+    # range runs past the size, before any read; Err(Io) when the seek or the
+    # read fails, or the file has shrunk under it.
+    fn read_at(self: @&FileSource, offset: i64, buf: Span<u8>) -> Result<(), SourceError>
+        if offset < 0 or offset > self.len or buf.len > self.len - offset
+            return Err(SourceError.OutOfRange(offset))
+        match self.file.seek(offset, SEEK_SET)
+            Ok(_) => pass
+            Err(e) => return Err(SourceError.Io(e))
+        match self.file.read_exact(buf)
+            Ok(_) => Ok(())
+            Err(e) => Err(SourceError.Io(e))
+
+impl Drop for FileSource
+    # The descriptor was only read, so a failed close loses nothing.
+    fn drop(self: @&FileSource)
+        self.file.close()

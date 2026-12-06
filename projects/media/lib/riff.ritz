@@ -1,0 +1,110 @@
+# riff: the chunks of a RIFF file (AVI, WAVE), read one header at a time.
+#
+# A chunk is a four-character code, a little-endian u32 size and that many
+# bytes, padded to an even length. `RIFF` and `LIST` chunks hold a second
+# code, their form or list type, and then child chunks. Every size comes
+# from the file, so a chunk is accepted only when it lies inside its parent.
+import ritzlib.endian { endian_read_u32_le }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import media.source { ByteSource, SourceError }
+
+const HEADER_LEN: i64 = 8
+const FOURCC_LEN: i64 = 4
+
+# Why a chunk was refused.
+pub enum RiffError
+    Io(SourceError)
+    Oversized(i64)              # the chunk at this offset runs past its parent
+    Short(FourCC)               # a RIFF or LIST too small to hold its type
+
+# A four-character code, as the file stores it.
+pub struct FourCC
+    code: u32                   # the four bytes, little-endian
+
+# The code spelled by the first four bytes of `text`, space-padded when
+# shorter: fourcc("idx1"), fourcc("JUNK").
+pub fn fourcc(text: StrView) -> FourCC
+    var code: u32 = 0
+    for i in 0..FOURCC_LEN
+        let b: u8 = if i < text.len then text.get(i) else ' '
+        code = code | ((b as u32) << ((i * 8) as u32))
+    FourCC { code: code }
+
+impl FourCC
+    # True when both are the same code.
+    pub fn eq(self: @FourCC, other: FourCC) -> bool
+        self.code == other.code
+
+    # Byte `i` (0 to 3) of the code, in file order.
+    pub fn byte(self: @FourCC, i: i64) -> u8
+        ((self.code >> ((i * 8) as u32)) & 0xFF) as u8
+
+    # Append the four characters to `out`.
+    pub fn push_to(self: @FourCC, out: @&String)
+        for i in 0..FOURCC_LEN
+            out.push(self.byte(i))
+
+# One chunk's header: where it is and what it claims to hold.
+pub struct Chunk
+    id: FourCC
+    at: i64                     # the offset of the header
+    size: i64                   # the payload's length, as declared
+
+impl Chunk
+    # The offset of the payload.
+    pub fn data_at(self: @Chunk) -> i64
+        self.at + HEADER_LEN
+
+    # The offset of a RIFF's or LIST's first child, after its type.
+    pub fn children_at(self: @Chunk) -> i64
+        self.at + HEADER_LEN + FOURCC_LEN
+
+    # The offset just past the payload, before any pad byte.
+    pub fn data_end(self: @Chunk) -> i64
+        self.at + HEADER_LEN + self.size
+
+    # The offset of the next sibling: past the payload and its pad byte, but
+    # never past `parent_end` (a last chunk of odd size may omit the pad).
+    pub fn next_at(self: @Chunk, parent_end: i64) -> i64
+        let padded: i64 = self.data_end() + (self.size & 1)
+        if padded > parent_end then parent_end else padded
+
+    # True for a RIFF or LIST, which holds a type and children.
+    pub fn is_list(self: @Chunk) -> bool
+        self.id.eq(fourcc("RIFF")) or self.id.eq(fourcc("LIST"))
+
+
+# The header of the chunk at `at`, which must lie wholly before
+# `parent_end`. Err(Oversized(at)) when the header or the payload it
+# declares does not fit; Err(Io) when the header does not read.
+pub fn read_chunk<S: ByteSource>(src: @&S, at: i64, parent_end: i64) -> Result<Chunk, RiffError>
+    if at < 0 or parent_end - at < HEADER_LEN
+        return Err(RiffError.Oversized(at))
+    var header: [8]u8 = [0; 8]
+    match src.read_at(at, @header)
+        Ok(_) => pass
+        Err(e) => return Err(RiffError.Io(e))
+    let id = FourCC { code: endian_read_u32_le(@header, 0) }
+    let size: i64 = endian_read_u32_le(@header, FOURCC_LEN) as i64     # u32 into i64: no loss
+    if size > parent_end - at - HEADER_LEN
+        return Err(RiffError.Oversized(at))
+    Ok(Chunk { id: id, at: at, size: size })
+
+
+# The form or list type of a RIFF or LIST chunk. Err(Short) when it is too
+# small to hold one; Err(Io) when it does not read.
+pub fn read_list_type<S: ByteSource>(src: @&S, list: @Chunk) -> Result<FourCC, RiffError>
+    if list.size < FOURCC_LEN
+        return Err(RiffError.Short(list.id))
+    read_fourcc(src, list.data_at())
+
+
+# The four-character code at `at`. Err(Io) when it does not read.
+pub fn read_fourcc<S: ByteSource>(src: @&S, at: i64) -> Result<FourCC, RiffError>
+    var code: [4]u8 = [0; 4]
+    match src.read_at(at, @code)
+        Ok(_) => Ok(FourCC { code: endian_read_u32_le(@code, 0) })
+        Err(e) => Err(RiffError.Io(e))

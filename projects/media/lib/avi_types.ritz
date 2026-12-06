@@ -1,0 +1,164 @@
+# avi_types: what an AVI demuxes to (its header, streams and packets) and
+# why one is refused. `media.avi` re-exports all of it; the parsing lives in
+# avi_header and avi_index.
+import ritzlib.int_ops { checked_mul }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+
+import media.riff { Chunk, FourCC, RiffError, read_chunk, read_fourcc, read_list_type }
+import media.source { ByteSource, SourceError }
+
+const MICROS_PER_SECOND: i64 = 1000000
+
+# Why an AVI was refused, or a packet did not read.
+pub enum AviError
+    Io(SourceError)             # the source failed or refused a read
+    NotRiff                     # the bytes do not start with a RIFF header
+    NotAvi(FourCC)              # a RIFF of another form (WAVE, ...)
+    Truncated(i64)              # the chunk at this offset runs past the end of the source
+    Oversized(i64)              # the chunk at this offset claims more than its parent holds
+    Missing(FourCC)             # a required chunk (hdrl, avih, strh, strf, movi) is absent
+    ShortChunk(FourCC)          # a chunk smaller than the structure it must hold
+    BadRate(i64)                # this stream's scale or rate is zero: it has no clock
+    TooManyStreams              # more than two decimal digits can number
+    TooManyPackets              # more than MAX_PACKETS
+    UnknownStream(i64)          # a chunk names this stream, which the header lacks
+    BadIndex(i64)               # this idx1 entry points outside the movi list
+    OpenDml                     # the data goes on in an OpenDML `RIFF AVIX` part
+    TrailingData(i64)           # bytes from this offset follow the RIFF
+    OutOfMemory                 # the packet table could not grow
+    BufferTooSmall(i64)         # the packet's size, larger than the buffer given
+
+impl AviError
+    # The failure in words, for a message: "chunk at 4520 is larger than its parent".
+    pub fn describe(self: AviError) -> String
+        var out: String = string_new()
+        match self
+            Io(e) =>
+                match e
+                    SourceError.Io(errno) => format_into(@&out, "read failed: {errno.message()}")
+                    SourceError.OutOfRange(at) => format_into(@&out, "read at {at} is past the end")
+            NotRiff => out.push_str("not a RIFF file")
+            NotAvi(form) =>
+                out.push_str("a RIFF ")
+                form.push_to(@&out)
+                out.push_str(" file, not AVI")
+            Truncated(at) => format_into(@&out, "truncated: the chunk at {at} runs past the end")
+            Oversized(at) => format_into(@&out, "chunk at {at} is larger than its parent")
+            Missing(id) =>
+                out.push_str("no ")
+                id.push_to(@&out)
+                out.push_str(" chunk")
+            ShortChunk(id) =>
+                out.push_str("the ")
+                id.push_to(@&out)
+                out.push_str(" chunk is too short")
+            BadRate(n) => format_into(@&out, "stream {n} has no rate")
+            TooManyStreams => out.push_str("more than 100 streams")
+            TooManyPackets => out.push_str("too many packets")
+            UnknownStream(n) => format_into(@&out, "a chunk of stream {n}, which is not declared")
+            BadIndex(n) => format_into(@&out, "idx1 entry {n} points outside movi")
+            OpenDml => out.push_str("OpenDML files larger than 1 GiB are not supported")
+            TrailingData(at) => format_into(@&out, "{at}: bytes after the RIFF")
+            OutOfMemory => out.push_str("out of memory")
+            BufferTooSmall(n) => format_into(@&out, "the packet needs a {n}-byte buffer")
+        out
+
+
+# The file-wide header (avih).
+pub struct MainHeader
+    micros_per_frame: i64
+    total_frames: i64           # of the first RIFF only
+    width: i64
+    height: i64
+
+# A video stream's format (BITMAPINFOHEADER).
+pub struct VideoFormat
+    codec: FourCC               # the compression: MJPG, H264, ...
+    width: i64
+    height: i64                 # negative for a top-down raw image
+    bit_count: i64
+
+# An audio stream's format (WAVEFORMATEX).
+pub struct AudioFormat
+    format_tag: i64             # 1 is PCM
+    channels: i64
+    sample_rate: i64
+    byte_rate: i64
+    block_align: i64
+    bits_per_sample: i64        # 0 when the format leaves it out
+
+# What a stream carries.
+pub enum StreamKind
+    Video(VideoFormat)
+    Audio(AudioFormat)
+    Other(FourCC)               # the strh type: txts, mids, ...
+
+# One stream (strh and strf). A tick is `scale / rate` seconds.
+pub struct Stream
+    kind: StreamKind
+    handler: FourCC
+    scale: i64                  # never 0
+    rate: i64                   # never 0
+    start: i64                  # the first packet's tick
+    length: i64                 # in ticks, as the header claims
+    sample_size: i64            # bytes a tick; 0 when each chunk is one tick
+
+impl Stream
+    # Tick `pts` in microseconds, rounded down. None when that does not fit
+    # an i64, which only a header with a lying scale can ask for.
+    pub fn time_us(self: @Stream, pts: i64) -> Option<i64>
+        let scaled: i64 = checked_mul(pts, self.scale)?
+        let micros: i64 = checked_mul(scaled, MICROS_PER_SECOND)?
+        Some(micros / self.rate)
+
+# One chunk of one stream: where its payload is, and when.
+pub struct Packet
+    stream: i64
+    keyframe: bool
+    pts: i64                    # in the stream's ticks
+    offset: i64                 # of the payload in the source
+    size: i64
+
+
+# ============================================================================
+# Reading chunks with AviError
+# ============================================================================
+
+# A RiffError as the AviError it means.
+pub fn avi_error_of(e: RiffError) -> AviError
+    match e
+        RiffError.Io(io) => AviError.Io(io)
+        RiffError.Oversized(at) => AviError.Oversized(at)
+        RiffError.Short(id) => AviError.ShortChunk(id)
+
+# The chunk at `at` inside a parent ending at `parent_end` (riff's read_chunk).
+pub fn chunk_at<S: ByteSource>(src: @&S, at: i64, parent_end: i64) -> Result<Chunk, AviError>
+    match read_chunk(src, at, parent_end)
+        Ok(c) => Ok(c)
+        Err(e) => Err(avi_error_of(e))
+
+# The type of RIFF or LIST `list` (riff's read_list_type).
+pub fn list_type_of<S: ByteSource>(src: @&S, list: @Chunk) -> Result<FourCC, AviError>
+    match read_list_type(src, list)
+        Ok(t) => Ok(t)
+        Err(e) => Err(avi_error_of(e))
+
+# The code at `at` (riff's read_fourcc).
+pub fn fourcc_at<S: ByteSource>(src: @&S, at: i64) -> Result<FourCC, AviError>
+    match read_fourcc(src, at)
+        Ok(t) => Ok(t)
+        Err(e) => Err(avi_error_of(e))
+
+# True when the code at `at` is `want`.
+pub fn fourcc_is<S: ByteSource>(src: @&S, at: i64, want: FourCC) -> Result<bool, AviError>
+    let code: FourCC = fourcc_at(src, at)?
+    Ok(code.eq(want))
+
+# True when `c` is a RIFF or LIST of type `want`.
+pub fn list_is<S: ByteSource>(src: @&S, c: @Chunk, want: FourCC) -> Result<bool, AviError>
+    if not c.is_list()
+        return Ok(false)
+    let kind: FourCC = list_type_of(src, c)?
+    Ok(kind.eq(want))

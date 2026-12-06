@@ -137,6 +137,7 @@ summary. Two directories under `projects/` are deliberately not among them:
 | **angelo** | Font rendering — TrueType/OpenType parsing, hinting, subpixel rendering |
 | **iris** | UI toolkit — layout, paint, input, damage; see [`projects/iris/docs/DESIGN.md`](projects/iris/docs/DESIGN.md) |
 | **imaging** | Image codecs — PNG decode and encode, baseline JPEG decode, to RGBA8 |
+| **media** | Media containers — an AVI (RIFF) demuxer: streams, packets, seeking, without loading the file |
 | **richtext** | Rich-text document model — blocks of styled runs, edits, undo and redo |
 
 ### Browser Stack

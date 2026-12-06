@@ -1,0 +1,382 @@
+# test/test_avi.ritz - the AVI demuxer against ffmpeg's demux of the same
+# files (test/fixtures/*.framecrc, tools/make_fixtures.py): the stream list,
+# every packet's stream, timestamp, size and keyframe flag, seeking, reading
+# a payload, and each way a file is refused.
+
+import ritzlib.gvec { Vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import media.avi {
+    Avi, AviError, AudioFormat, Packet, Stream, StreamKind, VideoFormat, avi_open, read_packet
+}
+import media.riff { fourcc }
+import media.source { MemSource }
+import test.support.fixture { ExpectedPacket, fixture, framecrc, opened, refusal }
+
+const MICROS_PER_SECOND: i64 = 1000000
+
+
+# The video format of stream `n`. Fails the calling test for any other kind.
+[[test_helper]]
+fn video_of(avi: @Avi, n: i64) -> VideoFormat
+    let s: Stream = match avi.stream(n)
+        Some(s) => s
+        None =>
+            assert false, "the stream exists"
+            return VideoFormat { codec: fourcc("none"), width: 0, height: 0, bit_count: 0 }
+    match s.kind
+        StreamKind.Video(v) => v
+        StreamKind.Audio(_) =>
+            assert false, "a video stream"
+            VideoFormat { codec: fourcc("none"), width: 0, height: 0, bit_count: 0 }
+        StreamKind.Other(_) =>
+            assert false, "a video stream"
+            VideoFormat { codec: fourcc("none"), width: 0, height: 0, bit_count: 0 }
+
+
+# The audio format of stream `n`. Fails the calling test for any other kind.
+[[test_helper]]
+fn audio_of(avi: @Avi, n: i64) -> AudioFormat
+    let none = AudioFormat {
+        format_tag: 0, channels: 0, sample_rate: 0, byte_rate: 0, block_align: 0, bits_per_sample: 0
+    }
+    let s: Stream = match avi.stream(n)
+        Some(s) => s
+        None =>
+            assert false, "the stream exists"
+            return none
+    match s.kind
+        StreamKind.Audio(a) => a
+        StreamKind.Video(_) =>
+            assert false, "an audio stream"
+            none
+        StreamKind.Other(_) =>
+            assert false, "an audio stream"
+            none
+
+
+# Packet `i`. Fails the calling test when there is none.
+[[test_helper]]
+fn packet_at(avi: @Avi, i: i64) -> Packet
+    match avi.packet(i)
+        Some(p) => p
+        None =>
+            assert false, "the packet exists"
+            Packet { stream: -1, keyframe: false, pts: -1, offset: 0, size: 0 }
+
+
+# The demuxer's packets of `<name>.avi`, stream by stream, are ffmpeg's in
+# `<name>.framecrc`: the same count, timestamps, sizes and keyframe flags.
+[[test_helper]]
+fn matches_ffmpeg(name: StrView, framecrc_name: StrView)
+    let bytes: String = fixture(name)
+    let avi: Avi = opened(@bytes)
+    let want: Vec<ExpectedPacket> = framecrc(framecrc_name)
+    assert avi.packet_count() == want.len(), "as many packets as ffmpeg reads"
+    for s in 0..avi.stream_count()
+        var mine: i64 = 0
+        for w in 0..want.len()
+            if want[w].stream != s
+                continue
+            loop
+                if mine >= avi.packet_count() or packet_at(@avi, mine).stream == s
+                    break
+                mine += 1
+            let p: Packet = packet_at(@avi, mine)
+            assert p.stream == s, "a packet of this stream"
+            assert p.pts == want[w].pts, "ffmpeg's timestamp"
+            assert p.size == want[w].size, "ffmpeg's size"
+            assert p.keyframe == want[w].keyframe, "ffmpeg's keyframe flag"
+            mine += 1
+
+
+# The number of the packet `seek` lands on. Fails the calling test on None.
+[[test_helper]]
+fn seek_to(avi: @Avi, stream: i64, time_us: i64) -> i64
+    match avi.seek(stream, time_us)
+        Some(n) => n
+        None =>
+            assert false, "the seek lands"
+            -1
+
+
+[[test]]
+fn test_avi_open_lists_the_streams() -> i32
+    let bytes: String = fixture("mjpeg_pcm.avi")
+    let avi: Avi = opened(@bytes)
+    assert avi.header.micros_per_frame == 100000, "10 fps"
+    assert avi.header.width == 32, "avih width"
+    assert avi.header.height == 24, "avih height"
+    assert avi.stream_count() == 2, "video and audio"
+    let v: VideoFormat = video_of(@avi, 0)
+    assert v.codec.eq(fourcc("MJPG")), "MJPEG"
+    assert v.width == 32, "32 wide"
+    assert v.height == 24, "24 high"
+    let a: AudioFormat = audio_of(@avi, 1)
+    assert a.format_tag == 1, "WAVE_FORMAT_PCM"
+    assert a.channels == 1, "mono"
+    assert a.sample_rate == 8000, "8 kHz"
+    assert a.block_align == 2, "one s16 sample a block"
+    assert a.bits_per_sample == 16, "s16"
+    assert avi.stream(2).is_none(), "no third stream"
+    assert avi.stream(-1).is_none(), "no stream -1"
+    0
+
+
+[[test]]
+fn test_avi_packets_match_ffmpeg_mjpeg_and_pcm() -> i32
+    matches_ffmpeg("mjpeg_pcm.avi", "mjpeg_pcm.framecrc")
+    0
+
+
+[[test]]
+fn test_avi_packets_match_ffmpeg_keyframe_flags() -> i32
+    matches_ffmpeg("mpeg4_gop.avi", "mpeg4_gop.framecrc")
+    0
+
+
+[[test]]
+fn test_avi_packets_are_in_file_order() -> i32
+    let bytes: String = fixture("mjpeg_pcm.avi")
+    let avi: Avi = opened(@bytes)
+    for i in 1..avi.packet_count()
+        assert packet_at(
+            @avi, i
+        ).offset > packet_at(@avi, i - 1).offset, "each payload after the last"
+    assert avi.packet(avi.packet_count()).is_none(), "no packet past the last"
+    0
+
+
+[[test]]
+fn test_avi_stream_time_us_uses_scale_and_rate() -> i32
+    let bytes: String = fixture("mjpeg_pcm.avi")
+    let avi: Avi = opened(@bytes)
+    match avi.stream(0)
+        Some(s) =>
+            assert s.time_us(10).unwrap_or(-1) == MICROS_PER_SECOND, "frame 10 at 10 fps is 1 s"
+        None =>
+            assert false, "a video stream"
+    match avi.stream(1)
+        Some(s) =>
+            assert s.time_us(1024).unwrap_or(-1) == 128000, "sample 1024 at 8 kHz is 128 ms"
+        None =>
+            assert false, "an audio stream"
+    0
+
+
+[[test]]
+fn test_avi_seek_lands_on_the_last_keyframe_at_or_before() -> i32
+    let gop_bytes: String = fixture("mpeg4_gop.avi")
+    let gop: Avi = opened(@gop_bytes)
+    let n: i64 = seek_to(@gop, 0, MICROS_PER_SECOND)
+    assert packet_at(@gop, n).pts == 8, "frame 10 is not a keyframe; 8 is"
+    assert packet_at(@gop, n).keyframe, "a keyframe"
+    assert packet_at(@gop, seek_to(@gop, 0, 1200000)).pts == 12, "1.2 s is keyframe 12 itself"
+    assert packet_at(@gop, seek_to(@gop, 0, -5)).pts == 0, "before the start is the first keyframe"
+    assert packet_at(
+        @gop, seek_to(@gop, 0, 60 * MICROS_PER_SECOND)
+    ).pts == 16, "past the end is the last keyframe"
+    assert gop.seek(1, 0).is_none(), "there is no stream 1"
+
+    let bytes: String = fixture("mjpeg_pcm.avi")
+    let avi: Avi = opened(@bytes)
+    let v: Packet = packet_at(@avi, seek_to(@avi, 0, MICROS_PER_SECOND))
+    assert v.stream == 0, "the video stream"
+    assert v.pts == 10, "every MJPEG frame is a keyframe"
+    let a: Packet = packet_at(@avi, seek_to(@avi, 1, MICROS_PER_SECOND))
+    assert a.stream == 1, "the audio stream"
+    assert a.pts == 7168, "the audio chunk holding sample 8000"
+    0
+
+
+[[test]]
+fn test_avi_reads_a_packet_payload() -> i32
+    let bytes: String = fixture("mjpeg_pcm.avi")
+    let avi: Avi = opened(@bytes)
+    var src = MemSource.new(bytes.as_view().as_bytes())
+    var buf: [4096]u8 = [0; 4096]
+    let first: Packet = packet_at(@avi, 0)
+    match read_packet(@&src, @first, @buf)
+        Ok(data) =>
+            assert data.len == first.size, "the whole payload"
+            assert data[0] == 0xFF and data[1] == 0xD8, "a JPEG starts with SOI"
+            assert data[data.len - 2] == 0xFF and data[data.len - 1] == 0xD9, "and ends with EOI"
+        Err(_) =>
+            assert false, "the payload reads"
+    var small: [16]u8 = [0; 16]
+    match read_packet(@&src, @first, @small)
+        Ok(_) =>
+            assert false, "16 bytes do not hold a frame"
+        Err(e) =>
+            match e
+                AviError.BufferTooSmall(need) =>
+                    assert need == first.size, "the size it needs"
+                _ =>
+                    assert false, "BufferTooSmall"
+    0
+
+
+[[test]]
+fn test_avi_scans_movi_when_there_is_no_idx1() -> i32
+    let indexed_bytes: String = fixture("tiny.avi")
+    let indexed: Avi = opened(@indexed_bytes)
+    let scanned_bytes: String = fixture("tiny_noidx.avi")
+    let scanned: Avi = opened(@scanned_bytes)
+    assert indexed.indexed, "tiny.avi has idx1"
+    assert not scanned.indexed, "tiny_noidx.avi has none"
+    assert scanned.packet_count() == 6, "three frames and three audio chunks, inside LIST rec"
+    for i in 0..6
+        let a: Packet = packet_at(@indexed, i)
+        let b: Packet = packet_at(@scanned, i)
+        assert a.stream == b.stream, "the same stream"
+        assert a.pts == b.pts, "the same timestamp"
+        assert a.size == b.size, "the same size"
+    var src = MemSource.new(scanned_bytes.as_view().as_bytes())
+    var buf: [16]u8 = [0; 16]
+    let frame_two: Packet = packet_at(@scanned, 4)
+    match read_packet(@&src, @frame_two, @buf)
+        Ok(data) =>
+            assert data.len == 12, "a 12-byte frame"
+            assert data[0] == 2 and data[11] == 2, "frame 2's bytes"
+        Err(_) =>
+            assert false, "the payload reads"
+    0
+
+
+[[test]]
+fn test_avi_reads_idx1_offsets_from_the_start_of_the_file() -> i32
+    let relative_bytes: String = fixture("tiny.avi")
+    let relative: Avi = opened(@relative_bytes)
+    let absolute_bytes: String = fixture("tiny_absolute_idx1.avi")
+    let absolute: Avi = opened(@absolute_bytes)
+    assert absolute.packet_count() == 6, "every entry"
+    for i in 0..6
+        assert packet_at(@absolute, i).offset == packet_at(@relative, i).offset, "the same payload"
+    0
+
+
+[[test]]
+fn test_avi_reads_past_an_opendml_super_index() -> i32
+    let bytes: String = fixture("tiny_odml.avi")
+    let avi: Avi = opened(@bytes)
+    assert avi.packet_count() == 6, "the indx is skipped and idx1 read"
+    assert packet_at(@avi, 5).pts == 8, "audio chunk 3 at sample 8"
+    0
+
+
+[[test]]
+fn test_avi_refuses_an_opendml_extension_past_the_first_riff() -> i32
+    match refusal("avix.avi")
+        AviError.OpenDml => pass
+        _ =>
+            assert false, "OpenDml"
+    0
+
+
+[[test]]
+fn test_avi_refuses_a_truncated_file() -> i32
+    match refusal("bad_truncated.avi")
+        AviError.Truncated(at) =>
+            assert at == 0, "the RIFF runs past the end"
+        _ =>
+            assert false, "Truncated"
+    0
+
+
+[[test]]
+fn test_avi_refuses_a_chunk_larger_than_its_parent() -> i32
+    match refusal("bad_strh_size.avi")
+        AviError.Oversized(_) => pass
+        _ =>
+            assert false, "Oversized: the strh is larger than its strl"
+    match refusal("bad_movi_size.avi")
+        AviError.Oversized(_) => pass
+        _ =>
+            assert false, "Oversized: the movi list is larger than the RIFF"
+    0
+
+
+[[test]]
+fn test_avi_refuses_an_index_entry_outside_movi() -> i32
+    match refusal("bad_idx1_offset.avi")
+        AviError.BadIndex(entry) =>
+            assert entry == 0, "the first entry"
+        _ =>
+            assert false, "BadIndex"
+    match refusal("bad_idx1_late_offset.avi")
+        AviError.BadIndex(entry) =>
+            assert entry == 2, "an offset before the first chunk of movi"
+        _ =>
+            assert false, "BadIndex"
+    match refusal("bad_idx1_size.avi")
+        AviError.BadIndex(entry) =>
+            assert entry == 1, "a size past movi"
+        _ =>
+            assert false, "BadIndex"
+    0
+
+
+[[test]]
+fn test_avi_refuses_a_chunk_of_an_undeclared_stream() -> i32
+    match refusal("bad_stream_number.avi")
+        AviError.UnknownStream(n) =>
+            assert n == 7, "stream 07, listed in idx1"
+        _ =>
+            assert false, "UnknownStream"
+    match refusal("bad_stream_number_noidx.avi")
+        AviError.UnknownStream(n) =>
+            assert n == 7, "stream 07, found in movi"
+        _ =>
+            assert false, "UnknownStream"
+    0
+
+
+[[test]]
+fn test_avi_refuses_a_stream_without_a_rate() -> i32
+    match refusal("bad_rate.avi")
+        AviError.BadRate(n) =>
+            assert n == 0, "stream 0"
+        _ =>
+            assert false, "BadRate"
+    0
+
+
+[[test]]
+fn test_avi_refuses_other_riff_forms_and_non_riff_bytes() -> i32
+    match refusal("bad_wave.avi")
+        AviError.NotAvi(form) =>
+            assert form.eq(fourcc("WAVE")), "a WAVE file"
+        _ =>
+            assert false, "NotAvi"
+    let text: [12]u8 = ['n', 'o', 't', ' ', 'a', 'n', ' ', 'A', 'V', 'I', '!', '\n']
+    var src = MemSource.new(@text)
+    match avi_open(@&src)
+        Ok(_) =>
+            assert false, "text is not an AVI"
+        Err(e) =>
+            match e
+                AviError.NotRiff => pass
+                _ =>
+                    assert false, "NotRiff"
+    let empty: [0]u8 = []
+    var nothing = MemSource.new(@empty)
+    match avi_open(@&nothing)
+        Ok(_) =>
+            assert false, "no bytes is not an AVI"
+        Err(e) =>
+            match e
+                AviError.NotRiff => pass
+                _ =>
+                    assert false, "NotRiff for an empty source"
+    0
+
+
+[[test]]
+fn test_avi_refuses_bytes_after_the_riff() -> i32
+    match refusal("bad_trailing.avi")
+        AviError.TrailingData(at) =>
+            assert at == 536, "right after tiny.avi's 536 bytes"
+        _ =>
+            assert false, "TrailingData"
+    0

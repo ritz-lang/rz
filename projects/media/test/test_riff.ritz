@@ -1,0 +1,131 @@
+# test/test_riff.ritz - RIFF chunk headers: codes, sizes checked against the
+# parent, padding, and list types.
+
+import ritzlib.string { String, string_new }
+
+import media.riff { Chunk, FourCC, RiffError, fourcc, read_chunk, read_fourcc, read_list_type }
+import media.source { MemSource, SourceError }
+
+
+# A JUNK chunk of 3 bytes and its pad byte, then an empty idx1 chunk.
+const TWO_CHUNKS: [20]u8 = [
+    'J', 'U', 'N', 'K', 3, 0, 0, 0, 1, 2, 3, 0,
+    'i', 'd', 'x', '1', 0, 0, 0, 0
+]
+
+
+# The chunk at `at` inside `parent_end`. Fails the calling test on Err.
+[[test_helper]]
+fn chunk_in(src: @&MemSource, at: i64, parent_end: i64) -> Chunk
+    match read_chunk(src, at, parent_end)
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the chunk reads"
+            Chunk { id: fourcc("none"), at: -1, size: 0 }
+
+
+# True when reading the chunk at `at` inside `parent_end` is Oversized(at).
+fn is_oversized(src: @&MemSource, at: i64, parent_end: i64) -> bool
+    match read_chunk(src, at, parent_end)
+        Ok(_) => false
+        Err(e) =>
+            match e
+                RiffError.Oversized(where) => where == at
+                RiffError.Io(_) => false
+                RiffError.Short(_) => false
+
+
+[[test]]
+fn test_fourcc_spells_the_bytes_in_file_order() -> i32
+    let code: FourCC = fourcc("movi")
+    assert code.byte(0) == 'm', "the first byte"
+    assert code.byte(3) == 'i', "the last byte"
+    assert code.code == 0x69766F6D, "little-endian, as the file stores it"
+    assert fourcc("rec").eq(fourcc("rec ")), "a short code is space-padded"
+    assert not code.eq(fourcc("MOVI")), "case matters"
+    var out: String = string_new()
+    code.push_to(@&out)
+    assert out.eq("movi"), "push_to appends the four characters"
+    0
+
+
+[[test]]
+fn test_read_chunk_gives_the_header_and_where_the_next_starts() -> i32
+    var src = MemSource.new(@TWO_CHUNKS)
+    let junk: Chunk = chunk_in(@&src, 0, 20)
+    assert junk.id.eq(fourcc("JUNK")), "the id"
+    assert junk.size == 3, "the declared size"
+    assert junk.data_at() == 8, "the payload after the header"
+    assert junk.data_end() == 11, "three bytes of payload"
+    assert junk.next_at(20) == 12, "the next chunk after the pad byte"
+    assert junk.next_at(11) == 11, "a last chunk may omit its pad"
+    assert not junk.is_list(), "JUNK holds no children"
+    let idx1: Chunk = chunk_in(@&src, junk.next_at(20), 20)
+    assert idx1.id.eq(fourcc("idx1")), "the second chunk"
+    assert idx1.size == 0, "empty"
+    0
+
+
+[[test]]
+fn test_read_chunk_refuses_a_chunk_outside_its_parent() -> i32
+    var src = MemSource.new(@TWO_CHUNKS)
+    assert is_oversized(@&src, 0, 10), "3 bytes of payload do not fit a parent ending at 10"
+    assert is_oversized(@&src, 12, 19), "a header does not fit 7 bytes"
+    assert is_oversized(@&src, -1, 20), "a negative offset"
+    0
+
+
+[[test]]
+fn test_read_list_type_reads_the_type_or_refuses_a_short_list() -> i32
+    let lists: [24]u8 = [
+        'L', 'I', 'S', 'T', 4, 0, 0, 0, 'm', 'o', 'v', 'i',
+        'L', 'I', 'S', 'T', 2, 0, 0, 0, 'r', 'e', 0, 0
+    ]
+    var src = MemSource.new(@lists)
+    let movi: Chunk = chunk_in(@&src, 0, 24)
+    assert movi.is_list(), "a LIST"
+    assert movi.children_at() == 12, "children after the type"
+    match read_list_type(@&src, @movi)
+        Ok(t) =>
+            assert t.eq(fourcc("movi")), "the list type"
+        Err(_) =>
+            assert false, "the type reads"
+    let short: Chunk = chunk_in(@&src, 12, 24)
+    match read_list_type(@&src, @short)
+        Ok(_) =>
+            assert false, "2 bytes hold no type"
+        Err(e) =>
+            match e
+                RiffError.Short(id) =>
+                    assert id.eq(fourcc("LIST")), "the short chunk's id"
+                RiffError.Oversized(_) =>
+                    assert false, "Short, not Oversized"
+                RiffError.Io(_) =>
+                    assert false, "Short, not Io"
+    0
+
+
+[[test]]
+fn test_read_fourcc_reports_a_read_past_the_end() -> i32
+    var src = MemSource.new(@TWO_CHUNKS)
+    match read_fourcc(@&src, 12)
+        Ok(code) =>
+            assert code.eq(fourcc("idx1")), "the code at 12"
+        Err(_) =>
+            assert false, "bytes 12..16 read"
+    match read_fourcc(@&src, 18)
+        Ok(_) =>
+            assert false, "bytes 18..22 of 20 do not read"
+        Err(e) =>
+            match e
+                RiffError.Io(io) =>
+                    match io
+                        SourceError.OutOfRange(at) =>
+                            assert at == 18, "the offset asked for"
+                        SourceError.Io(_) =>
+                            assert false, "memory has no I/O error"
+                RiffError.Oversized(_) =>
+                    assert false, "Io, not Oversized"
+                RiffError.Short(_) =>
+                    assert false, "Io, not Short"
+    0
