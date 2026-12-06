@@ -4,8 +4,9 @@
 # The 172 cases in test/js/ are the sage tests that belong to z8, ported to
 # end-to-end JavaScript; sage's two float.ritz tests moved to F1's ritzlib
 # suite, so together the 174 are ported. Expectations were generated under
-# the pinned Node 22 LTS (test/js/README.md). z8 does not run scripts yet, so
-# every case is a tracked expected failure, listed by name: green now means
+# the pinned Node 22 LTS (test/js/README.md). The VM runs compiled programs,
+# but z8 has no JavaScript parser yet (#5973), so `z8 file.js` runs nothing
+# and every case is a tracked expected failure, listed by name: green now means
 # "all still failing for the expected reason", not "JavaScript works". An
 # unexpected pass (XPASS) fails this gate so the case is promoted the moment
 # the engine makes it true.
@@ -14,8 +15,9 @@
 # the same way. Every case in both directories also runs under --gc-stress
 # and must behave exactly as it does without it: the same stdout and exit
 # status, never a leak (exit 3, the end-of-script check) and never a signal.
-# Until the engine runs scripts that check proves the flag and the leak
-# check are wired; once it does, a difference is a rooting bug.
+# The collector does not yet trace the realm's object model the VM runs on
+# (#6018), so for now the check proves only that the flag is accepted; once
+# it does, a difference is a rooting bug.
 #
 # RITZ_REF_NODE=/path/to/node re-runs every case against the reference and
 # fails if an expectation has drifted. An unset or missing reference is a
@@ -115,10 +117,10 @@ run_case() {
     "$BIN" "${ENGINE_ARGS[@]}" "$js" > "$TMP/out" 2> "$TMP/err"
     rc=$?
     if matches "$base" "$want_rc" "$rc"; then
-        echo "XPASS: $name matches its expectation; remove it from the tracked expected failures (#5183)" >&2
+        echo "XPASS: $name matches its expectation; remove it from the tracked expected failures (#5973)" >&2
         xpass=$((xpass + 1))
     else
-        echo "EXPECTED FAIL $name (#5183)"
+        echo "EXPECTED FAIL $name (#5973)"
         expected_fail=$((expected_fail + 1))
     fi
 
@@ -155,7 +157,7 @@ if [ "$node_state" = running ]; then
 else
     echo "node reference: SKIPPED ($node_skipped cases; RITZ_REF_NODE unset; expectations from node v22.23.5)"
 fi
-echo "sage corpus: $total cases here (+2 in F1's float suite); gc corpus: $gc_total cases; $expected_fail tracked expected failures (#5183), $xpass XPASS"
+echo "sage corpus: $total cases here (+2 in F1's float suite); gc corpus: $gc_total cases; $expected_fail tracked expected failures (#5973), $xpass XPASS"
 echo "gc-stress: $stress_ok cases unchanged under --gc-stress, $stress_bad changed, leaked or crashed"
 
 [ "$missing" -eq 0 ] || { echo "FAIL: $missing case(s) missing .out" >&2; exit 1; }

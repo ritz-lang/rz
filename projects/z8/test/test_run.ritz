@@ -1,0 +1,1178 @@
+# test_run: programs compiled from hand-built ASTs and run on the VM against
+# a realm with its intrinsics installed (docs/DESIGN.md §4).
+#
+# The parser does not exist yet, so each test builds its tree with
+# test/support/ast_build and states the JavaScript it stands for. Every
+# expected value is what Node prints for that script.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.ast {
+    Ast, NodeId, ast_new, AssignOp, BinOp, FunctionKind, PropertyKind,
+    UnOp, UpdateFixity, UpdateOp, VarKind
+}
+import lib.compile { compile_program }
+import lib.host { Host, HostError, TimerId }
+import lib.value { Value, ValueTag }
+import lib.fault { Completion }
+import lib.vm { Vm, vm_new }
+import test.support.ast_build {
+    accessor, array_lit, assign, binary, block, boolean_lit, call, conditional,
+    declarator, do_while, expr_stmt, for_stmt, function_node, identifier,
+    if_stmt, index, member, null_lit, number, object_lit, program_of, property,
+    return_stmt, spread, string_lit, this_expr, unary, undefined_lit, update,
+    var_decl, while_stmt
+}
+
+# A host that keeps what the script writes to the console.
+struct ConsoleHost
+    console: String
+
+impl Host for ConsoleHost
+    fn write_console(self: @&ConsoleHost, text: StrView) -> Result<(), HostError>
+        self.console.push_str(text)
+        Ok(())
+
+    fn now_ms(self: @ConsoleHost) -> Result<f64, HostError>
+        Ok(0.0)
+
+    fn schedule_timer(self: @&ConsoleHost, delay_ms: i64) -> Result<TimerId, HostError>
+        Err(HostError.Timer)
+
+    fn fetch_module(self: @&ConsoleHost, specifier: StrView,
+                    referrer: StrView) -> Result<String, HostError>
+        Err(HostError.Fetch)
+
+    fn random_seed(self: @&ConsoleHost) -> Result<u64, HostError>
+        Ok(1)
+
+[[test_helper]]
+fn new_vm() -> Vm<ConsoleHost>
+    match vm_new(ConsoleHost { console: string_new() }, 64, 1_048_576)
+        Ok(vm) => vm
+        Err(_) =>
+            assert false, "the realm installs"
+            vm_new(ConsoleHost { console: string_new() }, 64, 1_048_576).unwrap()
+
+# Compile `root` and run it as a script, failing the test on a compile
+# error or an engine fault.
+[[test_helper]]
+fn run_script(vm: @&Vm<ConsoleHost>, ast: @Ast, root: NodeId) -> Completion
+    match compile_program(ast, root)
+        Ok(program) =>
+            match vm.run_program(program)
+                Ok(done) => done
+                Err(fault) =>
+                    print("fault: {fault.to_string().as_view()}\n")
+                    assert false, "the program runs without an engine fault"
+                    Completion.Normal(Value.from_undefined())
+        Err(error) =>
+            print("compile error: {error.describe().as_view()}\n")
+            assert false, "the program compiles"
+            Completion.Normal(Value.from_undefined())
+
+# The value a script returned; a throw fails the test with its message.
+[[test_helper]]
+fn returned(vm: @&Vm<ConsoleHost>, done: Completion) -> Value
+    match done
+        Completion.Normal(v) => v
+        Completion.Throw(v) =>
+            let text: String = vm.describe_thrown(v)
+            print("uncaught: {text.as_view()}\n")
+            assert false, "the script does not throw"
+            Value.from_undefined()
+        Completion.Return(_) =>
+            assert false, "a return is fulfilled at the top level"
+            Value.from_undefined()
+        Completion.Break(_) =>
+            assert false, "nothing breaks"
+            Value.from_undefined()
+        Completion.Continue(_) =>
+            assert false, "nothing continues"
+            Value.from_undefined()
+
+# The script's result as Node's String(result) spells it.
+[[test_helper]]
+fn result_text(vm: @&Vm<ConsoleHost>, ast: @Ast, root: NodeId) -> String
+    let done: Completion = run_script(vm, ast, root)
+    let v: Value = returned(vm, done)
+    match vm.display(v)
+        Some(text) => text
+        None =>
+            assert false, "the result converts to a string"
+            string_new()
+
+# The `Name: message` of what the script throws.
+[[test_helper]]
+fn thrown_text(vm: @&Vm<ConsoleHost>, ast: @Ast, root: NodeId) -> String
+    match run_script(vm, ast, root)
+        Completion.Throw(v) => vm.describe_thrown(v)
+        _ =>
+            assert false, "the script throws"
+            string_new()
+
+[[test_helper]]
+fn expect_text(ast: @Ast, root: NodeId, want: StrView)
+    var vm: Vm<ConsoleHost> = new_vm()
+    let got: String = result_text(@&vm, ast, root)
+    if not got.as_view().eq(want)
+        print("got '{got.as_view()}', want '{want}'\n")
+    assert got.as_view().eq(want), "the script's result"
+
+[[test_helper]]
+fn expect_throw(ast: @Ast, root: NodeId, want: StrView)
+    var vm: Vm<ConsoleHost> = new_vm()
+    let got: String = thrown_text(@&vm, ast, root)
+    if not got.as_view().eq(want)
+        print("got '{got.as_view()}', want '{want}'\n")
+    assert got.as_view().eq(want), "the uncaught error"
+
+# --- Builders for the shapes these scripts repeat ---------------------------
+
+# `kind name = init`.
+fn decl(ast: @&Ast, kind: VarKind, name: StrView, init: NodeId) -> NodeId
+    let target: NodeId = identifier(ast, name)
+    let one: [1]NodeId = [declarator(ast, target, Some(init))]
+    var_decl(ast, kind, @one)
+
+fn ret(ast: @&Ast, value: NodeId) -> NodeId
+    return_stmt(ast, Some(value))
+
+fn stmt(ast: @&Ast, expression: NodeId) -> NodeId
+    expr_stmt(ast, expression)
+
+fn bin(ast: @&Ast, op: BinOp, left: NodeId, right: NodeId) -> NodeId
+    binary(ast, op, left, right)
+
+fn num(ast: @&Ast, n: f64) -> NodeId
+    number(ast, n)
+
+fn str(ast: @&Ast, text: StrView) -> NodeId
+    string_lit(ast, text)
+
+fn name(ast: @&Ast, text: StrView) -> NodeId
+    identifier(ast, text)
+
+# A function of `kind` with no parameters and a block body.
+fn fn0(ast: @&Ast, kind: FunctionKind, body: [NodeId]) -> NodeId
+    let params: [0]NodeId = []
+    let run: NodeId = block(ast, body)
+    function_node(ast, kind, None, @params, run)
+
+# A function of `kind` with one parameter and a block body.
+fn fn1(ast: @&Ast, kind: FunctionKind, param: StrView, body: [NodeId]) -> NodeId
+    let params: [1]NodeId = [identifier(ast, param)]
+    let run: NodeId = block(ast, body)
+    function_node(ast, kind, None, @params, run)
+
+# `callee(arg)`.
+fn call1(ast: @&Ast, callee: NodeId, arg: NodeId) -> NodeId
+    let args: [1]NodeId = [arg]
+    call(ast, callee, @args)
+
+fn call0(ast: @&Ast, callee: NodeId) -> NodeId
+    let args: [0]NodeId = []
+    call(ast, callee, @args)
+
+# `object.method(arg)`.
+fn method1(ast: @&Ast, object: NodeId, method: StrView, arg: NodeId) -> NodeId
+    let callee: NodeId = member(ast, object, method)
+    call1(ast, callee, arg)
+
+# ============================================================================
+# Literals and operators
+# ============================================================================
+
+[[test]]
+fn test_run_arithmetic_follows_number_semantics() -> i32
+    # return [7 - 2 * 3, 7 / 2, -7 % 3, 2 ** 10, 1 / 0, 0 / 0].join()
+    var ast: Ast = ast_new("")
+    let n1: NodeId = num(@&ast, 7.0)
+    let n2: NodeId = num(@&ast, 2.0)
+    let n3: NodeId = num(@&ast, 3.0)
+    let n4: NodeId = bin(@&ast, BinOp.Multiply, n2, n3)
+    let a: NodeId = bin(@&ast, BinOp.Subtract, n1, n4)
+    let n5: NodeId = num(@&ast, 7.0)
+    let n6: NodeId = num(@&ast, 2.0)
+    let b: NodeId = bin(@&ast, BinOp.Divide, n5, n6)
+    let n7: NodeId = num(@&ast, 7.0)
+    let n8: NodeId = unary(@&ast, UnOp.Negate, n7)
+    let n9: NodeId = num(@&ast, 3.0)
+    let c: NodeId = bin(@&ast, BinOp.Remainder, n8, n9)
+    let n10: NodeId = num(@&ast, 2.0)
+    let n11: NodeId = num(@&ast, 10.0)
+    let d: NodeId = bin(@&ast, BinOp.Exponentiate, n10, n11)
+    let n12: NodeId = num(@&ast, 1.0)
+    let n13: NodeId = num(@&ast, 0.0)
+    let e: NodeId = bin(@&ast, BinOp.Divide, n12, n13)
+    let n14: NodeId = num(@&ast, 0.0)
+    let n15: NodeId = num(@&ast, 0.0)
+    let f: NodeId = bin(@&ast, BinOp.Divide, n14, n15)
+    let elements: [6]NodeId = [a, b, c, d, e, f]
+    let list: NodeId = array_lit(@&ast, @elements)
+    let n16: NodeId = member(@&ast, list, "join")
+    let n17: NodeId = call0(@&ast, n16)
+    let n18: NodeId = ret(@&ast, n17)
+    let body: [1]NodeId = [n18]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_text(@ast, root, "1,3.5,-1,1024,Infinity,NaN")
+    0
+
+[[test]]
+fn test_run_plus_concatenates_when_either_side_is_a_string() -> i32
+    # return "a" + 1 + true + null + (1 + 2)
+    var ast: Ast = ast_new("")
+    let n19: NodeId = str(@&ast, "a")
+    let n20: NodeId = num(@&ast, 1.0)
+    let s1: NodeId = bin(@&ast, BinOp.Add, n19, n20)
+    let n21: NodeId = boolean_lit(@&ast, true)
+    let s2: NodeId = bin(@&ast, BinOp.Add, s1, n21)
+    let n22: NodeId = null_lit(@&ast)
+    let s3: NodeId = bin(@&ast, BinOp.Add, s2, n22)
+    let n23: NodeId = num(@&ast, 1.0)
+    let n24: NodeId = num(@&ast, 2.0)
+    let sum: NodeId = bin(@&ast, BinOp.Add, n23, n24)
+    let s4: NodeId = bin(@&ast, BinOp.Add, s3, sum)
+    let n25: NodeId = ret(@&ast, s4)
+    let body: [1]NodeId = [n25]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_text(@ast, root, "a1truenull3")
+    0
+
+[[test]]
+fn test_run_bitwise_and_shift_operators_work_on_int32() -> i32
+    # return [-1 >>> 28, 1 << 31, ~5, (5 & 3) | (8 ^ 1), -16 >> 2, 4294967297 | 0].join()
+    var ast: Ast = ast_new("")
+    let n26: NodeId = num(@&ast, 1.0)
+    let n27: NodeId = unary(@&ast, UnOp.Negate, n26)
+    let n28: NodeId = num(@&ast, 28.0)
+    let a: NodeId = bin(@&ast, BinOp.ShiftRightUnsigned, n27, n28)
+    let n29: NodeId = num(@&ast, 1.0)
+    let n30: NodeId = num(@&ast, 31.0)
+    let b: NodeId = bin(@&ast, BinOp.ShiftLeft, n29, n30)
+    let n31: NodeId = num(@&ast, 5.0)
+    let c: NodeId = unary(@&ast, UnOp.BitNot, n31)
+    let n32: NodeId = num(@&ast, 5.0)
+    let n33: NodeId = num(@&ast, 3.0)
+    let n34: NodeId = bin(@&ast, BinOp.BitAnd, n32, n33)
+    let n35: NodeId = num(@&ast, 8.0)
+    let n36: NodeId = num(@&ast, 1.0)
+    let n37: NodeId = bin(@&ast, BinOp.BitXor, n35, n36)
+    let d: NodeId = bin(@&ast, BinOp.BitOr, n34, n37)
+    let n38: NodeId = num(@&ast, 16.0)
+    let n39: NodeId = unary(@&ast, UnOp.Negate, n38)
+    let n40: NodeId = num(@&ast, 2.0)
+    let e: NodeId = bin(@&ast, BinOp.ShiftRight, n39, n40)
+    let n41: NodeId = num(@&ast, 4294967297.0)
+    let n42: NodeId = num(@&ast, 0.0)
+    let f: NodeId = bin(@&ast, BinOp.BitOr, n41, n42)
+    let elements: [6]NodeId = [a, b, c, d, e, f]
+    let list: NodeId = array_lit(@&ast, @elements)
+    let n43: NodeId = member(@&ast, list, "join")
+    let n44: NodeId = call0(@&ast, n43)
+    let n45: NodeId = ret(@&ast, n44)
+    let body: [1]NodeId = [n45]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_text(@ast, root, "15,-2147483648,-6,9,-4,1")
+    0
+
+[[test]]
+fn test_run_equality_and_comparison_follow_the_abstract_operations() -> i32
+    # return [1 == "1", 1 === "1", null == undefined, null == 0, "b" > "a",
+    #         "10" < "9", 10 < 9, NaN <= NaN, 2 >= "2", !0].join()
+    var ast: Ast = ast_new("")
+    let n46: NodeId = num(@&ast, 1.0)
+    let n47: NodeId = str(@&ast, "1")
+    let a: NodeId = bin(@&ast, BinOp.Equal, n46, n47)
+    let n48: NodeId = num(@&ast, 1.0)
+    let n49: NodeId = str(@&ast, "1")
+    let b: NodeId = bin(@&ast, BinOp.StrictEqual, n48, n49)
+    let n50: NodeId = null_lit(@&ast)
+    let n51: NodeId = undefined_lit(@&ast)
+    let c: NodeId = bin(@&ast, BinOp.Equal, n50, n51)
+    let n52: NodeId = null_lit(@&ast)
+    let n53: NodeId = num(@&ast, 0.0)
+    let d: NodeId = bin(@&ast, BinOp.Equal, n52, n53)
+    let n54: NodeId = str(@&ast, "b")
+    let n55: NodeId = str(@&ast, "a")
+    let e: NodeId = bin(@&ast, BinOp.Greater, n54, n55)
+    let n56: NodeId = str(@&ast, "10")
+    let n57: NodeId = str(@&ast, "9")
+    let f: NodeId = bin(@&ast, BinOp.Less, n56, n57)
+    let n58: NodeId = num(@&ast, 10.0)
+    let n59: NodeId = num(@&ast, 9.0)
+    let g: NodeId = bin(@&ast, BinOp.Less, n58, n59)
+    let nan: NodeId = name(@&ast, "NaN")
+    let n60: NodeId = name(@&ast, "NaN")
+    let h: NodeId = bin(@&ast, BinOp.LessEqual, nan, n60)
+    let n61: NodeId = num(@&ast, 2.0)
+    let n62: NodeId = str(@&ast, "2")
+    let i: NodeId = bin(@&ast, BinOp.GreaterEqual, n61, n62)
+    let n63: NodeId = num(@&ast, 0.0)
+    let j: NodeId = unary(@&ast, UnOp.Not, n63)
+    let elements: [10]NodeId = [a, b, c, d, e, f, g, h, i, j]
+    let list: NodeId = array_lit(@&ast, @elements)
+    let n64: NodeId = member(@&ast, list, "join")
+    let n65: NodeId = call0(@&ast, n64)
+    let n66: NodeId = ret(@&ast, n65)
+    let body: [1]NodeId = [n66]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_text(@ast, root, "true,false,true,false,true,true,false,false,true,true")
+    0
+
+[[test]]
+fn test_run_typeof_names_each_kind() -> i32
+    # return [typeof 1, typeof "s", typeof true, typeof undefined, typeof null,
+    #         typeof {}, typeof function () {}, typeof console.log].join()
+    var ast: Ast = ast_new("")
+    let none: [0]NodeId = []
+    let n67: NodeId = num(@&ast, 1.0)
+    let a: NodeId = unary(@&ast, UnOp.Typeof, n67)
+    let n68: NodeId = str(@&ast, "s")
+    let b: NodeId = unary(@&ast, UnOp.Typeof, n68)
+    let n69: NodeId = boolean_lit(@&ast, true)
+    let c: NodeId = unary(@&ast, UnOp.Typeof, n69)
+    let n70: NodeId = undefined_lit(@&ast)
+    let d: NodeId = unary(@&ast, UnOp.Typeof, n70)
+    let n71: NodeId = null_lit(@&ast)
+    let e: NodeId = unary(@&ast, UnOp.Typeof, n71)
+    let n72: NodeId = object_lit(@&ast, @none)
+    let f: NodeId = unary(@&ast, UnOp.Typeof, n72)
+    let n73: NodeId = fn0(@&ast, FunctionKind.Expression, @none)
+    let g: NodeId = unary(@&ast, UnOp.Typeof, n73)
+    let n74: NodeId = name(@&ast, "console")
+    let n75: NodeId = member(@&ast, n74, "log")
+    let h: NodeId = unary(@&ast, UnOp.Typeof, n75)
+    let elements: [8]NodeId = [a, b, c, d, e, f, g, h]
+    let list: NodeId = array_lit(@&ast, @elements)
+    let n76: NodeId = member(@&ast, list, "join")
+    let n77: NodeId = call0(@&ast, n76)
+    let n78: NodeId = ret(@&ast, n77)
+    let body: [1]NodeId = [n78]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_text(@ast, root, "number,string,boolean,undefined,object,object,function,function")
+    0
+
+[[test]]
+fn test_run_logical_operators_short_circuit_to_an_operand() -> i32
+    # return [0 || "x", 1 && 2, null ?? 3, 0 ?? 3, (1 ? "y" : "n"), void 1].join()
+    var ast: Ast = ast_new("")
+    let n79: NodeId = num(@&ast, 0.0)
+    let n80: NodeId = str(@&ast, "x")
+    let a: NodeId = bin(@&ast, BinOp.LogicalOr, n79, n80)
+    let n81: NodeId = num(@&ast, 1.0)
+    let n82: NodeId = num(@&ast, 2.0)
+    let b: NodeId = bin(@&ast, BinOp.LogicalAnd, n81, n82)
+    let n83: NodeId = null_lit(@&ast)
+    let n84: NodeId = num(@&ast, 3.0)
+    let c: NodeId = bin(@&ast, BinOp.Nullish, n83, n84)
+    let n85: NodeId = num(@&ast, 0.0)
+    let n86: NodeId = num(@&ast, 3.0)
+    let d: NodeId = bin(@&ast, BinOp.Nullish, n85, n86)
+    let n87: NodeId = num(@&ast, 1.0)
+    let n88: NodeId = str(@&ast, "y")
+    let n89: NodeId = str(@&ast, "n")
+    let e: NodeId = conditional(@&ast, n87, n88, n89)
+    let n90: NodeId = num(@&ast, 1.0)
+    let f: NodeId = unary(@&ast, UnOp.Void, n90)
+    let elements: [6]NodeId = [a, b, c, d, e, f]
+    let list: NodeId = array_lit(@&ast, @elements)
+    let n91: NodeId = member(@&ast, list, "join")
+    let n92: NodeId = call0(@&ast, n91)
+    let n93: NodeId = ret(@&ast, n92)
+    let body: [1]NodeId = [n93]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_text(@ast, root, "x,2,3,0,y,")
+    0
+
+# ============================================================================
+# Bindings and control flow
+# ============================================================================
+
+[[test]]
+fn test_run_loops_and_branches_sum_one_to_ten() -> i32
+    # var total = 0;
+    # for (let i = 1; i <= 10; i++) { if (i % 2) total += i; else total = total + i; }
+    # var n = 0; while (n < 3) n++; do { n += 10; } while (false);
+    # return total + ":" + n
+    var ast: Ast = ast_new("")
+    let n94: NodeId = num(@&ast, 0.0)
+    let total_decl: NodeId = decl(@&ast, VarKind.Var, "total", n94)
+    let n95: NodeId = num(@&ast, 1.0)
+    let loop_init: NodeId = decl(@&ast, VarKind.Let, "i", n95)
+    let n96: NodeId = name(@&ast, "i")
+    let n97: NodeId = num(@&ast, 10.0)
+    let loop_test: NodeId = bin(@&ast, BinOp.LessEqual, n96, n97)
+    let n98: NodeId = name(@&ast, "i")
+    let loop_step: NodeId = update(@&ast, UpdateOp.Increment, UpdateFixity.Postfix, n98)
+    let n99: NodeId = name(@&ast, "i")
+    let n100: NodeId = num(@&ast, 2.0)
+    let odd: NodeId = bin(@&ast, BinOp.Remainder, n99, n100)
+    let n101: NodeId = name(@&ast, "total")
+    let n102: NodeId = name(@&ast, "i")
+    let n103: NodeId = assign(@&ast, AssignOp.Add, n101, n102)
+    let add_odd: NodeId = stmt(@&ast, n103)
+    let n104: NodeId = name(@&ast, "total")
+    let n105: NodeId = name(@&ast, "i")
+    let sum: NodeId = bin(@&ast, BinOp.Add, n104, n105)
+    let n106: NodeId = name(@&ast, "total")
+    let n107: NodeId = assign(@&ast, AssignOp.Assign, n106, sum)
+    let add_even: NodeId = stmt(@&ast, n107)
+    let branch: NodeId = if_stmt(@&ast, odd, add_odd, Some(add_even))
+    let loop_body: [1]NodeId = [branch]
+    let n108: NodeId = block(@&ast, @loop_body)
+    let for_loop: NodeId = for_stmt(@&ast, Some(loop_init), Some(loop_test), Some(loop_step), n108)
+    let n109: NodeId = num(@&ast, 0.0)
+    let n_decl: NodeId = decl(@&ast, VarKind.Var, "n", n109)
+    let n110: NodeId = name(@&ast, "n")
+    let n111: NodeId = num(@&ast, 3.0)
+    let while_test: NodeId = bin(@&ast, BinOp.Less, n110, n111)
+    let n112: NodeId = name(@&ast, "n")
+    let n113: NodeId = update(@&ast, UpdateOp.Increment, UpdateFixity.Postfix, n112)
+    let while_body: NodeId = stmt(@&ast, n113)
+    let while_loop: NodeId = while_stmt(@&ast, while_test, while_body)
+    let n114: NodeId = name(@&ast, "n")
+    let n115: NodeId = num(@&ast, 10.0)
+    let n116: NodeId = assign(@&ast, AssignOp.Add, n114, n115)
+    let n117: NodeId = stmt(@&ast, n116)
+    let do_body: [1]NodeId = [n117]
+    let n118: NodeId = block(@&ast, @do_body)
+    let n119: NodeId = boolean_lit(@&ast, false)
+    let do_loop: NodeId = do_while(@&ast, n118, n119)
+    let n120: NodeId = name(@&ast, "total")
+    let n121: NodeId = str(@&ast, ":")
+    let n122: NodeId = bin(@&ast, BinOp.Add, n120, n121)
+    let n123: NodeId = name(@&ast, "n")
+    let joined: NodeId = bin(@&ast, BinOp.Add, n122, n123)
+    let n124: NodeId = ret(@&ast, joined)
+    let body: [6]NodeId = [total_decl, for_loop, n_decl, while_loop, do_loop, n124]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_text(@ast, root, "55:13")
+    0
+
+[[test]]
+fn test_run_a_closure_keeps_its_captured_binding() -> i32
+    # function counter() { let n = 0; return () => { n++; return n; }; }
+    # var next = counter(); next(); next(); return next()
+    var ast: Ast = ast_new("")
+    let n125: NodeId = name(@&ast, "n")
+    let n126: NodeId = update(@&ast, UpdateOp.Increment, UpdateFixity.Postfix, n125)
+    let bump: NodeId = stmt(@&ast, n126)
+    let n127: NodeId = name(@&ast, "n")
+    let n128: NodeId = ret(@&ast, n127)
+    let arrow_body: [2]NodeId = [bump, n128]
+    let arrow: NodeId = fn0(@&ast, FunctionKind.Arrow, @arrow_body)
+    let n129: NodeId = num(@&ast, 0.0)
+    let n130: NodeId = decl(@&ast, VarKind.Let, "n", n129)
+    let n131: NodeId = ret(@&ast, arrow)
+    let counter_body: [2]NodeId = [n130, n131]
+    let params: [0]NodeId = []
+    let n132: NodeId = block(@&ast, @counter_body)
+    let counter: NodeId = function_node(@&ast, FunctionKind.Declaration, Some("counter"), @params,
+                                        n132)
+    let n133: NodeId = name(@&ast, "counter")
+    let n134: NodeId = call0(@&ast, n133)
+    let next_decl: NodeId = decl(@&ast, VarKind.Var, "next", n134)
+    let n135: NodeId = name(@&ast, "next")
+    let n136: NodeId = call0(@&ast, n135)
+    let first: NodeId = stmt(@&ast, n136)
+    let n137: NodeId = name(@&ast, "next")
+    let n138: NodeId = call0(@&ast, n137)
+    let second: NodeId = stmt(@&ast, n138)
+    let n139: NodeId = name(@&ast, "next")
+    let n140: NodeId = call0(@&ast, n139)
+    let n141: NodeId = ret(@&ast, n140)
+    let body: [5]NodeId = [counter, next_decl, first, second, n141]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_text(@ast, root, "3")
+    0
+
+[[test]]
+fn test_run_assigning_a_const_throws_a_type_error() -> i32
+    # const k = 1; k = 2;
+    var ast: Ast = ast_new("")
+    let n142: NodeId = num(@&ast, 1.0)
+    let k: NodeId = decl(@&ast, VarKind.Const, "k", n142)
+    let n143: NodeId = name(@&ast, "k")
+    let n144: NodeId = num(@&ast, 2.0)
+    let n145: NodeId = assign(@&ast, AssignOp.Assign, n143, n144)
+    let write: NodeId = stmt(@&ast, n145)
+    let body: [2]NodeId = [k, write]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_throw(@ast, root, "TypeError: Assignment to constant variable.")
+    0
+
+[[test]]
+fn test_run_reading_a_let_before_its_declaration_throws_a_reference_error() -> i32
+    # x; let x = 1;
+    var ast: Ast = ast_new("")
+    let n146: NodeId = name(@&ast, "x")
+    let early: NodeId = stmt(@&ast, n146)
+    let n147: NodeId = num(@&ast, 1.0)
+    let n148: NodeId = decl(@&ast, VarKind.Let, "x", n147)
+    let body: [2]NodeId = [early, n148]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_throw(@ast, root, "ReferenceError: Cannot access a binding before initialization")
+    0
+
+[[test]]
+fn test_run_an_undeclared_global_read_throws_a_reference_error() -> i32
+    # return missing
+    var ast: Ast = ast_new("")
+    let n149: NodeId = name(@&ast, "missing")
+    let n150: NodeId = ret(@&ast, n149)
+    let body: [1]NodeId = [n150]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_throw(@ast, root, "ReferenceError: missing is not defined")
+    0
+
+[[test]]
+fn test_run_a_sloppy_global_assignment_creates_a_global_property() -> i32
+    # created = 5; return globalThis.created + (this === globalThis)
+    var ast: Ast = ast_new("")
+    let n151: NodeId = name(@&ast, "created")
+    let n152: NodeId = num(@&ast, 5.0)
+    let n153: NodeId = assign(@&ast, AssignOp.Assign, n151, n152)
+    let create: NodeId = stmt(@&ast, n153)
+    let n154: NodeId = name(@&ast, "globalThis")
+    let read: NodeId = member(@&ast, n154, "created")
+    let n155: NodeId = this_expr(@&ast)
+    let n156: NodeId = name(@&ast, "globalThis")
+    let same: NodeId = bin(@&ast, BinOp.StrictEqual, n155, n156)
+    let n157: NodeId = bin(@&ast, BinOp.Add, read, same)
+    let n158: NodeId = ret(@&ast, n157)
+    let body: [2]NodeId = [create, n158]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_text(@ast, root, "6")
+    0
+
+# ============================================================================
+# Objects, arrays and properties
+# ============================================================================
+
+[[test]]
+fn test_run_object_properties_read_write_delete_and_in() -> i32
+    # var o = {a: 1, "b": 2}; o.sum = o.a + o["b"]; delete o.a;
+    # return [o.sum, "a" in o, "b" in o, o.a].join()
+    var ast: Ast = ast_new("")
+    let n159: NodeId = name(@&ast, "a")
+    let n160: NodeId = num(@&ast, 1.0)
+    let n161: NodeId = property(@&ast, n159, n160)
+    let n162: NodeId = str(@&ast, "b")
+    let n163: NodeId = num(@&ast, 2.0)
+    let n164: NodeId = property(@&ast, n162, n163)
+    let members: [2]NodeId = [n161, n164]
+    let n165: NodeId = object_lit(@&ast, @members)
+    let o: NodeId = decl(@&ast, VarKind.Var, "o", n165)
+    let n166: NodeId = name(@&ast, "o")
+    let n167: NodeId = member(@&ast, n166, "a")
+    let n168: NodeId = name(@&ast, "o")
+    let n169: NodeId = str(@&ast, "b")
+    let n170: NodeId = index(@&ast, n168, n169)
+    let sum: NodeId = bin(@&ast, BinOp.Add, n167, n170)
+    let n171: NodeId = name(@&ast, "o")
+    let n172: NodeId = member(@&ast, n171, "sum")
+    let n173: NodeId = assign(@&ast, AssignOp.Assign, n172, sum)
+    let write: NodeId = stmt(@&ast, n173)
+    let n174: NodeId = name(@&ast, "o")
+    let n175: NodeId = member(@&ast, n174, "a")
+    let n176: NodeId = unary(@&ast, UnOp.Delete, n175)
+    let remove: NodeId = stmt(@&ast, n176)
+    let n177: NodeId = name(@&ast, "o")
+    let n178: NodeId = member(@&ast, n177, "sum")
+    let n179: NodeId = str(@&ast, "a")
+    let n180: NodeId = name(@&ast, "o")
+    let n181: NodeId = bin(@&ast, BinOp.In, n179, n180)
+    let n182: NodeId = str(@&ast, "b")
+    let n183: NodeId = name(@&ast, "o")
+    let n184: NodeId = bin(@&ast, BinOp.In, n182, n183)
+    let n185: NodeId = name(@&ast, "o")
+    let n186: NodeId = member(@&ast, n185, "a")
+    let elements: [4]NodeId = [n178, n181, n184, n186]
+    let list: NodeId = array_lit(@&ast, @elements)
+    let n187: NodeId = member(@&ast, list, "join")
+    let n188: NodeId = call0(@&ast, n187)
+    let n189: NodeId = ret(@&ast, n188)
+    let body: [4]NodeId = [o, write, remove, n189]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_text(@ast, root, "3,false,true,")
+    0
+
+[[test]]
+fn test_run_arrays_spread_index_push_and_length() -> i32
+    # var a = [1, ...[2, 3]]; a[3] = 4; a.push(5); var n = a.length;
+    # a.length = 2; return n + ":" + a + ":" + a[1] + ":" + [...""+"xy"]
+    var ast: Ast = ast_new("")
+    let n190: NodeId = num(@&ast, 2.0)
+    let n191: NodeId = num(@&ast, 3.0)
+    let inner: [2]NodeId = [n190, n191]
+    let n192: NodeId = num(@&ast, 1.0)
+    let n193: NodeId = array_lit(@&ast, @inner)
+    let n194: NodeId = spread(@&ast, n193)
+    let outer: [2]NodeId = [n192, n194]
+    let n195: NodeId = array_lit(@&ast, @outer)
+    let a: NodeId = decl(@&ast, VarKind.Var, "a", n195)
+    let n196: NodeId = name(@&ast, "a")
+    let n197: NodeId = num(@&ast, 3.0)
+    let n198: NodeId = index(@&ast, n196, n197)
+    let n199: NodeId = num(@&ast, 4.0)
+    let n200: NodeId = assign(@&ast, AssignOp.Assign, n198, n199)
+    let set3: NodeId = stmt(@&ast, n200)
+    let n201: NodeId = name(@&ast, "a")
+    let n202: NodeId = num(@&ast, 5.0)
+    let n203: NodeId = method1(@&ast, n201, "push", n202)
+    let push: NodeId = stmt(@&ast, n203)
+    let n204: NodeId = name(@&ast, "a")
+    let n205: NodeId = member(@&ast, n204, "length")
+    let n: NodeId = decl(@&ast, VarKind.Var, "n", n205)
+    let n206: NodeId = name(@&ast, "a")
+    let n207: NodeId = member(@&ast, n206, "length")
+    let n208: NodeId = num(@&ast, 2.0)
+    let n209: NodeId = assign(@&ast, AssignOp.Assign, n207, n208)
+    let shrink: NodeId = stmt(@&ast, n209)
+    let n210: NodeId = str(@&ast, "xy")
+    let n211: NodeId = spread(@&ast, n210)
+    let chars: [1]NodeId = [n211]
+    let n212: NodeId = name(@&ast, "n")
+    let n213: NodeId = str(@&ast, ":")
+    let n214: NodeId = name(@&ast, "a")
+    let n215: NodeId = str(@&ast, ":")
+    let n216: NodeId = name(@&ast, "a")
+    let n217: NodeId = num(@&ast, 1.0)
+    let n218: NodeId = index(@&ast, n216, n217)
+    let n219: NodeId = str(@&ast, ":")
+    let n220: NodeId = array_lit(@&ast, @chars)
+    let parts: [7]NodeId = [n212, n213, n214, n215, n218, n219, n220]
+    var joined: NodeId = parts[0]
+    for at in 1..7
+        joined = bin(@&ast, BinOp.Add, joined, parts[at])
+    let n221: NodeId = ret(@&ast, joined)
+    let body: [6]NodeId = [a, set3, push, n, shrink, n221]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_text(@ast, root, "5:1,2:2:x,y")
+    0
+
+[[test]]
+fn test_run_compound_member_assignment_and_update() -> i32
+    # var o = {x: 1}; o.x += 2; o["x"] *= 3; var old = o.x++; return old + ":" + o.x
+    var ast: Ast = ast_new("")
+    let n222: NodeId = name(@&ast, "x")
+    let n223: NodeId = num(@&ast, 1.0)
+    let n224: NodeId = property(@&ast, n222, n223)
+    let members: [1]NodeId = [n224]
+    let n225: NodeId = object_lit(@&ast, @members)
+    let o: NodeId = decl(@&ast, VarKind.Var, "o", n225)
+    let n226: NodeId = name(@&ast, "o")
+    let n227: NodeId = member(@&ast, n226, "x")
+    let n228: NodeId = num(@&ast, 2.0)
+    let n229: NodeId = assign(@&ast, AssignOp.Add, n227, n228)
+    let add: NodeId = stmt(@&ast, n229)
+    let n230: NodeId = name(@&ast, "o")
+    let n231: NodeId = str(@&ast, "x")
+    let n232: NodeId = index(@&ast, n230, n231)
+    let n233: NodeId = num(@&ast, 3.0)
+    let n234: NodeId = assign(@&ast, AssignOp.Multiply, n232, n233)
+    let mul: NodeId = stmt(@&ast, n234)
+    let n235: NodeId = name(@&ast, "o")
+    let n236: NodeId = member(@&ast, n235, "x")
+    let n237: NodeId = update(@&ast, UpdateOp.Increment, UpdateFixity.Postfix, n236)
+    let old: NodeId = decl(@&ast, VarKind.Var, "old", n237)
+    let n238: NodeId = name(@&ast, "old")
+    let n239: NodeId = str(@&ast, ":")
+    let n240: NodeId = bin(@&ast, BinOp.Add, n238, n239)
+    let n241: NodeId = name(@&ast, "o")
+    let n242: NodeId = member(@&ast, n241, "x")
+    let joined: NodeId = bin(@&ast, BinOp.Add, n240, n242)
+    let n243: NodeId = ret(@&ast, joined)
+    let body: [5]NodeId = [o, add, mul, old, n243]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_text(@ast, root, "9:10")
+    0
+
+[[test]]
+fn test_run_getters_setters_and_methods_see_their_receiver() -> i32
+    # var o = {v: 2, get double() { return this.v * 2; }, set half(x) { this.v = x / 2; },
+    #          f: function () { return this.v; }};
+    # o.half = 10; return o.double + ":" + o.f()
+    var ast: Ast = ast_new("")
+    let n244: NodeId = this_expr(@&ast)
+    let n245: NodeId = member(@&ast, n244, "v")
+    let n246: NodeId = num(@&ast, 2.0)
+    let n247: NodeId = bin(@&ast, BinOp.Multiply, n245, n246)
+    let n248: NodeId = ret(@&ast, n247)
+    let getter_body: [1]NodeId = [n248]
+    let getter: NodeId = fn0(@&ast, FunctionKind.Expression, @getter_body)
+    let n249: NodeId = this_expr(@&ast)
+    let n250: NodeId = member(@&ast, n249, "v")
+    let n251: NodeId = name(@&ast, "x")
+    let n252: NodeId = num(@&ast, 2.0)
+    let n253: NodeId = bin(@&ast, BinOp.Divide, n251, n252)
+    let n254: NodeId = assign(@&ast, AssignOp.Assign, n250, n253)
+    let n255: NodeId = stmt(@&ast, n254)
+    let setter_body: [1]NodeId = [n255]
+    let setter: NodeId = fn1(@&ast, FunctionKind.Expression, "x", @setter_body)
+    let n256: NodeId = this_expr(@&ast)
+    let n257: NodeId = member(@&ast, n256, "v")
+    let n258: NodeId = ret(@&ast, n257)
+    let method_body: [1]NodeId = [n258]
+    let method: NodeId = fn0(@&ast, FunctionKind.Expression, @method_body)
+    let n259: NodeId = name(@&ast, "v")
+    let n260: NodeId = num(@&ast, 2.0)
+    let n261: NodeId = property(@&ast, n259, n260)
+    let n262: NodeId = name(@&ast, "double")
+    let n263: NodeId = accessor(@&ast, PropertyKind.Get, n262, getter)
+    let n264: NodeId = name(@&ast, "half")
+    let n265: NodeId = accessor(@&ast, PropertyKind.Set, n264, setter)
+    let n266: NodeId = name(@&ast, "f")
+    let n267: NodeId = property(@&ast, n266, method)
+    let members: [4]NodeId = [n261, n263, n265, n267]
+    let n268: NodeId = object_lit(@&ast, @members)
+    let o: NodeId = decl(@&ast, VarKind.Var, "o", n268)
+    let n269: NodeId = name(@&ast, "o")
+    let n270: NodeId = member(@&ast, n269, "half")
+    let n271: NodeId = num(@&ast, 10.0)
+    let n272: NodeId = assign(@&ast, AssignOp.Assign, n270, n271)
+    let write: NodeId = stmt(@&ast, n272)
+    let n273: NodeId = name(@&ast, "o")
+    let n274: NodeId = member(@&ast, n273, "double")
+    let n275: NodeId = str(@&ast, ":")
+    let n276: NodeId = bin(@&ast, BinOp.Add, n274, n275)
+    let n277: NodeId = name(@&ast, "o")
+    let n278: NodeId = member(@&ast, n277, "f")
+    let n279: NodeId = call0(@&ast, n278)
+    let joined: NodeId = bin(@&ast, BinOp.Add, n276, n279)
+    let n280: NodeId = ret(@&ast, joined)
+    let body: [3]NodeId = [o, write, n280]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_text(@ast, root, "10:5")
+    0
+
+[[test]]
+fn test_run_an_arrow_takes_this_from_its_scope() -> i32
+    # var o = {v: 7, f: function () { var g = () => this.v; return g(); }}; return o.f()
+    var ast: Ast = ast_new("")
+    let n281: NodeId = this_expr(@&ast)
+    let n282: NodeId = member(@&ast, n281, "v")
+    let n283: NodeId = ret(@&ast, n282)
+    let arrow_body: [1]NodeId = [n283]
+    let arrow: NodeId = fn0(@&ast, FunctionKind.Arrow, @arrow_body)
+    let n284: NodeId = decl(@&ast, VarKind.Var, "g", arrow)
+    let n285: NodeId = name(@&ast, "g")
+    let n286: NodeId = call0(@&ast, n285)
+    let n287: NodeId = ret(@&ast, n286)
+    let f_body: [2]NodeId = [n284, n287]
+    let f: NodeId = fn0(@&ast, FunctionKind.Expression, @f_body)
+    let n288: NodeId = name(@&ast, "v")
+    let n289: NodeId = num(@&ast, 7.0)
+    let n290: NodeId = property(@&ast, n288, n289)
+    let n291: NodeId = name(@&ast, "f")
+    let n292: NodeId = property(@&ast, n291, f)
+    let members: [2]NodeId = [n290, n292]
+    let n293: NodeId = object_lit(@&ast, @members)
+    let o: NodeId = decl(@&ast, VarKind.Var, "o", n293)
+    let n294: NodeId = name(@&ast, "o")
+    let n295: NodeId = member(@&ast, n294, "f")
+    let n296: NodeId = call0(@&ast, n295)
+    let n297: NodeId = ret(@&ast, n296)
+    let body: [2]NodeId = [o, n297]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_text(@ast, root, "7")
+    0
+
+[[test]]
+fn test_run_value_of_drives_arithmetic_and_to_string_drives_concatenation() -> i32
+    # var o = {valueOf: function () { return 41; }, toString: function () { return "T"; }};
+    # return (o + 1) + ":" + String(o) + ":" + `${[o]}` (as [o].join())
+    var ast: Ast = ast_new("")
+    let n298: NodeId = num(@&ast, 41.0)
+    let n299: NodeId = ret(@&ast, n298)
+    let value_body: [1]NodeId = [n299]
+    let n300: NodeId = str(@&ast, "T")
+    let n301: NodeId = ret(@&ast, n300)
+    let text_body: [1]NodeId = [n301]
+    let n302: NodeId = name(@&ast, "valueOf")
+    let n303: NodeId = fn0(@&ast, FunctionKind.Expression, @value_body)
+    let n304: NodeId = property(@&ast, n302, n303)
+    let n305: NodeId = name(@&ast, "toString")
+    let n306: NodeId = fn0(@&ast, FunctionKind.Expression, @text_body)
+    let n307: NodeId = property(@&ast, n305, n306)
+    let members: [2]NodeId = [n304, n307]
+    let n308: NodeId = object_lit(@&ast, @members)
+    let o: NodeId = decl(@&ast, VarKind.Var, "o", n308)
+    let n309: NodeId = name(@&ast, "o")
+    let n310: NodeId = num(@&ast, 1.0)
+    let plus: NodeId = bin(@&ast, BinOp.Add, n309, n310)
+    let n311: NodeId = name(@&ast, "o")
+    let n312: NodeId = num(@&ast, 40.0)
+    let greater: NodeId = bin(@&ast, BinOp.Greater, n311, n312)
+    let n313: NodeId = str(@&ast, ":")
+    let n314: NodeId = bin(@&ast, BinOp.Add, plus, n313)
+    let joined: NodeId = bin(@&ast, BinOp.Add, n314, greater)
+    let n315: NodeId = ret(@&ast, joined)
+    let body: [2]NodeId = [o, n315]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_text(@ast, root, "42:true")
+    0
+
+[[test]]
+fn test_run_an_object_without_conversion_methods_throws_on_arithmetic() -> i32
+    # return Object.create(null) + 1
+    var ast: Ast = ast_new("")
+    let n316: NodeId = name(@&ast, "Object")
+    let n317: NodeId = null_lit(@&ast)
+    let bare: NodeId = method1(@&ast, n316, "create", n317)
+    let n318: NodeId = num(@&ast, 1.0)
+    let n319: NodeId = bin(@&ast, BinOp.Add, bare, n318)
+    let n320: NodeId = ret(@&ast, n319)
+    let body: [1]NodeId = [n320]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_throw(@ast, root, "TypeError: Cannot convert object to primitive value")
+    0
+
+[[test]]
+fn test_run_instanceof_walks_the_prototype_chain() -> i32
+    # function F() {}; return [[] instanceof Array, [] instanceof Object, F instanceof Function,
+    #                          ({}) instanceof F].join()
+    var ast: Ast = ast_new("")
+    let none: [0]NodeId = []
+    let n321: NodeId = block(@&ast, @none)
+    let f_decl: NodeId = function_node(@&ast, FunctionKind.Declaration, Some("F"), @none, n321)
+    let n322: NodeId = array_lit(@&ast, @none)
+    let n323: NodeId = name(@&ast, "Array")
+    let n324: NodeId = bin(@&ast, BinOp.Instanceof, n322, n323)
+    let n325: NodeId = array_lit(@&ast, @none)
+    let n326: NodeId = name(@&ast, "Object")
+    let n327: NodeId = bin(@&ast, BinOp.Instanceof, n325, n326)
+    let n328: NodeId = name(@&ast, "F")
+    let n329: NodeId = name(@&ast, "Function")
+    let n330: NodeId = bin(@&ast, BinOp.Instanceof, n328, n329)
+    let n331: NodeId = object_lit(@&ast, @none)
+    let n332: NodeId = name(@&ast, "F")
+    let n333: NodeId = bin(@&ast, BinOp.Instanceof, n331, n332)
+    let elements: [4]NodeId = [n324, n327, n330, n333]
+    let list: NodeId = array_lit(@&ast, @elements)
+    let n334: NodeId = member(@&ast, list, "join")
+    let n335: NodeId = call0(@&ast, n334)
+    let n336: NodeId = ret(@&ast, n335)
+    let body: [2]NodeId = [f_decl, n336]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_text(@ast, root, "true,true,true,false")
+    0
+
+[[test]]
+fn test_run_reading_a_property_of_undefined_throws_a_type_error() -> i32
+    # var u; return u.x
+    var ast: Ast = ast_new("")
+    let n337: NodeId = undefined_lit(@&ast)
+    let u: NodeId = decl(@&ast, VarKind.Var, "u", n337)
+    let n338: NodeId = name(@&ast, "u")
+    let n339: NodeId = member(@&ast, n338, "x")
+    let n340: NodeId = ret(@&ast, n339)
+    let body: [2]NodeId = [u, n340]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_throw(@ast, root, "TypeError: Cannot read properties of undefined (reading 'x')")
+    0
+
+[[test]]
+fn test_run_calling_a_non_function_throws_a_type_error() -> i32
+    # var n = 1; n()
+    var ast: Ast = ast_new("")
+    let n341: NodeId = num(@&ast, 1.0)
+    let n: NodeId = decl(@&ast, VarKind.Var, "n", n341)
+    let n342: NodeId = name(@&ast, "n")
+    let n343: NodeId = call0(@&ast, n342)
+    let n344: NodeId = stmt(@&ast, n343)
+    let body: [2]NodeId = [n, n344]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_throw(@ast, root, "TypeError: number is not a function")
+    0
+
+# ============================================================================
+# Builtins
+# ============================================================================
+
+[[test]]
+fn test_run_console_log_writes_to_the_host() -> i32
+    # console.log("hi", 1, [2, "x"])
+    var ast: Ast = ast_new("")
+    let n345: NodeId = num(@&ast, 2.0)
+    let n346: NodeId = str(@&ast, "x")
+    let items: [2]NodeId = [n345, n346]
+    let n347: NodeId = str(@&ast, "hi")
+    let n348: NodeId = num(@&ast, 1.0)
+    let n349: NodeId = array_lit(@&ast, @items)
+    let args: [3]NodeId = [n347, n348, n349]
+    let n350: NodeId = name(@&ast, "console")
+    let n351: NodeId = member(@&ast, n350, "log")
+    let log: NodeId = call(@&ast, n351, @args)
+    let n352: NodeId = stmt(@&ast, log)
+    let body: [1]NodeId = [n352]
+    let root: NodeId = program_of(@&ast, @body)
+    var vm: Vm<ConsoleHost> = new_vm()
+    let done: Completion = run_script(@&vm, @ast, root)
+    let v: Value = returned(@&vm, done)
+    assert v.tag() == ValueTag.Undefined, "a script's completion is undefined"
+    let written: StrView = vm.host().console.as_view()
+    if not written.eq("hi 1 [ 2, 'x' ]\n")
+        print("console: '{written}'\n")
+    assert written.eq("hi 1 [ 2, 'x' ]\n"), "console.log renders as Node does"
+    0
+
+[[test]]
+fn test_run_primitive_methods_come_from_their_prototypes() -> i32
+    # return "abc".toUpperCase() + "abc".length + (255).toString() + true.toString() + "xyz"[1]
+    var ast: Ast = ast_new("")
+    let n353: NodeId = str(@&ast, "abc")
+    let n354: NodeId = member(@&ast, n353, "toUpperCase")
+    let upper: NodeId = call0(@&ast, n354)
+    let n355: NodeId = str(@&ast, "abc")
+    let length: NodeId = member(@&ast, n355, "length")
+    let n356: NodeId = num(@&ast, 255.0)
+    let n357: NodeId = member(@&ast, n356, "toString")
+    let number_text: NodeId = call0(@&ast, n357)
+    let n358: NodeId = boolean_lit(@&ast, true)
+    let n359: NodeId = member(@&ast, n358, "toString")
+    let bool_text: NodeId = call0(@&ast, n359)
+    let n360: NodeId = str(@&ast, "xyz")
+    let n361: NodeId = num(@&ast, 1.0)
+    let unit: NodeId = index(@&ast, n360, n361)
+    let parts: [5]NodeId = [upper, length, number_text, bool_text, unit]
+    var joined: NodeId = parts[0]
+    for at in 1..5
+        joined = bin(@&ast, BinOp.Add, joined, parts[at])
+    let n362: NodeId = ret(@&ast, joined)
+    let body: [1]NodeId = [n362]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_text(@ast, root, "ABC3255truey")
+    0
+
+[[test]]
+fn test_run_math_json_and_object_statics_are_callable() -> i32
+    # return Math.max(1, 3, 2) + JSON.stringify({a: [1, "x"]}) + Object.keys({p: 1, q: 2})
+    var ast: Ast = ast_new("")
+    let n363: NodeId = num(@&ast, 1.0)
+    let n364: NodeId = num(@&ast, 3.0)
+    let n365: NodeId = num(@&ast, 2.0)
+    let max_args: [3]NodeId = [n363, n364, n365]
+    let n366: NodeId = name(@&ast, "Math")
+    let n367: NodeId = member(@&ast, n366, "max")
+    let max: NodeId = call(@&ast, n367, @max_args)
+    let n368: NodeId = num(@&ast, 1.0)
+    let n369: NodeId = str(@&ast, "x")
+    let pair: [2]NodeId = [n368, n369]
+    let n370: NodeId = name(@&ast, "a")
+    let n371: NodeId = array_lit(@&ast, @pair)
+    let n372: NodeId = property(@&ast, n370, n371)
+    let json_members: [1]NodeId = [n372]
+    let n373: NodeId = name(@&ast, "JSON")
+    let n374: NodeId = object_lit(@&ast, @json_members)
+    let json: NodeId = method1(@&ast, n373, "stringify", n374)
+    let n375: NodeId = name(@&ast, "p")
+    let n376: NodeId = num(@&ast, 1.0)
+    let n377: NodeId = property(@&ast, n375, n376)
+    let n378: NodeId = name(@&ast, "q")
+    let n379: NodeId = num(@&ast, 2.0)
+    let n380: NodeId = property(@&ast, n378, n379)
+    let key_members: [2]NodeId = [n377, n380]
+    let n381: NodeId = name(@&ast, "Object")
+    let n382: NodeId = object_lit(@&ast, @key_members)
+    let keys: NodeId = method1(@&ast, n381, "keys", n382)
+    let n383: NodeId = bin(@&ast, BinOp.Add, max, json)
+    let joined: NodeId = bin(@&ast, BinOp.Add, n383, keys)
+    let n384: NodeId = ret(@&ast, joined)
+    let body: [1]NodeId = [n384]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_text(@ast, root, "3{\"a\":[1,\"x\"]}p,q")
+    0
+
+[[test]]
+fn test_run_an_error_object_reports_its_name_and_message() -> i32
+    # var e = TypeError("bad"); return e.name + "|" + e.message + "|" + e
+    var ast: Ast = ast_new("")
+    let n385: NodeId = name(@&ast, "TypeError")
+    let n386: NodeId = str(@&ast, "bad")
+    let n387: NodeId = call1(@&ast, n385, n386)
+    let e: NodeId = decl(@&ast, VarKind.Var, "e", n387)
+    let n388: NodeId = name(@&ast, "e")
+    let n389: NodeId = member(@&ast, n388, "name")
+    let n390: NodeId = str(@&ast, "|")
+    let n391: NodeId = name(@&ast, "e")
+    let n392: NodeId = member(@&ast, n391, "message")
+    let n393: NodeId = str(@&ast, "|")
+    let n394: NodeId = name(@&ast, "e")
+    let parts: [5]NodeId = [n389, n390, n392, n393, n394]
+    var joined: NodeId = parts[0]
+    for at in 1..5
+        joined = bin(@&ast, BinOp.Add, joined, parts[at])
+    let n395: NodeId = ret(@&ast, joined)
+    let body: [2]NodeId = [e, n395]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_text(@ast, root, "TypeError|bad|TypeError: bad")
+    0
+
+[[test]]
+fn test_run_construct_links_the_new_object_to_the_prototype() -> i32
+    # function P(x) { this.x = x; } P.prototype.get = function () { return this.x; };
+    # construct P(4) from the embedder, then call its inherited get.
+    var ast: Ast = ast_new("")
+    let none: [0]NodeId = []
+    let n396: NodeId = this_expr(@&ast)
+    let n397: NodeId = member(@&ast, n396, "x")
+    let n398: NodeId = name(@&ast, "x")
+    let n399: NodeId = assign(@&ast, AssignOp.Assign, n397, n398)
+    let n400: NodeId = stmt(@&ast, n399)
+    let init: [1]NodeId = [n400]
+    let n401: NodeId = name(@&ast, "x")
+    let params: [1]NodeId = [n401]
+    let n402: NodeId = block(@&ast, @init)
+    let p_decl: NodeId = function_node(@&ast, FunctionKind.Declaration, Some("P"), @params, n402)
+    let n403: NodeId = this_expr(@&ast)
+    let n404: NodeId = member(@&ast, n403, "x")
+    let n405: NodeId = ret(@&ast, n404)
+    let get_body: [1]NodeId = [n405]
+    let n406: NodeId = name(@&ast, "P")
+    let proto: NodeId = member(@&ast, n406, "prototype")
+    let n407: NodeId = member(@&ast, proto, "get")
+    let n408: NodeId = fn0(@&ast, FunctionKind.Expression, @get_body)
+    let n409: NodeId = assign(@&ast, AssignOp.Assign, n407, n408)
+    let install: NodeId = stmt(@&ast, n409)
+    let n410: NodeId = name(@&ast, "P")
+    let n411: NodeId = ret(@&ast, n410)
+    let body: [3]NodeId = [p_decl, install, n411]
+    let root: NodeId = program_of(@&ast, @body)
+    var vm: Vm<ConsoleHost> = new_vm()
+    let done: Completion = run_script(@&vm, @ast, root)
+    let constructor: Value = returned(@&vm, done)
+    var args: Vec<Value> = vec_new<Value>()
+    args.push(Value.from_number(4.0))
+    let made: Value = match vm.construct(constructor, span_from_vec<Value>(@args))
+        Ok(c) => returned(@&vm, c)
+        Err(_) =>
+            assert false, "construct reaches a completion"
+            Value.from_undefined()
+    assert made.tag() == ValueTag.Object, "new P(4) is an object"
+    match vm.display(made)
+        Some(text) =>
+            assert text.as_view().eq("[object Object]"), "an ordinary object"
+        None =>
+            assert false, "the object converts"
+    0
+
+[[test]]
+fn test_run_object_spread_computed_keys_and_element_delete() -> i32
+    # var base = {a: 1, b: 2};
+    # var o = {...base, ["d" + "yn"]: 3, [1 + 1]: "two", get ["g" + "et"]() { return 9; }, b: +"5"};
+    # var arr = [1, 2, 3]; delete arr[1];
+    # return [o.a, o.b, o.dyn, o[2], o.get, arr, 1 in arr].join("|")
+    var ast: Ast = ast_new("")
+    let n1: NodeId = name(@&ast, "a")
+    let n2: NodeId = num(@&ast, 1.0)
+    let n3: NodeId = property(@&ast, n1, n2)
+    let n4: NodeId = name(@&ast, "b")
+    let n5: NodeId = num(@&ast, 2.0)
+    let n6: NodeId = property(@&ast, n4, n5)
+    let base_members: [2]NodeId = [n3, n6]
+    let n7: NodeId = object_lit(@&ast, @base_members)
+    let base: NodeId = decl(@&ast, VarKind.Var, "base", n7)
+    let n8: NodeId = num(@&ast, 9.0)
+    let n9: NodeId = ret(@&ast, n8)
+    let getter_body: [1]NodeId = [n9]
+    let n10: NodeId = name(@&ast, "base")
+    let n11: NodeId = spread(@&ast, n10)
+    let n12: NodeId = str(@&ast, "d")
+    let n13: NodeId = str(@&ast, "yn")
+    let n14: NodeId = bin(@&ast, BinOp.Add, n12, n13)
+    let n15: NodeId = num(@&ast, 3.0)
+    let n16: NodeId = property(@&ast, n14, n15)
+    let n17: NodeId = num(@&ast, 1.0)
+    let n18: NodeId = num(@&ast, 1.0)
+    let n19: NodeId = bin(@&ast, BinOp.Add, n17, n18)
+    let n20: NodeId = str(@&ast, "two")
+    let n21: NodeId = property(@&ast, n19, n20)
+    let n22: NodeId = str(@&ast, "g")
+    let n23: NodeId = str(@&ast, "et")
+    let n24: NodeId = bin(@&ast, BinOp.Add, n22, n23)
+    let n25: NodeId = fn0(@&ast, FunctionKind.Expression, @getter_body)
+    let n26: NodeId = accessor(@&ast, PropertyKind.Get, n24, n25)
+    let n27: NodeId = name(@&ast, "b")
+    let n28: NodeId = str(@&ast, "5")
+    let n29: NodeId = unary(@&ast, UnOp.Plus, n28)
+    let n30: NodeId = property(@&ast, n27, n29)
+    let members: [5]NodeId = [n11, n16, n21, n26, n30]
+    let n31: NodeId = object_lit(@&ast, @members)
+    let o: NodeId = decl(@&ast, VarKind.Var, "o", n31)
+    let n32: NodeId = num(@&ast, 1.0)
+    let n33: NodeId = num(@&ast, 2.0)
+    let n34: NodeId = num(@&ast, 3.0)
+    let items: [3]NodeId = [n32, n33, n34]
+    let n35: NodeId = array_lit(@&ast, @items)
+    let arr: NodeId = decl(@&ast, VarKind.Var, "arr", n35)
+    let n36: NodeId = name(@&ast, "arr")
+    let n37: NodeId = num(@&ast, 1.0)
+    let n38: NodeId = index(@&ast, n36, n37)
+    let n39: NodeId = unary(@&ast, UnOp.Delete, n38)
+    let remove: NodeId = stmt(@&ast, n39)
+    let n40: NodeId = name(@&ast, "o")
+    let n41: NodeId = member(@&ast, n40, "a")
+    let n42: NodeId = name(@&ast, "o")
+    let n43: NodeId = member(@&ast, n42, "b")
+    let n44: NodeId = name(@&ast, "o")
+    let n45: NodeId = member(@&ast, n44, "dyn")
+    let n46: NodeId = name(@&ast, "o")
+    let n47: NodeId = num(@&ast, 2.0)
+    let n48: NodeId = index(@&ast, n46, n47)
+    let n49: NodeId = name(@&ast, "o")
+    let n50: NodeId = member(@&ast, n49, "get")
+    let n51: NodeId = name(@&ast, "arr")
+    let n52: NodeId = num(@&ast, 1.0)
+    let n53: NodeId = name(@&ast, "arr")
+    let n54: NodeId = bin(@&ast, BinOp.In, n52, n53)
+    let elements: [7]NodeId = [n41, n43, n45, n48, n50, n51, n54]
+    let list: NodeId = array_lit(@&ast, @elements)
+    let n55: NodeId = str(@&ast, "|")
+    let joined: NodeId = method1(@&ast, list, "join", n55)
+    let n56: NodeId = ret(@&ast, joined)
+    let body: [5]NodeId = [base, o, arr, remove, n56]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_text(@ast, root, "1|5|3|two|9|1,,3|false")
+    0
+
+[[test]]
+fn test_run_in_tells_an_undefined_element_from_a_hole() -> i32
+    # var a = [undefined, 1]; delete a[1]; return (0 in a) + "," + (1 in a) + "," + ("length" in a)
+    var ast: Ast = ast_new("")
+    let n1: NodeId = undefined_lit(@&ast)
+    let n2: NodeId = num(@&ast, 1.0)
+    let items: [2]NodeId = [n1, n2]
+    let n3: NodeId = array_lit(@&ast, @items)
+    let a: NodeId = decl(@&ast, VarKind.Var, "a", n3)
+    let n4: NodeId = name(@&ast, "a")
+    let n5: NodeId = num(@&ast, 1.0)
+    let n6: NodeId = index(@&ast, n4, n5)
+    let n7: NodeId = unary(@&ast, UnOp.Delete, n6)
+    let remove: NodeId = stmt(@&ast, n7)
+    let n8: NodeId = num(@&ast, 0.0)
+    let n9: NodeId = name(@&ast, "a")
+    let n10: NodeId = bin(@&ast, BinOp.In, n8, n9)
+    let n11: NodeId = str(@&ast, ",")
+    let n12: NodeId = num(@&ast, 1.0)
+    let n13: NodeId = name(@&ast, "a")
+    let n14: NodeId = bin(@&ast, BinOp.In, n12, n13)
+    let n15: NodeId = str(@&ast, ",")
+    let n16: NodeId = str(@&ast, "length")
+    let n17: NodeId = name(@&ast, "a")
+    let n18: NodeId = bin(@&ast, BinOp.In, n16, n17)
+    let parts: [5]NodeId = [n10, n11, n14, n15, n18]
+    var joined: NodeId = parts[0]
+    for at in 1..5
+        joined = bin(@&ast, BinOp.Add, joined, parts[at])
+    let n19: NodeId = ret(@&ast, joined)
+    let body: [3]NodeId = [a, remove, n19]
+    let root: NodeId = program_of(@&ast, @body)
+    expect_text(@ast, root, "true,false,true")
+    0

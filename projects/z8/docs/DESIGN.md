@@ -68,10 +68,15 @@ edited by hand.
 | `lib/object.ritz` | shapes, elements kinds, property stores, internal slots |
 | `lib/ic.ritz` | inline-cache side table, states, invalidation |
 | `lib/env.ritz` | environment records, scope chains, global object env |
-| `lib/vm.ritz` | dispatch loop, frames, calls, jobs, realms |
+| `lib/scope.ritz` | the runtime scope records the binding opcodes address by (depth, slot), with TDZ and `const` |
+| `lib/fault.ritz` | `Completion`, `Fault` and the embedder's `EvalError` |
+| `lib/convert.ritz` | ToPrimitive/ToNumber/ToString/ToPropertyKey, `==`/`===`, relational, `+` and the Number operators over the realm's values; runs user code through the `Machine` trait |
+| `lib/vm.ritz` | dispatch loop, frames, calls and property access on one realm's intrinsics; the `Machine` `lib/convert.ritz` runs on |
 | `lib/builtin/*.ritz` | one file per standard object family |
+| `lib/native.ritz` | binds each builtin function object to the operation a call runs |
 | `lib/regexp.ritz` | JS `RegExp` compile and backtracking executor |
-| `lib/api.ritz` | `Engine`, `Realm`, `Host`, native functions, value handles |
+| `lib/api.ritz` | `Engine`, `Realm`, `Host`, native functions, value handles; `run_script` validates, compiles and runs a program |
+| `lib/stdio_host.ritz` | the `Host` the `z8` command runs with: stdout, wall clock, files, OS random |
 | `src/main.ritz` | CLI: run a file, `--module`, `--version`, `--help` |
 | `src/test262.ritz` | test262 runner and reporting |
 

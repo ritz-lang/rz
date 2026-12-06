@@ -1,16 +1,17 @@
 # api: the embedder boundary of z8.
 #
-# This module fixes the seam between an embedder and the engine before the VM
-# exists. A Host supplies the outside world — the console, the clock, timers
-# and module source — and each call fails with the HostError that names it.
+# A Host supplies the outside world — the console, the clock, timers and
+# module source — and each call fails with the HostError that names it.
 # Values cross the boundary only as an opaque ValueHandle, which the Engine
-# validates against its realm and generation; a retired handle is a Fault,
-# never a pointer into the heap. NativeFunction is the signature a host gives
-# its own methods.
+# validates against its realm and generation; a retired handle is an
+# EngineError, never a pointer into the heap. NativeFunction is the
+# signature a host gives its own methods.
 #
-# The Engine owns its realms and its value table. engine_new builds the default
-# realm and add_realm makes another. Execution (eval, call, jobs) lands with
-# the VM and is not part of this surface.
+# The Engine owns its realms and its value table. engine_new builds the
+# default realm, whose VM runs scripts: run_script takes a parsed program
+# through the early-error validator and the compiler and runs it against the
+# realm's intrinsics. add_realm makes another realm id; only the default
+# realm executes until realms get their own intrinsics.
 
 import ritzlib.arena { Arena, Handle }
 import ritzlib.gvec { Vec, vec_new }
@@ -20,6 +21,12 @@ import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
 pub import lib.host { Host, HostError, TimerId }
+import lib.ast { Ast, NodeId }
+import lib.compile { CompiledProgram, compile_program }
+import lib.fault { Completion, EvalError, Fault }
+import lib.validate { EarlyError, Strictness, validate }
+import lib.value { Value }
+import lib.vm { Vm, vm_new }
 
 # ============================================================================
 # Configuration
@@ -107,9 +114,10 @@ impl RealmId
 # ============================================================================
 
 # Why an Engine operation failed.
-pub enum Fault
+pub enum EngineError
     InvalidConfig   # a cap is not a usable limit
     StaleHandle     # released, or its slot was reused
+    Realm(Fault)    # the default realm's intrinsics could not be built
 
 # What the engine keeps for a live handle: the realm that issued it. The
 # arena's generation, not this field, retires the handle on release.
@@ -136,9 +144,9 @@ impl NativeCall
 
 # What a native method returns to the engine.
 pub enum NativeResult
-    Value(ValueHandle)      # a JavaScript value the engine owns
+    Returned(ValueHandle)   # a JavaScript value the engine owns
     Throw(ValueHandle)      # a JavaScript value to throw
-    EngineFault(Fault)      # an engine fault, not a JavaScript exception
+    EngineFault(EngineError)      # an engine fault, not a JavaScript exception
 
 # The signature a host gives each of its native methods.
 pub type NativeFunction = fn(call: NativeCall) -> NativeResult
@@ -147,16 +155,15 @@ pub type NativeFunction = fn(call: NativeCall) -> NativeResult
 # Engine
 # ============================================================================
 
-# A realm inside an engine. Its intrinsics, global object and module map
-# arrive with the VM; the id is what the boundary names today.
+# A realm inside an engine, named by its id.
 struct Realm
     id: RealmId
 
-# One JavaScript engine: its host, the limits it was built with, its realms
-# and the value table. It always owns at least the default realm. It exposes
-# no execution yet; eval and call land with the VM.
+# One JavaScript engine: the default realm's VM (which owns the host), the
+# limits it was built with, its realms and the value table. It always owns
+# at least the default realm.
 pub struct Engine<H: Host>
-    host: H
+    vm: Vm<H>
     config: Config
     realms: Vec<Realm>
     values: Arena<ValueSlot>
@@ -164,16 +171,19 @@ pub struct Engine<H: Host>
 # An engine with the default realm and no values, or the first cap that is not
 # a usable limit. Free because a generic type's associated constructor cannot
 # take its type argument from a `Result` slot.
-pub fn engine_new<H: Host>(host: H, config: Config) -> Result<Engine<H>, Fault>
+pub fn engine_new<H: Host>(host: H, config: Config) -> Result<Engine<H>, EngineError>
     if config.max_heap_bytes <= 0 or config.max_stack_depth <= 0
-        return Err(Fault.InvalidConfig)
+        return Err(EngineError.InvalidConfig)
     if config.max_regexp_steps < 0
-        return Err(Fault.InvalidConfig)
+        return Err(EngineError.InvalidConfig)
+    let vm: Vm<H> = match vm_new(host, config.max_stack_depth, config.max_heap_bytes)
+        Ok(built) => built
+        Err(cause) => return Err(EngineError.Realm(cause))
     var values: Arena<ValueSlot> = Arena.new()
     var realms: Vec<Realm> = vec_new<Realm>()
     realms.push(Realm { id: RealmId { index: 0 } })
     Ok(Engine<H> {
-        host: host,
+        vm: vm,
         config: config,
         realms: realms,
         values: values
@@ -183,7 +193,39 @@ impl<H: Host> Engine<H>
     # The host the engine was built with, so an embedder can reach its own
     # state.
     pub fn host(self: @Engine<H>) -> @H
-        @self.host
+        self.vm.host()
+
+    # Validate `root` of `ast` (a Program) as a script, compile it and run it
+    # in the default realm with `this` the global object. Ok is the value
+    # the script returned; Throw is an uncaught exception; Syntax is the
+    # first early error; Compile names a construct the compiler does not
+    # lower yet; Fault is the engine failing.
+    pub fn run_script(self: @&Engine<H>, ast: @Ast, root: NodeId) -> Result<Value, EvalError>
+        let strictness: Strictness = match self.config.goal
+            Goal.Script => Strictness.Sloppy
+            Goal.Module => Strictness.Strict
+        let errors: Vec<EarlyError> = validate(ast, root, strictness)
+        if errors.len > 0
+            return Err(EvalError.Syntax(errors[0]))
+        let program: CompiledProgram = match compile_program(ast, root)
+            Ok(compiled) => compiled
+            Err(cause) => return Err(EvalError.Compile(cause))
+        match self.vm.run_program(program)
+            Ok(done) =>
+                match done
+                    Completion.Normal(v) => Ok(v)
+                    Completion.Throw(v) => Err(EvalError.Throw(v))
+                    Completion.Return(v) => Ok(v)
+                    Completion.Break(_) =>
+                        Err(EvalError.Fault(Fault.Internal("a break left the script")))
+                    Completion.Continue(_) =>
+                        Err(EvalError.Fault(Fault.Internal("a continue left the script")))
+            Err(fault) => Err(EvalError.Fault(fault))
+
+    # `value` as an uncaught throw reports it: `Name: message` for an error
+    # object, its string conversion otherwise.
+    pub fn describe_thrown(self: @&Engine<H>, value: Value) -> String
+        self.vm.describe_thrown(value)
 
     # How many realms the engine owns.
     pub fn realm_count(self: @Engine<H>) -> i64
@@ -201,11 +243,11 @@ impl<H: Host> Engine<H>
 
     # Write to the host's console through the engine.
     pub fn write_console(self: @&Engine<H>, text: StrView) -> Result<(), HostError>
-        self.host.write_console(text)
+        self.vm.host_mut().write_console(text)
 
     # Read the host's clock through the engine.
     pub fn now_ms(self: @Engine<H>) -> Result<f64, HostError>
-        self.host.now_ms()
+        self.vm.host().now_ms()
 
     # A fresh live handle in `realm`, which the caller releases with release.
     pub fn new_handle(self: @&Engine<H>, realm: RealmId) -> ValueHandle
@@ -214,18 +256,18 @@ impl<H: Host> Engine<H>
 
     # Retire `handle`. One already retired, or whose slot was reused, is a
     # StaleHandle.
-    pub fn release(self: @&Engine<H>, handle: ValueHandle) -> Result<(), Fault>
+    pub fn release(self: @&Engine<H>, handle: ValueHandle) -> Result<(), EngineError>
         match self.values.free(handle.slot)
             Some(_) => Ok(())
-            None => Err(Fault.StaleHandle)
+            None => Err(EngineError.StaleHandle)
 
     # Ok while `handle` still names a live value in its realm.
-    pub fn validate(self: @Engine<H>, handle: ValueHandle) -> Result<(), Fault>
+    pub fn validate(self: @Engine<H>, handle: ValueHandle) -> Result<(), EngineError>
         match self.values.get(handle.slot)
             Some(slot) =>
                 if slot.realm.index == handle.realm.index
                     Ok(())
                 else
-                    Err(Fault.StaleHandle)
+                    Err(EngineError.StaleHandle)
             None =>
-                Err(Fault.StaleHandle)
+                Err(EngineError.StaleHandle)

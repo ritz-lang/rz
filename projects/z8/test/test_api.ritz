@@ -9,8 +9,17 @@ import ritzlib.strview { StrView }
 import ritzlib.string { String, string_new }
 
 import lib.api {
-    Engine, Fault, Goal, Host, HostError, NativeCall, NativeFunction,
+    Engine, EngineError, Goal, Host, HostError, NativeCall, NativeFunction,
     NativeResult, RealmId, TimerId, ValueHandle, config_default, engine_new
+}
+import lib.ast { Ast, NodeId, ast_new, BinOp, VarKind }
+import lib.compile { CompileError }
+import lib.fault { EvalError }
+import lib.validate { EarlyErrorKind }
+import lib.value { Value, ValueTag }
+import test.support.ast_build {
+    binary, call, declarator, expr_stmt, identifier, member, number,
+    program_of, string_lit, throw_stmt, var_decl
 }
 
 const RANDOM_SEED: u64 = 0x5EED
@@ -98,7 +107,7 @@ fn handle_is_live(engine: @Engine<FakeHost>, handle: ValueHandle) -> bool
 
 # A native that hands its receiver back unchanged.
 fn native_this(call: NativeCall) -> NativeResult
-    NativeResult.Value(call.this)
+    NativeResult.Returned(call.this)
 
 # A native that throws its receiver.
 fn native_throw(call: NativeCall) -> NativeResult
@@ -107,13 +116,13 @@ fn native_throw(call: NativeCall) -> NativeResult
 # A native that returns its receiver only when it got exactly one argument.
 fn native_argc(call: NativeCall) -> NativeResult
     if call.args.len == 1
-        NativeResult.Value(call.this)
+        NativeResult.Returned(call.this)
     else
         NativeResult.Throw(call.this)
 
 # A native that reports an engine fault.
 fn native_fault(call: NativeCall) -> NativeResult
-    NativeResult.EngineFault(Fault.StaleHandle)
+    NativeResult.EngineFault(EngineError.StaleHandle)
 
 # ============================================================================
 # Host
@@ -248,7 +257,7 @@ fn test_adding_a_realm_gives_it_a_new_id() -> i32
 
 [[test]]
 fn test_engine_refuses_a_zero_heap() -> i32
-    let built: Result<Engine<FakeHost>, Fault> = engine_new(fake_host(),
+    let built: Result<Engine<FakeHost>, EngineError> = engine_new(fake_host(),
         config_default().with_max_heap_bytes(0))
     match built
         Ok(_) =>
@@ -258,11 +267,13 @@ fn test_engine_refuses_a_zero_heap() -> i32
                 InvalidConfig => pass
                 StaleHandle =>
                     assert false, "not a handle fault"
+                Realm(_) =>
+                    assert false, "not a realm fault"
     0
 
 [[test]]
 fn test_engine_refuses_a_zero_stack() -> i32
-    let built: Result<Engine<FakeHost>, Fault> = engine_new(fake_host(),
+    let built: Result<Engine<FakeHost>, EngineError> = engine_new(fake_host(),
         config_default().with_max_stack_depth(0))
     match built
         Ok(_) =>
@@ -272,11 +283,13 @@ fn test_engine_refuses_a_zero_stack() -> i32
                 InvalidConfig => pass
                 StaleHandle =>
                     assert false, "not a handle fault"
+                Realm(_) =>
+                    assert false, "not a realm fault"
     0
 
 [[test]]
 fn test_engine_refuses_negative_regexp_steps() -> i32
-    let built: Result<Engine<FakeHost>, Fault> = engine_new(fake_host(),
+    let built: Result<Engine<FakeHost>, EngineError> = engine_new(fake_host(),
         config_default().with_max_regexp_steps(-1))
     match built
         Ok(_) =>
@@ -286,11 +299,13 @@ fn test_engine_refuses_negative_regexp_steps() -> i32
                 InvalidConfig => pass
                 StaleHandle =>
                     assert false, "not a handle fault"
+                Realm(_) =>
+                    assert false, "not a realm fault"
     0
 
 [[test]]
 fn test_a_module_goal_config_builds_an_engine() -> i32
-    let built: Result<Engine<FakeHost>, Fault> = engine_new(fake_host(),
+    let built: Result<Engine<FakeHost>, EngineError> = engine_new(fake_host(),
         config_default().with_goal(Goal.Module))
     match built
         Ok(_) => pass
@@ -362,6 +377,8 @@ fn test_a_released_handle_is_rejected() -> i32
                 StaleHandle => pass
                 InvalidConfig =>
                     assert false, "not a config fault"
+                Realm(_) =>
+                    assert false, "not a realm fault"
     0
 
 [[test]]
@@ -402,6 +419,8 @@ fn test_releasing_a_released_handle_is_stale() -> i32
                 StaleHandle => pass
                 InvalidConfig =>
                     assert false, "not a config fault"
+                Realm(_) =>
+                    assert false, "not a realm fault"
     0
 
 # ============================================================================
@@ -420,7 +439,7 @@ fn test_native_function_returns_its_receiver() -> i32
     let call = NativeCall.new(h, @args)
     let native: NativeFunction = native_this
     match native(call)
-        Value(v) =>
+        Returned(v) =>
             assert handle_is_live(@engine, v), "the returned handle is live"
         Throw(_) =>
             assert false, "this native returns a value"
@@ -440,7 +459,7 @@ fn test_native_function_can_throw_its_receiver() -> i32
     let call = NativeCall.new(h, @args)
     let native: NativeFunction = native_throw
     match native(call)
-        Value(_) =>
+        Returned(_) =>
             assert false, "this native throws"
         Throw(v) =>
             assert handle_is_live(@engine, v), "the thrown handle is live"
@@ -460,7 +479,7 @@ fn test_native_function_sees_its_arguments() -> i32
     let call = NativeCall.new(h, @args)
     let native: NativeFunction = native_argc
     match native(call)
-        Value(v) =>
+        Returned(v) =>
             assert handle_is_live(@engine, v), "one argument selects the value"
         Throw(_) =>
             assert false, "one argument selects the value"
@@ -480,7 +499,7 @@ fn test_native_function_can_fault_the_engine() -> i32
     let call = NativeCall.new(h, @args)
     let native: NativeFunction = native_fault
     match native(call)
-        Value(_) =>
+        Returned(_) =>
             assert false, "this native faults"
         Throw(_) =>
             assert false, "this native faults"
@@ -489,4 +508,110 @@ fn test_native_function_can_fault_the_engine() -> i32
                 StaleHandle => pass
                 InvalidConfig =>
                     assert false, "the fault the native named"
+                Realm(_) =>
+                    assert false, "the fault the native named"
     0
+
+# ============================================================================
+# Running a script
+# ============================================================================
+
+# An engine over a fresh FakeHost with the default config.
+[[test_helper]]
+fn fake_engine() -> Engine<FakeHost>
+    match engine_new(fake_host(), config_default())
+        Ok(e) => e
+        Err(_) =>
+            assert false, "a default config builds an engine"
+            engine_new(fake_host(), config_default()).unwrap()
+
+[[test]]
+fn test_run_script_writes_console_output_through_the_host() -> i32
+    # console.log("sum", 1 + 2)
+    var ast: Ast = ast_new("")
+    let console: NodeId = identifier(@&ast, "console")
+    let log: NodeId = member(@&ast, console, "log")
+    let label: NodeId = string_lit(@&ast, "sum")
+    let one: NodeId = number(@&ast, 1.0)
+    let two: NodeId = number(@&ast, 2.0)
+    let sum: NodeId = binary(@&ast, BinOp.Add, one, two)
+    let args: [2]NodeId = [label, sum]
+    let logged: NodeId = call(@&ast, log, @args)
+    let statement: NodeId = expr_stmt(@&ast, logged)
+    let body: [1]NodeId = [statement]
+    let root: NodeId = program_of(@&ast, @body)
+    var engine: Engine<FakeHost> = fake_engine()
+    match engine.run_script(@ast, root)
+        Ok(v) =>
+            assert v.tag() == ValueTag.Undefined, "a script completes with undefined"
+        Err(_) =>
+            assert false, "the script runs"
+    assert engine.host().console_text().eq("sum 3\n"), "console.log reaches the host"
+    0
+
+[[test]]
+fn test_run_script_reports_an_uncaught_throw() -> i32
+    # undefinedName
+    var ast: Ast = ast_new("")
+    let missing: NodeId = identifier(@&ast, "undefinedName")
+    let statement: NodeId = expr_stmt(@&ast, missing)
+    let body: [1]NodeId = [statement]
+    let root: NodeId = program_of(@&ast, @body)
+    var engine: Engine<FakeHost> = fake_engine()
+    match engine.run_script(@ast, root)
+        Ok(_) =>
+            assert false, "an undefined name throws"
+        Err(e) =>
+            match e
+                EvalError.Throw(v) =>
+                    let text: String = engine.describe_thrown(v)
+                    let want: StrView = "ReferenceError: undefinedName is not defined"
+                    assert text.as_view().eq(want), "the message"
+                _ =>
+                    assert false, "the failure is a throw"
+    0
+
+[[test]]
+fn test_run_script_refuses_a_program_with_an_early_error() -> i32
+    # const k;
+    var ast: Ast = ast_new("")
+    let target: NodeId = identifier(@&ast, "k")
+    let bare: NodeId = declarator(@&ast, target, None)
+    let declarators: [1]NodeId = [bare]
+    let declaration: NodeId = var_decl(@&ast, VarKind.Const, @declarators)
+    let body: [1]NodeId = [declaration]
+    let root: NodeId = program_of(@&ast, @body)
+    var engine: Engine<FakeHost> = fake_engine()
+    match engine.run_script(@ast, root)
+        Ok(_) =>
+            assert false, "a const without an initializer is an early error"
+        Err(e) =>
+            match e
+                EvalError.Syntax(early) =>
+                    assert early.kind() == EarlyErrorKind.MissingConstInitializer, "the early error"
+                _ =>
+                    assert false, "the failure is a syntax error"
+    assert engine.host().console_text().eq(""), "nothing ran"
+    0
+
+[[test]]
+fn test_run_script_names_a_construct_the_compiler_does_not_lower() -> i32
+    # throw 1
+    var ast: Ast = ast_new("")
+    let one: NodeId = number(@&ast, 1.0)
+    let thrown: NodeId = throw_stmt(@&ast, one)
+    let body: [1]NodeId = [thrown]
+    let root: NodeId = program_of(@&ast, @body)
+    var engine: Engine<FakeHost> = fake_engine()
+    match engine.run_script(@ast, root)
+        Ok(_) =>
+            assert false, "throw is not lowered yet"
+        Err(e) =>
+            match e
+                EvalError.Compile(cause) =>
+                    let want: StrView = "not lowered by this stage: throw"
+                    assert cause.describe().as_view().eq(want), "the construct"
+                _ =>
+                    assert false, "the failure is a compile error"
+    0
+

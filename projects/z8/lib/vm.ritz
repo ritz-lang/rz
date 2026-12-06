@@ -1,86 +1,86 @@
 # vm: the register virtual machine that executes z8's bytecode
 # (docs/DESIGN.md §4.1, §4.3, §4.4).
 #
-# A Function's instructions name frame registers and constant-pool indices;
-# the dispatch loop runs one call frame at a time and pushes another on Call.
-# Local state is a register; a closure is a heap object naming compiled code
-# and the environment it captured. A JS `throw` is a Completion, not a Fault:
-# only the engine itself failing is a Fault.
+# A Function's instructions name frame registers, constant-pool indices and
+# text-table indices; the dispatch loop runs one call frame at a time and
+# pushes another on Call. Local state is a register, a block's bindings are a
+# record of lib/scope, and every object is the realm's: the VM owns one
+# realm's Intrinsics, so a script's objects, strings and function objects
+# live in the same stores as the builtins, and the global object answers
+# LoadGlobal. A builtin function object runs through lib/native.
+#
+# A JS `throw` is a Completion, not a Fault: only the engine itself failing
+# is a Fault. Inside the machine both travel as an Abrupt so one `?` carries
+# either out of a helper. A conversion that runs user code (valueOf,
+# toString, a getter or setter) calls back into the machine: it pushes the
+# callee's frame and dispatches until that frame returns, so a nested call
+# is the same loop with a higher base.
 #
 # Frames are bounded by the cap the Vm was built with (Fault.StackOverflow),
 # and an instruction budget lets a host run the machine in slices
-# (Fault.BudgetExhausted, with the frames kept for the next slice). A
-# collection's roots are the values the embedder holds and every live frame
-# value; under GcMode.Stress every allocation collects first, so a value
-# missing from those roots is freed at once rather than one day.
-#
-# The object model is not here yet: a bare object is a zero-byte heap entry,
-# a closure's payload lives in a typed side table keyed by its heap slot, and
-# a coercion failure throws a bare object as the TypeError placeholder.
+# (Fault.BudgetExhausted, with the frames kept for the next slice). The
+# budget governs the outermost loop; a nested call runs to completion.
 
 import ritzlib.float { float_from_bits }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_empty, span_from_vec }
-import ritzlib.string { String, string_from }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
-import lib.bytecode { Insn, Opcode, UNPATCHED_TARGET }
+import lib.builtin { BuiltinError, Intrinsics, intrinsics_new }
+import lib.builtin.error { error_call }
+import lib.builtin.global { GlobalIntrinsics, install }
+import lib.builtin.object { object_assign }
+import lib.bytecode { Function, Insn, Opcode, UNPATCHED_TARGET }
 import lib.closure {
-    ClosureInfo, FunctionDef, FunctionKind, FunctionTable, function_object_bytes
+    BoundCode, ClosureInfo, FunctionDef, FunctionKind, FunctionTable
 }
-import lib.gc { GcMode, LeakError, collect_to_baseline, collect_with }
-import lib.heap { Handle, Heap, HeapError, heap_new }
-import lib.value { Value, ValueTag, ValueStore, to_number }
+import lib.compile { CompiledProgram }
+import lib.convert {
+    Machine, NumberOp, OrdinaryMethod, Relation, add_operands, compare, is_nullish,
+    loosely_equal, realm_try, strictly_equal, to_int32, to_js_string,
+    to_number_abstract, to_property_key
+}
+import lib.fault { Abrupt, Completion, Fault }
+import lib.host { Host }
+import lib.native {
+    ErrorClass, Native, NativeFailure, Natives, builtin_failure, call_native, natives_bind
+}
+import lib.object { MAX_ARRAY_LENGTH, PropertyRead, PropertyWrite }
+import lib.property { PropertyDescriptor }
+import lib.scope { DeclareKind, ScopeArena, ScopeError }
+import lib.shape { PropertyKey, attributes_data, attributes_fixed, attributes_hidden }
+import lib.string { JSString }
+import lib.value { HeapHandle, Value, ValueTag }
 
-# The default frame cap and heap cap of an embedder's Vm. DESIGN.md §5.4.
+# The default frame cap and string-heap cap of an embedder's Vm.
+# DESIGN.md §5.4.
 pub const DEFAULT_MAX_DEPTH: i64 = 1024
 pub const DEFAULT_MAX_HEAP_BYTES: i64 = 268435456
+
+# How many distinct property names a realm interns.
+const MAX_INTERNED_NAMES: i64 = 1_048_576
 
 # A step budget that never runs out.
 const UNLIMITED: i64 = -1
 
-# How the VM finished, or how a JS-level transfer left an expression. A
-# Throw is a language value, not an engine failure; Return, Break and
-# Continue unwinds do not escape a completed top-level call.
-pub enum Completion
-    Normal(Value)
-    Throw(Value)
-    Return(Value)
-    Break(Option<Handle>)       # label, interned; None for an unlabelled break
-    Continue(Option<Handle>)
-
-# Why the engine could not finish a run. StackOverflow is what a call site
-# converts to a JS RangeError; Internal is an engine invariant the script
-# cannot reach, so it names what failed.
-pub enum Fault
-    OutOfMemory                 # the heap or an internal table could not grow
-    StackOverflow               # a call would pass the frame cap
-    BudgetExhausted             # the step budget ran out; call run again to resume
-    Internal(StrView)           # an engine invariant failed
-
-impl Fault
-    # A sentence naming the failure, for a diagnostic. The caller owns the
-    # returned String.
-    pub fn describe(self: Fault) -> String
-        let sentence: StrView = match self
-            OutOfMemory => "the VM is out of memory"
-            StackOverflow => "the call stack overflowed"
-            BudgetExhausted => "the instruction budget ran out"
-            Internal(detail) => detail
-        string_from(sentence)
 
 # One live call: the compiled code it runs, the instruction it is at, its
-# register file and where its result goes in the caller's registers.
+# register file, its innermost scope record and where its result goes in
+# the caller's registers.
 struct Frame
     code: i64
     pc: i64
     regs: Vec<Value>
     ret: i64
-    callee: Value               # the function value, rooted while the frame lives
+    callee: Value
     this: Value
     new_target: Option<Value>
+    scope: Option<i64>
+    constructing: bool          # a non-object result is replaced by `this`
+    strict: bool
 
 # What a call needs to push a frame.
 struct CallSpec
@@ -90,134 +90,290 @@ struct CallSpec
     new_target: Option<Value>
     ret: i64
 
-# What pushing a call did: it pushed a frame, or the callee is not callable
-# and the VM has a TypeError object to throw in its place.
+# What a call did: pushed a frame for the loop to run, or finished at once
+# (a builtin) with its value.
 enum CallOutcome
     Pushed
-    Threw(Value)
+    Done(Value)
 
-# What finishing a frame did: the caller continues, or the top-level call is
-# done with this completion.
-enum FrameResult
-    Continue
-    Done(Completion)
+# What an instruction left the loop to do.
+enum Flow
+    Next
+    Finished(Completion)
 
-# Everything the VM owns: the heap, the compiled code it runs, the function
-# side table, the frame stack and the limit counters.
-pub struct Vm
-    store: Heap
-    state: VmState
-    baseline: i64               # live heap entries once the realm was created
+# The property names the machine itself reads.
+struct Keys
+    length: PropertyKey
+    prototype: PropertyKey
+    constructor: PropertyKey
+    name: PropertyKey
+    message: PropertyKey
+    value_of: PropertyKey
+    to_string: PropertyKey
 
-struct VmState
+# One realm's machine: its object and string stores, the installed
+# intrinsics and their native bindings, the host, the compiled code, the
+# scope records and the frame stack.
+pub struct Vm<H: Host>
+    state: VmState<H>
+
+struct VmState<H: Host>
+    realm: Intrinsics
+    globals: GlobalIntrinsics
+    natives: Natives
+    host: H
+    keys: Keys
     functions: FunctionTable
+    program_base: Vec<i64>      # per code index: the code index of its program's function 0
+    scopes: ScopeArena
     stack: Vec<Frame>
     max_depth: i64
-    budget: i64                # instructions left; negative is unlimited
+    budget: i64                 # instructions left; negative is unlimited
     executed: i64
-    gc: GcMode
-    collections: i64
 
-impl Vm
-    # A machine with `max_depth` call frames and `max_heap_bytes` of heap.
-    # The realm allocates nothing yet, so its baseline is an empty heap.
-    pub fn new(max_depth: i64, max_heap_bytes: i64) -> Vm
-        Vm {
-            store: heap_new(max_heap_bytes),
-            state: VmState {
-                functions: FunctionTable.new(),
-                stack: vec_new<Frame>(),
-                max_depth: max_depth,
-                budget: UNLIMITED,
-                executed: 0,
-                gc: GcMode.OnDemand,
-                collections: 0
-            },
-            baseline: 0
+# A machine over a fresh realm with every intrinsic installed, `max_depth`
+# call frames and `max_heap_bytes` of string heap, writing to `host`. Free
+# because a generic type's associated constructor cannot take its type
+# argument from a `Result` slot.
+pub fn vm_new<H: Host>(host: H, max_depth: i64, max_heap_bytes: i64) -> Result<Vm<H>, Fault>
+    var realm: Intrinsics = intrinsics_new(max_heap_bytes, MAX_INTERNED_NAMES)
+    let globals: GlobalIntrinsics = match install(@&realm)
+        Ok(g) => g
+        Err(cause) => return Err(realm_fault(cause))
+    let natives: Natives = match natives_bind(@&realm, @globals)
+        Ok(n) => n
+        Err(cause) => return Err(realm_fault(cause))
+    let keys: Keys = match machine_keys(@&realm)
+        Ok(k) => k
+        Err(cause) => return Err(realm_fault(cause))
+    Ok(Vm<H> {
+        state: VmState<H> {
+            realm: realm,
+            globals: globals,
+            natives: natives,
+            host: host,
+            keys: keys,
+            functions: FunctionTable.new(),
+            program_base: vec_new<i64>(),
+            scopes: ScopeArena.new(),
+            stack: vec_new<Frame>(),
+            max_depth: max_depth,
+            budget: UNLIMITED,
+            executed: 0
         }
+    })
 
-    # Collect on demand only, or before every allocation under Stress.
-    pub fn set_gc_mode(self: @&Vm, mode: GcMode)
-        self.state.gc = mode
+fn realm_fault(cause: BuiltinError) -> Fault
+    match builtin_failure(cause)
+        NativeFailure.OutOfMemory => Fault.OutOfMemory
+        NativeFailure.Throw(_, _) => Fault.Internal("the realm's intrinsics did not install")
 
-    # Collections this Vm has run, on demand and under stress.
-    pub fn collections(self: @Vm) -> i64
-        self.state.collections
+fn machine_keys(realm: @&Intrinsics) -> Result<Keys, BuiltinError>
+    Ok(Keys {
+        length: PropertyKey.string(realm.name_id("length")?),
+        prototype: PropertyKey.string(realm.name_id("prototype")?),
+        constructor: PropertyKey.string(realm.name_id("constructor")?),
+        name: PropertyKey.string(realm.name_id("name")?),
+        message: PropertyKey.string(realm.name_id("message")?),
+        value_of: PropertyKey.string(realm.name_id("valueOf")?),
+        to_string: PropertyKey.string(realm.name_id("toString")?)
+    })
 
-    # Make `def` into a function value: allocate its heap slot, record its
-    # payload under that slot and return the Object Value that names it. Fails
-    # with OutOfMemory when the heap cap or the side table refuses it.
-    pub fn make_closure(self: @&Vm, def: FunctionDef) -> Result<Value, Fault>
-        let h: Handle = allocate(@&self.store, @&self.state, function_object_bytes())?
-        match self.state.functions.record(h, def)
-            Ok(_) => Ok(Value.from_object(h))
-            Err(_) =>
-                match self.store.release(h)
-                    Ok(_) => pass
-                    Err(_) => pass
-                Err(Fault.OutOfMemory)
+# The conversions in lib/convert run user code through the machine.
+impl<H: Host> Machine for VmState<H>
+    fn realm(self: @&VmState<H>) -> @&Intrinsics
+        @&self.realm
 
-    # What `value` is, when it is a function; None for every other value and
-    # for a stale handle.
-    pub fn closure_info(self: @Vm, value: Value) -> Option<ClosureInfo>
+    fn get(self: @&VmState<H>, receiver: Value, key: PropertyKey) -> Result<Value, Abrupt>
+        get_value(self, receiver, key)
+
+    fn call(self: @&VmState<H>, callee: Value, this: Value, args: [Value]) -> Result<Value, Abrupt>
+        call_function(self, callee, this, args)
+
+    fn throw_error(self: @&VmState<H>, class: ErrorClass, message: StrView) -> Abrupt
+        raise(self, class, message)
+
+    fn method_key(self: @VmState<H>, method: OrdinaryMethod) -> PropertyKey
+        match method
+            OrdinaryMethod.ToString => self.keys.to_string
+            OrdinaryMethod.ValueOf => self.keys.value_of
+
+impl<H: Host> Vm<H>
+    # The host the machine writes to.
+    pub fn host(self: @Vm<H>) -> @H
+        @self.state.host
+
+    # The host, to call one of its operations for the embedder.
+    pub fn host_mut(self: @&Vm<H>) -> @&H
+        @&self.state.host
+
+    # The global object.
+    pub fn global(self: @Vm<H>) -> Value
+        Value.from_object(self.state.globals.global())
+
+    # Make `def` into a function value: a realm function object running its
+    # code. Fails with OutOfMemory when a table cannot grow.
+    pub fn make_closure(self: @&Vm<H>, def: FunctionDef) -> Result<Value, Fault>
+        let lexical: bool = def.code.has_lexical_this()
+        let code: i64 = match self.state.functions.add_code(def.code)
+            Ok(at) => at
+            Err(_) => return Err(Fault.OutOfMemory)
+        if not self.state.program_base.push(code)
+            return Err(Fault.OutOfMemory)
+        let kind: FunctionKind = if lexical then FunctionKind.Arrow else def.kind
+        let bound: BoundCode = BoundCode {
+            code: code,
+            env: def.env,
+            home_object: def.home_object,
+            kind: kind,
+            strict: def.strict,
+            this: def.this
+        }
+        match new_function_value(@&self.state, bound)
+            Ok(v) => Ok(v)
+            Err(abrupt) => Err(fault_of(abrupt))
+
+    # Take every function of `program` and return its entry function, ready
+    # to run, closed over no scope.
+    pub fn load_program(self: @&Vm<H>, program: CompiledProgram) -> Result<Value, Fault>
+        let base: i64 = self.state.functions.code_count()
+        let entry: i64 = program.entry
+        var functions: Vec<Function> = program.functions
+        let count: i64 = functions.len
+        # Reversed once, so each pop takes the next function in program order.
+        for i in 0..count / 2
+            functions.swap(i, count - 1 - i)
+        while functions.len > 0
+            match self.state.functions.add_code(functions.pop())
+                Ok(_) => pass
+                Err(_) => return Err(Fault.OutOfMemory)
+            if not self.state.program_base.push(base)
+                return Err(Fault.OutOfMemory)
+        let bound: BoundCode = BoundCode {
+            code: base + entry,
+            env: None,
+            home_object: None,
+            kind: FunctionKind.Normal,
+            strict: false,
+            this: Value.from_undefined()
+        }
+        match new_function_value(@&self.state, bound)
+            Ok(v) => Ok(v)
+            Err(abrupt) => Err(fault_of(abrupt))
+
+    # Load `program` and run it as a script: its `this` is the global object.
+    pub fn run_program(self: @&Vm<H>, program: CompiledProgram) -> Result<Completion, Fault>
+        let entry: Value = self.load_program(program)?
+        if self.state.stack.len != 0
+            return Err(Fault.Internal("a program run while a call is in progress"))
+        let spec: CallSpec = CallSpec {
+            callee: entry,
+            args: span_empty<Value>(),
+            this: self.global(),
+            new_target: None,
+            ret: 0
+        }
+        self.start(spec)
+
+    # What `value` is, when it is a compiled function; None for every other
+    # value, builtins included.
+    pub fn closure_info(self: @Vm<H>, value: Value) -> Option<ClosureInfo>
         self.state.functions.resolve(value)
 
-    # A bare object with no properties yet, as a zero-byte heap entry. Fails
-    # with OutOfMemory when the heap refuses the entry.
-    pub fn allocate_object(self: @&Vm) -> Result<Value, Fault>
-        Ok(Value.from_object(allocate(@&self.store, @&self.state, 0)?))
-
-    # Keep `v` alive across collections until `release`: the embedder's
-    # handle table. A value that names no heap object needs no hold. Holding
-    # a held value again is a no-op; OutOfMemory when the table cannot grow.
-    pub fn hold(self: @&Vm, v: Value) -> Result<(), Fault>
-        root_value(@&self.store, v)
-
-    # Stop holding `v`, leaving it collectable. Internal when `v` names a
-    # heap object that is not held.
-    pub fn release(self: @&Vm, v: Value) -> Result<(), Fault>
-        let h: Handle = match v.handle()
-            Some(handle) => handle
-            None => return Ok(())
-        match self.store.remove_root(h)
-            Ok(_) => Ok(())
-            Err(_) => Err(Fault.Internal("the value is not held"))
+    # An ordinary object with no properties, linked to Object.prototype.
+    pub fn allocate_object(self: @&Vm<H>) -> Result<Value, Fault>
+        match self.state.realm.new_object_with(self.state.realm.object_prototype())
+            Ok(h) => Ok(Value.from_object(h))
+            Err(cause) => Err(realm_fault(cause))
 
     # Run at most `steps` further instructions before the next call to `run`
     # yields; a negative budget is unlimited.
-    pub fn set_budget(self: @&Vm, steps: i64)
+    pub fn set_budget(self: @&Vm<H>, steps: i64)
         self.state.budget = steps
 
     # Instructions this Vm has dispatched.
-    pub fn executed(self: @Vm) -> i64
+    pub fn executed(self: @Vm<H>) -> i64
         self.state.executed
 
     # Call frames currently live.
-    pub fn frames(self: @Vm) -> i64
+    pub fn frames(self: @Vm<H>) -> i64
         self.state.stack.len
-
-    # Live entries in the heap.
-    pub fn live_objects(self: @&Vm) -> i64
-        self.store.live_count()
 
     # Call `callee` with `args` and run to a completion, or until the step
     # budget runs out. A run after BudgetExhausted resumes the frames already
     # on the stack and ignores its arguments. A completed call is Normal; an
     # uncaught JS throw is Throw; a non-callable callee throws a TypeError.
     # Err is the engine failing, and it abandons the frames.
-    pub fn run(self: @&Vm, callee: Value, args: [Value]) -> Result<Completion, Fault>
-        if self.state.stack.len == 0
-            let spec: CallSpec = CallSpec {
-                callee: callee,
-                args: args,
-                this: Value.from_undefined(),
-                new_target: None,
-                ret: 0
-            }
-            match push_call(@&self.store, @&self.state, spec)?
-                CallOutcome.Pushed => pass
-                CallOutcome.Threw(v) => return Ok(Completion.Throw(v))
-        match dispatch(@&self.store, @&self.state)
+    pub fn run(self: @&Vm<H>, callee: Value, args: [Value]) -> Result<Completion, Fault>
+        if self.state.stack.len != 0
+            return self.resume()
+        let spec: CallSpec = CallSpec {
+            callee: callee,
+            args: args,
+            this: Value.from_undefined(),
+            new_target: None,
+            ret: 0
+        }
+        self.start(spec)
+
+    # Construct `callee` with `args`: run its body with `this` bound to a new
+    # object linked to its `prototype`, `new.target` naming the callee, and
+    # return that object unless the body returns an object of its own. A
+    # callee that is not a constructor throws a TypeError. The step budget
+    # does not apply. Err when a call is already in progress.
+    pub fn construct(self: @&Vm<H>, callee: Value, args: [Value]) -> Result<Completion, Fault>
+        if self.state.stack.len != 0
+            return Err(Fault.Internal("construct while a call is in progress"))
+        let saved: i64 = self.state.budget
+        self.state.budget = UNLIMITED
+        let done: Result<Value, Abrupt> = construct_value(@&self.state, callee, args)
+        self.state.budget = saved
+        self.state.stack.clear()
+        match done
+            Ok(v) => Ok(Completion.Normal(v))
+            Err(abrupt) =>
+                match abrupt
+                    Abrupt.Throw(v) => Ok(Completion.Throw(v))
+                    Abrupt.Fault(f) => Err(f)
+
+    # `value` as the text an uncaught throw reports: `Name: message` for an
+    # error object, ToString for anything else. A conversion that throws
+    # again reports the value's type instead.
+    pub fn describe_thrown(self: @&Vm<H>, value: Value) -> String
+        let saved: i64 = self.state.budget
+        self.state.budget = UNLIMITED
+        let base: i64 = self.state.stack.len
+        let text: Result<String, Abrupt> = uncaught_text(@&self.state, value)
+        self.state.stack.truncate(base)
+        self.state.budget = saved
+        match text
+            Ok(t) => t
+            Err(_) => string_from(self.state.realm.type_of(value))
+
+    # ToString of `value`, running its toString or valueOf as JavaScript
+    # does; a throw or fault is None.
+    pub fn display(self: @&Vm<H>, value: Value) -> Option<String>
+        let base: i64 = self.state.stack.len
+        let text: Result<JSString, Abrupt> = to_js_string(@&self.state, value)
+        self.state.stack.truncate(base)
+        match text
+            Ok(js) => Some(js.to_utf8())
+            Err(_) => None
+
+    fn start(self: @&Vm<H>, spec: CallSpec) -> Result<Completion, Fault>
+        match push_call(@&self.state, spec)
+            Ok(outcome) =>
+                match outcome
+                    CallOutcome.Pushed => self.resume()
+                    CallOutcome.Done(v) => Ok(Completion.Normal(v))
+            Err(abrupt) =>
+                self.state.stack.clear()
+                match abrupt
+                    Abrupt.Throw(v) => Ok(Completion.Throw(v))
+                    Abrupt.Fault(f) => Err(f)
+
+    fn resume(self: @&Vm<H>) -> Result<Completion, Fault>
+        match dispatch(@&self.state, 0)
             Ok(c) =>
                 match c
                     Completion.Normal(v) => Ok(Completion.Normal(v))
@@ -240,318 +396,944 @@ impl Vm
                         self.state.stack.clear()
                         Err(f)
 
-    # Construct `callee` with `args`: run its body with `this` bound to a new
-    # bare object, `new.target` naming the callee, and return that object
-    # unless the body returns an object of its own. A callee that is not a
-    # constructor throws a TypeError object. The step budget does not apply:
-    # construct runs to completion. Err when a call is already in progress.
-    pub fn construct(self: @&Vm, callee: Value, args: [Value]) -> Result<Completion, Fault>
-        if self.state.stack.len != 0
-            return Err(Fault.Internal("construct while a call is in progress"))
-        let possible: ClosureInfo = match self.state.functions.resolve(callee)
-            Some(info) => info
-            None => return Ok(Completion.Throw(type_error(@&self.store, @&self.state)?))
-        if not possible.kind.can_construct()
-            return Ok(Completion.Throw(type_error(@&self.store, @&self.state)?))
-        let this: Value = Value.from_object(allocate(@&self.store, @&self.state, 0)?)
-        let saved: i64 = self.state.budget
-        self.state.budget = UNLIMITED
-        let spec: CallSpec = CallSpec {
-            callee: callee,
-            args: args,
-            this: this,
-            new_target: Some(callee),
-            ret: 0
-        }
-        let done: Result<Completion, Fault> = construct_body(@&self.store, @&self.state, spec)
-        self.state.budget = saved
-        self.state.stack.clear()            # a throw leaves the frames it crossed
-        done
+fn fault_of(abrupt: Abrupt) -> Fault
+    match abrupt
+        Abrupt.Fault(f) => f
+        Abrupt.Throw(_) => Fault.Internal("a throw where the engine expected none")
 
-    # Collect from the held values and every value a live frame holds,
-    # tracing each reachable function's capture. Returns how many heap
-    # entries the collector freed, or OutOfMemory if it could not run.
-    pub fn collect(self: @&Vm) -> Result<i64, Fault>
-        collect_frames(@&self.store, @&self.state)
+fn internal(detail: StrView) -> Abrupt
+    Abrupt.Fault(Fault.Internal(detail))
 
-    # The script is over: abandon any frames, drop every held value, collect
-    # from the realm's roots alone and require the live count the realm
-    # started with. Leaked names both counts when they differ.
-    pub fn end_script(self: @&Vm) -> Result<(), LeakError>
-        self.state.stack.clear()
-        self.state.collections += 1
-        let realm_roots: [Handle] = span_empty<Handle>()
-        collect_to_baseline(@&self.store, @&self.state.functions, realm_roots, self.baseline)
+fn out_of_memory() -> Abrupt
+    Abrupt.Fault(Fault.OutOfMemory)
 
-# Store a heap entry of `bytes`, collecting first under GcMode.Stress. Every
-# allocation the VM makes goes through here, so stress mode reaches them all.
-fn allocate(store: @&Heap, state: @&VmState, bytes: i64) -> Result<Handle, Fault>
-    if state.gc == GcMode.Stress
-        collect_frames(store, state)?
-    match store.allocate(bytes)
-        Ok(h) => Ok(h)
-        Err(_) => Err(Fault.OutOfMemory)
+# ============================================================================
+# The dispatch loop
+# ============================================================================
 
-# Collect from the heap's roots (the held values) plus every value a live
-# frame holds. Frame values are roots for this collection only.
-fn collect_frames(store: @&Heap, state: @&VmState) -> Result<i64, Fault>
-    var frame_roots: Vec<Handle> = vec_new<Handle>()
-    for f in 0..state.stack.len
-        for r in 0..state.stack[f].regs.len
-            push_handle(@&frame_roots, state.stack[f].regs[r])?
-        push_handle(@&frame_roots, state.stack[f].callee)?
-        push_handle(@&frame_roots, state.stack[f].this)?
-        match state.stack[f].new_target
-            Some(v) => push_handle(@&frame_roots, v)?
-            None => pass
-    state.collections += 1
-    match collect_with(store, @&state.functions, span_from_vec<Handle>(@frame_roots))
-        Ok(freed) => Ok(freed)
-        Err(_) => Err(Fault.OutOfMemory)
+# Run instructions until the frame at index `base` returns, a throw unwinds
+# past it, or the engine faults. A throw leaves the stack at `base`.
+fn dispatch<H: Host>(s: @&VmState<H>, base: i64) -> Result<Completion, Fault>
+    loop
+        let f: i64 = s.stack.len - 1
+        if f < base
+            return Err(Fault.Internal("the dispatch loop has no frame"))
+        if s.budget == 0
+            return Err(Fault.BudgetExhausted)
+        if s.budget > 0
+            s.budget -= 1
+        s.executed += 1
+        match step(s, f, base)
+            Ok(flow) =>
+                match flow
+                    Flow.Next => pass
+                    Flow.Finished(done) => return Ok(done)
+            Err(abrupt) =>
+                match abrupt
+                    Abrupt.Throw(v) =>
+                        s.stack.truncate(base)
+                        return Ok(Completion.Throw(v))
+                    Abrupt.Fault(fault) => return Err(fault)
 
-# Add the heap object `v` names to `roots`; any other value adds nothing.
-fn push_handle(roots: @&Vec<Handle>, v: Value) -> Result<(), Fault>
-    match v.handle()
-        Some(h) =>
-            if not roots.push(h)
-                return Err(Fault.OutOfMemory)
-        None => pass
+# Execute the instruction at the top frame's program counter.
+fn step<H: Host>(s: @&VmState<H>, f: i64, base: i64) -> Result<Flow, Abrupt>
+    let code_index: i64 = s.stack[f].code
+    let code_len: i64 = match s.functions.code_at(code_index)
+        Some(code) => code.len()
+        None => return Err(internal("the frame names no compiled code"))
+    let pc: i64 = s.stack[f].pc
+    if pc < 0 or pc > code_len
+        return Err(internal("the program counter is outside the code"))
+    if pc == code_len
+        return finish_frame(s, base, Value.from_undefined())
+    let insn: Insn = match s.functions.code_at(code_index)
+        Some(code) =>
+            match code.at(pc)
+                Some(i) => i
+                None => return Err(internal("no instruction at the program counter"))
+        None => return Err(internal("the frame names no compiled code"))
+    s.stack[f].pc = pc + 1
+    match family_of(insn.op)
+        Family.Return =>
+            let v: Value = get_reg(s, f, insn.a as i64)?
+            return finish_frame(s, base, v)
+        Family.Suspend => return Err(internal("suspend outside a generator"))
+        Family.Load => load_step(s, f, code_index, insn)?
+        Family.Jump => jump_step(s, f, code_len, insn)?
+        Family.Operator => operator_step(s, f, insn)?
+        Family.Property => property_step(s, f, code_index, insn)?
+        Family.Binding => binding_step(s, f, code_index, insn)?
+        Family.Call => call_step(s, f, insn)?
+    Ok(Flow.Next)
+
+# The step function each opcode belongs to.
+enum Family
+    Return
+    Suspend
+    Load
+    Jump
+    Operator
+    Property
+    Binding
+    Call
+
+fn family_of(op: Opcode) -> Family
+    match op
+        Opcode.Nop => Family.Load
+        Opcode.LoadUndefined => Family.Load
+        Opcode.LoadConstant => Family.Load
+        Opcode.Move => Family.Load
+        Opcode.Add => Family.Operator
+        Opcode.Call => Family.Call
+        Opcode.Return => Family.Return
+        Opcode.Jump => Family.Jump
+        Opcode.Suspend => Family.Suspend
+        Opcode.LoadNull => Family.Load
+        Opcode.LoadBoolean => Family.Load
+        Opcode.LoadString => Family.Load
+        Opcode.LoadBigInt => Family.Load
+        Opcode.Subtract => Family.Operator
+        Opcode.Multiply => Family.Operator
+        Opcode.Divide => Family.Operator
+        Opcode.Remainder => Family.Operator
+        Opcode.Exponentiate => Family.Operator
+        Opcode.Equal => Family.Operator
+        Opcode.NotEqual => Family.Operator
+        Opcode.StrictEqual => Family.Operator
+        Opcode.StrictNotEqual => Family.Operator
+        Opcode.Less => Family.Operator
+        Opcode.LessEqual => Family.Operator
+        Opcode.Greater => Family.Operator
+        Opcode.GreaterEqual => Family.Operator
+        Opcode.ShiftLeft => Family.Operator
+        Opcode.ShiftRight => Family.Operator
+        Opcode.ShiftRightUnsigned => Family.Operator
+        Opcode.BitAnd => Family.Operator
+        Opcode.BitOr => Family.Operator
+        Opcode.BitXor => Family.Operator
+        Opcode.In => Family.Operator
+        Opcode.Instanceof => Family.Operator
+        Opcode.Negate => Family.Operator
+        Opcode.UnaryPlus => Family.Operator
+        Opcode.Not => Family.Operator
+        Opcode.BitNot => Family.Operator
+        Opcode.Typeof => Family.Operator
+        Opcode.Void => Family.Operator
+        Opcode.JumpIfFalse => Family.Jump
+        Opcode.JumpIfTrue => Family.Jump
+        Opcode.JumpIfNotNullish => Family.Jump
+        Opcode.GetProperty => Family.Property
+        Opcode.SetProperty => Family.Property
+        Opcode.GetIndex => Family.Property
+        Opcode.SetIndex => Family.Property
+        Opcode.DeleteProperty => Family.Property
+        Opcode.DeleteIndex => Family.Property
+        Opcode.CallMethod => Family.Call
+        Opcode.NewArray => Family.Property
+        Opcode.NewObject => Family.Property
+        Opcode.ArrayPush => Family.Property
+        Opcode.SpreadArray => Family.Property
+        Opcode.DefinePropertyConst => Family.Property
+        Opcode.DefinePropertyComputed => Family.Property
+        Opcode.SpreadObject => Family.Property
+        Opcode.PushScope => Family.Binding
+        Opcode.PopScope => Family.Binding
+        Opcode.DeclareBinding => Family.Binding
+        Opcode.InitBinding => Family.Binding
+        Opcode.LoadBinding => Family.Binding
+        Opcode.StoreBinding => Family.Binding
+        Opcode.LoadGlobal => Family.Binding
+        Opcode.StoreGlobal => Family.Binding
+        Opcode.LoadThis => Family.Load
+        Opcode.MakeClosure => Family.Load
+        Opcode.DefineGetterConst => Family.Property
+        Opcode.DefineSetterConst => Family.Property
+        Opcode.DefineGetterComputed => Family.Property
+        Opcode.DefineSetterComputed => Family.Property
+
+# Call or CallMethod: callee in `a`, `c` arguments from `b`, the result back
+# into `a`; a method's receiver is the register before `b`.
+fn call_step<H: Host>(s: @&VmState<H>, f: i64, insn: Insn) -> Result<(), Abrupt>
+    let first: i64 = insn.b as i64
+    var this: Value = Value.from_undefined()
+    if insn.op == Opcode.CallMethod
+        if first < 1
+            return Err(internal("a method call has no receiver register"))
+        this = get_reg(s, f, first - 1)?
+    call_at(s, f, insn.a as i64, first, insn.c as i64, this)
+
+# A load, a move, `this` or a new closure into register `a`.
+fn load_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> Result<(), Abrupt>
+    let a: i64 = insn.a as i64
+    let v: Value = match insn.op
+        Opcode.Nop => return Ok(())
+        Opcode.LoadUndefined => Value.from_undefined()
+        Opcode.LoadNull => Value.from_null()
+        Opcode.LoadBoolean => Value.from_bool(insn.b != 0)
+        Opcode.LoadConstant =>
+            let word: u64 = match s.functions.code_at(code_index)
+                Some(code) =>
+                    match code.constant(insn.b as u32)
+                        Some(w) => w
+                        None => return Err(internal("the constant is outside the pool"))
+                None => return Err(internal("the frame names no compiled code"))
+            Value.from_number(float_from_bits(word))
+        Opcode.LoadString =>
+            let text: StrView = text_of(s, code_index, insn.b)?
+            interned(s, text)?
+        Opcode.LoadBigInt =>
+            return Err(raise(s, ErrorClass.SyntaxError, "BigInt literals are not supported"))
+        Opcode.Move => get_reg(s, f, insn.b as i64)?
+        Opcode.LoadThis => s.stack[f].this
+        Opcode.MakeClosure => make_closure_at(s, f, code_index, insn.b as i64)?
+        _ => return Err(internal("a load step was handed another opcode"))
+    set_reg(s, f, a, v)
+
+fn jump_step<H: Host>(s: @&VmState<H>, f: i64, code_len: i64, insn: Insn) -> Result<(), Abrupt>
+    let taken: bool = match insn.op
+        Opcode.Jump => true
+        Opcode.JumpIfFalse => not s.realm.to_boolean(get_reg(s, f, insn.a as i64)?)
+        Opcode.JumpIfTrue => s.realm.to_boolean(get_reg(s, f, insn.a as i64)?)
+        Opcode.JumpIfNotNullish => not is_nullish(get_reg(s, f, insn.a as i64)?)
+        _ => return Err(internal("a jump step was handed another opcode"))
+    if not taken
+        return Ok(())
+    let target: i64 = insn.c as i64
+    if target == UNPATCHED_TARGET as i64
+        return Err(internal("an unpatched jump target"))
+    if target > code_len
+        return Err(internal("the jump target is outside the code"))
+    s.stack[f].pc = target
     Ok(())
 
-# Until the object model lands, the VM creates no String or BigInt payloads,
-# so ToNumber's object side is never reached. The answers below are placeholders
-# for the engine's real object table.
-impl ValueStore for VmState
-    fn string_text(self: @VmState, handle: Handle) -> StrView
-        ""
+# A unary or binary operator: operands in `b` (and `c`), result into `a`.
+fn operator_step<H: Host>(s: @&VmState<H>, f: i64, insn: Insn) -> Result<(), Abrupt>
+    let left: Value = get_reg(s, f, insn.b as i64)?
+    let c: i64 = insn.c as i64
+    let v: Value = match insn.op
+        Opcode.Add => add_operands(s, left, get_reg(s, f, c)?)?
+        Opcode.Subtract => number_operation(s, f, insn, NumberOp.Subtract)?
+        Opcode.Multiply => number_operation(s, f, insn, NumberOp.Multiply)?
+        Opcode.Divide => number_operation(s, f, insn, NumberOp.Divide)?
+        Opcode.Remainder => number_operation(s, f, insn, NumberOp.Remainder)?
+        Opcode.Exponentiate => number_operation(s, f, insn, NumberOp.Exponentiate)?
+        Opcode.ShiftLeft => number_operation(s, f, insn, NumberOp.ShiftLeft)?
+        Opcode.ShiftRight => number_operation(s, f, insn, NumberOp.ShiftRight)?
+        Opcode.ShiftRightUnsigned => number_operation(s, f, insn, NumberOp.ShiftRightUnsigned)?
+        Opcode.BitAnd => number_operation(s, f, insn, NumberOp.BitAnd)?
+        Opcode.BitOr => number_operation(s, f, insn, NumberOp.BitOr)?
+        Opcode.BitXor => number_operation(s, f, insn, NumberOp.BitXor)?
+        Opcode.Equal => Value.from_bool(loosely_equal(s, left, get_reg(s, f, c)?)?)
+        Opcode.NotEqual => Value.from_bool(not loosely_equal(s, left, get_reg(s, f, c)?)?)
+        Opcode.StrictEqual => Value.from_bool(strictly_equal(s, left, get_reg(s, f, c)?))
+        Opcode.StrictNotEqual => Value.from_bool(not strictly_equal(s, left, get_reg(s, f, c)?))
+        Opcode.Less => relation_operation(s, f, insn, Relation.Less)?
+        Opcode.LessEqual => relation_operation(s, f, insn, Relation.LessEqual)?
+        Opcode.Greater => relation_operation(s, f, insn, Relation.Greater)?
+        Opcode.GreaterEqual => relation_operation(s, f, insn, Relation.GreaterEqual)?
+        Opcode.In => Value.from_bool(has_property(s, left, get_reg(s, f, c)?)?)
+        Opcode.Instanceof => Value.from_bool(instance_of(s, left, get_reg(s, f, c)?)?)
+        Opcode.Negate => Value.from_number(-to_number_abstract(s, left)?)
+        Opcode.UnaryPlus => Value.from_number(to_number_abstract(s, left)?)
+        Opcode.Not => Value.from_bool(not s.realm.to_boolean(left))
+        Opcode.BitNot =>
+            let x: i64 = to_int32(to_number_abstract(s, left)?)
+            Value.from_number((-1 - x) as f64)
+        Opcode.Typeof => interned(s, s.realm.type_of(left))?
+        Opcode.Void => Value.from_undefined()
+        _ => return Err(internal("an operator step was handed another opcode"))
+    set_reg(s, f, insn.a as i64, v)
 
-    fn bigint_is_zero(self: @VmState, handle: Handle) -> bool
-        false
+# `b op c` for a Number operator: both operands through ToNumber.
+fn number_operation<H: Host>(s: @&VmState<H>, f: i64, insn: Insn,
+                             op: NumberOp) -> Result<Value, Abrupt>
+    let x: f64 = to_number_abstract(s, get_reg(s, f, insn.b as i64)?)?
+    let y: f64 = to_number_abstract(s, get_reg(s, f, insn.c as i64)?)?
+    Ok(Value.from_number(op.apply(x, y)))
 
-# Run a constructor's frame to completion: its own object result, or `this`
-# (the spec's) when the body returns anything else.
-fn construct_body(store: @&Heap, state: @&VmState, spec: CallSpec) -> Result<Completion, Fault>
-    let this: Value = spec.this
-    match push_call(store, state, spec)?
-        CallOutcome.Pushed => pass
-        CallOutcome.Threw(v) => return Ok(Completion.Throw(v))
-    match dispatch(store, state)?
-        Completion.Normal(v) =>
-            let result: Value = if v.tag() == ValueTag.Object then v else this
-            Ok(Completion.Normal(result))
-        other => Ok(other)
+fn relation_operation<H: Host>(s: @&VmState<H>, f: i64, insn: Insn,
+                               relation: Relation) -> Result<Value, Abrupt>
+    let left: Value = get_reg(s, f, insn.b as i64)?
+    let right: Value = get_reg(s, f, insn.c as i64)?
+    let answer: bool = compare(s, relation, left, right)?
+    Ok(Value.from_bool(answer))
 
-# Add `v` to the heap's roots when it names a heap object. Already-rooted is
-# success: a root set has no counts.
-fn root_value(store: @&Heap, v: Value) -> Result<(), Fault>
-    let h: Handle = match v.handle()
-        Some(handle) => handle
-        None => return Ok(())
-    match store.add_root(h)
-        Ok(_) => Ok(())
-        Err(e) =>
-            match e
-                HeapError.AlreadyRooted => Ok(())
-                _ => Err(Fault.OutOfMemory)
+# A property read, write or delete; an array or object literal's
+# construction.
+fn property_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64,
+                          insn: Insn) -> Result<(), Abrupt>
+    let a: i64 = insn.a as i64
+    let b: i64 = insn.b as i64
+    let c: i64 = insn.c as i64
+    match insn.op
+        Opcode.GetProperty =>
+            let key: PropertyKey = text_key(s, code_index, insn.c)?
+            let v: Value = get_value(s, get_reg(s, f, b)?, key)?
+            set_reg(s, f, a, v)
+        Opcode.GetIndex =>
+            let key: PropertyKey = to_property_key(s, get_reg(s, f, c)?)?
+            let v: Value = get_value(s, get_reg(s, f, b)?, key)?
+            set_reg(s, f, a, v)
+        Opcode.SetProperty =>
+            let key: PropertyKey = text_key(s, code_index, insn.c)?
+            set_value(s, f, get_reg(s, f, a)?, key, get_reg(s, f, b)?)
+        Opcode.SetIndex =>
+            let key: PropertyKey = to_property_key(s, get_reg(s, f, c)?)?
+            set_value(s, f, get_reg(s, f, a)?, key, get_reg(s, f, b)?)
+        Opcode.DeleteProperty =>
+            let key: PropertyKey = text_key(s, code_index, insn.c)?
+            let done: bool = delete_value(s, f, get_reg(s, f, b)?, key)?
+            set_reg(s, f, a, Value.from_bool(done))
+        Opcode.DeleteIndex =>
+            let key: PropertyKey = to_property_key(s, get_reg(s, f, c)?)?
+            let done: bool = delete_value(s, f, get_reg(s, f, b)?, key)?
+            set_reg(s, f, a, Value.from_bool(done))
+        Opcode.NewArray =>
+            let array: HeapHandle = realm_try(s, s.realm.new_array())?
+            set_reg(s, f, a, Value.from_object(array))
+        Opcode.NewObject =>
+            let proto: Option<HeapHandle> = s.realm.object_prototype()
+            let object: HeapHandle = realm_try(s, s.realm.new_object_with(proto))?
+            set_reg(s, f, a, Value.from_object(object))
+        Opcode.ArrayPush =>
+            let array: HeapHandle = object_handle(get_reg(s, f, a)?)?
+            let length: i64 = realm_try(s, s.realm.object_array_length(array))?
+            realm_try(s, s.realm.object_set_element(array, length, get_reg(s, f, b)?))
+        Opcode.SpreadArray =>
+            let array: HeapHandle = object_handle(get_reg(s, f, a)?)?
+            spread_into(s, array, get_reg(s, f, b)?)
+        Opcode.DefinePropertyConst =>
+            let object: HeapHandle = object_handle(get_reg(s, f, a)?)?
+            let key: PropertyKey = text_key(s, code_index, insn.c)?
+            let v: Value = get_reg(s, f, b)?
+            realm_try(s, s.realm.object_define(object, key, v, attributes_data()))
+        Opcode.DefinePropertyComputed =>
+            let object: HeapHandle = object_handle(get_reg(s, f, a)?)?
+            let key: PropertyKey = to_property_key(s, get_reg(s, f, b)?)?
+            let v: Value = get_reg(s, f, c)?
+            realm_try(s, s.realm.object_define(object, key, v, attributes_data()))
+        Opcode.SpreadObject =>
+            let source: Value = get_reg(s, f, b)?
+            if is_nullish(source)
+                return Ok(())
+            var sources: Vec<Value> = vec_new<Value>()
+            sources.push(source)
+            let target: Value = get_reg(s, f, a)?
+            realm_try(s, object_assign(@&s.realm, target, span_from_vec<Value>(@sources)))?
+            Ok(())
+        Opcode.DefineGetterConst | Opcode.DefineSetterConst =>
+            let object: HeapHandle = object_handle(get_reg(s, f, a)?)?
+            let key: PropertyKey = text_key(s, code_index, insn.c)?
+            let function: HeapHandle = object_handle(get_reg(s, f, b)?)?
+            let getter: bool = insn.op == Opcode.DefineGetterConst
+            let side: AccessorSide = if getter then AccessorSide.Getter else AccessorSide.Setter
+            define_accessor(s, object, key, function, side)
+        Opcode.DefineGetterComputed | Opcode.DefineSetterComputed =>
+            let object: HeapHandle = object_handle(get_reg(s, f, a)?)?
+            let key: PropertyKey = to_property_key(s, get_reg(s, f, b)?)?
+            let function: HeapHandle = object_handle(get_reg(s, f, c)?)?
+            let getter: bool = insn.op == Opcode.DefineGetterComputed
+            let side: AccessorSide = if getter then AccessorSide.Getter else AccessorSide.Setter
+            define_accessor(s, object, key, function, side)
+        _ => Err(internal("a property step was handed another opcode"))
 
-# Push a frame for `spec`, or report the TypeError a non-callable callee
-# throws. Generator and native kinds need machinery this card does not have,
-# so calling one is an engine fault rather than a JS error.
-fn push_call(store: @&Heap, state: @&VmState, spec: CallSpec) -> Result<CallOutcome, Fault>
-    let info: ClosureInfo = match state.functions.resolve(spec.callee)
-        Some(i) => i
-        None => return Ok(CallOutcome.Threw(type_error(store, state)?))
+# A scope record's push or pop, or a binding's declaration, read or write.
+fn binding_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> Result<(), Abrupt>
+    let a: i64 = insn.a as i64
+    let b: i64 = insn.b as i64
+    let c: i64 = insn.c as i64
+    match insn.op
+        Opcode.PushScope =>
+            let parent: Option<i64> = s.stack[f].scope
+            match s.scopes.push(parent, a)
+                Some(record) =>
+                    s.stack[f].scope = Some(record)
+                    Ok(())
+                None => Err(out_of_memory())
+        Opcode.PopScope =>
+            let current: i64 = current_scope(s, f)?
+            s.stack[f].scope = s.scopes.parent(current)
+            Ok(())
+        Opcode.DeclareBinding =>
+            let kind: DeclareKind = match DeclareKind.from(insn.b as u8)
+                Some(k) => k
+                None => return Err(internal("an unknown binding kind"))
+            let current: i64 = current_scope(s, f)?
+            scope_try(s, s.scopes.declare(current, a, kind))
+        Opcode.InitBinding =>
+            let current: i64 = current_scope(s, f)?
+            let v: Value = get_reg(s, f, b)?
+            scope_try(s, s.scopes.initialize(current, a, v))
+        Opcode.LoadBinding =>
+            let current: i64 = current_scope(s, f)?
+            let v: Value = scope_value(s, s.scopes.load(current, b, c))?
+            set_reg(s, f, a, v)
+        Opcode.StoreBinding =>
+            let current: i64 = current_scope(s, f)?
+            let v: Value = get_reg(s, f, a)?
+            scope_try(s, s.scopes.store(current, b, c, v))
+        Opcode.LoadGlobal =>
+            let v: Value = load_global(s, code_index, insn.b)?
+            set_reg(s, f, a, v)
+        Opcode.StoreGlobal =>
+            store_global(s, f, code_index, insn.b, get_reg(s, f, a)?)
+        _ => Err(internal("a binding step was handed another opcode"))
+
+# Pop the top frame and either deliver its value to the caller's register or,
+# when it is the `base` frame, finish the loop with it. A constructor's
+# non-object result is replaced by its `this`.
+fn finish_frame<H: Host>(s: @&VmState<H>, base: i64, value: Value) -> Result<Flow, Abrupt>
+    if s.stack.len == 0
+        return Err(internal("no frame to finish"))
+    let gone: Frame = s.stack.pop()
+    let replaced: bool = gone.constructing and value.tag != ValueTag.Object
+    let result: Value = if replaced then gone.this else value
+    if s.stack.len <= base
+        return Ok(Flow.Finished(Completion.Normal(result)))
+    let caller: i64 = s.stack.len - 1
+    set_reg(s, caller, gone.ret, result)?
+    Ok(Flow.Next)
+
+fn get_reg<H: Host>(s: @VmState<H>, frame: i64, reg: i64) -> Result<Value, Abrupt>
+    let n: i64 = s.stack[frame].regs.len
+    if reg < 0 or reg >= n
+        return Err(internal("a register is outside the frame"))
+    Ok(s.stack[frame].regs[reg])
+
+fn set_reg<H: Host>(s: @&VmState<H>, frame: i64, reg: i64, v: Value) -> Result<(), Abrupt>
+    let n: i64 = s.stack[frame].regs.len
+    if reg < 0 or reg >= n
+        return Err(internal("a register is outside the frame"))
+    s.stack[frame].regs.set(reg, v)
+    Ok(())
+
+fn current_scope<H: Host>(s: @VmState<H>, f: i64) -> Result<i64, Abrupt>
+    match s.stack[f].scope
+        Some(scope) => Ok(scope)
+        None => Err(internal("a binding operation outside any scope"))
+
+# ============================================================================
+# Calls
+# ============================================================================
+
+# The Call or CallMethod at frame `f`: callee in `callee_reg`, `argc`
+# arguments from `first`, result back into `callee_reg`.
+fn call_at<H: Host>(s: @&VmState<H>, f: i64, callee_reg: i64, first: i64, argc: i64,
+                    this: Value) -> Result<(), Abrupt>
+    let callee: Value = get_reg(s, f, callee_reg)?
+    var args: Vec<Value> = vec_new<Value>()
+    for i in 0..argc
+        args.push(get_reg(s, f, first + i)?)
+    let spec: CallSpec = CallSpec {
+        callee: callee,
+        args: span_from_vec<Value>(@args),
+        this: this,
+        new_target: None,
+        ret: callee_reg
+    }
+    match push_call(s, spec)?
+        CallOutcome.Pushed => Ok(())
+        CallOutcome.Done(v) => set_reg(s, f, callee_reg, v)
+
+# Push a frame for `spec`, or run a builtin at once. A value that is not
+# callable is the TypeError the call throws.
+fn push_call<H: Host>(s: @&VmState<H>, spec: CallSpec) -> Result<CallOutcome, Abrupt>
+    match s.natives.find(spec.callee)
+        Some(native) =>
+            let v: Value = run_native(s, native, spec.this, spec.args)?
+            return Ok(CallOutcome.Done(v))
+        None => pass
+    let info: ClosureInfo = match s.functions.resolve(spec.callee)
+        Some(found) => found
+        None => return Err(not_callable(s, spec.callee))
     match info.kind
         Normal => pass
         Method => pass
         Arrow => pass
-        Generator => return Err(Fault.Internal("a generator needs the state machine"))
-        Async => return Err(Fault.Internal("an async function needs the job queue"))
-        AsyncGenerator => return Err(Fault.Internal("an async generator needs the job queue"))
-        Native => return Err(Fault.Internal("no host function is bound"))
-        NativeConstructor => return Err(Fault.Internal("no host function is bound"))
-    if state.stack.len >= state.max_depth
-        return Err(Fault.StackOverflow)
-    let frame_this: Value = if info.kind == FunctionKind.Arrow then info.this else spec.this
-    let n_regs: i64 = state.functions.codes[info.code].frame.n_regs
+        Generator => return Err(internal("a generator needs the state machine"))
+        Async => return Err(internal("an async function needs the job queue"))
+        AsyncGenerator => return Err(internal("an async generator needs the job queue"))
+        Native => return Err(internal("no host function is bound"))
+        NativeConstructor => return Err(internal("no host function is bound"))
+    if s.stack.len >= s.max_depth
+        return Err(Abrupt.Fault(Fault.StackOverflow))
+    var frame_this: Value = spec.this
+    if info.kind == FunctionKind.Arrow
+        frame_this = info.this
+    else if not info.strict and is_nullish(spec.this)
+        frame_this = Value.from_object(s.globals.global())
+    let n_regs: i64 = match s.functions.code_at(info.code)
+        Some(code) => code.frame.n_regs
+        None => return Err(internal("the function names no compiled code"))
     var regs: Vec<Value> = vec_new<Value>()
     while regs.len < n_regs
-        regs.push(Value.from_undefined())
+        if not regs.push(Value.from_undefined())
+            return Err(out_of_memory())
     var i: i64 = 0
-    while i < spec.args.len and i < n_regs
+    while i < spec.args.len and i < n_regs and i < info.arity
         regs.set(i, spec.args[i])
         i += 1
-    state.stack.push(Frame {
+    let constructing: bool = match spec.new_target
+        Some(_) => true
+        None => false
+    s.stack.push(Frame {
         code: info.code,
         pc: 0,
         regs: regs,
         ret: spec.ret,
         callee: spec.callee,
         this: frame_this,
-        new_target: spec.new_target
+        new_target: spec.new_target,
+        scope: info.env,
+        constructing: constructing,
+        strict: info.strict
     })
     Ok(CallOutcome.Pushed)
 
-# The dispatch loop: one instruction per turn until the top-level call
-# completes, a JS throw escapes, or the engine faults.
-fn dispatch(store: @&Heap, state: @&VmState) -> Result<Completion, Fault>
-    loop
-        let f: i64 = state.stack.len - 1
-        if f < 0
-            return Err(Fault.Internal("the dispatch loop has no frame"))
-        if state.budget == 0
-            return Err(Fault.BudgetExhausted)
-        if state.budget > 0
-            state.budget -= 1
-        state.executed += 1
-        let code_index: i64 = state.stack[f].code
-        if code_index < 0 or code_index >= state.functions.codes.len
-            return Err(Fault.Internal("the frame names no compiled code"))
-        let pc: i64 = state.stack[f].pc
-        let code_len: i64 = state.functions.codes[code_index].len()
-        if pc < 0 or pc > code_len
-            return Err(Fault.Internal("the program counter is outside the code"))
-        if pc == code_len
-            match finish_frame(state, Value.from_undefined())?
-                FrameResult.Continue => continue
-                FrameResult.Done(done) => return Ok(done)
-        let insn: Insn = match state.functions.codes[code_index].at(pc)
-            Some(i) => i
-            None => return Err(Fault.Internal("no instruction at the program counter"))
-        state.stack[f].pc = pc + 1
-        match insn.op
-            Opcode.Nop => pass
-            Opcode.LoadUndefined =>
-                set_reg(state, f, insn.a as i64, Value.from_undefined())?
-            Opcode.LoadConstant =>
-                let word: u64 = match state.functions.codes[code_index].constant(insn.b as u32)
-                    Some(w) => w
-                    None => return Err(Fault.Internal("the constant is outside the pool"))
-                set_reg(state, f, insn.a as i64, Value.from_number(float_from_bits(word)))?
-            Opcode.Move =>
-                let v: Value = get_reg(state, f, insn.b as i64)?
-                set_reg(state, f, insn.a as i64, v)?
-            Opcode.Add =>
-                match add(store, state, f, insn)?
-                    Some(thrown) => return Ok(Completion.Throw(thrown))
-                    None => pass
-            Opcode.Call =>
-                match call(store, state, f, insn)?
-                    Some(thrown) => return Ok(Completion.Throw(thrown))
-                    None => pass
-            Opcode.Return =>
-                let v: Value = get_reg(state, f, insn.a as i64)?
-                match finish_frame(state, v)?
-                    FrameResult.Continue => pass
-                    FrameResult.Done(done) => return Ok(done)
-            Opcode.Jump =>
-                if insn.c == UNPATCHED_TARGET
-                    return Err(Fault.Internal("an unpatched jump target"))
-                let target: i64 = insn.c as i64
-                if target > state.functions.codes[code_index].len()
-                    return Err(Fault.Internal("the jump target is outside the code"))
-                state.stack[f].pc = target
-            Opcode.Suspend =>
-                return Err(Fault.Internal("suspend outside a generator"))
-            Opcode.LoadNull | Opcode.LoadBoolean | Opcode.LoadString | Opcode.LoadBigInt =>
-                return Err(Fault.Internal("this opcode has no dispatch yet"))
-            Opcode.Subtract | Opcode.Multiply | Opcode.Divide | Opcode.Remainder =>
-                return Err(Fault.Internal("this opcode has no dispatch yet"))
-            Opcode.Exponentiate | Opcode.Equal | Opcode.NotEqual | Opcode.StrictEqual =>
-                return Err(Fault.Internal("this opcode has no dispatch yet"))
-            Opcode.StrictNotEqual | Opcode.Less | Opcode.LessEqual | Opcode.Greater =>
-                return Err(Fault.Internal("this opcode has no dispatch yet"))
-            Opcode.GreaterEqual | Opcode.ShiftLeft | Opcode.ShiftRight =>
-                return Err(Fault.Internal("this opcode has no dispatch yet"))
-            Opcode.ShiftRightUnsigned | Opcode.BitAnd | Opcode.BitOr | Opcode.BitXor =>
-                return Err(Fault.Internal("this opcode has no dispatch yet"))
-            Opcode.In | Opcode.Instanceof | Opcode.Negate | Opcode.UnaryPlus =>
-                return Err(Fault.Internal("this opcode has no dispatch yet"))
-            Opcode.Not | Opcode.BitNot | Opcode.Typeof | Opcode.Void =>
-                return Err(Fault.Internal("this opcode has no dispatch yet"))
-            Opcode.JumpIfFalse | Opcode.JumpIfTrue | Opcode.JumpIfNotNullish =>
-                return Err(Fault.Internal("this opcode has no dispatch yet"))
-            Opcode.GetProperty | Opcode.SetProperty | Opcode.GetIndex | Opcode.SetIndex =>
-                return Err(Fault.Internal("this opcode has no dispatch yet"))
-            Opcode.DeleteProperty | Opcode.DeleteIndex | Opcode.CallMethod =>
-                return Err(Fault.Internal("this opcode has no dispatch yet"))
-            Opcode.NewArray | Opcode.NewObject | Opcode.ArrayPush | Opcode.SpreadArray =>
-                return Err(Fault.Internal("this opcode has no dispatch yet"))
-            Opcode.DefinePropertyConst | Opcode.DefinePropertyComputed | Opcode.SpreadObject =>
-                return Err(Fault.Internal("this opcode has no dispatch yet"))
-            Opcode.PushScope | Opcode.PopScope | Opcode.DeclareBinding | Opcode.InitBinding =>
-                return Err(Fault.Internal("this opcode has no dispatch yet"))
-            Opcode.LoadBinding | Opcode.StoreBinding | Opcode.LoadGlobal | Opcode.StoreGlobal =>
-                return Err(Fault.Internal("this opcode has no dispatch yet"))
-            Opcode.LoadThis | Opcode.MakeClosure =>
-                return Err(Fault.Internal("this opcode has no dispatch yet"))
-            Opcode.DefineGetterConst | Opcode.DefineSetterConst =>
-                return Err(Fault.Internal("this opcode has no dispatch yet"))
-            Opcode.DefineGetterComputed | Opcode.DefineSetterComputed =>
-                return Err(Fault.Internal("this opcode has no dispatch yet"))
-
-# ToNumber both operands and add them as the f64 JavaScript numbers are. A
-# coercion failure is a thrown TypeError object; the String concatenation
-# and BigInt paths arrive with the object model.
-fn add(store: @&Heap, state: @&VmState, f: i64, insn: Insn) -> Result<Option<Value>, Fault>
-    let left: Value = get_reg(state, f, insn.b as i64)?
-    let right: Value = get_reg(state, f, insn.c as i64)?
-    let x: f64 = match to_number(left, state)
-        Ok(n) => n
-        Err(_) => return Ok(Some(type_error(store, state)?))
-    let y: f64 = match to_number(right, state)
-        Ok(n) => n
-        Err(_) => return Ok(Some(type_error(store, state)?))
-    set_reg(state, f, insn.a as i64, Value.from_number(x + y))?
-    Ok(None)
-
-# Read the callee and its argument registers and push its frame. A
-# non-callable callee is a thrown TypeError object.
-fn call(store: @&Heap, state: @&VmState, f: i64, insn: Insn) -> Result<Option<Value>, Fault>
-    let callee: Value = get_reg(state, f, insn.a as i64)?
-    let start: i64 = insn.b as i64
-    var args: Vec<Value> = vec_new<Value>()
-    var i: i64 = 0
-    while i < insn.c as i64
-        args.push(get_reg(state, f, start + i)?)
-        i += 1
+# Call `callee` with `this` and `args` and run it to its value: the path a
+# conversion, a getter or a setter takes back into JavaScript.
+fn call_function<H: Host>(s: @&VmState<H>, callee: Value, this: Value,
+                          args: [Value]) -> Result<Value, Abrupt>
+    let base: i64 = s.stack.len
     let spec: CallSpec = CallSpec {
         callee: callee,
-        args: span_from_vec<Value>(@args),
-        this: Value.from_undefined(),
+        args: args,
+        this: this,
         new_target: None,
-        ret: insn.a as i64
+        ret: 0
     }
-    match push_call(store, state, spec)?
-        CallOutcome.Pushed => Ok(None)
-        CallOutcome.Threw(v) => Ok(Some(v))
+    match push_call(s, spec)?
+        CallOutcome.Done(v) => Ok(v)
+        CallOutcome.Pushed => run_nested(s, base)
 
-# Pop the top frame and either continue the caller or complete the run. The
-# register the result goes to is the Call instruction's destination.
-fn finish_frame(state: @&VmState, value: Value) -> Result<FrameResult, Fault>
-    if state.stack.len == 0
-        return Err(Fault.Internal("no frame to finish"))
-    let gone: Frame = state.stack.pop()          # drops the finished frame
-    if state.stack.len == 0
-        return Ok(FrameResult.Done(Completion.Normal(value)))
-    let caller: i64 = state.stack.len - 1
-    let ret: i64 = state.stack[caller].ret
-    set_reg(state, caller, ret, value)?
-    Ok(FrameResult.Continue)
+# Dispatch until the frame pushed at `base` returns, with the budget lifted.
+fn run_nested<H: Host>(s: @&VmState<H>, base: i64) -> Result<Value, Abrupt>
+    let saved: i64 = s.budget
+    s.budget = UNLIMITED
+    let done: Result<Completion, Fault> = dispatch(s, base)
+    s.budget = saved
+    match done
+        Ok(c) =>
+            match c
+                Completion.Normal(v) => Ok(v)
+                Completion.Throw(v) => Err(Abrupt.Throw(v))
+                Completion.Return(v) => Ok(v)
+                Completion.Break(_) => Err(internal("a break crossed a call"))
+                Completion.Continue(_) => Err(internal("a continue crossed a call"))
+        Err(f) =>
+            s.stack.truncate(base)
+            Err(Abrupt.Fault(f))
 
-# A bare object to throw where the error model will later put a TypeError.
-fn type_error(store: @&Heap, state: @&VmState) -> Result<Value, Fault>
-    Ok(Value.from_object(allocate(store, state, 0)?))
+# [[Construct]]: a fresh object linked to the callee's `prototype` as `this`,
+# the body run to completion, and that object unless the body returns one.
+fn construct_value<H: Host>(s: @&VmState<H>, callee: Value, args: [Value]) -> Result<Value, Abrupt>
+    match s.natives.find(callee)
+        Some(native) =>
+            match s.realm.function_info(callee)
+                Some(info) =>
+                    if not info.constructable
+                        return Err(not_constructor(s, callee))
+                None => pass
+            return run_native(s, native, Value.from_undefined(), args)
+        None => pass
+    let info: ClosureInfo = match s.functions.resolve(callee)
+        Some(found) => found
+        None => return Err(not_constructor(s, callee))
+    if not info.kind.can_construct()
+        return Err(not_constructor(s, callee))
+    let proto_value: Value = get_value(s, callee, s.keys.prototype)?
+    var proto: Option<HeapHandle> = s.realm.object_prototype()
+    if proto_value.tag == ValueTag.Object
+        proto = Some(proto_value.payload)
+    let created: HeapHandle = realm_try(s, s.realm.new_object_with(proto))?
+    let this: Value = Value.from_object(created)
+    let base: i64 = s.stack.len
+    let spec: CallSpec = CallSpec {
+        callee: callee,
+        args: args,
+        this: this,
+        new_target: Some(callee),
+        ret: 0
+    }
+    match push_call(s, spec)?
+        CallOutcome.Done(v) => Ok(v)
+        CallOutcome.Pushed => run_nested(s, base)
 
-fn get_reg(state: @VmState, frame: i64, reg: i64) -> Result<Value, Fault>
-    let n: i64 = state.stack[frame].regs.len
-    if reg < 0 or reg >= n
-        return Err(Fault.Internal("a register is outside the frame"))
-    Ok(state.stack[frame].regs[reg])
+fn run_native<H: Host>(s: @&VmState<H>, native: Native, this: Value,
+                       args: [Value]) -> Result<Value, Abrupt>
+    match call_native(@&s.natives, @&s.realm, @&s.host, native, this, args)
+        Ok(v) => Ok(v)
+        Err(failure) => Err(abrupt_of(s, failure))
 
-fn set_reg(state: @&VmState, frame: i64, reg: i64, v: Value) -> Result<(), Fault>
-    let n: i64 = state.stack[frame].regs.len
-    if reg < 0 or reg >= n
-        return Err(Fault.Internal("a register is outside the frame"))
-    state.stack[frame].regs.set(reg, v)
-    Ok(())
+# Create the function object for `bound`: a realm function linked to
+# Function.prototype, with `length`, and a fresh `prototype` object when it
+# can be constructed.
+fn new_function_value<H: Host>(s: @&VmState<H>, bound: BoundCode) -> Result<Value, Abrupt>
+    let arity: i64 = match s.functions.code_at(bound.code)
+        Some(code) => code.frame.arity
+        None => return Err(internal("the closure names no compiled code"))
+    let kind: FunctionKind = bound.kind
+    let proto: Option<HeapHandle> = s.realm.function_prototype()
+    let h: HeapHandle = realm_try(s, s.realm.new_function_object(proto))?
+    match s.functions.bind_code(h, bound)
+        Ok(_) => pass
+        Err(_) => return Err(out_of_memory())
+    let function: Value = Value.from_object(h)
+    realm_try(s, s.realm.object_define(h, s.keys.length,
+                                       Value.from_number(arity as f64), attributes_fixed()))?
+    if kind.can_construct()
+        let object_proto: Option<HeapHandle> = s.realm.object_prototype()
+        let prototype: HeapHandle = realm_try(s, s.realm.new_object_with(object_proto))?
+        realm_try(s, s.realm.object_define(prototype, s.keys.constructor, function,
+                                           attributes_hidden()))?
+        realm_try(s, s.realm.object_define(h, s.keys.prototype, Value.from_object(prototype),
+                                           attributes_hidden()))?
+    Ok(function)
+
+# MakeClosure: function `index` of the running program, closed over the
+# frame's current scope. An arrow reads `this` through that scope, from its
+# enclosing function's binding, so its closure captures no `this` of its own.
+fn make_closure_at<H: Host>(s: @&VmState<H>, f: i64, code_index: i64,
+                            index: i64) -> Result<Value, Abrupt>
+    if code_index < 0 or code_index >= s.program_base.len
+        return Err(internal("the frame's code has no program"))
+    let code: i64 = s.program_base[code_index] + index
+    let lexical: bool = match s.functions.code_at(code)
+        Some(found) => found.has_lexical_this()
+        None => return Err(internal("MakeClosure names no function"))
+    let kind: FunctionKind = if lexical then FunctionKind.Arrow else FunctionKind.Normal
+    new_function_value(s, BoundCode {
+        code: code,
+        env: s.stack[f].scope,
+        home_object: None,
+        kind: kind,
+        strict: s.stack[f].strict,
+        this: Value.from_undefined()
+    })
+
+# ============================================================================
+# Properties
+# ============================================================================
+
+fn text_of<H: Host>(s: @VmState<H>, code_index: i64, index: u16) -> Result<StrView, Abrupt>
+    match s.functions.code_at(code_index)
+        Some(code) =>
+            match code.text(index)
+                Some(text) => Ok(text)
+                None => Err(internal("the text index is outside the table"))
+        None => Err(internal("the frame names no compiled code"))
+
+# The realm's one String for `text`: literal text and `typeof` answers are
+# interned, so a loop does not allocate a String per pass.
+fn interned<H: Host>(s: @&VmState<H>, text: StrView) -> Result<Value, Abrupt>
+    let id: i64 = realm_try(s, s.realm.name_id(text))?
+    realm_try(s, s.realm.name_value(id))
+
+# The property key a literal name spells: an element index for a canonical
+# array index, an interned name otherwise.
+fn text_key<H: Host>(s: @&VmState<H>, code_index: i64, index: u16) -> Result<PropertyKey, Abrupt>
+    let text: StrView = text_of(s, code_index, index)?
+    name_key(s, text)
+
+fn name_key<H: Host>(s: @&VmState<H>, text: StrView) -> Result<PropertyKey, Abrupt>
+    let js: JSString = JSString.from_utf8(text)
+    match js.as_array_index()
+        Some(index) => Ok(PropertyKey.index(index))
+        None =>
+            let id: i64 = realm_try(s, s.realm.name_id(text))?
+            Ok(PropertyKey.string(id))
+
+# The object a primitive's properties come from.
+fn prototype_for<H: Host>(s: @VmState<H>, value: Value) -> Option<HeapHandle>
+    match value.tag
+        ValueTag.String => Some(s.globals.string().prototype())
+        ValueTag.Number => Some(s.globals.number().prototype())
+        ValueTag.Boolean => Some(s.globals.boolean().prototype())
+        ValueTag.Object => Some(value.payload)
+        ValueTag.Symbol => s.realm.object_prototype()
+        ValueTag.BigInt => s.realm.object_prototype()
+        ValueTag.Undefined => None
+        ValueTag.Null => None
+
+fn same_key(a: PropertyKey, b: PropertyKey) -> bool
+    a.is_index() == b.is_index() and a.id() == b.id()
+
+# [[Get]] of `key` on `receiver`, calling a getter with `receiver` as this.
+# A String's length and code units are its own; undefined and null throw.
+fn get_value<H: Host>(s: @&VmState<H>, receiver: Value, key: PropertyKey) -> Result<Value, Abrupt>
+    if receiver.tag == ValueTag.String
+        let length: i64 = match s.realm.strings().text(receiver.payload)
+            Some(stored) => stored.len()
+            None => return Err(internal("a string value names no string"))
+        if same_key(key, s.keys.length)
+            return Ok(Value.from_number(length as f64))
+        if key.is_index() and key.id() < length
+            return realm_try(s, s.realm.string_unit(receiver.payload, key.id()))
+    if receiver.tag == ValueTag.Object and same_key(key, s.keys.length)
+        if realm_try(s, s.realm.object_is_array(receiver.payload))?
+            let length: i64 = realm_try(s, s.realm.object_array_length(receiver.payload))?
+            return Ok(Value.from_number(length as f64))
+    let holder: HeapHandle = match prototype_for(s, receiver)
+        Some(h) => h
+        None => return Err(nullish_access(s, receiver, key, "read"))
+    match realm_try(s, s.realm.object_lookup(holder, key))?
+        PropertyRead.Value(v) => Ok(v)
+        PropertyRead.Getter(getter) =>
+            call_function(s, Value.from_object(getter), receiver, span_empty<Value>())
+
+# [[Set]] of `key` on `target` to `value`, calling a setter with `target` as
+# this. A refused write is silent in sloppy code and a TypeError in strict
+# code; an array's `length` truncates or grows it.
+fn set_value<H: Host>(s: @&VmState<H>, f: i64, target: Value, key: PropertyKey,
+                      value: Value) -> Result<(), Abrupt>
+    if target.tag != ValueTag.Object
+        if is_nullish(target)
+            return Err(nullish_access(s, target, key, "set"))
+        if s.stack[f].strict
+            return Err(raise(s, ErrorClass.TypeError, "Cannot create property on a primitive"))
+        return Ok(())
+    let object: HeapHandle = target.payload
+    if same_key(key, s.keys.length) and realm_try(s, s.realm.object_is_array(object))?
+        let n: f64 = to_number_abstract(s, value)?
+        let length: i64 = n as i64
+        if n < 0.0 or n > (MAX_ARRAY_LENGTH as f64) or length as f64 != n
+            return Err(raise(s, ErrorClass.RangeError, "Invalid array length"))
+        return realm_try(s, s.realm.object_set_array_length(object, length))
+    match s.realm.object_put(object, key, value)
+        Ok(done) =>
+            match done
+                PropertyWrite.Stored => Ok(())
+                PropertyWrite.Setter(setter) =>
+                    var args: Vec<Value> = vec_new<Value>()
+                    args.push(value)
+                    let function: Value = Value.from_object(setter)
+                    call_function(s, function, target, span_from_vec<Value>(@args))?
+                    Ok(())
+        Err(cause) =>
+            match cause
+                BuiltinError.Object(_) =>
+                    match builtin_failure(cause)
+                        NativeFailure.OutOfMemory => Err(out_of_memory())
+                        NativeFailure.Throw(class, message) =>
+                            if s.stack[f].strict
+                                return Err(raise(s, class, message.as_view()))
+                            Ok(())
+                _ => Err(abrupt_of(s, builtin_failure(cause)))
+
+# `delete target[key]`: true unless the property refuses, which is a
+# TypeError in strict code.
+fn delete_value<H: Host>(s: @&VmState<H>, f: i64, target: Value,
+                         key: PropertyKey) -> Result<bool, Abrupt>
+    if target.tag != ValueTag.Object
+        if is_nullish(target)
+            return Err(nullish_access(s, target, key, "delete"))
+        return Ok(true)
+    let object: HeapHandle = target.payload
+    if key.is_index() and realm_try(s, s.realm.object_is_array(object))?
+        realm_try(s, s.realm.object_delete_element(object, key.id()))?
+        return Ok(true)
+    let done: bool = realm_try(s, s.realm.object_delete(object, key))?
+    if not done and s.stack[f].strict
+        return Err(raise(s, ErrorClass.TypeError, "Cannot delete a non-configurable property"))
+    Ok(done)
+
+# `key in target`: a TypeError unless `target` is an object.
+fn has_property<H: Host>(s: @&VmState<H>, key: Value, target: Value) -> Result<bool, Abrupt>
+    if target.tag != ValueTag.Object
+        return Err(raise(s, ErrorClass.TypeError,
+                               "Cannot use 'in' operator to search for a key in a primitive"))
+    let k: PropertyKey = to_property_key(s, key)?
+    if same_key(k, s.keys.length) and realm_try(s, s.realm.object_is_array(target.payload))?
+        return Ok(true)
+    realm_try(s, s.realm.object_has(target.payload, k))
+
+# `value instanceof target`: walk `value`'s prototype chain for
+# `target.prototype`.
+fn instance_of<H: Host>(s: @&VmState<H>, value: Value, target: Value) -> Result<bool, Abrupt>
+    if not s.realm.is_function_value(target)
+        return Err(raise(s, ErrorClass.TypeError,
+                               "Right-hand side of 'instanceof' is not callable"))
+    if value.tag != ValueTag.Object
+        return Ok(false)
+    let wanted: Value = get_value(s, target, s.keys.prototype)?
+    if wanted.tag != ValueTag.Object
+        return Err(raise(s, ErrorClass.TypeError,
+                               "Function has non-object prototype in instanceof check"))
+    var current: Option<HeapHandle> = realm_try(s, s.realm.object_prototype_of(value.payload))?
+    loop
+        match current
+            Some(h) =>
+                if h.index() == wanted.payload.index()
+                    return Ok(true)
+                current = realm_try(s, s.realm.object_prototype_of(h))?
+            None => return Ok(false)
+
+# Which half of an accessor property a literal's `get` or `set` defines.
+enum AccessorSide
+    Getter
+    Setter
+
+fn define_accessor<H: Host>(s: @&VmState<H>, object: HeapHandle, key: PropertyKey,
+                            function: HeapHandle, side: AccessorSide) -> Result<(), Abrupt>
+    let present: Option<Option<HeapHandle>> = Some(Some(function))
+    let absent: Option<Option<HeapHandle>> = None
+    let is_getter: bool = side == AccessorSide.Getter
+    let desc: PropertyDescriptor = PropertyDescriptor {
+        value: None,
+        writable: None,
+        getter: if is_getter then present else absent,
+        setter: if is_getter then absent else present,
+        enumerable: Some(true),
+        configurable: Some(true)
+    }
+    realm_try(s, s.realm.object_define_own(object, key, desc))
+
+# Append every element of iterable `source` to `array`: an array's elements
+# or a string's code units. Other values are not iterable yet.
+fn spread_into<H: Host>(s: @&VmState<H>, array: HeapHandle, source: Value) -> Result<(), Abrupt>
+    var at: i64 = realm_try(s, s.realm.object_array_length(array))?
+    if source.tag == ValueTag.String
+        let length: i64 = match s.realm.strings().text(source.payload)
+            Some(stored) => stored.len()
+            None => return Err(internal("a string value names no string"))
+        for i in 0..length
+            let unit: Value = realm_try(s, s.realm.string_unit(source.payload, i))?
+            realm_try(s, s.realm.object_set_element(array, at, unit))?
+            at += 1
+        return Ok(())
+    if source.tag == ValueTag.Object and realm_try(s, s.realm.object_is_array(source.payload))?
+        let length: i64 = realm_try(s, s.realm.object_array_length(source.payload))?
+        for i in 0..length
+            let element: Value = realm_try(s, s.realm.object_get_element(source.payload, i))?
+            realm_try(s, s.realm.object_set_element(array, at, element))?
+            at += 1
+        return Ok(())
+    Err(raise(s, ErrorClass.TypeError, "Spread syntax requires an iterable"))
+
+# ============================================================================
+# Globals
+# ============================================================================
+
+# A global name's value; a name the global object lacks is a ReferenceError.
+fn load_global<H: Host>(s: @&VmState<H>, code_index: i64, index: u16) -> Result<Value, Abrupt>
+    let text: StrView = text_of(s, code_index, index)?
+    let key: PropertyKey = name_key(s, text)?
+    let global: HeapHandle = s.globals.global()
+    if not realm_try(s, s.realm.object_has(global, key))?
+        var message: String = string_new()
+        format_into(@&message, "{text} is not defined")
+        return Err(raise(s, ErrorClass.ReferenceError, message.as_view()))
+    get_value(s, Value.from_object(global), key)
+
+# Assign a global name: sloppy code creates it; strict code requires it.
+fn store_global<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, index: u16,
+                         value: Value) -> Result<(), Abrupt>
+    let text: StrView = text_of(s, code_index, index)?
+    let key: PropertyKey = name_key(s, text)?
+    let global: HeapHandle = s.globals.global()
+    if s.stack[f].strict and not realm_try(s, s.realm.object_has(global, key))?
+        var message: String = string_new()
+        format_into(@&message, "{text} is not defined")
+        return Err(raise(s, ErrorClass.ReferenceError, message.as_view()))
+    set_value(s, f, Value.from_object(global), key, value)
+
+# ============================================================================
+# Conversions and operators
+# ============================================================================
+
+# ============================================================================
+# Errors
+# ============================================================================
+
+fn error_prototype<H: Host>(s: @VmState<H>, class: ErrorClass) -> HeapHandle
+    match class
+        ErrorClass.Error => s.globals.error().error_kind().prototype()
+        ErrorClass.TypeError => s.globals.error().type_error_kind().prototype()
+        ErrorClass.RangeError => s.globals.error().range_error_kind().prototype()
+        ErrorClass.ReferenceError => s.globals.error().reference_error_kind().prototype()
+        ErrorClass.SyntaxError => s.globals.error().syntax_error_kind().prototype()
+
+# A fresh `class` error object with `message`, as the throw that carries it.
+fn raise<H: Host>(s: @&VmState<H>, class: ErrorClass, message: StrView) -> Abrupt
+    let text: Value = match s.realm.string_value(message)
+        Ok(v) => v
+        Err(_) => return out_of_memory()
+    var args: Vec<Value> = vec_new<Value>()
+    args.push(text)
+    match error_call(@&s.realm, error_prototype(s, class), span_from_vec<Value>(@args))
+        Ok(h) => Abrupt.Throw(Value.from_object(h))
+        Err(_) => out_of_memory()
+
+fn abrupt_of<H: Host>(s: @&VmState<H>, failure: NativeFailure) -> Abrupt
+    match failure
+        NativeFailure.OutOfMemory => out_of_memory()
+        NativeFailure.Throw(class, message) => raise(s, class, message.as_view())
+
+fn scope_try<H: Host>(s: @&VmState<H>, result: Result<(), ScopeError>) -> Result<(), Abrupt>
+    match result
+        Ok(_) => Ok(())
+        Err(cause) => Err(scope_abrupt(s, cause))
+
+fn scope_value<H: Host>(s: @&VmState<H>, result: Result<Value, ScopeError>) -> Result<Value, Abrupt>
+    match result
+        Ok(v) => Ok(v)
+        Err(cause) => Err(scope_abrupt(s, cause))
+
+fn scope_abrupt<H: Host>(s: @&VmState<H>, cause: ScopeError) -> Abrupt
+    match cause
+        ScopeError.NoScope => internal("a binding names a scope outside the chain")
+        ScopeError.NoSlot => internal("a binding names a slot outside its scope")
+        ScopeError.TemporalDeadZone =>
+            raise(s, ErrorClass.ReferenceError, "Cannot access a binding before initialization")
+        ScopeError.AssignToConstant =>
+            raise(s, ErrorClass.TypeError, "Assignment to constant variable.")
+
+fn object_handle(v: Value) -> Result<HeapHandle, Abrupt>
+    if v.tag != ValueTag.Object
+        return Err(internal("an object operand is not an object"))
+    Ok(v.payload)
+
+fn not_callable<H: Host>(s: @&VmState<H>, callee: Value) -> Abrupt
+    var message: String = string_new()
+    format_into(@&message, "{s.realm.type_of(callee)} is not a function")
+    raise(s, ErrorClass.TypeError, message.as_view())
+
+fn not_constructor<H: Host>(s: @&VmState<H>, callee: Value) -> Abrupt
+    var message: String = string_new()
+    format_into(@&message, "{s.realm.type_of(callee)} is not a constructor")
+    raise(s, ErrorClass.TypeError, message.as_view())
+
+fn nullish_access<H: Host>(s: @&VmState<H>, target: Value, key: PropertyKey,
+                           verb: StrView) -> Abrupt
+    let what: StrView = if target.tag == ValueTag.Null then "null" else "undefined"
+    var message: String = string_new()
+    let name: Option<String> = if key.is_index() then None else s.realm.name_text(key.id())
+    match name
+        Some(text) =>
+            let name_text: StrView = text.as_view()
+            format_into(@&message, "Cannot {verb} properties of {what} (reading '{name_text}')")
+        None =>
+            format_into(@&message, "Cannot {verb} properties of {what}")
+    raise(s, ErrorClass.TypeError, message.as_view())
+
+# `Name: message` for an error object, or the message alone when it has no
+# name; ToString for any other value.
+fn uncaught_text<H: Host>(s: @&VmState<H>, value: Value) -> Result<String, Abrupt>
+    if value.tag != ValueTag.Object
+        let js: JSString = to_js_string(s, value)?
+        return Ok(js.to_utf8())
+    let name: Value = get_value(s, value, s.keys.name)?
+    let message: Value = get_value(s, value, s.keys.message)?
+    var name_text: String = string_from("Error")
+    if name.tag != ValueTag.Undefined
+        let units: JSString = to_js_string(s, name)?
+        name_text = units.to_utf8()
+    var message_text: String = string_new()
+    if message.tag != ValueTag.Undefined
+        let units: JSString = to_js_string(s, message)?
+        message_text = units.to_utf8()
+    if message_text.is_empty()
+        return Ok(name_text)
+    var out: String = string_new()
+    format_into(@&out, "{name_text.as_view()}: {message_text.as_view()}")
+    Ok(out)
