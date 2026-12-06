@@ -61,12 +61,12 @@ TARGET_TEST = "tests/test_ritz1_parse_errors.py::test_trailing_garbage_is_not_si
 # `test_mutation_site_is_a_leaf_module` keeps it that way.
 MUTATION_FILE = Path("ritz1/src/main.ritz")
 MUTATION_FROM = (
-    "    let m: *Module = parse_module(@p)\n"
+    "    let m: *Module = parse_module(p)\n"
     "\n"
     "    if p.error != 0\n"
 )
 MUTATION_TO = (
-    "    parse_module(@p)\n"
+    "    parse_module(p)\n"
     "    let m: *Module = p.module  # AGAST #1322 mutant: keep the partial module\n"
     "\n"
     "    if p.error != p.error\n"
