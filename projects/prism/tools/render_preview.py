@@ -102,14 +102,18 @@ class Session:
         self.font_h = c[f"FONT_CELL_H_{self.face}"]
         self.cols = max(self.inner[2] // self.font_w, 1)
         self.rows = max(self.inner[3] // self.font_h, 1)
-        self.font_size = self.font_w, self.font_h, c["FONT_FIRST"]
+        self.font_size = self.font_w, self.font_h
+        # Each baked glyph's codepoint, in table order: mono.ritz's
+        # GLYPH_RANGES, then U+FFFD for everything else.
+        ranges = re.findall(r"GlyphRange \{ first: (0x[0-9A-Fa-f]+), last: (0x[0-9A-Fa-f]+) \}", font)
+        codes = [cp for lo, hi in ranges for cp in range(int(lo, 16), int(hi, 16) + 1)]
+        self.glyph_index = {cp: i for i, cp in enumerate(codes)}
+        self.replacement = len(codes)
         self.coverage = font_coverage(font_data, self.face)
 
     def glyph_coverage(self, ch, gx, gy):
-        gw, gh, first = self.font_size
-        index = ord(ch) - first
-        if index < 0:
-            return 0
+        gw, gh = self.font_size
+        index = self.glyph_index.get(ord(ch), self.replacement)
         at = index * gh * gw + gy * gw + gx
         if at < 0 or at // 2 >= len(self.coverage):
             return 0
@@ -158,7 +162,7 @@ class Session:
 
         ink = (self.ink >> 16 & 0xFF, self.ink >> 8 & 0xFF, self.ink & 0xFF)
         bg = (self.tile_bg >> 16 & 0xFF, self.tile_bg >> 8 & 0xFF, self.tile_bg & 0xFF)
-        glyph_w, glyph_h, _ = self.font_size
+        glyph_w, glyph_h = self.font_size
         ox, oy, _, _ = self.inner
         for row, line in enumerate(lines[: self.rows]):
             for col, ch in enumerate(line[: self.cols]):

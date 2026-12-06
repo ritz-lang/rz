@@ -5,6 +5,11 @@
 # face its width calls for at 1:1: one coverage level is one screen pixel,
 # never a block, so the text is as sharp as the frame allows.
 # prism/docs/FONT.md is the design.
+#
+# A glyph is looked up by codepoint. The tables hold printable ASCII,
+# Latin-1, box drawing, block elements and geometric shapes, then U+FFFD,
+# which every other codepoint draws as. Box and block glyphs fill the cell
+# to its edges, so a run of them tiles without a gap.
 
 import mono_data {
     FONT_COVERAGE_LARGE, FONT_COVERAGE_SMALL,
@@ -12,9 +17,42 @@ import mono_data {
     FONT_CELL_W_LARGE, FONT_CELL_W_SMALL
 }
 
-# The bytes each baked table covers: printable ASCII.
-pub const FONT_FIRST: u8 = 32
-pub const FONT_LAST: u8 = 126
+# A run of codepoints baked one after another, from `first` through `last`.
+struct GlyphRange
+    first: u32
+    last: u32
+
+# The baked ranges in table order: the order prism/tools/bake_font.py writes.
+const GLYPH_RANGES: [3]GlyphRange = [
+    GlyphRange { first: 0x20, last: 0x7E },         # printable ASCII
+    GlyphRange { first: 0xA0, last: 0xFF },         # Latin-1 supplement
+    GlyphRange { first: 0x2500, last: 0x25FF },     # box, block and shapes
+]
+
+# The glyph each table holds after its ranges: U+FFFD.
+pub const REPLACEMENT_GLYPH: i64 = 95 + 96 + 256
+
+# How many glyphs each baked table holds.
+pub const GLYPH_COUNT: i64 = REPLACEMENT_GLYPH + 1
+
+# The codepoint every glyph the faces lack draws as.
+const REPLACEMENT_CHARACTER: u32 = 0xFFFD
+
+# The glyph that draws `cp`: its place in the baked tables, or
+# REPLACEMENT_GLYPH for a codepoint they do not hold.
+pub fn glyph_index(cp: u32) -> i64
+    var base: i64 = 0
+    for range in GLYPH_RANGES
+        if cp >= range.first and cp <= range.last
+            return base + (cp - range.first) as i64
+        base += (range.last - range.first) as i64 + 1
+    REPLACEMENT_GLYPH
+
+# True when `cp` is in the baked ranges or is U+FFFD itself, false when it
+# would draw as U+FFFD. A shape the font file lacks is in a range and baked
+# as U+FFFD's picture, so it counts as held.
+pub fn has_glyph(cp: u32) -> bool
+    cp == REPLACEMENT_CHARACTER or glyph_index(cp) != REPLACEMENT_GLYPH
 
 # The widest screen that still uses the small face. Above it the large face
 # keeps about 129 columns at 1600 wide and 156 at 1920.
@@ -34,7 +72,7 @@ pub struct PackedGlyph
     first_pixel: i64
 
 impl PackedGlyph
-    # The packed bytes, empty for a character the face does not hold.
+    # The packed bytes.
     pub fn bytes(self: @PackedGlyph) -> [u8]
         self.bytes
 
@@ -62,9 +100,9 @@ impl Face
             Face.Small => FONT_CELL_H_SMALL
             Face.Large => FONT_CELL_H_LARGE
 
-    # How much of pixel (x, y) of glyph `c` is ink, 0..255. Zero outside the
-    # cell, before the face's first glyph and past its last.
-    pub fn coverage(self: Face, c: u8, x: i64, y: i64) -> u8
+    # How much of pixel (x, y) of codepoint `c`'s glyph is ink, 0..255. Zero
+    # outside the cell.
+    pub fn coverage(self: Face, c: u32, x: i64, y: i64) -> u8
         match self
             Face.Small =>
                 coverage_in(
@@ -75,14 +113,14 @@ impl Face
                     @FONT_COVERAGE_LARGE, FONT_CELL_W_LARGE, FONT_CELL_H_LARGE, c, x, y
                 )
 
-    # True when more than half of pixel (x, y) of glyph `c` is ink.
-    pub fn on(self: Face, c: u8, x: i64, y: i64) -> bool
+    # True when more than half of pixel (x, y) of codepoint `c`'s glyph is ink.
+    pub fn on(self: Face, c: u32, x: i64, y: i64) -> bool
         self.coverage(c, x, y) > 128
 
-    # Glyph `c`'s coverage packed for a painter that scans its pixels: the
+    # Codepoint `c`'s glyph packed for a painter that scans its pixels: the
     # per-pixel `coverage` call is a function call and a division each, and
-    # a full 1080p screen is two million of them. Empty outside the face.
-    pub fn glyph(self: Face, c: u8) -> PackedGlyph
+    # a full 1080p screen is two million of them.
+    pub fn glyph(self: Face, c: u32) -> PackedGlyph
         match self
             Face.Small =>
                 packed_glyph(@FONT_COVERAGE_SMALL, FONT_CELL_W_SMALL, FONT_CELL_H_SMALL, c)
@@ -91,11 +129,8 @@ impl Face
 
 # `c`'s packed bytes in `table`. A glyph's pixels are contiguous in the
 # table, so a glyph is a byte range plus the pixel its first byte starts at.
-fn packed_glyph(table: [u8], cw: i64, ch: i64, c: u8) -> PackedGlyph
-    if c < FONT_FIRST or c > FONT_LAST
-        return PackedGlyph { bytes: table.slice(0, 0), first_pixel: 0 }
-    let gi: i64 = (c - FONT_FIRST) as i64
-    let start: i64 = gi * ch * cw
+fn packed_glyph(table: [u8], cw: i64, ch: i64, c: u32) -> PackedGlyph
+    let start: i64 = glyph_index(c) * ch * cw
     let end: i64 = start + ch * cw
     PackedGlyph {
         bytes: table.slice(start / 2, (end + 1) / 2),
@@ -104,13 +139,10 @@ fn packed_glyph(table: [u8], cw: i64, ch: i64, c: u8) -> PackedGlyph
 
 # The coverage at one pixel of one glyph in a face's packed table: 16 levels,
 # two pixels per byte, high nibble first.
-fn coverage_in(table: [u8], cw: i64, ch: i64, c: u8, x: i64, y: i64) -> u8
+fn coverage_in(table: [u8], cw: i64, ch: i64, c: u32, x: i64, y: i64) -> u8
     if x < 0 or y < 0 or x >= cw or y >= ch
         return 0
-    if c < FONT_FIRST or c > FONT_LAST
-        return 0
-    let gi: i64 = (c - FONT_FIRST) as i64
-    let at: i64 = (gi * ch + y) * cw + x
+    let at: i64 = (glyph_index(c) * ch + y) * cw + x
     let packed: u8 = table[at / 2]
     let level: u8 = if (at % 2) == 0 then (packed >> 4) else (packed & 0x0F)
     level * 17
@@ -125,3 +157,26 @@ pub fn blend(bg: u32, fg: u32, a: u8) -> u32
     let g: u32 = (((fg >> 8) & 0xFF) * w + ((bg >> 8) & 0xFF) * iw) / 255
     let b: u32 = ((fg & 0xFF) * w + (bg & 0xFF) * iw) / 255
     (r << 16) | (g << 8) | b
+
+[[test]]
+fn test_has_glyph_follows_the_baked_ranges() -> i32
+    assert has_glyph('A' as u32), "printable ASCII"
+    assert has_glyph(0xE9), "Latin-1"
+    assert has_glyph(0x2502), "box drawing"
+    assert has_glyph(0x2588), "block elements"
+    assert has_glyph(0xFFFD), "the replacement itself"
+    assert not has_glyph(0x7F), "DEL"
+    assert not has_glyph(0x2713), "a dingbat"
+    assert not has_glyph(0x10FFFF), "the last codepoint"
+    0
+
+[[test]]
+fn test_glyph_outside_the_ranges_is_the_replacement() -> i32
+    let face = Face.Small
+    let want = face.glyph(0xFFFD)
+    let got = face.glyph(0x2713)
+    assert got.first_pixel() == want.first_pixel(), "same start"
+    assert got.bytes().len == want.bytes().len, "same length"
+    for i in 0..want.bytes().len
+        assert got.bytes()[i] == want.bytes()[i], "same coverage"
+    0
