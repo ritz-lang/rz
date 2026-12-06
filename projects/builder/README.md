@@ -419,6 +419,7 @@ on it. The dedicated agent below is the plan if that changes:
 | `Dockerfile` | `toolchain` → `bootstrap` → `runtime` (the image) |
 | `Dockerfile.dockerignore` | The context filter for a build from a working tree. BuildKit reads `<Dockerfile>.dockerignore`, so it applies to this image only. |
 | `check_fixed_point.sh` | Stage 2 == stage 3: ritz1 rebuilds itself byte for byte |
+| `test_check_fixed_point.sh` | Self-test of `check_fixed_point.sh` on a fake ritz1 tree |
 | `stage_tree.py` | Copies the runtime tree (below) out of a checkout |
 | `pack_tree.py` | Packs the staged ritzlib and ritzunit in place; builds the image's rllvm and razm |
 | `collect_toolchain.sh` | Copies the native tools and their `ldd` closure |

@@ -11,7 +11,12 @@
 # Stage 3 is built by ritz1's own Makefile, so it gets exactly the module
 # list, ritzlib objects, link order and flags that stage 2 got: in a copy of
 # build/ with the stage-2 IR and objects removed, and RITZ1 pointed at stage
-# 2.  build/ itself is left as it was.  Exit 0 identical, 1 different, 2 setup.
+# 2.  build/ itself is left as it was.
+#
+# Every stage-3 `_sh.ll` is compared with stage 2's, then the binary; a
+# difference names the first differing module.  The gate's toolchain job runs
+# this after its build (main.yml), and test_check_fixed_point.sh tests it.
+# Exit 0 identical, 1 different, 2 setup.
 set -euo pipefail
 
 dir="${1:-projects/ritz/ritz1}"
@@ -40,14 +45,25 @@ fi
 
 s2="$(sha256sum < "$stage2" | cut -d' ' -f1)"
 s3="$(sha256sum < "$b3/ritz1_stage3" | cut -d' ' -f1)"
-n="$(find "$b3" -maxdepth 1 -name '*_sh.ll' | wc -l)"
 echo "stage 2 $s2"
 echo "stage 3 $s3"
+
+# Every module's IR is compared, not only when the binaries differ: a
+# difference the link happens to hide is still a compiler that does not
+# rebuild itself.
+n=0
+differ=()
+for ll in "$b3"/*_sh.ll; do
+    n=$((n + 1))
+    cmp -s "$ll" "build/${ll##*/}" || differ+=("${ll##*/}")
+done
+if (( ${#differ[@]} )); then
+    printf '  differs: %s\n' "${differ[@]}"
+    echo "✗ stage 2 != stage 3: ${#differ[@]} of $n modules differ; first differing module: ${differ[0]}" >&2
+    exit 1
+fi
 if [[ "$s2" != "$s3" ]]; then
-    for ll in "$b3"/*_sh.ll; do
-        cmp -s "$ll" "build/${ll##*/}" || echo "  differs: ${ll##*/}"
-    done
-    echo "✗ stage 2 != stage 3: ritz1 does not rebuild itself ($n modules)" >&2
+    echo "✗ stage 2 != stage 3: every module's IR is identical; the ritz1 link differs" >&2
     exit 1
 fi
 echo "✓ stage 2 == stage 3 ($n modules)"
