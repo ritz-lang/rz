@@ -1,0 +1,98 @@
+# Harland per-CPU busy and idle time (/sys/cpu/<n>/busy_ns and idle_ns)
+#
+# A CPU is idle while it runs its idle context (proc/sched.ritz
+# sched_idle_main) and busy otherwise. The scheduler stamps the TSC when the
+# CPU switches onto its idle context and when it leaves it for a process;
+# the stretches in between add up to the CPU's idle time, and busy time is
+# the rest of the time since the CPU joined the scheduler (its idle context
+# was made). A CPU that never ran the scheduler reads zero for both.
+#
+# Each CPU writes only its own clock, with plain stores and no lock: one
+# rdtsc and one add per switch. A reader on another CPU reads the fields
+# without a lock and can see a stretch half-recorded; split clamps so idle
+# never exceeds the elapsed time, and the next read is right again.
+# Times are TSC cycles here: the reader converts (fs/sysdata.ritz).
+# No hardware access: the host tests run it as is (test/test_cputime.ritz).
+
+import arch.x86_64.cpu_map { MAX_CPUS }
+
+# One CPU's idle accounting, in TSC cycles.
+pub struct IdleClock
+    counting: bool      # the CPU joined the scheduler at `joined`
+    joined: u64
+    idle: u64           # the finished idle stretches, summed
+    idling: bool        # an idle stretch began at `since` and has not ended
+    since: u64
+
+# A CPU's time since it joined the scheduler, split into busy and idle.
+pub struct CpuTime
+    busy: u64
+    idle: u64
+
+# `later - earlier`, or 0 if `later` reads before `earlier`.
+fn cycles_between(earlier: u64, later: u64) -> u64
+    if later < earlier
+        return 0
+    later - earlier
+
+impl IdleClock
+    # A clock that starts counting at `now`, busy.
+    pub fn joined_at(now: u64) -> IdleClock
+        IdleClock { counting: true, joined: now, idle: 0, idling: false, since: 0 }
+
+    # The CPU switched onto its idle context at `now`. A second entry
+    # without a leave keeps the first stretch's start.
+    pub fn enter(self: @&IdleClock, now: u64)
+        if not self.counting or self.idling
+            return
+        self.since = now
+        self.idling = true
+
+    # The CPU left its idle context for a process at `now`. The stretch is
+    # added before it is closed, so a reader in between sees it once.
+    pub fn leave(self: @&IdleClock, now: u64)
+        if not self.idling
+            return
+        self.idle = self.idle + cycles_between(self.since, now)
+        self.idling = false
+
+    # Busy and idle cycles from joining to `now`, an idle stretch still
+    # open counted up to `now`. Zero for both before the CPU joined.
+    pub fn split(self: @IdleClock, now: u64) -> CpuTime
+        if not self.counting
+            return CpuTime { busy: 0, idle: 0 }
+        let elapsed: u64 = cycles_between(self.joined, now)
+        var idle: u64 = self.idle
+        if self.idling
+            idle = idle + cycles_between(self.since, now)
+        if idle > elapsed
+            idle = elapsed
+        CpuTime { busy: elapsed - idle, idle: idle }
+
+# Each CPU's own clock, by CPU index.
+var cpu_clocks: [64]IdleClock
+
+fn known_cpu(cpu: i32) -> bool
+    cpu >= 0 and cpu < MAX_CPUS
+
+# CPU `cpu` joined the scheduler at `now` (its idle context was made).
+pub fn cputime_join(cpu: i32, now: u64)
+    if known_cpu(cpu)
+        cpu_clocks[cpu] = IdleClock.joined_at(now)
+
+# CPU `cpu` switched onto its idle context at `now`.
+pub fn cputime_enter_idle(cpu: i32, now: u64)
+    if known_cpu(cpu)
+        cpu_clocks[cpu].enter(now)
+
+# CPU `cpu` left its idle context for a process at `now`.
+pub fn cputime_leave_idle(cpu: i32, now: u64)
+    if known_cpu(cpu)
+        cpu_clocks[cpu].leave(now)
+
+# CPU `cpu`'s busy and idle cycles at `now`; zero for both for an index
+# outside the table or a CPU that never joined the scheduler.
+pub fn cputime_split(cpu: i32, now: u64) -> CpuTime
+    if not known_cpu(cpu)
+        return CpuTime { busy: 0, idle: 0 }
+    cpu_clocks[cpu].split(now)

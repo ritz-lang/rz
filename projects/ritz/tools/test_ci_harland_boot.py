@@ -292,7 +292,10 @@ SMP_USER_NONE = "[smp-user] single CPU: pinned spawn ran on the BSP\n"
 # A process parked on the last AP was woken from the BSP and resumed on its
 # AP, then the reverse (AGAST #4881, SMP_USER.md §4, §6).
 SMP_WAKE_OK = "[smp-user] cross-CPU wake OK: woken on cpu 3 by cpu 0, on cpu 0 by cpu 3\n"
-SMP_OK = SMP_OK + MBOX_OK + TLB_OK + SMP_USER_OK + SMP_WAKE_OK
+# A spinner kept the last AP over 90% busy for a second while a quiet AP
+# stayed under 10% (/sys/cpu/<n>/busy_ns; SMP_USER.md §6, test (d)).
+SMP_CPUTIME_OK = "[smp-user] cpu time OK: cpu 3 busy 100%, idle cpu 1 busy 0%\n"
+SMP_OK = SMP_OK + MBOX_OK + TLB_OK + SMP_USER_OK + SMP_WAKE_OK + SMP_CPUTIME_OK
 PREEMPT_OK = TIMER_OK + BUSY_OK + SCHED_OK
 # The native ESP carries \\harland\\klog-dump, so the kernel dumps its crash
 # ring before init: the dump must be exactly the kernel's serial output up to
@@ -800,6 +803,25 @@ def test_a_wake_must_cross_cpus_both_ways(tree, line, verdict):
     the last AP is woken by one on the BSP and resumes on its AP, and a
     process parked on the BSP is woken from that AP."""
     r = _run(tree, PASSED.replace(SMP_WAKE_OK, line))
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert verdict in r.stdout
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "line, verdict",
+    [
+        ("", "no busy/idle verdict for cpu 3 (got: none)"),
+        (SMP_CPUTIME_OK.replace("cpu 3 busy", "cpu 2 busy"), "no busy/idle verdict for cpu 3"),
+        ("[smp-user] cpu time OK: cpu 3 busy 100%\n", "no busy/idle verdict for cpu 3"),
+        ("[smp-user] FAIL: a quiet AP did not read idle\n", "the smp-user boot test failed"),
+    ],
+    ids=["silent", "another-cpu", "no-idle-half", "failed"],
+)
+def test_a_spinning_ap_must_read_busy_and_a_quiet_one_idle(tree, line, verdict):
+    """Test (d) of the smp-user boot test: the spinner's AP read busy and,
+    with a third CPU, a quiet AP read idle."""
+    r = _run(tree, PASSED.replace(SMP_CPUTIME_OK, line))
     assert r.returncode == 1, r.stdout + r.stderr
     assert verdict in r.stdout
 

@@ -36,24 +36,34 @@
 #     line, not a hang (unless no kick reaches the idle CPU at all): the
 #     deadline's own wake collects the DATA bit too, so a wait must return
 #     within WAKE_LATE_US of the notifier seeing it parked.
+#   [smp-user] cpu time OK: cpu K busy B%, idle cpu J busy I%
+#     test (d): the stub's MODE_SPIN on AP K keeps it busy for
+#     CPU_TIME_WINDOW_MS; over that window /sys/cpu/K's busy share
+#     (proc/cputime.ritz) is over BUSY_MIN_PERCENT, and an AP J with nothing
+#     homed reads under IDLE_MAX_PERCENT busy. With no such AP (-smp 2) the
+#     idle half is left out: "[smp-user] cpu time OK: cpu K busy B%".
 #   [smp-user] single CPU: pinned spawn ran on the BSP
 #     no AP started: place_pinned falls back to the BSP, and the spawn runs
 #     there (SMP_USER.md §5).
 
 import klog { klog, klog_dec }
 import io { cpu_pause, rdtsc }
-import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed, delay_ms }
 import ritzlib.span { Span, span_from_ptr }
 import syscall.errno { Errno }
 import ritzlib.strview { StrView }
 import arch.x86_64.percpu { cpu_index }
 import arch.x86_64.cpu_map { MAX_CPUS, place_pinned }
-import proc.table { PROC_BSP_CPU, PROC_BLOCKED, BLOCK_WAIT, proc_current_slot, proc_state, proc_at, proc_on }
+import proc.table {
+    PROC_BSP_CPU, PROC_BLOCKED, BLOCK_WAIT, proc_current_slot, proc_state, proc_at, proc_on, proc_homed_count
+}
+import proc.cputime { CpuTime, cputime_split }
 import sync.idle { cpu_is_idle }
 import mm.shm { shm_create, shm_destroy, shm_exists }
 import cap.table { cap_kernel_grant, cap_inserts_served_count }
 import cap.types { CapHandle, CAP_TYPE_SHM, CAP_RIGHT_READ, CAP_RIGHT_WRITE }
 import proc.sched { sched_start, sched_stop, sched_moves_out_count }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import syscall.runtime.process { process_spawn_image_on, process_spawn_program_on, process_wait }
 
@@ -69,12 +79,14 @@ const OP_HANDLE: u64 = 5     # local, RSI the role: its shm handle, 0 until gran
 const OP_PEER_PARKED: u64 = 6    # local, RSI the role: 1 once the other role is parked on an idle CPU
 const OP_DONE: u64 = 7       # local, RSI the role: its wait returned
 const OP_PEER_DONE: u64 = 8  # local, RSI the role: 1 once the other role's wait returned
+const OP_SPIN: u64 = 9       # local: 1 once the spinner may stop
 
 # The stub's modes (RDI at entry) and what it exits with: its local WHERE,
 # and its forwarded WHERE shifted left 8.
 const MODE_COUNT: u64 = 1    # RSI bumps of each kind, after both arrived
 const MODE_WHERE: u64 = 2    # only the two WHEREs
 const MODE_WAKE: u64 = 3     # test (b): RSI the role
+const MODE_SPIN: u64 = 4     # test (d): OP_SPIN until told to stop
 
 # MODE_WAKE's roles, and the slots of wake_handle and wake_slot.
 const WAITS_FIRST: u64 = 0       # the AP process
@@ -91,6 +103,13 @@ const SMP_USER_CALLS: u64 = 100000
 # running it at once would hit, losing counts.
 const RACE_PAUSES: i32 = 16
 const PROCESSES: u32 = 2
+
+# Test (d): how long the busy share is measured over, its bounds, and how
+# long the spinner has to show up on its AP.
+const CPU_TIME_WINDOW_MS: u64 = 1000
+const BUSY_MIN_PERCENT: u64 = 90
+const IDLE_MAX_PERCENT: u64 = 10
+const SPIN_START_US: u64 = 5000000
 
 var smp_active: bool = false
 # BSP-owned: written only by forwarded SmpUser calls, never atomically.
@@ -110,6 +129,9 @@ var wake_done: [2]u32
 # it parked), and whether it returned later.
 var wake_by: [2]u64
 var wake_late: [2]bool
+# MODE_SPIN: the spinner has run (u32: an atomic word), and may stop.
+var spin_seen: u32 = 0
+var spin_stop: u32 = 0
 
 fn reset()
     smp_shared = 0
@@ -128,6 +150,8 @@ fn reset()
         wake_by[r] = 0
         wake_late[r] = false
         r = r + 1
+    atomic_store(@spin_seen, 0)
+    atomic_store(@spin_stop, 0)
 
 # SmpUser: forwarded from an AP, so it always runs on the BSP.
 pub fn sys_smp_user_handler(op: u64, a2: u64, a3: u64, a4: u64) -> i64
@@ -166,6 +190,9 @@ pub fn sys_smp_user_local_handler(op: u64, a2: u64, a3: u64, a4: u64) -> i64
         return 0
     if op == OP_WHERE
         return cpu as i64
+    if op == OP_SPIN
+        atomic_store(@spin_seen, 1)
+        return atomic_load(@spin_stop) as i64
     if op == OP_HANDLE or op == OP_PEER_PARKED or op == OP_DONE or op == OP_PEER_DONE
         if a2 >= 2
             return Errno.Inval as i64
@@ -354,6 +381,91 @@ fn cross_wake(ap: i32) -> bool
     klog("\n")
     true
 
+# An AP other than `busy` with nothing homed on it, or None.
+fn quiet_ap(busy: i32) -> Option<i32>
+    for cpu in (PROC_BSP_CPU + 1)..busy
+        if proc_homed_count(cpu) == 0
+            return Some(cpu)
+    None
+
+# `later - earlier`, or 0 when a racy reading went backwards.
+fn grew_by(earlier: u64, later: u64) -> u64
+    if later < earlier
+        return 0
+    later - earlier
+
+# Busy share, in percent, of the time between two readings of one CPU.
+fn busy_percent(before: CpuTime, after: CpuTime) -> u64
+    let busy: u64 = grew_by(before.busy, after.busy)
+    let total: u64 = busy + grew_by(before.idle, after.idle)
+    if total == 0
+        return 0
+    busy * 100 / total
+
+# CPU `cpu`'s busy and idle cycles now.
+fn cpu_time_now(cpu: i32) -> CpuTime
+    cputime_split(cpu, rdtsc())
+
+# " cpu K busy B%", for the verdict lines.
+fn klog_busy(cpu: i32, percent: u64)
+    klog(" cpu ")
+    klog_dec(cpu as i64)
+    klog(" busy ")
+    klog_dec(percent as i64)
+    klog("%")
+
+# Test (d): a spinner on AP `ap` drives its busy share over
+# BUSY_MIN_PERCENT, while a quiet AP, if there is one, stays under
+# IDLE_MAX_PERCENT.
+fn cpu_time(ap: i32) -> bool
+    sched_start(proc_current_slot())
+    let pid: u64 = match process_spawn_image_on(stub(), MODE_SPIN, 0, ap)
+        Ok(p) => p
+        Err(_) =>
+            sched_stop()
+            return fail("the spinner was not spawned")
+    let until: u64 = deadline_after_us(SPIN_START_US)
+    while atomic_load(@spin_seen) == 0 and not deadline_passed(until)
+        cpu_pause()
+    # Without a quiet AP the spinner's own AP stands in, and is not judged.
+    let quiet: Option<i32> = quiet_ap(ap)
+    let quiet_cpu: i32 = quiet.unwrap_or(ap)
+    let ap_before: CpuTime = cpu_time_now(ap)
+    let quiet_before: CpuTime = cpu_time_now(quiet_cpu)
+    delay_ms(CPU_TIME_WINDOW_MS)
+    let ap_busy: u64 = busy_percent(ap_before, cpu_time_now(ap))
+    let quiet_busy: u64 = busy_percent(quiet_before, cpu_time_now(quiet_cpu))
+    atomic_store(@spin_stop, 1)
+    let status: i64 = process_wait(pid as i32)
+    sched_stop()
+    klog("[smp-user] cpu time:")
+    klog_busy(ap, ap_busy)
+    klog(",")
+    klog_busy(quiet_cpu, quiet_busy)
+    klog(", spinner status ")
+    klog_dec(status)
+    klog("\n")
+    if atomic_load(@spin_seen) == 0
+        return fail("the spinner never ran on its AP")
+    if status != 0
+        return fail("the spinner did not exit cleanly")
+    if ap_busy <= BUSY_MIN_PERCENT
+        return fail("the spinner's AP did not read busy")
+    match quiet
+        Some(_) =>
+            if quiet_busy >= IDLE_MAX_PERCENT
+                return fail("a quiet AP did not read idle")
+            klog("[smp-user] cpu time OK:")
+            klog_busy(ap, ap_busy)
+            klog(", idle")
+            klog_busy(quiet_cpu, quiet_busy)
+            klog("\n")
+        None =>
+            klog("[smp-user] cpu time OK:")
+            klog_busy(ap, ap_busy)
+            klog("\n")
+    true
+
 # The smp-user boot test, as pid 1 on its own kernel stack.
 pub fn smp_user_selftest() -> bool
     klog("\nTesting user processes on APs...\n")
@@ -372,6 +484,6 @@ pub fn smp_user_selftest() -> bool
     if ap == PROC_BSP_CPU
         ok = single_cpu()
     else
-        ok = concurrent(ap) and cross_wake(ap)
+        ok = concurrent(ap) and cross_wake(ap) and cpu_time(ap)
     smp_active = false
     ok

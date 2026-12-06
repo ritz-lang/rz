@@ -17,6 +17,9 @@
 # with the wait's return | the CPU it resumed on << 8 | the CPU it notified
 # from << 16 | the records << 24 | the DATA bit << 28.
 #
+# MODE_SPIN (test (d)): it calls OP_SPIN until the kernel answers 1, keeping
+# its CPU busy, and exits with 0.
+#
 # syscall_entry.s restores the callee-saved registers, so rbx, rbp and
 # r12-r15 survive every syscall.
 
@@ -33,8 +36,10 @@
 .equ OP_PEER_PARKED,      6
 .equ OP_DONE,             7
 .equ OP_PEER_DONE,        8
+.equ OP_SPIN,             9
 .equ MODE_COUNT,          1
 .equ MODE_WAKE,           3
+.equ MODE_SPIN,           4
 .equ WAITS_FIRST,         0
 .equ EVENT_DATA,          1
 .equ WAKE_DEADLINE_MS,    5000
@@ -47,6 +52,8 @@ smp_user_stub_start:
     movq %rsi, %r13              # bumps of each kind, or the role
     cmpq $MODE_WAKE, %r12
     je .Lsmp_wake
+    cmpq $MODE_SPIN, %r12
+    je .Lsmp_spin
     movl $SYS_SMP_USER_LOCAL, %eax
     movl $OP_WHERE, %edi
     syscall
@@ -83,6 +90,15 @@ smp_user_stub_start:
     movl $SYS_EXIT, %eax
     syscall
     ud2                          # exit does not return
+
+.Lsmp_spin:
+    movl $SYS_SMP_USER_LOCAL, %eax
+    movl $OP_SPIN, %edi
+    syscall
+    testq %rax, %rax
+    jz .Lsmp_spin
+    xorl %r14d, %r14d
+    jmp .Lsmp_user_exit
 
 .Lsmp_wake:
     movl $SYS_SMP_USER_LOCAL, %eax

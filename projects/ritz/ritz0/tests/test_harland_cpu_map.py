@@ -203,6 +203,20 @@ fn main() -> i32
         return 38
     if cpu_map_apic_id(4).is_some() or cpu_map_apic_id(-1).is_some() or cpu_map_apic_id(64).is_some()
         return 39
+    # The BSP flags its own index when it starts the scheduler (sched_start):
+    # /sys/cpu/0/started reads 1, and the BSP still is no placement target.
+    cpu_map_reset()
+    cpu_map_add(0)
+    cpu_map_add(2)
+    cpu_map_mark_cpu_started(0)
+    if cpu_map_started(0) != 1 or cpu_map_started(1) != 0
+        return 40
+    if place_pinned(-1) != 0 or place_pinned(1) != 0
+        return 41
+    cpu_map_mark_cpu_started(-1)
+    cpu_map_mark_cpu_started(64)
+    if cpu_map_started(1) != 0
+        return 42
     0
 """
 
@@ -224,7 +238,9 @@ CLAIMS = {1: "MAX_CPUS is 64", 2: "reset empties the table", 3: "add returns CPU
           36: "the BSP asked for is no AP: the last started AP",
           37: "the BSP is never a placement target even if flagged",
           38: "cpu_map_apic_id answers a recorded index's APIC ID",
-          39: "cpu_map_apic_id: None past the recorded CPUs"}
+          39: "cpu_map_apic_id: None past the recorded CPUs",
+          40: "mark_cpu_started flags that index only", 41: "a flagged BSP alone: placed on the BSP",
+          42: "mark_cpu_started ignores an index outside the table"}
 
 
 @pytest.mark.integration
@@ -271,6 +287,12 @@ def test_apic_flags_and_polls_by_cpu_index():
     boot_all = _body(code, "ap_boot_all")
     assert re.search(r"ap_boot_one\(apic_id, i,", boot_all), boot_all
     assert not re.search(r"while i < 16\b", code), "literal CPU limit in apic.ritz"
+
+
+def test_bsp_flags_itself_started_in_sched_start():
+    # /sys/cpu/0/started: the BSP flags its index once it starts the scheduler.
+    body = _body(_code(KERNEL_SRC / "proc" / "sched.ritz"), "sched_start")
+    assert "cpu_map_mark_cpu_started(cpu)" in body, body
 
 
 def test_one_cpu_limit_and_table():
