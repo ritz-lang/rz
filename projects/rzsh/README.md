@@ -20,7 +20,7 @@ The shell provides basic interactive use: a prompt, command history, line editin
   harland has no fork/pipe/dup2 yet, so rzsh.elf reports them as unsupported
 - External command execution via spawn-and-wait, searched in `$PATH`
   (default `/usr/local/bin:/usr/bin:/bin` on Linux, `/bin` on harland);
-  exported variables and the inherited environment reach children (Linux)
+  exported variables and the inherited environment reach children
 - Not supported: `&&`, `||`, `&`, globbing, `$(...)`, here-docs
 - Directory listing via OS abstraction layer
 - Cross-platform: compiles for both Harland and Linux
