@@ -47,6 +47,8 @@ Sessions (docs/BUDDHAFINGER_PROPOSAL.md, "Harland acceptance"):
                  find both old files
   ram-only       no storage device: a /tmp save is clean; a /var save stays
                  dirty (without storage kfs makes no /var: the open fails)
+  sense          no storage device: a new /tmp/sense.py colors `def` and,
+                 with no language server, Ctrl-N offers the buffer's `widget`
 
 A /var save's close is a durable transaction (O_SYNC, harland/kernel/src/fs/
 REPLACEMENT.md): a failed one leaves the old file everywhere, for the running
@@ -658,6 +660,27 @@ def after_faults(con: Console, timeout: float) -> int:
     return fails
 
 
+def sense(con: Console, timeout: float) -> int:
+    """A Python file, with no language server: `def` is a keyword colour and
+    Ctrl-N offers `widget`, the function the buffer itself declares."""
+    path = "/tmp/sense.py"
+    ed = Editor(con, timeout)
+    fails = _ok(ed.start(path), f"the editor starts on a new {path}", ed.raw)
+    ed.keys(b"idef widget():\r    return 1\r\rw", "INSERT")
+    fails += _ok(b"\x1b[0;1;38;5;5mdef" in ed.raw and b"\x1b[0m" in ed.raw,
+                 f"{path}: a keyword is coloured and plain text is not", ed.raw[-600:])
+    ed.keys(b"\x0e", "COMPLETE")
+    fails += _ok("COMPLETE" in ed.scr.status() and b" Complete " in ed.raw and b"> widget" in ed.raw,
+                 f"{path}: completion offers the declared name", ed.raw[-600:])
+    ed.keys(b"\x1b", "INSERT")
+    ed.keys(b"\x1b", "NORMAL")
+    out = ed.quit(b":q!\r")
+    got = out if out is not None else ed.raw
+    fails += _ok(out is not None and b"[fault]" not in got,
+                 f"{path}: quit, no process fault", got)
+    return fails
+
+
 def ram_only(con: Console, timeout: float) -> int:
     fails = 0
     ed = Editor(con, timeout)
@@ -684,6 +707,7 @@ SESSIONS = {
     "fault-sync": fault_sync,
     "after-faults": after_faults,
     "ram-only": ram_only,
+    "sense": sense,
 }
 
 
