@@ -54,7 +54,8 @@ rule -> ReturnType
 ```
 
 A symbol is `NAME` (a terminal in capitals, a rule in lowercase), `NAME?`,
-`NAME*`, `NAME+`, `&NAME` or `!NAME`. An action uses `$N` for the Nth
+`NAME*`, `NAME+`, `&NAME` or `!NAME`; `ASI` and `NO_NEWLINE` are the two
+zero-width markers of [the JavaScript extensions](#javascript-extensions). An action uses `$N` for the Nth
 symbol's value, and `$N.field` for one of its fields; the generator renames
 them to the captured locals.
 
@@ -191,11 +192,102 @@ unchanged: it still targets ritz1's hand-written scanner and its token ids,
 and `make -C projects/ritz regen-check` requires its output to be
 byte-identical.
 
+## JavaScript extensions
+
+Five directives give a grammar what JavaScript needs beyond PEG. Each one is
+off until the grammar uses it, so ritz1's grammar generates byte-identical
+output. `test/support/js.grammar` uses them all, and `test.sh` builds the
+parser it generates with the host in `test/support/js_host/` and parses
+JavaScript-shaped sources with it.
+
+```
+%asi SEMICOLON RBRACE              # the `;` token, then the tokens it may be left out before
+
+%rescan                            # TARGET = FROM hook
+REGEX           = SLASH rescan_regex
+REGEX           = SLASH_ASSIGN rescan_regex
+TEMPLATE_MIDDLE = RBRACE rescan_template
+
+%cover                             # name [-> Type] = cover_rule hook
+arrow_params -> NodeId = paren_cover reinterpret_arrow_params
+
+%depth 512                         # the nesting past which a parse fails
+%start program                     # the rule `parse` reads
+```
+
+**ASI.** `ASI` in a rule reads the `%asi` semicolon when it is there, and
+otherwise inserts one, consuming nothing, before a listed closer (`}`), at
+the end of input or after a line break; anywhere else the `;` was expected.
+`NO_NEWLINE` fails when a line break precedes the next token: it writes the
+restricted productions, `RETURN NO_NEWLINE expr ASI | RETURN ASI`,
+`primary NO_NEWLINE PLUSPLUS`, `params NO_NEWLINE ARROW body`, and
+`ASYNC NO_NEWLINE ...`. Either marker gives `Token` a `newline_before`
+field; a parser that pulls its tokens gets it from the host's
+`lexer_skip_trivia(lex) -> bool`, called before each token, which skips
+whitespace and comments and says whether a line break was among them. A
+pre-lexed host sets it itself. Like every `i32` rule under `*`, a statement
+rule must return non-zero for a statement it read: `stmt*` takes a 0 as "no
+statement here".
+
+**Re-scans.** The lexer never guesses whether `/` starts a regex or `}`
+continues a template. Where the grammar expects a `%rescan` target and the
+token at the cursor is one of its `FROM` tokens, the parser calls the host's
+`hook(lex: *Lexer, t: Token) -> Result<Token, SyntaxError>`, which reads the
+source again from `t.start` and leaves the lexer after the new token. The new
+token replaces `t`, and anything scanned after `t` is dropped, memo cells
+included. A failed re-read is the hook's error, `SyntaxError.BadToken(t, why)`. A target is never
+scanned by the generated lexer; its `FROM` tokens are in the FIRST sets of
+the rules it starts. A `%rescan` grammar pulls its tokens, as a `%mode`
+grammar does, and its `Token` has a `start` byte offset.
+
+**Cover grammars.** A `%cover` line declares a rule of one alternative: it
+parses `cover_rule` once, then calls the host's
+`hook(p: *Parser, value) -> Result<T, SyntaxError>` to read that value again,
+as arrow parameters or as a destructuring target. `T` is the declared type,
+or the cover rule's. An `Err` is a hard error: it is the parse's result
+even if another alternative would match. So name the cover only once the
+token after it decides the reading, by lookahead (`&arrow_head arrow_params
+NO_NEWLINE ARROW body`, with `arrow_head: paren_cover NO_NEWLINE ARROW`),
+and `%memo` the cover rule so the second read is a memo hit.
+
+**Ordered choice.** A rule's alternatives are tried in order; the first
+that matches is the rule's, and each one that fails rewinds the cursor and
+the error before the next. A rule that has returned is never re-entered for
+another reading, so backtracking stays inside the rule; `%memo` keeps a rule
+tried again at one position from running again.
+
+**Nesting cap.** With `%depth N`, every `parse_<rule>` counts one level
+around its body (`parse_<rule>_body`); the call that would make N + 1 fails
+with `SyntaxError.TooDeep`, so no input can overflow the stack.
+
+**Errors and the entry point.** `%depth`, `%rescan`, `%cover` and `%start`
+add `SyntaxError` to `tokens.ritz`:
+
+```
+pub enum SyntaxError
+    Unexpected(Token)           # no rule matched here
+    TooDeep(Token)              # nested past MAX_PARSE_DEPTH
+    BadToken(Token, StrView)    # the lexer could not re-read it, and why
+    Invalid(Token, StrView)     # a reinterpret hook refused a cover, and why
+```
+
+The host `Parser` declares `depth: i64` and `syntax: Option<SyntaxError>`.
+The first hard error is kept there; backtracking clears `p.error`, never
+`p.syntax`, and every rule fails once it is set. `%start rule` generates
+`pub fn parse(p: *Parser) -> Result<T, SyntaxError>`, which reads the rule
+and then the end of input: `Ok` with the rule's value, the hard error, or
+`Unexpected` at the furthest token a rule failed on.
+
+The generator refuses an `ASI` with no `%asi` line, a `%asi` or `%rescan`
+token no `%tokens` line declares, and a `%cover` or `%start` rule the grammar
+does not define.
+
 ## Layout
 
 ```
 tools/ritzgen/
 ├── ritz.toml
+├── test.sh              # js.grammar's parser, generated, built and run
 ├── src/
 │   ├── grammar.ritz     # the parser and its flat token/rule/alt/symbol tables
 │   ├── gen_common.ritz  # token ids, FIRST sets, the output helpers
@@ -207,7 +299,8 @@ tools/ritzgen/
 └── test/
     ├── test_ritzgen.ritz
     ├── test_modes.ritz
-    └── test_peg.ritz            # lookahead, soft keywords, memoisation
+    ├── test_peg.ritz            # lookahead, soft keywords, memoisation
+    └── test_js.ritz             # ASI, re-scans, covers, the depth cap, `parse`
 ```
 
 The grammar model is flat: a rule names a range of alternatives, an

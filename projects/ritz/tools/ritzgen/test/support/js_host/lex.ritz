@@ -1,0 +1,90 @@
+# The host lexer for js.grammar: the regex tokens the generated scanner asks
+# for, the trivia skipper that reports line breaks for ASI, and the two
+# re-scan hooks the parser calls where `/` starts a regex or `}` continues a
+# template.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import tokens_gen
+import lexer_scan_gen { Lexeme, Lexer }
+
+fn is_ident_start(c: u8) -> bool
+    (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' or c == '$'
+
+fn is_digit(c: u8) -> bool
+    c >= '0' and c <= '9'
+
+# Skip blanks and line breaks before a token; true when a line break was one.
+pub fn lexer_skip_trivia(lex: *Lexer) -> bool
+    var newline: bool = false
+    while lex.pos < lex.src.len
+        let c: u8 = lex.src.get(lex.pos)
+        if c == '\n'
+            newline = true
+            lex.line = lex.line + 1
+            lex.col = 1
+        else if c == ' ' or c == '\t' or c == '\r'
+            lex.col = lex.col + 1
+        else
+            break
+        lex.pos = lex.pos + 1
+    newline
+
+fn take(lex: *Lexer, kind: i32, n: i64) -> Option<Lexeme>
+    lex.pos = lex.pos + n
+    lex.col = lex.col + (n as i32)
+    Some(Lexeme { kind: kind, len: n as i32 })
+
+pub fn lexer_regex_IDENT(lex: *Lexer) -> Option<Lexeme>
+    let rest: StrView = lex.src.skip(lex.pos)
+    if rest.len == 0 or not is_ident_start(rest.get(0))
+        return None
+    var n: i64 = 1
+    while n < rest.len and (is_ident_start(rest.get(n)) or is_digit(rest.get(n)))
+        n += 1
+    take(lex, TOK_IDENT, n)
+
+pub fn lexer_regex_NUMBER(lex: *Lexer) -> Option<Lexeme>
+    let rest: StrView = lex.src.skip(lex.pos)
+    var n: i64 = 0
+    while n < rest.len and is_digit(rest.get(n))
+        n += 1
+    if n == 0
+        return None
+    take(lex, TOK_NUMBER, n)
+
+# The `n` bytes from `t`'s start as a `kind` token; the lexer resumes after it.
+fn reread(lex: *Lexer, t: Token, kind: i32, n: i64) -> Token
+    lex.pos = t.start + n
+    lex.col = (t.col as i32) + (n as i32)
+    let text: StrView = lex.src.slice(t.start, t.start + n)
+    var again: Token = token_new(kind, text, t.line as i64, t.col as i64)
+    again.newline_before = t.newline_before
+    again.start = t.start
+    again
+
+# `/body/flags` from the slash `t`.
+pub fn rescan_regex(lex: *Lexer, t: Token) -> Result<Token, SyntaxError>
+    let rest: StrView = lex.src.skip(t.start)
+    var n: i64 = 1
+    while n < rest.len and rest.get(n) != '/' and rest.get(n) != '\n'
+        n += 1
+    if n >= rest.len or rest.get(n) != '/'
+        return Err(SyntaxError.BadToken(t, "unterminated regex"))
+    n += 1
+    while n < rest.len and rest.get(n) >= 'a' and rest.get(n) <= 'z'
+        n += 1
+    Ok(reread(lex, t, TOK_REGEX, n))
+
+# `}text${` (a middle) or `}text`` (the tail) from the brace `t`.
+pub fn rescan_template(lex: *Lexer, t: Token) -> Result<Token, SyntaxError>
+    let rest: StrView = lex.src.skip(t.start)
+    var n: i64 = 1
+    while n < rest.len
+        let c: u8 = rest.get(n)
+        if c == '`'
+            return Ok(reread(lex, t, TOK_TEMPLATE_TAIL, n + 1))
+        if c == '$' and n + 1 < rest.len and rest.get(n + 1) == '{'
+            return Ok(reread(lex, t, TOK_TEMPLATE_MIDDLE, n + 2))
+        n += 1
+    Err(SyntaxError.BadToken(t, "unterminated template"))

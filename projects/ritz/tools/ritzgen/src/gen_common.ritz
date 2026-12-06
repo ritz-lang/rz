@@ -6,7 +6,7 @@ import ritzlib.option { Option }
 import ritzlib.string { String, string_new, string_with_cap }
 import ritzlib.strview { StrView }
 import grammar {
-    Grammar, GrammarAlt, GrammarRule, GrammarSymbol, SymbolKind, TokenDef,
+    Grammar, GrammarAlt, GrammarRule, GrammarSymbol, Rescan, SymbolKind, TokenDef,
     name_is_upper,
 }
 
@@ -19,6 +19,9 @@ pub enum GenError
     DuplicateOperator(StrView)
     TooManyTokens(StrView)      # a mode grammar needs an id above the bitset range
     UnsupportedMemo(StrView)    # a memo rule whose value cannot be held in i64
+    AsiUndeclared               # `ASI` in a rule with no `%asi` semicolon
+    UnknownToken(StrView)       # a `%asi` or `%rescan` token no `%tokens` line declares
+    UnknownRule(StrView)        # a `%cover` or `%start` rule the grammar lacks
 
 # A token name and the id ritz1's lexer gives it.
 struct TokenId
@@ -177,7 +180,7 @@ pub fn grammar_id(g: @Grammar, name: StrView) -> Option<i32>
     match hand_id(name)
         Some(id) => return Some(id)
         None => pass
-    if not g.declares_modes()
+    if not g.pulls_tokens()
         return None
     var next: i32 = MODE_TOKEN_BASE
     for i in 0..g.tokens.len
@@ -194,7 +197,7 @@ pub fn grammar_id(g: @Grammar, name: StrView) -> Option<i32>
 # return them, and a generated `TOK_<name>` would not resolve. A grammar
 # that declares modes allocates ids for them instead.
 pub fn unmapped_tokens(g: @Grammar) -> Option<StrView>
-    if g.declares_modes()
+    if g.pulls_tokens()
         return None
     for i in 0..g.tokens.len
         let name: StrView = g.tokens.get(i).name
@@ -218,6 +221,41 @@ pub fn memo_unsupported(g: @Grammar) -> Option<StrView>
                 if not (rt.eq("i32") or rt.starts_with("*"))
                     return Some(name)
             None => return Some(name)
+    None
+
+fn has_token(g: @Grammar, name: StrView) -> bool
+    g.token_named(name).is_some()
+
+# The first misuse of `%asi`, `%rescan`, `%cover` or `%start`, or None: an
+# `ASI` with no semicolon to read, a token or rule they name that the grammar
+# does not declare.
+pub fn extension_error(g: @Grammar) -> Option<GenError>
+    if g.asi_tokens.len == 0
+        for i in 0..g.symbols.len
+            match g.symbols.get(i).kind
+                Asi => return Some(GenError.AsiUndeclared)
+                _ => pass
+    for i in 0..g.asi_tokens.len
+        if not has_token(g, g.asi_tokens.get(i))
+            return Some(GenError.UnknownToken(g.asi_tokens.get(i)))
+    for i in 0..g.rescans.len
+        let r: Rescan = g.rescans.get(i)
+        if not has_token(g, r.target)
+            return Some(GenError.UnknownToken(r.target))
+        if not has_token(g, r.from)
+            return Some(GenError.UnknownToken(r.from))
+    for i in 0..g.rules.len
+        let rule: GrammarRule = g.rules.get(i)
+        if rule.reinterpret.is_some()
+            let alt: GrammarAlt = g.alts.get(rule.alt_start)
+            let cover: StrView = g.symbol_at(@alt, 0).name
+            if g.rule_index(cover).is_none()
+                return Some(GenError.UnknownRule(cover))
+    match g.start
+        Some(name) =>
+            if g.rule_index(name).is_none()
+                return Some(GenError.UnknownRule(name))
+        None => pass
     None
 
 # ============================================================================
@@ -262,6 +300,10 @@ impl TokenSet
         extra = extra | (self.b2 & (~b.b2))
         extra == 0
 
+    # True when kind `id` is in the set.
+    pub fn has(self: TokenSet, id: i32) -> bool
+        self.intersects(set_empty().add(id))
+
     # True when the set has no kind.
     pub fn is_empty(self: TokenSet) -> bool
         self.b0 == 0 and self.b1 == 0 and self.b2 == 0
@@ -305,6 +347,8 @@ pub fn symbol_nullable(g: @Grammar, nullable: @Vec<bool>, sym: GrammarSymbol) ->
         Plus => nullable_of(g, nullable, sym.name)
         Lookahead => true
         NotLookahead => true
+        Asi => true
+        NoNewline => true
 
 # True when the rule named `name` can match empty.
 pub fn nullable_of(g: @Grammar, nullable: @Vec<bool>, name: StrView) -> bool
@@ -325,18 +369,35 @@ pub fn first_of(g: @Grammar, first: @Vec<TokenSet>, name: StrView) -> TokenSet
         Some(ri) => first.get(ri)
         None => set_empty()
 
+# Terminal `name`, and every token the lexer gives where a `%rescan` reads it.
+fn first_of_terminal(g: @Grammar, name: StrView) -> TokenSet
+    var out: TokenSet = set_empty()
+    match grammar_id(g, name)
+        Some(id) => out = out.add(id)
+        None => pass
+    for i in 0..g.rescans.len
+        let r: Rescan = g.rescans.get(i)
+        if r.target.eq(name)
+            match grammar_id(g, r.from)
+                Some(id) => out = out.add(id)
+                None => pass
+    out
+
 # The terminals `sym` can begin with. A positive lookahead requires its
-# operand next, a negative one requires nothing.
+# operand next, a negative one requires nothing. An inserted semicolon may
+# be a real one.
 fn first_of_symbol(g: @Grammar, first: @Vec<TokenSet>, sym: GrammarSymbol) -> TokenSet
     match sym.kind
         Terminal | Lookahead =>
             if name_is_upper(sym.name)
-                match grammar_id(g, sym.name)
-                    Some(id) => set_empty().add(id)
-                    None => set_empty()
+                first_of_terminal(g, sym.name)
             else
                 first_of(g, first, sym.name)
-        NotLookahead => set_empty()
+        Asi =>
+            if g.asi_tokens.len == 0
+                return set_empty()
+            first_of_terminal(g, g.asi_tokens.get(0))
+        NotLookahead | NoNewline => set_empty()
         Nonterminal | Optional | Star | Plus => first_of(g, first, sym.name)
 
 pub fn alt_first(g: @Grammar, nullable: @Vec<bool>, first: @Vec<TokenSet>,

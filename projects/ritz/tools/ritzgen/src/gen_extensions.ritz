@@ -1,0 +1,227 @@
+# gen_extensions: what `%asi`, `%rescan`, `%cover`, `%depth` and `%start` add
+# to a generated parser -- automatic semicolons, token re-scans, the hard
+# SyntaxError slot, the nesting cap and the `Result` entry point. A grammar
+# that uses none of them gets none of this, so ritz1's parser is unchanged.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import grammar { Grammar, GrammarRule, Rescan }
+import gen_common { emit, push_num }
+import gen_alt { default_return, return_type_of }
+
+# parser_init's fields for a grammar that can fail with a SyntaxError.
+pub fn emit_syntax_init(out: @&String)
+    emit(out, "    p.depth = 0")
+    emit(out, "    p.syntax = None")
+
+# With `%depth`, `parse_<name><suffix>` counts one level of nesting around
+# the body, `parse_<name><suffix>_body`; past the cap the rule fails.
+pub fn generate_depth_wrapper(out: @&String, rule: @GrammarRule, suffix: StrView,
+                          public: bool)
+    let rt: StrView = return_type_of(rule)
+    if public
+        out.push_str("pub ")
+    out.push_str("fn parse_")
+    out.push_str(rule.name)
+    out.push_str(suffix)
+    out.push_str("(p: *Parser) -> ")
+    out.push_str(rt)
+    out.push('\n')
+    emit(out, "    if not p_enter(p)")
+    out.push_str("        return ")
+    out.push_str(default_return(rt))
+    out.push('\n')
+    out.push_str("    let depth_result: ")
+    out.push_str(rt)
+    out.push_str(" = parse_")
+    out.push_str(rule.name)
+    out.push_str(suffix)
+    out.push_str("_body(p)\n")
+    emit(out, "    p.depth = p.depth - 1")
+    emit(out, "    depth_result")
+    emit(out, "")
+
+# The imports the extension helpers need beyond a ritz1 parser's.
+pub fn emit_extension_imports(out: @&String, g: @Grammar)
+    match g.start
+        Some(_) => emit(out, "import ritzlib.result { Result }")
+        None => pass
+
+fn push_tok(out: @&String, name: StrView)
+    out.push_str("TOK_")
+    out.push_str(name)
+
+# `ASI`: a real `;` is consumed; otherwise one is inserted, consuming
+# nothing, before a `%asi` closer, at the end of input or after a line break.
+# Anywhere else the `;` was expected.
+fn emit_asi_helper(out: @&String, g: @Grammar)
+    let semi: StrView = g.asi_tokens.get(0)
+    emit(out, "# A statement's `;`: read, or inserted where the grammar allows one.")
+    emit(out, "fn p_asi(p: *Parser)")
+    emit(out, "    if p.error != 0")
+    emit(out, "        return")
+    emit(out, "    let k: i32 = p_peek(p)")
+    out.push_str("    if k == ")
+    push_tok(out, semi)
+    out.push('\n')
+    emit(out, "        p_advance(p)")
+    emit(out, "        return")
+    out.push_str("    if ")
+    for i in 1..g.asi_tokens.len
+        out.push_str("k == ")
+        push_tok(out, g.asi_tokens.get(i))
+        out.push_str(" or ")
+    emit(out, "k == TOK_EOF or p_current_token(p).newline_before")
+    emit(out, "        return")
+    out.push_str("    p_record_fail(p, ")
+    push_tok(out, semi)
+    out.push_str(")\n")
+    emit(out, "    p.error = 1")
+    emit(out, "")
+
+fn emit_hard_fail_helper(out: @&String)
+    emit(out, "# Fail the parse with `e`. The first such error is the one reported:")
+    emit(out, "# backtracking clears p.error, never p.syntax.")
+    emit(out, "fn p_fail_hard(p: *Parser, e: SyntaxError)")
+    emit(out, "    match p.syntax")
+    emit(out, "        Some(_) => pass")
+    emit(out, "        None => p.syntax = Some(e)")
+    emit(out, "    p.error = 1")
+    emit(out, "")
+
+fn emit_depth_helper(out: @&String, max_depth: i64)
+    out.push_str("const MAX_PARSE_DEPTH: i64 = ")
+    push_num(out, max_depth)
+    out.push('\n')
+    emit(out, "")
+    emit(out, "# Enter one more nested rule. Past MAX_PARSE_DEPTH, or once a hard error")
+    emit(out, "# is set, the rule fails instead, so no input can exhaust the stack.")
+    emit(out, "fn p_enter(p: *Parser) -> bool")
+    emit(out, "    match p.syntax")
+    emit(out, "        Some(_) =>")
+    emit(out, "            p.error = 1")
+    emit(out, "            return false")
+    emit(out, "        None => pass")
+    emit(out, "    if p.depth >= MAX_PARSE_DEPTH")
+    emit(out, "        p_fail_hard(p, SyntaxError.TooDeep(p_current_token(p)))")
+    emit(out, "        return false")
+    emit(out, "    p.depth = p.depth + 1")
+    emit(out, "    true")
+    emit(out, "")
+
+# The distinct hooks that re-read into `target`, in declaration order.
+fn rescan_hooks(g: @Grammar, target: StrView) -> Vec<StrView>
+    var hooks: Vec<StrView> = vec_new<StrView>()
+    for i in 0..g.rescans.len
+        let r: Rescan = g.rescans.get(i)
+        if r.target.eq(target) and not contains_name(@hooks, r.hook)
+            hooks.push(r.hook)
+    hooks
+
+fn contains_name(names: @Vec<StrView>, name: StrView) -> bool
+    for i in 0..names.len
+        if names.get(i).eq(name)
+            return true
+    false
+
+# `if t.kind == FROM or ...` for every token `hook` re-reads into `target`,
+# then the call: the new token takes `t`'s place, or the hook's error is the
+# parse's.
+fn emit_rescan_branch(out: @&String, g: @Grammar, target: StrView, hook: StrView)
+    out.push_str("    if ")
+    var first: bool = true
+    for i in 0..g.rescans.len
+        let r: Rescan = g.rescans.get(i)
+        if not (r.target.eq(target) and r.hook.eq(hook))
+            continue
+        if not first
+            out.push_str(" or ")
+        out.push_str("t.kind == ")
+        push_tok(out, r.from)
+        first = false
+    out.push('\n')
+    out.push_str("        match ")
+    out.push_str(hook)
+    out.push_str("(p.lex, t)\n")
+    emit(out, "            Ok(again) => p_replace(p, again)")
+    emit(out, "            Err(e) => p_fail_hard(p, e)")
+    emit(out, "        return")
+
+# One `p_rescan_<TARGET>` per `%rescan` target: when the token at the cursor
+# is one it is read from, the host lexer's `hook(lex, token)` reads it again
+# in place, returning the new token or the SyntaxError that says why not.
+fn emit_rescan_helpers(out: @&String, g: @Grammar)
+    var targets: Vec<StrView> = vec_new<StrView>()
+    for i in 0..g.rescans.len
+        let target: StrView = g.rescans.get(i).target
+        if contains_name(@targets, target)
+            continue
+        targets.push(target)
+        out.push_str("# Re-read the token at the cursor as ")
+        out.push_str(target)
+        out.push_str(" where the lexer could not tell.\n")
+        out.push_str("fn p_rescan_")
+        out.push_str(target)
+        out.push_str("(p: *Parser)\n")
+        emit(out, "    if p.error != 0")
+        emit(out, "        return")
+        emit(out, "    let t: Token = p_current_token(p)")
+        let hooks: Vec<StrView> = rescan_hooks(g, target)
+        for k in 0..hooks.len
+            emit_rescan_branch(out, g, target, hooks.get(k))
+        emit(out, "")
+
+# `parse`, the `%start` entry point, and p_failure_token, the token the
+# furthest failure stopped at: the furthest recorded expected set's
+# position, or the cursor when a token was left over.
+fn emit_entry(out: @&String, g: @Grammar, start: StrView)
+    var rt: StrView = "i32"
+    match g.rule_index(start)
+        Some(ri) =>
+            let rule: GrammarRule = g.rules.get(ri)
+            rt = return_type_of(@rule)
+        None => pass
+    emit(out, "fn p_failure_token(p: *Parser) -> Token")
+    emit(out, "    let save: i32 = p.pos")
+    emit(out, "    if p.fail_pos > p.pos")
+    emit(out, "        p.pos = p.fail_pos")
+    emit(out, "    let t: Token = p_current_token(p)")
+    emit(out, "    p.pos = save")
+    emit(out, "    t")
+    emit(out, "")
+    out.push_str("# Parse a whole ")
+    out.push_str(start)
+    out.push_str(" and nothing after it: its value, or the first SyntaxError.\n")
+    out.push_str("pub fn parse(p: *Parser) -> Result<")
+    out.push_str(rt)
+    out.push_str(", SyntaxError>\n")
+    out.push_str("    let value: ")
+    out.push_str(rt)
+    out.push_str(" = parse_")
+    out.push_str(start)
+    out.push_str("(p)\n")
+    emit(out, "    match p.syntax")
+    emit(out, "        Some(e) => return Err(e)")
+    emit(out, "        None => pass")
+    emit(out, "    if p.error == 0 and p_peek(p) != TOK_EOF")
+    emit(out, "        p.error = 1")
+    emit(out, "    if p.error != 0")
+    emit(out, "        return Err(SyntaxError.Unexpected(p_failure_token(p)))")
+    emit(out, "    Ok(value)")
+    emit(out, "")
+
+# The helpers `%asi`, `%depth`, `%rescan`, `%cover` and `%start` need; nothing
+# for a grammar that uses none, so ritz1's parser is unchanged.
+pub fn emit_extension_helpers(out: @&String, g: @Grammar)
+    if g.asi_tokens.len > 0
+        emit_asi_helper(out, g)
+    if g.has_syntax_errors()
+        emit_hard_fail_helper(out)
+    if g.max_depth > 0
+        emit_depth_helper(out, g.max_depth)
+    if g.pulls_tokens() and g.rescans.len > 0
+        emit_rescan_helpers(out, g)
+    match g.start
+        Some(start) => emit_entry(out, g, start)
+        None => pass
+

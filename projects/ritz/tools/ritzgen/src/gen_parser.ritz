@@ -11,6 +11,9 @@ import gen_common {
     lookahead_test, nullable_of, push_bits, push_num, set_empty, symbol_nullable,
 }
 import gen_alt { default_return, emit_guard_else, generate_alternative, return_type_of }
+import gen_extensions {
+    emit_extension_helpers, emit_extension_imports, emit_syntax_init, generate_depth_wrapper,
+}
 
 fn alt_dispatch(g: @Grammar, nullable: @Vec<bool>, first: @Vec<TokenSet>,
                 alt: GrammarAlt) -> Option<TokenSet>
@@ -32,8 +35,10 @@ fn alt_dispatch(g: @Grammar, nullable: @Vec<bool>, first: @Vec<TokenSet>,
             Optional => return None
             Star => return None
             Plus => return None
+            Asi => return None
             Lookahead => pass
             NotLookahead => pass
+            NoNewline => pass
         k += 1
     let firsts: TokenSet = alt_first(g, nullable, first, alt)
     if firsts.is_empty()
@@ -60,9 +65,10 @@ fn alt_second(g: @Grammar, nullable: @Vec<bool>, first: @Vec<TokenSet>,
                 second = second.union(first_of(g, first, sym.name))
                 if not symbol_nullable(g, nullable, sym)
                     return Some(second)
-            Lookahead | NotLookahead =>
+            Lookahead | NotLookahead | NoNewline =>
                 if not seen_first
                     return None
+            Asi => return None
     None
 
 fn alt_second_dispatch(g: @Grammar, nullable: @Vec<bool>, first: @Vec<TokenSet>,
@@ -178,7 +184,7 @@ fn emit_recovery(out: @&String, g: @Grammar, rule: @GrammarRule, rt: StrView,
             emit(out, "    # parser_report_dropped_item records the drop; the rule that")
             emit(out, "    # closes the enclosing loop turns it into a hard parse error, so")
             emit(out, "    # skipped input can never yield a silently partial parse tree.")
-            if g.declares_modes()
+            if g.pulls_tokens()
                 # Tokens are pulled from the lexer, so the count is only known
                 # once p_peek has scanned the token.
                 emit(out, "    if p_peek(p) != TOK_EOF")
@@ -301,16 +307,22 @@ fn generate_memo_wrapper(out: @&String, rule: @GrammarRule, slot: i64)
 pub fn generate_parse_function(out: @&String, g: @Grammar, nullable: @Vec<bool>,
                            first: @Vec<TokenSet>, ri: i64)
     let rule: GrammarRule = g.rules.get(ri)
+    var suffix: String = string_new()
+    var public: bool = is_public_rule(rule.name)
     match g.memo_index(rule.name)
         Some(slot) =>
             generate_memo_wrapper(out, @rule, slot)
             emit(out, "")
-            generate_rule_body(out, g, nullable, first, ri, rule.name, "_inner", false)
-        None =>
-            generate_rule_body(out, g, nullable, first, ri, rule.name, "",
-                               is_public_rule(rule.name))
+            suffix.push_str("_inner")
+            public = false
+        None => pass
+    if g.max_depth > 0
+        generate_depth_wrapper(out, @rule, suffix.as_view(), public)
+        suffix.push_str("_body")
+        public = false
+    generate_rule_body(out, g, nullable, first, ri, rule.name, suffix.as_view(), public)
 
-fn generate_parser_init(out: @&String, has_memo: bool)
+fn generate_parser_init(out: @&String, g: @Grammar)
     out.push_str("pub fn parser_init(p: *Parser, ctx: *ParseCtx,")
     out.push_str(" tokens: *Token, count: i32, arena: Arena)\n")
     emit(out, "    p.ctx = ctx")
@@ -338,8 +350,10 @@ fn generate_parser_init(out: @&String, has_memo: bool)
     emit(out, "    p.fail_b0 = 0 as u64")
     emit(out, "    p.fail_b1 = 0 as u64")
     emit(out, "    p.fail_b2 = 0 as u64")
-    if has_memo
+    if g.memo.len > 0
         emit(out, "    p.memo = vec_zeroed<i64>((count as i64) * MEMO_RULES * 2)")
+    if g.has_syntax_errors()
+        emit_syntax_init(out)
 
 fn generate_parser_helpers(out: @&String, has_soft: bool, soft_base: StrView,
                            has_memo: bool)
@@ -506,6 +520,7 @@ pub fn generate_parser(g: @Grammar) -> String
     let has_soft: bool = g.soft.len > 0
     if has_memo
         emit(@&out, "import ritzlib.gvec { vec_zeroed }")
+    emit_extension_imports(@&out, g)
     emit(@&out, "")
     if has_memo
         emit(@&out, "# One memo slot per marked rule, indexed position-major.")
@@ -515,10 +530,11 @@ pub fn generate_parser(g: @Grammar) -> String
         emit(@&out, "")
     emit(@&out, "# Parser helper functions")
     emit(@&out, "")
-    generate_parser_init(@&out, has_memo)
+    generate_parser_init(@&out, g)
     emit(@&out, "")
     generate_parser_helpers(@&out, has_soft, g.soft_base(), has_memo)
     emit(@&out, "")
+    emit_extension_helpers(@&out, g)
 
     let nullable: Vec<bool> = build_nullable(g)
     let first: Vec<TokenSet> = build_first(g, @nullable)

@@ -2,15 +2,15 @@
 # parser pulls one token at a time from the lexer, so a mode an action
 # pushes applies to the very next token scanned and no token is scanned
 # ahead across a mode boundary.
-import ritzlib.gvec { Vec }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
 import grammar { Grammar }
 import gen_common { TokenSet, build_first, build_nullable, emit, push_num }
-import gen_parser {
-    emit_memo_helpers, emit_soft_helpers, generate_parse_function,
-}
+import gen_parser { emit_memo_helpers, emit_soft_helpers, generate_parse_function }
+import gen_extensions { emit_extension_helpers, emit_extension_imports, emit_syntax_init }
 
-fn generate_mode_parser_init(out: @&String, has_memo: bool)
+fn generate_mode_parser_init(out: @&String, g: @Grammar)
     out.push_str("pub fn parser_init(p: *Parser, ctx: *ParseCtx,")
     out.push_str(" lex: *Lexer, arena: Arena)\n")
     emit(out, "    p.ctx = ctx")
@@ -27,21 +27,61 @@ fn generate_mode_parser_init(out: @&String, has_memo: bool)
     emit(out, "    p.fail_b0 = 0 as u64")
     emit(out, "    p.fail_b1 = 0 as u64")
     emit(out, "    p.fail_b2 = 0 as u64")
-    if has_memo
+    if g.memo.len > 0
         emit(out, "    p.memo = vec_new<i64>()")
+    if g.has_syntax_errors()
+        emit_syntax_init(out)
 
-fn generate_mode_parser_helpers(out: @&String, has_soft: bool, soft_base: StrView,
-                                has_memo: bool)
+# `import lex { ... }`: the host lexer functions this parser calls, the
+# trivia skipper ASI needs and each distinct `%rescan` hook; none, no line.
+fn emit_host_lexer_import(out: @&String, g: @Grammar)
+    var names: Vec<StrView> = vec_new<StrView>()
+    if g.tracks_newlines()
+        names.push("lexer_skip_trivia")
+    for i in 0..g.rescans.len
+        let hook: StrView = g.rescans.get(i).hook
+        var seen: bool = false
+        for j in 0..names.len
+            if names.get(j).eq(hook)
+                seen = true
+        if not seen
+            names.push(hook)
+    if names.len == 0
+        return
+    out.push_str("import lex { ")
+    for i in 0..names.len
+        if i > 0
+            out.push_str(", ")
+        out.push_str(names.get(i))
+    out.push_str(" }\n")
+
+# p_fill. When the grammar reads line breaks, the host lexer skips the trivia
+# before each token and says whether it held one, for ASI and NO_NEWLINE.
+# When it re-scans, each token records where it starts, for the hook.
+fn emit_fill(out: @&String, g: @Grammar)
+    let newlines: bool = g.tracks_newlines()
+    let offsets: bool = g.rescans.len > 0
+    let has_memo: bool = g.memo.len > 0
     emit(out, "# Scan tokens until `want` are buffered, or the lexer ends.")
     emit(out, "fn p_fill(p: *Parser, want: i32)")
     emit(out, "    while p.token_count < want")
+    if newlines
+        emit(out, "        let newline: bool = lexer_skip_trivia(p.lex)")
     emit(out, "        let start: i64 = p.lex.pos")
     emit(out, "        let line: i32 = p.lex.line")
     emit(out, "        let col: i32 = p.lex.col")
     emit(out, "        match lexer_next(p.lex)")
     emit(out, "            Some(m) =>")
     emit(out, "                let text: StrView = p.lex.src.slice(start, start + (m.len as i64))")
-    emit(out, "                p.tokens.push(token_new(m.kind, text, line as i64, col as i64))")
+    if newlines or offsets
+        emit(out, "                var t: Token = token_new(m.kind, text, line as i64, col as i64)")
+        if newlines
+            emit(out, "                t.newline_before = newline")
+        if offsets
+            emit(out, "                t.start = start")
+        emit(out, "                p.tokens.push(t)")
+    else
+        emit(out, "                p.tokens.push(token_new(m.kind, text, line as i64, col as i64))")
     emit(out, "                p.token_count = p.token_count + 1")
     if has_memo
         emit(out, "                p_memo_open(p)")
@@ -53,6 +93,31 @@ fn generate_mode_parser_helpers(out: @&String, has_soft: bool, soft_base: StrVie
         emit(out, "                p_memo_open(p)")
     emit(out, "                return")
     emit(out, "")
+
+# p_replace: the token a `%rescan` hook re-read takes the cursor's place, and
+# whatever was scanned after it goes, since the lexer resumes after the new
+# token. Memo cells from the cursor on described the old reading.
+fn emit_replace(out: @&String, has_memo: bool)
+    emit(out, "# Put `t` at the cursor in place of the token it re-reads.")
+    emit(out, "fn p_replace(p: *Parser, t: Token)")
+    emit(out, "    p.tokens.set(p.pos as i64, t)")
+    emit(out, "    p.tokens.truncate((p.pos as i64) + 1)")
+    emit(out, "    p.token_count = p.pos + 1")
+    if has_memo
+        emit(out, "    p_memo_from(p, p.pos)")
+    emit(out, "")
+    if has_memo
+        emit(out, "# Forget the memo cells from position `at` on.")
+        emit(out, "fn p_memo_from(p: *Parser, at: i32)")
+        emit(out, "    p.memo.truncate((at as i64) * MEMO_RULES * 2)")
+        emit(out, "    for i in 0..MEMO_RULES * 2")
+        emit(out, "        p.memo.push(0)")
+        emit(out, "")
+
+fn generate_mode_parser_helpers(out: @&String, g: @Grammar, has_memo: bool)
+    emit_fill(out, g)
+    if g.rescans.len > 0
+        emit_replace(out, has_memo)
     emit(out, "pub fn p_peek(p: *Parser) -> i32")
     emit(out, "    p_fill(p, p.pos + 1)")
     emit(out, "    if p.pos >= p.token_count")
@@ -111,8 +176,8 @@ fn generate_mode_parser_helpers(out: @&String, has_soft: bool, soft_base: StrVie
     emit(out, "        return eof")
     emit(out, "    return p.tokens.get(p.pos as i64)")
     emit(out, "")
-    if has_soft
-        emit_soft_helpers(out, soft_base)
+    if g.soft.len > 0
+        emit_soft_helpers(out, g.soft_base())
     emit(out, "# Push `mode` for the tokens the next rules read.")
     emit(out, "pub fn p_push_mode(p: *Parser, mode: i32)")
     emit(out, "    lexer_push_mode(p.lex, mode)")
@@ -171,8 +236,9 @@ pub fn generate_mode_parser(g: @Grammar) -> String
     emit(@&out, "import ritzlib.gvec { Vec, vec_new }")
     emit(@&out, "import ritzlib.strview")
     emit(@&out, "import ritzlib.memory")
+    emit_host_lexer_import(@&out, g)
+    emit_extension_imports(@&out, g)
     let has_memo: bool = g.memo.len > 0
-    let has_soft: bool = g.soft.len > 0
     emit(@&out, "")
     if has_memo
         emit(@&out, "# One memo slot per marked rule, indexed position-major.")
@@ -182,10 +248,11 @@ pub fn generate_mode_parser(g: @Grammar) -> String
         emit(@&out, "")
     emit(@&out, "# Parser helper functions")
     emit(@&out, "")
-    generate_mode_parser_init(@&out, has_memo)
+    generate_mode_parser_init(@&out, g)
     emit(@&out, "")
-    generate_mode_parser_helpers(@&out, has_soft, g.soft_base(), has_memo)
+    generate_mode_parser_helpers(@&out, g, has_memo)
     emit(@&out, "")
+    emit_extension_helpers(@&out, g)
 
     let nullable: Vec<bool> = build_nullable(g)
     let first: Vec<TokenSet> = build_first(g, @nullable)
