@@ -73,6 +73,8 @@ class SlotInferMixin:
         self._carrier_in_slot = saved
         ty = self._slot_variant_type(expr, ty, slot)
         ty = self._slot_string_type(expr, ty, slot)
+        if slot is not None and self._is_vec_range_view(expr, ty, slot):
+            ty = copy.copy(slot)    # a view of the Vec there, so if arms agree
         self._check_ref_slot(expr, ty, slot)
         self._check_array_slot(expr, ty, slot)
         self._check_parts(expr, slot)

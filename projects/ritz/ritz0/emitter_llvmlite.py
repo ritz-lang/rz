@@ -8905,6 +8905,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                         and isinstance(then_value.type, ir.DoubleType)
                         and self._float_literal_only(if_expr.then_block)):
                     target_type = self.f32
+                # `@a` of two arrays of different lengths into a Span slot:
+                # each arm becomes its own span, so each keeps its length.
+                elif self._span_of_array_arms(arm_types):
+                    target_type = self._ritz_type_to_llvm(self.expected_ritz_type)
                 # Pick the larger type
                 elif self._type_size(else_value.type) > self._type_size(then_value.type):
                     target_type = else_value.type
@@ -8965,6 +8969,15 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 return else_value
 
         return None
+
+    def _span_of_array_arms(self, arm_types) -> bool:
+        """True when an if lands in a Span slot and an arm is a pointer to an
+        array: merged as pointers, the arms would share one array length."""
+        expected = self.expected_ritz_type
+        return (isinstance(expected, rast.NamedType)
+                and (expected.name == 'Span' or expected.name.startswith('Span$'))
+                and any(isinstance(t, ir.PointerType) and isinstance(t.pointee, ir.ArrayType)
+                        for t in arm_types))
 
     def _emit_unread(self, expr: rast.Expr):
         """Emit `expr`, whose value nothing reads.  An `if` in that place,

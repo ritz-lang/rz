@@ -529,8 +529,7 @@ fn collect_from_stmt(mono: *MonoCtx, m: *Module, s: *Stmt)
             # Before tracking: `let t = v[1..3]` is `let t = v.slice(1, 3)`, so `t`
             # is tracked as that call's result (AGAST #2451).
             if s.var_init != null
-                if slice_into_span_annotation(mono, m, s)
-                    mono.slice_kept = s.var_init
+                slice_into_expected(mono, m, s.var_init, s.var_type_name)
                 rewrite_value_slice(mono, m, s.var_init)
             # Check if variable type is a generic struct — by value or behind a
             # pointer/reference (`var v: *Vec<u8>` needs Vec$u8 just the same).
@@ -1150,13 +1149,10 @@ fn rewrite_value_slice(mono: *MonoCtx, m: *Module, e: *Expr)
 # rule 2, AGAST #2448: `p.data` reads through it), or a by-value Vec field
 # (`b.data[lo..hi]`).  `lo` appears in both fields: a call is evaluated once
 # (si_once, the emitter shares its register), and any other bound must be free
-# of calls, so reading it twice reads the same value.  Returns 1 if `s` is such
-# a let; it's rewritten when its bound allows, and is otherwise left as an
-# index for the emitter to refuse, located.
-fn slice_into_span_annotation(mono: *MonoCtx, m: *Module, s: *Stmt) -> bool
-    return slice_into_span_slot(mono, m, s.var_init, s.var_type_name)
-
-# The same view of `e` into any slot of type `tn` (AGAST #2877).
+# of calls, so reading it twice reads the same value.  A return, an argument
+# or a field of type `tn` takes the same view.  True if `e` is such a slice
+# into a Span slot `tn`; it's rewritten when its bound allows, and is
+# otherwise left as an index for the emitter to refuse, located.
 fn slice_into_span_slot(mono: *MonoCtx, m: *Module, e: *Expr, tn: StrView) -> bool
     if e == null or tn.ptr == null or tn.len < 5
         return false
@@ -1222,19 +1218,26 @@ fn slice_into_span_slot(mono: *MonoCtx, m: *Module, e: *Expr, tn: StrView) -> bo
 # variant constructor passes its payload's type on: `Some(b.data[0..1])` into
 # `-> Option<[u8]>` is a view of `b.data`, `Ok(v[1..3])` into `Result<Span<T>,
 # E>` too.  A slice it can't rewrite is kept (mono.slice_kept) for the emitter to
-# refuse, located: as vec_slice's copy it was a Vec in a Span slot.
+# refuse, located: as vec_slice's copy it was a Vec in a Span slot.  Each
+# arm of an `if` or `match` lands in the slot its whole expression does.
 fn slice_into_expected(mono: *MonoCtx, m: *Module, e: *Expr, tn: StrView)
     if e == null or tn.ptr == null or tn.len <= 0
         return
-    if e.kind == ExprKind.Index
-        if slice_into_span_slot(mono, m, e, tn) and e.kind == ExprKind.Index
-            mono.slice_kept = e
-        return
-    if e.kind != ExprKind.Call or e.call_type_suffix.len != 0 or e.args == null or e.args.next != null
-        return
-    let pay_sv: StrView = variant_payload_type(mono.pctx, m, tn, e.func_name)
-    if pay_sv.ptr != null and pay_sv.len > 0
-        slice_into_expected(mono, m, e.args, pay_sv)
+    match e.kind
+        ExprKind.Index =>
+            if slice_into_span_slot(mono, m, e, tn) and e.kind == ExprKind.Index
+                mono.slice_kept = e
+        ExprKind.If | ExprKind.Match =>
+            var arm: *MatchArm = e.args as *MatchArm
+            while arm != null
+                slice_into_expected(mono, m, arm.body, tn)
+                arm = arm.next
+        ExprKind.Call =>
+            if e.call_type_suffix.len == 0 and e.args != null and e.args.next == null
+                let pay_sv: StrView = variant_payload_type(mono.pctx, m, tn, e.func_name)
+                if pay_sv.ptr != null and pay_sv.len > 0
+                    slice_into_expected(mono, m, e.args, pay_sv)
+        _ => pass
 
 # The return type of the fn whose body collect_from_fn_body walks, and its
 # tail statement (a `-> T` fn's value), for slice_into_expected.  Empty in a
