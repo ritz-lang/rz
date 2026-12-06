@@ -72,7 +72,7 @@
 # it keeps one owed slot, so its terminal event always fits OWED_CAP.
 
 import driver_abi.frame_ring { FRAME_MAX }
-import driver_abi.link { NetInfo, NetAddr, addr_publish }
+import driver_abi.link { NetInfo, NetAddr, ADDR_SEARCH_MAX, addr_publish }
 import driver_abi.spsc { FrameBytes }
 import driver_abi.wait { WaitEvent, WaitSource, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE }
 import nic.nic { Nic, IrqOn, RxFrame, TxFrame }
@@ -95,8 +95,15 @@ import netstack.neighbor {
     NeighborTable, NeighborObserved, NaReply, neighbor_table_new, na_reply, na_write, ns_write,
     REACHABLE_TIME_MS, RETRANS_TIMER_MS,
 }
-import netstack.ndp { NDP_HOP_LIMIT, NdpMessage, NdpOptions, ndp_parse }
-import netstack.mcast { solicited_node, multicast_mac }
+import netstack.ndp {
+    NDP_HOP_LIMIT, NdpMessage, NdpOption, NdpOptions, RdnsOption, DnsslOption,
+    ndp_parse, ndp_write,
+}
+import netstack.mcast { ALL_ROUTERS, solicited_node, multicast_mac }
+import netstack.slaac {
+    Slaac, SlaacConfig, SlaacProbe, SlaacRng, DnsLease, SLAAC_INFINITE_MS,
+    slaac_start, slaac_accept_ra,
+}
 import netstack.icmp { IcmpRx, IcmpType, icmp_parse, icmp_should_reply, icmp_reply_next_hop, icmp_echo_reply_frame_write, icmp_echo_request_frame_write }
 import netstack.icmpv6 {
     ICMPV6_MIN_MSG, Icmpv6Kind, Icmpv6Message, EchoRespond,
@@ -272,12 +279,94 @@ pub const TCP_CREDIT_RETRY_MS: u64 = 1
 # the ICMP identifier alone (a fresh one per echo) tells echoes apart.
 pub const PING_SEQ: u16 = 1
 
-# The slirp test bed's static IPv6 configuration: QEMU's user network puts
-# the guest at fec0::15 on the fec0::/64 link and answers as the gateway
-# fec0::2 and DNS server fec0::3 behind one host MAC. slaac.ritz will
-# configure addresses from RAs; until then this is the only v6 source.
-fn slirp_v6_addr() -> Ipv6Addr
-    Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 0x15])
+# The RDNSS servers one advertisement's lease keeps, as NetAddr.dns6 does.
+pub const RA_DNS_MAX: i64 = 4
+
+# An RFC 8106 lifetime of all ones: the option never expires.
+const RA_LIFETIME_INFINITE_S: u32 = 0xFFFF_FFFF
+const MS_PER_S: u64 = 1000
+
+# The instant an RFC 8106 lifetime of `seconds` ends, counted from `now`.
+fn ra_deadline(now: u64, seconds: u32) -> u64
+    if seconds == RA_LIFETIME_INFINITE_S
+        return SLAAC_INFINITE_MS
+    now + (seconds as u64) * MS_PER_S
+
+# What router advertisements say about DNS (RFC 8106): the RDNSS servers
+# and the DNSSL search list, each kept until its lifetime ends. `now` is
+# the instant of the advertisement being applied; slaac.ritz hands the
+# options over without one. A zero lifetime withdraws what it names.
+struct RaDns
+    now: u64
+    servers: [4]Ipv6Addr             # RA_DNS_MAX
+    count: i64
+    servers_until: u64
+    search: [255]u8                  # ADDR_SEARCH_MAX, NetAddr.search's form
+    search_len: i64
+    search_until: u64
+    changed: bool                    # something the address record carries moved
+
+impl RaDns
+    fn clear(self: @&RaDns)
+        self.count = 0
+        self.search_len = 0
+        self.changed = true
+
+    # Forget what has outlived its lifetime at `now`.
+    fn expire(self: @&RaDns, now: u64)
+        if self.count > 0 and now >= self.servers_until
+            self.count = 0
+            self.changed = true
+        if self.search_len > 0 and now >= self.search_until
+            self.search_len = 0
+            self.changed = true
+
+    # The earlier of the two lifetimes still running.
+    fn next_deadline(self: @RaDns) -> Option<u64>
+        var at: u64 = SLAAC_INFINITE_MS
+        if self.count > 0
+            at = self.servers_until
+        if self.search_len > 0 and self.search_until < at
+            at = self.search_until
+        if at == SLAAC_INFINITE_MS
+            return None
+        Some(at)
+
+impl DnsLease for RaDns
+    fn set_rdnss(self: @&RaDns, option: @RdnsOption)
+        self.changed = true
+        if option.lifetime == 0
+            self.count = 0
+            return
+        var n: i64 = 0
+        for i in 0..option.len()
+            if n == RA_DNS_MAX
+                break
+            match option.server(i)
+                Some(server) =>
+                    self.servers[n] = server
+                    n += 1
+                None => pass
+        self.count = n
+        self.servers_until = ra_deadline(self.now, option.lifetime)
+
+    fn set_dnssl(self: @&RaDns, option: @DnsslOption)
+        self.changed = true
+        if option.lifetime == 0 or option.names.len > ADDR_SEARCH_MAX
+            self.search_len = 0
+            return
+        for i in 0..option.names.len
+            self.search[i] = option.names[i]
+        self.search_len = option.names.len
+        self.search_until = ra_deadline(self.now, option.lifetime)
+
+# The one draw slaac_start takes for its first solicitation's delay.
+struct DelayRng
+    value: u32
+
+impl SlaacRng for DelayRng
+    fn next_u32(self: @&DelayRng) -> u32
+        self.value
 
 # The next hop's MAC for an on-link IPv6 destination whose neighbour entry
 # is not resolved. QEMU's user network answers every on-link address itself
@@ -508,7 +597,10 @@ pub fn addr_record(lease: Option<DhcpLease>) -> NetAddr
     rec.search_len = 0
     rec.configured = 0
     rec.generation = 0
-    rec._tail = [0]
+    rec.dns6_count = 0
+    rec.address6 = [0; 16]
+    for i in 0..RA_DNS_MAX
+        rec.dns6[i] = [0; 16]
     match lease
         Some(l) =>
             rec.address = ip_bytes(l.addr)
@@ -595,6 +687,15 @@ pub struct NetSvc<N: Nic>
     # The IPv6 neighbour cache: a resolved destination is sent to its
     # advertised MAC, the rest to SLIRP_GATEWAY_MAC.
     neighbors: NeighborTable
+    # IPv6 address configuration (RFC 4862): the link-local address and one
+    # per advertised /64, their DAD, and the router solicitations. Started
+    # by link up while `ipv6` is on. `v6_now` is the last pass's clock, which source selection
+    # reads; `v6_global` the address the record last published.
+    ipv6: bool
+    slaac: Slaac
+    ra_dns: RaDns
+    v6_now: u64
+    v6_global: Option<Ipv6Addr>
     # The pending-TX queue: a FIFO of whole frames, PENDING_TX_CAP deep.
     # Its fields sit directly in NetSvc: a 64 KiB nested struct is loaded
     # whole by a field read, which clang's instruction selection crashes on.
@@ -678,6 +779,11 @@ impl<N: Nic> NetSvc<N>
         self.configured_ntp = None
         self.arp.init()
         self.neighbors = neighbor_table_new(SplitMix64.new(seed as u64), REACHABLE_TIME_MS, RETRANS_TIMER_MS)
+        self.slaac = Slaac.new(SlaacConfig.new([0, 0, 0, 0, 0, 0], [0; 16], 0))
+        self.ipv6 = false
+        self.ra_dns.clear()
+        self.v6_now = 0
+        self.v6_global = None
         self.pend_head = 0
         self.pend_count = 0
         for i in 0..ARP_WAIT_CAP
@@ -796,6 +902,13 @@ impl<N: Nic> NetSvc<N>
             Some(at) => now >= at
             None => false
 
+    # Whether link up configures IPv6 (RFC 4862): a link-local address,
+    # router solicitations and an address per advertised prefix. Off (the
+    # state init leaves), the link has no IPv6 address and every IPv6 send
+    # fails. Takes effect at the next link up.
+    pub fn set_ipv6(self: @&NetSvc<N>, on: bool)
+        self.ipv6 = on
+
     # The server a lease's option 42 does not name, or None for no fallback.
     pub fn set_ntp_server(self: @&NetSvc<N>, ip: Option<u32>)
         self.configured_ntp = ip
@@ -820,8 +933,11 @@ impl<N: Nic> NetSvc<N>
             let r = self.next_rand()
             let step = self.dhcp.start(now, r)
             self.dhcp_apply(step, now)
+            if self.ipv6
+                self.v6_start(now)
         else if not want and self.up
             self.up = false
+            self.v6_stop()
             self.sntp.forget()
             self.sntp_timeout = None
             self.sntp_at = None
@@ -866,6 +982,7 @@ impl<N: Nic> NetSvc<N>
             self.nic.irq_mask()
             self.masked = true
         let t0: u64 = mark()
+        self.v6_now = now
         self.cap_windows(now)
         let t1: u64 = mark()
         phases.cap +%= (t1 -% t0)
@@ -899,6 +1016,7 @@ impl<N: Nic> NetSvc<N>
     # again, and a doorbell when the batch is full. A shorter burst stays
     # unannounced until the re-arm or a later pass fills the batch.
     fn drain_pass(self: @&NetSvc<N>, now: u64)
+        self.v6_now = now
         self.cap_windows(now)
         self.rx_more = false
         self.rx_batch = 0
@@ -970,6 +1088,17 @@ impl<N: Nic> NetSvc<N>
                 if d < at
                     at = d
             None => pass
+        if self.up and self.ipv6
+            match self.slaac.next_deadline()
+                Some(d) =>
+                    if d < at
+                        at = d
+                None => pass
+            match self.ra_dns.next_deadline()
+                Some(d) =>
+                    if d < at
+                        at = d
+                None => pass
         if self.sntp.outstanding()
             match self.sntp_timeout
                 Some(d) =>
@@ -1455,18 +1584,40 @@ impl<N: Nic> NetSvc<N>
                 return
         match ndp
             NdpMessage.NeighborSolicitation(target, options) =>
+                # Another host's DAD probe for an address ours is still
+                # probing: both are duplicates (RFC 4862 section 5.4.3).
+                if src.is_unspecified() and self.slaac.on_dad_conflict(@target)
+                    return
                 self.advertise_v6(src, target, @options)
                 return
+            NdpMessage.NeighborAdvertisement(_, _, _, target, _) =>
+                if self.slaac.on_dad_conflict(@target)
+                    return
+            NdpMessage.RouterAdvertisement(_, _, _, _, _, _) =>
+                self.on_router_advertisement(@ndp, now)
             _ => pass
         match self.neighbors.observe(ndp, src, now)
             NeighborObserved.Ignored =>
                 self.counters.rx_drops += 1
             _ => pass
 
-    # Answer a Neighbor Solicitation for this host's address with the
-    # advertisement na_reply decides on.
+    # A router advertisement: its prefixes form addresses and its RDNSS and
+    # DNSSL options become the record's IPv6 DNS lease.
+    fn on_router_advertisement(self: @&NetSvc<N>, ra: @NdpMessage, now: u64)
+        self.ra_dns.now = now
+        match slaac_accept_ra(@&self.slaac, ra, now, @&self.ra_dns)
+            Ok(_) => pass
+            Err(_) =>
+                self.counters.rx_drops += 1
+        self.v6_publish(now)
+
+    # Answer a Neighbor Solicitation for one of this host's usable
+    # addresses with the advertisement na_reply decides on. A tentative
+    # address is not answered for: DAD owns it until it finishes.
     fn advertise_v6(self: @&NetSvc<N>, src: Ipv6Addr, target: Ipv6Addr, options: @NdpOptions)
-        let ours: Ipv6Addr = slirp_v6_addr()
+        if not self.is_our_v6(@target)
+            return
+        let ours: Ipv6Addr = target
         let reply: NaReply = match na_reply(src, target, options, ours)
             Some(r) => r
             None => return
@@ -1505,8 +1656,7 @@ impl<N: Nic> NetSvc<N>
                 return
         match msg
             Icmpv6Message.EchoRequest(_, _, _) =>
-                let ours: Ipv6Addr = slirp_v6_addr()
-                if not dst.equals(@ours)
+                if not self.is_our_v6(@dst)
                     self.counters.rx_drops += 1
                     return
                 self.reply_echo_v6(src, dst, msg)
@@ -1587,6 +1737,130 @@ impl<N: Nic> NetSvc<N>
             if peer[i] != want[i]
                 return false
         true
+
+    # ------------------------------------------------------------------
+    # IPv6 address configuration (RFC 4862, RFC 4861 section 6.3.7)
+    # ------------------------------------------------------------------
+
+    # This host's source for `dst` (RFC 6724 over SLAAC's usable
+    # addresses), or None while none is usable: DAD has not finished, or no
+    # router has advertised a prefix and `dst` is not link-local.
+    fn our_v6(self: @NetSvc<N>, dst: @Ipv6Addr) -> Option<Ipv6Addr>
+        self.slaac.pick_source(dst, self.v6_now)
+
+    # True when `addr` is one of this host's usable IPv6 addresses.
+    fn is_our_v6(self: @NetSvc<N>, addr: @Ipv6Addr) -> bool
+        self.slaac.is_usable(addr, self.v6_now)
+
+    # Link up: a fresh table with the link-local address (DAD starts at
+    # once) and the first router solicitation after its random delay. The
+    # RFC 7217 secret comes from the service's seed, so the identifiers are
+    # stable for this boot; netd has no store to keep one across boots.
+    fn v6_start(self: @&NetSvc<N>, now: u64)
+        var secret: [16]u8 = [0; 16]
+        for i in 0..2
+            let word: u64 = self.next_rand64()
+            for b in 0..8
+                secret[i * 8 + b] = ((word >> (56 - 8 * b)) & 0xFF) as u8
+        self.slaac = Slaac.new(SlaacConfig.new(self.link.mac, secret, 0))
+        self.ra_dns.clear()
+        var rng = DelayRng { value: self.next_rand() }
+        match slaac_start(@&self.slaac, now, @&rng)
+            Ok(_) => pass
+            Err(_) =>
+                self.counters.send_fails += 1
+        self.v6_tick(now)
+
+    # Link down: every address and the DNS lease go.
+    fn v6_stop(self: @&NetSvc<N>)
+        self.slaac = Slaac.new(self.slaac.config)
+        self.ra_dns.clear()
+        self.v6_global = None
+
+    # SLAAC's clock: lifetimes and DAD move on, due DAD probes and router
+    # solicitations go out, RDNSS/DNSSL lifetimes end, and a change the
+    # address record carries is published.
+    fn v6_tick(self: @&NetSvc<N>, now: u64)
+        self.v6_now = now
+        self.slaac.tick(now)
+        loop
+            let probe: SlaacProbe = match self.slaac.next_probe(now)
+                Some(p) => p
+                None => break
+            self.send_dad_probe(probe)
+            self.slaac.probe_sent(@probe.target, now)
+        match self.slaac.next_router_solicitation(now)
+            Some(_) =>
+                self.send_router_solicitation()
+                self.slaac.router_solicitation_sent(now)
+            None => pass
+        self.ra_dns.expire(now)
+        self.v6_publish(now)
+
+    # Publish the record again when the preferred global address or the
+    # advertised DNS lease moved.
+    fn v6_publish(self: @&NetSvc<N>, now: u64)
+        let global: Option<Ipv6Addr> = self.slaac.global(now)
+        let moved: bool = match global
+            Some(g) => match self.v6_global
+                Some(old) => not g.equals(@old)
+                None => true
+            None => self.v6_global.is_some()
+        if not moved and not self.ra_dns.changed
+            return
+        self.v6_global = global
+        self.ra_dns.changed = false
+        self.publish(self.dhcp.lease)
+
+    # The DAD probe for a tentative address: a Neighbor Solicitation from
+    # the unspecified address to the target's solicited-node group.
+    fn send_dad_probe(self: @&NetSvc<N>, probe: SlaacProbe)
+        let unspecified: Ipv6Addr = Ipv6Addr.from_segments([0, 0, 0, 0, 0, 0, 0, 0])
+        self.send_ns(unspecified, probe.target, probe.destination)
+
+    # One router solicitation to all-routers: from the link-local address
+    # with this host's link-layer address once DAD has finished, else from
+    # the unspecified address with no option (RFC 4861 section 4.1).
+    fn send_router_solicitation(self: @&NetSvc<N>)
+        var options = NdpOptions.new()
+        let src: Ipv6Addr = match self.our_v6(@ALL_ROUTERS)
+            Some(a) => a
+            None => Ipv6Addr.from_segments([0, 0, 0, 0, 0, 0, 0, 0])
+        if not src.is_unspecified()
+            match options.push(NdpOption.SourceLinkLayerAddress(self.link.mac))
+                Ok(_) => pass
+                Err(_) => return
+        let out: [u8] = self.out_buf()
+        let msg_at = ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
+        let n = match ndp_write(out[msg_at..out.len], @src, @ALL_ROUTERS, NdpMessage.RouterSolicitation { options: options })
+            Ok(n) => n
+            Err(_) => return
+        self.send_ndp_out(src, ALL_ROUTERS, n)
+
+    # Wrap the NDP message of `n` bytes already in out_buf() at its message
+    # offset, sent `src` to the multicast group `group`, and send it.
+    fn send_ndp_out(self: @&NetSvc<N>, src: Ipv6Addr, group: Ipv6Addr, n: i64)
+        let dst_mac: MacAddr = match multicast_mac(@group)
+            Some(mac) => mac
+            None => return
+        let out: [u8] = self.cur
+        let packet: [u8] = out[ETH_PAYLOAD_OFF..out.len]
+        match ipv6_header_write(packet, src, group, NextHeader.Icmpv6, NDP_HOP_LIMIT, n)
+            Ok(_) => pass
+            Err(_) => return
+        match eth_header_write(out, dst_mac, self.link.mac, EtherType.Ipv6)
+            Ok(_) => pass
+            Err(_) => return
+        self.send_frame(out[0..ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + n])
+
+    # A Neighbor Solicitation for `target` from `src` to `group`.
+    fn send_ns(self: @&NetSvc<N>, src: Ipv6Addr, target: Ipv6Addr, group: Ipv6Addr)
+        let out: [u8] = self.out_buf()
+        let msg_at = ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
+        let n = match ns_write(@src, self.link.mac, target, @group, out[msg_at..out.len])
+            Ok(n) => n
+            Err(_) => return
+        self.send_ndp_out(src, group, n)
 
     # The next hop's MAC for `dst`: its resolved neighbour entry, or the
     # slirp gateway when no advertisement has reached us.
@@ -2852,10 +3126,14 @@ impl<N: Nic> NetSvc<N>
         if message[0] != Icmpv6Kind.EchoRequest as u8 or message[1] != 0
             self.owe(a, EV_ERROR, id, 0, 0, APP_EINVAL)
             return
-        let src: Ipv6Addr = slirp_v6_addr()
         let dst: Ipv6Addr = Ipv6Addr.from_bytes(d.addr)
+        let src: Ipv6Addr = match self.our_v6(@dst)
+            Some(ours) => ours
+            None =>
+                self.owe(a, EV_ERROR, id, 0, 0, APP_EIO)
+                return
         if self.neighbors.mac_of(dst).is_none()
-            self.solicit_v6(dst)
+            self.send_ns(src, dst, solicited_node(@dst))
         let out: [u8] = self.out_buf()
         let mac: MacAddr = self.next_hop_mac(dst)
         let n = match icmpv6_message_frame_write(out, self.link, mac, src, dst, message)
@@ -2869,33 +3147,6 @@ impl<N: Nic> NetSvc<N>
         self.apps[a].ping_seq = be16_get(message, 6)
         let sent = self.send_out(n)
         self.ping_sent(a, sent, now)
-
-    # Send one Neighbor Solicitation for `target` from this host's IPv6
-    # address (RFC 4861 section 4.3), to its solicited-node group. The
-    # solicitation resolves `target`'s link-layer address, and its Source
-    # Link-Layer Address option tells the next hop this host's (RFC 4861
-    # section 7.2.3); QEMU's user network needs the latter before it can
-    # deliver the echo reply. Best effort: a frame that does not build
-    # leaves the echo to the gateway-MAC fallback.
-    fn solicit_v6(self: @&NetSvc<N>, target: Ipv6Addr)
-        let src: Ipv6Addr = slirp_v6_addr()
-        let group: Ipv6Addr = solicited_node(@target)
-        let dst_mac: MacAddr = match multicast_mac(@group)
-            Some(mac) => mac
-            None => return
-        let out: [u8] = self.out_buf()
-        let msg_at = ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
-        let n = match ns_write(@src, self.link.mac, target, @group, out[msg_at..out.len])
-            Ok(n) => n
-            Err(_) => return
-        let packet: [u8] = out[ETH_PAYLOAD_OFF..out.len]
-        match ipv6_header_write(packet, src, group, NextHeader.Icmpv6, NDP_HOP_LIMIT, n)
-            Ok(_) => pass
-            Err(_) => return
-        match eth_header_write(out, dst_mac, self.link.mac, EtherType.Ipv6)
-            Ok(_) => pass
-            Err(_) => return
-        self.send_frame(out[0..ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + n])
 
     # Where attachment `a`'s echo went at `now`: out (the deadline starts,
     # once), waiting for ARP (still Arp), or failed (EV_ERROR Io).
@@ -2991,8 +3242,10 @@ impl<N: Nic> NetSvc<N>
         let payload: [u8] = buf[0..len as i64]
         match d.family
             APP_ADDR_V6 =>
-                let src = slirp_v6_addr()
                 let dst = Ipv6Addr.from_bytes(d.addr)
+                let src: Ipv6Addr = match self.our_v6(@dst)
+                    Some(ours) => ours
+                    None => return false
                 let out: [u8] = self.out_buf()
                 let n = match udp6_frame_write(out, self.link, self.next_hop_mac(dst), src, dst, port, d.port, payload)
                     Ok(n) => n
@@ -3083,6 +3336,8 @@ impl<N: Nic> NetSvc<N>
         self.ping_tick(now)
         self.tcp_tick(now)
         self.sntp_tick(now)
+        if self.up and self.ipv6
+            self.v6_tick(now)
 
     # The wall clock's timers: a query when it is due, and the outstanding
     # request's timeout. The first query is armed by the lease, so this does
@@ -3173,9 +3428,24 @@ impl<N: Nic> NetSvc<N>
     # Writer steps 1-4 of the address page (the T36 seqlock) for `lease`,
     # or the cleared record; NetPublish is netd's.
     fn publish(self: @&NetSvc<N>, lease: Option<DhcpLease>)
-        let rec = addr_record(lease)
+        var rec = addr_record(lease)
+        self.v6_record(@&rec)
         self.generation = addr_publish(self.addr_page, @rec)
         self.publish_due = true
+
+    # SLAAC's half of the record: the preferred global address, the RDNSS
+    # servers, and the DNSSL list where DHCP gave no search list.
+    fn v6_record(self: @NetSvc<N>, rec: @&NetAddr)
+        match self.v6_global
+            Some(g) => rec.address6 = g.to_bytes()
+            None => pass
+        rec.dns6_count = self.ra_dns.count as u8
+        for i in 0..self.ra_dns.count
+            rec.dns6[i] = self.ra_dns.servers[i].to_bytes()
+        if rec.search_len == 0 and self.ra_dns.search_len > 0
+            rec.search_len = self.ra_dns.search_len as u8
+            for i in 0..self.ra_dns.search_len
+                rec.search[i] = self.ra_dns.search[i]
 
     # xorshift32: the DHCP jitter and transaction ids. Not a secret.
     fn next_rand(self: @&NetSvc<N>) -> u32
@@ -3209,7 +3479,7 @@ impl<N: Nic> NetSvc<N>
     pub fn sys_list(self: @&NetSvc<N>, path: StrView, out: [u8], now: u64) -> SysLookup
         match sys_node(path)
             SysNode.Root => SysLookup.Listing(sys_put_str(out, 0, "eth0/\narp\nsockets\ntcp\n"))
-            SysNode.If => SysLookup.Listing(sys_put_str(out, 0, "addr\nmac\nrx_packets\ntx_packets\nrx_bytes\ntx_bytes\ndrops\n"))
+            SysNode.If => SysLookup.Listing(sys_put_str(out, 0, "addr\naddr6\ndns6\nmac\nrx_packets\ntx_packets\nrx_bytes\ntx_bytes\ndrops\n"))
             SysNode.Arp => SysLookup.NotDir
             SysNode.Sockets => SysLookup.NotDir
             SysNode.Tcp => SysLookup.NotDir
@@ -3224,6 +3494,22 @@ impl<N: Nic> NetSvc<N>
                     None => 0
                 let at: i64 = sys_put_ip(out, 0, addr)
                 sys_put_byte(out, at, 10)
+            IfField.Addr6 =>
+                var at: i64 = 0
+                for i in 0..self.slaac.len()
+                    match self.slaac.get(i)
+                        Some(a) =>
+                            if self.is_our_v6(@a.addr)
+                                at = sys_put_ipv6(out, at, @a.addr)
+                                at = sys_put_byte(out, at, 10)
+                        None => pass
+                at
+            IfField.Dns6 =>
+                var at: i64 = 0
+                for i in 0..self.ra_dns.count
+                    at = sys_put_ipv6(out, at, @self.ra_dns.servers[i])
+                    at = sys_put_byte(out, at, 10)
+                at
             IfField.Mac =>
                 let at: i64 = sys_put_mac(out, 0, self.link.mac)
                 sys_put_byte(out, at, 10)
@@ -3337,6 +3623,8 @@ enum SysNode
 # The files under /sys/net/eth0, one NIC per boot.
 enum IfField
     Addr
+    Addr6                            # SLAAC's usable addresses, one per line
+    Dns6                             # the RDNSS servers, one per line
     Mac
     RxPackets
     TxPackets
@@ -3382,6 +3670,8 @@ fn sys_node(path: StrView) -> SysNode
 fn sys_if_field(name: StrView) -> Option<IfField>
     match name
         "addr" => Some(IfField.Addr)
+        "addr6" => Some(IfField.Addr6)
+        "dns6" => Some(IfField.Dns6)
         "mac" => Some(IfField.Mac)
         "rx_packets" => Some(IfField.RxPackets)
         "tx_packets" => Some(IfField.TxPackets)
@@ -3431,6 +3721,49 @@ fn sys_put_ip(out: [u8], at: i64, ip: u32) -> i64
     n = sys_put_u64(out, n, ((ip >> 8) & 0xFF) as u64)
     n = sys_put_byte(out, n, '.')
     sys_put_u64(out, n, (ip & 0xFF) as u64)
+
+# `addr` in RFC 5952 text: lowercase hex segments without leading zeros,
+# the longest run of two or more zero segments (the first on a tie) as `::`.
+fn sys_put_ipv6(out: [u8], at: i64, addr: @Ipv6Addr) -> i64
+    let seg: [8]u16 = addr.segments()
+    var best_at: i64 = -1
+    var best_len: i64 = 1
+    var i: i64 = 0
+    while i < 8
+        if seg[i] != 0
+            i += 1
+            continue
+        var j: i64 = i
+        while j < 8 and seg[j] == 0
+            j += 1
+        if j - i > best_len
+            best_at = i
+            best_len = j - i
+        i = j
+    var n: i64 = at
+    var k: i64 = 0
+    while k < 8
+        if k == best_at
+            n = sys_put_str(out, n, "::")
+            k += best_len
+            continue
+        if k > 0 and k != best_at + best_len
+            n = sys_put_byte(out, n, ':')
+        n = sys_put_hex16(out, n, seg[k])
+        k += 1
+    n
+
+# `v` in lowercase hex without leading zeros.
+fn sys_put_hex16(out: [u8], at: i64, v: u16) -> i64
+    let hex: StrView = "0123456789abcdef"
+    var n: i64 = at
+    var started: bool = false
+    for i in 0..4
+        let nibble: i64 = ((v >> (12 - 4 * i)) & 0x0F) as i64
+        if nibble != 0 or started or i == 3
+            started = true
+            n = sys_put_byte(out, n, hex.get(nibble))
+    n
 
 fn sys_put_mac(out: [u8], at: i64, mac: MacAddr) -> i64
     let hex: StrView = "0123456789abcdef"

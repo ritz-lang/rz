@@ -34,9 +34,12 @@ import netstack.tcp.conn { DELAYED_ACK_MS, TIME_WAIT_MS, APP_ECONNRESET, APP_ECO
 import netstack.tcp.rto { INITIAL_RTO_MS }
 import netstack.tcp.table { MAX_CONN, MAX_HALF_OPEN }
 import netstack.ipv6 { Ipv6Chain, NextHeader, IPV6_HEADER_LEN, ipv6_header_write, ipv6_chain }
-import netstack.ndp { NDP_HOP_LIMIT, NdpMessage, NdpOption, ndp_parse }
-import netstack.neighbor { ns_write }
-import netstack.mcast { ALL_NODES, solicited_node, multicast_mac }
+import netstack.ndp {
+    NDP_HOP_LIMIT, NdpMessage, NdpOption, NdpOptions, PrefixInformation, PrefixFlags,
+    RouterFlags, RouterPreference, RdnsOption, ndp_parse, ndp_write,
+}
+import netstack.neighbor { NaFlags, ns_write, na_write }
+import netstack.mcast { ALL_NODES, ALL_ROUTERS, solicited_node, multicast_mac }
 import ritzlib.net_addr { Ipv6Addr }
 import netstack.arp { ARP_RETRY_INTERVAL_MS, ARP_RETRY_LIMIT }
 import netstack.dhcp { DHCP_MAGIC, DhcpState }
@@ -292,6 +295,11 @@ fn bound(now: u64) -> @&NetSvc<LoopNic>
 
 fn bound_tx(now: u64, tx_limit: u32) -> @&NetSvc<LoopNic>
     let svc = started_tx(now, tx_limit)
+    dhcp_bind(svc, now)
+    svc
+
+# Offer, request, ack at `now`; the wire drained and the publish taken.
+fn dhcp_bind(svc: @&NetSvc<LoopNic>, now: u64)
     drv_take_all()
     drv_dhcp(2, 3600)
     svc.service(now)
@@ -300,7 +308,6 @@ fn bound_tx(now: u64, tx_limit: u32) -> @&NetSvc<LoopNic>
     svc.service(now)
     drv_take_all()
     svc.take_publish_due()
-    svc
 
 fn sample() -> AddrSample
     addr_sample(page())
@@ -2040,7 +2047,7 @@ fn test_sys_net_lists_the_interface_the_arp_table_sockets_and_tcp() -> i32
     let out = sys_out()
     if not is_listing(svc.sys_list("/sys/net", out, 0), "eth0/\narp\nsockets\ntcp\n")
         return 1
-    if not is_listing(svc.sys_list("/sys/net/eth0", out, 0), "addr\nmac\nrx_packets\ntx_packets\nrx_bytes\ntx_bytes\ndrops\n")
+    if not is_listing(svc.sys_list("/sys/net/eth0", out, 0), "addr\naddr6\ndns6\nmac\nrx_packets\ntx_packets\nrx_bytes\ntx_bytes\ndrops\n")
         return 2
     if not is_dir(svc.sys_get("/sys/net", out, 0))
         return 3
@@ -2186,12 +2193,306 @@ fn test_sys_net_sockets_lists_bound_endpoints() -> i32
     0
 
 # ---------------------------------------------------------------------------
+# IPv6 address configuration: SLAAC from QEMU slirp's router advertisement
+# ---------------------------------------------------------------------------
+
+# slirp's router: fe80::2 behind the host MAC, advertising fec0::/64 and
+# the DNS server fec0::3.
+fn router_v6() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFE80, 0, 0, 0, 0, 0, 0, 2])
+
+fn slirp_prefix() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 0])
+
+fn slirp_dns_v6() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 3])
+
+# When bound_v6()'s link-local DAD and three router solicitations are over,
+# its advertisement has formed a preferred global address and the record
+# carries it: the v6 tests start here.
+const V6_AT: u64 = 11000
+const RA_AT: u64 = 9500
+
+# A router advertisement for slirp_prefix() (valid and preferred for
+# `lifetime` seconds) and RDNSS slirp_dns_v6() (also for `lifetime`) from
+# router_v6() to all-nodes, on the RX ring.
+fn drv_ra(lifetime: u32) -> bool
+    var options = NdpOptions.new()
+    let prefix = PrefixInformation {
+        prefix: slirp_prefix(),
+        prefix_len: 64,
+        flags: PrefixFlags { on_link: true, autonomous: true },
+        valid_lifetime: lifetime,
+        preferred_lifetime: lifetime,
+    }
+    var rdns = RdnsOption.new(lifetime)
+    match rdns.add_server(slirp_dns_v6())
+        Ok(_) => pass
+        Err(_) => return false
+    match options.push(NdpOption.SourceLinkLayerAddress(server_mac()))
+        Ok(_) => pass
+        Err(_) => return false
+    match options.push(NdpOption.PrefixInformation(prefix))
+        Ok(_) => pass
+        Err(_) => return false
+    match options.push(NdpOption.Rdns(rdns))
+        Ok(_) => pass
+        Err(_) => return false
+    let ra = NdpMessage.RouterAdvertisement {
+        cur_hop_limit: 64,
+        flags: RouterFlags { managed: false, other: false, home_agent: false, preference: RouterPreference.Medium },
+        router_lifetime: 1800,
+        reachable_time: 0,
+        retrans_timer: 0,
+        options: options,
+    }
+    let f: [u8] = @g_frame
+    let msg_at = ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
+    let src = router_v6()
+    let len = match ndp_write(f[msg_at..f.len], @src, @ALL_NODES, ra)
+        Ok(m) => m
+        Err(_) => return false
+    match ipv6_header_write(f[ETH_PAYLOAD_OFF..f.len], src, ALL_NODES, NextHeader.Icmpv6, NDP_HOP_LIMIT, len)
+        Ok(_) => pass
+        Err(_) => return false
+    let group_mac: MacAddr = match multicast_mac(@ALL_NODES)
+        Some(m) => m
+        None => return false
+    match eth_header_write(f, group_mac, server_mac(), EtherType.Ipv6)
+        Ok(_) => pass
+        Err(_) => return false
+    drv_publish(f[0..ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + len])
+
+# DHCP bound at 0 with IPv6 on: the link-local address's DAD and every
+# router solicitation run, then slirp's advertisement at RA_AT forms the
+# global address, whose DAD finishes before V6_AT. The wire is drained.
+fn bound_v6() -> @&NetSvc<LoopNic>
+    let svc = fresh()
+    svc.set_ipv6(true)
+    svc.ready(link_info(1))
+    svc.set_link(link_info(1), 0)
+    dhcp_bind(svc, 0)
+    var t: u64 = 1000
+    while t < RA_AT
+        svc.service(t)
+        drv_take_all()
+        t += 1000
+    drv_ra(3600)
+    svc.service(RA_AT)
+    drv_take_all()
+    svc.service(V6_AT - 1)
+    drv_take_all()
+    svc.take_publish_due()
+    svc
+
+# Every frame on the wire, until one is the ICMPv6 message of `kind` (its
+# length, g_got holding it), or 0 when none is.
+fn drv_take_icmpv6(kind: u8) -> i64
+    loop
+        let n = drv_take()
+        if n == 0
+            return 0
+        let g = got()
+        if be16_get(g, 12) == 0x86DD and g[ETH_PAYLOAD_OFF + 6] == 58 and g[ETH_PAYLOAD_OFF + IPV6_HEADER_LEN] == kind
+            return n
+
+# The IPv6 source and destination of the frame in g_got.
+fn got_v6_src() -> Ipv6Addr
+    let g = got()
+    var b: [16]u8
+    for i in 0..16
+        b[i] = g[ETH_PAYLOAD_OFF + 8 + i]
+    Ipv6Addr.from_bytes(b)
+
+fn got_v6_dst() -> Ipv6Addr
+    let g = got()
+    var b: [16]u8
+    for i in 0..16
+        b[i] = g[ETH_PAYLOAD_OFF + 24 + i]
+    Ipv6Addr.from_bytes(b)
+
+fn got_ns_target() -> Ipv6Addr
+    let g = got()
+    var b: [16]u8
+    for i in 0..16
+        b[i] = g[ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + 8 + i]
+    Ipv6Addr.from_bytes(b)
+
+# Link up with IPv6 on: DAD probes the link-local address from the
+# unspecified source at once, then a router solicitation goes to
+# all-routers within the RFC 4861 random delay, from the link-local address
+# once its DAD has finished.
+[[test]]
+fn test_link_up_probes_link_local_then_solicits_a_router() -> i32
+    let svc = fresh()
+    svc.set_ipv6(true)
+    svc.ready(link_info(1))
+    svc.set_link(link_info(1), 0)
+    assert drv_take_icmpv6(135) > 0, "a DAD neighbor solicitation at link up"
+    assert got_v6_src().is_unspecified(), "DAD solicits from ::"
+    let ll: Ipv6Addr = got_ns_target()
+    assert ll.is_link_local(), "the probed address is link-local"
+    assert got_v6_dst().equals(@solicited_node(@ll)), "to its solicited-node group"
+    svc.service(1000)
+    assert drv_take_icmpv6(133) > 0, "a router solicitation by the first second"
+    assert got_v6_dst().equals(@ALL_ROUTERS), "to all-routers"
+    assert got_v6_src().equals(@ll), "from the link-local address once DAD is done"
+    0
+
+# Off, link up sends no IPv6 at all.
+[[test]]
+fn test_link_up_without_ipv6_sends_no_ndp() -> i32
+    let svc = started(0)
+    svc.service(2000)
+    assert drv_take_icmpv6(135) == 0, "no DAD"
+    0
+
+# slirp's advertisement forms fec0::/64 plus the stable identifier, and
+# the address record carries it and the RDNSS server fec0::3.
+[[test]]
+fn test_router_advertisement_configures_address_and_dns() -> i32
+    let svc = bound_v6()
+    let ours = our_v6()
+    let seg: [8]u16 = ours.segments()
+    assert seg[0] == 0xFEC0 and seg[1] == 0 and seg[2] == 0 and seg[3] == 0, "the advertised /64"
+    let s = sample()
+    assert s.generation > 0, "published"
+    let rec = s.addr
+    assert rec.configured == 1, "the DHCP lease is kept"
+    let want: [16]u8 = ours.to_bytes()
+    for i in 0..16
+        assert rec.address6[i] == want[i], "address6 is the global address"
+    assert rec.dns6_count == 1, "one RDNSS server"
+    let dns: [16]u8 = slirp_dns_v6().to_bytes()
+    for i in 0..16
+        assert rec.dns6[0][i] == dns[i], "the RDNSS server is fec0::3"
+    0
+
+# The global address is probed before it is used: until its DAD timer runs
+# out nothing is sent from it, and a send to a v6 peer fails.
+[[test]]
+fn test_global_address_waits_for_dad() -> i32
+    let svc = fresh()
+    svc.set_ipv6(true)
+    svc.ready(link_info(1))
+    svc.set_link(link_info(1), 0)
+    dhcp_bind(svc, 0)
+    drv_take_all()
+    drv_ra(3600)
+    svc.service(5000)
+    assert drv_take_icmpv6(135) > 0, "the global address's DAD probe"
+    assert got_v6_src().is_unspecified(), "from ::"
+    let target: Ipv6Addr = got_ns_target()
+    assert not target.is_link_local(), "the formed global address"
+    assert svc.v6_global.is_none(), "tentative: not published"
+    svc.service(6000)
+    match svc.v6_global
+        Some(g) =>
+            assert g.equals(@target), "preferred once DAD is done"
+        None =>
+            assert false, "the address is configured"
+    0
+
+# A neighbor advertisement for the tentative address is a duplicate: the
+# address is never configured.
+[[test]]
+fn test_dad_conflict_disables_the_global_address() -> i32
+    let svc = fresh()
+    svc.set_ipv6(true)
+    svc.ready(link_info(1))
+    svc.set_link(link_info(1), 0)
+    dhcp_bind(svc, 0)
+    drv_take_all()
+    drv_ra(3600)
+    svc.service(5000)
+    assert drv_take_icmpv6(135) > 0, "the global address's DAD probe"
+    let target: Ipv6Addr = got_ns_target()
+    # Another host answers for it.
+    let f: [u8] = @g_frame
+    let msg_at = ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
+    let flags = NaFlags { router: false, solicited: false, override: true }
+    let len = match na_write(target, peer_mac(), flags, @ALL_NODES, f[msg_at..f.len])
+        Ok(m) => m
+        Err(_) => return 1
+    match ipv6_header_write(f[ETH_PAYLOAD_OFF..f.len], target, ALL_NODES, NextHeader.Icmpv6, NDP_HOP_LIMIT, len)
+        Ok(_) => pass
+        Err(_) => return 2
+    let group_mac: MacAddr = match multicast_mac(@ALL_NODES)
+        Some(m) => m
+        None => return 3
+    match eth_header_write(f, group_mac, peer_mac(), EtherType.Ipv6)
+        Ok(_) => pass
+        Err(_) => return 4
+    drv_publish(f[0..ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + len])
+    svc.service(5100)
+    svc.service(7000)
+    assert svc.v6_global.is_none(), "a duplicate is never used"
+    assert not svc.slaac.is_usable(@target, 7000), "the duplicate is disabled"
+    0
+
+# A zero-lifetime advertisement withdraws the prefix and the RDNSS server,
+# and the record is published without them.
+[[test]]
+fn test_router_advertisement_withdraws_address_and_dns() -> i32
+    let svc = bound_v6()
+    drv_ra(0)
+    svc.service(V6_AT)
+    assert svc.take_publish_due(), "the record moved"
+    let rec = sample().addr
+    assert rec.dns6_count == 0, "the RDNSS server is withdrawn"
+    for i in 0..16
+        assert rec.address6[i] == 0, "no global address"
+    assert svc.v6_global.is_none(), "the prefix is withdrawn"
+    0
+
+# The RDNSS lifetime ends: the record drops the server.
+[[test]]
+fn test_rdnss_server_expires_with_its_lifetime() -> i32
+    let svc = bound_v6()
+    drv_ra(30)
+    svc.service(V6_AT)
+    assert sample().addr.dns6_count == 1, "refreshed"
+    assert svc.deadline(V6_AT) <= 30000, "the park wakes for the lifetime"
+    svc.service(V6_AT + 30000)
+    assert sample().addr.dns6_count == 0, "expired"
+    0
+
+# Link down forgets the IPv6 configuration with the lease.
+[[test]]
+fn test_link_down_clears_the_ipv6_configuration() -> i32
+    let svc = bound_v6()
+    svc.set_link(link_info(0), V6_AT)
+    let rec = sample().addr
+    assert rec.dns6_count == 0, "no RDNSS server"
+    assert svc.v6_global.is_none(), "no global address"
+    assert svc.slaac.len() == 0, "no link-local address"
+    0
+
+# /sys/net/eth0/addr6 lists the usable IPv6 addresses, dns6 the RDNSS
+# servers, one per line in RFC 5952 form.
+[[test]]
+fn test_sys_net_lists_ipv6_addresses_and_dns() -> i32
+    let svc = bound_v6()
+    let out = sys_out()
+    let text: StrView = match svc.sys_get("/sys/net/eth0/addr6", out, V6_AT)
+        SysLookup.File(n) => out.slice(0, n).as_strview()
+        _ => return 1
+    assert text.starts_with("fe80::"), "the link-local address first"
+    assert text.contains("\nfec0::"), "then the global address"
+    let out2 = sys_out()
+    assert is_file(svc.sys_get("/sys/net/eth0/dns6", out2, V6_AT), "fec0::3\n"), "the RDNSS server"
+    0
+
+# ---------------------------------------------------------------------------
 # IPv6 UDP: the ethertype, the extension chain, the pseudo-header checksum
 # and the family-neutral peer address.
 # ---------------------------------------------------------------------------
 
+# The global address SLAAC formed from bound_v6()'s advertisement.
 fn our_v6() -> Ipv6Addr
-    Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 0x15])
+    match g_svc.v6_global
+        Some(a) => a
+        None => Ipv6Addr.from_segments([0; 8])
 
 fn peer_v6() -> Ipv6Addr
     Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 3])
@@ -2207,16 +2508,16 @@ fn drv_udp6(src_port: u16, dst_port: u16, body: [u8]) -> bool
 
 [[test]]
 fn test_udp_v6_datagram_is_delivered() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     app_attach(svc)
     app_bind(1, 9999)
-    svc.service(1)
+    svc.service(V6_AT + 1)
     if not app_event() or not ev_is(EV_BOUND, 1, 0)
         return 1
     svc.take_notify()
     if not drv_udp6(4000, 9999, "hello")
         return 2
-    svc.service(2)
+    svc.service(V6_AT + 2)
     if not app_event()
         return 3
     if not ev_is(EV_DATAGRAM, 0, 0) or g_evd.handle != 1 or g_evd.port != 4000 or g_evd.length != 5
@@ -2233,10 +2534,10 @@ fn test_udp_v6_datagram_is_delivered() -> i32
 
 [[test]]
 fn test_ipv6_extension_header_is_dispatched() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     app_attach(svc)
     app_bind(1, 9999)
-    svc.service(1)
+    svc.service(V6_AT + 1)
     if not app_event() or not ev_is(EV_BOUND, 1, 0)
         return 1
     svc.take_notify()
@@ -2264,7 +2565,7 @@ fn test_ipv6_extension_header_is_dispatched() -> i32
     let n = udp_at + UDP_HEADER_LEN + 3
     if not drv_publish(f[0..n])
         return 5
-    svc.service(2)
+    svc.service(V6_AT + 2)
     if not app_event()
         return 6
     if not ev_is(EV_DATAGRAM, 0, 0) or g_evd.handle != 1 or g_evd.port != 4000 or g_evd.length != 3
@@ -2275,10 +2576,10 @@ fn test_ipv6_extension_header_is_dispatched() -> i32
 
 [[test]]
 fn test_send_to_v6_builds_ipv6_udp() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     app_attach(svc)
     app_bind(1, 5000)
-    svc.service(1)
+    svc.service(V6_AT + 1)
     if not app_event() or not ev_is(EV_BOUND, 1, 0)
         return 1
     drv_take_all()
@@ -2286,14 +2587,14 @@ fn test_send_to_v6_builds_ipv6_udp() -> i32
     let peer = app_addr_v6(peer_v6().to_bytes(), 0)
     if not app_req(APP_SEND_TO, 0, 1, 7000, peer, body)
         return 2
-    svc.service(2)
+    svc.service(V6_AT + 2)
     let n = drv_take()
     if n == 0
         return 3
     let g = got()
     if be16_get(g, 12) != 0x86DD
         return 4
-    # Sent from fec0::15 to fec0::3, next header UDP.
+    # Sent from our SLAAC address to fec0::3, next header UDP.
     match ipv6_chain(g[ETH_PAYLOAD_OFF..n])
         Ok(pkt) =>
             let sb: [16]u8 = pkt.src.to_bytes()
@@ -2384,13 +2685,13 @@ fn drv_echo_request_v6(id: u16, seq: u16, data: [u8]) -> bool
 # is what a QEMU user network needs before it can deliver the echo reply.
 [[test]]
 fn test_ping_v6_solicits_an_unresolved_peer_first() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     app_attach(svc)
     let ours = our_v6()
     let peer = peer_v6()
     let group: Ipv6Addr = solicited_node(@peer)
     app_ping_v6(1, 7, "stamp123")
-    svc.service(100)
+    svc.service(V6_AT + 100)
     let n = drv_take()
     if n == 0
         return 1
@@ -2444,12 +2745,12 @@ fn test_ping_v6_solicits_an_unresolved_peer_first() -> i32
 # the `match` into return codes.
 [[test]]
 fn test_ping_v6_sends_echo_request_and_reports_the_reply() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     app_attach(svc)
     let ours = our_v6()
     let peer = peer_v6()
     app_ping_v6(1, 7, "stamp123")
-    svc.service(100)
+    svc.service(V6_AT + 100)
     # The unresolved peer is solicited first; the echo follows it.
     if drv_take() == 0
         return 23
@@ -2479,11 +2780,11 @@ fn test_ping_v6_sends_echo_request_and_reports_the_reply() -> i32
                         _ => return 8
                 Err(_) => return 9
         _ => return 10
-    if svc.deadline(100) != PING_DEADLINE_MS
+    if svc.deadline(V6_AT + 100) != PING_DEADLINE_MS
         return 11
     if not drv_echo_reply_v6(ECHO_ID, 7, "stamp123")
         return 12
-    svc.service(200)
+    svc.service(V6_AT + 200)
     if not app_event()
         return 13
     if not ev_is(EV_PING_REPLY, 1, 0)
@@ -2515,44 +2816,44 @@ fn test_ping_v6_sends_echo_request_and_reports_the_reply() -> i32
 
 [[test]]
 fn test_ping_v6_deadline_is_one_eio() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     app_attach(svc)
     app_ping_v6(1, 7, "stamp123")
-    svc.service(100)
+    svc.service(V6_AT + 100)
     if drv_take() == 0
         return 1
     if app_event()
         return 2
-    svc.service(100 + PING_DEADLINE_MS - 1)
+    svc.service(V6_AT + 100 + PING_DEADLINE_MS - 1)
     if app_event()
         return 3
-    svc.service(100 + PING_DEADLINE_MS)
+    svc.service(V6_AT + 100 + PING_DEADLINE_MS)
     if not app_event() or not ev_is(EV_ERROR, 1, -5) or app_event()
         return 4
     0
 
 [[test]]
 fn test_ping_v6_reply_for_another_sequence_is_dropped() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     app_attach(svc)
     app_ping_v6(1, 7, "stamp123")
-    svc.service(100)
+    svc.service(V6_AT + 100)
     drv_take_all()
     drv_echo_reply_v6(ECHO_ID, 6, "stamp123")
-    svc.service(200)
+    svc.service(V6_AT + 200)
     if app_event()
         return 1
     0
 
 [[test]]
 fn test_inbound_icmpv6_echo_request_is_answered() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     drv_take_all()
     let ours = our_v6()
     let peer = peer_v6()
     if not drv_echo_request_v6(0x77, 3, "pong")
         return 1
-    svc.service(10)
+    svc.service(V6_AT + 10)
     let n = drv_take()
     if n == 0
         return 2
@@ -2651,11 +2952,11 @@ fn got_advertisement(n: i64, dst: Ipv6Addr, dst_mac: MacAddr, solicited: bool) -
 # neighbour that has not already learned our MAC cannot reach us.
 [[test]]
 fn test_neighbor_solicitation_for_our_address_is_advertised() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     drv_take_all()
     if not drv_neighbor_solicitation(peer_v6(), our_v6())
         return 100
-    svc.service(10)
+    svc.service(V6_AT + 10)
     let n = drv_take()
     if n == 0
         return 101
@@ -2666,11 +2967,11 @@ fn test_neighbor_solicitation_for_our_address_is_advertised() -> i32
 # not marked solicited (RFC 4861 section 7.2.4).
 [[test]]
 fn test_dad_solicitation_for_our_address_is_advertised_to_all_nodes() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     drv_take_all()
     if not drv_neighbor_solicitation(Ipv6Addr.from_segments([0; 8]), our_v6())
         return 100
-    svc.service(10)
+    svc.service(V6_AT + 10)
     let n = drv_take()
     if n == 0
         return 101
@@ -2682,12 +2983,12 @@ fn test_dad_solicitation_for_our_address_is_advertised_to_all_nodes() -> i32
 # A solicitation for someone else's address goes unanswered.
 [[test]]
 fn test_neighbor_solicitation_for_another_address_is_not_answered() -> i32
-    let svc = bound(0)
+    let svc = bound_v6()
     drv_take_all()
     let other = Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 0x99])
     if not drv_neighbor_solicitation(peer_v6(), other)
         return 1
-    svc.service(10)
+    svc.service(V6_AT + 10)
     if drv_take() != 0
         return 2
     0
