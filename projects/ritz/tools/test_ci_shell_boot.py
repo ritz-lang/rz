@@ -201,6 +201,10 @@ REPLIES = {
     "ls ..": "bin  etc\n",
     "cd nowhere": "cd: nowhere: cannot change directory\n",
     "echo after-cat": "after-cat\n",
+    # A background sleep's job notice names its pid, and the kernel keeps its
+    # argv: cmdline_session reads it back, NUL-separated.
+    "sleep 5 &": "[1] 51\n",
+    "cat /sys/proc/51/cmdline": "sleep\x005\n",
     # The coreutils staged by AGAST #5469, exercised by SESSION on a real
     # boot. Only the reads have a checked answer; the writes, cp and rm pass
     # on the absence of an error, so they need no reply (a wrong one would

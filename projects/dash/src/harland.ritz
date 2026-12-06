@@ -1,7 +1,9 @@
 # harland: dash on the serial console, from /sys and the network records.
 import ritzlib.fs { DirIter, dir_open, path_join, read_file }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
 import ritzlib.io
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.sort { sort }
 import ritzlib.string { String, string_from_i64, string_new }
@@ -13,8 +15,10 @@ import libnet.records { net_addr, net_info }
 import lib.app
 import lib.console
 import lib.console_screen
+import lib.counters
 import lib.grid
 import lib.monitor
+import lib.sysnet
 
 const STDIN: i32 = 0
 const STDOUT: i32 = 1
@@ -23,18 +27,45 @@ const STDOUT: i32 = 1
 const LINK_UP: u8 = 1
 
 # The console's screens: a fresh /sys snapshot each refresh. It cannot fail:
-# a file that cannot be read draws as empty.
+# a file that cannot be read draws as empty. Holds the last /sys/net read and
+# when it was taken, which the next one's rates are measured from.
 struct ConsoleMonitor
-    unused: u8
+    links: Vec<LinkCounters>
+    read_at: Instant
+
+impl ConsoleMonitor
+    # A monitor whose first interval starts now.
+    fn new() -> ConsoleMonitor
+        ConsoleMonitor { links: links_now(), read_at: Instant.now() }
 
 impl Monitor for ConsoleMonitor
+    # No interval has passed: every rate is 0.
     fn opening(self: @ConsoleMonitor, size: Size) -> Frame
-        let view = take_snapshot()
+        var view = take_snapshot()
+        match read_links(SYS_NET)
+            Some(next) => view.set_network(@self.links, @next, 0)
+            None => pass
         render_console(@view, size)
 
     fn next_frame(self: @&ConsoleMonitor, size: Size) -> Result<Frame, SampleError>
-        let view = take_snapshot()
+        var view = take_snapshot()
+        let now = Instant.now()
+        let ms = match now.duration_since(self.read_at)
+            Some(took) => took.as_millis()
+            None => 0
+        match read_links(SYS_NET)
+            Some(next) =>
+                view.set_network(@self.links, @next, ms)
+                self.links = next
+            None => self.links = vec_new<LinkCounters>()
+        self.read_at = now
         Ok(render_console(@view, size))
+
+# /sys/net's interfaces now, or none without it.
+fn links_now() -> Vec<LinkCounters>
+    match read_links(SYS_NET)
+        Some(links) => links
+        None => vec_new<LinkCounters>()
 
 # The file's text, or empty when it cannot be read.
 fn read_text(path: StrView) -> String
@@ -44,10 +75,18 @@ fn read_text(path: StrView) -> String
 
 # `/sys/<dir>/<id>/<leaf>`'s text.
 fn node_text(dir: StrView, id: i64, leaf: StrView) -> String
+    match node_file(dir, id, leaf)
+        Some(text) => text
+        None => string_new()
+
+# `/sys/<dir>/<id>/<leaf>`'s text, or None when it cannot be read.
+fn node_file(dir: StrView, id: i64, leaf: StrView) -> Option<String>
     let num = string_from_i64(id)
     let child = path_join(dir, num.as_view())
     let path = path_join(child.as_view(), leaf)
-    read_text(path.as_view())
+    match read_file(path.as_view())
+        Ok(text) => Some(text)
+        Err(_) => None
 
 # The numeric directory names under `path`, ascending.
 fn dir_ids(path: StrView) -> Vec<i64>
@@ -96,12 +135,17 @@ fn take_snapshot() -> ConsoleView
     for i in 0..procs.len()
         let pid_text = node_text("/sys/proc", procs[i], "pid")
         let name_text = node_text("/sys/proc", procs[i], "name")
-        view.add_proc(pid_text.as_view(), name_text.as_view())
+        let state_text = node_text("/sys/proc", procs[i], "state")
+        let cmdline = node_file("/sys/proc", procs[i], "cmdline")
+        let args: Option<StrView> = match cmdline
+            Some(text) => Some(text.as_view())
+            None => None
+        view.add_proc(pid_text.as_view(), name_text.as_view(), state_text.as_view(), args)
     view.link = link_state()
     view
 
 pub fn main() -> i32
-    var monitor = ConsoleMonitor { unused: 0 }
+    var monitor = ConsoleMonitor.new()
     match run_dash(@&monitor, STDIN, STDOUT)
         Ok(_) => 0
         Err(err) =>

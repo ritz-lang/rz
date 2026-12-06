@@ -18,7 +18,8 @@ so the guest reads BASE.in and writes BASE.out, and `rdb --pipe BASE`
 opens them the other way round. The two FIFOs are made when missing.
 Unset, QEMU_ARGV is exactly as above.
 
-After SESSION, tty_session() checks that the console is a terminal (#4254):
+After SESSION, cmdline_session() checks that a background `sleep 5`'s
+/sys/proc/<pid>/cmdline reads `sleep`, NUL, `5`, and tty_session() checks that the console is a terminal (#4254):
 rubout in rzsh's editor and in the kernel's cooked mode, Ctrl-C on a program
 blocked in read(0) and on one computing in a loop (`spin`), `$?` = 130 after
 each, and Ctrl-C at the prompt leaving rzsh alive. paste_session() pastes
@@ -881,6 +882,29 @@ def paste_session(con: "Console", timeout: float) -> int:
     return fails
 
 
+JOB_NOTICE = re.compile(rb"\[\d+\] (\d+)")
+
+
+def cmdline_session(con: "Console", timeout: float) -> int:
+    """A process keeps its argv: `sleep 5 &` runs in the
+    background, its job notice names its pid, and /sys/proc/<pid>/cmdline
+    reads `sleep`, NUL, `5`. Returns the failures."""
+    con.type_line("sleep 5 &")
+    out = con.expect(PROMPT, timeout)
+    job = JOB_NOTICE.search(out or b"")
+    if _ok(job is not None, "`sleep 5 &`: prints its job notice", out):
+        return 1
+    cat = f"cat /sys/proc/{job.group(1).decode()}/cmdline"
+    con.type_line(cat)
+    out = con.expect(PROMPT, timeout)
+    fails = _ok(out is not None and b"sleep\x005\n" in out.replace(b"\r", b""),
+                f"`{cat}`: the cmdline is `sleep`, NUL, `5`", out)
+    con.type_line("wait")
+    if con.expect(PROMPT, timeout) is None:
+        fails += _ok(False, "`wait`: reaps the background sleep")
+    return fails
+
+
 def rdb_serial(base: str | None) -> list[str]:
     """COM2 on the FIFOs BASE.in (to the guest) and BASE.out (from it), made
     here when missing; nothing when base is unset or empty (RDB_PIPE)."""
@@ -968,6 +992,8 @@ def main(argv: list[str]) -> int:
                     else:
                         print(f"FAIL: `{cmd}`: {what}; got {lines!r}")
                         rc = 1
+                if cmdline_session(con, timeout):
+                    rc = 1
                 if tty_session(con, timeout):
                     rc = 1
                 if paste_session(con, timeout):

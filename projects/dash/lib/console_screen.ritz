@@ -1,7 +1,10 @@
-# console_screen: one Harland screen of a ConsoleView. The network block
-# stays on the grid, under the process table, down to the 80 by 24 serial
-# fallback.
-import ritzlib.string { String, string_from }
+# console_screen: one Harland screen of a ConsoleView. The process table is
+# Harland's own (PID, STATE, COMMAND), sized to what it shows. The network
+# block stays on the grid, under the process table, down to the 80 by 24
+# serial fallback.
+import ritzlib.gvec { Vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
 
 import lib.console
 import lib.grid
@@ -20,11 +23,13 @@ pub fn render_console(view: @ConsoleView, size: Size) -> Frame
             break
         draw_cpu_state(@&frame, row, cols, @view.cpus[i])
     let header = 2 + view.cpus.len()
-    let net_at = network_row(header, body, link_rows(@view.link))
+    let lease_rows = link_rows(@view.link)
+    let net_at = network_row(header, body, lease_rows + interface_rows(view))
     draw_procs(@&frame, view, cols, header, net_at)
     if net_at < body
         frame.put_text(net_at, 0, "network", cols, bold_pen(C_TITLE))
         draw_link(@&frame, @view.link, net_at + 1, body)
+        draw_interfaces(@&frame, view, net_at + lease_rows, body)
     frame
 
 # Where the network block starts: as low as its rows allow, but not above
@@ -39,7 +44,16 @@ fn network_row(header: i64, body: i64, net_rows: i64) -> i64
         at = body
     at
 
-# Rows the network block takes, its heading included.
+# Rows each interface takes: its name and drops, receive, transmit.
+const ROWS_PER_INTERFACE: i64 = 3
+
+# Rows the interfaces under the link take: one saying there are none.
+fn interface_rows(view: @ConsoleView) -> i64
+    match view.net
+        Some(rows) => if rows.len() == 0 then 1 else rows.len() * ROWS_PER_INTERFACE
+        None => 1
+
+# Rows the link's part of the network block takes, its heading included.
 fn link_rows(link: @LinkState) -> i64
     match link.lease
         Some(_) => 4
@@ -55,14 +69,74 @@ fn draw_cpu_state(frame: @&Frame, row: i64, stop: i64, cpu: @CpuState)
 fn draw_procs(frame: @&Frame, view: @ConsoleView, stop: i64, header: i64, stop_row: i64)
     if header >= stop_row
         return
-    frame.put_text(header, PID_COL, "PID", stop, bold_pen(C_HEAD))
-    frame.put_text(header, COMMAND_COL, "COMMAND", stop, bold_pen(C_HEAD))
+    let cols = proc_columns(@view.procs)
+    put_right(frame, header, cols.pid_digits, "PID", bold_pen(C_HEAD))
+    frame.put_text(header, cols.state_col, "STATE", stop, bold_pen(C_HEAD))
+    frame.put_text(header, cols.command_col, "COMMAND", stop, bold_pen(C_HEAD))
     let shown = table_rows(@view.procs, stop_row - header - 1)
     for k in 0..shown.len()
         let row = header + 1 + k
         let proc = @view.procs[shown[k]]
-        put_pid(frame, row, proc.pid, stop)
-        frame.put_text(row, COMMAND_COL, proc.name.as_view(), stop, pen(C_NAME))
+        var pid = string_new()
+        pid.push_i64(proc.pid)
+        put_right(frame, row, cols.pid_digits, pid.as_view(), pen(C_PID))
+        frame.put_text(row, cols.state_col, proc.state.as_view(), cols.command_col - 1, pen(C_DIM))
+        put_clipped(frame, row, cols.command_col, proc.command.as_view(), stop, pen(C_NAME))
+
+# `text` ending just before column `end`.
+fn put_right(frame: @&Frame, row: i64, end: i64, text: StrView, ink: Pen)
+    let col = if end > text.len then end - text.len else 0
+    frame.put_text(row, col, text, end, ink)
+
+# Each interface from `row0`, or "no network" when there is no /sys/net,
+# while rows remain before `stop_row`.
+fn draw_interfaces(frame: @&Frame, view: @ConsoleView, row0: i64, stop_row: i64)
+    let stop = frame.cols()
+    match view.net
+        None =>
+            if row0 < stop_row
+                frame.put_text(row0, 0, "no network", stop, pen(C_HIGH))
+        Some(rows) =>
+            if rows.len() == 0 and row0 < stop_row
+                frame.put_text(row0, 0, "no interfaces", stop, pen(C_DIM))
+            var row = row0
+            for i in 0..rows.len()
+                if row + ROWS_PER_INTERFACE > stop_row
+                    return
+                draw_interface(frame, @rows[i], row)
+                row += ROWS_PER_INTERFACE
+
+# "eth0  drops 0", then its receive and transmit lines.
+fn draw_interface(frame: @&Frame, net: @NetRow, row: i64)
+    let stop = frame.cols()
+    let after = frame.put_text(row, 0, net.name.as_view(), stop, bold_pen(C_MEM))
+    var drops = string_from("  drops ")
+    drops.push_i64(net.drops)
+    frame.put_text(row, after, drops.as_view(), stop, pen(if net.drops > 0 then C_HIGH else C_DIM))
+    let rate = @net.rate
+    let total = @net.total
+    let rx = rate_line("rx", rate.rx_bytes, rate.rx_packets, total.rx_bytes, total.rx_packets)
+    frame.put_text(row + 1, 0, rx.as_view(), stop, pen(C_LOW))
+    let tx = rate_line("tx", rate.tx_bytes, rate.tx_packets, total.tx_bytes, total.tx_packets)
+    frame.put_text(row + 2, 0, tx.as_view(), stop, pen(C_TX))
+
+# "  rx 12K/s 40pk/s  total 3M 2100pk": the direction, the rates, then the
+# lifetime totals.
+fn rate_line(
+    label: StrView, bytes: i64, packets: i64, total_bytes: i64, total_packets: i64
+) -> String
+    var text = string_from("  ")
+    text.push_str(label)
+    text.push(' ')
+    push_size(@&text, bytes)
+    text.push_str("/s ")
+    text.push_i64(packets)
+    text.push_str("pk/s  total ")
+    push_size(@&text, total_bytes)
+    text.push(' ')
+    text.push_i64(total_packets)
+    text.push_str("pk")
+    text
 
 # "not up" without a lease; otherwise the link state, its MTU and the address.
 fn draw_link(frame: @&Frame, link: @LinkState, row0: i64, stop_row: i64)

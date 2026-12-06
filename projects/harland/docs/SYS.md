@@ -22,13 +22,14 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys` | Dir | Dir | the kernel view's root |
 | `/sys/klog` | File | Klog | the whole kernel log ring, oldest first (dmesg) |
 | `/sys/proc` | Dir | Dir | one directory per live process, named by pid |
-| `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state, cwd, cpu |
+| `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state, cwd, cpu, cmdline |
 | `/sys/proc/<pid>/name` | File | ProcName | the process's name |
 | `/sys/proc/<pid>/pid` | File | ProcPid | the process's pid |
 | `/sys/proc/<pid>/ppid` | File | ProcPpid | the pid of its parent, 0 for init |
 | `/sys/proc/<pid>/state` | File | ProcState | NEW, RUNNING, BLOCKED or ZOMBIE |
 | `/sys/proc/<pid>/cwd` | File | ProcCwd | the process's working directory |
 | `/sys/proc/<pid>/cpu` | File | ProcCpu | the APIC ID of the CPU it last ran on |
+| `/sys/proc/<pid>/cmdline` | File | ProcCmdline | its arguments, NUL-separated; empty when spawned with none |
 | `/sys/cpu` | Dir | Dir | one directory per CPU, plus count |
 | `/sys/cpu/count` | File | CpuCount | the CPUs the MADT recorded |
 | `/sys/cpu/<n>` | Dir | Dir | a CPU's files: apic_id, started, busy_ns, idle_ns |
@@ -63,11 +64,16 @@ and this page name the same files, kinds, formats and one-line descriptions.
 
 `/sys/proc/<pid>/cwd` is the working directory `getcwd` returns for that
 process. `/sys/proc/<pid>/cpu` is the Local APIC ID of the CPU its last
-switch ran it on. `/sys/pci/<addr>/irq` is the function's interrupt line
-from config space (`0xff` when firmware assigned none); a device using MSI-X
-raises its own vectors instead. `/sys/irq/<n>/count` counts each delivery of
-IDT vector `n` at dispatch, so it moves on the timer vector (32) even with
-no driver involved.
+switch ran it on. `/sys/proc/<pid>/cmdline` is the argv it was spawned
+with, `argv[0]` included, each argument separated from the next by a NUL
+(`sleep 5` reads the bytes `sleep`, NUL, `5`, newline). The kernel keeps
+the first 256 bytes; a longer line keeps its first 253 and ends in `...`. A
+process the kernel started with no arguments (init, netd) has an empty
+cmdline: show its name. `/sys/pci/<addr>/irq` is the function's interrupt
+line from config space (`0xff` when firmware assigned none); a device using
+MSI-X raises its own vectors instead. `/sys/irq/<n>/count` counts each
+delivery of IDT vector `n` at dispatch, so it moves on the timer vector
+(32) even with no driver involved.
 
 `/sys/boot/cmdline` is the command line the loader handed the kernel
 (`boot_options.ritz`'s `boot_cmdline`), verbatim, so a value of just `\n`
