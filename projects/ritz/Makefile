@@ -432,16 +432,29 @@ build-all-ritz1: ritz1-bootstrap
 # package cannot drift out of the gate, and checks each one's own Makefile
 # pins ritz1 (what keeps it out of the `--all` sweeps).
 #
-# Budget (#5056): buddhafinger's suite is ~100 s cold (~10 s warm), plus
-# ~40 s of build on a cold compiler; the bootstrap job has the room.
+# Out of every `--all` sweep, a gating package is built here or nowhere, so
+# this is its `parity:` check (AGAST #5814): built under all three
+# compilers, tested under both self-hosted ones.  ritz0 alone was skipped,
+# and stayed red on main until a room's smoke tripped over it.
+#
+# Budget (#5056): buddhafinger's suite is ~100 s cold (~10 s warm) per
+# compiler, plus ~40 s of build on a cold ritz1 and ~50 s under ritz0; the
+# bootstrap job has the room.
 SELFHOSTED_MATRIX_PKGS := buddhafinger
+SELFHOSTED_MATRIX_BUILD := ritz0 ritz1_bootstrap ritz1
+SELFHOSTED_MATRIX_TEST := ritz1_bootstrap ritz1
 
 .PHONY: builder-matrix-suites
 builder-matrix-suites: ritz1-bootstrap
 	@set -e; for pkg in $(SELFHOSTED_MATRIX_PKGS); do \
-		echo "=== $$pkg: rz build + rz test (ritz1) ==="; \
-		(cd ../.. && ./rz build $$pkg --compiler ritz1 $(GATE_J)); \
-		(cd ../.. && ./rz test $$pkg --compiler ritz1 $(GATE_J)); \
+		for c in $(SELFHOSTED_MATRIX_BUILD); do \
+			echo "=== $$pkg: rz build ($$c) ==="; \
+			(cd ../.. && ./rz build $$pkg --compiler $$c $(GATE_J)); \
+		done; \
+		for c in $(SELFHOSTED_MATRIX_TEST); do \
+			echo "=== $$pkg: rz test ($$c) ==="; \
+			(cd ../.. && ./rz test $$pkg --compiler $$c $(GATE_J)); \
+		done; \
 	done
 
 # Build and test all examples (always runs). The walk starts in examples/:

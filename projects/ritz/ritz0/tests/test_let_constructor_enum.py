@@ -134,6 +134,18 @@ USED = {
                                 "match a", "    Some(v) =>", "        match b",
                                 "            Some(w) => v as i32 + w as i32",
                                 "            _ => 8", "    _ => 9"), 5),
+    # An Option of another payload, registered after the fn's own, is no
+    # slot for it: ritz0 built whichever Option came last (#5814).
+    "returned_beside_a_later_option": (
+        _P + "enum W\n    A\n" + "fn f(k: i32) -> Option<Pair>\n"
+        "    let o = Some(Pair { a: k, b: 3 })\n    o\n"
+        "fn w() -> Option<W>\n    Some(W.A)\n"
+        + _body("match f(2)", "    Some(v) => v.a + v.b", "    _ => 2"), 5),
+    "payload_beside_a_later_option": (
+        _P + "enum W\n    A\n" + "fn f(k: i32) -> i32\n"
+        "    let o = Some(Pair { a: k, b: 3 })\n    match o\n"
+        "        Some(v) => v.a + v.b\n        _ => 2\n"
+        "fn w() -> Option<W>\n    Some(W.A)\n" + _body("f(2)"), 5),
     "in_a_method": (
         "struct T\n    x: i32\nimpl T\n    fn m(self: *T) -> i32\n        let o = Some(self.x)\n"
         "        match o\n            Some(v) => v\n            _ => 2\n"
@@ -306,7 +318,9 @@ USERS.update({
 })
 
 ON_RITZ0 = sorted(BOUND) + ["i32_local", "passed_to_a_fn", "returned_as_the_fns_enum",
-                            "none_returned_as_the_fns_enum", "nested_some", "nested_ok"]
+                            "none_returned_as_the_fns_enum", "nested_some", "nested_ok",
+                            "returned_beside_a_later_option",
+                            "payload_beside_a_later_option"]
 
 
 def _ritz1(request, compiler, tmp_path, source):

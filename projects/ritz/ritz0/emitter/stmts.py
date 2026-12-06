@@ -162,14 +162,14 @@ class StmtEmitter:
             ty = self._ritz_type_to_llvm(stmt.type)
             self.ritz_types[stmt.name] = stmt.type  # Store Ritz type for signedness
         elif stmt.value:
-            # Infer from value - emit first to get LLVM type. A nested
-            # constructor names its enum, as the untyped let's (#3045).
-            nested_type = self._untyped_nested_ctor_type(stmt.value)
+            # Infer from value - emit first to get LLVM type. A builtin
+            # constructor builds the enum the untyped let's does.
+            ctor_type = self._untyped_ctor_type(stmt.value)
             val = self._emit_expr_with_expected_enum(
-                stmt.value, self._let_annotation_enum(nested_type))
+                stmt.value, self._let_annotation_enum(ctor_type))
             ty = val.type
             # Also infer Ritz type for Drop tracking
-            inferred_ritz_type = nested_type or self._infer_ritz_type(stmt.value, val)
+            inferred_ritz_type = ctor_type or self._infer_ritz_type(stmt.value, val)
             if inferred_ritz_type:
                 ritz_type = inferred_ritz_type
                 self.ritz_types[stmt.name] = ritz_type
@@ -275,7 +275,7 @@ class StmtEmitter:
         """Emit `let` binding, declared or inferred type (AGAST #1826)."""
         if self._emit_large_let_lit(stmt):
             return None
-        nested_type = None
+        ctor_type = None
         # LARB R49: a literal is not a `String`.
         if (stmt.type and isinstance(stmt.type, rast.NamedType)
             and stmt.type.name == 'String'
@@ -302,12 +302,13 @@ class StmtEmitter:
             # to its specialization and emit through the expected-enum
             # path, which also threads it into if / match / block tails.
             let_enum = self._let_annotation_enum(stmt.type)
-            # AGAST #3045: an untyped `let o = Some(Some(5))` has no
-            # annotation, so the nesting names the enum.
-            nested_type = (self._untyped_nested_ctor_type(stmt.value)
-                           if stmt.type is None else None)
-            if nested_type is not None:
-                let_enum = self._let_annotation_enum(nested_type)
+            # An untyped `let f = Some(Fail { .. })` has no annotation: the
+            # fn's return type or the payloads name the enum
+            # (_untyped_ctor_type).
+            ctor_type = (self._untyped_ctor_type(stmt.value)
+                         if stmt.type is None else None)
+            if ctor_type is not None:
+                let_enum = self._let_annotation_enum(ctor_type)
             saved_float = self._enter_float_tails(stmt.type, stmt.value)
             try:
                 val = self._emit_expr_with_expected_enum(stmt.value, let_enum)
@@ -335,7 +336,7 @@ class StmtEmitter:
             self._register_let_drop(stmt.name, val, stmt.type)
         else:
             # Infer Ritz type from expression for signedness tracking
-            inferred_ritz_type = nested_type or self._infer_ritz_type(stmt.value, val)
+            inferred_ritz_type = ctor_type or self._infer_ritz_type(stmt.value, val)
             self._forget_int_merge(val)
             self._bind_let(stmt.name, val, val.type)
             if inferred_ritz_type:

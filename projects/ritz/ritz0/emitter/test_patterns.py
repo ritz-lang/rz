@@ -30,7 +30,7 @@ PATTERN_METHODS = (
     "_emit_match",
     "_bare_ctor_type",
     "_builtin_ctor_parts",
-    "_untyped_nested_ctor_type",
+    "_untyped_ctor_type",
     "_emit_bare_ctor_scrutinee",
     "_require_covered",
     "_require_reachable",
