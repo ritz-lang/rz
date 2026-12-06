@@ -1,0 +1,231 @@
+# test/test_wav.ritz - the WAV decoder against fixtures whose samples follow
+# from the RIFF/WAVE layout (tools/make_fixtures.py): every encoding and
+# width, both `fmt ` layouts, padding and skipped chunks, a cut-off file, and
+# each way a header can be wrong.
+
+import ritzlib.endian { endian_read_u16_le }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import audio.decoder { AudioFormat, Decoder, DecodeError }
+import audio.sample { SampleEncoding }
+import audio.wav { WavDecoder }
+import test.support.fixture { fixture, fixture_file }
+
+const READ_BUFFER: i64 = 64
+
+
+# The `.s16` fixture's samples.
+fn expected_samples(file: [u8]) -> Vec<i16>
+    var out: Vec<i16> = vec_zeroed<i16>(file.len / 2)
+    for i in 0..out.len()
+        out.set(i, endian_read_u16_le(file, i * 2) as i16)
+    out
+
+
+# Decodes `<name>.wav`, reading in buffers of `chunk` samples, and checks
+# its rate, channels and samples against `<name>.s16`.
+[[test_helper]]
+fn decodes_to_expected(name: StrView, rate: i64, channels: i64, chunk: i64)
+    let wav: String = fixture_file(name, ".wav")
+    let want_file: String = fixture_file(name, ".s16")
+    let want: Vec<i16> = expected_samples(want_file.as_view().as_bytes())
+    var dec: WavDecoder = match WavDecoder.new(wav.as_view().as_bytes())
+        Ok(d) => d
+        Err(_) =>
+            assert false, "the fixture decodes"
+            return
+    let info: AudioFormat = dec.format()
+    assert info.rate == rate, "rate"
+    assert info.channels == channels, "channels"
+    assert info.frames * channels == want.len(), "length in frames"
+    var buf: [64]i16 = [0; 64]
+    let window: [i16] = @buf
+    var got: i64 = 0
+    loop
+        let n: i64 = match dec.read(window[0..chunk])
+            Ok(n) => n
+            Err(_) =>
+                assert false, "a read with room for a frame succeeds"
+                return
+        if n == 0
+            break
+        assert n % channels == 0, "whole frames"
+        for i in 0..n
+            assert buf[i] == want[got + i], "sample matches"
+        got += n
+    assert got == want.len(), "every sample read"
+
+
+[[test]]
+fn test_wav_decodes_every_pcm_width() -> i32
+    decodes_to_expected("pcm8_mono", 8000, 1, READ_BUFFER)
+    decodes_to_expected("pcm16_mono", 44100, 1, READ_BUFFER)
+    decodes_to_expected("pcm16_stereo", 48000, 2, READ_BUFFER)
+    decodes_to_expected("pcm24_stereo", 96000, 2, READ_BUFFER)
+    decodes_to_expected("pcm32_mono", 22050, 1, READ_BUFFER)
+    0
+
+
+[[test]]
+fn test_wav_decodes_float32() -> i32
+    decodes_to_expected("float32_stereo", 44100, 2, READ_BUFFER)
+    0
+
+
+[[test]]
+fn test_wav_decodes_extensible() -> i32
+    decodes_to_expected("ext_pcm24_stereo", 48000, 2, READ_BUFFER)
+    decodes_to_expected("ext_float32_mono", 32000, 1, READ_BUFFER)
+    decodes_to_expected("ext_pcm20in24_mono", 44100, 1, READ_BUFFER)
+    0
+
+
+[[test]]
+fn test_wav_skips_padded_and_list_chunks() -> i32
+    decodes_to_expected("odd_chunks", 11025, 1, READ_BUFFER)
+    decodes_to_expected("odd_data", 8000, 1, READ_BUFFER)
+    decodes_to_expected("data_first", 44100, 2, READ_BUFFER)
+    0
+
+
+[[test]]
+fn test_wav_reads_whole_frames_of_a_cut_data_chunk() -> i32
+    decodes_to_expected("cut_data", 44100, 2, READ_BUFFER)
+    0
+
+
+[[test]]
+fn test_wav_reads_in_small_buffers() -> i32
+    decodes_to_expected("pcm16_stereo", 48000, 2, 3)
+    decodes_to_expected("pcm24_stereo", 96000, 2, 2)
+    decodes_to_expected("pcm8_mono", 8000, 1, 1)
+    0
+
+
+[[test]]
+fn test_wav_format_names_the_source_encoding() -> i32
+    let wav: String = fixture("pcm24_stereo.wav")
+    match WavDecoder.new(wav.as_view().as_bytes())
+        Ok(dec) =>
+            match dec.format().encoding
+                Signed24 => pass
+                Unsigned8 | Signed16 | Signed32 | Float32 =>
+                    assert false, "a 24-bit file says so"
+        Err(_) =>
+            assert false, "the fixture decodes"
+    0
+
+
+[[test]]
+fn test_wav_seek_moves_the_read_position() -> i32
+    let wav: String = fixture("pcm16_stereo.wav")
+    var dec: WavDecoder = match WavDecoder.new(wav.as_view().as_bytes())
+        Ok(d) => d
+        Err(_) =>
+            assert false, "the fixture decodes"
+            return 1
+    var buf: [2]i16 = [0; 2]
+    match dec.seek(3)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "frame 3 of 4 is in range"
+    match dec.read(@buf)
+        Ok(n) =>
+            assert n == 2, "one stereo frame"
+            assert buf[0] == -4321, "frame 3 left"
+            assert buf[1] == 7, "frame 3 right"
+        Err(_) =>
+            assert false, "reads"
+    match dec.read(@buf)
+        Ok(n) =>
+            assert n == 0, "the end"
+        Err(_) =>
+            assert false, "the end is Ok(0)"
+    match dec.seek(4)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the end is a valid position"
+    match dec.seek(0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "frame 0"
+    match dec.read(@buf)
+        Ok(n) =>
+            assert n == 2, "one stereo frame"
+            assert buf[0] == 0, "frame 0 left"
+            assert buf[1] == 1, "frame 0 right"
+        Err(_) =>
+            assert false, "reads"
+    refuses_seek(@&dec, 5)
+    refuses_seek(@&dec, -1)
+    0
+
+
+[[test_helper]]
+fn refuses_seek(dec: @&WavDecoder, frame: i64)
+    match dec.seek(frame)
+        Ok(_) =>
+            assert false, "a seek past the end is refused"
+        Err(e) =>
+            let want: String = DecodeError.SeekPastEnd(frame).describe()
+            assert e.describe().eq_string(@want), "SeekPastEnd names the frame"
+
+
+[[test]]
+fn test_wav_read_refuses_a_buffer_under_one_frame() -> i32
+    let wav: String = fixture("pcm16_stereo.wav")
+    var dec: WavDecoder = match WavDecoder.new(wav.as_view().as_bytes())
+        Ok(d) => d
+        Err(_) =>
+            assert false, "the fixture decodes"
+            return 1
+    var buf: [1]i16 = [0; 1]
+    match dec.read(@buf)
+        Ok(_) =>
+            assert false, "one sample is not a stereo frame"
+        Err(e) =>
+            let want: StrView = "a buffer of 1 samples holds no whole frame"
+            assert e.describe().eq(want), "BufferTooSmall(1)"
+    0
+
+
+# Decoding `name` fails with the error whose description is `want`.
+[[test_helper]]
+fn refuses(name: StrView, want: StrView)
+    let wav: String = fixture(name)
+    match WavDecoder.new(wav.as_view().as_bytes())
+        Ok(_) =>
+            assert false, "a malformed file is refused"
+        Err(e) =>
+            assert e.describe().as_view().eq(want), "the error names what is wrong"
+
+
+[[test]]
+fn test_wav_refuses_bad_headers() -> i32
+    refuses("bad_not_riff.wav", "not a RIFF file")
+    refuses("bad_not_wave.wav", "a RIFF file but not WAVE")
+    refuses("bad_short.wav", "the file ends inside a chunk")
+    refuses("bad_chunk_len.wav", "the file ends inside a chunk")
+    refuses("bad_cut_data_first.wav", "the file ends inside a chunk")
+    refuses("bad_no_fmt.wav", "no `fmt ` chunk")
+    refuses("bad_no_data.wav", "no `data` chunk")
+    0
+
+
+[[test]]
+fn test_wav_refuses_bad_formats() -> i32
+    refuses("bad_fmt_short.wav", "the `fmt ` chunk contradicts itself")
+    refuses("bad_block_align.wav", "the `fmt ` chunk contradicts itself")
+    refuses("bad_ext_valid_bits.wav", "the `fmt ` chunk contradicts itself")
+    refuses("bad_tag.wav", "format tag 2 is not PCM or IEEE float")
+    refuses("bad_ext_guid.wav", "format tag 65534 is not PCM or IEEE float")
+    refuses("bad_bits.wav", "12-bit samples are not supported")
+    refuses("bad_float_bits.wav", "16-bit samples are not supported")
+    refuses("bad_channels.wav", "3 channels: only mono and stereo")
+    refuses("bad_zero_channels.wav", "0 channels: only mono and stereo")
+    refuses("bad_rate.wav", "a rate of 0 Hz is not supported")
+    refuses("bad_rate_low.wav", "a rate of 999 Hz is not supported")
+    refuses("bad_rate_high.wav", "a rate of 768001 Hz is not supported")
+    0

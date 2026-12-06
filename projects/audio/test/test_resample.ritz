@@ -1,0 +1,258 @@
+# test/test_resample.ritz - the resampler against what a tone must do: keep
+# its frequency (zero crossings) and level (within 0.1 dB) across a rate
+# change, pass a stream at 48 kHz through unchanged, reject what the output
+# cannot carry, and give the same frames however the input is split.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.math.bits { sqrt }
+import ritzlib.math.exp { log10 }
+import ritzlib.math.trig { sin }
+import ritzlib.strview { StrView }
+
+import audio.decoder { MAX_RATE, MIN_RATE }
+import audio.resample { OUTPUT_RATE, Resampler }
+
+const PI: f64 = 3.14159265358979323846
+const TONE_HZ: f64 = 1000.0
+const TONE_LEVEL: f64 = 16384.0          # half of full scale: no clipping on overshoot
+const TONE_PHASE: f64 = 0.3              # keeps every sample off an exact zero
+# Output frames per period of the tone, and the steady stretch measured:
+# whole periods, clear of the filter's run-in and run-out at either end.
+const OUT_PERIOD: i64 = 48
+const STEADY_FROM: i64 = 96
+const STEADY_PERIODS: i64 = 990
+const MAX_LEVEL_ERROR_DB: f64 = 0.1
+# A tone above the output's Nyquist frequency must come out below this.
+const MAX_ALIAS_DB: f64 = -60.0
+# How far, in s16 steps, an output may stray from the ideal tone: the
+# input's own rounding plus the kernel's pass-band ripple.
+const MAX_TRACKING_ERROR: f64 = 3.0
+
+
+# `frames` of a sine at `hz` and `level`, sampled at `rate`, in `channels`
+# identical channels.
+fn tone(rate: i64, frames: i64, channels: i64, hz: f64, level: f64) -> Vec<i16>
+    var out: Vec<i16> = vec_zeroed<i16>(frames * channels)
+    for f in 0..frames
+        let t: f64 = (f as f64) / (rate as f64)
+        let v: f64 = level * sin(2.0 * PI * hz * t + TONE_PHASE)
+        for c in 0..channels
+            out.set(f * channels + c, v as i16)
+    out
+
+
+# `input` at `rate` in `channels`, resampled in one push and finished.
+[[test_helper]]
+fn resampled(rate: i64, channels: i64, input: [i16]) -> Vec<i16>
+    var out: Vec<i16> = vec_new<i16>()
+    var r: Resampler = match Resampler.new(rate, channels)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the rate is supported"
+            return out
+    match r.push(input, @&out)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the push succeeds"
+    match r.finish(@&out)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the finish succeeds"
+    out
+
+
+# Sign changes of the left channel of stereo `samples`.
+fn zero_crossings(samples: @Vec<i16>) -> i64
+    var n: i64 = 0
+    for f in 1..(samples.len() / 2)
+        let before: bool = samples[(f - 1) * 2] < 0
+        let now: bool = samples[f * 2] < 0
+        if before != now
+            n += 1
+    n
+
+
+# The RMS of the left channel over the steady stretch.
+fn steady_rms(samples: @Vec<i16>) -> f64
+    var sum: f64 = 0.0
+    let frames: i64 = STEADY_PERIODS * OUT_PERIOD
+    for f in STEADY_FROM..(STEADY_FROM + frames)
+        let v: f64 = samples[f * 2] as f64
+        sum += v * v
+    sqrt(sum / (frames as f64))
+
+
+fn db(ratio: f64) -> f64
+    20.0 * log10(ratio)
+
+
+# A one-second 1 kHz tone at `rate` comes out as one second at 48 kHz with
+# 2000 zero crossings and the tone's level within 0.1 dB, on both channels.
+[[test_helper]]
+fn keeps_the_tone(rate: i64, channels: i64)
+    let input: Vec<i16> = tone(rate, rate, channels, TONE_HZ, TONE_LEVEL)
+    let out: Vec<i16> = resampled(rate, channels, input[0..input.len()])
+    assert out.len() == OUTPUT_RATE * 2, "one second of stereo"
+    let crossings: i64 = zero_crossings(@out)
+    assert crossings >= 1999, "1 kHz: no fewer crossings"
+    assert crossings <= 2001, "1 kHz: no more crossings"
+    let error: f64 = db(steady_rms(@out) / (TONE_LEVEL / sqrt(2.0)))
+    assert error < MAX_LEVEL_ERROR_DB, "level within 0.1 dB (high)"
+    assert error > 0.0 - MAX_LEVEL_ERROR_DB, "level within 0.1 dB (low)"
+    for f in 0..OUTPUT_RATE
+        assert out[f * 2] == out[f * 2 + 1], "left and right agree"
+
+
+[[test]]
+fn test_resample_44100_keeps_a_1khz_tone() -> i32
+    keeps_the_tone(44100, 2)
+    keeps_the_tone(44100, 1)
+    0
+
+
+[[test]]
+fn test_resample_other_rates_keep_a_1khz_tone() -> i32
+    keeps_the_tone(8000, 1)
+    keeps_the_tone(22050, 2)
+    keeps_the_tone(96000, 2)
+    keeps_the_tone(44101, 1)
+    0
+
+
+[[test]]
+fn test_resample_tracks_the_ideal_waveform() -> i32
+    let input: Vec<i16> = tone(44100, 44100, 1, TONE_HZ, TONE_LEVEL)
+    let out: Vec<i16> = resampled(44100, 1, input[0..input.len()])
+    for f in STEADY_FROM..(STEADY_FROM + STEADY_PERIODS * OUT_PERIOD)
+        let t: f64 = (f as f64) / (OUTPUT_RATE as f64)
+        let ideal: f64 = TONE_LEVEL * sin(2.0 * PI * TONE_HZ * t + TONE_PHASE)
+        let error: f64 = (out[f * 2] as f64) - ideal
+        let bound: f64 = MAX_TRACKING_ERROR * MAX_TRACKING_ERROR
+        assert error * error < bound, "each sample within 3 steps of the ideal tone"
+    0
+
+
+[[test]]
+fn test_resample_48000_stereo_is_unchanged() -> i32
+    var input: Vec<i16> = vec_zeroed<i16>(2000)
+    var x: i64 = 12345
+    for i in 0..input.len()
+        x = (x * 1103515245 + 12345) % 2147483648
+        input.set(i, ((x >> 8) % 65536 - 32768) as i16)
+    let out: Vec<i16> = resampled(48000, 2, input[0..input.len()])
+    assert out.len() == input.len(), "as many samples"
+    for i in 0..input.len()
+        assert out[i] == input[i], "each sample unchanged"
+    0
+
+
+[[test]]
+fn test_resample_mono_goes_to_both_channels() -> i32
+    let input: [5]i16 = [100, -200, 32767, -32768, 7]
+    let out: Vec<i16> = resampled(48000, 1, @input)
+    assert out.len() == 10, "five stereo frames"
+    for f in 0..5
+        assert out[f * 2] == input[f], "left is the mono sample"
+        assert out[f * 2 + 1] == input[f], "right is the mono sample"
+    0
+
+
+[[test]]
+fn test_resample_length_is_the_rounded_up_ratio() -> i32
+    let input: Vec<i16> = vec_zeroed<i16>(1000)
+    let at_44k: Vec<i16> = resampled(44100, 1, input[0..1000])
+    assert at_44k.len() == 1089 * 2, "ceil(1000 * 48000 / 44100)"
+    let at_96k: Vec<i16> = resampled(96000, 1, input[0..1000])
+    assert at_96k.len() == 500 * 2, "half"
+    let at_8k: Vec<i16> = resampled(8000, 2, input[0..1000])
+    assert at_8k.len() == 3000 * 2, "six times 500 frames"
+    let none: Vec<i16> = resampled(44100, 2, input[0..0])
+    assert none.len() == 0, "nothing in, nothing out"
+    0
+
+
+[[test]]
+fn test_resample_constant_stays_constant() -> i32
+    var input: Vec<i16> = vec_zeroed<i16>(4410)
+    for i in 0..input.len()
+        input.set(i, 1000)
+    let out: Vec<i16> = resampled(44100, 1, input[0..input.len()])
+    for i in (STEADY_FROM * 2)..(out.len() - STEADY_FROM * 2)
+        assert out[i] == 1000, "a constant input is the same constant"
+    0
+
+
+[[test]]
+fn test_resample_rejects_what_48k_cannot_carry() -> i32
+    let input: Vec<i16> = tone(96000, 96000, 1, 40000.0, TONE_LEVEL)
+    let out: Vec<i16> = resampled(96000, 1, input[0..input.len()])
+    let level: f64 = db(steady_rms(@out) / TONE_LEVEL)
+    assert level < MAX_ALIAS_DB, "a 40 kHz tone does not alias into the output"
+    0
+
+
+[[test]]
+fn test_resample_split_pushes_match_one_push() -> i32
+    let input: Vec<i16> = tone(44100, 3000, 2, TONE_HZ, TONE_LEVEL)
+    let whole: Vec<i16> = resampled(44100, 2, input[0..input.len()])
+    var out: Vec<i16> = vec_new<i16>()
+    var r: Resampler = match Resampler.new(44100, 2)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "44100 is supported"
+            return 1
+    var at: i64 = 0
+    while at < input.len()
+        var end: i64 = at + 14              # seven stereo frames
+        if end > input.len()
+            end = input.len()
+        match r.push(input[at..end], @&out)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "each push succeeds"
+        at = end
+    match r.finish(@&out)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the finish succeeds"
+    assert out.len() == whole.len(), "the same length"
+    for i in 0..whole.len()
+        assert out[i] == whole[i], "the same samples"
+    0
+
+
+# `Resampler.new(rate, channels)` fails with the error described as `want`.
+[[test_helper]]
+fn refuses(rate: i64, channels: i64, want: StrView)
+    match Resampler.new(rate, channels)
+        Ok(_) =>
+            assert false, "refused"
+        Err(e) =>
+            assert e.describe().as_view().eq(want), "the error names what is wrong"
+
+
+[[test]]
+fn test_resample_refuses_bad_streams() -> i32
+    refuses(0, 1, "a rate of 0 Hz is not supported")
+    refuses(MIN_RATE - 1, 1, "a rate of 999 Hz is not supported")
+    refuses(MAX_RATE + 1, 1, "a rate of 768001 Hz is not supported")
+    refuses(44100, 3, "3 channels: only mono and stereo")
+    refuses(44100, 0, "0 channels: only mono and stereo")
+    0
+
+
+[[test]]
+fn test_resample_push_refuses_a_partial_frame() -> i32
+    var out: Vec<i16> = vec_new<i16>()
+    var r: Resampler = match Resampler.new(44100, 2)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "44100 is supported"
+            return 1
+    let input: [3]i16 = [1, 2, 3]
+    match r.push(@input, @&out)
+        Ok(_) =>
+            assert false, "three samples are not stereo frames"
+        Err(e) =>
+            assert e.describe().as_view().eq("3 samples are not whole frames"), "PartialFrame(3)"
+    0
