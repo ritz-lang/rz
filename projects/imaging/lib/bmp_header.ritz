@@ -1,0 +1,359 @@
+# lib/bmp_header.ritz - a BMP's file and DIB headers: size, row order, pixel
+# format, bit-field masks and where the palette and the pixels are.
+#
+# Reads the OS/2 1.x core header (12 bytes) and the Windows INFO, V2, V3, V4
+# and V5 headers (40, 52, 56, 108 and 124 bytes). The OS/2 2.x header (16 or
+# 64 bytes) and JPEG, PNG or alpha-bit-field compression are Unsupported.
+# Every field that sizes or places something is checked against the limits
+# and against the file's length before the decoder relies on it.
+
+import ritzlib.endian { endian_read_u16_le, endian_read_u32_le }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import image { ImageError, check_dimensions }
+
+const SIGNATURE_LEN: i64 = 2
+const FILE_HEADER_LEN: i64 = 14
+const FILE_PIXELS_AT: i64 = 10
+
+# DIB header sizes, which name the header's version.
+const CORE_HEADER: i64 = 12
+const OS2_V2_SHORT_HEADER: i64 = 16
+const INFO_HEADER: i64 = 40
+const V2_HEADER: i64 = 52
+const V3_HEADER: i64 = 56
+const OS2_V2_HEADER: i64 = 64
+const V4_HEADER: i64 = 108
+const V5_HEADER: i64 = 124
+
+# Field offsets inside the DIB header.
+const CORE_WIDTH: i64 = 4
+const CORE_HEIGHT: i64 = 6
+const CORE_PLANES: i64 = 8
+const CORE_BITS: i64 = 10
+const INFO_WIDTH: i64 = 4
+const INFO_HEIGHT: i64 = 8
+const INFO_PLANES: i64 = 12
+const INFO_BITS: i64 = 14
+const INFO_COMPRESSION: i64 = 16
+const INFO_COLOURS_USED: i64 = 32
+const MASK_RED: i64 = 40
+const MASK_GREEN: i64 = 44
+const MASK_BLUE: i64 = 48
+const MASK_ALPHA: i64 = 52
+
+const DIB_SIZE_LEN: i64 = 4
+const MASK_LEN: i64 = 4
+const RGB_MASKS_LEN: i64 = 12
+const CORE_PALETTE_ENTRY: i64 = 3
+const INFO_PALETTE_ENTRY: i64 = 4
+const MAX_PALETTE_BITS: i64 = 8
+const ROW_ALIGN_BITS: i64 = 32
+const ROW_ALIGN_BYTES: i64 = 4
+const MAX_SAMPLE_8: i64 = 255
+const I32_SIGN: i64 = 2147483648
+const U32_RANGE: i64 = 4294967296
+
+# The 16-bit BI_RGB layout, 5-5-5 with the top bit unused, and the 32-bit
+# one, 8-8-8 with the top byte unused.
+const RGB555_RED: i64 = 0x7C00
+const RGB555_GREEN: i64 = 0x03E0
+const RGB555_BLUE: i64 = 0x001F
+const RGB888_RED: i64 = 0x00FF0000
+const RGB888_GREEN: i64 = 0x0000FF00
+const RGB888_BLUE: i64 = 0x000000FF
+
+
+# How the pixel data is stored, as the INFO header numbers it.
+enum Compression: u32
+    Rgb = 0                     # uncompressed rows
+    Rle8 = 1                    # run-length, one palette index per byte
+    Rle4 = 2                    # run-length, two palette indexes per byte
+    Bitfields = 3               # uncompressed 16 or 32-bit pixels under masks
+    Jpeg = 4
+    Png = 5
+    AlphaBitfields = 6
+
+
+# The pixel data's layout, once the header's compression and depth agree.
+pub enum Storage
+    Rows                        # uncompressed rows, padded to four bytes
+    Rle8                        # run-length, one palette index per byte
+    Rle4                        # run-length, two palette indexes per byte
+
+
+# One channel's bits in a 16 or 32-bit pixel: a contiguous run of `bits`
+# bits starting `shift` bits up. No bits means the pixel has no such channel.
+pub struct ChannelMask
+    mask: i64
+    shift: i64
+    bits: i64
+
+
+impl ChannelMask
+    # The mask for `mask`, or None when its bits are not contiguous or reach
+    # past a pixel of `pixel_bits` bits.
+    fn of(mask: i64, pixel_bits: i64) -> Option<ChannelMask>
+        let m: ChannelMask = run_of(mask)
+        if (mask >> pixel_bits) != 0 or (mask >> m.shift) != (1 << m.bits) - 1
+            return None
+        Some(m)
+
+    # This channel of `pixel` scaled to 0..255, rounding to nearest; `absent`
+    # when the pixel has no such channel.
+    pub fn channel(self: @ChannelMask, pixel: i64, absent: u8) -> u8
+        if self.bits == 0
+            return absent
+        let top: i64 = (1 << self.bits) - 1
+        let v: i64 = (pixel & self.mask) >> self.shift
+        ((v * MAX_SAMPLE_8 + top / 2) / top) as u8
+
+
+# The four channel masks of a 16 or 32-bit pixel.
+pub struct Masks
+    red: ChannelMask
+    green: ChannelMask
+    blue: ChannelMask
+    alpha: ChannelMask          # no bits unless a V4 or V5 header gives one
+
+
+# What the headers say about the image.
+pub struct BmpHeader
+    width: i64
+    height: i64
+    top_down: bool              # rows stored top first; bottom first otherwise
+    bits_per_pixel: i64         # 1, 4, 8, 16, 24 or 32
+    storage: Storage
+    masks: Masks                # for 16 and 32-bit pixels
+    palette_at: i64             # the file offset of the first palette entry
+    palette_len: i64            # entries; none above 8 bits per pixel
+    palette_entry: i64          # bytes per entry: 3 (core) or 4
+    pixels_at: i64              # the file offset of the pixel data
+
+
+impl BmpHeader
+    # Bytes one stored row takes, padded to a multiple of four.
+    pub fn row_bytes(self: @BmpHeader) -> i64
+        (self.width * self.bits_per_pixel + ROW_ALIGN_BITS - 1) / ROW_ALIGN_BITS * ROW_ALIGN_BYTES
+
+    # True when each pixel is a palette index.
+    pub fn is_paletted(self: @BmpHeader) -> bool
+        self.bits_per_pixel <= MAX_PALETTE_BITS
+
+
+# True when `bytes` start with the BMP signature, "BM".
+pub fn is_bmp(bytes: [u8]) -> bool
+    bytes.len >= SIGNATURE_LEN and bytes[0] == 'B' and bytes[1] == 'M'
+
+
+# The headers at the start of `bytes`. UnknownFormat without the signature;
+# Truncated when a header, the masks or the palette run past the end, or the
+# pixel data starts past it; Unsupported for an OS/2 2.x header or a JPEG,
+# PNG or alpha-bit-field image; BadHeader for an unknown header size or
+# compression, a plane count other than one, a bit depth the compression
+# does not allow, a top-down RLE image or a mask that is not one run of
+# bits; BadDimensions for a size past the limits; BadPalette for more
+# palette entries than the bit depth can index.
+pub fn parse_bmp_header(bytes: [u8]) -> Result<BmpHeader, ImageError>
+    if not is_bmp(bytes)
+        return Err(ImageError.UnknownFormat)
+    if bytes.len < FILE_HEADER_LEN + DIB_SIZE_LEN
+        return Err(ImageError.Truncated)
+    let dib_len: i64 = endian_read_u32_le(bytes, FILE_HEADER_LEN) as i64
+    if dib_len == OS2_V2_SHORT_HEADER or dib_len == OS2_V2_HEADER
+        return Err(ImageError.Unsupported("an OS/2 2.x BMP header"))
+    if not is_known_header(dib_len)
+        return Err(ImageError.BadHeader)
+    if dib_len > bytes.len - FILE_HEADER_LEN
+        return Err(ImageError.Truncated)
+    if dib_len == CORE_HEADER
+        parse_core(bytes)
+    else
+        parse_info(bytes, dib_len)
+
+
+fn is_known_header(len: i64) -> bool
+    match len
+        CORE_HEADER => true
+        INFO_HEADER => true
+        V2_HEADER => true
+        V3_HEADER => true
+        V4_HEADER => true
+        V5_HEADER => true
+        _ => false
+
+
+# The OS/2 1.x core header: unsigned 16-bit sizes, rows bottom first, no
+# compression, a palette of 2^depth three-byte entries.
+fn parse_core(bytes: [u8]) -> Result<BmpHeader, ImageError>
+    let dib: [u8] = bytes[FILE_HEADER_LEN..(FILE_HEADER_LEN + CORE_HEADER)]
+    let width: i64 = endian_read_u16_le(dib, CORE_WIDTH) as i64
+    let height: i64 = endian_read_u16_le(dib, CORE_HEIGHT) as i64
+    check_dimensions(width, height)?
+    let bits: i64 = endian_read_u16_le(dib, CORE_BITS) as i64
+    if endian_read_u16_le(dib, CORE_PLANES) != 1
+        return Err(ImageError.BadHeader)
+    if bits != 1 and bits != 4 and bits != 8 and bits != 24
+        return Err(ImageError.BadHeader)
+    let palette_at: i64 = FILE_HEADER_LEN + CORE_HEADER
+    let palette_len: i64 = if bits <= MAX_PALETTE_BITS then 1 << bits else 0
+    Ok(BmpHeader {
+        width: width,
+        height: height,
+        top_down: false,
+        bits_per_pixel: bits,
+        storage: Storage.Rows,
+        masks: default_masks(bits),
+        palette_at: palette_at,
+        palette_len: palette_len,
+        palette_entry: CORE_PALETTE_ENTRY,
+        pixels_at: pixels_at(bytes, palette_at + palette_len * CORE_PALETTE_ENTRY)?,
+    })
+
+
+# The INFO header of `dib_len` bytes and its V2..V5 extensions. A negative
+# height means the rows are stored top first. Under BI_BITFIELDS an INFO
+# header's three masks follow it; a longer header holds them.
+fn parse_info(bytes: [u8], dib_len: i64) -> Result<BmpHeader, ImageError>
+    let dib: [u8] = bytes[FILE_HEADER_LEN..(FILE_HEADER_LEN + dib_len)]
+    let width: i64 = read_i32_le(dib, INFO_WIDTH)
+    let stored_height: i64 = read_i32_le(dib, INFO_HEIGHT)
+    let top_down: bool = stored_height < 0
+    let height: i64 = if top_down then -stored_height else stored_height
+    check_dimensions(width, height)?
+    let bits: i64 = endian_read_u16_le(dib, INFO_BITS) as i64
+    if endian_read_u16_le(dib, INFO_PLANES) != 1
+        return Err(ImageError.BadHeader)
+    let compression: Compression = match Compression.from(endian_read_u32_le(dib, INFO_COMPRESSION))
+        Some(c) => c
+        None => return Err(ImageError.BadHeader)
+    let storage: Storage = storage_of(compression, bits, top_down)?
+
+    var masks: Masks = default_masks(bits)
+    var palette_at: i64 = FILE_HEADER_LEN + dib_len
+    match compression
+        Compression.Bitfields =>
+            if dib_len == INFO_HEADER
+                if RGB_MASKS_LEN > bytes.len - palette_at
+                    return Err(ImageError.Truncated)
+                masks = rgb_masks(bytes, palette_at, bits)?
+                palette_at += RGB_MASKS_LEN
+            else
+                masks = rgb_masks(dib, MASK_RED, bits)?
+            if dib_len >= V4_HEADER
+                masks.alpha = mask_at(dib, MASK_ALPHA, bits)?
+        _ => pass
+
+    var palette_len: i64 = 0
+    if bits <= MAX_PALETTE_BITS
+        let used: i64 = endian_read_u32_le(dib, INFO_COLOURS_USED) as i64
+        if used > (1 << bits)
+            return Err(ImageError.BadPalette)
+        palette_len = if used == 0 then 1 << bits else used
+    Ok(BmpHeader {
+        width: width,
+        height: height,
+        top_down: top_down,
+        bits_per_pixel: bits,
+        storage: storage,
+        masks: masks,
+        palette_at: palette_at,
+        palette_len: palette_len,
+        palette_entry: INFO_PALETTE_ENTRY,
+        pixels_at: pixels_at(bytes, palette_at + palette_len * INFO_PALETTE_ENTRY)?,
+    })
+
+
+# Where the pixel data starts, once the palette is known to end, at
+# `palette_end`, inside `bytes`. Truncated when either lies past the end.
+fn pixels_at(bytes: [u8], palette_end: i64) -> Result<i64, ImageError>
+    let at: i64 = endian_read_u32_le(bytes, FILE_PIXELS_AT) as i64
+    if palette_end > bytes.len or at > bytes.len
+        return Err(ImageError.Truncated)
+    Ok(at)
+
+
+# How `compression` stores pixels of `bits` bits. BadHeader for a depth it
+# does not allow or a top-down RLE image; Unsupported for the compressions
+# this decoder does not read.
+fn storage_of(compression: Compression, bits: i64, top_down: bool) -> Result<Storage, ImageError>
+    match compression
+        Compression.Rgb =>
+            if bits == 1 or bits == 4 or bits == 8 or bits == 16 or bits == 24 or bits == 32
+                return Ok(Storage.Rows)
+            Err(ImageError.BadHeader)
+        Compression.Bitfields =>
+            if bits == 16 or bits == 32
+                return Ok(Storage.Rows)
+            Err(ImageError.BadHeader)
+        Compression.Rle8 =>
+            if bits == 8 and not top_down
+                return Ok(Storage.Rle8)
+            Err(ImageError.BadHeader)
+        Compression.Rle4 =>
+            if bits == 4 and not top_down
+                return Ok(Storage.Rle4)
+            Err(ImageError.BadHeader)
+        Compression.Jpeg => Err(ImageError.Unsupported("a JPEG inside a BMP"))
+        Compression.Png => Err(ImageError.Unsupported("a PNG inside a BMP"))
+        Compression.AlphaBitfields => Err(ImageError.Unsupported("BMP alpha bit fields"))
+
+
+# The BI_RGB layout of a 16 or 32-bit pixel; no bits at other depths.
+fn default_masks(bits: i64) -> Masks
+    if bits == 16
+        return Masks {
+            red: run_of(RGB555_RED),
+            green: run_of(RGB555_GREEN),
+            blue: run_of(RGB555_BLUE),
+            alpha: no_channel(),
+        }
+    if bits == 32
+        return Masks {
+            red: run_of(RGB888_RED),
+            green: run_of(RGB888_GREEN),
+            blue: run_of(RGB888_BLUE),
+            alpha: no_channel(),
+        }
+    Masks { red: no_channel(), green: no_channel(), blue: no_channel(), alpha: no_channel() }
+
+
+# `mask`'s lowest set bit and the count of set bits above it: its channel
+# when the bits are contiguous.
+fn run_of(mask: i64) -> ChannelMask
+    if mask == 0
+        return no_channel()
+    var shift: i64 = 0
+    while ((mask >> shift) & 1) == 0
+        shift += 1
+    var bits: i64 = 0
+    while ((mask >> (shift + bits)) & 1) == 1
+        bits += 1
+    ChannelMask { mask: mask, shift: shift, bits: bits }
+
+
+fn no_channel() -> ChannelMask
+    ChannelMask { mask: 0, shift: 0, bits: 0 }
+
+
+# The red, green and blue masks stored at `at`; no alpha.
+fn rgb_masks(bytes: [u8], at: i64, bits: i64) -> Result<Masks, ImageError>
+    Ok(Masks {
+        red: mask_at(bytes, at, bits)?,
+        green: mask_at(bytes, at + MASK_LEN, bits)?,
+        blue: mask_at(bytes, at + 2 * MASK_LEN, bits)?,
+        alpha: no_channel(),
+    })
+
+
+fn mask_at(bytes: [u8], at: i64, bits: i64) -> Result<ChannelMask, ImageError>
+    match ChannelMask.of(endian_read_u32_le(bytes, at) as i64, bits)
+        Some(m) => Ok(m)
+        None => Err(ImageError.BadHeader)
+
+
+# The signed 32-bit little-endian integer at `at`.
+fn read_i32_le(bytes: [u8], at: i64) -> i64
+    let raw: i64 = endian_read_u32_le(bytes, at) as i64
+    if raw >= I32_SIGN then raw - U32_RANGE else raw

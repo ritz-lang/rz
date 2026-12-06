@@ -1,7 +1,7 @@
 # imaging
 
 Image codecs for the Ritz stack: PNG decode and encode, and baseline JPEG
-and MJPEG decode. Every decoder returns the same thing, an `Image` of 8-bit RGBA
+and MJPEG and BMP decode. Every decoder returns the same thing, an `Image` of 8-bit RGBA
 pixels, so Indium's splash and wallpaper, Prism's compositor and Tempest's
 renderer handle one pixel format. It is a package of its own, not part of
 ritzlib, and depends on ritzlib and on `squeeze` for zlib.
@@ -18,7 +18,7 @@ imaging = { path = "../imaging" }
 import imaging.decode { decode_image }
 import imaging.image { Image }
 
-# `file` is a PNG or JPEG read by the caller.
+# `file` is a PNG, JPEG or BMP read by the caller.
 fn show_splash(file: [u8])
     match decode_image(file)
         Ok(img) => blit(img.width, img.height, img.bytes())
@@ -34,6 +34,8 @@ fn show_splash(file: [u8])
 | `imaging.jpeg_decode` | `jpeg_decode(bytes) -> Result<Image, ImageError>`; `JpegDecoder` (`new()`, `decode_into(bytes, @&image) -> Result<i64, ImageError>`, the bytes used) |
 | `imaging.jpeg_markers` | `is_jpeg(bytes)`, `MarkerReader` |
 | `imaging.mjpeg` | `MjpegDecoder` (`new()`, `decode_into(packet, @&frame)`); `field_order(bytes) -> FieldOrder` |
+| `imaging.bmp_decode` | `bmp_decode(bytes) -> Result<Image, ImageError>` |
+| `imaging.bmp_header` | `is_bmp(bytes)`, `parse_bmp_header(bytes) -> Result<BmpHeader, ImageError>` |
 
 `Image.bytes()` is `width * height * 4` bytes, rows top to bottom, no
 padding: pixel (x, y) starts at `(y * width + x) * 4`, in R, G, B, A order,
@@ -85,6 +87,19 @@ keeps its pixels, so once the first packet has decoded, packets of the same
 size and layout allocate nothing (`JpegDecoder.decode_into` does the same for
 plain JPEGs).
 
+**BMP decode**: the OS/2 1.x core header (12 bytes) and the Windows INFO,
+V2, V3, V4 and V5 headers; 1, 4 and 8-bit palettes, 16-bit (5-5-5 by
+default, any masks under BI_BITFIELDS), 24-bit and 32-bit pixels; RLE8 and
+RLE4 with end-of-line, end-of-bitmap and delta escapes; rows bottom-up or
+top-down (a negative height), each padded to four bytes. A palette colour
+is opaque. A bit-field channel of n bits is scaled to 0..255 rounding to
+nearest. Alpha comes only from a V4 or V5 header's alpha mask under
+BI_BITFIELDS; the spare byte of a 32-bit BI_RGB pixel is ignored. A pixel
+an RLE stream skips is transparent black. The OS/2 2.x header (16 or 64
+bytes) and JPEG, PNG or alpha-bit-field compression are `Unsupported`; an
+RLE run or delta that leaves the image is `BadImageData`, and a stream
+without its end-of-bitmap is `Truncated`.
+
 ## Limits and hostile input
 
 Decoders treat their input as hostile. A width or height over
@@ -92,7 +107,7 @@ Decoders treat their input as hostile. A width or height over
 before anything is allocated; inflated PNG data is capped at exactly the size
 the header implies; every length and index is checked against what is left.
 A malformed file returns an `ImageError`, never a crash. `fuzz/decode.ritz`
-drives both decoders, the MJPEG decoder and a PNG round trip; `./rz test imaging` replays its
+drives every decoder, the MJPEG decoder and a PNG round trip; `./rz test imaging` replays its
 corpus and findings, and `./rz fuzz imaging decode` runs a campaign.
 
 ## Tests and fixtures
@@ -110,4 +125,8 @@ depth, tRNS, Adam7, each filter, and each way a file can be malformed.
 SHA-256 of its RGBA. The JPEG fixtures are Pillow (libjpeg-turbo) files,
 checked against libjpeg-turbo's own decode; the MJPEG ones are Pillow
 files with their DHT taken out and an AVI1 APP0 put in, and a field pair's
-expected frame weaves libjpeg-turbo's decode of each field.
+expected frame weaves libjpeg-turbo's decode of each field. The BMP
+fixtures come from a reference encoder in `tools/make_bmp_fixtures.py`
+(standard library only), from known pixels, so their expected RGBA follows
+from the format; they cover every depth and header, bit fields, RLE
+escapes, top-down rows and each way a file can be malformed.
