@@ -1,0 +1,961 @@
+# syntax/sense.ritz - completion, inspection and go-to-definition from the
+# buffer alone.
+#
+# For the languages the editor colors without a language server, the
+# candidates, the inspection text and the definition's place are functions
+# of the buffer bytes and the language name. A name is a declaration the
+# buffer itself writes down.
+
+import ritzlib.gvec
+import ritzlib.intern { Interner, interner_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import syntax.lang_bash { bash_keywords }
+import syntax.lang_c { c_keywords, cpp_keywords }
+import syntax.lang_javascript { javascript_keywords }
+import syntax.lang_python { python_keywords }
+import syntax.lang_rust { rust_keywords }
+
+# What to say when the name under the cursor is not declared here.
+pub const NO_DEFINITION: StrView = "no definition"
+
+# Where a declaration sits: a 0-based line and a byte column on it.
+pub struct SenseAt
+    line: i64
+    col: i64
+
+# True when `name` is a language answered from the buffer, not a server.
+pub fn senses(name: StrView) -> bool
+    match name
+        "python" => true
+        "javascript" => true
+        "c" => true
+        "cpp" => true
+        "rust" => true
+        "bash" => true
+        "make" => true
+        "terraform" => true
+        _ => false
+
+# Labels for the completion menu at `line`/`col`: declared names that start
+# with the prefix, in source order, then keywords that start with it. Empty
+# when the prefix is empty or `lang` is not sensed. The interner owns the text.
+pub fn completion_labels(lang: StrView, text: StrView, line: i64, col: i64) -> Interner
+    var labels = interner_new()
+    if not senses(lang)
+        return labels
+    let prefix = prefix_at(text, line, col)
+    if prefix.is_empty()
+        return labels
+    var decls = vec_new<Decl>()
+    scan(lang, text, @&decls)
+    for i in 0..decls.len()
+        let name = decl_name(text, decls.get(i))
+        if name.starts_with(prefix)
+            keep(@&labels, name)
+    offer_keywords(lang, prefix, @&labels)
+    labels
+
+# "`what` `name`" for the declaration of the word at `line`/`col`, or None
+# when that word is not declared in `text`. The string is the caller's.
+pub fn inspection(lang: StrView, text: StrView, line: i64, col: i64) -> Option<String>
+    match declared(lang, text, line, col)
+        Some(d) =>
+            var out = string_new()
+            let name = decl_name(text, d)
+            format_into(@&out, "{d.what} {name}")
+            Some(out)
+        None => None
+
+# The declaration of the word at `line`/`col`, or None when there is none.
+pub fn definition_at(lang: StrView, text: StrView, line: i64, col: i64) -> Option<SenseAt>
+    match declared(lang, text, line, col)
+        Some(d) => Some(SenseAt { line: d.line, col: d.col })
+        None => None
+
+# ============================================================================
+# Declarations
+# ============================================================================
+
+# One declaration. `at` and `len` index `text`; `what` is a literal.
+struct Decl
+    at: i64
+    len: i64
+    line: i64
+    col: i64
+    what: StrView
+
+struct Spot
+    at: i64
+    len: i64
+    line: i64
+    col: i64
+
+fn spot_none() -> Spot
+    Spot { at: 0, len: 0, line: 0, col: 0 }
+
+fn decl_name(text: StrView, d: Decl) -> StrView
+    slice_at(text, d.at, d.len)
+
+fn spot_name(text: StrView, spot: Spot) -> StrView
+    slice_at(text, spot.at, spot.len)
+
+fn slice_at(text: StrView, at: i64, len: i64) -> StrView
+    if at < 0 or len <= 0 or at >= text.len or len > text.len - at
+        return ""
+    text.slice(at, at + len)
+
+fn note_decl(text: StrView, decls: @&Vec<Decl>, spot: Spot, what: StrView)
+    let name = spot_name(text, spot)
+    if name.is_empty()
+        return
+    for i in 0..decls.len()
+        if decl_name(text, decls.get(i)).eq(name)
+            return
+    decls.push(Decl { at: spot.at, len: spot.len, line: spot.line, col: spot.col, what: what })
+
+fn declared(lang: StrView, text: StrView, line: i64, col: i64) -> Option<Decl>
+    if not senses(lang)
+        return None
+    let spot = word_spot(text, line, col)
+    let word = spot_name(text, spot)
+    if word.is_empty()
+        return None
+    var decls = vec_new<Decl>()
+    scan(lang, text, @&decls)
+    for i in 0..decls.len()
+        let d = decls.get(i)
+        if decl_name(text, d).eq(word)
+            return Some(d)
+    None
+
+fn scan(lang: StrView, text: StrView, decls: @&Vec<Decl>)
+    match lang
+        "python" => scan_python(text, decls)
+        "javascript" => scan_js(text, decls)
+        "c" => scan_c(text, decls, CFamily.C)
+        "cpp" => scan_c(text, decls, CFamily.Cpp)
+        "rust" => scan_rust(text, decls)
+        "bash" => scan_bash(text, decls)
+        "make" => scan_make(text, decls)
+        "terraform" => scan_hcl(text, decls)
+        _ => pass
+
+# ============================================================================
+# Keywords
+# ============================================================================
+
+const MAKE_WORDS: [17]StrView = [
+    "ifeq", "ifneq", "ifdef", "ifndef", "else", "endif",
+    "include", "-include", "sinclude", "define", "endef", "undefine",
+    "export", "unexport", "override", "private", "vpath"
+]
+
+const TF_WORDS: [16]StrView = [
+    "resource", "data", "variable", "output", "module", "locals", "terraform",
+    "provider", "lifecycle", "dynamic", "for", "in", "if", "else", "endif", "endfor"
+]
+
+# A label past the interner's limit is left off the menu.
+fn keep(labels: @&Interner, text: StrView)
+    match labels.intern(text)
+        Ok(_) => pass
+        Err(_) => pass
+
+fn offer(words: [StrView], prefix: StrView, labels: @&Interner)
+    for w in words
+        if w.starts_with(prefix)
+            keep(labels, w)
+
+fn offer_vec(words: @Vec<StrView>, prefix: StrView, labels: @&Interner)
+    for i in 0..words.len()
+        let w = words.get(i)
+        if w.starts_with(prefix)
+            keep(labels, w)
+
+fn offer_keywords(lang: StrView, prefix: StrView, labels: @&Interner)
+    match lang
+        "python" =>
+            let words = python_keywords()
+            offer_vec(@words, prefix, labels)
+        "javascript" =>
+            let words = javascript_keywords()
+            offer_vec(@words, prefix, labels)
+        "c" =>
+            let words = c_keywords()
+            offer_vec(@words, prefix, labels)
+        "cpp" =>
+            let words = cpp_keywords()
+            offer_vec(@words, prefix, labels)
+        "rust" =>
+            let words = rust_keywords()
+            offer_vec(@words, prefix, labels)
+        "bash" =>
+            let words = bash_keywords()
+            offer_vec(@words, prefix, labels)
+        "make" => offer(@MAKE_WORDS, prefix, labels)
+        "terraform" => offer(@TF_WORDS, prefix, labels)
+        _ => pass
+
+# ============================================================================
+# A place in the buffer
+# ============================================================================
+
+struct LineAt
+    start: i64
+    end: i64
+
+fn line_at(text: StrView, line: i64) -> LineAt
+    var n: i64 = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    while i < text.len
+        if text.get(i) == '\n'
+            if n == line
+                return LineAt { start: start, end: i }
+            n += 1
+            start = i + 1
+        i += 1
+    if n == line
+        return LineAt { start: start, end: text.len }
+    LineAt { start: text.len, end: text.len }
+
+fn clamped(span: LineAt, col: i64) -> i64
+    let llen = span.end - span.start
+    if col < 0
+        return 0
+    if col > llen then llen else col
+
+# The identifier bytes immediately before `col`. Empty when there are none.
+fn prefix_at(text: StrView, line: i64, col: i64) -> StrView
+    let span = line_at(text, line)
+    let c = clamped(span, col)
+    var from = c
+    while from > 0 and name_byte(sense_at(text, span.start + from - 1))
+        from -= 1
+    if from == c
+        return ""
+    text.slice(span.start + from, span.start + c)
+
+# The identifier under `col`, or the one ending there when `col` is past it.
+fn word_spot(text: StrView, line: i64, col: i64) -> Spot
+    let span = line_at(text, line)
+    let llen = span.end - span.start
+    let c = clamped(span, col)
+    if c < llen and name_byte(sense_at(text, span.start + c))
+        var from = c
+        while from > 0 and name_byte(sense_at(text, span.start + from - 1))
+            from -= 1
+        var to = c + 1
+        while to < llen and name_byte(sense_at(text, span.start + to))
+            to += 1
+        return Spot { at: span.start + from, len: to - from, line: line, col: from }
+    var back = c
+    while back > 0 and name_byte(sense_at(text, span.start + back - 1))
+        back -= 1
+    if back == c
+        return spot_none()
+    Spot { at: span.start + back, len: c - back, line: line, col: back }
+
+fn sense_at(text: StrView, i: i64) -> u8
+    if i >= 0 and i < text.len then text.get(i) else 0
+
+fn name_start(c: u8) -> bool
+    (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_'
+
+fn name_byte(c: u8) -> bool
+    name_start(c) or (c >= '0' and c <= '9')
+
+fn is_hspace(c: u8) -> bool
+    c == ' ' or c == '\t' or c == '\r'
+
+fn next_code(text: StrView, i: i64) -> u8
+    var j = i
+    while j < text.len
+        let c = text.get(j)
+        if not is_hspace(c) and c != '\n'
+            return c
+        j += 1
+    0
+
+# ============================================================================
+# Walking bytes
+# ============================================================================
+
+struct Scan
+    i: i64
+    line: i64
+    col: i64
+
+fn advance(text: StrView, s: @&Scan)
+    if s.i >= text.len
+        return
+    let c = text.get(s.i)
+    s.i += 1
+    if c == '\n'
+        s.line += 1
+        s.col = 0
+    else
+        s.col += 1
+
+fn skip_line(text: StrView, s: @&Scan)
+    while s.i < text.len and text.get(s.i) != '\n'
+        advance(text, s)
+    advance(text, s)
+
+fn skip_spaces(text: StrView, s: @&Scan)
+    while s.i < text.len and is_hspace(text.get(s.i))
+        advance(text, s)
+
+fn read_ident(text: StrView, s: @&Scan) -> Spot
+    let at = s.i
+    let line = s.line
+    let col = s.col
+    if not name_start(sense_at(text, s.i))
+        return Spot { at: at, len: 0, line: line, col: col }
+    while name_byte(sense_at(text, s.i))
+        advance(text, s)
+    Spot { at: at, len: s.i - at, line: line, col: col }
+
+# ============================================================================
+# C and C++
+# ============================================================================
+
+enum CFamily
+    C
+    Cpp
+
+const PREV_OTHER: u8 = 0
+const PREV_TYPE: u8 = 1
+const PREV_INTRO: u8 = 2
+
+fn type_word(word: StrView) -> bool
+    match word
+        "int" => true
+        "char" => true
+        "void" => true
+        "long" => true
+        "short" => true
+        "float" => true
+        "double" => true
+        "unsigned" => true
+        "signed" => true
+        "const" => true
+        "static" => true
+        "bool" => true
+        "_Bool" => true
+        "auto" => true
+        "inline" => true
+        "extern" => true
+        "volatile" => true
+        "register" => true
+        _ => false
+
+fn intro_word(word: StrView, family: CFamily) -> bool
+    match word
+        "struct" => true
+        "enum" => true
+        "union" => true
+        "class" => match family
+            Cpp => true
+            C => false
+        "namespace" => match family
+            Cpp => true
+            C => false
+        _ => false
+
+fn directive_here(text: StrView, i: i64) -> bool
+    var j = i
+    while j > 0
+        let p = text.get(j - 1)
+        if p == '\n'
+            return true
+        if not is_hspace(p)
+            return false
+        j -= 1
+    true
+
+fn take_define(text: StrView, s: @&Scan, decls: @&Vec<Decl>)
+    advance(text, s)
+    skip_spaces(text, s)
+    if name_start(sense_at(text, s.i))
+        let word = read_ident(text, s)
+        if spot_name(text, word).eq("define")
+            skip_spaces(text, s)
+            if name_start(sense_at(text, s.i))
+                let name = read_ident(text, s)
+                note_decl(text, decls, name, "macro")
+    skip_line(text, s)
+
+fn scan_c(text: StrView, decls: @&Vec<Decl>, family: CFamily)
+    var s = Scan { i: 0, line: 0, col: 0 }
+    var prev: u8 = PREV_OTHER
+    var depth: i64 = 0
+    var block = false
+    var in_string = false
+    var in_char = false
+    var escape = false
+    while s.i < text.len
+        let c = text.get(s.i)
+        if block
+            if c == '*' and sense_at(text, s.i + 1) == '/'
+                advance(text, @&s)
+                advance(text, @&s)
+                block = false
+            else
+                advance(text, @&s)
+        else if in_string or in_char
+            let endq: u8 = if in_string then '"' else '\''
+            if escape
+                escape = false
+                advance(text, @&s)
+            else if c == '\\'
+                escape = true
+                advance(text, @&s)
+            else if c == endq or c == '\n'
+                in_string = false
+                in_char = false
+                advance(text, @&s)
+            else
+                advance(text, @&s)
+        else if is_hspace(c) or c == '\n'
+            advance(text, @&s)
+        else if c == '/' and sense_at(text, s.i + 1) == '/'
+            skip_line(text, @&s)
+        else if c == '/' and sense_at(text, s.i + 1) == '*'
+            advance(text, @&s)
+            advance(text, @&s)
+            block = true
+        else if c == '"'
+            in_string = true
+            advance(text, @&s)
+        else if c == '\''
+            in_char = true
+            advance(text, @&s)
+        else if c == '#' and directive_here(text, s.i)
+            take_define(text, @&s, decls)
+            prev = PREV_OTHER
+        else if c == '*' or c == ','
+            if prev != PREV_TYPE
+                prev = PREV_OTHER
+            advance(text, @&s)
+        else if c == '{'
+            depth += 1
+            prev = PREV_OTHER
+            advance(text, @&s)
+        else if c == '}'
+            if depth > 0
+                depth -= 1
+            prev = PREV_OTHER
+            advance(text, @&s)
+        else if name_start(c)
+            let spot = read_ident(text, @&s)
+            let word = spot_name(text, spot)
+            if type_word(word)
+                prev = PREV_TYPE
+            else if intro_word(word, family)
+                prev = PREV_INTRO
+            else if prev == PREV_INTRO
+                note_decl(text, decls, spot, "type")
+                prev = PREV_TYPE
+            else if prev == PREV_TYPE
+                if depth == 0 and next_code(text, s.i) == '('
+                    note_decl(text, decls, spot, "function")
+                else
+                    note_decl(text, decls, spot, "variable")
+                prev = PREV_OTHER
+            else
+                prev = PREV_OTHER
+        else
+            prev = PREV_OTHER
+            advance(text, @&s)
+
+# ============================================================================
+# Rust
+# ============================================================================
+
+const WAIT_NONE: u8 = 0
+const WAIT_FN: u8 = 1
+const WAIT_TYPE: u8 = 2
+const WAIT_VAR: u8 = 3
+const WAIT_LET: u8 = 4
+const WAIT_CLASS: u8 = 5
+const WAIT_ASYNC: u8 = 6
+
+fn rust_intro(word: StrView) -> bool
+    match word
+        "struct" => true
+        "enum" => true
+        "trait" => true
+        "type" => true
+        "mod" => true
+        _ => false
+
+fn hash_run(text: StrView, i: i64, n: i64) -> bool
+    var k: i64 = 0
+    while k < n
+        let at = i + k
+        if at < i or at >= text.len or text.get(at) != '#'
+            return false
+        k += 1
+    true
+
+fn rust_raw_hashes(text: StrView, i: i64) -> i64
+    var j = i
+    if sense_at(text, j) == 'b'
+        j += 1
+    if sense_at(text, j) != 'r'
+        return -1
+    j += 1
+    var hashes: i64 = 0
+    while sense_at(text, j) == '#'
+        hashes += 1
+        j += 1
+    if sense_at(text, j) == '"' then hashes else -1
+
+fn skip_raw(text: StrView, s: @&Scan, hashes: i64)
+    while s.i < text.len and text.get(s.i) != '"'
+        advance(text, s)
+    if s.i >= text.len
+        return
+    advance(text, s)
+    while s.i < text.len
+        if text.get(s.i) == '"' and hash_run(text, s.i + 1, hashes)
+            advance(text, s)
+            var k: i64 = 0
+            while k < hashes
+                advance(text, s)
+                k += 1
+            return
+        advance(text, s)
+
+fn skip_rust_tick(text: StrView, s: @&Scan)
+    let n = sense_at(text, s.i + 1)
+    if name_start(n)
+        advance(text, s)
+        read_ident(text, s)
+        return
+    advance(text, s)
+    while s.i < text.len
+        let c = text.get(s.i)
+        if c == '\\'
+            advance(text, s)
+            advance(text, s)
+        else if c == '\'' or c == '\n'
+            advance(text, s)
+            return
+        else
+            advance(text, s)
+
+fn rust_word(text: StrView, decls: @&Vec<Decl>, word: StrView, spot: Spot, wait: u8) -> u8
+    if wait == WAIT_LET and word.eq("mut")
+        return WAIT_VAR
+    if wait == WAIT_FN
+        note_decl(text, decls, spot, "function")
+        return WAIT_NONE
+    if wait == WAIT_TYPE
+        note_decl(text, decls, spot, "type")
+        return WAIT_NONE
+    if wait == WAIT_VAR or wait == WAIT_LET
+        note_decl(text, decls, spot, "variable")
+        return WAIT_NONE
+    if word.eq("fn")
+        return WAIT_FN
+    if rust_intro(word)
+        return WAIT_TYPE
+    if word.eq("let")
+        return WAIT_LET
+    if word.eq("const") or word.eq("static")
+        return WAIT_VAR
+    WAIT_NONE
+
+fn scan_rust(text: StrView, decls: @&Vec<Decl>)
+    var s = Scan { i: 0, line: 0, col: 0 }
+    var wait: u8 = WAIT_NONE
+    var depth: i64 = 0
+    var in_string = false
+    var escape = false
+    while s.i < text.len
+        let c = text.get(s.i)
+        if depth > 0
+            if c == '/' and sense_at(text, s.i + 1) == '*'
+                depth += 1
+                advance(text, @&s)
+                advance(text, @&s)
+            else if c == '*' and sense_at(text, s.i + 1) == '/'
+                depth -= 1
+                advance(text, @&s)
+                advance(text, @&s)
+            else
+                advance(text, @&s)
+        else if in_string
+            if escape
+                escape = false
+                advance(text, @&s)
+            else if c == '\\'
+                escape = true
+                advance(text, @&s)
+            else if c == '"' or c == '\n'
+                in_string = false
+                advance(text, @&s)
+            else
+                advance(text, @&s)
+        else if is_hspace(c) or c == '\n'
+            advance(text, @&s)
+        else if c == '/' and sense_at(text, s.i + 1) == '/'
+            skip_line(text, @&s)
+        else if c == '/' and sense_at(text, s.i + 1) == '*'
+            depth = 1
+            advance(text, @&s)
+            advance(text, @&s)
+        else if c == 'r' or c == 'b'
+            let hashes = rust_raw_hashes(text, s.i)
+            if hashes >= 0
+                skip_raw(text, @&s, hashes)
+            else
+                let spot = read_ident(text, @&s)
+                wait = rust_word(text, decls, spot_name(text, spot), spot, wait)
+        else if c == '"'
+            in_string = true
+            advance(text, @&s)
+        else if c == '\''
+            skip_rust_tick(text, @&s)
+        else if name_start(c)
+            let spot = read_ident(text, @&s)
+            wait = rust_word(text, decls, spot_name(text, spot), spot, wait)
+        else
+            advance(text, @&s)
+
+# ============================================================================
+# Python
+# ============================================================================
+
+fn open_py_string(text: StrView, s: @&Scan, q: u8) -> u8
+    if sense_at(text, s.i + 1) == q and sense_at(text, s.i + 2) == q
+        advance(text, s)
+        advance(text, s)
+        advance(text, s)
+        return q
+    advance(text, s)
+    while s.i < text.len
+        let c = text.get(s.i)
+        if c == '\\'
+            advance(text, s)
+            advance(text, s)
+        else if c == q or c == '\n'
+            advance(text, s)
+            return 0
+        else
+            advance(text, s)
+    0
+
+fn assigns(text: StrView, i: i64) -> bool
+    var j = i
+    while j < text.len
+        let c = text.get(j)
+        if c != ' ' and c != '\t'
+            return c == '=' and sense_at(text, j + 1) != '='
+        j += 1
+    false
+
+fn python_word(text: StrView, decls: @&Vec<Decl>, word: StrView, spot: Spot, wait: u8, at: i64) -> u8
+    if wait == WAIT_ASYNC
+        if word.eq("def")
+            return WAIT_FN
+        return WAIT_NONE
+    if wait == WAIT_FN
+        note_decl(text, decls, spot, "function")
+        return WAIT_NONE
+    if wait == WAIT_CLASS
+        note_decl(text, decls, spot, "class")
+        return WAIT_NONE
+    if word.eq("def")
+        return WAIT_FN
+    if word.eq("class")
+        return WAIT_CLASS
+    if word.eq("async")
+        return WAIT_ASYNC
+    if assigns(text, at)
+        note_decl(text, decls, spot, "variable")
+    WAIT_NONE
+
+fn scan_python(text: StrView, decls: @&Vec<Decl>)
+    var s = Scan { i: 0, line: 0, col: 0 }
+    var triple: u8 = 0
+    var wait: u8 = WAIT_NONE
+    while s.i < text.len
+        if triple != 0
+            if sense_at(text, s.i) == triple and sense_at(text, s.i + 1) == triple and sense_at(text, s.i + 2) == triple
+                advance(text, @&s)
+                advance(text, @&s)
+                advance(text, @&s)
+                triple = 0
+            else
+                advance(text, @&s)
+        else
+            let c = text.get(s.i)
+            if c == '#'
+                skip_line(text, @&s)
+            else if c == '"' or c == '\''
+                triple = open_py_string(text, @&s, c)
+            else if name_start(c)
+                let spot = read_ident(text, @&s)
+                wait = python_word(text, decls, spot_name(text, spot), spot, wait, s.i)
+            else
+                advance(text, @&s)
+
+# ============================================================================
+# Javascript
+# ============================================================================
+
+fn js_word(text: StrView, decls: @&Vec<Decl>, word: StrView, spot: Spot, wait: u8) -> u8
+    if wait == WAIT_ASYNC
+        if word.eq("function")
+            return WAIT_FN
+        return WAIT_NONE
+    if wait == WAIT_FN
+        note_decl(text, decls, spot, "function")
+        return WAIT_NONE
+    if wait == WAIT_CLASS
+        note_decl(text, decls, spot, "class")
+        return WAIT_NONE
+    if wait == WAIT_VAR
+        note_decl(text, decls, spot, "variable")
+        return WAIT_NONE
+    if word.eq("function")
+        return WAIT_FN
+    if word.eq("class")
+        return WAIT_CLASS
+    if word.eq("async")
+        return WAIT_ASYNC
+    if word.eq("const") or word.eq("let") or word.eq("var")
+        return WAIT_VAR
+    WAIT_NONE
+
+fn scan_js(text: StrView, decls: @&Vec<Decl>)
+    var s = Scan { i: 0, line: 0, col: 0 }
+    var wait: u8 = WAIT_NONE
+    var block = false
+    var in_string = false
+    var quote: u8 = 0
+    var escape = false
+    while s.i < text.len
+        let c = text.get(s.i)
+        if block
+            if c == '*' and sense_at(text, s.i + 1) == '/'
+                advance(text, @&s)
+                advance(text, @&s)
+                block = false
+            else
+                advance(text, @&s)
+        else if in_string
+            if escape
+                escape = false
+                advance(text, @&s)
+            else if c == '\\'
+                escape = true
+                advance(text, @&s)
+            else if c == quote or (c == '\n' and quote != '`')
+                in_string = false
+                advance(text, @&s)
+            else
+                advance(text, @&s)
+        else if is_hspace(c) or c == '\n'
+            advance(text, @&s)
+        else if c == '/' and sense_at(text, s.i + 1) == '/'
+            skip_line(text, @&s)
+        else if c == '/' and sense_at(text, s.i + 1) == '*'
+            advance(text, @&s)
+            advance(text, @&s)
+            block = true
+        else if c == '"' or c == '\'' or c == '`'
+            quote = c
+            in_string = true
+            advance(text, @&s)
+        else if name_start(c)
+            let spot = read_ident(text, @&s)
+            wait = js_word(text, decls, spot_name(text, spot), spot, wait)
+        else
+            advance(text, @&s)
+
+# ============================================================================
+# Bash
+# ============================================================================
+
+fn bash_word(text: StrView, decls: @&Vec<Decl>, word: StrView, spot: Spot, wait: u8, at: i64) -> u8
+    if wait == WAIT_FN
+        note_decl(text, decls, spot, "function")
+        return WAIT_NONE
+    if word.eq("function")
+        return WAIT_FN
+    let n = next_code(text, at)
+    if n == '('
+        note_decl(text, decls, spot, "function")
+    else if n == '='
+        note_decl(text, decls, spot, "variable")
+    WAIT_NONE
+
+fn scan_bash(text: StrView, decls: @&Vec<Decl>)
+    var s = Scan { i: 0, line: 0, col: 0 }
+    var wait: u8 = WAIT_NONE
+    var quote: u8 = 0
+    while s.i < text.len
+        let c = text.get(s.i)
+        if quote != 0
+            if quote == '"' and c == '\\'
+                advance(text, @&s)
+                advance(text, @&s)
+            else if c == quote
+                quote = 0
+                advance(text, @&s)
+            else
+                advance(text, @&s)
+        else if c == '#'
+            skip_line(text, @&s)
+        else if c == '"' or c == '\''
+            quote = c
+            advance(text, @&s)
+        else if name_start(c)
+            let spot = read_ident(text, @&s)
+            wait = bash_word(text, decls, spot_name(text, spot), spot, wait, s.i)
+        else
+            advance(text, @&s)
+
+# ============================================================================
+# Make
+# ============================================================================
+
+fn dollar_in(text: StrView, from: i64, to: i64) -> bool
+    var i = from
+    while i < to and i < text.len
+        if text.get(i) == '$'
+            return true
+        i += 1
+    false
+
+fn rule_colon(text: StrView, from: i64, to: i64) -> i64
+    var i = from
+    while i < to
+        let c = text.get(i)
+        if c == '#'
+            return to
+        if c == '\\'
+            i += 1
+            if i < to
+                i += 1
+        else if c == ':'
+            var n = i
+            while n < to and text.get(n) == ':'
+                n += 1
+            if n < to and text.get(n) == '='
+                return to
+            return i
+        else
+            i += 1
+    to
+
+fn scan_make_line(text: StrView, from: i64, to: i64, line_no: i64, decls: @&Vec<Decl>)
+    if from >= to or from >= text.len
+        return
+    if text.get(from) == '\t'
+        return
+    let colon = rule_colon(text, from, to)
+    if colon >= to
+        return
+    var i = from
+    while i < colon
+        while i < colon and is_hspace(text.get(i))
+            i += 1
+        let start = i
+        while i < colon and not is_hspace(text.get(i))
+            i += 1
+        if i > start and not dollar_in(text, start, i)
+            let spot = Spot { at: start, len: i - start, line: line_no, col: start - from }
+            note_decl(text, decls, spot, "target")
+
+fn scan_make(text: StrView, decls: @&Vec<Decl>)
+    var line_no: i64 = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    while i < text.len
+        if text.get(i) == '\n'
+            scan_make_line(text, start, i, line_no, decls)
+            line_no += 1
+            start = i + 1
+        i += 1
+    scan_make_line(text, start, text.len, line_no, decls)
+
+# ============================================================================
+# Terraform / HCL
+# ============================================================================
+
+fn read_hcl_string(text: StrView, s: @&Scan) -> Spot
+    advance(text, s)
+    let at = s.i
+    let line = s.line
+    let col = s.col
+    while s.i < text.len
+        let c = text.get(s.i)
+        if c == '\\'
+            advance(text, s)
+            advance(text, s)
+        else if c == '"'
+            let len = s.i - at
+            advance(text, s)
+            return Spot { at: at, len: len, line: line, col: col }
+        else if c == '\n'
+            advance(text, s)
+            return spot_none()
+        else
+            advance(text, s)
+    spot_none()
+
+fn scan_hcl(text: StrView, decls: @&Vec<Decl>)
+    var s = Scan { i: 0, line: 0, col: 0 }
+    var block = false
+    var id = spot_none()
+    var label = spot_none()
+    var have_id = false
+    var have_label = false
+    while s.i < text.len
+        let c = text.get(s.i)
+        if block
+            if c == '*' and sense_at(text, s.i + 1) == '/'
+                advance(text, @&s)
+                advance(text, @&s)
+                block = false
+            else
+                advance(text, @&s)
+        else if c == '/' and sense_at(text, s.i + 1) == '/'
+            skip_line(text, @&s)
+        else if c == '#'
+            skip_line(text, @&s)
+        else if c == '/' and sense_at(text, s.i + 1) == '*'
+            advance(text, @&s)
+            advance(text, @&s)
+            block = true
+        else if c == '"'
+            let body = read_hcl_string(text, @&s)
+            if have_id and body.len > 0
+                label = body
+                have_label = true
+        else if c == '=' and sense_at(text, s.i + 1) != '=' and sense_at(text, s.i - 1) != '='
+            if have_id and not have_label
+                note_decl(text, decls, id, "attribute")
+            have_id = false
+            have_label = false
+            advance(text, @&s)
+        else if c == '{'
+            if have_label
+                note_decl(text, decls, label, "block")
+            have_id = false
+            have_label = false
+            advance(text, @&s)
+        else if name_start(c)
+            id = read_ident(text, @&s)
+            have_id = true
+            have_label = false
+        else
+            advance(text, @&s)

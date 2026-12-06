@@ -37,7 +37,10 @@
 # Boots use KVM where /dev/kvm opens and QEMU's KVM accelerator starts
 # (the probe is test_tier1_boot.sh's), else TCG, said once up front.
 #
-# Usage: tools/test_harland_console.sh
+# Usage: tools/test_harland_console.sh [SESSION]
+#        With no SESSION, the six boots below. With one, only that boot.
+#        `sense` checks highlighting and completion on /tmp/sense.py and
+#        uses no storage disk.
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #                        editor's build/builder) without building
 #        BOOT_TIMEOUT=N  seconds to wait for each prompt or frame (default 120)
@@ -187,12 +190,29 @@ boot() {
     fi
 }
 
-boot first "" yes
-boot reboot "" yes
-boot fault-persist fault-persist yes
-boot fault-sync fault-sync yes
-boot after-faults "" yes
-boot ram-only "" no
+run_one() {
+    case "$1" in
+        sense|ram-only) boot "$1" "" no ;;
+        fault-persist) boot fault-persist fault-persist yes ;;
+        fault-sync) boot fault-sync fault-sync yes ;;
+        first|reboot|after-faults) boot "$1" "" yes ;;
+        *) echo "FAIL: unknown session: $1"; exit 1 ;;
+    esac
+}
+
+if [ $# -eq 0 ]; then
+    boot first "" yes
+    boot reboot "" yes
+    boot fault-persist fault-persist yes
+    boot fault-sync fault-sync yes
+    boot after-faults "" yes
+    boot ram-only "" no
+elif [ $# -eq 1 ]; then
+    run_one "$1"
+else
+    echo "usage: $0 [SESSION]" >&2
+    exit 2
+fi
 
 [ "$rc" -eq 0 ] && echo "PASS: Buddhafinger's Harland console acceptance"
 exit "$rc"

@@ -1,0 +1,260 @@
+# syntax/lang_rust.ritz - Rust's lexical colors.
+#
+# One line under the registry's interface (syntax/langs.ritz). A block
+# comment nests, and a raw string `r#"..."#` can span lines. LineState.mode
+# is R_CODE, R_BLOCK or R_RAW; depth is the comment nesting or the raw
+# string's hash count. What the lexer does not recognize is plain text.
+
+import ritzlib.gvec
+import ritzlib.strview { StrView }
+
+import syntax.lexer { Kind, LineState, Token }
+
+const R_CODE: u8 = 0
+const R_BLOCK: u8 = 1
+const R_RAW: u8 = 2
+
+const RUST_KEYWORDS: [35]StrView = [
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+    "extern", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
+    "move", "mut", "pub", "ref", "return", "self", "static", "struct", "super", "trait",
+    "type", "unsafe", "use", "where", "while"
+]
+
+const RUST_LITERALS: [4]StrView = ["true", "false", "Some", "None"]
+
+const RUST_TYPES: [16]StrView = [
+    "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128",
+    "isize", "usize", "f32", "f64", "bool", "Self"
+]
+
+# Rust's reserved words, for completion.
+pub fn rust_keywords() -> Vec<StrView>
+    var v = vec_with_cap<StrView>(35)
+    for w in RUST_KEYWORDS
+        v.push(w)
+    v
+
+fn listed(words: [StrView], w: StrView) -> bool
+    for k in words
+        if k.eq(w)
+            return true
+    false
+
+# ============================================================================
+# Bytes
+# ============================================================================
+
+fn digit(c: u8) -> bool
+    c >= '0' and c <= '9'
+
+fn hex(c: u8) -> bool
+    digit(c) or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F')
+
+fn ident_start(c: u8) -> bool
+    (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_'
+
+fn ident_byte(c: u8) -> bool
+    ident_start(c) or digit(c)
+
+fn at(s: StrView, i: i64) -> u8
+    if i >= 0 and i < s.len then s.get(i) else 0
+
+fn push(out: @&Vec<Token>, start: i64, end: i64, kind: Kind)
+    if end > start
+        out.push(Token { start: start, len: end - start, kind: kind })
+
+fn close_code(state: @&LineState)
+    state.mode = R_CODE
+    state.depth = 0
+
+# ============================================================================
+# The line lexer
+# ============================================================================
+
+# Append `line`'s Rust tokens to `out`. `state` is what the previous line
+# left open and becomes what this line leaves open.
+pub fn lex_rust_line(line: StrView, state: @&LineState, out: @&Vec<Token>)
+    var i: i64 = 0
+    if state.mode == R_BLOCK
+        i = block(line, 0, state.depth, state, out)
+    else if state.mode == R_RAW
+        i = raw_body(line, 0, 0, state.depth, state, out)
+    while i < line.len
+        i = code(line, i, state, out)
+
+fn code(line: StrView, i: i64, state: @&LineState, out: @&Vec<Token>) -> i64
+    let c = line.get(i)
+    let n = at(line, i + 1)
+    if c == ' ' or c == '\t'
+        return i + 1
+    if c == '/' and n == '/'
+        push(out, i, line.len, Kind.Comment)
+        close_code(state)
+        return line.len
+    if c == '/' and n == '*'
+        return block(line, i, 0, state, out)
+    if c == '"'
+        return string_body(line, i, state, out)
+    if c == '\''
+        return tick(line, i, state, out)
+    if c == 'r' or c == 'b'
+        let raw_at = raw_open(line, i)
+        if raw_at >= 0
+            return raw_at_open(line, i, raw_at, state, out)
+    if digit(c)
+        return number(line, i, state, out)
+    if ident_start(c)
+        return word(line, i, state, out)
+    close_code(state)
+    i + 1
+
+# The index of `"` that opens a raw string at `i` (`r` or `b` `r`, then
+# hashes), or -1 when `i` is an ordinary word.
+fn raw_open(line: StrView, i: i64) -> i64
+    var j: i64 = i
+    if line.get(j) == 'b'
+        j += 1
+        if at(line, j) != 'r'
+            return -1
+    if at(line, j) != 'r'
+        return -1
+    j += 1
+    while at(line, j) == '#'
+        j += 1
+    if at(line, j) == '"' then j else -1
+
+fn raw_at_open(line: StrView, start: i64, quote: i64, state: @&LineState, out: @&Vec<Token>) -> i64
+    let hashes = quote - start - 1
+    if line.get(start) == 'b'
+        let hashes_b = quote - (start + 2)
+        return raw_body(line, start, quote + 1, hashes_b as u8, state, out)
+    raw_body(line, start, quote + 1, hashes as u8, state, out)
+
+# A raw string body. `hashes` close it: `"` then that many `#`.
+fn raw_body(line: StrView, start: i64, from: i64, hashes: u8, state: @&LineState, out: @&Vec<Token>) -> i64
+    var j: i64 = from
+    while j < line.len
+        if line.get(j) == '"' and hashes_at(line, j + 1, hashes)
+            let end = j + 1 + (hashes as i64)
+            push(out, start, end, Kind.String)
+            close_code(state)
+            return end
+        j += 1
+    push(out, start, line.len, Kind.String)
+    state.mode = R_RAW
+    state.depth = hashes
+    line.len
+
+fn hashes_at(line: StrView, i: i64, hashes: u8) -> bool
+    var k: i64 = 0
+    let n = hashes as i64
+    while k < n
+        if at(line, i + k) != '#'
+            return false
+        k += 1
+    true
+
+# A block comment from `i`, already `depth` levels deep before this line
+# (0 when `i` points at a fresh `/*`).
+fn block(line: StrView, i: i64, depth: u8, state: @&LineState, out: @&Vec<Token>) -> i64
+    var d: i64 = depth as i64
+    var j: i64 = i
+    if d == 0 and at(line, j) == '/' and at(line, j + 1) == '*'
+        d = 1
+        j += 2
+    while j < line.len
+        if line.get(j) == '/' and at(line, j + 1) == '*'
+            d += 1
+            j += 2
+        else if line.get(j) == '*' and at(line, j + 1) == '/'
+            d -= 1
+            j += 2
+            if d == 0
+                push(out, i, j, Kind.Comment)
+                close_code(state)
+                return j
+        else
+            j += 1
+    push(out, i, line.len, Kind.Comment)
+    state.mode = R_BLOCK
+    state.depth = d as u8
+    line.len
+
+fn string_body(line: StrView, i: i64, state: @&LineState, out: @&Vec<Token>) -> i64
+    var run: i64 = i
+    var j: i64 = i + 1
+    while j < line.len
+        let c = line.get(j)
+        if c == '\\'
+            push(out, run, j, Kind.String)
+            let n = if j + 1 < line.len then 2 else 1
+            push(out, j, j + n, Kind.Escape)
+            j += n
+            run = j
+        else if c == '"'
+            push(out, run, j + 1, Kind.String)
+            close_code(state)
+            return j + 1
+        else
+            j += 1
+    push(out, run, line.len, Kind.String)
+    close_code(state)
+    line.len
+
+# A character literal, or a lifetime `'name` left as plain text.
+fn tick(line: StrView, i: i64, state: @&LineState, out: @&Vec<Token>) -> i64
+    let n = at(line, i + 1)
+    if n == '\\'
+        var j: i64 = i + 2
+        while j < line.len and line.get(j) != '\''
+            j += 1
+        let end = if j < line.len then j + 1 else line.len
+        push(out, i, end, Kind.Char)
+        close_code(state)
+        return end
+    if n != 0 and at(line, i + 2) == '\''
+        push(out, i, i + 3, Kind.Char)
+        close_code(state)
+        return i + 3
+    close_code(state)
+    if ident_start(n)
+        var j: i64 = i + 2
+        while ident_byte(at(line, j))
+            j += 1
+        return j
+    i + 1
+
+fn number(line: StrView, i: i64, state: @&LineState, out: @&Vec<Token>) -> i64
+    var j: i64 = i
+    let n = at(line, j + 1)
+    if line.get(j) == '0' and (n == 'x' or n == 'X' or n == 'b' or n == 'B' or n == 'o' or n == 'O')
+        j += 2
+        while hex(at(line, j)) or at(line, j) == '_'
+            j += 1
+    else
+        while digit(at(line, j)) or at(line, j) == '_'
+            j += 1
+        if at(line, j) == '.' and digit(at(line, j + 1))
+            j += 1
+            while digit(at(line, j)) or at(line, j) == '_'
+                j += 1
+    while ident_byte(at(line, j))
+        j += 1
+    push(out, i, j, Kind.Number)
+    close_code(state)
+    j
+
+fn word(line: StrView, i: i64, state: @&LineState, out: @&Vec<Token>) -> i64
+    var j: i64 = i + 1
+    while ident_byte(at(line, j))
+        j += 1
+    let w = line.slice(i, j)
+    if listed(@RUST_KEYWORDS, w)
+        push(out, i, j, Kind.Keyword)
+    else if listed(@RUST_LITERALS, w)
+        push(out, i, j, Kind.Literal)
+    else if listed(@RUST_TYPES, w)
+        push(out, i, j, Kind.Type)
+    close_code(state)
+    j

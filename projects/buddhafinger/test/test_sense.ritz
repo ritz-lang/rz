@@ -1,0 +1,317 @@
+# test/test_sense.ritz - highlighting, completion and intellisense for the
+# eight languages the editor colors without a language server.
+#
+# Each test drives the shipped highlighter (syntax/highlight.ritz through
+# render_styled) and the shipped editor commands: Ctrl-N, K and gd.
+
+import ritzlib.gvec
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.string
+import ritzlib.strview { StrView }
+import ritzlib.termsession { Key }
+
+import core.buffer { Buffer }
+import core.editor { Editor, editor_open, handle_key }
+import core.files { FileStore, JournalError, LoadError, PathList, SaveError, path_list_new }
+import core.mappings { parse_keys }
+import core.modes { Mode }
+import core.screen { LineSource, NumberMode, Screen, Size, Status, render_styled, screen_new, style_eq, view_new }
+import syntax.highlight { highlighter_new, kind_style }
+import syntax.langs { lang_for }
+import syntax.lexer { Kind }
+
+# ============================================================================
+# A line source, as test_highlight.ritz draws one
+# ============================================================================
+
+struct Lines
+    data: Vec<u8>
+    starts: Vec<i64>
+
+impl LineSource for Lines
+    fn line_count(self: @Lines) -> i64
+        self.starts.len() - 1
+
+    fn line(self: @Lines, l: i64) -> [u8]
+        let all = span_from_vec<u8>(@self.data)
+        all.slice(self.starts.get(l), self.starts.get(l + 1) - 1)
+
+fn lines_of(s: StrView) -> Lines
+    var data: Vec<u8> = vec_new<u8>()
+    var starts: Vec<i64> = vec_new<i64>()
+    starts.push(0)
+    for i in 0..s.len
+        let c = s.get(i)
+        if c == '\n'
+            starts.push(data.len() + 1)
+        data.push(c)
+    starts.push(data.len() + 1)
+    Lines { data: data, starts: starts }
+
+fn status() -> Status
+    Status { name: "a.py", dirty: false, mode: Mode.Normal, lang: "" }
+
+# `text` drawn with no gutter, in the language `path` selects.
+fn paint(path: StrView, text: StrView) -> Screen
+    var scr = screen_new(Size { rows: 16, cols: 48 })
+    var view = view_new()
+    view.number = NumberMode.None
+    var hl = highlighter_new()
+    let first = text.take(text.find_byte('\n'))
+    match lang_for(path, first)
+        Some(l) => hl.set_lang(l)
+        None => pass
+    let src = lines_of(text)
+    render_styled(@&scr, @src, @&view, @&hl, status(), "")
+    scr
+
+[[test_helper]]
+fn keyword_at(scr: @Screen, row: i64, col: i64)
+    assert style_eq(scr.cell(row, col).style, kind_style(Kind.Keyword)), "keyword"
+
+[[test_helper]]
+fn comment_at(scr: @Screen, row: i64, col: i64)
+    assert style_eq(scr.cell(row, col).style, kind_style(Kind.Comment)), "comment"
+
+[[test_helper]]
+fn string_at(scr: @Screen, row: i64, col: i64)
+    assert style_eq(scr.cell(row, col).style, kind_style(Kind.String)), "string"
+
+[[test_helper]]
+fn number_at(scr: @Screen, row: i64, col: i64)
+    assert style_eq(scr.cell(row, col).style, kind_style(Kind.Number)), "number"
+
+# ============================================================================
+# The editor, driven by the same keys a session types
+# ============================================================================
+
+struct NoFiles
+    saves: i64
+
+impl FileStore for NoFiles
+    fn load(self: @&NoFiles, path: StrView) -> Result<Vec<u8>, LoadError>
+        Err(LoadError.NotFound)
+
+    fn save(self: @&NoFiles, path: StrView, buf: @Buffer) -> Result<(), SaveError>
+        self.saves += 1
+        Ok(())
+
+    fn list(self: @&NoFiles, limit: i64) -> PathList
+        path_list_new()
+
+    fn journal_recover(self: @&NoFiles, path: StrView) -> Result<Vec<u8>, JournalError>
+        Err(JournalError.Missing)
+
+    fn journal_write(self: @&NoFiles, path: StrView, data: [u8]) -> Result<(), JournalError>
+        Ok(())
+
+    fn journal_remove(self: @&NoFiles, path: StrView) -> Result<(), JournalError>
+        Ok(())
+
+fn feed(ed: @&Editor, keys: StrView)
+    var files = NoFiles { saves: 0 }
+    let ks = parse_keys(keys, Key.Char('\\' as u32))
+    for i in 0..ks.len()
+        handle_key<NoFiles>(ed, @&files, ks.get(i))
+
+fn open(path: StrView, text: StrView) -> Editor
+    editor_open(path, span_from_strview(text))
+
+fn holds(ed: @Editor, want: StrView) -> bool
+    let out = ed.buf().serialize()
+    out.as_view().eq(want)
+
+fn at(ed: @Editor, line: i64, col: i64) -> bool
+    ed.cursor.line == line and ed.cursor.col == col
+
+fn says(ed: @Editor, want: StrView) -> bool
+    ed.message.as_view().eq(want)
+
+fn offered(ed: @Editor, name: StrView) -> bool
+    var i: i64 = 0
+    while i < ed.completion_count()
+        if ed.completion_label(i).eq(name)
+            return true
+        i += 1
+    false
+
+# Ctrl-N after the prefix on the last line offers `keyword` and `name`.
+# `$a` is append at the end of that line: the cursor then sits just past
+# the prefix. Accepting `name` leaves the buffer as `after`.
+[[test_helper]]
+fn accepted(path: StrView, before: StrView, keyword: StrView, name: StrView, after: StrView)
+    var ed = open(path, before)
+    feed(@&ed, "G$a<C-n>")
+    assert offered(@ed, keyword), "a keyword matches the prefix"
+    assert offered(@ed, name), "a declared name matches the prefix"
+    var steps: i64 = 0
+    let n = ed.completion_count()
+    while steps < n and not ed.completion_label(ed.completion_selected()).eq(name)
+        feed(@&ed, "<C-n>")
+        steps += 1
+    assert ed.completion_label(ed.completion_selected()).eq(name), "the name can be accepted"
+    let chosen = string_from(ed.completion_label(ed.completion_selected()))
+    feed(@&ed, "<CR>")
+    assert holds(@ed, after), "accepting inserts the name"
+    assert after.ends_with(chosen.as_view()), "the buffer ends with the accepted label"
+
+# K on the last line names the declaration; gd lands on it.
+[[test_helper]]
+fn defined(path: StrView, text: StrView, message: StrView, line: i64, col: i64)
+    var ed = open(path, text)
+    feed(@&ed, "G")
+    assert ed.cursor.col == 0, "the use starts the last line"
+    feed(@&ed, "K")
+    assert says(@ed, message), "inspection names the declaration"
+    feed(@&ed, "gd")
+    assert at(@ed, line, col), "go to definition lands on the declaration"
+
+# gd on a name the buffer does not declare stays put and invents nothing.
+[[test_helper]]
+fn undefined(path: StrView, text: StrView)
+    var ed = open(path, text)
+    feed(@&ed, "G")
+    let stay_line = ed.cursor.line
+    let stay_col = ed.cursor.col
+    feed(@&ed, "gd")
+    assert says(@ed, "no definition"), "an undeclared name has no definition"
+    assert at(@ed, stay_line, stay_col), "an undeclared name does not move the cursor"
+
+# ============================================================================
+# Python
+# ============================================================================
+
+[[test]]
+fn test_python_highlights_completes_and_defines() -> i32
+    let drawn = paint("a.py", "def f():  # c\n    x = \"\"\"\nstill\"\"\"\n    n = 3")
+    keyword_at(@drawn, 0, 0)
+    comment_at(@drawn, 0, 10)
+    string_at(@drawn, 1, 8)
+    string_at(@drawn, 2, 0)
+    number_at(@drawn, 3, 8)
+    accepted("a.py", "def widget():\n    return 1\n\nw", "while", "widget", "def widget():\n    return 1\n\nwidget")
+    defined("a.py", "def widget():\n    return 1\n\nwidget()", "function widget", 0, 4)
+    undefined("a.py", "def widget():\n    return 1\n\nnope")
+    0
+
+# ============================================================================
+# Javascript
+# ============================================================================
+
+[[test]]
+fn test_javascript_highlights_completes_and_defines() -> i32
+    let drawn = paint("a.js", "function f() { /* c\nstill\n*/\n    let s = \"hi\";\n    let n = 1;")
+    keyword_at(@drawn, 0, 0)
+    comment_at(@drawn, 0, 15)
+    comment_at(@drawn, 1, 0)
+    string_at(@drawn, 3, 12)
+    number_at(@drawn, 4, 12)
+    accepted("a.js", "function widget() {\n    return 1;\n}\n\nw", "while", "widget", "function widget() {\n    return 1;\n}\n\nwidget")
+    defined("a.js", "function widget() {\n    return 1;\n}\n\nwidget()", "function widget", 0, 9)
+    undefined("a.js", "function widget() {\n    return 1;\n}\n\nnope")
+    0
+
+# ============================================================================
+# C
+# ============================================================================
+
+[[test]]
+fn test_c_highlights_completes_and_defines() -> i32
+    let drawn = paint("a.c", "int f() { /* c\nstill\n*/\n    char *s = \"hi\";\n    int n = 1;")
+    keyword_at(@drawn, 0, 0)
+    comment_at(@drawn, 0, 10)
+    comment_at(@drawn, 1, 0)
+    string_at(@drawn, 3, 14)
+    number_at(@drawn, 4, 12)
+    accepted("a.c", "int widget(int n) {\n    return n;\n}\n\nw", "while", "widget", "int widget(int n) {\n    return n;\n}\n\nwidget")
+    defined("a.c", "int widget(int n) {\n    return n;\n}\n\nwidget(1)", "function widget", 0, 4)
+    undefined("a.c", "int widget(int n) {\n    return n;\n}\n\nnope")
+    0
+
+# ============================================================================
+# C++
+# ============================================================================
+
+[[test]]
+fn test_cpp_highlights_completes_and_defines() -> i32
+    let drawn = paint("a.cpp", "class f { /* c\nstill\n*/\n    char *s = \"hi\";\n    int n = 1;")
+    keyword_at(@drawn, 0, 0)
+    comment_at(@drawn, 0, 10)
+    comment_at(@drawn, 1, 0)
+    string_at(@drawn, 3, 14)
+    number_at(@drawn, 4, 12)
+    accepted("a.cpp", "int widget(int n) {\n    return n;\n}\n\nw", "while", "widget", "int widget(int n) {\n    return n;\n}\n\nwidget")
+    defined("a.cpp", "int widget(int n) {\n    return n;\n}\n\nwidget(1)", "function widget", 0, 4)
+    undefined("a.cpp", "int widget(int n) {\n    return n;\n}\n\nnope")
+    0
+
+# ============================================================================
+# Rust
+# ============================================================================
+
+[[test]]
+fn test_rust_highlights_completes_and_defines() -> i32
+    let drawn = paint("a.rs", "fn f() { /* c\nstill\n*/\n    let s = \"hi\";\n    let n = 1;")
+    keyword_at(@drawn, 0, 0)
+    comment_at(@drawn, 0, 9)
+    comment_at(@drawn, 1, 0)
+    string_at(@drawn, 3, 12)
+    number_at(@drawn, 4, 12)
+    accepted("a.rs", "fn widget() {\n    return;\n}\n\nw", "while", "widget", "fn widget() {\n    return;\n}\n\nwidget")
+    defined("a.rs", "fn widget() {\n    return;\n}\n\nwidget()", "function widget", 0, 3)
+    undefined("a.rs", "fn widget() {\n    return;\n}\n\nnope")
+    0
+
+# ============================================================================
+# Bash
+# ============================================================================
+
+[[test]]
+fn test_bash_highlights_completes_and_defines() -> i32
+    let drawn = paint("a.sh", "if true; then # c\n    msg=\"hello\nstill\"\n    echo 1")
+    keyword_at(@drawn, 0, 0)
+    comment_at(@drawn, 0, 14)
+    string_at(@drawn, 1, 8)
+    string_at(@drawn, 2, 0)
+    number_at(@drawn, 3, 9)
+    accepted("a.sh", "widget() {\n    echo 1\n}\n\nw", "while", "widget", "widget() {\n    echo 1\n}\n\nwidget")
+    defined("a.sh", "widget() {\n    echo 1\n}\n\nwidget", "function widget", 0, 0)
+    undefined("a.sh", "widget() {\n    echo 1\n}\n\nnope")
+    0
+
+# ============================================================================
+# Makefile
+# ============================================================================
+
+[[test]]
+fn test_make_highlights_completes_and_defines() -> i32
+    let drawn = paint("Makefile", "# c \\\nstill\nN = 1\nMSG = \"hi\"\ndefine")
+    comment_at(@drawn, 0, 0)
+    comment_at(@drawn, 1, 0)
+    keyword_at(@drawn, 4, 0)
+    number_at(@drawn, 2, 4)
+    string_at(@drawn, 3, 6)
+    accepted("Makefile", "deploy:\n\techo\n\nd", "define", "deploy", "deploy:\n\techo\n\ndeploy")
+    defined("Makefile", "deploy:\n\techo\n\ndeploy", "target deploy", 0, 0)
+    undefined("Makefile", "deploy:\n\techo\n\nnope")
+    0
+
+# ============================================================================
+# Terraform / HCL
+# ============================================================================
+
+[[test]]
+fn test_terraform_highlights_completes_and_defines() -> i32
+    let drawn = paint("a.tf", "/* c\nstill\n*/\nvariable \"vpc\" {\n  n = 1\n  s = \"hi\"\n}")
+    comment_at(@drawn, 0, 0)
+    comment_at(@drawn, 1, 0)
+    keyword_at(@drawn, 3, 0)
+    string_at(@drawn, 3, 9)
+    number_at(@drawn, 4, 6)
+    string_at(@drawn, 5, 6)
+    accepted("a.tf", "variable \"vpc\" {\n}\n\nv", "variable", "vpc", "variable \"vpc\" {\n}\n\nvpc")
+    defined("a.tf", "variable \"vpc\" {\n}\n\nvpc", "block vpc", 0, 10)
+    undefined("a.tf", "variable \"vpc\" {\n}\n\nnope")
+    0
