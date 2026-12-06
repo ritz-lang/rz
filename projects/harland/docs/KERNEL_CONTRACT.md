@@ -285,12 +285,12 @@ fn sys_tty_attach(fd: i32, on: i32) -> i32
 
 - **on**: non-zero attaches the calling process as the console's input
   owner; 0 detaches. Either call flushes the input typed so far: the line
-  discipline's queue and a virtio keyboard's records (`input_poll` /
+  discipline's queue and the virtio input devices' records (`input_poll` /
   `input_read`, 50 and 51). The console is attached from boot, so input that
   arrives before init reads it is kept for init. While it is detached, the
   bytes its devices send (COM1's IRQ 4, the PS/2 keyboard's IRQ 1, the xHCI
   HID keyboard) are dropped at `tty_console_input`, not queued or echoed,
-  and the input syscalls drain the virtio keyboard and return nothing.
+  and the input syscalls drain the virtio input devices and return nothing.
   `ritzlib.termsession` attaches when a program enters raw mode, which is
   when it takes the terminal for input. Prism does so only after painting
   the login, so input typed during the splash or the UEFI hand-off is
@@ -471,7 +471,7 @@ pub struct CapInfo
 > **Struck.** This draft once numbered `SYS_SHM_CREATE` 50, `SYS_SHM_MAP` 51,
 > `SYS_SHM_UNMAP` 52, `SYS_IRQ_WAIT` 60, `SYS_DMA_ALLOC` 61, `SYS_DMA_FREE` 62,
 > `SYS_MMIO_MAP` 63 and `SYS_IRQ_ACK` 64. None of 50–64 is allocated for a
-> driver ABI: 50 and 51 are `InputPoll` and `InputRead`
+> driver ABI: 50, 51 and 52 are `InputPoll`, `InputRead` and `InputAxis`
 > (`syscall/numbers.ritz`), and 60 and 61 stay free for their Linux meanings.
 > Do not reintroduce these numbers. The live shared-memory calls are
 > `ShmCreate` (235) and `ShmMap` (227), below.

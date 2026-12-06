@@ -38,7 +38,9 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 # mode.
 # sys_unlinkat and sys_symlinkat (#5703) are the parent-relative unlink and
 # symlink ritzlib.confined wraps as Result<(), ConfineError> for checkout.
-PINS = {"out-param": (0, 10), "status-return": (0, 85)}  # #5300: pty/winsize syscall wrappers
+# sys_input_axis (#5890) is the raw 0-or--errno input_axis(2), wrapped as
+# Result<AxisRange, Errno> by ritzlib.input.input_axis_range.
+PINS = {"out-param": (0, 10), "status-return": (0, 86)}  # #5300: pty/winsize syscall wrappers
 
 
 def test_sys_c_shapes_only_go_down():

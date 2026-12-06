@@ -125,7 +125,7 @@ ABI = {
     "Statfs": 137,
     "IpcSend": 30, "IpcRecv": 31, "IpcClose": 33,
     "CapGrant": 40, "CapRevoke": 41, "CapDerive": 42, "CapInfo": 43, "CapCheck": 44,
-    "InputPoll": 50, "InputRead": 51,
+    "InputPoll": 50, "InputRead": 51, "InputAxis": 52,
     # Rmdir (84) and Unlink (87): Linux's numbers, the path as (bytes, len)
     # like Mkdir's (AGAST #4957).
     "Mkdir": 83, "Rmdir": 84, "Unlink": 87,
@@ -215,7 +215,7 @@ DISPATCHED = {
     "Exit", "Open", "Close", "Write", "DebugPrint", "Read", "Yield", "Getpid",
     "Readdir", "Spawn", "SpawnArgs", "SpawnBg", "Wait", "ChannelCreate", "IpcSend",
     "IpcRecv", "IpcClose", "CapGrant", "CapRevoke", "CapDerive", "CapInfo",
-    "CapCheck", "Mmap", "Munmap", "Getcwd", "Chdir", "InputPoll", "InputRead",
+    "CapCheck", "Mmap", "Munmap", "Getcwd", "Chdir", "InputPoll", "InputRead", "InputAxis",
     "AcpiPoweroff", "FbInfo", "FbMap", "FbEpoch", "Lseek", "Mkdir", "TtyGetattr", "TtySetattr", "TtySetfg",
     "Sync", "Smp", "ShmMap", "DrvIrqWait", "DrvMmioMap", "DrvDmaAlloc", "DrvDmaFree", "NetInfo", "NetAddr", "NetAttach", "Poll",
     "ShmWait", "ShmNotify", "NetPublish", "DrvNotifyWait",

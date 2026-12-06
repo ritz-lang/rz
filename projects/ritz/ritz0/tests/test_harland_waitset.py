@@ -663,12 +663,19 @@ fn main() -> i32
         return 13
     if not parked(o, BLOCK_WAIT)
         return 14
-    # The input device's MSI-X vector is an input change.
+    # Each input device's MSI-X vector is an input change; a polled one
+    # (IRQ_NO_VECTOR) registers nothing.
     waitset_input_vector(INPUT_VEC)
+    waitset_input_vector(IRQ_NO_VECTOR)
+    waitset_input_vector(INPUT_VEC + 2)
     park(d, BLOCK_WAIT)
     irq_object_fire_vector(INPUT_VEC as u64)
     if not running(d)
         return 15
+    park(d, BLOCK_WAIT)
+    irq_object_fire_vector(INPUT_VEC as u64 + 2)
+    if not running(d)
+        return 21
     park(d, BLOCK_WAIT)
     irq_object_fire_vector(INPUT_VEC as u64 + 1)
     if not parked(d, BLOCK_WAIT)
@@ -705,8 +712,8 @@ fn main() -> i32
 def test_channel_endpoints_and_input_are_wait_sources(tmp_path):
     """A listed endpoint is DATA while it holds a message and PEER_CLOSE once
     its peer closed, in the caller's order and within out_cap. A send wakes
-    the waiters listing an endpoint; under WAIT_INPUT an input record or the
-    input vector wakes them too, and no other waiter."""
+    the waiters listing an endpoint; under WAIT_INPUT an input record or any
+    input device's vector wakes them too, and no other waiter."""
     assert _run(tmp_path, CHANNEL_INPUT_WAIT) == 0
 
 

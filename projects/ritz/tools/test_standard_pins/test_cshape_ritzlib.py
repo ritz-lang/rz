@@ -40,7 +40,9 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 # tty_attach (sys_tty_attach, 110) is the same raw 0-or--errno from the kernel.
 # #5703 adds sys_unlinkat and sys_symlinkat, the raw 0-or--errno under
 # ritzlib.confined's remove, remove_dir and symlink.
-PINS = {"out-param": (0, 14), "status-return": (0, 102)}
+# #5890 adds sys_input_axis, the raw 0-or--errno under
+# ritzlib.input.input_axis_range.
+PINS = {"out-param": (0, 14), "status-return": (0, 103)}
 
 
 def test_ritzlib_c_shapes_only_go_down():

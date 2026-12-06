@@ -1,0 +1,92 @@
+# input_check: init's read of the queued key and pointer events, the boot
+# gates' proof that the input devices reach a reader holding CAP_TYPE_INPUT.
+#
+# init holds the bootstrap CAP_TYPE_INPUT capability, so this is the boot
+# gate's positive case: the display server's input path works while
+# cap_input_child is refused.
+#
+# Not counted in the suite: a boot without an input device, or with one
+# nobody uses, skips. tools/test_tier1_boot.sh attaches virtio-keyboard-pci,
+# injects `sendkey a` through the QEMU monitor as soon as the kernel logs
+# "[OK] VirtIO input device", and asserts both the kernel's
+# "[virtio-input] event" line and this check's "key event" line.
+# tools/test_virtio_keyboard_boot.sh injects a documented extended-key set
+# and requires every code here; tools/test_virtio_pointer_boot.sh moves and
+# clicks a tablet and a mouse and requires each "pointer" line.
+
+import ritzlib.sys { sys_yield }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import ritzlib.input {
+    InputEvent, InputPoll, PointerTracker, PointerUpdate, PointerButton, ABS_X, ABS_Y,
+    input_poll, input_axis_range,
+}
+
+# Poll rounds (input_read + yield) before giving up on an event. It is
+# normally queued long before the suite gets here.
+const INPUT_WAIT_ROUNDS: i32 = 200000
+# Empty reads in a row, once an event has arrived, before the queue counts
+# as drained: the first read polls the devices and moves every pending
+# record into the kernel's ring, so these are the reads after the last one.
+const INPUT_DRAIN_ROUNDS: i32 = 64
+
+fn button_name(b: PointerButton) -> StrView
+    match b
+        Left => "left"
+        Right => "right"
+        Middle => "middle"
+
+fn print_pointer_update(update: PointerUpdate)
+    match update
+        MovedTo(x, y) => print("pointer moved to x={x} y={y}\n")
+        MovedBy(dx, dy) => print("pointer moved by dx={dx} dy={dy}\n")
+        Pressed(b) => print("pointer button {button_name(b)} down\n")
+        Released(b) => print("pointer button {button_name(b)} up\n")
+        Wheel(notches) => print("pointer wheel {notches}\n")
+
+# A tablet's axis range, if the machine has one.
+fn print_axis(name: StrView, axis: u16)
+    match input_axis_range(axis)
+        Ok(r) => print("pointer axis {name} {r.min}..{r.max}\n")
+        Err(_) => pass
+
+# Print what record `e` says: a key's edge, and the pointer update it
+# completes. True when it printed anything.
+fn print_record(pointer: @&PointerTracker, e: InputEvent) -> bool
+    var printed: bool = false
+    if e.is_key()
+        print("key event code={e.code} value={e.value}\n")
+        printed = true
+    match pointer.feed(e)
+        Some(update) =>
+            print_pointer_update(update)
+            true
+        None => printed
+
+# Read and print the queued events until the queue drains, or give up.
+pub fn run_input_check()
+    print("[test] input ... ")
+    print_axis("x", ABS_X)
+    print_axis("y", ABS_Y)
+    var pointer: PointerTracker = PointerTracker.new()
+    var seen: bool = false
+    var idle: i32 = 0
+    for _round in 0..INPUT_WAIT_ROUNDS
+        match input_poll()
+            InputPoll.NoDevice =>
+                if not seen
+                    print("skipped (no input device)\n")
+                return
+            InputPoll.Event(e) =>
+                idle = 0
+                if print_record(@&pointer, e)
+                    seen = true
+                continue
+            InputPoll.Empty => pass
+        if seen
+            idle = idle + 1
+            if idle >= INPUT_DRAIN_ROUNDS
+                return
+        sys_yield()
+    if not seen
+        print("skipped (no input event)\n")
