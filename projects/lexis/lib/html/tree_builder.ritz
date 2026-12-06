@@ -7,8 +7,11 @@
 
 import ritzlib.strview
 import ritzlib.span
+import ritzlib.utf8 { utf8_encode_cp }
 import lib.html.token { Token, TOKEN_START_TAG, TOKEN_END_TAG, TOKEN_CHARACTER, TOKEN_COMMENT, TOKEN_DOCTYPE, TOKEN_EOF }
 import lib.dom.tag { Tag, tag_from_name, tag_is_void, tag_is_formatting, tag_is_special }
+import lib.html.categories { BodyEnd, Scope, body_end_kind, is_heading, is_list_item_passthrough,
+    is_same_list_item, is_scope_boundary, same_tag }
 import lib.dom.attribute { Attribute }
 import lib.event { EventSink, emit_document_start, emit_document_end, emit_element_start, emit_element_end, emit_text, emit_comment, emit_doctype }
 
@@ -108,13 +111,16 @@ pub struct TreeBuilder<S: EventSink>
     fragment_context: i32   # Are we parsing a fragment?
 
     # Pending text accumulator
-    pending_text: [4096]u8
+    pending_text: [PENDING_TEXT_CAP]u8
     pending_text_len: u32
 
     # Names of open Tag.Unknown elements; see StackEntry. Inline, no heap,
     # so nothing to free.
     names: [NAME_ARENA_CAP]u8
     names_len: u32
+
+    # A newline right after <pre>, <listing> or <textarea> is not content.
+    skip_newline: bool
 
 # =============================================================================
 # Initialization
@@ -135,6 +141,7 @@ pub fn tree_builder_new<S: EventSink>(sink: S) -> TreeBuilder<S>
     tb.fragment_context = 0
     tb.pending_text_len = 0
     tb.names_len = 0
+    tb.skip_newline = false
 
     tb
 
@@ -190,21 +197,6 @@ fn current_node<S: EventSink>(tb: @TreeBuilder<S>) -> Tag
         return stack_tag(tb, tb.stack_len - 1)
     Tag.Unknown("")
 
-fn stack_has_element_in_scope<S: EventSink>(tb: @TreeBuilder<S>, target: Tag) -> i32
-    # Walk stack from top, check if target is in scope
-    # Scope is bounded by certain elements (table, html, etc.)
-    # TODO: Implement proper scope checking
-    var i = tb.stack_len
-    while i > 0
-        i = i - 1
-        # Simplified: just check if tag matches
-        # Real impl needs scope boundary checking
-        # if tb.stack[i].tag is target
-        #     return 1
-        pass  # placeholder
-
-    0
-
 # =============================================================================
 # Formatting Elements
 # =============================================================================
@@ -237,6 +229,8 @@ fn reconstruct_active_formatting<S: EventSink>(tb:& TreeBuilder<S>)
 # Pending Text
 # =============================================================================
 
+const PENDING_TEXT_CAP: u32 = 4096
+
 fn flush_pending_text<S: EventSink>(tb:& TreeBuilder<S>)
     if tb.pending_text_len > 0
         let text = StrView {
@@ -246,9 +240,15 @@ fn flush_pending_text<S: EventSink>(tb:& TreeBuilder<S>)
         emit_text(tb.sink, text)
         tb.pending_text_len = 0
 
-fn append_pending_text<S: EventSink>(tb:& TreeBuilder<S>, c: u8)
-    if tb.pending_text_len < 4096
-        tb.pending_text[tb.pending_text_len] = c
+# Append code point `cp` as UTF-8. A full buffer goes out as a text event
+# first, so a run of any length arrives whole, in chunks that each end on a
+# code point boundary.
+fn append_pending_text<S: EventSink>(tb:& TreeBuilder<S>, cp: u32)
+    let e = utf8_encode_cp(cp)
+    if e.len as u32 > PENDING_TEXT_CAP - tb.pending_text_len
+        flush_pending_text(tb)
+    for k in 0..e.len
+        tb.pending_text[tb.pending_text_len] = e.bytes[k]
         tb.pending_text_len = tb.pending_text_len + 1
 
 # =============================================================================
@@ -256,6 +256,10 @@ fn append_pending_text<S: EventSink>(tb:& TreeBuilder<S>, c: u8)
 # =============================================================================
 
 pub fn tree_builder_process_token<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
+    if tb.skip_newline
+        tb.skip_newline = false
+        if token.kind == TOKEN_CHARACTER and token.character.char == '\n'
+            return
     match tb.mode
         MODE_INITIAL => process_initial(tb, token)
         MODE_BEFORE_HTML => process_before_html(tb, token)
@@ -379,7 +383,7 @@ fn process_in_head<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
     if token.kind == TOKEN_CHARACTER
         let c = token.character.char
         if c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 12  # 12 = form feed (no '\f' escape)
-            append_pending_text(tb, c as u8)
+            append_pending_text(tb, c)
             return
         # Non-whitespace falls through
         pop_head_and_continue(tb, token)
@@ -403,18 +407,17 @@ fn process_in_head<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
             # Parse RCDATA
             emit_element_start(tb.sink, Tag.Title, token.start_tag.attrs, token.start_tag.attr_count, 0)
             push_element(tb, Tag.Title)
-            # TODO: Switch tokenizer to RCDATA mode
-            tb.original_mode = MODE_IN_HEAD
+            tb.original_mode = tb.mode
             tb.mode = MODE_TEXT
-        else if name.eq("style")
-            emit_element_start(tb.sink, Tag.Style, token.start_tag.attrs, token.start_tag.attr_count, 0)
-            push_element(tb, Tag.Style)
-            tb.original_mode = MODE_IN_HEAD
+        else if name.eq("style") or name.eq("noframes")
+            emit_element_start(tb.sink, tag, token.start_tag.attrs, token.start_tag.attr_count, 0)
+            push_element(tb, tag)
+            tb.original_mode = tb.mode
             tb.mode = MODE_TEXT
         else if name.eq("script")
             emit_element_start(tb.sink, Tag.Script, token.start_tag.attrs, token.start_tag.attr_count, 0)
             push_element(tb, Tag.Script)
-            tb.original_mode = MODE_IN_HEAD
+            tb.original_mode = tb.mode
             tb.mode = MODE_TEXT
         else if name.eq("noscript")
             if tb.scripting == 1
@@ -456,7 +459,7 @@ fn process_after_head<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
     if token.kind == TOKEN_CHARACTER
         let c = token.character.char
         if c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 12  # 12 = form feed (no '\f' escape)
-            append_pending_text(tb, c as u8)
+            append_pending_text(tb, c)
             return
         insert_body_and_continue(tb, token)
     else if token.kind == TOKEN_COMMENT
@@ -516,7 +519,7 @@ fn process_in_body<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
             # Parse error, ignore null
             return
         reconstruct_active_formatting(tb)
-        append_pending_text(tb, c as u8)
+        append_pending_text(tb, c)
         if c != ' ' and c != '\t' and c != '\n' and c != '\r' and c != 12  # 12 = form feed (no '\f' escape)
             tb.frameset_ok = 0
 
@@ -614,10 +617,6 @@ fn emit_void<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag, token: Token)
     emit_element_start(tb.sink, tag, token.start_tag.attrs, token.start_tag.attr_count, 1)
     tb.frameset_ok = 0
 
-fn close_p_in_button_scope<S: EventSink>(tb:& TreeBuilder<S>)
-    if has_p_in_button_scope(@tb) == 1
-        close_p_element(tb)
-
 # address, article, ..., h1-h6: close an open <p>, then open.
 fn start_block<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag, token: Token)
     close_p_in_button_scope(tb)
@@ -626,19 +625,19 @@ fn start_block<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag, token: Token)
 fn start_pre<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag, token: Token)
     start_block(tb, tag, token)
     tb.frameset_ok = 0
-    # TODO: Skip next newline
+    tb.skip_newline = true
 
 fn start_form<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    if tb.form_element_idx >= 0 and stack_has_template(@tb) == 0
+    if tb.form_element_idx >= 0 and not stack_has_template(@tb)
         # Parse error, ignore
         return
     start_block(tb, Tag.Form, token)
-    if stack_has_template(@tb) == 0
+    if not stack_has_template(@tb)
         tb.form_element_idx = tb.stack_len as i32 - 1
 
 fn start_list_item<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag, token: Token)
     tb.frameset_ok = 0
-    # TODO: Close a previous <li> / <dd> / <dt> if any
+    close_open_list_item(tb, tag)
     start_block(tb, tag, token)
 
 fn start_formatting<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag, token: Token)
@@ -665,7 +664,7 @@ fn start_hr<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
 
 fn start_textarea<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
     open_element(tb, Tag.Textarea, token)
-    # TODO: Skip next newline, switch to RCDATA
+    tb.skip_newline = true
     tb.frameset_ok = 0
     tb.original_mode = tb.mode
     tb.mode = MODE_TEXT
@@ -690,77 +689,39 @@ fn start_generic<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag, token: Token)
     open_element(tb, tag, token)
 
 fn process_end_tag_in_body<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    let name = token.end_tag.name
-    let tag = tag_from_name(name)
-
-    if name.eq("template")
-        process_in_head(tb, token)
-
-    else if name.eq("body")
-        if stack_has_element_in_scope(@tb, Tag.Body) == 0
-            # Parse error, ignore
-            return
-        tb.mode = MODE_AFTER_BODY
-
-    else if name.eq("html")
-        if stack_has_element_in_scope(@tb, Tag.Body) == 0
-            return
-        tb.mode = MODE_AFTER_BODY
-        process_after_body(tb, token)
-
-    else if name.eq("address") or name.eq("article") or name.eq("aside") or name.eq("blockquote") or name.eq("button") or name.eq("center") or name.eq("details") or name.eq("dialog") or name.eq("dir") or name.eq("div") or name.eq("dl") or name.eq("fieldset") or name.eq("figcaption") or name.eq("figure") or name.eq("footer") or name.eq("header") or name.eq("hgroup") or name.eq("listing") or name.eq("main") or name.eq("menu") or name.eq("nav") or name.eq("ol") or name.eq("pre") or name.eq("search") or name.eq("section") or name.eq("summary") or name.eq("ul")
-        # Close element
-        if stack_has_element_in_scope(@tb, tag) == 0
-            # Parse error, ignore
-            return
-        # Pop until we find matching tag
-        close_element(tb, tag)
-
-    else if name.eq("form")
-        # Complex form handling
-        if stack_has_template(@tb) == 0
-            # No template case
-            tb.form_element_idx = -1
-        close_element(tb, Tag.Form)
-
-    else if name.eq("p")
-        if has_p_in_button_scope(@tb) == 0
-            # Parse error, insert empty p
-            emit_element_start(tb.sink, Tag.P, null, 0, 0)
-            push_element(tb, Tag.P)
-        close_p_element(tb)
-
-    else if name.eq("li")
-        if stack_has_element_in_list_scope(@tb, Tag.Li) == 0
-            return
-        close_element(tb, Tag.Li)
-
-    else if name.eq("dd") or name.eq("dt")
-        if stack_has_element_in_scope(@tb, tag) == 0
-            return
-        close_element(tb, tag)
-
-    else if name.eq("h1") or name.eq("h2") or name.eq("h3") or name.eq("h4") or name.eq("h5") or name.eq("h6")
-        # Check if any h1-h6 in scope
-        close_element(tb, tag)
-
-    else if name.eq("a") or name.eq("b") or name.eq("big") or name.eq("code") or name.eq("em") or name.eq("font") or name.eq("i") or name.eq("nobr") or name.eq("s") or name.eq("small") or name.eq("strike") or name.eq("strong") or name.eq("tt") or name.eq("u")
-        # Adoption agency algorithm
-        run_adoption_agency(tb, tag)
-
-    else if name.eq("br")
-        # Parse error: </br> treated as <br>
-        reconstruct_active_formatting(tb)
-        emit_element_start(tb.sink, Tag.Br, null, 0, 1)
-        tb.frameset_ok = 0
-
-    else
-        # Any other end tag - walk up stack
-        close_element_any(tb, tag)
+    let tag = tag_from_name(token.end_tag.name)
+    match body_end_kind(token.end_tag.name)
+        BodyEnd.Template => process_in_head(tb, token)
+        BodyEnd.Body =>
+            if has_in_scope(@tb, Tag.Body, Scope.Default)
+                tb.mode = MODE_AFTER_BODY
+        BodyEnd.Html =>
+            if has_in_scope(@tb, Tag.Body, Scope.Default)
+                tb.mode = MODE_AFTER_BODY
+                process_after_body(tb, token)
+        BodyEnd.Block => close_in_scope(tb, tag, Scope.Default)
+        BodyEnd.Form =>
+            if not stack_has_template(@tb)
+                tb.form_element_idx = -1
+            close_in_scope(tb, Tag.Form, Scope.Default)
+        BodyEnd.P =>
+            if not has_in_scope(@tb, Tag.P, Scope.Button)
+                emit_element_start(tb.sink, Tag.P, null, 0, 0)
+                push_element(tb, Tag.P)
+            close_p_element(tb)
+        BodyEnd.ListItem => close_in_scope(tb, Tag.Li, Scope.ListItem)
+        BodyEnd.DefinitionItem => close_in_scope(tb, tag, Scope.Default)
+        BodyEnd.Heading => close_heading(tb)
+        BodyEnd.Formatting => close_formatting(tb, tag)
+        BodyEnd.Br =>
+            reconstruct_active_formatting(tb)
+            emit_element_start(tb.sink, Tag.Br, null, 0, 1)
+            tb.frameset_ok = 0
+        BodyEnd.Other => close_any_other(tb, tag)
 
 fn process_text<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
     if token.kind == TOKEN_CHARACTER
-        append_pending_text(tb, token.character.char as u8)
+        append_pending_text(tb, token.character.char)
     else if token.kind == TOKEN_EOF
         # Parse error
         flush_pending_text(tb)
@@ -794,7 +755,7 @@ fn process_in_cell<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
 fn process_in_select<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
     # TODO: Implement
     if token.kind == TOKEN_CHARACTER
-        append_pending_text(tb, token.character.char as u8)
+        append_pending_text(tb, token.character.char)
     else if token.kind == TOKEN_START_TAG
         let name = token.start_tag.name
         if name.eq("option")
@@ -805,7 +766,7 @@ fn process_in_select<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
         let name = token.end_tag.name
         if name.eq("select")
             flush_pending_text(tb)
-            close_element(tb, Tag.Select)
+            close_in_scope(tb, Tag.Select, Scope.Default)
             tb.mode = MODE_IN_BODY
 
 fn process_after_body<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
@@ -861,82 +822,126 @@ fn process_after_after_body<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
 # Helper Functions
 # =============================================================================
 
-fn has_p_in_button_scope<S: EventSink>(tb: @TreeBuilder<S>) -> i32
-    # Walk stack looking for <p>, bounded by button scope elements
+# An open `target` is reachable from the current node without crossing a
+# boundary of `scope`.
+fn has_in_scope<S: EventSink>(tb: @TreeBuilder<S>, target: Tag, scope: Scope) -> bool
     var i = tb.stack_len
     while i > 0
         i = i - 1
-        let kind = button_scope_kind(tb.stack[i].tag)
-        if kind == 1
-            return 1
-        if kind == 2
-            return 0
-    0
+        let tag = stack_tag(tb, i)
+        if same_tag(tag, target)
+            return true
+        if is_scope_boundary(tag, scope)
+            return false
+    false
 
-# For has_p_in_button_scope (variant-only): 1 = <p>, 2 = scope boundary
-fn button_scope_kind(tag: Tag) -> i32
-    match tag
-        Tag.P => 1
-        Tag.Button => 2
-        Tag.Address => 2
-        Tag.Div => 2
-        _ => 0
-
-fn stack_has_template<S: EventSink>(tb: @TreeBuilder<S>) -> i32
+fn has_heading_in_scope<S: EventSink>(tb: @TreeBuilder<S>) -> bool
     var i = tb.stack_len
     while i > 0
         i = i - 1
-        if tag_is_template(tb.stack[i].tag)
-            return 1
-    0
+        let tag = stack_tag(tb, i)
+        if is_heading(tag)
+            return true
+        if is_scope_boundary(tag, Scope.Default)
+            return false
+    false
 
-# Variant-only test (no payload to compare).
-fn tag_is_template(tag: Tag) -> bool
-    match tag
-        Tag.Template => true
-        _ => false
+# Pop the current node and emit its end.
+fn pop_and_close<S: EventSink>(tb:& TreeBuilder<S>) -> Tag
+    let tag = pop_element(tb)
+    emit_element_end(tb.sink, tag)
+    tag
 
-fn tag_is_p(tag: Tag) -> bool
-    match tag
-        Tag.P => true
-        _ => false
+# Close elements down to and including the innermost open `target`, which
+# must be on the stack. Closing the elements above it is what the spec's
+# "generate implied end tags" and its parse errors come to, since lexis
+# reports neither.
+fn pop_until<S: EventSink>(tb:& TreeBuilder<S>, target: Tag)
+    while tb.stack_len > 0
+        if same_tag(pop_and_close(tb), target)
+            return
 
-fn stack_has_element_in_list_scope<S: EventSink>(tb: @TreeBuilder<S>, target: Tag) -> i32
-    # Similar to scope but with list-specific boundaries
-    stack_has_element_in_scope(tb, target)
+# The end tag of `target`: ignored unless `target` is in `scope`.
+fn close_in_scope<S: EventSink>(tb:& TreeBuilder<S>, target: Tag, scope: Scope)
+    if not has_in_scope(@tb, target, scope)
+        return
+    pop_until(tb, target)
 
 fn close_p_element<S: EventSink>(tb:& TreeBuilder<S>)
-    # Pop elements until we pop <p>
-    emit_element_end(tb.sink, Tag.P)
+    pop_until(tb, Tag.P)
+
+fn close_p_in_button_scope<S: EventSink>(tb:& TreeBuilder<S>)
+    if has_in_scope(@tb, Tag.P, Scope.Button)
+        close_p_element(tb)
+
+# Any heading end tag closes the innermost open heading, whatever its level.
+fn close_heading<S: EventSink>(tb:& TreeBuilder<S>)
+    if not has_heading_in_scope(@tb)
+        return
     while tb.stack_len > 0
-        let tag = pop_element(tb)
-        if tag_is_p(tag)
-            break
-        else
-            emit_element_end(tb.sink, tag)
+        if is_heading(pop_and_close(tb))
+            return
 
-fn close_element<S: EventSink>(tb:& TreeBuilder<S>, target: Tag)
-    # Pop until we find target
-    while tb.stack_len > 0
-        let tag = current_node(@tb)
-        emit_element_end(tb.sink, tag)
-        pop_element(tb)
-        # TODO: proper tag comparison
-        break  # Simplified
+# A formatting end tag closes its element and leaves the active formatting
+# list. The adoption agency's re-parenting of misnested formatting is not
+# implemented, so content after a misnested end tag is not re-wrapped.
+fn close_formatting<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag)
+    if not has_in_scope(@tb, tag, Scope.Default)
+        return
+    remove_formatting_entry(tb, tag)
+    pop_until(tb, tag)
 
-fn close_element_any<S: EventSink>(tb:& TreeBuilder<S>, target: Tag)
-    # Walk up stack, pop if found
-    close_element(tb, target)
+fn remove_formatting_entry<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag)
+    var i = tb.formatting_len
+    while i > 0
+        i = i - 1
+        let entry = tb.formatting[i]
+        if entry.kind == FORMATTING_MARKER
+            return
+        if same_tag(entry.tag, tag)
+            for j in i..tb.formatting_len - 1
+                tb.formatting[j] = tb.formatting[j + 1]
+            tb.formatting_len = tb.formatting_len - 1
+            return
 
-fn run_adoption_agency<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag)
-    # TODO: Implement full adoption agency algorithm
-    # For now, just close the element
-    close_element(tb, tag)
+# "Any other end tag": close the innermost element of that name, unless a
+# special element is open inside it, which makes the end tag a stray.
+fn close_any_other<S: EventSink>(tb:& TreeBuilder<S>, target: Tag)
+    var i = tb.stack_len
+    while i > 0
+        i = i - 1
+        let tag = stack_tag(@tb, i)
+        if same_tag(tag, target)
+            pop_until(tb, target)
+            return
+        if tag_is_special(tag)
+            return
+
+# A new li (or dd/dt) closes the open one, unless a special element other
+# than address, div or p sits between them.
+fn close_open_list_item<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag)
+    var i = tb.stack_len
+    while i > 0
+        i = i - 1
+        let open = stack_tag(@tb, i)
+        if is_same_list_item(open, tag)
+            pop_until(tb, open)
+            return
+        if tag_is_special(open) and not is_list_item_passthrough(open)
+            return
+
+fn stack_has_template<S: EventSink>(tb: @TreeBuilder<S>) -> bool
+    var i = tb.stack_len
+    while i > 0
+        i = i - 1
+        match tb.stack[i].tag
+            Template => return true
+            _ => pass
+    false
 
 fn close_all_elements<S: EventSink>(tb:& TreeBuilder<S>)
     while tb.stack_len > 0
-        let tag = pop_element(tb)
-        emit_element_end(tb.sink, tag)
+        pop_and_close(tb)
     emit_document_end(tb.sink)
 
 # =============================================================================

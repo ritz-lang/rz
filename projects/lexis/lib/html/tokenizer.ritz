@@ -5,7 +5,14 @@
 #
 # Reference: https://html.spec.whatwg.org/multipage/parsing.html#tokenization
 
+import ritzlib.option { Option }
+import ritzlib.span
+import ritzlib.str { tolower }
+import ritzlib.strview { StrView }
+import ritzlib.utf8 { utf8_encode_cp, utf8_unit_at }
+
 import lib.html.token
+import lib.html.entities { longest_named_ref }
 import lib.dom.attribute { Attribute, attribute_new }
 
 # =============================================================================
@@ -144,11 +151,6 @@ fn html_is_whitespace(c: u8) -> i32
         return 1
     return 0
 
-pub fn to_lower(c: u8) -> u8
-    if c >= 'A' and c <= 'Z'
-        return c + 32
-    return c
-
 # =============================================================================
 # Tokenizer Buffer
 # =============================================================================
@@ -163,6 +165,16 @@ const MAX_ATTRS: u32 = 64
 # that no longer fits drops its attribute and a value is truncated.
 const MAX_ATTR_BYTES: u32 = 32768
 const MAX_COMMENT_LEN: u32 = 65536
+
+const REPLACEMENT_CHAR: u32 = 0xFFFD
+const LAST_CODE_POINT: u32 = 0x10FFFF
+const SURROGATE_FIRST: u32 = 0xD800
+const SURROGATE_LAST: u32 = 0xDFFF
+
+# A place in the input to go back to.
+struct InputMark
+    pos: u64
+    col: u32
 
 # =============================================================================
 # Tokenizer State
@@ -222,6 +234,12 @@ pub struct Tokenizer
 
     # Character reference decoding
     char_ref_code: u32
+    char_ref_mark: InputMark        # just after the reference's `&`
+    queued_char: Option<u32>        # a reference's second code point, emitted next
+
+    # Just after the `<` that may open an end tag in RCDATA, RAWTEXT or
+    # script data: where reading resumes when it doesn't.
+    raw_lt_mark: InputMark
 
     # Last emitted start tag name (for end tag matching in raw text)
     last_start_tag: [MAX_TAG_NAME_LEN]u8
@@ -261,6 +279,9 @@ pub fn tokenizer_new(input: StrView) -> Tokenizer
 
     t.temp_buffer_len = 0
     t.char_ref_code = 0
+    t.char_ref_mark = InputMark { pos: 0, col: 1 }
+    t.queued_char = None
+    t.raw_lt_mark = InputMark { pos: 0, col: 1 }
     t.last_start_tag_len = 0
 
     t
@@ -297,6 +318,18 @@ fn unconsume_char(t:& Tokenizer)
         if t.col > 1
             t.col = t.col - 1
 
+fn mark(t: @Tokenizer) -> InputMark
+    InputMark { pos: t.pos, col: t.col }
+
+# Back to `at`, a mark on the current line.
+fn rewind(t: @&Tokenizer, at: InputMark)
+    t.pos = at.pos
+    t.col = at.col
+
+# The input from the current position on.
+fn rest_of_input(t: @Tokenizer) -> [u8]
+    t.input.skip(t.pos as i64).as_bytes()
+
 # =============================================================================
 # Token Building Helpers
 # =============================================================================
@@ -310,7 +343,7 @@ fn clear_tag(t:& Tokenizer)
 
 fn append_to_tag_name(t:& Tokenizer, c: u8)
     if t.tag_name_len < MAX_TAG_NAME_LEN
-        t.tag_name[t.tag_name_len] = to_lower(c)
+        t.tag_name[t.tag_name_len] = tolower(c)
         t.tag_name_len = t.tag_name_len + 1
 
 fn clear_attr(t:& Tokenizer)
@@ -319,13 +352,21 @@ fn clear_attr(t:& Tokenizer)
 
 fn append_to_attr_name(t:& Tokenizer, c: u8)
     if t.attr_name_len < MAX_ATTR_NAME_LEN
-        t.attr_name[t.attr_name_len] = to_lower(c)
+        t.attr_name[t.attr_name_len] = tolower(c)
         t.attr_name_len = t.attr_name_len + 1
 
 fn append_to_attr_value(t:& Tokenizer, c: u8)
     if t.attr_value_len < MAX_ATTR_VALUE_LEN
         t.attr_value[t.attr_value_len] = c
         t.attr_value_len = t.attr_value_len + 1
+
+# Append `cp` as UTF-8, whole or not at all.
+fn append_code_point_to_attr_value(t: @&Tokenizer, cp: u32)
+    let e = utf8_encode_cp(cp)
+    if e.len as u32 > MAX_ATTR_VALUE_LEN - t.attr_value_len
+        return
+    for k in 0..e.len
+        append_to_attr_value(t, e.bytes[k])
 
 fn finish_attr(t:& Tokenizer)
     if t.attr_name_len > 0 and t.attr_count < MAX_ATTRS
@@ -484,11 +525,34 @@ fn emit_tag(t:& Tokenizer) -> Token
         return emit_end_tag(t)
     emit_start_tag(t)
 
-# `>` ends the current tag, comment or DOCTYPE: back to Data and emit it.
+# `>` ends the current tag, comment or DOCTYPE: emit it and go back to Data,
+# or, after the start tag of an element whose contents are text, to that
+# element's text state.
 fn close_tag(t:& Tokenizer) -> Option<Token>
-    t.state = State.Data
     consume_char(t)
-    Some(emit_tag(t))
+    let tok = emit_tag(t)
+    t.state = if t.is_end_tag == 0 then content_state(tag_name_view(@t)) else State.Data
+    Some(tok)
+
+fn tag_name_view(t: @Tokenizer) -> StrView
+    let name: [u8] = @t.tag_name
+    name[0..t.tag_name_len as i64].as_strview()
+
+# The state that reads the contents of element `name`. The spec has the tree
+# builder switch the tokenizer; it has no handle on this one, and switches
+# on these names wherever they occur.
+fn content_state(name: StrView) -> State
+    match name
+        "title" | "textarea" => State.Rcdata
+        "style" | "xmp" | "iframe" | "noembed" | "noframes" => State.Rawtext
+        "script" => State.ScriptData
+        "plaintext" => State.Plaintext
+        _ => State.Data
+
+# True when the end tag being read closes the last start tag emitted.
+fn is_appropriate_end_tag(t: @Tokenizer) -> bool
+    let last: [u8] = @t.last_start_tag
+    tag_name_view(t).eq(last[0..t.last_start_tag_len as i64].as_strview())
 
 fn close_comment(t:& Tokenizer) -> Option<Token>
     t.state = State.Data
@@ -505,15 +569,33 @@ fn eof_in_doctype(t:& Tokenizer) -> Option<Token>
     t.doctype_force_quirks = 1
     Some(html_tok_emit_doctype(t))
 
-# Not a character reference after all: emit the `&` and go back.
-fn abandon_char_ref(t:& Tokenizer) -> Option<Token>
+# What a character reference stands for: appended to the attribute value
+# being built, or emitted as characters, by where the reference began.
+fn char_ref_result(t: @&Tokenizer, first: u32, second: Option<u32>) -> Option<Token>
     t.state = t.return_state
-    Some(emit_character(t, 38))  # &
+    if in_attribute_value(t.return_state)
+        append_code_point_to_attr_value(t, first)
+        match second
+            Some(cp) => append_code_point_to_attr_value(t, cp)
+            None => pass
+        return None
+    t.queued_char = second
+    Some(emit_character(t, first))
+
+# Not a character reference after all: the `&` is literal, and what came
+# after it is read again in the state the reference began in. That is also
+# what the ambiguous-ampersand state would make of it.
+fn abandon_char_ref(t: @&Tokenizer) -> Option<Token>
+    rewind(t, t.char_ref_mark)
+    char_ref_result(t, '&' as u32, None)
 
 # Start a character reference from `from`, which it returns to.
 fn begin_char_ref(t:& Tokenizer, from: State) -> Option<Token>
     t.return_state = from
-    advance(t, State.CharacterReference)
+    t.state = State.CharacterReference
+    consume_char(t)
+    t.char_ref_mark = mark(@t)
+    None
 
 # Append input char `c`; NUL (a parse error) becomes 0xFD, part of U+FFFD.
 fn append_attr_value_char(t:& Tokenizer, c: i32)
@@ -533,7 +615,7 @@ fn append_doctype_name_char(t:& Tokenizer, c: i32)
         if c == 0
             t.doctype_name[t.doctype_name_len] = 0xFD
         else
-            t.doctype_name[t.doctype_name_len] = to_lower(c as u8)
+            t.doctype_name[t.doctype_name_len] = tolower(c as u8)
         t.doctype_name_len = t.doctype_name_len + 1
 
 fn in_attribute_value(s: State) -> bool
@@ -554,11 +636,115 @@ fn state_data(t:& Tokenizer, c: i32) -> Option<Token>
         return begin_char_ref(t, State.Data)
     if c == '<'
         return advance(t, State.TagOpen)
-    consume_char(t)
-    if c == 0
-        # Parse error: unexpected-null-character
-        return Some(emit_character(t, 65533))  # U+FFFD
-    Some(emit_character(t, c as u32))
+    emit_input_char(@&t)
+
+# Consume the code point at the input position and emit it. NUL (a parse
+# error) and a byte that does not start well-formed UTF-8 become U+FFFD, as
+# the spec's decoder would make it. The input position must be before the end.
+fn emit_input_char(t: @&Tokenizer) -> Option<Token>
+    let unit = utf8_unit_at(rest_of_input(t), 0)
+    for _ in 0..unit.len
+        consume_char(t)
+    var cp = unit.cp
+    if cp == 0 or (cp >= SURROGATE_FIRST and cp <= SURROGATE_LAST)
+        cp = REPLACEMENT_CHAR
+    Some(emit_character(t, cp))
+
+# =============================================================================
+# RCDATA, RAWTEXT, Script Data and PLAINTEXT States
+# =============================================================================
+#
+# Script data is RAWTEXT here: the escaped `<!--` sub-states are not
+# modelled, so script data ends at the first appropriate `</script`.
+
+# The text states that end only at their element's end tag. Each has its
+# own `<`, `</` and end tag name states.
+enum TextKind
+    Rcdata
+    Rawtext
+    ScriptData
+
+impl TextKind
+    fn text_state(self) -> State
+        match self
+            Rcdata => State.Rcdata
+            Rawtext => State.Rawtext
+            ScriptData => State.ScriptData
+
+    fn less_than_sign_state(self) -> State
+        match self
+            Rcdata => State.RcdataLessThanSign
+            Rawtext => State.RawtextLessThanSign
+            ScriptData => State.ScriptDataLessThanSign
+
+    fn end_tag_open_state(self) -> State
+        match self
+            Rcdata => State.RcdataEndTagOpen
+            Rawtext => State.RawtextEndTagOpen
+            ScriptData => State.ScriptDataEndTagOpen
+
+    fn end_tag_name_state(self) -> State
+        match self
+            Rcdata => State.RcdataEndTagName
+            Rawtext => State.RawtextEndTagName
+            ScriptData => State.ScriptDataEndTagName
+
+fn state_rcdata(t: @&Tokenizer, c: i32) -> Option<Token>
+    if c == '&'
+        return begin_char_ref(t, State.Rcdata)
+    text_only_char(t, c, TextKind.Rcdata)
+
+# One character of RCDATA, RAWTEXT or script data; `<` may start the end tag.
+fn text_only_char(t: @&Tokenizer, c: i32, kind: TextKind) -> Option<Token>
+    if c == -1
+        return Some(emit_eof(t))
+    if c == '<'
+        consume_char(t)
+        t.raw_lt_mark = mark(t)
+        t.state = kind.less_than_sign_state()
+        return None
+    emit_input_char(t)
+
+fn state_plaintext(t: @&Tokenizer, c: i32) -> Option<Token>
+    if c == -1
+        return Some(emit_eof(t))
+    emit_input_char(t)
+
+# After `<` in a text state: `/` may begin an end tag.
+fn text_only_less_than_sign(t: @&Tokenizer, c: i32, kind: TextKind) -> Option<Token>
+    if c == '/'
+        return advance(t, kind.end_tag_open_state())
+    t.state = kind.text_state()
+    Some(emit_character(t, '<' as u32))
+
+fn text_only_end_tag_open(t: @&Tokenizer, c: i32, kind: TextKind) -> Option<Token>
+    if is_ascii_alpha(c as u8) == 1
+        clear_tag(t)
+        t.is_end_tag = 1
+        return reconsume_in(t, kind.end_tag_name_state())
+    not_an_end_tag(t, kind)
+
+# An end tag name in a text state ends the text only when it closes the
+# element the text belongs to and is followed by whitespace, `/` or `>`.
+fn text_only_end_tag_name(t: @&Tokenizer, c: i32, kind: TextKind) -> Option<Token>
+    if is_ascii_alpha(c as u8) == 1
+        append_to_tag_name(t, c as u8)
+        return skip(t)
+    if is_appropriate_end_tag(t)
+        if html_is_whitespace(c as u8) == 1
+            return advance(t, State.BeforeAttributeName)
+        if c == '/'
+            return advance(t, State.SelfClosingStartTag)
+        if c == '>'
+            return close_tag(t)
+    not_an_end_tag(t, kind)
+
+# The `<` was text after all: emit it, and read what followed it again as
+# text.
+fn not_an_end_tag(t: @&Tokenizer, kind: TextKind) -> Option<Token>
+    rewind(t, t.raw_lt_mark)
+    t.state = kind.text_state()
+    Some(emit_character(t, '<' as u32))
 
 fn state_tag_open(t:& Tokenizer, c: i32) -> Option<Token>
     if c == '!'
@@ -862,8 +1048,6 @@ fn state_bogus_doctype(t:& Tokenizer, c: i32) -> Option<Token>
 # =============================================================================
 # Character Reference States
 # =============================================================================
-#
-# Simplified: named references are not looked up, so `&name;` stays literal.
 
 fn state_character_reference(t:& Tokenizer, c: i32) -> Option<Token>
     clear_temp_buffer(t)
@@ -873,7 +1057,24 @@ fn state_character_reference(t:& Tokenizer, c: i32) -> Option<Token>
         return advance(t, State.NumericCharacterReference)
     if is_ascii_alphanumeric(c as u8) == 1
         return reconsume_in(t, State.NamedCharacterReference)
-    abandon_char_ref(t)
+    abandon_char_ref(@&t)
+
+# The longest name in the table that the input starts with. In an attribute
+# value, a match without `;` followed by `=` or an ASCII alphanumeric is
+# left as text (`?a&ampx=1`), as it is in a URL query.
+fn state_named_character_reference(t: @&Tokenizer) -> Option<Token>
+    let rest = rest_of_input(t)
+    match longest_named_ref(rest)
+        Some(r) =>
+            let n = r.name.len
+            if in_attribute_value(t.return_state) and not r.name.ends_with(";") and n < rest.len
+                let next = rest[n]
+                if next == '=' or is_ascii_alphanumeric(next) == 1
+                    return abandon_char_ref(t)
+            for _ in 0..n
+                consume_char(t)
+            char_ref_result(t, r.first, r.second)
+        None => abandon_char_ref(t)
 
 fn state_numeric_character_reference(t:& Tokenizer, c: i32) -> Option<Token>
     t.char_ref_code = 0
@@ -885,12 +1086,12 @@ fn state_numeric_character_reference(t:& Tokenizer, c: i32) -> Option<Token>
 fn state_hexadecimal_character_reference_start(t:& Tokenizer, c: i32) -> Option<Token>
     if is_ascii_hex(c as u8) == 1
         return reconsume_in(t, State.HexadecimalCharacterReference)
-    abandon_char_ref(t)  # Parse error
+    abandon_char_ref(@&t)  # Parse error
 
 fn state_decimal_character_reference_start(t:& Tokenizer, c: i32) -> Option<Token>
     if is_ascii_digit(c as u8) == 1
         return reconsume_in(t, State.DecimalCharacterReference)
-    abandon_char_ref(t)
+    abandon_char_ref(@&t)
 
 # Accumulate one digit of a numeric character reference, saturating just
 # past the Unicode range: anything above 0x10FFFF becomes U+FFFD at the end
@@ -923,25 +1124,31 @@ fn state_decimal_character_reference(t:& Tokenizer, c: i32) -> Option<Token>
         return advance(t, State.NumericCharacterReferenceEnd)
     reconsume_in(t, State.NumericCharacterReferenceEnd)
 
-# Validate the code point, then append it to the attribute value being
-# built or emit it as a character, depending on where the reference began.
-fn state_numeric_character_reference_end(t:& Tokenizer) -> Option<Token>
-    var code = t.char_ref_code
-    if code == 0
-        code = 0xFFFD
-    else if code > 0x10FFFF
-        code = 0xFFFD
-    else if code >= 0xD800 and code <= 0xDFFF
-        code = 0xFFFD
+const C1_FIRST: u32 = 0x80
+const C1_LAST: u32 = 0x9F
 
-    t.state = t.return_state
-    if not in_attribute_value(t.return_state)
-        return Some(emit_character(t, code))
-    if code < 0x80
-        append_to_attr_value(t, code as u8)
-    else
-        append_to_attr_value(t, 0xFD)  # Simplified: no UTF-8 encoding yet
-    None
+# What a numeric reference to 0x80 + i stands for: the Windows-1252
+# character at that byte (HTML 13.2.5.80). The five bytes Windows-1252
+# leaves undefined map to themselves.
+const C1_REPLACEMENTS: [32]u32 = [
+    0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F,
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178
+]
+
+# The code point a numeric reference to `code` stands for: U+FFFD for NUL,
+# a surrogate or a value past U+10FFFF, the Windows-1252 reading of a C1
+# control, else `code` itself.
+fn numeric_ref_code_point(code: u32) -> u32
+    if code == 0 or code > LAST_CODE_POINT or (code >= SURROGATE_FIRST and code <= SURROGATE_LAST)
+        return REPLACEMENT_CHAR
+    if code >= C1_FIRST and code <= C1_LAST
+        return C1_REPLACEMENTS[(code - C1_FIRST) as i64]
+    code
+
+fn state_numeric_character_reference_end(t:& Tokenizer) -> Option<Token>
+    char_ref_result(@&t, numeric_ref_code_point(t.char_ref_code), None)
 
 # =============================================================================
 # Main Tokenizer Loop
@@ -976,18 +1183,36 @@ fn step(t:& Tokenizer, c: i32) -> Option<Token>
         State.AfterDoctypeName => state_after_doctype_name(t, c)
         State.BogusDoctype => state_bogus_doctype(t, c)
         State.CharacterReference => state_character_reference(t, c)
-        State.NamedCharacterReference => abandon_char_ref(t)  # no entity table yet
+        State.NamedCharacterReference => state_named_character_reference(@&t)
         State.NumericCharacterReference => state_numeric_character_reference(t, c)
         State.HexadecimalCharacterReferenceStart => state_hexadecimal_character_reference_start(t, c)
         State.DecimalCharacterReferenceStart => state_decimal_character_reference_start(t, c)
         State.HexadecimalCharacterReference => state_hexadecimal_character_reference(t, c)
         State.DecimalCharacterReference => state_decimal_character_reference(t, c)
         State.NumericCharacterReferenceEnd => state_numeric_character_reference_end(t)
-        # Not implemented yet (RCDATA, RAWTEXT, script data, CDATA, ...): advance.
+        State.Rcdata => state_rcdata(@&t, c)
+        State.RcdataLessThanSign => text_only_less_than_sign(@&t, c, TextKind.Rcdata)
+        State.RcdataEndTagOpen => text_only_end_tag_open(@&t, c, TextKind.Rcdata)
+        State.RcdataEndTagName => text_only_end_tag_name(@&t, c, TextKind.Rcdata)
+        State.Rawtext => text_only_char(@&t, c, TextKind.Rawtext)
+        State.RawtextLessThanSign => text_only_less_than_sign(@&t, c, TextKind.Rawtext)
+        State.RawtextEndTagOpen => text_only_end_tag_open(@&t, c, TextKind.Rawtext)
+        State.RawtextEndTagName => text_only_end_tag_name(@&t, c, TextKind.Rawtext)
+        State.ScriptData => text_only_char(@&t, c, TextKind.ScriptData)
+        State.ScriptDataLessThanSign => text_only_less_than_sign(@&t, c, TextKind.ScriptData)
+        State.ScriptDataEndTagOpen => text_only_end_tag_open(@&t, c, TextKind.ScriptData)
+        State.ScriptDataEndTagName => text_only_end_tag_name(@&t, c, TextKind.ScriptData)
+        State.Plaintext => state_plaintext(@&t, c)
+        # Not implemented yet (escaped script data, CDATA, DOCTYPE ids, ...): advance.
         _ => skip(t)
 
 # Get the next token from the input stream
 pub fn tokenizer_next(t:& Tokenizer) -> Token
+    match t.queued_char
+        Some(cp) =>
+            t.queued_char = None
+            return emit_character(t, cp)
+        None => pass
     loop
         match step(t, peek_char(t))
             Some(tok) => return tok

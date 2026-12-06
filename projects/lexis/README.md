@@ -44,31 +44,22 @@ This README does not copy it.
 ## Usage
 
 ```ritz
-import lib.html { HtmlParser, DomEvent }
-import lib.css { CssParser, ComputedStyle }
+import lib.event { EventSink, TextEvent }
+import lib.lexis { HtmlParser, html_parser_new, html_parser_run, css_parse }
 
-# Streaming HTML parse
-let parser = HtmlParser.new()
-parser.set_handler(fn(event: DomEvent)
-    match event.kind
-        DomEventKind.ElementOpen  => tempest.open_element(event.tag, event.attrs)
-        DomEventKind.ElementClose => tempest.close_element(event.tag)
-        DomEventKind.Text         => tempest.append_text(event.text)
-)
+# A sink implements EventSink: on_element_start, on_element_end, on_text,
+# on_comment, ... (see lib/event.ritz). The parser owns it by value.
+var parser = html_parser_new(page_text, my_sink)
+html_parser_run(parser)                 # tokenizes and builds to EOF
+# the sink is parser.tree_builder.sink
 
-# Feed bytes incrementally (as they arrive from network)
-parser.feed(bytes, byte_count)
+let sheet = css_parse(stylesheet_text)
 ```
 
-```ritz
-# CSS parsing and cascade
-let css_parser = CssParser.new()
-css_parser.parse(stylesheet_source, stylesheet_len)
-
-# Compute styles for an element
-let style = css_parser.compute_style(element_tag, element_classes, element_id, parent_style)
-# style is now a ComputedStyle with all properties resolved
-```
+Text and attribute values reach the sink as UTF-8, with character
+references (numeric and the full WHATWG named table) decoded. The contents
+of `script`, `style`, `title`, `textarea` and the other raw-text elements
+arrive as text events, never as markup.
 
 ## Dependencies
 
@@ -76,12 +67,15 @@ Lexis has no required dependencies beyond `ritzlib`. Future integration with Iri
 
 ## Status
 
-**Builds; demo binary only.** `./rz build lexis` exits 0 and `./rz test lexis`
-passes (re-checked 2026-11-18). The HTML tokenizer, tree builder, CSS parser and
-cascade code exist in `lib/`; `lexis --tree` shows what the tree builder makes
+`./rz build lexis` and `./rz test lexis` pass. The library parses a whole
+document held in memory (`html_parser_new` + `html_parser_run`) into events
+for an `EventSink`; it does not yet take input incrementally, so
+`document.write()` and feeding bytes as they arrive are not supported.
+Parts of tree construction are simplified (tables, the adoption agency
+algorithm, foreign content). `lexis --tree` shows what the tree builder makes
 of a file, and [tempest's BROWSER.md](../tempest/docs/BROWSER.md) lists what it
-gets wrong today. [tempest](../tempest) and [iris](../iris) do not yet feed it
-real pages.
+gets wrong. [tempest](../tempest)'s `tempest-dump` feeds it real pages;
+[iris](../iris) does not yet.
 
 ## License
 

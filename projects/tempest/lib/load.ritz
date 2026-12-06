@@ -1,0 +1,93 @@
+# load: the source of a page, fetched over HTTP(S) through grab (redirects
+# followed, gzip and deflate undone) or read from a local file.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from_bytes, string_new, strview_to_lower }
+import ritzlib.strview { StrView }
+import ritzlib.url { Url }
+
+import grab.fetch { FetchError, Fetched, fetch }
+import grab.options { Options }
+import grab.tcp_dial { dial_tcp }
+import http.tcp { TcpStream }
+
+import dns.system { lookup_host }
+
+# The lowest HTTP status that answers with an error rather than the page.
+const FIRST_ERROR_STATUS: u16 = 400
+const HTTPS_PREFIX: StrView = "https://"
+
+# A page's source and what came with it.
+pub struct Source
+    html: String
+    content_type: Option<String>    # the Content-Type header of a fetch
+    url: Option<Url>                # where a fetch ended, after redirects
+
+impl Source
+    # The Content-Type header's value, or None for a local file. Views the
+    # Source.
+    pub fn content_type_value(self: @Source) -> Option<StrView>
+        match self.content_type
+            Some(text) => Some(text.as_view())
+            None => None
+
+    # A copy of the address a fetch ended at, to resolve the page's links
+    # against, or None for a local file.
+    pub fn base(self: @Source) -> Option<Url>
+        match self.url
+            Some(url) => Some(url.clone())
+            None => None
+
+# Why a page could not be loaded.
+pub enum LoadError
+    Fetch(FetchError)               # grab could not fetch it
+    Status(u16)                     # the server answered with this error status
+    Read(Errno)                     # the local file could not be read
+
+impl LoadError
+    # One line for the user.
+    pub fn describe(self: LoadError) -> String
+        match self
+            Fetch(why) => why.describe()
+            Status(code) =>
+                var out: String = string_new()
+                format_into(@&out, "the server answered HTTP {code}")
+                out
+            Read(errno) =>
+                var out: String = string_new()
+                format_into(@&out, "cannot read it: {errno.message()}")
+                out
+
+# True for an `http://` or `https://` address, the scheme in any case;
+# anything else is a file path.
+pub fn is_web_address(target: StrView) -> bool
+    let scheme = strview_to_lower(target.take(HTTPS_PREFIX.len))
+    scheme.starts_with("http://") or scheme.starts_with(HTTPS_PREFIX)
+
+# The page `target` names: fetched when it is a web address, read from the
+# file system otherwise.
+pub fn load(target: StrView) -> Result<Source, LoadError>
+    if is_web_address(target)
+        return fetch_page(target)
+    read_page(target)
+
+fn read_page(path: StrView) -> Result<Source, LoadError>
+    match read_file(path)
+        Ok(html) => Ok(Source { html: html, content_type: None, url: None })
+        Err(errno) => Err(LoadError.Read(errno))
+
+fn fetch_page(url: StrView) -> Result<Source, LoadError>
+    var opts: Options = Options.for_url(url)
+    opts.silent = true
+    opts.compressed = true
+    let fetched: Fetched = match fetch<TcpStream>(url, @opts, dial_tcp, lookup_host)
+        Ok(reply) => reply
+        Err(why) => return Err(LoadError.Fetch(why))
+    if fetched.status >= FIRST_ERROR_STATUS
+        return Err(LoadError.Status(fetched.status))
+    let html: String = string_from_bytes(span_from_vec<u8>(@fetched.body))
+    Ok(Source { html: html, content_type: fetched.content_type, url: Some(fetched.final_url) })
