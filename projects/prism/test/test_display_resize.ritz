@@ -1,0 +1,368 @@
+# test_display_resize.ritz - live resize on the host: the mock virtio-gpu
+# raises a display event, prismd rebuilds its frame and scene at the new
+# size and tells the WM, and the WM configures every surface to the new area.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+
+import api.display_protocol { DisplayChanged, ServerMessage, server_decode, server_encode }
+import backend.scanout { Scanout }
+import backend.virtio_gpu {
+    DmaRegion, GpuError, VirtioGpu, virtio_gpu_display_changed, virtio_gpu_open,
+    virtio_gpu_present, virtio_gpu_resize,
+}
+import backend.virtio_gpu_mock { MockGpu }
+import backend.virtio_gpu_wire { GpuCommand }
+import prismd.display { follow_display }
+import prismd.scene { BACKGROUND, Scene, composite }
+import types.id { SurfaceId }
+import types.rect { Rect }
+import wm.desktops { Desktops, resize_desktops }
+import wm.layout { MIN_TILE_HEIGHT, MIN_TILE_WIDTH, Place, SurfaceSink }
+import wm.panes { PaneHost, PaneManager, SpawnError, SpawnedPane, open_pane }
+
+const GUEST_BASE: u64 = 0x4000_0000
+const PIXEL_BYTES: i64 = 4
+const OLD_WIDTH: u32 = 16
+const OLD_HEIGHT: u32 = 8
+const NEW_WIDTH: u32 = 32
+const NEW_HEIGHT: u32 = 12
+const SCREEN: Rect = Rect { x: 0, y: 0, width: 320, height: 200 }
+const BIGGER: Rect = Rect { x: 0, y: 0, width: 800, height: 600 }
+
+fn frame_bytes(width: u32, height: u32) -> i64
+    (width as i64) * (height as i64) * PIXEL_BYTES
+
+fn old_bytes() -> i64
+    frame_bytes(OLD_WIDTH, OLD_HEIGHT)
+
+# Guest memory for a frame of each size, the old one first.
+fn guest_ram() -> Vec<u8>
+    vec_zeroed<u8>(old_bytes() + frame_bytes(NEW_WIDTH, NEW_HEIGHT))
+
+# All of the guest memory, as the device reaches it.
+fn all_of(ram: @Vec<u8>) -> DmaRegion
+    DmaRegion { phys: GUEST_BASE, bytes: span_from_vec(ram) }
+
+# The frame prismd opens with.
+fn old_frame(ram: @Vec<u8>) -> DmaRegion
+    let bytes: [u8] = span_from_vec(ram)
+    DmaRegion { phys: GUEST_BASE, bytes: bytes[0..old_bytes()] }
+
+# The back buffer prismd allocates for the new size, after the old one.
+fn new_frame(ram: @Vec<u8>) -> DmaRegion
+    let bytes: [u8] = span_from_vec(ram)
+    DmaRegion { phys: GUEST_BASE + old_bytes() as u64, bytes: bytes[old_bytes()..bytes.len()] }
+
+[[test_helper]]
+fn opened(dev: @&MockGpu, ram: @Vec<u8>) -> VirtioGpu
+    let opening = virtio_gpu_open(dev, old_frame(ram))
+    assert opening.is_ok(), "the mock opens"
+    opening.unwrap()
+
+# The change the driver reads after the device's event; fails the test
+# when there is none.
+[[test_helper]]
+fn changed(dev: @&MockGpu, gpu: @&VirtioGpu) -> DisplayChanged
+    match virtio_gpu_display_changed(dev, gpu)
+        Ok(found) =>
+            match found
+                Some(change) => change
+                None =>
+                    assert false, "the event reports a new size"
+                    DisplayChanged.new(0, 0)
+        Err(_) =>
+            assert false, "the display query is answered"
+            DisplayChanged.new(0, 0)
+
+# How many times the device saw `command`.
+fn count_of(dev: @MockGpu, command: GpuCommand) -> i64
+    var n: i64 = 0
+    for c in dev.commands()
+        if c as u32 == command as u32
+            n += 1
+    n
+
+[[test]]
+fn test_a_display_event_reports_the_new_size() -> i32
+    var ram: Vec<u8> = guest_ram()
+    var dev: MockGpu = MockGpu.new(OLD_WIDTH, OLD_HEIGHT, all_of(@ram))
+    var gpu: VirtioGpu = opened(@&dev, @ram)
+    dev.change_display(NEW_WIDTH, NEW_HEIGHT)
+    let change: DisplayChanged = changed(@&dev, @&gpu)
+    assert change.width() == NEW_WIDTH, "the new width"
+    assert change.height() == NEW_HEIGHT, "the new height"
+    0
+
+[[test]]
+fn test_no_display_event_is_no_change() -> i32
+    var ram: Vec<u8> = guest_ram()
+    var dev: MockGpu = MockGpu.new(OLD_WIDTH, OLD_HEIGHT, all_of(@ram))
+    var gpu: VirtioGpu = opened(@&dev, @ram)
+    let queries: i64 = count_of(@dev, GpuCommand.GetDisplayInfo)
+    match virtio_gpu_display_changed(@&dev, @&gpu)
+        Ok(found) =>
+            assert found.is_none(), "nothing changed"
+        Err(_) =>
+            assert false, "no event is not an error"
+    assert count_of(@dev, GpuCommand.GetDisplayInfo) == queries, "and the device is not asked"
+    0
+
+[[test]]
+fn test_an_event_is_read_once() -> i32
+    var ram: Vec<u8> = guest_ram()
+    var dev: MockGpu = MockGpu.new(OLD_WIDTH, OLD_HEIGHT, all_of(@ram))
+    var gpu: VirtioGpu = opened(@&dev, @ram)
+    dev.change_display(NEW_WIDTH, NEW_HEIGHT)
+    let _ = changed(@&dev, @&gpu)
+    match virtio_gpu_display_changed(@&dev, @&gpu)
+        Ok(found) =>
+            assert found.is_none(), "reading the event cleared it"
+        Err(_) =>
+            assert false, "a cleared event is not an error"
+    0
+
+[[test]]
+fn test_an_event_with_the_same_mode_is_no_change() -> i32
+    var ram: Vec<u8> = guest_ram()
+    var dev: MockGpu = MockGpu.new(OLD_WIDTH, OLD_HEIGHT, all_of(@ram))
+    var gpu: VirtioGpu = opened(@&dev, @ram)
+    dev.change_display(OLD_WIDTH, OLD_HEIGHT)
+    match virtio_gpu_display_changed(@&dev, @&gpu)
+        Ok(found) =>
+            assert found.is_none(), "the frame already has this size"
+        Err(_) =>
+            assert false, "the query is answered"
+    0
+
+[[test]]
+fn test_an_unplugged_display_is_no_display() -> i32
+    var ram: Vec<u8> = guest_ram()
+    var dev: MockGpu = MockGpu.new(OLD_WIDTH, OLD_HEIGHT, all_of(@ram))
+    var gpu: VirtioGpu = opened(@&dev, @ram)
+    dev.change_display(0, 0)
+    match virtio_gpu_display_changed(@&dev, @&gpu)
+        Ok(_) =>
+            assert false, "a display that went away is refused"
+        Err(e) =>
+            match e
+                NoDisplay => pass
+                _ =>
+                    assert false, "NoDisplay"
+    0
+
+[[test]]
+fn test_prismd_follows_the_display_with_its_frame_and_scene() -> i32
+    var ram: Vec<u8> = guest_ram()
+    var dev: MockGpu = MockGpu.new(OLD_WIDTH, OLD_HEIGHT, all_of(@ram))
+    var gpu: VirtioGpu = opened(@&dev, @ram)
+    var scene: Scene = Scene.new(OLD_WIDTH as i64, OLD_HEIGHT as i64)
+    composite(@&scene, @&gpu)
+    let _ = virtio_gpu_present(@&dev, @&gpu)
+    dev.change_display(NEW_WIDTH, NEW_HEIGHT)
+    let change: DisplayChanged = changed(@&dev, @&gpu)
+    let told: ServerMessage = match follow_display(@&dev, @&gpu, new_frame(@ram), @&scene, change)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "the device takes the new frame"
+            return 1
+    assert gpu.width() == NEW_WIDTH as i64, "the frame's width follows"
+    assert gpu.height() == NEW_HEIGHT as i64, "the frame's height follows"
+    assert scene.width() == NEW_WIDTH as i64, "the scene's width follows"
+    assert scene.height() == NEW_HEIGHT as i64, "the scene's height follows"
+    assert scene.has_damage(), "the whole new screen is damaged"
+    match told
+        DisplayChanged(d) =>
+            assert d.width() == NEW_WIDTH, "the WM hears the new width"
+            assert d.height() == NEW_HEIGHT, "and the new height"
+        _ =>
+            assert false, "the WM is told the display changed"
+    composite(@&scene, @&gpu)
+    match virtio_gpu_present(@&dev, @&gpu)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the new frame presents"
+    let far_x: i64 = NEW_WIDTH as i64 - 1
+    let far_y: i64 = NEW_HEIGHT as i64 - 1
+    assert dev.screen_pixel(far_x, far_y) == BACKGROUND, "the far corner is painted"
+    assert count_of(@dev, GpuCommand.ResourceUnref) == 1, "the old resource is released"
+    0
+
+[[test]]
+fn test_a_frame_too_small_for_the_new_mode_is_refused() -> i32
+    var ram: Vec<u8> = guest_ram()
+    var dev: MockGpu = MockGpu.new(OLD_WIDTH, OLD_HEIGHT, all_of(@ram))
+    var gpu: VirtioGpu = opened(@&dev, @ram)
+    var scene: Scene = Scene.new(OLD_WIDTH as i64, OLD_HEIGHT as i64)
+    dev.change_display(NEW_WIDTH, NEW_HEIGHT)
+    let change: DisplayChanged = changed(@&dev, @&gpu)
+    match follow_display(@&dev, @&gpu, old_frame(@ram), @&scene, change)
+        Ok(_) =>
+            assert false, "the old frame cannot hold the new mode"
+        Err(e) =>
+            match e
+                SmallFrame(n) =>
+                    assert n == old_bytes(), "its size"
+                _ =>
+                    assert false, "SmallFrame"
+    assert scene.width() == OLD_WIDTH as i64, "the scene keeps its size"
+    0
+
+[[test]]
+fn test_resize_with_a_small_frame_leaves_the_device_as_it_was() -> i32
+    var ram: Vec<u8> = guest_ram()
+    var dev: MockGpu = MockGpu.new(OLD_WIDTH, OLD_HEIGHT, all_of(@ram))
+    var gpu: VirtioGpu = opened(@&dev, @ram)
+    let sent: i64 = dev.commands().len()
+    let change: DisplayChanged = DisplayChanged.new(NEW_WIDTH, NEW_HEIGHT)
+    match virtio_gpu_resize(@&dev, @&gpu, old_frame(@ram), change)
+        Ok(_) =>
+            assert false, "the old frame cannot hold the new mode"
+        Err(e) =>
+            match e
+                SmallFrame(_) => pass
+                _ =>
+                    assert false, "SmallFrame"
+    assert dev.commands().len() == sent, "no command reaches the device"
+    assert gpu.width() == OLD_WIDTH as i64, "the frame keeps its size"
+    0
+
+[[test]]
+fn test_resize_refuses_a_mode_past_the_largest_edge() -> i32
+    var ram: Vec<u8> = guest_ram()
+    var dev: MockGpu = MockGpu.new(OLD_WIDTH, OLD_HEIGHT, all_of(@ram))
+    var gpu: VirtioGpu = opened(@&dev, @ram)
+    let huge: DisplayChanged = DisplayChanged.new(0xFFFF_FFFF, 0xFFFF_FFFF)
+    match virtio_gpu_resize(@&dev, @&gpu, new_frame(@ram), huge)
+        Ok(_) =>
+            assert false, "a mode that large is refused"
+        Err(e) =>
+            match e
+                ModeTooLarge(mode) =>
+                    assert mode.width == 0xFFFF_FFFF, "the mode is named"
+                _ =>
+                    assert false, "ModeTooLarge"
+    0
+
+# --- The WM side ---
+
+# The size the WM last configured a surface to.
+struct Configured
+    surface: u64
+    width: u32
+    height: u32
+
+# A session that spawns panes as surfaces 1, 2, 3... and keeps the newest
+# Configure the WM sent each.
+struct Session
+    configured: Vec<Configured>
+    next: u64
+
+impl Session
+    fn new() -> Session
+        Session { configured: vec_new<Configured>(), next: 1 }
+
+    # The newest size `surface` was configured to, or None.
+    fn size_of(self: @Session, surface: SurfaceId) -> Option<Configured>
+        var found: Option<Configured> = None
+        for c in self.configured
+            if c.surface == surface.raw()
+                found = Some(c)
+        found
+
+impl PaneHost for Session
+    fn spawn_terminal(self: @&Session) -> Result<SpawnedPane, SpawnError>
+        let surface: u64 = self.next
+        self.next += 1
+        Ok(SpawnedPane.new(SurfaceId.new(surface), surface as u32))
+
+    fn kill_terminal(self: @&Session, pid: u32)
+        pass
+
+    fn destroy(self: @&Session, surface: SurfaceId)
+        pass
+
+impl SurfaceSink for Session
+    fn configure(self: @&Session, surface: SurfaceId, rect: Rect)
+        self.configured.push(Configured {
+            surface: surface.raw(), width: rect.width, height: rect.height,
+        })
+
+# A workspace of `panes` panes from `session` laid out on SCREEN.
+fn workspace(session: @&Session, panes: i64) -> PaneManager
+    let first: SpawnedPane = match session.spawn_terminal()
+        Ok(p) => p
+        Err(_) => SpawnedPane.new(SurfaceId.invalid(), 0)
+    var m: PaneManager = PaneManager.with_first(first.surface(), first.pid(), SCREEN)
+    for _ in 1..panes
+        let _ = open_pane(@&m, session)
+    m
+
+# Desktop 1 with three panes, desktop 3 with one, all configured on SCREEN.
+fn two_desktops(session: @&Session) -> Desktops
+    var desktops: Desktops = Desktops.new()
+    let _ = desktops.install(0, workspace(session, 3))
+    let _ = desktops.install(2, workspace(session, 1))
+    desktops
+
+# Every pane of `desktop` is configured to the size its place in `area` has.
+[[test_helper]]
+fn expect_configured(session: @Session, desktops: @&Desktops, desktop: i64)
+    match desktops.workspace(desktop)
+        Some(m) =>
+            let places: Vec<Place> = m.placements()
+            for place in places
+                match session.size_of(place.surface())
+                    Some(info) =>
+                        assert info.width == place.rect().width, "the configured width"
+                        assert info.height == place.rect().height, "the configured height"
+                    None =>
+                        assert false, "the surface was configured"
+        None =>
+            assert false, "the desktop holds a workspace"
+
+[[test]]
+fn test_the_wm_configures_every_surface_to_the_new_area() -> i32
+    var session: Session = Session.new()
+    var desktops: Desktops = two_desktops(@&session)
+    let change: DisplayChanged = DisplayChanged.new(BIGGER.width, BIGGER.height)
+    var wire: [16]u8
+    let n: i64 = match server_encode(ServerMessage.DisplayChanged(change), @wire)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "the notice encodes"
+            0
+    let all: [u8] = @wire
+    let area: Rect = match server_decode(all[0..n])
+        Ok(m) =>
+            match m
+                DisplayChanged(d) => d.area()
+                _ => Rect.zero()
+        Err(_) => Rect.zero()
+    assert area.width == BIGGER.width and area.height == BIGGER.height, "the WM reads the area"
+    resize_desktops(@&desktops, @&session, area)
+    expect_configured(@session, @&desktops, 0)
+    expect_configured(@session, @&desktops, 2)
+    match session.size_of(SurfaceId.new(4))
+        Some(info) =>
+            assert info.width == BIGGER.width, "a lone pane fills the new width"
+            assert info.height == BIGGER.height, "and the new height"
+        None =>
+            assert false, "desktop 3's pane is configured too"
+    0
+
+[[test]]
+fn test_shrinking_below_the_tile_minimum_clamps() -> i32
+    var session: Session = Session.new()
+    var desktops: Desktops = two_desktops(@&session)
+    resize_desktops(@&desktops, @&session, Rect.new(0, 0, 40, 20))
+    for raw in 1..5
+        match session.size_of(SurfaceId.new(raw as u64))
+            Some(info) =>
+                assert info.width as i64 >= MIN_TILE_WIDTH, "no narrower than the minimum"
+                assert info.height as i64 >= MIN_TILE_HEIGHT, "no shorter than the minimum"
+            None =>
+                assert false, "every pane is configured"
+    0
