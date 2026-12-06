@@ -86,12 +86,22 @@ about 55% of the first frame.
 damage rect, so about half of a key-to-frame is damage bookkeeping, not
 drawing.
 
+### After damage tracking by edges (#5799)
+
+`TrackedFrame` now keeps its damage as four edges that a `put` grows with
+compares, and `copy_area` copies whole rows (`RamFrame.row` into
+`Surface.put_opaque_row`). Per key: 0.41 ms under KVM (was 0.89 ms) and
+2.0 ms under TCG (was 6.0 ms). No `Rect_*` method is in either top 10;
+under KVM the top named functions are `TrackedFrame.put` 6.2% and
+`RamFrame.put` 5.6% (the pixel writes themselves), under TCG
+`GlyphAtlas.coverage` 10.7% and `opaque_rgb` 9.1%. The host twin is
+`bench/greeter_key.ritz`.
+
 ## Hotspots filed under #5546
 
 1. **#5798**: decoding the splash PNG is ~55% of the first frame. Load
    art pre-decoded at image build time.
-2. **#5799**: per-pixel damage tracking is ~50% of a key-to-frame. Mark
-   damage once per draw call.
+2. **#5799** (done): per-pixel damage tracking was ~50% of a key-to-frame.
 3. **#5800**: the art is fitted twice (surface hint, then the configured
    size) and every frame-sized buffer is zero-filled before it is
    overwritten.
