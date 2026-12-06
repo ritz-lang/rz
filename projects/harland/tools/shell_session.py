@@ -267,6 +267,16 @@ SESSION = [
      lambda ls: [ln for ln in _listing(ls)
                  if not ln.startswith(("[spawn]", "[spawn_args]"))] == ["b", "a"]),
 ] + PATH_SESSION + [
+    # An exported variable reaches a spawned program's environment, alone
+    # and in a pipeline, and an unexported one stays in the shell.
+    ("export RZSH_SEEN=exported", "export sets a variable", _no_error("rzsh:")),
+    ("RZSH_LOCAL=kept", "an assignment sets a shell-only variable", _no_error("rzsh:")),
+    ("env", "/bin/env sees the exported variable and not the shell-only one",
+     lambda ls: "RZSH_SEEN=exported" in _listing(ls)
+     and not any(line.startswith("RZSH_LOCAL=") for line in ls)),
+    ("env | cat", "a pipeline stage sees the exported variable",
+     lambda ls: "RZSH_SEEN=exported" in _listing(ls)
+     and not any(line.startswith("RZSH_LOCAL=") for line in ls)),
     # The coreutils staged by AGAST #5469 do real work on the guest, not
     # just appear in /bin: sort ranks redirected input, cp copies it, and rm
     # removes the copy.

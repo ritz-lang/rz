@@ -19,6 +19,7 @@ import ritzlib.sys {
 import ritzlib.term { Errno }
 import ritzlib.tty { Stdout }
 import ritzlib.termsession { TermState, term_state_raw }
+import parse { Envp, envp_ptr }
 import rawio { out_str, err_str, in_read }
 import ritzlib.result
 import ritzlib.gvec
@@ -194,9 +195,10 @@ pub fn spawn_error_status(e: SpawnError) -> i32
         SpawnError.NotStarted => 126
 
 # Runs `args` (args[0] names it, found on `search`) and waits for it: its
-# exit status, or spawn_error_status when it doesn't start.
-pub fn os_spawn_search(args: Span<StrView>, search: StrView, envp: **u8) -> i32
-    return match os_spawn_start(args, search, envp, false)
+# exit status, or spawn_error_status when it doesn't start. The child's
+# environment is `env`.
+pub fn os_spawn_search(args: Span<StrView>, search: StrView, env: @Envp) -> i32
+    return match os_spawn_start(args, search, env, false)
         Ok(pid) => os_wait(pid)
         Err(e) => spawn_error_status(e)
 
@@ -206,8 +208,11 @@ pub fn os_spawn_search(args: Span<StrView>, search: StrView, envp: **u8) -> i32
 # that isn't found is the child's exit 127. A fork never blocks, so
 # `background` changes nothing here.
 [[target_os = "linux"]]
-pub fn os_spawn_start(args: Span<StrView>, search: StrView, envp: **u8, background: bool) -> Result<i32, SpawnError>
+pub fn os_spawn_start(
+    args: Span<StrView>, search: StrView, env: @Envp, background: bool
+) -> Result<i32, SpawnError>
     let cmd: StrView = args[0]
+    let envp: **u8 = envp_ptr(env)
     let argv: CArgv = cargv_build(args)
     var path: String = string_new()
     let pid: i32 = sys_fork()
@@ -231,30 +236,38 @@ pub fn os_spawn_start(args: Span<StrView>, search: StrView, envp: **u8, backgrou
 
 # Harland: try each candidate until one starts, the child sharing rzsh's
 # fds 0-2 and holding the session's DISPLAY. It runs while rzsh waits in
-# os_wait (a background job is waited for later). No environment is passed
-# (harland has none).
+# os_wait (a background job is waited for later).
 [[target_os = "harland"]]
-pub fn os_spawn_start(args: Span<StrView>, search: StrView, envp: **u8, background: bool) -> Result<i32, SpawnError>
-    return os_spawn_io(args, search, 0, 1, 2)
+pub fn os_spawn_start(
+    args: Span<StrView>, search: StrView, env: @Envp, background: bool
+) -> Result<i32, SpawnError>
+    return os_spawn_io(args, search, env, 0, 1, 2)
 
 # Harland: start `args` (args[0] names it, found on `search`) with the
 # child's fds 0-2 taken from the caller's `stdin_fd`, `stdout_fd` and
-# `stderr_fd` (spawn_io). A pipeline names pipe ends here; a
-# name that isn't found is reported and Err(NotFound).
+# `stderr_fd` (spawn_io), and `env`'s entries as its environment. A pipeline
+# names pipe ends here; a name that isn't found is reported and
+# Err(NotFound).
 [[target_os = "harland"]]
-pub fn os_spawn_io(args: Span<StrView>, search: StrView, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) -> Result<i32, SpawnError>
+pub fn os_spawn_io(
+    args: Span<StrView>, search: StrView, env: @Envp,
+    stdin_fd: i32, stdout_fd: i32, stderr_fd: i32
+) -> Result<i32, SpawnError>
     let cmd: StrView = args[0]
+    let entries: [StrView] = env.entries()
     var path: String = string_new()
     var pid: i32 = -1
     if has_slash(cmd)
         path.push_str(cmd)
-        pid = spawn_io_path(path.as_view(), args, stdin_fd, stdout_fd, stderr_fd)
+        pid = spawn_io_path(
+            path.as_view(), args, entries, stdin_fd, stdout_fd, stderr_fd)
     else
         var pos: i64 = 0
         while pos >= 0 and pid < 0
             pos = next_candidate(search, pos, cmd, @&path)
             if pos >= 0
-                pid = spawn_io_path(path.as_view(), args, stdin_fd, stdout_fd, stderr_fd)
+                pid = spawn_io_path(
+                    path.as_view(), args, entries, stdin_fd, stdout_fd, stderr_fd)
     if pid < 0
         not_found(cmd)
         return Err(SpawnError.NotFound)
@@ -262,7 +275,10 @@ pub fn os_spawn_io(args: Span<StrView>, search: StrView, stdin_fd: i32, stdout_f
 
 # The spawn_io call a resolved `path` makes, or -1.
 [[target_os = "harland"]]
-fn spawn_io_path(path: StrView, args: Span<StrView>, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) -> i32
+fn spawn_io_path(
+    path: StrView, args: Span<StrView>, entries: [StrView],
+    stdin_fd: i32, stdout_fd: i32, stderr_fd: i32
+) -> i32
     var absolute: String = match path_absolute(path)
         Ok(resolved) => resolved
         Err(_) => return -1
@@ -273,6 +289,7 @@ fn spawn_io_path(path: StrView, args: Span<StrView>, stdin_fd: i32, stdout_fd: i
     cmd.stdin_from(@fi)
     cmd.stdout_to(@fo)
     cmd.stderr_to(@fe)
+    cmd.environment(entries)
     # The session that spawned this shell seeded DISPLAY at index 0; pass it
     # on so a program typed at the prompt can map the frame.
     let display: CapHandle = seeded_handle(0)
@@ -413,17 +430,11 @@ pub fn os_getcwd(buf: Span<u8>) -> Option<StrView>
 # Environment
 # ============================================================================
 
-# Linux: the environment rzsh was started with, its "K=V" entries as views.
-[[target_os = "linux"]]
+# The environment rzsh was started with, its "K=V" entries as views.
 pub fn os_environ() -> Vec<StrView>
     var out: Vec<StrView> = vec_new<StrView>()
     out.push_span(env_iter())
     out
-
-# Harland passes no environment.
-[[target_os = "harland"]]
-pub fn os_environ() -> Vec<StrView>
-    return vec_new<StrView>()
 
 # ============================================================================
 # Terminal detection
