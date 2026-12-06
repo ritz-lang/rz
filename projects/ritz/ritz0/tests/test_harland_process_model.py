@@ -49,6 +49,10 @@ pub fn cpu_index() -> i32
 pub fn cpu_kick_if_idle(cpu: i32)
     g_kicks = g_kicks + 1
     g_kicked = cpu
+
+pub fn cpu_kick(cpu: i32)
+    g_kicks = g_kicks + 1
+    g_kicked = cpu
 """
 
 RITZ0_DIR = Path(__file__).resolve().parents[1]
@@ -640,9 +644,33 @@ fn main() -> i32
     let a: i32 = proc_new_child()
     g_kicks = 0
     proc_start(a)
-    # A start publishes RUNNING and kicks the process's CPU (the BSP).
-    if proc_state(a) != PROC_RUNNING or g_kicks != 1 or g_kicked != PROC_BSP_CPU
+    # A start publishes RUNNING. Homed on the CPU that starts it, it needs
+    # no kick and leaves no placement behind.
+    if proc_state(a) != PROC_RUNNING or g_kicks != 0 or proc_take_placed(PROC_BSP_CPU)
         return 1
+    # Homed on another CPU, the start kicks it, busy or not, and its next
+    # safe point takes the placement, once.
+    let away: i32 = proc_new_child()
+    proc_set_home(away, 1)
+    proc_start(away)
+    if proc_state(away) != PROC_RUNNING or g_kicks != 1 or g_kicked != 1
+        return 1
+    # Placement's load: the RUNNING processes homed on a CPU, one left out.
+    if proc_runnable_homed(1, -1) != 1 or proc_runnable_homed(1, away) != 0
+        return 14
+    if proc_runnable_homed(PROC_BSP_CPU, -1) != 2 or proc_runnable_homed(PROC_BSP_CPU, init) != 1
+        return 14
+    if not proc_take_placed(1) or proc_take_placed(1)
+        return 1
+    # A kill of a process running on another CPU kicks that CPU: with no
+    # tick there, only the kick's return to user reaps it.
+    g_kicks = 0
+    if not proc_mark_exit(proc_at(away).pid).is_ok() or g_kicks != 1 or g_kicked != 1
+        return 13
+    proc_set_current(away)
+    proc_exit_current(0)
+    proc_set_current(init)
+    proc_wait(proc_at(away).pid)
 
     # Per CPU: CPU 1 has no current process and its pick finds nothing
     # (no process is homed there); CPU 0's is untouched.
@@ -704,7 +732,7 @@ fn main() -> i32
 """
 
 SMP_STATE_CLAIMS = {
-    1: "a start publishes RUNNING and kicks the BSP once",
+    1: "a start publishes RUNNING, kicking only another CPU, which takes the placement once",
     2: "another CPU has no current process and picks nothing",
     3: "CPU 0's current process is its own",
     4: "proc_block announces BLOCKED",
@@ -716,6 +744,8 @@ SMP_STATE_CLAIMS = {
     10: "the next child reuses the slot",
     11: "a wake from the last generation's word does nothing",
     12: "a wake by pid wakes the new process",
+    13: "a kill of a process running on another CPU kicks that CPU",
+    14: "proc_runnable_homed counts RUNNING processes by home, leaving one out",
 }
 
 

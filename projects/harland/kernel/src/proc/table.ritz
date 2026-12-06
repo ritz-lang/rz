@@ -60,19 +60,21 @@
 # Pinning (AGAST #4881, SMP_USER.md §1, §5): every process has a home, the
 # CPU its user code runs on, and `on`, the CPU it is on right now: its home,
 # or the BSP while a forwarded syscall runs there (§2). A CPU picks only the
-# processes on it. Every process is homed on the BSP (PROC_BSP_CPU), its
-# children included, unless the kernel placed it elsewhere at spawn
-# (proc_set_home, before proc_start). `on` is an atomic word: the CPU a
-# process leaves publishes the move with it, after it is off the process's
-# stack and out of its address space (proc/sched.ritz sched_move).
+# processes on it. A child is made on the BSP (PROC_BSP_CPU) and the kernel
+# chooses its home at spawn (proc_set_home, before proc_start): a user
+# spawn's least-loaded CPU (proc/place.ritz), or a pinned service's AP.
+# `on` is an atomic word: the CPU a process leaves publishes the move with
+# it, after it is off the process's stack and out of its address space
+# (proc/sched.ritz sched_move).
 
 import syscall.errno { Errno }
 import ritzlib.strview { StrView }
 import ritzlib.result { Result }
 
 # The kernel's are arch/x86_64/percpu.ritz cpu_index and sync/idle.ritz
-# cpu_kick_if_idle.
+# cpu_kick and cpu_kick_if_idle.
 extern fn cpu_index() -> i32
+extern fn cpu_kick(cpu: i32)
 extern fn cpu_kick_if_idle(cpu: i32)
 
 # Live and zombie processes at once; fs/syscall.ritz has FS_MAX_PROCS FsProcs
@@ -171,6 +173,10 @@ var proc_cur_by_cpu: [64]i32
 # Where this CPU's round robin last switched to: the pick starts after it.
 var proc_last_by_cpu: [64]i32
 var proc_next_pid: u64 = 2
+# A process was started on this CPU from another one (u32: an atomic word).
+# Its next safe point takes it (proc_take_placed): a CPU busy in user mode
+# with no tick would otherwise never look.
+var proc_placed: [64]u32
 
 const STATE_MASK: u64 = 0xFFFFFFFF
 
@@ -288,6 +294,15 @@ pub fn proc_live_count() -> i32
         if proc_state(i) != PROC_FREE
             n = n + 1
         i = i + 1
+    n
+
+# RUNNING processes homed on CPU `cpu`, slot `skip` left out (-1: none):
+# the load spawn-time placement compares (proc/place.ritz).
+pub fn proc_runnable_homed(cpu: i32, skip: i32) -> i32
+    var n: i32 = 0
+    for i in 0..MAX_PROCS
+        if i != skip and proc_state(i) == PROC_RUNNING and procs[i].home == cpu
+            n = n + 1
     n
 
 # Processes that can run now on CPU `cpu` (RUNNING and on it), its current
@@ -413,12 +428,24 @@ pub fn proc_new_child() -> i32
 
 # A NEW child is built: it becomes runnable.
 pub fn proc_start(slot: i32)
-    if proc_state(slot) == PROC_NEW
-        # Every field is written: the store publishes them (TSO keeps them
-        # before it), then its home is kicked if it idles. Its rows pass from
-        # the BSP to its home here (SMP_USER.md §5).
-        set_state(slot, PROC_RUNNING)
-        cpu_kick_if_idle(proc_on(slot))
+    if proc_state(slot) != PROC_NEW
+        return
+    # Every field is written: the store publishes them (TSO keeps them
+    # before it). Its rows pass from the BSP to its home here (SMP_USER.md
+    # §5).
+    set_state(slot, PROC_RUNNING)
+    let home: i32 = proc_on(slot)
+    if home == cpu_index()
+        return
+    # Another CPU is kicked even when busy: a lone process spinning there
+    # runs with no tick, and only the kick's safe point starts one and
+    # picks the newcomer (proc/sched.ritz sched_user_safe_point).
+    atomic_store(@proc_placed[home], 1)
+    cpu_kick(home)
+
+# A process was started on CPU `cpu` from another since the last call.
+pub fn proc_take_placed(cpu: i32) -> bool
+    atomic_xchg(@proc_placed[cpu], 0) != 0
 
 # Undo proc_new_child for a child that never ran (a failed load): its slot is
 # freed, and nobody can wait for it.
@@ -500,8 +527,12 @@ pub fn proc_mark_exit_as(pid: u64, status: i32) -> Result<(), MarkError>
             p.reap_status = status
             (*p).flags = p.flags | PROC_REAP
             # The flag before the wake: the woken process sees it on its way
-            # back to user.
-            wake_word(i, w)
+            # back to user. One running on another CPU is kicked there: a
+            # lone process on an AP has no tick to bring it into the kernel.
+            if not wake_word(i, w) and st == PROC_RUNNING
+                let on: i32 = proc_on(i)
+                if on != cpu_index()
+                    cpu_kick(on)
             return Ok(())
         i = i + 1
     Err(MarkError.NoProcess)

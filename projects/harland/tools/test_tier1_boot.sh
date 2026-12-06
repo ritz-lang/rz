@@ -826,6 +826,21 @@ sys_ok() {
     return 1
 }
 
+# spread_ok NAME: pass only if indium's /test/spread_test reported PASS
+# (AGAST #5941, harland docs/SMP_USER.md §5): six busy loops spawned at once
+# were homed over every started CPU, and each was killed where it ran.
+spread_ok() {
+    local line
+    line="$(grep -aoE '\[spread_test\] PASS: [0-9]+ loops on [0-9]+ CPUs' "$WORK/$1.log" | head -1)"
+    if [ -n "$line" ]; then
+        echo "PASS ($1): $line"
+        return 0
+    fi
+    grep -a "\[spread_test\]" "$WORK/$1.log" | head -5
+    echo "FAIL ($1): spread_test did not report PASS"
+    return 1
+}
+
 # tmp_ok NAME [rebooted]: pass only if indium's tmp_test passed (AGAST #4957):
 # TMPDIR=/tmp, /tmp a 01777 directory, and a file written, read, listed,
 # removed and renamed there (rename: AGAST #4959). With `rebooted` (a second boot of the same storage disk), it
@@ -1078,6 +1093,7 @@ if [ "$MODE" = kvm ]; then
     persisted kvm 1 || rc=1
     tmp_ok kvm || rc=1
     sys_ok kvm || rc=1
+    spread_ok kvm || rc=1
     boot kvm-reboot "$WORK/esp-native" ",disable-legacy=on,queue-size=1024" \
         "${KVM_STORAGE[@]}" || rc=1
     all_passed kvm-reboot || rc=1
@@ -1085,6 +1101,7 @@ if [ "$MODE" = kvm ]; then
     persisted kvm-reboot 2 || rc=1
     tmp_ok kvm-reboot rebooted || rc=1
     sys_ok kvm-reboot || rc=1
+    spread_ok kvm-reboot || rc=1
     wall_clock kvm-reboot || rc=1
     exit $rc
 fi
@@ -1100,6 +1117,7 @@ if [ "$MODE" != grub ]; then
     dir_ok native || rc=1
     tmp_ok native || rc=1
     sys_ok native || rc=1
+    spread_ok native || rc=1
     boot_tests_passed native || rc=1
     entropy_source_ok native || rc=1
     wall_clock native || rc=1
@@ -1148,6 +1166,7 @@ EOF
     dir_ok grub || rc=1
     tmp_ok grub || rc=1
     sys_ok grub || rc=1
+    spread_ok grub || rc=1
     boot_tests_passed grub || rc=1
     entropy_source_ok grub || rc=1
     wall_clock grub || rc=1
@@ -1173,6 +1192,7 @@ EOF
     persisted grub-reboot 2 || rc=1
     tmp_ok grub-reboot rebooted || rc=1
     sys_ok grub-reboot || rc=1
+    spread_ok grub-reboot || rc=1
     saved_subtree grub-reboot || rc=1
     wall_clock grub-reboot || rc=1
 fi

@@ -46,6 +46,9 @@ pub fn cpu_index() -> i32
 
 pub fn cpu_kick_if_idle(cpu: i32)
     return
+
+pub fn cpu_kick(cpu: i32)
+    return
 """
 
 

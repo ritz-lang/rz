@@ -172,6 +172,9 @@ pub fn cap_irq_owner(object_id: u64) -> u32
 pub fn cpu_kick_if_idle(cpu: i32)
     return
 
+pub fn cpu_kick(cpu: i32)
+    return
+
 """
 
 # The modules a channel program links: the channel, what it allocates from,

@@ -251,6 +251,9 @@ TMP_OK = r"[test] tmp_test ... [tmp_test] PASS: /tmp write, read, list, remove, 
 # indium's sys_test read /sys's proc, klog, cpu, mem and pci and was refused a
 # write, create, unlink and rename (AGAST #5096).
 SYS_OK = r"[test] sys_test ... [sys_test] PASS: /sys proc, klog, stat, cpu, mem, pci, read-only\nPASS (exit=0)\n"
+# indium's spread_test: six busy loops homed over every started CPU, each
+# killed where it ran (harland docs/SMP_USER.md §5, AGAST #5941).
+SPREAD_OK = r"[test] spread_test ... [spread_test] PASS: 6 loops on 4 CPUs\nPASS (exit=0)\n"
 # The native boot's virtio-blk is modern-only and offers 1024-entry queues;
 # the driver must take the MMIO transport and cap the queue (AGAST #3576).
 BLK_MODERN = r"[virtio-blk] Device 0 initialized (64 MB, modern, queue 256)\n"
@@ -328,7 +331,7 @@ RING_DUMP_END = r"\n=== END RING BUFFER ===\n"
 # dump repeating it.
 RING_OK = (KERNEL_BANNER + ENTROPY_OK + BOOT_TEST_OK + RING_DUMP_START
            + KERNEL_BANNER + ENTROPY_OK + BOOT_TEST_OK + RING_DUMP_END)
-PASSED = RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + PREEMPT_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + DIR_OK + TMP_OK + SYS_OK + SUITE_PASSED + INIT_EXIT
+PASSED = RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + PREEMPT_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + DIR_OK + TMP_OK + SYS_OK + SPREAD_OK + SUITE_PASSED + INIT_EXIT
 
 
 @pytest.fixture
@@ -614,7 +617,7 @@ def test_busy_children_coarsely_paired_by_load_pass(tree):
     serial = (RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + TIMER_OK
               + BUSY_PAIRED_9
               + SCHED_OK
-              + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + DIR_OK + TMP_OK + SYS_OK
+              + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + DIR_OK + TMP_OK + SYS_OK + SPREAD_OK
               + SUITE_PASSED + INIT_EXIT)
     r = _run(tree, serial)
     assert r.returncode == 0, r.stdout + r.stderr
@@ -1345,3 +1348,12 @@ def test_boot_test_lines_repeated_by_the_ring_dump_count_once(tree):
     r = _run(tree, PASSED)
     assert r.returncode == 0, r.stdout + r.stderr
     assert f"PASS (native): {len(BOOT_TESTS)} kernel boot self-tests passed" in r.stdout
+
+
+@pytest.mark.integration
+def test_no_spread_line_fails(tree):
+    """Every suite test passed, but spread_test never said its loops reached
+    every started CPU: the boot fails, naming it."""
+    r = _run(tree, PASSED.replace(SPREAD_OK, ""))
+    assert r.returncode != 0, r.stdout + r.stderr
+    assert "spread_test did not report PASS" in r.stdout
