@@ -1,0 +1,212 @@
+# test/test_store.ritz - the account store's text form and its save.
+
+import ritzlib.fs { path_join, read_file, stat, write_file }
+import ritzlib.fs.temp { TempDir }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.account { Account, AccountId, Bundle, home_of }
+import lib.password { PasswordHash }
+import lib.store { AccountStore, Corruption, StoreError, parse_store }
+
+import support.fake_host { test_params }
+
+const HASH_HEAD: StrView = "$argon2id$v=19$m=64,t=1,p=1$"
+const SALT_B64: StrView = "AQIDBAUGBwgJCgsMDQ4PEA"
+const TAG_B64: StrView = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+# A well-formed stored hash.
+fn stored_hash() -> String
+    var out = string_new()
+    format_into(@&out, "{HASH_HEAD}{SALT_B64}${TAG_B64}")
+    out
+
+# A store holding one account line, its fields as given.
+fn one_account(next_id: i64, name: StrView, id: StrView, bundle: StrView, hash: StrView,
+               display: StrView) -> String
+    var out = string_new()
+    format_into(@&out, "authd-accounts 1\nnext-id {next_id}\n")
+    format_into(@&out, "{name}\t{id}\t/home/{name}\t{bundle}\t{hash}\t{display}\n")
+    out
+
+# Whether `text` is refused for `what` on line `line`.
+[[test_helper]]
+fn corrupt_at(text: StrView, line: i64, what: Corruption) -> bool
+    is_corrupt(corruption_of(text), line, what)
+
+[[test_helper]]
+fn corruption_of(text: StrView) -> StoreError
+    match parse_store("/nowhere", text)
+        Ok(_) =>
+            assert false, "expected a corrupt store"
+            StoreError.IdsExhausted
+        Err(e) => e
+
+[[test_helper]]
+fn is_corrupt(e: StoreError, line: i64, what: Corruption) -> bool
+    match e
+        Corrupt(at, why) => at == line and why == what
+        Io(_) => false
+        IdsExhausted => false
+
+[[test]]
+fn test_parse_store_reads_accounts() -> i32
+    let hash = stored_hash()
+    var text = string_from("authd-accounts 1\nnext-id 1003\n")
+    format_into(@&text, "aaron\t1000\t/home/aaron\tpower,clock\t{hash.as_view()}\tAaron Sinclair\n")
+    format_into(@&text, "jimmy\t1002\t/home/jimmy\t-\t{hash.as_view()}\t\n")
+    match parse_store("/nowhere", text.as_view())
+        Ok(store) =>
+            assert store.len() == 2, "two accounts"
+            match store.find("aaron")
+                Some(a) =>
+                    assert a.id.value == 1000, "aaron's id"
+                    assert a.display.eq("Aaron Sinclair"), "a display name with a space"
+                    assert a.bundle.eq(Bundle.admin()), "aaron is an admin"
+                    assert a.home.eq("/home/aaron"), "home"
+                None =>
+                    assert false, "aaron is there"
+            match store.by_id(AccountId { value: 1002 })
+                Some(j) =>
+                    assert j.name.eq("jimmy"), "1002 is jimmy"
+                    assert j.bundle.eq(Bundle.none()), "jimmy is not"
+                    assert j.display.is_empty(), "an empty display name"
+                None =>
+                    assert false, "1002 is there"
+            assert store.find("nobody").is_none(), "an unknown name"
+        Err(_) =>
+            assert false, "a good store parses"
+    0
+
+[[test]]
+fn test_parse_store_refuses_each_bad_line() -> i32
+    let hash_text = stored_hash()
+    let hash: StrView = hash_text.as_view()
+    assert corrupt_at("", 1, Corruption.NoVersion), "empty"
+    assert corrupt_at("authd-accounts 2\nnext-id 1000\n", 1, Corruption.NoVersion), "version 2"
+    assert corrupt_at("authd-accounts 1\n", 2, Corruption.NoNextId), "no next-id"
+    assert corrupt_at("authd-accounts 1\nnext-id 999\n", 2, Corruption.NoNextId), "below 1000"
+    let two_fields: StrView = "authd-accounts 1\nnext-id 1001\naaron\t1000\n"
+    assert corrupt_at(two_fields, 3, Corruption.MissingField), "two fields"
+    let upper = one_account(1001, "Aaron", "1000", "-", hash, "x")
+    assert corrupt_at(upper.as_view(), 3, Corruption.BadName), "upper case"
+    var dup = one_account(1002, "a", "1000", "-", hash, "x")
+    format_into(@&dup, "a\t1001\t/home/a\t-\t{hash}\tx\n")
+    assert corrupt_at(dup.as_view(), 4, Corruption.DuplicateName), "a name twice"
+    var dup_id = one_account(1002, "a", "1000", "-", hash, "x")
+    format_into(@&dup_id, "b\t1000\t/home/b\t-\t{hash}\tx\n")
+    assert corrupt_at(dup_id.as_view(), 4, Corruption.BadId), "an id twice"
+    let future = one_account(1001, "a", "1001", "-", hash, "x")
+    assert corrupt_at(future.as_view(), 3, Corruption.BadId), "an id not yet handed out"
+    let no_number = one_account(1001, "a", "x", "-", hash, "x")
+    assert corrupt_at(no_number.as_view(), 3, Corruption.BadId), "an id that is no number"
+    let root = one_account(1001, "a", "1000", "power,root", hash, "x")
+    assert corrupt_at(root.as_view(), 3, Corruption.BadBundle), "no root grant"
+    let plain = one_account(1001, "a", "1000", "-", "hunter2", "x")
+    assert corrupt_at(plain.as_view(), 3, Corruption.BadHash), "a plain password"
+    let tab = one_account(1001, "a", "1000", "-", hash, "x\ty")
+    assert corrupt_at(tab.as_view(), 3, Corruption.BadDisplayName), "a tab in the display name"
+    0
+
+fn account(name: StrView, id: u32) -> Account
+    let params = test_params()
+    let salt: [16]u8 = [1; 16]
+    Account {
+        id: AccountId { value: id },
+        name: string_from(name),
+        display: string_from("Someone"),
+        home: home_of(name),
+        bundle: Bundle.none(),
+        hash: PasswordHash.new("pw", salt, @params).unwrap(),
+    }
+
+[[test]]
+fn test_store_saves_and_reopens() -> i32
+    let dir = TempDir.new().unwrap()
+    var store = AccountStore.empty(dir.path())
+    let id = store.take_id().unwrap()
+    store.insert(account("aaron", id.value))
+    assert id.value == 1000, "the first id"
+    match store.save()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the save succeeds"
+    match AccountStore.open(dir.path())
+        Ok(back) =>
+            assert back.len() == 1, "one account"
+            assert back.render().as_view().eq(store.render().as_view()), "the same text"
+            match back.find("aaron")
+                Some(a) =>
+                    assert a.hash.matches("pw"), "the hash survives"
+                None =>
+                    assert false, "aaron survives"
+        Err(_) =>
+            assert false, "it reopens"
+    0
+
+[[test]]
+fn test_store_open_of_an_empty_directory_is_empty() -> i32
+    let dir = TempDir.new().unwrap()
+    match AccountStore.open(dir.path())
+        Ok(store) =>
+            assert store.len() == 0, "no accounts"
+        Err(_) =>
+            assert false, "a fresh directory is an empty store"
+    0
+
+[[test]]
+fn test_store_open_reports_a_corrupt_file() -> i32
+    let dir = TempDir.new().unwrap()
+    let path = path_join(dir.path(), "accounts")
+    write_file(path.as_view(), "authd-accounts 1\nnext-id oops\n").unwrap()
+    match AccountStore.open(dir.path())
+        Ok(_) =>
+            assert false, "a corrupt store is refused"
+        Err(e) =>
+            assert is_corrupt(e, 2, Corruption.NoNextId), "line 2"
+    0
+
+[[test]]
+fn test_store_save_into_a_missing_directory_fails() -> i32
+    let dir = TempDir.new().unwrap()
+    let gone = path_join(dir.path(), "missing")
+    let store = AccountStore.empty(gone.as_view())
+    match store.save()
+        Ok(_) =>
+            assert false, "there is nowhere to save"
+        Err(e) =>
+            match e
+                Io(_) => pass
+                Corrupt(_, _) =>
+                    assert false, "an I/O error"
+                IdsExhausted =>
+                    assert false, "an I/O error"
+    0
+
+[[test]]
+fn test_store_never_reuses_an_id() -> i32
+    let dir = TempDir.new().unwrap()
+    var store = AccountStore.empty(dir.path())
+    let a = store.take_id().unwrap()
+    store.insert(account("a", a.value))
+    let b = store.take_id().unwrap()
+    store.remove_last()
+    store.save().unwrap()
+    let back: AccountStore = AccountStore.open(dir.path()).unwrap()
+    let text = back.render()
+    assert b.value == 1001, "the second id"
+    assert text.as_view().contains("next-id 1002"), "1001 stays used though its account is gone"
+    0
+
+[[test]]
+fn test_store_save_is_readable_by_its_owner_only() -> i32
+    let dir = TempDir.new().unwrap()
+    let store = AccountStore.empty(dir.path())
+    store.save().unwrap()
+    let path = path_join(dir.path(), "accounts")
+    match stat(path.as_view())
+        Ok(st) =>
+            assert (st.st_mode & 511) == 384, "mode 0600"
+        Err(_) =>
+            assert false, "the store was written"
+    0

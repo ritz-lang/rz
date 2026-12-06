@@ -1,0 +1,280 @@
+# authd: the account service's requests, independent of any transport.
+#
+# authd turns a password into a login and answers which user owns a job.
+# It never says why a login failed: an unknown name and a wrong password
+# both answer Rejected, after the same work and the same fixed delay, so
+# neither the answer nor its timing tells whether the name exists. A name
+# the Throttle has locked out answers Throttled without a password being
+# tried.
+#
+# A login creates a job through the Host and records whose it is; owner_of
+# answers from that record (projects/harland/docs/USERS.md, "Users").
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import cryptosec.argon2 { Argon2Error, Argon2Params }
+
+import lib.account { Account, AccountId, Bundle, NameError, check_display_name, check_name }
+import lib.account { home_of }
+import lib.password { PasswordHash }
+import lib.store { AccountStore, StoreError }
+import lib.throttle { Throttle }
+
+# How long every Rejected or Throttled answer takes, at least.
+pub const REJECT_DELAY_MS: i64 = 1000
+
+# A kernel job, as the kernel numbers it.
+pub struct JobId
+    value: u64
+
+impl JobId
+    pub fn eq(self: JobId, other: JobId) -> bool
+        self.value == other.value
+
+# What authd needs from the machine. The real one is the kernel's clock,
+# entropy and jobs; a test's is a fake that records what was asked.
+pub trait Host
+    # Milliseconds on a clock that never goes back.
+    fn now_ms(self: @&Self) -> i64
+    fn sleep_ms(self: @&Self, ms: i64)
+    # Fill `salt` with random bytes.
+    fn fill_random(self: @&Self, salt: [u8]) -> Result<(), Errno>
+    # A fresh job under the `users` job, for a session to run in.
+    fn create_user_job(self: @&Self) -> Result<JobId, Errno>
+
+# A name and the password that is to open it. Both view the caller's text.
+pub struct Credentials
+    name: StrView
+    password: StrView
+
+# An account to add. The texts view the caller's text.
+pub struct NewAccount
+    name: StrView
+    display: StrView
+    password: StrView
+    bundle: Bundle
+
+# The answer to a password.
+pub enum Verdict
+    Accepted(AccountId)
+    Rejected                    # no such name, or the wrong password
+    Throttled                   # too many failures; try again later
+
+# Why a request was refused.
+pub enum AuthError
+    BadName(NameError)
+    BadDisplayName(NameError)
+    NameTaken
+    EmptyPassword
+    NotPermitted                # only an administrator adds an account
+    Rejected
+    Throttled
+    Store(StoreError)
+    Hash(Argon2Error)
+    Entropy(Errno)
+    Job(Errno)
+
+impl AuthError
+    # The refusal in words, for a log or the user who asked.
+    pub fn describe(self: AuthError) -> String
+        var out: String = string_new()
+        match self
+            BadName(e) => format_into(@&out, "bad account name: {e.describe().as_view()}")
+            BadDisplayName(e) => format_into(@&out, "bad display name: {e.describe().as_view()}")
+            NameTaken => out.push_str("that name is taken")
+            EmptyPassword => out.push_str("the password is empty")
+            NotPermitted => out.push_str("only an administrator may do that")
+            Rejected => out.push_str("wrong name or password")
+            Throttled => out.push_str("too many failures; try again later")
+            Store(e) => out.push_string(@e.describe())
+            Hash(e) => format_into(@&out, "password hash: {e.message()}")
+            Entropy(e) => format_into(@&out, "no random salt: {e.message()}")
+            Job(e) => format_into(@&out, "cannot create the session's job: {e.message()}")
+        out
+
+# A login's job, and whose it is.
+struct Session
+    job: JobId
+    account: AccountId
+
+# The service: the store, the cost new hashes are made at, and what it
+# remembers between requests.
+pub struct Authd<H: Host>
+    host: H
+    store: AccountStore
+    params: Argon2Params
+    decoy: PasswordHash         # checked for an unknown name, so it costs the same
+    throttle: Throttle
+    sessions: Vec<Session>
+
+# A service over `store` that makes new hashes at `params`.
+pub fn authd_new<H: Host>(host: H, store: AccountStore,
+                          params: Argon2Params) -> Result<Authd<H>, AuthError>
+    let zero_salt: [16]u8 = [0; 16]
+    let decoy = match PasswordHash.new("", zero_salt, @params)
+        Ok(h) => h
+        Err(e) => return Err(AuthError.Hash(e))
+    Ok(Authd {
+        host: host,
+        store: store,
+        params: params,
+        decoy: decoy,
+        throttle: Throttle.new(),
+        sessions: vec_new<Session>(),
+    })
+
+impl<H: Host> Authd<H>
+    # The accounts, to read.
+    pub fn store(self: @Authd<H>) -> @AccountStore
+        @self.store
+
+    # The machine the service runs on.
+    pub fn host(self: @&Authd<H>) -> @&H
+        @&self.host
+
+    # Whether `password` opens `name`. Every answer but Accepted comes
+    # after REJECT_DELAY_MS.
+    pub fn verify(self: @&Authd<H>, name: StrView, password: StrView) -> Verdict
+        let now: i64 = self.host.now_ms()
+        if self.throttle.is_locked(name, now)
+            self.host.sleep_ms(REJECT_DELAY_MS)
+            return Verdict.Throttled
+        let found: Option<AccountId> = match self.store.find(name)
+            Some(a) => if a.hash.matches(password) then Some(a.id) else None
+            None => self.decoy_refusal(password)
+        match found
+            Some(id) =>
+                self.throttle.forget(name)
+                Verdict.Accepted(id)
+            None =>
+                self.throttle.record_failure(name, now)
+                self.host.sleep_ms(REJECT_DELAY_MS)
+                Verdict.Rejected
+
+    # Log `name` in: verify the password, create the session's job and
+    # record that it is the account's.
+    pub fn login(self: @&Authd<H>, name: StrView, password: StrView) -> Result<JobId, AuthError>
+        let account: AccountId = self.accepted(name, password)?
+        let job: JobId = match self.host.create_user_job()
+            Ok(j) => j
+            Err(e) => return Err(AuthError.Job(e))
+        self.sessions.push(Session { job: job, account: account })
+        Ok(job)
+
+    # The account whose login created `job`.
+    pub fn owner_of(self: @Authd<H>, job: JobId) -> Option<@Account>
+        for i in 0..self.sessions.len()
+            let s: @Session = @self.sessions[i]
+            if s.job.eq(job)
+                return self.store.by_id(s.account)
+        None
+
+    # Forget `job`'s owner when its session ends. False when no login
+    # created it.
+    pub fn end_session(self: @&Authd<H>, job: JobId) -> bool
+        for i in 0..self.sessions.len()
+            if self.sessions[i].job.eq(job)
+                self.sessions.remove_at(i)
+                return true
+        false
+
+    # Add an account and save the store. Its id is new: no account has had
+    # it, even one that was removed. The first account needs no `admin`: it
+    # is how a machine gets its first user. Every later one needs the
+    # credentials of an administrator, checked as a login is.
+    pub fn add_user(self: @&Authd<H>, admin: Option<Credentials>,
+                    account: NewAccount) -> Result<AccountId, AuthError>
+        self.authorise_add(admin)?
+        let name: StrView = account.name
+        let display: StrView = account.display
+        match check_name(name)
+            Ok(_) => pass
+            Err(e) => return Err(AuthError.BadName(e))
+        match check_display_name(display)
+            Ok(_) => pass
+            Err(e) => return Err(AuthError.BadDisplayName(e))
+        if self.store.find(name).is_some()
+            return Err(AuthError.NameTaken)
+        let hash = self.new_hash(account.password)?
+        let id = match self.store.take_id()
+            Ok(i) => i
+            Err(e) => return Err(AuthError.Store(e))
+        self.store.insert(Account {
+            id: id,
+            name: string_from(name),
+            display: string_from(display),
+            home: home_of(name),
+            bundle: account.bundle,
+            hash: hash,
+        })
+        match self.store.save()
+            Ok(_) => Ok(id)
+            Err(e) =>
+                self.store.remove_last()
+                Err(AuthError.Store(e))
+
+    # Change `name`'s password from `old` to `new`, under a fresh salt, and
+    # save the store. `old` is checked as a login is, throttle and delay
+    # included.
+    pub fn change_password(self: @&Authd<H>, name: StrView, old: StrView,
+                           new: StrView) -> Result<(), AuthError>
+        self.accepted(name, old)?
+        let hash = self.new_hash(new)?
+        let account: @&Account = match self.store.find_mut(name)
+            Some(a) => a
+            None => return Err(AuthError.Rejected)
+        let previous: PasswordHash = account.hash
+        account.hash = hash
+        match self.store.save()
+            Ok(_) => Ok(())
+            Err(e) =>
+                match self.store.find_mut(name)
+                    Some(a) => a.hash = previous
+                    None => pass
+                Err(AuthError.Store(e))
+
+    # Whether `admin` may add an account: anyone while there are none, then
+    # only an administrator whose password checks out.
+    fn authorise_add(self: @&Authd<H>, admin: Option<Credentials>) -> Result<(), AuthError>
+        if self.store.len() == 0
+            return Ok(())
+        let who: Credentials = match admin
+            Some(c) => c
+            None => return Err(AuthError.NotPermitted)
+        let id: AccountId = self.accepted(who.name, who.password)?
+        match self.store.by_id(id)
+            Some(a) => if a.bundle.is_admin() then Ok(()) else Err(AuthError.NotPermitted)
+            None => Err(AuthError.NotPermitted)
+
+    # No account, after the same Argon2id work a real account's check
+    # costs: an unknown name answers no sooner than a wrong password. The
+    # decoy opens nothing, whatever it says.
+    fn decoy_refusal(self: @Authd<H>, password: StrView) -> Option<AccountId>
+        match self.decoy.matches(password)
+            true => None
+            false => None
+
+    # The account `password` opens, as an AuthError when it opens none.
+    fn accepted(self: @&Authd<H>, name: StrView,
+                password: StrView) -> Result<AccountId, AuthError>
+        match self.verify(name, password)
+            Accepted(id) => Ok(id)
+            Rejected => Err(AuthError.Rejected)
+            Throttled => Err(AuthError.Throttled)
+
+    # A hash of a non-empty `password` under a fresh random salt.
+    fn new_hash(self: @&Authd<H>, password: StrView) -> Result<PasswordHash, AuthError>
+        if password.is_empty()
+            return Err(AuthError.EmptyPassword)
+        var salt: [16]u8 = [0; 16]
+        match self.host.fill_random(@salt)
+            Ok(_) => pass
+            Err(e) => return Err(AuthError.Entropy(e))
+        match PasswordHash.new(password, salt, @self.params)
+            Ok(h) => Ok(h)
+            Err(e) => Err(AuthError.Hash(e))

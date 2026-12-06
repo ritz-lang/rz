@@ -1,0 +1,133 @@
+# client: authd's requests from the other end of its channel.
+#
+# An AuthClient sends a request through any AuthChannel and decodes the
+# reply. The adduser and passwd tools, the greeter and `ps` all ask
+# through it; the channel is the only thing that differs between them.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.account { AccountId }
+import lib.authd { Credentials, JobId, NewAccount, Verdict }
+import lib.wire { Refusal, Reply, Request, WireError, decode_reply }
+
+# A way to reach authd: one request out, its reply back.
+pub trait AuthChannel
+    fn call(self: @&Self, request: [u8]) -> Result<Vec<u8>, Errno>
+
+# Why a request got no useful answer.
+pub enum CallError
+    Channel(Errno)              # the channel failed
+    Encode(WireError)           # the request could not be written (a text too long)
+    Decode(WireError)           # the reply did not decode
+    Refused(Refusal)            # authd understood and refused
+    Rejected                    # wrong name or password
+    Throttled                   # too many failures; try later
+    Unexpected                  # a reply of the wrong kind for the request
+
+impl CallError
+    # The failure in words, for the user who asked.
+    pub fn message(self: CallError) -> StrView
+        match self
+            Channel(e) => e.message()
+            Encode(_) => "a name or password is too long"
+            Decode(_) => "authd's reply did not decode"
+            Refused(why) => why.message()
+            Rejected => "wrong name or password"
+            Throttled => "too many failures; try again later"
+            Unexpected => "authd answered something else"
+
+# An account, as owner_of reports it.
+pub struct Owner
+    id: AccountId
+    name: String
+    display: String
+
+# authd's requests, over `channel`.
+pub struct AuthClient<C: AuthChannel>
+    channel: C
+
+# A client that asks through `channel`.
+pub fn auth_client<C: AuthChannel>(channel: C) -> AuthClient<C>
+    AuthClient { channel: channel }
+
+impl<C: AuthChannel> AuthClient<C>
+    # The channel, for its owner to reach past the client.
+    pub fn channel(self: @&AuthClient<C>) -> @&C
+        @&self.channel
+
+    # Whether `password` opens `name`: Accepted, Rejected or Throttled.
+    pub fn verify(self: @&AuthClient<C>, name: StrView,
+                  password: StrView) -> Result<Verdict, CallError>
+        let bytes: Vec<u8> = self.exchange(Request.Verify(name, password))?
+        match decode(@bytes)?
+            Accepted(id) => Ok(Verdict.Accepted(id))
+            Rejected => Ok(Verdict.Rejected)
+            Throttled => Ok(Verdict.Throttled)
+            Refused(why) => Err(CallError.Refused(why))
+            _ => Err(CallError.Unexpected)
+
+    # Log in: the job the new session runs in.
+    pub fn login(self: @&AuthClient<C>, name: StrView,
+                 password: StrView) -> Result<JobId, CallError>
+        let bytes: Vec<u8> = self.exchange(Request.Login(name, password))?
+        match decode(@bytes)?
+            LoggedIn(job) => Ok(job)
+            Rejected => Err(CallError.Rejected)
+            Throttled => Err(CallError.Throttled)
+            Refused(why) => Err(CallError.Refused(why))
+            _ => Err(CallError.Unexpected)
+
+    # The account whose login created `job`; None for a job no login made.
+    pub fn owner_of(self: @&AuthClient<C>, job: JobId) -> Result<Option<Owner>, CallError>
+        let bytes: Vec<u8> = self.exchange(Request.OwnerOf(job))?
+        match decode(@bytes)?
+            Owner(id, name, display) =>
+                Ok(Some(Owner { id: id, name: string_from(name), display: string_from(display) }))
+            NoOwner => Ok(None)
+            Refused(why) => Err(CallError.Refused(why))
+            _ => Err(CallError.Unexpected)
+
+    # Add an account, as `admin` (None only for a machine's first): its new id.
+    pub fn add_user(self: @&AuthClient<C>, admin: Option<Credentials>,
+                    account: NewAccount) -> Result<AccountId, CallError>
+        let bytes: Vec<u8> = self.exchange(Request.AddUser(admin, account))?
+        match decode(@bytes)?
+            Added(id) => Ok(id)
+            Rejected => Err(CallError.Rejected)
+            Throttled => Err(CallError.Throttled)
+            Refused(why) => Err(CallError.Refused(why))
+            _ => Err(CallError.Unexpected)
+
+    # Change `name`'s password from `old` to `new`.
+    pub fn passwd(self: @&AuthClient<C>, name: StrView, old: StrView,
+                  new: StrView) -> Result<(), CallError>
+        let bytes: Vec<u8> = self.exchange(Request.Passwd(name, old, new))?
+        match decode(@bytes)?
+            Changed => Ok(())
+            Rejected => Err(CallError.Rejected)
+            Throttled => Err(CallError.Throttled)
+            Refused(why) => Err(CallError.Refused(why))
+            _ => Err(CallError.Unexpected)
+
+    # Send `request`; the reply's bytes, which the decoded reply views. The
+    # request's bytes, passwords and all, are wiped once it is sent.
+    fn exchange(self: @&AuthClient<C>, request: Request) -> Result<Vec<u8>, CallError>
+        let out: Vec<u8> = match request.encode()
+            Ok(b) => b
+            Err(e) => return Err(CallError.Encode(e))
+        let sent = self.channel.call(@out)
+        span_from_vec(@out).secure_zero()
+        match sent
+            Ok(reply) => Ok(reply)
+            Err(e) => Err(CallError.Channel(e))
+
+fn decode(bytes: @Vec<u8>) -> Result<Reply, CallError>
+    match decode_reply(bytes)
+        Ok(r) => Ok(r)
+        Err(e) => Err(CallError.Decode(e))

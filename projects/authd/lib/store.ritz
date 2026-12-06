@@ -1,0 +1,269 @@
+# store: the account store, one text file in authd's directory.
+#
+# `<dir>/accounts` is a version line, the next id to hand out, and one line
+# per account, its fields separated by tabs:
+#
+#     authd-accounts 1
+#     next-id 1002
+#     <name> <id> <home> <bundle> <password hash> <display name>
+#
+# The display name is last, so it may hold spaces. Ids are never reused: the
+# next id is stored, not derived from the accounts that are left. A save
+# writes `accounts.new`, makes it readable by its owner only and renames it
+# over `accounts`, so a crash leaves the old store or the new one, never
+# half of either.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { chmod, path_join, read_file, rename, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.account { Account, AccountId, Bundle, FIRST_ACCOUNT_ID }
+import lib.account { check_display_name, check_name, parse_bundle }
+import lib.password { parse_password_hash }
+
+const STORE_FILE: StrView = "accounts"
+const STORE_TEMP: StrView = "accounts.new"
+const VERSION_LINE: StrView = "authd-accounts 1"
+const NEXT_ID_KEY: StrView = "next-id "
+const OWNER_READ_WRITE: i32 = 384        # 0600
+const FIELDS: i64 = 6
+
+# What is wrong with a line of the store.
+pub enum Corruption
+    NoVersion                   # the first line is not VERSION_LINE
+    NoNextId                    # the second line is not `next-id N`
+    MissingField                # fewer than six tab-separated fields
+    BadName
+    BadId                       # not a u32, below FIRST_ACCOUNT_ID, not yet handed out, or repeated
+    DuplicateName
+    BadBundle
+    BadHash
+    BadDisplayName
+
+impl Corruption
+    pub fn message(self: Corruption) -> StrView
+        match self
+            NoVersion => "not an authd account store"
+            NoNextId => "no next-id line"
+            MissingField => "a missing field"
+            BadName => "a bad account name"
+            BadId => "a bad account id"
+            DuplicateName => "a name used twice"
+            BadBundle => "a bad login bundle"
+            BadHash => "a bad password hash"
+            BadDisplayName => "a bad display name"
+
+# Why the store could not be read or written.
+pub enum StoreError
+    Io(Errno)
+    Corrupt(i64, Corruption)    # the 1-based line, and what is wrong with it
+    IdsExhausted                # every u32 id has been handed out
+
+impl StoreError
+    pub fn describe(self: StoreError) -> String
+        var out: String = string_new()
+        match self
+            Io(e) => format_into(@&out, "account store: {e.message()}")
+            Corrupt(line, what) => format_into(@&out, "account store line {line}: {what.message()}")
+            IdsExhausted => out.push_str("account store: no account ids left")
+        out
+
+# The accounts, and the directory they are saved in.
+pub struct AccountStore
+    dir: String
+    accounts: Vec<Account>
+    next_id: u32
+
+impl AccountStore
+    # An empty store that saves into `dir`.
+    pub fn empty(dir: StrView) -> AccountStore
+        let accounts = vec_new<Account>()
+        AccountStore { dir: string_from(dir), accounts: accounts, next_id: FIRST_ACCOUNT_ID }
+
+    # The store saved in `dir`; an empty one when `dir` holds none yet.
+    pub fn open(dir: StrView) -> Result<AccountStore, StoreError>
+        let path = path_join(dir, STORE_FILE)
+        match read_file(path.as_view())
+            Ok(text) => parse_store(dir, text.as_view())
+            Err(e) =>
+                match e
+                    NoEnt => Ok(AccountStore.empty(dir))
+                    _ => Err(StoreError.Io(e))
+
+    pub fn len(self: @AccountStore) -> i64
+        self.accounts.len()
+
+    # The account named `name`.
+    pub fn find(self: @AccountStore, name: StrView) -> Option<@Account>
+        for i in 0..self.accounts.len()
+            let a: @Account = @self.accounts[i]
+            if a.name.eq(name)
+                return Some(a)
+        None
+
+    # The account named `name`, to change.
+    pub fn find_mut(self: @&AccountStore, name: StrView) -> Option<@&Account>
+        for i in 0..self.accounts.len()
+            if self.accounts[i].name.eq(name)
+                return Some(@&self.accounts[i])
+        None
+
+    # The account with id `id`.
+    pub fn by_id(self: @AccountStore, id: AccountId) -> Option<@Account>
+        for i in 0..self.accounts.len()
+            let a: @Account = @self.accounts[i]
+            if a.id.eq(id)
+                return Some(a)
+        None
+
+    # The id the next account gets, which no account has had.
+    pub fn take_id(self: @&AccountStore) -> Result<AccountId, StoreError>
+        if self.next_id == 0xffffffff
+            return Err(StoreError.IdsExhausted)
+        let id = AccountId { value: self.next_id }
+        self.next_id = self.next_id + 1
+        Ok(id)
+
+    # Add `account`; the caller has checked its name is free and took its
+    # id from `take_id`.
+    pub fn insert(self: @&AccountStore, account: Account)
+        self.accounts.push(account)
+
+    # Drop the account `insert` added last, whose save failed.
+    pub fn remove_last(self: @&AccountStore)
+        if not self.accounts.is_empty()
+            self.accounts.remove_at(self.accounts.len() - 1)
+
+    # The store's text, as `save` writes it.
+    pub fn render(self: @AccountStore) -> String
+        var out: String = string_from(VERSION_LINE)
+        format_into(@&out, "\n{NEXT_ID_KEY}{self.next_id}\n")
+        for i in 0..self.accounts.len()
+            let a: @Account = @self.accounts[i]
+            let bundle = a.bundle.render()
+            let hash = a.hash.encode()
+            format_into(@&out, "{a.name.as_view()}\t{a.id.value}\t{a.home.as_view()}\t")
+            format_into(@&out, "{bundle.as_view()}\t{hash.as_view()}\t{a.display.as_view()}\n")
+        out
+
+    # Write the store to its directory, replacing the saved one whole.
+    pub fn save(self: @AccountStore) -> Result<(), StoreError>
+        let temp = path_join(self.dir.as_view(), STORE_TEMP)
+        let path = path_join(self.dir.as_view(), STORE_FILE)
+        let text = self.render()
+        match write_file(temp.as_view(), text.as_view())
+            Ok(_) => pass
+            Err(e) => return Err(StoreError.Io(e))
+        match chmod(temp.as_view(), OWNER_READ_WRITE)
+            Ok(_) => pass
+            Err(e) => return Err(StoreError.Io(e))
+        match rename(temp.as_view(), path.as_view())
+            Ok(_) => Ok(())
+            Err(e) => Err(StoreError.Io(e))
+
+# A store from its text, saving into `dir`. Every line is checked; the first
+# bad one is the error.
+pub fn parse_store(dir: StrView, text: StrView) -> Result<AccountStore, StoreError>
+    var store = AccountStore.empty(dir)
+    var rest: StrView = text
+    var line_no: i64 = 0
+    var have_next_id: bool = false
+    while not rest.is_empty()
+        line_no += 1
+        let line: StrView = match rest.split_once('\n')
+            Some(p) =>
+                rest = p.after
+                p.before
+            None =>
+                let last: StrView = rest
+                rest = ""
+                last
+        if line_no == 1
+            if not line.eq(VERSION_LINE)
+                return Err(StoreError.Corrupt(line_no, Corruption.NoVersion))
+        else if line_no == 2
+            store.next_id = parse_next_id(line, line_no)?
+            have_next_id = true
+        else
+            let account = parse_account(line, line_no, @store)?
+            store.insert(account)
+    if line_no == 0
+        return Err(StoreError.Corrupt(1, Corruption.NoVersion))
+    if not have_next_id
+        return Err(StoreError.Corrupt(2, Corruption.NoNextId))
+    Ok(store)
+
+fn parse_next_id(line: StrView, line_no: i64) -> Result<u32, StoreError>
+    if not line.starts_with(NEXT_ID_KEY)
+        return Err(StoreError.Corrupt(line_no, Corruption.NoNextId))
+    match id_value(line.skip(NEXT_ID_KEY.len))
+        Some(n) =>
+            if n < FIRST_ACCOUNT_ID
+                return Err(StoreError.Corrupt(line_no, Corruption.NoNextId))
+            Ok(n)
+        None => Err(StoreError.Corrupt(line_no, Corruption.NoNextId))
+
+# A decimal u32.
+fn id_value(text: StrView) -> Option<u32>
+    let n: i64 = text.parse_i64()?
+    if n < 0 or n > 0xffffffff
+        return None
+    Some(n as u32)
+
+# The next tab-separated field of a line.
+struct Fields
+    rest: StrView
+    line_no: i64
+
+impl Fields
+    fn next(self: @&Fields) -> Result<StrView, StoreError>
+        match self.rest.split_once('\t')
+            Some(p) =>
+                self.rest = p.after
+                Ok(p.before)
+            None => Err(StoreError.Corrupt(self.line_no, Corruption.MissingField))
+
+fn parse_account(line: StrView, line_no: i64, store: @AccountStore) -> Result<Account, StoreError>
+    var fields = Fields { rest: line, line_no: line_no }
+    let name: StrView = fields.next()?
+    let id_text: StrView = fields.next()?
+    let home: StrView = fields.next()?
+    let bundle_text: StrView = fields.next()?
+    let hash_text: StrView = fields.next()?
+    let display: StrView = fields.rest
+    match check_name(name)
+        Ok(_) => pass
+        Err(_) => return corrupt(line_no, Corruption.BadName)
+    if store.find(name).is_some()
+        return corrupt(line_no, Corruption.DuplicateName)
+    let id_value_read: u32 = match id_value(id_text)
+        Some(n) => n
+        None => return corrupt(line_no, Corruption.BadId)
+    let id = AccountId { value: id_value_read }
+    if id.value < FIRST_ACCOUNT_ID or id.value >= store.next_id or store.by_id(id).is_some()
+        return corrupt(line_no, Corruption.BadId)
+    let bundle: Bundle = match parse_bundle(bundle_text)
+        Some(b) => b
+        None => return corrupt(line_no, Corruption.BadBundle)
+    let hash = match parse_password_hash(hash_text)
+        Ok(h) => h
+        Err(_) => return corrupt(line_no, Corruption.BadHash)
+    match check_display_name(display)
+        Ok(_) => pass
+        Err(_) => return corrupt(line_no, Corruption.BadDisplayName)
+    Ok(Account {
+        id: id,
+        name: string_from(name),
+        display: string_from(display),
+        home: string_from(home),
+        bundle: bundle,
+        hash: hash,
+    })
+
+# The error for line `line_no` of the store.
+fn corrupt(line_no: i64, what: Corruption) -> Result<Account, StoreError>
+    Err(StoreError.Corrupt(line_no, what))
