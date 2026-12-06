@@ -1,0 +1,387 @@
+# Elevation: the trusted prompt and capability requests
+
+Harland has no root. `st_uid` is always 0 and no syscall checks a user id:
+authority is the capabilities in a process's table
+(`harland/kernel/src/cap/`). So Harland's `sudo` cannot switch to a
+privileged user. A process **asks for one capability** (a type, a scope,
+some rights and a lifetime). An authority daemon asks the user through a
+**trusted prompt**. If the user agrees, the daemon grants exactly that
+capability to the requester and takes it back when the lease ends. No
+blanket grant exists to ask for.
+
+This document is the design for AGAST #5896. Section 9 holds the decisions,
+all accepted by Aaron as recommended. The build cards (section 10) follow
+from them.
+
+## 1. What exists today
+
+Capabilities (`kernel/src/cap/table.ritz`, `types.ritz`):
+
+- A table of 64 entries per process. An entry is a type, a rights mask and
+  an object id; a handle is an index plus a generation.
+- `cap_grant` copies an entry into another process's table with the rights
+  intersected with the requested ones. It needs `CAP_RIGHT_GRANT`.
+  `cap_seed` copies one into a child at spawn, with the same check. Device
+  capabilities (IRQ, MMIO, BLOCK) are only the kernel's to grant.
+- `cap_revoke` removes **the caller's own copy** only. A grantor cannot
+  take back what it granted, and a grant copied onward is not followed.
+  Entries have **no expiry**.
+- A child inherits CHANNEL (the ambient object 0 only), NAMESPACE and
+  RESOLVER (`cap_inherit_ambient`). **NAMESPACE is object 0 with every
+  right: every process can reach the whole filesystem.** POWER, DISPLAY,
+  CLOCK and INPUT are never inherited.
+- INPUT goes from init to prismd and nowhere else: prismd is the only
+  reader of the keyboard.
+- `sys_abi` has no debugger or memory-peek call, no parent-pid query and
+  no named-service registration.
+
+Prism:
+
+- **prism-session** (`src/broker/`) is the only process that starts a
+  session program. It holds CAP_SPAWN, mints each child's capability bundle
+  from the app registry, asks prismd for the child's display connection,
+  and revokes and reaps on exit. It never holds DISPLAY or reads input.
+- `broker/auth.ritz` is the greeter's auth gate: one password check, then
+  `begin-session` exactly once. `auth/account.ritz` is one built-in account
+  compared in constant time; stored, hashed credentials are meant to
+  replace it without changing its callers.
+- `greeter/` already draws a masked password field and talks to
+  prism-session over a granted auth channel (`protocol/auth.ritz`,
+  `MSG_AUTH`, passwords of at most 255 bytes).
+- `input/chords.ritz`: prismd sees every key first and consumes the WM's
+  chords before the focused surface does.
+- Modal windows with a scrim are planned (#5895, on the `flags` field
+  `WM_COMPONENTS.md` D2 reserves). No screen-capture path exists yet.
+- `fde_unlock.ritz` is the pre-Prism precedent: a process that owns the
+  frame and keyboard outright, prompts, wipes the secret and exits.
+- `ritzlib` has `secure_zero` (`memory.ritz`, `Span.secure_zero`).
+
+The users epic (#5948, `harland/docs/USERS.md`) designs what this one
+stands on: a uid for attribution and never for authority (U1 #5950), a
+session as a kernel object (U1), `authd` holding Argon2id accounts (U2
+#5951, U3 #5952), spawn and `CapGrant` gated on authority over the target
+(U4 #5953), narrowed NAMESPACE (U5 #5954) and a session lock unlocked
+through this document's trusted prompt (U6 #5955). Where this document
+needs one of those, it says so and does not redesign it.
+
+## 2. The model
+
+```
+ requester ──ElevateRequest──▶ prism-session (authority)
+                                   │ policy check (§6)
+                                   │ asks prismd for the secure layer
+                                   ▼
+                              prism-prompt  ◀── keyboard, exclusive (prismd)
+                                   │ password over its auth channel
+                                   ▼
+                              prism-session: account check
+                                   │ grant (scoped, leased), audit line
+                                   ▼
+ requester ◀──Granted(handle, expires)──┘
+              ... lease ends or requester exits: revoke the grant, audit line
+```
+
+Four parts, each in its own process, none trusting the requester:
+
+1. **The requester** asks and receives. It never sees the prompt's input.
+2. **The authority** (prism-session) checks policy, verifies the password,
+   grants, keeps the lease and the audit log.
+3. **The prompt** (prism-prompt) draws the request and takes the password.
+4. **prismd** gives the prompt the secure layer: topmost, a full-screen
+   scrim, the keyboard for itself alone, and no screen capture.
+
+## 3. The authority daemon
+
+**prism-session is the authority** (D-E1). It already starts every session
+process, holds the bundles it granted and revokes on exit. It knows which
+registry app each of its children is, and it already answers the greeter's
+password. A second daemon would duplicate that bookkeeping and be a second
+process holding CAP_SPAWN-grade authority.
+
+### 3.1 The request
+
+A request is one message on the elevation channel (§3.3). Like the
+session-control requests (`broker/request.ritz`), it is parsed structurally
+and then checked by the session, which owns the policy:
+
+```
+ElevateRequest
+    kind: ElevateKind      # Namespace, Power, Clock, ResolverWrite, Service, Process
+    scope: Scope           # a path subtree, a service name, a pid; Whole is never accepted for Namespace
+    rights: u32            # the rights asked for: a subset of the policy row's
+    lifetime: Lifetime     # Once (until the holder exits) or For(seconds), capped by policy
+    reason: String         # shown in the prompt, marked as the requester's own words
+```
+
+The answer is `Granted { handle, expires }` or `Refused(ElevateRefusal)`.
+`ElevateRefusal` is a named enum: `NotAllowed`, `Cancelled`,
+`WrongPassword`, `Busy`, `TooSoon` or `ScopeUnsupported`. A wrong password
+refuses the request: the requester asks again if it wants to. The prompt
+allows three tries before it answers.
+
+### 3.2 Who is asking
+
+The authority must know who is asking from the kernel, never from the
+message. A channel message carries the sender pid (`broker/main.ritz`
+`answer_auth` gets `sender`). The authority maps a pid to the registry app
+it belongs to:
+
+- a pid prism-session started maps directly;
+- a descendant (a shell in a terminal, `sudo` in that shell) needs its
+  ancestry. **The kernel has no parent-pid query.** Add one: a
+  `ProcessAncestry(pid)` that the authority calls (prerequisite P4).
+  The session kernel object (U1) says the pid is in this user's session;
+  ancestry says which app in it.
+
+The prompt shows the app ("Terminal") and the command line `sudo` reports.
+The command line is the requester's claim, and the prompt says so. The
+scope and rights are what will actually be granted, so the prompt states
+them as fact.
+
+### 3.3 Reaching the authority
+
+Every session process needs to reach the authority, without the authority
+granting a channel to each process up front. Two options:
+
+- a named service: prism-session registers `elevate`, and any process with
+  the ambient CHANNEL authority connects. Harland has no service
+  registration in `sys_abi` today (P5);
+- a channel in every bundle: prism-session seeds an elevation endpoint into
+  each app it starts, and each child inherits it.
+
+**Decided: the bundle endpoint** (D-E2). It needs no new kernel
+facility. The channel names its holder's app by construction, so ancestry
+(P4) is needed only to tell processes within one app apart. An app whose
+registry entry says it may not elevate simply has no endpoint. Switch to a
+named service when one exists for other reasons.
+
+## 4. The trusted prompt
+
+### 4.1 Who draws it
+
+**A dedicated process, prism-prompt, that prism-session starts for each
+request** (D-E3). It is the greeter's password path (`greeter/core.ritz`,
+`auth_port.ritz`) with a different header: the request's app, scope,
+rights, lifetime and reason. prismd stays a compositor that does not lay
+out text fields. The requester never gets a surface on the secure layer,
+because only prism-session can ask prismd for one.
+
+### 4.2 The secure layer (prismd)
+
+prism-session asks prismd over the broker channel, which no app holds, to
+open the secure layer for one surface. While it is open:
+
+- **Topmost.** The surface is above every window, float and modal. No
+  client flag reaches that layer: `CreateSurface` `flags` (D2 of
+  `WM_COMPONENTS.md`) never names it. The broker channel is the only way
+  to get it.
+- **System-modal scrim.** prismd dims everything below with a theme-opacity
+  scrim and draws a frame around the prompt that no client can draw: it
+  lies outside every client surface.
+- **Keyboard grabbed by prismd.** Every key goes to the prompt surface or
+  to prismd's own Secure Attention chord (§5). That includes the WM's
+  chords: Alt+Tab cannot leave a prompt. The terminal that asked sees
+  nothing.
+- **No capture.** Any future screen-capture, screenshot or remote-display
+  path composites without the secure layer, and shows the scrim in its
+  place. This is a rule for whoever adds capture (D-E7), and a test.
+- **Armed after a pause.** Keys already held, and presses in the first
+  ~300 ms after the prompt appears, are dropped. Typing that was meant for
+  the terminal does not become the password, and a click meant for the app
+  below does not confirm.
+
+The layer closes when prism-prompt exits or prism-session asks for it to
+close, whichever comes first. If prism-prompt hangs, the Secure Attention
+chord cancels the request (§5).
+
+### 4.3 The password path
+
+prism-prompt sends the password to prism-session over its own auth channel,
+exactly as the greeter does (`MSG_AUTH`). It checks it the way login
+does: `password_accepted` today, and `authd` once U3 (#5952) moves login
+there. Elevation never keeps its own credential store. Both ends wipe the buffer with `secure_zero` as soon as it has been
+compared. The password never crosses the requester's channel, the pty or
+prismd's client protocol.
+
+## 5. Knowing the prompt is genuine
+
+Any client can draw something that looks like a password box. Two defences:
+
+1. **A Secure Attention chord** (D-E4): **Ctrl+Alt+Del**, matched by
+   prismd before the WM grab table and absent from it, so no theme, mega-key
+   setting or WM can remap or swallow it. Pressing it:
+   - with a prompt open, raises it and focuses it (and cancels it, on a
+     second press);
+   - with no prompt open, shows prismd's own "No request is waiting" notice
+     on the secure layer.
+
+   The habit to teach is "press Ctrl+Alt+Del before typing a password". A
+   fake prompt is replaced by the real one, or by the notice that no
+   request is waiting.
+2. **A personal phrase** (D-E5): a short phrase the user chooses at first
+   login, stored by `authd` with the account (U2). The prompt shows it; no client can read
+   it. It catches the user who does not press the chord. It is an addition
+   to the chord, not a replacement for it.
+
+The scrim and frame from §4.2 make the real prompt look different, but a
+client can imitate how a scrim looks. Only the chord proves the prompt is
+real.
+
+## 6. `sudo` in a terminal
+
+`sudo` is a small CLI (D-E6 is the name):
+
+```
+$ sudo --ns /etc --rw -- edit /etc/hosts
+waiting for approval on the secure prompt…
+```
+
+1. `sudo` sends an `ElevateRequest` on the elevation endpoint its app
+   inherited: the scope and rights from its flags, `Once` by default, and
+   the command line as the reason.
+2. The terminal's pty sees only that status line. The keyboard is prismd's
+   until the prompt closes, so nothing typed reaches the pty, and a
+   compromised terminal has nothing to read.
+3. On `Granted`, `sudo` spawns the command and seeds the new capability
+   into it (`cap_seed`), then waits for it. When the command exits, `sudo`
+   drops its own copy and exits; the authority revokes the grant (§7.2).
+4. On `Refused`, `sudo` prints the refusal and exits non-zero.
+
+The granted capability must reach the command and go no further. Today
+`cap_seed` and `cap_grant` share one right, GRANT, so a grant `sudo` can
+seed is also one it could grant to any process. **Add a seed-only right**
+(P2): `CAP_RIGHT_SEED` allows `cap_seed` into a child at spawn and nothing
+else. The authority grants SEED but never GRANT, and the seeded copy loses
+SEED. Delegation then stops at the command `sudo` started.
+
+The terminal prints the command's output as usual: only the capability is
+elevated, not the process. This is the cap-scoped equivalent of
+`sudo -u root cmd`.
+
+## 7. Policy
+
+### 7.1 What can be asked for
+
+| Kind | Scope | Grantable rights | Notes |
+|---|---|---|---|
+| Namespace | a path subtree | READ, WRITE, CREATE, DELETE, LIST | needs scoped NAMESPACE (P3); `/` is refused |
+| Power | — | WRITE | power off or reboot |
+| Clock | — | WRITE | set the wall clock |
+| ResolverWrite | — | WRITE | change resolvd's configuration |
+| Service | a service name | EXECUTE | start, stop, restart (once services exist) |
+| Process | a pid outside the asker's app | KILL | end another app's process |
+
+Never grantable, whatever the policy says: DISPLAY, INPUT, BLOCK, IRQ,
+MMIO, SHM and SPAWN. Those are the compositor's, the kernel's or the
+authority's own. A policy row naming one is a parse error, not a refusal.
+
+### 7.2 Who, and for how long
+
+- **Who:** each registry entry gets an `elevate` field listing the kinds
+  its app may ask for (D-E8). The default is none; the terminal gets every
+  kind; an app wanting one kind (a settings app: Clock) lists it. An app
+  without the field gets no elevation endpoint (§3.3).
+- **Lifetime:** `Once` (until the requester and what it seeded have
+  exited) by default. `For(n)` is capped at 15 minutes. **No sudo
+  ticket:** every request prompts (D-E9). The lease is the grace period: a
+  `For(600)` request covers ten minutes of commands that need it.
+- **Revocation:** the authority revokes each grant when the lease ends,
+  when the holder exits, or at logout. Two kernel facilities are missing:
+  - **Grantor revocation** (P1): an entry records the entry it was copied
+    from, and revoking an entry removes its copies, transitively. The
+    authority revokes its source entry and every copy disappears, the
+    seeded one included. If prism-session itself dies, its table is freed
+    and every grant it made dies with it. A lease therefore cannot outlive
+    the authority.
+  - Kernel-side expiry is then optional: the authority's timer is enough,
+    and P1 covers the case where the authority crashes.
+- **Rate:** one prompt at a time; later requests queue (`Busy` after 4).
+  After a refusal or a cancel, the same app's next request waits 5 s
+  (`TooSoon`). Three wrong passwords in a row lock elevation for 60 s.
+
+### 7.3 Audit log
+
+prism-session appends one line per event: request, grant, refusal, cancel,
+expiry and revocation. A line records the time, the requester's app and
+pid, the kind, scope, rights and lifetime, and the outcome. It never
+records the password, the reason text verbatim (truncated, and marked as
+the requester's), or anything typed. Each line carries the requester's
+uid and session from U1, the attribution a uid exists for. The log is
+`~/.local/state/prism/elevation.log` until a system log service exists
+(D-E10). Apps get no capability for it; only prism-session writes it.
+
+## 8. Threat model
+
+| Threat | Defence | Residual |
+|---|---|---|
+| **Fake prompt**: an app draws a lookalike password box | The Secure Attention chord (§5) replaces it with the real prompt or the "no request" notice; the personal phrase; the frame only prismd can draw | A user who neither presses the chord nor checks the phrase |
+| **Keylogging client**: an app reads keys meant for the prompt | INPUT is held by prismd alone and never inherited; with the secure layer open, prismd hands keys only to the prompt surface | A compromised prismd, which is the trusted base anyway |
+| **Input injection**: an app types or clicks into the prompt | Harland has no synthetic-input call. Rule for any future one (virtual keyboard, remote desktop, test harness): refused while the secure layer is open. The arm delay drops input in the first ~300 ms | — |
+| **Compromised terminal** | It never sees the password: the keys go to prismd and the prompt, and the pty gets nothing. It can lie in the reason text, which the prompt marks as the requester's own. The scope, rights and app shown come from the request and the kernel. It cannot take the grant: the grant goes to `sudo`'s pid and is seed-only (P2). Harland has no debugger or memory-peek call into `sudo` | A terminal that runs its own `sudo` with a misleading reason gets what the user approves, no more |
+| **Grant escapes its holder** | Seed-only right (P2); grantor revocation (P1) follows every copy | Until P1 and P2 land, a holder with GRANT can pass it on. Elevation ships only after both |
+| **Lease outlives its purpose** | Revoke on lease end, on holder exit or at logout; with P1, a dead authority revokes everything it granted | — |
+| **Pid reuse**: a grant meant for a pid reaches its successor | The grant is bound to the requester's channel. The authority revokes on the holder's exit before reaping, as the session does today | — |
+| **Screen capture of the prompt** | Capture composites without the secure layer (§4.2) | A rule for code that does not exist yet; it needs a test when it does |
+| **Typed-ahead password**: terminal typing lands in the prompt | Held keys are dropped and the prompt is armed only after the pause (§4.2) | — |
+| **Prompt spam**: an app asks repeatedly to train the user to accept | Queue, per-app backoff, lockout after wrong passwords (§7.2); every request in the audit log | — |
+| **Password in memory** | `secure_zero` in prism-prompt and prism-session right after the compare | Swap: Harland does not page to disk today |
+| **Shoulder surfing** | Masked field, as in the greeter | — |
+
+Out of scope: an attacker with the kernel, prismd or prism-session, which
+are the trusted base; physical access to the console.
+
+## 9. Decisions
+
+Aaron accepted each recommendation below as written.
+
+| # | Question | Decision |
+|---|---|---|
+| D-E1 | Which process is the authority | **prism-session.** It already spawns, bundles, revokes and checks passwords; a second daemon would hold the same authority twice. |
+| D-E2 | How a requester reaches it | **An elevation endpoint in the app's bundle**, seeded only to apps whose registry entry allows elevation. A named service later, if `sys_abi` gains one. |
+| D-E3 | Who draws the prompt | **prism-prompt**, a small process started per request, built from the greeter's password path. prismd provides the secure layer (topmost, scrim, exclusive keyboard, no capture) and draws no text field itself. |
+| D-E4 | The Secure Attention chord | **Ctrl+Alt+Del**, matched by prismd before the WM grab table and not remappable. With no prompt open it shows "No request is waiting". |
+| D-E5 | A per-user secret phrase or image | **A phrase, as well as the chord**, set at first login and stored with the account. Images later, once there is an asset store. |
+| D-E6 | The CLI's name | **`sudo`**: everyone reaches for it, and the man page says it elevates capabilities, not users. |
+| D-E7 | Screen capture | **A rule now:** any capture path excludes the secure layer, enforced by a test when capture lands. |
+| D-E8 | Who may ask for what | **An `elevate` field in each registry entry**, default none. The terminal gets every kind. DISPLAY, INPUT, BLOCK, device, SHM and SPAWN are never grantable. |
+| D-E9 | Re-prompt or remember | **Prompt for every request; no ticket.** `For(n)` up to 15 minutes is the grace period, and it covers only what was asked for. |
+| D-E10 | Where the audit log lives | **`~/.local/state/prism/elevation.log`**, written only by prism-session, until a system log service exists. |
+| D-E11 | Kernel prerequisites | **Grantor revocation (P1) and a seed-only right (P2) before elevation ships.** Without them a grant can be copied beyond `sudo` and cannot be taken back. Scoped NAMESPACE (P3, U5 #5954) before the Namespace kind; until then, elevation offers Power, Clock, ResolverWrite and Process only. |
+| D-E12 | The password elevation asks for | **The login password, checked where login checks it** (`authd` after U3). No separate admin password, since Harland has no admin user: what a user may elevate is the registry policy (D-E8), not who they are. |
+
+## 10. Prerequisites and build cards
+
+Kernel (Harland):
+
+- **P1 grantor revocation** (#5986). An entry records its source entry; revoking an
+  entry revokes its copies transitively; a freed table revokes what was
+  copied from it.
+- **P2 `CAP_RIGHT_SEED`** (#5987). `cap_seed` needs SEED (or GRANT); `cap_grant`
+  needs GRANT; a seeded copy never carries SEED. It sits next to U4
+  (#5953), which gates `CapGrant` on authority over the target.
+- **P3 scoped NAMESPACE.** This is U5 (#5954): narrowed NAMESPACE
+  capabilities. The Namespace kind waits for it.
+- **P4 `ProcessAncestry`** (#5988). The parent pid of a process, for the authority
+  to attribute a descendant to its app.
+
+Prism:
+
+- **B1 the secure layer in prismd** (#5989): a broker-channel request, topmost,
+  scrim and frame, exclusive keyboard, the arm delay, and capture exclusion
+  as a compositor rule with a test.
+- **B2 the Secure Attention chord** (#5990): Ctrl+Alt+Del in prismd ahead of the
+  grab table; raise, cancel or "No request is waiting".
+- **B3 prism-prompt** (#5991): the greeter password path with the request header,
+  the personal phrase and `secure_zero`.
+- **B4 the authority in prism-session** (#5992): the `ElevateRequest` parser, the
+  registry `elevate` field, policy, the queue, backoff, the lease timer,
+  revocation and the audit log.
+- **B5 `sudo`** (#5993): request, wait, seed into the command, exit status.
+- **B6 the personal phrase** (#5994): set at first login, stored by `authd` (after
+  U2 #5951).
+
+U6 (#5955), the session lock, unlocks through B1 and B3. It is not a card
+here.
+- **B7 a QEMU gate** (#5995): `sudo` from a terminal, prompt via the chord, grant,
+  the command runs, lease revoked. Negative cases: a client trying to draw
+  above the scrim, keys that never reach the pty, a refused DISPLAY request.
