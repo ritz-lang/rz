@@ -1,0 +1,121 @@
+# rythoz/interpreter.ritz - run a Python source to its exit status.
+#
+# The pipeline is decode, parse, analyse, compile, load and run. Every stage
+# borrows the one before it: the code's names and text constants view the
+# tree's pool, so the tree lives until the run ends, and the run's outcome is
+# turned into an exit status and the stderr text before it does.
+
+import ritzlib.gvec { Vec }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.ast { Ast, NodeId }
+import lib.builtin.exceptions { ExceptionKind }
+import lib.compile { compile }
+import lib.compiled { CompiledModule }
+import lib.compile_error { CompileError }
+import lib.parse { Parsed, parse }
+import lib.source { Decoded, source_decode }
+import lib.symtable { SymTable, analyze }
+import lib.value { ObjKind, Value }
+import lib.vm { Vm, VmError }
+
+# The exit status of a run that raised an uncaught exception, as CPython's.
+pub const UNCAUGHT_STATUS: i32 = 1
+
+# How a run ended: the process's exit status and what it writes to stderr
+# (empty when it writes nothing). CPython's last stderr line is the
+# exception, so `stderr` ends with it.
+pub struct Termination
+    status: i32
+    stderr: String
+
+# Run `raw`, the bytes of a module, as `__main__` on `vm`.
+pub fn run_source(vm: @&Vm, raw: StrView) -> Termination
+    let decoded: Decoded = match source_decode(raw)
+        Ok(found) => found
+        Err(e) => return refused("SyntaxError", e.message.as_view())
+    var parsed: Parsed = match parse(decoded.text.as_view())
+        Ok(found) => found
+        Err(e) =>
+            let reason: String = e.describe()
+            return refused("SyntaxError", reason.as_view())
+    let root: NodeId = parsed.root()
+    let ast: @&Ast = parsed.ast_mut()
+    var table: SymTable = match analyze(ast, root)
+        Ok(found) => found
+        Err(e) =>
+            let reason: String = e.describe(ast)
+            return refused("SyntaxError", reason.as_view())
+    var module: CompiledModule = match compile(ast, @&table, root)
+        Ok(found) => found
+        Err(e) => return compile_refused(e, ast)
+    let entry: i64 = match vm.load(module.take_codes())
+        Ok(index) => index
+        Err(e) => return vm_failed(e)
+    match vm.run(entry)
+        Ok(_) => Termination { status: 0, stderr: string_new() }
+        Err(e) =>
+            match e
+                Python(exception) => uncaught(vm, exception)
+                _ => vm_failed(e)
+
+# The status and stderr of an exception no handler caught. SystemExit ends
+# the process quietly with its code: none or None is 0, an int is itself,
+# anything else is printed and is 1.
+fn uncaught(vm: @&Vm, exception: Value) -> Termination
+    match vm.exception_kind(exception)
+        Some(kind) =>
+            if kind == ExceptionKind.SystemExit
+                return system_exit(vm, exception)
+        None => pass
+    var text: String = vm.exception_line(exception)
+    text.push('\n')
+    Termination { status: UNCAUGHT_STATUS, stderr: text }
+
+fn system_exit(vm: @&Vm, exception: Value) -> Termination
+    let args: Vec<Value> = vm.exception_args(exception)
+    if args.len() == 0
+        return Termination { status: 0, stderr: string_new() }
+    let code: Value = args.get(0)
+    match code.as_small_int()
+        Some(n) => return Termination { status: n as i32, stderr: string_new() }
+        None => pass
+    match code.as_obj_id()
+        Some(id) =>
+            if id.kind() == ObjKind.NoneType
+                return Termination { status: 0, stderr: string_new() }
+        None => pass
+    var text: String = match vm.display(code)
+        Ok(shown) => shown
+        Err(_) => string_new()
+    text.push('\n')
+    Termination { status: UNCAUGHT_STATUS, stderr: text }
+
+# A source that never ran, with CPython's final-line shape.
+fn refused(class: StrView, reason: StrView) -> Termination
+    var text: String = string_new()
+    format_into(@&text, "{class}: {reason}\n")
+    Termination { status: UNCAUGHT_STATUS, stderr: text }
+
+# A construct the compiler does not lower yet is this interpreter's gap, not
+# the program's error: NotImplementedError says which.
+fn compile_refused(error: CompileError, ast: @Ast) -> Termination
+    let reason: String = error.describe(ast)
+    match error
+        Unsupported(_) => refused("NotImplementedError", reason.as_view())
+        _ => refused("SyntaxError", reason.as_view())
+
+# The VM found code it cannot run: an interpreter bug, reported as one.
+fn vm_failed(error: VmError) -> Termination
+    var text: String = string_new()
+    match error
+        Python(_) => text.push_str("SystemError: an exception escaped unreported")
+        NoCode(index) => format_into(@&text, "SystemError: no code object {index}")
+        BadBytecode(offset) => format_into(@&text, "SystemError: bad bytecode at offset {offset}")
+        BadOperand(operand) => format_into(@&text, "SystemError: bad operand {operand}")
+        InvalidFunction(index) => format_into(@&text, "SystemError: no function {index}")
+        InvalidIterator(index) => format_into(@&text, "SystemError: no iterator {index}")
+    text.push('\n')
+    Termination { status: UNCAUGHT_STATUS, stderr: text }

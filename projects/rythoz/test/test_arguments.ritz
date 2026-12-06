@@ -1,0 +1,154 @@
+# test/test_arguments.ritz - binding a call's arguments to a function's
+# parameters (lib.arguments).
+#
+# Each case is a `def` CPython 3.15.2 was given the same call for: the bound
+# values, or its TypeError text.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.arguments {
+    Defaults, Extent, KwDefault, Keyword, VmFunction, bind_arguments, defaults_new,
+}
+import lib.builtin.exceptions { PyError }
+import lib.builtin.object { value_repr }
+import lib.compile_surface { CO_VARARGS, CO_VARKEYWORDS }
+import lib.value { Value, ValueHeap }
+
+const NONE: Extent = Extent { start: 0, len: 0 }
+
+fn small(n: i64) -> Value
+    Value.small_int(n).unwrap_or(Value.small_int(0).unwrap())
+
+# `def f(a, b=2, *rest, c=3, **kw)`, with its defaults stored in `pool`.
+fn full_function(pool: @&Defaults) -> VmFunction
+    var positional: Vec<Value> = vec_new<Value>()
+    positional.push(small(2))
+    var keyword: Vec<KwDefault> = vec_new<KwDefault>()
+    keyword.push(KwDefault { name: "c", value: small(3) })
+    let defaults: Extent = pool.add_positional(@positional).unwrap_or(NONE)
+    let kw_defaults: Extent = pool.add_keyword(@keyword).unwrap_or(NONE)
+    VmFunction {
+        code: 0, name: "f", argcount: 2, posonly: 0, kwonly: 1,
+        flags: CO_VARARGS | CO_VARKEYWORDS,
+        defaults: defaults, kw_defaults: kw_defaults, closure: NONE,
+    }
+
+fn full_varnames() -> Vec<StrView>
+    var names: Vec<StrView> = vec_new<StrView>()
+    names.push("a")
+    names.push("b")
+    names.push("c")
+    names.push("rest")
+    names.push("kw")
+    names
+
+# `def g(x, /, y)`: no defaults.
+fn plain_function() -> VmFunction
+    VmFunction {
+        code: 0, name: "g", argcount: 2, posonly: 1, kwonly: 0, flags: 0,
+        defaults: NONE, kw_defaults: NONE, closure: NONE,
+    }
+
+fn plain_varnames() -> Vec<StrView>
+    var names: Vec<StrView> = vec_new<StrView>()
+    names.push("x")
+    names.push("y")
+    names
+
+# The bound slots, each shown as its repr ("-" for an unbound one).
+[[test_helper]]
+fn bound(h: @&ValueHeap, result: Result<Vec<Option<Value>>, PyError>) -> String
+    var out: String = String.new()
+    match result
+        Ok(slots) =>
+            for i in 0..slots.len()
+                if i > 0
+                    out.push_str(" ")
+                match slots.get(i)
+                    Some(value) =>
+                        match value_repr(@*h, value)
+                            Ok(text) => out.push_str(text.as_view())
+                            Err(_) => out.push_str("?")
+                    None => out.push_str("-")
+        Err(_) =>
+            assert false, "the arguments bind"
+    out
+
+[[test_helper]]
+fn refusal(result: Result<Vec<Option<Value>>, PyError>) -> String
+    match result
+        Ok(_) =>
+            assert false, "the call is refused"
+            String.new()
+        Err(error) => String.from(error.text())
+
+[[test]]
+fn test_bind_arguments_fills_defaults_star_args_and_kwargs() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var pool: Defaults = defaults_new()
+    let f: VmFunction = full_function(@&pool)
+    let names: Vec<StrView> = full_varnames()
+    var one: Vec<Value> = vec_new<Value>()
+    one.push(small(1))
+    let none: Vec<Keyword> = vec_new<Keyword>()
+    let result_1 = bind_arguments(@&h, @f, @names, @pool, @one, @none)
+    let fewest: String = bound(@&h, result_1)
+    assert fewest.as_view().eq("1 2 3 () {}"), "a, b and c from defaults"
+    var many: Vec<Value> = vec_new<Value>()
+    for n in 1..5
+        many.push(small(n))
+    var keywords: Vec<Keyword> = vec_new<Keyword>()
+    keywords.push(Keyword { name: "z", value: small(9) })
+    keywords.push(Keyword { name: "c", value: small(0) })
+    let result_2 = bind_arguments(@&h, @f, @names, @pool, @many, @keywords)
+    let most: String = bound(@&h, result_2)
+    assert most.as_view().eq("1 2 0 (3, 4) {'z': 9}"), "the surplus in rest and kw"
+    0
+
+[[test]]
+fn test_bind_arguments_reports_cpythons_mismatches() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let pool: Defaults = defaults_new()
+    let g: VmFunction = plain_function()
+    let names: Vec<StrView> = plain_varnames()
+    let no_keywords: Vec<Keyword> = vec_new<Keyword>()
+    let nothing: Vec<Value> = vec_new<Value>()
+    let missing: String = refusal(bind_arguments(@&h, @g, @names, @pool, @nothing, @no_keywords))
+    assert missing.as_view().eq("g() missing 2 required positional arguments: 'x' and 'y'"), "both"
+    var three: Vec<Value> = vec_new<Value>()
+    for n in 0..3
+        three.push(small(n))
+    let surplus: String = refusal(bind_arguments(@&h, @g, @names, @pool, @three, @no_keywords))
+    assert surplus.as_view().eq("g() takes 2 positional arguments but 3 were given"), "too many"
+    var one: Vec<Value> = vec_new<Value>()
+    one.push(small(1))
+    var by_name: Vec<Keyword> = vec_new<Keyword>()
+    by_name.push(Keyword { name: "x", value: small(1) })
+    let positional_only: String = refusal(bind_arguments(@&h, @g, @names, @pool, @one, @by_name))
+    assert positional_only.as_view().eq("g() got an unexpected keyword argument 'x'"), "x is positional-only"
+    var twice: Vec<Keyword> = vec_new<Keyword>()
+    twice.push(Keyword { name: "y", value: small(1) })
+    twice.push(Keyword { name: "y", value: small(2) })
+    let repeated: String = refusal(bind_arguments(@&h, @g, @names, @pool, @one, @twice))
+    assert repeated.as_view().eq("g() got multiple values for argument 'y'"), "y twice"
+    0
+
+[[test]]
+fn test_bind_arguments_requires_a_keyword_only_parameter_without_default() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let pool: Defaults = defaults_new()
+    let f: VmFunction = VmFunction {
+        code: 0, name: "k", argcount: 0, posonly: 0, kwonly: 1, flags: 0,
+        defaults: NONE, kw_defaults: NONE, closure: NONE,
+    }
+    var names: Vec<StrView> = vec_new<StrView>()
+    names.push("key")
+    let nothing: Vec<Value> = vec_new<Value>()
+    let none: Vec<Keyword> = vec_new<Keyword>()
+    let refused: String = refusal(bind_arguments(@&h, @f, @names, @pool, @nothing, @none))
+    assert refused.as_view().eq("k() missing 1 required keyword-only argument: 'key'"), "key"
+    0

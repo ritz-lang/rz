@@ -1,0 +1,207 @@
+# rythoz/arguments.ritz - a Python function's parameters and the binding of
+# a call's arguments to them.
+#
+# A function's code lays its parameters out first among its varnames:
+# positional ones (positional-only first), keyword-only ones, then the
+# `*args` and `**kwargs` slots when CO_VARARGS and CO_VARKEYWORDS are set.
+# Binding fills those slots from a call's positional arguments, keywords and
+# the function's defaults, with CPython's TypeErrors for a mismatch.
+
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.builtin.exceptions { PyError, memory_error, type_error }
+import lib.builtin.object { allocated }
+import lib.compile_surface { CO_VARARGS, CO_VARKEYWORDS }
+import lib.value { DictEntry, Value, ValueHeap }
+
+# A run of entries in one of the VM's shared pools.
+pub struct Extent
+    start: i64
+    len: i64
+
+# A keyword-only parameter's default.
+pub struct KwDefault
+    name: StrView
+    value: Value
+
+# One keyword argument of a call.
+pub struct Keyword
+    name: StrView
+    value: Value
+
+# One function the VM can call. Its defaults and keyword-only defaults are
+# runs of a `Defaults`; its closure cells a run of the VM's cell pool.
+pub struct VmFunction
+    code: i64
+    name: StrView
+    argcount: i64           # positional parameters, positional-only ones included
+    posonly: i64
+    kwonly: i64
+    flags: i64              # CO_VARARGS and CO_VARKEYWORDS
+    defaults: Extent
+    kw_defaults: Extent
+    closure: Extent
+
+# The defaults of every function the VM made, pooled.
+pub struct Defaults
+    positional: Vec<Value>
+    keyword: Vec<KwDefault>
+
+# An empty pool.
+pub fn defaults_new() -> Defaults
+    Defaults { positional: vec_new<Value>(), keyword: vec_new<KwDefault>() }
+
+impl Defaults
+    # Store a function's positional defaults; their run in the pool.
+    pub fn add_positional(self: @&Defaults, values: [Value]) -> Result<Extent, PyError>
+        let start: i64 = self.positional.len()
+        for value in values
+            if not self.positional.push(value)
+                return Err(memory_error())
+        Ok(Extent { start: start, len: values.len })
+
+    # Store a function's keyword-only defaults; their run in the pool.
+    pub fn add_keyword(self: @&Defaults, entries: [KwDefault]) -> Result<Extent, PyError>
+        let start: i64 = self.keyword.len()
+        for entry in entries
+            if not self.keyword.push(entry)
+                return Err(memory_error())
+        Ok(Extent { start: start, len: entries.len })
+
+    # The default of keyword-only parameter `name` in `run`, or None.
+    fn keyword_named(self: @Defaults, run: Extent, name: StrView) -> Option<Value>
+        for i in 0..run.len
+            let entry: KwDefault = self.keyword.get(run.start + i)
+            if entry.name.eq(name)
+                return Some(entry.value)
+        None
+
+# The slots a call to `function` starts with, one per parameter, for the
+# leading fast locals of its code. `varnames` are the code's.
+pub fn bind_arguments(h: @&ValueHeap, function: @VmFunction, varnames: @Vec<StrView>,
+                      pool: @Defaults, args: @Vec<Value>,
+                      keywords: @Vec<Keyword>) -> Result<Vec<Option<Value>>, PyError>
+    let has_varargs: bool = (function.flags & CO_VARARGS) != 0
+    let has_varkw: bool = (function.flags & CO_VARKEYWORDS) != 0
+    let named: i64 = function.argcount + function.kwonly
+    var total: i64 = named
+    if has_varargs
+        total += 1
+    if has_varkw
+        total += 1
+    var slots: Vec<Option<Value>> = vec_with_cap<Option<Value>>(total)
+    for _ in 0..total
+        if not slots.push(None)
+            return Err(memory_error())
+    bind_positional(h, function, has_varargs, args, @&slots)?
+    bind_keywords(h, function, varnames, has_varkw, keywords, @&slots)?
+    fill_defaults(function, varnames, pool, @&slots)?
+    Ok(slots)
+
+# The positional arguments, the surplus as the `*args` tuple.
+fn bind_positional(h: @&ValueHeap, function: @VmFunction, has_varargs: bool,
+                   args: @Vec<Value>, slots: @&Vec<Option<Value>>) -> Result<(), PyError>
+    var extra: Vec<Value> = vec_new<Value>()
+    for i in 0..args.len()
+        if i < function.argcount
+            slots.set(i, Some(args.get(i)))
+        else if not extra.push(args.get(i))
+            return Err(memory_error())
+    if not has_varargs
+        if extra.len() > 0
+            return Err(too_many_positional(function, args.len()))
+        return Ok(())
+    let rest: Value = allocated(h.tuple(extra))?
+    slots.set(function.argcount + function.kwonly, Some(rest))
+    Ok(())
+
+# The keywords, by parameter name; the rest as the `**kwargs` dict.
+fn bind_keywords(h: @&ValueHeap, function: @VmFunction, varnames: @Vec<StrView>,
+                 has_varkw: bool, keywords: @Vec<Keyword>,
+                 slots: @&Vec<Option<Value>>) -> Result<(), PyError>
+    var spare: Vec<DictEntry> = vec_new<DictEntry>()
+    for k in 0..keywords.len()
+        let keyword: Keyword = keywords.get(k)
+        match find_parameter(varnames, function, keyword.name)
+            Some(at) =>
+                if slots.get(at).is_some()
+                    return Err(multiple_values(function, keyword.name))
+                slots.set(at, Some(keyword.value))
+            None =>
+                if not has_varkw
+                    return Err(unexpected_keyword(function, keyword.name))
+                let key: Value = allocated(h.string(keyword.name))?
+                if not spare.push(DictEntry { key: key, value: keyword.value })
+                    return Err(memory_error())
+    if has_varkw
+        let mapping: Value = allocated(h.dict(spare))?
+        slots.set(slots.len() - 1, Some(mapping))
+    Ok(())
+
+# The defaults of the parameters still unbound, or TypeError naming the
+# parameters that have none.
+fn fill_defaults(function: @VmFunction, varnames: @Vec<StrView>, pool: @Defaults,
+                 slots: @&Vec<Option<Value>>) -> Result<(), PyError>
+    let first_default: i64 = function.argcount - function.defaults.len
+    var missing: Vec<StrView> = vec_new<StrView>()
+    for i in 0..function.argcount
+        if slots.get(i).is_none()
+            if i >= first_default
+                let at: i64 = function.defaults.start + i - first_default
+                slots.set(i, Some(pool.positional.get(at)))
+            else if not missing.push(varnames.get(i))
+                return Err(memory_error())
+    if missing.len() > 0
+        return Err(missing_arguments(function, @missing, "positional"))
+    for j in function.argcount..(function.argcount + function.kwonly)
+        if slots.get(j).is_none()
+            match pool.keyword_named(function.kw_defaults, varnames.get(j))
+                Some(fallback) => slots.set(j, Some(fallback))
+                None =>
+                    if not missing.push(varnames.get(j))
+                        return Err(memory_error())
+    if missing.len() > 0
+        return Err(missing_arguments(function, @missing, "keyword-only"))
+    Ok(())
+
+# The parameter slot a keyword names: a positional-or-keyword or
+# keyword-only parameter, never a positional-only one.
+fn find_parameter(varnames: @Vec<StrView>, function: @VmFunction, name: StrView) -> Option<i64>
+    for i in function.posonly..(function.argcount + function.kwonly)
+        if varnames.get(i).eq(name)
+            return Some(i)
+    None
+
+fn too_many_positional(function: @VmFunction, given: i64) -> PyError
+    var message: String = string_new()
+    let noun: StrView = if function.argcount == 1 then "argument" else "arguments"
+    let verb: StrView = if given == 1 then "was" else "were"
+    format_into(@&message, "{function.name}() takes {function.argcount} positional {noun} ")
+    format_into(@&message, "but {given} {verb} given")
+    type_error(message.as_view())
+
+fn multiple_values(function: @VmFunction, name: StrView) -> PyError
+    var message: String = string_new()
+    format_into(@&message, "{function.name}() got multiple values for argument '{name}'")
+    type_error(message.as_view())
+
+fn unexpected_keyword(function: @VmFunction, name: StrView) -> PyError
+    var message: String = string_new()
+    format_into(@&message, "{function.name}() got an unexpected keyword argument '{name}'")
+    type_error(message.as_view())
+
+# "f() missing 2 required positional arguments: 'a' and 'b'".
+fn missing_arguments(function: @VmFunction, names: @Vec<StrView>, what: StrView) -> PyError
+    var message: String = string_new()
+    let noun: StrView = if names.len() == 1 then "argument" else "arguments"
+    format_into(@&message, "{function.name}() missing {names.len()} required {what} {noun}: ")
+    for i in 0..names.len()
+        if i > 0
+            let joiner: StrView = if i == names.len() - 1 then " and " else ", "
+            message.push_str(joiner)
+        format_into(@&message, "'{names.get(i)}'")
+    type_error(message.as_view())

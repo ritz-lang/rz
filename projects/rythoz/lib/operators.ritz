@@ -1,0 +1,514 @@
+# rythoz/operators.ritz - Python's binary, unary and comparison operators
+# over the value heap.
+#
+# BINARY_OP and COMPARE_OP name an operator (`lib.bytecode`); the functions
+# here give its result or the exception CPython raises, with CPython's
+# message. Ints are exact through BigInt, floats are f64, and a mixed
+# int/float comparison is exact. Sequence `+` and `*` come from
+# `lib.operations`; identity, membership and ordering cover the value kinds
+# the heap stores.
+
+import ritzlib.bigint { BigInt, BigIntError, bigint_from_i64, bigint_from_u64 }
+import ritzlib.cmp { Ordering }
+import ritzlib.float { parse_f64 }
+import ritzlib.gvec { Vec }
+import ritzlib.math.bits { f64_to_bits, is_inf, is_nan }
+import ritzlib.math.pow { pow }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.builtin.exceptions { ExceptionKind, PyError, memory_error, system_error, type_error }
+import lib.builtin.object { allocated, value_type_name }
+import lib.bytecode { BinaryOperator, CompareOperator }
+import lib.objects.compare { compare_values }
+import lib.operations { sequence_add, sequence_repeat }
+import lib.value { DictEntry, ObjKind, Object, Value, ValueError, ValueHeap }
+
+# How comparing two values came out. `Unordered` is a NaN comparison, which
+# Python answers false to; `Unorderable` is a type pair with no ordering,
+# which Python raises TypeError for.
+enum OrderResult
+    Ordered(Ordering)
+    Unordered
+    Unorderable
+
+# BINARY_OP: sequence concatenation and repetition, then the numbers of
+# the value model, then integer bitwise operations through BigInt.
+pub fn binary_operation(h: @&ValueHeap, code: i64, left: Value,
+                        right: Value) -> Result<Value, PyError>
+    let op: BinaryOperator = match BinaryOperator.from(code as u8)
+        Some(found) => found
+        None => return Err(system_error("an unknown binary operator"))
+    let outcome: Result<Value, ValueError> = match op
+        Add =>
+            match sequence_add(h, left, right)?
+                Some(joined) => return Ok(joined)
+                None => left.add(h, right)
+        Mul =>
+            match sequence_repeat(h, left, right)?
+                Some(repeated) => return Ok(repeated)
+                None => left.mul(h, right)
+        Sub => left.sub(h, right)
+        TrueDiv => left.true_div(h, right)
+        FloorDiv => left.floor_div(h, right)
+        Mod => left.mod_floor(h, right)
+        Pow => return power(h, left, right)
+        MatMul => Err(ValueError.TypeError)
+        And | Or | Xor | LShift | RShift => return bitwise(h, op, left, right)
+    match outcome
+        Ok(value) => Ok(value)
+        Err(error) => Err(operator_error(h, error, op, left, right))
+
+# The exception a failed arithmetic operation raises.
+fn operator_error(h: @&ValueHeap, error: ValueError, op: BinaryOperator, left: Value,
+                  right: Value) -> PyError
+    match error
+        DivideByZero => PyError.new(ExceptionKind.ZeroDivisionError, "division by zero")
+        Overflow => PyError.new(ExceptionKind.OverflowError, "int too large to convert to float")
+        OutOfMemory => memory_error()
+        TypeError | Unhashable | NotScalar =>
+            var message: String = string_new()
+            format_into(@&message, "unsupported operand type(s) for {operator_symbol(op)}: ")
+            format_into(@&message, "'{value_type_name(left)}' and '{value_type_name(right)}'")
+            type_error(message.as_view())
+
+# `left ** right`: exact for an int to a non-negative int power, a float
+# otherwise.
+fn power(h: @&ValueHeap, left: Value, right: Value) -> Result<Value, PyError>
+    if is_int_value(left) and is_int_value(right)
+        let base: BigInt = required_int(h, left)?
+        let exponent: BigInt = required_int(h, right)?
+        if not exponent.is_negative()
+            let count: i64 = match exponent.to_i64()
+                Some(n) => n
+                None => return Err(memory_error())
+            return match base.pow(count)
+                Ok(result) => allocated(h.big_int(result))
+                Err(_) => Err(memory_error())
+        if base.is_zero()
+            return Err(PyError.new(ExceptionKind.ZeroDivisionError,
+                "zero to a negative power"))
+    let x: f64 = match number_f64(h, left)
+        Some(f) => f
+        None => return Err(operator_error(h, ValueError.TypeError, BinaryOperator.Pow, left, right))
+    let y: f64 = match number_f64(h, right)
+        Some(f) => f
+        None => return Err(operator_error(h, ValueError.TypeError, BinaryOperator.Pow, left, right))
+    if x == 0.0 and y < 0.0
+        return Err(PyError.new(ExceptionKind.ZeroDivisionError,
+            "zero to a negative power"))
+    allocated(h.float(pow(x, y)))
+
+# Integer bitwise and shift operations, arbitrary precision.
+fn bitwise(h: @&ValueHeap, op: BinaryOperator, left: Value,
+           right: Value) -> Result<Value, PyError>
+    if not is_int_value(left) or not is_int_value(right)
+        return Err(operator_error(h, ValueError.TypeError, op, left, right))
+    let a: BigInt = required_int(h, left)?
+    let b: BigInt = required_int(h, right)?
+    match op
+        And => allocated(h.big_int(a.bit_and(@b)))
+        Or => allocated(h.big_int(a.bit_or(@b)))
+        Xor => allocated(h.big_int(a.bit_xor(@b)))
+        LShift | RShift => shift_big(h, op, a, b)
+        Add | Sub | Mul | MatMul | TrueDiv | Mod | Pow | FloorDiv =>
+            Err(system_error("not a bitwise operator"))
+
+# Integral shift by a count that must fit an i64 and be non-negative.
+fn shift_big(h: @&ValueHeap, op: BinaryOperator, value: BigInt,
+             count: BigInt) -> Result<Value, PyError>
+    let bits: i64 = match count.to_i64()
+        Some(number) => number
+        None => return Err(PyError.new(ExceptionKind.OverflowError, "too many digits in integer"))
+    if bits < 0
+        return Err(PyError.new(ExceptionKind.ValueError, "negative shift count"))
+    let left: bool = op == BinaryOperator.LShift
+    let shifted: Result<BigInt, BigIntError> = if left then value.shl(bits) else value.shr(bits)
+    match shifted
+        Ok(number) => allocated(h.big_int(number))
+        Err(_) => Err(PyError.new(ExceptionKind.OverflowError, "too many digits in integer"))
+
+# `-value`.
+pub fn unary_negative(h: @&ValueHeap, value: Value) -> Result<Value, PyError>
+    match value.neg(h)
+        Ok(result) => Ok(result)
+        Err(_) => Err(bad_unary(h, "-", value))
+
+# `+value`: a number is itself.
+pub fn unary_positive(h: @&ValueHeap, value: Value) -> Result<Value, PyError>
+    if is_int_value(value) or is_float_value(value)
+        return Ok(value)
+    Err(bad_unary(h, "+", value))
+
+# `~value` for an int.
+pub fn unary_invert(h: @&ValueHeap, value: Value) -> Result<Value, PyError>
+    if not is_int_value(value)
+        return Err(bad_unary(h, "~", value))
+    let n: BigInt = required_int(h, value)?
+    allocated(h.big_int(n.bit_not()))
+
+fn bad_unary(h: @&ValueHeap, symbol: StrView, value: Value) -> PyError
+    var message: String = string_new()
+    format_into(@&message, "bad operand type for unary {symbol}: '{value_type_name(value)}'")
+    type_error(message.as_view())
+
+# COMPARE_OP: equality, identity, membership and orderings.
+pub fn compare_operation(h: @&ValueHeap, code: i64, left: Value,
+                         right: Value) -> Result<Value, PyError>
+    let op: CompareOperator = match CompareOperator.from(code as u8)
+        Some(found) => found
+        None => return Err(system_error("an unknown comparison operator"))
+    let holds: bool = match op
+        Equal => left.equal(@*h, right)
+        NotEqual => not left.equal(@*h, right)
+        Is => identity(h, left, right)
+        IsNot => not identity(h, left, right)
+        In => contains(h, right, left)?
+        NotIn => not contains(h, right, left)?
+        Less | LessEqual | Greater | GreaterEqual =>
+            ordered_compare(h, op, left, right)?
+    allocated(h.boolean(holds))
+
+# The `<`, `<=`, `>`, `>=` half of COMPARE_OP.
+fn ordered_compare(h: @&ValueHeap, op: CompareOperator, left: Value,
+                   right: Value) -> Result<bool, PyError>
+    match order_of(h, left, right)
+        OrderResult.Ordered(order) => Ok(ordering_holds(op, order))
+        OrderResult.Unordered => Ok(false)
+        OrderResult.Unorderable =>
+            var message: String = string_new()
+            format_into(@&message, "'{compare_symbol(op)}' not supported between instances of ")
+            format_into(@&message, "'{value_type_name(left)}' and '{value_type_name(right)}'")
+            Err(type_error(message.as_view()))
+
+# How two values order. Ints compare exactly through BigInt, floats
+# through f64, a mixed pair exactly by extracting the float's integral
+# value when rounding could tie, and text and containers through the
+# object model.
+fn order_of(h: @&ValueHeap, left: Value, right: Value) -> OrderResult
+    if is_int_value(left) and is_int_value(right)
+        let a: BigInt = match int_bigint(h, left)
+            Some(number) => number
+            None => return OrderResult.Unorderable
+        let b: BigInt = match int_bigint(h, right)
+            Some(number) => number
+            None => return OrderResult.Unorderable
+        return OrderResult.Ordered(a.cmp(@b))
+    if is_float_value(left) and is_float_value(right)
+        let x: f64 = match float_of(h, left)
+            Some(number) => number
+            None => return OrderResult.Unorderable
+        let y: f64 = match float_of(h, right)
+            Some(number) => number
+            None => return OrderResult.Unorderable
+        if is_nan(x) or is_nan(y)
+            return OrderResult.Unordered
+        return OrderResult.Ordered(cmp_f64(x, y))
+    if is_int_value(left) and is_float_value(right)
+        let f: f64 = match float_of(h, right)
+            Some(number) => number
+            None => return OrderResult.Unorderable
+        return int_float_order(h, left, f)
+    if is_float_value(left) and is_int_value(right)
+        let f: f64 = match float_of(h, left)
+            Some(number) => number
+            None => return OrderResult.Unorderable
+        return match int_float_order(h, right, f)
+            OrderResult.Ordered(order) => OrderResult.Ordered(order.reverse())
+            OrderResult.Unordered => OrderResult.Unordered
+            OrderResult.Unorderable => OrderResult.Unorderable
+    match compare_values(h, left, right)
+        Ok(order) => OrderResult.Ordered(order)
+        Err(_) => OrderResult.Unorderable
+
+# An int against a float, exactly: compare the rounded f64 first, then the
+# float's exact integral value only when rounding produced a tie.
+fn int_float_order(h: @&ValueHeap, int_value: Value, f: f64) -> OrderResult
+    if is_nan(f)
+        return OrderResult.Unordered
+    if is_inf(f)
+        if f > 0.0
+            return OrderResult.Ordered(Ordering.Less)
+        return OrderResult.Ordered(Ordering.Greater)
+    let integer: BigInt = match int_bigint(h, int_value)
+        Some(number) => number
+        None => return OrderResult.Unorderable
+    let rounded: f64 = match int_as_f64(h, int_value)
+        Some(number) => number
+        None => return OrderResult.Unorderable
+    if rounded < f
+        return OrderResult.Ordered(Ordering.Less)
+    if rounded > f
+        return OrderResult.Ordered(Ordering.Greater)
+    let exact: BigInt = match float_integral_bigint(f)
+        Some(number) => number
+        None => return OrderResult.Unorderable
+    OrderResult.Ordered(integer.cmp(@exact))
+
+# Python's `is`: the same fixnum, or the same heap handle. The immortal
+# singletons (None, True, False) compare equal across separate objects.
+fn identity(h: @&ValueHeap, left: Value, right: Value) -> bool
+    match left.as_obj_id()
+        Some(a) =>
+            match right.as_obj_id()
+                Some(b) =>
+                    if a.kind() != b.kind()
+                        return false
+                    if a.index() == b.index()
+                        return true
+                    match a.kind()
+                        Bool =>
+                            match bool_of(h, left)
+                                Some(x) =>
+                                    match bool_of(h, right)
+                                        Some(y) => x == y
+                                        None => false
+                                None => false
+                        NoneType => true
+                        _ => false
+                None => false
+        None =>
+            match right.as_obj_id()
+                Some(_) => false
+                None =>
+                    match left.as_small_int()
+                        Some(x) =>
+                            match right.as_small_int()
+                                Some(y) => x == y
+                                None => false
+                        None => false
+
+# Python's `in` for the container kinds the value model has.
+fn contains(h: @&ValueHeap, container: Value,
+            needle: Value) -> Result<bool, PyError>
+    match h.deref(container)
+        Some(object) =>
+            match *object
+                List(items) => Ok(values_contain(h, @items, needle))
+                Tuple(items) => Ok(values_contain(h, @items, needle))
+                Set(items) => Ok(values_contain(h, @items, needle))
+                Dict(entries) => Ok(keys_contain(h, @entries, needle))
+                Str(text) => text_contains(h, text.as_view(), needle)
+                Bytes(data) => bytes_contain(h, data.as_view(), needle)
+                _ => Err(not_container(h, container))
+        None => Err(not_container(h, container))
+
+fn not_container(h: @&ValueHeap, container: Value) -> PyError
+    var message: String = string_new()
+    format_into(@&message, "argument of type '{value_type_name(container)}' ")
+    format_into(@&message, "is not a container or iterable")
+    type_error(message.as_view())
+
+# True when a list, tuple or set holds a value equal to `needle`.
+fn values_contain(h: @&ValueHeap, items: @Vec<Value>, needle: Value) -> bool
+    for i in 0..items.len
+        let item: Value = items.get(i)
+        if needle.equal(@*h, item)
+            return true
+    false
+
+# True when a dict has a key equal to `needle`.
+fn keys_contain(h: @&ValueHeap, entries: @Vec<DictEntry>, needle: Value) -> bool
+    for i in 0..entries.len
+        let entry: DictEntry = entries.get(i)
+        if needle.equal(@*h, entry.key)
+            return true
+    false
+
+# Membership of a str: the needle must be a str.
+fn text_contains(h: @&ValueHeap, hay: StrView,
+                 needle: Value) -> Result<bool, PyError>
+    match text_of_value(h, needle)
+        Some(text) => Ok(hay.contains(text))
+        None =>
+            var message: String = string_new()
+            format_into(@&message, "'in <string>' requires string as left operand, ")
+            format_into(@&message, "not {value_type_name(needle)}")
+            Err(type_error(message.as_view()))
+
+# Membership of bytes: a byte value in 0..255, or a bytes substring.
+fn bytes_contain(h: @&ValueHeap, hay: StrView,
+                 needle: Value) -> Result<bool, PyError>
+    match needle.as_small_int()
+        Some(n) =>
+            if n < 0 or n > 255
+                return Err(PyError.new(ExceptionKind.ValueError, "byte must be in range(0, 256)"))
+            for b in hay
+                if (b as i64) == n
+                    return Ok(true)
+            return Ok(false)
+        None => pass
+    match h.deref(needle)
+        Some(object) =>
+            match *object
+                Bytes(text) => Ok(hay.contains(text.as_view()))
+                _ => Err(type_error("a bytes-like object is required"))
+        None => Err(type_error("a bytes-like object is required"))
+
+# Any int-like value (fixnum, heap Int or bool) as an arbitrary-precision
+# integer.
+pub fn int_bigint(h: @&ValueHeap, value: Value) -> Option<BigInt>
+    match value.as_small_int()
+        Some(n) => return Some(bigint_from_i64(n))
+        None => pass
+    match value.as_obj_id()
+        Some(id) =>
+            match id.kind()
+                Int | Bool =>
+                    match h.deref(value)
+                        Some(object) => object_bigint(object)
+                        None => None
+                _ => None
+        None => None
+
+# Any number as an f64.
+fn number_f64(h: @&ValueHeap, value: Value) -> Option<f64>
+    if is_float_value(value)
+        return float_of(h, value)
+    int_as_f64(h, value)
+
+# The f64 a Float value holds.
+fn float_of(h: @&ValueHeap, value: Value) -> Option<f64>
+    match h.deref(value)
+        Some(object) =>
+            match *object
+                Float(f) => Some(f)
+                _ => None
+        None => None
+
+# The bool a Bool value holds.
+fn bool_of(h: @&ValueHeap, value: Value) -> Option<bool>
+    match h.deref(value)
+        Some(object) =>
+            match *object
+                Bool(flag) => Some(flag)
+                _ => None
+        None => None
+
+# An int-like value as f64; huge integers become an infinity or the
+# nearest float, matching Python's conversion.
+fn int_as_f64(h: @&ValueHeap, value: Value) -> Option<f64>
+    match value.as_small_int()
+        Some(n) => return Some(n as f64)
+        None => pass
+    match int_bigint(h, value)
+        Some(number) =>
+            match number.to_i64()
+                Some(n) => Some(n as f64)
+                None =>
+                    match parse_f64(number.to_decimal().as_view())
+                        Ok(f) => Some(f)
+                        Err(_) => None
+        None => None
+
+# True for a fixnum, heap Int or bool.
+pub fn is_int_value(value: Value) -> bool
+    if value.is_small_int()
+        return true
+    match value.as_obj_id()
+        Some(id) => id.kind() == ObjKind.Int or id.kind() == ObjKind.Bool
+        None => false
+
+# True for a heap Float.
+fn is_float_value(value: Value) -> bool
+    match value.as_obj_id()
+        Some(id) => id.kind() == ObjKind.Float
+        None => false
+
+# The BigInt an Int or Bool payload holds.
+fn object_bigint(object: @Object) -> Option<BigInt>
+    match *object
+        Int(n) => Some(n.clone())
+        Bool(flag) => Some(bigint_from_i64(if flag then 1 else 0))
+        _ => None
+
+# Compare two f64s that are known not to be NaN.
+fn cmp_f64(x: f64, y: f64) -> Ordering
+    if x < y
+        return Ordering.Less
+    if x > y
+        return Ordering.Greater
+    Ordering.Equal
+
+# True when `order` satisfies `op`.
+fn ordering_holds(op: CompareOperator, order: Ordering) -> bool
+    match op
+        Less => order.is_lt()
+        LessEqual => order.is_le()
+        Equal => order.is_eq()
+        NotEqual => order.is_ne()
+        Greater => order.is_gt()
+        GreaterEqual => order.is_ge()
+        Is | IsNot | In | NotIn => false
+
+# The exact integer a finite, integral f64 represents, or None when it has a
+# fractional part (or the shift overflows).
+fn float_integral_bigint(f: f64) -> Option<BigInt>
+    let bits: u64 = f64_to_bits(f)
+    let negative: bool = (bits & 0x8000000000000000) != 0
+    let exponent_field: u64 = (bits & 0x7FF0000000000000) >> 52
+    let fraction: u64 = bits & 0x000FFFFFFFFFFFFF
+    var mantissa: u64 = fraction
+    var exponent: i64 = 0 - 1074
+    if exponent_field != 0
+        mantissa = fraction | 0x0010000000000000
+        exponent = (exponent_field as i64) - 1075
+    if mantissa == 0
+        return Some(bigint_from_i64(0))
+    while exponent < 0 and (mantissa & 1) == 0
+        mantissa = mantissa >> 1
+        exponent += 1
+    if exponent < 0
+        return None
+    var integer: BigInt = bigint_from_u64(mantissa)
+    if exponent > 0
+        integer = match integer.shl(exponent)
+            Ok(scaled) => scaled
+            Err(_) => return None
+    if negative
+        integer = integer.neg()
+    Some(integer)
+
+fn operator_symbol(op: BinaryOperator) -> StrView
+    match op
+        Add => "+"
+        Sub => "-"
+        Mul => "*"
+        MatMul => "@"
+        TrueDiv => "/"
+        Mod => "%"
+        Pow => "** or pow()"
+        LShift => "<<"
+        RShift => ">>"
+        Or => "|"
+        Xor => "^"
+        And => "&"
+        FloorDiv => "//"
+
+fn compare_symbol(op: CompareOperator) -> StrView
+    match op
+        Less => "<"
+        LessEqual => "<="
+        Greater => ">"
+        GreaterEqual => ">="
+        Equal => "=="
+        NotEqual => "!="
+        Is | IsNot | In | NotIn => "?"
+
+# An int-like value as a BigInt; SystemError when the heap has no integer
+# behind it, which `is_int_value` already ruled out.
+fn required_int(h: @&ValueHeap, value: Value) -> Result<BigInt, PyError>
+    match int_bigint(h, value)
+        Some(n) => Ok(n)
+        None => Err(system_error("an int value with no integer"))
+
+# The text of a str value, or None.
+fn text_of_value(h: @&ValueHeap, value: Value) -> Option<StrView>
+    match h.deref(value)
+        Some(object) =>
+            match *object
+                Str(text) => Some(text.as_view())
+                _ => None
+        None => None

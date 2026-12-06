@@ -1,0 +1,129 @@
+# rythoz/iterators.ritz - the iterator objects a running program holds.
+#
+# An iterator lives in a `lib.builtin.iter` arena; a Python value of kind
+# Generator names it by its row in `Iterators`, so a Value stays one word.
+# This module makes them (iter, range, enumerate, zip, map, filter) and maps
+# values to arena handles. Stepping one is `iter_next` with the VM as the
+# `Caller`, since map and filter call back into Python.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+
+import lib.builtin.exceptions { PyError, memory_error, type_error }
+import lib.builtin.iter { IterArena, IterHandle, LengthRule, Predicate }
+import lib.value { ObjKind, Value, ValueHeap, obj_id }
+
+# Every iterator of one interpreter run.
+pub struct Iterators
+    arena: IterArena
+    handles: Vec<IterHandle>        # row `i` is the Generator value of index `i`
+
+pub fn iterators_new() -> Iterators
+    Iterators { arena: IterArena.new(), handles: vec_new<IterHandle>() }
+
+# True when `value` is an iterator object.
+pub fn is_iterator(value: Value) -> bool
+    match value.as_obj_id()
+        Some(id) => id.kind() == ObjKind.Generator
+        None => false
+
+impl Iterators
+    # The row an iterator value names when no row has it: a handle the VM
+    # never made. None for a live one or any other value.
+    pub fn stale(self: @Iterators, value: Value) -> Option<i64>
+        match value.as_obj_id()
+            Some(id) =>
+                let index: i64 = id.index() as i64
+                if id.kind() == ObjKind.Generator and index >= self.handles.len()
+                    return Some(index)
+                None
+            None => None
+
+    # iter(value): the value itself when it is an iterator, else a new one.
+    pub fn get_iter(self: @&Iterators, h: @ValueHeap, value: Value) -> Result<Value, PyError>
+        if is_iterator(value)
+            return Ok(value)
+        let handle: IterHandle = self.arena.iter_of(h, value)?
+        self.value_of(handle)
+
+    # The arena handle an iterator value names, or a new iterator over an
+    # iterable.
+    pub fn handle_for(self: @&Iterators, h: @ValueHeap, value: Value) -> Result<IterHandle, PyError>
+        if is_iterator(value)
+            return self.handle_of(value)
+        self.arena.iter_of(h, value)
+
+    # The arena handle an iterator value names; TypeError for any other value.
+    pub fn handle_of(self: @Iterators, value: Value) -> Result<IterHandle, PyError>
+        match value.as_obj_id()
+            Some(id) =>
+                let index: i64 = id.index() as i64
+                if id.kind() == ObjKind.Generator and index < self.handles.len()
+                    return Ok(self.handles.get(index))
+            None => pass
+        Err(type_error("the object is not an iterator"))
+
+    # The iterator value naming `handle`.
+    pub fn value_of(self: @&Iterators, handle: IterHandle) -> Result<Value, PyError>
+        if not self.handles.push(handle)
+            return Err(memory_error())
+        Ok(Value.handle(obj_id((self.handles.len() - 1) as u32, ObjKind.Generator)))
+
+    # range(start, stop, step) as its iterator.
+    pub fn range(self: @&Iterators, start: i64, stop: i64, step: i64) -> Result<Value, PyError>
+        let handle: IterHandle = self.arena.range(start, stop, step)?
+        self.value_of(handle)
+
+    # enumerate(iterable[, start]).
+    pub fn enumerate(self: @&Iterators, h: @&ValueHeap, args: [Value]) -> Result<Value, PyError>
+        if args.len == 0 or args.len > 2
+            return Err(type_error("enumerate expected 1 or 2 arguments"))
+        let inner: IterHandle = self.handle_for(@*h, args[0])?
+        let start: Value = match Value.small_int(0)
+            Some(zero) => if args.len == 2 then args[1] else zero
+            None => return Err(memory_error())
+        let handle: IterHandle = self.arena.enumerate(h, inner, start)?
+        self.value_of(handle)
+
+    # zip(*iterables).
+    pub fn zip(self: @&Iterators, h: @ValueHeap, args: [Value]) -> Result<Value, PyError>
+        let inners: Vec<IterHandle> = self.handles_for(h, args, 0)?
+        let handle: IterHandle = self.arena.zip(@inners, LengthRule.Shortest)?
+        self.value_of(handle)
+
+    # map(function, *iterables).
+    pub fn map(self: @&Iterators, h: @ValueHeap, args: [Value]) -> Result<Value, PyError>
+        if args.len < 2
+            return Err(type_error("map() must have at least two arguments."))
+        let inners: Vec<IterHandle> = self.handles_for(h, args, 1)?
+        let handle: IterHandle = self.arena.map(args[0], @inners, LengthRule.Shortest)?
+        self.value_of(handle)
+
+    # filter(function or None, iterable).
+    pub fn filter(self: @&Iterators, h: @ValueHeap, args: [Value]) -> Result<Value, PyError>
+        if args.len != 2
+            var message: String = string_new()
+            format_into(@&message, "filter expected 2 arguments, got {args.len}")
+            return Err(type_error(message.as_view()))
+        let inner: IterHandle = self.handle_for(h, args[1])?
+        var predicate: Predicate = Predicate.Call(args[0])
+        if is_none(args[0])
+            predicate = Predicate.Truthy
+        let handle: IterHandle = self.arena.filter(predicate, inner)?
+        self.value_of(handle)
+
+    # An iterator over each of `args` from `first` on.
+    fn handles_for(self: @&Iterators, h: @ValueHeap, args: [Value],
+                   first: i64) -> Result<Vec<IterHandle>, PyError>
+        var inners: Vec<IterHandle> = vec_new<IterHandle>()
+        for i in first..args.len
+            if not inners.push(self.handle_for(h, args[i])?)
+                return Err(memory_error())
+        Ok(inners)
+
+fn is_none(value: Value) -> bool
+    match value.as_obj_id()
+        Some(id) => id.kind() == ObjKind.NoneType
+        None => false

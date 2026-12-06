@@ -1,0 +1,227 @@
+# test/test_operations.ritz - subscripts, sequence operators and the methods
+# of builtin values (lib.operations), and the helper names compiled code
+# calls (lib.intrinsic).
+#
+# Expected values and error lines are CPython 3.15.2's for the same
+# expressions.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.builtin.exceptions { ExceptionKind, PyError }
+import lib.builtin.object { value_repr }
+import lib.intrinsic { Intrinsic, intrinsic_from_name }
+import lib.objects.access { ObjectError }
+import lib.operations {
+    Method, call_method, get_item, method_named, object_error, sequence_add,
+    sequence_repeat, set_item,
+}
+import lib.value { DictEntry, ObjKind, Value, ValueHeap }
+
+import test.support.objects_values { alloc_or_fail, fixture_list, small_int, string_or_fail }
+
+# repr(value), or "?" when it has none.
+fn shown(h: @&ValueHeap, value: Value) -> String
+    match value_repr(@*h, value)
+        Ok(text) => text
+        Err(_) => String.from("?")
+
+[[test_helper]]
+fn must(result: Result<Value, PyError>) -> Value
+    match result
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the operation succeeds"
+            small_int(0)
+
+# The exception `result` raised: its class and message.
+[[test_helper]]
+fn raised(result: Result<Value, PyError>, kind: ExceptionKind, message: StrView)
+    match result
+        Ok(_) =>
+            assert false, "the operation raises"
+        Err(error) =>
+            assert error.is_kind(kind), "the exception class"
+            assert error.text().eq(message), "the message"
+
+[[test_helper]]
+fn method(kind: ObjKind, name: StrView) -> Method
+    match method_named(kind, name)
+        Some(found) => found
+        None =>
+            assert false, "the type has the method"
+            Method.ListAppend
+
+[[test]]
+fn test_method_named_finds_a_types_own_methods_only() -> i32
+    assert method(ObjKind.List, "append") == Method.ListAppend, "list.append"
+    assert method(ObjKind.Dict, "get") == Method.DictGet, "dict.get"
+    assert method(ObjKind.Str, "join") == Method.StrJoin, "str.join"
+    assert method_named(ObjKind.Str, "append").is_none(), "str has no append"
+    assert method_named(ObjKind.List, "nope").is_none(), "an unknown name"
+    assert Method.ListPop.name().eq("pop"), "the method's name"
+    0
+
+[[test]]
+fn test_list_methods_change_the_receiver_in_place() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let xs: Value = fixture_list(@&h, "3,1")
+    let alias: Value = xs
+    var one: Vec<Value> = vec_new<Value>()
+    one.push(small_int(2))
+    let appended: Value = must(call_method(@&h, Method.ListAppend, xs, @one))
+    assert shown(@&h, appended).as_view().eq("None"), "append returns None"
+    assert shown(@&h, alias).as_view().eq("[3, 1, 2]"), "every holder sees the item"
+    let none: Vec<Value> = vec_new<Value>()
+    let sorted: Value = must(call_method(@&h, Method.ListSort, xs, @none))
+    assert shown(@&h, alias).as_view().eq("[1, 2, 3]"), "sort is in place"
+    let popped: Value = must(call_method(@&h, Method.ListPop, xs, @none))
+    assert shown(@&h, popped).as_view().eq("3"), "pop takes the last item"
+    assert shown(@&h, alias).as_view().eq("[1, 2]"), "and removes it"
+    0
+
+[[test]]
+fn test_method_arguments_are_counted_like_cpython() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let xs: Value = fixture_list(@&h, "1")
+    let none: Vec<Value> = vec_new<Value>()
+    raised(call_method(@&h, Method.ListAppend, xs, @none), ExceptionKind.TypeError,
+        "append() takes exactly 1 argument (0 given)")
+    let empty: Value = alloc_or_fail(h.list(vec_new<Value>()))
+    raised(call_method(@&h, Method.ListPop, empty, @none), ExceptionKind.IndexError,
+        "pop index out of range")
+    var missing: Vec<Value> = vec_new<Value>()
+    missing.push(small_int(9))
+    raised(call_method(@&h, Method.ListRemove, xs, @missing), ExceptionKind.ValueError,
+        "list.remove(x): x not in list")
+    0
+
+[[test]]
+fn test_get_item_indexes_slices_and_looks_up() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let xs: Value = fixture_list(@&h, "10,20,30")
+    let got_1: Value = must(get_item(@&h, xs, small_int(-1)))
+    assert shown(@&h, got_1).as_view().eq("30"), "xs[-1]"
+    let none: Value = alloc_or_fail(h.nothing())
+    let tail: Value = alloc_or_fail(h.slice(small_int(1), none, none))
+    let got_2: Value = must(get_item(@&h, xs, tail))
+    assert shown(@&h, got_2).as_view().eq("[20, 30]"), "xs[1:]"
+    let text: Value = string_or_fail(@&h, "hello")
+    let middle: Value = alloc_or_fail(h.slice(small_int(1), small_int(4), none))
+    let got_3: Value = must(get_item(@&h, text, middle))
+    assert shown(@&h, got_3).as_view().eq("'ell'"), "a str slice"
+    raised(get_item(@&h, xs, small_int(3)), ExceptionKind.IndexError, "list index out of range")
+    raised(get_item(@&h, xs, text), ExceptionKind.TypeError,
+        "list indices must be integers or slices, not str")
+    raised(get_item(@&h, small_int(5), small_int(0)), ExceptionKind.TypeError,
+        "'int' object is not subscriptable")
+    var entries: Vec<DictEntry> = vec_new<DictEntry>()
+    let d: Value = alloc_or_fail(h.dict(entries))
+    raised(get_item(@&h, d, text), ExceptionKind.KeyError, "'hello'")
+    0
+
+[[test]]
+fn test_set_item_stores_in_place() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let xs: Value = fixture_list(@&h, "1,2")
+    match set_item(@&h, xs, small_int(-1), small_int(9))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "xs[-1] = 9"
+    assert shown(@&h, xs).as_view().eq("[1, 9]"), "the list changed"
+    match set_item(@&h, xs, small_int(2), small_int(0))
+        Ok(_) =>
+            assert false, "past the end"
+        Err(error) =>
+            assert error.is_kind(ExceptionKind.IndexError), "IndexError"
+            assert error.text().eq("list assignment index out of range"), "the message"
+    let text: Value = string_or_fail(@&h, "ab")
+    match set_item(@&h, text, small_int(0), small_int(0))
+        Ok(_) =>
+            assert false, "a str is immutable"
+        Err(error) =>
+            assert error.text().eq("'str' object does not support item assignment"), "the message"
+    0
+
+[[test]]
+fn test_sequence_add_and_repeat_build_new_sequences() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let ab: Value = string_or_fail(@&h, "ab")
+    let c: Value = string_or_fail(@&h, "c")
+    match sequence_add(@&h, ab, c)
+        Ok(found) =>
+            match found
+                Some(joined) =>
+                    assert shown(@&h, joined).as_view().eq("'abc'"), "str + str"
+                None =>
+                    assert false, "two strs concatenate"
+        Err(_) =>
+            assert false, "str + str succeeds"
+    match sequence_add(@&h, small_int(1), small_int(2))
+        Ok(found) =>
+            assert found.is_none(), "ints are not sequences"
+        Err(_) =>
+            assert false, "no error for ints"
+    let one: Value = fixture_list(@&h, "1")
+    match sequence_add(@&h, ab, one)
+        Ok(found) =>
+            assert found.is_none(), "a str and a list do not concatenate"
+        Err(_) =>
+            assert false, "the caller raises the TypeError"
+    let pair: Value = fixture_list(@&h, "1,2")
+    match sequence_repeat(@&h, small_int(2), pair)
+        Ok(found) =>
+            match found
+                Some(repeated) =>
+                    assert shown(@&h, repeated).as_view().eq("[1, 2, 1, 2]"), "2 * list"
+                None =>
+                    assert false, "a list repeats"
+        Err(_) =>
+            assert false, "repeat succeeds"
+    match sequence_repeat(@&h, ab, small_int(-1))
+        Ok(found) =>
+            match found
+                Some(empty) =>
+                    assert shown(@&h, empty).as_view().eq("''"), "a negative count"
+                None =>
+                    assert false, "a str repeats"
+        Err(_) =>
+            assert false, "repeat succeeds"
+    0
+
+[[test]]
+fn test_object_error_names_cpythons_exceptions() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let key: Value = string_or_fail(@&h, "k")
+    let missing: PyError = object_error(@&h, ObjectError.KeyError, "", key)
+    assert missing.is_kind(ExceptionKind.KeyError), "KeyError"
+    assert missing.text().eq("'k'"), "the key's repr"
+    let list: Value = alloc_or_fail(h.list(vec_new<Value>()))
+    let unhashable: PyError = object_error(@&h, ObjectError.Unhashable, "", list)
+    assert unhashable.text().eq("unhashable type: 'list'"), "the type"
+    let out_of_range: PyError = object_error(@&h, ObjectError.IndexError, "tuple index out of range", key)
+    assert out_of_range.is_kind(ExceptionKind.IndexError), "IndexError"
+    assert out_of_range.text().eq("tuple index out of range"), "the caller's text"
+    0
+
+[[test]]
+fn test_intrinsic_names_round_trip() -> i32
+    for i in 0..256
+        match Intrinsic.from(i as u8)
+            Some(intrinsic) =>
+                match intrinsic_from_name(intrinsic.name())
+                    Some(found) =>
+                        assert found == intrinsic, "the name resolves to its helper"
+                    None =>
+                        assert false, "every helper's name resolves"
+            None => pass
+    match intrinsic_from_name("__make_function__")
+        Some(found) =>
+            assert found == Intrinsic.MakeFunction, "the compiler's spelling"
+        None =>
+            assert false, "__make_function__ is a helper"
+    assert intrinsic_from_name("print").is_none(), "a builtin is not a helper"
+    0
