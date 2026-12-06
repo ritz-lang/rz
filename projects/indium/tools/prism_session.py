@@ -60,10 +60,10 @@ comes up DOOM_WALK_S later, and Left keeps turning; DOOM_FRAMES distinct
 pictures after the menu prove the game runs and is drawn. Ctrl-C must then
 return to a prompt with nothing between `rzsh> doom` and it but DOOM's own
 `doom:` lines: a key echoed there is one DOOM did not get. DOOM's quit line
-must then show 35 tics a second of play and the whole hold's distance, each
-within 10%: the pane reports the release, so the walk has no repeat gap.
-Prints `DOOM MENU`, `DOOM WALK`, `DOOM FRAMES`, `DOOM EXIT`, `DOOM PACE`,
-`DOOM FPS` and `PASS`.
+must then show 35 tics a second of play, and a vanilla walk's distance for
+the tics it walked, each within 10%: the pane reports the release, so the
+walk has no repeat gap. Prints `DOOM MENU`, `DOOM WALK`, `DOOM FRAMES`,
+`DOOM EXIT`, `DOOM PACE`, `DOOM FPS` and `PASS`.
 
 `--ssh PORT USER` runs the ssh scenario instead: after the login, the
 terminal runs the shipped `/bin/ssh -i /keys/id_ed25519 ... id`,
@@ -257,17 +257,24 @@ DOOM_EXIT_TIMEOUT_S = 10.0
 # each key's press and release (the kitty keyboard protocol), so it must
 # walk every tic of the hold, from the first, with no keyboard-repeat gap.
 # DOOM runs 35 tics a second of clock however fast it draws, so its quit
-# line must show that pace, and the player that far from the start, each
-# to within DOOM_WALK_TOLERANCE. A frame reads the keys once and runs all
-# its tics with them, so each end of the hold can add up to a frame of
-# walk: 12 s keeps that under 6% at 3 fps. The start faces a clear run that
-# long (doom's test_pace.ritz walks it).
+# line must show that pace, to within DOOM_WALK_TOLERANCE. A frame reads the
+# keys once and runs all its tics with them, so the tics that walked depend
+# on the frame rate; DOOM counts them. Each walk tic thrusts the player
+# 25 * 2048 and friction keeps 0xE800 / 65536 of the momentum a tic, so once
+# the player has coasted to a stop each walk tic has carried them a settled
+# step, 8.33 map units: the move must be that many steps, to within
+# DOOM_WALK_TOLERANCE. At least half the hold's tics must have walked, or
+# the keys did not get through. The start faces a run clear of walls and of
+# waking monsters for a hold stretched to 2 s by a frame at each end (doom's
+# test_pace.ritz walks it).
 DOOM_WALK = "up"
-DOOM_WALK_S = 12.0
+DOOM_WALK_S = 1.0
 DOOM_TICRATE = 35
-DOOM_WALK_UNITS_PER_TIC = 25 * 2048 / 65536     # a walk tic, in map units
+DOOM_FRICTION = 0xE800 / 65536
+DOOM_WALK_UNITS_PER_TIC = 25 * 2048 / 65536 / (1 - DOOM_FRICTION)   # a settled walk tic, in map units
 DOOM_WALK_TOLERANCE = 0.10
-DOOM_REPORT = re.compile(r"doom: played (\d+) ms, (\d+) tics, moved (-?\d+) (-?\d+)")
+DOOM_REPORT = re.compile(
+    r"doom: played (\d+) ms, (\d+) tics, walked (\d+) tics, moved (-?\d+) (-?\d+)")
 DOOM_FPS = re.compile(r"doom: showed (\d+) frames, (\d+) fps")
 # How long to wait after Enter before the first Ctrl-C, so the command is
 # running on its pty rather than still queued for the shell.
@@ -1121,26 +1128,31 @@ def doom_leftovers(lines: list[str]) -> list[str]:
     return [line for line in after if not line.startswith("doom:") and line != "rzsh>"]
 
 
-def doom_walk_want(walk_s: float) -> float:
-    """The map units `walk_s` seconds of 35 walk tics a second cover."""
-    return walk_s * DOOM_TICRATE * DOOM_WALK_UNITS_PER_TIC
+def doom_walk_want(walk_tics: int) -> float:
+    """The map units `walk_tics` tics of held walk carry the player, once
+    they have coasted to a stop."""
+    return walk_tics * DOOM_WALK_UNITS_PER_TIC
 
 
 def doom_walk_verdict(lines: list[str], walk_s: float) -> tuple[bool, str] | None:
     """Whether DOOM's quit line shows game time at 35 tics a second of the
-    time it was played, and the player moved what `walk_s` seconds of held
-    forward cover, each within DOOM_WALK_TOLERANCE. None without the line."""
+    time it was played, and the player moved what its walk tics cover, each
+    within DOOM_WALK_TOLERANCE, after at least half of `walk_s` seconds of
+    held forward walked. None without the line."""
     report = next((m for m in map(DOOM_REPORT.search, lines) if m), None)
     if report is None:
         return None
-    ms, tics, dx, dy = (int(g) for g in report.groups())
+    ms, tics, walk_tics, dx, dy = (int(g) for g in report.groups())
     pace = ms * DOOM_TICRATE / 1000
     paced = f"{tics} tics in {ms} ms of play, want {pace:.0f}"
     if pace <= 0 or abs(tics - pace) > DOOM_WALK_TOLERANCE * pace:
         return (False, f"{paced}: game time does not follow the clock")
+    held = walk_s * DOOM_TICRATE
+    if walk_tics < held / 2:
+        return (False, f"walked {walk_tics} tics of {held:.0f} held: the keys did not get through")
     moved = (dx * dx + dy * dy) ** 0.5
-    want = doom_walk_want(walk_s)
-    walked = f"moved {moved:.0f} units in {walk_s:g} s of held forward, want {want:.0f}"
+    want = doom_walk_want(walk_tics)
+    walked = f"moved {moved:.0f} units in {walk_tics} walk tics, want {want:.0f}"
     if abs(moved - want) > DOOM_WALK_TOLERANCE * want:
         return (False, walked)
     return (True, f"{walked}; {paced}")

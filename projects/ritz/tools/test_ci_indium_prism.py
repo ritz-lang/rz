@@ -458,19 +458,23 @@ def test_boot_verdicts_pass_only_what_the_scenario_proves():
     for lines, want in grab_cases:
         assert ps.grab_verdict(lines) == want, lines
 
-    walk_s = 8.0
-    # 8 s of 35 walk tics, each 25 * 2048 / 65536 map units: 218.75.
-    assert ps.doom_walk_want(walk_s) == walk_s * 35 * 25 * 2048 / 65536
+    walk_s = 1.0
+    # A walk tic settles at 25 * 2048 / (1 - 0xE800 / 65536) / 65536 map
+    # units, 8.33: vanilla's thrust and friction.
+    assert abs(ps.doom_walk_want(42) - 350.0) < 0.01
 
-    def report(ms: int, tics: int, dx: int, dy: int) -> list[str]:
-        return ["rzsh> doom", f"doom: played {ms} ms, {tics} tics, moved {dx} {dy}", "rzsh>"]
+    def report(ms: int, tics: int, walk_tics: int, dx: int, dy: int) -> list[str]:
+        line = f"doom: played {ms} ms, {tics} tics, walked {walk_tics} tics, moved {dx} {dy}"
+        return ["rzsh> doom", line, "rzsh>"]
 
     walks = [
-        (report(12000, 420, 0, 219), True, ""),
-        (report(12000, 420, -150, -160), True, ""),      # the length, any direction
-        (report(12000, 60, 0, 31), False, "tics"),       # one tic a frame at 5 fps
-        (report(12000, 420, 0, 150), False, "moved"),    # forward held too short
-        (report(12000, 420, 0, 260), False, "moved"),
+        (report(6000, 210, 42, 350, 0), True, ""),
+        (report(6000, 210, 42, -240, -255), True, ""),       # the length, any direction
+        (report(6000, 210, 60, 500, 0), True, ""),           # a slow frame held it longer
+        (report(6000, 30, 42, 350, 0), False, "tics"),       # one tic a frame at 5 fps
+        (report(6000, 210, 10, 83, 0), False, "keys"),       # forward barely got through
+        (report(6000, 210, 42, 30, 0), False, "moved"),      # no momentum: 0.78 a tic
+        (report(6000, 210, 42, 400, 0), False, "moved"),
     ]
     for lines, ok, word in walks:
         got_ok, why = ps.doom_walk_verdict(lines, walk_s)
