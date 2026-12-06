@@ -1,0 +1,336 @@
+# test/test_mp3_layer3.ritz - the stages of one Layer III granule against
+# hand-coded bitstreams and values from the standards: Huffman decoding,
+# joint stereo (including the intensity positions ISO 13818-3 allows and
+# FFmpeg, the fixtures' reference, does not), reordering and alias
+# reduction.
+
+import ritzlib.math.exp { exp2 }
+
+import audio.mp3_bands { Bands, LongPart }
+import audio.mp3_bits { Mp3Bits }
+import audio.mp3_header { ChannelMode, FrameHeader, MpegVersion }
+import audio.mp3_layer3 { GranuleFault, ScaleFactors, antialias, joint_stereo, read_huffman }
+import audio.mp3_layer3 { read_scale_factors, reorder, requantize }
+import audio.mp3_side { Block, GranuleInfo, GranuleSlot, SideInfo }
+
+const LINES: i64 = 576
+const CLOSE: f64 = 0.000000001
+
+
+fn near(a: f64, b: f64) -> bool
+    let d: f64 = a - b
+    d < CLOSE and d > -CLOSE
+
+
+# A granule whose big values all use `table`, with count1 table B.
+fn granule(big_values: i64, table: i64) -> GranuleInfo
+    GranuleInfo {
+        big_values: big_values,
+        block: Block.Normal,
+        table_select: [table, table, table],
+        region1_start: LINES,
+        region2_start: LINES,
+        count1_b: true
+    }
+
+
+[[test]]
+fn test_mp3_huffman_reads_pairs_then_quadruples() -> i32
+    # Table 1 (ISO 11172-3 Table B.7): 1,0 is `01` and 0,1 is `001`.
+    # Pair (-1, 0): 01, sign 1. Pair (0, 1): 001, sign 0. Then table B
+    # quadruples, each four bits complemented: 1110 is 0,0,0,1 with sign 1,
+    # and 1111 is all zero.
+    # Bits: 011 0010 1110 1 1111 = 0110 0101 1101 1111, then padding.
+    let data: [3]u8 = [0x65, 0xDF, 0xFF]
+    var bits = Mp3Bits.new(@data)
+    var lines: [576]i64 = [0; 576]
+    let g: GranuleInfo = granule(2, 1)
+    match read_huffman(@&bits, @g, 16, @&lines)
+        Ok(nonzero) =>
+            assert nonzero == 12, "two pairs and two quadruples"
+        Err(_) =>
+            assert false, "it decodes"
+    assert lines[0] == -1, "x of the first pair, negative"
+    assert lines[1] == 0, "y of the first pair"
+    assert lines[2] == 0, "x of the second pair"
+    assert lines[3] == 1, "y of the second pair"
+    assert lines[7] == -1, "the last of the first quadruple, negative"
+    assert lines[8] == 0, "the second quadruple"
+    0
+
+
+[[test]]
+fn test_mp3_huffman_drops_a_quadruple_past_the_data() -> i32
+    # One quadruple 1110 + sign, ending at bit 5; the data ends at bit 3.
+    let data: [1]u8 = [0xE8]
+    var bits = Mp3Bits.new(@data)
+    var lines: [576]i64 = [0; 576]
+    let g: GranuleInfo = granule(0, 0)
+    match read_huffman(@&bits, @g, 3, @&lines)
+        Ok(nonzero) =>
+            assert nonzero == 0, "no lines"
+        Err(_) =>
+            assert false, "an overshoot is not an error"
+    assert lines[3] == 0, "the quadruple is dropped"
+    0
+
+
+[[test]]
+fn test_mp3_huffman_refuses_missing_tables() -> i32
+    let data: [4]u8 = [0, 0, 0, 0]
+    var bits = Mp3Bits.new(@data)
+    var lines: [576]i64 = [0; 576]
+    let g: GranuleInfo = granule(1, 4)
+    match read_huffman(@&bits, @g, 32, @&lines)
+        Ok(_) =>
+            assert false, "table 4 does not exist"
+        Err(e) =>
+            match e
+                NoSuchTable(t) =>
+                    assert t == 4, "names the table"
+                PastMainData =>
+                    assert false, "NoSuchTable"
+    0
+
+
+[[test]]
+fn test_mp3_huffman_notices_data_past_the_end() -> i32
+    # Table 15's codes run long; one byte of zeros is not a whole pair.
+    let data: [1]u8 = [0]
+    var bits = Mp3Bits.new(@data)
+    var lines: [576]i64 = [0; 576]
+    let g: GranuleInfo = granule(100, 15)
+    match read_huffman(@&bits, @g, 8, @&lines)
+        Ok(_) =>
+            assert false, "the data runs out"
+        Err(e) =>
+            match e
+                PastMainData => pass
+                NoSuchTable(_) =>
+                    assert false, "PastMainData"
+    0
+
+
+fn joint_header(version: MpegVersion, rate_index: i64, mode_ext: u32) -> FrameHeader
+    FrameHeader {
+        version: version,
+        protected: false,
+        bitrate: 64000,
+        rate_index: rate_index,
+        padded: false,
+        mode: ChannelMode.JointStereo,
+        mode_ext: mode_ext
+    }
+
+
+fn ones(xs: [f64])
+    for i in 0..xs.len
+        xs[i] = 1.0
+
+
+[[test]]
+fn test_mp3_mpeg1_intensity_pans_by_position() -> i32
+    let header: FrameHeader = joint_header(MpegVersion.Mpeg1, 0, 1)
+    let bands: Bands = Bands.with_layout(0, LongPart.AllLong)
+    var sf = ScaleFactors.new()
+    sf.value[0] = 0                 # all to the right
+    sf.value[1] = 6                 # all to the left
+    sf.value[2] = 3                 # the middle
+    sf.value[3] = 7                 # not intensity coded
+    sf.value[20] = 2
+    let g = GranuleInfo { block: Block.Normal }
+    var left: [576]f64 = [0.0; 576]
+    var right: [576]f64 = [0.0; 576]
+    ones(@&left)
+    joint_stereo(@header, @bands, @sf, @g, @&left, @&right)
+    assert near(left[0], 0.0), "position 0: left"
+    assert near(right[0], 1.0), "position 0: right"
+    assert near(left[4], 1.0), "position 6: left"
+    assert near(right[4], 0.0), "position 6: right"
+    assert near(left[8], 0.5), "position 3: half each"
+    assert near(right[8], 0.5), "position 3: half each"
+    assert left[12] == 1.0, "position 7 leaves left"
+    assert right[12] == 0.0, "and right as coded"
+    let pan: f64 = 0.36602540378443865      # tan(pi/6) / (1 + tan(pi/6))
+    assert near(left[575], pan), "the top band takes band 20's position"
+    0
+
+
+[[test]]
+fn test_mp3_intensity_stops_at_the_last_nonzero_band() -> i32
+    let header: FrameHeader = joint_header(MpegVersion.Mpeg1, 0, 3)
+    let bands: Bands = Bands.with_layout(0, LongPart.AllLong)
+    var sf = ScaleFactors.new()
+    let g = GranuleInfo { block: Block.Normal }
+    var left: [576]f64 = [0.0; 576]
+    var right: [576]f64 = [0.0; 576]
+    ones(@&left)
+    right[4] = 1.0                  # band 1 is coded in the right channel
+    joint_stereo(@header, @bands, @sf, @g, @&left, @&right)
+    let r: f64 = 0.7071067811865476
+    assert near(left[0], r), "band 0 is mid/side: (1 + 0) / sqrt 2"
+    assert near(left[4], 2.0 * r), "band 1 is mid/side: (1 + 1) / sqrt 2"
+    assert near(right[4], 0.0), "(1 - 1) / sqrt 2"
+    assert near(left[8], 0.0), "band 2 is intensity coded, position 0"
+    assert near(right[8], 1.0), "all to the right"
+    0
+
+
+[[test]]
+fn test_mp3_mpeg2_intensity_follows_iso_13818_3() -> i32
+    let header: FrameHeader = joint_header(MpegVersion.Mpeg2, 3, 1)
+    let bands: Bands = Bands.with_layout(3, LongPart.AllLong)
+    var sf = ScaleFactors.new()
+    for b in 0..22
+        sf.limit[b] = 31
+    sf.value[0] = 0                 # both at full level
+    sf.value[1] = 1                 # left down one step
+    sf.value[2] = 2                 # right down one step
+    sf.value[3] = 31                # the illegal position: not intensity coded
+    sf.value[4] = 20                # legal in ISO 13818-3, past FFmpeg's table
+    sf.limit[5] = 0
+    sf.value[5] = 0                 # a zero-bit field: 0 is its illegal value
+    let g = GranuleInfo { block: Block.Normal, scalefac_compress: 0 }
+    var left: [576]f64 = [0.0; 576]
+    var right: [576]f64 = [0.0; 576]
+    ones(@&left)
+    joint_stereo(@header, @bands, @sf, @g, @&left, @&right)
+    let step: f64 = exp2(-0.25)
+    assert near(left[0], 1.0), "position 0: left"
+    assert near(right[0], 1.0), "position 0: right"
+    assert near(left[6], step), "position 1: left down"
+    assert near(right[6], 1.0), "position 1: right"
+    assert near(left[12], 1.0), "position 2: left"
+    assert near(right[12], step), "position 2: right down"
+    assert right[18] == 0.0, "the illegal position leaves right as coded"
+    assert near(right[24], exp2(-2.5)), "position 20: right down ten steps"
+    assert right[30] == 0.0, "a zero-bit field is not intensity coded"
+    # With scalefac_compress odd, a step is 2^-1/2.
+    let g2 = GranuleInfo { block: Block.Normal, scalefac_compress: 1 }
+    var left2: [576]f64 = [0.0; 576]
+    var right2: [576]f64 = [0.0; 576]
+    ones(@&left2)
+    joint_stereo(@header, @bands, @sf, @g2, @&left2, @&right2)
+    assert near(left2[6], exp2(-0.5)), "the larger step"
+    0
+
+
+[[test]]
+fn test_mp3_reorder_interleaves_short_windows() -> i32
+    let bands: Bands = Bands.with_layout(0, LongPart.NoLong)
+    var xr: [576]f64 = [0.0; 576]
+    var scratch: [576]f64 = [0.0; 576]
+    xr[4] = 1.0                     # band 0, window 1, line 0
+    xr[13] = 2.0                    # band 1 (lines 4..8), window 0, line 1: line 5
+    reorder(@bands, @&xr, @&scratch)
+    assert xr[1] == 1.0, "line 0 of window 1 is at 3 * 0 + 1"
+    assert xr[15] == 2.0, "line 5 of window 0 is at 3 * 5 + 0"
+    assert xr[4] == 0.0, "moved"
+    0
+
+
+[[test]]
+fn test_mp3_antialias_butterflies_across_subbands() -> i32
+    var xr: [576]f64 = [0.0; 576]
+    xr[18] = 1.0                    # the first line of subband 1
+    antialias(Block.Normal, @&xr)
+    let c: f64 = -0.6
+    let norm: f64 = 1.0 / (1.0 + c * c)
+    assert near(xr[17] * xr[17], c * c * norm), "the line below gets c / sqrt(1 + c^2)"
+    assert near(xr[18] * xr[18], norm), "the line keeps 1 / sqrt(1 + c^2)"
+    var short: [576]f64 = [0.0; 576]
+    short[18] = 1.0
+    antialias(Block.Short, @&short)
+    assert short[18] == 1.0, "no butterflies in a short block"
+    assert short[17] == 0.0, "none"
+    0
+
+
+[[test]]
+fn test_mp3_requantize_applies_gains_and_scale_factors() -> i32
+    # 44.1 kHz long bands start 0, 4, ..., band 11 at 62.
+    let bands: Bands = Bands.with_layout(0, LongPart.AllLong)
+    var sf = ScaleFactors.new()
+    sf.value[1] = 1
+    sf.preflag = true
+    var lines: [576]i64 = [0; 576]
+    lines[0] = 1
+    lines[1] = -8
+    lines[4] = 1
+    lines[62] = 1
+    var out: [576]f64 = [0.0; 576]
+    let g = GranuleInfo { global_gain: 210, block: Block.Normal }
+    requantize(@lines, 63, @g, @bands, @sf, @&out)
+    assert near(out[0], 1.0), "1^(4/3) at gain 1"
+    assert near(out[1], -16.0), "-(8^(4/3))"
+    assert near(out[4], exp2(-0.5)), "one scale factor step is 2^-1/2"
+    assert near(out[62], exp2(-0.5)), "band 11's pre-emphasis is one step"
+    let louder = GranuleInfo { global_gain: 214, scalefac_scale: true, block: Block.Normal }
+    requantize(@lines, 63, @louder, @bands, @sf, @&out)
+    assert near(out[0], 2.0), "four global gain steps double"
+    assert near(out[4], 1.0), "with scalefac_scale a step is 2^-1"
+    let short: Bands = Bands.with_layout(0, LongPart.NoLong)
+    var plain = ScaleFactors.new()
+    let windows = GranuleInfo { global_gain: 210, block: Block.Short, subblock_gain: [0, 1, 0] }
+    requantize(@lines, 63, @windows, @short, @plain, @&out)
+    assert near(out[4], 0.25), "window 1's subblock gain step is 2^-2"
+    assert near(out[0], 1.0), "window 0 has none"
+    0
+
+
+[[test]]
+fn test_mp3_mpeg1_scale_factors_reuse_granule_0() -> i32
+    let header: FrameHeader = joint_header(MpegVersion.Mpeg1, 0, 0)
+    let bands: Bands = Bands.with_layout(0, LongPart.AllLong)
+    var side = SideInfo { main_data_begin: 0 }
+    # scalefac_compress 5: one bit for every band.
+    side.granules[0] = GranuleInfo { scalefac_compress: 5, block: Block.Normal }
+    side.granules[2] = GranuleInfo { scalefac_compress: 5, block: Block.Normal }
+    side.scfsi[0] = true
+    var sf = ScaleFactors.new()
+    let alternate: [3]u8 = [0x55, 0x55, 0x50]
+    var first = Mp3Bits.new(@alternate)
+    let slot_first = GranuleSlot { granule: 0, channel: 0 }
+    read_scale_factors(@&first, @header, @side, slot_first, @bands, @&sf)
+    assert first.position() == 21, "21 one-bit scale factors"
+    assert sf.value[1] == 1, "band 1"
+    assert sf.value[2] == 0, "band 2"
+    assert sf.value[21] == 0, "band 21 has none"
+    let all_ones: [3]u8 = [0xFF, 0xFF, 0xFF]
+    var second = Mp3Bits.new(@all_ones)
+    let slot_second = GranuleSlot { granule: 1, channel: 0 }
+    read_scale_factors(@&second, @header, @side, slot_second, @bands, @&sf)
+    assert second.position() == 15, "group 0 (bands 0-5) is reused, not read"
+    assert sf.value[2] == 0, "granule 0's value kept"
+    assert sf.value[6] == 1, "group 1 read again"
+    0
+
+
+[[test]]
+fn test_mp3_mpeg2_scale_factors_follow_scalefac_compress() -> i32
+    let bands: Bands = Bands.with_layout(3, LongPart.AllLong)
+    let ones: [8]u8 = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+    # 505: slen 1 and 2 for 11 and 10 bands, and pre-emphasis.
+    let plain_header: FrameHeader = joint_header(MpegVersion.Mpeg2, 3, 0)
+    var side = SideInfo { main_data_begin: 0 }
+    side.granules[0] = GranuleInfo { scalefac_compress: 505, block: Block.Normal }
+    var sf = ScaleFactors.new()
+    var bits = Mp3Bits.new(@ones)
+    let slot_bits = GranuleSlot { granule: 0, channel: 0 }
+    read_scale_factors(@&bits, @plain_header, @side, slot_bits, @bands, @&sf)
+    assert bits.position() == 11 + 20, "11 one-bit and 10 two-bit fields"
+    assert sf.value[10] == 1, "the last one-bit band"
+    assert sf.value[11] == 3, "the first two-bit band"
+    assert sf.preflag, "500 and up turn pre-emphasis on"
+    # The intensity-coded right channel, 86 >> 1 = 43: slen 1, 1, 1 for
+    # 7 bands each; a field at its largest value is the illegal position.
+    let is_header: FrameHeader = joint_header(MpegVersion.Mpeg2, 3, 1)
+    side.granules[1] = GranuleInfo { scalefac_compress: 86, block: Block.Normal }
+    var right = ScaleFactors.new()
+    var right_bits = Mp3Bits.new(@ones)
+    let slot_right_bits = GranuleSlot { granule: 0, channel: 1 }
+    read_scale_factors(@&right_bits, @is_header, @side, slot_right_bits, @bands, @&right)
+    assert right_bits.position() == 21, "21 one-bit fields"
+    assert right.limit[0] == 1, "a one-bit field's illegal position is 1"
+    assert not right.preflag, "no pre-emphasis for intensity positions"
+    0

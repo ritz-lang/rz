@@ -1,0 +1,430 @@
+# lib/mp3_layer3.ritz - one Layer III granule from main data to the
+# frequency lines the hybrid filter bank takes: scale factors, Huffman
+# decoding, requantisation, joint stereo, short-block reordering and alias
+# reduction (ISO 11172-3 2.4.3.4, ISO 13818-3 2.4.3.4).
+#
+# Lines are f64 in full scale 1.0. Quantised values are i64 in
+# `GRANULE_LINES` slots, in decoded order (see mp3_bands).
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.math.exp { exp2 }
+import ritzlib.math.round { cbrt }
+import ritzlib.math.trig { cos, sin }
+import ritzlib.result { Result }
+
+import mp3_bands { Bands, GRANULE_LINES, LONG_BANDS, LongPart, MAX_BANDS, SHORT_WINDOWS }
+import mp3_bits { Mp3Bits }
+import mp3_header { FrameHeader }
+import mp3_side { Block, GranuleInfo, GranuleSlot, SideInfo }
+import mp3_huffman_tables { COUNT1_A_ROOT, HUFF_LEAF, HUFF_LINBITS, HUFF_NODES, HUFF_ROOT }
+import mp3_synth_tables { ALIAS_CA, ALIAS_CS }
+
+const LAST_LONG_BAND: i64 = LONG_BANDS - 1
+
+# MPEG-1 scalefac_compress: the bits of the low and the high scale factors.
+const MPEG1_SLEN1: [16]i64 = [0, 0, 0, 0, 3, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4]
+const MPEG1_SLEN2: [16]i64 = [0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 2, 3]
+# MPEG-1 long blocks: the four scfsi groups of bands, low slen for the first two.
+const SCFSI_BOUNDS: [5]i64 = [0, 6, 11, 16, 21]
+# MPEG-1 short and mixed blocks: bands read with the low slen, then the high.
+const MPEG1_SHORT_LOW: i64 = 18
+const MPEG1_MIXED_LOW: i64 = 17
+const MPEG1_SHORT_HIGH: i64 = 18
+
+# MPEG-2 scale factor bands per slen group (ISO 13818-3 Table B.1):
+# [table][long, short, mixed][group]. Tables 0-2 are for ordinary channels,
+# 3-5 for the intensity-coded right channel.
+const LSF_BAND_COUNTS: [72]i64 = [
+    6, 5, 5, 5, 9, 9, 9, 9, 6, 9, 9, 9,
+    6, 5, 7, 3, 9, 9, 12, 6, 6, 9, 12, 6,
+    11, 10, 0, 0, 18, 18, 0, 0, 15, 18, 0, 0,
+    7, 7, 7, 0, 12, 12, 12, 0, 6, 15, 12, 0,
+    6, 6, 6, 3, 12, 9, 9, 6, 6, 12, 9, 6,
+    8, 8, 5, 0, 15, 12, 9, 0, 6, 18, 9, 0
+]
+const LSF_GROUPS: i64 = 4
+const LSF_KINDS: i64 = 3
+const LSF_PLAIN_TABLE_2_FROM: i64 = 500
+const LSF_PLAIN_TABLE_1_FROM: i64 = 400
+const LSF_INTENSITY_TABLE_2_FROM: i64 = 244
+const LSF_INTENSITY_TABLE_1_FROM: i64 = 180
+
+# Pre-emphasis added to long bands' scale factors when `preflag` is set.
+const PRETAB: [22]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 2, 0]
+
+# A band's gain is a power of 2^(1/4): global_gain - 210 quarters, less 8
+# per subblock_gain step and 2 (or 4, with scalefac_scale) per scale factor
+# step.
+const GAIN_BIAS: i64 = 210
+const SUBBLOCK_GAIN_QUARTERS: i64 = 8
+const QUARTERS: f64 = 4.0
+
+const PAIR_X_SHIFT: i64 = 4
+const PAIR_Y_MASK: i64 = 15
+const LINBITS_ESCAPE: i64 = 15
+const QUAD_BITS: i64 = 4
+const QUAD_MASK: i64 = 15
+const LEAF_VALUE_MASK: u16 = 0xFF
+
+# MPEG-1 intensity positions 0-6 pan by tan(pos * pi / 12); 7 and up mean
+# "not intensity coded". MPEG-2's illegal position is its field's largest
+# value (ScaleFactors.limit).
+const MPEG1_IS_POSITIONS: i64 = 7
+const IS_ANGLE_STEP: f64 = 0.2617993877991494   # pi / 12
+const INV_SQRT2: f64 = 0.7071067811865476
+
+const ALIAS_BUTTERFLIES: i64 = 8
+const SUBBAND_LINES: i64 = 18
+const SUBBANDS: i64 = 32
+const SHORT_SUBBAND_LINES: i64 = 6
+
+
+# Why a granule's main data does not decode.
+pub enum GranuleFault
+    NoSuchTable(i64)            # Huffman table 4 or 14
+    PastMainData                # its bits run past the frame's main data
+
+
+# One channel's scale factors for one granule, by band (see Bands).
+pub struct ScaleFactors
+    value: Vec<i64>             # MAX_BANDS
+    limit: Vec<i64>             # MPEG-2: the value that marks a band as not intensity coded
+    preflag: bool
+
+
+impl ScaleFactors
+    # All zero.
+    pub fn new() -> ScaleFactors
+        ScaleFactors {
+            value: vec_zeroed<i64>(MAX_BANDS),
+            limit: vec_zeroed<i64>(MAX_BANDS),
+            preflag: false
+        }
+
+
+# Reads the scale factors of the granule in `slot` into `sf`. In MPEG-1
+# granule 1, the groups `side` marks for reuse keep granule 0's values.
+pub fn read_scale_factors(bits: @&Mp3Bits, header: @FrameHeader, side: @SideInfo, slot: GranuleSlot,
+        bands: @Bands, sf: @&ScaleFactors)
+    let g: GranuleInfo = side.granule(slot.granule, slot.channel)
+    if header.lsf()
+        read_lsf_scale_factors(bits, @g, header.intensity() and slot.channel == 1, bands, sf)
+        return
+    sf.preflag = g.preflag
+    let slen1: i64 = MPEG1_SLEN1[g.scalefac_compress]
+    let slen2: i64 = MPEG1_SLEN2[g.scalefac_compress]
+    match g.block.long_part()
+        AllLong =>
+            for group in 0..(SCFSI_BOUNDS.len - 1)
+                let slen: i64 = if group < 2 then slen1 else slen2
+                if slot.granule == 0 or not side.reuses(slot.channel, group)
+                    read_run(bits, sf, SCFSI_BOUNDS[group], SCFSI_BOUNDS[group + 1], slen)
+            sf.value[LAST_LONG_BAND] = 0
+        NoLong | MixedLong =>
+            let low: i64 = if bands.long_count > 0 then MPEG1_MIXED_LOW else MPEG1_SHORT_LOW
+            read_run(bits, sf, 0, low, slen1)
+            read_run(bits, sf, low, low + MPEG1_SHORT_HIGH, slen2)
+            for b in (low + MPEG1_SHORT_HIGH)..bands.count
+                sf.value[b] = 0
+
+
+# Scale factors `from` to `to`, `slen` bits each.
+fn read_run(bits: @&Mp3Bits, sf: @&ScaleFactors, from: i64, to: i64, slen: i64)
+    for b in from..to
+        sf.value[b] = bits.take(slen)
+
+
+# The MPEG-2 scale factors: scalefac_compress picks a table of band counts
+# and the bits of each group, differently for the intensity-coded channel.
+fn read_lsf_scale_factors(bits: @&Mp3Bits, g: @GranuleInfo, intensity_channel: bool, bands: @Bands,
+        sf: @&ScaleFactors)
+    var slen: [4]i64 = [0, 0, 0, 0]
+    var table: i64 = 0
+    sf.preflag = false
+    if intensity_channel
+        let c: i64 = g.scalefac_compress >> 1
+        if c < LSF_INTENSITY_TABLE_1_FROM
+            slen = [c / 36, (c % 36) / 6, (c % 36) % 6, 0]
+            table = 3
+        else if c < LSF_INTENSITY_TABLE_2_FROM
+            let d: i64 = c - LSF_INTENSITY_TABLE_1_FROM
+            slen = [(d & 63) >> 4, (d & 15) >> 2, d & 3, 0]
+            table = 4
+        else
+            let d: i64 = c - LSF_INTENSITY_TABLE_2_FROM
+            slen = [d / 3, d % 3, 0, 0]
+            table = 5
+    else
+        let c: i64 = g.scalefac_compress
+        if c < LSF_PLAIN_TABLE_1_FROM
+            slen = [(c >> 4) / 5, (c >> 4) % 5, (c & 15) >> 2, c & 3]
+            table = 0
+        else if c < LSF_PLAIN_TABLE_2_FROM
+            let d: i64 = c - LSF_PLAIN_TABLE_1_FROM
+            slen = [(d >> 2) / 5, (d >> 2) % 5, d & 3, 0]
+            table = 1
+        else
+            let d: i64 = c - LSF_PLAIN_TABLE_2_FROM
+            slen = [d / 3, d % 3, 0, 0]
+            table = 2
+            sf.preflag = true
+    let kind: i64 = match g.block.long_part()
+        AllLong => 0
+        NoLong => 1
+        MixedLong => 2
+    var b: i64 = 0
+    for group in 0..LSF_GROUPS
+        let n: i64 = LSF_BAND_COUNTS[(table * LSF_KINDS + kind) * LSF_GROUPS + group]
+        let width: i64 = slen[group]
+        for _ in 0..n
+            if b < bands.count
+                sf.value[b] = bits.take(width)
+                sf.limit[b] = (1 << width) - 1
+                b += 1
+    while b < bands.count
+        sf.value[b] = 0
+        sf.limit[b] = 0
+        b += 1
+
+
+# Decodes the Huffman-coded lines of a granule into `lines`, reading up to
+# bit `end`, where its part2_3 data stops. Ok(the count of lines that may be
+# nonzero); every line from there on is 0.
+pub fn read_huffman(bits: @&Mp3Bits, g: @GranuleInfo, end: i64,
+        lines: [i64]) -> Result<i64, GranuleFault>
+    for i in 0..GRANULE_LINES
+        lines[i] = 0
+    let big: i64 = g.big_values * 2
+    var i: i64 = 0
+    while i < big
+        let region: i64 = if i < g.region1_start then 0 else if i < g.region2_start then 1 else 2
+        read_pair(bits, g.table_select[region], lines, i)?
+        i += 2
+    while i + QUAD_BITS <= GRANULE_LINES and bits.position() < end
+        read_quad(bits, g.count1_b, lines, i)
+        if bits.position() > end
+            # The quadruple ran past the data: an encoder overshoot, not lines.
+            for k in i..(i + QUAD_BITS)
+                lines[k] = 0
+            break
+        i += QUAD_BITS
+    if bits.overrun()
+        return Err(GranuleFault.PastMainData)
+    Ok(i)
+
+
+fn read_pair(bits: @&Mp3Bits, table: i64, lines: [i64], at: i64) -> Result<(), GranuleFault>
+    let root: i64 = HUFF_ROOT[table]
+    if root < 0
+        if table == 0
+            return Ok(())
+        return Err(GranuleFault.NoSuchTable(table))
+    let v: i64 = huff_decode(bits, root)
+    let linbits: i64 = HUFF_LINBITS[table]
+    lines[at] = escaped_value(bits, v >> PAIR_X_SHIFT, linbits)
+    lines[at + 1] = escaped_value(bits, v & PAIR_Y_MASK, linbits)
+    Ok(())
+
+
+# A big-values magnitude, its linbits extension when it is the escape 15,
+# then its sign.
+fn escaped_value(bits: @&Mp3Bits, coded: i64, linbits: i64) -> i64
+    var v: i64 = coded
+    if linbits > 0 and v == LINBITS_ESCAPE
+        v += bits.take(linbits)
+    signed(bits, v)
+
+
+# `v` negated when it is nonzero and its sign bit is set.
+fn signed(bits: @&Mp3Bits, v: i64) -> i64
+    if v != 0 and bits.bit() == 1
+        return -v
+    v
+
+
+fn read_quad(bits: @&Mp3Bits, table_b: bool, lines: [i64], at: i64)
+    var v: i64 = 0
+    if table_b
+        v = QUAD_MASK - bits.take(QUAD_BITS)
+    else
+        v = huff_decode(bits, COUNT1_A_ROOT)
+    for k in 0..QUAD_BITS
+        lines[at + k] = signed(bits, (v >> (QUAD_BITS - 1 - k)) & 1)
+
+
+# The value at the leaf the next bits reach from node `root`.
+fn huff_decode(bits: @&Mp3Bits, root: i64) -> i64
+    var node: i64 = root
+    loop
+        let slot: u16 = HUFF_NODES[2 * node + (bits.bit() as i64)]
+        if (slot & HUFF_LEAF) != 0
+            return (slot & LEAF_VALUE_MASK) as i64
+        node = slot as i64
+
+
+# The lines `lines` stand for, into `out`: each |q|^(4/3) times its band's
+# gain. `nonzero` is what `read_huffman` returned.
+pub fn requantize(lines: [i64], nonzero: i64, g: @GranuleInfo, bands: @Bands, sf: @ScaleFactors,
+        out: [f64])
+    for i in 0..GRANULE_LINES
+        out[i] = 0.0
+    let sf_step: i64 = if g.scalefac_scale then 4 else 2
+    for b in 0..bands.count
+        let start: i64 = bands.start[b]
+        if start >= nonzero
+            break
+        var quarters: i64 = g.global_gain - GAIN_BIAS
+        var scale: i64 = sf.value[b]
+        if bands.is_long(b)
+            if sf.preflag
+                scale += PRETAB[bands.sfb[b]]
+        else
+            quarters -= SUBBLOCK_GAIN_QUARTERS * g.subblock_gain[bands.window[b]]
+        quarters -= sf_step * scale
+        let gain: f64 = exp2((quarters as f64) / QUARTERS)
+        let end: i64 = start + bands.width[b]
+        let stop: i64 = if end < nonzero then end else nonzero
+        for k in start..stop
+            let q: i64 = lines[k]
+            if q != 0
+                out[k] = dequantize(q) * gain
+
+
+# sign(q) * |q|^(4/3).
+fn dequantize(q: i64) -> f64
+    let m: f64 = (if q < 0 then -q else q) as f64
+    let v: f64 = m * cbrt(m)
+    if q < 0 then -v else v
+
+
+# Joint stereo: rebuilds left and right from the coded channels in place.
+# Above the right channel's last nonzero band, scanned from the top of each
+# short window separately, and of the long bands only when no short band
+# is nonzero, a band with a legal intensity position is intensity coded
+# from the left. The others are mid/side when the frame says so. The top
+# band, which has no scale factor, takes the position of the band below.
+# `right_bands`, `right_sf` and `right_g` describe the right channel.
+pub fn joint_stereo(header: @FrameHeader, right_bands: @Bands, right_sf: @ScaleFactors,
+        right_g: @GranuleInfo, left: [f64], right: [f64])
+    let ms: bool = header.mid_side()
+    if not header.intensity()
+        if ms
+            mid_side(left, right, 0, GRANULE_LINES)
+        return
+    let bands: @Bands = right_bands
+    var last_short: [3]i64 = [-1, -1, -1]
+    var last_long: i64 = -1
+    for b in 0..bands.count
+        if band_nonzero(right, bands.start[b], bands.width[b])
+            if bands.is_long(b)
+                last_long = b
+            else
+                last_short[bands.window[b]] = b
+    if max3(last_short) >= 0
+        last_long = bands.long_count
+    let lsf: bool = header.lsf()
+    var pos: [MAX_BANDS]i64 = [0; MAX_BANDS]
+    var coded: [MAX_BANDS]bool = [false; MAX_BANDS]
+    for b in 0..bands.count
+        pos[b] = right_sf.value[b]
+        let v: i64 = right_sf.value[b]
+        coded[b] = if lsf then v != right_sf.limit[b] else v < MPEG1_IS_POSITIONS
+    let windows: i64 = if bands.long_count == bands.count then 1 else SHORT_WINDOWS
+    for w in 0..windows
+        let top_band: i64 = bands.count - windows + w
+        pos[top_band] = pos[top_band - windows]
+        coded[top_band] = coded[top_band - windows]
+    let scale_shift: i64 = right_g.scalefac_compress & 1
+    for b in 0..bands.count
+        let last: i64 = if bands.is_long(b) then last_long else last_short[bands.window[b]]
+        let start: i64 = bands.start[b]
+        let end: i64 = start + bands.width[b]
+        if b > last and coded[b]
+            let pan: Pan = if lsf then lsf_pan(pos[b], scale_shift) else mpeg1_pan(pos[b])
+            for i in start..end
+                let x: f64 = left[i]
+                left[i] = x * pan.left
+                right[i] = x * pan.right
+        else if ms
+            mid_side(left, right, start, end)
+
+
+# The gains intensity stereo gives the left and the right channel.
+struct Pan
+    left: f64
+    right: f64
+
+
+# MPEG-1: tan(pos * pi / 12) of the signal to the left for each part to the right.
+fn mpeg1_pan(pos: i64) -> Pan
+    let angle: f64 = (pos as f64) * IS_ANGLE_STEP
+    let s: f64 = sin(angle)
+    let c: f64 = cos(angle)
+    Pan { left: s / (s + c), right: c / (s + c) }
+
+
+# MPEG-2: one channel at full level, the other down by 2^(-k/4) per step,
+# k = (pos + 1) / 2 steps of 1 or 2 quarters.
+fn lsf_pan(pos: i64, scale_shift: i64) -> Pan
+    let quarters: i64 = ((pos + 1) >> 1) << scale_shift
+    let down: f64 = exp2(-(quarters as f64) / QUARTERS)
+    if (pos & 1) == 1
+        return Pan { left: down, right: 1.0 }
+    Pan { left: 1.0, right: down }
+
+
+fn mid_side(left: [f64], right: [f64], start: i64, end: i64)
+    for i in start..end
+        let m: f64 = left[i]
+        let s: f64 = right[i]
+        left[i] = (m + s) * INV_SQRT2
+        right[i] = (m - s) * INV_SQRT2
+
+
+fn band_nonzero(lines: [f64], start: i64, width: i64) -> bool
+    for i in start..(start + width)
+        if lines[i] != 0.0
+            return true
+    false
+
+
+fn max3(v: [3]i64) -> i64
+    var m: i64 = v[0]
+    for x in v
+        if x > m
+            m = x
+    m
+
+
+# Puts the short bands of `xr` in the order the IMDCT reads them: for each
+# subband, its 6 lines of each window interleaved (line * 3 + window).
+# `scratch` holds GRANULE_LINES values.
+pub fn reorder(bands: @Bands, xr: [f64], scratch: [f64])
+    if bands.long_count == bands.count
+        return
+    let first: i64 = bands.start[bands.long_count]
+    for i in first..GRANULE_LINES
+        scratch[i] = xr[i]
+    for b in bands.long_count..bands.count
+        let start: i64 = bands.start[b]
+        for k in 0..bands.width[b]
+            let f: i64 = bands.freq[b] + k
+            let sb: i64 = f / SHORT_SUBBAND_LINES
+            let line: i64 = f % SHORT_SUBBAND_LINES
+            xr[SUBBAND_LINES * sb + SHORT_WINDOWS * line + bands.window[b]] = scratch[start + k]
+
+
+# Alias reduction: the butterflies across each subband boundary of the long
+# lines; none in a short granule, the first boundary only in a mixed one.
+pub fn antialias(block: Block, xr: [f64])
+    let boundaries: i64 = match block
+        Short => 0
+        Mixed => 1
+        Normal | Start | Stop => SUBBANDS - 1
+    for sb in 1..(boundaries + 1)
+        let edge: i64 = SUBBAND_LINES * sb
+        for i in 0..ALIAS_BUTTERFLIES
+            let lo: f64 = xr[edge - 1 - i]
+            let hi: f64 = xr[edge + i]
+            xr[edge - 1 - i] = lo * ALIAS_CS[i] - hi * ALIAS_CA[i]
+            xr[edge + i] = hi * ALIAS_CS[i] + lo * ALIAS_CA[i]

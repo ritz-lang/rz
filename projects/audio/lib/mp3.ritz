@@ -1,0 +1,457 @@
+# lib/mp3.ritz - the MP3 decoder: MPEG-1, MPEG-2 and MPEG 2.5 Layer III.
+#
+# `Mp3Decoder.new` walks the whole file once: past any ID3v2 tags, to the
+# first frame a following frame confirms, then frame by frame, resyncing
+# past damage, keeping each frame of the first frame's rate and channel
+# count. A Xing/Info or VBRI frame first is not audio; its LAME extension
+# gives the encoder's delay and padding, which are trimmed with the
+# decoder's own 529-sample delay so the output is the encoder's input,
+# sample for sample in length (gapless). A stream cut short keeps its end.
+#
+# Frames are decoded on demand. Layer III's bit reservoir lets a frame's
+# main data start in earlier frames; it is gathered from the file through
+# the frame index, so a seek needs only to warm the filter banks with the
+# two frames before its target to give the same samples as reading from
+# the start. A frame whose CRC does not match, or whose data is damaged,
+# plays as silence for the granules it spoils.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import decoder { AudioFormat, Decoder, DecodeError }
+import mp3_bands { Bands, GRANULE_LINES }
+import mp3_bits { Mp3Bits }
+import mp3_header { FrameHeader, Gapless, HeaderFault, InfoTag, crc_matches, id3v2_len }
+import mp3_header { parse_header, parse_info_tag }
+import mp3_layer3 { GranuleFault, ScaleFactors, antialias, joint_stereo, read_huffman }
+import mp3_layer3 { read_scale_factors }
+import mp3_layer3 { reorder, requantize }
+import mp3_side { Block, GranuleInfo, GranuleSlot, SideFault, SideInfo, parse_side_info }
+import mp3_synth { Synth }
+import sample { SampleEncoding }
+
+# The samples a Layer III decoder's filter banks delay its output by.
+const DECODER_DELAY: i64 = 529
+# Frames decoded, and dropped, before a seek target to fill the filter banks.
+const SEEK_WARMUP_FRAMES: i64 = 2
+# Room for a frame's main data: 511 bytes from earlier frames and the
+# largest frame's own (1441 bytes).
+const MAIN_DATA_MAX: i64 = 2048
+# What may follow the last frame: an ID3v1 tag.
+const ID3V1_LEN: i64 = 128
+
+
+# Decodes an MP3 file held in memory. Borrows the file's bytes, which must
+# outlive it.
+pub struct Mp3Decoder
+    bytes: [u8]
+    frames: Vec<IndexedFrame>   # each audio frame, in order
+    first: FrameHeader          # the first audio frame's: the stream's rate and channels
+    format: AudioFormat
+    skip: i64                   # decoded sample frames trimmed from the front
+    pos: i64                    # the next output frame `read` returns
+    next: i64                   # the MP3 frame `decode_next` decodes
+    held: Option<i64>           # the MP3 frame `pcm` holds
+    pcm: Vec<i16>               # its samples, interleaved
+    layer3: Layer3State
+
+
+# What decoding a frame needs besides the file: each channel's state, and
+# scratch reused from frame to frame.
+struct Layer3State
+    left: ChannelState
+    right: ChannelState
+    lines: Vec<i64>             # one channel's quantised lines
+    scratch: Vec<f64>
+    main: Vec<u8>               # one frame's main data, gathered
+
+
+# One channel's synthesis state, its scale factors (kept between granules
+# for MPEG-1 scfsi), and its current granule's bands and lines.
+struct ChannelState
+    synth: Synth
+    sf: ScaleFactors
+    bands: Bands
+    xr: Vec<f64>
+
+
+# Where a frame starts in the file, and its header.
+struct IndexedFrame
+    at: i64
+    header: FrameHeader
+
+
+# A frame's side information and the length of its gathered main data.
+struct CodedFrame
+    side: SideInfo
+    main_len: i64
+
+
+# Why a frame plays as silence.
+enum FrameFault
+    BadSide(SideFault)
+    CrcMismatch
+    ReservoirUnderrun           # its main data begins before the first frame
+
+
+impl Mp3Decoder
+    # A decoder at the first sample of the MP3 file `bytes`. Err when there
+    # is no Layer III frame (NotMpeg), when the stream is free format
+    # (FreeFormat) or Layer I or II (UnsupportedLayer), or when an ID3v2
+    # tag runs past the end (Truncated).
+    pub fn new(bytes: [u8]) -> Result<Mp3Decoder, DecodeError>
+        let audio_at: i64 = skip_id3v2(bytes)?
+        let first_at: i64 = first_frame(bytes, audio_at)?
+        var frames: Vec<IndexedFrame> = index_frames(bytes, first_at)
+        if frames.len() == 0
+            return Err(DecodeError.NotMpeg)
+        let first: FrameHeader = frames.get(0).header
+        let first_frame_bytes: [u8] = bytes[first_at..(first_at + first.length())]
+        let tag: Option<InfoTag> = parse_info_tag(first_frame_bytes, @first)
+        match tag
+            Some(_) => frames.remove_at(0)
+            None => pass
+        let samples: i64 = first.samples()
+        let total: i64 = frames.len() * samples
+        let trim: Trim = gapless_trim(tag, frames.len(), total)
+        let channels: i64 = first.channels()
+        let format = AudioFormat {
+            rate: first.rate(),
+            channels: channels,
+            frames: total - trim.front - trim.back,
+            encoding: SampleEncoding.MpegLayer3
+        }
+        Ok(Mp3Decoder {
+            bytes: bytes,
+            frames: frames,
+            first: first,
+            format: format,
+            skip: trim.front,
+            pos: 0,
+            next: 0,
+            held: None,
+            pcm: vec_zeroed<i16>(samples * channels),
+            layer3: Layer3State.new()
+        })
+
+    # Makes `pcm` hold MP3 frame `k`, decoding from two frames before it
+    # when it is not the next one.
+    fn load(self: @&Mp3Decoder, k: i64)
+        match self.held
+            Some(h) =>
+                if h == k
+                    return
+            None => pass
+        if self.next != k
+            self.layer3.reset()
+            self.next = if k > SEEK_WARMUP_FRAMES then k - SEEK_WARMUP_FRAMES else 0
+            while self.next < k
+                self.decode_next()
+        self.decode_next()
+        self.held = Some(k)
+
+    # Decodes MP3 frame `next` into `pcm`.
+    fn decode_next(self: @&Mp3Decoder)
+        let k: i64 = self.next
+        self.next = k + 1
+        self.held = None
+        let header: FrameHeader = self.frames.get(k).header
+        let coded: Result<CodedFrame, FrameFault> = self.coded_frame(k)
+        self.layer3.frame(@header, coded, @&self.pcm)
+
+    # Frame `k`'s side information, with its main data gathered into
+    # `layer3.main`.
+    fn coded_frame(self: @&Mp3Decoder, k: i64) -> Result<CodedFrame, FrameFault>
+        let indexed: IndexedFrame = self.frames.get(k)
+        let header: FrameHeader = indexed.header
+        let frame: [u8] = self.bytes[indexed.at..(indexed.at + header.length())]
+        var side_bits = Mp3Bits.new(frame[header.side_at()..header.main_at()])
+        let side: SideInfo = match parse_side_info(@&side_bits, @header)
+            Ok(s) => s
+            Err(e) => return Err(FrameFault.BadSide(e))
+        if not crc_matches(frame, @header)
+            return Err(FrameFault.CrcMismatch)
+        let begin: i64 = side.main_data_begin
+        match gather_main_data(self.bytes, @self.frames, k, begin, @&self.layer3.main)
+            Some(len) => Ok(CodedFrame { side: side, main_len: len })
+            None => Err(FrameFault.ReservoirUnderrun)
+
+
+impl Decoder for Mp3Decoder
+    fn format(self: @Mp3Decoder) -> AudioFormat
+        self.format
+
+    fn read(self: @&Mp3Decoder, out: [i16]) -> Result<i64, DecodeError>
+        let channels: i64 = self.format.channels
+        let left: i64 = self.format.frames - self.pos
+        if left == 0
+            return Ok(0)
+        let fit: i64 = out.len / channels
+        if fit == 0
+            return Err(DecodeError.BufferTooSmall(out.len))
+        let want: i64 = if fit < left then fit else left
+        let samples: i64 = self.first.samples()
+        var done: i64 = 0
+        while done < want
+            let decoded: i64 = self.pos + self.skip
+            let k: i64 = decoded / samples
+            self.load(k)
+            let offset: i64 = decoded - k * samples
+            let in_frame: i64 = samples - offset
+            let n: i64 = if in_frame < want - done then in_frame else want - done
+            for i in 0..(n * channels)
+                out[done * channels + i] = self.pcm[offset * channels + i]
+            done += n
+            self.pos += n
+        Ok(done * channels)
+
+    fn seek(self: @&Mp3Decoder, frame: i64) -> Result<(), DecodeError>
+        if frame < 0 or frame > self.format.frames
+            return Err(DecodeError.SeekPastEnd(frame))
+        self.pos = frame
+        Ok(())
+
+
+impl Layer3State
+    fn new() -> Layer3State
+        Layer3State {
+            left: ChannelState.new(),
+            right: ChannelState.new(),
+            lines: vec_zeroed<i64>(GRANULE_LINES),
+            scratch: vec_zeroed<f64>(GRANULE_LINES),
+            main: vec_zeroed<u8>(MAIN_DATA_MAX)
+        }
+
+    fn reset(self: @&Layer3State)
+        self.left.synth.reset()
+        self.right.synth.reset()
+
+    # One frame to `pcm`. For a frame at fault, or a channel whose data is
+    # damaged, the granule's lines are silent; the filter banks still run,
+    # so what came before fades out as it would.
+    fn frame(self: @&Layer3State, header: @FrameHeader, coded: Result<CodedFrame, FrameFault>,
+            pcm: [i16])
+        let channels: i64 = header.channels()
+        var side = SideInfo { main_data_begin: 0 }
+        var len: i64 = 0
+        var usable: bool = false
+        match coded
+            Ok(c) =>
+                side = c.side
+                len = c.main_len
+                usable = true
+            Err(_) => pass
+        let main: [u8] = @self.main
+        var bits = Mp3Bits.new(main[0..len])
+        for gr in 0..header.granules()
+            let lines: [i64] = @&self.lines
+            var left_ok: bool = false
+            if usable
+                let slot = GranuleSlot { granule: gr, channel: 0 }
+                left_ok = self.left.decode(@&bits, header, @side, slot, lines).is_ok()
+            if not left_ok
+                self.left.silence()
+            if channels == 2
+                var right_ok: bool = false
+                if usable
+                    let slot = GranuleSlot { granule: gr, channel: 1 }
+                    right_ok = self.right.decode(@&bits, header, @side, slot, lines).is_ok()
+                if not right_ok
+                    self.right.silence()
+                if left_ok and right_ok
+                    let g1: GranuleInfo = side.granule(gr, 1)
+                    let left_xr: [f64] = @&self.left.xr
+                    let right_xr: [f64] = @&self.right.xr
+                    joint_stereo(header, @self.right.bands, @self.right.sf, @g1, left_xr, right_xr)
+            let first: i64 = gr * GRANULE_LINES * channels
+            let scratch: [f64] = @&self.scratch
+            self.left.finish(side.granule(gr, 0).block, scratch, pcm, first, channels)
+            if channels == 2
+                self.right.finish(side.granule(gr, 1).block, scratch, pcm, first + 1, channels)
+
+
+impl ChannelState
+    fn new() -> ChannelState
+        ChannelState {
+            synth: Synth.new(),
+            sf: ScaleFactors.new(),
+            bands: Bands.new(),
+            xr: vec_zeroed<f64>(GRANULE_LINES)
+        }
+
+    # Scale factors, Huffman data and requantisation of the granule in
+    # `slot`, into `xr`. Leaves `bits` at the end of its part2_3 data, also
+    # when the data is damaged.
+    fn decode(self: @&ChannelState, bits: @&Mp3Bits, header: @FrameHeader, side: @SideInfo,
+            slot: GranuleSlot, lines: [i64]) -> Result<(), GranuleFault>
+        let g: GranuleInfo = side.granule(slot.granule, slot.channel)
+        let end: i64 = bits.position() + g.part2_3_length
+        self.bands.layout(header.rate_index, g.block.long_part())
+        read_scale_factors(bits, header, side, slot, @self.bands, @&self.sf)
+        let decoded: Result<i64, GranuleFault> = read_huffman(bits, @g, end, lines)
+        bits.seek(end)
+        let nonzero: i64 = decoded?
+        requantize(lines, nonzero, @g, @self.bands, @self.sf, @&self.xr)
+        Ok(())
+
+    fn silence(self: @&ChannelState)
+        for i in 0..GRANULE_LINES
+            self.xr[i] = 0.0
+
+    # Reorder, alias reduction and synthesis of the granule in `xr`, coded
+    # as `block`, into `pcm` from `first`, every `stride` samples.
+    fn finish(self: @&ChannelState, block: Block, scratch: [f64], pcm: [i16], first: i64,
+            stride: i64)
+        reorder(@self.bands, @&self.xr, scratch)
+        antialias(block, @&self.xr)
+        self.synth.granule(block, @self.xr, pcm, first, stride)
+
+
+# How many decoded sample frames to drop from each end.
+struct Trim
+    front: i64
+    back: i64
+
+
+# The encoder delay plus the decoder's from the front, and the padding less
+# the decoder's delay from the back, when the tag has them; the back only
+# when the tag counts as many frames as the file holds.
+fn gapless_trim(tag: Option<InfoTag>, frames: i64, total: i64) -> Trim
+    let none = Trim { front: 0, back: 0 }
+    let info: InfoTag = match tag
+        Some(t) => t
+        None => return none
+    let gapless: Gapless = match info.gapless
+        Some(g) => g
+        None => return none
+    let counted: bool = match info.frames
+        Some(n) => n == frames
+        None => false
+    let wanted_front: i64 = gapless.delay + DECODER_DELAY
+    let front: i64 = if wanted_front < total then wanted_front else total
+    var back: i64 = 0
+    if counted and gapless.padding > DECODER_DELAY
+        back = gapless.padding - DECODER_DELAY
+    if back > total - front
+        back = total - front
+    Trim { front: front, back: back }
+
+
+# Where the audio starts: after every ID3v2 tag at the front.
+fn skip_id3v2(bytes: [u8]) -> Result<i64, DecodeError>
+    var at: i64 = 0
+    loop
+        match id3v2_len(bytes, at)
+            Some(n) =>
+                if n > bytes.len - at
+                    return Err(DecodeError.Truncated)
+                at += n
+            None => return Ok(at)
+
+
+# The first Layer III frame at or after `from` that the frame after it (or
+# the end of the file) confirms. A free-format or Layer I/II header right
+# at `from` names what the stream is instead.
+fn first_frame(bytes: [u8], from: i64) -> Result<i64, DecodeError>
+    match parse_header(bytes, from)
+        Ok(_) => pass
+        Err(fault) =>
+            match fault
+                FreeFormat => return Err(DecodeError.FreeFormat)
+                OtherLayer(layer) => return Err(DecodeError.UnsupportedLayer(layer))
+                NoSync | Reserved => pass
+    match next_frame(bytes, from, None)
+        Some(at) => Ok(at)
+        None => Err(DecodeError.NotMpeg)
+
+
+# The first frame at or after `from` that a following frame or the file's
+# end confirms, of the same stream as `like` when it is given.
+fn next_frame(bytes: [u8], from: i64, like: Option<FrameHeader>) -> Option<i64>
+    for at in from..bytes.len
+        match parse_header(bytes, at)
+            Ok(h) =>
+                if fits(like, @h) and confirmed(bytes, at, @h)
+                    return Some(at)
+            Err(_) => pass
+    None
+
+
+fn fits(like: Option<FrameHeader>, h: @FrameHeader) -> bool
+    match like
+        Some(l) => l.same_stream(h)
+        None => true
+
+
+# True when the frame with header `h` at `at` ends where the file, an
+# ID3v1 tag or another frame of its stream begins.
+fn confirmed(bytes: [u8], at: i64, h: @FrameHeader) -> bool
+    let end: i64 = at + h.length()
+    if end > bytes.len
+        return false
+    if end == bytes.len
+        return true
+    if bytes.len - end == ID3V1_LEN
+        return bytes[end] == 'T' and bytes[end + 1] == 'A' and bytes[end + 2] == 'G'
+    match parse_header(bytes, end)
+        Ok(next) => h.same_stream(@next)
+        Err(_) => false
+
+
+# Each whole frame of the stream that starts with the frame at `first_at`,
+# resyncing past bytes that are not a frame of it.
+fn index_frames(bytes: [u8], first_at: i64) -> Vec<IndexedFrame>
+    var frames: Vec<IndexedFrame> = vec_new<IndexedFrame>()
+    let first: FrameHeader = match parse_header(bytes, first_at)
+        Ok(h) => h
+        Err(_) => return frames
+    var at: i64 = first_at
+    while at < bytes.len
+        match stream_frame(bytes, at, @first)
+            Some(h) =>
+                if h.length() > bytes.len - at
+                    return frames
+                frames.push(IndexedFrame { at: at, header: h })
+                at += h.length()
+            None => at = resync(bytes, at + 1, @first)
+    frames
+
+
+# The header at `at` when it is a frame of `first`'s stream.
+fn stream_frame(bytes: [u8], at: i64, first: @FrameHeader) -> Option<FrameHeader>
+    match parse_header(bytes, at)
+        Ok(h) => if first.same_stream(@h) then Some(h) else None
+        Err(_) => None
+
+
+fn resync(bytes: [u8], from: i64, first: @FrameHeader) -> i64
+    match next_frame(bytes, from, Some(*first))
+        Some(at) => at
+        None => bytes.len
+
+
+# Copies frame `k`'s main data into `main`: the last `begin` bytes of the
+# earlier frames' main data, then its own. Some(its length), or None when
+# the earlier frames hold fewer than `begin` bytes.
+fn gather_main_data(bytes: [u8], frames: @Vec<IndexedFrame>, k: i64, begin: i64,
+        main: @&Vec<u8>) -> Option<i64>
+    let own: IndexedFrame = frames.get(k)
+    let own_at: i64 = own.at + own.header.main_at()
+    let own_len: i64 = own.header.length() - own.header.main_at()
+    var need: i64 = begin
+    var j: i64 = k - 1
+    while need > 0
+        if j < 0
+            return None
+        let prev: IndexedFrame = frames.get(j)
+        let region_end: i64 = prev.at + prev.header.length()
+        let region_len: i64 = prev.header.length() - prev.header.main_at()
+        let n: i64 = if region_len < need then region_len else need
+        for i in 0..n
+            main.set(need - n + i, bytes[region_end - n + i])
+        need -= n
+        j -= 1
+    for i in 0..own_len
+        main.set(begin + i, bytes[own_at + i])
+    Some(begin + own_len)

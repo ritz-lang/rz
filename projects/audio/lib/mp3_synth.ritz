@@ -1,0 +1,161 @@
+# lib/mp3_synth.ritz - the Layer III synthesis for one channel: the hybrid
+# filter bank's IMDCT, windowing and overlap-add, then the polyphase
+# filter bank that turns 32 subband samples into 32 output samples (ISO
+# 11172-3 2.4.3.4.10 and Annex A, Figure A.2).
+
+import ritzlib.gvec { Vec, vec_zeroed }
+
+import mp3_bands { GRANULE_LINES, SHORT_WINDOWS }
+import mp3_side { Block }
+import mp3_synth_tables { BLOCK_WINDOWS, IMDCT_LONG_COS, IMDCT_SHORT_COS, SYNTH_COS, SYNTH_WINDOW }
+import sample { float_to_s16 }
+
+pub const SUBBANDS: i64 = 32
+pub const SLOTS: i64 = 18                   # subband samples per granule
+const LONG_POINTS: i64 = 36
+const SHORT_POINTS: i64 = 12
+const SHORT_INPUTS: i64 = 6
+const SHORT_FIRST_AT: i64 = 6               # where window 0's output starts
+const WINDOW_ROW_SHORT: i64 = 2
+const WINDOW_ROW_START: i64 = 1
+const WINDOW_ROW_STOP: i64 = 3
+const MIXED_LONG_SUBBANDS: i64 = 2
+
+# The cosine tables' periods (mp3_synth_tables): the synthesis matrix's
+# angle (16 + i)(2k + 1) is in steps of pi / 64, the IMDCTs' (2i + 1 + n/2)
+# (2k + 1) in steps of pi / 72 and pi / 24.
+const SYNTH_COS_MASK: i64 = 127
+const IMDCT_LONG_PERIOD: i64 = 144
+const IMDCT_SHORT_PERIOD: i64 = 48
+const SYNTH_PHASE: i64 = 16
+const LONG_PHASE: i64 = 19                  # 1 + 36 / 2
+const SHORT_PHASE: i64 = 7                  # 1 + 12 / 2
+
+const V_LEN: i64 = 1024
+const V_MASK: i64 = 1023
+const V_STEP: i64 = 64
+const WINDOW_TAPS: i64 = 8                  # pairs of U values per output sample
+const U_ROW: i64 = 64
+const V_ROW: i64 = 128
+const V_SECOND_HALF_AT: i64 = 96
+
+
+# The synthesis state of one channel: the IMDCT's second halves waiting to
+# be overlapped and the polyphase filter's last 1024 matrixed values.
+pub struct Synth
+    overlap: Vec<f64>           # GRANULE_LINES: [subband * 18 + i]
+    v: Vec<f64>                 # V_LEN, a ring; logical V[n] is v[(v_at + n) & V_MASK]
+    v_at: i64
+    slots: Vec<f64>             # one granule's subband samples, [slot * 32 + subband]
+
+
+impl Synth
+    # A channel at rest: silence before the first granule.
+    pub fn new() -> Synth
+        Synth {
+            overlap: vec_zeroed<f64>(GRANULE_LINES),
+            v: vec_zeroed<f64>(V_LEN),
+            v_at: 0,
+            slots: vec_zeroed<f64>(GRANULE_LINES)
+        }
+
+    # Back to silence.
+    pub fn reset(self: @&Synth)
+        for i in 0..GRANULE_LINES
+            self.overlap[i] = 0.0
+        for i in 0..V_LEN
+            self.v[i] = 0.0
+        self.v_at = 0
+
+    # One granule: `xr`, its 576 reordered, alias-reduced lines coded as
+    # `block`, to 576 samples written to `pcm` from `first`, `stride`
+    # apart (the channel count, for interleaved output).
+    pub fn granule(self: @&Synth, block: Block, xr: [f64], pcm: [i16], first: i64, stride: i64)
+        for sb in 0..SUBBANDS
+            self.subband(sb, block, xr)
+        var out: [32]f64 = [0.0; 32]
+        for slot in 0..SLOTS
+            self.polyphase(slot, @&out)
+            for j in 0..SUBBANDS
+                pcm[first + (slot * SUBBANDS + j) * stride] = float_to_s16(out[j])
+
+    # Subband `sb` through the IMDCT and overlap-add into `slots`.
+    fn subband(self: @&Synth, sb: i64, block: Block, xr: [f64])
+        var y: [36]f64 = [0.0; 36]
+        let base: i64 = sb * SLOTS
+        var silent: bool = true
+        for k in 0..SLOTS
+            if xr[base + k] != 0.0
+                silent = false
+        if not silent
+            match window_of(block, sb)
+                LongWindow(row) => imdct_long(xr, base, row, @&y)
+                ShortWindows => imdct_short(xr, base, @&y)
+        let invert: bool = (sb & 1) == 1
+        for i in 0..SLOTS
+            var x: f64 = y[i] + self.overlap[base + i]
+            self.overlap[base + i] = y[SLOTS + i]
+            if invert and (i & 1) == 1
+                x = -x
+            self.slots[i * SUBBANDS + sb] = x
+
+    # The 32 output samples of subband sample row `slot`, by the standard's
+    # matrixing and windowing.
+    fn polyphase(self: @&Synth, slot: i64, out: [f64])
+        self.v_at = (self.v_at - V_STEP) & V_MASK
+        let row: i64 = slot * SUBBANDS
+        for i in 0..V_STEP
+            var sum: f64 = 0.0
+            for k in 0..SUBBANDS
+                let c: f64 = SYNTH_COS[((SYNTH_PHASE + i) * (2 * k + 1)) & SYNTH_COS_MASK]
+                sum += c * self.slots[row + k]
+            self.v[(self.v_at + i) & V_MASK] = sum
+        for j in 0..SUBBANDS
+            var sum: f64 = 0.0
+            for i in 0..WINDOW_TAPS
+                let low: i64 = (self.v_at + V_ROW * i + j) & V_MASK
+                let high: i64 = (self.v_at + V_ROW * i + V_SECOND_HALF_AT + j) & V_MASK
+                sum += SYNTH_WINDOW[U_ROW * i + j] * self.v[low]
+                sum += SYNTH_WINDOW[U_ROW * i + SUBBANDS + j] * self.v[high]
+            out[j] = sum
+
+
+# How a subband of a granule is transformed.
+enum SubbandWindow
+    LongWindow(i64)             # one 36-point IMDCT, windowed by this row
+    ShortWindows                # three 12-point IMDCTs
+
+
+fn window_of(block: Block, sb: i64) -> SubbandWindow
+    match block
+        Normal => SubbandWindow.LongWindow(0)
+        Start => SubbandWindow.LongWindow(WINDOW_ROW_START)
+        Stop => SubbandWindow.LongWindow(WINDOW_ROW_STOP)
+        Short => SubbandWindow.ShortWindows
+        Mixed =>
+            if sb < MIXED_LONG_SUBBANDS
+                return SubbandWindow.LongWindow(0)
+            SubbandWindow.ShortWindows
+
+
+fn imdct_long(xr: [f64], base: i64, row: i64, y: [f64])
+    for i in 0..LONG_POINTS
+        var sum: f64 = 0.0
+        for k in 0..SLOTS
+            let c: f64 = IMDCT_LONG_COS[((2 * i + LONG_PHASE) * (2 * k + 1)) % IMDCT_LONG_PERIOD]
+            sum += xr[base + k] * c
+        y[i] = sum * BLOCK_WINDOWS[row * LONG_POINTS + i]
+
+
+# Three windowed 12-point IMDCTs, overlapped into the middle of `y`. The
+# reordered input holds window `w`'s line `k` at `base + 3k + w`.
+fn imdct_short(xr: [f64], base: i64, y: [f64])
+    for w in 0..SHORT_WINDOWS
+        let at: i64 = SHORT_FIRST_AT + w * SHORT_INPUTS
+        for i in 0..SHORT_POINTS
+            var sum: f64 = 0.0
+            for k in 0..SHORT_INPUTS
+                let angle: i64 = (2 * i + SHORT_PHASE) * (2 * k + 1)
+                let c: f64 = IMDCT_SHORT_COS[angle % IMDCT_SHORT_PERIOD]
+                sum += xr[base + SHORT_WINDOWS * k + w] * c
+            y[at + i] += sum * BLOCK_WINDOWS[WINDOW_ROW_SHORT * LONG_POINTS + i]

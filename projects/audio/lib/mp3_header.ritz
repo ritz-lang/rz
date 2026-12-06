@@ -1,0 +1,360 @@
+# lib/mp3_header.ritz - the parts of an MPEG audio file around the Layer III
+# bitstream: the four-byte frame header, the frame's CRC, the ID3v2 tags
+# that may come before the first frame, and the Xing/Info (with its LAME
+# extension) or VBRI frame an encoder puts first to give the stream's length
+# and its encoder delay and padding.
+#
+# Header layout (ISO 11172-3 2.4.1.3, ISO 13818-3 2.4.1.3, and the
+# unofficial MPEG 2.5): 11 sync bits, version 2, layer 2, protection 1,
+# bitrate index 4, rate index 2, padding 1, private 1, mode 2, mode
+# extension 2, copyright 1, original 1, emphasis 2.
+
+import ritzlib.endian { endian_read_u16_be, endian_read_u32_be }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+pub const HEADER_LEN: i64 = 4
+pub const CRC_LEN: i64 = 2
+
+const SYNC_MASK: u32 = 0xFFE00000
+
+# Version field values; 1 is reserved.
+const VERSION_25: u32 = 0
+const VERSION_2: u32 = 2
+const VERSION_1: u32 = 3
+# Layer field values; 0 is reserved.
+const LAYER_3: u32 = 1
+const LAYER_2: u32 = 2
+const LAYER_1: u32 = 3
+const BITRATE_FREE: i64 = 0
+const BITRATE_BAD: i64 = 15
+const RATE_RESERVED: i64 = 3
+const RATES_PER_VERSION: i64 = 3
+
+const MODE_MONO: u32 = 3
+const MODE_EXT_INTENSITY: u32 = 1
+const MODE_EXT_MID_SIDE: u32 = 2
+
+# Layer III bitrates in kbit/s by index, for MPEG-1 and then for MPEG-2 and
+# 2.5. Index 0 is free format and 15 is forbidden.
+const BITRATES_KBPS: [30]i64 = [
+    0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+    0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160
+]
+const BITRATES_PER_VERSION: i64 = 15
+const BITS_PER_KBIT: i64 = 1000
+
+# Sample rates by `rate_index`: MPEG-1, MPEG-2, then MPEG 2.5.
+const RATES: [9]i64 = [44100, 48000, 32000, 22050, 24000, 16000, 11025, 12000, 8000]
+
+# A frame is SLOTS_PER_BITRATE * bitrate / rate bytes, plus one when padded.
+const MPEG1_SLOTS: i64 = 144
+const LSF_SLOTS: i64 = 72
+const MPEG1_SAMPLES: i64 = 1152
+const LSF_SAMPLES: i64 = 576
+
+# Side information bytes: MPEG-1 mono and stereo, then MPEG-2/2.5.
+const MPEG1_SIDE_MONO: i64 = 17
+const MPEG1_SIDE_STEREO: i64 = 32
+const LSF_SIDE_MONO: i64 = 9
+const LSF_SIDE_STEREO: i64 = 17
+
+# The frame check: CRC-16 with this polynomial, from all ones, over the
+# header's last two bytes and the side information.
+const CRC_POLY: u32 = 0x8005
+const CRC_INIT: u32 = 0xFFFF
+const CRC_TOP_BIT: u32 = 0x8000
+const CRC_MASK: u32 = 0xFFFF
+const CRC_COVERED_HEADER_AT: i64 = 2
+
+# ID3v2: `ID3`, version 2, flags 1, then a 28-bit size in four 7-bit bytes.
+const ID3_LEN: i64 = 10
+const ID3_FLAGS_AT: i64 = 5
+const ID3_SIZE_AT: i64 = 6
+const ID3_FOOTER_FLAG: u8 = 0x10
+const ID3_FOOTER_LEN: i64 = 10
+const SYNCSAFE_BITS: i64 = 7
+const SYNCSAFE_MASK: i64 = 0x7F
+
+# Tag ids as their four ASCII bytes read big-endian.
+const TAG_XING: u32 = 0x58696E67
+const TAG_INFO: u32 = 0x496E666F
+const TAG_VBRI: u32 = 0x56425249
+const ENCODER_LAME: u32 = 0x4C414D45
+const ENCODER_LAVF: u32 = 0x4C617666
+const ENCODER_LAVC: u32 = 0x4C617663
+# VBRI sits at a fixed place: 32 bytes after the header.
+const VBRI_AT: i64 = 36
+
+# Xing flags: which optional fields follow, each in this order and length.
+const XING_FRAMES: u32 = 1
+const XING_BYTES: u32 = 2
+const XING_TOC: u32 = 4
+const XING_QUALITY: u32 = 8
+const XING_FIELD_LEN: i64 = 4
+const XING_TOC_LEN: i64 = 100
+const XING_HEAD_LEN: i64 = 8            # the id, then the flags
+# In the LAME extension: the delay and padding, 12 bits each, after 21 bytes
+# of version, revision, lowpass, peak, gains, flags and bitrate.
+const LAME_DELAY_AT: i64 = 21
+const LAME_DELAY_LEN: i64 = 3
+const TWELVE_BITS: i64 = 0xFFF
+
+
+# Which MPEG audio standard a frame follows.
+pub enum MpegVersion
+    Mpeg1
+    Mpeg2                       # ISO 13818-3, the lower sampling frequencies
+    Mpeg25                      # the unofficial extension to 8-12 kHz
+
+
+# How the channels of a frame are coded.
+pub enum ChannelMode
+    Stereo
+    JointStereo
+    DualChannel
+    Mono
+
+
+# Why four bytes are not the header of a Layer III frame.
+pub enum HeaderFault
+    NoSync                      # no 11-bit frame sync, or too few bytes
+    Reserved                    # a reserved version, layer, bitrate or rate
+    FreeFormat                  # bitrate index 0: the length is not in the header
+    OtherLayer(i64)             # a Layer I or II frame
+
+
+# One Layer III frame header, checked.
+pub struct FrameHeader
+    version: MpegVersion
+    protected: bool             # a CRC follows the header
+    bitrate: i64                # bits per second
+    rate_index: i64             # into the nine sample rates, MPEG-1 first
+    padded: bool
+    mode: ChannelMode
+    mode_ext: u32               # joint stereo's intensity and mid/side bits
+
+
+impl FrameHeader
+    # Samples per second.
+    pub fn rate(self: @FrameHeader) -> i64
+        RATES[self.rate_index]
+
+    # 1 for mono, otherwise 2.
+    pub fn channels(self: @FrameHeader) -> i64
+        match self.mode
+            Mono => 1
+            Stereo | JointStereo | DualChannel => 2
+
+    # True for MPEG-2 and 2.5, the "lower sampling frequency" streams with
+    # one granule per frame.
+    pub fn lsf(self: @FrameHeader) -> bool
+        match self.version
+            Mpeg1 => false
+            Mpeg2 | Mpeg25 => true
+
+    # Granules of 576 samples per channel in a frame.
+    pub fn granules(self: @FrameHeader) -> i64
+        if self.lsf() then 1 else 2
+
+    # Samples per channel in a frame.
+    pub fn samples(self: @FrameHeader) -> i64
+        if self.lsf() then LSF_SAMPLES else MPEG1_SAMPLES
+
+    # The frame's length in bytes, header included.
+    pub fn length(self: @FrameHeader) -> i64
+        let slots: i64 = if self.lsf() then LSF_SLOTS else MPEG1_SLOTS
+        let pad: i64 = if self.padded then 1 else 0
+        slots * self.bitrate / self.rate() + pad
+
+    # The side information's length in bytes.
+    pub fn side_len(self: @FrameHeader) -> i64
+        if self.lsf()
+            return if self.channels() == 1 then LSF_SIDE_MONO else LSF_SIDE_STEREO
+        if self.channels() == 1 then MPEG1_SIDE_MONO else MPEG1_SIDE_STEREO
+
+    # Where the side information starts, from the frame's first byte.
+    pub fn side_at(self: @FrameHeader) -> i64
+        if self.protected then HEADER_LEN + CRC_LEN else HEADER_LEN
+
+    # Where the frame's own share of main data starts.
+    pub fn main_at(self: @FrameHeader) -> i64
+        self.side_at() + self.side_len()
+
+    # True for joint stereo with intensity stereo on.
+    pub fn intensity(self: @FrameHeader) -> bool
+        self.is_joint() and (self.mode_ext & MODE_EXT_INTENSITY) != 0
+
+    # True for joint stereo with mid/side stereo on.
+    pub fn mid_side(self: @FrameHeader) -> bool
+        self.is_joint() and (self.mode_ext & MODE_EXT_MID_SIDE) != 0
+
+    fn is_joint(self: @FrameHeader) -> bool
+        match self.mode
+            JointStereo => true
+            Stereo | DualChannel | Mono => false
+
+    # True when `other` can follow this frame in one stream: the same
+    # version, rate and number of channels. Bitrate, padding and the
+    # stereo coding may change from frame to frame.
+    pub fn same_stream(self: @FrameHeader, other: @FrameHeader) -> bool
+        self.rate_index == other.rate_index and self.channels() == other.channels()
+
+
+# The Layer III frame header at `at` in `bytes`.
+pub fn parse_header(bytes: [u8], at: i64) -> Result<FrameHeader, HeaderFault>
+    if at < 0 or bytes.len - at < HEADER_LEN
+        return Err(HeaderFault.NoSync)
+    let word: u32 = endian_read_u32_be(bytes, at)
+    if (word & SYNC_MASK) != SYNC_MASK
+        return Err(HeaderFault.NoSync)
+    let version_bits: u32 = (word >> 19) & 3
+    let layer_bits: u32 = (word >> 17) & 3
+    let bitrate_index: i64 = ((word >> 12) & 15) as i64
+    let rate_bits: i64 = ((word >> 10) & 3) as i64
+    let version: MpegVersion = match version_bits
+        VERSION_1 => MpegVersion.Mpeg1
+        VERSION_2 => MpegVersion.Mpeg2
+        VERSION_25 => MpegVersion.Mpeg25
+        _ => return Err(HeaderFault.Reserved)
+    if layer_bits == 0 or bitrate_index == BITRATE_BAD or rate_bits == RATE_RESERVED
+        return Err(HeaderFault.Reserved)
+    if layer_bits == LAYER_2
+        return Err(HeaderFault.OtherLayer(2))
+    if layer_bits == LAYER_1
+        return Err(HeaderFault.OtherLayer(1))
+    if bitrate_index == BITRATE_FREE
+        return Err(HeaderFault.FreeFormat)
+    let row: i64 = match version
+        Mpeg1 => 0
+        Mpeg2 => 1
+        Mpeg25 => 2
+    let table: i64 = if row == 0 then 0 else BITRATES_PER_VERSION
+    let mode: ChannelMode = match (word >> 6) & 3
+        0 => ChannelMode.Stereo
+        1 => ChannelMode.JointStereo
+        2 => ChannelMode.DualChannel
+        _ => ChannelMode.Mono
+    Ok(FrameHeader {
+        version: version,
+        protected: ((word >> 16) & 1) == 0,
+        bitrate: BITRATES_KBPS[table + bitrate_index] * BITS_PER_KBIT,
+        rate_index: row * RATES_PER_VERSION + rate_bits,
+        padded: ((word >> 9) & 1) == 1,
+        mode: mode,
+        mode_ext: (word >> 4) & 3
+    })
+
+
+# True unless the frame carries a CRC that its header and side information
+# do not match. `frame` starts at the header and holds at least the side
+# information.
+pub fn crc_matches(frame: [u8], header: @FrameHeader) -> bool
+    if not header.protected
+        return true
+    let end: i64 = header.main_at()
+    if frame.len < end
+        return false
+    var crc: u32 = CRC_INIT
+    for i in CRC_COVERED_HEADER_AT..HEADER_LEN
+        crc = crc16_byte(crc, frame[i])
+    for i in header.side_at()..end
+        crc = crc16_byte(crc, frame[i])
+    crc == (endian_read_u16_be(frame, HEADER_LEN) as u32)
+
+
+# The frame check CRC after one more byte.
+pub fn crc16_byte(crc: u32, byte: u8) -> u32
+    var c: u32 = crc
+    var i: i64 = 7
+    while i >= 0
+        let bit: u32 = ((byte as u32) >> (i as u32)) & 1
+        let top: u32 = if (c & CRC_TOP_BIT) != 0 then 1 else 0
+        c = (c << 1) & CRC_MASK
+        if (bit ^ top) == 1
+            c = c ^ CRC_POLY
+        i -= 1
+    c
+
+
+# The length of the ID3v2 tag at `at`, footer included: None when there is
+# none. The length may run past the end of `bytes`.
+pub fn id3v2_len(bytes: [u8], at: i64) -> Option<i64>
+    if bytes.len - at < ID3_LEN
+        return None
+    if bytes[at] != 'I' or bytes[at + 1] != 'D' or bytes[at + 2] != '3'
+        return None
+    var size: i64 = 0
+    for i in 0..4
+        let b: u8 = bytes[at + ID3_SIZE_AT + i]
+        if (b & 0x80) != 0
+            return None
+        size = (size << SYNCSAFE_BITS) | ((b as i64) & SYNCSAFE_MASK)
+    let has_footer: bool = (bytes[at + ID3_FLAGS_AT] & ID3_FOOTER_FLAG) != 0
+    let footer: i64 = if has_footer then ID3_FOOTER_LEN else 0
+    Some(ID3_LEN + size + footer)
+
+
+# An encoder's delay and padding in samples: how much silence it added at
+# each end of the stream (LAME tag).
+pub struct Gapless
+    delay: i64
+    padding: i64
+
+
+# What a Xing, Info or VBRI frame says about the stream after it.
+pub struct InfoTag
+    frames: Option<i64>         # the audio frames, when the tag counts them
+    gapless: Option<Gapless>    # from a LAME (or Lavf/Lavc) extension
+
+
+# The tag in `frame`, a whole frame with header `header`, when it is a
+# Xing/Info or VBRI frame rather than audio.
+# A protected frame's tag is looked for after the CRC and, as some readers
+# place it, where it would be without one.
+pub fn parse_info_tag(frame: [u8], header: @FrameHeader) -> Option<InfoTag>
+    if is_xing_at(frame, header.main_at())
+        return Some(parse_xing(frame, header.main_at()))
+    let unprotected_at: i64 = HEADER_LEN + header.side_len()
+    if is_xing_at(frame, unprotected_at)
+        return Some(parse_xing(frame, unprotected_at))
+    if frame.len - VBRI_AT >= XING_FIELD_LEN and endian_read_u32_be(frame, VBRI_AT) == TAG_VBRI
+        return Some(InfoTag { frames: None, gapless: None })
+    None
+
+
+fn is_xing_at(frame: [u8], at: i64) -> bool
+    if frame.len - at < XING_HEAD_LEN
+        return false
+    let id: u32 = endian_read_u32_be(frame, at)
+    id == TAG_XING or id == TAG_INFO
+
+
+# The Xing/Info tag at `at` in `frame`, which holds at least its id and
+# flags. Each field is read only when the frame holds it.
+fn parse_xing(frame: [u8], at: i64) -> InfoTag
+    let flags: u32 = endian_read_u32_be(frame, at + XING_FIELD_LEN)
+    var p: i64 = at + XING_HEAD_LEN
+    var tag = InfoTag { frames: None, gapless: None }
+    if (flags & XING_FRAMES) != 0
+        if frame.len - p < XING_FIELD_LEN
+            return tag
+        tag.frames = Some(endian_read_u32_be(frame, p) as i64)
+        p += XING_FIELD_LEN
+    if (flags & XING_BYTES) != 0
+        p += XING_FIELD_LEN
+    if (flags & XING_TOC) != 0
+        p += XING_TOC_LEN
+    if (flags & XING_QUALITY) != 0
+        p += XING_FIELD_LEN
+    if frame.len - p < LAME_DELAY_AT + LAME_DELAY_LEN
+        return tag
+    let encoder: u32 = endian_read_u32_be(frame, p)
+    if encoder != ENCODER_LAME and encoder != ENCODER_LAVF and encoder != ENCODER_LAVC
+        return tag
+    let d: i64 = p + LAME_DELAY_AT
+    var packed: i64 = 0
+    for i in 0..LAME_DELAY_LEN
+        packed = (packed << 8) | (frame[d + i] as i64)
+    tag.gapless = Some(Gapless { delay: packed >> 12, padding: packed & TWELVE_BITS })
+    tag
