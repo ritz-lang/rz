@@ -340,9 +340,10 @@
 .equ DRV_RING_BASE,   0x7D8000000000
 # Mode 15 (postinit.ritz ADDR_TEST_*; driver_abi/src/link.ritz NetAddr and
 # ADDR_SEQ_OFF / ADDR_RECORD_OFF). The record follows the seqlock word;
-# NetAddr is 312 bytes: two DNS servers, two NTP servers and the search name
-# "a" are the lease the stub publishes, so the kernel's snapshot is checked
-# to carry them, not just the first address.
+# NetAddr is 392 bytes: two DNS servers, two NTP servers, the search name
+# "a", one RDNSS server and a SLAAC address are the lease the stub
+# publishes, so the kernel's snapshot is checked to carry them, not just the
+# first address.
 .equ ADDR_SEQ_OFF,    0x20
 .equ ADDR_RECORD_OFF, 0x28
 .equ NA_DNS_COUNT,    12
@@ -353,8 +354,11 @@
 .equ NA_NTP,          32
 .equ NA_GENERATION,   48
 .equ NA_SEARCH,       56
-.equ NA_TAIL,         311         # the record's last byte: a zero pad
-.equ ADDR_SIZE_QWORDS, 39         # 312-byte NetAddr, for the 0xEE fill
+.equ NA_DNS6_COUNT,   311
+.equ NA_ADDRESS6,     312
+.equ ADDR_SIZE_QWORDS, 49         # 392-byte NetAddr, for the 0xEE fill
+# The first half of address6, fec0::/64 in wire order.
+.equ ADDR_ADDRESS6_HI, 0x000000000000C0FE
 .equ ADDR_ADDR,       0x0F02000A   # 10.0.2.15, wire order
 .equ ADDR_GW,         0x0202000A   # 10.0.2.2
 .equ ADDR_NETMASK,    0x00FFFFFF   # 255.255.255.0
@@ -369,7 +373,7 @@
 .equ ADDR_DNS_PAIR,   0x0402000A0302000A
 .equ ADDR_NTP_PAIR,   0x0602000A0502000A
 .equ ADDR_BUF,        192         # the NetAddr buffer, after the records
-.equ ADDR_FRAME,      512         # r14's area: records, out slots, NetAddr
+.equ ADDR_FRAME,      592         # r14's area: records, out slots, NetAddr
 # Modes 30-32 (postinit.ritz RING_*; driver_abi/src/frame_ring.ritz)
 .equ RING_TX_CTRL,    0x100       # TX write_idx; its read_idx is 0x40 on
 .equ RING_RX_DESC,    0x1000
@@ -1210,7 +1214,11 @@ driver_stub_start:
     jne .Laddr_fail
     cmpq $2, ADDR_BUF+NA_GENERATION(%r14)
     jne .Laddr_fail
-    movl $7, %r15d                       # 7: the attached app's record
+    cmpb $0, ADDR_BUF+NA_DNS6_COUNT(%r14)
+    jne .Laddr_fail
+    cmpq $0, ADDR_BUF+NA_ADDRESS6(%r14)
+    jne .Laddr_fail
+    movl $7, %r15d                      # 7: the attached app's record
     xorl %eax, %eax                      # no sources, out_count and _pad 0
     movq %rax, WR_SOURCES(%r14)
     movl %eax, WR_SOURCE_COUNT(%r14)
@@ -1244,7 +1252,9 @@ driver_stub_start:
     movb $2, ADDR_RECORD_OFF+NA_NTP_COUNT(%r12)
     movb $1, ADDR_RECORD_OFF+NA_CONFIGURED(%r12)
     movb $3, ADDR_RECORD_OFF+NA_SEARCH_LEN(%r12)
-    movb $0xAA, ADDR_RECORD_OFF+NA_TAIL(%r12)   # the kernel zeroes _tail
+    movb $1, ADDR_RECORD_OFF+NA_DNS6_COUNT(%r12)
+    movabsq $ADDR_ADDRESS6_HI, %rax
+    movq %rax, ADDR_RECORD_OFF+NA_ADDRESS6(%r12)
     movl $ADDR_DNS1, ADDR_RECORD_OFF+NA_DNS+0(%r12)
     movl $ADDR_DNS2, ADDR_RECORD_OFF+NA_DNS+4(%r12)
     movl $ADDR_NTP1, ADDR_RECORD_OFF+NA_NTP+0(%r12)
@@ -1278,7 +1288,10 @@ driver_stub_start:
     jne .Laddr_fail
     cmpq $4, ADDR_BUF+NA_GENERATION(%r14)
     jne .Laddr_fail
-    cmpb $0, ADDR_BUF+NA_TAIL(%r14)
+    cmpb $1, ADDR_BUF+NA_DNS6_COUNT(%r14)
+    jne .Laddr_fail
+    movabsq $ADDR_ADDRESS6_HI, %rax
+    cmpq %rax, ADDR_BUF+NA_ADDRESS6(%r14)
     jne .Laddr_fail
     movl $11, %r15d                      # 11: not the caller's memory
     movl $SYS_NET_ADDR, %eax
