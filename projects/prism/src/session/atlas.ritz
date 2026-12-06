@@ -2,17 +2,16 @@
 #
 # The baked face packs two coverage levels per byte, so decoding it per
 # screen pixel costs a function call and two divisions per pixel. The atlas
-# expands each (face, codepoint) once to one coverage byte per pixel, and a
+# expands each (face, glyph) once to one coverage byte per pixel, and a
 # strip precomposes the ink over its background so the paint loop only copies
-# pixels.
+# pixels. A glyph's pixels are added when it is first drawn, so the atlas
+# holds what the screen has shown rather than every glyph the face bakes.
 
-import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap, vec_zeroed }
+import ritzlib.option { Option }
 
 import backend.scanout { Scanout }
-import term.font { Face, FONT_FIRST, FONT_LAST }
-
-# One expansion per codepoint the baked table holds.
-const GLYPH_COUNT: i64 = (FONT_LAST - FONT_FIRST + 1) as i64
+import term.font { Face, GLYPH_COUNT, glyph_index }
 
 # How a strip's pixels are composed, which fixes what a pixel means.
 pub enum Theme
@@ -57,13 +56,13 @@ pub fn compose_alpha(bg: u32, fg: u32, coverage: u8) -> u32
     let b: u32 = div255((fg & 0xFF) * w + (bg & 0xFF) * iw)
     (a << 24) | (r << 16) | (g << 8) | b
 
-# One face's expanded coverage: every cell pixel of every glyph it holds.
+# One face's expanded coverage: every cell pixel of each glyph drawn so far.
 struct FaceAtlas
     face: Face
     width: i64
     height: i64
-    ink: Vec<u8>        # width*height*GLYPH_COUNT, one coverage byte per pixel
-    ready: Vec<u8>      # one per codepoint: nonzero once expanded
+    ink: Vec<u8>        # width*height per expanded glyph, one byte per pixel
+    slots: Vec<Option<i64>>     # per glyph: its offset in `ink` once expanded
     expansions: i64
 
 impl FaceAtlas
@@ -74,36 +73,41 @@ impl FaceAtlas
             face: face,
             width: w,
             height: h,
-            ink: vec_zeroed<u8>(w * h * GLYPH_COUNT),
-            ready: vec_zeroed<u8>(GLYPH_COUNT),
+            ink: vec_new<u8>(),
+            slots: unexpanded_slots(),
             expansions: 0,
         }
 
-    fn is_ready(self: @FaceAtlas, c: u8) -> bool
-        if c < FONT_FIRST or c > FONT_LAST
-            return false
-        self.ready.get((c - FONT_FIRST) as i64) != 0
+    fn is_ready(self: @FaceAtlas, c: u32) -> bool
+        self.slots.get(glyph_index(c)).is_some()
 
-    fn coverage(self: @&FaceAtlas, c: u8, x: i64, y: i64) -> u8
+    fn coverage(self: @&FaceAtlas, c: u32, x: i64, y: i64) -> u8
         if x < 0 or y < 0 or x >= self.width or y >= self.height
             return 0
-        if c < FONT_FIRST or c > FONT_LAST
-            return 0
-        self.expand(c)
-        let gi: i64 = (c - FONT_FIRST) as i64
-        self.ink.get(gi * self.width * self.height + y * self.width + x)
+        let base: i64 = self.expand(c)
+        self.ink.get(base + y * self.width + x)
 
-    # Expand `c`'s baked coverage to one byte per pixel, once.
-    fn expand(self: @&FaceAtlas, c: u8)
-        let gi: i64 = (c - FONT_FIRST) as i64
-        if self.ready.get(gi) != 0
-            return
-        let base: i64 = gi * self.width * self.height
+    # The offset of `c`'s glyph in `ink`, expanding its baked coverage to one
+    # byte per pixel the first time it is asked for.
+    fn expand(self: @&FaceAtlas, c: u32) -> i64
+        let gi: i64 = glyph_index(c)
+        match self.slots.get(gi)
+            Some(known) => return known
+            None => pass
+        let base: i64 = self.ink.len()
         for y in 0..self.height
             for x in 0..self.width
-                self.ink.set(base + y * self.width + x, self.face.coverage(c, x, y))
-        self.ready.set(gi, 1)
+                self.ink.push(self.face.coverage(c, x, y))
+        self.slots.set(gi, Some(base))
         self.expansions += 1
+        base
+
+# One slot per baked glyph, none expanded.
+fn unexpanded_slots() -> Vec<Option<i64>>
+    var slots: Vec<Option<i64>> = vec_with_cap<Option<i64>>(GLYPH_COUNT)
+    for _i in 0..GLYPH_COUNT
+        slots.push(None)
+    slots
 
 # Coverage per (face, codepoint), expanded on first use.
 pub struct GlyphAtlas
@@ -117,15 +121,15 @@ impl GlyphAtlas
             large: FaceAtlas.new(Face.Large),
         }
 
-    # How much of cell pixel (x, y) of `c` is ink, 0..255; zero outside the
-    # cell or the face's codepoint range.
-    pub fn coverage(self: @&GlyphAtlas, face: Face, c: u8, x: i64, y: i64) -> u8
+    # How much of cell pixel (x, y) of codepoint `c` is ink, 0..255; zero
+    # outside the cell. A codepoint the face does not bake is its U+FFFD.
+    pub fn coverage(self: @&GlyphAtlas, face: Face, c: u32, x: i64, y: i64) -> u8
         match face
             Face.Small => self.small.coverage(c, x, y)
             Face.Large => self.large.coverage(c, x, y)
 
-    # Whether glyph `c` of `face` has been expanded yet.
-    pub fn is_ready(self: @GlyphAtlas, face: Face, c: u8) -> bool
+    # Whether codepoint `c`'s glyph in `face` has been expanded yet.
+    pub fn is_ready(self: @GlyphAtlas, face: Face, c: u32) -> bool
         match face
             Face.Small => self.small.is_ready(c)
             Face.Large => self.large.is_ready(c)
@@ -140,7 +144,7 @@ impl GlyphAtlas
 # in the strip, and the colour its ink is drawn in.
 pub struct GlyphInk
     face: Face
-    c: u8
+    c: u32
     x: i64
     y: i64
     fg: u32

@@ -379,8 +379,20 @@ def keylag_verdict(tag: str, lags_ms: list[float], budget_ms: float) -> tuple[bo
                   f"budget {budget_ms:.0f} ms (keys: {shown} ms)")
 
 
+def baked_codepoints(src_text: str) -> list[int]:
+    """The codepoint of each baked glyph, in table order: mono.ritz's
+    GLYPH_RANGES, then U+FFFD."""
+    ranges = re.findall(
+        r"GlyphRange \{ first: (0x[0-9A-Fa-f]+), last: (0x[0-9A-Fa-f]+) \}", src_text
+    )
+    if not ranges:
+        raise ValueError("mono.ritz: no GlyphRange entries")
+    codes = [cp for lo, hi in ranges for cp in range(int(lo, 16), int(hi, 16) + 1)]
+    return codes + [0xFFFD]
+
+
 def load_face(
-    size: str, first: int, data: str, data_src: Path
+    size: str, codes: list[int], data: str, data_src: Path
 ) -> tuple[int, int, dict[int, str]]:
     """(cell width, cell height, glyph point mask -> character) of a face.
 
@@ -403,13 +415,15 @@ def load_face(
     cell = width * height
     if len(coverage) < cell:
         raise ValueError(f"{data_src}: {len(coverage)} pixels, less than one cell")
+    if len(coverage) // cell != len(codes):
+        raise ValueError(f"{data_src}: {len(coverage) // cell} glyphs, mono.ritz names {len(codes)}")
     glyphs: dict[int, str] = {}
     for i in range(len(coverage) // cell):
         mask = 0
         for p, level in enumerate(coverage[i * cell : (i + 1) * cell]):
             if level > 7:
                 mask |= 1 << p
-        glyphs.setdefault(mask, chr(first + i))
+        glyphs.setdefault(mask, chr(codes[i]))
     return width, height, glyphs
 
 
@@ -418,14 +432,14 @@ def load_faces(
 ) -> tuple[int, dict[str, tuple[int, int, dict[int, str]]]]:
     """(width the large face starts above, each baked face).
 
-    The face metrics and glyph range are in `src`; the coverage tables are in
+    The face metrics and glyph ranges are in `src`; the coverage tables are in
     `data_src`; both are read so the decoder cannot drift from the painter.
     """
     text = src.read_text()
     large_at = int(re.search(r"pub const LARGE_AT: i64 = (\d+)", text).group(1))
-    first = int(re.search(r"pub const FONT_FIRST: u8 = (\d+)", text).group(1))
+    codes = baked_codepoints(text)
     data = data_src.read_text()
-    faces = {size: load_face(size, first, data, data_src) for size in ("SMALL", "LARGE")}
+    faces = {size: load_face(size, codes, data, data_src) for size in ("SMALL", "LARGE")}
     return large_at, faces
 
 
