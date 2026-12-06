@@ -26,6 +26,12 @@
 # localhost` asks slirp's own forwarder; its answer is logged but not
 # required (it needs the host's resolver).
 #
+# slirp runs with ipv6=on, and when the host has IPv6 loopback the fixture
+# also answers UDP on [::1]:PORT, which the guest reaches at fec0::2. The
+# guest then runs `dig @fec0::2 -p PORT example.test AAAA` and must get
+# 2001:db8::5eed over IPv6; slirp's IPv6 forwarder fec0::3 is asked too,
+# logged and not required.
+#
 # A last boot puts the guest on fakelan (projects/fakelan), a hermetic LAN
 # over QEMU's dgram netdev whose DHCP lease names DNS server 10.0.2.3, and
 # runs `dig example.test` and `dig +short example.test` with no @server:
@@ -133,8 +139,14 @@ run_nic() {
     fixture_start "$fixture_log" || { echo "FAIL ($name): the DNS fixture did not start"; return 1; }
     local fixture=$FIXTURE_PID port=$FIXTURE_PORT
 
+    # The fixture answers on [::1] too when the host has IPv6 loopback; the
+    # guest then also asks it over IPv6, at slirp's fec0::2.
+    local v6=0
+    grep -aqF "fixture: also on [::1]:$port over UDP" "$fixture_log" && v6=1
+    [ "$v6" -eq 1 ] || echo "INFO ($name): the host has no IPv6 loopback; dig over IPv6 is not asked"
+
     echo "=== Boot ($name): /bin/dig against the fixture on 127.0.0.1:$port"
-    timeout "$TIMEOUT" python3 "$SCRIPT_DIR/dig_session.py" \
+    DIG_V6_FIXTURE=$v6 timeout "$TIMEOUT" python3 "$SCRIPT_DIR/dig_session.py" \
         "$serial" "$TIMEOUT" "$port" -- \
         qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" \
         -smp 4 -m 2G \
@@ -145,7 +157,7 @@ run_nic() {
         -device virtio-blk-pci,drive=initramfs,disable-legacy=on \
         -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs" \
         -device "$nic_dev" \
-        -netdev "user,id=net0"
+        -netdev "user,id=net0,ipv6=on"
     local drc=$?
     kill "$fixture" 2>/dev/null
     wait "$fixture" 2>/dev/null
@@ -164,6 +176,10 @@ run_nic() {
                 "tcp query example.test type 1 -> A"; do
         grep -aqF "$want" "$fixture_log" || { echo "FAIL ($name): fixture saw no '$want'"; ok=0; }
     done
+    if [ "$v6" -eq 1 ]; then
+        grep -aqF "example.test type 28 -> AAAA" "$fixture_log" \
+            || { echo "FAIL ($name): fixture saw no AAAA query over IPv6"; ok=0; }
+    fi
     if [ "$ok" -eq 0 ]; then
         echo "--- serial (tail, $name) ---"
         tail -n 100 "$serial" 2>/dev/null
@@ -171,7 +187,7 @@ run_nic() {
         cat "$fixture_log" 2>/dev/null
         return 1
     fi
-    echo "PASS ($name): dig A/MX/PTR/+short/NXDOMAIN/TC/TCP through slirp"
+    echo "PASS ($name): dig A/MX/PTR/+short/NXDOMAIN/TC/TCP through slirp, AAAA over IPv6 when the host has it"
     return 0
 }
 

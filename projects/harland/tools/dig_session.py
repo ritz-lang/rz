@@ -19,6 +19,15 @@ and names the hermetic fixture as its @server:
   dig @10.0.2.2 -p DNS_PORT +ignore big.example.test A  the tc flag, no retry, exit 0
   dig @10.0.2.2 -p DNS_PORT +tcp example.test A         93.184.216.34, (TCP)
 
+With DIG_V6_FIXTURE=1 in the environment (the fixture also answers UDP on
+the host's [::1]), the guest asks over IPv6 too; slirp maps its fec0::2 to
+the host's loopback, as it maps 10.0.2.2:
+
+  dig @fec0::2 -p DNS_PORT example.test AAAA   AAAA 2001:db8::5eed, exit 0
+
+and slirp's IPv6 forwarder fec0::3 is asked for `localhost` AAAA, logged
+but not required.
+
 A truncated answer exits 0 and shows only in its `tc` flag, as with BIND's
 dig.  Slirp maps the guest's 10.0.2.2 to the host's loopback, so the Ritz
 fixture (projects/dns's `fixture`) can listen on 127.0.0.1:DNS_PORT with no
@@ -113,15 +122,34 @@ def fixture_checks(run, con: Console, dns_port: int, timeout: float) -> None:
                     and _has(ls, "(TCP)")
                     and _last(ls, "0")))
 
-    # Optional: slirp's own forwarder. It needs the host's resolver,
-    # so its answer is logged, never required.
-    con.type_line("dig @10.0.2.3 +timeout=2 +tries=1 localhost A ; echo $?")
+    if os.environ.get("DIG_V6_FIXTURE") == "1":
+        run(f"dig @fec0::2 -p {dns_port} example.test AAAA ; echo $?",
+            "dig AAAA over IPv6: fec0::2 (the host's ::1) answers 2001:db8::5eed",
+            lambda ls: (_has(ls, "status: NOERROR")
+                        and _has(ls, "ANSWER SECTION")
+                        and _has(ls, "AAAA")
+                        and _has(ls, "2001:db8::5eed")
+                        and _last(ls, "0")))
+    else:
+        print("INFO: the fixture has no [::1] carrier; dig over IPv6 not asked")
+
+    # Optional: slirp's own forwarders. They need the host's resolver,
+    # so their answers are logged, never required.
+    _info(con, timeout, "dig @10.0.2.3 +timeout=2 +tries=1 localhost A",
+          "slirp 10.0.2.3 localhost A")
+    _info(con, timeout, "dig @fec0::3 +timeout=2 +tries=1 localhost AAAA",
+          "slirp fec0::3 localhost AAAA")
+
+
+def _info(con: Console, timeout: float, command: str, what: str) -> None:
+    """Run `command` and log its last lines; nothing is required of it."""
+    con.type_line(f"{command} ; echo $?")
     out = con.expect(PROMPT, timeout)
     if out is None:
-        print("INFO: slirp 10.0.2.3 check got no prompt; not required")
+        print(f"INFO: {what} check got no prompt; not required")
     else:
         lines = _listing(_lines(out[: -len(PROMPT)]))
-        print(f"INFO: slirp 10.0.2.3 localhost A -> {lines[-6:]!r}")
+        print(f"INFO: {what} -> {lines[-6:]!r}")
 
 
 def lease_checks(run) -> None:
