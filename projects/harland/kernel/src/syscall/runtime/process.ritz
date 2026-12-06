@@ -56,8 +56,10 @@ import proc.table {
     proc_block, proc_exit_current, proc_child_status, proc_wait,
     proc_mark_exit, proc_reap_status_current, proc_runnable_on,
     proc_set_home, proc_slot_of, proc_state, proc_set_name, PROC_NEW,
-    PROC_BSP_CPU, MarkError, proc_reap_pending
+    PROC_BSP_CPU, MarkError, proc_reap_pending, proc_runnable_homed
 }
+import proc.place { CpuLoad, place_pick, place_is_reserved }
+import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_map_started }
 import ritzlib.result { Result }
 import proc.sched { sched_start, sched_yield, sched_block, sched_exit, sched_prepare_user, sched_user_entry, sched_report, sched_forward }
 import arch.x86_64.simd { simd_reset_slot }
@@ -344,6 +346,27 @@ fn spawn_process(path_view: StrView, argc: i32, argv_bytes: i64, inherit_caps: b
         proc_start(slot)
     return child_pid as i64
 
+# The home of a child the running process spawns (SMP_USER.md §5): the
+# started CPU with the fewest runnable processes homed there
+# (proc/place.ritz). A caller that sleeps until the child exits
+# (`caller_waits`) leaves its CPU to it, so it is not counted. The counts
+# are a snapshot: other CPUs block and wake their processes meanwhile, and
+# a stale count only places one process less evenly.
+fn spawn_home(caller_waits: bool) -> i32
+    var cpus: [64]CpuLoad
+    var n: i32 = num_cpus as i32
+    if n > MAX_CPUS
+        n = MAX_CPUS
+    let skip: i32 = if caller_waits then proc_current_slot() else -1
+    for i in 0..n
+        let started: bool = i == PROC_BSP_CPU or cpu_map_started(i) != 0
+        var runnable: i32 = 0
+        if started
+            runnable = proc_runnable_homed(i, skip)
+        cpus[i] = CpuLoad { started: started, runnable: runnable, reserved: place_is_reserved(i) }
+    let all: Span<CpuLoad> = @cpus
+    place_pick(all.slice(0, n as i64))
+
 # Start the program at `path`, an ELF the kernel chose (RING1_DRIVER.md
 # section 9 step 2: /bin/netd, AGAST #4735, #4875), as a child of the running
 # process: no arguments, and no capabilities, since what a kernel-spawned
@@ -487,7 +510,9 @@ fn wait_for_child(pid: u64, code: *i64) -> i32
 # sys_wait to collect the status; a negative exit code fails the spawn with
 # -1 instead, and the child is reaped here since no wait will come.
 fn spawn_and_block(path: StrView, argc: i32, argv_bytes: i64) -> i64
-    let pid: i64 = spawn_process(path, argc, argv_bytes, true, PROC_BSP_CPU, true, Some(spawn_stdio_inherit()), spawn_caps_empty())
+    let pid: i64 = spawn_process(
+        path, argc, argv_bytes, true, spawn_home(true), true,
+        Some(spawn_stdio_inherit()), spawn_caps_empty())
     if pid <= 0
         return pid
     var code: i64 = 0
@@ -841,7 +866,7 @@ fn spawn_bg_from_user(rdi: u64, rsi: u64, rdx: u64, stdio: Option<SpawnStdio>, c
             return argv_bytes
     return spawn_process(
         strview_from_ptr(rdi as *u8, path_result), argc, argv_bytes, true,
-        PROC_BSP_CPU, start, stdio, caps)
+        spawn_home(false), start, stdio, caps)
 
 # spawn_io(path, argv, argc, *SpawnIo): spawn_bg, with the child's fds 0-2
 # from the caller's fds the record's stdio names ({ 0, 1, 2 }: the caller's

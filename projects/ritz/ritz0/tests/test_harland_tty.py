@@ -41,6 +41,9 @@ pub fn cpu_index() -> i32
 
 pub fn cpu_kick_if_idle(cpu: i32)
     return
+
+pub fn cpu_kick(cpu: i32)
+    return
 """
 
 RITZ0_DIR = Path(__file__).resolve().parents[1]
@@ -616,6 +619,10 @@ fn main() -> i32
     spawn()
     if not tty_fg_is_current()
         return 9
+    # A named foreground's Ctrl-C marks each of its processes, wherever
+    # they run: pid 5 and its child.
+    if not tty_fg_named() or tty_fg_mark_exit(130) != 2
+        return 16
     exit_to(0, five)
     exit_to(0, rzsh)
     if tty_fg_is_current()
@@ -626,6 +633,9 @@ fn main() -> i32
     # TTY_FG_NONE: the running process again; anything else is EINVAL.
     if not ok(tty_fg_set(TTY_FG_NONE, 0)) or not tty_fg_is_current()
         return 12
+    # No foreground named: nothing to mark.
+    if tty_fg_named() or tty_fg_mark_exit(130) != 0
+        return 17
     if not inval(tty_fg_set(3, 0)) or not inval(tty_fg_set(TTY_FG_PID, 0))
         return 13
     if not tty_fg_is_current()
@@ -647,7 +657,9 @@ FG_CLAIMS = {1: "nothing running: no foreground", 2: "init alone: no foreground"
              8: "a pid: that process is", 9: "a pid: its child is",
              10: "a pid: its parent is not", 11: "a dead pid matches nothing",
              12: "TTY_FG_NONE: the running process again", 13: "a bad mode or pid 0 is EINVAL, and changes nothing",
-             14: "init is never the foreground by pid", 15: "init is never the foreground"}
+             14: "init is never the foreground by pid", 15: "init is never the foreground",
+             16: "a named foreground's Ctrl-C marks each of its processes",
+             17: "with no foreground named, a Ctrl-C marks nothing"}
 
 
 @pytest.mark.integration

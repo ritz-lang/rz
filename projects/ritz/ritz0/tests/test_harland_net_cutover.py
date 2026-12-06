@@ -241,7 +241,9 @@ def test_a_kernel_spawned_program_inherits_no_capabilities():
     assert "errno_result(spawn_process(path, 0, 0, false, PROC_BSP_CPU, false, None, spawn_caps_empty()))" in held
     assert "spawn_child_begin(parent_pid, inherit_caps, stdio, caps)" in _fn_body(_code(PROCESS), "spawn_process")
     # sys_spawn's children still inherit (with an empty seed list)
-    assert "spawn_process(path, argc, argv_bytes, true, PROC_BSP_CPU, true, Some(spawn_stdio_inherit()), spawn_caps_empty())" in _fn_body(_code(PROCESS), "spawn_and_block")
+    blocking = " ".join(_fn_body(_code(PROCESS), "spawn_and_block").split())
+    assert ("spawn_process( path, argc, argv_bytes, true, spawn_home(true), true, "
+            "Some(spawn_stdio_inherit()), spawn_caps_empty())") in blocking
 
 
 @pytest.mark.unit

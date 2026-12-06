@@ -33,8 +33,11 @@
 # foreground (tty/fg.ritz, #4276: set by the shell, as tcsetpgrp does). With
 # preemption (#3629) the running Proc is whichever process holds the CPU when
 # the Ctrl-C lands. It exits with status 130 (128 + SIGINT, as a shell reports it)
-# and its parent resumes. A Ctrl-C for a process outside the foreground
-# (init always; rzsh between its tty_setattr and spawn) only drops the line.
+# and its parent resumes. A Ctrl-C that lands outside a named foreground
+# marks the foreground's processes to exit instead (tty_fg_mark_exit): one
+# homed on another CPU, or asleep, is not the process this CPU interrupted.
+# With no foreground named, one for a process outside it (init always)
+# only drops the line.
 # The kill happens
 #   * in the IRQ 4 handler, when the interrupt came from a process (any
 #     non-zero CPL: a program computing in a loop), after its EOI;
@@ -47,7 +50,7 @@ import serial { serial_data_available, serial_read_byte_nonblock, serial_out_byt
 import drivers.display.fbcon { fbcon_write }
 import drivers.virtio.input { virtio_input_discard }
 import ritzlib.strview { StrView }
-import tty.fg { tty_fg_is_current }
+import tty.fg { tty_fg_is_current, tty_fg_named, tty_fg_mark_exit }
 import tty.restore { tty_restore_set_attrs, tty_restore_set_fg, tty_restore_set_attach }
 import ritzlib.option
 import ritzlib.result { Result }
@@ -115,7 +118,11 @@ pub fn tty_console_input(bytes: StrView, from_user: bool) -> bool
     proc_wake(BLOCK_TTY)
     waitset_console_ready()
     waitset_input_changed()
-    from_user and tty_console_intr_due()
+    # A named foreground's Ctrl-C is settled here even from the kernel or
+    # the idle loop: its process may run on another CPU, where nothing of
+    # this one would ever see the Ctrl-C.
+    let due: bool = (from_user or tty_fg_named()) and tty_console_intr_due()
+    from_user and due
 
 var g_console_rx: [64]u8
 
@@ -143,12 +150,14 @@ fn tty_console_pull(from_user: bool) -> bool
     kill
 
 # A Ctrl-C is waiting and the running process is in the foreground to take
-# it. A Ctrl-C for anyone else is dropped here (the line already was).
+# it. Otherwise the Ctrl-C is taken here (the line already was) and a named
+# foreground's processes are marked to exit, wherever they run.
 fn tty_console_intr_due() -> bool
     if not g_ldisc.intr_pending()
         return false
     if not tty_fg_is_current()
         g_ldisc.take_intr()
+        tty_fg_mark_exit(TTY_INTR_STATUS)
         return false
     true
 
@@ -188,7 +197,12 @@ pub fn tty_console_read(buf: *u8, count: i64) -> i64
         if tty_console_intr_due()
             enable_interrupts()
             tty_console_kill_foreground()
-        if g_ldisc.readable()
+        if proc_reap_pending(proc_current())
+            # Marked to exit (a Ctrl-C for its foreground): the return to
+            # user exits, so nothing is read.
+            n = 0
+            enable_interrupts()
+        else if g_ldisc.readable()
             n = g_ldisc.read(buf, count)
             enable_interrupts()
         else

@@ -1,0 +1,130 @@
+# spread_test: user processes spread over the CPUs (docs/SMP_USER.md §5)
+#
+# Spawns SPINNERS copies of /test/spin, which compute forever without a
+# syscall, and watches /sys/proc/<pid>/cpu (the APIC ID of the CPU each last
+# ran on) until every started CPU has run one. The kernel homes each new
+# process on the CPU with the fewest runnable processes, so six loops on
+# four CPUs must reach all four; with every spawn on the BSP they all read
+# its ID. Then each loop is killed, a kill that must reach a CPU running it
+# with no tick, and collected with 137.
+#
+# Prints "[spread_test] PASS: N loops on M CPUs" and exits 0, or a FAIL
+# line and the failing step's code. One CPU passes trivially.
+
+import ritzlib.command { Command, Child, command }
+import ritzlib.fd { Pipe, pipe }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.errno { Errno }
+import ritzlib.strview { StrView }
+import ritzlib.string { String, string_new }
+import ritzlib.timer { now_nanos }
+import ritzlib.time { sleep_ms }
+import ritzlib.option
+import ritzlib.result
+
+const SPINNERS: i64 = 6
+# The kernel's MAX_CPUS (harland arch/x86_64/cpu_map.ritz): a larger count
+# is not a CPU count.
+const MAX_CPUS: i64 = 64
+const NS_PER_MS: i64 = 1000000
+# How long the loops have to show up on every CPU.
+const SPREAD_DEADLINE_MS: i64 = 5000
+const POLL_MS: i64 = 10
+# What wait() reports for a process the kernel killed.
+const KILLED_STATUS: i32 = 137
+
+fn fail(step: i32, what: StrView) -> i32
+    print("[spread_test] FAIL: {what}\n")
+    step
+
+# The number in /sys file `path`, or None if it is missing or not a number.
+fn read_number(path: StrView) -> Option<i64>
+    match read_file(path)
+        Ok(s) => s.as_view().trim().parse_i64()
+        Err(_) => None
+
+# /sys/<dir>/<n>/<field>.
+fn sys_file(dir: StrView, n: i64, field: StrView) -> String
+    var s: String = string_new()
+    s.push_str("/sys/")
+    s.push_str(dir)
+    s.push('/')
+    s.push_i64(n)
+    s.push('/')
+    s.push_str(field)
+    s
+
+# The APIC IDs of the CPUs that run processes: the BSP (index 0) and every
+# AP that started.
+fn started_cpus(ids: @&Vec<i64>) -> bool
+    let count: i64 = match read_number("/sys/cpu/count")
+        Some(n) => n
+        None => return false
+    if count < 1 or count > MAX_CPUS
+        return false
+    for i in 0..count
+        let started: Option<i64> = read_number(sys_file("cpu", i, "started").as_view())
+        if i == 0 or started.unwrap_or(0) != 0
+            match read_number(sys_file("cpu", i, "apic_id").as_view())
+                Some(id) => ids.push(id)
+                None => return false
+    true
+
+# Every ID in `want` is the CPU some loop in `kids` last ran on.
+fn covered(want: @Vec<i64>, kids: @Vec<Child>) -> bool
+    for w in 0..want.len()
+        var seen: bool = false
+        for k in 0..kids.len()
+            let path: String = sys_file("proc", kids.get(k).pid() as i64, "cpu")
+            if read_number(path.as_view()).unwrap_or(-1) == want.get(w)
+                seen = true
+        if not seen
+            return false
+    true
+
+# Kill and collect every loop: 0, or the step that failed.
+fn stop_all(kids: @&Vec<Child>) -> i32
+    var bad: i32 = 0
+    while kids.len() > 0
+        var c: Child = kids.pop()
+        match c.kill()
+            Ok(_) => pass
+            Err(_) => bad = fail(40, "kill of a running loop")
+        match c.wait()
+            Ok(code) =>
+                if code != KILLED_STATUS
+                    bad = fail(41, "a killed loop's exit was not 137")
+            Err(_) => bad = fail(42, "wait for a killed loop")
+    bad
+
+pub fn main(args: Span<StrView>) -> i32
+    var want: Vec<i64> = vec_new<i64>()
+    if not started_cpus(@&want)
+        return fail(10, "/sys/cpu did not list the started CPUs")
+    # The loops' one line each goes to a pipe, off the console.
+    let out: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) => return fail(20, "pipe()")
+    var kids: Vec<Child> = vec_new<Child>()
+    let spin_args: [1]StrView = ["spin"]
+    for i in 0..SPINNERS
+        var cmd: Command = command("/test/spin", @spin_args)
+        cmd.stdout_to(@out.write)
+        match cmd.spawn()
+            Ok(c) => kids.push(c)
+            Err(_) =>
+                stop_all(@&kids)
+                return fail(21, "spawn /test/spin")
+    let t0: i64 = now_nanos()
+    var spread: bool = covered(@want, @kids)
+    while not spread and now_nanos() - t0 < SPREAD_DEADLINE_MS * NS_PER_MS
+        sleep_ms(POLL_MS)
+        spread = covered(@want, @kids)
+    let stopped: i32 = stop_all(@&kids)
+    if not spread
+        return fail(30, "the loops did not reach every started CPU")
+    if stopped != 0
+        return stopped
+    print("[spread_test] PASS: {SPINNERS} loops on {want.len()} CPUs\n")
+    0
