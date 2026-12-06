@@ -263,7 +263,8 @@ so it must be rebindable and the serial path needs either a prefix key
 | Chord | Action |
 |---|---|
 | **Alt+Enter** | `prism-session` launches a terminal; the pane joins the focused workspace and takes focus |
-| **Alt+Space** | cycle the workspace layout: `vsplit → hsplit → bento → full → vsplit` |
+| **Alt+Space** | cycle the workspace layout: `vsplit → hsplit → bento → full → vsplit`; the new layout's name shows over the tiles for 800 ms |
+| **Alt+\\** | an alias of `Alt+Space`, for a host that keeps `Alt+Space` for its own system menu (Windows) |
 | **Alt+]** | focus the next pane in the workspace's order, wrapping; `Alt+[` the previous. Focus never reorders the panes, in any preset |
 | **Alt+Shift+]** | move the focused pane one place later in the order; `Alt+Shift+[` one place earlier. The focus follows it; the ends do not wrap, and in `bento` the first pane is the master |
 | **Alt+Tab** | an alias of `Alt+]`; `Alt+Shift+Tab` of `Alt+[` |
