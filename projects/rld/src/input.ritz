@@ -106,6 +106,7 @@ pub struct Linker
     members: Vec<Member>
     lazies: Vec<Lazy>
     resolved: i64                   # symbols below this index are resolved
+    gc: bool                        # --gc-sections: drop allocated sections nothing reaches
     # The -T script's text (AGAST #5009). A Script, and a LinkError.Script's
     # token and message, are views into it, so it lives as the files do:
     # until the caller has printed the error.
@@ -126,6 +127,7 @@ pub fn linker_new() -> Linker
         members: vec_new<Member>(),
         lazies: vec_new<Lazy>(),
         resolved: 0,
+        gc: false,
         script: string_new()
     }
 
@@ -199,6 +201,31 @@ fn section_headers(path: StrView, text: StrView) -> Result<Vec<SectionHeader>, L
             return Err(malformed(path, "SHT_REL relocations"))
         headers.push(h)
     Ok(headers)
+
+# Section names a loader runs without a relocation from the entry. A name
+# matches the root, or the root and a further `.` component (`.init.foo`).
+const GC_ROOTS: [7]StrView = [
+    ".init", ".fini", ".init_array", ".fini_array", ".preinit_array",
+    ".ctors", ".dtors",
+]
+
+fn is_gc_root(name: StrView) -> bool
+    for root in GC_ROOTS
+        if name.eq(root)
+            return true
+        if name.starts_with(root) and name.len > root.len and name.get(root.len) == '.'
+            return true
+    false
+
+fn mark_live(sections: @Vec<InSection>, live: @&Vec<i64>, work: @&Vec<i64>, sec: i64)
+    if sec < 0 or sec >= sections.len
+        return
+    if sections.get(sec).discarded
+        return
+    if live.get(sec) != 0
+        return
+    live.set(sec, 1)
+    work.push(sec)
 
 impl Linker
     # Read every input at `paths` in order, objects and archives, and resolve
@@ -537,6 +564,38 @@ impl Linker
         self.globals.insert(name, self.symbols.len - 1)
         self.resolved = self.symbols.len
         self.symbols.len - 1
+
+    # Drop allocated sections, and debug sections, that the entry does not
+    # reach. Init and constructor sections stay: a loader runs them without
+    # a relocation from the entry. `.eh_frame` is not a root.
+    pub fn collect_garbage(self: @&Linker, entry: StrView)
+        var live: Vec<i64> = vec_new<i64>()
+        for _i in 0..self.sections.len
+            live.push(0)
+        var work: Vec<i64> = vec_new<i64>()
+        let start: i64 = self.lookup(entry)
+        if start != UNRESOLVED
+            mark_live(@self.sections, @&live, @&work, self.symbol_section(start))
+        for i in 0..self.sections.len
+            if is_gc_root(self.sections[i].name)
+                mark_live(@self.sections, @&live, @&work, i)
+        # `work` grows as a marked section's relocations name further sections.
+        var w: i64 = 0
+        while w < work.len
+            let sec: i64 = work[w]
+            w += 1
+            for r in 0..self.relocs.len
+                let rel: InReloc = self.relocs[r]
+                if rel.section == sec
+                    let def: i64 = self.definition(rel.symbol)
+                    if def != UNRESOLVED
+                        mark_live(@self.sections, @&live, @&work, self.symbol_section(def))
+        for i in 0..self.sections.len
+            if live[i] == 0
+                var s: InSection = self.sections[i]
+                if not s.discarded and ((s.flags & SHF_ALLOC) != 0 or s.name.starts_with(".debug"))
+                    s.discarded = true
+                    self.sections[i] = s
 
     # Drop the relocations that patch a section the link does not keep, as
     # one a script discards.

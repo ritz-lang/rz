@@ -886,6 +886,15 @@ else
     echo "ok: parity-broken-diff"
 fi
 
+# --- multi-project plan: stage order, the job cap, identical artifacts -----
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "FAIL: plan: python3 not found"; fails=$((fails+1))
+elif python3 "$PWD/test/test_plan.py" "$BIN"; then
+    echo "ok: plan"
+else
+    echo "FAIL: plan"; fails=$((fails+1))
+fi
+
 # --- dependency / namespace / child-env reference (AGAST #5104) ------------
 # test/test_deps_env_corpus.ritz holds the Ritz resolver to the checked-in
 # Python reference; this keeps the reference in step with the tree, so a

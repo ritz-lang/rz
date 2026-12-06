@@ -277,7 +277,8 @@ HOSTED_TRIPLE = "x86_64-unknown-linux-gnu"
 # The per-module object compile. Part of every artifact-store key
 # (`cas_module_key`), so changing it can never return an object built with the
 # old flags.
-OBJ_CLANG_FLAGS = ["-c", f"--target={HOSTED_TRIPLE}", "-O2", "-fPIC", *FREESTANDING_FLAGS]
+OBJ_CLANG_FLAGS = ["-c", f"--target={HOSTED_TRIPLE}", "-O2", "-fPIC", *FREESTANDING_FLAGS,
+                   "-ffunction-sections", "-fdata-sections"]
 
 
 def _run_bounded(cmd: List[str], timeout: int, mem_mb: int) -> Tuple[Optional[int], str, str]:
@@ -1670,7 +1671,9 @@ def link_hosted(bin_path: Path, runtime_obj: Path, link_files: list[Path],
     options. A non-empty `shared_libs` cannot go through rld (it records no
     DT_NEEDED): clang or gcc links `-no-pie -nostdlib` plus `-l` for each
     name and the system dynamic linker. The runtime object is not PIC, so
-    the binary is not PIE. False once a failure has been reported."""
+    the binary is not PIE. False once a failure has been reported.
+    The caller prints the `link <name>` stage; `bin_path` is the private
+    output, whose file name is not the target's."""
     print(f"  ⚡ Linking {len(link_files)} object files...")
     if os.environ.get("RITZ_DEBUG"):
         for lf in link_files:
@@ -1682,7 +1685,8 @@ def link_hosted(bin_path: Path, runtime_obj: Path, link_files: list[Path],
     if producer == "rld" and not libs:
         # -march, -O, -g and -flto do not change the file a link of plain
         # ELF objects writes (razm/DESIGN.md "Outputs"): rld takes none.
-        return rld_link(["--hosted"], bin_path, [runtime_obj, *link_files, *archives])
+        return rld_link(["--hosted", "--gc-sections"], bin_path,
+                        [runtime_obj, *link_files, *archives])
     # Try clang first, fall back to gcc
     if shutil.which("clang"):
         linker_name = "clang"
@@ -1925,6 +1929,7 @@ def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources:
     # binary/manifest pair consistent.
     if on_rebuild is not None:
         on_rebuild()
+    print(f"  compile {name}")
 
     # Use build/ directory for artifacts if keeping them, otherwise temp
     if keep_artifacts:
@@ -1951,6 +1956,7 @@ def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources:
         # Link to a private name, then publish it with its own hash (#1499).
         linked = private_output_path(bin_path)
         try:
+            print(f"  link {name}")
             if not link_hosted(linked, runtime_obj, link_files, profile,
                                archives=packages_plan.archives(),
                                shared_libs=shared_libs):
@@ -2079,6 +2085,7 @@ def compile_library(lib: LibraryConfig, out_dir: Path, *, keep_artifacts: bool =
 
     if on_rebuild is not None:
         on_rebuild()
+    print(f"  compile lib{lib.name}")
 
     artifact_dir = ROOT / "build" if keep_artifacts else scratch_dir(cache)
     artifact_dir.mkdir(exist_ok=True)
@@ -2275,6 +2282,7 @@ def assemble_objects(asm_files: list[Path], pkg_dir: Path,
             print(f"  ⚠ Skipping {asm_file.name}: missing {missing}")
             continue
 
+        print(f"  assemble {asm_file.name}")
         obj_path = artifact_dir / f"{asm_file.stem}.o"
         # Run from pkg_dir so .incbin relative paths work
         as_cmd = [assembler, "--64", "-o", str(obj_path), str(asm_file)]
@@ -2468,6 +2476,7 @@ def _link_freestanding(bin_config: BinaryConfig, bin_path: Path, is_uefi: bool,
     """Link to a private name, then publish it with its provenance (#1499).
     lld-link takes `archives` as inputs: it pulls members by symbol with
     no group needed."""
+    print(f"  link {bin_config.name}")
     print(f"  ⚡ Linking {len(object_files)} object files...")
     linked = private_output_path(bin_path)
     try:
@@ -2603,6 +2612,7 @@ def compile_freestanding_binary(
 
     if on_rebuild is not None:
         on_rebuild()
+    print(f"  compile {bin_config.name}")
 
     if keep_artifacts:
         artifact_dir = out_dir / "obj"
