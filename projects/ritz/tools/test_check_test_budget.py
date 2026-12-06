@@ -166,7 +166,9 @@ def test_real_budget_file_loads_and_every_override_names_a_ticket():
 # after-run found in a scheduling meta-test is fixed).
 # 2026-11-30: 26,801 collected on train tip 15765fbb7e9e (main d2bfc2b04479 +
 # #5077/#5071/#5065/#5057/#5048/#5099); Aaron raised the cap to 27,500.
-COLLECTED_AT_LAST_CAP = 26_801
+# 2026-12-06: 27,546 collected on the single train tip de593eaab5ef; Aaron
+# raised the cap to 30,000, so the headroom guard allows up to ~9%.
+COLLECTED_AT_LAST_CAP = 27_546
 
 
 # Reference-host CPU-s the cap is set from.  The cap is in normalised CPU-s
@@ -188,12 +190,12 @@ MEASURED_HOT_FILE_CPU_S = 98.6
 
 @pytest.mark.unit
 def test_real_test_cap_sits_just_above_the_collected_count():
-    """The cap is the count plus #3453's ~5% headroom (41,000 over 39,126).
+    """The cap is the count plus at most ~9% headroom (30,000 over 27,546).
     A cap left far above the count lets the suite grow back unnoticed,
     and that growth is what the cap is meant to stop."""
     cap = ctb.load_budget(ctb.DEFAULT_BUDGET)["suite"]["tests"]
-    assert COLLECTED_AT_LAST_CAP < cap <= COLLECTED_AT_LAST_CAP * 1.06, (
-        f"[suite] tests = {cap}: set it to the collected count plus ~5%")
+    assert COLLECTED_AT_LAST_CAP < cap <= COLLECTED_AT_LAST_CAP * 1.09, (
+        f"[suite] tests = {cap}: set it to the collected count plus at most ~9%")
 
 
 @pytest.mark.unit
