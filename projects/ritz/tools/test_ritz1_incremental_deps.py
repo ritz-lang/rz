@@ -344,6 +344,108 @@ def test_a_failed_link_keeps_the_old_ritz1(tree: Path) -> None:
     assert _link_temps(tree) == []
 
 
+# --- AGAST #5817: two builds of one tree at once both succeed -----------------
+#
+# Two xdist workers each ran `./rz build goliath`, and both rebuilt
+# ritz1_bootstrap in one ritz1/build: each recipe wrote a fixed
+# build/<name>.d.tmp, so one make's `mv` found the file the other had already
+# moved (`mv: cannot stat 'build/tokens_gen.d.tmp'`).  A build holds the build
+# directory's lock, so a second one waits, then finds the tree up to date.
+
+
+def _fresh_tree(tmp_path: Path) -> Path:
+    """A scratch projects/ritz with the fakes and nothing built."""
+    tree = tmp_path / "projects_ritz"
+    tree.mkdir()
+    _copy_sources(ROOT, tree)
+    (tree / "fake_ritz0.py").write_text(FAKE_RITZ0)
+    (tree / "fake_cas_obj.py").write_text(FAKE_CAS_OBJ)
+    (tree / "fake_ritz0.id").write_text("ritz0-v1\n")
+    return tree
+
+
+def _make_args(tree: Path, *extra: str) -> list[str]:
+    return [
+        "make", "-C", str(tree / "ritz1"), "ritz1_bootstrap",
+        f"RITZ0={sys.executable} {tree / 'fake_ritz0.py'}",
+        f"CAS_OBJ={sys.executable} {tree / 'fake_cas_obj.py'}",
+        f"RITZ0_ID=cat {tree / 'fake_ritz0.id'}",
+        *extra,
+    ]
+
+
+@pytest.mark.integration
+def test_concurrent_builds_in_one_tree_both_succeed(tmp_path: Path) -> None:
+    tree = _fresh_tree(tmp_path)
+    # Each build logs to a file: a pipe left unread while the other build is
+    # waited on fills up and stalls the build writing to it.
+    logs = [tmp_path / f"build{i}.log" for i in range(2)]
+    builds = []
+    for log in logs:
+        with open(log, "w") as out:
+            builds.append(subprocess.Popen(_make_args(tree, "-j4"), stdout=out,
+                                           stderr=subprocess.STDOUT))
+    for b, log in zip(builds, logs):
+        assert b.wait(timeout=300) == 0, log.read_text()
+    assert os.access(tree / "ritz1" / "build" / "ritz1_bootstrap", os.X_OK)
+    # Serialised, not merely lucky: each module was compiled once, by
+    # whichever build held the lock; the other found it up to date.
+    compiled = (tree / "compiled.log").read_text().split()
+    assert len(compiled) == len(set(compiled)), sorted(compiled)
+
+
+def _holding_build_lock(tree: Path):
+    """Open and exclusively lock ritz1/build/.lock, as a running build does."""
+    import fcntl
+
+    build = tree / "ritz1" / "build"
+    build.mkdir(exist_ok=True)
+    fd = os.open(build / ".lock", os.O_RDWR | os.O_CREAT, 0o644)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+@pytest.mark.integration
+def test_a_build_waits_for_the_one_holding_the_lock(tree: Path) -> None:
+    fd = _holding_build_lock(tree)
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            subprocess.run(["make", "-C", str(tree / "ritz1"), "stats"],
+                           capture_output=True, timeout=3)
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.integration
+def test_a_make_under_the_lock_does_not_wait_on_it(tree: Path) -> None:
+    """A recipe that runs make on the build directory it already holds
+    must not deadlock on its own lock."""
+    fd = _holding_build_lock(tree)
+    try:
+        nested = subprocess.run(
+            ["make", "-C", str(tree / "ritz1"), "stats"],
+            capture_output=True, text=True, timeout=30,
+            env={**os.environ,
+                 "RITZ1_LOCKED_BUILD_DIR": str((tree / "ritz1" / "build").resolve())},
+        )
+    finally:
+        os.close(fd)
+    assert nested.returncode == 0, nested.stdout + nested.stderr
+
+
+@pytest.mark.integration
+def test_command_line_variables_reach_the_locked_build(tree: Path) -> None:
+    """The build under the lock sees the caller's overrides (RITZ1_LD here)."""
+    marker = tree / "ld_ran"
+    marking_ld = tree / "marking_ld"
+    marking_ld.write_text(f'#!/bin/sh\ntouch {marker}\nexec ld "$@"\n')
+    marking_ld.chmod(0o755)
+    _make_newer(tree, tree / "ritz1" / "build" / "main.o")
+    proc = _make_proc(tree, f"RITZ1_LD={marking_ld}")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert marker.exists()
+
+
 # AGAST #2241: `build.py build --all` leaves a convenience link at
 # <pkg>/<bin> -> build/debug/<bin> (ritz1_bootstrap/ritz1 among ~60 others). The gate
 # deletes ritz1/build/ but not the ignored link, so it dangles; a copytree that
