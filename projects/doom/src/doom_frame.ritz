@@ -1,0 +1,146 @@
+# doom_frame: DOOM's frame loop with no keyboard, for the in-OS profiler
+# (projects/harland/docs/PROFILING.md).
+#
+# Usage: doom_frame [WAD]
+#
+# Starts a new game on the map and walks it for RUN_MS of wall time on a
+# fixed script of held keys, doing what doom.harland does each frame: one
+# tic, the view drawn at 320 by 200, and the view presented on the frame.
+# The frame is the firmware's, mapped as doom.harland maps it; with none
+# (a boot without a GOP) it is a 1600 by 900 buffer in memory. No sleep
+# between frames: the run is what the CPU can do. It prints the frames, the
+# frames a second and the mean microseconds of each step.
+# projects/doom/tools/profile_doom.sh boots it under /bin/prof.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+
+import prism.backend.gop { FbInfo, GopMode, PixelOrder }
+import prism.backend.harland_fb { fb_info, fb_map }
+
+import lib.input { Held, held_none }
+import lib.letterbox { Letterbox }
+import lib.play { Game, GameKey, Phase, game_from_file }
+
+const VIEW_W: i64 = 320
+const VIEW_H: i64 = 200
+const RUN_MS: i64 = 20000
+const MICROS_PER_SECOND: i64 = 1000000
+const EXIT_FAILED: i32 = 1
+# The output the Prism boots give the VGA device, when there is no GOP.
+const OUTPUT_W: i64 = 1600
+const OUTPUT_H: i64 = 900
+# The walk's period in tics: ahead, then a left turn, then ahead, then a
+# right turn, so the player crosses the start room and looks around it.
+const WALK_TICS: i64 = 105
+const AHEAD_TICS: i64 = 35
+const TURN_TICS: i64 = 17
+
+# Where the frame goes: the mapped firmware frame or a buffer standing in
+# for it.
+struct Frame
+    mode: GopMode
+    pixels: Span<u32>
+    spare: Vec<u32>             # the stand-in's pixels; empty when mapped
+
+# The firmware's frame, mapped as doom.harland maps it, or None when there
+# is no GOP to map.
+fn mapped_frame() -> Option<Frame>
+    let info: FbInfo = match fb_info()
+        Ok(i) => i
+        Err(_) => return None
+    let mode: GopMode = match GopMode.from_info(@info)
+        Ok(m) => m
+        Err(_) => return None
+    let mapped: Span<u32> = match fb_map(@mode)
+        Ok(pixels) => pixels
+        Err(_) => return None
+    if mapped.len < mode.pixels()
+        return None
+    Some(Frame { mode: mode, pixels: mapped, spare: vec_zeroed<u32>(0) })
+
+# A 1600 by 900 buffer in memory, for a boot with no GOP.
+fn stand_in_frame() -> Frame
+    var spare: Vec<u32> = vec_zeroed<u32>(OUTPUT_W * OUTPUT_H)
+    let mode: GopMode = GopMode {
+        width: OUTPUT_W,
+        height: OUTPUT_H,
+        stride: OUTPUT_W,
+        order: PixelOrder.Bgrx,
+    }
+    Frame { mode: mode, pixels: span_from_vec<u32>(@spare), spare: spare }
+
+# The keys held on tic `n` of the walk.
+fn walk_keys(n: i64) -> Held
+    var held: Held = held_none()
+    let at: i64 = n % WALK_TICS
+    held.up = at < AHEAD_TICS or (at >= AHEAD_TICS + TURN_TICS and at < 2 * AHEAD_TICS + TURN_TICS)
+    held.left = at >= AHEAD_TICS and at < AHEAD_TICS + TURN_TICS
+    held.right = at >= 2 * AHEAD_TICS + TURN_TICS
+    held
+
+# Microseconds each step of the frame took, summed over the run.
+struct Split
+    frames: i64
+    tic: i64
+    draw: i64
+    present: i64
+    wall: i64
+
+fn run(game: @&Game, frame: @Frame, screen: @&Letterbox) -> Split
+    var color: Vec<u8> = vec_zeroed<u8>(VIEW_W * VIEW_H * 4)
+    let view: Span<u8> = span_from_vec<u8>(@color)
+    var split: Split = Split { frames: 0, tic: 0, draw: 0, present: 0, wall: 0 }
+    let start: Instant = Instant.now()
+    while split.frames == 0 or start.elapsed().as_millis() < RUN_MS
+        let ticked: Instant = Instant.now()
+        game.tic(walk_keys(split.frames))
+        let drawn: Instant = Instant.now()
+        split.tic += ticked.elapsed().as_micros()
+        let drew: bool = game.draw(view, VIEW_W, VIEW_H)
+        let shown: Instant = Instant.now()
+        split.draw += drawn.elapsed().as_micros()
+        if drew
+            let _ = screen.present(view, frame.pixels)
+        split.present += shown.elapsed().as_micros()
+        split.frames += 1
+    split.wall = start.elapsed().as_micros()
+    split
+
+pub fn main(args: Span<StrView>) -> i32
+    let path: StrView = if args.len >= 2 then args[1] else "/share/doom/e1m1.wad"
+    var game: Game = match game_from_file(path)
+        Ok(loaded) => loaded
+        Err(_) =>
+            eprint("doom_frame: {path}: not a map DOOM can load\n")
+            return EXIT_FAILED
+    game.on_key(GameKey.Enter)
+    if game.phase() != Phase.Play
+        eprint("doom_frame: the menu did not start a game\n")
+        return EXIT_FAILED
+    let frame: Frame = match mapped_frame()
+        Some(mapped) => mapped
+        None => stand_in_frame()
+    var screen: Letterbox = match Letterbox.for_mode(@frame.mode)
+        Ok(fitted) => fitted
+        Err(_) =>
+            let w: i64 = frame.mode.width
+            let h: i64 = frame.mode.height
+            eprint("doom_frame: the {w}x{h} frame cannot hold the view\n")
+            return EXIT_FAILED
+    let split: Split = run(@&game, @frame, @&screen)
+    let n: i64 = split.frames
+    let w: i64 = frame.mode.width
+    let h: i64 = frame.mode.height
+    let fps_x10: i64 = n * MICROS_PER_SECOND * 10 / split.wall
+    let fps: i64 = fps_x10 / 10
+    let tenths: i64 = fps_x10 % 10
+    print("[doom_frame] frame {w}x{h}: {n} frames in {split.wall} us, {fps}.{tenths} fps\n")
+    let tic: i64 = split.tic / n
+    let draw: i64 = split.draw / n
+    let present: i64 = split.present / n
+    print("[doom_frame] per frame: tic {tic} us, draw {draw} us, present {present} us\n")
+    0

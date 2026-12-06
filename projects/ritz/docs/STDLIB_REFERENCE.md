@@ -550,6 +550,26 @@ Proper malloc/free with size classes (no need to track sizes when freeing).
 | `free` | `fn(ptr: *u8)` | Free pointer (no size needed) |
 | `realloc` | `fn(ptr: *u8, new_size: i64) -> *u8` | Reallocate to new size |
 | `calloc` | `fn(count: i64, size: i64) -> *u8` | Allocate and zero-initialize; null if `count * size` overflows |
+| `malloc_count` | `fn() -> u64` | Blocks `malloc` has handed out in this process, `calloc`'s and a moving `realloc`'s included; a refused request, `free` and other `Allocator`s leave it alone |
+
+A test that a stretch of code allocates nothing reads `malloc_count` on each
+side of it:
+
+```ritz
+import ritzlib.memory
+
+fn sum(xs: [i64]) -> i64
+    var total: i64 = 0
+    for x in xs
+        total += x
+    total
+
+fn allocates_nothing() -> bool
+    let xs: [3]i64 = [1, 2, 3]
+    let before: u64 = malloc_count()
+    let _ = sum(@xs)
+    malloc_count() == before
+```
 
 #### Page Source
 

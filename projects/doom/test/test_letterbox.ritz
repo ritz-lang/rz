@@ -1,0 +1,166 @@
+# letterbox: the 320 by 200 view on the firmware's frame at a whole scale,
+# centred between black bars. The pixels match the nearest-neighbour present
+# where the frame is a whole multiple of the view, and a frame allocates
+# nothing.
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.memory { malloc_count }
+import ritzlib.span { span_from_vec }
+
+import prism.backend.gop { GopMode, PixelOrder }
+
+import lib.letterbox { Letterbox }
+import lib.raster { present_nearest }
+import lib.screen { Fit, FitError, PresentError, VIEW_BYTES, VIEW_H, VIEW_W }
+
+const SENTINEL: u32 = 0xABABABAB
+const BLACK: u32 = 0
+
+# A view whose every pixel is a different colour, made from its place.
+fn patterned_view() -> Vec<u8>
+    var view: Vec<u8> = vec_zeroed<u8>(VIEW_BYTES)
+    for y in 0..VIEW_H
+        for x in 0..VIEW_W
+            let at: i64 = (y * VIEW_W + x) * 4
+            view.set(at, (x & 0xFF) as u8)
+            view.set(at + 1, (y & 0xFF) as u8)
+            view.set(at + 2, ((x + y) & 0xFF) as u8)
+    view
+
+# Pixel (x, y) of patterned_view, packed for `order`.
+fn patterned_pixel(x: i64, y: i64, order: PixelOrder) -> u32
+    let r: u32 = (x & 0xFF) as u32
+    let g: u32 = (y & 0xFF) as u32
+    let b: u32 = ((x + y) & 0xFF) as u32
+    match order
+        PixelOrder.Bgrx => (r << 16) | (g << 8) | b
+        PixelOrder.Rgbx => (b << 16) | (g << 8) | r
+
+# A frame of `stride` by `height` pixels, every one SENTINEL.
+fn frame_of(stride: i64, height: i64) -> Vec<u32>
+    var frame: Vec<u32> = vec_zeroed<u32>(stride * height)
+    for i in 0..frame.len
+        frame.set(i, SENTINEL)
+    frame
+
+fn mode_of(width: i64, height: i64, stride: i64, order: PixelOrder) -> GopMode
+    GopMode { width: width, height: height, stride: stride, order: order }
+
+[[test_helper]]
+fn letterbox_for(mode: GopMode) -> Letterbox
+    match Letterbox.for_mode(@mode)
+        Ok(box) => box
+        Err(_) =>
+            assert false, "the mode holds the view"
+            let least: GopMode = mode_of(VIEW_W, VIEW_H, VIEW_W, PixelOrder.Bgrx)
+            Letterbox.for_mode(@least).unwrap()
+
+[[test_helper]]
+fn presented(box: @&Letterbox, view: @Vec<u8>, frame: @Vec<u32>)
+    match box.present(span_from_vec<u8>(view), span_from_vec<u32>(frame))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the frame presents"
+
+[[test_helper]]
+fn assert_same_as_nearest(width: i64, height: i64, stride: i64, order: PixelOrder)
+    let view: Vec<u8> = patterned_view()
+    let expected: Vec<u32> = frame_of(stride, height)
+    let rgbx: bool = order == PixelOrder.Rgbx
+    let reference: [u32] = span_from_vec<u32>(@expected)
+    let drew: bool = present_nearest(@view, VIEW_W, VIEW_H, reference, width, height, stride, rgbx)
+    assert drew, "the reference presents"
+    let got: Vec<u32> = frame_of(stride, height)
+    var box: Letterbox = letterbox_for(mode_of(width, height, stride, order))
+    presented(@&box, @view, @got)
+    for i in 0..got.len
+        assert got.get(i) == expected.get(i), "every pixel, the stride's padding included"
+
+[[test]]
+fn test_letterbox_matches_present_nearest_at_whole_scales() -> i32
+    assert_same_as_nearest(VIEW_W, VIEW_H, VIEW_W, PixelOrder.Bgrx)
+    assert_same_as_nearest(2 * VIEW_W, 2 * VIEW_H, 2 * VIEW_W, PixelOrder.Rgbx)
+    assert_same_as_nearest(3 * VIEW_W, 3 * VIEW_H, 3 * VIEW_W + 40, PixelOrder.Bgrx)
+    0
+
+[[test]]
+fn test_letterbox_centres_the_view_between_black_bars() -> i32
+    let stride: i64 = 1664
+    let view: Vec<u8> = patterned_view()
+    let frame: Vec<u32> = frame_of(stride, 900)
+    var box: Letterbox = letterbox_for(mode_of(1600, 900, stride, PixelOrder.Bgrx))
+    let fit: Fit = box.fit()
+    assert fit.scale == 4
+    assert fit.x == 160
+    assert fit.y == 50
+    presented(@&box, @view, @frame)
+    assert frame.get(0) == BLACK, "the top bar"
+    assert frame.get(49 * stride + 800) == BLACK, "the top bar's last row"
+    assert frame.get(850 * stride + 800) == BLACK, "the bottom bar's first row"
+    assert frame.get(450 * stride + 159) == BLACK, "the left bar"
+    assert frame.get(450 * stride + 1440) == BLACK, "the right bar"
+    assert frame.get(899 * stride + 1599) == BLACK, "the last pixel of the frame"
+    let first: u32 = patterned_pixel(0, 0, PixelOrder.Bgrx)
+    assert frame.get(50 * stride + 160) == first, "the view's first pixel"
+    assert frame.get(53 * stride + 163) == first, "a 4 by 4 block"
+    let second: u32 = patterned_pixel(1, 0, PixelOrder.Bgrx)
+    assert frame.get(50 * stride + 164) == second, "the next view pixel"
+    let last: u32 = patterned_pixel(319, 199, PixelOrder.Bgrx)
+    assert frame.get(849 * stride + 1439) == last, "the view's last pixel"
+    assert frame.get(450 * stride + 1600) == SENTINEL, "the stride's padding is not the frame's"
+    0
+
+[[test]]
+fn test_letterbox_paints_the_bars_once() -> i32
+    let view: Vec<u8> = patterned_view()
+    var frame: Vec<u32> = frame_of(1600, 900)
+    var box: Letterbox = letterbox_for(mode_of(1600, 900, 1600, PixelOrder.Bgrx))
+    presented(@&box, @view, @frame)
+    frame.set(0, SENTINEL)
+    frame.set(450 * 1600 + 1599, SENTINEL)
+    presented(@&box, @view, @frame)
+    assert frame.get(0) == SENTINEL, "the top bar is not painted again"
+    assert frame.get(450 * 1600 + 1599) == SENTINEL, "nor the right bar"
+    assert frame.get(50 * 1600 + 160) == patterned_pixel(0, 0, PixelOrder.Bgrx), "the view is"
+    0
+
+[[test]]
+fn test_letterbox_presents_without_allocating() -> i32
+    let view: Vec<u8> = patterned_view()
+    let frame: Vec<u32> = frame_of(1600, 900)
+    var box: Letterbox = letterbox_for(mode_of(1600, 900, 1600, PixelOrder.Rgbx))
+    let before: u64 = malloc_count()
+    for _ in 0..3
+        presented(@&box, @view, @frame)
+    assert malloc_count() == before, "three frames, the first included, allocate nothing"
+    0
+
+[[test]]
+fn test_letterbox_refuses_what_cannot_hold_the_view() -> i32
+    let narrow_mode: GopMode = mode_of(VIEW_W - 1, VIEW_H, VIEW_W, PixelOrder.Bgrx)
+    match Letterbox.for_mode(@narrow_mode)
+        Ok(_) =>
+            assert false, "a frame narrower than the view"
+        Err(e) =>
+            assert e == FitError.TooSmall
+    let view: Vec<u8> = patterned_view()
+    let short_view: Vec<u8> = vec_zeroed<u8>(VIEW_BYTES - 1)
+    let frame: Vec<u32> = frame_of(640, 400)
+    let short_frame: Vec<u32> = frame_of(640, 399)
+    var box: Letterbox = letterbox_for(mode_of(640, 400, 640, PixelOrder.Bgrx))
+    match box.present(span_from_vec<u8>(@short_view), span_from_vec<u32>(@frame))
+        Ok(_) =>
+            assert false, "a short view"
+        Err(e) =>
+            assert e == PresentError.ShortView
+    match box.present(span_from_vec<u8>(@view), span_from_vec<u32>(@short_frame))
+        Ok(_) =>
+            assert false, "a frame a row short"
+        Err(e) =>
+            assert e == PresentError.ShortBuffer
+    var narrow: Letterbox = letterbox_for(mode_of(640, 400, 639, PixelOrder.Bgrx))
+    match narrow.present(span_from_vec<u8>(@view), span_from_vec<u32>(@frame))
+        Ok(_) =>
+            assert false, "a stride narrower than the frame"
+        Err(e) =>
+            assert e == PresentError.NarrowStride
+    0
