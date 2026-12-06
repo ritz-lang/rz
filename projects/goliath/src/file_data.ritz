@@ -1,32 +1,35 @@
-# file_data: create, read, write and truncate a file held inline in its
-# Inode item (docs/GOLIATH2_FORMAT.md 7)
+# file_data: create, read, write and truncate a regular file
+# (docs/GOLIATH2_FORMAT.md 7)
 #
-# Each operation reads the Inode item from the open group, builds the new
-# item and stores it in the same group, so the next commit makes it
-# durable and a crash before that loses it whole. A file stays inline while
-# it is at most INLINE_MAX bytes; an operation that would grow it past that
-# is refused with NeedsRecords and changes nothing, because records are not
-# written yet.
+# A file of at most INLINE_MAX bytes keeps them in its Inode item. The write
+# or truncate that first takes it past that gives it records of one size R,
+# fixed from then on: record i holds bytes [i*R, (i+1)*R) and its Extent
+# item (ino, EXTENT, i) holds the record's Edge. A record is stored with its
+# trailing zeros cut, and one of all zeros is not stored at all: a hole,
+# which reads as zeros and takes no block. Every byte past a file's size is
+# zero, so a file that grows shows zeros.
+#
+# Every operation builds its change in the open group, so the next commit
+# makes it durable and a crash before that loses it whole. Records change
+# copy on write, through a Plan (file_records.ritz): an operation that fails
+# before its items change hands its new blocks back and changes nothing.
 
 import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import goliath.format { FormatError }
+import goliath.ref { Edge }
+import goliath.record { RecordSize, record_size_valid }
 import goliath.tree { NodeStore }
-import goliath.txg { Groups, Space, RootSink, TxgError }
+import goliath.txg { Groups, Space, RootSink, RecordStore }
 import goliath.inode {
     Inode, InodeKind, INLINE_MAX, INODE_HEADER_SIZE, inode_item_size, inode_decode,
     inode_key_encode
 }
-
-# Why a file operation did not complete.
-pub enum FileError
-    NotFound(u64)           # no inode with this number
-    Exists(u64)             # create: the number is taken
-    NotAFile(u64)           # the inode is a directory or a symbolic link
-    NeedsRecords            # the file would pass INLINE_MAX bytes
-    Format(FormatError)     # the stored item, or the one to store, is not an Inode
-    Txg(TxgError)
+import goliath.file_records {
+    FileError, Plan, FILE_SIZE_MAX, extent_of, record_read, plan_rewrite, plan_abandon, plan_apply,
+    plan_drop_from
+}
 
 # When a change happened and the dataset change stamp it takes.
 pub struct Stamp
@@ -55,6 +58,9 @@ impl Loaded
     fn data(self: @Loaded) -> [u8]
         self.item[INODE_HEADER_SIZE..self.item.len()]
 
+    fn inline(self: @Loaded) -> bool
+        self.node.record_size == 0
+
 fn load<D: NodeStore + RootSink, A: Space>(
     g: @&Groups<D, A>,
     ino: u64,
@@ -71,15 +77,19 @@ fn load<D: NodeStore + RootSink, A: Space>(
         Err(e) => return Err(FileError.Format(e))
     Ok(Loaded { node: node, item: item })
 
-# Inode `ino`, refused unless it is a regular file.
+# Inode `ino`, refused unless it is a regular file of at most FILE_SIZE_MAX
+# bytes.
 fn load_file<D: NodeStore + RootSink, A: Space>(
     g: @&Groups<D, A>,
     ino: u64,
 ) -> Result<Loaded, FileError>
     let loaded: Loaded = load(g, ino)?
     match loaded.node.kind
-        File => Ok(loaded)
-        Directory | Symlink => Err(FileError.NotAFile(ino))
+        File => pass
+        Directory | Symlink => return Err(FileError.NotAFile(ino))
+    if loaded.node.size > FILE_SIZE_MAX
+        return Err(FileError.Format(FormatError.BadSize(loaded.node.size)))
+    Ok(loaded)
 
 # Encode `node` over `data` and store it as inode `ino`'s item in the open
 # group.
@@ -108,12 +118,160 @@ fn resized(old: [u8], size: i64) -> Vec<u8>
         data.set(i, old[i])
     data
 
-fn touched(node: @&Inode, size: i64, at: Stamp)
+fn touched(node: @&Inode, size: i64, used: u64, at: Stamp)
     node.size = size as u64
-    node.bytes_used = size as u64
+    node.bytes_used = used
     node.mtime_ns = at.time_ns
     node.ctime_ns = at.time_ns
     node.change = at.change
+
+# Store an inline file's new bytes.
+fn store_inline<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    ino: u64,
+    loaded: @Loaded,
+    data: Vec<u8>,
+    at: Stamp,
+) -> Result<(), FileError>
+    var node: Inode = loaded.node
+    touched(@&node, data.len(), data.len() as u64, at)
+    let view: [u8] = data[0..data.len()]
+    store(g, ino, @node, view)
+
+# Record `index` of the file, as R = `into.len` bytes in `into`, and the
+# Edge it is stored under: None for a hole, or for the record an inline
+# file's bytes are about to become (`index` 0 holds them).
+fn record_load<D: NodeStore + RootSink + RecordStore, A: Space>(
+    g: @&Groups<D, A>,
+    ino: u64,
+    loaded: @Loaded,
+    index: u64,
+    into: [u8],
+) -> Result<Option<Edge>, FileError>
+    for i in 0..into.len
+        into[i] = 0
+    if loaded.inline()
+        if index == 0
+            let data: [u8] = loaded.data()
+            for i in 0..data.len
+                into[i] = data[i]
+        return Ok(None)
+    let edge: Edge = match extent_of(g, ino, index)?
+        Some(e) => e
+        None => return Ok(None)
+    record_read(g, @edge, index, into.len, into)?
+    Ok(Some(edge))
+
+# Plan record `index` cut to its first `keep` bytes, the rest zero.
+fn plan_cut<D: NodeStore + RootSink + RecordStore, A: Space>(
+    plan: @&Plan,
+    g: @&Groups<D, A>,
+    ino: u64,
+    loaded: @Loaded,
+    r: i64,
+    index: u64,
+    keep: i64,
+) -> Result<(), FileError>
+    var buf: Vec<u8> = vec_zeroed<u8>(r)
+    let rec: [u8] = buf[0..r]
+    let old: Option<Edge> = record_load(g, ino, loaded, index, rec)?
+    if old.is_none() and not loaded.inline()
+        return Ok(())
+    for i in keep..r
+        rec[i] = 0
+    plan_rewrite(plan, g, index, old, rec)
+
+# Plan `bytes` written at `off` over records of `r` bytes. A record the
+# write covers only in part is read first and keeps the rest of its bytes;
+# one it covers whole is not read. An inline file's bytes move to record 0.
+fn plan_write<D: NodeStore + RootSink + RecordStore, A: Space>(
+    plan: @&Plan,
+    g: @&Groups<D, A>,
+    ino: u64,
+    loaded: @Loaded,
+    r: i64,
+    off: i64,
+    bytes: [u8],
+) -> Result<(), FileError>
+    let end: i64 = off + bytes.len
+    let first: i64 = off / r
+    let last: i64 = (end - 1) / r
+    if loaded.inline() and first > 0
+        plan_cut(plan, g, ino, loaded, r, 0, r)?
+    var buf: Vec<u8> = vec_zeroed<u8>(r)
+    let rec: [u8] = buf[0..r]
+    for index in first..=last
+        let start: i64 = index * r
+        let lo: i64 = if off > start then off - start else 0
+        let hi: i64 = if end < start + r then end - start else r
+        var old: Option<Edge> = None
+        if lo == 0 and hi == r and not loaded.inline()
+            old = extent_of(g, ino, index as u64)?
+        else
+            old = record_load(g, ino, loaded, index as u64, rec)?
+        for i in lo..hi
+            rec[i] = bytes[start + i - off]
+        plan_rewrite(plan, g, index as u64, old, rec)?
+    Ok(())
+
+# Apply `plan` and store the inode as a file of `r`-byte records and `size`
+# bytes. A plan that cannot be applied is abandoned and nothing changes.
+fn finish<D: NodeStore + RootSink, A: Space>(
+    plan: @Plan,
+    g: @&Groups<D, A>,
+    ino: u64,
+    loaded: @Loaded,
+    r: i64,
+    size: i64,
+    at: Stamp,
+) -> Result<(), FileError>
+    let before: u64 = if loaded.inline() then 0 else loaded.node.bytes_used
+    let used: u64 = match plan.used_after(before)
+        Ok(u) => u
+        Err(e) =>
+            plan_abandon(plan, g)
+            return Err(e)
+    plan_apply(plan, g, ino)?
+    var node: Inode = loaded.node
+    node.record_size = r as u32
+    touched(@&node, size, used, at)
+    let none: Vec<u8> = vec_zeroed<u8>(0)
+    store(g, ino, @node, none[0..0])
+
+# The record size of `loaded`, or `records` for an inline file about to
+# take records.
+fn record_size_for(loaded: @Loaded, records: RecordSize) -> Result<i64, FileError>
+    let r: i64 = if loaded.inline() then records.bytes else loaded.node.record_size as i64
+    if not record_size_valid(r)
+        return Err(FileError.Format(FormatError.BadLength(r as u32)))
+    Ok(r)
+
+# Copy the bytes of a file of records from `off`, which is below its size,
+# into `out`; the count copied.
+fn read_records<D: NodeStore + RootSink + RecordStore, A: Space>(
+    g: @&Groups<D, A>,
+    ino: u64,
+    loaded: @Loaded,
+    off: i64,
+    out: [u8],
+) -> Result<i64, FileError>
+    let r: i64 = loaded.node.record_size as i64
+    let left: i64 = loaded.node.size as i64 - off
+    let n: i64 = if out.len < left then out.len else left
+    var buf: Vec<u8> = vec_zeroed<u8>(r)
+    let rec: [u8] = buf[0..r]
+    var done: i64 = 0
+    while done < n
+        let pos: i64 = off + done
+        let index: i64 = pos / r
+        let within: i64 = pos - index * r
+        let room: i64 = r - within
+        let take: i64 = if room < n - done then room else n - done
+        record_load(g, ino, loaded, index as u64, rec)?
+        for i in 0..take
+            out[done + i] = rec[within + i]
+        done += take
+    Ok(n)
 
 # Create an empty regular file as inode `ino` in the open group, owned by
 # `owner`, with one link. Refuses a number already in use.
@@ -160,17 +318,20 @@ pub fn file_stat<D: NodeStore + RootSink, A: Space>(
     Ok(loaded.node)
 
 # Copy the file's bytes from `off` into `out`; the count copied, which is
-# short at the end of the file and zero at or past it.
-pub fn file_read<D: NodeStore + RootSink, A: Space>(
+# short at the end of the file and zero at or past it. A hole reads as
+# zeros; a record that fails its checks is refused (Format, Corrupt).
+pub fn file_read<D: NodeStore + RootSink + RecordStore, A: Space>(
     g: @&Groups<D, A>,
     ino: u64,
     off: u64,
     out: [u8],
 ) -> Result<i64, FileError>
     let loaded: Loaded = load_file(g, ino)?
-    let data: [u8] = loaded.data()
-    if off >= data.len as u64
+    if off >= loaded.node.size
         return Ok(0)
+    if not loaded.inline()
+        return read_records(g, ino, @loaded, off as i64, out)
+    let data: [u8] = loaded.data()
     let from: i64 = off as i64
     let left: i64 = data.len - from
     let n: i64 = if out.len < left then out.len else left
@@ -179,46 +340,87 @@ pub fn file_read<D: NodeStore + RootSink, A: Space>(
     Ok(n)
 
 # Write `bytes` at `off`. A gap between the old end and `off` reads as
-# zeros. Refuses with NeedsRecords, changing nothing, when the file would
-# pass INLINE_MAX bytes. An empty write changes nothing.
-pub fn file_write<D: NodeStore + RootSink, A: Space>(
+# zeros. An inline file that would pass INLINE_MAX bytes takes records of
+# `records` bytes first; a file that has records keeps its size. Refuses
+# with TooLarge, changing nothing, past FILE_SIZE_MAX. An empty write
+# changes nothing.
+pub fn file_write<D: NodeStore + RootSink + RecordStore, A: Space>(
     g: @&Groups<D, A>,
     ino: u64,
     off: u64,
     bytes: [u8],
     at: Stamp,
+    records: RecordSize,
 ) -> Result<(), FileError>
     let loaded: Loaded = load_file(g, ino)?
     if bytes.len == 0
         return Ok(())
-    if off > INLINE_MAX as u64 or bytes.len > INLINE_MAX - off as i64
-        return Err(FileError.NeedsRecords)
+    if off > FILE_SIZE_MAX or bytes.len as u64 > FILE_SIZE_MAX - off
+        return Err(FileError.TooLarge)
     let start: i64 = off as i64
     let end: i64 = start + bytes.len
-    var node: Inode = loaded.node
-    let old: [u8] = loaded.data()
-    let size: i64 = if old.len > end then old.len else end
-    var data: Vec<u8> = resized(old, size)
-    for i in 0..bytes.len
-        data.set(start + i, bytes[i])
-    touched(@&node, size, at)
-    let view: [u8] = data[0..data.len()]
-    store(g, ino, @node, view)
+    let old_size: i64 = loaded.node.size as i64
+    let size: i64 = if old_size > end then old_size else end
+    if loaded.inline() and size <= INLINE_MAX
+        var data: Vec<u8> = resized(loaded.data(), size)
+        for i in 0..bytes.len
+            data.set(start + i, bytes[i])
+        return store_inline(g, ino, @loaded, data, at)
+    let r: i64 = record_size_for(@loaded, records)?
+    var plan: Plan = Plan.new()
+    match plan_write(@&plan, g, ino, @loaded, r, start, bytes)
+        Ok(_) => pass
+        Err(e) =>
+            plan_abandon(@plan, g)
+            return Err(e)
+    finish(@plan, g, ino, @loaded, r, size, at)
 
 # Set the file's size to `size`: cut the bytes past it, or add zeros up to
-# it. Refuses with NeedsRecords, changing nothing, past INLINE_MAX.
-pub fn file_truncate<D: NodeStore + RootSink, A: Space>(
+# it. An inline file that would pass INLINE_MAX bytes takes records of
+# `records` bytes first; a file that has records keeps them at any size.
+# Refuses with TooLarge, changing nothing, past FILE_SIZE_MAX.
+pub fn file_truncate<D: NodeStore + RootSink + RecordStore, A: Space>(
     g: @&Groups<D, A>,
     ino: u64,
     size: u64,
     at: Stamp,
+    records: RecordSize,
 ) -> Result<(), FileError>
     let loaded: Loaded = load_file(g, ino)?
-    if size > INLINE_MAX as u64
-        return Err(FileError.NeedsRecords)
-    var node: Inode = loaded.node
-    let old: [u8] = loaded.data()
-    let data: Vec<u8> = resized(old, size as i64)
-    touched(@&node, size as i64, at)
-    let view: [u8] = data[0..data.len()]
-    store(g, ino, @node, view)
+    if size > FILE_SIZE_MAX
+        return Err(FileError.TooLarge)
+    let new_size: i64 = size as i64
+    if loaded.inline() and new_size <= INLINE_MAX
+        let data: Vec<u8> = resized(loaded.data(), new_size)
+        return store_inline(g, ino, @loaded, data, at)
+    let r: i64 = record_size_for(@loaded, records)?
+    var plan: Plan = Plan.new()
+    match plan_truncate(@&plan, g, ino, @loaded, r, new_size)
+        Ok(_) => pass
+        Err(e) =>
+            plan_abandon(@plan, g)
+            return Err(e)
+    finish(@plan, g, ino, @loaded, r, new_size, at)
+
+# Plan a file of `r`-byte records cut or grown to `size`. Growing changes
+# no record, since the bytes past the old size are already zero; an inline
+# file's bytes move to record 0.
+fn plan_truncate<D: NodeStore + RootSink + RecordStore, A: Space>(
+    plan: @&Plan,
+    g: @&Groups<D, A>,
+    ino: u64,
+    loaded: @Loaded,
+    r: i64,
+    size: i64,
+) -> Result<(), FileError>
+    if loaded.inline()
+        return plan_cut(plan, g, ino, loaded, r, 0, r)
+    if size >= loaded.node.size as i64
+        return Ok(())
+    let whole: i64 = size / r
+    let part: i64 = size - whole * r
+    if part == 0
+        return plan_drop_from(plan, g, ino, whole as u64)
+    plan_cut(plan, g, ino, loaded, r, whole as u64, part)?
+    plan_drop_from(plan, g, ino, (whole + 1) as u64)
+

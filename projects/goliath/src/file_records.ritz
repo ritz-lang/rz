@@ -1,0 +1,288 @@
+# file_records: the records of a file past the inline limit and the
+# changes an operation makes to them (docs/GOLIATH2_FORMAT.md 7)
+#
+# Record i of inode `ino` is named by the Extent item (ino, EXTENT, i),
+# whose value is the record's Edge. A record is stored with its trailing
+# zeros cut; one of all zeros is not stored (a hole). An operation plans its
+# changes first: each new record is written to newly allocated blocks, and
+# only once every record is written does it change the Extent items. The
+# blocks a record replaces are freed through the groups' deferred frees, so
+# no record a committed tree reaches is overwritten; a plan that is not
+# applied hands its new blocks back.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.int_ops { checked_add }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import cryptosec.hash { hash_256 }
+import goliath.format { FormatError, Hash256, BLOCK_SIZE, HASH_LEN, hash256_zero }
+import goliath.ref { Ref, Place, Edge, Laddr, Txg, Codec, EDGE_SIZE, edge_encode, edge_decode }
+import goliath.record {
+    ExtentKey, RecordMeta, KIND_EXTENT, EXTENT_KEY_SIZE, EXTENT_KEY_INDEX_OFF, extent_key_encode,
+    extent_key_decode, record_check, record_decode
+}
+import goliath.tree { NodeStore, StoreError, Item }
+import goliath.txg { Groups, Space, RootSink, RecordStore, TxgError }
+
+# The largest file size: every offset and record bound below it, and one
+# record past it, fits an i64.
+pub const FILE_SIZE_MAX: u64 = 0x4000000000000000
+
+# Why a file operation did not complete.
+pub enum FileError
+    NotFound(u64)           # no inode with this number
+    Exists(u64)             # create: the number is taken
+    NotAFile(u64)           # the inode is a directory or a symbolic link
+    TooLarge                # the file would pass FILE_SIZE_MAX bytes
+    Corrupt(u64)            # the record at this index does not hash to its Ref
+    NoSpace                 # no free run for a record
+    Store(StoreError)       # the device refused a record's read or write
+    Format(FormatError)     # a stored item, or one to store, does not decode
+    Txg(TxgError)
+
+# The Extent key of record `index` of inode `ino`.
+fn extent_key(ino: u64, index: u64) -> Result<[17]u8, FileError>
+    let extent: ExtentKey = ExtentKey { ino: ino, kind: KIND_EXTENT, index: index }
+    var key: [17]u8 = [0; 17]
+    match extent_key_encode(@extent, @key)
+        Ok(_) => Ok(key)
+        Err(e) => Err(FileError.Format(e))
+
+# The Edge an Extent item's value holds: exactly one, nothing after it.
+fn edge_of_value(value: @Vec<u8>) -> Result<Edge, FileError>
+    if value.len() != EDGE_SIZE
+        return Err(FileError.Format(FormatError.BadLength(value.len() as u32)))
+    match edge_decode(value[0..EDGE_SIZE])
+        Ok(e) => Ok(e)
+        Err(e) => Err(FileError.Format(e))
+
+# The Edge of record `index` of inode `ino`, or None for a hole.
+pub fn extent_of<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    ino: u64,
+    index: u64,
+) -> Result<Option<Edge>, FileError>
+    let key: [17]u8 = extent_key(ino, index)?
+    match g.get(@key)
+        Ok(found) =>
+            match found
+                Some(value) => Ok(Some(edge_of_value(@value)?))
+                None => Ok(None)
+        Err(e) => Err(FileError.Txg(e))
+
+# Blocks a record of `len` bytes takes; `len` is at most a record size.
+fn blocks_for(len: i64) -> i64
+    (len + BLOCK_SIZE - 1) / BLOCK_SIZE
+
+fn edge_blocks(e: @Edge) -> u64
+    blocks_for(e.want.stored_len as i64) as u64
+
+fn edge_bytes(e: @Edge) -> u64
+    edge_blocks(e) * BLOCK_SIZE as u64
+
+# Read record `index`, which `edge` names in a file of `r`-byte records, into
+# the front of `into`. Its Ref is checked against `r` before anything is
+# read, and its bytes against the Ref's hash before any is used.
+pub fn record_read<D: NodeStore + RootSink + RecordStore, A: Space>(
+    g: @&Groups<D, A>,
+    edge: @Edge,
+    index: u64,
+    r: i64,
+    into: [u8],
+) -> Result<(), FileError>
+    let meta: RecordMeta = match record_check(@edge.want, edge.want.stored_len as i64, r)
+        Ok(m) => m
+        Err(e) => return Err(FileError.Format(e))
+    match edge.want.codec
+        Raw => pass
+        Lz4 => return Err(FileError.Format(FormatError.BadCodec(Codec.Lz4 as u8)))
+    var buf: Vec<u8> = vec_zeroed<u8>(blocks_for(meta.stored_len) * BLOCK_SIZE)
+    let blocks: [u8] = buf[0..buf.len()]
+    match g.device().read_blocks(edge.hint.at, blocks)
+        Ok(_) => pass
+        Err(e) => return Err(FileError.Store(e))
+    let stored: [u8] = match record_decode(blocks[0..meta.stored_len], @edge.want, r)
+        Ok(s) => s
+        Err(e) => return Err(FileError.Format(e))
+    var digest: [32]u8 = [0; 32]
+    match hash_256(edge.want.hash_alg, stored, @digest)
+        Ok(_) => pass
+        Err(_) => return Err(FileError.Format(FormatError.BadHashAlg(edge.want.hash_alg)))
+    for i in 0..HASH_LEN
+        if digest[i] != edge.want.hash.bytes[i]
+            return Err(FileError.Corrupt(index))
+    for i in 0..meta.logical_len
+        into[i] = stored[i]
+    Ok(())
+
+# Write one record's `data` to newly allocated blocks: the Edge of its bytes
+# with the trailing zeros cut, or None when it is all zeros.
+fn record_write<D: NodeStore + RootSink + RecordStore, A: Space>(
+    g: @&Groups<D, A>,
+    data: [u8],
+) -> Result<Option<Edge>, FileError>
+    var len: i64 = data.len
+    while len > 0 and data[len - 1] == 0
+        len -= 1
+    if len == 0
+        return Ok(None)
+    let blocks: u64 = blocks_for(len) as u64
+    let at: Laddr = match g.space().alloc(blocks)
+        Some(a) => a
+        None => return Err(FileError.NoSpace)
+    var buf: Vec<u8> = vec_zeroed<u8>(blocks as i64 * BLOCK_SIZE)
+    for i in 0..len
+        buf.set(i, data[i])
+    let alg: u8 = g.hash_id() as u8
+    var digest: [32]u8 = [0; 32]
+    match hash_256(alg, buf[0..len], @digest)
+        Ok(_) => pass
+        Err(_) =>
+            g.space().release(at, blocks)
+            return Err(FileError.Format(FormatError.BadHashAlg(alg)))
+    match g.device().write_blocks(at, buf[0..buf.len()])
+        Ok(_) => pass
+        Err(e) =>
+            g.space().release(at, blocks)
+            return Err(FileError.Store(e))
+    var hash: Hash256 = hash256_zero()
+    for i in 0..HASH_LEN
+        hash.bytes[i] = digest[i]
+    let txg: Txg = Txg { raw: g.open_txg() }
+    Ok(Some(Edge {
+        want: Ref {
+            hash: hash,
+            stored_len: len as u32,
+            logical_len: len as u32,
+            codec: Codec.Raw,
+            hash_alg: alg,
+            flags: 0,
+            key_index: 0,
+            counter: 0,
+        },
+        hint: Place { at: at, born: txg, written: txg },
+    }))
+
+# One record an operation changes: the Edge its Extent item held, and the
+# one it will hold, already on the device. None is a hole.
+struct Change
+    index: u64
+    old: Option<Edge>
+    new: Option<Edge>
+
+# The changes an operation plans, before any item changes.
+pub struct Plan
+    changes: Vec<Change>
+
+impl Plan
+    # A plan that changes nothing yet.
+    pub fn new() -> Plan
+        Plan { changes: vec_new<Change>() }
+
+    # The inode's bytes used, `used` before the changes, after them.
+    pub fn used_after(self: @Plan, used: u64) -> Result<u64, FileError>
+        if used > FILE_SIZE_MAX
+            return Err(FileError.Format(FormatError.BadSize(used)))
+        var total: u64 = used
+        for i in 0..self.changes.len()
+            let c: @Change = @self.changes[i]
+            match c.old
+                Some(e) =>
+                    let gone: u64 = edge_bytes(@e)
+                    if gone > total
+                        return Err(FileError.Format(FormatError.BadSize(used)))
+                    total -= gone
+                None => pass
+            match c.new
+                Some(e) =>
+                    total += edge_bytes(@e)
+                None => pass
+        Ok(total)
+
+# Write `data` as record `index`, which `old` held, and note the change.
+pub fn plan_rewrite<D: NodeStore + RootSink + RecordStore, A: Space>(
+    plan: @&Plan,
+    g: @&Groups<D, A>,
+    index: u64,
+    old: Option<Edge>,
+    data: [u8],
+) -> Result<(), FileError>
+    let new: Option<Edge> = record_write(g, data)?
+    if old.is_some() or new.is_some()
+        plan.changes.push(Change { index: index, old: old, new: new })
+    Ok(())
+
+# Hand back the blocks of every new record: no item names them.
+pub fn plan_abandon<D: NodeStore + RootSink, A: Space>(plan: @Plan, g: @&Groups<D, A>)
+    for i in 0..plan.changes.len()
+        let c: @Change = @plan.changes[i]
+        match c.new
+            Some(e) => g.space().release(e.hint.at, edge_blocks(@e))
+            None => pass
+
+# Name each new record in its Extent item, or remove the item of a
+# record that became a hole, and free each replaced record's blocks
+# once no committed tree reaches them.
+pub fn plan_apply<D: NodeStore + RootSink, A: Space>(
+    plan: @Plan,
+    g: @&Groups<D, A>,
+    ino: u64,
+) -> Result<(), FileError>
+    var value: Vec<u8> = vec_zeroed<u8>(EDGE_SIZE)
+    let raw: [u8] = value[0..EDGE_SIZE]
+    for i in 0..plan.changes.len()
+        let c: @Change = @plan.changes[i]
+        let key: [17]u8 = extent_key(ino, c.index)?
+        match c.new
+            Some(e) =>
+                match edge_encode(@e, raw)
+                    Ok(_) => pass
+                    Err(fe) => return Err(FileError.Format(fe))
+                match g.insert(@key, raw)
+                    Ok(_) => pass
+                    Err(te) => return Err(FileError.Txg(te))
+            None =>
+                match g.remove(@key)
+                    Ok(_) => pass
+                    Err(te) => return Err(FileError.Txg(te))
+        match c.old
+            Some(e) => g.free_later(e.hint.at, edge_blocks(@e))
+            None => pass
+    Ok(())
+
+# True when `key` is an Extent key of the inode `prefix` (an Extent key)
+# names.
+fn same_file_extent(key: @Vec<u8>, prefix: [u8]) -> bool
+    if key.len() != EXTENT_KEY_SIZE
+        return false
+    for i in 0..EXTENT_KEY_INDEX_OFF
+        if key.get(i) != prefix[i]
+            return false
+    true
+
+# Plan every stored record from `from` on removed.
+pub fn plan_drop_from<D: NodeStore + RootSink, A: Space>(
+    plan: @&Plan,
+    g: @&Groups<D, A>,
+    ino: u64,
+    from: u64,
+) -> Result<(), FileError>
+    var index: u64 = from
+    loop
+        let key: [17]u8 = extent_key(ino, index)?
+        let item: Item = match g.seek(@key)
+            Ok(found) =>
+                match found
+                    Some(it) => it
+                    None => return Ok(())
+            Err(e) => return Err(FileError.Txg(e))
+        if not same_file_extent(@item.key, @key)
+            return Ok(())
+        let found: ExtentKey = match extent_key_decode(item.key[0..EXTENT_KEY_SIZE])
+            Ok(k) => k
+            Err(e) => return Err(FileError.Format(e))
+        let edge: Edge = edge_of_value(@item.value)?
+        plan.changes.push(Change { index: found.index, old: Some(edge), new: None })
+        index = match checked_add(found.index, 1)
+            Some(next) => next
+            None => return Ok(())

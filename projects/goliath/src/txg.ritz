@@ -43,6 +43,13 @@ pub trait Space
     fn alloc(self: @&Self, blocks: u64) -> Option<Laddr>
     fn release(self: @&Self, at: Laddr, blocks: u64)
 
+# Where file-data records live: whole blocks, `at` the first. A record is
+# written to blocks no committed tree reaches, before any item names it, so
+# the group's flush makes it durable ahead of the root that reaches it.
+pub trait RecordStore
+    fn read_blocks(self: @&Self, at: Laddr, into: [u8]) -> Result<(), StoreError>
+    fn write_blocks(self: @&Self, at: Laddr, from: [u8]) -> Result<(), StoreError>
+
 # What makes a group durable: a flush, and the write of the uberblock that
 # names the group's root.
 pub trait RootSink
@@ -70,6 +77,7 @@ struct Frozen
 struct DeferredFree
     txg: u64
     at: Laddr
+    blocks: u64
 
 # One tree and its groups, over a device `D` and a space map `A`.
 pub struct Groups<D, A>
@@ -151,6 +159,16 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
 
     pub fn tree(self: @Groups<D, A>) -> @Tree
         @self.tree
+
+    # The algorithm the tree's nodes, and the records beside them, hash with.
+    pub fn hash_id(self: @Groups<D, A>) -> HashId
+        self.tree.hash
+
+    # Free `blocks` at `at`, which the open group stopped reaching, once the
+    # open group is FREE_DELAY groups old: a committed or quiesced tree may
+    # still reach them until then.
+    pub fn free_later(self: @&Groups<D, A>, at: Laddr, blocks: u64)
+        self.frees.push(DeferredFree { txg: self.tree.open_txg(), at: at, blocks: blocks })
 
     # True when the open group should close: it holds a change and is
     # `age_ns` old past the interval, or its changes passed the limit.
@@ -251,7 +269,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
         self.flushed()?
         let freed: Vec<Laddr> = self.tree.take_retired(frozen.txg)
         for i in 0..freed.len()
-            self.frees.push(DeferredFree { txg: frozen.txg, at: freed[i] })
+            self.frees.push(DeferredFree { txg: frozen.txg, at: freed[i], blocks: NODE_BLOCKS })
         self.apply_frees(frozen.txg)
         Ok(Committed { txg: frozen.txg, root: root })
 
@@ -266,7 +284,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
         while i < self.frees.len()
             let f: DeferredFree = self.frees[i]
             if f.txg + FREE_DELAY <= txg
-                self.space.release(f.at, NODE_BLOCKS)
+                self.space.release(f.at, f.blocks)
                 self.frees.remove_at(i)
             else
                 i += 1

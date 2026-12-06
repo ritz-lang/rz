@@ -1,0 +1,645 @@
+# Files past the inline limit: fixed records of one size, their Extent
+# items, holes, truncation and crashes (docs/GOLIATH2_FORMAT.md sections 7
+# and 8).
+#
+# The files here take 4 KiB records, so a few records span a file that
+# stays small; one test takes the default 128 KiB.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import goliath.format { BLOCK_SIZE, FormatError, hash256_zero }
+import goliath.ref {
+    Edge, Ref, Place, Laddr, Txg, Codec, HASH_ALG_BLAKE3, EDGE_SIZE, edge_encode, edge_decode
+}
+import goliath.record {
+    ExtentKey, RecordSize, KIND_EXTENT, EXTENT_KEY_SIZE, DEFAULT_RECORD_SIZE, extent_key_encode
+}
+import goliath.txg { Groups }
+import goliath.inode { Inode, INLINE_MAX }
+import goliath.file_records {
+    FileError, Plan, FILE_SIZE_MAX, extent_of, record_read, plan_rewrite, plan_abandon, plan_apply,
+    plan_drop_from
+}
+import goliath.file_data { file_read, file_write, file_truncate }
+import test.support.tree_disk { TreeDisk, TableSpace }
+import test.support.file_volume {
+    volume, at, bytes_of, created, committed, stat_of, size_of, same, remounted
+}
+
+const INO: u64 = 7
+const R: i64 = 4096
+
+fn four_k() -> RecordSize
+    match RecordSize.new(R)
+        Some(r) => r
+        None => RecordSize.standard()
+
+[[test_helper]]
+fn wrote(g: @&Groups<TreeDisk, TableSpace>, off: u64, data: @Vec<u8>, n: i64)
+    let bytes: [u8] = data[0..data.len()]
+    match file_write(g, INO, off, bytes, at(n), four_k())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+
+[[test_helper]]
+fn truncated(g: @&Groups<TreeDisk, TableSpace>, size: u64, n: i64)
+    match file_truncate(g, INO, size, at(n), four_k())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "truncate"
+
+# The whole of file INO, as its size says.
+[[test_helper]]
+fn contents(g: @&Groups<TreeDisk, TableSpace>) -> Vec<u8>
+    let size: i64 = size_of(g, INO) as i64
+    var buf: Vec<u8> = vec_zeroed<u8>(size + 16)
+    let into: [u8] = buf[0..buf.len()]
+    match file_read(g, INO, 0, into)
+        Ok(n) =>
+            assert n == size, "a read of the whole file fills to its size"
+            buf.slice(0, n)
+        Err(_) =>
+            assert false, "read"
+            buf.slice(0, 0)
+
+fn record_key(index: u64) -> [17]u8
+    let extent: ExtentKey = ExtentKey { ino: INO, kind: KIND_EXTENT, index: index }
+    var key: [17]u8 = [0; 17]
+    match extent_key_encode(@extent, @key)
+        Ok(_) => key
+        Err(_) => key
+
+# True when record `index` of INO is stored: it has an Extent item.
+[[test_helper]]
+fn stored(g: @&Groups<TreeDisk, TableSpace>, index: u64) -> bool
+    let key: [17]u8 = record_key(index)
+    match g.get(@key)
+        Ok(found) => found.is_some()
+        Err(_) =>
+            assert false, "get"
+            false
+
+# The Edge record `index`'s Extent item holds.
+[[test_helper]]
+fn edge_of(g: @&Groups<TreeDisk, TableSpace>, index: u64) -> Edge
+    let key: [17]u8 = record_key(index)
+    let value: Vec<u8> = match g.get(@key)
+        Ok(found) =>
+            match found
+                Some(v) => v
+                None =>
+                    assert false, "the record is stored"
+                    vec_zeroed<u8>(0)
+        Err(_) =>
+            assert false, "get"
+            vec_zeroed<u8>(0)
+    assert value.len() == EDGE_SIZE, "an Extent value is one Edge"
+    match edge_decode(value[0..value.len()])
+        Ok(e) => e
+        Err(_) =>
+            assert false, "the Extent value decodes"
+            Edge {
+                want: Ref {
+                    hash: hash256_zero(),
+                    stored_len: 0,
+                    logical_len: 0,
+                    codec: Codec.Raw,
+                    hash_alg: HASH_ALG_BLAKE3,
+                    flags: 0,
+                    key_index: 0,
+                    counter: 0,
+                },
+                hint: Place {
+                    at: Laddr { block: 0 },
+                    born: Txg { raw: 0 },
+                    written: Txg { raw: 0 },
+                },
+            }
+
+[[test]]
+fn test_file_records_promote_at_exactly_one_byte_past_inline() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let full: Vec<u8> = bytes_of(INLINE_MAX, 3)
+    wrote(@&g, 0, @full, 2)
+    assert stat_of(@&g, INO).record_size == 0, "3,072 bytes stay inline"
+    assert not stored(@&g, 0), "an inline file has no record"
+    let one: Vec<u8> = bytes_of(1, 9)
+    wrote(@&g, INLINE_MAX as u64, @one, 3)
+    let node: Inode = stat_of(@&g, INO)
+    assert node.size == 3073, "3,073 bytes"
+    assert node.record_size == R as u32, "the record size is fixed at the first growth"
+    assert node.bytes_used == BLOCK_SIZE as u64, "one block of record"
+    assert node.change == 3, "the promoting write's change stamp"
+    assert stored(@&g, 0), "record 0 holds the bytes"
+    committed(@&g)
+    var again = remounted(@&g)
+    let got: Vec<u8> = contents(@&again)
+    assert got.len() == 3073, "the size survives a remount"
+    for i in 0..INLINE_MAX
+        assert got.get(i) == full.get(i), "the inline bytes moved to record 0"
+    assert got.get(INLINE_MAX) == one.get(0), "the byte past the limit"
+    0
+
+[[test]]
+fn test_file_records_promote_by_one_write_and_by_truncate() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let over: Vec<u8> = bytes_of(INLINE_MAX + 1, 5)
+    wrote(@&g, 0, @over, 2)
+    assert stat_of(@&g, INO).record_size == R as u32, "one 3,073-byte write promotes"
+    let got: Vec<u8> = contents(@&g)
+    same(@got, @over)
+    created(@&g, INO + 1)
+    let small: Vec<u8> = bytes_of(10, 6)
+    let bytes: [u8] = small[0..small.len()]
+    match file_write(@&g, INO + 1, 0, bytes, at(3), four_k())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+    match file_truncate(@&g, INO + 1, (INLINE_MAX + 1) as u64, at(4), four_k())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "truncate past inline"
+    let node: Inode = stat_of(@&g, INO + 1)
+    assert node.size == 3073, "truncate sets the size"
+    assert node.record_size == R as u32, "and promotes"
+    var buf: [3100]u8 = [0xEE; 3100]
+    match file_read(@&g, INO + 1, 0, @buf)
+        Ok(n) =>
+            assert n == 3073, "the whole file"
+            for i in 0..10
+                assert buf[i] == small.get(i), "the inline bytes"
+            for i in 10..3073
+                assert buf[i] == 0, "the extension reads as zeros"
+        Err(_) =>
+            assert false, "read"
+    0
+
+[[test]]
+fn test_file_records_promote_by_a_far_write_moves_the_inline_bytes_to_record_0() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let head: Vec<u8> = bytes_of(100, 4)
+    wrote(@&g, 0, @head, 2)
+    let far: Vec<u8> = bytes_of(10, 8)
+    wrote(@&g, (5 * R) as u64, @far, 3)
+    assert stored(@&g, 0), "record 0 holds the inline bytes"
+    committed(@&g)
+    var again = remounted(@&g)
+    let got: Vec<u8> = contents(@&again)
+    assert got.len() == 5 * R + 10, "the file ends at the far write"
+    for i in 0..100
+        assert got.get(i) == head.get(i), "the inline bytes"
+    for i in 100..5 * R
+        assert got.get(i) == 0, "the gap reads as zeros"
+    0
+
+[[test]]
+fn test_file_records_promote_takes_the_record_size_it_is_given() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let over: Vec<u8> = bytes_of(INLINE_MAX + 1, 5)
+    let bytes: [u8] = over[0..over.len()]
+    match file_write(@&g, INO, 0, bytes, at(2), RecordSize.standard())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+    assert stat_of(@&g, INO).record_size == DEFAULT_RECORD_SIZE as u32, "128 KiB by default"
+    let more: Vec<u8> = bytes_of(100, 6)
+    wrote(@&g, 200000, @more, 3)
+    assert stat_of(@&g, INO).record_size == DEFAULT_RECORD_SIZE as u32, "fixed once chosen"
+    assert stored(@&g, 1), "200,000 is in the second 128 KiB record"
+    assert RecordSize.new(3000).is_none(), "not a power of two"
+    assert RecordSize.new(2048).is_none(), "below 4 KiB"
+    assert RecordSize.new(2097152).is_none(), "above 1 MiB"
+    0
+
+[[test]]
+fn test_file_records_span_many_records_and_survive_a_remount() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let data: Vec<u8> = bytes_of(10 * R + 123, 7)
+    wrote(@&g, 0, @data, 2)
+    for i in 0..11
+        assert stored(@&g, i as u64), "every record of the write is stored"
+    assert not stored(@&g, 11), "none past the end"
+    assert stat_of(@&g, INO).bytes_used == (11 * BLOCK_SIZE) as u64, "eleven blocks"
+    assert edge_of(@&g, 10).want.logical_len == 123, "the last record holds only its bytes"
+    committed(@&g)
+    var again = remounted(@&g)
+    let got: Vec<u8> = contents(@&again)
+    same(@got, @data)
+    var mid: [100]u8 = [0; 100]
+    match file_read(@&again, INO, (3 * R - 50) as u64, @mid)
+        Ok(n) =>
+            assert n == 100, "a read across a record boundary"
+            for i in 0..100
+                assert mid[i] == data.get(3 * R - 50 + i), "both sides of the boundary"
+        Err(_) =>
+            assert false, "read"
+    0
+
+[[test]]
+fn test_file_records_partial_writes_keep_the_rest_of_the_record() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let data: Vec<u8> = bytes_of(3 * R, 8)
+    wrote(@&g, 0, @data, 2)
+    committed(@&g)
+    let patch: Vec<u8> = bytes_of(200, 77)
+    wrote(@&g, (R - 100) as u64, @patch, 3)
+    committed(@&g)
+    var again = remounted(@&g)
+    let got: Vec<u8> = contents(@&again)
+    assert got.len() == 3 * R, "an overwrite inside keeps the size"
+    for i in 0..3 * R
+        let inside: bool = i >= R - 100 and i < R + 100
+        let want: u8 = if inside then patch.get(i - (R - 100)) else data.get(i)
+        assert got.get(i) == want, "the patch over two records, the rest kept"
+    0
+
+[[test]]
+fn test_file_records_holes_read_as_zeros_and_cost_no_block() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let head: Vec<u8> = bytes_of(INLINE_MAX + 10, 9)
+    wrote(@&g, 0, @head, 2)
+    let far: Vec<u8> = bytes_of(7, 10)
+    wrote(@&g, (5 * R + 7) as u64, @far, 3)
+    assert stored(@&g, 0), "the head"
+    for i in 1..5
+        assert not stored(@&g, i as u64), "a hole has no Extent item"
+    assert stored(@&g, 5), "the far record"
+    assert stat_of(@&g, INO).bytes_used == (2 * BLOCK_SIZE) as u64, "two records, two blocks"
+    committed(@&g)
+    var again = remounted(@&g)
+    let got: Vec<u8> = contents(@&again)
+    assert got.len() == 5 * R + 14, "the file ends at the far write"
+    for i in 0..INLINE_MAX + 10
+        assert got.get(i) == head.get(i), "the head"
+    for i in INLINE_MAX + 10..5 * R + 7
+        assert got.get(i) == 0, "the hole reads as zeros"
+    for i in 0..7
+        assert got.get(5 * R + 7 + i) == far.get(i), "the far write"
+    let zeros: Vec<u8> = vec_zeroed<u8>(R)
+    let wipe: [u8] = zeros[0..R]
+    match file_write(@&again, INO, (5 * R) as u64, wipe, at(4), four_k())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write zeros"
+    assert not stored(@&again, 5), "a record of zeros becomes a hole"
+    assert stat_of(@&again, INO).bytes_used == BLOCK_SIZE as u64, "and frees its block"
+    assert size_of(@&again, INO) == (6 * R) as u64, "the zeros still count toward the size"
+    0
+
+[[test]]
+fn test_file_records_truncate_across_a_record_boundary() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let data: Vec<u8> = bytes_of(3 * R, 12)
+    wrote(@&g, 0, @data, 2)
+    committed(@&g)
+    truncated(@&g, (R + 100) as u64, 3)
+    assert stored(@&g, 1), "the record the new end falls in stays"
+    assert not stored(@&g, 2), "a record wholly past the end goes"
+    assert edge_of(@&g, 1).want.logical_len == 100, "the kept record is cut at the end"
+    assert stat_of(@&g, INO).bytes_used == (2 * BLOCK_SIZE) as u64, "two blocks"
+    truncated(@&g, (3 * R) as u64, 4)
+    committed(@&g)
+    var again = remounted(@&g)
+    let got: Vec<u8> = contents(@&again)
+    assert got.len() == 3 * R, "the size grew back"
+    for i in 0..R + 100
+        assert got.get(i) == data.get(i), "the bytes before the cut"
+    for i in R + 100..3 * R
+        assert got.get(i) == 0, "bytes cut off do not come back"
+    truncated(@&again, (2 * R) as u64, 5)
+    assert stored(@&again, 1), "a cut on a boundary keeps the record before it"
+    truncated(@&again, 100, 6)
+    assert not stored(@&again, 1), "a cut below record 1 drops it"
+    assert stat_of(@&again, INO).record_size == R as u32, "the file keeps its records"
+    truncated(@&again, 0, 7)
+    assert not stored(@&again, 0), "an empty file holds no record"
+    assert stat_of(@&again, INO).bytes_used == 0, "and no block"
+    0
+
+# Store `want` as record 1's Extent item, at record 0's place.
+[[test_helper]]
+fn forged(g: @&Groups<TreeDisk, TableSpace>, want: Ref)
+    let real: Edge = edge_of(g, 0)
+    let edge: Edge = Edge { want: want, hint: real.hint }
+    var raw: [80]u8 = [0; 80]
+    match edge_encode(@edge, @raw)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "encode"
+    let key: [17]u8 = record_key(1)
+    match g.insert(@key, @raw)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "insert"
+
+[[test_helper]]
+fn read_refused(g: @&Groups<TreeDisk, TableSpace>, off: u64) -> FileError
+    var buf: [16]u8 = [0; 16]
+    match file_read(g, INO, off, @buf)
+        Ok(_) =>
+            assert false, "the record is refused"
+            FileError.NoSpace
+        Err(e) => e
+
+# A record length past the whole device: refused before any byte is read.
+const FORGED_LEN: u32 = 16777216
+
+[[test]]
+fn test_file_records_refuse_a_record_longer_than_the_record_size() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let data: Vec<u8> = bytes_of(2 * R, 13)
+    wrote(@&g, 0, @data, 2)
+    var want: Ref = edge_of(@&g, 0).want
+    want.stored_len = FORGED_LEN
+    want.logical_len = FORGED_LEN
+    forged(@&g, want)
+    match read_refused(@&g, R as u64)
+        Format(fe) =>
+            match fe
+                BadLength(n) =>
+                    assert n == FORGED_LEN, "names the length"
+                _ =>
+                    assert false, "BadLength"
+        _ =>
+            assert false, "record_check refuses it"
+    let patch: Vec<u8> = bytes_of(4, 1)
+    let bytes: [u8] = patch[0..4]
+    match file_write(@&g, INO, (R + 1) as u64, bytes, at(3), four_k())
+        Ok(_) =>
+            assert false, "a partial write reads the record first"
+        Err(e) =>
+            match e
+                Format(_) => pass
+                _ =>
+                    assert false, "and refuses it the same way"
+    0
+
+[[test]]
+fn test_file_records_refuse_a_record_whose_bytes_do_not_hash_to_its_ref() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let data: Vec<u8> = bytes_of(2 * R, 14)
+    wrote(@&g, 0, @data, 2)
+    committed(@&g)
+    let edge: Edge = edge_of(@&g, 1)
+    g.device().dev.rot_byte(edge.hint.at.block as i64 * BLOCK_SIZE + 9, 0x40)
+    match read_refused(@&g, R as u64)
+        Corrupt(index) =>
+            assert index == 1, "names the record"
+        _ =>
+            assert false, "Corrupt"
+    var first: [16]u8 = [0; 16]
+    match file_read(@&g, INO, 0, @first)
+        Ok(n) =>
+            assert n == 16, "record 0 still reads"
+        Err(_) =>
+            assert false, "only the rotted record is refused"
+
+    let fresh: Vec<u8> = bytes_of(R, 15)
+    wrote(@&g, R as u64, @fresh, 3)
+    var back: [16]u8 = [0; 16]
+    match file_read(@&g, INO, R as u64, @back)
+        Ok(n) =>
+            assert n == 16, "a write of the whole record replaces it unread"
+            for i in 0..16
+                assert back[i] == fresh.get(i), "the new bytes"
+        Err(_) =>
+            assert false, "the replaced record reads"
+    0
+
+[[test]]
+fn test_file_records_refuse_an_extent_value_that_is_not_one_edge() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let data: Vec<u8> = bytes_of(2 * R, 15)
+    wrote(@&g, 0, @data, 2)
+    let key: [17]u8 = record_key(1)
+    var short: [40]u8 = [0; 40]
+    match g.insert(@key, @short)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "insert"
+    match read_refused(@&g, R as u64)
+        Format(fe) =>
+            match fe
+                BadLength(n) =>
+                    assert n == 40, "names the value's length"
+                _ =>
+                    assert false, "BadLength"
+        _ =>
+            assert false, "Format"
+    let real: Edge = edge_of(@&g, 0)
+    var long: [81]u8 = [0; 81]
+    match edge_encode(@real, @long)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "encode"
+    match g.insert(@key, @long)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "insert"
+    match read_refused(@&g, R as u64)
+        Format(fe) =>
+            match fe
+                BadLength(n) =>
+                    assert n == 81, "a byte after the Edge"
+                _ =>
+                    assert false, "BadLength"
+        _ =>
+            assert false, "Format"
+    0
+
+[[test]]
+fn test_file_records_refuse_a_size_past_the_maximum_and_change_nothing() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let data: Vec<u8> = bytes_of(R + 1, 16)
+    wrote(@&g, 0, @data, 2)
+    let one_vec: Vec<u8> = bytes_of(1, 4)
+    let one: [u8] = one_vec[0..1]
+    match file_write(@&g, INO, FILE_SIZE_MAX, one, at(3), four_k())
+        Ok(_) =>
+            assert false, "a byte at the maximum"
+        Err(e) =>
+            match e
+                TooLarge => pass
+                _ =>
+                    assert false, "TooLarge"
+    match file_write(@&g, INO, 0xFFFFFFFFFFFFFFFF, one, at(3), four_k())
+        Ok(_) =>
+            assert false, "an offset at the top of u64"
+        Err(e) =>
+            match e
+                TooLarge => pass
+                _ =>
+                    assert false, "TooLarge"
+    match file_truncate(@&g, INO, FILE_SIZE_MAX + 1, at(3), four_k())
+        Ok(_) =>
+            assert false, "a size past the maximum"
+        Err(e) =>
+            match e
+                TooLarge => pass
+                _ =>
+                    assert false, "TooLarge"
+    let got: Vec<u8> = contents(@&g)
+    same(@got, @data)
+    assert stat_of(@&g, INO).change == 2, "a refused change takes no stamp"
+    0
+
+[[test]]
+fn test_file_records_crash_during_a_multi_record_write_keeps_the_committed_file() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let first: Vec<u8> = bytes_of(4 * R, 21)
+    wrote(@&g, 0, @first, 2)
+    committed(@&g)
+    let second: Vec<u8> = bytes_of(4 * R, 22)
+    let bytes: [u8] = second[0..second.len()]
+    let released: i64 = g.space().released.len()
+    g.device().dev.set_write_budget(2 * R / 512)
+    match file_write(@&g, INO, 0, bytes, at(3), four_k())
+        Ok(_) =>
+            assert false, "the device ran out of writes on the third record"
+        Err(e) =>
+            match e
+                Store(_) => pass
+                _ =>
+                    assert false, "Store"
+    g.device().dev.set_write_budget(-1)
+    let handed_back: i64 = g.space().released.len() - released
+    assert handed_back == 3, "the two records written and the one that failed are handed back"
+    let now: Vec<u8> = contents(@&g)
+    same(@now, @first)
+    g.device().dev.power_loss()
+    var again = remounted(@&g)
+    let got: Vec<u8> = contents(@&again)
+    same(@got, @first)
+    0
+
+[[test]]
+fn test_file_records_crash_inside_a_sync_keeps_the_committed_file() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let first: Vec<u8> = bytes_of(4 * R, 31)
+    wrote(@&g, 0, @first, 2)
+    committed(@&g)
+    let second: Vec<u8> = bytes_of(6 * R, 32)
+    wrote(@&g, 0, @second, 3)
+    match g.quiesce()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "quiesce"
+    g.device().dev.set_write_budget(2)
+    match g.sync()
+        Ok(_) =>
+            assert false, "the device ran out of writes"
+        Err(_) => pass
+    g.device().dev.set_write_budget(-1)
+    g.device().dev.power_loss()
+    var again = remounted(@&g)
+    let got: Vec<u8> = contents(@&again)
+    same(@got, @first)
+    0
+
+# A replaced record's blocks stay unused while a committed tree reaches
+# them: the space map hands back the last release first, so a free made too
+# soon is overwritten by the next file's records before the crash.
+[[test]]
+fn test_file_records_replaced_records_are_freed_only_after_three_groups() -> i32
+    var g = volume()
+    created(@&g, INO)
+    created(@&g, INO + 1)
+    var last: Vec<u8> = bytes_of(2 * R, 40)
+    wrote(@&g, 0, @last, 2)
+    committed(@&g)
+    for round in 0..6
+        let next: Vec<u8> = bytes_of(2 * R, 41 + round)
+        wrote(@&g, 0, @next, 3 + round)
+        let other: Vec<u8> = bytes_of(2 * R, 90 + round)
+        let bytes: [u8] = other[0..other.len()]
+        match file_write(@&g, INO + 1, 0, bytes, at(3 + round), four_k())
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "write the other file"
+        var crashed = remounted(@&g)
+        let got: Vec<u8> = contents(@&crashed)
+        same(@got, @last)
+        committed(@&g)
+        last = next
+    assert g.space().released.len() > 0, "replaced records were handed out again"
+    0
+
+[[test_helper]]
+fn bad_size(r: Result<u64, FileError>, want: u64)
+    match r
+        Ok(_) =>
+            assert false, "the bytes used are refused"
+        Err(e) =>
+            match e
+                Format(fe) =>
+                    match fe
+                        BadSize(n) =>
+                            assert n == want, "names the stored bytes used"
+                        _ =>
+                            assert false, "BadSize"
+                _ =>
+                    assert false, "Format"
+
+[[test]]
+fn test_file_records_a_plan_writes_first_and_names_its_records_only_when_applied() -> i32
+    var g = volume()
+    let data: Vec<u8> = bytes_of(100, 3)
+    var plan: Plan = Plan.new()
+    match plan_rewrite(@&plan, @&g, 0, None, data[0..data.len()])
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "rewrite"
+    match plan.used_after(0)
+        Ok(n) =>
+            assert n == BLOCK_SIZE as u64, "one block"
+        Err(_) =>
+            assert false, "used"
+    bad_size(plan.used_after(FILE_SIZE_MAX + 1), FILE_SIZE_MAX + 1)
+    match extent_of(@&g, INO, 0)
+        Ok(found) =>
+            assert found.is_none(), "a planned record is not named yet"
+        Err(_) =>
+            assert false, "extent"
+    match plan_apply(@plan, @&g, INO)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "apply"
+    let edge: Edge = edge_of(@&g, 0)
+    var rec: [128]u8 = [0; 128]
+    match record_read(@&g, @edge, 0, R, @rec)
+        Ok(_) =>
+            for i in 0..100
+                assert rec[i] == data.get(i), "the record's bytes"
+        Err(_) =>
+            assert false, "read"
+    var drop: Plan = Plan.new()
+    match plan_drop_from(@&drop, @&g, INO, 0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "drop"
+    bad_size(drop.used_after(0), 0)
+    let before: i64 = g.space().released.len()
+    var spare: Plan = Plan.new()
+    match plan_rewrite(@&spare, @&g, 1, None, data[0..data.len()])
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "rewrite"
+    plan_abandon(@spare, @&g)
+    assert g.space().released.len() == before + 1, "an abandoned plan hands its block back"
+    0
