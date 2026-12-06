@@ -12,8 +12,9 @@
 # a mutation after a check is what gets copied, never a stale snapshot.
 
 import syscall.runtime.argv {
-    ArgvStatus, ArgvCapture, ArgsLayout, ARGV_BYTES_MAX, ARGV_COUNT_MAX, CMDLINE_BYTES, ENVIRON,
-    argv_capture, argv_captured, args_layout, argv_buf, argv_offsets, argv_count, cmdline_pack
+    ArgvStatus, ArgvCapture, ArgsLayout, EnvStatus, EnvError, EnvCapture, ARGV_BYTES_MAX,
+    ARGV_COUNT_MAX, CMDLINE_BYTES, ENVIRON, argv_capture, argv_captured, args_layout, argv_buf,
+    argv_offsets, argv_count, cmdline_pack, env_capture, env_count, env_reset, check_env_entry
 }
 import ritzlib.strview { StrView }
 
@@ -244,6 +245,7 @@ fn in_stack(addr: u64) -> bool
 fn test_layout_passes_argv_and_the_environment() -> i32
     # argv_capture reads spawn_args' argv: the kernel's C ABI, an array of
     # NUL-terminated strings, which is what these literals are.
+    env_reset()
     var arr: [2]*u8
     arr[0] = c"prog"
     arr[1] = c"arg one"
@@ -264,6 +266,7 @@ fn test_layout_passes_argv_and_the_environment() -> i32
 # rather than none.
 [[test]]
 fn test_layout_without_argv_still_has_the_environment() -> i32
+    env_reset()
     var none: [1]*u8
     let cap: ArgvCapture = argv_capture(@none as **u8, 0, ok_check)
     assert cap.status == ArgvStatus.Ok
@@ -275,7 +278,8 @@ fn test_layout_without_argv_still_has_the_environment() -> i32
     assert vec_is_null(l.envp, 1)
     0
 
-# ============================================================================
+# =====================================================================    0
+
 # The cmdline a process keeps (/sys/proc/<pid>/cmdline)
 # ============================================================================
 
@@ -348,4 +352,151 @@ fn test_cmdline_pack_marks_a_truncated_line() -> i32
     assert packed.len == CMDLINE_BYTES, "cut to the buffer"
     assert packed.skip(CMDLINE_BYTES - 3).eq("..."), "ends in the marker"
     assert packed.get(CMDLINE_BYTES - 4) == 'a', "the kept bytes are the first"
+    0
+
+# A supplied NAME=VALUE is readable beside TMPDIR=/tmp. The child walks the
+# envp vector the way span_args does: each entry is the bytes, then a NUL.
+[[test]]
+fn test_layout_with_an_extra_entry_keeps_tmpdir() -> i32
+    env_reset()
+    var prog: [16]u8
+    var arr: [1]*u8
+    arr[0] = user_string("probe", @&prog)
+    let cap: ArgvCapture = argv_capture(@arr as **u8, 1, ok_check)
+    assert cap.status == ArgvStatus.Ok
+    var entry: [16]u8
+    var env: [1]*u8
+    env[0] = user_string("KEY=VALUE", @&entry)
+    let got: EnvCapture = env_capture(@env as **u8, 1, ok_check)
+    assert got.status == EnvStatus.Ok
+    let l: ArgsLayout = args_layout(stack_top(), 1, cap.bytes)
+    assert vec_entry_is(l.envp, 0, "TMPDIR=/tmp")
+    assert vec_entry_is(l.envp, 1, "KEY=VALUE")
+    assert vec_is_null(l.envp, 2)
+    assert vec_entry_is(l.argv, 0, "probe")
+    0
+
+# No extra entries leaves exactly TMPDIR=/tmp, including after a capture
+# that was reset.
+[[test]]
+fn test_layout_without_extra_entries_is_exactly_tmpdir() -> i32
+    var entry: [16]u8
+    var env: [1]*u8
+    env[0] = user_string("KEY=VALUE", @&entry)
+    let got: EnvCapture = env_capture(@env as **u8, 1, ok_check)
+    assert got.status == EnvStatus.Ok
+    env_reset()
+    var none: [1]*u8
+    let cap: ArgvCapture = argv_capture(@none as **u8, 0, ok_check)
+    assert cap.status == ArgvStatus.Ok
+    let l: ArgsLayout = args_layout(stack_top(), 0, cap.bytes)
+    assert vec_entry_is(l.envp, 0, "TMPDIR=/tmp")
+    assert vec_is_null(l.envp, 1)
+    0
+
+# An entry with no '=' is refused, and the layout does not keep it.
+[[test]]
+fn test_a_bad_entry_is_refused_and_not_kept() -> i32
+    match check_env_entry("KEY=VALUE")
+        Ok(_) => pass
+        Err(_) => return 1
+    match check_env_entry("novalue")
+        Ok(_) => return 2
+        Err(e) =>
+            match e
+                EnvError.BadEntry => pass
+    match check_env_entry("=missing")
+        Ok(_) => return 3
+        Err(_) => pass
+    var entry: [16]u8
+    var env: [1]*u8
+    env[0] = user_string("novalue", @&entry)
+    let got: EnvCapture = env_capture(@env as **u8, 1, ok_check)
+    assert got.status == EnvStatus.BadEntry
+    var none: [1]*u8
+    let cap: ArgvCapture = argv_capture(@none as **u8, 0, ok_check)
+    let l: ArgsLayout = args_layout(stack_top(), 0, cap.bytes)
+    assert vec_entry_is(l.envp, 0, "TMPDIR=/tmp")
+    assert vec_is_null(l.envp, 1)
+    0
+
+# Two pages of ordinary memory. The entry is placed so it begins on the
+# first and continues onto the second; the checker treats that second page
+# as not present.
+const CROSS_BYTES: i64 = 8192
+const PAGE_BYTES: u64 = 4096
+var g_cross: [CROSS_BYTES]u8
+
+# The page the checker rejects: the one the entry continues onto.
+var g_second_page: u64 = 0
+var g_second_checked: bool = false
+
+fn page_base(addr: u64) -> u64
+    addr - (addr & 4095)
+
+# 0 while the range stays off `g_second_page`. 1 when it touches that page,
+# which is the capture's signal to stop before loading a byte there.
+fn reject_second_page(ptr: *u8, len: u64) -> i64
+    let start: u64 = ptr as u64
+    let end: u64 = start + len
+    if (start < g_second_page + PAGE_BYTES) and (end > g_second_page)
+        g_second_checked = true
+        return 1
+    0
+
+# The first address past a page that begins inside `g_cross`, with two
+# bytes of the buffer before it and the rest of a short entry after it.
+fn crossing_boundary() -> u64
+    let base: u64 = @g_cross[0] as u64
+    var boundary: u64 = page_base(base) + PAGE_BYTES
+    if boundary < base + 2
+        boundary = boundary + PAGE_BYTES
+    boundary
+
+# An entry that starts on a readable page and continues onto a page the
+# checker rejects is a fault, and nothing is kept. The load must not run
+# ahead of the check: the first check covers only the tail of the first page.
+[[test]]
+fn test_an_entry_crossing_onto_an_unmapped_page_is_a_fault() -> i32
+    env_reset()
+    let base: u64 = @g_cross[0] as u64
+    let boundary: u64 = crossing_boundary()
+    let start: u64 = boundary - 2
+    assert start >= base, "the entry starts in the buffer"
+    assert start + 4 <= base + (CROSS_BYTES as u64), "the entry ends in the buffer"
+    let off: i64 = (start - base) as i64
+    g_cross[off] = 'K'
+    g_cross[off + 1] = '='
+    g_cross[off + 2] = 'V'
+    g_cross[off + 3] = 0
+    g_second_page = boundary
+    g_second_checked = false
+    var env: [1]*u8
+    env[0] = start as *u8
+    let got: EnvCapture = env_capture(@env as **u8, 1, reject_second_page)
+    assert got.status == EnvStatus.Fault, "the unmapped page is a fault"
+    assert g_second_checked, "the page after the first was checked"
+    assert env_count == 0, "a fault keeps nothing"
+    0
+
+# The same crossing in argv: the string's second page is rejected before
+# a byte of it is loaded.
+[[test]]
+fn test_an_argv_string_crossing_onto_an_unmapped_page_is_a_fault() -> i32
+    let base: u64 = @g_cross[0] as u64
+    let boundary: u64 = crossing_boundary()
+    let start: u64 = boundary - 2
+    let off: i64 = (start - base) as i64
+    g_cross[off] = 'K'
+    g_cross[off + 1] = '='
+    g_cross[off + 2] = 'V'
+    g_cross[off + 3] = 0
+    g_second_page = boundary
+    g_second_checked = false
+    var arr: [1]*u8
+    arr[0] = start as *u8
+    let cap: ArgvCapture = argv_capture(@arr as **u8, 1, reject_second_page)
+    assert cap.status == ArgvStatus.Fault, "the unmapped page is a fault"
+    assert g_second_checked, "the page after the first was checked"
+    assert argv_count == 0, "a fault keeps nothing"
     0
