@@ -4,10 +4,12 @@
 
 import ritzlib.gvec { Vec, vec_new }
 
-import imaging.image { ImageError, Rgba }
-import imaging.jpeg_colour { Plane, ycc_to_rgba }
-import imaging.jpeg_huffman { JpegBits, JpegHuffman, build_huffman }
+import imaging.image { Image, ImageError, Rgba }
+import imaging.jpeg_colour { Plane, planes_to_image, ycc_to_rgba }
+import imaging.jpeg_huffman { JpegBits, JpegHuffman, StandardTable, build_huffman }
 import imaging.jpeg_idct { idct_block }
+import imaging.jpeg_markers { APP0, DRI, EOI, MarkerReader, Segment, is_jpeg, is_other_frame }
+import imaging.jpeg_tables { Tables }
 
 
 # A table with codes 0 (1 bit) -> 'a', 10 -> 'b', 11 -> 'c'.
@@ -60,6 +62,49 @@ fn test_jpeg_bits_decodes_symbols_and_unstuffs() -> i32
     assert bits.bits(8) == 0xFF, "a stuffed 0xFF reads as data"
     assert not bits.overran(), "nothing past the data yet"
     assert bits.end_of_scan() == 3, "the EOI marker after the scan"
+    0
+
+
+# The symbols `data` holds in `table`'s codes; fails the test on a code the
+# table lacks.
+[[test_helper]]
+fn symbols_of(table: StandardTable, data: [u8], want: [u8])
+    let huffman: JpegHuffman = match JpegHuffman.standard(table)
+        Ok(t) => t
+        Err(_) =>
+            assert false, "an Annex K table builds"
+            return
+    var bits: JpegBits = JpegBits.new(data, 0)
+    for w in want
+        match bits.symbol(@huffman)
+            Ok(sym) =>
+                assert sym == w, "the symbol of T.81 Annex K's code"
+            Err(_) =>
+                assert false, "an Annex K code"
+
+
+# Codes from T.81 Tables K.3-K.6, packed most significant bit first.
+[[test]]
+fn test_jpeg_huffman_standard_has_annex_ks_codes() -> i32
+    # DC luminance: 00 is category 0, 010 is 1, 111111110 is 11.
+    let dc_luma: [1]u8 = [0x13]                # 00 010 011
+    let dc_luma_want: [3]u8 = [0, 1, 2]
+    symbols_of(StandardTable.DcLuma, @dc_luma, @dc_luma_want)
+    let dc_luma_last: [2]u8 = [0xFF, 0x00]     # 111111110 0000000
+    let category_11: [1]u8 = [11]
+    symbols_of(StandardTable.DcLuma, @dc_luma_last, @category_11)
+    # DC chrominance: 00, 01, 10 are categories 0, 1, 2.
+    let dc_chroma: [1]u8 = [0x1B]              # 00 01 10 11
+    let dc_chroma_want: [3]u8 = [0, 1, 2]
+    symbols_of(StandardTable.DcChroma, @dc_chroma, @dc_chroma_want)
+    # AC luminance: 1010 is EOB (0x00), 00 is 0x01, 11111111001 is ZRL (0xF0).
+    let ac_luma: [3]u8 = [0xA3, 0xFC, 0x80]    # 1010 00 11111111001 0000000
+    let ac_luma_want: [3]u8 = [0x00, 0x01, 0xF0]
+    symbols_of(StandardTable.AcLuma, @ac_luma, @ac_luma_want)
+    # AC chrominance: 00 is EOB, 01 is 0x01, 1111111010 is ZRL.
+    let ac_chroma: [2]u8 = [0x1F, 0xE8]        # 00 01 1111111010 00
+    let ac_chroma_want: [3]u8 = [0x00, 0x01, 0xF0]
+    symbols_of(StandardTable.AcChroma, @ac_chroma, @ac_chroma_want)
     0
 
 
@@ -137,6 +182,14 @@ fn test_ycc_to_rgba_matches_libjpeg() -> i32
     0
 
 
+# A `width` x `height` plane for upsample_into to fill.
+[[test_helper]]
+fn shaped(width: i64, height: i64) -> Plane
+    var full: Plane = Plane.empty()
+    assert full.reshape(width, height, width, height).is_ok(), "the plane allocates"
+    full
+
+
 [[test]]
 fn test_plane_upsample_h2v1_is_libjpegs_triangle_filter() -> i32
     var samples: Vec<u8> = vec_new<u8>()
@@ -144,13 +197,11 @@ fn test_plane_upsample_h2v1_is_libjpegs_triangle_filter() -> i32
     samples.push(100)
     samples.push(200)
     let plane: Plane = Plane { samples: samples, stride: 3, width: 3, height: 1 }
-    match plane.upsample(2, 1, 6, 1)
-        Ok(full) =>
-            let want: [6]u8 = [0, 25, 75, 125, 175, 200]
-            for x in 0..6
-                assert full.at(x, 0) == (want[x] as i64), "the filtered sample"
-        Err(_) =>
-            assert false, "upsampling allocates"
+    var full: Plane = shaped(6, 1)
+    plane.upsample_into(2, 1, @&full)
+    let want: [6]u8 = [0, 25, 75, 125, 175, 200]
+    for x in 0..6
+        assert full.at(x, 0) == (want[x] as i64), "the filtered sample"
     0
 
 
@@ -160,11 +211,123 @@ fn test_plane_upsample_replicates_a_narrow_plane() -> i32
     samples.push(40)
     samples.push(80)
     let plane: Plane = Plane { samples: samples, stride: 2, width: 2, height: 1 }
-    match plane.upsample(2, 2, 3, 2)
-        Ok(full) =>
-            assert full.at(0, 0) == 40, "a two-wide plane is not filtered"
-            assert full.at(1, 1) == 40, "copied down and across"
-            assert full.at(2, 1) == 80, "cropped to three columns"
+    var full: Plane = shaped(3, 2)
+    plane.upsample_into(2, 2, @&full)
+    assert full.at(0, 0) == 40, "a two-wide plane is not filtered"
+    assert full.at(1, 1) == 40, "copied down and across"
+    assert full.at(2, 1) == 80, "cropped to three columns"
+    0
+
+
+[[test]]
+fn test_plane_reshape_zeroes_and_keeps_a_large_enough_buffer() -> i32
+    var plane: Plane = shaped(4, 3)
+    plane.samples[11] = 9
+    assert plane.reshape(4, 2, 3, 2).is_ok(), "a smaller shape"
+    assert plane.samples.len() == 12, "the buffer is kept"
+    assert plane.width == 3 and plane.height == 2 and plane.stride == 4, "the new shape"
+    plane.samples[7] = 9
+    assert plane.reshape(4, 3, 4, 3).is_ok(), "the first shape again"
+    assert plane.at(3, 1) == 0, "every sample is zero again"
+    assert plane.reshape(8, 3, 8, 3).is_ok(), "a larger shape"
+    assert plane.samples.len() == 24, "a new buffer"
+    0
+
+
+[[test]]
+fn test_marker_reader_walks_segments() -> i32
+    # SOI, an APP0 of two data bytes, a fill byte, EOI.
+    let file: [10]u8 = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 'a', 'b', 0xFF, 0xFF]
+    let bytes: [u8] = @file
+    assert is_jpeg(bytes), "SOI first"
+    assert not is_jpeg(bytes[2..bytes.len]), "no SOI"
+    var markers: MarkerReader = MarkerReader.new(@file)
+    match markers.next()
+        Ok(found) =>
+            match found
+                Some(s) =>
+                    assert s.kind == APP0, "the APP0"
+                    assert s.data.len == 2 and s.data[0] == 'a', "its data, past the length"
+                None =>
+                    assert false, "a segment"
         Err(_) =>
-            assert false, "upsampling allocates"
+            assert false, "the APP0 reads"
+    match markers.next()
+        Ok(found) =>
+            assert found.is_none(), "0xFF 0xFF is fill, not a marker"
+        Err(_) =>
+            assert false, "the end of the data is not an error"
+    let cut: [6]u8 = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x08]
+    var short: MarkerReader = MarkerReader.new(@cut)
+    match short.next()
+        Ok(_) =>
+            assert false, "a segment longer than the data"
+        Err(e) =>
+            match e
+                ImageError.Truncated => pass
+                _ =>
+                    assert false, "is Truncated"
+    assert is_other_frame(0xC3), "SOF3 is lossless"
+    assert not is_other_frame(0xC4), "DHT is not a frame"
+    assert not is_other_frame(0xC0), "SOF0 is read"
+    assert EOI == 0xD9, "EOI"
+    0
+
+
+[[test]]
+fn test_tables_reset_installs_annex_k_in_slots_0_and_1() -> i32
+    var tables: Tables = Tables.new()
+    assert tables.reset().is_ok(), "the slots allocate"
+    assert tables.dc[0].defined and tables.dc[1].defined, "DC slots 0 and 1"
+    assert tables.ac[0].defined and tables.ac[1].defined, "AC slots 0 and 1"
+    assert not tables.dc[2].defined and not tables.ac[3].defined, "Annex K has no slot 2 or 3"
+    assert not tables.quant[0].defined, "no quantization table"
+    let interval: [2]u8 = [0x00, 0x05]
+    let dri: Segment = Segment { kind: DRI, data: @interval }
+    assert tables.define(@dri).is_ok(), "a DRI"
+    assert tables.restart_interval == 5, "five MCUs"
+    assert tables.reset().is_ok(), "the next image"
+    assert tables.restart_interval == 0, "starts with no restart interval"
+    let whole: [u8] = @interval
+    let short_dri: Segment = Segment { kind: DRI, data: whole[0..1] }
+    match tables.define(@short_dri)
+        Ok(_) =>
+            assert false, "a one-byte DRI"
+        Err(e) =>
+            match e
+                ImageError.BadHeader => pass
+                _ =>
+                    assert false, "is BadHeader"
+    0
+
+
+# A 1x1 plane holding `sample`.
+fn one_sample(sample: u8) -> Plane
+    var samples: Vec<u8> = vec_new<u8>()
+    samples.push(sample)
+    Plane { samples: samples, stride: 1, width: 1, height: 1 }
+
+
+[[test]]
+fn test_planes_to_image_reads_grey_or_ycbcr() -> i32
+    var img: Image = Image.empty()
+    assert img.resize(1, 1).is_ok(), "a 1x1 image"
+    var planes: Vec<Plane> = vec_new<Plane>()
+    planes.push(one_sample(90))
+    planes.push(one_sample(128))
+    planes.push(one_sample(255))
+    planes_to_image(planes[0..1], @&img)
+    match img.pixel(0, 0)
+        Some(p) =>
+            assert p.r == 90 and p.g == 90 and p.b == 90 and p.a == 255, "one plane is grey"
+        None =>
+            assert false, "the pixel"
+    planes_to_image(planes[0..3], @&img)
+    let want: Rgba = ycc_to_rgba(90, 128, 255)
+    match img.pixel(0, 0)
+        Some(p) =>
+            assert p.r == want.r and p.g == want.g and p.b == want.b, "three planes are YCbCr"
+            assert p.r != p.g, "Cr shifts red from green"
+        None =>
+            assert false, "the pixel"
     0

@@ -1,0 +1,126 @@
+# lib/mjpeg.ritz - MJPEG packets to RGBA8 frames.
+#
+# An MJPEG stream (an AVI's video, a UVC camera's frames) is one JPEG per
+# packet, usually without DHT: jpeg_decode supplies Annex K's tables. An AVI
+# of interlaced video sends each frame as its two fields, two JPEGs in one
+# packet, with an AVI1 APP0 saying which field comes first; `MjpegDecoder`
+# weaves them into one frame. It keeps every buffer it allocates, so a player
+# decoding frames of one size into one Image allocates nothing after the
+# first.
+
+import ritzlib.result { Result }
+
+import image { Image, ImageError, RGBA_BYTES }
+import jpeg_decode { JpegDecoder }
+import jpeg_markers { APP0, EOI, MarkerReader, SOF0, SOF1, SOS, Segment, is_jpeg }
+
+# An AVI MJPEG frame's APP0: "AVI1", then its field polarity.
+const AVI1_TAG: [4]u8 = ['A', 'V', 'I', '1']
+const AVI1_TOP_FIRST: u8 = 1
+const AVI1_BOTTOM_FIRST: u8 = 2
+
+
+# How an AVI MJPEG frame is sent (the OpenDML AVI1 APP0's polarity). An
+# interlaced frame is two JPEGs, one per field: the top field holds rows 0,
+# 2, 4, ... and the bottom field rows 1, 3, 5, ... AVI1 counts lines from 1,
+# so it calls the top field odd (polarity 1) and the bottom even (2).
+pub enum FieldOrder
+    Whole                       # one JPEG is the whole frame
+    TopFirst                    # the top field, then the bottom
+    BottomFirst                 # the bottom field, then the top
+
+
+# What the AVI1 APP0 before the frame header of the JPEG in `bytes` says of
+# its fields; Whole without one, with another polarity, or when the segments
+# do not read (the decode reports why).
+pub fn field_order(bytes: [u8]) -> FieldOrder
+    var markers: MarkerReader = MarkerReader.new(bytes)
+    loop
+        let segment: Segment = match markers.next()
+            Ok(found) =>
+                match found
+                    Some(s) => s
+                    None => return FieldOrder.Whole
+            Err(_) => return FieldOrder.Whole
+        let past_header: bool = segment.kind == SOF0 or segment.kind == SOF1 or segment.kind == SOS
+        if past_header or segment.kind == EOI
+            return FieldOrder.Whole
+        if segment.kind == APP0 and is_avi1(segment.data)
+            let polarity: u8 = segment.data[AVI1_TAG.len]
+            if polarity == AVI1_TOP_FIRST
+                return FieldOrder.TopFirst
+            if polarity == AVI1_BOTTOM_FIRST
+                return FieldOrder.BottomFirst
+            return FieldOrder.Whole
+
+
+# True for an AVI1 APP0's data: the tag and at least the polarity byte.
+fn is_avi1(data: [u8]) -> bool
+    if data.len <= AVI1_TAG.len
+        return false
+    for i in 0..AVI1_TAG.len
+        if data[i] != AVI1_TAG[i]
+            return false
+    true
+
+
+# Decodes MJPEG packets, whole frames or field pairs, into the caller's image.
+pub struct MjpegDecoder
+    jpeg: JpegDecoder
+    top: Image                  # a field pair's top field: rows 0, 2, 4, ...
+    bottom: Image               # and its bottom field: rows 1, 3, 5, ...
+
+
+impl MjpegDecoder
+    # A decoder that has decoded nothing; it allocates on its first packet.
+    pub fn new() -> MjpegDecoder
+        MjpegDecoder { jpeg: JpegDecoder.new(), top: Image.empty(), bottom: Image.empty() }
+
+    # Decodes the MJPEG packet `packet` into `frame`, resized to the frame
+    # (its buffer kept when the size is unchanged). Nothing is allocated when
+    # the previous packet was the same size and layout.
+    #
+    # Errors: jpeg_decode's, for either field; MissingChunk when an
+    # interlaced packet has no second JPEG; BadHeader when its fields differ
+    # in width, or the bottom field is neither the top's height nor one row
+    # shorter. `frame` is unspecified after an error.
+    pub fn decode_into(self: @&MjpegDecoder, packet: [u8], frame: @&Image) -> Result<(), ImageError>
+        match field_order(packet)
+            FieldOrder.Whole =>
+                self.jpeg.decode_into(packet, frame)?
+                return Ok(())
+            FieldOrder.TopFirst =>
+                let used: i64 = self.jpeg.decode_into(packet, @&self.top)?
+                self.jpeg.decode_into(second_field(packet, used)?, @&self.bottom)?
+            FieldOrder.BottomFirst =>
+                let used: i64 = self.jpeg.decode_into(packet, @&self.bottom)?
+                self.jpeg.decode_into(second_field(packet, used)?, @&self.top)?
+        weave(@self.top, @self.bottom, frame)
+
+
+# The JPEG after the first `used` bytes of `packet`, past whatever padding
+# the encoder put between the fields. MissingChunk when there is none.
+fn second_field(packet: [u8], used: i64) -> Result<[u8], ImageError>
+    var at: i64 = used
+    while at + 1 < packet.len
+        if is_jpeg(packet[at..packet.len])
+            return Ok(packet[at..packet.len])
+        at += 1
+    Err(ImageError.MissingChunk("the second field of an interlaced MJPEG frame"))
+
+
+# `frame` as the rows of `top` and `bottom` interleaved, the top field's
+# first. BadHeader when they differ in width, or `bottom` is neither `top`'s
+# height nor one row shorter.
+fn weave(top: @Image, bottom: @Image, frame: @&Image) -> Result<(), ImageError>
+    let shorter_by: i64 = top.height - bottom.height
+    if top.width != bottom.width or shorter_by < 0 or shorter_by > 1
+        return Err(ImageError.BadHeader)
+    frame.resize(top.width, top.height + bottom.height)?
+    let stride: i64 = top.width * RGBA_BYTES
+    for y in 0..frame.height
+        let line: i64 = (y / 2) * stride
+        let source: [u8] = if y % 2 == 0 then top.bytes() else bottom.bytes()
+        let row: [u8] = frame.row_mut(y)
+        row.copy_from(source[line..(line + stride)])
+    Ok(())
