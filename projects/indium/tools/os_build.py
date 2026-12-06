@@ -6,8 +6,8 @@ and the boot media -- is built once per compiler per gate into
 `out/<compiler>/<profile>/` and consumed read-only by every boot step. The
 MANIFEST records what a boot must check before it runs: the compiler identity
 (its name, and the sha256 of its binary when it has one), the object profile,
-the source-tree key (the git HEAD the build ran on), and the sha256 of every
-file in the directory.
+the source-tree key (the git HEAD the build ran on, plus a digest of any
+uncommitted change), and the sha256 of every file in the directory.
 
 A boot refuses an `out/` whose MANIFEST does not name the tree the boot is
 running on, or whose files no longer hash to the values the MANIFEST records.
@@ -17,8 +17,12 @@ image another tree (or another compiler) built.
 Subcommands
 -----------
 tree ROOT
-    Print the source-tree key: `git rev-parse HEAD`, or nothing when ROOT is
-    not inside a git checkout (a test's fake tree).
+    Print the source-tree key: `git rev-parse HEAD` for a clean checkout,
+    `<HEAD>-dirty-<digest>` when the working tree differs from HEAD (a
+    tracked edit, staged or not, or a new file git does not ignore), or
+    nothing when ROOT is not inside a git checkout (a test's fake tree).
+    Two different edits of one commit are two keys, so a build of one is
+    never taken for the other.
 write OUT --compiler C --profile P --tree KEY [--compiler-bin BIN] FILE...
     Write OUT/MANIFEST recording C, P, KEY, the sha256 of BIN (the compiler
     binary; empty when not given) and the sha256 of every FILE (relative
@@ -56,12 +60,57 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+DIRTY = "-dirty-"
+
+
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True)
+
+
+def _dirty_digest(root: Path) -> str:
+    """A digest of how ROOT's working tree differs from HEAD, or "" when it
+    does not: the binary diff of every tracked file, then each untracked,
+    unignored file's path and bytes."""
+    diff = _git(root, "diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD")
+    untracked = _git(root, "ls-files", "-z", "--others", "--exclude-standard")
+    if diff.returncode != 0 or untracked.returncode != 0:
+        raise RuntimeError(f"git could not diff {root}: "
+                           f"{(diff.stderr or untracked.stderr).decode(errors='replace').strip()}")
+    names = sorted(n for n in untracked.stdout.split(b"\0") if n)
+    if not diff.stdout and not names:
+        return ""
+    h = hashlib.sha256(diff.stdout)
+    for name in names:
+        h.update(b"\0" + name + b"\0")
+        path = root / name.decode(errors="surrogateescape")
+        h.update(path.readlink().as_posix().encode() if path.is_symlink()
+                 else path.read_bytes())
+    return h.hexdigest()[:16]
+
+
 def tree_key(root: Path) -> str:
-    r = subprocess.run(
-        ["git", "-C", str(root), "rev-parse", "HEAD"],
-        capture_output=True, text=True,
-    )
-    return r.stdout.strip() if r.returncode == 0 else ""
+    head = _git(root, "rev-parse", "HEAD")
+    if head.returncode != 0:
+        return ""
+    top = Path(_git(root, "rev-parse", "--show-toplevel").stdout.decode().strip())
+    key = head.stdout.decode().strip()
+    dirty = _dirty_digest(top)
+    return f"{key}{DIRTY}{dirty}" if dirty else key
+
+
+def short_key(key: str) -> str:
+    """A key as a refusal prints it: the commit's first 12 digits, and the
+    dirty digest when there is one."""
+    head, sep, dirty = key.partition(DIRTY)
+    return head[:12] + sep + dirty
+
+
+def cmd_tree(args) -> int:
+    try:
+        print(tree_key(Path(args.root)))
+    except (OSError, RuntimeError) as e:
+        return _fail(f"no source-tree key for {args.root}: {e}")
+    return 0
 
 
 def load(out: Path) -> dict | None:
@@ -98,7 +147,7 @@ def cmd_write(args) -> int:
     }
     (out / "MANIFEST").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
     print(f"wrote {out / 'MANIFEST'} ({len(files)} files, compiler={args.compiler}, "
-          f"tree={args.tree[:12] or '-'})")
+          f"tree={short_key(args.tree) or '-'})")
     return 0
 
 
@@ -115,10 +164,10 @@ def cmd_check(args) -> int:
                      f"not {args.compiler}")
     if args.tree and not record.get("source_tree"):
         return _fail(f"{out}/MANIFEST names no source tree, so it can't be this "
-                     f"checkout's {args.tree[:12]}; rebuild the OS")
+                     f"checkout's {short_key(args.tree)}; rebuild the OS")
     if args.tree and record.get("source_tree") != args.tree:
-        return _fail(f"{out}/MANIFEST was built from tree {record['source_tree'][:12]} "
-                     f"but this checkout is {args.tree[:12]}; rebuild the OS")
+        return _fail(f"{out}/MANIFEST was built from tree {short_key(record['source_tree'])} "
+                     f"but this checkout is {short_key(args.tree)}; rebuild the OS")
     for rel, want in (record.get("files") or {}).items():
         p = out / rel
         if not p.is_file():
@@ -156,7 +205,7 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("tree", help="print the source-tree key")
     p.add_argument("root")
-    p.set_defaults(func=lambda a: print(tree_key(Path(a.root))) or 0)
+    p.set_defaults(func=cmd_tree)
 
     p = sub.add_parser("write", help="write OUT/MANIFEST")
     p.add_argument("out")

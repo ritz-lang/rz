@@ -48,7 +48,7 @@
 #
 #   docker run --rm --network=none --security-opt seccomp=unconfined \
 #     -e RZ_ROOT=/ws -v "$PWD:/ws:ro" -v "$PWD/out:/out" \
-#     rz-builder:<tag> os --tree "$(git rev-parse HEAD)"
+#     rz-builder:<tag> os --tree "$(python3 projects/indium/tools/os_build.py tree .)"
 #
 # builds the OS layer of the mounted checkout (AGAST #5070): its
 # projects/indium/tools/build_os.sh, with the image's ritz1 and nothing else,
@@ -89,9 +89,10 @@ while [[ $# -gt 0 ]]; do
 done
 if [[ $MODE == os ]]; then
     [[ $# -eq 0 && $BUILD_ONLY -eq 0 && $CACHE_KEY_ONLY -eq 0 ]] || usage
-    # The tree key a boot checks the MANIFEST against: a git object name.
-    if [[ ! $TREE =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
-        echo "rz-builder: os needs --tree <the checkout's git HEAD>, got '$TREE'" >&2
+    # The tree key a boot checks the MANIFEST against: a git object name,
+    # and the digest of an uncommitted change when there is one.
+    if [[ ! $TREE =~ ^[0-9a-f]{40}([0-9a-f]{24})?(-dirty-[0-9a-f]{16})?$ ]]; then
+        echo "rz-builder: os needs --tree <the checkout's os_build.py tree key>, got '$TREE'" >&2
         exit 2
     fi
 else

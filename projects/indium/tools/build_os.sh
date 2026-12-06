@@ -23,9 +23,12 @@
 #
 # Environment: COMPILER (default RZ_OS_COMPILER, else ritz1_bootstrap;
 # overridden by the first argument; ritz0 builds only when named),
-# PROFILE (default debug), OS_TREE (the source-tree key; default the git HEAD.
-# The builder image has no git, so `rz-builder os` passes it in). Exit 0 built or already up to date; 1 a build
-# failed; 3 a toolchain binary is missing (rz's EXIT_SETUP, AGAST #1845).
+# PROFILE (default debug), OS_TREE (the source-tree key; default
+# `os_build.py tree`: the git HEAD, plus a digest of any uncommitted change,
+# so an edit is built rather than answered with its commit's image. The
+# builder image has no git, so `rz-builder os` passes it in). Exit 0 built or
+# already up to date; 1 a build failed, or the tree changed while it built;
+# 3 a toolchain binary is missing (rz's EXIT_SETUP, AGAST #1845).
 
 set -u
 
@@ -44,7 +47,10 @@ esac
 PROFILE="${PROFILE:-debug}"
 OUT_DIR="$ROOT_DIR/out/$COMPILER/$PROFILE"
 
-TREE="${OS_TREE:-$(python3 "$OS_BUILD_PY" tree "$ROOT_DIR")}"
+TREE="${OS_TREE:-}"
+if [ -z "${OS_TREE:-}" ]; then
+    TREE="$(python3 "$OS_BUILD_PY" tree "$ROOT_DIR")" || exit 1
+fi
 # The compiler's binary, which the MANIFEST names by sha256. ritz0 is Python
 # and has none.
 case "$COMPILER" in
@@ -97,6 +103,17 @@ COMPILER="$COMPILER" python3 "$SCRIPT_DIR/indium_build.py" stage --no-build \
 # with the host goliath CLI.
 (cd "$ROOT_DIR" && ./rz build goliath --compiler "$COMPILER") \
     || { echo "FAIL: building the goliath CLI failed"; exit 1; }
+
+# The tree the build read must still be the tree: an edit made while it ran
+# leaves no key that names what was built.
+if [ -z "${OS_TREE:-}" ]; then
+    now="$(python3 "$OS_BUILD_PY" tree "$ROOT_DIR")" || exit 1
+    if [ "$now" != "$TREE" ]; then
+        echo "FAIL: the source tree changed during the build ($TREE -> $now); rebuild the OS"
+        git -C "$ROOT_DIR" status --short | head -20
+        exit 1
+    fi
+fi
 
 # The MANIFEST: compiler identity, object profile, source-tree key, and the
 # sha256 of every file in out/. Written from inside OUT_DIR so the file paths
