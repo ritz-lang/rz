@@ -353,6 +353,76 @@ fn main() -> i32
                 break
     i + 2
 """, 6),
+    # A loop whose only `break` is an arm of a value `match` leaves it, in
+    # every slot that value can fill.
+    "loop_left_from_a_let_match_arm_then_code": ("""\
+fn main() -> i32
+    var i: i32 = 0
+    loop
+        let step: i32 = match i
+            4 => break
+            _ => 1
+        i = i + step
+    i + 3
+""", 7),
+    "loop_left_from_an_assigned_match_arm_then_code": ("""\
+fn main() -> i32
+    var i: i32 = 0
+    var step: i32 = 0
+    loop
+        step = match i
+            4 => break
+            _ => 1
+        i = i + step
+    i + 3
+""", 7),
+    "loop_left_from_a_field_match_arm_then_code": ("""\
+struct S
+    step: i32
+fn main() -> i32
+    var i: i32 = 0
+    var s: S = S { step: 0 }
+    loop
+        s.step = match i
+            4 => break
+            _ => 1
+        i = i + s.step
+    i + 3
+""", 7),
+    "loop_left_from_an_indexed_match_arm_then_code": ("""\
+fn main() -> i32
+    var i: i32 = 0
+    var steps: [2]i32 = [0, 0]
+    loop
+        steps[0] = match i
+            4 => break
+            _ => 1
+        i = i + steps[0]
+    i + 3
+""", 7),
+    "loop_left_from_a_tuple_match_arm_then_code": ("""\
+fn main() -> i32
+    var i: i32 = 0
+    loop
+        let (step, _) = match i
+            4 => break
+            _ => (1 as i32, 0)
+        i = i + step
+    i + 3
+""", 7),
+    "loop_left_from_a_returned_match_arm_then_code": ("""\
+fn f(n: i32) -> i32
+    var i: i32 = n
+    loop
+        i = i + 1
+        if i > 9
+            return match i
+                10 => break
+                _ => i
+    i
+fn main() -> i32
+    f(0)
+""", 10),
     # Only the literal `true` makes a `while` infinite.
     "while_cond_then_code": ("""\
 fn main() -> i32
