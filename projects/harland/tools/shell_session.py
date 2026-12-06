@@ -701,9 +701,10 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
 
     # IPv6 address configuration: netd forms its link-local address, solicits
     # slirp's router and forms a fec0::/64 address from the advertisement
-    # (SLAAC with DAD), and the advertisement's RDNSS option names fec0::3.
-    # The RS delay and two DAD timers take a few seconds after link up, so
-    # the listing is polled.
+    # (SLAAC with DAD). The RS delay and two DAD timers take a few seconds
+    # after link up, so the listing is polled. slirp's advertisement carries
+    # no RDNSS option, so /sys/net/eth0/dns6 is host-tested only
+    # (test_netsvc.ritz).
     addr6: list[str] = []
     for _ in range(ADDR6_POLLS):
         con.type_line("cat /sys/net/eth0/addr6")
@@ -717,10 +718,6 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
                  and any(line.startswith("fec0::") for line in addr6),
                  "`cat /sys/net/eth0/addr6`: a link-local address and a fec0::/64 "
                  "address SLAAC formed from slirp's router advertisement", out)
-    con.type_line("cat /sys/net/eth0/dns6")
-    out = con.expect(PROMPT, timeout)
-    fails += _ok(out is not None and _listing(_lines(out[: -len(PROMPT)])) == ["fec0::3"],
-                 "`cat /sys/net/eth0/dns6`: the advertisement's RDNSS server fec0::3", out)
 
     # IPv6: the same path over ICMPv6 to slirp's gateway fec0::2 (AGAST
     # #5392), from the SLAAC address.
