@@ -826,6 +826,16 @@ def test_uninitialised_copy_array_accepted(tmp_path, compiler):
     assert comp.returncode == 0 and ll.exists(), f"{compiler}:\n{out[-2000:]}"
 
 
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_uninitialised_empty_drop_array_accepted(tmp_path, compiler):
+    """A `[0]S` has no element to hold a value, so it needs no initialiser
+    (§3.3), on ritz0 as on ritz1, and drops nothing."""
+    body = ("fn count(xs: [S]) -> i64\n    xs.len\n"
+            "fn f()\n    var a: [0]S\n    D = D + count(@a)\n")
+    rc = _run(compiler, tmp_path, "uninit_empty", _source(body, "f()", 0))
+    assert rc == 42, f"{compiler}: D % 200 == {rc}, spec says D == 0"
+
+
 # Storing into an element of a moved-out array is a use of the moved value
 # (AGAST #3434): `h.a` as `a`, though `h` itself still holds `n`.  Each row:
 # body, the moved path, the store's line:col and the move's, both as lines

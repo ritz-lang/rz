@@ -254,7 +254,8 @@ class MoveTypes:
                            for v in self.enums[ty.name].variants for t in v.fields)
             return False
         if isinstance(ty, rast.ArrayType):
-            return self.is_move_only(ty.inner)
+            # A `[0]T` holds no T, so it owns nothing to drop (§3.3).
+            return ty.size != 0 and self.is_move_only(ty.inner)
         if isinstance(ty, rast.TupleType):
             return any(self.is_move_only(t) for t in ty.elements)
         # Pointers, references, fn types, SIMD vectors: copies.

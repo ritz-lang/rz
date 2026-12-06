@@ -497,7 +497,7 @@ class CallEmitter:
             # (_emit_vec_span_slice), as into a Span let.  AGAST #2296:
             # `Span.empty()` takes its T from the param, not from whatever
             # slot encloses the call; so does `Slot.mk(5)` (AGAST #2185).
-            return self._emit_slice_into(a, slot)
+            return self._emit_for_slot(a, slot)
         return self._emit_into_array_slot(a, slot)
 
     def _emit_extern_call(self, call: rast.Call, fname: str) -> ir.Value:

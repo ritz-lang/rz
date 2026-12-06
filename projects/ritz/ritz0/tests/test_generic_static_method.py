@@ -213,6 +213,15 @@ INFERRED = {
     "generic_body": (SLOT + "fn wrap<T>(x: T) -> Slot<T>\n    Slot.mk(x)\n"
                      "fn main() -> i32\n    let v: u8 = 7\n    match wrap(v)\n"
                      "        Full(x) => x as i32\n        Empty => 1\n", 7),
+    # A struct literal's field in a generic body: the field's instance, as
+    # `Arena.new()` builds goliath's NodeCache<K, V>.  Nothing else binds T.
+    "generic_body_field": (
+        "struct Tag<T>\n    n: i64\n"
+        "impl<T> Tag<T>\n    fn mk() -> Tag<T>\n        Tag<T> { n: 3 }\n"
+        "struct Pair<T>\n    tag: Tag<T>\n    v: T\n"
+        "fn pair<T>(v: T) -> Pair<T>\n    Pair<T> { tag: Tag.mk(), v: v }\n"
+        "fn main() -> i32\n    let v: u8 = 4\n    let p: Pair<u8> = pair(v)\n"
+        "    (p.tag.n + p.v as i64) as i32\n", 7),
 }
 
 

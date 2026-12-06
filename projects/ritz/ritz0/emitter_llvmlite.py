@@ -6168,7 +6168,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     elif self._is_range_index(fn_def.body.expr):
                         # AGAST #2877: a Vec slice as a `-> Span<T>` tail is
                         # a view, as after `return`.
-                        last_val = self._emit_slice_into(fn_def.body.expr, fn_def.ret_type)
+                        last_val = self._emit_for_slot(fn_def.body.expr, fn_def.ret_type)
                     else:
                         # #1444: the tail is a `return`, so it gets the #1396
                         # literal context a `return` gets: `8 << (k & 3)` in a
@@ -10905,9 +10905,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         return (isinstance(expr, (rast.Index, rast.SliceExpr))
                 and (isinstance(expr, rast.SliceExpr) or isinstance(expr.index, rast.Range)))
 
-    def _emit_slice_into(self, expr: rast.Expr, slot: Optional[rast.Type]) -> ir.Value:
-        """Emit the slice `expr` into a `slot`-typed place: a Vec slice into
-        a Span slot is a view (_expects_span), as for a Span let (AGAST #2877)."""
+    def _emit_for_slot(self, expr: rast.Expr, slot: Optional[rast.Type]) -> ir.Value:
+        """Emit `expr` into a `slot`-typed place, whose type it may take: a Vec
+        slice into a Span slot is a view (_expects_span), as for a Span let
+        (AGAST #2877), and `Cell.mk()` is on the slot's instance."""
         saved = self.expected_ritz_type
         self.expected_ritz_type = slot
         try:
@@ -12464,7 +12465,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             field_val = self._emit_enum_variant_with_type(field_expr, field_enum)
         elif self._is_range_index(field_expr):
             # AGAST #1293: a `Span<T>` field is a view slot, as for a let.
-            field_val = self._emit_slice_into(field_expr, expected_type)
+            field_val = self._emit_for_slot(field_expr, expected_type)
+        elif self._is_generic_static_call(field_expr):
+            # `S<T> { c: Cell.mk() }` in a generic body, which monomorph_infer
+            # leaves alone: the call is on the field's instance (§11.3).
+            field_val = self._emit_for_slot(field_expr, expected_type)
         else:
             field_val = self._emit_into_array_slot(field_expr, expected_type)
         field_ty = self._ritz_type_to_llvm(expected_type)
@@ -14611,7 +14616,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if has_no_value(val) or not isinstance(declared_ty, ir.IdentifiedStructType):
             return None
         actual = val.type
-        if isinstance(actual, ir.PointerType) and isinstance(actual.pointee, ir.IdentifiedStructType):
+        lent = isinstance(actual, ir.PointerType) and isinstance(actual.pointee, ir.IdentifiedStructType)
+        if lent:
             actual = actual.pointee
         if not isinstance(actual, ir.IdentifiedStructType) or actual == declared_ty:
             return None
@@ -14619,6 +14625,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         declared, found = names.get(declared_ty), names.get(actual)
         if declared is None or found is None or declared == found:
             return None
+        if lent and declared.startswith('Span$') and found.startswith('Vec$'):
+            return None     # `@v` is a view of its elements (§13); _convert_type builds it
         return declared, found
 
     def _reject_another_struct_return(self, val: ir.Value, ret_type: ir.Type, span) -> None:
