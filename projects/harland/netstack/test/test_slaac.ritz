@@ -642,3 +642,78 @@ fn test_router_solicitations_are_delayed_and_bounded() -> i32
     assert s.next_router_solicitation(fourth_due).is_none(), "no fourth"
     assert not s.router_solicitation_sent(fourth_due), "the limit holds"
     0
+
+# ---------------------------------------------------------------------------
+# What the caller's timers and filters read
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_next_deadline_is_the_first_solicitation_then_the_dad_timer() -> i32
+    var s: Slaac = Slaac.new(default_config())
+    assert s.next_deadline().is_none(), "nothing runs before start"
+    var rng: FixedRng = FixedRng { value: 500 }
+    match slaac_start<FixedRng>(@&s, 1000, @&rng)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the link-local address fits the table"
+    # The DAD probe is due at once, ahead of the solicitation's delay.
+    assert s.next_deadline().unwrap_or(0) == 1000, "the probe is due now"
+    let ll: Ipv6Addr = addr_at(@s, 0)
+    assert s.probe_sent(@ll, 1000), "the probe goes out"
+    assert s.next_deadline().unwrap_or(0) == 1500, "the solicitation's random delay"
+    assert s.router_solicitation_sent(1500), "the solicitation goes out"
+    assert s.next_deadline().unwrap_or(0) == 1000 + SLAAC_RETRANS_TIMER_MS, "the DAD timer"
+    s.tick(1000 + SLAAC_RETRANS_TIMER_MS)
+    assert s.next_deadline().unwrap_or(0) == 1500 + SLAAC_RTR_SOLICITATION_INTERVAL_MS, "the next solicitation"
+    0
+
+[[test]]
+fn test_next_deadline_follows_a_finite_lifetime() -> i32
+    var config: SlaacConfig = default_config()
+    config.dad_transmits = 0
+    var s: Slaac = Slaac.new(config)
+    started(@&s, 0)
+    s.tick(0)
+    for i in 0..SLAAC_MAX_RTR_SOLICITATIONS
+        assert s.router_solicitation_sent((i as u64) * SLAAC_RTR_SOLICITATION_INTERVAL_MS), "each solicitation"
+    assert s.next_deadline().is_none(), "the link-local address lives forever"
+    assert accepted(@&s, prefix_a(), 20000) == SlaacPrefixUpdate.Formed, "formed"
+    s.tick(20000)
+    assert s.next_deadline().unwrap_or(0) == 20000 + 100 * 1000, "the preferred lifetime ends first"
+    s.tick(20000 + 100 * 1000)
+    assert s.next_deadline().unwrap_or(0) == 20000 + 300 * 1000, "then the valid lifetime"
+    0
+
+[[test]]
+fn test_is_usable_only_after_dad() -> i32
+    var s: Slaac = Slaac.new(default_config())
+    started(@&s, 0)
+    let ll: Ipv6Addr = addr_at(@s, 0)
+    assert not s.is_usable(@ll, 0), "tentative"
+    assert s.is_tentative(@ll), "DAD is running"
+    complete_dad(@&s, 0)
+    assert s.is_usable(@ll, SLAAC_RETRANS_TIMER_MS), "preferred"
+    assert not s.is_tentative(@ll), "DAD finished"
+    let other: Ipv6Addr = addr([0xFE80, 0, 0, 0, 0, 0, 0, 2])
+    assert not s.is_usable(@other, SLAAC_RETRANS_TIMER_MS), "not ours"
+    assert not s.is_tentative(@other), "not ours"
+    0
+
+[[test]]
+fn test_global_is_the_preferred_advertised_address() -> i32
+    var s: Slaac = Slaac.new(default_config())
+    started(@&s, 0)
+    complete_dad(@&s, 0)
+    assert s.global(SLAAC_RETRANS_TIMER_MS).is_none(), "the link-local address is not global"
+    assert accepted(@&s, prefix_a(), 2000) == SlaacPrefixUpdate.Formed, "formed"
+    assert s.global(2000).is_none(), "tentative"
+    complete_dad(@&s, 2000)
+    let formed: Ipv6Addr = addr_at(@s, 1)
+    match s.global(2000 + SLAAC_RETRANS_TIMER_MS)
+        Some(g) =>
+            assert g.equals(@formed), "the advertised prefix's address"
+        None =>
+            assert false, "a global address"
+    s.tick(2000 + 100 * 1000)
+    assert s.global(2000 + 100 * 1000).is_none(), "a deprecated address is not offered"
+    0
