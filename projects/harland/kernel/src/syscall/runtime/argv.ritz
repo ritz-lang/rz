@@ -15,6 +15,10 @@
 # child is built from argv_buf/argv_offsets and the user array is never
 # touched again: args_layout writes them, with the environment, onto the
 # child's stack.
+#
+# The capture buffers are not in the kernel image: at ~90 KiB they would
+# crowd its 8 MiB budget. The kernel attaches heap memory to them once,
+# before its first spawn (argv_store_attach); a hosted test attaches its own.
 
 import ritzlib.span { Span, span_from_strview }
 import ritzlib.result { Result }
@@ -26,15 +30,26 @@ import ritzlib.strview { StrView }
 pub const ARGV_BYTES_MAX: i64 = 65536
 pub const ARGV_COUNT_MAX: i32 = 1024
 
+# The memory the captures copy into: ARGV_BYTES_MAX and ARGV_COUNT_MAX
+# for argv, ENV_BYTES_MAX and ENV_COUNT_MAX for the extra environment. The
+# owner (the kernel heap, or a test) keeps it alive while it is attached.
+pub struct ArgvStore
+    argv_bytes: [u8]
+    argv_offsets: [i64]
+    env_bytes: [u8]
+    env_offsets: [i64]
+
 # The last capture: its strings with their NULs, and where each one starts.
-pub var argv_buf: [ARGV_BYTES_MAX]u8
-pub var argv_offsets: [ARGV_COUNT_MAX]i64
+# Empty until argv_store_attach.
+pub var argv_buf: [u8]
+pub var argv_offsets: [i64]
 # Number of strings in the last successful capture.
 pub var argv_count: i32 = 0
 
 # Why a capture failed (or Ok).
 pub enum ArgvStatus
     Ok
+    NoStore       # no ArgvStore is attached, or one too small
     Invalid       # argc < 0
     TooMany       # argc > ARGV_COUNT_MAX
     Fault         # the checker rejected the array or a string page
@@ -46,6 +61,7 @@ impl ArgvStatus
     pub fn reason(self: ArgvStatus) -> StrView
         match self
             Ok => "captured"
+            NoStore => "no argv buffer"
             Invalid => "negative argc"
             TooMany => "more than ARGV_COUNT_MAX (1024) strings"
             Fault => "unreadable argv"
@@ -63,6 +79,9 @@ pub fn argv_capture(argv: **u8, argc: i32, check: fn(*u8, u64) -> i64) -> ArgvCa
     out.bytes = 0
     argv_count = 0
 
+    if argv_buf.len() < ARGV_BYTES_MAX or argv_offsets.len() < ARGV_COUNT_MAX as i64
+        out.status = ArgvStatus.NoStore
+        return out
     if argc < 0
         out.status = ArgvStatus.Invalid
         return out
@@ -98,7 +117,7 @@ pub fn argv_capture(argv: **u8, argc: i32, check: fn(*u8, u64) -> i64) -> ArgvCa
                 out.status = ArgvStatus.TooBig
                 return out
             let b: u8 = *(arg + j)
-            argv_buf[(total + j) as i32] = b
+            argv_buf[total + j] = b
             if b == 0
                 done = true
             else
@@ -116,6 +135,16 @@ pub fn argv_captured(bytes: i64) -> StrView
     if bytes <= 0
         return ""
     StrView { ptr: @argv_buf[0], len: bytes }
+
+# Give the captures `store` to copy into, replacing any store attached
+# before. A store smaller than the limits makes every capture NoStore.
+pub fn argv_store_attach(store: ArgvStore)
+    argv_buf = store.argv_bytes
+    argv_offsets = store.argv_offsets
+    env_buf = store.env_bytes
+    env_offsets = store.env_offsets
+    argv_count = 0
+    env_count = 0
 
 # ============================================================================
 # The command line a process keeps (/sys/proc/<pid>/cmdline)
@@ -162,15 +191,16 @@ pub const ENV_BYTES_MAX: i64 = 16384
 pub const ENV_COUNT_MAX: i32 = 64
 
 # The last extra-environment capture: its strings with their NULs, and
-# where each one starts. Empty until env_capture, and empty again after
-# env_reset or a capture that fails.
-pub var env_buf: [ENV_BYTES_MAX]u8
-pub var env_offsets: [ENV_COUNT_MAX]i64
+# where each one starts. No entries until env_capture, and none again after
+# env_reset or a capture that fails. Empty until argv_store_attach.
+pub var env_buf: [u8]
+pub var env_offsets: [i64]
 pub var env_count: i32 = 0
 
 # Why an environment capture failed (or Ok).
 pub enum EnvStatus
     Ok
+    NoStore       # no ArgvStore is attached, or one too small
     Invalid       # envc < 0
     TooMany       # envc > ENV_COUNT_MAX
     Fault         # the checker rejected the array or an entry's page
@@ -187,6 +217,7 @@ impl EnvStatus
     pub fn reason(self: EnvStatus) -> StrView
         match self
             Ok => "captured"
+            NoStore => "no environment buffer"
             Invalid => "negative envc"
             TooMany => "more than ENV_COUNT_MAX (64) entries"
             Fault => "unreadable environment"
@@ -219,6 +250,9 @@ pub fn env_capture(envp: **u8, envc: i32, check: fn(*u8, u64) -> i64) -> EnvCapt
     out.bytes = 0
     env_count = 0
 
+    if env_buf.len() < ENV_BYTES_MAX or env_offsets.len() < ENV_COUNT_MAX as i64
+        out.status = EnvStatus.NoStore
+        return out
     if envc < 0
         out.status = EnvStatus.Invalid
         return out
@@ -255,12 +289,12 @@ pub fn env_capture(envp: **u8, envc: i32, check: fn(*u8, u64) -> i64) -> EnvCapt
                 env_count = 0
                 return out
             let b: u8 = *(entry + j)
-            env_buf[(total + j) as i32] = b
+            env_buf[total + j] = b
             if b == 0
                 done = true
             else
                 j = j + 1
-        let text: StrView = StrView { ptr: @env_buf[total as i32], len: j }
+        let text: StrView = StrView { ptr: @env_buf[total], len: j }
         match check_env_entry(text)
             Ok(_) => pass
             Err(_) =>
@@ -278,9 +312,9 @@ pub fn env_capture(envp: **u8, envc: i32, check: fn(*u8, u64) -> i64) -> EnvCapt
 fn captured_text(i: i32) -> StrView
     let start: i64 = env_offsets[i]
     var len: i64 = 0
-    while env_buf[(start + len) as i32] != 0
+    while env_buf[start + len] != 0
         len = len + 1
-    StrView { ptr: @env_buf[start as i32], len: len }
+    StrView { ptr: @env_buf[start], len: len }
 
 # True when `text` is already one of ENVIRON, so the layout does not write
 # the kernel entry a second time.
@@ -338,9 +372,9 @@ pub fn args_layout(top: u64, argc: i32, string_bytes: i64) -> ArgsLayout
     while i < argc
         put_word(argv, i as i64, at)
         var len: i64 = 0
-        while argv_buf[(argv_offsets[i] + len) as i32] != 0
+        while argv_buf[argv_offsets[i] + len] != 0
             len = len + 1
-        at = put_cstr(at, StrView { ptr: @argv_buf[argv_offsets[i] as i32], len: len })
+        at = put_cstr(at, StrView { ptr: @argv_buf[argv_offsets[i]], len: len })
         i = i + 1
     put_word(argv, argc as i64, 0)
     var k: i64 = 0

@@ -26,6 +26,7 @@ import serial { StrView }
 import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_free_page, pmm_free_low_water }
 import mm.vmm { PTE_USER, phys_to_virt, vmm_map_page, vmm_create_user_pml4, vmm_switch_pml4, vmm_get_current_pml4, vmm_free_pml4, vmm_load_kernel_pml4 }
 import mm.uptr { uptr_validate_string, uptr_check_read }
+import mm.heap { kalloc }
 import fs.kfs { kfs_ns_for, kfs_local, kfs_read, kfs_flush_pending }
 import fs.vfs { O_CREAT }
 import goliath.namespace { Namespace }
@@ -49,8 +50,9 @@ import syscall.runtime.memory { USER_STACK_TOP, alloc_user_stack }
 import syscall.runtime.net { NETD_RESTARTS, net_service_exited, net_service_death, net_restart_backoff_ms }
 import net.ring1 { Respawn, net_netd_respawn }
 import syscall.runtime.argv {
-    ArgvStatus, ArgvCapture, ArgsLayout, CMDLINE_BYTES, EnvStatus, EnvCapture, argv_capture,
-    argv_captured, args_layout, cmdline_pack, env_capture, env_reset
+    ARGV_BYTES_MAX, ARGV_COUNT_MAX, ENV_BYTES_MAX, ENV_COUNT_MAX, ArgvStatus, ArgvCapture,
+    ArgvStore, ArgsLayout, CMDLINE_BYTES, EnvStatus, EnvCapture, argv_capture, argv_captured,
+    argv_store_attach, args_layout, cmdline_pack, env_capture, env_reset
 }
 import proc.table {
     Proc, BLOCK_CHILD, PROC_CHILD_EXITED, PROC_CHILD_LIVE, proc_table_reset,
@@ -156,19 +158,49 @@ fn spawn_undo(slot: i32, parent_pid: u64)
         vmm_free_pml4(c.pml4)
     proc_abort_child(slot)
 
+# True once the spawn captures have their buffers.
+var g_argv_store_attached: bool = false
+
+# Attach the spawn captures' buffers on the first spawn that copies an argv
+# or an environment: one heap block, kept for the kernel's life, so ~90 KiB
+# of buffers is not in the kernel image. The offsets lead, so they are
+# 8-aligned. False, with nothing attached, when the heap is exhausted.
+fn argv_store_ready() -> bool
+    if g_argv_store_attached
+        return true
+    let argv_offsets_bytes: i64 = ARGV_COUNT_MAX as i64 * 8
+    let env_offsets_bytes: i64 = ENV_COUNT_MAX as i64 * 8
+    let total: i64 = argv_offsets_bytes + env_offsets_bytes + ARGV_BYTES_MAX + ENV_BYTES_MAX
+    let block: *u8 = kalloc(total as u64)
+    if block == null
+        return false
+    let env_offsets_at: *u8 = block + argv_offsets_bytes
+    let argv_bytes_at: *u8 = env_offsets_at + env_offsets_bytes
+    argv_store_attach(ArgvStore {
+        argv_offsets: span_from_ptr<i64>(block as *i64, ARGV_COUNT_MAX as i64),
+        env_offsets: span_from_ptr<i64>(env_offsets_at as *i64, ENV_COUNT_MAX as i64),
+        argv_bytes: span_from_ptr<u8>(argv_bytes_at, ARGV_BYTES_MAX),
+        env_bytes: span_from_ptr<u8>(argv_bytes_at + ARGV_BYTES_MAX, ENV_BYTES_MAX)
+    })
+    g_argv_store_attached = true
+    true
+
 # The errno argv_capture's status maps to.
 fn argv_status_errno(s: ArgvStatus) -> i64
     match s
+        NoStore => Errno.NoMem as i64
         TooMany => Errno.TooBig as i64
         TooBig => Errno.TooBig as i64
         Fault => Errno.Fault as i64
         Invalid => Errno.Inval as i64
-        _ => 0
+        Ok => 0
 
 # Capture the caller's argv before spawn_process switches page tables: one
 # pass, validation fused with the copy (AGAST #1888). Returns the captured
 # byte count, or a negative errno.
 fn spawn_capture_argv(argv: **u8, argc: i32) -> i64
+    if not argv_store_ready()
+        return Errno.NoMem as i64
     let cap: ArgvCapture = argv_capture(argv, argc, uptr_check_read)
     if cap.status != ArgvStatus.Ok
         klog("[spawn_args] argv capture failed: ")
@@ -181,6 +213,7 @@ fn spawn_capture_argv(argv: **u8, argc: i32) -> i64
 # is not started with a partial environment.
 fn env_status_errno(s: EnvStatus) -> i64
     match s
+        NoStore => Errno.NoMem as i64
         TooMany => Errno.TooBig as i64
         TooBig => Errno.TooBig as i64
         Fault => Errno.Fault as i64
@@ -192,6 +225,8 @@ fn env_status_errno(s: EnvStatus) -> i64
 # tables. Returns the captured byte count, or a negative errno. envc 0
 # leaves the child with ENVIRON only.
 fn spawn_capture_env(envp: **u8, envc: i32) -> i64
+    if not argv_store_ready()
+        return Errno.NoMem as i64
     let cap: EnvCapture = env_capture(envp, envc, uptr_check_read)
     if cap.status != EnvStatus.Ok
         klog("[spawn_args] env capture failed: ")

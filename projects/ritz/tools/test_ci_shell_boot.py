@@ -214,6 +214,10 @@ REPLIES = {
     # boot. Only the reads have a checked answer; the writes, cp and rm pass
     # on the absence of an error, so they need no reply (a wrong one would
     # still pass, and test_a_wrong_answer_fails needs each key to matter).
+    # An exported variable in a spawned program's environment,
+    # alone and as a pipeline stage; the shell-only one is absent.
+    "env": "TMPDIR=/tmp\nRZSH_SEEN=exported\n",
+    "env | cat": "TMPDIR=/tmp\nRZSH_SEEN=exported\n",
     "cat /tmp/sortb": "b\n",
     "sort /tmp/sorta /tmp/sortb": "a\nb\n",
     "cat /tmp/sorted": "a\n",
