@@ -1,0 +1,151 @@
+# The GPU compositor uploads a damaged SHM rectangle and presents it with
+# SET_SCANOUT_BLOB. Without a Venus capset the CPU compositor presents and
+# no blob scanout is issued.
+
+import ritzlib.endian { endian_read_u32_le }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.span { span_from_vec }
+
+import backend.scanout { RamFrame }
+import backend.virtio_gpu { DmaRegion }
+import backend.virtio_gpu_mock { MockGpu }
+import prismd.gpu_composite { BootQueue, DAMAGE_TEXTURE, composite_gpu }
+import prismd.scene { ROLE_TOPLEVEL, Scene, SurfaceView, composite }
+import types.rect { Rect }
+import virtio_abi.gpu3d { VIRTIO_GPU_BLOB_MEM_HOST3D }
+
+const GUEST_BASE: u64 = 0x4000_0000
+const RED: u32 = 0x000000FF
+
+fn region(ram: @Vec<u8>) -> DmaRegion
+    DmaRegion { phys: GUEST_BASE, bytes: span_from_vec(ram) }
+
+fn no_blob_scanout(dev: @MockGpu) -> bool
+    if dev.blob_scanout().is_some()
+        return false
+    let log: [u32] = dev.commands_3d()
+    var i: i64 = 0
+    while i < log.len()
+        if log[i] == 0x010du32
+            return false
+        i += 1
+    true
+
+[[test]]
+fn test_gpu_composite_uploads_only_the_damaged_rectangle() -> i32
+    var pixels: Vec<u32> = vec_zeroed<u32>(64)
+    var y: i64 = 0
+    while y < 8
+        var x: i64 = 0
+        while x < 8
+            pixels.set(y * 8 + x, (x + y * 16) as u32)
+            x += 1
+        y += 1
+    var scene: Scene = Scene.new(8, 8)
+    let id: u64 = scene.add_surface(
+        SurfaceView.new(8, 8, 8, span_from_vec(@pixels), ROLE_TOPLEVEL, true), 0, 0, 0)
+    var cleared: RamFrame = RamFrame.new(8, 8)
+    composite(@&scene, @&cleared)
+    assert scene.damage_surface_area(id, Rect.new(1, 1, 2, 2)), "the corner is damaged"
+    let rect: Rect = match scene.damage_at(0)
+        Some(found) => found
+        None =>
+            assert false, "one damage rectangle"
+            Rect.zero()
+    var ram: Vec<u8> = vec_zeroed<u8>(49152)
+    var dev: MockGpu = MockGpu.with_venus(8, 8, region(@ram))
+    var shown: RamFrame = RamFrame.new(8, 8)
+    composite_gpu(@&scene, @&dev, span_from_vec(@ram), @&shown)
+    let damage_bytes: i64 = (rect.width as i64) * (rect.height as i64) * 4
+    let frame_bytes: u64 = 8 * 8 * 4
+    let submitted: [u8] = dev.submit_bytes()
+    assert submitted.len() > 32, "the quad carries where the texels land"
+    assert endian_read_u32_le(submitted, 0) == 106u32, "vkCmdDraw"
+    assert endian_read_u32_le(submitted, 16) == 6u32, "a quad is six vertices"
+    assert endian_read_u32_le(submitted, 32) == rect.x as u32, "the quad's x is the damage"
+    assert endian_read_u32_le(submitted, 36) == rect.y as u32, "the quad's y is the damage"
+    match dev.blob(DAMAGE_TEXTURE)
+        Some(blob) =>
+            assert blob.size == damage_bytes as u64, "the texture is the damage"
+            assert blob.mem == VIRTIO_GPU_BLOB_MEM_HOST3D, "HOST3D"
+            assert blob.mapped, "the texture is mapped"
+        None =>
+            assert false, "a texture blob was created"
+    let tex_at: i64 = match dev.mapped_offset(DAMAGE_TEXTURE)
+        Some(off) => off as i64
+        None =>
+            assert false, "the texture's map offset"
+            0
+    let guest: [u8] = span_from_vec(@ram)
+    var row: i64 = 0
+    while row < rect.height as i64
+        var col: i64 = 0
+        while col < rect.width as i64
+            let src: u32 = pixels.get((rect.y as i64 + row) * 8 + rect.x as i64 + col)
+            let at: i64 = (row * (rect.width as i64) + col) * 4
+            let texel: u32 = endian_read_u32_le(guest, tex_at + at)
+            assert texel == src, "the damaged pixel is in the texture"
+            col += 1
+        row += 1
+    match dev.blob_scanout()
+        Some(scan) =>
+            assert scan.resource != DAMAGE_TEXTURE, "the scanout is not the damage texture"
+            assert scan.width == 8 and scan.height == 8, "the scanout is the frame"
+            match dev.blob(scan.resource)
+                Some(scan_blob) =>
+                    assert scan_blob.size >= frame_bytes, "the scanout blob holds the frame"
+                    assert scan_blob.mem == VIRTIO_GPU_BLOB_MEM_HOST3D, "the scanout is HOST3D"
+                    assert scan_blob.mapped, "the scanout blob is mapped"
+                None =>
+                    assert false, "the scanout blob was created"
+            let scan_at: i64 = match dev.mapped_offset(scan.resource)
+                Some(scan_off) => scan_off as i64
+                None =>
+                    assert false, "the scanout's map offset"
+                    0
+            var sy: i64 = 0
+            while sy < rect.height as i64
+                var sx: i64 = 0
+                while sx < rect.width as i64
+                    let want: u32 = pixels.get((rect.y as i64 + sy) * 8 + rect.x as i64 + sx)
+                    let dest: i64 = ((rect.y as i64 + sy) * 8 + rect.x as i64 + sx) * 4
+                    let landed: u32 = endian_read_u32_le(guest, scan_at + dest)
+                    assert landed == want, "the damaged texel is on the scanout"
+                    sx += 1
+                sy += 1
+            let beside: i64 = (1 * 8 + 0) * 4
+            let clear: u32 = endian_read_u32_le(guest, scan_at + beside)
+            assert clear == 0, "a pixel outside the damage stays clear"
+        None =>
+            assert false, "the present is a blob scanout"
+    0
+
+[[test]]
+fn test_gpu_composite_without_venus_stays_on_the_cpu() -> i32
+    var pixels: Vec<u32> = vec_zeroed<u32>(64)
+    pixels.set(0, RED)
+    var scene: Scene = Scene.new(8, 8)
+    let _id: u64 = scene.add_surface(
+        SurfaceView.new(8, 8, 8, span_from_vec(@pixels), ROLE_TOPLEVEL, true), 0, 0, 0)
+    var ram: Vec<u8> = vec_zeroed<u8>(256)
+    var dev: MockGpu = MockGpu.new(8, 8, region(@ram))
+    var shown: RamFrame = RamFrame.new(8, 8)
+    composite_gpu(@&scene, @&dev, span_from_vec(@ram), @&shown)
+    assert shown.pixel(0, 0) == 0x00FF0000, "the CPU compositor painted the surface"
+    assert no_blob_scanout(@dev), "no blob scanout without Venus"
+    0
+
+# The boot queue refuses the Venus capset, so prismd's present stays on the CPU.
+[[test]]
+fn test_boot_queue_paints_on_the_cpu() -> i32
+    var pixels: Vec<u32> = vec_zeroed<u32>(64)
+    pixels.set(0, RED)
+    var scene: Scene = Scene.new(8, 8)
+    let _id: u64 = scene.add_surface(
+        SurfaceView.new(8, 8, 8, span_from_vec(@pixels), ROLE_TOPLEVEL, true), 0, 0, 0)
+    var ram: Vec<u8> = vec_zeroed<u8>(64)
+    var queue: BootQueue = BootQueue {}
+    var shown: RamFrame = RamFrame.new(8, 8)
+    composite_gpu(@&scene, @&queue, span_from_vec(@ram), @&shown)
+    assert shown.pixel(0, 0) == 0x00FF0000, "the CPU compositor painted the surface"
+    0

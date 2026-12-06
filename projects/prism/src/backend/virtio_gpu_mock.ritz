@@ -11,7 +11,7 @@
 # another size and raises VIRTIO_GPU_EVENT_DISPLAY, as a host window resize
 # does on QEMU.
 
-import ritzlib.endian { endian_read_u32_le }
+import ritzlib.endian { endian_read_u32_le, endian_write_u32_le }
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.span { span_from_vec }
@@ -19,9 +19,15 @@ import ritzlib.span { span_from_vec }
 import backend.virtio_gpu { DmaRegion, GpuTransport }
 import virtio_abi.gpu {
     DISPLAY_INFO_BYTES, HEADER_BYTES, PIXEL_BYTES,
-    DisplayMode, GpuCommand, GpuEvents, GpuFormat, GpuRect, GpuRequest, GpuResponse,
+    CtrlHeader, DisplayMode, GpuCommand, GpuEvents, GpuFormat, GpuRect, GpuRequest, GpuResponse,
     MemEntries, MemEntry,
-    write_display_info, write_header,
+    VIRTIO_GPU_FLAG_FENCE,
+    write_ctrl_header, write_display_info, write_header,
+}
+import virtio_abi.gpu3d {
+    VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE, VIRTIO_GPU_CAPSET_VENUS, VIRTIO_GPU_MAP_CACHE_WC,
+    CapsetInfo, Gpu3dCall, Gpu3dRequest,
+    write_capset, write_capset_info, write_map_blob_offset, write_map_info, write_uuid,
 }
 
 # The most a resource may hold: a 4096x4096 frame. A larger create is
@@ -29,6 +35,17 @@ import virtio_abi.gpu {
 const MAX_RESOURCE_BYTES: i64 = 67108864
 # The one scanout the device has.
 const SCANOUT_ZERO: u32 = 0
+# A nearest blit: vkCmdDraw of a 6-vertex quad, then the view and the
+# texture and scanout resources. The device samples the texture into the
+# scanout blob.
+const BLIT_BYTES: i64 = 60
+# A damage quad: the same draw, then dest x, y, width, height, frame width,
+# height, the source pixel, and the texture and scanout resources.
+const PLACE_BYTES: i64 = 68
+const VK_CMD_DRAW: u32 = 106
+const QUAD_VERTS: u32 = 6
+# A blit edge past this does not fit the multiply in the sampler.
+const MAX_BLIT_EDGE: i64 = 4096
 
 # A 2D resource as the host holds it.
 struct HostResource
@@ -43,6 +60,42 @@ struct Binding
     resource: u32
     rect: GpuRect
 
+# A blob resource. `offset` is where RESOURCE_MAP_BLOB mapped it.
+struct HostBlob
+    id: u32
+    mem: u32
+    flags: u32
+    blob_id: u64
+    size: u64
+    runs: i64
+    offset: u64
+    mapped: bool
+
+# A 3D context, addressed by the header's ctx_id.
+struct HostCtx
+    id: u32
+    init: u32
+
+# The last blob the device created, as the command described it.
+pub struct BlobFact
+    id: u32
+    mem: u32
+    flags: u32
+    size: u64
+    mapped: bool
+
+# The last SET_SCANOUT_BLOB the device accepted.
+pub struct BlobScanout
+    x: u32
+    y: u32
+    scanout: u32
+    resource: u32
+    width: u32
+    height: u32
+    format: u32
+    stride: u32
+    offset: u32
+
 # A virtio-gpu device with one scanout, reaching the guest memory `ram`.
 pub struct MockGpu
     mode: GpuRect               # scanout 0's size; empty when it has no display
@@ -50,10 +103,17 @@ pub struct MockGpu
     resources: Vec<HostResource>
     binding: Option<Binding>
     screen: Vec<u8>             # what scanout 0 shows, PIXEL_BYTES per pixel
-    log: Vec<GpuCommand>        # each command it decoded, in order
+    log: Vec<GpuCommand>        # each 2D command it decoded, in order
     last_transfer: Option<GpuRect>
     last_flush: Option<GpuRect>
     events: GpuEvents           # raised and not yet taken by the driver
+    venus: bool                 # answers capset id 4 when set
+    blobs: Vec<HostBlob>
+    contexts: Vec<HostCtx>
+    log3d: Vec<u32>             # each 3D opcode, in order
+    last_submit_len: i64        # payload bytes of the latest SUBMIT_3D
+    last_submit: Vec<u8>        # those bytes
+    scanout_blob: Option<BlobScanout>
 
 impl MockGpu
     # A device whose scanout 0 is a width-by-height display, black until
@@ -69,7 +129,20 @@ impl MockGpu
             last_transfer: None,
             last_flush: None,
             events: GpuEvents.none(),
+            venus: false,
+            blobs: vec_new<HostBlob>(),
+            contexts: vec_new<HostCtx>(),
+            log3d: vec_new<u32>(),
+            last_submit_len: 0,
+            last_submit: vec_new<u8>(),
+            scanout_blob: None,
         }
+
+    # The same device, answering the Venus capset.
+    pub fn with_venus(width: u32, height: u32, ram: DmaRegion) -> MockGpu
+        var dev: MockGpu = MockGpu.new(width, height, ram)
+        dev.venus = true
+        dev
 
     # A device with no display attached: scanout 0 is reported off.
     pub fn without_display(ram: DmaRegion) -> MockGpu
@@ -106,9 +179,72 @@ impl MockGpu
     pub fn last_flush(self: @MockGpu) -> Option<GpuRect>
         self.last_flush
 
+    # True when the device answers the Venus capset.
+    pub fn venus(self: @MockGpu) -> bool
+        self.venus
+
+    # Every 3D or blob opcode the device decoded, oldest first.
+    pub fn commands_3d(self: @MockGpu) -> [u32]
+        span_from_vec(@self.log3d)
+
+    # Payload bytes of the latest SUBMIT_3D, or 0 when none has arrived.
+    pub fn submit_len(self: @MockGpu) -> i64
+        self.last_submit_len
+
+    # The latest SUBMIT_3D payload.
+    pub fn submit_bytes(self: @MockGpu) -> [u8]
+        span_from_vec(@self.last_submit)
+
+    # The blob created last, or None when the device has created none.
+    pub fn last_blob(self: @MockGpu) -> Option<BlobFact>
+        if self.blobs.len() == 0
+            return None
+        let blob: HostBlob = self.blobs.get(self.blobs.len() - 1)
+        Some(BlobFact {
+            id: blob.id,
+            mem: blob.mem,
+            flags: blob.flags,
+            size: blob.size,
+            mapped: blob.mapped,
+        })
+
+    # The blob `id`, or None when the device has not created it.
+    pub fn blob(self: @MockGpu, id: u32) -> Option<BlobFact>
+        match self.find_blob(id)
+            Some(i) =>
+                let blob: HostBlob = self.blobs.get(i)
+                Some(BlobFact {
+                    id: blob.id,
+                    mem: blob.mem,
+                    flags: blob.flags,
+                    size: blob.size,
+                    mapped: blob.mapped,
+                })
+            None => None
+
+    # The latest blob scanout the device accepted.
+    pub fn blob_scanout(self: @MockGpu) -> Option<BlobScanout>
+        self.scanout_blob
+
+    # The offset RESOURCE_MAP_BLOB reported for `id`, once it has been mapped.
+    pub fn mapped_offset(self: @MockGpu, id: u32) -> Option<u64>
+        match self.find_blob(id)
+            Some(i) =>
+                if self.blobs[i].mapped
+                    Some(self.blobs[i].offset)
+                else
+                    None
+            None => None
+
     fn find(self: @MockGpu, id: u32) -> Option<i64>
         for i in 0..self.resources.len()
             if self.resources[i].id == id
+                return Some(i)
+        None
+
+    fn find_blob(self: @MockGpu, id: u32) -> Option<i64>
+        for i in 0..self.blobs.len()
+            if self.blobs[i].id == id
                 return Some(i)
         None
 
@@ -279,10 +415,284 @@ impl MockGpu
             DetachBacking(resource) => self.detach(resource)
         write_header(resp, answer as u32)
 
+    # Carry out a 3D or blob command. A fenced request is echoed on the reply.
+    fn execute_3d(self: @&MockGpu, cmd: [u8], call: Gpu3dCall, resp: [u8])
+        let req_hdr: CtrlHeader = call.header
+        let hdr: CtrlHeader = echo_header(req_hdr)
+        self.log3d.push(call.request.command() as u32)
+        match call.request
+            GetCapsetInfo { index } => self.capset_info(resp, hdr, index)
+            GetCapset { id, version } => self.capset(resp, hdr, id, version)
+            ResourceAssignUuid(resource) => self.assign_uuid(resp, hdr, resource)
+            ResourceCreateBlob { resource, mem, flags, blob_id, size, entries } =>
+                self.store_blob(HostBlob {
+                    id: resource,
+                    mem: mem,
+                    flags: flags,
+                    blob_id: blob_id,
+                    size: size,
+                    runs: entries.count(),
+                    offset: 0,
+                    mapped: false,
+                })
+                write_ctrl_header(resp, GpuResponse.OkNodata as u32, hdr)
+            SetScanoutBlob { rect, scanout, resource, width, height, format, strides, offsets } =>
+                if rect.width > width or rect.height > height
+                    write_ctrl_header(resp, GpuResponse.ErrInvalidParameter as u32, hdr)
+                    return
+                if not self.blob_holds(resource, width, height)
+                    write_ctrl_header(resp, GpuResponse.ErrInvalidParameter as u32, hdr)
+                    return
+                self.scanout_blob = Some(BlobScanout {
+                    x: rect.x,
+                    y: rect.y,
+                    scanout: scanout,
+                    resource: resource,
+                    width: width,
+                    height: height,
+                    format: format,
+                    stride: strides[0],
+                    offset: offsets[0],
+                })
+                write_ctrl_header(resp, GpuResponse.OkNodata as u32, hdr)
+            CtxCreate { nlen, context_init, name } =>
+                if name.len() < nlen as i64
+                    write_ctrl_header(resp, GpuResponse.ErrInvalidParameter as u32, hdr)
+                    return
+                self.contexts.push(HostCtx { id: req_hdr.ctx_id, init: context_init })
+                write_ctrl_header(resp, GpuResponse.OkNodata as u32, hdr)
+            CtxDestroy =>
+                write_ctrl_header(resp, GpuResponse.OkNodata as u32, hdr)
+            CtxAttachResource(_) =>
+                write_ctrl_header(resp, GpuResponse.OkNodata as u32, hdr)
+            CtxDetachResource(_) =>
+                write_ctrl_header(resp, GpuResponse.OkNodata as u32, hdr)
+            Submit3d { bytes } =>
+                self.last_submit.clear()
+                if self.last_submit.push_span(bytes)
+                    self.last_submit_len = bytes.len()
+                else
+                    self.last_submit_len = 0
+                self.sample_quad(bytes)
+                self.place_damage(bytes)
+                write_ctrl_header(resp, GpuResponse.OkNodata as u32, hdr)
+            ResourceMapBlob(resource) => self.map_blob(cmd, resp, hdr, resource)
+            ResourceUnmapBlob(resource) => self.unmap_blob(resp, hdr, resource)
+
+    fn capset_info(self: @MockGpu, resp: [u8], hdr: CtrlHeader, index: u32)
+        if index != 0
+            write_ctrl_header(resp, GpuResponse.ErrInvalidParameter as u32, hdr)
+            return
+        if self.venus
+            write_capset_info(resp, hdr, CapsetInfo {
+                id: VIRTIO_GPU_CAPSET_VENUS, max_version: 1, max_size: 8,
+            })
+        else
+            write_capset_info(resp, hdr, CapsetInfo { id: 0, max_version: 0, max_size: 0 })
+
+    fn capset(self: @MockGpu, resp: [u8], hdr: CtrlHeader, id: u32, version: u32)
+        if not self.venus or id != VIRTIO_GPU_CAPSET_VENUS or version > 1
+            write_ctrl_header(resp, GpuResponse.ErrInvalidParameter as u32, hdr)
+            return
+        let data: [8]u8 = [4, 0, 0, 0, 1, 0, 0, 0]
+        match write_capset(resp, hdr, @data)
+            Some(_) => pass
+            None => write_ctrl_header(resp, GpuResponse.ErrUnspec as u32, hdr)
+
+    fn assign_uuid(self: @MockGpu, resp: [u8], hdr: CtrlHeader, resource: u32)
+        var uuid: [16]u8 = [0; 16]
+        endian_write_u32_le(@uuid, 0, resource)
+        match write_uuid(resp, hdr, @uuid)
+            Some(_) => pass
+            None => write_ctrl_header(resp, GpuResponse.ErrUnspec as u32, hdr)
+
+    fn map_blob(self: @&MockGpu, cmd: [u8], resp: [u8], hdr: CtrlHeader, resource: u32)
+        match self.find_blob(resource)
+            Some(i) =>
+                let blob: HostBlob = self.blobs[i]
+                if (blob.flags & VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE) == 0
+                    write_ctrl_header(resp, GpuResponse.ErrInvalidParameter as u32, hdr)
+                    return
+                let off: u64 = (resource as u64) * 4096
+                self.blobs.set(i, HostBlob {
+                    id: blob.id,
+                    mem: blob.mem,
+                    flags: blob.flags,
+                    blob_id: blob.blob_id,
+                    size: blob.size,
+                    runs: blob.runs,
+                    offset: off,
+                    mapped: true,
+                })
+                if not write_map_blob_offset(cmd, off)
+                    write_ctrl_header(resp, GpuResponse.ErrUnspec as u32, hdr)
+                    return
+                write_map_info(resp, hdr, VIRTIO_GPU_MAP_CACHE_WC)
+            None => write_ctrl_header(resp, GpuResponse.ErrInvalidResourceId as u32, hdr)
+
+    fn unmap_blob(self: @&MockGpu, resp: [u8], hdr: CtrlHeader, resource: u32)
+        match self.find_blob(resource)
+            Some(i) =>
+                let blob: HostBlob = self.blobs[i]
+                self.blobs.set(i, HostBlob {
+                    id: blob.id,
+                    mem: blob.mem,
+                    flags: blob.flags,
+                    blob_id: blob.blob_id,
+                    size: blob.size,
+                    runs: blob.runs,
+                    offset: blob.offset,
+                    mapped: false,
+                })
+                write_ctrl_header(resp, GpuResponse.OkNodata as u32, hdr)
+            None => write_ctrl_header(resp, GpuResponse.ErrInvalidResourceId as u32, hdr)
+
+    fn store_blob(self: @&MockGpu, blob: HostBlob)
+        match self.find_blob(blob.id)
+            Some(i) => self.blobs.set(i, blob)
+            None => self.blobs.push(blob)
+
+    # True when `resource` is a blob at least `width` by `height` pixels.
+    fn blob_holds(self: @MockGpu, resource: u32, width: u32, height: u32) -> bool
+        let blob: HostBlob = match self.find_blob(resource)
+            Some(i) => self.blobs.get(i)
+            None => return false
+        let w: i64 = width as i64
+        let h: i64 = height as i64
+        if w < 1 or h < 1
+            return false
+        if w > 9223372036854775807 / 4 / h
+            return false
+        let need: i64 = w * h * 4
+        blob.size >= need as u64
+
+    # Nearest-sample a mapped texture into a mapped scanout when `bytes` is
+    # a quad blit. Any other SUBMIT_3D is left as command bytes.
+    fn sample_quad(self: @&MockGpu, bytes: [u8])
+        if bytes.len() != BLIT_BYTES
+            return
+        if endian_read_u32_le(bytes, 0) != VK_CMD_DRAW
+            return
+        if endian_read_u32_le(bytes, 16) != QUAD_VERTS
+            return
+        let sw: i64 = endian_read_u32_le(bytes, 32) as i64
+        let sh: i64 = endian_read_u32_le(bytes, 36) as i64
+        let dw: i64 = endian_read_u32_le(bytes, 40) as i64
+        let dh: i64 = endian_read_u32_le(bytes, 44) as i64
+        let order: u32 = endian_read_u32_le(bytes, 48)
+        let tex: u32 = endian_read_u32_le(bytes, 52)
+        let scan: u32 = endian_read_u32_le(bytes, 56)
+        if sw < 1 or sh < 1 or dw < 1 or dh < 1
+            return
+        if sw > MAX_BLIT_EDGE or sh > MAX_BLIT_EDGE or dw > MAX_BLIT_EDGE or dh > MAX_BLIT_EDGE
+            return
+        self.scale_nearest(tex, scan, sw, sh, dw, dh, order)
+
+    # Copy one damage rectangle, 1:1, onto the scanout at its origin.
+    # Any other SUBMIT_3D is left as command bytes.
+    fn place_damage(self: @&MockGpu, bytes: [u8])
+        if bytes.len() != PLACE_BYTES
+            return
+        if endian_read_u32_le(bytes, 0) != VK_CMD_DRAW
+            return
+        if endian_read_u32_le(bytes, 16) != QUAD_VERTS
+            return
+        let dx: i64 = endian_read_u32_le(bytes, 32) as i64
+        let dy: i64 = endian_read_u32_le(bytes, 36) as i64
+        let rw: i64 = endian_read_u32_le(bytes, 40) as i64
+        let rh: i64 = endian_read_u32_le(bytes, 44) as i64
+        let fw: i64 = endian_read_u32_le(bytes, 48) as i64
+        let fh: i64 = endian_read_u32_le(bytes, 52) as i64
+        let src: i64 = endian_read_u32_le(bytes, 56) as i64
+        let tex: u32 = endian_read_u32_le(bytes, 60)
+        let scan: u32 = endian_read_u32_le(bytes, 64)
+        if rw < 1 or rh < 1 or fw < 1 or fh < 1
+            return
+        if rw > MAX_BLIT_EDGE or rh > MAX_BLIT_EDGE or fw > MAX_BLIT_EDGE or fh > MAX_BLIT_EDGE
+            return
+        if dx < 0 or dy < 0 or src < 0
+            return
+        if dx > fw - rw or dy > fh - rh
+            return
+        self.copy_rect(tex, scan, dx, dy, rw, rh, fw, fh, src)
+
+    fn copy_rect(
+        self: @&MockGpu, tex: u32, scan: u32, dx: i64, dy: i64, rw: i64, rh: i64,
+        fw: i64, fh: i64, src: i64
+    )
+        let tex_need: i64 = (src + rw * rh) * 4
+        let tex_at: i64 = match self.window_at(tex, tex_need)
+            Some(n) => n
+            None => return
+        let scan_at: i64 = match self.window_at(scan, fw * fh * 4)
+            Some(n) => n
+            None => return
+        let ram: [u8] = self.ram.bytes
+        var row: i64 = 0
+        while row < rh
+            var col: i64 = 0
+            while col < rw
+                let from: i64 = tex_at + (src + row * rw + col) * 4
+                let pixel: u32 = endian_read_u32_le(ram, from)
+                let into: i64 = scan_at + ((dy + row) * fw + (dx + col)) * 4
+                endian_write_u32_le(ram, into, pixel)
+                col += 1
+            row += 1
+
+    fn scale_nearest(
+        self: @&MockGpu, tex: u32, scan: u32, sw: i64, sh: i64, dw: i64, dh: i64, order: u32
+    )
+        let tex_at: i64 = match self.window_at(tex, sw * sh * 4)
+            Some(n) => n
+            None => return
+        let scan_at: i64 = match self.window_at(scan, dw * dh * 4)
+            Some(n) => n
+            None => return
+        let ram: [u8] = self.ram.bytes
+        var y: i64 = 0
+        while y < dh
+            let sy: i64 = y * sh / dh
+            var x: i64 = 0
+            while x < dw
+                let sx: i64 = x * sw / dw
+                let src_at: i64 = tex_at + (sy * sw + sx) * 4
+                let packed: u32 = pack_texel(ram, src_at, order)
+                endian_write_u32_le(ram, scan_at + (y * dw + x) * 4, packed)
+                x += 1
+            y += 1
+
+    fn window_at(self: @MockGpu, id: u32, need: i64) -> Option<i64>
+        if need < 0
+            return None
+        match self.find_blob(id)
+            Some(i) =>
+                let blob: HostBlob = self.blobs.get(i)
+                if not blob.mapped or blob.size < need as u64
+                    return None
+                if blob.offset > 9223372036854775807u64
+                    return None
+                let at: i64 = blob.offset as i64
+                if at > self.ram.bytes.len() or need > self.ram.bytes.len() - at
+                    return None
+                Some(at)
+            None => None
+
+# One texel of `guest` packed the way the scanout stores a pixel.
+# `order` 0 puts B in the high byte; any other order puts R there.
+fn pack_texel(guest: [u8], at: i64, order: u32) -> u32
+    if at < 0 or at + 2 >= guest.len()
+        return 0
+    let r: u32 = guest[at] as u32
+    let g: u32 = guest[at + 1] as u32
+    let b: u32 = guest[at + 2] as u32
+    if order == 0
+        return (b << 16) | (g << 8) | r
+    (r << 16) | (g << 8) | b
+
 impl GpuTransport for MockGpu
-    # Decode `cmd` and carry it out. A command the device cannot decode is
-    # answered ERR_UNSPEC; a response buffer too short for a header gets
-    # nothing, as a device can write nothing there.
+    # Decode `cmd` and carry it out. A 2D command is tried first, then a 3D
+    # or blob command. Anything else is ERR_UNSPEC. A response buffer too
+    # short for a header gets nothing, as a device can write nothing there.
     fn submit(self: @&MockGpu, cmd: [u8], resp: [u8])
         if resp.len() < HEADER_BYTES
             return
@@ -290,7 +700,10 @@ impl GpuTransport for MockGpu
             Some(req) =>
                 self.log.push(req.command())
                 self.execute(req, resp)
-            None => write_header(resp, GpuResponse.ErrUnspec as u32)
+            None =>
+                match Gpu3dCall.decode(cmd)
+                    Some(call) => self.execute_3d(cmd, call, resp)
+                    None => write_header(resp, GpuResponse.ErrUnspec as u32)
 
     # The raised events; taking them clears them, as the driver's write of
     # events_clear does.
@@ -325,6 +738,13 @@ fn gather(runs: @Vec<MemEntry>, ram: [u8], ram_phys: u64, at: i64, out: [u8])
         let _ = out[done..done + n].copy_from(ram[from..from + n])
         done += n
         skip = 0
+
+# The header a reply echoes. A fenced command keeps its flags, fence, context
+# and ring; any other command is answered with a plain header.
+fn echo_header(hdr: CtrlHeader) -> CtrlHeader
+    if (hdr.flags & VIRTIO_GPU_FLAG_FENCE) != 0
+        return hdr
+    CtrlHeader.plain()
 
 fn min_i64(a: i64, b: i64) -> i64
     if a < b then a else b

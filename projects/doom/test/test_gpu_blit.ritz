@@ -1,0 +1,150 @@
+# The GPU present uploads the 320 by 200 view into a texture and the
+# device nearest-scales it. The frame matches present_nearest of the same
+# view, and the upload is the unscaled view sitting in the mapped blob.
+import ritzlib.endian { endian_read_u32_le }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+
+import prism.backend.gop { PixelOrder }
+import prism.backend.virtio_gpu { DmaRegion }
+import prism.backend.virtio_gpu_mock { MockGpu }
+
+import lib.gpu_blit {
+    GpuBlit, GpuExtents, GpuFrame, GpuPresent, GpuSize, GpuView, VIEW_TEXTURE, present_on_gpu,
+}
+import lib.raster { present_nearest }
+import lib.screen { VIEW_BYTES, VIEW_H, VIEW_W }
+
+const GUEST_BASE: u64 = 0x4000_0000
+
+fn fill_view() -> Vec<u8>
+    var view: Vec<u8> = vec_zeroed<u8>(VIEW_BYTES)
+    var y: i64 = 0
+    while y < VIEW_H
+        var x: i64 = 0
+        while x < VIEW_W
+            let at: i64 = (y * VIEW_W + x) * 4
+            view.set(at, (x & 255) as u8)
+            view.set(at + 1, (y & 255) as u8)
+            view.set(at + 2, ((x + y) & 255) as u8)
+            x += 1
+        y += 1
+    view
+
+fn region(ram: @Vec<u8>) -> DmaRegion
+    DmaRegion { phys: GUEST_BASE, bytes: span_from_vec(ram) }
+
+# `dst` matches `present_nearest` of the same view. The texture blob holds
+# the unscaled view, and the scanout blob is what the device scaled.
+[[test_helper]]
+fn matches_cpu(view: [u8], dw: i64, dh: i64, order: PixelOrder, rgbx: bool)
+    let view_size: GpuSize = GpuSize { width: VIEW_W, height: VIEW_H }
+    let frame_size: GpuSize = GpuSize { width: dw, height: dh }
+    let extents: GpuExtents = GpuExtents { view: view_size, frame: frame_size }
+    let need: i64 = extents.guest_bytes()
+    assert need > VIEW_BYTES, "the guest mapping holds the view and the frame"
+    var ram: Vec<u8> = vec_zeroed<u8>(need)
+    var dev: MockGpu = MockGpu.with_venus(dw as u32, dh as u32, region(@ram))
+    var dst: Vec<u32> = vec_zeroed<u32>(dw * dh)
+    var reference: Vec<u32> = vec_zeroed<u32>(dw * dh)
+    let source: GpuView = GpuView { pixels: view, size: view_size }
+    let target: GpuFrame = GpuFrame {
+        pixels: span_from_vec(@dst), size: frame_size, stride: dw, order: order,
+    }
+    let uploaded: Option<GpuBlit> = present_on_gpu(@&dev, span_from_vec(@ram), source, target)
+    match uploaded
+        Some(blit) =>
+            assert blit.upload_len == VIEW_BYTES, "the unscaled view is what was uploaded"
+        None =>
+            assert false, "the view uploads"
+    let drew: bool = present_nearest(
+        view, VIEW_W, VIEW_H, span_from_vec(@reference), dw, dh, dw, rgbx)
+    assert drew, "the CPU present accepts the view"
+    let tex_at: i64 = match dev.mapped_offset(VIEW_TEXTURE)
+        Some(off) => off as i64
+        None =>
+            assert false, "the texture blob is mapped"
+            0
+    let guest: [u8] = span_from_vec(@ram)
+    var byte: i64 = 0
+    while byte < VIEW_BYTES
+        assert guest[tex_at + byte] == view[byte], "the texture is the uploaded view"
+        byte += 1
+    let scan: u32 = match dev.blob_scanout()
+        Some(shown) =>
+            assert shown.width == dw as u32, "the scanout is the frame width"
+            assert shown.height == dh as u32, "the scanout is the frame height"
+            match dev.blob(shown.resource)
+                Some(scan_blob) =>
+                    let frame_bytes: u64 = (dw as u64) * (dh as u64) * 4
+                    assert scan_blob.size >= frame_bytes, "the scanout blob holds the frame"
+                None =>
+                    assert false, "the scanout blob was created"
+            shown.resource
+        None =>
+            assert false, "the present is a blob scanout"
+            0
+    let scan_at: i64 = match dev.mapped_offset(scan)
+        Some(scan_off) => scan_off as i64
+        None =>
+            assert false, "the scanout blob is mapped"
+            0
+    let kick: [u8] = dev.submit_bytes()
+    assert kick.len() == 60, "the draw is a quad blit, not the view's pixels"
+    assert endian_read_u32_le(kick, 0) == 106u32, "vkCmdDraw"
+    assert endian_read_u32_le(kick, 16) == 6u32, "a quad is six vertices"
+    var y: i64 = 0
+    while y < dh
+        var x: i64 = 0
+        while x < dw
+            let want: u32 = reference.get(y * dw + x)
+            let got: u32 = dst.get(y * dw + x)
+            assert got == want, "nearest pixel"
+            let scaled: u32 = endian_read_u32_le(guest, scan_at + (y * dw + x) * 4)
+            assert scaled == want, "the device scaled the texture"
+            x += 1
+        y += 1
+
+[[test]]
+fn test_gpu_present_nearest_scales_the_view() -> i32
+    let view: Vec<u8> = fill_view()
+    let bytes: [u8] = span_from_vec(@view)
+    matches_cpu(bytes, 640, 400, PixelOrder.Bgrx, false)
+    matches_cpu(bytes, 500, 280, PixelOrder.Rgbx, true)
+    0
+
+# The device the game opens writes the same nearest pixels as the CPU path.
+[[test]]
+fn test_gpu_present_the_game_device_matches_nearest() -> i32
+    let view: Vec<u8> = fill_view()
+    let bytes: [u8] = span_from_vec(@view)
+    let dw: i64 = 640
+    let dh: i64 = 400
+    var gpu: GpuPresent = GpuPresent.open(dw, dh)
+    assert gpu.ready(), "640 by 400 opens"
+    var dst: Vec<u32> = vec_zeroed<u32>(dw * dh)
+    var reference: Vec<u32> = vec_zeroed<u32>(dw * dh)
+    let source: GpuView = GpuView {
+        pixels: bytes, size: GpuSize { width: VIEW_W, height: VIEW_H },
+    }
+    let target: GpuFrame = GpuFrame {
+        pixels: span_from_vec(@dst),
+        size: GpuSize { width: dw, height: dh },
+        stride: dw,
+        order: PixelOrder.Bgrx,
+    }
+    match gpu.present(source, target)
+        Some(blit) =>
+            assert blit.upload_len == VIEW_BYTES, "the view was uploaded"
+        None =>
+            assert false, "the game presents on the GPU"
+    let drew: bool = present_nearest(
+        bytes, VIEW_W, VIEW_H, span_from_vec(@reference), dw, dh, dw, false)
+    assert drew, "the CPU present accepts the view"
+    let pixels: i64 = dw * dh
+    for i in 0..pixels
+        assert dst.get(i) == reference.get(i), "the game frame matches nearest"
+    var refused: GpuPresent = GpuPresent.open(4097, 200)
+    assert not refused.ready(), "an edge past 4096 is not blitted"
+    0

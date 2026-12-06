@@ -1,0 +1,191 @@
+# The virtio-gpu mock answers the 3D and blob commands. Opcodes, the Venus
+# capset id and the fence flags are the spec's numbers, checked on the bytes
+# the device was given and on the bytes it wrote back.
+
+import ritzlib.endian { endian_read_u32_le, endian_read_u64_le }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.span { span_from_vec }
+
+import backend.virtio_gpu { DmaRegion }
+import backend.virtio_gpu_mock { MockGpu }
+import virtio_abi.gpu { CtrlHeader, GpuRect, GpuResponse, MemEntries, MemEntry }
+import virtio_abi.gpu3d {
+    Gpu3dCall, Gpu3dRequest, read_capset, read_capset_info, read_map_info, read_uuid,
+}
+
+const GUEST_BASE: u64 = 0x4000_0000
+
+fn region(ram: @Vec<u8>) -> DmaRegion
+    DmaRegion { phys: GUEST_BASE, bytes: span_from_vec(ram) }
+
+# Submit `call` and return the response bytes. Fails the calling test when
+# the command does not fit.
+[[test_helper]]
+fn submit(dev: @&MockGpu, call: @Gpu3dCall, cmd: [u8], resp: [u8]) -> [u8]
+    match call.encode(cmd)
+        Some(bytes) =>
+            dev.submit(bytes, resp)
+            resp
+        None =>
+            assert false, "the command fits"
+            resp[0..0]
+
+[[test]]
+fn test_mock_answers_capset_fence_blob_and_submit() -> i32
+    var ram: Vec<u8> = vec_zeroed<u8>(4096)
+    var dev: MockGpu = MockGpu.with_venus(8, 8, region(@ram))
+    var cmd: [128]u8 = [0; 128]
+    var resp: [64]u8 = [0; 64]
+
+    let info: Gpu3dCall = Gpu3dCall.new(CtrlHeader.plain(), Gpu3dRequest.GetCapsetInfo { index: 0 })
+    let info_resp: [u8] = submit(@&dev, @info, @cmd, @resp)
+    assert endian_read_u32_le(@cmd, 0) == 0x0108, "GET_CAPSET_INFO"
+    match read_capset_info(info_resp)
+        Some(got) =>
+            assert got.id == 4, "Venus"
+            assert got.max_version == 1, "one version"
+            assert got.max_size == 8, "eight capset bytes"
+        None =>
+            assert false, "OK_CAPSET_INFO"
+
+    let cap: Gpu3dCall = Gpu3dCall.new(
+        CtrlHeader.plain(), Gpu3dRequest.GetCapset { id: 4, version: 0 })
+    let cap_resp: [u8] = submit(@&dev, @cap, @cmd, @resp)
+    assert endian_read_u32_le(@cmd, 0) == 0x0109, "GET_CAPSET"
+    assert endian_read_u32_le(@cmd, 24) == 4, "capset id 4"
+    # The reply is a 24-byte header and the 8 capset bytes. The slot is longer.
+    let cap_wire: [u8] = cap_resp[0..32]
+    match read_capset(cap_wire)
+        Some(data) =>
+            assert data.len() == 8 and data[0] == 4, "the capset names Venus"
+        None =>
+            assert false, "OK_CAPSET"
+
+    let hdr: CtrlHeader = CtrlHeader.fenced(42, 7, 2)
+    let noname: [1]u8 = [0; 1]
+    let name_all: [u8] = @noname
+    let made: Gpu3dCall = Gpu3dCall.new(hdr, Gpu3dRequest.CtxCreate {
+        nlen: 0, context_init: 4, name: name_all[0..0],
+    })
+    let made_resp: [u8] = submit(@&dev, @made, @cmd, @resp)
+    assert endian_read_u32_le(@cmd, 0) == 0x0200, "CTX_CREATE"
+    assert endian_read_u32_le(@cmd, 4) == 3, "FENCE and INFO_RING_IDX"
+    assert endian_read_u32_le(made_resp, 0) == GpuResponse.OkNodata as u32, "the context is created"
+    assert endian_read_u32_le(made_resp, 4) == 3, "the reply echoes the flags"
+    assert endian_read_u64_le(made_resp, 8) == 42, "the reply echoes the fence"
+    assert endian_read_u32_le(made_resp, 16) == 7, "the reply echoes the context"
+    assert (endian_read_u32_le(made_resp, 20) & 0xff) == 2, "the reply echoes the ring"
+
+    var runs: [16]u8 = [0; 16]
+    var list: [1]MemEntry = [MemEntry { addr: GUEST_BASE, length: 4096 }]
+    let entries: MemEntries = match MemEntries.write(@runs, @list)
+        Some(e) => e
+        None =>
+            assert false, "one run fits"
+            return 1
+    let blob: Gpu3dCall = Gpu3dCall.new(CtrlHeader.plain(), Gpu3dRequest.ResourceCreateBlob {
+        resource: 5,
+        mem: 2,
+        flags: 1,
+        blob_id: 1,
+        size: 4096,
+        entries: entries,
+    })
+    let _ = submit(@&dev, @blob, @cmd, @resp)
+    assert endian_read_u32_le(@cmd, 0) == 0x010c, "RESOURCE_CREATE_BLOB"
+    assert endian_read_u32_le(@cmd, 28) == 2, "HOST3D"
+    assert endian_read_u32_le(@cmd, 32) == 1, "USE_MAPPABLE"
+
+    let map: Gpu3dCall = Gpu3dCall.new(hdr, Gpu3dRequest.ResourceMapBlob(5))
+    let map_resp: [u8] = submit(@&dev, @map, @cmd, @resp)
+    assert endian_read_u32_le(@cmd, 0) == 0x0208, "RESOURCE_MAP_BLOB"
+    assert endian_read_u64_le(@cmd, 32) == 20480u64, "the device wrote the offset back"
+    match read_map_info(map_resp)
+        Some(cache) =>
+            assert cache == 3, "write-combine"
+        None =>
+            assert false, "OK_MAP_INFO"
+    match dev.mapped_offset(5)
+        Some(off) =>
+            assert off == 20480u64, "resource 5 maps at 5 pages"
+        None =>
+            assert false, "the blob is mapped"
+
+    let unmap: Gpu3dCall = Gpu3dCall.new(CtrlHeader.plain(), Gpu3dRequest.ResourceUnmapBlob(5))
+    let _ = submit(@&dev, @unmap, @cmd, @resp)
+    assert endian_read_u32_le(@cmd, 0) == 0x0209, "RESOURCE_UNMAP_BLOB"
+    assert dev.mapped_offset(5).is_none(), "unmap drops the offset"
+
+    let payload: [4]u8 = [9, 8, 7, 6]
+    let kick: Gpu3dCall = Gpu3dCall.new(hdr, Gpu3dRequest.Submit3d { bytes: @payload })
+    let _ = submit(@&dev, @kick, @cmd, @resp)
+    assert endian_read_u32_le(@cmd, 0) == 0x0207, "SUBMIT_3D"
+    assert dev.submit_len() == 4, "the payload length"
+
+    let strides: [4]u32 = [256, 0, 0, 0]
+    let offsets: [4]u32 = [0, 0, 0, 0]
+    let scan: Gpu3dCall = Gpu3dCall.new(CtrlHeader.plain(), Gpu3dRequest.SetScanoutBlob {
+        rect: GpuRect.new(0, 0, 8, 8),
+        scanout: 0,
+        resource: 5,
+        width: 8,
+        height: 8,
+        format: 2,
+        strides: strides,
+        offsets: offsets,
+    })
+    let _ = submit(@&dev, @scan, @cmd, @resp)
+    assert endian_read_u32_le(@cmd, 0) == 0x010d, "SET_SCANOUT_BLOB"
+    match dev.blob_scanout()
+        Some(shown) =>
+            assert shown.resource == 5 and shown.width == 8 and shown.height == 8, "the scanout"
+        None =>
+            assert false, "a blob scanout"
+
+    let uuid: Gpu3dCall = Gpu3dCall.new(CtrlHeader.plain(), Gpu3dRequest.ResourceAssignUuid(5))
+    let uuid_resp: [u8] = submit(@&dev, @uuid, @cmd, @resp)
+    assert endian_read_u32_le(@cmd, 0) == 0x010b, "RESOURCE_ASSIGN_UUID"
+    match read_uuid(uuid_resp)
+        Some(id) =>
+            assert endian_read_u32_le(id, 0) == 5, "the uuid carries the resource"
+        None =>
+            assert false, "OK_RESOURCE_UUID"
+
+    let attach: Gpu3dCall = Gpu3dCall.new(hdr, Gpu3dRequest.CtxAttachResource(5))
+    let _ = submit(@&dev, @attach, @cmd, @resp)
+    assert endian_read_u32_le(@cmd, 0) == 0x0202, "CTX_ATTACH_RESOURCE"
+    let detach: Gpu3dCall = Gpu3dCall.new(hdr, Gpu3dRequest.CtxDetachResource(5))
+    let _ = submit(@&dev, @detach, @cmd, @resp)
+    assert endian_read_u32_le(@cmd, 0) == 0x0203, "CTX_DETACH_RESOURCE"
+    let gone: Gpu3dCall = Gpu3dCall.new(CtrlHeader.plain(), Gpu3dRequest.CtxDestroy)
+    let _ = submit(@&dev, @gone, @cmd, @resp)
+    assert endian_read_u32_le(@cmd, 0) == 0x0201, "CTX_DESTROY"
+
+    let opcodes: [u32] = dev.commands_3d()
+    assert opcodes.len() == 12, "each 3D command was logged"
+    assert opcodes[0] == 0x0108 and opcodes[1] == 0x0109, "capset first"
+    assert opcodes[6] == 0x0207, "the submit"
+    assert opcodes[7] == 0x010d, "then the scanout"
+    0
+
+[[test]]
+fn test_mock_without_venus_reports_no_capset_and_no_blob_scanout() -> i32
+    var ram: Vec<u8> = vec_zeroed<u8>(64)
+    var dev: MockGpu = MockGpu.new(8, 8, region(@ram))
+    var cmd: [64]u8 = [0; 64]
+    var resp: [64]u8 = [0; 64]
+    let info: Gpu3dCall = Gpu3dCall.new(CtrlHeader.plain(), Gpu3dRequest.GetCapsetInfo { index: 0 })
+    let info_resp: [u8] = submit(@&dev, @info, @cmd, @resp)
+    match read_capset_info(info_resp)
+        Some(got) =>
+            assert got.id == 0, "no Venus capset"
+            assert got.max_size == 0, "nothing to read"
+        None =>
+            assert false, "OK_CAPSET_INFO"
+    let cap: Gpu3dCall = Gpu3dCall.new(
+        CtrlHeader.plain(), Gpu3dRequest.GetCapset { id: 4, version: 0 })
+    let cap_resp: [u8] = submit(@&dev, @cap, @cmd, @resp)
+    assert endian_read_u32_le(cap_resp, 0) == GpuResponse.ErrInvalidParameter as u32, "capset 4 is refused"
+    assert dev.blob_scanout().is_none(), "no blob scanout was issued"
+    assert dev.commands_3d().len() == 2, "the two capset queries"
+    0

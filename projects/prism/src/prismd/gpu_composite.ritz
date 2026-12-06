@@ -1,0 +1,342 @@
+# gpu_composite: composite a scene's damaged SHM surfaces on the GPU.
+#
+# Each damaged rectangle is uploaded into a HOST3D texture. A quad copies
+# that rectangle onto a frame-sized scanout blob at the rectangle's own
+# origin, and the frame is presented with SET_SCANOUT_BLOB. Clients still
+# render into SHM. When the device has no Venus capset, the CPU scanline
+# compositor presents and no blob scanout is issued.
+
+import ritzlib.endian { endian_write_u32_le }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+
+import backend.scanout { Scanout }
+import backend.virtio_gpu { GpuTransport }
+import gpu.venus_cs { Cs, encode_vk_cmd_draw }
+import prismd.scene { Scene, composite }
+import virtio_abi.gpu {
+    CtrlHeader, GpuEvents, GpuFormat, GpuRect, GpuResponse, MemEntries, MemEntry,
+    header_code, write_header,
+}
+import virtio_abi.gpu3d {
+    Gpu3dCall, Gpu3dReply, Gpu3dRequest,
+    VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE, VIRTIO_GPU_BLOB_MEM_HOST3D, VIRTIO_GPU_CAPSET_VENUS,
+    map_blob_offset, read_capset_info,
+}
+
+const CTX_ID: u32 = 1
+# The texture that holds only the damaged pixels.
+pub const DAMAGE_TEXTURE: u32 = 9
+const DRAW_BUFFER: u64 = 1
+# RESOURCE_MAP_BLOB places resource N at N pages. The scanout resource is
+# chosen so its page does not overlap the texture.
+const MAP_PAGE: i64 = 4096
+const DRAW_BYTES: i64 = 32
+# The draw, then dest x, y, width, height, frame width, height, the source
+# pixel in the texture, and the texture and scanout resources.
+const PLACE_BYTES: i64 = 68
+
+# The control queue a boot has before a Venus device is attached. It
+# refuses every command, so `composite_gpu` stays on the CPU compositor.
+pub struct BootQueue
+
+impl GpuTransport for BootQueue
+    fn submit(self: @&BootQueue, cmd: [u8], resp: [u8])
+        if cmd.len() < 24 or resp.len() < 24
+            return
+        write_header(resp, GpuResponse.ErrUnspec as u32)
+
+    fn take_events(self: @&BootQueue) -> GpuEvents
+        GpuEvents.none()
+
+# Present `scene`. A Venus device uploads only the damaged rectangles into
+# a texture, draws a quad that samples it, and scans out a blob that can
+# hold the frame. Anything else is the CPU compositor, and the device is
+# not asked for a blob scanout. `guest` is the mapping the texture blob
+# is written into.
+pub fn composite_gpu<T: GpuTransport, S: Scanout>(
+    scene: @&Scene, gpu: @&T, guest: [u8], out: @&S
+)
+    if not venus_ready(gpu)
+        composite(scene, out)
+        return
+    let damage: Vec<u8> = match damage_bytes(scene)
+        Some(bytes) => bytes
+        None =>
+            composite(scene, out)
+            return
+    let frame: u64 = match frame_bytes(scene)
+        Some(n) => n
+        None =>
+            composite(scene, out)
+            return
+    let ctx: CtrlHeader = CtrlHeader { flags: 0u32, fence_id: 0u64, ctx_id: CTX_ID, ring_idx: 0u8 }
+    if not create_context(gpu, ctx)
+        composite(scene, out)
+        return
+    var scratch: [8]u8 = [0; 8]
+    let entries: MemEntries = match no_entries(@scratch)
+        Some(found) => found
+        None =>
+            composite(scene, out)
+            return
+    if not create_blob(gpu, ctx, DAMAGE_TEXTURE, damage.len() as u64, entries)
+        composite(scene, out)
+        return
+    let at: u64 = match map_resource(gpu, ctx, DAMAGE_TEXTURE)
+        Some(off) => off
+        None =>
+            composite(scene, out)
+            return
+    if not write_guest(guest, at, span_from_vec(@damage))
+        composite(scene, out)
+        return
+    let scan: u32 = scan_resource(damage.len())
+    if not create_blob(gpu, ctx, scan, frame, entries)
+        composite(scene, out)
+        return
+    match map_resource(gpu, ctx, scan)
+        Some(_) => pass
+        None =>
+            composite(scene, out)
+            return
+    if not paint_quads(gpu, ctx, scene, scan)
+        composite(scene, out)
+        return
+    if not scan_out(gpu, ctx, scan, scene)
+        composite(scene, out)
+        return
+    scene.clear_damage()
+
+fn frame_bytes(scene: @Scene) -> Option<u64>
+    let w: i64 = scene.width()
+    let h: i64 = scene.height()
+    if w < 1 or h < 1 or w > 65535 or h > 65535
+        return None
+    Some((w as u64) * (h as u64) * 4)
+
+# The scanout resource: the first page at or past the end of the texture.
+fn scan_resource(texture_bytes: i64) -> u32
+    let tex_end: i64 = (DAMAGE_TEXTURE as i64) * MAP_PAGE + texture_bytes
+    ((tex_end + MAP_PAGE - 1) / MAP_PAGE) as u32
+
+fn damage_len(scene: @Scene) -> i64
+    let regions: i64 = scene.region_count() as i64
+    var total: i64 = 0
+    var index: i64 = 0
+    while index < regions
+        match scene.damage_at(index)
+            Some(rect) =>
+                let count: i64 = (rect.width as i64) * (rect.height as i64)
+                if count > 0
+                    total += count
+            None => pass
+        index += 1
+    total
+
+# The damaged pixels, tightly packed, little-endian. None when nothing
+# is damaged.
+fn damage_bytes(scene: @Scene) -> Option<Vec<u8>>
+    let total: i64 = damage_len(scene)
+    if total < 1
+        return None
+    var pix: Vec<u32> = vec_zeroed<u32>(total)
+    let words: [u32] = span_from_vec(@pix)
+    var out: Vec<u8> = vec_zeroed<u8>(total * 4)
+    let raw: [u8] = span_from_vec(@out)
+    var quad: [4]u8 = [0; 4]
+    var filled: i64 = 0
+    let regions: i64 = scene.region_count() as i64
+    var index: i64 = 0
+    while index < regions
+        match scene.damage_at(index)
+            Some(rect) =>
+                let count: i64 = (rect.width as i64) * (rect.height as i64)
+                if count > 0
+                    match scene.copy_damage(index, words[0..count])
+                        Some(wrote) =>
+                            var p: i64 = 0
+                            while p < wrote
+                                endian_write_u32_le(@quad, 0, words[p])
+                                let at: i64 = (filled + p) * 4
+                                let _ = raw[at..at + 4].copy_from(@quad)
+                                p += 1
+                            filled += wrote
+                        None => return None
+            None => pass
+        index += 1
+    if filled != total
+        return None
+    Some(out)
+
+fn write_guest(guest: [u8], offset: u64, src: [u8]) -> bool
+    if offset > 9223372036854775807u64
+        return false
+    let at: i64 = offset as i64
+    if at > guest.len() or src.len() > guest.len() - at
+        return false
+    let dst: [u8] = guest[at..at + src.len()]
+    let _ = dst.copy_from(src)
+    true
+
+# Where one damage rectangle is copied, 1:1, into the frame.
+struct Place
+    x: i64
+    y: i64
+    w: i64
+    h: i64
+    frame_w: i64
+    frame_h: i64
+    src: i64
+    texture: u32
+    scan: u32
+
+# One quad per damage rectangle. The texture holds the rectangles in order,
+# tightly packed, so `src` is the pixel where this rectangle begins.
+fn paint_quads<T: GpuTransport>(
+    gpu: @&T, header: CtrlHeader, scene: @Scene, scan: u32
+) -> bool
+    let frame_w: i64 = scene.width()
+    let frame_h: i64 = scene.height()
+    if frame_w < 1 or frame_h < 1 or frame_w > 65535 or frame_h > 65535
+        return false
+    let regions: i64 = scene.region_count() as i64
+    var index: i64 = 0
+    var src: i64 = 0
+    var placed: bool = false
+    while index < regions
+        match scene.damage_at(index)
+            Some(rect) =>
+                let rw: i64 = rect.width as i64
+                let rh: i64 = rect.height as i64
+                if rw > 0 and rh > 0
+                    if rect.x < 0 or rect.y < 0
+                        return false
+                    let place: Place = Place {
+                        x: rect.x as i64,
+                        y: rect.y as i64,
+                        w: rw,
+                        h: rh,
+                        frame_w: frame_w,
+                        frame_h: frame_h,
+                        src: src,
+                        texture: DAMAGE_TEXTURE,
+                        scan: scan,
+                    }
+                    if not place_one(gpu, header, place)
+                        return false
+                    src += rw * rh
+                    placed = true
+            None => pass
+        index += 1
+    placed
+
+fn place_one<T: GpuTransport>(gpu: @&T, header: CtrlHeader, place: Place) -> bool
+    if place.x > 65535 or place.y > 65535 or place.w > 65535 or place.h > 65535
+        return false
+    if place.frame_w > 65535 or place.frame_h > 65535 or place.src > 4294967295
+        return false
+    var raw: [68]u8 = [0; 68]
+    let all: [u8] = @raw
+    var cs: Cs = Cs.new(all[0..DRAW_BYTES])
+    encode_vk_cmd_draw(@&cs, DRAW_BUFFER, 6u32, 1u32, 0u32, 0u32)
+    if cs.failed() or cs.written() != DRAW_BYTES
+        return false
+    endian_write_u32_le(all, 32, place.x as u32)
+    endian_write_u32_le(all, 36, place.y as u32)
+    endian_write_u32_le(all, 40, place.w as u32)
+    endian_write_u32_le(all, 44, place.h as u32)
+    endian_write_u32_le(all, 48, place.frame_w as u32)
+    endian_write_u32_le(all, 52, place.frame_h as u32)
+    endian_write_u32_le(all, 56, place.src as u32)
+    endian_write_u32_le(all, 60, place.texture)
+    endian_write_u32_le(all, 64, place.scan)
+    submit_call(gpu, header, Gpu3dRequest.Submit3d { bytes: all[0..PLACE_BYTES] })
+
+fn create_context<T: GpuTransport>(gpu: @&T, header: CtrlHeader) -> bool
+    var name_buf: [1]u8 = [0; 1]
+    let name_all: [u8] = @name_buf
+    submit_call(gpu, header, Gpu3dRequest.CtxCreate {
+        nlen: 0u32,
+        context_init: VIRTIO_GPU_CAPSET_VENUS,
+        name: name_all[0..0],
+    })
+
+fn create_blob<T: GpuTransport>(
+    gpu: @&T, header: CtrlHeader, resource: u32, size: u64, entries: MemEntries
+) -> bool
+    submit_call(gpu, header, Gpu3dRequest.ResourceCreateBlob {
+        resource: resource,
+        mem: VIRTIO_GPU_BLOB_MEM_HOST3D,
+        flags: VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE,
+        blob_id: 0u64,
+        size: size,
+        entries: entries,
+    })
+
+fn scan_out<T: GpuTransport>(gpu: @&T, header: CtrlHeader, resource: u32, scene: @Scene) -> bool
+    let stride: u32 = (scene.width() * 4) as u32
+    let plane_strides: [4]u32 = [stride, 0, 0, 0]
+    let plane_offsets: [4]u32 = [0, 0, 0, 0]
+    submit_call(gpu, header, Gpu3dRequest.SetScanoutBlob {
+        rect: GpuRect.new(0u32, 0u32, scene.width() as u32, scene.height() as u32),
+        scanout: 0u32,
+        resource: resource,
+        width: scene.width() as u32,
+        height: scene.height() as u32,
+        format: GpuFormat.R8G8B8A8 as u32,
+        strides: plane_strides,
+        offsets: plane_offsets,
+    })
+
+fn venus_ready<T: GpuTransport>(gpu: @&T) -> bool
+    var cmd: [64]u8 = [0; 64]
+    var resp: [64]u8 = [0; 64]
+    let ask: Gpu3dCall = Gpu3dCall.new(
+        CtrlHeader.plain(), Gpu3dRequest.GetCapsetInfo { index: 0u32 })
+    match ask.encode(@cmd)
+        Some(bytes) => gpu.submit(bytes, @resp)
+        None => return false
+    match read_capset_info(@resp)
+        Some(info) => info.id == VIRTIO_GPU_CAPSET_VENUS
+        None => false
+
+fn no_entries(scratch: [u8]) -> Option<MemEntries>
+    var dummy: [1]MemEntry = [MemEntry { addr: 0u64, length: 0u32 }]
+    let runs: [MemEntry] = @dummy
+    MemEntries.write(scratch, runs[0..0])
+
+fn map_resource<T: GpuTransport>(gpu: @&T, header: CtrlHeader, resource: u32) -> Option<u64>
+    let request: Gpu3dRequest = Gpu3dRequest.ResourceMapBlob(resource)
+    let n: i64 = request.wire_len()
+    var cmd: Vec<u8> = vec_zeroed<u8>(n)
+    var resp: Vec<u8> = vec_zeroed<u8>(64)
+    let call: Gpu3dCall = Gpu3dCall.new(header, request)
+    match call.encode(span_from_vec(@cmd))
+        Some(bytes) =>
+            gpu.submit(bytes, span_from_vec(@resp))
+            if not accepted(span_from_vec(@resp))
+                return None
+            map_blob_offset(span_from_vec(@cmd))
+        None => None
+
+fn submit_call<T: GpuTransport>(gpu: @&T, header: CtrlHeader, request: Gpu3dRequest) -> bool
+    let n: i64 = request.wire_len()
+    var cmd: Vec<u8> = vec_zeroed<u8>(n)
+    var resp: Vec<u8> = vec_zeroed<u8>(64)
+    let call: Gpu3dCall = Gpu3dCall.new(header, request)
+    match call.encode(span_from_vec(@cmd))
+        Some(bytes) =>
+            gpu.submit(bytes, span_from_vec(@resp))
+            accepted(span_from_vec(@resp))
+        None => false
+
+fn accepted(resp: [u8]) -> bool
+    match header_code(resp)
+        Some(code) =>
+            code == GpuResponse.OkNodata as u32 or
+                code == Gpu3dReply.OkCapsetInfo as u32 or
+                code == Gpu3dReply.OkCapset as u32 or
+                code == Gpu3dReply.OkMapInfo as u32
+        None => false
