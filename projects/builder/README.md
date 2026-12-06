@@ -87,13 +87,14 @@ the host's boots (QEMU and OVMF stay on the host) consume it as their own:
 ```bash
 docker run --rm --network=none --security-opt seccomp=unconfined \
     -e RZ_ROOT=/ws -v "$PWD:/ws:ro" -v "$PWD/out:/out" \
-    rz-builder:<tag> os --tree "$(git rev-parse HEAD)"
+    rz-builder:<tag> os --tree "$(python3 projects/indium/tools/os_build.py tree .)"
 COMPILER=ritz1 SKIP_BUILD=1 bash projects/harland/tools/test_tier1_boot.sh
 ```
 
 The image has no git, and a worktree's `.git` points outside the mount, so
-`--tree` names the commit; a boot refuses a `MANIFEST` for any other one, or
-for none. The MANIFEST's `compiler_sha256` is the image's ritz1 (its
+`--tree` names the tree: the commit, plus a digest of any uncommitted change
+(`os_build.py tree`); a boot refuses a `MANIFEST` for any other tree, or for
+none. The MANIFEST's `compiler_sha256` is the image's ritz1 (its
 `dev.ritz.ritz1.sha256` label). The checkout is copied into the private
 workspace without `.git`, `out/` or any `build/`, and is never written.
 Every `./rz` command runs on rz0. Nothing needs ritz0 or ritz1_bootstrap:

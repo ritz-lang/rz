@@ -5,6 +5,8 @@ The OS layer is built once per compiler per gate into out/<compiler>/<profile>/
 with a MANIFEST, and every boot step consumes it read-only. These tests pin:
 
   * a MANIFEST mismatch makes a boot step refuse to run (os_out.sh);
+  * the source-tree key names the working tree, so an uncommitted edit is
+    rebuilt rather than answered with its commit's image;
   * each boot step's plan has no build action (main.yml's steps consume out/,
     and one step per compiler builds it);
   * building with compiler A, then B, then A again relinks nothing on the
@@ -73,48 +75,36 @@ def test_write_then_check_round_trips(tmp_path):
                    cwd=tmp_path).returncode == 0
 
 
-@pytest.mark.parametrize(
-    "mutate, need",
-    [
-        (lambda out: None, "tree"),            # wrong --tree
-        (lambda out: None, "compiler"),        # wrong --compiler
-    ],
-    ids=["tree", "compiler"],
-)
-def test_check_refuses_a_mismatched_manifest(tmp_path, mutate, need):
-    out = tmp_path / "out"
-    a = out / "harland.elf"
-    a.parent.mkdir(parents=True)
-    a.write_bytes(b"\x7fELF-a")
-    _run_py(["write", str(out), "--compiler", "ritz1_bootstrap", "--profile", "debug",
-             "--tree", "abc123", str(a)], cwd=tmp_path)
-    mutate(out)
-    tree = "other" if need == "tree" else "abc123"
-    compiler = "ritz1_bootstrap" if need == "tree" else "ritz0"
-    r = _run_py(["check", str(out), "--tree", tree, "--compiler", compiler],
-                cwd=tmp_path)
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert "FAIL" in r.stderr
+# Each refusal: the MANIFEST's tree, the out/ file to tamper with (or None),
+# the check's --tree and --compiler, and what the refusal must say. A table
+# of rows in one test, not a matrix (tools_budget.toml caps the suite).
+REFUSALS = [
+    ("abc123", None, "other", "ritz1_bootstrap", "but this checkout is other"),
+    ("abc123", None, "abc123", "ritz0", "not ritz0"),
+    ("abc123", "harland.elf", "abc123", "ritz1_bootstrap", "does not match its MANIFEST sha256"),
+    ("", None, "abc123", "ritz1_bootstrap", "names no source tree"),
+    # Two edits of one commit: both dirty digests are named, so the refusal
+    # never reads "built from tree X but this checkout is X".
+    ("f" * 40 + "-dirty-0123456789abcdef", None, "f" * 40 + "-dirty-fedcba9876543210",
+     "ritz1_bootstrap", "ffffffffffff-dirty-0123456789abcdef but this checkout is "
+                        "ffffffffffff-dirty-fedcba9876543210"),
+]
 
 
-def test_check_refuses_a_file_whose_bytes_changed(tmp_path):
-    out = tmp_path / "out"
-    a = out / "harland.elf"
-    a.parent.mkdir(parents=True)
-    a.write_bytes(b"\x7fELF-a")
-    _run_py(["write", str(out), "--compiler", "ritz1_bootstrap", "--profile", "debug",
-             "--tree", "abc123", str(a)], cwd=tmp_path)
-    a.write_bytes(b"\x7fELF-a-tampered")
-    r = _run_py(["check", str(out), "--tree", "abc123", "--compiler", "ritz1_bootstrap"],
-                cwd=tmp_path)
-    assert r.returncode == 1
-    assert "does not match its MANIFEST sha256" in r.stderr
-
-
-def test_check_with_no_manifest_fails(tmp_path):
-    r = _run_py(["check", str(tmp_path / "out"), "--tree", "abc123"], cwd=tmp_path)
-    assert r.returncode == 1
-    assert "no MANIFEST" in r.stderr
+def test_check_refuses_an_image_that_is_not_this_tree(tmp_path):
+    for i, (built, tamper, tree, compiler, says) in enumerate(REFUSALS):
+        out = tmp_path / f"out{i}"
+        out.mkdir()
+        (out / "harland.elf").write_bytes(b"\x7fELF-a")
+        _run_py(["write", str(out), "--compiler", "ritz1_bootstrap", "--profile", "debug",
+                 "--tree", built, str(out / "harland.elf")], cwd=tmp_path)
+        if tamper:
+            (out / tamper).write_bytes(b"\x7fELF-a-tampered")
+        r = _run_py(["check", str(out), "--tree", tree, "--compiler", compiler],
+                    cwd=tmp_path)
+        assert r.returncode == 1 and says in r.stderr, (i, r.stdout + r.stderr)
+    r = _run_py(["check", str(tmp_path / "none"), "--tree", "abc123"], cwd=tmp_path)
+    assert r.returncode == 1 and "no MANIFEST" in r.stderr, r.stderr
 
 
 def test_write_records_the_compiler_binary_sha256(tmp_path):
@@ -166,18 +156,65 @@ def test_same_compares_the_payload_and_not_the_provenance(tmp_path, elf, extra, 
     assert (r.returncode == 0) == same, r.stdout + r.stderr
 
 
-def test_check_refuses_a_manifest_that_names_no_tree(tmp_path):
-    """An out/ written without a source-tree key (a build where git could not
-    name the tree) can't be matched to a checkout, so a boot refuses it."""
-    out = tmp_path / "out"
-    out.mkdir()
-    (out / "harland.elf").write_bytes(b"\x7fELF")
-    _run_py(["write", str(out), "--compiler", "ritz1", "--profile", "debug",
-             "--tree", "", str(out / "harland.elf")], cwd=tmp_path)
-    r = _run_py(["check", str(out), "--tree", "abc123", "--compiler", "ritz1"],
-                cwd=tmp_path)
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert "names no source tree" in r.stderr
+# --------------------------------------------------------------------------
+# os_build.py tree: the key names the working tree, not just the commit
+# --------------------------------------------------------------------------
+
+
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(root), "-c", "user.email=t@t", "-c", "user.name=t", *args],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+@pytest.fixture
+def git_tree(tmp_path):
+    """A committed repo with one tracked source and an ignored build dir."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init", "-q")
+    (root / ".gitignore").write_text("build/\n")
+    (root / "kernel.ritz").write_text("fn main() -> i32\n    0\n")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "x")
+    return root
+
+
+def _tree_key(root: Path) -> str:
+    r = _run_py(["tree", str(root)], cwd=root)
+    assert r.returncode == 0, r.stdout + r.stderr
+    return r.stdout.strip()
+
+
+def test_tree_key_names_the_working_tree(git_tree):
+    """A boot of a dirty tree must not accept the image of its last commit
+    (profile_doom.sh would measure HEAD, not the edit)."""
+    head = _git(git_tree, "rev-parse", "HEAD")
+    assert _tree_key(git_tree) == head
+    (git_tree / "build").mkdir()
+    (git_tree / "build" / "harland.elf").write_bytes(b"\x7fELF")
+    assert _tree_key(git_tree) == head, "build output is not source"
+
+    src = git_tree / "kernel.ritz"
+    src.write_text("fn main() -> i32\n    1\n")
+    edit_1 = _tree_key(git_tree)
+    src.write_text("fn main() -> i32\n    2\n")
+    edit_2 = _tree_key(git_tree)
+    assert edit_1.startswith(head + "-dirty-"), "the key names the commit it is based on"
+    assert len({head, edit_1, edit_2}) == 3
+    assert _tree_key(git_tree) == edit_2, "an unchanged dirty tree keeps its key"
+    _git(git_tree, "add", "kernel.ritz")
+    assert _tree_key(git_tree) == edit_2, "a staged edit is the same tree"
+    _git(git_tree, "reset", "-q")
+    src.write_text("fn main() -> i32\n    0\n")
+    assert _tree_key(git_tree) == head
+
+    new = git_tree / "new.ritz"
+    new.write_text("a\n")
+    new_a = _tree_key(git_tree)
+    new.write_text("b\n")
+    assert len({head, new_a, _tree_key(git_tree)}) == 3, "a new source is in the key"
 
 
 # --------------------------------------------------------------------------
@@ -221,17 +258,18 @@ def os_tree(tmp_path):
     (root / "projects" / "harland" / "tools").mkdir(parents=True)
     shutil.copy(REPO / OS_BUILD_PY, root / "projects/indium/tools/os_build.py")
     shutil.copy(REPO / BUILD_OS, root / "projects/indium/tools/build_os.sh")
-    # A git HEAD, so the source-tree key is non-empty.
-    subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
-    subprocess.run(["git", "-C", str(root), "-c", "user.email=t@t", "-c",
-                    "user.name=t", "commit", "--allow-empty", "-q", "-m", "x"],
-                   check=True)
     rz_log = tmp_path / "rz.log"
     stage_log = tmp_path / "stage.log"
     rz = root / "rz"
     rz.write_text(RZ_STUB)
     rz.chmod(0o755)
     (root / "projects/indium/tools/indium_build.py").write_text(STAGE_STUB)
+    # A clean git HEAD, so the source-tree key is non-empty and the build's
+    # own output (ignored, as in the real tree) does not dirty it.
+    (root / ".gitignore").write_text("build/\nout/\n")
+    _git(root, "init", "-q")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "x")
     return {"root": root, "rz_log": rz_log, "stage_log": stage_log,
             "tmp": tmp_path}
 
@@ -270,6 +308,29 @@ def test_compiler_a_then_b_then_a_relinks_nothing_on_the_third_build(os_tree):
     assert len(rz_log.read_text().splitlines()) == before, (
         f"the third build relinked (rz build ran again):\n{rz_log.read_text()}"
     )
+
+
+def test_build_os_builds_the_working_tree(os_tree):
+    """An edit is built, not answered with the image of the last commit; and
+    a tree that moves under the build leaves no key naming what was built,
+    so the build fails rather than write a MANIFEST."""
+    root, tmp, rz_log, stage_log = (os_tree["root"], os_tree["tmp"],
+                                    os_tree["rz_log"], os_tree["stage_log"])
+    manifest = root / "out/ritz0/debug/MANIFEST"
+    assert _build_os(root, tmp, rz_log, stage_log, "ritz0").returncode == 0
+    (root / "projects/harland/tools/kernel.ritz").write_text("edited\n")
+    r = _build_os(root, tmp, rz_log, stage_log, "ritz0")
+    assert "OS build complete: ritz0" in r.stdout, r.stdout + r.stderr
+    assert rz_log.read_text().count("build harland --compiler ritz0") == 2
+    assert json.loads(manifest.read_text())["source_tree"] == _tree_key(root)
+    r = _build_os(root, tmp, rz_log, stage_log, "ritz0")
+    assert "OS build up to date: ritz0" in r.stdout, r.stdout + r.stderr
+
+    manifest.unlink()
+    (root / "rz").write_text(RZ_STUB + 'echo moved > "$REPO/stray.ritz"\n')
+    r = _build_os(root, tmp, rz_log, stage_log, "ritz0")
+    assert r.returncode == 1 and "changed during the build" in r.stdout, r.stdout + r.stderr
+    assert not manifest.exists()
 
 
 def test_build_os_takes_the_tree_key_from_os_tree_without_git(os_tree):
