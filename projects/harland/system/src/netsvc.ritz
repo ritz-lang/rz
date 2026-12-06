@@ -88,9 +88,11 @@ import netstack.arp {
 }
 import netstack.ipv4 { Ipv4Config, Ipv4Rx, IpProto, IPV4_HEADER_MIN, IPV4_BROADCAST, DHCP_SERVER_PORT, DHCP_CLIENT_PORT, ipv4_parse, ipv4_next_hop }
 import netstack.ipv6 {
-    Ipv6Chain, NextHeader, IPV6_HEADER_LEN, IPV6_DEFAULT_HOP_LIMIT,
-    ipv6_chain, ipv6_header_write,
+    Ipv6Chain, Ipv6Packet, Ipv6Error, FragmentHeader, NextHeader, IPV6_HEADER_LEN,
+    IPV6_DEFAULT_HOP_LIMIT, ipv6_chain, ipv6_header_write,
 }
+import netstack.ipv6_frag { FragClock, FragmentTable, FragmentKey, Fragment, FragResult, FragDrop, frag_insert, frag_poll }
+
 import netstack.neighbor {
     NeighborTable, NeighborObserved, NaReply, neighbor_table_new, na_reply, na_write, ns_write,
     REACHABLE_TIME_MS, RETRANS_TIMER_MS,
@@ -106,8 +108,9 @@ import netstack.slaac {
 }
 import netstack.icmp { IcmpRx, IcmpType, icmp_parse, icmp_should_reply, icmp_reply_next_hop, icmp_echo_reply_frame_write, icmp_echo_request_frame_write }
 import netstack.icmpv6 {
-    ICMPV6_MIN_MSG, Icmpv6Kind, Icmpv6Message, EchoRespond,
-    icmpv6_parse, icmpv6_echo_respond, icmpv6_message_frame_write,
+    ICMPV6_MIN_MSG, IPPROTO_ICMPV6, Icmpv6Kind, Icmpv6Message, EchoRespond,
+    UnreachableCode, ParameterProblemCode,
+    icmpv6_parse, icmpv6_write, icmpv6_echo_respond, icmpv6_message_frame_write,
 }
 import netstack.udp { UdpRx, UDP_HEADER_LEN, udp_parse, udp_frame_write, udp6_parse, udp6_frame_write }
 import netstack.dhcp { DhcpClient, DhcpStep, DhcpSend, DhcpRecord, DhcpTx, DhcpLease, ADDR_LIST_MAX }
@@ -360,7 +363,63 @@ impl DnsLease for RaDns
         self.search_len = option.names.len
         self.search_until = ra_deadline(self.now, option.lifetime)
 
-# The one draw slaac_start takes for its first solicitation's delay.
+# The ICMPv6 errors this host sends in one ICMPV6_ERROR_WINDOW_MS (RFC 4443
+# section 2.4 (f)): a flood of bad packets is not answered packet for packet.
+pub const ICMPV6_ERROR_RATE: i64 = 10
+pub const ICMPV6_ERROR_WINDOW_MS: u64 = 1000
+
+# Paths whose MTU a Packet Too Big has lowered (RFC 8201), and how long one
+# is believed before the link's MTU is tried again (section 5.3's ten
+# minutes).
+pub const PMTU_CACHE: i64 = 8
+pub const PMTU_AGE_MS: u64 = 600000
+
+# The smallest MTU an IPv6 link may have (RFC 8200 section 5): a Packet Too
+# Big naming less is raised to it.
+pub const IPV6_MIN_MTU: u32 = 1280
+
+# The fixed header's fields an ICMPv6 error's invoking packet is read by.
+const IPV6_NEXT_OFF: i64 = 6
+const IPV6_SRC_OFF: i64 = 8
+const IPV6_DST_OFF: i64 = 24
+# RFC 8200 section 4.5: a non-final fragment whose length is not a multiple
+# of eight is answered with a Parameter Problem at the Payload Length.
+const IPV6_PAYLOAD_LEN_OFF: u32 = 4
+# ICMPv6 types below this are errors (RFC 4443 section 2.1).
+const ICMPV6_INFORMATIONAL: u8 = 128
+
+# The 16 address bytes at `at` of an IPv6 packet at least `at + 16` long.
+fn v6_addr_at(packet: [u8], at: i64) -> Ipv6Addr
+    var b: [16]u8 = [0; 16]
+    for i in 0..16
+        b[i] = packet[at + i]
+    Ipv6Addr.from_bytes(b)
+
+# Whether an error may answer a packet sent to a multicast group (RFC 4443
+# section 2.4 (e)): Packet Too Big, and a Parameter Problem for an option
+# whose type asks for one.
+fn answers_multicast(msg: @Icmpv6Message) -> bool
+    match *msg
+        Icmpv6Message.PacketTooBig(_, _) => true
+        Icmpv6Message.ParameterProblem(code, _, _) => code == ParameterProblemCode.UnrecognizedOption
+        _ => false
+
+# A path MTU a Packet Too Big taught: `mtu` toward `dst` until `until`.
+struct PathMtu
+    live: bool
+    dst: Ipv6Addr
+    mtu: u32
+    until: u64
+
+# The reassembly table's clock: the pass's milliseconds.
+struct ReasmClock
+    now: u64
+
+impl FragClock for ReasmClock
+    fn now_ms(self: @ReasmClock) -> u64
+        self.now
+
+# One draw slaac_start takes for its first solicitation's delay.
 struct DelayRng
     value: u32
 
@@ -696,6 +755,15 @@ pub struct NetSvc<N: Nic>
     ra_dns: RaDns
     v6_now: u64
     v6_global: Option<Ipv6Addr>
+    # IPv6 fragment reassembly (RFC 8200 section 4.5), and the packet a
+    # completed datagram is rebuilt into for the upper layer.
+    frags: FragmentTable
+    reasm: FrameBytes
+    # The ICMPv6 errors sent in the window that started at err_window.
+    err_window: u64
+    err_count: i64
+    # Packet Too Big's path MTUs.
+    pmtu: [8]PathMtu                 # PMTU_CACHE
     # The pending-TX queue: a FIFO of whole frames, PENDING_TX_CAP deep.
     # Its fields sit directly in NetSvc: a 64 KiB nested struct is loaded
     # whole by a field read, which clang's instruction selection crashes on.
@@ -784,6 +852,11 @@ impl<N: Nic> NetSvc<N>
         self.ra_dns.clear()
         self.v6_now = 0
         self.v6_global = None
+        self.frags.init()
+        self.err_window = 0
+        self.err_count = 0
+        for i in 0..PMTU_CACHE
+            self.pmtu[i].live = false
         self.pend_head = 0
         self.pend_count = 0
         for i in 0..ARP_WAIT_CAP
@@ -1540,29 +1613,159 @@ impl<N: Nic> NetSvc<N>
                 self.counters.rx_drops += 1
 
     # An IPv6 packet: walk its extension chain and hand each upper layer
-    # on. UDP is served; ICMPv6 covers Neighbor/Router Discovery and echo
-    # (a request is answered, a reply completes an APP_PING); every other
-    # upper layer and a fragmented datagram are dropped and counted.
+    # on. UDP is served; ICMPv6 covers Neighbor/Router Discovery, echo and
+    # the errors this host reads (Packet Too Big). A fragment joins its
+    # datagram's reassembly. A chain RFC 8200 rejects is answered with a
+    # Parameter Problem where it names one; the rest is dropped and counted.
     fn on_ipv6(self: @&NetSvc<N>, eth: EthRx, now: u64)
         let pkt = match ipv6_chain(eth.payload)
+            Ok(p) => p
+            Err(e) =>
+                self.counters.rx_drops += 1
+                if e.parameter_problem()
+                    self.send_parameter_problem(eth.payload, e.code, e.pointer, now)
+                return
+        # The fixed header's declared payload bounds the packet, not the
+        # frame's Ethernet padding; ipv6_chain checked it fits.
+        let plen: i64 = be16_get(eth.payload, 4) as i64
+        let packet: [u8] = eth.payload[0..IPV6_HEADER_LEN + plen]
+        match pkt.chain
+            Ipv6Chain.Upper(next, upper) => self.on_upper6(next, @pkt, upper, packet, now)
+            Ipv6Chain.Fragment(header, body) => self.on_fragment6(@pkt, header, body, packet, now)
+            _ =>
+                self.counters.rx_drops += 1
+
+    # One upper-layer payload of `pkt`; `packet` is the whole IPv6 packet.
+    fn on_upper6(self: @&NetSvc<N>, next: NextHeader, pkt: @Ipv6Packet, upper: [u8], packet: [u8], now: u64)
+        match next
+            NextHeader.Udp => self.on_udp6(pkt.src, pkt.dst, upper, packet, now)
+            NextHeader.Icmpv6 => self.on_icmpv6(pkt.hop_limit, pkt.src, pkt.dst, upper, packet, now)
+            _ =>
+                self.counters.rx_drops += 1
+
+    # One fragment: into its datagram's reassembly, and a completed
+    # datagram rebuilt as one packet (the fragment's next header in a fresh
+    # fixed header) and walked again, so headers after the fragment header
+    # are honoured. A fragment inside a reassembled packet is dropped.
+    fn on_fragment6(self: @&NetSvc<N>, pkt: @Ipv6Packet, header: FragmentHeader, body: [u8], packet: [u8], now: u64)
+        let key = FragmentKey { src: pkt.src, dst: pkt.dst, id: header.id }
+        let clock = ReasmClock { now: now }
+        let bytes: [u8] = match frag_insert(@&self.frags, @clock, Fragment.new(key, header, body))
+            FragResult.Complete(b) => b
+            FragResult.Pending => return
+            FragResult.Dropped(why) =>
+                self.counters.rx_drops += 1
+                if why == FragDrop.NonFinalNotMultiple
+                    self.send_parameter_problem(packet, ParameterProblemCode.ErroneousHeaderField as u8, IPV6_PAYLOAD_LEN_OFF, now)
+                return
+        let buf: [u8] = @self.reasm
+        if IPV6_HEADER_LEN + bytes.len > buf.len
+            self.counters.rx_drops += 1
+            return
+        buf.slice(IPV6_HEADER_LEN, IPV6_HEADER_LEN + bytes.len).copy_from(bytes)
+        match ipv6_header_write(buf, pkt.src, pkt.dst, header.next, pkt.hop_limit, bytes.len)
+            Ok(_) => pass
+            Err(_) =>
+                self.counters.rx_drops += 1
+                return
+        let whole: [u8] = buf[0..IPV6_HEADER_LEN + bytes.len]
+        let inner = match ipv6_chain(whole)
             Ok(p) => p
             Err(_) =>
                 self.counters.rx_drops += 1
                 return
-        match pkt.chain
-            Ipv6Chain.Upper(next, upper) =>
-                match next
-                    NextHeader.Udp => self.on_udp6(pkt.src, pkt.dst, upper)
-                    NextHeader.Icmpv6 =>
-                        # The fixed header's declared payload bounds the
-                        # packet, not the frame's Ethernet padding.
-                        let plen: i64 = be16_get(eth.payload, 4) as i64
-                        let packet: [u8] = eth.payload[0..IPV6_HEADER_LEN + plen]
-                        self.on_icmpv6(pkt.hop_limit, pkt.src, pkt.dst, upper, packet, now)
-                    _ =>
-                        self.counters.rx_drops += 1
+        match inner.chain
+            Ipv6Chain.Upper(next, upper) => self.on_upper6(next, @inner, upper, whole, now)
             _ =>
                 self.counters.rx_drops += 1
+
+    # ------------------------------------------------------------------
+    # ICMPv6 errors (RFC 4443 section 2.4) and Packet Too Big (RFC 8201)
+    # ------------------------------------------------------------------
+
+    # A Parameter Problem with `code` at `pointer` for `invoking`.
+    fn send_parameter_problem(self: @&NetSvc<N>, invoking: [u8], code: u8, pointer: u32, now: u64)
+        let c: ParameterProblemCode = match ParameterProblemCode.from(code)
+            Some(x) => x
+            None => return
+        let msg = Icmpv6Message.ParameterProblem { code: c, pointer: pointer, invoking: invoking }
+        self.send_icmpv6_error(invoking, msg, now)
+
+    # The error `msg` about the received packet `invoking`, to its source,
+    # unless RFC 4443 section 2.4 forbids one: the packet was itself an
+    # ICMPv6 error, its source is unspecified or multicast, or it went to a
+    # multicast group (only an unrecognised option asks for an answer
+    # there); or ICMPV6_ERROR_RATE errors have gone out this window. Sent
+    # from the address the packet reached when that is ours, else from the
+    # source RFC 6724 picks.
+    fn send_icmpv6_error(self: @&NetSvc<N>, invoking: [u8], msg: Icmpv6Message, now: u64)
+        if invoking.len < IPV6_HEADER_LEN
+            return
+        let src: Ipv6Addr = v6_addr_at(invoking, IPV6_SRC_OFF)
+        let dst: Ipv6Addr = v6_addr_at(invoking, IPV6_DST_OFF)
+        if src.is_unspecified() or src.is_multicast()
+            return
+        if dst.is_multicast() and not answers_multicast(@msg)
+            return
+        if invoking[IPV6_NEXT_OFF] == IPPROTO_ICMPV6 and invoking.len > IPV6_HEADER_LEN and invoking[IPV6_HEADER_LEN] < ICMPV6_INFORMATIONAL
+            return
+        var ours: Ipv6Addr = dst
+        if not self.is_our_v6(@dst)
+            ours = match self.our_v6(@src)
+                Some(a) => a
+                None => return
+        if now >= self.err_window + ICMPV6_ERROR_WINDOW_MS or now < self.err_window
+            self.err_window = now
+            self.err_count = 0
+        if self.err_count >= ICMPV6_ERROR_RATE
+            return
+        let out: [u8] = self.out_buf()
+        let msg_at = ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
+        let n = match icmpv6_write(out[msg_at..out.len], @ours, @src, msg)
+            Ok(n) => n
+            Err(_) => return
+        match ipv6_header_write(out[ETH_PAYLOAD_OFF..out.len], ours, src, NextHeader.Icmpv6, IPV6_DEFAULT_HOP_LIMIT, n)
+            Ok(_) => pass
+            Err(_) => return
+        match eth_header_write(out, self.next_hop_mac(src), self.link.mac, EtherType.Ipv6)
+            Ok(_) => pass
+            Err(_) => return
+        self.err_count += 1
+        self.send_frame(out[0..ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + n])
+
+    # A Packet Too Big for a packet this host sent: the path to that
+    # packet's destination carries at most `mtu` bytes (never below
+    # IPV6_MIN_MTU) for PMTU_AGE_MS. One naming no less than what is known
+    # already, or about a packet that was not ours, changes nothing.
+    fn on_packet_too_big(self: @&NetSvc<N>, mtu: u32, invoking: [u8], now: u64)
+        if invoking.len < IPV6_HEADER_LEN
+            return
+        let sender: Ipv6Addr = v6_addr_at(invoking, IPV6_SRC_OFF)
+        if not self.is_our_v6(@sender)
+            self.counters.rx_drops += 1
+            return
+        let dst: Ipv6Addr = v6_addr_at(invoking, IPV6_DST_OFF)
+        let size: u32 = if mtu < IPV6_MIN_MTU then IPV6_MIN_MTU else mtu
+        if size >= self.path_mtu_v6(@dst, now)
+            return
+        var slot: i64 = 0
+        var oldest: u64 = SLAAC_INFINITE_MS
+        for i in 0..PMTU_CACHE
+            if not self.pmtu[i].live or self.pmtu[i].dst.equals(@dst)
+                slot = i
+                break
+            if self.pmtu[i].until < oldest
+                oldest = self.pmtu[i].until
+                slot = i
+        self.pmtu[slot] = PathMtu { live: true, dst: dst, mtu: size, until: now + PMTU_AGE_MS }
+
+    # The most bytes one IPv6 packet to `dst` may carry: what a Packet Too
+    # Big taught within PMTU_AGE_MS, else the link's MTU.
+    pub fn path_mtu_v6(self: @NetSvc<N>, dst: @Ipv6Addr, now: u64) -> u32
+        for i in 0..PMTU_CACHE
+            if self.pmtu[i].live and now < self.pmtu[i].until and self.pmtu[i].dst.equals(dst)
+                return self.pmtu[i].mtu
+        self.link.mtu
 
     # One ICMPv6 message: Neighbor/Router Discovery feeds the neighbour
     # cache, an echo request addressed to us is answered, an echo reply is
@@ -1662,8 +1865,13 @@ impl<N: Nic> NetSvc<N>
                 self.reply_echo_v6(src, dst, msg)
             Icmpv6Message.EchoReply(id, seq, _) =>
                 self.on_echo_reply_v6(src, id, seq, packet, now)
-            _ =>
-                self.counters.rx_drops += 1
+            Icmpv6Message.PacketTooBig(mtu, invoking) =>
+                self.on_packet_too_big(mtu, invoking, now)
+            # An unreachable, time-exceeded or parameter-problem report:
+            # nothing here waits on one.
+            Icmpv6Message.DestinationUnreachable(_, _) => pass
+            Icmpv6Message.TimeExceeded(_, _) => pass
+            Icmpv6Message.ParameterProblem(_, _, _) => pass
 
     # Answer one echo request: the reply is written by icmpv6_echo_respond
     # (addresses swapped, checksum over the reply's pseudo-header), then
@@ -1869,7 +2077,9 @@ impl<N: Nic> NetSvc<N>
             Some(mac) => mac
             None => SLIRP_GATEWAY_MAC
 
-    fn on_udp6(self: @&NetSvc<N>, src: Ipv6Addr, dst: Ipv6Addr, body: [u8])
+    # One UDP datagram over IPv6: to its port's attachment, or a Port
+    # Unreachable to the sender when no one serves it.
+    fn on_udp6(self: @&NetSvc<N>, src: Ipv6Addr, dst: Ipv6Addr, body: [u8], packet: [u8], now: u64)
         let udp = match udp6_parse(body, src, dst)
             Ok(u) => u
             Err(_) =>
@@ -1879,6 +2089,8 @@ impl<N: Nic> NetSvc<N>
             Some(o) => self.deliver(o, app_addr_v6(src.to_bytes(), 0), udp.src_port, udp.payload)
             None =>
                 self.counters.udp_unbound += 1
+                let msg = Icmpv6Message.DestinationUnreachable { code: UnreachableCode.PortUnreachable, invoking: packet }
+                self.send_icmpv6_error(packet, msg, now)
 
     # ------------------------------------------------------------------
     # TCP (docs/TCP.md section 1): the connection table and the wire
@@ -3246,6 +3458,10 @@ impl<N: Nic> NetSvc<N>
                 let src: Ipv6Addr = match self.our_v6(@dst)
                     Some(ours) => ours
                     None => return false
+                # Nothing here fragments: a datagram over the path's MTU
+                # fails to its sender.
+                if IPV6_HEADER_LEN + UDP_HEADER_LEN + payload.len > self.path_mtu_v6(@dst, now) as i64
+                    return false
                 let out: [u8] = self.out_buf()
                 let n = match udp6_frame_write(out, self.link, self.next_hop_mac(dst), src, dst, port, d.port, payload)
                     Ok(n) => n
@@ -3338,6 +3554,9 @@ impl<N: Nic> NetSvc<N>
         self.sntp_tick(now)
         if self.up and self.ipv6
             self.v6_tick(now)
+        var expired: [4]FragmentKey      # FRAG_SLOTS
+        let clock = ReasmClock { now: now }
+        frag_poll(@&self.frags, @clock, @expired)
 
     # The wall clock's timers: a query when it is due, and the outstanding
     # request's timeout. The first query is armed by the lease, so this does

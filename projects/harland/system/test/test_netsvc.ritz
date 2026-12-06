@@ -22,8 +22,9 @@ import netstack.ipv4 { IPV4_HEADER_MIN, IPV4_BROADCAST }
 import netstack.udp { UDP_HEADER_LEN, udp_frame_write, udp6_frame_write, udp6_header_write, udp6_parse }
 import netstack.icmp { icmp_echo_request_write, icmp_echo_reply_write }
 import netstack.icmpv6 {
-    ICMPV6_MIN_MSG, Icmpv6Kind, Icmpv6Message, icmpv6_echo_request_write,
-    icmpv6_echo_reply_write, icmpv6_parse, icmpv6_checksum_valid,
+    ICMPV6_MIN_MSG, Icmpv6Kind, Icmpv6Message, UnreachableCode, ParameterProblemCode,
+    icmpv6_echo_request_write, icmpv6_echo_reply_write, icmpv6_parse, icmpv6_write,
+    icmpv6_checksum_valid,
 }
 import netstack.ipv4 { IpProto, ipv4_frame_write }
 import netstack.tcp.segment {
@@ -48,6 +49,7 @@ import system.netsvc {
     RX_FLUSHES, TX_KICK_BATCH, BULK_BYTES, bulk_seen, PassPhases, pass_phases_new,
     STREAM_NOTIFY, g_app_ping,
     OWED_RETRY_MS, OWED_CAP, TCP_BACKLOG, TCP_RCV_CAP, addr_record,
+    ICMPV6_ERROR_RATE, ICMPV6_ERROR_WINDOW_MS, PMTU_AGE_MS, IPV6_MIN_MTU,
 }
 import net_abi.app {
     AppDesc, AppAddr, app_addr_none, app_addr_v4, app_addr_v6, APP_ADDR_V4,
@@ -2481,6 +2483,233 @@ fn test_sys_net_lists_ipv6_addresses_and_dns() -> i32
     assert text.contains("\nfec0::"), "then the global address"
     let out2 = sys_out()
     assert is_file(svc.sys_get("/sys/net/eth0/dns6", out2, V6_AT), "fec0::3\n"), "the RDNSS server"
+    0
+
+# ---------------------------------------------------------------------------
+# IPv6 fragment reassembly, ICMPv6 errors and Packet Too Big
+# ---------------------------------------------------------------------------
+
+var g_dgram: [256]u8
+
+# A UDP datagram from peer_v6():4000 to us at `dst_port` carrying `body`,
+# whole (header and checksum) in g_dgram.
+fn udp6_datagram(dst_port: u16, body: [u8]) -> [u8]
+    let d: [u8] = @g_dgram
+    for i in 0..body.len
+        d[UDP_HEADER_LEN + i] = body[i]
+    match udp6_header_write(d, peer_v6(), our_v6(), 4000, dst_port, body.len)
+        Ok(n) => d[0..n]
+        Err(_) => d[0..0]
+
+# One fragment of datagram `id` from peer_v6() to `dst`: `piece` at byte
+# `offset`, `more` set when others follow, next header UDP.
+fn drv_fragment_to(dst: Ipv6Addr, id: u32, offset: i64, more: bool, piece: [u8]) -> bool
+    let f: [u8] = @g_frame
+    match eth_header_write(f, our_mac(), peer_mac(), EtherType.Ipv6)
+        Ok(_) => pass
+        Err(_) => return false
+    let ip = f[ETH_PAYLOAD_OFF..f.len]
+    let frag_at = IPV6_HEADER_LEN
+    ip[frag_at] = 17                 # next header: UDP
+    ip[frag_at + 1] = 0
+    let more_bit: u16 = if more then 1 else 0
+    be16_put(ip, frag_at + 2, ((offset as u16) & 0xFFF8) | more_bit)
+    be32_put(ip, frag_at + 4, id)
+    for i in 0..piece.len
+        ip[frag_at + 8 + i] = piece[i]
+    match ipv6_header_write(ip, peer_v6(), dst, NextHeader.Fragment, 64, 8 + piece.len)
+        Ok(_) => pass
+        Err(_) => return false
+    drv_publish(f[0..ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + 8 + piece.len])
+
+fn drv_fragment(id: u32, offset: i64, more: bool, piece: [u8]) -> bool
+    drv_fragment_to(our_v6(), id, offset, more, piece)
+
+# The ICMPv6 message in g_got (n bytes), parsed against its own addresses.
+[[test_helper]]
+fn got_icmpv6(n: i64) -> Icmpv6Message
+    let g = got()
+    let src: Ipv6Addr = got_v6_src()
+    let dst: Ipv6Addr = got_v6_dst()
+    match icmpv6_parse(@src, @dst, g[ETH_PAYLOAD_OFF + IPV6_HEADER_LEN..n])
+        Ok(m) => m
+        Err(_) =>
+            assert false, "a well-formed ICMPv6 message"
+            Icmpv6Message.EchoRequest { id: 0, seq: 0, data: g[0..0] }
+
+# A datagram in two fragments, the last first, is delivered once as the
+# whole datagram.
+[[test]]
+fn test_fragmented_udp_datagram_is_reassembled_and_delivered() -> i32
+    let svc = bound_v6()
+    app_attach(svc)
+    app_bind(1, 9999)
+    svc.service(V6_AT)
+    assert app_event() and ev_is(EV_BOUND, 1, 0), "bound"
+    let dgram: [u8] = udp6_datagram(9999, "0123456789abcdefghijklmnopqrstuvwxyzABCD")
+    assert dgram.len == 48, "eight header bytes and forty of body"
+    assert drv_fragment(0x51, 24, false, dgram[24..48]), "the last fragment"
+    svc.service(V6_AT + 1)
+    assert not app_event(), "half a datagram is held"
+    assert drv_fragment(0x51, 0, true, dgram[0..24]), "the first fragment"
+    svc.service(V6_AT + 2)
+    assert app_event(), "the datagram is delivered"
+    assert ev_is(EV_DATAGRAM, 0, 0) and g_evd.length == 40, "the whole body"
+    assert g_evd.family == APP_ADDR_V6 and g_evd.port == 4000, "from the peer"
+    assert g_evbuf[0] == '0' as u8 and g_evbuf[39] == 'D' as u8, "in order"
+    assert not app_event(), "once"
+    0
+
+# A non-final fragment whose length is not a multiple of eight is answered
+# with a Parameter Problem, code 0, at the Payload Length field.
+[[test]]
+fn test_unaligned_non_final_fragment_is_a_parameter_problem() -> i32
+    let svc = bound_v6()
+    let dgram: [u8] = udp6_datagram(9999, "0123456789abcdefghijklmnopqrstuvwxyzABCD")
+    assert drv_fragment(0x52, 0, true, dgram[0..20]), "twenty bytes, more to come"
+    svc.service(V6_AT)
+    let n = drv_take_icmpv6(Icmpv6Kind.ParameterProblem as u8)
+    assert n > 0, "a Parameter Problem"
+    assert got_v6_dst().equals(@peer_v6()), "to the sender"
+    assert got_v6_src().equals(@our_v6()), "from the address it reached"
+    match got_icmpv6(n)
+        Icmpv6Message.ParameterProblem(code, pointer, invoking) =>
+            assert code == ParameterProblemCode.ErroneousHeaderField, "code 0"
+            assert pointer == 4, "the Payload Length field"
+            assert invoking.len >= IPV6_HEADER_LEN and invoking[6] == 44, "the fragment it is about"
+        _ =>
+            assert false, "a Parameter Problem"
+    0
+
+# A datagram for a port no one serves is answered with Port Unreachable,
+# carrying the datagram.
+[[test]]
+fn test_udp6_to_an_unbound_port_is_port_unreachable() -> i32
+    let svc = bound_v6()
+    assert drv_udp6(4000, 7777, "nobody"), "a datagram"
+    svc.service(V6_AT)
+    let n = drv_take_icmpv6(Icmpv6Kind.DestinationUnreachable as u8)
+    assert n > 0, "a Destination Unreachable"
+    assert got_v6_dst().equals(@peer_v6()), "to the sender"
+    assert got_v6_src().equals(@our_v6()), "from the address it reached"
+    match got_icmpv6(n)
+        Icmpv6Message.DestinationUnreachable(code, invoking) =>
+            assert code == UnreachableCode.PortUnreachable, "code 4"
+            assert invoking.len == IPV6_HEADER_LEN + UDP_HEADER_LEN + 6, "the whole datagram"
+            assert invoking[0] == 0x60 and invoking[6] == 17, "its IPv6 header first"
+        _ =>
+            assert false, "a Destination Unreachable"
+    0
+
+# Errors are rate-limited: a burst of datagrams to an unbound port gets
+# ICMPV6_ERROR_RATE answers in a window, then more after it.
+[[test]]
+fn test_icmpv6_errors_are_rate_limited() -> i32
+    let svc = bound_v6()
+    for i in 0..ICMPV6_ERROR_RATE + 3
+        drv_udp6(4000, 7777, "nobody")
+        svc.service(V6_AT)
+    var errors: i64 = 0
+    while drv_take_icmpv6(Icmpv6Kind.DestinationUnreachable as u8) > 0
+        errors += 1
+    assert errors == ICMPV6_ERROR_RATE, "the rate's worth"
+    drv_udp6(4000, 7777, "nobody")
+    svc.service(V6_AT + ICMPV6_ERROR_WINDOW_MS)
+    assert drv_take_icmpv6(Icmpv6Kind.DestinationUnreachable as u8) > 0, "the next window answers"
+    0
+
+# A packet naming a protocol this stack does not know is answered with a
+# Parameter Problem, code 1, at the fixed header's Next Header.
+[[test]]
+fn test_unknown_next_header_is_a_parameter_problem() -> i32
+    let svc = bound_v6()
+    let f: [u8] = @g_frame
+    match eth_header_write(f, our_mac(), peer_mac(), EtherType.Ipv6)
+        Ok(_) => pass
+        Err(_) => return 1
+    let ip = f[ETH_PAYLOAD_OFF..f.len]
+    match ipv6_header_write(ip, peer_v6(), our_v6(), NextHeader.Udp, 64, 8)
+        Ok(_) => pass
+        Err(_) => return 2
+    ip[6] = 253                      # RFC 3692 experimentation: unknown here
+    drv_publish(f[0..ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + 8])
+    svc.service(V6_AT)
+    let n = drv_take_icmpv6(Icmpv6Kind.ParameterProblem as u8)
+    assert n > 0, "a Parameter Problem"
+    match got_icmpv6(n)
+        Icmpv6Message.ParameterProblem(code, pointer, _) =>
+            assert code == ParameterProblemCode.UnrecognizedNextHeader, "code 1"
+            assert pointer == 6, "the Next Header field"
+        _ =>
+            assert false, "a Parameter Problem"
+    0
+
+# Nothing answers a datagram sent to a multicast group.
+[[test]]
+fn test_udp6_to_a_group_is_not_answered() -> i32
+    let svc = bound_v6()
+    let dgram: [u8] = udp6_datagram(7777, "group")
+    assert drv_fragment_to(ALL_NODES, 0x53, 0, false, dgram), "an atomic fragment to all-nodes"
+    svc.service(V6_AT)
+    assert drv_take_icmpv6(Icmpv6Kind.DestinationUnreachable as u8) == 0, "no error"
+    0
+
+# A Packet Too Big about a packet this host sent to `dst`, naming `mtu`.
+fn drv_packet_too_big(sender: Ipv6Addr, dst: Ipv6Addr, mtu: u32) -> bool
+    var invoking: [48]u8 = [0; 48]
+    let inv: [u8] = @invoking
+    match ipv6_header_write(inv, sender, dst, NextHeader.Udp, 64, 8)
+        Ok(_) => pass
+        Err(_) => return false
+    let f: [u8] = @g_frame
+    let msg_at = ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
+    let src = peer_v6()
+    let ours = our_v6()
+    let len = match icmpv6_write(f[msg_at..f.len], @src, @ours, Icmpv6Message.PacketTooBig { mtu: mtu, invoking: inv })
+        Ok(m) => m
+        Err(_) => return false
+    match ipv6_header_write(f[ETH_PAYLOAD_OFF..f.len], src, ours, NextHeader.Icmpv6, 64, len)
+        Ok(_) => pass
+        Err(_) => return false
+    match eth_header_write(f, our_mac(), peer_mac(), EtherType.Ipv6)
+        Ok(_) => pass
+        Err(_) => return false
+    drv_publish(f[0..msg_at + len])
+
+# Packet Too Big lowers the path's MTU, never under 1280, and only for a
+# packet this host sent; a datagram over it then fails to its sender.
+[[test]]
+fn test_packet_too_big_lowers_the_path_mtu() -> i32
+    let svc = bound_v6()
+    let far = Ipv6Addr.from_segments([0x2001, 0x0DB8, 0, 0, 0, 0, 0, 9])
+    assert svc.path_mtu_v6(@far, V6_AT) == 1500, "the link's MTU"
+    drv_packet_too_big(peer_v6(), far, 1400)
+    svc.service(V6_AT)
+    assert svc.path_mtu_v6(@far, V6_AT) == 1500, "not our packet: ignored"
+    drv_packet_too_big(our_v6(), far, 1400)
+    svc.service(V6_AT)
+    assert svc.path_mtu_v6(@far, V6_AT) == 1400, "the reported MTU"
+    drv_packet_too_big(our_v6(), far, 600)
+    svc.service(V6_AT)
+    assert svc.path_mtu_v6(@far, V6_AT) == IPV6_MIN_MTU, "raised to the IPv6 minimum"
+    assert svc.path_mtu_v6(@far, V6_AT + PMTU_AGE_MS) == 1500, "forgotten after it ages"
+    # A send over it fails; one under it goes.
+    app_attach(svc)
+    app_bind(1, 5000)
+    svc.service(V6_AT + 1)
+    app_event()
+    drv_take_all()
+    let peer = app_addr_v6(far.to_bytes(), 0)
+    let big: [u8] = @g_frame
+    app_req(APP_SEND_TO, 0, 1, 7000, peer, big[0..1300])
+    svc.service(V6_AT + 2)
+    let a = match svc.app_slot(APP_H)
+        Some(s) => s
+        None => 0
+    assert svc.apps[a].counters.send_drops == 1, "over the path MTU"
+    app_req(APP_SEND_TO, 0, 1, 7000, peer, big[0..1000])
+    svc.service(V6_AT + 3)
+    assert svc.apps[a].counters.send_drops == 1 and drv_take() > 0, "under it"
     0
 
 # ---------------------------------------------------------------------------
