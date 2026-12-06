@@ -1,0 +1,375 @@
+# lib/flac.ritz - the FLAC decoder (RFC 9639).
+#
+# A FLAC file is `fLaC`, metadata blocks (STREAMINFO first; SEEKTABLE is
+# kept, every other block skipped), then frames (flac_frame), each one
+# subframe per channel (flac_subframe) over a bit reader (flac_bits).
+#
+# The decoder takes 8- to 24-bit mono or stereo streams. It checks both CRCs
+# of every frame, that each frame starts where the last ended, and, while it
+# reads in order from the first frame, the MD5 of the whole decode against
+# STREAMINFO's. Seeking starts from the latest SEEKTABLE point at or before
+# the target when there is one, and from the first frame otherwise, then
+# scans forward frame header by frame header.
+
+import ritzlib.endian { endian_read_u16_be, endian_read_u32_be, endian_read_u64_be }
+import ritzlib.gvec { Vec, vec_with_cap, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import cryptosec.md5 { Md5 }
+
+import decoder { AudioFormat, Decoder, DecodeError, MAX_RATE, MIN_RATE }
+import flac_bits { BitReader }
+import flac_frame { DecodedFrame, FrameHeader, StreamInfo, is_sync }
+import flac_subframe { field }
+import sample { SampleEncoding, clamp_s16, narrow_to_s16 }
+
+const MAGIC: u32 = 0x664C6143                   # `fLaC`
+const MAGIC_LEN: i64 = 4
+
+const BLOCK_HEADER_LEN: i64 = 4                 # last flag and type, 24-bit length
+const BLOCK_LEN_MASK: u32 = 0xFFFFFF
+const LAST_BLOCK: u8 = 0x80
+const BLOCK_TYPE_MASK: u8 = 0x7F
+const BLOCK_STREAMINFO: u8 = 0
+const BLOCK_SEEKTABLE: u8 = 3
+
+# STREAMINFO's fields: bytes, then the bit fields of its packed run.
+const STREAMINFO_LEN: i64 = 34
+const SI_MIN_BLOCK_AT: i64 = 0
+const SI_MAX_BLOCK_AT: i64 = 2
+const SI_PACKED_AT: i64 = 10                    # rate, channels, bits, samples
+const SI_MD5_AT: i64 = 18
+const MD5_LEN: i64 = 16
+const RATE_FIELD_BITS: i64 = 20
+const CHANNELS_FIELD_BITS: i64 = 3
+const SAMPLE_BITS_FIELD_BITS: i64 = 5
+const TOTAL_HIGH_BITS: i64 = 4                  # the length is 36 bits: 4, then 32
+const TOTAL_LOW_BITS: i64 = 32
+
+const SEEKPOINT_LEN: i64 = 18                   # first sample, byte offset, samples
+const SEEKPOINT_OFFSET_AT: i64 = 8
+const PLACEHOLDER_POINT: u64 = 0xFFFFFFFFFFFFFFFF
+
+const MIN_SAMPLE_BITS: i64 = 8
+const MAX_SAMPLE_BITS: i64 = 24
+const OUTPUT_BITS: i64 = 16
+const MAX_CHANNELS: i64 = 2
+
+const BYTE_BITS: i64 = 8
+const BYTE_MASK: i64 = 0xFF
+
+
+# A frame's place in the stream: its byte offset and its first stream frame.
+struct FramePlace
+    at: i64
+    first: i64
+
+
+# Decodes a FLAC file held in memory. Borrows the file's bytes, which must
+# outlive it; owns one decoded frame.
+pub struct FlacDecoder
+    bytes: [u8]
+    frames_at: i64              # the first frame's byte offset
+    seektable: [u8]             # SEEKTABLE's points, in the caller's bytes; empty without one
+    info: StreamInfo
+    format: AudioFormat
+    block: Vec<i64>             # the decoded frame: channel c's sample i at c * info.max_block + i
+    block_len: i64              # its frames
+    block_next: i64             # the next of them `read` returns
+    next_at: i64                # the byte offset of the frame after it
+    pos: i64                    # the next stream frame `read` returns
+    md5: Md5                    # every sample decoded since frame 0
+    md5_bytes: Vec<u8>          # one frame's samples as MD5 reads them
+    verify: bool                # reading in order from frame 0, against a known MD5
+
+
+impl FlacDecoder
+    # A decoder at the first frame of the FLAC file `bytes`. Err names the
+    # first thing wrong: the magic, the metadata blocks, STREAMINFO's
+    # channels, bits, rate or block sizes, or, for a stream that does not
+    # declare its length, a frame on the way to its end.
+    pub fn new(bytes: [u8]) -> Result<FlacDecoder, DecodeError>
+        if bytes.len < MAGIC_LEN
+            return Err(DecodeError.Truncated)
+        if endian_read_u32_be(bytes, 0) != MAGIC
+            return Err(DecodeError.NotFlac)
+        let first: MetadataBlock = metadata_block(bytes, MAGIC_LEN)?
+        if first.kind != BLOCK_STREAMINFO or first.body.len != STREAMINFO_LEN
+            return Err(DecodeError.BadStreamInfo)
+        let info: StreamInfo = parse_streaminfo(first.body)?
+        var seektable: [u8] = bytes[0..0]
+        var block: MetadataBlock = first
+        while not block.last
+            block = metadata_block(bytes, block.end)?
+            if block.kind == BLOCK_STREAMINFO
+                return Err(DecodeError.BadStreamInfo)
+            if block.kind == BLOCK_SEEKTABLE
+                if block.body.len % SEEKPOINT_LEN != 0
+                    return Err(DecodeError.BadStreamInfo)
+                seektable = block.body
+        let frames_at: i64 = block.end
+        let samples: i64 = info.channels * info.max_block
+        var dec = FlacDecoder {
+            bytes: bytes,
+            frames_at: frames_at,
+            seektable: seektable,
+            info: info,
+            format: AudioFormat {
+                rate: info.rate,
+                channels: info.channels,
+                frames: info.frames,
+                encoding: encoding_of(info.bits)
+            },
+            block: vec_zeroed<i64>(samples),
+            block_len: 0,
+            block_next: 0,
+            next_at: frames_at,
+            pos: 0,
+            md5: Md5.new(),
+            md5_bytes: vec_with_cap<u8>(samples * sample_bytes(info.bits)),
+            verify: has_md5(@info)
+        }
+        if info.frames == 0
+            dec.format.frames = dec.count_frames()?
+        Ok(dec)
+
+    # The frames of a stream whose STREAMINFO leaves its length unknown:
+    # the sum of its frame headers' block sizes, in order to the last.
+    fn count_frames(self: @FlacDecoder) -> Result<i64, DecodeError>
+        if self.frames_at == self.bytes.len
+            return Ok(0)
+        var place = FramePlace { at: self.frames_at, first: 0 }
+        loop
+            let head: FrameHeader = self.info.read_header(self.bytes, place.at)?
+            if head.first != place.first
+                return Err(DecodeError.BadFrame(place.at))
+            match self.next_place(place, head.block)
+                Some(next) => place = next
+                None => return Ok(place.first + head.block)
+
+    # Decodes the frame at `next_at` as the block `read` hands out, which
+    # must start at the read position and end inside the stream.
+    fn next_frame(self: @&FlacDecoder) -> Result<(), DecodeError>
+        let at: i64 = self.next_at
+        let all: [i64] = self.block[0..self.block.len()]
+        let frame: DecodedFrame = self.info.decode_frame(self.bytes, at, all)?
+        if frame.head.first != self.pos or frame.head.block > self.format.frames - self.pos
+            return Err(DecodeError.BadFrame(at))
+        self.block_len = frame.head.block
+        self.block_next = 0
+        self.next_at = frame.end
+        if self.verify
+            self.hash_block()
+        Ok(())
+
+    # Adds the decoded block to the MD5: interleaved, each sample
+    # little-endian in its whole bytes.
+    fn hash_block(self: @&FlacDecoder)
+        let width: i64 = sample_bytes(self.info.bits)
+        self.md5_bytes.clear()
+        for i in 0..self.block_len
+            for ch in 0..self.info.channels
+                let v: i64 = self.block[ch * self.info.max_block + i]
+                for b in 0..width
+                    self.md5_bytes.push(((v >> (b * BYTE_BITS)) & BYTE_MASK) as u8)
+        self.md5.update(self.md5_bytes[0..self.md5_bytes.len()])
+
+    # Ok(0) at the end of the stream, once the MD5 of a decode read in
+    # order from frame 0 has matched STREAMINFO's; BadMd5 when it has not.
+    fn finish(self: @&FlacDecoder) -> Result<i64, DecodeError>
+        if not self.verify
+            return Ok(0)
+        self.verify = false
+        let digest: [16]u8 = self.md5.finish()
+        for i in 0..MD5_LEN
+            if digest[i] != self.info.md5[i]
+                return Err(DecodeError.BadMd5)
+        Ok(0)
+
+    # Copies the block's next `frames` frames to the front of `out`,
+    # interleaved and as s16.
+    fn copy_out(self: @&FlacDecoder, out: [i16], frames: i64)
+        let channels: i64 = self.info.channels
+        for i in 0..frames
+            for ch in 0..channels
+                let v: i64 = self.block[ch * self.info.max_block + self.block_next + i]
+                out[i * channels + ch] = to_s16(v, self.info.bits)
+        self.block_next += frames
+        self.pos += frames
+
+    # Where a seek to `frame` starts scanning: the latest SEEKTABLE point at
+    # or before it whose frame is where the point says, else the first frame.
+    fn seek_start(self: @FlacDecoder, frame: i64) -> FramePlace
+        var best = FramePlace { at: self.frames_at, first: 0 }
+        let span: u64 = (self.bytes.len - self.frames_at) as u64
+        for p in 0..(self.seektable.len / SEEKPOINT_LEN)
+            let point_at: i64 = p * SEEKPOINT_LEN
+            let first: u64 = endian_read_u64_be(self.seektable, point_at)
+            let offset: u64 = endian_read_u64_be(self.seektable, point_at + SEEKPOINT_OFFSET_AT)
+            if first != PLACEHOLDER_POINT and first <= (frame as u64) and offset < span
+                let at: i64 = self.frames_at + (offset as i64)
+                let candidate = FramePlace { at: at, first: first as i64 }
+                if candidate.first > best.first and self.frame_is_at(candidate)
+                    best = candidate
+        best
+
+    # The place of the frame after the one at `place`, `block` frames long:
+    # the next sync code whose header passes its CRC-8 and starts at the
+    # stream frame that follows. None when the bytes end first.
+    fn next_place(self: @FlacDecoder, place: FramePlace, block: i64) -> Option<FramePlace>
+        var next = FramePlace { at: place.at + 1, first: place.first + block }
+        while next.at < self.bytes.len
+            if self.frame_is_at(next)
+                return Some(next)
+            next.at += 1
+        None
+
+    # The place of the frame that holds stream frame `frame`, found by
+    # reading headers forward from `seek_start`.
+    fn frame_holding(self: @FlacDecoder, frame: i64) -> Result<FramePlace, DecodeError>
+        var place: FramePlace = self.seek_start(frame)
+        loop
+            let head: FrameHeader = self.info.read_header(self.bytes, place.at)?
+            if frame < place.first + head.block
+                return Ok(place)
+            place = match self.next_place(place, head.block)
+                Some(next) => next
+                None => return Err(DecodeError.Truncated)
+
+    # True when a valid frame header starting at `place.first` is at `place.at`.
+    fn frame_is_at(self: @FlacDecoder, place: FramePlace) -> bool
+        if not is_sync(self.bytes, place.at)
+            return false
+        match self.info.read_header(self.bytes, place.at)
+            Ok(head) => head.first == place.first
+            Err(_) => false
+
+
+impl Decoder for FlacDecoder
+    fn format(self: @FlacDecoder) -> AudioFormat
+        self.format
+
+    # Hands out frames from one FLAC frame a call, so a frame that fails to
+    # decode is reported before any of its samples are.
+    fn read(self: @&FlacDecoder, out: [i16]) -> Result<i64, DecodeError>
+        if self.pos == self.format.frames
+            return self.finish()
+        let channels: i64 = self.info.channels
+        let fit: i64 = out.len / channels
+        if fit == 0
+            return Err(DecodeError.BufferTooSmall(out.len))
+        if self.block_next == self.block_len
+            self.next_frame()?
+        let left: i64 = self.block_len - self.block_next
+        let take: i64 = if fit < left then fit else left
+        self.copy_out(out, take)
+        Ok(take * channels)
+
+    # A seek that fails leaves the position where it was.
+    fn seek(self: @&FlacDecoder, frame: i64) -> Result<(), DecodeError>
+        if frame < 0 or frame > self.format.frames
+            return Err(DecodeError.SeekPastEnd(frame))
+        var place = FramePlace { at: self.next_at, first: self.format.frames }
+        if frame < self.format.frames
+            place = self.frame_holding(frame)?
+        self.verify = frame == 0 and has_md5(@self.info)
+        if frame == 0
+            self.md5 = Md5.new()
+        self.block_len = 0
+        self.block_next = 0
+        self.next_at = place.at
+        self.pos = place.first
+        if frame == self.format.frames
+            return Ok(())
+        self.next_frame()?
+        self.block_next = frame - place.first
+        self.pos = frame
+        Ok(())
+
+
+# A metadata block: its type, whether it is the last, its body in the
+# caller's bytes and the offset after it.
+struct MetadataBlock
+    kind: u8
+    last: bool
+    body: [u8]
+    end: i64
+
+
+# The metadata block at byte `at`; Truncated when it runs past the bytes.
+fn metadata_block(bytes: [u8], at: i64) -> Result<MetadataBlock, DecodeError>
+    if bytes.len - at < BLOCK_HEADER_LEN
+        return Err(DecodeError.Truncated)
+    let head: u8 = bytes[at]
+    let len: i64 = (endian_read_u32_be(bytes, at) & BLOCK_LEN_MASK) as i64
+    let body: i64 = at + BLOCK_HEADER_LEN
+    if len > bytes.len - body
+        return Err(DecodeError.Truncated)
+    Ok(MetadataBlock {
+        kind: head & BLOCK_TYPE_MASK,
+        last: (head & LAST_BLOCK) != 0,
+        body: bytes[body..(body + len)],
+        end: body + len
+    })
+
+
+# STREAMINFO's facts, each checked against what the decoder supports.
+fn parse_streaminfo(s: [u8]) -> Result<StreamInfo, DecodeError>
+    let min_block: i64 = endian_read_u16_be(s, SI_MIN_BLOCK_AT) as i64
+    let max_block: i64 = endian_read_u16_be(s, SI_MAX_BLOCK_AT) as i64
+    var r: BitReader = BitReader.new(s[SI_PACKED_AT..SI_MD5_AT])
+    let rate: i64 = field(@&r, RATE_FIELD_BITS)? as i64
+    let channels: i64 = (field(@&r, CHANNELS_FIELD_BITS)? as i64) + 1
+    let bits: i64 = (field(@&r, SAMPLE_BITS_FIELD_BITS)? as i64) + 1
+    let high: i64 = field(@&r, TOTAL_HIGH_BITS)? as i64
+    let frames: i64 = (high << TOTAL_LOW_BITS) | (field(@&r, TOTAL_LOW_BITS)? as i64)
+    if max_block == 0 or min_block > max_block
+        return Err(DecodeError.BadStreamInfo)
+    if channels > MAX_CHANNELS
+        return Err(DecodeError.UnsupportedChannels(channels))
+    if bits < MIN_SAMPLE_BITS or bits > MAX_SAMPLE_BITS
+        return Err(DecodeError.UnsupportedBits(bits))
+    if rate < MIN_RATE or rate > MAX_RATE
+        return Err(DecodeError.UnsupportedRate(rate))
+    var md5: [16]u8 = [0; 16]
+    for i in 0..MD5_LEN
+        md5[i] = s[SI_MD5_AT + i]
+    Ok(StreamInfo {
+        min_block: min_block,
+        max_block: max_block,
+        rate: rate,
+        channels: channels,
+        bits: bits,
+        frames: frames,
+        md5: md5
+    })
+
+
+# The encoding `format()` reports for `bits`-wide samples: the narrowest
+# PCM container that holds them.
+fn encoding_of(bits: i64) -> SampleEncoding
+    if bits <= OUTPUT_BITS
+        return SampleEncoding.Signed16
+    SampleEncoding.Signed24
+
+
+# True when STREAMINFO carries an MD5: all zeros means the encoder left it out.
+fn has_md5(info: @StreamInfo) -> bool
+    for b in info.md5
+        if b != 0
+            return true
+    false
+
+
+# The bytes the MD5 takes for one sample `bits` wide.
+fn sample_bytes(bits: i64) -> i64
+    (bits + BYTE_BITS - 1) / BYTE_BITS
+
+
+# A `bits`-wide sample as s16: widened exactly when it is narrower, else
+# narrowed by `narrow_to_s16`'s rounding.
+fn to_s16(v: i64, bits: i64) -> i16
+    if bits <= OUTPUT_BITS
+        return clamp_s16(v << (OUTPUT_BITS - bits))
+    narrow_to_s16(v, bits - OUTPUT_BITS)

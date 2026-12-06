@@ -1,0 +1,494 @@
+# test/test_flac.ritz - the FLAC decoder against fixtures from
+# tools/make_flac_fixtures.py: streams from the reference encoder at levels
+# 0, 5 and 8, crafted streams that put each subframe type, residual coding
+# and stereo mode in a frame of its own, and streams broken in one way each.
+# A decodable fixture has a WAV twin holding the same samples; the two must
+# decode to the same s16, and the FLAC decoder's MD5 check holds it to the
+# samples at their full width.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import audio.decoder { AudioFormat, Decoder, DecodeError }
+import audio.flac { FlacDecoder }
+import audio.wav { WavDecoder }
+import test.support.fixture { fixture, fixture_file }
+
+const SMALL_READ: i64 = 7
+const LARGE_READ: i64 = 1000
+const READ_BUFFER: i64 = 1000
+
+# The crafted fixtures carry STREAMINFO alone: the first frame starts after
+# `fLaC` and its 4-byte block header and 34-byte body.
+const CRAFTED_FIRST_FRAME: i64 = 42
+# Bytes 26..42 of a crafted fixture: STREAMINFO's MD5.
+const CRAFTED_MD5_AT: i64 = 26
+# A 256-sample frame at a tabled rate: its header's CRC-8 is its sixth byte.
+const CRAFTED_HEADER_CRC: i64 = 47
+
+
+# Every sample `dec` has left, read `chunk` samples at a time; the last
+# read must report the end, which for a FLAC decoder means the MD5 matched.
+[[test_helper]]
+fn read_all<D: Decoder>(dec: @&D, chunk: i64) -> Vec<i16>
+    var out: Vec<i16> = vec_zeroed<i16>(0)
+    var buf: [READ_BUFFER]i16 = [0; READ_BUFFER]
+    let window: [i16] = @buf
+    loop
+        let n: i64 = match dec.read(window[0..chunk])
+            Ok(n) => n
+            Err(_) =>
+                assert false, "every read succeeds"
+                return out
+        if n == 0
+            break
+        for i in 0..n
+            out.push(buf[i])
+    out
+
+
+# The decoder for FLAC bytes that must open.
+[[test_helper]]
+fn open_flac(bytes: [u8]) -> FlacDecoder
+    match FlacDecoder.new(bytes)
+        Ok(d) => d
+        Err(_) =>
+            assert false, "the FLAC fixture opens"
+            FlacDecoder.new(bytes).unwrap()
+
+
+# The samples of `<name>.wav`.
+[[test_helper]]
+fn wav_samples(name: StrView) -> Vec<i16>
+    let wav: String = fixture_file(name, ".wav")
+    var dec: WavDecoder = match WavDecoder.new(wav.as_view().as_bytes())
+        Ok(d) => d
+        Err(_) =>
+            assert false, "the WAV twin opens"
+            return vec_zeroed<i16>(0)
+    read_all(@&dec, READ_BUFFER)
+
+
+# Decodes `<name>.flac` in reads of `chunk` samples and checks its rate,
+# channels, length and samples against `<name>.wav`.
+[[test_helper]]
+fn decodes_like_wav(name: StrView, rate: i64, channels: i64, chunk: i64)
+    let flac: String = fixture_file(name, ".flac")
+    let want: Vec<i16> = wav_samples(name)
+    var dec: FlacDecoder = open_flac(flac.as_view().as_bytes())
+    let info: AudioFormat = dec.format()
+    assert info.rate == rate, "rate"
+    assert info.channels == channels, "channels"
+    assert info.frames * channels == want.len(), "length in frames"
+    let got: Vec<i16> = read_all(@&dec, chunk)
+    assert got.len() == want.len(), "every sample read"
+    for i in 0..got.len()
+        assert got[i] == want[i], "sample matches the WAV twin"
+    var buf: [2]i16 = [0; 2]
+    match dec.read(@buf)
+        Ok(n) =>
+            assert n == 0, "the end stays the end"
+        Err(_) =>
+            assert false, "a read at the end is Ok(0)"
+
+
+[[test]]
+fn test_flac_decodes_reference_level_0() -> i32
+    decodes_like_wav("flac_l0_mono16", 44100, 1, LARGE_READ)
+    decodes_like_wav("flac_l0_stereo24", 48000, 2, LARGE_READ)
+    0
+
+
+[[test]]
+fn test_flac_decodes_reference_level_5() -> i32
+    decodes_like_wav("flac_l5_stereo16", 44100, 2, LARGE_READ)
+    decodes_like_wav("flac_l5_mono24", 96000, 1, LARGE_READ)
+    decodes_like_wav("flac_l5_stereo8", 22050, 2, LARGE_READ)
+    0
+
+
+[[test]]
+fn test_flac_decodes_reference_level_8() -> i32
+    decodes_like_wav("flac_l8_stereo16", 48000, 2, LARGE_READ)
+    decodes_like_wav("flac_l8_stereo24", 96000, 2, LARGE_READ)
+    0
+
+
+[[test]]
+fn test_flac_decodes_every_subframe_type() -> i32
+    decodes_like_wav("flac_craft_mono12", 32000, 1, LARGE_READ)
+    0
+
+
+[[test]]
+fn test_flac_decodes_every_stereo_mode() -> i32
+    decodes_like_wav("flac_craft_stereo20", 48000, 2, LARGE_READ)
+    0
+
+
+[[test]]
+fn test_flac_decodes_a_variable_block_size() -> i32
+    decodes_like_wav("flac_craft_variable16", 22050, 1, LARGE_READ)
+    0
+
+
+[[test]]
+fn test_flac_counts_the_frames_of_a_stream_of_unknown_length() -> i32
+    decodes_like_wav("flac_craft_unsized16", 22050, 1, LARGE_READ)
+    0
+
+
+[[test]]
+fn test_flac_reads_in_small_pieces_across_frames() -> i32
+    decodes_like_wav("flac_craft_stereo20", 48000, 2, SMALL_READ)
+    decodes_like_wav("flac_craft_variable16", 22050, 1, SMALL_READ)
+    0
+
+
+[[test]]
+fn test_flac_refuses_a_buffer_under_one_frame() -> i32
+    let flac: String = fixture("flac_craft_stereo20.flac")
+    var dec: FlacDecoder = open_flac(flac.as_view().as_bytes())
+    var buf: [1]i16 = [0; 1]
+    match dec.read(@buf)
+        Ok(_) =>
+            assert false, "one sample holds no stereo frame"
+        Err(e) =>
+            match e
+                BufferTooSmall(len) =>
+                    assert len == 1, "the buffer's length"
+                _ =>
+                    assert false, "BufferTooSmall"
+    0
+
+
+# Seeks `<name>.flac` to each frame of `targets` in turn and checks the
+# samples from there on against the WAV twin's.
+[[test_helper]]
+fn seeks_like_wav(name: StrView, targets: [i64])
+    let flac: String = fixture_file(name, ".flac")
+    let want: Vec<i16> = wav_samples(name)
+    var dec: FlacDecoder = open_flac(flac.as_view().as_bytes())
+    let channels: i64 = dec.format().channels
+    for target in targets
+        match dec.seek(target)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "a seek in range succeeds"
+                return
+        let got: Vec<i16> = read_all(@&dec, LARGE_READ)
+        assert got.len() == want.len() - target * channels, "the rest of the stream"
+        for i in 0..got.len()
+            assert got[i] == want[target * channels + i], "sample after the seek"
+
+
+[[test]]
+fn test_flac_seeks_through_a_seektable() -> i32
+    let targets: [6]i64 = [3000, 0, 5999, 1024, 6000, 4500]
+    seeks_like_wav("flac_l5_stereo16", @targets)
+    seeks_like_wav("flac_l8_stereo24", @targets)
+    0
+
+
+[[test]]
+fn test_flac_seeks_by_scanning_without_a_seektable() -> i32
+    let fixed: [5]i64 = [5000, 1, 4096, 0, 2047]
+    seeks_like_wav("flac_l0_mono16", @fixed)
+    let crafted: [5]i64 = [2000, 255, 256, 0, 3000]
+    seeks_like_wav("flac_craft_mono12", @crafted)
+    let variable: [5]i64 = [4400, 100, 399, 0, 4512]
+    seeks_like_wav("flac_craft_variable16", @variable)
+    0
+
+
+[[test]]
+fn test_flac_refuses_a_seek_out_of_range() -> i32
+    let flac: String = fixture("flac_l0_mono16.flac")
+    var dec: FlacDecoder = open_flac(flac.as_view().as_bytes())
+    match dec.seek(6001)
+        Ok(_) =>
+            assert false, "past the end"
+        Err(e) =>
+            match e
+                SeekPastEnd(frame) =>
+                    assert frame == 6001, "the frame asked for"
+                _ =>
+                    assert false, "SeekPastEnd"
+    match dec.seek(-1)
+        Ok(_) =>
+            assert false, "before the start"
+        Err(_) => pass
+    0
+
+
+# `name`'s bytes, owned and changeable.
+fn bytes_of(name: StrView) -> Vec<u8>
+    let file: String = fixture(name)
+    let src: [u8] = file.as_view().as_bytes()
+    var out: Vec<u8> = vec_zeroed<u8>(src.len)
+    for i in 0..src.len
+        out.set(i, src[i])
+    out
+
+
+# The error the first read of `bytes` gives, the stream opening; fails the
+# test when every read succeeds.
+[[test_helper]]
+fn read_error(bytes: [u8]) -> DecodeError
+    var dec: FlacDecoder = open_flac(bytes)
+    var buf: [READ_BUFFER]i16 = [0; READ_BUFFER]
+    loop
+        match dec.read(@buf)
+            Ok(n) =>
+                if n == 0
+                    assert false, "the stream fails to decode"
+                    return DecodeError.BadMd5
+            Err(e) => return e
+
+
+[[test]]
+fn test_flac_checks_the_header_crc() -> i32
+    let file: String = fixture("flac_bad_header_crc.flac")
+    match read_error(file.as_view().as_bytes())
+        BadCrc(at) =>
+            assert at == CRAFTED_FIRST_FRAME, "the first frame"
+        _ =>
+            assert false, "BadCrc"
+    0
+
+
+[[test]]
+fn test_flac_checks_the_frame_crc() -> i32
+    var file: Vec<u8> = bytes_of("flac_craft_mono12.flac")
+    let last_body_byte: i64 = file.len() - 3
+    file.set(last_body_byte, file[last_body_byte] ^ 0x10)
+    match read_error(file[0..file.len()])
+        BadCrc(at) =>
+            assert at > CRAFTED_FIRST_FRAME, "a later frame"
+        _ =>
+            assert false, "BadCrc"
+    0
+
+
+[[test]]
+fn test_flac_checks_the_md5_of_an_in_order_decode() -> i32
+    var file: Vec<u8> = bytes_of("flac_craft_stereo20.flac")
+    file.set(CRAFTED_MD5_AT, file[CRAFTED_MD5_AT] ^ 0x01)
+    match read_error(file[0..file.len()])
+        BadMd5 => pass
+        _ =>
+            assert false, "BadMd5"
+    0
+
+
+[[test]]
+fn test_flac_skips_the_md5_after_a_seek_and_checks_it_again_from_zero() -> i32
+    var file: Vec<u8> = bytes_of("flac_craft_stereo20.flac")
+    file.set(CRAFTED_MD5_AT, file[CRAFTED_MD5_AT] ^ 0x01)
+    var dec: FlacDecoder = open_flac(file[0..file.len()])
+    match dec.seek(10)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the seek succeeds"
+    let rest: Vec<i16> = read_all(@&dec, LARGE_READ)
+    assert rest.len() > 0, "the rest decodes, unchecked"
+    match dec.seek(0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the seek to 0 succeeds"
+    match read_error_from(@&dec)
+        BadMd5 => pass
+        _ =>
+            assert false, "BadMd5 from frame 0"
+    0
+
+
+[[test]]
+fn test_flac_checks_the_md5_again_after_a_seek_to_zero() -> i32
+    let flac: String = fixture("flac_l5_stereo16.flac")
+    var dec: FlacDecoder = open_flac(flac.as_view().as_bytes())
+    var buf: [READ_BUFFER]i16 = [0; READ_BUFFER]
+    match dec.read(@buf)
+        Ok(n) =>
+            assert n == READ_BUFFER, "a full buffer"
+        Err(_) =>
+            assert false, "the first read succeeds"
+    match dec.seek(0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the seek to 0 succeeds"
+    let all: Vec<i16> = read_all(@&dec, LARGE_READ)
+    assert all.len() == wav_samples("flac_l5_stereo16").len(), "the whole stream, its MD5 matching"
+    0
+
+
+# The offset of the first frame: the first FLAC sync code in `file`. The
+# fixture's metadata holds no 0xFF byte, so it is the first frame's.
+fn first_sync(file: [u8]) -> i64
+    for i in 0..(file.len - 1)
+        if file[i] == 0xFF and file[i + 1] == 0xF8
+            return i
+    file.len
+
+
+[[test]]
+fn test_flac_seeks_through_a_seektable_past_a_damaged_frame_and_fails_in_place() -> i32
+    var file: Vec<u8> = bytes_of("flac_l5_stereo16.flac")
+    let frame0: i64 = first_sync(file[0..file.len()])
+    let reserved_bit_byte: i64 = frame0 + 3
+    file.set(reserved_bit_byte, file[reserved_bit_byte] ^ 0x01)
+    let want: Vec<i16> = wav_samples("flac_l5_stereo16")
+    var dec: FlacDecoder = open_flac(file[0..file.len()])
+    match dec.seek(4500)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the seektable leads past frame 0"
+    var buf: [100]i16 = [0; 100]
+    match dec.read(@buf)
+        Ok(n) =>
+            assert n == 100, "a full buffer"
+        Err(_) =>
+            assert false, "the read after the seek succeeds"
+    match dec.seek(0)
+        Ok(_) =>
+            assert false, "frame 0 is damaged"
+        Err(_) => pass
+    let from: i64 = 4500 * 2 + 100
+    let rest: Vec<i16> = read_all(@&dec, LARGE_READ)
+    assert rest.len() == want.len() - from, "the rest, from where the failed seek left it"
+    for i in 0..rest.len()
+        assert rest[i] == want[from + i], "sample after the failed seek"
+    0
+
+
+# The first error `dec` reads into from its position.
+[[test_helper]]
+fn read_error_from(dec: @&FlacDecoder) -> DecodeError
+    var buf: [READ_BUFFER]i16 = [0; READ_BUFFER]
+    loop
+        match dec.read(@buf)
+            Ok(n) =>
+                if n == 0
+                    assert false, "the stream fails to decode"
+                    return DecodeError.BadMd5
+            Err(e) => return e
+
+
+[[test]]
+fn test_flac_reports_a_stream_cut_mid_frame() -> i32
+    let file: Vec<u8> = bytes_of("flac_craft_mono12.flac")
+    match read_error(file[0..(file.len() - 100)])
+        Truncated => pass
+        _ =>
+            assert false, "Truncated"
+    0
+
+
+# The error `FlacDecoder.new` gives for fixture `name`.
+[[test_helper]]
+fn open_error(name: StrView) -> DecodeError
+    let file: String = fixture(name)
+    match FlacDecoder.new(file.as_view().as_bytes())
+        Ok(_) =>
+            assert false, "the stream is refused"
+            DecodeError.BadMd5
+        Err(e) => e
+
+
+[[test]]
+fn test_flac_refuses_bad_stream_headers() -> i32
+    match open_error("flac_bad_magic.flac")
+        NotFlac => pass
+        _ =>
+            assert false, "NotFlac"
+    match open_error("flac_bad_no_streaminfo.flac")
+        BadStreamInfo => pass
+        _ =>
+            assert false, "BadStreamInfo without STREAMINFO"
+    match open_error("flac_bad_max_block.flac")
+        BadStreamInfo => pass
+        _ =>
+            assert false, "BadStreamInfo for a maximum block of 0"
+    match open_error("flac_bad_bits.flac")
+        UnsupportedBits(bits) =>
+            assert bits == 32, "32 bits"
+        _ =>
+            assert false, "UnsupportedBits"
+    match open_error("flac_bad_channels.flac")
+        UnsupportedChannels(n) =>
+            assert n == 3, "3 channels"
+        _ =>
+            assert false, "UnsupportedChannels"
+    match open_error("flac_bad_rate.flac")
+        UnsupportedRate(rate) =>
+            assert rate == 0, "a rate of 0"
+        _ =>
+            assert false, "UnsupportedRate"
+    0
+
+
+[[test]]
+fn test_flac_refuses_a_cut_header() -> i32
+    let file: Vec<u8> = bytes_of("flac_craft_mono12.flac")
+    match FlacDecoder.new(file[0..20])
+        Ok(_) =>
+            assert false, "half a STREAMINFO"
+        Err(e) =>
+            match e
+                Truncated => pass
+                _ =>
+                    assert false, "Truncated"
+    0
+
+
+# Checks that the first frame of fixture `name` is refused as BadFrame.
+[[test_helper]]
+fn refuses_frame(name: StrView)
+    let file: String = fixture(name)
+    match read_error(file.as_view().as_bytes())
+        BadFrame(at) =>
+            assert at == CRAFTED_FIRST_FRAME, "the first frame"
+        _ =>
+            assert false, "BadFrame"
+
+
+[[test]]
+fn test_flac_bounds_block_size_and_partition_order() -> i32
+    refuses_frame("flac_bad_block_size.flac")
+    refuses_frame("flac_bad_partition_order.flac")
+    0
+
+
+[[test]]
+fn test_flac_refuses_reserved_and_out_of_range_codes() -> i32
+    refuses_frame("flac_bad_lpc_precision.flac")
+    refuses_frame("flac_bad_lpc_shift.flac")
+    refuses_frame("flac_bad_fixed_order.flac")
+    refuses_frame("flac_bad_assignment.flac")
+    refuses_frame("flac_bad_mono_mid_side.flac")
+    0
+
+
+[[test]]
+fn test_flac_refuses_a_frame_out_of_place() -> i32
+    refuses_frame("flac_bad_frame_number.flac")
+    0
+
+
+[[test]]
+fn test_flac_refuses_a_sample_outside_its_width() -> i32
+    refuses_frame("flac_bad_sample_range.flac")
+    0
+
+
+[[test]]
+fn test_flac_errors_describe_themselves() -> i32
+    assert DecodeError.NotFlac.describe().as_view().eq("not a FLAC stream"), "NotFlac"
+    let crc: String = DecodeError.BadCrc(42).describe()
+    assert crc.as_view().eq("the frame at byte 42 fails its CRC"), "BadCrc"
+    let frame: String = DecodeError.BadFrame(7).describe()
+    assert frame.as_view().eq("the frame at byte 7 is not valid FLAC"), "BadFrame"
+    assert DecodeError.BadMd5.describe().len() > 0, "BadMd5"
+    assert DecodeError.BadStreamInfo.describe().len() > 0, "BadStreamInfo"
+    0

@@ -1,0 +1,117 @@
+# test/test_flac_subframe.ritz - single FLAC subframes assembled bit by bit
+# from RFC 9639 §9.2: what each type decodes to, wasted bits, a Rice-coded
+# residual, and the faults a subframe can have.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+
+import audio.decoder { DecodeError }
+import audio.flac_bits { BitReader }
+import audio.flac_subframe { decode_subframe, signed_field }
+
+const FRAME_AT: i64 = 99
+const BLOCK: i64 = 4
+
+
+# The samples a subframe of `bits`-wide samples in `bytes` decodes to.
+[[test_helper]]
+fn decoded(bytes: [u8], bits: i64) -> Vec<i64>
+    var out: Vec<i64> = vec_zeroed<i64>(BLOCK)
+    var r: BitReader = BitReader.new(bytes)
+    match decode_subframe(@&r, out[0..BLOCK], bits, FRAME_AT)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the subframe decodes"
+    out
+
+
+# The error a subframe in `bytes` gives.
+[[test_helper]]
+fn refused(bytes: [u8], bits: i64) -> DecodeError
+    var out: Vec<i64> = vec_zeroed<i64>(BLOCK)
+    var r: BitReader = BitReader.new(bytes)
+    match decode_subframe(@&r, out[0..BLOCK], bits, FRAME_AT)
+        Ok(_) =>
+            assert false, "the subframe is refused"
+            DecodeError.BadMd5
+        Err(e) => e
+
+
+[[test]]
+fn test_subframe_constant_repeats_one_value() -> i32
+    # Type 000000, no wasted bits; -10 in 8 bits.
+    let bytes: [2]u8 = [0x00, 0xF6]
+    let out: Vec<i64> = decoded(@bytes, 8)
+    for i in 0..BLOCK
+        assert out[i] == -10, "every sample"
+    0
+
+
+[[test]]
+fn test_subframe_verbatim_restores_wasted_bits() -> i32
+    # Type 000001 with 2 wasted bits (unary 01), then 1, -1, 31, -32 in 6.
+    let bytes: [5]u8 = [0x03, 0x41, 0xFD, 0xF8, 0x00]
+    let out: Vec<i64> = decoded(@bytes, 8)
+    assert out[0] == 4, "1 << 2"
+    assert out[1] == -4, "-1 << 2"
+    assert out[2] == 124, "31 << 2"
+    assert out[3] == -128, "-32 << 2"
+    0
+
+
+[[test]]
+fn test_subframe_fixed_adds_a_rice_residual_to_its_prediction() -> i32
+    # FIXED order 1, warm-up 10, Rice parameter 0, residuals +1 -1 0.
+    let bytes: [4]u8 = [0x12, 0x0A, 0x00, 0x0B]
+    let out: Vec<i64> = decoded(@bytes, 8)
+    assert out[0] == 10, "the warm-up"
+    assert out[1] == 11, "10 + 1"
+    assert out[2] == 10, "11 - 1"
+    assert out[3] == 10, "10 + 0"
+    0
+
+
+[[test]]
+fn test_subframe_refuses_a_set_pad_bit_and_a_reserved_type() -> i32
+    let pad: [2]u8 = [0x80, 0x00]
+    match refused(@pad, 8)
+        BadFrame(at) =>
+            assert at == FRAME_AT, "the frame's offset"
+        _ =>
+            assert false, "BadFrame"
+    let reserved: [2]u8 = [0x04, 0x00]
+    match refused(@reserved, 8)
+        BadFrame(_) => pass
+        _ =>
+            assert false, "BadFrame for type 000010"
+    0
+
+
+[[test]]
+fn test_subframe_refuses_wasting_every_bit() -> i32
+    # Wasted flag set, unary 7 zeros: 8 wasted bits of 8.
+    let bytes: [2]u8 = [0x03, 0x01]
+    match refused(@bytes, 8)
+        BadFrame(_) => pass
+        _ =>
+            assert false, "BadFrame"
+    0
+
+
+[[test]]
+fn test_subframe_reports_bytes_that_end_inside_it() -> i32
+    let bytes: [1]u8 = [0x00]
+    match refused(@bytes, 8)
+        Truncated => pass
+        _ =>
+            assert false, "Truncated: the constant is missing"
+    let empty: [0]u8 = []
+    var r: BitReader = BitReader.new(@empty)
+    match signed_field(@&r, 1)
+        Ok(_) =>
+            assert false, "no bits"
+        Err(e) =>
+            match e
+                Truncated => pass
+                _ =>
+                    assert false, "Truncated"
+    0

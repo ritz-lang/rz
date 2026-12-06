@@ -1,0 +1,270 @@
+# lib/flac_frame.ritz - one FLAC frame: its header, its subframes and its
+# checksums (RFC 9639 §9.1, §9.3).
+#
+# A frame header is a sync code, then codes for the block size, the rate,
+# the channel layout and the sample size, a coded frame or sample number,
+# the fields some codes call for, and a CRC-8. One subframe per channel
+# follows, then padding to a byte and a CRC-16 over the whole frame. A
+# header must agree with STREAMINFO: a rate or sample size it states must
+# be the stream's, and its block may not exceed the stream's largest.
+
+import ritzlib.endian { endian_read_u16_be }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import decoder { DecodeError }
+import flac_bits { BitReader, crc16, crc8 }
+import flac_subframe { decode_subframe, field }
+
+const SYNC: u64 = 0x3FFE                        # 14 bits
+const SYNC_BITS: i64 = 14
+const SYNC_BYTE: u8 = 0xFF
+const SYNC_SECOND_MASK: u8 = 0xFE               # the second byte, less the blocking bit
+const SYNC_SECOND: u8 = 0xF8
+const MIN_FRAME_LEN: i64 = 8                    # a 6-byte header and the CRC-16
+const CODE_BITS: i64 = 4
+const SIZE_CODE_BITS: i64 = 3
+const CRC16_LEN: i64 = 2
+const BYTE_BITS: i64 = 8
+
+const BLOCK_SMALL_FIELD: u64 = 6                # block size - 1 in the next 8 bits
+const BLOCK_LARGE_FIELD: u64 = 7                # ... in the next 16
+const BLOCK_192: u64 = 1
+const BLOCK_576_BASE: u64 = 2                   # codes 2-5: 576 << (code - 2)
+const BLOCK_256_BASE: u64 = 8                   # codes 8-15: 256 << (code - 8)
+
+const RATE_KHZ_FIELD: u64 = 12                  # kHz in the next 8 bits
+const RATE_HZ_FIELD: u64 = 13                   # Hz in the next 16
+const RATE_DECAHZ_FIELD: u64 = 14               # tens of Hz in the next 16
+const RATE_INVALID: u64 = 15
+const RATE_CODES: [12]i64 = [
+    0, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000
+]
+const KHZ: i64 = 1000
+const DECAHZ: i64 = 10
+
+# Sample size codes; 0 is STREAMINFO's and 3 is reserved.
+const SIZE_CODES: [8]i64 = [0, 8, 12, -1, 16, 20, 24, 32]
+
+const STEREO: i64 = 2
+const ASSIGN_LEFT_SIDE: u64 = 8
+const ASSIGN_SIDE_RIGHT: u64 = 9
+const ASSIGN_MID_SIDE: u64 = 10
+
+# The coded frame or sample number: UTF-8's lead and continuation bytes,
+# stretched to seven bytes.
+const CODED_MAX_LEN: i64 = 7
+const LEAD_TOP_BIT: u64 = 0x80
+const LEAD_PAYLOAD_MASK: u64 = 0x7F
+const CONTINUATION_MASK: u64 = 0xC0
+const CONTINUATION: u64 = 0x80
+const CONTINUATION_BITS: i64 = 6
+const PAYLOAD_MASK: u64 = 0x3F
+
+
+# The STREAMINFO facts every frame is checked against.
+pub struct StreamInfo
+    min_block: i64
+    max_block: i64              # 1 to 65535
+    rate: i64
+    channels: i64               # 1 or 2
+    bits: i64                   # 8 to 24
+    frames: i64                 # 0 when the encoder did not know
+    md5: [16]u8                 # all zero when the encoder did not compute it
+
+
+# How a frame stores its two channels.
+pub enum Assignment
+    Independent
+    LeftSide                    # left, then left - right
+    SideRight                   # left - right, then right
+    MidSide                     # (left + right) >> 1, then left - right
+
+
+# What a frame header says.
+pub struct FrameHeader
+    first: i64                  # the stream frame of its first sample
+    block: i64                  # how many stream frames it holds
+    assignment: Assignment
+    len: i64                    # its bytes, the CRC-8 included
+
+
+# A frame decoded: its header and the byte offset just past it.
+pub struct DecodedFrame
+    head: FrameHeader
+    end: i64
+
+
+# True when the bytes at `at` begin with a frame's sync code.
+pub fn is_sync(bytes: [u8], at: i64) -> bool
+    if at < 0 or bytes.len - at < 2
+        return false
+    bytes[at] == SYNC_BYTE and (bytes[at + 1] & SYNC_SECOND_MASK) == SYNC_SECOND
+
+
+impl StreamInfo
+    # The header of the frame at byte `at` of `bytes`, checked against this
+    # STREAMINFO and its CRC-8. Err is Truncated when the bytes end inside it,
+    # BadCrc(`at`) when the CRC-8 fails and BadFrame(`at`) for a reserved code
+    # or one that contradicts STREAMINFO.
+    pub fn read_header(self: @StreamInfo, bytes: [u8], at: i64) -> Result<FrameHeader, DecodeError>
+        if bytes.len - at < MIN_FRAME_LEN
+            return Err(DecodeError.Truncated)
+        var r: BitReader = BitReader.new(bytes[at..bytes.len])
+        let bad = DecodeError.BadFrame(at)
+        if field(@&r, SYNC_BITS)? != SYNC or field(@&r, 1)? != 0
+            return Err(bad)
+        let variable: bool = field(@&r, 1)? == 1
+        let block_code: u64 = field(@&r, CODE_BITS)?
+        let rate_code: u64 = field(@&r, CODE_BITS)?
+        let assign_code: u64 = field(@&r, CODE_BITS)?
+        let size_code: u64 = field(@&r, SIZE_CODE_BITS)?
+        if field(@&r, 1)? != 0
+            return Err(bad)
+        let number: i64 = match coded_number(@&r)?
+            Some(n) => n
+            None => return Err(bad)
+        let block: i64 = match block_size(@&r, block_code)?
+            Some(n) => n
+            None => return Err(bad)
+        let rate: i64 = match sample_rate(@&r, rate_code)?
+            Some(n) => n
+            None => return Err(bad)
+        let crc_at: i64 = r.bytes_read()
+        if crc8(bytes[at..(at + crc_at)]) as u64 != field(@&r, BYTE_BITS)?
+            return Err(DecodeError.BadCrc(at))
+
+        let bits: i64 = SIZE_CODES[size_code as i64]
+        let stated_rate_differs: bool = rate != 0 and rate != self.rate
+        let stated_bits_differ: bool = bits != 0 and bits != self.bits
+        if block > self.max_block or stated_rate_differs or stated_bits_differ
+            return Err(bad)
+        let assignment: Assignment = match assignment_of(assign_code, self.channels)
+            Some(a) => a
+            None => return Err(bad)
+        let first: i64 = if variable then number else number * self.max_block
+        Ok(FrameHeader { first: first, block: block, assignment: assignment, len: r.bytes_read() })
+
+
+    # Decodes the frame at byte `at` of `bytes` into `block`, channel c's
+    # sample i at c * max_block + i, as left and right for stereo. Err as
+    # `read_header`'s, or as a subframe's, or BadCrc(`at`) when the
+    # CRC-16 fails.
+    pub fn decode_frame(
+        self: @StreamInfo,
+        bytes: [u8],
+        at: i64,
+        block: [i64],
+    ) -> Result<DecodedFrame, DecodeError>
+        let head: FrameHeader = self.read_header(bytes, at)?
+        let body: i64 = at + head.len
+        var r: BitReader = BitReader.new(bytes[body..bytes.len])
+        let stride: i64 = self.max_block
+        for ch in 0..self.channels
+            let bits: i64 = self.bits + side_extra(head.assignment, ch)
+            decode_subframe(@&r, block[(ch * stride)..(ch * stride + head.block)], bits, at)?
+        r.align()
+        let end: i64 = body + r.bytes_read()
+        if bytes.len - end < CRC16_LEN
+            return Err(DecodeError.Truncated)
+        if crc16(bytes[at..end]) != endian_read_u16_be(bytes, end)
+            return Err(DecodeError.BadCrc(at))
+        if self.channels == STEREO
+            let right: [i64] = block[stride..(stride + head.block)]
+            restore_stereo(head.assignment, block[0..head.block], right)
+        Ok(DecodedFrame { head: head, end: end + CRC16_LEN })
+
+
+# A frame header's frame or sample number: Ok(None) when its lead byte or a
+# continuation byte is not one the coding allows.
+fn coded_number(r: @&BitReader) -> Result<Option<i64>, DecodeError>
+    let lead: u64 = field(r, BYTE_BITS)?
+    var len: i64 = 0
+    while len < BYTE_BITS and (lead & (LEAD_TOP_BIT >> (len as u64))) != 0
+        len += 1
+    if len == 0
+        return Ok(Some(lead as i64))
+    if len == 1 or len > CODED_MAX_LEN
+        return Ok(None)
+    var value: i64 = (lead & (LEAD_PAYLOAD_MASK >> (len as u64))) as i64
+    for _ in 1..len
+        let next: u64 = field(r, BYTE_BITS)?
+        if (next & CONTINUATION_MASK) != CONTINUATION
+            return Ok(None)
+        value = (value << CONTINUATION_BITS) | ((next & PAYLOAD_MASK) as i64)
+    Ok(Some(value))
+
+
+# The block size `code` gives, reading the field it calls for; Ok(None) for
+# the reserved code 0.
+fn block_size(r: @&BitReader, code: u64) -> Result<Option<i64>, DecodeError>
+    if code == 0
+        return Ok(None)
+    if code == BLOCK_192
+        return Ok(Some(192))
+    if code == BLOCK_SMALL_FIELD
+        return Ok(Some((field(r, BYTE_BITS)? as i64) + 1))
+    if code == BLOCK_LARGE_FIELD
+        return Ok(Some((field(r, 2 * BYTE_BITS)? as i64) + 1))
+    if code < BLOCK_256_BASE
+        return Ok(Some(576 << ((code - BLOCK_576_BASE) as i64)))
+    Ok(Some(256 << ((code - BLOCK_256_BASE) as i64)))
+
+
+# The rate `code` gives, 0 for STREAMINFO's, reading the field it calls
+# for; Ok(None) for the invalid code 15.
+fn sample_rate(r: @&BitReader, code: u64) -> Result<Option<i64>, DecodeError>
+    if code == RATE_KHZ_FIELD
+        return Ok(Some((field(r, BYTE_BITS)? as i64) * KHZ))
+    if code == RATE_HZ_FIELD
+        return Ok(Some(field(r, 2 * BYTE_BITS)? as i64))
+    if code == RATE_DECAHZ_FIELD
+        return Ok(Some((field(r, 2 * BYTE_BITS)? as i64) * DECAHZ))
+    if code == RATE_INVALID
+        return Ok(None)
+    Ok(Some(RATE_CODES[code as i64]))
+
+
+# The channel layout an assignment code names, for a stream of `channels`;
+# None for a reserved code or one that does not fit.
+fn assignment_of(code: u64, channels: i64) -> Option<Assignment>
+    if code < STEREO as u64
+        if (code as i64) + 1 != channels
+            return None
+        return Some(Assignment.Independent)
+    if channels != STEREO
+        return None
+    match code
+        ASSIGN_LEFT_SIDE => Some(Assignment.LeftSide)
+        ASSIGN_SIDE_RIGHT => Some(Assignment.SideRight)
+        ASSIGN_MID_SIDE => Some(Assignment.MidSide)
+        _ => None
+
+
+# 1 for the channel that holds `left - right`, which is a bit wider.
+fn side_extra(assignment: Assignment, ch: i64) -> i64
+    let side: bool = match assignment
+        Independent => false
+        LeftSide => ch == 1
+        SideRight => ch == 0
+        MidSide => ch == 1
+    if side then 1 else 0
+
+
+# Left and right, in `a` and `b`, from the two channels as `assignment`
+# stores them.
+fn restore_stereo(assignment: Assignment, a: [i64], b: [i64])
+    match assignment
+        Independent => pass
+        LeftSide =>
+            for i in 0..a.len
+                b[i] = a[i] - b[i]
+        SideRight =>
+            for i in 0..a.len
+                a[i] = a[i] + b[i]
+        MidSide =>
+            for i in 0..a.len
+                let side: i64 = b[i]
+                let mid: i64 = (a[i] << 1) | (side & 1)
+                a[i] = (mid + side) >> 1
+                b[i] = (mid - side) >> 1

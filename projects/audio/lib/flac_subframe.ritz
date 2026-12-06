@@ -1,0 +1,226 @@
+# lib/flac_subframe.ritz - one FLAC subframe: one channel of one frame
+# (RFC 9639 §9.2).
+#
+# A subframe is a type, an optional count of wasted low bits, then its
+# samples: one value (CONSTANT), each value (VERBATIM), or a few warm-up
+# values and the residual of a predictor for the rest (FIXED orders 0-4, or
+# LPC to order 32 with its own coefficients and right shift). The residual
+# is Rice-coded in 2^k partitions, each with its own parameter or, at the
+# escape parameter, stored raw. A FIXED predictor is an LPC one with set
+# coefficients and no shift, and is decoded as one.
+#
+# Every decoded sample is checked against its width as it is made, so the
+# next prediction's arithmetic stays far inside i64.
+
+import ritzlib.result { Result }
+
+import decoder { DecodeError }
+import flac_bits { BitReader }
+
+const TYPE_BITS: i64 = 6
+const TYPE_CONSTANT: u64 = 0
+const TYPE_VERBATIM: u64 = 1
+const TYPE_FIXED_MIN: u64 = 8
+const TYPE_FIXED_MAX: u64 = 12
+const TYPE_LPC_MIN: u64 = 32
+
+const MAX_LPC_ORDER: i64 = 32
+const PRECISION_BITS: i64 = 4
+const PRECISION_INVALID: i64 = 16
+const SHIFT_BITS: i64 = 5
+
+# The FIXED predictors' coefficients, order 0 to 4, from the latest sample
+# back: row `order`, its first `order` entries.
+const FIXED_COEFFS: [20]i64 = [
+    0, 0, 0, 0,
+    1, 0, 0, 0,
+    2, -1, 0, 0,
+    3, -3, 1, 0,
+    4, -6, 4, -1
+]
+const FIXED_ROW: i64 = 4
+
+const RESIDUAL_METHOD_BITS: i64 = 2
+const RICE_NARROW: u64 = 0                      # 4-bit parameters
+const RICE_WIDE: u64 = 1                        # 5-bit parameters
+const PARTITION_ORDER_BITS: i64 = 4
+const NARROW_PARAM_BITS: i64 = 4
+const WIDE_PARAM_BITS: i64 = 5
+const RAW_BITS_FIELD: i64 = 5
+# A residual is a 32-bit value: a quotient that would leave 32 bits is a
+# corrupt stream, refused before it is shifted.
+const MAX_RESIDUAL: u64 = 0xFFFFFFFF
+
+
+# The next `n` bits as a number; Truncated when the bytes end first.
+pub fn field(r: @&BitReader, n: i64) -> Result<u64, DecodeError>
+    match r.bits(n)
+        Some(v) => Ok(v)
+        None => Err(DecodeError.Truncated)
+
+
+# The next `n` bits as a two's-complement number; Truncated when the bytes
+# end first.
+pub fn signed_field(r: @&BitReader, n: i64) -> Result<i64, DecodeError>
+    match r.signed(n)
+        Some(v) => Ok(v)
+        None => Err(DecodeError.Truncated)
+
+
+# Decodes the subframe at `r` into `out`, one sample per element, each
+# `bits` wide. Err is Truncated when the bytes end inside it and
+# BadFrame(`at`), the frame's byte offset, for anything the format does
+# not allow.
+pub fn decode_subframe(r: @&BitReader, out: [i64], bits: i64, at: i64) -> Result<(), DecodeError>
+    let bad = DecodeError.BadFrame(at)
+    if field(r, 1)? != 0
+        return Err(bad)
+    let kind: u64 = field(r, TYPE_BITS)?
+    let wasted: i64 = read_wasted(r, bits, at)?
+    let width: i64 = bits - wasted
+    if kind == TYPE_CONSTANT
+        let v: i64 = signed_field(r, width)?
+        for i in 0..out.len
+            out[i] = v
+    else if kind == TYPE_VERBATIM
+        read_plain(r, out, width)?
+    else if kind >= TYPE_FIXED_MIN and kind <= TYPE_FIXED_MAX
+        read_fixed(r, out, (kind - TYPE_FIXED_MIN) as i64, width, at)?
+    else if kind >= TYPE_LPC_MIN
+        read_lpc(r, out, ((kind - TYPE_LPC_MIN) as i64) + 1, width, at)?
+    else
+        return Err(bad)
+    if wasted > 0
+        for i in 0..out.len
+            out[i] = out[i] << wasted
+    Ok(())
+
+
+# The low bits every sample of a `bits`-wide subframe leaves out: a flag,
+# then the count less 1 in unary. There must be a bit left for the samples.
+fn read_wasted(r: @&BitReader, bits: i64, at: i64) -> Result<i64, DecodeError>
+    if field(r, 1)? == 0
+        return Ok(0)
+    let wasted: i64 = match r.unary()
+        Some(n) => n + 1
+        None => return Err(DecodeError.Truncated)
+    if wasted >= bits
+        return Err(DecodeError.BadFrame(at))
+    Ok(wasted)
+
+
+# A FIXED subframe of `order` after its header: the warm-up samples and
+# the residual of the predictor of that order.
+fn read_fixed(
+    r: @&BitReader,
+    out: [i64],
+    order: i64,
+    width: i64,
+    at: i64,
+) -> Result<(), DecodeError>
+    if order > out.len
+        return Err(DecodeError.BadFrame(at))
+    var coeffs: [MAX_LPC_ORDER]i64 = [0; MAX_LPC_ORDER]
+    for j in 0..order
+        coeffs[j] = FIXED_COEFFS[order * FIXED_ROW + j]
+    let all: [i64] = @coeffs
+    read_plain(r, out[0..order], width)?
+    read_residual(r, out, order, at)?
+    predict(out, all[0..order], 0, width, at)
+
+
+# An LPC subframe of `order` after its header: the warm-up samples, the
+# coefficients' precision, the shift and the coefficients, then the
+# residual.
+fn read_lpc(r: @&BitReader, out: [i64], order: i64, width: i64, at: i64) -> Result<(), DecodeError>
+    let bad = DecodeError.BadFrame(at)
+    if order > out.len
+        return Err(bad)
+    read_plain(r, out[0..order], width)?
+    let precision: i64 = (field(r, PRECISION_BITS)? as i64) + 1
+    if precision == PRECISION_INVALID
+        return Err(bad)
+    let shift: i64 = signed_field(r, SHIFT_BITS)?
+    if shift < 0
+        return Err(bad)
+    var coeffs: [MAX_LPC_ORDER]i64 = [0; MAX_LPC_ORDER]
+    for j in 0..order
+        coeffs[j] = signed_field(r, precision)?
+    let all: [i64] = @coeffs
+    read_residual(r, out, order, at)?
+    predict(out, all[0..order], shift, width, at)
+
+
+# Samples stored as they are, `width` bits each, into all of `out`.
+fn read_plain(r: @&BitReader, out: [i64], width: i64) -> Result<(), DecodeError>
+    for i in 0..out.len
+        out[i] = signed_field(r, width)?
+    Ok(())
+
+
+# The residual of every sample after the first `order`, into `out`.
+fn read_residual(r: @&BitReader, out: [i64], order: i64, at: i64) -> Result<(), DecodeError>
+    let bad = DecodeError.BadFrame(at)
+    let param_bits: i64 = match field(r, RESIDUAL_METHOD_BITS)?
+        RICE_NARROW => NARROW_PARAM_BITS
+        RICE_WIDE => WIDE_PARAM_BITS
+        _ => return Err(bad)
+    let escape: u64 = (1 << (param_bits as u64)) - 1
+    let partition_order: i64 = field(r, PARTITION_ORDER_BITS)? as i64
+    let partitions: i64 = 1 << partition_order
+    let per: i64 = out.len >> partition_order
+    if per * partitions != out.len or per < order
+        return Err(bad)
+    for p in 0..partitions
+        let start: i64 = if p == 0 then order else p * per
+        let part: [i64] = out[start..((p + 1) * per)]
+        let param: u64 = field(r, param_bits)?
+        if param == escape
+            let raw: i64 = field(r, RAW_BITS_FIELD)? as i64
+            for i in 0..part.len
+                part[i] = signed_field(r, raw)?
+        else
+            for i in 0..part.len
+                part[i] = read_rice(r, param, at)?
+    Ok(())
+
+
+# One Rice-coded residual with parameter `param`: a unary quotient, then
+# `param` low bits, then the sign folded into the lowest bit.
+fn read_rice(r: @&BitReader, param: u64, at: i64) -> Result<i64, DecodeError>
+    let quotient: i64 = match r.unary()
+        Some(q) => q
+        None => return Err(DecodeError.Truncated)
+    if (quotient as u64) > (MAX_RESIDUAL >> param)
+        return Err(DecodeError.BadFrame(at))
+    let folded: u64 = ((quotient as u64) << param) | field(r, param as i64)?
+    Ok(unfold(folded))
+
+
+# A folded value back to its sign: 0, -1, 1, -2, ... from 0, 1, 2, 3.
+fn unfold(folded: u64) -> i64
+    let half: i64 = (folded >> 1) as i64
+    if (folded & 1) == 1
+        return -half - 1
+    half
+
+
+# Adds to each residual after the warm-up the prediction of `coeffs` (from
+# the latest sample back), scaled down by `shift`.
+fn predict(out: [i64], coeffs: [i64], shift: i64, width: i64, at: i64) -> Result<(), DecodeError>
+    let order: i64 = coeffs.len
+    for i in order..out.len
+        var sum: i64 = 0
+        for j in 0..order
+            sum += coeffs[j] * out[i - 1 - j]
+        out[i] = in_width(out[i] + (sum >> shift), width, at)?
+    Ok(())
+
+
+# `v` when it is a `width`-bit two's-complement number; a sample outside
+# its width is a corrupt stream.
+fn in_width(v: i64, width: i64, at: i64) -> Result<i64, DecodeError>
+    let limit: i64 = 1 << (width - 1)
+    if v < -limit or v >= limit
+        return Err(DecodeError.BadFrame(at))
+    Ok(v)
