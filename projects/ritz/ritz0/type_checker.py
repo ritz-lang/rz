@@ -1852,7 +1852,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         result_type, result_leaves = None, False
         for arm in expr.arms:
             self._push_scope()
-            self._check_pattern(arm.pattern, match_type)
+            self._check_pattern(arm.pattern, match_type, expr.lends_payload)
             if arm.guard:
                 guard_type = self._infer_type(arm.guard)
                 if not self._is_bool_or_opaque(guard_type):
@@ -1880,8 +1880,10 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
 
         return result_type or rast.NamedType(expr.span, 'void', [])
 
-    def _check_pattern(self, pattern: rast.Pattern, expected_type: rast.Type):
-        """Type check a pattern and bind variables."""
+    def _check_pattern(self, pattern: rast.Pattern, expected_type: rast.Type,
+                       lend: bool = False):
+        """Type check a pattern and bind variables. With `lend` (a `match
+        @&place`) each payload binds an `@&T` into the place (§8.2)."""
         if isinstance(pattern, rast.IdentPattern):
             # A bare `None` parses as an IdentPattern. When the scrutinee's
             # enum declares that name it is a variant case and binds nothing,
@@ -1927,8 +1929,8 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                         if variant.name == pattern.name:
                             # Bind sub-patterns to variant field types
                             for sub_pat, field_type in zip(pattern.fields, variant.fields):
-                                self._check_pattern(
-                                    sub_pat, subst.apply(field_type) if subst else field_type)
+                                self._check_pattern(sub_pat, ref_rules.lent_payload(
+                                    subst.apply(field_type) if subst else field_type, lend))
                             break
                     return
             # An emitter-instantiated Option / Result (undeclared here): its
@@ -1937,8 +1939,8 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             # no binding types of its own to fall back on (AGAST #4099).
             payload = self._builtin_variant_payload(pattern, expected_type)
             for sub_pat in pattern.fields:
-                self._check_pattern(
-                    sub_pat, payload or rast.NamedType(pattern.span, 'unknown', []))
+                self._check_pattern(sub_pat, ref_rules.lent_payload(
+                    payload or rast.NamedType(pattern.span, 'unknown', []), lend))
         elif isinstance(pattern, rast.StructPattern):
             struct_info = self.structs.get(pattern.name)
             if struct_info:

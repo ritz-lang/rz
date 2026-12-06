@@ -7,6 +7,8 @@ ritz0/test_ref_into_value.py and test_value_into_ref.py hold all three compilers
 to them.
 """
 
+import ritz_ast as rast
+
 # An `@T`, `@&T` or `*T` where a `T` goes. There's no implicit deref.
 REF_INTO_VALUE = "a reference or pointer doesn't fit a by-value slot: write `*` to read through it"
 
@@ -171,3 +173,11 @@ def lent_temp_escapes(arg: str) -> str:
 # as written, `G` or `G.t`: the borrow to write instead.
 def move_out_of_global(name: str, path: str) -> str:
     return f"cannot move out of global `{name}`: borrow it with `@{path}`"
+
+
+def lent_payload(ty: rast.Type, lend: bool) -> rast.Type:
+    """A payload binding's type: `ty`, or an `@&ty` into the scrutinee's
+    place when the match lends it (`match @&place`, LANGUAGE_SPEC §8.2)."""
+    if not lend or (isinstance(ty, rast.NamedType) and ty.name == 'unknown'):
+        return ty
+    return rast.RefType(ty.span, ty, mutable=True)

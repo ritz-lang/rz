@@ -829,11 +829,17 @@ class PatternEmitter:
         # Store enum to memory so we can extract tag and data. Matching on a
         # place (`match self.cmap`) can hand us a pointer to the enum rather
         # than the value; load through it first.
-        if (isinstance(enum_val.type, ir.PointerType)
-                and enum_val.type.pointee == enum_type):
-            enum_val = self.builder.load(enum_val)
-        enum_alloca = self.builder._entry_alloca(enum_type, "match.enum")
-        self.builder.store(enum_val, enum_alloca)
+        # `match @&place` lends: the arms see the place itself, not a copy.
+        lend = expr.lends_payload and isinstance(enum_val.type, ir.PointerType) \
+            and enum_val.type.pointee == enum_type
+        if lend:
+            enum_alloca = enum_val
+        else:
+            if (isinstance(enum_val.type, ir.PointerType)
+                    and enum_val.type.pointee == enum_type):
+                enum_val = self.builder.load(enum_val)
+            enum_alloca = self.builder._entry_alloca(enum_type, "match.enum")
+            self.builder.store(enum_val, enum_alloca)
         # A match owns a scrutinee it moved (AGAST #2177, set by the move
         # checker): the spill is a nameless binding in a drop scope of its
         # own, dropped after the arms meet unless an arm took its payload.
@@ -941,10 +947,13 @@ class PatternEmitter:
                                                     ir.Constant(self.i32, field_offsets[j])]),
                         ir.PointerType(llvm_field_type)
                     )
-                    field_val = self.builder.load(field_ptr)
-
                     # Bind the field value to the pattern variable
-                    if isinstance(field_pattern, rast.IdentPattern):
+                    if isinstance(field_pattern, rast.IdentPattern) and lend:
+                        self._bind_arm_name(field_pattern.name, field_ptr, field_ptr.type)
+                        self.ritz_types[field_pattern.name] = rast.RefType(
+                            field_type.span, field_type, mutable=True)
+                    elif isinstance(field_pattern, rast.IdentPattern):
+                        field_val = self.builder.load(field_ptr)
                         self._bind_arm_name(field_pattern.name, field_val, llvm_field_type)
                         # Also store the Ritz type for field access on reference types
                         self.ritz_types[field_pattern.name] = field_type
@@ -964,7 +973,11 @@ class PatternEmitter:
             # variant too. It reads the spill, never re-evaluates the place.
             binds_scrutinee = (isinstance(pattern, rast.IdentPattern)
                                and not self._has_enum_variant(enum_name, pattern.name))
-            if binds_scrutinee:
+            if binds_scrutinee and lend:
+                self._bind_arm_name(pattern.name, enum_alloca, enum_alloca.type)
+                self.ritz_types[pattern.name] = rast.RefType(
+                    None, rast.NamedType(None, enum_name, []), mutable=True)
+            elif binds_scrutinee:
                 scrut_val = self.builder.load(enum_alloca)
                 self._bind_arm_name(pattern.name, scrut_val, enum_type)
                 self.ritz_types[pattern.name] = rast.NamedType(None, enum_name, [])

@@ -497,6 +497,12 @@ class Match(Expr):
     # match written in the source.
     try_of: Optional[Type] = None
 
+    @property
+    def lends_payload(self) -> bool:
+        """`match @&place`: each payload binding is an `@&T` into the place,
+        not a copy (LANGUAGE_SPEC §8.2, "Lending a Payload")."""
+        return isinstance(self.expr, UnaryOp) and self.expr.op in ('@&', '&mut')
+
 
 @dataclass
 class MatchArm(Node):
