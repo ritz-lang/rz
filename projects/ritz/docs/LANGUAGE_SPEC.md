@@ -1030,6 +1030,22 @@ fn blank_key() -> Key
 
 A count that is not a constant (a parameter, a local) is an error at the count.
 
+An array's `.len` is its `N`, an `i64` known at compile time, so a loop over a
+table names the table, not a second copy of its length:
+
+```ritz
+const PRIMES: [4]i64 = [2, 3, 5, 7]
+
+fn sum_primes() -> i64
+    var total: i64 = 0
+    for i in 0..PRIMES.len
+        total += PRIMES[i]
+    total
+```
+
+`.len` is an array's only member, and it reads nothing at run time: through a
+pointer or reference to an array it is the pointee's `N`.
+
 An array literal or fill has no element type of its own until a slot gives it
 one, so it takes the element type of the array it lands in, element by element
 under §7.5:

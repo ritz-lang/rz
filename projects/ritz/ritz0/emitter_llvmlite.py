@@ -1480,6 +1480,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     base_type = base_type.inner
                 # A tuple's element: the binding owns it (AGAST #2244).
                 base_type = self.move_types.resolve(base_type)
+                if self._array_len_of(expr) is not None:
+                    return rast.NamedType(expr.span, 'i64', [])
                 if isinstance(base_type, rast.TupleType):
                     index = int(expr.field) if expr.field.isdigit() else len(base_type.elements)
                     return base_type.elements[index] if index < len(base_type.elements) else None
@@ -12690,6 +12692,26 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if self._is_module_item(qualifier, name):
             raise EmitError(module_item_access_removed(qualifier, name), span)
 
+    def _array_len_of(self, expr: rast.Field) -> Optional[int]:
+        """N, when `expr` is `xs.len` of an `[N]T` (or a pointer to one); else None."""
+        if expr.field != 'len':
+            return None
+        ty = self._infer_ritz_type(expr.expr)
+        while isinstance(ty, (rast.PtrType, rast.RefType)):
+            ty = ty.inner
+        if ty is not None:
+            ty = resolve_alias_in(ty, self.type_aliases)
+        if isinstance(ty, rast.ArrayType) and isinstance(ty.size, int):
+            return ty.size
+        return None
+
+    @staticmethod
+    def _is_place_path(expr: rast.Expr) -> bool:
+        """True for `x`, `x.f`, `x.f.g`: reading it has no effect to keep."""
+        while isinstance(expr, rast.Field):
+            expr = expr.expr
+        return isinstance(expr, rast.Ident)
+
     def _emit_field_access(self, expr: rast.Field) -> ir.Value:
         """Emit field access: struct_val.field or struct_ptr->field.
 
@@ -12721,6 +12743,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                         f"Variant '{enum_name}.{expr.field}' requires constructor args"
                     )
                 return self._emit_enum_variant_constructor_for_type(expr.field, [], enum_name)
+
+        array_len = self._array_len_of(expr)
+        if array_len is not None:
+            if not self._is_place_path(expr.expr):
+                self._emit_expr(expr.expr)      # a call still runs for its effects
+            return ir.Constant(self.i64, array_len)
 
         # A field S doesn't have, read through S's `Deref` (§7.7, #3015). First,
         # so `h.0` of a struct is S's lack of a field `0`, and not read by

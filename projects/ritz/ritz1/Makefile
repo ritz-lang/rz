@@ -119,6 +119,7 @@ SOURCES = \
 	own_check \
 	sema_walk \
 	bool_check \
+	array_len \
 	bool_kind \
 	call_check \
 	literal_slot \
