@@ -64,6 +64,11 @@
 # keyboard, so the login, the shell and the chords are typed on the i8042
 # keyboard alone.
 #
+# A virtio-gpu boot repeats it on a machine whose only display is a
+# virtio-gpu-pci (AGAST #5821): the kernel's driver shows the frame the
+# session paints with TRANSFER_TO_HOST_2D and RESOURCE_FLUSH, and the
+# screendumps are the device's scanout.
+#
 # The M1.5 stage boots the split session, `-- mode=prism-v2`: `prismd`
 # and `prism-session`, which runs `prism-greeter` and, after the login, one
 # fullscreen `prismterm`, all on the display protocol. Its harness is
@@ -161,7 +166,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vkcube doom m1; do
+        for b in no-serial ps2 serial virtio-gpu vkcube doom m1; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -169,6 +174,9 @@ cleanup() {
         done
         if [ -e "$WORK/serial.log" ]; then
             cp "$WORK/serial.log" "$KEEP_WORK/prism-serial.log"
+        fi
+        if [ -e "$WORK/virtio-gpu-serial.log" ]; then
+            cp "$WORK/virtio-gpu-serial.log" "$KEEP_WORK/prism-virtio-gpu-serial.log"
         fi
         if [ -e "$WORK/m1-serial.log" ]; then
             cp "$WORK/m1-serial.log" "$KEEP_WORK/prism-m1-serial.log"
@@ -242,6 +250,30 @@ for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
     qemu_ps2+=("${qemu_machine[$i]}")
 done
 
+# The same machine with a virtio-gpu in place of the VGA device (AGAST
+# #5821): no linear framebuffer the display scans out by itself. The
+# kernel's virtio-gpu driver puts scanout 0 on a guest frame and shows it
+# with TRANSFER_TO_HOST_2D and RESOURCE_FLUSH, so a screendump that holds
+# the session proves that path. The device's mode is the one the loader
+# picks on the VGA boots, the largest within 1920x1080, so the session's
+# grid is theirs. hostmem gives the device a host-visible shared memory
+# region, which the kernel finds through its capability and reports.
+VGPU_WIDTH=1920
+VGPU_HEIGHT=1080
+VGPU_HOSTMEM_MIB=256
+qemu_vgpu=()
+for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
+    if [ "${qemu_machine[$i]}" = "-device" ] \
+            && [ "${qemu_machine[$((i + 1))]:-}" = "VGA,edid=on,xres=$GOP_WIDTH,yres=$GOP_HEIGHT" ]; then
+        # -vga none: QEMU adds its standard VGA beside a virtio-gpu-pci,
+        # and a screendump would read that one.
+        qemu_vgpu+=(-vga none -device "virtio-gpu-pci,edid=on,xres=$VGPU_WIDTH,yres=$VGPU_HEIGHT,hostmem=${VGPU_HOSTMEM_MIB}M")
+        i=$((i + 1))
+        continue
+    fi
+    qemu_vgpu+=("${qemu_machine[$i]}")
+done
+
 # The accelerator flags PRISM_ACCEL asks for: none for TCG, -enable-kvm for KVM.
 accel=()
 [ "${PRISM_ACCEL:-tcg}" = "kvm" ] && accel=(-enable-kvm)
@@ -260,6 +292,7 @@ boot() {
     [ "$scenario" = "vkcube" ] && vk=(--vkcube)
     local machine=("${qemu_machine[@]}")
     [ "$scenario" = "ps2" ] && machine=("${qemu_ps2[@]}")
+    [ "$scenario" = "virtio-gpu" ] && machine=("${qemu_vgpu[@]}")
     [ "$scenario" = "doom" ] && vk=(--doom)
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
         --shots "$dir" --timeout "$TIMEOUT" ${vk[@]+"${vk[@]}"} -- \
@@ -475,6 +508,35 @@ if [ "$rc" -eq 0 ]; then
             rc=1
         fi
     done
+fi
+
+# The virtio-gpu boot: the same session on a machine whose only display is
+# a virtio-gpu, read back from the device's scanout (AGAST #5821). The
+# kernel must have brought the device up at the requested mode and found
+# its host-visible memory, and the whole session (login, shell, chords,
+# tools, logout) must reach the screen through its transfers and flushes.
+vgpu_serial="$WORK/virtio-gpu-serial.log"
+out_vgpu="$(boot virtio-gpu "file:$vgpu_serial" virtio-gpu)" || rc=1
+printf '%s\n' "$out_vgpu"
+if [ "$rc" -eq 0 ]; then
+    for marker in "TILE one terminal tile inside the margin" \
+                  "KEYLAG login" "ECHO before Enter" "CLEAR"; do
+        if ! printf '%s\n' "$out_vgpu" | grep -qF "$marker"; then
+            echo "FAIL: the virtio-gpu boot did not report '$marker' (AGAST #5821)" >&2
+            rc=1
+        fi
+    done
+    if [ "$(resolution "$out_vgpu")" != "${VGPU_WIDTH}x${VGPU_HEIGHT}" ]; then
+        echo "FAIL: the virtio-gpu session's frame is $(resolution "$out_vgpu"), not ${VGPU_WIDTH}x${VGPU_HEIGHT} (AGAST #5821)" >&2
+        rc=1
+    fi
+    if ! grep -aqF "[OK] VirtIO GPU" "$vgpu_serial" \
+            || ! grep -aqF "Scanout 0: ${VGPU_WIDTH}x${VGPU_HEIGHT}" "$vgpu_serial" \
+            || ! grep -aqE "Host-visible memory: 0x[0-9A-Fa-f]+, ${VGPU_HOSTMEM_MIB} MiB" "$vgpu_serial"; then
+        echo "FAIL: the kernel did not bring the virtio-gpu up at ${VGPU_WIDTH}x${VGPU_HEIGHT} (AGAST #5821):" >&2
+        grep -aE "VirtIO GPU|Scanout 0|Features:|Host-visible" "$vgpu_serial" | sed 's/^/  serial: /' >&2
+        rc=1
+    fi
 fi
 
 # The guest-surface boot: `vkcube` splits the screen into the terminal and

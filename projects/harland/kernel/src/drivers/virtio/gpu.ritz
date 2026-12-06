@@ -1,0 +1,410 @@
+# virtio-gpu: scanout 0 of a virtio-gpu device as the kernel's display.
+#
+# Probe a modern virtio-gpu (1af4:1050; the device has no legacy
+# interface), offer VIRTIO_GPU_WANTED_FEATURES and record what it takes,
+# set up the control and cursor queues, and note the host-visible shared
+# memory region when the device has one (common.ritz records it; mapping it
+# waits for blob resources). Then bring up scanout 0 with the virtio_abi.gpu
+# 2D commands Prism's driver sends: GET_DISPLAY_INFO, one B8G8R8X8 resource
+# the size of its mode, a physically contiguous guest frame attached as its
+# backing, SET_SCANOUT. The frame becomes the display (drivers/display), so
+# the console draws on it and fb_map hands it to the session, which paints
+# it as it paints a GOP frame.
+#
+# A virtio-gpu shows nothing until it is told what changed. The BSP tick
+# does that (virtio_gpu_tick): TRANSFER_TO_HOST_2D of the whole frame, then
+# RESOURCE_FLUSH, one pair in flight and at most one pair per FLUSH_TICKS
+# (gpu_frame.ritz FlushPacer). The tick never waits for the device: it
+# collects the pair on a later tick. Bring-up runs before the tick looks at
+# the device, and polls each command to completion.
+
+import klog { klog, klog_dec, klog_hex }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.strview { StrView }
+import mm.pmm { pmm_alloc_contig, PAGE_SIZE }
+import mm.vmm { phys_to_virt }
+import drivers.pci { PciDevice, pci_find_virtio, pci_disable_intx, VIRTIO_DEVICE_GPU }
+import drivers.display.mod { display_init, display_console_start }
+import drivers.display.boot_fb { PIXEL_FORMAT_BGRX }
+import arch.x86_64.apic { lapic_is_bsp }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import proc.sched { SCHED_HZ }
+import drivers.virtio.common {
+    VirtioDevice, VIO_TRANSPORT_MMIO, vio_init_device, vio_device_features, vio_set_features,
+    vio_features_ok, vio_setup_queue, vio_device_ready, vio_read_config32, vio_write_config32,
+    vio_shm_region, vq_notify,
+}
+import drivers.virtio.gpu_frame { FrameLayout, FlushPacer, frame_layout, response_of }
+import virtio_abi.virtq {
+    Virtqueue, VringDesc, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
+    vq_alloc_desc, vq_free_desc, vq_get_desc, vq_submit, vq_get_used,
+}
+import virtio_abi.features { VIRTIO_F_VERSION_1 }
+import virtio_abi.gpu {
+    VIRTIO_GPU_WANTED_FEATURES, VIRTIO_GPU_F_VIRGL, VIRTIO_GPU_F_EDID, VIRTIO_GPU_F_RESOURCE_BLOB,
+    VIRTIO_GPU_F_CONTEXT_INIT, VIRTIO_GPU_CONTROL_QUEUE, VIRTIO_GPU_CURSOR_QUEUE,
+    VIRTIO_GPU_CONFIG_NUM_SCANOUTS, VIRTIO_GPU_CONFIG_NUM_CAPSETS, VIRTIO_GPU_SHM_ID_HOST_VISIBLE,
+    VIRTIO_GPU_CONFIG_EVENTS_READ, VIRTIO_GPU_CONFIG_EVENTS_CLEAR, GpuEvents,
+    GpuCommand, GpuFormat, GpuRect, GpuRequest, GpuResponse, MemEntries, MemEntry,
+    read_display_mode,
+}
+
+# The one resource the driver creates (0 is "no resource"), and the
+# scanout it is shown on.
+const FRAME_RESOURCE: u32 = 1
+const FRAME_SCANOUT: u32 = 0
+
+# The tick shows the frame at most FLUSH_HZ times a second.
+const FLUSH_HZ: u64 = 30
+const FLUSH_TICKS: u32 = (SCHED_HZ / FLUSH_HZ) as u32
+
+# How long bring-up waits for the device to answer one command: 1 s.
+const COMMAND_TIMEOUT_US: u64 = 1000000
+
+# The DMA page the driver's commands and responses live in: four slots of
+# SLOT_BYTES, each a command and, from RESPONSE_AT, the response to it (a
+# display-info response, the largest, is 408 bytes). Slot 0 is bring-up's;
+# the tick's pair uses slots 1 and 2.
+const SLOT_BYTES: i64 = 1024
+const RESPONSE_AT: i64 = 512
+const SLOT_BRINGUP: i64 = 0
+const SLOT_TRANSFER: i64 = 1
+const SLOT_FLUSH: i64 = 2
+
+# Why there is no virtio-gpu display.
+pub enum GpuInitError
+    NoDevice                # no 1af4:1050 function
+    NotModern               # vio_init_device failed, or gave the legacy transport
+    FeaturesRefused         # the device did not set FEATURES_OK
+    NoQueue(u16)            # this queue is missing or could not be set up
+    NoMemory                # no page for commands, or no run of pages for the frame
+    Timeout(GpuCommand)     # the device did not answer within COMMAND_TIMEOUT_US
+    Refused(GpuCommand)     # the device answered with an error, or with no response
+    NoDisplay               # scanout 0 is off, empty or larger than gpu_frame's MAX_EDGE
+    NotReady                # the device set DEVICE_NEEDS_RESET at DRIVER_OK
+    DisplayRefused          # display_init could not map the frame
+
+impl GpuInitError
+    # The reason, for the boot log.
+    pub fn describe(self: GpuInitError) -> StrView
+        match self
+            NoDevice => "no device"
+            NotModern => "no modern virtio transport"
+            FeaturesRefused => "features refused"
+            NoQueue(_) => "queue setup failed"
+            NoMemory => "out of memory"
+            Timeout(_) => "the device did not answer"
+            Refused(_) => "the device refused a command"
+            NoDisplay => "scanout 0 has no usable mode"
+            NotReady => "the device needs a reset"
+            DisplayRefused => "the frame could not be mapped"
+
+# The device, once bring-up has finished. Written only by bring-up, before
+# `ready`; read by the BSP tick after. Module state because the timer
+# interrupt is what reaches it, and it has no caller to be handed it by.
+struct GpuState
+    dev: *VirtioDevice
+    offered: u64            # the features the device offered, both words
+    ctrl: *Virtqueue
+    cursor: *Virtqueue
+    dma_phys: u64           # the command page
+    dma: Span<u8>           # the same page, through the physmap
+    frame_phys: u64
+    layout: FrameLayout
+    pacer: FlushPacer
+    pair_heads: u32         # descriptor chains of the pair in flight not yet collected
+    refusals: u64           # tick pairs the device answered with an error
+    ready: bool
+
+var g_gpu: GpuState
+
+# kernel_main's virtio-gpu step, after PCI enumeration: bring the device up
+# and make its scanout the display. No device is a normal boot.
+pub fn virtio_gpu_boot()
+    klog("  [..] VirtIO GPU")
+    match virtio_gpu_init()
+        Ok(_) =>
+            klog("\r  [OK] VirtIO GPU\n")
+            klog("      Scanout 0: ")
+            klog_dec(g_gpu.layout.width as i64)
+            klog("x")
+            klog_dec(g_gpu.layout.height as i64)
+            klog(", ")
+            klog_dec(vio_read_config32(g_gpu.dev, VIRTIO_GPU_CONFIG_NUM_SCANOUTS) as i64)
+            klog(" scanouts, ")
+            klog_dec(vio_read_config32(g_gpu.dev, VIRTIO_GPU_CONFIG_NUM_CAPSETS) as i64)
+            klog(" capsets\n")
+            log_features(g_gpu.offered, g_gpu.dev.features)
+            log_shm()
+        Err(e) =>
+            klog("\r  [..] VirtIO GPU (")
+            klog(e.describe())
+            match e
+                Timeout(c) => log_command(c)
+                Refused(c) => log_command(c)
+                NoQueue(q) =>
+                    klog(": queue ")
+                    klog_dec(q as i64)
+                _ => pass
+            klog(")\n")
+
+# The BSP tick's share: collect the pair in flight, or take the device's
+# events and send the next pair when the pacer says so. Never waits for
+# the device.
+pub fn virtio_gpu_tick()
+    if not g_gpu.ready or not lapic_is_bsp()
+        return
+    match g_gpu.pacer.tick()
+        Idle => pass
+        Reap => reap_pair()
+        Send =>
+            note_events(take_events())
+            send_pair()
+
+# The events the device raised since the last call, acknowledged through
+# events_clear so it can raise them again (virtio 1.2 §5.7.4).
+fn take_events() -> GpuEvents
+    let word: u32 = vio_read_config32(g_gpu.dev, VIRTIO_GPU_CONFIG_EVENTS_READ)
+    let raised: GpuEvents = GpuEvents.from_word(word)
+    if raised.word() != 0
+        vio_write_config32(g_gpu.dev, VIRTIO_GPU_CONFIG_EVENTS_CLEAR, raised.word())
+    raised
+
+# A display change is logged and the frame keeps its size: the rescan and
+# re-scanout at the new mode is AGAST #5959.
+fn note_events(events: GpuEvents)
+    if events.display()
+        klog("[virtio-gpu] display changed; the frame keeps its size\n")
+
+fn log_command(c: GpuCommand)
+    klog(": command 0x")
+    klog_hex(c as u64)
+
+# Each feature the driver wants, and VERSION_1: taken (+), offered but not
+# taken (~), or not offered (-).
+fn log_features(offered: u64, accepted: u64)
+    klog("      Features:")
+    log_feature(" VIRGL", VIRTIO_GPU_F_VIRGL, offered, accepted)
+    log_feature(" EDID", VIRTIO_GPU_F_EDID, offered, accepted)
+    log_feature(" RESOURCE_BLOB", VIRTIO_GPU_F_RESOURCE_BLOB, offered, accepted)
+    log_feature(" CONTEXT_INIT", VIRTIO_GPU_F_CONTEXT_INIT, offered, accepted)
+    log_feature(" VERSION_1", VIRTIO_F_VERSION_1, offered, accepted)
+    klog("\n")
+
+fn log_feature(name: StrView, bit: u64, offered: u64, accepted: u64)
+    klog(name)
+    if (accepted & bit) != 0
+        klog("+")
+    else if (offered & bit) != 0
+        klog("~")
+    else
+        klog("-")
+
+fn log_shm()
+    match vio_shm_region(g_gpu.dev, VIRTIO_GPU_SHM_ID_HOST_VISIBLE)
+        Some(r) =>
+            klog("      Host-visible memory: 0x")
+            klog_hex(r.phys)
+            klog(", ")
+            klog_dec((r.length / MIB) as i64)
+            klog(" MiB\n")
+        None => klog("      Host-visible memory: none\n")
+
+const MIB: u64 = 1048576
+
+fn virtio_gpu_init() -> Result<(), GpuInitError>
+    let pci: *PciDevice = pci_find_virtio(VIRTIO_DEVICE_GPU)
+    if pci == 0 as *PciDevice
+        return Err(GpuInitError.NoDevice)
+    let dev: *VirtioDevice = vio_init_device(pci)
+    if dev == 0 as *VirtioDevice
+        return Err(GpuInitError.NotModern)
+    if dev.transport != VIO_TRANSPORT_MMIO
+        return Err(GpuInitError.NotModern)
+    # Completions are polled, by bring-up and then the tick: no interrupt.
+    pci_disable_intx(pci)
+    g_gpu.dev = dev
+    g_gpu.offered = vio_device_features(dev)
+    vio_set_features(dev, VIRTIO_GPU_WANTED_FEATURES)
+    if vio_features_ok(dev) != 0
+        return Err(GpuInitError.FeaturesRefused)
+    let ctrl: *Virtqueue = vio_setup_queue(dev, VIRTIO_GPU_CONTROL_QUEUE)
+    if ctrl == 0 as *Virtqueue
+        return Err(GpuInitError.NoQueue(VIRTIO_GPU_CONTROL_QUEUE))
+    let cursor: *Virtqueue = vio_setup_queue(dev, VIRTIO_GPU_CURSOR_QUEUE)
+    if cursor == 0 as *Virtqueue
+        return Err(GpuInitError.NoQueue(VIRTIO_GPU_CURSOR_QUEUE))
+    let dma_phys: u64 = pmm_alloc_contig(1)
+    if dma_phys == 0
+        return Err(GpuInitError.NoMemory)
+    g_gpu.ctrl = ctrl
+    g_gpu.cursor = cursor
+    g_gpu.dma_phys = dma_phys
+    g_gpu.dma = span_from_ptr<u8>(phys_to_virt(dma_phys) as *u8, PAGE_SIZE as i64)
+    g_gpu.dma.zero()
+    if vio_device_ready(dev) != 0
+        return Err(GpuInitError.NotReady)
+    show_scanout()?
+    g_gpu.pacer = FlushPacer.new(FLUSH_TICKS)
+    g_gpu.pair_heads = 0
+    g_gpu.refusals = 0
+    g_gpu.ready = true
+    Ok(())
+
+# Scanout 0's mode, a zeroed frame for it attached to a new resource, the
+# resource on the scanout, and the frame as the display.
+fn show_scanout() -> Result<(), GpuInitError>
+    call(GpuRequest.GetDisplayInfo, GpuResponse.OkDisplayInfo)?
+    let mode = match read_display_mode(response(SLOT_BRINGUP), FRAME_SCANOUT as i64)
+        Some(m) => m
+        None => return Err(GpuInitError.Refused(GpuCommand.GetDisplayInfo))
+    let layout: FrameLayout = match frame_layout(mode)
+        Some(l) => l
+        None => return Err(GpuInitError.NoDisplay)
+    let frame_phys: u64 = pmm_alloc_contig(layout.pages)
+    if frame_phys == 0
+        return Err(GpuInitError.NoMemory)
+    # Not cleared here: the physmap's cacheable alias of the frame must stay
+    # unwritten beside the display's write-combining one, and the console
+    # clears the frame through that one when it starts on it.
+    g_gpu.frame_phys = frame_phys
+    g_gpu.layout = layout
+    call(GpuRequest.ResourceCreate2d {
+        resource: FRAME_RESOURCE,
+        format: GpuFormat.B8G8R8X8 as u32,
+        width: layout.width,
+        height: layout.height,
+    }, GpuResponse.OkNodata)?
+    # layout.bytes is at most MAX_EDGE * MAX_EDGE * 4, 256 MiB: a u32.
+    var run_bytes: [16]u8 = [0; 16]
+    var runs: [1]MemEntry = [MemEntry { addr: frame_phys, length: layout.bytes as u32 }]
+    let entries: MemEntries = match MemEntries.write(@run_bytes, @runs)
+        Some(e) => e
+        None => return Err(GpuInitError.Refused(GpuCommand.ResourceAttachBacking))
+    let attach = GpuRequest.AttachBacking { resource: FRAME_RESOURCE, entries: entries }
+    call(attach, GpuResponse.OkNodata)?
+    call(GpuRequest.SetScanout {
+        rect: whole_frame(), scanout: FRAME_SCANOUT, resource: FRAME_RESOURCE,
+    }, GpuResponse.OkNodata)?
+    let shown: i32 = display_init(
+        frame_phys, layout.width, layout.height, layout.pitch, FRAME_BPP, PIXEL_FORMAT_BGRX)
+    if shown != 0
+        return Err(GpuInitError.DisplayRefused)
+    display_console_start()
+    Ok(())
+
+# Bits per pixel of B8G8R8X8.
+const FRAME_BPP: u8 = 32
+
+fn whole_frame() -> GpuRect
+    GpuRect.new(0, 0, g_gpu.layout.width, g_gpu.layout.height)
+
+# Send `req` from the bring-up slot, wait for the device to answer it, and
+# check the answer is `expect`.
+fn call(req: GpuRequest, expect: GpuResponse) -> Result<(), GpuInitError>
+    let command: GpuCommand = req.command()
+    if not post(SLOT_BRINGUP, @req)
+        return Err(GpuInitError.Refused(command))
+    vq_notify(g_gpu.ctrl)
+    let deadline: u64 = deadline_after_us(COMMAND_TIMEOUT_US)
+    while not reclaim_one()
+        if deadline_passed(deadline)
+            return Err(GpuInitError.Timeout(command))
+    match response_of(response(SLOT_BRINGUP))
+        Some(r) =>
+            if r != expect
+                return Err(GpuInitError.Refused(command))
+        None => return Err(GpuInitError.Refused(command))
+    Ok(())
+
+# Send the whole frame to the resource, then flush it to the scanout: two
+# chains, one notify. The control queue is the driver's alone, so its free
+# list holds both chains unless a pair was lost; then nothing is sent.
+fn send_pair()
+    if g_gpu.ctrl.free_count < PAIR_DESCRIPTORS
+        return
+    let transfer = GpuRequest.TransferToHost2d {
+        rect: whole_frame(), offset: 0, resource: FRAME_RESOURCE,
+    }
+    let flush = GpuRequest.ResourceFlush { rect: whole_frame(), resource: FRAME_RESOURCE }
+    if not post(SLOT_TRANSFER, @transfer)
+        return
+    if not post(SLOT_FLUSH, @flush)
+        g_gpu.pair_heads = 1
+    else
+        g_gpu.pair_heads = 2
+    vq_notify(g_gpu.ctrl)
+    g_gpu.pacer.sent()
+
+# Two descriptors (command, response) for each of the pair's two chains.
+const PAIR_DESCRIPTORS: u16 = 4
+
+# Collect what the device finished of the pair in flight; once it has
+# answered both, count an error answer and let the pacer send again.
+fn reap_pair()
+    while g_gpu.pair_heads > 0 and reclaim_one()
+        g_gpu.pair_heads -= 1
+    if g_gpu.pair_heads > 0
+        return
+    if not answered_ok(SLOT_TRANSFER) or not answered_ok(SLOT_FLUSH)
+        if g_gpu.refusals == 0
+            klog("[virtio-gpu] the device refused a frame update\n")
+        g_gpu.refusals += 1
+    g_gpu.pacer.done()
+
+fn answered_ok(slot: i64) -> bool
+    match response_of(response(slot))
+        Some(r) => r == GpuResponse.OkNodata
+        None => false
+
+# Put `req` in `slot` and make it available on the control queue: the
+# command, then the response the device writes after it. False when it
+# does not fit the slot or the queue has no descriptors free.
+fn post(slot: i64, req: @GpuRequest) -> bool
+    let at: i64 = slot * SLOT_BYTES
+    let cmd: [u8] = match req.encode(g_gpu.dma[at..at + RESPONSE_AT])
+        Some(bytes) => bytes
+        None => return false
+    response(slot).zero()
+    let vq: *Virtqueue = g_gpu.ctrl
+    let head: i32 = vq_alloc_desc(vq)
+    if head < 0
+        return false
+    let tail: i32 = vq_alloc_desc(vq)
+    if tail < 0
+        vq_free_desc(vq, head as u16)
+        return false
+    let d: *VringDesc = vq_get_desc(vq, head as u16)
+    d.addr = g_gpu.dma_phys + at as u64
+    d.len = cmd.len() as u32
+    d.flags = VRING_DESC_F_NEXT
+    d.next = tail as u16
+    let r: *VringDesc = vq_get_desc(vq, tail as u16)
+    r.addr = g_gpu.dma_phys + (at + RESPONSE_AT) as u64
+    r.len = (SLOT_BYTES - RESPONSE_AT) as u32
+    r.flags = VRING_DESC_F_WRITE
+    r.next = 0
+    vq_submit(vq, head as u16)
+    true
+
+# Free the descriptors of one chain the device finished. False when it has
+# finished none. A head the device names past the queue's size is
+# consumed and ignored: it is no chain the driver posted.
+fn reclaim_one() -> bool
+    let vq: *Virtqueue = g_gpu.ctrl
+    let head: i32 = vq_get_used(vq)
+    if head < 0
+        return false
+    if head >= vq.num as i32
+        return true
+    let tail: u16 = vq_get_desc(vq, head as u16).next
+    vq_free_desc(vq, head as u16)
+    if tail < vq.num
+        vq_free_desc(vq, tail)
+    true
+
+# The response half of `slot`.
+fn response(slot: i64) -> [u8]
+    let at: i64 = slot * SLOT_BYTES + RESPONSE_AT
+    g_gpu.dma[at..at + SLOT_BYTES - RESPONSE_AT]

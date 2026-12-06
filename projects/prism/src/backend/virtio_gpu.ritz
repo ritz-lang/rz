@@ -14,7 +14,7 @@
 # device of backend/virtio_gpu_mock.ritz in the host tests.
 
 import ritzlib.endian { endian_read_u32_le, endian_write_u32_le }
-import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
@@ -22,7 +22,7 @@ import ritzlib.string { String, string_new }
 
 import api.display_protocol { DisplayChanged }
 import backend.scanout { Scanout, clamp_i64 }
-import backend.virtio_gpu_wire {
+import virtio_abi.gpu {
     COMMAND_MAX_BYTES, DISPLAY_INFO_BYTES, PIXEL_BYTES,
     DisplayMode, GpuCommand, GpuEvents, GpuFormat, GpuRect, GpuRequest, GpuResponse,
     MemEntries, MemEntry,
@@ -63,6 +63,7 @@ pub enum GpuError
     NoDisplay               # scanout 0 is off, or reports an empty mode
     SmallFrame(i64)         # the DMA region holds only this many bytes, too few for the mode
     ModeTooLarge(GpuRect)   # a mode with an edge past MAX_MODE_EDGE
+    Oversize(GpuCommand)    # this command does not fit the driver's command buffer
 
 impl GpuError
     # One line for the console, naming what was refused.
@@ -76,6 +77,8 @@ impl GpuError
             SmallFrame(n) => format_into(@&out, "a frame of {n} bytes is too small for the mode")
             ModeTooLarge(mode) =>
                 format_into(@&out, "a {mode.width}x{mode.height} mode is too large")
+            Oversize(command) =>
+                format_into(@&out, "command {command as u32} does not fit the command buffer")
         out
 
 # The frame the compositor paints, and what of it the device has not seen.
@@ -233,10 +236,11 @@ fn bind_frame<T: GpuTransport>(
         width: mode.width,
         height: mode.height,
     }, GpuResponse.OkNodata)?
-    var run_bytes: Vec<u8> = vec_new<u8>()
-    var runs: Vec<MemEntry> = vec_zeroed<MemEntry>(1)
-    runs.set(0, MemEntry { addr: frame.phys, length: size as u32 })
-    let entries: MemEntries = MemEntries.write(@&run_bytes, span_from_vec(@runs))
+    var run_bytes: [16]u8 = [0; 16]
+    var runs: [1]MemEntry = [MemEntry { addr: frame.phys, length: size as u32 }]
+    let entries: MemEntries = match MemEntries.write(@run_bytes, @runs)
+        Some(e) => e
+        None => return Err(GpuError.Oversize(GpuCommand.ResourceAttachBacking))
     let attach = GpuRequest.AttachBacking { resource: FRAME_RESOURCE, entries: entries }
     gpu_call(dev, gpu, attach, GpuResponse.OkNodata)?
     gpu_call(dev, gpu, GpuRequest.SetScanout {
@@ -270,7 +274,9 @@ pub fn virtio_gpu_present<T: GpuTransport>(dev: @&T, gpu: @&VirtioGpu) -> Result
 fn gpu_call<T: GpuTransport>(dev: @&T, gpu: @&VirtioGpu, req: GpuRequest,
         expect: GpuResponse) -> Result<(), GpuError>
     let command: GpuCommand = req.command()
-    let sent: [u8] = req.encode(@&gpu.cmd)
+    let sent: [u8] = match req.encode(span_from_vec(@gpu.cmd))
+        Some(bytes) => bytes
+        None => return Err(GpuError.Oversize(command))
     # A device that writes nothing must not leave the last answer standing.
     span_from_vec(@gpu.resp).zero()
     dev.submit(sent, span_from_vec(@gpu.resp))
