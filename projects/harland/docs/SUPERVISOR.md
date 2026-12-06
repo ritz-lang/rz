@@ -7,9 +7,9 @@ reverse, and nobody should need root to start it, because there is no root.
 
 This is the design for stage S0 of the service-update epic (AGAST #6009),
 from `USERS.md` part 2b, "Updating services while running". Section 1
-records what main does today. Sections 2-12 propose the design. Section 13
-lists the decisions; each open one is a needs-decision card. Section 14
-maps the work onto the S1-S4 cards.
+records what main does today. Sections 2-12 give the design. Section 13
+lists the decisions, each decided on its card. Section 14 maps the work
+onto the S1-S4 cards.
 
 Related: `USERS.md` (jobs, authd, sessions, keys; stages U1-U6 and K0-K8),
 `prism/docs/ELEVATION.md` (the trusted prompt, `sudo`, P1-P5),
@@ -107,10 +107,11 @@ Five rules:
 
 ### 3.1 init starts it
 
-**init starts a supervisor, `svcd`, rather than becoming one** (S-D1,
-#6024). init's exit powers the machine off, and updating init needs a
-reboot. The manifest parser, the health checks and the swap are the code
-most likely to change, so they don't belong in pid 1.
+**Decided: init starts a supervisor, `svcd`, rather than becoming one**
+(S-D1, #6024). init's exit powers the machine off, and updating init needs
+a reboot. The manifest parser, the health checks and the swap are the code
+most likely to change, so they don't belong in pid 1: one extra process is
+worth never needing a reboot to update the swap logic.
 
 init keeps only what can't move:
 
@@ -161,8 +162,8 @@ svcd. The new svcd **adopts** them:
 
 ### 4.1 The format
 
-One TOML file per service at `/etc/services/<name>.toml`, in the system
-dataset (S-D4, #6027). A manifest arrives in the same signed package as
+**Decided: one TOML file per service at `/etc/services/<name>.toml`, in
+the system dataset** (S-D4, #6027). A manifest arrives in the same signed package as
 its binary, so a swap changes both together and an attacker who can't
 sign can't change either. TOML because the tree already parses it
 (`/etc/resolve.toml`, `dns` loader).
@@ -240,8 +241,8 @@ Device capabilities (IRQ, MMIO, BLOCK, a DMA window) are the kernel's to
 give, and today the kernel gives them to netd itself, spawns netd, and
 restarts it after checking the NIC's reset. svcd can't do any of that.
 
-**netd stays kernel-managed until a device-assign capability exists**
-(S-D5, #6028). svcd lists it (`managed = "kernel"` in its manifest, for
+**Decided: netd stays kernel-managed until a device-assign capability
+exists** (S-D5, #6028). svcd lists it (`managed = "kernel"` in its manifest, for
 `svc status`) and doesn't start, restart or swap it. The step after is a
 DEVICE capability with an ASSIGN right, held by init and delegated to
 svcd: "give device D to a process in job J". The kernel still checks the
@@ -295,7 +296,8 @@ A service's clients are not restarted with it. They reconnect (§7.2).
 
 ### 6.1 One registry, in the kernel
 
-**One kernel registry replaces the per-service mechanisms** (S-D2, #6025).
+**Decided: one kernel registry replaces the per-service mechanisms**
+(S-D2, #6025).
 It is the implementation of `KERNEL_CONTRACT.md`'s
 `SYS_SERVICE_REGISTER`/`LOOKUP`, which were never built, and of
 ELEVATION.md's P5. It is the generalisation of `ResolverServe`:
@@ -392,10 +394,10 @@ part of S3.
 
 | Service | Class | What survives | What is lost, and what to do about it |
 |---|---|---|---|
-| authd | clean, `overlap` | accounts and wrapped keys (on disk); sessions (they hold their own jobs and keys); the `users` job (svcd holds it) | the job-to-account map: persisted in `/run/authd` (S-D9, #6032), checked against INSPECT on `users` at start. Rate-limit counters: persisted beside it, or a swap resets a guesser's delay. Sessions' control channels: reconnect. An unlock typed during the gap waits for the reconnect |
+| authd | clean, `overlap` | accounts and wrapped keys (on disk); sessions (they hold their own jobs and keys); the `users` job (svcd holds it) | the job-to-account map: persisted in `/run/authd` (decided, S-D9, #6032), checked against INSPECT on `users` at start. Rate-limit counters: persisted beside it, or a swap resets a guesser's delay. Sessions' control channels: reconnect. An unlock typed during the gap waits for the reconnect |
 | resolvd | clean, `overlap` | `/etc/resolve.toml`, the lease's servers (re-read) | its cache, which refills |
 | netd | drops state, `stop-start`, kernel-managed today | the DHCP lease, if netd writes it to `/run/netd` | open TCP connections and sockets: clients see PEER_CLOSE and reconnect. Clean only once netd can hand its connection table to its successor, a later design |
-| prismd | drops state, `stop-start` | nothing on screen | every surface: Prism clients reconnect and redraw. **A restarted prismd starts with every session locked** (S-D8, #6031): it can't know which were unlocked, and fail-closed costs a password |
+| prismd | drops state, `stop-start` | nothing on screen | every surface: Prism clients reconnect and redraw. **Decided: a restarted prismd starts with every session locked** (S-D8, #6031): it can't know which were unlocked, and fail-closed costs a password |
 | svcd | clean, by init | its state in `/run/svcd`, and every service (§3.2) | nothing: the new svcd adopts |
 | updated | clean, `overlap` | its downloads and progress, in its state dataset | an apply in flight is refused by the old one at `Drain` and retried |
 | init, the kernel | reboot | | an unattended reboot with TPM unlock (USERS.md K7) |
@@ -409,8 +411,8 @@ system writes while it runs would fork at the clone: an account added
 after the clone is on the old side only, and lost when the new side
 becomes the system. So:
 
-**Mutable state lives in per-service state datasets, never in the system
-dataset** (S-D3, #6026). `/etc/authd` is a mount of dataset `state/authd`,
+**Decided: mutable state lives in per-service state datasets, never in
+the system dataset** (S-D3, #6026). `/etc/authd` is a mount of dataset `state/authd`,
 under the machine key; likewise `/var/lib/<svc>` for any other service
 with state. The system dataset holds what packages put there and nothing
 else, and services see it read-only. This amends USERS.md part 2b's
@@ -474,9 +476,10 @@ sha256 = "…"
 mode = "exec"
 ```
 
-The index is signed with Ed25519 (`cryptosec`). `updated`:
+The index is signed with Ed25519 (`cryptosec`) by a release key. `updated`:
 
-1. checks the signature against the release keys **before** it parses the
+1. checks the release key's chain to the root key (below) and the index's
+   signature against that release key **before** it parses the
    index past its header;
 2. refuses a `sequence` at or below the installed one, unless a downgrade
    was approved on the prompt (§9.2);
@@ -486,17 +489,24 @@ The index is signed with Ed25519 (`cryptosec`). `updated`:
 4. refuses a path outside `replaces`, a path that leaves the clone, and a
    file in a state dataset.
 
-**Keys** (S-D6, #6029):
+**Decided: a two-tier key chain from the start** (S-D6, #6029), rather
+than a single release key rotated by a package:
 
-- The release public keys are in the system dataset at
-  `/etc/keys/release/` and on the install media.
-- A key is rotated by a package, signed by the outgoing key, that adds the
-  new key and removes the old.
+- An offline Ed25519 **root** key signs the online **release** keys. A
+  package index is signed by a release key and carries that key's
+  certificate from the root.
+- The root public key ships on the install media and in the system
+  dataset at `/etc/keys/root/`. Replacing a release key needs only the
+  root, not a package signed by the outgoing key.
 - A developer who builds their own packages adds their own public key with
   `sudo`, through the trusted prompt. The prompt says that packages signed
   by that key will be trusted for this machine.
-- Open: an offline root key that signs online release keys, and a
-  revocation list. Either fits the index without changing the format.
+- A revocation list is deferred until the format carries more than one
+  key.
+- Today a local, insecure development root key exists for reference only:
+  nothing is released on it, and a reinstall is acceptable when it
+  changes. The signing tooling is #6034; production custody of the root
+  (offline, or a cloud KMS) is #6035.
 
 A package installs into a clone, so it needs Goliath's snapshots and
 clones (G3, #5622). Until G3, S2 can be built and tested against a
@@ -518,8 +528,9 @@ It applies nothing on its own.
 
 ### 11.2 Applying goes through the trusted prompt
 
-**Applying, rolling back, and any update that adds a capability to a
-manifest need a user's approval on the trusted prompt** (S-D7, #6030).
+**Decided: applying, rolling back, and any update that adds a capability
+to a manifest need a user's approval on the trusted prompt** (S-D7,
+#6030).
 There is no root, so no user is an updater by default:
 
 1. A user runs `sudo update apply`. Through ELEVATION.md's flow, the
@@ -538,13 +549,13 @@ path serves `svc restart <name>` and `svc rollback <name>`, with the
 scope set to that service.
 
 An opt-in policy for unattended security updates that add no capability
-is the alternative S-D7 records. It is off by default.
+was considered and not adopted.
 
 ## 12. Threat model
 
 | Threat | Defence | Residual |
 |---|---|---|
-| A malicious package | Ed25519 over the index, checked first; per-file hashes; writes only into a clone and only to `replaces` paths | A stolen release key, until rotation or a revocation list |
+| A malicious package | Ed25519 over the index, checked first; per-file hashes; writes only into a clone and only to `replaces` paths | A stolen release key, until the root replaces it (no revocation list yet); a stolen root key |
 | A downgrade to a build with a known hole | Rising `sequence`; a downgrade needs its own prompt | A user who approves it |
 | An update that quietly gains authority | A manifest's added capabilities are shown on the prompt; a never-grantable kind is a parse error | A user who approves without reading |
 | A service that takes another's name | SERVE per name, from its manifest; HANDOVER only svcd's | — |
@@ -558,17 +569,17 @@ Out of scope: an attacker with the kernel, init or svcd; physical access.
 
 ## 13. Decisions
 
-Each default stands unless Aaron overrules it. The open ones are
-needs-decision cards under #6009.
+Each was a needs-decision card under #6009; Aaron has decided all of
+them, and the card's `results` record the decision.
 
-| # | Question | Default | Card |
+| # | Question | Decided | Card |
 |---|---|---|---|
 | S-D1 | Is init the supervisor? | No: init starts `svcd` and restarts it; services survive svcd and are adopted | #6024 |
 | S-D2 | How services find each other | One kernel registry, with a standby and an atomic handover, gated by SERVICE per name | #6025 |
 | S-D3 | Where mutable state lives | Per-service state datasets, never the system dataset | #6026 |
 | S-D4 | Manifest format | TOML at `/etc/services/<name>.toml`, in the signed package | #6027 |
 | S-D5 | netd | Kernel-managed until a device-assign capability exists | #6028 |
-| S-D6 | Signing keys | One Ed25519 release key, rotated by a package; local keys through the prompt | #6029 |
+| S-D6 | Signing keys | Two tiers: an offline root key signs online release keys, which sign the index; root public key on the media and in `/etc/keys/root/`; local keys through the prompt; revocation deferred. Tooling #6034, root custody #6035 | #6029 |
 | S-D7 | Unattended updates | None by default: apply, rollback and capability growth need the prompt | #6030 |
 | S-D8 | A restarted prismd | Starts with every session locked | #6031 |
 | S-D9 | authd's job-to-account map | Persisted in `/run/authd`, checked against `users` at start | #6032 |
@@ -590,6 +601,7 @@ Prerequisites from other epics:
 | Narrowed NAMESPACE | U5 (#5954) | S1 manifests' `namespace` kind |
 | Snapshots and clones | Goliath G3 (#5622) | S2's clone, S3 |
 | The trusted prompt and `sudo` | ELEVATION.md (#5896), B1-B5 | S4 |
+| Key and signing tooling (root, release, index) | #6034 | S2 |
 | Device assign | none yet (S-D5) | netd under svcd |
 
 The stages:
@@ -597,6 +609,6 @@ The stages:
 | Stage | What | Card |
 |---|---|---|
 | S1 | svcd: manifests, start order, the control channel, health, restart on crash, adoption; init starts and restarts it; resolvd's own loop removed; the kernel service registry (§6) with `ServiceServe` and `ServiceConnect`; resolvd onto it | #6011 |
-| S2 | The package index, Ed25519 verification, writing into a clone (a directory until G3), the DATASET capability | #6012 |
+| S2 | The package index, Ed25519 verification of the root-to-release chain, writing into a clone (a directory until G3), the DATASET capability | #6012 |
 | S3 | The swap: standby, `ServiceHandover`, `Activate`/`Drain`, the watch window and rollback; `ServiceConn` in ritzlib; authd's persisted map and request ids. Gate: authd swapped while a session stays logged in, then rolled back | #6013 |
 | S4 | `updated`, the `update` CLI, `svcd.admin`, the prompt's package and capability view; boot-dataset confirmation (§9.3) | #6014 |
