@@ -190,10 +190,13 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
+# The splash ships pre-decoded, as the image build writes it.
+python3 "$INDIUM_DIR/tools/prism_art.py" xrgb "$INDIUM_DIR/assets/indium.png" "$WORK/indium.xrgb" \
+    || { echo "FAIL: the splash art did not convert"; exit 1; }
 python3 "$PROJECTS_DIR/harland/tools/mkinitramfs.py" \
     --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --file "$PROJECTS_DIR/doom/test/fixtures/e1m1.wad:/share/doom/e1m1.wad" \
-    --file "$INDIUM_DIR/assets/indium.png:/usr/share/indium/indium.png" \
+    --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \
     --file "$INDIUM_DIR/assets/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png" \
     --output "$WORK/initramfs.tar" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }

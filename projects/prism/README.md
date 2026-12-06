@@ -48,7 +48,9 @@ projects/prism/build/debug/hello_gfx.elf
 it directly, and `mode=prism` falls back to it while the split pair is not in
 the image. It maps
 the GOP framebuffer (`src/backend/`), paints the Indium splash art and a
-one-field login from `/usr/share/indium` (PNG, decoded with `imaging`),
+one-field login from `/usr/share/indium` (the splash pre-decoded as
+`indium.xrgb`, which the image build writes from its PNG; the wallpaper a
+PNG, decoded with `imaging`),
 then runs one interactive `/bin/rzsh` on a pseudo-terminal over the
 wallpaper (`src/session/`, `src/boot.ritz`). The console's stdin is raw, so every key goes to the pty
 master as it arrives and the shell's line editor echoes it through the pty;
