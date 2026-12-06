@@ -1,0 +1,196 @@
+# avi_index: an AVI's packet table, from its idx1 index or, without one, by
+# walking the chunk headers of its movi list. Neither reads a payload.
+#
+# A movi chunk's id is the stream number in two decimal digits and a
+# two-letter type: `00dc` (compressed video), `00db`, `01wb` (audio). `pc`
+# (a palette change) is not a packet. idx1 holds 16-byte entries (id,
+# flags, offset, size) whose offsets count from the `movi` code or, in some
+# writers' files, from the start of the file; the first entry tells which.
+#
+# A packet's pts counts its stream's ticks from the strh start: one per
+# chunk, or, when the stream has a sample size, one per sample_size bytes.
+import ritzlib.endian { endian_read_u32_le }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+
+import media.avi_types { AviError, Packet, Stream, chunk_at, list_is }
+import media.riff { Chunk, FourCC, fourcc }
+import media.source { ByteSource }
+
+# The most packets a table holds: about 4.5 hours of 30 fps video with audio
+# in 40 MiB of table.
+pub const MAX_PACKETS: i64 = 1048576
+
+const AVIIF_KEYFRAME: u32 = 0x10
+const IDX1_ENTRY_LEN: i64 = 16
+const IDX1_BATCH: i64 = 256             # entries read at a time
+const CHUNK_HEADER_LEN: i64 = 8
+const FOURCC_LEN: i64 = 4
+
+# The packets found so far, and each stream's next tick.
+struct TableBuilder
+    packets: Vec<Packet>
+    ticks: Vec<i64>             # one per stream
+    sample_sizes: Vec<i64>      # one per stream
+
+fn table_builder(streams: @Vec<Stream>) -> Result<TableBuilder, AviError>
+    var b = TableBuilder {
+        packets: vec_new<Packet>(),
+        ticks: vec_new<i64>(),
+        sample_sizes: vec_new<i64>()
+    }
+    for i in 0..streams.len()
+        if not b.ticks.push(streams[i].start) or not b.sample_sizes.push(streams[i].sample_size)
+            return Err(AviError.OutOfMemory)
+    Ok(b)
+
+impl TableBuilder
+    # Append the chunk `id` with payload `offset` and `size` as a packet, its
+    # keyframe flag from idx1's `flags`. Ok without adding one when `id` is
+    # not a packet; Err(UnknownStream) for a stream the header lacks.
+    fn add(
+        self: @&TableBuilder, id: FourCC, flags: u32, offset: i64, size: i64
+    ) -> Result<(), AviError>
+        let stream: i64 = match packet_stream(id)
+            Some(n) => n
+            None => return Ok(())
+        if stream >= self.ticks.len()
+            return Err(AviError.UnknownStream(stream))
+        if self.packets.len() >= MAX_PACKETS
+            return Err(AviError.TooManyPackets)
+        let pts: i64 = self.ticks[stream]
+        let sample_size: i64 = self.sample_sizes[stream]
+        # pts never overflows: the ticks added are bounded by the bytes in the source
+        self.ticks[stream] = pts + (if sample_size > 0 then size / sample_size else 1)
+        let keyframe: bool = (flags & AVIIF_KEYFRAME) != 0
+        let p = Packet { stream: stream, keyframe: keyframe, pts: pts, offset: offset, size: size }
+        if not self.packets.push(p)
+            return Err(AviError.OutOfMemory)
+        Ok(())
+
+    # Append idx1 entry `n`, the 16 bytes `entry`, whose offset counts from
+    # `base`. Err(BadIndex(n)) when its chunk does not lie inside `movi`.
+    fn add_entry(
+        self: @&TableBuilder, entry: [u8], n: i64, base: i64, movi: @Chunk
+    ) -> Result<(), AviError>
+        let id = FourCC { code: endian_read_u32_le(entry, 0) }
+        let at: i64 = base + (endian_read_u32_le(entry, 8) as i64)
+        let size: i64 = endian_read_u32_le(entry, 12) as i64
+        if packet_stream(id).is_some()
+            if at < movi.children_at() or at > movi.data_end() - CHUNK_HEADER_LEN
+                return Err(AviError.BadIndex(n))
+            if size > movi.data_end() - at - CHUNK_HEADER_LEN
+                return Err(AviError.BadIndex(n))
+        self.add(id, endian_read_u32_le(entry, 4), at + CHUNK_HEADER_LEN, size)
+
+
+# The stream number of a chunk id, or None for a chunk that is not a
+# packet: an id without two leading digits (ix00, JUNK) or a palette change.
+fn packet_stream(id: FourCC) -> Option<i64>
+    let tens: u8 = id.byte(0)
+    let ones: u8 = id.byte(1)
+    if tens < '0' or tens > '9' or ones < '0' or ones > '9'
+        return None
+    if id.byte(2) == 'p' and id.byte(3) == 'c'
+        return None
+    Some(((tens - '0') as i64) * 10 + ((ones - '0') as i64))
+
+
+# ============================================================================
+# idx1
+# ============================================================================
+
+# True when the chunk header at `at` lies inside `movi` and carries `id`.
+fn chunk_matches<S: ByteSource>(src: @&S, at: i64, movi: @Chunk, id: FourCC) -> bool
+    if at < movi.children_at() or at > movi.data_end() - CHUNK_HEADER_LEN
+        return false
+    match chunk_at(src, at, movi.data_end())
+        Ok(c) => c.id.eq(id)
+        Err(_) => false                 # a header that lies is no match: the entry is refused
+
+# The offset idx1's offsets count from: the `movi` code, or the start of the
+# file. Err(BadIndex(n)) when the first packet entry, n, fits neither.
+fn index_base<S: ByteSource>(src: @&S, idx1: @Chunk, movi: @Chunk) -> Result<i64, AviError>
+    let movi_code_at: i64 = movi.data_at()
+    var entry: [16]u8 = [0; 16]
+    for n in 0..(idx1.size / IDX1_ENTRY_LEN)
+        match src.read_at(idx1.data_at() + n * IDX1_ENTRY_LEN, @entry)
+            Ok(_) => pass
+            Err(e) => return Err(AviError.Io(e))
+        let id = FourCC { code: endian_read_u32_le(@entry, 0) }
+        if packet_stream(id).is_some()
+            let offset: i64 = endian_read_u32_le(@entry, 8) as i64
+            if chunk_matches(src, movi_code_at + offset, movi, id)
+                return Ok(movi_code_at)
+            if chunk_matches(src, offset, movi, id)
+                return Ok(0)
+            return Err(AviError.BadIndex(n))
+    Ok(movi_code_at)
+
+
+# The packets idx1 lists, in its order. Err(BadIndex(n)) for entry n when it
+# points outside movi, or for the entry count when the size is not whole
+# entries; Err(UnknownStream) for an entry of a stream the header lacks.
+pub fn packets_from_idx1<S: ByteSource>(
+    src: @&S, idx1: @Chunk, movi: @Chunk, streams: @Vec<Stream>
+) -> Result<Vec<Packet>, AviError>
+    let count: i64 = idx1.size / IDX1_ENTRY_LEN
+    if idx1.size != count * IDX1_ENTRY_LEN
+        return Err(AviError.BadIndex(count))
+    if count > MAX_PACKETS
+        return Err(AviError.TooManyPackets)
+    let base: i64 = index_base(src, idx1, movi)?
+    var table: TableBuilder = table_builder(streams)?
+    var batch: [4096]u8 = [0; 4096]          # IDX1_BATCH entries
+    let batch_bytes: Span<u8> = @batch
+    var n: i64 = 0
+    while n < count
+        let in_batch: i64 = if count - n < IDX1_BATCH then count - n else IDX1_BATCH
+        let bytes: Span<u8> = batch_bytes.slice(0, in_batch * IDX1_ENTRY_LEN)
+        match src.read_at(idx1.data_at() + n * IDX1_ENTRY_LEN, bytes)
+            Ok(_) => pass
+            Err(e) => return Err(AviError.Io(e))
+        for k in 0..in_batch
+            let entry: Span<u8> = bytes.slice(k * IDX1_ENTRY_LEN, (k + 1) * IDX1_ENTRY_LEN)
+            table.add_entry(entry, n + k, base, movi)?
+        n += in_batch
+    Ok(table.packets)
+
+
+# ============================================================================
+# Walking movi
+# ============================================================================
+
+# Without an index there is no flag to read, so every chunk is a keyframe.
+const SCANNED_FLAGS: u32 = AVIIF_KEYFRAME
+
+# Add the packets in `LIST rec ` group `rec` to `table`. Groups do not nest:
+# a list inside one is skipped.
+fn scan_rec<S: ByteSource>(src: @&S, table: @&TableBuilder, rec: @Chunk) -> Result<(), AviError>
+    var at: i64 = rec.children_at()
+    while at < rec.data_end()
+        let c: Chunk = chunk_at(src, at, rec.data_end())?
+        if not c.is_list()
+            table.add(c.id, SCANNED_FLAGS, c.data_at(), c.size)?
+        at = c.next_at(rec.data_end())
+    Ok(())
+
+
+# The packets in `movi`, in file order, from its chunk headers alone, going
+# into `LIST rec ` groups. Err(UnknownStream) for a chunk of a stream the
+# header lacks; a chunk's error as it is.
+pub fn packets_from_movi<S: ByteSource>(
+    src: @&S, movi: @Chunk, streams: @Vec<Stream>
+) -> Result<Vec<Packet>, AviError>
+    var table: TableBuilder = table_builder(streams)?
+    var at: i64 = movi.children_at()
+    while at < movi.data_end()
+        let c: Chunk = chunk_at(src, at, movi.data_end())?
+        if list_is(src, @c, fourcc("rec "))?
+            scan_rec(src, @&table, @c)?
+        else if not c.is_list()
+            table.add(c.id, SCANNED_FLAGS, c.data_at(), c.size)?
+        at = c.next_at(movi.data_end())
+    Ok(table.packets)

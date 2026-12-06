@@ -1,0 +1,172 @@
+# avi: an AVI (RIFF `AVI `) file's streams and packet table.
+#
+#     RIFF AVI
+#         LIST hdrl       the main header and one strl per stream (avi_header)
+#         LIST movi       the packets, as chunks 00dc, 01wb, ... (avi_index)
+#         idx1            the index: each packet's offset, size and keyframe flag
+#
+# `avi_open` reads the headers and builds the packet table from idx1, or by
+# walking movi's chunk headers when there is none; payloads stay in the
+# source until `read_packet` asks for one. Every size is checked against
+# the chunk that holds it, and the file against the source's size.
+#
+# OpenDML files are read while their data fits the first RIFF (an `indx` or
+# `odml` list is skipped); one that goes on in a `RIFF AVIX` part, as files
+# past 1 GiB do, is refused with OpenDml.
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+
+pub import media.avi_types {
+    AudioFormat, AviError, MainHeader, Packet, Stream, StreamKind, VideoFormat
+}
+import media.avi_types { chunk_at, fourcc_is, list_type_of }
+import media.avi_header { Hdrl, read_hdrl }
+import media.avi_index { packets_from_idx1, packets_from_movi }
+import media.riff { Chunk, fourcc }
+import media.source { ByteSource }
+
+const RIFF_HEADER_LEN: i64 = 12         # RIFF, size, form
+const RIFF_FORM_AT: i64 = 8
+
+# An opened AVI: its headers and where each packet is. It does not hold the
+# source; read payloads from the same source with `read_packet`.
+pub struct Avi
+    header: MainHeader
+    streams: Vec<Stream>
+    packets: Vec<Packet>        # in file order
+    indexed: bool               # the table came from idx1, with keyframe flags
+
+impl Avi
+    # The number of streams the header declares.
+    pub fn stream_count(self: @Avi) -> i64
+        self.streams.len()
+
+    # Stream `n`, or None when there is no such stream.
+    pub fn stream(self: @Avi, n: i64) -> Option<Stream>
+        if n < 0 or n >= self.streams.len()
+            return None
+        Some(self.streams[n])
+
+    # The number of packets in the table.
+    pub fn packet_count(self: @Avi) -> i64
+        self.packets.len()
+
+    # Packet `i` in file order, or None past the last.
+    pub fn packet(self: @Avi, i: i64) -> Option<Packet>
+        if i < 0 or i >= self.packets.len()
+            return None
+        Some(self.packets[i])
+
+    # The number of the packet to resume `stream` from for `time_us`: its
+    # last keyframe at or before that time, or its first keyframe when the
+    # time is before it. None when the stream does not exist or has no
+    # keyframe.
+    pub fn seek(self: @Avi, stream: i64, time_us: i64) -> Option<i64>
+        let s: Stream = self.stream(stream)?
+        var found: Option<i64> = None
+        for i in 0..self.packets.len()
+            let p: Packet = self.packets[i]
+            if p.stream != stream or not p.keyframe
+                continue
+            let at_or_before: bool = match s.time_us(p.pts)
+                Some(t) => t <= time_us
+                None => false               # later than any time an i64 can ask for
+            if not at_or_before
+                return Some(found.unwrap_or(i))
+            found = Some(i)
+        found
+
+
+# The RIFF chunk at the start of `src`. Err(NotRiff) without one,
+# Err(Truncated(0)) when its size runs past the end of the source,
+# Err(NotAvi) for another form.
+fn read_riff<S: ByteSource>(src: @&S) -> Result<Chunk, AviError>
+    if src.size() < RIFF_HEADER_LEN or not fourcc_is(src, 0, fourcc("RIFF"))?
+        return Err(AviError.NotRiff)
+    let riff: Chunk = match chunk_at(src, 0, src.size())
+        Ok(c) => c
+        Err(e) =>
+            match e
+                AviError.Oversized(_) => return Err(AviError.Truncated(0))
+                _ => return Err(e)
+    let form = list_type_of(src, @riff)?
+    if not form.eq(fourcc("AVI "))
+        return Err(AviError.NotAvi(form))
+    Ok(riff)
+
+
+# True when an OpenDML `RIFF AVIX` header starts at `at`.
+fn is_avix_part<S: ByteSource>(src: @&S, at: i64) -> Result<bool, AviError>
+    let riff: bool = fourcc_is(src, at, fourcc("RIFF"))?
+    let avix: bool = fourcc_is(src, at + RIFF_FORM_AT, fourcc("AVIX"))?
+    Ok(riff and avix)
+
+
+# What follows the RIFF: nothing (or its pad byte), else Err(OpenDml) for
+# an OpenDML `RIFF AVIX` part and Err(TrailingData) for anything else.
+fn check_after<S: ByteSource>(src: @&S, riff: @Chunk) -> Result<(), AviError>
+    let after: i64 = riff.next_at(src.size())
+    if after >= src.size()
+        return Ok(())
+    if src.size() - after >= RIFF_HEADER_LEN and is_avix_part(src, after)?
+        return Err(AviError.OpenDml)
+    Err(AviError.TrailingData(after))
+
+
+# The AVI in `src`: its headers and packet table, read without reading a
+# payload. Err names the first thing refused: NotRiff, NotAvi, Truncated,
+# Oversized, Missing, ShortChunk, BadRate, TooManyStreams, TooManyPackets,
+# UnknownStream, BadIndex, OpenDml, TrailingData, or Io from the source.
+pub fn avi_open<S: ByteSource>(src: @&S) -> Result<Avi, AviError>
+    let riff: Chunk = read_riff(src)?
+    check_after(src, @riff)?
+    var hdrl: Option<Hdrl> = None
+    var movi: Option<Chunk> = None
+    var idx1: Option<Chunk> = None
+    var at: i64 = riff.children_at()
+    while at < riff.data_end()
+        let c: Chunk = chunk_at(src, at, riff.data_end())?
+        if c.is_list()
+            let kind = list_type_of(src, @c)?
+            if kind.eq(fourcc("hdrl")) and hdrl.is_none()
+                hdrl = Some(read_hdrl(src, @c)?)
+            else if kind.eq(fourcc("movi")) and movi.is_none()
+                movi = Some(c)
+        else if c.id.eq(fourcc("idx1")) and idx1.is_none()
+            idx1 = Some(c)
+        at = c.next_at(riff.data_end())
+    let headers: Hdrl = match hdrl
+        Some(h) => h
+        None => return Err(AviError.Missing(fourcc("hdrl")))
+    let movi_list: Chunk = match movi
+        Some(m) => m
+        None => return Err(AviError.Missing(fourcc("movi")))
+    match idx1
+        Some(index) =>
+            if index.size > 0
+                let packets: Vec<Packet> = packets_from_idx1(
+                    src, @index, @movi_list, @headers.streams
+                )?
+                return Ok(Avi {
+                    header: headers.header, streams: headers.streams, packets: packets,
+                    indexed: true
+                })
+        None => pass
+    let scanned: Vec<Packet> = packets_from_movi(src, @movi_list, @headers.streams)?
+    Ok(Avi { header: headers.header, streams: headers.streams, packets: scanned, indexed: false })
+
+
+# Packet `packet`'s payload, read from `src` into the front of `buf`: a view
+# of those bytes. Err(BufferTooSmall(size)) when `buf` cannot hold it;
+# Err(Io) when the read fails.
+pub fn read_packet<S: ByteSource>(
+    src: @&S, packet: @Packet, buf: Span<u8>
+) -> Result<[u8], AviError>
+    if packet.size > buf.len
+        return Err(AviError.BufferTooSmall(packet.size))
+    let data: Span<u8> = buf.slice(0, packet.size)
+    match src.read_at(packet.offset, data)
+        Ok(_) => Ok(data)
+        Err(e) => Err(AviError.Io(e))

@@ -1,0 +1,190 @@
+# test/test_avi_parts.ritz - the steps avi_open is made of, each on
+# tiny.avi: the chunk readers with AviError, the hdrl reader, both ways of
+# building the packet table, and the error's words.
+
+import ritzlib.errno { errno_from_raw }
+import ritzlib.gvec { Vec }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+
+import media.avi { AviError, Packet }
+import media.avi_header { Hdrl, read_hdrl }
+import media.avi_index { packets_from_idx1, packets_from_movi }
+import media.avi_types { avi_error_of, chunk_at, fourcc_at, fourcc_is, list_is, list_type_of }
+import media.riff { Chunk, RiffError, fourcc }
+import media.avi { avi_open }
+import media.source { ByteSource, MemSource, SourceError }
+import test.support.fixture { fixture }
+
+# tiny.avi's layout: RIFF AVI holding LIST hdrl, LIST movi and idx1.
+const HDRL_AT: i64 = 12
+const EIO: i32 = -5
+
+# A source whose reads past `fail_from` fail with EIO, as a failing disk does.
+struct FailingSource
+    inner: MemSource
+    fail_from: i64
+
+impl ByteSource for FailingSource
+    fn size(self: @FailingSource) -> i64
+        self.inner.size()
+
+    fn read_at(self: @&FailingSource, offset: i64, buf: Span<u8>) -> Result<(), SourceError>
+        if offset + buf.len > self.fail_from
+            return Err(SourceError.Io(errno_from_raw(EIO)))
+        self.inner.read_at(offset, buf)
+
+
+# The chunk at `at` inside `end`. Fails the calling test on Err.
+[[test_helper]]
+fn chunk_in(src: @&MemSource, at: i64, end: i64) -> Chunk
+    match chunk_at(src, at, end)
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the chunk reads"
+            Chunk { id: fourcc("none"), at: -1, size: 0 }
+
+
+[[test]]
+fn test_avi_chunk_readers_name_lists_and_codes() -> i32
+    let bytes: String = fixture("tiny.avi")
+    var src = MemSource.new(bytes.as_view().as_bytes())
+    let riff: Chunk = chunk_in(@&src, 0, bytes.len())
+    let hdrl: Chunk = chunk_in(@&src, HDRL_AT, riff.data_end())
+    match list_type_of(@&src, @hdrl)
+        Ok(t) =>
+            assert t.eq(fourcc("hdrl")), "the first list is hdrl"
+        Err(_) =>
+            assert false, "the type reads"
+    match fourcc_at(@&src, 8)
+        Ok(form) =>
+            assert form.eq(fourcc("AVI ")), "the RIFF form"
+        Err(_) =>
+            assert false, "the form reads"
+    match fourcc_is(@&src, 0, fourcc("RIFF"))
+        Ok(yes) =>
+            assert yes, "RIFF at 0"
+        Err(_) =>
+            assert false, "the code reads"
+    match list_is(@&src, @hdrl, fourcc("movi"))
+        Ok(yes) =>
+            assert not yes, "hdrl is not movi"
+        Err(_) =>
+            assert false, "the type reads"
+    let avih: Chunk = chunk_in(@&src, hdrl.children_at(), hdrl.data_end())
+    match list_is(@&src, @avih, fourcc("avih"))
+        Ok(yes) =>
+            assert not yes, "avih is not a list at all"
+        Err(_) =>
+            assert false, "a non-list needs no read"
+    match chunk_at(@&src, HDRL_AT, HDRL_AT + 20)
+        Ok(_) =>
+            assert false, "hdrl does not fit 20 bytes"
+        Err(e) =>
+            match e
+                AviError.Oversized(at) =>
+                    assert at == HDRL_AT, "the chunk that does not fit"
+                _ =>
+                    assert false, "Oversized"
+    0
+
+
+[[test]]
+fn test_avi_error_of_maps_each_riff_error() -> i32
+    match avi_error_of(RiffError.Short(fourcc("LIST")))
+        AviError.ShortChunk(id) =>
+            assert id.eq(fourcc("LIST")), "the chunk's id"
+        _ =>
+            assert false, "ShortChunk"
+    match avi_error_of(RiffError.Oversized(40))
+        AviError.Oversized(at) =>
+            assert at == 40, "the offset"
+        _ =>
+            assert false, "Oversized"
+    match avi_error_of(RiffError.Io(SourceError.OutOfRange(7)))
+        AviError.Io(_) => pass
+        _ =>
+            assert false, "Io"
+    0
+
+
+[[test]]
+fn test_read_hdrl_reads_the_main_header_and_streams() -> i32
+    let bytes: String = fixture("tiny.avi")
+    var src = MemSource.new(bytes.as_view().as_bytes())
+    let riff: Chunk = chunk_in(@&src, 0, bytes.len())
+    let hdrl: Chunk = chunk_in(@&src, HDRL_AT, riff.data_end())
+    match read_hdrl(@&src, @hdrl)
+        Ok(h) =>
+            assert h.header.micros_per_frame == 100000, "10 fps"
+            assert h.header.total_frames == 3, "three frames"
+            assert h.streams.len() == 2, "video and audio"
+            assert h.streams[1].sample_size == 2, "s16 mono: two bytes a tick"
+        Err(_) =>
+            assert false, "the hdrl reads"
+    0
+
+
+[[test]]
+fn test_packet_tables_from_idx1_and_from_movi_agree() -> i32
+    let bytes: String = fixture("tiny.avi")
+    var src = MemSource.new(bytes.as_view().as_bytes())
+    let riff: Chunk = chunk_in(@&src, 0, bytes.len())
+    let hdrl: Chunk = chunk_in(@&src, HDRL_AT, riff.data_end())
+    let movi: Chunk = chunk_in(@&src, hdrl.next_at(riff.data_end()), riff.data_end())
+    let idx1: Chunk = chunk_in(@&src, movi.next_at(riff.data_end()), riff.data_end())
+    assert idx1.id.eq(fourcc("idx1")), "idx1 after movi"
+    let headers: Hdrl = match read_hdrl(@&src, @hdrl)
+        Ok(h) => h
+        Err(_) =>
+            assert false, "the hdrl reads"
+            return 1
+    let indexed: Vec<Packet> = match packets_from_idx1(@&src, @idx1, @movi, @headers.streams)
+        Ok(p) => p
+        Err(_) =>
+            assert false, "idx1 reads"
+            return 1
+    let scanned: Vec<Packet> = match packets_from_movi(@&src, @movi, @headers.streams)
+        Ok(p) => p
+        Err(_) =>
+            assert false, "movi walks"
+            return 1
+    assert indexed.len() == 6, "six entries"
+    assert scanned.len() == 6, "six chunks"
+    for i in 0..6
+        assert indexed[i].offset == scanned[i].offset, "the same payload"
+        assert indexed[i].size == scanned[i].size, "the same size"
+        assert indexed[i].pts == scanned[i].pts, "the same tick"
+    assert indexed[5].pts == 8, "the third audio chunk starts at sample 8"
+    0
+
+
+[[test]]
+fn test_avi_error_describe_names_the_failure() -> i32
+    assert AviError.NotAvi(fourcc("WAVE")).describe().eq("a RIFF WAVE file, not AVI"), "NotAvi"
+    assert AviError.Missing(fourcc("movi")).describe().eq("no movi chunk"), "Missing"
+    let oversized: String = AviError.Oversized(40).describe()
+    assert oversized.eq("chunk at 40 is larger than its parent"), "Oversized"
+    assert AviError.BadIndex(2).describe().eq("idx1 entry 2 points outside movi"), "BadIndex"
+    0
+
+
+[[test]]
+fn test_avi_open_passes_on_a_read_error() -> i32
+    let bytes: String = fixture("tiny.avi")
+    var src = FailingSource { inner: MemSource.new(bytes.as_view().as_bytes()), fail_from: 100 }
+    match avi_open(@&src)
+        Ok(_) =>
+            assert false, "a failing read fails the open"
+        Err(e) =>
+            match e
+                AviError.Io(io) =>
+                    match io
+                        SourceError.Io(errno) =>
+                            assert errno.name().eq("EIO"), "the source's errno"
+                        SourceError.OutOfRange(_) =>
+                            assert false, "the source's error, as it is"
+                _ =>
+                    assert false, "Io"
+    0
