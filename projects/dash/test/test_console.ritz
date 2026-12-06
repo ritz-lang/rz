@@ -1,12 +1,15 @@
 # test/test_console.ritz - the Harland snapshot and its screen.
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net_addr { Ipv4Addr }
 import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
 import driver_abi.link { NetAddr }
 
 import lib.console
 import lib.console_screen
+import lib.counters
 import lib.grid
 import lib.widgets
 
@@ -24,8 +27,8 @@ fn console_with(link: LinkState) -> ConsoleView
     view.set_memory("4096\n", "4\n")
     view.add_cpu(0, "1\n")
     view.add_cpu(1, "0\n")
-    view.add_proc("1\n", "init\n")
-    view.add_proc("2\n", "netd\n")
+    view.add_proc("1\n", "init\n", "RUNNING\n", Some("\n"))
+    view.add_proc("2\n", "netd\n", "BLOCKED\n", None)
     view.link = link
     view
 
@@ -35,10 +38,10 @@ fn crowded() -> ConsoleView
     view.set_memory("4096\n", "4\n")
     view.add_cpu(0, "1\n")
     view.add_cpu(1, "0\n")
-    view.add_proc("9\n", "initd\n")
+    view.add_proc("9\n", "initd\n", "RUNNING\n", None)
     for _ in 0..28
-        view.add_proc("4\n", "fat\n")
-    view.add_proc("1\n", "init\n")
+        view.add_proc("4\n", "fat\n", "BLOCKED\n", None)
+    view.add_proc("1\n", "init\n", "RUNNING\n", None)
     view.link = leased(true)
     view
 
@@ -81,23 +84,97 @@ fn test_cpu_rows_name_each_started_state() -> i32
     assert not seen(@frame, "%"), "no busyness percent"
     0
 
-# Each process is a pid and a name; a pid that is not a number is skipped.
+# The COMMAND column of `view`'s process table.
+fn command_col(view: @ConsoleView) -> i64
+    proc_columns(@view.procs).command_col
+
+# Each process is a pid, a state and a command; a pid that is not a number
+# is skipped.
 [[test]]
-fn test_procs_show_each_pid_and_name() -> i32
+fn test_procs_show_each_pid_state_and_command() -> i32
     var view = console_with(LinkState { up: false, mtu: 0, lease: None })
-    view.add_proc("x\n", "ghost\n")
-    view.add_proc("-4\n", "negative\n")
+    view.add_proc("x\n", "ghost\n", "RUNNING\n", None)
+    view.add_proc("-4\n", "negative\n", "RUNNING\n", None)
     assert view.procs.len() == 2, "only whole pids"
-    assert view.procs[0].name.as_view().eq("init"), "the name is trimmed"
+    assert view.procs[0].command.as_view().eq("init"), "the name is trimmed"
+    assert view.procs[1].state.as_view().eq("BLOCKED"), "the state is trimmed"
     let frame = render_console(@view, SERIAL)
-    match command_row(@frame, "init")
+    match command_row_at(@frame, command_col(@view), "init")
         None =>
             assert false, "init is its own command cell"
         Some(row) =>
-            assert frame.cell(row, 6).cp == '1' as u32, "pid 1"
-            assert frame.cell(row, 7).cp == SPACE, "the pid cell ends"
+            assert frame.cell(row, 2).cp == '1' as u32, "pid 1, right-aligned in three"
+            assert frame.cell(row, 3).cp == SPACE, "the pid cell ends"
+            assert row_has(@frame, row, "RUNNING"), "init's state"
     assert seen(@frame, "netd"), "netd is on the screen"
+    assert seen(@frame, "BLOCKED"), "netd's state"
     assert not seen(@frame, "0B"), "no resident size"
+    0
+
+# The PID column is as wide as the widest live pid, never under three
+# digits, and one space; STATE follows it and COMMAND follows STATE.
+[[test]]
+fn test_pid_column_fits_the_widest_pid() -> i32
+    var widths: [5]i64 = [3, 3, 3, 4, 5]
+    var pid: i64 = 1
+    for digits in 1..6
+        var view = ConsoleView.new()
+        view.add_proc("1\n", "init\n", "RUNNING\n", None)
+        var text = string_new()
+        text.push_i64(pid)
+        view.add_proc(text.as_view(), "sh\n", "RUNNING\n", None)
+        let cols = proc_columns(@view.procs)
+        let want = widths[digits - 1] + 1
+        assert cols.state_col == want, "STATE after the pid and a space"
+        assert cols.command_col == want + STATE_WIDTH + 1, "COMMAND after STATE and a space"
+        let frame = render_console(@view, SERIAL)
+        match command_row_at(@frame, cols.command_col, "sh")
+            None =>
+                assert false, "the shell's command cell"
+            Some(row) =>
+                let last_digit = '0' as u32 + (pid % 10) as u32
+                assert frame.cell(row, want - 2).cp == last_digit, "right-aligned"
+                assert frame.cell(row, want - 1).cp == SPACE, "a space after the pid"
+        pid = pid * 10 + 1
+    0
+
+# COMMAND is the cmdline with its NULs as spaces when there is one, else the
+# name: no file, or an empty one (a process spawned with no arguments).
+[[test]]
+fn test_command_is_the_cmdline_else_the_name() -> i32
+    var view = ConsoleView.new()
+    view.add_proc("7\n", "sleep\n", "BLOCKED\n", Some("sleep\05\n"))
+    view.add_proc("8\n", "netd\n", "RUNNING\n", Some("\n"))
+    view.add_proc("9\n", "rzsh\n", "RUNNING\n", None)
+    assert view.procs[0].command.as_view().eq("sleep 5"), "arguments, space-separated"
+    assert view.procs[1].command.as_view().eq("netd"), "an empty cmdline is the name"
+    assert view.procs[2].command.as_view().eq("rzsh"), "no cmdline is the name"
+    let frame = render_console(@view, SERIAL)
+    assert seen(@frame, "sleep 5"), "the command line is on the screen"
+    0
+
+# A command wider than the screen is cut, ending in an ellipsis in the last
+# column.
+[[test]]
+fn test_long_command_ends_in_an_ellipsis() -> i32
+    var view = ConsoleView.new()
+    var line = string_from("cc")
+    for _ in 0..40
+        line.push_str("\0-Wall")
+    view.add_proc("7\n", "cc\n", "RUNNING\n", Some(line.as_view()))
+    let frame = render_console(@view, SERIAL)
+    let cols = proc_columns(@view.procs)
+    match command_row_at(@frame, cols.command_col, "cc")
+        None =>
+            assert false, "the command's row"
+        Some(row) =>
+            let last = SERIAL.cols - 1
+            assert frame.cell(row, last).cp == ELLIPSIS, "the last column is the ellipsis"
+            assert frame.cell(row, SERIAL.cols - 2).cp != SPACE, "the command runs up to it"
+    var short = ConsoleView.new()
+    short.add_proc("7\n", "cc\n", "RUNNING\n", Some("cc\0-O2\n"))
+    let fits = render_console(@short, SERIAL)
+    assert not seen_cp(@fits, ELLIPSIS), "a command that fits is whole"
     0
 
 # A short console keeps pid 1's command, not a longer name that starts the same.
@@ -105,11 +182,11 @@ fn test_procs_show_each_pid_and_name() -> i32
 fn test_short_console_keeps_pid_1_command() -> i32
     let view = crowded()
     let frame = render_console(@view, SERIAL)
-    match command_row(@frame, "init")
+    match command_row_at(@frame, command_col(@view), "init")
         None =>
             assert false, "pid 1 command is its own cell"
         Some(row) =>
-            assert frame.cell(row, 6).cp == '1' as u32, "the pid cell is 1"
+            assert frame.cell(row, 2).cp == '1' as u32, "the pid cell is 1"
             match frame.find("10.0.0.5")
                 None =>
                     assert false, "the address is on the serial screen"
@@ -161,4 +238,91 @@ fn test_console_uses_more_than_one_color() -> i32
     let frame = render_console(@view, SERIAL)
     let ansi = frame.to_ansi()
     assert distinct_colors(ansi.as_view()) >= 2, "more than one color"
+    0
+
+# ============================================================================
+# The network block: one interface's rates, totals and drops
+# ============================================================================
+
+fn eth0(rx_bytes: i64, tx_bytes: i64, drops: i64) -> LinkCounters
+    LinkCounters {
+        name: string_from("eth0"),
+        traffic: Traffic {
+            rx_bytes: rx_bytes,
+            rx_packets: rx_bytes / 100,
+            tx_bytes: tx_bytes,
+            tx_packets: tx_bytes / 100,
+        },
+        drops: drops,
+    }
+
+# Fails the calling test unless `view` shows one interface named eth0 with
+# that receive rate, receive total and drops.
+[[test_helper]]
+fn shows_eth0(view: @ConsoleView, rx_rate: i64, rx_total: i64, drops: i64)
+    match view.net
+        None =>
+            assert false, "the network was set"
+        Some(rows) =>
+            assert rows.len() == 1, "one interface"
+            assert rows[0].name.as_view().eq("eth0"), "its name"
+            assert rows[0].rate.rx_bytes == rx_rate, "the receive rate"
+            assert rows[0].total.rx_bytes == rx_total, "the receive total"
+            assert rows[0].drops == drops, "the drops"
+
+fn links_of(link: LinkCounters) -> Vec<LinkCounters>
+    var links: Vec<LinkCounters> = vec_new<LinkCounters>()
+    links.push(link)
+    links
+
+# The rate is the interval's delta scaled to a second; the totals and the
+# drops are the newer read's.
+[[test]]
+fn test_network_rows_are_rates_and_totals() -> i32
+    var view = console_with(leased(true))
+    let prev = links_of(eth0(1000, 500, 0))
+    let next = links_of(eth0(3000, 900, 2))
+    view.set_network(@prev, @next, 500)
+    # 2000 bytes in half a second; the total is the newer read's.
+    shows_eth0(@view, 4000, 3000, 2)
+    let frame = render_console(@view, SERIAL)
+    assert seen(@frame, "eth0"), "the interface"
+    assert seen(@frame, "rx 3K/s"), "the receive rate"
+    assert seen(@frame, "tx 800B/s"), "the transmit rate"
+    assert seen(@frame, "drops 2"), "the drops"
+    assert seen(@frame, "10.0.0.5"), "the lease is still shown"
+    0
+
+# An interface the last read lacked, or a counter that went back, moves 0.
+[[test]]
+fn test_network_new_interface_has_no_rate() -> i32
+    var view = ConsoleView.new()
+    let none: Vec<LinkCounters> = vec_new<LinkCounters>()
+    let next = links_of(eth0(3000, 900, 0))
+    view.set_network(@none, @next, 800)
+    shows_eth0(@view, 0, 3000, 0)
+    let reset = links_of(eth0(10, 10, 0))
+    view.set_network(@next, @reset, 800)
+    shows_eth0(@view, 0, 10, 0)
+    0
+
+# No /sys/net (netd is not running) says so; it is not an error.
+[[test]]
+fn test_missing_network_says_no_network() -> i32
+    let view = console_with(LinkState { up: false, mtu: 0, lease: None })
+    let frame = render_console(@view, SERIAL)
+    assert seen(@frame, "no network"), "says so"
+    assert not seen(@frame, "rx "), "no traffic line"
+    0
+
+# Counts per second: an interval's count scaled by its length, 0 for an
+# interval of no time, and saturating rather than overflowing.
+[[test]]
+fn test_per_second_scales_by_the_interval() -> i32
+    assert per_second(2000, 500) == 4000, "half a second"
+    assert per_second(800, 800) == 1000, "the refresh interval"
+    assert per_second(7, 3000) == 2, "rounded down"
+    assert per_second(100, 0) == 0, "no time"
+    assert per_second(-5, 100) == 0, "a negative count"
+    assert per_second(9223372036854775807, 1) == 9223372036854775807, "saturates"
     0

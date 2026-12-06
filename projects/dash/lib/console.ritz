@@ -3,7 +3,7 @@
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net_addr { Ipv4Addr }
 import ritzlib.option { Option }
-import ritzlib.string { String, string_from }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
 import driver_abi.link { NetAddr }
@@ -19,10 +19,28 @@ pub struct CpuState
     index: i64
     started: bool
 
-# A process the console lists. Owns its name.
+# The STATE column's width: its longest word, RUNNING or BLOCKED.
+pub const STATE_WIDTH: i64 = 7
+
+# The PID column is never narrower than its heading.
+const PID_MIN_DIGITS: i64 = 3
+
+# The byte /sys/proc/<pid>/cmdline separates arguments with.
+const ARG_SEPARATOR: u8 = 0
+
+# A process the console lists: its pid, its state word and the command it
+# runs. Owns its text.
 pub struct ConsoleProc
     pid: i64
-    name: String
+    state: String
+    command: String
+
+# Where the process table's columns start. PID is right-aligned in the
+# `pid_digits` cells before `state_col`'s space.
+pub struct ProcColumns
+    pid_digits: i64
+    state_col: i64
+    command_col: i64
 
 impl HasPid for ConsoleProc
     fn pid(self: @ConsoleProc) -> i64
@@ -35,13 +53,24 @@ pub struct LinkState
     mtu: i64
     lease: Option<Ipv4Addr>
 
-# Memory in bytes, one row per CPU and per process, and the link.
+# One interface as the network block shows it: per-second rates over the
+# last interval, lifetime totals and drops.
+pub struct NetRow
+    name: String
+    rate: Traffic
+    total: Traffic
+    drops: i64
+
+# Memory in bytes, one row per CPU and per process, the link, and each
+# interface /sys/net lists: None while there is no /sys/net (netd is not
+# running).
 pub struct ConsoleView
     mem_used_bytes: i64
     mem_total_bytes: i64
     cpus: Vec<CpuState>
     procs: Vec<ConsoleProc>
     link: LinkState
+    net: Option<Vec<NetRow>>
 
 impl ConsoleView
     # No memory, CPUs or processes, and a link that is down with no lease.
@@ -52,6 +81,7 @@ impl ConsoleView
             cpus: vec_new<CpuState>(),
             procs: vec_new<ConsoleProc>(),
             link: LinkState { up: false, mtu: 0, lease: None },
+            net: None,
         }
 
     # Memory from the `/sys/mem` texts: `free_bytes`, and `total_pages`
@@ -66,14 +96,88 @@ impl ConsoleView
     pub fn add_cpu(self: @&ConsoleView, index: i64, started: StrView)
         self.cpus.push(CpuState { index: index, started: started.trim().eq("1") })
 
-    # One process from its `pid` and `name` file texts. A pid that is not a
+    # One process from its `pid`, `name`, `state` and `cmdline` file texts;
+    # `cmdline` is None when there is no such file. A pid that is not a
     # whole number is skipped.
-    pub fn add_proc(self: @&ConsoleView, pid: StrView, name: StrView)
+    pub fn add_proc(
+        self: @&ConsoleView, pid: StrView, name: StrView, state: StrView, cmdline: Option<StrView>
+    )
         match pid.trim().parse_i64()
             Some(n) =>
                 if n >= 0
-                    self.procs.push(ConsoleProc { pid: n, name: string_from(name.trim()) })
+                    self.procs.push(ConsoleProc {
+                        pid: n,
+                        state: string_from(state.trim()),
+                        command: command_text(name, cmdline),
+                    })
             None => pass
+
+    # The network block from two reads of /sys/net `ms` milliseconds apart:
+    # each of `next`'s interfaces with its rate since `prev` and its totals.
+    # An interface `prev` lacks, or a counter that went back, has rate 0.
+    pub fn set_network(
+        self: @&ConsoleView, prev: @Vec<LinkCounters>, next: @Vec<LinkCounters>, ms: i64
+    )
+        var rows: Vec<NetRow> = vec_new<NetRow>()
+        for i in 0..next.len()
+            let link = @next[i]
+            let moved = match find_link(prev, link.name.as_view())
+                Some(at) => link.traffic.since(@prev[at].traffic)
+                None => Traffic.zero()
+            rows.push(NetRow {
+                name: string_from(link.name.as_view()),
+                rate: moved.per_second(ms),
+                total: link.traffic,
+                drops: link.drops,
+            })
+        self.net = Some(rows)
+
+# The process table's columns for `procs`: PID as wide as the widest pid
+# (at least PID_MIN_DIGITS) and a space, then STATE and a space, then
+# COMMAND.
+pub fn proc_columns(procs: @Vec<ConsoleProc>) -> ProcColumns
+    var digits = PID_MIN_DIGITS
+    for i in 0..procs.len()
+        let d = decimal_digits(procs[i].pid)
+        if d > digits
+            digits = d
+    let state_col = digits + 1
+    let command_col = state_col + STATE_WIDTH + 1
+    ProcColumns { pid_digits: digits, state_col: state_col, command_col: command_col }
+
+# Digits in `n`'s decimal form; 1 for 0.
+fn decimal_digits(n: i64) -> i64
+    var d: i64 = 1
+    var rest = n / 10
+    while rest > 0
+        d += 1
+        rest = rest / 10
+    d
+
+# What COMMAND shows: the cmdline's arguments joined by spaces, or the name
+# when there is no cmdline or it is empty.
+fn command_text(name: StrView, cmdline: Option<StrView>) -> String
+    let args = match cmdline
+        Some(text) => without_newline(text)
+        None => ""
+    if args.len == 0
+        return string_from(name.trim())
+    var command = string_new()
+    for b in args
+        command.push(if b == ARG_SEPARATOR then ' ' else b)
+    command
+
+# `text` without the one newline that ends a /sys value.
+fn without_newline(text: StrView) -> StrView
+    if text.ends_with("\n")
+        return text.take(text.len - 1)
+    text
+
+fn find_link(links: @Vec<LinkCounters>, name: StrView) -> Option<i64>
+    for i in 0..links.len()
+        if links[i].name.as_view().eq(name)
+            return Some(i)
+    None
 
 # The leased address in a NetAddr record, or None while it is not held.
 pub fn lease_of(record: @NetAddr) -> Option<Ipv4Addr>
@@ -82,7 +186,7 @@ pub fn lease_of(record: @NetAddr) -> Option<Ipv4Addr>
     Some(Ipv4Addr.from_octets(record.address))
 
 # The decimal in a `/sys` file, or 0 when it is blank, negative, or not a number.
-fn file_number(text: StrView) -> i64
+pub fn file_number(text: StrView) -> i64
     match text.trim().parse_i64()
         Some(n) => if n < 0 then 0 else n
         None => 0
