@@ -821,12 +821,13 @@ def unit_plan(pkg_dir: Path, config: dict, plan_path: Path, *,
 
 
 def unit_file(run_dir: Path, tfile: Path, result_path: Path,
-              compiler: str = "ritz0", use_cache: bool = True) -> int:
+              compiler: str = "ritz0", use_cache: bool = True,
+              update_snapshots: bool = False) -> int:
     """Run one test file with cwd `run_dir` (test_run_dir); write its
     run_test_file outcome as JSON."""
     import json
     outcome = run_test_file(tfile, run_dir, test_env_for_files(use_cache),
-                            per_file_timeout(), compiler)
+                            per_file_timeout(), compiler, update_snapshots)
     result_path.write_text(json.dumps(outcome))
     return 0 if outcome["status"] == "pass" else 1
 
