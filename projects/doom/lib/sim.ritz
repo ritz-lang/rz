@@ -6,12 +6,12 @@ import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 
 import lib.input { Command }
+import lib.motion { Momentum }
 import lib.rng { rng_at }
 import lib.trig { cos_bam, sin_bam }
 import lib.wad
 
 const FRAC: i64 = 65536
-const ANG90: i64 = 1073741824
 const PLAYER_RADIUS: f64 = 16.0
 const PLAYER_HEIGHT: i64 = 56
 const MAX_STEP: i64 = 24
@@ -24,6 +24,10 @@ const MAX_HEALTH: i64 = 200
 const MAX_BULLETS: i64 = 200
 const MAX_SHELLS: i64 = 50
 const PISTOL_TICS: i64 = 4
+# A blocked move comes up to the wall to 1/CONTACT_PARTS of itself, found
+# in CONTACT_STEPS halvings.
+const CONTACT_STEPS: i64 = 8
+const CONTACT_PARTS: i64 = 256
 
 # Playing is the level. Cleared is the exit. Dead has left play.
 pub enum Outcome
@@ -74,6 +78,7 @@ struct Door
 struct Player
     x: i64
     y: i64
+    mom: Momentum
     angle: u32
     health: i64
     bullets: i64
@@ -107,6 +112,7 @@ pub struct World
     rng_i: i64
     deaths: i64
     outcome: Outcome
+    walk_tics: i64              # tics run with a move held, since the map loaded
 
 fn copy_vec<T>(src: @Vec<T>) -> Result<Vec<T>, WadError>
     var out: Vec<T> = vec_new<T>()
@@ -122,11 +128,6 @@ fn bam_add(angle: u32, delta: i64) -> u32
     let mag: i64 = 0 - delta
     let wrapped: u32 = (mag & 0xFFFFFFFF) as u32
     angle -% wrapped
-
-fn thrust_xy(angle: u32, move: i64) -> (i64, i64)
-    let c: i64 = cos_bam(angle) as i64
-    let s: i64 = sin_bam(angle) as i64
-    ((move * c) >> 16, (move * s) >> 16)
 
 fn map_of(fixed: i64) -> f64
     (fixed as f64) / 65536.0
@@ -225,6 +226,7 @@ fn fresh_player(x: i64, y: i64, angle: u32) -> Player
     Player {
         x: x,
         y: y,
+        mom: Momentum.still(),
         angle: angle,
         health: 100,
         bullets: 50,
@@ -268,6 +270,7 @@ fn world_from_loaded(src: Loaded) -> Result<World, WadError>
         rng_i: 0,
         deaths: 0,
         outcome: Outcome.Playing,
+        walk_tics: 0,
     })
 
 # The map at `path`, at the player start on medium skill.
@@ -308,6 +311,11 @@ impl World
 
     pub fn deaths(self: @World) -> i64
         self.deaths
+
+    # The tics run with a move held since the map loaded. Each puts a tic of
+    # thrust into the player's momentum.
+    pub fn walk_tics(self: @World) -> i64
+        self.walk_tics
 
     pub fn outcome(self: @World) -> Outcome
         self.outcome
@@ -419,6 +427,7 @@ impl World
         self.player.x = x * FRAC
         self.player.y = y * FRAC
         self.player.angle = angle
+        self.player.mom = Momentum.still()
 
     # The level again, from the player start, as a new game.
     pub fn revive(self: @&World)
@@ -437,19 +446,11 @@ impl World
             return
         self.tick_doors()
         self.player.angle = bam_add(self.player.angle, cmd.turn * FRAC)
-        var dx: i64 = 0
-        var dy: i64 = 0
-        if cmd.forward != 0
-            let (fx, fy) = thrust_xy(self.player.angle, cmd.forward * 2048)
-            dx += fx
-            dy += fy
-        if cmd.side != 0
-            let side_ang: u32 = bam_add(self.player.angle, 0 - ANG90)
-            let (sx, sy) = thrust_xy(side_ang, cmd.side * 2048)
-            dx += sx
-            dy += sy
-        if dx != 0 or dy != 0
-            self.try_move(dx, dy)
+        if cmd.forward != 0 or cmd.side != 0
+            self.walk_tics += 1
+        self.player.mom.thrust(self.player.angle, cmd)
+        self.move_player()
+        self.player.mom.rub(cmd)
         self.pickups()
         if cmd.use and not self.use_down
             self.use_lines()
@@ -496,16 +497,54 @@ impl World
             self.sectors.set(door.sector, sec)
             self.doors.set(i, door)
 
-    fn try_move(self: @&World, dx: i64, dy: i64)
+    # Carries the player a tic of momentum; else along the one axis a wall
+    # allows, losing the other's momentum; else up to the wall, losing all of
+    # it. Vanilla slides along the wall itself: this slides along x or y only.
+    # The fastest settled move, a run with a strafe, is 21 units a tic: too
+    # short to cross a line the player's radius keeps 16 units away on
+    # either side, so one try a tic will do.
+    fn move_player(self: @&World)
+        let dx: i64 = self.player.mom.x
+        let dy: i64 = self.player.mom.y
+        if self.player.mom.is_still() or self.try_move(dx, dy)
+            return
+        if dx != 0 and dy != 0
+            if self.try_move(0, dy)
+                self.player.mom.x = 0
+                return
+            if self.try_move(dx, 0)
+                self.player.mom.y = 0
+                return
+        self.move_to_contact(dx, dy)
+        self.player.mom = Momentum.still()
+
+    # Moves the farthest part of `dx`, `dy` the walls allow.
+    fn move_to_contact(self: @&World, dx: i64, dy: i64)
+        var fits: i64 = 0
+        var blocks: i64 = CONTACT_PARTS
+        for _ in 0..CONTACT_STEPS
+            let mid: i64 = (fits + blocks) / 2
+            let px: f64 = map_of(self.player.x + dx * mid / CONTACT_PARTS)
+            let py: f64 = map_of(self.player.y + dy * mid / CONTACT_PARTS)
+            if self.blocked(px, py)
+                blocks = mid
+            else
+                fits = mid
+        self.player.x += dx * fits / CONTACT_PARTS
+        self.player.y += dy * fits / CONTACT_PARTS
+
+    # True when the player moved by `dx`, `dy`.
+    fn try_move(self: @&World, dx: i64, dy: i64) -> bool
         let nx: i64 = self.player.x + dx
         let ny: i64 = self.player.y + dy
         if self.blocked(map_of(nx), map_of(ny))
-            return
+            return false
         self.player.x = nx
         self.player.y = ny
+        true
 
-    # Walls stop the step. A monster does not: a step has no slide, so the
-    # first one that woke would pin the player in place.
+    # Walls stop the player. A monster does not: the first one that woke
+    # would pin the player in place.
     fn blocked(self: @World, px: f64, py: f64) -> bool
         for i in 0..self.lines.len
             let line = self.lines.get(i)
