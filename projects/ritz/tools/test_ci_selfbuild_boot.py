@@ -16,7 +16,8 @@ These tests pin:
     without KVM and has a timeout; the script consumes out/ read-only,
     stages the dev-box inputs, boots the guest program with a data disk and
     hands the log and the disk to the copy-out;
-  * the copy-out's verdicts on a log and a disk, with no QEMU.
+  * the copy-out's verdicts on a log and a disk, with no QEMU and a
+    stand-in goliath CLI.
 
 Run with:
     python3 -m pytest projects/ritz/tools/test_ci_selfbuild_boot.py -q
@@ -51,7 +52,6 @@ copyout = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = copyout
 _spec.loader.exec_module(copyout)
 
-GOLIATH = REPO / "projects/goliath/build/debug/goliath"
 ELF_BYTES = b"\x7fELF" + bytes(range(256)) * 40
 
 
@@ -200,38 +200,54 @@ def test_guest_report_needs_the_build_and_the_save():
     ])
 
 
-# Both var_disk tests run on one xdist worker: the fixture is per worker, and
-# two workers' `./rz build goliath` race on ritz1's build directory.
-VAR_DISK = pytest.mark.xdist_group("selfbuild_var_disk")
+# A stand-in for the goliath CLI with the two commands the copy-out runs, on
+# a store that is one file: `ls PATH` prints "<blob> <size> <path>" or fails,
+# `get BLOB` writes the bytes.  Building the real CLI is a package build
+# (test_tools_no_package_builds.py); the boot step reads a real disk with it.
+STUB_MAGIC = b"STUBSTORE\n"
+STUB_GOLIATH = f"""#!{sys.executable}
+import hashlib, os, sys
+raw = open(os.environ["GOLIATH_STORE"], "rb").read()
+magic, _, rest = raw.partition(b"\\n")
+path, _, data = rest.partition(b"\\n")
+blob = hashlib.sha256(data).hexdigest()
+cmd, arg = sys.argv[1], sys.argv[2]
+if magic + b"\\n" != {STUB_MAGIC!r}:
+    sys.exit("goliath: not a store")
+if cmd == "ls" and arg.encode() == path:
+    print(blob, len(data), arg)
+elif cmd == "get" and arg == blob:
+    sys.stdout.buffer.write(data)
+else:
+    sys.exit(f"goliath: {{cmd}} {{arg}}: not found")
+"""
 
 
 @pytest.fixture(scope="module")
-def var_disk(tmp_path_factory) -> bytes:
-    """A data disk whose image holds /ritz1.harland = ELF_BYTES, made by the
-    goliath CLI the boot reads it with."""
-    build = subprocess.run(["./rz", "build", "goliath"], cwd=REPO, capture_output=True, text=True)
-    assert build.returncode == 0, build.stdout + build.stderr
-    work = tmp_path_factory.mktemp("var")
-    (work / "ritz1.harland").write_bytes(ELF_BYTES)
-    store = work / "var.store"
-    put = subprocess.run([str(GOLIATH), "put", str(work / "ritz1.harland")],
-                         env={"GOLIATH_STORE": str(store)}, capture_output=True, text=True)
-    assert put.returncode == 0, put.stdout + put.stderr
-    image = store.read_bytes()
+def goliath(tmp_path_factory) -> str:
+    stub = tmp_path_factory.mktemp("goliath") / "goliath"
+    stub.write_text(STUB_GOLIATH)
+    stub.chmod(0o755)
+    return str(stub)
+
+
+@pytest.fixture(scope="module")
+def var_disk() -> bytes:
+    """A data disk whose image holds /ritz1.harland = ELF_BYTES."""
+    image = STUB_MAGIC + copyout.IMAGE_PATH.encode() + b"\n" + ELF_BYTES
     return disk([(1, image)], sectors=copyout.HEADERS + len(image) // copyout.SECTOR + 1)
 
 
-@VAR_DISK
 @pytest.mark.integration
-def test_copyout_accepts_only_the_guests_elf(var_disk):
+def test_copyout_accepts_only_the_guests_elf(var_disk, goliath):
     """The ELF from the disk when its size and sha256 are the guest's."""
-    elf, summary = copyout.copyout(transcript(ELF_BYTES), var_disk, str(GOLIATH))
+    elf, summary = copyout.copyout(transcript(ELF_BYTES), var_disk, goliath)
     assert elf == ELF_BYTES
     assert "saved to /var in 4321 ms" in summary
 
     def refuses(log, raw, why):
         with pytest.raises(copyout.CopyoutError, match=why):
-            copyout.copyout(log, raw, str(GOLIATH))
+            copyout.copyout(log, raw, goliath)
 
     assert_rows(refuses, [
         ("size", (transcript(ELF_BYTES, size=len(ELF_BYTES) + 1), var_disk, "bytes, the guest's")),
@@ -241,16 +257,15 @@ def test_copyout_accepts_only_the_guests_elf(var_disk):
     ])
 
 
-@VAR_DISK
 @pytest.mark.integration
-def test_cli_writes_the_elf(tmp_path, var_disk):
+def test_cli_writes_the_elf(tmp_path, var_disk, goliath):
     log = tmp_path / "selfbuild.log"
     log.write_bytes(transcript(ELF_BYTES))
     raw = tmp_path / "data.img"
     raw.write_bytes(var_disk)
     out = tmp_path / "ritz1.harland"
     r = subprocess.run([sys.executable, str(COPYOUT), str(log), str(raw), str(out),
-                        "--goliath", str(GOLIATH)], capture_output=True, text=True)
+                        "--goliath", goliath], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
     assert out.read_bytes() == ELF_BYTES
     assert "guest build 123456 ms" in r.stdout and f"{len(ELF_BYTES)} bytes" in r.stdout
