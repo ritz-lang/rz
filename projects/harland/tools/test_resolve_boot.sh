@@ -92,16 +92,19 @@ corp_port=$FIXTURE_PORT
 # The file grab fetches by name, served from the host's loopback.
 mkdir -p "$WORK/www"
 printf 'hello from the host\n' >"$WORK/www/hello"
-http_port=$(free_port) || { echo "FAIL: no free port"; exit 1; }
-python3 -I -m http.server --bind 127.0.0.1 --directory "$WORK/www" "$http_port" \
+# Port 0: the kernel picks a free port and the server's banner names it, so
+# no other test can take the port between choosing it and binding it.
+python3 -I -u -m http.server --bind 127.0.0.1 --directory "$WORK/www" 0 \
     >"$WORK/http.log" 2>&1 &
 fixtures+=("$!")
+http_port=""
 for _ in $(seq 1 50); do
-    python3 -I -c 'import socket, sys
-socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1).close()' "$http_port" \
-        2>/dev/null && break
+    http_port=$(sed -n 's/^Serving HTTP on .* port \([0-9][0-9]*\) .*/\1/p' \
+        "$WORK/http.log" 2>/dev/null | head -n 1)
+    [ -n "$http_port" ] && break
     sleep 0.1
 done
+[ -n "$http_port" ] || { echo "FAIL: the HTTP server did not listen"; cat "$WORK/http.log"; exit 1; }
 
 cat >"$WORK/resolve.toml" <<TOML
 [default]
