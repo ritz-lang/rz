@@ -713,27 +713,28 @@ def test_boot_driver_tells_a_client_frame_from_the_session_terminal():
 
 
 def _frame_with_block(w: int, h: int, row: int, col: int) -> bytes:
-    """A frame of the tile background with the cursor's solid ink block
-    painted at grid cell (row, col), as session/desk.ritz draws it."""
+    """A frame of the tile background with the cursor's solid block, in the
+    theme's TERM_CURSOR, painted at grid cell (row, col), as
+    session/desk.ritz draws it."""
     ps = _prism_session()
     large_at, faces = ps.load_faces()
     font_w, font_h, _ = faces["LARGE" if w > large_at else "SMALL"]
     ox, oy = ps.tile_origin(w, h)
     tile_bg = bytes((0x1E, 0x1F, 0x22))
-    ink = bytes(ps.INK)
+    cursor = bytes(ps.CURSOR)
     pix = bytearray(tile_bg * (w * h))
     for gy in range(font_h):
         for gx in range(font_w):
             x = ox + col * font_w + gx
             y = oy + row * font_h + gy
             i = (y * w + x) * 3
-            pix[i:i + 3] = ink
+            pix[i:i + 3] = cursor
     return bytes(pix)
 
 
 @pytest.mark.unit
 def test_boot_driver_finds_the_caret_block_at_the_prompt():
-    """The terminal cursor is a solid ink cell one column past the prompt;
+    """The terminal cursor is a solid TERM_CURSOR cell one column past the prompt;
     the screendump reader must find it, or the boot fails on text alone."""
     ps = _prism_session()
     w, h = 640, 400
