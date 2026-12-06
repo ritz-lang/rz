@@ -253,7 +253,7 @@ def test_hung_test_sh_fails(tmp_path, monkeypatch, capsys):
     b = _load_build()
     (tmp_path / "test.sh").write_text("sleep 15\n")
     monkeypatch.setenv(bounded_run.CHILD_TIMEOUT_ENV, "1")
-    assert b.run_test_sh(tmp_path) is False
+    assert b.run_test_sh(tmp_path, "ritz0") is False
     assert "timed out after 1s (RITZ_CHILD_TIMEOUT)" in capsys.readouterr().out
 
 
