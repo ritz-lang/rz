@@ -1,0 +1,147 @@
+# The kernel's jobs (docs/USERS.md part 2, "Jobs").
+#
+# A job is a nested group of processes: every process belongs to exactly
+# one, a JOB capability can spawn into it and end it as a whole, and the
+# kernel knows nothing more about it (no user, no name). The root job is
+# init's; every other job is created under a live one.
+#
+# This table holds only the nesting and each job's state. Which processes
+# are in a job is each Proc's `job` (proc/table.ritz); ending one walks both
+# (syscall/runtime/job.ritz). The table is pure Ritz, so test/test_job.ritz
+# runs it on the host.
+#
+# A job ends in two steps: begin_end marks it and every job under it Ending,
+# so nothing new is spawned or created in them while their processes exit,
+# then finish_end frees their slots. Ids count up and are never reused, so a
+# JOB handle that outlives its job names nothing.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+# How many jobs exist at once, the root included.
+pub const MAX_JOBS: i64 = 64
+
+# The root job's id: init's job, which never ends.
+pub const ROOT_JOB: u64 = 1
+
+# Why the table refused.
+pub enum JobError
+    Full        # every slot holds a job
+    NoJob       # no live job has that id
+    Root        # the root job never ends
+
+enum JobState: u8
+    Free = 0
+    Live = 1
+    Ending = 2
+
+struct JobSlot
+    id: u64
+    parent: u64             # the parent job's id; 0 for the root
+    state: JobState
+
+# Every job that exists, live or ending.
+pub struct JobTable
+    slots: [64]JobSlot
+    next_id: u64
+
+impl JobTable
+    # A table with no jobs at all; reset() makes the root.
+    pub fn empty() -> JobTable
+        var t: JobTable
+        t.clear()
+        t
+
+    # Only the root job, live.
+    pub fn reset(self: @&JobTable)
+        self.clear()
+        self.slots[0] = JobSlot { id: ROOT_JOB, parent: 0, state: JobState.Live }
+        self.next_id = ROOT_JOB + 1
+
+    fn clear(self: @&JobTable)
+        for i in 0..MAX_JOBS
+            self.slots[i] = JobSlot { id: 0, parent: 0, state: JobState.Free }
+        self.next_id = ROOT_JOB
+
+    fn slot_of(self: @JobTable, id: u64) -> Option<i64>
+        if id == 0
+            return None
+        for i in 0..MAX_JOBS
+            if self.slots[i].state != JobState.Free and self.slots[i].id == id
+                return Some(i)
+        None
+
+    # A new live job under live job `parent`: its id. Err(NoJob) when
+    # `parent` is not live (unknown, or ending), Err(Full) with no free slot.
+    pub fn create(self: @&JobTable, parent: u64) -> Result<u64, JobError>
+        if not self.is_live(parent)
+            return Err(JobError.NoJob)
+        for i in 0..MAX_JOBS
+            if self.slots[i].state == JobState.Free
+                let id: u64 = self.next_id
+                self.next_id = id + 1
+                self.slots[i] = JobSlot { id: id, parent: parent, state: JobState.Live }
+                return Ok(id)
+        Err(JobError.Full)
+
+    # Job `id` exists and is not ending: a process may be spawned into it.
+    pub fn is_live(self: @JobTable, id: u64) -> bool
+        match self.slot_of(id)
+            Some(i) => self.slots[i].state == JobState.Live
+            None => false
+
+    # The job `id` was created under; None for the root and for no job.
+    pub fn parent_of(self: @JobTable, id: u64) -> Option<u64>
+        match self.slot_of(id)
+            Some(i) =>
+                let parent: u64 = self.slots[i].parent
+                if parent == 0 then None else Some(parent)
+            None => None
+
+    # Job `job` is `ancestor` or nested, at any depth, under it. Holds for
+    # an ending job until finish_end frees it.
+    pub fn within(self: @JobTable, job: u64, ancestor: u64) -> bool
+        var cur: u64 = job
+        for hops in 0..MAX_JOBS
+            if cur == ancestor
+                return true
+            match self.parent_of(cur)
+                Some(p) => cur = p
+                None => return false
+        false
+
+    # Jobs that exist, live or ending.
+    pub fn count(self: @JobTable) -> i64
+        var n: i64 = 0
+        for i in 0..MAX_JOBS
+            if self.slots[i].state != JobState.Free
+                n += 1
+        n
+
+    # Start ending job `id`: it and every job under it are Ending, so none
+    # takes a new process or a new child job. Err(Root) for the root job,
+    # Err(NoJob) for no live job. Ending one already ending is Ok: a second
+    # caller waits for the same processes.
+    pub fn begin_end(self: @&JobTable, id: u64) -> Result<(), JobError>
+        if id == ROOT_JOB
+            return Err(JobError.Root)
+        if self.slot_of(id).is_none()
+            return Err(JobError.NoJob)
+        for i in 0..MAX_JOBS
+            if self.slots[i].state != JobState.Free and self.within(self.slots[i].id, id)
+                self.slots[i].state = JobState.Ending
+        Ok(())
+
+    # Free job `id` and every job under it, once their processes are gone.
+    # Nothing for no such job.
+    pub fn finish_end(self: @&JobTable, id: u64)
+        if id == ROOT_JOB
+            return
+        # Every slot is judged before any is freed: freeing a parent first
+        # would cut its children off from `id`.
+        var doomed: [64]bool = [false; 64]
+        for i in 0..MAX_JOBS
+            doomed[i] = self.slots[i].state != JobState.Free and self.within(self.slots[i].id, id)
+        for i in 0..MAX_JOBS
+            if doomed[i]
+                self.slots[i] = JobSlot { id: 0, parent: 0, state: JobState.Free }

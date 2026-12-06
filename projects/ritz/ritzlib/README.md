@@ -119,6 +119,7 @@ pub fn main() -> i32
 | `io.ritz` | `ritzlib.io` | High-level I/O functions |
 | `iovec.ritz` | `ritzlib.iovec` | Vectored I/O for scatter/gather writes |
 | `ipc.ritz` | `ritzlib.ipc` | fixed-size messages between processes over a channel (Harland) |
+| `job.ritz` | `ritzlib.job` | jobs: nested groups of processes (Harland) |
 | `json.ritz` | `ritzlib.json` | JSON parser and writer: json_parse(StrView) -> Result<Json, JsonError> |
 | `ls.ritz` | `ritzlib.ls` | a POSIX-style `ls`: listing and formatting (AGAST #5093) |
 | `mapping.ritz` | `ritzlib.mapping` | mmap_anon, mmap_anon_shared, mmap_read, mmap_shared and munmap: mappings |

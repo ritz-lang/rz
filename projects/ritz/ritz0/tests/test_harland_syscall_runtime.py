@@ -134,6 +134,8 @@ AREAS = {
     # kernel's block-key store, gated on CAP_TYPE_BLOCK + WRITE (#5600).
     "blockkey": ["sys_block_key_install_handler", "sys_block_key_wipe_handler"],
     "prof": ["sys_prof_start_handler", "sys_prof_stop_handler", "sys_prof_drain_handler"],
+    # JobCreate, JobKill and JobList (245-247): the JOB capability's calls.
+    "job": ["sys_job_create_handler", "sys_job_kill_handler", "sys_job_list_handler"],
 }
 
 VARS = {
@@ -298,8 +300,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # input attachment); 80 with ShmCreate (235, #5549); 84 with Ftruncate,
     # Link, Utimensat and Statfs (77, 86, 280, 137); 86 with BlockKeyInstall
     # and BlockKeyWipe (240, 241, #5600); 89 with ProfStart, ProfStop and
-    # ProfDrain (242-244, #5648).
-    assert len(regs) == 89, regs
+    # ProfDrain (242-244, #5648); 92 with JobCreate, JobKill and JobList
+    # (245-247).
+    assert len(regs) == 92, regs
     for _, handler in regs:
         owner = [a for a, fns in AREAS.items() if handler in fns]
         assert len(owner) == 1, f"{handler} is defined in no area module"

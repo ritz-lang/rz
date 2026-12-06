@@ -601,6 +601,52 @@ SCHED_CLAIMS = {1: "nothing runnable before init", 2: "non-blocking spawn leaves
                 23: "only pid 1 is init"}
 
 
+JOBS = """\
+import syscall.errno { Errno }
+import proc.table
+
+fn main() -> i32
+    proc_table_reset()
+    if proc_enter_init(0) != 0
+        return 1
+    let init: i32 = proc_current_slot()
+    if proc_job(init) != 0 or not proc_set_job(init, 1) or proc_job(init) != 1
+        return 2
+    if proc_set_job(init, 5)
+        return 3
+    let c: i32 = proc_new_child()
+    if proc_job(c) != 1
+        return 4
+    if not proc_set_job(c, 7) or proc_job(c) != 7
+        return 5
+    if proc_set_job(c, 0)
+        return 6
+    proc_start(c)
+    if proc_set_job(c, 1) or proc_job(c) != 7
+        return 7
+    proc_set_current(c)
+    let g: i32 = proc_new_child()
+    if proc_job(g) != 7
+        return 8
+    0
+"""
+
+JOBS_CLAIMS = {1: "init enters the table",
+               2: "init's job is unset until boot sets it, once",
+               3: "init's job, once set, does not change",
+               4: "a child is born into its parent's job",
+               5: "spawn may put a NEW child in another job",
+               6: "job 0 is never a job",
+               7: "a started process cannot leave its job",
+               8: "a grandchild is born into its parent's job"}
+
+
+@pytest.mark.integration
+def test_a_process_is_born_into_its_parents_job_and_never_leaves(tmp_path):
+    rc = _run(tmp_path, JOBS)
+    assert rc == 0, JOBS_CLAIMS.get(rc, f"exit {rc}")
+
+
 @pytest.mark.integration
 def test_spawn_nests_init_rzsh_script_command(tmp_path):
     rc = _run(tmp_path, NESTING)
