@@ -21,6 +21,29 @@ RITZ1_BOOTSTRAP ?= $(BUILD_DIR)/ritz1_bootstrap
 RITZ1_SELFHOSTED ?= $(BUILD_DIR)/ritz1
 RITZ1 ?= $(RITZ1_BOOTSTRAP)
 
+# === One build per build directory at a time (AGAST #5817) ===
+# Two makes in one BUILD_DIR race: both see a module stale, both write its
+# .d.tmp and its .ll, and one's `mv` finds the file the other already moved.
+# So every goal re-runs this Makefile under an exclusive flock on the build
+# directory: a second build waits, then finds the tree up to date.  The make
+# holding the lock names its directory in RITZ1_LOCKED_BUILD_DIR, so a make
+# it starts on that same directory goes straight in rather than wait on
+# itself; another BUILD_DIR (check_fixed_point.sh's) takes its own lock.  A
+# dry run (-n, -q, -t) writes nothing, so it needs no lock.
+RITZ1_BUILD_DIR_ABS := $(abspath $(BUILD_DIR))
+RITZ1_MAKE_LETTERS := $(firstword -$(MAKEFLAGS))
+RITZ1_DRY_RUN := $(foreach f,n q t,$(findstring $(f),$(RITZ1_MAKE_LETTERS)))
+RITZ1_TAKE_LOCK := $(if $(strip $(RITZ1_DRY_RUN)),,$(filter-out $(RITZ1_LOCKED_BUILD_DIR),$(RITZ1_BUILD_DIR_ABS)))
+ifneq ($(RITZ1_TAKE_LOCK),)
+RITZ1_LOCK_GOALS := $(or $(MAKECMDGOALS),all)
+.PHONY: $(RITZ1_LOCK_GOALS) ritz1-build-lock
+$(RITZ1_LOCK_GOALS): ritz1-build-lock ; @:
+ritz1-build-lock:
+	@mkdir -p $(BUILD_DIR)
+	@RITZ1_LOCKED_BUILD_DIR=$(RITZ1_BUILD_DIR_ABS) flock $(BUILD_DIR)/.lock \
+	  $(MAKE) --no-print-directory $(RITZ1_LOCK_GOALS)
+else
+
 # Source files - each becomes a separate object file
 SRC_DIR = src
 SOURCES = \
@@ -512,3 +535,4 @@ distclean: clean
 	@echo "Removing binaries..."
 	rm -f $(RITZ1_BOOTSTRAP) $(RITZ1_SELFHOSTED)
 	@echo "✓ All artifacts removed"
+endif
