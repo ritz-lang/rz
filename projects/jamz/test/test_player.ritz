@@ -1,0 +1,195 @@
+# Tests for jamz.player: what each Msg does to the state, and the Effect
+# it asks for. No deck runs here: `update` is pure.
+import ritzlib.option { Option }
+
+import jamz.player { Effect, Msg, Player }
+import jamz.playlist { RepeatMode }
+import jamz.track { Track }
+import jamz.transport { PlayState, VOLUME_MAX }
+
+const TRACK_FRAMES: i64 = 1000
+
+# A stopped player with `n` tracks queued.
+fn player_of(n: i64) -> Player
+    var p = Player.new()
+    for _i in 0..n
+        p.add(Track.new("t", None))
+    p
+
+# The track a Load asks for; fails the test on any other Effect.
+[[test_helper]]
+fn loads(e: Effect) -> i64
+    match e
+        Load(index) => index
+        Nothing | Seek | Unload =>
+            assert false, "a Load"
+            -1
+
+[[test_helper]]
+fn expect_nothing(e: Effect)
+    match e
+        Nothing => pass
+        Load | Seek | Unload =>
+            assert false, "no Effect"
+
+[[test_helper]]
+fn expect_unload(e: Effect)
+    match e
+        Unload => pass
+        Nothing | Load | Seek =>
+            assert false, "an Unload"
+
+# Play, and the deck reporting the track loaded.
+fn start(p: @&Player)
+    p.update(Msg.Play)
+    p.update(Msg.Loaded(TRACK_FRAMES))
+
+[[test]]
+fn test_player_play_loads_the_current_track() -> i32
+    var p = player_of(3)
+    assert loads(p.update(Msg.Play)) == 0, "the first track"
+    assert p.transport.state == PlayState.Playing, "playing"
+    expect_nothing(p.update(Msg.Play))
+    0
+
+[[test]]
+fn test_player_play_with_an_empty_list_does_nothing() -> i32
+    var p = Player.new()
+    expect_nothing(p.update(Msg.Play))
+    assert p.transport.state == PlayState.Stopped, "still stopped"
+    0
+
+[[test]]
+fn test_player_pause_and_resume_keep_the_track() -> i32
+    var p = player_of(2)
+    start(@&p)
+    p.update(Msg.Played(10))
+    expect_nothing(p.update(Msg.Pause))
+    assert p.transport.state == PlayState.Paused, "paused"
+    expect_nothing(p.update(Msg.Play))
+    assert p.transport.state == PlayState.Playing, "playing again"
+    assert p.transport.position == 10, "where it was"
+    0
+
+[[test]]
+fn test_player_pause_when_stopped_stays_stopped() -> i32
+    var p = player_of(2)
+    expect_nothing(p.update(Msg.Pause))
+    assert p.transport.state == PlayState.Stopped, "nothing to pause"
+    0
+
+[[test]]
+fn test_player_stop_unloads_and_rewinds() -> i32
+    var p = player_of(2)
+    start(@&p)
+    p.update(Msg.Played(10))
+    expect_unload(p.update(Msg.Stop))
+    assert p.transport.state == PlayState.Stopped, "stopped"
+    assert p.transport.position == 0, "rewound"
+    assert p.transport.duration == 0, "no track loaded"
+    0
+
+[[test]]
+fn test_player_next_and_prev_load_while_playing() -> i32
+    var p = player_of(3)
+    start(@&p)
+    assert loads(p.update(Msg.Next)) == 1, "the next track"
+    assert loads(p.update(Msg.Prev)) == 0, "back again"
+    expect_nothing(p.update(Msg.Prev))
+    0
+
+[[test]]
+fn test_player_next_while_stopped_only_moves_the_cursor() -> i32
+    var p = player_of(3)
+    expect_nothing(p.update(Msg.Next))
+    assert p.playlist.current().unwrap_or(-1) == 1, "the second is current"
+    assert loads(p.update(Msg.Play)) == 1, "and Play starts it"
+    0
+
+[[test]]
+fn test_player_select_plays_the_chosen_track() -> i32
+    var p = player_of(3)
+    expect_nothing(p.update(Msg.Select(2)))
+    start(@&p)
+    assert loads(p.update(Msg.Select(1))) == 1, "a choice while playing loads it"
+    expect_nothing(p.update(Msg.Select(5)))
+    assert p.playlist.current().unwrap_or(-1) == 1, "a stale index changes nothing"
+    0
+
+[[test]]
+fn test_player_seek_holds_inside_the_track() -> i32
+    var p = player_of(1)
+    expect_nothing(p.update(Msg.Seek(10)))
+    start(@&p)
+    match p.update(Msg.Seek(TRACK_FRAMES + 5))
+        Seek(frame) =>
+            assert frame == TRACK_FRAMES, "the end"
+        Nothing | Load | Unload =>
+            assert false, "a Seek"
+    match p.update(Msg.Seek(-5))
+        Seek(frame) =>
+            assert frame == 0, "the start"
+        Nothing | Load | Unload =>
+            assert false, "a Seek"
+    assert p.transport.position == 0, "the transport follows"
+    0
+
+[[test]]
+fn test_player_track_end_moves_on_or_stops() -> i32
+    var p = player_of(2)
+    start(@&p)
+    assert loads(p.update(Msg.TrackEnded)) == 1, "the next track"
+    expect_unload(p.update(Msg.TrackEnded))
+    assert p.transport.state == PlayState.Stopped, "the list ran out"
+    p.update(Msg.SetRepeat(RepeatMode.All))
+    start(@&p)
+    assert loads(p.update(Msg.TrackEnded)) == 0, "repeat all wraps"
+    0
+
+[[test]]
+fn test_player_volume_is_clamped() -> i32
+    var p = player_of(1)
+    p.update(Msg.SetVolume(VOLUME_MAX + 50))
+    assert p.volume.percent() == VOLUME_MAX, "no louder than the max"
+    p.update(Msg.SetVolume(-3))
+    assert p.volume.percent() == 0, "no quieter than silence"
+    0
+
+[[test]]
+fn test_player_shuffle_and_unshuffle_reach_the_playlist() -> i32
+    var p = player_of(4)
+    p.update(Msg.Shuffle(1))
+    assert p.playlist.is_shuffled(), "shuffled"
+    p.update(Msg.Unshuffle)
+    assert not p.playlist.is_shuffled(), "in order"
+    0
+
+[[test]]
+fn test_player_removing_the_playing_track_plays_the_next() -> i32
+    var p = player_of(3)
+    start(@&p)
+    assert loads(p.update(Msg.Remove(0))) == 0, "the next track, renumbered"
+    expect_nothing(p.update(Msg.Remove(1)))
+    assert p.playlist.len() == 1, "one left"
+    expect_unload(p.update(Msg.Remove(0)))
+    assert p.transport.state == PlayState.Stopped, "nothing left to play"
+    expect_nothing(p.update(Msg.Remove(0)))
+    0
+
+[[test]]
+fn test_player_move_reaches_the_playlist() -> i32
+    var p = player_of(3)
+    expect_nothing(p.update(Msg.Move { from: 0, to: 2 }))
+    assert p.playlist.current().unwrap_or(-1) == 2, "the current track moved"
+    expect_nothing(p.update(Msg.Move { from: 0, to: 9 }))
+    0
+
+[[test]]
+fn test_player_removing_the_last_playing_track_stops() -> i32
+    var p = player_of(3)
+    start(@&p)
+    assert loads(p.update(Msg.Select(2))) == 2, "the last track"
+    expect_unload(p.update(Msg.Remove(2)))
+    assert p.transport.state == PlayState.Stopped, "the end of the list"
+    assert loads(p.update(Msg.Play)) == 0, "Play starts from the first"
+    0

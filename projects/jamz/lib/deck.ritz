@@ -1,0 +1,175 @@
+# deck: the pump that plays the Player's tracks into a PcmSink.
+#
+# Each `pump` call fills one block from the open track, scales it by the
+# volume and offers it to the sink; what the sink does not take is offered
+# again first on the next call. When a track ends mid-block the next track
+# opens and fills the rest of that block, so a track change has no gap.
+import ritzlib.arena { Arena, Handle }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import jamz.player { Effect, Msg, Player }
+import jamz.sink { PcmSink, SinkError }
+import jamz.source { SourceError, TrackOpener, TrackSource }
+import jamz.transport { CHANNELS }
+
+# Why the deck stopped short.
+pub enum DeckError
+    Source(SourceError)
+    Sink(SinkError)
+    NoSuchTrack(i64)            # an Effect named a track the playlist lacks
+
+# What one `pump` did.
+pub enum Pumped
+    Idle                        # paused, or stopped with nothing left to offer
+    Wrote(i64)                  # the frames the sink took, 0 when it was full
+
+# Plays through sources `S` opened by `O` into the sink `K`.
+pub struct Deck<S, O, K>
+    opener: O
+    sink: K
+    # The open track's source, alone. An Option<S> field can't lend its
+    # payload mutably, so the source lives in an arena and `open` names it.
+    sources: Arena<S>
+    open: Option<Handle<S>>
+    block: Vec<i16>
+    filled: i64                 # samples of `block` read this round
+    sent: i64                   # samples of those the sink has taken
+
+impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> Deck<S, O, K>
+    # A deck that pumps `block_frames` frames a call.
+    pub fn new(opener: O, sink: K, block_frames: i64) -> Deck<S, O, K>
+        Deck {
+            opener: opener,
+            sink: sink,
+            sources: Arena.new(),
+            open: None,
+            block: vec_zeroed<i16>(block_frames * CHANNELS),
+            filled: 0,
+            sent: 0,
+        }
+
+    # The sink the deck writes to.
+    pub fn sink(self: @Deck<S, O, K>) -> @K
+        @self.sink
+
+    # The sink, to change it between pumps.
+    pub fn sink_mut(self: @&Deck<S, O, K>) -> @&K
+        @&self.sink
+
+    # Tell `player` `msg` and carry out the Effect it returns.
+    pub fn send(self: @&Deck<S, O, K>, player: @&Player, msg: Msg) -> Result<(), DeckError>
+        let effect: Effect = player.update(msg)
+        self.apply(player, effect)
+
+    # Carry out `effect` on the audio.
+    pub fn apply(self: @&Deck<S, O, K>, player: @&Player, effect: Effect) -> Result<(), DeckError>
+        match effect
+            Nothing => Ok(())
+            Load(index) =>
+                self.discard_block()
+                self.load(player, index)
+            Seek(frame) => self.seek(frame)
+            Unload =>
+                self.close()
+                self.discard_block()
+                Ok(())
+
+    # Move one block towards the sink while the player plays. Once the
+    # playlist has run out, what is left of the last block still goes.
+    pub fn pump(self: @&Deck<S, O, K>, player: @&Player) -> Result<Pumped, DeckError>
+        let playing: bool = player.transport.is_playing()
+        if self.sent == self.filled
+            if not playing
+                return Ok(Pumped.Idle)
+            self.fill(player)?
+            if self.filled == 0
+                return Ok(Pumped.Idle)
+        else if not playing and self.open.is_some()
+            return Ok(Pumped.Idle)
+        let rest: [i16] = @self.block
+        let taken: i64 = match self.sink.write(rest[self.sent..self.filled])
+            Ok(n) => n
+            Err(e) => return Err(DeckError.Sink(e))
+        self.sent += taken
+        Ok(Pumped.Wrote(taken / CHANNELS))
+
+    # Read a block, scaled by the volume as it arrives, crossing into the
+    # following tracks as each one ends. Short only when the playlist ran out, or
+    # when a pass through every track found no frames: then it stops.
+    fn fill(self: @&Deck<S, O, K>, player: @&Player) -> Result<(), DeckError>
+        self.discard_block()
+        let block: [i16] = @self.block
+        var silent_tracks: i64 = 0
+        while self.filled < block.len
+            let src: @&S = match self.source()
+                Some(s) => s
+                None => break
+            let read: i64 = match src.read(block[self.filled..block.len])
+                Ok(n) => n
+                Err(e) => return Err(DeckError.Source(e))
+            if read > 0
+                silent_tracks = 0
+                player.volume.apply(block[self.filled..self.filled + read])
+                self.filled += read
+                self.send(player, Msg.Played(read / CHANNELS))?
+            else if silent_tracks > player.playlist.len()
+                self.send(player, Msg.Stop)?
+            else
+                silent_tracks += 1
+                self.next_track(player)?
+        Ok(())
+
+    # The open track has ended: open the one the player names next, keeping
+    # the block in hand so its first frames follow the last ones.
+    fn next_track(self: @&Deck<S, O, K>, player: @&Player) -> Result<(), DeckError>
+        match player.update(Msg.TrackEnded)
+            Load(index) => self.load(player, index)
+            Nothing | Seek | Unload =>
+                self.close()
+                Ok(())
+
+    # Play the open track from `frame`; the block in hand is from before.
+    fn seek(self: @&Deck<S, O, K>, frame: i64) -> Result<(), DeckError>
+        self.discard_block()
+        let src: @&S = match self.source()
+            Some(s) => s
+            None => return Ok(())
+        match src.seek(frame)
+            Ok(_) => Ok(())
+            Err(e) => Err(DeckError.Source(e))
+
+    # Open track `index` in place of the open one.
+    fn load(self: @&Deck<S, O, K>, player: @&Player, index: i64) -> Result<(), DeckError>
+        self.close()
+        let opened: Result<S, DeckError> = match player.playlist.track(index)
+            Some(track) =>
+                match self.opener.open(track)
+                    Ok(src) => Ok(src)
+                    Err(e) => Err(DeckError.Source(e))
+            None => Err(DeckError.NoSuchTrack(index))
+        let src: S = match opened
+            Ok(s) => s
+            Err(e) =>
+                self.send(player, Msg.Stop)?
+                return Err(e)
+        let frames: i64 = src.frames()
+        self.open = Some(self.sources.alloc(src))
+        self.send(player, Msg.Loaded(frames))
+
+    fn source(self: @&Deck<S, O, K>) -> Option<@&S>
+        match self.open
+            Some(h) => self.sources.get_mut(h)
+            None => None
+
+    fn close(self: @&Deck<S, O, K>)
+        match self.open
+            Some(h) => self.sources.free(h)
+            None => pass
+        self.open = None
+
+    # Forget the block in hand: after a seek or a track change it is stale.
+    fn discard_block(self: @&Deck<S, O, K>)
+        self.filled = 0
+        self.sent = 0
