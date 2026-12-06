@@ -1,8 +1,16 @@
 # Goliath as a general-purpose filesystem
 
-Status: proposal. This document does not change the store. It is the design
-for the store Harland should run for desktop documents and for server trees
-of many small files, on one volume format.
+Status: superseded proposal. The format decisions accepted on 2026-12-03
+(AGAST #5625, `GOLIATH2_PROPOSAL.md` §15) chose the copy-on-write Merkle
+B+tree: address plus hash, free-space bitmaps rather than a log and
+cleaner, BLAKE3-256, fixed records. This document's log-structured design
+is not the accepted format. It is kept for the shared safety argument
+(section "Safety"), the analysis of the current store, and as the
+alternative considered in `GOLIATH2_PROPOSAL.md` §13.
+
+This document does not change the store. It is the design for the store
+Harland should run for desktop documents and for server trees of many small
+files, on one volume format.
 
 The sources of current behavior are the code, not the older notes.
 `projects/goliath/docs/DESIGN.md` still describes an extent bitmap, a blob
