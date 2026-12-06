@@ -30,9 +30,11 @@ The HTML tokenizer implements the HTML5 parsing algorithm as a state machine, ha
 ./rz build lexis
 ```
 
-This builds `build/debug/lexis` (exit 0 since AGAST #3689). The binary is a
-demo: it tokenizes a built-in HTML snippet, parses a built-in stylesheet and
-loads it into the style engine. It takes no input file (`--help` prints usage).
+This builds `build/debug/lexis` (exit 0 since AGAST #3689). `lexis --tree FILE`
+parses the HTML in FILE and prints the tree the tree builder makes, one node
+per line. With no arguments it runs a demo: it tokenizes a built-in HTML
+snippet, parses a built-in stylesheet and loads it into the style engine
+(`--help` prints usage).
 `./rz test lexis` runs the `.ritz` tests under `test/`.
 
 If lexis is ever excused as a known build failure, the reason is stated in one
@@ -76,9 +78,10 @@ Lexis has no required dependencies beyond `ritzlib`. Future integration with Iri
 
 **Builds; demo binary only.** `./rz build lexis` exits 0 and `./rz test lexis`
 passes (re-checked 2026-11-18). The HTML tokenizer, tree builder, CSS parser and
-cascade code exist in `lib/`, but the binary only runs its built-in demo: it
-cannot parse a file or stream, so [tempest](../tempest) and [iris](../iris) do
-not yet feed it real pages.
+cascade code exist in `lib/`; `lexis --tree` shows what the tree builder makes
+of a file, and [tempest's BROWSER.md](../tempest/docs/BROWSER.md) lists what it
+gets wrong today. [tempest](../tempest) and [iris](../iris) do not yet feed it
+real pages.
 
 ## License
 

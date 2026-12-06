@@ -127,6 +127,9 @@ navigation exist in source. [lexis](../lexis) builds and runs its built-in
 demo; [sage](../sage) builds but ignores its arguments. End-to-end HTTPS browsing also
 needs cryptosec TLS proven end to end, which has not been measured.
 
+What each piece does with a page today, measured, and the milestones from a
+headless dump to a Prism window: [docs/BROWSER.md](docs/BROWSER.md).
+
 ## License
 
 MIT License - see LICENSE file
