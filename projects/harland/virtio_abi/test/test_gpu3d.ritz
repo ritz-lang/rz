@@ -1,0 +1,393 @@
+# test_gpu3d.ritz - the virtio-gpu 3D and blob commands, byte for byte.
+#
+# Opcodes, flags and the Venus capset id are the values in Linux's
+# virtio_gpu.h. A test names those numbers itself, so a wrong opcode, flag
+# or capset id fails here.
+
+import ritzlib.endian { endian_read_u32_le, endian_read_u64_le, endian_write_u32_le }
+
+import virtio_abi.gpu {
+    HEADER_BYTES, CtrlHeader, GpuRect, MemEntries, MemEntry,
+    VIRTIO_GPU_CMD_GET_CAPSET_INFO, VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB,
+    VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, VIRTIO_GPU_CMD_SUBMIT_3D,
+    VIRTIO_GPU_FLAG_FENCE, VIRTIO_GPU_FLAG_INFO_RING_IDX,
+    write_get_capset_info, write_map_blob, write_submit_3d, write_unmap_blob,
+}
+import virtio_abi.gpu3d {
+    CTX_NAME_BYTES, UUID_BYTES,
+    VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE, VIRTIO_GPU_BLOB_MEM_HOST3D,
+    VIRTIO_GPU_CAPSET_VENUS, VIRTIO_GPU_CONTEXT_INIT_CAPSET_ID_MASK,
+    VIRTIO_GPU_MAP_CACHE_WC,
+    CapsetInfo, Gpu3dCall, Gpu3dCommand, Gpu3dReply, Gpu3dRequest,
+    capset_of_init, map_blob_offset, read_capset, read_capset_info, read_map_info, read_uuid,
+    write_capset, write_capset_info, write_map_blob_offset, write_map_info, write_uuid,
+}
+
+# The bytes `call` encodes into `buf`. Fails the calling test when they don't fit.
+[[test_helper]]
+fn encoded(call: @Gpu3dCall, buf: [u8]) -> [u8]
+    match call.encode(buf)
+        Some(bytes) => bytes
+        None =>
+            assert false, "the command fits the buffer"
+            buf[0..0]
+
+# A fenced header on context 9, ring 3.
+fn fenced() -> CtrlHeader
+    CtrlHeader.fenced(0x1122_3344_5566_7788, 9, 3)
+
+# `got` and `want` are the same bytes. Fails the calling test otherwise.
+[[test_helper]]
+fn same_bytes(got: [u8], want: [u8])
+    if got.len() != want.len()
+        assert false, "the same length"
+        return
+    for i in 0..got.len()
+        assert got[i] == want[i], "the same byte"
+
+[[test]]
+fn test_wire_flags_and_capset_id_are_the_spec_values() -> i32
+    assert VIRTIO_GPU_FLAG_FENCE == 1, "FENCE is bit 0"
+    assert VIRTIO_GPU_FLAG_INFO_RING_IDX == 2, "INFO_RING_IDX is bit 1"
+    assert VIRTIO_GPU_CAPSET_VENUS == 4, "Venus is capset 4"
+    assert VIRTIO_GPU_BLOB_MEM_HOST3D == 2, "HOST3D"
+    assert VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE == 1, "USE_MAPPABLE"
+    assert VIRTIO_GPU_CONTEXT_INIT_CAPSET_ID_MASK == 0xff, "the capset id is the low byte"
+    assert VIRTIO_GPU_MAP_CACHE_WC == 3, "write-combine"
+    assert capset_of_init(0x0104) == 4, "context_init 0x0104 speaks Venus"
+    0
+
+[[test]]
+fn test_wire_header_carries_fence_context_and_ring() -> i32
+    var buf: [32]u8 = [0; 32]
+    let call: Gpu3dCall = Gpu3dCall.new(fenced(), Gpu3dRequest.CtxDestroy)
+    let bytes: [u8] = encoded(@call, @buf)
+    assert bytes.len() == HEADER_BYTES, "destroy is the header alone"
+    assert endian_read_u32_le(bytes, 0) == 0x0201, "CTX_DESTROY"
+    assert endian_read_u32_le(bytes, 4) == 3, "FENCE and INFO_RING_IDX"
+    assert endian_read_u64_le(bytes, 8) == 0x1122_3344_5566_7788, "fence id"
+    assert endian_read_u32_le(bytes, 16) == 9, "ctx id"
+    assert (endian_read_u32_le(bytes, 20) & 0xff) == 3, "ring idx"
+    assert endian_read_u32_le(bytes, 20) >> 8 == 0, "the pad after ring idx"
+    0
+
+[[test]]
+fn test_wire_get_capset_info_and_get_capset() -> i32
+    var buf: [32]u8 = [0; 32]
+    let info: Gpu3dCall = Gpu3dCall.new(
+        CtrlHeader.plain(), Gpu3dRequest.GetCapsetInfo { index: 0 })
+    let info_bytes: [u8] = encoded(@info, @buf)
+    assert info_bytes.len() == 32, "GET_CAPSET_INFO is 32 bytes"
+    assert endian_read_u32_le(info_bytes, 0) == 0x0108, "GET_CAPSET_INFO"
+    assert endian_read_u32_le(info_bytes, 4) == 0, "no fence"
+    assert endian_read_u32_le(info_bytes, 24) == 0, "index 0"
+    assert endian_read_u32_le(info_bytes, 28) == 0, "pad"
+    assert VIRTIO_GPU_CMD_GET_CAPSET_INFO == 0x0108, "the kernel writer uses this opcode"
+    var same: [32]u8 = [0; 32]
+    assert write_get_capset_info(@same, 0u32), "the kernel writer fits"
+    var bi: i64 = 0
+    while bi < 32
+        assert same[bi] == info_bytes[bi], "one GET_CAPSET_INFO layout"
+        bi += 1
+    let cap: Gpu3dCall = Gpu3dCall.new(
+        CtrlHeader.plain(), Gpu3dRequest.GetCapset { id: 4, version: 1 })
+    let cap_bytes: [u8] = encoded(@cap, @buf)
+    assert endian_read_u32_le(cap_bytes, 0) == 0x0109, "GET_CAPSET"
+    assert endian_read_u32_le(cap_bytes, 24) == 4, "Venus"
+    assert endian_read_u32_le(cap_bytes, 28) == 1, "version"
+    0
+
+[[test]]
+fn test_wire_context_create_carries_init_and_name() -> i32
+    var buf: [96]u8 = [0; 96]
+    let debug_name: [4]u8 = [0x76, 0x65, 0x6e, 0x75]
+    let call: Gpu3dCall = Gpu3dCall.new(fenced(), Gpu3dRequest.CtxCreate {
+        nlen: 4, context_init: 4, name: @debug_name,
+    })
+    let bytes: [u8] = encoded(@call, @buf)
+    assert bytes.len() == 96, "CTX_CREATE is 96 bytes"
+    assert endian_read_u32_le(bytes, 0) == 0x0200, "CTX_CREATE"
+    assert endian_read_u32_le(bytes, 24) == 4, "nlen"
+    assert endian_read_u32_le(bytes, 28) == 4, "context_init"
+    assert bytes[32] == 0x76 and bytes[33] == 0x65 and bytes[34] == 0x6e and bytes[35] == 0x75, "the name"
+    assert bytes[36] == 0, "the name is padded"
+    assert bytes[95] == 0, "the last name byte"
+    match Gpu3dCall.decode(bytes)
+        Some(got) =>
+            match got.request
+                CtxCreate { nlen, context_init, name } =>
+                    assert nlen == 4, "nlen round trip"
+                    assert context_init == 4, "context_init round trip"
+                    assert name.len() == CTX_NAME_BYTES, "the name field is 64 bytes"
+                    assert name[0] == 0x76, "the name survived"
+                _ =>
+                    assert false, "a context create"
+            assert got.header.ctx_id == 9, "the context"
+            assert got.header.ring_idx == 3, "the ring"
+            assert got.header.fence_id == 0x1122_3344_5566_7788, "the fence"
+        None =>
+            assert false, "it decodes"
+    0
+
+[[test]]
+fn test_wire_attach_detach_and_uuid() -> i32
+    var buf: [32]u8 = [0; 32]
+    let attach: Gpu3dCall = Gpu3dCall.new(CtrlHeader.plain(), Gpu3dRequest.CtxAttachResource(7))
+    let attach_bytes: [u8] = encoded(@attach, @buf)
+    assert endian_read_u32_le(attach_bytes, 0) == 0x0202, "CTX_ATTACH_RESOURCE"
+    assert endian_read_u32_le(attach_bytes, 24) == 7, "resource"
+    assert endian_read_u32_le(attach_bytes, 28) == 0, "pad"
+    let detach: Gpu3dCall = Gpu3dCall.new(CtrlHeader.plain(), Gpu3dRequest.CtxDetachResource(7))
+    assert endian_read_u32_le(encoded(@detach, @buf), 0) == 0x0203, "CTX_DETACH_RESOURCE"
+    let uuid: Gpu3dCall = Gpu3dCall.new(CtrlHeader.plain(), Gpu3dRequest.ResourceAssignUuid(7))
+    assert endian_read_u32_le(encoded(@uuid, @buf), 0) == 0x010b, "RESOURCE_ASSIGN_UUID"
+    0
+
+[[test]]
+fn test_wire_submit_3d_carries_its_payload() -> i32
+    var buf: [40]u8 = [0; 40]
+    let payload: [4]u8 = [0xab, 0xcd, 0xef, 0x01]
+    let call: Gpu3dCall = Gpu3dCall.new(fenced(), Gpu3dRequest.Submit3d { bytes: @payload })
+    let wire: [u8] = encoded(@call, @buf)
+    assert wire.len() == 36, "header, size, pad, four payload bytes"
+    assert endian_read_u32_le(wire, 0) == 0x0207, "SUBMIT_3D"
+    assert VIRTIO_GPU_CMD_SUBMIT_3D == 0x0207, "the kernel writer uses this opcode"
+    var via: [40]u8 = [0; 40]
+    let via_n: i64 = match write_submit_3d(@via, fenced(), @payload)
+        Some(via_written) => via_written
+        None =>
+            assert false, "the kernel writer fits"
+            return 1
+    let via_bytes: [u8] = @via
+    same_bytes(via_bytes[0..via_n], wire)
+    assert endian_read_u32_le(wire, 24) == 4, "the payload size"
+    assert endian_read_u32_le(wire, 28) == 0, "pad"
+    assert wire[32] == 0xab and wire[35] == 0x01, "the payload"
+    match Gpu3dCall.decode(wire)
+        Some(got) =>
+            match got.request
+                Submit3d { bytes } =>
+                    assert bytes.len() == 4, "the payload view"
+                    assert bytes[0] == 0xab and bytes[3] == 0x01, "the same bytes"
+                _ =>
+                    assert false, "a submit"
+        None =>
+            assert false, "it decodes"
+    0
+
+[[test]]
+fn test_wire_create_blob_is_host3d_and_mappable() -> i32
+    var runs_buf: [16]u8 = [0; 16]
+    var list: [1]MemEntry = [MemEntry { addr: 0x8000, length: 4096 }]
+    let runs: MemEntries = match MemEntries.write(@runs_buf, @list)
+        Some(e) => e
+        None =>
+            assert false, "one run fits"
+            return 1
+    var buf: [80]u8 = [0; 80]
+    let call: Gpu3dCall = Gpu3dCall.new(CtrlHeader.plain(), Gpu3dRequest.ResourceCreateBlob {
+        resource: 5,
+        mem: 2,
+        flags: 1,
+        blob_id: 0x99,
+        size: 4096,
+        entries: runs,
+    })
+    let bytes: [u8] = encoded(@call, @buf)
+    assert bytes.len() == 72, "56 bytes plus one run"
+    assert endian_read_u32_le(bytes, 0) == 0x010c, "RESOURCE_CREATE_BLOB"
+    assert endian_read_u32_le(bytes, 24) == 5, "resource"
+    assert endian_read_u32_le(bytes, 28) == 2, "HOST3D"
+    assert endian_read_u32_le(bytes, 32) == 1, "USE_MAPPABLE"
+    assert endian_read_u32_le(bytes, 36) == 1, "one run"
+    assert endian_read_u64_le(bytes, 40) == 0x99, "blob id"
+    assert endian_read_u64_le(bytes, 48) == 4096, "size"
+    assert endian_read_u64_le(bytes, 56) == 0x8000, "the run's address"
+    match Gpu3dCall.decode(bytes)
+        Some(got) =>
+            match got.request
+                ResourceCreateBlob { resource, mem, flags, blob_id, size, entries } =>
+                    assert resource == 5 and mem == 2 and flags == 1, "the blob"
+                    assert blob_id == 0x99 and size == 4096, "id and size"
+                    assert entries.count() == 1, "the run"
+                _ =>
+                    assert false, "a blob"
+        None =>
+            assert false, "it decodes"
+    0
+
+[[test]]
+fn test_wire_map_unmap_and_the_offset_written_back() -> i32
+    var buf: [40]u8 = [0; 40]
+    let map: Gpu3dCall = Gpu3dCall.new(CtrlHeader.plain(), Gpu3dRequest.ResourceMapBlob(5))
+    let bytes: [u8] = encoded(@map, @buf)
+    assert bytes.len() == 40, "RESOURCE_MAP_BLOB is 40 bytes"
+    assert endian_read_u32_le(bytes, 0) == 0x0208, "RESOURCE_MAP_BLOB"
+    assert VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB == 0x0208, "the kernel writer uses this opcode"
+    assert endian_read_u32_le(bytes, 24) == 5, "resource"
+    assert endian_read_u64_le(bytes, 32) == 0, "the guest leaves the offset zero"
+    var map_via: [40]u8 = [0; 40]
+    let map_n: i64 = match write_map_blob(@map_via, CtrlHeader.plain(), 5)
+        Some(map_written) => map_written
+        None =>
+            assert false, "the kernel writer fits"
+            return 1
+    let map_bytes: [u8] = @map_via
+    same_bytes(map_bytes[0..map_n], bytes)
+    assert write_map_blob_offset(bytes, 0x5000), "the device can fill the offset"
+    match map_blob_offset(bytes)
+        Some(off) =>
+            assert off == 0x5000, "the offset reads back"
+        None =>
+            assert false, "the command is a map"
+    let unmap: Gpu3dCall = Gpu3dCall.new(CtrlHeader.plain(), Gpu3dRequest.ResourceUnmapBlob(5))
+    let unmap_wire: [u8] = encoded(@unmap, @buf)
+    assert endian_read_u32_le(unmap_wire, 0) == 0x0209, "RESOURCE_UNMAP_BLOB"
+    assert VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB == 0x0209, "the kernel writer uses this opcode"
+    var unmap_via: [32]u8 = [0; 32]
+    let unmap_n: i64 = match write_unmap_blob(@unmap_via, CtrlHeader.plain(), 5)
+        Some(unmap_written) => unmap_written
+        None =>
+            assert false, "the kernel writer fits"
+            return 1
+    let unmap_bytes: [u8] = @unmap_via
+    same_bytes(unmap_bytes[0..unmap_n], unmap_wire)
+    0
+
+[[test]]
+fn test_wire_set_scanout_blob_lays_out_its_planes() -> i32
+    var buf: [96]u8 = [0; 96]
+    let plane_strides: [4]u32 = [256, 0, 0, 0]
+    let plane_offsets: [4]u32 = [64, 0, 0, 0]
+    let call: Gpu3dCall = Gpu3dCall.new(CtrlHeader.plain(), Gpu3dRequest.SetScanoutBlob {
+        rect: GpuRect.new(1, 2, 64, 32),
+        scanout: 0,
+        resource: 5,
+        width: 64,
+        height: 32,
+        format: 2,
+        strides: plane_strides,
+        offsets: plane_offsets,
+    })
+    let bytes: [u8] = encoded(@call, @buf)
+    assert bytes.len() == 96, "SET_SCANOUT_BLOB is 96 bytes"
+    assert endian_read_u32_le(bytes, 0) == 0x010d, "SET_SCANOUT_BLOB"
+    assert endian_read_u32_le(bytes, 24) == 1, "x"
+    assert endian_read_u32_le(bytes, 28) == 2, "y"
+    assert endian_read_u32_le(bytes, 32) == 64, "rect width"
+    assert endian_read_u32_le(bytes, 36) == 32, "rect height"
+    assert endian_read_u32_le(bytes, 40) == 0, "scanout"
+    assert endian_read_u32_le(bytes, 44) == 5, "resource"
+    assert endian_read_u32_le(bytes, 48) == 64, "width"
+    assert endian_read_u32_le(bytes, 52) == 32, "height"
+    assert endian_read_u32_le(bytes, 56) == 2, "format"
+    assert endian_read_u32_le(bytes, 60) == 0, "pad"
+    assert endian_read_u32_le(bytes, 64) == 256, "stride 0"
+    assert endian_read_u32_le(bytes, 80) == 64, "offset 0"
+    match Gpu3dCall.decode(bytes)
+        Some(got) =>
+            match got.request
+                SetScanoutBlob { rect, scanout, resource, width, height, format, strides, offsets } =>
+                    assert rect.x == 1 and rect.y == 2 and rect.width == 64, "the rect"
+                    assert scanout == 0 and format == 2, "scanout and format"
+                    assert width == 64 and height == 32 and resource == 5, "the scanout"
+                    assert strides[0] == 256 and offsets[0] == 64, "plane 0"
+                _ =>
+                    assert false, "a scanout blob"
+        None =>
+            assert false, "it decodes"
+    0
+
+[[test]]
+fn test_wire_replies_capset_uuid_and_map_info() -> i32
+    var buf: [48]u8 = [0; 48]
+    let all: [u8] = @buf
+    let hdr: CtrlHeader = fenced()
+    write_capset_info(@buf, hdr, CapsetInfo { id: 4, max_version: 1, max_size: 8 })
+    assert endian_read_u32_le(@buf, 0) == 0x1102, "OK_CAPSET_INFO"
+    assert endian_read_u32_le(@buf, 4) == 3, "the fence flags echo"
+    assert endian_read_u32_le(@buf, 24) == 4, "capset id"
+    assert endian_read_u32_le(@buf, 28) == 1, "max version"
+    assert endian_read_u32_le(@buf, 32) == 8, "max size"
+    match read_capset_info(@buf)
+        Some(info) =>
+            assert info.id == 4 and info.max_version == 1 and info.max_size == 8, "the info"
+        None =>
+            assert false, "the info decodes"
+    let data: [4]u8 = [9, 8, 7, 6]
+    match write_capset(@buf, hdr, @data)
+        Some(n) =>
+            assert n == 28, "header plus four bytes"
+            assert endian_read_u32_le(@buf, 0) == 0x1103, "OK_CAPSET"
+            match read_capset(all[0..n])
+                Some(got) =>
+                    assert got.len() == 4, "four capset bytes"
+                    assert got[0] == 9, "the first capset byte"
+                    assert got[3] == 6, "the last capset byte"
+                None =>
+                    assert false, "the capset decodes"
+        None =>
+            assert false, "the capset fits"
+    let uuid: [16]u8 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    match write_uuid(@buf, hdr, @uuid)
+        Some(n) =>
+            assert n == 40, "OK_RESOURCE_UUID is 40 bytes"
+        None =>
+            assert false, "the uuid fits"
+    assert endian_read_u32_le(@buf, 0) == 0x1105, "OK_RESOURCE_UUID"
+    assert UUID_BYTES == 16, "a uuid is 16 bytes"
+    match read_uuid(@buf)
+        Some(got) =>
+            assert got.len() == 16 and got[0] == 1 and got[15] == 16, "the uuid"
+        None =>
+            assert false, "the uuid decodes"
+    write_map_info(@buf, hdr, 3)
+    assert endian_read_u32_le(@buf, 0) == 0x1106, "OK_MAP_INFO"
+    assert endian_read_u32_le(@buf, 24) == 3, "write-combine"
+    match read_map_info(@buf)
+        Some(info) =>
+            assert info == 3, "map info"
+        None =>
+            assert false, "the map info decodes"
+    assert Gpu3dReply.OkCapsetInfo as u32 == 0x1102, "the reply enum"
+    assert Gpu3dCommand.Submit3d as u32 == 0x0207, "the command enum"
+    0
+
+[[test]]
+fn test_wire_decode_refuses_a_short_or_unknown_3d_command() -> i32
+    var buf: [32]u8 = [0; 32]
+    endian_write_u32_le(@buf, 0, 0x0200)
+    assert Gpu3dCall.decode(@buf).is_none(), "CTX_CREATE is 96 bytes"
+    endian_write_u32_le(@buf, 0, 0x0204)
+    assert Gpu3dCall.decode(@buf).is_none(), "virgl 3D is not this codec"
+    endian_write_u32_le(@buf, 0, 0x0100)
+    assert Gpu3dCall.decode(@buf).is_none(), "a 2D command"
+    let short: [4]u8 = [0; 4]
+    assert not write_map_blob_offset(@short, 1), "a short map is not written"
+    match map_blob_offset(@short)
+        Some(_) =>
+            assert false, "a short map has no offset"
+        None => pass
+    0
+
+[[test]]
+fn test_wire_hand_bytes_decode_to_the_same_submit() -> i32
+    var raw: [36]u8 = [0; 36]
+    endian_write_u32_le(@raw, 0, 0x0207)
+    endian_write_u32_le(@raw, 4, 1)
+    endian_write_u32_le(@raw, 24, 4)
+    raw[32] = 1
+    raw[33] = 2
+    raw[34] = 3
+    raw[35] = 4
+    match Gpu3dCall.decode(@raw)
+        Some(got) =>
+            assert got.header.flags == 1, "the fence flag, and not the ring flag"
+            match got.request
+                Submit3d { bytes } =>
+                    assert bytes.len() == 4 and bytes[0] == 1 and bytes[3] == 4, "the hand-written payload"
+                _ =>
+                    assert false, "a submit"
+        None =>
+            assert false, "the spec bytes decode"
+    0

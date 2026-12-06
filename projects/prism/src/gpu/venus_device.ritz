@@ -1,0 +1,216 @@
+# venus_device: a Venus device on the virtio-gpu transport the software
+# Gpu sits beside. Commands for the cube's shaders and its draw are
+# written into a ring in a mapped HOST3D blob, at the offset
+# RESOURCE_MAP_BLOB wrote back. SUBMIT_3D of vkCreateRingMESA publishes
+# the ring, and SUBMIT_3D of vkNotifyRingMESA kicks it. The transport is
+# borrowed for each call; the ring bytes stay in the guest mapping.
+
+import ritzlib.endian { endian_write_u64_le }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+
+import backend.virtio_gpu { GpuTransport }
+import gpu.shaders { FRAGMENT_SPIRV, VERTEX_SPIRV }
+import gpu.venus_cs {
+    Cs,
+    encode_vk_cmd_draw, encode_vk_create_ring_mesa, encode_vk_create_shader_module,
+    encode_vk_notify_ring_mesa,
+    ring_create_info_mesa, shader_module_create_info,
+}
+import virtio_abi.gpu { CtrlHeader, GpuResponse, MemEntries, MemEntry, header_code }
+import virtio_abi.gpu3d {
+    Gpu3dCall, Gpu3dReply, Gpu3dRequest,
+    VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE, VIRTIO_GPU_BLOB_MEM_HOST3D, VIRTIO_GPU_CAPSET_VENUS,
+    map_blob_offset, read_capset_info,
+}
+
+# The ring blob: a header, then the command stream at RING_COMMAND.
+const RING_BYTES: i64 = 8192
+const RING_COMMAND: i64 = 64
+
+const CTX_ID: u32 = 1
+const RING_RESOURCE: u32 = 3
+const DEVICE_ID: u64 = 0x22
+const CMD_BUFFER: u64 = 0x11
+const SHADER_VERT: u64 = 0x101
+const SHADER_FRAG: u64 = 0x102
+const RING_ID: u64 = 0x201
+
+# The guest-side Venus device. `at` is the byte offset of its ring in the
+# guest mapping passed to `open_venus`.
+pub struct VenusDevice
+    at: u64
+
+impl VenusDevice
+    # Where the ring sits in the guest mapping, header included.
+    pub fn mapped_at(self: @VenusDevice) -> u64
+        self.at
+
+# Open a Venus device on `transport` and encode the cube's draw into the
+# mapped HOST3D ring in `guest`. None when the device has no Venus capset,
+# refuses a command, or `guest` cannot hold the ring at the map offset.
+pub fn open_venus<T: GpuTransport>(transport: @&T, guest: [u8]) -> Option<VenusDevice>
+    if not capset_is_venus(transport)
+        return None
+    let plain: CtrlHeader = CtrlHeader.plain()
+    let capset: Gpu3dRequest = Gpu3dRequest.GetCapset { id: VIRTIO_GPU_CAPSET_VENUS, version: 0u32 }
+    if not submit_call(transport, plain, capset)
+        return None
+    var name_buf: [1]u8 = [0; 1]
+    let name_all: [u8] = @name_buf
+    let ctx: CtrlHeader = CtrlHeader { flags: 0u32, fence_id: 0u64, ctx_id: CTX_ID, ring_idx: 0u8 }
+    if not submit_call(transport, ctx, Gpu3dRequest.CtxCreate {
+        nlen: 0u32,
+        context_init: VIRTIO_GPU_CAPSET_VENUS,
+        name: name_all[0..0],
+    })
+        return None
+    var scratch: [8]u8 = [0; 8]
+    let entries: MemEntries = match no_entries(@scratch)
+        Some(found) => found
+        None => return None
+    if not submit_call(transport, ctx, Gpu3dRequest.ResourceCreateBlob {
+        resource: RING_RESOURCE,
+        mem: VIRTIO_GPU_BLOB_MEM_HOST3D,
+        flags: VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE,
+        blob_id: 0u64,
+        size: RING_BYTES as u64,
+        entries: entries,
+    })
+        return None
+    if not submit_call(transport, ctx, Gpu3dRequest.CtxAttachResource(RING_RESOURCE))
+        return None
+    let at: u64 = match map_resource(transport, ctx, RING_RESOURCE)
+        Some(off) => off
+        None => return None
+    if not submit_ring_create(transport, ctx)
+        return None
+    let ring: [u8] = match guest_at(guest, at, RING_BYTES)
+        Some(bytes) => bytes
+        None => return None
+    if not write_cube(ring)
+        return None
+    if not submit_ring_notify(transport, ctx)
+        return None
+    Some(VenusDevice { at: at })
+
+fn capset_is_venus<T: GpuTransport>(transport: @&T) -> bool
+    var cmd: [64]u8 = [0; 64]
+    var resp: [64]u8 = [0; 64]
+    let ask: Gpu3dCall = Gpu3dCall.new(
+        CtrlHeader.plain(), Gpu3dRequest.GetCapsetInfo { index: 0u32 })
+    match ask.encode(@cmd)
+        Some(bytes) => transport.submit(bytes, @resp)
+        None => return false
+    match read_capset_info(@resp)
+        Some(info) => info.id == VIRTIO_GPU_CAPSET_VENUS
+        None => false
+
+fn no_entries(scratch: [u8]) -> Option<MemEntries>
+    var dummy: [1]MemEntry = [MemEntry { addr: 0u64, length: 0u32 }]
+    let runs: [MemEntry] = @dummy
+    MemEntries.write(scratch, runs[0..0])
+
+fn submit_call<T: GpuTransport>(transport: @&T, header: CtrlHeader, request: Gpu3dRequest) -> bool
+    let n: i64 = request.wire_len()
+    var cmd: Vec<u8> = vec_zeroed<u8>(n)
+    var resp: Vec<u8> = vec_zeroed<u8>(64)
+    let call: Gpu3dCall = Gpu3dCall.new(header, request)
+    match call.encode(span_from_vec(@cmd))
+        Some(bytes) =>
+            transport.submit(bytes, span_from_vec(@resp))
+            accepted(span_from_vec(@resp))
+        None => false
+
+# `n` bytes of `guest` at `offset`, or None when that window does not fit.
+fn guest_at(guest: [u8], offset: u64, n: i64) -> Option<[u8]>
+    if n < 0 or offset > 9223372036854775807u64
+        return None
+    let at: i64 = offset as i64
+    if at > guest.len() or n > guest.len() - at
+        return None
+    Some(guest[at..at + n])
+
+# Map `resource` and read the offset the device wrote back into the command.
+fn map_resource<T: GpuTransport>(transport: @&T, header: CtrlHeader, resource: u32) -> Option<u64>
+    let request: Gpu3dRequest = Gpu3dRequest.ResourceMapBlob(resource)
+    let n: i64 = request.wire_len()
+    var cmd: Vec<u8> = vec_zeroed<u8>(n)
+    var resp: Vec<u8> = vec_zeroed<u8>(64)
+    let call: Gpu3dCall = Gpu3dCall.new(header, request)
+    match call.encode(span_from_vec(@cmd))
+        Some(bytes) =>
+            transport.submit(bytes, span_from_vec(@resp))
+            if not accepted(span_from_vec(@resp))
+                return None
+            map_blob_offset(span_from_vec(@cmd))
+        None => None
+
+fn accepted(resp: [u8]) -> bool
+    match header_code(resp)
+        Some(code) =>
+            code == GpuResponse.OkNodata as u32 or
+                code == Gpu3dReply.OkCapsetInfo as u32 or
+                code == Gpu3dReply.OkCapset as u32 or
+                code == Gpu3dReply.OkMapInfo as u32
+        None => false
+
+fn submit_ring_create<T: GpuTransport>(transport: @&T, header: CtrlHeader) -> bool
+    var raw: [256]u8 = [0; 256]
+    var cs: Cs = Cs.new(@raw)
+    let info: ring_create_info_mesa = ring_create_info_mesa {
+        flags: 0u32,
+        resource_id: RING_RESOURCE,
+        offset: 0u64,
+        size: RING_BYTES as u64,
+        idle_timeout: 0u64,
+        head_offset: 0u64,
+        tail_offset: 8u64,
+        status_offset: 16u64,
+        buffer_offset: RING_COMMAND as u64,
+        buffer_size: (RING_BYTES - RING_COMMAND) as u64,
+        extra_offset: 0u64,
+        extra_size: 0u64,
+    }
+    encode_vk_create_ring_mesa(@&cs, RING_ID, true, @info)
+    if cs.failed()
+        return false
+    let all: [u8] = @raw
+    submit_call(transport, header, Gpu3dRequest.Submit3d { bytes: all[0..cs.written()] })
+
+fn submit_ring_notify<T: GpuTransport>(transport: @&T, header: CtrlHeader) -> bool
+    var raw: [32]u8 = [0; 32]
+    var cs: Cs = Cs.new(@raw)
+    encode_vk_notify_ring_mesa(@&cs, RING_ID, 1u32, 0u32)
+    if cs.failed()
+        return false
+    let all: [u8] = @raw
+    submit_call(transport, header, Gpu3dRequest.Submit3d { bytes: all[0..cs.written()] })
+
+# The cube's two SPIR-V modules and a 3-vertex draw, at byte 64 of `ring`.
+# The tail word at byte 8 is how many command bytes were written.
+fn write_cube(ring: [u8]) -> bool
+    if ring.len() < RING_BYTES
+        return false
+    let area: [u8] = ring[RING_COMMAND..RING_BYTES]
+    var cs: Cs = Cs.new(area)
+    let vert: [u32] = @VERTEX_SPIRV
+    let vert_info: shader_module_create_info = shader_module_create_info {
+        flags: 0u32,
+        code_size: (vert.len() * 4) as u64,
+        code: vert,
+    }
+    encode_vk_create_shader_module(@&cs, DEVICE_ID, true, @vert_info, true, SHADER_VERT)
+    let frag: [u32] = @FRAGMENT_SPIRV
+    let frag_info: shader_module_create_info = shader_module_create_info {
+        flags: 0u32,
+        code_size: (frag.len() * 4) as u64,
+        code: frag,
+    }
+    encode_vk_create_shader_module(@&cs, DEVICE_ID, true, @frag_info, true, SHADER_FRAG)
+    encode_vk_cmd_draw(@&cs, CMD_BUFFER, 3u32, 1u32, 0u32, 0u32)
+    if cs.failed()
+        return false
+    endian_write_u64_le(ring, 8, cs.written() as u64)
+    true

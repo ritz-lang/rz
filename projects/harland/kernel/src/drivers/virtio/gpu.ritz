@@ -17,6 +17,12 @@
 # (gpu_frame.ritz FlushPacer). The tick never waits for the device: it
 # collects the pair on a later tick. Bring-up runs before the tick looks at
 # the device, and polls each command to completion.
+#
+# Every control command bring-up sends goes out through post_chain: one
+# CtrlWindow.chain on the control queue. SUBMIT_3D and the blob map and
+# unmap are that same chain, posted by CtrlWindow in gpu_chain.ritz.
+# Bring-up does not send them. virtio_abi.gpu3d stays unlinked: the image
+# has to end below physical 8 MiB.
 
 import klog { klog, klog_dec, klog_hex }
 import ritzlib.result { Result }
@@ -37,9 +43,9 @@ import drivers.virtio.common {
 }
 import drivers.virtio.gpu_frame { FrameLayout, FlushPacer, frame_layout, response_of }
 import virtio_abi.virtq {
-    Virtqueue, VringDesc, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
-    vq_alloc_desc, vq_free_desc, vq_get_desc, vq_submit, vq_get_used,
+    Virtqueue, vq_free_desc, vq_get_desc, vq_get_used,
 }
+import drivers.virtio.gpu_chain { CtrlWindow }
 import virtio_abi.features { VIRTIO_F_VERSION_1 }
 import virtio_abi.gpu {
     VIRTIO_GPU_WANTED_FEATURES, VIRTIO_GPU_F_VIRGL, VIRTIO_GPU_F_EDID, VIRTIO_GPU_F_RESOURCE_BLOB,
@@ -47,7 +53,7 @@ import virtio_abi.gpu {
     VIRTIO_GPU_CONFIG_NUM_SCANOUTS, VIRTIO_GPU_CONFIG_NUM_CAPSETS, VIRTIO_GPU_SHM_ID_HOST_VISIBLE,
     VIRTIO_GPU_CONFIG_EVENTS_READ, VIRTIO_GPU_CONFIG_EVENTS_CLEAR, GpuEvents,
     GpuCommand, GpuFormat, GpuRect, GpuRequest, GpuResponse, MemEntries, MemEntry,
-    read_display_mode,
+    GET_CAPSET_INFO_BYTES, read_display_mode, write_get_capset_info,
 }
 
 # The one resource the driver creates (0 is "no resource"), and the
@@ -64,8 +70,9 @@ const COMMAND_TIMEOUT_US: u64 = 1000000
 
 # The DMA page the driver's commands and responses live in: four slots of
 # SLOT_BYTES, each a command and, from RESPONSE_AT, the response to it (a
-# display-info response, the largest, is 408 bytes). Slot 0 is bring-up's;
-# the tick's pair uses slots 1 and 2.
+# display-info response, the largest 2D one, is 408 bytes). Slot 0 is
+# bring-up's; the tick's pair uses slots 1 and 2. SUBMIT_3D and the blob
+# map and unmap use a slot of this same size.
 const SLOT_BYTES: i64 = 1024
 const RESPONSE_AT: i64 = 512
 const SLOT_BRINGUP: i64 = 0
@@ -246,6 +253,7 @@ fn virtio_gpu_init() -> Result<(), GpuInitError>
     if vio_device_ready(dev) != 0
         return Err(GpuInitError.NotReady)
     show_scanout()?
+    probe_capset()
     g_gpu.pacer = FlushPacer.new(FLUSH_TICKS)
     g_gpu.pair_heads = 0
     g_gpu.refusals = 0
@@ -366,27 +374,39 @@ fn post(slot: i64, req: @GpuRequest) -> bool
     let cmd: [u8] = match req.encode(g_gpu.dma[at..at + RESPONSE_AT])
         Some(bytes) => bytes
         None => return false
-    response(slot).zero()
-    let vq: *Virtqueue = g_gpu.ctrl
-    let head: i32 = vq_alloc_desc(vq)
-    if head < 0
-        return false
-    let tail: i32 = vq_alloc_desc(vq)
-    if tail < 0
-        vq_free_desc(vq, head as u16)
-        return false
-    let d: *VringDesc = vq_get_desc(vq, head as u16)
-    d.addr = g_gpu.dma_phys + at as u64
-    d.len = cmd.len() as u32
-    d.flags = VRING_DESC_F_NEXT
-    d.next = tail as u16
-    let r: *VringDesc = vq_get_desc(vq, tail as u16)
-    r.addr = g_gpu.dma_phys + (at + RESPONSE_AT) as u64
-    r.len = (SLOT_BYTES - RESPONSE_AT) as u32
-    r.flags = VRING_DESC_F_WRITE
-    r.next = 0
-    vq_submit(vq, head as u16)
-    true
+    post_chain(at, cmd.len())
+
+# Ask for capset 0 when the device has any. A device with none is the 2D
+# scanout, and a capset answer is not required for that scanout to show.
+# The question is the shared GET_CAPSET_INFO writer, on the same chain as
+# a 2D command.
+fn probe_capset()
+    if vio_read_config32(g_gpu.dev, VIRTIO_GPU_CONFIG_NUM_CAPSETS) == 0
+        return
+    let at: i64 = SLOT_BRINGUP * SLOT_BYTES
+    let cmd: [u8] = g_gpu.dma[at..at + RESPONSE_AT]
+    if not write_get_capset_info(cmd, 0u32)
+        return
+    if not post_chain(at, GET_CAPSET_INFO_BYTES)
+        return
+    vq_notify(g_gpu.ctrl)
+    let deadline: u64 = deadline_after_us(COMMAND_TIMEOUT_US)
+    while not reclaim_one()
+        if deadline_passed(deadline)
+            return
+
+# The command at `at`, `n` bytes long, then the slot's response half, as one
+# chain on the control queue. SUBMIT_3D and the blob map and unmap post
+# through the same CtrlWindow.chain.
+fn post_chain(at: i64, n: i64) -> bool
+    let win: CtrlWindow = CtrlWindow {
+        vq: g_gpu.ctrl,
+        dma_phys: g_gpu.dma_phys,
+        dma: g_gpu.dma,
+        slot_bytes: SLOT_BYTES,
+        response_at: RESPONSE_AT,
+    }
+    win.chain(at, n)
 
 # Free the descriptors of one chain the device finished. False when it has
 # finished none. A head the device names past the queue's size is

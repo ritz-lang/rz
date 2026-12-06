@@ -1,0 +1,104 @@
+# gpu_chain: one virtio-gpu control-queue chain.
+#
+# A command, then the writable response after it. drivers/virtio/gpu.ritz
+# posts every control command through CtrlWindow.chain, including the 2D
+# bring-up commands. SUBMIT_3D and the blob map and unmap are written into
+# a slot of the same window and posted through that chain. Bring-up does
+# not send those three. virtio_abi.gpu3d stays out of this module: linking
+# it would push the kernel image past physical 8 MiB.
+
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import virtio_abi.gpu {
+    CtrlHeader, write_map_blob, write_submit_3d, write_unmap_blob,
+}
+import virtio_abi.virtq {
+    Virtqueue, VringDesc, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
+    vq_alloc_desc, vq_free_desc, vq_get_desc, vq_submit,
+}
+
+# One control queue and the DMA window it posts into. `dma_phys` is the
+# device's address of `dma[0]`. `dma` must outlive the posts. A slot is
+# `slot_bytes` long and its response begins at `response_at`.
+pub struct CtrlWindow
+    vq: *Virtqueue
+    dma_phys: u64
+    dma: Span<u8>
+    slot_bytes: i64
+    response_at: i64
+
+impl CtrlWindow
+    # `slot`'s byte offset when that slot sits in the window.
+    fn slot_off(self: @CtrlWindow, slot: i64) -> Option<i64>
+        let at: i64 = slot * self.slot_bytes
+        if at < 0 or at + self.slot_bytes > self.dma.len()
+            return None
+        Some(at)
+
+    # The command at `at`, `n` bytes long, then the slot's response half,
+    # as one available chain. False when the window cannot hold the slot
+    # or the queue has no descriptors free.
+    pub fn chain(self: @CtrlWindow, at: i64, n: i64) -> bool
+        if at < 0 or n < 0 or self.response_at < 0 or self.slot_bytes < self.response_at
+            return false
+        if at + self.slot_bytes > self.dma.len()
+            return false
+        self.dma.slice(at + self.response_at, at + self.slot_bytes).zero()
+        let head: i32 = vq_alloc_desc(self.vq)
+        if head < 0
+            return false
+        let tail: i32 = vq_alloc_desc(self.vq)
+        if tail < 0
+            vq_free_desc(self.vq, head as u16)
+            return false
+        let cmd: *VringDesc = vq_get_desc(self.vq, head as u16)
+        cmd.addr = self.dma_phys + at as u64
+        cmd.len = n as u32
+        cmd.flags = VRING_DESC_F_NEXT
+        cmd.next = tail as u16
+        let reply: *VringDesc = vq_get_desc(self.vq, tail as u16)
+        reply.addr = self.dma_phys + (at + self.response_at) as u64
+        reply.len = (self.slot_bytes - self.response_at) as u32
+        reply.flags = VRING_DESC_F_WRITE
+        reply.next = 0
+        vq_submit(self.vq, head as u16)
+        true
+
+    # SUBMIT_3D for `payload` in `slot`. False when the slot is outside the
+    # window, the command does not fit, or the queue has no descriptors free.
+    pub fn post_submit_3d(
+        self: @CtrlWindow, slot: i64, hdr: CtrlHeader, payload: [u8]
+    ) -> bool
+        let at: i64 = match self.slot_off(slot)
+            Some(off) => off
+            None => return false
+        let cmd: [u8] = self.dma[at..at + self.response_at]
+        let n: i64 = match write_submit_3d(cmd, hdr, payload)
+            Some(written) => written
+            None => return false
+        self.chain(at, n)
+
+    # RESOURCE_MAP_BLOB for `resource` in `slot`. False when the slot is
+    # outside the window or the queue has no descriptors free. The map
+    # offset stays zero: the device writes it back.
+    pub fn post_map_blob(self: @CtrlWindow, slot: i64, hdr: CtrlHeader, resource: u32) -> bool
+        let at: i64 = match self.slot_off(slot)
+            Some(off) => off
+            None => return false
+        let cmd: [u8] = self.dma[at..at + self.response_at]
+        let n: i64 = match write_map_blob(cmd, hdr, resource)
+            Some(written) => written
+            None => return false
+        self.chain(at, n)
+
+    # RESOURCE_UNMAP_BLOB for `resource` in `slot`. False when the slot is
+    # outside the window or the queue has no descriptors free.
+    pub fn post_unmap_blob(self: @CtrlWindow, slot: i64, hdr: CtrlHeader, resource: u32) -> bool
+        let at: i64 = match self.slot_off(slot)
+            Some(off) => off
+            None => return false
+        let cmd: [u8] = self.dma[at..at + self.response_at]
+        let n: i64 = match write_unmap_blob(cmd, hdr, resource)
+            Some(written) => written
+            None => return false
+        self.chain(at, n)

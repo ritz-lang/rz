@@ -1,0 +1,138 @@
+# Venus: the generated encoder matches Mesa's bytes for a draw and a fence,
+# and the Venus device puts the cube's SPIR-V and that draw in a HOST3D
+# ring and kicks the ring with SUBMIT_3D.
+
+import ritzlib.endian { endian_read_u32_le, endian_read_u64_le }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.span { span_from_vec }
+
+import backend.virtio_gpu { DmaRegion }
+import backend.virtio_gpu_mock { MockGpu }
+import gpu.frame { Frame, Tally, frame_new }
+import gpu.renderer { gpu_open_venus }
+import gpu.venus_cs {
+    Cs, Dec,
+    decode_vk_cmd_draw, decode_vk_create_fence,
+    encode_vk_cmd_draw, encode_vk_create_fence,
+    fence_create_info,
+}
+import virtio_abi.gpu3d { VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE, VIRTIO_GPU_BLOB_MEM_HOST3D }
+
+# tools/venus/mesa_oracle.c, vkCmdDraw: command buffer 0x11, 3 vertices.
+const DRAW_ORACLE: [32]u8 = [
+    106, 0, 0, 0, 0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0, 0,
+    3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+# tools/venus/mesa_oracle.c, vkCreateFence: device 0x22, sType 8, fence 0x33.
+const FENCE_ORACLE: [48]u8 = [
+    35, 0, 0, 0, 0, 0, 0, 0, 34, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 1, 0, 0, 0, 51, 0, 0, 0, 0, 0, 0, 0,
+]
+
+const GUEST_BASE: u64 = 0x4000_0000
+const SPIRV_MAGIC: u32 = 0x07230203
+
+fn region(ram: @Vec<u8>) -> DmaRegion
+    DmaRegion { phys: GUEST_BASE, bytes: span_from_vec(ram) }
+
+fn contains_word(bytes: [u8], word: u32) -> bool
+    var at: i64 = 0
+    while at + 4 <= bytes.len()
+        if endian_read_u32_le(bytes, at) == word
+            return true
+        at += 4
+    false
+
+fn same_words(got: [u8], want: [u8]) -> bool
+    if got.len() != want.len()
+        return false
+    var at: i64 = 0
+    while at + 4 <= got.len()
+        if endian_read_u32_le(got, at) != endian_read_u32_le(want, at)
+            return false
+        at += 4
+    true
+
+[[test]]
+fn test_mesa_encoder_matches_the_draw_and_fence_bytes() -> i32
+    var draw_buf: [32]u8 = [0; 32]
+    var draw_cs: Cs = Cs.new(@draw_buf)
+    encode_vk_cmd_draw(@&draw_cs, 0x11u64, 3u32, 1u32, 0u32, 0u32)
+    assert not draw_cs.failed(), "the draw fits"
+    assert draw_cs.written() == 32, "vkCmdDraw is 32 bytes"
+    let draw_all: [u8] = @draw_buf
+    assert same_words(draw_all[0..32], @DRAW_ORACLE), "the draw matches Mesa"
+    var draw_dec: Dec = Dec.new(draw_all[0..32])
+    match decode_vk_cmd_draw(@&draw_dec)
+        Some(decoded) =>
+            assert decoded.command_buffer == 0x11u64, "the command buffer"
+            assert decoded.vertex_count == 3u32, "three vertices"
+            assert decoded.instance_count == 1u32, "one instance"
+        None =>
+            assert false, "the draw decodes"
+
+    let info: fence_create_info = fence_create_info { flags: 0u32 }
+    var fence_buf: [48]u8 = [0; 48]
+    var fence_cs: Cs = Cs.new(@fence_buf)
+    encode_vk_create_fence(@&fence_cs, 0x22u64, true, @info, true, 0x33u64)
+    assert not fence_cs.failed(), "the fence fits"
+    assert fence_cs.written() == 48, "vkCreateFence is 48 bytes"
+    let fence_all: [u8] = @fence_buf
+    assert same_words(fence_all[0..48], @FENCE_ORACLE), "the fence matches Mesa"
+    var fence_dec: Dec = Dec.new(fence_all[0..48])
+    match decode_vk_create_fence(@&fence_dec)
+        Some(decoded_fence) =>
+            assert decoded_fence.device == 0x22u64, "the device"
+            assert decoded_fence.fence == 0x33u64, "the fence id"
+            assert decoded_fence.has_fence, "the fence id is present"
+        None =>
+            assert false, "the fence decodes"
+    0
+
+[[test]]
+fn test_venus_device_encodes_the_cube_draw_and_kicks_the_ring() -> i32
+    var ram: Vec<u8> = vec_zeroed<u8>(65536)
+    var dev: MockGpu = MockGpu.with_venus(8, 8, region(@ram))
+    match gpu_open_venus(@&dev, span_from_vec(@ram))
+        Some(device) =>
+            match dev.last_blob()
+                Some(blob) =>
+                    assert blob.mem == VIRTIO_GPU_BLOB_MEM_HOST3D, "HOST3D"
+                    let mappable: u32 = VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE
+                    assert (blob.flags & mappable) == mappable, "USE_MAPPABLE"
+                    assert blob.mapped, "the ring is mapped"
+                    let at: i64 = match dev.mapped_offset(blob.id)
+                        Some(off) => off as i64
+                        None =>
+                            assert false, "the ring's map offset"
+                            0
+                    assert device.mapped_at() == at as u64, "the device records the map offset"
+                    let guest: [u8] = span_from_vec(@ram)
+                    let n: i64 = blob.size as i64
+                    assert at >= 0, "the offset is in range"
+                    assert n > 64, "the ring holds a header and a command"
+                    assert at + n <= guest.len(), "the ring fits in the guest mapping"
+                    let ring: [u8] = guest[at..at + n]
+                    assert contains_word(ring, SPIRV_MAGIC), "the cube's SPIR-V is in the blob"
+                    assert contains_word(ring, 106u32), "vkCmdDraw is in the blob"
+                    assert endian_read_u64_le(ring, 8) > 0, "the ring tail counts the command bytes"
+                None =>
+                    assert false, "the ring blob was created"
+        None =>
+            assert false, "the Venus device opens"
+    let kick: [u8] = dev.submit_bytes()
+    assert kick.len() >= 4, "the kick has a command type"
+    assert endian_read_u32_le(kick, 0) == 190u32, "SUBMIT_3D kicks with vkNotifyRingMESA"
+    0
+
+[[test]]
+fn test_check_venus_rejects_a_blank_frame() -> i32
+    let frame: Frame = frame_new()
+    let tally: Tally = frame.tally()
+    match tally.check_venus(0.0, 8)
+        Ok(_) =>
+            assert false, "a blank frame is not a cube"
+        Err(_) => pass
+    0

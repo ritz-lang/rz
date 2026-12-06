@@ -1,0 +1,439 @@
+# gpu3d: the virtio-gpu 3D and blob commands Venus sends, byte for byte.
+#
+# Layouts are Linux's virtio_gpu.h (the virtio 1.2 3D commands, plus the
+# blob and context-init commands QEMU and the kernel added). Every command
+# is the 24-byte control header from virtio_abi.gpu, then its own fields,
+# little-endian. A command is encoded into bytes the caller owns.
+
+import ritzlib.endian {
+    endian_read_u32_le, endian_read_u64_le, endian_write_u32_le, endian_write_u64_le,
+}
+import ritzlib.option { Option }
+
+import virtio_abi.gpu {
+    HEADER_BYTES, MEM_ENTRY_BYTES,
+    CtrlHeader, GpuRect, MemEntries,
+    read_ctrl_header, write_capset_info_body, write_ctrl_header,
+    write_map_blob_body, write_submit_3d_body, write_unmap_blob_body,
+}
+
+# Capset id of the Venus protocol (VIRTIO_GPU_CAPSET_VENUS).
+pub const VIRTIO_GPU_CAPSET_VENUS: u32 = 4
+
+# Where a blob's pages live. HOST3D is host memory the guest maps.
+pub const VIRTIO_GPU_BLOB_MEM_GUEST: u32 = 1
+pub const VIRTIO_GPU_BLOB_MEM_HOST3D: u32 = 2
+pub const VIRTIO_GPU_BLOB_MEM_HOST3D_GUEST: u32 = 3
+
+# RESOURCE_CREATE_BLOB flags. USE_MAPPABLE is what RESOURCE_MAP_BLOB needs.
+pub const VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE: u32 = 1
+pub const VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE: u32 = 2
+pub const VIRTIO_GPU_BLOB_FLAG_USE_CROSS_DEVICE: u32 = 4
+
+# Low byte of CTX_CREATE's context_init: the capset the context speaks.
+pub const VIRTIO_GPU_CONTEXT_INIT_CAPSET_ID_MASK: u32 = 0xff
+
+# debug_name[64] on CTX_CREATE.
+pub const CTX_NAME_BYTES: i64 = 64
+# A UUID is 16 bytes.
+pub const UUID_BYTES: i64 = 16
+# SET_SCANOUT_BLOB carries four strides and four offsets.
+pub const PLANE_COUNT: i64 = 4
+
+const CAPSET_INFO_BYTES: i64 = 32
+const CAPSET_BYTES: i64 = 32
+const CTX_CREATE_BYTES: i64 = 96
+const CTX_RESOURCE_BYTES: i64 = 32
+const SUBMIT_HEAD_BYTES: i64 = 32
+const CREATE_BLOB_BYTES: i64 = 56
+const MAP_BLOB_BYTES: i64 = 40
+const UNMAP_BLOB_BYTES: i64 = 32
+const ASSIGN_UUID_BYTES: i64 = 32
+const SCANOUT_BLOB_BYTES: i64 = 96
+
+const CAPSET_INFO_RESP_BYTES: i64 = 40
+const MAP_INFO_RESP_BYTES: i64 = 32
+const UUID_RESP_BYTES: i64 = 40
+
+# RESOURCE_MAP_BLOB's map_info. WC is the cache mode of a host-3D mapping.
+pub const VIRTIO_GPU_MAP_CACHE_NONE: u32 = 0
+pub const VIRTIO_GPU_MAP_CACHE_CACHED: u32 = 1
+pub const VIRTIO_GPU_MAP_CACHE_UNCACHED: u32 = 2
+pub const VIRTIO_GPU_MAP_CACHE_WC: u32 = 3
+
+# The type field of a 3D or blob command.
+pub enum Gpu3dCommand: u32
+    GetCapsetInfo = 0x0108
+    GetCapset = 0x0109
+    ResourceAssignUuid = 0x010b
+    ResourceCreateBlob = 0x010c
+    SetScanoutBlob = 0x010d
+    CtxCreate = 0x0200
+    CtxDestroy = 0x0201
+    CtxAttachResource = 0x0202
+    CtxDetachResource = 0x0203
+    Submit3d = 0x0207
+    ResourceMapBlob = 0x0208
+    ResourceUnmapBlob = 0x0209
+
+# One response a 3D or blob command draws, besides OK_NODATA.
+pub enum Gpu3dReply: u32
+    OkCapsetInfo = 0x1102
+    OkCapset = 0x1103
+    OkResourceUuid = 0x1105
+    OkMapInfo = 0x1106
+
+# What GET_CAPSET_INFO reports for one index.
+pub struct CapsetInfo
+    id: u32
+    max_version: u32
+    max_size: u32
+
+# A 3D or blob command, without its header. Each variant carries the fields
+# its layout has. A submit's bytes and a blob's runs are views of the
+# command that held them.
+pub enum Gpu3dRequest
+    GetCapsetInfo
+        index: u32
+    GetCapset
+        id: u32
+        version: u32
+    ResourceAssignUuid(u32)
+    ResourceCreateBlob
+        resource: u32
+        mem: u32
+        flags: u32
+        blob_id: u64
+        size: u64
+        entries: MemEntries
+    SetScanoutBlob
+        rect: GpuRect
+        scanout: u32
+        resource: u32
+        width: u32
+        height: u32
+        format: u32
+        strides: [4]u32
+        offsets: [4]u32
+    CtxCreate
+        nlen: u32
+        context_init: u32
+        name: [u8]
+    CtxDestroy
+    CtxAttachResource(u32)
+    CtxDetachResource(u32)
+    Submit3d
+        bytes: [u8]
+    ResourceMapBlob(u32)
+    ResourceUnmapBlob(u32)
+
+impl Gpu3dRequest
+    pub fn command(self: @Gpu3dRequest) -> Gpu3dCommand
+        match *self
+            GetCapsetInfo => Gpu3dCommand.GetCapsetInfo
+            GetCapset => Gpu3dCommand.GetCapset
+            ResourceAssignUuid => Gpu3dCommand.ResourceAssignUuid
+            ResourceCreateBlob => Gpu3dCommand.ResourceCreateBlob
+            SetScanoutBlob => Gpu3dCommand.SetScanoutBlob
+            CtxCreate => Gpu3dCommand.CtxCreate
+            CtxDestroy => Gpu3dCommand.CtxDestroy
+            CtxAttachResource => Gpu3dCommand.CtxAttachResource
+            CtxDetachResource => Gpu3dCommand.CtxDetachResource
+            Submit3d => Gpu3dCommand.Submit3d
+            ResourceMapBlob => Gpu3dCommand.ResourceMapBlob
+            ResourceUnmapBlob => Gpu3dCommand.ResourceUnmapBlob
+
+    # How many bytes the command takes on the wire, header included.
+    pub fn wire_len(self: @Gpu3dRequest) -> i64
+        match *self
+            GetCapsetInfo => CAPSET_INFO_BYTES
+            GetCapset => CAPSET_BYTES
+            ResourceAssignUuid => ASSIGN_UUID_BYTES
+            ResourceCreateBlob(_, _, _, _, _, entries) => CREATE_BLOB_BYTES + entries.bytes.len()
+            SetScanoutBlob => SCANOUT_BLOB_BYTES
+            CtxCreate => CTX_CREATE_BYTES
+            CtxDestroy => HEADER_BYTES
+            CtxAttachResource => CTX_RESOURCE_BYTES
+            CtxDetachResource => CTX_RESOURCE_BYTES
+            Submit3d(bytes) => SUBMIT_HEAD_BYTES + bytes.len()
+            ResourceMapBlob => MAP_BLOB_BYTES
+            ResourceUnmapBlob => UNMAP_BLOB_BYTES
+
+# A 3D or blob command and the header it travels with.
+pub struct Gpu3dCall
+    header: CtrlHeader
+    request: Gpu3dRequest
+
+impl Gpu3dCall
+    pub fn new(header: CtrlHeader, request: Gpu3dRequest) -> Gpu3dCall
+        Gpu3dCall { header: header, request: request }
+
+    # The call's bytes at the start of `buf`, viewing it. None when `buf`
+    # is shorter than the command, or a context name is longer than 64.
+    pub fn encode(self: @Gpu3dCall, buf: [u8]) -> Option<[u8]>
+        let n: i64 = self.request.wire_len()
+        if buf.len() < n
+            return None
+        match self.request
+            CtxCreate(_, _, name) =>
+                if name.len() > CTX_NAME_BYTES
+                    return None
+            _ => pass
+        let out: [u8] = buf[0..n]
+        write_ctrl_header(out, self.request.command() as u32, self.header)
+        match self.request
+            GetCapsetInfo { index } => write_capset_info_body(out, index)
+            GetCapset { id, version } =>
+                endian_write_u32_le(out, 24, id)
+                endian_write_u32_le(out, 28, version)
+            ResourceAssignUuid(resource) => write_resource(out, resource)
+            ResourceCreateBlob { resource, mem, flags, blob_id, size, entries } =>
+                endian_write_u32_le(out, 24, resource)
+                endian_write_u32_le(out, 28, mem)
+                endian_write_u32_le(out, 32, flags)
+                endian_write_u32_le(out, 36, entries.count() as u32)
+                endian_write_u64_le(out, 40, blob_id)
+                endian_write_u64_le(out, 48, size)
+                if entries.bytes.len() > 0
+                    let tail: [u8] = out[CREATE_BLOB_BYTES..n]
+                    let _ = tail.copy_from(entries.bytes)
+            SetScanoutBlob { rect, scanout, resource, width, height, format, strides, offsets } =>
+                write_rect(out, HEADER_BYTES, rect)
+                endian_write_u32_le(out, 40, scanout)
+                endian_write_u32_le(out, 44, resource)
+                endian_write_u32_le(out, 48, width)
+                endian_write_u32_le(out, 52, height)
+                endian_write_u32_le(out, 56, format)
+                endian_write_u32_le(out, 60, 0)
+                write_planes(out, 64, strides, offsets)
+            CtxCreate { nlen, context_init, name } =>
+                endian_write_u32_le(out, 24, nlen)
+                endian_write_u32_le(out, 28, context_init)
+                write_name(out, 32, name)
+            CtxDestroy => pass
+            CtxAttachResource(resource) => write_resource(out, resource)
+            CtxDetachResource(resource) => write_resource(out, resource)
+            Submit3d(bytes) => write_submit_3d_body(out, bytes)
+            ResourceMapBlob(resource) => write_map_blob_body(out, resource)
+            ResourceUnmapBlob(resource) => write_unmap_blob_body(out, resource)
+        Some(out)
+
+    # The call `bytes` hold. A submit views its payload in `bytes`; a blob
+    # views its runs. None for an unknown type, a short command, or a
+    # submit or blob whose tail is shorter than it claims.
+    pub fn decode(bytes: [u8]) -> Option<Gpu3dCall>
+        if bytes.len() < HEADER_BYTES
+            return None
+        let header: CtrlHeader = read_ctrl_header(bytes)?
+        let command: Gpu3dCommand = Gpu3dCommand.from(endian_read_u32_le(bytes, 0))?
+        let request: Gpu3dRequest = match command
+            GetCapsetInfo =>
+                if bytes.len() < CAPSET_INFO_BYTES
+                    return None
+                Gpu3dRequest.GetCapsetInfo { index: endian_read_u32_le(bytes, 24) }
+            GetCapset =>
+                if bytes.len() < CAPSET_BYTES
+                    return None
+                Gpu3dRequest.GetCapset {
+                    id: endian_read_u32_le(bytes, 24),
+                    version: endian_read_u32_le(bytes, 28),
+                }
+            ResourceAssignUuid =>
+                if bytes.len() < ASSIGN_UUID_BYTES
+                    return None
+                Gpu3dRequest.ResourceAssignUuid(endian_read_u32_le(bytes, 24))
+            ResourceCreateBlob => decode_blob(bytes)?
+            SetScanoutBlob =>
+                if bytes.len() < SCANOUT_BLOB_BYTES
+                    return None
+                Gpu3dRequest.SetScanoutBlob {
+                    rect: read_rect(bytes, HEADER_BYTES),
+                    scanout: endian_read_u32_le(bytes, 40),
+                    resource: endian_read_u32_le(bytes, 44),
+                    width: endian_read_u32_le(bytes, 48),
+                    height: endian_read_u32_le(bytes, 52),
+                    format: endian_read_u32_le(bytes, 56),
+                    strides: read_u32x4(bytes, 64),
+                    offsets: read_u32x4(bytes, 80),
+                }
+            CtxCreate =>
+                if bytes.len() < CTX_CREATE_BYTES
+                    return None
+                Gpu3dRequest.CtxCreate {
+                    nlen: endian_read_u32_le(bytes, 24),
+                    context_init: endian_read_u32_le(bytes, 28),
+                    name: bytes[32..32 + CTX_NAME_BYTES],
+                }
+            CtxDestroy => Gpu3dRequest.CtxDestroy
+            CtxAttachResource =>
+                if bytes.len() < CTX_RESOURCE_BYTES
+                    return None
+                Gpu3dRequest.CtxAttachResource(endian_read_u32_le(bytes, 24))
+            CtxDetachResource =>
+                if bytes.len() < CTX_RESOURCE_BYTES
+                    return None
+                Gpu3dRequest.CtxDetachResource(endian_read_u32_le(bytes, 24))
+            Submit3d =>
+                if bytes.len() < SUBMIT_HEAD_BYTES
+                    return None
+                let size: i64 = endian_read_u32_le(bytes, 24) as i64
+                if size > bytes.len() - SUBMIT_HEAD_BYTES
+                    return None
+                Gpu3dRequest.Submit3d { bytes: bytes[SUBMIT_HEAD_BYTES..SUBMIT_HEAD_BYTES + size] }
+            ResourceMapBlob =>
+                if bytes.len() < MAP_BLOB_BYTES
+                    return None
+                Gpu3dRequest.ResourceMapBlob(endian_read_u32_le(bytes, 24))
+            ResourceUnmapBlob =>
+                if bytes.len() < UNMAP_BLOB_BYTES
+                    return None
+                Gpu3dRequest.ResourceUnmapBlob(endian_read_u32_le(bytes, 24))
+        Some(Gpu3dCall { header: header, request: request })
+
+# The capset id in a context_init word: its low byte.
+pub fn capset_of_init(context_init: u32) -> u32
+    context_init & VIRTIO_GPU_CONTEXT_INIT_CAPSET_ID_MASK
+
+# OK_CAPSET_INFO for `info`, echoing `hdr`, into `out` (40 bytes).
+pub fn write_capset_info(out: [u8], hdr: CtrlHeader, info: CapsetInfo)
+    write_ctrl_header(out, Gpu3dReply.OkCapsetInfo as u32, hdr)
+    endian_write_u32_le(out, 24, info.id)
+    endian_write_u32_le(out, 28, info.max_version)
+    endian_write_u32_le(out, 32, info.max_size)
+    endian_write_u32_le(out, 36, 0)
+
+# The capset info in an OK_CAPSET_INFO response.
+pub fn read_capset_info(bytes: [u8]) -> Option<CapsetInfo>
+    if bytes.len() < CAPSET_INFO_RESP_BYTES
+        return None
+    if endian_read_u32_le(bytes, 0) != Gpu3dReply.OkCapsetInfo as u32
+        return None
+    Some(CapsetInfo {
+        id: endian_read_u32_le(bytes, 24),
+        max_version: endian_read_u32_le(bytes, 28),
+        max_size: endian_read_u32_le(bytes, 32),
+    })
+
+# OK_CAPSET: the header then `data`. Returns how many bytes were written,
+# or None when `out` cannot hold the header and `data`.
+pub fn write_capset(out: [u8], hdr: CtrlHeader, data: [u8]) -> Option<i64>
+    let n: i64 = HEADER_BYTES + data.len()
+    if out.len() < n
+        return None
+    write_ctrl_header(out, Gpu3dReply.OkCapset as u32, hdr)
+    if data.len() > 0
+        let _ = out[HEADER_BYTES..n].copy_from(data)
+    Some(n)
+
+# The capset bytes of an OK_CAPSET response, viewing `bytes`.
+pub fn read_capset(bytes: [u8]) -> Option<[u8]>
+    if bytes.len() < HEADER_BYTES
+        return None
+    if endian_read_u32_le(bytes, 0) != Gpu3dReply.OkCapset as u32
+        return None
+    Some(bytes[HEADER_BYTES..bytes.len()])
+
+# OK_RESOURCE_UUID echoing `hdr`. `uuid` is 16 bytes; a shorter one is refused.
+pub fn write_uuid(out: [u8], hdr: CtrlHeader, uuid: [u8]) -> Option<i64>
+    if uuid.len() < UUID_BYTES or out.len() < UUID_RESP_BYTES
+        return None
+    write_ctrl_header(out, Gpu3dReply.OkResourceUuid as u32, hdr)
+    let _ = out[HEADER_BYTES..HEADER_BYTES + UUID_BYTES].copy_from(uuid[0..UUID_BYTES])
+    Some(UUID_RESP_BYTES)
+
+# The 16 uuid bytes of an OK_RESOURCE_UUID response.
+pub fn read_uuid(bytes: [u8]) -> Option<[u8]>
+    if bytes.len() < UUID_RESP_BYTES
+        return None
+    if endian_read_u32_le(bytes, 0) != Gpu3dReply.OkResourceUuid as u32
+        return None
+    Some(bytes[HEADER_BYTES..HEADER_BYTES + UUID_BYTES])
+
+# OK_MAP_INFO echoing `hdr`. The map's offset is not in this response: the
+# device writes it back into the RESOURCE_MAP_BLOB command.
+pub fn write_map_info(out: [u8], hdr: CtrlHeader, map_info: u32)
+    write_ctrl_header(out, Gpu3dReply.OkMapInfo as u32, hdr)
+    endian_write_u32_le(out, 24, map_info)
+    endian_write_u32_le(out, 28, 0)
+
+# The map_info word of an OK_MAP_INFO response.
+pub fn read_map_info(bytes: [u8]) -> Option<u32>
+    if bytes.len() < MAP_INFO_RESP_BYTES
+        return None
+    if endian_read_u32_le(bytes, 0) != Gpu3dReply.OkMapInfo as u32
+        return None
+    Some(endian_read_u32_le(bytes, 24))
+
+# The offset a device wrote back into a RESOURCE_MAP_BLOB command.
+pub fn map_blob_offset(cmd: [u8]) -> Option<u64>
+    if cmd.len() < MAP_BLOB_BYTES
+        return None
+    if endian_read_u32_le(cmd, 0) != Gpu3dCommand.ResourceMapBlob as u32
+        return None
+    Some(endian_read_u64_le(cmd, 32))
+
+# Write `offset` into a RESOURCE_MAP_BLOB command, where the device reports
+# the mapping. False when `cmd` is not that command.
+pub fn write_map_blob_offset(cmd: [u8], offset: u64) -> bool
+    if cmd.len() < MAP_BLOB_BYTES
+        return false
+    if endian_read_u32_le(cmd, 0) != Gpu3dCommand.ResourceMapBlob as u32
+        return false
+    endian_write_u64_le(cmd, 32, offset)
+    true
+
+fn decode_blob(bytes: [u8]) -> Option<Gpu3dRequest>
+    if bytes.len() < CREATE_BLOB_BYTES
+        return None
+    let count: i64 = endian_read_u32_le(bytes, 36) as i64
+    if count > (bytes.len() - CREATE_BLOB_BYTES) / MEM_ENTRY_BYTES
+        return None
+    let runs: [u8] = bytes[CREATE_BLOB_BYTES..CREATE_BLOB_BYTES + count * MEM_ENTRY_BYTES]
+    Some(Gpu3dRequest.ResourceCreateBlob {
+        resource: endian_read_u32_le(bytes, 24),
+        mem: endian_read_u32_le(bytes, 28),
+        flags: endian_read_u32_le(bytes, 32),
+        blob_id: endian_read_u64_le(bytes, 40),
+        size: endian_read_u64_le(bytes, 48),
+        entries: MemEntries { bytes: runs },
+    })
+
+fn write_resource(out: [u8], resource: u32)
+    endian_write_u32_le(out, 24, resource)
+    endian_write_u32_le(out, 28, 0)
+
+fn write_rect(out: [u8], at: i64, r: GpuRect)
+    endian_write_u32_le(out, at, r.x)
+    endian_write_u32_le(out, at + 4, r.y)
+    endian_write_u32_le(out, at + 8, r.width)
+    endian_write_u32_le(out, at + 12, r.height)
+
+fn read_rect(bytes: [u8], at: i64) -> GpuRect
+    GpuRect {
+        x: endian_read_u32_le(bytes, at),
+        y: endian_read_u32_le(bytes, at + 4),
+        width: endian_read_u32_le(bytes, at + 8),
+        height: endian_read_u32_le(bytes, at + 12),
+    }
+
+fn write_planes(out: [u8], at: i64, strides: [4]u32, offsets: [4]u32)
+    for i in 0..PLANE_COUNT
+        endian_write_u32_le(out, at + i * 4, strides[i])
+        endian_write_u32_le(out, at + PLANE_COUNT * 4 + i * 4, offsets[i])
+
+fn read_u32x4(bytes: [u8], at: i64) -> [4]u32
+    [
+        endian_read_u32_le(bytes, at),
+        endian_read_u32_le(bytes, at + 4),
+        endian_read_u32_le(bytes, at + 8),
+        endian_read_u32_le(bytes, at + 12),
+    ]
+
+fn write_name(out: [u8], at: i64, name: [u8])
+    var raw: [64]u8 = [0; 64]
+    var i: i64 = 0
+    let n: i64 = name.len()
+    while i < CTX_NAME_BYTES and i < n
+        raw[i] = name[i]
+        i += 1
+    let _ = out[at..at + CTX_NAME_BYTES].copy_from(@raw)

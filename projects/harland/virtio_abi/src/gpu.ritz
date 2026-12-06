@@ -1,5 +1,6 @@
-# gpu: the virtio-gpu device's feature bits, queues, configuration and 2D
-# control commands, byte for byte.
+# gpu: the virtio-gpu device's feature bits, queues, configuration, control
+# header and 2D commands, byte for byte. The 3D and blob commands are
+# virtio_abi.gpu3d, on this same header.
 #
 # The layouts are the virtio 1.2 specification's, section 5.7: every field
 # little-endian, every command a 24-byte header followed by its own fields.
@@ -46,6 +47,32 @@ pub const VIRTIO_GPU_SHM_ID_HOST_VISIBLE: u8 = 1
 
 # Every command and response begins with this many header bytes.
 pub const HEADER_BYTES: i64 = 24
+
+# virtio_gpu_ctrl_hdr.flags. FENCE asks the device to echo fence_id.
+# INFO_RING_IDX says ring_idx names the command ring the fence belongs to.
+pub const VIRTIO_GPU_FLAG_FENCE: u32 = 1
+pub const VIRTIO_GPU_FLAG_INFO_RING_IDX: u32 = 2
+
+# The 24-byte control header after its type: flags, fence, context, ring.
+pub struct CtrlHeader
+    flags: u32
+    fence_id: u64
+    ctx_id: u32
+    ring_idx: u8
+
+impl CtrlHeader
+    # A command with no fence and no context.
+    pub fn plain() -> CtrlHeader
+        CtrlHeader { flags: 0, fence_id: 0, ctx_id: 0, ring_idx: 0 }
+
+    # A fenced command on `ring_idx` of context `ctx_id`.
+    pub fn fenced(fence_id: u64, ctx_id: u32, ring_idx: u8) -> CtrlHeader
+        CtrlHeader {
+            flags: VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_INFO_RING_IDX,
+            fence_id: fence_id,
+            ctx_id: ctx_id,
+            ring_idx: ring_idx,
+        }
 # One rectangle: x, y, width, height.
 pub const RECT_BYTES: i64 = 16
 # One backing page run: address, length, padding.
@@ -349,11 +376,107 @@ impl GpuEvents
 # Write a header of `code` at the start of `out`: no flags, no fence, no
 # context.
 pub fn write_header(out: [u8], code: u32)
+    write_ctrl_header(out, code, CtrlHeader.plain())
+
+# Write a header of `code` with `hdr` at the start of `out`. `out` holds
+# HEADER_BYTES. ring_idx is the low byte at offset 20; the other three are
+# padding.
+pub fn write_ctrl_header(out: [u8], code: u32, hdr: CtrlHeader)
     endian_write_u32_le(out, 0, code)
-    endian_write_u32_le(out, 4, 0)
-    endian_write_u64_le(out, 8, 0)
-    endian_write_u32_le(out, 16, 0)
-    endian_write_u32_le(out, 20, 0)
+    endian_write_u32_le(out, 4, hdr.flags)
+    endian_write_u64_le(out, 8, hdr.fence_id)
+    endian_write_u32_le(out, 16, hdr.ctx_id)
+    endian_write_u32_le(out, 20, hdr.ring_idx as u32)
+
+# The flags, fence, context and ring of the header at the start of `bytes`.
+pub fn read_ctrl_header(bytes: [u8]) -> Option<CtrlHeader>
+    if bytes.len() < HEADER_BYTES
+        return None
+    Some(CtrlHeader {
+        flags: endian_read_u32_le(bytes, 4),
+        fence_id: endian_read_u64_le(bytes, 8),
+        ctx_id: endian_read_u32_le(bytes, 16),
+        ring_idx: (endian_read_u32_le(bytes, 20) & 0xff) as u8,
+    })
+
+# VIRTIO_GPU_CMD_GET_CAPSET_INFO. The kernel sends this one command at
+# boot. The rest of the 3D encoder is virtio_abi.gpu3d, which is not
+# linked into the kernel: the image has to end below physical 8 MiB.
+pub const VIRTIO_GPU_CMD_GET_CAPSET_INFO: u32 = 0x0108
+pub const GET_CAPSET_INFO_BYTES: i64 = 32
+
+# The index word of a GET_CAPSET_INFO, and the padding after it.
+pub fn write_capset_info_body(out: [u8], index: u32)
+    endian_write_u32_le(out, 24, index)
+    endian_write_u32_le(out, 28, 0)
+
+# GET_CAPSET_INFO for `index` at the start of `out`. False when `out` is
+# shorter than GET_CAPSET_INFO_BYTES.
+pub fn write_get_capset_info(out: [u8], index: u32) -> bool
+    if out.len() < GET_CAPSET_INFO_BYTES
+        return false
+    write_ctrl_header(out, VIRTIO_GPU_CMD_GET_CAPSET_INFO, CtrlHeader.plain())
+    write_capset_info_body(out, index)
+    true
+
+# VIRTIO_GPU_CMD_SUBMIT_3D, RESOURCE_MAP_BLOB and RESOURCE_UNMAP_BLOB.
+# The kernel posts these three. Their bodies are what virtio_abi.gpu3d's
+# encoder writes, so a fenced submit is the same bytes either way.
+pub const VIRTIO_GPU_CMD_SUBMIT_3D: u32 = 0x0207
+pub const VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB: u32 = 0x0208
+pub const VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB: u32 = 0x0209
+pub const SUBMIT_3D_HEAD_BYTES: i64 = 32
+pub const MAP_BLOB_BYTES: i64 = 40
+pub const UNMAP_BLOB_BYTES: i64 = 32
+
+# The size word, the pad, and `payload` of a SUBMIT_3D. `out` holds the
+# header and the payload.
+pub fn write_submit_3d_body(out: [u8], payload: [u8])
+    endian_write_u32_le(out, 24, payload.len() as u32)
+    endian_write_u32_le(out, 28, 0)
+    if payload.len() > 0
+        let tail: [u8] = out[SUBMIT_3D_HEAD_BYTES..SUBMIT_3D_HEAD_BYTES + payload.len()]
+        let _ = tail.copy_from(payload)
+
+# SUBMIT_3D for `payload` at the start of `out`. The byte count, or None
+# when `out` cannot hold the header and the payload.
+pub fn write_submit_3d(out: [u8], hdr: CtrlHeader, payload: [u8]) -> Option<i64>
+    let n: i64 = SUBMIT_3D_HEAD_BYTES + payload.len()
+    if out.len() < n
+        return None
+    write_ctrl_header(out, VIRTIO_GPU_CMD_SUBMIT_3D, hdr)
+    write_submit_3d_body(out, payload)
+    Some(n)
+
+# The resource word and a zero map offset of a RESOURCE_MAP_BLOB.
+pub fn write_map_blob_body(out: [u8], resource: u32)
+    endian_write_u32_le(out, 24, resource)
+    endian_write_u32_le(out, 28, 0)
+    endian_write_u64_le(out, 32, 0)
+
+# RESOURCE_MAP_BLOB for `resource` at the start of `out`. The byte count,
+# or None when `out` is shorter than MAP_BLOB_BYTES. The offset stays zero:
+# the device writes it back.
+pub fn write_map_blob(out: [u8], hdr: CtrlHeader, resource: u32) -> Option<i64>
+    if out.len() < MAP_BLOB_BYTES
+        return None
+    write_ctrl_header(out, VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB, hdr)
+    write_map_blob_body(out, resource)
+    Some(MAP_BLOB_BYTES)
+
+# The resource word of a RESOURCE_UNMAP_BLOB.
+pub fn write_unmap_blob_body(out: [u8], resource: u32)
+    endian_write_u32_le(out, 24, resource)
+    endian_write_u32_le(out, 28, 0)
+
+# RESOURCE_UNMAP_BLOB for `resource` at the start of `out`. The byte count,
+# or None when `out` is shorter than UNMAP_BLOB_BYTES.
+pub fn write_unmap_blob(out: [u8], hdr: CtrlHeader, resource: u32) -> Option<i64>
+    if out.len() < UNMAP_BLOB_BYTES
+        return None
+    write_ctrl_header(out, VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, hdr)
+    write_unmap_blob_body(out, resource)
+    Some(UNMAP_BLOB_BYTES)
 
 # The type field of the header at the start of `bytes`, or None when the
 # bytes are shorter than a header.

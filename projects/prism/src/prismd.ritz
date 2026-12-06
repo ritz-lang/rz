@@ -30,7 +30,7 @@ import ritzlib.option { Option }
 import ritzlib.os.pid { process_id }
 import ritzlib.result { Result }
 import ritzlib.shm { Shm, SHM_RIGHT_READ, SHM_RIGHT_WRITE }
-import ritzlib.span { Span, span_from_ptr }
+import ritzlib.span { Span, span_from_ptr, span_from_vec }
 import ritzlib.strview { StrView }
 import ritzlib.time { duration_ms, sleep_ms }
 
@@ -44,12 +44,12 @@ import backend.gop { Gop }
 import backend.scanout { Scanout }
 import prismd.damage_stage { DamageStage }
 import prismd.frame { open_frame }
+import prismd.gpu_composite { BootQueue, composite_gpu }
 import prismd.handles { GrantError, Mode, parse_mode, read_granted }
 import prismd.outbox { Flush, Outbox, flush }
 import prismd.peers { BrokerLink, BrokerPoll, ClientEnd }
 import prismd.scene {
     Scene, SurfaceView, ROLE_TOPLEVEL, ROLE_FULLSCREEN, ROLE_POPUP, ROLE_LAYER, ROLE_CURSOR,
-    composite,
 }
 import prismd.switch { SetDesktop, Switch, SwitchTo }
 import prismd.wire { Modifiers, WireError, read_client }
@@ -113,6 +113,8 @@ struct Server
     redraw: bool                    # the scene changed with no commit behind it
     switch: Switch
     running: bool
+    queue: BootQueue                # Venus when the capset answers; otherwise CPU
+    guest: Vec<u8>                  # the mapping a Venus texture is written into
 
 impl Server
     # A server for the one client on `endpoint`; it stops when that client
@@ -146,6 +148,8 @@ impl Server
             redraw: false,
             switch: Switch.idle(),
             running: true,
+            queue: BootQueue {},
+            guest: vec_new<u8>(),
         }
 
     # Paint the background once, then take messages and input until the
@@ -153,7 +157,7 @@ impl Server
     # commit is waiting, and parking when there is nothing to do.
     fn run(self: @&Server)
         print("prismd: {self.gop.width()}x{self.gop.height()} at 60 Hz\n")
-        composite(@&self.scene, @&self.gop)
+        self.compose()
         print("prismd: ready, seat {SEAT}, pid {process_id()}\n")
         self.tell_broker(BrokerMessage.Ready)
         while self.running
@@ -566,7 +570,7 @@ impl Server
             return
         let regions: u64 = self.scene.region_count()
         let start: Instant = Instant.now()
-        composite(@&self.scene, @&self.gop)
+        self.compose()
         let micros: i64 = start.elapsed().as_micros()
         self.frame = self.frame + 1
         self.redraw = false
@@ -578,6 +582,12 @@ impl Server
             match self.find(done.surface)
                 Some(i) => self.send(ServerMessage.BufferRelease(self.held.get(i).buffer))
                 None => pass
+
+    # Paint. A queue that answers the Venus capset uploads the damage and
+    # scans out a blob; this boot's queue does not, so the CPU compositor
+    # paints the GOP and no blob scanout is issued.
+    fn compose(self: @&Server)
+        composite_gpu(@&self.scene, @&self.queue, span_from_vec(@self.guest), @&self.gop)
 
     # Log the pixel at the first surface's top-left, so a boot gate can see
     # what reached the screen.

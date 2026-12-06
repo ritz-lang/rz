@@ -1,0 +1,161 @@
+# The kernel's virtio-gpu control queue stages a 3D or blob command into
+# the same slot it uses for a 2D command, then posts it. gpu.ritz post_chain
+# is CtrlWindow.chain, and SUBMIT_3D and the blob map and unmap are posted
+# by that window. The bytes are the spec's: the test names the opcodes itself.
+
+import ritzlib.endian { endian_read_u32_le, endian_read_u64_le }
+import ritzlib.span { Span, span_from_ptr }
+
+import virtio_abi.gpu { CtrlHeader }
+import virtio_abi.gpu3d { Gpu3dCall, Gpu3dRequest }
+import virtio_abi.virtq {
+    Virtqueue, VringAvail, VringDesc,
+    VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
+    virtq_init, vq_get_desc,
+}
+import drivers.virtio.gpu_chain { CtrlWindow }
+import drivers.virtio.gpu_ctrl { CTRL_RESPONSE_AT, CTRL_SLOT_BYTES, stage_ctrl }
+
+# A control queue and the DMA window it posts into. Three slots of
+# CTRL_SLOT_BYTES fit in one page, so a later post does not overwrite a
+# command an earlier descriptor still addresses.
+var g_ring: [3 * 4096 / 8]u64
+const RING_PHYS: u64 = 0x40000000
+const DMA_PHYS: u64 = 0x20000000
+var g_dma: [4096]u8
+var g_vq: Virtqueue
+
+fn reset_ctrl()
+    for i in 0..3 * 4096 / 8
+        g_ring[i] = 0
+    let dma: [u8] = @g_dma
+    dma.fill(0xff as u8)
+    virtq_init(@g_vq, 0, 8, @g_ring as u64, RING_PHYS)
+
+# The descriptor head the driver last made available.
+fn last_head() -> u16
+    let avail: *VringAvail = g_vq.avail
+    avail.ring[(avail.idx -% 1) % g_vq.num]
+
+# The chain a post published: command, then the writable response half.
+[[test_helper]]
+fn chain_is(head: u16, at: i64, n: i64)
+    let cmd: *VringDesc = vq_get_desc(@g_vq, head)
+    assert cmd.addr == DMA_PHYS + (at as u64), "the command's device address"
+    assert cmd.len == (n as u32), "the command length"
+    assert cmd.flags == VRING_DESC_F_NEXT, "the command chains to the response"
+    let reply: *VringDesc = vq_get_desc(@g_vq, cmd.next)
+    let reply_at: u64 = DMA_PHYS + ((at + CTRL_RESPONSE_AT) as u64)
+    assert reply.addr == reply_at, "the response's device address"
+    assert reply.len == ((CTRL_SLOT_BYTES - CTRL_RESPONSE_AT) as u32), "the response half"
+    assert reply.flags == VRING_DESC_F_WRITE, "the device writes the response"
+    assert reply.next == 0, "the response ends the chain"
+
+# The command half of a staged slot. Fails the calling test when staging refuses.
+[[test_helper]]
+fn staged(slot: [u8], call: @Gpu3dCall) -> [u8]
+    match stage_ctrl(slot, call)
+        Some(n) => slot[0..n]
+        None =>
+            assert false, "the command fits a control slot"
+            slot[0..0]
+
+[[test]]
+fn test_ctrl_submit_3d_and_blob_map_use_the_spec_opcodes() -> i32
+    var slot: [1024]u8 = [0; 1024]
+    let payload: [4]u8 = [0x11, 0x22, 0x33, 0x44]
+    let submit: Gpu3dCall = Gpu3dCall.new(
+        CtrlHeader.fenced(99, 4, 1),
+        Gpu3dRequest.Submit3d { bytes: @payload },
+    )
+    let bytes: [u8] = staged(@slot, @submit)
+    assert bytes.len() == 36, "SUBMIT_3D plus four payload bytes"
+    assert endian_read_u32_le(bytes, 0) == 0x0207, "SUBMIT_3D"
+    assert endian_read_u32_le(bytes, 4) == 3, "FENCE and INFO_RING_IDX"
+    assert endian_read_u64_le(bytes, 8) == 99, "fence id"
+    assert endian_read_u32_le(bytes, 16) == 4, "ctx id"
+    assert (endian_read_u32_le(bytes, 20) & 0xff) == 1, "ring idx"
+    assert endian_read_u32_le(bytes, 24) == 4, "payload size"
+    assert bytes[32] == 0x11 and bytes[35] == 0x44, "the payload"
+    assert slot[CTRL_RESPONSE_AT] == 0, "the response half starts clear"
+
+    let map: Gpu3dCall = Gpu3dCall.new(CtrlHeader.plain(), Gpu3dRequest.ResourceMapBlob(6))
+    let mapped: [u8] = staged(@slot, @map)
+    assert mapped.len() == 40, "RESOURCE_MAP_BLOB"
+    assert endian_read_u32_le(mapped, 0) == 0x0208, "RESOURCE_MAP_BLOB"
+    assert endian_read_u32_le(mapped, 24) == 6, "resource"
+    assert endian_read_u64_le(mapped, 32) == 0, "the guest leaves the offset zero"
+
+    let unmap: Gpu3dCall = Gpu3dCall.new(CtrlHeader.plain(), Gpu3dRequest.ResourceUnmapBlob(6))
+    let unmapped: [u8] = staged(@slot, @unmap)
+    assert endian_read_u32_le(unmapped, 0) == 0x0209, "RESOURCE_UNMAP_BLOB"
+    assert CTRL_SLOT_BYTES == 1024, "the slot the driver posts into"
+    assert CTRL_RESPONSE_AT == 512, "the response sits after the command"
+    0
+
+# SUBMIT_3D and the blob map and unmap, posted on a real control queue the
+# way gpu.ritz post_chain posts them: CtrlWindow.chain on the driver's queue.
+[[test]]
+fn test_ctrl_queue_posts_submit_3d_and_blob_map() -> i32
+    reset_ctrl()
+    let dma: [u8] = @g_dma
+    let dma_span: Span<u8> = span_from_ptr<u8>(@g_dma[0], 4096)
+    let bound: CtrlWindow = CtrlWindow {
+        vq: @g_vq,
+        dma_phys: DMA_PHYS,
+        dma: dma_span,
+        slot_bytes: CTRL_SLOT_BYTES,
+        response_at: CTRL_RESPONSE_AT,
+    }
+    let payload: [4]u8 = [0x11, 0x22, 0x33, 0x44]
+    let submit_at: i64 = 0
+    let posted_submit: bool = bound.post_submit_3d(0, CtrlHeader.fenced(99, 4, 1), @payload)
+    assert posted_submit, "SUBMIT_3D is posted"
+    let submit_head: u16 = last_head()
+    chain_is(submit_head, submit_at, 36)
+    assert dma[CTRL_RESPONSE_AT] == 0, "the response half was zeroed"
+    assert dma[CTRL_SLOT_BYTES - 1] == 0, "the response half ends clear"
+    assert dma[36] == 0xff, "only the response half is cleared"
+    assert endian_read_u32_le(dma, 0) == 0x0207, "SUBMIT_3D"
+    assert endian_read_u32_le(dma, 4) == 3, "FENCE and INFO_RING_IDX"
+    assert endian_read_u64_le(dma, 8) == 99, "fence id"
+    assert endian_read_u32_le(dma, 16) == 4, "ctx id"
+    assert (endian_read_u32_le(dma, 20) & 0xff) == 1, "ring idx"
+    assert dma[32] == 0x11 and dma[35] == 0x44, "the payload"
+
+    let map_at: i64 = CTRL_SLOT_BYTES
+    let posted_map: bool = bound.post_map_blob(1, CtrlHeader.plain(), 6)
+    assert posted_map, "RESOURCE_MAP_BLOB is posted"
+    let map_head: u16 = last_head()
+    chain_is(map_head, map_at, 40)
+    assert endian_read_u32_le(dma, map_at) == 0x0208, "RESOURCE_MAP_BLOB"
+    assert endian_read_u32_le(dma, map_at + 24) == 6, "resource"
+    assert endian_read_u64_le(dma, map_at + 32) == 0, "the guest leaves the offset zero"
+    assert dma[map_at + CTRL_RESPONSE_AT] == 0, "the map response was zeroed"
+    assert endian_read_u32_le(dma, 0) == 0x0207, "the submit command is still in its slot"
+
+    let unmap_at: i64 = CTRL_SLOT_BYTES * 2
+    let posted_unmap: bool = bound.post_unmap_blob(2, CtrlHeader.plain(), 6)
+    assert posted_unmap, "RESOURCE_UNMAP_BLOB is posted"
+    let unmap_head: u16 = last_head()
+    chain_is(unmap_head, unmap_at, 32)
+    assert endian_read_u32_le(dma, unmap_at) == 0x0209, "RESOURCE_UNMAP_BLOB"
+    assert submit_head != map_head and map_head != unmap_head, "each post takes its own chain"
+    assert (g_vq.avail.idx as i64) == 3, "three chains are available"
+    0
+
+[[test]]
+fn test_ctrl_chain_refuses_a_window_shorter_than_a_slot() -> i32
+    var tiny: [16]u8 = [0; 16]
+    var vq: Virtqueue
+    let tiny_span: Span<u8> = span_from_ptr<u8>(@tiny[0], 16)
+    let tiny_win: CtrlWindow = CtrlWindow {
+        vq: @vq,
+        dma_phys: DMA_PHYS,
+        dma: tiny_span,
+        slot_bytes: CTRL_SLOT_BYTES,
+        response_at: CTRL_RESPONSE_AT,
+    }
+    let refused: bool = tiny_win.chain(0, 32)
+    assert not refused, "a slot has to fit in the window"
+    0
