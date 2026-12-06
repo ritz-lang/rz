@@ -1,6 +1,7 @@
 # ritzlib.happy_eyeballs: RFC 8305 address interleaving, the Connection
-# Attempt Delay's bounds, and the connect race over loopback listeners on
-# ::1 and 127.0.0.1.
+# Attempt Delay's bounds, and the connect race over loopback listeners.
+# Only the mixed-family race needs ::1; a host without an IPv6 loopback
+# (many CI containers) skips it, and the fallback cases run on 127.0.0.1.
 
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec }
@@ -8,12 +9,14 @@ import ritzlib.happy_eyeballs {
     DialError, HappyEyeballs, DEFAULT_ATTEMPT_DELAY_MS, MAX_ATTEMPT_DELAY_MS,
     MIN_ATTEMPT_DELAY_MS, clamp_attempt_delay, interleave,
 }
-import ritzlib.net { Socket, socket_tcp_for }
+import ritzlib.net { Socket, has_ipv6_loopback, socket_tcp_for }
 import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 
 const RACE_TIMEOUT_MS: i64 = 3000
+# The status the test runner reports as SKIPPED.
+const TEST_SKIP_EXIT: i32 = 77
 
 fn v6(last: u16, port: u16) -> SocketAddr
     SocketAddr.new(IpAddr.V6(Ipv6Addr.from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, last])), port)
@@ -94,6 +97,9 @@ fn closed_port(at: @SocketAddr) -> Result<u16, Errno>
 
 [[test]]
 fn test_connect_prefers_the_first_address_when_both_answer() -> i32
+    if not has_ipv6_loopback()
+        eprint("skip: this host has no IPv6 loopback\n")
+        return TEST_SKIP_EXIT
     var l6: Socket = match listen_on(@v6_loopback(0))
         Ok(s) => s
         Err(_) =>
@@ -125,11 +131,11 @@ fn test_connect_prefers_the_first_address_when_both_answer() -> i32
     0
 
 [[test]]
-fn test_connect_falls_back_to_v4_when_v6_is_refused() -> i32
-    let dead6: u16 = match closed_port(@v6_loopback(0))
+fn test_connect_falls_back_to_the_next_address_when_the_first_is_refused() -> i32
+    let dead: u16 = match closed_port(@v4_loopback(0))
         Ok(p) => p
         Err(_) =>
-            assert false, "a closed [::1] port"
+            assert false, "a closed 127.0.0.1 port"
             return 1
     var l4: Socket = match listen_on(@v4_loopback(0))
         Ok(s) => s
@@ -137,7 +143,7 @@ fn test_connect_falls_back_to_v4_when_v6_is_refused() -> i32
             assert false, "a listener on 127.0.0.1"
             return 1
     let p4: u16 = l4.local_port().unwrap_or(0) as u16
-    var addrs: [2]SocketAddr = [v6_loopback(dead6), v4_loopback(p4)]
+    var addrs: [2]SocketAddr = [v4_loopback(dead), v4_loopback(p4)]
     let he: HappyEyeballs = HappyEyeballs.new().with_timeout(RACE_TIMEOUT_MS)
     match he.connect(@addrs)
         Ok(sock) =>
@@ -145,23 +151,23 @@ fn test_connect_falls_back_to_v4_when_v6_is_refused() -> i32
             assert l4.accept().is_ok(), "the 127.0.0.1 listener has the connection"
             conn.close()
         Err(_) =>
-            assert false, "the IPv4 address answers"
+            assert false, "the second address answers"
     l4.close()
     0
 
 [[test]]
 fn test_connect_reports_the_last_failure_when_all_refuse() -> i32
-    let dead6: u16 = match closed_port(@v6_loopback(0))
-        Ok(p) => p
-        Err(_) =>
-            assert false, "a closed [::1] port"
-            return 1
-    let dead4: u16 = match closed_port(@v4_loopback(0))
+    let first: u16 = match closed_port(@v4_loopback(0))
         Ok(p) => p
         Err(_) =>
             assert false, "a closed 127.0.0.1 port"
             return 1
-    var addrs: [2]SocketAddr = [v6_loopback(dead6), v4_loopback(dead4)]
+    let second: u16 = match closed_port(@v4_loopback(0))
+        Ok(p) => p
+        Err(_) =>
+            assert false, "another closed 127.0.0.1 port"
+            return 1
+    var addrs: [2]SocketAddr = [v4_loopback(first), v4_loopback(second)]
     let he: HappyEyeballs = HappyEyeballs.new().with_timeout(RACE_TIMEOUT_MS)
     match he.connect(@addrs)
         Ok(_) =>

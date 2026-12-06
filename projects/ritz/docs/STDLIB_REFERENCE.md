@@ -4164,6 +4164,7 @@ struct Datagram
 | `socket_tcp_for` | `fn(addr: @SocketAddr) -> Result<Socket, Errno>` | A TCP socket of `addr`'s family, IPv4 or IPv6 |
 | `socket_tcp_nonblock_for` | `fn(addr: @SocketAddr) -> Result<Socket, Errno>` | `socket_tcp_for`, non-blocking, for `start_connect` |
 | `socket_udp_for` | `fn(addr: @SocketAddr) -> Result<Socket, Errno>` | A UDP socket of `addr`'s family, IPv4 or IPv6 |
+| `has_ipv6_loopback` | `fn() -> bool` | Whether this host can bind `[::1]`; false without IPv6 or with it disabled on `lo` (many containers) |
 | `socket_from_raw` | `fn(fd: i32) -> Socket` | Adopt a TCP fd opened elsewhere (e.g. accepted by the io_uring runtime); the same fd, not a dup |
 
 | Method | Signature | Description |
