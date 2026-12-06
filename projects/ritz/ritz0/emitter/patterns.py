@@ -200,37 +200,47 @@ class PatternEmitter:
             return None
         return name, payload
 
-    def _untyped_nested_ctor_type(self, value: rast.Expr) -> Optional[rast.NamedType]:
-        """The enum an untyped `let` / `var` binds when a constructor nests one.
+    def _untyped_ctor_type(self, value: rast.Expr) -> Optional[rast.NamedType]:
+        """The enum an untyped `let` / `var` bound to builtin constructors binds.
 
-        `let o = Some(Some(5))` is `Option<Option<i64>>`, and the arms of
-        `if c then Ok(1) else Err(Ok(5))` build `Result<i64, Result<i64, i64>>`:
-        each type argument from the first constructor whose payload gives it
-        (_bare_ctor_type, ritz1's #2419 / #2435 rule), i64 where none does.
-        With no enum the outer constructor took whichever Option the module
-        registered last, and its `Option$i64` payload met that enum's i64 slot
-        (AGAST #3045). None, leaving the initialiser as it was, unless some
-        tail is a builtin constructor wrapping another, every tail is a
-        builtin constructor of one family, and each payload is inferable.
+        ritz1's rule, so both compilers build one enum: a constructor nesting
+        another is its own enum (#2435), `let o = Some(Some(5))` an
+        `Option<Option<i64>>`; else a fn returning that family's enum names
+        it, `let o = None` in a `-> Option<Fail>` fn an `Option<Fail>`; else
+        the payloads do, `let f = Some(Fail { code: 1 })` an `Option<Fail>`.
+        Each type argument comes from the first constructor whose payload gives
+        it (_bare_ctor_type, #2419), i64 in a nested one where none does.
+        Without this the constructor built whichever enum of its family the
+        module registered last, and the payload met that enum's slot (AGAST
+        #3045, #5814). None, leaving the initialiser to its context, unless
+        every tail is a builtin constructor of one family, and the payloads,
+        inferable, give every type argument when neither of the first two
+        rules does.
         """
         tails = list(value_tails(value))
         parts = [self._builtin_ctor_parts(tail) for tail in tails]
-        if not any(p is not None and p[1] is not None
-                   and self._builtin_ctor_parts(p[1]) is not None for p in parts):
-            return None
         if any(p is None for p in parts):
             return None
         base = self._BUILTIN_CTORS[parts[0][0]][0]
+        if any(self._BUILTIN_CTORS[name][0] != base for name, _ in parts):
+            return None
+        nested = any(payload is not None and self._builtin_ctor_parts(payload) is not None
+                     for _, payload in parts)
+        fn_def = getattr(self, 'current_fn_def', None)
+        ret = getattr(fn_def, 'ret_type', None)
+        if (not nested and isinstance(ret, rast.NamedType)
+                and ret.name.split('$', 1)[0] == base):
+            return ret
         type_args: List[Optional[rast.Type]] = [None] * (2 if base == 'Result' else 1)
         for tail, (name, _) in zip(tails, parts):
-            family, slot = self._BUILTIN_CTORS[name]
-            if family != base:
-                return None
+            slot = self._BUILTIN_CTORS[name][1]
             ty = self._bare_ctor_type(tail)
             if ty is None:
                 return None
             if slot is not None and type_args[slot] is None:
                 type_args[slot] = ty.args[slot]
+        if not nested and None in type_args:
+            return None
         span = getattr(value, 'span', None)
         return rast.NamedType(span, base, [
             arg if arg is not None else rast.NamedType(span, 'i64', []) for arg in type_args])

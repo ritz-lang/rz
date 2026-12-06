@@ -41,7 +41,7 @@ VARIABLE = "SELFHOSTED_MATRIX_PKGS"
 
 #: The step main.yml's bootstrap job adds; ci_local parses it, so the train
 #: gate (run-gate.sh's `make ci-local`) runs it with no train.sh change.
-STEP = "Test builder-matrix packages with ritz1"
+STEP = "Build and test builder-matrix packages under each compiler"
 
 
 def _makefile_packages() -> list[str]:
@@ -155,10 +155,23 @@ def test_the_gate_step_runs_after_the_compilers_are_built():
 
 @pytest.mark.unit
 def test_the_target_builds_and_tests_every_gate_package():
+    """A gating package is out of every `--all` sweep, so this target is the
+    only gate that builds it, and is its `parity:` check (AGAST #5814):
+    built under all three compilers, tested under both self-hosted ones.
+    Built under ritz1 alone, buddhafinger stayed red under ritz0 on main
+    until a room's `parity:buddhafinger` smoke found it."""
+    variables = dict(re.findall(r"^(SELFHOSTED_MATRIX_\w+)\s*:?=\s*(.*)$",
+                                MAKEFILE.read_text(), re.MULTILINE))
+    assert variables.get("SELFHOSTED_MATRIX_BUILD", "").split() == [
+        "ritz0", "ritz1_bootstrap", "ritz1"], variables
+    assert variables.get("SELFHOSTED_MATRIX_TEST", "").split() == [
+        "ritz1_bootstrap", "ritz1"], variables
     recipe = _target_recipe()
     assert f"for pkg in $({VARIABLE})" in recipe, recipe
-    assert "./rz build $$pkg --compiler ritz1 $(GATE_J)" in recipe, recipe
-    assert "./rz test $$pkg --compiler ritz1 $(GATE_J)" in recipe, recipe
+    assert "for c in $(SELFHOSTED_MATRIX_BUILD)" in recipe, recipe
+    assert "./rz build $$pkg --compiler $$c $(GATE_J)" in recipe, recipe
+    assert "for c in $(SELFHOSTED_MATRIX_TEST)" in recipe, recipe
+    assert "./rz test $$pkg --compiler $$c $(GATE_J)" in recipe, recipe
     # A failing build or test must stop the loop, not be swallowed.
     assert "set -e" in recipe, recipe
 
