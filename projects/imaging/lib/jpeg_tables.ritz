@@ -1,0 +1,140 @@
+# lib/jpeg_tables.ritz - the quantization and Huffman tables a JPEG's
+# segments define, and its restart interval.
+#
+# Tables live in slots 0..3; a later DQT or DHT for a slot replaces the
+# earlier one. Each image starts from `Tables.reset`: no quantization tables,
+# and T.81 Annex K's Huffman tables in slots 0 and 1, which libjpeg gives a
+# scan that names a slot no DHT defined, as an MJPEG frame's scans do.
+
+import ritzlib.endian { endian_read_u16_be }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+
+import image { ImageError }
+import jpeg_huffman { JpegHuffman, StandardTable, build_huffman }
+import jpeg_idct { BLOCK_LEN }
+import jpeg_markers { DHT, DQT, DRI, Segment }
+
+pub const MAX_TABLES: i64 = 4
+const DHT_COUNTS: i64 = 16      # code counts, one per length 1..16
+const RESTART_INTERVAL_LEN: i64 = 2
+const HIGH_NIBBLE: u8 = 4       # the shift to a byte's high four bits
+const LOW_NIBBLE: u8 = 0x0F
+
+# Coefficient k in zigzag order sits at ZIGZAG[k] in the natural 8x8 order.
+pub const ZIGZAG: [64]i64 = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+
+# One quantization table.
+pub struct QuantTable
+    factors: [64]i64            # natural order
+    defined: bool               # false until a DQT fills it
+
+
+# The tables segments define, by slot; later definitions replace earlier ones.
+pub struct Tables
+    quant: Vec<QuantTable>
+    dc: Vec<JpegHuffman>
+    ac: Vec<JpegHuffman>
+    restart_interval: i64       # MCUs between restart markers, 0 for none
+
+
+impl Tables
+    # Tables with no slots yet; `reset` makes them.
+    pub fn new() -> Tables
+        Tables {
+            quant: vec_new<QuantTable>(),
+            dc: vec_new<JpegHuffman>(),
+            ac: vec_new<JpegHuffman>(),
+            restart_interval: 0,
+        }
+
+    # The tables an image starts with: no quantization tables, Annex K's
+    # Huffman tables in slots 0 and 1, no restart interval. Allocates only
+    # the first time; OutOfMemory when it cannot.
+    pub fn reset(self: @&Tables) -> Result<(), ImageError>
+        while self.quant.len() < MAX_TABLES
+            if not self.quant.push(QuantTable { factors: [0; 64], defined: false })
+                return Err(ImageError.OutOfMemory)
+        while self.dc.len() < MAX_TABLES
+            if not self.dc.push(JpegHuffman.empty())
+                return Err(ImageError.OutOfMemory)
+        while self.ac.len() < MAX_TABLES
+            if not self.ac.push(JpegHuffman.empty())
+                return Err(ImageError.OutOfMemory)
+        for i in 0..MAX_TABLES
+            self.quant[i].defined = false
+            self.dc[i] = JpegHuffman.empty()
+            self.ac[i] = JpegHuffman.empty()
+        self.dc[0] = JpegHuffman.standard(StandardTable.DcLuma)?
+        self.dc[1] = JpegHuffman.standard(StandardTable.DcChroma)?
+        self.ac[0] = JpegHuffman.standard(StandardTable.AcLuma)?
+        self.ac[1] = JpegHuffman.standard(StandardTable.AcChroma)?
+        self.restart_interval = 0
+        Ok(())
+
+    # Applies a DQT, DHT or DRI segment; ignores any other. BadHeader for a
+    # malformed one; BadHuffman for a Huffman table that does not build.
+    pub fn define(self: @&Tables, segment: @Segment) -> Result<(), ImageError>
+        let kind: u8 = segment.kind
+        if kind == DQT
+            return parse_quant(self, segment.data)
+        if kind == DHT
+            return parse_huffman(self, segment.data)
+        if kind == DRI
+            if segment.data.len != RESTART_INTERVAL_LEN
+                return Err(ImageError.BadHeader)
+            self.restart_interval = endian_read_u16_be(segment.data, 0) as i64
+        Ok(())
+
+
+# DQT: one or more tables, 8- or 16-bit, stored in natural order.
+fn parse_quant(tables: @&Tables, segment: [u8]) -> Result<(), ImageError>
+    var at: i64 = 0
+    while at < segment.len
+        let precision: u8 = segment[at] >> HIGH_NIBBLE
+        let slot: i64 = (segment[at] & LOW_NIBBLE) as i64
+        if slot >= MAX_TABLES or precision > 1
+            return Err(ImageError.BadHeader)
+        let wide: bool = precision == 1
+        let size: i64 = if wide then 2 * BLOCK_LEN else BLOCK_LEN
+        if segment.len - at - 1 < size
+            return Err(ImageError.BadHeader)
+        var table: QuantTable = QuantTable { factors: [0; 64], defined: true }
+        let values: [u8] = segment[(at + 1)..(at + 1 + size)]
+        for k in 0..BLOCK_LEN
+            let q: i64 = if wide then endian_read_u16_be(values, 2 * k) as i64 else values[k] as i64
+            table.factors[ZIGZAG[k]] = q
+        tables.quant[slot] = table
+        at += 1 + size
+    Ok(())
+
+
+# DHT: one or more tables, each a class (DC or AC), a slot, 16 counts and
+# the symbols.
+fn parse_huffman(tables: @&Tables, segment: [u8]) -> Result<(), ImageError>
+    var at: i64 = 0
+    while at < segment.len
+        let class: u8 = segment[at] >> HIGH_NIBBLE
+        let slot: i64 = (segment[at] & LOW_NIBBLE) as i64
+        if class > 1 or slot >= MAX_TABLES or segment.len - at - 1 < DHT_COUNTS
+            return Err(ImageError.BadHeader)
+        let symbols_at: i64 = at + 1 + DHT_COUNTS
+        let counts: [u8] = segment[(at + 1)..symbols_at]
+        var total: i64 = 0
+        for c in counts
+            total += c as i64
+        if segment.len - symbols_at < total
+            return Err(ImageError.BadHeader)
+        let table: JpegHuffman = build_huffman(counts, segment[symbols_at..(symbols_at + total)])?
+        if class == 0
+            tables.dc[slot] = table
+        else
+            tables.ac[slot] = table
+        at = symbols_at + total
+    Ok(())

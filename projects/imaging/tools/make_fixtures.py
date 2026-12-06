@@ -294,12 +294,87 @@ def jpeg_fixtures():
     jpeg_case("jpeg_progressive", "RGB", (16, 16), quality=90, progressive=True)
 
 
+def avi1_app0(polarity):
+    """The APP0 segment an AVI MJPEG frame carries: "AVI1", the field
+    polarity (0 whole frame, 1 odd field first, 2 even field first), a zero
+    byte and two field sizes, which no decoder needs."""
+    body = b"AVI1" + bytes([polarity, 0]) + struct.pack(">II", 0, 0)
+    return b"\xff\xe0" + struct.pack(">H", len(body) + 2) + body
+
+
+def as_mjpeg(data, polarity):
+    """`data` as an MJPEG frame: its DHT segments dropped, so a decoder needs
+    T.81 Annex K's tables, and its JFIF APP0 replaced by AVI1's."""
+    out = bytearray(data[:2])
+    at = 2
+    while data[at + 1] != 0xDA:
+        kind = data[at + 1]
+        end = at + 2 + struct.unpack(">H", data[at + 2:at + 4])[0]
+        if kind == 0xE0:
+            out += avi1_app0(polarity)
+        elif kind != 0xC4:
+            out += data[at:end]
+        at = end
+    return bytes(out + data[at:])
+
+
+def pillow_jpeg(img, **save):
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", **save)
+    return buf.getvalue()
+
+
+def pillow_rgb(data):
+    return Image.open(io.BytesIO(data)).convert("RGB").tobytes()
+
+
+def mjpeg_fixtures():
+    """MJPEG frames as AVI cameras and capture cards write them: 4:2:2, the
+    standard Huffman tables left out. libjpeg-turbo installs Annex K's tables
+    when a scan names one no DHT defined, so its decode is the reference.
+
+    `mjpeg_fields` is a 40x23 frame sent as two fields, the top (rows 0, 2,
+    ...: 12) and the bottom (rows 1, 3, ...: 11), each a JPEG of its own:
+    `.mjpg` top field first (polarity 1, AVI1's "odd", counting lines from
+    1), `_bottom.mjpg` bottom field first (polarity 2), padding
+    between them. Both weave to `mjpeg_fields.rgb`."""
+    w, h = 48, 32
+    img = Image.new("RGB", (w, h))
+    img.putdata([((x * 5) & 255, (y * 8) & 255, ((x ^ y) * 11) & 255) for y in range(h) for x in range(w)])
+    full = pillow_jpeg(img, quality=80, subsampling=1)
+    frame = as_mjpeg(full, 0)
+    assert pillow_rgb(frame) == pillow_rgb(full), "Annex K tables are Pillow's defaults"
+    write("mjpeg_no_dht.jpg", frame)
+    write("mjpeg_no_dht.rgb", pillow_rgb(frame))
+
+    w, h = 40, 23
+    img = Image.new("RGB", (w, h))
+    img.putdata([((x * 6) & 255, (y * 11) & 255, ((x + 3 * y) * 7) & 255) for y in range(h) for x in range(w)])
+    rows = [img.crop((0, y, w, y + 1)) for y in range(h)]
+    fields = []
+    for first in (0, 1):
+        field = Image.new("RGB", (w, len(rows[first::2])))
+        for i, row in enumerate(rows[first::2]):
+            field.paste(row, (0, i))
+        fields.append(pillow_jpeg(field, quality=85, subsampling=1))
+    top = [pillow_rgb(as_mjpeg(f, 0)) for f in fields]
+    woven = bytearray()
+    for y in range(h):
+        line = w * 3 * (y // 2)
+        woven += top[y % 2][line:line + w * 3]
+    padding = bytes(5)
+    write("mjpeg_fields.mjpg", as_mjpeg(fields[0], 1) + padding + as_mjpeg(fields[1], 1))
+    write("mjpeg_fields_bottom.mjpg", as_mjpeg(fields[1], 2) + padding + as_mjpeg(fields[0], 2))
+    write("mjpeg_fields.rgb", bytes(woven))
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     png_fixtures()
     bad_png_fixtures()
     indium_splash()
     jpeg_fixtures()
+    mjpeg_fixtures()
     return 0
 
 

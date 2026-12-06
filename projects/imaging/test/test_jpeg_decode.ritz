@@ -1,14 +1,16 @@
 # test/test_jpeg_decode.ritz - baseline JPEG decoding, byte for byte against
 # libjpeg-turbo's decode of the same files (tools/make_fixtures.py): 4:4:4,
-# 4:2:2, 4:2:0, grey, restart intervals, optimized tables, a 1x1 image, and
-# the files it must refuse.
+# 4:2:2, 4:2:0, grey, restart intervals, optimized tables, a 1x1 image, a
+# frame without DHT, the files it must refuse, and a decoder reused frame
+# after frame.
 
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.memory { malloc_count }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
 import imaging.image { Image, ImageError }
-import imaging.jpeg_decode { jpeg_decode }
+import imaging.jpeg_decode { JpegDecoder, jpeg_decode }
 import test.support.fixture { fixture, fixture_file }
 
 const RGB_BYTES: i64 = 3
@@ -141,4 +143,54 @@ fn test_jpeg_decode_refuses_scan_ended_by_a_marker() -> i32
         ImageError.Truncated => pass
         _ =>
             assert false, "a scan ended early by EOI is Truncated"
+    0
+
+
+# An MJPEG frame leaves out DHT and expects T.81 Annex K's tables in slots 0
+# and 1, as libjpeg-turbo installs them.
+[[test]]
+fn test_jpeg_decode_without_dht_uses_the_standard_tables() -> i32
+    decodes_to_expected("mjpeg_no_dht", 48, 32)
+    0
+
+
+# Annex K has tables for slots 0 and 1 only: a scan naming slot 2 with no
+# DHT for it has no table.
+[[test]]
+fn test_jpeg_decode_refuses_a_scan_naming_an_undefined_table() -> i32
+    let jpg: String = fixture("mjpeg_no_dht.jpg")
+    var bytes: Vec<u8> = vec_new<u8>()
+    assert bytes.push_span(jpg.as_view().as_bytes()), "the frame"
+    var sos: i64 = 0
+    while not (bytes[sos] == 0xFF and bytes[sos + 1] == 0xDA)
+        sos += 1
+    # Marker, length, component count, then the first component's id and
+    # its table selectors: DC slot 2, AC slot 2.
+    bytes[sos + 6] = 0x22
+    match decode_error(bytes[0..bytes.len()])
+        ImageError.MissingChunk(_) => pass
+        _ =>
+            assert false, "slot 2 has no standard table"
+    0
+
+
+# A JpegDecoder decodes frame after frame of one size into one image without
+# allocating after the first.
+[[test]]
+fn test_jpeg_decoder_reuses_its_buffers() -> i32
+    let jpg: String = fixture("mjpeg_no_dht.jpg")
+    let want: String = fixture("mjpeg_no_dht.rgb")
+    let bytes: [u8] = jpg.as_view().as_bytes()
+    var decoder: JpegDecoder = JpegDecoder.new()
+    var img: Image = Image.empty()
+    match decoder.decode_into(bytes, @&img)
+        Ok(used) =>
+            assert used == bytes.len, "the frame ends at EOI"
+        Err(_) =>
+            assert false, "the first frame decodes"
+    let before: u64 = malloc_count()
+    for _ in 0..3
+        assert decoder.decode_into(bytes, @&img).is_ok(), "the next frame decodes"
+    assert malloc_count() == before, "three more frames allocate nothing"
+    assert mismatches(@img, want.as_view().as_bytes()) == 0, "the last frame's pixels"
     0

@@ -1,0 +1,171 @@
+# test/test_mjpeg.ritz - MJPEG packets to frames: a whole frame, an AVI1
+# field pair woven either way round, against libjpeg-turbo's decode of each
+# field (tools/make_fixtures.py); the pairs it refuses; and a decoder that
+# allocates nothing once it has decoded its first frame.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.memory { malloc_count }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import imaging.image { Image, ImageError }
+import imaging.mjpeg { FieldOrder, MjpegDecoder, field_order }
+import test.support.fixture { fixture, same_bytes }
+
+const RGB_BYTES: i64 = 3
+const RGBA_BYTES: i64 = 4
+# Where the first field's AVI1 polarity byte sits: SOI, the APP0 marker,
+# its length and "AVI1".
+const POLARITY_AT: i64 = 10
+
+
+# `frame`'s RGB, its alpha dropped; every alpha must be opaque.
+[[test_helper]]
+fn rgb_of(frame: @Image) -> Vec<u8>
+    var rgb: Vec<u8> = vec_new<u8>()
+    let px: [u8] = frame.bytes()
+    for p in 0..(frame.width * frame.height)
+        assert rgb.push_span(px[(p * RGBA_BYTES)..(p * RGBA_BYTES + RGB_BYTES)]), "the RGB"
+        assert px[p * RGBA_BYTES + 3] == 255, "opaque"
+    rgb
+
+
+# Decodes `packet` and checks the frame is `width` x `height` with the RGB
+# in fixture `want`.
+[[test_helper]]
+fn decodes_to(packet: [u8], want: StrView, width: i64, height: i64)
+    let rgb: String = fixture(want)
+    var decoder: MjpegDecoder = MjpegDecoder.new()
+    var frame: Image = Image.empty()
+    match decoder.decode_into(packet, @&frame)
+        Ok(_) =>
+            assert frame.width == width, "width"
+            assert frame.height == height, "height"
+            let got: Vec<u8> = rgb_of(@frame)
+            let want_rgb: [u8] = rgb.as_view().as_bytes()
+            assert same_bytes(got[0..got.len()], want_rgb), "every sample matches libjpeg's"
+        Err(_) =>
+            assert false, "the packet decodes"
+
+
+# The error `packet` decodes to; fails the test when it decodes.
+[[test_helper]]
+fn packet_error(packet: [u8]) -> ImageError
+    var decoder: MjpegDecoder = MjpegDecoder.new()
+    var frame: Image = Image.empty()
+    match decoder.decode_into(packet, @&frame)
+        Ok(_) =>
+            assert false, "a bad packet is refused"
+            ImageError.BadHeader
+        Err(e) => e
+
+
+[[test]]
+fn test_mjpeg_decodes_a_whole_frame() -> i32
+    let jpg: String = fixture("mjpeg_no_dht.jpg")
+    decodes_to(jpg.as_view().as_bytes(), "mjpeg_no_dht.rgb", 48, 32)
+    0
+
+
+[[test]]
+fn test_mjpeg_weaves_a_field_pair_top_field_first() -> i32
+    let packet: String = fixture("mjpeg_fields.mjpg")
+    decodes_to(packet.as_view().as_bytes(), "mjpeg_fields.rgb", 40, 23)
+    0
+
+
+[[test]]
+fn test_mjpeg_weaves_a_field_pair_bottom_field_first() -> i32
+    let packet: String = fixture("mjpeg_fields_bottom.mjpg")
+    decodes_to(packet.as_view().as_bytes(), "mjpeg_fields.rgb", 40, 23)
+    0
+
+
+[[test]]
+fn test_mjpeg_refuses_a_pair_missing_its_second_field() -> i32
+    let packet: String = fixture("mjpeg_fields.mjpg")
+    let bytes: [u8] = packet.as_view().as_bytes()
+    var end: i64 = 2
+    while not (bytes[end] == 0xFF and bytes[end + 1] == 0xD9)
+        end += 1
+    match packet_error(bytes[0..(end + 2)])
+        ImageError.MissingChunk(_) => pass
+        _ =>
+            assert false, "one field of an interlaced frame is MissingChunk"
+    0
+
+
+# The bottom field holds the rows from the second down: it can be one row
+# shorter than the top field, never taller.
+[[test]]
+fn test_mjpeg_refuses_fields_that_do_not_weave() -> i32
+    let packet: String = fixture("mjpeg_fields_bottom.mjpg")
+    var swapped: Vec<u8> = vec_new<u8>()
+    assert swapped.push_span(packet.as_view().as_bytes()), "the packet"
+    swapped[POLARITY_AT] = 1
+    match packet_error(swapped[0..swapped.len()])
+        ImageError.BadHeader => pass
+        _ =>
+            assert false, "an 11-row top field over a 12-row bottom one"
+    let fields: String = fixture("mjpeg_fields.mjpg")
+    let first: [u8] = fields.as_view().as_bytes()
+    var cut: i64 = 2
+    while not (first[cut] == 0xFF and first[cut + 1] == 0xD9)
+        cut += 1
+    let whole: String = fixture("mjpeg_no_dht.jpg")
+    var mixed: Vec<u8> = vec_new<u8>()
+    assert mixed.push_span(first[0..(cut + 2)]), "a 40-wide field"
+    assert mixed.push_span(whole.as_view().as_bytes()), "a 48-wide second field"
+    match packet_error(mixed[0..mixed.len()])
+        ImageError.BadHeader => pass
+        _ =>
+            assert false, "fields of different widths"
+    0
+
+
+[[test]]
+fn test_mjpeg_decoder_allocates_nothing_after_the_first_frame() -> i32
+    let top_first: String = fixture("mjpeg_fields.mjpg")
+    let bottom_first: String = fixture("mjpeg_fields_bottom.mjpg")
+    let want: String = fixture("mjpeg_fields.rgb")
+    var decoder: MjpegDecoder = MjpegDecoder.new()
+    var frame: Image = Image.empty()
+    assert decoder.decode_into(top_first.as_view().as_bytes(), @&frame).is_ok(), "the first frame"
+    let before: u64 = malloc_count()
+    for _ in 0..3
+        assert decoder.decode_into(bottom_first.as_view().as_bytes(), @&frame).is_ok(), "a frame"
+        assert decoder.decode_into(top_first.as_view().as_bytes(), @&frame).is_ok(), "a frame"
+    assert malloc_count() == before, "six more frames allocate nothing"
+    let got: Vec<u8> = rgb_of(@frame)
+    assert same_bytes(got[0..got.len()], want.as_view().as_bytes()), "the last frame's pixels"
+    0
+
+
+[[test]]
+fn test_field_order_reads_the_avi1_polarity() -> i32
+    let top_first: String = fixture("mjpeg_fields.mjpg")
+    let bottom_first: String = fixture("mjpeg_fields_bottom.mjpg")
+    let whole: String = fixture("mjpeg_no_dht.jpg")
+    let jfif: String = fixture("jpeg_444.jpg")
+    match field_order(top_first.as_view().as_bytes())
+        FieldOrder.TopFirst => pass
+        _ =>
+            assert false, "polarity 1 is the top field first"
+    match field_order(bottom_first.as_view().as_bytes())
+        FieldOrder.BottomFirst => pass
+        _ =>
+            assert false, "polarity 2 is the bottom field first"
+    match field_order(whole.as_view().as_bytes())
+        FieldOrder.Whole => pass
+        _ =>
+            assert false, "polarity 0 is a whole frame"
+    match field_order(jfif.as_view().as_bytes())
+        FieldOrder.Whole => pass
+        _ =>
+            assert false, "no AVI1 APP0 is a whole frame"
+    let bytes: [u8] = top_first.as_view().as_bytes()
+    match field_order(bytes[0..12])
+        FieldOrder.Whole => pass
+        _ =>
+            assert false, "an APP0 cut short is not read"
+    0
