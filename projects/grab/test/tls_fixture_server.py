@@ -10,9 +10,12 @@
 # an https request redirect back to http, so a fetch can cross the scheme
 # boundary either way; each redirect names the host the request did, so a
 # guest that reaches the fixture by another address follows it there.
-# Given `--ca FILE`, `/ca.pem` serves that bundle over either port.
+# Given `--ca FILE`, `/ca.pem` serves that bundle over either port. When the
+# host has IPv6 loopback, plain HTTP is also served on [::1] at the same
+# port, which a slirp guest reaches as [fec0::2].
 
 import os
+import socket
 import ssl
 import sys
 import threading
@@ -41,6 +44,11 @@ class Handler(BaseHandler):
             self.plain(200, self.ca_pem, head)
         else:
             super().respond(head)
+
+
+class Http6Server(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+    daemon_threads = True
 
 
 class TlsServer(ThreadingHTTPServer):
@@ -95,6 +103,12 @@ def main():
     Handler.tls_port = tlsd.server_address[1]
     print(Handler.http_port, flush=True)
     print(Handler.tls_port, flush=True)
+
+    try:
+        httpd6 = Http6Server(("::1", Handler.http_port), Handler)
+        threading.Thread(target=httpd6.serve_forever, daemon=True).start()
+    except OSError:
+        pass                    # no IPv6 loopback: the IPv4 servers are the promise
 
     threading.Timer(lifetime(sys.argv[1:]), lambda: os._exit(0)).start()
     threading.Thread(target=tlsd.serve_forever, daemon=True).start()
