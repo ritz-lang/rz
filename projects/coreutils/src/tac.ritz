@@ -3,12 +3,16 @@
 # A record ends with the separator (newline unless -s gives another
 # string); the last may lack it and is printed as it is, so "a\nb" comes
 # out "ba\n". With -b each record starts with its separator instead. An
-# empty separator leaves the input whole. Files are reversed one at a time,
-# in the order given. Messages are GNU's.
+# empty separator leaves the input whole. With -r the separator is a regex
+# in GNU's syntax, found as GNU's tac finds it: searching back from the end.
+# GNU searches a file 8 KiB at a time, and a pattern that looks behind its
+# match (`^`) can match falsely at those seams; this tac searches it whole.
+# Files are reversed one at a time, in the order given. Messages are GNU's.
 
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.span { Span, span_from_vec }
+import ritzlib.regex { Regex, RegexSyntax, regex_compile }
+import ritzlib.span { Span, span_from_strview, span_from_vec }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import coreutils.gnu_args { CommandLine, FlagDef, read_flags }
@@ -17,16 +21,18 @@ import coreutils.tool {
     version_output
 }
 
-const TAC_USAGE: StrView = "Usage: tac [OPTION]... [FILE]...\nWrite each FILE to standard output, last line first.\n\nWith no FILE, or when FILE is -, read standard input.\n\n  -b, --before             attach the separator before instead of after\n  -s, --separator=STRING   use STRING as the separator instead of newline\n      --help               display this help and exit\n      --version            output version information and exit\n"
+const TAC_USAGE: StrView = "Usage: tac [OPTION]... [FILE]...\nWrite each FILE to standard output, last line first.\n\nWith no FILE, or when FILE is -, read standard input.\n\n  -b, --before             attach the separator before instead of after\n  -r, --regex              interpret the separator as a regular expression\n  -s, --separator=STRING   use STRING as the separator instead of newline\n      --help               display this help and exit\n      --version            output version information and exit\n"
 
 const FLAG_BEFORE: i64 = 0
-const FLAG_SEPARATOR: i64 = 1
-const FLAG_HELP: i64 = 2
-const FLAG_VERSION: i64 = 3
+const FLAG_REGEX: i64 = 1
+const FLAG_SEPARATOR: i64 = 2
+const FLAG_HELP: i64 = 3
+const FLAG_VERSION: i64 = 4
 
 # Indexed by the FLAG_ constants.
-const TAC_FLAGS: [4]FlagDef = [
+const TAC_FLAGS: [5]FlagDef = [
     FlagDef { short: 'b', long: "before", takes_value: false },
+    FlagDef { short: 'r', long: "regex", takes_value: false },
     FlagDef { short: 's', long: "separator", takes_value: true },
     FlagDef { short: 0, long: "help", takes_value: false },
     FlagDef { short: 0, long: "version", takes_value: false }
@@ -36,6 +42,11 @@ const TAC_FLAGS: [4]FlagDef = [
 pub enum SeparatorSide
     After                       # the default: a record ends with it
     Before                      # -b: a record starts with it
+
+# What separates records: a string, or with -r a compiled regex.
+enum Separator
+    Text(StrView)
+    Pattern(@Regex)             # the caller's, outliving the reversal
 
 # Where each record of `text` starts, in order, and `text.len` last. A
 # record may be empty; it prints nothing.
@@ -64,6 +75,30 @@ pub fn reverse_records(text: StrView, separator: StrView, side: SeparatorSide, o
         out.push_str(text.slice(starts.get(at - 1), starts.get(at)))
         at -= 1
 
+# The records of `text` in reverse order, appended to `out`, each separator
+# a match of `pattern`. As GNU's tac does, the separators are found from the
+# end back: each is the match from the last start that has one, in the text
+# before the separator found after it, so `[0-9]+` splits "a22" at each
+# digit.
+pub fn reverse_matches(text: StrView, pattern: @Regex, side: SeparatorSide, out: @&String)
+    # Where the record being looked for ends, and the text it is found in.
+    var record_end: i64 = text.len
+    var searched: i64 = text.len
+    var at: i64 = searched - 1
+    while at >= 0
+        match pattern.match_at(span_from_strview(text.take(searched)), at)
+            Some(m) =>
+                let record_start: i64 = match side
+                    After => m.end
+                    Before => m.start
+                out.push_str(text.slice(record_start, record_end))
+                record_end = record_start
+                searched = m.start
+                at = searched - 1
+            None =>
+                at -= 1
+    out.push_str(text.take(record_end))
+
 # Report `path` unreadable. GNU's tac block-buffers its output, so through a
 # pipe its errors come out ahead of everything it printed: this one goes
 # ahead too.
@@ -71,6 +106,12 @@ fn open_error(path: StrView, e: Errno, result: @&ToolOutput)
     let why: StrView = e.message()
     format_into(@&result.err, "tac: failed to open '{path}' for reading: {why}\n")
     result.status = EXIT_FAIL
+
+# A usage error: `message`, and nothing read.
+fn refused(message: StrView) -> ToolOutput
+    var err: String = string_new()
+    format_into(@&err, "tac: {message}\n")
+    ToolOutput.new(EXIT_FAIL, string_new(), err)
 
 # `tac`'s output for `args` (argv, including the program name).
 pub fn tac_collect(args: Span<StrView>) -> ToolOutput
@@ -85,11 +126,23 @@ pub fn tac_collect(args: Span<StrView>) -> ToolOutput
     var side: SeparatorSide = SeparatorSide.After
     if line.has(FLAG_BEFORE)
         side = SeparatorSide.Before
+    if not line.has(FLAG_REGEX)
+        return reverse_inputs(@line, Separator.Text(separator), side)
+    if separator.is_empty()
+        return refused("separator cannot be empty")
+    match regex_compile(separator, RegexSyntax.Gnu)
+        Ok(re) => reverse_inputs(@line, Separator.Pattern(@re), side)
+        Err(e) => refused(e.message())
+
+# Each input `line` names, its records reversed.
+fn reverse_inputs(line: @CommandLine, separator: Separator, side: SeparatorSide) -> ToolOutput
     var result: ToolOutput = ToolOutput.empty()
     let paths: Vec<StrView> = input_paths(span_from_vec<StrView>(@line.operands), 0)
     for i in 0..paths.len()
         let path: StrView = paths.get(i)
         match read_input(path)
-            Ok(text) => reverse_records(text.as_view(), separator, side, @&result.out)
+            Ok(text) => match separator
+                Text(s) => reverse_records(text.as_view(), s, side, @&result.out)
+                Pattern(re) => reverse_matches(text.as_view(), re, side, @&result.out)
             Err(e) => open_error(path, e, @&result)
     result
