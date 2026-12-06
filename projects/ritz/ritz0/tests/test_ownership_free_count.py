@@ -1030,6 +1030,58 @@ pub fn main() -> i32
     return DROPS
 """, 1, {}),
 
+    # The payload `?` unwraps from a call is as much a temporary as the
+    # call's own value: lent, it drops when the call returns (AGAST #5997).
+    "lent_try_fn_arg": (LENT + TRY_MAKE + """\
+fn g() -> Result<i32, i32>
+    return Ok(look(@try_make(1)?) * 10 + DROPS)
+
+pub fn main() -> i32
+    let v: i32 = match g()
+        Ok(n) => n
+        Err(_) => 9
+    return v * 10 + DROPS
+""", 111, {}),
+
+    "lent_try_mut_arg": (LENT + TRY_MAKE + """\
+fn g() -> Result<i32, i32>
+    set(@&try_make(1)?)
+    return Ok(0)
+
+pub fn main() -> i32
+    g()
+    return ORDER * 10 + DROPS
+""", 71, {}),
+
+    "lent_try_option_arg": (LENT + TRY_MAKE + """\
+fn g() -> Option<i32>
+    return Some(look(@try_some(2)?) * 10 + DROPS)
+
+pub fn main() -> i32
+    let v: i32 = match g()
+        Some(n) => n
+        None => 9
+    return v * 10 + DROPS
+""", 211, {}),
+
+    # The ticket's shape: an `if` expression lending a `?` in each arm.
+    "lent_try_in_if_arms": (LENT + TRY_MAKE + """\
+fn g(c: bool) -> Result<i32, i32>
+    let v: i32 = if c then look(@try_make(1)?) else look(@try_make(2)?)
+    return Ok(v * 10 + DROPS)
+
+pub fn main() -> i32
+    let a: i32 = match g(true)
+        Ok(n) => n
+        Err(_) => 9
+    let b: i32 = match g(false)
+        Ok(n) => n
+        Err(_) => 9
+    if a != 11
+        return 1
+    return b
+""", 22, {}),
+
     # `@&`: the callee's write is what the drop sees (ORDER gets 7).
     "lent_temp_mut_arg": (LENT + """\
 pub fn main() -> i32
