@@ -14741,7 +14741,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         or the receiver isn't a float/double value.
         """
         method = expr.method
-        if method not in ('ceil', 'floor', 'round', 'abs'):
+        if method not in ('ceil', 'floor', 'round', 'trunc', 'abs'):
             return None
         if len(expr.args) != 0:
             raise self._err(f"{method}() takes no arguments")
@@ -14750,44 +14750,49 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if not isinstance(recv.type, (ir.FloatType, ir.DoubleType)):
             return None
 
-        if method == 'abs':
-            # llvm.fabs lowers to an and-mask — never a libcall, safe to keep.
-            fn_type = ir.FunctionType(recv.type, [recv.type])
+        def _unary(name, *args):
+            fn_type = ir.FunctionType(recv.type, [recv.type] * len(args))
             intrinsic = self.module.declare_intrinsic(
-                'llvm.fabs', [recv.type], fnty=fn_type)
-            return self.builder.call(intrinsic, [recv])
+                name, [recv.type], fnty=fn_type)
+            return self.builder.call(intrinsic, list(args))
 
-        # floor/ceil/round: the llvm.* intrinsics lower to floorf/ceilf/roundf
-        # *libcalls* on baseline x86-64 (no SSE4.1 assumed), and ritz links no
-        # libc — angelo's rasterizer was the first corpus user and died at
-        # link (AGAST #1321). Lower inline via fptosi/sitofp + select instead.
-        # Valid for |x| < 2^63; NaN/inf and huge values fall back to the
-        # round-trip result, which is acceptable for coordinate math.
-        i64 = self.i64
+        if method == 'abs':
+            # llvm.fabs lowers to an and-mask, never a libcall.
+            return _unary('llvm.fabs', recv)
+
+        # floor/ceil/round/trunc are IEEE roundings to an integer, lowered
+        # inline: llvm.floor & co. are libm libcalls on baseline x86-64 and
+        # ritz links no libc. A value of magnitude 2^52 (2^23 for f32) or
+        # more, an infinity or NaN is integral already and passes through;
+        # below that the i64 round trip is exact. llvm.copysign (a mask)
+        # gives a result that rounds to zero the operand's sign.
+        # round works on |x| and takes x's sign back at the end, so a tie
+        # goes away from zero.
+        is_f32 = isinstance(recv.type, ir.FloatType)
+        integral_from = ir.Constant(recv.type, 8388608.0 if is_f32 else 4503599627370496.0)
         one = ir.Constant(recv.type, 1.0)
         half = ir.Constant(recv.type, 0.5)
         zero = ir.Constant(recv.type, 0.0)
-
-        def _trunc(v):
-            return self.builder.sitofp(
-                self.builder.fptosi(v, i64), recv.type)
-
+        magnitude = _unary('llvm.fabs', recv)
+        passes = self.builder.fcmp_unordered('>=', magnitude, integral_from)
+        # The passing values never reach fptosi, so it is never poison.
+        v = self.builder.select(
+            passes, zero, magnitude if method == 'round' else recv)
+        t = self.builder.sitofp(self.builder.fptosi(v, self.i64), recv.type)
         if method == 'floor':
-            t = _trunc(recv)
-            gt = self.builder.fcmp_ordered('>', t, recv)
-            return self.builder.select(
-                gt, self.builder.fsub(t, one), t, name='floor')
-        if method == 'ceil':
-            t = _trunc(recv)
-            lt = self.builder.fcmp_ordered('<', t, recv)
-            return self.builder.select(
-                lt, self.builder.fadd(t, one), t, name='ceil')
-        # round: half away from zero — trunc(x + copysign(0.5, x))
-        is_neg = self.builder.fcmp_ordered('<', recv, zero)
-        adj = self.builder.select(
-            is_neg, self.builder.fsub(recv, half),
-            self.builder.fadd(recv, half))
-        return _trunc(adj)
+            r = self.builder.select(
+                self.builder.fcmp_ordered('>', t, v), self.builder.fsub(t, one), t)
+        elif method == 'ceil':
+            r = self.builder.select(
+                self.builder.fcmp_ordered('<', t, v), self.builder.fadd(t, one), t)
+        elif method == 'round':
+            # v - t is exact, so there is no second rounding.
+            away = self.builder.fcmp_ordered('>=', self.builder.fsub(v, t), half)
+            r = self.builder.select(away, self.builder.fadd(t, one), t)
+        else:
+            r = t
+        return self.builder.select(
+            passes, recv, _unary('llvm.copysign', r, recv), name=method)
 
     def _emit_try_op(self, expr: rast.TryOp) -> ir.Value:
         """Emit the try operator: expr?

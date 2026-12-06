@@ -7,9 +7,10 @@ rasterizer died at link with `undefined reference to floorf` — the first
 corpus user of these methods (zero prior usage; the intrinsic path had
 never survived to a link).
 
-The emitter now lowers them inline (fptosi/sitofp + select), valid for
-|x| < 2^63 which covers coordinate math. `.abs()` stays on `llvm.fabs`
-(lowered to an and-mask, never a libcall).
+The emitter lowers them, and `.trunc()`, inline: an i64 round trip below
+2^52, a pass-through above, and `llvm.copysign` for the sign
+(LANGUAGE_SPEC §7.11). `.abs()` stays on `llvm.fabs`. fabs and copysign
+lower to bit masks, never a libcall.
 """
 
 import subprocess
@@ -36,8 +37,8 @@ FLOAT_METHODS = """\
 fn main() -> i32
     let a: f32 = 2.5
     let b: f64 = -2.5
-    let r = a.floor() + a.ceil() + a.round()
-    let s = b.floor() + b.ceil() + b.round()
+    let r = a.floor() + a.ceil() + a.round() + a.trunc()
+    let s = b.floor() + b.ceil() + b.round() + b.trunc()
     let t = b.abs()
     if r > 0.0 and s < 0.0 and t > 0.0
         0
@@ -52,7 +53,7 @@ def test_floor_ceil_round_emit_no_intrinsic_libcalls(tmp_path):
         f"float method fixture failed to compile:\n{result.stderr}"
     )
     ll = (tmp_path / "unit.ll").read_text()
-    for bad in ("llvm.floor", "llvm.ceil", "llvm.round"):
+    for bad in ("llvm.floor", "llvm.ceil", "llvm.round", "llvm.trunc"):
         assert bad not in ll, (
             f"{bad} intrinsic still emitted — lowers to a libm libcall "
             "on baseline x86-64 and ritz links no libc"
