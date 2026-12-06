@@ -4,14 +4,20 @@
 # A pool's chunk items live in one block, named by uberblock bootstrap
 # entry 0. The block carries the txg that wrote it and its own hash, so a
 # rotted or torn table fails its hash and one left from another group is
-# refused as stale. Integers little-endian:
+# refused as stale. The key fields let the items be sealed under the
+# machine key with the header in plaintext; a plain table has them zero, and
+# this module opens only a plain one. Integers little-endian:
 #
 #   0    magic      u32           (GCT2)
-#   4    version    u16           (1)
+#   4    version    u16           (2)
 #   6    count      u16           (chunks, at most MAX_TABLE_CHUNKS)
 #   8    txg        u64
 #   16   hash       32 x u8       (the pool hash, over the block with this field zero)
-#   48   items      count x CHUNK_ITEM_SIZE
+#   48   key_index  u32           (zero for a plain table)
+#   52   reserved   u32           (zero)
+#   56   counter    u64           (the nonce; zero for a plain table)
+#   64   tag        16 x u8       (the AEAD tag over the items; zero for a plain table)
+#   80   items      count x CHUNK_ITEM_SIZE
 #   zero to 4096
 
 import ritzlib.gvec { Vec, vec_new }
@@ -21,19 +27,23 @@ import ritzlib.endian {
     endian_write_u32_le, endian_write_u64_le
 }
 import cryptosec.hash { hash_256 }
-import goliath.format { FormatError, BLOCK_SIZE, HASH_LEN, format_fits, format_zero }
+import goliath.format { FormatError, BLOCK_SIZE, HASH_LEN, TAG_LEN, format_fits, format_zero }
 import goliath.chunk { ChunkItem, CHUNK_ITEM_SIZE, chunk_encode, chunk_decode }
 import goliath.ref { HASH_ALG_DEFAULT }
 
 pub const TABLE_MAGIC: u32 = 0x32544347
-pub const TABLE_VERSION: u16 = 1
+pub const TABLE_VERSION: u16 = 2
 
 pub const TABLE_MAGIC_OFF: i64 = 0
 pub const TABLE_VERSION_OFF: i64 = 4
 pub const TABLE_COUNT_OFF: i64 = 6
 pub const TABLE_TXG_OFF: i64 = 8
 pub const TABLE_HASH_OFF: i64 = 16
-pub const TABLE_ITEMS_OFF: i64 = TABLE_HASH_OFF + HASH_LEN
+pub const TABLE_KEY_INDEX_OFF: i64 = TABLE_HASH_OFF + HASH_LEN
+pub const TABLE_RESERVED_OFF: i64 = 52
+pub const TABLE_COUNTER_OFF: i64 = 56
+pub const TABLE_TAG_OFF: i64 = 64
+pub const TABLE_ITEMS_OFF: i64 = TABLE_TAG_OFF + TAG_LEN
 
 # The items one block holds.
 pub const MAX_TABLE_CHUNKS: i64 = (BLOCK_SIZE - TABLE_ITEMS_OFF) / CHUNK_ITEM_SIZE
@@ -44,6 +54,7 @@ pub enum TableError
     TooMany(i64)            # more chunks than one block holds
     Hash                    # the block does not hash to the hash it carries
     Stale(u64)              # the table of this txg, not the uberblock's
+    Sealed                  # the items are ciphertext under a key
 
 # Every chunk of a pool, as of one transaction group.
 pub struct ChunkTable
@@ -106,6 +117,15 @@ pub fn chunk_table_open(block: [u8], txg: u64) -> Result<ChunkTable, TableError>
     let written: u64 = endian_read_u64_le(block, TABLE_TXG_OFF)
     if written != txg
         return Err(TableError.Stale(written))
+    if endian_read_u32_le(block, TABLE_RESERVED_OFF) != 0
+        return Err(TableError.Format(FormatError.Reserved))
+    if endian_read_u32_le(block, TABLE_KEY_INDEX_OFF) != 0
+        return Err(TableError.Sealed)
+    if endian_read_u64_le(block, TABLE_COUNTER_OFF) != 0
+        return Err(TableError.Sealed)
+    for i in TABLE_TAG_OFF..TABLE_ITEMS_OFF
+        if block[i] != 0
+            return Err(TableError.Sealed)
     let end: i64 = TABLE_ITEMS_OFF + count as i64 * CHUNK_ITEM_SIZE
     for i in end..BLOCK_SIZE
         if block[i] != 0
