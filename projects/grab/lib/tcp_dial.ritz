@@ -1,28 +1,40 @@
 # lib/tcp_dial.ritz - grab's dial function over Linux TCP.
 #
-# http.tcp's TcpStream is ritzlib.net's IPv4 socket, so this module is linked
-# only by the Linux binary and the tests.
+# The connect is ritzlib's Happy Eyeballs race over ritzlib.net sockets,
+# IPv6 or IPv4, so this module is linked only by the Linux binary and the
+# tests.
 
 import ritzlib.errno { Errno }
-import ritzlib.net_addr { IpAddr, SocketAddr }
+import ritzlib.happy_eyeballs { DialError, HappyEyeballs }
+import ritzlib.net { Socket }
+import ritzlib.net_addr { SocketAddr }
 import ritzlib.result { Result }
-import ritzlib.string { String }
 
 import http.stream { StreamError }
 import http.tcp { TcpStream }
 
 import lib.dial { Endpoint }
 
-# A TCP connection to `at`, connect and I/O bounded by its --max-time.
-# An IPv6 peer is Err(Failed(Inval)): ritzlib.net is IPv4-only.
+# A TCP connection to `at`, IPv6 or IPv4, connect and I/O bounded by its
+# --max-time. A connect that outlives it is Err(Failed(TimedOut)).
 pub fn dial_tcp(at: @Endpoint) -> Result<TcpStream, StreamError>
-    let host: String = match at.addr.ip()
-        IpAddr.V4(v4) => v4.to_string()
-        IpAddr.V6(_) => return Err(StreamError.Failed(Errno.Inval))
-    let port: i32 = at.addr.port() as i32
+    let race: HappyEyeballs = match at.max_time_ms
+        Some(ms) => HappyEyeballs.new().with_timeout(ms)
+        None => HappyEyeballs.new()
+    let peers: [1]SocketAddr = [at.addr]
+    let sock: Socket = match race.connect(@peers)
+        Ok(s) => s
+        Err(e) => return Err(StreamError.Failed(dial_errno(e)))
+    var stream: TcpStream = TcpStream.from_socket(sock)
     match at.max_time_ms
-        Some(ms) =>
-            var stream: TcpStream = TcpStream.connect_timeout(host.as_view(), port, ms as i32)?
-            stream.set_timeout(ms as i32)?
-            Ok(stream)
-        None => TcpStream.connect(host.as_view(), port)
+        Some(ms) => stream.set_timeout(ms as i32)?
+        None => pass
+    Ok(stream)
+
+# The errno a failed race reports to the stream layer.
+fn dial_errno(e: DialError) -> Errno
+    match e
+        NoAddresses => Errno.Inval          # dial_tcp always gives one
+        TimedOut => Errno.TimedOut
+        Failed(errno) => errno
+        Poll(errno) => errno
