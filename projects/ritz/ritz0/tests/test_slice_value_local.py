@@ -271,6 +271,33 @@ def a_vec_slice_where_a_span_is_expected_is_a_view(site):
     return Run(f"{HEADER}{before}pub fn main() -> i32\n{VEC_SETUP}{setup}{body}", 2)
 
 
+# A view copies nothing, so it takes a Vec of a move-only element (one that
+# owns a Vec): from a local and through a `@&Vec<P>`. ritz0 instantiated the
+# copying Vec<P>.slice for every range index and refused the view with
+# "cannot move out of a reference" (AGAST #6072, imaging's jpeg_decode).
+MOVE_ONLY_VIEW = """\
+struct P
+    bytes: Vec<u8>
+
+fn count(ps: [P]) -> i64
+    ps.len
+
+fn through_ref(v: @&Vec<P>, n: i64) -> i64
+    count(v[0..n])
+
+pub fn main() -> i32
+    var v: Vec<P> = vec_new<P>()
+    v.push(P { bytes: vec_new<u8>() })
+    v.push(P { bytes: vec_new<u8>() })
+    (count(v[0..1]) + through_ref(@&v, 2) * 10) as i32
+"""
+
+
+@case()
+def a_view_of_a_vec_of_move_only_elements_takes_no_copy():
+    return Run(HEADER + MOVE_ONLY_VIEW, 21)
+
+
 # `lo` is in both of the view's fields; a call there runs once, as for a let.
 @case()
 def a_call_in_the_low_bound_of_a_returned_view_runs_once():

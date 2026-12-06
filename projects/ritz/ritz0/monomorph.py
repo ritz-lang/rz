@@ -601,7 +601,13 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         # Check if it's a Vec<T> type
         if var_type.name == 'Vec' and var_type.args:
             self._site_span = expr.span
-            self._want_method(var_type, 'slice')
+            # In a Span slot the slice is a view of the Vec (§7.8), so it
+            # copies nothing: `Vec<T>.slice`, which copies each element and
+            # is refused for a move-only T, is wanted only where one copies.
+            sliced = self._type_of(expr)
+            if not (isinstance(sliced, rast.NamedType)
+                    and (sliced.name == 'Span' or sliced.name.startswith('Span$'))):
+                self._want_method(var_type, 'slice')
             self._want_method(var_type, 'len')
 
     def _note_tuple_lit_let(self, stmt) -> None:
