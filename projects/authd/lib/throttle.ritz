@@ -1,0 +1,95 @@
+# throttle: failed passwords per name, and which names are locked out.
+#
+# MAX_FAILURES failures in a row, each within FAILURE_WINDOW_MS of the last,
+# lock a name out for LOCKOUT_MS. The table remembers MAX_TRACKED_NAMES
+# names; when it is full, the stalest name that is not locked out is
+# forgotten. A running lockout is never forgotten, so a flood of other
+# names cannot lift one.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+pub const MAX_FAILURES: u32 = 5
+pub const LOCKOUT_MS: i64 = 60000
+pub const FAILURE_WINDOW_MS: i64 = 900000
+pub const MAX_TRACKED_NAMES: i64 = 256
+
+# One name's recent failures.
+struct Failures
+    name: String
+    count: u32                  # failures in a row since the last lockout
+    last_ms: i64
+    locked_until_ms: i64        # 0 for a name never locked out
+
+impl Failures
+    fn is_locked(self: @Failures, now: i64) -> bool
+        now < self.locked_until_ms
+
+# The names with recent failures.
+pub struct Throttle
+    failures: Vec<Failures>
+
+impl Throttle
+    pub fn new() -> Throttle
+        Throttle { failures: vec_new<Failures>() }
+
+    # Whether `name` is locked out at `now`.
+    pub fn is_locked(self: @Throttle, name: StrView, now: i64) -> bool
+        match self.index_of(name)
+            Some(i) => self.failures[i].is_locked(now)
+            None => false
+
+    # A success: `name`'s failures no longer count.
+    pub fn forget(self: @&Throttle, name: StrView)
+        match self.index_of(name)
+            Some(i) => self.failures.remove_at(i)
+            None => pass
+
+    # A failure for `name` at `now`; the MAX_FAILURES-th in a row locks it
+    # out. A table full of lockouts records nothing new.
+    pub fn record_failure(self: @&Throttle, name: StrView, now: i64)
+        let i: i64 = match self.index_of(name)
+            Some(i) => i
+            None =>
+                match self.track(name, now)
+                    Some(i) => i
+                    None => return
+        let f: @&Failures = @&self.failures[i]
+        if now - f.last_ms > FAILURE_WINDOW_MS
+            f.count = 0
+        f.count = f.count + 1
+        f.last_ms = now
+        if f.count >= MAX_FAILURES
+            f.count = 0
+            f.locked_until_ms = now + LOCKOUT_MS
+
+    fn index_of(self: @Throttle, name: StrView) -> Option<i64>
+        for i in 0..self.failures.len()
+            if self.failures[i].name.eq(name)
+                return Some(i)
+        None
+
+    # A new record for `name`, at its index; None when the table is full of
+    # lockouts.
+    fn track(self: @&Throttle, name: StrView, now: i64) -> Option<i64>
+        if self.failures.len() >= MAX_TRACKED_NAMES
+            let evict: i64 = self.stalest_unlocked(now)?
+            self.failures.remove_at(evict)
+        let fresh = Failures { name: string_from(name), count: 0, last_ms: now, locked_until_ms: 0 }
+        self.failures.push(fresh)
+        Some(self.failures.len() - 1)
+
+    # The name not locked out whose last failure is oldest.
+    fn stalest_unlocked(self: @Throttle, now: i64) -> Option<i64>
+        var stalest: Option<i64> = None
+        var stalest_ms: i64 = 0
+        for i in 0..self.failures.len()
+            let f: @Failures = @self.failures[i]
+            if f.is_locked(now)
+                continue
+            if stalest.is_none() or f.last_ms < stalest_ms
+                stalest = Some(i)
+                stalest_ms = f.last_ms
+        stalest

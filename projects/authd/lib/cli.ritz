@@ -1,0 +1,118 @@
+# cli: the adduser and passwd command lines, over any AuthChannel.
+#
+#     adduser [--as ADMIN] [--admin] [--display NAME] USER
+#     passwd USER
+#
+# Passwords come on standard input, one per line, never in arguments, which
+# other processes can read: adduser reads the new account's, then ADMIN's
+# when `--as` names one; passwd reads the old, then the new. `--admin` gives
+# the account the administrator bundle (POWER and CLOCK). Only a machine's
+# first account is added without `--as`.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import lib.account { AccountId, Bundle }
+import lib.authd { Credentials, NewAccount }
+import lib.client { AuthChannel, AuthClient, CallError }
+
+# Why a command did nothing.
+pub enum CliError
+    Usage                       # the arguments are not the command's
+    MissingPassword             # input ended before a password line
+    Call(CallError)
+
+impl CliError
+    pub fn message(self: CliError) -> StrView
+        match self
+            Usage => "usage: adduser [--as ADMIN] [--admin] [--display NAME] USER | passwd USER"
+            MissingPassword => "a password line is missing from standard input"
+            Call(e) => e.message()
+
+# adduser's arguments.
+pub struct AddUserArgs
+    name: StrView
+    display: StrView
+    bundle: Bundle
+    admin: Option<StrView>      # the administrator adding it, from `--as`
+
+# adduser's arguments from `args`, which do not include the program name.
+pub fn parse_adduser_args(args: [StrView]) -> Result<AddUserArgs, CliError>
+    var parsed = AddUserArgs { name: "", display: "", bundle: Bundle.none(), admin: None }
+    var have_name: bool = false
+    var i: i64 = 0
+    while i < args.len
+        let arg: StrView = args[i]
+        match arg
+            "--admin" => parsed.bundle = Bundle.admin()
+            "--display" =>
+                if i + 1 >= args.len
+                    return Err(CliError.Usage)
+                i += 1
+                parsed.display = args[i]
+            "--as" =>
+                if i + 1 >= args.len
+                    return Err(CliError.Usage)
+                i += 1
+                parsed.admin = Some(args[i])
+            _ =>
+                if have_name or arg.starts_with("-")
+                    return Err(CliError.Usage)
+                parsed.name = arg
+                have_name = true
+        i += 1
+    if not have_name
+        return Err(CliError.Usage)
+    Ok(parsed)
+
+# Add the account `args` names, with its password on the first line of
+# `input` and the administrator's on the second: its new id.
+pub fn run_adduser<C: AuthChannel>(client: @&AuthClient<C>, args: [StrView],
+                                   input: StrView) -> Result<AccountId, CliError>
+    let parsed: AddUserArgs = parse_adduser_args(args)?
+    var lines = Lines { rest: input }
+    let password: StrView = lines.next()?
+    var admin: Option<Credentials> = None
+    match parsed.admin
+        Some(who) => admin = Some(Credentials { name: who, password: lines.next()? })
+        None => pass
+    let account = NewAccount {
+        name: parsed.name,
+        display: parsed.display,
+        password: password,
+        bundle: parsed.bundle,
+    }
+    match client.add_user(admin, account)
+        Ok(id) => Ok(id)
+        Err(e) => Err(CliError.Call(e))
+
+# Change the password of the account `args` names, from the first line of
+# `input` to the second.
+pub fn run_passwd<C: AuthChannel>(client: @&AuthClient<C>, args: [StrView],
+                                  input: StrView) -> Result<(), CliError>
+    if args.len != 1 or args[0].starts_with("-")
+        return Err(CliError.Usage)
+    var lines = Lines { rest: input }
+    let old: StrView = lines.next()?
+    let new: StrView = lines.next()?
+    match client.passwd(args[0], old, new)
+        Ok(_) => Ok(())
+        Err(e) => Err(CliError.Call(e))
+
+# The lines of the input, each without its newline.
+struct Lines
+    rest: StrView
+
+impl Lines
+    fn next(self: @&Lines) -> Result<StrView, CliError>
+        if self.rest.is_empty()
+            return Err(CliError.MissingPassword)
+        match self.rest.split_once('\n')
+            Some(p) =>
+                self.rest = p.after
+                Ok(p.before)
+            None =>
+                let last: StrView = self.rest
+                self.rest = ""
+                Ok(last)

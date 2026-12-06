@@ -50,6 +50,7 @@ stale, the command to regenerate it is given instead.
 
 | Project | Description |
 |---|---|
+| **authd** | Harland's account service: account store, Argon2id password hashes, `adduser`/`passwd`, which user owns a job (`harland/docs/USERS.md`) |
 | **harland** | Microkernel OS — UEFI boot, 4-level paging, SMP scheduler, L4-style IPC |
 | **indium** | Harland distribution — init, userspace utilities (incl. `cat`, formerly ritzutils), bootable ISO/UEFI images |
 | **prism** | Display server & compositor; currently ships two Harland-target demo binaries, not a server |

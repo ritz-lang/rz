@@ -1,0 +1,213 @@
+# test/test_wire.ritz - authd's messages: the layout, round trips and every
+# refusal.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.account { AccountId, Bundle }
+import lib.authd { Credentials, JobId, NewAccount }
+import lib.wire { MAX_MESSAGE, MAX_TEXT, Refusal, Reply, Request, WireError }
+import lib.wire { decode_reply, decode_request }
+
+[[test_helper]]
+fn request_bytes(r: Request) -> Vec<u8>
+    match r.encode()
+        Ok(b) => b
+        Err(_) =>
+            assert false, "the request encodes"
+            vec_new<u8>()
+
+[[test_helper]]
+fn reply_bytes(r: Reply) -> Vec<u8>
+    match r.encode()
+        Ok(b) => b
+        Err(_) =>
+            assert false, "the reply encodes"
+            vec_new<u8>()
+
+[[test_helper]]
+fn request_refusal(bytes: [u8]) -> WireError
+    match decode_request(bytes)
+        Ok(_) =>
+            assert false, "expected a refusal"
+            WireError.Truncated
+        Err(e) => e
+
+[[test_helper]]
+fn reply_refusal(bytes: [u8]) -> WireError
+    match decode_reply(bytes)
+        Ok(_) =>
+            assert false, "expected a refusal"
+            WireError.Truncated
+        Err(e) => e
+
+[[test]]
+fn test_wire_verify_has_the_documented_layout() -> i32
+    let bytes = request_bytes(Request.Verify("ab", "c"))
+    let want: [9]u8 = [1, 1, 0, 2, 'a', 'b', 0, 1, 'c']
+    assert bytes.len() == 9, "version, kind, two texts"
+    for i in 0..9
+        assert bytes[i] == want[i], "byte by byte"
+    0
+
+fn plain_jimmy() -> NewAccount
+    NewAccount { name: "jimmy", display: "Jimmy J", password: "pw", bundle: Bundle.none() }
+
+[[test]]
+fn test_wire_requests_round_trip() -> i32
+    let verify = request_bytes(Request.Verify("aaron", "hunter2"))
+    match decode_request(@verify)
+        Ok(r) =>
+            match r
+                Verify(name, password) =>
+                    assert name.eq("aaron"), "name"
+                    assert password.eq("hunter2"), "password"
+                _ =>
+                    assert false, "a Verify"
+        Err(_) =>
+            assert false, "Verify decodes"
+    let owner = request_bytes(Request.OwnerOf(JobId { value: 0x0102030405060708 }))
+    match decode_request(@owner)
+        Ok(r) =>
+            match r
+                OwnerOf(job) =>
+                    assert job.value == 0x0102030405060708, "all eight bytes"
+                _ =>
+                    assert false, "an OwnerOf"
+        Err(_) =>
+            assert false, "OwnerOf decodes"
+    var jimmy = plain_jimmy()
+    jimmy.bundle = Bundle.admin()
+    let admin = Some(Credentials { name: "op", password: "secret" })
+    let add = request_bytes(Request.AddUser(admin, jimmy))
+    match decode_request(@add)
+        Ok(r) =>
+            match r
+                AddUser(who, account) =>
+                    assert account.name.eq("jimmy") and account.display.eq("Jimmy J"), "texts"
+                    assert account.password.eq("pw"), "the password"
+                    assert account.bundle.eq(Bundle.admin()), "bundle"
+                    match who
+                        Some(c) =>
+                            assert c.name.eq("op") and c.password.eq("secret"), "the administrator"
+                        None =>
+                            assert false, "an administrator"
+                _ =>
+                    assert false, "an AddUser"
+        Err(_) =>
+            assert false, "AddUser decodes"
+    let passwd = request_bytes(Request.Passwd("a", "old", "new"))
+    match decode_request(@passwd)
+        Ok(r) =>
+            match r
+                Passwd(name, old, new) =>
+                    assert name.eq("a") and old.eq("old") and new.eq("new"), "texts"
+                _ =>
+                    assert false, "a Passwd"
+        Err(_) =>
+            assert false, "Passwd decodes"
+    let login = request_bytes(Request.Login("a", "b"))
+    match decode_request(@login)
+        Ok(r) =>
+            match r
+                Login(name, password) =>
+                    assert name.eq("a") and password.eq("b"), "texts"
+                _ =>
+                    assert false, "a Login"
+        Err(_) =>
+            assert false, "Login decodes"
+    0
+
+[[test]]
+fn test_wire_replies_round_trip() -> i32
+    let owner = reply_bytes(Reply.Owner(AccountId { value: 1000 }, "aaron", "Aaron S"))
+    match decode_reply(@owner)
+        Ok(r) =>
+            match r
+                Owner(id, name, display) =>
+                    assert id.value == 1000, "id"
+                    assert name.eq("aaron") and display.eq("Aaron S"), "texts"
+                _ =>
+                    assert false, "an Owner"
+        Err(_) =>
+            assert false, "Owner decodes"
+    let refused = reply_bytes(Reply.Refused(Refusal.NameTaken))
+    match decode_reply(@refused)
+        Ok(r) =>
+            match r
+                Refused(why) =>
+                    assert why == Refusal.NameTaken, "the reason"
+                _ =>
+                    assert false, "a Refused"
+        Err(_) =>
+            assert false, "Refused decodes"
+    let job = reply_bytes(Reply.LoggedIn(JobId { value: 42 }))
+    match decode_reply(@job)
+        Ok(r) =>
+            match r
+                LoggedIn(j) =>
+                    assert j.value == 42, "the job"
+                _ =>
+                    assert false, "a LoggedIn"
+        Err(_) =>
+            assert false, "LoggedIn decodes"
+    0
+
+[[test]]
+fn test_wire_refuses_a_text_past_max_text() -> i32
+    var long: String = string_new()
+    for _ in 0..(MAX_TEXT + 1)
+        long.push('x')
+    match Request.Verify(long.as_view(), "pw").encode()
+        Ok(_) =>
+            assert false, "the writer refuses it"
+        Err(e) =>
+            assert e.describe().eq("a message or text is too long"), "too long"
+    long.pop()
+    match Request.Verify(long.as_view(), "pw").encode()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "MAX_TEXT itself is fine"
+    # A length field past MAX_TEXT, with the bytes behind it.
+    var forged: Vec<u8> = vec_new<u8>()
+    forged.push(1)
+    forged.push(1)
+    forged.push(1)
+    forged.push(1)
+    for _ in 0..257
+        forged.push('x')
+    assert request_refusal(@forged).describe().eq("a message or text is too long"), "read"
+    0
+
+[[test]]
+fn test_wire_refuses_malformed_requests() -> i32
+    let empty: [0]u8 = []
+    assert request_refusal(@empty).describe().eq("a field runs past the end"), "no bytes"
+    let version: [2]u8 = [2, 1]
+    assert request_refusal(@version).describe().eq("version 2 is not 1"), "version 2"
+    let kind: [2]u8 = [1, 99]
+    assert request_refusal(@kind).describe().eq("kind 99 is unknown"), "kind 99"
+    let short_text: [5]u8 = [1, 1, 0, 9, 'a']
+    assert request_refusal(@short_text).describe().eq("a field runs past the end"), "a text"
+    let short_job: [5]u8 = [1, 3, 0, 0, 0]
+    assert request_refusal(@short_job).describe().eq("a field runs past the end"), "a job id"
+    let trailing: [11]u8 = [1, 3, 0, 0, 0, 0, 0, 0, 0, 7, 0]
+    assert request_refusal(@trailing).describe().eq("1 bytes left over"), "a byte left over"
+    let bad_bundle: [18]u8 = [1, 4, 0, 0, 0, 0, 0, 1, 'a', 0, 0, 0, 1, 'p', 0, 0, 0, 4]
+    assert request_refusal(@bad_bundle).describe().eq("bundle bits 4 name no grant"), "bit 4"
+    var huge: Vec<u8> = vec_new<u8>()
+    for _ in 0..(MAX_MESSAGE + 1)
+        huge.push(1)
+    assert request_refusal(@huge).describe().eq("a message or text is too long"), "past MAX_MESSAGE"
+    0
+
+[[test]]
+fn test_wire_refuses_malformed_replies() -> i32
+    let kind: [2]u8 = [1, 0]
+    assert reply_refusal(@kind).describe().eq("kind 0 is unknown"), "kind 0"
+    let refusal: [3]u8 = [1, 9, 77]
+    assert reply_refusal(@refusal).describe().eq("refusal 77 is unknown"), "reason 77"
+    let trailing: [3]u8 = [1, 2, 0]
+    assert reply_refusal(@trailing).describe().eq("1 bytes left over"), "Rejected carries nothing"
+    0

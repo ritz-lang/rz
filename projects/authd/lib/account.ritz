@@ -1,0 +1,171 @@
+# account: one user of the machine, as authd stores it.
+#
+# An account is a name, a stable numeric id that is never reused, a display
+# name, a home path, the login bundle (which capabilities a session of the
+# account is given) and the Argon2id hash of its password. There is no root
+# account: an administrator is an account whose bundle grants POWER and
+# CLOCK (projects/harland/docs/USERS.md).
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.password { PasswordHash }
+
+# The first id adduser hands out; ids below it are left for system use.
+pub const FIRST_ACCOUNT_ID: u32 = 1000
+pub const MAX_NAME_LEN: i64 = 32
+pub const MAX_DISPLAY_LEN: i64 = 64
+const HOME_ROOT: StrView = "/home/"
+
+# A stable account id: assigned once by adduser, never reused.
+pub struct AccountId
+    value: u32
+
+impl AccountId
+    pub fn eq(self: AccountId, other: AccountId) -> bool
+        self.value == other.value
+
+# A capability a login bundle can grant beyond the ordinary session's.
+pub enum Grant
+    Power                       # power off and reboot
+    Clock                       # set the wall clock
+
+impl Grant
+    pub fn bit(self: Grant) -> u32
+        match self
+            Power => 1
+            Clock => 2
+
+    pub fn word(self: Grant) -> StrView
+        match self
+            Power => "power"
+            Clock => "clock"
+
+const GRANTS: [2]Grant = [Grant.Power, Grant.Clock]
+
+# The grant a bundle word names, or None.
+pub fn grant_from_word(word: StrView) -> Option<Grant>
+    for g in GRANTS
+        if g.word().eq(word)
+            return Some(g)
+    None
+
+# The extra capabilities a session of the account is given.
+pub struct Bundle
+    bits: u32
+
+impl Bundle
+    # The ordinary session's bundle: nothing extra.
+    pub fn none() -> Bundle
+        Bundle { bits: 0 }
+
+    # POWER and CLOCK: an administrator.
+    pub fn admin() -> Bundle
+        Bundle { bits: Grant.Power.bit() | Grant.Clock.bit() }
+
+    # The bundle whose bits are `bits`; None when a bit is no grant.
+    pub fn from_bits(bits: u32) -> Option<Bundle>
+        var known: u32 = 0
+        for g in GRANTS
+            known = known | g.bit()
+        if (bits & (0xffffffff ^ known)) != 0
+            return None
+        Some(Bundle { bits: bits })
+
+    pub fn with(self: Bundle, g: Grant) -> Bundle
+        Bundle { bits: self.bits | g.bit() }
+
+    # Whether the bundle is an administrator's: POWER and CLOCK.
+    pub fn is_admin(self: Bundle) -> bool
+        self.grants(Grant.Power) and self.grants(Grant.Clock)
+
+    pub fn grants(self: Bundle, g: Grant) -> bool
+        (self.bits & g.bit()) != 0
+
+    pub fn eq(self: Bundle, other: Bundle) -> bool
+        self.bits == other.bits
+
+    # `power,clock`, or `-` for an empty bundle.
+    pub fn render(self: Bundle) -> String
+        var out: String = string_new()
+        for g in GRANTS
+            if self.grants(g)
+                if not out.is_empty()
+                    out.push_str(",")
+                out.push_str(g.word())
+        if out.is_empty()
+            out.push_str("-")
+        out
+
+# A bundle from its rendered text; None for a word that is no grant.
+pub fn parse_bundle(text: StrView) -> Option<Bundle>
+    if text.eq("-")
+        return Some(Bundle.none())
+    var bundle = Bundle.none()
+    var rest: StrView = text
+    while true
+        match rest.split_once(',')
+            Some(p) =>
+                bundle = bundle.with(grant_from_word(p.before)?)
+                rest = p.after
+            None =>
+                return Some(bundle.with(grant_from_word(rest)?))
+
+# Why a name or display name is refused.
+pub enum NameError
+    Empty
+    TooLong
+    BadByte(u8)                 # a byte the name may not hold
+
+impl NameError
+    pub fn describe(self: NameError) -> String
+        var out: String = string_new()
+        match self
+            Empty => out.push_str("it is empty")
+            TooLong => out.push_str("it is too long")
+            BadByte(b) => format_into(@&out, "byte {b} is not allowed")
+        out
+
+# An account name: 1..MAX_NAME_LEN bytes of `a-z`, `0-9`, `_` and `-`,
+# starting with a letter or `_`. A name is also a path component of the
+# account's home, so nothing else is allowed.
+pub fn check_name(name: StrView) -> Result<(), NameError>
+    if name.is_empty()
+        return Err(NameError.Empty)
+    if name.len > MAX_NAME_LEN
+        return Err(NameError.TooLong)
+    for i in 0..name.len
+        let b: u8 = name.get(i)
+        let lower: bool = b >= 'a' and b <= 'z'
+        let digit: bool = b >= '0' and b <= '9'
+        let ok: bool = if i == 0 then lower or b == '_' else lower or digit or b == '_' or b == '-'
+        if not ok
+            return Err(NameError.BadByte(b))
+    Ok(())
+
+# A display name: up to MAX_DISPLAY_LEN bytes with no control byte, so it
+# fits on one line of the store. It may be empty.
+pub fn check_display_name(display: StrView) -> Result<(), NameError>
+    if display.len > MAX_DISPLAY_LEN
+        return Err(NameError.TooLong)
+    for b in display
+        if b < 0x20 or b == 0x7f
+            return Err(NameError.BadByte(b))
+    Ok(())
+
+# `/home/<name>`.
+pub fn home_of(name: StrView) -> String
+    var out: String = string_from(HOME_ROOT)
+    out.push_str(name)
+    out
+
+# One account.
+pub struct Account
+    id: AccountId
+    name: String
+    display: String
+    home: String
+    bundle: Bundle
+    hash: PasswordHash

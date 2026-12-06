@@ -1,0 +1,129 @@
+# test/test_cli.ritz - adduser's and passwd's command lines, through a
+# LocalChannel.
+
+import ritzlib.fs.temp { TempDir }
+import ritzlib.strview { StrView }
+
+import lib.account { Bundle }
+import lib.authd { authd_new }
+import lib.cli { AddUserArgs, CliError, parse_adduser_args, run_adduser, run_passwd }
+import lib.client { AuthClient, auth_client }
+import lib.local { LocalChannel, local_channel }
+import lib.store { AccountStore }
+
+import support.fake_host { ADMIN_NAME, FakeHost, staffed_authd }
+
+fn client_over(dir: @TempDir) -> AuthClient<LocalChannel<FakeHost>>
+    let authd = staffed_authd(dir.path())
+    auth_client<LocalChannel<FakeHost>>(local_channel<FakeHost>(authd))
+
+[[test_helper]]
+fn parsed(args: [StrView]) -> AddUserArgs
+    match parse_adduser_args(args)
+        Ok(a) => a
+        Err(_) =>
+            assert false, "the arguments parse"
+            AddUserArgs { name: "", display: "", bundle: Bundle.none(), admin: None }
+
+fn is_usage(args: [StrView]) -> bool
+    match parse_adduser_args(args)
+        Ok(_) => false
+        Err(e) =>
+            match e
+                Usage => true
+                _ => false
+
+[[test]]
+fn test_parse_adduser_args_reads_each_option() -> i32
+    var plain: [1]StrView = ["aaron"]
+    let a = parsed(@plain)
+    assert a.name.eq("aaron") and a.display.is_empty(), "a name alone"
+    assert a.bundle.eq(Bundle.none()), "no bundle"
+    var full: [4]StrView = ["--display", "Aaron S", "--admin", "aaron"]
+    let b = parsed(@full)
+    assert b.name.eq("aaron") and b.display.eq("Aaron S"), "name and display"
+    assert b.bundle.eq(Bundle.admin()), "--admin"
+    assert b.admin.is_none(), "no --as"
+    var as_admin: [3]StrView = ["--as", "operator", "bob"]
+    match parsed(@as_admin).admin
+        Some(who) =>
+            assert who.eq("operator"), "--as names the administrator"
+        None =>
+            assert false, "--as is read"
+    0
+
+[[test]]
+fn test_parse_adduser_args_refuses_bad_lines() -> i32
+    var none: [0]StrView = []
+    assert is_usage(@none), "no name"
+    var two: [2]StrView = ["a", "b"]
+    assert is_usage(@two), "two names"
+    var dangling: [2]StrView = ["a", "--display"]
+    assert is_usage(@dangling), "--display with nothing after it"
+    var no_admin: [2]StrView = ["a", "--as"]
+    assert is_usage(@no_admin), "--as with nothing after it"
+    var unknown: [2]StrView = ["--root", "a"]
+    assert is_usage(@unknown), "an unknown option"
+    0
+
+[[test]]
+fn test_run_adduser_then_passwd() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = client_over(@dir)
+    var add: [4]StrView = ["--as", ADMIN_NAME, "--admin", "aaron"]
+    match run_adduser(@&client, @add, "hunter2\noperator-pw\n")
+        Ok(id) =>
+            assert id.value == 1001, "after the operator"
+        Err(_) =>
+            assert false, "added"
+    var who: [1]StrView = ["aaron"]
+    match run_passwd(@&client, @who, "hunter2\nswordfish\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "changed"
+    match run_passwd(@&client, @who, "hunter2\nagain")
+        Ok(_) =>
+            assert false, "the old password is gone"
+        Err(e) =>
+            assert e.message().eq("wrong name or password"), "rejected"
+    let store: AccountStore = AccountStore.open(dir.path()).unwrap()
+    match store.find("aaron")
+        Some(a) =>
+            assert a.hash.matches("swordfish"), "the saved password"
+            assert a.bundle.eq(Bundle.admin()), "the saved bundle"
+        None =>
+            assert false, "aaron was saved"
+    0
+
+[[test]]
+fn test_run_passwd_needs_both_lines() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = client_over(@dir)
+    var who: [1]StrView = ["aaron"]
+    match run_passwd(@&client, @who, "only-one\n")
+        Ok(_) =>
+            assert false, "no new password"
+        Err(e) =>
+            match e
+                MissingPassword => pass
+                _ =>
+                    assert false, "MissingPassword"
+    var add: [3]StrView = ["--as", "operator", "aaron"]
+    match run_adduser(@&client, @add, "hunter2\n")
+        Ok(_) =>
+            assert false, "no password"
+        Err(e) =>
+            match e
+                MissingPassword => pass
+                _ =>
+                    assert false, "MissingPassword"
+    var two: [2]StrView = ["a", "b"]
+    match run_passwd(@&client, @two, "x\ny\n")
+        Ok(_) =>
+            assert false, "one user at a time"
+        Err(e) =>
+            match e
+                Usage => pass
+                _ =>
+                    assert false, "Usage"
+    0

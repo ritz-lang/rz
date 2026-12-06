@@ -1,0 +1,222 @@
+# test/test_client.ritz - the client and the server end to end, through a
+# LocalChannel: every request, what each refusal becomes, and a request
+# that does not decode.
+
+import ritzlib.fs.temp { TempDir }
+import ritzlib.gvec { Vec }
+import ritzlib.string { string_new }
+import ritzlib.strview { StrView }
+
+import lib.account { AccountId, Bundle }
+import lib.authd { Authd, JobId, Verdict, authd_new }
+import lib.throttle { MAX_FAILURES }
+import lib.client { AuthClient, CallError, Owner, auth_client }
+import lib.local { LocalChannel, local_channel }
+import lib.serve { serve }
+import lib.store { AccountStore }
+import lib.wire { Refusal, Reply, decode_reply }
+
+import support.fake_host { FakeHost, as_admin, fake_authd, plain_account, staffed_authd }
+
+fn client_over(dir: @TempDir) -> AuthClient<LocalChannel<FakeHost>>
+    let authd = staffed_authd(dir.path())
+    auth_client<LocalChannel<FakeHost>>(local_channel<FakeHost>(authd))
+
+[[test_helper]]
+fn added(
+        client: @&AuthClient<LocalChannel<FakeHost>>, name: StrView, password: StrView) -> AccountId
+    match client.add_user(as_admin(), plain_account(name, password))
+        Ok(id) => id
+        Err(_) =>
+            assert false, "the account is added"
+            AccountId { value: 0 }
+
+[[test_helper]]
+fn call_refusal(e: CallError) -> Refusal
+    match e
+        Refused(why) => why
+        _ =>
+            assert false, "expected a Refused"
+            Refusal.Malformed
+
+[[test]]
+fn test_client_verify_answers_each_verdict() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = client_over(@dir)
+    let id = added(@&client, "aaron", "hunter2")
+    match client.verify("aaron", "hunter2")
+        Ok(v) =>
+            match v
+                Accepted(got) =>
+                    assert got.eq(id), "aaron's id"
+                _ =>
+                    assert false, "accepted"
+        Err(_) =>
+            assert false, "the call succeeds"
+    match client.verify("aaron", "nope")
+        Ok(v) =>
+            match v
+                Rejected => pass
+                _ =>
+                    assert false, "rejected"
+        Err(_) =>
+            assert false, "the call succeeds"
+    for _ in 0..MAX_FAILURES
+        client.verify("aaron", "nope")
+    match client.verify("aaron", "hunter2")
+        Ok(v) =>
+            match v
+                Throttled => pass
+                _ =>
+                    assert false, "throttled"
+        Err(_) =>
+            assert false, "the call succeeds"
+    0
+
+[[test]]
+fn test_client_login_then_owner_of() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = client_over(@dir)
+    let id = added(@&client, "aaron", "hunter2")
+    let job: JobId = match client.login("aaron", "hunter2")
+        Ok(j) => j
+        Err(_) =>
+            assert false, "the login succeeds"
+            JobId { value: 0 }
+    match client.owner_of(job)
+        Ok(found) =>
+            match found
+                Some(owner) =>
+                    assert owner.id.eq(id), "aaron's id"
+                    assert owner.name.eq("aaron"), "aaron's name"
+                    assert owner.display.eq("Someone"), "the display name"
+                None =>
+                    assert false, "the job has an owner"
+        Err(_) =>
+            assert false, "the call succeeds"
+    match client.owner_of(JobId { value: 12345 })
+        Ok(found) =>
+            assert found.is_none(), "a job no login created"
+        Err(_) =>
+            assert false, "the call succeeds"
+    match client.login("aaron", "wrong")
+        Ok(_) =>
+            assert false, "refused"
+        Err(e) =>
+            match e
+                Rejected => pass
+                _ =>
+                    assert false, "Rejected"
+    0
+
+[[test]]
+fn test_client_login_without_a_job_is_unavailable() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = client_over(@dir)
+    added(@&client, "aaron", "hunter2")
+    let channel: @&LocalChannel<FakeHost> = client.channel()
+    let authd: @&Authd<FakeHost> = channel.authd()
+    let host: @&FakeHost = authd.host()
+    host.refuse_jobs = true
+    match client.login("aaron", "hunter2")
+        Ok(_) =>
+            assert false, "no job, no login"
+        Err(e) =>
+            assert call_refusal(e) == Refusal.Unavailable, "authd's own trouble"
+    0
+
+[[test]]
+fn test_client_add_user_refusals() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = client_over(@dir)
+    added(@&client, "aaron", "hunter2")
+    match client.add_user(as_admin(), plain_account("aaron", "x"))
+        Ok(_) =>
+            assert false, "taken"
+        Err(e) =>
+            assert call_refusal(e) == Refusal.NameTaken, "NameTaken"
+    match client.add_user(as_admin(), plain_account("Bad Name", "x"))
+        Ok(_) =>
+            assert false, "bad"
+        Err(e) =>
+            assert call_refusal(e) == Refusal.BadName, "BadName"
+    var tabbed = plain_account("bob", "x")
+    tabbed.display = "a\tb"
+    match client.add_user(as_admin(), tabbed)
+        Ok(_) =>
+            assert false, "bad"
+        Err(e) =>
+            assert call_refusal(e) == Refusal.BadDisplayName, "BadDisplayName"
+    match client.add_user(as_admin(), plain_account("bob", ""))
+        Ok(_) =>
+            assert false, "empty"
+        Err(e) =>
+            assert call_refusal(e) == Refusal.EmptyPassword, "EmptyPassword"
+    match client.add_user(None, plain_account("bob", "x"))
+        Ok(_) =>
+            assert false, "no administrator"
+        Err(e) =>
+            assert call_refusal(e) == Refusal.NotPermitted, "NotPermitted"
+    0
+
+[[test]]
+fn test_client_passwd_changes_the_password() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = client_over(@dir)
+    let id = added(@&client, "aaron", "hunter2")
+    match client.passwd("aaron", "hunter2", "swordfish")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "changed"
+    match client.passwd("aaron", "hunter2", "again")
+        Ok(_) =>
+            assert false, "the old password no longer works"
+        Err(e) =>
+            match e
+                Rejected => pass
+                _ =>
+                    assert false, "Rejected"
+    match client.verify("aaron", "swordfish")
+        Ok(v) =>
+            match v
+                Accepted(got) =>
+                    assert got.eq(id), "the new password opens it"
+                _ =>
+                    assert false, "accepted"
+        Err(_) =>
+            assert false, "the call succeeds"
+    0
+
+[[test]]
+fn test_serve_answers_garbage_with_malformed() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = fake_authd(dir.path())
+    let garbage: [3]u8 = [1, 77, 0]
+    let reply: Vec<u8> = serve<FakeHost>(@&authd, @garbage)
+    match decode_reply(@reply)
+        Ok(r) =>
+            match r
+                Refused(why) =>
+                    assert why == Refusal.Malformed, "Malformed"
+                _ =>
+                    assert false, "a refusal"
+        Err(_) =>
+            assert false, "the reply decodes"
+    0
+
+[[test]]
+fn test_client_refuses_a_password_too_long_to_send() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = client_over(@dir)
+    var long = string_new()
+    for _ in 0..300
+        long.push('x')
+    match client.verify("aaron", long.as_view())
+        Ok(_) =>
+            assert false, "it cannot be sent"
+        Err(e) =>
+            match e
+                Encode(_) => pass
+                _ =>
+                    assert false, "an Encode error"
+    0

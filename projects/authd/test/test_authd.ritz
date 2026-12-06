@@ -1,0 +1,405 @@
+# test/test_authd.ritz - verify, login and owner_of, the throttle, adduser
+# and passwd, against a FakeHost and a store in a scratch directory.
+
+import ritzlib.fs { remove_dir_all }
+import ritzlib.fs.temp { TempDir }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.account { AccountId }
+import lib.authd { Authd, AuthError, Credentials, JobId, REJECT_DELAY_MS, Verdict }
+import lib.throttle { FAILURE_WINDOW_MS, LOCKOUT_MS, MAX_FAILURES, MAX_TRACKED_NAMES }
+import lib.store { AccountStore }
+
+import support.fake_host { ADMIN_NAME, ADMIN_PASSWORD, FakeHost, as_admin, fake_authd }
+import support.fake_host { plain_account, staffed_authd }
+
+fn service(dir: @TempDir) -> Authd<FakeHost>
+    staffed_authd(dir.path())
+
+[[test_helper]]
+fn added(authd: @&Authd<FakeHost>, name: StrView, password: StrView) -> AccountId
+    match authd.add_user(as_admin(), plain_account(name, password))
+        Ok(id) => id
+        Err(_) =>
+            assert false, "the account is added"
+            AccountId { value: 0 }
+
+# Why an add_user was refused, in AuthError's words.
+[[test_helper]]
+fn add_refusal(r: Result<AccountId, AuthError>) -> String
+    match r
+        Ok(_) =>
+            assert false, "expected a refusal"
+            string_new()
+        Err(e) => e.describe()
+
+# Why a change_password was refused, in AuthError's words.
+[[test_helper]]
+fn change_refusal(r: Result<(), AuthError>) -> String
+    match r
+        Ok(_) =>
+            assert false, "expected a refusal"
+            string_new()
+        Err(e) => e.describe()
+
+# The stored form of `name`'s hash.
+[[test_helper]]
+fn hash_text(authd: @Authd<FakeHost>, name: StrView) -> String
+    match authd.store().find(name)
+        Some(a) => a.hash.encode()
+        None =>
+            assert false, "the account exists"
+            string_new()
+
+# Whether the store saved in `dir` opens `name` with `password`.
+[[test_helper]]
+fn saved_password_is(dir: @TempDir, name: StrView, password: StrView) -> bool
+    match AccountStore.open(dir.path())
+        Ok(store) =>
+            match store.find(name)
+                Some(a) => a.hash.matches(password)
+                None => false
+        Err(_) => false
+
+# The job a login of `name` creates.
+[[test_helper]]
+fn logged_in(authd: @&Authd<FakeHost>, name: StrView, password: StrView) -> JobId
+    match authd.login(name, password)
+        Ok(job) => job
+        Err(_) =>
+            assert false, "the login succeeds"
+            JobId { value: 0 }
+
+fn is_accepted(v: Verdict, want: AccountId) -> bool
+    match v
+        Accepted(id) => id.eq(want)
+        Rejected => false
+        Throttled => false
+
+fn is_rejected(v: Verdict) -> bool
+    match v
+        Accepted(_) => false
+        Rejected => true
+        Throttled => false
+
+fn is_throttled(v: Verdict) -> bool
+    match v
+        Accepted(_) => false
+        Rejected => false
+        Throttled => true
+
+[[test]]
+fn test_verify_accepts_the_right_password_at_once() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = service(@dir)
+    let id = added(@&authd, "aaron", "hunter2")
+    assert is_accepted(authd.verify("aaron", "hunter2"), id), "accepted"
+    assert authd.host().slept_ms == 0, "no delay on success"
+    0
+
+[[test]]
+fn test_verify_rejects_after_the_fixed_delay() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = service(@dir)
+    added(@&authd, "aaron", "hunter2")
+    assert is_rejected(authd.verify("aaron", "hunter3")), "a wrong password"
+    assert authd.host().slept_ms == REJECT_DELAY_MS, "one delay"
+    assert is_rejected(authd.verify("nobody", "hunter2")), "an unknown name"
+    assert authd.host().slept_ms == 2 * REJECT_DELAY_MS, "the same delay for an unknown name"
+    assert is_rejected(authd.verify("aaron", "")), "an empty password"
+    0
+
+[[test]]
+fn test_verify_throttles_after_max_failures() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = service(@dir)
+    let id = added(@&authd, "aaron", "hunter2")
+    for _ in 0..MAX_FAILURES
+        assert is_rejected(authd.verify("aaron", "guess")), "each guess is rejected"
+    assert is_throttled(authd.verify("aaron", "hunter2")), "even the right password is throttled"
+    let guesses: i64 = (MAX_FAILURES as i64) + 1
+    assert authd.host().slept_ms == guesses * REJECT_DELAY_MS, "throttled answers are delayed too"
+    authd.host().clock_ms += LOCKOUT_MS
+    assert is_accepted(authd.verify("aaron", "hunter2"), id), "accepted once the lockout ends"
+    0
+
+[[test]]
+fn test_verify_throttle_is_per_name() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = service(@dir)
+    added(@&authd, "aaron", "hunter2")
+    let jimmy = added(@&authd, "jimmy", "swordfish")
+    for _ in 0..MAX_FAILURES
+        authd.verify("aaron", "guess")
+    assert is_accepted(authd.verify("jimmy", "swordfish"), jimmy), "jimmy is not throttled"
+    0
+
+[[test]]
+fn test_verify_success_resets_the_failure_count() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = service(@dir)
+    let id = added(@&authd, "aaron", "hunter2")
+    for _ in 0..(MAX_FAILURES - 1)
+        authd.verify("aaron", "guess")
+    assert is_accepted(authd.verify("aaron", "hunter2"), id), "the right password"
+    for _ in 0..(MAX_FAILURES - 1)
+        authd.verify("aaron", "guess")
+    assert is_accepted(authd.verify("aaron", "hunter2"), id), "the count started again"
+    0
+
+[[test]]
+fn test_verify_old_failures_expire() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = service(@dir)
+    let id = added(@&authd, "aaron", "hunter2")
+    for _ in 0..(MAX_FAILURES - 1)
+        authd.verify("aaron", "guess")
+    authd.host().clock_ms += FAILURE_WINDOW_MS + 1
+    authd.verify("aaron", "guess")
+    assert is_accepted(authd.verify("aaron", "hunter2"), id), "the old failures no longer count"
+    0
+
+[[test]]
+fn test_verify_throttles_unknown_names_too() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = service(@dir)
+    for _ in 0..MAX_FAILURES
+        authd.verify("ghost", "guess")
+    assert is_throttled(authd.verify("ghost", "guess")), "an unknown name, like a real one"
+    0
+
+[[test]]
+fn test_verify_keeps_a_lockout_when_the_table_is_full() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = service(@dir)
+    added(@&authd, "aaron", "hunter2")
+    for _ in 0..MAX_FAILURES
+        authd.verify("aaron", "guess")
+    authd.host().sleep_moves_clock = false
+    var name = string_new()
+    for i in 0..MAX_TRACKED_NAMES
+        name.clear()
+        format_into(@&name, "ghost{i}")
+        authd.verify(name.as_view(), "guess")
+    assert is_throttled(authd.verify("aaron", "hunter2")), "a flood of names keeps the lockout"
+    authd.host().clock_ms += LOCKOUT_MS
+    assert is_rejected(authd.verify("aaron", "guess")), "the lockout still ends"
+    0
+
+[[test]]
+fn test_login_records_the_jobs_owner() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = service(@dir)
+    let aaron = added(@&authd, "aaron", "hunter2")
+    let jimmy = added(@&authd, "jimmy", "swordfish")
+    let job_a: JobId = logged_in(@&authd, "aaron", "hunter2")
+    let job_j: JobId = logged_in(@&authd, "jimmy", "swordfish")
+    assert not job_a.eq(job_j), "two jobs"
+    match authd.owner_of(job_a)
+        Some(a) =>
+            assert a.id.eq(aaron), "aaron's job"
+            assert a.name.eq("aaron"), "by name"
+        None =>
+            assert false, "job_a has an owner"
+    match authd.owner_of(job_j)
+        Some(j) =>
+            assert j.id.eq(jimmy), "jimmy's job"
+        None =>
+            assert false, "job_j has an owner"
+    assert authd.owner_of(JobId { value: 9999 }).is_none(), "a job no login created"
+    assert authd.end_session(job_a), "aaron logs out"
+    assert authd.owner_of(job_a).is_none(), "the ended job has no owner"
+    assert not authd.end_session(job_a), "ending it twice"
+    assert authd.owner_of(job_j).is_some(), "jimmy is still logged in"
+    0
+
+[[test]]
+fn test_login_refuses_a_wrong_password_without_a_job() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = service(@dir)
+    added(@&authd, "aaron", "hunter2")
+    match authd.login("aaron", "nope")
+        Ok(_) =>
+            assert false, "refused"
+        Err(e) =>
+            assert e.describe().eq("wrong name or password"), "rejected"
+    assert authd.host().next_job == 7, "no job was created"
+    0
+
+[[test]]
+fn test_login_reports_a_job_the_kernel_refused() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = service(@dir)
+    added(@&authd, "aaron", "hunter2")
+    authd.host().refuse_jobs = true
+    match authd.login("aaron", "hunter2")
+        Ok(_) =>
+            assert false, "no job, no login"
+        Err(e) =>
+            match e
+                Job(_) => pass
+                _ =>
+                    assert false, "a Job error"
+    0
+
+[[test]]
+fn test_add_user_saves_the_account() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = service(@dir)
+    let first = added(@&authd, "aaron", "hunter2")
+    let second = added(@&authd, "jimmy", "swordfish")
+    assert first.value == 1001 and second.value == 1002, "ids in order, after the operator's"
+    assert saved_password_is(@dir, "jimmy", "swordfish"), "the saved hash"
+    match authd.store().find("jimmy")
+        Some(j) =>
+            assert j.home.eq("/home/jimmy"), "the home"
+        None =>
+            assert false, "jimmy was added"
+    0
+
+[[test]]
+fn test_add_user_salts_each_hash() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = service(@dir)
+    added(@&authd, "a", "same")
+    added(@&authd, "b", "same")
+    let ha: String = hash_text(@authd, "a")
+    let hb: String = hash_text(@authd, "b")
+    assert not ha.eq_string(@hb), "one password, two hashes"
+    0
+
+[[test]]
+fn test_add_user_refuses_bad_requests() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = service(@dir)
+    added(@&authd, "aaron", "hunter2")
+    let taken = add_refusal(authd.add_user(as_admin(), plain_account("aaron", "x")))
+    assert taken.eq("that name is taken"), "a taken name"
+    let no_password = add_refusal(authd.add_user(as_admin(), plain_account("bob", "")))
+    assert no_password.eq("the password is empty"), "an empty password"
+    let path_name = add_refusal(authd.add_user(as_admin(), plain_account("../etc", "x")))
+    assert path_name.eq("bad account name: byte 46 is not allowed"), "a path in the name"
+    let no_name = add_refusal(authd.add_user(as_admin(), plain_account("", "x")))
+    assert no_name.eq("bad account name: it is empty"), "an empty name"
+    var shouting = plain_account("bob", "x")
+    shouting.display = "a\nb"
+    let newline = add_refusal(authd.add_user(as_admin(), shouting))
+    assert newline.eq("bad display name: byte 10 is not allowed"), "a newline in the display name"
+    authd.host().refuse_random = true
+    match authd.add_user(as_admin(), plain_account("bob", "x"))
+        Ok(_) =>
+            assert false, "no salt, no account"
+        Err(e) =>
+            match e
+                Entropy(_) => pass
+                _ =>
+                    assert false, "an Entropy error"
+    assert authd.store().len() == 2, "nothing was added"
+    0
+
+[[test]]
+fn test_add_user_keeps_the_store_when_the_save_fails() -> i32
+    let dir = TempDir.new().unwrap()
+    var gone: String = string_from(dir.path())
+    gone.push_str("/missing")
+    var authd = fake_authd(gone.as_view())
+    match authd.add_user(None, plain_account("aaron", "hunter2"))
+        Ok(_) =>
+            assert false, "there is nowhere to save"
+        Err(e) =>
+            match e
+                Store(_) => pass
+                _ =>
+                    assert false, "a Store error"
+    assert authd.store().len() == 0, "the unsaved account is gone"
+    assert is_rejected(authd.verify("aaron", "hunter2")), "and cannot log in"
+    0
+
+[[test]]
+fn test_change_password_rehashes() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = service(@dir)
+    let id = added(@&authd, "aaron", "hunter2")
+    let before: String = hash_text(@authd, "aaron")
+    match authd.change_password("aaron", "hunter2", "correct horse")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the password changes"
+    let after: String = hash_text(@authd, "aaron")
+    assert not before.eq_string(@after), "a new hash"
+    assert is_rejected(authd.verify("aaron", "hunter2")), "the old password is gone"
+    assert is_accepted(authd.verify("aaron", "correct horse"), id), "the new one works"
+    assert saved_password_is(@dir, "aaron", "correct horse"), "and is saved"
+    0
+
+[[test]]
+fn test_change_password_needs_the_old_one() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = service(@dir)
+    let id = added(@&authd, "aaron", "hunter2")
+    let wrong_old = change_refusal(authd.change_password("aaron", "wrong", "new"))
+    assert wrong_old.eq("wrong name or password"), "the wrong old password"
+    let unknown = change_refusal(authd.change_password("nobody", "x", "new"))
+    assert unknown.eq("wrong name or password"), "an unknown name"
+    let empty_new = change_refusal(authd.change_password("aaron", "hunter2", ""))
+    assert empty_new.eq("the password is empty"), "an empty new password"
+    assert is_accepted(authd.verify("aaron", "hunter2"), id), "the password is unchanged"
+    0
+
+[[test]]
+fn test_change_password_is_throttled() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = service(@dir)
+    added(@&authd, "aaron", "hunter2")
+    for _ in 0..MAX_FAILURES
+        authd.change_password("aaron", "guess", "new")
+    let throttled = change_refusal(authd.change_password("aaron", "hunter2", "new"))
+    assert throttled.eq("too many failures; try again later"), "guessing through passwd"
+    0
+
+[[test]]
+fn test_change_password_keeps_the_old_one_when_the_save_fails() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = service(@dir)
+    let id = added(@&authd, "aaron", "hunter2")
+    remove_dir_all(dir.path()).unwrap()
+    let unsaved = change_refusal(authd.change_password("aaron", "hunter2", "swordfish"))
+    assert unsaved.starts_with("account store:"), "the save fails"
+    assert is_accepted(authd.verify("aaron", "hunter2"), id), "the old password still opens it"
+    assert is_rejected(authd.verify("aaron", "swordfish")), "the unsaved one does not"
+    0
+
+[[test]]
+fn test_add_user_needs_an_administrator_after_the_first() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = fake_authd(dir.path())
+    match authd.add_user(None, plain_account("first", "pw1"))
+        Ok(id) =>
+            assert id.value == 1000, "the first account needs no administrator"
+        Err(_) =>
+            assert false, "the first account is added"
+    let anyone = add_refusal(authd.add_user(None, plain_account("second", "pw2")))
+    assert anyone.eq("only an administrator may do that"), "no credentials"
+    let ordinary = Some(Credentials { name: "first", password: "pw1" })
+    let not_admin = add_refusal(authd.add_user(ordinary, plain_account("second", "pw2")))
+    assert not_admin.eq("only an administrator may do that"), "an ordinary account"
+    assert authd.store().len() == 1, "nothing was added"
+    0
+
+[[test]]
+fn test_add_user_checks_the_administrators_password() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = service(@dir)
+    let guess = Some(Credentials { name: ADMIN_NAME, password: "guess" })
+    let wrong = add_refusal(authd.add_user(guess, plain_account("bob", "x")))
+    assert wrong.eq("wrong name or password"), "a wrong administrator password"
+    assert authd.host().slept_ms == REJECT_DELAY_MS, "delayed like a login"
+    for _ in 0..MAX_FAILURES
+        authd.add_user(guess, plain_account("bob", "x"))
+    let admin = Some(Credentials { name: ADMIN_NAME, password: ADMIN_PASSWORD })
+    let locked = add_refusal(authd.add_user(admin, plain_account("bob", "x")))
+    assert locked.eq("too many failures; try again later"), "and throttled like one"
+    assert authd.store().len() == 1, "only the operator"
+    0

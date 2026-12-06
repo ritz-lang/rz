@@ -1,0 +1,329 @@
+# wire: authd's requests and replies as bytes on its channel.
+#
+# A message is a version byte, a kind byte and the kind's fields. Integers
+# are big-endian; a text is a u16 length and its bytes, at most MAX_TEXT.
+# The reader checks every length against what is left before reading it,
+# refuses a message with bytes left over, and its decoded texts are views
+# into the message, which must outlive them.
+
+import ritzlib.endian { endian_read_u16_be, endian_read_u32_be, endian_read_u64_be }
+import ritzlib.endian { endian_write_u16_be, endian_write_u32_be, endian_write_u64_be }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import lib.account { AccountId, Bundle }
+import lib.authd { Credentials, JobId, NewAccount }
+
+pub const WIRE_VERSION: u8 = 1
+# The longest name, display name or password, in bytes.
+pub const MAX_TEXT: i64 = 256
+# The longest message either side sends or accepts.
+pub const MAX_MESSAGE: i64 = 1024
+
+# A request's kind byte.
+enum RequestKind: u8
+    Verify = 1
+    Login = 2
+    OwnerOf = 3
+    AddUser = 4
+    Passwd = 5
+
+# A reply's kind byte.
+enum ReplyKind: u8
+    Accepted = 1
+    Rejected = 2
+    Throttled = 3
+    LoggedIn = 4
+    Owner = 5
+    NoOwner = 6
+    Added = 7
+    Changed = 8
+    Refused = 9
+
+# What authd is asked. Texts view the message they were read from.
+pub enum Request
+    Verify(StrView, StrView)                    # name, password
+    Login(StrView, StrView)                     # name, password
+    OwnerOf(JobId)
+    AddUser(Option<Credentials>, NewAccount)    # the administrator asking, the account
+    Passwd(StrView, StrView, StrView)           # name, old password, new password
+
+# Why authd refused a request it understood. Store, hash, entropy and job
+# failures are authd's own trouble and reach a client as Unavailable.
+pub enum Refusal: u8
+    BadName = 1
+    BadDisplayName = 2
+    NameTaken = 3
+    EmptyPassword = 4
+    Malformed = 5               # the request did not decode
+    Unavailable = 6
+    NotPermitted = 7
+
+impl Refusal
+    # The refusal in words, for the user who asked.
+    pub fn message(self: Refusal) -> StrView
+        match self
+            BadName => "not a valid account name"
+            BadDisplayName => "not a valid display name"
+            NameTaken => "that name is taken"
+            EmptyPassword => "the password is empty"
+            Malformed => "authd could not read the request"
+            Unavailable => "authd could not complete the request"
+            NotPermitted => "only an administrator may do that"
+
+# authd's answer. Texts view the message they were read from, or the store
+# they were encoded from.
+pub enum Reply
+    Accepted(AccountId)
+    Rejected                    # wrong name or password
+    Throttled                   # too many failures; try later
+    LoggedIn(JobId)             # the new session's job
+    Owner(AccountId, StrView, StrView)          # id, name, display name
+    NoOwner                     # no login created that job
+    Added(AccountId)
+    Changed
+    Refused(Refusal)
+
+# Why a message did not decode.
+pub enum WireError
+    TooLong                     # past MAX_MESSAGE, or a text past MAX_TEXT
+    Truncated                   # a field runs past the end
+    BadVersion(u8)
+    BadKind(u8)
+    BadRefusal(u8)
+    BadBundle(u32)              # a bit that is no grant
+    TrailingBytes(i64)          # how many are left over
+
+impl WireError
+    # The error in words, for a log or a test.
+    pub fn describe(self: WireError) -> String
+        var out: String = string_new()
+        match self
+            TooLong => out.push_str("a message or text is too long")
+            Truncated => out.push_str("a field runs past the end")
+            BadVersion(v) => format_into(@&out, "version {v} is not {WIRE_VERSION}")
+            BadKind(k) => format_into(@&out, "kind {k} is unknown")
+            BadRefusal(r) => format_into(@&out, "refusal {r} is unknown")
+            BadBundle(b) => format_into(@&out, "bundle bits {b} name no grant")
+            TrailingBytes(n) => format_into(@&out, "{n} bytes left over")
+        out
+
+impl Request
+    # The request's bytes, or TooLong when a text is past MAX_TEXT. A
+    # request can carry passwords: the caller wipes the bytes when done.
+    pub fn encode(self: Request) -> Result<Vec<u8>, WireError>
+        var w = Writer { out: vec_new<u8>() }
+        match self
+            Verify(name, password) =>
+                w.header(RequestKind.Verify as u8)
+                w.put_text(name)?
+                w.put_text(password)?
+            Login(name, password) =>
+                w.header(RequestKind.Login as u8)
+                w.put_text(name)?
+                w.put_text(password)?
+            OwnerOf(job) =>
+                w.header(RequestKind.OwnerOf as u8)
+                w.put_u64(job.value)
+            AddUser(admin, account) =>
+                w.header(RequestKind.AddUser as u8)
+                match admin
+                    Some(who) =>
+                        w.put_text(who.name)?
+                        w.put_text(who.password)?
+                    None =>
+                        w.put_text("")?
+                        w.put_text("")?
+                w.put_text(account.name)?
+                w.put_text(account.display)?
+                w.put_text(account.password)?
+                w.put_u32(account.bundle.bits)
+            Passwd(name, old, new) =>
+                w.header(RequestKind.Passwd as u8)
+                w.put_text(name)?
+                w.put_text(old)?
+                w.put_text(new)?
+        Ok(w.out)
+
+# The request in `message`; its texts view `message`.
+pub fn decode_request(message: [u8]) -> Result<Request, WireError>
+    var r = Reader { bytes: message, at: 0 }
+    let kind_byte: u8 = r.header()?
+    let kind: RequestKind = match RequestKind.from(kind_byte)
+        Some(k) => k
+        None => return Err(WireError.BadKind(kind_byte))
+    let request: Request = match kind
+        Verify =>
+            let name: StrView = r.read_text()?
+            Request.Verify(name, r.read_text()?)
+        Login =>
+            let name: StrView = r.read_text()?
+            Request.Login(name, r.read_text()?)
+        OwnerOf => Request.OwnerOf(JobId { value: r.read_u64()? })
+        AddUser =>
+            let admin_name: StrView = r.read_text()?
+            let admin_password: StrView = r.read_text()?
+            var admin: Option<Credentials> = None
+            if not admin_name.is_empty()
+                admin = Some(Credentials { name: admin_name, password: admin_password })
+            let name: StrView = r.read_text()?
+            let display: StrView = r.read_text()?
+            let password: StrView = r.read_text()?
+            let bits: u32 = r.read_u32()?
+            let bundle: Bundle = match Bundle.from_bits(bits)
+                Some(b) => b
+                None => return Err(WireError.BadBundle(bits))
+            let account = NewAccount {
+                name: name,
+                display: display,
+                password: password,
+                bundle: bundle,
+            }
+            Request.AddUser(admin, account)
+        Passwd =>
+            let name: StrView = r.read_text()?
+            let old: StrView = r.read_text()?
+            Request.Passwd(name, old, r.read_text()?)
+    r.finish()?
+    Ok(request)
+
+impl Reply
+    # The reply's bytes, or TooLong when a text is past MAX_TEXT.
+    pub fn encode(self: Reply) -> Result<Vec<u8>, WireError>
+        var w = Writer { out: vec_new<u8>() }
+        match self
+            Accepted(id) =>
+                w.header(ReplyKind.Accepted as u8)
+                w.put_u32(id.value)
+            Rejected => w.header(ReplyKind.Rejected as u8)
+            Throttled => w.header(ReplyKind.Throttled as u8)
+            LoggedIn(job) =>
+                w.header(ReplyKind.LoggedIn as u8)
+                w.put_u64(job.value)
+            Owner(id, name, display) =>
+                w.header(ReplyKind.Owner as u8)
+                w.put_u32(id.value)
+                w.put_text(name)?
+                w.put_text(display)?
+            NoOwner => w.header(ReplyKind.NoOwner as u8)
+            Added(id) =>
+                w.header(ReplyKind.Added as u8)
+                w.put_u32(id.value)
+            Changed => w.header(ReplyKind.Changed as u8)
+            Refused(why) =>
+                w.header(ReplyKind.Refused as u8)
+                w.put_u8(why as u8)
+        Ok(w.out)
+
+# The reply in `message`; its texts view `message`.
+pub fn decode_reply(message: [u8]) -> Result<Reply, WireError>
+    var r = Reader { bytes: message, at: 0 }
+    let kind_byte: u8 = r.header()?
+    let kind: ReplyKind = match ReplyKind.from(kind_byte)
+        Some(k) => k
+        None => return Err(WireError.BadKind(kind_byte))
+    let reply: Reply = match kind
+        Accepted => Reply.Accepted(AccountId { value: r.read_u32()? })
+        Rejected => Reply.Rejected
+        Throttled => Reply.Throttled
+        LoggedIn => Reply.LoggedIn(JobId { value: r.read_u64()? })
+        Owner =>
+            let id = AccountId { value: r.read_u32()? }
+            let name: StrView = r.read_text()?
+            Reply.Owner(id, name, r.read_text()?)
+        NoOwner => Reply.NoOwner
+        Added => Reply.Added(AccountId { value: r.read_u32()? })
+        Changed => Reply.Changed
+        Refused =>
+            let code: u8 = r.read_u8()?
+            match Refusal.from(code)
+                Some(why) => Reply.Refused(why)
+                None => return Err(WireError.BadRefusal(code))
+    r.finish()?
+    Ok(reply)
+
+struct Writer
+    out: Vec<u8>
+
+impl Writer
+    fn header(self: @&Writer, kind: u8)
+        self.out.push(WIRE_VERSION)
+        self.out.push(kind)
+
+    fn put_u8(self: @&Writer, v: u8)
+        self.out.push(v)
+
+    fn put_u16(self: @&Writer, v: u16)
+        var b: [2]u8 = [0; 2]
+        endian_write_u16_be(@b, 0, v)
+        self.out.push_span(@b)
+
+    fn put_u32(self: @&Writer, v: u32)
+        var b: [4]u8 = [0; 4]
+        endian_write_u32_be(@b, 0, v)
+        self.out.push_span(@b)
+
+    fn put_u64(self: @&Writer, v: u64)
+        var b: [8]u8 = [0; 8]
+        endian_write_u64_be(@b, 0, v)
+        self.out.push_span(@b)
+
+    fn put_text(self: @&Writer, t: StrView) -> Result<(), WireError>
+        if t.len > MAX_TEXT
+            return Err(WireError.TooLong)
+        self.put_u16(t.len as u16)
+        self.out.push_view(t)
+        Ok(())
+
+# Reads fields off the front of a message, each checked against what is left.
+struct Reader
+    bytes: [u8]
+    at: i64
+
+impl Reader
+    fn left(self: @Reader) -> i64
+        self.bytes.len - self.at
+
+    fn take(self: @&Reader, n: i64) -> Result<[u8], WireError>
+        if n > self.left()
+            return Err(WireError.Truncated)
+        let field: [u8] = self.bytes.slice(self.at, self.at + n)
+        self.at += n
+        Ok(field)
+
+    # The version and kind bytes; the kind is the caller's to check.
+    fn header(self: @&Reader) -> Result<u8, WireError>
+        if self.bytes.len > MAX_MESSAGE
+            return Err(WireError.TooLong)
+        let version: u8 = self.read_u8()?
+        if version != WIRE_VERSION
+            return Err(WireError.BadVersion(version))
+        self.read_u8()
+
+    fn read_u8(self: @&Reader) -> Result<u8, WireError>
+        let b: [u8] = self.take(1)?
+        Ok(b[0])
+
+    fn read_u32(self: @&Reader) -> Result<u32, WireError>
+        let b: [u8] = self.take(4)?
+        Ok(endian_read_u32_be(b, 0))
+
+    fn read_u64(self: @&Reader) -> Result<u64, WireError>
+        let b: [u8] = self.take(8)?
+        Ok(endian_read_u64_be(b, 0))
+
+    fn read_text(self: @&Reader) -> Result<StrView, WireError>
+        let len_bytes: [u8] = self.take(2)?
+        let len: i64 = endian_read_u16_be(len_bytes, 0) as i64
+        if len > MAX_TEXT
+            return Err(WireError.TooLong)
+        let b: [u8] = self.take(len)?
+        Ok(strview_from_bytes(b))
+
+    fn finish(self: @Reader) -> Result<(), WireError>
+        if self.left() != 0
+            return Err(WireError.TrailingBytes(self.left()))
+        Ok(())
