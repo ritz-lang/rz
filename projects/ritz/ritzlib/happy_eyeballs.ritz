@@ -1,0 +1,251 @@
+# ritzlib/happy_eyeballs.ritz - Happy Eyeballs v2 (RFC 8305) TCP connects over IPv6 and IPv4
+#
+# A name's addresses are ordered so the families alternate, starting with
+# the family of the first address (RFC 8305 §4, a First Address Family
+# Count of one), and connect attempts are raced in that order: a new one
+# starts each Connection Attempt Delay, or at once when the last one fails,
+# while the earlier ones keep running. The first connect to complete wins;
+# every other socket is closed.
+#
+# `interleave` and `clamp_attempt_delay` decide; `HappyEyeballs.connect`
+# drives non-blocking sockets (ritzlib.net's start_connect and
+# connect_result) under poll(2).
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { PollFd, POLLOUT, poll }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.net { Connecting, Socket, socket_tcp_nonblock_for }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+import ritzlib.timer { now_millis }
+
+# RFC 8305 §5: the recommended Connection Attempt Delay, and the bounds an
+# implementation keeps any configured delay within.
+pub const DEFAULT_ATTEMPT_DELAY_MS: i64 = 250
+pub const MIN_ATTEMPT_DELAY_MS: i64 = 100
+pub const MAX_ATTEMPT_DELAY_MS: i64 = 2000
+
+# poll(2)'s timeout for "until something happens".
+const POLL_FOREVER: i32 = -1
+
+# Why no connection was made.
+pub enum DialError
+    NoAddresses                 # the address list was empty
+    TimedOut                    # the overall timeout passed with attempts still running
+    Failed(Errno)               # every attempt failed; the last one's errno
+    Poll(Errno)                 # poll(2) itself failed
+
+impl DialError
+    # The failure in words, for a diagnostic.
+    pub fn message(self: DialError) -> StrView
+        match self
+            NoAddresses => "no addresses to connect to"
+            TimedOut => "connection timed out"
+            Failed(e) => e.message()
+            Poll(e) => e.message()
+
+# `delay_ms` held within RFC 8305's bounds, 100 ms to 2 s.
+pub fn clamp_attempt_delay(delay_ms: i64) -> i64
+    if delay_ms < MIN_ATTEMPT_DELAY_MS
+        return MIN_ATTEMPT_DELAY_MS
+    if delay_ms > MAX_ATTEMPT_DELAY_MS
+        return MAX_ATTEMPT_DELAY_MS
+    delay_ms
+
+# `addrs` in attempt order: the families alternate, starting with the
+# first address's, and each family keeps its own order. When one family
+# runs out the rest of the other follow.
+pub fn interleave(addrs: [SocketAddr]) -> Vec<SocketAddr>
+    var out: Vec<SocketAddr> = vec_with_cap<SocketAddr>(addrs.len)
+    if addrs.len == 0
+        return out
+    let first_v6: bool = is_v6(@addrs[0])
+    var first: Vec<SocketAddr> = vec_new<SocketAddr>()
+    var second: Vec<SocketAddr> = vec_new<SocketAddr>()
+    for i in 0..addrs.len
+        if is_v6(@addrs[i]) == first_v6
+            first.push(addrs[i])
+        else
+            second.push(addrs[i])
+    var i: i64 = 0
+    while i < first.len or i < second.len
+        if i < first.len
+            out.push(first[i])
+        if i < second.len
+            out.push(second[i])
+        i += 1
+    out
+
+fn is_v6(addr: @SocketAddr) -> bool
+    match addr.ip()
+        V4(_) => false
+        V6(_) => true
+
+# How long poll may wait: until the next attempt is due, or the overall
+# deadline, whichever is first; POLL_FOREVER when neither is set. Times are
+# monotonic milliseconds.
+fn wait_ms(now: i64, next_attempt: Option<i64>, deadline: Option<i64>) -> i32
+    var until: Option<i64> = next_attempt
+    match deadline
+        Some(d) =>
+            match until
+                Some(n) =>
+                    if d < n
+                        until = Some(d)
+                None => until = Some(d)
+        None => pass
+    match until
+        Some(t) => if t <= now then 0 else (t - now) as i32
+        None => POLL_FOREVER
+
+# The race's settings.
+pub struct HappyEyeballs
+    attempt_delay_ms: i64       # within MIN_ATTEMPT_DELAY_MS..=MAX_ATTEMPT_DELAY_MS
+    timeout_ms: Option<i64>     # the whole race's bound; None waits as the kernel does
+
+impl HappyEyeballs
+    # The RFC's defaults: a 250 ms Connection Attempt Delay, no overall
+    # timeout.
+    pub fn new() -> HappyEyeballs
+        HappyEyeballs { attempt_delay_ms: DEFAULT_ATTEMPT_DELAY_MS, timeout_ms: None }
+
+    # These settings with a Connection Attempt Delay of `delay_ms`, clamped
+    # to 100 ms .. 2 s.
+    pub fn with_attempt_delay(self: HappyEyeballs, delay_ms: i64) -> HappyEyeballs
+        HappyEyeballs { attempt_delay_ms: clamp_attempt_delay(delay_ms), timeout_ms: self.timeout_ms }
+
+    # These settings with the whole race bounded by `timeout_ms`.
+    pub fn with_timeout(self: HappyEyeballs, timeout_ms: i64) -> HappyEyeballs
+        HappyEyeballs { attempt_delay_ms: self.attempt_delay_ms, timeout_ms: Some(timeout_ms) }
+
+    # A blocking TCP socket connected to whichever of `addrs` answers first
+    # under the race above, or why none did: Err(NoAddresses) for an empty
+    # list, Err(TimedOut) when the timeout passed first, Err(Failed(the last
+    # errno)) when every attempt failed, Err(Poll) when poll(2) failed. The
+    # losing sockets are closed before it returns.
+    pub fn connect(self: @HappyEyeballs, addrs: [SocketAddr]) -> Result<Socket, DialError>
+        let order: Vec<SocketAddr> = interleave(addrs)
+        if order.len == 0
+            return Err(DialError.NoAddresses)
+        var running: Vec<Socket> = vec_new<Socket>()
+        var next: i64 = 0
+        var last_error: Errno = Errno.TimedOut
+        let started: i64 = now_millis()
+        let deadline: Option<i64> = match self.timeout_ms
+            Some(ms) => Some(started + ms)
+            None => None
+        var next_attempt: i64 = started
+        loop
+            let now: i64 = now_millis()
+            if next < order.len and (now >= next_attempt or running.len == 0)
+                let addr: SocketAddr = order[next]
+                next += 1
+                next_attempt = now + self.attempt_delay_ms
+                match start(@addr)
+                    Ok(begun) =>
+                        match begun
+                            Started.Done(sock) => return won(sock, @&running)
+                            Started.Running(sock) => running.push(sock)
+                    Err(e) =>
+                        last_error = e
+                        next_attempt = now
+                continue
+            if running.len == 0
+                return Err(DialError.Failed(last_error))
+            match deadline
+                Some(d) =>
+                    if now >= d
+                        close_all(@&running)
+                        return Err(DialError.TimedOut)
+                None => pass
+            let due: Option<i64> = if next < order.len then Some(next_attempt) else None
+            match settle(@&running, wait_ms(now, due, deadline))
+                Ok(outcome) =>
+                    match outcome
+                        Settled.Won(sock) => return won(sock, @&running)
+                        Settled.Failed(e) =>
+                            last_error = e
+                            next_attempt = now_millis()
+                        Settled.Nothing => pass
+                Err(e) =>
+                    close_all(@&running)
+                    return Err(DialError.Poll(e))
+
+# What starting one attempt gave.
+enum Started
+    Done(Socket)                # connected at once
+    Running(Socket)             # in flight
+
+# Open a non-blocking socket for `addr` and begin connecting it. A socket
+# that cannot even start is closed and its errno returned.
+fn start(addr: @SocketAddr) -> Result<Started, Errno>
+    var sock: Socket = socket_tcp_nonblock_for(addr)?
+    match sock.start_connect(addr)
+        Ok(state) =>
+            match state
+                Connecting.Connected => Ok(Started.Done(sock))
+                Connecting.InProgress => Ok(Started.Running(sock))
+        Err(e) =>
+            close_quietly(@&sock)
+            Err(e)
+
+# What one poll over the running attempts found.
+enum Settled
+    Won(Socket)                 # this one connected; it left `running`
+    Failed(Errno)               # one or more failed and were closed; the last errno
+    Nothing                     # the wait ended with none settled
+
+# Wait up to `timeout` ms for an attempt to settle. A connected one is
+# taken out of `running`; a failed one is closed and removed.
+fn settle(running: @&Vec<Socket>, timeout: i32) -> Result<Settled, Errno>
+    var fds: Vec<PollFd> = vec_with_cap<PollFd>(running.len)
+    for i in 0..running.len
+        fds.push(PollFd { fd: running[i].raw(), events: POLLOUT, revents: 0 })
+    match poll(span_from_vec<PollFd>(@fds), timeout)
+        Ok(n) =>
+            if n == 0
+                return Ok(Settled.Nothing)
+        Err(e) =>
+            match e
+                Intr => return Ok(Settled.Nothing)
+                _ => return Err(e)
+    var failed: Option<Errno> = None
+    var i: i64 = fds.len - 1
+    while i >= 0
+        if fds[i].revents != 0
+            var sock: Socket = running.remove(i)
+            match sock.connect_result()
+                Ok(_) => return Ok(Settled.Won(sock))
+                Err(e) =>
+                    close_quietly(@&sock)
+                    failed = Some(e)
+        i -= 1
+    match failed
+        Some(e) => Ok(Settled.Failed(e))
+        None => Ok(Settled.Nothing)
+
+# The race's result: `sock`, blocking again, once every other attempt is
+# closed.
+fn won(sock: Socket, running: @&Vec<Socket>) -> Result<Socket, DialError>
+    close_all(running)
+    var winner: Socket = sock
+    match winner.set_blocking()
+        Ok(_) => Ok(winner)
+        Err(e) =>
+            close_quietly(@&winner)
+            Err(DialError.Failed(e))
+
+fn close_all(running: @&Vec<Socket>)
+    for i in 0..running.len
+        close_quietly(@&running[i])
+    running.clear()
+
+# Close a socket the race has given up on; a failed close changes nothing
+# the caller could act on.
+fn close_quietly(sock: @&Socket)
+    match sock.close()
+        Ok(_) => pass
+        Err(_) => pass

@@ -107,6 +107,7 @@ pub fn main() -> i32
 | `fs/walk.ritz` | `ritzlib.fs.walk` | sorted recursive directory walk |
 | `glob.ritz` | `ritzlib.glob` | path patterns: shell-style `*.ritz`, and git's wildmatch. |
 | `gvec.ritz` | `ritzlib.gvec` | Generic dynamic array |
+| `happy_eyeballs.ritz` | `ritzlib.happy_eyeballs` | Happy Eyeballs v2 (RFC 8305) TCP connects over IPv6 and IPv4 |
 | `hash.ritz` | `ritzlib.hash` | keyed hashing: the Hash trait, and FNV-1a |
 | `hashmap.ritz` | `ritzlib.hashmap` | Hash maps: HashMap<K, V>, and HashMapI64 |
 | `heap.ritz` | `ritzlib.heap` | Binary heap priority queue (BinaryHeap<T: Ord>) |

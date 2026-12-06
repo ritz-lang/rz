@@ -82,6 +82,9 @@ const SO_SNDTIMEO: i32 = 21
 # connect(2)'s "SYN in flight" errno, for the non-blocking connect timeout
 const E_INPROGRESS: i32 = 115
 
+# A sockaddr of a family the socket layer does not read
+const E_AFNOSUPPORT: i32 = 97
+
 # ============================================================================
 # Socket constants
 # ============================================================================
@@ -136,13 +139,10 @@ struct SockAddrIn
     addr: u32         # IPv4 address in network byte order
     zero: [8]u8       # Padding
 
-# IPv6 socket address (28 bytes)
-struct SockAddrIn6
-    family: i16       # AF_INET6 (10)
-    port: u16         # Port in network byte order
-    flowinfo: u32     # Flow info
-    addr: [16]u8      # IPv6 address
-    scope_id: u32     # Scope ID
+# The bytes of a sockaddr_in and of a sockaddr_in6: the length the kernel
+# reads for each family.
+const SOCKADDR_IN_LEN: i32 = 16
+const SOCKADDR_IN6_LEN: i32 = 28
 
 # Any socket address, with its length (struct sockaddr_storage, 128 bytes,
 # plus the socklen_t the kernel reads and writes beside it). For an accept
@@ -325,30 +325,49 @@ pub fn sys_epoll_wait(epfd: i32, events: *u8, maxevents: i32, timeout: i32) -> i
 # High-level socket operations
 # ============================================================================
 
-# An IPv4 socket(2) of `socktype` (flags OR'd in) as Ok(Socket), or
+# A socket(2) of `family` and `socktype` (flags OR'd in) as Ok(Socket), or
 # Err(errno) (e.g. Other(24), EMFILE, out of descriptors).  `kind` is the
 # bare SOCK_STREAM / SOCK_DGRAM recorded in the handle.
-fn socket_open(socktype: i32, kind: i32) -> Result<Socket, Errno>
-    let fd: i32 = sys_socket(AF_INET, socktype, 0)
+fn socket_open(family: i32, socktype: i32, kind: i32) -> Result<Socket, Errno>
+    let fd: i32 = sys_socket(family, socktype, 0)
     if fd < 0
         return Err(errno_from_raw(fd))
     var sock: Socket
     sock.fd = fd
-    sock.family = AF_INET
+    sock.family = family
     sock.socktype = kind
     Ok(sock)
 
 # A TCP socket (IPv4), or Err(errno) from socket(2).
 pub fn socket_tcp() -> Result<Socket, Errno>
-    socket_open(SOCK_STREAM, SOCK_STREAM)
+    socket_open(AF_INET, SOCK_STREAM, SOCK_STREAM)
 
 # A non-blocking TCP socket (IPv4), or Err(errno) from socket(2).
 pub fn socket_tcp_nonblock() -> Result<Socket, Errno>
-    socket_open(SOCK_STREAM | SOCK_NONBLOCK, SOCK_STREAM)
+    socket_open(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, SOCK_STREAM)
 
 # A UDP socket (IPv4), or Err(errno) from socket(2).
 pub fn socket_udp() -> Result<Socket, Errno>
-    socket_open(SOCK_DGRAM, SOCK_DGRAM)
+    socket_open(AF_INET, SOCK_DGRAM, SOCK_DGRAM)
+
+# A TCP socket of `addr`'s family, IPv4 or IPv6, to connect to or bind
+# `addr` with.  Err(errno) from socket(2), e.g. on a kernel without IPv6.
+pub fn socket_tcp_for(addr: @SocketAddr) -> Result<Socket, Errno>
+    socket_open(family_of(addr), SOCK_STREAM, SOCK_STREAM)
+
+# socket_tcp_for, non-blocking, for start_connect.
+pub fn socket_tcp_nonblock_for(addr: @SocketAddr) -> Result<Socket, Errno>
+    socket_open(family_of(addr), SOCK_STREAM | SOCK_NONBLOCK, SOCK_STREAM)
+
+# A UDP socket of `addr`'s family, IPv4 or IPv6, to send to or bind `addr`
+# with.  Err(errno) from socket(2).
+pub fn socket_udp_for(addr: @SocketAddr) -> Result<Socket, Errno>
+    socket_open(family_of(addr), SOCK_DGRAM, SOCK_DGRAM)
+
+# How a connect started on a non-blocking socket stands.
+pub enum Connecting
+    Connected                   # done already (the loopback fast path)
+    InProgress                  # the SYN is in flight: poll for POLLOUT, then connect_result
 
 # Adopt a TCP descriptor something other than Socket opened, e.g. one the
 # io_uring runtime accepted (ritzlib.async), as a Socket.  The Socket is the
@@ -367,6 +386,58 @@ fn unit_result(rc: i32) -> Result<(), Errno>
         return Err(errno_from_raw(rc))
     Ok(())
 
+# The address family a socket needs to reach `addr`.
+fn family_of(addr: @SocketAddr) -> i32
+    match addr.ip()
+        V4(_) => AF_INET
+        V6(_) => AF_INET6
+
+# The sockaddr_in or sockaddr_in6 for `to`, its length the family's. The
+# family is little-endian at 0 and the port big-endian at 2; IPv4 octets
+# follow at 4; an IPv6 address sits at 8, after the zero flowinfo, and its
+# scope id, little-endian, at 24.
+fn sockaddr_of(to: @SocketAddr) -> SockAddrStorage
+    var s: SockAddrStorage = sockaddr_storage_new()
+    let family: i32 = family_of(to)
+    s.bytes[0] = (family & 255) as u8
+    s.bytes[1] = ((family >> 8) & 255) as u8
+    let port: u16 = to.port()
+    s.bytes[2] = (port >> 8) as u8
+    s.bytes[3] = (port & 255) as u8
+    match to.ip()
+        V4(v) =>
+            let octets: [4]u8 = v.octets()
+            for i in 0..4
+                s.bytes[4 + i] = octets[i]
+            s.len = SOCKADDR_IN_LEN
+        V6(v) =>
+            let bytes: [16]u8 = v.to_bytes()
+            for i in 0..16
+                s.bytes[8 + i] = bytes[i]
+            let scope: u32 = to.scope_id()
+            for i in 0..4
+                s.bytes[24 + i] = ((scope >> ((i * 8) as u32)) & 255) as u8
+            s.len = SOCKADDR_IN6_LEN
+    s
+
+# The address in a sockaddr the kernel wrote, or None for a family other
+# than AF_INET and AF_INET6. The layout is sockaddr_of's.
+fn socket_addr_from(s: @SockAddrStorage) -> Option<SocketAddr>
+    let family: i32 = (s.bytes[0] as i32) | ((s.bytes[1] as i32) << 8)
+    let port: u16 = ((s.bytes[2] as u16) << 8) | (s.bytes[3] as u16)
+    if family == AF_INET
+        let octets: [4]u8 = [s.bytes[4], s.bytes[5], s.bytes[6], s.bytes[7]]
+        return Some(SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets(octets)), port))
+    if family == AF_INET6
+        var bytes: [16]u8 = [0; 16]
+        for i in 0..16
+            bytes[i] = s.bytes[8 + i]
+        var scope: u32 = 0
+        for i in 0..4
+            scope = scope | ((s.bytes[24 + i] as u32) << ((i * 8) as u32))
+        return Some(SocketAddr.with_scope(IpAddr.V6(Ipv6Addr.from_bytes(bytes)), port, scope))
+    None
+
 # A sockaddr_in for `ip` (network byte order) and `port` (host order).
 fn sockaddr_in(ip: u32, port: i32) -> SockAddrIn
     var addr: SockAddrIn
@@ -376,28 +447,14 @@ fn sockaddr_in(ip: u32, port: i32) -> SockAddrIn
     memset(@addr.zero[0], 0, 8)
     addr
 
-# The sockaddr_in for an IPv4 `to`, or None for an IPv6 address, which an
-# AF_INET socket cannot reach.  `addr.addr` holds the octets in network order
-# in memory, which is the little-endian u32 0x0100007f for 127.0.0.1.
-fn sockaddr_in_for(to: @SocketAddr) -> Option<SockAddrIn>
-    match to.ip()
-        V4(v) =>
-            let oct: [4]u8 = v.octets()
-            var ip: u32 = oct[0] as u32
-            ip = ip | ((oct[1] as u32) << 8)
-            ip = ip | ((oct[2] as u32) << 16)
-            ip = ip | ((oct[3] as u32) << 24)
-            Some(sockaddr_in(ip, to.port() as i32))
-        V6(_) =>
-            None
-
-# An accept(2)/accept4(2) return as Ok(the connected Socket) or Err(errno).
-fn accepted(fd: i32) -> Result<Socket, Errno>
+# An accept(2)/accept4(2) return as Ok(the connected Socket, of the
+# listener's `family`) or Err(errno).
+fn accepted(fd: i32, family: i32) -> Result<Socket, Errno>
     if fd < 0
         return Err(errno_from_raw(fd))
     var client: Socket
     client.fd = fd
-    client.family = AF_INET
+    client.family = family
     client.socktype = SOCK_STREAM
     Ok(client)
 
@@ -593,6 +650,15 @@ impl Socket
         var sa: SockAddrIn = sockaddr_in(ip, port)
         unit_result(sys_bind(self.fd, @sa as *u8, 16))
 
+    # Bind the socket to `at`, IPv4 or IPv6; port 0 lets the kernel pick
+    # (local_port reads it back).  Err(Inval) when `at` is not of the
+    # socket's family; otherwise Err(errno) from bind(2), e.g. AddrInUse.
+    pub fn bind_to(self: @&Socket, at: @SocketAddr) -> Result<(), Errno>
+        if family_of(at) != self.family
+            return Err(Errno.Inval)
+        var sa: SockAddrStorage = sockaddr_of(at)
+        unit_result(sys_bind(self.fd, @sa.bytes[0] as *u8, sa.len))
+
     # Listen for connections.  Err(errno) from listen(2).
     pub fn listen(self: @&Socket, backlog: i32) -> Result<(), Errno>
         unit_result(sys_listen(self.fd, backlog))
@@ -600,16 +666,14 @@ impl Socket
     # Accept a connection (blocking).  Ok(the connected Socket), or Err(errno)
     # from accept(2), e.g. Inval if `self` isn't listening.
     pub fn accept(self: @&Socket) -> Result<Socket, Errno>
-        var addr: SockAddrIn
-        var addrlen: i32 = 16
-        accepted(sys_accept(self.fd, @addr as *u8, @addrlen))
+        var addr: SockAddrStorage = sockaddr_storage_new()
+        accepted(sys_accept(self.fd, @addr.bytes[0] as *u8, @addr.len), self.family)
 
     # Accept a connection without blocking; the accepted Socket is non-blocking
     # too.  Err(Again) when no connection is pending, else Err(errno).
     pub fn accept_nonblock(self: @&Socket) -> Result<Socket, Errno>
-        var addr: SockAddrIn
-        var addrlen: i32 = 16
-        accepted(sys_accept4(self.fd, @addr as *u8, @addrlen, SOCK_NONBLOCK))
+        var addr: SockAddrStorage = sockaddr_storage_new()
+        accepted(sys_accept4(self.fd, @addr.bytes[0] as *u8, @addr.len, SOCK_NONBLOCK), self.family)
 
     # Connect to an IPv4 address and port (blocking).  Err(Inval) if `addr`
     # isn't a dotted quad; otherwise Err(errno) from connect(2), e.g.
@@ -643,32 +707,30 @@ impl Socket
     # regular connect() blocks for the kernel's TCP retry timeout (~75s)"
     # failure mode that bit nexus during the G-wedge testing.
     pub fn connect_timeout(self: @&Socket, addr: StrView, port: i32, timeout_ms: i32) -> Result<(), Errno>
-        match parse_ipv4(addr)
-            Some(ip) => self.connect_in_timeout(sockaddr_in(ip, port), timeout_ms)
-            None => Err(Errno.Inval)
+        match Ipv4Addr.parse(addr)
+            Ok(ip) =>
+                let to: SocketAddr = SocketAddr.new(IpAddr.V4(ip), port as u16)
+                self.connect_to(@to, timeout_ms)
+            Err(_) => Err(Errno.Inval)
 
-    # Connect to `to`, waiting as long as connect(2) does: the kernel's TCP
-    # timeout decides.  Err(Inval) for an IPv6 `to`, which this AF_INET
-    # socket cannot reach; otherwise Err(errno), e.g. ConnRefused.
+    # Connect to `to`, IPv4 or IPv6, waiting as long as connect(2) does: the
+    # kernel's TCP timeout decides.  Err(Inval) when `to` is not of the
+    # socket's family (socket_tcp_for makes one that is); otherwise
+    # Err(errno), e.g. ConnRefused.
     pub fn connect_to_blocking(self: @&Socket, to: @SocketAddr) -> Result<(), Errno>
-        match sockaddr_in_for(to)
-            Some(sa) =>
-                var addr: SockAddrIn = sa
-                unit_result(sys_connect(self.fd, @addr as *u8, 16))
-            None => Err(Errno.Inval)
+        if family_of(to) != self.family
+            return Err(Errno.Inval)
+        var sa: SockAddrStorage = sockaddr_of(to)
+        unit_result(sys_connect(self.fd, @sa.bytes[0] as *u8, sa.len))
 
     # Connect to `to` within `timeout_ms`, as connect_timeout does.  Ok(())
-    # once connected, with the socket blocking again.  Err(Inval) for an IPv6
-    # `to`, which this AF_INET socket cannot reach; Err(TimedOut) when the
-    # connect did not resolve in time; otherwise Err(errno), e.g. ConnRefused.
+    # once connected, with the socket blocking again.  Err(Inval) when `to`
+    # is not of the socket's family; Err(TimedOut) when the connect did not
+    # resolve in time; otherwise Err(errno), e.g. ConnRefused.
     pub fn connect_to(self: @&Socket, to: @SocketAddr, timeout_ms: i32) -> Result<(), Errno>
-        match sockaddr_in_for(to)
-            Some(sa) => self.connect_in_timeout(sa, timeout_ms)
-            None => Err(Errno.Inval)
-
-    # The non-blocking connect recipe above, to the address `sa`.
-    fn connect_in_timeout(self: @&Socket, sa: SockAddrIn, timeout_ms: i32) -> Result<(), Errno>
-        var addr: SockAddrIn = sa
+        if family_of(to) != self.family
+            return Err(Errno.Inval)
+        var addr: SockAddrStorage = sockaddr_of(to)
 
         # 1. Save current flags and switch to non-blocking
         let orig_flags: i32 = sys_fcntl_get(self.fd)
@@ -681,7 +743,7 @@ impl Socket
 
         # 2. Issue connect.  Expected to return -EINPROGRESS for TCP; 0 is the
         # loopback fast path, anything else a hard failure.
-        let rc: i32 = sys_connect(self.fd, @addr as *u8, 16)
+        let rc: i32 = sys_connect(self.fd, @addr.bytes[0] as *u8, addr.len)
         if rc != (0 - E_INPROGRESS)
             sys_fcntl_set(self.fd, orig_flags)
             return unit_result(rc)
@@ -705,14 +767,41 @@ impl Socket
             return Err(errno_from_raw(poll_rc))
 
         # 4. The connect's outcome, POLLERR included, is in SO_ERROR.
-        var so_error: i32 = 0
-        var optlen: i32 = 4
-        let err_rc: i32 = sys_getsockopt(self.fd, SOL_SOCKET, SO_ERROR, @so_error as *u8, @optlen)
-        if err_rc < 0
-            return Err(errno_from_raw(err_rc))
+        self.connect_result()
+
+    # Begin a connect to `to` on a non-blocking socket
+    # (socket_tcp_nonblock_for).  Ok(Connected) when it finished at once,
+    # Ok(InProgress) while the handshake runs: poll the socket for POLLOUT,
+    # then read the outcome with connect_result.  Err(Inval) when `to` is
+    # not of the socket's family; otherwise Err(errno) from connect(2),
+    # e.g. NetUnreach.
+    pub fn start_connect(self: @&Socket, to: @SocketAddr) -> Result<Connecting, Errno>
+        if family_of(to) != self.family
+            return Err(Errno.Inval)
+        var sa: SockAddrStorage = sockaddr_of(to)
+        let rc: i32 = sys_connect(self.fd, @sa.bytes[0] as *u8, sa.len)
+        if rc == 0
+            return Ok(Connecting.Connected)
+        if rc == 0 - E_INPROGRESS
+            return Ok(Connecting.InProgress)
+        Err(errno_from_raw(rc))
+
+    # How a connect start_connect left InProgress ended, once poll reports
+    # the socket writable or in error: Ok(()) connected, else Err(the errno
+    # SO_ERROR holds), e.g. ConnRefused, or Err(errno) from getsockopt(2).
+    pub fn connect_result(self: @Socket) -> Result<(), Errno>
+        let so_error: i32 = self.get_opt_int(SOL_SOCKET, SO_ERROR)?
         if so_error != 0
             return Err(errno_from_raw(so_error))
         Ok(())
+
+    # Clear O_NONBLOCK, so later reads and writes wait.  Err(errno) from
+    # fcntl(2).
+    pub fn set_blocking(self: @&Socket) -> Result<(), Errno>
+        let flags: i32 = sys_fcntl_get(self.fd)
+        if flags < 0
+            return Err(errno_from_raw(flags))
+        unit_result(sys_fcntl_set(self.fd, flags & (0 - 1 - O_NONBLOCK_FLAG)))
 
     # Send every byte of `data`, writing again after a short write or EINTR.
     # Ok(data.len), or Err(errno) from the first write that fails (bytes
@@ -752,28 +841,27 @@ impl Socket
     pub fn recv(self: @&Socket, buf: @&Vec<u8>, max: i64) -> Result<i64, Errno>
         self.recv_into(buf, max)
 
-    # Send one UDP datagram `data` to `to`.  Ok(bytes sent), or Err(errno)
-    # from sendto(2).  An IPv6 `to` is Err(Inval): this Socket is AF_INET.
+    # Send one UDP datagram `data` to `to`, IPv4 or IPv6.  Ok(bytes sent),
+    # or Err(errno) from sendto(2).  Err(Inval) when `to` is not of the
+    # socket's family (socket_udp_for makes one that is).
     pub fn send_to(self: @&Socket, data: Span<u8>, to: @SocketAddr) -> Result<i64, Errno>
-        match sockaddr_in_for(to)
-            Some(sa) =>
-                var addr: SockAddrIn = sa
-                size_result(sys_sendto(self.fd, data.ptr, data.len, 0, @addr as *u8, 16))
-            None =>
-                Err(Errno.Inval)
+        if family_of(to) != self.family
+            return Err(Errno.Inval)
+        var sa: SockAddrStorage = sockaddr_of(to)
+        size_result(sys_sendto(self.fd, data.ptr, data.len, 0, @sa.bytes[0] as *u8, sa.len))
 
     # Receive one UDP datagram, appended to `buf` (at most `max` bytes), and
-    # report how many bytes arrived and from where.  Ok(the Datagram), or
-    # Err(errno) from recvfrom(2); with a receive timeout set by
-    # set_io_timeout that is Err(Again) when the timeout expires.
+    # report how many bytes arrived and from where, IPv4 or IPv6.  Ok(the
+    # Datagram), or Err(errno) from recvfrom(2); with a receive timeout set
+    # by set_io_timeout that is Err(Again) when the timeout expires.
     pub fn recv_from(self: @&Socket, buf: @&Vec<u8>, max: i64) -> Result<Datagram, Errno>
         if not buf.ensure_cap(buf.len + max)
             return Err(Errno.NoMem)
-        var addr: SockAddrIn
-        var addrlen: i32 = 16
-        let n: i64 = sys_recvfrom(self.fd, buf.data + buf.len, max, 0, @addr as *u8, @addrlen)
+        var addr: SockAddrStorage = sockaddr_storage_new()
+        let n: i64 = sys_recvfrom(self.fd, buf.data + buf.len, max, 0, @addr.bytes[0] as *u8, @addr.len)
         if n < 0
             return Err(errno_from_raw(n as i32))
         buf.len += n
-        let ip: Ipv4Addr = Ipv4Addr.from_u32(htonl(addr.addr as i64) as u32)
-        Ok(Datagram { len: n, from: SocketAddr.new(IpAddr.V4(ip), ntohs(addr.port) as u16) })
+        match socket_addr_from(@addr)
+            Some(from) => Ok(Datagram { len: n, from: from })
+            None => Err(errno_from_raw(0 - E_AFNOSUPPORT))
