@@ -108,8 +108,9 @@ VERBOSE=0
 
 # Examples built and run at once in Stages 1, 3 and 4 (AGAST #1806).  Output
 # is still printed in corpus order, so a log does not depend on this.  The
-# default is 8 capped by the cgroup's memory.max (AGAST #5076): a 5G room
-# cannot host 8 workers at ~200 MB each beside the compiler and the agent.
+# default is 8 capped by the cgroup memory limit (AGAST #5076): a 5G room
+# cannot host 8 workers at a few hundred MB each beside the compiler and the
+# agent.
 # The harness self-tests source this file from a sandbox with no tools/ tree,
 # so a missing sizer falls back to the old 8 rather than aborting.
 REGRESSION_JOBS="${REGRESSION_JOBS:-$(python3 "$ROOT_DIR/tools/job_sizing.py" regression 2>/dev/null || echo 8)}"

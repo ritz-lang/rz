@@ -4,8 +4,8 @@
 RATCHETS_J, PYTEST_J and REGRESSION_JOBS used to default from nproc alone.
 That overcommits a capped cgroup: on skronk's 48 vCPU each room runs under
 MemoryMax=5G, yet `make tools-ratchets` set RATCHETS_J to 24 and runs two
-pools at once, roughly 48 pytest workers at ~200 MB each -- ~10 GB -- and the
-kernel OOM-killed a room's CLI.  The defaults are now
+pools at once, roughly 48 pytest workers at 250-450 MB each, and the kernel
+OOM-killed a room's CLI.  The defaults are now
 
     min(cpu rule, memory limit / WORKER_BYTES / pools running at once)
 
@@ -13,8 +13,8 @@ where the memory limit is the tighter of the calling process's cgroup v2
 memory.high and memory.max, resolved through /proc/self/cgroup and
 /sys/fs/cgroup.  memory.high is the point the kernel starts reclaiming, so a
 sizing that fits only memory.max still thrashes: skronk's rooms run at
-memory.high=3G under memory.max=5G, and 5 GiB / 200 MiB / 2 = 12 ran 4.8 GiB
-of pytest into a 3.5 GiB throttle.  "max", a missing file or an unreadable
+memory.high=3G under memory.max=5G, and sizing off 5G ran twice the pytest
+the 3G throttle holds.  "max", a missing file or an unreadable
 value means unbounded, so the CPU rule stands.  An explicit knob (the gate's
 RZ_GATE_JOBS mapping, a developer's RATCHETS_J=...) still wins: these are
 defaults only, expanded lazily by the Makefile's `?=`.
@@ -33,10 +33,14 @@ import os
 import sys
 from pathlib import Path
 
-# One pytest worker's peak RSS, the unit the host budget is divided in.  The
-# ratchets and suite workers were measured near this; it is a sizing constant,
-# not a promise (a leap in per-test memory shows up as an OOM, not a red).
-WORKER_BYTES = 200 * 1024 * 1024
+# One pytest worker's peak RSS, the unit the host budget is divided in.
+# Measured at -n 8: the tools/ ratchets half's workers peak at 266-290 MiB,
+# the ritz0 inproc half's at 236-906 MiB (2.7 GiB over 8, ~340 each), and
+# tools/ workers reached 455 MB at -n 20.  Both halves run at once, so a pair
+# of workers needs ~600 MiB on average and this leaves room for the outliers.
+# It is a sizing constant, not a promise: a leap in per-test memory shows up
+# as an OOM, not a red.
+WORKER_BYTES = 450 * 1024 * 1024
 
 # CPU rules, matching the defaults this replaces.
 RATCHETS_POOLS = 2  # `tools-ratchets` runs its two halves concurrently (-j2)

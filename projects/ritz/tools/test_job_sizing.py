@@ -3,11 +3,11 @@
 
 A room runs under MemoryMax=5G (or 10G), but `make tools-ratchets` sized
 RATCHETS_J from nproc alone and runs two pytest pools at once: 24 workers on
-skronk's 48 vCPU, ~10 GB of pytest at ~200 MB each, and the kernel OOM-killed
-a room's CLI.  tools/job_sizing.py now caps the defaults with the calling
-cgroup's memory.max:
+skronk's 48 vCPU, at 250-450 MB a worker, and the kernel OOM-killed a room's
+CLI.  tools/job_sizing.py now caps the defaults with the calling cgroup's
+memory limit, the tighter of memory.high and memory.max:
 
-    min(cpu rule, memory.max / 200 MiB / pools running at once)
+    min(cpu rule, memory limit / WORKER_BYTES / pools running at once)
 
 An explicit RATCHETS_J / PYTEST_J / REGRESSION_JOBS still wins.  These tests
 drive the pure sizing rule, the cgroup path derivation, and the two callers
@@ -174,16 +174,21 @@ def test_memory_limit_with_only_high_set(tmp_path, monkeypatch):
 
 
 def test_high_tightens_the_ratchets_pool_count(tmp_path, monkeypatch):
-    # skronk's 28-room layout: memory.high=3G under memory.max=5G.  Sizing off
-    # max gave 2 pools x 12 = 4.8 GiB into a 3 GiB throttle (AGAST #5529).
+    # Each row is a skronk room layout on 48 CPUs.  3G high under 5G max:
+    # sizing off max ran 4.8 GiB into a 3 GiB throttle (AGAST #5529).  8G high
+    # under 10G max: 2 pools x 20 workers at 250-455 MB each reached 10.28G
+    # and OOM-killed workers (AGAST #5729).
     high = tmp_path / "memory.high"
-    high.write_text(str(3 * GIB))
     maximum = tmp_path / "memory.max"
-    maximum.write_text(str(5 * GIB))
     monkeypatch.setenv("RZ_TEST_JOBS_MEMORY_HIGH", str(high))
     monkeypatch.setenv("RZ_TEST_JOBS_MEMORY_MAX", str(maximum))
-    assert js.ratchets_jobs(cpus=48) == 7  # 3 GiB / 200 MiB / 2 pools
-    assert js.pytest_jobs() == 8  # the CPU cap binds before 15 workers
+    for high_gib, max_gib, ratchets, pytest_j in [(3, 5, 3, 6), (8, 10, 9, 8)]:
+        high.write_text(str(high_gib * GIB))
+        maximum.write_text(str(max_gib * GIB))
+        jobs = js.ratchets_jobs(cpus=48)
+        assert (jobs, js.pytest_jobs()) == (ratchets, pytest_j), high_gib
+        # Both pools at the heaviest per-worker peak measured fit under high.
+        assert js.RATCHETS_POOLS * jobs * 455 * 1000 * 1000 < high_gib * GIB
 
 
 # --- the sizing rule ---------------------------------------------------------
@@ -192,8 +197,8 @@ WORKER = js.WORKER_BYTES
 
 
 def test_memory_caps_the_cpu_rule():
-    # 5 GiB / 200 MiB / 2 pools = 12.8 -> 12, under a 24-worker CPU rule.
-    assert js.sized(24, pools=2, floor=2, limit=5 * GIB) == 12
+    # 5 GiB / 450 MiB = 11, over 2 pools = 5, under a 24-worker CPU rule.
+    assert js.sized(24, pools=2, floor=2, limit=5 * GIB) == 5
 
 
 def test_cpu_rule_wins_when_memory_is_roomy():
@@ -205,8 +210,8 @@ def test_unbounded_memory_leaves_the_cpu_rule_alone():
 
 
 def test_pools_divide_the_budget():
-    assert js.sized(32, pools=1, floor=1, limit=2 * GIB) == 10  # 2048/200
-    assert js.sized(32, pools=2, floor=1, limit=2 * GIB) == 5
+    assert js.sized(32, pools=1, floor=1, limit=4 * GIB) == 9  # 4096/450
+    assert js.sized(32, pools=2, floor=1, limit=4 * GIB) == 4
 
 
 def test_floor_holds_when_memory_is_tiny():
@@ -215,8 +220,8 @@ def test_floor_holds_when_memory_is_tiny():
 
 
 def test_ratchets_jobs_uses_two_pools():
-    # nproc 48 -> 24 by CPU; 5 GiB / 200 MiB / 2 -> 12.
-    assert js.ratchets_jobs(cpus=48, limit=5 * GIB) == 12
+    # nproc 48 -> 24 by CPU; 5 GiB / 450 MiB = 11, over 2 pools -> 5.
+    assert js.ratchets_jobs(cpus=48, limit=5 * GIB) == 5
 
 
 def test_ratchets_jobs_without_a_cap_keeps_nproc_over_two():
@@ -227,22 +232,24 @@ def test_ratchets_jobs_without_a_cap_keeps_nproc_over_two():
 def test_pytest_jobs_is_capped_at_eight_then_by_memory():
     assert js.pytest_jobs(limit=None) == 8
     assert js.pytest_jobs(limit=64 * GIB) == 8
-    assert js.pytest_jobs(limit=1 * GIB) == 5  # 1024/200
+    assert js.pytest_jobs(limit=2 * GIB) == 4  # 2048/450
 
 
 def test_regression_jobs_is_capped_the_same_way():
     assert js.regression_jobs(limit=None) == 8
-    assert js.regression_jobs(limit=400 * 1024 * 1024) == 2
+    assert js.regression_jobs(limit=900 * 1024 * 1024) == 2
 
 
-def test_worker_budget_is_two_hundred_mebibytes():
-    assert WORKER == 200 * 1024 * 1024
+def test_worker_budget_covers_the_measured_peak():
+    # Per-worker peak RSS measured at -n 8: tools/ half 266-290 MiB, ritz0
+    # inproc half 236-906 MiB (2.7 GiB over 8 workers); 455 MB seen at -n 20.
+    assert WORKER == 450 * 1024 * 1024
 
 
 # --- the CLI ----------------------------------------------------------------
 
 
-@pytest.mark.parametrize("knob,limit,want", [("ratchets", 5 * GIB, 12), ("pytest", 1 * GIB, 5)])
+@pytest.mark.parametrize("knob,limit,want", [("ratchets", 5 * GIB, 5), ("pytest", 2 * GIB, 4)])
 def test_cli_prints_the_sized_count(tmp_path, knob, limit, want):
     mem = tmp_path / "memory.max"
     mem.write_text(str(limit))
@@ -285,7 +292,7 @@ def test_makefile_ratchets_j_follows_memory(tmp_path):
     mem.write_text(str(5 * GIB))
     env = _env(RZ_TEST_JOBS_NPROC="48", RZ_TEST_JOBS_MEMORY_MAX=str(mem))
     line = _pytest_line(_make_lines("tools-ratchets-tools", env))
-    assert "-n 12 " in line or line.rstrip().endswith("-n 12"), line
+    assert "-n 5 " in line or line.rstrip().endswith("-n 5"), line
 
 
 def test_makefile_explicit_ratchets_j_still_wins(tmp_path):
@@ -298,10 +305,10 @@ def test_makefile_explicit_ratchets_j_still_wins(tmp_path):
 
 def test_makefile_pytest_j_follows_memory(tmp_path):
     mem = tmp_path / "memory.max"
-    mem.write_text(str(1 * GIB))
+    mem.write_text(str(2 * GIB))
     env = _env(RZ_TEST_JOBS_MEMORY_MAX=str(mem))
     line = _pytest_line(_make_lines("unit", env))
-    assert "-n 5 " in line or line.rstrip().endswith("-n 5"), line
+    assert "-n 4 " in line or line.rstrip().endswith("-n 4"), line
 
 
 def test_regression_script_defaults_to_the_sizing_rule():
