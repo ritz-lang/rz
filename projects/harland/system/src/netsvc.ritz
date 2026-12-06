@@ -94,21 +94,21 @@ import netstack.ipv6 {
     Ipv6Chain, Ipv6Packet, Ipv6Error, FragmentHeader, NextHeader, IPV6_HEADER_LEN,
     IPV6_DEFAULT_HOP_LIMIT, ipv6_chain, ipv6_header_write,
 }
-import netstack.ipv6_frag { FragClock, FragmentTable, FragmentKey, Fragment, FragResult, FragDrop, frag_insert, frag_poll }
+import netstack.ipv6_frag {
+    FragClock, FragmentTable, FragmentKey, Fragment, FragResult, FragDrop, frag_insert, frag_poll,
+}
 
 import netstack.neighbor {
     NeighborTable, NeighborObserved, NaReply, neighbor_table_new, na_reply, na_write, ns_write,
     REACHABLE_TIME_MS, RETRANS_TIMER_MS,
 }
-import netstack.ndp {
-    NDP_HOP_LIMIT, NdpMessage, NdpOption, NdpOptions, RdnsOption, DnsslOption,
-    ndp_parse, ndp_write,
-}
+import netstack.ndp { NDP_HOP_LIMIT, NdpMessage, NdpOption, NdpOptions, ndp_parse, ndp_write }
 import netstack.mcast { ALL_ROUTERS, solicited_node, multicast_mac }
 import netstack.slaac {
-    Slaac, SlaacConfig, SlaacProbe, SlaacRng, DnsLease, SLAAC_INFINITE_MS,
+    Slaac, SlaacConfig, SlaacProbe, SlaacRng, SLAAC_INFINITE_MS,
     slaac_start, slaac_accept_ra,
 }
+import netstack.ra_dns { RaDnsLease, RA_DNS_MAX }
 import netstack.icmp { IcmpRx, IcmpType, icmp_parse, icmp_should_reply, icmp_reply_next_hop, icmp_echo_reply_frame_write, icmp_echo_request_frame_write }
 import netstack.icmpv6 {
     ICMPV6_MIN_MSG, IPPROTO_ICMPV6, Icmpv6Kind, Icmpv6Message, EchoRespond,
@@ -286,87 +286,6 @@ pub const TCP_CREDIT_RETRY_MS: u64 = 1
 # the ICMP identifier alone (a fresh one per echo) tells echoes apart.
 pub const PING_SEQ: u16 = 1
 
-# The RDNSS servers one advertisement's lease keeps, as NetAddr.dns6 does.
-pub const RA_DNS_MAX: i64 = 4
-
-# An RFC 8106 lifetime of all ones: the option never expires.
-const RA_LIFETIME_INFINITE_S: u32 = 0xFFFF_FFFF
-const MS_PER_S: u64 = 1000
-
-# The instant an RFC 8106 lifetime of `seconds` ends, counted from `now`.
-fn ra_deadline(now: u64, seconds: u32) -> u64
-    if seconds == RA_LIFETIME_INFINITE_S
-        return SLAAC_INFINITE_MS
-    now + (seconds as u64) * MS_PER_S
-
-# What router advertisements say about DNS (RFC 8106): the RDNSS servers
-# and the DNSSL search list, each kept until its lifetime ends. `now` is
-# the instant of the advertisement being applied; slaac.ritz hands the
-# options over without one. A zero lifetime withdraws what it names.
-struct RaDns
-    now: u64
-    servers: [4]Ipv6Addr             # RA_DNS_MAX
-    count: i64
-    servers_until: u64
-    search: [255]u8                  # ADDR_SEARCH_MAX, NetAddr.search's form
-    search_len: i64
-    search_until: u64
-    changed: bool                    # something the address record carries moved
-
-impl RaDns
-    fn clear(self: @&RaDns)
-        self.count = 0
-        self.search_len = 0
-        self.changed = true
-
-    # Forget what has outlived its lifetime at `now`.
-    fn expire(self: @&RaDns, now: u64)
-        if self.count > 0 and now >= self.servers_until
-            self.count = 0
-            self.changed = true
-        if self.search_len > 0 and now >= self.search_until
-            self.search_len = 0
-            self.changed = true
-
-    # The earlier of the two lifetimes still running.
-    fn next_deadline(self: @RaDns) -> Option<u64>
-        var at: u64 = SLAAC_INFINITE_MS
-        if self.count > 0
-            at = self.servers_until
-        if self.search_len > 0 and self.search_until < at
-            at = self.search_until
-        if at == SLAAC_INFINITE_MS
-            return None
-        Some(at)
-
-impl DnsLease for RaDns
-    fn set_rdnss(self: @&RaDns, option: @RdnsOption)
-        self.changed = true
-        if option.lifetime == 0
-            self.count = 0
-            return
-        var n: i64 = 0
-        for i in 0..option.len()
-            if n == RA_DNS_MAX
-                break
-            match option.server(i)
-                Some(server) =>
-                    self.servers[n] = server
-                    n += 1
-                None => pass
-        self.count = n
-        self.servers_until = ra_deadline(self.now, option.lifetime)
-
-    fn set_dnssl(self: @&RaDns, option: @DnsslOption)
-        self.changed = true
-        if option.lifetime == 0 or option.names.len > ADDR_SEARCH_MAX
-            self.search_len = 0
-            return
-        for i in 0..option.names.len
-            self.search[i] = option.names[i]
-        self.search_len = option.names.len
-        self.search_until = ra_deadline(self.now, option.lifetime)
-
 # The ICMPv6 errors this host sends in one ICMPV6_ERROR_WINDOW_MS (RFC 4443
 # section 2.4 (f)): a flood of bad packets is not answered packet for packet.
 pub const ICMPV6_ERROR_RATE: i64 = 10
@@ -399,13 +318,21 @@ fn v6_addr_at(packet: [u8], at: i64) -> Ipv6Addr
         b[i] = packet[at + i]
     Ipv6Addr.from_bytes(b)
 
+# True when `packet`, a whole IPv6 packet, is an ICMPv6 error message
+# straight after its fixed header.
+fn is_icmpv6_error(packet: [u8]) -> bool
+    if packet.len <= IPV6_HEADER_LEN or packet[IPV6_NEXT_OFF] != IPPROTO_ICMPV6
+        return false
+    packet[IPV6_HEADER_LEN] < ICMPV6_INFORMATIONAL
+
 # Whether an error may answer a packet sent to a multicast group (RFC 4443
 # section 2.4 (e)): Packet Too Big, and a Parameter Problem for an option
 # whose type asks for one.
 fn answers_multicast(msg: @Icmpv6Message) -> bool
     match *msg
         Icmpv6Message.PacketTooBig(_, _) => true
-        Icmpv6Message.ParameterProblem(code, _, _) => code == ParameterProblemCode.UnrecognizedOption
+        Icmpv6Message.ParameterProblem(code, _, _) =>
+            code == ParameterProblemCode.UnrecognizedOption
         _ => false
 
 # A path MTU a Packet Too Big taught: `mtu` toward `dst` until `until`.
@@ -786,7 +713,7 @@ pub struct NetSvc<N: Nic>
     # reads; `v6_global` the address the record last published.
     ipv6: bool
     slaac: Slaac
-    ra_dns: RaDns
+    ra_dns: RaDnsLease
     v6_now: u64
     v6_global: Option<Ipv6Addr>
     # IPv6 fragment reassembly (RFC 8200 section 4.5), and the packet a
@@ -883,7 +810,7 @@ impl<N: Nic> NetSvc<N>
         self.neighbors = neighbor_table_new(SplitMix64.new(seed as u64), REACHABLE_TIME_MS, RETRANS_TIMER_MS)
         self.slaac = Slaac.new(SlaacConfig.new([0, 0, 0, 0, 0, 0], [0; 16], 0))
         self.ipv6 = false
-        self.ra_dns.clear()
+        self.ra_dns = RaDnsLease.new()
         self.v6_now = 0
         self.v6_global = None
         self.frags.init()
@@ -1195,17 +1122,11 @@ impl<N: Nic> NetSvc<N>
                 if d < at
                     at = d
             None => pass
-        if self.up and self.ipv6
-            match self.slaac.next_deadline()
-                Some(d) =>
-                    if d < at
-                        at = d
-                None => pass
-            match self.ra_dns.next_deadline()
-                Some(d) =>
-                    if d < at
-                        at = d
-                None => pass
+        match self.v6_deadline()
+            Some(d) =>
+                if d < at
+                    at = d
+            None => pass
         if self.sntp.outstanding()
             match self.sntp_timeout
                 Some(d) =>
@@ -1657,7 +1578,9 @@ impl<N: Nic> NetSvc<N>
             Err(e) =>
                 self.counters.rx_drops += 1
                 if e.parameter_problem()
-                    self.send_parameter_problem(eth.payload, e.code, e.pointer, now)
+                    match ParameterProblemCode.from(e.code)
+                        Some(code) => self.send_parameter_problem(eth.payload, code, e.pointer, now)
+                        None => pass
                 return
         # The fixed header's declared payload bounds the packet, not the
         # frame's Ethernet padding; ipv6_chain checked it fits.
@@ -1670,7 +1593,14 @@ impl<N: Nic> NetSvc<N>
                 self.counters.rx_drops += 1
 
     # One upper-layer payload of `pkt`; `packet` is the whole IPv6 packet.
-    fn on_upper6(self: @&NetSvc<N>, next: NextHeader, pkt: @Ipv6Packet, upper: [u8], packet: [u8], now: u64)
+    fn on_upper6(
+        self: @&NetSvc<N>,
+        next: NextHeader,
+        pkt: @Ipv6Packet,
+        upper: [u8],
+        packet: [u8],
+        now: u64
+    )
         match next
             NextHeader.Udp => self.on_udp6(pkt.src, pkt.dst, upper, packet, now)
             NextHeader.Tcp => self.on_tcp6(pkt.src, pkt.dst, upper, now)
@@ -1682,7 +1612,14 @@ impl<N: Nic> NetSvc<N>
     # datagram rebuilt as one packet (the fragment's next header in a fresh
     # fixed header) and walked again, so headers after the fragment header
     # are honoured. A fragment inside a reassembled packet is dropped.
-    fn on_fragment6(self: @&NetSvc<N>, pkt: @Ipv6Packet, header: FragmentHeader, body: [u8], packet: [u8], now: u64)
+    fn on_fragment6(
+        self: @&NetSvc<N>,
+        pkt: @Ipv6Packet,
+        header: FragmentHeader,
+        body: [u8],
+        packet: [u8],
+        now: u64
+    )
         let key = FragmentKey { src: pkt.src, dst: pkt.dst, id: header.id }
         let clock = ReasmClock { now: now }
         let bytes: [u8] = match frag_insert(@&self.frags, @clock, Fragment.new(key, header, body))
@@ -1691,7 +1628,8 @@ impl<N: Nic> NetSvc<N>
             FragResult.Dropped(why) =>
                 self.counters.rx_drops += 1
                 if why == FragDrop.NonFinalNotMultiple
-                    self.send_parameter_problem(packet, ParameterProblemCode.ErroneousHeaderField as u8, IPV6_PAYLOAD_LEN_OFF, now)
+                    let code = ParameterProblemCode.ErroneousHeaderField
+                    self.send_parameter_problem(packet, code, IPV6_PAYLOAD_LEN_OFF, now)
                 return
         let buf: [u8] = @self.reasm
         if IPV6_HEADER_LEN + bytes.len > buf.len
@@ -1719,11 +1657,18 @@ impl<N: Nic> NetSvc<N>
     # ------------------------------------------------------------------
 
     # A Parameter Problem with `code` at `pointer` for `invoking`.
-    fn send_parameter_problem(self: @&NetSvc<N>, invoking: [u8], code: u8, pointer: u32, now: u64)
-        let c: ParameterProblemCode = match ParameterProblemCode.from(code)
-            Some(x) => x
-            None => return
-        let msg = Icmpv6Message.ParameterProblem { code: c, pointer: pointer, invoking: invoking }
+    fn send_parameter_problem(
+        self: @&NetSvc<N>,
+        invoking: [u8],
+        code: ParameterProblemCode,
+        pointer: u32,
+        now: u64
+    )
+        let msg = Icmpv6Message.ParameterProblem {
+            code: code,
+            pointer: pointer,
+            invoking: invoking,
+        }
         self.send_icmpv6_error(invoking, msg, now)
 
     # The error `msg` about the received packet `invoking`, to its source,
@@ -1742,7 +1687,7 @@ impl<N: Nic> NetSvc<N>
             return
         if dst.is_multicast() and not answers_multicast(@msg)
             return
-        if invoking[IPV6_NEXT_OFF] == IPPROTO_ICMPV6 and invoking.len > IPV6_HEADER_LEN and invoking[IPV6_HEADER_LEN] < ICMPV6_INFORMATIONAL
+        if is_icmpv6_error(invoking)
             return
         var ours: Ipv6Addr = dst
         if not self.is_our_v6(@dst)
@@ -1759,7 +1704,8 @@ impl<N: Nic> NetSvc<N>
         let n = match icmpv6_write(out[msg_at..out.len], @ours, @src, msg)
             Ok(n) => n
             Err(_) => return
-        match ipv6_header_write(out[ETH_PAYLOAD_OFF..out.len], ours, src, NextHeader.Icmpv6, IPV6_DEFAULT_HOP_LIMIT, n)
+        let packet: [u8] = out[ETH_PAYLOAD_OFF..out.len]
+        match ipv6_header_write(packet, ours, src, NextHeader.Icmpv6, IPV6_DEFAULT_HOP_LIMIT, n)
             Ok(_) => pass
             Err(_) => return
         match eth_header_write(out, self.next_hop_mac(src), self.link.mac, EtherType.Ipv6)
@@ -1843,7 +1789,7 @@ impl<N: Nic> NetSvc<N>
     # A router advertisement: its prefixes form addresses and its RDNSS and
     # DNSSL options become the record's IPv6 DNS lease.
     fn on_router_advertisement(self: @&NetSvc<N>, ra: @NdpMessage, now: u64)
-        self.ra_dns.now = now
+        self.ra_dns.arrived(now)
         match slaac_accept_ra(@&self.slaac, ra, now, @&self.ra_dns)
             Ok(_) => pass
             Err(_) =>
@@ -2015,6 +1961,12 @@ impl<N: Nic> NetSvc<N>
                 self.counters.send_fails += 1
         self.v6_tick(now)
 
+    # IPv6 configuration's nearest timer: SLAAC's or the DNS lease's.
+    fn v6_deadline(self: @NetSvc<N>) -> Option<u64>
+        if not self.up or not self.ipv6
+            return None
+        earlier(self.slaac.next_deadline(), self.ra_dns.next_deadline())
+
     # Link down: every address and the DNS lease go.
     fn v6_stop(self: @&NetSvc<N>)
         self.slaac = Slaac.new(self.slaac.config)
@@ -2050,10 +2002,10 @@ impl<N: Nic> NetSvc<N>
                 Some(old) => not g.equals(@old)
                 None => true
             None => self.v6_global.is_some()
-        if not moved and not self.ra_dns.changed
+        let dns_moved: bool = self.ra_dns.take_changed()
+        if not moved and not dns_moved
             return
         self.v6_global = global
-        self.ra_dns.changed = false
         self.publish(self.dhcp.lease)
 
     # The DAD probe for a tentative address: a Neighbor Solicitation from
@@ -2076,7 +2028,8 @@ impl<N: Nic> NetSvc<N>
                 Err(_) => return
         let out: [u8] = self.out_buf()
         let msg_at = ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
-        let n = match ndp_write(out[msg_at..out.len], @src, @ALL_ROUTERS, NdpMessage.RouterSolicitation { options: options })
+        let rs = NdpMessage.RouterSolicitation { options: options }
+        let n = match ndp_write(out[msg_at..out.len], @src, @ALL_ROUTERS, rs)
             Ok(n) => n
             Err(_) => return
         self.send_ndp_out(src, ALL_ROUTERS, n)
@@ -2125,7 +2078,10 @@ impl<N: Nic> NetSvc<N>
             Some(o) => self.deliver(o, app_addr_v6(src.to_bytes(), 0), udp.src_port, udp.payload)
             None =>
                 self.counters.udp_unbound += 1
-                let msg = Icmpv6Message.DestinationUnreachable { code: UnreachableCode.PortUnreachable, invoking: packet }
+                let msg = Icmpv6Message.DestinationUnreachable {
+                    code: UnreachableCode.PortUnreachable,
+                    invoking: packet,
+                }
                 self.send_icmpv6_error(packet, msg, now)
 
     # ------------------------------------------------------------------
@@ -2398,7 +2354,7 @@ impl<N: Nic> NetSvc<N>
     # An ICMPv6 Packet Too Big from the path to `dst`: every connection to
     # `dst` lowers its segment size to fit `mtu` and resends what the
     # router dropped.
-    pub fn tcp_packet_too_big_v6(self: @&NetSvc<N>, dst: Ipv6Addr, mtu: u32, now: u64)
+    fn tcp_packet_too_big_v6(self: @&NetSvc<N>, dst: Ipv6Addr, mtu: u32, now: u64)
         let peer = IpAddr.V6(dst)
         for i in 0..MAX_CONN
             if g_tcp.is_used(i) and g_tcp.conn(i).remote_ip.equals(@peer)
@@ -3613,7 +3569,8 @@ impl<N: Nic> NetSvc<N>
                     None => return false
                 # Nothing here fragments: a datagram over the path's MTU
                 # fails to its sender.
-                if IPV6_HEADER_LEN + UDP_HEADER_LEN + payload.len > self.path_mtu_v6(@dst, now) as i64
+                let path_mtu: i64 = self.path_mtu_v6(@dst, now) as i64
+                if IPV6_HEADER_LEN + UDP_HEADER_LEN + payload.len > path_mtu
                     return false
                 let out: [u8] = self.out_buf()
                 let n = match udp6_frame_write(out, self.link, self.next_hop_mac(dst), src, dst, port, d.port, payload)
@@ -3811,13 +3768,19 @@ impl<N: Nic> NetSvc<N>
         match self.v6_global
             Some(g) => rec.address6 = g.to_bytes()
             None => pass
-        rec.dns6_count = self.ra_dns.count as u8
-        for i in 0..self.ra_dns.count
-            rec.dns6[i] = self.ra_dns.servers[i].to_bytes()
-        if rec.search_len == 0 and self.ra_dns.search_len > 0
-            rec.search_len = self.ra_dns.search_len as u8
-            for i in 0..self.ra_dns.search_len
-                rec.search[i] = self.ra_dns.search[i]
+        var n: i64 = 0
+        for i in 0..self.ra_dns.len()
+            match self.ra_dns.server(i)
+                Some(server) =>
+                    rec.dns6[n] = server.to_bytes()
+                    n += 1
+                None => pass
+        rec.dns6_count = n as u8
+        let search: [u8] = self.ra_dns.search()
+        if rec.search_len == 0 and search.len > 0
+            rec.search_len = search.len as u8
+            for i in 0..search.len
+                rec.search[i] = search[i]
 
     # xorshift32: the DHCP jitter and transaction ids. Not a secret.
     fn next_rand(self: @&NetSvc<N>) -> u32
@@ -3851,7 +3814,7 @@ impl<N: Nic> NetSvc<N>
     pub fn sys_list(self: @&NetSvc<N>, path: StrView, out: [u8], now: u64) -> SysLookup
         match sys_node(path)
             SysNode.Root => SysLookup.Listing(sys_put_str(out, 0, "eth0/\narp\nsockets\ntcp\n"))
-            SysNode.If => SysLookup.Listing(sys_put_str(out, 0, "addr\naddr6\ndns6\nmac\nrx_packets\ntx_packets\nrx_bytes\ntx_bytes\ndrops\n"))
+            SysNode.If => SysLookup.Listing(sys_put_str(out, 0, IF_FILES))
             SysNode.Arp => SysLookup.NotDir
             SysNode.Sockets => SysLookup.NotDir
             SysNode.Tcp => SysLookup.NotDir
@@ -3866,22 +3829,8 @@ impl<N: Nic> NetSvc<N>
                     None => 0
                 let at: i64 = sys_put_ip(out, 0, addr)
                 sys_put_byte(out, at, 10)
-            IfField.Addr6 =>
-                var at: i64 = 0
-                for i in 0..self.slaac.len()
-                    match self.slaac.get(i)
-                        Some(a) =>
-                            if self.is_our_v6(@a.addr)
-                                at = sys_put_ipv6(out, at, @a.addr)
-                                at = sys_put_byte(out, at, 10)
-                        None => pass
-                at
-            IfField.Dns6 =>
-                var at: i64 = 0
-                for i in 0..self.ra_dns.count
-                    at = sys_put_ipv6(out, at, @self.ra_dns.servers[i])
-                    at = sys_put_byte(out, at, 10)
-                at
+            IfField.Addr6 => self.sys_fmt_addr6(out)
+            IfField.Dns6 => self.sys_fmt_dns6(out)
             IfField.Mac =>
                 let at: i64 = sys_put_mac(out, 0, self.link.mac)
                 sys_put_byte(out, at, 10)
@@ -3892,6 +3841,29 @@ impl<N: Nic> NetSvc<N>
             IfField.Drops =>
                 let drops: u64 = self.counters.rx_rejects + self.counters.rx_drops + self.counters.arp_drops + self.counters.send_fails
                 sys_put_u64_line(out, drops)
+
+    # One line per usable IPv6 address.
+    fn sys_fmt_addr6(self: @NetSvc<N>, out: [u8]) -> i64
+        var at: i64 = 0
+        for i in 0..self.slaac.len()
+            let a = match self.slaac.get(i)
+                Some(x) => x
+                None => break
+            if self.is_our_v6(@a.addr)
+                at = sys_put_ipv6(out, at, @a.addr)
+                at = sys_put_byte(out, at, 10)
+        at
+
+    # One line per RDNSS server.
+    fn sys_fmt_dns6(self: @NetSvc<N>, out: [u8]) -> i64
+        var at: i64 = 0
+        for i in 0..self.ra_dns.len()
+            let server = match self.ra_dns.server(i)
+                Some(x) => x
+                None => break
+            at = sys_put_ipv6(out, at, @server)
+            at = sys_put_byte(out, at, 10)
+        at
 
     # "ip mac\n" per learned, unexpired neighbour.
     fn sys_fmt_arp(self: @&NetSvc<N>, out: [u8], now: u64) -> i64
@@ -3981,6 +3953,9 @@ impl<N: Nic> NetSvc<N>
                     SysLookup.Missing => SysAnswer.failed(SYS_E_NOENT)
                     SysLookup.Dir => SysAnswer.failed(SYS_E_INVAL)
                     SysLookup.File(_) => SysAnswer.failed(SYS_E_INVAL)
+
+# The files under /sys/net/eth0, as its listing names them.
+const IF_FILES: StrView = "addr\naddr6\ndns6\nmac\nrx_packets\ntx_packets\nrx_bytes\ntx_bytes\ndrops\n"
 
 # What a /sys/net path names.
 enum SysNode
