@@ -1,0 +1,350 @@
+# paint: one column of the view, filled from the map's pictures. A picture
+# is checked once per span and then sampled without checks; a flat's
+# distance at each row is divided once a frame; the rows of a column that no
+# picture covers are blacked out when the column is done.
+import ritzlib.gvec { Vec, vec_with_cap, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+
+import lib.sim { World }
+import lib.wad { Image }
+
+# The eye's height, in map units.
+pub const EYE_Z: f64 = 41.0
+
+const PALETTE_BYTES: i64 = 768
+const TRANSPARENT: i64 = 0
+const NEAREST: f64 = 0.5            # nothing nearer the eye than this is drawn
+# FlatRows' slots, a power of two, picked by the top bits of a height times
+# HEIGHT_HASH (2^64 over the golden ratio).
+const FLAT_SLOTS: i64 = 32
+const FLAT_SLOT_SHIFT: i64 = 59
+const HEIGHT_HASH: i64 = 0x61C8864680B583EB
+
+# The eye: where it is (`px`, `py`), the way it faces (`fx`, `fy`), its
+# right (`rx`, `ry`), and the view's horizon row, focal length and half width.
+pub struct Cam
+    px: f64
+    py: f64
+    fx: f64
+    fy: f64
+    rx: f64
+    ry: f64
+    horizon: f64
+    focal: f64
+    half: i64
+
+# Which side of the eye a flat is painted from.
+pub enum Surface
+    Ceiling
+    Floor
+
+# The largest integer not above `v`.
+[[always_inline]]
+fn floor_i(v: f64) -> i64
+    var iv: i64 = v as i64
+    if (iv as f64) > v
+        iv -= 1
+    iv
+
+# `y`, raised to `lo` if below it.
+pub fn clamp_lo(y: i64, lo: i64) -> i64
+    if y < lo
+        return lo
+    y
+
+# `y`, lowered to `hi` if above it.
+pub fn clamp_hi(y: i64, hi: i64) -> i64
+    if y > hi
+        return hi
+    y
+
+fn wrap_into(v: i64, n: i64) -> i64
+    if n <= 0
+        return 0
+    var m: i64 = v % n
+    if m < 0
+        m += n
+    m
+
+fn is_power_of_two(n: i64) -> bool
+    n > 0 and (n & (n - 1)) == 0
+
+# A picture ready to sample: its pixels and the palette as views into the
+# world, checked against its size once so that a texel and its color need
+# no checks. It must not outlive the world it came from.
+struct Texture
+    pixels: [u8]
+    palette: [u8]
+    width: i64
+    height: i64
+    pow2: bool                      # both sides are powers of two: wrap by mask
+
+# The sampling helpers run once a pixel and are [[always_inline]]: rllvm
+# inlines a body that holds a call (a float conversion, `wrap_into`) only
+# when told to.
+impl Texture
+    # `v` wrapped into 0..n, where n is this picture's width or height.
+    [[always_inline]]
+    fn wrap(self: @Texture, v: i64, n: i64) -> i64
+        if self.pow2
+            return v & (n - 1)
+        wrap_into(v, n)
+
+    # The palette index at `sx`, `sy`, both already wrapped into the picture.
+    [[always_inline]]
+    fn index_at(self: @Texture, sx: i64, sy: i64) -> i64
+        self.pixels[sy * self.width + sx] as i64
+
+    # The RGBA pixel at byte `at` of `color` as palette entry `index`, which
+    # is not TRANSPARENT.
+    [[always_inline]]
+    fn put(self: @Texture, color: [u8], at: i64, index: i64)
+        let pal_at: i64 = index * 3
+        color[at] = self.palette[pal_at]
+        color[at + 1] = self.palette[pal_at + 1]
+        color[at + 2] = self.palette[pal_at + 2]
+        color[at + 3] = 255
+
+# Picture `image_i` of `world`, or None when there is no such picture, it is
+# empty or short, or the map has no full palette.
+fn texture_of(world: @World, image_i: i64) -> Option<Texture>
+    if image_i < 0 or image_i >= world.images.len or world.palette.len < PALETTE_BYTES
+        return None
+    let image: @Image = @world.images[image_i]
+    if image.width <= 0 or image.height <= 0
+        return None
+    if image.pixels.len < image.width * image.height
+        return None
+    Some(Texture {
+        pixels: span_from_vec<u8>(@image.pixels),
+        palette: span_from_vec<u8>(@world.palette),
+        width: image.width,
+        height: image.height,
+        pow2: is_power_of_two(image.width) and is_power_of_two(image.height),
+    })
+
+struct Rows
+    start: i64
+    stop: i64
+
+# One column of an RGBA view as it is painted. Each painted row is stamped
+# with the column's mark, so that the rows no picture covers can be blacked
+# out at the end.
+pub struct Column
+    color: [u8]
+    painted: [i64]                  # a stamp per row, shared by every column
+    mark: i64
+    x: i64
+    stride: i64                     # bytes from one row of the view to the next
+    height: i64
+
+impl Column
+    # Column `x` of `color`, `width` by `height`. `painted` holds a stamp per
+    # row and is shared by every column of the frame: each column stamps it
+    # with x + 1, so it starts out zeroed and no column sees another's.
+    pub fn new(color: [u8], painted: [i64], x: i64, width: i64, height: i64) -> Column
+        Column {
+            color: color,
+            painted: painted,
+            mark: x + 1,
+            x: x,
+            stride: width * 4,
+            height: height,
+        }
+
+    # True when the view and the stamps hold every row of this column.
+    pub fn fits(self: @Column) -> bool
+        self.painted.len >= self.height and self.color.len >= self.height * self.stride
+
+    [[always_inline]]
+    fn at(self: @Column, y: i64) -> i64
+        y * self.stride + self.x * 4
+
+    # Row `y` as texel `sx`, `sy` of `tex`; a transparent texel leaves it.
+    [[always_inline]]
+    fn put(self: @&Column, y: i64, tex: @Texture, sx: i64, sy: i64)
+        let index: i64 = tex.index_at(sx, sy)
+        if index != TRANSPARENT
+            tex.put(self.color, self.at(y), index)
+            self.painted[y] = self.mark
+
+    # Rows `y0` to `y1` clipped to the view.
+    fn clip(self: @Column, y0: i64, y1: i64) -> Rows
+        Rows { start: clamp_lo(y0, 0), stop: clamp_hi(y1, self.height) }
+
+    # `world`'s picture `image_i` as a flat at height `z` on rows `y0` to `y1`,
+    # seen along the ray at `cam_x` (-1 at the left edge, 1 at the right).
+    pub fn paint_flat(self: @&Column, flats: @&FlatRows, cam: @Cam, cam_x: f64, y0: i64, y1: i64,
+                      world: @World, image_i: i64, z: i64, surface: Surface)
+        let span: Rows = flats.side(surface, y0, y1)
+        let rows: Rows = self.clip(span.start, span.stop)
+        if rows.start >= rows.stop
+            return
+        let tex: Texture = match texture_of(world, image_i)
+            Some(t) => t
+            None => return
+        let dists: [f64] = flats.at_height(z)
+        let dx: f64 = cam.fx + cam.rx * cam_x
+        let dy: f64 = cam.fy + cam.ry * cam_x
+        for y in rows.start..rows.stop
+            let dist: f64 = dists[y]
+            if dist > NEAREST
+                let tx: i64 = tex.wrap(floor_i(cam.px + dx * dist), tex.width)
+                let ty: i64 = tex.wrap(floor_i(cam.py + dy * dist), tex.height)
+                self.put(y, @tex, tx, ty)
+
+    # `world`'s picture `image_i` as a wall on rows `y0` to `y1`, `dist` away,
+    # `along` map units from the line's start, its top at height `top_z`.
+    pub fn paint_wall(self: @&Column, cam: @Cam, y0: i64, y1: i64, world: @World, image_i: i64,
+                      dist: f64, along: i64, top_z: i64)
+        if y0 >= y1 or dist <= NEAREST or cam.focal <= 0.0
+            return
+        let tex: Texture = match texture_of(world, image_i)
+            Some(t) => t
+            None => return
+        let sx: i64 = tex.wrap(along, tex.width)
+        let top: f64 = top_z as f64
+        let rows: Rows = self.clip(y0, y1)
+        for y in rows.start..rows.stop
+            let z: f64 = EYE_Z + (cam.horizon - ((y as f64) + 0.5)) * dist / cam.focal
+            self.put(y, @tex, sx, tex.wrap(floor_i(top - z), tex.height))
+
+    # Black, with alpha 0, wherever nothing was painted.
+    pub fn black_out_holes(self: @&Column)
+        for y in 0..self.height
+            if self.painted[y] != self.mark
+                let at: i64 = self.at(y)
+                self.color[at] = 0
+                self.color[at + 1] = 0
+                self.color[at + 2] = 0
+                self.color[at + 3] = 0
+
+# The distance along the view to a flat at each row of the view, for the
+# flat heights a frame meets. It depends on the height and the row, never on
+# the column, so it is divided once per height and row and read by every
+# column. Each height has one slot, by a hash; a height that lands on
+# another's slot divides its rows again.
+pub struct FlatRows
+    heights: Vec<Option<i64>>       # the height each slot holds
+    dist: Vec<f64>                  # FLAT_SLOTS runs of `rows`, one per slot
+    rows: i64
+    horizon: f64
+    focal: f64
+    above: i64                      # rows 0..above are above the horizon
+    below: i64                      # rows below..rows are under it
+
+impl FlatRows
+    # The table for a view `rows` tall through `cam`, empty.
+    pub fn new(rows: i64, cam: @Cam) -> FlatRows
+        var above: i64 = 0
+        while above < rows and (above as f64) < cam.horizon
+            above += 1
+        var below: i64 = above
+        while below < rows and (below as f64) <= cam.horizon
+            below += 1
+        var heights: Vec<Option<i64>> = vec_with_cap<Option<i64>>(FLAT_SLOTS)
+        for _ in 0..FLAT_SLOTS
+            heights.push(None)
+        FlatRows {
+            heights: heights,
+            dist: vec_zeroed<f64>(FLAT_SLOTS * rows),
+            rows: rows,
+            horizon: cam.horizon,
+            focal: cam.focal,
+            above: above,
+            below: below,
+        }
+
+    # False when an allocation came up short.
+    pub fn whole(self: @FlatRows) -> bool
+        self.heights.len == FLAT_SLOTS and self.dist.len == FLAT_SLOTS * self.rows
+
+    # The distance at each row to a flat at height `z`: to a ceiling on the
+    # rows above the horizon, to a floor on the rows under it.
+    fn at_height(self: @&FlatRows, z: i64) -> [f64]
+        let slot: i64 = ((z *% HEIGHT_HASH) >> FLAT_SLOT_SHIFT) & (FLAT_SLOTS - 1)
+        let base: i64 = slot * self.rows
+        let held: bool = match self.heights.get(slot)
+            Some(h) => h == z
+            None => false
+        if not held
+            self.fill(base, z)
+            self.heights.set(slot, Some(z))
+        span_from_vec<f64>(@self.dist).slice(base, base + self.rows)
+
+    fn fill(self: @&FlatRows, base: i64, z: i64)
+        let zf: f64 = z as f64
+        for y in 0..self.rows
+            let row: f64 = (y as f64) - self.horizon
+            var dist: f64 = 0.0
+            if row < 0.0
+                dist = (zf - EYE_Z) * self.focal / (0.0 - row)
+            else if row > 0.0
+                dist = (EYE_Z - zf) * self.focal / row
+            self.dist.set(base + y, dist)
+
+    # The rows of `y0` to `y1` that can show `surface`.
+    fn side(self: @FlatRows, surface: Surface, y0: i64, y1: i64) -> Rows
+        match surface
+            Ceiling => Rows { start: y0, stop: clamp_hi(y1, self.above) }
+            Floor => Rows { start: clamp_lo(y0, self.below), stop: y1 }
+
+fn isqrt(n: i64) -> i64
+    if n <= 0
+        return 0
+    var x: i64 = n
+    var y: i64 = (x + 1) / 2
+    while y < x
+        x = y
+        y = (x + n / x) / 2
+    x
+
+# The view row of height `z` seen `dist` away; 0 nearer than NEAREST.
+pub fn proj_y(z: i64, cam: @Cam, dist: f64) -> i64
+    if dist <= NEAREST or cam.focal <= 0.0
+        return 0
+    let y: f64 = cam.horizon - ((z as f64) - EYE_Z) * cam.focal / dist
+    y as i64
+
+# The texture column `u` of the way along the line from (`x1`, `y1`) to
+# (`x2`, `y2`), in map units.
+pub fn along_of(u: f64, x1: i64, y1: i64, x2: i64, y2: i64) -> i64
+    let sx: i64 = x2 - x1
+    let sy: i64 = y2 - y1
+    let len: i64 = isqrt(sx * sx + sy * sy)
+    floor_i(u * (len as f64))
+
+# `world`'s picture `image_i` as a sprite on the RGBA view `color`, `width`
+# by `height`: `fwd` ahead of the eye and `right` of it, hidden in each
+# column where `solid` holds a nearer wall.
+pub fn paint_sprite(world: @World, image_i: i64, cam: @Cam, color: [u8], width: i64, height: i64,
+                    solid: [f64], fwd: f64, right: f64)
+    let tex: Texture = match texture_of(world, image_i)
+        Some(t) => t
+        None => return
+    let screen: f64 = (cam.half as f64) + right / fwd * (cam.half as f64)
+    let sw: f64 = (tex.width as f64) * cam.focal / fwd
+    let y_top: i64 = proj_y(tex.height, cam, fwd)
+    let y_bot: i64 = proj_y(0, cam, fwd)
+    let x0: i64 = floor_i(screen - sw / 2.0)
+    let x1: i64 = floor_i(screen + sw / 2.0)
+    let span_h: i64 = y_bot - y_top
+    let rows_start: i64 = clamp_lo(y_top, 0)
+    let rows_stop: i64 = clamp_hi(y_bot, height)
+    var sx: i64 = clamp_lo(x0, 0)
+    let stop: i64 = clamp_hi(x1, width)
+    while sx < stop and sx < solid.len
+        if fwd < solid[sx]
+            var u: i64 = 0
+            if sw > 0.0
+                u = floor_i(((sx as f64) - (screen - sw / 2.0)) / sw * (tex.width as f64))
+            let tx: i64 = tex.wrap(u, tex.width)
+            for sy in rows_start..rows_stop
+                var v: i64 = 0
+                if span_h > 0
+                    v = (sy - y_top) * tex.height / span_h
+                let index: i64 = tex.index_at(tx, tex.wrap(v, tex.height))
+                if index != TRANSPARENT
+                    tex.put(color, (sy * width + sx) * 4, index)
+        sx += 1
