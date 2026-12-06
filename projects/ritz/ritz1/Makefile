@@ -91,6 +91,7 @@ SOURCES = \
 	ownership \
 	text_bridge \
 	emitter_seam \
+	emitter_float \
 	emitter_aggregate \
 	emitter_dispatch \
 	emitter_expr_arith \

@@ -1,0 +1,124 @@
+# ritz1/src/emitter_float.ritz - the float methods on f32/f64 receivers (LANGUAGE_SPEC §7.11)
+#
+# `x.floor()`, `x.ceil()`, `x.round()`, `x.trunc()` and `x.abs()`, lowered as
+# ritz0's _try_emit_float_intrinsic lowers them.  abs is llvm.fabs.  The four
+# roundings are inline, because llvm.floor & co. are libm libcalls on
+# baseline x86-64 and ritz links no libc:
+#
+#   passes = |x| >= 2^52 (2^23 for f32), or NaN: integral already, so `x`
+#   v      = 0 when passes, else |x| for round and x for the others
+#   t      = sitofp(fptosi v): exact, |v| < 2^52
+#   floor  = t > v ? t - 1 : t       ceil = t < v ? t + 1 : t
+#   round  = v - t >= 0.5 ? t + 1 : t                     trunc = t
+#   result = passes ? x : copysign(that, x)
+#
+# copysign gives a zero result the operand's sign; it and fabs lower to bit
+# masks.  The value stays in its `float` / `double` register.
+#
+# emit_expr_method asks try_emit_float_method before it resolves a struct
+# receiver, whose call paths spill the value as an i64, which a float is not.
+
+import ast
+import types           # Rounding, float_rounding_of
+import emitter_core
+import emitter_seam    # emit_expr
+import emitter_call_lower   # emit_float_trunc / emit_float_select, g_float_decl_mask
+
+const FLOAT_DECL_FABS: i64 = 1
+const FLOAT_DECL_COPYSIGN: i64 = 4
+
+# Note that the module calls the intrinsic whose f32 bit is `f32_bit`, at
+# `ft`'s width.
+fn note_float_decl(ft: TypeKind, f32_bit: i64)
+    let bit: i64 = if ft == TypeKind.F32 then f32_bit else f32_bit * 2
+    g_float_decl_mask = g_float_decl_mask | bit
+
+# The intrinsic suffix of float kind `ft`: `f32` or `f64`.
+fn float_intrinsic_suffix(ft: TypeKind) -> StrView
+    if ft == TypeKind.F32 then "f32" else "f64"
+
+# `|x|`: llvm.fabs, a bit mask.
+fn emit_float_fabs(s: *EmitterState, ft: TypeKind, x: i32) -> i32
+    note_float_decl(ft, FLOAT_DECL_FABS)
+    let fty: StrView = float_llvm_name(ft)
+    let r: i32 = next_reg(s)
+    let sfx: StrView = float_intrinsic_suffix(ft)
+    format_into(s, "  %.{r} = call {fty} @llvm.fabs.{sfx}({fty} %.{x})\n")
+    r
+
+# `mag`'s magnitude with `sign`'s sign: llvm.copysign, a bit mask.
+fn emit_float_copysign(s: *EmitterState, ft: TypeKind, mag: i32, sign: i32) -> i32
+    note_float_decl(ft, FLOAT_DECL_COPYSIGN)
+    let fty: StrView = float_llvm_name(ft)
+    let r: i32 = next_reg(s)
+    let sfx: StrView = float_intrinsic_suffix(ft)
+    format_into(s, "  %.{r} = call {fty} @llvm.copysign.{sfx}({fty} %.{mag}, {fty} %.{sign})\n")
+    r
+
+# The magnitude from which every f32 / f64 is an integer: 2^23 / 2^52.
+const F32_INTEGRAL_FROM: StrView = "8388608.0"
+const F64_INTEGRAL_FROM: StrView = "4503599627370496.0"
+
+# `%r = <op> T %a, <k>`: a float op against a constant.
+fn float_op_const(s: *EmitterState, op: StrView, ft: TypeKind, a: i32, k: StrView) -> i32
+    let r: i32 = next_reg(s)
+    let fty: StrView = float_llvm_name(ft)
+    format_into(s, "  %.{r} = {op} {fty} %.{a}, {k}\n")
+    r
+
+# `%r = fcmp <pred> T %a, %b`
+fn float_cmp(s: *EmitterState, pred: StrView, ft: TypeKind, a: i32, b: i32) -> i32
+    let r: i32 = next_reg(s)
+    let fty: StrView = float_llvm_name(ft)
+    format_into(s, "  %.{r} = fcmp {pred} {fty} %.{a}, %.{b}\n")
+    r
+
+# `t` moved one step by `op` (`fadd` / `fsub` 1.0) when `fcmp <pred> t, v`.
+fn float_step_if(s: *EmitterState, pred: StrView, op: StrView, ft: TypeKind, t: i32, v: i32) -> i32
+    let moves: i32 = float_cmp(s, pred, ft, t, v)
+    let stepped: i32 = float_op_const(s, op, ft, t, "1.0")
+    emit_float_select(s, ft, moves, stepped, t)
+
+# `x` rounded to an integer by `mode`, exactly.
+fn emit_float_rounding(s: *EmitterState, mode: Rounding, ft: TypeKind, x: i32) -> i32
+    let fty: StrView = float_llvm_name(ft)
+    let magnitude: i32 = emit_float_fabs(s, ft, x)
+    let limit: StrView = if ft == TypeKind.F32 then F32_INTEGRAL_FROM else F64_INTEGRAL_FROM
+    let passes: i32 = next_reg(s)
+    format_into(s, "  %.{passes} = fcmp uge {fty} %.{magnitude}, {limit}\n")
+    let operand: i32 = if mode == Rounding.Round then magnitude else x
+    # The passing values never reach fptosi, so it is never poison.
+    let v: i32 = next_reg(s)
+    format_into(s, "  %.{v} = select i1 %.{passes}, {fty} 0.0, {fty} %.{operand}\n")
+    let t: i32 = emit_float_trunc(s, ft, v)
+    let rounded: i32 = match mode
+        Rounding.Floor => float_step_if(s, "ogt", "fsub", ft, t, v)
+        Rounding.Ceil => float_step_if(s, "olt", "fadd", ft, t, v)
+        Rounding.Round => emit_round_half_away(s, ft, t, v)
+        Rounding.Trunc => t
+    let signed: i32 = emit_float_copysign(s, ft, rounded, x)
+    emit_float_select(s, ft, passes, x, signed)
+
+# `v` (non-negative, below 2^52) to the nearest integer, a tie up, given its
+# truncation `t`.  `v - t` is exact, so nothing rounds twice.
+fn emit_round_half_away(s: *EmitterState, ft: TypeKind, t: i32, v: i32) -> i32
+    let frac: i32 = next_reg(s)
+    let fty: StrView = float_llvm_name(ft)
+    format_into(s, "  %.{frac} = fsub {fty} %.{v}, %.{t}\n")
+    let away: i32 = next_reg(s)
+    format_into(s, "  %.{away} = fcmp oge {fty} %.{frac}, 0.5\n")
+    let up: i32 = float_op_const(s, "fadd", ft, t, "1.0")
+    emit_float_select(s, ft, away, up, t)
+
+# Lower `recv.<floor|ceil|round|trunc|abs>()` when the receiver is f32/f64.
+# None when it is not, leaving emit_expr_method's paths intact; the receiver
+# is not evaluated in that case.
+pub fn try_emit_float_method(s: *EmitterState, e: *Expr) -> Option<i32>
+    let ft: TypeKind = float_method_result_ty(s, e)
+    if ft == TypeKind.Void
+        return None
+    # Evaluated exactly once, whatever its shape (ident, binary, call, chain).
+    let x: i32 = emit_expr(s, e.left)
+    match float_rounding_of(e.ident)
+        Some(mode) => Some(emit_float_rounding(s, mode, ft, x))
+        None => Some(emit_float_fabs(s, ft, x))     # abs, the one other method

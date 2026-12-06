@@ -3952,6 +3952,44 @@ fn main() -> i32
     0
 ```
 
+### 7.11 Float Methods
+
+An `f32` or `f64` has five built-in methods. Each takes no arguments and
+returns a value of the receiver's type.
+
+| Method | Result |
+|---|---|
+| `x.floor()` | the largest integer not greater than `x` |
+| `x.ceil()` | the smallest integer not less than `x` |
+| `x.round()` | the nearest integer, a tie going away from zero: `2.5` is `3.0`, `-2.5` is `-3.0` |
+| `x.trunc()` | `x` rounded toward zero |
+| `x.abs()` | `x` with its sign bit cleared |
+
+The four roundings are the IEEE 754 operations, exact for every input:
+
+- A result of zero has `x`'s sign: `(-0.4).ceil()`, `(-0.4).round()` and
+  `(-0.0).floor()` are all `-0.0`.
+- NaN and the infinities pass through.
+- A value of magnitude `2^52` or more (`2^23` for an `f32`) is already an
+  integer and is returned unchanged. That includes values outside the `i64`
+  range, such as `2^63` and `1e30`.
+- No step rounds twice: `0.49999999999999994.round()` is `0.0`.
+
+They need no libm: the compiler lowers them inline. ritzlib's
+`math.round` (`floor`, `ceil`, `round`, `trunc` on `f64`) and `math.f32`
+(`floor_f32` ... `trunc_f32`) are these methods under a function's name.
+
+```ritz
+fn main() -> i32
+    let x: f64 = -2.5
+    let y: f32 = 1.75
+    if x.floor() != -3.0 or x.ceil() != -2.0 or x.round() != -3.0 or x.trunc() != -2.0
+        return 1
+    if y.round() != 2.0 or y.trunc() != 1.0 or (-y).abs() != y
+        return 2
+    0
+```
+
 ---
 
 ## 8. Pattern Matching

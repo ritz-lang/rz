@@ -8,12 +8,9 @@ on an `f32` left type_name null and failed with "cannot determine receiver
 type for method call". Before #1369 that same branch silently produced 0.
 
 ritz0 (_try_emit_float_intrinsic) lowers the set inline, never as a libcall
-(ritz links no libc, AGAST #1321):
-
-    abs   -> llvm.fabs.{f32,f64}
-    floor -> t = sitofp(fptosi(x)); t > x ? t - 1 : t
-    ceil  -> t = sitofp(fptosi(x)); t < x ? t + 1 : t
-    round -> trunc(x < 0 ? x - 0.5 : x + 0.5)     (half away from zero)
+(ritz links no libc, AGAST #1321): abs is llvm.fabs, and floor/ceil/round/
+trunc are exact IEEE roundings (LANGUAGE_SPEC §7.11), whose edge cases
+ritz0/test/test_issue_float_round_ieee.ritz runs on every compiler.
 
 The result has the receiver's width, so get_expr_type must report it too:
 `let y = (x + 0.25).ceil()` infers f32, and `x.floor() + 0.5` is f32 math.

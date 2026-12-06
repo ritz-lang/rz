@@ -5281,11 +5281,12 @@ fn main() -> i32
 
 **Module**: `ritzlib.math.f32`
 
-The single-precision helpers layout math needs. Rounding works on the bits, so
-it is exact for every `f32`: NaN and the infinities pass through, a zero keeps
-its sign (`ceil_f32(-0.5)` is `-0.0`), and a value of magnitude 2^23 or more is
-already an integer and comes back unchanged. The compiler's `x.floor()` and
-`x.round()` go through an `i64` and lose both. `min_f32` and `max_f32` are IEEE
+The single-precision helpers layout math needs. The roundings are the float
+methods `x.trunc()`, `x.floor()`, `x.ceil()` and `x.round()`
+([LANGUAGE_SPEC §7.11](LANGUAGE_SPEC.md#711-float-methods)) under a function's
+name, so they are exact for every `f32`: NaN and the infinities pass through, a
+zero keeps its sign (`ceil_f32(-0.5)` is `-0.0`), and a value of magnitude 2^23
+or more is already an integer and comes back unchanged. `min_f32` and `max_f32` are IEEE
 754 `minimumNumber` / `maximumNumber`: one NaN operand is ignored, and `-0.0`
 orders below `+0.0`.
 
@@ -6543,7 +6544,9 @@ fn main() -> i32
 
 `ritzlib.math.round` is the IEEE 754 binary64 core that needs no libc: rounding
 to an integer, the exact remainders, decomposition, spacing, and the composite
-`hypot` / `cbrt` / `fma`. Every result is exact where the operation is exact and
+`hypot` / `cbrt` / `fma`. `trunc`, `floor`, `ceil` and `round` are the float
+methods of [LANGUAGE_SPEC §7.11](LANGUAGE_SPEC.md#711-float-methods) under a
+function's name. Every result is exact where the operation is exact and
 rounds once otherwise; infinities, NaN and signed zeros follow IEEE 754 / C
 Annex F. It imports nothing, so it builds freestanding.
 
