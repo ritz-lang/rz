@@ -28,7 +28,6 @@ import pytest
 
 PKG_DIR = Path(__file__).resolve().parents[1]
 BUILD_PY = PKG_DIR / "build.py"
-TIER1 = PKG_DIR.parent / "harland" / "tier1"
 
 
 @pytest.fixture
@@ -89,7 +88,7 @@ def mini_repo(tmp_path):
     """A clean git tree holding one indium freestanding bin and one hosted bin."""
     pkg = tmp_path / "mini_indium"
     (pkg / "user").mkdir(parents=True)
-    shutil.copy(TIER1 / "src" / "true.ritz", pkg / "user" / "true.ritz")
+    (pkg / "user" / "true.ritz").write_text("pub fn main() -> i32\n    0\n")
     shutil.copy(PKG_DIR / "runtime" / "harland" / "linker_pie.ld", pkg / "user" / "linker_pie.ld")
     (pkg / "src").mkdir()
     (pkg / "src" / "hosted.ritz").write_text("fn main() -> i32\n    0\n")
