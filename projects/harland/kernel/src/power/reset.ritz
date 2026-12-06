@@ -1,0 +1,125 @@
+# Harland - how the machine is reset, in the order the ways are tried
+#
+# The FADT may name a reset register (ACPI 6.5 section 4.8.3.6): writing its
+# value there resets the machine. fadt_reset_register decodes it from the
+# table's bytes; reset_in_order tries it first, then the 8042 keyboard
+# controller's pulse-reset command, then a triple fault, which every x86 CPU
+# answers with a reset. Nothing here touches hardware: power/reboot.ritz
+# does, through ResetHw, and test/test_reset.ritz checks this against a fake.
+
+import ritzlib.option { Option }
+
+# FADT field offsets, ACPI 6.5 table 5.9. The reset value is the last byte
+# a table that has one must hold.
+const FADT_FLAGS_OFF: i64 = 112
+const FADT_RESET_REG_OFF: i64 = 116
+const FADT_RESET_VALUE_OFF: i64 = 128
+const FADT_RESET_REG_SUP: u32 = 0x400      # flags bit 10: RESET_REG is valid
+
+# Generic Address Structure fields, relative to RESET_REG (ACPI 6.5 table
+# 5.1). A reset register is one byte wide at bit 0 (section 4.8.3.6).
+const GAS_SPACE_OFF: i64 = 0
+const GAS_BIT_WIDTH_OFF: i64 = 1
+const GAS_BIT_OFFSET_OFF: i64 = 2
+const GAS_ADDRESS_OFF: i64 = 4
+const RESET_REG_BITS: u8 = 8
+
+# A PCI configuration-space address in a GAS: device in bits 47:32,
+# function in 31:16 and register offset in 15:0, on segment 0, bus 0.
+const PCI_GAS_DEVICE_SHIFT: u64 = 32
+const PCI_GAS_FUNCTION_SHIFT: u64 = 16
+const PCI_GAS_FIELD_MASK: u64 = 0xFFFF
+const PCI_DEVICES: u64 = 32
+const PCI_FUNCTIONS: u64 = 8
+const PCI_CONFIG_BYTES: u64 = 256
+const IO_PORTS: u64 = 0x10000
+
+# The GAS address space IDs a reset register may use.
+enum GasSpace: u8
+    Memory = 0
+    Io = 1
+    PciConfig = 2
+
+# Where the reset value is written.
+pub enum ResetTarget
+    Memory(u64)                 # a physical address
+    Port(u16)
+    PciConfig                   # on segment 0, bus 0
+        device: u8
+        function: u8
+        offset: u8
+
+# The FADT's reset register: write `value` to `target`.
+pub struct ResetRegister
+    target: ResetTarget
+    value: u8
+
+fn byte_at(table: [u8], off: i64) -> u64
+    table[off] as u64
+
+fn u32_at(table: [u8], off: i64) -> u32
+    (byte_at(table, off) | (byte_at(table, off + 1) << 8) | (byte_at(table, off + 2) << 16) |
+        (byte_at(table, off + 3) << 24)) as u32
+
+fn u64_at(table: [u8], off: i64) -> u64
+    (u32_at(table, off) as u64) | ((u32_at(table, off + 4) as u64) << 32)
+
+fn io_target(address: u64) -> Option<ResetTarget>
+    if address >= IO_PORTS
+        return None
+    Some(ResetTarget.Port(address as u16))
+
+fn pci_target(address: u64) -> Option<ResetTarget>
+    let device: u64 = (address >> PCI_GAS_DEVICE_SHIFT) & PCI_GAS_FIELD_MASK
+    let function: u64 = (address >> PCI_GAS_FUNCTION_SHIFT) & PCI_GAS_FIELD_MASK
+    let offset: u64 = address & PCI_GAS_FIELD_MASK
+    if device >= PCI_DEVICES or function >= PCI_FUNCTIONS or offset >= PCI_CONFIG_BYTES
+        return None
+    let slot = ResetTarget.PciConfig {
+        device: device as u8,
+        function: function as u8,
+        offset: offset as u8,
+    }
+    Some(slot)
+
+# The reset register the FADT `table` names, or None when it names none: a
+# table too short to hold one, RESET_REG_SUP clear, a register that is not
+# one byte at bit 0, an address space other than memory, I/O or PCI
+# configuration, or an address that space cannot hold.
+pub fn fadt_reset_register(table: [u8]) -> Option<ResetRegister>
+    if table.len <= FADT_RESET_VALUE_OFF
+        return None
+    if (u32_at(table, FADT_FLAGS_OFF) & FADT_RESET_REG_SUP) == 0
+        return None
+    let reg: i64 = FADT_RESET_REG_OFF
+    if table[reg + GAS_BIT_WIDTH_OFF] != RESET_REG_BITS or table[reg + GAS_BIT_OFFSET_OFF] != 0
+        return None
+    let address: u64 = u64_at(table, reg + GAS_ADDRESS_OFF)
+    if address == 0
+        return None
+    let space: GasSpace = GasSpace.from(table[reg + GAS_SPACE_OFF])?
+    let target: ResetTarget = match space
+        Memory => ResetTarget.Memory(address)
+        Io => io_target(address)?
+        PciConfig => pci_target(address)?
+    Some(ResetRegister { target: target, value: table[FADT_RESET_VALUE_OFF] })
+
+# The ways to reset the machine. Each returns only if the reset has not
+# happened yet: the caller then tries the next.
+pub trait ResetHw
+    # Write the reset register's value to it.
+    fn write_reset_register(self: @&Self, reg: ResetRegister)
+    # Send the 8042 keyboard controller its pulse-reset command.
+    fn pulse_keyboard_controller(self: @&Self)
+    # Fault with no IDT loaded: the double fault faults too, and the CPU
+    # resets.
+    fn triple_fault(self: @&Self)
+
+# Try every way to reset the machine, the FADT's register (when `reg` names
+# one) first and the triple fault last.
+pub fn reset_in_order<H: ResetHw>(hw: @&H, reg: Option<ResetRegister>)
+    match reg
+        Some(r) => hw.write_reset_register(r)
+        None => pass
+    hw.pulse_keyboard_controller()
+    hw.triple_fault()

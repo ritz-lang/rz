@@ -46,8 +46,9 @@ NVME_SCRIPT = "projects/harland/tools/test_nvme_boot.sh"
 # A guest on the serial socket: connects to the -chardev socket path, prints
 # $FAKE_BANNER, then answers each typed line from the JSON map $FAKE_REPLIES
 # (missing: no output) followed by $FAKE_PROMPT. `exit` sends $FAKE_EXIT and
-# exits with $FAKE_EXIT_RC (0 = a guest power-off). Every argv goes to
-# $STUB_LOG.
+# exits with $FAKE_EXIT_RC (0 = a guest power-off); `reboot` sends
+# $FAKE_REBOOT and exits with $FAKE_REBOOT_RC (0 = a reset under
+# -no-reboot). Every argv goes to $STUB_LOG.
 #
 # It is a terminal too (#4254): DEL rubs out a byte (BS SP BS), `cat` is
 # blocked in a cooked read (each line it reads is echoed back) and `spin`
@@ -131,6 +132,10 @@ while True:
         s.sendall(os.environ.get("FAKE_EXIT", "").encode())
         s.close()
         sys.exit(int(os.environ.get("FAKE_EXIT_RC", "0")))
+    if cmd == "reboot":
+        s.sendall(os.environ.get("FAKE_REBOOT", "").encode())
+        s.close()
+        sys.exit(int(os.environ.get("FAKE_REBOOT_RC", "0")))
     if cmd == "cat":
         fg = "cat"
         continue
@@ -275,6 +280,11 @@ EXIT = ("Goodbye!\r\n[init] Shell exited\r\n"
         "[exit] init exited with code 0, powering off\r\n" + KEYS_WIPED)
 # Before #1882 the kernel took rzsh's exit as init's: no "[init] Shell exited".
 EXIT_AS_INIT = "Goodbye!\r\n[exit] init exited with code 0, powering off\r\n" + KEYS_WIPED
+# The kernel takes `reboot`, wipes the keys and only then resets.
+REBOOT_REQUESTED = "[syscall] reboot requested\r\n"
+REBOOT_KEYS_WIPED = "[fde] block keys wiped before reboot: none installed\r\n"
+REBOOT_RESET = "[reboot] resetting through the keyboard controller\r\n"
+REBOOT = REBOOT_REQUESTED + REBOOT_KEYS_WIPED + REBOOT_RESET
 
 
 # --------------------------------------------------------------------------
@@ -410,6 +420,7 @@ def _run(tree, *, replies=None, tty_replies=None, qemu=True,
         "STUB_LOG": str(tree["tmp"] / "stub.log"),
         "FAKE_REPLIES": json.dumps({**(REPLIES if replies is None else replies), **(tty_replies or TTY_REPLIES)}),
         "FAKE_EXIT": EXIT,
+        "FAKE_REBOOT": REBOOT,
         **(env_extra or {}),
     }
     # A session that fails early waits out BOOT_TIMEOUT (5 s) at every later
@@ -440,6 +451,8 @@ def test_a_scripted_session_passes(tree):
     assert "FAIL" not in r.stdout
     transcript = (keep / "shell.log").read_text()
     assert "Welcome to Harland!" in transcript and "Goodbye!" in transcript
+    assert "PASS: `reboot`" in r.stdout
+    assert "block keys wiped before reboot" in (keep / "reboot.log").read_text()
     argv = (tree["tmp"] / "stub.log").read_text()
     assert "baudbase=921600" in argv and "isa-serial" in argv and "-display none" in argv
     assert "rdb" not in argv and "0x2f8" not in argv, "no COM2 unless RDB_PIPE asks"
@@ -555,6 +568,26 @@ def test_poweroff_without_the_key_wipe_fails(tree):
     r = _run(tree, env_extra={"FAKE_EXIT": EXIT[: -len(KEYS_WIPED)]})
     assert r.returncode == 1, r.stdout + r.stderr
     assert "FAIL: `exit`" in r.stdout
+
+
+# Serial tails of a `reboot` that must fail, each with why: one test, not one
+# per case, as the tools suite collects under a cap (test_tools_budget.py).
+BAD_REBOOTS = (
+    ("no key wipe", REBOOT_REQUESTED + REBOOT_RESET),
+    ("wiped after the reset", REBOOT_REQUESTED + REBOOT_RESET + REBOOT_KEYS_WIPED),
+    ("powered off instead", REBOOT_REQUESTED + REBOOT_KEYS_WIPED
+     + "[exit] init exited with code 0, powering off\r\n"),
+    ("refused: rzsh holds no POWER", "rzsh: reboot: Operation not permitted\r\n"),
+)
+
+
+@pytest.mark.integration
+def test_a_reboot_that_does_not_wipe_then_reset_fails(tree):
+    for why, tail in BAD_REBOOTS:
+        r = _run(tree, env_extra={"FAKE_REBOOT": tail})
+        assert r.returncode == 1, why + ": " + r.stdout + r.stderr
+        assert "FAIL: `reboot`" in r.stdout, why
+        assert "PASS: scripted rzsh session" in r.stdout, why + ": the first boot still passes"
 
 
 @pytest.mark.integration

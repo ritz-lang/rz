@@ -1,0 +1,86 @@
+# Harland - restarting the machine
+#
+# machine_reboot wipes the cipher keys, as the ACPI poweroff does, then
+# resets the machine the ways power/reset.ritz orders: the FADT's reset
+# register, the 8042's pulse-reset command, a triple fault. Under QEMU
+# -no-reboot a reset ends the VM.
+
+import klog { klog }
+import io { outb, inb, cpu_pause, disable_interrupts, halt_loop }
+import fs.key_end { MachineEnd, keys_wipe_at_end }
+import arch.x86_64.tsc { delay_us }
+import mm.vmm { vmm_ensure_mapped, vmm_kernel_pml4, vmm_switch_pml4 }
+import drivers.pci { pci_seg_write_config8 }
+import drivers.acpi.tables { acpi_fadt_reset_register }
+import power.reset { ResetRegister, ResetHw, reset_in_order }
+
+# How long a reset way gets to take before the next is tried.
+const RESET_SETTLE_US: u64 = 50000
+
+# The 8042's status and command port, the status bit set while it has not
+# yet taken the last byte written, and its command that pulses the CPU's
+# reset line.
+const I8042_COMMAND: u16 = 0x64
+const I8042_ST_IBF: u8 = 0x02
+const I8042_PULSE_RESET: u8 = 0xFE
+const I8042_READY_POLLS: i32 = 100000
+
+# Where the FADT's PCI reset register is: segment 0, bus 0 (ACPI 6.5
+# section 5.2.3.2).
+const PCI_RESET_SEGMENT: u16 = 0
+const PCI_RESET_BUS: u8 = 0
+
+# An IDTR with no entries: any interrupt through it faults, and so does the
+# double fault that follows, which resets the CPU.
+[[packed]]
+struct NullIdt
+    limit: u16
+    base: u64
+
+# The reset ways on a PC.
+struct PcReset
+
+impl ResetHw for PcReset
+    fn write_reset_register(self: @&PcReset, reg: ResetRegister)
+        klog("[reboot] resetting through the ACPI reset register\n")
+        match reg.target
+            Memory(address) =>
+                if vmm_ensure_mapped(address, 1) != 0
+                    klog("[reboot] the reset register's page cannot be mapped\n")
+                    return
+                volatile_store(address as *u8, reg.value)
+            Port(port) => outb(port, reg.value)
+            PciConfig(device, function, offset) =>
+                pci_seg_write_config8(
+                    PCI_RESET_SEGMENT, PCI_RESET_BUS, device, function, offset, reg.value)
+        delay_us(RESET_SETTLE_US)
+
+    fn pulse_keyboard_controller(self: @&PcReset)
+        klog("[reboot] resetting through the keyboard controller\n")
+        var polls: i32 = 0
+        while (inb(I8042_COMMAND) & I8042_ST_IBF) != 0 and polls < I8042_READY_POLLS
+            cpu_pause()
+            polls += 1
+        outb(I8042_COMMAND, I8042_PULSE_RESET)
+        delay_us(RESET_SETTLE_US)
+
+    fn triple_fault(self: @&PcReset)
+        klog("[reboot] resetting by triple fault\n")
+        var idt = NullIdt { limit: 0, base: 0 }
+        let idtr: u64 = @idt as u64
+        asm x86_64 (in idtr: rax):
+            lidt (%rax)
+            int3
+
+# Wipe the cipher keys, then reset the machine. Does not return: should
+# even the triple fault not reset it, the CPU halts.
+pub fn machine_reboot()
+    keys_wipe_at_end(MachineEnd.Reboot)
+    disable_interrupts()
+    # The kernel's page tables map the FADT and a memory reset register at
+    # their physical addresses; a process's, which a syscall runs on, do not.
+    vmm_switch_pml4(vmm_kernel_pml4())
+    var hw = PcReset {}
+    reset_in_order(@&hw, acpi_fadt_reset_register())
+    klog("[reboot] the machine did not reset, halting\n")
+    halt_loop()

@@ -139,6 +139,7 @@ pub fn main() -> i32
 | `option.ritz` | `ritzlib.option` | `Option<T>`, a value that may be absent |
 | `os/env.ritz` | `ritzlib.os.env` | Environment variable access (Ritz-native) |
 | `os/pid.ritz` | `ritzlib.os.pid` | this process's id, on Linux and Harland |
+| `os/power.ritz` | `ritzlib.os.power` | restart the machine (Harland) |
 | `os/user.ritz` | `ritzlib.os.user` | who this process runs as (AGAST #4959) |
 | `pager.ritz` | `ritzlib.pager` | Send stdout through a pager program (Linux) |
 | `path.ritz` | `ritzlib.path` | lexical path resolution (AGAST #4776) |

@@ -36,6 +36,12 @@
 #                         keys wiped before poweroff", in that order, and
 #                         QEMU exits by itself with status 0.
 #
+# A second boot of the same image types only `reboot` at the first prompt
+# (shell_session.py --reboot): init seeds its POWER capability into the
+# console rzsh, so the kernel takes the request, logs "[fde] block keys
+# wiped before reboot" and then "[reboot] resetting ...", and with
+# -no-reboot QEMU exits by itself with status 0.
+#
 # rzsh is init's child, so its exit wakes init's sys_wait (#1882's
 # per-process table); init's shell mode reports it and returns, and init's own
 # exit is an ACPI power-off (#2755). Before #1882 the kernel took rzsh's exit
@@ -47,7 +53,8 @@
 #                        and the boot come first; TCG: x4)
 #        ACCEL=kvm|tcg   the accelerator (default: KVM where it works, else
 #                        TCG; tools/accel.sh)
-#        KEEP_WORK=DIR   write the serial transcript (shell.log) into DIR
+#        KEEP_WORK=DIR   write the serial transcripts (shell.log, reboot.log)
+#                        into DIR
 #        OVMF_CODE=F     OVMF firmware to use (default: search the usual paths)
 #        SHELL_CMDLINE=S the boot command line (default `-- mode=shell`; an
 #                        empty one boots the Tier-1 suite, which never
@@ -111,9 +118,11 @@ trap 'rm -rf "$WORK"' EXIT
 # The transcript is written straight into KEEP_WORK, not copied there on
 # exit: the gate SIGKILLs a step at its timeout, and no trap runs then.
 SHELL_LOG="$WORK/shell.log"
+REBOOT_LOG="$WORK/reboot.log"
 if [ -n "${KEEP_WORK:-}" ]; then
     mkdir -p "$KEEP_WORK"
     SHELL_LOG="$KEEP_WORK/shell.log"
+    REBOOT_LOG="$KEEP_WORK/reboot.log"
 fi
 mkdir -p "$WORK/bin" "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
@@ -136,26 +145,37 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
 done
 
 # shell_session.py adds the serial port (a unix socket it listens on).
-python3 "$SCRIPT_DIR/shell_session.py" "$SHELL_LOG" "$TIMEOUT" -- \
-    qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G \
-    -display none -no-reboot -monitor none \
-    -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
-    -drive "format=raw,file=fat:rw:$WORK/esp" \
-    -device virtio-blk-pci,drive=initramfs \
-    -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs"
-rc=$?
-[ "$rc" -eq "$EXIT_SETUP" ] && setup_error "QEMU could not be started"
+QEMU=(qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G
+    -display none -no-reboot -monitor none
+    -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}"
+    -drive "format=raw,file=fat:rw:$WORK/esp"
+    -device virtio-blk-pci,drive=initramfs
+    -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs")
 
-if grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$SHELL_LOG" 2>/dev/null; then
-    sed -n '/EXCEPTION/,/CR2/p' "$SHELL_LOG" | head -20
-    echo "FAIL: kernel exception or panic on the serial console"
-    rc=1
-fi
-if [ "$rc" -ne 0 ]; then
-    echo "----- serial tail -----"
-    tail -c 1500 "$SHELL_LOG" 2>/dev/null | tr -d '\r'
-    echo
-    echo "-----------------------"
-fi
+# One boot: shell_session.py with the mode in $1 (empty for the scripted
+# session) and the transcript $2. Prints the serial tail on failure; returns
+# 0 when the boot passed.
+boot() {
+    local mode="$1" log="$2" brc
+    python3 "$SCRIPT_DIR/shell_session.py" $mode "$log" "$TIMEOUT" -- "${QEMU[@]}"
+    brc=$?
+    [ "$brc" -eq "$EXIT_SETUP" ] && setup_error "QEMU could not be started"
+    if grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$log" 2>/dev/null; then
+        sed -n '/EXCEPTION/,/CR2/p' "$log" | head -20
+        echo "FAIL: kernel exception or panic on the serial console"
+        brc=1
+    fi
+    if [ "$brc" -ne 0 ]; then
+        echo "----- serial tail -----"
+        tail -c 1500 "$log" 2>/dev/null | tr -d '\r'
+        echo
+        echo "-----------------------"
+    fi
+    return "$brc"
+}
+
+rc=0
+boot "" "$SHELL_LOG" || rc=1
 [ "$rc" -eq 0 ] && echo "PASS: scripted rzsh session on the serial console"
+boot --reboot "$REBOOT_LOG" || rc=1
 exit "$rc"

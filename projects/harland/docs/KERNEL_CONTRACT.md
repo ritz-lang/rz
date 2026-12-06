@@ -678,7 +678,7 @@ The ELF loader's failures are not errnos: `loader/elf.ritz` returns an
 | 8 | CAP_FILE | Open file |
 | 9 | CAP_SHM | Shared memory |
 | 10 | CAP_SERVICE | Named service |
-| 11 | CAP_POWER | ACPI power-off (AGAST #1888) |
+| 11 | CAP_POWER | ACPI power-off and reboot (AGAST #1888) |
 | 12 | CAP_DISPLAY | Framebuffer mapping (AGAST #1888) |
 | 13 | CAP_CLOCK | Set the wall clock |
 | 14 | CAP_RESOLVER | Ask resolvd (READ), its admin right (WRITE), serve as resolvd (GRANT); object id = profile |
@@ -693,6 +693,7 @@ refused with `-EPERM`; the operation never reaches the subsystem.
 | Syscall | Capability | Right |
 |---------|------------|-------|
 | SYS_ACPI_POWEROFF | CAP_POWER | EXECUTE |
+| SYS_REBOOT | CAP_POWER | EXECUTE |
 | SYS_FB_MAP | CAP_DISPLAY | WRITE |
 | SYS_IPC_SEND | CAP_CHANNEL | SEND |
 | SYS_IPC_RECV | CAP_CHANNEL | RECV |
@@ -716,9 +717,10 @@ GRANT. A spawned child starts with an empty table: the spawn's `SpawnCaps`
 list is seeded first, then the child inherits CHANNEL, NAMESPACE and RESOLVER
 with its parent's rights and object id, never widened (`cap_inherit_ambient`).
 NAMESPACE and RESOLVER stay ambient until a namespace service exists. POWER,
-DISPLAY and INPUT are never inherited: only init can power the machine off,
-map the frame or read the keyboard, and it passes DISPLAY and INPUT to the
-display server by listing them in the spawn. A handle seeded this way needs
+DISPLAY and INPUT are never inherited: only init, and whom it chooses, can
+power off or reboot the machine, map the frame or read the keyboard. It
+passes DISPLAY and INPUT to the display server, and POWER to the console
+shell in shell mode (rzsh's `reboot`), by listing them in the spawn. A handle seeded this way needs
 CAP_RIGHT_GRANT on the caller's entry (`cap_seed`), so a child cannot be
 given authority its parent may not pass on.
 
