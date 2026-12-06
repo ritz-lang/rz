@@ -2156,6 +2156,8 @@ Comparison:
 |--------|-----------|-------------|
 | `s.eq(t)` | `fn(t: StrView) -> bool` | Same length and bytes |
 | `s.cmp(t)` | `fn(t: StrView) -> Ordering` | Bytewise order, bytes unsigned; a prefix sorts first (`ritzlib.cmp`) |
+| `s.eq_ignore_ascii_case(t)` | `fn(t: StrView) -> bool` | Equal with ASCII letters folded to one case; other bytes exact |
+| `s.cmp_natural(t)` | `fn(t: StrView) -> Ordering` | Natural order: digit runs by value (`"img2"` < `"img10"`), other bytes as `cmp`; equal values spelled differently fall back to `cmp` |
 
 Slicing (no allocation):
 

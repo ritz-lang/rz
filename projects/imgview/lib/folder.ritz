@@ -1,0 +1,165 @@
+# folder: the images in the directory of the one opened, in natural order
+# ("img2" before "img10"), and stepping through them. An image is a file
+# whose extension names a decoder in imaging; a name only predicts the
+# format, so a file that does not decode is the loader's to report.
+import ritzlib.cmp { Ordering }
+import ritzlib.errno { Errno }
+import ritzlib.fs { DirIter, dir_open, path_basename, path_dirname, path_extension, path_join }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sort { sort_by }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { DT_DIR }
+
+import imaging.decode { format_for_extension }
+
+# Why a folder does not open.
+pub enum FolderError
+    NotAnImage                  # the opened file's extension names no decoder
+    NotFound                    # the opened image is not in its directory
+    Unreadable(Errno)           # the directory does not list
+    OutOfMemory
+
+# The names in a directory, one at a time. A name need only stay valid
+# until the next call.
+pub trait NameSource
+    fn next_name(self: @&Self) -> Option<StrView>
+
+impl FolderError
+    # What went wrong, for the user.
+    pub fn describe(self: FolderError) -> StrView
+        match self
+            NotAnImage => "not an image this viewer reads"
+            NotFound => "the image is not in its folder"
+            Unreadable(_) => "the folder cannot be read"
+            OutOfMemory => "out of memory listing the folder"
+
+# A name's bytes in a NameList's pool.
+struct NameAt
+    start: i64
+    len: i64
+
+# Names kept as one run of text and a span of it for each.
+struct NameList
+    pool: String                # every name, back to back
+    spans: Vec<NameAt>
+
+impl NameList
+    fn len(self: @NameList) -> i64
+        self.spans.len()
+
+    fn get(self: @NameList, i: i64) -> StrView
+        name_in(self.pool.as_view(), self.spans.get(i))
+
+    # Keep a copy of `name`. OutOfMemory when it does not fit.
+    fn push(self: @&NameList, name: StrView) -> Result<(), FolderError>
+        let at = NameAt { start: self.pool.len(), len: name.len }
+        if not self.pool.push_str(name) or not self.spans.push(at)
+            return Err(FolderError.OutOfMemory)
+        Ok(())
+
+    fn sort_natural(self: @&NameList)
+        sort_by<NameAt, String>(@&self.spans, @&self.pool, by_natural_name)
+
+    fn find(self: @NameList, name: StrView) -> Option<i64>
+        for i in 0..self.len()
+            if self.get(i).eq(name)
+                return Some(i)
+        None
+
+# The images in one directory, and which of them is current. Never empty:
+# the image it was opened at is in it.
+pub struct Folder
+    dir: String
+    names: NameList             # in natural order
+    current: i64
+
+impl Folder
+    # How many images there are.
+    pub fn len(self: @Folder) -> i64
+        self.names.len()
+
+    # Where the current image is in the order, from 0.
+    pub fn position(self: @Folder) -> i64
+        self.current
+
+    # The current image's file name, viewing the folder's own copy.
+    pub fn current_name(self: @Folder) -> StrView
+        self.names.get(self.current)
+
+    # The current image's path: the directory joined with its name.
+    pub fn current_path(self: @Folder) -> String
+        path_join(self.dir.as_view(), self.current_name())
+
+    # Make the next image current; after the last comes the first.
+    pub fn next(self: @&Folder)
+        self.current = (self.current + 1) % self.names.len()
+
+    # Make the previous image current; before the first comes the last.
+    pub fn prev(self: @&Folder)
+        let count: i64 = self.names.len()
+        self.current = (self.current + count - 1) % count
+
+# The images among the names `source` gives for directory `dir`, opened at
+# the one named `current`. NotAnImage when `current` names no decoder;
+# NotFound when the source does not give it; OutOfMemory when the names do
+# not fit.
+pub fn folder_from<N: NameSource>(
+    dir: StrView,
+    source: @&N,
+    current: StrView
+) -> Result<Folder, FolderError>
+    if not is_image_name(current)
+        return Err(FolderError.NotAnImage)
+    var names: NameList = images_in(source)?
+    names.sort_natural()
+    match names.find(current)
+        Some(i) => Ok(Folder { dir: string_from(dir), names: names, current: i })
+        None => Err(FolderError.NotFound)
+
+# The images in the directory of the file at `path`, opened at it.
+# Unreadable when the directory does not list; otherwise as folder_from.
+pub fn folder_open(path: StrView) -> Result<Folder, FolderError>
+    let dir: StrView = path_dirname(path)
+    match dir_open(dir)
+        Ok(listing) =>
+            var source = DirNames { listing: listing }
+            folder_from(dir, @&source, path_basename(path))
+        Err(e) => Err(FolderError.Unreadable(e))
+
+# ----------------------------------------------------------------------
+
+# A directory's names, less its subdirectories.
+struct DirNames
+    listing: DirIter
+
+impl NameSource for DirNames
+    fn next_name(self: @&DirNames) -> Option<StrView>
+        loop
+            match self.listing.next_entry()
+                Some(entry) =>
+                    if entry.kind != DT_DIR
+                        return Some(entry.name)
+                None => return None
+
+# The image names `source` gives, in its order.
+fn images_in<N: NameSource>(source: @&N) -> Result<NameList, FolderError>
+    var names = NameList { pool: string_new(), spans: vec_new<NameAt>() }
+    loop
+        match source.next_name()
+            Some(name) =>
+                if is_image_name(name)
+                    names.push(name)?
+            None => return Ok(names)
+
+fn is_image_name(name: StrView) -> bool
+    format_for_extension(path_extension(name)).is_some()
+
+fn name_in(pool: StrView, at: NameAt) -> StrView
+    pool.slice(at.start, at.start + at.len)
+
+fn by_natural_name(pool: @&String, a: @NameAt, b: @NameAt) -> Ordering
+    let text: StrView = pool.as_view()
+    name_in(text, *a).cmp_natural(name_in(text, *b))

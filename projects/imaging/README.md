@@ -28,7 +28,7 @@ fn show_splash(file: [u8])
 | Module | API |
 |---|---|
 | `imaging.image` | `Image` (`width`, `height`, `bytes()`, `pixel(x, y)`, `set_pixel`, `is_opaque`, `Image.blank(w, h)`), `Rgba`, `ImageError` (`describe()`), `check_dimensions`, `MAX_DIMENSION`, `MAX_PIXELS` |
-| `imaging.decode` | `decode_image(bytes)` picks the decoder by signature; `sniff_format(bytes) -> Option<ImageFormat>` |
+| `imaging.decode` | `decode_image(bytes)` picks the decoder by signature; `sniff_format(bytes) -> Option<ImageFormat>`; `format_for_extension(ext) -> Option<ImageFormat>` for a file name |
 | `imaging.png_decode` | `png_decode(bytes) -> Result<Image, ImageError>` |
 | `imaging.png_encode` | `png_encode(@image) -> Result<Vec<u8>, ImageError>` |
 | `imaging.jpeg_decode` | `jpeg_decode(bytes) -> Result<Image, ImageError>`, `is_jpeg(bytes)` |

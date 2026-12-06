@@ -1,0 +1,242 @@
+# view: one image in a viewport. Where it sits, how large, which way up;
+# and, for the painter, which source pixels show and where they go.
+#
+# The displayed image is the source after its Orientation, scaled by the
+# zoom and placed with its top-left at `origin` in viewport pixels. An image
+# larger than the viewport along an axis always covers it there; a smaller
+# one is centred.
+import ritzlib.math.round { ceil, floor, round }
+
+import imgview.geometry { Point, Rect, Size }
+import imgview.orientation { Orientation }
+
+# The smallest and largest zoom: 1/32 and 32 displayed pixels per source pixel.
+pub const MIN_ZOOM: f64 = 0.03125
+pub const MAX_ZOOM: f64 = 32.0
+
+const ZOOM_STEP: f64 = 1.25
+const ACTUAL_SIZE: f64 = 1.0
+
+# How little of a source pixel may show before visible_rect counts it:
+# enough to absorb rounding in the division by the zoom.
+const PARTIAL_PIXEL: f64 = 0.000001
+
+# What sets the zoom.
+enum Sizing
+    Fit                         # the largest zoom up to 1:1 that shows all of it
+    Chosen                      # the user's zoom, kept until they fit again
+
+# An image in a viewport.
+pub struct View
+    image: Size                 # the source, in its own pixels; empty before one shows
+    viewport: Size
+    orientation: Orientation
+    sizing: Sizing
+    scale: f64                  # displayed pixels per source pixel
+    origin: Point               # the displayed image's top-left, in viewport pixels
+
+impl View
+    # A viewport of `viewport` pixels with no image in it yet.
+    pub fn new(viewport: Size) -> View
+        View {
+            image: Size { w: 0, h: 0 },
+            viewport: viewport,
+            orientation: Orientation.upright(),
+            sizing: Sizing.Fit,
+            scale: ACTUAL_SIZE,
+            origin: Point { x: 0.0, y: 0.0 }
+        }
+
+    # Show an image of `image` pixels, upright and fitted.
+    pub fn show(self: @&View, image: Size)
+        self.image = image
+        self.orientation = Orientation.upright()
+        self.fit()
+
+    # Displayed pixels per source pixel.
+    pub fn zoom(self: @View) -> f64
+        self.scale
+
+    # The viewport is now `viewport` pixels. A fitted image is fitted
+    # again; a chosen zoom is kept.
+    pub fn resize(self: @&View, viewport: Size)
+        self.viewport = viewport
+        match self.sizing
+            Fit => self.fit()
+            Chosen => self.keep_in_view()
+
+    # The largest zoom, no more than 1:1, at which the whole image shows,
+    # centred; and keep fitting it until the zoom is chosen.
+    pub fn fit(self: @&View)
+        self.sizing = Sizing.Fit
+        self.scale = self.fit_scale()
+        let middle = Point { x: (self.image.w as f64) / 2.0, y: (self.image.h as f64) / 2.0 }
+        self.place(middle, self.centre())
+
+    # One source pixel to one viewport pixel, about the viewport's centre.
+    pub fn actual_size(self: @&View)
+        self.zoom_about(ACTUAL_SIZE, self.centre())
+
+    # One step closer, about the viewport's centre.
+    pub fn zoom_in(self: @&View)
+        self.zoom_in_at(self.centre())
+
+    # One step further, about the viewport's centre.
+    pub fn zoom_out(self: @&View)
+        self.zoom_out_at(self.centre())
+
+    # One step closer, keeping the source point under `at` (a viewport
+    # point, such as the cursor) where it is.
+    pub fn zoom_in_at(self: @&View, at: Point)
+        self.zoom_about(self.scale * ZOOM_STEP, at)
+
+    # One step further, keeping the source point under `at` where it is.
+    pub fn zoom_out_at(self: @&View, at: Point)
+        self.zoom_about(self.scale / ZOOM_STEP, at)
+
+    # Move the image by `by` viewport pixels, as far as it may go.
+    pub fn pan(self: @&View, by: Point)
+        self.origin = Point { x: self.origin.x + by.x, y: self.origin.y + by.y }
+        self.keep_in_view()
+
+    # Turn what is displayed a quarter clockwise about the viewport's centre.
+    pub fn rotate_cw(self: @&View)
+        self.reorient(self.orientation.rotated_cw())
+
+    # Turn what is displayed a quarter anticlockwise.
+    pub fn rotate_ccw(self: @&View)
+        self.reorient(self.orientation.rotated_ccw())
+
+    # Mirror what is displayed left to right.
+    pub fn flip_horizontal(self: @&View)
+        self.reorient(self.orientation.flipped_horizontal())
+
+    # Mirror what is displayed top to bottom.
+    pub fn flip_vertical(self: @&View)
+        self.reorient(self.orientation.flipped_vertical())
+
+    # The source point displayed at viewport point `at` (outside the image
+    # when `at` is off it): what the cursor points at.
+    pub fn to_image(self: @View, at: Point) -> Point
+        let shown = Point {
+            x: (at.x - self.origin.x) / self.scale,
+            y: (at.y - self.origin.y) / self.scale
+        }
+        self.orientation.to_source(shown, self.image)
+
+    # The source pixels any part of which shows in the viewport; empty when
+    # none does or there is no image.
+    pub fn visible_rect(self: @View) -> Rect
+        if self.image.is_empty() or self.viewport.is_empty()
+            return Rect.empty()
+        let shown: Size = self.displayed()
+        let width: f64 = (shown.w as f64) * self.scale
+        let height: f64 = (shown.h as f64) * self.scale
+        let left: f64 = larger(self.origin.x, 0.0)
+        let top: f64 = larger(self.origin.y, 0.0)
+        let right: f64 = smaller(self.origin.x + width, self.viewport.w as f64)
+        let bottom: f64 = smaller(self.origin.y + height, self.viewport.h as f64)
+        if right <= left or bottom <= top
+            return Rect.empty()
+        let a: Point = self.to_image(Point { x: left, y: top })
+        let b: Point = self.to_image(Point { x: right, y: bottom })
+        let x0: i64 = clamp_i64(floor(smaller(a.x, b.x) + PARTIAL_PIXEL) as i64, 0, self.image.w)
+        let y0: i64 = clamp_i64(floor(smaller(a.y, b.y) + PARTIAL_PIXEL) as i64, 0, self.image.h)
+        let x1: i64 = clamp_i64(ceil(larger(a.x, b.x) - PARTIAL_PIXEL) as i64, 0, self.image.w)
+        let y1: i64 = clamp_i64(ceil(larger(a.y, b.y) - PARTIAL_PIXEL) as i64, 0, self.image.h)
+        Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+
+    # Where the painter draws visible_rect, turned by the orientation, in
+    # viewport pixels. Whole source pixels are drawn, so it may run past the
+    # viewport's edge by less than one of them: the painter clips.
+    pub fn dest_rect(self: @View) -> Rect
+        let source: Rect = self.visible_rect()
+        if source.w == 0 or source.h == 0
+            return Rect.empty()
+        let a: Point = self.to_viewport(Point { x: source.x as f64, y: source.y as f64 })
+        let b: Point = self.to_viewport(Point {
+            x: (source.x + source.w) as f64,
+            y: (source.y + source.h) as f64
+        })
+        let x0: i64 = round(smaller(a.x, b.x)) as i64
+        let y0: i64 = round(smaller(a.y, b.y)) as i64
+        let x1: i64 = round(larger(a.x, b.x)) as i64
+        let y1: i64 = round(larger(a.y, b.y)) as i64
+        Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+
+    # ------------------------------------------------------------------
+
+    # The image's size as displayed, before the zoom.
+    fn displayed(self: @View) -> Size
+        self.orientation.apply_size(self.image)
+
+    fn centre(self: @View) -> Point
+        Point { x: (self.viewport.w as f64) / 2.0, y: (self.viewport.h as f64) / 2.0 }
+
+    # The viewport point source point `p` is displayed at.
+    fn to_viewport(self: @View, p: Point) -> Point
+        let shown: Point = self.orientation.to_display(p, self.image)
+        Point { x: self.origin.x + shown.x * self.scale, y: self.origin.y + shown.y * self.scale }
+
+    fn fit_scale(self: @View) -> f64
+        let shown: Size = self.displayed()
+        if shown.is_empty()
+            return ACTUAL_SIZE
+        let across: f64 = (self.viewport.w as f64) / (shown.w as f64)
+        let down: f64 = (self.viewport.h as f64) / (shown.h as f64)
+        clamp_zoom(smaller(smaller(across, down), ACTUAL_SIZE))
+
+    # Zoom to `scale`, within the limits, with the source point under `at`
+    # staying there.
+    fn zoom_about(self: @&View, scale: f64, at: Point)
+        let fixed: Point = self.to_image(at)
+        self.sizing = Sizing.Chosen
+        self.scale = clamp_zoom(scale)
+        self.place(fixed, at)
+
+    # Show `o` with the source point at the viewport's centre staying there.
+    fn reorient(self: @&View, o: Orientation)
+        let middle: Point = self.centre()
+        let fixed: Point = self.to_image(middle)
+        self.orientation = o
+        match self.sizing
+            Fit => self.fit()
+            Chosen => self.place(fixed, middle)
+
+    # Move the image so source point `p` shows at viewport point `at`, as
+    # far as it may go.
+    fn place(self: @&View, p: Point, at: Point)
+        let shown: Point = self.orientation.to_display(p, self.image)
+        self.origin = Point { x: at.x - shown.x * self.scale, y: at.y - shown.y * self.scale }
+        self.keep_in_view()
+
+    fn keep_in_view(self: @&View)
+        let shown: Size = self.displayed()
+        self.origin = Point {
+            x: clamp_axis(self.origin.x, (shown.w as f64) * self.scale, self.viewport.w as f64),
+            y: clamp_axis(self.origin.y, (shown.h as f64) * self.scale, self.viewport.h as f64)
+        }
+
+# Where an image `extent` long starts along a viewport axis `span` long,
+# given that it would start at `start`: centred when it fits, else covering
+# the axis.
+fn clamp_axis(start: f64, extent: f64, span: f64) -> f64
+    if extent <= span
+        return (span - extent) / 2.0
+    larger(smaller(start, 0.0), span - extent)
+
+fn clamp_zoom(scale: f64) -> f64
+    larger(smaller(scale, MAX_ZOOM), MIN_ZOOM)
+
+fn clamp_i64(n: i64, lo: i64, hi: i64) -> i64
+    if n < lo
+        return lo
+    if n > hi
+        return hi
+    n
+
+fn smaller(a: f64, b: f64) -> f64
+    if a < b then a else b
+
+fn larger(a: f64, b: f64) -> f64
+    if a > b then a else b
