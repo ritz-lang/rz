@@ -389,6 +389,9 @@ class Decision:
     skip: bool
     # lines[0] is the verdict; the rest say why, one changed path each.
     lines: list[str] = field(default_factory=list)
+    # The changed paths that may reach the step; empty when none was judged
+    # (no base, a git error, an empty diff).
+    reach: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -718,7 +721,8 @@ def _verdict(step: Step, sha: str, changes, sc: Scope, listing) -> Decision:
         s, p = reach[0]
         more = f" (and {len(reach) - 1} more)" if len(reach) > 1 else ""
         head = f"running {name}: {p} ({s}) may reach it{more} (base {sha[:7]})"
-        return Decision(False, [head, *(f"  may reach it: {p} ({s})" for s, p in reach)])
+        return Decision(False, [head, *(f"  may reach it: {p} ({s})" for s, p in reach)],
+                        [p for _, p in reach])
     head = (f"SKIPPED {name}: no change under {inputs_summary(sc.named, step)} "
             f"(base {sha[:7]})")
     return Decision(True, [head, *(f"  cannot reach it: {p} ({s}): {w}" for s, p, w in why)])

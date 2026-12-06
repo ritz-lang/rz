@@ -454,3 +454,19 @@ def test_rz_iterate_briefing_asks_for_smoke_before_gate():
     plan = (REPO_ROOT / ".claude" / "skills" / "rz-iterate" / "smoke-plan.sh").read_text()
     assert 'smoke)            echo "make -C projects/ritz smoke"' in plan
     assert re.search(r"^ORDER=\(smoke ", plan, re.M)
+
+
+@pytest.mark.unit
+def test_smoke_plan_tests_a_package_under_the_gates_sweep_compiler():
+    """AGAST #5907: a room's `pkg:<p>` builds and tests the package under
+    the compiler the gate sweeps every package's tests with (`./rz test
+    --all --compiler <c>`), so a room cannot pass smoke on a compiler the
+    gate no longer uses and then fail the gate."""
+    sweeps = {m.group(1) for s in ci_local.load_steps()
+              for m in [re.search(r"\./rz test --all --compiler (\S+)", s.run)] if m}
+    assert len(sweeps) == 1, sweeps
+    plan = (REPO_ROOT / ".claude" / "skills" / "rz-iterate" / "smoke-plan.sh").read_text()
+    pkg = next(line for line in plan.splitlines() if line.lstrip().startswith("echo \"rc=0; kf()"))
+    compilers = set(re.findall(r"--compiler (\w+)", pkg))
+    assert compilers == sweeps, (compilers, sweeps)
+    assert f"./rz test $p --compiler {sweeps.pop()}" in pkg

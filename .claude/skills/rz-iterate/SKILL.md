@@ -1016,7 +1016,12 @@ one to train 1.
    `EMPTY`, `BAD`) and one `TRAIN <k> base=<12> tip=<12> n=<cars>
    gate=<needed|not-needed>` line per train. Past 8 cars it starts the next
    train on the last one's tail by itself (10 cars: `TRAIN 1 ... n=8`, then
-   `TRAIN 2 base=<train 1's tip> ... n=2`). A car whose branch sits on an
+   `TRAIN 2 base=<train 1's tip> ... n=2`). A car that moves ritz1's build
+   closure (`projects/ritz/tools/compiler_closure.py`, AGAST #5903) rides
+   a compiler train: `build` boards the other cars first and starts a new
+   train for the compiler cars, its line ending ` compiler`, so one compiler
+   car does not make the rest of the queue pay for the compiler gate. A
+   car whose branch sits on an
    unlanded train commit (step 7's bounce) boards: `KEPT` when its parent
    is the tail it lands on (its room's check ran on that tree), `APPLIED` when
    it sits on the same patches at other SHAs; `BAD ... not in the train`

@@ -71,15 +71,15 @@
 #                                        the *_abi trees, tools, build.py and
 #                                        ritz.toml, so every harland path)
 #   projects/<pkg>/**                    ritz1-bootstrap pkg:<pkg>  (./rz
-#                                        build and ./rz test under
-#                                        ritz1_bootstrap, #5656), plus
+#                                        build and ./rz test under ritz1,
+#                                        the gate's sweep, #5656), plus
 #                                        pkg:<pkg>/<sub> for a nested
 #                                        package (its own ritz.toml, not in
 #                                        rz.toml's [workspace.exclude]);
 #     in a diff that also touches the    parity:<pkg> instead (./rz build
-#     language (ritz0/, ritz1/,          under ritz0, ritz1_bootstrap and
-#     grammars/, runtime/, ritzlib/      ritz1, then ./rz test under ritz1
-#     under projects/ritz)               and ritz1_bootstrap, #4917)
+#     language (moves ritz1's build      under ritz0, ritz1_bootstrap and
+#     closure: tools/compiler_closure.py ritz1, then ./rz test under ritz1
+#     the gate's rule, #5903)            and ritz1_bootstrap, #4917)
 #     but a top-level package that       ritz1-bootstrap entry:<pkg>  (`make
 #     [workspace.exclude] names          -C projects/<pkg> test`, its
 #                                        dedicated entry: buddhafinger is
@@ -201,19 +201,20 @@ cmd_of() {
         # An excluded top-level package's own gate (#4813): pkg:'s and
         # parity:'s sweeps are the ones its exclusion keeps it out of.
         entry:*)          echo "make -C projects/${1#entry:} test" ;;
-        # The package under ritz1_bootstrap: its build, then its tests, both
-        # in full (#5656: ritz0 and ritz1 are at parity, so a diff that does
-        # not touch the language needs no ritz0 build).  A known-failures/
-        # `build` entry naming ritz1_bootstrap excuses both, as `rz build
-        # --all` does; a `parity` entry excuses the tests, as `rz test --all
-        # --compiler ritz1_bootstrap` does.  The plan's ritz1-bootstrap built
-        # the compiler first.
+        # The package under ritz1, the compiler the gate tests every package
+        # with (`rz test --all --compiler ritz1`): its build, then its tests,
+        # both in full (#5656: ritz0 and ritz1 are at parity, so a diff that
+        # does not touch the language needs no ritz0 build).  A
+        # known-failures/ `build` entry naming ritz1 excuses both, as `rz
+        # build --all` does; a `parity` entry excuses the tests, as the
+        # gate's sweep does.  The plan's ritz1-bootstrap built the compiler
+        # first.
         pkg:*)            local p="${1#pkg:}"
-                          echo "rc=0; kf() { python3 projects/ritz/tools/known_failures.py list --gate \$1 --compiler ritz1_bootstrap | cut -f1 | grep -qxF '$p'; }; if kf build; then echo \"$p: build under ritz1_bootstrap excused by known-failures/\"; exit 0; fi; ./rz build $p --compiler ritz1_bootstrap || rc=1; if kf parity; then echo \"$p: tests under ritz1_bootstrap excused by known-failures/\"; else ./rz test $p --compiler ritz1_bootstrap || rc=1; fi; exit \$rc" ;;
+                          echo "rc=0; kf() { python3 projects/ritz/tools/known_failures.py list --gate \$1 --compiler ritz1 | cut -f1 | grep -qxF '$p'; }; if kf build; then echo \"$p: build under ritz1 excused by known-failures/\"; exit 0; fi; ./rz build $p --compiler ritz1 || rc=1; if kf parity; then echo \"$p: tests under ritz1 excused by known-failures/\"; else ./rz test $p --compiler ritz1 || rc=1; fi; exit \$rc" ;;
         # A language diff's package (see plan_targets): built under every
         # compiler the gate builds it with, all three in full (#4777: #4739's
         # package built under ritz0 and only ritz1 refused it), then tested
-        # under ritz1 and ritz1_bootstrap, the gate's two sweeps (#4917).
+        # under ritz1, the gate's sweep, and ritz1_bootstrap (#4917).
         # Excused per compiler as pkg: is.
         parity:*)         local p="${1#parity:}"
                           echo "rc=0; for c in ritz0 ritz1_bootstrap ritz1; do if python3 projects/ritz/tools/known_failures.py list --gate build --compiler \$c | cut -f1 | grep -qxF '$p'; then echo \"$p: build under \$c excused by known-failures/\"; else ./rz build $p --compiler \$c || rc=1; fi; done; ./rz test $p || rc=1; if { python3 projects/ritz/tools/known_failures.py list --gate build --compiler ritz1_bootstrap; python3 projects/ritz/tools/known_failures.py list --gate parity --compiler ritz1_bootstrap; } | cut -f1 | grep -qxF '$p'; then echo \"$p: tests under ritz1_bootstrap excused by known-failures/\"; else ./rz test $p --compiler ritz1_bootstrap || rc=1; fi; exit \$rc" ;;
@@ -320,10 +321,26 @@ targets_of() {
     esac
 }
 
-# The language: the compilers, their grammars and runtime, and ritzlib.  A
-# diff that touches it plans parity:<pkg> where any other plans pkg:<pkg>
-# (#5656), an extended regex over `git diff --name-only`.
-LANGUAGE='^projects/ritz/(ritz0|ritz1|grammars|runtime|ritzlib)/'
+# The language: a diff that moves ritz1's build closure (the compilers,
+# their grammar and runtime, the ritzlib modules ritz1 imports) plans
+# parity:<pkg> where any other plans pkg:<pkg> (#5656).  The rule is the
+# gate's own, tools/compiler_closure.py (#5903), run from this script's
+# tree against $ROOT so a scratch repo is judged by today's rule; a missing
+# tool or any failure counts as a change.
+CLOSURE="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)/projects/ritz/tools/compiler_closure.py"
+
+# touches_language <range...>: whether the range moves the compiler closure.
+# The range's near end is the base (X^! -> X^, A..B -> A, A B -> A) and
+# $TIP its far end (plan_targets).
+touches_language() {
+    local base="$1"
+    case "$base" in
+        *^!) base="${base%^!}^" ;;
+        *..*) base="${base%%..*}"; base="${base:-HEAD}" ;;
+    esac
+    [[ -f "$CLOSURE" ]] || return 0
+    ! python3 "$CLOSURE" --repo "$ROOT" --tip "$TIP" "$base" >/dev/null 2>&1
+}
 
 # The fixed order targets run and are quoted in: the ritz0-only targets,
 # cheap and broad first, then ritz1-bootstrap, then every target that runs
@@ -385,9 +402,9 @@ plan_targets() {
         esac
     done
     # A diff that touches the language builds its packages under all three
-    # compilers (parity:); any other diff under ritz1_bootstrap alone
+    # compilers (parity:); any other diff under ritz1 alone
     # (pkg:, #5656).
-    if grep -qE "$LANGUAGE" <<<"$files"; then
+    if touches_language "$@"; then
         for t in "${!want[@]}"; do
             [[ "$t" == pkg:* ]] || continue
             unset 'want[$t]'; want[parity:${t#pkg:}]=1
