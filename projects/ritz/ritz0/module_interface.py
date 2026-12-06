@@ -121,10 +121,22 @@ def symbol_file_key(path: str) -> str:
     one's object to the other, and a package's prebuilt archive defines the
     symbols an importer's generic instances call.  A file outside both keeps
     its absolute path, and the store adds it to the key
-    (build_pipeline._cas_key).  ritz1's diag_symbol_file_key computes the
-    same key.
+    (build_pipeline._cas_key), unless a RITZ_PATH entry holds it: then the
+    path below that entry (cas.search_entry_key), so ritzlib installed at
+    two roots, the Harland image's `/share` and the host's copy of the image,
+    agrees.  ritz1's diag_symbol_file_key computes the same key.
     """
-    return cas.file_anchor(os.path.realpath(path))[1]
+    real = os.path.realpath(path)
+    kind, key = cas.file_anchor(real)
+    if kind is None:
+        return search_path_key(real) or key
+    return key
+
+
+def search_path_key(real: str) -> Optional[str]:
+    """The resolved path `real` below the RITZ_PATH entry holding it
+    (cas.search_entry_key), else None."""
+    return cas.search_entry_key(real, os.environ.get("RITZ_PATH", "").split(":"))
 
 
 def enabled() -> bool:

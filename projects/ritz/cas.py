@@ -251,6 +251,31 @@ def file_anchor(real: str) -> tuple:
     return hit
 
 
+def search_entry_key(real: str, entries) -> Optional[str]:
+    """The part of the resolved path `real` below the longest import
+    search-path entry that holds it (`ritzlib/cstr.ritz` below `/share`),
+    else None.  Each entry is taken resolved; `/` names no install and
+    holds nothing, nor does an empty entry.
+
+    The fallback of a private fn's file key for a file outside every
+    package and checkout (ritz0 symbol_file_key, ritz1 diag_symbol_file_key:
+    the same rule), so ritzlib installed at the Harland image's `/share` and
+    at the host's `<image root>/share` names its private fns and its
+    `DIFile` alike (AGAST #5803).  Not a store identity: such a file keeps
+    its absolute path in the store's key (build_pipeline._cas_key).
+    """
+    best = None
+    for entry in entries:
+        if not entry:
+            continue
+        root = os.path.realpath(entry)
+        if root == "/" or (best is not None and len(root) <= len(best)):
+            continue
+        if real.startswith(root + "/") and len(real) > len(root) + 1:
+            best = root
+    return None if best is None else real[len(best) + 1:]
+
+
 def module_identity(path: Path, repo_root: Optional[Path] = None) -> str:
     """Worktree-independent name of a module.
 

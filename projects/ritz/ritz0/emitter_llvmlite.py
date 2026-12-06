@@ -672,11 +672,17 @@ def debug_source_dir(path: str) -> str | None:
     copy of a package are the same bytes: `rz install --verify` compares them
     (AGAST #4865) and a reproducible build compares two checkouts (AGAST
     #5187).  A debugger maps a package's path with `set substitute-path
-    pkg/<name> <install dir>`.  None outside a checkout or package: the
+    pkg/<name> <install dir>`.  Outside both, the directory below the
+    RITZ_PATH entry holding the file (`ritzlib` below `/share`, AGAST
+    #5803), "." for a file directly in it.  None outside all three: the
     caller keeps the absolute directory.
     """
-    kind, key = module_interface.cas.file_anchor(os.path.realpath(path))
-    return os.path.dirname(key) if kind in ("pkg", "git") else None
+    real = os.path.realpath(path)
+    kind, key = module_interface.cas.file_anchor(real)
+    if kind in ("pkg", "git"):
+        return os.path.dirname(key)
+    below = module_interface.search_path_key(real)
+    return None if below is None else (os.path.dirname(below) or ".")
 
 
 class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
