@@ -1,0 +1,228 @@
+# lib/bmp_decode.ritz - BMP bytes to an RGBA8 Image.
+#
+# Reads the headers (bmp_header), the palette, and the pixel data: 1, 4 and
+# 8-bit palette indexes, 16 and 32-bit pixels under bit-field masks, 24-bit
+# BGR, and RLE8 and RLE4 streams with their end-of-line, end-of-bitmap and
+# delta escapes. Rows may be stored bottom first or top first; each stored
+# row is padded to four bytes.
+#
+# A palette colour is opaque. Alpha comes only from a V4 or V5 header's alpha
+# mask; the spare byte of a 32-bit BI_RGB pixel is ignored. A pixel an RLE
+# stream skips is left transparent black.
+
+import ritzlib.endian { endian_read_u16_le, endian_read_u32_le }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+
+import bmp_header { BmpHeader, Storage, parse_bmp_header }
+import image { Image, ImageError, RGBA_BYTES, Rgba }
+
+const OPAQUE: u8 = 255
+const BITS_PER_BYTE: i64 = 8
+const BGR_BYTES: i64 = 3
+const U16_BYTES: i64 = 2
+const NIBBLE_BITS: u8 = 4
+const LOW_NIBBLE: u8 = 0x0F
+
+# RLE escapes: a zero count followed by one of these.
+const RLE_END_OF_LINE: u8 = 0
+const RLE_END_OF_BITMAP: u8 = 1
+const RLE_DELTA: u8 = 2
+
+# What a byte of an RLE stream holds.
+enum RleIndexes
+    OnePerByte                  # RLE8
+    TwoPerByte                  # RLE4: the high nibble first
+
+
+# Decode the BMP in `bytes` to RGBA8. The image owns its pixels; `bytes` is
+# only borrowed.
+#
+# Errors: whatever parse_bmp_header returns for the headers; Truncated when
+# the rows or the RLE stream end early; BadPalette for an index past the
+# palette; BadImageData for an RLE run or delta that leaves the image.
+pub fn bmp_decode(bytes: [u8]) -> Result<Image, ImageError>
+    let header: BmpHeader = parse_bmp_header(bytes)?
+    let palette: Vec<Rgba> = read_palette(bytes, @header)?
+    let data: [u8] = bytes[header.pixels_at..bytes.len]
+    match header.storage
+        Storage.Rows => decode_rows(@header, @palette, data)
+        Storage.Rle8 => decode_rle(@header, @palette, data, RleIndexes.OnePerByte)
+        Storage.Rle4 => decode_rle(@header, @palette, data, RleIndexes.TwoPerByte)
+
+
+# The palette's colours, each opaque; its fourth byte, if any, is ignored.
+fn read_palette(bytes: [u8], header: @BmpHeader) -> Result<Vec<Rgba>, ImageError>
+    var palette: Vec<Rgba> = vec_new<Rgba>()
+    for i in 0..header.palette_len
+        let at: i64 = header.palette_at + i * header.palette_entry
+        if not palette.push(Rgba { r: bytes[at + 2], g: bytes[at + 1], b: bytes[at], a: OPAQUE })
+            return Err(ImageError.OutOfMemory)
+    Ok(palette)
+
+
+# Uncompressed rows: indexes, 16 or 32-bit masked pixels, or 24-bit BGR.
+fn decode_rows(header: @BmpHeader, palette: @Vec<Rgba>, data: [u8]) -> Result<Image, ImageError>
+    let stride: i64 = header.row_bytes()
+    if header.height > data.len / stride
+        return Err(ImageError.Truncated)
+    var img: Image = Image.blank(header.width, header.height)?
+    for r in 0..header.height
+        let y: i64 = if header.top_down then r else header.height - 1 - r
+        let row: [u8] = data[(r * stride)..((r + 1) * stride)]
+        let dest: [u8] = img.row_mut(y)
+        for x in 0..header.width
+            put(dest, x, pixel_of(header, palette, row, x)?)
+    Ok(img)
+
+
+# Pixel `x` of a stored row as RGBA. BadPalette for an index past the palette.
+fn pixel_of(header: @BmpHeader, palette: @Vec<Rgba>, row: [u8], x: i64) -> Result<Rgba, ImageError>
+    let bits: i64 = header.bits_per_pixel
+    if header.is_paletted()
+        return colour(palette, index_at(row, x, bits))
+    let size: i64 = bits / BITS_PER_BYTE
+    if size == BGR_BYTES
+        let at: i64 = x * BGR_BYTES
+        return Ok(Rgba { r: row[at + 2], g: row[at + 1], b: row[at], a: OPAQUE })
+    let v: i64 = if size == U16_BYTES then read_u16(row, x * size) else read_u32(row, x * size)
+    Ok(Rgba {
+        r: header.masks.red.channel(v, 0),
+        g: header.masks.green.channel(v, 0),
+        b: header.masks.blue.channel(v, 0),
+        a: header.masks.alpha.channel(v, OPAQUE),
+    })
+
+
+fn read_u16(row: [u8], at: i64) -> i64
+    endian_read_u16_le(row, at) as i64
+
+
+fn read_u32(row: [u8], at: i64) -> i64
+    endian_read_u32_le(row, at) as i64
+
+
+# The `x`th index of `bits` bits in a row, the most significant bits first.
+fn index_at(row: [u8], x: i64, bits: i64) -> i64
+    if bits == BITS_PER_BYTE
+        return row[x] as i64
+    let bit: i64 = x * bits
+    let byte: i64 = row[bit / BITS_PER_BYTE] as i64
+    (byte >> (BITS_PER_BYTE - bits - bit % BITS_PER_BYTE)) & ((1 << bits) - 1)
+
+
+fn colour(palette: @Vec<Rgba>, index: i64) -> Result<Rgba, ImageError>
+    if index >= palette.len()
+        return Err(ImageError.BadPalette)
+    Ok(palette[index])
+
+
+fn put(dest: [u8], x: i64, p: Rgba)
+    let at: i64 = x * RGBA_BYTES
+    dest[at] = p.r
+    dest[at + 1] = p.g
+    dest[at + 2] = p.b
+    dest[at + 3] = p.a
+
+
+# Where the next RLE pixel goes: column `x` of stored line `line`, counted
+# from the bottom of the image.
+struct RleCursor
+    x: i64
+    line: i64
+
+
+# An RLE8 or RLE4 stream, bottom line first. Each pair of bytes is a count
+# and a value (a run of the value's index, or of RLE4's two alternating
+# nibbles) or, with a zero count, an escape: end of line, end of bitmap,
+# a delta right and up, or an absolute run of 3..255 indexes padded to a
+# 16-bit boundary. The stream must end with end of bitmap.
+fn decode_rle(
+    header: @BmpHeader,
+    palette: @Vec<Rgba>,
+    data: [u8],
+    indexes: RleIndexes,
+) -> Result<Image, ImageError>
+    var img: Image = Image.blank(header.width, header.height)?
+    var at: RleCursor = RleCursor { x: 0, line: 0 }
+    var pos: i64 = 0
+    loop
+        if data.len - pos < 2
+            return Err(ImageError.Truncated)
+        let count: i64 = data[pos] as i64
+        let value: u8 = data[pos + 1]
+        pos += 2
+        if count > 0
+            check_run(header, @at, count)?
+            for k in 0..count
+                put_index(@&img, palette, @at, k, run_index(indexes, value, k))?
+            at.x += count
+        else if value == RLE_END_OF_LINE
+            at.x = 0
+            at.line += 1
+        else if value == RLE_END_OF_BITMAP
+            return Ok(img)
+        else if value == RLE_DELTA
+            if data.len - pos < 2
+                return Err(ImageError.Truncated)
+            let dx: i64 = data[pos] as i64
+            let dy: i64 = data[pos + 1] as i64
+            pos += 2
+            if dx > header.width - at.x or dy > header.height - at.line
+                return Err(ImageError.BadImageData)
+            at.x += dx
+            at.line += dy
+        else
+            let n: i64 = value as i64
+            let len: i64 = absolute_len(indexes, n)
+            if len > data.len - pos
+                return Err(ImageError.Truncated)
+            check_run(header, @at, n)?
+            let run: [u8] = data[pos..(pos + len)]
+            for k in 0..n
+                put_index(@&img, palette, @at, k, absolute_index(indexes, run, k))?
+            at.x += n
+            pos += len + len % 2
+
+
+# BadImageData unless `count` pixels fit on the cursor's line of the image.
+fn check_run(header: @BmpHeader, at: @RleCursor, count: i64) -> Result<(), ImageError>
+    if at.line >= header.height or count > header.width - at.x
+        return Err(ImageError.BadImageData)
+    Ok(())
+
+
+# Stores palette colour `index` `k` pixels right of the cursor, which
+# check_run has placed inside the image. BadPalette for an index past it.
+fn put_index(
+    img: @&Image,
+    palette: @Vec<Rgba>,
+    at: @RleCursor,
+    k: i64,
+    index: i64,
+) -> Result<(), ImageError>
+    let p: Rgba = colour(palette, index)?
+    if not img.set_pixel(at.x + k, img.height - 1 - at.line, p)
+        return Err(ImageError.BadImageData)
+    Ok(())
+
+
+# Index `k` of a run of `value`: RLE4 alternates its high and low nibbles.
+fn run_index(indexes: RleIndexes, value: u8, k: i64) -> i64
+    match indexes
+        RleIndexes.OnePerByte => value as i64
+        RleIndexes.TwoPerByte =>
+            if k % 2 == 0 then (value >> NIBBLE_BITS) as i64 else (value & LOW_NIBBLE) as i64
+
+
+# Bytes an absolute run of `n` indexes takes, before its padding.
+fn absolute_len(indexes: RleIndexes, n: i64) -> i64
+    match indexes
+        RleIndexes.OnePerByte => n
+        RleIndexes.TwoPerByte => (n + 1) / 2
+
+
+fn absolute_index(indexes: RleIndexes, run: [u8], k: i64) -> i64
+    match indexes
+        RleIndexes.OnePerByte => run[k] as i64
+        RleIndexes.TwoPerByte => run_index(indexes, run[k / 2], k)
