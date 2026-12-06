@@ -29,6 +29,8 @@ import shlex
 
 import pytest
 
+from case_table import assert_rows
+
 TOOLS = pathlib.Path(__file__).resolve().parent
 REPO = TOOLS.parents[2]
 
@@ -208,9 +210,9 @@ def package_build(argv: list[str], workspace: pathlib.Path,
     Flagged: `make` in a workspace package's directory (its `-C`, or the
     call's `cwd=`; not the compiler's own, not a dry run); `rz`/`build.py`
     `build|test` with `--all`, or with a compiled compiler
-    (ritz1_bootstrap/ritz1).  A ritz0 `rz test <pkg>` is allowed: it is the
-    Python compiler, cheap, and test_nested_packages.py runs one to pin
-    #1383's path addressing.
+    (ritz1_bootstrap/ritz1), which is `rz`'s default when it names none.  A
+    ritz0 build (`rz ... --compiler ritz0`, or build.py's default) is
+    allowed: the Python compiler is cheap.
     """
     found = _program(argv)
     if found is None:
@@ -231,6 +233,8 @@ def package_build(argv: list[str], workspace: pathlib.Path,
     if "--all" in args:
         return f"{program} {subcommand} --all builds the whole workspace"
     compiler = _compiler(args)
+    if compiler is None and program == "rz":
+        return f"rz {subcommand} with rz's default compiler (ritz1) builds a package"
     if compiler and compiler.startswith("ritz1"):
         return f"{program} {subcommand} --compiler {compiler} builds a package"
     return None
@@ -325,35 +329,35 @@ def test_the_compilers_own_package_is_not_flagged(workspace):
 
 
 @pytest.mark.unit
-def test_a_compiled_compiler_rz_test_is_flagged(workspace):
-    assert package_build(
-        ["/ws/rz", "test", "buddhafinger", "--compiler", "ritz1"],
-        workspace) == "rz test --compiler ritz1 builds a package"
-    assert package_build(
-        ["/ws/rz", "build", "ritz-lsp", "--compiler=ritz1_bootstrap"], workspace)
+def test_rz_and_build_py_verdicts(workspace):
+    """A compiled compiler, `--all`, or `rz` naming no compiler (its default
+    is ritz1, AGAST #5069) is a package build; a ritz0 one is cheap and is
+    not.  The tool need not be argv[0]: the build.py tests spawn
+    `[sys.executable, "build.py", ...]`."""
+    def verdict(argv, want):
+        """`want` is the reason, True for any reason, or None for no build."""
+        got = package_build(argv, workspace)
+        if want is True:
+            assert got, argv
+        else:
+            assert got == want, got
 
-
-@pytest.mark.unit
-def test_a_ritz0_rz_test_is_not_flagged(workspace):
-    # test_nested_packages.py runs this to pin #1383's path addressing; the
-    # Python compiler is cheap and it is not the compiler-rebuild class.
-    assert package_build(
-        ["/ws/rz", "test", "projects/ritzunit/inventory"], workspace) is None
-
-
-@pytest.mark.unit
-def test_a_workspace_wide_build_is_flagged(workspace):
-    assert package_build(["/ws/rz", "build", "--all"], workspace)
-    assert package_build(["/ws/rz", "test", "--all"], workspace)
-
-
-@pytest.mark.unit
-def test_the_tool_need_not_be_argv_zero(workspace):
-    # `[sys.executable, "build.py", ...]` is how the build.py tests spawn it.
-    assert package_build(["/usr/bin/python3", "build.py", "test", "--all"],
-                         workspace)
-    assert package_build(["env", "/ws/rz", "test", "buddhafinger",
-                          "--compiler", "ritz1"], workspace)
+    assert_rows(verdict, [
+        ("ritz1", (["/ws/rz", "test", "buddhafinger", "--compiler", "ritz1"],
+                   "rz test --compiler ritz1 builds a package")),
+        ("ritz1_bootstrap", (["/ws/rz", "build", "ritz-lsp", "--compiler=ritz1_bootstrap"],
+                             True)),
+        ("rz default build", (["./rz", "build", "goliath"],
+                              "rz build with rz's default compiler (ritz1) builds a package")),
+        ("rz default test", (["/ws/rz", "test", "buddhafinger"], True)),
+        ("rz ritz0", (["/ws/rz", "test", "projects/ritzunit/inventory",
+                       "--compiler", "ritz0"], None)),
+        ("build.py default", (["/usr/bin/python3", "build.py", "test", "examples/x"], None)),
+        ("rz build --all", (["/ws/rz", "build", "--all"], True)),
+        ("rz test --all", (["/ws/rz", "test", "--all"], True)),
+        ("build.py not argv0", (["/usr/bin/python3", "build.py", "test", "--all"], True)),
+        ("env rz", (["env", "/ws/rz", "test", "buddhafinger", "--compiler", "ritz1"], True)),
+    ])
 
 
 @pytest.mark.unit
