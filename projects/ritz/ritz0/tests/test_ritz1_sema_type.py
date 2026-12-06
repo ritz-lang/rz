@@ -406,6 +406,50 @@ def test_a_mut_self_match_and_an_element_method_agree(request, tmp_path, compile
     assert summary.group(6) == "0", f"{compiler}: bool-kind gaps\n{out}"
 
 
+# A specialised generic method's float return: `v.get(i)` on a Vec<f32> or
+# Vec<f64> calls `Vec$f32_get` for a `float` / `double`.  The emitter's typer
+# must resolve the method as the call does, through its specialisation, or it
+# reads the i64 default where Sema reads the float.
+FLOAT_GET = """\
+import ritzlib.gvec
+
+fn sum32(v: @Vec<f32>) -> f32
+    v.get(0) + v.get(1)
+
+fn sum64(v: @Vec<f64>) -> f64
+    v.get(0) + v.get(1)
+
+[[test]]
+fn float_get() -> i32
+    var v: Vec<f32> = vec_new<f32>()
+    v.push(1.5)
+    v.push(2.5)
+    var w: Vec<f64> = vec_new<f64>()
+    w.push(1.5)
+    w.push(2.5)
+    let x: f32 = v.get(0)
+    let y: f64 = w.get(1)
+    assert sum32(@v) + x == 5.5, "f32 elements"
+    assert sum64(@w) + y == 6.5, "f64 elements"
+    0
+"""
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_vec_float_get_agrees(request, tmp_path, compiler, monkeypatch):
+    request.getfixturevalue("ritz1_bin")
+    monkeypatch.setenv("RITZ1_SEMA_PROBE", "1")
+    monkeypatch.setenv("RITZ_CACHE_DIR", str(tmp_path / "cache"))
+    comp, ll, _ = _compile(compiler, tmp_path, "float_get", FLOAT_GET)
+    out = comp.stdout + comp.stderr
+    assert comp.returncode == 0 and ll.exists(), f"{compiler} refused it:\n{out}"
+    bad = [ln for ln in out.splitlines()
+           if ln.startswith("sema-probe: mismatch") or ln.startswith("slot at ")]
+    assert not bad, f"{compiler}: Sema and the emitter disagree:\n" + "\n".join(bad)
+    summary = SUMMARY.search(out)
+    assert summary and summary.group(2) == "0", f"{compiler}: no clean probe summary:\n{out}"
+
+
 # AGAST #4428: the emitter's array views ported onto Sema -- the element
 # record (array_elem_pointee_kind), nd_index_shape, ptr_levels_of and
 # addr_of_elem_levels.  The rows that pinned them in
