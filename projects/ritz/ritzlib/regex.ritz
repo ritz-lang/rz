@@ -33,7 +33,9 @@
 #   Vim (Vim's default 'magic')   \( \) \| \+ \? \=    ( ) | + ? are literal
 #   Extended (POSIX ERE)          ( ) | + ?            \( \) \| \+ \? literal
 #
-# Both have:
+# and a third, Gnu, described at the end.
+#
+# Vim and Extended have:
 #   .               any code point
 #   [abc] [^a-z]    a class; `]` first and `-` first or last are literal;
 #                   [:alnum:] [:alpha:] [:blank:] [:digit:] [:lower:]
@@ -60,6 +62,23 @@
 # `~`, back-references, groups past the ninth reporting what they matched
 # (they only group), and folding the case of non-ASCII letters or of the
 # \l \u classes. A `\{` is a literal `{`.
+#
+# Gnu is what GNU's re_compile_pattern reads by default (RE_SYNTAX_EMACS,
+# the syntax of `tac -r`), matched as its re_search matches it:
+#   \( \) \|        group, alternation; ( ) | are literal
+#   * + ?           repeats; with nothing before them they are literal, and
+#                   after a repeat they repeat it (`a+?` is `\(a+\)?`)
+#   .               any code point but a newline
+#   ^ $             the start and end of a line, at a branch's ends only
+#   \` \'           the start and end of the text
+#   \< \> \b \B     word start, word end, either, neither
+#   \w \W \s \S     [0-9A-Za-z_], whitespace, and their complements
+#   [...]           a list: a backslash is itself, there are no [:name:]
+#                   classes, and a reversed range is empty
+# A backslash before any other character makes it literal (`\t` is `t`).
+# An unclosed `[` and a trailing `\` are errors, and every error has GNU's
+# message. A match is POSIX's leftmost-longest: the leftmost start, and from
+# it the longest match; its groups are those of the first path to it.
 
 import ritzlib.gvec
 import ritzlib.option
@@ -82,6 +101,7 @@ pub const REGEX_MAX_GROUPS: i64 = 9
 pub enum RegexSyntax
     Vim             # Vim's 'magic': \( \) \| \+ \? \= are operators
     Extended        # POSIX ERE: ( ) | + ? are operators
+    Gnu             # GNU's re_compile_pattern: \( \) \| + ? are operators
 
 # Whether letters match in their own case only, or in either (ASCII).
 pub enum RegexCase
@@ -124,6 +144,8 @@ pub enum RegexErrorKind
     NestedQuest         # ? straight after a repeat
     ReverseRange        # [z-a]
     TooDeep             # groups nested more than REGEX_MAX_DEPTH deep
+    UnmatchedBracket    # a `[` with no `]` (Gnu only)
+    TrailingBackslash   # a `\` ending the pattern (Gnu only)
 
 pub struct RegexError
     kind: RegexErrorKind
@@ -131,8 +153,26 @@ pub struct RegexError
     syntax: RegexSyntax
 
 impl RegexError
-    # Vim's message for the error, spelled in the pattern's dialect.
+    # The error's message: GNU's for RegexSyntax.Gnu, else Vim's, spelled in
+    # the pattern's dialect.
     pub fn message(self: @RegexError) -> StrView
+        match self.syntax
+            RegexSyntax.Gnu => self.gnu_message()
+            RegexSyntax.Vim | RegexSyntax.Extended => self.vim_message()
+
+    # glibc's regerror text.
+    fn gnu_message(self: @RegexError) -> StrView
+        match self.kind
+            UnmatchedOpen => "Unmatched ( or \\("
+            UnmatchedClose => "Unmatched ) or \\)"
+            UnmatchedBracket => "Unmatched [, [^, [:, [., or [="
+            TrailingBackslash => "Trailing backslash"
+            ReverseRange => "Invalid range end"
+            TooDeep => "Regular expression too big"
+            PlusFollowsNothing | QuestFollowsNothing => "Invalid preceding regular expression"
+            NestedStar | NestedPlus | NestedQuest => "Invalid preceding regular expression"
+
+    fn vim_message(self: @RegexError) -> StrView
         let vim = self.syntax == RegexSyntax.Vim
         match self.kind
             UnmatchedOpen => if vim then "E54: Unmatched \\(" else "E54: Unmatched ("
@@ -144,13 +184,19 @@ impl RegexError
             NestedQuest => if vim then "E62: Nested \\?" else "E62: Nested ?"
             ReverseRange => "E944: Reverse range in character class"
             TooDeep => "E339: Pattern too long"
+            UnmatchedBracket => "E769: Missing ] after ["
+            TrailingBackslash => "E10: \\ should be followed by /, ? or &"
 
 # A zero-width test of the position.
 enum RegexLook
-    TextStart       # ^
-    TextEnd         # $
+    TextStart       # ^, or Gnu's \`
+    TextEnd         # $, or Gnu's \'
+    LineStart       # Gnu's ^: the text's start or after a newline
+    LineEnd         # Gnu's $: the text's end or before a newline
     WordStart       # \<
     WordEnd         # \>
+    WordEdge        # Gnu's \b
+    NotWordEdge     # Gnu's \B
 
 # One VM instruction. Jumps are relative to the instruction's own index, so
 # a piece of program means the same wherever it sits: the compiler inserts
@@ -187,6 +233,7 @@ pub struct Regex
     ranges: Vec<RegexRange>
     lead: Option<u8>    # an ASCII byte every match starts with
     anchored: bool      # every match starts at offset 0
+    longest: bool       # leftmost-longest (Gnu), not leftmost-first
     groups: i64         # the groups captures_from reports (at most REGEX_MAX_GROUPS)
 
 # =============================================================================
@@ -269,8 +316,7 @@ enum RegexTok
     Caret
     Dollar
     Bracket
-    WordStart
-    WordEnd
+    Look            # \< \> and Gnu's \b \B \` \': `look` is which
     Short           # \d \s \w ...: `cp` is the letter
     Lit             # a literal code point: `cp`
 
@@ -284,12 +330,21 @@ struct RegexToken
     tok: RegexTok
     len: i64
     cp: u32
+    look: RegexLook     # RegexTok.Look's test
 
 fn regex_token(tok: RegexTok, len: i64) -> RegexToken
-    RegexToken { tok: tok, len: len, cp: 0 }
+    RegexToken { tok: tok, len: len, cp: 0, look: RegexLook.TextStart }
 
 fn regex_literal(cp: u32, len: i64) -> RegexToken
-    RegexToken { tok: RegexTok.Lit, len: len, cp: cp }
+    RegexToken { tok: RegexTok.Lit, len: len, cp: cp, look: RegexLook.TextStart }
+
+# The escape for the zero-width test `look`.
+fn regex_look(look: RegexLook) -> RegexToken
+    RegexToken { tok: RegexTok.Look, len: 2, cp: 0, look: look }
+
+# The escape for the class letter `e` (\d \w ...).
+fn regex_shorthand(e: u8) -> RegexToken
+    RegexToken { tok: RegexTok.Short, len: 2, cp: e as u32, look: RegexLook.TextStart }
 
 struct RegexCompiler
     src: [u8]
@@ -326,7 +381,11 @@ pub fn regex_compile_with(pattern: StrView, syntax: RegexSyntax, case: RegexCase
         RegexInst.Assert(look) => look == RegexLook.TextStart
         _ => false
     let groups = if c.groups > REGEX_MAX_GROUPS then REGEX_MAX_GROUPS else c.groups
-    Ok(Regex { prog: c.prog, classes: c.classes, ranges: c.ranges, lead: lead, anchored: anchored, groups: groups })
+    let longest = syntax == RegexSyntax.Gnu
+    Ok(Regex {
+        prog: c.prog, classes: c.classes, ranges: c.ranges, lead: lead, anchored: anchored,
+        longest: longest, groups: groups
+    })
 
 fn regex_is_save(inst: RegexInst) -> bool
     match inst
@@ -352,7 +411,11 @@ impl RegexCompiler
     # The operator `b` is in this dialect, written after a backslash
     # (`escaped`) or not; None where it is a literal. `\=` is Vim's `\?`.
     fn dialect_op(self: @RegexCompiler, b: u8, escaped: bool) -> Option<RegexTok>
-        if escaped != (self.syntax == RegexSyntax.Vim)
+        let wants_backslash: bool = match self.syntax
+            RegexSyntax.Vim => true
+            RegexSyntax.Extended => false
+            RegexSyntax.Gnu => b == '|' or b == '(' or b == ')'
+        if escaped != wants_backslash or (b == '=' and self.syntax == RegexSyntax.Gnu)
             return None
         match b
             '|' => Some(RegexTok.Alt)
@@ -366,14 +429,31 @@ impl RegexCompiler
     # The token a backslash and `e` make; None for a character the
     # backslash just makes literal.
     fn escape(self: @RegexCompiler, e: u8) -> Option<RegexToken>
+        if self.syntax == RegexSyntax.Gnu
+            return self.gnu_escape(e)
         match e
-            '<' => Some(regex_token(RegexTok.WordStart, 2))
-            '>' => Some(regex_token(RegexTok.WordEnd, 2))
-            'd' | 'D' | 's' | 'S' | 'w' | 'W' | 'a' | 'A' | 'l' | 'L' | 'u' | 'U' | 'x' | 'X' | 'h' | 'H' => Some(RegexToken { tok: RegexTok.Short, len: 2, cp: e as u32 })
+            '<' => Some(regex_look(RegexLook.WordStart))
+            '>' => Some(regex_look(RegexLook.WordEnd))
+            'd' | 'D' | 's' | 'S' | 'w' | 'W' | 'a' | 'A' => Some(regex_shorthand(e))
+            'l' | 'L' | 'u' | 'U' | 'x' | 'X' | 'h' | 'H' => Some(regex_shorthand(e))
             't' => Some(regex_literal(0x09, 2))
             'e' => Some(regex_literal(0x1B, 2))
             'r' => Some(regex_literal(0x0D, 2))
             'n' => Some(regex_literal(0x0A, 2))
+            _ => match self.dialect_op(e, true)
+                Some(t) => Some(regex_token(t, 2))
+                None => None
+
+    # escape() in GNU's syntax: its anchors and classes, and its operators.
+    fn gnu_escape(self: @RegexCompiler, e: u8) -> Option<RegexToken>
+        match e
+            '<' => Some(regex_look(RegexLook.WordStart))
+            '>' => Some(regex_look(RegexLook.WordEnd))
+            'b' => Some(regex_look(RegexLook.WordEdge))
+            'B' => Some(regex_look(RegexLook.NotWordEdge))
+            '`' => Some(regex_look(RegexLook.TextStart))
+            '\'' => Some(regex_look(RegexLook.TextEnd))
+            'w' | 'W' | 's' | 'S' => Some(regex_shorthand(e))
             _ => match self.dialect_op(e, true)
                 Some(t) => Some(regex_token(t, 2))
                 None => None
@@ -428,7 +508,7 @@ impl RegexCompiler
         var start = self.prog.len()
         self.branch()?
         while self.peek().tok == RegexTok.Alt
-            self.pos += 1 + (if self.syntax == RegexSyntax.Vim then 1 else 0)
+            self.pos += self.peek().len
             self.insert(start, RegexInst.Split(1, self.prog.len() - start + 2))
             exits.push(self.prog.len())
             self.prog.push(RegexInst.Jmp(0))
@@ -457,22 +537,28 @@ impl RegexCompiler
                         self.pos += 1
                     else
                         self.repeat(atom, RegexRepeat.Star, t.len)?
-                        atom = -1
+                        atom = self.after_repeat(atom)
                 RegexTok.Plus =>
                     if atom < 0
-                        return Err(self.error(RegexErrorKind.PlusFollowsNothing))
-                    self.repeat(atom, RegexRepeat.Plus, t.len)?
-                    atom = -1
+                        if self.syntax != RegexSyntax.Gnu
+                            return Err(self.error(RegexErrorKind.PlusFollowsNothing))
+                        atom = self.literal_operator('+')
+                    else
+                        self.repeat(atom, RegexRepeat.Plus, t.len)?
+                        atom = self.after_repeat(atom)
                 RegexTok.Quest =>
                     if atom < 0
-                        return Err(self.error(RegexErrorKind.QuestFollowsNothing))
-                    self.repeat(atom, RegexRepeat.Quest, t.len)?
-                    atom = -1
+                        if self.syntax != RegexSyntax.Gnu
+                            return Err(self.error(RegexErrorKind.QuestFollowsNothing))
+                        atom = self.literal_operator('?')
+                    else
+                        self.repeat(atom, RegexRepeat.Quest, t.len)?
+                        atom = self.after_repeat(atom)
                 RegexTok.Caret =>
                     let at_start = self.prog.len() == branch_start
                     self.pos += 1
                     if at_start or self.syntax == RegexSyntax.Extended
-                        self.prog.push(RegexInst.Assert(RegexLook.TextStart))
+                        self.prog.push(RegexInst.Assert(self.line_look(RegexLook.TextStart)))
                         atom = -1
                     else
                         atom = self.prog.len()
@@ -482,18 +568,14 @@ impl RegexCompiler
                     let next = self.peek().tok
                     let at_end = next == RegexTok.End or next == RegexTok.Alt or next == RegexTok.Close
                     if at_end or self.syntax == RegexSyntax.Extended
-                        self.prog.push(RegexInst.Assert(RegexLook.TextEnd))
+                        self.prog.push(RegexInst.Assert(self.line_look(RegexLook.TextEnd)))
                         atom = -1
                     else
                         atom = self.prog.len()
                         self.prog.push(RegexInst.Char('$' as u32))
-                RegexTok.WordStart =>
+                RegexTok.Look =>
                     self.pos += t.len
-                    self.prog.push(RegexInst.Assert(RegexLook.WordStart))
-                    atom = -1
-                RegexTok.WordEnd =>
-                    self.pos += t.len
-                    self.prog.push(RegexInst.Assert(RegexLook.WordEnd))
+                    self.prog.push(RegexInst.Assert(t.look))
                     atom = -1
                 RegexTok.Open =>
                     let open_at = self.pos
@@ -520,7 +602,7 @@ impl RegexCompiler
                 RegexTok.Dot =>
                     self.pos += 1
                     atom = self.prog.len()
-                    self.prog.push(RegexInst.Any)
+                    self.dot()
                 RegexTok.Bracket =>
                     atom = self.prog.len()
                     self.bracket()?
@@ -530,12 +612,44 @@ impl RegexCompiler
                     let k = self.shorthand(t.cp as u8)
                     self.prog.push(RegexInst.Class(k))
                 RegexTok.Lit =>
+                    if self.syntax == RegexSyntax.Gnu and t.cp == ('\\' as u32) and t.len == 1
+                        # A backslash is one byte only when nothing follows it.
+                        return Err(self.error(RegexErrorKind.TrailingBackslash))
                     self.pos += t.len
                     atom = self.prog.len()
                     self.literal(t.cp)
 
+    # Where the piece a repeat may apply to starts, just after a repeat over
+    # the atom at `atom`: in Gnu, the repeat itself; else none, and a second
+    # repeat is an error, as in Vim.
+    fn after_repeat(self: @RegexCompiler, atom: i64) -> i64
+        if self.syntax == RegexSyntax.Gnu then atom else -1
+
+    # The operator `op` as a literal, an atom: where its code starts.
+    fn literal_operator(self: @&RegexCompiler, op: u8) -> i64
+        self.pos += 1
+        let at = self.prog.len()
+        self.prog.push(RegexInst.Char(op as u32))
+        at
+
+    # The look `^` or `$` makes: Gnu's hold at each line's ends.
+    fn line_look(self: @RegexCompiler, text: RegexLook) -> RegexLook
+        if self.syntax != RegexSyntax.Gnu
+            return text
+        if text == RegexLook.TextStart then RegexLook.LineStart else RegexLook.LineEnd
+
+    # `.`: any code point, but in Gnu not a newline.
+    fn dot(self: @&RegexCompiler)
+        if self.syntax != RegexSyntax.Gnu
+            self.prog.push(RegexInst.Any)
+            return
+        let first = self.ranges.len()
+        self.add_range(0x0A, 0x0A)
+        let k = self.close_class(first, true)
+        self.prog.push(RegexInst.Class(k))
+
     # The repeat `t` over the atom whose code starts at `atom`; a second
-    # repeat straight after it is an error, as in Vim.
+    # repeat straight after it is an error but in Gnu, as in Vim.
     fn repeat(self: @&RegexCompiler, atom: i64, r: RegexRepeat, len: i64) -> Result<i64, RegexError>
         self.pos += len
         let n = self.prog.len() - atom
@@ -550,6 +664,8 @@ impl RegexCompiler
             RegexRepeat.Quest =>
                 # Split(body, out); body
                 self.insert(atom, RegexInst.Split(1, n + 1))
+        if self.syntax == RegexSyntax.Gnu
+            return Ok(self.prog.len())
         match self.peek().tok
             RegexTok.Star => Err(self.error(RegexErrorKind.NestedStar))
             RegexTok.Plus => Err(self.error(RegexErrorKind.NestedPlus))
@@ -621,6 +737,10 @@ impl RegexCompiler
     fn shorthand(self: @&RegexCompiler, letter: u8) -> i64
         let first = self.ranges.len()
         let lower = if letter >= 'A' and letter <= 'Z' then letter + 32 else letter
+        if self.syntax == RegexSyntax.Gnu and lower == 's'
+            # GNU's \s is every whitespace byte, a newline too.
+            self.add_named("space")
+            return self.close_class(first, letter != lower)
         for sh in REGEX_SHORTHANDS
             if sh.letter == lower
                 self.add_named(sh.name)
@@ -642,7 +762,7 @@ impl RegexCompiler
 
     # One code point of a class at `at`: a `\` escape or the unit there.
     fn class_char(self: @RegexCompiler, at: i64) -> Utf8Unit
-        if self.src[at] == '\\' and at + 1 < self.src.len
+        if self.src[at] == '\\' and at + 1 < self.src.len and self.syntax != RegexSyntax.Gnu
             let e: u8 = self.src[at + 1]
             match e
                 ']' | '\\' | '^' | '-' => return Utf8Unit { cp: e as u32, len: 2 }
@@ -666,7 +786,7 @@ impl RegexCompiler
         var leading = true
         while at < self.src.len and (leading or self.src[at] != ']')
             leading = false
-            if self.src[at] == '['
+            if self.src[at] == '[' and self.syntax != RegexSyntax.Gnu
                 let n = self.named_class(at + 1)
                 if n > 0
                     at += 1 + n
@@ -676,12 +796,17 @@ impl RegexCompiler
             var hi = lo.cp
             if at + 1 < self.src.len and self.src[at] == '-' and self.src[at + 1] != ']'
                 let h = self.class_char(at + 1)
-                if h.cp < lo.cp
+                if h.cp < lo.cp and self.syntax != RegexSyntax.Gnu
                     self.pos = at
                     return Err(self.error(RegexErrorKind.ReverseRange))
                 hi = h.cp
                 at += 1 + h.len
-            self.add_range(lo.cp, hi)
+            # In Gnu a reversed range is empty.
+            if lo.cp <= hi
+                self.add_range(lo.cp, hi)
+        if at >= self.src.len and self.syntax == RegexSyntax.Gnu
+            self.pos = open_at
+            return Err(self.error(RegexErrorKind.UnmatchedBracket))
         if at >= self.src.len
             # No `]`: forget the ranges, and the `[` is a literal.
             while self.ranges.len() > first
@@ -699,6 +824,11 @@ impl RegexCompiler
 # =============================================================================
 # The VM
 # =============================================================================
+
+# Where a run lets a match start: at its first offset only, or there or later.
+enum RegexStarts
+    Here
+    FromHere
 
 # Two thread lists, `side` 0 and 1, each up to n threads, each thread with
 # `w` capture slots: thread i of a side is at pc[side * n + i], its slots
@@ -782,8 +912,12 @@ impl Regex
         match look
             RegexLook.TextStart => i == 0
             RegexLook.TextEnd => i == text.len
+            RegexLook.LineStart => i == 0 or text[i - 1] == '\n'
+            RegexLook.LineEnd => i == text.len or text[i] == '\n'
             RegexLook.WordStart => after and not before
             RegexLook.WordEnd => before and not after
+            RegexLook.WordEdge => before != after
+            RegexLook.NotWordEdge => before == after
 
     fn in_class(self: @Regex, k: i64, cp: u32) -> bool
         let c = self.classes.get(k)
@@ -876,7 +1010,9 @@ impl Regex
 
     # The leftmost match starting at or after `from` (clamped to the text).
     # Threads are kept in priority order and a match cuts off every thread
-    # after it, so the match found is the one Vim's backtracker finds.
+    # after it, so the match found is the one Vim's backtracker finds. In
+    # Gnu, a match cuts off only the threads that started later, and the
+    # longest from the leftmost start is found.
     pub fn find_from(self: @Regex, text: [u8], from: i64) -> Option<RegexMatch>
         match self.run_forward(text, from, 1)
             Some(caps) => Some(caps.whole())
@@ -885,6 +1021,17 @@ impl Regex
     # find_from's match with what each group matched.
     pub fn captures_from(self: @Regex, text: [u8], from: i64) -> Option<RegexCaptures>
         self.run_forward(text, from, 2 * (self.groups + 1))
+
+    # The match starting at `at` and nowhere else: as find_from would choose
+    # among matches from there. None when none starts there, or `at` is
+    # outside the text. `at` should start a code point: the text is read
+    # from it as it is.
+    pub fn match_at(self: @Regex, text: [u8], at: i64) -> Option<RegexMatch>
+        if at < 0 or at > text.len or (self.anchored and at > 0) or not self.can_start(text, at)
+            return None
+        match self.run(text, at, 1, RegexStarts.Here)
+            Some(caps) => Some(caps.whole())
+            None => None
 
     # The groups captures_from reports: the pattern's, at most
     # REGEX_MAX_GROUPS.
@@ -906,19 +1053,29 @@ impl Regex
         if self.next_start(text, i) > text.len
             # The byte every match starts with isn't there: no VM to run.
             return None
+        self.run(text, i, w, RegexStarts.FromHere)
+
+    # The match from `first`, a code point's start, on: one starting there
+    # or anywhere after, as `mode` says.
+    fn run(self: @Regex, text: [u8], first: i64, w: i64, mode: RegexStarts) -> Option<RegexCaptures>
+        var i = first
         var vm = regex_vm_new(self.prog.len(), if w < 2 then 2 else w)
         var found: Option<RegexCaptures> = None
         var cur: i64 = 0
         var step: i64 = 1
         loop
             if found.is_none() and vm.count(cur) == 0
+                if mode == RegexStarts.Here and i > first
+                    break
                 # No thread alive: skip to where a match can start. The
                 # list's marks are for the old offset: a new step.
                 i = self.next_start(text, i)
                 if i > text.len or (self.anchored and i > 0)
                     break
                 step += 1
-            if found.is_none() and not (self.anchored and i > 0) and self.can_start(text, i)
+            let may_start = (mode == RegexStarts.FromHere or i == first) and
+                not (self.anchored and i > 0)
+            if found.is_none() and may_start and self.can_start(text, i)
                 # A new thread starting here, after every older one.
                 vm.fresh(i)
                 self.add_thread(@&vm, cur, step, 0, text, i)
@@ -928,11 +1085,19 @@ impl Regex
             vm.clear(nxt)
             step += 1
             let u: Utf8Unit = if i < text.len then utf8_unit_at(text, i) else Utf8Unit { cp: 0, len: 0 }
+            # Threads starting after this one's match are cut off. A list
+            # holds its threads earliest start first.
+            var cut: i64 = text.len + 1
             for t in 0..vm.count(cur)
                 let pc = vm.pc_of(cur, t)
+                if vm.start_of(cur, t) > cut
+                    break
                 if self.is_found(pc)
                     found = Some(vm.captures(cur, t, i))
-                    break
+                    if not self.longest
+                        break
+                    cut = vm.start_of(cur, t)
+                    continue
                 if u.len > 0 and self.takes(pc, u)
                     vm.load(cur, t)
                     self.add_thread(@&vm, nxt, step, pc + 1, text, i + u.len)

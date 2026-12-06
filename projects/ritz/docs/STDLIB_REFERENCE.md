@@ -5923,9 +5923,13 @@ Regular expressions that run in linear time: a Pike VM, so a search over n
 bytes with a program of m instructions costs O(n * m) whatever the pattern.
 Two dialects, differing in which operators take a backslash: `RegexSyntax.Vim`
 (Vim's default 'magic': `\( \) \| \+ \? \=`) and `RegexSyntax.Extended`
-(POSIX ERE: `( ) | + ?`). Text is `[u8]` and read as UTF-8, a malformed byte
-being a unit of its own; the module's header comment has the full syntax and
-where it follows Vim rather than ERE.
+(POSIX ERE: `( ) | + ?`). A third, `RegexSyntax.Gnu`, is what GNU's
+`re_compile_pattern` reads by default (`\( \) \|` and bare `+ ?`; what
+`tac -r` takes), matched as GNU matches it: leftmost-longest, `.` not a
+newline, `^` and `$` at each line's ends, errors with glibc's messages.
+Text is `[u8]` and read as UTF-8, a malformed byte being a unit of its own;
+the module's header comment has the full syntax and where it follows Vim
+rather than ERE.
 
 ```ritz
 import ritzlib.option
@@ -5952,12 +5956,13 @@ fn first_number(line: StrView) -> i64
 |---|---|---|
 | `re.find_from(text, from)` | `fn(text: [u8], from: i64) -> Option<RegexMatch>` | The leftmost match starting at or after `from` (leftmost-first, as Vim and Perl prefer) |
 | `re.find_before(text, before)` | `fn(text: [u8], before: i64) -> Option<RegexMatch>` | The match with the last start before `before`, as Vim's `?` finds it |
+| `re.match_at(text, at)` | `fn(text: [u8], at: i64) -> Option<RegexMatch>` | The match starting at `at` and nowhere else, chosen as `find_from` would |
 | `re.is_match(text)` | `fn(text: [u8]) -> bool` | A match anywhere |
 | `re.captures_from(text, from)` | `fn(text: [u8], from: i64) -> Option<RegexCaptures>` | `find_from`'s match with what each group matched |
 | `re.groups()` | `fn() -> i64` | The groups `captures_from` reports: the pattern's, at most `REGEX_MAX_GROUPS` (9) |
 | `caps.whole()` | `fn() -> RegexMatch` | The whole match |
 | `caps.group(k)` | `fn(k: i64) -> Option<RegexMatch>` | Group k (1..=9, by opening paren; 0 the whole match); None when it took no part |
-| `e.message()` | `fn() -> StrView` | Vim's message, spelled in the pattern's dialect |
+| `e.message()` | `fn() -> StrView` | Vim's message, spelled in the pattern's dialect; glibc's for `RegexSyntax.Gnu` |
 
 `RegexMatch` is `{ start: i64, end: i64 }`, byte offsets. `^` and `$` hold at
 the ends of the whole text, not of the part searched. A repeated group holds
