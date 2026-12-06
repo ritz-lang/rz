@@ -17,9 +17,9 @@ different IR for the same source, so their linked binaries differ. The
 parity with ritz0 on this fixture, it fails loudly instead of letting the
 switch tests pass for the wrong reason. Swap the fixture then.
 
-Swapped 2026-11-29: examples/tier1_basics/02_exitcode (`return 42`) linked
-byte-identical under both compilers at train tip 5faa8f583ad6. The fixture
-is now an inline package with a struct, a loop and a call.
+The fixture reaches ritzlib (a Vec, its iterator and a formatted print), so
+hosted --gc-sections leaves enough of each compiler's code to tell them apart;
+a struct and a loop alone link byte-identical.
 """
 
 import hashlib
@@ -48,6 +48,8 @@ name = "{BIN_NAME}"
 version = "0.1.0"
 '''
 FIXTURE_SRC = """\
+import ritzlib.gvec { Vec, vec_new }
+
 struct Pair
     a: i32
     b: i32
@@ -56,9 +58,13 @@ fn sum(p: Pair) -> i32
     p.a + p.b
 
 fn main() -> i32
-    var total: i64 = 0
+    var xs: Vec<i64> = vec_new<i64>()
     for i in 0..4
-        total = total + i
+        xs.push(i)
+    var total: i64 = 0
+    for x in xs
+        total = total + x
+    print("total {total}\\n")
     sum(Pair { a: total as i32, b: 36 })
 """
 
