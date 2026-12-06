@@ -264,12 +264,14 @@ so it must be rebindable and the serial path needs either a prefix key
 |---|---|
 | **Alt+Enter** | `prism-session` launches a terminal; the pane joins the focused workspace and takes focus |
 | **Alt+Space** | cycle the workspace layout: `vsplit → hsplit → bento → full → vsplit` |
-| **Alt+Tab** | focus the next pane in spatial row-major order; `Alt+Shift+Tab` reverses |
+| **Alt+]** | focus the next pane in the workspace's order, wrapping; `Alt+[` the previous. Focus never reorders the panes, in any preset |
+| **Alt+Shift+]** | move the focused pane one place later in the order; `Alt+Shift+[` one place earlier. The focus follows it; the ends do not wrap, and in `bento` the first pane is the master |
+| **Alt+Tab** | an alias of `Alt+]`; `Alt+Shift+Tab` of `Alt+[` |
 | **Alt+1..9, Alt+0** | switch to desktop 1..9, 10 |
 | **Alt+`** | toggle the launcher |
 
-Repeats of a chord are ignored; in `full`, `Alt+Tab` changes which pane is
-shown.
+Repeats of a chord are ignored; in `full`, `Alt+]` and `Alt+[` change which
+pane is shown.
 
 ## Window manager
 
@@ -288,7 +290,8 @@ pub enum NodeKind
 
 `vsplit` and `hsplit` are root presets; `bento` is a fixed tree (1 fills,
 2 side-by-side, 3 = master left with two stacked right, 4 = 2×2, 5+ =
-grid with the focused pane in the master cell); `full` is a flag that
+two balanced rows) over the panes in their order, so the first pane is
+the master and only `Alt+Shift+[`/`]` changes which; `full` is a flag that
 shows one leaf and keeps the others alive and configured. The tree gives
 drag-to-resize and floating layers later without a protocol change.
 
@@ -480,7 +483,7 @@ Verified against the tree at the time of writing.
 | **M0** | Harland prerequisites above | QEMU: a parent grants a channel and an SHM buffer to a child; the child reads it; display and input are gated |
 | **M1** | Split the boot session: `prismd` + one fullscreen `prismterm` | `make prism` boots to a shell in a terminal surface |
 | **M2** | Greeter and `prism-session` hand-off | boot → login → terminal; logout returns to the greeter |
-| **M3** | `prism-wm`: layout tree, focus, the ALT chords, ten desktops, the wallpaper | every chord in the table works once, and repeats are ignored; `mode=prism` boots the split session again |
+| **M3** | `prism-wm`: layout tree, focus, the ALT chords, ten desktops, the wallpaper | every chord in the table works once, and repeats are ignored; selecting a pane never reorders the tiles, and moving one stops at either end; `mode=prism` boots the split session again |
 | **M4** | Terminal performance and alpha | streaming bench meets its budget; a semitransparent theme composites correctly |
 | **M5** | Application precedent: DOOM and the browser as clients | DOOM fullscreen at native scale; two clients composited |
 | **M6** | Launcher, file index, `prism-open`, Buddhafinger graphical driver | `Alt+\`` finds a file, opens it in the chosen app |
