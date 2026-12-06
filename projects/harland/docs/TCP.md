@@ -282,11 +282,13 @@ a few hundred, revisit this paragraph.
 
 The timers, each rescheduled by the state machine:
 
-- **RTO.** Retransmit the oldest unacknowledged segment. The initial RTO
-  is 1 s (RFC 6298), doubled on every retransmit up to 60 s, and the
-  connection gives up after a bounded number of tries with `EV_ERROR`
-  `-110`. A segment whose TSval is older than the last one echoed is an
-  old duplicate: PAWS drops it and answers with an ACK.
+- **RTO.** Retransmit the oldest unacknowledged segment and go back to
+  sending from just after it (go-back-N), as the window reopens; with a
+  FIN already sent, the bytes below it go again and the FIN follows them.
+  The initial RTO is 1 s (RFC 6298), doubled on every retransmit up to
+  60 s, and the connection gives up after a bounded number of tries with
+  `EV_ERROR` `-110`. A segment whose TSval is older than the last one
+  echoed is an old duplicate: PAWS drops it and answers with an ACK.
 - **Delayed ACK.** At most 200 ms, or every second full segment,
   whichever first (RFC 1122). A full segment is one payload of what the
   MSS can carry once a timestamps option is on the connection; those
@@ -537,6 +539,17 @@ a quarter), so a change that slows the core fails, and one that speeds it
 up lowers the ceiling. The 5% baseline is the seeded run at 710681 ms,
 with an ACK every two full segments; its ceiling is that time plus a
 quarter. The same seed replays a run exactly.
+
+`test/test_tcp_gbn.ritz` runs the guest boot test's up phase on the same
+simulated clock: one `BulkPeer` sends 16 MiB to `test/support/gbn.ritz`,
+a receiver shaped like `tools/tcp_wire.py`'s bulk service (an MSS option
+and nothing else, no out-of-order queue, a cumulative ACK for every
+segment), through `tools/test_tcp_boot.sh`'s default faults, from 16
+seeds. Each loss costs the rest of the window there, so the core goes back
+to SND.UNA after most of them, often with its FIN already sent. Every
+seed must finish without one wait for in-order bytes past 30 s. A sender
+that sends nothing below its FIN after a timeout recovers the tail one
+segment per backed-off RTO, up to a minute each, and fails it.
 
 **Interop.** `netstack/tools/tcp_interop.ritz` (a host `[[bin]]`) runs
 one `BulkPeer` in real time against `tools/tcp_interop_peer.py`, a Linux
