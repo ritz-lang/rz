@@ -147,6 +147,26 @@ REFUSED = {
                    "                Some(v) =>\n"
                    "                    ^c.n = v\n"
                    "    0\n", "c", THROUGH),
+    # `match @&place` lends `c` as an `@&Counter` into the place (§8.2): the
+    # place must be one a mutable borrow may take, `c` itself is still
+    # immutable, and it is a reference, not the value.
+    "lent_let_place": ("    let o = make()\n"
+                       "    match ^@&o\n"
+                       "        None => pass\n"
+                       "        Some(c) => pass\n"
+                       "    0\n", "o", "cannot borrow `let` binding `{}` as mutable; declare it `var`"),
+    "lent_rebound": ("    var o = make()\n"
+                     "    var other = Counter { n: 2, a: [0, 0, 0, 0] }\n"
+                     "    match @&o\n"
+                     "        None => pass\n"
+                     "        Some(c) =>\n"
+                     "            ^c = @&other\n"
+                     "    0\n", "c", ASSIGN),
+    "lent_by_value": ("    var o = make()\n"
+                      "    match @&o\n"
+                      "        None => 0\n"
+                      "        Some(c) => take(^c) as i32\n",
+                      "c", "a reference or pointer doesn't fit a by-value slot: write `*` to read through it"),
 }
 
 

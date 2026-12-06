@@ -4517,6 +4517,50 @@ Reading the binding, `@c`, and moving it (`var m = c`, passing it by value)
 are fine. A payload that is a pointer or an `@&T` is no copy of the pointee:
 a write through it (`p.n += 1`) reaches what it points at.
 
+#### Lending a Payload
+
+`match @&place` matches the enum at `place` and lends each payload to its arm:
+`Some(c)` over a `T` payload binds `c: @&T`, a mutable borrow of the payload
+in the place, so a write through it (`c.n += 1`, `c.bump()`, `*c = v`) changes
+the place. Nothing is copied, moved or dropped: the place keeps its value.
+That is how a struct changes what its `Option<T>` field holds. `@&place` is
+held to the rule of any `@&` borrow (§13.3): a `let`'s place, or one reached
+through an `@T`, is a compile error at the `@&`. A catch-all's name binds the
+`@&E`. The binding is a name as every match binding is (§8.2): `c = v` is an
+error, and `c` is a reference, so passing it where a `T` goes is one too.
+
+```ritz
+import ritzlib.option
+
+struct Counter
+    n: i64
+
+impl Counter
+    fn bump(self: @&Counter)
+        self.n += 1
+
+struct Holder
+    slot: Option<Counter>
+
+impl Holder
+    fn bump(self: @&Holder) -> bool
+        match @&self.slot
+            Some(c) =>
+                c.bump()
+                true
+            None => false
+
+fn main() -> i32
+    var h = Holder { slot: Some(Counter { n: 41 }) }
+    h.bump()
+    match h.slot
+        Some(c) => c.n as i32
+        None => 0
+```
+
+`match @place` reads the place without moving it, and its payloads bind as
+copies, as a plain `match` does.
+
 ---
 
 ## 9. Structs

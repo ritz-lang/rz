@@ -4,7 +4,6 @@
 # volume and offers it to the sink; what the sink does not take is offered
 # again first on the next call. When a track ends mid-block the next track
 # opens and fills the rest of that block, so a track change has no gap.
-import ritzlib.arena { Arena, Handle }
 import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -29,10 +28,7 @@ pub enum Pumped
 pub struct Deck<S, O, K>
     opener: O
     sink: K
-    # The open track's source, alone. An Option<S> field can't lend its
-    # payload mutably, so the source lives in an arena and `open` names it.
-    sources: Arena<S>
-    open: Option<Handle<S>>
+    open: Option<S>             # the open track's source
     block: Vec<i16>
     filled: i64                 # samples of `block` read this round
     sent: i64                   # samples of those the sink has taken
@@ -43,7 +39,6 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> Deck<S, O, K>
         Deck {
             opener: opener,
             sink: sink,
-            sources: Arena.new(),
             open: None,
             block: vec_zeroed<i16>(block_frames * CHANNELS),
             filled: 0,
@@ -103,12 +98,12 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> Deck<S, O, K>
         let block: [i16] = @self.block
         var silent_tracks: i64 = 0
         while self.filled < block.len
-            let src: @&S = match self.source()
-                Some(s) => s
+            let read: i64 = match @&self.open
+                Some(src) =>
+                    match src.read(block[self.filled..block.len])
+                        Ok(n) => n
+                        Err(e) => return Err(DeckError.Source(e))
                 None => break
-            let read: i64 = match src.read(block[self.filled..block.len])
-                Ok(n) => n
-                Err(e) => return Err(DeckError.Source(e))
             if read > 0
                 silent_tracks = 0
                 player.volume.apply(block[self.filled..self.filled + read])
@@ -133,12 +128,12 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> Deck<S, O, K>
     # Play the open track from `frame`; the block in hand is from before.
     fn seek(self: @&Deck<S, O, K>, frame: i64) -> Result<(), DeckError>
         self.discard_block()
-        let src: @&S = match self.source()
-            Some(s) => s
-            None => return Ok(())
-        match src.seek(frame)
-            Ok(_) => Ok(())
-            Err(e) => Err(DeckError.Source(e))
+        match @&self.open
+            Some(src) =>
+                match src.seek(frame)
+                    Ok(_) => Ok(())
+                    Err(e) => Err(DeckError.Source(e))
+            None => Ok(())
 
     # Open track `index` in place of the open one.
     fn load(self: @&Deck<S, O, K>, player: @&Player, index: i64) -> Result<(), DeckError>
@@ -155,18 +150,10 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> Deck<S, O, K>
                 self.send(player, Msg.Stop)?
                 return Err(e)
         let frames: i64 = src.frames()
-        self.open = Some(self.sources.alloc(src))
+        self.open = Some(src)
         self.send(player, Msg.Loaded(frames))
 
-    fn source(self: @&Deck<S, O, K>) -> Option<@&S>
-        match self.open
-            Some(h) => self.sources.get_mut(h)
-            None => None
-
     fn close(self: @&Deck<S, O, K>)
-        match self.open
-            Some(h) => self.sources.free(h)
-            None => pass
         self.open = None
 
     # Forget the block in hand: after a seek or a track change it is stale.

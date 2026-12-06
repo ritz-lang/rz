@@ -716,6 +716,44 @@ fn user_arm_arity_ok(s: *EmitterState, arm: *MatchArm, enum_name: StrView) -> bo
     eprint("` binds {nb as i64} field(s), but the variant has {nf as i64}\n")
     false
 
+# Bind the payload `arm` has selected as an `@&T` into the place a `match
+# @&place` matches (LANGUAGE_SPEC §8.2), registered as the `Some(r)` of an
+# `Option<@&T>` is: a struct or enum payload a `@&S` local, a scalar one a
+# pointer to it.
+fn emit_lent_payload_bind(s: *EmitterState, arm: *MatchArm, slot_reg: i32, enum_name: StrView)
+    var sel: i32 = arm_payload_sel(arm)
+    let uvi: i32 = user_arm_variant(s.sym.mono.pctx, enum_name, arm).unwrap_or(-1)
+    if uvi >= 0
+        sel = uvi
+    let name: StrView = arm_inner_name(arm)
+    let pay_ptr: i32 = emit_payload_ptr(s, slot_reg, enum_name, sel)
+    match variant_array_type(s, enum_name, sel)
+        Some(arr) =>
+            # As an `a:& [N]T` param binds: the array local's slot is the payload.
+            add_local_full(s, name, pay_ptr, TypeKind.Array, arr.name, TypeKind.I64, arr.size, arr.elem)
+            lv_set_array_elem_pointee(local_at(s, (s.fcx.locals.len() as i32) - 1), arr.pointee)
+            return
+        None => pass
+    let alloca_reg: i32 = next_reg(s)
+    entry_alloca_reg_begin(s, alloca_reg)
+    format_into(s, "ptr  ; match lent payload bind\n")
+    entry_alloca_reg_end(s)
+    emit_store_typed(s, "ptr", pay_ptr, alloca_reg)
+    let st_name: StrView = carrier_payload_struct(s, arm, enum_name)
+    if not unnamed(st_name)
+        add_local_full(s, name, alloca_reg, TypeKind.MutRef, st_name, TypeKind.Struct, 0, TypeKind.Void)
+        return
+    add_local_ptr(s, name, alloca_reg, TypeKind.Ptr, lent_payload_scalar(s, arm, enum_name, sel))
+
+# The scalar type of a lent payload, as the binding's pointee.
+fn lent_payload_scalar(s: *EmitterState, arm: *MatchArm, enum_name: StrView, sel: i32) -> TypeKind
+    if not is_tagged_enum_type(enum_name)
+        let uf: *StructField = user_enum_tuple_field(s.sym.mono.pctx, enum_name, sel)
+        if uf == null
+            return TypeKind.I64
+        return uf.field_type
+    primitive_type_from_name(tagged_payload(s, enum_name, arm_payload_sel(arm)))
+
 # Bind the payload binding `arm` has selected (arm_select_bind), as a local
 # of the field's type for the rest of the arm.
 fn emit_arm_payload_bind(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut_slot: i32, enum_name: StrView)
@@ -723,6 +761,9 @@ fn emit_arm_payload_bind(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut
         return
     let is_wildcard_name: bool = arm.pattern_inner_name.len == 1 and *arm.pattern_inner_name.ptr == '_'
     if is_wildcard_name
+        return
+    if s.fcx.match_lends and scrut_slot != 0 and not unnamed(enum_name)
+        emit_lent_payload_bind(s, arm, scrut_slot, enum_name)
         return
     var pay_struct: StrView = no_name()
     var ptr_struct: StrView = no_name()
@@ -2234,10 +2275,13 @@ pub fn emit_match_into(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, span
     # AGAST #1876: ... and whether string arms compare it.
     let outer_str: i32 = s.fcx.match_scrut_str
     s.fcx.match_scrut_str = match_scrutinee_is_strview(s, scrutinee)
+    let outer_lends: bool = s.fcx.match_lends
+    s.fcx.match_lends = match_lends_payload(scrutinee)
     let result: i32 = emit_match_arms(s, scrutinee, arms, span, into)
     s.fcx.match_scrut_kind = outer_kind
     s.fcx.match_scrut_int = outer_int
     s.fcx.match_scrut_str = outer_str
+    s.fcx.match_lends = outer_lends
     result
 
 fn emit_match_arms(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, span: SrcSpan, into: *ArrayInto) -> i32

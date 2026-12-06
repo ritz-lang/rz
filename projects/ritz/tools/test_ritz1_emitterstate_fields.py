@@ -97,7 +97,11 @@ SEMA_TYPE = SRC / "sema_type.ritz"
 # the fn/location records the module tail renders.  Lowering state: it is
 # built as instructions are emitted and reset per module, like the helpers'
 # flags above.
-MEASURED_FIELDS = 90
+#
+# #5979 added one: fcx.match_lends says the match being lowered is `match
+# @&place`, so its payloads bind as `@&T`.  Lowering state, saved and restored
+# around each match beside match_scrut_str.
+MEASURED_FIELDS = 91
 
 # AGAST #4697: EmitterState is these four parts (field -> struct), the
 # dispatch seam and the hooks.  Each part is a struct in emitter_core.ritz.
