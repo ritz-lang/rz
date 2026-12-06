@@ -626,11 +626,12 @@ REAL = ["drivers/virtio/blk.ritz", "drivers/virtio/common.ritz",
         "drivers/virtio/window.ritz", "drivers/input/console.ritz",
         "drivers/ahci/fis.ritz", "drivers/ahci/regs.ritz",
         "syscall/errno.ritz"]
-# The virtqueue and feature negotiation the drivers call (AGAST #4732): the
-# real virtio_abi package, at virtio_abi/<module>.ritz in the tree.
+# The virtqueue, feature negotiation and shared memory regions the drivers
+# call (AGAST #4732): the real virtio_abi package, at
+# virtio_abi/<module>.ritz in the tree.
 VIRTIO_ABI_SRC = KERNEL_SRC.parents[1] / "virtio_abi" / "src"
 VIRTIO_ABI = {f"virtio_abi/{name}.ritz": VIRTIO_ABI_SRC / f"{name}.ritz"
-              for name in ("virtq", "features")}
+              for name in ("virtq", "features", "shm")}
 
 # Exit code -> the claim that failed.
 CHECKS = {

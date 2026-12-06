@@ -1,17 +1,48 @@
-# virtio_gpu_wire: the virtio-gpu 2D control commands, byte for byte.
+# gpu: the virtio-gpu device's feature bits, queues, configuration and 2D
+# control commands, byte for byte.
 #
-# The layouts are the virtio 1.2 specification's, section 5.7.6: every
-# field little-endian, every command a 24-byte header followed by its own
-# fields. The driver (backend/virtio_gpu.ritz) encodes requests and decodes
-# responses; the host tests' device (backend/virtio_gpu_mock.ritz) does the
-# reverse, so both sides of the queue are the same code.
+# The layouts are the virtio 1.2 specification's, section 5.7: every field
+# little-endian, every command a 24-byte header followed by its own fields.
+# Harland's kernel driver (kernel/src/drivers/virtio/gpu.ritz) and Prism's
+# (backend/virtio_gpu.ritz) encode requests and decode responses; Prism's
+# host-test device (backend/virtio_gpu_mock.ritz) does the reverse, so every
+# side of the queue is the same code. Nothing here allocates: a command is
+# encoded into bytes the caller owns, which in the kernel are DMA memory.
 
 import ritzlib.endian {
     endian_read_u32_le, endian_read_u64_le, endian_write_u32_le, endian_write_u64_le,
 }
-import ritzlib.gvec { Vec }
 import ritzlib.option { Option }
-import ritzlib.span { span_from_vec }
+
+# PCI device id of a modern virtio-gpu: 0x1040 plus device type 16.
+pub const VIRTIO_GPU_PCI_DEVICE: u16 = 0x1050
+
+# Feature bits (virtio 1.2 section 5.7.3; Linux virtio_gpu.h for BLOB and
+# CONTEXT_INIT).
+pub const VIRTIO_GPU_F_VIRGL: u64 = 0x1            # bit 0: 3D commands
+pub const VIRTIO_GPU_F_EDID: u64 = 0x2             # bit 1: GET_EDID
+pub const VIRTIO_GPU_F_RESOURCE_UUID: u64 = 0x4    # bit 2: ASSIGN_UUID
+pub const VIRTIO_GPU_F_RESOURCE_BLOB: u64 = 0x8    # bit 3: blob resources
+pub const VIRTIO_GPU_F_CONTEXT_INIT: u64 = 0x10    # bit 4: capset in CTX_CREATE
+
+# What a driver on the road to Venus asks for: 3D, blobs, context-init, and
+# EDID. Accepting a feature commits to nothing until a command uses it.
+pub const VIRTIO_GPU_WANTED_FEATURES: u64 = (VIRTIO_GPU_F_VIRGL | VIRTIO_GPU_F_EDID
+    | VIRTIO_GPU_F_RESOURCE_BLOB | VIRTIO_GPU_F_CONTEXT_INIT)
+
+# The device's queues (section 5.7.2).
+pub const VIRTIO_GPU_CONTROL_QUEUE: u16 = 0
+pub const VIRTIO_GPU_CURSOR_QUEUE: u16 = 1
+
+# Byte offsets in the device configuration (section 5.7.4).
+pub const VIRTIO_GPU_CONFIG_EVENTS_READ: u16 = 0
+pub const VIRTIO_GPU_CONFIG_EVENTS_CLEAR: u16 = 4
+pub const VIRTIO_GPU_CONFIG_NUM_SCANOUTS: u16 = 8
+pub const VIRTIO_GPU_CONFIG_NUM_CAPSETS: u16 = 12
+
+# The shared memory region id of the host-visible window blobs are mapped
+# into (Linux virtio_gpu.h VIRTIO_GPU_SHM_ID_HOST_VISIBLE).
+pub const VIRTIO_GPU_SHM_ID_HOST_VISIBLE: u8 = 1
 
 # Every command and response begins with this many header bytes.
 pub const HEADER_BYTES: i64 = 24
@@ -100,16 +131,18 @@ pub struct MemEntries
     bytes: [u8]             # MEM_ENTRY_BYTES per run; a view of the command
 
 impl MemEntries
-    # `runs` in wire layout at the start of `buf`, which grows to hold them.
-    # The entries view `buf`.
-    pub fn write(buf: @&Vec<u8>, runs: [MemEntry]) -> MemEntries
-        let out: [u8] = grown(buf, runs.len() * MEM_ENTRY_BYTES)
+    # `runs` in wire layout at the start of `out`, viewing it; None when
+    # `out` is too short to hold them.
+    pub fn write(out: [u8], runs: [MemEntry]) -> Option<MemEntries>
+        let n: i64 = runs.len() * MEM_ENTRY_BYTES
+        if out.len() < n
+            return None
         for i in 0..runs.len()
             let at: i64 = i * MEM_ENTRY_BYTES
             endian_write_u64_le(out, at, runs[i].addr)
             endian_write_u32_le(out, at + 8, runs[i].length)
             endian_write_u32_le(out, at + 12, 0)
-        MemEntries { bytes: out[0..runs.len() * MEM_ENTRY_BYTES] }
+        Some(MemEntries { bytes: out[0..n] })
 
     pub fn count(self: @MemEntries) -> i64
         self.bytes.len() / MEM_ENTRY_BYTES
@@ -173,10 +206,12 @@ impl GpuRequest
             AttachBacking(_, entries) => ATTACH_BYTES + entries.bytes.len()
             DetachBacking => RESOURCE_ONLY_BYTES
 
-    # The command's bytes at the start of `buf`, which grows to hold them.
-    # The view is valid until `buf` next changes.
-    pub fn encode(self: @GpuRequest, buf: @&Vec<u8>) -> [u8]
-        let out: [u8] = grown(buf, self.wire_len())
+    # The command's bytes at the start of `buf`, viewing it; None when `buf`
+    # is shorter than wire_len().
+    pub fn encode(self: @GpuRequest, buf: [u8]) -> Option<[u8]>
+        if buf.len() < self.wire_len()
+            return None
+        let out: [u8] = buf[0..self.wire_len()]
         write_header(out, self.command() as u32)
         let n: i64 = match *self
             GetDisplayInfo => HEADER_BYTES
@@ -210,7 +245,7 @@ impl GpuRequest
                 let _ = tail.copy_from(entries.bytes)
                 ATTACH_BYTES + entries.bytes.len()
             DetachBacking(resource) => write_resource_only(out, resource)
-        out[0..n]
+        Some(out[0..n])
 
     # The command `bytes` hold, or None for an unknown type or a command
     # shorter than its layout. An attach views `bytes` for its runs.
@@ -262,13 +297,6 @@ impl GpuRequest
                     return None
                 Some(GpuRequest.DetachBacking(endian_read_u32_le(bytes, 24)))
 
-# `buf` grown with zeros to at least `n` bytes, viewed up to `n`.
-fn grown(buf: @&Vec<u8>, n: i64) -> [u8]
-    while buf.len() < n
-        buf.push(0)
-    let all: [u8] = span_from_vec(buf)
-    all[0..n]
-
 # An attach's runs, when the command holds as many as it says.
 fn decode_attach(bytes: [u8]) -> Option<GpuRequest>
     if bytes.len() < ATTACH_BYTES
@@ -300,6 +328,15 @@ impl GpuEvents
     # No event raised.
     pub fn none() -> GpuEvents
         GpuEvents { bits: 0 }
+
+    # The events a device's events_read word reports, unknown bits kept so
+    # writing word() to events_clear clears them too.
+    pub fn from_word(bits: u32) -> GpuEvents
+        GpuEvents { bits: bits }
+
+    # The word to write to events_clear to acknowledge these events.
+    pub fn word(self: GpuEvents) -> u32
+        self.bits
 
     # These events and a display change.
     pub fn with_display(self: GpuEvents) -> GpuEvents

@@ -140,16 +140,18 @@ protocol, and it works under any QEMU host with a Vulkan driver.
 
 ### The device: virtio-gpu with 3D and blob
 
-Prism's driver speaks the eight 2D commands today
-(`src/backend/virtio_gpu_wire.ritz`), against a mock transport. Harland has
-the virtio PCI transport (`kernel/src/drivers/virtio/common.ritz`, used by
-blk, net and input) but no GPU device, and `drivers/display/mod.ritz` only
-mentions a virtio-gpu backend as future work. Venus adds:
+The eight 2D commands live in `harland/virtio_abi/src/gpu.ritz`
+(`virtio_abi.gpu`), which Prism's driver and its mock device share with
+Harland's kernel driver (`kernel/src/drivers/virtio/gpu.ritz`). That driver
+probes the device, negotiates the features below (recording what the
+device offers), sets up the control and cursor queues, records the
+shared-memory capability, and shows scanout 0's frame with
+`TRANSFER_TO_HOST_2D` and `RESOURCE_FLUSH`. Venus adds:
 
 | Piece | What it is (virtio 1.2 §5.7, plus Linux's `virtio_gpu.h` for blob and context-init) |
 |---|---|
 | Feature bits | `VIRTIO_GPU_F_VIRGL` (0), `F_RESOURCE_BLOB` (3), `F_CONTEXT_INIT` (4); `F_EDID` (1) is optional |
-| Shared memory region | the virtio PCI capability type 8 (`VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`), shmid 1 "host visible". `common.ritz` parses cap types 1 to 5 today; this BAR is where host `VkDeviceMemory` and the Venus ring get mapped |
+| Shared memory region | the virtio PCI capability type 8 (`VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`), shmid 1 "host visible". `common.ritz` records it (`vio_shm_region`) but maps nothing; this BAR is where host `VkDeviceMemory` and the Venus ring get mapped |
 | Capsets | `GET_CAPSET_INFO` 0x0108, `GET_CAPSET` 0x0109; find capset id 4 (`VIRTIO_GPU_CAPSET_VENUS`) and read its wire-format and protocol version |
 | Contexts | `CTX_CREATE` 0x0200 with the capset id in `context_init`, `CTX_DESTROY` 0x0201, `CTX_ATTACH_RESOURCE` 0x0202, `CTX_DETACH_RESOURCE` 0x0203 |
 | Submission | `SUBMIT_3D` 0x0207: an opaque command stream for the context. For Venus it carries the ring setup and the commands that bypass the ring |

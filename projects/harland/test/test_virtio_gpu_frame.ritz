@@ -1,0 +1,136 @@
+# Harland - the virtio-gpu scanout's guest frame and its flush pacing
+#
+# The frame the kernel attaches to scanout 0 is sized from the device's
+# display-info mode, with no row padding (TRANSFER_TO_HOST_2D's offset is
+# y * width * 4 + x * 4), and the BSP tick shows it at most once per period
+# with one transfer-and-flush pair in flight.
+
+import virtio_abi.gpu { DisplayMode, GpuRect, GpuResponse }
+import drivers.virtio.gpu_frame {
+    MAX_EDGE, FRAME_PAGE_BYTES, FrameLayout, FlushPacer, PacerStep, frame_layout, response_of,
+}
+
+fn mode(width: u32, height: u32, enabled: bool) -> DisplayMode
+    DisplayMode { rect: GpuRect.new(0, 0, width, height), enabled: enabled }
+
+# The layout for a width-by-height mode. Fails the calling test when there is none.
+[[test_helper]]
+fn layout(width: u32, height: u32) -> FrameLayout
+    match frame_layout(mode(width, height, true))
+        Some(l) => l
+        None =>
+            assert false, "the mode has a frame"
+            FrameLayout { width: 0, height: 0, pitch: 0, bytes: 0, pages: 0 }
+
+[[test]]
+fn test_frame_layout_packs_rows_with_no_padding() -> i32
+    let l: FrameLayout = layout(1600, 900)
+    assert l.width == 1600, "width"
+    assert l.height == 900, "height"
+    assert l.pitch == 6400, "four bytes a pixel"
+    assert l.bytes == 5760000, "pitch * height"
+    assert l.pages == 1407, "5760000 bytes round up to 1407 pages"
+    0
+
+[[test]]
+fn test_frame_layout_rounds_a_partial_page_up() -> i32
+    assert layout(1, 1).pages == 1, "four bytes take a page"
+    assert layout(1024, 1).pages == 1, "exactly one page"
+    assert layout(1025, 1).pages == 2, "one pixel over"
+    assert FRAME_PAGE_BYTES == 4096, "x86-64 pages"
+    0
+
+[[test]]
+fn test_frame_layout_takes_the_largest_edge() -> i32
+    let l: FrameLayout = layout(MAX_EDGE, MAX_EDGE)
+    assert l.bytes == 268435456, "8192 * 8192 * 4"
+    0
+
+[[test]]
+fn test_frame_layout_refuses_no_display() -> i32
+    assert frame_layout(mode(1024, 768, false)).is_none(), "a disabled scanout"
+    assert frame_layout(mode(0, 768, true)).is_none(), "no width"
+    assert frame_layout(mode(1024, 0, true)).is_none(), "no height"
+    0
+
+[[test]]
+fn test_frame_layout_refuses_a_mode_past_the_largest_edge() -> i32
+    assert frame_layout(mode(MAX_EDGE + 1, 768, true)).is_none(), "too wide"
+    assert frame_layout(mode(1024, MAX_EDGE + 1, true)).is_none(), "too tall"
+    assert frame_layout(mode(0xFFFF_FFFF, 0xFFFF_FFFF, true)).is_none(), "a device's garbage"
+    0
+
+[[test]]
+fn test_pacer_sends_on_the_first_tick() -> i32
+    var p: FlushPacer = FlushPacer.new(3)
+    assert p.tick() == PacerStep.Send, "the frame goes out at once"
+    0
+
+[[test]]
+fn test_pacer_reaps_while_a_pair_is_in_flight() -> i32
+    var p: FlushPacer = FlushPacer.new(3)
+    assert p.tick() == PacerStep.Send, "send"
+    p.sent()
+    assert p.tick() == PacerStep.Reap, "in flight"
+    assert p.tick() == PacerStep.Reap, "still in flight: nothing new is sent"
+    0
+
+[[test]]
+fn test_pacer_waits_out_the_period_after_a_send() -> i32
+    var p: FlushPacer = FlushPacer.new(3)
+    assert p.tick() == PacerStep.Send, "tick 0 sends"
+    p.sent()
+    assert p.tick() == PacerStep.Reap, "tick 1 finds it in flight"
+    p.done()
+    assert p.tick() == PacerStep.Idle, "tick 2 is inside the period"
+    assert p.tick() == PacerStep.Send, "tick 3 is a period after the send"
+    0
+
+[[test]]
+fn test_pacer_sends_at_once_when_a_pair_outlasts_the_period() -> i32
+    var p: FlushPacer = FlushPacer.new(2)
+    assert p.tick() == PacerStep.Send, "send"
+    p.sent()
+    assert p.tick() == PacerStep.Reap, "1"
+    assert p.tick() == PacerStep.Reap, "2"
+    assert p.tick() == PacerStep.Reap, "3: slower than the period"
+    p.done()
+    assert p.tick() == PacerStep.Send, "the period is over: send now"
+    0
+
+[[test]]
+fn test_pacer_of_period_zero_sends_every_free_tick() -> i32
+    var p: FlushPacer = FlushPacer.new(0)
+    assert p.tick() == PacerStep.Send, "send"
+    p.sent()
+    p.done()
+    assert p.tick() == PacerStep.Send, "again"
+    0
+
+[[test]]
+fn test_response_of_reads_a_known_response() -> i32
+    var resp: [24]u8 = [0; 24]
+    resp[0] = 0x00
+    resp[1] = 0x11
+    match response_of(@resp)
+        Some(r) =>
+            assert r == GpuResponse.OkNodata, "0x1100"
+        None =>
+            assert false, "a whole header with a known type"
+    resp[1] = 0x12
+    resp[0] = 0x05
+    match response_of(@resp)
+        Some(r) =>
+            assert r == GpuResponse.ErrInvalidParameter, "0x1205"
+        None =>
+            assert false, "an error is a response too"
+    0
+
+[[test]]
+fn test_response_of_refuses_a_short_or_unknown_header() -> i32
+    var resp: [24]u8 = [0; 24]
+    assert response_of(@resp).is_none(), "type 0 is no response"
+    resp[1] = 0x11
+    let bytes: [u8] = @resp
+    assert response_of(bytes[0..23]).is_none(), "23 bytes is not a header"
+    0

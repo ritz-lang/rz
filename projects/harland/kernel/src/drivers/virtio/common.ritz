@@ -23,6 +23,10 @@ import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 # this file is the transport, the allocation and the register access.
 import virtio_abi.virtq { Virtqueue, VIRTQ_MAX_SIZE, virtq_ring_bytes, virtq_init, virtq_desc_phys, virtq_avail_phys, virtq_used_phys }
 import virtio_abi.features { VIRTIO_F_VERSION_1, VIRTIO_F_ACCESS_PLATFORM, virtio_driver_features, virtio_features_lo, virtio_features_hi, virtio_features_join }
+import virtio_abi.shm {
+    ShmRegion, VIRTIO_PCI_CAP_SHARED_MEMORY_CFG, VIRTIO_PCI_CAP_ID, VIRTIO_PCI_CAP_OFFSET_HI,
+    VIRTIO_PCI_CAP_LENGTH_HI, cap64_value, shm_region,
+}
 
 # ============================================================================
 # VirtIO Device Status Bits
@@ -62,6 +66,13 @@ pub const VIRTIO_MSI_NO_VECTOR: u16 = 0xFFFF
 # How many recorded windows a VirtioDevice keeps the ids of: the length of
 # window_ids, and driver_abi.boot DRIVER_BOOT_WINDOWS.
 pub const VIO_WINDOW_NOTES: u32 = 8
+
+# A function's BARs are 0 to 5.
+const PCI_LAST_BAR: u8 = 5
+
+# How many shared memory regions a VirtioDevice records: the length of
+# shm. virtio-gpu has one; a device with more keeps its first ones.
+pub const VIO_SHM_REGIONS: u32 = 4
 
 # ============================================================================
 # VirtIO PCI Capability Types (Modern MMIO transport)
@@ -123,6 +134,7 @@ pub struct VirtioDevice
     msix_on: u8             # 1 once the driver enabled MSI-X (moves legacy config to 24)
     version_1: u8           # 1 if VIRTIO_F_VERSION_1 was negotiated
     access_platform: bool   # VIRTIO_F_ACCESS_PLATFORM was negotiated: DMA goes through the IOMMU
+    features: u64           # what the driver accepted (vio_set_features), both words
     # Modern MMIO transport addresses (from PCI capabilities)
     mmio_common: u64        # Common config MMIO base
     mmio_notify: u64        # Notification MMIO base
@@ -135,6 +147,10 @@ pub struct VirtioDevice
     window_ids: [8]u64
     window_types: [8]u8
     window_count: u32
+    # The SHARED_MEMORY_CFG capabilities the device has, by shmid, as
+    # their BAR holds them: recorded, not mapped (virtio 1.2 §4.1.4.7).
+    shm: [4]ShmRegion
+    shm_count: u32
 
 # kalloc sizes
 
@@ -273,9 +289,23 @@ pub fn vio_set_features(dev: *VirtioDevice, wanted: u64)
         else
             (*dev).version_1 = 0
         (*dev).access_platform = (accepted & VIRTIO_F_ACCESS_PLATFORM) != 0
+        dev.features = accepted
     else
         let offered: u64 = vio_read32(dev, VIRTIO_PCI_HOST_FEATURES) as u64
-        vio_write32(dev, VIRTIO_PCI_GUEST_FEATURES, virtio_features_lo(virtio_driver_features(offered, wanted)))
+        let accepted: u64 = virtio_driver_features(offered, wanted)
+        vio_write32(dev, VIRTIO_PCI_GUEST_FEATURES, virtio_features_lo(accepted))
+        dev.features = accepted
+
+# Both words of what the device offers. The legacy transport has word 0.
+pub fn vio_device_features(dev: *VirtioDevice) -> u64
+    if dev.transport != VIO_TRANSPORT_MMIO
+        return vio_read32(dev, VIRTIO_PCI_HOST_FEATURES) as u64
+    let common: u64 = dev.mmio_common
+    mmio_write32(common + VIRTIO_MMIO_DEVICE_FEATURES_SEL as u64, 0)
+    let lo: u32 = mmio_read32(common + VIRTIO_MMIO_DEVICE_FEATURES as u64)
+    mmio_write32(common + VIRTIO_MMIO_DEVICE_FEATURES_SEL as u64, 1)
+    let hi: u32 = mmio_read32(common + VIRTIO_MMIO_DEVICE_FEATURES as u64)
+    virtio_features_join(lo, hi)
 
 # Complete feature negotiation (call after vio_set_features for modern transport)
 # Returns 0 on success, -1 on failure
@@ -493,7 +523,9 @@ fn vio_init(pci_dev: *PciDevice, bus_master: bool) -> *VirtioDevice
     (*dev).msix_on = 0
     (*dev).version_1 = 0
     (*dev).access_platform = false
+    dev.features = 0
     (*dev).window_count = 0
+    dev.shm_count = 0
 
     # Try legacy I/O transport first (BAR0 as I/O space)
     if (*pci_dev).bar_is_io[0] != 0
@@ -579,6 +611,38 @@ fn vio_note_window(dev: *VirtioDevice, pci_dev: *PciDevice, cap_ptr: u8, cap_typ
                 (*dev).window_count = n + 1
         None => klog("[virtio] window table full: this window can't be granted\n")
 
+# Record the shared memory region the SHARED_MEMORY_CFG capability at
+# `cap_ptr` describes, when it lies in one of the function's memory BARs
+# and the record has room. Nothing is mapped: a region can be gigabytes,
+# and the driver that uses it maps what it needs.
+fn vio_note_shm(dev: *VirtioDevice, pci_dev: *PciDevice, cap_ptr: u8)
+    let id: u8 = pci_dev_read_config8(pci_dev, cap_ptr + VIRTIO_PCI_CAP_ID)
+    let bar: u8 = pci_dev_read_config8(pci_dev, cap_ptr + VIRTIO_PCI_CAP_BAR)
+    if bar > PCI_LAST_BAR or pci_dev.bar_is_io[bar as i32] != 0 or pci_dev.bar[bar as i32] == 0
+        klog("[virtio] shared memory region in a BAR that is not memory\n")
+        return
+    let offset: u64 = cap64_value(
+        pci_dev_read_config32(pci_dev, cap_ptr + VIRTIO_PCI_CAP_OFFSET),
+        pci_dev_read_config32(pci_dev, cap_ptr + VIRTIO_PCI_CAP_OFFSET_HI))
+    let length: u64 = cap64_value(
+        pci_dev_read_config32(pci_dev, cap_ptr + VIRTIO_PCI_CAP_LENGTH),
+        pci_dev_read_config32(pci_dev, cap_ptr + VIRTIO_PCI_CAP_LENGTH_HI))
+    let base: u64 = pci_dev.bar[bar as i32]
+    match shm_region(id, base, pci_dev.bar_size[bar as i32], offset, length)
+        Some(region) =>
+            let n: u32 = dev.shm_count
+            if n < VIO_SHM_REGIONS
+                dev.shm[n] = region
+                dev.shm_count = n + 1
+        None => klog("[virtio] shared memory region outside its BAR\n")
+
+# Shared memory region `id` of `dev`, or None when the device has none.
+pub fn vio_shm_region(dev: *VirtioDevice, id: u8) -> Option<ShmRegion>
+    for i in 0..dev.shm_count
+        if dev.shm[i].id == id
+            return Some(dev.shm[i])
+    None
+
 # Find the virtio modern PCI capabilities (virtio 1.x §4.1.4) and map the
 # BAR regions they describe through the kernel MMIO window (vmm_map_mmio).
 # COMMON_CFG and NOTIFY_CFG are required; ISR_CFG and DEVICE_CFG are mapped
@@ -596,6 +660,9 @@ fn vio_find_mmio_caps(dev: *VirtioDevice, pci_dev: *PciDevice) -> i32
         cap_idx = cap_idx + 1
 
         let cap_type: u8 = pci_dev_read_config8(pci_dev, cap_ptr + VIRTIO_PCI_CAP_TYPE)
+        if cap_type == VIRTIO_PCI_CAP_SHARED_MEMORY_CFG
+            vio_note_shm(dev, pci_dev, cap_ptr)
+            continue
         if cap_type < VIRTIO_PCI_CAP_COMMON_CFG or cap_type > VIRTIO_PCI_CAP_DEVICE_CFG
             continue    # PCI_CFG (config-space window) or a vendor's own cap
         let bar: u8 = pci_dev_read_config8(pci_dev, cap_ptr + VIRTIO_PCI_CAP_BAR)
@@ -697,6 +764,13 @@ pub fn vio_read_config32(dev: *VirtioDevice, offset: u16) -> u32
         return mmio_read32((*dev).mmio_device + (offset as u64))
     else
         return inl(vio_legacy_config_port(dev, offset))
+
+# Write `value` to the 32-bit device configuration field at `offset`.
+pub fn vio_write_config32(dev: *VirtioDevice, offset: u16, value: u32)
+    if dev.transport == VIO_TRANSPORT_MMIO
+        mmio_write32(dev.mmio_device + (offset as u64), value)
+    else
+        outl(vio_legacy_config_port(dev, offset), value)
 
 pub fn vio_read_config64(dev: *VirtioDevice, offset: u16) -> u64
     var low: u32 = 0

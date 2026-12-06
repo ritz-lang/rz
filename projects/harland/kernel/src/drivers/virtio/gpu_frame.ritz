@@ -1,0 +1,88 @@
+# gpu_frame: the guest frame behind a virtio-gpu scanout, and when it is
+# shown.
+#
+# The kernel's virtio-gpu driver (drivers/virtio/gpu.ritz) attaches one
+# guest frame to scanout 0 and shows it from the BSP tick. This module is
+# the part of that with no device in it, so the host tests run it: the
+# frame's layout for the device's mode, the pacing of the tick's
+# transfer-and-flush pairs, and the reading of a response header.
+
+import ritzlib.option { Option }
+import virtio_abi.gpu { DisplayMode, GpuResponse, PIXEL_BYTES, header_code }
+
+# The widest and tallest mode the driver takes: QEMU's own limit, and a
+# frame of 256 MiB at most.
+pub const MAX_EDGE: u32 = 8192
+
+# The frame is allocated in pages of this many bytes.
+pub const FRAME_PAGE_BYTES: u64 = 4096
+
+# A frame for one mode. Rows are packed: pitch is width * PIXEL_BYTES, which
+# a transfer's backing offset (y * pitch + x * PIXEL_BYTES) relies on.
+pub struct FrameLayout
+    width: u32
+    height: u32
+    pitch: u32              # bytes per row
+    bytes: u64              # pitch * height
+    pages: u64              # FRAME_PAGE_BYTES pages holding `bytes`
+
+# The frame for `mode`, or None when the scanout is off, has an empty edge
+# or has an edge past MAX_EDGE.
+pub fn frame_layout(mode: DisplayMode) -> Option<FrameLayout>
+    if not mode.enabled or mode.rect.is_empty()
+        return None
+    if mode.rect.width > MAX_EDGE or mode.rect.height > MAX_EDGE
+        return None
+    let pitch: u32 = mode.rect.width * PIXEL_BYTES as u32
+    let bytes: u64 = (pitch as u64) * (mode.rect.height as u64)
+    Some(FrameLayout {
+        width: mode.rect.width,
+        height: mode.rect.height,
+        pitch: pitch,
+        bytes: bytes,
+        pages: (bytes + FRAME_PAGE_BYTES - 1) / FRAME_PAGE_BYTES,
+    })
+
+# What the tick does with the frame.
+pub enum PacerStep
+    Idle                    # nothing: the last pair went out less than a period ago
+    Reap                    # a pair is in flight: collect it if the device is done
+    Send                    # send the next transfer-and-flush pair
+
+# The tick's pacing: one pair in flight at a time, and a new one no sooner
+# than `period` ticks after the last went out. A pair slower than the
+# period is followed by the next as soon as it is reaped.
+pub struct FlushPacer
+    period: u32
+    since_send: u32         # ticks since the last pair went out, held at `period`
+    in_flight: bool
+
+impl FlushPacer
+    # A pacer whose first tick sends.
+    pub fn new(period: u32) -> FlushPacer
+        FlushPacer { period: period, since_send: period, in_flight: false }
+
+    # This tick's step. Call sent() after a Send, done() after a Reap that
+    # collected the pair.
+    pub fn tick(self: @&FlushPacer) -> PacerStep
+        if self.since_send < self.period
+            self.since_send += 1
+        if self.in_flight
+            return PacerStep.Reap
+        if self.since_send < self.period
+            return PacerStep.Idle
+        PacerStep.Send
+
+    # A pair went out this tick.
+    pub fn sent(self: @&FlushPacer)
+        self.in_flight = true
+        self.since_send = 0
+
+    # The device answered the pair in flight.
+    pub fn done(self: @&FlushPacer)
+        self.in_flight = false
+
+# The response type of the header at the start of `bytes`, or None when
+# they are shorter than a header or name no response.
+pub fn response_of(bytes: [u8]) -> Option<GpuResponse>
+    GpuResponse.from(header_code(bytes)?)
