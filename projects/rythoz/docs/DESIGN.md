@@ -578,16 +578,16 @@ Aaron to approve; names, not commitments.
   comprehensions matches CPython; `test_grammar` (parser-selected cases) and
   the first `test_syntax` tests pass; parsing a deeply nested hostile file
   raises `SyntaxError` at the named cap.
-- Status (audit #5769, ritz0 build, CPython 3.15.2): **not met**.
+- Status (ritz0 build, CPython 3.15.2): **not met**; the corpus criterion is.
 
   | Criterion | Result |
   |---|---|
-  | Differential corpus (`rythoz --diff`) | 14 programs: 0 pass, 14 xfail, 0 fail; all 14 parse, analyse and compile; none run (#5780) |
-  | `test_grammar` | not run (needs #5780); `test_grammar.py` parses to line 1988, `await` (YM2) |
-  | `test_syntax` | not run (needs #5780); `test_syntax.py` parses, compile stops at a bytes literal |
+  | Differential corpus (`rythoz --diff`) | met: 14 programs, 13 pass, 1 xfail (`classes.py`, YM2, #5981), 0 fail |
+  | `test_grammar` | not run: `test_grammar.py` parses to line 1988, `await` (YM2) |
+  | `test_syntax` | not run: `test_syntax.py` parses, compile stops at a bytes literal |
   | Hostile nesting cap | met: `test_parse.ritz` hostile cases, 24/24 pass |
-  | Unit suite (`./rz test rythoz`) | 37 files, 509 tests pass |
-  | ritz1_bootstrap build | fails, 11 files (#5666) |
+  | Unit suite (`./rz test rythoz`) | 39 files, 528 tests pass |
+  | ritz1_bootstrap build | fails (#5666) |
 - First cards: grammar file + PEG generator extension, tokenizer, AST,
   symtable, compiler, VM dispatch, integer arithmetic (uses #5186), float
   repr (uses #5185), string kind (uses #5200), builtins subset.

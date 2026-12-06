@@ -1,0 +1,406 @@
+# rythoz/operations.ritz - subscripts and the methods of builtin values.
+#
+# `x[k]`, `x[k] = v` and `x.method(...)` for the builtin containers and str,
+# over the value heap. `lib.objects` computes each result as a new payload;
+# a list or dict changes in place, so a mutating method moves the new payload
+# into the receiver's own slot (`ValueHeap.overwrite`) and every holder of the
+# receiver sees it, as Python's do. Failures are the exceptions CPython
+# raises, with its messages.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.builtin.exceptions { ExceptionKind, PyError, memory_error, type_error }
+import lib.builtin.object { allocated, value_repr, value_type_name }
+import lib.objects.access { ObjectError, iter_values, list_items, str_text }
+import lib.objects.bounds { normalize_index }
+import lib.objects.containers {
+    ListPop, dict_get, dict_insert, dict_items, dict_keys, dict_lookup, dict_values,
+    list_clear, list_count, list_extend, list_index, list_insert,
+    list_pop, list_remove, list_slice, list_sort, tuple_index, tuple_slice,
+}
+import lib.objects.text { str_index, str_join, str_slice, str_split }
+import lib.value { ObjKind, Object, Value, ValueHeap }
+
+# A method of a builtin type, as `receiver.name` finds it.
+pub enum Method: u8
+    ListAppend = 0
+    ListExtend = 1
+    ListInsert = 2
+    ListPop = 3
+    ListRemove = 4
+    ListClear = 5
+    ListIndex = 6
+    ListCount = 7
+    ListSort = 8
+    DictKeys = 9
+    DictValues = 10
+    DictItems = 11
+    DictGet = 12
+    StrJoin = 13
+    StrSplit = 14
+
+# One method row: the type it belongs to, its name and its value.
+struct MethodRow
+    kind: ObjKind
+    name: StrView
+    method: Method
+
+const METHOD_COUNT: i64 = 15
+
+const METHODS: [METHOD_COUNT]MethodRow = [
+    MethodRow { kind: ObjKind.List, name: "append", method: Method.ListAppend },
+    MethodRow { kind: ObjKind.List, name: "extend", method: Method.ListExtend },
+    MethodRow { kind: ObjKind.List, name: "insert", method: Method.ListInsert },
+    MethodRow { kind: ObjKind.List, name: "pop", method: Method.ListPop },
+    MethodRow { kind: ObjKind.List, name: "remove", method: Method.ListRemove },
+    MethodRow { kind: ObjKind.List, name: "clear", method: Method.ListClear },
+    MethodRow { kind: ObjKind.List, name: "index", method: Method.ListIndex },
+    MethodRow { kind: ObjKind.List, name: "count", method: Method.ListCount },
+    MethodRow { kind: ObjKind.List, name: "sort", method: Method.ListSort },
+    MethodRow { kind: ObjKind.Dict, name: "keys", method: Method.DictKeys },
+    MethodRow { kind: ObjKind.Dict, name: "values", method: Method.DictValues },
+    MethodRow { kind: ObjKind.Dict, name: "items", method: Method.DictItems },
+    MethodRow { kind: ObjKind.Dict, name: "get", method: Method.DictGet },
+    MethodRow { kind: ObjKind.Str, name: "join", method: Method.StrJoin },
+    MethodRow { kind: ObjKind.Str, name: "split", method: Method.StrSplit },
+]
+
+impl Method
+    # The method's Python name.
+    pub fn name(self: Method) -> StrView
+        METHODS[self as u8 as i64].name
+
+    # The name of the type the method belongs to.
+    pub fn owner(self: Method) -> ObjKind
+        METHODS[self as u8 as i64].kind
+
+# The method `name` of values of `kind`, or None when the type has none.
+pub fn method_named(kind: ObjKind, name: StrView) -> Option<Method>
+    for row in METHODS
+        if row.kind == kind and row.name.eq(name)
+            return Some(row.method)
+    None
+
+# `receiver.method(*args)`. A mutating list method changes `receiver` in
+# place and returns None.
+pub fn call_method(h: @&ValueHeap, method: Method, receiver: Value,
+                   args: [Value]) -> Result<Value, PyError>
+    match method
+        ListAppend =>
+            expect_args(method, args, 1, 1)?
+            if not h.push_item(receiver, args[0])
+                return Err(memory_error())
+            allocated(h.nothing())
+        ListExtend =>
+            expect_args(method, args, 1, 1)?
+            mutate(h, receiver, list_extend(h, receiver, args[0]))
+        ListInsert =>
+            expect_args(method, args, 2, 2)?
+            let at: i64 = index_of(h, args[0])?
+            mutate(h, receiver, list_insert(h, receiver, at, args[1]))
+        ListPop =>
+            expect_args(method, args, 0, 1)?
+            let at: i64 = if args.len == 1 then index_of(h, args[0])? else -1
+            let popped: ListPop = match list_pop(h, receiver, at)
+                Ok(found) => found
+                Err(e) => return Err(object_error(h, e, "pop index out of range", receiver))
+            if not h.overwrite(receiver, popped.list)
+                return Err(memory_error())
+            Ok(popped.item)
+        ListRemove =>
+            expect_args(method, args, 1, 1)?
+            match list_remove(h, receiver, args[0])
+                Ok(rest) => mutate(h, receiver, Ok(rest))
+                Err(e) => Err(object_error(h, e, "list.remove(x): x not in list", receiver))
+        ListClear =>
+            expect_args(method, args, 0, 0)?
+            mutate(h, receiver, list_clear(h, receiver))
+        ListIndex =>
+            expect_args(method, args, 1, 1)?
+            match list_index(h, receiver, args[0], None, None)
+                Ok(at) => allocated(h.int(at))
+                Err(e) => Err(object_error(h, e, "list.index(x): x not in list", receiver))
+        ListCount =>
+            expect_args(method, args, 1, 1)?
+            let n: i64 = lifted(h, list_count(h, receiver, args[0]), receiver)?
+            allocated(h.int(n))
+        ListSort =>
+            expect_args(method, args, 0, 0)?
+            mutate(h, receiver, list_sort(h, receiver))
+        DictKeys =>
+            expect_args(method, args, 0, 0)?
+            lifted(h, dict_keys(h, receiver), receiver)
+        DictValues =>
+            expect_args(method, args, 0, 0)?
+            lifted(h, dict_values(h, receiver), receiver)
+        DictItems =>
+            expect_args(method, args, 0, 0)?
+            lifted(h, dict_items(h, receiver), receiver)
+        DictGet =>
+            expect_args(method, args, 1, 2)?
+            match lifted(h, dict_get(h, receiver, args[0]), args[0])?
+                Some(found) => Ok(found)
+                None =>
+                    if args.len == 2
+                        return Ok(args[1])
+                    allocated(h.nothing())
+        StrJoin =>
+            expect_args(method, args, 1, 1)?
+            lifted(h, str_join(h, receiver, args[0]), args[0])
+        StrSplit =>
+            expect_args(method, args, 1, 1)?
+            lifted(h, str_split(h, receiver, args[0]), args[0])
+
+# `object[key]`: a sequence by int index or slice, a dict by key.
+pub fn get_item(h: @&ValueHeap, object: Value, key: Value) -> Result<Value, PyError>
+    let kind: ObjKind = kind_of(object)
+    match h.deref(key)
+        Some(found) =>
+            match *found
+                Slice(start, stop, step) =>
+                    return slice_of(h, object, kind, start, stop, step)
+                _ => pass
+        None => pass
+    match kind
+        List =>
+            let at: i64 = sequence_index(h, key, "list")?
+            let items: Vec<Value> = lifted(h, list_items(h, object), object)?
+            match normalize_index(items.len, at)
+                Ok(position) => Ok(items.get(position))
+                Err(e) => Err(object_error(h, e, "list index out of range", key))
+        Tuple =>
+            let at: i64 = sequence_index(h, key, "tuple")?
+            match tuple_index(h, object, at)
+                Ok(item) => Ok(item)
+                Err(e) => Err(object_error(h, e, "tuple index out of range", key))
+        Str =>
+            let at: i64 = sequence_index(h, key, "string")?
+            match str_index(h, object, at)
+                Ok(item) => Ok(item)
+                Err(e) => Err(object_error(h, e, "string index out of range", key))
+        Dict =>
+            match dict_lookup(h, object, key)
+                Ok(item) => Ok(item)
+                Err(e) => Err(object_error(h, e, "", key))
+        _ =>
+            var message: String = string_new()
+            format_into(@&message, "'{value_type_name(object)}' object is not subscriptable")
+            Err(type_error(message.as_view()))
+
+# `object[key] = value` for a list (by int index) or a dict, in place.
+pub fn set_item(h: @&ValueHeap, object: Value, key: Value, value: Value) -> Result<(), PyError>
+    match kind_of(object)
+        List =>
+            let at: i64 = sequence_index(h, key, "list")?
+            var items: Vec<Value> = lifted(h, list_items(h, object), object)?
+            let position: i64 = match normalize_index(items.len, at)
+                Ok(found) => found
+                Err(e) => return Err(object_error(h, e, "list assignment index out of range", key))
+            items.set(position, value)
+            let replaced: Value = allocated(h.list(items))?
+            replace(h, object, replaced)
+        Dict =>
+            let updated: Value = lifted(h, dict_insert(h, object, key, value), key)?
+            replace(h, object, updated)
+        _ =>
+            var message: String = string_new()
+            format_into(@&message,
+                "'{value_type_name(object)}' object does not support item assignment")
+            Err(type_error(message.as_view()))
+
+# `left + right` for two strs, two lists or two tuples; None when the
+# operands are not a pair of one sequence kind.
+pub fn sequence_add(h: @&ValueHeap, left: Value, right: Value) -> Result<Option<Value>, PyError>
+    let kind: ObjKind = kind_of(left)
+    if kind != kind_of(right) or left.is_small_int() or right.is_small_int()
+        return Ok(None)
+    match kind
+        Str =>
+            var joined: String = string_new()
+            joined.push_str(lifted(h, str_text(h, left), left)?)
+            joined.push_str(lifted(h, str_text(h, right), right)?)
+            Ok(Some(allocated(h.string(joined.as_view()))?))
+        List =>
+            let items: Vec<Value> = joined_items(h, left, right)?
+            Ok(Some(allocated(h.list(items))?))
+        Tuple =>
+            let items: Vec<Value> = joined_items(h, left, right)?
+            Ok(Some(allocated(h.tuple(items))?))
+        _ => Ok(None)
+
+# `sequence * count` (or `count * sequence`) for a str, list or tuple; None
+# when neither operand is such a sequence paired with an int. A negative
+# count gives an empty sequence.
+pub fn sequence_repeat(h: @&ValueHeap, left: Value, right: Value) -> Result<Option<Value>, PyError>
+    let sequence: Value = if left.is_small_int() then right else left
+    let times: Value = if left.is_small_int() then left else right
+    let count: i64 = match times.as_small_int()
+        Some(n) => if n < 0 then 0 else n
+        None => return Ok(None)
+    if sequence.is_small_int()
+        return Ok(None)
+    match kind_of(sequence)
+        Str =>
+            let text: StrView = lifted(h, str_text(h, sequence), sequence)?
+            var out: String = string_new()
+            for _ in 0..count
+                if not out.push_str(text)
+                    return Err(memory_error())
+            Ok(Some(allocated(h.string(out.as_view()))?))
+        List =>
+            let items: Vec<Value> = repeated_items(h, sequence, count)?
+            Ok(Some(allocated(h.list(items))?))
+        Tuple =>
+            let items: Vec<Value> = repeated_items(h, sequence, count)?
+            Ok(Some(allocated(h.tuple(items))?))
+        _ => Ok(None)
+
+fn joined_items(h: @&ValueHeap, left: Value, right: Value) -> Result<Vec<Value>, PyError>
+    var items: Vec<Value> = lifted(h, iter_values(h, left), left)?
+    let tail: Vec<Value> = lifted(h, iter_values(h, right), right)?
+    for i in 0..tail.len
+        if not items.push(tail.get(i))
+            return Err(memory_error())
+    Ok(items)
+
+fn repeated_items(h: @&ValueHeap, sequence: Value, count: i64) -> Result<Vec<Value>, PyError>
+    let once: Vec<Value> = lifted(h, iter_values(h, sequence), sequence)?
+    var items: Vec<Value> = vec_new<Value>()
+    for _ in 0..count
+        for i in 0..once.len
+            if not items.push(once.get(i))
+                return Err(memory_error())
+    Ok(items)
+
+# The Python exception an `lib.objects` failure raises. `index_message` is
+# the IndexError (or ValueError) text the operation has; `subject` is the key
+# or operand a KeyError or TypeError names.
+pub fn object_error(h: @&ValueHeap, error: ObjectError, index_message: StrView,
+                    subject: Value) -> PyError
+    match error
+        IndexError => PyError.new(ExceptionKind.IndexError, index_message)
+        BadValue => PyError.new(ExceptionKind.ValueError, index_message)
+        KeyError =>
+            match value_repr(h, subject)
+                Ok(text) => PyError.new(ExceptionKind.KeyError, text.as_view())
+                Err(e) => e
+        Unhashable =>
+            var message: String = string_new()
+            format_into(@&message, "unhashable type: '{value_type_name(subject)}'")
+            type_error(message.as_view())
+        TypeError =>
+            var message: String = string_new()
+            format_into(@&message, "unsupported operand type: '{value_type_name(subject)}'")
+            type_error(message.as_view())
+        AttributeError => PyError.new(ExceptionKind.AttributeError, "")
+        OutOfMemory => memory_error()
+
+# ----------------------------------------------------------------------------
+
+fn kind_of(value: Value) -> ObjKind
+    match value.as_obj_id()
+        Some(id) => id.kind()
+        None => ObjKind.Int
+
+# Store `computed` in `receiver`'s slot and answer None, the result of every
+# mutating list method.
+fn mutate(h: @&ValueHeap, receiver: Value,
+          computed: Result<Value, ObjectError>) -> Result<Value, PyError>
+    let updated: Value = lifted(h, computed, receiver)?
+    replace(h, receiver, updated)?
+    allocated(h.nothing())
+
+fn replace(h: @&ValueHeap, target: Value, updated: Value) -> Result<(), PyError>
+    if h.overwrite(target, updated)
+        return Ok(())
+    Err(memory_error())
+
+# A `lib.objects` result as a Python one.
+fn lifted<T>(h: @&ValueHeap, result: Result<T, ObjectError>, subject: Value) -> Result<T, PyError>
+    match result
+        Ok(value) => Ok(value)
+        Err(e) => Err(object_error(h, e, "", subject))
+
+# A method's argument count check, with CPython's message.
+fn expect_args(method: Method, args: [Value], least: i64, most: i64) -> Result<(), PyError>
+    if args.len >= least and args.len <= most
+        return Ok(())
+    var message: String = string_new()
+    if least == most
+        format_into(@&message, "{method.name()}() takes exactly {least} ")
+        format_into(@&message, "argument{plural(least)} ({args.len} given)")
+    else
+        format_into(@&message, "{method.name()} expected at most {most} ")
+        format_into(@&message, "argument{plural(most)}, got {args.len}")
+    Err(type_error(message.as_view()))
+
+fn plural(n: i64) -> StrView
+    if n == 1 then "" else "s"
+
+# An int index, or TypeError naming the sequence the way CPython does.
+fn sequence_index(h: @&ValueHeap, key: Value, sequence: StrView) -> Result<i64, PyError>
+    match index_of(h, key)
+        Ok(at) => Ok(at)
+        Err(_) =>
+            var message: String = string_new()
+            format_into(@&message, "{sequence} indices must be integers or slices, ")
+            format_into(@&message, "not {value_type_name(key)}")
+            Err(type_error(message.as_view()))
+
+# An int argument used as an index: a fixnum or a bool. A heap int is too
+# big for any sequence, so it is IndexError's job, not ours, to refuse it.
+fn index_of(h: @&ValueHeap, value: Value) -> Result<i64, PyError>
+    match value.as_small_int()
+        Some(n) => return Ok(n)
+        None => pass
+    match h.deref(value)
+        Some(found) =>
+            match *found
+                Bool(flag) => Ok(if flag then 1 else 0)
+                _ => Err(index_type_error(value))
+        None => Err(index_type_error(value))
+
+fn index_type_error(value: Value) -> PyError
+    var message: String = string_new()
+    format_into(@&message, "'{value_type_name(value)}' object cannot be interpreted as an integer")
+    type_error(message.as_view())
+
+# A slice bound: None for an absent bound, else its int.
+fn bound_of(h: @&ValueHeap, value: Value) -> Result<Option<i64>, PyError>
+    match h.deref(value)
+        Some(found) =>
+            match *found
+                NoneObject => return Ok(None)
+                _ => pass
+        None => pass
+    match index_of(h, value)
+        Ok(n) => Ok(Some(n))
+        Err(_) =>
+            var message: String = string_new()
+            format_into(@&message, "slice indices must be integers or None ")
+            format_into(@&message, "or have an __index__ method")
+            Err(type_error(message.as_view()))
+
+# `object[start:stop:step]` for a list, tuple or str.
+fn slice_of(h: @&ValueHeap, object: Value, kind: ObjKind, start: Value, stop: Value,
+            step: Value) -> Result<Value, PyError>
+    let lower: Option<i64> = bound_of(h, start)?
+    let upper: Option<i64> = bound_of(h, stop)?
+    let stride: i64 = match bound_of(h, step)?
+        Some(n) => n
+        None => 1
+    if stride == 0
+        return Err(PyError.new(ExceptionKind.ValueError, "slice step cannot be zero"))
+    let sliced: Result<Value, ObjectError> = match kind
+        List => list_slice(h, object, lower, upper, stride)
+        Tuple => tuple_slice(h, object, lower, upper, stride)
+        Str => str_slice(h, object, lower, upper, stride)
+        _ =>
+            var message: String = string_new()
+            format_into(@&message, "'{value_type_name(object)}' object is not subscriptable")
+            return Err(type_error(message.as_view()))
+    lifted(h, sliced, object)

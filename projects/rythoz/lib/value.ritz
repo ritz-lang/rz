@@ -79,6 +79,10 @@ pub enum ObjKind: u8
     Generator = 10
     NoneType = 11
     Bool = 12
+    Native = 13             # a builtin, an intrinsic or a bound method: a VM table entry
+    Exception = 14          # a raised or constructed exception: a VM table entry
+    Module = 15             # an imported module: a VM table entry
+    Slice = 16
 
 # Why a value operation produced no value.
 pub enum ValueError
@@ -141,6 +145,10 @@ pub enum Object
     Function
     Type
     Generator
+    Slice                   # `start:stop:step`; an absent bound is None
+        start: Value
+        stop: Value
+        step: Value
 
 impl Object
     # The kind of payload this is.
@@ -159,6 +167,7 @@ impl Object
             Function => ObjKind.Function
             Type => ObjKind.Type
             Generator => ObjKind.Generator
+            Slice(_, _, _) => ObjKind.Slice
 
 # A Python value: a fixnum immediate or a heap handle, in one word.
 pub struct Value
@@ -371,8 +380,8 @@ impl Value
                     None => Err(ValueError.TypeError)
             Tuple => tuple_hash(h, value)
             NoneType => Ok(HASH_NONE)
-            Function | Type | Generator => Ok(id.index() as i64)
-            List | Dict | Set => Err(ValueError.Unhashable)
+            Function | Type | Generator | Native | Exception | Module => Ok(id.index() as i64)
+            List | Dict | Set | Slice => Err(ValueError.Unhashable)
 
     # Python's repr of a scalar: ints, floats, bools, None, str and bytes.
     pub fn to_repr(self: @Value, h: @ValueHeap) -> Result<String, ValueError>
@@ -524,6 +533,59 @@ impl ValueHeap
     pub fn nothing(self: @&ValueHeap) -> Result<Value, ValueError>
         self.alloc(Object.NoneObject)
 
+    # A slice object; each bound is a value or None.
+    pub fn slice(self: @&ValueHeap, start: Value, stop: Value,
+                 step: Value) -> Result<Value, ValueError>
+        self.alloc(Object.Slice { start: start, stop: stop, step: step })
+
+    # Move `source`'s object into `target`'s slot, so every holder of
+    # `target` sees the new contents: how a list or dict changes in place
+    # when its operations compute a new payload. Both must be live and of
+    # one kind; `source` is dead afterwards. False, changing nothing, when
+    # they are not.
+    pub fn overwrite(self: @&ValueHeap, target: Value, source: Value) -> bool
+        let target_id: ObjId = match target.as_obj_id()
+            Some(id) => id
+            None => return false
+        let source_id: ObjId = match source.as_obj_id()
+            Some(id) => id
+            None => return false
+        if target_id.kind() != source_id.kind() or target_id.index() == source_id.index()
+            return false
+        if not self.is_live(target) or not self.is_live(source)
+            return false
+        let dead: ObjectSlot = ObjectSlot { object: Object.NoneObject, live: false }
+        let moved: ObjectSlot = self.slots.replace(source_id.index() as i64, dead)
+        let replaced: ObjectSlot = self.slots.replace(target_id.index() as i64, moved)
+        true
+
+    # Append `item` to the list `list` names, in place: amortised constant
+    # time, where computing a new payload would copy every item. False,
+    # changing nothing, when `list` is not a live list or the list cannot
+    # grow.
+    pub fn push_item(self: @&ValueHeap, list: Value, item: Value) -> bool
+        let id: ObjId = match list.as_obj_id()
+            Some(found) => found
+            None => return false
+        if id.kind() != ObjKind.List or not self.is_live(list)
+            return false
+        let index: i64 = id.index() as i64
+        let dead: ObjectSlot = ObjectSlot { object: Object.NoneObject, live: false }
+        let taken: ObjectSlot = self.slots.replace(index, dead)
+        var items: Vec<Value> = match taken.object
+            List(found) => found
+            _ => vec_new<Value>()
+        let pushed: bool = items.push(item)
+        let grown: ObjectSlot = ObjectSlot { object: Object.List(items), live: true }
+        let emptied: ObjectSlot = self.slots.replace(index, grown)
+        pushed
+
+    # True when `value` names a live object of its handle's kind.
+    fn is_live(self: @ValueHeap, value: Value) -> bool
+        match self.deref(value)
+            Some(_) => true
+            None => false
+
     # Any int-like value as a BigInt: a small int, a heap Int or a bool.
     fn int_operand(self: @ValueHeap, value: Value) -> Option<BigInt>
         match value.as_small_int()
@@ -639,6 +701,10 @@ fn kind_from_tag(tag: u8) -> Option<ObjKind>
         10 => Some(ObjKind.Generator)
         11 => Some(ObjKind.NoneType)
         12 => Some(ObjKind.Bool)
+        13 => Some(ObjKind.Native)
+        14 => Some(ObjKind.Exception)
+        15 => Some(ObjKind.Module)
+        16 => Some(ObjKind.Slice)
         _ => None
 
 # The heap kind of `value`, or None when it is an immediate.
@@ -866,7 +932,8 @@ fn object_equal(h: @ValueHeap, left: Value, other: Value) -> bool
             if left_id.index() == right_id.index()
                 return true
             set_equal(h, left, other)
-        Function | Type | Generator => left_id.index() == right_id.index()
+        Function | Type | Generator | Native | Exception | Module =>
+            left_id.index() == right_id.index()
         _ => false
 
 # Truthiness for a heap value of a known kind.
