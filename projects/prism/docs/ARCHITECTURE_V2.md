@@ -193,6 +193,7 @@ SetLayer { surface, layer }
 LaunchReply { request, pid }        # from prism-session only
 SwitchTo { desktop, transition, edge }   # from the window manager
 SetDesktop { surface, desktop }
+SetSizeHint { surface, min, preferred, max }
 ```
 
 ### Server → client
@@ -241,6 +242,35 @@ a role it was not granted by `prism-session` (the greeter's role is
 and acks. The WM never waits synchronously on an ack for layout: it
 computes geometry, sends `Configure`, and keeps going; a late ack only
 means the client shows its old size for a frame.
+
+### Size hints
+
+`SetSizeHint` tells the WM the sizes a toplevel can be drawn at, in
+logical pixels: its `min`, its `preferred` size and its `max`. Each is a
+width and a height (u32 each on the wire); a `max` of 0 on an axis means
+no limit on that axis. A hint that does not satisfy
+`min <= preferred <= max` on both axes is refused (`BadSizeHint`). A
+surface that never sends one has none: any size will do.
+`types.hints.SizeHints` is the decoded form, and
+`DisplayClient.set_size_hint` sends it. docs/TEMPEST.md §4 is the design.
+
+The WM's policy (`wm.layout`):
+
+- **Fixed size** (`min == max`, a calculator, a dialog): the window floats.
+- **Resizable**: the window tiles. A split gives each child at least its
+  min along the split where the split's length can hold every child's min;
+  the other children share what is left by their weights.
+- **A min its tile can't hold**: the newest such window floats and the rest
+  are laid out again without it, until every tile holds its window.
+- **Floating** windows are centred over the workspace at their preferred
+  size, clamped to the workspace, and stacked above every tile and below
+  the launcher: `places` lists the tiles first, then the floating windows
+  in their order, the last on top. A floating window never moves a tile.
+- Floating windows are in the focus order: Alt+Tab (and Alt+]) visits the
+  tiles in their order, then the floating windows in map order, and
+  Alt+Shift+Tab reverses it. In `full` the floating windows stay shown over
+  the one tile shown. `configure_all` sends a floating window's rect
+  through the same `SurfaceSink` as a tile's.
 
 ## Input and the mega key
 
@@ -293,7 +323,8 @@ pub enum NodeKind
 two balanced rows) over the panes in their order, so the first pane is
 the master and only `Alt+Shift+[`/`]` changes which; `full` is a flag that
 shows one leaf and keeps the others alive and configured. The tree gives
-drag-to-resize and floating layers later without a protocol change.
+drag-to-resize later without a protocol change. Floating windows sit
+outside the tree (see "Size hints").
 
 ### Desktops
 
