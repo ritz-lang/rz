@@ -1,0 +1,254 @@
+# lib/jpeg_frame.ritz - a JPEG's frame and scan headers (ITU T.81 B.2.2, B.2.3).
+#
+# The frame header (SOF0, SOF1 or SOF2) gives the image's size and its
+# components' sampling factors and quantization slots; each scan header
+# (SOS) names the components the scan codes, their Huffman slots and, in a
+# progressive frame, the spectral band and bits it sends. jpeg_decode reads
+# the segments and decodes the scans these describe.
+
+import ritzlib.endian { endian_read_u16_be }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import image { ImageError, check_dimensions }
+import jpeg_markers { SOF0, SOF1, SOF2 }
+import jpeg_progressive { Pass, Progression }
+import jpeg_tables { MAX_TABLES, QuantTable, Tables }
+
+const SAMPLE_PRECISION: u8 = 8
+const MAX_SAMPLING: i64 = 4
+# T.81 B.2.3: an interleaved MCU holds at most ten blocks.
+const MAX_BLOCKS_PER_MCU: i64 = 10
+const BLOCK_SIZE: i64 = 8
+const LAST_COEFFICIENT: i64 = 63
+const COMPONENTS_GREY: i64 = 1
+const COMPONENTS_YCBCR: i64 = 3
+const SOF_HEADER_LEN: i64 = 6   # precision, height, width, component count
+const SOF_COMPONENT_LEN: i64 = 3
+const SOS_COMPONENT_LEN: i64 = 2
+const HIGH_NIBBLE: u8 = 4       # the shift to a byte's high four bits
+const LOW_NIBBLE: u8 = 0x0F
+
+
+# One component of the frame.
+pub struct Component
+    id: u8
+    h: i64                      # horizontal sampling factor
+    v: i64                      # vertical sampling factor
+    quant: i64                  # quantization table slot
+    # The quantization table as the component's first scan found it, which
+    # a progressive frame's coefficients are dequantized with; undefined
+    # until that scan.
+    latched: QuantTable
+    dc_sent: bool               # a scan has sent its DC coefficients
+
+
+# How a frame's scans code its blocks.
+pub enum Coding
+    Sequential                  # SOF0, SOF1: each block whole, in one scan
+    Progressive                 # SOF2: bands and bits of each block over many scans
+
+
+# The frame header and its components.
+pub struct Frame
+    coding: Coding
+    width: i64
+    height: i64
+    h_max: i64
+    v_max: i64
+    mcus_x: i64
+    mcus_y: i64
+    components: Vec<Component>
+
+
+impl Frame
+    # No components yet; `parse` fills it.
+    pub fn empty() -> Frame
+        Frame {
+            coding: Coding.Sequential,
+            width: 0,
+            height: 0,
+            h_max: 1,
+            v_max: 1,
+            mcus_x: 0,
+            mcus_y: 0,
+            components: vec_new<Component>(),
+        }
+
+    # True for a SOF2 frame, whose blocks arrive over several scans.
+    pub fn is_progressive(self: @Frame) -> bool
+        match self.coding
+            Coding.Sequential => false
+            Coding.Progressive => true
+
+    # Records that `scan` codes its components: each latches its
+    # quantization table at its first scan, and a DC scan sends its DC.
+    pub fn begin_scan(self: @&Frame, scan: @Scan, tables: @Tables)
+        for j in 0..scan.members.len()
+            var c: @&Component = @&self.components[scan.members[j].index]
+            if not c.latched.defined
+                c.latched = tables.quant[c.quant]
+            if scan.progression.is_dc()
+                c.dc_sent = true
+
+    # Reads SOF0/SOF1/SOF2 `segment` into this frame: the size, the components and their sampling.
+    pub fn parse(self: @&Frame, segment: [u8], coding: Coding) -> Result<(), ImageError>
+        if segment.len < SOF_HEADER_LEN
+            return Err(ImageError.BadHeader)
+        if segment[0] != SAMPLE_PRECISION
+            return Err(ImageError.Unsupported("a JPEG that is not 8 bits per sample"))
+        let height: i64 = endian_read_u16_be(segment, 1) as i64
+        let width: i64 = endian_read_u16_be(segment, 3) as i64
+        check_dimensions(width, height)?
+        let count: i64 = segment[5] as i64
+        if count != COMPONENTS_GREY and count != COMPONENTS_YCBCR
+            return Err(ImageError.Unsupported("a JPEG that is not greyscale or YCbCr"))
+        if segment.len != SOF_HEADER_LEN + SOF_COMPONENT_LEN * count
+            return Err(ImageError.BadHeader)
+
+        var h_max: i64 = 1
+        var v_max: i64 = 1
+        for i in 0..count
+            let at: i64 = SOF_HEADER_LEN + SOF_COMPONENT_LEN * i
+            let h: i64 = (segment[at + 1] >> HIGH_NIBBLE) as i64
+            let v: i64 = (segment[at + 1] & LOW_NIBBLE) as i64
+            if h < 1 or h > MAX_SAMPLING or v < 1 or v > MAX_SAMPLING
+                return Err(ImageError.BadHeader)
+            if (segment[at + 2] as i64) >= MAX_TABLES
+                return Err(ImageError.BadHeader)
+            h_max = if h > h_max then h else h_max
+            v_max = if v > v_max then v else v_max
+
+        self.coding = coding
+        self.width = width
+        self.height = height
+        self.h_max = h_max
+        self.v_max = v_max
+        self.mcus_x = ceil_div(width, BLOCK_SIZE * h_max)
+        self.mcus_y = ceil_div(height, BLOCK_SIZE * v_max)
+        self.components.clear()
+        for i in 0..count
+            let at: i64 = SOF_HEADER_LEN + SOF_COMPONENT_LEN * i
+            let h: i64 = (segment[at + 1] >> HIGH_NIBBLE) as i64
+            let v: i64 = (segment[at + 1] & LOW_NIBBLE) as i64
+            if h_max % h != 0 or v_max % v != 0
+                return Err(ImageError.Unsupported("a JPEG with non-integral chroma sampling"))
+            let c: Component = Component {
+                id: segment[at],
+                h: h,
+                v: v,
+                quant: segment[at + 2] as i64,
+                latched: QuantTable { factors: [0; 64], defined: false },
+                dc_sent: false,
+            }
+            if not self.components.push(c)
+                return Err(ImageError.OutOfMemory)
+        Ok(())
+
+
+# One component as a scan codes it.
+pub struct ScanMember
+    index: i64                  # into the frame's components
+    dc: i64                     # DC Huffman table slot
+    ac: i64                     # AC Huffman table slot
+    pred: i64                   # the previous block's DC value
+
+
+# The components a scan codes, in the order its MCUs hold them.
+pub struct Scan
+    members: Vec<ScanMember>
+    progression: Progression    # in a progressive frame, what the scan sends
+
+
+impl Scan
+    # No members yet; `parse` fills it.
+    pub fn empty() -> Scan
+        Scan { members: vec_new<ScanMember>(), progression: Progression.whole_block() }
+
+    # Starts each component's DC prediction from zero and ends any
+    # end-of-band run, as a scan and each restart interval do.
+    pub fn restart(self: @&Scan)
+        for j in 0..self.members.len()
+            self.members[j].pred = 0
+        self.progression.restart()
+
+    # Reads SOS `segment` into this scan: the components the scan codes, their tables and, in a
+    # progressive frame, what the scan sends of them. BadHeader for an unknown or
+    # repeated component, a table slot out of range, an MCU over ten blocks,
+    # scan parameters the frame does not allow (Progression.parse; a sequential
+    # scan sends all 64 coefficients whole) or an AC scan of a component whose
+    # DC no scan has sent; MissingChunk when a table it uses was never defined.
+    pub fn parse(
+        self: @&Scan,
+        frame: @Frame,
+        tables: @Tables,
+        segment: [u8],
+    ) -> Result<(), ImageError>
+        if segment.len < 1
+            return Err(ImageError.BadHeader)
+        let count: i64 = segment[0] as i64
+        let spectral: i64 = 1 + SOS_COMPONENT_LEN * count
+        if count < 1 or count > frame.components.len() or segment.len != spectral + 3
+            return Err(ImageError.BadHeader)
+        let first: u8 = segment[spectral]
+        let last: u8 = segment[spectral + 1]
+        let approximation: u8 = segment[spectral + 2]
+        self.progression = Progression.whole_block()
+        if frame.is_progressive()
+            self.progression = Progression.parse(first, last, approximation, count)?
+        else if first != 0 or (last as i64) != LAST_COEFFICIENT or approximation != 0
+            return Err(ImageError.BadHeader)
+        # A sequential scan uses both tables; a progressive one only its pass's.
+        let uses_dc: bool = not frame.is_progressive() or self.progression.pass() == Pass.DcFirst
+        let uses_ac: bool = not frame.is_progressive() or not self.progression.is_dc()
+
+        self.members.clear()
+        var blocks: i64 = 0
+        for i in 0..count
+            let at: i64 = 1 + SOS_COMPONENT_LEN * i
+            let index: i64 = match component_index(frame, segment[at])
+                Some(n) => n
+                None => return Err(ImageError.BadHeader)
+            for j in 0..self.members.len()
+                if self.members[j].index == index
+                    return Err(ImageError.BadHeader)
+            let dc: i64 = (segment[at + 1] >> HIGH_NIBBLE) as i64
+            let ac: i64 = (segment[at + 1] & LOW_NIBBLE) as i64
+            if dc >= MAX_TABLES or ac >= MAX_TABLES
+                return Err(ImageError.BadHeader)
+            let c: @Component = @frame.components[index]
+            if frame.is_progressive() and not self.progression.is_dc() and not c.dc_sent
+                return Err(ImageError.BadHeader)
+            if (uses_dc and not tables.dc[dc].defined) or (uses_ac and not tables.ac[ac].defined)
+                return Err(ImageError.MissingChunk("a Huffman table the scan uses"))
+            if not tables.quant[c.quant].defined
+                return Err(ImageError.MissingChunk("a quantization table the scan uses"))
+            blocks += c.h * c.v
+            if not self.members.push(ScanMember { index: index, dc: dc, ac: ac, pred: 0 })
+                return Err(ImageError.OutOfMemory)
+        if count > 1 and blocks > MAX_BLOCKS_PER_MCU
+            return Err(ImageError.BadHeader)
+        Ok(())
+
+
+# A frame header this decoder reads: SOF0, SOF1 or SOF2.
+pub fn is_frame(marker: u8) -> bool
+    marker == SOF0 or marker == SOF1 or marker == SOF2
+
+
+# How the scans of a frame with header `marker` (is_frame) code its blocks.
+pub fn coding_of(marker: u8) -> Coding
+    if marker == SOF2 then Coding.Progressive else Coding.Sequential
+
+
+fn component_index(frame: @Frame, id: u8) -> Option<i64>
+    for i in 0..frame.components.len()
+        if frame.components[i].id == id
+            return Some(i)
+    None
+
+
+# a / b, rounded up.
+pub fn ceil_div(a: i64, b: i64) -> i64
+    (a + b - 1) / b

@@ -1,7 +1,7 @@
 # imaging
 
-Image codecs for the Ritz stack: PNG decode and encode, baseline JPEG,
-MJPEG and BMP decode, and GIF decode with animation. Every decoder returns the same thing, an `Image` of 8-bit RGBA
+Image codecs for the Ritz stack: PNG decode and encode, baseline and
+progressive JPEG, MJPEG and BMP decode, and GIF decode with animation. Every decoder returns the same thing, an `Image` of 8-bit RGBA
 pixels, so Indium's splash and wallpaper, Prism's compositor and Tempest's
 renderer handle one pixel format. It is a package of its own, not part of
 ritzlib, and depends on ritzlib and on `squeeze` for zlib.
@@ -57,14 +57,20 @@ chunk CRC is checked.
 sequential rows, each with the filter that minimises the sum of absolute
 differences; one IDAT, deflated by squeeze.
 
-**JPEG decode**: baseline and extended sequential Huffman (SOF0, SOF1),
-8-bit, greyscale or YCbCr, any integral sampling factors (4:4:4, 4:2:2,
-4:2:0, ...), interleaved or not, with restart intervals. The IDCT, the
-chroma upsampling and the colour conversion are libjpeg's (islow, fancy
-upsampling, jdcolor.c's fixed point), so the pixels match libjpeg-turbo's
-byte for byte. A scan that names table slot 0 or 1 with no DHT for it gets
-the standard tables of T.81 Annex K, as libjpeg gives it. Progressive,
-lossless, hierarchical, arithmetic-coded, 12-bit and CMYK files are
+**JPEG decode**: baseline and extended sequential Huffman (SOF0, SOF1) and
+progressive Huffman (SOF2: spectral selection and successive approximation,
+DC scans interleaved or not), 8-bit, greyscale or YCbCr, any integral
+sampling factors (4:4:4, 4:2:2, 4:2:0, ...), interleaved or not, with
+restart intervals in any scan. The IDCT, the chroma upsampling and the
+colour conversion are libjpeg's (islow, fancy upsampling, jdcolor.c's fixed
+point), so the pixels match libjpeg-turbo's byte for byte. A scan that
+names table slot 0 or 1 with no DHT for it gets the standard tables of T.81
+Annex K, as libjpeg gives it. A progressive file the data cuts short is
+drawn from what it holds, once its first scan is whole: the scan in
+progress refines the blocks before the cut (an earlier cut is `Truncated`).
+Where a file's scans leave AC coefficients unsent (a cut or DC-only file),
+libjpeg smooths across blocks and this decoder draws the coefficients as
+sent. Lossless, hierarchical, arithmetic-coded, 12-bit and CMYK files are
 `Unsupported`.
 
 **MJPEG**: each packet is a JPEG, usually without DHT. A packet whose AVI1
@@ -136,7 +142,9 @@ before anything is allocated; inflated PNG data is capped at exactly the size
 the header implies; LZW data is refused before its indices are allocated
 when it is too short to hold the frame, and a GIF's canvas is allocated only
 once its first frame has decoded, so a caller can refuse `Animation.width` x
-`height` first; every length, code and index is checked against what is left.
+`height` first; a progressive JPEG's coefficients take two bytes per sample
+of its padded planes; every length, code and index is checked against what
+is left.
 A malformed file returns an `ImageError`, never a crash. `fuzz/decode.ritz`
 drives every decoder, the MJPEG decoder and a PNG round trip, `fuzz/gif.ritz` plays
 GIFs to the end; `./rz test imaging` replays their corpora and findings, and
@@ -157,7 +165,9 @@ depth, tRNS, Adam7, each filter, and each way a file can be malformed.
 SHA-256 of its RGBA. The JPEG fixtures are Pillow (libjpeg-turbo) files,
 checked against libjpeg-turbo's own decode; the MJPEG ones are Pillow
 files with their DHT taken out and an AVI1 APP0 put in, and a field pair's
-expected frame weaves libjpeg-turbo's decode of each field. The BMP
+expected frame weaves libjpeg-turbo's decode of each field. The progressive
+ones are `jpegtran` transcodes of them with scan scripts, and one `cjpeg
+-progressive` file, each checked against the decode of its baseline twin. The BMP
 fixtures come from a reference encoder in `tools/make_bmp_fixtures.py`
 (standard library only), from known pixels, so their expected RGBA follows
 from the format; they cover every depth and header, bit fields, RLE
