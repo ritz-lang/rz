@@ -173,3 +173,69 @@ def test_only_a_self_contained_inline_fn_is_defined_in_the_importer(request, tmp
         assert link.returncode == 0, link.stderr[-2000:]
         run = subprocess.run([str(exe)], capture_output=True, timeout=60, check=False)
         assert run.returncode == EXIT, (opt, run.returncode)
+
+
+# The body's casts and float compare take their types from Sema: the importer
+# must type an imported inline body as the defining module does.
+FLOOR_SRC = """\
+[[always_inline]]
+pub fn floor_i(v: f64) -> i64
+    var iv: i64 = v as i64
+    if (iv as f64) > v
+        iv -= 1
+    iv
+"""
+
+# floor_i(-2.5) is -3; 40 + -3 = 37
+FLOOR_MAIN_SRC = """\
+import floor
+
+pub fn main() -> i32
+    (40 + floor_i(-2.5)) as i32
+"""
+
+
+@needs_clang
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_an_imported_inline_body_is_typed_as_in_its_module(request, tmp_path, compiler):
+    (tmp_path / "floor.ritz").write_text(FLOOR_SRC)
+    (tmp_path / "main.ritz").write_text(FLOOR_MAIN_SRC)
+    main_ll = _compile(request, compiler, tmp_path / "main.ritz", tmp_path)
+    ir_text = main_ll.read_text()
+    assert _linkage(ir_text, "floor_i") == "define available_externally", ir_text[-4000:]
+    lib_ll = _compile(request, compiler, tmp_path / "floor.ritz", tmp_path)
+    for opt in ("-O0", "-O2"):
+        exe = tmp_path / f"prog{opt}"
+        link = fast_link.clang(["clang", "-w", opt, str(main_ll), str(lib_ll), str(RITZ_START),
+                                "-o", str(exe), "-nostdlib"],
+                               capture_output=True, text=True, timeout=300, check=False)
+        assert link.returncode == 0, link.stderr[-2000:]
+        run = subprocess.run([str(exe)], capture_output=True, timeout=60, check=False)
+        assert run.returncode == 37, (opt, run.returncode)
+
+
+# A generic's instance is lowered in the importer too.
+GENERIC_SRC = """\
+pub fn dec<T>(x: T) -> T
+    x - 1
+"""
+
+GENERIC_MAIN_SRC = """\
+import gen
+
+pub fn main() -> i32
+    dec<i64>(3) as i32
+"""
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("lib, lib_src, main_src, where", [
+    ("floor", FLOOR_SRC, FLOOR_MAIN_SRC, "floor.ritz:5:9"),
+    ("gen", GENERIC_SRC, GENERIC_MAIN_SRC, "gen.ritz:2:5"),
+], ids=["inline", "generic"])
+def test_a_trap_in_an_imported_body_names_its_file(request, tmp_path, compiler, lib, lib_src,
+                                                   main_src, where):
+    (tmp_path / f"{lib}.ritz").write_text(lib_src)
+    (tmp_path / "main.ritz").write_text(main_src)
+    ir_text = _compile(request, compiler, tmp_path / "main.ritz", tmp_path).read_text()
+    assert re.search(rf'c"{re.escape(where)}: integer overflow in `-`', ir_text), ir_text[-3000:]
