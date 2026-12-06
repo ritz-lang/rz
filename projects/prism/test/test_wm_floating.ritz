@@ -1,0 +1,286 @@
+# Floating windows: a fixed-size toplevel, or one whose min size its tile
+# can't hold, floats centred over the workspace above the tiles; a resizable
+# one tiles, and its tile keeps its min size where the split allows.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+
+import input.chords { ChordAction }
+import session.tiling { TileChange, Tiling }
+import types.hints { SizeHints }
+import types.id { SurfaceId }
+import types.rect { Rect, Size }
+import wm.layout { GAP, Place, Preset, SurfaceSink, Toplevel, Tree, configure_all }
+
+# A toplevel with no hints: it tiles wherever the preset puts it.
+fn resizable(raw: u64) -> Toplevel
+    Toplevel.new(SurfaceId.new(raw), SizeHints.none())
+
+fn fixed(raw: u64, width: u32, height: u32) -> Toplevel
+    Toplevel.new(SurfaceId.new(raw), SizeHints.fixed(Size.new(width, height)))
+
+# A resizable toplevel that needs at least `width` by `height`.
+[[test_helper]]
+fn at_least(raw: u64, width: u32, height: u32) -> Toplevel
+    let min: Size = Size.new(width, height)
+    match SizeHints.new(min, min, None, None)
+        Ok(h) => Toplevel.new(SurfaceId.new(raw), h)
+        Err(_) =>
+            assert false, "min == preferred with no max is well formed"
+            resizable(raw)
+
+fn arranged(preset: Preset, windows: @Vec<Toplevel>, focused: i64) -> Tree
+    Tree.arrange(preset, span_from_vec<Toplevel>(windows), focused)
+
+# The place of surface `raw`.
+[[test_helper]]
+fn place_of(places: @Vec<Place>, raw: u64) -> Place
+    for i in 0..places.len()
+        let p: Place = places.get(i)
+        if p.surface().raw() == raw
+            return p
+    assert false, "the surface is laid out"
+    places.get(0)
+
+fn same_rect(a: Rect, b: Rect) -> bool
+    a.x == b.x and a.y == b.y and a.width == b.width and a.height == b.height
+
+# A fixed 320x480 window's place beside one tiled window on `screen`.
+[[test_helper]]
+fn calculator_on(screen: Rect) -> Place
+    var windows: Vec<Toplevel> = vec_new<Toplevel>()
+    windows.push(resizable(1))
+    windows.push(fixed(2, 320, 480))
+    let tree: Tree = arranged(Preset.Vsplit, @windows, 0)
+    let places: Vec<Place> = tree.places(screen)
+    assert places.len() == 2, "one place per window"
+    let tile: Place = place_of(@places, 1)
+    assert not tile.floating(), "the resizable window tiles"
+    assert same_rect(tile.rect(), screen), "alone in the tiling, it fills the screen"
+    let calc: Place = place_of(@places, 2)
+    assert calc.floating(), "the fixed window floats"
+    assert calc.visible(), "a floating window is shown"
+    assert calc.rect().width == 320 and calc.rect().height == 480, "at its fixed size"
+    calc
+
+[[test]]
+fn test_floating_fixed_window_is_centred_at_1280x800() -> i32
+    let r: Rect = calculator_on(Rect.full(1280, 800)).rect()
+    assert r.x == 480, "(1280 - 320) / 2"
+    assert r.y == 160, "(800 - 480) / 2"
+    0
+
+[[test]]
+fn test_floating_fixed_window_is_centred_at_3840x2160() -> i32
+    let r: Rect = calculator_on(Rect.full(3840, 2160)).rect()
+    assert r.x == 1760, "(3840 - 320) / 2"
+    assert r.y == 840, "(2160 - 480) / 2"
+    0
+
+[[test]]
+fn test_floating_window_centres_on_an_offset_workspace() -> i32
+    var windows: Vec<Toplevel> = vec_new<Toplevel>()
+    windows.push(fixed(7, 200, 100))
+    let tree: Tree = arranged(Preset.Bento, @windows, 0)
+    let places: Vec<Place> = tree.places(Rect.new(40, 20, 1000, 600))
+    assert places.len() == 1, "a lone floating window still has its place"
+    let r: Rect = places.get(0).rect()
+    assert r.x == 440 and r.y == 270, "centred in the workspace, not the screen"
+    0
+
+[[test]]
+fn test_floating_window_larger_than_the_screen_is_clamped_to_it() -> i32
+    var windows: Vec<Toplevel> = vec_new<Toplevel>()
+    windows.push(fixed(1, 2000, 300))
+    windows.push(fixed(2, 300, 2000))
+    let screen: Rect = Rect.full(1280, 800)
+    let tree: Tree = arranged(Preset.Vsplit, @windows, 0)
+    let places: Vec<Place> = tree.places(screen)
+    let wide: Rect = place_of(@places, 1).rect()
+    assert wide.x == 0 and wide.width == 1280, "as wide as the screen and no wider"
+    assert wide.y == 250 and wide.height == 300, "its height is kept and centred"
+    let tall: Rect = place_of(@places, 2).rect()
+    assert tall.y == 0 and tall.height == 800, "as tall as the screen and no taller"
+    assert tall.x == 490 and tall.width == 300, "its width is kept and centred"
+    0
+
+[[test]]
+fn test_floating_window_does_not_move_the_tiles() -> i32
+    let screen: Rect = Rect.full(1600, 900)
+    for preset_index in 0..4
+        var preset: Preset = Preset.Vsplit
+        for _ in 0..preset_index
+            preset = preset.cycled()
+        var tiled_only: Vec<Toplevel> = vec_new<Toplevel>()
+        for raw in 1..4
+            tiled_only.push(resizable(raw as u64))
+        let before: Vec<Place> = arranged(preset, @tiled_only, 1).places(screen)
+        var with_float: Vec<Toplevel> = vec_new<Toplevel>()
+        with_float.push(resizable(1))
+        with_float.push(fixed(9, 320, 480))
+        with_float.push(resizable(2))
+        with_float.push(resizable(3))
+        # Focus index 2 is window 2 in both lists.
+        let after: Vec<Place> = arranged(preset, @with_float, 2).places(screen)
+        assert after.len() == 4, "the floating window adds one place"
+        for raw in 1..4
+            let was: Place = place_of(@before, raw as u64)
+            let now: Place = place_of(@after, raw as u64)
+            assert same_rect(was.rect(), now.rect()), "a tile keeps its rect"
+            assert was.visible() == now.visible(), "and its visibility"
+    0
+
+[[test]]
+fn test_floating_windows_stack_above_the_tiles() -> i32
+    var windows: Vec<Toplevel> = vec_new<Toplevel>()
+    windows.push(fixed(1, 320, 480))
+    windows.push(resizable(2))
+    windows.push(fixed(3, 100, 100))
+    windows.push(resizable(4))
+    let places: Vec<Place> = arranged(Preset.Hsplit, @windows, 0).places(Rect.full(1280, 800))
+    assert places.len() == 4, "every window is placed"
+    assert not places.get(0).floating() and not places.get(1).floating(), "tiles first"
+    assert places.get(2).floating() and places.get(3).floating(), "floating windows last"
+    assert places.get(2).surface().raw() == 1, "floating windows keep their order"
+    assert places.get(3).surface().raw() == 3, "the later one on top"
+    0
+
+[[test]]
+fn test_floating_min_size_the_split_cannot_hold_floats() -> i32
+    var windows: Vec<Toplevel> = vec_new<Toplevel>()
+    windows.push(resizable(1))
+    windows.push(at_least(2, 600, 1000))
+    windows.push(resizable(3))
+    let screen: Rect = Rect.full(1600, 900)
+    let places: Vec<Place> = arranged(Preset.Vsplit, @windows, 0).places(screen)
+    let big: Place = place_of(@places, 2)
+    assert big.floating(), "no tile is 1000 pixels tall"
+    assert same_rect(big.rect(), Rect.new(500, 0, 600, 900)), "centred, clamped to the screen"
+    # The other two tile the screen as if the floating window were not there.
+    var two: Vec<Toplevel> = vec_new<Toplevel>()
+    two.push(resizable(1))
+    two.push(resizable(3))
+    let alone: Vec<Place> = arranged(Preset.Vsplit, @two, 0).places(screen)
+    for raw in 1..4
+        if raw != 2
+            let r: Rect = place_of(@places, raw as u64).rect()
+            assert same_rect(r, place_of(@alone, raw as u64).rect()), "the rest retile"
+    0
+
+[[test]]
+fn test_floating_the_newest_window_whose_min_cannot_share_the_split() -> i32
+    var windows: Vec<Toplevel> = vec_new<Toplevel>()
+    windows.push(at_least(1, 1000, 100))
+    windows.push(at_least(2, 1000, 100))
+    let screen: Rect = Rect.full(1600, 900)
+    let places: Vec<Place> = arranged(Preset.Vsplit, @windows, 0).places(screen)
+    let first: Place = place_of(@places, 1)
+    assert not first.floating(), "the earlier window keeps its tile"
+    assert same_rect(first.rect(), screen), "and fills the tiling alone"
+    let second: Place = place_of(@places, 2)
+    assert second.floating(), "two 1000-pixel mins can't share 1600 pixels"
+    assert same_rect(second.rect(), Rect.new(300, 400, 1000, 100)), "centred at its size"
+    0
+
+[[test]]
+fn test_floating_tile_grows_to_its_min_where_the_split_allows() -> i32
+    var windows: Vec<Toplevel> = vec_new<Toplevel>()
+    windows.push(resizable(1))
+    windows.push(at_least(2, 900, 300))
+    windows.push(resizable(3))
+    let screen: Rect = Rect.full(1600, 900)
+    let places: Vec<Place> = arranged(Preset.Vsplit, @windows, 0).places(screen)
+    let wide: Place = place_of(@places, 2)
+    assert not wide.floating(), "a min the split can hold stays tiled"
+    assert wide.rect().width == 900, "its column is exactly its min"
+    let left: Rect = place_of(@places, 1).rect()
+    let right: Rect = place_of(@places, 3).rect()
+    assert left.width == right.width, "the others share what is left"
+    assert left.width as i64 + 900 + right.width as i64 + 2 * GAP == 1600, "the columns fill"
+    assert left.x == 0 and wide.rect().x == left.right() + GAP as i32, "in order"
+    assert right.right() == 1600, "to the screen's edge"
+    0
+
+[[test]]
+fn test_floating_window_stays_shown_in_full() -> i32
+    var windows: Vec<Toplevel> = vec_new<Toplevel>()
+    windows.push(resizable(1))
+    windows.push(resizable(2))
+    windows.push(fixed(3, 320, 480))
+    let screen: Rect = Rect.full(1280, 800)
+    let on_tile: Vec<Place> = arranged(Preset.Full, @windows, 1).places(screen)
+    assert place_of(@on_tile, 2).visible(), "the focused tile is shown"
+    assert not place_of(@on_tile, 1).visible(), "the other tile is not"
+    assert place_of(@on_tile, 3).visible(), "the floating window floats over it"
+    let on_float: Vec<Place> = arranged(Preset.Full, @windows, 2).places(screen)
+    assert place_of(@on_float, 3).visible(), "the focused floating window is shown"
+    assert place_of(@on_float, 1).visible(), "over the first tile"
+    assert not place_of(@on_float, 2).visible(), "and only one tile"
+    0
+
+struct MockSink
+    surfaces: Vec<SurfaceId>
+    rects: Vec<Rect>
+
+impl SurfaceSink for MockSink
+    fn configure(self: @&MockSink, surface: SurfaceId, rect: Rect)
+        self.surfaces.push(surface)
+        self.rects.push(rect)
+
+[[test]]
+fn test_floating_rects_are_configured_through_the_sink() -> i32
+    var windows: Vec<Toplevel> = vec_new<Toplevel>()
+    windows.push(resizable(1))
+    windows.push(fixed(2, 320, 480))
+    let tree: Tree = arranged(Preset.Vsplit, @windows, 0)
+    var sink: MockSink = MockSink { surfaces: vec_new<SurfaceId>(), rects: vec_new<Rect>() }
+    configure_all(@tree, Rect.full(1280, 800), @&sink)
+    assert sink.surfaces.len() == 2, "one Configure per window"
+    assert sink.surfaces.get(1).raw() == 2, "the floating window's"
+    assert same_rect(sink.rects.get(1), Rect.new(480, 160, 320, 480)), "at its floating rect"
+    0
+
+# The focused surface's raw id, 0 when the shown desktop is empty.
+fn focused_raw(t: @Tiling) -> u64
+    match t.focused()
+        Some(surface) => surface.raw()
+        None => 0
+
+[[test]]
+fn test_floating_alt_tab_cycles_through_floating_windows() -> i32
+    let screen: Rect = Rect.full(1280, 800)
+    var t: Tiling = Tiling.new(screen)
+    var opened: Vec<SurfaceId> = vec_new<SurfaceId>()
+    for _ in 0..3
+        match t.open()
+            Some(surface) => opened.push(surface)
+            None =>
+                assert false, "the desktop has room"
+    let calc: SurfaceId = opened.get(1)
+    assert t.set_hints(calc, SizeHints.fixed(Size.new(320, 480))), "a pane takes hints"
+    assert not t.set_hints(SurfaceId.new(99), SizeHints.none()), "a stranger does not"
+    let places: Vec<Place> = t.places()
+    assert place_of(@places, calc.raw()).floating(), "the hinted pane floats"
+    # Focus starts on the newest pane, the last tile. Alt+Tab visits the
+    # tiles in order, then the floating windows; Alt+Shift+Tab reverses it.
+    var visited: Vec<u64> = vec_new<u64>()
+    for _ in 0..3
+        match t.apply(ChordAction.NextPane)
+            TileChange.Focused => visited.push(focused_raw(@t))
+            _ =>
+                assert false, "Alt+Tab moves the focus"
+    assert visited.get(0) == calc.raw(), "after the last tile, the floating window"
+    assert visited.get(1) == opened.get(0).raw(), "then round to the first tile"
+    assert visited.get(2) == opened.get(2).raw(), "then the next tile"
+    match t.apply(ChordAction.PrevPane)
+        TileChange.Focused =>
+            assert focused_raw(@t) == opened.get(0).raw(), "back one tile"
+        _ =>
+            assert false, "Alt+Shift+Tab moves the focus"
+    match t.apply(ChordAction.PrevPane)
+        TileChange.Focused =>
+            assert focused_raw(@t) == calc.raw(), "back round to the float"
+        _ =>
+            assert false, "Alt+Shift+Tab moves the focus"
+    0

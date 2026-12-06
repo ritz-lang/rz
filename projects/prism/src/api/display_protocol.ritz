@@ -28,6 +28,9 @@
 #   LaunchReply    u32 request, u32 pid
 #   SwitchTo       u32 desktop, u32 transition, u32 edge
 #   SetDesktop     u32 surface, u32 desktop
+#   SetSizeHint    u32 surface, u32 min_width, u32 min_height,
+#                  u32 preferred_width, u32 preferred_height,
+#                  u32 max_width, u32 max_height
 #
 # Server messages ("Server -> client"):
 #
@@ -53,7 +56,9 @@
 # id and geometry over the control channel"; the message list omits it. Its
 # `handle` is where prismd's SHM grant landed in the client's capability
 # table, the only way the client can name the object to map it, and `bytes`
-# is the object's size, a whole number of pages.
+# is the object's size, a whole number of pages. SetSizeHint spells "no
+# max" on an axis as a max of 0 (docs/TEMPEST.md §4); a hint whose sizes
+# contradict each other is refused.
 
 import ritzlib.endian {
     endian_read_u32_le, endian_read_u64_le, endian_write_u32_le,
@@ -63,7 +68,8 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView, strview_from_bytes }
-import types.rect { Rect }
+import types.hints { SizeHints }
+import types.rect { Rect, Size }
 
 # The version Connect announces.
 pub const PROTOCOL_VERSION: u32 = 1
@@ -103,6 +109,7 @@ const OP_SET_LAYER: u8 = 9
 const OP_LAUNCH_REPLY: u8 = 10
 const OP_SWITCH_TO: u8 = 11
 const OP_SET_DESKTOP: u8 = 12
+const OP_SET_SIZE_HINT: u8 = 13
 
 const OP_WELCOME: u8 = 1
 const OP_CREATE_BUFFER: u8 = 2
@@ -121,6 +128,9 @@ const OP_DISPLAY_CHANGED: u8 = 14
 
 const RECT_WIRE_BYTES: i64 = 16
 
+# A SetSizeHint max on an axis with no limit.
+const UNBOUNDED: u32 = 0
+
 # Why a frame is not a message.
 pub enum ProtocolError
     Truncated                    # a field runs past the frame
@@ -131,6 +141,7 @@ pub enum ProtocolError
     TextTooLong                  # a string above MAX_TEXT_BYTES
     MessageTooLong               # the encoded frame exceeds the channel
     TrailingBytes                # the frame has bytes after the message
+    BadSizeHint                  # a SetSizeHint whose sizes contradict each other
 
 # A surface's role (docs/ARCHITECTURE_V2.md, Roles), as the wire spells it.
 pub enum Role: u8
@@ -210,6 +221,11 @@ pub struct SurfaceDesktop
     surface: u32
     desktop: u32
 
+# The sizes a client can draw a surface at.
+pub struct SurfaceHint
+    surface: u32
+    hints: SizeHints
+
 # One message a client sends to prismd.
 pub enum ClientMessage
     Connect(Connect)
@@ -224,6 +240,7 @@ pub enum ClientMessage
     LaunchReply(LaunchReply)
     SwitchTo(DesktopSwitch)
     SetDesktop(SurfaceDesktop)
+    SetSizeHint(SurfaceHint)
 
 # --- Server -> client ---
 
@@ -363,6 +380,11 @@ impl Writer
         self.at += sv.len
         Ok(())
 
+    fn put_size(self: @&Writer, s: Size) -> Result<(), ProtocolError>
+        self.put_u32(s.width)?
+        self.put_u32(s.height)?
+        Ok(())
+
     fn put_rect(self: @&Writer, r: Rect) -> Result<(), ProtocolError>
         self.put_i32(r.x)?
         self.put_i32(r.y)?
@@ -435,6 +457,13 @@ pub fn client_encode(msg: ClientMessage, out: [u8]) -> Result<i64, ProtocolError
             w.put_u8(OP_SET_DESKTOP)?
             w.put_u32(d.surface)?
             w.put_u32(d.desktop)?
+        ClientMessage.SetSizeHint(h) =>
+            w.put_u8(OP_SET_SIZE_HINT)?
+            w.put_u32(h.surface)?
+            w.put_size(h.hints.min())?
+            w.put_size(h.hints.preferred())?
+            w.put_u32(h.hints.max_width().unwrap_or(UNBOUNDED))?
+            w.put_u32(h.hints.max_height().unwrap_or(UNBOUNDED))?
     Ok(w.at)
 
 # The frame `msg` encodes to, written into `out`; its length.
@@ -554,6 +583,26 @@ impl Reader
         let bytes: [u8] = self.buf[start..self.at]
         Ok(strview_from_bytes(bytes))
 
+    fn read_size(self: @&Reader) -> Result<Size, ProtocolError>
+        let width: u32 = self.read_u32()?
+        let height: u32 = self.read_u32()?
+        Ok(Size.new(width, height))
+
+    # A SetSizeHint body after its surface: min, preferred, then max.
+    fn read_hints(self: @&Reader) -> Result<SizeHints, ProtocolError>
+        let min: Size = self.read_size()?
+        let preferred: Size = self.read_size()?
+        let max_width: Option<u32> = self.read_limit()?
+        let max_height: Option<u32> = self.read_limit()?
+        match SizeHints.new(min, preferred, max_width, max_height)
+            Ok(h) => Ok(h)
+            Err(_) => Err(ProtocolError.BadSizeHint)
+
+    # One axis of a max size: None for UNBOUNDED.
+    fn read_limit(self: @&Reader) -> Result<Option<u32>, ProtocolError>
+        let raw: u32 = self.read_u32()?
+        Ok(if raw == UNBOUNDED then None else Some(raw))
+
     fn read_rect(self: @&Reader) -> Result<Rect, ProtocolError>
         let x: i32 = self.read_i32()?
         let y: i32 = self.read_i32()?
@@ -646,6 +695,11 @@ pub fn client_decode(frame: [u8]) -> Result<ClientMessage, ProtocolError>
             ClientMessage.SetDesktop(SurfaceDesktop {
                 surface: r.read_u32()?,
                 desktop: r.read_u32()?,
+            })
+        OP_SET_SIZE_HINT =>
+            ClientMessage.SetSizeHint(SurfaceHint {
+                surface: r.read_u32()?,
+                hints: r.read_hints()?,
             })
         _ =>
             return Err(ProtocolError.UnknownOp(op))
