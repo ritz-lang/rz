@@ -1,0 +1,415 @@
+# text_dump: an HTML page as plain text, laid out the way `lynx -dump`
+# prints one. Blocks start on their own lines, headings are underlined, list
+# items bulleted or numbered, and links numbered, with a list of references
+# at the end. Whitespace collapses as CSS's `white-space: normal` collapses
+# it, except inside <pre>. lexis parses the page; this module lays out the
+# events it emits.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.url { Url }
+import ritzlib.utf8 { utf8_count }
+
+import lexis.dom.tag { Tag }
+import lexis.event { CommentEvent, DoctypeEvent, ElementEndEvent, ElementStartEvent, EventSink }
+import lexis.event { ParseErrorEvent, ParseWarningEvent, TextEvent }
+import lexis.lexis { html_parser_new, html_parser_run }
+
+import lib.charset { charset_param }
+
+# Columns each list level, blockquote or definition indents its content by.
+const INDENT_STEP: i64 = 2
+const BULLET: StrView = "* "
+# The largest `<ol start>` honoured: numbering from it can't overflow.
+const MAX_LIST_START: i64 = 1_000_000_000
+
+# A page as text.
+pub struct Page
+    text: String                    # the layout, then the references
+    meta_charset: Option<String>    # the charset the page's <meta> declares
+
+impl Page
+    # The charset the page's <meta> declares, or None. Views the Page.
+    pub fn meta_charset_value(self: @Page) -> Option<StrView>
+        match self.meta_charset
+            Some(label) => Some(label.as_view())
+            None => None
+
+# Lay out `html` as text. Relative links in the references are resolved
+# against `base` when there is one, and printed as written otherwise.
+pub fn dump_html(html: StrView, base: Option<@Url>) -> Page
+    var hp = html_parser_new(html, layout_new())
+    html_parser_run(hp)
+    var layout: Layout = hp.tree_builder.sink
+    layout.finish()
+    if not layout.links.is_empty()
+        append_references(@&layout.out, @layout.links, base)
+    Page { text: layout.out, meta_charset: layout.meta_charset }
+
+# "References" and one numbered line per link, as lynx ends a dump.
+fn append_references(out: @&String, links: @Vec<String>, base: Option<@Url>)
+    out.push_str("\nReferences\n\n")
+    for i in 0..links.len()
+        let href: StrView = links[i].as_view()
+        let number = i + 1
+        let pad: StrView = if number < 10 then "   " else if number < 100 then "  " else " "
+        match resolve(href, base)
+            Some(url) => format_into(out, "{pad}{number}. {url.as_view()}\n")
+            None => format_into(out, "{pad}{number}. {href}\n")
+
+# `href` as an absolute URL, or None when there is no base or it doesn't join.
+fn resolve(href: StrView, base: Option<@Url>) -> Option<String>
+    match base
+        Some(url) =>
+            match url.join(href)
+                Ok(joined) => Some(joined.to_string())
+                Err(_) => None
+        None => None
+
+# =============================================================================
+# Layout: an EventSink that writes the text
+# =============================================================================
+
+# How an element breaks the flow of text around it.
+enum Flow
+    Inline
+    Line            # on lines of its own
+    Paragraph       # on lines of its own, with a blank line before and after
+    Hidden          # not shown, nor anything inside it
+
+# The break owed before the next thing written, the largest asked for.
+enum Break
+    NoBreak
+    Line
+    Blank
+
+enum ListKind
+    Bulleted
+    Numbered
+
+struct ListLevel
+    kind: ListKind
+    next: i64                       # the number of the next numbered item
+
+struct Layout
+    out: String
+    links: Vec<String>              # each link's href, in reference order
+    link_marks: Vec<Option<i64>>    # per open <a>: its reference number
+    lists: Vec<ListLevel>
+    indent: i64
+    marker: String                  # the next line's list marker, or ""
+    owed: Break
+    space_owed: bool                # collapsed whitespace not yet written
+    hidden_depth: i64
+    pre_depth: i64
+    meta_charset: Option<String>
+
+fn layout_new() -> Layout
+    Layout {
+        out: string_new(), links: vec_new<String>(), link_marks: vec_new<Option<i64>>(),
+        lists: vec_new<ListLevel>(), indent: 0, marker: string_new(), owed: Break.NoBreak,
+        space_owed: false, hidden_depth: 0, pre_depth: 0, meta_charset: None,
+    }
+
+fn flow_of(tag: Tag) -> Flow
+    match tag
+        Head | Script | Style | Template | Title => Flow.Hidden
+        P | H1 | H2 | H3 | H4 | H5 | H6 | Pre | Blockquote | Dl | Table => Flow.Paragraph
+        Figure | Hr | Listing | Xmp | Plaintext | Ul | Ol | Menu | Dir => Flow.Paragraph
+        Html | Body | Div | Section | Article | Header | Footer | Nav | Main => Flow.Line
+        Aside | Address | Hgroup | Search | Center | Details | Summary | Dialog => Flow.Line
+        Form | Fieldset | Legend | Figcaption | Caption | Li | Dt | Dd | Tr | Br => Flow.Line
+        Option | Textarea | Select | Thead | Tbody | Tfoot | Noscript => Flow.Line
+        _ => Flow.Inline            # CSS's default display for everything else
+
+fn indents(tag: Tag) -> bool
+    match tag
+        Ul | Ol | Menu | Dir | Blockquote | Dd => true
+        _ => false
+
+fn is_preformatted(tag: Tag) -> bool
+    match tag
+        Pre | Listing | Xmp | Plaintext | Textarea => true
+        _ => false
+
+fn underline_of(tag: Tag) -> Option<u8>
+    match tag
+        H1 => Some('=')
+        H2 | H3 | H4 | H5 | H6 => Some('-')
+        _ => None
+
+fn is_html_space(b: u8) -> bool
+    b == ' ' or b == '\t' or b == '\n' or b == '\r' or b == 12    # 12: form feed
+
+fn break_rank(b: Break) -> i64
+    match b
+        NoBreak => 0
+        Line => 1
+        Blank => 2
+
+impl Layout
+    fn owe(self: @&Layout, b: Break)
+        if break_rank(b) > break_rank(self.owed)
+            self.owed = b
+
+    fn at_line_start(self: @Layout) -> bool
+        self.out.is_empty() or self.out.ends_with("\n")
+
+    fn end_line(self: @&Layout)
+        if not self.at_line_start()
+            self.out.push('\n')
+
+    # Write the break owed. Nothing is owed before the first line of a page.
+    fn settle_break(self: @&Layout)
+        if not self.out.is_empty()
+            match self.owed
+                NoBreak => pass
+                Line => self.end_line()
+                Blank =>
+                    self.end_line()
+                    if not self.out.ends_with("\n\n")
+                        self.out.push('\n')
+        self.owed = Break.NoBreak
+
+    # Settle the break owed and, at the start of a line, write its indent
+    # and list marker, ready for content.
+    fn begin_content(self: @&Layout)
+        self.settle_break()
+        if not self.at_line_start()
+            return
+        self.space_owed = false
+        if self.marker.is_empty()
+            self.push_spaces(self.indent)
+        else
+            self.push_spaces(self.indent - INDENT_STEP)
+            self.out.push_str(self.marker.as_view())
+            self.marker.clear()
+
+    fn push_spaces(self: @&Layout, n: i64)
+        for _ in 0..n
+            self.out.push(' ')
+
+    # Write one byte of visible content, after any break or space owed. A
+    # space owed at a break is dropped: a line starts with no space.
+    fn put_content(self: @&Layout, b: u8)
+        match self.owed
+            NoBreak =>
+                if self.space_owed and not self.at_line_start()
+                    self.out.push(' ')
+            Line | Blank => pass
+        self.begin_content()
+        self.space_owed = false
+        self.out.push(b)
+
+    fn put_text(self: @&Layout, text: StrView)
+        for b in text
+            if is_html_space(b)
+                self.space_owed = true
+            else
+                self.put_content(b)
+
+    # Preformatted text keeps its spaces and line breaks.
+    fn put_preformatted(self: @&Layout, text: StrView)
+        for b in text
+            if b == '\n'
+                self.settle_break()
+            else
+                self.begin_content()
+            self.out.push(b)
+
+    # A link's `[n]`, right after its text: a space owed before it stays
+    # owed, for the word after it.
+    fn put_link_mark(self: @&Layout, number: i64)
+        let owed_space = self.space_owed
+        self.begin_content()
+        format_into(@&self.out, "[{number}]")
+        self.space_owed = owed_space
+
+    fn line_break(self: @&Layout)
+        match self.owed
+            NoBreak =>
+                if not self.out.is_empty()
+                    self.out.push('\n')
+            Line | Blank => pass
+        self.space_owed = false
+
+    # Underline the heading just written, to the width of its last line.
+    fn underline(self: @&Layout, rule: u8)
+        if self.at_line_start()
+            return
+        let text: StrView = self.out.as_view()
+        let newline: i64 = text.rfind("\n")
+        let line: StrView = if newline < text.len then text.skip(newline + 1) else text
+        let words: StrView = line.trim_start()
+        let lead: i64 = line.len - words.len
+        let width: i64 = utf8_count(words.as_bytes())
+        self.out.push('\n')
+        self.push_spaces(lead)
+        for _ in 0..width
+            self.out.push(rule)
+
+    # A list, numbered from its `start` attribute when that is a number in
+    # range, else from 1.
+    fn open_list(self: @&Layout, kind: ListKind, event: @ElementStartEvent)
+        var first: i64 = 1
+        match event.attr("start")
+            Some(text) =>
+                let asked: i64 = text.trim().parse_i64().unwrap_or(1)
+                if asked >= -MAX_LIST_START and asked <= MAX_LIST_START
+                    first = asked
+            None => pass
+        self.lists.push(ListLevel { kind: kind, next: first })
+
+    fn open_list_item(self: @&Layout)
+        self.marker.clear()
+        if self.lists.is_empty()
+            self.marker.push_str(BULLET)
+            return
+        let at: i64 = self.lists.len() - 1
+        match self.lists[at].kind
+            Bulleted => self.marker.push_str(BULLET)
+            Numbered =>
+                let number = self.lists[at].next
+                format_into(@&self.marker, "{number}. ")
+                self.lists[at].next = number + 1
+
+    fn open_link(self: @&Layout, event: @ElementStartEvent)
+        match event.attr("href")
+            Some(href) =>
+                self.links.push(string_from(href.trim()))
+                self.link_marks.push(Some(self.links.len()))
+            None => self.link_marks.push(None)
+
+    fn close_link(self: @&Layout)
+        if self.link_marks.is_empty()
+            return
+        match self.link_marks.pop()
+            Some(number) => self.put_link_mark(number)
+            None => pass
+
+    # The charset a <meta charset> or <meta http-equiv=content-type>
+    # declares; the first declaration wins.
+    fn note_meta(self: @&Layout, event: @ElementStartEvent)
+        if self.meta_charset.is_some()
+            return
+        match event.attr("charset")
+            Some(label) =>
+                self.meta_charset = Some(string_from(label.trim()))
+                return
+            None => pass
+        match event.attr("content")
+            Some(content) =>
+                match charset_param(content)
+                    Some(label) => self.meta_charset = Some(string_from(label))
+                    None => pass
+            None => pass
+
+    fn start_element(self: @&Layout, event: @ElementStartEvent)
+        let tag = event.tag
+        match tag
+            Meta => self.note_meta(event)
+            _ => pass
+        let flow = flow_of(tag)
+        match flow
+            Hidden =>
+                self.hidden_depth += 1
+                return
+            Inline | Line | Paragraph => pass
+        if self.hidden_depth > 0
+            return
+        let nested: bool = not self.lists.is_empty() and indents(tag)
+        match tag
+            Br =>
+                self.line_break()
+                return
+            Ul | Menu | Dir => self.open_list(ListKind.Bulleted, event)
+            Ol => self.open_list(ListKind.Numbered, event)
+            Li => self.open_list_item()
+            A => self.open_link(event)
+            Td | Th => self.space_owed = true
+            _ => pass
+        self.owe_around(flow, nested)
+        if indents(tag)
+            self.indent += INDENT_STEP
+        if is_preformatted(tag)
+            self.pre_depth += 1
+
+    fn end_element(self: @&Layout, event: @ElementEndEvent)
+        let tag = event.tag
+        let flow = flow_of(tag)
+        match flow
+            Hidden =>
+                if self.hidden_depth > 0
+                    self.hidden_depth -= 1
+                return
+            Inline | Line | Paragraph => pass
+        if self.hidden_depth > 0
+            return
+        match tag
+            Ul | Ol | Menu | Dir =>
+                if not self.lists.is_empty()
+                    self.lists.pop()
+            A => self.close_link()
+            Td | Th => self.space_owed = true
+            _ => pass
+        match underline_of(tag)
+            Some(rule) => self.underline(rule)
+            None => pass
+        if indents(tag)
+            self.indent -= INDENT_STEP
+        if is_preformatted(tag) and self.pre_depth > 0
+            self.pre_depth -= 1
+        self.owe_around(flow, not self.lists.is_empty() and indents(tag))
+
+    # The break a block owes at its start and end. A list or quote inside a
+    # list item sits on its own lines without blank ones.
+    fn owe_around(self: @&Layout, flow: Flow, nested: bool)
+        match flow
+            Paragraph => self.owe(if nested then Break.Line else Break.Blank)
+            Line => self.owe(Break.Line)
+            Inline | Hidden => pass
+
+    fn put_event_text(self: @&Layout, text: StrView)
+        if self.hidden_depth > 0
+            return
+        if self.pre_depth > 0
+            self.put_preformatted(text)
+        else
+            self.put_text(text)
+
+    # End the text with exactly one newline.
+    fn finish(self: @&Layout)
+        while self.out.ends_with("\n") or self.out.ends_with(" ")
+            self.out.pop()
+        if not self.out.is_empty()
+            self.out.push('\n')
+
+impl EventSink for Layout
+    fn on_document_start(self: @&Layout)
+        pass
+
+    fn on_document_end(self: @&Layout)
+        pass
+
+    fn on_element_start(self: @&Layout, event: @ElementStartEvent)
+        self.start_element(event)
+
+    fn on_element_end(self: @&Layout, event: @ElementEndEvent)
+        self.end_element(event)
+
+    fn on_text(self: @&Layout, event: @TextEvent)
+        self.put_event_text(event.content)
+
+    fn on_comment(self: @&Layout, event: @CommentEvent)
+        pass
+
+    fn on_doctype(self: @&Layout, event: @DoctypeEvent)
+        pass
+
+    fn on_error(self: @&Layout, event: @ParseErrorEvent)
+        pass
+
+    fn on_warning(self: @&Layout, event: @ParseWarningEvent)
+        pass

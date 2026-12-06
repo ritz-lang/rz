@@ -126,6 +126,13 @@ class _HiddenUses(NameResolver):
         self.found.append(message)
 
     def _check_expr(self, expr: rast.Expr, scope: Scope):
+        if isinstance(expr, rast.StructLit) and expr.qualifier:
+            # `E.V { .. }` uses the enum E. Its variant V is no top-level
+            # name, so a struct V that another module declares is not used.
+            self._use(expr.qualifier, expr.span)
+            for _field, value in expr.fields:
+                self._check_expr(value, scope)
+            return
         if isinstance(expr, rast.Ident) and not scope.contains(expr.name):
             self._use(expr.name, expr.span)
         elif (isinstance(expr, rast.Call) and isinstance(expr.func, rast.Ident)

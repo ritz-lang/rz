@@ -2,16 +2,16 @@
 #
 # One Python fixture (test/fixture_server.py) prints the port it bound and
 # serves fixed endpoints. The cases: a 200 body, chunked, gzip, a redirect
-# chain, a redirect loop that hits the cap, 404 with and without --fail,
-# HEAD, an atomic -o write and a slow server against --max-time. No public
-# URL is touched.
+# chain, the same body by the name `localhost`, a redirect loop that hits the
+# cap, 404 with and without --fail, HEAD, an atomic -o write and a slow
+# server against --max-time. No public URL is touched.
 
 import ritzlib.fs { read_file, unlink }
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec }
 import ritzlib.option { Option }
 import ritzlib.process { Process, spawn }
 import ritzlib.span { span_from_ptr }
-import ritzlib.string { String, string_from, string_new }
+import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { sandbox_path }
 
@@ -19,22 +19,14 @@ import http.tcp { TcpStream }
 
 import lib.exit { ExitCode }
 import lib.fetch { FetchError, fetch }
-import lib.options { BodyKind, Header, Options, Output }
+import lib.options { Options }
 import lib.output { Destination }
+import lib.dns_resolve { resolve_dns }
 import lib.tcp_dial { dial_tcp }
 
 [[test_helper]]
 fn default_opts() -> Options
-    Options {
-        url: "", output: Output.Stdout,
-        headers: vec_new<Header>(), head: false, silent: false,
-        verbose: false, compressed: false, fail_on_status: false,
-        max_time_ms: None, max_redirects: 10,
-        retry: 0, retry_delay_ms: None, retry_max_time_ms: None,
-        method: None, body: string_new(), body_kind: BodyKind.None,
-        upload: None, continue_at: None, range: None,
-        cacert: None, insecure: false, allow_downgrade: false,
-    }
+    Options.for_url("")
 
 [[test_helper]]
 fn with_path(base: @String, path: StrView) -> String
@@ -59,7 +51,7 @@ fn test_live_plain_http_endpoints() -> i32
     # A plain 200 body.
     let body_url = with_path(@base, "/body")
     let plain = default_opts()
-    match fetch<TcpStream>(body_url.as_view(), @plain, dial_tcp)
+    match fetch<TcpStream>(body_url.as_view(), @plain, dial_tcp, resolve_dns)
         Ok(result) =>
             assert result.status == 200, "200 status"
             assert result.body.as_view().eq("hello grab\n"), "the body"
@@ -67,9 +59,21 @@ fn test_live_plain_http_endpoints() -> i32
             assert false, "the 200 body should fetch"
             pass
 
+    # A host name resolves through /etc/hosts to the same server.
+    var named_url: String = string_from("http://localhost:")
+    named_url.push_i64(port)
+    named_url.push_str("/body")
+    match fetch<TcpStream>(named_url.as_view(), @plain, dial_tcp, resolve_dns)
+        Ok(result) =>
+            assert result.status == 200, "200 status by name"
+            assert result.body.as_view().eq("hello grab\n"), "the body by name"
+        Err(_) =>
+            assert false, "localhost resolves and fetches"
+            pass
+
     # A chunked body, decoded by http's client.
     let chunked_url = with_path(@base, "/chunked")
-    match fetch<TcpStream>(chunked_url.as_view(), @plain, dial_tcp)
+    match fetch<TcpStream>(chunked_url.as_view(), @plain, dial_tcp, resolve_dns)
         Ok(result) =>
             assert result.body.as_view().eq("hello grab\n"), "the chunked body"
             pass
@@ -79,7 +83,7 @@ fn test_live_plain_http_endpoints() -> i32
 
     # A gzip body, decoded by squeeze.
     let gzip_url = with_path(@base, "/gzip")
-    match fetch<TcpStream>(gzip_url.as_view(), @plain, dial_tcp)
+    match fetch<TcpStream>(gzip_url.as_view(), @plain, dial_tcp, resolve_dns)
         Ok(result) =>
             assert result.body.as_view().eq("gzipped body\n"), "the gzip body"
             pass
@@ -89,7 +93,7 @@ fn test_live_plain_http_endpoints() -> i32
 
     # A redirect chain ends on the body.
     let redirect_url = with_path(@base, "/redirect1")
-    match fetch<TcpStream>(redirect_url.as_view(), @plain, dial_tcp)
+    match fetch<TcpStream>(redirect_url.as_view(), @plain, dial_tcp, resolve_dns)
         Ok(result) =>
             assert result.body.as_view().eq("hello grab\n"), "the redirected body"
             let final = result.final_url.to_string()
@@ -100,7 +104,7 @@ fn test_live_plain_http_endpoints() -> i32
 
     # A redirect loop hits the cap.
     let loop_url = with_path(@base, "/loop")
-    match fetch<TcpStream>(loop_url.as_view(), @plain, dial_tcp)
+    match fetch<TcpStream>(loop_url.as_view(), @plain, dial_tcp, resolve_dns)
         Err(why) =>
             match why
                 FetchError.TooManyRedirects(limit) =>
@@ -114,7 +118,7 @@ fn test_live_plain_http_endpoints() -> i32
 
     # 404 without --fail is a normal reply.
     let missing_url = with_path(@base, "/notfound")
-    match fetch<TcpStream>(missing_url.as_view(), @plain, dial_tcp)
+    match fetch<TcpStream>(missing_url.as_view(), @plain, dial_tcp, resolve_dns)
         Ok(result) =>
             assert result.status == 404, "404 status"
             assert result.body.as_view().eq("missing\n"), "the 404 body"
@@ -125,7 +129,7 @@ fn test_live_plain_http_endpoints() -> i32
     # 404 with --fail is an error.
     var failing = default_opts()
     failing.fail_on_status = true
-    match fetch<TcpStream>(missing_url.as_view(), @failing, dial_tcp)
+    match fetch<TcpStream>(missing_url.as_view(), @failing, dial_tcp, resolve_dns)
         Err(why) =>
             match why
                 FetchError.HttpStatus(code) =>
@@ -141,7 +145,7 @@ fn test_live_plain_http_endpoints() -> i32
     var heading = default_opts()
     heading.head = true
     let head_url = with_path(@base, "/head")
-    match fetch<TcpStream>(head_url.as_view(), @heading, dial_tcp)
+    match fetch<TcpStream>(head_url.as_view(), @heading, dial_tcp, resolve_dns)
         Ok(result) =>
             assert result.status == 200, "HEAD status"
             assert result.head.starts_with("HTTP/1.1 200"), "the head"
@@ -155,7 +159,7 @@ fn test_live_plain_http_endpoints() -> i32
     timed.max_time_ms = Some(1000)
     let slow_url = with_path(@base, "/slow")
     let timed_out: ExitCode = ExitCode.TimedOut
-    match fetch<TcpStream>(slow_url.as_view(), @timed, dial_tcp)
+    match fetch<TcpStream>(slow_url.as_view(), @timed, dial_tcp, resolve_dns)
         Err(why) =>
             let code: ExitCode = why.exit_code()
             assert code.code() == timed_out.code(), "the timeout code"
@@ -166,7 +170,7 @@ fn test_live_plain_http_endpoints() -> i32
 
     # A body over the cap is refused, not buffered whole.
     let huge_url = with_path(@base, "/huge")
-    match fetch<TcpStream>(huge_url.as_view(), @plain, dial_tcp)
+    match fetch<TcpStream>(huge_url.as_view(), @plain, dial_tcp, resolve_dns)
         Err(why) =>
             match why
                 FetchError.TooLarge(limit) =>
@@ -181,7 +185,7 @@ fn test_live_plain_http_endpoints() -> i32
     # -o writes the body atomically.
     let out_path: String = sandbox_path("grab_live", ".out")
     unlink(out_path.as_view())
-    match fetch<TcpStream>(body_url.as_view(), @plain, dial_tcp)
+    match fetch<TcpStream>(body_url.as_view(), @plain, dial_tcp, resolve_dns)
         Ok(result) =>
             match Destination.File(out_path.clone()).write(result.body.as_view().as_bytes())
                 Ok(_) => pass

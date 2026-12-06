@@ -5,7 +5,7 @@
 # fetches through cryptosec's TlsStream. Every case skips, naming why, when
 # openssl is not on PATH.
 
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec }
 import ritzlib.io
 import ritzlib.option { Option }
 import ritzlib.process { Process, find_command, spawn }
@@ -19,24 +19,16 @@ import cryptosec.tls13_stream { TlsError }
 import http.tcp { TcpStream }
 
 import lib.fetch { FetchError, fetch }
-import lib.options { BodyKind, Header, Options, Output }
+import lib.options { Options }
 import lib.tls { Trust, insecure_warning, secure_conn }
+import lib.dns_resolve { resolve_dns }
 import lib.tcp_dial { dial_tcp }
 
 const GZIP_BODY: StrView = "gzipped body\n"
 
 [[test_helper]]
 fn default_opts() -> Options
-    Options {
-        url: "", output: Output.Stdout,
-        headers: vec_new<Header>(), head: false, silent: false,
-        verbose: false, compressed: false, fail_on_status: false,
-        max_time_ms: None, max_redirects: 10,
-        retry: 0, retry_delay_ms: None, retry_max_time_ms: None,
-        method: None, body: string_new(), body_kind: BodyKind.None,
-        upload: None, continue_at: None, range: None,
-        cacert: None, insecure: false, allow_downgrade: false,
-    }
+    Options.for_url("")
 
 # ============================================================================
 # openssl harness: a CA and a leaf, both thrown away
@@ -170,7 +162,7 @@ fn test_tls_reads_a_body_and_a_gzip_body() -> i32
     opts.cacert = Some(ca.pem.as_view())
 
     let body_url: String = https_url(@fx, "/body")
-    match fetch<TcpStream>(body_url.as_view(), @opts, dial_tcp)
+    match fetch<TcpStream>(body_url.as_view(), @opts, dial_tcp, resolve_dns)
         Ok(result) =>
             assert result.status == 200, "200 status"
             assert result.body.as_view().eq("hello grab\n"), "the body over TLS"
@@ -179,7 +171,7 @@ fn test_tls_reads_a_body_and_a_gzip_body() -> i32
             pass
 
     let gzip_url: String = https_url(@fx, "/gzip")
-    match fetch<TcpStream>(gzip_url.as_view(), @opts, dial_tcp)
+    match fetch<TcpStream>(gzip_url.as_view(), @opts, dial_tcp, resolve_dns)
         Ok(result) =>
             assert result.body.as_view().eq(GZIP_BODY), "gzip over TLS is decoded"
         Err(_) =>
@@ -246,7 +238,7 @@ fn test_tls_refuses_a_wrong_hostname() -> i32
     opts.cacert = Some(ca.pem.as_view())
 
     let url: String = https_url(@fx, "/body")
-    match fetch<TcpStream>(url.as_view(), @opts, dial_tcp)
+    match fetch<TcpStream>(url.as_view(), @opts, dial_tcp, resolve_dns)
         Ok(_) =>
             assert false, "a name the leaf does not carry is refused"
             pass
@@ -265,6 +257,31 @@ fn test_tls_refuses_a_wrong_hostname() -> i32
             assert code == 60, "a certificate failure is exit 60"
     0
 
+# A URL that names its host checks the certificate against that name, not
+# against the address the name resolved to.
+[[test]]
+fn test_tls_verifies_a_named_host_by_its_name() -> i32
+    let bin: String = match openssl_or_skip("named host")
+        Some(b) => b
+        None => return 0
+    let ca: Authority = generate_authority(bin.as_view(), "grab_tls_named")
+    let leaf: Leaf = generate_leaf(bin.as_view(), "grab_tls_named", @ca, "localhost", 1)
+    let fx: Fixture = start_fixture(leaf.pem.as_view(), leaf.key.as_view())
+    var opts = default_opts()
+    opts.cacert = Some(ca.pem.as_view())
+
+    var url: String = string_from("https://localhost:")
+    url.push_i64(fx.tls_port)
+    url.push_str("/body")
+    match fetch<TcpStream>(url.as_view(), @opts, dial_tcp, resolve_dns)
+        Ok(result) =>
+            assert result.body.as_view().eq("hello grab\n"), "the body over TLS by name"
+        Err(why) =>
+            eprintln("{why.describe().as_view()}")
+            assert false, "a leaf naming localhost verifies for https://localhost"
+            pass
+    0
+
 [[test]]
 fn test_tls_refuses_an_unknown_ca_without_cacert() -> i32
     let bin: String = match openssl_or_skip("unknown CA")
@@ -277,7 +294,7 @@ fn test_tls_refuses_an_unknown_ca_without_cacert() -> i32
     # which cannot happen. A host with no system bundle reports the store.
     let opts = default_opts()
     let url: String = https_url(@fx, "/body")
-    match fetch<TcpStream>(url.as_view(), @opts, dial_tcp)
+    match fetch<TcpStream>(url.as_view(), @opts, dial_tcp, resolve_dns)
         Ok(_) =>
             assert false, "a chain the system store cannot anchor is refused"
             pass
@@ -310,7 +327,7 @@ fn test_tls_cacert_replaces_the_trusted_roots() -> i32
     opts.cacert = Some(other.pem.as_view())
 
     let url: String = https_url(@fx, "/body")
-    match fetch<TcpStream>(url.as_view(), @opts, dial_tcp)
+    match fetch<TcpStream>(url.as_view(), @opts, dial_tcp, resolve_dns)
         Ok(_) =>
             assert false, "--cacert names the only trusted root"
             pass
@@ -339,7 +356,7 @@ fn test_tls_insecure_skips_verification() -> i32
     opts.insecure = true
 
     let url: String = https_url(@fx, "/body")
-    match fetch<TcpStream>(url.as_view(), @opts, dial_tcp)
+    match fetch<TcpStream>(url.as_view(), @opts, dial_tcp, resolve_dns)
         Ok(result) =>
             assert result.body.as_view().eq("hello grab\n"), "an insecure fetch succeeds"
         Err(_) =>
@@ -363,7 +380,7 @@ fn test_tls_follows_a_redirect_from_http_to_https() -> i32
     opts.cacert = Some(ca.pem.as_view())
 
     let url: String = http_url(@fx, "/to-tls")
-    match fetch<TcpStream>(url.as_view(), @opts, dial_tcp)
+    match fetch<TcpStream>(url.as_view(), @opts, dial_tcp, resolve_dns)
         Ok(result) =>
             assert result.body.as_view().eq("hello grab\n"), "the redirected body"
             let final: String = result.final_url.to_string()
@@ -385,7 +402,7 @@ fn test_tls_refuses_an_https_to_http_downgrade() -> i32
     opts.cacert = Some(ca.pem.as_view())
 
     let url: String = https_url(@fx, "/to-http")
-    match fetch<TcpStream>(url.as_view(), @opts, dial_tcp)
+    match fetch<TcpStream>(url.as_view(), @opts, dial_tcp, resolve_dns)
         Ok(_) =>
             assert false, "a downgrade is refused without the opt-in"
             pass
@@ -399,7 +416,7 @@ fn test_tls_refuses_an_https_to_http_downgrade() -> i32
     var allowed = default_opts()
     allowed.cacert = Some(ca.pem.as_view())
     allowed.allow_downgrade = true
-    match fetch<TcpStream>(url.as_view(), @allowed, dial_tcp)
+    match fetch<TcpStream>(url.as_view(), @allowed, dial_tcp, resolve_dns)
         Ok(result) =>
             assert result.body.as_view().eq("hello grab\n"), "the opted-in downgrade follows"
             let final: String = result.final_url.to_string()

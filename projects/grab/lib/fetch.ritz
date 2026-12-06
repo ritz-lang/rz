@@ -2,15 +2,16 @@
 #
 # `exchange` is one request and response over any `http.stream.Stream`, so a
 # test drives it with canned bytes and the same code runs over a socket. A
-# Wire names the method, body and range that request carries; a 206 is held
-# to its Content-Range and a 416 is its own failure. `fetch` is the redirect
-# loop: it reads a -T upload, plans a -C continuation from the local file,
-# resolves the URL, opens a TCP connection with the platform's dial function
-# (TLS over it for https), exchanges one message, and either follows a
-# Location on a fresh connection or returns the decoded body. An https ->
-# http redirect is refused unless --allow-downgrade names it. Resolution is
-# getaddrinfo-free: an IP-literal host is used as it is; a reg-name has no
-# resolver wired yet, so it is a clean Resolve error, never a crash.
+# Wire (lib/request.ritz) names the method, body and range that request
+# carries; a 206 is held to its Content-Range and a 416 is its own failure.
+# `fetch` is the redirect loop: it reads a -T upload, plans a -C continuation
+# from the local file, resolves the URL, opens a TCP connection with the
+# platform's dial function (TLS over it for https), exchanges one message,
+# and either follows a Location on a fresh connection or returns the decoded
+# body. An https -> http redirect is refused unless --allow-downgrade names
+# it. An IP-literal host is used as it is; a name goes to the platform's
+# HostResolver (lib/lookup.ritz) and connects to its first IPv4 address,
+# while TLS and the Host field keep the name.
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { fd_stderr }
@@ -36,14 +37,15 @@ import cryptosec.tls13_stream { TlsError }
 
 import lib.dial { Endpoint }
 import lib.exit { ExitCode }
-import lib.options { BodyKind, Header, Options }
+import lib.lookup { HostLookupError, HostResolver }
+import lib.options { Options }
 import lib.output { meter_enabled, render_progress }
 import lib.protocol {
     ContentRange, RangeError, RangeSpec, decode_content,
-    describe_encoding_error, host_header, if_range_value,
-    parse_content_range, redirect_method, redirect_status, render_head,
-    request_target,
+    describe_encoding_error, if_range_value, parse_content_range,
+    redirect_method, redirect_status, render_head, server_name,
 }
+import lib.request { Wire, build_request }
 import lib.resume { Plan, plan }
 import lib.tls { TlsConn, TlsSetupError, Trust, secure_conn }
 
@@ -57,7 +59,9 @@ pub enum FetchError
     BadRedirect(String)            # a Location that would not join; the Location
     UnsupportedScheme(String)      # not http or https
     NoAuthority                    # a relative reference, or an empty host
-    Unresolved(String)             # a reg-name: no resolver is wired yet
+    Unresolved                     # a name the resolver gave no address
+        host: String
+        why: HostLookupError
     UnsupportedAddress             # an IPv6 literal: the Linux TCP is IPv4-only
     Connect(StreamError)           # the socket or the connect failed
     Protocol(HttpError)            # the peer's bytes were not HTTP
@@ -92,10 +96,9 @@ impl FetchError
                 out
             NoAuthority =>
                 string_from("the URL has no host")
-            Unresolved(host) =>
-                var out: String = string_from("cannot resolve '")
-                out.push_str(host.as_view())
-                out.push_str("': name resolution is not available yet (use an IP address)")
+            Unresolved { host, why } =>
+                var out: String = string_new()
+                format_into(@&out, "cannot resolve '{host.as_view()}': {why.describe().as_view()}")
                 out
             UnsupportedAddress =>
                 string_from("IPv6 addresses are not connectable yet (ritzlib net is IPv4-only)")
@@ -164,7 +167,7 @@ impl FetchError
             UnsupportedScheme(_) => ExitCode.Usage
             NoAuthority => ExitCode.Usage
             BadRedirect(_) => ExitCode.Protocol
-            Unresolved(_) => ExitCode.Resolve
+            Unresolved(_, _) => ExitCode.Resolve
             UnsupportedAddress => ExitCode.Connect
             Connect(why) =>
                 if stream_timed_out(why) then ExitCode.TimedOut else ExitCode.Connect
@@ -182,21 +185,12 @@ impl FetchError
                 if tls_timed_out(why) then ExitCode.TimedOut else ExitCode.Tls
             DowngradeRefused => ExitCode.Protocol
 
-# Where to connect: an IPv4 address and port, the address as text (the TLS
-# server name), and whether the scheme is TLS.
+# Where to connect: an IPv4 address and port, the name TLS checks the
+# server against, and whether the scheme is TLS.
 struct ResolvedAddr
     addr: SocketAddr
-    host: String
+    server_name: String
     tls: bool
-
-# One request's method, body and range. The body borrows the caller's bytes,
-# so the same Wire can be rebuilt for each redirect hop at no copy.
-pub struct Wire
-    method: Method
-    body: [u8]                  # read only when has_body is true
-    has_body: bool
-    range: Option<RangeSpec>    # the Range asked for, for 206/416 checking
-    if_range: Option<StrView>   # views the caller's formatted date
 
 # One request/response over `client`. A redirect returns before reading its
 # body, because the caller reconnects and the connection closes with the
@@ -209,6 +203,7 @@ pub enum Exchange
         status: u16
         head: String               # the response head as it arrived
         body: Vec<u8>              # the body, decoded
+        content_type: Option<String>         # the header's value, if any
         content_disposition: Option<String>  # the header's value, if any
         retry_after: Option<String>          # the header's value, if any
 
@@ -221,12 +216,20 @@ pub struct Fetched
     head: String
     body: Vec<u8>
     final_url: Url
+    content_type: Option<String>
     content_disposition: Option<String>
     retry_after: Option<String>
     resume: Option<Plan>           # None unless -C/--continue-at
     range_ignored: bool            # a range was asked for but the reply was 200
 
 impl Fetched
+    # The final reply's Content-Type value, or None. The view borrows the
+    # fetched reply.
+    pub fn content_type_value(self: @Fetched) -> Option<StrView>
+        match self.content_type
+            Some(text) => Some(text.as_view())
+            None => None
+
     # The final reply's Content-Disposition value, or None. The view borrows
     # the fetched reply, so the caller uses it before dropping the result.
     pub fn dispo_name(self: @Fetched) -> Option<StrView>
@@ -276,6 +279,7 @@ pub fn exchange<S: Stream>(
             else
                 Some(String.from(text))
         None => None
+    let content_type: Option<String> = owned_header(response.header("content-type"))
     let content_disposition: Option<String> = owned_header(response.header("content-disposition"))
     let retry_after: Option<String> = owned_header(response.header("retry-after"))
     if redirect_status(status)
@@ -323,6 +327,7 @@ pub fn exchange<S: Stream>(
         status: status,
         head: head,
         body: decoded,
+        content_type: content_type,
         content_disposition: content_disposition,
         retry_after: retry_after,
     })
@@ -385,9 +390,13 @@ fn read_upload(path: StrView) -> Result<String, FetchError>
 # request carries the method, body and range `opts` names; a -C download
 # plans its offset from the local file before the first connection. The
 # final response's body is decoded; the URL it came from is in the result.
-# `dial` opens each hop's connection on the platform's TCP.
+# `dial` opens each hop's connection on the platform's TCP; `resolve` gives a
+# named host's addresses, or why it has none, on the platform's resolver.
 pub fn fetch<S: Stream>(
-    url_text: StrView, opts: @Options, dial: fn(@Endpoint) -> Result<S, StreamError>
+    url_text: StrView,
+    opts: @Options,
+    dial: fn(@Endpoint) -> Result<S, StreamError>,
+    resolve: HostResolver
 ) -> Result<Fetched, FetchError>
     let start: Url = match Url.parse(url_text)
         Ok(parsed) => parsed.normalise()
@@ -422,7 +431,7 @@ pub fn fetch<S: Stream>(
     var send_body: bool = has_body
     var redirects: i64 = 0
     loop
-        let target: ResolvedAddr = resolve_host(@url)?
+        let target: ResolvedAddr = resolve_host(@url, resolve)?
         let endpoint: Endpoint = Endpoint { addr: target.addr, max_time_ms: opts.max_time_ms }
         let stream: S = match dial(@endpoint)
             Ok(connected) => connected
@@ -450,7 +459,7 @@ pub fn fetch<S: Stream>(
                 if after.code() != method.code()
                     send_body = false
                 method = after
-            Exchange.Reply { status, head, body, content_disposition, retry_after } =>
+            Exchange.Reply { status, head, body, content_type, content_disposition, retry_after } =>
                 if opts.fail_on_status and status >= 400
                     return Err(FetchError.HttpStatus(status))
                 let ignored: bool = range.is_some() and status == 200
@@ -459,15 +468,17 @@ pub fn fetch<S: Stream>(
                     head: head,
                     body: body,
                     final_url: url,
+                    content_type: content_type,
                     content_disposition: content_disposition,
                     retry_after: retry_after,
                     resume: resume,
                     range_ignored: ignored,
                 })
 
-# The connect address for `url`: an IPv4 literal, or the error that says why
-# there is none. Runs before any socket is opened.
-fn resolve_host(url: @Url) -> Result<ResolvedAddr, FetchError>
+# The connect address for `url`: an IPv4 literal, or the first IPv4 address
+# `resolve` gives its name, or the error that says why there is none. Runs
+# before any socket is opened.
+fn resolve_host(url: @Url, resolve: HostResolver) -> Result<ResolvedAddr, FetchError>
     let tls: bool = match url.scheme()
         Some(scheme) =>
             if scheme.eq("http")
@@ -479,20 +490,32 @@ fn resolve_host(url: @Url) -> Result<ResolvedAddr, FetchError>
         None => return Err(FetchError.NoAuthority)
     if not url.has_authority()
         return Err(FetchError.NoAuthority)
+    let name: String = match server_name(url)
+        Some(text) => text
+        None => return Err(FetchError.NoAuthority)
+    let ip: IpAddr = match url.host_addr()
+        Some(literal) => literal
+        None => first_ipv4(name.as_view(), resolve)?
+    match ip
+        IpAddr.V4(_) => pass
+        IpAddr.V6(_) => return Err(FetchError.UnsupportedAddress)
     let default_port: u16 = if tls then 443 else 80
-    let port_value: u16 = url.port().unwrap_or(default_port)
-    match url.host_addr()
-        Some(ip) =>
-            match ip
-                IpAddr.V4(v4) =>
-                    let host: String = v4.to_string()
-                    let addr: SocketAddr = SocketAddr.new(ip, port_value)
-                    Ok(ResolvedAddr { addr: addr, host: host, tls: tls })
-                IpAddr.V6(_) => Err(FetchError.UnsupportedAddress)
-        None =>
-            match url.host_name()
-                Some(name) => Err(FetchError.Unresolved(String.from(name)))
-                None => Err(FetchError.NoAuthority)
+    let addr: SocketAddr = SocketAddr.new(ip, url.port().unwrap_or(default_port))
+    Ok(ResolvedAddr { addr: addr, server_name: name, tls: tls })
+
+# The first IPv4 address `resolve` gives `name`: the TCP below fetch is
+# IPv4-only, so a name with only IPv6 addresses is UnsupportedAddress.
+fn first_ipv4(name: StrView, resolve: HostResolver) -> Result<IpAddr, FetchError>
+    let addresses: Vec<IpAddr> = match resolve(name)
+        Ok(found) => found
+        Err(why) => return Err(FetchError.Unresolved { host: String.from(name), why: why })
+    if addresses.len == 0
+        return Err(FetchError.Unresolved { host: String.from(name), why: HostLookupError.NotFound })
+    for ip in addresses
+        match ip
+            IpAddr.V4(_) => return Ok(ip)
+            IpAddr.V6(_) => pass
+    Err(FetchError.UnsupportedAddress)
 
 # Why setting up the TLS half of a connection failed, as a fetch failure.
 fn tls_setup_error(why: TlsSetupError) -> FetchError
@@ -509,7 +532,7 @@ fn hop_exchange<S: Stream>(
         var client: Client<S> = client_new(stream)
         return exchange(@&client, url, wire, opts)
     let conn: TlsConn<S> = match secure_conn(
-        stream, target.host.as_view(), trust_of(opts)
+        stream, target.server_name.as_view(), trust_of(opts)
     )
         Ok(value) => value
         Err(why) => return Err(tls_setup_error(why))
@@ -530,78 +553,6 @@ fn is_https(url: @Url) -> bool
     match url.scheme()
         Some(scheme) => scheme.eq("https")
         None => false
-
-# The request for one exchange, with grab's defaults unless `-H` replaced
-# one of them. The body decides Content-Length, which http's serializer adds;
-# the writer has no chunked upload, so a body is always length-framed.
-fn build_request(url: @Url, wire: Wire, opts: @Options) -> Request
-    let target: String = request_target(url)
-    var request: Request = Request.new(wire.method, target.as_view())
-    if not has_custom(opts, "Host")
-        let host: String = host_header(url)
-        request.add_header("Host", host.as_view())
-    if not has_custom(opts, "User-Agent")
-        request.add_header("User-Agent", "grab/0.1")
-    if not has_custom(opts, "Connection")
-        request.add_header("Connection", "close")
-    if opts.compressed and not has_custom(opts, "Accept-Encoding")
-        request.add_header("Accept-Encoding", "gzip, deflate")
-    if wire.has_body
-        request.set_body(wire.body)
-        if wire.body.len == 0
-            request.add_header("Content-Length", "0")
-        add_default_body_headers(@&request, opts)
-    match wire.range
-        Some(spec) =>
-            if not has_custom(opts, "Range")
-                let field: String = spec.format()
-                request.add_header("Range", field.as_view())
-        None => pass
-    match wire.if_range
-        Some(value) =>
-            if not has_custom(opts, "If-Range")
-                request.add_header("If-Range", value)
-        None => pass
-    for i in 0..opts.headers.len
-        let field: Header = opts.headers.get(i)
-        request.add_header(field.name, field.value)
-    request
-
-# The Content-Type and Accept a body option implies, unless -H sets them.
-fn add_default_body_headers(request: @&Request, opts: @Options)
-    match opts.body_kind
-        BodyKind.Json =>
-            if not has_custom(opts, "Content-Type")
-                request.add_header("Content-Type", "application/json")
-            if not has_custom(opts, "Accept")
-                request.add_header("Accept", "application/json")
-        BodyKind.Upload =>
-            if not has_custom(opts, "Content-Type")
-                request.add_header("Content-Type", "application/octet-stream")
-        _ =>
-            if not has_custom(opts, "Content-Type")
-                request.add_header("Content-Type", "application/x-www-form-urlencoded")
-
-# Whether `-H` already names `name`, so grab does not send its own.
-fn has_custom(opts: @Options, name: StrView) -> bool
-    for i in 0..opts.headers.len
-        if eq_ci(opts.headers.get(i).name, name)
-            return true
-    false
-
-# Case-insensitive ASCII equality.
-fn eq_ci(a: StrView, b: StrView) -> bool
-    if a.len != b.len
-        return false
-    for i in 0..a.len
-        if lower(a.get(i)) != lower(b.get(i))
-            return false
-    true
-
-fn lower(c: u8) -> u8
-    if c >= 'A' and c <= 'Z'
-        return c + 32
-    c
 
 # Whether a TLS failure is a --max-time expiry.
 fn tls_timed_out(e: TlsError) -> bool

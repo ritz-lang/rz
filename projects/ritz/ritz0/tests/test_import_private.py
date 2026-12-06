@@ -49,6 +49,10 @@ pub enum CE
     B(i32)
 
 pub type CA = i32
+
+pub enum CN
+    Pt
+        x: i32
 """
 
 B = """\
@@ -166,6 +170,32 @@ pub fn main() -> i32
         CE.A => 1
         CE.B(n) => n
     a + CS.make().x + CS_make().get()
+"""
+
+
+# `Reply { .. }` qualified by main's own enum names that enum's variant: it is
+# no use of the struct of the same name that c declares and main can't see.
+MAIN_OWN_VARIANT = """\
+import b
+
+enum Exchange
+    CS
+        x: i32
+
+pub fn main() -> i32
+    let e = Exchange.CS { x: 1 }
+    match e
+        Exchange.CS { x } => x
+"""
+
+# A named variant's literal names its enum, which is hidden here.
+MAIN_HIDDEN_VARIANT = """\
+import b
+
+pub fn main() -> i32
+    let p = CN.Pt { x: 1 }
+    match p
+        CN.Pt { x } => x
 """
 
 
@@ -292,3 +322,16 @@ def test_a_method_on_a_value_is_not_a_use(tmp_path, compiler):
 def test_a_pub_import_passes_enums_aliases_and_methods_on(tmp_path, compiler):
     rc, errors = _compile(compiler, tmp_path, True, MAIN_TYPES)
     assert (rc, errors) == (0, [])
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_variant_named_like_a_hidden_struct_is_not_a_use_of_it(tmp_path, compiler):
+    rc, errors = _compile(compiler, tmp_path, False, MAIN_OWN_VARIANT)
+    assert (rc, errors) == (0, [])
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_named_variant_literal_of_a_hidden_enum_is_undefined(tmp_path, compiler):
+    rc, errors = _compile(compiler, tmp_path, False, MAIN_HIDDEN_VARIANT)
+    assert rc != 0
+    assert _lines(errors, "CN") == [4, 6]

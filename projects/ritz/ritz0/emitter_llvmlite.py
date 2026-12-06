@@ -594,8 +594,20 @@ class _SretAwareBuilder(ir.IRBuilder):
         if sret_ty is None:
             return super().ret(value)
         dest = fn.args[0]
+        em = self._emitter
         # `return f()`: let f write the caller's sret slot directly.
-        if not self._emitter._retarget_sret_result(value, dest):
+        if em._retarget_sret_result(value, dest):
+            return self.ret_void()
+        if self._is_large_load(value) and em._large_copy_source(value, dest, self.block) is None:
+            # Something that may write memory runs between the load and the
+            # `ret`: a moved parameter's drop-flag check and its drop sit
+            # between a returned literal's load and here, in other blocks.
+            # A first-class `store %T` of the load would send clang -O2's
+            # SROA/InstCombine superlinear, so copy the value as it was AT
+            # the load (#3692's snapshot) into the sret slot instead.
+            snapshot = self._snapshot_large_load(value, "ret.tmp")
+            em._emit_large_copy(self, dest, snapshot, value.type)
+        else:
             self.store(value, dest)
         return self.ret_void()
 

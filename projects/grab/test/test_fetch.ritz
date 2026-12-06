@@ -3,10 +3,11 @@
 
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_ptr }
-import ritzlib.string { string_from, string_new }
+import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 import ritzlib.url { Url }
 
@@ -17,10 +18,13 @@ import http.tcp { TcpStream }
 
 import cryptosec.tls13_stream { TlsError }
 
+import lib.dial { Endpoint }
 import lib.exit { ExitCode }
-import lib.fetch { Exchange, FetchError, Wire, exchange, fetch }
+import lib.fetch { Exchange, FetchError, Fetched, exchange, fetch }
+import lib.lookup { HostLookupError }
 import lib.protocol { RangeSpec }
-import lib.options { BodyKind, Header, Options, Output }
+import lib.request { Wire }
+import lib.options { Options }
 import lib.tcp_dial { dial_tcp }
 
 # "hello", `gzip.compress(b"hello", 9, mtime=0)` in Python.
@@ -67,21 +71,55 @@ fn url_of(text: StrView) -> Url
 
 [[test_helper]]
 fn default_opts() -> Options
-    Options {
-        url: "", output: Output.Stdout,
-        headers: vec_new<Header>(), head: false, silent: false,
-        verbose: false, compressed: false, fail_on_status: false,
-        max_time_ms: None, max_redirects: 10,
-        retry: 0, retry_delay_ms: None, retry_max_time_ms: None,
-        method: None, body: string_new(), body_kind: BodyKind.None,
-        upload: None, continue_at: None, range: None,
-        cacert: None, insecure: false, allow_downgrade: false,
-    }
+    Options.for_url("")
 
 # A GET request with no body or range.
 [[test_helper]]
 fn wire_of(method: Method) -> Wire
     Wire { method: method, body: "", has_body: false, range: None, if_range: None }
+
+const RESOLVER_DOWN: StrView = "the resolver service did not answer"
+
+# A resolver that knows no name.
+fn resolve_nothing(name: StrView) -> Result<Vec<IpAddr>, HostLookupError>
+    Err(HostLookupError.NotFound)
+
+# A resolver that cannot answer, in the words a platform's lookup gives.
+fn resolve_failing(name: StrView) -> Result<Vec<IpAddr>, HostLookupError>
+    Err(HostLookupError.Failed(string_from(RESOLVER_DOWN)))
+
+# A resolver that answers with an empty list.
+fn resolve_to_nothing(name: StrView) -> Result<Vec<IpAddr>, HostLookupError>
+    Ok(vec_new<IpAddr>())
+
+fn ip_of(text: StrView) -> IpAddr
+    IpAddr.parse(text).unwrap()
+
+# A resolver that answers with IPv6 loopback only.
+fn resolve_to_ipv6(name: StrView) -> Result<Vec<IpAddr>, HostLookupError>
+    var out: Vec<IpAddr> = vec_new<IpAddr>()
+    out.push(ip_of("::1"))
+    Ok(out)
+
+# A resolver that answers IPv6 first, then two documentation IPv4 addresses.
+fn resolve_mixed(name: StrView) -> Result<Vec<IpAddr>, HostLookupError>
+    var out: Vec<IpAddr> = vec_new<IpAddr>()
+    out.push(ip_of("2001:db8::1"))
+    out.push(ip_of("192.0.2.7"))
+    out.push(ip_of("192.0.2.8"))
+    Ok(out)
+
+# A canned 200 text/html reply, but only for 192.0.2.7 port 80: any other
+# peer is refused, so a fetch that reaches the body connected there.
+fn dial_only_documentation(at: @Endpoint) -> Result<CannedStream, StreamError>
+    let wanted: IpAddr = ip_of("192.0.2.7")
+    let ip: IpAddr = at.addr.ip()
+    if not ip.equals(@wanted) or at.addr.port() != 80
+        return Err(StreamError.Failed(Errno.ConnRefused))
+    var input: Vec<u8> = vec_new<u8>()
+    input.push_view("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n")
+    input.push_view("Content-Length: 2\r\n\r\nhi")
+    Ok(CannedStream { input: input, pos: 0 })
 
 # ============================================================================
 # One exchange over canned bytes
@@ -96,7 +134,7 @@ fn test_exchange_reads_a_content_length_body() -> i32
     match exchange(@&client, @url, wire_of(Method.Get), @opts)
         Ok(result) =>
             match result
-                Exchange.Reply(status, head, body, _, _) =>
+                Exchange.Reply(status, head, body, _, _, _) =>
                     assert status == 200, "status"
                     assert head.starts_with("HTTP/1.1 200"), "head"
                     assert body.as_view().eq("hello"), "body"
@@ -105,6 +143,50 @@ fn test_exchange_reads_a_content_length_body() -> i32
                     pass
         Err(_) =>
             assert false, "the 200 exchange succeeds"
+            pass
+    0
+
+[[test]]
+fn test_exchange_keeps_the_content_type() -> i32
+    let input = bytes_of(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok"
+    )
+    var client: Client<CannedStream> = client_from(input)
+    let url = url_of("http://127.0.0.1/")
+    let opts = default_opts()
+    match exchange(@&client, @url, wire_of(Method.Get), @opts)
+        Ok(result) =>
+            match result
+                Exchange.Reply(_, _, _, content_type, _, _) =>
+                    match content_type
+                        Some(value) =>
+                            assert value.eq("text/plain"), "the field's value"
+                        None =>
+                            assert false, "the Content-Type is kept"
+                _ =>
+                    assert false, "a 200 exchange is a reply"
+                    pass
+        Err(_) =>
+            assert false, "the exchange succeeds"
+            pass
+    0
+
+[[test]]
+fn test_exchange_without_a_content_type_has_none() -> i32
+    let input = bytes_of("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    var client: Client<CannedStream> = client_from(input)
+    let url = url_of("http://127.0.0.1/")
+    let opts = default_opts()
+    match exchange(@&client, @url, wire_of(Method.Get), @opts)
+        Ok(result) =>
+            match result
+                Exchange.Reply(_, _, _, content_type, _, _) =>
+                    assert content_type.is_none(), "no field, no value"
+                _ =>
+                    assert false, "a 200 exchange is a reply"
+                    pass
+        Err(_) =>
+            assert false, "the exchange succeeds"
             pass
     0
 
@@ -119,7 +201,7 @@ fn test_exchange_decodes_a_chunked_body() -> i32
     match exchange(@&client, @url, wire_of(Method.Get), @opts)
         Ok(result) =>
             match result
-                Exchange.Reply(status, head, body, _, _) =>
+                Exchange.Reply(status, head, body, _, _, _) =>
                     assert status == 200, "status"
                     assert head.contains("chunked"), "chunked head"
                     assert body.as_view().eq("hello"), "chunked body"
@@ -142,7 +224,7 @@ fn test_exchange_decodes_a_gzip_body() -> i32
     match exchange(@&client, @url, wire_of(Method.Get), @opts)
         Ok(result) =>
             match result
-                Exchange.Reply(status, head, body, _, _) =>
+                Exchange.Reply(status, head, body, _, _, _) =>
                     assert status == 200, "status"
                     assert head.contains("Content-Encoding: gzip"), "gzip head"
                     assert body.as_view().eq("hello"), "gzip is undone"
@@ -163,7 +245,7 @@ fn test_exchange_head_reads_no_body() -> i32
     match exchange(@&client, @url, wire_of(Method.Head), @opts)
         Ok(result) =>
             match result
-                Exchange.Reply(status, head, body, _, _) =>
+                Exchange.Reply(status, head, body, _, _, _) =>
                     assert status == 200, "status"
                     assert head.starts_with("HTTP/1.1 200"), "head"
                     assert body.is_empty(), "HEAD has no body"
@@ -204,7 +286,7 @@ fn test_exchange_keeps_a_404_body() -> i32
     match exchange(@&client, @url, wire_of(Method.Get), @opts)
         Ok(result) =>
             match result
-                Exchange.Reply(status, head, body, _, _) =>
+                Exchange.Reply(status, head, body, _, _, _) =>
                     assert status == 404, "status"
                     assert head.starts_with("HTTP/1.1 404"), "head"
                     assert body.as_view().eq("missing"), "the error body is read"
@@ -248,7 +330,8 @@ fn test_exit_code_maps_every_failure() -> i32
     assert code_of(FetchError.UnsupportedScheme(string_from("ftp"))) == 2, "scheme is usage"
     assert code_of(FetchError.NoAuthority) == 2, "no host is usage"
     assert code_of(FetchError.BadRedirect(string_from("x"))) == 8, "bad Location is protocol"
-    assert code_of(FetchError.Unresolved(string_from("h"))) == 6, "a name is resolve"
+    let unresolved = FetchError.Unresolved { host: string_from("h"), why: HostLookupError.NotFound }
+    assert code_of(unresolved) == 6, "a name is resolve"
     assert code_of(FetchError.UnsupportedAddress) == 7, "IPv6 is connect"
     let refused = code_of(FetchError.Connect(StreamError.Failed(Errno.ConnRefused)))
     assert refused == 7, "refused is connect"
@@ -281,8 +364,15 @@ fn test_describe_names_the_failure() -> i32
     assert store.describe().eq("cannot load trusted certificates: no bundle"), "CA store"
     let downgrade: FetchError = FetchError.DowngradeRefused
     assert downgrade.describe().contains("--allow-downgrade"), "the opt-in is named"
-    let name = FetchError.Unresolved(string_from("example.com")).describe()
-    assert name.contains("cannot resolve 'example.com'"), "a name explains resolution"
+    let unknown = FetchError.Unresolved {
+        host: string_from("example.com"), why: HostLookupError.NotFound,
+    }
+    let name = unknown.describe()
+    assert name.eq("cannot resolve 'example.com': no address for this host"), "the name and why"
+    let down = HostLookupError.Failed(string_from(RESOLVER_DOWN))
+    let unanswered = FetchError.Unresolved { host: string_from("example.com"), why: down }
+    let failed = unanswered.describe()
+    assert failed.eq("cannot resolve 'example.com': the resolver service did not answer"), "why"
     let again = StreamError.Failed(Errno.Again)
     let timeout = FetchError.Protocol(HttpError.Io(again)).describe()
     assert timeout.eq("timed out"), "EAGAIN reads as a timeout"
@@ -293,43 +383,97 @@ fn test_describe_names_the_failure() -> i32
 # ============================================================================
 
 [[test]]
-fn test_fetch_routes_https_to_the_transport() -> i32
-    # A reg-name still has no resolver, but the scheme is now accepted: the
-    # failure is resolution, not "https is unsupported".
+fn test_fetch_routes_https_to_the_resolver() -> i32
     let opts = default_opts()
-    match fetch<TcpStream>("https://example.com/", @opts, dial_tcp)
-        Err(why) =>
-            match why
-                FetchError.Unresolved(host) =>
+    match fetch<TcpStream>("https://example.com/", @opts, dial_tcp, resolve_nothing)
+        Err(failure) =>
+            match failure
+                FetchError.Unresolved { host, why } =>
                     assert host.eq("example.com"), "the name is reported"
                 _ =>
-                    assert false, "https is routed to the transport"
+                    assert false, "https is routed to the resolver"
                     pass
         Ok(_) =>
-            assert false, "a reg-name is not fetched"
+            assert false, "an unresolved name is not fetched"
             pass
     0
 
 [[test]]
-fn test_fetch_refuses_a_name_host() -> i32
+fn test_fetch_reports_why_a_name_did_not_resolve() -> i32
     let opts = default_opts()
-    match fetch<TcpStream>("http://example.com/", @opts, dial_tcp)
-        Err(why) =>
-            match why
-                FetchError.Unresolved(host) =>
+    match fetch<TcpStream>("http://example.com/", @opts, dial_tcp, resolve_failing)
+        Err(failure) =>
+            match failure
+                FetchError.Unresolved { host, why } =>
                     assert host.eq("example.com"), "the name is reported"
+                    assert why.describe().eq(RESOLVER_DOWN), "the resolver's reason is kept"
                 _ =>
-                    assert false, "a reg-name has no resolver yet"
+                    assert false, "a failed lookup is a resolve error"
                     pass
         Ok(_) =>
-            assert false, "a reg-name is not fetched"
+            assert false, "an unresolved name is not fetched"
+            pass
+    0
+
+[[test]]
+fn test_fetch_refuses_a_name_with_no_addresses() -> i32
+    let opts = default_opts()
+    match fetch<TcpStream>("http://example.com/", @opts, dial_tcp, resolve_to_nothing)
+        Err(failure) =>
+            match failure
+                FetchError.Unresolved { host, why } =>
+                    assert host.eq("example.com"), "the name is reported"
+                    match why
+                        HostLookupError.NotFound => pass
+                        _ =>
+                            assert false, "an empty answer is NotFound"
+                _ =>
+                    assert false, "an empty answer is a resolve error"
+                    pass
+        Ok(_) =>
+            assert false, "a name with no address is not fetched"
+            pass
+    0
+
+[[test]]
+fn test_fetch_refuses_a_name_with_only_ipv6_addresses() -> i32
+    let opts = default_opts()
+    match fetch<TcpStream>("http://example.com/", @opts, dial_tcp, resolve_to_ipv6)
+        Err(why) =>
+            match why
+                FetchError.UnsupportedAddress => pass
+                _ =>
+                    assert false, "an IPv6-only name has no transport yet"
+                    pass
+        Ok(_) =>
+            assert false, "an IPv6-only name is not fetched"
+            pass
+    0
+
+# A name connects to its first IPv4 address, and the reply's Content-Type
+# comes back with the body.
+[[test]]
+fn test_fetch_connects_a_name_to_its_first_ipv4_address() -> i32
+    let opts = default_opts()
+    let url: StrView = "http://example.test/page"
+    match fetch<CannedStream>(url, @opts, dial_only_documentation, resolve_mixed)
+        Ok(fetched) =>
+            assert fetched.status == 200, "status"
+            assert fetched.body.as_view().eq("hi"), "the body"
+            match fetched.content_type_value()
+                Some(value) =>
+                    assert value.eq("text/html; charset=utf-8"), "the Content-Type"
+                None =>
+                    assert false, "the reply's Content-Type is kept"
+        Err(_) =>
+            assert false, "the name resolves and fetches"
             pass
     0
 
 [[test]]
 fn test_fetch_refuses_another_scheme() -> i32
     let opts = default_opts()
-    match fetch<TcpStream>("ftp://127.0.0.1/", @opts, dial_tcp)
+    match fetch<TcpStream>("ftp://127.0.0.1/", @opts, dial_tcp, resolve_nothing)
         Err(why) =>
             match why
                 FetchError.UnsupportedScheme(scheme) =>
@@ -345,7 +489,7 @@ fn test_fetch_refuses_another_scheme() -> i32
 [[test]]
 fn test_fetch_refuses_ipv6_before_connect() -> i32
     let opts = default_opts()
-    match fetch<TcpStream>("http://[::1]/", @opts, dial_tcp)
+    match fetch<TcpStream>("http://[::1]/", @opts, dial_tcp, resolve_nothing)
         Err(why) =>
             match why
                 FetchError.UnsupportedAddress => pass
@@ -360,7 +504,7 @@ fn test_fetch_refuses_ipv6_before_connect() -> i32
 [[test]]
 fn test_fetch_refuses_a_malformed_url() -> i32
     let opts = default_opts()
-    match fetch<TcpStream>("http://[::1", @opts, dial_tcp)
+    match fetch<TcpStream>("http://[::1", @opts, dial_tcp, resolve_nothing)
         Err(why) =>
             match why
                 FetchError.BadUrl(_) => pass
@@ -375,7 +519,7 @@ fn test_fetch_refuses_a_malformed_url() -> i32
 [[test]]
 fn test_fetch_refuses_a_relative_url() -> i32
     let opts = default_opts()
-    match fetch<TcpStream>("/relative", @opts, dial_tcp)
+    match fetch<TcpStream>("/relative", @opts, dial_tcp, resolve_nothing)
         Err(why) =>
             match why
                 FetchError.NoAuthority => pass
@@ -428,7 +572,7 @@ fn test_exchange_sends_a_post_body_with_its_length() -> i32
     match exchange(@&client, @url, wire, @opts)
         Ok(result) =>
             match result
-                Exchange.Reply { status, head, body, content_disposition, retry_after } =>
+                Exchange.Reply(status, _, body, _, _, _) =>
                     assert status == 200, "status"
                     assert body.as_view().eq("ok"), "the reply body"
                 _ =>
@@ -460,7 +604,7 @@ fn test_exchange_sends_range_and_if_range() -> i32
     match exchange(@&client, @url, wire, @opts)
         Ok(result) =>
             match result
-                Exchange.Reply { status, head, body, content_disposition, retry_after } =>
+                Exchange.Reply(status, _, body, _, _, _) =>
                     assert status == 206, "status"
                     assert body.as_view().eq("hello"), "the named bytes"
                 _ =>

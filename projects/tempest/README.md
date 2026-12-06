@@ -44,6 +44,13 @@ This README does not copy it.
 
 ## Usage
 
+`tempest-dump` prints a page or a local HTML file as text:
+
+```
+tempest-dump https://example.com/              # fetch and dump a page
+tempest-dump page.html                         # dump a local file
+```
+
 Today `tempest` accepts only `--help`. Run with no arguments, it starts the
 browser event loop, reports opening one tab and shuts down. It does not fetch
 or render anything.
@@ -119,13 +126,23 @@ Prism (display server)
 
 ## Status
 
-**Builds; scaffolding only.** `./rz build tempest` exits 0 and `./rz test
-tempest` passes (re-checked 2026-11-18), but the binary does not browse.
+**`tempest-dump` works; the graphical browser does not browse yet.**
 
-Browser and tab process scaffolding, the multi-process architecture and basic
-navigation exist in source. [lexis](../lexis) builds and runs its built-in
-demo; [sage](../sage) builds but ignores its arguments. End-to-end HTTPS browsing also
-needs cryptosec TLS proven end to end, which has not been measured.
+`tempest-dump URL|FILE` prints a page as text, the way `lynx -dump` does:
+blocks on their own lines, headings underlined, lists bulleted or numbered,
+links numbered with a list of references at the end, and `head`, `script`
+and `style` left out. It fetches `http://` and `https://` addresses through
+[grab](../grab)'s client (names resolved with [dns](../dns), redirects
+followed, gzip and deflate undone by [squeeze](../squeeze)) and parses with
+[lexis](../lexis). A page that declares a charset other than UTF-8, in its
+Content-Type or a `<meta>`, is refused by name. `./rz test tempest` checks it
+against fixture pages and a local HTTP server; `tempest-dump
+https://example.com/` prints that page.
+
+The `tempest` and `tempest-tab` binaries are scaffolding: the browser and tab
+processes, the multi-process architecture and basic navigation exist in
+source, but nothing is drawn. [sage](../sage) builds but ignores its
+arguments.
 
 ## License
 
