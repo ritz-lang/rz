@@ -1,18 +1,17 @@
-# Tempest: the window manager for component apps
+# prism-wm: component apps on Iris flex
 
-Status: **design (T0).** §8 lists the decisions still open, each with a
-recommendation. Until they're settled, nothing here renames a project or
-moves code.
+Status: **design (T0), decided.** §8 records the decisions; T1-T3 (§7)
+build on them.
 
-Tempest is Prism's window manager rebuilt around two things it doesn't have
-today: apps that are [Iris](../../iris/docs/DESIGN.md) components in their own
-processes, and a workspace laid out by Iris's own flex engine. The WM decides
-where every window goes. An app never positions itself: it draws at the size
-it's configured to, and it says how big it likes to be through a size hint.
+This is prism-wm (`src/wm/`, `src/prismd/wm.ritz`), Prism's window manager,
+extended with two things it doesn't have today: apps that are
+[Iris](../../iris/docs/DESIGN.md) components in their own processes, and a
+workspace laid out by Iris's own flex engine. The WM decides where every
+window goes. An app never positions itself: it draws at the size it's
+configured to, and it says how big it likes to be through a size hint.
 
-The name is provisional. `projects/tempest` is the browser today, and the WM
-is prism-wm (`src/wm/`, `src/prismd/wm.ritz`), so all Tempest code lands in
-prism-wm until §8 D1 is decided. This document lives with that code.
+Tempest (`projects/tempest`) is the web browser, not the WM (§8 D1). To the
+WM it is one more client.
 
 Read first: [ARCHITECTURE_V2.md](ARCHITECTURE_V2.md) (the process model and
 the display protocol) and Iris [DESIGN.md](../../iris/docs/DESIGN.md) §4
@@ -55,19 +54,24 @@ apps.conf ─► launcher ─► prism-session ─► app process ─► prismd 
 1. **Registry entry.** An app is one line of `/etc/prism/apps.conf`:
    `id | name | exec | accepts | role`, with role `toplevel`
    ([`broker/registry.ritz`](../src/broker/registry.ritz) already parses it).
+   T3 adds a `launch` field beside the role: `pane` runs `exec` in a new
+   terminal pane, `direct` spawns it as its own client (§8 D7).
 2. **Launch.** The launcher sends a `LaunchRequest` and nothing else; it
    has no spawn authority ([`wm/launcher.ritz`](../src/wm/launcher.ritz)).
    Today the request is a command line, and prism-session runs it in a new
    terminal pane ([`session/launch.ritz`](../src/session/launch.ritz)). A
    registered app's request names its registry `id` instead, so the session
-   spawns it with its registered role rather than under a terminal (T3).
+   launches it as its entry says: a `direct` app is spawned with its
+   registered role rather than under a terminal (T3).
 3. **Spawn.** prism-session starts `exec` with an explicit capability list
    (#5550): one display channel, a role grant of `toplevel`. prismd learns
    the grant through `Contract.connect`
    ([`prismd/wm.ritz`](../src/prismd/wm.ritz)), which refuses any other role.
 4. **Create.** The runner sends `Connect`, `CreateSurface(app_id, title,
-   Toplevel, width, height)` with its preferred size, then `SetSizeHint`
-   (§4). The surface exists but isn't shown.
+   Toplevel, width, height, flags)` with its preferred size, then
+   `SetSizeHint` (§4). The surface exists but isn't shown. `flags` is
+   reserved and 0 for now: it will carry the chrome opt-out (§8 D2) and the
+   modal flag (#5895).
 5. **Map.** A surface maps at its **first `Commit`**, not at
    `CreateSurface`. By then the WM has the hint, so it places the window
    once: a fixed-size app never flashes as a tile before it floats.
@@ -76,11 +80,9 @@ apps.conf ─► launcher ─► prism-session ─► app process ─► prismd 
    sends `AckConfigure`. The WM never waits on the ack (ARCHITECTURE_V2.md,
    "Configuration"); a late one shows the old size for a frame.
 7. **Close.** The close button (§5) or a chord makes the WM send
-   `Close(surface)`. The runner offers it to the app as a message (§8 D4);
-   by default it answers `Effect.Close`, sends `DestroySurface` and exits. A
-   process that exits or crashes is the same to the WM: prismd's
-   `disconnect` drops its surfaces, and the WM removes the window and gives
-   focus to the window focused before it.
+   `Close(surface)`; what follows is §5.1. A process that exits or crashes
+   is the same to the WM: prismd's `disconnect` drops its surfaces, and the
+   WM removes the window and gives focus to the window focused before it.
 
 An app window closing is never restarted. That rule belongs to terminal
 panes ([`wm/panes.ritz`](../src/wm/panes.ritz)): a workspace keeps one
@@ -104,7 +106,7 @@ Bento stays nested flex, not a grid, for 3 and 5+: its cells don't line up
 on shared tracks, and the nesting is what `bento()` builds today.
 
 The workspace root is a `stack` of two layers: the tiled tree, and a
-floating layer that centres each floating window (§4). A leaf's
+floating layer that places each floating window (§4). A leaf's
 `.min_w`/`.min_h` come from its window's hint, so flex does the "respect min
 size where the split allows" work and the WM does no arithmetic of its own.
 
@@ -112,10 +114,10 @@ size where the split allows" work and the WM does no arithmetic of its own.
 `iris.core.layout` and keeps `places()` and `configure_all` exactly as they
 are; `test_wm_layout.ritz`, unchanged, is its gate. So `iris.core` has to
 reproduce today's pixels: the gap clamped when panes are narrower than
-`GAP`, and the rounding remainder left to the last children. Tempest doesn't
-wait for I6: T1 puts the floating layer beside today's tree, behind the same
-`Place` list, and I6 later folds both into one `iris.core` tree. Whichever
-lands second does the merge.
+`GAP`, and the rounding remainder left to the last children. prism-wm
+doesn't wait for I6: T1 puts the floating layer beside today's tree, behind
+the same `Place` list, and I6 later folds both into one `iris.core` tree.
+Whichever lands second does the merge.
 
 ## 4. Size hints and floating
 
@@ -132,13 +134,21 @@ an axis means unbounded. **Fixed size** is `min == max` on both axes. No
 hint means min 0, preferred from `CreateSurface`, max unbounded: today's
 terminals and DOOM need no change.
 
-The app doesn't write pixel sizes. The runner measures the root node
+The app doesn't write pixel sizes (§8 D3). Iris measures the root node
 (DESIGN.md §5.5): min is the min-content size, preferred is the max-content
-size. An app that must not resize says so with one method on `App<M>`,
-`fn resize(self: @Self) -> Resize` (`Resize.Free` by default, or
-`Resize.Fixed`), and the runner sets min and max to the preferred size. The
-calculator's size then comes from its button grid and the theme's tokens,
-and rescales with them (§8 D3).
+size. Two defaulted methods on `App<M>` refine that:
+
+- `fn resize(self: @Self) -> Resize`, `Resize.Free` by default. An app that
+  must not resize returns `Resize.Fixed`, and the runner sets min and max to
+  the preferred size.
+- An optional preferred size **in theme units**, never pixels, for a
+  text-heavy app whose max-content size means nothing (an editor wants about
+  80 columns by 40 lines of body text, not one line as wide as its longest
+  paragraph). The runner converts it with the theme's type and spacing
+  tokens; T3 settles its exact shape.
+
+The calculator's size then comes from its button grid and the theme's
+tokens, and rescales with them.
 
 **What floats.** A window floats when any of these holds:
 
@@ -147,20 +157,26 @@ and rescales with them (§8 D3).
 - it is a `popup` (positioned by its parent; it never enters the tree).
 
 Everything else tiles. Which windows float is the WM's rule from the hint,
-not the app's choice: an app asks for a size, never for a placement.
+not the app's choice: an app asks for a size, never for a placement. A
+user's "float this tile" toggle comes later (§8 D8).
 
 **How a floating window sits.**
 
 - At its preferred size, clamped to `[min, max]` and to the workspace area.
-- Centred over the workspace. A second float opens centred too, above the
-  first; the WM doesn't cascade (§8 D5).
+- **Cascaded** (§8 D5). The first float on a desktop is centred over the
+  workspace. Each next one is offset from the last by one theme spacing
+  step, right and down, so every title strip stays visible; an offset that
+  would leave the workspace starts the cascade again from the centre.
+- **Alt+Shift+C** re-centres the focused float (§8 D5). It is not
+  Alt+Shift+Space: that chord is reserved for cycling the layouts
+  backwards, as Shift reverses Alt+Tab.
 - Stacked above every tile and below the launcher's layer. Floats belong to
   a desktop, as tiles do (`SetDesktop`), and switch with it.
 - Mapping or closing a float never moves a tile, and Alt+Space reflows only
   the tiles. In `Full`, floats stay drawn over the shown tile.
-- A newly mapped float takes the focus. Alt+Tab visits the tiles in
-  spatial row-major order (ARCHITECTURE_V2.md), then the floats in map
-  order; Alt+Shift+Tab reverses that.
+- A newly mapped float takes the focus. Alt+Tab visits the tiles in the
+  workspace's order (ARCHITECTURE_V2.md), then the floats in map order;
+  Alt+Shift+Tab reverses that.
 - `configure_all` delivers float rects through the same `SurfaceSink` as
   tiles, so the protocol side and the test mock stay one caller.
 
@@ -178,10 +194,11 @@ draws it (server-side) or every app draws its own (client-side).
 | Resize | two surfaces move together | one surface |
 | App-specific title bars (tabs, toolbar) | not possible | possible |
 
-**Recommendation: WM-side chrome, built from Iris components** (§8 D2).
-The first three rows are why: the user's way out of a window must not depend
-on that window's process, and a WM for terminals and DOOM can't assume every
-client links Iris.
+**Decided: the WM draws the chrome, from Iris components** (§8 D2). The
+first three rows are why: the user's way out of a window must not depend on
+that window's process, and a WM for terminals and DOOM can't assume every
+client links Iris. `CreateSurface`'s reserved `flags` (§2) leave room for a
+later client opt-out, for an app that needs tabs in its title.
 
 How it's drawn:
 
@@ -199,16 +216,41 @@ How it's drawn:
   not a constant. In the `iris.core` tree, each window is a `column` of its
   strip and its client leaf, so the strip is laid out by the same pass as
   the tiles.
+- **Strips on every window**, tiles and floats alike (§8 D6). In `Full`
+  only the shown window's strip is drawn. Strips off for tiles becomes a
+  theme option later.
 
-T2 (#5842) builds the strip and the frame. Whether tiles carry a strip at
-all is §8 D6.
+T2 (#5842) builds the strip and the frame.
+
+### 5.1 Closing
+
+An app may intercept a close (§8 D4), and a hung app must still be
+closable. The protocol separates "the request arrived" from "the app
+agreed":
+
+1. The WM sends `Close(surface)`. The Iris runner answers `CloseAck(surface)`
+   at once, before the app's code runs, so the ack proves only that the
+   process is alive and reading.
+2. The runner offers the close to the app as an optional `fn on_close(self:
+   @Self) -> Option<M>`. `None`, the default, closes: the runner answers
+   `Effect.Close`, sends `DestroySurface` and exits. `Some(msg)` hands the
+   app a message, typically one that shows an "unsaved changes" prompt.
+3. **No ack within about 2 s** means the app is hung: the WM offers the
+   user a force-quit, and prism-session ends the process only if the user
+   takes it.
+4. **A second close click while the app's prompt shows** offers the
+   force-quit too.
+5. The WM never kills an app on its own. An app waiting at a prompt has
+   acked; it is not hung, however long the user leaves it.
+
+T3 (#5843) builds the runner's side; T2's close button sends the `Close`.
 
 ## 6. Worked example: the calculator
 
 The calculator (`projects/calc`, #5845) is fixed size and floats.
 
 ```
-calc | Calculator | /bin/calc | | toplevel
+calc | Calculator | /bin/calc | | toplevel | direct
 ```
 
 1. Alt+` opens the launcher; `calc` ranks Calculator first; Enter sends
@@ -218,9 +260,10 @@ calc | Calculator | /bin/calc | | toplevel
 3. The runner builds the first `view`: a display row over a 4×5 `grid` of
    buttons, sized by theme tokens. It measures the root at, say, 320×480
    logical px, sees `resize()` return `Resize.Fixed`, and sends
-   `CreateSurface("calc", "Calculator", Toplevel, 320, 480)` then
+   `CreateSurface("calc", "Calculator", Toplevel, 320, 480, 0)` then
    `SetSizeHint(320, 480, 320, 480, 320, 480)`.
-4. The first `Commit` maps it. The WM reads min == max: it floats.
+4. The first `Commit` maps it. The WM reads min == max: it floats, and as
+   the first float on the desktop it is centred.
    - On a 1280×800 screen at scale 1 it is centred at (480, 160) and
      configured 320×480 at scale 1.
    - On a 3840×2160 screen at scale 2 the logical workspace is 1920×1080;
@@ -228,13 +271,15 @@ calc | Calculator | /bin/calc | | toplevel
      2.
 
    The tiles behind it don't move. It takes the focus; the WM sets its frame
-   to the accent rim and maps its title strip, "Calculator" and ×.
+   to the accent rim and maps its title strip, "Calculator" and ×. A second
+   calculator would open one spacing step right of and below it.
 5. Typing `12*3` and Enter goes to the focused surface; the runner turns
    each key into a `Msg` through calc's key map, `update` runs, and only the
    display row is damaged and committed. It reads 36.
-6. A click on × makes the WM send `Close`. The runner's default answers
-   `Effect.Close`; calc sends `DestroySurface` and exits. The WM drops the
-   float and its strip, and focus returns to the tile that had it.
+6. A click on × makes the WM send `Close`. The runner acks it, calc has no
+   `on_close`, so the default answers `Effect.Close`; calc sends
+   `DestroySurface` and exits. The WM drops the float and its strip, and
+   focus returns to the tile that had it.
 
 Nothing in calc names a pixel, a position or a protocol message.
 
@@ -243,9 +288,9 @@ Nothing in calc names a pixel, a position or a protocol message.
 | Card | What | Waits on |
 |---|---|---|
 | T0 #5840 | this document | — |
-| T1 #5841 | `SetSizeHint`, the floating layer, focus and Alt+Tab over floats | T0 |
-| T2 #5842 | chrome: the title strip on `iris.ui`, `SetFrame` and the focus ring from the theme | T0, Iris I3 #5753 |
-| T3 #5843 | the component-app host: `iris.ui.run`, `Resize`, launch by registry id as a `toplevel`, `Close` handling, the registries folded (D7) | T0, Iris I3 #5753 |
+| T1 #5841 | `SetSizeHint`, the floating layer with its cascade and re-centre chord, focus and Alt+Tab over floats | T0 |
+| T2 #5842 | chrome: the title strip on `iris.ui` on every window, `SetFrame` and the focus ring from the theme, the close button | T0, Iris I3 #5753 |
+| T3 #5843 | the component-app host: `iris.ui.run`, `Resize` and the theme-unit preferred size (D3), `CloseAck`, `on_close` and force-quit (D4), launch by registry id with the merged registry and its `launch` field (D7) | T0, Iris I3 #5753 |
 | Iris I6 #5756 | the workspace tree computed by `iris.core`, floats folded in | Iris I4 #5754 |
 | Calc C1 #5846 | the calculator engine, host only | — |
 | Calc C2 #5847 | the calculator view on `iris.ui` | Iris I3, C1 |
@@ -256,15 +301,33 @@ parallel once I3 lands. The calculator's QEMU gate (C3) is the proof of the
 epic: a component app, launched from the registry, floating at its own size,
 closed from WM chrome.
 
-## 8. Open decisions
+## 8. Decisions
 
-| # | Question | Options | Recommendation |
-|---|---|---|---|
-| D1 | The name (#5880): `projects/tempest` is the browser today | (a) Tempest is the WM and desktop shell; the browser takes a new name; prism-wm's code later moves under Tempest. (b) Tempest stays the browser; the WM stays prism-wm. | **(a).** Aaron named the WM Tempest, and the browser's rename is cheap now (2.6k lines, nothing ships it). Until decided, the code stays in `prism/src/wm`. |
-| D2 | Chrome: who draws it | WM-side; client-side; both (client may opt out of WM chrome) | **WM-side** (§5): close must work when the app is hung, and non-Iris clients need chrome too. Revisit client-drawn title bars if an app needs tabs in its title. |
-| D3 | How an app states its size | (a) `App<M>.resize() -> Resize` plus the runner's measure of the root. (b) The app sets explicit `Px` sizes on its root. | **(a).** No pixel constants in app code (Iris decision 3), and the size follows the theme and scale. It adds one defaulted method to the signed-off `App<M>` (DESIGN.md §4.1), so Iris's §4 gets a line in T3. |
-| D4 | What `Close` does to an app | (a) The runner closes it, always. (b) The runner offers `Close` to the app as an optional `fn on_close(self: @Self) -> Option<M>`; `None` closes. | **(b).** An editor with unsaved work must be able to ask first. The default is (a)'s behaviour, so the calculator writes nothing. A hung app is still closed: the WM kills it through prism-session after a timeout. |
-| D5 | Several floats on one desktop | centre each; cascade; remember the last position per `app_id` | **Centre each** for T1. Floats can't be moved yet; when drag lands, remember per `app_id`. |
-| D6 | Title strips on tiles | every window; floats only, tiles get the rim and a close chord | **Every window.** One rule, mouse-closable everywhere; it costs one text line per tile. A tile without a strip can be a theme option later. |
-| D7 | Two app registries: [`launcher/registry.ritz`](../src/launcher/registry.ritz) (`gui`/`terminal`) and [`broker/registry.ritz`](../src/broker/registry.ritz) (compositor roles) parse the same file differently | keep both; fold the launcher's into the broker's | **Fold them in T3.** prism-session is what spawns, so its parser is the authority; the launcher reads the same entries for ranking. A `gui` line becomes `toplevel`. |
-| D8 | A user's "float this tile" toggle | a chord now; later | **Later.** The hint decides for T1; a toggle is a chord and one flag on the window when someone asks for it. |
+Decided by Aaron on 2026-12-05.
+
+| # | Question | Decision |
+|---|---|---|
+| D1 | The name (#5880): `projects/tempest` is the browser | **Tempest stays the browser; the WM is prism-wm.** The code stays in `prism/src/wm` and `prism/src/prismd/wm.ritz`. |
+| D2 | Chrome: who draws it | **The WM** (§5): close must work when the app is hung, and non-Iris clients need chrome too. `CreateSurface` gets a reserved `flags` field for a later client opt-out; it also carries the modal flag (#5895). |
+| D3 | How an app states its size | **Iris measures the app**, with `App<M>.resize() -> Resize`, plus an optional preferred size in theme units, never pixels, for text-heavy apps (§4). It adds defaulted methods to the signed-off `App<M>` (DESIGN.md §4.1), so Iris's §4 gets them in T3. |
+| D4 | What `Close` does to an app | **The app may intercept it** with `on_close`. The runner acks the request at once; no ack within about 2 s means hung, and the WM offers a force-quit; a second close click while a prompt shows offers it too. An app waiting at a prompt is never killed (§5.1). |
+| D5 | Several floats on one desktop | **Cascade**: the first is centred, each next one offset by one theme spacing step from the last so every title strip stays visible. **Alt+Shift+C** re-centres the focused float; Alt+Shift+Space stays reserved for the reverse layout cycle. |
+| D6 | Title strips on tiles | **Every window**; in `Full` only the shown window's. Strips off for tiles becomes a theme option later. |
+| D7 | Two app registries: [`launcher/registry.ritz`](../src/launcher/registry.ritz) (`gui`/`terminal`) and [`broker/registry.ritz`](../src/broker/registry.ritz) (compositor roles) parse the same file differently | **Merge them in T3**, with a `launch` field (`pane` or `direct`) beside the compositor role. prism-session is what spawns, so its parser is the authority; the launcher reads the same entries for ranking. |
+| D8 | A user's "float this tile" toggle | **Later.** The hint decides for T1; a toggle is a chord and one flag on the window when someone asks for it. |
+
+## 9. Follow-ups
+
+Work these decisions opened, outside T1-T3:
+
+- **Modal windows (#5895).** A window created modal over a parent: the WM
+  dims the parent with a theme-opacity scrim and blocks its input. It uses
+  the `flags` field D2 reserves.
+- **Pointer (#5889, milestone M8).** A mouse from the kernel to prismd's
+  cursor and hit-testing, then focus follows the mouse in prism-wm. Until
+  it lands, the close button and title strip are reachable only in tests.
+- **Bento focus and reorder keys (#5894).** Focus never reorders panes;
+  Alt+] and Alt+[ move the focus, Alt+Shift+] and Alt+Shift+[ move the pane.
+  This is the tile order Alt+Tab follows in §4.
+- **Trusted prompt (#5896).** Capability escalation through a prompt that a
+  privileged process draws under a system-modal scrim, never the asking app.
