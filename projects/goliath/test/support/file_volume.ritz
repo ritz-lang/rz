@@ -1,0 +1,105 @@
+# A volume of files over the transaction groups and the simulated device,
+# and the helpers the file tests share.
+#
+# What a commit made durable is read back from a copy of the device opened
+# again at its newest verified uberblock (`remounted`), never from the
+# Groups in memory.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import cryptosec.hash { HashId }
+import goliath.node { TreeKind }
+import goliath.txg { Groups, Committed, groups_create, groups_open }
+import goliath.inode { Inode, InodeKind }
+import goliath.file_data { Stamp, Owner, file_create, file_stat }
+import test.support.tree_disk {
+    TreeDisk, TableSpace, tree_disk_new, table_space, table_space_from, newest_root, disk_end
+}
+
+pub fn volume() -> Groups<TreeDisk, TableSpace>
+    groups_create(tree_disk_new(), table_space(disk_end()), TreeKind.Dataset, HashId.Blake3)
+
+pub fn owner() -> Owner
+    Owner { mode: 0x1A4, uid: 1000, gid: 100 }
+
+# The time and change stamp of the `n`th change.
+pub fn at(n: i64) -> Stamp
+    Stamp { time_ns: n * 1000, change: n as u64 }
+
+# `len` bytes, none of them zero, in a pattern `seed` shifts.
+pub fn bytes_of(len: i64, seed: i64) -> Vec<u8>
+    var v: Vec<u8> = vec_zeroed<u8>(len)
+    for i in 0..len
+        v.set(i, ((i * 13 + seed) % 251 + 1) as u8)
+    v
+
+[[test_helper]]
+pub fn created(g: @&Groups<TreeDisk, TableSpace>, ino: u64)
+    match file_create(g, ino, @owner(), at(1))
+        Ok(node) =>
+            assert node.size == 0, "a new file is empty"
+            assert node.links == 1, "one link"
+        Err(_) =>
+            assert false, "create"
+
+[[test_helper]]
+pub fn committed(g: @&Groups<TreeDisk, TableSpace>)
+    match g.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "commit"
+
+[[test_helper]]
+pub fn stat_of(g: @&Groups<TreeDisk, TableSpace>, ino: u64) -> Inode
+    match file_stat(g, ino)
+        Ok(node) => node
+        Err(_) =>
+            assert false, "stat"
+            Inode {
+                kind: InodeKind.File,
+                mode: 0,
+                uid: 0,
+                gid: 0,
+                links: 0,
+                flags: 0,
+                record_size: 0,
+                size: 0,
+                bytes_used: 0,
+                atime_ns: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                btime_ns: 0,
+                change: 0,
+                parent: 0,
+            }
+
+[[test_helper]]
+pub fn size_of(g: @&Groups<TreeDisk, TableSpace>, ino: u64) -> u64
+    stat_of(g, ino).size
+
+[[test_helper]]
+pub fn same(a: @Vec<u8>, b: @Vec<u8>)
+    assert a.len() == b.len(), "the same length"
+    for i in 0..a.len()
+        assert a.get(i) == b.get(i), "the same bytes"
+
+# A copy of `g`'s device, as it stands, opened at its newest verified
+# uberblock: what a mount after a crash finds.
+[[test_helper]]
+pub fn remounted(g: @&Groups<TreeDisk, TableSpace>) -> Groups<TreeDisk, TableSpace>
+    var disk: TreeDisk = tree_disk_new()
+    let n: i64 = disk.dev.byte_count()
+    for b in 0..n
+        disk.dev.cache.set(b, g.device().dev.cache.get(b))
+        disk.dev.media.set(b, g.device().dev.cache.get(b))
+    let space: TableSpace = table_space_from(g.space().next, disk_end())
+    let last: Committed = match newest_root(@&disk)
+        Some(c) => c
+        None =>
+            assert false, "an uberblock verifies"
+            return volume()
+    match groups_open(disk, space, TreeKind.Dataset, HashId.Blake3, last)
+        Ok(opened) => opened
+        Err(_) =>
+            assert false, "the committed root opens"
+            volume()

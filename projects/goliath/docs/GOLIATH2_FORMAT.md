@@ -418,7 +418,7 @@ the proposal (5.7):
 | Parent | (parent ino, name): one item per link |
 | Xattr | (name, value); a large value is a pointer |
 | Dirent | (name, child ino, child type) |
-| Extent | the pointer to that record; a missing key is a hole |
+| Extent | the record's Edge (section 7); a missing key is a hole |
 | Orphan | unlinked while open, or being reaped |
 | Intent | a truncate or clone in progress |
 | Usage | per-project or per-user usage, when enabled |
@@ -481,16 +481,35 @@ is also the `readdir` cursor.
 ## 7. File data
 
 - **Inline:** up to 3,072 bytes live in the inode item, after its header,
-  and the file's size is their length. A write or truncate that would take
-  an inline file past 3,072 bytes is refused (`FileError.NeedsRecords`)
-  until records are written, and changes nothing; a write past the end
-  fills the gap with zeros (`src/file_data.ritz`).
-- **Records:** a larger file has a record size R, a power of two from
-  4 KiB to 1 MiB, fixed when it first outgrows inline. Record i covers
-  bytes [i·R, (i+1)·R). A record's logical length may be less than R and
-  the rest reads as zeros; a record longer than R is corrupt.
+  and the file's size is their length; its bytes used is its size. A
+  write past the end fills the gap with zeros (`src/file_data.ritz`).
+- **Records:** the write or truncate that first takes a file past 3,072
+  bytes gives it a record size R, a power of two from 4 KiB to 1 MiB,
+  fixed from then on (the file keeps its records when it shrinks again).
+  Its inline bytes become record 0. Record i covers bytes
+  [i·R, (i+1)·R). A record's logical length may be less than R and the
+  rest reads as zeros; a record longer than R is corrupt.
 - **Holes:** a missing Extent key reads as zeros. A record that is all
-  zeros is not stored.
+  zeros is not stored, and a record is stored with its trailing zeros cut.
+  Every byte past a file's size is zero, so a file grown by a truncate or
+  a write past its end shows zeros.
+
+Record i of inode `ino` is the Extent item (ino, 5, i), whose value is
+exactly one 80-byte Edge (section 4): the record's Ref, then its Place. A
+value of any other length is refused (`BadLength`). A file's bytes used
+is the bytes of the blocks its records take. A size past 2^62
+(`FILE_SIZE_MAX`) is refused (`FileError.TooLarge`) and changes nothing.
+
+Records are copy on write. A write or truncate reads the record it
+changes only in part, writes the new record to newly allocated blocks,
+and only then changes the Extent items and the inode in the open group;
+the blocks of a record it replaces are freed through the group's deferred
+frees (section 8), so no record the last committed trees reach is
+overwritten. An operation that fails before its items change hands its
+new blocks back and changes nothing; a crash before the next commit
+leaves the last committed file. A read checks a record's Ref against R
+(`record_check`) before reading it, and its bytes against the Ref's hash
+before using them: a mismatch is `FileError.Corrupt(i)`.
 
 A record's bytes carry no header: its Extent item's Ref carries the hash,
 the stored and logical lengths, and the codec, and its Place carries the
@@ -500,7 +519,11 @@ length that disagrees with the bytes read, a `Raw` record whose lengths
 differ, and an `Lz4` record whose stored length exceeds its logical
 length. `record_decode` returns the stored view after those checks.
 
-R comes from a dataset property (128 KiB by default) or from the opener.
+R comes from a dataset property (128 KiB by default) or from the opener;
+`file_write` and `file_truncate` take it as a `RecordSize`, which only a
+valid size makes, and use it only when the file first takes records. This
+revision writes records `Raw`; reading an `Lz4` record is refused
+(`BadCodec`) until a decoder lands.
 Fixed records are chosen so that there are no overlapping extents and no
 partial references pinning dead space, and so that reflink and dedup line
 up exactly (decision 5).

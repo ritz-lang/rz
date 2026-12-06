@@ -7,56 +7,24 @@
 import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import cryptosec.hash { HashId }
-import goliath.node { TreeKind }
-import goliath.txg { Groups, Committed, groups_create, groups_open }
+import goliath.txg { Groups }
+import goliath.record { RecordSize }
 import goliath.inode { Inode, InodeKind, INLINE_MAX, inode_key_encode }
-import goliath.file_data {
-    FileError, Stamp, Owner, file_create, file_stat, file_read, file_write, file_truncate
-}
-import test.support.tree_disk {
-    TreeDisk, TableSpace, tree_disk_new, table_space, table_space_from, newest_root, disk_end
+import goliath.file_records { FileError }
+import goliath.file_data { Owner, file_create, file_stat, file_read, file_write, file_truncate }
+import test.support.tree_disk { TreeDisk, TableSpace }
+import test.support.file_volume {
+    volume, owner, at, bytes_of, created, committed, size_of, same, remounted
 }
 
 const INO: u64 = 7
 
-fn volume() -> Groups<TreeDisk, TableSpace>
-    groups_create(tree_disk_new(), table_space(disk_end()), TreeKind.Dataset, HashId.Blake3)
-
-fn owner() -> Owner
-    Owner { mode: 0x1A4, uid: 1000, gid: 100 }
-
-fn at(n: i64) -> Stamp
-    Stamp { time_ns: n * 1000, change: n as u64 }
-
-fn bytes_of(len: i64, seed: i64) -> Vec<u8>
-    var v: Vec<u8> = vec_zeroed<u8>(len)
-    for i in 0..len
-        v.set(i, ((i * 13 + seed) % 251 + 1) as u8)
-    v
-
-[[test_helper]]
-fn created(g: @&Groups<TreeDisk, TableSpace>, ino: u64)
-    match file_create(g, ino, @owner(), at(1))
-        Ok(node) =>
-            assert node.size == 0, "a new file is empty"
-            assert node.links == 1, "one link"
-        Err(_) =>
-            assert false, "create"
-
 [[test_helper]]
 fn wrote(g: @&Groups<TreeDisk, TableSpace>, off: u64, data: @Vec<u8>, n: i64)
-    match file_write(g, INO, off, data[0..data.len()], at(n))
+    match file_write(g, INO, off, data[0..data.len()], at(n), RecordSize.standard())
         Ok(_) => pass
         Err(_) =>
             assert false, "write"
-
-[[test_helper]]
-fn committed(g: @&Groups<TreeDisk, TableSpace>)
-    match g.commit()
-        Ok(_) => pass
-        Err(_) =>
-            assert false, "commit"
 
 # The whole of file `ino`, read through a buffer larger than any inline file.
 [[test_helper]]
@@ -67,41 +35,6 @@ fn contents(g: @&Groups<TreeDisk, TableSpace>, ino: u64) -> Vec<u8>
         Err(_) =>
             assert false, "read"
             buf.slice(0, 0)
-
-[[test_helper]]
-fn size_of(g: @&Groups<TreeDisk, TableSpace>, ino: u64) -> u64
-    match file_stat(g, ino)
-        Ok(node) => node.size
-        Err(_) =>
-            assert false, "stat"
-            0
-
-[[test_helper]]
-fn same(a: @Vec<u8>, b: @Vec<u8>)
-    assert a.len() == b.len(), "the same length"
-    for i in 0..a.len()
-        assert a.get(i) == b.get(i), "the same bytes"
-
-# A copy of `g`'s device, as it stands, opened at its newest verified
-# uberblock: what a mount after a crash finds.
-[[test_helper]]
-fn remounted(g: @&Groups<TreeDisk, TableSpace>) -> Groups<TreeDisk, TableSpace>
-    var disk: TreeDisk = tree_disk_new()
-    let n: i64 = disk.dev.byte_count()
-    for b in 0..n
-        disk.dev.cache.set(b, g.device().dev.cache.get(b))
-        disk.dev.media.set(b, g.device().dev.cache.get(b))
-    let space: TableSpace = table_space_from(g.space().next, disk_end())
-    let last: Committed = match newest_root(@&disk)
-        Some(c) => c
-        None =>
-            assert false, "an uberblock verifies"
-            return volume()
-    match groups_open(disk, space, TreeKind.Dataset, HashId.Blake3, last)
-        Ok(opened) => opened
-        Err(_) =>
-            assert false, "the committed root opens"
-            volume()
 
 [[test]]
 fn test_file_data_roundtrips_across_commit_and_reopen() -> i32
@@ -172,11 +105,11 @@ fn test_file_data_truncate_cuts_then_zero_extends() -> i32
     created(@&g, INO)
     let data: Vec<u8> = bytes_of(500, 11)
     wrote(@&g, 0, @data, 2)
-    match file_truncate(@&g, INO, 100, at(3))
+    match file_truncate(@&g, INO, 100, at(3), RecordSize.standard())
         Ok(_) => pass
         Err(_) =>
             assert false, "truncate down"
-    match file_truncate(@&g, INO, 300, at(4))
+    match file_truncate(@&g, INO, 300, at(4), RecordSize.standard())
         Ok(_) => pass
         Err(_) =>
             assert false, "truncate up"
@@ -188,7 +121,7 @@ fn test_file_data_truncate_cuts_then_zero_extends() -> i32
         assert got.get(i) == data.get(i), "the bytes before the cut"
     for i in 100..300
         assert got.get(i) == 0, "bytes cut off do not come back"
-    match file_truncate(@&again, INO, 0, at(5))
+    match file_truncate(@&again, INO, 0, at(5), RecordSize.standard())
         Ok(_) => pass
         Err(_) =>
             assert false, "truncate to zero"
@@ -205,39 +138,6 @@ fn test_file_data_holds_exactly_the_inline_limit() -> i32
     var again = remounted(@&g)
     let got: Vec<u8> = contents(@&again, INO)
     same(@got, @full)
-    0
-
-[[test_helper]]
-fn needs_records(r: Result<(), FileError>)
-    match r
-        Ok(_) =>
-            assert false, "the file would pass the inline limit"
-        Err(e) =>
-            match e
-                NeedsRecords => pass
-                _ =>
-                    assert false, "NeedsRecords"
-
-[[test]]
-fn test_file_data_refuses_a_byte_past_the_inline_limit_and_changes_nothing() -> i32
-    var g = volume()
-    created(@&g, INO)
-    let full: Vec<u8> = bytes_of(INLINE_MAX, 17)
-    wrote(@&g, 0, @full, 2)
-    let one_vec: Vec<u8> = bytes_of(1, 4)
-    let one: [u8] = one_vec[0..1]
-    needs_records(file_write(@&g, INO, INLINE_MAX as u64, one, at(3)))
-    let over_vec: Vec<u8> = bytes_of(INLINE_MAX + 1, 4)
-    needs_records(file_write(@&g, INO, 0, over_vec[0..over_vec.len()], at(3)))
-    needs_records(file_write(@&g, INO, 0xFFFFFFFFFFFFFFFF, one, at(3)))
-    needs_records(file_truncate(@&g, INO, (INLINE_MAX + 1) as u64, at(3)))
-    let got: Vec<u8> = contents(@&g, INO)
-    same(@got, @full)
-    match file_stat(@&g, INO)
-        Ok(node) =>
-            assert node.change == 2, "a refused write takes no change stamp"
-        Err(_) =>
-            assert false, "stat"
     0
 
 [[test]]
@@ -385,8 +285,8 @@ fn test_file_data_refuses_file_operations_on_a_directory() -> i32
         Err(_) =>
             assert false, "insert"
     let one_vec: Vec<u8> = bytes_of(1, 1)
-    not_a_file(file_write(@&g, INO, 0, one_vec[0..1], at(2)))
-    not_a_file(file_truncate(@&g, INO, 0, at(2)))
+    not_a_file(file_write(@&g, INO, 0, one_vec[0..1], at(2), RecordSize.standard()))
+    not_a_file(file_truncate(@&g, INO, 0, at(2), RecordSize.standard()))
     var buf: [4]u8 = [0; 4]
     match file_read(@&g, INO, 0, @buf)
         Ok(_) =>
