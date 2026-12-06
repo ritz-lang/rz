@@ -1,11 +1,13 @@
-# ritzlib.input: the device record's wire form. The device itself is
-# exercised by the Harland boot gates; these check the decode and the
-# predicates.
+# ritzlib.input: the device record's wire form and the pointer events a
+# packet of records makes. The device itself is exercised by the Harland
+# boot gates; these check the decode, the predicates and the fold.
 
-import ritzlib.input { InputEvent, EV_KEY, KEY_RELEASE, KEY_PRESS }
-
-# A record type that is not a key.
-const EV_REL: u16 = 2
+import ritzlib.option { Option }
+import ritzlib.input {
+    InputEvent, PointerTracker, PointerUpdate, PointerButton, AxisRange,
+    EV_SYN, EV_KEY, EV_REL, EV_ABS, SYN_REPORT, ABS_X, ABS_Y, REL_X, REL_Y, REL_WHEEL,
+    BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, KEY_RELEASE, KEY_PRESS, KEY_REPEAT,
+}
 
 fn record(kind: u16, code: u16, value: i32) -> [8]u8
     [
@@ -42,4 +44,136 @@ fn test_a_non_key_record_is_not_a_key() -> i32
     let moved: InputEvent = InputEvent.from_bytes(record(EV_REL, 0, 5))
     assert not moved.is_key(), "a relative axis is not a key"
     assert not moved.is_press(), "nor a press"
+    0
+
+# The pointer event `p` makes of record (kind, code, value). Fails the
+# calling test when the record completes none.
+[[test_helper]]
+fn fold(p: @&PointerTracker, kind: u16, code: u16, value: i32) -> PointerUpdate
+    match p.feed(InputEvent { kind: kind, code: code, value: value })
+        Some(ev) => ev
+        None =>
+            assert false, "the record completes an event"
+            PointerUpdate.Wheel(0)
+
+# Feeds a record that must complete nothing yet.
+[[test_helper]]
+fn feed_part(p: @&PointerTracker, kind: u16, code: u16, value: i32)
+    match p.feed(InputEvent { kind: kind, code: code, value: value })
+        Some(_) =>
+            assert false, "the record is part of a packet"
+        None => pass
+
+[[test]]
+fn test_pointer_a_tablet_packet_is_one_position() -> i32
+    var p: PointerTracker = PointerTracker.new()
+    feed_part(@&p, EV_ABS, ABS_X, 100)
+    feed_part(@&p, EV_ABS, ABS_Y, 200)
+    match fold(@&p, EV_SYN, SYN_REPORT, 0)
+        MovedTo(x, y) =>
+            assert x == 100
+            assert y == 200
+        MovedBy | Pressed | Released | Wheel =>
+            assert false, "a position"
+    0
+
+[[test]]
+fn test_pointer_an_axis_the_packet_omits_keeps_its_last_value() -> i32
+    var p: PointerTracker = PointerTracker.new()
+    feed_part(@&p, EV_ABS, ABS_X, 10)
+    feed_part(@&p, EV_ABS, ABS_Y, 20)
+    fold(@&p, EV_SYN, SYN_REPORT, 0)
+    feed_part(@&p, EV_ABS, ABS_Y, 30)
+    match fold(@&p, EV_SYN, SYN_REPORT, 0)
+        MovedTo(x, y) =>
+            assert x == 10
+            assert y == 30
+        MovedBy | Pressed | Released | Wheel =>
+            assert false, "a position"
+    0
+
+[[test]]
+fn test_pointer_a_mouse_packet_is_one_motion() -> i32
+    var p: PointerTracker = PointerTracker.new()
+    feed_part(@&p, EV_REL, REL_X, -5)
+    feed_part(@&p, EV_REL, REL_Y, 7)
+    match fold(@&p, EV_SYN, SYN_REPORT, 0)
+        MovedBy(dx, dy) =>
+            assert dx == -5
+            assert dy == 7
+        MovedTo | Pressed | Released | Wheel =>
+            assert false, "a motion"
+    # PacketMotion does not carry over into the next packet.
+    feed_part(@&p, EV_REL, REL_Y, 1)
+    match fold(@&p, EV_SYN, SYN_REPORT, 0)
+        MovedBy(dx, dy) =>
+            assert dx == 0
+            assert dy == 1
+        MovedTo | Pressed | Released | Wheel =>
+            assert false, "a motion"
+    0
+
+[[test]]
+fn test_pointer_buttons_and_the_wheel_are_events_at_once() -> i32
+    var p: PointerTracker = PointerTracker.new()
+    match fold(@&p, EV_KEY, BTN_LEFT, KEY_PRESS)
+        Pressed(b) =>
+            match b
+                PointerButton.Left => pass
+                PointerButton.Right | PointerButton.Middle =>
+                    assert false, "left"
+        MovedTo | MovedBy | Released | Wheel =>
+            assert false, "a press"
+    match fold(@&p, EV_KEY, BTN_MIDDLE, KEY_RELEASE)
+        Released(b) =>
+            match b
+                PointerButton.Middle => pass
+                PointerButton.Left | PointerButton.Right =>
+                    assert false, "middle"
+        MovedTo | MovedBy | Pressed | Wheel =>
+            assert false, "a release"
+    match fold(@&p, EV_KEY, BTN_RIGHT, KEY_PRESS)
+        Pressed(b) =>
+            match b
+                PointerButton.Right => pass
+                PointerButton.Left | PointerButton.Middle =>
+                    assert false, "right"
+        MovedTo | MovedBy | Released | Wheel =>
+            assert false, "a press"
+    match fold(@&p, EV_REL, REL_WHEEL, -1)
+        Wheel(notches) =>
+            assert notches == -1
+        MovedTo | MovedBy | Pressed | Released =>
+            assert false, "the wheel"
+    0
+
+[[test]]
+fn test_pointer_keys_and_a_bare_sync_are_no_pointer_event() -> i32
+    var p: PointerTracker = PointerTracker.new()
+    feed_part(@&p, EV_KEY, 30, KEY_PRESS)
+    feed_part(@&p, EV_KEY, BTN_LEFT, KEY_REPEAT)
+    feed_part(@&p, EV_SYN, SYN_REPORT, 0)
+    0
+
+[[test]]
+fn test_axis_range_scales_to_the_screen() -> i32
+    let r: AxisRange = AxisRange { min: 0, max: 32767 }
+    assert r.scale(0, 1024) == 0
+    assert r.scale(32767, 1024) == 1023
+    assert r.scale(16384, 1024) == 512
+    0
+
+[[test]]
+fn test_axis_range_clamps_a_value_outside_it() -> i32
+    let r: AxisRange = AxisRange { min: 100, max: 200 }
+    assert r.scale(50, 800) == 0
+    assert r.scale(500, 800) == 799
+    0
+
+[[test]]
+fn test_axis_range_of_one_value_or_an_empty_screen_is_zero() -> i32
+    let flat: AxisRange = AxisRange { min: 5, max: 5 }
+    assert flat.scale(5, 800) == 0
+    let r: AxisRange = AxisRange { min: 0, max: 32767 }
+    assert r.scale(400, 0) == 0
     0

@@ -153,6 +153,12 @@ same terminal, so the program's own editor sees the keys.
   the kernel's input queue and in init's input read. QEMU 10.2's `sendkey`
   rejects `www`, `homepage` and `bookmark`, so KEY_WWW, KEY_HOMEPAGE and
   KEY_BOOKMARKS are not exercised.
+- `projects/harland/tools/test_virtio_pointer_boot.sh`: a q35 boot with a
+  virtio keyboard, tablet and mouse. QMP's `input-send-event` moves the
+  tablet to absolute positions, clicks its three buttons, moves the mouse
+  and turns its wheel; every record must reach the kernel's input queue and
+  init's typed read (`ritzlib.input`'s `PointerTracker`), and `input_axis`
+  must give the tablet's 0..32767 axes.
 - `projects/prism/test/test_term.ritz`: the terminal reads only the Shift
   scroll sequences, leaving plain Home/End to the program.
 - `projects/prism/test/test_session.ritz`: Up/Down recall and Ctrl-C

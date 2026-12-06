@@ -91,7 +91,8 @@ AREAS = {
         "sys_mmap_handler", "sys_munmap_handler",
     ],
     "cwd": ["sys_getcwd_impl", "sys_chdir_impl", "sys_getcwd_handler", "sys_chdir_handler"],
-    "input": ["sys_input_poll_impl", "sys_input_read_impl", "sys_input_poll_handler", "sys_input_read_handler"],
+    "input": ["sys_input_poll_impl", "sys_input_read_impl", "sys_input_poll_handler", "sys_input_read_handler",
+              "sys_input_axis_handler"],
     "framebuffer": ["sys_fb_info_impl", "sys_fb_map_impl", "sys_fb_info_handler", "sys_fb_map_handler", "sys_fb_epoch_handler"],
     # DrvIrqWait (220), #4719
     "driver": ["drv_irq_wait_park_count", "sys_drv_irq_wait_handler",
@@ -298,8 +299,8 @@ def test_table_registers_handlers_imported_from_their_area():
     # input attachment); 80 with ShmCreate (235, #5549); 84 with Ftruncate,
     # Link, Utimensat and Statfs (77, 86, 280, 137); 86 with BlockKeyInstall
     # and BlockKeyWipe (240, 241, #5600); 89 with ProfStart, ProfStop and
-    # ProfDrain (242-244, #5648).
-    assert len(regs) == 89, regs
+    # ProfDrain (242-244, #5648); 90 with InputAxis (52, #5890).
+    assert len(regs) == 90, regs
     for _, handler in regs:
         owner = [a for a, fns in AREAS.items() if handler in fns]
         assert len(owner) == 1, f"{handler} is defined in no area module"

@@ -1,9 +1,11 @@
-# ritzlib/input.ritz - input device records (Harland)
+# ritzlib/input.ritz - input device records and pointer events (Harland)
 
-# One record from the kernel's input device (Harland's evdev form): a u16
+# One record from the kernel's input devices (Harland's evdev form): a u16
 # type, a u16 code and an i32 value, eight bytes. A graphical session reads
-# these for key events with the modifiers the console tty drops, and for its
-# text when the device is the keyboard.
+# these for key events with the modifiers the console tty drops, for its
+# text when a device is the keyboard, and for the pointer: a
+# `PointerTracker` folds a tablet's or a mouse's records into
+# `PointerUpdate`s.
 #
 #   match input_poll()
 #       InputPoll.Event(e) => ...      # a key changed state, or an axis
@@ -11,6 +13,9 @@
 #       InputPoll.NoDevice => ...      # read the console's byte stream
 
 import ritzlib.sys
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
 
 # A record the device wrote, in Linux's evdev encoding.
 pub struct InputEvent
@@ -18,13 +23,31 @@ pub struct InputEvent
     code: u16
     value: i32
 
-# The record type for a key changing state.
+# The record types: the end of a pointer packet, a key or button changing
+# state, a relative axis (a mouse's motion, a wheel) and an absolute axis (a
+# tablet's position).
+pub const EV_SYN: u16 = 0
 pub const EV_KEY: u16 = 1
+pub const EV_REL: u16 = 2
+pub const EV_ABS: u16 = 3
+
+pub const SYN_REPORT: u16 = 0
+pub const ABS_X: u16 = 0
+pub const ABS_Y: u16 = 1
+pub const REL_X: u16 = 0
+pub const REL_Y: u16 = 1
+pub const REL_WHEEL: u16 = 8
+pub const BTN_LEFT: u16 = 0x110
+pub const BTN_RIGHT: u16 = 0x111
+pub const BTN_MIDDLE: u16 = 0x112
+
 pub const KEY_RELEASE: i32 = 0
 pub const KEY_PRESS: i32 = 1
 pub const KEY_REPEAT: i32 = 2
 
 const RECORD_LEN: i64 = 8
+# input_axis's answer: the axis's minimum and maximum, two i32s.
+const AXIS_RANGE_LEN: i64 = 8
 # The kernel's refusal for a machine with no input device (ENODEV).
 const ERRNO_NODEV: i32 = -19
 
@@ -40,9 +63,7 @@ impl InputEvent
     pub fn from_bytes(raw: [8]u8) -> InputEvent
         let kind: u16 = (raw[0] as u16) | ((raw[1] as u16) << 8)
         let code: u16 = (raw[2] as u16) | ((raw[3] as u16) << 8)
-        let low: u32 = (raw[4] as u32) | ((raw[5] as u32) << 8)
-        let high: u32 = (raw[6] as u32) | ((raw[7] as u32) << 8)
-        InputEvent { kind: kind, code: code, value: (low | (high << 16)) as i32 }
+        InputEvent { kind: kind, code: code, value: le_i32(@raw, 4) }
 
     # True for a key record, the only kind a session reads.
     pub fn is_key(self: @InputEvent) -> bool
@@ -66,3 +87,149 @@ pub fn input_poll() -> InputPoll
     if rc == ERRNO_NODEV
         return InputPoll.NoDevice
     InputPoll.Empty
+
+# A pointer button, by its evdev code.
+pub enum PointerButton: u16
+    Left = 0x110
+    Right = 0x111
+    Middle = 0x112
+
+# What a pointer did. A tablet's position is in its axis units: scale it to
+# the screen with the axis's `AxisRange`.
+pub enum PointerUpdate
+    MovedTo                 # a tablet: the pointer is here
+        x: i32
+        y: i32
+    MovedBy                 # a mouse: the pointer moved this much
+        dx: i32
+        dy: i32
+    Pressed(PointerButton)
+    Released(PointerButton)
+    Wheel(i32)              # notches; positive is away from the user
+
+enum RecordKind: u16
+    Sync = 0
+    Key = 1
+    Relative = 2
+    Absolute = 3
+
+enum RelAxis: u16
+    X = 0
+    Y = 1
+    Wheel = 8
+
+enum AbsAxis: u16
+    X = 0
+    Y = 1
+
+# The axis records of the packet being read.
+enum PacketMotion
+    Still
+    Position
+    Delta
+
+# Folds a pointer device's records into whole events. A packet's axes end at
+# its SYN_REPORT and make one MovedTo or MovedBy; a button or the wheel is an
+# event as soon as its record arrives.
+pub struct PointerTracker
+    x: i32
+    y: i32
+    dx: i32
+    dy: i32
+    motion: PacketMotion
+
+impl PointerTracker
+    # A pointer at (0, 0) with no packet begun.
+    pub fn new() -> PointerTracker
+        PointerTracker { x: 0, y: 0, dx: 0, dy: 0, motion: PacketMotion.Still }
+
+    # The event record `e` completes, or None while a packet is still open
+    # and for a record that is no pointer's (a key, a repeat, a bare sync).
+    # A tablet's packet may name one axis: the other keeps its last value.
+    pub fn feed(self: @&PointerTracker, e: InputEvent) -> Option<PointerUpdate>
+        let kind: RecordKind = RecordKind.from(e.kind)?
+        match kind
+            Sync => self.end_packet()
+            Key => button_event(e)
+            Relative => self.relative(e)
+            Absolute => self.absolute(e)
+
+    fn end_packet(self: @&PointerTracker) -> Option<PointerUpdate>
+        let motion: PacketMotion = self.motion
+        self.motion = PacketMotion.Still
+        match motion
+            Still => None
+            Position => Some(PointerUpdate.MovedTo { x: self.x, y: self.y })
+            Delta =>
+                let moved: PointerUpdate = PointerUpdate.MovedBy { dx: self.dx, dy: self.dy }
+                self.dx = 0
+                self.dy = 0
+                Some(moved)
+
+    fn relative(self: @&PointerTracker, e: InputEvent) -> Option<PointerUpdate>
+        let axis: RelAxis = RelAxis.from(e.code)?
+        match axis
+            X =>
+                self.dx = e.value
+                self.motion = PacketMotion.Delta
+                None
+            Y =>
+                self.dy = e.value
+                self.motion = PacketMotion.Delta
+                None
+            Wheel => Some(PointerUpdate.Wheel(e.value))
+
+    fn absolute(self: @&PointerTracker, e: InputEvent) -> Option<PointerUpdate>
+        let axis: AbsAxis = AbsAxis.from(e.code)?
+        match axis
+            X => self.x = e.value
+            Y => self.y = e.value
+        self.motion = PacketMotion.Position
+        None
+
+# A button's press or release; None for a key, or a button's autorepeat.
+fn button_event(e: InputEvent) -> Option<PointerUpdate>
+    let button: PointerButton = PointerButton.from(e.code)?
+    if e.value == KEY_PRESS
+        return Some(PointerUpdate.Pressed(button))
+    if e.value == KEY_RELEASE
+        return Some(PointerUpdate.Released(button))
+    None
+
+# The values an absolute axis reports, both ends included.
+pub struct AxisRange
+    min: i32
+    max: i32
+
+impl AxisRange
+    # `value` as a pixel in 0..extent, rounded to the nearest: `min` is
+    # pixel 0 and `max` pixel extent - 1. A value outside the range clamps
+    # to its end; a range of one value, or an empty screen, gives 0.
+    pub fn scale(self: @AxisRange, value: i32, extent: i32) -> i32
+        let span: i64 = (self.max as i64) - (self.min as i64)
+        if span <= 0 or extent <= 0
+            return 0
+        var v: i64 = value as i64
+        if v < self.min as i64
+            v = self.min as i64
+        if v > self.max as i64
+            v = self.max as i64
+        let last: i64 = (extent as i64) - 1
+        (((v - (self.min as i64)) * last + span / 2) / span) as i32
+
+# The range the kernel reports for absolute axis `axis` (ABS_X, ABS_Y).
+# Err(NoDev) when no device reports that axis, Err(Perm) without the input
+# capability.
+[[target_os = "harland"]]
+pub fn input_axis_range(axis: u16) -> Result<AxisRange, Errno>
+    var raw: [AXIS_RANGE_LEN]u8 = [0; AXIS_RANGE_LEN]
+    let rc: i64 = sys_input_axis(axis as i64, @raw[0])
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(AxisRange { min: le_i32(@raw, 0), max: le_i32(@raw, 4) })
+
+# The little-endian i32 at `raw[at..at + 4]`; the caller's record holds it.
+fn le_i32(raw: [u8], at: i64) -> i32
+    let low: u32 = (raw[at] as u32) | ((raw[at + 1] as u32) << 8)
+    let high: u32 = (raw[at + 2] as u32) | ((raw[at + 3] as u32) << 8)
+    (low | (high << 16)) as i32

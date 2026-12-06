@@ -139,7 +139,7 @@ itself.
    - [term](#term) - Terminal attributes and size
    - [termsession](#termsession) - Raw mode, keys and escape output
    - [timedread](#timedread) - A read that gives up after a timeout
-   - [input](#input) - Input device records (Harland)
+   - [input](#input) - Input device records and pointer events (Harland)
    - [argspec](#argspec) - Argument parsing
    - [os.env](#osenv) - Environment variables
    - [os.user](#osuser) - The user id (Linux and Harland)
@@ -4927,23 +4927,57 @@ fn test_tty_example() -> i32
 
 **Module**: `ritzlib.input` (Harland)
 
-One record from the kernel's input device, in Linux's evdev encoding: a
+One record from the kernel's input devices, in Linux's evdev encoding: a
 `u16` type, a `u16` code and an `i32` value, eight bytes. `InputPoll`
 separates "an event", "nothing waiting" and "no device", so a session reads
 key events when the machine has a keyboard device and the console's byte
-stream when it does not. A key code's meaning is the caller's; this module
-carries the record and nothing above it.
+stream when it does not. A key code's meaning is the caller's.
+
+A tablet or mouse sends its axes in packets that end with a `SYN_REPORT`
+record. A `PointerTracker` folds them into `PointerUpdate`s: a tablet's
+packet is one `MovedTo` (a position in its axis units, which
+`input_axis_range` and `AxisRange.scale` turn into a pixel), a mouse's one
+`MovedBy`, and a button or wheel record is an event at once.
 
 | Item | Signature | Description |
 |------|-----------|-------------|
 | `InputEvent` | struct | `kind`, `code` and `value` of one record |
-| `EV_KEY` / `KEY_PRESS` / `KEY_RELEASE` / `KEY_REPEAT` | constants | The key record type and its states |
+| `EV_SYN` / `EV_KEY` / `EV_REL` / `EV_ABS` | constants | The record types: a packet's end, a key or button, a relative axis, an absolute axis |
+| `SYN_REPORT`, `ABS_X` / `ABS_Y`, `REL_X` / `REL_Y` / `REL_WHEEL`, `BTN_LEFT` / `BTN_RIGHT` / `BTN_MIDDLE` | constants | The codes a pointer sends |
+| `KEY_PRESS` / `KEY_RELEASE` / `KEY_REPEAT` | constants | A key's states |
 | `InputPoll` | enum | `Event(InputEvent)`, `Empty`, or `NoDevice` |
-| `input_poll` | `fn() -> InputPoll` | The next record the device has |
+| `input_poll` | `fn() -> InputPoll` | The next record the devices have |
 | `InputEvent.from_bytes` | `fn(raw: [8]u8) -> InputEvent` | Decode the device's little-endian record |
 | `InputEvent.is_key` | `fn(self: @InputEvent) -> bool` | A key record (not an axis or a sync) |
 | `InputEvent.is_press` | `fn(self: @InputEvent) -> bool` | A key that went down for the first time |
 | `InputEvent.is_release` | `fn(self: @InputEvent) -> bool` | A key that went up |
+| `PointerButton` | `enum: u16` | `Left`, `Right`, `Middle`, stored as their evdev codes |
+| `PointerUpdate` | enum | `MovedTo { x, y }`, `MovedBy { dx, dy }`, `Pressed(PointerButton)`, `Released(PointerButton)`, `Wheel(i32)` (notches, positive away from the user) |
+| `PointerTracker.new` | `fn() -> PointerTracker` | A tracker at (0, 0) with no packet begun |
+| `PointerTracker.feed` | `fn(self: @&PointerTracker, e: InputEvent) -> Option<PointerUpdate>` | The update `e` completes; `None` inside a packet and for a record that is no pointer's. An axis a tablet's packet omits keeps its last value |
+| `AxisRange` | struct | An absolute axis's `min` and `max`, both included |
+| `AxisRange.scale` | `fn(self: @AxisRange, value: i32, extent: i32) -> i32` | `value` as a pixel in `0..extent`, rounded; clamped to the range; 0 for a one-value range or an empty screen |
+| `input_axis_range` | `fn(axis: u16) -> Result<AxisRange, Errno>` | The tablet's range for `ABS_X` or `ABS_Y`; `Err(NoDev)` when no device reports the axis, `Err(Perm)` without the input capability |
+
+```ritz
+import ritzlib.option { Option }
+import ritzlib.input {
+    InputEvent, PointerTracker, PointerUpdate, AxisRange,
+    EV_ABS, EV_SYN, ABS_X, ABS_Y, SYN_REPORT,
+}
+
+fn main() -> i32
+    var pointer: PointerTracker = PointerTracker.new()
+    pointer.feed(InputEvent { kind: EV_ABS, code: ABS_X, value: 32767 })
+    pointer.feed(InputEvent { kind: EV_ABS, code: ABS_Y, value: 0 })
+    let screen: AxisRange = AxisRange { min: 0, max: 32767 }
+    match pointer.feed(InputEvent { kind: EV_SYN, code: SYN_REPORT, value: 0 })
+        Some(update) =>
+            match update
+                MovedTo(x, y) => if screen.scale(x, 1920) == 1919 and y == 0 then 0 else 1
+                MovedBy | Pressed | Released | Wheel => 2
+        None => 3
+```
 
 ---
 

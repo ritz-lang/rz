@@ -137,25 +137,37 @@ fn main() -> i32
 """
 
 INPUT_CHECKS = {
-    1: "virtio_input_init failed",
+    1: "virtio_input_init did not bring up the one device",
     2: "the input device did not get an MSI-X vector",
     3: "the event queue was not pointed at MSI-X table entry 0",
     4: "config changes were not routed to MSI-X table entry 0",
     5: "MSI-X table entry 0 was not programmed with the device's vector",
     6: "the status queue was given a vector (only the event queue signals)",
+    7: "a device that is not there has a vector",
+    8: "the device's vector was not handed to the wake registration once",
 }
 
 INPUT_PROGRAM = """\
 import drivers.virtio.input { virtio_input_init, virtio_input_msix_vector }
 import io { fake_msix_present, fake_msix_entry_vector, fake_cfg_vector, fake_queue_vector }
 
+var g_woken: u8 = 0
+var g_wakes: i32 = 0
+
+# What main.ritz passes is waitset_input_vector: here, a record of the call.
+fn note_vector(vector: u8)
+    g_woken = vector
+    g_wakes = g_wakes + 1
+
 fn main() -> i32
     fake_msix_present(true)
-    if virtio_input_init() != 0
+    if virtio_input_init(note_vector) != 1
         return 1
-    let vec: u8 = virtio_input_msix_vector()
+    let vec: u8 = virtio_input_msix_vector(0)
     if vec == 0
         return 2
+    if g_wakes != 1 or g_woken != vec
+        return 8
     if fake_queue_vector(0) != 0
         return 3
     if fake_cfg_vector() != 0
@@ -164,6 +176,8 @@ fn main() -> i32
         return 5
     if fake_queue_vector(1) != 0xFFFF
         return 6
+    if virtio_input_msix_vector(1) != 0
+        return 7
     0
 """
 
@@ -191,11 +205,14 @@ import io { fake_msix_present }
 
 const KEY_A: u16 = 30
 
+fn no_wake(vector: u8)
+    pass
+
 fn main() -> i32
     if virtio_input_pending()
         return 1
     fake_msix_present(true)
-    if virtio_input_init() != 0
+    if virtio_input_init(no_wake) != 1
         return 2
     if virtio_input_pending()
         return 3
@@ -221,8 +238,9 @@ fn main() -> i32
     0
 """
 
-# input.ritz reads console modifier events; the console queue is its own module.
-INPUT_REAL = ["drivers/virtio/input.ritz", "drivers/input/console.ritz"] + \
+# input.ritz reads console modifier events (the console queue is its own
+# module) and classifies its devices with drivers/input/evdev.ritz.
+INPUT_REAL = ["drivers/virtio/input.ritz", "drivers/input/console.ritz", "drivers/input/evdev.ritz"] + \
              [r for r in REAL if r != "drivers/virtio/blk.ritz"]
 
 

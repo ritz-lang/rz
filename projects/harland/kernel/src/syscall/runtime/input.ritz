@@ -3,9 +3,11 @@
 # syscall/runtime/entry.ritz: syscall_table_init (AGAST #2121).
 
 import drivers.input.console { console_key_read, console_keys_discard, console_keys_pending }
+import drivers.input.evdev { AxisRange }
 import drivers.virtio.input {
     VirtioInputEvent, virtio_input_poll, virtio_input_get_event, virtio_input_available,
-    virtio_input_discard, virtio_input_pending, ring_count
+    virtio_input_discard, virtio_input_pending, virtio_input_has_keyboard, virtio_input_axis,
+    ring_count
 }
 import cap.table { cap_process_has }
 import cap.types { CAP_TYPE_INPUT, CAP_RIGHT_READ }
@@ -18,8 +20,9 @@ import tty.console { tty_console_attached }
 # Input Device Syscalls
 # ============================================================================
 #
-# Provides userspace access to keyboard, mouse, and other input devices.
-# Uses VirtIO input device (virtio-keyboard, virtio-mouse).
+# Provides userspace access to keyboard, mouse, and other input devices:
+# the VirtIO input devices (virtio-keyboard, -tablet, -mouse), and the
+# console keyboard's edges when no virtio keyboard is there.
 #
 # Event structure (8 bytes):
 #   u16 event_type - EV_KEY, EV_REL, EV_ABS, etc.
@@ -30,10 +33,17 @@ import tty.console { tty_console_attached }
 # session is attached (tty_attach) they are drained and dropped, never
 # queued for the next reader.
 #
-# Both syscalls need CAP_TYPE_INPUT with READ: keys are the display server's
+# A pointer packet (a tablet's EV_ABS or a mouse's EV_REL records) ends with
+# its SYN_REPORT record; input_axis gives a tablet's axis range, to scale a
+# position to the screen.
+#
+# The syscalls need CAP_TYPE_INPUT with READ: keys are the display server's
 # to read and route, not every process's. The serial console's `tty_attach`
 # path is separate - it carries text to the session over fd 0, not device
 # events, so gating the input device leaves it alone.
+
+const AXIS_RANGE_SIZE: u64 = 8
+const MAX_AXIS_CODE: u64 = 0xFFFF
 
 # sys_input_poll: Poll for pending input events
 # Returns: number of events pending in the queue
@@ -63,42 +73,41 @@ fn sys_input_read_impl(event_ptr: *VirtioInputEvent) -> i64
         console_keys_discard()
         return Errno.Again as i64
 
-    # No virtio keyboard: the console keyboard's edges are the events. A
-    # PS/2 keyboard posts every key, so an empty queue is Again; one that
+    var event: VirtioInputEvent
+    if virtio_input_has_keyboard()
+        if virtio_input_get_event(@event)
+            *event_ptr = event
+            return 0
+        return Errno.Again as i64
+
+    # No virtio keyboard: the console keyboard's edges are the key records.
+    # A PS/2 keyboard posts every key, so an empty queue is Again; one that
     # posts only modifiers leaves the rest as terminal bytes, and an empty
     # queue is NoDev so the session keeps its byte path. Either read arms
-    # the queue.
-    if not virtio_input_available()
-        match console_key_read()
-            Event(ev) =>
-                (*event_ptr).event_type = ev.event_type
-                (*event_ptr).code = ev.code
-                (*event_ptr).value = ev.value
-                return 0
-            Empty => return Errno.Again as i64
-            NoDevice => return Errno.NoDev as i64
-
-    # Poll for new events first
-    virtio_input_poll()
-
-    # Try to read an event from the ring buffer
-    var event: VirtioInputEvent
+    # the queue. A pointer device's records follow, under the same verdict.
+    let none_waiting: Errno = match console_key_read()
+        Event(ev) =>
+            *event_ptr = VirtioInputEvent {
+                event_type: ev.event_type,
+                code: ev.code,
+                value: ev.value,
+            }
+            return 0
+        Empty => Errno.Again
+        NoDevice => Errno.NoDev
     if virtio_input_get_event(@event)
-        # Copy to userspace
-        (*event_ptr).event_type = event.event_type
-        (*event_ptr).code = event.code
-        (*event_ptr).value = event.value
+        *event_ptr = event
         return 0
+    none_waiting as i64
 
-    return Errno.Again as i64
-
-# Whether the input device has a record for the next read: what a wait
+# Whether the input devices have a record for the next read: what a wait
 # under WAIT_INPUT sees (proc/waitset.ritz declares it extern). The virtio
-# keyboard's events, else the console keyboard's queued edges. Reads only.
+# devices' records, and the console keyboard's queued edges when no virtio
+# keyboard replaces it. Reads only.
 pub fn input_records_pending() -> bool
-    if virtio_input_available()
+    if virtio_input_has_keyboard()
         return virtio_input_pending()
-    console_keys_pending()
+    console_keys_pending() or virtio_input_pending()
 
 # input_poll() -> number of events pending
 pub fn sys_input_poll_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
@@ -117,3 +126,19 @@ pub fn sys_input_read_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if event_result != 0
         return Errno.Fault as i64
     return sys_input_read_impl(rdi as *VirtioInputEvent)
+
+# input_axis(axis, range_ptr) -> 0: absolute axis `axis`'s range, written as
+# an AxisRange (two i32s, minimum then maximum). NoDev when no device
+# reports that axis.
+pub fn sys_input_axis_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if not cap_process_has(current_pid(), CAP_TYPE_INPUT, CAP_RIGHT_READ)
+        return Errno.Perm as i64
+    if uptr_check_write(rsi as *u8, AXIS_RANGE_SIZE) != 0
+        return Errno.Fault as i64
+    if rdi > MAX_AXIS_CODE
+        return Errno.NoDev as i64
+    match virtio_input_axis(rdi as u16)
+        Some(range) =>
+            *(rsi as *AxisRange) = range
+            0
+        None => Errno.NoDev as i64
