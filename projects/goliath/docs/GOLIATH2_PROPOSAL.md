@@ -340,7 +340,8 @@ free trusts the address in a Place on that basis.
 
 The hash is taken over the stored bytes (after compression and
 encryption). So a block is authenticated before anything decodes it, and
-scrub, repair and replication need no keys.
+scrub, repair and replication need no user key. Pool metadata is under the
+machine key, so they need that one (6.16).
 
 ### 5.5 Tree nodes
 
@@ -381,7 +382,8 @@ construct.
 | | (snapshot, birth bucket) | Deadlist segments (6.8) |
 | | (txg, sequence) | Deferred frees (6.4) |
 | | (dataset, inode, offset) | Damage records (6.12) |
-| | master key id | Key table: key index to salt (6.16) |
+| | key family id | Key table: key index to (generation, salt) (6.16) |
+| | (dataset, member key id) | Member slot: the master key sealed to a member (6.16) |
 | | scrub and move cursors | Progress of background work |
 | Chunk tree | chunk id; (device, block) | Chunk items; device space |
 | Dataset tree | (object, kind, offset) | Everything in one dataset (5.7) |
@@ -792,7 +794,8 @@ so each lookup is a random read of an index that outgrows memory.
 ### 6.12 Scrub, resilver, damage and salvage
 
 - **Scrub** walks every tree from the committed roots and checks the hash
-  of every block's stored bytes. It needs no keys. It is resumable,
+  of every block's stored bytes. It needs the machine key and no user
+  key (6.16). It is resumable,
   throttled, repairs from a second copy, and visits a block shared by
   several snapshots once. It also checks derived state against the trees:
   bitmaps against reachability, counters against content, object-index
@@ -870,21 +873,45 @@ they are mapped.
 
 ### 6.16 Encryption
 
-**Threat model.** Someone who can read the device learns no file content,
-names, sizes or attributes of an encrypted dataset. Someone who can write
-the device cannot make a key holder accept anything but a state that key
-once authenticated. Returning a dataset to an *older* authentic state is
-not detected without an anchor outside the device (a signed or remembered
-root).
+**One layer, one key per owner.** A Goliath 2 pool is the only encryption
+layer on its devices: it never sits on a block-device crypt layer, so each
+block is encrypted once, under the key of whoever owns it (Harland
+`USERS.md`, part 2b, decisions U-D10 to U-D12).
 
-- Per dataset. AEAD is ChaCha20-Poly1305, which `cryptosec` has. Its
-  software AES uses table lookups and is not constant-time
-  (`aes.ritz:101`), so AES-GCM is not offered.
-- A wrapping key (from a passphrase or a key file) wraps a master key.
-  Clones of a dataset share its master key.
-- **No key is used by two writers or two mounts.** Each (mount, dataset)
-  that is about to write draws a random 128-bit salt, records it in the
-  master key's **key table** under the next key index, and derives its
+| What | Key | Loaded |
+|---|---|---|
+| Pool metadata: the root, chunk, refcount and object trees, the dataset directory, allocation, the intent-log heads | machine key | at pool mount |
+| The system dataset: `/bin`, `/usr`, `/etc`, services | machine key | at pool mount |
+| A user's home and that user's `/tmp` and caches | the home dataset's master key | when the user logs in |
+| A shared dataset | its own master key, one sealed copy per member | when any member logs in |
+
+**Threat model.** Someone who can read the device learns no file content,
+names or attributes of any dataset, and nothing of the dataset directory.
+Someone who can write the device cannot make a key holder accept anything
+but a state that key once authenticated. Returning the pool or a dataset
+to an *older* authentic state is not detected without an anchor outside
+the device (a signed or remembered root). A logged-out user's datasets
+stay encrypted on a running machine: their keys are not in memory, so not
+even a compromised kernel can read them. The kernel does hold every key
+that is loaded (Harland `USERS.md`, "What keys don't cover").
+
+**Cipher.** AEAD is ChaCha20-Poly1305, which `cryptosec` has. Its
+software AES uses table lookups and is not constant-time
+(`aes.ritz:101`), so AES-GCM is not offered. Key derivation is
+HKDF-SHA256, a passphrase becomes a key through Argon2id, and sharing
+uses X25519 sealed boxes. All of them are in `cryptosec`. The 16-byte tag
+follows the ciphertext, counts in the Ref's stored length, and is covered
+by the Ref's hash.
+
+**Master keys and the key table.**
+
+- Every encrypted dataset has a random 256-bit **master key**. The
+  machine key is the master key of the pool's metadata and of the system
+  dataset. Clones and snapshots of a dataset share its master key; this
+  set of datasets is a **key family**.
+- **No key is used by two writers or two mounts.** Each (mount, key
+  family) that is about to write draws a random 128-bit salt, records it
+  in the family's **key table** under the next key index, and derives its
   keys from the master key and that salt with HKDF-SHA256, one each for
   data, node bodies and log records. A Ref carries the key index and a
   counter, which is the nonce. One counter exists per key, in memory. A
@@ -892,19 +919,98 @@ root).
   discards a group, not between a dataset and its clone, and not when a
   pool image is copied and both copies are written, because each draws
   its own salt.
-- **Encrypted:** file data, the bodies of the dataset's tree nodes, and
-  the records of its intent log.
-- **Authenticated by the key:** all of those, and the dataset record
-  itself (its root pointer, its flags and its key table position), which
-  carries a MAC. A device writer cannot repoint an encrypted dataset at
-  another tree or mark it unencrypted.
-- **Not hidden:** pool trees, Places, lengths, the shape of the tree, and
-  the hashes of ciphertext.
-- Because the Ref hashes ciphertext, scrub, repair, resilver and
-  replication work without the key. A replicated dataset brings its key
-  table entries with it.
-- A locked dataset's log is claimed at pool mount and replayed when the
-  key arrives (6.2).
+- A key-table entry is (key index, master key generation, salt). Salts
+  are not secret. The machine key's table is read before anything can be
+  decrypted, so it lives in its own plaintext block that the uberblock
+  points at. A user family's table is an item in the root tree, under the
+  machine key.
+
+**How a master key is stored.** A master key never touches the device in
+the clear. It is stored wrapped:
+
+- **The machine key** is wrapped in **keyslots** in each pool label: a
+  boot-passphrase slot (Argon2id), a TPM slot, and a recovery slot. Either
+  of the first two is chosen at install and the other can be added later.
+  The slot format and the unlock client are FDE's (Harland
+  `FULL_DISK_ENCRYPTION.md`, E2 and E3), wrapping the machine key instead
+  of a block-device key.
+- **A home dataset's key** is wrapped by `authd`, under a key derived from
+  the user's password and again under the recovery code. The pool stores
+  no copy a user can open. A password change re-wraps it and re-encrypts
+  no data.
+- **A shared dataset's key** is stored once per member, sealed to the
+  member's X25519 public key: a **member slot** in the root tree, keyed by
+  (dataset, member key id). Adding a member needs only the public key, so
+  it works while the member is logged out. At login the session opens its
+  slot with the user's private key.
+- **A drop box** has a **drop slot**: an X25519 key pair whose public half
+  is in the dataset record and whose private half is wrapped by the
+  master key. A writer holding only the public key draws a random data
+  key, seals it to the drop key, and records the sealed key in a key-table
+  entry in place of a salt. It cannot read the dataset's tree, so it
+  writes into a staging tree of its own, rooted in the drop slot. The next
+  mount with the master key opens each staged key and moves the staged
+  files into the dataset. The writer can read back what it wrote while it
+  still holds the data key, and nothing else.
+
+**What is encrypted, and what is not.**
+
+- **Encrypted:** file data, the bodies of every tree node (pool trees
+  under the machine key, a dataset's tree under its key), intent-log
+  records, and a drop box's private key.
+- **Authenticated by the key:** all of those, and each dataset record
+  itself (its root pointer, its flags, its key family and key-table
+  position), which carries a MAC under its own key. A device writer cannot
+  repoint an encrypted dataset at another tree or mark it unencrypted.
+  The record is also inside the root tree, under the machine key.
+- **Plaintext Refs.** An encrypted node keeps a plaintext copy of each Ref
+  in its body after the ciphertext, covered by the parent's hash. Scrub
+  and repair walk the tree through these copies without the key that
+  encrypted the node.
+- **Not hidden:** the pool labels with their keyslots, the uberblocks
+  (pool id, txg, device set, time), the machine key's key table, node
+  headers (tree kind, level, item count, lengths), Places, the stored and
+  logical lengths, and the hashes of ciphertext. Lengths and tree shape
+  reveal roughly how much data a dataset holds and how it changes.
+
+**Loading, unloading and a locked dataset.**
+
+- A dataset is **locked** while its key is not loaded. A locked dataset
+  stays mounted where its namespace put it. Its mount point answers
+  `stat` from the dataset record. Every open, lookup, read, readdir and
+  write inside it fails with `Locked`, and so does every handle that was
+  open when the key went away. Nothing in it is reported as missing or
+  empty.
+- A locked dataset's intent log is claimed at pool mount and replayed when
+  the key arrives (6.2).
+- **Unload** first commits the dataset's dirty data in a group, then
+  drops every cached plaintext page and node of the dataset (6.13), then
+  wipes the key and its derived keys. A session's logout ends its job
+  before it unloads, so no process of the session can still be waiting
+  on the dataset.
+
+**Rotation.** Removing a member deletes that member's slot and rotates the
+family's key:
+
+1. A new master key, generation g + 1, is sealed to each remaining member.
+   New writes use it at once; every new key-table entry names g + 1.
+2. A background pass re-encrypts every block written under generation g,
+   across the dataset, its snapshots and its clones. It rewrites a block
+   by copy-on-write, as moving a block does (6.12), and keeps the block's
+   `born`. Its progress is a cursor in the root tree, so it continues
+   after a crash. A snapshot's root hash changes when its blocks are
+   re-encrypted. A block that is shared by reflink is rewritten once.
+3. When the pass ends, generation g's key-table entries are deleted and
+   the old key is wiped from memory. A removed member may still hold the
+   old key or copies of what it read. No system can take back what was
+   already read.
+
+**Scrub, check and repair.** These need the machine key, because pool
+metadata is encrypted. They never need a user key: a user dataset's Refs
+hash its ciphertext, and its nodes keep plaintext Refs, so its blocks are
+verified, repaired and resilvered while it is locked. Replication sends
+ciphertext. A replicated dataset brings its key-table entries and
+member slots with it, and its key travels sealed, never in the clear.
 
 ## 7. What applications get
 
@@ -1357,7 +1463,8 @@ design is part of the proposal, and most of it exists before the engine.
 | Where | What | Why |
 |---|---|---|
 | `cryptosec` | BLAKE3-256 and BLAKE2b-256 built freestanding, behind one API keyed by hash id | The block hash (decision 3). Done: `blake3.ritz` and `hash.ritz` (AGAST #5636) |
-| `cryptosec` | A passphrase KDF (Argon2id) | Encryption. Only `bcrypt_pbkdf` exists |
+| `cryptosec` | A passphrase KDF (Argon2id) | Encryption. Done: `argon2.ritz` |
+| `cryptosec` | An X25519 sealed box (ephemeral key, HKDF, ChaCha20-Poly1305) | Member and drop slots (6.16). `x25519.ritz` has the curve, not the box |
 | `squeeze` | LZ4, freestanding, with a hardened decoder and a fuzz target | Compression. Only deflate exists, and it is hosted |
 | `ritzlib` | `endian`, `int_ops`, `bitset`, `arena`, `crc32`, `siphash`, `btree` usable from core | The core must stay freestanding; these are hosted modules today |
 | `ritzlib` | A pinned, versioned Unicode folding table | `utf8-fold` lookups must never change under a dataset |

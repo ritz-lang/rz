@@ -4,19 +4,22 @@ Status: design; decisions accepted 2026-12-03 and recorded at the end.
 The milestones E0–E5 are tracked under AGAST epic #5592.
 
 Full disk encryption (FDE) makes the storage volume unreadable without the
-user's secret. It sits **below Goliath**, at the block layer, so the
+user's secret. It sits **below Goliath 1**, at the block layer, so the
 filesystem is unchanged: it reads and writes plaintext sectors and never
-knows they were encrypted. Everything Goliath writes is encrypted,
-including its slot headers, superblock and — once Goliath 2 lands — the
-Merkle root. Nothing about files, names, sizes or tree shape is visible on
-the device.
+knows they were encrypted. Everything Goliath 1 writes is encrypted,
+including its slot headers and superblock. Nothing about files, names,
+sizes or layout is visible on the device.
 
-This is a different layer from Goliath 2's per-dataset encryption
-(§6.16 of that proposal). Per-dataset encryption exists so a shared pool
-can give different keys to different datasets; it necessarily reveals the
-pool tree, Places, lengths and ciphertext hashes. FDE hides all of that.
-The two compose: FDE is the outer, whole-device layer; a dataset key is an
-inner layer when a pool is shared. A single-user laptop needs FDE only.
+**A Goliath 2 pool never sits on the crypt layer.** Goliath 2 encrypts
+each block once, under its owner's key: pool metadata and the system
+dataset under a machine key, each home and shared dataset under its own
+key (GOLIATH2_PROPOSAL.md §6.16; `USERS.md`, part 2b, U-D10). Stacking the
+crypt layer below it would encrypt every block twice and still could not
+keep a logged-out user's files from a running machine. The crypt layer
+stays for Goliath 1 and for volumes that aren't Goliath. Its unlock client
+(E2) and keyslots (E3) also serve Goliath 2: they wrap the machine key
+instead of a block-device key, and the slots live in the pool labels
+instead of a crypt header.
 
 ## Where it sits
 
@@ -26,9 +29,8 @@ virtio-blk / NVMe / AHCI          sectors
    crypt block layer              ChaCha20 or AES-256-XTS, one key per
         │                         volume; header at the start, backup at the
         │                         end
-   Goliath (block_store,          plaintext sectors; its Merkle hashes are
-   Goliath 2 pool)                inside the encryption, so they cannot be
-        │                         recomputed without the key
+   Goliath 1 (block_store)        plaintext sectors
+        │
    namespace, files, Prism
 ```
 
@@ -50,11 +52,9 @@ Protects against:
 
 - **Reading the device at rest.** No file content, names, sizes,
   attributes, free-space layout or tree shape.
-- **Tampering, with Goliath 2.** Every block the filesystem reads is
-  checked against a Merkle hash rooted in the encrypted superblock. A
-  modified ciphertext decrypts to different plaintext and fails the hash:
-  the mount or the read reports corruption. The attacker cannot forge a
-  block, because the parent hash is itself encrypted.
+- **Tampering** is not detected on a Goliath 1 volume (see below). A
+  Goliath 2 pool authenticates every block itself, with AEAD under its
+  owner's key and a hash in its parent (GOLIATH2_PROPOSAL.md §6.16).
 
 Does not protect against:
 
@@ -72,7 +72,8 @@ Does not protect against:
 - **Traffic analysis.** When and how much is written stays visible.
 - **Goliath 1 integrity.** Goliath 1 saves a whole image behind an
   FNV-1a header checksum, which an attacker can recompute. Goliath 1 plus
-  FDE is confidentiality only; integrity arrives with Goliath 2.
+  FDE is confidentiality only. Goliath 2 has integrity, and its own
+  encryption.
 
 ## Key hierarchy
 
@@ -186,16 +187,15 @@ on that id and holds the prepared key. v1 has two.
   ChaCha20 blocks. 4 KiB sectors are 256.
 - Caveat, the same one dm-crypt's CTR mode carries: rewriting a sector
   with the same key and nonce leaks the XOR of the old and new plaintext
-  to anyone holding both ciphertexts. Goliath 2's copy-on-write makes
-  same-sector rewrites rare, which is a real mitigation, but Goliath 1's
-  alternating whole-image save does rewrite the same sectors.
+  to anyone holding both ciphertexts. Goliath 1's alternating whole-image
+  save does rewrite the same sectors.
 
 **AES-256-XTS** (id 2) is the default when the CPU has AES-NI, because it
 removes that caveat. It is IEEE 1619: the 64-byte key is a 32-byte data
 key then a 32-byte tweak key; the tweak is `AES(tweak key, LE128(sector))`,
 and each 16-byte block is `AES-256(data key, P xor T) xor T`, with T
 advanced by multiplication in GF(2^128). Encryption is length-preserving,
-so the sector layout and the Goliath 2 Merkle tree are unchanged.
+so the sector layout is unchanged.
 
 `cryptosec.lib.aes_xts` implements it with AES-NI instructions only,
 including the key schedule, so no table-based AES exists to fall back to.
@@ -291,8 +291,7 @@ context, with no allocation and a 16 KiB stack.
   20 µs added latency per 4 KiB random I/O. The desktop's real workload
   is small random I/O, so latency matters more than the sequential rate.
 - The Goliath 1 whole-image save re-encrypts the whole image on every
-  sync. That is a cost of Goliath 1, not of encryption, and Goliath 2
-  removes it.
+  sync. That is a cost of Goliath 1, not of encryption.
 - Bench it (`./rz bench cryptosec`), and put the numbers in CI so a slower
   cipher path is caught. Measure both 512-byte and 4 KiB sectors. On the
   reference x86-64 host AES-256-XTS encrypts a 512-byte sector in about
@@ -312,7 +311,6 @@ context, with no allocation and a 16 KiB stack.
 | Harland kernel | Zeroization that survives the optimizer | Key hygiene |
 | Indium | An unlock mode between kernel and `prismd`, with explicit DISPLAY/INPUT grants | Pre-desktop prompt |
 | Indium | A formatter and a known-key test image | QEMU boot gate |
-| Goliath 2 | The Merkle tree | Integrity; Goliath 1 plus FDE is confidentiality only |
 
 ## Milestones
 
@@ -323,7 +321,7 @@ context, with no allocation and a 16 KiB stack.
 | **E2** | The unlock client and the boot order | `make fde` boots an encrypted volume to `rzsh`; a wrong passphrase halts cleanly |
 | **E3** | Format and keyslot management | Create with a passphrase, add a key file and a recovery code, change and remove them |
 | **E4** | Performance and the XTS path | The bench meets its budget in CI; SIMD state is saved (E4.3); XTS is measured against ChaCha20 |
-| **E5** | Integrity and lifecycle | Goliath 2 detects a flipped ciphertext byte as corruption; lock wipes the key and re-unlock recovers |
+| **E5** | Lifecycle | Lock wipes the key and re-unlock recovers. Tamper detection is Goliath 2's own (K8, #5615) |
 
 E0 is first because nothing below it compiles into the kernel today.
 
@@ -342,10 +340,13 @@ E0 is first because nothing below it compiles into the kernel today.
    portable fallback. The kernel saves SIMD state (E4.3) and its crypt
    layer runs either cipher by the header's id. Adiantum is the third option if we want tweakable encryption
    without AES.
-5. **Integrity:** rely on Goliath 2's Merkle tree rather than adding
-   per-sector AEAD. Per-sector AEAD is independent of the filesystem but
-   costs 0.4% (4 KiB) to 3% (512 B) of space and a second authentication
-   pass.
+5. **Integrity:** no per-sector AEAD. Per-sector AEAD is independent of
+   the filesystem but costs 0.4% (4 KiB) to 3% (512 B) of space and a
+   second authentication pass. Goliath 2 authenticates its own blocks and
+   does not use this layer.
 6. **Recovery:** a recovery-key slot at format time. The alternative to a
    recovery code is permanent data loss when the passphrase is forgotten;
    there is no key escrow.
+7. **Goliath 2 (U-D10):** a Goliath 2 pool does not sit on the crypt
+   layer. It encrypts per owner, with the machine key in the pool labels'
+   keyslots, unlocked by this design's client (E2) and keyslot code (E3).
