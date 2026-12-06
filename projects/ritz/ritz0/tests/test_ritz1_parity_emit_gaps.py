@@ -354,6 +354,21 @@ pub fn main() -> i32
     let b = mkbox()
     via(@b) as i32
 """, 30),
+    # A typed let is a Span slot too: of a local Vec, and of a Vec field of
+    # an array element.
+    "vec_local_let": (VEC_FIELD + """\
+pub fn main() -> i32
+    let b = mkbox()
+    let w: Vec<i32> = b.w
+    let s: [i32] = @w
+    sum(s) as i32
+""", 30),
+    "vec_element_field_let": (VEC_FIELD + """\
+pub fn main() -> i32
+    let bs: [1]Box = [mkbox()]
+    let s: [i32] = @bs[0].w
+    (sum(s) + s.len) as i32
+""", 32),
 }
 
 VEC_SPAN_ROWS = [table_rows.Row(f"vec_field_span[{name}]", table_rows.ALL, Run(*VEC_SPAN[name]))
