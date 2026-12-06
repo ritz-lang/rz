@@ -1,0 +1,602 @@
+# The supervisor: services, manifests, live swap and rollback
+
+Harland's system services (authd, netd, resolvd, prismd) should run each
+in its own job, holding only what a manifest says, and be replaced with a
+new build while the machine runs. Rollback should be the same operation in
+reverse, and nobody should need root to start it, because there is no root.
+
+This is the design for stage S0 of the service-update epic (AGAST #6009),
+from `USERS.md` part 2b, "Updating services while running". Section 1
+records what main does today. Sections 2-12 propose the design. Section 13
+lists the decisions; each open one is a needs-decision card. Section 14
+maps the work onto the S1-S4 cards.
+
+Related: `USERS.md` (jobs, authd, sessions, keys; stages U1-U6 and K0-K8),
+`prism/docs/ELEVATION.md` (the trusted prompt, `sudo`, P1-P5),
+`KERNEL_CONTRACT.md` (capability gating, service registration),
+`DNS.md` (resolvd), `RING1_DRIVER.md` and `RING2_NET.md` (netd),
+`goliath/docs/GOLIATH2_PROPOSAL.md` §6.8 (snapshots and clones) and §8.5
+(the system image).
+
+## 1. What exists today
+
+### 1.1 Who starts what
+
+| Service | Started by | Capabilities, and how they arrive | On a crash |
+|---|---|---|---|
+| init | the kernel, as pid 1 | POWER, DISPLAY, CHANNEL, NAMESPACE, RESOLVER (all rights), INPUT | the machine powers off |
+| netd | the kernel, at the seat handoff after the boot self-tests (`kernel/src/main.ritz`, `net_seat_handoff`) | IRQ, MMIO and the link and address pages, granted by the kernel (`net/ring1.ritz`) | the kernel restarts it, at most `NETD_RESTARTS` (3) times a boot, after 250, 500 and 1000 ms, and only onto a NIC whose reset is confirmed (`syscall/runtime/process.ritz`, `netd_restart`). Past the budget, NetAddr answers NoDev until reboot |
+| resolvd | init (`start_resolvd` in `indium/user/init_modes.ritz`), fire and forget | the ambient three; it becomes the resolver with `ResolverServe`, which needs RESOLVER with GRANT | resolvd supervises itself: `resolvd` runs `resolvd --serve` and restarts it on a failing exit, 3 times, the pause doubling from 250 ms (`dns/harland/src/resolvd.ritz`) |
+| prismd | init (`run_split_session`) | DISPLAY and INPUT by `CapGrant` to its pid, the broker channel's end by packed handle down a stdin pipe | init stops prism-session and falls back to the v1 session; no restart |
+| prism-session | init, after a 700 ms window in which prismd must not exit | the broker channel's other end, down its stdin pipe | init stops prismd and falls back to the v1 session |
+| prism_session (v1) | init (`run_session`) | DISPLAY and INPUT, seeded at spawn | init stays alive and shows the last frame |
+| rzsh | init, in `mode=shell` | the ambient three | init returns its status, which powers off |
+| apps | prism-session, from `/etc/prism/apps.conf` (`broker/registry.ritz`) | a bundle per registry role; revoked when the app exits | nothing restarts them |
+
+init finds its own DISPLAY and INPUT handles by constant: their packed
+index and generation follow `cap_init_bootstrap`'s insertion order
+(`INIT_DISPLAY_HANDLE`, `INIT_INPUT_HANDLE`). init's `supervise` loop
+polls both split-session processes every 100 ms; when either exits it stops
+the other.
+
+### 1.2 How clients find a service
+
+There is no general name service. Each service has its own:
+
+- **netd** is "the registered service" in a kernel slot; tools reach it
+  with `NetAttach`, and a restarted netd takes the same slot.
+- **resolvd** calls `ResolverServe`; clients call `ResolverAttach`. A
+  second server gets `Exist` while the first is alive. When resolvd exits,
+  each client's exchange gets `EVENT_PEER_CLOSE`; a restarted resolvd calls
+  `ResolverServe` again and clients attach again. This is the closest thing
+  to the swap this document wants.
+- **sysfs** services call `sysfs_register(prefix)` and get a SERVICE
+  capability as their token. Any process can register any free prefix.
+- **prismd and prism-session** are joined by a channel that init creates
+  and hands to both.
+
+`KERNEL_CONTRACT.md` specifies `SYS_SERVICE_REGISTER` (70) and
+`SYS_SERVICE_LOOKUP` (71). Neither is implemented.
+
+### 1.3 What is missing
+
+- No process runs in a job: jobs are U1 (#5950), not built.
+- Spawn is ambient (U4, #5953): any process can start any binary.
+- NAMESPACE can't be narrowed (U5, #5954): every service sees the whole
+  tree with every right.
+- No manifest: what each service holds is written into init's code, the
+  kernel's netd path and the services themselves.
+- Three restart policies (the kernel's for netd, resolvd's own, none in
+  init) and three naming mechanisms.
+- No signed packages, no clone of the system (Goliath G3, #5622, not
+  built), no way to run two builds of one service side by side.
+
+## 2. The model
+
+```
+ kernel ── init (root job: mode, bootstrap caps, restarts svcd)
+             │
+             └── svcd (supervisor; holds JOB on `system` and `users`)
+                   ├── job system/authd    ← /etc/services/authd.toml
+                   ├── job system/resolvd  ← /etc/services/resolvd.toml
+                   ├── job system/prismd   ← /etc/services/prismd.toml
+                   ├── job system/updated  ← /etc/services/updated.toml
+                   └── (netd: kernel-managed until device assign, §4.3)
+   users job (created by svcd; authd holds CREATE on it)
+       ├── job users/1  (a session)
+       └── job users/2
+```
+
+Five rules:
+
+1. **A service is a job started from a manifest.** The manifest is the
+   whole list of what the service holds. Nothing it isn't given reaches it.
+2. **A service is found by name, never by pid or by a handle someone
+   passed it.** A name can move from one job to another atomically.
+3. **A swap is a new job beside the old one.** The new build starts from a
+   new snapshot of the system dataset, proves it is healthy, takes the
+   name, and only then is the old job ended. Rollback is a swap to the
+   previous snapshot.
+4. **State that changes lives outside the system dataset.** The system
+   dataset holds only what packages put there, so cloning it for an update
+   loses nothing.
+5. **An update is a capability, granted on the trusted prompt.** There is
+   no root, so there is no user who may update by default.
+
+## 3. The supervisor
+
+### 3.1 init starts it
+
+**init starts a supervisor, `svcd`, rather than becoming one** (S-D1,
+#6024). init's exit powers the machine off, and updating init needs a
+reboot. The manifest parser, the health checks and the swap are the code
+most likely to change, so they don't belong in pid 1.
+
+init keeps only what can't move:
+
+- the boot mode (`boot_mode.ritz`) and the console fallbacks;
+- the root job and the bootstrap capabilities (POWER, DISPLAY, INPUT,
+  the whole NAMESPACE, RESOLVER);
+- the `system` job: it creates it, starts svcd in it, and seeds svcd with
+  JOB on `system` (all rights), the capabilities that some manifest may
+  grant (§4.3), and a channel back to init;
+- svcd's restart: when svcd exits, init starts it again with the same
+  seeds, after the same backoff as any service (§5.3).
+
+svcd starts the services. The mode-specific programs stay init's: rzsh in
+`mode=shell`, the test suite, `run=`. In the Prism modes, init starts svcd
+and svcd starts prismd and the greeter path; the v1 fallback stays in init
+until the split session replaces it.
+
+### 3.2 svcd crashing does not stop services
+
+A job must live until it is killed or its last process exits, not end
+when the process holding a handle to it does; U1 has to keep that
+property (§14). When svcd
+dies, its handles go, the services keep running, and init starts a new
+svcd. The new svcd **adopts** them:
+
+1. It lists `system`'s child jobs (JOB INSPECT on `system`), and takes a
+   handle to each (a kernel call, `JobOpen(parent, child id)`, needing
+   INSPECT and handing back the rights the parent handle has).
+2. It reads its own record of which job runs which service from
+   `/run/svcd/state` (memory only, written before each change).
+3. A job in the record and alive is adopted; a job not in the record is
+   killed; a record whose job is gone is a crash, and restarts that
+   service.
+4. It reconnects the control channels by asking each service, by name,
+   for a new one (§5.1).
+
+### 3.3 The jobs
+
+- **`system`**, under root: owned by init, delegated to svcd. One child job
+  per service, named after the service.
+- **`users`**, under root: created by svcd at boot and held by svcd. authd
+  gets a handle with CREATE and nothing else (§4.2). Because svcd holds
+  `users`, ending authd's job ends no session.
+- A service's helpers (a resolvd worker, a future netd TCP worker) are
+  spawned into its own job, so a restart takes them with it.
+
+## 4. Capability manifests
+
+### 4.1 The format
+
+One TOML file per service at `/etc/services/<name>.toml`, in the system
+dataset (S-D4, #6027). A manifest arrives in the same signed package as
+its binary, so a swap changes both together and an attacker who can't
+sign can't change either. TOML because the tree already parses it
+(`/etc/resolve.toml`, `dns` loader).
+
+```toml
+name = "authd"
+exec = "/bin/authd"
+args = []
+after = []                   # names that must be ready first
+restart = "on-failure"       # on-failure | always | never
+swap = "overlap"             # overlap | stop-start | reboot (§8)
+health_ms = 5000             # how long it has to become ready
+drain_ms = 2000              # how long the old one has to finish
+serves = ["authd"]           # the names it may take (§6)
+
+[[cap]]
+kind = "namespace"
+path = "/etc/authd"
+rights = ["read", "write", "create", "delete", "list"]
+
+[[cap]]
+kind = "namespace"
+path = "/bin/session"
+rights = ["read", "execute"]
+
+[[cap]]
+kind = "job"
+job = "users"
+rights = ["create"]
+
+[[cap]]
+kind = "connect"
+service = "prismd"
+```
+
+The rules:
+
+- **The list is exact.** svcd spawns the service with the exact-caps flag
+  (U4): no ambient CHANNEL, NAMESPACE or RESOLVER. A service that needs
+  `/bin` or a resolver says so.
+- **Its own binary** is the one capability not listed: svcd spawns from
+  the snapshot the service runs from (§7), and that NAMESPACE stays svcd's.
+- **A parse error is a refusal to start**, not a guess: an unknown key, an
+  unknown `kind`, a right the kind doesn't have, a path that isn't
+  absolute or contains `..`, or a never-grantable kind. Never grantable,
+  in any manifest: SPAWN on `system` or root, BLOCK, IRQ, MMIO and SHM.
+  These are the kernel's or svcd's own.
+- **A manifest can't grant what svcd doesn't hold.** svcd checks each
+  `cap` against its own table before it starts a job; one it can't
+  satisfy fails the start and names the line.
+- **A seed index is not an interface.** A service finds a capability by
+  kind and scope (`cap_find(kind, scope)`), as prismd already finds INPUT
+  and DISPLAY by kind. No more packed-handle constants and stdin pipes.
+- **Every service gets one channel more:** its control channel to svcd,
+  seeded at spawn (§5.1).
+
+### 4.2 Today's services
+
+| Service | Holds | Notes |
+|---|---|---|
+| authd | NAMESPACE `/etc/authd` (rw); NAMESPACE `/bin/session` (read, execute); JOB CREATE on `users`; serves `authd`; connects to `prismd` | the only process that can make a session; `/etc/authd` is a state dataset (§9.1) |
+| netd | the NIC (IRQ, MMIO, DMA window, link page); serves `net` | kernel-managed until device assign (§4.3) |
+| resolvd | connects to `net`; NAMESPACE `/etc/resolve.toml` (read); RESOLVER GRANT; serves `resolver`; sysfs prefix `/sys/net/dns` | its own restart loop goes: svcd does that |
+| prismd | DISPLAY (write); INPUT (read); serves `prismd` and `prismd.broker` | `swap = "stop-start"`: DISPLAY and INPUT can't be held twice |
+| updated | DATASET CLONE and SNAPSHOT on the system dataset; WRITE on the clones it made; connects to `net`, `resolver` and `svcd.admin` | §11 |
+| svcd | started by init, not from a manifest | holds the union of what manifests may grant |
+
+The `sysfs` kind replaces ambient `sysfs_register`: a service may
+register only the prefixes its manifest lists (`kind = "sysfs"`,
+`prefix = "/sys/net/dns"`).
+
+### 4.3 Capabilities only the kernel can grant
+
+Device capabilities (IRQ, MMIO, BLOCK, a DMA window) are the kernel's to
+give, and today the kernel gives them to netd itself, spawns netd, and
+restarts it after checking the NIC's reset. svcd can't do any of that.
+
+**netd stays kernel-managed until a device-assign capability exists**
+(S-D5, #6028). svcd lists it (`managed = "kernel"` in its manifest, for
+`svc status`) and doesn't start, restart or swap it. The step after is a
+DEVICE capability with an ASSIGN right, held by init and delegated to
+svcd: "give device D to a process in job J". The kernel still checks the
+reset and the DMA quarantine before it hands a device over, so its safety
+checks stay where they are; only the choice of process moves. Until then,
+a netd update takes a reboot.
+
+## 5. Start, health and restart
+
+### 5.1 The control channel
+
+svcd and each service share one channel. The messages:
+
+| From | Message | Meaning |
+|---|---|---|
+| service | `Ready` | started, and holding its names (as standby during a swap) |
+| svcd | `Ping(n)` / service `Pong(n)` | alive and its loop turning |
+| svcd | `Activate` | the name is yours: you may write state now |
+| svcd | `Drain` | stop taking new work, finish what is in flight, then `Drained` |
+| service | `Drained` | nothing in flight, nothing more will be written; kill me |
+
+A service that serves a name says `Ready` after `ServiceServe` succeeds;
+one that serves none says it when its loop starts.
+
+### 5.2 Start-up
+
+svcd reads every manifest, orders them by `after` and starts them in that
+order. A service is started when its `after` list is ready. A cycle or a
+missing name is reported and those services are not started; the others
+are. A service not `Ready` within `health_ms` is killed and counts as a
+crash.
+
+### 5.3 Restart on crash
+
+A crash is: the job's first process exits non-zero or faults; three
+`Ping`s in a row unanswered (each after 1 s); or `Ready` not sent within
+`health_ms`. On a crash svcd:
+
+1. kills the whole job, so no helper outlives it;
+2. waits a backoff: 250 ms, doubling, at most 8 s;
+3. starts a fresh job from the same manifest and snapshot.
+
+The budget is five restarts in ten minutes. Past it the service is
+`failed`: its name stays unregistered, so clients get `NoDev` instead of
+hanging; svcd logs it and leaves it until `svc restart <name>` or a reboot.
+A clean exit (status 0) restarts only under `restart = "always"`.
+
+A service's clients are not restarted with it. They reconnect (§7.2).
+
+## 6. Service names
+
+### 6.1 One registry, in the kernel
+
+**One kernel registry replaces the per-service mechanisms** (S-D2, #6025).
+It is the implementation of `KERNEL_CONTRACT.md`'s
+`SYS_SERVICE_REGISTER`/`LOOKUP`, which were never built, and of
+ELEVATION.md's P5. It is the generalisation of `ResolverServe`:
+
+| Call | Needs | Does |
+|---|---|---|
+| `ServiceServe(name, standby)` | SERVICE for `name` with SERVE | registers the caller's inbox for `name`. With no live server it is active; with one it is `Exist`, unless `standby` is set, when it waits as the standby |
+| `ServiceHandover(name)` | SERVICE for `name` with HANDOVER | makes the standby the active server, in one step. New connections go to the new server; existing ones stay with the old one |
+| `ServiceConnect(name)` | SERVICE for `name` with CONNECT | a channel to the active server, with the grant word of the caller's capability stamped on the attach, as `ResolverAttach` does |
+
+SERVE comes from the manifest's `serves`, CONNECT from `kind = "connect"`,
+and HANDOVER only svcd holds. A process can't serve a name it wasn't given,
+which closes the ambient half of `sysfs_register` too.
+
+Why not a userspace name service: the name service would itself be a
+service that needs swapping, and nothing could find it while it swapped.
+The registry is small, holds no policy, and its gating is the same
+capability check every other syscall makes.
+
+The registry is not the resolver. resolvd resolves DNS names for clients;
+service names are the kernel's. resolvd moves onto the registry as the
+name `resolver`, and netd as `net` once svcd manages it. `ResolverServe`,
+`ResolverAttach` and the netd slot become wrappers over it, then go.
+
+### 6.2 The grant word
+
+A client's grant word comes from the capability it connected with, never
+from its message. resolvd already serves profiles and the admin right this
+way. `svcd.admin` uses it for the swap right (§11) and `updated` for the
+apply right.
+
+## 7. The swap
+
+### 7.1 The protocol
+
+A swap moves one service from snapshot A to snapshot B. B is a sealed
+snapshot of the system dataset that `updated` wrote and verified (§10).
+
+1. **Check the manifest.** svcd reads B's manifest. If it asks for any
+   capability A's didn't, the swap needs that addition approved on the
+   trusted prompt (§11.2). A parse error ends the swap here.
+2. **Start beside.** svcd creates a fresh job `system/<name>.next` and
+   spawns B's binary from B's snapshot into it, with B's manifest's
+   capabilities.
+3. **Standby.** The new process starts, calls `ServiceServe(name,
+   standby)` and sends `Ready`. It may read its state; it must not write
+   it.
+4. **Health.** svcd waits for `Ready` within `health_ms`, then a `Pong`.
+   A failure here **aborts**: svcd kills the new job; the old one never
+   noticed.
+5. **Hand over.** svcd sends the old process `Drain`, then calls
+   `ServiceHandover(name)`, then sends the new one `Activate`. From the
+   handover on, new connections reach B.
+6. **End the old job.** The old process finishes in-flight requests, stops
+   writing, and sends `Drained`. svcd kills its job on `Drained`, or at
+   `drain_ms`, whichever is first. Its clients' channels get
+   `EVENT_PEER_CLOSE` and they reconnect (§7.2).
+7. **Watch.** For 30 s after the handover, a crash or a missed `Ping` of
+   the new service is not restarted: it rolls back (§9.2).
+8. **Record.** svcd writes the result to `/run/svcd/state` before each
+   step and appends one line to its log: service, snapshot A, snapshot B,
+   who asked, and the outcome (aborted, swapped, rolled back).
+
+Between `Drain` and `Activate` (steps 5 and 6) neither process writes:
+the old one has stopped, the new one hasn't started. That is the only way
+two builds of a service share its state, and it is why a standby must not
+write.
+
+`swap = "stop-start"` services (prismd, and netd once svcd manages it)
+can't run twice: the device or display is exclusive. Their swap is
+`Drain`, kill the old job, then steps 2-4 with the name free. There is a
+gap, and health failure rolls back instead of aborting.
+
+### 7.2 The callers' reconnect contract
+
+Every client of a named service:
+
+- treats `EVENT_PEER_CLOSE` on a service channel as "reconnect", not as
+  an error;
+- reconnects with `ServiceConnect(name)`, waiting 10 ms, doubling, up to
+  1 s, for at most 10 s in all, then reports `Unavailable`;
+- re-sends a request that was in flight only if it is idempotent. A
+  request that changes state (`passwd`, `adduser`) carries a request id,
+  and the service records ids it has applied in its state, so a
+  re-sent request is answered, not applied twice;
+- sets up again whatever the connection held: subscriptions, a session's
+  registration with authd, a Prism client's surfaces.
+
+This goes in ritzlib once, as a `ServiceConn` that wraps the channel, the
+reconnect loop and the request ids, so no client writes it twice. It is
+part of S3.
+
+## 8. Which services swap cleanly
+
+| Service | Class | What survives | What is lost, and what to do about it |
+|---|---|---|---|
+| authd | clean, `overlap` | accounts and wrapped keys (on disk); sessions (they hold their own jobs and keys); the `users` job (svcd holds it) | the job-to-account map: persisted in `/run/authd` (S-D9, #6032), checked against INSPECT on `users` at start. Rate-limit counters: persisted beside it, or a swap resets a guesser's delay. Sessions' control channels: reconnect. An unlock typed during the gap waits for the reconnect |
+| resolvd | clean, `overlap` | `/etc/resolve.toml`, the lease's servers (re-read) | its cache, which refills |
+| netd | drops state, `stop-start`, kernel-managed today | the DHCP lease, if netd writes it to `/run/netd` | open TCP connections and sockets: clients see PEER_CLOSE and reconnect. Clean only once netd can hand its connection table to its successor, a later design |
+| prismd | drops state, `stop-start` | nothing on screen | every surface: Prism clients reconnect and redraw. **A restarted prismd starts with every session locked** (S-D8, #6031): it can't know which were unlocked, and fail-closed costs a password |
+| svcd | clean, by init | its state in `/run/svcd`, and every service (§3.2) | nothing: the new svcd adopts |
+| updated | clean, `overlap` | its downloads and progress, in its state dataset | an apply in flight is refused by the old one at `Drain` and retried |
+| init, the kernel | reboot | | an unattended reboot with TPM unlock (USERS.md K7) |
+
+## 9. State and rollback
+
+### 9.1 State lives outside the system dataset
+
+An update writes into a **clone** of the system dataset. Anything the
+system writes while it runs would fork at the clone: an account added
+after the clone is on the old side only, and lost when the new side
+becomes the system. So:
+
+**Mutable state lives in per-service state datasets, never in the system
+dataset** (S-D3, #6026). `/etc/authd` is a mount of dataset `state/authd`,
+under the machine key; likewise `/var/lib/<svc>` for any other service
+with state. The system dataset holds what packages put there and nothing
+else, and services see it read-only. This amends USERS.md part 2b's
+table: "/etc" there means the read-only configuration packages ship, and
+`/etc/authd` is a state dataset mounted inside it.
+
+A state format is versioned in the data. A new build reads the old format
+and keeps writing it until the update is **confirmed** (§9.3); then it may
+upgrade. A rollback before confirmation therefore finds state its old
+build reads.
+
+### 9.2 Rollback
+
+A rollback is a swap (§7.1) from B back to A. A is still there: svcd keeps
+the previous snapshot of every service until the update is confirmed.
+
+- **Automatic**, during the watch window (§7.1 step 7): svcd rolls back
+  without asking, because the update was just approved and has just
+  failed.
+- **Requested**, after it: `svc rollback <name>`, approved on the trusted
+  prompt like an update (§11). A rollback to a snapshot older than the
+  one before is a downgrade, and the prompt says so.
+
+Rolling back state is a separate act. svcd snapshots a service's state
+dataset before each swap (cheap, G3). Restoring it loses every write made
+since, so it is never automatic, and it is its own prompt.
+
+### 9.3 From a live swap to the next boot
+
+The machine boots one system dataset. Live swaps must not leave the next
+boot running something else:
+
+1. `updated` clones the current system dataset (snapshot S0) to `S1`,
+   writes the package into it, verifies it, seals it and snapshots it.
+2. svcd swaps each service the package changed, one at a time, in `after`
+   order, each from S1.
+3. If every swap passes its watch window, `updated` marks S1 the boot
+   dataset. The update is now **confirmed**, and S0 is kept as the
+   fallback boot entry (GOLIATH2_PROPOSAL §8.5).
+4. If any swap fails, svcd rolls back the ones already swapped to S0, in
+   reverse order, and S1 is discarded.
+5. A package that changes init or the kernel swaps nothing live: step 3
+   marks S1 and the machine reboots into it, unattended with TPM unlock.
+   A boot that does not reach `svcd` ready falls back to S0.
+
+So a package is the unit of update: all of its services move, or none.
+
+## 10. Signed packages
+
+A package is an **index** and the files it names:
+
+```toml
+name = "authd"
+version = "0.4.0"
+sequence = 1742           # rises with every release, never reused
+replaces = ["/bin/authd", "/bin/session", "/etc/services/authd.toml"]
+
+[[file]]
+path = "/bin/authd"
+sha256 = "…"
+mode = "exec"
+```
+
+The index is signed with Ed25519 (`cryptosec`). `updated`:
+
+1. checks the signature against the release keys **before** it parses the
+   index past its header;
+2. refuses a `sequence` at or below the installed one, unless a downgrade
+   was approved on the prompt (§9.2);
+3. writes each file into the clone, hashing as it writes, and refuses the
+   package on the first mismatch (the clone is discarded, nothing half
+   applied);
+4. refuses a path outside `replaces`, a path that leaves the clone, and a
+   file in a state dataset.
+
+**Keys** (S-D6, #6029):
+
+- The release public keys are in the system dataset at
+  `/etc/keys/release/` and on the install media.
+- A key is rotated by a package, signed by the outgoing key, that adds the
+  new key and removes the old.
+- A developer who builds their own packages adds their own public key with
+  `sudo`, through the trusted prompt. The prompt says that packages signed
+  by that key will be trusted for this machine.
+- Open: an offline root key that signs online release keys, and a
+  revocation list. Either fits the index without changing the format.
+
+A package installs into a clone, so it needs Goliath's snapshots and
+clones (G3, #5622). Until G3, S2 can be built and tested against a
+directory standing in for the clone; the live swap (S3) waits for G3.
+
+## 11. Who may update
+
+### 11.1 The updater service
+
+`updated` is an ordinary service with a manifest (§4.2). It alone holds
+DATASET CLONE and SNAPSHOT on the system dataset (a new capability kind
+over Goliath's dataset operations, part of S2) and CONNECT to
+`svcd.admin` with the swap right. It can:
+
+- check for, download and verify packages, unattended;
+- stage a verified package into a clone (§9.3 step 1).
+
+It applies nothing on its own.
+
+### 11.2 Applying goes through the trusted prompt
+
+**Applying, rolling back, and any update that adds a capability to a
+manifest need a user's approval on the trusted prompt** (S-D7, #6030).
+There is no root, so no user is an updater by default:
+
+1. A user runs `sudo update apply`. Through ELEVATION.md's flow, the
+   request is the `Service` kind, scope `updated`, EXECUTE.
+2. The prompt shows the packages, their versions and signers, and each
+   capability a manifest adds ("authd will also hold: CONNECT to net").
+3. On approval the grant is seeded into `update`, which connects to
+   `updated`. `updated` sees EXECUTE in the attach's grant word (§6.2),
+   never in the message.
+4. `updated` asks svcd to swap; svcd accepts the request only on a
+   connection whose grant word carries the swap right.
+
+Who may ask is ELEVATION.md's policy (the registry's `elevate` field,
+D-E8); the prompt asks the user's own login password (D-E12). The same
+path serves `svc restart <name>` and `svc rollback <name>`, with the
+scope set to that service.
+
+An opt-in policy for unattended security updates that add no capability
+is the alternative S-D7 records. It is off by default.
+
+## 12. Threat model
+
+| Threat | Defence | Residual |
+|---|---|---|
+| A malicious package | Ed25519 over the index, checked first; per-file hashes; writes only into a clone and only to `replaces` paths | A stolen release key, until rotation or a revocation list |
+| A downgrade to a build with a known hole | Rising `sequence`; a downgrade needs its own prompt | A user who approves it |
+| An update that quietly gains authority | A manifest's added capabilities are shown on the prompt; a never-grantable kind is a parse error | A user who approves without reading |
+| A service that takes another's name | SERVE per name, from its manifest; HANDOVER only svcd's | — |
+| A service that keeps authority after its job ends | Ending a job frees every process's table in it | Grants it made to other jobs, until cascading revoke (ELEVATION.md P1) |
+| A crashed svcd | Services keep running and are adopted; init restarts svcd | A bug in init, which is why init is small |
+| A bad build that passes its health check | The watch window rolls back; a package is all or nothing; S0 stays bootable | A bug that shows after 30 s: manual rollback |
+| prismd restarted to bypass a lock | A restarted prismd locks every session | — |
+| Two builds writing one state | A standby doesn't write; the old one stops at `Drain` | A service that breaks the contract, which its tests must cover |
+
+Out of scope: an attacker with the kernel, init or svcd; physical access.
+
+## 13. Decisions
+
+Each default stands unless Aaron overrules it. The open ones are
+needs-decision cards under #6009.
+
+| # | Question | Default | Card |
+|---|---|---|---|
+| S-D1 | Is init the supervisor? | No: init starts `svcd` and restarts it; services survive svcd and are adopted | #6024 |
+| S-D2 | How services find each other | One kernel registry, with a standby and an atomic handover, gated by SERVICE per name | #6025 |
+| S-D3 | Where mutable state lives | Per-service state datasets, never the system dataset | #6026 |
+| S-D4 | Manifest format | TOML at `/etc/services/<name>.toml`, in the signed package | #6027 |
+| S-D5 | netd | Kernel-managed until a device-assign capability exists | #6028 |
+| S-D6 | Signing keys | One Ed25519 release key, rotated by a package; local keys through the prompt | #6029 |
+| S-D7 | Unattended updates | None by default: apply, rollback and capability growth need the prompt | #6030 |
+| S-D8 | A restarted prismd | Starts with every session locked | #6031 |
+| S-D9 | authd's job-to-account map | Persisted in `/run/authd`, checked against `users` at start | #6032 |
+
+Recorded without a card, as they follow from the rules above: a swap
+overlaps unless the service holds something exclusive; the watch window
+is 30 s; the restart budget is five in ten minutes, backing off from
+250 ms to 8 s; a package is all or nothing.
+
+## 14. Stages and prerequisites
+
+Prerequisites from other epics:
+
+| Needs | From | For |
+|---|---|---|
+| Jobs, JOB rights, spawn into a job, job kill | U1 (#5950) | S1 |
+| `JobOpen(parent, child)`, to adopt jobs after an svcd restart | U1, added there | S1 |
+| Exact-caps spawn, gated spawn | U4 (#5953) | S1 |
+| Narrowed NAMESPACE | U5 (#5954) | S1 manifests' `namespace` kind |
+| Snapshots and clones | Goliath G3 (#5622) | S2's clone, S3 |
+| The trusted prompt and `sudo` | ELEVATION.md (#5896), B1-B5 | S4 |
+| Device assign | none yet (S-D5) | netd under svcd |
+
+The stages:
+
+| Stage | What | Card |
+|---|---|---|
+| S1 | svcd: manifests, start order, the control channel, health, restart on crash, adoption; init starts and restarts it; resolvd's own loop removed; the kernel service registry (§6) with `ServiceServe` and `ServiceConnect`; resolvd onto it | #6011 |
+| S2 | The package index, Ed25519 verification, writing into a clone (a directory until G3), the DATASET capability | #6012 |
+| S3 | The swap: standby, `ServiceHandover`, `Activate`/`Drain`, the watch window and rollback; `ServiceConn` in ritzlib; authd's persisted map and request ids. Gate: authd swapped while a session stays logged in, then rolled back | #6013 |
+| S4 | `updated`, the `update` CLI, `svcd.admin`, the prompt's package and capability view; boot-dataset confirmation (§9.3) | #6014 |
