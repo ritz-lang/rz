@@ -1030,7 +1030,7 @@ Kernel words (before `--`):
 
 | Word | Meaning |
 |---|---|
-| `boot-test`, `klog-dump`, `storage-format`, `smp-user`, ... | every marker file's name, setting the same flag (`kernel/src/boot_options.ritz`'s `FLAG_WORDS`) |
+| `boot-test`, `klog-dump`, `storage-format`, `home-mount`, `smp-user`, ... | every marker file's name, setting the same flag (`kernel/src/boot_options.ritz`'s `FLAG_WORDS`); `home-mount` (AGAST #6083) mounts the persistent subtree at `/home` instead of `/var` |
 | `init=PATH` | the program run as PID 1; default `/bin/init` |
 
 A word the kernel does not know is logged, and fails a `boot-test` boot
@@ -1059,7 +1059,7 @@ M7 moves those scripts to a command line.
 Examples:
 
 ```
--- mode=prism                                  # make prism: the v1 desktop
+home-mount -- mode=prism                       # make prism: the v1 desktop, /home persisted
 -- mode=prism-v2                               # the split session
 -- mode=shell                                  # make shell
 boot-test klog-dump smp-user -- mode=test suite=tier1

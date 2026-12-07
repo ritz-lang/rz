@@ -13,6 +13,14 @@ BOOTLOADER = $(HARLAND_DIR)/build/debug/BOOTX64.EFI
 ISO_FILE = $(BUILD_DIR)/indium.iso
 UEFI_DISK = $(BUILD_DIR)/uefi-boot.img
 SHELL_STORAGE ?= $(BUILD_DIR)/shell-storage.qcow2
+# `make prism`'s persistent /home (AGAST #6083): a qcow2 disk Harland mounts
+# at /home (the home-mount boot option, CMDLINE_prism below), the same
+# pattern as SHELL_STORAGE's /var. It lives in build/ beside it on purpose:
+# rebuilding the image (prism-image, kernel, indium tar) never touches this
+# file (the pattern rule below only creates it when missing), so only
+# `make clean` or the explicit `make prism-reset-home` wipes it, same as
+# SHELL_STORAGE's existing guarantee for /var.
+PRISM_STORAGE ?= $(BUILD_DIR)/prism-home.qcow2
 
 # The Indium image (docs/DISTRIBUTION.md section 7): one initramfs that
 # `make shell` and `make prism` both boot. They differ only in the boot
@@ -25,7 +33,10 @@ BOOT_VOLUMES = $(BUILD_DIR)/boot
 SHELL_BOOT = $(BOOT_VOLUMES)/shell
 PRISM_BOOT = $(BOOT_VOLUMES)/prism
 CMDLINE_shell ?= -- mode=shell
-CMDLINE_prism ?= -- mode=prism
+# home-mount (AGAST #6083) is a kernel word (projects/harland/kernel/src/boot_options.ritz):
+# it asks kfs to mount its one persistent subtree at /home instead of /var,
+# since prism has no /var of its own. It must come before the `--`.
+CMDLINE_prism ?= home-mount -- mode=prism
 
 # The dev-box layer (AGAST #5384): what a person at the rzsh prompt needs to
 # build and run a program on the guest. The toolchain ELFs ship by the
@@ -207,7 +218,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image shell shell-image native-check devbox-smoke rdb-smoke prism prism-image fde fde-test debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-prism-cmdline help
+.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image shell shell-image native-check devbox-smoke rdb-smoke prism prism-image prism-reset-home fde fde-test debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-prism-cmdline help
 
 all: iso
 
@@ -328,7 +339,7 @@ $(INITRAMFS): $(BUILD_DIR)/initramfs.tar
 		--test-dir $(INITRAMFS_TEST) \
 		--output $(INITRAMFS)
 
-$(STORAGE) $(SHELL_STORAGE):
+$(STORAGE) $(SHELL_STORAGE) $(PRISM_STORAGE):
 	@mkdir -p "$(@D)"
 	qemu-img create -f qcow2 "$@" 512M
 
@@ -523,6 +534,9 @@ rdb-smoke: shell-image
 # window to quit: without mon:stdio there is no Ctrl-A x. QEMU runs under KVM
 # where it starts under it, else TCG on QEMU_CPU (tools/prism_qemu.sh, by
 # harland's tools/accel.sh; ACCEL=kvm|tcg overrides the probe).
+# Harland uses the second VirtIO block device for Goliath, same as
+# SHELL_QEMU: the boot disk attaches first, so prism's persistent /home
+# (PRISM_STORAGE) only needs this one other disk (AGAST #6083).
 PRISM_QEMU = $(QEMU) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
 	$(PRISM_VIDEO) -device $(PRISM_KEYBOARD) -device $(PRISM_TABLET) \
 	-object memory-backend-file,id=panda-mb,size=64M,mem-path=$(PANDA_SHM),share=on \
@@ -531,10 +545,12 @@ PRISM_QEMU = $(QEMU) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
 	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
 	-drive file=fat:$(PRISM_BOOT),format=raw,if=none,id=boot,readonly=on \
 	-device virtio-blk-pci,drive=boot,bootindex=1 \
+	-drive file=$(PRISM_STORAGE),format=qcow2,if=none,id=storage \
+	-device virtio-blk-pci,drive=storage \
 	-device $(NET_DEV) \
 	-netdev $(NETDEV)
 
-prism: prism-image
+prism: prism-image $(PRISM_STORAGE)
 	@if [ -z "$(OVMF_CODE)" ]; then echo "ERROR: OVMF not found. Install ovmf package."; exit 1; fi
 	@$(PHASE) "=== Booting straight into Prism (close the window to quit) ==="
 	truncate -s 64M $(PANDA_SHM)
@@ -544,6 +560,12 @@ prism: prism-image
 	bash ./tools/prism_qemu.sh $(word 2,$(QEMU_CPU)) \
 		$(PRISM_QEMU) -serial $(PRISM_SERIAL) $(QEMU_DISPLAY) -no-reboot ; \
 	ec=$$?; kill $$pid 2>/dev/null || true; wait $$pid 2>/dev/null || true; exit $$ec
+
+# Wipe prism's persistent /home on purpose: the only other way is deleting
+# PRISM_STORAGE (or `make clean`, which wipes all of build/). A rebuild of
+# the image never does (the pattern rule above only creates it when missing).
+prism-reset-home:
+	rm -f $(PRISM_STORAGE)
 
 # `mapfile -t qemu < <(make -s -C projects/indium print-shell-qemu ...)`
 # gives shell_session.py the shell machine's argv; NETDEV adds QEMU's UDP
@@ -651,7 +673,8 @@ help:
 	@echo "  native-check - Build prism-image under strace: no clang, no ritz0, no hosted link after the bootstrap (a clean checkout)"
 	@echo "  devbox-smoke - Boot the same image headless and check /bin, rz, a guest hello build and rz new/build/run"
 	@echo "  rdb-smoke    - Boot the same image and debug /test/hello from the host with rdb"
-	@echo "  prism       - Boot straight into Indium on a display: splash, compositor login, then a terminal; 1600x900 GOP (GOP_WIDTH/GOP_HEIGHT); no serial console (close the window to quit); PRISM_LOG=1 keeps build/prism-serial.log"
+	@echo "  prism       - Boot straight into Indium on a display: splash, compositor login, then a terminal; 1600x900 GOP (GOP_WIDTH/GOP_HEIGHT); no serial console (close the window to quit); PRISM_LOG=1 keeps build/prism-serial.log; /home persists in PRISM_STORAGE across runs and image rebuilds"
+	@echo "  prism-reset-home - Wipe prism's persistent /home (deletes PRISM_STORAGE); a rebuild never does"
 	@echo "  debug       - Boot with GDB server on :1234 (BIOS; no ring-3 networking)"
 	@echo "  debug-uefi  - Boot with GDB server on :1234 (UEFI, translating IOMMU)"
 	@echo ""

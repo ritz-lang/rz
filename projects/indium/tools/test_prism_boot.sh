@@ -47,7 +47,11 @@
 # init starts /bin/prismd and /bin/prism_client, the client creates a surface
 # on a buffer prismd grants, prismd composites it and logs a frame time, the
 # client disconnects, and init's exit powers the machine off. Its transcript
-# is the prismd serial log. Each session
+# is the prismd serial log. Two more boots prove /home persists across a
+# reboot (AGAST #6083): on a fresh qcow2 disk attached as the home-mount
+# machine's second virtio-blk-pci drive, one boot logs in and redirects a
+# token into a file under /home/harland, then a second boot of the SAME
+# disk logs in and cats it back. Each session
 # boot also logs out: `exit` in the last pane must bring the login back, deny
 # a wrong password and open a new terminal, and the serial boot's COM1 must
 # show both logins announced by the same process id. Each key of both wrong
@@ -98,6 +102,11 @@
 #        PRISMD_ONLY=1   run only the mode=prismd boots: the stress run
 #        M1_ONLY=1       run only the `-- mode=prism-v2` stage
 #        DOOM_ONLY=1     run only the DOOM boot
+#        HOME_PERSIST_ONLY=1  run only the /home-persistence boots (AGAST
+#                        #6083): a fresh disk, a write, a reboot of the
+#                        same disk, a read-back
+#        HOME_REBUILD_ONLY=1  run only tools/test_prism_home_rebuild.sh:
+#                        rebuilding prism-image must not touch PRISM_STORAGE
 #        PRISM_ACCEL=kvm boot on KVM, where a login key's budget is 50 ms
 #                        (default tcg, 250 ms)
 #
@@ -169,7 +178,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial virtio-gpu vkcube doom m1; do
+        for b in no-serial ps2 serial virtio-gpu vkcube doom m1 home-write home-read; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -220,6 +229,14 @@ vars=()
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then
         cp "$p" "$WORK/vars.fd"
+        # The home-persistence machine's own copy (AGAST #6083): every other
+        # phase shares $WORK/vars.fd read-write across its whole run, so by
+        # the time this phase boots its UEFI NVRAM (the BootOrder variable
+        # OVMF persists across boots in the same vars.fd) may have settled
+        # on a boot entry from an earlier phase's machine shape. A fresh
+        # copy means this phase's two boots see pristine firmware NVRAM,
+        # same as running it standalone.
+        cp "$p" "$WORK/home-vars.fd"
         vars=(-drive "if=pflash,format=raw,file=$WORK/vars.fd")
         break
     fi
@@ -281,6 +298,47 @@ for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
     qemu_vgpu+=("${qemu_machine[$i]}")
 done
 
+# The same machine with a second virtio-blk-pci disk for /home (AGAST
+# #6083), the Makefile's PRISM_QEMU shape. The boot volume moves off the
+# plain `-drive format=raw,file=fat:rw:$WORK/esp` every other phase uses
+# (which q35 defaults to AHCI/SATA) onto an explicit virtio-blk-pci drive:
+# the kernel's STORAGE_BLK_INDEX numbers block devices across every driver
+# together (main.ritz's `virtio_blk_init_nth`, kfs.ritz's "block device 1"),
+# so with the boot volume left on AHCI, "block device 1" is the AHCI boot
+# disk itself, not this phase's storage disk — kfs then (correctly) refuses
+# it as foreign, non-blank data. `make prism`'s real PRISM_QEMU never hits
+# this because its boot drive is virtio-blk-pci too; this mirrors that.
+# The pflash vars drive points at this phase's own vars.fd copy, not the one
+# every other phase shares read-write across the whole run: OVMF persists
+# its BootOrder NVRAM variable into vars.fd across boots, and this phase's
+# differently-wired boot drive should see pristine firmware NVRAM, the same
+# as running it standalone, not a stale BootOrder settled by an earlier
+# phase's AHCI-attached boot drive.
+HOME_QCOW2="$WORK/prism-home.qcow2"
+qemu_home=()
+for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
+    if [ "${qemu_machine[$i]}" = "-drive" ] \
+            && [ "${qemu_machine[$((i + 1))]:-}" = "format=raw,file=fat:rw:$WORK/esp" ]; then
+        qemu_home+=(
+            -drive "file=fat:rw:$WORK/esp,format=raw,if=none,id=boot"
+            -device "virtio-blk-pci,drive=boot,bootindex=1"
+        )
+        i=$((i + 1))
+        continue
+    fi
+    if [ "${qemu_machine[$i]}" = "-drive" ] \
+            && [ "${qemu_machine[$((i + 1))]:-}" = "if=pflash,format=raw,file=$WORK/vars.fd" ]; then
+        qemu_home+=(-drive "if=pflash,format=raw,file=$WORK/home-vars.fd")
+        i=$((i + 1))
+        continue
+    fi
+    qemu_home+=("${qemu_machine[$i]}")
+done
+qemu_home+=(
+    -drive "file=$HOME_QCOW2,format=qcow2,if=none,id=storage"
+    -device "virtio-blk-pci,drive=storage"
+)
+
 # The accelerator flags PRISM_ACCEL asks for: none for TCG, -enable-kvm for KVM.
 accel=()
 [ "${PRISM_ACCEL:-tcg}" = "kvm" ] && accel=(-enable-kvm)
@@ -304,6 +362,63 @@ boot() {
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
         --shots "$dir" --timeout "$TIMEOUT" ${vk[@]+"${vk[@]}"} -- \
         qemu-system-x86_64 -audio none ${accel[@]+"${accel[@]}"} "${machine[@]}" -serial "$serial" -display none
+}
+
+# One boot of the /home-persistence machine (qemu_home): `write` logs in and
+# redirects a token into a file under /home/harland, `read` logs in and cats
+# it back. Both boot the same HOME_QCOW2, built fresh by
+# run_home_persist_stage before the write boot and left alone for the read
+# boot, so the read boot proves a reboot of the same disk, not a reformat.
+boot_home() {
+    local name="$1" home_persist="$2"
+    local dir="$WORK/$name"
+    mkdir -p "$dir"
+    python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
+        --shots "$dir" --timeout "$TIMEOUT" --home-persist "$home_persist" -- \
+        qemu-system-x86_64 -audio none ${accel[@]+"${accel[@]}"} "${qemu_home[@]}" -serial none -display none
+}
+
+# The /home-persistence gate (AGAST #6083's TESTS requirement): a fresh
+# qcow2 disk, a boot that writes a token under /home/harland, a second boot
+# of the SAME disk that reads it back. Without the kernel's home-mount (or
+# without ensure_home_dir's mkdir) the write boot's /home/harland does not
+# exist on a mounted persistent subtree, so nothing survives to the second
+# boot; a disk that was wrongly reformatted on the second boot would lose it
+# the same way. Either failure shows up as the read boot's `cat` printing
+# nothing back.
+run_home_persist_stage() {
+    local hp_rc=0
+    rm -f "$HOME_QCOW2"
+    qemu-img create -f qcow2 "$HOME_QCOW2" 512M >/dev/null \
+        || { echo "FAIL: could not create the scratch /home disk" >&2; return 1; }
+
+    local out_write
+    out_write="$(boot_home home-write write)" || hp_rc=1
+    printf '%s\n' "$out_write"
+    if ! printf '%s\n' "$out_write" | grep -qF "PASS"; then
+        echo "FAIL: boot 1 (fresh /home disk) did not write the persist file (AGAST #6083)" >&2
+        hp_rc=1
+    fi
+
+    if [ "$hp_rc" -eq 0 ]; then
+        local out_read
+        out_read="$(boot_home home-read read)" || hp_rc=1
+        printf '%s\n' "$out_read"
+        if ! printf '%s\n' "$out_read" | grep -qF "HOME READ prism-home-persists"; then
+            echo "FAIL: boot 2 (same /home disk) did not read back boot 1's write (AGAST #6083)" >&2
+            hp_rc=1
+        fi
+    fi
+
+    [ "$hp_rc" -eq 0 ] && echo "PASS: /home persists across a reboot of the same disk (AGAST #6083)"
+    return "$hp_rc"
+}
+
+# The Makefile side of AGAST #6083's TESTS requirement: `make prism-image`
+# must never touch PRISM_STORAGE. A separate script (it needs its own
+# `make` invocations, not QEMU) that this gate runs too.
+run_home_rebuild_check() {
+    bash "$SCRIPT_DIR/test_prism_home_rebuild.sh"
 }
 
 # M1.5: the split session (prismd + one fullscreen prismterm). prism_m1.py
@@ -472,6 +587,14 @@ if [ -n "${DOOM_ONLY:-}" ]; then
     run_doom_boot
     exit $?
 fi
+if [ -n "${HOME_PERSIST_ONLY:-}" ]; then
+    run_home_persist_stage
+    exit $?
+fi
+if [ -n "${HOME_REBUILD_ONLY:-}" ]; then
+    run_home_rebuild_check
+    exit $?
+fi
 
 rc=0
 out_none="$(boot no-serial none)" || rc=1
@@ -627,6 +750,15 @@ fi
 # machine powers off (AGAST #5555).
 run_prismd_boots || rc=1
 
+# The /home-persistence gate (AGAST #6083): a boot writes a token under
+# /home/harland on a fresh disk, a second boot of the same disk reads it
+# back.
+run_home_persist_stage || rc=1
+
+# The Makefile side of the same ticket: rebuilding prism-image must never
+# touch PRISM_STORAGE.
+run_home_rebuild_check || rc=1
+
 if [ "$rc" -eq 0 ]; then
     echo "PASS: make prism boots the Indium session, no serial console"
     echo "PASS: the splash is the Indium art with a translucent bar, the login one field under it"
@@ -642,6 +774,8 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS: rz, ssh, ssh-keygen, deckard and grab are in the initramfs; init ran none at boot"
     echo "PASS: deckard --help, grab --help and ssh-keygen -h ran from the shell"
     echo "PASS: -- mode=prism-v2 runs the greeter then prismterm on prismd: tab, echo, clear and colour in the readback, exit back to the greeter under the same prismd, no v1 fallback"
+    echo "PASS: /home persists across a reboot of the same disk (AGAST #6083)"
+    echo "PASS: rebuilding prism-image left PRISM_STORAGE untouched (AGAST #6083)"
     echo "PASS: Indium renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
     echo "Indium first frame: no serial ${t_none}s; serial file ${t_file}s"
 fi

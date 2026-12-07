@@ -38,7 +38,7 @@ import ritzlib.option
 pub import fs.persist { kfs_errno }
 import fs.open_plan { WriteMode }
 import fs.persist { persist_checked, Persist, SaveGate, FileCommit, RemoveKind, persist_new, persist_save, persist_flush_pending, persist_commit, persist_commit_durable, persist_mkdir, persist_mkdir_mode, persist_remove, remove_entry, persist_rename, rename_entry, link_entry, persist_link, set_modified_entry, persist_set_modified }
-import fs.route { Tree, route, route_is_var, TMP_DIR, TMP_MODE }
+import fs.route { Tree, route, route_is_dir, VAR_DIR, HOME_DIR, TMP_DIR, TMP_MODE }
 import fs.storage_claim { StorageClaim, storage_claim, storage_claimed }
 import goliath.dir_entry { NsEntry }
 
@@ -125,12 +125,21 @@ fn kfs_rc(r: Result<(), Errno>) -> i32
 
 var g_kfs_store: MemoryBlobStore
 var g_kfs_ns: Namespace
-# The persistent subtree. What userspace writes at or below /var lives here,
-# and only here (the runtime tree's /var is an empty mount point, #4835),
-# and is what kfs_save writes to the storage device; the initramfs root above
-# it never is, so the image can't grow by the initramfs (AGAST #4321).
+# The persistent subtree. What userspace writes at or below the mount
+# directory lives here, and only here (the runtime tree's mount point is an
+# empty directory, #4835), and is what kfs_save writes to the storage
+# device; the initramfs root above it never is, so the image can't grow by
+# the initramfs (AGAST #4321).
 var g_kfs_pstore: MemoryBlobStore
 var g_kfs_pns: Namespace
+# The persistent subtree's root: VAR_DIR, unless the home-mount boot option
+# asks for HOME_DIR. Indium's prism mode has no /var of its own, so it
+# repoints the one persistent subtree at /home instead of adding a second
+# one. Chosen once, in kfs_init.
+var g_kfs_mount_dir: StrView = "/var"
+# g_kfs_mount_dir + "/boots": a literal, not built at runtime, since there
+# are only the two choices (kfs_init picks between them).
+var g_kfs_boot_path: StrView = "/var/boots"
 var g_kfs_dev: BlockDevice
 var g_kfs_has_dev: bool = false
 # The device kfs_init was given: remembered for kfs_mount, which attaches it.
@@ -162,13 +171,21 @@ var g_kfs_clock_last: u64 = 0
 # read here. kfs_mount attaches it, either at boot (StorageMode.Plain) or once
 # userspace has installed the volume key (StorageMode.Encrypted). The runtime
 # tree is never restored from the image, so a saved file cannot shadow a boot
-# binary. 0, or -1 if the root directory can't be allocated.
-pub fn kfs_init(storage: *VirtioBlkDevice, format: bool, mode: StorageMode) -> i32
+# binary. `home`: mount the persistent subtree at /home instead of /var
+# (the home-mount boot option; indium's prism mode has no /var of its own).
+# 0, or -1 if the root directory can't be allocated.
+pub fn kfs_init(storage: *VirtioBlkDevice, format: bool, mode: StorageMode, home: bool) -> i32
     if g_kfs_initialized
         return 0
     g_kfs_storage = storage
     g_kfs_format = format
     g_kfs_mode = mode
+    if home
+        g_kfs_mount_dir = HOME_DIR
+        g_kfs_boot_path = "/home/boots"
+    else
+        g_kfs_mount_dir = VAR_DIR
+        g_kfs_boot_path = "/var/boots"
     g_kfs_store = memory_store_new_in(kfs_allocator())
     g_kfs_pstore = memory_store_new_in(kfs_allocator())
     g_kfs_ns = namespace_new(@g_kfs_store)
@@ -243,12 +260,12 @@ pub fn kfs_mount() -> i32
     # This boot's file clock starts past every time the image holds
     g_kfs_clock_base = namespace_max_modified(@g_kfs_pns)
     g_kfs_clock_last = g_kfs_clock_base
-    # /var's mount point, so readdir of / lists it. Without a claimed device
-    # there is none, and a /var path is a missing runtime-tree path. The
+    # The mount point, so readdir of / lists it. Without a claimed device
+    # there is none, and a path under it is a missing runtime-tree path. The
     # initramfs may list it too; Exist is the same directory.
     if g_kfs_has_dev
-        let var_made: i32 = kfs_mkdir(@g_kfs_ns, "/var")
-        if var_made != KFS_OK and var_made != Errno.Exist as i32
+        let mount_made: i32 = kfs_mkdir(@g_kfs_ns, g_kfs_mount_dir)
+        if mount_made != KFS_OK and mount_made != Errno.Exist as i32
             return -1
     g_kfs_mounted = true
     kfs_boot(g_kfs_storage)
@@ -273,11 +290,16 @@ pub fn kfs_get() -> *Namespace
         return 0 as *Namespace
     @g_kfs_ns
 
-# The namespace that persists: its root is /var's contents.
+# The namespace that persists: its root is the mount directory's contents.
 pub fn kfs_persist_get() -> *Namespace
     if not g_kfs_initialized
         return 0 as *Namespace
     @g_kfs_pns
+
+# The persistent subtree's root: VAR_DIR, or HOME_DIR when kfs_init was
+# given `home`. Valid before kfs_init too (the un-mounted default, /var).
+pub fn kfs_mount_dir() -> StrView
+    g_kfs_mount_dir
 
 # The boot's "Persistent storage" line for a storage device kfs_init did
 # not claim: why it is not used.
@@ -384,32 +406,35 @@ pub fn kfs_clock() -> u64
     now
 
 # ============================================================================
-# The persistent subtree (/var)
+# The persistent subtree (/var, or /home under the home-mount boot option)
 # ============================================================================
 
-# Which tree a path is in is fs/route.ritz's: /var and below are the
-# subtree only while it is mounted (on a storage device).
+# Which tree a path is in is fs/route.ritz's: the mount directory and below
+# are the subtree only while it is mounted (on a storage device).
 
-# Whether `path` is part of the persistent subtree (at or below /var)
+# Whether `path` is part of the persistent subtree (at or below the mount
+# directory)
 pub fn kfs_is_persist(path: StrView) -> bool
-    route_is_var(path)
+    route_is_dir(path, g_kfs_mount_dir)
 
 # Whether `path` is in the persistent subtree and the subtree is on a
-# storage device: /var is mounted. Without storage the runtime tree has no
-# /var, so a /var path is simply missing there.
+# storage device: the mount directory is mounted. Without storage the
+# runtime tree has no mount directory, so a path under it is simply missing
+# there.
 pub fn kfs_is_durable(path: StrView) -> bool
-    route(path, kfs_has_storage()).tree == Tree.Persist
+    route(path, kfs_has_storage(), g_kfs_mount_dir).tree == Tree.Persist
 
-# The namespace a path lives in: the persistent /var subtree for /var and
-# below when it is mounted, else the runtime tree.
+# The namespace a path lives in: the persistent subtree for the mount
+# directory and below when it is mounted, else the runtime tree.
 pub fn kfs_ns_for(path: StrView) -> *Namespace
     if kfs_is_durable(path)
         return @g_kfs_pns
     kfs_get()
 
-# `path` within kfs_ns_for's namespace: "/var/x" is "/x" in the subtree.
+# `path` within kfs_ns_for's namespace: "/var/x" (or "/home/x") is "/x" in
+# the subtree.
 pub fn kfs_local(path: StrView) -> StrView
-    route(path, kfs_has_storage()).local
+    route(path, kfs_has_storage(), g_kfs_mount_dir).local
 
 # ============================================================================
 # Namespace calls with kernel-shaped results
@@ -695,7 +720,7 @@ pub fn kfs_record_boot() -> i64
     # Decimal digits, most significant first (ritzlib.fmt.digits, #1885)
     var buf: [20]u8
     let digits: StrView = fmt_u64_into(@buf, boots)
-    let wrc: i32 = kfs_persist_write("/var/boots", digits.ptr, digits.len as u64)
+    let wrc: i32 = kfs_persist_write(g_kfs_boot_path, digits.ptr, digits.len as u64)
     if wrc != KFS_OK
         return wrc as i64
     let src: i32 = kfs_save()

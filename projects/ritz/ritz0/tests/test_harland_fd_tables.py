@@ -333,6 +333,12 @@ pub fn kfs_has_storage() -> bool
 pub fn kfs_is_persist(path: StrView) -> bool
     false
 
+# No /var with storage here (#4835): the mount directory is never consulted,
+# so any value satisfies fs/syscall.ritz's import (AGAST #6083 added the
+# real kfs_mount_dir, repointable at /home under the home-mount boot option).
+pub fn kfs_mount_dir() -> StrView
+    "/var"
+
 pub fn kfs_persist_write(path: StrView, data: *u8, size: u64) -> i32
     ns_stub_write(path, data, size)
 

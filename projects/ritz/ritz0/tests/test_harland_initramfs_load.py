@@ -344,7 +344,7 @@ pub fn run_initramfs() -> i32
     blk_stub_set(@g_image[0], len as u64)
 
     # No storage device: an empty namespace
-    if kfs_init(0 as *VirtioBlkDevice, false, StorageMode.Plain) != 0
+    if kfs_init(0 as *VirtioBlkDevice, false, StorageMode.Plain, false) != 0
         return 91
     initramfs_load()
     if halt_count() != 0
@@ -414,7 +414,7 @@ import drivers.virtio.blk { VirtioBlkDevice }
 import fs.kfs { kfs_init, kfs_get, kfs_read, kfs_write_borrowed, StorageMode }
 
 pub fn run_borrowed() -> i32
-    if kfs_init(0 as *VirtioBlkDevice, false, StorageMode.Plain) != 0
+    if kfs_init(0 as *VirtioBlkDevice, false, StorageMode.Plain, false) != 0
         return 91
     var data: [4]u8 = [97, 98, 99, 100]
     if kfs_write_borrowed(kfs_get(), "/f", @data[0], 4) != 0
@@ -536,7 +536,7 @@ pub fn run_two_phase() -> i32
     initramfs_set_boot_image(@g_boot_tar[0] as u64, g_boot_tar_len)
     # Phase 1: the namespace exists and carries the initramfs, and no image
     # is mounted yet.
-    if kfs_init(blk_stub_dev(), false, StorageMode.Encrypted) != 0
+    if kfs_init(blk_stub_dev(), false, StorageMode.Encrypted, false) != 0
         return 91
     initramfs_load()
     if halt_count() != 0

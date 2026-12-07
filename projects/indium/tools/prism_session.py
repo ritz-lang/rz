@@ -306,7 +306,7 @@ QCODES = {
     " ": "spc", "/": "slash", "-": "minus", ".": "dot",
     ";": "semicolon", "=": "equal", "$": "shift-4", "?": "shift-slash",
     "_": "shift-minus", "(": "shift-9", ")": "shift-0", "*": "shift-8",
-    ":": "shift-semicolon",
+    ":": "shift-semicolon", ">": "shift-dot",
 }
 # The interactive session: a line whose output only a remote shell that ran
 # it can show (the typed text is `$((6*7))`, never 42, and a remote pty
@@ -345,6 +345,22 @@ def typed_lf_line(text: str) -> str:
 
 # `exit` in the last pane logs out: the login comes back in the same process.
 LOGOUT = typed_line("exit")
+
+# The home-persistence scenario (--home-persist write|read, AGAST #6083): a
+# reboot of the same /home disk must see back what an earlier boot wrote
+# there. The write boot's redirect closes the fd on completion, which the
+# kernel's save-on-close (fs/kfs.ritz kfs_save_later) commits to the
+# storage device before the shell's next prompt, so the read boot only
+# needs to see the prompt return.
+HOME_PERSIST_FILE = "/home/harland/.persist-test"
+HOME_PERSIST_TOKEN = "prism-home-persists"
+# Typed without Enter (removesuffix("ret")), so prompt_base is captured once
+# the command is on the prompt line and the line is no longer bare, the same
+# two-step send the sleep/ping scenarios use (#5458).
+HOME_WRITE_KEYS = typed_line(f"echo {HOME_PERSIST_TOKEN} > {HOME_PERSIST_FILE}").removesuffix("ret")
+HOME_WRITE_TEXT = f"rzsh> echo {HOME_PERSIST_TOKEN} > {HOME_PERSIST_FILE}"
+HOME_READ_KEYS = typed_line(f"cat {HOME_PERSIST_FILE}").removesuffix("ret")
+HOME_READ_TEXT = f"rzsh> cat {HOME_PERSIST_FILE}"
 
 
 def uses_kvm(qemu_argv: list[str]) -> bool:
@@ -1563,6 +1579,45 @@ def watch(args: argparse.Namespace) -> int:
                     break
                 time.sleep(0.1)
                 continue
+            if phase == "terminal" and args.home_persist is not None:
+                if terminal_ready(lines):
+                    save(shots, "home-terminal", shot, text)
+                    print("HOME TERMINAL")
+                    if args.home_persist == "write":
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(HOME_WRITE_KEYS))
+                    else:
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(HOME_READ_KEYS))
+                    phase = "home-typed"
+                time.sleep(0.1)
+                continue
+            if phase == "home-typed":
+                want = HOME_WRITE_TEXT if args.home_persist == "write" else HOME_READ_TEXT
+                if last_line_is(lines, want):
+                    prompt_base = bare_prompt_count(lines)
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys("ret"))
+                    phase = "home-running"
+                time.sleep(0.1)
+                continue
+            if phase == "home-running":
+                if bare_prompt_count(lines) > prompt_base and lines_end_at_prompt(lines):
+                    save(shots, "home-done", shot, text)
+                    if args.home_persist == "write":
+                        print(f"HOME WRITE wrote {HOME_PERSIST_FILE}")
+                        print("PASS")
+                        rc = 0
+                        why = "pass"
+                        break
+                    if has_line(lines, HOME_PERSIST_TOKEN):
+                        print(f"HOME READ {HOME_PERSIST_TOKEN}")
+                        print("PASS")
+                        rc = 0
+                        why = "pass"
+                    else:
+                        why = (f"cat {HOME_PERSIST_FILE} did not print "
+                               f"'{HOME_PERSIST_TOKEN}' back")
+                    break
+                time.sleep(0.1)
+                continue
             if phase == "terminal":
                 if terminal_ready(lines) and not has_line(lines, "hi"):
                     caret = caret_cells(width, height, rgb, face)
@@ -2295,6 +2350,15 @@ def main(argv: list[str]) -> int:
         "--serial",
         help="the boot's serial log, where the ping scenario reads resolvd's "
              "lease line",
+    )
+    w.add_argument(
+        "--home-persist",
+        choices=("write", "read"),
+        default=None,
+        help="the /home persistence scenario (AGAST #6083): `write` logs in "
+             "and redirects a token into a file under /home/harland; `read` "
+             "logs in and cats it back, proving a second boot of the same "
+             "disk sees the first boot's write",
     )
     w.add_argument("qemu", nargs=argparse.REMAINDER)
     args = ap.parse_args(argv)
