@@ -112,7 +112,9 @@ AREAS = {
             "sys_net_publish_handler", "net_attach_for", "net_publish_for",
             "ring_driver_published", "snapshot_invalidate",
             # the address snapshot NetAddr copies (#4742)
-            "net_addr_register", "net_addr_snapshot", "net_service_exited"],
+            "net_addr_register", "net_addr_snapshot", "net_service_exited",
+            # NetPublishAsync (236, #6076): NetPublish's fire-and-forget twin.
+            "sys_net_publish_async_handler", "net_publish_for_async", "net_publish_serve"],
     # Poll (7): the console's timed read (#4829).
     "poll": ["sys_poll_handler"],
     # SmpUser (253) and SmpUserLocal (252): the smp-user boot test (#4881).
@@ -303,8 +305,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # Link, Utimensat and Statfs (77, 86, 280, 137); 86 with BlockKeyInstall
     # and BlockKeyWipe (240, 241, #5600); 89 with ProfStart, ProfStop and
     # ProfDrain (242-244, #5648); 90 with InputAxis (52, #5890); 91 with
-    # Reboot (201, #5811); 94 with JobCreate, JobKill and JobList (245-247).
-    assert len(regs) == 94, regs
+    # Reboot (201, #5811); 94 with JobCreate, JobKill and JobList (245-247);
+    # 95 with NetPublishAsync (236, #6076, NetPublish's fire-and-forget twin).
+    assert len(regs) == 95, regs
     for _, handler in regs:
         owner = [a for a, fns in AREAS.items() if handler in fns]
         assert len(owner) == 1, f"{handler} is defined in no area module"

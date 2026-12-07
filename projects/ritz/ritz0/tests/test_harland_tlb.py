@@ -53,6 +53,10 @@ pub fn ap_call_run(kind: u32) -> i32
 pub fn cap_insert_serve(pid: u64, cap_type: u32, rights: u32, object_id: u64) -> u64
     0xFFFFFFFF
 
+# syscall/runtime/net.ritz's NET_PUBLISH hook (AGAST #6076): nothing here publishes.
+pub fn net_publish_serve(pid: u64, handle: u64)
+    return
+
 fn zero_page(p: u64)
     var i: u64 = 0
     while i < 512

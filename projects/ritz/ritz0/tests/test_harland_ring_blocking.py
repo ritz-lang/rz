@@ -72,6 +72,11 @@ BLOCKING = {"netd": "DrvNotifyWait"}
 NON_BLOCKING = {
     "Yield", "ShmNotify", "ShmMap", "DrvMmioMap", "DrvDmaAlloc", "DrvDmaFree",
     "Mmap", "Munmap", "NetPublish", "NetInfo", "CapRevoke", "Exit", "Write",
+    # NetPublishAsync (236, AGAST #6076): SYS_LOCAL and fire-and-forget — it
+    # posts a mailbox message and returns without touching the BSP at all,
+    # so it can't block netd's data plane the way the forwarded NetPublish
+    # (226) could while the BSP is busy.
+    "NetPublishAsync",
     # GetRandom: the per-CPU CSPRNG fills the caller's buffer and returns;
     # a CPU with no hardware entropy answers Errno.Again (never parks).
     "GetRandom",
