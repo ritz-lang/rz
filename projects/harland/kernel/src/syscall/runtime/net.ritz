@@ -21,6 +21,11 @@
 #   Errno.Again  the seqlock word is odd, below 2, or changed during every
 #                bounded retry: the previous snapshot stays
 #
+# NetPublishAsync (236, AGAST #6076): net_publish_async(handle) runs the
+# same sample, fire-and-forget: no errno, SYS_LOCAL, never blocks on the
+# BSP (below, "NetPublishAsync"). after_pass's steady-state publish; the
+# handoff's ready publish still calls NetPublish.
+#
 # NetAddr (225): net_addr(*NetAddr) copies the kernel's address snapshot,
 # its generation the one NetPublish sampled. Any process may call it. It
 # never reads the service's page and never returns a zeroed record. 0, or:
@@ -64,7 +69,7 @@
 # syscall/runtime/entry.ritz: syscall_table_init (AGAST #2121).
 
 import ritzlib.option
-import io { disable_interrupts, enable_interrupts }
+import io { disable_interrupts, enable_interrupts, interrupts_enabled }
 import syscall.errno { Errno }
 import mm.uptr { uptr_check_write }
 import mm.pmm { PAGE_SIZE }
@@ -72,9 +77,10 @@ import mm.vmm { phys_to_virt }
 import mm.shm { shm_create, shm_destroy, shm_page, shm_map, shm_exists }
 import cap.types { CapHandle, CapEntry, CAP_TYPE_SHM, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_PUBLISH, cap_handle_init }
 import cap.table { CapTable, cap_table_get, cap_table_lookup, cap_kernel_grant, cap_revoke, cap_holds_object }
-import proc.table { MAX_PROCS, proc_at, proc_current_pid }
+import proc.table { MAX_PROCS, PROC_BSP_CPU, proc_at, proc_current_pid }
 import proc.sched { sched_yield }
 import proc.waitset { INBOX_CAP, waitset_inbox_len, waitset_inbox_post, shm_latch_post }
+import sync.mbox { MboxMsg, MBOX_NET_PUBLISH, mbox_msg, mbox_post }
 import driver_abi.wait { EVENT_ATTACH, EVENT_LINK, APP_EXCHANGE_SIZE }
 import driver_abi.link { NetInfo, LinkSample, LINK_SEQ_UNPUBLISHED, LINK_SEQ_FIRST_STABLE, link_sample }
 import driver_abi.link { NetAddr, AddrSample, addr_sample }
@@ -354,6 +360,60 @@ pub fn sys_net_publish_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     while r == 0 and pid == handoff_service and handoff_ready
         sched_yield()
     r
+
+# ============================================================================
+# NetPublishAsync (236, AGAST #6076): the steady-state publish, fire-and-forget
+# ============================================================================
+#
+# after_pass (netd.ritz) calls NetPublish on every pass whose address record
+# changed. That call is forwarded (the Net seat's rows, addr_snapshot and
+# friends, stay BSP-owned: SMP_USER.md §2's inventory), so netd cannot
+# resume until the BSP reaches a safe point - lost for the rest of a
+# busy-BSP window with interrupts off, since the BSP never reaches one.
+# NetPublishAsync keeps the rows BSP-owned and BSP-written; only the
+# caller's wait goes. It posts sync/mbox.ritz's one-way
+# MBOX_NET_PUBLISH to the BSP and returns at once. The BSP, draining its own
+# mailbox at its own safe point, runs the identical net_publish_for.
+#
+# A post in flight that is not yet drained needs no second one: the BSP
+# samples the address record fresh when it drains whichever post is queued,
+# so a second publish before that only means "sample again". This bounds
+# the mailbox to at most one NET_PUBLISH per publisher (mbox.ritz's "never
+# full" doctrine), and is why the handler is unconditionally SYS_LOCAL: it
+# touches no BSP-owned row itself, only this gate.
+var net_publish_async_pending: u32 = 0
+
+# Post `pid`'s async NetPublish of `handle`, unless one is already posted
+# and the BSP has not drained it. Fire-and-forget: there is no errno to
+# give the caller, so this always answers 0.
+fn net_publish_for_async(pid: u32, handle: u64) -> i64
+    if atomic_cmpxchg(@net_publish_async_pending, 0, 1) == 0
+        var msg: MboxMsg = mbox_msg(MBOX_NET_PUBLISH)
+        msg.pid = pid as u64
+        msg.arg[0] = handle
+        mbox_post(PROC_BSP_CPU, msg)
+    0
+
+# sync/mbox.ritz's MBOX_NET_PUBLISH hook, on the BSP: the same NetPublish a
+# forwarded call runs, with no reply to send. An error (a refused handle, an
+# unstable sample) is silent here; a real address change sets publish_due
+# again and after_pass republishes on its own next pass.
+#
+# mbox_drain runs from safe points that may already hold interrupts off
+# (proc/sched.ritz sched_user_safe_point, sched_yield), but net_publish_for
+# unconditionally re-enables them once it reaches a sample. Restore what
+# this call found, rather than leave that for the drain's caller to notice.
+pub fn net_publish_serve(pid: u64, handle: u64)
+    atomic_store(@net_publish_async_pending, 0)
+    let was: bool = interrupts_enabled()
+    net_publish_for(pid as u32, handle)
+    if not was
+        disable_interrupts()
+
+# net_publish_async(handle) -> 0: SYS_LOCAL (docs/SMP_USER.md §2). Never the
+# ready publish the handoff holds - that stays on NetPublish (226).
+pub fn sys_net_publish_async_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    net_publish_for_async(proc_current_pid() as u32, rdi)
 
 # ============================================================================
 # The app exchange: NetAttach (228), #4728

@@ -21,6 +21,9 @@
 # flight (#4881), so MBOX_SLOTS = MAX_CPUS leaves room for all of it. A
 # producer that finds its slot taken logs `[mbox] full` and waits: an
 # assertion, not a path (rate-limited to one line per episode, below).
+# NET_PUBLISH adds at most one more: its own caller (net.ritz) gates a
+# second post while the first is still undrained, so it never grows past
+# one in flight regardless of how often after_pass calls it.
 #
 # test/test_smp_proto.ritz models the post and take steps below on TSO; each
 # step's comment names its step in that model ("post.reserve", ...).
@@ -56,6 +59,9 @@ extern fn tlb_serve(kind: u32, pml4: u64, vaddr: u64, pages: u64, mode: u64) -> 
 # CPU owns (the process is on it); the packed handle, index 0xFFFFFFFF when
 # refused.
 extern fn cap_insert_serve(pid: u64, cap_type: u32, rights: u32, object_id: u64) -> u64
+# syscall/runtime/net.ritz: run process `pid`'s NetPublish of `handle` as
+# the Net seat's owner. No reply: the caller already left.
+extern fn net_publish_serve(pid: u64, handle: u64)
 
 # The kick IPI's vector (kernel/isr_stubs.s IRQ_STUB 48, 240; idt.ritz).
 # #4220's AP-call IPI, generalised: every mailbox post sends it.
@@ -89,6 +95,12 @@ pub const MBOX_RETURN: u32 = 10
 # writes the entry; reply CAP_INSERT_DONE with the packed handle in arg[1].
 pub const MBOX_CAP_INSERT: u32 = 11
 pub const MBOX_CAP_INSERT_DONE: u32 = 12    # arg[0] the request id, arg[1] the handle
+# One-way, no reply (AGAST #6076, SMP_USER.md §2 "Which syscalls run on the
+# AP"): `pid`'s steady-state NetPublish of the shm handle in arg[0]. The
+# sender (NetPublishAsync, SYS_LOCAL) posts and returns at once; the BSP, the
+# Net seat's owner, samples the record fresh whenever it drains this, so a
+# post the BSP has not drained yet needs no reply to be correct.
+pub const MBOX_NET_PUBLISH: u32 = 13
 
 # A message body: 56 bytes, so with `seq` a slot is one 64-byte line.
 pub struct MboxMsg
@@ -371,6 +383,9 @@ fn mbox_handle(msg: MboxMsg)
         mbox_post(msg.from as i32, done)
     else if msg.kind == MBOX_FORWARD or msg.kind == MBOX_RETURN
         count_move()
+    else if msg.kind == MBOX_NET_PUBLISH
+        # No reply: the sender left before this ran (NetPublishAsync).
+        net_publish_serve(msg.pid, msg.arg[0])
     else
         # CALL_DONE, PONG, UNMAP_DONE and KERNEL_INVLPG_DONE are taken by
         # their waiter (apcall.ritz, mm/tlb.ritz); one that reaches the

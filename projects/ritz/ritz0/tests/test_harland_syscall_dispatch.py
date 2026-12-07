@@ -163,6 +163,10 @@ ABI = {
     # snapshot, with CAP_RIGHT_PUBLISH on the registered link object (#4730,
     # RING1_DRIVER.md §7). 60 and 61 stay free.
     "NetPublish": 226,
+    # NetPublishAsync (236): NetPublish's fire-and-forget twin, SYS_LOCAL,
+    # for after_pass's steady-state publish; the handoff's ready publish
+    # still calls NetPublish (AGAST #6076, docs/SMP_USER.md §2).
+    "NetPublishAsync": 236,
     # ShmMap (227): map a CAP_TYPE_SHM handle into the caller (#4717,
     # RING1_DRIVER.md §5).
     "ShmMap": 227,
@@ -224,7 +228,7 @@ DISPATCHED = {
     "CapCheck", "Mmap", "Munmap", "Getcwd", "Chdir", "InputPoll", "InputRead", "InputAxis",
     "AcpiPoweroff", "FbInfo", "FbMap", "FbEpoch", "Lseek", "Mkdir", "TtyGetattr", "TtySetattr", "TtySetfg",
     "Sync", "Smp", "ShmMap", "DrvIrqWait", "DrvMmioMap", "DrvDmaAlloc", "DrvDmaFree", "NetInfo", "NetAddr", "NetAttach", "Poll",
-    "ShmWait", "ShmNotify", "NetPublish", "DrvNotifyWait",
+    "ShmWait", "ShmNotify", "NetPublish", "NetPublishAsync", "DrvNotifyWait",
     "Stat", "Fstat", "SmpUser", "SmpUserLocal", "Getdents64",
     "Rmdir", "Unlink", "Pipe", "SpawnIo", "SpawnTraced", "PtyOpen", "TtyGetwinsize", "TtySetwinsize",
     "TtyAttach",
@@ -526,7 +530,7 @@ def test_every_declared_syscall_is_dispatched():
 SYS_LOCAL_ALLOWLIST = {
     "Getpid", "Yield", "ShmWait", "ShmNotify", "DrvIrqWait", "DrvNotifyWait",
     "CapInfo", "CapCheck", "CapDerive", "Mmap", "Munmap", "DebugPrint", "Smp",
-    "SmpUserLocal", "GetRandom",
+    "SmpUserLocal", "GetRandom", "NetPublishAsync",
 }
 
 

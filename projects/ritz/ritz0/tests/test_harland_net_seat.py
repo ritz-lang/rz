@@ -140,3 +140,38 @@ def test_netd_drains_the_seat_after_its_ready_publish():
     _in_order(body, "svc.ready(", "net_publish(g_addr)", "service_boot_at(g_addr_va)",
               "seat_hand_over<N>(@&g_seat, svc, at.seat_rx_read", "cap_revoke(g_seat.handle)",
               "svc.set_link(")
+
+
+@pytest.mark.unit
+def test_after_pass_publishes_fire_and_forget_not_the_blocking_call():
+    """AGAST #6076: after_pass runs on every pass of netd's echo loop, so a
+    publish there must never be the forwarded, blocking NetPublish (226) -
+    that call ties netd to the BSP reaching a safe point, lost for a whole
+    busy-BSP window. It must use the fire-and-forget NetPublishAsync (236)
+    instead; the handoff's ready publish (take_over, above) is untouched."""
+    after_pass = _fn_body(_code(NETD), "after_pass")
+    assert "net_publish_async(g_addr)" in after_pass
+    assert "net_publish(g_addr)" not in after_pass.replace("net_publish_async(g_addr)", "")
+    take_over = _fn_body(_code(NETD), "take_over")
+    assert "net_publish(g_addr)" in take_over
+    assert "net_publish_async(" not in take_over
+
+
+@pytest.mark.unit
+def test_net_publish_async_posts_a_one_way_mailbox_message_and_returns():
+    """The kernel side of #6076: NetPublishAsync's handler never forwards or
+    waits - it posts sync/mbox.ritz's one-way MBOX_NET_PUBLISH to the BSP
+    and returns. The BSP's drain (net_publish_serve) runs the identical
+    net_publish_for as the forwarded call, so ownership is unchanged."""
+    net_rt = _code(NET_RT)
+    poster = _fn_body(net_rt, "net_publish_for_async")
+    _in_order(poster, "net_publish_async_pending", "mbox_msg(MBOX_NET_PUBLISH)", "mbox_post(")
+    assert "sched_yield" not in poster and "mbox_wait_reply" not in poster
+    serve = _fn_body(net_rt, "net_publish_serve")
+    # mbox_drain may run with interrupts already off (proc/sched.ritz
+    # sched_user_safe_point, sched_yield): net_publish_for unconditionally
+    # re-enables them once it samples, so the drain must restore what it
+    # found, not leave that for its caller to notice.
+    _in_order(serve, "interrupts_enabled()", "net_publish_for(", "disable_interrupts()")
+    handler = _fn_body(net_rt, "sys_net_publish_async_handler")
+    assert "net_publish_for_async(" in handler
