@@ -26,29 +26,39 @@ const STDOUT: i32 = 1
 # NetInfo's `link_up` while the link is up.
 const LINK_UP: u8 = 1
 
+# One CPU's counters from a single read of /sys/cpu/<n>.
+struct CpuSample
+    index: i64
+    started: String
+    busy_ns: i64
+    idle_ns: i64
+
 # The console's screens: a fresh /sys snapshot each refresh. It cannot fail:
 # a file that cannot be read draws as empty. Holds the last /sys/net read and
-# when it was taken, which the next one's rates are measured from.
+# the last CPU counters, which the next interval's rates are measured from.
 struct ConsoleMonitor
     links: Vec<LinkCounters>
+    cpus: Vec<CpuSample>
     read_at: Instant
 
 impl ConsoleMonitor
     # A monitor whose first interval starts now.
     fn new() -> ConsoleMonitor
-        ConsoleMonitor { links: links_now(), read_at: Instant.now() }
+        ConsoleMonitor { links: links_now(), cpus: read_cpu_samples(), read_at: Instant.now() }
 
 impl Monitor for ConsoleMonitor
     # No interval has passed: every rate is 0.
     fn opening(self: @ConsoleMonitor, size: Size) -> Frame
-        var view = take_snapshot()
+        let cpus = read_cpu_samples()
+        var view = take_snapshot(@self.cpus, @cpus)
         match read_links(SYS_NET)
             Some(next) => view.set_network(@self.links, @next, 0)
             None => pass
         render_console(@view, size)
 
     fn next_frame(self: @&ConsoleMonitor, size: Size) -> Result<Frame, SampleError>
-        var view = take_snapshot()
+        let cpus = read_cpu_samples()
+        var view = take_snapshot(@self.cpus, @cpus)
         let now = Instant.now()
         let ms = match now.duration_since(self.read_at)
             Some(took) => took.as_millis()
@@ -58,6 +68,7 @@ impl Monitor for ConsoleMonitor
                 view.set_network(@self.links, @next, ms)
                 self.links = next
             None => self.links = vec_new<LinkCounters>()
+        self.cpus = cpus
         self.read_at = now
         Ok(render_console(@view, size))
 
@@ -122,15 +133,43 @@ fn link_state() -> LinkState
         Err(_) => pass
     link
 
-fn take_snapshot() -> ConsoleView
+# `/sys/cpu` as one read found it.
+fn read_cpu_samples() -> Vec<CpuSample>
+    var out: Vec<CpuSample> = vec_new<CpuSample>()
+    let ids = dir_ids("/sys/cpu")
+    for i in 0..ids.len()
+        let id = ids[i]
+        let started = node_text("/sys/cpu", id, "started")
+        let busy = node_text("/sys/cpu", id, "busy_ns")
+        let idle = node_text("/sys/cpu", id, "idle_ns")
+        out.push(CpuSample {
+            index: id,
+            started: started,
+            busy_ns: file_number(busy.as_view()),
+            idle_ns: file_number(idle.as_view()),
+        })
+    out
+
+# The busyness of each CPU in `now` since the matching row of `prev`.
+# A CPU `prev` lacks has no interval yet, so its bar is empty.
+fn load_cpus(view: @&ConsoleView, prev: @Vec<CpuSample>, now: @Vec<CpuSample>)
+    for i in 0..now.len()
+        let cur = @now[i]
+        var prev_busy: i64 = 0
+        var prev_idle: i64 = 0
+        for k in 0..prev.len()
+            if prev[k].index == cur.index
+                prev_busy = prev[k].busy_ns
+                prev_idle = prev[k].idle_ns
+        let milli = ns_busyness(prev_busy, prev_idle, cur.busy_ns, cur.idle_ns)
+        view.add_cpu(cur.index, cur.started.as_view(), milli)
+
+fn take_snapshot(prev: @Vec<CpuSample>, now: @Vec<CpuSample>) -> ConsoleView
     var view = ConsoleView.new()
     let free = read_text("/sys/mem/free_bytes")
     let pages = read_text("/sys/mem/total_pages")
     view.set_memory(free.as_view(), pages.as_view())
-    let cpus = dir_ids("/sys/cpu")
-    for i in 0..cpus.len()
-        let started = node_text("/sys/cpu", cpus[i], "started")
-        view.add_cpu(cpus[i], started.as_view())
+    load_cpus(@&view, prev, now)
     let procs = dir_ids("/sys/proc")
     for i in 0..procs.len()
         let pid_text = node_text("/sys/proc", procs[i], "pid")
