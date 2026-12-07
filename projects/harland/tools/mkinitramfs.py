@@ -6,6 +6,8 @@ Creates a TAR archive containing:
 - /bin/* - User programs
 - /test/* - Test fixtures (AGAST #5092)
 - /etc/* - Configuration files
+- /etc/ssl/certs/ca-certificates.crt, /etc/ssl/cert.pem - the pinned CA
+  bundle (AGAST #6082)
 - /usr/share/zoneinfo/* - the pinned IANA zone files, and /etc/localtime
 - each --layer: a prebuilt tar segment appended as is (the Indium image's
   src layer, projects/indium/tools/src_layer.py)
@@ -24,6 +26,13 @@ from pathlib import Path
 # them.
 ZONEINFO_DIR = Path(__file__).resolve().parent.parent / "zoneinfo"
 
+# The Mozilla-derived trust root bundle this image ships at
+# /etc/ssl/certs/ca-certificates.crt, from cryptosec's pinned copy
+# (cryptosec/certs/README.md). Without it, a guest TLS client (steven, grab)
+# has nothing to verify a server certificate against.
+CA_BUNDLE_PATH = (Path(__file__).resolve().parent.parent.parent
+                   / "cryptosec" / "certs" / "ca-certificates.crt")
+
 
 def _reproducible(info: tarfile.TarInfo) -> tarfile.TarInfo:
     """Drop what differs between two packs of the same files: the time each
@@ -34,6 +43,18 @@ def _reproducible(info: tarfile.TarInfo) -> tarfile.TarInfo:
     info.uid = info.gid = 0
     info.uname = info.gname = ""
     return info
+
+
+def _reproducible_mode(mode: int):
+    """`_reproducible`, with the entry's mode fixed at `mode` rather than
+    whatever the host checked the source file out with. Used for a vendored
+    file an unprivileged user job must be able to read (the CA bundle,
+    AGAST #6082): the pack must not depend on the build host's umask."""
+    def keep(info: tarfile.TarInfo) -> tarfile.TarInfo:
+        info = _reproducible(info)
+        info.mode = mode
+        return info
+    return keep
 
 
 def _find_elf(name: str, dirs: tuple[Path, ...]) -> Path | None:
@@ -156,6 +177,7 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
                      files: list[str] = (), dirs: list[str] = (),
                      zoneinfo: Path | None = None,
                      localtime: str = "UTC",
+                     ca_bundle: Path | None = None,
                      layers: list[Path] = ()):
     """Create an initramfs TAR archive.
 
@@ -175,6 +197,10 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
                   means the harland project's pinned subset. A missing
                   directory adds nothing.
         localtime: The file under `zoneinfo` installed as /etc/localtime.
+        ca_bundle: PEM file installed at /etc/ssl/certs/ca-certificates.crt
+                   and /etc/ssl/cert.pem; None means cryptosec's pinned
+                   bundle (AGAST #6082). A missing file adds nothing; an
+                   explicit path that is not a file is an error.
         layers: Tar segments appended after everything above, in order. A
                 layer's directories come before its files, and a hard link
                 after the file it names.
@@ -242,6 +268,28 @@ Goliath filesystem initialized.
             elif zoneinfo is not None:
                 raise SystemExit(
                     f"mkinitramfs: --zoneinfo-dir {zoneinfo}: not a directory")
+
+            # /etc/ssl/certs/ca-certificates.crt and /etc/ssl/cert.pem: the
+            # pinned Mozilla trust root bundle cryptosec's ca_store looks for
+            # (cryptosec/certs/README.md, AGAST #6082). Both are plain
+            # copies of the same file, not a link to it: Harland has no
+            # symbolic links. Readable by every user job, not only root
+            # (mode fixed at 0644 regardless of how the host checked the
+            # source file out).
+            bundle = CA_BUNDLE_PATH if ca_bundle is None else ca_bundle
+            if bundle.is_file():
+                print("  Adding /etc/ssl...")
+                add_dir("./etc/ssl")
+                add_dir("./etc/ssl/certs")
+                added.add("./etc/ssl")
+                added.add("./etc/ssl/certs")
+                tar.add(str(bundle), arcname="./etc/ssl/certs/ca-certificates.crt",
+                         filter=_reproducible_mode(0o644))
+                tar.add(str(bundle), arcname="./etc/ssl/cert.pem",
+                         filter=_reproducible_mode(0o644))
+            elif ca_bundle is not None:
+                raise SystemExit(
+                    f"mkinitramfs: --ca-bundle {ca_bundle}: not a file")
 
             # Add user binaries
             init_installed = False
@@ -360,6 +408,11 @@ def main():
     parser.add_argument("--localtime", metavar="NAME", default="UTC",
                         help="file under the zoneinfo tree installed as "
                              "/etc/localtime (default: UTC)")
+    parser.add_argument("--ca-bundle", type=Path, metavar="SRC",
+                        help="PEM file installed at "
+                             "/etc/ssl/certs/ca-certificates.crt and "
+                             "/etc/ssl/cert.pem (default: cryptosec's "
+                             "pinned bundle)")
 
     args = parser.parse_args()
 
@@ -367,6 +420,7 @@ def main():
                      test_dir=args.test_dir,
                      files=args.file, dirs=args.dir,
                      zoneinfo=args.zoneinfo_dir, localtime=args.localtime,
+                     ca_bundle=args.ca_bundle,
                      layers=args.layer)
     return 0
 
