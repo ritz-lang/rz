@@ -17,7 +17,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import textwrap
 import time
 from pathlib import Path
@@ -27,20 +26,31 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent  # projects/ritz
 IMPORT_RE = re.compile(r"^\s*(?:pub\s+)?import\s+([A-Za-z_][\w.]*)", re.M)
 
+# Shell, not Python (AGAST #6085): every rebuild test spawns one of these
+# per source file -- "every importer"/"every module" tests spawn hundreds --
+# and a `python3` start is ~35ms against ~1-2ms for a shell script, which
+# was most of this file's cost in the tools/ budget. Same contract as the
+# python versions below had: record the source ritz0 (or the CAS) was asked
+# to compile, in the shape `_make` parses, and write trivial IR to `-o`'s
+# target.
 FAKE_RITZ0 = textwrap.dedent(
     """\
-    import sys
-    from pathlib import Path
-    args = sys.argv[1:]
-    src = Path(args[0])
-    out = Path(args[args.index("-o") + 1])
-    with open(Path(__file__).with_name("compiled.log"), "a") as f:
-        f.write(src.name if src.parent.name == "src" else "ritzlib/" + src.name)
-        f.write("\\n")
-    ir = "; fake\\n"
-    if src.name == "main.ritz":
-        ir += "define i32 @main(i32 %a, ptr %b, ptr %c) {\\n  ret i32 0\\n}\\n"
-    out.write_text(ir)
+    #!/bin/sh
+    src="$1"; out=""; prev=""
+    for a in "$@"; do
+        [ "$prev" = "-o" ] && out="$a"
+        prev="$a"
+    done
+    name=$(basename "$src")
+    case "$(basename "$(dirname "$src")")" in
+        src) echo "$name" ;;
+        *)   echo "ritzlib/$name" ;;
+    esac >> "$(dirname "$0")/compiled.log"
+    if [ "$name" = "main.ritz" ]; then
+        printf '; fake\\ndefine i32 @main(i32 %%a, ptr %%b, ptr %%c) {\\n  ret i32 0\\n}\\n' > "$out"
+    else
+        printf '; fake\\n' > "$out"
+    fi
     """
 )
 
@@ -49,14 +59,12 @@ FAKE_RITZ0 = textwrap.dedent(
 # ritz0: record the source, emit a trivial object.
 FAKE_CAS_OBJ = textwrap.dedent(
     """\
-    import subprocess, sys
-    from pathlib import Path
-    src, out = Path(sys.argv[1]), Path(sys.argv[2])
-    with open(Path(__file__).with_name("compiled.log"), "a") as f:
-        f.write("ritzlib/" + src.name + "\\n")
-    ll = out.with_suffix(".ll")
-    ll.write_text("; fake\\n")
-    subprocess.run(["clang", "-c", str(ll), "-o", str(out)], check=True)
+    #!/bin/sh
+    src="$1"; out="$2"
+    echo "ritzlib/$(basename "$src")" >> "$(dirname "$0")/compiled.log"
+    ll="${out%.*}.ll"
+    printf '; fake\\n' > "$ll"
+    exec clang -c "$ll" -o "$out"
     """
 )
 
@@ -94,8 +102,10 @@ def built_tree(tmp_path_factory: pytest.TempPathFactory) -> Path:
     tmp_path = tmp_path_factory.mktemp("ritz") / "projects_ritz"
     tmp_path.mkdir()
     _copy_sources(ROOT, tmp_path)
-    (tmp_path / "fake_ritz0.py").write_text(FAKE_RITZ0)
-    (tmp_path / "fake_cas_obj.py").write_text(FAKE_CAS_OBJ)
+    for name, body in (("fake_ritz0.sh", FAKE_RITZ0), ("fake_cas_obj.sh", FAKE_CAS_OBJ)):
+        p = tmp_path / name
+        p.write_text(body)
+        p.chmod(0o755)
     (tmp_path / "fake_ritz0.id").write_text("ritz0-v1\n")
     _make(tmp_path)
     assert (tmp_path / "ritz1" / "build" / "ritz1_bootstrap").exists()
@@ -118,8 +128,8 @@ def _make_proc(tree: Path, *extra: str) -> subprocess.CompletedProcess:
             "-C",
             str(tree / "ritz1"),
             "ritz1_bootstrap",
-            f"RITZ0={sys.executable} {tree / 'fake_ritz0.py'}",
-            f"CAS_OBJ={sys.executable} {tree / 'fake_cas_obj.py'}",
+            f"RITZ0={tree / 'fake_ritz0.sh'}",
+            f"CAS_OBJ={tree / 'fake_cas_obj.sh'}",
             f"RITZ0_ID=cat {tree / 'fake_ritz0.id'}",
             *extra,
         ],
@@ -358,8 +368,10 @@ def _fresh_tree(tmp_path: Path) -> Path:
     tree = tmp_path / "projects_ritz"
     tree.mkdir()
     _copy_sources(ROOT, tree)
-    (tree / "fake_ritz0.py").write_text(FAKE_RITZ0)
-    (tree / "fake_cas_obj.py").write_text(FAKE_CAS_OBJ)
+    for name, body in (("fake_ritz0.sh", FAKE_RITZ0), ("fake_cas_obj.sh", FAKE_CAS_OBJ)):
+        p = tree / name
+        p.write_text(body)
+        p.chmod(0o755)
     (tree / "fake_ritz0.id").write_text("ritz0-v1\n")
     return tree
 
@@ -367,8 +379,8 @@ def _fresh_tree(tmp_path: Path) -> Path:
 def _make_args(tree: Path, *extra: str) -> list[str]:
     return [
         "make", "-C", str(tree / "ritz1"), "ritz1_bootstrap",
-        f"RITZ0={sys.executable} {tree / 'fake_ritz0.py'}",
-        f"CAS_OBJ={sys.executable} {tree / 'fake_cas_obj.py'}",
+        f"RITZ0={tree / 'fake_ritz0.sh'}",
+        f"CAS_OBJ={tree / 'fake_cas_obj.sh'}",
         f"RITZ0_ID=cat {tree / 'fake_ritz0.id'}",
         *extra,
     ]
