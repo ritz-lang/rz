@@ -1,40 +1,91 @@
-# console_screen: one Harland screen of a ConsoleView. The process table is
-# Harland's own (PID, STATE, COMMAND), sized to what it shows. The network
-# block stays on the grid, under the process table, down to the 80 by 24
-# serial fallback.
-import ritzlib.gvec { Vec }
+# console_screen: one Harland screen of a ConsoleView. Processes are PID,
+# STATE and COMMAND, each in its own column. A started CPU is a bar of its
+# last interval; memory is whole megabytes. The network block sits under
+# the table, or beside it when the screen is wide, and breaks only between
+# fields.
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
 import lib.console
+import lib.counters
 import lib.grid
 import lib.widgets
 
-# The screen for `view` at `size`.
+# At this width the network block is the right half. Narrower, it stacks
+# under the process table.
+const WIDE_COLS: i64 = 100
+
+# A gauge label is padded to this many columns, matching the host screen.
+const LABEL_MIN: i64 = 5
+
+# Cells besides the label and the bar: a space, `[`, `]`, a space, the percent.
+const GAUGE_CHROME: i64 = 4 + PERCENT_WIDTH
+
+# Bytes in one megabyte. The label is whole megabytes; the bar uses bytes.
+const MB: i64 = 1048576
+
+# Spaces between two network fields. A field moves to the next row whole.
+const FIELD_GAP: i64 = 2
+
+# Where one field lands on a row that breaks only between fields.
+struct FieldAt
+    wrapped: bool
+    write_col: i64
+    next_col: i64
+
+# A pen moving across a pane. `col` is where the next field starts.
+struct Cursor
+    row: i64
+    col: i64
+
+# The screen for `view` at `size`. The last column stays blank: a glyph
+# there makes the terminal wrap the row and the next row lands on it.
 pub fn render_console(view: @ConsoleView, size: Size) -> Frame
     var frame = Frame.new(size)
     let cols = frame.cols()
-    let body = draw_chrome(@&frame, cols)
+    let edge = content_edge(cols)
+    let wide = cols >= WIDE_COLS
+    let split = if wide then cols / 2 else edge
+    let left_stop = if wide then split else edge
+    let body = draw_chrome(@&frame, left_stop)
     if body > 1
-        draw_memory(@&frame, 1, cols, view.mem_used_bytes, view.mem_total_bytes, " B ")
+        draw_console_memory(@&frame, 1, left_stop, view.mem_used_bytes, view.mem_total_bytes)
     for i in 0..view.cpus.len()
         let row = 2 + i
         if row >= body
             break
-        draw_cpu_state(@&frame, row, cols, @view.cpus[i])
-    let header = 2 + view.cpus.len()
-    let lease_rows = link_rows(@view.link)
-    let net_at = network_row(header, body, lease_rows + interface_rows(view))
-    draw_procs(@&frame, view, cols, header, net_at)
-    if net_at < body
-        frame.put_text(net_at, 0, "network", cols, bold_pen(C_TITLE))
-        draw_link(@&frame, @view.link, net_at + 1, body)
-        draw_interfaces(@&frame, view, net_at + lease_rows, body)
+        draw_cpu(@&frame, row, left_stop, @view.cpus[i])
+    let natural = 2 + view.cpus.len()
+    if wide
+        let right = split + 1
+        let width = if edge > right then edge - right else 0
+        let net_rows = network_height(view, width)
+        var header = natural
+        if header < net_rows and net_rows + 2 <= body
+            header = net_rows
+        draw_procs(@&frame, view, left_stop, header, body)
+        if right < edge
+            draw_network(@&frame, view, right, 0, edge, body)
+        if split > 0 and split < cols
+            for r in 0..body
+                frame.put(r, split, DIVIDER, pen(C_DIM))
+    else
+        let net_rows = network_height(view, if edge > 0 then edge else 0)
+        let net_at = stacked_at(natural, body, net_rows)
+        draw_procs(@&frame, view, edge, natural, net_at)
+        if net_at < body
+            draw_network(@&frame, view, 0, net_at, edge, body)
     frame
 
-# Where the network block starts: as low as its rows allow, but not above
-# the process header while the header is on the screen.
-fn network_row(header: i64, body: i64, net_rows: i64) -> i64
+# The last column is not drawn into. A one-column screen has nowhere else.
+fn content_edge(cols: i64) -> i64
+    if cols > 1
+        return cols - 1
+    cols
+
+# Where a stacked network block starts: as low as its rows allow, but not
+# above the process header while that header is on the screen.
+fn stacked_at(header: i64, body: i64, net_rows: i64) -> i64
     var at = body - net_rows
     if at < 0
         at = 0
@@ -44,34 +95,133 @@ fn network_row(header: i64, body: i64, net_rows: i64) -> i64
         at = body
     at
 
-# Rows each interface takes: its name and drops, receive, transmit.
-const ROWS_PER_INTERFACE: i64 = 3
+# Rows the network block takes in a pane `width` columns wide, heading included.
+fn network_height(view: @ConsoleView, width: i64) -> i64
+    if width <= 0
+        return 0
+    1 + link_height(@view.link, width) + ifaces_height(view, width)
 
-# Rows the interfaces under the link take: one saying there are none.
-fn interface_rows(view: @ConsoleView) -> i64
-    match view.net
-        Some(rows) => if rows.len() == 0 then 1 else rows.len() * ROWS_PER_INTERFACE
-        None => 1
-
-# Rows the link's part of the network block takes, its heading included.
-fn link_rows(link: @LinkState) -> i64
+fn link_height(link: @LinkState, width: i64) -> i64
     match link.lease
-        Some(_) => 4
-        None => 2
+        None => 1
+        Some(addr) =>
+            let state = if link.up then "link up" else "link down"
+            let mtu = mtu_label(link.mtu)
+            let text = addr.to_string()
+            let lens: [3]i64 = [state.len, mtu.len(), text.len()]
+            flow_rows(width, @lens)
 
-fn draw_cpu_state(frame: @&Frame, row: i64, stop: i64, cpu: @CpuState)
-    var text = string_from("cpu")
-    text.push_i64(cpu.index)
-    text.push_str(if cpu.started then " started" else " stopped")
-    let fg = if cpu.started then C_LOW else C_DIM
-    frame.put_text(row, 0, text.as_view(), stop, pen(fg))
+fn ifaces_height(view: @ConsoleView, width: i64) -> i64
+    match view.net
+        None => 1
+        Some(rows) =>
+            if rows.len() == 0
+                return 1
+            var n: i64 = 0
+            for i in 0..rows.len()
+                n += iface_height(@rows[i], width)
+            n
+
+fn iface_height(net: @NetRow, width: i64) -> i64
+    let drops = drops_label(net.drops)
+    let rate = @net.rate
+    let total = @net.total
+    let rx = rate_label("rx", rate.rx_bytes, rate.rx_packets, total.rx_bytes, total.rx_packets)
+    let tx = rate_label("tx", rate.tx_bytes, rate.tx_packets, total.tx_bytes, total.tx_packets)
+    let lens: [4]i64 = [net.name.len(), drops.len(), rx.len(), tx.len()]
+    flow_rows(width, @lens)
+
+# How many rows `lengths` take in `width` columns. A field that does not
+# fit the rest of the row starts the next one, whole.
+fn flow_rows(width: i64, lengths: [i64]) -> i64
+    if width <= 0
+        return 0
+    var row: i64 = 0
+    var col: i64 = 0
+    var any = false
+    for n in lengths
+        if n <= 0
+            continue
+        let at = field_at(col, 0, width, n)
+        if at.wrapped
+            row += 1
+        col = at.next_col
+        any = true
+    if not any
+        return 0
+    row + 1
+
+# Where a field of `n` cells goes when the cursor is at `col` in `left..stop`.
+fn field_at(col: i64, left: i64, stop: i64, n: i64) -> FieldAt
+    let pane = stop - left
+    var takes = n
+    if takes > pane
+        takes = pane
+    if takes < 0
+        takes = 0
+    if col != left and col + FIELD_GAP + takes > stop
+        return FieldAt { wrapped: true, write_col: left, next_col: left + takes }
+    var write = col
+    if col != left
+        write = col + FIELD_GAP
+    FieldAt { wrapped: false, write_col: write, next_col: write + takes }
+
+impl Cursor
+    # Draw `text` and advance. A field wider than the pane is clipped.
+    fn lay(
+        self: @&Cursor, frame: @&Frame, left: i64, stop: i64, stop_row: i64, text: StrView, ink: Pen
+    )
+        if text.len == 0 or stop <= left or self.row >= stop_row
+            return
+        let at = field_at(self.col, left, stop, text.len)
+        if at.wrapped
+            self.row += 1
+            if self.row >= stop_row
+                return
+        if text.len > stop - left
+            put_clipped(frame, self.row, at.write_col, text, stop, ink)
+        else
+            frame.put_text(self.row, at.write_col, text, stop, ink)
+        self.col = at.next_col
+
+fn draw_console_memory(frame: @&Frame, row: i64, stop: i64, used: i64, total: i64)
+    let used_mb = whole_mb(used)
+    let total_mb = whole_mb(total)
+    var text = string_new()
+    format_into(@&text, "mem {used_mb}/{total_mb} MB")
+    let col = frame.put_text(row, 0, text.as_view(), stop, bold_pen(C_MEM))
+    let room = stop - col - 2
+    if room > 8
+        let milli = thousandths(used, total)
+        draw_bar(frame, row, col, room, milli, level_color(milli))
+
+fn whole_mb(bytes: i64) -> i64
+    if bytes <= 0
+        return 0
+    bytes / MB
+
+fn draw_cpu(frame: @&Frame, row: i64, stop: i64, cpu: @CpuState)
+    let index = cpu.index
+    if not cpu.started
+        var text = string_new()
+        format_into(@&text, "cpu{index} stopped")
+        frame.put_text(row, 0, text.as_view(), stop, pen(C_DIM))
+        return
+    var label = string_new()
+    format_into(@&label, "cpu{index}")
+    let fg = level_color(cpu.milli)
+    let label_w = if label.len() < LABEL_MIN then LABEL_MIN else label.len()
+    let bar = if stop > label_w + GAUGE_CHROME then stop - label_w - GAUGE_CHROME else 0
+    frame.put_text(row, 0, label.as_view(), stop, pen(fg))
+    draw_bar(frame, row, label_w + 1, bar, cpu.milli, fg)
+    put_percent(frame, row, label_w + bar + 4, cpu.milli, fg)
 
 fn draw_procs(frame: @&Frame, view: @ConsoleView, stop: i64, header: i64, stop_row: i64)
     if header >= stop_row
         return
     let cols = proc_columns(@view.procs)
     put_right(frame, header, cols.pid_digits, "PID", bold_pen(C_HEAD))
-    frame.put_text(header, cols.state_col, "STATE", stop, bold_pen(C_HEAD))
+    frame.put_text(header, cols.state_col, "STATE", cols.command_col - 1, bold_pen(C_HEAD))
     frame.put_text(header, cols.command_col, "COMMAND", stop, bold_pen(C_HEAD))
     let shown = table_rows(@view.procs, stop_row - header - 1)
     for k in 0..shown.len()
@@ -88,71 +238,84 @@ fn put_right(frame: @&Frame, row: i64, end: i64, text: StrView, ink: Pen)
     let col = if end > text.len then end - text.len else 0
     frame.put_text(row, col, text, end, ink)
 
-# Each interface from `row0`, or "no network" when there is no /sys/net,
-# while rows remain before `stop_row`.
-fn draw_interfaces(frame: @&Frame, view: @ConsoleView, row0: i64, stop_row: i64)
-    let stop = frame.cols()
-    match view.net
-        None =>
-            if row0 < stop_row
-                frame.put_text(row0, 0, "no network", stop, pen(C_HIGH))
-        Some(rows) =>
-            if rows.len() == 0 and row0 < stop_row
-                frame.put_text(row0, 0, "no interfaces", stop, pen(C_DIM))
-            var row = row0
-            for i in 0..rows.len()
-                if row + ROWS_PER_INTERFACE > stop_row
-                    return
-                draw_interface(frame, @rows[i], row)
-                row += ROWS_PER_INTERFACE
+fn draw_network(frame: @&Frame, view: @ConsoleView, left: i64, row: i64, stop: i64, stop_row: i64)
+    if row >= stop_row or stop <= left
+        return
+    frame.put_text(row, left, "network", stop, bold_pen(C_TITLE))
+    let after_link = draw_link_flow(frame, @view.link, row + 1, left, stop, stop_row)
+    draw_ifaces(frame, view, after_link, left, stop, stop_row)
 
-# "eth0  drops 0", then its receive and transmit lines.
-fn draw_interface(frame: @&Frame, net: @NetRow, row: i64)
-    let stop = frame.cols()
-    let after = frame.put_text(row, 0, net.name.as_view(), stop, bold_pen(C_MEM))
-    var drops = string_from("  drops ")
-    drops.push_i64(net.drops)
-    frame.put_text(row, after, drops.as_view(), stop, pen(if net.drops > 0 then C_HIGH else C_DIM))
+fn draw_link_flow(
+    frame: @&Frame, link: @LinkState, row: i64, left: i64, stop: i64, stop_row: i64
+) -> i64
+    if row >= stop_row
+        return row
+    var cur = Cursor { row: row, col: left }
+    match link.lease
+        None => cur.lay(frame, left, stop, stop_row, "not up", pen(C_HIGH))
+        Some(addr) =>
+            let state = if link.up then "link up" else "link down"
+            let mtu = mtu_label(link.mtu)
+            let text = addr.to_string()
+            let ink = bold_pen(C_MEM)
+            cur.lay(frame, left, stop, stop_row, state, ink)
+            cur.lay(frame, left, stop, stop_row, mtu.as_view(), pen(C_DIM))
+            cur.lay(frame, left, stop, stop_row, text.as_view(), pen(C_ADDR))
+    cur.row + 1
+
+fn draw_ifaces(frame: @&Frame, view: @ConsoleView, row: i64, left: i64, stop: i64, stop_row: i64)
+    if row >= stop_row
+        return
+    match view.net
+        None => frame.put_text(row, left, "no network", stop, pen(C_HIGH))
+        Some(rows) =>
+            if rows.len() == 0
+                frame.put_text(row, left, "no interfaces", stop, pen(C_DIM))
+                return
+            var at = row
+            for i in 0..rows.len()
+                if at >= stop_row
+                    return
+                at = draw_iface(frame, @rows[i], at, left, stop, stop_row)
+
+fn draw_iface(frame: @&Frame, net: @NetRow, row: i64, left: i64, stop: i64, stop_row: i64) -> i64
+    if row >= stop_row
+        return row
+    let drops = drops_label(net.drops)
     let rate = @net.rate
     let total = @net.total
-    let rx = rate_line("rx", rate.rx_bytes, rate.rx_packets, total.rx_bytes, total.rx_packets)
-    frame.put_text(row + 1, 0, rx.as_view(), stop, pen(C_LOW))
-    let tx = rate_line("tx", rate.tx_bytes, rate.tx_packets, total.tx_bytes, total.tx_packets)
-    frame.put_text(row + 2, 0, tx.as_view(), stop, pen(C_TX))
+    let rx = rate_label("rx", rate.rx_bytes, rate.rx_packets, total.rx_bytes, total.rx_packets)
+    let tx = rate_label("tx", rate.tx_bytes, rate.tx_packets, total.tx_bytes, total.tx_packets)
+    var cur = Cursor { row: row, col: left }
+    cur.lay(frame, left, stop, stop_row, net.name.as_view(), bold_pen(C_MEM))
+    let drop_ink = pen(if net.drops > 0 then C_HIGH else C_DIM)
+    cur.lay(frame, left, stop, stop_row, drops.as_view(), drop_ink)
+    cur.lay(frame, left, stop, stop_row, rx.as_view(), pen(C_LOW))
+    cur.lay(frame, left, stop, stop_row, tx.as_view(), pen(C_TX))
+    cur.row + 1
 
-# "  rx 12K/s 40pk/s  total 3M 2100pk": the direction, the rates, then the
-# lifetime totals.
-fn rate_line(
+fn mtu_label(mtu: i64) -> String
+    var text = string_new()
+    format_into(@&text, "mtu {mtu}")
+    text
+
+fn drops_label(drops: i64) -> String
+    var text = string_new()
+    format_into(@&text, "drops {drops}")
+    text
+
+# "rx 3K/s 40pk/s total 2K 30pk": the direction, the rates, then the totals.
+fn rate_label(
     label: StrView, bytes: i64, packets: i64, total_bytes: i64, total_packets: i64
 ) -> String
-    var text = string_from("  ")
-    text.push_str(label)
+    var text = string_from(label)
     text.push(' ')
     push_size(@&text, bytes)
     text.push_str("/s ")
     text.push_i64(packets)
-    text.push_str("pk/s  total ")
+    text.push_str("pk/s total ")
     push_size(@&text, total_bytes)
     text.push(' ')
     text.push_i64(total_packets)
     text.push_str("pk")
     text
-
-# "not up" without a lease; otherwise the link state, its MTU and the address.
-fn draw_link(frame: @&Frame, link: @LinkState, row0: i64, stop_row: i64)
-    let stop = frame.cols()
-    match link.lease
-        None =>
-            if row0 < stop_row
-                frame.put_text(row0, 0, "not up", stop, pen(C_HIGH))
-        Some(addr) =>
-            if row0 < stop_row
-                let state = if link.up then "link up" else "link down"
-                frame.put_text(row0, 0, state, stop, bold_pen(C_MEM))
-            if row0 + 1 < stop_row
-                var mtu = string_from("mtu ")
-                mtu.push_i64(link.mtu)
-                frame.put_text(row0 + 1, 0, mtu.as_view(), stop, pen(C_DIM))
-            if row0 + 2 < stop_row
-                let text = addr.to_string()
-                frame.put_text(row0 + 2, 0, text.as_view(), stop, pen(C_ADDR))

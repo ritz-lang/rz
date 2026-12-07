@@ -25,8 +25,8 @@ fn leased(up: bool) -> LinkState
 fn console_with(link: LinkState) -> ConsoleView
     var view = ConsoleView.new()
     view.set_memory("4096\n", "4\n")
-    view.add_cpu(0, "1\n")
-    view.add_cpu(1, "0\n")
+    view.add_cpu(0, "1\n", 0)
+    view.add_cpu(1, "0\n", 0)
     view.add_proc("1\n", "init\n", "RUNNING\n", Some("\n"))
     view.add_proc("2\n", "netd\n", "BLOCKED\n", None)
     view.link = link
@@ -36,8 +36,8 @@ fn console_with(link: LinkState) -> ConsoleView
 fn crowded() -> ConsoleView
     var view = ConsoleView.new()
     view.set_memory("4096\n", "4\n")
-    view.add_cpu(0, "1\n")
-    view.add_cpu(1, "0\n")
+    view.add_cpu(0, "1\n", 0)
+    view.add_cpu(1, "0\n", 0)
     view.add_proc("9\n", "initd\n", "RUNNING\n", None)
     for _ in 0..28
         view.add_proc("4\n", "fat\n", "BLOCKED\n", None)
@@ -61,7 +61,19 @@ fn test_set_memory_is_total_pages_minus_free_bytes() -> i32
     assert view.mem_used_bytes == 12288, "used bytes"
     assert view.mem_total_bytes == 16384, "total bytes"
     let frame = render_console(@view, SERIAL)
-    assert seen(@frame, "12288/16384"), "the byte counters are on the screen"
+    assert seen(@frame, "MB"), "megabytes"
+    assert not seen(@frame, "12288/16384"), "not the raw byte pair"
+    assert not seen(@frame, " B "), "not a byte unit"
+    # 12288/16384 is three quarters. The label rounds both sides to 0 MB.
+    assert thousandths(12288, 16384) == 750, "three quarters of the bytes"
+    match frame.find("mem ")
+        None =>
+            assert false, "memory line"
+        Some(at) =>
+            let full = count_in_bar(@frame, at.row, FULL)
+            let width = full + count_in_bar(@frame, at.row, SHADE)
+            assert width > 0, "the memory bar"
+            assert full == gauge_fill(750, width), "the bar is the byte ratio, not the rounded label"
     view.set_memory("99999\n", "1\n")
     assert view.mem_used_bytes == 0, "used stays at zero"
     assert view.mem_total_bytes == 4096, "one page of total"
@@ -69,19 +81,78 @@ fn test_set_memory_is_total_pages_minus_free_bytes() -> i32
     assert view.mem_total_bytes == 0, "blank total"
     view.set_memory("0\n", "3000000000000000\n")
     assert view.mem_total_bytes == 0, "a page count that overflows is not a total"
+    # 5 MiB used of 10 MiB. The label is whole megabytes; the bar is half.
+    view.set_memory("5242880\n", "2560\n")
+    assert view.mem_used_bytes == 5242880, "five megabytes used"
+    assert view.mem_total_bytes == 10485760, "ten megabytes total"
+    let big = render_console(@view, SERIAL)
+    assert seen(@big, "5/10"), "whole megabytes"
+    assert seen(@big, "MB"), "the unit"
+    assert not seen(@big, "5242880"), "not the raw used count"
+    assert not seen(@big, "10485760"), "not the raw total"
+    assert not seen(@big, " B "), "no byte unit"
+    match big.find("5/10")
+        None =>
+            assert false, "5/10"
+        Some(at) =>
+            let full = count_in_bar(@big, at.row, FULL)
+            let width = full + count_in_bar(@big, at.row, SHADE)
+            assert width > 0, "the memory bar"
+            assert full == width / 2, "half the bytes fills half the bar"
     0
 
-# One row per CPU, named started or stopped, with no busyness.
+# Two samples per CPU: idle, half, and full draw that much of the bar. A
+# CPU that has not started is text, even when its counters say it was busy.
 [[test]]
-fn test_cpu_rows_name_each_started_state() -> i32
-    let view = console_with(LinkState { up: false, mtu: 0, lease: None })
-    assert view.cpus.len() == 2, "one row per cpu"
-    assert view.cpus[0].started, "cpu 0 started"
-    assert not view.cpus[1].started, "cpu 1 stopped"
+fn test_cpu_bar_is_the_interval() -> i32
+    assert ns_busyness(0, 0, 0, 100) == 0, "an idle interval"
+    assert ns_busyness(0, 0, 100, 0) == 1000, "a fully busy interval"
+    assert ns_busyness(0, 0, 50, 50) == 500, "half busy"
+    assert ns_busyness(10, 10, 5, 100) == 0, "a counter that went backwards"
+    assert ns_busyness(5, 5, 5, 5) == 0, "an empty interval"
+    assert ns_busyness(0, 0, 9223372036854775807, 9223372036854775807) == 500, "a sum past i64"
+    var view = ConsoleView.new()
+    view.add_cpu(0, "1\n", ns_busyness(0, 0, 0, 100))
+    view.add_cpu(1, "1\n", ns_busyness(0, 0, 50, 50))
+    view.add_cpu(2, "1\n", ns_busyness(10, 10, 90, 10))
+    view.add_cpu(3, "0\n", ns_busyness(0, 0, 100, 0))
+    assert view.cpus[0].milli == 0, "idle stored"
+    assert view.cpus[1].milli == 500, "half stored"
+    assert view.cpus[2].milli == 1000, "full stored"
+    assert view.cpus[3].milli == 1000, "the counters are recorded"
+    assert not view.cpus[3].started, "not started"
     let frame = render_console(@view, SERIAL)
-    assert seen(@frame, "cpu0 started"), "cpu0 started"
-    assert seen(@frame, "cpu1 stopped"), "cpu1 stopped"
-    assert not seen(@frame, "%"), "no busyness percent"
+    match frame.find("cpu0")
+        None =>
+            assert false, "cpu0"
+        Some(at) =>
+            assert count_in_bar(@frame, at.row, FULL) == 0, "an idle cpu fills nothing"
+            assert count_in_bar(@frame, at.row, SHADE) > 0, "the empty bar is still drawn"
+            assert row_has(@frame, at.row, "0.0%"), "idle percent"
+    match frame.find("cpu1")
+        None =>
+            assert false, "cpu1"
+        Some(at) =>
+            let full = count_in_bar(@frame, at.row, FULL)
+            let width = full + count_in_bar(@frame, at.row, SHADE)
+            assert width > 0, "the gauge has a bar"
+            assert full == width / 2, "half busyness fills half the bar"
+            assert row_has(@frame, at.row, "50.0%"), "half percent"
+    match frame.find("cpu2")
+        None =>
+            assert false, "cpu2"
+        Some(at) =>
+            assert count_in_bar(@frame, at.row, SHADE) == 0, "a full cpu has no empty cells"
+            assert count_in_bar(@frame, at.row, FULL) > 0, "the bar is visible"
+            assert row_has(@frame, at.row, "100.0%"), "full percent"
+    match frame.find("cpu3 stopped")
+        None =>
+            assert false, "cpu3 stopped"
+        Some(at) =>
+            assert count_in_bar(@frame, at.row, FULL) == 0, "a stopped cpu is not a busy bar"
+            assert count_in_bar(@frame, at.row, SHADE) == 0, "a stopped cpu draws no bar"
+            assert not row_has(@frame, at.row, "%"), "no percent on a stopped cpu"
+            assert not row_has(@frame, at.row, "["), "no bar brackets"
     0
 
 # The COMMAND column of `view`'s process table.
@@ -153,10 +224,11 @@ fn test_command_is_the_cmdline_else_the_name() -> i32
     assert seen(@frame, "sleep 5"), "the command line is on the screen"
     0
 
-# A command wider than the screen is cut, ending in an ellipsis in the last
-# column.
+# A command wider than the screen is cut inside the row and ends in three
+# ASCII dots. The last column stays blank, and nothing uses a code point
+# the face draws as a diamond.
 [[test]]
-fn test_long_command_ends_in_an_ellipsis() -> i32
+fn test_long_command_ends_in_three_dots() -> i32
     var view = ConsoleView.new()
     var line = string_from("cc")
     for _ in 0..40
@@ -168,13 +240,25 @@ fn test_long_command_ends_in_an_ellipsis() -> i32
         None =>
             assert false, "the command's row"
         Some(row) =>
-            let last = SERIAL.cols - 1
-            assert frame.cell(row, last).cp == ELLIPSIS, "the last column is the ellipsis"
-            assert frame.cell(row, SERIAL.cols - 2).cp != SPACE, "the command runs up to it"
+            let edge = frame.cols() - 1
+            assert frame.cell(row, edge - 1).cp == '.' as u32, "the third dot"
+            assert frame.cell(row, edge - 2).cp == '.' as u32, "the second dot"
+            assert frame.cell(row, edge - 3).cp == '.' as u32, "the first dot"
+            assert frame.cell(row, edge - 4).cp != SPACE, "the command runs up to the dots"
+            assert frame.cell(row, edge).cp == SPACE, "the last column stays blank"
+    assert not seen_cp(@frame, 0x2026), "no ellipsis code point"
+    assert not seen_cp(@frame, 0xFFFD), "no replacement character"
     var short = ConsoleView.new()
     short.add_proc("7\n", "cc\n", "RUNNING\n", Some("cc\0-O2\n"))
     let fits = render_console(@short, SERIAL)
-    assert not seen_cp(@fits, ELLIPSIS), "a command that fits is whole"
+    match command_row_at(@fits, proc_columns(@short.procs).command_col, "cc -O2")
+        None =>
+            assert false, "a command that fits is whole"
+        Some(row) =>
+            let col = proc_columns(@short.procs).command_col
+            assert fits.cell(row, col + 6).cp == SPACE, "nothing follows cc -O2"
+    assert not seen_cp(@fits, 0x2026), "no ellipsis on a short command"
+    assert not seen_cp(@fits, 0xFFFD), "no replacement on a short command"
     0
 
 # A short console keeps pid 1's command, not a longer name that starts the same.
@@ -325,4 +409,286 @@ fn test_per_second_scales_by_the_interval() -> i32
     assert per_second(100, 0) == 0, "no time"
     assert per_second(-5, 100) == 0, "a negative count"
     assert per_second(9223372036854775807, 1) == 9223372036854775807, "saturates"
+    0
+
+# U+2026 and U+FFFD: the face draws both as the replacement diamond.
+const ELLIPSIS_CP: u32 = 0x2026
+const REPLACEMENT_CP: u32 = 0xFFFD
+
+# The wide-pane threshold console_screen uses. 80 stacks; 120 sits beside.
+const WIDE_COLS: i64 = 100
+
+fn frames_equal(a: @Frame, b: @Frame) -> bool
+    if a.rows() != b.rows() or a.cols() != b.cols()
+        return false
+    for row in 0..a.rows()
+        for col in 0..a.cols()
+            if a.cell(row, col).cp != b.cell(row, col).cp
+                return false
+    true
+
+fn no_diamond(frame: @Frame) -> bool
+    not seen_cp(frame, ELLIPSIS_CP) and not seen_cp(frame, REPLACEMENT_CP)
+
+fn last_column_blank(frame: @Frame) -> bool
+    let col = frame.cols() - 1
+    if col < 0
+        return true
+    for row in 0..frame.rows()
+        if frame.cell(row, col).cp != SPACE
+            return false
+    true
+
+# Where a command's cells end: the split on a wide screen, else the blank column.
+fn command_edge(frame: @Frame) -> i64
+    if frame.cols() >= WIDE_COLS
+        return frame.cols() / 2
+    frame.cols() - 1
+
+# The row whose command cell is exactly `command`, not a longer one that
+# starts with it. None when no row has it.
+fn command_row_exact(frame: @Frame, col: i64, command: StrView, edge: i64) -> Option<i64>
+    for row in 0..frame.rows()
+        var same = true
+        if col + command.len > frame.cols()
+            same = false
+        for k in 0..command.len
+            if not same or frame.cell(row, col + k).cp != command.get(k) as u32
+                same = false
+        if same
+            var rest = command.len
+            var tail = true
+            while col + rest < edge
+                if frame.cell(row, col + rest).cp != SPACE
+                    tail = false
+                rest += 1
+            if tail
+                return Some(row)
+    None
+
+# The command cell is `command`, the state cell is the whole `state`, and a
+# blank cell separates them.
+[[test_helper]]
+fn shows_command(frame: @Frame, view: @ConsoleView, command: StrView, state: StrView)
+    let cols = proc_columns(@view.procs)
+    match command_row_exact(frame, cols.command_col, command, command_edge(frame))
+        None =>
+            assert false, "the command is its own cell"
+        Some(row) =>
+            var k: i64 = 0
+            while k < state.len
+                assert frame.cell(row, cols.state_col + k).cp == state.get(k) as u32, "the state word"
+                k += 1
+            assert frame.cell(row, cols.state_col + state.len).cp == SPACE, "a gap after the state"
+            assert cols.command_col > cols.state_col + state.len, "the command starts after the state"
+
+[[test_helper]]
+fn shares_row(frame: @Frame, a: StrView, b: StrView)
+    match frame.find(a)
+        None =>
+            assert false, "the first field"
+        Some(left) =>
+            match frame.find(b)
+                None =>
+                    assert false, "the second field"
+                Some(right) =>
+                    assert left.row == right.row, "the fields share a row"
+
+[[test_helper]]
+fn network_below(frame: @Frame, view: @ConsoleView, command: StrView)
+    let cols = proc_columns(@view.procs)
+    match command_row_exact(frame, cols.command_col, command, command_edge(frame))
+        None =>
+            assert false, "the process"
+        Some(row) =>
+            match frame.find("network")
+                None =>
+                    assert false, "network heading"
+                Some(net) =>
+                    assert net.row > row, "network is under the process table"
+
+[[test_helper]]
+fn command_clear_of(frame: @Frame, view: @ConsoleView, command: StrView, token: StrView)
+    let cols = proc_columns(@view.procs)
+    match command_row_exact(frame, cols.command_col, command, command_edge(frame))
+        None =>
+            assert false, "the process"
+        Some(row) =>
+            assert not row_has(frame, row, token), "process and network do not share a row"
+
+# The seven commands a Harland console shows, plus eth0 at 10.0.2.15.
+fn desk() -> ConsoleView
+    var view = ConsoleView.new()
+    view.set_memory("5242880\n", "2560\n")
+    view.add_cpu(0, "1\n", ns_busyness(0, 0, 50, 50))
+    view.add_cpu(1, "0\n", 0)
+    view.add_proc("1\n", "init\n", "BLOCKED\n", None)
+    view.add_proc("2\n", "netd\n", "BLOCKED\n", None)
+    view.add_proc("3\n", "resolvd\n", "BLOCKED\n", Some("resolvd\n"))
+    view.add_proc("4\n", "resolvd\n", "BLOCKED\n", Some("resolvd\0--serve\n"))
+    view.add_proc("5\n", "prism_session\n", "BLOCKED\n", None)
+    view.add_proc("6\n", "rzsh\n", "BLOCKED\n", None)
+    view.add_proc("10\n", "dash\n", "RUNNING\n", None)
+    view.link = LinkState { up: true, mtu: 1500, lease: Some(Ipv4Addr.from_octets([10, 0, 2, 15])) }
+    let prev = links_of(eth0(1000, 500, 0))
+    let next = links_of(eth0(3000, 900, 53))
+    view.set_network(@prev, @next, 500)
+    view
+
+fn clear_of_network(frame: @Frame, view: @ConsoleView)
+    command_clear_of(frame, view, "init", "eth0")
+    command_clear_of(frame, view, "init", "link up")
+    command_clear_of(frame, view, "init", "10.0.2.15")
+    command_clear_of(frame, view, "resolvd --serve", "eth0")
+    command_clear_of(frame, view, "prism_session", "drops")
+    command_clear_of(frame, view, "dash", "rx ")
+
+# Each command is the whole string, the state word is whole, and a second
+# draw of the same snapshot is the same cells.
+[[test]]
+fn test_commands_keep_state_and_command_apart() -> i32
+    let view = desk()
+    let frame = render_console(@view, SERIAL)
+    shows_command(@frame, @view, "init", "BLOCKED")
+    shows_command(@frame, @view, "netd", "BLOCKED")
+    shows_command(@frame, @view, "resolvd", "BLOCKED")
+    shows_command(@frame, @view, "resolvd --serve", "BLOCKED")
+    shows_command(@frame, @view, "prism_session", "BLOCKED")
+    shows_command(@frame, @view, "rzsh", "BLOCKED")
+    shows_command(@frame, @view, "dash", "RUNNING")
+    assert no_diamond(@frame), "no diamond glyph"
+    assert last_column_blank(@frame), "the last column is blank"
+    let again = render_console(@view, SERIAL)
+    assert frames_equal(@frame, @again), "the same snapshot draws the same cells"
+    0
+
+# STATE grows to the longest word, so the word and the command cannot meet.
+[[test]]
+fn test_state_column_fits_the_longest_word() -> i32
+    var view = ConsoleView.new()
+    view.add_proc("1\n", "init\n", "BLOCKED\n", None)
+    view.add_proc("2\n", "sh\n", "UNINTERRUPTIBLE\n", None)
+    let word: StrView = "UNINTERRUPTIBLE"
+    let cols = proc_columns(@view.procs)
+    assert cols.command_col == cols.state_col + word.len + 1, "the state column and a gap"
+    let frame = render_console(@view, SERIAL)
+    shows_command(@frame, @view, "init", "BLOCKED")
+    shows_command(@frame, @view, "sh", word)
+    0
+
+# Link state, MTU and the address share a row at 80 columns. At 40 and at
+# 120 nothing overflows, and a process row does not also carry the network.
+[[test]]
+fn test_network_rows_fit_the_width() -> i32
+    let view = desk()
+    let at80 = render_console(@view, SERIAL)
+    shares_row(@at80, "link up", "1500")
+    shares_row(@at80, "link up", "10.0.2.15")
+    assert seen(@at80, "eth0"), "the interface"
+    assert seen(@at80, "drops 53"), "the drops"
+    assert seen(@at80, "rx 3K/s"), "the receive rate"
+    assert seen(@at80, "tx 800B/s"), "the transmit rate"
+    network_below(@at80, @view, "dash")
+    clear_of_network(@at80, @view)
+    assert last_column_blank(@at80), "80 columns end inside the row"
+    assert no_diamond(@at80), "no diamond at 80"
+    let at40 = render_console(@view, Size { cols: 40, rows: 24 })
+    assert seen(@at40, "link up"), "link state at 40"
+    assert seen(@at40, "1500"), "mtu at 40"
+    assert seen(@at40, "10.0.2.15"), "the address is one token"
+    assert seen(@at40, "eth0"), "eth0 at 40"
+    assert seen(@at40, "drops 53"), "drops at 40"
+    assert seen(@at40, "rx 3K/s"), "receive rate at 40"
+    assert seen(@at40, "tx 800B/s"), "transmit rate at 40"
+    network_below(@at40, @view, "dash")
+    clear_of_network(@at40, @view)
+    assert last_column_blank(@at40), "40 columns end inside the row"
+    assert no_diamond(@at40), "no diamond at 40"
+    let at120 = render_console(@view, Size { cols: 120, rows: 24 })
+    match at120.find("network")
+        None =>
+            assert false, "network heading"
+        Some(net) =>
+            assert net.col > at120.cols() / 2, "network is on the right"
+    clear_of_network(@at120, @view)
+    assert last_column_blank(@at120), "120 columns end inside the row"
+    assert no_diamond(@at120), "no diamond at 120"
+    shows_command(@at120, @view, "prism_session", "BLOCKED")
+    shows_command(@at120, @view, "resolvd --serve", "BLOCKED")
+    0
+
+fn bar_width(frame: @Frame, row: i64) -> i64
+    count_in_bar(frame, row, FULL) + count_in_bar(frame, row, SHADE)
+
+# The last non-space cell of `row` before column `stop`.
+fn clip_end(frame: @Frame, row: i64, stop: i64) -> i64
+    var col = stop - 1
+    while col > 0 and frame.cell(row, col).cp == SPACE
+        col -= 1
+    col
+
+# A wider, shorter screen moves the bar and the command's clip, keeps the
+# footer on the new last row, and still does not mix the two panes.
+[[test]]
+fn test_screen_reflows_when_the_size_changes() -> i32
+    var view = ConsoleView.new()
+    view.set_memory("5242880\n", "2560\n")
+    view.add_cpu(0, "1\n", ns_busyness(0, 0, 50, 50))
+    view.add_cpu(1, "0\n", 0)
+    view.add_proc("1\n", "init\n", "BLOCKED\n", None)
+    var line = string_from("cc")
+    for _ in 0..30
+        line.push_str("\0-Wall")
+    view.add_proc("7\n", "cc\n", "RUNNING\n", Some(line.as_view()))
+    view.add_proc("2\n", "netd\n", "BLOCKED\n", None)
+    view.link = LinkState { up: true, mtu: 1500, lease: Some(Ipv4Addr.from_octets([10, 0, 2, 15])) }
+    let prev = links_of(eth0(1000, 500, 0))
+    let next = links_of(eth0(3000, 900, 53))
+    view.set_network(@prev, @next, 500)
+    let tall = render_console(@view, SERIAL)
+    let wide = render_console(@view, Size { cols: 120, rows: 12 })
+    assert last_column_blank(@tall), "80 stays inside its width"
+    assert last_column_blank(@wide), "120 stays inside its width"
+    assert row_has(@tall, tall.rows() - 1, "q quit"), "the footer is the last row"
+    assert row_has(@wide, wide.rows() - 1, "q quit"), "the footer moves to the new last row"
+    assert no_diamond(@tall), "no diamond at 80"
+    assert no_diamond(@wide), "no diamond at 120"
+    shows_command(@tall, @view, "init", "BLOCKED")
+    shows_command(@wide, @view, "init", "BLOCKED")
+    command_clear_of(@tall, @view, "init", "eth0")
+    command_clear_of(@wide, @view, "init", "eth0")
+    match tall.find("cpu0")
+        None =>
+            assert false, "cpu0 at 80"
+        Some(at) =>
+            let width = bar_width(@tall, at.row)
+            assert width > 0, "the 80-column bar"
+            assert count_in_bar(@tall, at.row, FULL) == width / 2, "half the 80-column bar"
+            match wide.find("cpu0")
+                None =>
+                    assert false, "cpu0 at 120"
+                Some(other) =>
+                    let wider = bar_width(@wide, other.row)
+                    assert wider > 0, "the 120-column bar"
+                    assert wider != width, "the bar width follows the screen"
+                    assert count_in_bar(@wide, other.row, FULL) == wider / 2, "half the 120-column bar"
+    let cols = proc_columns(@view.procs)
+    match command_row_at(@tall, cols.command_col, "cc")
+        None =>
+            assert false, "the long command at 80"
+        Some(row) =>
+            let end = clip_end(@tall, row, tall.cols() - 1)
+            assert tall.cell(row, end).cp == '.' as u32, "clipped at 80"
+            match command_row_at(@wide, cols.command_col, "cc")
+                None =>
+                    assert false, "the long command at 120"
+                Some(other) =>
+                    let other_end = clip_end(@wide, other, wide.cols() / 2)
+                    assert wide.cell(other, other_end).cp == '.' as u32, "clipped at 120"
+                    assert other_end != end, "the command column follows the width"
+    match wide.find("network")
+        None =>
+            assert false, "network heading"
+        Some(net) =>
+            assert net.col > wide.cols() / 2, "network stays on the right"
     0
