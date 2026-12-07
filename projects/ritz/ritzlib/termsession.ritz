@@ -22,6 +22,10 @@
 #       16 KiB into a busy reader; always 0 on Linux). Say so to the user.
 #   key_decoder() -> KeyDecoder         decoder.feed(b) -> Option<Key>
 #       the byte-at-a-time state machine, for callers with their own reads.
+#       decoder.feed_event(b) -> Option<KeyReport> adds the modifiers and
+#       whether the key was pressed, repeated or released: a terminal
+#       reports all three once the program pushes the kitty keyboard
+#       protocol's flags (`ESC [ > 11 u`; `ESC [ < u` pops them).
 #   term_out() -> TermOut               out.cursor_to(r, c), out.style(s), ...
 #       escape sequences and text into one buffer; out.flush(fd) writes it.
 #
@@ -52,8 +56,10 @@ import ritzlib.strview { StrView }
 import ritzlib.string
 import ritzlib.fmt.digits { fmt_i64_into }
 import ritzlib.term { tcgetattr, tcsetattr, TcsetWhen }
-# Errno is every Err here, so importers of termsession get it too.
+# Errno is every Err here, so importers of termsession get it too; so are
+# the key flags and transitions its decoder reads.
 pub import ritzlib.errno
+pub import ritzlib.keyflags
 
 # ============================================================================
 # Keys
@@ -78,7 +84,15 @@ pub enum Key
     Insert
     Delete
     F(u8)           # function key F1..F12
+    Mod(Modifier)   # a modifier key on its own, which only a CSI u report names
     Unknown         # a sequence or byte with no key above
+
+# A modifier key, either side of the keyboard.
+pub enum Modifier
+    Shift
+    Ctrl
+    Alt
+    Logo            # Super, the Windows or Command key
 
 impl Key
     # Whether two keys are the same key (variant and payload).
@@ -106,6 +120,7 @@ impl Key
             Delete => 16
             F(_) => 17
             Unknown => 18
+            Mod(_) => 19
 
     # The data a variant carries, 0 for one that carries none.
     fn payload(self: @Key) -> u32
@@ -113,7 +128,56 @@ impl Key
             Char(c) => c
             Ctrl(c) => c as u32
             F(n) => n as u32
+            Mod(m) => modifier_index(m)
             _ => 0
+
+fn modifier_index(m: Modifier) -> u32
+    match m
+        Shift => 1
+        Ctrl => 2
+        Alt => 3
+        Logo => 4
+
+# The modifiers held with a key.
+pub struct KeyMods
+    shift: bool
+    alt: bool
+    ctrl: bool
+    logo: bool
+
+impl KeyMods
+    # No modifier held.
+    pub fn none() -> KeyMods
+        KeyMods { shift: false, alt: false, ctrl: false, logo: false }
+
+    # The modifiers a CSI parameter names: 1 plus a bit each for shift (1),
+    # alt (2), ctrl (4) and logo (8). Lock bits and an absent or zero
+    # parameter name none.
+    fn from_param(param: i64) -> KeyMods
+        if param < 2
+            return KeyMods.none()
+        let bits: i64 = param - 1
+        KeyMods {
+            shift: (bits & 1) != 0,
+            alt: (bits & 2) != 0,
+            ctrl: (bits & 4) != 0,
+            logo: (bits & 8) != 0,
+        }
+
+    # Whether any modifier is held.
+    pub fn any(self: @KeyMods) -> bool
+        self.shift or self.alt or self.ctrl or self.logo
+
+# One key transition: the key, what it did, and the modifiers held with it.
+pub struct KeyReport
+    key: Key
+    mods: KeyMods
+    action: KeyTransition
+
+impl KeyReport
+    # `key` pressed with no modifier: what a legacy byte sequence reports.
+    pub fn press(key: Key) -> KeyReport
+        KeyReport { key: key, mods: KeyMods.none(), action: KeyTransition.Press }
 
 # ============================================================================
 # KeyDecoder: bytes to keys
@@ -123,42 +187,134 @@ impl Key
 enum DecodeState
     Ground      # between keys
     Esc         # saw ESC
-    Csi         # saw ESC [ (parameters so far in param / param_count)
+    Csi         # saw ESC [ (parameters so far in `csi`)
     Ss3         # saw ESC O
     Utf8        # inside a UTF-8 sequence, `need` continuation bytes to go
 
-# A parameter is capped here so a long run of digits can't overflow.
-const PARAM_MAX: i32 = 9999
+# A parameter is capped past the last Unicode scalar value, so a long run of
+# digits can't overflow and still names no key.
+const PARAM_MAX: i64 = 0x110000
 
+# The kitty keyboard protocol's codes for the modifier keys
+# (https://sw.kovidgoyal.net/kitty/keyboard-protocol/, functional keys).
+const KITTY_LEFT_SHIFT: i64 = 57441
+const KITTY_LEFT_CTRL: i64 = 57442
+const KITTY_LEFT_ALT: i64 = 57443
+const KITTY_LEFT_LOGO: i64 = 57444
+const KITTY_RIGHT_SHIFT: i64 = 57447
+const KITTY_RIGHT_CTRL: i64 = 57448
+const KITTY_RIGHT_ALT: i64 = 57449
+const KITTY_RIGHT_LOGO: i64 = 57450
+
+# The parameters of the open CSI sequence. Fields are split by `;` and
+# sub-fields by `:`; a key report is `code ; modifiers : event`, so only
+# those three are kept.
+struct CsiParams
+    field: i64          # the field being read
+    sub: i64            # the sub-field being read within it
+    digits: bool        # a digit of the code has been read
+    private: bool       # a private marker or an intermediate: no key here
+    query: bool         # a leading `?`: a terminal's answer, not a key
+    code: i64           # field 0: the key (ESC [ 3 ~ is 3; ESC [ 97 u is `a`)
+    mods: i64           # field 1: 1 plus the modifier bits, 0 when absent
+    event: i64          # field 1's sub-field: 1 press, 2 repeat, 3 release
+
+fn csi_params() -> CsiParams
+    CsiParams {
+        field: 0,
+        sub: 0,
+        digits: false,
+        private: false,
+        query: false,
+        code: 0,
+        mods: 0,
+        event: 0,
+    }
+
+impl CsiParams
+    fn digit(self: @&CsiParams, d: i64)
+        if self.field == 0 and self.sub == 0
+            self.digits = true
+            self.code = append_digit(self.code, d)
+        else if self.field == 1 and self.sub == 0
+            self.mods = append_digit(self.mods, d)
+        else if self.field == 1 and self.sub == 1
+            self.event = append_digit(self.event, d)
+
+    fn action(self: @CsiParams) -> KeyTransition
+        match self.event
+            2 => KeyTransition.Repeat
+            3 => KeyTransition.Release
+            _ => KeyTransition.Press
+
+fn append_digit(value: i64, d: i64) -> i64
+    if value >= PARAM_MAX
+        return PARAM_MAX
+    value * 10 + d
+
+# Bytes to key events, one byte at a time. A legacy sequence is a press; a
+# kitty keyboard protocol report (`ESC [ code ; mods : event u`, and the
+# same fields on the arrow, Home, End and `~` keys) carries its modifiers
+# and whether it is a press, a repeat or a release.
 pub struct KeyDecoder
     state: DecodeState
-    param: i32          # the first CSI parameter (ESC [ 3 ~ is 3)
-    param_count: i32    # CSI parameters seen (`;` separates them)
+    csi: CsiParams
     codepoint: u32      # UTF-8 value so far
     need: i32           # UTF-8 continuation bytes still to come
     min: u32            # the least value this UTF-8 length may encode
     held: Option<Key>   # a key decoded alongside the one feed returned
+    flags: Option<u32>  # the key flags the terminal last reported
 
 pub fn key_decoder() -> KeyDecoder
-    KeyDecoder { state: DecodeState.Ground, param: 0, param_count: 0, codepoint: 0, need: 0, min: 0, held: None }
+    KeyDecoder {
+        state: DecodeState.Ground,
+        csi: csi_params(),
+        codepoint: 0,
+        need: 0,
+        min: 0,
+        held: None,
+        flags: None,
+    }
 
 impl KeyDecoder
-    # Feed one byte: the key it completes, or None while a sequence is still
-    # open. One byte can complete two keys (ESC then `x` is Escape and
-    # Char('x')): feed returns the first, take_held the second.
+    # Feed one byte: the key it presses or repeats, or None while a sequence
+    # is still open or when it completed a release. One byte can complete
+    # two keys (ESC then `x` is Escape and Char('x')): feed returns the
+    # first, take_held the second.
     pub fn feed(self: @&KeyDecoder, b: u8) -> Option<Key>
+        let event: KeyReport = match self.feed_event(b)
+            Some(e) => e
+            None => return None
+        match event.action
+            KeyTransition.Press => Some(event.key)
+            KeyTransition.Repeat => Some(event.key)
+            KeyTransition.Release => None
+
+    # Feed one byte: the key event it completes, or None while a sequence is
+    # still open. As with feed, a second key is left for take_held_event.
+    pub fn feed_event(self: @&KeyDecoder, b: u8) -> Option<KeyReport>
         match self.state
-            DecodeState.Ground => self.ground(b)
-            DecodeState.Esc => self.after_esc(b)
-            DecodeState.Csi => self.csi(b)
-            DecodeState.Ss3 => self.ss3(b)
-            DecodeState.Utf8 => self.utf8(b)
+            DecodeState.Ground => press_of(self.ground(b))
+            DecodeState.Esc => press_of(self.after_esc(b))
+            DecodeState.Csi => self.csi_byte(b)
+            DecodeState.Ss3 => press_of(self.ss3(b))
+            DecodeState.Utf8 => press_of(self.utf8(b))
 
     # The second key of the last feed, once: None when it completed one.
     pub fn take_held(self: @&KeyDecoder) -> Option<Key>
         let k: Option<Key> = self.held
         self.held = None
         k
+
+    # take_held as an event: the second key is always a press.
+    pub fn take_held_event(self: @&KeyDecoder) -> Option<KeyReport>
+        press_of(self.take_held())
+
+    # The kitty keyboard flags the terminal reported in its last answer to
+    # TermOut.query_key_flags (`ESC [ ? flags u`); None until one arrives.
+    # A terminal that never answers does not speak the protocol.
+    pub fn key_flags(self: @KeyDecoder) -> Option<u32>
+        self.flags
 
     # Whether a sequence is open: more bytes would extend it.
     pub fn pending(self: @KeyDecoder) -> bool
@@ -179,8 +335,7 @@ impl KeyDecoder
     # Back to Ground, dropping any open sequence and held key.
     pub fn reset(self: @&KeyDecoder)
         self.state = DecodeState.Ground
-        self.param = 0
-        self.param_count = 0
+        self.csi = csi_params()
         self.codepoint = 0
         self.need = 0
         self.held = None
@@ -211,8 +366,7 @@ impl KeyDecoder
     fn after_esc(self: @&KeyDecoder, b: u8) -> Option<Key>
         if b == '['
             self.state = DecodeState.Csi
-            self.param = 0
-            self.param_count = 0
+            self.csi = csi_params()
             return None
         if b == 'O'
             self.state = DecodeState.Ss3
@@ -222,31 +376,41 @@ impl KeyDecoder
         self.held = self.ground(b)
         Some(Key.Escape)
 
-    fn csi(self: @&KeyDecoder, b: u8) -> Option<Key>
+    fn csi_byte(self: @&KeyDecoder, b: u8) -> Option<KeyReport>
         if b >= '0' and b <= '9'
-            if self.param_count == 0
-                self.param_count = 1
-            if self.param_count == 1 and self.param < PARAM_MAX
-                self.param = self.param * 10 + ((b - '0') as i32)
+            self.csi.digit((b - '0') as i64)
             return None
         if b == ';'
-            if self.param_count == 0
-                self.param_count = 1
-            self.param_count += 1
+            self.csi.field += 1
+            self.csi.sub = 0
+            return None
+        if b == ':'
+            self.csi.sub += 1
+            return None
+        if b == '?' and self.csi.field == 0 and not self.csi.digits
+            self.csi.query = true
             return None
         if b >= 0x20 and b <= 0x3F
-            # private markers (`?`, `<`) and intermediates: part of a sequence
-            # no key here uses
-            self.param_count = -1
+            # other private markers (`<`, `>`) and intermediates: part of a
+            # sequence no key here uses
+            self.csi.private = true
             return None
         self.state = DecodeState.Ground
         if b >= 0x40 and b <= 0x7E
-            if self.param_count < 0
-                return Some(Key.Unknown)
-            return Some(csi_final(b, self.param))
+            if self.csi.query and not self.csi.private and b == 'u'
+                self.flags = Some(self.csi.code as u32)
+                return None
+            if self.csi.private or self.csi.query
+                return press_of(Some(Key.Unknown))
+            let key: Key = if b == 'u' then csi_u_key(@self.csi) else csi_final(b, self.csi.code)
+            return Some(KeyReport {
+                key: key,
+                mods: KeyMods.from_param(self.csi.mods),
+                action: self.csi.action(),
+            })
         # A control byte or non-ASCII cut the sequence off: it starts the next key.
         self.held = self.ground(b)
-        Some(Key.Unknown)
+        press_of(Some(Key.Unknown))
 
     fn ss3(self: @&KeyDecoder, b: u8) -> Option<Key>
         self.state = DecodeState.Ground
@@ -279,10 +443,65 @@ impl KeyDecoder
             return Some(Key.Unknown)
         Some(Key.Char(c))
 
+fn press_of(key: Option<Key>) -> Option<KeyReport>
+    match key
+        Some(k) => Some(KeyReport.press(k))
+        None => None
+
+# The key a kitty `ESC [ code ; mods u` report names. Ctrl with a letter is
+# the control key the legacy byte names; Shift with a letter is the capital.
+fn csi_u_key(params: @CsiParams) -> Key
+    let code: i64 = params.code
+    if not params.digits
+        return Key.Unknown
+    match code
+        13 => return Key.Enter
+        9 => return Key.Tab
+        127 => return Key.Backspace
+        8 => return Key.Backspace
+        27 => return Key.Escape
+        _ => pass
+    match modifier_of(code)
+        Some(m) => return Key.Mod(m)
+        None => pass
+    if code >= 'a' and code <= 'z'
+        let mods: KeyMods = KeyMods.from_param(params.mods)
+        if mods.ctrl
+            return Key.Ctrl(code as u8)
+        if mods.shift
+            return Key.Char((code - 32) as u32)
+    if is_typed(code)
+        return Key.Char(code as u32)
+    Key.Unknown
+
+# Whether a CSI u code is a character a key types. Control codes, UTF-16
+# surrogates, the private use area the protocol numbers its other keys in,
+# and values past U+10FFFF are not.
+fn is_typed(c: i64) -> bool
+    if c < 0x20 or (c >= 0x7F and c < 0xA0)
+        return false
+    if c >= 0xD800 and c <= 0xDFFF
+        return false
+    if c >= 0xE000 and c <= 0xF8FF
+        return false
+    c <= 0x10FFFF
+
+fn modifier_of(code: i64) -> Option<Modifier>
+    match code
+        KITTY_LEFT_SHIFT => Some(Modifier.Shift)
+        KITTY_RIGHT_SHIFT => Some(Modifier.Shift)
+        KITTY_LEFT_CTRL => Some(Modifier.Ctrl)
+        KITTY_RIGHT_CTRL => Some(Modifier.Ctrl)
+        KITTY_LEFT_ALT => Some(Modifier.Alt)
+        KITTY_RIGHT_ALT => Some(Modifier.Alt)
+        KITTY_LEFT_LOGO => Some(Modifier.Logo)
+        KITTY_RIGHT_LOGO => Some(Modifier.Logo)
+        _ => None
+
 # The key a CSI (or SS3) sequence ending in `final` names; `param` is its
-# first parameter (0 when it had none). Modifier parameters (ESC [ 1 ; 5 A,
-# Ctrl-Up) are read past and dropped: the key is still Up.
-fn csi_final(final: u8, param: i32) -> Key
+# first parameter (0 when it had none). The modifiers and the event type are
+# the caller's: Ctrl-Up is still Up.
+fn csi_final(final: u8, param: i64) -> Key
     match final
         'A' => Key.Up
         'B' => Key.Down
@@ -298,7 +517,7 @@ fn csi_final(final: u8, param: i32) -> Key
         _ => Key.Unknown
 
 # ESC [ <n> ~, the vt220 keys.
-fn tilde_key(n: i32) -> Key
+fn tilde_key(n: i64) -> Key
     match n
         1 => Key.Home
         2 => Key.Insert
@@ -630,6 +849,31 @@ pub fn style_plain() -> Style
         reverse: false,
     }
 
+# The kitty key flags a program asked the terminal for. They are popped
+# when the guard is dropped, so the shell after the program gets the keys
+# it expects.
+pub struct KeyFlagsPushed
+    fd: i32
+
+# Ask the terminal on `fd` for keys with `flags` (KEYS_*), and which flags it
+# took: a terminal with the protocol answers on its input, where
+# KeyDecoder.key_flags reads it; one without ignores both. Err when the
+# write fails, and nothing is pushed.
+pub fn term_push_key_flags(fd: i32, flags: u32) -> Result<KeyFlagsPushed, Errno>
+    var out: TermOut = term_out()
+    out.push_key_flags(flags)
+    out.query_key_flags()
+    out.flush(fd)?
+    Ok(KeyFlagsPushed { fd: fd })
+
+impl Drop for KeyFlagsPushed
+    fn drop(self: @&KeyFlagsPushed)
+        var out: TermOut = term_out()
+        out.pop_key_flags()
+        match out.flush(self.fd)
+            Ok(_) => pass
+            Err(_) => pass     # nothing left to report it to
+
 pub struct TermOut
     buf: String
 
@@ -699,6 +943,23 @@ impl TermOut
 
     pub fn leave_alt_screen(self: @&TermOut)
         self.buf.push_str("\e[?1049l")
+
+    # Ask the terminal to report keys with the kitty keyboard `flags`
+    # (KEYS_*), on top of its stack of them. A terminal without the
+    # protocol ignores it.
+    pub fn push_key_flags(self: @&TermOut, flags: u32)
+        self.buf.push_str("\e[>")
+        self.number(flags as i32)
+        self.buf.push('u')
+
+    # Back to the key flags before the last push.
+    pub fn pop_key_flags(self: @&TermOut)
+        self.buf.push_str("\e[<u")
+
+    # Ask which key flags are in force. A terminal with the protocol
+    # answers, and KeyDecoder.key_flags reads the answer.
+    pub fn query_key_flags(self: @&TermOut)
+        self.buf.push_str("\e[?u")
 
     # Draw what follows in `s` (SGR). Starts from a reset, so `s` is the whole
     # style, not a change to the last one.

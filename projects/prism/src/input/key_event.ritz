@@ -4,8 +4,14 @@
 # bytes but drops modifiers, so the window chords (Super+Space, Alt+Tab)
 # can only come from key events. `keycode` maps a record's code to Prism's
 # KeyCode, and `key_bytes` turns a key and its modifiers into what a
-# terminal expects: a character, an ANSI sequence, or nothing.
+# terminal expects: a character, an ANSI sequence, or nothing. `encode_key`
+# adds the kitty keyboard protocol a program asks for with `CSI > flags u`
+# (https://sw.kovidgoyal.net/kitty/keyboard-protocol/): presses, repeats and
+# releases of every key, modifiers included, as `CSI code ; mods : event u`.
 
+import ritzlib.keyflags {
+    KEYS_ALL_AS_ESCAPES, KEYS_DISAMBIGUATE, KEYS_REPORT_EVENTS, KeyTransition,
+}
 import ritzlib.option { Option }
 
 import protocol.event { KeyCode, Modifiers }
@@ -15,15 +21,36 @@ pub import ritzlib.input {
     InputEvent, InputPoll, EV_KEY, KEY_RELEASE, KEY_PRESS, KEY_REPEAT, input_poll,
 }
 
-# The bytes a key sends a terminal: one character, an ANSI sequence for a
-# navigation key, or nothing for a modifier. Shift and Ctrl choose the
-# character, as a US keyboard does.
+# Room for the longest sequence a key sends: `ESC [ 57441 ; 16 : 3 u` is 13.
+pub const KEY_BYTES_CAP: i64 = 16
+
+# The bytes a key sends a terminal: one character, an escape sequence, or
+# nothing. Shift and Ctrl choose the character, as a US keyboard does.
 pub struct KeyBytes
-    bytes: [8]u8
+    bytes: [KEY_BYTES_CAP]u8
     len: i64
 
 const ESC: u8 = 0x1B
 const CSI: u8 = '['
+
+# The kitty event numbers; a press is the default and is not written.
+const EVENT_REPEAT: u32 = 2
+const EVENT_RELEASE: u32 = 3
+
+# The kitty codes of keys with no character of their own.
+const CODE_ENTER: u32 = 13
+const CODE_TAB: u32 = 9
+const CODE_BACKSPACE: u32 = 127
+const CODE_ESCAPE: u32 = 27
+const CODE_CAPS_LOCK: u32 = 57358
+const CODE_LEFT_SHIFT: u32 = 57441
+const CODE_LEFT_CTRL: u32 = 57442
+const CODE_LEFT_ALT: u32 = 57443
+const CODE_LEFT_SUPER: u32 = 57444
+const CODE_RIGHT_SHIFT: u32 = 57447
+const CODE_RIGHT_CTRL: u32 = 57448
+const CODE_RIGHT_ALT: u32 = 57449
+const CODE_RIGHT_SUPER: u32 = 57450
 
 impl KeyBytes
     # True when the key sends an escape sequence (an arrow, Home, an Alt
@@ -31,21 +58,61 @@ impl KeyBytes
     pub fn is_sequence(self: @KeyBytes) -> bool
         self.len > 0 and self.bytes[0] == ESC
 
+    fn push(self: @&KeyBytes, b: u8)
+        if self.len < KEY_BYTES_CAP
+            self.bytes[self.len] = b
+            self.len += 1
+
+    fn push_number(self: @&KeyBytes, n: u32)
+        var digits: [10]u8 = [0; 10]
+        var count: i64 = 0
+        var rest: u32 = n
+        loop
+            digits[count] = '0' + (rest % 10) as u8
+            count += 1
+            rest = rest / 10
+            if rest == 0
+                break
+        while count > 0
+            count -= 1
+            self.push(digits[count])
+
 fn kb_none() -> KeyBytes
-    KeyBytes { bytes: [0; 8], len: 0 }
+    KeyBytes { bytes: [0; KEY_BYTES_CAP], len: 0 }
 
 fn kb_one(b: u8) -> KeyBytes
-    KeyBytes { bytes: [b, 0, 0, 0, 0, 0, 0, 0], len: 1 }
+    var k: KeyBytes = kb_none()
+    k.push(b)
+    k
 
 fn kb_csi(final: u8) -> KeyBytes
-    KeyBytes { bytes: [ESC, CSI, final, 0, 0, 0, 0, 0], len: 3 }
+    var k: KeyBytes = kb_csi_start()
+    k.push(final)
+    k
 
 fn kb_csi_digit(digit: u8) -> KeyBytes
-    KeyBytes { bytes: [ESC, CSI, digit, '~', 0, 0, 0, 0], len: 4 }
+    var k: KeyBytes = kb_csi_start()
+    k.push(digit)
+    k.push('~')
+    k
 
 fn kb_shift_page(final: u8) -> KeyBytes
-    KeyBytes { bytes: [ESC, CSI, final, ';', '2', '~', 0, 0], len: 6 }
+    var k: KeyBytes = kb_csi_start()
+    k.push(final)
+    k.push(';')
+    k.push('2')
+    k.push('~')
+    k
 
+fn kb_csi_start() -> KeyBytes
+    var k: KeyBytes = kb_none()
+    k.push(ESC)
+    k.push(CSI)
+    k
+
+# The legacy bytes `key` types with `mods` held: what a terminal sends a
+# program that has not asked for the kitty protocol. A modifier, an F-key
+# and an unnamed key type nothing.
 pub fn key_bytes(key: KeyCode, mods: Modifiers) -> KeyBytes
     match key
         KeyCode.A => letter('a', 'A', mods)
@@ -134,6 +201,192 @@ fn digit(plain: u8, shifted: u8, mods: Modifiers) -> KeyBytes
     if mods.shift
         return kb_one(shifted)
     kb_one(plain)
+
+# How the kitty protocol writes a key.
+enum KeyForm
+    Text(u32)       # a key that types: its unshifted codepoint, or Enter's 13
+    Escape
+    Letter(u8)      # `CSI 1 ; mods <letter>`: arrows, Home, End, F1, F2, F4
+    Tilde(u32)      # `CSI n ; mods ~`: Insert, Delete, the pages, F3, F5..F12
+    Modifier(u32)   # a modifier key: reported only under flag 8
+    Unnamed
+
+fn key_form(key: KeyCode) -> KeyForm
+    match key
+        KeyCode.A => KeyForm.Text('a' as u32)
+        KeyCode.B => KeyForm.Text('b' as u32)
+        KeyCode.C => KeyForm.Text('c' as u32)
+        KeyCode.D => KeyForm.Text('d' as u32)
+        KeyCode.E => KeyForm.Text('e' as u32)
+        KeyCode.F => KeyForm.Text('f' as u32)
+        KeyCode.G => KeyForm.Text('g' as u32)
+        KeyCode.H => KeyForm.Text('h' as u32)
+        KeyCode.I => KeyForm.Text('i' as u32)
+        KeyCode.J => KeyForm.Text('j' as u32)
+        KeyCode.K => KeyForm.Text('k' as u32)
+        KeyCode.L => KeyForm.Text('l' as u32)
+        KeyCode.M => KeyForm.Text('m' as u32)
+        KeyCode.N => KeyForm.Text('n' as u32)
+        KeyCode.O => KeyForm.Text('o' as u32)
+        KeyCode.P => KeyForm.Text('p' as u32)
+        KeyCode.Q => KeyForm.Text('q' as u32)
+        KeyCode.R => KeyForm.Text('r' as u32)
+        KeyCode.S => KeyForm.Text('s' as u32)
+        KeyCode.T => KeyForm.Text('t' as u32)
+        KeyCode.U => KeyForm.Text('u' as u32)
+        KeyCode.V => KeyForm.Text('v' as u32)
+        KeyCode.W => KeyForm.Text('w' as u32)
+        KeyCode.X => KeyForm.Text('x' as u32)
+        KeyCode.Y => KeyForm.Text('y' as u32)
+        KeyCode.Z => KeyForm.Text('z' as u32)
+        KeyCode.Num0 => KeyForm.Text('0' as u32)
+        KeyCode.Num1 => KeyForm.Text('1' as u32)
+        KeyCode.Num2 => KeyForm.Text('2' as u32)
+        KeyCode.Num3 => KeyForm.Text('3' as u32)
+        KeyCode.Num4 => KeyForm.Text('4' as u32)
+        KeyCode.Num5 => KeyForm.Text('5' as u32)
+        KeyCode.Num6 => KeyForm.Text('6' as u32)
+        KeyCode.Num7 => KeyForm.Text('7' as u32)
+        KeyCode.Num8 => KeyForm.Text('8' as u32)
+        KeyCode.Num9 => KeyForm.Text('9' as u32)
+        KeyCode.Minus => KeyForm.Text('-' as u32)
+        KeyCode.Equals => KeyForm.Text('=' as u32)
+        KeyCode.BracketLeft => KeyForm.Text('[' as u32)
+        KeyCode.BracketRight => KeyForm.Text(']' as u32)
+        KeyCode.Backslash => KeyForm.Text('\\' as u32)
+        KeyCode.Semicolon => KeyForm.Text(';' as u32)
+        KeyCode.Quote => KeyForm.Text('\'' as u32)
+        KeyCode.Grave => KeyForm.Text('`' as u32)
+        KeyCode.Comma => KeyForm.Text(',' as u32)
+        KeyCode.Period => KeyForm.Text('.' as u32)
+        KeyCode.Slash => KeyForm.Text('/' as u32)
+        KeyCode.Space => KeyForm.Text(' ' as u32)
+        KeyCode.Enter => KeyForm.Text(CODE_ENTER)
+        KeyCode.Tab => KeyForm.Text(CODE_TAB)
+        KeyCode.Backspace => KeyForm.Text(CODE_BACKSPACE)
+        KeyCode.Escape => KeyForm.Escape
+        KeyCode.Up => KeyForm.Letter('A')
+        KeyCode.Down => KeyForm.Letter('B')
+        KeyCode.Right => KeyForm.Letter('C')
+        KeyCode.Left => KeyForm.Letter('D')
+        KeyCode.Home => KeyForm.Letter('H')
+        KeyCode.End => KeyForm.Letter('F')
+        KeyCode.F1 => KeyForm.Letter('P')
+        KeyCode.F2 => KeyForm.Letter('Q')
+        KeyCode.F4 => KeyForm.Letter('S')
+        KeyCode.Insert => KeyForm.Tilde(2)
+        KeyCode.Delete => KeyForm.Tilde(3)
+        KeyCode.PageUp => KeyForm.Tilde(5)
+        KeyCode.PageDown => KeyForm.Tilde(6)
+        KeyCode.F3 => KeyForm.Tilde(13)
+        KeyCode.F5 => KeyForm.Tilde(15)
+        KeyCode.F6 => KeyForm.Tilde(17)
+        KeyCode.F7 => KeyForm.Tilde(18)
+        KeyCode.F8 => KeyForm.Tilde(19)
+        KeyCode.F9 => KeyForm.Tilde(20)
+        KeyCode.F10 => KeyForm.Tilde(21)
+        KeyCode.F11 => KeyForm.Tilde(23)
+        KeyCode.F12 => KeyForm.Tilde(24)
+        KeyCode.ShiftLeft => KeyForm.Modifier(CODE_LEFT_SHIFT)
+        KeyCode.CtrlLeft => KeyForm.Modifier(CODE_LEFT_CTRL)
+        KeyCode.AltLeft => KeyForm.Modifier(CODE_LEFT_ALT)
+        KeyCode.MetaLeft => KeyForm.Modifier(CODE_LEFT_SUPER)
+        KeyCode.ShiftRight => KeyForm.Modifier(CODE_RIGHT_SHIFT)
+        KeyCode.CtrlRight => KeyForm.Modifier(CODE_RIGHT_CTRL)
+        KeyCode.AltRight => KeyForm.Modifier(CODE_RIGHT_ALT)
+        KeyCode.MetaRight => KeyForm.Modifier(CODE_RIGHT_SUPER)
+        KeyCode.CapsLock => KeyForm.Modifier(CODE_CAPS_LOCK)
+        KeyCode.Unknown => KeyForm.Unnamed
+
+# The bytes `action` on `key` sends a program whose top kitty keyboard flags
+# are `flags`, with `mods` held after the event: a modifier key's own press
+# includes its bit, its release does not. Flags 0 is the legacy terminal:
+# key_bytes on a press or a repeat and nothing on a release. Otherwise a
+# key the flags do not report sends nothing (len 0).
+pub fn encode_key(key: KeyCode, mods: Modifiers, action: KeyTransition, flags: u32) -> KeyBytes
+    let release: bool = match action
+        KeyTransition.Release => true
+        _ => false
+    if flags == 0
+        return if release then kb_none() else key_bytes(key, mods)
+    let reports_events: bool = (flags & KEYS_REPORT_EVENTS) != 0
+    let all_keys: bool = (flags & KEYS_ALL_AS_ESCAPES) != 0
+    let disambiguate: bool = (flags & KEYS_DISAMBIGUATE) != 0
+    if release and not reports_events
+        return kb_none()
+    let event: u32 = if reports_events then event_number(action) else 1
+    let chord: bool = mods.ctrl or mods.alt
+    match key_form(key)
+        KeyForm.Text(code) =>
+            if all_keys or (disambiguate and chord)
+                return kb_kitty(code, mods, event)
+            if release then kb_none() else key_bytes(key, mods)
+        KeyForm.Escape =>
+            if all_keys or disambiguate
+                return kb_kitty(CODE_ESCAPE, mods, event)
+            if release then kb_none() else key_bytes(key, mods)
+        KeyForm.Letter(final) => kb_kitty_letter(final, mods, event)
+        KeyForm.Tilde(number) => kb_kitty_tilde(number, mods, event)
+        KeyForm.Modifier(code) =>
+            if all_keys then kb_kitty(code, mods, event) else kb_none()
+        KeyForm.Unnamed => kb_none()
+
+# The kitty event number: 1 for a press, which is written only when it
+# follows modifiers, 2 a repeat, 3 a release.
+fn event_number(action: KeyTransition) -> u32
+    match action
+        KeyTransition.Press => 1
+        KeyTransition.Repeat => EVENT_REPEAT
+        KeyTransition.Release => EVENT_RELEASE
+
+# 1 + shift 1 + alt 2 + ctrl 4 + super 8, the kitty modifier field.
+fn kitty_mods(mods: Modifiers) -> u32
+    var bits: u32 = 0
+    if mods.shift
+        bits = bits | 1
+    if mods.alt
+        bits = bits | 2
+    if mods.ctrl
+        bits = bits | 4
+    if mods.meta
+        bits = bits | 8
+    1 + bits
+
+# `;mods[:event]`, or nothing for a plain press.
+fn push_mods(k: @&KeyBytes, mods: Modifiers, event: u32)
+    let field: u32 = kitty_mods(mods)
+    if field == 1 and event == 1
+        return
+    k.push(';')
+    k.push_number(field)
+    if event != 1
+        k.push(':')
+        k.push_number(event)
+
+# `CSI code [; mods[:event]] u`.
+fn kb_kitty(code: u32, mods: Modifiers, event: u32) -> KeyBytes
+    var k: KeyBytes = kb_csi_start()
+    k.push_number(code)
+    push_mods(@&k, mods, event)
+    k.push('u')
+    k
+
+# `CSI final` for a plain press, else `CSI 1 ; mods[:event] final`.
+fn kb_kitty_letter(final: u8, mods: Modifiers, event: u32) -> KeyBytes
+    var k: KeyBytes = kb_csi_start()
+    if kitty_mods(mods) != 1 or event != 1
+        k.push('1')
+        push_mods(@&k, mods, event)
+    k.push(final)
+    k
+
+# `CSI number [; mods[:event]] ~`.
+fn kb_kitty_tilde(number: u32, mods: Modifiers, event: u32) -> KeyBytes
+    var k: KeyBytes = kb_csi_start()
+    k.push_number(number)
+    push_mods(@&k, mods, event)
+    k.push('~')
+    k
 
 # Prism's key for an evdev code, or None for a key the session does not
 # name. Modifier keys are included: the router tracks them.

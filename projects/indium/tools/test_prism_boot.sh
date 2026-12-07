@@ -40,7 +40,10 @@
 # the terminal: the session types the keyboard into its pty while it holds
 # the frame, Enter picks NEW GAME, frames advance, and Ctrl-C returns to a
 # prompt no DOOM key reached (AGAST #5661); held forward walks 35 tics a
-# second of clock, not one tic a frame (AGAST #5818). Another boot runs `-- mode=prismd`:
+# second of clock, not one tic a frame (AGAST #5818), and Up held with one
+# key-down and one key-up walks the whole hold: the pane reports the
+# release, so there is no keyboard-repeat gap (AGAST #5964). Another boot
+# runs `-- mode=prismd`:
 # init starts /bin/prismd and /bin/prism_client, the client creates a surface
 # on a buffer prismd grants, prismd composites it and logs a frame time, the
 # client disconnects, and init's exit powers the machine off. Its transcript

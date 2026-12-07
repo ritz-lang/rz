@@ -122,8 +122,8 @@ fn test_tilde_keys() -> i32
     assert decodes_to("\e[24~", Key.F(12))
     assert decodes_to("\e[3;5~", Key.Delete)
     assert decodes_to("\e[99~", Key.Unknown)
-    # A private sequence (bracketed paste's end marker is one) is no key.
-    assert decodes_to("\e[?1u", Key.Unknown)
+    # A private sequence is no key.
+    assert decodes_to("\e[>1u", Key.Unknown)
     0
 
 [[test]]
@@ -192,6 +192,162 @@ fn test_flush_ends_a_lone_escape() -> i32
     assert dec.feed('[').is_none()
     assert opt_is(dec.flush(), Key.Unknown)
     assert dec.flush().is_none()
+    0
+
+# ============================================================================
+# Key events: the kitty keyboard protocol's CSI u reports
+# ============================================================================
+
+# The one event `bytes` decodes to, fed in one pass. Fails the calling test
+# when it is not exactly one event.
+[[test_helper]]
+fn event_of(bytes: StrView) -> KeyReport
+    var dec: KeyDecoder = key_decoder()
+    var events: Vec<KeyReport> = vec_new<KeyReport>()
+    for b in bytes
+        match dec.feed_event(b)
+            Some(e) => events.push(e)
+            None => pass
+        match dec.take_held_event()
+            Some(e) => events.push(e)
+            None => pass
+    assert events.len() == 1, "one event"
+    assert not dec.pending(), "the sequence is complete"
+    events.get(0)
+
+[[test_helper]]
+fn assert_event(got: KeyReport, key: Key, action: KeyTransition)
+    assert got.key.eq(key), "the key"
+    assert got.action == action, "the action"
+
+[[test]]
+fn test_csi_u_names_keys_by_codepoint() -> i32
+    assert decodes_to("\e[97u", Key.Char('a'))
+    assert decodes_to("\e[97;2u", Key.Char('A'))
+    assert decodes_to("\e[49u", Key.Char('1'))
+    assert decodes_to("\e[32u", Key.Char(' '))
+    assert decodes_to("\e[233u", Key.Char(0xE9))
+    assert decodes_to("\e[13u", Key.Enter)
+    assert decodes_to("\e[9u", Key.Tab)
+    assert decodes_to("\e[127u", Key.Backspace)
+    assert decodes_to("\e[27u", Key.Escape)
+    # Ctrl and a letter is the control key a legacy byte would name.
+    assert decodes_to("\e[99;5u", Key.Ctrl('c'))
+    0
+
+[[test]]
+fn test_csi_u_names_the_modifier_keys() -> i32
+    assert decodes_to("\e[57441u", Key.Mod(Modifier.Shift))
+    assert decodes_to("\e[57447u", Key.Mod(Modifier.Shift))
+    assert decodes_to("\e[57442u", Key.Mod(Modifier.Ctrl))
+    assert decodes_to("\e[57448u", Key.Mod(Modifier.Ctrl))
+    assert decodes_to("\e[57443u", Key.Mod(Modifier.Alt))
+    assert decodes_to("\e[57449u", Key.Mod(Modifier.Alt))
+    assert decodes_to("\e[57444u", Key.Mod(Modifier.Logo))
+    assert decodes_to("\e[57450u", Key.Mod(Modifier.Logo))
+    0
+
+[[test]]
+fn test_csi_u_refuses_codes_that_are_no_key() -> i32
+    assert decodes_to("\e[57399u", Key.Unknown)        # a keypad key
+    assert decodes_to("\e[55296u", Key.Unknown)        # a UTF-16 surrogate
+    assert decodes_to("\e[1114112u", Key.Unknown)      # past U+10FFFF
+    assert decodes_to("\e[99999999999999999999u", Key.Unknown)
+    assert decodes_to("\e[u", Key.Unknown)
+    assert decodes_to("\e[7u", Key.Unknown)            # a control code
+    0
+
+[[test]]
+fn test_key_events_carry_press_repeat_and_release() -> i32
+    assert_event(event_of("\e[A"), Key.Up, KeyTransition.Press)
+    assert_event(event_of("\e[1;1:2A"), Key.Up, KeyTransition.Repeat)
+    assert_event(event_of("\e[1;1:3A"), Key.Up, KeyTransition.Release)
+    assert_event(event_of("\e[1;1:1C"), Key.Right, KeyTransition.Press)
+    assert_event(event_of("\e[97;1:3u"), Key.Char('a'), KeyTransition.Release)
+    assert_event(event_of("\e[57441;2:2u"), Key.Mod(Modifier.Shift), KeyTransition.Repeat)
+    assert_event(event_of("\e[3;1:3~"), Key.Delete, KeyTransition.Release)
+    # An event type the protocol does not define is a press.
+    assert_event(event_of("\e[1;1:9A"), Key.Up, KeyTransition.Press)
+    0
+
+[[test]]
+fn test_key_events_carry_the_modifiers() -> i32
+    let plain: KeyReport = event_of("\e[1;1A")
+    assert not plain.mods.any()
+    let ctrl_up: KeyReport = event_of("\e[1;5A")
+    assert ctrl_up.mods.ctrl
+    assert not ctrl_up.mods.shift
+    let all: KeyReport = event_of("\e[97;16:3u")
+    assert all.mods.shift and all.mods.alt and all.mods.ctrl and all.mods.logo
+    assert all.action == KeyTransition.Release
+    # The lock bits (caps 64, num 128) are not modifiers a key is chorded with.
+    let locked: KeyReport = event_of("\e[97;193u")
+    assert not locked.mods.any()
+    assert locked.key.eq(Key.Char('a'))
+    0
+
+[[test]]
+fn test_legacy_bytes_are_presses_with_no_modifiers() -> i32
+    assert_event(event_of("a"), Key.Char('a'), KeyTransition.Press)
+    assert_event(event_of("\x03"), Key.Ctrl('c'), KeyTransition.Press)
+    assert_event(event_of("\e[5~"), Key.PageUp, KeyTransition.Press)
+    assert not event_of("\eOA").mods.any()
+    0
+
+# A caller that reads keys, not events, types on a press and a repeat and
+# never on a release.
+[[test]]
+fn test_feed_drops_releases() -> i32
+    let keys: Vec<Key> = keys_of("\e[A\e[1;1:2A\e[1;1:3A\e[97;1:3ub")
+    assert keys.len() == 3
+    assert keys.get(0).eq(Key.Up)
+    assert keys.get(1).eq(Key.Up)
+    assert keys.get(2).eq(Key.Char('b'))
+    0
+
+[[test]]
+fn test_a_split_csi_u_completes_on_its_last_byte() -> i32
+    var dec: KeyDecoder = key_decoder()
+    let bytes: StrView = "\e[57441;2:3u"
+    for i in 0..(bytes.len - 1)
+        assert dec.feed_event(bytes.get(i)).is_none()
+    match dec.feed_event(bytes.get(bytes.len - 1))
+        Some(e) => assert_event(e, Key.Mod(Modifier.Shift), KeyTransition.Release)
+        None =>
+            assert false, "the last byte completes the release"
+    0
+
+# The terminal's answer to `ESC [ ? u` is the flags it reports keys with:
+# no key, and the decoder keeps the last one.
+[[test]]
+fn test_decoder_records_the_terminals_key_flags() -> i32
+    var dec: KeyDecoder = key_decoder()
+    assert dec.key_flags().is_none(), "no answer yet"
+    for b in "\e[?11u"
+        assert dec.feed_event(b).is_none()
+    assert dec.key_flags().unwrap_or(99) == 11
+    let keys: Vec<Key> = keys_of("\e[?0ua")
+    assert keys.len() == 1
+    assert keys.get(0).eq(Key.Char('a'))
+    for b in "\e[?0u"
+        assert dec.feed_event(b).is_none()
+    assert dec.key_flags().unwrap_or(99) == 0
+    0
+
+# An Escape followed by a key is two presses: the second is held.
+[[test]]
+fn test_take_held_event_is_the_second_press() -> i32
+    var dec: KeyDecoder = key_decoder()
+    assert dec.feed_event('\e').is_none()
+    match dec.feed_event('x')
+        Some(e) => assert_event(e, Key.Escape, KeyTransition.Press)
+        None =>
+            assert false, "ESC x completes Escape"
+    match dec.take_held_event()
+        Some(e) => assert_event(e, Key.Char('x'), KeyTransition.Press)
+        None =>
+            assert false, "x is held"
+    assert dec.take_held_event().is_none()
     0
 
 # ============================================================================
@@ -464,6 +620,40 @@ fn test_screen_and_cursor_modes() -> i32
     out.show_cursor()
     out.leave_alt_screen()
     assert out.as_view().eq("\e[?1049h\e[?25l\e[2J\e[K\e[s\e[u\e[?25h\e[?1049l")
+    0
+
+[[test]]
+fn test_key_flags_push_pop_and_query() -> i32
+    var out: TermOut = term_out()
+    out.push_key_flags(KEYS_DISAMBIGUATE | KEYS_REPORT_EVENTS | KEYS_ALL_AS_ESCAPES)
+    out.query_key_flags()
+    out.pop_key_flags()
+    assert out.as_view().eq("\e[>11u\e[?u\e[<u")
+    0
+
+# The guard asks for the flags and which were taken, and pops them when it
+# is dropped.
+fn push_and_drop(fd: i32) -> bool
+    match term_push_key_flags(fd, KEYS_REPORT_EVENTS)
+        Ok(_) => true
+        Err(_) => false
+
+[[test]]
+fn test_pushed_key_flags_pop_when_dropped() -> i32
+    var p: Pipe = match pipe()
+        Ok(pp) => pp
+        Err(_) => return 1
+    assert push_and_drop(p.write.raw())
+    p.write.close()
+    var buf: [32]u8
+    let got: i64 = match p.read.read(@buf)
+        Ok(n) => n
+        Err(_) => -1
+    p.read.close()
+    let want: StrView = "\e[>2u\e[?u\e[<u"
+    assert got == want.len
+    for i in 0..want.len
+        assert buf[i] == want.get(i)
     0
 
 [[test]]

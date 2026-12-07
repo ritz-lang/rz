@@ -4,10 +4,13 @@
 # decode a record and carry it through the router, so Super+Space and
 # Alt+Tab are proved without a keyboard.
 
+import ritzlib.keyflags {
+    KEYS_ALL_AS_ESCAPES, KEYS_DISAMBIGUATE, KEYS_REPORT_EVENTS, KeyTransition,
+}
 import ritzlib.option { Option }
 import ritzlib.strview { StrView }
 import input.key_event {
-    InputEvent, KeyBytes, EV_KEY, KEY_RELEASE, KEY_PRESS, keycode, key_bytes,
+    InputEvent, KeyBytes, EV_KEY, KEY_RELEASE, KEY_PRESS, encode_key, keycode, key_bytes,
 }
 import input.router { InputRouter, HotkeyAction }
 import protocol.event { KeyCode, Modifiers }
@@ -47,6 +50,16 @@ fn maps_to(code: u16, want: KeyCode) -> bool
 # Whether the key sends exactly `want`.
 fn sends(key: KeyCode, mods: Modifiers, want: StrView) -> bool
     let bytes: KeyBytes = key_bytes(key, mods)
+    if bytes.len != want.len
+        return false
+    for i in 0..bytes.len
+        if bytes.bytes[i] != want.get(i)
+            return false
+    true
+
+# Whether the kitty encoder sends exactly `want` for `key` under `flags`.
+fn encodes(key: KeyCode, mods: Modifiers, action: KeyTransition, flags: u32, want: StrView) -> bool
+    let bytes: KeyBytes = encode_key(key, mods, action, flags)
     if bytes.len != want.len
         return false
     for i in 0..bytes.len
@@ -164,4 +177,124 @@ fn test_key_bytes_is_sequence_only_for_an_escape_sequence() -> i32
     assert not key_bytes(KeyCode.Enter, none).is_sequence(), "Enter"
     assert not key_bytes(KeyCode.C, none.with_ctrl()).is_sequence(), "Ctrl-C"
     assert not key_bytes(KeyCode.ShiftLeft, none).is_sequence(), "a modifier sends nothing"
+    0
+
+# ============================================================================
+# The kitty keyboard protocol
+# ============================================================================
+
+const EVENTS: u32 = KEYS_REPORT_EVENTS
+const DOOM: u32 = KEYS_DISAMBIGUATE | KEYS_REPORT_EVENTS | KEYS_ALL_AS_ESCAPES
+
+[[test]]
+fn test_encode_key_without_flags_is_the_legacy_press() -> i32
+    let none: Modifiers = Modifiers.none()
+    assert encodes(KeyCode.Up, none, KeyTransition.Press, 0, "\e[A"), "up"
+    assert encodes(KeyCode.Up, none, KeyTransition.Repeat, 0, "\e[A"), "a repeat types again"
+    assert encodes(KeyCode.A, none.with_shift(), KeyTransition.Press, 0, "A"), "shift a"
+    assert encodes(KeyCode.C, none.with_ctrl(), KeyTransition.Press, 0, "\x03"), "ctrl c"
+    assert encodes(KeyCode.Escape, none, KeyTransition.Press, 0, "\e"), "escape"
+    assert encodes(KeyCode.PageUp, none.with_shift(), KeyTransition.Press, 0, "\e[5;2~"), "pgup"
+    assert encodes(KeyCode.ShiftLeft, none.with_shift(), KeyTransition.Press, 0, ""), "shift"
+    assert encodes(KeyCode.F1, none, KeyTransition.Press, 0, ""), "an F-key"
+    0
+
+[[test]]
+fn test_encode_key_without_flags_sends_no_release() -> i32
+    let none: Modifiers = Modifiers.none()
+    assert encodes(KeyCode.Up, none, KeyTransition.Release, 0, ""), "up"
+    assert encodes(KeyCode.A, none, KeyTransition.Release, 0, ""), "a"
+    0
+
+[[test]]
+fn test_encode_key_reports_arrow_events_in_letter_form() -> i32
+    let none: Modifiers = Modifiers.none()
+    assert encodes(KeyCode.Up, none, KeyTransition.Press, EVENTS, "\e[A"), "a press is bare"
+    assert encodes(KeyCode.Up, none, KeyTransition.Repeat, EVENTS, "\e[1;1:2A"), "a repeat"
+    assert encodes(KeyCode.Up, none, KeyTransition.Release, EVENTS, "\e[1;1:3A"), "a release"
+    assert encodes(KeyCode.Left, none.with_shift(), KeyTransition.Press, EVENTS, "\e[1;2D"), "shift"
+    assert encodes(KeyCode.End, none.with_ctrl(), KeyTransition.Release, EVENTS, "\e[1;5:3F"), "end"
+    0
+
+[[test]]
+fn test_encode_key_reports_tilde_and_function_keys() -> i32
+    let none: Modifiers = Modifiers.none()
+    assert encodes(KeyCode.Delete, none, KeyTransition.Press, DOOM, "\e[3~"), "delete"
+    assert encodes(KeyCode.PageDown, none, KeyTransition.Release, DOOM, "\e[6;1:3~"), "pgdn up"
+    assert encodes(KeyCode.F1, none, KeyTransition.Press, DOOM, "\e[P"), "F1"
+    assert encodes(KeyCode.F4, none.with_alt(), KeyTransition.Press, DOOM, "\e[1;3S"), "alt F4"
+    assert encodes(KeyCode.F3, none, KeyTransition.Press, DOOM, "\e[13~"), "F3"
+    assert encodes(KeyCode.F12, none, KeyTransition.Repeat, DOOM, "\e[24;1:2~"), "F12"
+    0
+
+[[test]]
+fn test_encode_key_with_all_keys_sends_text_keys_as_codes() -> i32
+    let none: Modifiers = Modifiers.none()
+    assert encodes(KeyCode.A, none, KeyTransition.Press, DOOM, "\e[97u"), "a press"
+    assert encodes(KeyCode.A, none, KeyTransition.Release, DOOM, "\e[97;1:3u"), "a release"
+    assert encodes(KeyCode.A, none.with_shift(), KeyTransition.Press, DOOM, "\e[97;2u"), "unshifted"
+    assert encodes(KeyCode.Num1, none, KeyTransition.Repeat, DOOM, "\e[49;1:2u"), "a digit"
+    assert encodes(KeyCode.Comma, none, KeyTransition.Press, DOOM, "\e[44u"), "a comma"
+    assert encodes(KeyCode.Space, none, KeyTransition.Press, DOOM, "\e[32u"), "space"
+    assert encodes(KeyCode.Enter, none, KeyTransition.Press, DOOM, "\e[13u"), "enter"
+    assert encodes(KeyCode.Tab, none, KeyTransition.Press, DOOM, "\e[9u"), "tab"
+    assert encodes(KeyCode.Backspace, none, KeyTransition.Release, DOOM, "\e[127;1:3u"), "bs"
+    0
+
+[[test]]
+fn test_encode_key_with_all_keys_reports_the_modifier_keys() -> i32
+    let shift: Modifiers = Modifiers.none().with_shift()
+    let none: Modifiers = Modifiers.none()
+    let press: KeyTransition = KeyTransition.Press
+    assert encodes(KeyCode.ShiftLeft, shift, press, DOOM, "\e[57441;2u"), "its own bit"
+    assert encodes(KeyCode.ShiftLeft, none, KeyTransition.Release, DOOM, "\e[57441;1:3u"), "release"
+    let ctrl: Modifiers = Modifiers.none().with_ctrl()
+    assert encodes(KeyCode.CtrlLeft, ctrl, KeyTransition.Press, DOOM, "\e[57442;5u"), "left ctrl"
+    let alt: Modifiers = Modifiers.none().with_alt()
+    assert encodes(KeyCode.AltLeft, alt, KeyTransition.Press, DOOM, "\e[57443;3u"), "left alt"
+    let meta: Modifiers = Modifiers.none().with_meta()
+    assert encodes(KeyCode.MetaLeft, meta, KeyTransition.Press, DOOM, "\e[57444;9u"), "left super"
+    assert encodes(KeyCode.ShiftRight, shift, KeyTransition.Press, DOOM, "\e[57447;2u"), "rshift"
+    assert encodes(KeyCode.CtrlRight, ctrl, KeyTransition.Press, DOOM, "\e[57448;5u"), "rctrl"
+    assert encodes(KeyCode.AltRight, alt, KeyTransition.Press, DOOM, "\e[57449;3u"), "ralt"
+    assert encodes(KeyCode.MetaRight, meta, KeyTransition.Press, DOOM, "\e[57450;9u"), "rsuper"
+    assert encodes(KeyCode.CapsLock, none, KeyTransition.Press, DOOM, "\e[57358u"), "caps lock"
+    let all: Modifiers = shift.with_ctrl().with_alt().with_meta()
+    let longest: StrView = "\e[57441;16:3u"
+    assert encodes(KeyCode.ShiftLeft, all, KeyTransition.Release, DOOM, longest), "the longest form"
+    0
+
+[[test]]
+fn test_encode_key_without_all_keys_leaves_modifier_keys_silent() -> i32
+    let shift: Modifiers = Modifiers.none().with_shift()
+    let flags: u32 = KEYS_DISAMBIGUATE | KEYS_REPORT_EVENTS
+    assert encodes(KeyCode.ShiftLeft, shift, KeyTransition.Press, flags, ""), "a press"
+    assert encodes(KeyCode.ShiftLeft, shift, KeyTransition.Release, flags, ""), "a release"
+    0
+
+[[test]]
+fn test_encode_key_disambiguates_escape_and_ctrl_and_alt_keys() -> i32
+    let none: Modifiers = Modifiers.none()
+    let flags: u32 = KEYS_DISAMBIGUATE
+    assert encodes(KeyCode.Escape, none, KeyTransition.Press, flags, "\e[27u"), "escape"
+    assert encodes(KeyCode.C, none.with_ctrl(), KeyTransition.Press, flags, "\e[99;5u"), "ctrl c"
+    assert encodes(KeyCode.X, none.with_alt(), KeyTransition.Press, flags, "\e[120;3u"), "alt x"
+    assert encodes(KeyCode.A, none, KeyTransition.Press, flags, "a"), "plain text stays text"
+    assert encodes(KeyCode.A, none.with_shift(), KeyTransition.Press, flags, "A"), "shifted text"
+    assert encodes(KeyCode.Enter, none, KeyTransition.Press, flags, "\r"), "enter stays legacy"
+    assert encodes(KeyCode.A, none, KeyTransition.Release, flags, ""), "no events without flag 2"
+    0
+
+[[test]]
+fn test_encode_key_reports_text_releases_only_with_all_keys() -> i32
+    let none: Modifiers = Modifiers.none()
+    assert encodes(KeyCode.A, none, KeyTransition.Press, EVENTS, "a"), "a press is text"
+    assert encodes(KeyCode.A, none, KeyTransition.Repeat, EVENTS, "a"), "a repeat is text"
+    assert encodes(KeyCode.A, none, KeyTransition.Release, EVENTS, ""), "a text key's release"
+    assert encodes(KeyCode.Enter, none, KeyTransition.Release, EVENTS, ""), "enter's release"
+    let up: KeyTransition = KeyTransition.Release
+    assert encodes(KeyCode.Escape, none, up, EVENTS, ""), "legacy escape's release"
+    let flags: u32 = KEYS_DISAMBIGUATE | KEYS_REPORT_EVENTS
+    assert encodes(KeyCode.Escape, none, KeyTransition.Release, flags, "\e[27;1:3u"), "escape"
+    assert encodes(KeyCode.Space, none, KeyTransition.Release, flags, ""), "space's release"
     0

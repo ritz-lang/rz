@@ -13,9 +13,13 @@
 # the rest retile; `exit` in the session's last pane logs out. Alt+` shows
 # the launcher over the tiles; while it is up it takes every key but a
 # chord, and what it launches runs in a new pane on the shown desktop.
+# Keys that reach a pane are encoded with the kitty keyboard flags its
+# program pushed (`input.key_event` encode_key): a program that asked for
+# them also gets repeats, releases and the modifier keys themselves.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
+import ritzlib.keyflags { KeyTransition }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
@@ -25,7 +29,7 @@ import ritzlib.strview { StrView }
 import api.display_protocol { DESKTOP_COUNT }
 import backend.scanout { RamFrame, Scanout, present_frame }
 import input.chords { ChordAction, Dispatch, GrabTable }
-import input.key_event { InputEvent, KeyBytes, KEY_REPEAT, key_bytes, keycode }
+import input.key_event { InputEvent, KeyBytes, KEY_BYTES_CAP, KEY_REPEAT, encode_key, keycode }
 import input.keyboard { KeyboardState, ScrollKey }
 import input.router { HotkeyAction, InputRouter }
 import launcher.executables { Executables, PATH_DIR }
@@ -60,6 +64,11 @@ struct Pane
     surface: SurfaceId      # the tiling's name for the pane
     rect: Rect
     shown: bool
+
+# A key whose press went to the pane `surface`, so its release goes there.
+struct HeldKey
+    key: KeyCode
+    surface: SurfaceId
 
 # What of the desktop's chrome (the wallpaper, the dots, the tiles and their
 # rims) the next paint must redraw, least to most.
@@ -96,6 +105,7 @@ pub struct Workspace
     wallpaper: Picture      # behind the tiles, covering the screen from its top left
     chrome: Chrome          # what of the chrome the next paint redraws
     back: RamFrame          # where a whole repaint is composed before it is shown
+    typed: Vec<HeldKey>     # keys held down whose press reached a pane
     dirty: bool
     logged_out: bool        # the last pane's shell exited: the user logged out
 
@@ -103,14 +113,34 @@ impl Workspace
     # A workspace whose first pane is `session`, with a shell started on it,
     # on `wallpaper`, a picture the size of the screen.
     pub fn single(session: Session, wallpaper: Picture, width: i64, height: i64) -> Workspace
-        let area: Rect = tile_rect(width, height)
-        var ws: Workspace = Workspace {
+        var ws: Workspace = Workspace.empty(wallpaper, width, height)
+        if ws.open_first(session)
+            let _started: bool = ws.start_terminal(0, None)
+        ws
+
+    # A workspace whose first pane is `session` showing `terminal`, a program
+    # already started, on `wallpaper`. The program's pty takes the pane's
+    # size at the first pump.
+    pub fn with_terminal(
+        session: Session, terminal: Terminal, wallpaper: Picture, width: i64, height: i64
+    ) -> Workspace
+        var ws: Workspace = Workspace.empty(wallpaper, width, height)
+        if ws.open_first(session)
+            ws.terminals.push(terminal)
+            ws.owners.push(0)
+            let p: @&Pane = @&*ws.panes.get_ptr(0)
+            p.terminal = 0
+        ws
+
+    # A workspace with no pane yet.
+    fn empty(wallpaper: Picture, width: i64, height: i64) -> Workspace
+        Workspace {
             width: width,
             height: height,
             panes: vec_new<Pane>(),
             terminals: vec_new<Terminal>(),
             owners: vec_new<i64>(),
-            tiling: Tiling.new(area),
+            tiling: Tiling.new(tile_rect(width, height)),
             grabs: GrabTable.default(),
             router: InputRouter.new(),
             # The session paints the launcher itself: it has no layer surface.
@@ -121,18 +151,22 @@ impl Workspace
             wallpaper: wallpaper,
             chrome: Chrome.Whole,
             back: RamFrame.new(width, height),
+            typed: vec_new<HeldKey>(),
             dirty: true,
             logged_out: false
         }
-        # A new tiling's desktop is empty, so it has room for this pane.
-        match ws.tiling.open()
+
+    # Open the first pane, for `session`. A new tiling's desktop is empty,
+    # so it has room for it; false if it had none.
+    fn open_first(self: @&Workspace, session: Session) -> bool
+        match self.tiling.open()
             Some(first) =>
-                ws.panes.push(Pane {
+                let area: Rect = tile_rect(self.width, self.height)
+                self.panes.push(Pane {
                     session: session, terminal: -1, surface: first, rect: area, shown: true
                 })
-                let _started: bool = ws.start_terminal(0, None)
-            None => pass
-        ws
+                true
+            None => false
 
     # The display is now `width` by `height`: the tiles are laid out on it
     # again, each pane's grid and shell take its new size, and the whole
@@ -190,8 +224,10 @@ impl Workspace
 
     # One key event from the input device. The grab table sees it first: a
     # chord drives the tiling and never reaches a pane. Otherwise the session's
-    # own hotkeys (Super+Space) are checked, and the rest is text for the
-    # focused pane. The device carries modifiers the console bytes drop.
+    # own hotkeys (Super+Space) are checked, and the rest is for the focused
+    # pane. A release goes to the pane its press went to, when that pane's
+    # program asked for releases. The device carries modifiers the console
+    # bytes drop.
     pub fn key_event(self: @&Workspace, event: InputEvent)
         if not event.is_key()
             return
@@ -200,6 +236,7 @@ impl Workspace
             None => return
         if event.is_release()
             self.router.handle_key_up(key)
+            self.release_key(key)
             return
         let repeat: bool = event.value == KEY_REPEAT
         match self.grabs.press(key, self.router.current_modifiers(), repeat)
@@ -221,7 +258,7 @@ impl Workspace
                 # the key into the pane.
                 if not repeat
                     self.apply_hotkey(action)
-            None => self.type_key(key)
+            None => self.type_key(key, if repeat then KeyTransition.Repeat else KeyTransition.Press)
 
     # One key for the launcher while it is up. Its list follows the field's
     # text; a launch opens a pane for the command.
@@ -271,9 +308,10 @@ impl Workspace
         let kbd: @&KeyboardState = self.router.keyboard_state()
         let _down: KeyEvent = kbd.key_down(key)
 
-    # The bytes `key` types, into the focused pane's shell (a scroll key
-    # moves the viewport instead).
-    fn type_key(self: @&Workspace, key: KeyCode)
+    # A press or repeat of `key` for the focused pane's shell (a scroll key
+    # moves the viewport instead). The pane is remembered, so the key's
+    # release goes to it.
+    fn type_key(self: @&Workspace, key: KeyCode, action: KeyTransition)
         # Taken before the focus is looked up, so a scroll key pressed on an
         # empty desktop does not wait for the next key typed into a pane.
         let scroll: Option<ScrollKey> = self.router.take_scroll_request()
@@ -287,14 +325,52 @@ impl Workspace
                 self.dirty = true
                 return
             None => pass
-        let bytes: KeyBytes = key_bytes(key, self.router.current_modifiers())
+        if not self.is_typed(key)
+            self.typed.push(HeldKey { key: key, surface: p.surface })
+        self.send_key(i, key, action)
+
+    # The release of `key`, to the pane its press went to. A key whose
+    # press was grabbed, scrolled or sent to the launcher was never typed.
+    fn release_key(self: @&Workspace, key: KeyCode)
+        for k in 0..self.typed.len()
+            let held: HeldKey = self.typed.get(k)
+            if held.key == key
+                let _gone: HeldKey = self.typed.remove(k)
+                match pane_of(self, held.surface)
+                    Some(i) => self.send_key(i, key, KeyTransition.Release)
+                    None => pass
+                return
+
+    # Whether a press of `key` already reached a pane and is not let go.
+    fn is_typed(self: @Workspace, key: KeyCode) -> bool
+        for k in 0..self.typed.len()
+            if self.typed.get(k).key == key
+                return true
+        false
+
+    # `action` on `key`, encoded for pane `i`'s program with the kitty
+    # keyboard flags it asked for, into its shell.
+    fn send_key(self: @&Workspace, i: i64, key: KeyCode, action: KeyTransition)
+        let p: @&Pane = @&*self.panes.get_ptr(i)
+        let flags: u32 = p.session.key_flags()
+        let bytes: KeyBytes = encode_key(key, self.router.current_modifiers(), action, flags)
         if bytes.len == 0
+            return
+        if flags != 0
+            # The program reads keys as the protocol's events: none of them
+            # is the session's to act on.
+            if not bytes.is_sequence()
+                p.session.scroll(ScrollKey.Bottom)
+            if p.terminal >= 0
+                let t: @Terminal = @*self.terminals.get_ptr(p.terminal)
+                let _sent: bool = t.write(Span { ptr: @bytes.bytes[0], len: bytes.len })
+            self.dirty = true
             return
         if p.terminal >= 0
             # The session reads the scroll sequences among the bytes (a
             # Shift+PgUp arrives as its tty escape sequence) and consumes the
             # compositor's Ctrl-T over a guest; the shell gets the rest.
-            var out: [8]u8
+            var out: [KEY_BYTES_CAP]u8
             var out_len: i64 = 0
             for k in 0..bytes.len
                 let b: u8 = bytes.bytes[k]

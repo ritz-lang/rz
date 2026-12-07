@@ -1,0 +1,123 @@
+# test_workspace_keys.ritz - the bytes a pane's program reads for each key
+# event, as `make prism` delivers them: evdev events into Workspace.key_event.
+#
+# The pane runs `cat -v` on a raw pty, so every byte the workspace writes
+# comes back as a visible line. A program that pushed kitty keyboard flags
+# reads presses, repeats and releases in the protocol's form; one that did
+# not reads the legacy bytes and no release.
+
+import ritzlib.input { InputEvent, EV_KEY, KEY_PRESS, KEY_RELEASE, KEY_REPEAT }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
+
+import backend.scanout { RamFrame }
+import session.desk { Session }
+import session.tile { tile_rect }
+import session.workspace { Workspace, workspace_paint }
+import term.terminal { Terminal, spawn }
+import types.picture { Picture }
+
+const W: i64 = 640
+const H: i64 = 400
+const WALLPAPER: u32 = 0x00203040
+const WAIT_MS: i64 = 5000
+const POLL_MS: i64 = 5
+
+# The evdev codes of the keys pressed.
+const KEY_A: u16 = 30
+const KEY_B: u16 = 48
+const KEY_SHIFT: u16 = 42
+const KEY_UP: u16 = 103
+const KEY_PAGE_UP: u16 = 104
+
+# Pane programs that echo what they read, `ESC` as `^[`, after `ready`. The
+# first pushes the kitty flags DOOM asks for (1|2|8) before it.
+const KITTY_CAT: StrView = "printf '\\033[>11u'; stty raw -echo; printf 'ready\\r\\n'; cat -v"
+const LEGACY_CAT: StrView = "stty raw -echo; printf 'ready\\r\\n'; cat -v"
+
+fn key(code: u16, value: i32) -> InputEvent
+    InputEvent { kind: EV_KEY, code: code, value: value }
+
+# A one-pane desktop whose pane runs `/bin/sh -c line`, painted once so the
+# pane has its grid, once the program has printed `ready`. None where this
+# host cannot open a pty (the test then skips).
+[[test_helper]]
+fn desktop_running(line: StrView) -> Option<Workspace>
+    let argv: [3]StrView = ["sh", "-c", line]
+    let terminal: Terminal = match spawn("/bin/sh", @argv, 40, 10)
+        Ok(t) => t
+        Err(_) => return None
+    let wallpaper: Picture = Picture.solid(W, H, WALLPAPER)
+    let session: Session = Session.pane(tile_rect(W, H))
+    var ws: Workspace = Workspace.with_terminal(session, terminal, wallpaper, W, H)
+    var frame = RamFrame.new(W, H)
+    workspace_paint(@&ws, @&frame)
+    assert wait_for_line(@&ws, "ready"), "the pane's program starts"
+    Some(ws)
+
+# Pump the pane's program until the focused pane shows `want` on some row,
+# or the deadline passes.
+fn wait_for_line(ws: @&Workspace, want: StrView) -> bool
+    let deadline: i64 = now_millis() + WAIT_MS
+    while now_millis() < deadline
+        let _changed: bool = ws.pump()
+        match ws.focused_session()
+            Some(s) =>
+                if s.shows_line(want)
+                    return true
+            None => return false
+        sleep_ms(POLL_MS)
+    false
+
+[[test]]
+fn test_a_pane_that_pushed_kitty_flags_reads_press_and_release() -> i32
+    var ws: Workspace = match desktop_running(KITTY_CAT)
+        Some(w) => w
+        None => return 0
+    ws.key_event(key(KEY_UP, KEY_PRESS))
+    ws.key_event(key(KEY_UP, KEY_REPEAT))
+    ws.key_event(key(KEY_UP, KEY_RELEASE))
+    assert wait_for_line(@&ws, "^[[A^[[1;1:2A^[[1;1:3A"), "Up's press, repeat and release"
+    0
+
+[[test]]
+fn test_a_pane_that_pushed_kitty_flags_reads_text_keys_as_codes() -> i32
+    var ws: Workspace = match desktop_running(KITTY_CAT)
+        Some(w) => w
+        None => return 0
+    ws.key_event(key(KEY_SHIFT, KEY_PRESS))
+    ws.key_event(key(KEY_A, KEY_PRESS))
+    ws.key_event(key(KEY_A, KEY_RELEASE))
+    ws.key_event(key(KEY_SHIFT, KEY_RELEASE))
+    let want: StrView = "^[[57441;2u^[[97;2u^[[97;2:3u^[[57441;1:3u"
+    assert wait_for_line(@&ws, want), "shift and a, each pressed and let go"
+    0
+
+[[test]]
+fn test_the_release_of_a_key_the_terminal_kept_is_not_sent() -> i32
+    var ws: Workspace = match desktop_running(KITTY_CAT)
+        Some(w) => w
+        None => return 0
+    # Shift+PgUp scrolls the pane: the program sees Shift, not PgUp.
+    ws.key_event(key(KEY_SHIFT, KEY_PRESS))
+    ws.key_event(key(KEY_PAGE_UP, KEY_PRESS))
+    ws.key_event(key(KEY_PAGE_UP, KEY_RELEASE))
+    ws.key_event(key(KEY_SHIFT, KEY_RELEASE))
+    assert wait_for_line(@&ws, "^[[57441;2u^[[57441;1:3u"), "only shift's events"
+    0
+
+[[test]]
+fn test_a_legacy_pane_reads_no_release() -> i32
+    var ws: Workspace = match desktop_running(LEGACY_CAT)
+        Some(w) => w
+        None => return 0
+    ws.key_event(key(KEY_A, KEY_PRESS))
+    ws.key_event(key(KEY_A, KEY_RELEASE))
+    ws.key_event(key(KEY_UP, KEY_PRESS))
+    ws.key_event(key(KEY_UP, KEY_RELEASE))
+    ws.key_event(key(KEY_B, KEY_PRESS))
+    ws.key_event(key(KEY_B, KEY_RELEASE))
+    assert wait_for_line(@&ws, "a^[[Ab"), "the presses' bytes and nothing for a release"
+    0
