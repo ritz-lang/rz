@@ -5,9 +5,11 @@ builds, inside **lx**: a small Linux-compatible kernel written in Ritz that
 runs as a hardware-virtualized guest. The Harland kernel learns to run a VM.
 It never learns what Linux is.
 
-This replaces `POSIX_STRATEGY.md` (source compatibility only) and
-`SYSCALL_ABSTRACTION.md` (the draft syscall facade). Both are kept for
-history and marked superseded.
+This is lx's design. The strategy, the decisions and the AGAST map are in
+[`POSIX_STRATEGY.md`](POSIX_STRATEGY.md): native Ritz never uses POSIX,
+and lx is binary compatible and fully POSIX compliant (PX-D9, PX-D10).
+`SYSCALL_ABSTRACTION.md` (the draft syscall facade) is superseded and kept
+for history.
 
 ## 1. Decisions so far
 
@@ -120,7 +122,8 @@ boundary.
 
 **Out of scope:** graphical Linux apps (a Wayland bridge into Prism is its
 own epic), Linux kernel modules, `ptrace` of Linux processes by native
-tools, and full Linux compatibility. The bar is the list in L8.
+tools, and Linux-only interfaces beyond what L8's programs need. POSIX
+itself is not optional: L9 runs the Open POSIX Test Suite in full.
 
 ## 5. The native ABI and hosted Ritz
 
@@ -220,6 +223,7 @@ That's a large, real-world conformance suite we already have.
 | L6 | Sockets through netd: TCP, UDP, DNS. `wget` and `git clone` over HTTPS. | heavy | L2 |
 | L7 | Conformance: the hosted Ritz test suite under lx matches Linux; a chosen subset of the Linux Test Project | code | L4, L5 |
 | L8 | Milestone: `make`, `git`, Python and a C compiler from Alpine run under lx and build a real project | heavy | L4, L5, L6 |
+| L9 | Conformance goal: the Open POSIX Test Suite in full, plus the POSIX shell and utilities, with zero unexplained failures | heavy | L7 |
 
 The A and H tracks can start now and don't depend on the hypervisor.
 V0 can also start now.
