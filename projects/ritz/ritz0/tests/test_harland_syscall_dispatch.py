@@ -139,6 +139,8 @@ ABI = {
     # FbEpoch (212): how many times a process has mapped the frame, for a
     # session to tell that a client it ran took the frame (AGAST #5444).
     "FbEpoch": 212,
+    # IvshmemMap (213): map PCI 1af4:1110 BAR 2, the ivshmem-plain window.
+    "IvshmemMap": 213,
     # Getdents64 (217): Linux's number, ABI and linux_dirent64 records on an
     # O_DIRECTORY fd, so ritzlib.fs's DirIter is one code path (#4947).
     "Getdents64": 217,
@@ -226,7 +228,7 @@ DISPATCHED = {
     "Readdir", "Spawn", "SpawnArgs", "SpawnBg", "Wait", "ChannelCreate", "IpcSend",
     "IpcRecv", "IpcClose", "CapGrant", "CapRevoke", "CapDerive", "CapInfo",
     "CapCheck", "Mmap", "Munmap", "Getcwd", "Chdir", "InputPoll", "InputRead", "InputAxis",
-    "AcpiPoweroff", "FbInfo", "FbMap", "FbEpoch", "Lseek", "Mkdir", "TtyGetattr", "TtySetattr", "TtySetfg",
+    "AcpiPoweroff", "FbInfo", "FbMap", "FbEpoch", "IvshmemMap", "Lseek", "Mkdir", "TtyGetattr", "TtySetattr", "TtySetfg",
     "Sync", "Smp", "ShmMap", "DrvIrqWait", "DrvMmioMap", "DrvDmaAlloc", "DrvDmaFree", "NetInfo", "NetAddr", "NetAttach", "Poll",
     "ShmWait", "ShmNotify", "NetPublish", "NetPublishAsync", "DrvNotifyWait",
     "Stat", "Fstat", "SmpUser", "SmpUserLocal", "Getdents64",

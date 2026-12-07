@@ -1,0 +1,344 @@
+# Scene-4 camera: a look-at view of one object, moved by pointer drags.
+#
+# The right button rotates, the left button trucks and pedestals, matching
+# the panic-panda look-at component. Matrices are column-major, and the
+# projection is the Vulkan clip of a 45-degree perspective.
+
+import ritzlib.math.bits { sqrt }
+import ritzlib.math.trig { cos, sin, tan }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+const PI: f64 = 3.141592653589793
+const NEAR: f64 = 0.001
+const FAR: f64 = 1000.0
+const FOV_DEG: f64 = 45.0
+const MOD_ROTATE: f64 = 0.005
+const MOD_TRANSLATE: f64 = 0.005
+const MOD_ZOOM: f64 = 0.09
+const ZOOM_MIN: f64 = -7.0
+const ZOOM_MAX: f64 = -0.2
+const ROT_LIMIT_DEG: f64 = 89.99
+# gl-matrix column count.
+const COLS: i64 = 4
+
+# Left is bit 0, right is bit 1, middle is bit 2.
+pub const BUTTON_LEFT: u32 = 1
+pub const BUTTON_RIGHT: u32 = 2
+
+# A column-major 4x4 matrix.
+pub struct Mat4
+    e: [16]f32
+
+# A 3-vector kept in f64 so the drag math does not round early.
+pub struct Vec3
+    x: f64
+    y: f64
+    z: f64
+
+# One signed integer and the text after it.
+struct Parsed
+    value: i64
+    rest: StrView
+
+impl Mat4
+    # Sixteen zeros.
+    pub fn zero() -> Mat4
+        Mat4 { e: [0.0; 16] }
+
+    # The element at column-major index `i`.
+    pub fn at(self: @Mat4, i: i64) -> f32
+        self.e[i]
+
+impl Vec3
+    fn new(x: f64, y: f64, z: f64) -> Vec3
+        Vec3 { x: x, y: y, z: z }
+
+# The camera that `opening` starts from, and that pointer lines update.
+pub struct View
+    width: i64
+    height: i64
+    px: f64
+    py: f64
+    pz: f64
+    rx: f64
+    ry: f64
+    mouse_x: i64
+    mouse_y: i64
+    buttons: u32
+    mvp: Mat4
+    model: Mat4
+    normal: Mat4
+    eye_x: f64
+    eye_y: f64
+    eye_z: f64
+
+impl View
+    # A 45-degree view of the origin from (0, 0, -3.5), for a window of
+    # `width` by `height`.
+    pub fn opening(width: i64, height: i64) -> View
+        var view: View = View {
+            width: width,
+            height: height,
+            px: 0.0,
+            py: 0.0,
+            pz: -3.5,
+            rx: 0.0,
+            ry: 0.0,
+            mouse_x: 0,
+            mouse_y: 0,
+            buttons: 0,
+            mvp: Mat4.zero(),
+            model: Mat4.zero(),
+            normal: Mat4.zero(),
+            eye_x: 0.0,
+            eye_y: 0.0,
+            eye_z: 0.0,
+        }
+        view.rebuild()
+        view
+
+    # The truck and pedestal, in the component's position vector.
+    pub fn position(self: @View) -> Vec3
+        Vec3.new(self.px, self.py, self.pz)
+
+    # The eye the look-at matrix was built from, after truck and pedestal.
+    pub fn eye(self: @View) -> Vec3
+        Vec3.new(self.eye_x, self.eye_y, self.eye_z)
+
+    # The window this view was built for.
+    pub fn width(self: @View) -> i64
+        self.width
+
+    # The window this view was built for.
+    pub fn height(self: @View) -> i64
+        self.height
+
+    # Column-major model-view-projection.
+    pub fn mvp(self: @View) -> Mat4
+        self.mvp
+
+    # Column-major model-view-projection element `i`.
+    pub fn mvp_at(self: @View, i: i64) -> f32
+        self.mvp.at(i)
+
+    # The model matrix, a +90 degree rotation about X.
+    pub fn model(self: @View) -> Mat4
+        self.model
+
+    # The normal matrix. This model's rotation is its own inverse transpose.
+    pub fn normal(self: @View) -> Mat4
+        self.normal
+
+    # One pointer sample. A button that was already down drags; a button
+    # that just went down only records where it went down.
+    pub fn apply_pointer(self: @&View, x: i64, y: i64, buttons: u32)
+        let was: u32 = self.buttons
+        if (buttons & BUTTON_RIGHT) != 0 and (was & BUTTON_RIGHT) != 0
+            self.rotate_to(x, y)
+        else if (buttons & BUTTON_LEFT) != 0 and (was & BUTTON_LEFT) != 0
+            self.translate_to(x, y)
+        else
+            self.mouse_x = x
+            self.mouse_y = y
+        self.buttons = buttons
+        self.rebuild()
+
+    # `P <x> <y> <buttons>`, the line the session writes. False when `line`
+    # is not that shape; the view is unchanged then.
+    pub fn apply_line(self: @&View, line: StrView) -> bool
+        let end: i64 = line.find_byte('\n')
+        let text: StrView = line.take(end)
+        if text.len < 2 or text.get(0) != 'P'
+            return false
+        let after_p: StrView = text.skip(1).trim_start_byte(' ')
+        let x: Parsed = match parse_i64_prefix(after_p)
+            Some(p) => p
+            None => return false
+        let after_x: StrView = x.rest.trim_start_byte(' ')
+        let y: Parsed = match parse_i64_prefix(after_x)
+            Some(p) => p
+            None => return false
+        let after_y: StrView = y.rest.trim_start_byte(' ')
+        let buttons: Parsed = match parse_i64_prefix(after_y)
+            Some(p) => p
+            None => return false
+        if buttons.value < 0
+            return false
+        self.apply_pointer(x.value, y.value, buttons.value as u32)
+        true
+
+    # One wheel notch. Positive `notches` pulls the eye in, toward the zoom
+    # bound closer to the origin.
+    pub fn apply_wheel(self: @&View, notches: i64)
+        var z: f64 = self.pz + (notches as f64) * MOD_ZOOM
+        if z < ZOOM_MIN
+            z = ZOOM_MIN
+        if z > ZOOM_MAX
+            z = ZOOM_MAX
+        self.pz = z
+        self.rebuild()
+
+    fn rotate_to(self: @&View, x1: i64, y1: i64)
+        let limit: f64 = ROT_LIMIT_DEG * PI / 180.0
+        self.rx = self.rx + ((self.mouse_x - x1) as f64) * MOD_ROTATE
+        var ry: f64 = self.ry + ((self.mouse_y - y1) as f64) * MOD_ROTATE
+        if ry < 0.0 - limit
+            ry = 0.0 - limit
+        if ry > limit
+            ry = limit
+        self.ry = ry
+        self.mouse_x = x1
+        self.mouse_y = y1
+
+    fn translate_to(self: @&View, x1: i64, y1: i64)
+        self.px = self.px + ((self.mouse_x - x1) as f64) * MOD_TRANSLATE
+        self.py = self.py - ((self.mouse_y - y1) as f64) * MOD_TRANSLATE
+        self.mouse_x = x1
+        self.mouse_y = y1
+
+    fn rebuild(self: @&View)
+        let model: Mat4 = rot_x(90.0 * PI / 180.0)
+        let looked: Look = look(self.px, self.py, self.pz, self.rx, self.ry)
+        let projection: Mat4 = mul(@clip_matrix(), @perspective(FOV_DEG * PI / 180.0, aspect(self.width, self.height), NEAR, FAR))
+        let model_view: Mat4 = mul(@looked.view, @model)
+        self.model = model
+        self.normal = model
+        self.mvp = mul(@projection, @model_view)
+        self.eye_x = looked.eye_x
+        self.eye_y = looked.eye_y
+        self.eye_z = looked.eye_z
+
+# The eye and the view matrix `look` built.
+struct Look
+    view: Mat4
+    eye_x: f64
+    eye_y: f64
+    eye_z: f64
+
+fn aspect(width: i64, height: i64) -> f64
+    if width <= 0 or height <= 0
+        return 1.0
+    (width as f64) / (height as f64)
+
+fn parse_i64_prefix(text: StrView) -> Option<Parsed>
+    var rest: StrView = text
+    var negative: bool = false
+    if rest.len > 0 and rest.get(0) == '-'
+        negative = true
+        rest = rest.skip(1)
+    let pair = rest.split_digits()
+    if pair.before.len == 0
+        return None
+    match pair.before.parse_i64()
+        Some(n) =>
+            let value: i64 = if negative then 0 - n else n
+            Some(Parsed { value: value, rest: pair.after })
+        None => None
+
+fn cross(a: Vec3, b: Vec3) -> Vec3
+    Vec3.new(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    )
+
+fn scale(a: Vec3, s: f64) -> Vec3
+    Vec3.new(a.x * s, a.y * s, a.z * s)
+
+fn add(a: Vec3, b: Vec3) -> Vec3
+    Vec3.new(a.x + b.x, a.y + b.y, a.z + b.z)
+
+fn length(a: Vec3) -> f64
+    sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+
+fn normalize(a: Vec3) -> Vec3
+    let n: f64 = length(a)
+    if n == 0.0
+        return Vec3.new(0.0, 0.0, 0.0)
+    scale(a, 1.0 / n)
+
+fn set_col(m: @&Mat4, col: i64, x: f64, y: f64, z: f64, w: f64)
+    let base: i64 = col * COLS
+    m.e[base] = x as f32
+    m.e[base + 1] = y as f32
+    m.e[base + 2] = z as f32
+    m.e[base + 3] = w as f32
+
+fn rot_x(rad: f64) -> Mat4
+    let s: f64 = sin(rad)
+    let c: f64 = cos(rad)
+    var m: Mat4 = Mat4.zero()
+    set_col(@&m, 0, 1.0, 0.0, 0.0, 0.0)
+    set_col(@&m, 1, 0.0, c, s, 0.0)
+    set_col(@&m, 2, 0.0, 0.0 - s, c, 0.0)
+    set_col(@&m, 3, 0.0, 0.0, 0.0, 1.0)
+    m
+
+fn perspective(fovy: f64, aspect_ratio: f64, near: f64, far: f64) -> Mat4
+    let f: f64 = 1.0 / tan(fovy / 2.0)
+    let nf: f64 = 1.0 / (near - far)
+    var m: Mat4 = Mat4.zero()
+    set_col(@&m, 0, f / aspect_ratio, 0.0, 0.0, 0.0)
+    set_col(@&m, 1, 0.0, f, 0.0, 0.0)
+    set_col(@&m, 2, 0.0, 0.0, (far + near) * nf, -1.0)
+    set_col(@&m, 3, 0.0, 0.0, (far * near * 2.0) * nf, 0.0)
+    m
+
+fn clip_matrix() -> Mat4
+    var m: Mat4 = Mat4.zero()
+    set_col(@&m, 0, 1.0, 0.0, 0.0, 0.0)
+    set_col(@&m, 1, 0.0, -1.0, 0.0, 0.0)
+    set_col(@&m, 2, 0.0, 0.0, 0.5, 0.0)
+    set_col(@&m, 3, 0.0, 0.0, 0.5, 1.0)
+    m
+
+fn look_at(eye: Vec3, center: Vec3, up: Vec3) -> Mat4
+    let z: Vec3 = normalize(Vec3.new(eye.x - center.x, eye.y - center.y, eye.z - center.z))
+    let x: Vec3 = normalize(cross(up, z))
+    let y: Vec3 = normalize(cross(z, x))
+    var m: Mat4 = Mat4.zero()
+    set_col(@&m, 0, x.x, y.x, z.x, 0.0)
+    set_col(@&m, 1, x.y, y.y, z.y, 0.0)
+    set_col(@&m, 2, x.z, y.z, z.z, 0.0)
+    set_col(
+        @&m, 3,
+        0.0 - (x.x * eye.x + x.y * eye.y + x.z * eye.z),
+        0.0 - (y.x * eye.x + y.y * eye.y + y.z * eye.z),
+        0.0 - (z.x * eye.x + z.y * eye.y + z.z * eye.z),
+        1.0,
+    )
+    m
+
+fn look(px: f64, py: f64, pz: f64, rx: f64, ry: f64) -> Look
+    var eye: Vec3 = Vec3.new(pz * sin(rx) * cos(ry), pz * sin(ry), pz * cos(rx) * cos(ry))
+    let center: Vec3 = Vec3.new(0.0, 0.0, 0.0)
+    let up: Vec3 = Vec3.new(0.0, 1.0, 0.0)
+    let n: Vec3 = normalize(Vec3.new(eye.x - center.x, eye.y - center.y, eye.z - center.z))
+    var u: Vec3 = normalize(cross(up, n))
+    var v: Vec3 = normalize(cross(n, u))
+    u = scale(u, px)
+    eye = add(eye, u)
+    let center_truck: Vec3 = add(center, u)
+    v = scale(v, py)
+    eye = add(eye, v)
+    let center_ped: Vec3 = add(center_truck, v)
+    Look { view: look_at(eye, center_ped, up), eye_x: eye.x, eye_y: eye.y, eye_z: eye.z }
+
+fn mul(a: @Mat4, b: @Mat4) -> Mat4
+    var out: Mat4 = Mat4.zero()
+    var col: i64 = 0
+    while col < COLS
+        var row: i64 = 0
+        while row < COLS
+            var sum: f32 = 0.0
+            var k: i64 = 0
+            while k < COLS
+                let av: f32 = a.e[k * COLS + row]
+                let bv: f32 = b.e[col * COLS + k]
+                sum = sum + av * bv
+                k = k + 1
+            out.e[col * COLS + row] = sum
+            row = row + 1
+        col = col + 1
+    out
