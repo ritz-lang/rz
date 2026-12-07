@@ -1,0 +1,129 @@
+# /bin/panda: the damaged-helmet window.
+#
+# Prints the private OSC the session answers with a centered third of the
+# screen, publishes the scene into the ivshmem window, and reads pointer
+# lines from the terminal that started it. The framebuffer is not mapped:
+# mapping it would take the session's frame.
+
+import boot_abi.portio { inb, outb }
+import coreutils.ps { ps_collect }
+import ritzlib.fd { Fd, fd_stdin }
+import ritzlib.io { prints }
+import ritzlib.os.pid { process_id }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_empty, span_from_ptr }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { syscall1, SYS_FB_INFO, SYS_IVSHMEM_MAP }
+
+import lib.scene { Scene, SceneError }
+import lib.window { Window, floating_window }
+
+const ASSETS: StrView = "/src/rz/projects/panic-panda/assets"
+const COM2_DATA: u16 = 0x2F8
+const COM2_LSR: u16 = 0x2FD
+const COM2_THRE: u8 = 0x20
+const LINE_MAX: i64 = 128
+
+# The firmware mode, the same 24 bytes fb_info writes.
+struct FbInfo
+    addr: u64
+    width: u32
+    height: u32
+    pitch: u32
+    bpp: u8
+    format: u8
+    pad: [2]u8
+
+struct MapRec
+    va: u64
+    size: u64
+
+pub fn main(args: Span<StrView>) -> i32
+    let _args: Span<StrView> = args
+    prints("\e]5465;panda\x07")
+    let pid: i32 = process_id()
+    var line: String = string_new()
+    format_into(@&line, "panda pid {pid}\n")
+    say(@&line)
+    let listing = ps_collect(span_empty<StrView>())
+    say_view(listing.out.as_view())
+    var info: FbInfo = FbInfo {
+        addr: 0, width: 0, height: 0, pitch: 0, bpp: 0, format: 0, pad: [0; 2],
+    }
+    if syscall1(SYS_FB_INFO, @info as i64) != 0 or info.width == 0 or info.height == 0
+        say_view("panda: no framebuffer\n")
+        return 1
+    let window: Window = floating_window(info.width as i64, info.height as i64)
+    var placed: String = string_new()
+    format_into(@&placed, "panda window {window.width}x{window.height} at {window.x},{window.y}\n")
+    say(@&placed)
+    var mapped: MapRec = MapRec { va: 0, size: 0 }
+    if syscall1(SYS_IVSHMEM_MAP, @mapped as i64) != 0 or mapped.va == 0 or mapped.size == 0
+        say_view("panda: no shared frame\n")
+        return 1
+    match Scene.open(ASSETS, window.width, window.height)
+        Ok(opened) =>
+            var scene: Scene = opened
+            serve(@&scene, mapped.va as *u8, mapped.size as i64)
+            0
+        Err(e) =>
+            say_view(scene_why(e))
+            1
+
+fn serve(scene: @&Scene, base: *u8, size: i64)
+    let dst: Span<u8> = span_from_ptr<u8>(base, size)
+    var seq: i64 = 1
+    if not scene.publish(dst, seq as u32)
+        say_view("panda: the request does not fit\n")
+        return
+    let input: Fd = fd_stdin()
+    var buf: [LINE_MAX]u8
+    var acc: [LINE_MAX]u8
+    var acc_len: i64 = 0
+    let chunk: Span<u8> = @buf
+    loop
+        let n: i64 = match input.read(chunk)
+            Ok(got) => got
+            Err(_) => return
+        if n == 0
+            return
+        var i: i64 = 0
+        while i < n
+            let b: u8 = buf[i]
+            i = i + 1
+            if acc_len < LINE_MAX
+                acc[acc_len] = b
+                acc_len = acc_len + 1
+            if b == '\n' or acc_len == LINE_MAX
+                let text: StrView = StrView { ptr: @acc[0], len: acc_len }
+                if scene.apply_line(text)
+                    com2_write(text)
+                    seq = seq + 1
+                    let _sent: bool = scene.publish(dst, seq as u32)
+                acc_len = 0
+
+fn scene_why(e: SceneError) -> StrView
+    match e
+        Io(_) => "panda: an asset did not open\n"
+        BadMesh => "panda: the helmet mesh is not the damaged helmet\n"
+        BadShader => "panda: a shader module is not SPIR-V\n"
+        BadTexture => "panda: a texture is not KTX\n"
+
+fn say(text: @String)
+    prints(text.as_view())
+    com2_write(text.as_view())
+
+fn say_view(text: StrView)
+    prints(text)
+    com2_write(text)
+
+# Bytes on COM2 while its transmitter is empty. The kernel owns the line's
+# setup; this only waits for THRE and writes.
+fn com2_write(text: StrView)
+    for b in text
+        var spins: i64 = 0
+        while (inb(COM2_LSR) & COM2_THRE) == 0 and spins < 100000
+            spins = spins + 1
+        if (inb(COM2_LSR) & COM2_THRE) != 0
+            let _wrote: i32 = outb(COM2_DATA, b)

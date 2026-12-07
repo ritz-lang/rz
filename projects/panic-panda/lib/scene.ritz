@@ -1,0 +1,184 @@
+# The default panic-panda scene: the damaged helmet, its two shaders, and
+# the camera uniforms those shaders read.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.math.trig { cos, sin }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.mesh { Mesh, first_index_in_range, parse_gltf }
+import lib.view { Mat4, Vec3, View }
+import lib.wire {
+    HEADER_BYTES, MAGIC, OFF_CAMERA, OFF_DEBUG, OFF_ENV_LOD, OFF_FACTORS, OFF_FLAGS, OFF_HEIGHT,
+    OFF_LIGHT, OFF_LIGHT_COLOR, OFF_MAGIC, OFF_MODEL, OFF_NORMAL, OFF_MVP, OFF_PIXEL, OFF_VERSION,
+    OFF_WIDTH, PIXEL_OFF, VERSION, publish_seq, store_f32, store_u32, store_vec4,
+}
+
+const PI: f64 = 3.141592653589793
+const LIGHT_ROT_DEG: f64 = -95.0
+const LIGHT_PITCH_DEG: f64 = 40.0
+const COLOR_FACTOR: f32 = 1.0
+const EMISSIVE_FACTOR: f32 = 1.0
+const EXPOSURE: f32 = 1.5
+const GAMMA: f32 = 2.2
+const KTX_ID0: u8 = 0xAB
+const KTX_ID1: u8 = 0x4B
+const KTX_ID2: u8 = 0x54
+const KTX_ID3: u8 = 0x58
+const KTX_MIPS_AT: i64 = 56
+
+# Why the scene's files could not be opened.
+pub enum SceneError
+    Io(Errno)
+    BadMesh
+    BadShader
+    BadTexture
+
+# The helmet scene for a window of `width` by `height`.
+pub struct Scene
+    view: View
+    mesh: Mesh
+    specular_mips: i64
+    light_x: f32
+    light_y: f32
+    light_z: f32
+
+impl Scene
+    # Load the helmet, both SPIR-V modules and the specular mip count from
+    # `root`, and build the opening view at `width` by `height`.
+    pub fn open(root: StrView, width: i64, height: i64) -> Result<Scene, SceneError>
+        let gltf: String = read_under(root, "models/DamagedHelmet.gltf")?
+        let mesh: Mesh = match parse_gltf(gltf.as_view())
+            Some(m) => m
+            None => return Err(SceneError.BadMesh)
+        let bin: String = read_under(root, "models/DamagedHelmet.bin")?
+        if not first_index_in_range(bin.as_view(), @mesh)
+            return Err(SceneError.BadMesh)
+        let vert: String = read_under(root, "shaders/pbr2.vert.spv")?
+        let frag: String = read_under(root, "shaders/pbr2.frag.spv")?
+        if not is_spirv(vert.as_view()) or not is_spirv(frag.as_view())
+            return Err(SceneError.BadShader)
+        let specular: String = read_under(root, "images/storm/specular_cubemap.ktx")?
+        let mips: i64 = match ktx_mips(specular.as_view())
+            Some(n) => n
+            None => return Err(SceneError.BadTexture)
+        let helmet: String = read_under(root, "images/damaged_helmet.ktx")?
+        if ktx_mips(helmet.as_view()).is_none()
+            return Err(SceneError.BadTexture)
+        let irr: String = read_under(root, "images/storm/irr_cubemap.ktx")?
+        if ktx_mips(irr.as_view()).is_none()
+            return Err(SceneError.BadTexture)
+        let light: Light = light_dir()
+        Ok(Scene {
+            view: View.opening(width, height),
+            mesh: mesh,
+            specular_mips: mips,
+            light_x: light.x,
+            light_y: light.y,
+            light_z: light.z,
+        })
+
+    # The mesh the glTF named.
+    pub fn mesh(self: @Scene) -> Mesh
+        self.mesh
+
+    # Specular environment mip levels, the shader's `envLod.y`.
+    pub fn specular_mips(self: @Scene) -> i64
+        self.specular_mips
+
+    # The view the pointer updates.
+    pub fn view(self: @Scene) -> View
+        self.view
+
+    # One pointer sample, in the window's own coordinates.
+    pub fn apply_pointer(self: @&Scene, x: i64, y: i64, buttons: u32)
+        self.view.apply_pointer(x, y, buttons)
+
+    # One `P x y buttons` line. False when it is not that shape.
+    pub fn apply_line(self: @&Scene, line: StrView) -> bool
+        self.view.apply_line(line)
+
+    # Write the request header, not yet published. The caller publishes
+    # `seq` after this returns.
+    pub fn write_header(self: @Scene, dst: Span<u8>) -> bool
+        if dst.len < HEADER_BYTES
+            return false
+        let base: *u8 = dst.ptr
+        store_u32(base, OFF_MAGIC, MAGIC)
+        store_u32(base, OFF_VERSION, VERSION)
+        store_u32(base, 8, 0)
+        store_u32(base, 12, 0)
+        store_u32(base, OFF_WIDTH, self.view.width() as u32)
+        store_u32(base, OFF_HEIGHT, self.view.height() as u32)
+        store_u32(base, OFF_FLAGS, 0)
+        store_u32(base, OFF_PIXEL, PIXEL_OFF)
+        store_mat4(base, OFF_MVP, self.view.mvp())
+        store_mat4(base, OFF_MODEL, self.view.model())
+        store_mat4(base, OFF_NORMAL, self.view.normal())
+        store_vec4(base, OFF_LIGHT, self.light_x, self.light_y, self.light_z, 0.0)
+        store_vec4(base, OFF_LIGHT_COLOR, 1.0, 1.0, 1.0, 0.0)
+        let eye: Vec3 = self.view.eye()
+        store_vec4(base, OFF_CAMERA, eye.x as f32, eye.y as f32, eye.z as f32, 0.0)
+        store_vec4(base, OFF_ENV_LOD, 0.0, self.specular_mips as f32, 0.0, 0.0)
+        store_vec4(base, OFF_FACTORS, COLOR_FACTOR, EMISSIVE_FACTOR, EXPOSURE, GAMMA)
+        store_u32(base, OFF_DEBUG, 0)
+        true
+
+    # Write the header and publish `seq`.
+    pub fn publish(self: @Scene, dst: Span<u8>, seq: u32) -> bool
+        if not self.write_header(dst)
+            return false
+        publish_seq(dst.ptr, seq)
+        true
+
+# A light direction.
+struct Light
+    x: f32
+    y: f32
+    z: f32
+
+fn store_mat4(base: *u8, off: i64, m: Mat4)
+    var i: i64 = 0
+    while i < 16
+        store_f32(base, off + i * 4, m.at(i))
+        i = i + 1
+
+fn light_dir() -> Light
+    let rot: f64 = LIGHT_ROT_DEG * PI / 180.0
+    let pitch: f64 = LIGHT_PITCH_DEG * PI / 180.0
+    Light {
+        x: (sin(rot) * cos(pitch)) as f32,
+        y: sin(pitch) as f32,
+        z: (cos(rot) * cos(pitch)) as f32,
+    }
+
+fn read_under(root: StrView, rel: StrView) -> Result<String, SceneError>
+    var path: String = string_new()
+    format_into(@&path, "{root}/{rel}")
+    match read_file(path.as_view())
+        Ok(text) => Ok(text)
+        Err(e) => Err(SceneError.Io(e))
+
+fn is_spirv(bytes: StrView) -> bool
+    bytes.len >= 4 and bytes.get(0) == 0x03 and bytes.get(1) == 0x02 and bytes.get(2) == 0x23 and bytes.get(3) == 0x07
+
+fn ktx_mips(bytes: StrView) -> Option<i64>
+    if bytes.len < KTX_MIPS_AT + 4
+        return None
+    if bytes.get(0) != KTX_ID0 or bytes.get(1) != KTX_ID1 or bytes.get(2) != KTX_ID2 or bytes.get(3) != KTX_ID3
+        return None
+    let mips: i64 = u32_at(bytes, KTX_MIPS_AT) as i64
+    if mips < 1
+        return None
+    Some(mips)
+
+fn u32_at(bytes: StrView, off: i64) -> u32
+    let b0: u32 = bytes.get(off) as u32
+    let b1: u32 = bytes.get(off + 1) as u32
+    let b2: u32 = bytes.get(off + 2) as u32
+    let b3: u32 = bytes.get(off + 3) as u32
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)

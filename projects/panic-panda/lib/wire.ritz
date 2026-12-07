@@ -1,0 +1,99 @@
+# The shared-memory request the guest publishes and the Vulkan renderer reads.
+#
+# Little-endian. The guest fills the body, then publishes `seq` with a
+# seq_cst store. The renderer writes pixels and the device name, then
+# stores `ack`. A reader uses the pixels only when `seq` is not zero and
+# equals `ack`.
+
+import ritzlib.math.bits { f32_to_bits }
+import ritzlib.span { Span }
+
+pub const MAGIC: u32 = 0x50414E44
+pub const VERSION: u32 = 1
+pub const HEADER_BYTES: i64 = 4096
+pub const PIXEL_OFF: u32 = 4096
+
+pub const OFF_MAGIC: i64 = 0
+pub const OFF_VERSION: i64 = 4
+pub const OFF_SEQ: i64 = 8
+pub const OFF_ACK: i64 = 12
+pub const OFF_WIDTH: i64 = 16
+pub const OFF_HEIGHT: i64 = 20
+pub const OFF_FLAGS: i64 = 24
+pub const OFF_PIXEL: i64 = 28
+pub const OFF_MVP: i64 = 32
+pub const OFF_MODEL: i64 = 96
+pub const OFF_NORMAL: i64 = 160
+pub const OFF_LIGHT: i64 = 224
+pub const OFF_LIGHT_COLOR: i64 = 240
+pub const OFF_CAMERA: i64 = 256
+pub const OFF_ENV_LOD: i64 = 272
+pub const OFF_FACTORS: i64 = 288
+pub const OFF_DEBUG: i64 = 304
+pub const OFF_NAME: i64 = 320
+
+# Four little-endian bytes at `off`.
+pub fn store_u32(base: *u8, off: i64, value: u32)
+    let p: *u8 = base + off
+    *p = (value & 0xFF) as u8
+    *(p + 1) = ((value >> 8) & 0xFF) as u8
+    *(p + 2) = ((value >> 16) & 0xFF) as u8
+    *(p + 3) = ((value >> 24) & 0xFF) as u8
+
+# `value`'s IEEE-754 bits, little-endian.
+pub fn store_f32(base: *u8, off: i64, value: f32)
+    store_u32(base, off, f32_to_bits(value))
+
+# Sixteen column-major floats.
+pub fn store_mat(base: *u8, off: i64, m: [f32])
+    var i: i64 = 0
+    while i < 16 and i < m.len
+        store_f32(base, off + i * 4, m[i])
+        i = i + 1
+
+# Four floats.
+pub fn store_vec4(base: *u8, off: i64, x: f32, y: f32, z: f32, w: f32)
+    store_f32(base, off, x)
+    store_f32(base, off + 4, y)
+    store_f32(base, off + 8, z)
+    store_f32(base, off + 12, w)
+
+# The little-endian u32 at `off` of `bytes`.
+pub fn load_u32(bytes: [u8], off: i64) -> u32
+    let b0: u32 = bytes[off] as u32
+    let b1: u32 = bytes[off + 1] as u32
+    let b2: u32 = bytes[off + 2] as u32
+    let b3: u32 = bytes[off + 3] as u32
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+# Publish `seq` after the body stores. The store is seq_cst, so a reader
+# that loads this word sees the body written before it.
+pub fn publish_seq(base: *u8, seq: u32)
+    atomic_store((base + OFF_SEQ) as *u32, seq)
+
+# True when `header` is a finished frame of exactly `width` by `height`.
+pub fn frame_ready(header: [u8], width: i64, height: i64) -> bool
+    if header.len < OFF_NAME
+        return false
+    if load_u32(header, OFF_MAGIC) != MAGIC
+        return false
+    if load_u32(header, OFF_VERSION) != VERSION
+        return false
+    let seq: u32 = load_u32(header, OFF_SEQ)
+    if seq == 0 or seq != load_u32(header, OFF_ACK)
+        return false
+    if load_u32(header, OFF_PIXEL) != PIXEL_OFF
+        return false
+    load_u32(header, OFF_WIDTH) == width as u32 and load_u32(header, OFF_HEIGHT) == height as u32
+
+# The pixel bytes of a ready frame, or an empty span when `bytes` is not one
+# of `width` by `height`.
+pub fn pixel_bytes(bytes: Span<u8>, width: i64, height: i64) -> Span<u8>
+    if bytes.len < HEADER_BYTES
+        return Span { ptr: bytes.ptr, len: 0 }
+    if not frame_ready(bytes, width, height)
+        return Span { ptr: bytes.ptr, len: 0 }
+    let need: i64 = (PIXEL_OFF as i64) + width * height * 4
+    if bytes.len < need
+        return Span { ptr: bytes.ptr, len: 0 }
+    Span { ptr: bytes.ptr + (PIXEL_OFF as i64), len: width * height * 4 }

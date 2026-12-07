@@ -15,16 +15,21 @@
 # chord, and what it launches runs in a new pane on the shown desktop.
 
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.input {
+    ABS_X, ABS_Y, AxisRange, PointerButton, PointerTracker, PointerUpdate,
+}
 import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Span }
-import ritzlib.string { String }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
 import api.display_protocol { DESKTOP_COUNT }
-import backend.scanout { RamFrame, Scanout, present_frame }
+import backend.scanout { RamFrame, Scanout, clamp_i64, present_frame }
+import input.axes { read_axis }
 import input.chords { ChordAction, Dispatch, GrabTable }
+import input.deliver { Box, Delivery, axis_pixel, deliver_at, format_pointer, is_pointer_event }
 import input.key_event { InputEvent, KeyBytes, KEY_REPEAT, key_bytes, keycode }
 import input.keyboard { KeyboardState, ScrollKey }
 import input.router { HotkeyAction, InputRouter }
@@ -35,6 +40,8 @@ import protocol.event { KeyCode, KeyEvent, Modifiers }
 import session.art { paint_backdrop }
 import session.chrome { paint_tile_at, paint_tile_rim, tile_rim_pixels }
 import session.desk { ACCENT, Session, session_paint_pane }
+import session.panda_frame { FrameWindow, frame_window, overlay_panda, paint_pointer }
+import session.panda_map { ShmMap, ivshmem_map }
 import session.launch { PaneLaunch, launch_items }
 import session.layout_osd { LayoutOsd, osd_paint }
 import term.terminal { Terminal, TerminalError, shell_start, terminal_start }
@@ -98,6 +105,18 @@ pub struct Workspace
     back: RamFrame          # where a whole repaint is composed before it is shown
     dirty: bool
     logged_out: bool        # the last pane's shell exited: the user logged out
+    pointer: PointerTracker
+    axis_x: AxisRange
+    axis_y: AxisRange
+    axes_known: bool
+    pointer_x: i64
+    pointer_y: i64
+    buttons: u32
+    grabbed: bool
+    pointer_seen: bool
+    panda_on: bool          # the shell asked for the panda window
+    shm: *u8                # the ivshmem window, null until mapped
+    shm_bytes: i64
 
 impl Workspace
     # A workspace whose first pane is `session`, with a shell started on it,
@@ -122,7 +141,19 @@ impl Workspace
             chrome: Chrome.Whole,
             back: RamFrame.new(width, height),
             dirty: true,
-            logged_out: false
+            logged_out: false,
+            pointer: PointerTracker.new(),
+            axis_x: AxisRange { min: 0, max: 0 },
+            axis_y: AxisRange { min: 0, max: 0 },
+            axes_known: false,
+            pointer_x: 0,
+            pointer_y: 0,
+            buttons: 0,
+            grabbed: false,
+            pointer_seen: false,
+            panda_on: false,
+            shm: 0 as *u8,
+            shm_bytes: 0,
         }
         # A new tiling's desktop is empty, so it has room for this pane.
         match ws.tiling.open()
@@ -333,6 +364,9 @@ impl Workspace
             let reply: String = p.session.take_reply()
             if not reply.is_empty()
                 let _sent: bool = t.write_str(reply.as_view())
+            if p.session.take_panda()
+                self.panda_on = true
+                changed = true
         if changed
             self.dirty = true
         changed
@@ -393,6 +427,69 @@ impl Workspace
             let p: @&Pane = @&*self.panes.get_ptr(i)
             p.session.invalidate()
         self.redraw(Chrome.Whole)
+
+    # Whether the panda window is up.
+    pub fn shows_panda(self: @Workspace) -> bool
+        self.panda_on
+
+    # One input record. Pointer records move the cursor and, once the panda
+    # window is up, write a `P` line to the focused pane. Anything else is
+    # ignored here; the caller still hands keys to key_event.
+    pub fn pointer_event(self: @&Workspace, event: InputEvent)
+        if not is_pointer_event(event)
+            return
+        self.ensure_axes()
+        match self.pointer.feed(event)
+            Some(update) => self.apply_update(update)
+            None => pass
+
+    fn ensure_axes(self: @&Workspace)
+        if self.axes_known
+            return
+        let x: AxisRange = read_axis(ABS_X)
+        let y: AxisRange = read_axis(ABS_Y)
+        self.axis_x = x
+        self.axis_y = y
+        if x.max > x.min and y.max > y.min
+            self.axes_known = true
+
+    fn apply_update(self: @&Workspace, update: PointerUpdate)
+        self.pointer_seen = true
+        match update
+            MovedTo(x, y) =>
+                self.pointer_x = axis_pixel(self.axis_x.min, self.axis_x.max, x, self.width as i32) as i64
+                self.pointer_y = axis_pixel(self.axis_y.min, self.axis_y.max, y, self.height as i32) as i64
+            MovedBy(dx, dy) =>
+                self.pointer_x = clamp_i64(self.pointer_x + dx as i64, 0, self.width - 1)
+                self.pointer_y = clamp_i64(self.pointer_y + dy as i64, 0, self.height - 1)
+            Pressed(button) => self.buttons = self.buttons | button_bit(button)
+            Released(button) => self.buttons = without_bit(self.buttons, button_bit(button))
+            Wheel(_) => pass
+        self.dirty = true
+        self.deliver_pointer()
+
+    fn deliver_pointer(self: @&Workspace)
+        if not self.panda_on
+            return
+        let window: FrameWindow = frame_window(self.width, self.height)
+        let box: Box = Box { x: window.x, y: window.y, width: window.width, height: window.height }
+        let where: Delivery = deliver_at(self.grabbed, self.buttons, self.pointer_x, self.pointer_y, @box)
+        self.grabbed = where.grabbed
+        if where.send
+            self.write_pointer(where.x, where.y, where.buttons)
+
+    fn write_pointer(self: @&Workspace, x: i64, y: i64, buttons: u32)
+        let terminal: i64 = match self.focused_pane()
+            Some(i) =>
+                let p: @Pane = @self.panes[i]
+                p.terminal
+            None => return
+        if terminal < 0
+            return
+        var text: String = string_new()
+        format_pointer(@&text, x, y, buttons)
+        let t: @Terminal = @*self.terminals.get_ptr(terminal)
+        let _ok: bool = t.write_str(text.as_view())
 
     # Whether any pane has a guest tile up, so the caller animates it.
     pub fn has_guest(self: @&Workspace) -> bool
@@ -585,8 +682,40 @@ pub fn workspace_paint<S: Scanout>(w: @&Workspace, out: @&S)
             paint_panes(w, out)
             print("prism: frame rims {wrote}px\n")
         Chrome.Clean => paint_panes(w, out)
+    paint_panda(w, out)
+    paint_cursor(w, out)
     w.chrome = Chrome.Clean
     w.dirty = false
+
+fn button_bit(button: PointerButton) -> u32
+    match button
+        Left => 1
+        Right => 2
+        Middle => 4
+
+fn without_bit(bits: u32, bit: u32) -> u32
+    if (bits & bit) == 0
+        return bits
+    bits - bit
+
+# The shared frame, over the desktop, when the client has published one.
+fn paint_panda<S: Scanout>(w: @&Workspace, out: @&S)
+    if not w.panda_on
+        return
+    if w.shm == 0 as *u8
+        let mapped: ShmMap = ivshmem_map()
+        w.shm = mapped.base
+        w.shm_bytes = mapped.bytes
+    if w.shm == 0 as *u8 or w.shm_bytes <= 0
+        return
+    let bytes: Span<u8> = span_from_ptr<u8>(w.shm, w.shm_bytes)
+    let _drew: bool = overlay_panda(out, w.width, w.height, bytes)
+
+fn paint_cursor<S: Scanout>(w: @&Workspace, out: @&S)
+    if not w.pointer_seen
+        return
+    let window: FrameWindow = frame_window(w.width, w.height)
+    paint_pointer(out, w.pointer_x, w.pointer_y, w.panda_on, @window)
 
 # Every pixel of the desktop into the back frame.
 fn paint_whole(w: @&Workspace)

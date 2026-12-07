@@ -24,7 +24,10 @@ import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
-import ritzlib.input { input_poll, InputPoll, InputEvent, EV_KEY, KEY_RELEASE, KEY_PRESS }
+import ritzlib.input {
+    input_poll, InputPoll, InputEvent, PointerButton, PointerTracker, PointerUpdate, AxisRange,
+    ABS_X, ABS_Y, EV_KEY, KEY_RELEASE,
+}
 import ritzlib.ipc { Message, Watch, recv }
 import ritzlib.option { Option }
 import ritzlib.os.pid { process_id }
@@ -42,6 +45,8 @@ import api.display_protocol {
 }
 import backend.gop { Gop }
 import backend.scanout { Scanout }
+import input.axes { read_axis }
+import input.deliver { Box, Delivery, axis_pixel, deliver_at, is_pointer_button }
 import prismd.damage_stage { DamageStage }
 import prismd.frame { open_frame }
 import prismd.handles { GrantError, Mode, parse_mode, read_granted }
@@ -71,14 +76,6 @@ const SEAT: StrView = "seat0"
 # release only).
 const KEY_REPEAT: i32 = 2
 
-# The record types and codes the pointer needs, from the device's evdev
-# encoding (ritzlib.input carries EV_KEY).
-const EV_REL: u16 = 2
-const EV_ABS: u16 = 3
-const REL_X: u16 = 0
-const REL_Y: u16 = 1
-const BTN_LEFT: u16 = 0x110
-
 # A surface the server holds: the client's id for it, its scene node, the
 # block it occupies on the screen, the buffer granted for it, and the shared
 # object that buffer's pixels live in. The scene's SurfaceView is a view of
@@ -88,6 +85,8 @@ struct HeldSurface
     node: u64
     x: i64
     y: i64
+    width: i64
+    height: i64
     buffer: u32                 # the buffer id CreateBuffer named
     shm: Shm
     attached: Option<u32>       # the serial of the last Attach, until Commit
@@ -105,6 +104,12 @@ struct Server
     mods: Modifiers
     pointer_x: i64
     pointer_y: i64
+    pointer: PointerTracker
+    axis_x: AxisRange
+    axis_y: AxisRange
+    buttons: u32
+    grab: Option<u64>           # the scene node a button press grabbed
+    pointer_seen: bool
     frame: u32
     next_buffer: u32
     next_serial: u32
@@ -138,6 +143,12 @@ impl Server
             mods: Modifiers.new(),
             pointer_x: width / 2,
             pointer_y: height / 2,
+            pointer: PointerTracker.new(),
+            axis_x: read_axis(ABS_X),
+            axis_y: read_axis(ABS_Y),
+            buttons: 0,
+            grab: None,
+            pointer_seen: false,
             frame: 0,
             next_buffer: 1,
             next_serial: 1,
@@ -366,7 +377,8 @@ impl Server
         self.next_buffer += 1
         let object_bytes: i64 = shm.size()
         self.held.push(HeldSurface {
-            id: c.surface, node: node, x: x, y: y, buffer: buffer, shm: shm, attached: None,
+            id: c.surface, node: node, x: x, y: y, width: width, height: height,
+            buffer: buffer, shm: shm, attached: None,
         })
         print("prismd: surface {c.surface} {width}x{height} role {role} stride {stride}\n")
         self.send(ServerMessage.CreateBuffer(CreateBuffer {
@@ -497,34 +509,68 @@ impl Server
                 InputPoll.NoDevice => break
 
     fn route_event(self: @&Server, event: InputEvent)
-        if event.kind == EV_KEY
-            if event.code == BTN_LEFT
-                if event.value == KEY_PRESS
-                    self.click()
-            else
-                self.send_key(event)
-        else if event.kind == EV_REL
-            if event.code == REL_X
-                self.pointer_x = self.pointer_x + event.value as i64
-            else if event.code == REL_Y
-                self.pointer_y = self.pointer_y + event.value as i64
-            self.clamp_pointer()
-            self.send_pointer(0)
-        else if event.kind == EV_ABS
-            if event.code == REL_X
-                self.pointer_x = event.value as i64
-            else if event.code == REL_Y
-                self.pointer_y = event.value as i64
-            self.clamp_pointer()
-            self.send_pointer(0)
-
-    # A press focuses the surface under the pointer and tells it where.
-    fn click(self: @&Server)
-        match self.scene.hit_test(self.pointer_x, self.pointer_y)
-            Some(node) =>
-                let _ = self.scene.set_focus(node)
-                self.send_pointer(1)
+        if event.kind == EV_KEY and not is_pointer_button(event.code)
+            self.send_key(event)
+            return
+        match self.pointer.feed(event)
+            Some(update) => self.apply_update(update)
             None => pass
+
+    fn apply_update(self: @&Server, update: PointerUpdate)
+        self.pointer_seen = true
+        var axis: i32 = 0
+        match update
+            MovedTo(x, y) =>
+                self.pointer_x = axis_pixel(self.axis_x.min, self.axis_x.max, x, self.gop.width() as i32) as i64
+                self.pointer_y = axis_pixel(self.axis_y.min, self.axis_y.max, y, self.gop.height() as i32) as i64
+                self.redraw = true
+            MovedBy(dx, dy) =>
+                self.pointer_x = clamp(self.pointer_x + dx as i64, 0, self.gop.width() - 1)
+                self.pointer_y = clamp(self.pointer_y + dy as i64, 0, self.gop.height() - 1)
+                self.redraw = true
+            Pressed(button) => self.buttons = self.buttons | button_bit(button)
+            Released(button) => self.buttons = without_bit(self.buttons, button_bit(button))
+            Wheel(notches) => axis = notches
+        self.deliver_pointer(axis)
+
+    # The surface under the pointer, or the one a button still holds.
+    fn deliver_pointer(self: @&Server, axis: i32)
+        let target: Option<u64> = match self.grab
+            Some(id) => Some(id)
+            None => self.scene.hit_test(self.pointer_x, self.pointer_y)
+        let id: u64 = match target
+            Some(found) => found
+            None =>
+                self.grab = None
+                return
+        let box: Box = match self.box_of(id)
+            Some(found) => found
+            None => return
+        let held: bool = match self.grab
+            Some(_) => true
+            None => false
+        let where: Delivery = deliver_at(held, self.buttons, self.pointer_x, self.pointer_y, @box)
+        if where.grabbed
+            self.grab = Some(id)
+            let _focused: bool = self.scene.set_focus(id)
+        else
+            self.grab = None
+        if where.send
+            self.send(ServerMessage.Pointer(Pointer {
+                x: where.x as i32,
+                y: where.y as i32,
+                buttons: self.buttons,
+                axis: axis,
+            }))
+
+    fn box_of(self: @Server, node: u64) -> Option<Box>
+        var i: i64 = 0
+        while i < self.held.len()
+            let held: HeldSurface = self.held.get(i)
+            if held.node == node
+                return Some(Box { x: held.x, y: held.y, width: held.width, height: held.height })
+            i = i + 1
+        None
 
     # Track the modifiers, then send the key with the mask held after it.
     fn send_key(self: @&Server, event: InputEvent)
@@ -539,21 +585,6 @@ impl Server
                     repeat: event.value == KEY_REPEAT,
                 }))
             None => pass
-
-    fn send_pointer(self: @&Server, pressed: u32)
-        match self.scene.hit_test(self.pointer_x, self.pointer_y)
-            Some(_) =>
-                self.send(ServerMessage.Pointer(Pointer {
-                    x: self.pointer_x as i32,
-                    y: self.pointer_y as i32,
-                    buttons: pressed,
-                    axis: 0,
-                }))
-            None => pass
-
-    fn clamp_pointer(self: @&Server)
-        self.pointer_x = clamp(self.pointer_x, 0, self.gop.width() - 1)
-        self.pointer_y = clamp(self.pointer_y, 0, self.gop.height() - 1)
 
     # Repaint the damaged regions when a commit is waiting, log how long the
     # frame took, then hand each committed surface its frame callback and its
@@ -572,6 +603,7 @@ impl Server
         self.redraw = false
         print("prismd: frame {self.frame} composite {micros}us regions {regions}\n")
         self.sample()
+        self.draw_cursor()
         while self.pending.len() > 0
             let done: FrameCallback = self.pending.remove(0)
             self.send(ServerMessage.FrameCallback(done))
@@ -590,6 +622,18 @@ impl Server
         let g: u32 = (px >> 8) & 0xFF
         let b: u32 = px & 0xFF
         print("prismd: sample at {slot.x},{slot.y} rgb {r} {g} {b}\n")
+
+    # A cross, after sample so a boot gate's pixel is the client's.
+    fn draw_cursor(self: @&Server)
+        if not self.pointer_seen
+            return
+        let x: i64 = self.pointer_x
+        let y: i64 = self.pointer_y
+        self.gop.put(x, y, 0x00FFFFFF)
+        self.gop.put(x - 1, y, 0x00FFFFFF)
+        self.gop.put(x + 1, y, 0x00FFFFFF)
+        self.gop.put(x, y - 1, 0x00FFFFFF)
+        self.gop.put(x, y + 1, 0x00FFFFFF)
 
     # Queue `message` for the client; the tick's flush sends it.
     fn send(self: @&Server, message: ServerMessage)
@@ -620,6 +664,17 @@ fn scene_role(role: Role) -> u32
         Role.Popup => ROLE_POPUP
         Role.Layer => ROLE_LAYER
         Role.Cursor => ROLE_CURSOR
+
+fn button_bit(button: PointerButton) -> u32
+    match button
+        Left => 1
+        Right => 2
+        Middle => 4
+
+fn without_bit(bits: u32, bit: u32) -> u32
+    if (bits & bit) == 0
+        return bits
+    bits - bit
 
 fn clamp(n: i64, lo: i64, hi: i64) -> i64
     if n < lo

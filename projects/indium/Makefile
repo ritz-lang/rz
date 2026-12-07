@@ -141,6 +141,14 @@ PRISM_VIDEO = -device VGA,edid=on,xres=$(GOP_WIDTH),yres=$(GOP_HEIGHT)
 # (tools/test_prism_boot.sh) types its login into. Without it QEMU gives the
 # window only the PS/2 keyboard, a machine the gate never boots.
 PRISM_KEYBOARD = virtio-keyboard-pci,romfile=
+# The tablet Prism's pointer reads. A relative mouse would fight it, so the
+# line has the tablet and not both.
+PRISM_TABLET = virtio-tablet-pci
+# The host Vulkan daemon and the guest share this file through ivshmem-plain.
+PANDA_SHM = $(abspath $(BUILD_DIR)/panda-shm)
+PANDA_QMP = $(abspath $(BUILD_DIR)/panda.qmp)
+PANDA_RENDER = $(abspath $(BUILD_DIR)/vkrender)
+PANDA_ASSETS = $(abspath ../panic-panda/assets)
 
 # Find OVMF firmware
 OVMF_CODE := $(shell for p in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd; do [ -f "$$p" ] && echo "$$p" && break; done)
@@ -516,7 +524,10 @@ rdb-smoke: shell-image
 # where it starts under it, else TCG on QEMU_CPU (tools/prism_qemu.sh, by
 # harland's tools/accel.sh; ACCEL=kvm|tcg overrides the probe).
 PRISM_QEMU = $(QEMU) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
-	$(PRISM_VIDEO) -device $(PRISM_KEYBOARD) \
+	$(PRISM_VIDEO) -device $(PRISM_KEYBOARD) -device $(PRISM_TABLET) \
+	-object memory-backend-file,id=panda-mb,size=64M,mem-path=$(PANDA_SHM),share=on \
+	-device ivshmem-plain,memdev=panda-mb \
+	-qmp unix:$(PANDA_QMP),server,nowait \
 	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
 	-drive file=fat:$(PRISM_BOOT),format=raw,if=none,id=boot,readonly=on \
 	-device virtio-blk-pci,drive=boot,bootindex=1 \
@@ -526,8 +537,13 @@ PRISM_QEMU = $(QEMU) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
 prism: prism-image
 	@if [ -z "$(OVMF_CODE)" ]; then echo "ERROR: OVMF not found. Install ovmf package."; exit 1; fi
 	@$(PHASE) "=== Booting straight into Prism (close the window to quit) ==="
+	truncate -s 64M $(PANDA_SHM)
+	rm -f $(PANDA_QMP)
+	cc -O2 -o $(PANDA_RENDER) ../panic-panda/tools/vkrender.c -lvulkan
+	$(PANDA_RENDER) daemon $(PANDA_SHM) $(PANDA_ASSETS) > $(abspath $(BUILD_DIR)/panda-daemon.log) 2>&1 & pid=$$!; \
 	bash ./tools/prism_qemu.sh $(word 2,$(QEMU_CPU)) \
-		$(PRISM_QEMU) -serial $(PRISM_SERIAL) $(QEMU_DISPLAY) -no-reboot
+		$(PRISM_QEMU) -serial $(PRISM_SERIAL) $(QEMU_DISPLAY) -no-reboot ; \
+	ec=$$?; kill $$pid 2>/dev/null || true; wait $$pid 2>/dev/null || true; exit $$ec
 
 # `mapfile -t qemu < <(make -s -C projects/indium print-shell-qemu ...)`
 # gives shell_session.py the shell machine's argv; NETDEV adds QEMU's UDP
