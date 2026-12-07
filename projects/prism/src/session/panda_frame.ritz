@@ -1,0 +1,113 @@
+# The panda window: one third of the workspace, centered, blitted from the
+# shared frame the client publishes.
+#
+# The request header is the guest's wire layout: magic, version, a seq the
+# renderer has acked, and RGBA8 at byte 4096. Pixels are Vulkan UNORM
+# (R, G, B, A). The scanout stores 0x00RRGGBB.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.span { Span }
+
+import backend.scanout { Scanout }
+import input.deliver { Box, point_inside }
+
+# Where the window sits.
+pub struct FrameWindow
+    x: i64
+    y: i64
+    width: i64
+    height: i64
+
+const MAGIC: u32 = 0x50414E44
+const VERSION: u32 = 1
+const OFF_MAGIC: i64 = 0
+const OFF_VERSION: i64 = 4
+const OFF_SEQ: i64 = 8
+const OFF_ACK: i64 = 12
+const OFF_WIDTH: i64 = 16
+const OFF_HEIGHT: i64 = 20
+const OFF_PIXEL: i64 = 28
+const PIXEL_OFF: i64 = 4096
+const HEADER_BYTES: i64 = 4096
+const ROW_CAP: i64 = 2048
+const CURSOR: u32 = 0x00FFFFFF
+
+# The centered third of a `screen_w` by `screen_h` workspace. Each edge is
+# the workspace edge divided by three.
+pub fn frame_window(screen_w: i64, screen_h: i64) -> FrameWindow
+    let width: i64 = screen_w / 3
+    let height: i64 = screen_h / 3
+    FrameWindow {
+        x: (screen_w - width) / 2,
+        y: (screen_h - height) / 2,
+        width: width,
+        height: height,
+    }
+
+# Blit a finished frame of this screen's third onto `out`. False when
+# `bytes` is not that frame: the desktop underneath stays.
+pub fn overlay_panda<S: Scanout>(out: @&S, screen_w: i64, screen_h: i64, bytes: Span<u8>) -> bool
+    let window: FrameWindow = frame_window(screen_w, screen_h)
+    if not frame_matches(bytes, window.width, window.height)
+        return false
+    blit_rgba(out, @window, Span { ptr: bytes.ptr + PIXEL_OFF, len: bytes.len - PIXEL_OFF })
+    true
+
+# A cross at `(x, y)`, except over the panda window while `panda` is up.
+# The window's pixels are the rendered frame; a cursor on them would not be.
+pub fn paint_pointer<S: Scanout>(out: @&S, x: i64, y: i64, panda: bool, window: @FrameWindow)
+    if panda and point_inside(@window_box(window), x, y)
+        return
+    out.put(x, y, CURSOR)
+    out.put(x - 1, y, CURSOR)
+    out.put(x + 1, y, CURSOR)
+    out.put(x, y - 1, CURSOR)
+    out.put(x, y + 1, CURSOR)
+
+fn window_box(window: @FrameWindow) -> Box
+    Box { x: window.x, y: window.y, width: window.width, height: window.height }
+
+fn frame_matches(bytes: Span<u8>, width: i64, height: i64) -> bool
+    if width <= 0 or height <= 0 or bytes.len < HEADER_BYTES
+        return false
+    if load_u32(bytes, OFF_MAGIC) != MAGIC or load_u32(bytes, OFF_VERSION) != VERSION
+        return false
+    let seq: u32 = load_u32(bytes, OFF_SEQ)
+    if seq == 0 or seq != load_u32(bytes, OFF_ACK)
+        return false
+    if load_u32(bytes, OFF_PIXEL) != PIXEL_OFF as u32
+        return false
+    if load_u32(bytes, OFF_WIDTH) != width as u32 or load_u32(bytes, OFF_HEIGHT) != height as u32
+        return false
+    bytes.len >= PIXEL_OFF + width * height * 4
+
+fn blit_rgba<S: Scanout>(out: @&S, window: @FrameWindow, rgba: Span<u8>)
+    let need: i64 = window.width * window.height * 4
+    if rgba.len < need
+        return
+    var row: Vec<u32> = vec_zeroed<u32>(ROW_CAP)
+    var y: i64 = 0
+    while y < window.height
+        var x0: i64 = 0
+        while x0 < window.width
+            var n: i64 = window.width - x0
+            if n > ROW_CAP
+                n = ROW_CAP
+            var i: i64 = 0
+            while i < n
+                let src: i64 = ((y * window.width) + x0 + i) * 4
+                let r: u32 = rgba.get(src) as u32
+                let g: u32 = rgba.get(src + 1) as u32
+                let b: u32 = rgba.get(src + 2) as u32
+                row.set(i, (r << 16) | (g << 8) | b)
+                i = i + 1
+            out.write_row(window.x + x0, window.y + y, row[0..n])
+            x0 = x0 + n
+        y = y + 1
+
+fn load_u32(bytes: Span<u8>, off: i64) -> u32
+    let b0: u32 = bytes.get(off) as u32
+    let b1: u32 = bytes.get(off + 1) as u32
+    let b2: u32 = bytes.get(off + 2) as u32
+    let b3: u32 = bytes.get(off + 3) as u32
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)

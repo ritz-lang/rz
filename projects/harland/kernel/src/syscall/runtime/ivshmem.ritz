@@ -1,0 +1,62 @@
+# Map a QEMU ivshmem-plain shared-memory BAR into the caller.
+#
+# The device is PCI 1af4:1110. BAR 2 is the shared guest RAM. The mapping is
+# write-back: the host and the guest share the cacheable pages, and a
+# cache-disabled alias would see stale DRAM. The pages are not the PMM's
+# (PTE_DEVICE and PTE_SHM), and mapping them does not take the framebuffer.
+
+import klog { klog, klog_dec, klog_hex }
+import mm.pmm { PAGE_SIZE }
+import mm.uptr { uptr_check_write }
+import mm.vmm { PTE_DEVICE, PTE_SHM, PTE_USER, PTE_WRITABLE, vmm_map_page, vmm_nx_flag }
+import drivers.pci { PciDevice, pci_enable_memory, pci_find_device }
+import syscall.errno { Errno }
+
+const IVSHMEM_VENDOR: u16 = 0x1AF4
+const IVSHMEM_DEVICE: u16 = 0x1110
+const IVSHMEM_BAR: i32 = 2
+# Above the framebuffer's user mapping, still in the user half.
+const IVSHMEM_VA: u64 = 0x00007F1000000000
+# The request the demo publishes fits in this, and a larger BAR is capped.
+const IVSHMEM_CAP: u64 = 67108864
+const MAP_OUT_BYTES: u64 = 16
+
+# ivshmem_map(*{va, size}) -> 0. Writes the user address and the mapped size.
+pub fn sys_ivshmem_map_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let checked: i64 = uptr_check_write(rdi as *u8, MAP_OUT_BYTES)
+    if checked != 0
+        return Errno.Fault as i64
+    sys_ivshmem_map_impl(rdi as *u8)
+
+fn sys_ivshmem_map_impl(out: *u8) -> i64
+    let dev: *PciDevice = pci_find_device(IVSHMEM_VENDOR, IVSHMEM_DEVICE)
+    if dev == 0 as *PciDevice
+        return Errno.NoDev as i64
+    if (*dev).bar_is_io[IVSHMEM_BAR] != 0 or (*dev).bar[IVSHMEM_BAR] == 0
+        return Errno.NoDev as i64
+    let phys: u64 = (*dev).bar[IVSHMEM_BAR]
+    var bytes: u64 = (*dev).bar_size[IVSHMEM_BAR]
+    if (phys & (PAGE_SIZE - 1)) != 0 or bytes < PAGE_SIZE
+        return Errno.Inval as i64
+    if bytes > IVSHMEM_CAP
+        bytes = IVSHMEM_CAP
+    bytes = bytes & ~(PAGE_SIZE - 1)
+    pci_enable_memory(dev)
+    let pages: u64 = bytes / PAGE_SIZE
+    let flags: u64 = PTE_WRITABLE | PTE_USER | PTE_DEVICE | PTE_SHM | vmm_nx_flag()
+    var i: u64 = 0
+    while i < pages
+        let result: i32 = vmm_map_page(IVSHMEM_VA + i * PAGE_SIZE, phys + i * PAGE_SIZE, flags)
+        if result != 0
+            return Errno.NoMem as i64
+        i = i + 1
+    let va_out: *u64 = out as *u64
+    *va_out = IVSHMEM_VA
+    let size_out: *u64 = (out + 8) as *u64
+    *size_out = bytes
+    klog("[ivshmem] mapped ")
+    klog_dec(bytes as i64)
+    klog(" bytes at 0x")
+    klog_hex(IVSHMEM_VA)
+    klog("\n")
+    0

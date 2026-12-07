@@ -95,6 +95,8 @@ AREAS = {
     "input": ["sys_input_poll_impl", "sys_input_read_impl", "sys_input_poll_handler", "sys_input_read_handler",
               "sys_input_axis_handler"],
     "framebuffer": ["sys_fb_info_impl", "sys_fb_map_impl", "sys_fb_info_handler", "sys_fb_map_handler", "sys_fb_epoch_handler"],
+    # IvshmemMap (213): map a QEMU ivshmem-plain BAR into the caller.
+    "ivshmem": ["sys_ivshmem_map_handler"],
     # DrvIrqWait (220), #4719
     "driver": ["drv_irq_wait_park_count", "sys_drv_irq_wait_handler",
                # DrvMmioMap (221) #4720, DrvDmaAlloc (222) #4721
@@ -306,8 +308,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # and BlockKeyWipe (240, 241, #5600); 89 with ProfStart, ProfStop and
     # ProfDrain (242-244, #5648); 90 with InputAxis (52, #5890); 91 with
     # Reboot (201, #5811); 94 with JobCreate, JobKill and JobList (245-247);
-    # 95 with NetPublishAsync (236, #6076, NetPublish's fire-and-forget twin).
-    assert len(regs) == 95, regs
+    # 95 with NetPublishAsync (236, #6076, NetPublish's fire-and-forget twin);
+    # 96 with IvshmemMap (213, the panda demo's shared request).
+    assert len(regs) == 96, regs
     for _, handler in regs:
         owner = [a for a, fns in AREAS.items() if handler in fns]
         assert len(owner) == 1, f"{handler} is defined in no area module"

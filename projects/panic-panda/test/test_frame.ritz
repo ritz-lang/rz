@@ -1,0 +1,139 @@
+# A real Vulkan driver executes the helmet's shaders. The readback is the
+# opening view, and a pointer drag changes it. A host without the Vulkan
+# headers or an installed driver skips it: CI's image has only the loader.
+
+import ritzlib.fs { is_dir, is_file, read_file, unlink, write_file_bytes }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.span { Span, span_empty, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { exec_capture, sandbox_path }
+
+import lib.scene { Scene }
+import lib.wire { HEADER_BYTES }
+
+const EDGE: i64 = 256
+const CLEAR: u8 = 38
+const TEST_SKIP_EXIT: i32 = 77
+
+[[test]]
+fn test_a_vulkan_frame_is_the_helmet_and_the_view_changes_it() -> i32
+    if not is_file("/usr/include/vulkan/vulkan.h") or not is_dir("/usr/share/vulkan/icd.d")
+        eprint("skip: this host has no Vulkan headers or driver\n")
+        return TEST_SKIP_EXIT
+    let scene: Scene = match Scene.open("assets", EDGE, EDGE)
+        Ok(opened) => opened
+        Err(_) =>
+            assert false, "the helmet scene opens"
+            return 1
+    let bin: String = sandbox_path("panda", "vkrender")
+    let req: String = sandbox_path("panda", "req.bin")
+    let first: String = sandbox_path("panda", "first.rgba")
+    let second: String = sandbox_path("panda", "second.rgba")
+    compile_renderer(bin.as_view())
+    var live: Scene = scene
+    let opening: String = render_view(@live, bin.as_view(), req.as_view(), first.as_view(), 1)
+    assert live.apply_line("P 100 100 1\n"), "the press"
+    assert live.apply_line("P 140 80 1\n"), "the drag"
+    let moved: String = render_view(@live, bin.as_view(), req.as_view(), second.as_view(), 2)
+    drop_file(bin.as_view())
+    drop_file(req.as_view())
+    drop_file(first.as_view())
+    drop_file(second.as_view())
+    let pixels: i64 = EDGE * EDGE
+    assert opening.as_view().len == pixels * 4, "the opening frame is rgba8"
+    assert moved.as_view().len == pixels * 4, "the moved frame is rgba8"
+    assert not flat(opening.as_view(), pixels), "the helmet is not a flat clear"
+    assert far_from_clear(opening.as_view(), pixels) > 1000, "the helmet covers the clear"
+    assert apart(opening.as_view(), moved.as_view(), pixels) >= 1000, "the drag changes the frame"
+    0
+
+[[test_helper]]
+fn compile_renderer(bin: StrView)
+    let env: [1]StrView = ["PATH=/usr/bin:/bin"]
+    let args: [5]StrView = ["-O2", "-o", bin, "tools/vkrender.c", "-lvulkan"]
+    match exec_capture("/usr/bin/cc", @args, @env, span_empty<u8>())
+        Ok(got) =>
+            assert got.status.exit_code == 0, "vkrender compiles"
+        Err(_) =>
+            assert false, "cc runs"
+
+[[test_helper]]
+fn render_view(scene: @Scene, bin: StrView, req: StrView, out: StrView, seq: u32) -> String
+    var buf: Vec<u8> = vec_zeroed<u8>(HEADER_BYTES)
+    assert scene.publish(span_from_vec<u8>(@buf), seq), "the header fits"
+    match write_file_bytes(req, span_from_vec<u8>(@buf))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the request is written"
+    let env: [1]StrView = ["PATH=/usr/bin:/bin"]
+    let args: [4]StrView = ["render", req, out, "assets"]
+    match exec_capture(bin, @args, @env, span_empty<u8>())
+        Ok(got) =>
+            assert got.status.exit_code == 0, "the driver renders the frame"
+            assert has_bytes(got.output(), "device "), "the driver names its device"
+        Err(_) =>
+            assert false, "vkrender runs"
+    match read_file(out)
+        Ok(rgba) => rgba
+        Err(_) =>
+            assert false, "the frame is read back"
+            string_new()
+
+fn drop_file(path: StrView)
+    match unlink(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+fn has_bytes(bytes: Span<u8>, needle: StrView) -> bool
+    if needle.len == 0 or bytes.len < needle.len
+        return false
+    var i: i64 = 0
+    while i + needle.len <= bytes.len
+        var same: bool = true
+        var j: i64 = 0
+        while j < needle.len
+            if bytes.get(i + j) != needle.get(j)
+                same = false
+            j = j + 1
+        if same
+            return true
+        i = i + 1
+    false
+
+fn flat(px: StrView, n: i64) -> bool
+    let r0: u8 = px.get(0)
+    let g0: u8 = px.get(1)
+    let b0: u8 = px.get(2)
+    var i: i64 = 1
+    while i < n
+        let o: i64 = i * 4
+        if gap(px.get(o), r0) > 2 or gap(px.get(o + 1), g0) > 2 or gap(px.get(o + 2), b0) > 2
+            return false
+        i = i + 1
+    true
+
+fn far_from_clear(px: StrView, n: i64) -> i64
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < n
+        let o: i64 = i * 4
+        if gap(px.get(o), CLEAR) > 24 or gap(px.get(o + 1), CLEAR) > 24 or gap(px.get(o + 2), CLEAR) > 24
+            count = count + 1
+        i = i + 1
+    count
+
+fn apart(a: StrView, b: StrView, n: i64) -> i64
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < n
+        let o: i64 = i * 4
+        if gap(a.get(o), b.get(o)) > 8 or gap(a.get(o + 1), b.get(o + 1)) > 8 or gap(a.get(o + 2), b.get(o + 2)) > 8
+            count = count + 1
+        i = i + 1
+    count
+
+fn gap(a: u8, b: u8) -> i64
+    let x: i64 = a as i64
+    let y: i64 = b as i64
+    if x >= y then x - y else y - x
