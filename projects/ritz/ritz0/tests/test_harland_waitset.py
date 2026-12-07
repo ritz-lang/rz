@@ -224,6 +224,30 @@ fn main() -> i32
     waitset_disarm(o)
     proc_wake(BLOCK_TTY)
 
+    # waitset_any_armed (AGAST #6076, sched.ritz sched_ap_tick_update): true
+    # while any slot holds a deadline, false once every slot is clear.
+    # (d's own deadline from line ~201 outlives its wake: waitset_tick wakes
+    # a passed deadline but does not disarm it, so a holder disarms once it
+    # collects. Clear it explicitly here, as driver.ritz's wait_collect
+    # would.)
+    waitset_disarm(d)
+    if waitset_any_armed()
+        return 30
+    park(d, BLOCK_WAIT)
+    waitset_arm(d, 5)
+    if not waitset_any_armed()
+        return 31
+    park(o, BLOCK_WAIT)
+    waitset_arm(o, 6)
+    waitset_disarm(d)
+    proc_wake_pid(DRIVER, BLOCK_WAIT)
+    if not waitset_any_armed()
+        return 32
+    waitset_disarm(o)
+    proc_wake_pid(OTHER, BLOCK_WAIT)
+    if waitset_any_armed()
+        return 33
+
     # An unregistered object latches nothing.
     irq_object_unregister(OBJ_A)
     if irq_object_known(OBJ_A) or irq_object_latch(OBJ_A)
@@ -839,10 +863,24 @@ def test_msix_dispatch_latches_the_vectors_object():
 
 
 def test_sched_tick_expires_wait_set_deadlines():
-    # The BSP's tick, for every slot (#4881: an AP's tick only preempts).
-    assert "if cpu == PROC_BSP_CPU\n        sched_tick_global(from_user)" in _fn_body(SCHED.read_text(), "sched_tick")
-    body = _fn_body(SCHED.read_text(), "sched_tick_global")
-    assert "waitset_tick(" in body, body
+    """AGAST #6076: waitset_tick runs off every CPU's tick, not only the
+    BSP's (sched_tick_global's remaining duties, the LAPIC watchdog and the
+    shm detach sweep, stay BSP-only) -- a deadline homed alone on an AP must
+    not depend on the BSP's tick, which net_busy_bsp_window denies for
+    seconds at a time."""
+    tick_body = _fn_body(SCHED.read_text(), "sched_tick")
+    assert "waitset_tick(" in tick_body, tick_body
+    assert "if cpu == PROC_BSP_CPU\n        sched_tick_global(from_user)" in tick_body
+    global_body = _fn_body(SCHED.read_text(), "sched_tick_global")
+    assert "waitset_tick(" not in global_body, global_body
+
+
+def test_sched_ap_tick_update_runs_for_an_armed_deadline():
+    """AGAST #6076: an AP's own tick turns on not only for two or more
+    homed processes, but also while any wait-set deadline is armed, so a
+    lone process parked on it is not stranded when the BSP cannot tick."""
+    body = _fn_body(SCHED.read_text(), "sched_ap_tick_update")
+    assert "proc_homed_count(cpu) >= 2 or waitset_any_armed()" in body, body
 
 
 def test_entry_registers_drv_irq_wait():

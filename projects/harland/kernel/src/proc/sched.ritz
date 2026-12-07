@@ -43,9 +43,13 @@
 #
 # APs (AGAST #4881, SMP_USER.md §1, §2): an AP leaves its boot idle loop for
 # its idle context here (sched_ap_enter) and from then on runs the
-# processes homed on it. Its tick runs only while it has two or more live
-# homed processes (sched_ap_tick_update); the global duties (the NVMe
-# watchdog, wait-set deadlines, shm detach timeouts) stay on the BSP's.
+# processes homed on it. Its tick runs while it has two or more live homed
+# processes, or while any process anywhere holds an armed wait-set deadline
+# (sched_ap_tick_update): a deadline-driven wait (DrvIrqWait, SLAAC's
+# timers) is served by whichever CPU's tick next reaches it, so a lone
+# process homed on an AP is not stranded on the BSP's tick alone. The rest
+# of the global duties (the NVMe watchdog, shm detach timeouts) stay the
+# BSP's.
 #
 # A move (sched_move): a syscall an AP may not run locally carries its
 # process to the BSP and back (FORWARD, then RETURN), as do Exit and a kill
@@ -73,7 +77,7 @@ import proc.table {
     proc_runnable_on, proc_homed_count, proc_home, proc_set_on, proc_take_placed
 }
 import arch.x86_64.simd { simd_reset_slot }
-import proc.waitset { waitset_tick }
+import proc.waitset { waitset_tick, waitset_any_armed }
 import mm.shm { shm_detach_expired, shm_detach_wake_due }
 
 extern fn sched_switch(save_ksp: *u64, new_ksp: u64)
@@ -328,13 +332,17 @@ pub fn sched_ap_enter()
     var left: u64 = 0
     sched_switch(@left, sched_idle_ksp[cpu])
 
-# An AP's tick runs only while two or more live processes are homed on it,
-# to preempt between them; a lone pinned process sees no timer interrupt
-# (SMP_USER.md §4). The BSP's tick is sched_start's.
+# An AP's tick runs while two or more live processes are homed on it (to
+# preempt between them) or while any process anywhere holds an armed
+# wait-set deadline: that deadline's own CPU may not be the BSP, and
+# waitset_tick runs off any CPU's tick, so an AP otherwise idle for ticks
+# must still take them to deliver it. A lone pinned process with nothing
+# armed still sees no timer interrupt (SMP_USER.md §4). The BSP's tick is
+# sched_start's.
 fn sched_ap_tick_update(cpu: i32)
     if cpu == PROC_BSP_CPU
         return
-    let want: bool = proc_homed_count(cpu) >= 2
+    let want: bool = proc_homed_count(cpu) >= 2 or waitset_any_armed()
     if want and not sched_running[cpu]
         if lapic_local_tick_start()
             sched_running[cpu] = true
@@ -480,8 +488,16 @@ pub fn sched_tick(from_user: bool)
     sched_counts[cpu].ticks = sched_counts[cpu].ticks + 1
     if sched_running[cpu] and proc_runnable_on(cpu) >= 2
         sched_counts[cpu].contended = sched_counts[cpu].contended + 1
-    # The global duties are the BSP's, for every slot (SMP_USER.md §4); an
-    # AP's tick only preempts between its homed processes.
+    # A DrvIrqWait deadline lives on its own process's wait set slot, not on
+    # the LAPIC watchdog (#4719), and whichever CPU's tick reaches it first
+    # wakes it: a wait homed alone on an AP otherwise depended on the BSP's
+    # tick alone, which net_busy_bsp_window denies for seconds at a time.
+    # sched_ap_tick_update keeps an AP's own tick running while any such
+    # deadline is armed, so this runs on every CPU.
+    waitset_tick(rdtsc())
+    # The rest of the global duties are the BSP's, for every slot
+    # (SMP_USER.md §4); an AP's tick otherwise only preempts between its
+    # homed processes.
     if cpu == PROC_BSP_CPU
         sched_tick_global(from_user)
     if not from_user or not sched_running[cpu]
@@ -491,16 +507,13 @@ pub fn sched_tick(from_user: bool)
         sched_counts[cpu].preemptions = sched_counts[cpu].preemptions + 1
         sched_switch_to(next)
 
-# The BSP tick's duties for the whole machine.
+# The BSP tick's remaining duties for the whole machine.
 fn sched_tick_global(from_user: bool)
     # The NVMe watchdog rides this tick instead of reprogramming the timer
     # (#4220): count the tick, and wake a parked driver wait when it expires.
     lapic_tick_advance()
     if lapic_watchdog_expired()
         proc_wake(BLOCK_IRQ)
-    # A DrvIrqWait deadline lives on its process's wait set, not on that
-    # watchdog (#4719): wake the set whose deadline has passed.
-    waitset_tick(rdtsc())
     # SHM_DETACH_TIMEOUT_MS (#4729): a retired object's mapping its holder
     # has not detached is unmapped here, but only over CPL-3 code: a tick
     # over kernel code may have interrupted the PMM or a page-table edit,
