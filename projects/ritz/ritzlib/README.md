@@ -122,6 +122,7 @@ pub fn main() -> i32
 | `ipc.ritz` | `ritzlib.ipc` | fixed-size messages between processes over a channel (Harland) |
 | `job.ritz` | `ritzlib.job` | jobs: nested groups of processes (Harland) |
 | `json.ritz` | `ritzlib.json` | JSON parser and writer: json_parse(StrView) -> Result<Json, JsonError> |
+| `keyflags.ritz` | `ritzlib.keyflags` | The kitty keyboard protocol's flags and key transitions |
 | `ls.ritz` | `ritzlib.ls` | a POSIX-style `ls`: listing and formatting (AGAST #5093) |
 | `mapping.ritz` | `ritzlib.mapping` | mmap_anon, mmap_anon_shared, mmap_read, mmap_shared and munmap: mappings |
 | `math/bits.ritz` | `ritzlib.math.bits` | IEEE-754 float bit primitives and 2^n scaling |
