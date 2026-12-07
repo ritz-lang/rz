@@ -80,11 +80,12 @@ from .harness import (
     wait_listening,
     wait_path,
 )
-from .help import Bin, linux_bins, targets_linux
+from .help import Bin, HELP_EXIT, check_help, linux_bins, targets_linux
 from .tome import resp_cmd, resp_exchange
 
 __all__ = [
     "FAIL",
+    "HELP_EXIT",
     "IO_TIMEOUT",
     "PASS",
     "RUNNERS",
@@ -100,6 +101,7 @@ __all__ = [
     "Reporter",
     "Result",
     "_suite_of",
+    "check_help",
     "free_port",
     "http_req",
     "linux_bins",

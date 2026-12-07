@@ -12,6 +12,15 @@ from pathlib import Path
 
 from .harness import PROJECTS, REPO, Broken, CheckFailed, Reporter, run_cmd, short
 
+# check -> the exit code --help answers with, for a tool whose own GNU
+# counterpart does the same: `false --help` still reports failure (1),
+# because false's status is its whole job, help included (info coreutils
+# 'false invocation'). Not an XFAIL: the behaviour is correct, not a bug
+# to track.
+HELP_EXIT = {
+    "help:coreutils/false.linux": 1,
+}
+
 
 def _load(name: str, path: Path):
     # `rz` has no .py suffix, so name the loader explicitly.
@@ -68,8 +77,9 @@ def check_help(b: Bin, tmp: Path) -> None:
     cwd = tmp / "help" / b.project.replace("/", "_") / b.name
     cwd.mkdir(parents=True, exist_ok=True)
     res = run_cmd([str(b.path), "--help"], cwd, timeout=5, split_stderr=True)
-    if res.returncode != 0:
-        raise CheckFailed(f"exit {res.returncode}: {short(res.stdout + res.stderr, 90)}")
+    want = HELP_EXIT.get(b.check, 0)
+    if res.returncode != want:
+        raise CheckFailed(f"exit {res.returncode} (want {want}): {short(res.stdout + res.stderr, 90)}")
     # #2462: --help answers before doing any work: usage on stdout,
     # nothing written into cwd (angelo's demos used to render a PGM).
     if not res.stdout.strip():

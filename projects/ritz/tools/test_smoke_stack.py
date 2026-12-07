@@ -174,6 +174,40 @@ def test_help_xfails_name_real_binaries():
     assert not stale, f"help xfails for binaries that are not Linux [[bin]]s: {stale}"
 
 
+@pytest.mark.unit
+def test_help_exit_names_real_binaries():
+    """HELP_EXIT, like XFAILS, must track a check some Linux [[bin]] still
+    runs: a renamed or delisted binary should not leave a dead override."""
+    ids = {b.check for b in ss.linux_bins()[0]}
+    stale = [c for c in ss.HELP_EXIT if c not in ids]
+    assert not stale, f"HELP_EXIT names binaries that are not Linux [[bin]]s: {stale}"
+
+
+@pytest.mark.integration
+def test_check_help_accepts_the_named_exit_override(tmp_path):
+    """`false --help` reports failure on purpose (GNU parity): a Bin named
+    in HELP_EXIT must pass at that exit code, not only at 0."""
+    script = tmp_path / "false_help.sh"
+    script.write_text("#!/bin/sh\necho 'usage: false'\nexit 1\n")
+    script.chmod(0o755)
+    b = ss.Bin(project="coreutils", name="false.linux", path=script)
+    assert ss.HELP_EXIT.get(b.check) == 1, "false.linux's own override"
+    ss.check_help(b, tmp_path)  # must not raise
+
+
+@pytest.mark.integration
+def test_check_help_still_rejects_an_unnamed_nonzero_exit(tmp_path):
+    """A binary not in HELP_EXIT is still held to exit 0: the override is
+    an exception for a named tool, not a general escape hatch."""
+    script = tmp_path / "broken_help.sh"
+    script.write_text("#!/bin/sh\necho 'usage: broken'\nexit 1\n")
+    script.chmod(0o755)
+    b = ss.Bin(project="coreutils", name="broken.linux", path=script)
+    assert b.check not in ss.HELP_EXIT
+    with pytest.raises(ss.CheckFailed):
+        ss.check_help(b, tmp_path)
+
+
 # --- the stack's own store (AGAST #3065) ---------------------------------------
 
 @pytest.mark.integration
