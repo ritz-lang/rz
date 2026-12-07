@@ -55,13 +55,15 @@ second apart must differ, so the cube is turning. Prints `VK SPLIT`,
 
 `--doom` runs the fullscreen-client scenario instead: after the login,
 `doom` at the prompt maps the frame. Once its menu is up (not the solid
-frame it shows while loading), Enter picks NEW GAME, Up is held for
-DOOM_WALK_S, and Left keeps turning; DOOM_FRAMES distinct pictures after the menu prove the game runs
-and is drawn. Ctrl-C must then return to a prompt with nothing between
-`rzsh> doom` and it but DOOM's own `doom:` lines: a key echoed there is
-one DOOM did not get. DOOM's quit line must then show 35 tics a second of
-play and the walk's distance, each within 10%. Prints `DOOM MENU`,
-`DOOM WALK`, `DOOM FRAMES`, `DOOM EXIT`, `DOOM PACE` and `PASS`.
+frame it shows while loading), Enter picks NEW GAME, Up goes down once and
+comes up DOOM_WALK_S later, and Left keeps turning; DOOM_FRAMES distinct
+pictures after the menu prove the game runs and is drawn. Ctrl-C must then
+return to a prompt with nothing between `rzsh> doom` and it but DOOM's own
+`doom:` lines: a key echoed there is one DOOM did not get. DOOM's quit line
+must then show 35 tics a second of play and the whole hold's distance, each
+within 10%: the pane reports the release, so the walk has no repeat gap.
+Prints `DOOM MENU`, `DOOM WALK`, `DOOM FRAMES`, `DOOM EXIT`, `DOOM PACE`,
+`DOOM FPS` and `PASS`.
 
 `--ssh PORT USER` runs the ssh scenario instead: after the login, the
 terminal runs the shipped `/bin/ssh -i /keys/id_ed25519 ... id`,
@@ -250,21 +252,23 @@ DOOM_EXIT_SETTLE_S = 1.5
 FRAME_STEP = 16
 # How long Ctrl-C may take to end DOOM and redraw the prompt.
 DOOM_EXIT_TIMEOUT_S = 10.0
-# The walk: after NEW GAME, Up is held for DOOM_WALK_S as a keyboard holds a
-# key, a press every DOOM_TYPEMATIC_S. DOOM runs 35 tics a second of clock
-# however fast it draws, so its quit line must show that pace, and the
-# player that far from the start, each to within DOOM_WALK_TOLERANCE. A
-# frame reads the keys once and runs all its tics with them, so each end of
-# the hold can add up to a frame of walk: 12 s keeps that under 6% at 3 fps.
-# The start faces a clear run that long (doom's test_pace.ritz walks it).
+# The walk: after NEW GAME, Up goes down once and comes up DOOM_WALK_S
+# later, as a person holds it: no press in between. DOOM asks its pane for
+# each key's press and release (the kitty keyboard protocol), so it must
+# walk every tic of the hold, from the first, with no keyboard-repeat gap.
+# DOOM runs 35 tics a second of clock however fast it draws, so its quit
+# line must show that pace, and the player that far from the start, each
+# to within DOOM_WALK_TOLERANCE. A frame reads the keys once and runs all
+# its tics with them, so each end of the hold can add up to a frame of
+# walk: 12 s keeps that under 6% at 3 fps. The start faces a clear run that
+# long (doom's test_pace.ritz walks it).
 DOOM_WALK = "up"
 DOOM_WALK_S = 12.0
-DOOM_TYPEMATIC_S = 0.03
-DOOM_TYPEMATIC_HOLD_MS = 10
 DOOM_TICRATE = 35
 DOOM_WALK_UNITS_PER_TIC = 25 * 2048 / 65536     # a walk tic, in map units
 DOOM_WALK_TOLERANCE = 0.10
 DOOM_REPORT = re.compile(r"doom: played (\d+) ms, (\d+) tics, moved (-?\d+) (-?\d+)")
+DOOM_FPS = re.compile(r"doom: showed (\d+) frames, (\d+) fps")
 # How long to wait after Enter before the first Ctrl-C, so the command is
 # running on its pty rather than still queued for the shell.
 CTRL_C_DELAY_S = 0.7
@@ -1126,19 +1130,22 @@ def doom_walk_verdict(lines: list[str], walk_s: float) -> tuple[bool, str] | Non
     return (True, f"{walked}; {paced}")
 
 
-def hold_typematic(qmp: fbcon_screen.Qmp, key: str, seconds: float, every_s: float) -> int:
-    """Hold `key` for `seconds` as a keyboard does: a press every `every_s`.
-    The presses sent."""
-    end = time.monotonic() + seconds
-    sent = 0
-    while time.monotonic() < end:
-        reply = qmp.call("send-key", keys=[{"type": "qcode", "data": key}],
-                         **{"hold-time": DOOM_TYPEMATIC_HOLD_MS})
-        if "error" in reply:
-            raise ConnectionError(f"send-key {key}: {reply['error']}")
-        sent += 1
-        time.sleep(every_s)
-    return sent
+def key_edge(qmp: fbcon_screen.Qmp, key: str, down: bool) -> None:
+    """Put `key` down or let it go, one edge, as a keyboard reports it."""
+    event = {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": key}}}
+    reply = qmp.call("input-send-event", events=[event])
+    if "error" in reply:
+        raise ConnectionError(f"input-send-event {key} down={down}: {reply['error']}")
+
+
+def hold_key(qmp: fbcon_screen.Qmp, key: str, seconds: float) -> float:
+    """Hold `key` down for `seconds`, then let it go. The seconds it was
+    held, from the down edge to the up edge."""
+    key_edge(qmp, key, True)
+    start = time.monotonic()
+    time.sleep(seconds)
+    key_edge(qmp, key, False)
+    return time.monotonic() - start
 
 
 def frame_is_solid(width: int, height: int, rgb: bytes) -> bool:
@@ -1303,6 +1310,7 @@ def watch(args: argparse.Namespace) -> int:
     # The DOOM scenario: when its phase began, and the pictures seen.
     phase_at = 0.0
     doom_sigs: set[int] = set()
+    walk_held_s = DOOM_WALK_S
     # The chord phases: the desktops Alt+2..Alt+9 still to step through.
     chord_desktops: list[int] = []
     # The vkcube scenario's recorded cube, and the turn it must still show.
@@ -1859,8 +1867,9 @@ def watch(args: argparse.Namespace) -> int:
                 if frame_signature(width, height, rgb) == menu_sig:
                     time.sleep(0.1)
                     continue
-                presses = hold_typematic(qmp, DOOM_WALK, DOOM_WALK_S, DOOM_TYPEMATIC_S)
-                print(f"DOOM WALK held {DOOM_WALK} {DOOM_WALK_S:g} s, {presses} presses")
+                held_s = hold_key(qmp, DOOM_WALK, DOOM_WALK_S)
+                walk_held_s = held_s
+                print(f"DOOM WALK held {DOOM_WALK} down for {held_s:.2f} s, one press and one release")
                 phase_at = time.monotonic()
                 phase = "doom-play"
                 continue
@@ -1917,7 +1926,7 @@ def watch(args: argparse.Namespace) -> int:
                 if time.monotonic() - phase_at >= DOOM_EXIT_SETTLE_S:
                     save(shots, "doom-exit", shot, text)
                     print("DOOM EXIT Ctrl-C, the prompt is clean")
-                    verdict = doom_walk_verdict(lines, DOOM_WALK_S)
+                    verdict = doom_walk_verdict(lines, walk_held_s)
                     if verdict is None:
                         why = "DOOM printed no `doom: played` line on quit"
                         break
@@ -1926,6 +1935,9 @@ def watch(args: argparse.Namespace) -> int:
                         why = f"DOOM PACE {detail}"
                         break
                     print(f"DOOM PACE {detail}")
+                    fps = next((m for m in map(DOOM_FPS.search, lines) if m), None)
+                    if fps is not None:
+                        print(f"DOOM FPS {fps.group(2)} ({fps.group(1)} frames in play)")
                     print("PASS")
                     rc = 0
                     why = "pass"

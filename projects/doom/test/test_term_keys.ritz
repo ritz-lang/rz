@@ -1,0 +1,210 @@
+# term_keys: a terminal's key stream as held keys. A terminal that reports
+# releases (the kitty keyboard protocol) holds a key from its press to its
+# release; one that does not taps it for a tic per press.
+import ritzlib.strview { StrView }
+import ritzlib.time { Duration, duration_ns }
+
+import lib.input { held_none }
+import lib.pace { Pacer, TICRATE }
+import lib.play { Game, GameKey, Phase, game_from_file }
+import lib.term_keys { TermKeys }
+
+const WAD: StrView = "test/fixtures/e1m1.wad"
+const NS_PER_SEC: i64 = 1000000000
+
+# The terminal's answer to the flags query: it reports repeats and releases.
+const ANSWER_EVENTS: StrView = "\e[?11u"
+# The same with no event types: presses only.
+const ANSWER_PRESSES: StrView = "\e[?1u"
+
+const UP_PRESS: StrView = "\e[A"
+const UP_REPEAT: StrView = "\e[1;1:2A"
+const UP_RELEASE: StrView = "\e[1;1:3A"
+const RIGHT_PRESS: StrView = "\e[C"
+const RIGHT_REPEAT: StrView = "\e[1;1:2C"
+const RIGHT_RELEASE: StrView = "\e[1;1:3C"
+const SHIFT_PRESS: StrView = "\e[57441;2u"
+const SHIFT_RELEASE: StrView = "\e[57441;1:3u"
+const CTRL_C: StrView = "\e[99;5u"
+
+# The player after a tic: where they stand and which way they face.
+struct Pose
+    x: i64
+    y: i64
+    angle: u32
+
+fn pose_of(game: @Game) -> Pose
+    Pose { x: game.player_x(), y: game.player_y(), angle: game.player_angle() }
+
+# A game in play, on a terminal that answered `answer`, and the clock at
+# tic 0.
+struct Rig
+    game: Game
+    keys: TermKeys
+    pacer: Pacer
+    tic: i64
+
+[[test_helper]]
+fn in_play(answer: StrView) -> Rig
+    var game: Game = match game_from_file(WAD)
+        Ok(g) => g
+        Err(_) =>
+            assert false, "e1m1.wad loads"
+            game_from_file(WAD).unwrap()
+    game.on_key(GameKey.Enter)
+    assert game.phase() == Phase.Play
+    var keys: TermKeys = TermKeys.new()
+    for b in answer
+        keys.feed(@&game, b)
+    Rig { game: game, keys: keys, pacer: Pacer.new(), tic: 0 }
+
+impl Rig
+    fn type_bytes(self: @&Rig, bytes: StrView)
+        for b in bytes
+            self.keys.feed(@&self.game, b)
+
+
+# Run exactly the next tic, at its first nanosecond, and say where it left
+# the player.
+[[test_helper]]
+fn next_tic(rig: @&Rig) -> Pose
+    rig.tic += 1
+    let now: Duration = duration_ns((rig.tic * NS_PER_SEC + TICRATE - 1) / TICRATE)
+    let ran: i64 = rig.keys.catch_up(@&rig.game, @&rig.pacer, now, held_none())
+    assert ran == 1, "one tic"
+    pose_of(@rig.game)
+
+# The square of the distance from `a` to `b`.
+fn step2(a: Pose, b: Pose) -> i64
+    (b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)
+
+fn moved(a: Pose, b: Pose) -> bool
+    a.x != b.x or a.y != b.y
+
+[[test]]
+fn test_term_keys_held_up_walks_every_tic_from_the_first() -> i32
+    var rig: Rig = in_play(ANSWER_EVENTS)
+    assert rig.keys.reports_releases()
+    rig.type_bytes(UP_PRESS)
+    var last: Pose = pose_of(@rig.game)
+    for _ in 0..TICRATE
+        let now: Pose = next_tic(@&rig)
+        assert moved(last, now), "forward every tic while Up is held"
+        last = now
+    rig.type_bytes(UP_RELEASE)
+    let after: Pose = next_tic(@&rig)
+    assert not moved(last, after), "the release stops the walk"
+    0
+
+[[test]]
+fn test_term_keys_up_and_right_walk_and_turn_on_the_same_tics() -> i32
+    var rig: Rig = in_play(ANSWER_EVENTS)
+    rig.type_bytes(UP_PRESS)
+    var last: Pose = next_tic(@&rig)
+    rig.type_bytes(RIGHT_PRESS)
+    for _ in 0..10
+        let now: Pose = next_tic(@&rig)
+        assert moved(last, now), "still walking"
+        assert now.angle != last.angle, "and turning"
+        last = now
+    0
+
+[[test]]
+fn test_term_keys_releasing_right_stops_the_turn_and_not_the_walk() -> i32
+    var rig: Rig = in_play(ANSWER_EVENTS)
+    rig.type_bytes(UP_PRESS)
+    rig.type_bytes(RIGHT_PRESS)
+    var last: Pose = next_tic(@&rig)
+    rig.type_bytes(RIGHT_RELEASE)
+    for _ in 0..10
+        let now: Pose = next_tic(@&rig)
+        assert moved(last, now), "walking"
+        assert now.angle == last.angle, "not turning"
+        last = now
+    0
+
+[[test]]
+fn test_term_keys_a_repeat_changes_nothing() -> i32
+    var rig: Rig = in_play(ANSWER_EVENTS)
+    # A repeat of a key not held does not hold it.
+    rig.type_bytes(UP_REPEAT)
+    let start: Pose = pose_of(@rig.game)
+    let still: Pose = next_tic(@&rig)
+    assert not moved(start, still), "a repeat alone does not walk"
+    # A repeat of a held key neither adds a step nor lets it go.
+    rig.type_bytes(UP_PRESS)
+    rig.type_bytes(RIGHT_PRESS)
+    rig.type_bytes(RIGHT_REPEAT)
+    rig.type_bytes(RIGHT_REPEAT)
+    var last: Pose = next_tic(@&rig)
+    rig.type_bytes(UP_REPEAT)
+    let now: Pose = next_tic(@&rig)
+    assert moved(last, now)
+    assert now.angle != last.angle
+    0
+
+[[test]]
+fn test_term_keys_a_terminal_without_releases_taps_each_press() -> i32
+    var rig: Rig = in_play(ANSWER_PRESSES)
+    assert not rig.keys.reports_releases()
+    rig.type_bytes(UP_PRESS)
+    let start: Pose = pose_of(@rig.game)
+    let first: Pose = next_tic(@&rig)
+    assert moved(start, first), "the press walks one tic"
+    let second: Pose = next_tic(@&rig)
+    assert not moved(first, second), "and no more: no release will come"
+    0
+
+[[test]]
+fn test_term_keys_no_answer_is_a_terminal_without_releases() -> i32
+    var rig: Rig = in_play("")
+    assert not rig.keys.reports_releases()
+    rig.type_bytes(UP_PRESS)
+    let first: Pose = next_tic(@&rig)
+    let second: Pose = next_tic(@&rig)
+    assert not moved(first, second)
+    0
+
+[[test]]
+fn test_term_keys_hold_shift_until_its_release() -> i32
+    var rig: Rig = in_play(ANSWER_EVENTS)
+    rig.type_bytes(UP_PRESS)
+    let start: Pose = pose_of(@rig.game)
+    let walk: Pose = next_tic(@&rig)
+    rig.type_bytes(SHIFT_PRESS)
+    let run: Pose = next_tic(@&rig)
+    rig.type_bytes(SHIFT_RELEASE)
+    let walk_again: Pose = next_tic(@&rig)
+    assert step2(start, walk) < step2(walk, run), "Shift held runs"
+    assert step2(run, walk_again) < step2(walk, run), "its release walks again"
+    0
+
+[[test]]
+fn test_term_keys_ctrl_c_quits() -> i32
+    var rig: Rig = in_play(ANSWER_EVENTS)
+    rig.type_bytes(CTRL_C)
+    assert rig.game.phase() == Phase.Quit
+    0
+
+[[test]]
+fn test_term_keys_a_lone_escape_flushes_to_the_menu() -> i32
+    var rig: Rig = in_play(ANSWER_EVENTS)
+    rig.type_bytes("\e")
+    assert rig.keys.pending()
+    rig.keys.flush(@&rig.game)
+    assert rig.game.phase() == Phase.Menu
+    0
+
+# A key let go before the next tic still counts: the press holds it for the
+# tics the next frame runs.
+[[test]]
+fn test_term_keys_a_tap_within_a_frame_still_moves() -> i32
+    var rig: Rig = in_play(ANSWER_EVENTS)
+    rig.type_bytes(UP_PRESS)
+    rig.type_bytes(UP_RELEASE)
+    let start: Pose = pose_of(@rig.game)
+    let first: Pose = next_tic(@&rig)
+    assert moved(start, first), "the tap walks"
+    let second: Pose = next_tic(@&rig)
+    assert not moved(first, second), "and only for the frame after it"
+    0

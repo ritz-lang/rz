@@ -4,7 +4,9 @@
 # Bytes in, screen state out: no I/O. A VT parser (term/parser.ritz) turns
 # the stream into actions and this applies them, so `write` is the terminal,
 # not a byte dump. Unknown sequences change nothing. A query (DSR, DA) puts
-# its reply in take_reply for the caller to write back.
+# its reply in take_reply for the caller to write back. The kitty keyboard
+# flags a program pushes (`CSI > flags u`) are kept here for the key encoder
+# (input/key_event.ritz) to read through key_flags.
 
 import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.option { Option }
@@ -21,6 +23,14 @@ import term.pen { Pen }
 
 const BLANK: u8 = ' '
 const TAB_STOP: i64 = 8
+# How many kitty keyboard flag entries the stack keeps; a push onto a full
+# stack drops the oldest, as kitty does.
+const KEY_FLAGS_DEPTH: i64 = 8
+
+# How `CSI = flags ; mode u` changes the top kitty keyboard flags.
+const KEY_FLAGS_REPLACE: i64 = 1
+const KEY_FLAGS_SET: i64 = 2
+const KEY_FLAGS_CLEAR: i64 = 3
 
 # Rows lo..hi changed since the last take_dirty; lo == hi for none.
 pub struct RowRange
@@ -91,6 +101,8 @@ pub struct Cells
     view_top: i64           # absolute line shown at the viewport's top row
     drawn_row: i64          # caret cell last drawn; -1 for none
     drawn_col: i64
+    key_flags: [8]u32       # the kitty keyboard flags stack, oldest first
+    key_depth: i64          # entries in key_flags; 0 is the legacy keyboard
 
 impl Cells
     # A blank grid, cursor at the top left. Each edge is at least 1.
@@ -123,7 +135,9 @@ impl Cells
             scrolled: 0,
             view_top: 0,
             drawn_row: -1,
-            drawn_col: -1
+            drawn_col: -1,
+            key_flags: [0; 8],
+            key_depth: 0
         }
 
     # The screen's width in columns.
@@ -330,6 +344,11 @@ impl Cells
             Some(action) => self.apply(action)
             None => pass
 
+    # The kitty keyboard flags the program asked for, the top of its stack:
+    # 0 when it asked for none, so keys go as a legacy terminal sends them.
+    pub fn key_flags(self: @Cells) -> u32
+        if self.key_depth == 0 then 0 else self.key_flags[self.key_depth - 1]
+
     # The query replies (DSR, DA) buffered since the last call, then empty.
     pub fn take_reply(self: @&Cells) -> String
         let text: String = string_from(self.reply.as_view())
@@ -527,11 +546,15 @@ impl Cells
         self.drawn_row = -1
         self.drawn_col = -1
         self.scrolled = 0
+        self.key_depth = 0
         self.mark(0, self.rows)
 
     # --- CSI -------------------------------------------------------------
 
     fn do_csi(self: @&Cells, c: @Csi)
+        if c.final_byte == 'u' and c.private_marker != 0
+            self.keyboard_flags(c)
+            return
         if c.private_marker == '?'
             if c.final_byte == 'h'
                 self.set_modes(c, true)
@@ -827,6 +850,46 @@ impl Cells
         self.view_top = self.screens.total()
         self.scrolled = 0
         self.mark(0, self.rows)
+
+    # --- kitty keyboard flags ------------------------------------------
+
+    # `CSI > f u` pushes f, `CSI < n u` pops n, `CSI = f ; m u` changes the
+    # top, `CSI ? u` asks for it.
+    fn keyboard_flags(self: @&Cells, c: @Csi)
+        match c.private_marker
+            '>' => self.push_key_flags(param(c, 0) as u32)
+            '<' => self.pop_key_flags(amount(c, 0, 1))
+            '=' => self.set_key_flags(param(c, 0) as u32, amount(c, 1, KEY_FLAGS_REPLACE))
+            '?' =>
+                self.reply.push_str("\e[?")
+                self.reply.push_i64(self.key_flags() as i64)
+                self.reply.push('u')
+            _ => pass
+
+    fn push_key_flags(self: @&Cells, flags: u32)
+        if self.key_depth == KEY_FLAGS_DEPTH
+            for i in 1..KEY_FLAGS_DEPTH
+                self.key_flags[i - 1] = self.key_flags[i]
+            self.key_depth -= 1
+        self.key_flags[self.key_depth] = flags
+        self.key_depth += 1
+
+    fn pop_key_flags(self: @&Cells, n: i64)
+        self.key_depth = if n >= self.key_depth then 0 else self.key_depth - n
+
+    # On an empty stack the change applies to a new entry; an unknown mode
+    # changes nothing.
+    fn set_key_flags(self: @&Cells, flags: u32, mode: i64)
+        if self.key_depth == 0
+            self.push_key_flags(0)
+        let top: i64 = self.key_depth - 1
+        let old: u32 = self.key_flags[top]
+        if mode == KEY_FLAGS_REPLACE
+            self.key_flags[top] = flags
+        else if mode == KEY_FLAGS_SET
+            self.key_flags[top] = old | flags
+        else if mode == KEY_FLAGS_CLEAR
+            self.key_flags[top] = old & ~flags
 
     # --- queries ---------------------------------------------------------
 

@@ -1,0 +1,73 @@
+# term_keys: a terminal's key stream as the keys the game holds.
+#
+# A terminal that speaks the kitty keyboard protocol reports each key's
+# press, repeat and release once the program pushes its flags
+# (ritzlib.termsession term_push_key_flags). Then a key is held from its
+# press to its release, and a repeat changes nothing. A terminal that does
+# not answer the flags query sends presses alone, and each one is a tap,
+# held for the tics of the next frame; so is a press whose release arrives
+# before those tics run.
+import ritzlib.keyflags { KEYS_REPORT_EVENTS, KeyTransition }
+import ritzlib.termsession { KeyDecoder, KeyReport, key_decoder }
+import ritzlib.time { Duration }
+
+import lib.input { Held, held_none }
+import lib.pace { Pacer }
+import lib.play { Game, GameKey, game_key_from, held_or, hold_set }
+
+# The keys a terminal holds for the game.
+pub struct TermKeys
+    decoder: KeyDecoder
+    held: Held                  # pressed and not yet released
+    taps: Held                  # pressed since the last frame's tics: held for the next
+
+impl TermKeys
+    # No key held, and no answer from the terminal yet.
+    pub fn new() -> TermKeys
+        TermKeys { decoder: key_decoder(), held: held_none(), taps: held_none() }
+
+    # Whether the terminal reports releases: it answered the flags query
+    # with the event-types flag.
+    pub fn reports_releases(self: @TermKeys) -> bool
+        match self.decoder.key_flags()
+            Some(flags) => (flags & KEYS_REPORT_EVENTS) != 0
+            None => false
+
+    # One byte from the terminal. A key it completes is held, let go or
+    # tapped, and a press also goes to the menu.
+    pub fn feed(self: @&TermKeys, game: @&Game, b: u8)
+        match self.decoder.feed_event(b)
+            Some(event) => self.apply(game, event)
+            None => pass
+        match self.decoder.take_held_event()
+            Some(event) => self.apply(game, event)
+            None => pass
+
+    # Whether a sequence is open, waiting for more bytes.
+    pub fn pending(self: @TermKeys) -> bool
+        self.decoder.pending()
+
+    # End a sequence nothing followed in time: a lone ESC is Escape.
+    pub fn flush(self: @&TermKeys, game: @&Game)
+        match self.decoder.flush()
+            Some(key) => self.apply(game, KeyReport.press(key))
+            None => pass
+
+    # Every tic due at `now`, holding the keys `device` holds and the
+    # terminal's. A tap is let go once a tic has run with it.
+    pub fn catch_up(self: @&TermKeys, game: @&Game, pacer: @&Pacer, now: Duration,
+                    device: Held) -> i64
+        game.catch_up_taps(pacer, now, held_or(device, self.held), @&self.taps)
+
+    fn apply(self: @&TermKeys, game: @&Game, event: KeyReport)
+        let which: GameKey = game_key_from(event.key)
+        match event.action
+            KeyTransition.Press =>
+                # A tap too, so a key let go before the next tic still
+                # moves for the tics of the next frame.
+                hold_set(@&self.taps, which, true)
+                if self.reports_releases()
+                    hold_set(@&self.held, which, true)
+                game.on_key(which)
+            KeyTransition.Repeat => pass
+            KeyTransition.Release => hold_set(@&self.held, which, false)

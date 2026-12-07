@@ -1,23 +1,29 @@
 # doom: the menu and one map. `--dump FILE` writes the menu and exits;
 # `--help` prints the usage and exits.
 # With no terminal, one frame is drawn and the process exits. A terminal
-# reads keys until the menu's Quit.
-import ritzlib.fd { Fd, fd_stdin }
+# reads keys until the menu's Quit; one that reports key releases holds each
+# key until its release.
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_stdin, fd_stdout }
 import ritzlib.fs { write_file_bytes }
 import ritzlib.gvec { Vec, vec_with_cap, vec_zeroed }
 import ritzlib.instant { Instant }
+import ritzlib.keyflags { KEYS_ALL_AS_ESCAPES, KEYS_DISAMBIGUATE, KEYS_REPORT_EVENTS }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.strview { StrView }
-import ritzlib.termsession { KeyDecoder, key_decoder, term_enter_raw }
+import ritzlib.termsession { KeyFlagsPushed, term_enter_raw, term_push_key_flags }
 import ritzlib.timedread { wait_readable }
 
-import lib.input { Held, held_none }
+import lib.input { held_none }
 import lib.pace { Pacer }
-import lib.play { Game, Phase, game_from_file, hold_key }
+import lib.play { Game, Phase, game_from_file }
+import lib.term_keys { TermKeys }
 
 const VIEW_W: i64 = 320
 const VIEW_H: i64 = 200
 const USAGE: StrView = "Usage: doom [--dump FILE] [WAD]"
+# Every key as a report with its release: Shift, Ctrl and Alt included.
+const KEY_FLAGS: u32 = KEYS_DISAMBIGUATE | KEYS_REPORT_EVENTS | KEYS_ALL_AS_ESCAPES
 
 pub fn main(args: Span<StrView>) -> i32
     var wad: StrView = "test/fixtures/e1m1.wad"
@@ -45,6 +51,9 @@ pub fn main(args: Span<StrView>) -> i32
             let raw = term_enter_raw(fd_stdin().raw())
             if raw.is_err()
                 return 0
+            # Popped when this returns, so the shell gets the keys it expects.
+            let out: i32 = fd_stdout().raw()
+            let reports: Result<KeyFlagsPushed, Errno> = term_push_key_flags(out, KEY_FLAGS)
             play_keys(@&game, fd_stdin())
 
 fn write_menu(game: @Game, path: StrView) -> i32
@@ -73,9 +82,7 @@ fn write_menu(game: @Game, path: StrView) -> i32
             1
 
 fn play_keys(game: @&Game, input: Fd) -> i32
-    var decoder: KeyDecoder = key_decoder()
-    var sticky: Held = held_none()
-    var pulse: Held = held_none()
+    var keys: TermKeys = TermKeys.new()
     let origin: Instant = Instant.now()
     var pacer: Pacer = Pacer.new()
     var buf: [256]u8
@@ -90,25 +97,13 @@ fn play_keys(game: @&Game, input: Fd) -> i32
                             if n <= 0
                                 return 0
                             got = true
-                            var k: i64 = 0
-                            while k < n
-                                feed(game, @&decoder, @&pulse, chunk[k])
-                                k += 1
+                            for k in 0..n
+                                keys.feed(game, chunk[k])
                         Err(_) => pass
             Err(_) => pass
-        if decoder.pending() and not got
-            match decoder.flush()
-                Some(key) => game.on_key(hold_key(@&pulse, key))
-                None => pass
+        if keys.pending() and not got
+            keys.flush(game)
         if game.phase() == Phase.Quit
             return 0
-        game.catch_up_taps(@&pacer, origin.elapsed(), sticky, @&pulse)
+        keys.catch_up(game, @&pacer, origin.elapsed(), held_none())
     0
-
-fn feed(game: @&Game, decoder: @&KeyDecoder, pulse: @&Held, byte: u8)
-    match decoder.feed(byte)
-        Some(key) => game.on_key(hold_key(pulse, key))
-        None => pass
-    match decoder.take_held()
-        Some(key) => game.on_key(hold_key(pulse, key))
-        None => pass

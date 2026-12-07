@@ -1,17 +1,27 @@
-# harland: Freedoom's first map on the Prism framebuffer.
-# The frame is mapped and filled before the wad is read. Keys move, and the
-# picture stays up until the menu's Quit or Ctrl-C. A missing map keeps that
-# first frame. The game runs 35 tics a second of clock however fast frames
-# draw; on quit it prints how long it was played, the tics that ran in that
-# time and how far the player moved.
+# harland: Freedoom's first map on Prism.
+# Started with a display connection (prism-session grants one on stdin), it
+# is a fullscreen Prism client: prismd composites its frames and sends it
+# each key's press and release. Otherwise it maps the framebuffer itself,
+# filled before the wad is read, and reads keys from its terminal: one that
+# reports key releases (a Prism pane does, once DOOM pushes the kitty
+# keyboard flags) holds each key until its release, any other taps it for a
+# tic per press. Keys move, and the picture stays up until the menu's Quit
+# or Ctrl-C; a missing map keeps the first frame. The game runs 35 tics a
+# second of clock however fast frames draw. On quit it prints how long it
+# was played, the tics run in that time, how far the player moved and the
+# frames a second it showed.
 import ritzlib.errno { Errno }
-import ritzlib.fd { Fd, fd_stdin }
+import ritzlib.fd { Fd, fd_stdin, fd_stdout }
 import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.input { InputPoll, input_poll }
+import ritzlib.keyflags { KEYS_ALL_AS_ESCAPES, KEYS_DISAMBIGUATE, KEYS_REPORT_EVENTS }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.strview { StrView }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.termsession { KeyDecoder, TermSession, key_decoder, term_enter_raw }
+import ritzlib.termsession {
+    KeyDecoder, KeyFlagsPushed, TermSession, key_decoder, term_enter_raw, term_push_key_flags,
+}
 import ritzlib.timedread { wait_readable }
 import ritzlib.instant { Instant }
 import ritzlib.time { Duration, sleep_ms }
@@ -19,21 +29,29 @@ import ritzlib.time { Duration, sleep_ms }
 import prism.backend.gop { GopMode, PixelOrder }
 import prism.backend.harland_fb { fb_info, fb_map }
 
+import lib.granted { play_granted }
+
 import lib.device { hold_event }
-import lib.gpu_blit { GpuFrame, GpuPresent, GpuSize, GpuView }
 import lib.input { Held, held_none }
 import lib.letterbox { Letterbox }
 import lib.pace { Pacer }
-import lib.play { Game, GameKey, Phase, game_from_file, game_key_from, hold_key }
+import lib.play { Game, GameKey, Phase, game_from_file, game_key_from }
 import lib.play_log { PlayLog }
 import lib.raster { present_nearest }
 import lib.screen { FitError }
+import lib.term_keys { TermKeys }
 
 const VIEW_W: i64 = 320
 const VIEW_H: i64 = 200
+# Every key as a report with its release: Shift, Ctrl and Alt included.
+const KEY_FLAGS: u32 = KEYS_DISAMBIGUATE | KEYS_REPORT_EVENTS | KEYS_ALL_AS_ESCAPES
 
 pub fn main(args: Span<StrView>) -> i32
     let path: StrView = if args.len >= 2 then args[1] else "/share/doom/e1m1.wad"
+    let stdin: Fd = fd_stdin()
+    match play_granted(@stdin, path)
+        Some(code) => return code
+        None => pass
     loop
         match fb_info()
             Ok(info) =>
@@ -61,6 +79,12 @@ fn session(mode: GopMode, frame: Span<u32>, path: StrView) -> i32
     let raw: Result<TermSession, Errno> = term_enter_raw(fd_stdin().raw())
     if raw.is_err()
         print("doom: stdin is not a terminal; keys wait for Enter\n")
+    # Popped when this returns, so the shell gets the keys it expects.
+    var reports: Option<KeyFlagsPushed> = None
+    if raw.is_ok()
+        match term_push_key_flags(fd_stdout().raw(), KEY_FLAGS)
+            Ok(pushed) => reports = Some(pushed)
+            Err(_) => pass
     match game_from_file(path)
         Err(_) => wait_for_quit()
         Ok(loaded) => play(loaded, mode, frame)
@@ -77,45 +101,34 @@ fn play(loaded: Game, mode: GopMode, frame: Span<u32>) -> i32
             return 1
     var color: Vec<u8> = vec_zeroed<u8>(VIEW_W * VIEW_H * 4)
     var sticky: Held = held_none()
-    var pulse: Held = held_none()
-    var decoder: KeyDecoder = key_decoder()
+    var keys: TermKeys = TermKeys.new()
     let input: Fd = fd_stdin()
     let origin: Instant = Instant.now()
     var pacer: Pacer = Pacer.new()
     var log: PlayLog = PlayLog.new()
-    var gpu: GpuPresent = GpuPresent.open(mode.width, mode.height)
     loop
         read_device(@&game, @&sticky)
-        read_bytes(@&game, @&decoder, @&pulse, input)
+        read_bytes(@&game, @&keys, input)
         if game.phase() == Phase.Quit
             report(@log, @game)
             return 0
         let now: Duration = origin.elapsed()
         log.watch(@game, now)
-        let ran: i64 = game.catch_up_taps(@&pacer, now, sticky, @&pulse)
+        let ran: i64 = keys.catch_up(@&game, @&pacer, now, sticky)
         log.count(@game, ran)
         if game.phase() == Phase.Quit
             report(@log, @game)
             return 0
         if game.draw(span_from_vec<u8>(@color), VIEW_W, VIEW_H)
-            let view: [u8] = span_from_vec<u8>(@color)
-            let posted: bool = gpu.ready() and gpu.present(
-                GpuView { pixels: view, size: GpuSize { width: VIEW_W, height: VIEW_H } },
-                GpuFrame {
-                    pixels: frame,
-                    size: GpuSize { width: mode.width, height: mode.height },
-                    stride: mode.stride,
-                    order: mode.order,
-                }).is_some()
-            if not posted
-                let _ = screen.present(view, frame)
+            let _ = screen.present(span_from_vec<u8>(@color), frame)
+            log.shown(@game)
         sleep_ms(pacer.ms_until_next(origin.elapsed()))
 
-# Print the time in play, its tics and the player's move in map units, for
-# the Prism boot test.
+# Print the time in play, its tics, the player's move in map units and the
+# frames a second shown, for the Prism boot test.
 fn report(log: @PlayLog, game: @Game)
     match log.summary(game)
-        Some(s) => print("doom: played {s.ms} ms, {s.tics} tics, moved {s.dx} {s.dy}\n")
+        Some(s) => s.report()
         None => pass
 
 # The first frame is already up. Stay until Escape or Ctrl-C.
@@ -165,7 +178,7 @@ fn read_device(game: @&Game, sticky: @&Held)
             InputPoll.Empty => return
             InputPoll.NoDevice => return
 
-fn read_bytes(game: @&Game, decoder: @&KeyDecoder, pulse: @&Held, input: Fd)
+fn read_bytes(game: @&Game, keys: @&TermKeys, input: Fd)
     var buf: [256]u8
     let chunk: Span<u8> = @buf
     var got: bool = false
@@ -175,19 +188,9 @@ fn read_bytes(game: @&Game, decoder: @&KeyDecoder, pulse: @&Held, input: Fd)
                 match input.read(chunk)
                     Ok(n) =>
                         got = n > 0
-                        var k: i64 = 0
-                        while k < n
-                            match decoder.feed(chunk[k])
-                                Some(key) => game.on_key(hold_key(pulse, key))
-                                None => pass
-                            match decoder.take_held()
-                                Some(key) => game.on_key(hold_key(pulse, key))
-                                None => pass
-                            k += 1
+                        for k in 0..n
+                            keys.feed(game, chunk[k])
                     Err(_) => pass
         Err(_) => pass
-    if decoder.pending() and not got
-        match decoder.flush()
-            Some(key) => game.on_key(hold_key(pulse, key))
-            None => pass
-
+    if keys.pending() and not got
+        keys.flush(game)
