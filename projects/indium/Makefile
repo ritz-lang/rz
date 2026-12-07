@@ -559,7 +559,7 @@ prism: prism-image $(PRISM_STORAGE)
 	$(PANDA_RENDER) daemon $(PANDA_SHM) $(PANDA_ASSETS) > $(abspath $(BUILD_DIR)/panda-daemon.log) 2>&1 & pid=$$!; \
 	bash ./tools/prism_qemu.sh $(word 2,$(QEMU_CPU)) \
 		$(PRISM_QEMU) -serial $(PRISM_SERIAL) $(QEMU_DISPLAY) -no-reboot ; \
-	ec=$$?; kill $$pid 2>/dev/null || true; wait $$pid 2>/dev/null || true; exit $$ec
+	ec=$$?; kill $$pid 2>/dev/null; wait $$pid 2>/dev/null; exit $$ec
 
 # Wipe prism's persistent /home on purpose: the only other way is deleting
 # PRISM_STORAGE (or `make clean`, which wipes all of build/). A rebuild of

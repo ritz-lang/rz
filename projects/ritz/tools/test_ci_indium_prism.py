@@ -202,7 +202,9 @@ def test_prism_target_boots_the_devices_the_gate_types_into():
     script's default drive there) and `make prism`'s persistent /home disk
     (AGAST #6083), which the shared script machine this test compares
     against does not carry — that disk gets its own machine shape
-    (`qemu_home`) and its own dedicated boot stage in test_prism_boot.sh."""
+    (`qemu_home`) and its own dedicated boot stage in test_prism_boot.sh.
+    Likewise `make prism`'s panda ivshmem window, which only exists beside
+    the host's vkrender daemon that target starts."""
     r = _make("prism")
     assert r.returncode == 0, r.stderr
     qemu = _qemu_devices(_qemu_line(r.stdout))
@@ -210,6 +212,7 @@ def test_prism_target_boots_the_devices_the_gate_types_into():
         d for d in qemu
         if not d.startswith("virtio-blk-pci,drive=boot")
         and not d.startswith("virtio-blk-pci,drive=storage")
+        and not d.startswith("ivshmem-plain,memdev=panda-mb")
     ]
     script_devices = _boot_script_devices()
     assert KEYBOARD_DEV in script_devices, script_devices
