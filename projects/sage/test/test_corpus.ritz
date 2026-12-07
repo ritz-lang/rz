@@ -1,0 +1,249 @@
+# The pinned test262 corpus, driven through the built `sage` binary.
+# Each file's own frontmatter is the expected verdict. A skip is an
+# exclusion with a written reason, and it is not counted as a pass.
+
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec }
+import ritzlib.process { spawn }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import src.front { Front, Phase, RunVerdict, judge_run, parse_front }
+
+const ARITH: StrView = "language/expressions/addition/S11.6.1_A2.4_T1.js"
+const CALL: StrView = "language/statements/return/S12.9_A3.js"
+const TRY_CATCH: StrView = "language/statements/try/S12.14_A1.js"
+const SYNTAX: StrView = "language/asi/S7.9_A6.2_T2.js"
+const RUNTIME_REF: StrView = "language/statements/const/global-use-before-initialization-in-declaration-statement.js"
+
+fn bytes_as_text(buf: @Vec<u8>) -> StrView
+    let span: [u8] = buf[0..buf.len]
+    span.as_strview()
+
+fn fail_reason(text: StrView) -> RunVerdict
+    RunVerdict.Fail(string_from(text))
+
+# Run `./sage` on `path` and judge the exit status and stderr from the
+# file's frontmatter.
+fn verdict_of(path: StrView) -> RunVerdict
+    let body: String = match read_file(path)
+        Ok(text) => text
+        Err(_) => return fail_reason("cannot read the corpus file")
+    let front: Front = match parse_front(body.as_view())
+        Ok(parsed) => parsed
+        Err(err) => return RunVerdict.Fail(err.describe())
+    let args: [1]StrView = [path]
+    var child = match spawn("./sage", @args)
+        Ok(proc) => proc
+        Err(_) => return fail_reason("cannot run sage")
+    let err_buf: Vec<u8> = child.read_stderr_all()
+    let out_buf: Vec<u8> = child.read_stdout_all()
+    let drained: i64 = out_buf.len
+    if drained < 0
+        return fail_reason("stdout length")
+    let status = match child.wait()
+        Ok(st) => st
+        Err(_) => return fail_reason("cannot wait for sage")
+    let code: i32 = if status.success() then 0 else 1
+    let err: StrView = bytes_as_text(@err_buf)
+    judge_run(front, code, err)
+
+# The four behaviours are properties of these files, read from the file.
+[[test_helper]]
+fn check_behaviour(path: StrView, source: StrView, front: @Front)
+    if path.ends_with(ARITH)
+        match front.negative
+            None => pass
+            Some(_) =>
+                assert false, "the arithmetic file is a positive test"
+        assert source.contains("+"), "the arithmetic file adds"
+    if path.ends_with(CALL)
+        match front.negative
+            None => pass
+            Some(_) =>
+                assert false, "the function file is a positive test"
+        assert source.contains("function"), "the file declares a function"
+        assert source.contains("return"), "the file returns"
+    if path.ends_with(TRY_CATCH)
+        match front.negative
+            None => pass
+            Some(_) =>
+                assert false, "the try file is a positive test"
+        assert source.contains("try"), "the file has try"
+        assert source.contains("catch"), "the file has catch"
+    if path.ends_with(SYNTAX)
+        match front.negative
+            Some(neg) =>
+                assert neg.phase == Phase.Parse, "the syntax file's phase is parse"
+                assert neg.type_name.eq("SyntaxError"), "the syntax file names SyntaxError"
+            None =>
+                assert false, "the syntax file is a negative test"
+    if path.ends_with(RUNTIME_REF)
+        match front.negative
+            Some(neg) =>
+                assert neg.phase == Phase.Runtime, "the reference file's phase is runtime"
+                assert neg.type_name.eq("ReferenceError"), "the reference file names ReferenceError"
+            None =>
+                assert false, "the reference file is a negative test"
+
+# 0 when the run matches the frontmatter.
+[[test_helper]]
+fn judge_listed(path: StrView) -> i32
+    let body: String = match read_file(path)
+        Ok(text) => text
+        Err(_) =>
+            print("FAIL {path} cannot read\n")
+            return 1
+    let front: Front = match parse_front(body.as_view())
+        Ok(parsed) => parsed
+        Err(_) =>
+            print("FAIL {path} frontmatter\n")
+            return 1
+    check_behaviour(path, body.as_view(), @front)
+    match verdict_of(path)
+        Pass =>
+            print("pass {path}\n")
+            if path.ends_with(ARITH)
+                print("behaviour arithmetic {path}\n")
+            if path.ends_with(CALL)
+                print("behaviour function-call {path}\n")
+            if path.ends_with(TRY_CATCH)
+                print("behaviour try-catch {path}\n")
+            if path.ends_with(SYNTAX)
+                print("behaviour negative-SyntaxError {path}\n")
+            if path.ends_with(RUNTIME_REF)
+                print("behaviour negative-ReferenceError {path}\n")
+            return 0
+        Fail(why) =>
+            let message: StrView = why.as_view()
+            print("FAIL {path} {message}\n")
+            return 1
+
+# 0 when the file fails its own frontmatter, which is why it is excluded.
+[[test_helper]]
+fn exclusion_holds(path: StrView, reason: StrView) -> i32
+    if reason.len == 0
+        assert false, "a skip has a written reason"
+        return 1
+    match verdict_of(path)
+        Pass =>
+            print("FAIL {path} an exclusion passed\n")
+            return 1
+        Fail(_) =>
+            print("skip {path} {reason}\n")
+            return 0
+
+[[test_helper]]
+fn corpus_path(rel: StrView) -> String
+    var full: String = string_from("corpus/test262/")
+    let pushed: bool = full.push_str(rel)
+    assert pushed, "the corpus path fits"
+    full
+
+[[test]]
+fn test_corpus_matches_frontmatter() -> i32
+    let list_body: String = match read_file("corpus/run.txt")
+        Ok(text) => text
+        Err(_) =>
+            assert false, "corpus/run.txt is readable"
+            return 1
+    var rest: StrView = list_body.as_view()
+    var passes: i64 = 0
+    var failures: i64 = 0
+    var saw_arith: bool = false
+    var saw_call: bool = false
+    var saw_try: bool = false
+    var saw_syntax: bool = false
+    while rest.len > 0
+        let nl: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(nl).trim()
+        rest = rest.skip(nl + 1)
+        if line.len == 0 or line.get(0) == '#'
+            continue
+        let full: String = corpus_path(line)
+        let path: StrView = full.as_view()
+        if judge_listed(path) == 0
+            passes += 1
+            if path.ends_with(ARITH)
+                saw_arith = true
+            if path.ends_with(CALL)
+                saw_call = true
+            if path.ends_with(TRY_CATCH)
+                saw_try = true
+            if path.ends_with(SYNTAX)
+                saw_syntax = true
+        else
+            failures += 1
+    let skip_body: String = match read_file("corpus/exclusions.txt")
+        Ok(text) => text
+        Err(_) =>
+            assert false, "corpus/exclusions.txt is readable"
+            return 1
+    var skips: StrView = skip_body.as_view()
+    var skip_count: i64 = 0
+    while skips.len > 0
+        let nl: i64 = skips.find_byte('\n')
+        let line: StrView = skips.take(nl).trim()
+        skips = skips.skip(nl + 1)
+        if line.len == 0 or line.get(0) == '#'
+            continue
+        let tab: i64 = line.find_byte('\t')
+        if tab >= line.len
+            print("FAIL {line} a skip needs a reason\n")
+            failures += 1
+            continue
+        let rel: StrView = line.take(tab).trim()
+        let reason: StrView = line.skip(tab + 1).trim()
+        let full: String = corpus_path(rel)
+        if exclusion_holds(full.as_view(), reason) == 0
+            skip_count += 1
+        else
+            failures += 1
+    print("corpus passes {passes} failures {failures}\n")
+    print("corpus skips {skip_count}\n")
+    assert passes >= 30, "at least 30 corpus files pass"
+    assert failures == 0, "no corpus file fails its frontmatter"
+    assert saw_arith, "an arithmetic file passed"
+    assert saw_call, "a function call and return passed"
+    assert saw_try, "a try and catch passed"
+    assert saw_syntax, "a negative SyntaxError passed"
+    assert skip_count >= 1, "a skip is recorded with its reason"
+    0
+
+# `sage --corpus DIR` runs the pinned list through the shipped binary.
+# The summary is the binary's own report of those runs.
+[[test]]
+fn test_corpus_command_runs_the_pinned_files() -> i32
+    let args: [2]StrView = ["--corpus", "corpus"]
+    var child = match spawn("./sage", @args)
+        Ok(proc) => proc
+        Err(_) =>
+            assert false, "spawn sage --corpus"
+            return 1
+    let err_buf: Vec<u8> = child.read_stderr_all()
+    let out_buf: Vec<u8> = child.read_stdout_all()
+    let drained: i64 = err_buf.len
+    if drained < 0
+        assert false, "stderr length"
+        return 1
+    let status = match child.wait()
+        Ok(st) => st
+        Err(_) =>
+            assert false, "wait for sage --corpus"
+            return 1
+    let out: StrView = bytes_as_text(@out_buf)
+    assert status.success(), "sage --corpus exits 0"
+    assert out.contains("pass language/expressions/addition/S11.6.1_A2.4_T1.js"), "the arithmetic file ran"
+    assert out.contains("behaviour arithmetic"), "arithmetic is named"
+    assert out.contains("pass language/statements/return/S12.9_A3.js"), "the function file ran"
+    assert out.contains("behaviour function-call"), "the function call is named"
+    assert out.contains("pass language/statements/try/S12.14_A1.js"), "the try file ran"
+    assert out.contains("behaviour try-catch"), "try and catch is named"
+    assert out.contains("pass language/asi/S7.9_A6.2_T2.js"), "the syntax file ran"
+    assert out.contains("behaviour negative-SyntaxError"), "the syntax error is named"
+    assert out.contains("pass language/statements/const/global-use-before-initialization-in-declaration-statement.js"), "the reference file ran"
+    assert out.contains("behaviour negative-ReferenceError"), "the reference error is named"
+    assert out.contains("skip language/expressions/addition/S11.6.1_A1.js"), "the eval file is a skip"
+    assert out.contains("skip language/expressions/assignment/non-simple-target.js"), "the assignment file is a skip"
+    assert out.contains("corpus passes 38 failures 0"), "thirty-eight files pass and none fail"
+    assert out.contains("corpus skips 3"), "three skips"
+    0

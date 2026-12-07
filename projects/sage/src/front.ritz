@@ -1,0 +1,304 @@
+# test262 frontmatter, and the verdict of one sage run against it.
+#
+# A test file opens with a `/*--- ... ---*/` block. This reads the fields
+# the corpus judges by (`negative`, and the flags that say the file is not
+# a plain script). Every other key is skipped, including the indented
+# continuation of a `|` or `>` block. Views in the result point into the
+# source the caller passed, which must outlive them.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# The phase a `negative` expectation names.
+pub enum Phase
+    Parse
+    Resolution
+    Runtime
+
+impl Phase
+    # The frontmatter word for this phase.
+    pub fn name(self: Phase) -> StrView
+        match self
+            Parse => "parse"
+            Resolution => "resolution"
+            Runtime => "runtime"
+
+    # The phase `text` names, or None.
+    pub fn from_name(text: StrView) -> Option<Phase>
+        match text
+            "parse" => Some(Phase.Parse)
+            "resolution" => Some(Phase.Resolution)
+            "runtime" => Some(Phase.Runtime)
+            _ => None
+
+# A `negative` expectation. `type_name` views the source.
+pub struct Negative
+    phase: Phase
+    type_name: StrView
+
+# Flags that change how a file would be run. Other flags are metadata.
+pub struct FrontFlags
+    only_strict: bool
+    no_strict: bool
+    raw: bool
+    module: bool
+    is_async: bool
+
+pub fn front_flags_new() -> FrontFlags
+    FrontFlags {
+        only_strict: false,
+        no_strict: false,
+        raw: false,
+        module: false,
+        is_async: false,
+    }
+
+# The frontmatter a test file opens with.
+pub struct Front
+    flags: FrontFlags
+    negative: Option<Negative>
+
+# Why the frontmatter did not parse. `BadValue` carries the line in the block.
+pub enum FrontError
+    MissingOpen
+    MissingClose
+    BadValue(i64)
+
+impl FrontError
+    # One line naming the failure.
+    pub fn describe(self: FrontError) -> String
+        var out: String = string_new()
+        match self
+            MissingOpen => format_into(@&out, "no /*--- frontmatter")
+            MissingClose => format_into(@&out, "no ---*/ closing the frontmatter")
+            BadValue(line) => format_into(@&out, "line {line}: cannot read the frontmatter")
+        out
+
+# What one run of a file showed, judged from its frontmatter.
+pub enum RunVerdict
+    Pass
+    Fail(String)
+
+# The frontmatter `source` opens with. Views in the result point into `source`.
+pub fn parse_front(source: StrView) -> Result<Front, FrontError>
+    let open_at: i64 = source.find("/*---")
+    if open_at >= source.len
+        return Err(FrontError.MissingOpen)
+    let after: StrView = source.skip(open_at + 5)
+    let close_at: i64 = after.find("---*/")
+    if close_at >= after.len
+        return Err(FrontError.MissingClose)
+    let body: StrView = after.take(close_at)
+    let base: i64 = base_indent(body)
+
+    var front: Front = Front { flags: front_flags_new(), negative: None }
+    var in_negative: bool = false
+    var draft: NegativeDraft = negative_draft_new()
+    var line_no: i64 = 0
+    var rest: StrView = body
+    while rest.len > 0
+        let nl: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(nl)
+        line_no += 1
+        rest = rest.skip(nl + 1)
+        if line.trim().is_empty()
+            continue
+        if indent_of(line) > base
+            if in_negative
+                feed_negative(@&draft, line, line_no)?
+            continue
+        let top: StrView = line.skip(base)
+        if in_negative
+            front.negative = Some(finish_negative(@draft)?)
+            in_negative = false
+        let pair = match top.split_once(':')
+            Some(p) => p
+            None => return Err(FrontError.BadValue(line_no))
+        let key: StrView = pair.before.trim()
+        let value: StrView = pair.after.trim()
+        match key
+            "flags" =>
+                if value.len > 0
+                    apply_flags(@&front.flags, value, line_no)?
+            "negative" =>
+                if value.len > 0 and value.get(0) == '{'
+                    front.negative = Some(parse_flow_negative(value, line_no)?)
+                else if value.len == 0
+                    in_negative = true
+                    draft = negative_draft_new()
+                    draft.line = line_no
+                else
+                    return Err(FrontError.BadValue(line_no))
+            _ => pass
+    if in_negative
+        front.negative = Some(finish_negative(@draft)?)
+    Ok(front)
+
+# The verdict for one run of a file whose frontmatter is `front`.
+#
+# A positive file passes only by exiting 0. A negative file passes only by
+# exiting non-zero in its own phase, with its named error in `stderr`:
+# a parse expectation needs sage's parse diagnostic (`did not parse`), and
+# a runtime expectation needs an uncaught exception. A resolution
+# expectation does not pass: sage has no resolution phase distinct from
+# running the script.
+pub fn judge_run(front: Front, exit_code: i32, stderr: StrView) -> RunVerdict
+    match front.negative
+        Some(neg) => judge_negative(neg, exit_code, stderr)
+        None =>
+            if exit_code == 0
+                return RunVerdict.Pass
+            var why: String = string_new()
+            format_into(@&why, "positive test exited {exit_code}")
+            RunVerdict.Fail(why)
+
+fn judge_negative(neg: Negative, exit_code: i32, stderr: StrView) -> RunVerdict
+    let want: StrView = neg.type_name
+    let phase: StrView = neg.phase.name()
+    if exit_code == 0
+        var why: String = string_new()
+        format_into(@&why, "expected {want} in {phase}, exited 0")
+        return RunVerdict.Fail(why)
+    match neg.phase
+        Resolution =>
+            var why: String = string_new()
+            format_into(@&why, "expected {want} in resolution, which sage does not separate from running")
+            RunVerdict.Fail(why)
+        Parse =>
+            if stderr.contains(want) and stderr.contains("did not parse")
+                return RunVerdict.Pass
+            var why: String = string_new()
+            format_into(@&why, "expected {want} while parsing")
+            RunVerdict.Fail(why)
+        Runtime =>
+            if stderr.contains("did not parse")
+                var why: String = string_new()
+                format_into(@&why, "expected {want} at runtime, but the script did not parse")
+                return RunVerdict.Fail(why)
+            if stderr.contains("Uncaught") and stderr.contains(want)
+                return RunVerdict.Pass
+            var why: String = string_new()
+            format_into(@&why, "expected uncaught {want}")
+            RunVerdict.Fail(why)
+
+# The indentation of the first non-empty line.
+fn base_indent(body: StrView) -> i64
+    var rest: StrView = body
+    while rest.len > 0
+        let nl: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(nl)
+        rest = rest.skip(nl + 1)
+        if not line.trim().is_empty()
+            return indent_of(line)
+    0
+
+fn indent_of(line: StrView) -> i64
+    var n: i64 = 0
+    while n < line.len
+        let c: u8 = line.get(n)
+        if c != ' ' and c != '\t'
+            return n
+        n += 1
+    line.len
+
+struct NegativeDraft
+    line: i64
+    phase: Option<Phase>
+    type_name: StrView
+    have_type: bool
+
+fn negative_draft_new() -> NegativeDraft
+    NegativeDraft {
+        line: 0,
+        phase: None,
+        type_name: "",
+        have_type: false,
+    }
+
+fn feed_negative(draft: @&NegativeDraft, line: StrView, line_no: i64) -> Result<(), FrontError>
+    let pair = match line.trim().split_once(':')
+        Some(p) => p
+        None => return Err(FrontError.BadValue(line_no))
+    let key: StrView = pair.before.trim()
+    let value: StrView = pair.after.trim()
+    match key
+        "phase" =>
+            match Phase.from_name(value)
+                Some(p) => draft.phase = Some(p)
+                None => return Err(FrontError.BadValue(line_no))
+        "type" =>
+            draft.type_name = value
+            draft.have_type = true
+        _ => pass
+    Ok(())
+
+fn finish_negative(draft: @NegativeDraft) -> Result<Negative, FrontError>
+    let found: Phase = match draft.phase
+        Some(p) => p
+        None => return Err(FrontError.BadValue(draft.line))
+    if not draft.have_type
+        return Err(FrontError.BadValue(draft.line))
+    Ok(Negative { phase: found, type_name: draft.type_name })
+
+fn parse_flow_negative(value: StrView, line: i64) -> Result<Negative, FrontError>
+    let text: StrView = value.trim()
+    if text.len < 2 or text.get(0) != '{' or text.get(text.len - 1) != '}'
+        return Err(FrontError.BadValue(line))
+    var phase: Option<Phase> = None
+    var type_name: StrView = ""
+    var have_type: bool = false
+    let inner: StrView = text.slice(1, text.len - 1)
+    var rest: StrView = inner
+    while rest.len > 0
+        let comma: i64 = rest.find_byte(',')
+        let part: StrView = rest.take(comma).trim()
+        rest = rest.skip(comma + 1)
+        if part.len == 0
+            continue
+        let pair = match part.split_once(':')
+            Some(p) => p
+            None => return Err(FrontError.BadValue(line))
+        let key: StrView = pair.before.trim()
+        let field: StrView = pair.after.trim()
+        match key
+            "phase" =>
+                match Phase.from_name(field)
+                    Some(p) => phase = Some(p)
+                    None => return Err(FrontError.BadValue(line))
+            "type" =>
+                type_name = field
+                have_type = true
+            _ => pass
+    let found: Phase = match phase
+        Some(p) => p
+        None => return Err(FrontError.BadValue(line))
+    if not have_type
+        return Err(FrontError.BadValue(line))
+    Ok(Negative { phase: found, type_name: type_name })
+
+fn apply_flags(flags: @&FrontFlags, value: StrView, line: i64) -> Result<(), FrontError>
+    let text: StrView = value.trim()
+    if text.len < 2 or text.get(0) != '[' or text.get(text.len - 1) != ']'
+        return Err(FrontError.BadValue(line))
+    let inner: StrView = text.slice(1, text.len - 1)
+    var rest: StrView = inner
+    while rest.len > 0
+        let comma: i64 = rest.find_byte(',')
+        var item: StrView = rest.take(comma).trim()
+        rest = rest.skip(comma + 1)
+        if item.len == 0
+            continue
+        if item.len >= 2
+            let quote: u8 = item.get(0)
+            if (quote == '"' or quote == '\'') and item.get(item.len - 1) == quote
+                item = item.slice(1, item.len - 1)
+        match item
+            "onlyStrict" => flags.only_strict = true
+            "noStrict" => flags.no_strict = true
+            "raw" => flags.raw = true
+            "module" => flags.module = true
+            "async" => flags.is_async = true
+            _ => pass
+    Ok(())
