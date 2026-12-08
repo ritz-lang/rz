@@ -9,58 +9,50 @@
 # Most requests complete quickly, so spinning avoids syscall overhead.
 # For slow requests, we block to avoid wasting CPU.
 
-import ritzlib.sys
+import ritzlib.errno { Errno }
+import ritzlib.futex { FutexWait, futex_wait_shared, futex_wake_shared }
 import zeus.control
 
 # ============================================================================
-# Constants (SYS_FUTEX is ritzlib.sys's)
+# Constants
 # ============================================================================
 
-# Futex operations
-#
-# Zeus uses cross-process futexes (the futex word lives in shm shared
-# between valet and worker processes), so we MUST NOT use the
-# `_PRIVATE` variants — those tell the kernel the futex is local to
-# the calling process and the wake will not reach a waiter in another
-# process.  See futex(2) under FUTEX_PRIVATE_FLAG.
-const FUTEX_WAIT: i32 = 0                # Cross-process wait
-const FUTEX_WAKE: i32 = 1                # Cross-process wake
-
-# Error codes
+# Error codes the spin loop compares against the i32 futex calls return.
 const EAGAIN: i32 = 11
 const ETIMEDOUT: i32 = 110
 
 # ============================================================================
-# Raw Futex Operations
+# Futex operations
 # ============================================================================
 
-# Wait on a futex word
-# Blocks if *addr == val, until woken or timeout
-# timeout_ns: timeout in nanoseconds (0 = no timeout... actually means immediate return)
-# Returns 0 on wake, -EAGAIN if value doesn't match, -ETIMEDOUT on timeout
-pub fn futex_wait(addr: *i32, val: i32) -> i32
-    # Note: passing null for timeout means wait forever
-    return syscall4(SYS_FUTEX, addr as i64, FUTEX_WAIT as i64, val as i64, 0) as i32
+# The i32 the spin loop already compares: 0 woken, -EAGAIN, -ETIMEDOUT.
+fn wait_code(outcome: FutexWait) -> i32
+    match outcome
+        Woken => 0
+        Changed => 0 - EAGAIN
+        TimedOut => 0 - ETIMEDOUT
 
-# Wait on a futex with timeout (milliseconds)
+# Wait on a futex word until woken. Returns 0 on wake, or the negative errno.
+pub fn futex_wait(addr: *i32, val: i32) -> i32
+    match futex_wait_shared(addr as @i32, val, None)
+        Ok(outcome) => wait_code(outcome)
+        Err(e) => 0 - e.code()
+
+# Wait on a futex with timeout (milliseconds). A timeout of 0 or less
+# returns 0 without blocking: the caller checks the word itself.
 pub fn futex_wait_timeout(addr: *i32, val: i32, timeout_ms: i64) -> i32
     if timeout_ms <= 0
-        # Immediate check, no blocking
         return 0
+    match futex_wait_shared(addr as @i32, val, Some(timeout_ms))
+        Ok(outcome) => wait_code(outcome)
+        Err(e) => 0 - e.code()
 
-    # Build timespec on stack
-    # struct timespec { i64 tv_sec; i64 tv_nsec; }
-    var ts: [2]i64
-    ts[0] = timeout_ms / 1000              # seconds
-    ts[1] = (timeout_ms % 1000) * 1000000  # nanoseconds
-
-    return syscall4(SYS_FUTEX, addr as i64, FUTEX_WAIT as i64, val as i64, @ts[0] as i64) as i32
-
-# Wake waiters on a futex word
-# n: maximum number of waiters to wake
-# Returns number of waiters woken
+# Wake up to `n` waiters on a futex word. Returns how many woke, or the
+# negative errno.
 pub fn futex_wake(addr: *i32, n: i32) -> i32
-    return syscall3(SYS_FUTEX, addr as i64, FUTEX_WAKE as i64, n as i64) as i32
+    match futex_wake_shared(addr as @i32, n)
+        Ok(woken) => woken
+        Err(e) => 0 - e.code()
 
 # ============================================================================
 # High-Level Signaling

@@ -1,0 +1,114 @@
+# ritzlib.futex: shared FUTEX_WAIT and FUTEX_WAKE.
+
+import ritzlib.errno { Errno }
+import ritzlib.result { Result }
+import ritzlib.futex { FutexWait, futex_wait_shared, futex_wake_shared }
+import ritzlib.mapping { mmap_anon_shared, munmap }
+import ritzlib.process { fork, wait_pid }
+import ritzlib.sys { sys_exit }
+import ritzlib.time { sleep_ms }
+
+# A matching word and a zero deadline comes back at once.
+[[test]]
+fn test_futex_wait_poll_on_a_match_times_out() -> i32
+    var word: i32 = 4
+    match futex_wait_shared(@word, 4, Some(0))
+        Ok(w) =>
+            match w
+                TimedOut => pass
+                _ =>
+                    assert false, "poll times out"
+        Err(_) =>
+            assert false, "poll"
+    0
+
+# A word that is not `expect` does not block.
+[[test]]
+fn test_futex_wait_on_a_different_value_is_changed() -> i32
+    var word: i32 = 4
+    match futex_wait_shared(@word, 9, Some(1000))
+        Ok(w) =>
+            match w
+                Changed => pass
+                _ =>
+                    assert false, "value differs"
+        Err(_) =>
+            assert false, "mismatch"
+    0
+
+# Waking a word nobody waits on wakes nobody.
+[[test]]
+fn test_futex_wake_with_no_waiter_wakes_none() -> i32
+    var word: i32 = 0
+    match futex_wake_shared(@word, 1)
+        Ok(n) =>
+            assert n == 0, "no waiter"
+        Err(_) =>
+            assert false, "wake"
+    0
+
+# A negative deadline is refused before the kernel sees it.
+[[test]]
+fn test_futex_wait_refuses_a_negative_timeout() -> i32
+    var word: i32 = 0
+    match futex_wait_shared(@word, 0, Some(-1))
+        Ok(_) =>
+            assert false, "negative timeout"
+        Err(e) =>
+            assert e.code() == Errno.Inval.code(), "inval"
+    0
+
+# A waiter in a child is woken by its parent. The word lives in a shared
+# mapping, so a private futex would leave the child blocked.
+[[test]]
+fn test_futex_wake_reaches_a_waiter_in_another_process() -> i32
+    match mmap_anon_shared(4096)
+        Ok(page) =>
+            let word: *i32 = page.get_ptr(0) as *i32
+            let ready: *i32 = page.get_ptr(4) as *i32
+            *word = 0
+            *ready = 0
+            match fork()
+                Ok(fr) =>
+                    match fr
+                        Child =>
+                            *ready = 1
+                            match futex_wait_shared(word as @i32, 0, Some(2000))
+                                Ok(w) =>
+                                    match w
+                                        Woken => sys_exit(0)
+                                        _ => sys_exit(1)
+                                Err(_) => sys_exit(2)
+                            0
+                        Parent(pid) =>
+                            var spins: i64 = 0
+                            while *ready == 0 and spins < 500
+                                sleep_ms(1)
+                                spins += 1
+                            sleep_ms(50)
+                            *word = 1
+                            let woke: Result<i32, Errno> = futex_wake_shared(word as @i32, 1)
+                            let status = wait_pid(pid)
+                            match munmap(page)
+                                Ok(_) => pass
+                                Err(_) => pass
+                            match woke
+                                Ok(n) =>
+                                    assert n == 1, "one waiter"
+                                Err(_) =>
+                                    assert false, "wake"
+                            match status
+                                Ok(pr) =>
+                                    assert pr.exit_code == 0, "child woken"
+                                Err(_) =>
+                                    assert false, "wait"
+                            0
+                Err(_) =>
+                    match munmap(page)
+                        Ok(_) => pass
+                        Err(_) => pass
+                    assert false, "fork"
+                    1
+        Err(_) =>
+            assert false, "map"
+            1
