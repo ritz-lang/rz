@@ -287,11 +287,22 @@ def test_a_planted_slow_test_goes_red_under_a_tools_budget_then_green(tmp_path):
 # --- wiring -------------------------------------------------------------------
 
 
-def _tools_step() -> str:
+def _step_text(name: str) -> str:
     text = MAIN_YML.read_text()
-    start = text.index("- name: tools/ unit tests")
+    start = text.index(f"- name: {name}")
     end = text.index("\n      - name:", start + 1)
     return text[start:end]
+
+
+def _tools_step() -> str:
+    return _step_text("tools/ unit tests")
+
+
+def _tools_budget_step() -> str:
+    """AGAST #6099: the budget check split out of `tools/ unit tests` into its
+    own step, so its exit code is GitHub's only signal for this check alone --
+    a correctness regression in the step above still fails the job."""
+    return _step_text("tools/ budget check")
 
 
 @pytest.mark.unit
@@ -333,24 +344,71 @@ def test_gate_tools_step_publishes_durations_and_a_cost_report():
 
 @pytest.mark.unit
 def test_gate_tools_step_calibrates_then_runs_then_checks_with_the_budget():
-    step = _tools_step()
-    lines = step.splitlines()
-    cal = next(i for i, ln in enumerate(lines) if "cpu_calibrate.py" in ln)
-    run = next(i for i, ln in enumerate(lines) if "-m pytest" in ln)
-    chk = next(i for i, ln in enumerate(lines) if "check_test_budget.py" in ln)
-    assert cal < run < chk
-    out = lines[cal].split("--out", 1)[1].split()[0].lstrip("=")
-    assert f"--calibration {out}" in lines[chk] or f"--calibration={out}" in lines[chk]
-    assert "--budget tools/tools_budget.toml" in lines[chk]
+    """Calibration and the pytest run share `tools/ unit tests`; the check
+    (AGAST #6099) is the next step, after correctness has already passed."""
+    run_step = _tools_step()
+    chk_step = _tools_budget_step()
+    run_lines, chk_lines = run_step.splitlines(), chk_step.splitlines()
+    cal = next(i for i, ln in enumerate(run_lines) if "cpu_calibrate.py" in ln)
+    run = next(i for i, ln in enumerate(run_lines) if "-m pytest" in ln)
+    assert cal < run
+    chk = next(i for i, ln in enumerate(chk_lines) if "check_test_budget.py" in ln)
+    out = run_lines[cal].split("--out", 1)[1].split()[0].lstrip("=")
+    assert f"--calibration {out}" in chk_lines[chk] or f"--calibration={out}" in chk_lines[chk]
+    assert "--budget tools/tools_budget.toml" in chk_lines[chk]
 
 
 @pytest.mark.unit
 def test_gate_tools_step_hands_the_budget_scale_to_the_check_only():
     """AGAST #4138: the host scale is for the budget line, never for pytest."""
-    step = _tools_step()
-    assert "unset RZ_TEST_BUDGET_SCALE RITZ_TEST_BUDGET_SCALE" in step
-    line = next(ln for ln in step.splitlines() if "check_test_budget.py" in ln)
+    chk_step = _tools_budget_step()
+    assert "unset RZ_TEST_BUDGET_SCALE RITZ_TEST_BUDGET_SCALE" in chk_step
+    line = next(ln for ln in chk_step.splitlines() if "check_test_budget.py" in ln)
     assert 'RITZ_TEST_BUDGET_SCALE="$BUDGET_SCALE"' in line
-    # The pytest run must not see it: the step unsets it before the suite.
-    run = next(ln for ln in step.splitlines() if "-m pytest" in ln)
+    # The pytest run must not see it: it is a different step, with its own env.
+    run_step = _tools_step()
+    run = next(ln for ln in run_step.splitlines() if "-m pytest" in ln)
     assert "RITZ_TEST_BUDGET_SCALE" not in run
+    assert "RITZ_TEST_BUDGET_SCALE" not in run_step
+
+
+@pytest.mark.unit
+def test_gate_tools_budget_step_swallows_only_exit_budget():
+    """AGAST #6099: GitHub's own run of this step reddened `tools-tests` on a
+    bare CPU-cap overrun (EXIT_BUDGET, 6) even though every test passed --
+    ci_local.py's is_budget_exit and train.sh's `land` already treat that as a
+    BUDGET result, a train lands it, and main went red anyway. Only rc 6 is
+    turned into a pass, with a visible `::warning::`; anything else (a 2 for
+    "no calibration", a crash, ...) must still fail the step."""
+    step = _tools_budget_step()
+    assert "check_test_budget.py" in step
+    assert "rc=$?" in step
+    assert 'if [ "$rc" -eq 6 ]; then' in step
+    assert "::warning::" in step
+    assert 'exit "$rc"' in step, "a non-budget rc must still fail the step"
+
+
+def _tools_budget_run() -> str:
+    """The parsed `run:` body of the `tools/ budget check` step (real bash,
+    not a text slice with the surrounding YAML keys still attached)."""
+    jobs = yaml.safe_load(MAIN_YML.read_text())["jobs"]
+    step = next(s for s in jobs["tools-tests"]["steps"]
+                if s.get("name") == "tools/ budget check")
+    return step["run"]
+
+
+@pytest.mark.integration
+def test_gate_tools_budget_step_shell_logic_passes_on_6_and_fails_otherwise():
+    """The step's own shell logic, run directly: the AGAST #6099 exit-code
+    translation is a few lines of bash, cheap enough to run for real rather
+    than merely grep for. `python` is stubbed to the rc under test, so this
+    exercises the step's own translation, not check_test_budget.py."""
+    body = _tools_budget_run()
+    for stub_rc, want_rc in ((6, 0), (0, 0), (2, 2), (1, 1)):
+        # `return`, not `exit`: a function's `exit` would quit the whole
+        # script immediately (it is not a subshell), never reaching `rc=$?`.
+        script = f'python() {{ return {stub_rc}; }}\n{body}\n'
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        assert r.returncode == want_rc, (stub_rc, r.stdout, r.stderr)
+        if stub_rc == 6:
+            assert "::warning::" in r.stdout, r.stdout
