@@ -18,11 +18,11 @@ import ssh.connection.modes { TermSize }
 import ssh.console { Console, Typed }
 import ssh.config { Config, Resolved, UserSource, config_new }
 import ssh.driver {
-    DEFAULT_PORT, EXIT_FAIL, Options, auth_options, expand_home, join_path,
+    DEFAULT_PORT, EXIT_FAIL, RECV_TIMEOUT_MS, Options, auth_options, expand_home, join_path,
     load_identity, parse_args, run_client
 }
 import ssh.secret { Secret }
-import ssh.socket { SocketStream }
+import ssh.socket { SocketStream, Wake }
 import ssh.terminal { Tty, TtyError }
 import ssh.transport { Rng }
 import ssh.userauth { AuthIdentity, AuthOptions }
@@ -252,15 +252,34 @@ impl Rng for ZeroRng
             buf[i] = 0
         Ok(())
 
+# What waits on a ClosedSocket asked for: run_client takes the socket by
+# value, so they are kept here. Reset with closed_socket().
+var g_waits: i64 = 0
+var g_last_wait_ms: i32 = 0
+var g_keyboard_waits: i64 = 0
+
 # A stream that has already ended.
 struct ClosedSocket
+
+# A ClosedSocket, its wait record cleared.
+fn closed_socket() -> ClosedSocket
+    g_waits = 0
+    g_last_wait_ms = 0
+    g_keyboard_waits = 0
+    ClosedSocket {}
 
 impl SocketStream for ClosedSocket
     fn recv_into(self: @&ClosedSocket, _buf: @&Vec<u8>, _max: i64) -> Result<i64, Errno>
         Ok(0)
 
     fn recv_within(self: @&ClosedSocket, _buf: @&Vec<u8>, _max: i64,
-                   _wait_ms: i32) -> Result<i64, Errno>
+                   wait_ms: i32, watch: Wake) -> Result<i64, Errno>
+        g_waits += 1
+        g_last_wait_ms = wait_ms
+        match watch
+            Wake.SocketOrKeyboard =>
+                g_keyboard_waits += 1
+            Wake.SocketOnly => pass
         Ok(0)
 
     fn send_all(self: @&ClosedSocket, data: Span<u8>) -> Result<i64, Errno>
@@ -295,18 +314,23 @@ impl Console for CountingConsole
 fn test_run_client_fails_when_the_stream_ends_before_authentication() -> i32
     var tty: SilentTty = SilentTty {}
     var console: CountingConsole = CountingConsole { raw_entries: 0, restores: 0 }
+    let socket: ClosedSocket = closed_socket()
     let code: i32 = run_client(
-        ClosedSocket{}, ZeroRng{}, @&tty, @&console, "example.test", "root", Some("id"),
+        socket, ZeroRng{}, @&tty, @&console, "example.test", "root", Some("id"),
         vec_new<AuthIdentity>(), NoAgent{}, AuthOptions.new())
     assert code == EXIT_FAIL, "a stream that ends is a failed connection"
+    assert g_waits == 1, "one wait found the end"
+    assert g_last_wait_ms == RECV_TIMEOUT_MS, "a whole receive timeout, not a short turn"
+    assert g_keyboard_waits == 0, "no shell runs, so typing does not end the wait"
     0
 
 [[test]]
 fn test_run_client_restores_the_console_when_a_shell_never_starts() -> i32
     var tty: SilentTty = SilentTty {}
     var console: CountingConsole = CountingConsole { raw_entries: 0, restores: 0 }
+    let socket: ClosedSocket = closed_socket()
     let code: i32 = run_client(
-        ClosedSocket{}, ZeroRng{}, @&tty, @&console, "example.test", "root", None,
+        socket, ZeroRng{}, @&tty, @&console, "example.test", "root", None,
         vec_new<AuthIdentity>(), NoAgent{}, AuthOptions.new())
     assert code == EXIT_FAIL, "a stream that ends is a failed connection"
     assert console.raw_entries == 0, "no shell ran, so the terminal stays cooked"

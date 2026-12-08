@@ -22,7 +22,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys` | Dir | Dir | the kernel view's root |
 | `/sys/klog` | File | Klog | the whole kernel log ring, oldest first (dmesg) |
 | `/sys/proc` | Dir | Dir | one directory per live process, named by pid |
-| `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state, cwd, cpu, cmdline, job |
+| `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state, cwd, cpu, cmdline, job, cpu_ns |
 | `/sys/proc/<pid>/name` | File | ProcName | the process's name |
 | `/sys/proc/<pid>/pid` | File | ProcPid | the process's pid |
 | `/sys/proc/<pid>/ppid` | File | ProcPpid | the pid of its parent, 0 for init |
@@ -31,6 +31,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/proc/<pid>/cpu` | File | ProcCpu | the APIC ID of the CPU it last ran on |
 | `/sys/proc/<pid>/cmdline` | File | ProcCmdline | its arguments, NUL-separated; empty when spawned with none |
 | `/sys/proc/<pid>/job` | File | ProcJob | the id of the job it belongs to, set at spawn; 1 is init's root job |
+| `/sys/proc/<pid>/cpu_ns` | File | ProcCpuNs | ns it has run on a CPU since it started |
 | `/sys/cpu` | Dir | Dir | one directory per CPU, plus count |
 | `/sys/cpu/count` | File | CpuCount | the CPUs the MADT recorded |
 | `/sys/cpu/<n>` | Dir | Dir | a CPU's files: apic_id, started, busy_ns, idle_ns |
@@ -73,7 +74,12 @@ process the kernel started with no arguments (init, netd) has an empty
 cmdline: show its name. `/sys/proc/<pid>/job` is the id of the job the
 process belongs to (`USERS.md` part 2): set when it is spawned, never
 changed after, and not something the process can write, so it is how
-another process learns which job a pid is in. Ids are never reused. `/sys/pci/<addr>/irq` is the function's interrupt
+another process learns which job a pid is in. Ids are never reused.
+`/sys/proc/<pid>/cpu_ns` is the time the process has spent on a CPU, in
+user mode or in a syscall, from the scheduler's TSC stamps at each switch
+(`proc/runclock.ritz`): a process parked in a wait does not add to it, so
+two reads a few seconds apart tell a waiting process from a spinning one.
+`/sys/pci/<addr>/irq` is the function's interrupt
 line from config space (`0xff` when firmware assigned none); a device using
 MSI-X raises its own vectors instead. `/sys/irq/<n>/count` counts each
 delivery of IDT vector `n` at dispatch, so it moves on the timer vector

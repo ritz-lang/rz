@@ -38,7 +38,7 @@ import ssh.console { Console, Typed }
 import ssh.escape { ESCAPE_CHAR, ESCAPE_HELP, EscapeFilter, EscapeStep }
 import ssh.keyfile { Ed25519Key, KeyFileError, parse_private }
 import ssh.secret { Secret }
-import ssh.socket { SocketStream }
+import ssh.socket { SocketStream, Wake }
 import ssh.terminal { Tty, answer_info_request, ask_password }
 import ssh.transport { HostPolicy, Rng }
 import ssh.userauth { AuthIdentity, AuthOptions, InfoRequest }
@@ -50,9 +50,9 @@ pub const USAGE: StrView = "usage: ssh [-p PORT] [-i KEY] [-l USER] [-o OPTION] 
 pub const DEFAULT_PORT: i64 = 22
 pub const RECV_BYTES: i64 = 16384
 pub const RECV_TIMEOUT_MS: i32 = 15000
-# How long one wait on the socket or the keyboard lasts while a shell runs:
-# short enough that a key and the echo it brings back are not felt.
-const TYPING_WAIT_MS: i32 = 10
+# The console is read without waiting: the loop's one wait on the socket
+# has already watched the keyboard.
+const TYPED_NOW_MS: i32 = 0
 const MAX_ROUNDS: i64 = 500
 
 # The command line, parsed from argv.
@@ -335,6 +335,13 @@ impl RemoteSession
             Some(channel) => ignore_channel(channels.send_eof(channel))
             None => pass
 
+    # What ends the loop's wait besides the socket: what the user types,
+    # while the shell runs and its input is open.
+    fn watch(self: @RemoteSession) -> Wake
+        if self.typing and self.stdin_open
+            return Wake.SocketOrKeyboard
+        Wake.SocketOnly
+
     # Tell the server the terminal's new size, once per change.
     fn follow_size(self: @&RemoteSession, channels: @&Connection, now: TermSize)
         if now.same_as(@self.size)
@@ -400,10 +407,10 @@ enum Receive
     Quiet                         # nothing arrived within the wait
     Lost                          # the stream failed
 
-# Receive once, waiting at most `wait_ms`; a quiet stream is a reason for
-# the loop to try again.
-fn receive<S: SocketStream>(socket: @&S, buf: @&Vec<u8>, wait_ms: i32) -> Receive
-    match socket.recv_within(buf, RECV_BYTES, wait_ms)
+# Receive once, waiting at most `wait_ms` unless `watch` lets typed input
+# end the wait first; a quiet stream is a reason for the loop to try again.
+fn receive<S: SocketStream>(socket: @&S, buf: @&Vec<u8>, wait_ms: i32, watch: Wake) -> Receive
+    match socket.recv_within(buf, RECV_BYTES, wait_ms, watch)
         Ok(read) =>
             if read == 0
                 Receive.End
@@ -484,7 +491,7 @@ fn serve_console<R: Rng, A: Agent, C: Console>(
     if not session.stdin_open
         return None
     var typed: Vec<u8> = vec_new<u8>()
-    match console.read_typed(@&typed, RECV_BYTES, TYPING_WAIT_MS)
+    match console.read_typed(@&typed, RECV_BYTES, TYPED_NOW_MS)
         Typed.Quiet => pass
         Typed.Ended => session.end_input(client.channels())
         Typed.Bytes(_) =>
@@ -546,11 +553,8 @@ fn run_connection<S: SocketStream, R: Rng, A: Agent, T: Tty, C: Console>(
         rounds += 1
         if not send_pending(@&socket, @&client)
             return EXIT_FAIL
-        # While the shell runs, the socket and the keyboard take turns, each
-        # waited on briefly.
-        let wait_ms: i32 = if session.typing then TYPING_WAIT_MS else RECV_TIMEOUT_MS
         var buf: Vec<u8> = vec_new<u8>()
-        match receive(@&socket, @&buf, wait_ms)
+        match receive(@&socket, @&buf, RECV_TIMEOUT_MS, session.watch())
             Receive.End => break
             Receive.Quiet => pass
             Receive.Lost =>
