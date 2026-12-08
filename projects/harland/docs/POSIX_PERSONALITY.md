@@ -87,8 +87,48 @@ a project with them (stage L8).
 | **SVM** (AMD) | QEMU TCG, which emulates SVM and nested paging; AMD hardware | Runs everywhere, including Aaron's WSL2 (no KVM) and CI. Correctness first. |
 | **VMX** (Intel) | Intel hardware (Aaron's i7-5930K has VT-x with EPT); skronks if their KVM passes VT-x through to Harland | Speed |
 
-Stage V0 measures both and settles the order. The rest of the design
-doesn't depend on which one comes first.
+**V0, measured 2026-12-07.** The probe is
+`projects/harland/tools/v0_probe` (`v0.S`, `v0.ld`): a freestanding
+multiboot ELF. It does not boot the Harland kernel. QEMU `-kernel` loads a
+32-bit image, so the probe stays in protected mode, turns on PAE paging,
+and lets TCG walk those tables as the guest's nested page tables. Two
+boots of `qemu-system-x86_64 -accel tcg -cpu qemu64,+svm,+npt` agree on
+the exit. The first printed:
+
+```
+cpuid vmx=0
+cpuid ept=0
+cpuid svm=1
+cpuid npt=1
+vmrun guest=vmmcall
+vmrun exit=0x0000000000000081
+vmrun info=0x0000000000000000 0000000000000000
+vmrun reason=vmmcall
+vmrun basis=rdtsc
+vmrun cycles=0x000000000003E834
+vmrun cycles_dec=256052
+```
+
+CPUID reports SVM and NPT. `VMRUN` of a guest whose body is `vmmcall`
+returns exit `0x81`, reason `vmmcall`, with both exit-info words zero.
+The round trip is `rdtsc` around that `VMRUN`: 256052 cycles. The second
+boot printed the same reason and the same basis; its count was 238604
+cycles (`0x3A40C`). The count moves between boots. The exit reason does
+not. QEMU's `isa-debug-exit` turns the probe's port write of `0x10` into
+process status 33, `(0x10 << 1) | 1`. That status means the probe
+finished.
+
+**VMX was not measured on this host.** `/proc/cpuinfo` has neither `svm`
+nor `vmx`. `/dev/kvm` exists, and `qemu-system-x86_64 -accel kvm -cpu host`
+fails with `Could not access KVM kernel module: No such device`. TCG does
+not implement VMX: the same boots report `vmx=0` and `ept=0`. The probe
+contains a VMX/EPT sequence, and these boots never entered it, so that
+sequence has no cost to record.
+
+**The first backend is SVM.** V0 ran it: TCG with SVM and nested paging,
+a `VMMCALL` exit, and a measured `rdtsc` cost. VMX stays the second
+backend (V2) until a host that exposes VT-x and EPT records its own cost.
+The rest of the design does not depend on that order.
 
 `LARB_PROPOSAL_VIRTUALIZATION.md` (nested Harland, live patching) builds on
 the same core. lx needs none of its device emulation.
@@ -129,55 +169,239 @@ itself is not optional: L9 runs the Open POSIX Test Suite in full.
 
 ### 5.1 One source for the native ABI
 
-Today the kernel's `enum Syscall: u64` (`kernel/src/syscall/numbers.ritz`)
-and ritzlib's `SYS_*` constants (`ritzlib/sys.ritz`) are two copies, kept
-in step by a test. Many numbers are Linux's (`Read = 0`, `Mmap = 9`,
-`Openat = 257`), and `Stat` is Linux's `struct stat`.
+This is the A1 contract (#6045). A2 (#6046) is the flag day that lands it.
+Nothing in `kernel/src/syscall/numbers.ritz` or `ritzlib/sys.ritz` changes
+until then. The same text is the plan section of
+[`KERNEL_CONTRACT.md`](KERNEL_CONTRACT.md).
 
-Proposed (A1 designs it, A2 does it):
+Today the kernel's `enum Syscall: u64` (`kernel/src/syscall/numbers.ritz`,
+97 variants) and the Harland half of ritzlib's `const SYS_*` table
+(`ritzlib/sys.ritz`, under `[[target_os = "harland"]]`) are two copies of
+one numbering. `ritz0/tests/test_harland_syscall_dispatch.py` diffs them.
+Many of those numbers are Linux's (`Read = 0`, `Mmap = 9`, `Openat = 257`),
+and `Stat` is Linux's 144-byte `struct stat` (`kernel/src/fs/stat.ritz`,
+mirrored in `ritzlib/sys.ritz`). The numbers 32, 60 and 61 are free in the
+current enum and are not carried forward.
 
-- **One module owns the ABI**, imported by the kernel, ritzlib's Harland
-  backend and lxk's hypercall layer: `enum Syscall`, `Errno`, and every
-  struct that crosses the boundary. It lives in ritzlib (proposed
-  `ritzlib.harland.abi`, PX-D6), because the kernel already imports
-  ritzlib and ritzlib must not import harland. The duplicate table and its
-  diff test are deleted.
-- **Numbered by subsystem**, so that numbers mean something and nobody is
-  tempted to match Linux. A variant's value is `group << 8 | index`:
+**One module owns the ABI.** The kernel, ritzlib's Harland backend and
+lxk's hypercall layer import `enum Syscall`, `Errno` and every struct that
+crosses the boundary. The proposed home is `ritzlib.harland.abi` (PX-D6,
+#6059, still open): the kernel already imports ritzlib, and ritzlib must
+not import harland. Until PX-D6 is decided, A2 does not land the module.
+When it does, both copies and the diff test are deleted.
 
-  ```ritz
-  pub enum SyscallGroup: u64
-      File = 1
-      Process = 2
-      Ipc = 3
-      Cap = 4
-      Time = 5
-      Tty = 6
-      Display = 7
-      Driver = 8
-      Net = 9
-      Shm = 10
-      System = 11
-      Vm = 12
-      Debug = 15
-  ```
+**Numbered by subsystem.** A variant's value is `group << 8 | index`, and
+`index` starts at 1, so a value below 256 is not a native syscall. A
+leftover Linux number then fails the dispatch instead of calling some
+other operation. A2 replaces every number in one change. A new value can
+equal some other call's old number (`Read` becomes `0x101`, which is
+today's `Openat`). The two tables are never both live.
 
-  The kernel dispatches with `match Syscall.from(rax)`. ritzlib returns
-  `Result<T, Errno>` one layer up, as it already must (STANDARD.md
-  S-RESULT-1).
-- **Harland's own structs.** `Stat` gets a kind enum, size, a dataset id,
-  an inode and nanosecond times, with no uid, gid or mode bits
-  (USERS.md U-D6). Linux's `struct stat` exists only inside lxk and
-  ritzlib's Linux backend.
-- **Binaries say which ABI they use.** A native ELF carries a
-  `.note.harland` note with the ABI version. Spawn refuses an ELF
-  without it (`Errno.NotNative`), and the session's launcher sends that
-  binary to the lx island. KERNEL_CONTRACT.md gets the version bump.
-- **A flag day, with renumbering only.** Every binary in the image is
-  built from this tree, so A2 renumbers the kernel, ritzlib and every user
-  program in one change, with no behaviour change. Merging duplicates
-  (`Open`/`Openat`, `Readdir`/`Getdents64`, the four `Spawn*` calls) is
-  separate follow-up work, one card each.
+```ritz
+pub enum SyscallGroup: u64
+    File = 1
+    Process = 2
+    Ipc = 3
+    Cap = 4
+    Time = 5
+    Tty = 6
+    Display = 7
+    Driver = 8
+    Net = 9
+    Shm = 10
+    System = 11
+    Vm = 12          # empty; reserved for the VM and VCPU calls of V1
+    Debug = 15
+```
+
+`Now` is the discriminant in `numbers.ritz` today. `Value` is the ABI
+number, `(group << 8) | index`.
+
+File (group 1), 24 calls:
+
+| Call | Now | Index | Value |
+|---|---:|---:|---:|
+| Read | 0 | 1 | 0x101 |
+| Write | 1 | 2 | 0x102 |
+| Open | 2 | 3 | 0x103 |
+| Close | 3 | 4 | 0x104 |
+| Stat | 4 | 5 | 0x105 |
+| Fstat | 5 | 6 | 0x106 |
+| Lseek | 8 | 7 | 0x107 |
+| Poll | 7 | 8 | 0x108 |
+| Readdir | 17 | 9 | 0x109 |
+| Getdents64 | 217 | 10 | 0x10A |
+| Ftruncate | 77 | 11 | 0x10B |
+| Rename | 82 | 12 | 0x10C |
+| Mkdir | 83 | 13 | 0x10D |
+| Rmdir | 84 | 14 | 0x10E |
+| Link | 86 | 15 | 0x10F |
+| Unlink | 87 | 16 | 0x110 |
+| Statfs | 137 | 17 | 0x111 |
+| Utimensat | 280 | 18 | 0x112 |
+| Openat | 257 | 19 | 0x113 |
+| Mkdirat | 258 | 20 | 0x114 |
+| Sync | 162 | 21 | 0x115 |
+| Pipe | 29 | 22 | 0x116 |
+| Getcwd | 26 | 23 | 0x117 |
+| Chdir | 27 | 24 | 0x118 |
+
+Process (group 2), 14 calls:
+
+| Call | Now | Index | Value |
+|---|---:|---:|---:|
+| Exit | 20 | 1 | 0x201 |
+| Spawn | 21 | 2 | 0x202 |
+| Wait | 22 | 3 | 0x203 |
+| Getpid | 23 | 4 | 0x204 |
+| Yield | 24 | 5 | 0x205 |
+| SpawnArgs | 25 | 6 | 0x206 |
+| SpawnBg | 28 | 7 | 0x207 |
+| SpawnIo | 90 | 8 | 0x208 |
+| SpawnTraced | 99 | 9 | 0x209 |
+| WaitNohang | 91 | 10 | 0x20A |
+| Kill | 92 | 11 | 0x20B |
+| JobCreate | 245 | 12 | 0x20C |
+| JobKill | 246 | 13 | 0x20D |
+| JobList | 247 | 14 | 0x20E |
+
+Ipc (group 3): `IpcSend` 30 → `0x301`, `IpcRecv` 31 → `0x302`,
+`IpcClose` 33 → `0x303`, `ChannelCreate` 100 → `0x304`.
+
+Cap (group 4): `CapGrant` 40 → `0x401`, `CapRevoke` 41 → `0x402`,
+`CapDerive` 42 → `0x403`, `CapInfo` 43 → `0x404`, `CapCheck` 44 → `0x405`.
+
+Time (group 5): `Nanosleep` 93 → `0x501`, `ClockGettime` 94 → `0x502`,
+`ClockSettime` 95 → `0x503`.
+
+Tty (group 6): `TtySetfg` 16 → `0x601`, `TtyGetattr` 18 → `0x602`,
+`TtySetattr` 19 → `0x603`, `PtyOpen` 96 → `0x604`,
+`TtyGetwinsize` 97 → `0x605`, `TtySetwinsize` 98 → `0x606`,
+`TtyAttach` 110 → `0x607`.
+
+Display (group 7): `FbInfo` 210 → `0x701`, `FbMap` 211 → `0x702`,
+`FbEpoch` 212 → `0x703`, `IvshmemMap` 213 → `0x704`.
+
+Driver (group 8): `DrvIrqWait` 220 → `0x801`, `DrvMmioMap` 221 → `0x802`,
+`DrvDmaAlloc` 222 → `0x803`, `DrvDmaFree` 223 → `0x804`,
+`DrvNotifyWait` 231 → `0x805`, `InputPoll` 50 → `0x806`,
+`InputRead` 51 → `0x807`, `InputAxis` 52 → `0x808`.
+
+Net (group 9): `NetInfo` 224 → `0x901`, `NetAddr` 225 → `0x902`,
+`NetPublish` 226 → `0x903`, `NetAttach` 228 → `0x904`,
+`NetPublishAsync` 236 → `0x905`, `ResolverServe` 237 → `0x906`,
+`ResolverAttach` 238 → `0x907`, `ResolverNarrow` 239 → `0x908`.
+
+Shm (group 10): `ShmMap` 227 → `0xA01`, `ShmWait` 229 → `0xA02`,
+`ShmNotify` 230 → `0xA03`, `ShmCreate` 235 → `0xA04`.
+
+System (group 11), 12 calls:
+
+| Call | Now | Index | Value |
+|---|---:|---:|---:|
+| Mmap | 9 | 1 | 0xB01 |
+| Munmap | 11 | 2 | 0xB02 |
+| AcpiPoweroff | 200 | 3 | 0xB03 |
+| Reboot | 201 | 4 | 0xB04 |
+| GetRandom | 232 | 5 | 0xB05 |
+| SysfsRegister | 233 | 6 | 0xB06 |
+| PcmPlay | 234 | 7 | 0xB07 |
+| BlockKeyInstall | 240 | 8 | 0xB08 |
+| BlockKeyWipe | 241 | 9 | 0xB09 |
+| ProfStart | 242 | 10 | 0xB0A |
+| ProfStop | 243 | 11 | 0xB0B |
+| ProfDrain | 244 | 12 | 0xB0C |
+
+Vm (group 12) has no calls. V1 adds VM and VCPU operations here.
+
+Debug (group 15): `DebugPrint` 255 → `0xF01`, `Smp` 254 → `0xF02`,
+`SmpUser` 253 → `0xF03`, `SmpUserLocal` 252 → `0xF04`. `Smp`, `SmpUser`
+and `SmpUserLocal` are kernel self-tests. They share this numbering so
+the dispatcher has one table. A user program does not call them.
+
+That is 24 + 14 + 4 + 5 + 3 + 7 + 4 + 8 + 8 + 4 + 12 + 4 = 97.
+
+**Dispatch matches the value.** The kernel does
+`match Syscall.from(rax)`, and `None` is `Errno.NoSys`. A jump table is a
+valid lowering when the key is the `Syscall` value. ritzlib returns
+`Result<T, Errno>` one layer up, as it already must (STANDARD.md
+S-RESULT-1).
+
+**Harland's `Stat`.** The native record replaces Linux's `struct stat`.
+It has no `uid`, no `gid` and no `mode` (USERS.md U-D6). The kernel keeps
+one file clock (`kfs_clock`) and reports that one time; today's Linux
+`Stat` copies it into atime, mtime and ctime.
+
+```ritz
+pub enum FileKind: u8
+    None = 0
+    File = 1
+    Dir = 2
+    Console = 3
+    Pipe = 4
+    Pty = 5
+
+pub struct Stat
+    kind: FileKind
+    size: u64            # bytes; 0 for a directory, a console, a pipe, a pty
+    dataset: u64         # the dataset the file lives in; 0 when it has none
+    ino: u64             # stable within that dataset; 0 when it has none
+    modified: Timespec   # the one file clock
+```
+
+`Timespec` stays `tv_sec: i64`, `tv_nsec: i64`
+(`kernel/src/syscall/runtime/time.ritz`). `dataset` is 0 for a console, a
+pipe, a pty, and for a namespace entry until the namespace reports a
+dataset id. Today's `stat_record` writes `st_ino` 0; `ino` stays 0 until
+the namespace has one. `getdents64`'s `d_ino` (directory index plus one)
+is a different field and is not this `ino`. Linux's `struct stat` exists
+only inside lxk and in ritzlib's Linux backend. lxk expands the one
+`modified` time into Linux atime, mtime and ctime, and invents the uid,
+gid and mode it shows its guests.
+
+**The other boundary records stay, and move into the module at A2.** Their
+layout does not change in the flag day: `Timespec`, `Winsize` (four `u16`,
+`ritzlib/sys.ritz`), `TtyAttrs`, `Statfs` (the fifteen `i64` counts
+`ritzlib.fs` reads), `SpawnStdio`, `SpawnCaps` (`SPAWN_CAP_MAX` is 8),
+`SpawnIo`, `PipeFds`, `PtyFds`, `NetInfo`, `NetAddr` (`driver_abi`
+`link.ritz`), `DmaAlloc`, `FbInfo` (24 bytes), `CapInfo`, `MsgHeader`,
+`Dirent`. `Getdents64` keeps filling Linux's `linux_dirent64` until the
+follow-up below replaces that pair.
+
+**`Errno` keeps its values.** Each existing discriminant stays the negated
+Linux number (`Perm = -1` through `NotEmpty = -39`, with the same gaps).
+Those values are not syscall numbers, both backends already share them,
+and A2 does not renumber them. A3 adds one Harland-only variant, specified
+now and not returned until spawn learns the note:
+
+```ritz
+NotNative = -256    # an ELF with no .note.harland note, or a note of another version
+```
+
+`-256` collides with no Linux errno. `errno.ritz` does not contain it yet,
+and `ritz0/test_harland_errno.py` checks every discriminant against Linux,
+so A3 adds the variant and updates that test in the same change.
+
+**The ELF note.** A native ELF carries a `.note.harland` note. `namesz` is
+8 and the name is `Harland\0`. `descsz` is 4. `type` is 1. The descriptor
+is a little-endian `u32`, the ABI version. Version 1 is this section.
+`VersionInfo.major` tracks the same number. The header of
+KERNEL_CONTRACT.md stays **1.0.0-draft**: that draft is the unversioned
+Linux-like numbering in force today, and a binary with no note is not
+version 1. A2 replaces the draft. A3 (#6047) makes the linker emit the
+note and makes spawn refuse an ELF without it, returning `Errno.NotNative`.
+The session's launcher then sends that binary to the lx island. A3 is
+specified here and is not implemented.
+
+**A flag day renumbers, and does not merge.** Every binary in the image is
+built from this tree, so A2 renumbers the kernel, ritzlib and every user
+program in one change. Behaviour stays. These pairs are the same operation
+twice and are later cards, not part of A2: `Open`/`Openat`,
+`Mkdir`/`Mkdirat`, `Readdir`/`Getdents64`, and the five spawn calls
+`Spawn`, `SpawnArgs`, `SpawnBg`, `SpawnIo`, `SpawnTraced`.
+
+PX-D5 (#6058), PX-D6 (#6059), PX-D7 (#6060) and PX-D8 (#6061) stay open.
+This design raises no new question.
 
 ### 5.2 Hosted Ritz: three tiers in ritzlib
 
@@ -191,9 +415,16 @@ kernel, Indium and lxk.
 | **Platform backend** | `ritzlib.sys` and the `[[target_os]]` code behind the portable API: Linux numbers for hosted, `ritzlib.harland.abi` for native | ritzlib only |
 | **Platform-only extras** | `ritzlib.harland.*` (capabilities, channels, jobs, shm, VM) and `ritzlib.linux.*` (epoll, io_uring, ...), each gated by `[[target_os]]` | programs that are deliberately not portable |
 
-The rule: application code never calls `syscallN` or names a `SYS_*`.
-Today about 50 files outside ritzlib do. H1 adds a check that fails on
-new ones and starts from today's list as an allowlist that must shrink.
+The rule: application code never calls `syscall0`..`syscall6` (or
+`__syscall0`..`__syscall6`) and never names a raw `SYS_*` constant from
+`ritzlib/sys.ritz`. H1's check is
+`projects/ritz/tools/test_raw_syscall.py`, collected by
+`make -C projects/ritz tools-unit`. It fails when a file outside ritzlib
+newly does either, and it fails when the allowlist still names a file
+that no longer does. The allowlist only shrinks. A kernel `SYS_LOCAL`,
+a `SYS_PAGE_BYTES`, or any other name that `ritzlib/sys.ritz` does not
+declare as `const SYS_*`, is not a raw syscall number and the check
+leaves it alone.
 H2 moves those files to the portable API, adding what it lacks. The
 compiler's own use of `ritzlib.sys` (ritz0, ritz1) moves too, since it is a
 hosted program like any other.

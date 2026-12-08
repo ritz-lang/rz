@@ -90,6 +90,9 @@ bootstrap convenience, and it is the first thing to go (PX-D3).
   adds the ELF note.
 - Linux numbers and structs live in exactly two places: inside lxk, and in
   ritzlib's Linux backend for hosted Ritz.
+- V0 measured SVM as the first hypervisor backend: QEMU TCG with SVM and
+  nested paging takes a VMMCALL exit (POSIX_PERSONALITY.md §3). VMX was
+  not measured on that host.
 
 ## 4. Ritz on other systems (hosted)
 

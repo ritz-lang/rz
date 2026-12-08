@@ -21,6 +21,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 
 import ritzlib_layers
+from case_table import assert_rows
 from ritzlib_layers import BARE, CORE, check, imports
 
 RITZLIB = Path(__file__).resolve().parent.parent / "ritzlib"
@@ -53,12 +54,16 @@ def test_ticket_core_modules_are_core():
             "hashmap", "memory"} <= CORE
 
 
-@pytest.mark.parametrize("hosted", ["sys", "fs", "net"])
-def test_core_importing_hosted_is_reported(tmp_path, hosted):
-    root = core_tree(tmp_path, memory=f"# m\nimport ritzlib.str\nimport ritzlib.{hosted}\n")
-    assert check(root) == [
-        f"ritzlib/memory.ritz:3: core module ritzlib.memory imports "
-        f"hosted ritzlib.{hosted}"]
+def test_core_importing_hosted_is_reported(tmp_path):
+    def one(hosted):
+        root = core_tree(
+            tmp_path / hosted,
+            memory=f"# m\nimport ritzlib.str\nimport ritzlib.{hosted}\n")
+        assert check(root) == [
+            f"ritzlib/memory.ritz:3: core module ritzlib.memory imports "
+            f"hosted ritzlib.{hosted}"]
+
+    assert_rows(one, [(name, (name,)) for name in ("sys", "fs", "net")])
 
 
 def test_hosted_importing_core_is_fine(tmp_path):
