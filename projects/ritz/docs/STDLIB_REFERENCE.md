@@ -4266,7 +4266,7 @@ yields `false`).
 
 **Module**: `ritzlib.net`
 
-TCP/IP socket operations, plus AF_UNIX streams (`unix_listen`, `unix_accept`, `unix_connect`, `unix_socketpair`). Every fallible function returns a `Result` whose
+TCP/IP socket operations, plus AF_UNIX streams (`unix_listen`, `unix_accept`, `unix_connect`, `unix_socketpair`) and one-descriptor passing (`unix_send_fd`, `unix_recv_fd`). Every fallible function returns a `Result` whose
 `Err` is a `ritzlib.errno` `Errno` (AGAST #4298; it was a positive `i32`
 errno), and `net` re-exports `ritzlib.errno`. Compare with the raw numbers
 via `e.code() == EINVAL`, or match the variant:
@@ -4356,6 +4356,8 @@ struct Datagram
 | `unix_accept` | `fn(listener: @Fd) -> Result<Fd, Errno>` | The next connection queued on `listener`, or `Err(errno)` from accept(2) |
 | `unix_connect` | `fn(path: StrView) -> Result<Fd, Errno>` | An AF_UNIX stream connected to the listener at `path`. A path longer than sun_path can hold is `Err(NameTooLong)` and no socket is opened |
 | `unix_socketpair` | `fn() -> Result<UnixPair, Errno>` | Two connected AF_UNIX streams. A byte written to either end is read from the other; the caller owns both Fds and closes both. `Err` is socketpair(2)'s |
+| `unix_send_fd` | `fn(sock: @Fd, payload: [u8], fd: @Fd) -> Result<i64, Errno>` | Send `payload` on `sock` with a duplicate of `fd`. An empty payload is `Err(Inval)` and nothing is sent. `fd` stays open. `Ok` is the payload byte count. `Err` is sendmsg(2)'s, other than a retried EINTR |
+| `unix_recv_fd` | `fn(sock: @Fd, buf: [u8]) -> Result<UnixFdMsg, Errno>` | The next bytes on `sock` into `buf`, plus one SCM_RIGHTS descriptor in `UnixFdMsg.fd` when the message carried one. An empty `buf` is `Err(Inval)`. `Ok` with `n` 0 and `fd` None is a closed peer. A truncated control message is `Err(Inval)`. The caller closes a received fd |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|

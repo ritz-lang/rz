@@ -480,6 +480,142 @@ pub fn unix_socketpair() -> Result<UnixPair, Errno>
         return Err(errno_from_raw(rc))
     Ok(UnixPair { first: fd_adopt(ends[0]), second: fd_adopt(ends[1]) })
 
+# A received AF_UNIX message. `n` is the payload bytes written into the
+# caller's buffer. `n` 0 and `fd` None means the peer closed. `fd` is a new
+# descriptor; the caller closes it.
+pub struct UnixFdMsg
+    n: i64
+    fd: Option<Fd>
+
+# SCM_RIGHTS for one descriptor. The cmsg is 20 bytes and the buffer the
+# kernel aligns is 24; the descriptor is the i32 at offset 16.
+const SCM_RIGHTS: i32 = 1
+const CMSG_FD_LEN: u64 = 20
+const CMSG_FD_SPACE: u64 = 24
+const MSG_CTRUNC: i32 = 8
+
+struct MsgIo
+    iov_base: *u8
+    iov_len: u64
+
+# Linux x86_64 msghdr. The pads keep the pointers aligned.
+struct MsgHdr
+    msg_name: *u8
+    msg_namelen: u32
+    pad_name: u32
+    msg_iov: *MsgIo
+    msg_iovlen: u64
+    msg_control: *u8
+    msg_controllen: u64
+    msg_flags: i32
+    pad_flags: i32
+
+struct FdCmsg
+    cmsg_len: u64
+    cmsg_level: i32
+    cmsg_type: i32
+    fd: i32
+    pad: i32
+
+fn msg_hdr(control: *u8, iov: *MsgIo) -> MsgHdr
+    var hdr: MsgHdr
+    hdr.msg_name = null
+    hdr.msg_namelen = 0
+    hdr.pad_name = 0
+    hdr.msg_iov = iov
+    hdr.msg_iovlen = 1
+    hdr.msg_control = control
+    hdr.msg_controllen = CMSG_FD_SPACE
+    hdr.msg_flags = 0
+    hdr.pad_flags = 0
+    hdr
+
+fn blank_cmsg() -> FdCmsg
+    var cmsg: FdCmsg
+    cmsg.cmsg_len = 0
+    cmsg.cmsg_level = 0
+    cmsg.cmsg_type = 0
+    cmsg.fd = -1
+    cmsg.pad = 0
+    cmsg
+
+# sendmsg(2) of `payload` plus one descriptor. Retries EINTR. The return is
+# the byte count, or the negative errno.
+fn sendmsg_one_fd(sock: i32, payload: [u8], raw_fd: i32) -> i64
+    var iov: MsgIo
+    iov.iov_base = payload.ptr
+    iov.iov_len = payload.len as u64
+    var cmsg: FdCmsg = blank_cmsg()
+    cmsg.cmsg_len = CMSG_FD_LEN
+    cmsg.cmsg_level = SOL_SOCKET
+    cmsg.cmsg_type = SCM_RIGHTS
+    cmsg.fd = raw_fd
+    var n: i64 = (0 - EINTR) as i64
+    while n == (0 - EINTR) as i64
+        var hdr: MsgHdr = msg_hdr(@cmsg as *u8, @iov)
+        n = syscall3(SYS_SENDMSG, sock as i64, @hdr as i64, 0)
+    n
+
+# A descriptor the kernel installed and this function will not return.
+fn drop_received(controllen: u64, cmsg: @FdCmsg)
+    if controllen < CMSG_FD_LEN
+        return
+    if cmsg.cmsg_level != SOL_SOCKET or cmsg.cmsg_type != SCM_RIGHTS
+        return
+    var dropped: Fd = fd_adopt(cmsg.fd)
+    match dropped.close()
+        Ok(_) => pass
+        Err(_) => pass
+
+fn received_fd(n: i64, controllen: u64, cmsg: @FdCmsg) -> Option<Fd>
+    if n == 0 or controllen < CMSG_FD_LEN
+        return None
+    if cmsg.cmsg_level != SOL_SOCKET or cmsg.cmsg_type != SCM_RIGHTS
+        return None
+    Some(fd_adopt(cmsg.fd))
+
+# recvmsg(2) into `buf`. A truncated control message is Err(Inval), and any
+# descriptor it did deliver is closed.
+fn recvmsg_one_fd(sock: i32, buf: [u8]) -> Result<UnixFdMsg, Errno>
+    var iov: MsgIo
+    iov.iov_base = buf.ptr
+    iov.iov_len = buf.len as u64
+    var cmsg: FdCmsg = blank_cmsg()
+    var hdr: MsgHdr = msg_hdr(@cmsg as *u8, @iov)
+    var n: i64 = syscall3(SYS_RECVMSG, sock as i64, @hdr as i64, 0)
+    while n == (0 - EINTR) as i64
+        cmsg = blank_cmsg()
+        hdr = msg_hdr(@cmsg as *u8, @iov)
+        n = syscall3(SYS_RECVMSG, sock as i64, @hdr as i64, 0)
+    if n < 0
+        return Err(errno_from_raw(n as i32))
+    if (hdr.msg_flags & MSG_CTRUNC) != 0
+        drop_received(hdr.msg_controllen, @cmsg)
+        return Err(Errno.Inval)
+    let got: Option<Fd> = received_fd(n, hdr.msg_controllen, @cmsg)
+    Ok(UnixFdMsg { n: n, fd: got })
+
+# Send `payload` on `sock` with a duplicate of `fd`. An empty payload is
+# Err(Inval) and nothing is sent: a stream socket drops a descriptor that
+# travels with no bytes. `fd` stays open. Ok is how many payload bytes
+# sendmsg(2) wrote. Err is sendmsg(2)'s, other than a retried EINTR.
+pub fn unix_send_fd(sock: @Fd, payload: [u8], fd: @Fd) -> Result<i64, Errno>
+    if payload.len == 0
+        return Err(Errno.Inval)
+    let n: i64 = sendmsg_one_fd(sock.raw(), payload, fd.raw())
+    if n < 0
+        return Err(errno_from_raw(n as i32))
+    Ok(n)
+
+# The next bytes on `sock`, into `buf`, plus one descriptor when the message
+# carried SCM_RIGHTS. An empty `buf` is Err(Inval). Ok with `n` 0 and `fd`
+# None is a closed peer. A control message the buffer could not hold is
+# Err(Inval). Err is recvmsg(2)'s, other than a retried EINTR.
+pub fn unix_recv_fd(sock: @Fd, buf: [u8]) -> Result<UnixFdMsg, Errno>
+    if buf.len == 0
+        return Err(Errno.Inval)
+    recvmsg_one_fd(sock.raw(), buf)
+
 # A syscall's 0-or-negative-errno return as Ok(()) or Err(its Errno).
 fn unit_result(rc: i32) -> Result<(), Errno>
     if rc < 0
