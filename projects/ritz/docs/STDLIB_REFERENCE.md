@@ -3182,6 +3182,32 @@ fn wait_one(irq: u64) -> i32
 | `drv_dma_alloc` | `fn(u64, u64, [u8]) -> Result<u64, Errno>` | One zeroed run for the IRQ, of the given size. The buffer holds one 16-byte record. Ok is the user VA. `Err(Inval)` for a size of 0 or a short buffer, `Err(NoMem)` above 4 MiB or when no run is free, `Err(Perm)` without the IRQ handle |
 | `drv_notify_wait` | `fn<N>(u64, [u8], [N]) -> Result<i64, Errno>` | Post the notes, then wait. The request is 40 bytes and each note is 16, at most 8. Ok is 0 for the IRQ, 1 at the deadline, 2 when events were copied. `Err(Inval)` for a short request, a note of another size, or a longer list. `Err(Perm)` without the IRQ handle or when a note names no shared object this process holds |
 
+### frame
+
+**Module**: `ritzlib.frame`
+
+The frame Harland gives a program. `fb_info` copies the firmware mode, 24
+bytes: the physical address, the size, the pitch and the pixel format. It
+does not map the frame. `ivshmem_map` maps PCI 1af4:1110 BAR 2, write-back,
+and returns the user address and the byte count.
+
+**Targets**: Linux has no display and no such device, so both are
+`Err(NoSys)`.
+
+```ritz
+import ritzlib.frame
+
+fn mode_width() -> i32
+    match fb_info()
+        Ok(mode) => mode.width as i32
+        Err(_) => 0
+```
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `fb_info` | `fn() -> Result<FbInfo, Errno>` | The firmware mode. `Other(19)` when nothing is published, `Other(14)` when the kernel cannot write the record. A mode of all zeroes is not an error of this call |
+| `ivshmem_map` | `fn() -> Result<IvshmemMap, Errno>` | The shared window. `Other(19)` when the device or BAR 2 is absent, `Inval` when the BAR is not page-aligned or shorter than a page, `NoMem` when a page table is full, `Other(14)` when the kernel cannot write the record. The syscall answers 0; the address is in the record |
+
 ### ipc
 
 **Module**: `ritzlib.ipc`

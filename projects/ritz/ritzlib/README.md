@@ -102,6 +102,7 @@ pub fn main() -> i32
 | `fmt/line.ritz` | `ritzlib.fmt.line` | LineBuf: a line built whole, then written in one write |
 | `fmt/spec.ritz` | `ritzlib.fmt.spec` | the `{x:spec}` format specifiers, parsed |
 | `fmt/writer.ritz` | `ritzlib.fmt.writer` | Writer: one byte sink for every formatter |
+| `frame.ritz` | `ritzlib.frame` | the frame Harland gives a program |
 | `fs.ritz` | `ritzlib.fs` | Filesystem utility functions |
 | `fs/atomic.ritz` | `ritzlib.fs.atomic` | crash-safe whole-file replacement (git-style .lock) |
 | `fs/temp.ritz` | `ritzlib.fs.temp` | TempDir and TempFile: unpredictable, self-cleaning scratch paths |

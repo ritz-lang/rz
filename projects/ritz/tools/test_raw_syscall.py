@@ -39,7 +39,6 @@ ALLOWLIST = (
     "projects/harland/tier1/src/readdir64_child.ritz",
     "projects/harland/tier1/src/spawn_caps_child.ritz",
     "projects/harland/tier1/src/tool_io.ritz",
-    "projects/panic-panda/src/harland.ritz",
     "projects/prism/src/backend/harland_fb.ritz",
     "projects/prism/src/demo.ritz",
     "projects/prism/src/hello_gfx.ritz",
