@@ -11,35 +11,20 @@
 `make -C projects/ritz/ritz1 verify` checks that both Ritz-built binaries
 compile a program. Verified exit 0 on 2026-09-12.
 
-## The orchestrators
+## The build tool
 
-- **`./rz`** — a POSIX-sh dispatcher at the workspace root (epic #5095,
-  R3 #5101). Per command it runs the Ritz `rz` (native) or the Python `rz0`,
-  from the checked-in table `tools/rz-routes`. `list`, `clean`, `--help` and
-  `--version` are native; everything else is `rz0`.
-- **`rz0`** — Python script at the workspace root (named `./rz` until
-  #5101). Part of the initial bootstrap. Drives `projects/ritz/build.py`.
-  Selects the compiler with `--compiler {ritz0,ritz1_bootstrap,ritz1}`
-  (default `ritz0`).
-- **the Ritz `rz`** — Ritz program at `projects/rz/` (named `projects/rzrz`
-  until #5101), the Ritz-native port of `rz`.
+- **`rz`** — the workspace CLI, a Ritz program at `projects/rz/` (epic
+  #5095). `./rz` runs it. It builds, tests, runs, lists and cleans packages
+  itself, and selects the compiler with
+  `--compiler {ritz0,ritz1_bootstrap,ritz1}` (default `ritz1`).
+- **`rz0`** — the Python bootstrap of `rz`, at the workspace root. It builds
+  `rz` on a fresh clone and serves the commands `rz` does not implement yet
+  (those `tools/rz-routes` does not list: cache, pack, install, uninstall).
+  That list shrinks to nothing, and `rz0` goes with it.
 
-### The Ritz `rz` is not yet an independent orchestrator
-
-Read `projects/rz/src/main.ritz` before treating the Ritz `rz` as a third
-column. `rz build <project>` does not compile anything itself — it spawns:
-
-```
-python3 ./rz0 build <project> --compiler ritz1_bootstrap
-```
-
-Two consequences, both measured:
-
-1. It still requires Python and `rz0`. It is a wrapper, not a
-   replacement.
-2. The compiler it selects is **ritz1_bootstrap**, not ritz1. Running
-   `rz build <project>` therefore measures column 2 a second time. Use
-   `./rz build <project> --compiler ritz1` for column 3.
+`rz` still runs Python in two places: `--compiler ritz0` is the Python
+compiler, and `rz test` builds each test harness with `projects/ritz/build.py`
+(`projects/rz/README.md`, "Native test").
 
 ## How to run the stack matrix
 
@@ -47,8 +32,8 @@ The `./rz clean` is **required** in columns 2 and 3 — see "The `--compiler`
 cache defect" below. Without it the build is a no-op that still prints success.
 
 ```bash
-# Column 1 — ritz0 (Python). Default compiler.
-./rz build <project>
+# Column 1 — ritz0 (Python).
+./rz clean <project> && ./rz build <project> --compiler ritz0
 
 # Column 2 — ritz1_bootstrap (Ritz, compiled by ritz0).
 ./rz clean <project> && ./rz build <project> --compiler ritz1_bootstrap
@@ -69,16 +54,8 @@ for c in ('.ritz-cache', '.ritz-cache-ritz1_bootstrap', '.ritz-cache-ritz1'):
 EOF
 ```
 
-The Ritz `rz` is **not** the column-3 tool, despite earlier revisions of this
-document saying so:
-
-```bash
-# This builds rz itself with ritz1_bootstrap — fine, and it works (exit 0):
-./rz clean rz && ./rz build rz --compiler ritz1_bootstrap
-
-# But this does NOT give you a ritz1 column; it re-runs ritz1_bootstrap:
-./projects/rz/build/debug/rz build <project>
-```
+Name the compiler in every column: the default is `ritz1`, so a bare
+`./rz build <project>` is column 3, not column 1.
 
 ## The `--compiler` cache defect (AGAST #1360)
 
@@ -86,7 +63,7 @@ document saying so:
 was last built with ritz0.** It exits 0 and prints the success tick for every
 binary, but nothing is recompiled.
 
-Reproduced 2026-09-12 on both the Ritz `rz` project (then `rzrz`) and `zeus`.
+Reproduced 2026-09-12 on both the `rz` project (then named `rzrz`) and `zeus`.
 To see it, start from a
 ritz0-built state — that is the precondition, and it is the state you are in
 after any ordinary `./rz build`:
@@ -148,8 +125,8 @@ Every cell below was measured on 2026-09-12 by running
 command itself was checked. Without the `clean` these numbers are worthless —
 see #1360 above.
 
-`rz0 build --compiler ritz1` **does work**; it is the tool for
-column three. The Ritz `rz` is not (it delegates to ritz1_bootstrap — see above).
+On that date `./rz build` was the Python tool now named `rz0`, and its
+`--compiler ritz1` was the column-three tool.
 
 | Project | ritz0 | ritz1_bootstrap | ritz1 |
 |---|---|---|---|
@@ -180,10 +157,10 @@ function's address by bare identifier.
 
 An earlier revision of this table recorded `zeus: blocked — rz needs
 Span$u8→i64 fix to build with ritz1` in the selfhosted column. That is
-superseded: the Ritz `rz` builds with ritz1_bootstrap *and* with ritz1 today
+superseded: `rz` builds with ritz1_bootstrap *and* with ritz1 today
 (exit 0 each, after `rz clean`), and zeus is green in all three columns. The
 entry was also mis-framed — zeus's selfhosted column never depended on it,
-because `rz0 build --compiler ritz1` drives it directly.
+because `./rz build --compiler ritz1` drives it directly.
 
 ## Why three columns matter
 
@@ -196,9 +173,9 @@ Each column proves a different invariant:
 - **ritz1 column** — proves the bootstrap is closed. If ritz1_bootstrap can
   recompile itself and that binary (ritz1) in turn compiles the stack identically, we
   have a fixed point. This is the canonical "you can throw the Python away"
-  milestone. Note that "throw the Python away" is still some distance off for a
-  different reason: `rz0` is Python, and the Ritz `rz` still re-enters it for
-  build/test/run/clean (epic #5095).
+  milestone. "Throw the Python away" also needs `rz0` gone: `rz` still falls
+  to it for the commands it does not implement yet, and builds test harnesses
+  with `build.py` (epic #5095).
 
 When a future task spec says "build the stack matrix", it means **all three
 columns** for **all stack projects**, not just the language regression matrix.
@@ -209,5 +186,5 @@ Three things stand between here and there:
 2. **Three ritz1 gaps** — top-level `const` array parsing, method-receiver type
    inference, and function-address-by-bare-identifier. These are what block
    valet, nexus, mausoleum and tome in columns 2 and 3.
-3. **The Ritz `rz` compiling directly** instead of spawning `python3 ./rz0`, if
-   the goal is a Python-free orchestrator rather than just a Ritz-language one.
+3. **`rz` serving every command itself**, with no `rz0` and no `build.py`,
+   if the goal is a Python-free build tool rather than just a Ritz-language one.

@@ -28,7 +28,7 @@ TOOL_TIMEOUT = 60  # seconds, per compile / link / run
 
 # freestanding_target for a [[bin]] with target = "x86_64-unknown-linux-gnu"
 # (rz, rzsh.linux): no -fPIC, which clang 21 makes PIE code anyway.
-RZRZ_FLAGS = ["-c", "--target=x86_64-unknown-linux-gnu", "-ffreestanding",
+LINUX_BIN_FLAGS = ["-c", "--target=x86_64-unknown-linux-gnu", "-ffreestanding",
               "-fno-builtin", "-march=native", "-msha"]
 # ensure_runtime_object: the shim is `clang -c` with nothing else.
 SHIM_FLAGS = ["-c"]

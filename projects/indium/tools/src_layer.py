@@ -63,7 +63,7 @@ from pathlib import Path
 INDIUM = Path(__file__).resolve().parent.parent
 REPO = INDIUM.parent.parent
 DEFAULT_EXCLUDE = INDIUM / "src.exclude"
-# The native rz: `list` reads ./rz.toml and ./projects from its cwd. The
+# rz: `list` reads ./rz.toml and ./projects from its cwd. The
 # ./rz wrapper builds it when it is missing or stale, but always runs it from
 # the workspace root, so the staged tree runs the binary itself.
 RZ_WRAPPER = REPO / "rz"
@@ -252,11 +252,11 @@ def _source_commit(root: Path) -> str:
 
 @functools.cache
 def _ensure_rz() -> None:
-    """Bring the native rz up to date through the ./rz wrapper, once."""
+    """Bring rz up to date through the ./rz wrapper, once."""
     res = subprocess.run([str(RZ_WRAPPER), "list"], cwd=REPO,
                          capture_output=True, text=True, timeout=1800)
     if res.returncode != 0 or not RZ.is_file():
-        raise StageError(f"cannot build the native rz:\n{res.stdout}{res.stderr}")
+        raise StageError(f"cannot build rz:\n{res.stdout}{res.stderr}")
 
 
 def _rz_list(tree: Path) -> subprocess.CompletedProcess:

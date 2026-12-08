@@ -18,7 +18,7 @@ import pytest
 
 from oracle import (CORPUS, DF_1_PIE, DT_FLAGS_1, DT_NEEDED, ET_DYN, PF_R,
                     PF_W, PF_X, PT_DYNAMIC, PT_INTERP, PT_LOAD, PT_PHDR,
-                    R_X86_64_RELATIVE, RLLVM_CORPUS, RZRZ_FLAGS, SHIM_FLAGS,
+                    R_X86_64_RELATIVE, RLLVM_CORPUS, LINUX_BIN_FLAGS, SHIM_FLAGS,
                     assemble, compile_ll, link_clang_hosted, link_lld,
                     link_lld_pie, link_rld, mnemonics, read_dynamic,
                     read_executable, run, run_tool, tool)
@@ -60,7 +60,7 @@ def ritz_tool(env: str, pkg: str, name: str) -> Path:
 
 
 def build_objects(producers: list[str], lls: list[str], tmp: Path,
-                  flags: list[str] = RZRZ_FLAGS) -> list[Path]:
+                  flags: list[str] = LINUX_BIN_FLAGS) -> list[Path]:
     """The shim, the program's objects and the helper object, in link order.
     producers[i] compiles lls[i] with `flags`; producers[0] builds the shim
     and helper."""

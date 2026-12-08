@@ -1,7 +1,7 @@
 #!/bin/bash
 # rz CLI behaviour: exit codes, and what each command does itself.
 #
-# The Ritz rz must not report success for work it did not do.
+# rz must not report success for work it did not do.
 # `build`, `clean`, `test` and `run` are native: none of them delegates to
 # `python3 ./rz0`. Most error-path checks run rz inside a scratch workspace
 # whose `./rz0` is a fake that prints the argv it got, so a regression that
@@ -712,19 +712,12 @@ else
 fi
 rm -rf "$GEN_DIR"
 
-# The alias: the old binary name still builds and runs for one release.
-ALIAS=$PWD/build/debug/rzrz
-if [ -x "$ALIAS" ] && "$ALIAS" --version >/dev/null 2>&1; then
-    echo "ok: rzrz-alias"
-else
-    echo "FAIL: rzrz-alias: $ALIAS missing or not runnable"; fails=$((fails+1))
-fi
 }
 
 # --- part dispatch: the root ./rz dispatcher
 part_dispatch() {
 # ---------------------------------------------------------------------------
-# The root ./rz dispatcher (AGAST #5101): tools/rz-routes, the rz0 default,
+# The root ./rz (AGAST #5101): tools/rz-routes, the fall to rz0,
 # the cached native build, and no silent fallback.
 # ---------------------------------------------------------------------------
 # A sandbox workspace holds the real dispatcher and routing table, a fake rz0
@@ -796,8 +789,8 @@ else
     echo "FAIL: dispatch-default-rz0: rc=$rc: $out"; fails=$((fails+1))
 fi
 
-# build/test/run are native in the table (AGAST #5109): the dispatcher starts
-# no Python for them, only the Ritz rz. The fake native echoes its argv; the
+# build/test/run are native in the table (AGAST #5109): `./rz` starts
+# no Python for them, only rz. The fake native echoes its argv; the
 # fake rz0 logs every argv it receives, so a Python start would show up.
 for sub in build test run; do
     : > "$LOG"
@@ -834,7 +827,7 @@ else
     echo "FAIL: dispatch-clean-native: rc=$rc: $out"; fails=$((fails+1))
 fi
 
-# `new` and `create` scaffold where the caller is, so the native rz runs in
+# `new` and `create` scaffold where the caller is, so rz runs in
 # the caller's directory; every other command runs from the workspace root.
 ELSEWHERE=$TMP/elsewhere
 mkdir -p "$ELSEWHERE"
@@ -878,7 +871,7 @@ fi
 # --- part parity: rz against rz0 on the fixture cases, and a broken rz caught
 part_parity() {
 # --- rz parity harness (AGAST #5100) ---------------------------------------
-# Run commands through the Python rz0 and the Ritz rz, each in its own fresh
+# Run commands through rz0 and rz, each in its own fresh
 # copy of testdata/fixtures/workspace, and compare exit status, normalised
 # output and produced files.
 #

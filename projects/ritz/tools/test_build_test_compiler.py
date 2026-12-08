@@ -170,7 +170,7 @@ def test_normal_package_threads_compiler_to_run_tests(
 def test_unit_file_entry_point_passes_its_flags_on(
     buildpy, stub_ritz0, test_only_pkg, tmp_path, monkeypatch, compiler, flags
 ):
-    # The native `rz test` runs every file through `--unit-file`; that entry
+    # `rz test` runs every file through `--unit-file`; that entry
     # point must hand the harness the compiler (else rz's ritz1 runs are
     # silently ritz0) and --update-snapshots (else no snapshot is written).
     result = tmp_path / "result.json"

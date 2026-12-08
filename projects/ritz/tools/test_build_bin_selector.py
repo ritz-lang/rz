@@ -99,7 +99,7 @@ def test_e2e_bin_selector_names_an_undeclared_bin(two_bins):
 @pytest.mark.integration
 def test_e2e_target_os_builds_only_that_os_bins(two_bins):
     """`--target-os OS` keeps the [[bin]]s whose target_os is OS, as the
-    native rz does (projects/rz/lib/manifest_plan.ritz keep_os): the Indium
+    rz does (projects/rz/lib/manifest_plan.ritz keep_os): the Indium
     stager passes it to whichever rz builds the image."""
     manifest = two_bins / "ritz.toml"
     manifest.write_text(MANIFEST.replace('entry = "one::main"',

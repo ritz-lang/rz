@@ -11,8 +11,8 @@ and compare what they did:
       both runs start from identical copies, so any tree difference is
       something a run produced, changed or removed).
 
-This is the gate a later slice uses to flip a command from the Python `rz`
-(soon `rz0`) to the Ritz `rz`: the Ritz implementation must behave like the
+This is the gate a later slice uses to move a command from `rz0`, the
+Python bootstrap, to `rz`: `rz` must behave like the
 reference on every case before its route changes.
 
     parity.py IMPL_A IMPL_B [--cases FILE] [--fixtures DIR] [--filter RE] [-j N]
@@ -56,9 +56,9 @@ name: `list`, `--help`, `--version`, `build app`, ...
               its copy and the *second* run is compared: the up-to-date
               check, which must reuse every binary the first run made and
               say so exactly as rz0 does.
-    projects  transitional `list` comparison. The Ritz `rz` has no TOML
-              model yet, so it prints a plain project list while the
-              Python one prints its metadata table. Compare exit status,
+    projects  transitional `list` comparison, for an `rz` with no TOML
+              model: it prints a plain project list while rz0 prints
+              its metadata table. Compare exit status,
               stderr and the *set of project names* (non-empty), not the
               table; byte parity of the table belongs to R5 (#5103).
     help      transitional `--help` comparison. Both must exit 0, write
@@ -337,7 +337,7 @@ def normalise(text: str, root: Path, repo: Path, impls: list[Path]) -> str:
 def run_impl(cmd: list[str], root: Path, timeout: float,
              summary: bool = False) -> tuple[int, str, str]:
     env = os.environ.copy()
-    # RZ_ROOT names the workspace root for the Python rz (the parity harness
+    # RZ_ROOT names the workspace root for rz0 (the parity harness
     # runs it against a fixture copy). Fixed formatting variables make the
     # comparison independent of the caller's terminal and locale. Both
     # implementations get the same environment.
@@ -594,7 +594,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("impl_a", metavar="IMPL_A",
                     help="reference implementation command line, e.g. ./rz")
     ap.add_argument("impl_b", metavar="IMPL_B",
-                    help="candidate implementation command line, e.g. the Ritz rz")
+                    help="candidate implementation command line, e.g. rz")
     ap.add_argument("--cases", type=Path, default=HERE / "parity-cases.txt")
     # Fixtures live beside test/, not inside it: build_testrun discovers
     # every *.ritz under a package's test/ directory, and the fixture has a

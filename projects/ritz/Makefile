@@ -167,8 +167,8 @@ TOOLS_RATCHETS_OUT = tools/test_ritz1_incremental_deps.py
 # compiler sources), needs no build, and runs in low seconds alone - the
 # repo-wide siblings of test_no_merge_or_editor_leftovers_tracked in
 # test_project_root_hygiene.py (they share its one `git ls-files -s` walk),
-# the convenience-link sibling of the [[bin]] guard above, and six more
-# repo-wide content/manifest checks.  All 19 nodes together: well under 5 s
+# the convenience-link sibling of the [[bin]] guard above, six more
+# repo-wide content/manifest checks and the old-rz-name guard.  All 20 nodes together: well under 5 s
 # on one worker.
 TOOLS_RATCHETS_NODES = tools/test_project_root_hygiene.py::test_no_merge_or_editor_leftovers_tracked \
 	tools/test_project_root_hygiene.py::test_no_elf_tracked_in_repo \
@@ -188,7 +188,8 @@ TOOLS_RATCHETS_NODES = tools/test_project_root_hygiene.py::test_no_merge_or_edit
 	tools/test_manifest_schema.py::test_every_test_sources_dir_exists \
 	tools/test_build_stray_tests_dir.py::test_no_package_in_the_repo_has_stray_tests \
 	tools/test_repo_cleanup.py::test_no_transcripts_or_generated_assets_are_tracked \
-	tools/test_room_account.py::test_repo_names_no_account_dirs
+	tools/test_room_account.py::test_repo_names_no_account_dirs \
+	tools/test_rz_names.py::test_old_cli_name_only_in_rename_notes
 
 #
 # The ratchets under ritz0/tests run too (AGAST #4622: train 2026-11-24 went
