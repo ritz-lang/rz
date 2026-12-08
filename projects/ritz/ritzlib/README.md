@@ -186,6 +186,7 @@ pub fn main() -> i32
 | `url.ritz` | `ritzlib.url` | RFC 3986 URI references: parse, resolve, normalise, encode |
 | `utf16.ritz` | `ritzlib.utf16` | UTF-16 code units, lone surrogates, and WTF-8 |
 | `utf8.ritz` | `ritzlib.utf8` | decoding UTF-8 text one code point at a time. |
+| `vm.ritz` | `ritzlib.vm` | a virtual machine and its vCPU, as a Result |
 | `xdiff.ritz` | `ritzlib.xdiff` | the change list git's merge is defined by |
 | `xdiff/split.ritz` | `ritzlib.xdiff.split` | xdiff's split: git's tie-breaking among short scripts |
 <!-- END module table -->

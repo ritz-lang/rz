@@ -1,0 +1,166 @@
+# Four-level guest page tables in a contiguous pool of 4 KiB pages.
+#
+# `virt` is where the bytes are written. `phys` is the guest-physical
+# address stored in a non-leaf entry. The leaf names the guest-physical
+# page the caller passes. A non-leaf always has the user bit, so a user
+# walk can pass through it. A supervisor leaf does not.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.layout { U64_MAX, PAGE }
+
+const PTE_P: u64 = 1
+const PTE_U: u64 = 4
+const LEAF_SUP: u64 = 0x63
+const TABLE_FLAGS: u64 = 0x27
+const ADDR_MASK: u64 = 0x000FFFFFFFFFF000
+const WORDS: i64 = 512
+
+# Why a page was not mapped.
+pub enum MapError
+    Align
+    Full
+    Overflow
+
+# One pool. Page 0 is the PML4. `next` is the first page not yet used as a table.
+pub struct Tables
+    virt: u64
+    phys: u64
+    next: i64
+    pages: i64
+
+fn zero_bytes(addr: u64, n: i64)
+    var p: *u8 = addr as *u8
+    var i: i64 = 0
+    while i < n
+        *p = 0
+        p = ((p as u64) + 1) as *u8
+        i += 1
+
+# A zeroed pool. Page 0 is the PML4, so `next` starts at 1.
+pub fn tables_new(virt: u64, phys: u64, pages: i64) -> Tables
+    if pages > 0
+        zero_bytes(virt, pages * (PAGE as i64))
+    Tables { virt: virt, phys: phys, next: 1, pages: pages }
+
+# The same pool, already filled, continuing from `next`. Does not write.
+pub fn tables_at(virt: u64, phys: u64, pages: i64, next: i64) -> Tables
+    Tables { virt: virt, phys: phys, next: next, pages: pages }
+
+# `flags` with the user bit set.
+pub fn or_user(flags: u64) -> u64
+    flags | PTE_U
+
+impl Tables
+    fn word(self: @&Tables, page: i64, slot: i64) -> u64
+        if page < 0 or page >= self.pages or slot < 0 or slot >= WORDS
+            return 0
+        let base: *u64 = (self.virt + (page as u64) * PAGE) as *u64
+        *(base + slot)
+
+    fn set_word(self: @&Tables, page: i64, slot: i64, value: u64)
+        if page < 0 or page >= self.pages or slot < 0 or slot >= WORDS
+            return
+        let base: *u64 = (self.virt + (page as u64) * PAGE) as *u64
+        *(base + slot) = value
+
+    fn page_index(self: @&Tables, gpa: u64) -> i64
+        if gpa < self.phys
+            return -1
+        let off: u64 = gpa - self.phys
+        if (off & (PAGE - 1)) != 0
+            return -1
+        let idx: u64 = off / PAGE
+        if self.pages < 0 or idx >= (self.pages as u64)
+            return -1
+        idx as i64
+
+    fn ensure(self: @&Tables, parent: i64, slot: i64) -> Result<i64, MapError>
+        let entry: u64 = self.word(parent, slot)
+        if (entry & PTE_P) != 0
+            let idx: i64 = self.page_index(entry & ADDR_MASK)
+            if idx < 0
+                return Err(MapError.Align)
+            return Ok(idx)
+        if self.next < 1 or self.next >= self.pages
+            return Err(MapError.Full)
+        let child: i64 = self.next
+        self.next = child + 1
+        zero_bytes(self.virt + (child as u64) * PAGE, PAGE as i64)
+        let child_gpa: u64 = self.phys + (child as u64) * PAGE
+        self.set_word(parent, slot, child_gpa | TABLE_FLAGS)
+        Ok(child)
+
+    # Map one guest page `va` to guest-physical `gpa`. A user leaf has the
+    # user bit. Err(Align) when either address is not a page. Err(Full)
+    # when the pool has no table page left.
+    pub fn map4k(self: @&Tables, va: u64, gpa: u64, user: bool) -> Result<(), MapError>
+        if (va & (PAGE - 1)) != 0 or (gpa & (PAGE - 1)) != 0
+            return Err(MapError.Align)
+        let shifts: [3]i64 = [39, 30, 21]
+        var page: i64 = 0
+        for shift in shifts
+            let slot: i64 = ((va >> (shift as u64)) & 511) as i64
+            page = self.ensure(page, slot)?
+        let slot: i64 = ((va >> 12) & 511) as i64
+        let flags: u64 = if user then or_user(LEAF_SUP) else LEAF_SUP
+        self.set_word(page, slot, gpa | flags)
+        Ok(())
+
+    # Identity-map `[start, start + bytes)`, one page at a time.
+    # Err(Overflow) when the range wraps.
+    pub fn map_span(self: @&Tables, start: u64, bytes: u64, user: bool) -> Result<(), MapError>
+        if bytes == 0
+            return Ok(())
+        if start > U64_MAX - (bytes - 1)
+            return Err(MapError.Overflow)
+        let last: u64 = start + (bytes - 1)
+        var p: u64 = start & ADDR_MASK
+        let end: u64 = last & ADDR_MASK
+        loop
+            self.map4k(p, p, user)?
+            if p == end
+                return Ok(())
+            if p > U64_MAX - PAGE
+                return Err(MapError.Overflow)
+            p += PAGE
+
+    # The leaf entry for `va`, or 0 when a level is absent.
+    pub fn leaf(self: @&Tables, va: u64) -> u64
+        let shifts: [3]i64 = [39, 30, 21]
+        var page: i64 = 0
+        for shift in shifts
+            let slot: i64 = ((va >> (shift as u64)) & 511) as i64
+            let entry: u64 = self.word(page, slot)
+            if (entry & PTE_P) == 0
+                return 0
+            page = self.page_index(entry & ADDR_MASK)
+            if page < 0
+                return 0
+        let slot: i64 = ((va >> 12) & 511) as i64
+        self.word(page, slot)
+
+    # The guest-physical address of `va`, or None when it is not mapped.
+    pub fn translate(self: @&Tables, va: u64) -> Option<u64>
+        let entry: u64 = self.leaf(va)
+        if (entry & PTE_P) == 0
+            return None
+        Some((entry & ADDR_MASK) | (va & (PAGE - 1)))
+
+    # The guest-physical address of `va` when the leaf is a user page and
+    # `len` bytes stay inside that page. None otherwise.
+    pub fn translate_user(self: @&Tables, va: u64, len: u64) -> Option<u64>
+        if len == 0 or len > PAGE
+            return None
+        let off: u64 = va & (PAGE - 1)
+        if off > PAGE - len
+            return None
+        let entry: u64 = self.leaf(va)
+        if (entry & PTE_P) == 0 or (entry & PTE_U) == 0
+            return None
+        Some((entry & ADDR_MASK) | off)
+
+    # The next table page the pool will hand out.
+    pub fn pages_used(self: @&Tables) -> i64
+        self.next

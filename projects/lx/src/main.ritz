@@ -1,0 +1,148 @@
+# lx: build a guest window, load lxk and a static Linux ELF, run vCPU 0.
+#
+# The guest's exit is the only code-0 path. A setup failure returns 1,
+# and so does a run that comes back.
+
+import ritzlib.errno
+import ritzlib.fs { read_file }
+import ritzlib.strview { StrView }
+import ritzlib.mapping { mmap_anon }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String }
+import ritzlib.vm { vm_create, vcpu_create, vm_map, vcpu_set_rip, vcpu_run }
+
+import lib.layout {
+    ELF_FILE_GPA, ELF_FILE_MAX, GDT_GPA, GDT_LEN, GDTR_GPA,
+    KSTACK_GPA, LXK_GPA, LXK_LIMIT, MAIL_GPA, MAIL_LEN, PAGE, PT_GPA,
+    PT_PAGES, STUB_GPA, STUB_LEN, USER_LO, WINDOW_BYTES, WINDOW_GPA,
+}
+import lib.load { plan_image, copy_bytes, Image }
+import lib.pt { tables_new, Tables }
+import lib.stub { write_gdt, write_gdtr, write_stub, mail_write }
+
+fn die(why: StrView) -> i32
+    print("lx: {why}\n")
+    1
+
+fn at_gpa(window: Span<u8>, gpa: u64, len: i64) -> Span<u8>
+    let off: i64 = (gpa - WINDOW_GPA) as i64
+    window.slice(off, off + len)
+
+# Map the pages `vaddr` occupies. `vaddr + memsz` does not wrap: the
+# planner already refused an image where it would.
+fn map_load(tables: @&Tables, vaddr: u64, memsz: u64, user: bool) -> i32
+    let start: u64 = vaddr - (vaddr & (PAGE - 1))
+    let end: u64 = vaddr + memsz
+    match tables.map_span(start, end - start, user)
+        Ok(_) => 0
+        Err(_) => die("guest map failed")
+
+fn place_loads(tables: @&Tables, window: Span<u8>, image: @Image, file: Span<u8>, user: bool) -> i32
+    var i: i64 = 0
+    while i < image.loads
+        let seg = image.segs[i]
+        if map_load(tables, seg.vaddr, seg.memsz, user) != 0
+            return 1
+        match seg.place(window, WINDOW_GPA, file)
+            Ok(_) => pass
+            Err(_) => return die("a load does not fit")
+        i += 1
+    0
+
+fn run(lxk_text: String, elf_text: String) -> i32
+    let lxk_bytes: Span<u8> = span_from_strview(lxk_text.as_view())
+    let elf_bytes: Span<u8> = span_from_strview(elf_text.as_view())
+    if (elf_bytes.len as u64) > ELF_FILE_MAX
+        return die("elf is too large")
+    let lxk: Image = match plan_image(lxk_bytes, 0)
+        Ok(image) => image
+        Err(_) => return die("lxk does not plan")
+    match lxk.within(LXK_GPA, LXK_LIMIT)
+        Ok(_) => pass
+        Err(_) => return die("lxk is not a guest")
+    let mapped: Span<u8> = match mmap_anon(WINDOW_BYTES as i64)
+        Ok(m) => m
+        Err(e) =>
+            print("lx: no window: {e.message()}\n")
+            return 1
+    if mapped.ptr == 0 as *u8 or ((mapped.ptr as u64) & (PAGE - 1)) != 0
+        return die("window is not a page")
+    let pt_virt: u64 = (mapped.ptr as u64) + (PT_GPA - WINDOW_GPA)
+    var tables: Tables = tables_new(pt_virt, PT_GPA, PT_PAGES)
+    let low: u64 = (PT_GPA + (PT_PAGES as u64) * PAGE) - WINDOW_GPA
+    match tables.map_span(WINDOW_GPA, low, false)
+        Ok(_) => pass
+        Err(_) => return die("guest map failed")
+    if place_loads(@&tables, mapped, @lxk, lxk_bytes, false) != 0
+        return 1
+    match tables.map_span(KSTACK_GPA, USER_LO - KSTACK_GPA, false)
+        Ok(_) => pass
+        Err(_) => return die("guest map failed")
+    let elf_pages: u64 = (((elf_bytes.len as u64) + PAGE - 1) / PAGE) * PAGE
+    match tables.map_span(ELF_FILE_GPA, elf_pages, false)
+        Ok(_) => pass
+        Err(_) => return die("guest map failed")
+    let elf_at: i64 = (ELF_FILE_GPA - WINDOW_GPA) as i64
+    if not copy_bytes(mapped, elf_at, elf_bytes, 0, elf_bytes.len)
+        return die("elf does not fit")
+    let gdt: Span<u8> = at_gpa(mapped, GDT_GPA, GDT_LEN)
+    match write_gdt(gdt)
+        Ok(_) => pass
+        Err(_) => return die("gdt does not fit")
+    let gdtr: Span<u8> = at_gpa(mapped, GDTR_GPA, 8)
+    match write_gdtr(gdtr, GDT_GPA)
+        Ok(_) => pass
+        Err(_) => return die("gdtr does not fit")
+    let stub: Span<u8> = at_gpa(mapped, STUB_GPA, STUB_LEN)
+    match write_stub(stub, GDTR_GPA, PT_GPA, lxk.entry)
+        Ok(_) => pass
+        Err(_) => return die("stub does not fit")
+    let mail: Span<u8> = at_gpa(mapped, MAIL_GPA, MAIL_LEN)
+    match mail_write(mail, ELF_FILE_GPA, elf_bytes.len as u64, tables.pages_used() as u64)
+        Ok(_) => pass
+        Err(_) => return die("mail does not fit")
+    let vm: i64 = match vm_create()
+        Ok(id) => id
+        Err(e) =>
+            print("lx: vm create failed: {e.message()}\n")
+            return 1
+    let vcpu: i64 = match vcpu_create(vm)
+        Ok(id) => id
+        Err(e) =>
+            print("lx: vcpu create failed: {e.message()}\n")
+            return 1
+    match vm_map(vm, WINDOW_GPA, mapped.ptr as u64, WINDOW_BYTES)
+        Ok(_) => pass
+        Err(e) =>
+            print("lx: vm map failed: {e.message()}\n")
+            return 1
+    match vcpu_set_rip(vcpu, STUB_GPA)
+        Ok(_) => pass
+        Err(e) =>
+            print("lx: rip failed: {e.message()}\n")
+            return 1
+    print("lx: guest\n")
+    match vcpu_run(vcpu)
+        Ok(_) => die("guest halted")
+        Err(e) =>
+            print("lx: run failed: {e.message()}\n")
+            1
+
+fn boot() -> i32
+    let lxk_text: String = match read_file("/bin/lxk.elf")
+        Ok(text) => text
+        Err(e) =>
+            print("lx: no lxk: {e.message()}\n")
+            return 1
+    let elf_text: String = match read_file("/test/hello-musl")
+        Ok(text) => text
+        Err(e) =>
+            print("lx: no elf: {e.message()}\n")
+            return 1
+    run(lxk_text, elf_text)
+
+pub fn main() -> i32
+    let status: i32 = boot()
+    if status != 0
+        return status
+    1

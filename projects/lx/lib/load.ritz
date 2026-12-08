@@ -1,0 +1,228 @@
+# Plan a static ELF64 image and copy one segment into guest memory.
+#
+# The file is the caller's bytes. A dynamic interpreter is refused: the
+# personality loads one static image.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.layout { U64_MAX }
+
+const ET_EXEC: i64 = 2
+const ET_DYN: i64 = 3
+const EM_X86_64: i64 = 62
+const PT_LOAD: i64 = 1
+const PT_INTERP: i64 = 3
+const PHENT: i64 = 56
+const MAX_LOADS: i64 = 8
+const MAX_PHDRS: i64 = 64
+
+# Why an image was not planned or a segment was not placed.
+pub enum ImageError
+    Truncated
+    BadMagic
+    NotElf64
+    NotLittle
+    NotExec
+    BadMachine
+    NoLoad
+    BadPhdr
+    TooMany
+    Interp
+    Outside
+
+# One PT_LOAD, already slid by the bias a dynamic image asked for.
+pub struct Segment
+    offset: u64
+    vaddr: u64
+    filesz: u64
+    memsz: u64
+    flags: u32
+
+# A planned image. `loads` of `segs` are live. `phdr` is the guest address
+# of the program-header table, or 0 when no load contains that table.
+pub struct Image
+    entry: u64
+    phdr: u64
+    phent: u64
+    phnum: u64
+    loads: i64
+    segs: [8]Segment
+
+fn add_u64(a: u64, b: u64) -> Option<u64>
+    if a > U64_MAX - b
+        return None
+    Some(a + b)
+
+fn read_u16(file: [u8], at: i64) -> i64
+    (file[at] as i64) | ((file[at + 1] as i64) << 8)
+
+fn read_u32(file: [u8], at: i64) -> i64
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < 4
+        v = v | ((file[at + i] as i64) << (i * 8))
+        i += 1
+    v
+
+fn read_u64(file: [u8], at: i64) -> u64
+    var v: u64 = 0
+    var i: i64 = 0
+    while i < 8
+        v = v | ((file[at + i] as u64) << ((i as u64) * 8))
+        i += 1
+    v
+
+fn in_file(len: u64, off: u64, n: u64) -> bool
+    if off > len
+        return false
+    if n == 0
+        return true
+    n <= len - off
+
+fn note_phdr(image: @Image, phoff: u64) -> Result<u64, ImageError>
+    var found: bool = false
+    var addr: u64 = 0
+    var i: i64 = 0
+    while i < image.loads
+        let seg: Segment = image.segs[i]
+        if phoff >= seg.offset
+            let delta: u64 = phoff - seg.offset
+            if delta < seg.filesz
+                match add_u64(seg.vaddr, delta)
+                    Some(v) =>
+                        addr = v
+                        found = true
+                    None => return Err(ImageError.Outside)
+        i += 1
+    if not found
+        return Ok(0)
+    Ok(addr)
+
+# The loads of `file`. `bias` is added to a dynamic image's addresses and
+# ignored for an executable. The program-header address is 0 when no load
+# contains that table. Err: Truncated (short file or a load past EOF),
+# BadMagic, NotElf64, NotLittle, NotExec, BadMachine, BadPhdr, Interp,
+# TooMany (more than eight loads), NoLoad, Outside (an address wraps).
+pub fn plan_image(file: [u8], bias: u64) -> Result<Image, ImageError>
+    if file.len < 64
+        return Err(ImageError.Truncated)
+    if file[0] != 0x7F or file[1] != 0x45 or file[2] != 0x4C or file[3] != 0x46
+        return Err(ImageError.BadMagic)
+    if file[4] != 2
+        return Err(ImageError.NotElf64)
+    if file[5] != 1
+        return Err(ImageError.NotLittle)
+    let kind: i64 = read_u16(file, 16)
+    if kind != ET_EXEC and kind != ET_DYN
+        return Err(ImageError.NotExec)
+    if read_u16(file, 18) != EM_X86_64
+        return Err(ImageError.BadMachine)
+    if read_u16(file, 54) != PHENT
+        return Err(ImageError.BadPhdr)
+    let phnum: i64 = read_u16(file, 56)
+    if phnum > MAX_PHDRS
+        return Err(ImageError.BadPhdr)
+    let len: u64 = file.len as u64
+    let phoff: u64 = read_u64(file, 32)
+    let table: u64 = (phnum as u64) * (PHENT as u64)
+    if phoff > len
+        return Err(ImageError.Truncated)
+    if table > len - phoff
+        return Err(ImageError.Truncated)
+    let slide: u64 = if kind == ET_DYN then bias else 0
+    var image: Image = Image { loads: 0, entry: 0, phdr: 0, phent: PHENT as u64, phnum: phnum as u64 }
+    var n: i64 = 0
+    while n < phnum
+        let at: i64 = (phoff as i64) + n * PHENT
+        let p_type: i64 = read_u32(file, at)
+        if p_type == PT_INTERP
+            return Err(ImageError.Interp)
+        if p_type == PT_LOAD
+            let filesz: u64 = read_u64(file, at + 32)
+            let memsz: u64 = read_u64(file, at + 40)
+            let offset: u64 = read_u64(file, at + 8)
+            let vaddr: u64 = read_u64(file, at + 16)
+            if filesz > memsz
+                return Err(ImageError.BadPhdr)
+            if memsz != 0
+                if not in_file(len, offset, filesz)
+                    return Err(ImageError.Truncated)
+                let adjusted: u64 = match add_u64(vaddr, slide)
+                    Some(v) => v
+                    None => return Err(ImageError.Outside)
+                match add_u64(adjusted, memsz)
+                    Some(_) => pass
+                    None => return Err(ImageError.Outside)
+                if image.loads >= MAX_LOADS
+                    return Err(ImageError.TooMany)
+                let flags: u32 = read_u32(file, at + 4) as u32
+                image.segs[image.loads] = Segment { offset: offset, vaddr: adjusted, filesz: filesz, memsz: memsz, flags: flags }
+                image.loads += 1
+        n += 1
+    if image.loads == 0
+        return Err(ImageError.NoLoad)
+    image.phdr = note_phdr(@image, phoff)?
+    image.entry = match add_u64(read_u64(file, 24), slide)
+        Some(v) => v
+        None => return Err(ImageError.Outside)
+    Ok(image)
+
+impl Image
+    # Ok when the entry and every load lie in `[lo, hi)`.
+    pub fn within(self: @Image, lo: u64, hi: u64) -> Result<(), ImageError>
+        if lo > hi
+            return Err(ImageError.Outside)
+        if self.entry < lo or self.entry >= hi
+            return Err(ImageError.Outside)
+        var i: i64 = 0
+        while i < self.loads
+            let seg: Segment = self.segs[i]
+            if seg.vaddr < lo or seg.vaddr > hi
+                return Err(ImageError.Outside)
+            if hi - seg.vaddr < seg.memsz
+                return Err(ImageError.Outside)
+            i += 1
+        Ok(())
+
+# Copy `n` bytes. False when the ranges are negative or do not fit.
+pub fn copy_bytes(dest: [u8], at: i64, src: [u8], off: i64, n: i64) -> bool
+    if at < 0 or off < 0 or n < 0
+        return false
+    if at > dest.len or off > src.len
+        return false
+    if n > dest.len - at or n > src.len - off
+        return false
+    var i: i64 = 0
+    while i < n
+        dest[at + i] = src[off + i]
+        i += 1
+    true
+
+impl Segment
+    # Copy this load into `dest`, whose byte 0 is guest-physical `dest_gpa`,
+    # and zero the rest of memsz. Err(Truncated) when the file range does
+    # not fit, Err(Outside) when the guest address does not.
+    pub fn place(self: @Segment, dest: [u8], dest_gpa: u64, file: [u8]) -> Result<(), ImageError>
+        if self.vaddr < dest_gpa
+            return Err(ImageError.Outside)
+        let off_u: u64 = self.vaddr - dest_gpa
+        if off_u > (dest.len as u64)
+            return Err(ImageError.Outside)
+        let off: i64 = off_u as i64
+        let src_off: i64 = self.offset as i64
+        let n: i64 = self.filesz as i64
+        if self.offset > (file.len as u64) or self.filesz > (file.len as u64)
+            return Err(ImageError.Truncated)
+        if not copy_bytes(dest, off, file, src_off, n)
+            return Err(ImageError.Truncated)
+        var z: u64 = self.filesz
+        while z < self.memsz
+            let at_u: u64 = match add_u64(off_u, z)
+                Some(v) => v
+                None => return Err(ImageError.Outside)
+            if at_u >= (dest.len as u64)
+                return Err(ImageError.Outside)
+            dest[at_u as i64] = 0
+            z += 1
+        Ok(())

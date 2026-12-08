@@ -1,0 +1,335 @@
+# lxk: long mode, a static Linux image, ring 3, write and exit_group.
+#
+# The stub enters at lxk_entry. A Linux `syscall` lands at syscall_entry
+# without leaving the guest; vmmcall is the hypercall. The save-area and
+# stack immediates in those two blocks are layout.SAVE_GPA and
+# layout.KSTACK_RSP - 8.
+
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+
+import lib.layout {
+    ARCH_GET_FS, ARCH_SET_FS, EBADF, EFAULT, EINVAL, ELF_FILE_MAX, ENOSYS,
+    LINUX_ARCH_PRCTL, LINUX_EXIT, LINUX_EXIT_GROUP, LINUX_SET_TID, LINUX_WRITE,
+    LOG_GPA, MAIL_GPA, MAIL_LEN, MSR_FS_BASE, MSR_LSTAR, MSR_SFMASK, MSR_STAR,
+    NATIVE_EXIT, NATIVE_WRITE, PAGE, PT_GPA, PT_PAGES, SAVE_GPA, SAVE_NR,
+    SAVE_RDI, SAVE_RDX, SAVE_RSI, SFMASK, STACK_HI, STACK_LO, STAR, USER_HI,
+    USER_LO,
+}
+import lib.load { plan_image, Image }
+import lib.pt { tables_at, Tables }
+import lib.stack { write_linux_stack }
+import lib.stub { mail_read }
+
+extern var __bss_start: u8
+extern var __bss_end: u8
+
+var g_tables: Tables
+var g_handler: u64
+
+fn clear_bss()
+    let bss_start: u64 = @__bss_start as u64
+    let bss_end: u64 = @__bss_end as u64
+    var p: *u8 = bss_start as *u8
+    while (p as u64) < bss_end
+        *p = 0
+        p = ((p as u64) + 1) as *u8
+
+fn stop() -> i64
+    while true
+        asm x86_64:
+            hlt
+
+# No heap. A core path that asks for a page gets nothing back.
+pub fn ritz_platform_page_map(len: i64) -> *u8
+    if len < 0
+        return 0 as *u8
+    0 as *u8
+
+pub fn ritz_platform_page_unmap(p: *u8, len: i64) -> i32
+    if p == 0 as *u8 or len < 0
+        return -1
+    -1
+
+pub fn ritz_platform_fatal(msg: *u8, len: i64, status: i32)
+    if msg == 0 as *u8 or len < 0 or status != 0
+        let _code: i64 = stop()
+    let _code: i64 = stop()
+
+pub fn ritz_platform_random_key(dest: *u8, len: i64) -> i64
+    if dest == 0 as *u8 or len < 0
+        return -1
+    -1
+
+fn rdmsr(msr: u32) -> u64
+    var low: u32 = 0
+    var high: u32 = 0
+    var low_ptr: *u32 = @low
+    var high_ptr: *u32 = @high
+    asm x86_64:
+        movl {msr}, %ecx
+        rdmsr
+        movq {low_ptr}, %r8
+        movl %eax, (%r8)
+        movq {high_ptr}, %r8
+        movl %edx, (%r8)
+    ((high as u64) << 32) | (low as u64)
+
+fn wrmsr(msr: u32, value: u64)
+    let low: u32 = (value & 0xFFFFFFFF) as u32
+    let high: u32 = ((value >> 32) & 0xFFFFFFFF) as u32
+    asm x86_64:
+        movl {msr}, %ecx
+        movl {low}, %eax
+        movl {high}, %edx
+        wrmsr
+
+# vmrun restores rax, rdi, rsi, rdx and r10. The other callee-saved
+# registers are spilled around vmmcall; rbp cannot be named as a clobber.
+fn hypercall(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64
+    var result: i64 = nr
+    asm x86_64 (inout result: rax, in a1: rdi, in a2: rsi, in a3: rdx, in a4: r10, clobber rcx, clobber r8, clobber r9, clobber r11):
+        movabs $0x100800, %r11
+        movq %rbx, (%r11)
+        movq %rbp, 8(%r11)
+        movq %r12, 16(%r11)
+        movq %r13, 24(%r11)
+        movq %r14, 32(%r11)
+        movq %r15, 40(%r11)
+        vmmcall
+        movabs $0x100800, %r11
+        movq %rax, 48(%r11)
+        movq (%r11), %rbx
+        movq 8(%r11), %rbp
+        movq 16(%r11), %r12
+        movq 24(%r11), %r13
+        movq 32(%r11), %r14
+        movq 40(%r11), %r15
+        movq 48(%r11), %rax
+    result
+
+fn load_u64(addr: u64) -> u64
+    let p: *u64 = addr as *u64
+    *p
+
+fn put_byte(addr: u64, b: u8)
+    let p: *u8 = addr as *u8
+    *p = b
+
+fn store_u64(addr: u64, value: u64)
+    var n: u64 = value
+    var i: u64 = 0
+    while i < 8
+        put_byte(addr + i, (n & 0xFF) as u8)
+        n = n >> 8
+        i += 1
+
+fn span_at(gpa: u64, len: i64) -> Span<u8>
+    Span<u8> { ptr: gpa as *u8, len: len }
+
+fn cap_len(va: u64, count: u64) -> u64
+    var n: u64 = count
+    if n > 65536
+        n = 65536
+    let room: u64 = PAGE - (va & (PAGE - 1))
+    if n > room
+        n = room
+    n
+
+fn log_enosys(nr: u64) -> i64
+    var tmp: [20]u8
+    var n: u64 = nr
+    var nd: i64 = 0
+    if n == 0
+        tmp[0] = 0x30
+        nd = 1
+    while n != 0
+        tmp[nd] = (((n % 10) + (0x30 as u64)) as u8)
+        nd += 1
+        n = n / 10
+    put_byte(LOG_GPA, 0x65)
+    put_byte(LOG_GPA + (1 as u64), 0x6e)
+    put_byte(LOG_GPA + (2 as u64), 0x6f)
+    put_byte(LOG_GPA + (3 as u64), 0x73)
+    put_byte(LOG_GPA + (4 as u64), 0x79)
+    put_byte(LOG_GPA + (5 as u64), 0x73)
+    put_byte(LOG_GPA + (6 as u64), 0x20)
+    var i: i64 = 0
+    while i < nd
+        put_byte(LOG_GPA + (7 as u64) + (i as u64), tmp[nd - 1 - i])
+        i += 1
+    put_byte(LOG_GPA + (7 as u64) + (nd as u64), 10)
+    hypercall(NATIVE_WRITE, 2, LOG_GPA as i64, 8 + nd, 0)
+
+fn linux_write(fd: u64, va: u64, count: u64) -> i64
+    if (fd != 1) and (fd != 2)
+        return EBADF
+    if count == 0
+        return 0
+    let n: u64 = cap_len(va, count)
+    match g_tables.translate_user(va, n)
+        Some(gpa) => hypercall(NATIVE_WRITE, fd as i64, gpa as i64, n as i64, 0)
+        None => EFAULT
+
+fn linux_arch(code: u64, addr: u64) -> i64
+    if code == ARCH_SET_FS
+        wrmsr(MSR_FS_BASE, addr)
+        return 0
+    if code == ARCH_GET_FS
+        let base: u64 = rdmsr(MSR_FS_BASE)
+        match g_tables.translate_user(addr, 8)
+            Some(gpa) =>
+                store_u64(gpa, base)
+                0
+            None => EFAULT
+    else
+        EINVAL
+
+fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64) -> i64
+    if nr == LINUX_WRITE
+        return linux_write(a1, a2, a3)
+    if (nr == LINUX_EXIT) or (nr == LINUX_EXIT_GROUP)
+        return hypercall(NATIVE_EXIT, a1 as i64, 0, 0, 0)
+    if nr == LINUX_ARCH_PRCTL
+        return linux_arch(a1, a2)
+    if nr == LINUX_SET_TID
+        return 1
+    let wrote: i64 = log_enosys(nr)
+    if wrote < 0
+        return ENOSYS
+    ENOSYS
+
+pub fn lxk_on_syscall() -> i64
+    let nr: u64 = load_u64(SAVE_GPA + SAVE_NR)
+    let a1: u64 = load_u64(SAVE_GPA + SAVE_RDI)
+    let a2: u64 = load_u64(SAVE_GPA + SAVE_RSI)
+    let a3: u64 = load_u64(SAVE_GPA + SAVE_RDX)
+    linux_syscall(nr, a1, a2, a3)
+
+fn user_gpa(va: u64, len: u64) -> Option<u64>
+    g_tables.translate_user(va, len)
+
+fn boot_guest() -> i64
+    let mail = match mail_read(span_at(MAIL_GPA, MAIL_LEN))
+        Ok(m) => m
+        Err(_) => return stop()
+    if mail.elf_len > ELF_FILE_MAX
+        return stop()
+    var tables: Tables = tables_at(PT_GPA, PT_GPA, PT_PAGES, mail.pt_next as i64)
+    let file: Span<u8> = span_at(mail.elf_gpa, mail.elf_len as i64)
+    let image: Image = match plan_image(file, 0)
+        Ok(parsed) => parsed
+        Err(_) => return stop()
+    match image.within(USER_LO, USER_HI)
+        Ok(_) => pass
+        Err(_) => return stop()
+    if image.phdr == 0
+        return stop()
+    let dest: Span<u8> = span_at(USER_LO, (USER_HI - USER_LO) as i64)
+    var i: i64 = 0
+    while i < image.loads
+        let seg = image.segs[i]
+        let start: u64 = seg.vaddr - (seg.vaddr & (PAGE - 1))
+        let end: u64 = seg.vaddr + seg.memsz
+        match tables.map_span(start, end - start, true)
+            Ok(_) => pass
+            Err(_) => return stop()
+        match seg.place(dest, USER_LO, file)
+            Ok(_) => pass
+            Err(_) => return stop()
+        i += 1
+    match tables.map_span(STACK_LO, STACK_HI - STACK_LO, true)
+        Ok(_) => pass
+        Err(_) => return stop()
+    let page: Span<u8> = span_at(STACK_HI - PAGE, PAGE as i64)
+    let rsp: u64 = match write_linux_stack(page, STACK_HI, image.entry, image.phdr, image.phent, image.phnum)
+        Ok(sp) => sp
+        Err(_) => return stop()
+    g_tables = tables
+    let kept: Option<u64> = user_gpa(image.entry, 1)
+    match kept
+        Some(_) => pass
+        None => return stop()
+    enter_user(image.entry, rsp)
+    stop()
+
+pub fn lxk_main() -> i64
+    clear_bss()
+    g_handler = lxk_on_syscall as u64
+    if g_handler == 0
+        return stop()
+    wrmsr(MSR_STAR, STAR)
+    wrmsr(MSR_LSTAR, syscall_entry as u64)
+    wrmsr(MSR_SFMASK, SFMASK)
+    boot_guest()
+
+# Drop to ring 3. The frame is rip, user code, flags, the user stack, user data.
+pub fn enter_user(rip: u64, user_stack: u64)
+    var ip: u64 = rip
+    var sp: u64 = user_stack
+    asm x86_64 (in ip: rax, in sp: rcx):
+        pushq $0x2B
+        pushq %rcx
+        pushq $0x2
+        pushq $0x33
+        pushq %rax
+        iretq
+    while true
+        asm x86_64:
+            hlt
+
+# The call is entered with the stack 16-byte aligned: KSTACK_RSP is 8 mod 16.
+[[naked]]
+pub fn lxk_entry()
+    asm x86_64:
+        mov $0x18, %eax
+        mov %ax, %ss
+        movabs $0x3FFFF0, %rsp
+        call lxk_main
+        jmp lxk_entry
+
+# Save the user registers, call the handler, and sysret. RSP is reloaded
+# from the save area, so the kernel stack survives the hypercall.
+[[naked]]
+pub fn syscall_entry()
+    asm x86_64:
+        movabs %rax, 0x100600
+        movq %rcx, %rax
+        movabs %rax, 0x100608
+        movq %r11, %rax
+        movabs %rax, 0x100610
+        movq %rsp, %rax
+        movabs %rax, 0x100618
+        movq %rdi, %rax
+        movabs %rax, 0x100620
+        movq %rsi, %rax
+        movabs %rax, 0x100628
+        movq %rdx, %rax
+        movabs %rax, 0x100630
+        movq %r10, %rax
+        movabs %rax, 0x100638
+        movq %r8, %rax
+        movabs %rax, 0x100640
+        movq %r9, %rax
+        movabs %rax, 0x100648
+        movabs $0x3FFFF0, %rsp
+        call lxk_on_syscall
+        movabs $0x100620, %r11
+        movq (%r11), %rdi
+        movabs $0x100628, %r11
+        movq (%r11), %rsi
+        movabs $0x100630, %r11
+        movq (%r11), %rdx
+        movabs $0x100638, %r11
+        movq (%r11), %r10
+        movabs $0x100640, %r11
+        movq (%r11), %r8
+        movabs $0x100648, %r11
+        movq (%r11), %r9
+        movabs $0x100618, %r11
+        movq (%r11), %rsp
+        movabs $0x100608, %r11
+        movq (%r11), %rcx
+        movabs $0x100610, %r11
+        movq (%r11), %r11
+        sysretq
