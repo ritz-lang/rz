@@ -1,0 +1,99 @@
+# ritzlib/driver.ritz - Harland's ring-1 device calls
+#
+# DrvMmioMap (221) maps a granted window. DrvDmaAlloc (222) returns one
+# zeroed run and copies its IOVA record into the caller. DrvNotifyWait
+# (231) posts a list of notes, then waits on the driver's IRQ. The sizes
+# are the ones driver_abi/test/test_layout.ritz pins. A request the kernel
+# would reject is Inval or NoMem here, before the call. Linux has no
+# device calls, so a legal request is Err(NoSys).
+
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.sys
+
+# driver_abi/test/test_layout.ritz pins these sizes.
+const WAIT_REQUEST_BYTES: i64 = 40
+const WAIT_EVENT_BYTES: i64 = 16
+const DMA_ALLOC_BYTES: i64 = 16
+
+# driver_abi.dma DMA_ALLOC_MAX: a run above this is NoMem.
+const DMA_ALLOC_MAX: u64 = 4 * 1024 * 1024
+
+# driver_abi.wait WAIT_NOTIFY_CAP.
+const NOTIFY_CAP: i64 = 8
+
+# The user VA of the MMIO window `handle` names, mapped uncached. Err(Perm)
+# when this process does not hold the window. Err(Inval) when the object is
+# not a window, or a page of it holds the MSI-X table. Err(NoMem) when the
+# window or a page table is full. Err(NoSys) on Linux. The address is below
+# the sign bit, so a negative return is an errno.
+pub fn drv_mmio_map(handle: u64) -> Result<u64, Errno>
+    let addr: i64 = map_mmio(handle)?
+    Ok(addr as u64)
+
+# One zeroed DMA run for `irq`, of `size` bytes rounded up to pages. `out`
+# must hold 16 bytes, one DmaAlloc: the IOVA and the granted size. The
+# returned address is the run's user VA. Err(Inval) for a size of 0 or a
+# short `out`, before any allocation. Err(NoMem) above 4 MiB, or when no
+# run is free. Err(Perm) without the IRQ handle. Err(NoSys) on Linux.
+pub fn drv_dma_alloc(irq: u64, size: u64, out: [u8]) -> Result<u64, Errno>
+    if size == 0
+        return Err(Errno.Inval)
+    if size > DMA_ALLOC_MAX
+        return Err(Errno.NoMem)
+    if out.len < DMA_ALLOC_BYTES
+        return Err(Errno.Inval)
+    alloc_dma(irq, size, out)
+
+# Post each note, then wait on `irq`. `request` is one 40-byte WaitRequest.
+# Each note is 16 bytes, and there may be at most 8. Err(Inval) when the
+# request is shorter, a note is any other size, or the list is longer,
+# before anything is posted. Ok is the kernel's non-negative code: 0 when
+# the IRQ record was copied, 1 at the deadline, 2 when events were copied.
+# Err(Perm) without the IRQ handle, or when a note names no shared object
+# this process holds. Err(NoSys) on Linux once the request is legal.
+pub fn drv_notify_wait<N>(irq: u64, request: [u8], notes: [N]) -> Result<i64, Errno>
+    if sizeof(N) != WAIT_EVENT_BYTES
+        return Err(Errno.Inval)
+    if request.len < WAIT_REQUEST_BYTES
+        return Err(Errno.Inval)
+    if notes.len > NOTIFY_CAP
+        return Err(Errno.Inval)
+    wait_notify<N>(irq, request, notes)
+
+fn device_rc(rc: i64) -> Result<i64, Errno>
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(rc)
+
+[[target_os = "harland"]]
+fn map_mmio(handle: u64) -> Result<i64, Errno>
+    device_rc(syscall1(SYS_DRV_MMIO_MAP, handle as i64))
+
+[[target_os = "linux"]]
+fn map_mmio(handle: u64) -> Result<i64, Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+fn alloc_dma(irq: u64, size: u64, out: [u8]) -> Result<u64, Errno>
+    let out_ptr: i64 = out.get_ptr(0) as i64
+    let addr: i64 = device_rc(syscall3(SYS_DRV_DMA_ALLOC, irq as i64, size as i64, out_ptr))?
+    Ok(addr as u64)
+
+[[target_os = "linux"]]
+fn alloc_dma(irq: u64, size: u64, out: [u8]) -> Result<u64, Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+fn wait_notify<N>(irq: u64, request: [u8], notes: [N]) -> Result<i64, Errno>
+    let note_ptr: i64 = if notes.len == 0 then 0 else notes.get_ptr(0) as i64
+    let req_ptr: i64 = request.get_ptr(0) as i64
+    let rc: i64 = syscall4(SYS_DRV_NOTIFY_WAIT, irq as i64, req_ptr, note_ptr, notes.len)
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(rc)
+
+[[target_os = "linux"]]
+fn wait_notify<N>(irq: u64, request: [u8], notes: [N]) -> Result<i64, Errno>
+    Err(Errno.NoSys)

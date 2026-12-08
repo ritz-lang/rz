@@ -88,6 +88,7 @@ pub fn main() -> i32
 | `datetime.ritz` | `ritzlib.datetime` | civil time: UTC calendar, RFC 3339, HTTP and git date text |
 | `deque.ritz` | `ritzlib.deque` | Growable ring buffer with O(1) push and pop at both ends |
 | `diff.ritz` | `ritzlib.diff` | line diff: edit scripts (Myers, patience) and unified output |
+| `driver.ritz` | `ritzlib.driver` | Harland's ring-1 device calls |
 | `drop.ritz` | `ritzlib.drop` | Drop trait for automatic cleanup |
 | `elf.ritz` | `ritzlib.elf` | ELF Binary Format Parser |
 | `endian.ritz` | `ritzlib.endian` | big- and little-endian integers in a byte span |
@@ -157,6 +158,7 @@ pub fn main() -> i32
 | `rc.ritz` | `ritzlib.rc` | single-threaded shared ownership: Rc<T> and Weak<T> |
 | `regex.ritz` | `ritzlib.regex` | regular expressions that run in linear time. |
 | `result.ritz` | `ritzlib.result` | `Result<T, E>`, a success value or an error |
+| `sched.ritz` | `ritzlib.sched` | giving up the CPU until the next turn |
 | `sha256.ritz` | `ritzlib.sha256` | SHA-256 (FIPS 180-4) over bytes, as a digest or hex text |
 | `shlex.ritz` | `ritzlib.shlex` | POSIX shell word splitting and quoting |
 | `shm.ritz` | `ritzlib.shm` | anonymous shared memory as a grantable capability (Harland) |

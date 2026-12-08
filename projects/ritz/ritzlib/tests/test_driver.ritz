@@ -1,0 +1,92 @@
+# ritzlib.driver: the ring-1 device calls. On Linux a request the kernel
+# would accept is unsupported, and one it would reject never gets that far.
+
+import ritzlib.driver { drv_dma_alloc, drv_mmio_map, drv_notify_wait }
+import ritzlib.errno { Errno }
+import ritzlib.span { span_empty }
+
+# One DrvNotifyWait note: 16 bytes, the size the layout test pins.
+struct Note
+    handle: u64
+    bits: u64
+
+const WAIT_REQUEST_BYTES: i64 = 40
+const DMA_ALLOC_MAX: u64 = 4 * 1024 * 1024
+const NOTE_BYTES: i64 = 16
+const NOTIFY_CAP: i64 = 8
+
+# The code `drv_dma_alloc` returns. Linux allocates nothing.
+[[test_helper]]
+fn dma_code(size: u64, out: [u8]) -> i32
+    match drv_dma_alloc(1, size, out)
+        Ok(_) =>
+            assert false, "Linux allocates no DMA run"
+            0
+        Err(e) => e.code()
+
+# The code `drv_notify_wait` returns. Linux waits on nothing.
+[[test_helper]]
+fn notify_code(request: [u8], notes: [Note]) -> i32
+    match drv_notify_wait<Note>(1, request, notes)
+        Ok(_) =>
+            assert false, "Linux waits on no device"
+            0
+        Err(e) => e.code()
+
+[[test]]
+fn test_drv_mmio_map_is_unsupported_on_linux() -> i32
+    match drv_mmio_map(1)
+        Ok(_) =>
+            assert false, "Linux maps no MMIO window"
+        Err(e) =>
+            assert e.code() == Errno.NoSys.code(), "no device window"
+    0
+
+# A zero size is Inval. Past 4 MiB is NoMem. A short IOVA record is Inval.
+# A page-sized run with room for the record reaches the syscall: NoSys.
+[[test]]
+fn test_drv_dma_alloc_checks_the_size_and_the_record() -> i32
+    var record: [16]u8 = [0; 16]
+    assert dma_code(0, @record) == Errno.Inval.code(), "size zero"
+    assert dma_code(DMA_ALLOC_MAX + 1, @record) == Errno.NoMem.code(), "past 4 MiB"
+    assert dma_code(4096, span_empty<u8>()) == Errno.Inval.code(), "empty record"
+    var short: [15]u8 = [0; 15]
+    assert dma_code(4096, @short) == Errno.Inval.code(), "one byte short"
+    assert dma_code(4096, @record) == Errno.NoSys.code(), "one page"
+    var extra: [17]u8 = [0; 17]
+    assert dma_code(4096, @extra) == Errno.NoSys.code(), "longer than the record"
+    0
+
+# A short WaitRequest, a note that is not 16 bytes, or more than 8 notes
+# is Inval. An empty list, one note and eight notes reach the syscall.
+[[test]]
+fn test_drv_notify_wait_checks_the_request_and_the_notes() -> i32
+    assert sizeof(Note) == NOTE_BYTES, "a note is 16 bytes"
+    var request: [40]u8 = [0; 40]
+    assert request.len == WAIT_REQUEST_BYTES, "the pinned size"
+    var nine: [9]Note
+    var eight: [8]Note
+    var one: [1]Note
+    var i: i64 = 0
+    while i < 9
+        nine[i] = Note { handle: 0, bits: 0 }
+        if i < 8
+            eight[i] = Note { handle: 0, bits: 0 }
+        i += 1
+    one[0] = Note { handle: 0, bits: 0 }
+    let none: [Note] = span_empty<Note>()
+    assert notify_code(span_empty<u8>(), none) == Errno.Inval.code(), "empty request"
+    var short: [39]u8 = [0; 39]
+    assert notify_code(@short, none) == Errno.Inval.code(), "one byte short"
+    var bytes: [16]u8 = [0; 16]
+    match drv_notify_wait<u8>(1, @request, @bytes)
+        Ok(_) =>
+            assert false, "a byte is not a note"
+        Err(e) =>
+            assert e.code() == Errno.Inval.code(), "note size"
+    assert notify_code(@request, @nine) == Errno.Inval.code(), "nine notes"
+    assert notify_code(@request, none) == Errno.NoSys.code(), "no notes"
+    assert notify_code(@request, @one) == Errno.NoSys.code(), "one note"
+    assert eight.len == NOTIFY_CAP, "the note cap"
+    assert notify_code(@request, @eight) == Errno.NoSys.code(), "eight notes"
+    0

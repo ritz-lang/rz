@@ -3133,6 +3133,55 @@ pub fn main() -> i32
     0
 ```
 
+### driver
+
+**Module**: `ritzlib.driver`
+
+Harland's ring-1 device calls. `drv_mmio_map` maps a granted MMIO window.
+`drv_dma_alloc` returns one zeroed DMA run and copies its 16-byte IOVA
+record into the caller. `drv_notify_wait` posts up to eight 16-byte notes,
+then waits on the driver's IRQ. The sizes are the ones
+`driver_abi/test/test_layout.ritz` pins. A request the kernel would reject
+is `Err(Inval)` or `Err(NoMem)` before the call.
+
+**Targets**: Linux has no device calls, so a legal request is `Err(NoSys)`.
+A size of 0, a short record, a short wait request, a note of the wrong
+size, or more than eight notes is `Err(Inval)` on either target. A run
+above 4 MiB is `Err(NoMem)` on either target.
+
+```ritz
+import ritzlib.driver
+
+struct Note
+    handle: u64
+    bits: u64
+
+fn map_window(handle: u64) -> i32
+    match drv_mmio_map(handle)
+        Ok(_) => 0
+        Err(_) => 1
+
+fn one_run(irq: u64) -> i32
+    var rec: [16]u8 = [0; 16]
+    match drv_dma_alloc(irq, 4096, @rec)
+        Ok(_) => 0
+        Err(_) => 1
+
+fn wait_one(irq: u64) -> i32
+    var req: [40]u8 = [0; 40]
+    var notes: [1]Note
+    notes[0] = Note { handle: 0, bits: 0 }
+    match drv_notify_wait<Note>(irq, @req, @notes)
+        Ok(_) => 0
+        Err(_) => 1
+```
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `drv_mmio_map` | `fn(u64) -> Result<u64, Errno>` | The user VA of the MMIO window. `Err(Perm)` without the window, `Err(Inval)` when it is not a window or a page holds the MSI-X table, `Err(NoMem)` when the window or a page table is full |
+| `drv_dma_alloc` | `fn(u64, u64, [u8]) -> Result<u64, Errno>` | One zeroed run for the IRQ, of the given size. The buffer holds one 16-byte record. Ok is the user VA. `Err(Inval)` for a size of 0 or a short buffer, `Err(NoMem)` above 4 MiB or when no run is free, `Err(Perm)` without the IRQ handle |
+| `drv_notify_wait` | `fn<N>(u64, [u8], [N]) -> Result<i64, Errno>` | Post the notes, then wait. The request is 40 bytes and each note is 16, at most 8. Ok is 0 for the IRQ, 1 at the deadline, 2 when events were copied. `Err(Inval)` for a short request, a note of another size, or a longer list. `Err(Perm)` without the IRQ handle or when a note names no shared object this process holds |
+
 ### ipc
 
 **Module**: `ritzlib.ipc`
@@ -4095,11 +4144,13 @@ Harland's published network records (docs/RING2_NET.md). `net_info_into`
 copies one 12-byte NetInfo and `net_addr_into` one 392-byte NetAddr, the
 sizes `driver_abi/test/test_layout.ritz` pins. A shorter buffer is
 `Err(Inval)` before the kernel writes. `net_exchange` returns the app's
-exchange. No published record is the kernel's ENODEV, as `Other(19)`.
+exchange. `net_publish` and `net_publish_async` publish a record the
+caller holds. No published record is the kernel's ENODEV, as `Other(19)`.
 
-**Targets**: Linux has no snapshot and no exchange. A buffer long enough
-for the record, and `net_exchange`, are `Err(NoSys)`. A short buffer is
-`Err(Inval)` on either target.
+**Targets**: Linux has no snapshot, no exchange and no publish. A buffer
+long enough for the record, and `net_exchange`, `net_publish` and
+`net_publish_async`, are `Err(NoSys)`. A short buffer is `Err(Inval)` on
+either target.
 
 ```ritz
 import ritzlib.net_record
@@ -4116,6 +4167,17 @@ fn read_link() -> i32
 | `net_info_into` | `fn([u8]) -> Result<(), Errno>` | Copy the link record into the buffer. `Err(Inval)` under 12 bytes, `Other(19)` while nothing is published, `Other(14)` when the buffer is not writable |
 | `net_addr_into` | `fn([u8]) -> Result<(), Errno>` | Copy the address record into the buffer. `Err(Inval)` under 392 bytes, `Other(19)` with no lease, `Other(14)` when the buffer is not writable |
 | `net_exchange` | `fn() -> Result<CapHandle, Errno>` | The app's exchange with the network service. `Other(19)` while no service is published. The generation may set the high bit |
+| `net_publish` | `fn(u64) -> Result<(), Errno>` | Publish the record the handle names. `Err(Perm)` without a publish right on the link or the address object, `Err(Again)` while its generation is not yet stable |
+| `net_publish_async` | `fn(u64) -> Result<(), Errno>` | Ask the kernel to publish and return without waiting. The call itself does not fail on Harland; a refused handle is reported on the service's next publish |
+
+```ritz
+import ritzlib.net_record
+
+fn publish_link(handle: u64) -> i32
+    match net_publish(handle)
+        Ok(_) => 0
+        Err(_) => 1
+```
 
 ### net_addr
 
@@ -4951,6 +5013,29 @@ fn run_true_into(out: @Fd) -> i32
 ```
 
 ---
+
+### sched
+
+**Module**: `ritzlib.sched`
+
+Giving up the CPU until the next turn. `sched_yield` lets another runnable
+process run. The caller continues when its turn comes round, at once when
+nothing else can run.
+
+**Targets**: The kernel answers 0. Linux is `Err(NoSys)`.
+
+```ritz
+import ritzlib.sched
+
+fn give_up() -> i32
+    match sched_yield()
+        Ok(_) => 0
+        Err(_) => 1
+```
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `sched_yield` | `fn() -> Result<(), Errno>` | Let another runnable process run. The kernel answers 0. `Err(NoSys)` on Linux |
 
 ### command
 
