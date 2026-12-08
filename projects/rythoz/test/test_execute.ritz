@@ -4,6 +4,7 @@
 # `-c`, and on the official corpus, and the pinned interpreter on the same
 # arguments, then compare stdout, the final stderr line and the exit status.
 # A `test/diff` program in `known-failures.toml` must still differ.
+# `test/namespace` runs `__main__` under `-c`, stdin and `-m`.
 # The official corpus is copied from three Lib/test modules:
 # `test_grammar.py` (a pass), `test_exceptions.py` (an exception) and
 # `test_sys_settrace.py` (a pass).
@@ -11,12 +12,13 @@
 import ritzlib.fs { list_dir, path_join, read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
-import ritzlib.os.env { env_get }
+import ritzlib.span { span_from_vec }
+import ritzlib.os.env { env_get, env_iter }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import lib.corpus { CorpusVerdict, KnownFailure, corpus_verdict, find_known, parse_known_failures }
 import lib.diff { Comparison, compare }
-import lib.exec { ExecResult, ExecStatus, limits_none, exec_bounded }
+import lib.exec { ExecResult, ExecStatus, limits_none, exec_bounded, exec_bounded_env }
 
 # The pinned interpreter: `RITZ_REF_CPYTHON` when the gate names one, else
 # the copy `tools/vendor_python.py` installs under the user's cache.
@@ -47,16 +49,28 @@ fn reference_is_pinned(python: StrView)
         Err(_) =>
             assert false, "the reference interpreter runs"
 
-# `ours` and `reference` agree on `args`, or differ when `known` excuses the
+# How one program is run under both interpreters.
+struct Invocation
+    args: [StrView]
+    stdin: StrView          # the whole of standard input
+    env: [StrView]          # the environment, "KEY=VALUE" entries
+
+# `args` with no input, in this process's environment.
+fn plain(args: [StrView]) -> Invocation
+    Invocation { args: args, stdin: "", env: env_iter() }
+
+# `ours` and `reference` agree on `run`, or differ when `known` excuses the
 # program. Prints the streams when the verdict fails.
 [[test_helper]]
-fn agree(reference: StrView, ours: StrView, args: [StrView], known: Option<@KnownFailure>)
-    let ref_run: ExecResult = match exec_bounded(reference, args, "", 30000, limits_none())
+fn agree(reference: StrView, ours: StrView, run: Invocation, known: Option<@KnownFailure>)
+    let ref_run: ExecResult = match exec_bounded_env(reference, run.args, run.env, run.stdin,
+                                                     30000, limits_none())
         Ok(ref_got) => ref_got
         Err(_) =>
             assert false, "cpython runs the program"
             return
-    let our_run: ExecResult = match exec_bounded(ours, args, "", 30000, limits_none())
+    let our_run: ExecResult = match exec_bounded_env(ours, run.args, run.env, run.stdin,
+                                                     30000, limits_none())
         Ok(our_got) => our_got
         Err(_) =>
             assert false, "rythoz runs the program"
@@ -100,7 +114,7 @@ fn agree_dir(python: StrView, dir: StrView, known: @Vec<KnownFailure>)
         if name.ends_with(".py")
             let path: String = path_join(dir, name)
             let args: [1]StrView = [path.as_view()]
-            agree(python, "build/debug/rythoz", @args, find_known(known, name))
+            agree(python, "build/debug/rythoz", plain(@args), find_known(known, name))
             seen += 1
         index += 1
     assert seen > 0, "the directory has programs"
@@ -146,5 +160,36 @@ fn test_shipped_rythoz_command_matches_cpython() -> i32
     let python: String = pinned_python()
     reference_is_pinned(python.as_view())
     let command: [2]StrView = ["-c", "print(\"hello\")"]
-    agree(python.as_view(), "build/debug/rythoz", @command, None)
+    agree(python.as_view(), "build/debug/rythoz", plain(@command), None)
+    0
+
+# `__main__`'s namespace in the modes the diff corpus does not reach: `-c`,
+# stdin, and a module and a package under `-m`. `-m` searches
+# `test/namespace` through PYTHONPATH: CPython's own `test` package would
+# shadow a `test.namespace` name.
+[[test]]
+fn test_shipped_rythoz_main_namespace_matches_cpython_in_every_mode() -> i32
+    let python: String = pinned_python()
+    reference_is_pinned(python.as_view())
+    let program: String = match read_file("test/namespace/main.py")
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the namespace program reads"
+            return 1
+    let command: [2]StrView = ["-c", program.as_view()]
+    agree(python.as_view(), "build/debug/rythoz", plain(@command), None)
+    let stdin: [1]StrView = ["-"]
+    let piped: Invocation = Invocation { args: @stdin, stdin: program.as_view(), env: env_iter() }
+    agree(python.as_view(), "build/debug/rythoz", piped, None)
+    var env: Vec<StrView> = vec_new<StrView>()
+    for entry in env_iter()
+        if not entry.starts_with("PYTHONPATH=")
+            env.push(entry)
+    env.push("PYTHONPATH=test/namespace")
+    let module: [2]StrView = ["-m", "main"]
+    agree(python.as_view(), "build/debug/rythoz",
+        Invocation { args: @module, stdin: "", env: span_from_vec<StrView>(@env) }, None)
+    let package: [2]StrView = ["-m", "pkg"]
+    agree(python.as_view(), "build/debug/rythoz",
+        Invocation { args: @package, stdin: "", env: span_from_vec<StrView>(@env) }, None)
     0

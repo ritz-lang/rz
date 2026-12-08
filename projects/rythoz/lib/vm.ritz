@@ -133,9 +133,24 @@ enum VmClass
     Exception(ExceptionKind)
     Value(ObjKind)
 
-# A module `import` can bind.
+# A module the VM provides: one `import` can bind, or the `builtins` every
+# module namespace names as `__builtins__`.
 enum VmModule: u8
     Sys = 0
+    Builtins = 1
+
+impl VmModule
+    # The module's `__name__`.
+    fn name(self: @VmModule) -> StrView
+        match self
+            Sys => "sys"
+            Builtins => "builtins"
+
+# Who a module is: the names its namespace holds before its code runs.
+pub struct ModuleIdentity
+    name: StrView               # `__name__`: "__main__" for the program run
+    file: Option<StrView>       # `__file__`; None for code with no file (`-c`)
+    package: Option<StrView>    # `__package__`; None for a script, `-c` or stdin
 
 # One name in the module globals, or in the builtins already resolved. The
 # view points into a code object's name table, which the VM owns.
@@ -256,6 +271,30 @@ impl Vm
         if self.store_global(name, value)
             return Ok(())
         Err(self.fatal_memory())
+
+    # Bind the names a module namespace starts with, as CPython's module
+    # object does: `__name__`, `__doc__` (None until a docstring replaces it),
+    # `__package__`, `__loader__` and `__spec__` (None: there is no import
+    # machinery to name), `__builtins__`, and `__file__` when there is one.
+    # Err(MemoryError) when a table cannot grow.
+    pub fn enter_module(self: @&Vm, identity: @ModuleIdentity) -> Result<(), VmError>
+        let none: Value = self.allocated(self.values.nothing())?
+        self.set_global("__name__", self.allocated(self.values.string(identity.name))?)?
+        self.set_global("__doc__", none)?
+        let package: Value = match identity.package
+            Some(text) => self.allocated(self.values.string(text))?
+            None => none
+        self.set_global("__package__", package)?
+        self.set_global("__loader__", none)?
+        self.set_global("__spec__", none)?
+        let builtins: Value = match self.module_value(VmModule.Builtins)
+            Ok(module) => module
+            Err(_) => return Err(self.fatal_memory())
+        self.set_global("__builtins__", builtins)?
+        match identity.file
+            Some(text) => self.set_global("__file__", self.allocated(self.values.string(text))?)?
+            None => pass
+        Ok(())
 
     # The value bound to `name` in the module globals, or None.
     pub fn global(self: @&Vm, name: StrView) -> Option<Value>
@@ -1390,12 +1429,17 @@ impl Vm
             None => -1
         if index < 0 or index >= self.modules.len()
             return Err(system_error("a stale module handle"))
-        match self.modules.get(index)
+        let entry: VmModule = self.modules.get(index)
+        match entry
             Sys =>
                 if name.eq("exit")
                     return self.native_value(Native.Builtin(Builtin.Exit))
+            Builtins =>
+                match self.builtin_named(name)?
+                    Some(value) => return Ok(value)
+                    None => pass
         var message: String = string_new()
-        format_into(@&message, "module 'sys' has no attribute '{name}'")
+        format_into(@&message, "module '{entry.name()}' has no attribute '{name}'")
         Err(PyError.new(ExceptionKind.AttributeError, message.as_view()))
 
     # "'X' object has no attribute 'name'".
@@ -1411,21 +1455,44 @@ impl Vm
 
     # ------------------------------------------------------------------ names
 
-    # A name in the module globals, then a compiler helper, then a builtin.
+    # A name in the module globals, then a builtin, then a compiler helper.
     fn resolve_name(self: @&Vm, name: StrView) -> Result<Value, PyError>
         match self.find_global(name)
             Some(value) => return Ok(value)
             None => pass
+        match self.builtin_named(name)?
+            Some(value) => return Ok(value)
+            None => pass
+        let intrinsic: Intrinsic = match intrinsic_from_name(name)
+            Some(found) => found
+            None => return Err(name_error(name))
+        match self.made_builtin(name)
+            Some(value) => Ok(value)
+            None =>
+                let value: Value = self.native_value(Native.Intrinsic(intrinsic))?
+                self.remember_builtin(name, value)
+
+    # The builtin `name`, made once and then reused, so `len is len` holds
+    # however it is reached. None when no builtin has that name.
+    fn builtin_named(self: @&Vm, name: StrView) -> Result<Option<Value>, PyError>
+        let builtin: Builtin = match builtin_from_name(name)
+            Some(found) => found
+            None => return Ok(None)
+        match self.made_builtin(name)
+            Some(value) => Ok(Some(value))
+            None =>
+                let value: Value = self.builtin_value(builtin)?
+                Ok(Some(self.remember_builtin(name, value)?))
+
+    # The builtin or helper value already made for `name`, or None.
+    fn made_builtin(self: @Vm, name: StrView) -> Option<Value>
         for i in 0..self.builtins.len()
             let binding: GlobalBinding = self.builtins.get(i)
             if binding.name.eq(name)
-                return Ok(binding.value)
-        let value: Value = match intrinsic_from_name(name)
-            Some(intrinsic) => self.native_value(Native.Intrinsic(intrinsic))?
-            None =>
-                match builtin_from_name(name)
-                    Some(builtin) => self.builtin_value(builtin)?
-                    None => return Err(name_error(name))
+                return Some(binding.value)
+        None
+
+    fn remember_builtin(self: @&Vm, name: StrView, value: Value) -> Result<Value, PyError>
         if not self.builtins.push(GlobalBinding { name: name, value: value })
             return Err(memory_error())
         Ok(value)
@@ -1495,7 +1562,11 @@ impl Vm
                     None => return Err(system_error("a stale class handle"))
             Function => format_into(@&out, "<function {self.function_name(id)}>")
             Native => out.push_str("<built-in function>")
-            Module => out.push_str("<module 'sys' (built-in)>")
+            Module =>
+                let index: i64 = id.index() as i64
+                if index >= self.modules.len()
+                    return Err(system_error("a stale module handle"))
+                format_into(@&out, "<module '{self.modules.get(index).name()}' (built-in)>")
             Generator => out.push_str("<iterator object>")
             Exception => return self.exception_repr(value)
             Int | Float | Str | Bytes | Tuple | List | Dict | Set | NoneType | Bool | Slice =>
@@ -1558,6 +1629,12 @@ impl Vm
     # A memory failure the VM cannot raise as a Python exception.
     fn fatal_memory(self: @&Vm) -> VmError
         VmError.BadOperand(-1)
+
+    # A heap allocation the VM makes for itself, outside any frame.
+    fn allocated(self: @&Vm, outcome: Result<Value, ValueError>) -> Result<Value, VmError>
+        match outcome
+            Ok(value) => Ok(value)
+            Err(_) => Err(self.fatal_memory())
 
     # --------------------------------------------------------------- values
 
