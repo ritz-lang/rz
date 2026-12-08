@@ -59,6 +59,12 @@ zero-width markers of [the JavaScript extensions](#javascript-extensions). An ac
 symbol's value, and `$N.field` for one of its fields; the generator renames
 them to the captured locals.
 
+The value of a rule's `x*` or `x+` is a `Vec` of its items' values, in
+order, when an action reads it (`list : item* { list_of(p, $1) }`). The
+loop stops at the first item that fails or returns 0, and rewinds that
+item, so a list is read without recursion however long it is. An `x*` no
+action reads keeps no values.
+
 ## PEG lookahead
 
 `&NAME` (positive) and `!NAME` are syntactic predicates: they try the rule
@@ -194,7 +200,7 @@ byte-identical.
 
 ## JavaScript extensions
 
-Five directives give a grammar what JavaScript needs beyond PEG. Each one is
+Seven directives give a grammar what JavaScript needs beyond PEG. Each one is
 off until the grammar uses it, so ritz1's grammar generates byte-identical
 output. `test/support/js.grammar` uses them all, and `test.sh` builds the
 parser it generates with the host in `test/support/js_host/` and parses
@@ -213,6 +219,8 @@ arrow_params -> NodeId = paren_cover reinterpret_arrow_params
 
 %depth 512                         # the nesting past which a parse fails
 %start program                     # the rule `parse` reads
+%lexer lib.lex js_lex              # the host lexes every token (TYPE_MODULE HOOK_MODULE)
+%token_type JsToken                # the generated token struct's name
 ```
 
 **ASI.** `ASI` in a rule reads the `%asi` semicolon when it is there, and
@@ -278,6 +286,27 @@ The first hard error is kept there; backtracking clears `p.error`, never
 and then the end of input: `Ok` with the rule's value, the hard error, or
 `Unexpected` at the furthest token a rule failed on.
 
+**Host lexer.** `%lexer TYPE_MODULE HOOK_MODULE` says the host lexes every
+token, as z8's `lib/lex.ritz` does. The parser imports `Lexer` from the first
+module and, from the second, `lexer_next(lex: *Lexer) -> Result<Token,
+SyntaxError>` and any `%rescan` hooks. No scanner is generated, the host
+skips its own trivia and sets `newline_before`, and `%mode` is refused. A
+token the host cannot read is buffered as `TOK_ERROR` with its error in
+`p.lex_error`: a lookahead past a token that is later re-scanned must not
+fail the parse, so `parse` reports that error only when the parse stopped
+there. The Parser declares `lex_error: Option<SyntaxError>` and none of
+ritz1's context, arena, allocator or module fields; `parser_init(p, lex)`
+takes only the lexer.
+
+**Token type.** `%token_type Name` renames the generated `Token` struct
+(every whole word `Token` in the output), for a host whose lexer already has
+a `Token`: one file cannot reach two structs of one name.
+
+**Token ids.** A grammar that pulls its tokens numbers each token ritz1 does
+not name from 160 up to the FIRST-set limit (191), then takes the ids below
+160 that ritz1 leaves unused, so a grammar with JavaScript's ~110 tokens
+fits; past those it is refused (`TooManyTokens`).
+
 The generator refuses an `ASI` with no `%asi` line, a `%asi` or `%rescan`
 token no `%tokens` line declares, and a `%cover` or `%start` rule the grammar
 does not define.
@@ -295,12 +324,14 @@ tools/ritzgen/
 │   ├── gen_parser.ritz  # parser.ritz: FIRST-set dispatch, one fn per rule
 │   ├── gen_lexer.ritz   # lexer_scan_gen.ritz: keywords, operators, modes
 │   ├── gen_alt.ritz     # one alternative's symbols and its action
+│   ├── gen_collect.ritz # the loops of an `x*`/`x+` whose values an action reads
 │   └── main.ritz        # the CLI
 └── test/
     ├── test_ritzgen.ritz
     ├── test_modes.ritz
     ├── test_peg.ritz            # lookahead, soft keywords, memoisation
-    └── test_js.ritz             # ASI, re-scans, covers, the depth cap, `parse`
+    ├── test_js.ritz             # ASI, re-scans, covers, the depth cap, `parse`
+    └── test_host_lexer.ritz     # %lexer, %token_type, collected x*/x+, token ids
 ```
 
 The grammar model is flat: a rule names a range of alternatives, an

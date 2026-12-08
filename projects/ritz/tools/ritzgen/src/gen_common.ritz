@@ -22,6 +22,7 @@ pub enum GenError
     AsiUndeclared               # `ASI` in a rule with no `%asi` semicolon
     UnknownToken(StrView)       # a `%asi` or `%rescan` token no `%tokens` line declares
     UnknownRule(StrView)        # a `%cover` or `%start` rule the grammar lacks
+    HostLexerModes              # `%mode` with a `%lexer` host, which owns its own modes
 
 # A token name and the id ritz1's lexer gives it.
 struct TokenId
@@ -163,10 +164,39 @@ pub fn hand_id(name: StrView) -> Option<i32>
 # The first id a mode grammar gives a token ritz1 does not name.
 const MODE_TOKEN_BASE: i32 = 160
 
+# One past the last id a FIRST set can hold (three u64 words).
+pub const TOKEN_ID_LIMIT: i32 = 192
+
+# The first id that is not one of ritz1's builtin kinds (EOF..DEDENT).
+const FIRST_GRAMMAR_ID: i32 = 6
+
+# True when ritz1's table gives some token the id `id`.
+fn hand_id_taken(id: i32) -> bool
+    for entry in HAND_TOKEN_IDS
+        if entry.id == id
+            return true
+    false
+
+# The id of a pulled grammar's `n`th token that ritz1 does not name: from
+# MODE_TOKEN_BASE up to the FIRST-set limit, then the ids below it ritz1
+# leaves unused, so a grammar as large as JavaScript's still fits the sets.
+# TOKEN_ID_LIMIT once every id is taken.
+fn mode_token_id(n: i32) -> i32
+    let above: i32 = TOKEN_ID_LIMIT - MODE_TOKEN_BASE
+    if n < above
+        return MODE_TOKEN_BASE + n
+    var left: i32 = n - above
+    for id in FIRST_GRAMMAR_ID..MODE_TOKEN_BASE
+        if not hand_id_taken(id)
+            if left == 0
+                return id
+            left -= 1
+    TOKEN_ID_LIMIT
+
 # The id `name` takes in a generated parser. A soft keyword is a token the
 # parser reads by its text, so it shares the `%soft` base token's id. A token
 # ritz1 names keeps its ritz1 id. A grammar with modes gives every other token
-# the next free id above ritz1's range, in declaration order, so a
+# the next free id (mode_token_id), in declaration order, so a
 # self-contained grammar needs no hand-written table. A grammar without modes
 # has no such tokens; unmapped_tokens reports one.
 pub fn grammar_id(g: @Grammar, name: StrView) -> Option<i32>
@@ -182,15 +212,15 @@ pub fn grammar_id(g: @Grammar, name: StrView) -> Option<i32>
         None => pass
     if not g.pulls_tokens()
         return None
-    var next: i32 = MODE_TOKEN_BASE
+    var n: i32 = 0
     for i in 0..g.tokens.len
         let tok: TokenDef = g.tokens.get(i)
         match hand_id(tok.name)
             Some(_) => pass
             None =>
                 if tok.name.eq(name)
-                    return Some(next)
-                next += 1
+                    return Some(mode_token_id(n))
+                n += 1
     None
 
 # Tokens a grammar may name that have no ritz1 id: the lexer could never
@@ -226,10 +256,12 @@ pub fn memo_unsupported(g: @Grammar) -> Option<StrView>
 fn has_token(g: @Grammar, name: StrView) -> bool
     g.token_named(name).is_some()
 
-# The first misuse of `%asi`, `%rescan`, `%cover` or `%start`, or None: an
-# `ASI` with no semicolon to read, a token or rule they name that the grammar
-# does not declare.
+# The first misuse of `%asi`, `%rescan`, `%cover`, `%start` or `%lexer`, or
+# None: an `ASI` with no semicolon to read, a token or rule they name that the
+# grammar does not declare, or lexer modes beside a host lexer.
 pub fn extension_error(g: @Grammar) -> Option<GenError>
+    if g.lexer.is_some() and g.declares_modes()
+        return Some(GenError.HostLexerModes)
     if g.asi_tokens.len == 0
         for i in 0..g.symbols.len
             match g.symbols.get(i).kind
@@ -257,6 +289,35 @@ pub fn extension_error(g: @Grammar) -> Option<GenError>
                 return Some(GenError.UnknownRule(name))
         None => pass
     None
+
+# The generated sources with every whole-word `Token` renamed to the
+# grammar's `%token_type`, or unchanged when it names none. The emitters
+# write `Token` throughout; a host whose own lexer already has a `Token`
+# names the parser's something else, since one file cannot reach two
+# structs of one name.
+pub fn rename_token_type(code: String, g: @Grammar) -> String
+    let name: StrView = match g.token_type
+        Some(n) => n
+        None => return code
+    let text: StrView = code.as_view()
+    let word: StrView = "Token"
+    var out: String = string_with_cap(text.len + text.len / 8)
+    var i: i64 = 0
+    while i < text.len
+        var whole: bool = text.slice(i, i + word.len).eq(word)
+        whole = whole and (i == 0 or not is_ident_byte(text.get(i - 1)))
+        let after: i64 = i + word.len
+        whole = whole and (after >= text.len or not is_ident_byte(text.get(after)))
+        if whole
+            out.push_str(name)
+            i = after
+        else
+            out.push(text.get(i))
+            i += 1
+    out
+
+fn is_ident_byte(c: u8) -> bool
+    (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
 
 # ============================================================================
 # FIRST sets as three u64 words of token kinds

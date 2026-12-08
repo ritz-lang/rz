@@ -56,8 +56,10 @@ edited by hand.
 | Module | Owns |
 |---|---|
 | `lib/lex.ritz` | source bytes → tokens, including the re-scan of `/` and a template continuation |
-| `grammars/z8.grammar` | grammar input to the Ritz parser generator (#5180) |
-| `lib/parse.ritz` + generated parser | tokens → AST in an arena; ASI, cover grammars, token re-scan |
+| `grammars/z8.grammar` | the grammar ritzgen generates the parser from (`tools/regen.sh`) |
+| `lib/parse.ritz` | `parse_script`: source → `ParsedScript` (the `Ast` and its Program root) or a `ParseError` |
+| `lib/js/` | the generated parser (`parser.ritz`, `tokens_gen.ritz`) and its host: the lexer bridge (`js_lex.ritz`, `lex_token.ritz`), the `Parser` and its handles (`ast.ritz`), the actions that build nodes (`ast_helpers.ritz`) |
+| `lib/literal.ritz` | literal values: cooked string and template text, number literals, escaped identifiers |
 | `lib/ast.ritz` | node enums and `NodeId`; `Ast` owns `Vec<Node>` and the `TextPool` |
 | `lib/validate.ritz` | early errors over the AST; strict/sloppy, contexts, assignment targets |
 | `lib/bytecode.ritz` | `Opcode`, `Insn`, `Function`, constant pool, jump patching |
@@ -89,14 +91,16 @@ and is renamed to `lib/z8_bridge.ritz` in ZM5.
 
 ### 3.1 Grammar and generator
 
-The grammar is `grammars/z8.grammar`, in the format `ritzgen_py` reads today
-(`%tokens` with literal and regex patterns; rules with `?`, `*`, `+` and
-semantic actions `$N`), and `ritzgen` (#5180) will generate the parser. The
-generator must gain the following before the JS grammar can be written. These
-are generator/grammar changes, never edits to generated output (`design.md`
-§4: a generator problem is fixed in the generator or its grammar). #5180
-deliberately excludes them, so each is a card under the z8 epic built on that
-port.
+The grammar is `grammars/z8.grammar`, in ritzgen's format (`%tokens`; rules
+with `?`, `*`, `+`, lookahead and semantic actions `$N`;
+`projects/ritz/tools/ritzgen/README.md`). `tools/regen.sh` generates
+`lib/js/parser.ritz` and `lib/js/tokens_gen.ritz` from it, and `test.sh`
+fails if the committed files drift. Each need below is met in the generator
+or the grammar, never by editing generated output (`design.md` §4). The
+parser pulls whole tokens from `lib/lex.ritz` through the `%lexer` host
+(`lib/js/js_lex.ritz`); a rule's value is an i32 handle to a node, a list
+or an operator tail (`lib/js/ast.ritz`), and operators that associate left
+are read as an operand and a run of tails, so no operand is parsed twice.
 
 | Need | Where it lands |
 |---|---|

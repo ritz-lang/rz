@@ -158,6 +158,13 @@ pub enum Node
     # kind, name (a view into the source; None if anonymous), parameters, and
     # body (a Block, or a concise arrow's expression)
     Function(FunctionKind, Option<StrView>, ChildRun, NodeId)
+    New(NodeId, ChildRun)           # callee, arguments
+    Sequence(ChildRun)              # the comma operator's operands, in order
+    RegExpLiteral(StrView, StrView) # pattern, flags; views into the source
+    # cooked string parts and substitutions, alternating and starting and
+    # ending with a StringLiteral part: part, expression, part, ..., part
+    TemplateLiteral(ChildRun)
+    Elision                         # a hole in an array literal
 
     # Statements
     Program(ChildRun)               # the root's statements
@@ -174,6 +181,17 @@ pub enum Node
     Throw(NodeId)
     Try(NodeId, Option<NodeId>, Option<NodeId>)  # block, handler (a Catch), finalizer (a Block)
     Catch(NodeId, NodeId)           # parameter, body
+    Switch(NodeId, ChildRun)        # discriminant, SwitchCase children
+    SwitchCase(Option<NodeId>, ChildRun)    # test (None for `default`), statements
+    Break(Option<StrView>)          # the label, a view into the source
+    Continue(Option<StrView>)       # the label, a view into the source
+    Labeled(StrView, NodeId)        # label, body
+    # left (a one-declarator VariableDeclaration or an assignment target),
+    # the object or iterable, body
+    ForIn(NodeId, NodeId, NodeId)
+    ForOf(NodeId, NodeId, NodeId)
+    With(NodeId, NodeId)            # object, body
+    Debugger
 
 # Text an `Ast` made and owns: a decoded string literal, for example. The views it hands out stay valid while the pool lives: moving a `String`
 # into the vector does not move its bytes.
@@ -207,6 +225,14 @@ pub fn ast_new(source: StrView) -> Ast
 # The arena handle a `NodeId` names.
 fn handle_of(id: NodeId) -> Handle<Node>
     handle<Node>(id.index, id.generation)
+
+# The `at`th of three fixed children.
+fn three(first: NodeId, second: NodeId, third: NodeId, at: i64) -> Option<NodeId>
+    match at
+        0 => Some(first)
+        1 => Some(second)
+        2 => Some(third)
+        _ => None
 
 # 1 when `child` is present, 0 otherwise, for counting optional children.
 fn present(child: Option<NodeId>) -> i64
@@ -306,6 +332,20 @@ impl Ast
             Throw(_) => 1
             Try(_, handler, finalizer) => 1 + present(handler) + present(finalizer)
             Catch(_, _) => 2
+            New(_, args) => 1 + args.count
+            Sequence(run) => run.count
+            RegExpLiteral(_, _) => 0
+            TemplateLiteral(run) => run.count
+            Elision => 0
+            Switch(_, cases) => 1 + cases.count
+            SwitchCase(test, body) => present(test) + body.count
+            Break(_) => 0
+            Continue(_) => 0
+            Labeled(_, _) => 1
+            ForIn(_, _, _) => 3
+            ForOf(_, _, _) => 3
+            With(_, _) => 2
+            Debugger => 0
 
     # The `at`th child of `id`, in source order, or None past the last one.
     pub fn child(self: @Ast, id: NodeId, at: i64) -> Option<NodeId>
@@ -439,12 +479,75 @@ impl Ast
                     0 => Some(parameter)
                     1 => Some(body)
                     _ => None
+            New(callee, args) =>
+                if at == 0
+                    return Some(callee)
+                self.run_child(args, at - 1)
+            Sequence(run) => self.run_child(run, at)
+            TemplateLiteral(run) => self.run_child(run, at)
+            Switch(discriminant, cases) =>
+                if at == 0
+                    return Some(discriminant)
+                self.run_child(cases, at - 1)
+            SwitchCase(test, body) =>
+                match test
+                    Some(t) =>
+                        if at == 0
+                            return Some(t)
+                        self.run_child(body, at - 1)
+                    None => self.run_child(body, at)
+            Labeled(_, body) =>
+                if at == 0
+                    return Some(body)
+                None
+            ForIn(left, right, body) => three(left, right, body, at)
+            ForOf(left, right, body) => three(left, right, body, at)
+            With(object, body) =>
+                match at
+                    0 => Some(object)
+                    1 => Some(body)
+                    _ => None
+            RegExpLiteral(_, _) => None
+            Break(_) => None
+            Continue(_) => None
+            Elision | Debugger => None
             NumberLiteral(_) => None
             BigIntLiteral(_) => None
             StringLiteral(_) => None
             BooleanLiteral(_) => None
             Identifier(_) => None
             NullLiteral | UndefinedLiteral | This => None
+
+    # Whether the body of `id` (a Program, or a Function's Block) starts with
+    # a `"use strict"` directive: one of the string-literal statements its
+    # directive prologue begins with.
+    pub fn has_use_strict(self: @Ast, id: NodeId) -> bool
+        let count: i64 = self.child_count(id)
+        for at in 0..count
+            let statement: NodeId = match self.child(id, at)
+                Some(found) => found
+                None => return false
+            match self.directive_text(statement)
+                Some(text) =>
+                    if text.eq("use strict")
+                        return true
+                None => return false
+        false
+
+    # The text of a directive: an expression statement that is only a string.
+    fn directive_text(self: @Ast, statement: NodeId) -> Option<StrView>
+        let node: Node = match self.node(statement)
+            Some(found) => found
+            None => return None
+        match node
+            ExpressionStatement(expression) =>
+                match self.node(expression)
+                    Some(inner) =>
+                        match inner
+                            StringLiteral(text) => Some(text)
+                            _ => None
+                    None => None
+            _ => None
 
     # The number of nodes on the longest path from `id` down to a leaf. A leaf
     # is 1 and a freed handle is 0; the parser caps this to bound recursion

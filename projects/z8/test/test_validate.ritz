@@ -460,3 +460,222 @@ fn test_error_collection_stops_at_the_cap() -> i32
     let last: EarlyError = errors.get(errors.len - 1)
     assert last.kind() == EarlyErrorKind.TooManyErrors, "the last error is the cap"
     0
+
+# --- Jumps, labels, `with` and the newer nodes -----------------------------
+
+# `while (x) body`.
+fn while_loop(ast: @&Ast, body: NodeId) -> NodeId
+    let test: NodeId = ident(ast, "x")
+    ast.add(Node.While(test, body))
+
+# `switch (x) { default: statements }`.
+fn switch_default(ast: @&Ast, statements: [NodeId]) -> NodeId
+    let subject: NodeId = ident(ast, "x")
+    let body: ChildRun = ast.add_children(statements)
+    let default_case: NodeId = ast.add(Node.SwitchCase(None, body))
+    let cases: [1]NodeId = [default_case]
+    let run: ChildRun = ast.add_children(@cases)
+    ast.add(Node.Switch(subject, run))
+
+[[test]]
+fn test_early_error_kinds_have_a_message() -> i32
+    assert EarlyErrorKind.IllegalBreak.message().eq("illegal break statement"), "break"
+    assert EarlyErrorKind.UndefinedLabel.message().eq("undefined label"), "label"
+    let target: StrView = EarlyErrorKind.InvalidAssignmentTarget.message()
+    assert target.eq("invalid assignment target"), "target"
+    assert EarlyErrorKind.StrictWith.message().len > 0, "with"
+    0
+
+# `break;` alone is an error; inside a loop or a switch it is not.
+[[test]]
+fn test_break_needs_a_loop_or_switch() -> i32
+    var ast: Ast = ast_new("")
+    let stray: NodeId = ast.add(Node.Break(None))
+    let alone: [1]NodeId = [stray]
+    let root: NodeId = program_of(@&ast, @alone)
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Sloppy)
+    expect_error(@errors, EarlyErrorKind.IllegalBreak, stray)
+    var good: Ast = ast_new("")
+    let in_loop: NodeId = good.add(Node.Break(None))
+    let looped: NodeId = while_loop(@&good, in_loop)
+    let in_switch: NodeId = good.add(Node.Break(None))
+    let switch_body: [1]NodeId = [in_switch]
+    let switched: NodeId = switch_default(@&good, @switch_body)
+    let both: [2]NodeId = [looped, switched]
+    let good_root: NodeId = program_of(@&good, @both)
+    let clean: Vec<EarlyError> = validate(@good, good_root, Strictness.Sloppy)
+    expect_clean(@clean)
+    0
+
+# `continue` needs a loop: a switch alone is not enough.
+[[test]]
+fn test_continue_needs_a_loop() -> i32
+    var ast: Ast = ast_new("")
+    let stray: NodeId = ast.add(Node.Continue(None))
+    let body: [1]NodeId = [stray]
+    let switched: NodeId = switch_default(@&ast, @body)
+    let statements: [1]NodeId = [switched]
+    let root: NodeId = program_of(@&ast, @statements)
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Sloppy)
+    expect_error(@errors, EarlyErrorKind.IllegalContinue, stray)
+    0
+
+# `break l` needs an enclosing `l:`; a labelled block is a target for it.
+[[test]]
+fn test_break_to_a_label_needs_the_label() -> i32
+    var ast: Ast = ast_new("")
+    let stray: NodeId = ast.add(Node.Break(Some("missing")))
+    let alone: [1]NodeId = [stray]
+    let root: NodeId = program_of(@&ast, @alone)
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Sloppy)
+    expect_error(@errors, EarlyErrorKind.UndefinedLabel, stray)
+    var good: Ast = ast_new("")
+    let leave: NodeId = good.add(Node.Break(Some("l")))
+    let inner: [1]NodeId = [leave]
+    let labelled_block: NodeId = block_of(@&good, @inner)
+    let labelled: NodeId = good.add(Node.Labeled("l", labelled_block))
+    let statements: [1]NodeId = [labelled]
+    let good_root: NodeId = program_of(@&good, @statements)
+    let clean: Vec<EarlyError> = validate(@good, good_root, Strictness.Sloppy)
+    expect_clean(@clean)
+    0
+
+# `continue l` needs `l` to label a loop, through any further labels.
+[[test]]
+fn test_continue_to_a_label_needs_a_loop_label() -> i32
+    var ast: Ast = ast_new("")
+    let stray: NodeId = ast.add(Node.Continue(Some("l")))
+    let looped: NodeId = while_loop(@&ast, stray)
+    let wrapped: [1]NodeId = [looped]
+    let labelled_block: NodeId = block_of(@&ast, @wrapped)
+    let labelled: NodeId = ast.add(Node.Labeled("l", labelled_block))
+    let statements: [1]NodeId = [labelled]
+    let root: NodeId = program_of(@&ast, @statements)
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Sloppy)
+    expect_error(@errors, EarlyErrorKind.IllegalContinue, stray)
+    var good: Ast = ast_new("")
+    let jump: NodeId = good.add(Node.Continue(Some("outer")))
+    let good_loop: NodeId = while_loop(@&good, jump)
+    let inner_label: NodeId = good.add(Node.Labeled("inner", good_loop))
+    let outer_label: NodeId = good.add(Node.Labeled("outer", inner_label))
+    let good_statements: [1]NodeId = [outer_label]
+    let good_root: NodeId = program_of(@&good, @good_statements)
+    let clean: Vec<EarlyError> = validate(@good, good_root, Strictness.Sloppy)
+    expect_clean(@clean)
+    0
+
+# A label inside a statement it already labels is a redeclaration.
+[[test]]
+fn test_a_nested_repeat_of_a_label_is_an_error() -> i32
+    var ast: Ast = ast_new("")
+    let empty: NodeId = ast.add(Node.EmptyStatement)
+    let inner: NodeId = ast.add(Node.Labeled("l", empty))
+    let outer: NodeId = ast.add(Node.Labeled("l", inner))
+    let statements: [1]NodeId = [outer]
+    let root: NodeId = program_of(@&ast, @statements)
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Sloppy)
+    expect_error(@errors, EarlyErrorKind.DuplicateLabel, inner)
+    0
+
+# A function body cannot reach the loops and labels around it.
+[[test]]
+fn test_jumps_do_not_cross_a_function_boundary() -> i32
+    var ast: Ast = ast_new("")
+    let to_label: NodeId = ast.add(Node.Break(Some("l")))
+    let bare: NodeId = ast.add(Node.Break(None))
+    let body_statements: [2]NodeId = [to_label, bare]
+    let body: NodeId = block_of(@&ast, @body_statements)
+    let none: [0]NodeId = []
+    let f: NodeId = function_decl(@&ast, "f", @none, body)
+    let looped: NodeId = while_loop(@&ast, f)
+    let labelled: NodeId = ast.add(Node.Labeled("l", looped))
+    let statements: [1]NodeId = [labelled]
+    let root: NodeId = program_of(@&ast, @statements)
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Sloppy)
+    assert errors.len == 2, "both jumps are refused"
+    assert errors.get(0).kind() == EarlyErrorKind.UndefinedLabel, "the label is outside"
+    assert errors.get(1).kind() == EarlyErrorKind.IllegalBreak, "the loop is outside"
+    0
+
+# `with` is refused in strict code only.
+[[test]]
+fn test_with_is_a_strict_mode_error() -> i32
+    var ast: Ast = ast_new("")
+    let object: NodeId = ident(@&ast, "o")
+    let empty: NodeId = ast.add(Node.EmptyStatement)
+    let with_node: NodeId = ast.add(Node.With(object, empty))
+    let statements: [1]NodeId = [with_node]
+    let root: NodeId = program_of(@&ast, @statements)
+    let strict: Vec<EarlyError> = validate(@ast, root, Strictness.Strict)
+    expect_error(@strict, EarlyErrorKind.StrictWith, with_node)
+    let sloppy: Vec<EarlyError> = validate(@ast, root, Strictness.Sloppy)
+    expect_clean(@sloppy)
+    0
+
+# `for (1 in o)` has no target; `for (var k in o)` declares one.
+[[test]]
+fn test_for_in_needs_a_target_or_a_declaration() -> i32
+    var ast: Ast = ast_new("")
+    let one: NodeId = literal(@&ast, 1.0)
+    let object: NodeId = ident(@&ast, "o")
+    let empty: NodeId = ast.add(Node.EmptyStatement)
+    let loop_node: NodeId = ast.add(Node.ForIn(one, object, empty))
+    let statements: [1]NodeId = [loop_node]
+    let root: NodeId = program_of(@&ast, @statements)
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Sloppy)
+    expect_error(@errors, EarlyErrorKind.InvalidAssignmentTarget, one)
+    var good: Ast = ast_new("")
+    let k: NodeId = ident(@&good, "k")
+    let one_declarator: [1]NodeId = [declarator(@&good, k, None)]
+    let left: NodeId = declaration(@&good, VarKind.Var, @one_declarator)
+    let good_object: NodeId = ident(@&good, "o")
+    let leave: NodeId = good.add(Node.Continue(None))
+    let good_loop: NodeId = good.add(Node.ForIn(left, good_object, leave))
+    let good_statements: [1]NodeId = [good_loop]
+    let good_root: NodeId = program_of(@&good, @good_statements)
+    let clean: Vec<EarlyError> = validate(@good, good_root, Strictness.Sloppy)
+    expect_clean(@clean)
+    0
+
+# The walk reaches into `new`, sequences and templates, and none of them is
+# an assignment target.
+[[test]]
+fn test_the_walk_descends_into_new_sequence_and_template() -> i32
+    var ast: Ast = ast_new("")
+    let one: NodeId = literal(@&ast, 1.0)
+    let x: NodeId = ident(@&ast, "x")
+    let bad: NodeId = assignment(@&ast, AssignOp.Assign, one, x)
+    let operands: [1]NodeId = [bad]
+    let operand_run: ChildRun = ast.add_children(@operands)
+    let sequence: NodeId = ast.add(Node.Sequence(operand_run))
+    let callee: NodeId = ident(@&ast, "F")
+    let args: [1]NodeId = [sequence]
+    let arg_run: ChildRun = ast.add_children(@args)
+    let made: NodeId = ast.add(Node.New(callee, arg_run))
+    let y: NodeId = ident(@&ast, "y")
+    let to_new: NodeId = assignment(@&ast, AssignOp.Assign, made, y)
+    let statement: NodeId = expression_statement(@&ast, to_new)
+    let statements: [1]NodeId = [statement]
+    let root: NodeId = program_of(@&ast, @statements)
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Sloppy)
+    assert errors.len == 2, "the new and the literal target"
+    assert errors.get(0).kind() == EarlyErrorKind.InvalidAssignmentTarget, "a new expression"
+    assert errors.get(0).span().index() == made.index(), "on the new"
+    assert errors.get(1).span().index() == one.index(), "then on the literal"
+    0
+
+# `for (const k in o)` takes its value from the loop: no initializer needed.
+[[test]]
+fn test_a_for_in_const_needs_no_initializer() -> i32
+    var ast: Ast = ast_new("")
+    let k: NodeId = ident(@&ast, "k")
+    let one_declarator: [1]NodeId = [declarator(@&ast, k, None)]
+    let left: NodeId = declaration(@&ast, VarKind.Const, @one_declarator)
+    let object: NodeId = ident(@&ast, "o")
+    let empty: NodeId = ast.add(Node.EmptyStatement)
+    let loop_node: NodeId = ast.add(Node.ForOf(left, object, empty))
+    let statements: [1]NodeId = [loop_node]
+    let root: NodeId = program_of(@&ast, @statements)
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Sloppy)
+    expect_clean(@errors)
+    0

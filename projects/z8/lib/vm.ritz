@@ -11,18 +11,22 @@
 #
 # A JS `throw` is a Completion, not a Fault: only the engine itself failing
 # is a Fault. Inside the machine both travel as an Abrupt so one `?` carries
-# either out of a helper. A conversion that runs user code (valueOf,
+# either out of a helper. TryEnter pushes a handler on its frame; a throw
+# unwinds to the innermost handler of the innermost frame the running loop
+# owns, restores the scope the handler was entered in and resumes there. A conversion that runs user code (valueOf,
 # toString, a getter or setter) calls back into the machine: it pushes the
 # callee's frame and dispatches until that frame returns, so a nested call
 # is the same loop with a higher base.
 #
-# Frames are bounded by the cap the Vm was built with (Fault.StackOverflow),
+# Frames are bounded by the cap the Vm was built with; passing it throws the
+# RangeError a script may catch,
 # and an instruction budget lets a host run the machine in slices
 # (Fault.BudgetExhausted, with the frames kept for the next slice). The
 # budget governs the outermost loop; a nested call runs to completion.
 
 import ritzlib.float { float_from_bits }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_empty, span_from_vec }
@@ -33,6 +37,7 @@ import lib.builtin { BuiltinError, Intrinsics, intrinsics_new }
 import lib.builtin.error { error_call }
 import lib.builtin.global { GlobalIntrinsics, install }
 import lib.builtin.object { object_assign }
+import lib.builtin.regexp { RegexpFault, regexp_new }
 import lib.bytecode { Function, Insn, Opcode, UNPATCHED_TARGET }
 import lib.closure {
     BoundCode, ClosureInfo, FunctionDef, FunctionKind, FunctionTable
@@ -68,8 +73,8 @@ const UNLIMITED: i64 = -1
 
 
 # One live call: the compiled code it runs, the instruction it is at, its
-# register file, its innermost scope record and where its result goes in
-# the caller's registers.
+# register file, its innermost scope record, its open try handlers and
+# where its result goes in the caller's registers.
 struct Frame
     code: i64
     pc: i64
@@ -81,6 +86,15 @@ struct Frame
     scope: Option<i64>
     constructing: bool          # a non-object result is replaced by `this`
     strict: bool
+    handlers: Vec<Handler>      # innermost last
+    args: Vec<Value>            # every argument, kept only for an `arguments` object
+
+# An open `try`: where a throw resumes, the register the thrown value lands
+# in, and the scope record that was current when the `try` began.
+struct Handler
+    target: i64
+    reg: i64
+    scope: Option<i64>
 
 # What a call needs to push a frame.
 struct CallSpec
@@ -123,6 +137,7 @@ struct VmState<H: Host>
     natives: Natives
     host: H
     keys: Keys
+    forwarders: Forwarders
     functions: FunctionTable
     program_base: Vec<i64>      # per code index: the code index of its program's function 0
     scopes: ScopeArena
@@ -146,6 +161,9 @@ pub fn vm_new<H: Host>(host: H, max_depth: i64, max_heap_bytes: i64) -> Result<V
     let keys: Keys = match machine_keys(@&realm)
         Ok(k) => k
         Err(cause) => return Err(realm_fault(cause))
+    let forwarders: Forwarders = match install_forwarders(@&realm)
+        Ok(found) => found
+        Err(cause) => return Err(realm_fault(cause))
     Ok(Vm<H> {
         state: VmState<H> {
             realm: realm,
@@ -153,6 +171,7 @@ pub fn vm_new<H: Host>(host: H, max_depth: i64, max_heap_bytes: i64) -> Result<V
             natives: natives,
             host: host,
             keys: keys,
+            forwarders: forwarders,
             functions: FunctionTable.new(),
             program_base: vec_new<i64>(),
             scopes: ScopeArena.new(),
@@ -162,6 +181,36 @@ pub fn vm_new<H: Host>(host: H, max_depth: i64, max_heap_bytes: i64) -> Result<V
             executed: 0
         }
     })
+
+# Function.prototype.call and apply. They run another function, so they
+# live in the machine rather than in lib/native: a call to one is unwrapped
+# into a call of its receiver before any frame is pushed.
+struct Forwarders
+    call: HeapHandle
+    apply: HeapHandle
+
+# What a call to a forwarder becomes.
+enum Forward
+    Call                        # this(args[0], ...args[1..])
+    Apply                       # this(args[0], ...args[1] as a list)
+
+# Define `call` and `apply` on Function.prototype.
+fn install_forwarders(realm: @&Intrinsics) -> Result<Forwarders, BuiltinError>
+    let proto: Option<HeapHandle> = realm.function_prototype()
+    let holder: HeapHandle = match proto
+        Some(found) => found
+        None => return Err(BuiltinError.MissingPrototype)
+    let call: HeapHandle = forwarder(realm, holder, "call", 1)?
+    let apply: HeapHandle = forwarder(realm, holder, "apply", 2)?
+    Ok(Forwarders { call: call, apply: apply })
+
+fn forwarder(realm: @&Intrinsics, holder: HeapHandle, name: StrView,
+             arity: i64) -> Result<HeapHandle, BuiltinError>
+    let function: HeapHandle = realm.new_function_object(realm.function_prototype())?
+    let length: PropertyKey = PropertyKey.string(realm.name_id("length")?)
+    realm.object_define(function, length, Value.from_number(arity as f64), attributes_fixed())?
+    realm.define(holder, name, Value.from_object(function))?
+    Ok(function)
 
 fn realm_fault(cause: BuiltinError) -> Fault
     match builtin_failure(cause)
@@ -431,9 +480,26 @@ fn dispatch<H: Host>(s: @&VmState<H>, base: i64) -> Result<Completion, Fault>
             Err(abrupt) =>
                 match abrupt
                     Abrupt.Throw(v) =>
-                        s.stack.truncate(base)
-                        return Ok(Completion.Throw(v))
+                        if not catch_throw(s, base, v)?
+                            s.stack.truncate(base)
+                            return Ok(Completion.Throw(v))
                     Abrupt.Fault(fault) => return Err(fault)
+
+# Resume at the innermost handler of a frame at or above `base`, dropping the
+# frames above it and handing it `thrown`. False when no such frame has one.
+fn catch_throw<H: Host>(s: @&VmState<H>, base: i64, thrown: Value) -> Result<bool, Fault>
+    var f: i64 = s.stack.len - 1
+    while f >= base
+        if s.stack[f].handlers.len > 0
+            let handler: Handler = s.stack[f].handlers.pop()
+            s.stack.truncate(f + 1)
+            s.stack[f].scope = handler.scope
+            s.stack[f].pc = handler.target
+            match set_reg(s, f, handler.reg, thrown)
+                Ok(_) => return Ok(true)
+                Err(abrupt) => return Err(fault_of(abrupt))
+        f -= 1
+    Ok(false)
 
 # Execute the instruction at the top frame's program counter.
 fn step<H: Host>(s: @&VmState<H>, f: i64, base: i64) -> Result<Flow, Abrupt>
@@ -463,7 +529,9 @@ fn step<H: Host>(s: @&VmState<H>, f: i64, base: i64) -> Result<Flow, Abrupt>
         Family.Operator => operator_step(s, f, insn)?
         Family.Property => property_step(s, f, code_index, insn)?
         Family.Binding => binding_step(s, f, code_index, insn)?
-        Family.Call => call_step(s, f, insn)?
+        Family.Call => call_step(s, f, code_index, insn)?
+        Family.Handler => handler_step(s, f, code_len, insn)?
+        Family.Enumerate => enumerate_step(s, f, code_index, code_len, insn)?
     Ok(Flow.Next)
 
 # The step function each opcode belongs to.
@@ -476,6 +544,8 @@ enum Family
     Property
     Binding
     Call
+    Handler
+    Enumerate
 
 fn family_of(op: Opcode) -> Family
     match op
@@ -550,17 +620,87 @@ fn family_of(op: Opcode) -> Family
         Opcode.DefineSetterConst => Family.Property
         Opcode.DefineGetterComputed => Family.Property
         Opcode.DefineSetterComputed => Family.Property
+        Opcode.Throw => Family.Handler
+        Opcode.TryEnter => Family.Handler
+        Opcode.TryLeave => Family.Handler
+        Opcode.Construct => Family.Call
+        Opcode.ToString => Family.Operator
+        Opcode.ArrayHole => Family.Property
+        Opcode.NewRegExp => Family.Property
+        Opcode.ForInPrepare => Family.Enumerate
+        Opcode.ForInNext => Family.Enumerate
+        Opcode.CreateArguments => Family.Load
+        Opcode.LoadCallee => Family.Load
+        Opcode.LoadGlobalOrUndefined => Family.Binding
+        Opcode.CallSpread => Family.Call
+        Opcode.ConstructSpread => Family.Call
+        Opcode.ForOfPrepare => Family.Enumerate
+        Opcode.ForOfNext => Family.Enumerate
+        Opcode.DeleteGlobal => Family.Binding
 
-# Call or CallMethod: callee in `a`, `c` arguments from `b`, the result back
-# into `a`; a method's receiver is the register before `b`.
-fn call_step<H: Host>(s: @&VmState<H>, f: i64, insn: Insn) -> Result<(), Abrupt>
+# Call, CallMethod or Construct: callee in `a`, `c` arguments from `b`, the
+# result back into `a`; a method's receiver is the register before `b`. The
+# spread forms take their arguments from the array in `b` instead. A callee
+# that cannot be called (or constructed) throws a TypeError naming it as
+# the source spells it.
+fn call_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> Result<(), Abrupt>
+    let callee_reg: i64 = insn.a as i64
+    let callee: Value = get_reg(s, f, callee_reg)?
     let first: i64 = insn.b as i64
+    let constructing: bool = insn.op == Opcode.Construct or insn.op == Opcode.ConstructSpread
+    if constructing and not is_constructor(s, callee)
+        return Err(not_callable_at(s, code_index, insn.aux, callee, "constructor"))
+    if not constructing and not is_callable(s, callee)
+        return Err(not_callable_at(s, code_index, insn.aux, callee, "function"))
+    var args: Vec<Value> = vec_new<Value>()
+    match insn.op
+        Opcode.CallSpread | Opcode.ConstructSpread =>
+            let list: HeapHandle = object_handle(get_reg(s, f, first)?)?
+            let count: i64 = realm_try(s, s.realm.object_array_length(list))?
+            for i in 0..count
+                args.push(realm_try(s, s.realm.object_get_element(list, i))?)
+        _ =>
+            for i in 0..(insn.c as i64)
+                args.push(get_reg(s, f, first + i)?)
+    if constructing
+        return construct_at(s, f, callee_reg, span_from_vec<Value>(@args))
     var this: Value = Value.from_undefined()
-    if insn.op == Opcode.CallMethod
+    if insn.op == Opcode.CallMethod or insn.op == Opcode.CallSpread
         if first < 1
             return Err(internal("a method call has no receiver register"))
         this = get_reg(s, f, first - 1)?
-    call_at(s, f, insn.a as i64, first, insn.c as i64, this)
+    call_at(s, f, callee_reg, span_from_vec<Value>(@args), this)
+
+# True when `value` is a function a call can run.
+fn is_callable<H: Host>(s: @VmState<H>, value: Value) -> bool
+    if forward_of(s, value).is_some()
+        return true
+    s.natives.find(value).is_some() or s.functions.resolve(value).is_some()
+
+# True when `new` may run `value`.
+fn is_constructor<H: Host>(s: @VmState<H>, value: Value) -> bool
+    if s.natives.find(value).is_some()
+        match s.realm.function_info(value)
+            Some(info) => return info.constructable
+            None => return true
+    match s.functions.resolve(value)
+        Some(info) => info.kind.can_construct()
+        None => false
+
+# The TypeError a call (`what` is "function") or `new` (`what` is
+# "constructor") of `callee` throws: named as the call site spells it, or
+# by its type when the site has no spelling.
+fn not_callable_at<H: Host>(s: @&VmState<H>, code_index: i64, slot: u32, callee: Value,
+                            what: StrView) -> Abrupt
+    var message: String = string_new()
+    match s.functions.code_at(code_index)
+        Some(code) =>
+            match code.site_name(slot)
+                Some(spelling) => message.push_str(spelling)
+                None => message.push_str(s.realm.type_of(callee))
+        None => message.push_str(s.realm.type_of(callee))
+    format_into(@&message, " is not a {what}")
+    raise(s, ErrorClass.TypeError, message.as_view())
 
 # A load, a move, `this` or a new closure into register `a`.
 fn load_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> Result<(), Abrupt>
@@ -585,9 +725,50 @@ fn load_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> R
             return Err(raise(s, ErrorClass.SyntaxError, "BigInt literals are not supported"))
         Opcode.Move => get_reg(s, f, insn.b as i64)?
         Opcode.LoadThis => s.stack[f].this
+        Opcode.LoadCallee => s.stack[f].callee
         Opcode.MakeClosure => make_closure_at(s, f, code_index, insn.b as i64)?
+        Opcode.CreateArguments => arguments_object(s, f)?
         _ => return Err(internal("a load step was handed another opcode"))
     set_reg(s, f, a, v)
+
+# The `arguments` of frame `f`: an ordinary object holding each argument
+# under its index, with a hidden `length` and `callee`. Changing it does not
+# change the parameters.
+fn arguments_object<H: Host>(s: @&VmState<H>, f: i64) -> Result<Value, Abrupt>
+    let object: HeapHandle = realm_try(s, s.realm.new_object_with(s.realm.object_prototype()))?
+    let count: i64 = s.stack[f].args.len
+    for i in 0..count
+        let arg: Value = s.stack[f].args[i]
+        realm_try(s, s.realm.object_define(object, PropertyKey.index(i), arg, attributes_data()))?
+    let length: Value = Value.from_number(count as f64)
+    realm_try(s, s.realm.object_define(object, s.keys.length, length, attributes_hidden()))?
+    let callee_key: PropertyKey = PropertyKey.string(realm_try(s, s.realm.name_id("callee"))?)
+    let callee: Value = s.stack[f].callee
+    realm_try(s, s.realm.object_define(object, callee_key, callee, attributes_hidden()))?
+    Ok(Value.from_object(object))
+
+# Throw, or a `try` handler's entry or exit.
+fn handler_step<H: Host>(s: @&VmState<H>, f: i64, code_len: i64, insn: Insn) -> Result<(), Abrupt>
+    match insn.op
+        Opcode.Throw => Err(Abrupt.Throw(get_reg(s, f, insn.a as i64)?))
+        Opcode.TryEnter =>
+            let target: i64 = insn.c as i64
+            if target == UNPATCHED_TARGET as i64 or target > code_len
+                return Err(internal("a handler target is outside the code"))
+            let handler: Handler = Handler {
+                target: target,
+                reg: insn.a as i64,
+                scope: s.stack[f].scope
+            }
+            if not s.stack[f].handlers.push(handler)
+                return Err(out_of_memory())
+            Ok(())
+        Opcode.TryLeave =>
+            if s.stack[f].handlers.len == 0
+                return Err(internal("TryLeave with no open handler"))
+            s.stack[f].handlers.pop()
+            Ok(())
+        _ => Err(internal("a handler step was handed another opcode"))
 
 fn jump_step<H: Host>(s: @&VmState<H>, f: i64, code_len: i64, insn: Insn) -> Result<(), Abrupt>
     let taken: bool = match insn.op
@@ -641,6 +822,9 @@ fn operator_step<H: Host>(s: @&VmState<H>, f: i64, insn: Insn) -> Result<(), Abr
             Value.from_number((-1 - x) as f64)
         Opcode.Typeof => interned(s, s.realm.type_of(left))?
         Opcode.Void => Value.from_undefined()
+        Opcode.ToString =>
+            let text: JSString = to_js_string(s, left)?
+            realm_try(s, s.realm.make_js_string(text))?
         _ => return Err(internal("an operator step was handed another opcode"))
     set_reg(s, f, insn.a as i64, v)
 
@@ -702,6 +886,19 @@ fn property_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64,
         Opcode.SpreadArray =>
             let array: HeapHandle = object_handle(get_reg(s, f, a)?)?
             spread_into(s, array, get_reg(s, f, b)?)
+        Opcode.ArrayHole =>
+            let array: HeapHandle = object_handle(get_reg(s, f, a)?)?
+            let length: i64 = realm_try(s, s.realm.object_array_length(array))?
+            realm_try(s, s.realm.object_set_array_length(array, length + 1))
+        Opcode.NewRegExp =>
+            let pattern: StrView = text_of(s, code_index, insn.b)?
+            let flags: StrView = text_of(s, code_index, insn.c)?
+            let made: Result<HeapHandle, RegexpFault> = regexp_new(@&s.realm,
+                                                                    s.globals.regexp_mut(),
+                                                                    pattern, flags)
+            match made
+                Ok(regexp) => set_reg(s, f, a, Value.from_object(regexp))
+                Err(fault) => Err(regexp_abrupt(s, fault))
         Opcode.DefinePropertyConst =>
             let object: HeapHandle = object_handle(get_reg(s, f, a)?)?
             let key: PropertyKey = text_key(s, code_index, insn.c)?
@@ -771,9 +968,29 @@ fn binding_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -
         Opcode.StoreBinding =>
             let current: i64 = current_scope(s, f)?
             let v: Value = get_reg(s, f, a)?
-            scope_try(s, s.scopes.store(current, b, c, v))
+            match s.scopes.store(current, b, c, v)
+                Ok(_) => Ok(())
+                Err(cause) =>
+                    let ignored: bool = cause == ScopeError.AssignToReadOnly and not s.stack[f].strict
+                    if ignored
+                        return Ok(())
+                    Err(scope_abrupt(s, cause))
+        Opcode.DeleteGlobal =>
+            let text: StrView = text_of(s, code_index, insn.b)?
+            let key: PropertyKey = name_key(s, text)?
+            let global: Value = Value.from_object(s.globals.global())
+            let done: bool = delete_value(s, f, global, key)?
+            set_reg(s, f, a, Value.from_bool(done))
         Opcode.LoadGlobal =>
             let v: Value = load_global(s, code_index, insn.b)?
+            set_reg(s, f, a, v)
+        Opcode.LoadGlobalOrUndefined =>
+            let text: StrView = text_of(s, code_index, insn.b)?
+            let key: PropertyKey = name_key(s, text)?
+            let global: Value = Value.from_object(s.globals.global())
+            if not realm_try(s, s.realm.object_has(global.payload, key))?
+                return set_reg(s, f, a, Value.from_undefined())
+            let v: Value = get_value(s, global, key)?
             set_reg(s, f, a, v)
         Opcode.StoreGlobal =>
             store_global(s, f, code_index, insn.b, get_reg(s, f, a)?)
@@ -816,17 +1033,13 @@ fn current_scope<H: Host>(s: @VmState<H>, f: i64) -> Result<i64, Abrupt>
 # Calls
 # ============================================================================
 
-# The Call or CallMethod at frame `f`: callee in `callee_reg`, `argc`
-# arguments from `first`, result back into `callee_reg`.
-fn call_at<H: Host>(s: @&VmState<H>, f: i64, callee_reg: i64, first: i64, argc: i64,
+# A call at frame `f`: callee in `callee_reg`, result back into it.
+fn call_at<H: Host>(s: @&VmState<H>, f: i64, callee_reg: i64, args: [Value],
                     this: Value) -> Result<(), Abrupt>
     let callee: Value = get_reg(s, f, callee_reg)?
-    var args: Vec<Value> = vec_new<Value>()
-    for i in 0..argc
-        args.push(get_reg(s, f, first + i)?)
     let spec: CallSpec = CallSpec {
         callee: callee,
-        args: span_from_vec<Value>(@args),
+        args: args,
         this: this,
         new_target: None,
         ret: callee_reg
@@ -835,9 +1048,61 @@ fn call_at<H: Host>(s: @&VmState<H>, f: i64, callee_reg: i64, first: i64, argc: 
         CallOutcome.Pushed => Ok(())
         CallOutcome.Done(v) => set_reg(s, f, callee_reg, v)
 
+# Which forwarder `value` is, if any.
+fn forward_of<H: Host>(s: @VmState<H>, value: Value) -> Option<Forward>
+    if value.tag != ValueTag.Object
+        return None
+    if same_handle(value.payload, s.forwarders.call)
+        return Some(Forward.Call)
+    if same_handle(value.payload, s.forwarders.apply)
+        return Some(Forward.Apply)
+    None
+
+fn same_handle(a: HeapHandle, b: HeapHandle) -> bool
+    a.index() == b.index() and a.generation() == b.generation()
+
+# Run `spec`, whose callee is a forwarder, as the call it stands for.
+fn push_forwarded<H: Host>(s: @&VmState<H>, spec: CallSpec,
+                           forward: Forward) -> Result<CallOutcome, Abrupt>
+    let target_this: Value = if spec.args.len > 0 then spec.args[0] else Value.from_undefined()
+    var args: Vec<Value> = vec_new<Value>()
+    match forward
+        Forward.Call =>
+            for i in 1..spec.args.len
+                args.push(spec.args[i])
+        Forward.Apply =>
+            if spec.args.len > 1
+                list_into(s, spec.args[1], @&args)?
+    let forwarded: CallSpec = CallSpec {
+        callee: spec.this,
+        args: span_from_vec<Value>(@args),
+        this: target_this,
+        new_target: None,
+        ret: spec.ret
+    }
+    push_call(s, forwarded)
+
+# Append the elements of the array-like `list` to `out`: nothing for
+# undefined or null, a TypeError for another primitive.
+fn list_into<H: Host>(s: @&VmState<H>, list: Value, out: @&Vec<Value>) -> Result<(), Abrupt>
+    if is_nullish(list)
+        return Ok(())
+    if list.tag != ValueTag.Object
+        return Err(raise(s, ErrorClass.TypeError, "CreateListFromArrayLike called on non-object"))
+    let length_value: Value = get_value(s, list, s.keys.length)?
+    let length: f64 = to_number_abstract(s, length_value)?
+    var i: i64 = 0
+    while (i as f64) < length
+        out.push(get_value(s, list, PropertyKey.index(i))?)
+        i += 1
+    Ok(())
+
 # Push a frame for `spec`, or run a builtin at once. A value that is not
 # callable is the TypeError the call throws.
 fn push_call<H: Host>(s: @&VmState<H>, spec: CallSpec) -> Result<CallOutcome, Abrupt>
+    match forward_of(s, spec.callee)
+        Some(forward) => return push_forwarded(s, spec, forward)
+        None => pass
     match s.natives.find(spec.callee)
         Some(native) =>
             let v: Value = run_native(s, native, spec.this, spec.args)?
@@ -856,15 +1121,24 @@ fn push_call<H: Host>(s: @&VmState<H>, spec: CallSpec) -> Result<CallOutcome, Ab
         Native => return Err(internal("no host function is bound"))
         NativeConstructor => return Err(internal("no host function is bound"))
     if s.stack.len >= s.max_depth
-        return Err(Abrupt.Fault(Fault.StackOverflow))
+        return Err(raise(s, ErrorClass.RangeError, "Maximum call stack size exceeded"))
     var frame_this: Value = spec.this
     if info.kind == FunctionKind.Arrow
         frame_this = info.this
     else if not info.strict and is_nullish(spec.this)
         frame_this = Value.from_object(s.globals.global())
-    let n_regs: i64 = match s.functions.code_at(info.code)
-        Some(code) => code.frame.n_regs
+    var n_regs: i64 = 0
+    var keeps_arguments: bool = false
+    match s.functions.code_at(info.code)
+        Some(code) =>
+            n_regs = code.frame.n_regs
+            keeps_arguments = code.has_arguments_object()
         None => return Err(internal("the function names no compiled code"))
+    var all_args: Vec<Value> = vec_new<Value>()
+    if keeps_arguments
+        for arg in spec.args
+            if not all_args.push(arg)
+                return Err(out_of_memory())
     var regs: Vec<Value> = vec_new<Value>()
     while regs.len < n_regs
         if not regs.push(Value.from_undefined())
@@ -886,7 +1160,9 @@ fn push_call<H: Host>(s: @&VmState<H>, spec: CallSpec) -> Result<CallOutcome, Ab
         new_target: spec.new_target,
         scope: info.env,
         constructing: constructing,
-        strict: info.strict
+        strict: info.strict,
+        handlers: vec_new<Handler>(),
+        args: all_args
     })
     Ok(CallOutcome.Pushed)
 
@@ -927,6 +1203,25 @@ fn run_nested<H: Host>(s: @&VmState<H>, base: i64) -> Result<Value, Abrupt>
 # [[Construct]]: a fresh object linked to the callee's `prototype` as `this`,
 # the body run to completion, and that object unless the body returns one.
 fn construct_value<H: Host>(s: @&VmState<H>, callee: Value, args: [Value]) -> Result<Value, Abrupt>
+    let base: i64 = s.stack.len
+    match construct_call(s, callee, args, 0)?
+        CallOutcome.Done(v) => Ok(v)
+        CallOutcome.Pushed => run_nested(s, base)
+
+# A `new` at frame `f`: callee in `callee_reg`, the new object (or the
+# object the body returns) back into it.
+fn construct_at<H: Host>(s: @&VmState<H>, f: i64, callee_reg: i64,
+                         args: [Value]) -> Result<(), Abrupt>
+    let callee: Value = get_reg(s, f, callee_reg)?
+    match construct_call(s, callee, args, callee_reg)?
+        CallOutcome.Pushed => Ok(())
+        CallOutcome.Done(v) => set_reg(s, f, callee_reg, v)
+
+# Start constructing `callee`: run a builtin constructor at once, or push the
+# compiled constructor's frame, its result bound for register `ret` of the
+# frame below.
+fn construct_call<H: Host>(s: @&VmState<H>, callee: Value, args: [Value],
+                           ret: i64) -> Result<CallOutcome, Abrupt>
     match s.natives.find(callee)
         Some(native) =>
             match s.realm.function_info(callee)
@@ -934,7 +1229,8 @@ fn construct_value<H: Host>(s: @&VmState<H>, callee: Value, args: [Value]) -> Re
                     if not info.constructable
                         return Err(not_constructor(s, callee))
                 None => pass
-            return run_native(s, native, Value.from_undefined(), args)
+            let made: Value = run_native(s, native, Value.from_undefined(), args)?
+            return Ok(CallOutcome.Done(made))
         None => pass
     let info: ClosureInfo = match s.functions.resolve(callee)
         Some(found) => found
@@ -946,18 +1242,14 @@ fn construct_value<H: Host>(s: @&VmState<H>, callee: Value, args: [Value]) -> Re
     if proto_value.tag == ValueTag.Object
         proto = Some(proto_value.payload)
     let created: HeapHandle = realm_try(s, s.realm.new_object_with(proto))?
-    let this: Value = Value.from_object(created)
-    let base: i64 = s.stack.len
     let spec: CallSpec = CallSpec {
         callee: callee,
         args: args,
-        this: this,
+        this: Value.from_object(created),
         new_target: Some(callee),
-        ret: 0
+        ret: ret
     }
-    match push_call(s, spec)?
-        CallOutcome.Done(v) => Ok(v)
-        CallOutcome.Pushed => run_nested(s, base)
+    push_call(s, spec)
 
 fn run_native<H: Host>(s: @&VmState<H>, native: Native, this: Value,
                        args: [Value]) -> Result<Value, Abrupt>
@@ -1129,6 +1421,10 @@ fn delete_value<H: Host>(s: @&VmState<H>, f: i64, target: Value,
             return Err(nullish_access(s, target, key, "delete"))
         return Ok(true)
     let object: HeapHandle = target.payload
+    if same_key(key, s.keys.length) and realm_try(s, s.realm.object_is_array(object))?
+        if s.stack[f].strict
+            return Err(raise(s, ErrorClass.TypeError, "Cannot delete property 'length' of an array"))
+        return Ok(false)
     if key.is_index() and realm_try(s, s.realm.object_is_array(object))?
         realm_try(s, s.realm.object_delete_element(object, key.id()))?
         return Ok(true)
@@ -1211,6 +1507,169 @@ fn spread_into<H: Host>(s: @&VmState<H>, array: HeapHandle, source: Value) -> Re
     Err(raise(s, ErrorClass.TypeError, "Spread syntax requires an iterable"))
 
 # ============================================================================
+# for-in
+# ============================================================================
+
+# ForInPrepare and ForInNext. The keys are taken once, when the loop starts;
+# each pass hands out the next one the object still has, so a property
+# deleted before its turn is skipped.
+fn enumerate_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, code_len: i64,
+                           insn: Insn) -> Result<(), Abrupt>
+    match insn.op
+        Opcode.ForInPrepare =>
+            let state: i64 = insn.a as i64
+            let object: Value = get_reg(s, f, insn.b as i64)?
+            let keys: HeapHandle = for_in_keys(s, object)?
+            set_reg(s, f, state, Value.from_object(keys))?
+            set_reg(s, f, state + 1, Value.from_number(0.0))?
+            set_reg(s, f, state + 2, object)
+        Opcode.ForInNext =>
+            let state: i64 = insn.b as i64
+            let keys: HeapHandle = object_handle(get_reg(s, f, state)?)?
+            let position: Value = get_reg(s, f, state + 1)?
+            let object: Value = get_reg(s, f, state + 2)?
+            let count: i64 = realm_try(s, s.realm.object_array_length(keys))?
+            var next: i64 = match position.as_number()
+                Some(n) => n as i64
+                None => return Err(internal("a for-in position is not a Number"))
+            while next < count
+                let key: Value = realm_try(s, s.realm.object_get_element(keys, next))?
+                next += 1
+                if still_has(s, object, key)?
+                    set_reg(s, f, state + 1, Value.from_number(next as f64))?
+                    return set_reg(s, f, insn.a as i64, key)
+            set_reg(s, f, state + 1, Value.from_number(count as f64))?
+            let target: i64 = insn.c as i64
+            if target == UNPATCHED_TARGET as i64 or target > code_len
+                return Err(internal("the jump target is outside the code"))
+            s.stack[f].pc = target
+            Ok(())
+        Opcode.ForOfPrepare =>
+            let state: i64 = insn.a as i64
+            let iterable: Value = get_reg(s, f, insn.b as i64)?
+            if not is_indexed_iterable(s, iterable)?
+                return Err(not_iterable(s, code_index, insn.aux, iterable))
+            set_reg(s, f, state, iterable)?
+            set_reg(s, f, state + 1, Value.from_number(0.0))
+        Opcode.ForOfNext =>
+            let state: i64 = insn.b as i64
+            let iterable: Value = get_reg(s, f, state)?
+            let position: Value = get_reg(s, f, state + 1)?
+            let next: i64 = match position.as_number()
+                Some(n) => n as i64
+                None => return Err(internal("a for-of position is not a Number"))
+            let length: i64 = indexed_length(s, iterable)?
+            if next >= length
+                let target: i64 = insn.c as i64
+                if target == UNPATCHED_TARGET as i64 or target > code_len
+                    return Err(internal("the jump target is outside the code"))
+                s.stack[f].pc = target
+                return Ok(())
+            var item: Value = Value.from_undefined()
+            if iterable.tag == ValueTag.String
+                item = realm_try(s, s.realm.string_unit(iterable.payload, next))?
+            else
+                item = realm_try(s, s.realm.object_get_element(iterable.payload, next))?
+            set_reg(s, f, state + 1, Value.from_number((next + 1) as f64))?
+            set_reg(s, f, insn.a as i64, item)
+        _ => Err(internal("an enumerate step was handed another opcode"))
+
+# The TypeError for-of throws for `value`: named as the source spells the
+# iterable, or by the value itself for a primitive, or by its type.
+fn not_iterable<H: Host>(s: @&VmState<H>, code_index: i64, slot: u32, value: Value) -> Abrupt
+    var message: String = string_new()
+    var spelled: bool = false
+    match s.functions.code_at(code_index)
+        Some(code) =>
+            match code.site_name(slot)
+                Some(spelling) =>
+                    message.push_str(spelling)
+                    spelled = true
+                None => pass
+        None => pass
+    if not spelled
+        if value.tag == ValueTag.Object
+            message.push_str(s.realm.type_of(value))
+        else
+            match s.realm.display_string(value)
+                Ok(text) => message.push_str(text.as_view())
+                Err(_) => message.push_str(s.realm.type_of(value))
+    message.push_str(" is not iterable")
+    raise(s, ErrorClass.TypeError, message.as_view())
+
+# True for the values for-of walks by index: a String or an array.
+fn is_indexed_iterable<H: Host>(s: @&VmState<H>, value: Value) -> Result<bool, Abrupt>
+    if value.tag == ValueTag.String
+        return Ok(true)
+    if value.tag != ValueTag.Object
+        return Ok(false)
+    realm_try(s, s.realm.object_is_array(value.payload))
+
+# How many items for-of has left to walk in a String or an array, read
+# afresh each pass so an array that grows is walked to its new end.
+fn indexed_length<H: Host>(s: @&VmState<H>, value: Value) -> Result<i64, Abrupt>
+    if value.tag == ValueTag.String
+        match s.realm.strings().text(value.payload)
+            Some(stored) => return Ok(stored.len())
+            None => return Err(internal("a string value names no string"))
+    realm_try(s, s.realm.object_array_length(value.payload))
+
+# True while `object` still has `key`; a primitive's keys never go away.
+fn still_has<H: Host>(s: @&VmState<H>, object: Value, key: Value) -> Result<bool, Abrupt>
+    if object.tag != ValueTag.Object
+        return Ok(true)
+    has_property(s, key, object)
+
+# The keys for-in visits on `value`, as an array of Strings: the enumerable
+# string keys of the object and then of each prototype, a key shadowed by
+# one nearer the object (enumerable or not) left out. A String primitive
+# visits its indices first; undefined and null visit nothing.
+fn for_in_keys<H: Host>(s: @&VmState<H>, value: Value) -> Result<HeapHandle, Abrupt>
+    let out: HeapHandle = realm_try(s, s.realm.new_array())?
+    var seen: HashMap<i64, bool> = hashmap_new<i64, bool>()
+    var count: i64 = 0
+    if value.tag == ValueTag.String
+        let indices: Vec<PropertyKey> = realm_try(s, s.realm.enumerable_keys(value))?
+        for i in 0..indices.len
+            seen.insert(key_code(indices[i]), true)
+            let name: Value = realm_try(s, s.realm.key_string(indices[i]))?
+            realm_try(s, s.realm.object_set_element(out, count, name))?
+            count += 1
+    var holder: Option<HeapHandle> = prototype_for(s, value)
+    loop
+        let h: HeapHandle = match holder
+            Some(found) => found
+            None => break
+        let keys: Vec<PropertyKey> = realm_try(s, s.realm.object_own_keys(h))?
+        for i in 0..keys.len
+            let key: PropertyKey = keys[i]
+            let code: i64 = key_code(key)
+            if seen.get(code).is_some()
+                continue
+            seen.insert(code, true)
+            if not is_enumerable(s, h, key)?
+                continue
+            let name: Value = realm_try(s, s.realm.key_string(key))?
+            realm_try(s, s.realm.object_set_element(out, count, name))?
+            count += 1
+        holder = realm_try(s, s.realm.object_prototype_of(h))?
+    Ok(out)
+
+# One number per property key, telling an index from a name with the same id.
+fn key_code(key: PropertyKey) -> i64
+    let kind: i64 = if key.is_index() then 1 else 0
+    key.id() * 2 + kind
+
+# An element is enumerable; a named property is when its attributes say so.
+fn is_enumerable<H: Host>(s: @&VmState<H>, holder: HeapHandle,
+                          key: PropertyKey) -> Result<bool, Abrupt>
+    if key.is_index()
+        return Ok(true)
+    match realm_try(s, s.realm.object_attributes(holder, key))?
+        Some(attributes) => Ok(attributes.enumerable)
+        None => Ok(false)
+
+# ============================================================================
 # Globals
 # ============================================================================
 
@@ -1264,6 +1723,20 @@ fn raise<H: Host>(s: @&VmState<H>, class: ErrorClass, message: StrView) -> Abrup
         Ok(h) => Abrupt.Throw(Value.from_object(h))
         Err(_) => out_of_memory()
 
+# The exception a RegExp literal that does not build throws.
+fn regexp_abrupt<H: Host>(s: @&VmState<H>, fault: RegexpFault) -> Abrupt
+    match fault
+        RegexpFault.Syntax(_) =>
+            raise(s, ErrorClass.SyntaxError, "Invalid regular expression")
+        RegexpFault.StackLimit =>
+            raise(s, ErrorClass.SyntaxError, "Regular expression too deeply nested")
+        RegexpFault.StepLimit =>
+            raise(s, ErrorClass.RangeError, "Regular expression too complex")
+        RegexpFault.Type =>
+            raise(s, ErrorClass.TypeError, "Not a RegExp")
+        RegexpFault.Realm(cause) =>
+            abrupt_of(s, builtin_failure(cause))
+
 fn abrupt_of<H: Host>(s: @&VmState<H>, failure: NativeFailure) -> Abrupt
     match failure
         NativeFailure.OutOfMemory => out_of_memory()
@@ -1286,6 +1759,8 @@ fn scope_abrupt<H: Host>(s: @&VmState<H>, cause: ScopeError) -> Abrupt
         ScopeError.TemporalDeadZone =>
             raise(s, ErrorClass.ReferenceError, "Cannot access a binding before initialization")
         ScopeError.AssignToConstant =>
+            raise(s, ErrorClass.TypeError, "Assignment to constant variable.")
+        ScopeError.AssignToReadOnly =>
             raise(s, ErrorClass.TypeError, "Assignment to constant variable.")
 
 fn object_handle(v: Value) -> Result<HeapHandle, Abrupt>

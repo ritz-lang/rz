@@ -40,8 +40,35 @@ pub enum EarlyErrorKind
     StrictEvalOrArgumentsAssignment # `eval = 1` in strict code
     DuplicateParameter              # `(a, a) => a`, strict `function f(a, a)`
     StrictDeleteIdentifier          # `delete x` in strict code
+    UndefinedLabel                  # `break l` / `continue l` with no enclosing `l:`
+    IllegalBreak                    # `break` outside a loop or switch
+    IllegalContinue                 # `continue` outside a loop, or to a non-loop label
+    DuplicateLabel                  # `l: l: x`, or `l:` inside another `l:`
+    StrictWith                      # `with` in strict code
     TooDeep                         # the tree outran the walk's depth cap
     TooManyErrors                   # the report reached MAX_ERRORS
+
+impl EarlyErrorKind
+    # A short phrase naming the error, as a SyntaxError's message reads.
+    pub fn message(self: EarlyErrorKind) -> StrView
+        match self
+            InvalidAssignmentTarget => "invalid assignment target"
+            InvalidUpdateTarget => "invalid update target"
+            ReturnOutsideFunction => "illegal return statement"
+            DuplicateLexicalBinding => "identifier has already been declared"
+            MissingConstInitializer => "missing initializer in const declaration"
+            StrictReservedBinding => "unexpected strict mode reserved word"
+            StrictEvalOrArgumentsBinding => "unexpected eval or arguments in strict mode"
+            StrictEvalOrArgumentsAssignment => "unexpected eval or arguments in strict mode"
+            DuplicateParameter => "duplicate parameter name not allowed in this context"
+            StrictDeleteIdentifier => "delete of an unqualified identifier in strict mode"
+            UndefinedLabel => "undefined label"
+            IllegalBreak => "illegal break statement"
+            IllegalContinue => "illegal continue statement"
+            DuplicateLabel => "label has already been declared"
+            StrictWith => "strict mode code may not include a with statement"
+            TooDeep => "program nests too deeply"
+            TooManyErrors => "too many errors"
 
 # One early error: what is wrong and the node that says where.
 pub struct EarlyError
@@ -77,13 +104,34 @@ struct Binding
     name: StrView
     kind: BindingKind
 
+# Where a declarator's value comes from: written after `=`, or given by the
+# loop when it is a for-in or for-of left side, which has no initializer.
+enum Initializer
+    Written
+    Given
+
+# A label in force, and whether it names a loop (so `continue` may use it).
+struct Label
+    name: StrView
+    is_loop: bool
+
+# What a `break` or `continue` may reach from the current node: the labels
+# in force in this function, from `label_base` up, and how many loops and
+# switches enclose it. A function body starts with none of them.
+struct JumpScope
+    label_base: i64
+    loops: i64
+    breakables: i64             # loops and switches
+
 # The walk's state: the mode, the open scopes as start offsets into one flat
-# binding list, and the report so far.
+# binding list, the labels and jump targets in force, and the report so far.
 struct Validator
     strict: bool
     function_depth: i64
     bindings: Vec<Binding>
     scope_starts: Vec<i64>
+    labels: Vec<Label>
+    jumps: JumpScope
     errors: Vec<EarlyError>
     stopped: bool
 
@@ -99,6 +147,8 @@ pub fn validate(ast: @Ast, root: NodeId, strictness: Strictness) -> Vec<EarlyErr
         function_depth: 0,
         bindings: vec_new<Binding>(),
         scope_starts: vec_new<i64>(),
+        labels: vec_new<Label>(),
+        jumps: JumpScope { label_base: 0, loops: 0, breakables: 0 },
         errors: vec_new<EarlyError>(),
         stopped: false
     }
@@ -187,7 +237,8 @@ impl Validator
             Function(kind, name, params, body) =>
                 self.walk_function(ast, id, kind, name, params, body, depth)
             VariableDeclaration(_, _) => self.walk_declaration(ast, id, depth)
-            VariableDeclarator(_, _) => self.walk_declarator(ast, VarKind.Var, id, depth)
+            VariableDeclarator(_, _) =>
+                self.walk_declarator(ast, VarKind.Var, id, Initializer.Written, depth)
             Assignment(_, target, value) =>
                 self.check_target(ast, target, EarlyErrorKind.InvalidAssignmentTarget)
                 self.walk(ast, target, depth + 1)
@@ -221,8 +272,29 @@ impl Validator
                 match update_part
                     Some(update) => self.walk(ast, update, depth + 1)
                     None => pass
-                self.walk(ast, body, depth + 1)
+                self.walk_loop_body(ast, body, depth)
                 self.close_scope()
+            ForIn(left, right, body) => self.walk_for_each(ast, left, right, body, depth)
+            ForOf(left, right, body) => self.walk_for_each(ast, left, right, body, depth)
+            While(test, body) =>
+                self.walk(ast, test, depth + 1)
+                self.walk_loop_body(ast, body, depth)
+            DoWhile(body, test) =>
+                self.walk_loop_body(ast, body, depth)
+                self.walk(ast, test, depth + 1)
+            Switch(_, _) =>
+                self.open_scope()
+                self.jumps.breakables += 1
+                self.walk_children(ast, id, depth)
+                self.jumps.breakables -= 1
+                self.close_scope()
+            Labeled(label, body) => self.walk_labelled(ast, id, label, body, depth)
+            Break(label) => self.check_break(label, id)
+            Continue(label) => self.check_continue(label, id)
+            With(_, _) =>
+                if self.strict
+                    self.fail(EarlyErrorKind.StrictWith, id)
+                self.walk_children(ast, id, depth)
             Binary(_, _, _) => self.walk_children(ast, id, depth)
             Call(_, _) => self.walk_children(ast, id, depth)
             Member(_, _) => self.walk_children(ast, id, depth)
@@ -234,10 +306,15 @@ impl Validator
             Conditional(_, _, _) => self.walk_children(ast, id, depth)
             ExpressionStatement(_) => self.walk_children(ast, id, depth)
             If(_, _, _) => self.walk_children(ast, id, depth)
-            While(_, _) => self.walk_children(ast, id, depth)
-            DoWhile(_, _) => self.walk_children(ast, id, depth)
             Throw(_) => self.walk_children(ast, id, depth)
             Try(_, _, _) => self.walk_children(ast, id, depth)
+            New(_, _) => self.walk_children(ast, id, depth)
+            Sequence(_) => self.walk_children(ast, id, depth)
+            TemplateLiteral(_) => self.walk_children(ast, id, depth)
+            SwitchCase(_, _) => self.walk_children(ast, id, depth)
+            RegExpLiteral(_, _) => pass
+            Elision => pass
+            Debugger => pass
             NumberLiteral(_) => pass
             BigIntLiteral(_) => pass
             StringLiteral(_) => pass
@@ -247,6 +324,84 @@ impl Validator
             Identifier(_) => pass
             This => pass
             EmptyStatement => pass
+
+    # A loop's body, where `break` and `continue` have a loop to reach.
+    fn walk_loop_body(self: @&Validator, ast: @Ast, body: NodeId, depth: i64)
+        self.jumps.loops += 1
+        self.jumps.breakables += 1
+        self.walk(ast, body, depth + 1)
+        self.jumps.loops -= 1
+        self.jumps.breakables -= 1
+
+    # `for (left in/of right) body`. A declaration binds in the loop's scope;
+    # any other left side must be an assignment target.
+    fn walk_for_each(self: @&Validator, ast: @Ast, left: NodeId, right: NodeId,
+                     body: NodeId, depth: i64)
+        self.open_scope()
+        match ast.node(left)
+            Some(node) =>
+                match node
+                    VariableDeclaration(kind, run) =>
+                        for at in 0..run.count
+                            match ast.child(left, at)
+                                Some(decl_id) =>
+                                    self.walk_declarator(ast, kind, decl_id, Initializer.Given, depth)
+                                None => pass
+                    _ =>
+                        self.check_target(ast, left, EarlyErrorKind.InvalidAssignmentTarget)
+                        self.walk(ast, left, depth + 1)
+            None => pass
+        self.walk(ast, right, depth + 1)
+        self.walk_loop_body(ast, body, depth)
+        self.close_scope()
+
+    # `label: body`. The label may not repeat one already in force, and it
+    # names a loop when `body`, past any further labels, is one.
+    fn walk_labelled(self: @&Validator, ast: @Ast, id: NodeId, label: StrView,
+                     body: NodeId, depth: i64)
+        match self.find_label(label)
+            Some(_) => self.fail(EarlyErrorKind.DuplicateLabel, id)
+            None => pass
+        let entry: Label = Label { name: label, is_loop: labels_a_loop(ast, body) }
+        if not self.labels.push(entry)
+            self.stopped = true
+            return
+        self.walk(ast, body, depth + 1)
+        self.labels.pop()
+
+    # The label named `name` in force in this function, innermost first.
+    fn find_label(self: @Validator, name: StrView) -> Option<Label>
+        var at: i64 = self.labels.len - 1
+        while at >= self.jumps.label_base
+            let entry: Label = self.labels.get(at)
+            if entry.name.eq(name)
+                return Some(entry)
+            at -= 1
+        None
+
+    # `break` needs an enclosing loop or switch, `break label` that label.
+    fn check_break(self: @&Validator, label: Option<StrView>, id: NodeId)
+        match label
+            Some(name) =>
+                if self.find_label(name).is_none()
+                    self.fail(EarlyErrorKind.UndefinedLabel, id)
+            None =>
+                if self.jumps.breakables == 0
+                    self.fail(EarlyErrorKind.IllegalBreak, id)
+
+    # `continue` needs an enclosing loop, `continue label` a label on a loop.
+    fn check_continue(self: @&Validator, label: Option<StrView>, id: NodeId)
+        match label
+            Some(name) =>
+                match self.find_label(name)
+                    Some(entry) =>
+                        if not entry.is_loop
+                            self.fail(EarlyErrorKind.IllegalContinue, id)
+                    None =>
+                        self.fail(EarlyErrorKind.UndefinedLabel, id)
+            None =>
+                if self.jumps.loops == 0
+                    self.fail(EarlyErrorKind.IllegalContinue, id)
 
     # The statements of a program or block, as one scope of their own.
     fn walk_program(self: @&Validator, ast: @Ast, id: NodeId, run: ChildRun, depth: i64)
@@ -283,8 +438,11 @@ impl Validator
             None => pass
         self.open_scope()
         self.function_depth += 1
+        let outer_jumps: JumpScope = self.jumps
+        self.jumps = JumpScope { label_base: self.labels.len, loops: 0, breakables: 0 }
         self.walk_parameters(ast, id, kind, params)
         self.walk_function_body(ast, body, depth)
+        self.jumps = outer_jumps
         self.function_depth -= 1
         self.close_scope()
 
@@ -334,18 +492,20 @@ impl Validator
             VariableDeclaration(kind, run) =>
                 for at in 0..run.count
                     match ast.child(id, at)
-                        Some(decl_id) => self.walk_declarator(ast, kind, decl_id, depth)
+                        Some(decl_id) =>
+                            self.walk_declarator(ast, kind, decl_id, Initializer.Written, depth)
                         None => pass
             _ => self.walk_children(ast, id, depth)
 
     # One declarator: check `const`, bind the target, then walk the value.
-    fn walk_declarator(self: @&Validator, ast: @Ast, kind: VarKind, decl_id: NodeId, depth: i64)
+    fn walk_declarator(self: @&Validator, ast: @Ast, kind: VarKind, decl_id: NodeId,
+                       initializer: Initializer, depth: i64)
         let node: Node = match ast.node(decl_id)
             Some(found) => found
             None => return
         match node
             VariableDeclarator(target, init) =>
-                if missing_const_value(kind, init)
+                if initializer == Initializer.Written and missing_const_value(kind, init)
                     self.fail(EarlyErrorKind.MissingConstInitializer, decl_id)
                 match binding_name(ast, target)
                     Some(name) => self.declare(name, var_binding_kind(kind), target)
@@ -404,6 +564,20 @@ impl Validator
                     Throw(_) => self.fail(kind, target)
                     Try(_, _, _) => self.fail(kind, target)
                     Catch(_, _) => self.fail(kind, target)
+                    New(_, _) => self.fail(kind, target)
+                    Sequence(_) => self.fail(kind, target)
+                    RegExpLiteral(_, _) => self.fail(kind, target)
+                    TemplateLiteral(_) => self.fail(kind, target)
+                    Elision => self.fail(kind, target)
+                    Switch(_, _) => self.fail(kind, target)
+                    SwitchCase(_, _) => self.fail(kind, target)
+                    Break(_) => self.fail(kind, target)
+                    Continue(_) => self.fail(kind, target)
+                    Labeled(_, _) => self.fail(kind, target)
+                    ForIn(_, _, _) => self.fail(kind, target)
+                    ForOf(_, _, _) => self.fail(kind, target)
+                    With(_, _) => self.fail(kind, target)
+                    Debugger => self.fail(kind, target)
             None => pass
 
     # `delete x` is refused in strict code; `delete obj.p` and `delete a[i]`
@@ -414,6 +588,22 @@ impl Validator
                 if self.strict and is_identifier(ast, operand)
                     self.fail(EarlyErrorKind.StrictDeleteIdentifier, operand)
             Negate | Plus | Not | BitNot | Typeof | Void => pass
+
+# True when `body`, past any labels on it, is a loop.
+fn labels_a_loop(ast: @Ast, body: NodeId) -> bool
+    var at: NodeId = body
+    loop
+        match ast.node(at)
+            Some(node) =>
+                match node
+                    Labeled(_, inner) => at = inner
+                    While(_, _) => return true
+                    DoWhile(_, _) => return true
+                    For(_, _, _, _) => return true
+                    ForIn(_, _, _) => return true
+                    ForOf(_, _, _) => return true
+                    _ => return false
+            None => return false
 
 # The name `id` binds, or None when it is not an identifier node.
 fn binding_name(ast: @Ast, id: NodeId) -> Option<StrView>

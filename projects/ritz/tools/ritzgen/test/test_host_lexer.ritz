@@ -1,0 +1,195 @@
+# ritzgen for a grammar whose host lexes every token (`%lexer`), the values
+# of `x*` and `x+` collected into a Vec, and token ids for a pulled grammar
+# with more tokens than fit above ritz1's range.
+import ritzlib.fs { read_file }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import grammar { Grammar, parse_grammar }
+import gen_common { GenError, extension_error, grammar_id, rename_token_type }
+import gen_mode_parser { generate_mode_parser }
+import gen_tokens { generate_tokens }
+
+const HOST: StrView = "test/support/host_lexer.grammar"
+
+# Pulled-grammar tokens past this many need an id below MODE_TOKEN_BASE.
+const IDS_ABOVE_RITZ1: i64 = 32
+
+[[test_helper]]
+fn host_grammar_parser() -> String
+    match read_file(HOST)
+        Ok(text) =>
+            let g: Grammar = parse_grammar(text.as_view())
+            generate_mode_parser(@g)
+        Err(_) =>
+            assert false, "read the host-lexer grammar"
+            string_new()
+
+[[test]]
+fn test_host_lexer_directive_names_both_modules() -> i32
+    match read_file(HOST)
+        Ok(text) =>
+            let g: Grammar = parse_grammar(text.as_view())
+            match g.lexer
+                Some(host) =>
+                    assert host.type_module.eq("lib.lex"), "the module declaring Lexer"
+                    assert host.hook_module.eq("host_lex"), "the module with the hooks"
+                None =>
+                    assert false, "%lexer is read"
+            assert g.pulls_tokens(), "a host lexer is pulled from"
+            assert g.has_syntax_errors(), "its errors are SyntaxErrors"
+        Err(_) =>
+            assert false, "read the host-lexer grammar"
+    0
+
+[[test]]
+fn test_host_lexer_parser_imports_the_host_and_no_scanner() -> i32
+    let code: String = host_grammar_parser()
+    assert code.contains("import lib.lex { Lexer }\n"), "Lexer from the type module"
+    assert code.contains("import host_lex { lexer_next, rescan_regex }\n"), "the hooks"
+    assert not code.contains("lexer_scan_gen"), "no generated scanner"
+    assert not code.contains("lexer_skip_trivia"), "the host skips its own trivia"
+    assert not code.contains("p_push_mode"), "and owns its own modes"
+    assert code.contains("pub fn parser_init(p: *Parser, lex: *Lexer)\n"), "a lean init"
+    assert not code.contains("p.arena"), "without ritz1's arena"
+    assert not code.contains("import ritzlib.memory"), "or its allocator"
+    0
+
+[[test]]
+fn test_host_lexer_error_is_a_token_reported_only_when_reached() -> i32
+    let code: String = host_grammar_parser()
+    assert code.contains("            match lexer_next(p.lex)\n"), "the host's whole tokens"
+    assert code.contains("                    p.lex_error = Some(e)\n"), "the error is kept"
+    assert code.contains("                    bad.kind = TOK_ERROR\n"), "as an error token"
+    assert code.contains("        if last_kind == TOK_EOF or last_kind == TOK_ERROR\n"), "repeats"
+    assert code.contains("    p.lex_error = None\n"), "a re-scan drops a lookahead's error"
+    assert code.contains("        if at.kind == TOK_ERROR\n"), "parse reports it where it stopped"
+    assert code.contains("                Some(e) => return Err(e)\n"), "as the host's error"
+    0
+
+[[test]]
+fn test_host_lexer_token_is_public() -> i32
+    match read_file(HOST)
+        Ok(text) =>
+            let g: Grammar = parse_grammar(text.as_view())
+            match generate_tokens(@g)
+                Ok(code) =>
+                    assert code.contains("\npub struct Token\n"), "the host builds Tokens"
+                Err(_) =>
+                    assert false, "the host-lexer grammar's tokens generate"
+        Err(_) =>
+            assert false, "read the host-lexer grammar"
+    0
+
+[[test]]
+fn test_token_type_renames_the_token_struct_as_a_whole_word() -> i32
+    let g: Grammar = parse_grammar("%tokens\nA = \"a\"\n%token_type JsToken\n%grammar\ntop : A ;\n")
+    match g.token_type
+        Some(name) =>
+            assert name.eq("JsToken"), "the directive's name"
+        None =>
+            assert false, "%token_type is read"
+    var code: String = string_new()
+    code.push_str("pub struct Token\nfn token_new() -> Token\n")
+    code.push_str("    Unexpected(Token)\n    TokenKind MyToken p_current_token\n")
+    let renamed: String = rename_token_type(code, @g)
+    var want: String = string_new()
+    want.push_str("pub struct JsToken\nfn token_new() -> JsToken\n")
+    want.push_str("    Unexpected(JsToken)\n    TokenKind MyToken p_current_token\n")
+    assert renamed.as_view().eq(want.as_view()), "only the whole word Token"
+    0
+
+[[test]]
+fn test_without_token_type_the_output_is_unchanged() -> i32
+    let g: Grammar = parse_grammar("%tokens\nA = \"a\"\n%grammar\ntop : A ;\n")
+    var code: String = string_new()
+    code.push_str("struct Token\n")
+    let same: String = rename_token_type(code, @g)
+    assert same.as_view().eq("struct Token\n"), "ritz1's Token keeps its name"
+    0
+
+[[test]]
+fn test_host_lexer_refuses_lexer_modes() -> i32
+    var text: String = string_new()
+    text.push_str("%tokens\nA = \"a\"\n%mode M\nB = \"b\"\n")
+    text.push_str("%lexer lib.lex host\n%grammar\ntop : A ;\n")
+    let g: Grammar = parse_grammar(text.as_view())
+    match extension_error(@g)
+        Some(e) =>
+            match e
+                HostLexerModes => pass
+                _ =>
+                    assert false, "the host-lexer refusal"
+        None =>
+            assert false, "%mode beside %lexer is refused"
+    0
+
+[[test]]
+fn test_star_value_is_collected_into_a_vec() -> i32
+    let code: String = host_grammar_parser()
+    assert code.contains("    var result_1: Vec<i32> = vec_new<i32>()\n"), "program's list*"
+    assert code.contains("        let result_1_item: i32 = parse_list(p)\n"), "one item a turn"
+    assert code.contains("        if p.error != 0 or result_1_item == 0\n"), "until none"
+    assert code.contains("            p.pos = result_1_at\n"), "a failed item is rewound"
+    assert code.contains("        result_1.push(result_1_item)\n"), "kept in order"
+    assert code.contains("return count_lists(@result_1)"), "the action reads the Vec"
+    0
+
+[[test]]
+fn test_plus_value_requires_its_first_item() -> i32
+    let code: String = host_grammar_parser()
+    assert code.contains("    let result_a2_1_first: i32 = parse_item(p)\n"), "one is required"
+    assert code.contains("        result_a2_1.push(result_a2_1_first)\n"), "and comes first"
+    assert code.contains("        let result_a2_1_item: i32 = parse_item(p)\n"), "then the rest"
+    0
+
+# The id `name` takes in `g`; fails the calling test when it has none.
+[[test_helper]]
+fn id_of(g: @Grammar, name: StrView) -> i32
+    match grammar_id(g, name)
+        Some(id) => id
+        None =>
+            assert false, "the token has an id"
+            -1
+
+# A pulled grammar declaring `count` tokens ritz1 does not name.
+fn many_tokens(count: i64) -> String
+    var text: String = string_new()
+    text.push_str("%tokens\n")
+    for i in 0..count
+        text.push_str("T")
+        text.push_i64(i)
+        text.push_str(" = \"t")
+        text.push_i64(i)
+        text.push_str("\"\n")
+    text.push_str("%lexer lib.lex host\n%grammar\ntop : T0 ;\n")
+    text
+
+[[test]]
+fn test_pulled_tokens_past_ritz1s_range_take_its_unused_ids() -> i32
+    let text: String = many_tokens(IDS_ABOVE_RITZ1 + 2)
+    let g: Grammar = parse_grammar(text.as_view())
+    assert id_of(@g, "T0") == 160, "the first new id"
+    assert id_of(@g, "T31") == 191, "the last above ritz1's range"
+    assert id_of(@g, "T32") == 6, "then the first id ritz1 leaves unused"
+    assert id_of(@g, "T33") == 7, "and the next"
+    match generate_tokens(@g)
+        Ok(code) =>
+            assert code.contains("const TOK_T32: i32 = 6\n"), "emitted"
+        Err(_) =>
+            assert false, "34 tokens fit the FIRST sets"
+    0
+
+[[test]]
+fn test_pulled_tokens_past_every_free_id_are_refused() -> i32
+    let text: String = many_tokens(200)
+    let g: Grammar = parse_grammar(text.as_view())
+    match generate_tokens(@g)
+        Ok(_) =>
+            assert false, "200 new tokens cannot fit 192 ids"
+        Err(e) =>
+            match e
+                TooManyTokens(_) => pass
+                _ =>
+                    assert false, "refused as too many tokens"
+    0

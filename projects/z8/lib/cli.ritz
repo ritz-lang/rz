@@ -14,16 +14,15 @@ import ritzlib.span { Span }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
+import lib.api { Engine, Goal, config_default, engine_new }
+import lib.fault { EvalError }
 import lib.gc { GcMode }
+import lib.parse { ParsedScript, parse_script }
 import lib.stdio_host { StdioHost }
-import lib.vm { DEFAULT_MAX_DEPTH, DEFAULT_MAX_HEAP_BYTES, vm_new }
 import lib.z8 { version_line }
 
 # The one-line usage a usage error repeats on stderr.
 pub const USAGE: StrView = "Usage: z8 [--help | --version] [--gc-stress] FILE.js\n"
-
-# What running a script reports until the VM can execute bytecode.
-pub const ENGINE_NOT_IMPLEMENTED: StrView = "z8: engine not implemented\n"
 
 # The process exit statuses, as sage numbers them: success, a script that
 # could not run, and a usage mistake; then z8's own, a heap that leaked
@@ -61,9 +60,9 @@ pub enum ScriptError
 # A leading `--gc-stress` selects GcMode.Stress for the script after it.
 # NoScript when there is no command, UnknownOption for a first argument that
 # starts with '-', and MissingModuleFile when `--module` has no file.
-pub fn parse(args: Span<StrView>) -> Result<Command, CliError>
+pub fn parse_args(args: Span<StrView>) -> Result<Command, CliError>
     if args.len > 0 and args.get(0).eq("--gc-stress")
-        return parse_script(args.from(1), GcMode.Stress)
+        return script_command(args.from(1), GcMode.Stress)
     if args.len == 0
         return Err(CliError.NoScript)
     let first: StrView = args.get(0)
@@ -71,10 +70,10 @@ pub fn parse(args: Span<StrView>) -> Result<Command, CliError>
         return Ok(Command.Help)
     if first.eq("--version") or first.eq("-V")
         return Ok(Command.Version)
-    parse_script(args, GcMode.OnDemand)
+    script_command(args, GcMode.OnDemand)
 
 # The script command `args` names, run with `gc`.
-fn parse_script(args: Span<StrView>, gc: GcMode) -> Result<Command, CliError>
+fn script_command(args: Span<StrView>, gc: GcMode) -> Result<Command, CliError>
     if args.len == 0
         return Err(CliError.NoScript)
     let first: StrView = args.get(0)
@@ -119,18 +118,44 @@ fn report_script_error(e: ScriptError)
         Unreadable(got) =>
             eprint("z8: cannot read '{got}'\n")
 
-fn run_script(script: Script) -> i32
-    match load_script(script.path)
-        Ok(_) =>
-            match vm_new(StdioHost {}, DEFAULT_MAX_DEPTH, DEFAULT_MAX_HEAP_BYTES)
-                Ok(_) =>
-                    eprints(ENGINE_NOT_IMPLEMENTED)
-                    EXIT_SCRIPT
-                Err(e) =>
-                    eprint("z8: {e.to_string().as_view()}\n")
-                    EXIT_SCRIPT
+# Report why the script stopped: a SyntaxError as `SyntaxError: why`, an
+# uncaught throw as the thrown value, anything else as z8's own failure.
+fn report_eval_error(engine: @&Engine<StdioHost>, e: EvalError)
+    match e
+        Throw(value) =>
+            let text: String = engine.describe_thrown(value)
+            eprint("{text.as_view()}\n")
+        Syntax(early) =>
+            eprint("SyntaxError: {early.kind().message()}\n")
+        Compile(cause) =>
+            let text: String = cause.describe()
+            eprint("z8: {text.as_view()}\n")
+        Fault(fault) =>
+            let text: String = fault.to_string()
+            eprint("z8: {text.as_view()}\n")
+
+# Load, parse and run `script` with `goal`; its exit status.
+fn run_script(script: Script, goal: Goal) -> i32
+    let source: String = match load_script(script.path)
+        Ok(text) => text
         Err(e) =>
             report_script_error(e)
+            return EXIT_SCRIPT
+    let parsed: ParsedScript = match parse_script(source.as_view())
+        Ok(tree) => tree
+        Err(e) =>
+            let column: i64 = e.column + 1
+            eprint("SyntaxError: {e.message} ({script.path}:{e.line}:{column})\n")
+            return EXIT_SCRIPT
+    var engine: Engine<StdioHost> = match engine_new(StdioHost {}, config_default().with_goal(goal))
+        Ok(built) => built
+        Err(_) =>
+            eprint("z8: the engine could not start\n")
+            return EXIT_SCRIPT
+    match engine.run_script(@parsed.ast, parsed.root)
+        Ok(_) => EXIT_OK
+        Err(e) =>
+            report_eval_error(@&engine, e)
             EXIT_SCRIPT
 
 fn report_usage_error(e: CliError)
@@ -146,7 +171,7 @@ fn report_usage_error(e: CliError)
 
 # Print the command's output and return z8's exit status.
 pub fn run(args: Span<StrView>) -> i32
-    match parse(args)
+    match parse_args(args)
         Ok(cmd) =>
             match cmd
                 Command.Help =>
@@ -156,9 +181,9 @@ pub fn run(args: Span<StrView>) -> i32
                     print("{version_line().as_view()}\n")
                     EXIT_OK
                 Command.RunFile(script) =>
-                    run_script(script)
+                    run_script(script, Goal.Script)
                 Command.RunModule(script) =>
-                    run_script(script)
+                    run_script(script, Goal.Module)
         Err(e) =>
             report_usage_error(e)
             EXIT_USAGE

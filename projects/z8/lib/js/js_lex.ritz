@@ -1,0 +1,171 @@
+# js_lex: z8's lexer (lib/lex.ritz) as the host lexer of the parser ritzgen
+# generates from grammars/z8.grammar (`%lexer lib.lex js_lex`). It gives
+# each lexed token the generated parser's id and shape, and runs the
+# lexer's re-scans where the grammar asks for a regex or a template chunk.
+#
+# A token's `col` is the lexer's 0-based byte column; `start` is its byte
+# offset, where a re-scan reads from. The generated parser holds the lexer
+# as a `*Lexer` and calls these hooks with it.
+
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import lib.lex { LexError, Lexer }
+import lib.token { TokenKind }
+import tokens_gen
+import lex_token { TokenAt, rescan_regex_at, rescan_template_at }
+
+# The generated parser's id for a z8 token kind.
+fn token_id(kind: TokenKind) -> i32
+    match kind
+        Eof => TOK_EOF
+        Identifier => TOK_IDENT
+        PrivateIdentifier => TOK_PRIVATE_NAME
+        Number => TOK_NUMBER
+        BigInt => TOK_BIGINT
+        String => TOK_STRING
+        Regex => TOK_REGEX
+        NoSubstitutionTemplate => TOK_TEMPLATE
+        TemplateHead => TOK_TEMPLATE_HEAD
+        TemplateMiddle => TOK_TEMPLATE_MIDDLE
+        TemplateTail => TOK_TEMPLATE_TAIL
+        LBrace => TOK_LBRACE
+        RBrace => TOK_RBRACE
+        LParen => TOK_LPAREN
+        RParen => TOK_RPAREN
+        LBracket => TOK_LBRACKET
+        RBracket => TOK_RBRACKET
+        Dot => TOK_DOT
+        Ellipsis => TOK_ELLIPSIS
+        Semicolon => TOK_SEMICOLON
+        Comma => TOK_COMMA
+        Colon => TOK_COLON
+        Question => TOK_QUESTION
+        QuestionDot => TOK_QUESTION_DOT
+        Arrow => TOK_FAT_ARROW
+        Assign => TOK_ASSIGN
+        AssignAdd => TOK_PLUS_EQ
+        AssignSub => TOK_MINUS_EQ
+        AssignMul => TOK_STAR_EQ
+        AssignDiv => TOK_SLASH_EQ
+        AssignMod => TOK_PERCENT_EQ
+        AssignExp => TOK_STARSTAR_EQ
+        AssignShl => TOK_SHL_EQ
+        AssignShr => TOK_SHR_EQ
+        AssignShrUnsigned => TOK_USHR_EQ
+        AssignBitAnd => TOK_AMP_EQ
+        AssignBitOr => TOK_PIPE_EQ
+        AssignBitXor => TOK_CARET_EQ
+        AssignLogicalAnd => TOK_ANDAND_EQ
+        AssignLogicalOr => TOK_OROR_EQ
+        AssignNullish => TOK_NULLISH_EQ
+        Inc => TOK_PLUSPLUS
+        Dec => TOK_MINUSMINUS
+        LogicalOr => TOK_OROR
+        LogicalAnd => TOK_ANDAND
+        Nullish => TOK_NULLISH
+        BitOr => TOK_PIPE
+        BitXor => TOK_CARET
+        BitAnd => TOK_AMP
+        Equal => TOK_EQ
+        NotEqual => TOK_NE
+        StrictEqual => TOK_EQ_STRICT
+        StrictNotEqual => TOK_NE_STRICT
+        Less => TOK_LT
+        LessEqual => TOK_LE
+        Greater => TOK_GT
+        GreaterEqual => TOK_GE
+        ShiftLeft => TOK_SHL
+        ShiftRight => TOK_SHR
+        ShiftRightUnsigned => TOK_USHR
+        Add => TOK_PLUS
+        Sub => TOK_MINUS
+        Mul => TOK_STAR
+        Slash => TOK_SLASH
+        Mod => TOK_PERCENT
+        Exp => TOK_STARSTAR
+        Not => TOK_BANG
+        BitNot => TOK_TILDE
+        Break => TOK_BREAK
+        Case => TOK_CASE
+        Catch => TOK_CATCH
+        Class => TOK_CLASS
+        Const => TOK_CONST
+        Continue => TOK_CONTINUE
+        Debugger => TOK_DEBUGGER
+        Default => TOK_DEFAULT
+        Delete => TOK_DELETE
+        Do => TOK_DO
+        Else => TOK_ELSE
+        Enum => TOK_ENUM
+        Export => TOK_EXPORT
+        Extends => TOK_EXTENDS
+        False => TOK_FALSE
+        Finally => TOK_FINALLY
+        For => TOK_FOR
+        Function => TOK_FUNCTION
+        If => TOK_IF
+        Import => TOK_IMPORT
+        In => TOK_IN
+        Instanceof => TOK_INSTANCEOF
+        New => TOK_NEW
+        Null => TOK_NULL
+        Return => TOK_RETURN
+        Super => TOK_SUPER
+        Switch => TOK_SWITCH
+        This => TOK_THIS
+        Throw => TOK_THROW
+        True => TOK_TRUE
+        Try => TOK_TRY
+        Typeof => TOK_TYPEOF
+        Var => TOK_VAR
+        Void => TOK_VOID
+        While => TOK_WHILE
+        With => TOK_WITH
+
+# A parser token of kind `id` over `text`.
+fn parser_token(id: i32, text: StrView, start: i64, line: i64, column: i64,
+                newline_before: bool) -> JsToken
+    var t: JsToken = token_new(id, text, line, column)
+    t.start = start
+    t.newline_before = newline_before
+    t
+
+# A lexing failure as the parse's SyntaxError, at the text it covers.
+fn lex_failure(lex: *Lexer, e: LexError) -> SyntaxError
+    let text: StrView = lex.source.slice(e.start, e.end)
+    let at: JsToken = parser_token(TOK_ERROR, text, e.start, e.line, e.column, false)
+    SyntaxError.BadToken(at, e.message())
+
+# The next token, or the SyntaxError that says why the source is not lexable.
+pub fn lexer_next(lex: *Lexer) -> Result<JsToken, SyntaxError>
+    match lex.next()
+        Ok(t) =>
+            Ok(parser_token(token_id(t.kind), t.text, t.start, t.line, t.column, t.newline_before))
+        Err(e) => Err(lex_failure(lex, e))
+
+# Where the parser's token `t` of lexer kind `kind` starts.
+fn token_at(t: JsToken, kind: TokenKind) -> TokenAt
+    TokenAt {
+        kind: kind,
+        text: t.text,
+        start: t.start,
+        line: t.line as i64,
+        column: t.col as i64,
+        newline_before: t.newline_before
+    }
+
+# `/` or `/=` read again as a regular-expression literal.
+pub fn rescan_regex(lex: *Lexer, t: JsToken) -> Result<JsToken, SyntaxError>
+    let kind: TokenKind = if t.kind == TOK_SLASH_EQ then TokenKind.AssignDiv else TokenKind.Slash
+    match rescan_regex_at(lex, token_at(t, kind))
+        Ok(again) => Ok(parser_token(TOK_REGEX, again.text, again.start, again.line, again.column,
+                                     again.newline_before))
+        Err(e) => Err(lex_failure(lex, e))
+
+# `}` read again as the template chunk that continues a substitution.
+pub fn rescan_template(lex: *Lexer, t: JsToken) -> Result<JsToken, SyntaxError>
+    match rescan_template_at(lex, token_at(t, TokenKind.RBrace))
+        Ok(again) => Ok(parser_token(token_id(again.kind), again.text, again.start, again.line,
+                                     again.column, again.newline_before))
+        Err(e) => Err(lex_failure(lex, e))

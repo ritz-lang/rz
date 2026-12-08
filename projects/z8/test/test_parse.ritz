@@ -1,0 +1,296 @@
+# test_parse: JavaScript source to the AST, through the parser ritzgen
+# generates from grammars/z8.grammar. Each case states the tree it expects as
+# an S-expression (test/support/ast_print.ritz) of the whole program.
+
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.js.ast { ParseError }
+import lib.parse { ParsedScript, parse_script }
+import test.support.ast_print { sexpr }
+
+# Parentheses enough to nest past the grammar's `%depth`: each is at least one rule.
+const TOO_DEEP_PARENS: i64 = 20_000
+
+# The program `source` parses to, as an S-expression.
+[[test_helper]]
+fn tree(source: StrView) -> String
+    match parse_script(source)
+        Ok(script) => sexpr(@script.ast, script.root)
+        Err(e) =>
+            print("unexpected SyntaxError at {e.line}:{e.column}: {e.message}\n")
+            assert false, "the source parses"
+            string_new()
+
+# The SyntaxError `source` fails with.
+[[test_helper]]
+fn refusal(source: StrView) -> ParseError
+    match parse_script(source)
+        Ok(_) =>
+            assert false, "the source is refused"
+            ParseError { message: "", start: 0, end: 0, line: 0, column: 0 }
+        Err(e) => e
+
+[[test_helper]]
+fn expect_tree(source: StrView, want: StrView)
+    let got: String = tree(source)
+    if not got.as_view().eq(want)
+        print("source: {source}\n  want: {want}\n   got: {got.as_view()}\n")
+    assert got.as_view().eq(want), "the tree"
+
+# ----------------------------------------------------------------------------
+# Programs and automatic semicolons
+# ----------------------------------------------------------------------------
+
+[[test]]
+fn test_parse_reads_an_empty_program() -> i32
+    let got: String = tree("")
+    assert got.as_view().eq("program"), "no statements"
+    expect_tree("  // only a comment\n", "program")
+    0
+
+[[test]]
+fn test_parse_inserts_a_semicolon_at_a_line_break() -> i32
+    expect_tree("a\nb", "(program (expr a) (expr b))")
+    expect_tree("a;b;", "(program (expr a) (expr b))")
+    expect_tree("{ a }", "(program (block (expr a)))")
+    0
+
+[[test]]
+fn test_parse_refuses_two_expressions_on_one_line() -> i32
+    let e: ParseError = refusal("a b")
+    assert e.message.eq("unexpected token"), "no semicolon to insert"
+    assert e.line == 1, "on line 1"
+    assert e.column == 2, "at b"
+    0
+
+[[test]]
+fn test_parse_breaks_a_restricted_production_at_a_line_break() -> i32
+    expect_tree("function f() { return\nx }",
+                "(program (function f (block return (expr x))))")
+    expect_tree("a\n++b", "(program (expr a) (expr (++x b)))")
+    expect_tree("a++", "(program (expr (x++ a)))")
+    expect_tree("throw x", "(program (throw x))")
+    let e: ParseError = refusal("throw\nx")
+    assert e.line == 1, "throw needs its value on its own line"
+    0
+
+# ----------------------------------------------------------------------------
+# Expressions
+# ----------------------------------------------------------------------------
+
+[[test]]
+fn test_parse_binds_operators_by_precedence() -> i32
+    expect_tree("1 + 2 * 3", "(program (expr (+ 1 (* 2 3))))")
+    expect_tree("a || b && c | d ^ e & f == g < h << i + j * k",
+                "(program (expr (|| a (&& b (| c (^ d (& e (== f (< g (<< h (+ i (* j k))))))))))))")
+    0
+
+[[test]]
+fn test_parse_associates_left_except_exponent_and_assignment() -> i32
+    expect_tree("a - b - c", "(program (expr (- (- a b) c)))")
+    expect_tree("a ** b ** c", "(program (expr (** a (** b c))))")
+    expect_tree("a = b += c", "(program (expr (= a (+= b c))))")
+    expect_tree("a ? b : c ? d : e", "(program (expr (? a b (? c d e))))")
+    0
+
+[[test]]
+fn test_parse_reads_unary_and_update_operators() -> i32
+    expect_tree("typeof -a", "(program (expr (typeof (neg a))))")
+    expect_tree("delete a.b, void 0, !~+x",
+                "(program (expr (, (delete (.b a)) (void 0) (! (~ (pos x))))))")
+    expect_tree("--a", "(program (expr (--x a)))")
+    0
+
+[[test]]
+fn test_parse_reads_member_call_and_new_chains() -> i32
+    expect_tree("a.b[c](d).e", "(program (expr (.e (call ([] (.b a) c) d))))")
+    expect_tree("new a.b(1).c", "(program (expr (.c (new (.b a) 1))))")
+    expect_tree("new X", "(program (expr (new X)))")
+    expect_tree("new new X()()", "(program (expr (new (new X))))")
+    expect_tree("f(...xs, 1,)", "(program (expr (call f (... xs) 1)))")
+    0
+
+[[test]]
+fn test_parse_reads_a_reserved_word_as_a_property_name() -> i32
+    expect_tree("a.default.if", "(program (expr (.if (.default a))))")
+    expect_tree("x = { if: 1, 'b': 2, 3: c }",
+                "(program (expr (= x (object (prop if 1) (prop \"b\" 2) (prop 3 c)))))")
+    0
+
+[[test]]
+fn test_parse_reads_soft_keywords_as_names_where_they_are_not_keywords() -> i32
+    expect_tree("let x = 1", "(program (let (decl x 1)))")
+    expect_tree("var let = of", "(program (var (decl let of)))")
+    expect_tree("x = { get: 1, set }", "(program (expr (= x (object (prop get 1) (prop set set)))))")
+    0
+
+[[test]]
+fn test_parse_reads_literals() -> i32
+    expect_tree("[1, , 'a', true, null, this, 2n]",
+                "(program (expr (array 1 hole \"a\" true null this 2n)))")
+    expect_tree("[1, 2,]", "(program (expr (array 1 2)))")
+    expect_tree("[,]", "(program (expr (array hole)))")
+    expect_tree("0x10 + 017 + 019 + 1_000 + .5",
+                "(program (expr (+ (+ (+ (+ 16 15) 19) 1000) 0.5)))")
+    0
+
+[[test]]
+fn test_parse_cooks_string_escapes() -> i32
+    expect_tree("'a\\x41\\u0042\\u{43}\\n'", "(program (expr \"aABC\n\"))")
+    expect_tree("'line\\\ncontinued'", "(program (expr \"linecontinued\"))")
+    let e: ParseError = refusal("'\\u{110000}'")
+    assert e.message.eq("invalid escape sequence"), "past U+10FFFF"
+    0
+
+# ----------------------------------------------------------------------------
+# Re-scans: the lexer never guesses `/` or `}`
+# ----------------------------------------------------------------------------
+
+[[test]]
+fn test_parse_reads_a_slash_as_a_regex_only_where_an_expression_starts() -> i32
+    expect_tree("x = /a[/]b/gi", "(program (expr (= x /a[/]b/gi)))")
+    expect_tree("a / b / c", "(program (expr (/ (/ a b) c)))")
+    expect_tree("x = /=/", "(program (expr (= x /=/)))")
+    let e: ParseError = refusal("x = /abc")
+    assert e.message.eq("unterminated regular expression literal"), "the lexer's reason"
+    0
+
+[[test]]
+fn test_parse_reads_a_brace_as_a_template_chunk_inside_a_substitution() -> i32
+    expect_tree("`a${b}c${d}e`", "(program (expr (template \"a\" b \"c\" d \"e\")))")
+    expect_tree("`plain`", "(program (expr (template \"plain\")))")
+    expect_tree("`${ {a: 1}.a }`", "(program (expr (template \"\" (.a (object (prop a 1))) \"\")))")
+    0
+
+[[test]]
+fn test_parse_ignores_a_lex_error_in_lookahead_that_a_rescan_drops() -> i32
+    expect_tree("`${a}it's`", "(program (expr (template \"\" a \"it's\")))")
+    0
+
+# ----------------------------------------------------------------------------
+# Covers: `( ... )` read again as arrow parameters
+# ----------------------------------------------------------------------------
+
+[[test]]
+fn test_parse_reads_a_parenthesised_list_as_arrow_parameters() -> i32
+    expect_tree("(a, b) => a", "(program (expr (arrow a b a)))")
+    expect_tree("() => {}", "(program (expr (arrow block)))")
+    expect_tree("x => x * 2", "(program (expr (arrow x (* x 2))))")
+    expect_tree("(a, b)", "(program (expr (, a b)))")
+    0
+
+[[test]]
+fn test_parse_refuses_a_cover_that_is_not_a_parameter_list() -> i32
+    let e: ParseError = refusal("(1) => a")
+    assert e.message.eq("not a parameter list"), "the hook's reason"
+    let empty: ParseError = refusal("()")
+    assert empty.message.eq("expected an expression"), "() is only parameters"
+    let broken: ParseError = refusal("(a)\n=> a")
+    assert broken.line == 2, "no line break before =>"
+    0
+
+# ----------------------------------------------------------------------------
+# Statements and functions
+# ----------------------------------------------------------------------------
+
+[[test]]
+fn test_parse_reads_declarations_and_functions() -> i32
+    expect_tree("var a = 1, b; const c = 2",
+                "(program (var (decl a 1) (decl b)) (const (decl c 2)))")
+    expect_tree("function f(a, b) { return a }",
+                "(program (function f a b (block (return a))))")
+    expect_tree("x = function () {}", "(program (expr (= x (function-expr block))))")
+    expect_tree("x = { get a() { return 1 }, set a(v) {}, m(q) {} }",
+                "(program (expr (= x (object (get a (function-expr (block (return 1)))) (set a (function-expr v block)) (prop m (function-expr q block))))))")
+    0
+
+[[test]]
+fn test_parse_reads_control_flow() -> i32
+    expect_tree("if (a) b; else c", "(program (if a (expr b) (expr c)))")
+    expect_tree("while (a) ;", "(program (while a empty))")
+    expect_tree("do x; while (a) y", "(program (do (expr x) a) (expr y))")
+    expect_tree("for (var i = 0; i < n; i++) ;",
+                "(program (for (var (decl i 0)) (< i n) (x++ i) empty))")
+    expect_tree("for (;;) {}", "(program (for block))")
+    expect_tree("for (var k in o) ;", "(program (for-in (var (decl k)) o empty))")
+    expect_tree("for (a.b in o) ;", "(program (for-in (.b a) o empty))")
+    expect_tree("for (const v of xs) ;", "(program (for-of (const (decl v)) xs empty))")
+    0
+
+[[test]]
+fn test_parse_reads_switch_labels_and_jumps() -> i32
+    expect_tree("switch (x) { case 1: a; break; default: b }",
+                "(program (switch x (case 1 (expr a) break) (default (expr b))))")
+    expect_tree("outer: for (;;) { continue outer; break }",
+                "(program (outer: (for (block continue outer break))))")
+    expect_tree("break\nlabel", "(program break (expr label))")
+    0
+
+[[test]]
+fn test_parse_reads_try_catch_finally_and_the_rest() -> i32
+    expect_tree("try { a } catch (e) { b } finally { c }",
+                "(program (try (block (expr a)) (catch e (block (expr b))) (block (expr c))))")
+    expect_tree("try {} finally {}", "(program (try block block))")
+    expect_tree("with (o) x; debugger", "(program (with o (expr x)) debugger)")
+    0
+
+[[test]]
+fn test_parse_does_not_read_a_brace_or_function_as_an_expression_statement() -> i32
+    expect_tree("{}", "(program block)")
+    expect_tree("function f() {}", "(program (function f block))")
+    expect_tree("(function () {})", "(program (expr (function-expr block)))")
+    0
+
+# ----------------------------------------------------------------------------
+# Errors and caps
+# ----------------------------------------------------------------------------
+
+[[test]]
+fn test_parse_reports_a_lex_error_with_its_reason_and_place() -> i32
+    let e: ParseError = refusal("x = 1;\ny = 'open")
+    assert e.message.eq("unterminated string literal"), "the lexer's reason"
+    assert e.line == 2, "on line 2"
+    assert e.column == 4, "where the string starts"
+    0
+
+[[test]]
+fn test_parse_reports_the_end_of_input() -> i32
+    let e: ParseError = refusal("f(")
+    assert e.message.eq("unexpected end of input"), "the source stopped early"
+    0
+
+[[test]]
+fn test_parse_refuses_nesting_past_the_cap_without_overflowing() -> i32
+    var source: String = string_new()
+    for i in 0..TOO_DEEP_PARENS
+        source.push('(')
+    source.push('a')
+    for i in 0..TOO_DEEP_PARENS
+        source.push(')')
+    let e: ParseError = refusal(source.as_view())
+    assert e.message.eq("nested too deeply"), "a SyntaxError, not a crash"
+    expect_tree("((((a))))", "(program (expr a))")
+    0
+
+# ----------------------------------------------------------------------------
+# Directives
+# ----------------------------------------------------------------------------
+
+# Whether `source`'s program starts with a "use strict" directive.
+[[test_helper]]
+fn strict(source: StrView) -> bool
+    match parse_script(source)
+        Ok(script) => script.ast.has_use_strict(script.root)
+        Err(_) =>
+            assert false, "the source parses"
+            false
+
+[[test]]
+fn test_has_use_strict_reads_the_directive_prologue() -> i32
+    assert strict("'use strict'; x"), "the first directive"
+    assert strict("'a'; \"use strict\"\nx"), "a later directive in the prologue"
+    assert not strict("x; 'use strict'"), "after a statement it is no directive"
+    assert not strict("'use  strict'"), "only the exact text"
+    assert not strict(""), "an empty program"
+    0

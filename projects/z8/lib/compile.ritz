@@ -21,15 +21,20 @@
 # order and the function table is numbered in compilation order, so the same
 # tree always disassembles to the same text.
 #
-# Not lowered by this ZM1 stage: `throw`, `try`/`catch`, call spreads, a
-# named function expression's own name binding, and the constructs the
-# landed AST cannot represent (new, comma/sequence, for-in/of, switch,
-# break/continue). They report a named CompileError instead of a wrong
-# Function.
+# `try` pushes a VM handler with TryEnter and drops it with TryLeave; a
+# `finally` block is compiled once for each way out of the `try` (falling
+# through, a caught throw, and every break, continue or return that leaves
+# it), so no completion needs to be carried at run time. A jump that leaves
+# statements first pops the scopes and handlers between it and its target.
+#
+# `for...of` walks an array or a string by index; other iterables wait for
+# the iterator protocol. Not lowered: `with`, which reports a named
+# CompileError instead of a wrong Function.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.span { span_empty }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.float { float_bits }
@@ -59,6 +64,7 @@ pub enum CompileError
     BadJump(PatchError)         # the checked jump patcher refused a target
     DepthCap                    # nesting passed MAX_COMPILE_DEPTH
     TooManySlots                # a slot or constant index does not fit an operand
+    NoJumpTarget(StrView)       # a break or continue with no statement to leave
 
 impl CompileError
     # The failure as a line the caller reports. The caller owns the String.
@@ -77,6 +83,8 @@ impl CompileError
                 format_into(@&out, "nesting exceeds the compile depth cap")
             TooManySlots =>
                 format_into(@&out, "more slots than an operand can name")
+            NoJumpTarget(what) =>
+                format_into(@&out, "no statement for this jump to leave: {what}")
         out
 
 # How a name is bound. `Param` and `Var` are function-scoped; `Let` and
@@ -87,6 +95,10 @@ enum BindingKind: u8
     Let = 2
     Const = 3
     Function = 4
+
+# The DeclareBinding kind of a named function expression's own name: read
+# only, a write ignored in sloppy code and a TypeError in strict code.
+const OWN_NAME_KIND: i64 = 3
 
 # The operand DeclareBinding takes for a binding: initialized, let, or const.
 fn kind_code(kind: BindingKind) -> i64
@@ -118,12 +130,65 @@ struct LexDecl
     node: NodeId
 
 # One function being compiled: its Function, its free register base and
-# high-water mark, and the index into the program's function table.
+# high-water mark, the index into the program's function table, and where
+# its statements start on the compiler's control stack.
 struct FuncState
     func: Function
     next_reg: i64
     max_reg: i64
     index: i64
+    control_base: i64
+
+# What a statement being compiled does to a break, continue or return that
+# leaves it.
+enum ControlKind
+    Loop                        # a target for break and continue
+    Switch                      # a target for an unlabelled break
+    Labelled                    # a labelled statement that is not a loop
+    Handler                     # a `try` block with a catch: leaving pops its handler
+    Finally(NodeId)             # a `try` with this finally block: leaving pops
+                                # its handler and runs the block
+
+# Where the function declarations of a run of statements bind: in the
+# block's own scope, or (a function's or script's body) in its `var` names.
+enum FunctionPlacement
+    Block
+    Function
+
+# Whether a named function expression binds its name inside its body.
+enum OwnName
+    Bound
+    Unbound
+
+# The two instructions that drive a for-in or for-of loop.
+struct EachOps
+    prepare: Opcode
+    next: Opcode
+
+# A catch clause's parameter and body.
+struct CatchParts
+    parameter: NodeId
+    body: NodeId
+
+# One statement on the control stack, innermost last.
+struct Control
+    kind: ControlKind
+    labels: Vec<StrView>
+    scope_depth: i64            # the scope count a jump to this statement restores
+    breaks: Vec<i64>            # jumps to patch to the statement's end
+    continues: Vec<i64>         # jumps to patch to the loop's continue point
+
+impl Control
+    fn has_label(self: @Control, name: StrView) -> bool
+        for i in 0..self.labels.len
+            if self.labels[i].eq(name)
+                return true
+        false
+
+# Which jump a break or continue statement is.
+enum JumpKind
+    Break
+    Continue
 
 # A whole compilation in progress. `ast` must outlive the Compiler.
 struct Compiler
@@ -131,6 +196,7 @@ struct Compiler
     scopes: Vec<Scope>
     states: Vec<FuncState>
     functions: Vec<Function>
+    controls: Vec<Control>
 
 # The result of compiling one Program or Function.
 pub struct CompiledProgram
@@ -162,7 +228,7 @@ pub fn compile_program(ast: @Ast, program: NodeId) -> Result<CompiledProgram, Co
             var compiler: Compiler = compiler_new(ast)
             compiler.functions.push(placeholder_function(ast))
             var no_params: Vec<StrView> = vec_new<StrView>()
-            compiler.compile_function_body(0, @no_params, program, false, 0)?
+            compiler.compile_function_body(0, @no_params, program, false, None, 0)?
             let compiled: Vec<Function> = compiler.functions
             Ok(CompiledProgram { functions: compiled, entry: 0 })
         _ =>
@@ -188,7 +254,8 @@ fn compiler_new(ast: @Ast) -> Compiler
         ast: ast,
         scopes: vec_new<Scope>(),
         states: vec_new<FuncState>(),
-        functions: vec_new<Function>()
+        functions: vec_new<Function>(),
+        controls: vec_new<Control>()
     }
 
 fn placeholder_function(ast: @Ast) -> Function
@@ -201,6 +268,12 @@ fn u16_of(value: i64) -> Result<u16, CompileError>
     if value < 0 or value > MAX_OPERAND
         return Err(CompileError.TooManySlots)
     Ok(value as u16)
+
+fn contains_name(names: [StrView], name: StrView) -> bool
+    for candidate in names
+        if candidate.eq(name)
+            return true
+    false
 
 # Add `name` to `out` unless it is a parameter or already collected.
 fn add_var(out: @&Vec<StrView>, params: [StrView], name: StrView)
@@ -377,6 +450,31 @@ impl Compiler
                 pass
         Ok(())
 
+    # Add the names of the function declarations directly in a function's
+    # (or a script's) body to `out`: in ES5 they are `var` names of the
+    # function, not bindings of its body block.
+    fn collect_body_functions(self: @Compiler, body: NodeId, params: [StrView],
+                              out: @&Vec<StrView>)
+        match self.ast.node(body)
+            Some(body_node) =>
+                match body_node
+                    Block(_) => pass
+                    Program(_) => pass
+                    _ => return
+            None => return
+        let statements: Vec<NodeId> = self.children_of(body)
+        for i in 0..statements.len
+            match self.ast.node(statements[i])
+                Some(node) =>
+                    match node
+                        Function(kind, name, _, _) =>
+                            if kind == FunctionKind.Declaration
+                                match name
+                                    Some(found) => add_var(out, params, found)
+                                    None => pass
+                        _ => pass
+                None => pass
+
     # Add the names of a VariableDeclaration's targets to `out`.
     fn collect_declarators(self: @Compiler, decl: NodeId, params: [StrView],
                            out: @&Vec<StrView>) -> Result<(), CompileError>
@@ -399,21 +497,32 @@ impl Compiler
 
     # Compile the Function node `id` as a nested function and return its index.
     fn compile_nested(self: @&Compiler, id: NodeId, depth: i64) -> Result<i64, CompileError>
+        self.compile_closure(id, OwnName.Bound, depth)
+
+    # Compile the Function node `id` as a nested function and return its
+    # index. With OwnName.Bound a named function expression sees its own
+    # name; an accessor's name is only its property key, so it does not.
+    fn compile_closure(self: @&Compiler, id: NodeId, own: OwnName,
+                       depth: i64) -> Result<i64, CompileError>
         if depth > MAX_COMPILE_DEPTH
             return Err(CompileError.DepthCap)
         match self.ast.node(id)
             Some(node) =>
                 match node
-                    Function(kind, _, params, body) =>
-                        self.compile_function_node(id, kind, params, body, depth)
+                    Function(kind, name, params, body) =>
+                        var own_name: Option<StrView> = None
+                        if kind == FunctionKind.Expression and own == OwnName.Bound
+                            own_name = name
+                        self.compile_function_node(id, kind, own_name, params, body, depth)
                     _ => Err(CompileError.UnsupportedNode("a non-function closure"))
             None =>
                 Err(CompileError.MissingBinding("a function node"))
 
     # Compile Function node `id`, of `kind` with `param_run` and `body`, into a
-    # new table entry and return its index.
+    # new table entry and return its index. `own_name` is the name a named
+    # function expression binds to itself inside its body.
     fn compile_function_node(self: @&Compiler, id: NodeId, kind: FunctionKind,
-                             param_run: ChildRun, body: NodeId,
+                             own_name: Option<StrView>, param_run: ChildRun, body: NodeId,
                              depth: i64) -> Result<i64, CompileError>
         var params: Vec<StrView> = vec_new<StrView>()
         for at in 0..param_run.count
@@ -430,16 +539,48 @@ impl Compiler
         let index: i64 = self.functions.len
         self.functions.push(placeholder_function(self.ast))
         let is_arrow: bool = kind == FunctionKind.Arrow
-        self.compile_function_body(index, @params, body, is_arrow, depth)?
+        self.compile_function_body(index, @params, body, is_arrow, own_name, depth)?
         Ok(index)
 
-    # Emit one function's prologue and body, then store it in the table.
+    # True when `id` reads the `arguments` of the function it belongs to:
+    # an arrow inside it shares them, a nested ordinary function does not.
+    fn reads_arguments(self: @Compiler, id: NodeId) -> bool
+        match self.ast.node(id)
+            Some(node) =>
+                match node
+                    Identifier(name) =>
+                        return name.eq("arguments")
+                    Function(kind, _, _, _) =>
+                        if kind != FunctionKind.Arrow
+                            return false
+                    _ =>
+                        pass
+            None =>
+                return false
+        let count: i64 = self.ast.child_count(id)
+        for at in 0..count
+            match self.ast.child(id, at)
+                Some(child) =>
+                    if self.reads_arguments(child)
+                        return true
+                None => pass
+        false
+
+    # Emit one function's prologue and body, then store it in the table. The
+    # prologue binds `this`, the parameters, the `var` names, `arguments` when
+    # the body reads it, and `own_name` to the function itself.
     fn compile_function_body(self: @&Compiler, index: i64, params: [StrView],
-                             body: NodeId, is_arrow: bool,
+                             body: NodeId, is_arrow: bool, own_name: Option<StrView>,
                              depth: i64) -> Result<(), CompileError>
         let arity: i64 = params.len
         var var_names: Vec<StrView> = vec_new<StrView>()
         self.collect_vars(body, params, @&var_names)?
+        self.collect_body_functions(body, params, @&var_names)
+        let has_own_arguments: bool = not is_arrow and not contains_name(params, "arguments")
+        let wants_arguments: bool = has_own_arguments and self.reads_arguments(body)
+        if wants_arguments
+            add_var(@&var_names, params, "arguments")
+        var arguments_slot: i64 = -1
         var bindings: Vec<Binding> = vec_new<Binding>()
         var var_slots: Vec<i64> = vec_new<i64>()
         var slot: i64 = 0
@@ -453,8 +594,19 @@ impl Compiler
             slot += 1
         for i in 0..var_names.len
             bindings.push(Binding { name: var_names[i], slot: slot, kind: BindingKind.Var })
+            if var_names[i].eq("arguments")
+                arguments_slot = slot
             var_slots.push(slot)
             slot += 1
+        # The own name comes after the parameters and vars, so either of
+        # those with the same name shadows it.
+        var own_slot: i64 = -1
+        match own_name
+            Some(name) =>
+                bindings.push(Binding { name: name, slot: slot, kind: BindingKind.Function })
+                own_slot = slot
+                slot += 1
+            None => pass
         let scope_base: i64 = self.scopes.len
         self.push_scope(bindings)
         self.states.push(FuncState {
@@ -464,11 +616,14 @@ impl Compiler
             ),
             next_reg: arity,
             max_reg: arity,
-            index: index
+            index: index,
+            control_base: self.controls.len
         })
+        let current: i64 = self.top()
         if is_arrow
-            let current: i64 = self.top()
             self.states[current].func.mark_lexical_this()
+        if wants_arguments
+            self.states[current].func.mark_arguments_object()
         self.emit1(Opcode.PushScope, slot)?
         if not is_arrow
             self.emit2(Opcode.DeclareBinding, this_slot, 0)?
@@ -483,16 +638,27 @@ impl Compiler
             self.emit3(Opcode.StoreBinding, i, 0, param_slot)?
         for i in 0..var_slots.len
             self.emit2(Opcode.DeclareBinding, var_slots[i], 0)?
+        if wants_arguments
+            let arguments_reg: i64 = self.alloc(1)?
+            self.emit1(Opcode.CreateArguments, arguments_reg)?
+            self.emit3(Opcode.StoreBinding, arguments_reg, 0, arguments_slot)?
+            self.release(arguments_reg)
+        if own_slot >= 0
+            self.emit2(Opcode.DeclareBinding, own_slot, OWN_NAME_KIND)?
+            let callee_reg: i64 = self.alloc(1)?
+            self.emit1(Opcode.LoadCallee, callee_reg)?
+            self.emit2(Opcode.InitBinding, own_slot, callee_reg)?
+            self.release(callee_reg)
         match self.ast.node(body)
             Some(body_node) =>
                 match body_node
                     Block(_) =>
-                        self.compile_block_run(body, depth + 1)?
+                        self.compile_block_run(body, FunctionPlacement.Function, depth + 1)?
                         let undefined_reg: i64 = self.alloc(1)?
                         self.emit1(Opcode.LoadUndefined, undefined_reg)?
                         self.emit1(Opcode.Return, undefined_reg)?
                     Program(_) =>
-                        self.compile_block_run(body, depth + 1)?
+                        self.compile_block_run(body, FunctionPlacement.Function, depth + 1)?
                         let undefined_reg: i64 = self.alloc(1)?
                         self.emit1(Opcode.LoadUndefined, undefined_reg)?
                         self.emit1(Opcode.Return, undefined_reg)?
@@ -509,16 +675,45 @@ impl Compiler
         self.scopes.truncate(scope_base)
         Ok(())
 
-    # Compile a Program or Block's statements in a fresh lexical scope.
-    fn compile_block_run(self: @&Compiler, node_id: NodeId, depth: i64) -> Result<(), CompileError>
+    # Compile a Program or Block's statements in a fresh lexical scope; its
+    # function declarations bind where `placement` says.
+    fn compile_block_run(self: @&Compiler, node_id: NodeId, placement: FunctionPlacement,
+                         depth: i64) -> Result<(), CompileError>
         if depth > MAX_COMPILE_DEPTH
             return Err(CompileError.DepthCap)
-        var decls: Vec<LexDecl> = vec_new<LexDecl>()
-        let count: i64 = self.ast.child_count(node_id)
+        let statements: Vec<NodeId> = self.children_of(node_id)
+        let scope_base: i64 = self.open_block_scope(@statements, placement, depth)?
+        for i in 0..statements.len
+            self.compile_block_statement(statements[i], depth + 1)?
+        self.close_block_scope(scope_base)
+
+    # Every child of `id`, in source order.
+    fn children_of(self: @Compiler, id: NodeId) -> Vec<NodeId>
+        var out: Vec<NodeId> = vec_new<NodeId>()
+        let count: i64 = self.ast.child_count(id)
         for at in 0..count
-            match self.ast.child(node_id, at)
-                Some(child) => self.scan_block_decl(child, @&decls)?
+            match self.ast.child(id, at)
+                Some(child) => out.push(child)
                 None => pass
+        out
+
+    # Push the lexical scope `statements` share: declare their let/const
+    # names and bind their function declarations, hoisted, in this scope or
+    # in the function's `var` names as `placement` says. Returns the scope
+    # count close_block_scope restores.
+    fn open_block_scope(self: @&Compiler, statements: [NodeId], placement: FunctionPlacement,
+                        depth: i64) -> Result<i64, CompileError>
+        var found: Vec<LexDecl> = vec_new<LexDecl>()
+        for statement in statements
+            self.scan_block_decl(statement, @&found)?
+        var decls: Vec<LexDecl> = vec_new<LexDecl>()
+        var var_functions: Vec<LexDecl> = vec_new<LexDecl>()
+        for i in 0..found.len
+            let is_function: bool = found[i].kind == BindingKind.Function
+            if is_function and placement == FunctionPlacement.Function
+                var_functions.push(found[i])
+            else
+                decls.push(found[i])
         let scope_base: i64 = self.scopes.len
         var bindings: Vec<Binding> = vec_new<Binding>()
         for i in 0..decls.len
@@ -539,10 +734,17 @@ impl Compiler
                 self.emit2(Opcode.MakeClosure, closure_reg, function_index)?
                 self.emit2(Opcode.InitBinding, i, closure_reg)?
                 self.release(base)
-        for at in 0..count
-            match self.ast.child(node_id, at)
-                Some(child) => self.compile_block_statement(child, depth + 1)?
-                None => pass
+        for i in 0..var_functions.len
+            let function_index: i64 = self.compile_nested(var_functions[i].node, depth + 1)?
+            let base: i64 = self.reg_base()
+            let closure_reg: i64 = self.alloc(1)?
+            self.emit2(Opcode.MakeClosure, closure_reg, function_index)?
+            self.store_var(var_functions[i].name, closure_reg)?
+            self.release(base)
+        Ok(scope_base)
+
+    # Pop the scope open_block_scope pushed.
+    fn close_block_scope(self: @&Compiler, scope_base: i64) -> Result<(), CompileError>
         self.emit_op(Opcode.PopScope)?
         self.scopes.truncate(scope_base)
         Ok(())
@@ -644,12 +846,15 @@ impl Compiler
         let node: Node = match self.ast.node(id)
             Some(found) => found
             None => return Err(CompileError.MissingBinding("a statement node"))
+        let unlabelled: [StrView] = span_empty<StrView>()
         match node
             Program(_) =>
-                self.compile_block_run(id, depth)
+                self.compile_block_run(id, FunctionPlacement.Block, depth)
             Block(_) =>
-                self.compile_block_run(id, depth)
+                self.compile_block_run(id, FunctionPlacement.Block, depth)
             EmptyStatement =>
+                Ok(())
+            Debugger =>
                 Ok(())
             ExpressionStatement(expression) =>
                 self.compile_expression_statement(expression, depth)
@@ -658,27 +863,45 @@ impl Compiler
             If(test, consequent, alternate) =>
                 self.compile_if(test, consequent, alternate, depth)
             While(test, body) =>
-                self.compile_while(test, body, depth)
+                self.compile_while(test, body, unlabelled, depth)
             DoWhile(body, test) =>
-                self.compile_do_while(body, test, depth)
+                self.compile_do_while(body, test, unlabelled, depth)
             For(init, test, update, body) =>
-                self.compile_for(init, test, update, body, depth)
+                self.compile_for(init, test, update, body, unlabelled, depth)
+            ForIn(left, right, body) =>
+                self.compile_for_in(left, right, body, unlabelled, depth)
+            ForOf(left, right, body) =>
+                self.compile_for_of(left, right, body, unlabelled, depth)
+            Labeled(label, body) =>
+                self.compile_labelled(label, body, depth)
+            Switch(discriminant, _) =>
+                self.compile_switch(id, discriminant, depth)
+            Break(label) =>
+                self.compile_jump(JumpKind.Break, label, depth)
+            Continue(label) =>
+                self.compile_jump(JumpKind.Continue, label, depth)
             Return(value) =>
                 self.compile_return(value, depth)
+            Throw(value) =>
+                self.compile_throw(value, depth)
+            Try(block, handler, finalizer) =>
+                self.compile_try(block, handler, finalizer, depth)
+            With(_, _) =>
+                Err(CompileError.UnsupportedNode("with"))
             Function(kind, _, _, _) =>
                 match kind
                     Declaration =>
                         Ok(())
                     Expression | Arrow =>
                         self.compile_expression_statement(id, depth)
-            Throw(_) =>
-                Err(CompileError.UnsupportedNode("throw"))
-            Try(_, _, _) =>
-                Err(CompileError.UnsupportedNode("try"))
             Catch(_, _) =>
-                Err(CompileError.UnsupportedNode("catch"))
+                Err(CompileError.UnsupportedNode("a catch clause outside a try"))
+            SwitchCase(_, _) =>
+                Err(CompileError.UnsupportedNode("a case clause outside a switch"))
             VariableDeclarator(_, _) =>
                 Err(CompileError.UnsupportedNode("a bare declarator"))
+            Elision =>
+                Err(CompileError.UnsupportedNode("an array hole outside an array literal"))
             NumberLiteral(_) =>
                 self.compile_expression_statement(id, depth)
             BigIntLiteral(_) =>
@@ -687,13 +910,11 @@ impl Compiler
                 self.compile_expression_statement(id, depth)
             BooleanLiteral(_) =>
                 self.compile_expression_statement(id, depth)
-            NullLiteral =>
-                self.compile_expression_statement(id, depth)
-            UndefinedLiteral =>
-                self.compile_expression_statement(id, depth)
             Identifier(_) =>
                 self.compile_expression_statement(id, depth)
-            This =>
+            RegExpLiteral(_, _) =>
+                self.compile_expression_statement(id, depth)
+            NullLiteral | UndefinedLiteral | This =>
                 self.compile_expression_statement(id, depth)
             Binary(_, _, _) =>
                 self.compile_expression_statement(id, depth)
@@ -705,9 +926,13 @@ impl Compiler
                 self.compile_expression_statement(id, depth)
             Call(_, _) =>
                 self.compile_expression_statement(id, depth)
+            New(_, _) =>
+                self.compile_expression_statement(id, depth)
             Member(_, _) =>
                 self.compile_expression_statement(id, depth)
             Index(_, _) =>
+                self.compile_expression_statement(id, depth)
+            Sequence(_) =>
                 self.compile_expression_statement(id, depth)
             ArrayLiteral(_) =>
                 self.compile_expression_statement(id, depth)
@@ -718,6 +943,9 @@ impl Compiler
             Spread(_) =>
                 self.compile_expression_statement(id, depth)
             Conditional(_, _, _) =>
+                self.compile_expression_statement(id, depth)
+
+            TemplateLiteral(_) =>
                 self.compile_expression_statement(id, depth)
 
     # Compile an expression for its value and discard it.
@@ -743,6 +971,10 @@ impl Compiler
             var init: Option<NodeId> = None
             if self.ast.child_count(declarator) > 1
                 init = self.ast.child(declarator, 1)
+            # `var x;` declares only: hoisting already made `x`, and its
+            # current value stands.
+            if kind == VarKind.Var and init.is_none()
+                continue
             let base: i64 = self.reg_base()
             let value_reg: i64 = match init
                 Some(expression) => self.compile_expression(expression, depth + 1)?
@@ -759,12 +991,7 @@ impl Compiler
                     return Err(CompileError.MissingBinding("a declaration target"))
             match kind
                 VarKind.Var =>
-                    match self.resolve_var(name)
-                        Some(found) =>
-                            self.emit3(Opcode.StoreBinding, value_reg, found.depth, found.slot)?
-                        None =>
-                            let index: i64 = self.intern_text(name)?
-                            self.emit2(Opcode.StoreGlobal, value_reg, index)?
+                    self.store_var(name, value_reg)?
                 VarKind.Let =>
                     match self.resolve(name)
                         Some(found) =>
@@ -801,36 +1028,198 @@ impl Compiler
                 self.patch(false_jump, end_at)?
         Ok(())
 
+    # Push a statement a jump may leave, owning `labels`, at the current
+    # scope depth.
+    fn push_control(self: @&Compiler, kind: ControlKind, labels: [StrView])
+        var owned: Vec<StrView> = vec_new<StrView>()
+        for label in labels
+            owned.push(label)
+        self.controls.push(Control {
+            kind: kind,
+            labels: owned,
+            scope_depth: self.scopes.len,
+            breaks: vec_new<i64>(),
+            continues: vec_new<i64>()
+        })
+
+    # Pop the innermost statement and point its breaks at `end_at` and its
+    # continues at `continue_at`.
+    fn pop_control(self: @&Compiler, continue_at: i64, end_at: i64) -> Result<(), CompileError>
+        let done: Control = self.controls.pop()
+        for i in 0..done.continues.len
+            self.patch(done.continues[i], continue_at)?
+        for i in 0..done.breaks.len
+            self.patch(done.breaks[i], end_at)?
+        Ok(())
+
+    # Emit `count` PopScope instructions.
+    fn pop_scopes(self: @&Compiler, count: i64) -> Result<(), CompileError>
+        for _ in 0..count
+            self.emit_op(Opcode.PopScope)?
+        Ok(())
+
+    # Leave every statement above control `target`: pop the scopes entered
+    # since, drop each try handler passed, and run each finally block passed.
+    # The scopes are then popped to `target_depth`; a negative depth (a
+    # return, which discards the frame) pops no more.
+    fn leave_to(self: @&Compiler, target: i64, target_depth: i64,
+                depth: i64) -> Result<(), CompileError>
+        var scope_depth: i64 = self.scopes.len
+        var at: i64 = self.controls.len - 1
+        while at > target
+            let kind: ControlKind = self.controls[at].kind
+            let entered_at: i64 = self.controls[at].scope_depth
+            match kind
+                Handler =>
+                    self.pop_scopes(scope_depth - entered_at)?
+                    scope_depth = entered_at
+                    self.emit_op(Opcode.TryLeave)?
+                Finally(block) =>
+                    self.pop_scopes(scope_depth - entered_at)?
+                    scope_depth = entered_at
+                    self.emit_op(Opcode.TryLeave)?
+                    self.inline_finally(at, block, depth)?
+                Loop | Switch | Labelled =>
+                    pass
+            at -= 1
+        if target_depth >= 0
+            self.pop_scopes(scope_depth - target_depth)?
+        Ok(())
+
+    # Compile the finally `block` of control `at` where a jump leaves it. The
+    # block sees only the statements and scopes outside its `try`, so a jump
+    # inside it resolves outward; both stacks are restored afterwards.
+    fn inline_finally(self: @&Compiler, at: i64, block: NodeId,
+                      depth: i64) -> Result<(), CompileError>
+        let scope_depth: i64 = self.controls[at].scope_depth
+        var held_controls: Vec<Control> = vec_new<Control>()
+        while self.controls.len > at
+            held_controls.push(self.controls.pop())
+        var held_scopes: Vec<Scope> = vec_new<Scope>()
+        while self.scopes.len > scope_depth
+            held_scopes.push(self.scopes.pop())
+        let compiled: Result<(), CompileError> = self.compile_statement(block, depth + 1)
+        while held_scopes.len > 0
+            self.scopes.push(held_scopes.pop())
+        while held_controls.len > 0
+            self.controls.push(held_controls.pop())
+        compiled
+
+    # The control a break or continue to `label` leaves to: the innermost
+    # loop (or, for a break, switch) when unlabelled. None when no statement
+    # of this function is one, or a continue names a label that is not a
+    # loop's.
+    fn jump_target(self: @Compiler, kind: JumpKind, label: Option<StrView>) -> Option<i64>
+        let base: i64 = self.states[self.top()].control_base
+        var at: i64 = self.controls.len - 1
+        while at >= base
+            let control_kind: ControlKind = self.controls[at].kind
+            let is_loop: bool = match control_kind
+                Loop => true
+                _ => false
+            match label
+                Some(name) =>
+                    if self.controls[at].has_label(name)
+                        if kind == JumpKind.Continue and not is_loop
+                            return None
+                        return Some(at)
+                None =>
+                    let is_switch: bool = match control_kind
+                        Switch => true
+                        _ => false
+                    if is_loop or (is_switch and kind == JumpKind.Break)
+                        return Some(at)
+            at -= 1
+        None
+
+    # Compile `break` or `continue`, with or without a label.
+    fn compile_jump(self: @&Compiler, kind: JumpKind, label: Option<StrView>,
+                    depth: i64) -> Result<(), CompileError>
+        let target: i64 = match self.jump_target(kind, label)
+            Some(found) => found
+            None =>
+                let what: StrView = match label
+                    Some(name) => name
+                    None => if kind == JumpKind.Break then "break" else "continue"
+                return Err(CompileError.NoJumpTarget(what))
+        let target_depth: i64 = self.controls[target].scope_depth
+        self.leave_to(target, target_depth, depth)?
+        let jump: i64 = self.emit_jump(Opcode.Jump)?
+        match kind
+            Break => self.controls[target].breaks.push(jump)
+            Continue => self.controls[target].continues.push(jump)
+        Ok(())
+
+    # Compile `label: body`. A loop takes the labels for its continues too;
+    # any other statement is a break target for the labels alone.
+    fn compile_labelled(self: @&Compiler, label: StrView, body: NodeId,
+                        depth: i64) -> Result<(), CompileError>
+        var labels: Vec<StrView> = vec_new<StrView>()
+        labels.push(label)
+        var inner: NodeId = body
+        loop
+            match self.ast.node(inner)
+                Some(node) =>
+                    match node
+                        Labeled(next_label, next_body) =>
+                            labels.push(next_label)
+                            inner = next_body
+                        _ => break
+                None => return Err(CompileError.MissingBinding("a labelled statement"))
+        let node: Node = match self.ast.node(inner)
+            Some(found) => found
+            None => return Err(CompileError.MissingBinding("a labelled statement"))
+        match node
+            While(test, loop_body) =>
+                self.compile_while(test, loop_body, @labels, depth + 1)
+            DoWhile(loop_body, test) =>
+                self.compile_do_while(loop_body, test, @labels, depth + 1)
+            For(init, test, update, loop_body) =>
+                self.compile_for(init, test, update, loop_body, @labels, depth + 1)
+            ForIn(left, right, loop_body) =>
+                self.compile_for_in(left, right, loop_body, @labels, depth + 1)
+            ForOf(left, right, loop_body) =>
+                self.compile_for_of(left, right, loop_body, @labels, depth + 1)
+            _ =>
+                self.push_control(ControlKind.Labelled, @labels)
+                self.compile_statement(inner, depth + 1)?
+                let end_at: i64 = self.pc()
+                self.pop_control(end_at, end_at)
+
     # Compile `while`, jumping back to the test.
-    fn compile_while(self: @&Compiler, test: NodeId, body: NodeId,
+    fn compile_while(self: @&Compiler, test: NodeId, body: NodeId, labels: [StrView],
                      depth: i64) -> Result<(), CompileError>
         let loop_at: i64 = self.pc()
         let base: i64 = self.reg_base()
         let test_reg: i64 = self.compile_expression(test, depth + 1)?
         let false_jump: i64 = self.emit_jump_if(Opcode.JumpIfFalse, test_reg)?
         self.release(base)
+        self.push_control(ControlKind.Loop, labels)
         self.compile_statement(body, depth + 1)?
         let back_jump: i64 = self.emit_jump(Opcode.Jump)?
         self.patch(back_jump, loop_at)?
         let end_at: i64 = self.pc()
         self.patch(false_jump, end_at)?
-        Ok(())
+        self.pop_control(loop_at, end_at)
 
     # Compile `do ... while`, testing after the body.
-    fn compile_do_while(self: @&Compiler, body: NodeId, test: NodeId,
+    fn compile_do_while(self: @&Compiler, body: NodeId, test: NodeId, labels: [StrView],
                         depth: i64) -> Result<(), CompileError>
         let loop_at: i64 = self.pc()
+        self.push_control(ControlKind.Loop, labels)
         self.compile_statement(body, depth + 1)?
+        let test_at: i64 = self.pc()
         let base: i64 = self.reg_base()
         let test_reg: i64 = self.compile_expression(test, depth + 1)?
         let true_jump: i64 = self.emit_jump_if(Opcode.JumpIfTrue, test_reg)?
         self.release(base)
         self.patch(true_jump, loop_at)?
-        Ok(())
+        let end_at: i64 = self.pc()
+        self.pop_control(test_at, end_at)
 
     # Compile a `for` loop: init, then test, body, update back to the test.
     fn compile_for(self: @&Compiler, init: Option<NodeId>, test: Option<NodeId>,
-                   update: Option<NodeId>, body: NodeId,
+                   update: Option<NodeId>, body: NodeId, labels: [StrView],
                    depth: i64) -> Result<(), CompileError>
         let scope_base: i64 = self.scopes.len
         var pushed_scope: bool = false
@@ -863,7 +1252,9 @@ impl Compiler
                 self.release(base)
             None =>
                 pass
+        self.push_control(ControlKind.Loop, labels)
         self.compile_statement(body, depth + 1)?
+        let update_at: i64 = self.pc()
         match update
             Some(update_id) =>
                 self.compile_expression_statement(update_id, depth + 1)?
@@ -871,15 +1262,292 @@ impl Compiler
                 pass
         let back_jump: i64 = self.emit_jump(Opcode.Jump)?
         self.patch(back_jump, test_at)?
+        let end_at: i64 = self.pc()
         if test_jump >= 0
-            let end_at: i64 = self.pc()
             self.patch(test_jump, end_at)?
+        self.pop_control(update_at, end_at)?
         if pushed_scope
             self.emit_op(Opcode.PopScope)?
             self.scopes.truncate(scope_base)
         Ok(())
 
-    # Compile `return`, supplying undefined when the value is absent.
+    # Compile `for (left in right) body`: each enumerable string key of
+    # `right` and its prototypes, skipping one deleted before its turn.
+    fn compile_for_in(self: @&Compiler, left: NodeId, right: NodeId, body: NodeId,
+                      labels: [StrView], depth: i64) -> Result<(), CompileError>
+        let ops: EachOps = EachOps { prepare: Opcode.ForInPrepare, next: Opcode.ForInNext }
+        self.compile_for_each(ops, left, right, body, labels, depth)
+
+    # Compile `for (left of right) body` over an array's elements or a
+    # string's code units.
+    fn compile_for_of(self: @&Compiler, left: NodeId, right: NodeId, body: NodeId,
+                      labels: [StrView], depth: i64) -> Result<(), CompileError>
+        let ops: EachOps = EachOps { prepare: Opcode.ForOfPrepare, next: Opcode.ForOfNext }
+        self.compile_for_each(ops, left, right, body, labels, depth)
+
+    # A for-in or for-of loop: `ops.prepare` takes `right` into three state
+    # registers, and each `ops.next` hands `left` the next item or leaves the
+    # loop. A let/const `left` gets a fresh scope per iteration.
+    fn compile_for_each(self: @&Compiler, ops: EachOps, left: NodeId, right: NodeId,
+                        body: NodeId, labels: [StrView], depth: i64) -> Result<(), CompileError>
+        let base: i64 = self.reg_base()
+        let state: i64 = self.alloc(3)?
+        let object_reg: i64 = self.compile_expression(right, depth + 1)?
+        let slot: u32 = self.reserve_feedback()
+        self.name_callee(slot, right)
+        self.emit_aux(ops.prepare, state, object_reg, 0, slot)?
+        self.release(state + 3)
+        let key_reg: i64 = self.alloc(1)?
+        let loop_at: i64 = self.pc()
+        let done_jump: i64 = self.emit_aux(ops.next, key_reg, state,
+                                           UNPATCHED_TARGET as i64, 0)?
+        self.push_control(ControlKind.Loop, labels)
+        let scope_base: i64 = self.scopes.len
+        var pushed_scope: bool = false
+        let left_node: Node = match self.ast.node(left)
+            Some(found) => found
+            None => return Err(CompileError.MissingBinding("a for-in target"))
+        match left_node
+            VariableDeclaration(kind, _) =>
+                let target: NodeId = self.declared_target(left)?
+                let name: StrView = match self.ast.node(target)
+                    Some(target_node) =>
+                        match target_node
+                            Identifier(found) => found
+                            _ => return Err(CompileError.MissingBinding("a for-in target"))
+                    None => return Err(CompileError.MissingBinding("a for-in target"))
+                match kind
+                    Var =>
+                        self.store_var(name, key_reg)?
+                    Let | Const =>
+                        self.push_declaration_scope(left, kind)?
+                        pushed_scope = true
+                        self.emit2(Opcode.InitBinding, 0, key_reg)?
+            _ =>
+                self.store_target(left, key_reg, depth)?
+        self.compile_statement(body, depth + 1)?
+        if pushed_scope
+            self.emit_op(Opcode.PopScope)?
+            self.scopes.truncate(scope_base)
+        let back_jump: i64 = self.emit_jump(Opcode.Jump)?
+        self.patch(back_jump, loop_at)?
+        let end_at: i64 = self.pc()
+        self.patch(done_jump, end_at)?
+        self.pop_control(loop_at, end_at)?
+        self.release(base)
+        Ok(())
+
+    # The target of a one-declarator VariableDeclaration.
+    fn declared_target(self: @Compiler, decl: NodeId) -> Result<NodeId, CompileError>
+        let declarator: NodeId = match self.ast.child(decl, 0)
+            Some(found) => found
+            None => return Err(CompileError.MissingBinding("a declarator"))
+        match self.ast.child(declarator, 0)
+            Some(found) => Ok(found)
+            None => Err(CompileError.MissingBinding("a declarator target"))
+
+    # Store `src` into the function-scoped `var` binding `name`, or the
+    # global of that name.
+    fn store_var(self: @&Compiler, name: StrView, src: i64) -> Result<(), CompileError>
+        match self.resolve_var(name)
+            Some(found) =>
+                self.emit3(Opcode.StoreBinding, src, found.depth, found.slot)?
+            None =>
+                let index: i64 = self.intern_text(name)?
+                self.emit2(Opcode.StoreGlobal, src, index)?
+        Ok(())
+
+    # Store `src` into the assignment target `target`: a name, a property or
+    # an element.
+    fn store_target(self: @&Compiler, target: NodeId, src: i64,
+                    depth: i64) -> Result<(), CompileError>
+        let base: i64 = self.reg_base()
+        let node: Node = match self.ast.node(target)
+            Some(found) => found
+            None => return Err(CompileError.InvalidTarget("a for-in or for-of target"))
+        match node
+            Identifier(name) =>
+                self.store_identifier(name, src)?
+            Member(object, name) =>
+                let object_reg: i64 = self.compile_expression(object, depth + 1)?
+                let key: i64 = self.intern_text(name)?
+                let slot: u32 = self.reserve_feedback()
+                self.emit_aux(Opcode.SetProperty, object_reg, src, key, slot)?
+            Index(object, key_id) =>
+                let object_reg: i64 = self.compile_expression(object, depth + 1)?
+                let key_reg: i64 = self.compile_expression(key_id, depth + 1)?
+                let slot: u32 = self.reserve_feedback()
+                self.emit_aux(Opcode.SetIndex, object_reg, src, key_reg, slot)?
+            _ =>
+                return Err(CompileError.InvalidTarget("a for-in or for-of target"))
+        self.release(base)
+        Ok(())
+
+    # Compile `switch`: compare the discriminant with each case test by
+    # strict equality in order, jump to the first match (or `default`
+    # wherever it stands, or the end), and fall through the bodies from
+    # there. The case bodies share one lexical scope.
+    fn compile_switch(self: @&Compiler, id: NodeId, discriminant: NodeId,
+                      depth: i64) -> Result<(), CompileError>
+        let base: i64 = self.reg_base()
+        let subject: i64 = self.alloc(1)?
+        let value_reg: i64 = self.compile_expression(discriminant, depth + 1)?
+        self.emit2(Opcode.Move, subject, value_reg)?
+        self.release(subject + 1)
+        let cases: Vec<NodeId> = self.children_of(id)
+        var statements: Vec<NodeId> = vec_new<NodeId>()
+        var tests: Vec<Option<NodeId>> = vec_new<Option<NodeId>>()
+        for i in 1..cases.len
+            match self.ast.node(cases[i])
+                Some(case_node) =>
+                    match case_node
+                        SwitchCase(test, _) => tests.push(test)
+                        _ => return Err(CompileError.UnsupportedNode("a switch member that is not a case"))
+                None => return Err(CompileError.MissingBinding("a case clause"))
+            let body: Vec<NodeId> = self.case_body(cases[i])
+            for j in 0..body.len
+                statements.push(body[j])
+        let scope_base: i64 = self.open_block_scope(@statements, FunctionPlacement.Block, depth)?
+        self.push_control(ControlKind.Switch, span_empty<StrView>())
+        var entries: Vec<i64> = vec_new<i64>()
+        for i in 0..tests.len
+            match tests[i]
+                Some(test) =>
+                    let test_base: i64 = self.reg_base()
+                    let matched: i64 = self.alloc(1)?
+                    let test_reg: i64 = self.compile_expression(test, depth + 1)?
+                    self.emit3(Opcode.StrictEqual, matched, subject, test_reg)?
+                    entries.push(self.emit_jump_if(Opcode.JumpIfTrue, matched)?)
+                    self.release(test_base)
+                None =>
+                    entries.push(-1)
+        let fallback: i64 = self.emit_jump(Opcode.Jump)?
+        var has_default: bool = false
+        for i in 0..tests.len
+            let body_at: i64 = self.pc()
+            if entries[i] >= 0
+                self.patch(entries[i], body_at)?
+            else
+                self.patch(fallback, body_at)?
+                has_default = true
+            let body: Vec<NodeId> = self.case_body(cases[i + 1])
+            for j in 0..body.len
+                self.compile_block_statement(body[j], depth + 1)?
+        let end_at: i64 = self.pc()
+        if not has_default
+            self.patch(fallback, end_at)?
+        self.pop_control(end_at, end_at)?
+        self.close_block_scope(scope_base)?
+        self.release(base)
+        Ok(())
+
+    # The statements of a SwitchCase, after its test.
+    fn case_body(self: @Compiler, case_id: NodeId) -> Vec<NodeId>
+        var out: Vec<NodeId> = vec_new<NodeId>()
+        let node: Node = match self.ast.node(case_id)
+            Some(found) => found
+            None => return out
+        let first: i64 = match node
+            SwitchCase(test, _) =>
+                match test
+                    Some(_) => 1
+                    None => 0
+            _ => return out
+        let count: i64 = self.ast.child_count(case_id)
+        for at in first..count
+            match self.ast.child(case_id, at)
+                Some(child) => out.push(child)
+                None => pass
+        out
+
+    # Compile `throw value`.
+    fn compile_throw(self: @&Compiler, value: NodeId, depth: i64) -> Result<(), CompileError>
+        let base: i64 = self.reg_base()
+        let value_reg: i64 = self.compile_expression(value, depth + 1)?
+        self.emit1(Opcode.Throw, value_reg)?
+        self.release(base)
+        Ok(())
+
+    # Compile `try`. A finally handler is entered first so it also covers the
+    # catch block; the finally block is compiled for the normal exit and for
+    # the caught throw, which it rethrows afterwards.
+    fn compile_try(self: @&Compiler, block: NodeId, handler: Option<NodeId>,
+                   finalizer: Option<NodeId>, depth: i64) -> Result<(), CompileError>
+        let base: i64 = self.reg_base()
+        var finally_reg: i64 = -1
+        var finally_enter: i64 = -1
+        match finalizer
+            Some(finally_block) =>
+                finally_reg = self.alloc(1)?
+                finally_enter = self.emit_aux(Opcode.TryEnter, finally_reg, 0,
+                                              UNPATCHED_TARGET as i64, 0)?
+                self.push_control(ControlKind.Finally(finally_block), span_empty<StrView>())
+            None => pass
+        match handler
+            Some(catch_id) =>
+                let caught_reg: i64 = self.alloc(1)?
+                let catch_enter: i64 = self.emit_aux(Opcode.TryEnter, caught_reg, 0,
+                                                     UNPATCHED_TARGET as i64, 0)?
+                self.push_control(ControlKind.Handler, span_empty<StrView>())
+                self.compile_statement(block, depth + 1)?
+                self.controls.pop()
+                self.emit_op(Opcode.TryLeave)?
+                let over_catch: i64 = self.emit_jump(Opcode.Jump)?
+                let catch_at: i64 = self.pc()
+                self.patch(catch_enter, catch_at)?
+                self.compile_catch(catch_id, caught_reg, depth + 1)?
+                let after_catch: i64 = self.pc()
+                self.patch(over_catch, after_catch)?
+            None =>
+                self.compile_statement(block, depth + 1)?
+        match finalizer
+            Some(finally_block) =>
+                self.controls.pop()
+                self.emit_op(Opcode.TryLeave)?
+                self.compile_statement(finally_block, depth + 1)?
+                let over_rethrow: i64 = self.emit_jump(Opcode.Jump)?
+                let rethrow_at: i64 = self.pc()
+                self.patch(finally_enter, rethrow_at)?
+                self.compile_statement(finally_block, depth + 1)?
+                self.emit1(Opcode.Throw, finally_reg)?
+                let end_at: i64 = self.pc()
+                self.patch(over_rethrow, end_at)?
+            None => pass
+        self.release(base)
+        Ok(())
+
+    # Compile a catch clause: its parameter bound to the caught value in
+    # `caught_reg`, in a scope of its own around the body. The parameter
+    # binds like a function parameter, so a `var` of its name in the body
+    # writes it.
+    fn compile_catch(self: @&Compiler, catch_id: NodeId, caught_reg: i64,
+                     depth: i64) -> Result<(), CompileError>
+        let node: Node = match self.ast.node(catch_id)
+            Some(found) => found
+            None => return Err(CompileError.MissingBinding("a catch clause"))
+        let parts: CatchParts = match node
+            Catch(parameter, body) => CatchParts { parameter: parameter, body: body }
+            _ => return Err(CompileError.UnsupportedNode("a try handler that is not a catch"))
+        let name: StrView = match self.ast.node(parts.parameter)
+            Some(parameter_node) =>
+                match parameter_node
+                    Identifier(found) => found
+                    _ => return Err(CompileError.MissingBinding("a catch parameter"))
+            None => return Err(CompileError.MissingBinding("a catch parameter"))
+        let scope_base: i64 = self.scopes.len
+        var bindings: Vec<Binding> = vec_new<Binding>()
+        bindings.push(Binding { name: name, slot: 0, kind: BindingKind.Param })
+        self.push_scope(bindings)
+        self.emit1(Opcode.PushScope, 1)?
+        self.emit2(Opcode.DeclareBinding, 0, 0)?
+        self.emit2(Opcode.InitBinding, 0, caught_reg)?
+        self.compile_statement(parts.body, depth + 1)?
+        self.emit_op(Opcode.PopScope)?
+        self.scopes.truncate(scope_base)
+        Ok(())
+
+    # Compile `return`, supplying undefined when the value is absent. The
+    # value is computed before any finally block the return leaves runs.
     fn compile_return(self: @&Compiler, value: Option<NodeId>,
                       depth: i64) -> Result<(), CompileError>
         let value_reg: i64 = match value
@@ -888,6 +1556,8 @@ impl Compiler
                 let undefined_reg: i64 = self.alloc(1)?
                 self.emit1(Opcode.LoadUndefined, undefined_reg)?
                 undefined_reg
+        let function_base: i64 = self.states[self.top()].control_base
+        self.leave_to(function_base - 1, -1, depth)?
         self.emit1(Opcode.Return, value_reg)?
         self.release(value_reg)
         Ok(())
@@ -966,6 +1636,20 @@ impl Compiler
                 self.emit2(Opcode.MakeClosure, dst, function_index)?
                 self.release(dst + 1)
                 Ok(dst)
+            New(callee, _) =>
+                self.compile_new(id, callee, depth)
+            Sequence(_) =>
+                self.compile_sequence(id, depth)
+            TemplateLiteral(_) =>
+                self.compile_template(id, depth)
+            RegExpLiteral(pattern, flags) =>
+                let dst: i64 = self.alloc(1)?
+                let pattern_index: i64 = self.intern_text(pattern)?
+                let flags_index: i64 = self.intern_text(flags)?
+                self.emit3(Opcode.NewRegExp, dst, pattern_index, flags_index)?
+                Ok(dst)
+            Elision =>
+                Err(CompileError.UnsupportedNode("an array hole outside an array literal"))
             Property(_, _, _) =>
                 Err(CompileError.UnsupportedNode("a property outside an object literal"))
             Spread(_) =>
@@ -976,7 +1660,7 @@ impl Compiler
                 Err(CompileError.UnsupportedNode("a statement in expression position"))
             ExpressionStatement(_) =>
                 Err(CompileError.UnsupportedNode("a statement in expression position"))
-            EmptyStatement =>
+            EmptyStatement | Debugger =>
                 Err(CompileError.UnsupportedNode("a statement in expression position"))
             VariableDeclaration(_, _) =>
                 Err(CompileError.UnsupportedNode("a statement in expression position"))
@@ -985,6 +1669,10 @@ impl Compiler
             If(_, _, _) =>
                 Err(CompileError.UnsupportedNode("a statement in expression position"))
             For(_, _, _, _) =>
+                Err(CompileError.UnsupportedNode("a statement in expression position"))
+            ForIn(_, _, _) =>
+                Err(CompileError.UnsupportedNode("a statement in expression position"))
+            ForOf(_, _, _) =>
                 Err(CompileError.UnsupportedNode("a statement in expression position"))
             While(_, _) =>
                 Err(CompileError.UnsupportedNode("a statement in expression position"))
@@ -997,6 +1685,22 @@ impl Compiler
             Try(_, _, _) =>
                 Err(CompileError.UnsupportedNode("a statement in expression position"))
             Catch(_, _) =>
+                Err(CompileError.UnsupportedNode("a statement in expression position"))
+            With(_, _) =>
+                Err(CompileError.UnsupportedNode("a statement in expression position"))
+            Switch(_, _) =>
+                Err(CompileError.UnsupportedNode("a statement in expression position"))
+
+            SwitchCase(_, _) =>
+                Err(CompileError.UnsupportedNode("a statement in expression position"))
+
+            Break(_) =>
+                Err(CompileError.UnsupportedNode("a statement in expression position"))
+
+            Continue(_) =>
+                Err(CompileError.UnsupportedNode("a statement in expression position"))
+
+            Labeled(_, _) =>
                 Err(CompileError.UnsupportedNode("a statement in expression position"))
 
     # Load `name` into `dst`, from its binding or the global environment.
@@ -1058,6 +1762,22 @@ impl Compiler
         match operator
             Delete =>
                 self.compile_delete(operand, depth)
+            Typeof =>
+                match self.unresolved_name(operand)
+                    Some(name) =>
+                        let dst: i64 = self.alloc(1)?
+                        let value_reg: i64 = self.alloc(1)?
+                        let index: i64 = self.intern_text(name)?
+                        self.emit2(Opcode.LoadGlobalOrUndefined, value_reg, index)?
+                        self.emit2(Opcode.Typeof, dst, value_reg)?
+                        self.release(dst + 1)
+                        Ok(dst)
+                    None =>
+                        let dst: i64 = self.alloc(1)?
+                        let operand_reg: i64 = self.compile_expression(operand, depth + 1)?
+                        self.emit2(Opcode.Typeof, dst, operand_reg)?
+                        self.release(dst + 1)
+                        Ok(dst)
             _ =>
                 let dst: i64 = self.alloc(1)?
                 let operand_reg: i64 = self.compile_expression(operand, depth + 1)?
@@ -1065,6 +1785,19 @@ impl Compiler
                 self.emit2(opcode, dst, operand_reg)?
                 self.release(dst + 1)
                 Ok(dst)
+
+    # The name `id` reads when it is an identifier no binding in scope
+    # declares: a global, which may not exist.
+    fn unresolved_name(self: @Compiler, id: NodeId) -> Option<StrView>
+        match self.ast.node(id)
+            Some(node) =>
+                match node
+                    Identifier(name) =>
+                        if self.resolve(name).is_none()
+                            return Some(name)
+                        None
+                    _ => None
+            None => None
 
     # Compile `delete`: a property or index removes, other operands yield true.
     fn compile_delete(self: @&Compiler, operand: NodeId, depth: i64) -> Result<i64, CompileError>
@@ -1087,13 +1820,20 @@ impl Compiler
                         self.emit_aux(Opcode.DeleteIndex, dst, object_reg, key_reg, slot)?
                         self.release(dst + 1)
                         Ok(dst)
-                    Identifier(_) =>
+                    Identifier(name) =>
                         let dst: i64 = self.alloc(1)?
-                        self.emit2(Opcode.LoadBoolean, dst, 0)?
+                        match self.resolve(name)
+                            Some(_) =>
+                                self.emit2(Opcode.LoadBoolean, dst, 0)?
+                            None =>
+                                let index: i64 = self.intern_text(name)?
+                                self.emit2(Opcode.DeleteGlobal, dst, index)?
                         Ok(dst)
                     _ =>
                         let dst: i64 = self.alloc(1)?
+                        self.compile_expression(operand, depth + 1)?
                         self.emit2(Opcode.LoadBoolean, dst, 1)?
+                        self.release(dst + 1)
                         Ok(dst)
             None =>
                 Err(CompileError.MissingBinding("a delete operand"))
@@ -1317,11 +2057,13 @@ impl Compiler
     # Compile a call, keeping the receiver for a method call.
     fn compile_call(self: @&Compiler, node_id: NodeId, callee: NodeId,
                     depth: i64) -> Result<i64, CompileError>
+        if self.has_spread_argument(node_id)
+            return self.compile_spread_call(Opcode.CallSpread, node_id, callee, depth)
         match self.ast.node(callee)
             Some(callee_node) =>
                 match callee_node
                     Member(object, name) =>
-                        self.compile_method_call(node_id, object, name, depth)
+                        self.compile_method_call(node_id, callee, object, name, depth)
                     Index(object, key) =>
                         self.compile_computed_call(node_id, object, key, depth)
                     _ =>
@@ -1332,6 +2074,107 @@ impl Compiler
     # Compile `callee(...)`: this is undefined.
     fn compile_plain_call(self: @&Compiler, node_id: NodeId, callee: NodeId,
                           depth: i64) -> Result<i64, CompileError>
+        self.compile_callee_and_args(Opcode.Call, node_id, callee, depth)
+
+    # Compile `new callee(...)`.
+    fn compile_new(self: @&Compiler, node_id: NodeId, callee: NodeId,
+                   depth: i64) -> Result<i64, CompileError>
+        if self.has_spread_argument(node_id)
+            return self.compile_spread_call(Opcode.ConstructSpread, node_id, callee, depth)
+        self.compile_callee_and_args(Opcode.Construct, node_id, callee, depth)
+
+    # True when a Call or New node passes a `...spread` argument.
+    fn has_spread_argument(self: @Compiler, node_id: NodeId) -> bool
+        let count: i64 = self.ast.child_count(node_id)
+        for at in 1..count
+            match self.ast.child(node_id, at)
+                Some(arg) =>
+                    match self.ast.node(arg)
+                        Some(arg_node) =>
+                            match arg_node
+                                Spread(_) => return true
+                                _ => pass
+                        None => pass
+                None => pass
+        false
+
+    # Compile a call or `new` whose arguments include a spread: the callee
+    # and its receiver, then the arguments gathered into one array, then
+    # `op` over them. A method call keeps its receiver; any other call's is
+    # undefined.
+    fn compile_spread_call(self: @&Compiler, op: Opcode, node_id: NodeId, callee: NodeId,
+                           depth: i64) -> Result<i64, CompileError>
+        let dst: i64 = self.alloc(1)?
+        let this_reg: i64 = self.alloc(1)?
+        let callee_node: Node = match self.ast.node(callee)
+            Some(found) => found
+            None => return Err(CompileError.MissingBinding("a callee"))
+        var is_method: bool = false
+        if op == Opcode.CallSpread
+            match callee_node
+                Member(object, name) =>
+                    let object_reg: i64 = self.compile_expression(object, depth + 1)?
+                    self.emit2(Opcode.Move, this_reg, object_reg)?
+                    self.release(this_reg + 1)
+                    let key: i64 = self.intern_text(name)?
+                    let load_slot: u32 = self.reserve_feedback()
+                    self.emit_aux(Opcode.GetProperty, dst, this_reg, key, load_slot)?
+                    is_method = true
+                Index(object, key_id) =>
+                    let object_reg: i64 = self.compile_expression(object, depth + 1)?
+                    self.emit2(Opcode.Move, this_reg, object_reg)?
+                    self.release(this_reg + 1)
+                    let key_reg: i64 = self.compile_expression(key_id, depth + 1)?
+                    let load_slot: u32 = self.reserve_feedback()
+                    self.emit_aux(Opcode.GetIndex, dst, this_reg, key_reg, load_slot)?
+                    is_method = true
+                _ => pass
+        if not is_method
+            let callee_reg: i64 = self.compile_expression(callee, depth + 1)?
+            self.emit2(Opcode.Move, dst, callee_reg)?
+            self.emit1(Opcode.LoadUndefined, this_reg)?
+        self.release(this_reg + 1)
+        let args_reg: i64 = self.alloc(1)?
+        self.emit1(Opcode.NewArray, args_reg)?
+        self.push_elements(args_reg, node_id, 1, depth)?
+        let slot: u32 = self.reserve_feedback()
+        self.name_callee(slot, callee)
+        self.emit_aux(op, dst, args_reg, 0, slot)?
+        self.release(dst + 1)
+        Ok(dst)
+
+    # Record how the source spells `callee` against the site `slot` (a call,
+    # or a for-of's iterable), when it is a name or a chain of `.name` reads.
+    fn name_callee(self: @&Compiler, slot: u32, callee: NodeId)
+        var text: String = string_new()
+        if self.spell_callee(callee, @&text)
+            let top: i64 = self.top()
+            self.states[top].func.name_site(slot, text.as_view())
+
+    # Append the spelling of `id` to `out`; false for an expression that is
+    # not a name, `this` or a `.name` read of one.
+    fn spell_callee(self: @Compiler, id: NodeId, out: @&String) -> bool
+        let node: Node = match self.ast.node(id)
+            Some(found) => found
+            None => return false
+        match node
+            Identifier(name) =>
+                out.push_str(name)
+                true
+            This =>
+                out.push_str("this")
+                true
+            Member(object, name) =>
+                if not self.spell_callee(object, out)
+                    return false
+                out.push_str(".")
+                out.push_str(name)
+                true
+            _ => false
+
+    # Compile a Call or New node's callee and arguments, then `op` over them.
+    fn compile_callee_and_args(self: @&Compiler, op: Opcode, node_id: NodeId, callee: NodeId,
+                               depth: i64) -> Result<i64, CompileError>
         let argc: i64 = self.ast.child_count(node_id) - 1
         let dst: i64 = self.alloc(1)?
         let callee_reg: i64 = self.compile_expression(callee, depth + 1)?
@@ -1345,12 +2188,47 @@ impl Compiler
             let arg_reg: i64 = self.compile_expression(arg_id, depth + 1)?
             self.emit2(Opcode.Move, arg_base + i, arg_reg)?
         let slot: u32 = self.reserve_feedback()
-        self.emit_aux(Opcode.Call, dst, arg_base, argc, slot)?
+        self.name_callee(slot, callee)
+        self.emit_aux(op, dst, arg_base, argc, slot)?
         self.release(dst + 1)
         Ok(dst)
 
+    # Compile `a, b, ...`: every operand in order, the value of the last.
+    fn compile_sequence(self: @&Compiler, node_id: NodeId, depth: i64) -> Result<i64, CompileError>
+        let dst: i64 = self.alloc(1)?
+        self.emit1(Opcode.LoadUndefined, dst)?
+        let count: i64 = self.ast.child_count(node_id)
+        for at in 0..count
+            let operand: NodeId = match self.ast.child(node_id, at)
+                Some(found) => found
+                None => return Err(CompileError.MissingBinding("a sequence operand"))
+            let value_reg: i64 = self.compile_expression(operand, depth + 1)?
+            if at == count - 1
+                self.emit2(Opcode.Move, dst, value_reg)?
+            self.release(dst + 1)
+        Ok(dst)
+
+    # Compile a template literal: its first string part, then each
+    # substitution through ToString and each later part, concatenated.
+    fn compile_template(self: @&Compiler, node_id: NodeId, depth: i64) -> Result<i64, CompileError>
+        let dst: i64 = self.alloc(1)?
+        let empty: i64 = self.intern_text("")?
+        self.emit2(Opcode.LoadString, dst, empty)?
+        let count: i64 = self.ast.child_count(node_id)
+        for at in 0..count
+            let part: NodeId = match self.ast.child(node_id, at)
+                Some(found) => found
+                None => return Err(CompileError.MissingBinding("a template part"))
+            let value_reg: i64 = self.compile_expression(part, depth + 1)?
+            let is_substitution: bool = (at % 2) == 1
+            if is_substitution
+                self.emit2(Opcode.ToString, value_reg, value_reg)?
+            self.emit3(Opcode.Add, dst, dst, value_reg)?
+            self.release(dst + 1)
+        Ok(dst)
+
     # Compile `object.name(...)`, whose receiver is `object`.
-    fn compile_method_call(self: @&Compiler, node_id: NodeId, object: NodeId,
+    fn compile_method_call(self: @&Compiler, node_id: NodeId, callee: NodeId, object: NodeId,
                            name: StrView, depth: i64) -> Result<i64, CompileError>
         let argc: i64 = self.ast.child_count(node_id) - 1
         let dst: i64 = self.alloc(1)?
@@ -1369,6 +2247,7 @@ impl Compiler
             let arg_reg: i64 = self.compile_expression(arg_id, depth + 1)?
             self.emit2(Opcode.Move, arg_base + i, arg_reg)?
         let call_slot: u32 = self.reserve_feedback()
+        self.name_callee(call_slot, callee)
         self.emit_aux(Opcode.CallMethod, dst, arg_base, argc, call_slot)?
         self.release(dst + 1)
         Ok(dst)
@@ -1442,8 +2321,16 @@ impl Compiler
     fn compile_array(self: @&Compiler, node_id: NodeId, depth: i64) -> Result<i64, CompileError>
         let dst: i64 = self.alloc(1)?
         self.emit1(Opcode.NewArray, dst)?
+        self.push_elements(dst, node_id, 0, depth)?
+        self.release(dst + 1)
+        Ok(dst)
+
+    # Append the children of `node_id` from `first` on to the array in
+    # `dst`: a spread's elements, a hole, or a value.
+    fn push_elements(self: @&Compiler, dst: i64, node_id: NodeId, first: i64,
+                     depth: i64) -> Result<(), CompileError>
         let count: i64 = self.ast.child_count(node_id)
-        for at in 0..count
+        for at in first..count
             let element: NodeId = match self.ast.child(node_id, at)
                 Some(found) => found
                 None => return Err(CompileError.MissingBinding("an array element"))
@@ -1453,13 +2340,15 @@ impl Compiler
                         Spread(inner) =>
                             let source: i64 = self.compile_expression(inner, depth + 1)?
                             self.emit2(Opcode.SpreadArray, dst, source)?
+                        Elision =>
+                            self.emit1(Opcode.ArrayHole, dst)?
                         _ =>
                             let value_reg: i64 = self.compile_expression(element, depth + 1)?
                             self.emit2(Opcode.ArrayPush, dst, value_reg)?
                 None =>
                     return Err(CompileError.MissingBinding("an array element"))
-        self.release(dst + 1)
-        Ok(dst)
+            self.release(dst + 1)
+        Ok(())
 
     # Compile an object literal, including spreads.
     fn compile_object(self: @&Compiler, node_id: NodeId, depth: i64) -> Result<i64, CompileError>
@@ -1499,19 +2388,32 @@ impl Compiler
                 match key_node
                     Identifier(name) =>
                         let key: i64 = self.intern_text(name)?
-                        let value_reg: i64 = self.compile_expression(value_id, depth + 1)?
+                        let value_reg: i64 = self.compile_property_value(kind, value_id, depth)?
                         self.emit3(ops.by_name, dst, value_reg, key)?
                     StringLiteral(text) =>
                         let key: i64 = self.intern_text(text)?
-                        let value_reg: i64 = self.compile_expression(value_id, depth + 1)?
+                        let value_reg: i64 = self.compile_property_value(kind, value_id, depth)?
                         self.emit3(ops.by_name, dst, value_reg, key)?
                     _ =>
                         let key_reg: i64 = self.compile_expression(key_id, depth + 1)?
-                        let value_reg: i64 = self.compile_expression(value_id, depth + 1)?
+                        let value_reg: i64 = self.compile_property_value(kind, value_id, depth)?
                         self.emit3(ops.computed, dst, key_reg, value_reg)?
             None =>
                 return Err(CompileError.MissingBinding("a property key"))
         Ok(())
+
+    # A property's value: an expression, or for a getter or setter its
+    # function, which does not bind its key as its own name.
+    fn compile_property_value(self: @&Compiler, kind: PropertyKind, value_id: NodeId,
+                              depth: i64) -> Result<i64, CompileError>
+        match kind
+            PropertyKind.Init =>
+                self.compile_expression(value_id, depth + 1)
+            PropertyKind.Get | PropertyKind.Set =>
+                let function_index: i64 = self.compile_closure(value_id, OwnName.Unbound, depth + 2)?
+                let value_reg: i64 = self.alloc(1)?
+                self.emit2(Opcode.MakeClosure, value_reg, function_index)?
+                Ok(value_reg)
 
     # UnsupportedNode(`what`) unless `id` is a Function node.
     fn require_function(self: @Compiler, id: NodeId, what: StrView) -> Result<(), CompileError>

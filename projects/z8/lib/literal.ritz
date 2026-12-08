@@ -1,0 +1,280 @@
+# literal: the values of JavaScript's literal tokens: a string or template
+# chunk's cooked text, a number literal's value and an identifier written
+# with `\u` escapes. The lexer has already checked each token's shape
+# (lib/lex.ritz); this reads what it means.
+#
+# Cooked text is UTF-8. A `\u` escape that names a lone surrogate has no
+# UTF-8 form and is cooked as U+FFFD.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.value { number_is_nan, string_to_number }
+
+const RADIX_OCTAL: i64 = 8
+const RADIX_HEX: i64 = 16
+
+# The digits of `\xHH` and of `\uHHHH`.
+const HEX_ESCAPE_DIGITS: i64 = 2
+const UNICODE_ESCAPE_DIGITS: i64 = 4
+
+# The largest legacy octal escape, `\377`.
+const MAX_OCTAL_ESCAPE: i64 = 255
+
+const LAST_CODE_POINT: i64 = 0x10FFFF
+
+# UTF-16 surrogate ranges, for joining `😀` into one code point.
+const HIGH_SURROGATE_FIRST: i64 = 0xD800
+const HIGH_SURROGATE_LAST: i64 = 0xDBFF
+const LOW_SURROGATE_FIRST: i64 = 0xDC00
+const LOW_SURROGATE_LAST: i64 = 0xDFFF
+const SUPPLEMENTARY_BASE: i64 = 0x10000
+const SURROGATE_SHIFT: i64 = 10
+
+# U+2028 and U+2029, which end a line continuation, as UTF-8.
+const SEPARATOR_LEAD: u8 = 0xE2
+const SEPARATOR_MIDDLE: u8 = 0x80
+const LINE_SEPARATOR_LAST: u8 = 0xA8
+const PARAGRAPH_SEPARATOR_LAST: u8 = 0xA9
+const SEPARATOR_LEN: i64 = 3
+
+# Why a literal's text has no value.
+pub enum LiteralError
+    BadEscape(i64)          # the byte offset of the escape, within the text
+    BadNumber
+
+# Which literal a chunk of text is cooked for: a template keeps no legacy
+# octal escape and turns each CRLF or CR into LF.
+pub enum Quoting
+    StringQuotes
+    TemplateQuotes
+
+fn hex_digit(c: u8) -> Option<i64>
+    if c >= '0' and c <= '9'
+        return Some((c - '0') as i64)
+    if c >= 'a' and c <= 'f'
+        return Some((c - 'a') as i64 + 10)
+    if c >= 'A' and c <= 'F'
+        return Some((c - 'A') as i64 + 10)
+    None
+
+fn is_octal_digit(c: u8) -> bool
+    c >= '0' and c <= '7'
+
+# The value of the `count` hex digits at `at`, or None when one is not a hex
+# digit or the text ends first.
+fn hex_run(text: StrView, at: i64, count: i64) -> Option<i64>
+    if at + count > text.len
+        return None
+    var value: i64 = 0
+    for i in 0..count
+        match hex_digit(text.get(at + i))
+            Some(d) => value = value * RADIX_HEX + d
+            None => return None
+    Some(value)
+
+# A code point escape after its `\u`, at `at`: `HHHH` or `{H...}`. The value
+# and the offset just past the escape.
+struct Escaped
+    value: i64
+    next: i64
+
+fn unicode_escape(text: StrView, at: i64) -> Option<Escaped>
+    if at < text.len and text.get(at) == '{'
+        var i: i64 = at + 1
+        var value: i64 = 0
+        while i < text.len and text.get(i) != '}'
+            match hex_digit(text.get(i))
+                Some(d) =>
+                    value = value * RADIX_HEX + d
+                    if value > LAST_CODE_POINT
+                        return None
+                None => return None
+            i += 1
+        if i >= text.len or i == at + 1
+            return None
+        return Some(Escaped { value: value, next: i + 1 })
+    match hex_run(text, at, UNICODE_ESCAPE_DIGITS)
+        Some(value) => Some(Escaped { value: value, next: at + UNICODE_ESCAPE_DIGITS })
+        None => None
+
+# A `😀` pair as one code point: `high` joined with the low
+# surrogate escape at `at`, when one is there.
+fn low_surrogate_after(text: StrView, at: i64, high: i64) -> Option<Escaped>
+    if high < HIGH_SURROGATE_FIRST or high > HIGH_SURROGATE_LAST
+        return None
+    if at + 1 >= text.len or text.get(at) != '\\' or text.get(at + 1) != 'u'
+        return None
+    match unicode_escape(text, at + 2)
+        Some(low) =>
+            if low.value < LOW_SURROGATE_FIRST or low.value > LOW_SURROGATE_LAST
+                return None
+            let high_bits: i64 = (high - HIGH_SURROGATE_FIRST) << SURROGATE_SHIFT
+            let joined: i64 = SUPPLEMENTARY_BASE + high_bits + (low.value - LOW_SURROGATE_FIRST)
+            Some(Escaped { value: joined, next: low.next })
+        None => None
+
+# The length of the line terminator at `at`, or 0 when there is none there.
+fn line_terminator_len(text: StrView, at: i64) -> i64
+    let c: u8 = text.get(at)
+    if c == '\n'
+        return 1
+    if c == '\r'
+        if at + 1 < text.len and text.get(at + 1) == '\n'
+            return 2
+        return 1
+    if c == SEPARATOR_LEAD and at + 2 < text.len and text.get(at + 1) == SEPARATOR_MIDDLE
+        let last: u8 = text.get(at + 2)
+        if last == LINE_SEPARATOR_LAST or last == PARAGRAPH_SEPARATOR_LAST
+            return SEPARATOR_LEN
+    0
+
+# A legacy octal escape `\NNN` at `at` (its first digit): at most three
+# digits and at most 255. Only string literals in sloppy code have them.
+fn octal_escape(text: StrView, at: i64) -> Escaped
+    var value: i64 = 0
+    var i: i64 = at
+    while i < text.len and i < at + 3 and is_octal_digit(text.get(i))
+        let next: i64 = value * RADIX_OCTAL + ((text.get(i) - '0') as i64)
+        if next > MAX_OCTAL_ESCAPE
+            break
+        value = next
+        i += 1
+    Escaped { value: value, next: i }
+
+# One escape at `at` (its backslash) cooked onto `out`; the offset after it.
+fn cook_escape(text: StrView, at: i64, quoting: Quoting, out: @&String) -> Result<i64, LiteralError>
+    let bad: LiteralError = LiteralError.BadEscape(at)
+    if at + 1 >= text.len
+        return Err(bad)
+    let c: u8 = text.get(at + 1)
+    let continuation: i64 = line_terminator_len(text, at + 1)
+    if continuation > 0
+        return Ok(at + 1 + continuation)
+    match c
+        'n' => out.push('\n')
+        't' => out.push('\t')
+        'r' => out.push('\r')
+        'b' => out.push(0x08)
+        'f' => out.push(0x0C)
+        'v' => out.push(0x0B)
+        'x' =>
+            match hex_run(text, at + 2, HEX_ESCAPE_DIGITS)
+                Some(value) =>
+                    out.push_char(value as u32)
+                    return Ok(at + 2 + HEX_ESCAPE_DIGITS)
+                None => return Err(bad)
+        'u' =>
+            match unicode_escape(text, at + 2)
+                Some(e) =>
+                    match low_surrogate_after(text, e.next, e.value)
+                        Some(pair) =>
+                            out.push_char(pair.value as u32)
+                            return Ok(pair.next)
+                        None =>
+                            out.push_char(e.value as u32)
+                            return Ok(e.next)
+                None => return Err(bad)
+        _ =>
+            if is_octal_digit(c)
+                let followed: bool = at + 2 < text.len and is_octal_digit(text.get(at + 2))
+                if c == '0' and not followed
+                    out.push(0)
+                    return Ok(at + 2)
+                match quoting
+                    TemplateQuotes => return Err(bad)
+                    StringQuotes =>
+                        let e: Escaped = octal_escape(text, at + 1)
+                        out.push_char(e.value as u32)
+                        return Ok(e.next)
+            if (c == '8' or c == '9') and quoting == Quoting.TemplateQuotes
+                return Err(bad)
+            out.push(c)
+    Ok(at + 2)
+
+# The cooked value of a literal's body (the text between its quotes, or a
+# template chunk between its delimiters): escapes decoded, line
+# continuations removed and, in a template, each CRLF or CR read as LF.
+pub fn cook(text: StrView, quoting: Quoting) -> Result<String, LiteralError>
+    var out: String = string_new()
+    var i: i64 = 0
+    while i < text.len
+        let c: u8 = text.get(i)
+        if c == '\\'
+            i = cook_escape(text, i, quoting, @&out)?
+        else if c == '\r' and quoting == Quoting.TemplateQuotes
+            out.push('\n')
+            i += line_terminator_len(text, i)
+        else
+            out.push(c)
+            i += 1
+    Ok(out)
+
+# `text` without its numeric separators (`1_000` is `1000`).
+fn without_separators(text: StrView) -> String
+    var out: String = string_new()
+    for c in text
+        if c != '_'
+            out.push(c)
+    out
+
+# Whether `digits`, after a leading `0`, is a legacy octal literal (`017`)
+# rather than a decimal one that only looks like it (`019`).
+fn is_legacy_octal(digits: StrView) -> bool
+    if digits.len < 2 or digits.get(0) != '0'
+        return false
+    for i in 1..digits.len
+        if not is_octal_digit(digits.get(i))
+            return false
+    true
+
+fn octal_value(digits: StrView) -> f64
+    var value: f64 = 0.0
+    for i in 1..digits.len
+        value = value * (RADIX_OCTAL as f64) + ((digits.get(i) - '0') as f64)
+    value
+
+# The value of a numeric literal token: decimal, `0x`/`0o`/`0b`, legacy
+# octal (`017`) or a decimal with a leading zero (`019`), separators
+# allowed. BadNumber when the text is not one.
+pub fn number_value(text: StrView) -> Result<f64, LiteralError>
+    let plain: String = without_separators(text)
+    let digits: StrView = plain.as_view()
+    if digits.is_empty()
+        return Err(LiteralError.BadNumber)
+    if is_legacy_octal(digits)
+        return Ok(octal_value(digits))
+    var leading_zeros: i64 = 0
+    while leading_zeros + 1 < digits.len and digits.get(leading_zeros) == '0' and
+        digits.get(leading_zeros + 1) >= '0' and digits.get(leading_zeros + 1) <= '9'
+        leading_zeros += 1
+    let n: f64 = string_to_number(digits.skip(leading_zeros))
+    if number_is_nan(n)
+        return Err(LiteralError.BadNumber)
+    Ok(n)
+
+# An identifier's name with its `\u` escapes decoded. BadEscape when one is
+# not a code point escape.
+pub fn identifier_name(text: StrView) -> Result<String, LiteralError>
+    var out: String = string_new()
+    var i: i64 = 0
+    while i < text.len
+        let c: u8 = text.get(i)
+        if c == '\\'
+            if i + 1 >= text.len or text.get(i + 1) != 'u'
+                return Err(LiteralError.BadEscape(i))
+            match unicode_escape(text, i + 2)
+                Some(e) =>
+                    out.push_char(e.value as u32)
+                    i = e.next
+                None => return Err(LiteralError.BadEscape(i))
+        else
+            out.push(c)
+            i += 1
+    Ok(out)
+
+# Whether an identifier's text has an escape to decode.
+pub fn has_escape(text: StrView) -> bool
+    text.find_byte('\\') < text.len

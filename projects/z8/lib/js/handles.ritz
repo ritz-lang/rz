@@ -1,0 +1,163 @@
+# handles: the parse handle table the grammar's actions share (lib/js/ast.ritz
+# says what a handle is), and the text helpers that turn a token into a
+# node's text. The generated parser passes every action the `*Parser` it
+# runs on; these take it the same way.
+#
+# A value an action cannot accept is a hard SyntaxError: it is kept in
+# p.syntax and every rule fails from then on.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+import lib.ast { ChildRun, FunctionKind, Node, NodeId }
+import lib.literal { LiteralError, Quoting, cook, has_escape, identifier_name }
+import ast { Parsed, Parser }
+import tokens_gen
+
+# How many handles one parse may make. Past it the source is refused rather
+# than grown without bound: a handle is an i32.
+const MAX_PARSED: i64 = 16_777_216
+
+# The bytes that open and close each kind of quoted token.
+const QUOTE_LEN: i64 = 1
+const SUBSTITUTION_OPEN_LEN: i64 = 2       # `${`
+
+
+# The token the parse last consumed, where an action's error is reported.
+pub fn last_parsed_token(p: *Parser) -> JsToken
+    if p.tokens.len == 0
+        return token_new(TOK_EOF, strview_empty(), 1, 0)
+    var at: i64 = (p.pos as i64) - 1
+    if at < 0
+        at = 0
+    if at >= p.tokens.len
+        at = p.tokens.len - 1
+    p.tokens.get(at)
+
+# Fail the parse at `at` because of `why`. The first hard error is the one
+# reported. Returns 0, the value of a rule that read nothing.
+pub fn fail_parse(p: *Parser, at: JsToken, why: StrView) -> i32
+    match p.syntax
+        Some(_) => pass
+        None => p.syntax = Some(SyntaxError.Invalid(at, why))
+    p.error = 1
+    0
+
+# fail_parse at the token the parse last consumed.
+pub fn fail_here(p: *Parser, why: StrView) -> i32
+    fail_parse(p, last_parsed_token(p), why)
+
+pub fn keep_parsed(p: *Parser, what: Parsed) -> i32
+    if p.parsed.len >= MAX_PARSED
+        return fail_here(p, "the program is too large to parse")
+    p.parsed.push(what)
+    p.parsed.len as i32
+
+pub fn add_node(p: *Parser, node: Node) -> i32
+    let id: NodeId = p.tree.add(node)
+    keep_parsed(p, Parsed.Tree(id))
+
+pub fn parsed_at(p: *Parser, h: i32) -> Option<Parsed>
+    let index: i64 = (h as i64) - 1
+    if index < 0 or index >= p.parsed.len
+        return None
+    Some(p.parsed.get(index))
+
+# The node handle `h` names. A handle of another kind means the grammar
+# passed a list where a node belongs: the parse fails, and the placeholder
+# returned never leaves it.
+pub fn node_of(p: *Parser, h: i32) -> NodeId
+    match parsed_at(p, h)
+        Some(what) =>
+            match what
+                Tree(id) => return id
+                _ => pass
+        None => pass
+    fail_here(p, "internal parser error: a value is not a node")
+    p.tree.add(Node.EmptyStatement)
+
+# The node `h` names, or None for 0: an optional part that was absent.
+pub fn optional_node(p: *Parser, h: i32) -> Option<NodeId>
+    if h == 0
+        return None
+    Some(node_of(p, h))
+
+pub fn empty_child_run(p: *Parser) -> ChildRun
+    let none: Vec<NodeId> = vec_new<NodeId>()
+    p.tree.add_children(@none)
+
+# The list `h` names; 0, an absent list, is the empty one.
+pub fn run_of(p: *Parser, h: i32) -> ChildRun
+    if h == 0
+        return empty_child_run(p)
+    match parsed_at(p, h)
+        Some(what) =>
+            match what
+                Run(run) => return run
+                _ => pass
+        None => pass
+    fail_here(p, "internal parser error: a value is not a list")
+    empty_child_run(p)
+
+# The nodes `items` name, as one child run.
+pub fn run_from(p: *Parser, items: @Vec<i32>) -> ChildRun
+    var ids: Vec<NodeId> = vec_new<NodeId>()
+    for i in 0..items.len
+        ids.push(node_of(p, items.get(i)))
+    p.tree.add_children(@ids)
+
+pub fn is_identifier_node(p: *Parser, id: NodeId) -> bool
+    match p.tree.node(id)
+        Some(node) =>
+            match node
+                Identifier(_) => true
+                _ => false
+        None => false
+
+# ----------------------------------------------------------------------------
+# Text
+# ----------------------------------------------------------------------------
+
+# An identifier or keyword token's name: a view into the source, or its
+# decoded text when it is written with escapes.
+pub fn name_text(p: *Parser, t: JsToken) -> Option<StrView>
+    if not has_escape(t.text)
+        return Some(t.text)
+    match identifier_name(t.text)
+        Ok(name) => Some(p.tree.keep_text(name))
+        Err(_) => None
+
+# A StringLiteral node of `body` cooked, or the parse's failure at `t`.
+pub fn cooked_string(p: *Parser, t: JsToken, body: StrView, quoting: Quoting) -> i32
+    match cook(body, quoting)
+        Ok(text) => add_node(p, Node.StringLiteral(p.tree.keep_text(text)))
+        Err(e) => fail_parse(p, t, literal_message(e))
+
+pub fn literal_message(e: LiteralError) -> StrView
+    match e
+        BadEscape(_) => "invalid escape sequence"
+        BadNumber => "invalid number literal"
+
+# A string literal's text between its quotes.
+pub fn quoted_body(t: JsToken) -> StrView
+    t.text.slice(QUOTE_LEN, t.text.len - QUOTE_LEN)
+
+# A template chunk's text between its delimiters: "`" or "}" before it,
+# "`" or "${" after it.
+fn template_body(t: JsToken) -> StrView
+    var close: i64 = QUOTE_LEN
+    if t.text.ends_with("${")
+        close = SUBSTITUTION_OPEN_LEN
+    t.text.slice(QUOTE_LEN, t.text.len - close)
+
+pub fn template_part(p: *Parser, t: JsToken) -> i32
+    cooked_string(p, t, template_body(t), Quoting.TemplateQuotes)
+
+pub fn unknown_operator(p: *Parser, at: JsToken) -> i32
+    fail_parse(p, at, "internal parser error: an unknown operator")
+
+# A Function node of `kind`.
+pub fn function_node(p: *Parser, kind: FunctionKind, name: Option<StrView>, params: i32,
+                 body: i32) -> i32
+    add_node(p, Node.Function(kind, name, run_of(p, params), node_of(p, body)))

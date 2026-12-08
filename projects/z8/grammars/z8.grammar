@@ -1,0 +1,641 @@
+# z8's JavaScript grammar: ECMAScript scripts, tokens to the AST in
+# lib/ast.ritz. ritzgen generates lib/js/parser.ritz and lib/js/tokens_gen.ritz
+# from it (`make -C projects/z8 regen`); the host side is lib/js/: the lexer
+# bridge (js_lex.ritz), the Parser (ast.ritz) and the actions that build nodes
+# (ast_helpers.ritz). docs/DESIGN.md §3.1 says what each directive is for.
+#
+# Every rule's value is a parse handle (lib/js/ast_helpers.ritz): a node, a
+# list of nodes, or a pending operator or call tail, as an i32 above 0. A rule
+# that read nothing returns 0, which ends an `x*`. Operators that associate
+# left are read as an operand and a run of tails the action folds, so no
+# operand is parsed twice; the rules a failed alternative may re-read are
+# `%memo`.
+%tokens
+IDENT           = /[A-Za-z_$][A-Za-z0-9_$]*/
+PRIVATE_NAME    = /#[A-Za-z_$][A-Za-z0-9_$]*/
+NUMBER          = /[0-9][0-9_]*/
+BIGINT          = /[0-9]+n/
+STRING          = /"[^"]*"/
+REGEX           = /\/[^\/\n]+\/[a-z]*/
+TEMPLATE        = /`[^`]*`/
+TEMPLATE_HEAD   = /`[^`]*\$\{/
+TEMPLATE_MIDDLE = /\}[^`]*\$\{/
+TEMPLATE_TAIL   = /\}[^`]*`/
+LBRACE          = "{"
+RBRACE          = "}"
+LPAREN          = "("
+RPAREN          = ")"
+LBRACKET        = "["
+RBRACKET        = "]"
+DOT             = "."
+ELLIPSIS        = "..."
+SEMICOLON       = ";"
+COMMA           = ","
+COLON           = ":"
+QUESTION        = "?"
+QUESTION_DOT    = "?."
+FAT_ARROW       = "=>"
+ASSIGN          = "="
+PLUS_EQ         = "+="
+MINUS_EQ        = "-="
+STAR_EQ         = "*="
+SLASH_EQ        = "/="
+PERCENT_EQ      = "%="
+STARSTAR_EQ     = "**="
+SHL_EQ          = "<<="
+SHR_EQ          = ">>="
+USHR_EQ         = ">>>="
+AMP_EQ          = "&="
+PIPE_EQ         = "|="
+CARET_EQ        = "^="
+ANDAND_EQ       = "&&="
+OROR_EQ         = "||="
+NULLISH_EQ      = "??="
+PLUSPLUS        = "++"
+MINUSMINUS      = "--"
+OROR            = "||"
+ANDAND          = "&&"
+NULLISH         = "??"
+PIPE            = "|"
+CARET           = "^"
+AMP             = "&"
+EQ              = "=="
+NE              = "!="
+EQ_STRICT       = "==="
+NE_STRICT       = "!=="
+LT              = "<"
+LE              = "<="
+GT              = ">"
+GE              = ">="
+SHL             = "<<"
+SHR             = ">>"
+USHR            = ">>>"
+PLUS            = "+"
+MINUS           = "-"
+STAR            = "*"
+SLASH           = "/"
+PERCENT         = "%"
+STARSTAR        = "**"
+BANG            = "!"
+TILDE           = "~"
+BREAK           = "break"
+CASE            = "case"
+CATCH           = "catch"
+CLASS           = "class"
+CONST           = "const"
+CONTINUE        = "continue"
+DEBUGGER        = "debugger"
+DEFAULT         = "default"
+DELETE          = "delete"
+DO              = "do"
+ELSE            = "else"
+ENUM            = "enum"
+EXPORT          = "export"
+EXTENDS         = "extends"
+FALSE           = "false"
+FINALLY         = "finally"
+FOR             = "for"
+FUNCTION        = "function"
+IF              = "if"
+IMPORT          = "import"
+IN              = "in"
+INSTANCEOF      = "instanceof"
+NEW             = "new"
+NULL            = "null"
+RETURN          = "return"
+SUPER           = "super"
+SWITCH          = "switch"
+THIS            = "this"
+THROW           = "throw"
+TRUE            = "true"
+TRY             = "try"
+TYPEOF          = "typeof"
+VAR             = "var"
+VOID            = "void"
+WHILE           = "while"
+WITH            = "with"
+
+# Words that are identifiers everywhere but where these rules read them.
+%soft
+LET             = "let"
+OF              = "of"
+GET             = "get"
+SET             = "set"
+
+%asi SEMICOLON RBRACE
+
+# The lexer never guesses: `/` is a regex only where an expression starts,
+# and `}` continues a template only inside a substitution.
+%rescan
+REGEX           = SLASH rescan_regex
+REGEX           = SLASH_EQ rescan_regex
+TEMPLATE_MIDDLE = RBRACE rescan_template
+TEMPLATE_TAIL   = RBRACE rescan_template
+
+# `( ... )` is read once and read again as parameters when `=>` follows.
+%cover
+arrow_params = paren_cover reinterpret_arrow_params
+
+%lexer lib.lex js_lex
+
+# z8's lexer has a Token of its own; the parser's is JsToken.
+%token_type JsToken
+
+%depth 20000
+
+%start program
+
+%memo
+paren_cover
+lhs
+
+%grammar
+program -> i32
+    : statement_list_item* { build_program(p, $1) }
+    ;
+
+# ---------------------------------------------------------------------------
+# Statements
+# ---------------------------------------------------------------------------
+
+statement_list_item -> i32
+    : function_declaration
+    | lexical_declaration
+    | statement
+    ;
+
+statement -> i32
+    : block
+    | variable_statement
+    | SEMICOLON { build_empty_statement(p) }
+    | if_statement
+    | DO statement WHILE LPAREN expression RPAREN SEMICOLON? { build_do_while(p, $2, $5) }
+    | WHILE LPAREN expression RPAREN statement { build_while_loop(p, $3, $5) }
+    | for_statement
+    | CONTINUE NO_NEWLINE IDENT ASI { build_continue_statement(p, $3) }
+    | CONTINUE ASI { build_continue_statement(p, $1) }
+    | BREAK NO_NEWLINE IDENT ASI { build_break_statement(p, $3) }
+    | BREAK ASI { build_break_statement(p, $1) }
+    | RETURN NO_NEWLINE expression ASI { build_return_statement(p, $3) }
+    | RETURN ASI { build_return_statement(p, 0) }
+    | WITH LPAREN expression RPAREN statement { build_with_statement(p, $3, $5) }
+    | SWITCH LPAREN expression RPAREN LBRACE case_clause* RBRACE { build_switch_statement(p, $3, $6) }
+    | IDENT COLON labelled_item { build_labelled(p, $1, $3) }
+    | THROW NO_NEWLINE expression ASI { build_throw_statement(p, $3) }
+    | try_statement
+    | DEBUGGER ASI { build_debugger_statement(p) }
+    | expression_statement
+    ;
+
+labelled_item -> i32
+    : function_declaration
+    | statement
+    ;
+
+expression_statement -> i32
+    : !LBRACE !FUNCTION expression ASI { build_expression_statement(p, $3) }
+    ;
+
+block -> i32
+    : LBRACE statement_list_item* RBRACE { build_block(p, $2) }
+    ;
+
+variable_statement -> i32
+    : VAR declarator_list ASI { build_declaration(p, $1, $2) }
+    ;
+
+lexical_declaration -> i32
+    : LET declarator_list ASI { build_declaration(p, $1, $2) }
+    | CONST declarator_list ASI { build_declaration(p, $1, $2) }
+    ;
+
+declarator_list -> i32
+    : declarator more_declarator* { build_list(p, $1, $2) }
+    ;
+
+more_declarator -> i32
+    : COMMA declarator { $2 }
+    ;
+
+declarator -> i32
+    : IDENT initializer? { build_declarator(p, $1, $2) }
+    ;
+
+initializer -> i32
+    : ASSIGN assignment { $2 }
+    ;
+
+if_statement -> i32
+    : IF LPAREN expression RPAREN statement else_clause? { build_if_statement(p, $3, $5, $6) }
+    ;
+
+else_clause -> i32
+    : ELSE statement { $2 }
+    ;
+
+for_statement -> i32
+    : FOR LPAREN for_binding IN expression RPAREN statement { build_for_in(p, $3, $5, $7) }
+    | FOR LPAREN for_binding OF assignment RPAREN statement { build_for_of(p, $3, $5, $7) }
+    | FOR LPAREN lhs IN expression RPAREN statement { build_for_in(p, $3, $5, $7) }
+    | FOR LPAREN lhs OF assignment RPAREN statement { build_for_of(p, $3, $5, $7) }
+    | FOR LPAREN for_init? SEMICOLON expression? SEMICOLON expression? RPAREN statement { build_for_loop(p, $3, $5, $7, $9) }
+    ;
+
+# The one declaration a for-in or for-of loop binds each turn.
+for_binding -> i32
+    : VAR IDENT { build_binding(p, $1, $2) }
+    | LET IDENT { build_binding(p, $1, $2) }
+    | CONST IDENT { build_binding(p, $1, $2) }
+    ;
+
+for_init -> i32
+    : VAR declarator_list { build_declaration(p, $1, $2) }
+    | LET declarator_list { build_declaration(p, $1, $2) }
+    | CONST declarator_list { build_declaration(p, $1, $2) }
+    | expression
+    ;
+
+case_clause -> i32
+    : CASE expression COLON statement_list_item* { build_case_clause(p, $2, $4) }
+    | DEFAULT COLON statement_list_item* { build_case_clause(p, 0, $3) }
+    ;
+
+try_statement -> i32
+    : TRY block catch_clause finally_clause? { build_try_statement(p, $2, $3, $4) }
+    | TRY block finally_clause { build_try_statement(p, $2, 0, $3) }
+    ;
+
+catch_clause -> i32
+    : CATCH LPAREN IDENT RPAREN block { build_catch_clause(p, $3, $5) }
+    ;
+
+finally_clause -> i32
+    : FINALLY block { $2 }
+    ;
+
+# ---------------------------------------------------------------------------
+# Functions
+# ---------------------------------------------------------------------------
+
+function_declaration -> i32
+    : FUNCTION IDENT LPAREN params? RPAREN LBRACE function_body RBRACE { build_function_declaration(p, $2, $4, $7) }
+    ;
+
+function_expression -> i32
+    : FUNCTION IDENT? LPAREN params? RPAREN LBRACE function_body RBRACE { build_function_expression(p, $2, $4, $7) }
+    ;
+
+params -> i32
+    : param more_param* COMMA? { build_list(p, $1, $2) }
+    ;
+
+more_param -> i32
+    : COMMA param { $2 }
+    ;
+
+param -> i32
+    : IDENT { build_identifier(p, $1) }
+    ;
+
+function_body -> i32
+    : statement_list_item* { build_block(p, $1) }
+    ;
+
+arrow_function -> i32
+    : &arrow_head arrow_params NO_NEWLINE FAT_ARROW arrow_body { build_arrow(p, $2, $5) }
+    | IDENT NO_NEWLINE FAT_ARROW arrow_body { build_arrow_one(p, $1, $4) }
+    ;
+
+arrow_head -> i32
+    : paren_cover NO_NEWLINE FAT_ARROW { 1 }
+    ;
+
+arrow_body -> i32
+    : LBRACE function_body RBRACE { $2 }
+    | assignment
+    ;
+
+# ---------------------------------------------------------------------------
+# Expressions, loosest first
+# ---------------------------------------------------------------------------
+
+expression -> i32
+    : assignment more_assignment* { build_sequence(p, $1, $2) }
+    ;
+
+more_assignment -> i32
+    : COMMA assignment { $2 }
+    ;
+
+assignment -> i32
+    : arrow_function
+    | lhs assign_op assignment { build_assign(p, $1, $2, $3) }
+    | conditional
+    ;
+
+assign_op -> i32
+    : ASSIGN { $1.kind }
+    | PLUS_EQ { $1.kind }
+    | MINUS_EQ { $1.kind }
+    | STAR_EQ { $1.kind }
+    | SLASH_EQ { $1.kind }
+    | PERCENT_EQ { $1.kind }
+    | STARSTAR_EQ { $1.kind }
+    | SHL_EQ { $1.kind }
+    | SHR_EQ { $1.kind }
+    | USHR_EQ { $1.kind }
+    | AMP_EQ { $1.kind }
+    | PIPE_EQ { $1.kind }
+    | CARET_EQ { $1.kind }
+    | ANDAND_EQ { $1.kind }
+    | OROR_EQ { $1.kind }
+    | NULLISH_EQ { $1.kind }
+    ;
+
+conditional -> i32
+    : short_circuit conditional_tail? { build_conditional(p, $1, $2) }
+    ;
+
+conditional_tail -> i32
+    : QUESTION assignment COLON assignment { build_tail_pair(p, $2, $4) }
+    ;
+
+short_circuit -> i32
+    : logical_and or_tail* { build_fold_binary(p, $1, $2) }
+    ;
+
+or_tail -> i32
+    : OROR logical_and { build_tail_binary(p, $1, $2) }
+    | NULLISH logical_and { build_tail_binary(p, $1, $2) }
+    ;
+
+logical_and -> i32
+    : bit_or and_tail* { build_fold_binary(p, $1, $2) }
+    ;
+
+and_tail -> i32
+    : ANDAND bit_or { build_tail_binary(p, $1, $2) }
+    ;
+
+bit_or -> i32
+    : bit_xor bit_or_tail* { build_fold_binary(p, $1, $2) }
+    ;
+
+bit_or_tail -> i32
+    : PIPE bit_xor { build_tail_binary(p, $1, $2) }
+    ;
+
+bit_xor -> i32
+    : bit_and bit_xor_tail* { build_fold_binary(p, $1, $2) }
+    ;
+
+bit_xor_tail -> i32
+    : CARET bit_and { build_tail_binary(p, $1, $2) }
+    ;
+
+bit_and -> i32
+    : equality bit_and_tail* { build_fold_binary(p, $1, $2) }
+    ;
+
+bit_and_tail -> i32
+    : AMP equality { build_tail_binary(p, $1, $2) }
+    ;
+
+equality -> i32
+    : relational equality_tail* { build_fold_binary(p, $1, $2) }
+    ;
+
+equality_tail -> i32
+    : EQ relational { build_tail_binary(p, $1, $2) }
+    | NE relational { build_tail_binary(p, $1, $2) }
+    | EQ_STRICT relational { build_tail_binary(p, $1, $2) }
+    | NE_STRICT relational { build_tail_binary(p, $1, $2) }
+    ;
+
+relational -> i32
+    : shift relational_tail* { build_fold_binary(p, $1, $2) }
+    ;
+
+relational_tail -> i32
+    : LT shift { build_tail_binary(p, $1, $2) }
+    | GT shift { build_tail_binary(p, $1, $2) }
+    | LE shift { build_tail_binary(p, $1, $2) }
+    | GE shift { build_tail_binary(p, $1, $2) }
+    | INSTANCEOF shift { build_tail_binary(p, $1, $2) }
+    | IN shift { build_tail_binary(p, $1, $2) }
+    ;
+
+shift -> i32
+    : additive shift_tail* { build_fold_binary(p, $1, $2) }
+    ;
+
+shift_tail -> i32
+    : SHL additive { build_tail_binary(p, $1, $2) }
+    | SHR additive { build_tail_binary(p, $1, $2) }
+    | USHR additive { build_tail_binary(p, $1, $2) }
+    ;
+
+additive -> i32
+    : multiplicative additive_tail* { build_fold_binary(p, $1, $2) }
+    ;
+
+additive_tail -> i32
+    : PLUS multiplicative { build_tail_binary(p, $1, $2) }
+    | MINUS multiplicative { build_tail_binary(p, $1, $2) }
+    ;
+
+multiplicative -> i32
+    : exponent multiplicative_tail* { build_fold_binary(p, $1, $2) }
+    ;
+
+multiplicative_tail -> i32
+    : STAR exponent { build_tail_binary(p, $1, $2) }
+    | SLASH exponent { build_tail_binary(p, $1, $2) }
+    | PERCENT exponent { build_tail_binary(p, $1, $2) }
+    ;
+
+# `**` associates right, and its left operand cannot be a bare unary.
+exponent -> i32
+    : postfix STARSTAR exponent { build_binary(p, $2, $1, $3) }
+    | unary
+    ;
+
+unary -> i32
+    : DELETE unary { build_unary(p, $1, $2) }
+    | VOID unary { build_unary(p, $1, $2) }
+    | TYPEOF unary { build_unary(p, $1, $2) }
+    | PLUS unary { build_unary(p, $1, $2) }
+    | MINUS unary { build_unary(p, $1, $2) }
+    | TILDE unary { build_unary(p, $1, $2) }
+    | BANG unary { build_unary(p, $1, $2) }
+    | PLUSPLUS unary { build_prefix_update(p, $1, $2) }
+    | MINUSMINUS unary { build_prefix_update(p, $1, $2) }
+    | postfix
+    ;
+
+postfix -> i32
+    : lhs postfix_op? { build_postfix_update(p, $1, $2) }
+    ;
+
+postfix_op -> i32
+    : NO_NEWLINE PLUSPLUS { $2.kind }
+    | NO_NEWLINE MINUSMINUS { $2.kind }
+    ;
+
+# A member, `new` or call expression: what an assignment may target.
+lhs -> i32
+    : new_expression call_tail* { build_fold_tails(p, $1, $2) }
+    ;
+
+new_expression -> i32
+    : member
+    | NEW new_expression { build_new_expression(p, $2, 0) }
+    ;
+
+member -> i32
+    : member_head member_tail* { build_fold_tails(p, $1, $2) }
+    ;
+
+member_head -> i32
+    : NEW member arguments { build_new_expression(p, $2, $3) }
+    | primary
+    ;
+
+member_tail -> i32
+    : DOT identifier_name { build_tail_member(p, $2) }
+    | LBRACKET expression RBRACKET { build_tail_index(p, $2) }
+    ;
+
+call_tail -> i32
+    : arguments { build_tail_call(p, $1) }
+    | DOT identifier_name { build_tail_member(p, $2) }
+    | LBRACKET expression RBRACKET { build_tail_index(p, $2) }
+    ;
+
+arguments -> i32
+    : LPAREN argument_list? RPAREN { build_arguments(p, $2) }
+    ;
+
+argument_list -> i32
+    : argument more_argument* COMMA? { build_list(p, $1, $2) }
+    ;
+
+more_argument -> i32
+    : COMMA argument { $2 }
+    ;
+
+argument -> i32
+    : ELLIPSIS assignment { build_spread(p, $2) }
+    | assignment
+    ;
+
+primary -> i32
+    : THIS { build_this_expression(p) }
+    | IDENT { build_identifier(p, $1) }
+    | NUMBER { build_number(p, $1) }
+    | BIGINT { build_bigint(p, $1) }
+    | STRING { build_string(p, $1) }
+    | TRUE { build_boolean(p, true) }
+    | FALSE { build_boolean(p, false) }
+    | NULL { build_null_literal(p) }
+    | REGEX { build_regex(p, $1) }
+    | TEMPLATE { build_template_plain(p, $1) }
+    | TEMPLATE_HEAD template_span* expression TEMPLATE_TAIL { build_template(p, $1, $2, $3, $4) }
+    | array_literal
+    | object_literal
+    | function_expression
+    | paren_cover { build_parenthesized(p, $1) }
+    ;
+
+# `( expression )`, or `()`: read once, then as an expression or, when `=>`
+# follows, as arrow parameters.
+paren_cover -> i32
+    : LPAREN RPAREN { build_empty_cover(p, $1) }
+    | LPAREN expression RPAREN { $2 }
+    ;
+
+template_span -> i32
+    : expression TEMPLATE_MIDDLE { build_tail_template(p, $1, $2) }
+    ;
+
+array_literal -> i32
+    : LBRACKET array_slot* RBRACKET { build_array(p, $2) }
+    ;
+
+# One element and the comma after it; a comma alone is a hole.
+array_slot -> i32
+    : COMMA { build_elision(p) }
+    | argument COMMA { $1 }
+    | argument &RBRACKET { $1 }
+    ;
+
+object_literal -> i32
+    : LBRACE RBRACE { build_object(p, 0) }
+    | LBRACE property more_property* COMMA? RBRACE { build_object(p, build_list(p, $2, $3)) }
+    ;
+
+more_property -> i32
+    : COMMA property { $2 }
+    ;
+
+property -> i32
+    : GET property_name LPAREN RPAREN LBRACE function_body RBRACE { build_accessor(p, $1, $2, 0, $6) }
+    | SET property_name LPAREN param RPAREN LBRACE function_body RBRACE { build_accessor(p, $1, $2, $4, $7) }
+    | property_name COLON assignment { build_property(p, $1, $3) }
+    | property_name LPAREN params? RPAREN LBRACE function_body RBRACE { build_method(p, $1, $3, $6) }
+    | IDENT &property_end { build_shorthand(p, $1) }
+    ;
+
+property_end -> i32
+    : COMMA { 1 }
+    | RBRACE { 1 }
+    ;
+
+property_name -> i32
+    : identifier_name { build_property_key(p, $1) }
+    | STRING { build_string(p, $1) }
+    | NUMBER { build_number_key(p, $1) }
+    | LBRACKET assignment RBRACKET { $2 }
+    ;
+
+# Any IdentifierName, a reserved word included: what follows `.` and names a
+# property.
+identifier_name -> Token
+    : IDENT { $1 }
+    | BREAK { $1 }
+    | CASE { $1 }
+    | CATCH { $1 }
+    | CLASS { $1 }
+    | CONST { $1 }
+    | CONTINUE { $1 }
+    | DEBUGGER { $1 }
+    | DEFAULT { $1 }
+    | DELETE { $1 }
+    | DO { $1 }
+    | ELSE { $1 }
+    | ENUM { $1 }
+    | EXPORT { $1 }
+    | EXTENDS { $1 }
+    | FALSE { $1 }
+    | FINALLY { $1 }
+    | FOR { $1 }
+    | FUNCTION { $1 }
+    | IF { $1 }
+    | IMPORT { $1 }
+    | IN { $1 }
+    | INSTANCEOF { $1 }
+    | NEW { $1 }
+    | NULL { $1 }
+    | RETURN { $1 }
+    | SUPER { $1 }
+    | SWITCH { $1 }
+    | THIS { $1 }
+    | THROW { $1 }
+    | TRUE { $1 }
+    | TRY { $1 }
+    | TYPEOF { $1 }
+    | VAR { $1 }
+    | VOID { $1 }
+    | WHILE { $1 }
+    | WITH { $1 }
+    ;

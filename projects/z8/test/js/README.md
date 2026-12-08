@@ -39,13 +39,12 @@ sage's expected value disagreed with Node, Node's answer is kept:
 - `test_array_length_get_and_set`: sage printed the two holes left by
   growing `length` as `undefined, undefined`; Node prints `<2 empty items>`.
 
-## Until z8 runs JavaScript
+## Tracked failures
 
-`z8 file.js` does not execute scripts yet: the VM runs compiled programs,
-but there is no JavaScript parser (#5973). Every case is a tracked expected
-failure in `../test.sh`, listed by name and citing #5973. The
-runner fails on an unexpected pass (XPASS), so a case is promoted out of the
-expected-failure set the moment the engine makes it green.
+Every case must match its expectation under `../test.sh`, except those
+listed in `../expected-failures.txt`, each with the open AGAST ticket that
+tracks the missing feature. The runner fails on an unexpected pass (XPASS),
+so a case leaves that list the moment the engine makes it green.
 
 ## The two float tests in F1
 
