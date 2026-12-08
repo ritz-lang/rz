@@ -41,6 +41,7 @@ sys.path.insert(0, str(TOOLS))
 
 import check_suite_count as csc  # noqa: E402
 import check_test_budget as ctb  # noqa: E402
+from case_table import assert_rows  # noqa: E402
 
 BUDGET_ENV = ("RITZ_TEST_BUDGET_SCALE", "RITZ_TEST_BUDGET_PARTIAL")
 
@@ -358,36 +359,6 @@ def test_gate_tools_step_calibrates_then_runs_then_checks_with_the_budget():
     assert "--budget tools/tools_budget.toml" in chk_lines[chk]
 
 
-@pytest.mark.unit
-def test_gate_tools_step_hands_the_budget_scale_to_the_check_only():
-    """AGAST #4138: the host scale is for the budget line, never for pytest."""
-    chk_step = _tools_budget_step()
-    assert "unset RZ_TEST_BUDGET_SCALE RITZ_TEST_BUDGET_SCALE" in chk_step
-    line = next(ln for ln in chk_step.splitlines() if "check_test_budget.py" in ln)
-    assert 'RITZ_TEST_BUDGET_SCALE="$BUDGET_SCALE"' in line
-    # The pytest run must not see it: it is a different step, with its own env.
-    run_step = _tools_step()
-    run = next(ln for ln in run_step.splitlines() if "-m pytest" in ln)
-    assert "RITZ_TEST_BUDGET_SCALE" not in run
-    assert "RITZ_TEST_BUDGET_SCALE" not in run_step
-
-
-@pytest.mark.unit
-def test_gate_tools_budget_step_swallows_only_exit_budget():
-    """AGAST #6099: GitHub's own run of this step reddened `tools-tests` on a
-    bare CPU-cap overrun (EXIT_BUDGET, 6) even though every test passed --
-    ci_local.py's is_budget_exit and train.sh's `land` already treat that as a
-    BUDGET result, a train lands it, and main went red anyway. Only rc 6 is
-    turned into a pass, with a visible `::warning::`; anything else (a 2 for
-    "no calibration", a crash, ...) must still fail the step."""
-    step = _tools_budget_step()
-    assert "check_test_budget.py" in step
-    assert "rc=$?" in step
-    assert 'if [ "$rc" -eq 6 ]; then' in step
-    assert "::warning::" in step
-    assert 'exit "$rc"' in step, "a non-budget rc must still fail the step"
-
-
 def _tools_budget_run() -> str:
     """The parsed `run:` body of the `tools/ budget check` step (real bash,
     not a text slice with the surrounding YAML keys still attached)."""
@@ -398,13 +369,45 @@ def _tools_budget_run() -> str:
 
 
 @pytest.mark.integration
-def test_gate_tools_budget_step_shell_logic_passes_on_6_and_fails_otherwise():
-    """The step's own shell logic, run directly: the AGAST #6099 exit-code
-    translation is a few lines of bash, cheap enough to run for real rather
-    than merely grep for. `python` is stubbed to the rc under test, so this
-    exercises the step's own translation, not check_test_budget.py."""
+def test_gate_tools_step_hands_the_budget_scale_to_the_check_only():
+    """AGAST #4138: the host scale is for the budget line, never for pytest.
+
+    AGAST #6099: GitHub's own run of the budget-check step reddened
+    `tools-tests` on a bare CPU-cap overrun (EXIT_BUDGET, 6) even though
+    every test passed -- ci_local.py's is_budget_exit and train.sh's `land`
+    already treat that as a BUDGET result, a train lands it, and main went
+    red anyway. Only rc 6 is turned into a pass, with a visible
+    `::warning::`; anything else (a 2 for "no calibration", a crash, ...)
+    must still fail the step. tools/'s own collected-test cap
+    (docs/TESTING.md, "has its own collected-test cap") counts each
+    collected case: that shape check and each stubbed rc are table rows of
+    this test, not tests of their own, so every row still runs and still
+    names itself on failure, but the suite collects one case for all of
+    them."""
+    chk_step = _tools_budget_step()
+    assert "unset RZ_TEST_BUDGET_SCALE RITZ_TEST_BUDGET_SCALE" in chk_step
+    line = next(ln for ln in chk_step.splitlines() if "check_test_budget.py" in ln)
+    assert 'RITZ_TEST_BUDGET_SCALE="$BUDGET_SCALE"' in line
+    # The pytest run must not see it: it is a different step, with its own env.
+    run_step = _tools_step()
+    run = next(ln for ln in run_step.splitlines() if "-m pytest" in ln)
+    assert "RITZ_TEST_BUDGET_SCALE" not in run
+    assert "RITZ_TEST_BUDGET_SCALE" not in run_step
+
+    # The step's own rc-swallowing shape, a static check over its text.
+    assert "check_test_budget.py" in chk_step
+    assert "rc=$?" in chk_step
+    assert 'if [ "$rc" -eq 6 ]; then' in chk_step
+    assert "::warning::" in chk_step
+    assert 'exit "$rc"' in chk_step, "a non-budget rc must still fail the step"
+
+    # The step's own shell logic, run directly: the rc translation is a few
+    # lines of bash, cheap enough to run for real rather than merely grep
+    # for. `python` is stubbed to the rc under test, so each row exercises
+    # the step's own translation, not check_test_budget.py.
     body = _tools_budget_run()
-    for stub_rc, want_rc in ((6, 0), (0, 0), (2, 2), (1, 1)):
+
+    def shell_exits_as(stub_rc, want_rc):
         # `return`, not `exit`: a function's `exit` would quit the whole
         # script immediately (it is not a subshell), never reaching `rc=$?`.
         script = f'python() {{ return {stub_rc}; }}\n{body}\n'
@@ -412,3 +415,8 @@ def test_gate_tools_budget_step_shell_logic_passes_on_6_and_fails_otherwise():
         assert r.returncode == want_rc, (stub_rc, r.stdout, r.stderr)
         if stub_rc == 6:
             assert "::warning::" in r.stdout, r.stdout
+
+    assert_rows(shell_exits_as, [
+        (f"python-rc={stub_rc} -> step-exit={want_rc}", (stub_rc, want_rc))
+        for stub_rc, want_rc in ((6, 0), (0, 0), (2, 2), (1, 1))
+    ])
