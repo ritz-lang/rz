@@ -12,7 +12,7 @@
 # needs no known_hosts and no agent: it is the client's `-i` path
 # (docs/DESIGN.md section 2).
 #
-# Two boots share that image and server:
+# Three boots share that image and server:
 #
 #   run    the ESP's harland/cmdline is
 #          `-- run=/bin/ssh -i /keys/id_ed25519 -p PORT -l USER 10.0.2.2 id`.
@@ -20,6 +20,14 @@
 #          a `uid=` line on COM1 and init reports
 #          `[init] run /bin/ssh exited 0`. This is the transport, userauth
 #          and connection layers end to end against a real server.
+#
+#   idle   `-- run=/test/ssh_idle PORT USER` (harland/tier1's ssh_idle):
+#          /bin/ssh on a pty, idle at the password prompt and then idle in
+#          an interactive shell, must each time run under a tenth of a
+#          5 s stretch by its /sys/proc/<pid>/cpu_ns. A client that polls
+#          instead of parking until the socket or the keyboard has input
+#          pins a CPU there. init reports `[init] run /test/ssh_idle exited 0`
+#          after its `[ssh_idle] PASS`.
 #
 #   prism  `-- mode=prism`, driven by indium's tools/prism_session.py --ssh:
 #          the login, then a prismterm runs the same /bin/ssh command and the
@@ -137,7 +145,8 @@ SSH_PTY="$(awk '/^PTY /{print $2; exit}' "$WORK/sshd.out")"
 os_out_build
 
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
-         "$INITRAMFS_BIN/ssh.elf" "$INITRAMFS_BIN/prism_session.elf"; do
+         "$INITRAMFS_BIN/ssh.elf" "$INITRAMFS_BIN/prism_session.elf" \
+         "$INITRAMFS_TEST/ssh_idle.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -191,7 +200,41 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS (run): /bin/ssh handshake and command round-trip at 10.0.2.2:$SSH_PORT"
 fi
 
-# --- boot 2: a prismterm runs the same binary ----------------------------
+# --- boot 2: /bin/ssh idles on a pty without spinning ---------------------
+if [ "$rc" -eq 0 ]; then
+    printf '%s\n' "-- run=/test/ssh_idle $SSH_PORT $SSH_USER" > "$WORK/esp/harland/cmdline"
+    IDLE_LOG="$WORK/idle.log"
+    echo "--- boot: run /test/ssh_idle $SSH_PORT $SSH_USER"
+    timeout "$TIMEOUT" qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 4 -m 2G \
+        -machine q35,kernel-irqchip=split -accel "$ACCEL" \
+        -device intel-iommu,intremap=on,eim=on \
+        -device "$NIC_DEV" -netdev user,id=net0 \
+        -display none -no-reboot -monitor none \
+        -serial "file:$IDLE_LOG" \
+        -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
+        -drive "format=raw,file=fat:rw:$WORK/esp" >"$WORK/qemu-idle.err" 2>&1
+    qrc=$?
+    idle_fail() { echo "FAIL (idle): $*" >&2; rc=1; }
+    grep -a '^\[ssh_idle\]' "$IDLE_LOG" | tr -d '\r'
+    grep -aqF '[ssh_idle] PASS' "$IDLE_LOG" \
+        || idle_fail "ssh_idle did not pass"
+    grep -aqF '[init] run /test/ssh_idle exited 0' "$IDLE_LOG" \
+        || idle_fail "init did not report /test/ssh_idle's exit 0"
+    grep -aqE 'KERNEL PANIC|!!! EXCEPTION !!!' "$IDLE_LOG" \
+        && idle_fail "kernel exception or panic on the serial console"
+    grep -aqF '[fault]' "$IDLE_LOG" && idle_fail "a process faulted"
+    if [ "$qrc" -eq 124 ]; then idle_fail "the boot did not power off within ${TIMEOUT}s"; fi
+    if [ "$qrc" -ne 0 ]; then idle_fail "QEMU exited $qrc"; fi
+    if [ "$rc" -eq 0 ]; then
+        echo "PASS (idle): /bin/ssh parked at the password prompt and in an idle shell"
+    else
+        echo "----- serial tail (idle) -----"
+        tail -c 3000 "$IDLE_LOG" 2>/dev/null | tr -d '\r'
+        echo
+    fi
+fi
+
+# --- boot 3: a prismterm runs the same binary ----------------------------
 if [ "$rc" -eq 0 ]; then
     printf '%s\n' "-- mode=prism" > "$WORK/esp/harland/cmdline"
     echo "--- boot: prism session, /bin/ssh in the terminal"

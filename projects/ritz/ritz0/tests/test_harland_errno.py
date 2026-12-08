@@ -180,7 +180,7 @@ pub fn cpu_kick(cpu: i32)
 # The modules a channel program links: the channel, what it allocates from,
 # and the wait set its sends wake.
 CHANNEL_MODULES = ["syscall.errno", "ipc.channel", "ipc.message", "mm.heap", "mm.pmm", "sync.spin",
-                   "mm.vmm", "proc.waitset", "proc.table", *SERIAL]
+                   "mm.vmm", "proc.waitset", "proc.table", "proc.runclock", *SERIAL]
 
 CHANNEL_PRELUDE = """\
     var closed: ChannelEndpoint
