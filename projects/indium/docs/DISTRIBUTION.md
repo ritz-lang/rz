@@ -23,7 +23,7 @@ targets. Touching one file costs the same. Where the 99 s goes:
   image holds (buddhafinger's Linux editor alone is 32.4 s); 16.4 s rebuilds
   the bootstrap set (`rllvm`, `razm`, `rld`, `rz`) that already exists;
 - 26.5 s recompiles 92 Harland targets that did not change, because the
-  native `rz build` has no object cache and no up-to-date check;
+  `rz build` has no object cache and no up-to-date check;
 - packing the tar and the disk is under 0.5 s. Packing is not the cost.
 
 Around that, shell and prism are two tars and two 64 MiB disks built from
@@ -56,7 +56,7 @@ every line with elapsed milliseconds and says what was reused.
 
 ### 2.1 Root cause: the native build reuses nothing
 
-`tools/rz-routes:21` routes `build` to the native `rz`. Its pipeline says so
+`tools/rz-routes:21` routes `build` to `rz`. Its pipeline says so
 itself:
 
 - `projects/rz/src/build_step.ritz:9`: "No cache: every step runs every
@@ -132,7 +132,7 @@ in 25 files, with eight different programs as `/bin/init`.
 | Each `[[bin]]` compiles its own copy of its import closure | `projects/rz/src/build_exec.ritz:225-247`, `build_free.ritz:242-265`: one `list_deps.py` run and one compile of every module, per binary |
 | A package's binaries build one after another | `projects/rz/src/build_one.ritz:203-218`; only one binary's modules run in parallel |
 | The gate's OS key is the commit, not the content | `os_build.py:59-64` |
-| `./rz` rebuilds the native `rz` with ritz0 when the tree hash of `projects/rz`, ritzlib, ritz0, grammars, runtime, rllvm or rld moves | `rz:73-109` |
+| `./rz` rebuilds `rz` with ritz0 when the tree hash of `projects/rz`, ritzlib, ritz0, grammars, runtime, rllvm or rld moves | `rz:73-109` |
 
 ### 2.4 Where the Linux variants come from
 
@@ -243,7 +243,7 @@ completion line.
 | Linux targets | 34 | 66.264 s | 67% |
 | ... not in the bootstrap set (buddhafinger 32.4 s; 16 coreutils `.linux`; prism, prism_vk; rzsh, ls, dash, ritz-lsp) | | about 49.9 s | |
 | ... the bootstrap set rebuilt (rllvm, rllvm-ir, librllvm, rld, librld, razm, librazm) | | 11.962 s | |
-| ... the host CLI rebuilt (rz, rzrz) | | 4.426 s | |
+| ... the host CLI rebuilt (rz and its alias) | | 4.426 s | |
 | Harland and freestanding targets | 92 | 26.459 s | 27% |
 | Everything else | | about 6.3 s | 6% |
 | ... the kernel make | | about 1.9 s | |
@@ -259,7 +259,7 @@ completion line.
 | `rllvm` | 4.068 s | `buddhafinger.harland` | 0.949 s |
 | `prism_vk` | 3.598 s | `rllvm.harland` | 0.923 s |
 | `rz` | 2.266 s | `netd` | 0.752 s |
-| `rzrz` | 2.160 s | | |
+| `rz`'s alias (then named `rzrz`) | 2.160 s | | |
 | `rllvm-ir` | 2.012 s | | |
 | `razm` | 1.972 s | | |
 
@@ -503,8 +503,8 @@ Three things change to make that true:
   build image ships and what `./rz build` already defaults to
   (`rz:110-126`).
 - The producers are built by `ritz1`. Locally `producers.py` prefers ritz0
-  when llvmlite imports (`tool_compiler`, `:324-343`), and `./rz` builds the
-  native `rz` with ritz0 (`rz:100`).
+  when llvmlite imports (`tool_compiler`, `:324-343`), and `./rz` builds
+  `rz` with ritz0 (`rz:100`).
 - The build image keeps its producers for a mounted checkout whose
   toolchain source key equals the image's. Today the entrypoint drops
   `RITZ_RLLVM`, `RITZ_RAZM` and `RITZ_RLD` for every mounted checkout, which
@@ -594,7 +594,7 @@ What a no-op still spends: about 1.1 s in the kernel make and the
 `ritz1_bootstrap` check, 0.2-1.1 s per package at that load in `rz` start-up and
 provenance (15 packages), and under 0.5 s packing. The 15 targets a ritzlib
 edit rebuilds include the Linux ones step 2 removes; `./rz` also rebuilds
-the native `rz` and the producers whenever ritzlib moves (`rz:73-109`).
+`rz` and the producers whenever ritzlib moves (`rz:73-109`).
 
 ### 4.5 Step 4: real file targets driven by stamps
 

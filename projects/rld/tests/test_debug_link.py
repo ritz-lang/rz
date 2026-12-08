@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from oracle import (RZRZ_FLAGS, compile_ll, link_rld, read_executable, tool)
+from oracle import (LINUX_BIN_FLAGS, compile_ll, link_rld, read_executable, tool)
 
 SHF_ALLOC = 0x2
 
@@ -72,7 +72,7 @@ def sections(data: bytes) -> dict[str, tuple]:
 def test_debug_line_survives_the_link(rld, rllvm, tmp_path):
     src = tmp_path / "d.ll"
     src.write_text(DEBUG_IR)
-    obj = compile_ll(rllvm, src, RZRZ_FLAGS, tmp_path / "d.o")
+    obj = compile_ll(rllvm, src, LINUX_BIN_FLAGS, tmp_path / "d.o")
     out = tmp_path / "d.out"
     r = link_rld(rld, [obj], out)
     assert r.returncode == 0, f"rld: {r.stderr}"

@@ -8,7 +8,7 @@ is hard links to the same bytes. `mkinitramfs.py --layer` appends a segment
 to the image, and `mkuefi.py` sizes the boot volume from what it holds.
 
 Each test builds a small git repository in tmp_path; `rz list` is the real
-native rz, run in it.
+rz, run in it.
 """
 
 from __future__ import annotations

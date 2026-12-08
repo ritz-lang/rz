@@ -420,8 +420,8 @@ unset RZ_ROOT
 cd "$WS"
 set +e
 if [[ $MODE == os ]]; then
-    # rz0 for every `./rz` command: the native rz would first be built, and
-    # the parity harness holds the two to the same output.
+    # rz0 for every `./rz` command: rz would first have to be built, and the
+    # parity harness holds the two to the same output.
     RZ_IMPL=rz0 OS_TREE=$TREE PROFILE=$OS_PROFILE \
         bash projects/indium/tools/build_os.sh "$OS_COMPILER" 2>&1 | tee "$OUT/os-build.log"
     verdict=${PIPESTATUS[0]}

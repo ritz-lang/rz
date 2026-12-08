@@ -14,8 +14,8 @@ from pathlib import Path
 
 import pytest
 
-# rz0 is the Python CLI (root `rz` is the shell dispatcher since #5101),
-# an extensionless executable script three levels up from tools/.
+# rz0 is rz's Python bootstrap, an extensionless executable script three
+# levels up from tools/.
 RZ_PATH = Path(__file__).resolve().parents[3] / "rz0"
 PROJECTS_RITZ = Path(__file__).resolve().parents[1]
 
