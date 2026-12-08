@@ -405,26 +405,24 @@ follow-up below replaces that pair.
 **`Errno` keeps its values.** Each existing discriminant stays the negated
 Linux number (`Perm = -1` through `NotEmpty = -39`, with the same gaps).
 Those values are not syscall numbers, both backends already share them,
-and A2 does not renumber them. A3 adds one Harland-only variant, specified
-now and not returned until spawn learns the note:
+and A2 does not renumber them. Spawn returns one Harland-only variant:
 
 ```ritz
 NotNative = -256    # an ELF with no .note.harland note, or a note of another version
 ```
 
-`-256` collides with no Linux errno. `errno.ritz` does not contain it yet,
-and `ritz0/test_harland_errno.py` checks every discriminant against Linux,
-so A3 adds the variant and updates that test in the same change.
+`-256` collides with no Linux errno. The kernel enum carries it, and
+`ritz0/test_harland_errno.py` checks it beside the Linux numbers.
+ritzlib has no constant for it.
 
 **The ELF note.** A native ELF carries a `.note.harland` note. `namesz` is
 8 and the name is `Harland\0`. `descsz` is 4. `type` is 1. The descriptor
 is a little-endian `u32`, the ABI version. Version 1 is this section.
 `VersionInfo.major` tracks the same number. KERNEL_CONTRACT.md's header
-is ABI version 1. A binary with no note is not version 1. A3 (#6047)
-makes the linker emit the note and makes spawn refuse an ELF without it,
-returning `Errno.NotNative`.
-The session's launcher then sends that binary to the lx island. A3 is
-specified here and is not implemented.
+is ABI version 1. A binary with no note is not version 1. A scripted
+freestanding link emits the note, and spawn refuses an ELF without a
+version-1 note, returning `Errno.NotNative`.
+The session's launcher then sends that binary to the lx island.
 
 **A flag day renumbers, and does not merge.** Every binary in the image is
 built from this tree, so A2 renumbers the kernel, ritzlib and every user

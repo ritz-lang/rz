@@ -127,6 +127,32 @@ def segment_bytes(e: Elf) -> list[bytes]:
     return [e.data[p.offset:p.offset + p.filesz] for p in e.loads]
 
 
+ABI_NOTE = struct.pack("<III", 8, 4, 1) + b"Harland\x00" + struct.pack("<I", 1)
+SHT_NOTE = 7
+PT_NOTE = 4
+
+
+def abi_note_section(e: Elf) -> Section | None:
+    found = [s for s in e.sections if s.name == ".note.harland"]
+    if not found:
+        return None
+    assert len(found) == 1
+    return found[0]
+
+
+def program_notes(data: bytes) -> list[tuple[int, bytes]]:
+    """Each PT_NOTE as (file offset, bytes)."""
+    phoff, = struct.unpack_from("<Q", data, 32)
+    phentsize, phnum = struct.unpack_from("<HH", data, 54)
+    out = []
+    for i in range(phnum):
+        p_type, _, p_offset, _, _, p_filesz, _, _ = struct.unpack_from(
+            "<IIQQQQQQ", data, phoff + i * phentsize)
+        if p_type == PT_NOTE:
+            out.append((p_offset, data[p_offset:p_offset + p_filesz]))
+    return out
+
+
 def assert_same_image(want: Elf, got: Elf) -> None:
     assert got.entry == want.entry, f"entry {got.entry:#x} vs {want.entry:#x}"
     assert load_table(got) == load_table(want)
@@ -213,6 +239,24 @@ def test_tree_scripts_link_like_lld(rld, tmp_path, name):
     # .mydata is matched by no pattern in any of them: one line for it.
     orphans = [line for line in r.stdout.splitlines() if "orphan" in line]
     assert len(orphans) == 1 and ".mydata" in orphans[0], r.stdout
+
+
+def test_scripted_freestanding_link_emits_the_abi_note(rld, tmp_path):
+    """rld appends .note.harland on a scripted freestanding link. ld.lld
+    does not. The note is not a byte of any PT_LOAD, so the load image
+    still matches."""
+    want, got, _ = link_both(rld, TREE_SCRIPTS["harland-linker"], program(tmp_path), tmp_path)
+    assert_same_image(want, got)
+    assert abi_note_section(want) is None
+    assert program_notes(want.data) == []
+    note = abi_note_section(got)
+    assert note is not None
+    assert note.stype == SHT_NOTE and note.flags == 0 and note.addr == 0
+    assert note.size == len(ABI_NOTE)
+    assert got.data[note.offset:note.offset + note.size] == ABI_NOTE
+    assert program_notes(got.data) == [(note.offset, ABI_NOTE)]
+    for load in got.loads:
+        assert note.offset >= load.offset + load.filesz or note.offset + note.size <= load.offset
 
 
 def test_at_offset_carries_forward(rld, tmp_path):
