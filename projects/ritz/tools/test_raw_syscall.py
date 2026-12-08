@@ -42,10 +42,7 @@ ALLOWLIST = (
     "projects/ritz/ritz0/test/test_level11.ritz",
     "projects/ritz/ritz0/test/test_level14.ritz",
     "projects/ritz/ritz0/test/test_level6.ritz",
-    "projects/zeus/lib/daemon.ritz",
     "projects/zeus/lib/futex.ritz",
-    "projects/zeus/lib/main_helpers.ritz",
-    "projects/zeus/lib/shm.ritz",
     "projects/zeus/lib/zeus_client.ritz",
     "projects/zeus/src/main.ritz",
 )
