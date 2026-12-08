@@ -62,8 +62,6 @@ ALLOWLIST = (
     "projects/ritz/ritz0/test/test_level6.ritz",
     "projects/ritzunit/src/fuzz_isolation.ritz",
     "projects/ritzunit/src/runner.ritz",
-    "projects/ssh/src/agent_socket.ritz",
-    "projects/ssh/test/test_agent.ritz",
     "projects/zeus/lib/daemon.ritz",
     "projects/zeus/lib/futex.ritz",
     "projects/zeus/lib/main_helpers.ritz",

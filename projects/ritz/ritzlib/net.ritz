@@ -55,6 +55,8 @@ import ritzlib.span
 import ritzlib.gvec
 import ritzlib.option
 import ritzlib.result
+import ritzlib.fd { Fd, fd_adopt }
+import ritzlib.fs { unlink }
 import ritzlib.net_addr  # Ipv4Addr, the dotted-quad parser parse_ipv4 delegates to
 # Errno is part of this API (every Err), so importers of net get it too.
 pub import ritzlib.errno
@@ -90,11 +92,21 @@ const E_AFNOSUPPORT: i32 = 97
 # ============================================================================
 
 # Address families
+const AF_UNIX: i32 = 1        # local pathname
 const AF_INET: i32 = 2        # IPv4
 const AF_INET6: i32 = 10      # IPv6
 
+# sun_path is 108 bytes and one of them is the terminating NUL, so this is
+# the longest pathname bind(2) and connect(2) will take.
+const UNIX_PATH_MAX: i64 = 107
+const SOCKADDR_UN_BYTES: i64 = 110
+# sockaddr_un starts with a 16-bit address family; the path follows it.
+const SUN_PATH_AT: i64 = 2
+# Connections connect(2) may queue on a unix_listen socket before accept.
+const UNIX_BACKLOG: i32 = 128
+
 # Socket types
-const SOCK_STREAM: i32 = 1    # TCP
+const SOCK_STREAM: i32 = 1    # TCP, and AF_UNIX streams
 const SOCK_DGRAM: i32 = 2     # UDP
 const SOCK_NONBLOCK: i32 = 2048   # Non-blocking flag (can OR with type)
 const SOCK_CLOEXEC: i32 = 524288  # Close-on-exec flag
@@ -392,6 +404,66 @@ pub fn socket_from_raw(fd: i32) -> Socket
     sock.family = AF_INET
     sock.socktype = SOCK_STREAM
     sock
+
+# Fill `addr` as a sockaddr_un for `path` and return the kernel's addrlen.
+# `addr` is SOCKADDR_UN_BYTES bytes. A longer path is NameTooLong, and no
+# syscall has been made.
+fn unix_address(path: StrView, addr: [u8]) -> Result<i64, Errno>
+    if path.len > UNIX_PATH_MAX
+        return Err(Errno.NameTooLong)
+    addr[0] = AF_UNIX as u8
+    addr[1] = 0
+    for i in 0..path.len
+        addr[SUN_PATH_AT + i] = path.get(i)
+    addr[SUN_PATH_AT + path.len] = 0
+    Ok(SUN_PATH_AT + path.len + 1)
+
+fn unix_socket() -> Result<Fd, Errno>
+    let raw: i32 = sys_socket(AF_UNIX, SOCK_STREAM, 0)
+    if raw < 0
+        return Err(errno_from_raw(raw))
+    Ok(fd_adopt(raw))
+
+# A listening AF_UNIX stream bound at `path`. Closing the Fd leaves the name
+# in the filesystem; the caller unlinks it. A path longer than sun_path can
+# hold is Err(NameTooLong) and no socket is opened. If bind succeeds and
+# listen does not, the name is removed before the listen errno is returned.
+pub fn unix_listen(path: StrView) -> Result<Fd, Errno>
+    var addr: [SOCKADDR_UN_BYTES]u8 = [0; SOCKADDR_UN_BYTES]
+    let addrlen: i64 = unix_address(path, @addr)?
+    var fd: Fd = unix_socket()?
+    let bound: i32 = sys_bind(fd.raw(), @addr[0], addrlen as i32)
+    if bound < 0
+        fd.close()
+        return Err(errno_from_raw(bound))
+    let listening: i32 = sys_listen(fd.raw(), UNIX_BACKLOG)
+    if listening < 0
+        fd.close()
+        unlink(path)
+        return Err(errno_from_raw(listening))
+    Ok(fd)
+
+# The next connection queued on `listener`, or Err(errno) from accept(2).
+pub fn unix_accept(listener: @Fd) -> Result<Fd, Errno>
+    var addr: [SOCKADDR_UN_BYTES]u8 = [0; SOCKADDR_UN_BYTES]
+    var addrlen: i32 = SOCKADDR_UN_BYTES as i32
+    let raw: i32 = sys_accept(listener.raw(), @addr[0], @addrlen)
+    if raw < 0
+        return Err(errno_from_raw(raw))
+    Ok(fd_adopt(raw))
+
+# An AF_UNIX stream connected to the listener at `path`. A path longer than
+# sun_path can hold is Err(NameTooLong) and no socket is opened. Any other
+# failure closes the descriptor before the errno is returned.
+pub fn unix_connect(path: StrView) -> Result<Fd, Errno>
+    var addr: [SOCKADDR_UN_BYTES]u8 = [0; SOCKADDR_UN_BYTES]
+    let addrlen: i64 = unix_address(path, @addr)?
+    var fd: Fd = unix_socket()?
+    let connected: i32 = sys_connect(fd.raw(), @addr[0], addrlen as i32)
+    if connected < 0
+        fd.close()
+        return Err(errno_from_raw(connected))
+    Ok(fd)
 
 # A syscall's 0-or-negative-errno return as Ok(()) or Err(its Errno).
 fn unit_result(rc: i32) -> Result<(), Errno>
