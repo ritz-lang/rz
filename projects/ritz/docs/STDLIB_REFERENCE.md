@@ -4130,7 +4130,7 @@ yields `false`).
 
 **Module**: `ritzlib.net`
 
-TCP/IP socket operations. Every fallible function returns a `Result` whose
+TCP/IP socket operations, plus AF_UNIX streams (`unix_listen`, `unix_accept`, `unix_connect`). Every fallible function returns a `Result` whose
 `Err` is a `ritzlib.errno` `Errno` (AGAST #4298; it was a positive `i32`
 errno), and `net` re-exports `ritzlib.errno`. Compare with the raw numbers
 via `e.code() == EINVAL`, or match the variant:
@@ -4216,6 +4216,9 @@ struct Datagram
 | `socket_udp_for` | `fn(addr: @SocketAddr) -> Result<Socket, Errno>` | A UDP socket of `addr`'s family, IPv4 or IPv6 |
 | `has_ipv6_loopback` | `fn() -> bool` | Whether this host can bind `[::1]`; false without IPv6 or with it disabled on `lo` (many containers) |
 | `socket_from_raw` | `fn(fd: i32) -> Socket` | Adopt a TCP fd opened elsewhere (e.g. accepted by the io_uring runtime); the same fd, not a dup |
+| `unix_listen` | `fn(path: StrView) -> Result<Fd, Errno>` | A listening AF_UNIX stream bound at `path`. A path longer than sun_path can hold is `Err(NameTooLong)` and no socket is opened; closing the Fd leaves the name in the filesystem |
+| `unix_accept` | `fn(listener: @Fd) -> Result<Fd, Errno>` | The next connection queued on `listener`, or `Err(errno)` from accept(2) |
+| `unix_connect` | `fn(path: StrView) -> Result<Fd, Errno>` | An AF_UNIX stream connected to the listener at `path`. A path longer than sun_path can hold is `Err(NameTooLong)` and no socket is opened |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
