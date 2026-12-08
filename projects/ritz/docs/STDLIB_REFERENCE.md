@@ -4130,7 +4130,7 @@ yields `false`).
 
 **Module**: `ritzlib.net`
 
-TCP/IP socket operations, plus AF_UNIX streams (`unix_listen`, `unix_accept`, `unix_connect`). Every fallible function returns a `Result` whose
+TCP/IP socket operations, plus AF_UNIX streams (`unix_listen`, `unix_accept`, `unix_connect`, `unix_socketpair`). Every fallible function returns a `Result` whose
 `Err` is a `ritzlib.errno` `Errno` (AGAST #4298; it was a positive `i32`
 errno), and `net` re-exports `ritzlib.errno`. Compare with the raw numbers
 via `e.code() == EINVAL`, or match the variant:
@@ -4219,6 +4219,7 @@ struct Datagram
 | `unix_listen` | `fn(path: StrView) -> Result<Fd, Errno>` | A listening AF_UNIX stream bound at `path`. A path longer than sun_path can hold is `Err(NameTooLong)` and no socket is opened; closing the Fd leaves the name in the filesystem |
 | `unix_accept` | `fn(listener: @Fd) -> Result<Fd, Errno>` | The next connection queued on `listener`, or `Err(errno)` from accept(2) |
 | `unix_connect` | `fn(path: StrView) -> Result<Fd, Errno>` | An AF_UNIX stream connected to the listener at `path`. A path longer than sun_path can hold is `Err(NameTooLong)` and no socket is opened |
+| `unix_socketpair` | `fn() -> Result<UnixPair, Errno>` | Two connected AF_UNIX streams. A byte written to either end is read from the other; the caller owns both Fds and closes both. `Err` is socketpair(2)'s |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
