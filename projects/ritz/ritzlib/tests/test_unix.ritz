@@ -1,10 +1,14 @@
 # AF_UNIX stream sockets: a pathname listener, one queued connect, one byte.
 
 import ritzlib.errno { Errno }
-import ritzlib.fd { Fd }
+import ritzlib.fd { Fd, Pipe, pipe }
 import ritzlib.fs { unlink }
-import ritzlib.net { UnixPair, unix_accept, unix_connect, unix_listen, unix_socketpair }
+import ritzlib.net {
+    UnixFdMsg, UnixPair, unix_accept, unix_connect, unix_listen, unix_recv_fd,
+    unix_send_fd, unix_socketpair,
+}
 import ritzlib.result { Result }
+import ritzlib.span { Span, span_empty }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { sandbox_path_under }
@@ -124,4 +128,148 @@ fn test_unix_socketpair_carries_a_byte_each_way() -> i32
             assert got[0] == 'R', "second to first"
         Err(_) =>
             assert false, "read from the first end"
+    0
+
+# An empty payload or an empty receive buffer is refused before any send.
+[[test]]
+fn test_unix_fd_passing_refuses_an_empty_buffer() -> i32
+    var ends: UnixPair = match unix_socketpair()
+        Ok(pair) => pair
+        Err(_) =>
+            assert false, "socketpair"
+            return 1
+    var one: Fd = ends.first
+    var two: Fd = ends.second
+    defer one.close()
+    defer two.close()
+    let empty: Span<u8> = span_empty<u8>()
+    match unix_send_fd(@one, empty, @two)
+        Ok(_) =>
+            assert false, "an empty payload is refused"
+        Err(e) => match e
+            Inval => pass
+            _ =>
+                assert false, "empty payload is Inval"
+    match unix_recv_fd(@two, empty)
+        Ok(_) =>
+            assert false, "an empty buffer is refused"
+        Err(e) => match e
+            Inval => pass
+            _ =>
+                assert false, "empty buffer is Inval"
+    0
+
+# The read end of a pipe arrives with its payload byte, and the byte that
+# was written into the pipe is still there.
+[[test]]
+fn test_unix_send_fd_delivers_a_pipe_end() -> i32
+    var ends: UnixPair = match unix_socketpair()
+        Ok(pair) => pair
+        Err(_) =>
+            assert false, "socketpair"
+            return 1
+    var one: Fd = ends.first
+    var two: Fd = ends.second
+    defer one.close()
+    defer two.close()
+    var channel: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) =>
+            assert false, "pipe"
+            return 1
+    defer channel.read.close()
+    defer channel.write.close()
+    var marker: [1]u8 = ['M']
+    match channel.write.write_all(@marker)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "marker written"
+    var payload: [1]u8 = ['P']
+    match unix_send_fd(@one, @payload, @channel.read)
+        Ok(n) =>
+            assert n == 1, "one payload byte"
+        Err(_) =>
+            assert false, "send the read end"
+            return 1
+    channel.read.close()
+    var buf: [1]u8 = [0]
+    let got: UnixFdMsg = match unix_recv_fd(@two, @buf)
+        Ok(msg) => msg
+        Err(_) =>
+            assert false, "recv the read end"
+            return 1
+    assert got.n == 1, "payload length"
+    assert buf[0] == 'P', "payload byte"
+    match got.fd
+        Some(fd) =>
+            var owned: Fd = fd
+            defer owned.close()
+            var mark: [1]u8 = [0]
+            match owned.read_exact(@mark)
+                Ok(_) =>
+                    assert mark[0] == 'M', "the pipe's byte"
+                Err(_) =>
+                    assert false, "read the marker"
+        None =>
+            assert false, "a descriptor arrived"
+    0
+
+# A plain write carries bytes and no descriptor.
+[[test]]
+fn test_unix_recv_fd_reads_a_plain_write() -> i32
+    var ends: UnixPair = match unix_socketpair()
+        Ok(pair) => pair
+        Err(_) =>
+            assert false, "socketpair"
+            return 1
+    var one: Fd = ends.first
+    var two: Fd = ends.second
+    defer one.close()
+    defer two.close()
+    var sent: [1]u8 = ['W']
+    match one.write_all(@sent)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "plain write"
+            return 1
+    var buf: [1]u8 = [0]
+    match unix_recv_fd(@two, @buf)
+        Ok(msg) =>
+            assert msg.n == 1, "one byte"
+            assert buf[0] == 'W', "the written byte"
+            match msg.fd
+                Some(fd) =>
+                    var owned: Fd = fd
+                    owned.close()
+                    assert false, "a plain write carries no descriptor"
+                None => pass
+        Err(_) =>
+            assert false, "recv a plain write"
+    0
+
+# The peer closing is a zero-length read and no descriptor.
+[[test]]
+fn test_unix_recv_fd_sees_a_closed_peer() -> i32
+    var ends: UnixPair = match unix_socketpair()
+        Ok(pair) => pair
+        Err(_) =>
+            assert false, "socketpair"
+            return 1
+    var one: Fd = ends.first
+    var two: Fd = ends.second
+    defer one.close()
+    defer two.close()
+    one.close()
+    var buf: [1]u8 = [0]
+    match unix_recv_fd(@two, @buf)
+        Ok(msg) =>
+            assert msg.n == 0, "peer closed"
+            match msg.fd
+                Some(fd) =>
+                    var owned: Fd = fd
+                    owned.close()
+                    assert false, "a close carries no descriptor"
+                None => pass
+        Err(_) =>
+            assert false, "a closed peer"
     0

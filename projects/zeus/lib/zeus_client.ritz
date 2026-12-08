@@ -20,19 +20,18 @@
 #     |                                    |
 #   [IPC via shared memory rings]
 
-import ritzlib.sys
-import ritzlib.fd { Fd, fd_adopt }
+import ritzlib.fd { Fd, fd_adopt, fd_borrow }
 import ritzlib.span
 import ritzlib.strview
 import ritzlib.gvec
 import ritzlib.mapping
 import ritzlib.result
 import ritzlib.errno
+import ritzlib.net { unix_connect, unix_recv_fd, unix_send_fd }
 import zeus.shm
 import zeus.control
 import zeus.ring
 import zeus.arena
-import zeus.sockaddr
 import zeus.futex { signal_request_available, spin_wait_response }
 
 # ============================================================================
@@ -68,19 +67,8 @@ const DEFAULT_MAX_WORKERS: i32 = 16
 const DEFAULT_CONNECT_TIMEOUT_MS: i32 = 5000
 
 # Socket constants
-const AF_UNIX: i32 = 1
-const SOCK_STREAM: i32 = 1
 const SOL_SOCKET: i32 = 1
 const SCM_RIGHTS: i32 = 1
-
-# ============================================================================
-# Syscall wrappers for tests
-# ============================================================================
-
-pub fn sys_socketpair(domain: i32, stype: i32, protocol: i32, sv: *i32) -> i32
-    return syscall4(SYS_SOCKETPAIR, domain as i64, stype as i64, protocol as i64, sv as i64) as i32
-
-# Note: sys_memfd_create is in lib/shm.ritz
 
 # ============================================================================
 # Configuration
@@ -198,28 +186,14 @@ pub fn zeus_client_connect(client: *ZeusClient, socket_path: StrView) -> Result<
         return Err(Errno.Inval)
 
     client.state = ZEUS_CLIENT_STATE_CONNECTING
-
-    # Create socket
-    let fd: i32 = syscall3(SYS_SOCKET, AF_UNIX as i64, SOCK_STREAM as i64, 0) as i32
-    if fd < 0
-        client.state = ZEUS_CLIENT_STATE_ERROR
-        return Err(errno_from_raw(fd))
-
-    # Build sockaddr_un
-    var addr: [110]u8
-    let addrlen: i64 = sockaddr_un_fill(@addr, socket_path)
-
-    # Connect
-    let result: i32 = syscall3(SYS_CONNECT, fd as i64, @addr[0] as i64, addrlen) as i32
-    var sock: Fd = fd_adopt(fd)
-    if result < 0
-        sock.close()
-        client.state = ZEUS_CLIENT_STATE_ERROR
-        return Err(errno_from_raw(result))
-
-    client.socket_fd = sock
-    client.state = ZEUS_CLIENT_STATE_CONNECTED
-    Ok(())
+    match unix_connect(socket_path)
+        Ok(sock) =>
+            client.socket_fd = sock
+            client.state = ZEUS_CLIENT_STATE_CONNECTED
+            Ok(())
+        Err(e) =>
+            client.state = ZEUS_CLIENT_STATE_ERROR
+            Err(e)
 
 # ============================================================================
 # Protocol Messages
@@ -267,111 +241,36 @@ pub fn cmsg_fd_init(cmsg: *CmsgFd, fd: i32)
     cmsg.fd = fd
     cmsg._pad = 0
 
-# msghdr for sendmsg/recvmsg
-struct MsgHdr
-    msg_name: *u8               # Optional address
-    msg_namelen: u32            # Size of address
-    _pad1: u32                  # Padding
-    msg_iov: *IoVec             # Scatter/gather array
-    msg_iovlen: u64             # Number of elements in iov
-    msg_control: *u8            # Ancillary data
-    msg_controllen: u64         # Ancillary data length
-    msg_flags: i32              # Flags (unused on send)
-    _pad2: i32                  # Padding
-
-struct IoVec
-    iov_base: *u8               # Starting address
-    iov_len: u64                # Number of bytes
-
 # ============================================================================
 # SCM_RIGHTS Send/Receive
 # ============================================================================
 
-# Send a file descriptor over a socket using SCM_RIGHTS
+# Send a file descriptor over a socket using SCM_RIGHTS. 0, or -errno.
+# `fd` stays open: the kernel sends a duplicate.
 pub fn scm_rights_send_fd(sock: i32, fd: i32) -> i32
-    # We need to send at least 1 byte of data with the control message
-    var dummy: u8 = 0
+    var payload: [1]u8 = [0]
+    let sock_fd: Fd = fd_borrow(sock)
+    let sent: Fd = fd_borrow(fd)
+    match unix_send_fd(@sock_fd, @payload, @sent)
+        Ok(_) => 0
+        Err(e) => 0 - e.code()
 
-    var iov: IoVec
-    iov.iov_base = @dummy
-    iov.iov_len = 1
-
-    # Control message buffer - needs to hold cmsghdr + fd
-    # cmsghdr is 16 bytes (len:8, level:4, type:4), fd is 4 bytes = 20 bytes
-    # But we need CMSG_SPACE which adds alignment padding to 24 bytes
-    var cmsg_buf: [24]u8
-    var i: i32 = 0
-    while i < 24
-        cmsg_buf[i] = 0
-        i = i + 1
-
-    # Fill in cmsghdr: cmsg_len (8 bytes), cmsg_level (4), cmsg_type (4)
-    let cmsg_len: u64 = 20  # CMSG_LEN(sizeof(int))
-    let cmsg_ptr: *u64 = @cmsg_buf[0] as *u64
-    *cmsg_ptr = cmsg_len
-
-    let level_ptr: *i32 = @cmsg_buf[8] as *i32
-    *level_ptr = SOL_SOCKET
-
-    let type_ptr: *i32 = @cmsg_buf[12] as *i32
-    *type_ptr = SCM_RIGHTS
-
-    # Put the fd at offset 16 (after cmsghdr)
-    let fd_ptr: *i32 = @cmsg_buf[16] as *i32
-    *fd_ptr = fd
-
-    var hdr: MsgHdr
-    hdr.msg_name = null
-    hdr.msg_namelen = 0
-    hdr.msg_iov = @iov
-    hdr.msg_iovlen = 1
-    hdr.msg_control = @cmsg_buf[0]
-    hdr.msg_controllen = 24  # CMSG_SPACE(sizeof(int))
-    hdr.msg_flags = 0
-
-    let result: i64 = syscall3(SYS_SENDMSG, sock as i64, @hdr as i64, 0)
-    if result < 0
-        return result as i32
-    return 0
-
-# Receive a file descriptor over a socket using SCM_RIGHTS
+# Receive a file descriptor over a socket using SCM_RIGHTS. 0 and `out_fd`
+# set, 0 with `out_fd` left at -1 when the message carried none, or -1 when
+# the peer closed. A kernel error is -errno.
 pub fn scm_rights_recv_fd(sock: i32, out_fd: *i32) -> i32
     *out_fd = -1
-
-    var dummy: u8 = 0
-    var iov: IoVec
-    iov.iov_base = @dummy
-    iov.iov_len = 1
-
-    var cmsg_buf: [24]u8
-    var i: i32 = 0
-    while i < 24
-        cmsg_buf[i] = 0
-        i = i + 1
-
-    var hdr: MsgHdr
-    hdr.msg_name = null
-    hdr.msg_namelen = 0
-    hdr.msg_iov = @iov
-    hdr.msg_iovlen = 1
-    hdr.msg_control = @cmsg_buf[0]
-    hdr.msg_controllen = 24
-    hdr.msg_flags = 0
-
-    let result: i64 = syscall3(SYS_RECVMSG, sock as i64, @hdr as i64, 0)
-    if result < 0
-        return result as i32
-
-    if result == 0
-        return -1  # Connection closed
-
-    # Check if we received a control message
-    if hdr.msg_controllen >= 20
-        # Extract the fd from offset 16
-        let fd_ptr: *i32 = @cmsg_buf[16] as *i32
-        *out_fd = *fd_ptr
-
-    return 0
+    var payload: [1]u8 = [0]
+    let sock_fd: Fd = fd_borrow(sock)
+    match unix_recv_fd(@sock_fd, @payload)
+        Ok(msg) =>
+            if msg.n == 0
+                return -1
+            match msg.fd
+                Some(got) => *out_fd = got.raw()
+                None => pass
+            0
+        Err(e) => 0 - e.code()
 
 # ============================================================================
 # Send/Receive Helpers
@@ -387,50 +286,23 @@ pub fn zeus_client_send(client: *ZeusClient, msg: *ClientMessage) -> i32
         Ok(_) => pass
     return 0
 
-# Receive a message from daemon (may include fd via SCM_RIGHTS)
+# Receive a message from daemon (may include fd via SCM_RIGHTS). 0, -1 when
+# the socket is closed, or -errno.
 pub fn zeus_client_recv(client: *ZeusClient, msg: *DaemonMessage, out_fd: *i32) -> i32
-    if !client.socket_fd.valid()
+    if not client.socket_fd.valid()
         return -1
 
     *out_fd = -1
-
-    # Set up iovec for the message
-    var iov: IoVec
-    iov.iov_base = msg as *u8
-    iov.iov_len = 16  # sizeof(DaemonMessage)
-
-    # Set up control buffer for SCM_RIGHTS
-    var cmsg_buf: [32]u8  # Space for CmsgFd + alignment
-    var j: i32 = 0
-    while j < 32
-        cmsg_buf[j] = 0
-        j = j + 1
-
-    # Set up msghdr
-    var hdr: MsgHdr
-    hdr.msg_name = null
-    hdr.msg_namelen = 0
-    hdr.msg_iov = @iov
-    hdr.msg_iovlen = 1
-    hdr.msg_control = @cmsg_buf[0]
-    hdr.msg_controllen = 32
-    hdr.msg_flags = 0
-
-    let result: i64 = syscall3(SYS_RECVMSG, client.socket_fd.raw() as i64, @hdr as i64, 0)
-    if result < 0
-        return result as i32
-
-    if result == 0
-        # Connection closed
-        return -1
-
-    # Check for fd in control message
-    if hdr.msg_controllen >= 20
-        let cmsg: *CmsgFd = @cmsg_buf[0] as *CmsgFd
-        if cmsg.cmsg_level == SOL_SOCKET && cmsg.cmsg_type == SCM_RIGHTS
-            *out_fd = cmsg.fd
-
-    return 0
+    let payload: Span<u8> = span_of_bytes<DaemonMessage>(msg as @&DaemonMessage)
+    match unix_recv_fd(@client.socket_fd, payload)
+        Ok(got) =>
+            if got.n == 0
+                return -1
+            match got.fd
+                Some(fd) => *out_fd = fd.raw()
+                None => pass
+            0
+        Err(e) => 0 - e.code()
 
 # ============================================================================
 # Handshake

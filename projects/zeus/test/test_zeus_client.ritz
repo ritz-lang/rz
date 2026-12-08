@@ -9,9 +9,9 @@
 #   3. Client attaches to shm and uses ring buffers for IPC
 #   4. Socket serves as wakeup mechanism when rings are empty
 
-import ritzlib.sys
 import ritzlib.io
 import ritzlib.fd { Fd, fd_adopt }
+import ritzlib.net { UnixPair, unix_socketpair }
 import ritzlib.result
 import ritzlib.errno
 import ritzlib.span
@@ -232,14 +232,13 @@ fn test_scm_rights_message_layout() -> i32
 
 [[test]]
 fn test_scm_rights_send_recv_fd() -> i32
-    # Create a socketpair for testing
-    var sv: [2]i32
-    let sp_result: i32 = sys_socketpair(1, 1, 0, @sv[0])  # AF_UNIX, SOCK_STREAM
-    if sp_result < 0
-        prints("FAIL: socketpair failed\n")
-        return 1
-    var end0: Fd = fd_adopt(sv[0])
-    var end1: Fd = fd_adopt(sv[1])
+    var ends: UnixPair = match unix_socketpair()
+        Ok(pair) => pair
+        Err(_) =>
+            prints("FAIL: socketpair failed\n")
+            return 1
+    var end0: Fd = ends.first
+    var end1: Fd = ends.second
 
     # Create shm region to get an fd to send
     var shm_cfg: ShmConfig
@@ -311,6 +310,55 @@ fn test_scm_rights_send_recv_fd() -> i32
     shm_destroy(@region)
     end0.close()
     end1.close()
+    return 0
+
+# A WELCOME is a plain write of the daemon message, with no descriptor.
+[[test]]
+fn test_zeus_client_recv_reads_a_welcome_without_an_fd() -> i32
+    var ends: UnixPair = match unix_socketpair()
+        Ok(pair) => pair
+        Err(_) =>
+            prints("FAIL: socketpair failed\n")
+            return 1
+    var daemon_end: Fd = ends.first
+    defer daemon_end.close()
+
+    var welcome: DaemonMessage
+    welcome.msg_type = DAEMON_MSG_WELCOME
+    welcome._pad1 = 0
+    welcome.payload_len = 0
+    welcome.worker_idx = 3
+    welcome.shm_size = 0
+    let bytes: Span<u8> = span_of_bytes<DaemonMessage>(@&welcome)
+    match daemon_end.write_all(bytes)
+        Ok(_) => pass
+        Err(_) =>
+            prints("FAIL: welcome write failed\n")
+            ends.second.close()
+            return 1
+
+    var cfg: ZeusClientConfig
+    zeus_client_config_default(@cfg)
+    var client = ZeusClient {}
+    if zeus_client_init(@client, @cfg) != 0
+        prints("FAIL: client init failed\n")
+        ends.second.close()
+        return 1
+    client.socket_fd = ends.second
+
+    var got: DaemonMessage
+    var fd: i32 = 0
+    let rc: i32 = zeus_client_recv(@client, @got, @fd)
+    zeus_client_destroy(@client)
+    if rc != 0
+        prints("FAIL: welcome recv failed\n")
+        return 1
+    if got.msg_type != DAEMON_MSG_WELCOME or got.worker_idx != 3
+        prints("FAIL: welcome fields mismatch\n")
+        return 1
+    if fd != -1
+        prints("FAIL: a welcome carries no descriptor\n")
+        return 1
     return 0
 
 # ============================================================================
