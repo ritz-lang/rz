@@ -1,0 +1,140 @@
+# compile: one translation unit to an executable.
+#
+# The compiler writes assembly. On Linux, gcc assembles and links it, and is
+# not asked to translate the C. On Harland, razm assembles and rld links, in
+# this process.
+import ritzc.cg { gen_unit }
+import ritzc.harland { HarlandFail, link_harland }
+import ritzc.lex { lex_unit }
+import ritzc.mode { Standard }
+import ritzc.parse { parse_unit }
+import ritzc.prep { preprocess }
+import ritzc.unit { Unit, unit_new }
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file, unlink, write_file }
+import ritzlib.gvec { Vec }
+import ritzlib.process { Process, ProcessResult, spawn }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr, span_from_vec }
+import ritzlib.string { String, string_from, string_from_bytes, string_new }
+import ritzlib.strview { StrView }
+
+# Where the executable runs.
+pub enum Target
+    Linux
+    Harland
+
+# Why a translation unit did not become an executable.
+pub enum CompileFail
+    Io(Errno)
+    Diag(String)
+
+impl CompileFail
+    # One line a driver can print.
+    pub fn describe(self: @CompileFail) -> String
+        var out: String = string_new()
+        match self
+            Io(e) =>
+                let w: bool = out.push_str("cannot compile: ")
+                let w2: bool = out.push_str(e.message())
+                let w3: bool = out.push('\n')
+                if not w or not w2 or not w3
+                    pass
+            Diag(msg) =>
+                let w4: bool = out.push_str(msg.as_view())
+                if not w4
+                    pass
+                if msg.len() == 0 or msg.get(msg.len() - 1) != '\n'
+                    let w5: bool = out.push('\n')
+                    if not w5
+                        pass
+        out
+
+# Compile `src_path` in `mode` and write the linked program to `out_path`.
+# `target` chooses the Linux gcc link or the in-process Harland link.
+pub fn compile_file(src_path: StrView, mode: Standard, out_path: StrView, target: Target) -> Result<(), CompileFail>
+    let text: String = match read_file(src_path)
+        Ok(s) => s
+        Err(e) => return Err(CompileFail.Io(e))
+    let prepped: String = match preprocess(text.as_view(), mode, src_path)
+        Ok(s) => s
+        Err(msg) => return Err(CompileFail.Diag(msg))
+    var u: Unit = unit_new(mode, src_path)
+    u.source = prepped
+    lex_unit(@&u)
+    if u.failed
+        return Err(CompileFail.Diag(string_from(u.err.as_view())))
+    parse_unit(@&u)
+    if u.failed or u.oom
+        return Err(CompileFail.Diag(string_from(u.err.as_view())))
+    gen_unit(@&u)
+    if u.failed or u.oom
+        return Err(CompileFail.Diag(string_from(u.err.as_view())))
+    var gas: String = string_new()
+    let a: bool = gas.push_str(".section .data\n")
+    let b: bool = gas.push_str(u.data.as_view())
+    let c: bool = gas.push_str(".section .rodata\n")
+    let d: bool = gas.push_str(u.rodata.as_view())
+    let e: bool = gas.push_str(".section .text\n")
+    let f: bool = gas.push_str(u.text.as_view())
+    let g: bool = gas.push_str(".section .note.GNU-stack,\"\",@progbits\n")
+    if not a or not b or not c or not d or not e or not f or not g
+        return Err(CompileFail.Diag(string_from("out of memory\n")))
+    let data: StrView = u.data.as_view()
+    let rodata: StrView = u.rodata.as_view()
+    let code: StrView = u.text.as_view()
+    match target
+        Harland => return finish_harland(data, rodata, code, out_path)
+        Linux => pass
+    var asm_path: String = string_from(out_path)
+    let h: bool = asm_path.push_str(".s")
+    if not h
+        return Err(CompileFail.Diag(string_from("out of memory\n")))
+    match write_file(asm_path.as_view(), gas.as_view())
+        Ok(_) => pass
+        Err(io) => return Err(CompileFail.Io(io))
+    link_asm(asm_path.as_view(), out_path)
+
+fn finish_harland(data: StrView, rodata: StrView, text: StrView, out_path: StrView) -> Result<(), CompileFail>
+    match link_harland(data, rodata, text, out_path)
+        Ok(_) => Ok(())
+        Err(fail) => match fail
+            Io(e) => Err(CompileFail.Io(e))
+            Diag(msg) => Err(CompileFail.Diag(msg))
+
+fn link_asm(asm_path: StrView, out_path: StrView) -> Result<(), CompileFail>
+    var args: [4]StrView
+    args[0] = "-o"
+    args[1] = out_path
+    args[2] = asm_path
+    args[3] = "-lm"
+    match spawn("gcc", span_from_ptr<StrView>(@args[0], 4))
+        Ok(p) => finish_gcc(p, asm_path)
+        Err(e) => Err(CompileFail.Io(e))
+
+fn finish_gcc(p: Process, asm_path: StrView) -> Result<(), CompileFail>
+    var q: Process = p
+    let outv: Vec<u8> = q.read_stdout_all()
+    let errv: Vec<u8> = q.read_stderr_all()
+    let waited: Result<ProcessResult, Errno> = q.wait()
+    q.cleanup()
+    match waited
+        Err(e) => Err(CompileFail.Io(e))
+        Ok(st) =>
+            if st.signaled != 0 or st.exit_code != 0
+                return Err(CompileFail.Diag(gcc_diag(@outv, @errv, st.exit_code)))
+            match unlink(asm_path)
+                Ok(_) => pass
+                Err(_) => pass
+            Ok(())
+
+fn gcc_diag(outv: @Vec<u8>, errv: @Vec<u8>, code: i32) -> String
+    var msg: String = string_new()
+    let a: bool = msg.push_str("assembler failed (")
+    let b: bool = msg.push_i64(code as i64)
+    let c: bool = msg.push_str(")\n")
+    let d: bool = msg.push_str(string_from_bytes(span_from_vec<u8>(outv)).as_view())
+    let e: bool = msg.push_str(string_from_bytes(span_from_vec<u8>(errv)).as_view())
+    if not a or not b or not c or not d or not e
+        pass
+    msg

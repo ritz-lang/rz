@@ -1,0 +1,2178 @@
+# prep: translation phases through the preprocessor.
+#
+# Trigraphs, line splices and comments run first. Directives and macros then
+# produce one string the lexer reads. `#include <...>` of a known header
+# injects a declaration; it does not read a host system header. C23
+# `#embed "..."` inserts that file's bytes as integer constants.
+import ritzc.mode { Standard }
+import ritzlib.fs { path_dirname, path_exists, path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_empty }
+
+const PP_DEPTH: i64 = 40
+
+struct SliceP
+    off: i64
+    len: i64
+
+struct Macro
+    name_off: i64
+    name_len: i64
+    body_off: i64
+    body_len: i64
+    param_at: i64
+    param_n: i64
+    func: bool
+    live: bool
+    variadic: bool
+
+struct Prep
+    mode: Standard
+    path: String
+    err: String
+    out: String
+    arena: String
+    failed: bool
+    line: i64
+    depth: i64
+    macros: Vec<Macro>
+    params: Vec<SliceP>
+    conds: Vec<CondP>
+    saves: Vec<Macro>
+
+struct CondP
+    parent_on: bool
+    taken: bool
+    active: bool
+
+fn note(p: @&Prep, msg: StrView)
+    if p.failed
+        return
+    p.failed = true
+    let w1: bool = p.err.push_str(p.path.as_view())
+    let w2: bool = p.err.push(':')
+    let w3: bool = p.err.push_i64(p.line)
+    let w4: bool = p.err.push_str(": error: ")
+    let w5: bool = p.err.push_str(msg)
+    let w6: bool = p.err.push_str(" (")
+    let w7: bool = p.err.push_str(p.mode.document())
+    let w8: bool = p.err.push(')')
+    let w9: bool = p.err.push('\n')
+    if not w1 or not w2 or not w3 or not w4 or not w5 or not w6 or not w7 or not w8 or not w9
+        pass
+
+fn is_ident_start(b: u8) -> bool
+    (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == '_'
+
+fn is_ident_cont(b: u8) -> bool
+    is_ident_start(b) or (b >= '0' and b <= '9')
+
+fn is_space(b: u8) -> bool
+    b == ' ' or b == '\t' or b == '\r' or b == '\n' or b == 12
+
+fn trigraph_byte(third: u8) -> i64
+    if third == '='
+        return '#' as i64
+    if third == '('
+        return '[' as i64
+    if third == '/'
+        return '\\' as i64
+    if third == ')'
+        return ']' as i64
+    if third == '\''
+        return '^' as i64
+    if third == '<'
+        return '{' as i64
+    if third == '!'
+        return '|' as i64
+    if third == '>'
+        return '}' as i64
+    if third == '-'
+        return '~' as i64
+    -1
+
+fn phase_trigraph(text: StrView, mode: Standard, err: @&String) -> String
+    var out: String = string_new()
+    var i: i64 = 0
+    while i < text.len
+        if i + 2 < text.len and text.get(i) == '?' and text.get(i + 1) == '?'
+            let mapped: i64 = trigraph_byte(text.get(i + 2))
+            if mapped >= 0 and mode.rejects_trigraphs()
+                let w: bool = err.push_str("trigraph (")
+                let w2: bool = err.push_str(mode.document())
+                let w3: bool = err.push_str(" clause ")
+                let w4: bool = err.push_str(mode.lex_clause())
+                let w5: bool = err.push(')')
+                if not w or not w2 or not w3 or not w4 or not w5
+                    pass
+                return string_new()
+            if mapped >= 0 and mode.at_least_c89()
+                let pushed: bool = out.push(mapped as u8)
+                if not pushed
+                    pass
+                i += 3
+            else
+                let one: bool = out.push(text.get(i))
+                if not one
+                    pass
+                i += 1
+        else
+            let one2: bool = out.push(text.get(i))
+            if not one2
+                pass
+            i += 1
+    out
+
+fn phase_splice(text: StrView) -> String
+    var out: String = string_new()
+    var i: i64 = 0
+    while i < text.len
+        if text.get(i) == '\\' and i + 1 < text.len and text.get(i + 1) == '\n'
+            i += 2
+        else if text.get(i) == '\\' and i + 2 < text.len and text.get(i + 1) == '\r' and text.get(i + 2) == '\n'
+            i += 3
+        else
+            let pushed: bool = out.push(text.get(i))
+            if not pushed
+                pass
+            i += 1
+    out
+
+fn phase_comments(text: StrView, line_comments: bool) -> String
+    var out: String = string_new()
+    var i: i64 = 0
+    while i < text.len
+        let b: u8 = text.get(i)
+        if b == '"' or b == '\''
+            let end: i64 = skip_quoted(text, i)
+            let chunk: StrView = text.slice(i, end)
+            let pushed: bool = out.push_str(chunk)
+            if not pushed
+                pass
+            i = end
+        else if b == '/' and i + 1 < text.len and text.get(i + 1) == '*'
+            i += 2
+            while i + 1 < text.len and not (text.get(i) == '*' and text.get(i + 1) == '/')
+                if text.get(i) == '\n'
+                    let nl: bool = out.push('\n')
+                    if not nl
+                        pass
+                i += 1
+            if i + 1 < text.len
+                i += 2
+            let sp: bool = out.push(' ')
+            if not sp
+                pass
+        else if line_comments and b == '/' and i + 1 < text.len and text.get(i + 1) == '/'
+            i += 2
+            while i < text.len and text.get(i) != '\n'
+                i += 1
+            let sp2: bool = out.push(' ')
+            if not sp2
+                pass
+        else
+            let one: bool = out.push(b)
+            if not one
+                pass
+            i += 1
+    out
+
+fn skip_quoted(text: StrView, start: i64) -> i64
+    let quote: u8 = text.get(start)
+    var i: i64 = start + 1
+    while i < text.len
+        let b: u8 = text.get(i)
+        if b == '\\' and i + 1 < text.len
+            i += 2
+        else if b == quote or b == '\n'
+            return i + 1
+        else
+            i += 1
+    text.len
+
+fn arena_add(p: @&Prep, text: StrView) -> SliceP
+    let off: i64 = p.arena.len()
+    let wrote: bool = p.arena.push_str(text)
+    if not wrote
+        pass
+    SliceP { off: off, len: text.len }
+
+fn arena_view(p: @&Prep, off: i64, len: i64) -> StrView
+    p.arena.as_view().slice(off, off + len)
+
+fn macro_name(p: @&Prep, m: Macro) -> StrView
+    arena_view(p, m.name_off, m.name_len)
+
+fn find_macro(p: @&Prep, name: StrView) -> i64
+    var i: i64 = p.macros.len - 1
+    while i >= 0
+        let m: Macro = p.macros.get(i)
+        if m.live and macro_name(p, m).eq(name)
+            return i
+        i -= 1
+    -1
+
+fn define_object(p: @&Prep, name: StrView, body: StrView)
+    let prev: i64 = find_macro(p, name)
+    if prev >= 0
+        var old: Macro = p.macros.get(prev)
+        old.live = false
+        p.macros.set(prev, old)
+    let ns: SliceP = arena_add(p, name)
+    let bs: SliceP = arena_add(p, body)
+    let row: Macro = Macro {
+        name_off: ns.off,
+        name_len: ns.len,
+        body_off: bs.off,
+        body_len: bs.len,
+        param_at: 0,
+        param_n: 0,
+        func: false,
+        live: true,
+        variadic: false,
+    }
+    let wrote: bool = p.macros.push(row)
+    if not wrote
+        pass
+
+fn define_func(p: @&Prep, name: StrView, param_at: i64, param_n: i64, body: StrView, variadic: bool)
+    let prev: i64 = find_macro(p, name)
+    if prev >= 0
+        var old: Macro = p.macros.get(prev)
+        old.live = false
+        p.macros.set(prev, old)
+    let ns: SliceP = arena_add(p, name)
+    let bs: SliceP = arena_add(p, body)
+    let row: Macro = Macro {
+        name_off: ns.off,
+        name_len: ns.len,
+        body_off: bs.off,
+        body_len: bs.len,
+        param_at: param_at,
+        param_n: param_n,
+        func: true,
+        live: true,
+        variadic: variadic,
+    }
+    let wrote: bool = p.macros.push(row)
+    if not wrote
+        pass
+
+fn active(p: @&Prep) -> bool
+    if p.conds.len == 0
+        return true
+    p.conds.get(p.conds.len - 1).active
+
+fn push_cond(p: @&Prep, parent_on: bool, taken: bool, on: bool)
+    let row: CondP = CondP { parent_on: parent_on, taken: taken, active: on }
+    let wrote: bool = p.conds.push(row)
+    if not wrote
+        pass
+
+fn pop_cond(p: @&Prep)
+    if p.conds.len == 0
+        note(p, "endif without if")
+        return
+    let dropped: CondP = p.conds.pop()
+    if dropped.parent_on and not dropped.parent_on
+        pass
+
+fn seed_macros(p: @&Prep)
+    if p.mode.defines_stdc()
+        define_object(p, "__STDC__", "1")
+    let ver: i64 = p.mode.version_macro()
+    if ver != 0
+        var body: String = string_new()
+        let w: bool = body.push_i64(ver)
+        let w2: bool = body.push('L')
+        if not w or not w2
+            pass
+        define_object(p, "__STDC_VERSION__", body.as_view())
+    define_object(p, "__STDC_HOSTED__", "1")
+    define_object(p, "__LP64__", "1")
+    let at: i64 = p.params.len
+    let pe: SliceP = arena_add(p, "e")
+    let pc: SliceP = arena_add(p, "c")
+    let w3: bool = p.params.push(pe)
+    let w4: bool = p.params.push(pc)
+    if not w3 or not w4
+        pass
+    define_func(p, "__builtin_expect", at, 2, "(e)", false)
+
+# The preprocessed form of `text`. `path` is the file name diagnostics cite.
+pub fn preprocess(text: StrView, mode: Standard, path: StrView) -> Result<String, String>
+    var err1: String = string_new()
+    let tri: String = phase_trigraph(text, mode, @&err1)
+    if err1.len() > 0
+        return Err(err1)
+    let spliced: String = phase_splice(tri.as_view())
+    let cleaned: String = phase_comments(spliced.as_view(), mode.line_comments())
+    var p: Prep = Prep {
+        mode: mode,
+        path: string_from(path),
+        err: string_new(),
+        out: string_new(),
+        arena: string_new(),
+        failed: false,
+        line: 1,
+        depth: 0,
+        macros: vec_new<Macro>(),
+        params: vec_new<SliceP>(),
+        conds: vec_new<CondP>(),
+        saves: vec_new<Macro>(),
+    }
+    seed_macros(@&p)
+    scan_text(@&p, cleaned.as_view())
+    if p.conds.len != 0
+        note(@&p, "unclosed conditional")
+    if p.failed
+        let msg: String = string_from(p.err.as_view())
+        return Err(msg)
+    let done: String = string_from(p.out.as_view())
+    Ok(done)
+
+fn scan_text(p: @&Prep, text: StrView)
+    var i: i64 = 0
+    var line_start: bool = true
+    while i < text.len
+        if line_start
+            var j: i64 = i
+            while j < text.len and (text.get(j) == ' ' or text.get(j) == '\t')
+                j += 1
+            if j < text.len and text.get(j) == '#'
+                let after: i64 = handle_directive(p, text, j + 1)
+                i = after
+                line_start = true
+            else
+                line_start = false
+        if i >= text.len
+            break
+        if not line_start
+            let nl: i64 = find_nl(text, i)
+            let row: StrView = text.slice(i, nl)
+            if active(p)
+                let expanded: String = expand(p, row, -1, 0)
+                let wrote: bool = p.out.push_str(expanded.as_view())
+                if not wrote
+                    pass
+            if nl < text.len and text.get(nl) == '\n'
+                let wn: bool = p.out.push('\n')
+                if not wn
+                    pass
+                p.line += 1
+                i = nl + 1
+                line_start = true
+            else
+                i = nl
+                line_start = false
+
+fn find_nl(text: StrView, start: i64) -> i64
+    var i: i64 = start
+    while i < text.len and text.get(i) != '\n'
+        i += 1
+    i
+
+fn handle_directive(p: @&Prep, text: StrView, start: i64) -> i64
+    var i: i64 = start
+    while i < text.len and (text.get(i) == ' ' or text.get(i) == '\t')
+        i += 1
+    let name_at: i64 = i
+    while i < text.len and is_ident_cont(text.get(i))
+        i += 1
+    let name: StrView = text.slice(name_at, i)
+    while i < text.len and (text.get(i) == ' ' or text.get(i) == '\t')
+        i += 1
+    let rest_at: i64 = i
+    let nl: i64 = find_nl(text, i)
+    let rest: StrView = text.slice(rest_at, nl)
+    let end: i64 = if nl < text.len and text.get(nl) == '\n' then nl + 1 else nl
+    if name.len == 0
+        p.line += 1
+        return end
+    dispatch_directive(p, name, rest)
+    var k: i64 = rest_at
+    while k < nl
+        if text.get(k) == '\n'
+            p.line += 1
+        k += 1
+    p.line += 1
+    let blank: bool = p.out.push('\n')
+    if not blank
+        pass
+    end
+
+fn dispatch_directive(p: @&Prep, name: StrView, rest: StrView)
+    if name.eq("ifdef") or name.eq("ifndef")
+        dir_ifdef(p, rest, name.eq("ifndef"))
+        return
+    if name.eq("if")
+        dir_if(p, rest)
+        return
+    if name.eq("elif")
+        dir_elif(p, rest)
+        return
+    if name.eq("else")
+        dir_else(p)
+        return
+    if name.eq("endif")
+        pop_cond(p)
+        return
+    if name.eq("elifdef") or name.eq("elifndef")
+        if not p.mode.at_least_c23()
+            if active(p)
+                note(p, "elifdef is a C23 directive")
+            return
+        dir_elifdef(p, rest, name.eq("elifndef"))
+        return
+    if not active(p)
+        return
+    if name.eq("define")
+        dir_define(p, rest)
+        return
+    if name.eq("undef")
+        dir_undef(p, rest)
+        return
+    if name.eq("include")
+        dir_include(p, rest)
+        return
+    if name.eq("embed")
+        if not p.mode.at_least_c23()
+            note(p, "embed is a C23 directive")
+            return
+        dir_embed(p, rest)
+        return
+    if name.eq("error")
+        note(p, rest)
+        return
+    if name.eq("pragma")
+        dir_pragma(p, rest)
+        return
+    if name.eq("line")
+        dir_line(p, rest)
+        return
+    if name.eq("warning")
+        return
+    note(p, "unknown directive")
+
+fn dir_ifdef(p: @&Prep, rest: StrView, neg: bool)
+    let parent: bool = active(p)
+    if not parent
+        push_cond(p, false, true, false)
+        return
+    let name: StrView = first_ident(rest)
+    var on: bool = find_macro(p, name) >= 0
+    if neg
+        on = not on
+    push_cond(p, true, on, on)
+
+fn dir_if(p: @&Prep, rest: StrView)
+    let parent: bool = active(p)
+    if not parent
+        push_cond(p, false, true, false)
+        return
+    let on: bool = pp_truth(p, rest)
+    push_cond(p, true, on, on)
+
+fn dir_elif(p: @&Prep, rest: StrView)
+    if p.conds.len == 0
+        note(p, "elif without if")
+        return
+    var top: CondP = p.conds.get(p.conds.len - 1)
+    if not top.parent_on or top.taken
+        top.active = false
+    else
+        let on: bool = pp_truth(p, rest)
+        top.active = on
+        top.taken = on
+    p.conds.set(p.conds.len - 1, top)
+
+fn dir_else(p: @&Prep)
+    if p.conds.len == 0
+        note(p, "else without if")
+        return
+    var top: CondP = p.conds.get(p.conds.len - 1)
+    if not top.parent_on or top.taken
+        top.active = false
+    else
+        top.active = true
+        top.taken = true
+    p.conds.set(p.conds.len - 1, top)
+
+fn dir_elifdef(p: @&Prep, rest: StrView, neg: bool)
+    if p.conds.len == 0
+        note(p, "elifdef without if")
+        return
+    var top: CondP = p.conds.get(p.conds.len - 1)
+    if not top.parent_on or top.taken
+        top.active = false
+    else
+        let name: StrView = first_ident(rest)
+        var on: bool = find_macro(p, name) >= 0
+        if neg
+            on = not on
+        top.active = on
+        if on
+            top.taken = true
+    p.conds.set(p.conds.len - 1, top)
+
+fn first_ident(text: StrView) -> StrView
+    var i: i64 = 0
+    while i < text.len and is_space(text.get(i))
+        i += 1
+    let at: i64 = i
+    while i < text.len and is_ident_cont(text.get(i))
+        i += 1
+    text.slice(at, i)
+
+fn dir_undef(p: @&Prep, rest: StrView)
+    let name: StrView = first_ident(rest)
+    let id: i64 = find_macro(p, name)
+    if id >= 0
+        var m: Macro = p.macros.get(id)
+        m.live = false
+        p.macros.set(id, m)
+
+fn dir_define(p: @&Prep, rest: StrView)
+    var i: i64 = 0
+    while i < rest.len and is_space(rest.get(i))
+        i += 1
+    let name_at: i64 = i
+    if i >= rest.len or not is_ident_start(rest.get(i))
+        note(p, "define needs a name")
+        return
+    i += 1
+    while i < rest.len and is_ident_cont(rest.get(i))
+        i += 1
+    let name: StrView = rest.slice(name_at, i)
+    if i < rest.len and rest.get(i) == '('
+        var param_at: i64 = p.params.len
+        var param_n: i64 = 0
+        var variadic: bool = false
+        i += 1
+        var closed: bool = false
+        while i < rest.len and not closed
+            while i < rest.len and is_space(rest.get(i))
+                i += 1
+            if i < rest.len and rest.get(i) == ')'
+                closed = true
+                i += 1
+            else if i + 2 < rest.len and rest.get(i) == '.' and rest.get(i + 1) == '.' and rest.get(i + 2) == '.'
+                variadic = true
+                i += 3
+                while i < rest.len and is_space(rest.get(i))
+                    i += 1
+                if i < rest.len and rest.get(i) == ')'
+                    closed = true
+                    i += 1
+                else
+                    note(p, "bad macro parameter list")
+                    return
+            else
+                let pa: i64 = i
+                while i < rest.len and is_ident_cont(rest.get(i))
+                    i += 1
+                let pname: StrView = rest.slice(pa, i)
+                let sl: SliceP = arena_add(p, pname)
+                let pushed: bool = p.params.push(sl)
+                if not pushed
+                    pass
+                param_n += 1
+                while i < rest.len and is_space(rest.get(i))
+                    i += 1
+                if i < rest.len and rest.get(i) == ','
+                    i += 1
+                else if i < rest.len and rest.get(i) == ')'
+                    closed = true
+                    i += 1
+                else
+                    note(p, "bad macro parameter list")
+                    return
+        while i < rest.len and (rest.get(i) == ' ' or rest.get(i) == '\t')
+            i += 1
+        define_func(p, name, param_at, param_n, trim_end(rest.slice(i, rest.len)), variadic)
+        return
+    while i < rest.len and (rest.get(i) == ' ' or rest.get(i) == '\t')
+        i += 1
+    define_object(p, name, trim_end(rest.slice(i, rest.len)))
+
+fn trim_end(text: StrView) -> StrView
+    var n: i64 = text.len
+    while n > 0 and (text.get(n - 1) == ' ' or text.get(n - 1) == '\t' or text.get(n - 1) == '\r')
+        n -= 1
+    text.take(n)
+
+# The bytes of a quoted file, as a comma-separated list of integer constants.
+fn dir_embed(p: @&Prep, rest: StrView)
+    var i: i64 = 0
+    while i < rest.len and is_space(rest.get(i))
+        i += 1
+    if i >= rest.len or rest.get(i) != '"'
+        note(p, "bad embed")
+        return
+    i += 1
+    let at: i64 = i
+    while i < rest.len and rest.get(i) != '"'
+        i += 1
+    if i >= rest.len
+        note(p, "bad embed")
+        return
+    let fname: StrView = rest.slice(at, i)
+    i += 1
+    while i < rest.len and is_space(rest.get(i))
+        i += 1
+    if i < rest.len
+        note(p, "embed parameter")
+        return
+    let dir: StrView = path_dirname(p.path.as_view())
+    let full: String = path_join(dir, fname)
+    match read_file(full.as_view())
+        Ok(got) =>
+            let bytes: StrView = got.as_view()
+            if bytes.len == 0
+                note(p, "empty embed")
+            else
+                emit_embed(p, bytes)
+        Err(_) => note(p, "cannot read embedded file")
+
+fn emit_embed(p: @&Prep, bytes: StrView)
+    for i in 0..bytes.len
+        if i > 0
+            let comma: bool = p.out.push(',')
+            if not comma
+                pass
+        let digit: bool = p.out.push_i64(bytes.get(i) as i64)
+        if not digit
+            pass
+
+fn dir_include(p: @&Prep, rest: StrView)
+    if p.depth >= PP_DEPTH
+        note(p, "includes are nested too deeply")
+        return
+    var body: String = string_from(rest)
+    let trimmed: StrView = trim_end(body.as_view())
+    var use: String = string_from(trimmed)
+    if trimmed.len == 0 or (trimmed.get(0) != '<' and trimmed.get(0) != '"')
+        use = expand(p, trimmed, -1, 0)
+    let spec: StrView = trim_end(use.as_view())
+    if spec.len >= 2 and spec.get(0) == '<' and spec.get(spec.len - 1) == '>'
+        let hname: StrView = spec.slice(1, spec.len - 1)
+        let builtin: String = builtin_header(hname, p.mode)
+        if builtin.len() == 0
+            note(p, "unknown header")
+            return
+        p.depth += 1
+        scan_text(p, builtin.as_view())
+        p.depth -= 1
+        return
+    if spec.len >= 2 and spec.get(0) == '"' and spec.get(spec.len - 1) == '"'
+        let fname: StrView = spec.slice(1, spec.len - 1)
+        let dir: StrView = path_dirname(p.path.as_view())
+        let full: String = path_join(dir, fname)
+        match read_file(full.as_view())
+            Ok(got) =>
+                p.depth += 1
+                let nested: String = match preprocess(got.as_view(), p.mode, full.as_view())
+                    Ok(s) => s
+                    Err(e) =>
+                        note(p, e.as_view())
+                        string_new()
+                scan_text(p, nested.as_view())
+                p.depth -= 1
+            Err(_) => note(p, "cannot read included file")
+        return
+    note(p, "bad include")
+
+fn dir_line(p: @&Prep, rest: StrView)
+    let expanded: String = expand(p, rest, -1, 0)
+    let n: i64 = leading_int(expanded.as_view())
+    if n > 0
+        p.line = n - 1
+
+fn leading_int(text: StrView) -> i64
+    var i: i64 = 0
+    while i < text.len and is_space(text.get(i))
+        i += 1
+    var n: i64 = 0
+    var saw: bool = false
+    while i < text.len and text.get(i) >= '0' and text.get(i) <= '9'
+        n = n *% 10 + (text.get(i) - '0') as i64
+        saw = true
+        i += 1
+    if saw
+        return n
+    0
+
+fn dir_pragma(p: @&Prep, rest: StrView)
+    var i: i64 = 0
+    while i < rest.len and is_space(rest.get(i))
+        i += 1
+    let at: i64 = i
+    while i < rest.len and is_ident_cont(rest.get(i))
+        i += 1
+    let which: StrView = rest.slice(at, i)
+    if which.eq("push_macro")
+        pragma_push(p, pragma_name(rest.slice(i, rest.len)))
+        return
+    if which.eq("pop_macro")
+        pragma_pop(p, pragma_name(rest.slice(i, rest.len)))
+
+fn pragma_name(text: StrView) -> StrView
+    var i: i64 = 0
+    while i < text.len and text.get(i) != '"'
+        i += 1
+    if i >= text.len
+        return strview_empty()
+    i += 1
+    let at: i64 = i
+    while i < text.len and text.get(i) != '"'
+        i += 1
+    text.slice(at, i)
+
+fn pragma_push(p: @&Prep, name: StrView)
+    if name.len == 0
+        return
+    let id: i64 = find_macro(p, name)
+    if id >= 0
+        let m: Macro = p.macros.get(id)
+        let wrote: bool = p.saves.push(m)
+        if not wrote
+            pass
+        return
+    let ns: SliceP = arena_add(p, name)
+    let row: Macro = Macro {
+        name_off: ns.off,
+        name_len: ns.len,
+        body_off: 0,
+        body_len: 0,
+        param_at: 0,
+        param_n: 0,
+        func: false,
+        live: false,
+        variadic: false,
+    }
+    let wrote2: bool = p.saves.push(row)
+    if not wrote2
+        pass
+
+fn pragma_pop(p: @&Prep, name: StrView)
+    if name.len == 0
+        return
+    var i: i64 = p.saves.len - 1
+    while i >= 0
+        let snap: Macro = p.saves.get(i)
+        if macro_name(p, snap).eq(name)
+            let id: i64 = find_macro(p, name)
+            if id >= 0
+                var cur: Macro = p.macros.get(id)
+                cur.live = false
+                p.macros.set(id, cur)
+            if snap.live
+                let wrote: bool = p.macros.push(snap)
+                if not wrote
+                    pass
+            drop_save(p, i)
+            return
+        i -= 1
+
+fn drop_save(p: @&Prep, i: i64)
+    let n: i64 = p.saves.len
+    if i != n - 1
+        let last: Macro = p.saves.get(n - 1)
+        p.saves.set(i, last)
+    p.saves.pop()
+
+fn pp_truth(p: @&Prep, expr: StrView) -> bool
+    let replaced: String = replace_defined(p, expr)
+    let expanded: String = expand(p, replaced.as_view(), -1, 0)
+    pp_eval(expanded.as_view()) != 0
+
+fn replace_defined(p: @&Prep, expr: StrView) -> String
+    var out: String = string_new()
+    var i: i64 = 0
+    while i < expr.len
+        if is_ident_start(expr.get(i))
+            let at: i64 = i
+            i += 1
+            while i < expr.len and is_ident_cont(expr.get(i))
+                i += 1
+            let word: StrView = expr.slice(at, i)
+            if word.eq("defined")
+                while i < expr.len and is_space(expr.get(i))
+                    i += 1
+                var paren: bool = false
+                if i < expr.len and expr.get(i) == '('
+                    paren = true
+                    i += 1
+                    while i < expr.len and is_space(expr.get(i))
+                        i += 1
+                let na: i64 = i
+                while i < expr.len and is_ident_cont(expr.get(i))
+                    i += 1
+                let n: StrView = expr.slice(na, i)
+                if paren
+                    while i < expr.len and is_space(expr.get(i))
+                        i += 1
+                    if i < expr.len and expr.get(i) == ')'
+                        i += 1
+                let bit: StrView = if find_macro(p, n) >= 0 then "1" else "0"
+                let wrote: bool = out.push_str(bit)
+                if not wrote
+                    pass
+            else
+                let wrote2: bool = out.push_str(word)
+                if not wrote2
+                    pass
+        else
+            let one: bool = out.push(expr.get(i))
+            if not one
+                pass
+            i += 1
+    out
+
+# Replace one `__has_include(...)` with 0 or 1. The result is the index after
+# the call, or -1 when `at` is not a call.
+fn take_has_include(p: @&Prep, text: StrView, at: i64, out: @&String) -> i64
+    var k: i64 = at
+    while k < text.len and (text.get(k) == ' ' or text.get(k) == '\t')
+        k += 1
+    if k >= text.len or text.get(k) != '('
+        return -1
+    k += 1
+    while k < text.len and (text.get(k) == ' ' or text.get(k) == '\t')
+        k += 1
+    if k >= text.len
+        return -1
+    var present: bool = false
+    if text.get(k) == '<'
+        k += 1
+        let name_at: i64 = k
+        while k < text.len and text.get(k) != '>'
+            k += 1
+        if k >= text.len
+            return -1
+        let hname: StrView = text.slice(name_at, k)
+        k += 1
+        let body: String = builtin_header(hname, p.mode)
+        present = body.len() > 0
+    else if text.get(k) == '"'
+        k += 1
+        let file_at: i64 = k
+        while k < text.len and text.get(k) != '"'
+            k += 1
+        if k >= text.len
+            return -1
+        let fname: StrView = text.slice(file_at, k)
+        k += 1
+        let full: String = path_join(path_dirname(p.path.as_view()), fname)
+        present = path_exists(full.as_view())
+    else
+        return -1
+    while k < text.len and (text.get(k) == ' ' or text.get(k) == '\t')
+        k += 1
+    if k >= text.len or text.get(k) != ')'
+        return -1
+    k += 1
+    let digit: i64 = if present then 1 else 0
+    let wrote: bool = out.push_i64(digit)
+    if not wrote
+        pass
+    k
+
+fn expand(p: @&Prep, text: StrView, hide: i64, depth: i64) -> String
+    var out: String = string_new()
+    if depth > PP_DEPTH
+        let wrote: bool = out.push_str(text)
+        if not wrote
+            pass
+        return out
+    var i: i64 = 0
+    while i < text.len
+        let b: u8 = text.get(i)
+        if b == '"' or b == '\''
+            let end: i64 = skip_quoted(text, i)
+            let wrote: bool = out.push_str(text.slice(i, end))
+            if not wrote
+                pass
+            i = end
+        else if is_ident_start(b)
+            let at: i64 = i
+            i += 1
+            while i < text.len and is_ident_cont(text.get(i))
+                i += 1
+            let word: StrView = text.slice(at, i)
+            if word.eq("__LINE__")
+                let wn: bool = out.push_i64(p.line)
+                if not wn
+                    pass
+            else if p.mode.at_least_c23() and word.eq("__has_include")
+                let nxt: i64 = take_has_include(p, text, i, @&out)
+                if nxt < 0
+                    let kept: bool = out.push_str(word)
+                    if not kept
+                        pass
+                else
+                    i = nxt
+            else if word.eq("__FILE__")
+                let q1: bool = out.push('"')
+                let q2: bool = out.push_str(p.path.as_view())
+                let q3: bool = out.push('"')
+                if not q1 or not q2 or not q3
+                    pass
+            else
+                let id: i64 = find_macro(p, word)
+                if id >= 0 and id != hide
+                    let m: Macro = p.macros.get(id)
+                    if m.func
+                        var k: i64 = i
+                        while k < text.len and (text.get(k) == ' ' or text.get(k) == '\t')
+                            k += 1
+                        if k < text.len and text.get(k) == '('
+                            let got: CallArgs = read_args(text, k)
+                            i = got.end
+                            let applied: String = apply_func(p, m, @got, depth)
+                            let rest: StrView = text.slice(i, text.len)
+                            if rescan_repl(p, @&out, applied.as_view(), rest, id, depth + 1)
+                                return out
+                        else
+                            let wrote2: bool = out.push_str(word)
+                            if not wrote2
+                                pass
+                    else
+                        let body: StrView = arena_view(p, m.body_off, m.body_len)
+                        let rest2: StrView = text.slice(i, text.len)
+                        if rescan_repl(p, @&out, body, rest2, id, depth + 1)
+                            return out
+                else
+                    let wrote4: bool = out.push_str(word)
+                    if not wrote4
+                        pass
+        else
+            let one: bool = out.push(b)
+            if not one
+                pass
+            i += 1
+    out
+
+struct CallArgs
+    buf: String
+    parts: Vec<SliceP>
+    end: i64
+
+fn push_arg(args: @&CallArgs, raw: StrView)
+    let trimmed: StrView = trim_both(raw)
+    let off: i64 = args.buf.len()
+    let wrote: bool = args.buf.push_str(trimmed)
+    if not wrote
+        pass
+    let row: SliceP = SliceP { off: off, len: trimmed.len }
+    let pushed: bool = args.parts.push(row)
+    if not pushed
+        pass
+
+fn read_args(text: StrView, paren: i64) -> CallArgs
+    var args: CallArgs = CallArgs { buf: string_new(), parts: vec_new<SliceP>(), end: paren }
+    var i: i64 = paren + 1
+    var depth: i64 = 1
+    var cur: String = string_new()
+    var saw: bool = false
+    while i < text.len and depth > 0
+        let b: u8 = text.get(i)
+        if b == '"' or b == '\''
+            let end: i64 = skip_quoted(text, i)
+            let wrote: bool = cur.push_str(text.slice(i, end))
+            if not wrote
+                pass
+            saw = true
+            i = end
+        else if b == '('
+            depth += 1
+            let wrote2: bool = cur.push(b)
+            if not wrote2
+                pass
+            saw = true
+            i += 1
+        else if b == ')'
+            depth -= 1
+            if depth == 0
+                if saw
+                    push_arg(@&args, cur.as_view())
+            else
+                let wrote3: bool = cur.push(b)
+                if not wrote3
+                    pass
+                saw = true
+            i += 1
+        else if b == ',' and depth == 1
+            push_arg(@&args, cur.as_view())
+            cur.clear()
+            saw = true
+            i += 1
+        else
+            if not is_space(b)
+                saw = true
+            let wrote4: bool = cur.push(b)
+            if not wrote4
+                pass
+            i += 1
+    args.end = i
+    args
+
+fn trim_both(text: StrView) -> StrView
+    var a: i64 = 0
+    var b: i64 = text.len
+    while a < b and is_space(text.get(a))
+        a += 1
+    while b > a and is_space(text.get(b - 1))
+        b -= 1
+    text.slice(a, b)
+
+fn arg_at(args: @CallArgs, slot: i64) -> StrView
+    if slot < 0 or slot >= args.parts.len
+        return strview_empty()
+    let part: SliceP = args.parts.get(slot)
+    args.buf.as_view().slice(part.off, part.off + part.len)
+
+struct Trail
+    ok: bool
+    at: i64
+    name: StrView
+
+# Expand `repl` with `hide` painted. Consume `rest` only when that expansion
+# ends in a live function-like macro and `rest` opens its call.
+fn rescan_repl(p: @&Prep, out: @&String, repl: StrView, rest: StrView, hide: i64, depth: i64) -> bool
+    let expanded: String = expand(p, repl, hide, depth)
+    let trail: Trail = trailing_ident(expanded.as_view())
+    if trail.ok
+        let id2: i64 = find_macro(p, trail.name)
+        if id2 >= 0 and id2 != hide
+            let m2: Macro = p.macros.get(id2)
+            if m2.func
+                var k: i64 = 0
+                while k < rest.len and (rest.get(k) == ' ' or rest.get(k) == '\t')
+                    k += 1
+                if k < rest.len and rest.get(k) == '('
+                    let prefix: StrView = expanded.as_view().slice(0, trail.at)
+                    var joined: String = string_from(trail.name)
+                    let w1: bool = out.push_str(prefix)
+                    let w2: bool = joined.push_str(rest)
+                    let again: String = expand(p, joined.as_view(), -1, depth)
+                    let w3: bool = out.push_str(again.as_view())
+                    if not w1 or not w2 or not w3
+                        pass
+                    return true
+    let w4: bool = out.push_str(expanded.as_view())
+    if not w4
+        pass
+    false
+
+fn trailing_ident(text: StrView) -> Trail
+    var i: i64 = 0
+    var at: i64 = 0
+    var name: StrView = strview_empty()
+    var ok: bool = false
+    while i < text.len
+        let b: u8 = text.get(i)
+        if is_space(b)
+            i += 1
+        else if b == '"' or b == '\''
+            ok = false
+            i = skip_quoted(text, i)
+        else if is_ident_start(b)
+            at = i
+            i += 1
+            while i < text.len and is_ident_cont(text.get(i))
+                i += 1
+            name = text.slice(at, i)
+            ok = true
+        else
+            ok = false
+            i += 1
+    Trail { ok: ok, at: at, name: name }
+
+fn apply_func(p: @&Prep, m: Macro, args: @CallArgs, depth: i64) -> String
+    let body: StrView = arena_view(p, m.body_off, m.body_len)
+    var subst: String = string_new()
+    var i: i64 = 0
+    var glued: bool = false
+    while i < body.len
+        let b: u8 = body.get(i)
+        if b == '"' or b == '\''
+            glued = false
+            let end: i64 = skip_quoted(body, i)
+            let wrote: bool = subst.push_str(body.slice(i, end))
+            if not wrote
+                pass
+            i = end
+        else if b == '#' and i + 1 < body.len and body.get(i + 1) != '#'
+            glued = false
+            i += 1
+            while i < body.len and is_space(body.get(i))
+                i += 1
+            let at: i64 = i
+            while i < body.len and is_ident_cont(body.get(i))
+                i += 1
+            let word: StrView = body.slice(at, i)
+            let raw: String = raw_param(p, m, args, word)
+            let q1: bool = subst.push('"')
+            let q2: bool = subst.push_str(raw.as_view())
+            let q3: bool = subst.push('"')
+            if not q1 or not q2 or not q3
+                pass
+        else if is_ident_start(b)
+            let at2: i64 = i
+            i += 1
+            while i < body.len and is_ident_cont(body.get(i))
+                i += 1
+            let word2: StrView = body.slice(at2, i)
+            if is_param_word(p, m, word2)
+                let piece: String = param_text(p, m, args, body, word2, depth)
+                glued = push_piece(@&subst, piece.as_view(), glued)
+            else
+                glued = push_piece(@&subst, word2, glued)
+        else if b == '#' and i + 1 < body.len and body.get(i + 1) == '#'
+            i += 2
+            while subst.len() > 0 and (subst.get(subst.len() - 1) == ' ' or subst.get(subst.len() - 1) == '\t')
+                let dropped: u8 = subst.pop()
+                if dropped == 0
+                    pass
+            while i < body.len and is_space(body.get(i))
+                i += 1
+            let tok: PasteTok = take_paste_token(body, i)
+            i = tok.end
+            if is_param_word(p, m, tok.text.as_view())
+                let spelling: String = raw_param(p, m, args, tok.text.as_view())
+                glued = spelling.len() == 0
+                if not glued
+                    let wrote5: bool = subst.push_str(spelling.as_view())
+                    if not wrote5
+                        pass
+            else
+                glued = tok.text.len() == 0
+                if not glued
+                    let wrote6: bool = subst.push_str(tok.text.as_view())
+                    if not wrote6
+                        pass
+        else
+            if glued and subst.len() > 0 and token_glues(subst.get(subst.len() - 1), b)
+                let sp: bool = subst.push(' ')
+                if not sp
+                    pass
+            glued = false
+            let one: bool = subst.push(b)
+            if not one
+                pass
+            i += 1
+    subst
+
+struct PasteTok
+    text: String
+    end: i64
+
+fn take_paste_token(body: StrView, start: i64) -> PasteTok
+    if start >= body.len
+        return PasteTok { text: string_new(), end: start }
+    let b: u8 = body.get(start)
+    if is_ident_start(b)
+        var i: i64 = start + 1
+        while i < body.len and is_ident_cont(body.get(i))
+            i += 1
+        return PasteTok { text: string_from(body.slice(start, i)), end: i }
+    if start + 1 < body.len and punct_pair(b, body.get(start + 1))
+        var two: String = string_new()
+        let w1: bool = two.push(b)
+        let w2: bool = two.push(body.get(start + 1))
+        if not w1 or not w2
+            pass
+        return PasteTok { text: two, end: start + 2 }
+    var one: String = string_new()
+    let w3: bool = one.push(b)
+    if not w3
+        pass
+    PasteTok { text: one, end: start + 1 }
+
+fn punct_pair(a: u8, b: u8) -> bool
+    if a == '+' and (b == '+' or b == '=')
+        return true
+    if a == '-' and (b == '-' or b == '=' or b == '>')
+        return true
+    if a == '<' and (b == '<' or b == '=')
+        return true
+    if a == '>' and (b == '>' or b == '=')
+        return true
+    if a == '=' and (b == '=' )
+        return true
+    if a == '!' and b == '='
+        return true
+    if a == '&' and (b == '&' or b == '=')
+        return true
+    if a == '|' and (b == '|' or b == '=')
+        return true
+    if a == '*' and b == '='
+        return true
+    if a == '/' and b == '='
+        return true
+    if a == '%' and b == '='
+        return true
+    if a == '^' and b == '='
+        return true
+    if a == '#' and b == '#'
+        return true
+    false
+
+fn token_glues(a: u8, b: u8) -> bool
+    if a == '+' and b == '+'
+        return true
+    if a == '-' and b == '-'
+        return true
+    if a == '&' and b == '&'
+        return true
+    if a == '|' and b == '|'
+        return true
+    if a == '<' and b == '<'
+        return true
+    if a == '>' and b == '>'
+        return true
+    if a == '=' and b == '='
+        return true
+    if a == '/' and b == '/'
+        return true
+    if a == ':' and b == ':'
+        return true
+    false
+
+# Push `piece`. An empty piece keeps `glued` so a following token can be separated.
+fn push_piece(subst: @&String, piece: StrView, glued: bool) -> bool
+    if piece.len == 0
+        return glued
+    if glued and subst.len() > 0 and token_glues(subst.get(subst.len() - 1), piece.get(0))
+        let sp: bool = subst.push(' ')
+        if not sp
+            pass
+    let wrote: bool = subst.push_str(piece)
+    if not wrote
+        pass
+    false
+
+fn is_param_word(p: @&Prep, m: Macro, word: StrView) -> bool
+    if m.variadic and word.eq("__VA_ARGS__")
+        return true
+    param_index(p, m, word) >= 0
+
+fn raw_param(p: @&Prep, m: Macro, args: @CallArgs, word: StrView) -> String
+    if m.variadic and word.eq("__VA_ARGS__")
+        return va_text(args, m.param_n)
+    string_from(arg_at(args, param_index(p, m, word)))
+
+fn param_text(p: @&Prep, m: Macro, args: @CallArgs, body: StrView, word: StrView, depth: i64) -> String
+    let raw: String = raw_param(p, m, args, word)
+    if param_is_raw(body, word)
+        return raw
+    expand(p, raw.as_view(), -1, depth + 1)
+
+fn param_is_raw(body: StrView, word: StrView) -> bool
+    var i: i64 = 0
+    while i < body.len
+        let b: u8 = body.get(i)
+        if b == '"' or b == '\''
+            i = skip_quoted(body, i)
+        else if is_ident_start(b)
+            let at: i64 = i
+            i += 1
+            while i < body.len and is_ident_cont(body.get(i))
+                i += 1
+            if body.slice(at, i).eq(word) and raw_at(body, at, i)
+                return true
+        else
+            i += 1
+    false
+
+fn raw_at(body: StrView, at: i64, end: i64) -> bool
+    if single_hash_before(body, at)
+        return true
+    paste_touch(body, at, end)
+
+fn single_hash_before(body: StrView, at: i64) -> bool
+    var j: i64 = at
+    while j > 0 and is_space(body.get(j - 1))
+        j -= 1
+    if j == 0 or body.get(j - 1) != '#'
+        return false
+    if j >= 2 and body.get(j - 2) == '#'
+        return false
+    true
+
+fn paste_touch(body: StrView, at: i64, end: i64) -> bool
+    var j: i64 = at
+    while j > 0 and is_space(body.get(j - 1))
+        j -= 1
+    if j >= 2 and body.get(j - 1) == '#' and body.get(j - 2) == '#'
+        return true
+    var k: i64 = end
+    while k < body.len and is_space(body.get(k))
+        k += 1
+    if k + 1 < body.len and body.get(k) == '#' and body.get(k + 1) == '#'
+        return true
+    false
+
+fn va_text(args: @CallArgs, start: i64) -> String
+    var out: String = string_new()
+    var n: i64 = start
+    while n < args.parts.len
+        if n > start
+            let comma: bool = out.push_str(", ")
+            if not comma
+                pass
+        let piece: bool = out.push_str(arg_at(args, n))
+        if not piece
+            pass
+        n += 1
+    out
+
+fn param_index(p: @&Prep, m: Macro, word: StrView) -> i64
+    var n: i64 = 0
+    while n < m.param_n
+        let sl: SliceP = p.params.get(m.param_at + n)
+        if arena_view(p, sl.off, sl.len).eq(word)
+            return n
+        n += 1
+    -1
+
+struct Cur
+    s: StrView
+    i: i64
+
+fn pp_eval(text: StrView) -> i64
+    var c: Cur = Cur { s: text, i: 0 }
+    let v: i64 = pp_cond(@&c)
+    v
+
+fn pp_cond(c: @&Cur) -> i64
+    let left: i64 = pp_or(c)
+    pp_skip(c)
+    if c.i < c.s.len and c.s.get(c.i) == '?'
+        c.i += 1
+        let mid: i64 = pp_cond(c)
+        pp_skip(c)
+        if c.i < c.s.len and c.s.get(c.i) == ':'
+            c.i += 1
+        let rhs: i64 = pp_cond(c)
+        if left != 0
+            return mid
+        return rhs
+    left
+
+fn pp_skip(c: @&Cur)
+    while c.i < c.s.len and is_space(c.s.get(c.i))
+        c.i += 1
+
+fn pp_or(c: @&Cur) -> i64
+    var left: i64 = pp_and(c)
+    loop
+        pp_skip(c)
+        if c.i + 1 < c.s.len and c.s.get(c.i) == '|' and c.s.get(c.i + 1) == '|'
+            c.i += 2
+            let right: i64 = pp_and(c)
+            if left != 0 or right != 0
+                left = 1
+            else
+                left = 0
+        else
+            break
+    left
+
+fn pp_and(c: @&Cur) -> i64
+    var left: i64 = pp_bor(c)
+    loop
+        pp_skip(c)
+        if c.i + 1 < c.s.len and c.s.get(c.i) == '&' and c.s.get(c.i + 1) == '&'
+            c.i += 2
+            let right: i64 = pp_bor(c)
+            if left != 0 and right != 0
+                left = 1
+            else
+                left = 0
+        else
+            break
+    left
+
+fn pp_bor(c: @&Cur) -> i64
+    var left: i64 = pp_bxor(c)
+    loop
+        pp_skip(c)
+        if c.i < c.s.len and c.s.get(c.i) == '|' and not (c.i + 1 < c.s.len and c.s.get(c.i + 1) == '|')
+            c.i += 1
+            let right: i64 = pp_bxor(c)
+            left = left | right
+        else
+            break
+    left
+
+fn pp_bxor(c: @&Cur) -> i64
+    var left: i64 = pp_band(c)
+    loop
+        pp_skip(c)
+        if c.i < c.s.len and c.s.get(c.i) == '^'
+            c.i += 1
+            let right: i64 = pp_band(c)
+            left = left ^ right
+        else
+            break
+    left
+
+fn pp_band(c: @&Cur) -> i64
+    var left: i64 = pp_eq(c)
+    loop
+        pp_skip(c)
+        if c.i < c.s.len and c.s.get(c.i) == '&' and not (c.i + 1 < c.s.len and c.s.get(c.i + 1) == '&')
+            c.i += 1
+            let right: i64 = pp_eq(c)
+            left = left & right
+        else
+            break
+    left
+
+fn pp_eq(c: @&Cur) -> i64
+    var left: i64 = pp_rel(c)
+    loop
+        pp_skip(c)
+        if c.i + 1 < c.s.len and c.s.get(c.i) == '=' and c.s.get(c.i + 1) == '='
+            c.i += 2
+            let right: i64 = pp_rel(c)
+            if left == right
+                left = 1
+            else
+                left = 0
+        else if c.i + 1 < c.s.len and c.s.get(c.i) == '!' and c.s.get(c.i + 1) == '='
+            c.i += 2
+            let right2: i64 = pp_rel(c)
+            if left != right2
+                left = 1
+            else
+                left = 0
+        else
+            break
+    left
+
+fn pp_rel(c: @&Cur) -> i64
+    var left: i64 = pp_shift(c)
+    loop
+        pp_skip(c)
+        if c.i + 1 < c.s.len and c.s.get(c.i) == '<' and c.s.get(c.i + 1) == '='
+            c.i += 2
+            let right: i64 = pp_shift(c)
+            if left <= right
+                left = 1
+            else
+                left = 0
+        else if c.i + 1 < c.s.len and c.s.get(c.i) == '>' and c.s.get(c.i + 1) == '='
+            c.i += 2
+            let right2: i64 = pp_shift(c)
+            if left >= right2
+                left = 1
+            else
+                left = 0
+        else if c.i < c.s.len and c.s.get(c.i) == '<' and not (c.i + 1 < c.s.len and c.s.get(c.i + 1) == '<')
+            c.i += 1
+            let right3: i64 = pp_shift(c)
+            if left < right3
+                left = 1
+            else
+                left = 0
+        else if c.i < c.s.len and c.s.get(c.i) == '>' and not (c.i + 1 < c.s.len and c.s.get(c.i + 1) == '>')
+            c.i += 1
+            let right4: i64 = pp_shift(c)
+            if left > right4
+                left = 1
+            else
+                left = 0
+        else
+            break
+    left
+
+fn pp_shift(c: @&Cur) -> i64
+    var left: i64 = pp_add(c)
+    loop
+        pp_skip(c)
+        if c.i + 1 < c.s.len and c.s.get(c.i) == '<' and c.s.get(c.i + 1) == '<'
+            c.i += 2
+            let right: i64 = pp_add(c)
+            if right < 0 or right >= 63
+                left = 0
+            else
+                left = left << right
+        else if c.i + 1 < c.s.len and c.s.get(c.i) == '>' and c.s.get(c.i + 1) == '>'
+            c.i += 2
+            let right2: i64 = pp_add(c)
+            if right2 < 0 or right2 >= 63
+                left = 0
+            else
+                left = left >> right2
+        else
+            break
+    left
+
+fn pp_add(c: @&Cur) -> i64
+    var left: i64 = pp_mul(c)
+    loop
+        pp_skip(c)
+        if c.i < c.s.len and c.s.get(c.i) == '+'
+            c.i += 1
+            let right: i64 = pp_mul(c)
+            left = left +% right
+        else if c.i < c.s.len and c.s.get(c.i) == '-'
+            c.i += 1
+            let right2: i64 = pp_mul(c)
+            left = left -% right2
+        else
+            break
+    left
+
+fn pp_mul(c: @&Cur) -> i64
+    var left: i64 = pp_unary(c)
+    loop
+        pp_skip(c)
+        if c.i < c.s.len and c.s.get(c.i) == '*'
+            c.i += 1
+            let right: i64 = pp_unary(c)
+            left = left *% right
+        else if c.i < c.s.len and c.s.get(c.i) == '/'
+            c.i += 1
+            let right2: i64 = pp_unary(c)
+            if right2 == 0
+                left = 0
+            else
+                left = left / right2
+        else if c.i < c.s.len and c.s.get(c.i) == '%'
+            c.i += 1
+            let right3: i64 = pp_unary(c)
+            if right3 == 0
+                left = 0
+            else
+                left = left % right3
+        else
+            break
+    left
+
+fn pp_unary(c: @&Cur) -> i64
+    pp_skip(c)
+    if c.i < c.s.len and c.s.get(c.i) == '+'
+        c.i += 1
+        return pp_unary(c)
+    if c.i < c.s.len and c.s.get(c.i) == '-'
+        c.i += 1
+        return 0 -% pp_unary(c)
+    if c.i < c.s.len and c.s.get(c.i) == '!'
+        c.i += 1
+        if pp_unary(c) == 0
+            return 1
+        return 0
+    if c.i < c.s.len and c.s.get(c.i) == '~'
+        c.i += 1
+        return ~pp_unary(c)
+    pp_primary(c)
+
+fn pp_primary(c: @&Cur) -> i64
+    pp_skip(c)
+    if c.i >= c.s.len
+        return 0
+    if c.s.get(c.i) == '('
+        c.i += 1
+        let v: i64 = pp_cond(c)
+        pp_skip(c)
+        if c.i < c.s.len and c.s.get(c.i) == ')'
+            c.i += 1
+        return v
+    if c.s.get(c.i) == '\''
+        return pp_char(c)
+    if is_ident_start(c.s.get(c.i))
+        while c.i < c.s.len and is_ident_cont(c.s.get(c.i))
+            c.i += 1
+        return 0
+    pp_number(c)
+
+fn pp_char(c: @&Cur) -> i64
+    c.i += 1
+    if c.i >= c.s.len
+        return 0
+    var v: i64 = 0
+    if c.s.get(c.i) == '\\'
+        c.i += 1
+        v = pp_escape(c)
+    else
+        v = c.s.get(c.i) as i64
+        c.i += 1
+    if c.i < c.s.len and c.s.get(c.i) == '\''
+        c.i += 1
+    v
+
+fn pp_escape(c: @&Cur) -> i64
+    if c.i >= c.s.len
+        return 0
+    let b: u8 = c.s.get(c.i)
+    c.i += 1
+    if b == 'n'
+        return 10
+    if b == 't'
+        return 9
+    if b == 'r'
+        return 13
+    if b == '0'
+        return 0
+    b as i64
+
+fn pp_number(c: @&Cur) -> i64
+    if c.i + 1 < c.s.len and c.s.get(c.i) == '0' and (c.s.get(c.i + 1) == 'x' or c.s.get(c.i + 1) == 'X')
+        c.i += 2
+        var n: i64 = 0
+        while c.i < c.s.len and is_hex(c.s.get(c.i))
+            n = n *% 16 + hex_val(c.s.get(c.i))
+            c.i += 1
+        pp_suffix(c)
+        return n
+    if c.i < c.s.len and c.s.get(c.i) == '0'
+        var n2: i64 = 0
+        while c.i < c.s.len and c.s.get(c.i) >= '0' and c.s.get(c.i) <= '7'
+            n2 = n2 *% 8 + (c.s.get(c.i) - '0') as i64
+            c.i += 1
+        pp_suffix(c)
+        return n2
+    var n3: i64 = 0
+    while c.i < c.s.len and c.s.get(c.i) >= '0' and c.s.get(c.i) <= '9'
+        n3 = n3 *% 10 + (c.s.get(c.i) - '0') as i64
+        c.i += 1
+    pp_suffix(c)
+    n3
+
+fn pp_suffix(c: @&Cur)
+    while c.i < c.s.len
+        let b: u8 = c.s.get(c.i)
+        if b == 'u' or b == 'U' or b == 'l' or b == 'L'
+            c.i += 1
+        else
+            break
+
+fn is_hex(b: u8) -> bool
+    (b >= '0' and b <= '9') or (b >= 'a' and b <= 'f') or (b >= 'A' and b <= 'F')
+
+fn hex_val(b: u8) -> i64
+    if b >= '0' and b <= '9'
+        return (b - '0') as i64
+    if b >= 'a' and b <= 'f'
+        return (b - 'a') as i64 + 10
+    (b - 'A') as i64 + 10
+
+# C23 adds `nullptr_t`. The parser records that typedef as its own pointer type.
+fn header_stddef(mode: Standard) -> String
+    var text: String = string_new()
+    let base: bool = text.push_str(HEADER_STDDEF)
+    if not base
+        pass
+    if mode.at_least_c23()
+        let extra: bool = text.push_str(HEADER_NULLPTR_T)
+        if not extra
+            pass
+    text
+
+fn header_stdbit() -> String
+    var text: String = string_new()
+    let a: bool = text.push_str(HEADER_STDBIT_FN)
+    if not a
+        pass
+    let b: bool = text.push_str(HEADER_STDBIT_GEN)
+    if not b
+        pass
+    let c: bool = text.push_str(HEADER_STDBIT_TYP)
+    if not c
+        pass
+    let d: bool = text.push_str(HEADER_STDBIT_END)
+    if not d
+        pass
+    text
+
+fn push_line(text: @&String, line: StrView)
+    let wrote: bool = text.push_str(line)
+    if not wrote
+        pass
+    let nl: bool = text.push('\n')
+    if not nl
+        pass
+
+# C99 <inttypes.h>. intmax_t and intptr_t are long, so MAX and PTR use l.
+# The 8- and 16-bit macros use hh and h, matching the widths in stdint.h.
+fn header_inttypes() -> String
+    let lines: [70]StrView = [
+        "#include <stdint.h>",
+        "extern intmax_t imaxabs(intmax_t);",
+        "extern intmax_t strtoimax(const char *, char **, int);",
+        "extern uintmax_t strtoumax(const char *, char **, int);",
+        "#define PRId8 \"hhd\"",
+        "#define PRId16 \"hd\"",
+        "#define PRId32 \"d\"",
+        "#define PRId64 \"ld\"",
+        "#define PRIdMAX \"ld\"",
+        "#define PRIdPTR \"ld\"",
+        "#define PRIi8 \"hhi\"",
+        "#define PRIi16 \"hi\"",
+        "#define PRIi32 \"i\"",
+        "#define PRIi64 \"li\"",
+        "#define PRIiMAX \"li\"",
+        "#define PRIiPTR \"li\"",
+        "#define PRIo8 \"hho\"",
+        "#define PRIo16 \"ho\"",
+        "#define PRIo32 \"o\"",
+        "#define PRIo64 \"lo\"",
+        "#define PRIoMAX \"lo\"",
+        "#define PRIoPTR \"lo\"",
+        "#define PRIu8 \"hhu\"",
+        "#define PRIu16 \"hu\"",
+        "#define PRIu32 \"u\"",
+        "#define PRIu64 \"lu\"",
+        "#define PRIuMAX \"lu\"",
+        "#define PRIuPTR \"lu\"",
+        "#define PRIx8 \"hhx\"",
+        "#define PRIx16 \"hx\"",
+        "#define PRIx32 \"x\"",
+        "#define PRIx64 \"lx\"",
+        "#define PRIxMAX \"lx\"",
+        "#define PRIxPTR \"lx\"",
+        "#define PRIX8 \"hhX\"",
+        "#define PRIX16 \"hX\"",
+        "#define PRIX32 \"X\"",
+        "#define PRIX64 \"lX\"",
+        "#define PRIXMAX \"lX\"",
+        "#define PRIXPTR \"lX\"",
+        "#define SCNd8 \"hhd\"",
+        "#define SCNd16 \"hd\"",
+        "#define SCNd32 \"d\"",
+        "#define SCNd64 \"ld\"",
+        "#define SCNdMAX \"ld\"",
+        "#define SCNdPTR \"ld\"",
+        "#define SCNi8 \"hhi\"",
+        "#define SCNi16 \"hi\"",
+        "#define SCNi32 \"i\"",
+        "#define SCNi64 \"li\"",
+        "#define SCNiMAX \"li\"",
+        "#define SCNiPTR \"li\"",
+        "#define SCNo8 \"hho\"",
+        "#define SCNo16 \"ho\"",
+        "#define SCNo32 \"o\"",
+        "#define SCNo64 \"lo\"",
+        "#define SCNoMAX \"lo\"",
+        "#define SCNoPTR \"lo\"",
+        "#define SCNu8 \"hhu\"",
+        "#define SCNu16 \"hu\"",
+        "#define SCNu32 \"u\"",
+        "#define SCNu64 \"lu\"",
+        "#define SCNuMAX \"lu\"",
+        "#define SCNuPTR \"lu\"",
+        "#define SCNx8 \"hhx\"",
+        "#define SCNx16 \"hx\"",
+        "#define SCNx32 \"x\"",
+        "#define SCNx64 \"lx\"",
+        "#define SCNxMAX \"lx\"",
+        "#define SCNxPTR \"lx\"",
+    ]
+    var text: String = string_new()
+    for line in lines
+        push_line(@&text, line)
+    text
+
+fn builtin_header(name: StrView, mode: Standard) -> String
+    if not mode.at_least_c89()
+        return knr_header(name)
+    var out: String = string_new()
+    if name.eq("stdio.h")
+        let w: bool = out.push_str(HEADER_STDIO)
+        if not w
+            pass
+        return out
+    if name.eq("stdlib.h")
+        let w2: bool = out.push_str(HEADER_STDLIB)
+        if not w2
+            pass
+        return out
+    if name.eq("string.h")
+        let w3: bool = out.push_str(HEADER_STRING)
+        if not w3
+            pass
+        return out
+    if name.eq("stdint.h")
+        let w4: bool = out.push_str(HEADER_STDINT)
+        if not w4
+            pass
+        return out
+    if name.eq("inttypes.h") and mode.at_least_c99()
+        return header_inttypes()
+    if name.eq("complex.h") and mode.at_least_c99()
+        return header_complex()
+    if name.eq("stddef.h")
+        return header_stddef(mode)
+    if name.eq("stdbool.h")
+        let w6: bool = out.push_str(HEADER_STDBOOL)
+        if not w6
+            pass
+        return out
+    if name.eq("stdarg.h")
+        let w7: bool = out.push_str(HEADER_STDARG)
+        if not w7
+            pass
+        return out
+    if name.eq("math.h")
+        let w8: bool = out.push_str(HEADER_MATH)
+        if not w8
+            pass
+        return out
+    if name.eq("ctype.h")
+        let w9: bool = out.push_str(HEADER_CTYPE)
+        if not w9
+            pass
+        return out
+    if name.eq("assert.h")
+        let w10: bool = out.push_str(HEADER_ASSERT)
+        if not w10
+            pass
+        return out
+    if name.eq("limits.h")
+        let w11: bool = out.push_str(HEADER_LIMITS)
+        if not w11
+            pass
+        return out
+    if name.eq("wchar.h")
+        let w12: bool = out.push_str(HEADER_WCHAR)
+        if not w12
+            pass
+        return out
+    if name.eq("uchar.h") and mode.at_least_c11()
+        return header_uchar(mode)
+    if name.eq("stdatomic.h") and mode.at_least_c11()
+        return header_stdatomic()
+    if name.eq("threads.h") and mode.at_least_c11()
+        return header_threads()
+    if name.eq("stdckdint.h") and mode.at_least_c23()
+        let w14: bool = out.push_str(HEADER_STDCKDINT)
+        if not w14
+            pass
+        return out
+    if name.eq("stdbit.h") and mode.at_least_c23()
+        return header_stdbit()
+    if name.eq("stdnoreturn.h") and mode.at_least_c11()
+        let wnr: bool = out.push_str(HEADER_STDNORETURN)
+        if not wnr
+            pass
+        return out
+    out
+
+const HEADER_STDIO: StrView = "typedef struct __ritzc_file FILE;\nextern FILE *stdin;\nextern FILE *stdout;\nextern FILE *stderr;\nextern int printf(const char *, ...);\nextern int fprintf(FILE *, const char *, ...);\nextern int sprintf(char *, const char *, ...);\nextern int snprintf(char *, unsigned long, const char *, ...);\nextern int puts(const char *);\nextern int fputs(const char *, FILE *);\nextern int putchar(int);\nextern int getchar(void);\nextern int scanf(const char *, ...);\nextern int sscanf(const char *, const char *, ...);\nextern int fscanf(FILE *, const char *, ...);\nextern FILE *fopen(const char *, const char *);\nextern int fclose(FILE *);\nextern unsigned long fread(void *, unsigned long, unsigned long, FILE *);\nextern unsigned long fwrite(const void *, unsigned long, unsigned long, FILE *);\nextern int fflush(FILE *);\nextern int feof(FILE *);\nextern int fgetc(FILE *);\nextern int getc(FILE *);\nextern int fputc(int, FILE *);\nextern char *fgets(char *, int, FILE *);\n#define EOF (-1)\n#define NULL ((void*)0)\n"
+
+const HEADER_STDLIB: StrView = "extern void *malloc(unsigned long);\nextern void *calloc(unsigned long, unsigned long);\nextern void *realloc(void *, unsigned long);\nextern void free(void *);\nextern void exit(int);\nextern void abort(void);\nextern int atoi(const char *);\nextern long atol(const char *);\nextern long strtol(const char *, char **, int);\nextern unsigned long strtoul(const char *, char **, int);\nextern int abs(int);\nextern long labs(long);\nextern int rand(void);\nextern void srand(unsigned int);\nextern char *getenv(const char *);\nextern void qsort(void *, unsigned long, unsigned long, int (*)(const void *, const void *));\n#define NULL ((void*)0)\n#define EXIT_SUCCESS 0\n#define EXIT_FAILURE 1\n"
+
+const HEADER_STRING: StrView = "extern unsigned long strlen(const char *);\nextern int strcmp(const char *, const char *);\nextern int strncmp(const char *, const char *, unsigned long);\nextern char *strcpy(char *, const char *);\nextern char *strncpy(char *, const char *, unsigned long);\nextern char *strcat(char *, const char *);\nextern char *strchr(const char *, int);\nextern char *strrchr(const char *, int);\nextern char *strstr(const char *, const char *);\nextern void *memcpy(void *, const void *, unsigned long);\nextern void *memmove(void *, const void *, unsigned long);\nextern void *memset(void *, int, unsigned long);\nextern int memcmp(const void *, const void *, unsigned long);\n#define NULL ((void*)0)\n"
+
+const HEADER_STDINT: StrView = "typedef signed char int8_t;\ntypedef unsigned char uint8_t;\ntypedef short int16_t;\ntypedef unsigned short uint16_t;\ntypedef int int32_t;\ntypedef unsigned int uint32_t;\ntypedef long int64_t;\ntypedef unsigned long uint64_t;\ntypedef long intptr_t;\ntypedef unsigned long uintptr_t;\ntypedef long intmax_t;\ntypedef unsigned long uintmax_t;\n"
+
+const HEADER_STDDEF: StrView = "typedef unsigned long size_t;\ntypedef long ptrdiff_t;\ntypedef long ssize_t;\n#define NULL ((void*)0)\n"
+
+const HEADER_NULLPTR_T: StrView = "typedef void *nullptr_t;\n"
+
+const HEADER_STDNORETURN: StrView = "#define noreturn _Noreturn\n"
+
+# C99 spells `_Complex` as `complex`. `I` is the float imaginary unit.
+fn header_complex() -> String
+    let lines: [10]StrView = [
+        "#define complex _Complex",
+        "extern float _Complex __builtin_complex_i(void);",
+        "#define _Complex_I (__builtin_complex_i())",
+        "#define I _Complex_I",
+        "extern double creal(double _Complex);",
+        "extern double cimag(double _Complex);",
+        "extern float crealf(float _Complex);",
+        "extern float cimagf(float _Complex);",
+        "extern long double creall(long double _Complex);",
+        "extern long double cimagl(long double _Complex);",
+    ]
+    var out: String = string_new()
+    for line in lines
+        push_line(@&out, line)
+    out
+
+const HEADER_STDBOOL: StrView = "typedef _Bool bool;\n#define true 1\n#define false 0\n#define __bool_true_false_are_defined 1\n"
+
+const HEADER_STDARG: StrView = "typedef void *va_list;\nextern void *__va_base(void);\nextern void *__va_arg(void **, unsigned long);\n#define va_start(ap, last) (ap = __va_base())\n#define va_arg(ap, type) (*(type *)__va_arg((void **)&(ap), sizeof(type)))\n#define va_end(ap) ((void)0)\n"
+
+const HEADER_MATH: StrView = "extern double sin(double);\nextern double cos(double);\nextern double tan(double);\nextern double asin(double);\nextern double acos(double);\nextern double atan(double);\nextern double atan2(double, double);\nextern double sqrt(double);\nextern double fabs(double);\nextern double pow(double, double);\nextern double floor(double);\nextern double ceil(double);\nextern double log(double);\nextern double exp(double);\n"
+
+const HEADER_CTYPE: StrView = "extern int isdigit(int);\nextern int isspace(int);\nextern int isalpha(int);\nextern int isalnum(int);\nextern int isupper(int);\nextern int islower(int);\nextern int toupper(int);\nextern int tolower(int);\n"
+
+const HEADER_ASSERT: StrView = "extern void exit(int);\n#define assert(cond) do { if (!(cond)) exit(1); } while (0)\n"
+
+const HEADER_LIMITS: StrView = "#define CHAR_BIT 8\n#define SCHAR_MIN (-128)\n#define SCHAR_MAX 127\n#define UCHAR_MAX 255\n#define INT_MIN (-2147483647-1)\n#define INT_MAX 2147483647\n#define UINT_MAX 4294967295\n#define LONG_MAX 9223372036854775807\n"
+
+const HEADER_WCHAR: StrView = "typedef int wchar_t;\n#define NULL ((void*)0)\n#define WCHAR_MIN (-2147483647-1)\n#define WCHAR_MAX 2147483647\n#define WEOF (-1)\n"
+
+# C11 <threads.h>. thrd_t is the host pthread id. A started thread
+# frees its own argument pack and returns the int status as a pointer.
+fn header_threads() -> String
+    var out: String = string_new()
+    push_line(@&out, "typedef unsigned long thrd_t;")
+    push_line(@&out, "typedef int (*thrd_start_t)(void *);")
+    push_line(@&out, "#define thrd_success 0")
+    push_line(@&out, "#define thrd_nomem 1")
+    push_line(@&out, "#define thrd_timedout 2")
+    push_line(@&out, "#define thrd_busy 3")
+    push_line(@&out, "#define thrd_error 4")
+    push_line(@&out, "#define mtx_plain 0")
+    push_line(@&out, "#define mtx_recursive 1")
+    push_line(@&out, "#define mtx_timed 2")
+    push_line(@&out, "#define thread_local _Thread_local")
+    push_line(@&out, "typedef struct { unsigned long word; unsigned char rest[32]; } mtx_t;")
+    push_line(@&out, "typedef int once_flag;")
+    push_line(@&out, "#define ONCE_FLAG_INIT 0")
+    push_line(@&out, "extern void *malloc(unsigned long);")
+    push_line(@&out, "extern void free(void *);")
+    push_line(@&out, "extern int pthread_create(thrd_t *, void *, void *(*)(void *), void *);")
+    push_line(@&out, "extern int pthread_join(unsigned long, void **);")
+    push_line(@&out, "extern int pthread_mutex_init(void *, void *);")
+    push_line(@&out, "extern int pthread_mutex_lock(void *);")
+    push_line(@&out, "extern int pthread_mutex_unlock(void *);")
+    push_line(@&out, "extern int pthread_once(int *, void (*)(void));")
+    push_line(@&out, "struct __ritz_pack { thrd_start_t fn; void *arg; };")
+    push_line(@&out, "static void *__ritz_boot(void *raw) {")
+    push_line(@&out, "struct __ritz_pack *p; thrd_start_t fn; void *arg; int code;")
+    push_line(@&out, "p = (struct __ritz_pack *)raw; fn = p->fn; arg = p->arg; free(p);")
+    push_line(@&out, "code = fn(arg); return (void *)(long)code; }")
+    push_line(@&out, "static int thrd_create(thrd_t *thr, thrd_start_t fn, void *arg) {")
+    push_line(@&out, "struct __ritz_pack *p; int rc;")
+    push_line(@&out, "p = (struct __ritz_pack *)malloc(sizeof(struct __ritz_pack));")
+    push_line(@&out, "if ((long)p == 0) return thrd_nomem;")
+    push_line(@&out, "p->fn = fn; p->arg = arg;")
+    push_line(@&out, "rc = pthread_create(thr, (void *)0, __ritz_boot, p);")
+    push_line(@&out, "if (rc != 0) { free(p); return thrd_error; }")
+    push_line(@&out, "return thrd_success; }")
+    push_line(@&out, "static int thrd_join(thrd_t thr, int *code) {")
+    push_line(@&out, "void *ret; int rc; rc = pthread_join(thr, &ret);")
+    push_line(@&out, "if (rc != 0) return thrd_error;")
+    push_line(@&out, "if ((long)code != 0) *code = (int)(long)ret;")
+    push_line(@&out, "return thrd_success; }")
+    push_line(@&out, "static int mtx_init(mtx_t *m, int type) {")
+    push_line(@&out, "if (type != mtx_plain) return thrd_error;")
+    push_line(@&out, "if (pthread_mutex_init((void *)m, (void *)0) != 0) return thrd_error;")
+    push_line(@&out, "return thrd_success; }")
+    push_line(@&out, "static int mtx_lock(mtx_t *m) {")
+    push_line(@&out, "if (pthread_mutex_lock((void *)m) != 0) return thrd_error;")
+    push_line(@&out, "return thrd_success; }")
+    push_line(@&out, "static int mtx_unlock(mtx_t *m) {")
+    push_line(@&out, "if (pthread_mutex_unlock((void *)m) != 0) return thrd_error;")
+    push_line(@&out, "return thrd_success; }")
+    push_line(@&out, "static void call_once(once_flag *flag, void (*fn)(void)) {")
+    push_line(@&out, "pthread_once(flag, fn); }")
+    push_line(@&out, "typedef unsigned int tss_t;")
+    push_line(@&out, "typedef void (*tss_dtor_t)(void *);")
+    push_line(@&out, "#define TSS_DTOR_ITERATIONS 4")
+    push_line(@&out, "extern int pthread_key_create(unsigned int *, void (*)(void *));")
+    push_line(@&out, "extern int pthread_key_delete(unsigned int);")
+    push_line(@&out, "extern int pthread_setspecific(unsigned int, void *);")
+    push_line(@&out, "extern void *pthread_getspecific(unsigned int);")
+    push_line(@&out, "static int tss_create(tss_t *key, tss_dtor_t dtor) {")
+    push_line(@&out, "if (pthread_key_create(key, dtor) != 0) return thrd_error;")
+    push_line(@&out, "return thrd_success; }")
+    push_line(@&out, "static void tss_delete(tss_t key) { pthread_key_delete(key); }")
+    push_line(@&out, "static int tss_set(tss_t key, void *val) {")
+    push_line(@&out, "if (pthread_setspecific(key, val) != 0) return thrd_error;")
+    push_line(@&out, "return thrd_success; }")
+    push_line(@&out, "static void *tss_get(tss_t key) { return pthread_getspecific(key); }")
+    push_line(@&out, "typedef struct { unsigned long word; unsigned char rest[40]; } cnd_t;")
+    push_line(@&out, "extern int pthread_cond_init(void *, void *);")
+    push_line(@&out, "extern int pthread_cond_destroy(void *);")
+    push_line(@&out, "extern int pthread_cond_signal(void *);")
+    push_line(@&out, "extern int pthread_cond_broadcast(void *);")
+    push_line(@&out, "extern int pthread_cond_wait(void *, void *);")
+    push_line(@&out, "static int cnd_init(cnd_t *c) {")
+    push_line(@&out, "if (pthread_cond_init((void *)c, (void *)0) != 0) return thrd_error;")
+    push_line(@&out, "return thrd_success; }")
+    push_line(@&out, "static void cnd_destroy(cnd_t *c) { pthread_cond_destroy((void *)c); }")
+    push_line(@&out, "static int cnd_signal(cnd_t *c) {")
+    push_line(@&out, "if (pthread_cond_signal((void *)c) != 0) return thrd_error;")
+    push_line(@&out, "return thrd_success; }")
+    push_line(@&out, "static int cnd_broadcast(cnd_t *c) {")
+    push_line(@&out, "if (pthread_cond_broadcast((void *)c) != 0) return thrd_error;")
+    push_line(@&out, "return thrd_success; }")
+    push_line(@&out, "static int cnd_wait(cnd_t *c, mtx_t *m) {")
+    push_line(@&out, "if (pthread_cond_wait((void *)c, (void *)m) != 0) return thrd_error;")
+    push_line(@&out, "return thrd_success; }")
+    push_line(@&out, "struct timespec { long tv_sec; long tv_nsec; };")
+    push_line(@&out, "extern int nanosleep(const struct timespec *, struct timespec *);")
+    push_line(@&out, "static int thrd_sleep(const struct timespec *dur, struct timespec *rem) {")
+    push_line(@&out, "int rc; rc = nanosleep(dur, rem); return rc; }")
+    push_line(@&out, "extern int pthread_detach(unsigned long);")
+    push_line(@&out, "static int thrd_detach(thrd_t thr) {")
+    push_line(@&out, "if (pthread_detach(thr) != 0) return thrd_error;")
+    push_line(@&out, "return thrd_success; }")
+    push_line(@&out, "extern int pthread_cond_timedwait(void *, void *, void *);")
+    push_line(@&out, "static int cnd_timedwait(cnd_t *c, mtx_t *m, const struct timespec *ts) {")
+    push_line(@&out, "int rc; rc = pthread_cond_timedwait((void *)c, (void *)m, (void *)ts);")
+    push_line(@&out, "if (rc == 0) return thrd_success;")
+    # 110 is the host ETIMEDOUT. The call returns that number, not -1.
+    push_line(@&out, "if (rc == 110) return thrd_timedout;")
+    push_line(@&out, "return thrd_error; }")
+    out
+
+# C11 <stdatomic.h>. An int or a long read-modify-write is one locked
+# instruction. A char or a short is not lock-free on this target.
+fn header_stdatomic() -> String
+    var out: String = string_new()
+    push_line(@&out, "typedef _Atomic int atomic_int;")
+    push_line(@&out, "typedef _Atomic unsigned int atomic_uint;")
+    push_line(@&out, "typedef _Atomic long atomic_long;")
+    push_line(@&out, "typedef _Atomic unsigned long atomic_ulong;")
+    push_line(@&out, "typedef _Atomic _Bool atomic_bool;")
+    push_line(@&out, "typedef enum {")
+    push_line(@&out, "memory_order_relaxed,")
+    push_line(@&out, "memory_order_consume,")
+    push_line(@&out, "memory_order_acquire,")
+    push_line(@&out, "memory_order_release,")
+    push_line(@&out, "memory_order_acq_rel,")
+    push_line(@&out, "memory_order_seq_cst")
+    push_line(@&out, "} memory_order;")
+    push_line(@&out, "#define ATOMIC_VAR_INIT(value) (value)")
+    push_line(@&out, "#define ATOMIC_BOOL_LOCK_FREE 0")
+    push_line(@&out, "#define ATOMIC_CHAR_LOCK_FREE 0")
+    push_line(@&out, "#define ATOMIC_SHORT_LOCK_FREE 0")
+    push_line(@&out, "#define ATOMIC_INT_LOCK_FREE 2")
+    push_line(@&out, "#define ATOMIC_LONG_LOCK_FREE 2")
+    push_line(@&out, "#define ATOMIC_LLONG_LOCK_FREE 2")
+    push_line(@&out, "#define ATOMIC_POINTER_LOCK_FREE 2")
+    let free_m: bool = out.push_str("#define atomic_is_lock_free(obj) ")
+    let free_b: bool = out.push_str("(sizeof(*(obj)) == 4 || sizeof(*(obj)) == 8)\n")
+    if not free_m or not free_b
+        pass
+    push_line(@&out, "#define atomic_init(obj, value) (*(obj) = (value))")
+    push_line(@&out, "#define atomic_store(obj, desired) (*(obj) = (desired))")
+    push_line(@&out, "#define atomic_store_explicit(obj, desired, order) (*(obj) = (desired))")
+    push_line(@&out, "#define atomic_load(obj) (*(obj))")
+    push_line(@&out, "#define atomic_load_explicit(obj, order) (*(obj))")
+    push_line(@&out, "#define kill_dependency(y) (y)")
+    push_line(@&out, "extern int __atomic_fetch_add_4(int *, int);")
+    push_line(@&out, "extern unsigned __atomic_fetch_add_u4(unsigned *, unsigned);")
+    push_line(@&out, "extern long __atomic_fetch_add_8(long *, long);")
+    push_line(@&out, "extern unsigned long __atomic_fetch_add_u8(unsigned long *, unsigned long);")
+    let add_m: bool = out.push_str("#define atomic_fetch_add(obj, arg) _Generic(*(obj), ")
+    let add_u: bool = out.push_str("unsigned: __atomic_fetch_add_u4, long: __atomic_fetch_add_8, ")
+    let add_d: bool = out.push_str("unsigned long: __atomic_fetch_add_u8, ")
+    let add_e: bool = out.push_str("default: __atomic_fetch_add_4)(obj, arg)\n")
+    if not add_m or not add_u or not add_d or not add_e
+        pass
+    let add_x: bool = out.push_str("#define atomic_fetch_add_explicit")
+    let add_y: bool = out.push_str("(obj, arg, order) atomic_fetch_add(obj, arg)\n")
+    if not add_x or not add_y
+        pass
+    push_line(@&out, "#define atomic_fetch_sub(obj, arg) atomic_fetch_add(obj, -(arg))")
+    let sub_x: bool = out.push_str("#define atomic_fetch_sub_explicit")
+    let sub_y: bool = out.push_str("(obj, arg, order) atomic_fetch_sub(obj, arg)\n")
+    if not sub_x or not sub_y
+        pass
+    push_line(@&out, "extern int __atomic_xchg_4(int *, int);")
+    push_line(@&out, "extern unsigned __atomic_xchg_u4(unsigned *, unsigned);")
+    push_line(@&out, "extern long __atomic_xchg_8(long *, long);")
+    push_line(@&out, "extern unsigned long __atomic_xchg_u8(unsigned long *, unsigned long);")
+    let x_m: bool = out.push_str("#define atomic_exchange(obj, desired) _Generic(*(obj), ")
+    let x_u: bool = out.push_str("unsigned: __atomic_xchg_u4, long: __atomic_xchg_8, ")
+    let x_d: bool = out.push_str("unsigned long: __atomic_xchg_u8, ")
+    let x_e: bool = out.push_str("default: __atomic_xchg_4)(obj, desired)\n")
+    if not x_m or not x_u or not x_d or not x_e
+        pass
+    let xx: bool = out.push_str("#define atomic_exchange_explicit")
+    let xy: bool = out.push_str("(obj, desired, order) atomic_exchange(obj, desired)\n")
+    if not xx or not xy
+        pass
+    push_line(@&out, "extern int __atomic_cas_4(int *, int *, int);")
+    push_line(@&out, "extern int __atomic_cas_u4(unsigned *, unsigned *, unsigned);")
+    push_line(@&out, "extern int __atomic_cas_8(long *, long *, long);")
+    push_line(@&out, "extern int __atomic_cas_u8(unsigned long *, unsigned long *, unsigned long);")
+    let c_m: bool = out.push_str("#define atomic_compare_exchange_strong(obj, expected, desired) ")
+    let c_g: bool = out.push_str("_Generic(*(obj), unsigned: __atomic_cas_u4, ")
+    let c_h: bool = out.push_str("long: __atomic_cas_8, unsigned long: __atomic_cas_u8, ")
+    let c_d: bool = out.push_str("default: __atomic_cas_4)(obj, expected, desired)\n")
+    if not c_m or not c_g or not c_h or not c_d
+        pass
+    let cx: bool = out.push_str("#define atomic_compare_exchange_strong_explicit")
+    let cy: bool = out.push_str("(obj, expected, desired, success, failure) ")
+    let cz: bool = out.push_str("atomic_compare_exchange_strong(obj, expected, desired)\n")
+    if not cx or not cy or not cz
+        pass
+    push_line(@&out, "typedef struct { int v; } atomic_flag;")
+    push_line(@&out, "#define ATOMIC_FLAG_INIT {0}")
+    push_line(@&out, "extern int __atomic_flag_tas(int *);")
+    push_line(@&out, "extern void __atomic_flag_clr(int *);")
+    push_line(@&out, "#define atomic_flag_test_and_set(obj) __atomic_flag_tas(&((obj)->v))")
+    push_line(@&out, "#define atomic_flag_clear(obj) __atomic_flag_clr(&((obj)->v))")
+    let ft: bool = out.push_str("#define atomic_flag_test_and_set_explicit")
+    let fu: bool = out.push_str("(obj, order) atomic_flag_test_and_set(obj)\n")
+    if not ft or not fu
+        pass
+    push_line(@&out, "#define atomic_flag_clear_explicit(obj, order) atomic_flag_clear(obj)")
+    push_line(@&out, "extern void __atomic_fence(int);")
+    push_line(@&out, "#define atomic_thread_fence(order) __atomic_fence((int)(order))")
+    push_line(@&out, "#define atomic_signal_fence(order) __atomic_fence((int)(order))")
+    out
+
+# C11 names char16_t and char32_t. char8_t arrives in C23.
+fn header_uchar(mode: Standard) -> String
+    var out: String = string_new()
+    if mode.at_least_c23()
+        push_line(@&out, "typedef unsigned char char8_t;")
+    push_line(@&out, "typedef unsigned short char16_t;")
+    push_line(@&out, "typedef unsigned int char32_t;")
+    out
+
+# The wide result is stored in *r. The comparison is true when that store
+# cannot keep every bit.
+const HEADER_STDCKDINT: StrView = "#define ckd_add(r, a, b) ({ long long _a = (long long)(a); long long _b = (long long)(b); long long _s = _a + _b; *(r) = _s; _s != (long long)*(r); })\n#define ckd_sub(r, a, b) ({ long long _a = (long long)(a); long long _b = (long long)(b); long long _s = _a - _b; *(r) = _s; _s != (long long)*(r); })\n#define ckd_mul(r, a, b) ({ long long _a = (long long)(a); long long _b = (long long)(b); long long _s = _a * _b; *(r) = _s; _s != (long long)*(r); })\n"
+
+# C23 <stdbit.h>. Each count uses the width of its argument, so a byte
+# and a long disagree. The native endian is little.
+const HEADER_STDBIT_FN: StrView = "static int stdc_lz(unsigned long x, int width) { int n; int i; n = 0; i = width - 1; while (i >= 0) { if ((x & (1UL << i)) != 0) return n; n = n + 1; i = i - 1; } return width; }\nstatic int stdc_lo(unsigned long x, int width) { int n; int i; n = 0; i = width - 1; while (i >= 0) { if ((x & (1UL << i)) == 0) return n; n = n + 1; i = i - 1; } return width; }\nstatic int stdc_tz(unsigned long x, int width) { int n; int i; n = 0; i = 0; if (x == 0) return width; while (i < width) { if ((x & (1UL << i)) != 0) return n; n = n + 1; i = i + 1; } return width; }\nstatic int stdc_to(unsigned long x, int width) { int n; int i; n = 0; i = 0; while (i < width) { if ((x & (1UL << i)) == 0) return n; n = n + 1; i = i + 1; } return width; }\nstatic int stdc_co(unsigned long x, int width) { int n; int i; n = 0; i = 0; while (i < width) { if ((x & (1UL << i)) != 0) n = n + 1; i = i + 1; } return n; }\nstatic int stdc_bw(unsigned long x, int width) { if (x == 0) return 0; return width - stdc_lz(x, width); }\nstatic int stdc_cz(unsigned long x, int width) { return width - stdc_co(x, width); }\nstatic int stdc_hsb(unsigned long x, int width) { if (stdc_co(x, width) == 1) return 1; return 0; }\nstatic int stdc_flo(unsigned long x, int width) { if (x == 0) return 0; return stdc_lz(x, width) + 1; }\nstatic int stdc_flz(unsigned long x, int width) { int n; n = stdc_lo(x, width); if (n == width) return 0; return n + 1; }\nstatic int stdc_fto(unsigned long x, int width) { if (x == 0) return 0; return stdc_tz(x, width) + 1; }\nstatic int stdc_ftz(unsigned long x, int width) { int n; n = stdc_to(x, width); if (n == width) return 0; return n + 1; }\nstatic unsigned long stdc_bf(unsigned long x, int width) { int lz; if (x == 0) return 0; lz = stdc_lz(x, width); return 1UL << (width - 1 - lz); }\nstatic unsigned long stdc_bc(unsigned long x, int width) { int ones; int lz; int shift; if (x <= 1) return 1; ones = stdc_co(x, width); if (ones == 1) return x; lz = stdc_lz(x, width); shift = width - lz; if (shift >= width) return 0; return 1UL << shift; }\n"
+const HEADER_STDBIT_GEN: StrView = "#define stdc_leading_zeros(x) stdc_lz((unsigned long)(x), (int)(sizeof(x) * 8))\n#define stdc_leading_ones(x) stdc_lo((unsigned long)(x), (int)(sizeof(x) * 8))\n#define stdc_trailing_zeros(x) stdc_tz((unsigned long)(x), (int)(sizeof(x) * 8))\n#define stdc_trailing_ones(x) stdc_to((unsigned long)(x), (int)(sizeof(x) * 8))\n#define stdc_first_leading_zero(x) stdc_flz((unsigned long)(x), (int)(sizeof(x) * 8))\n#define stdc_first_leading_one(x) stdc_flo((unsigned long)(x), (int)(sizeof(x) * 8))\n#define stdc_first_trailing_zero(x) stdc_ftz((unsigned long)(x), (int)(sizeof(x) * 8))\n#define stdc_first_trailing_one(x) stdc_fto((unsigned long)(x), (int)(sizeof(x) * 8))\n#define stdc_count_zeros(x) stdc_cz((unsigned long)(x), (int)(sizeof(x) * 8))\n#define stdc_count_ones(x) stdc_co((unsigned long)(x), (int)(sizeof(x) * 8))\n#define stdc_has_single_bit(x) stdc_hsb((unsigned long)(x), (int)(sizeof(x) * 8))\n#define stdc_bit_width(x) stdc_bw((unsigned long)(x), (int)(sizeof(x) * 8))\n#define stdc_bit_floor(x) stdc_bf((unsigned long)(x), (int)(sizeof(x) * 8))\n#define stdc_bit_ceil(x) stdc_bc((unsigned long)(x), (int)(sizeof(x) * 8))\n"
+const HEADER_STDBIT_TYP: StrView = "#define stdc_leading_zeros_uc(x) stdc_lz((unsigned long)(x), 8)\n#define stdc_leading_zeros_us(x) stdc_lz((unsigned long)(x), 16)\n#define stdc_leading_zeros_ui(x) stdc_lz((unsigned long)(x), 32)\n#define stdc_leading_zeros_ul(x) stdc_lz((unsigned long)(x), 64)\n#define stdc_leading_zeros_ull(x) stdc_lz((unsigned long)(x), 64)\n#define stdc_leading_ones_uc(x) stdc_lo((unsigned long)(x), 8)\n#define stdc_leading_ones_us(x) stdc_lo((unsigned long)(x), 16)\n#define stdc_leading_ones_ui(x) stdc_lo((unsigned long)(x), 32)\n#define stdc_leading_ones_ul(x) stdc_lo((unsigned long)(x), 64)\n#define stdc_leading_ones_ull(x) stdc_lo((unsigned long)(x), 64)\n#define stdc_trailing_zeros_uc(x) stdc_tz((unsigned long)(x), 8)\n#define stdc_trailing_zeros_us(x) stdc_tz((unsigned long)(x), 16)\n#define stdc_trailing_zeros_ui(x) stdc_tz((unsigned long)(x), 32)\n#define stdc_trailing_zeros_ul(x) stdc_tz((unsigned long)(x), 64)\n#define stdc_trailing_zeros_ull(x) stdc_tz((unsigned long)(x), 64)\n#define stdc_trailing_ones_uc(x) stdc_to((unsigned long)(x), 8)\n#define stdc_trailing_ones_us(x) stdc_to((unsigned long)(x), 16)\n#define stdc_trailing_ones_ui(x) stdc_to((unsigned long)(x), 32)\n#define stdc_trailing_ones_ul(x) stdc_to((unsigned long)(x), 64)\n#define stdc_trailing_ones_ull(x) stdc_to((unsigned long)(x), 64)\n#define stdc_first_leading_zero_uc(x) stdc_flz((unsigned long)(x), 8)\n#define stdc_first_leading_zero_us(x) stdc_flz((unsigned long)(x), 16)\n#define stdc_first_leading_zero_ui(x) stdc_flz((unsigned long)(x), 32)\n#define stdc_first_leading_zero_ul(x) stdc_flz((unsigned long)(x), 64)\n#define stdc_first_leading_zero_ull(x) stdc_flz((unsigned long)(x), 64)\n#define stdc_first_leading_one_uc(x) stdc_flo((unsigned long)(x), 8)\n#define stdc_first_leading_one_us(x) stdc_flo((unsigned long)(x), 16)\n#define stdc_first_leading_one_ui(x) stdc_flo((unsigned long)(x), 32)\n#define stdc_first_leading_one_ul(x) stdc_flo((unsigned long)(x), 64)\n#define stdc_first_leading_one_ull(x) stdc_flo((unsigned long)(x), 64)\n#define stdc_first_trailing_zero_uc(x) stdc_ftz((unsigned long)(x), 8)\n#define stdc_first_trailing_zero_us(x) stdc_ftz((unsigned long)(x), 16)\n#define stdc_first_trailing_zero_ui(x) stdc_ftz((unsigned long)(x), 32)\n#define stdc_first_trailing_zero_ul(x) stdc_ftz((unsigned long)(x), 64)\n#define stdc_first_trailing_zero_ull(x) stdc_ftz((unsigned long)(x), 64)\n#define stdc_first_trailing_one_uc(x) stdc_fto((unsigned long)(x), 8)\n#define stdc_first_trailing_one_us(x) stdc_fto((unsigned long)(x), 16)\n#define stdc_first_trailing_one_ui(x) stdc_fto((unsigned long)(x), 32)\n#define stdc_first_trailing_one_ul(x) stdc_fto((unsigned long)(x), 64)\n#define stdc_first_trailing_one_ull(x) stdc_fto((unsigned long)(x), 64)\n#define stdc_count_zeros_uc(x) stdc_cz((unsigned long)(x), 8)\n#define stdc_count_zeros_us(x) stdc_cz((unsigned long)(x), 16)\n#define stdc_count_zeros_ui(x) stdc_cz((unsigned long)(x), 32)\n#define stdc_count_zeros_ul(x) stdc_cz((unsigned long)(x), 64)\n#define stdc_count_zeros_ull(x) stdc_cz((unsigned long)(x), 64)\n#define stdc_count_ones_uc(x) stdc_co((unsigned long)(x), 8)\n#define stdc_count_ones_us(x) stdc_co((unsigned long)(x), 16)\n#define stdc_count_ones_ui(x) stdc_co((unsigned long)(x), 32)\n#define stdc_count_ones_ul(x) stdc_co((unsigned long)(x), 64)\n#define stdc_count_ones_ull(x) stdc_co((unsigned long)(x), 64)\n#define stdc_has_single_bit_uc(x) stdc_hsb((unsigned long)(x), 8)\n#define stdc_has_single_bit_us(x) stdc_hsb((unsigned long)(x), 16)\n#define stdc_has_single_bit_ui(x) stdc_hsb((unsigned long)(x), 32)\n#define stdc_has_single_bit_ul(x) stdc_hsb((unsigned long)(x), 64)\n#define stdc_has_single_bit_ull(x) stdc_hsb((unsigned long)(x), 64)\n#define stdc_bit_width_uc(x) stdc_bw((unsigned long)(x), 8)\n#define stdc_bit_width_us(x) stdc_bw((unsigned long)(x), 16)\n#define stdc_bit_width_ui(x) stdc_bw((unsigned long)(x), 32)\n#define stdc_bit_width_ul(x) stdc_bw((unsigned long)(x), 64)\n#define stdc_bit_width_ull(x) stdc_bw((unsigned long)(x), 64)\n#define stdc_bit_floor_uc(x) ((unsigned char)stdc_bf((unsigned long)(x), 8))\n#define stdc_bit_floor_us(x) ((unsigned short)stdc_bf((unsigned long)(x), 16))\n#define stdc_bit_floor_ui(x) ((unsigned int)stdc_bf((unsigned long)(x), 32))\n#define stdc_bit_floor_ul(x) ((unsigned long)stdc_bf((unsigned long)(x), 64))\n#define stdc_bit_floor_ull(x) ((unsigned long long)stdc_bf((unsigned long)(x), 64))\n#define stdc_bit_ceil_uc(x) ((unsigned char)stdc_bc((unsigned long)(x), 8))\n#define stdc_bit_ceil_us(x) ((unsigned short)stdc_bc((unsigned long)(x), 16))\n#define stdc_bit_ceil_ui(x) ((unsigned int)stdc_bc((unsigned long)(x), 32))\n#define stdc_bit_ceil_ul(x) ((unsigned long)stdc_bc((unsigned long)(x), 64))\n#define stdc_bit_ceil_ull(x) ((unsigned long long)stdc_bc((unsigned long)(x), 64))\n"
+const HEADER_STDBIT_END: StrView = "#define __STDC_ENDIAN_LITTLE__ 1234\n#define __STDC_ENDIAN_BIG__ 4321\n#define __STDC_ENDIAN_NATIVE__ 1234\n"
+
+# K&R declarations: no prototypes, and none of the C89 keywords.
+const HEADER_STDIO_KNR: StrView = "typedef struct __ritzc_file FILE;\nextern FILE *stdin;\nextern FILE *stdout;\nextern FILE *stderr;\nextern int printf();\nextern int fprintf();\nextern int sprintf();\nextern int puts();\nextern int fputs();\nextern int putchar();\nextern int getchar();\nextern int scanf();\nextern int sscanf();\nextern int fscanf();\nextern FILE *fopen();\nextern int fclose();\nextern int fread();\nextern int fwrite();\nextern int fflush();\nextern int feof();\nextern int fgetc();\nextern int getc();\nextern int fputc();\nextern char *fgets();\n#define EOF (-1)\n#define NULL 0\n"
+
+const HEADER_STDLIB_KNR: StrView = "extern char *malloc();\nextern char *calloc();\nextern char *realloc();\nextern int free();\nextern int exit();\nextern int abort();\nextern int atoi();\nextern long atol();\nextern long strtol();\nextern unsigned long strtoul();\nextern int abs();\nextern long labs();\nextern int rand();\nextern int srand();\nextern char *getenv();\nextern int qsort();\n#define NULL 0\n#define EXIT_SUCCESS 0\n#define EXIT_FAILURE 1\n"
+
+const HEADER_STRING_KNR: StrView = "extern int strlen();\nextern int strcmp();\nextern int strncmp();\nextern char *strcpy();\nextern char *strncpy();\nextern char *strcat();\nextern char *strchr();\nextern char *strrchr();\nextern char *strstr();\nextern char *memcpy();\nextern char *memmove();\nextern char *memset();\nextern int memcmp();\n#define NULL 0\n"
+
+const HEADER_STDDEF_KNR: StrView = "typedef unsigned long size_t;\ntypedef long ptrdiff_t;\n#define NULL 0\n"
+
+const HEADER_MATH_KNR: StrView = "extern double sin();\nextern double cos();\nextern double tan();\nextern double asin();\nextern double acos();\nextern double atan();\nextern double atan2();\nextern double sqrt();\nextern double fabs();\nextern double pow();\nextern double floor();\nextern double ceil();\nextern double log();\nextern double exp();\n"
+
+const HEADER_CTYPE_KNR: StrView = "extern int isdigit();\nextern int isspace();\nextern int isalpha();\nextern int isalnum();\nextern int isupper();\nextern int islower();\nextern int toupper();\nextern int tolower();\n"
+
+const HEADER_ASSERT_KNR: StrView = "extern int exit();\n#define assert(cond) do { if (!(cond)) exit(1); } while (0)\n"
+
+fn knr_header(name: StrView) -> String
+    var out: String = string_new()
+    var body: StrView = strview_empty()
+    if name.eq("stdio.h")
+        body = HEADER_STDIO_KNR
+    else if name.eq("stdlib.h")
+        body = HEADER_STDLIB_KNR
+    else if name.eq("string.h")
+        body = HEADER_STRING_KNR
+    else if name.eq("stddef.h")
+        body = HEADER_STDDEF_KNR
+    else if name.eq("math.h")
+        body = HEADER_MATH_KNR
+    else if name.eq("ctype.h")
+        body = HEADER_CTYPE_KNR
+    else if name.eq("assert.h")
+        body = HEADER_ASSERT_KNR
+    else if name.eq("limits.h")
+        body = HEADER_LIMITS
+    if body.len > 0
+        let wrote: bool = out.push_str(body)
+        if not wrote
+            pass
+    out

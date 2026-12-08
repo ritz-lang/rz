@@ -1,0 +1,3205 @@
+# cg: the index AST as x86-64 SysV assembly.
+#
+# gcc only assembles and links this text. Arithmetic in the output wraps;
+# the compiler's own arithmetic does not, so emitted immediates are the
+# values and the instructions are the wrapping ones (`addl`, `imull`, `idiv`).
+import ritzc.unit
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.strview { StrView }
+
+const DEST_TEXT: i64 = 0
+const DEST_DATA: i64 = 1
+const DEST_RO: i64 = 2
+
+# IEEE-754 binary32 of +1. The imaginary unit stores this in its second part.
+const FLOAT_ONE_BITS: i64 = 0x3f800000
+
+# Where one outgoing argument sits. `which` is a register index or a byte count.
+const CLS_GPR: i64 = 0
+const CLS_F32: i64 = 1
+const CLS_F64: i64 = 2
+const CLS_STK: i64 = 3
+const CLS_LD: i64 = 4
+const CLS_BLOB: i64 = 5
+const CLS_BVAL: i64 = 6
+
+struct CV
+    ok: bool
+    kind: i64
+    n: i64
+    sym: i64
+    str_i: i64
+
+# Fill `u.text`, `u.data` and `u.rodata`.
+pub fn gen_unit(u: @&Unit)
+    var i: i64 = 0
+    while i < u.strs.len
+        emit_string(u, i)
+        i += 1
+    var s: i64 = u.root
+    while s >= 0
+        let n: Node = u.nodes.get(s)
+        if n.k == Nk.Var
+            gen_global(u, s)
+        else if n.k == Nk.Func
+            gen_func(u, s)
+        s = n.next
+    var extra: i64 = 0
+    while extra < u.nodes.len
+        let hidden: Node = u.nodes.get(extra)
+        if hidden.k == Nk.Var and hidden.d == 1
+            gen_global(u, extra)
+        extra += 1
+
+fn put(u: @&Unit, dest: i64, s: StrView)
+    var w: bool = false
+    if dest == DEST_TEXT
+        w = u.text.push_str(s)
+    else if dest == DEST_DATA
+        w = u.data.push_str(s)
+    else
+        w = u.rodata.push_str(s)
+    if not w
+        u.oom = true
+
+fn put_i(u: @&Unit, dest: i64, n: i64)
+    var w: bool = false
+    if dest == DEST_TEXT
+        w = u.text.push_i64(n)
+    else if dest == DEST_DATA
+        w = u.data.push_i64(n)
+    else
+        w = u.rodata.push_i64(n)
+    if not w
+        u.oom = true
+
+fn t(u: @&Unit, s: StrView)
+    put(u, DEST_TEXT, s)
+
+fn ti(u: @&Unit, n: i64)
+    put_i(u, DEST_TEXT, n)
+
+fn d(u: @&Unit, s: StrView)
+    put(u, DEST_DATA, s)
+
+fn di(u: @&Unit, n: i64)
+    put_i(u, DEST_DATA, n)
+
+fn lab(u: @&Unit, id: i64)
+    t(u, ".L")
+    ti(u, id)
+    t(u, ":\n")
+
+fn jmp(u: @&Unit, id: i64)
+    t(u, "\tjmp .L")
+    ti(u, id)
+    t(u, "\n")
+
+fn emit_sym(u: @&Unit, dest: i64, sid: i64)
+    if sid < 0
+        put(u, dest, "0")
+        return
+    let s: Sym = u.syms.get(sid)
+    if s.name.len == 0
+        put(u, dest, ".Lcomp")
+        put_i(u, dest, sid)
+        return
+    if (s.flags & SF_STATIC) != 0 and (s.flags & SF_GLOBAL) == 0 and s.sk != Sk.Func
+        put(u, dest, ".Lstat")
+        put_i(u, dest, sid)
+    else
+        put(u, dest, s.name)
+
+fn in_memory(s: Sym) -> bool
+    (s.flags & SF_GLOBAL) != 0 or (s.flags & SF_STATIC) != 0
+
+fn emit_string(u: @&Unit, id: i64)
+    put(u, DEST_RO, ".Ls")
+    put_i(u, DEST_RO, id)
+    put(u, DEST_RO, ":\n")
+    let bytes: StrView = str_bytes(u, id)
+    if u.strs.get(id).form != 0
+        emit_wide_bytes(u, DEST_RO, bytes, u.strs.get(id).form)
+        return
+    var i: i64 = 0
+    while i < bytes.len
+        put(u, DEST_RO, ".byte ")
+        put_i(u, DEST_RO, bytes.get(i) as i64)
+        put(u, DEST_RO, "\n")
+        i += 1
+    put(u, DEST_RO, ".byte 0\n")
+
+fn emit_balign(u: @&Unit, align: i64)
+    if align > 1
+        d(u, ".balign ")
+        di(u, align)
+        d(u, "\n")
+
+fn gen_global(u: @&Unit, id: i64)
+    let n: Node = u.nodes.get(id)
+    if n.ival < 0
+        return
+    let s: Sym = u.syms.get(n.ival)
+    if (s.flags & SF_EXTERN) != 0 and n.a < 0
+        return
+    if (s.flags & SF_STATIC) == 0
+        d(u, ".globl ")
+        emit_sym(u, DEST_DATA, n.ival)
+        d(u, "\n")
+    emit_balign(u, s.align)
+    emit_sym(u, DEST_DATA, n.ival)
+    d(u, ":\n")
+    let sz: i64 = ty_at(u, s.ty).size
+    if n.a < 0
+        d(u, ".zero ")
+        di(u, sz)
+        d(u, "\n")
+    else
+        emit_init(u, n.a, s.ty)
+
+fn gen_func(u: @&Unit, id: i64)
+    let n: Node = u.nodes.get(id)
+    if n.ival < 0
+        return
+    let s: Sym = u.syms.get(n.ival)
+    if (s.flags & SF_STATIC) == 0
+        t(u, ".globl ")
+        emit_sym(u, DEST_TEXT, n.ival)
+        t(u, "\n")
+    emit_sym(u, DEST_TEXT, n.ival)
+    t(u, ":\n\tpushq %rbp\n\tmovq %rsp, %rbp\n\tsubq $")
+    ti(u, s.val)
+    t(u, ", %rsp\n")
+    u.spill = 0
+    u.aggr_ret = -1
+    u.aggr_size = 0
+    u.va_off = variadic_off(u, n.ival)
+    if n.b != -1
+        t(u, "\tmovq %r10, ")
+        ti(u, n.b)
+        t(u, "(%rbp)\n")
+        u.aggr_ret = n.b
+        var rsz: i64 = ty_at(u, ty_at(u, n.ty).base).size
+        if rsz < 1
+            rsz = 1
+        u.aggr_size = rsz
+    let old_fn: bool = (ty_at(u, n.ty).flags & TF_PROTO) == 0
+    gen_params(u, n.c, old_fn)
+    let z: i64 = new_label(u)
+    let r: i64 = new_label(u)
+    u.ret_zero = z
+    u.ret_label = r
+    u.spill = 0
+    gen_stmt(u, n.a)
+    jmp(u, z)
+    lab(u, z)
+    t(u, "\txorl %eax, %eax\n")
+    lab(u, r)
+    t(u, "\tmovq %rbp, %rsp\n\tpopq %rbp\n\tret\n")
+
+# Named parameters of `scope`, in declaration order.
+fn param_ids(u: @&Unit, scope: i64) -> Vec<i64>
+    var ids: Vec<i64> = vec_new<i64>()
+    var i: i64 = 0
+    while i < u.syms.len
+        let s: Sym = u.syms.get(i)
+        if (s.flags & SF_PARAM) != 0 and s.scope == scope
+            let wrote: bool = ids.push(i)
+            if not wrote
+                u.oom = true
+        i += 1
+    ids
+
+# Byte offset of the first variadic slot. Named stack arguments sit below it.
+fn variadic_off(u: @&Unit, sid: i64) -> i64
+    if sid < 0
+        return 16
+    let ft: Ty = ty_at(u, u.syms.get(sid).ty)
+    var p: i64 = ft.extra
+    var seen: i64 = 0
+    var gpr: i64 = 0
+    var xmm: i64 = 0
+    var stack: i64 = 0
+    while p >= 0 and seen < ft.count
+        let param: Param = u.params.get(p)
+        let pk: Tk = ty_at(u, param.ty).k
+        if is_aggr(pk)
+            if gpr < 6
+                gpr += 1
+            else
+                stack += 1
+        else if pk == Tk.LDouble
+            stack += 2
+        else if is_real(pk)
+            if xmm < 8
+                xmm += 1
+            else
+                stack += 1
+        else if gpr < 6
+            gpr += 1
+        else
+            stack += 1
+        seen += 1
+        p = param.next
+    16 + stack * 8
+
+fn gen_params(u: @&Unit, scope: i64, old: bool)
+    let ids: Vec<i64> = param_ids(u, scope)
+    var gpr_slot: Vec<i64> = vec_new<i64>()
+    var gpr: i64 = 0
+    var xmm: i64 = 0
+    var stack: i64 = 0
+    for i in 0..ids.len
+        let s: Sym = u.syms.get(ids.get(i))
+        let pk: Tk = ty_at(u, s.ty).k
+        if is_aggr(pk)
+            if gpr < 6
+                let off: i64 = take_spill(u, 8, 8)
+                t(u, "\tmovq ")
+                t(u, arg_reg(gpr))
+                t(u, ", ")
+                ti(u, off)
+                t(u, "(%rbp)\n")
+                let wrote: bool = gpr_slot.push(off)
+                if not wrote
+                    u.oom = true
+                gpr += 1
+            else
+                stack += 1
+        else if pk == Tk.LDouble
+            stack += 2
+        else if old and pk == Tk.Float
+            # An old-style float parameter arrives as a double.
+            if xmm < 8
+                t(u, "\tcvtsd2ss ")
+                t(u, xmm_reg(xmm))
+                t(u, ", ")
+                t(u, xmm_reg(xmm))
+                t(u, "\n\tmovss ")
+                t(u, xmm_reg(xmm))
+                t(u, ", ")
+                ti(u, s.off)
+                t(u, "(%rbp)\n")
+                xmm += 1
+            else
+                t(u, "\tmovsd ")
+                ti(u, 16 + stack * 8)
+                t(u, "(%rbp), %xmm0\n\tcvtsd2ss %xmm0, %xmm0\n\tmovss %xmm0, ")
+                ti(u, s.off)
+                t(u, "(%rbp)\n")
+                stack += 1
+        else if is_real(pk)
+            if xmm < 8
+                if pk == Tk.Float
+                    t(u, "\tmovss ")
+                else
+                    t(u, "\tmovsd ")
+                t(u, xmm_reg(xmm))
+                t(u, ", ")
+                ti(u, s.off)
+                t(u, "(%rbp)\n")
+                xmm += 1
+            else
+                stack += 1
+        else if gpr < 6
+            let off2: i64 = take_spill(u, 8, 8)
+            t(u, "\tmovq ")
+            t(u, arg_reg(gpr))
+            t(u, ", ")
+            ti(u, off2)
+            t(u, "(%rbp)\n")
+            let wrote2: bool = gpr_slot.push(off2)
+            if not wrote2
+                u.oom = true
+            gpr += 1
+        else
+            stack += 1
+    gpr = 0
+    xmm = 0
+    stack = 0
+    var gi: i64 = 0
+    for j in 0..ids.len
+        let dst: Sym = u.syms.get(ids.get(j))
+        let dk: Tk = ty_at(u, dst.ty).k
+        if is_aggr(dk)
+            var sz: i64 = ty_at(u, dst.ty).size
+            if sz < 1
+                sz = 1
+            if gpr < 6
+                if gi < gpr_slot.len
+                    t(u, "\tmovq ")
+                    ti(u, gpr_slot.get(gi))
+                    t(u, "(%rbp), %rsi\n")
+                gi += 1
+                gpr += 1
+            else
+                t(u, "\tmovq ")
+                ti(u, 16 + stack * 8)
+                t(u, "(%rbp), %rsi\n")
+                stack += 1
+            t(u, "\tleaq ")
+            ti(u, dst.off)
+            t(u, "(%rbp), %rdi\n\tmovq $")
+            ti(u, sz)
+            t(u, ", %rcx\n\trep movsb\n")
+        else if dk == Tk.LDouble
+            stack += 2
+        else if is_real(dk)
+            if xmm < 8
+                xmm += 1
+            else
+                stack += 1
+        else if gpr < 6
+            if gi < gpr_slot.len
+                t(u, "\tmovq ")
+                ti(u, gpr_slot.get(gi))
+                t(u, "(%rbp), %rax\n\tmovq %rax, ")
+                ti(u, dst.off)
+                t(u, "(%rbp)\n")
+            gi += 1
+            gpr += 1
+        else
+            stack += 1
+
+fn xmm_reg(i: i64) -> StrView
+    if i == 0
+        return "%xmm0"
+    if i == 1
+        return "%xmm1"
+    if i == 2
+        return "%xmm2"
+    if i == 3
+        return "%xmm3"
+    if i == 4
+        return "%xmm4"
+    if i == 5
+        return "%xmm5"
+    if i == 6
+        return "%xmm6"
+    "%xmm7"
+
+fn arg_reg(i: i64) -> StrView
+    if i == 0
+        return "%rdi"
+    if i == 1
+        return "%rsi"
+    if i == 2
+        return "%rdx"
+    if i == 3
+        return "%rcx"
+    if i == 4
+        return "%r8"
+    "%r9"
+
+# A bare call of a `_Noreturn` function does not fall through.
+fn noreturn_stmt(u: @&Unit, id: i64) -> bool
+    if id < 0
+        return false
+    let call: Node = u.nodes.get(id)
+    if call.k != Nk.Call
+        return false
+    let sid: i64 = direct_func(u, call.a)
+    if sid < 0
+        return false
+    (u.syms.get(sid).flags & SF_NORETURN) != 0
+
+fn gen_stmt(u: @&Unit, id: i64)
+    let saved: i64 = u.spill
+    gen_stmt_in(u, id)
+    u.spill = saved
+
+fn gen_stmt_in(u: @&Unit, id: i64)
+    if id < 0 or u.failed
+        return
+    let n: Node = u.nodes.get(id)
+    if n.k == Nk.Block
+        var s: i64 = n.a
+        while s >= 0
+            gen_stmt(u, s)
+            s = u.nodes.get(s).next
+        return
+    if n.k == Nk.ExprStmt
+        gen_expr(u, n.a)
+        if noreturn_stmt(u, n.a)
+            t(u, "\tud2\n")
+        return
+    if n.k == Nk.Var
+        gen_local(u, id)
+        return
+    if n.k == Nk.Return
+        if n.a >= 0
+            gen_expr(u, n.a)
+            if u.aggr_ret != -1
+                t(u, "\tmovq %rax, %rsi\n\tmovq ")
+                ti(u, u.aggr_ret)
+                t(u, "(%rbp), %rdi\n\tmovq $")
+                ti(u, u.aggr_size)
+                t(u, ", %rcx\n\trep movsb\n")
+            jmp(u, u.ret_label)
+        else
+            jmp(u, u.ret_zero)
+        return
+    if n.k == Nk.If
+        gen_if(u, n)
+        return
+    if n.k == Nk.While
+        gen_while(u, n)
+        return
+    if n.k == Nk.Do
+        gen_do(u, n)
+        return
+    if n.k == Nk.For
+        gen_for(u, n)
+        return
+    if n.k == Nk.Break
+        jmp(u, cur_break(u))
+        return
+    if n.k == Nk.Continue
+        jmp(u, cur_cont(u))
+        return
+    if n.k == Nk.Goto
+        if n.ival >= 0
+            jmp(u, u.syms.get(n.ival).val)
+        return
+    if n.k == Nk.Label
+        if n.ival >= 0
+            lab(u, u.syms.get(n.ival).val)
+        gen_stmt(u, n.a)
+        return
+    if n.k == Nk.Switch
+        gen_switch(u, n)
+        return
+    if n.k == Nk.Case or n.k == Nk.Default
+        lab(u, n.c)
+        gen_stmt(u, n.a)
+        return
+    gen_expr(u, id)
+
+fn gen_if(u: @&Unit, n: Node)
+    let no: i64 = new_label(u)
+    let end: i64 = new_label(u)
+    gen_expr(u, n.a)
+    force_bool(u, n.a)
+    t(u, "\ttestq %rax, %rax\n\tjz .L")
+    ti(u, no)
+    t(u, "\n")
+    gen_stmt(u, n.b)
+    if n.c >= 0
+        jmp(u, end)
+    lab(u, no)
+    if n.c >= 0
+        gen_stmt(u, n.c)
+        lab(u, end)
+
+fn gen_while(u: @&Unit, n: Node)
+    let top: i64 = push_cont(u)
+    let brk: i64 = push_break(u)
+    lab(u, top)
+    gen_expr(u, n.a)
+    force_bool(u, n.a)
+    t(u, "\ttestq %rax, %rax\n\tjz .L")
+    ti(u, brk)
+    t(u, "\n")
+    gen_stmt(u, n.b)
+    jmp(u, top)
+    lab(u, brk)
+    pop_cont(u)
+    pop_break(u)
+
+fn gen_do(u: @&Unit, n: Node)
+    let top: i64 = new_label(u)
+    let cont: i64 = push_cont(u)
+    let brk: i64 = push_break(u)
+    lab(u, top)
+    gen_stmt(u, n.a)
+    lab(u, cont)
+    gen_expr(u, n.b)
+    force_bool(u, n.b)
+    t(u, "\ttestq %rax, %rax\n\tjnz .L")
+    ti(u, top)
+    t(u, "\n")
+    lab(u, brk)
+    pop_cont(u)
+    pop_break(u)
+
+fn gen_for(u: @&Unit, n: Node)
+    var init: i64 = n.a
+    while init >= 0
+        gen_stmt(u, init)
+        init = u.nodes.get(init).next
+    let top: i64 = new_label(u)
+    let cont: i64 = push_cont(u)
+    let brk: i64 = push_break(u)
+    lab(u, top)
+    if n.b >= 0
+        gen_expr(u, n.b)
+        force_bool(u, n.b)
+        t(u, "\ttestq %rax, %rax\n\tjz .L")
+        ti(u, brk)
+        t(u, "\n")
+    gen_stmt(u, n.d)
+    lab(u, cont)
+    if n.c >= 0
+        gen_expr(u, n.c)
+    jmp(u, top)
+    lab(u, brk)
+    pop_cont(u)
+    pop_break(u)
+
+fn gen_switch(u: @&Unit, n: Node)
+    var cases: Vec<i64> = vec_new<i64>()
+    collect_cases(u, n.b, @&cases)
+    let brk: i64 = push_break(u)
+    gen_expr(u, n.a)
+    var def: i64 = -1
+    var i: i64 = 0
+    while i < cases.len
+        let cn: Node = u.nodes.get(cases.get(i))
+        if cn.k == Nk.Default
+            def = cn.c
+        else
+            t(u, "\tcmpq $")
+            ti(u, cn.ival)
+            t(u, ", %rax\n\tje .L")
+            ti(u, cn.c)
+            t(u, "\n")
+        i += 1
+    if def >= 0
+        jmp(u, def)
+    else
+        jmp(u, brk)
+    gen_stmt(u, n.b)
+    lab(u, brk)
+    pop_break(u)
+
+fn collect_cases(u: @&Unit, id: i64, out: @&Vec<i64>)
+    if id < 0
+        return
+    let n: Node = u.nodes.get(id)
+    if n.k == Nk.Case or n.k == Nk.Default
+        var row: Node = n
+        row.c = new_label(u)
+        u.nodes.set(id, row)
+        let wrote: bool = out.push(id)
+        if not wrote
+            u.oom = true
+        collect_cases(u, n.a, out)
+        return
+    if n.k == Nk.Switch
+        return
+    if n.k == Nk.Block
+        var s: i64 = n.a
+        while s >= 0
+            collect_cases(u, s, out)
+            s = u.nodes.get(s).next
+        return
+    if n.k == Nk.If
+        collect_cases(u, n.b, out)
+        collect_cases(u, n.c, out)
+        return
+    if n.k == Nk.While
+        collect_cases(u, n.b, out)
+        return
+    if n.k == Nk.Do or n.k == Nk.Label
+        collect_cases(u, n.a, out)
+        return
+    if n.k == Nk.For
+        collect_cases(u, n.d, out)
+        return
+
+fn push_break(u: @&Unit) -> i64
+    let id: i64 = new_label(u)
+    let wrote: bool = u.breaks.push(id)
+    if not wrote
+        u.oom = true
+    u.break_n += 1
+    id
+
+fn pop_break(u: @&Unit)
+    if u.breaks.len > 0
+        let dropped: i64 = u.breaks.pop()
+        if dropped < 0
+            u.oom = true
+    if u.break_n > 0
+        u.break_n -= 1
+
+fn cur_break(u: @&Unit) -> i64
+    if u.breaks.len == 0
+        return 0
+    u.breaks.get(u.breaks.len - 1)
+
+fn push_cont(u: @&Unit) -> i64
+    let id: i64 = new_label(u)
+    let wrote: bool = u.conts.push(id)
+    if not wrote
+        u.oom = true
+    u.cont_n += 1
+    id
+
+fn pop_cont(u: @&Unit)
+    if u.conts.len > 0
+        let dropped: i64 = u.conts.pop()
+        if dropped < 0
+            u.oom = true
+    if u.cont_n > 0
+        u.cont_n -= 1
+
+fn cur_cont(u: @&Unit) -> i64
+    if u.conts.len == 0
+        return 0
+    u.conts.get(u.conts.len - 1)
+
+fn gen_local(u: @&Unit, id: i64)
+    let n: Node = u.nodes.get(id)
+    if n.ival < 0
+        return
+    let s: Sym = u.syms.get(n.ival)
+    if (s.flags & SF_EXTERN) != 0
+        return
+    if (s.flags & SF_VLA) != 0
+        gen_vla(u, s)
+        return
+    if (s.flags & SF_STATIC) != 0
+        emit_balign(u, s.align)
+        emit_sym(u, DEST_DATA, n.ival)
+        d(u, ":\n")
+        if n.a < 0
+            d(u, ".zero ")
+            di(u, ty_at(u, s.ty).size)
+            d(u, "\n")
+        else
+            emit_init(u, n.a, s.ty)
+        return
+    if n.a < 0
+        return
+    gen_local_init(u, n.ival, n.a)
+
+fn gen_local_init(u: @&Unit, sid: i64, init: i64)
+    let ty: i64 = u.syms.get(sid).ty
+    let kind: Tk = ty_at(u, ty).k
+    let saved: i64 = u.spill
+    if kind == Tk.Struct or kind == Tk.Union or kind == Tk.Array
+        gen_addr_sym(u, sid)
+        let slot: i64 = spill_rax(u)
+        gen_zero(u, slot, ty_at(u, ty).size)
+        gen_fill(u, slot, 0, ty, init)
+        u.spill = saved
+        return
+    if is_complex(kind)
+        gen_expr(u, init)
+        let src: i64 = spill_rax(u)
+        gen_addr_sym(u, sid)
+        let dst: i64 = spill_rax(u)
+        copy_complex(u, dst, src, ty)
+        u.spill = saved
+        return
+    gen_expr(u, init)
+    gen_convert(u, value_ty(u, init), ty)
+    let vslot: i64 = spill_result(u, ty)
+    gen_addr_sym(u, sid)
+    reload_store(u, ty, vslot)
+    gen_store(u, ty)
+    u.spill = saved
+
+fn gen_zero(u: @&Unit, slot: i64, size: i64)
+    if size <= 0
+        return
+    t(u, "\tmovq ")
+    ti(u, slot)
+    t(u, "(%rbp), %rdi\n\tmovq $")
+    ti(u, size)
+    t(u, ", %rcx\n\txorl %eax, %eax\n\trep stosb\n")
+
+fn gen_fill(u: @&Unit, slot: i64, bias: i64, ty: i64, init: i64)
+    if init < 0
+        return
+    let row: Ty = ty_at(u, ty)
+    let n: Node = u.nodes.get(init)
+    if row.k == Tk.Array and n.k == Nk.Str
+        t(u, "\tleaq .Ls")
+        ti(u, n.ival)
+        t(u, "(%rip), %rsi\n\tmovq ")
+        ti(u, slot)
+        t(u, "(%rbp), %rdi\n")
+        if bias != 0
+            t(u, "\taddq $")
+            ti(u, bias)
+            t(u, ", %rdi\n")
+        t(u, "\tmovq $")
+        ti(u, string_bytes(u, n.ival))
+        t(u, ", %rcx\n\trep movsb\n")
+        return
+    if row.k == Tk.Array and n.k == Nk.InitList
+        fill_array(u, slot, bias, ty, init)
+        return
+    if row.k == Tk.Struct and n.k == Nk.InitList
+        fill_struct(u, slot, bias, ty, init)
+        return
+    if is_aggr(row.k) and n.k != Nk.InitList and is_aggr(ty_at(u, value_ty(u, init)).k)
+        gen_expr(u, init)
+        let src: i64 = spill_rax(u)
+        t(u, "\tmovq ")
+        ti(u, slot)
+        t(u, "(%rbp), %rdi\n")
+        if bias != 0
+            t(u, "\taddq $")
+            ti(u, bias)
+            t(u, ", %rdi\n")
+        t(u, "\tmovq ")
+        ti(u, src)
+        t(u, "(%rbp), %rsi\n\tmovq $")
+        var csz: i64 = row.size
+        if csz < 1
+            csz = 1
+        ti(u, csz)
+        t(u, ", %rcx\n\trep movsb\n")
+        return
+    if row.k == Tk.Union
+        fill_union(u, slot, bias, ty, init)
+        return
+    gen_expr(u, init)
+    gen_convert(u, value_ty(u, init), ty)
+    let vslot: i64 = spill_result(u, ty)
+    t(u, "\tmovq ")
+    ti(u, slot)
+    t(u, "(%rbp), %rax\n")
+    if bias != 0
+        t(u, "\taddq $")
+        ti(u, bias)
+        t(u, ", %rax\n")
+    reload_store(u, ty, vslot)
+    gen_store(u, ty)
+
+fn fill_array(u: @&Unit, slot: i64, bias: i64, ty: i64, init: i64)
+    let row: Ty = ty_at(u, ty)
+    let es: i64 = ty_at(u, row.base).size
+    var pos: i64 = 0
+    var it: i64 = u.nodes.get(init).a
+    while it >= 0
+        let item: Node = u.nodes.get(it)
+        var slot_i: i64 = pos
+        if item.c == 1
+            slot_i = item.ival
+            pos = item.ival + 1
+        else
+            pos += 1
+        gen_fill(u, slot, bias + slot_i * es, row.base, item.a)
+        it = item.next
+
+fn fill_struct(u: @&Unit, slot: i64, bias: i64, ty: i64, init: i64)
+    var pos: i64 = 0
+    var it: i64 = u.nodes.get(init).a
+    while it >= 0
+        let item: Node = u.nodes.get(it)
+        var idx: i64 = pos
+        if item.name.len > 0
+            idx = field_index(u, ty, item.name)
+            pos = idx + 1
+        else if item.c == 1
+            idx = item.ival
+            pos = item.ival + 1
+        else
+            pos += 1
+        let f: i64 = field_at(u, ty, idx)
+        if f >= 0
+            let field: Field = u.fields.get(f)
+            gen_fill(u, slot, bias + field.off, field.ty, item.a)
+        it = item.next
+
+fn fill_union(u: @&Unit, slot: i64, bias: i64, ty: i64, init: i64)
+    let first: i64 = ty_at(u, ty).extra
+    if first < 0
+        return
+    let field: Field = u.fields.get(first)
+    var use: i64 = init
+    if u.nodes.get(init).k == Nk.InitList
+        let item: i64 = u.nodes.get(init).a
+        if item >= 0
+            use = u.nodes.get(item).a
+    gen_fill(u, slot, bias + field.off, field.ty, use)
+
+fn field_at(u: @&Unit, ty: i64, index: i64) -> i64
+    var i: i64 = 0
+    var f: i64 = ty_at(u, ty).extra
+    while f >= 0
+        if i == index
+            return f
+        i += 1
+        f = u.fields.get(f).next
+    -1
+
+fn field_index(u: @&Unit, ty: i64, name: StrView) -> i64
+    var i: i64 = 0
+    var f: i64 = ty_at(u, ty).extra
+    while f >= 0
+        if u.fields.get(f).name.len > 0 and u.fields.get(f).name.eq(name)
+            return i
+        i += 1
+        f = u.fields.get(f).next
+    -1
+
+fn gen_expr(u: @&Unit, id: i64)
+    if id < 0 or u.failed
+        return
+    let n: Node = u.nodes.get(id)
+    let kind: Tk = ty_at(u, n.ty).k
+    if is_complex(kind)
+        gen_complex(u, id)
+        return
+    if is_aggr(kind) or kind == Tk.Array or kind == Tk.Func or kind == Tk.LDouble
+        gen_addr(u, id)
+        return
+    if n.k == Nk.Int
+        t(u, "\tmovq $")
+        ti(u, n.ival)
+        t(u, ", %rax\n")
+        return
+    if n.k == Nk.Float
+        gen_float(u, n)
+        return
+    if n.k == Nk.StmtExpr
+        gen_stmt(u, n.a)
+        return
+    if n.k == Nk.Name
+        gen_load_sym(u, n.ival)
+        return
+    if n.k == Nk.Str
+        gen_addr(u, id)
+        return
+    if n.k == Nk.Un
+        gen_un(u, n)
+        return
+    if n.k == Nk.Bin
+        gen_bin(u, n)
+        return
+    if n.k == Nk.Call
+        gen_call(u, n)
+        return
+    if n.k == Nk.Member
+        gen_addr(u, id)
+        gen_load(u, n.ty)
+        return
+    if n.k == Nk.Cast
+        gen_cast(u, n)
+        return
+    if n.k == Nk.Cond
+        gen_cond(u, n)
+        return
+    if n.k == Nk.Comma
+        gen_expr(u, n.a)
+        gen_expr(u, n.b)
+        return
+
+# A complex value is real then imaginary. The address stays in %rax.
+fn gen_complex(u: @&Unit, id: i64)
+    if id < 0 or u.failed
+        return
+    let n: Node = u.nodes.get(id)
+    if n.k == Nk.Name or n.k == Nk.Member
+        gen_addr(u, id)
+        return
+    if n.k == Nk.Un and n.op == Op.Deref
+        gen_addr(u, id)
+        return
+    if n.k == Nk.Un and n.op == Op.Neg
+        gen_complex_neg(u, n)
+        return
+    if n.k == Nk.Bin and n.op == Op.Assign
+        gen_complex_assign(u, n)
+        return
+    if n.k == Nk.Bin and (n.op == Op.Add or n.op == Op.Sub or n.op == Op.Mul or n.op == Op.Div)
+        gen_complex_arith(u, n)
+        return
+    if n.k == Nk.Cast
+        gen_complex_cast(u, n)
+        return
+    if n.k == Nk.Call
+        gen_call(u, n)
+        return
+    if n.k == Nk.Comma
+        gen_expr(u, n.a)
+        gen_complex(u, n.b)
+        return
+    unit_fail(u, n.line, "complex expression")
+
+fn half_of(u: @&Unit, ty: i64) -> i64
+    ty_at(u, ty).size / 2
+
+fn complex_temp(u: @&Unit, ty: i64) -> i64
+    var sz: i64 = ty_at(u, ty).size
+    var al: i64 = ty_at(u, ty).align
+    if sz < 1
+        sz = 1
+    if al < 1
+        al = 1
+    take_spill(u, sz, al)
+
+fn lea_temp(u: @&Unit, tmp: i64)
+    t(u, "\tleaq ")
+    ti(u, tmp)
+    t(u, "(%rbp), %rax\n")
+
+# `addr` holds a pointer. One part lands in %xmm0.
+fn load_part_at(u: @&Unit, addr: i64, off: i64, part: i64)
+    t(u, "\tmovq ")
+    ti(u, addr)
+    t(u, "(%rbp), %rax\n")
+    if off != 0
+        t(u, "\taddq $")
+        ti(u, off)
+        t(u, ", %rax\n")
+    if ty_at(u, part).k == Tk.Float
+        t(u, "\tmovss (%rax), %xmm0\n")
+    else
+        t(u, "\tmovsd (%rax), %xmm0\n")
+
+fn spill_part(u: @&Unit, addr: i64, off: i64, part: i64) -> i64
+    load_part_at(u, addr, off, part)
+    spill_result(u, part)
+
+# %xmm0 is stored at `off` bytes into the temp at `tmp`.
+fn store_part(u: @&Unit, tmp: i64, off: i64, part: i64)
+    t(u, "\tleaq ")
+    ti(u, tmp)
+    t(u, "(%rbp), %rax\n")
+    if off != 0
+        t(u, "\taddq $")
+        ti(u, off)
+        t(u, ", %rax\n")
+    if ty_at(u, part).k == Tk.Float
+        t(u, "\tmovss %xmm0, (%rax)\n")
+    else
+        t(u, "\tmovsd %xmm0, (%rax)\n")
+
+fn zero_part(u: @&Unit, tmp: i64, off: i64, part: i64)
+    if ty_at(u, part).k == Tk.Float
+        t(u, "\txorps %xmm0, %xmm0\n")
+    else
+        t(u, "\txorpd %xmm0, %xmm0\n")
+    store_part(u, tmp, off, part)
+
+# %xmm0 becomes `left` op %xmm0. `left` is a spilled scalar.
+fn fp_acc(u: @&Unit, op: Op, part: i64, left: i64)
+    if ty_at(u, part).k == Tk.Float
+        t(u, "\tmovss ")
+    else
+        t(u, "\tmovsd ")
+    ti(u, left)
+    t(u, "(%rbp), %xmm1\n\t")
+    if op == Op.Sub
+        t(u, "sub")
+    else if op == Op.Mul
+        t(u, "mul")
+    else if op == Op.Div
+        t(u, "div")
+    else
+        t(u, "add")
+    if ty_at(u, part).k == Tk.Float
+        t(u, "ss %xmm0, %xmm1\n\tmovss %xmm1, %xmm0\n")
+    else
+        t(u, "sd %xmm0, %xmm1\n\tmovsd %xmm1, %xmm0\n")
+
+fn combine_parts(u: @&Unit, op: Op, part: i64, left: i64, right: i64)
+    reload_store(u, part, right)
+    fp_acc(u, op, part, left)
+
+# %xmm0 = %xmm0 / the spilled denominator.
+fn fp_div_by(u: @&Unit, part: i64, den: i64)
+    if ty_at(u, part).k == Tk.Float
+        t(u, "\tmovss ")
+        ti(u, den)
+        t(u, "(%rbp), %xmm1\n\tdivss %xmm1, %xmm0\n")
+    else
+        t(u, "\tmovsd ")
+        ti(u, den)
+        t(u, "(%rbp), %xmm1\n\tdivsd %xmm1, %xmm0\n")
+
+fn copy_complex(u: @&Unit, dst: i64, src: i64, ty: i64)
+    t(u, "\tmovq ")
+    ti(u, dst)
+    t(u, "(%rbp), %rdi\n\tmovq ")
+    ti(u, src)
+    t(u, "(%rbp), %rsi\n\tmovq $")
+    ti(u, ty_at(u, ty).size)
+    t(u, ", %rcx\n\trep movsb\n")
+
+fn gen_complex_assign(u: @&Unit, n: Node)
+    let saved: i64 = u.spill
+    let ty: i64 = node_ty(u, n.a)
+    gen_expr(u, n.b)
+    let src: i64 = spill_rax(u)
+    gen_addr(u, n.a)
+    let dst: i64 = spill_rax(u)
+    copy_complex(u, dst, src, ty)
+    t(u, "\tmovq ")
+    ti(u, dst)
+    t(u, "(%rbp), %rax\n")
+    u.spill = saved
+
+fn gen_complex_cast(u: @&Unit, n: Node)
+    let dst: i64 = n.ty
+    if ty_at(u, dst).k == Tk.CLDouble
+        gen_ld_cast(u, n)
+        return
+    let src: i64 = value_ty(u, n.a)
+    if is_complex(ty_at(u, src).k)
+        gen_complex_widen(u, n.a, src, dst)
+        return
+    let part: i64 = real_type(u, dst)
+    gen_expr(u, n.a)
+    gen_convert(u, src, part)
+    let held: i64 = spill_result(u, part)
+    let tmp: i64 = complex_temp(u, dst)
+    reload_store(u, part, held)
+    store_part(u, tmp, 0, part)
+    zero_part(u, tmp, half_of(u, dst), part)
+    lea_temp(u, tmp)
+
+fn gen_complex_widen(u: @&Unit, expr: i64, src: i64, dst: i64)
+    gen_expr(u, expr)
+    let from: i64 = spill_rax(u)
+    let sp: i64 = real_type(u, src)
+    let dp: i64 = real_type(u, dst)
+    let tmp: i64 = complex_temp(u, dst)
+    load_part_at(u, from, 0, sp)
+    gen_convert(u, sp, dp)
+    store_part(u, tmp, 0, dp)
+    load_part_at(u, from, half_of(u, src), sp)
+    gen_convert(u, sp, dp)
+    store_part(u, tmp, half_of(u, dst), dp)
+    lea_temp(u, tmp)
+
+# Both parts, packed into the spill range this call owns. The operand's
+# temps are released once those parts have been copied.
+fn capture_parts(u: @&Unit, expr: i64, ty: i64) -> (i64, i64)
+    let base: i64 = u.spill
+    if base + 16 > SPILL_BYTES
+        unit_fail(u, u.line, "expression too complex")
+        return (0, 0)
+    let part: i64 = real_type(u, ty)
+    let half: i64 = half_of(u, ty)
+    gen_expr(u, expr)
+    let addr: i64 = spill_rax(u)
+    let ar: i64 = spill_part(u, addr, 0, part)
+    let ai: i64 = spill_part(u, addr, half, part)
+    let real_at: i64 = base + 8
+    let imag_at: i64 = base + 16
+    move_slot(u, ar, real_at)
+    move_slot(u, ai, imag_at)
+    u.spill = imag_at
+    (-real_at, -imag_at)
+
+fn move_slot(u: @&Unit, from: i64, positive: i64)
+    t(u, "\tmovq ")
+    ti(u, from)
+    t(u, "(%rbp), %rax\n\tmovq %rax, ")
+    ti(u, 0 - positive)
+    t(u, "(%rbp)\n")
+
+fn gen_complex_arith(u: @&Unit, n: Node)
+    if ty_at(u, n.ty).k == Tk.CLDouble
+        gen_ld_arith(u, n)
+        return
+    let part: i64 = real_type(u, n.ty)
+    let half: i64 = half_of(u, n.ty)
+    let (ar, ai) = capture_parts(u, n.a, n.ty)
+    let (br, bi) = capture_parts(u, n.b, n.ty)
+    let tmp: i64 = complex_temp(u, n.ty)
+    let kept: i64 = u.spill
+    if n.op == Op.Mul
+        complex_mul(u, tmp, half, part, ar, ai, br, bi)
+    else if n.op == Op.Div
+        complex_div(u, tmp, half, part, ar, ai, br, bi)
+    else
+        combine_parts(u, n.op, part, ar, br)
+        store_part(u, tmp, 0, part)
+        combine_parts(u, n.op, part, ai, bi)
+        store_part(u, tmp, half, part)
+    u.spill = kept
+    lea_temp(u, tmp)
+
+fn complex_mul(u: @&Unit, tmp: i64, half: i64, part: i64, ar: i64, ai: i64, br: i64, bi: i64)
+    combine_parts(u, Op.Mul, part, ar, br)
+    let rr: i64 = spill_result(u, part)
+    combine_parts(u, Op.Mul, part, ai, bi)
+    fp_acc(u, Op.Sub, part, rr)
+    store_part(u, tmp, 0, part)
+    combine_parts(u, Op.Mul, part, ar, bi)
+    let ri: i64 = spill_result(u, part)
+    combine_parts(u, Op.Mul, part, ai, br)
+    fp_acc(u, Op.Add, part, ri)
+    store_part(u, tmp, half, part)
+
+fn complex_div(u: @&Unit, tmp: i64, half: i64, part: i64, ar: i64, ai: i64, br: i64, bi: i64)
+    combine_parts(u, Op.Mul, part, br, br)
+    let br2: i64 = spill_result(u, part)
+    combine_parts(u, Op.Mul, part, bi, bi)
+    fp_acc(u, Op.Add, part, br2)
+    let den: i64 = spill_result(u, part)
+    combine_parts(u, Op.Mul, part, ar, br)
+    let pr: i64 = spill_result(u, part)
+    combine_parts(u, Op.Mul, part, ai, bi)
+    fp_acc(u, Op.Add, part, pr)
+    fp_div_by(u, part, den)
+    store_part(u, tmp, 0, part)
+    combine_parts(u, Op.Mul, part, ai, br)
+    let pi: i64 = spill_result(u, part)
+    combine_parts(u, Op.Mul, part, ar, bi)
+    fp_acc(u, Op.Sub, part, pi)
+    fp_div_by(u, part, den)
+    store_part(u, tmp, half, part)
+
+fn gen_complex_neg(u: @&Unit, n: Node)
+    if ty_at(u, n.ty).k == Tk.CLDouble
+        gen_ld_neg(u, n)
+        return
+    gen_expr(u, n.a)
+    let addr: i64 = spill_rax(u)
+    let part: i64 = real_type(u, n.ty)
+    let half: i64 = half_of(u, n.ty)
+    let ar: i64 = spill_part(u, addr, 0, part)
+    let ai: i64 = spill_part(u, addr, half, part)
+    let tmp: i64 = complex_temp(u, n.ty)
+    negate_spilled(u, part, ar)
+    store_part(u, tmp, 0, part)
+    negate_spilled(u, part, ai)
+    store_part(u, tmp, half, part)
+    lea_temp(u, tmp)
+
+fn negate_spilled(u: @&Unit, part: i64, slot: i64)
+    if ty_at(u, part).k == Tk.Float
+        t(u, "\txorps %xmm0, %xmm0\n\tmovss ")
+        ti(u, slot)
+        t(u, "(%rbp), %xmm1\n\tsubss %xmm1, %xmm0\n")
+    else
+        t(u, "\txorpd %xmm0, %xmm0\n\tmovsd ")
+        ti(u, slot)
+        t(u, "(%rbp), %xmm1\n\tsubsd %xmm1, %xmm0\n")
+
+# A long double is a 16-byte slot: ten bytes of x87 image and six of padding.
+# `.tfloat` writes the ten. The padding stays zero so a 16-byte copy is the value.
+fn gen_ld_literal(u: @&Unit, n: Node)
+    let id: i64 = new_label(u)
+    let bytes: StrView = str_bytes(u, n.ival)
+    let spell: StrView = bytes.take(fp_spell_len(bytes))
+    if hex_spell(spell)
+        unit_fail(u, n.line, "hex long double")
+        return
+    put(u, DEST_RO, ".Lfc")
+    put_i(u, DEST_RO, id)
+    put(u, DEST_RO, ":\n\t.tfloat ")
+    put(u, DEST_RO, spell)
+    put(u, DEST_RO, "\n\t.zero 6\n")
+    t(u, "\tleaq .Lfc")
+    ti(u, id)
+    t(u, "(%rip), %rax\n")
+
+# Copy 16 bytes from the pointer stored at `addr` plus `extra` into `dst`.
+fn copy_ld_from(u: @&Unit, dst: i64, addr: i64, extra: i64)
+    t(u, "\tmovq ")
+    ti(u, addr)
+    t(u, "(%rbp), %rsi\n")
+    if extra != 0
+        t(u, "\taddq $")
+        ti(u, extra)
+        t(u, ", %rsi\n")
+    t(u, "\tleaq ")
+    ti(u, dst)
+    t(u, "(%rbp), %rdi\n\tmovq $16, %rcx\n\trep movsb\n")
+
+fn copy_16(u: @&Unit, dst: i64, src: i64)
+    t(u, "\tmovq ")
+    ti(u, src)
+    t(u, "(%rbp), %rax\n\tmovq %rax, ")
+    ti(u, dst)
+    t(u, "(%rbp)\n\tmovq ")
+    ti(u, src + 8)
+    t(u, "(%rbp), %rax\n\tmovq %rax, ")
+    ti(u, dst + 8)
+    t(u, "(%rbp)\n")
+
+fn zero_ld(u: @&Unit, off: i64)
+    t(u, "\tmovq $0, ")
+    ti(u, off)
+    t(u, "(%rbp)\n\tmovq $0, ")
+    ti(u, off + 8)
+    t(u, "(%rbp)\n")
+
+fn sse_to_ld(u: @&Unit, kind: Tk, dest: i64)
+    let slot: i64 = take_spill(u, 8, 8)
+    if kind == Tk.Float
+        t(u, "\tmovss %xmm0, ")
+        ti(u, slot)
+        t(u, "(%rbp)\n\tflds ")
+    else
+        t(u, "\tmovsd %xmm0, ")
+        ti(u, slot)
+        t(u, "(%rbp)\n\tfldl ")
+    ti(u, slot)
+    t(u, "(%rbp)\n\tfstpt ")
+    ti(u, dest)
+    t(u, "(%rbp)\n")
+
+fn store_scalar_ld(u: @&Unit, kind: Tk, dest: i64)
+    if kind == Tk.LDouble
+        let addr: i64 = spill_rax(u)
+        copy_ld_from(u, dest, addr, 0)
+        return
+    if kind == Tk.Float or kind == Tk.Double
+        sse_to_ld(u, kind, dest)
+        return
+    let slot: i64 = take_spill(u, 8, 8)
+    t(u, "\tmovq %rax, ")
+    ti(u, slot)
+    t(u, "(%rbp)\n\tfildq ")
+    ti(u, slot)
+    t(u, "(%rbp)\n\tfstpt ")
+    ti(u, dest)
+    t(u, "(%rbp)\n")
+
+fn widen_part(u: @&Unit, addr: i64, extra: i64, part: i64, dest: i64)
+    if ty_at(u, part).k == Tk.LDouble
+        copy_ld_from(u, dest, addr, extra)
+        return
+    load_part_at(u, addr, extra, part)
+    sse_to_ld(u, ty_at(u, part).k, dest)
+
+fn gen_ld_cast(u: @&Unit, n: Node)
+    let src: i64 = value_ty(u, n.a)
+    let tmp: i64 = complex_temp(u, n.ty)
+    let sk: Tk = ty_at(u, src).k
+    gen_expr(u, n.a)
+    if u.failed
+        return
+    if is_complex(sk)
+        let from: i64 = spill_rax(u)
+        let part: i64 = real_type(u, src)
+        widen_part(u, from, 0, part, tmp)
+        widen_part(u, from, half_of(u, src), part, tmp + 16)
+    else
+        store_scalar_ld(u, sk, tmp)
+        zero_ld(u, tmp + 16)
+    lea_temp(u, tmp)
+
+# Both parts, copied down to the spill range this capture owns.
+# The operand's own temps are released once the parts have been copied.
+fn capture_ld(u: @&Unit, expr: i64) -> (i64, i64)
+    let base: i64 = u.spill
+    let real_end: i64 = align_to(base + 16, 16)
+    let imag_end: i64 = real_end + 16
+    if imag_end > SPILL_BYTES
+        unit_fail(u, u.line, "expression too complex")
+        return (0, 0)
+    gen_expr(u, expr)
+    if u.failed
+        return (0, 0)
+    let addr: i64 = spill_rax(u)
+    let held_r: i64 = take_spill(u, 16, 16)
+    let held_i: i64 = take_spill(u, 16, 16)
+    copy_ld_from(u, held_r, addr, 0)
+    copy_ld_from(u, held_i, addr, 16)
+    let real_at: i64 = 0 - real_end
+    let imag_at: i64 = 0 - imag_end
+    copy_16(u, real_at, held_r)
+    copy_16(u, imag_at, held_i)
+    u.spill = imag_end
+    (real_at, imag_at)
+
+fn push_ld(u: @&Unit, off: i64)
+    t(u, "\tpushq ")
+    ti(u, off + 8)
+    t(u, "(%rbp)\n\tpushq ")
+    ti(u, off)
+    t(u, "(%rbp)\n")
+
+# The libgcc helper returns the real part in st(0) and the imaginary part in st(1).
+# Each part is a 16-byte stack argument, and the last argument is pushed first.
+fn ld_call(u: @&Unit, name: StrView, ar: i64, ai: i64, br: i64, bi: i64, dest: i64)
+    push_ld(u, bi)
+    push_ld(u, br)
+    push_ld(u, ai)
+    push_ld(u, ar)
+    t(u, "\tcall ")
+    t(u, name)
+    t(u, "@PLT\n\taddq $64, %rsp\n\tfstpt ")
+    ti(u, dest)
+    t(u, "(%rbp)\n\tfstpt ")
+    ti(u, dest + 16)
+    t(u, "(%rbp)\n")
+
+fn ld_binop(u: @&Unit, op: Op, left: i64, right: i64, dest: i64)
+    t(u, "\tfldt ")
+    ti(u, left)
+    t(u, "(%rbp)\n\tfldt ")
+    ti(u, right)
+    t(u, "(%rbp)\n\t")
+    if op == Op.Sub
+        t(u, "fsubrp %st, %st(1)\n")
+    else
+        t(u, "faddp %st, %st(1)\n")
+    t(u, "\tfstpt ")
+    ti(u, dest)
+    t(u, "(%rbp)\n")
+
+fn gen_ld_arith(u: @&Unit, n: Node)
+    let (ar, ai) = capture_ld(u, n.a)
+    let (br, bi) = capture_ld(u, n.b)
+    let tmp: i64 = complex_temp(u, n.ty)
+    let kept: i64 = u.spill
+    if n.op == Op.Mul
+        ld_call(u, "__mulxc3", ar, ai, br, bi, tmp)
+    else if n.op == Op.Div
+        ld_call(u, "__divxc3", ar, ai, br, bi, tmp)
+    else
+        ld_binop(u, n.op, ar, br, tmp)
+        ld_binop(u, n.op, ai, bi, tmp + 16)
+    u.spill = kept
+    lea_temp(u, tmp)
+
+fn ld_chs(u: @&Unit, off: i64)
+    t(u, "\tfldt ")
+    ti(u, off)
+    t(u, "(%rbp)\n\tfchs\n\tfstpt ")
+    ti(u, off)
+    t(u, "(%rbp)\n")
+
+fn gen_ld_neg(u: @&Unit, n: Node)
+    gen_expr(u, n.a)
+    if u.failed
+        return
+    let addr: i64 = spill_rax(u)
+    let tmp: i64 = complex_temp(u, n.ty)
+    copy_ld_from(u, tmp, addr, 0)
+    copy_ld_from(u, tmp + 16, addr, 16)
+    ld_chs(u, tmp)
+    ld_chs(u, tmp + 16)
+    lea_temp(u, tmp)
+
+# A cast to an integer truncates toward zero. The x87 default rounds to nearest,
+# so the control word selects truncation for the store and is then restored.
+fn ld_to_int(u: @&Unit, dst: i64)
+    t(u, "\tfldt (%rax)\n")
+    let cw: i64 = take_spill(u, 8, 8)
+    let alt: i64 = take_spill(u, 8, 8)
+    let slot: i64 = take_spill(u, 8, 8)
+    t(u, "\tfnstcw ")
+    ti(u, cw)
+    t(u, "(%rbp)\n\tmovzwl ")
+    ti(u, cw)
+    t(u, "(%rbp), %eax\n\torb $12, %ah\n\tmovw %ax, ")
+    ti(u, alt)
+    t(u, "(%rbp)\n\tfldcw ")
+    ti(u, alt)
+    t(u, "(%rbp)\n\t")
+    if ty_at(u, dst).size >= 8
+        t(u, "fistpll ")
+    else
+        t(u, "fistpl ")
+    ti(u, slot)
+    t(u, "(%rbp)\n\tfldcw ")
+    ti(u, cw)
+    t(u, "(%rbp)\n\t")
+    if ty_at(u, dst).size >= 8
+        t(u, "movq ")
+    else
+        t(u, "movslq ")
+    ti(u, slot)
+    t(u, "(%rbp), %rax\n")
+    finish_width(u, dst)
+
+fn gen_un(u: @&Unit, n: Node)
+    if n.op == Op.Addr
+        gen_addr(u, n.a)
+        return
+    if n.op == Op.Deref
+        gen_expr(u, n.a)
+        gen_load(u, n.ty)
+        return
+    if n.op == Op.Not
+        gen_expr(u, n.a)
+        force_bool(u, n.a)
+        t(u, "\ttestq %rax, %rax\n\tsete %al\n\tmovzbl %al, %eax\n")
+        return
+    if n.op == Op.Neg and is_real(ty_at(u, n.ty).k)
+        gen_expr(u, n.a)
+        if ty_at(u, n.ty).k == Tk.Float
+            t(u, "\txorps %xmm1, %xmm1\n\tsubss %xmm0, %xmm1\n\tmovss %xmm1, %xmm0\n")
+        else
+            t(u, "\txorpd %xmm1, %xmm1\n\tsubsd %xmm0, %xmm1\n\tmovsd %xmm1, %xmm0\n")
+        return
+    if n.op == Op.Neg or n.op == Op.BitNot
+        gen_expr(u, n.a)
+        if ty_at(u, n.ty).size <= 4 and ty_at(u, n.ty).k != Tk.Pointer
+            if n.op == Op.Neg
+                t(u, "\tnegl %eax\n")
+            else
+                t(u, "\tnotl %eax\n")
+        else
+            if n.op == Op.Neg
+                t(u, "\tnegq %rax\n")
+            else
+                t(u, "\tnotq %rax\n")
+        finish_width(u, n.ty)
+        return
+    if n.op == Op.PreInc or n.op == Op.PostInc or n.op == Op.PreDec or n.op == Op.PostDec
+        gen_inc(u, n)
+        return
+    gen_expr(u, n.a)
+
+fn gen_inc(u: @&Unit, n: Node)
+    let saved: i64 = u.spill
+    let post: bool = n.op == Op.PostInc or n.op == Op.PostDec
+    let dec: bool = n.op == Op.PreDec or n.op == Op.PostDec
+    gen_addr(u, n.a)
+    let aslot: i64 = spill_rax(u)
+    t(u, "\tmovq ")
+    ti(u, aslot)
+    t(u, "(%rbp), %rax\n")
+    gen_load(u, n.ty)
+    let vslot: i64 = spill_rax(u)
+    t(u, "\tmovq ")
+    ti(u, vslot)
+    t(u, "(%rbp), %rax\n")
+    let step: i64 = step_of(u, n.ty)
+    if dec
+        t(u, "\tsubq $")
+    else
+        t(u, "\taddq $")
+    ti(u, step)
+    t(u, ", %rax\n")
+    t(u, "\tmovq %rax, %rcx\n\tmovq ")
+    ti(u, aslot)
+    t(u, "(%rbp), %rax\n")
+    gen_store(u, n.ty)
+    if post
+        t(u, "\tmovq ")
+        ti(u, vslot)
+        t(u, "(%rbp), %rax\n")
+    else
+        t(u, "\tmovq %rcx, %rax\n")
+    u.spill = saved
+
+fn step_of(u: @&Unit, ty: i64) -> i64
+    let row: Ty = ty_at(u, ty)
+    if row.k == Tk.Pointer
+        let sz: i64 = ty_at(u, row.base).size
+        if sz > 0
+            return sz
+    1
+
+fn gen_addr(u: @&Unit, id: i64)
+    if id < 0
+        return
+    let n: Node = u.nodes.get(id)
+    if n.k == Nk.Name
+        gen_addr_sym(u, n.ival)
+        return
+    if n.k == Nk.Un and n.op == Op.Deref
+        gen_expr(u, n.a)
+        return
+    if n.k == Nk.Member
+        gen_addr(u, n.a)
+        if n.ival != 0
+            t(u, "\taddq $")
+            ti(u, n.ival)
+            t(u, ", %rax\n")
+        return
+    if n.k == Nk.Str
+        t(u, "\tleaq .Ls")
+        ti(u, n.ival)
+        t(u, "(%rip), %rax\n")
+        return
+    if n.k == Nk.Un and n.op == Op.Addr
+        gen_addr(u, n.a)
+        return
+    if n.k == Nk.Call
+        let ck: Tk = ty_at(u, n.ty).k
+        if is_aggr(ck) or ck == Tk.LDouble
+            gen_call(u, n)
+            return
+    if n.k == Nk.Float and ty_at(u, n.ty).k == Tk.LDouble
+        gen_ld_literal(u, n)
+        return
+    unit_fail(u, n.line, "not an lvalue")
+
+fn gen_addr_sym(u: @&Unit, sid: i64)
+    if sid < 0
+        t(u, "\txorq %rax, %rax\n")
+        return
+    let s: Sym = u.syms.get(sid)
+    if (s.flags & SF_VLA) != 0
+        t(u, "\tmovq ")
+        ti(u, s.off)
+        t(u, "(%rbp), %rax\n")
+        return
+    if s.sk == Sk.Func and (s.flags & SF_DEFINED) == 0
+        t(u, "\tmovq ")
+        emit_sym(u, DEST_TEXT, sid)
+        t(u, "@GOTPCREL(%rip), %rax\n")
+        return
+    if in_memory(s)
+        t(u, "\tleaq ")
+        emit_sym(u, DEST_TEXT, sid)
+        t(u, "(%rip), %rax\n")
+    else
+        t(u, "\tleaq ")
+        ti(u, s.off)
+        t(u, "(%rbp), %rax\n")
+
+fn gen_load_sym(u: @&Unit, sid: i64)
+    gen_addr_sym(u, sid)
+    if sid < 0
+        return
+    gen_load(u, u.syms.get(sid).ty)
+
+fn gen_load(u: @&Unit, ty: i64)
+    let row: Ty = ty_at(u, ty)
+    if row.k == Tk.BitInt or row.k == Tk.UBitInt
+        load_bitint(u, row)
+        return
+    if row.k == Tk.Array or row.k == Tk.Func or row.k == Tk.Struct or row.k == Tk.Union
+        return
+    if row.k == Tk.Float
+        t(u, "\tmovss (%rax), %xmm0\n")
+        return
+    if row.k == Tk.Double
+        t(u, "\tmovsd (%rax), %xmm0\n")
+        return
+    if row.k == Tk.Pointer or row.size >= 8
+        t(u, "\tmovq (%rax), %rax\n")
+        return
+    if row.size == 4
+        if is_signed(row.k)
+            t(u, "\tmovslq (%rax), %rax\n")
+        else
+            t(u, "\tmovl (%rax), %eax\n")
+        return
+    if row.size == 2
+        if is_signed(row.k)
+            t(u, "\tmovswq (%rax), %rax\n")
+        else
+            t(u, "\tmovzwl (%rax), %eax\n")
+        return
+    if is_signed(row.k)
+        t(u, "\tmovsbq (%rax), %rax\n")
+    else
+        t(u, "\tmovzbl (%rax), %eax\n")
+
+fn gen_store(u: @&Unit, ty: i64)
+    let row: Ty = ty_at(u, ty)
+    if row.k == Tk.BitInt or row.k == Tk.UBitInt
+        mask_rcx(u, row.count)
+    if row.k == Tk.Float
+        t(u, "\tmovss %xmm0, (%rax)\n")
+        return
+    if row.k == Tk.Double
+        t(u, "\tmovsd %xmm0, (%rax)\n")
+        return
+    if row.k == Tk.Pointer or row.size >= 8
+        t(u, "\tmovq %rcx, (%rax)\n")
+    else if row.size == 4
+        t(u, "\tmovl %ecx, (%rax)\n")
+    else if row.size == 2
+        t(u, "\tmovw %cx, (%rax)\n")
+    else
+        t(u, "\tmovb %cl, (%rax)\n")
+
+fn finish_width(u: @&Unit, ty: i64)
+    let row: Ty = ty_at(u, ty)
+    if row.k == Tk.BitInt
+        sign_bitint(u, row.count)
+        return
+    if row.k == Tk.UBitInt
+        mask_rax(u, row.count)
+        return
+    if row.k == Tk.Float or row.k == Tk.Double
+        return
+    if row.k == Tk.Pointer or row.size >= 8 or row.size <= 0
+        return
+    if row.size == 4
+        if is_signed(row.k)
+            t(u, "\tmovslq %eax, %rax\n")
+        else
+            t(u, "\tmovl %eax, %eax\n")
+        return
+    if row.size == 2
+        if is_signed(row.k)
+            t(u, "\tmovswq %ax, %rax\n")
+        else
+            t(u, "\tmovzwl %ax, %eax\n")
+        return
+    if is_signed(row.k)
+        t(u, "\tmovsbq %al, %rax\n")
+    else
+        t(u, "\tmovzbl %al, %eax\n")
+
+# Load a _BitInt through %rax, then keep only its width.
+fn load_bitint(u: @&Unit, row: Ty)
+    if row.size >= 8
+        t(u, "\tmovq (%rax), %rax\n")
+    else if row.size == 4
+        t(u, "\tmovl (%rax), %eax\n")
+    else if row.size == 2
+        t(u, "\tmovzwl (%rax), %eax\n")
+    else
+        t(u, "\tmovzbl (%rax), %eax\n")
+    if row.k == Tk.BitInt
+        sign_bitint(u, row.count)
+    else
+        mask_rax(u, row.count)
+
+fn sign_bitint(u: @&Unit, width: i64)
+    if width >= 64 or width <= 0
+        return
+    let sh: i64 = 64 - width
+    t(u, "\tshlq $")
+    ti(u, sh)
+    t(u, ", %rax\n\tsarq $")
+    ti(u, sh)
+    t(u, ", %rax\n")
+
+fn mask_rax(u: @&Unit, width: i64)
+    if width >= 64 or width <= 0
+        return
+    t(u, "\tandq $")
+    ti(u, bit_mask(width))
+    t(u, ", %rax\n")
+
+fn mask_rcx(u: @&Unit, width: i64)
+    if width >= 64 or width <= 0
+        return
+    t(u, "\tandq $")
+    ti(u, bit_mask(width))
+    t(u, ", %rcx\n")
+
+# The low `width` bits set. Callers pass 1 to 63. `*%` so 2^63 can pass
+# through the sign bit on the way to the mask.
+fn bit_mask(width: i64) -> i64
+    if width <= 0
+        return 0
+    var pow: i64 = 1
+    var left: i64 = width
+    while left > 0
+        pow = pow *% 2
+        left -= 1
+    pow - 1
+
+fn spill_rax(u: @&Unit) -> i64
+    u.spill += 8
+    if u.spill > SPILL_BYTES
+        unit_fail(u, u.line, "expression too complex")
+    let off: i64 = -u.spill
+    t(u, "\tmovq %rax, ")
+    ti(u, off)
+    t(u, "(%rbp)\n")
+    off
+
+# Save the value gen_expr left in %rax or %xmm0. The slot is 8 bytes either way.
+fn spill_result(u: @&Unit, ty: i64) -> i64
+    u.spill += 8
+    if u.spill > SPILL_BYTES
+        unit_fail(u, u.line, "expression too complex")
+    let off: i64 = -u.spill
+    let k: Tk = ty_at(u, ty).k
+    if k == Tk.Float
+        t(u, "\tmovss %xmm0, ")
+    else if k == Tk.Double
+        t(u, "\tmovsd %xmm0, ")
+    else
+        t(u, "\tmovq %rax, ")
+    ti(u, off)
+    t(u, "(%rbp)\n")
+    off
+
+# Put a spilled value back where gen_store reads it: %xmm0 or %rcx.
+fn reload_store(u: @&Unit, ty: i64, off: i64)
+    let k: Tk = ty_at(u, ty).k
+    if k == Tk.Float
+        t(u, "\tmovss ")
+        ti(u, off)
+        t(u, "(%rbp), %xmm0\n")
+        return
+    if k == Tk.Double
+        t(u, "\tmovsd ")
+        ti(u, off)
+        t(u, "(%rbp), %xmm0\n")
+        return
+    t(u, "\tmovq ")
+    ti(u, off)
+    t(u, "(%rbp), %rcx\n")
+
+fn gen_cast(u: @&Unit, n: Node)
+    gen_expr(u, n.a)
+    gen_convert(u, value_ty(u, n.a), n.ty)
+
+fn gen_convert(u: @&Unit, src: i64, dst: i64)
+    if src == dst
+        return
+    let sk: Tk = ty_at(u, src).k
+    let dk: Tk = ty_at(u, dst).k
+    if is_complex(sk)
+        let part: i64 = real_type(u, src)
+        let pk: Tk = ty_at(u, part).k
+        if pk == Tk.Float
+            t(u, "\tmovss (%rax), %xmm0\n")
+        else if pk == Tk.Double
+            t(u, "\tmovsd (%rax), %xmm0\n")
+        else
+            unit_fail(u, u.line, "long double complex")
+            return
+        gen_convert(u, part, dst)
+        return
+    if sk == Tk.LDouble
+        if is_integer(dk)
+            ld_to_int(u, dst)
+        else
+            unit_fail(u, u.line, "long double conversion")
+        return
+    if is_complex(dk)
+        unit_fail(u, u.line, "complex conversion")
+        return
+    if is_real(sk) and is_real(dk)
+        if sk == Tk.Float and dk == Tk.Double
+            t(u, "\tcvtss2sd %xmm0, %xmm0\n")
+        else if sk == Tk.Double and dk == Tk.Float
+            t(u, "\tcvtsd2ss %xmm0, %xmm0\n")
+        return
+    if is_real(sk)
+        if sk == Tk.Float
+            t(u, "\tcvttss2siq %xmm0, %rax\n")
+        else
+            t(u, "\tcvttsd2siq %xmm0, %rax\n")
+        finish_width(u, dst)
+        return
+    if is_real(dk)
+        if dk == Tk.Float
+            t(u, "\tcvtsi2ssq %rax, %xmm0\n")
+        else
+            t(u, "\tcvtsi2sdq %rax, %xmm0\n")
+        return
+    finish_width(u, dst)
+
+# A float compared with zero leaves 0 or 1 in %eax. Integers are already there.
+fn force_bool(u: @&Unit, expr: i64)
+    let k: Tk = ty_at(u, value_ty(u, expr)).k
+    if is_complex(k)
+        unit_fail(u, u.line, "complex condition")
+        return
+    if k == Tk.Float
+        t(u, "\txorps %xmm1, %xmm1\n\tucomiss %xmm1, %xmm0\n\tsetne %al\n\tmovzbl %al, %eax\n")
+        return
+    if k == Tk.Double
+        t(u, "\txorpd %xmm1, %xmm1\n\tucomisd %xmm1, %xmm0\n\tsetne %al\n\tmovzbl %al, %eax\n")
+
+struct HexMag
+    mag: i64
+    power: i64
+    sticky: bool
+
+struct Kept
+    mag: i64
+    kept: i64
+    dropped: i64
+    sticky: bool
+
+fn keep_digit(row: Kept, d: i64) -> Kept
+    if d == 0 and row.kept == 0
+        return row
+    if row.kept < 15
+        let grown: i64 = row.mag * 16 + d
+        let next: i64 = row.kept + 1
+        return Kept { mag: grown, kept: next, dropped: row.dropped, sticky: row.sticky }
+    var sticky: bool = row.sticky
+    if d != 0
+        sticky = true
+    Kept { mag: row.mag, kept: row.kept, dropped: row.dropped + 1, sticky: sticky }
+
+# The signed binary exponent after `p` or `P`. Zero when the marker is absent.
+fn hex_binary_exp(spell: StrView, at: i64) -> i64
+    if at >= spell.len
+        return 0
+    let mark: u8 = spell.get(at)
+    if mark != 'p' and mark != 'P'
+        return 0
+    var i: i64 = at + 1
+    var neg: bool = false
+    if i < spell.len and spell.get(i) == '+'
+        i += 1
+    else if i < spell.len and spell.get(i) == '-'
+        neg = true
+        i += 1
+    var exp: i64 = 0
+    while i < spell.len
+        let e: u8 = spell.get(i)
+        if e == '\''
+            i += 1
+        else if e < '0' or e > '9'
+            break
+        else
+            if exp < 100000
+                exp = exp * 10 + (e - '0') as i64
+            i += 1
+    if neg
+        return 0 - exp
+    exp
+
+fn hex_digit(b: u8) -> bool
+    (b >= '0' and b <= '9') or (b >= 'a' and b <= 'f') or (b >= 'A' and b <= 'F')
+
+fn hex_digit_val(b: u8) -> i64
+    if b >= '0' and b <= '9'
+        return (b - '0') as i64
+    if b >= 'a' and b <= 'f'
+        return (b - 'a') as i64 + 10
+    (b - 'A') as i64 + 10
+
+fn bit_len(n: i64) -> i64
+    var left: i64 = n
+    var width: i64 = 0
+    while left > 0
+        width += 1
+        left = left / 2
+    width
+
+# The integer significand of a hexadecimal float, and the binary power of its
+# least significant bit. At most 15 digits are kept; anything past that is sticky.
+fn parse_hex_mag(spell: StrView) -> HexMag
+    var i: i64 = 0
+    if spell.len >= 2 and spell.get(0) == '0' and (spell.get(1) == 'x' or spell.get(1) == 'X')
+        i = 2
+    var row: Kept = Kept { mag: 0, kept: 0, dropped: 0, sticky: false }
+    var frac: i64 = 0
+    var in_frac: bool = false
+    while i < spell.len
+        let b: u8 = spell.get(i)
+        if b == '\''
+            i += 1
+        else if b == '.'
+            in_frac = true
+            i += 1
+        else if b == 'p' or b == 'P'
+            break
+        else if not hex_digit(b)
+            break
+        else
+            row = keep_digit(row, hex_digit_val(b))
+            if in_frac
+                frac += 1
+            i += 1
+    let exp: i64 = hex_binary_exp(spell, i)
+    let power: i64 = exp - 4 * frac + 4 * row.dropped
+    HexMag { mag: row.mag, power: power, sticky: row.sticky }
+
+# IEEE-754 bits of `mag * 2^power`. `mant_bits` is 52 for double and 23 for float.
+fn pack_ieee(mag: i64, power: i64, sticky: bool, mant_bits: i64, exp_bits: i64) -> i64
+    if mag == 0
+        return 0
+    let width: i64 = bit_len(mag)
+    let bias: i64 = (1 << (exp_bits - 1)) - 1
+    var unbiased: i64 = power + width - 1
+    let shift: i64 = width - (mant_bits + 1)
+    var mant: i64 = 0
+    if shift > 0
+        let rest: i64 = mag & ((1 << shift) - 1)
+        let half: i64 = 1 << (shift - 1)
+        mant = mag >> shift
+        if rest > half or (rest == half and (sticky or (mant & 1) == 1))
+            mant += 1
+    else
+        mant = mag << (0 - shift)
+    let carry: i64 = 1 << (mant_bits + 1)
+    if mant >= carry
+        mant = mant / 2
+        unbiased += 1
+    if unbiased > bias
+        return ((1 << exp_bits) - 1) << mant_bits
+    let min_exp: i64 = 1 - bias
+    if unbiased >= min_exp
+        let frac: i64 = mant & ((1 << mant_bits) - 1)
+        return ((unbiased + bias) << mant_bits) | frac
+    let down: i64 = min_exp - unbiased
+    if down > mant_bits + 1
+        return 0
+    let lost: i64 = mant & ((1 << down) - 1)
+    var sub: i64 = mant >> down
+    let tie: i64 = 1 << (down - 1)
+    if lost > tie or (lost == tie and (sub & 1) == 1)
+        sub += 1
+    if sub >= (1 << mant_bits)
+        return 1 << mant_bits
+    sub
+
+fn hex_float_bits(spell: StrView, mant_bits: i64, exp_bits: i64) -> i64
+    let parsed: HexMag = parse_hex_mag(spell)
+    pack_ieee(parsed.mag, parsed.power, parsed.sticky, mant_bits, exp_bits)
+
+fn hex_spell(spell: StrView) -> bool
+    spell.len >= 2 and spell.get(0) == '0' and (spell.get(1) == 'x' or spell.get(1) == 'X')
+
+# The literal spelling gas accepts: a C suffix is not part of the number.
+fn fp_spell_len(bytes: StrView) -> i64
+    var n: i64 = bytes.len
+    if n > 1
+        let last: u8 = bytes.get(n - 1)
+        if last == 'f' or last == 'F' or last == 'l' or last == 'L'
+            n -= 1
+    n
+
+fn gen_float(u: @&Unit, n: Node)
+    let id: i64 = new_label(u)
+    let bytes: StrView = str_bytes(u, n.ival)
+    let spell: StrView = bytes.take(fp_spell_len(bytes))
+    let k: Tk = ty_at(u, n.ty).k
+    put(u, DEST_RO, ".Lfc")
+    put_i(u, DEST_RO, id)
+    put(u, DEST_RO, ":\n")
+    # gas rejects a hexadecimal floating constant, so the payload is the IEEE bits.
+    if hex_spell(spell)
+        let wide: bool = k != Tk.Float
+        var mant_bits: i64 = 23
+        var exp_bits: i64 = 8
+        if wide
+            mant_bits = 52
+            exp_bits = 11
+        let bits: i64 = hex_float_bits(spell, mant_bits, exp_bits)
+        if wide
+            put(u, DEST_RO, ".quad ")
+        else
+            put(u, DEST_RO, ".long ")
+        put_i(u, DEST_RO, bits)
+    else
+        if k == Tk.Float
+            put(u, DEST_RO, ".float ")
+        else
+            put(u, DEST_RO, ".double ")
+        put(u, DEST_RO, spell)
+    put(u, DEST_RO, "\n")
+    if k == Tk.Float
+        t(u, "\tmovss .Lfc")
+    else
+        t(u, "\tmovsd .Lfc")
+    ti(u, id)
+    t(u, "(%rip), %xmm0\n")
+
+fn gen_bin(u: @&Unit, n: Node)
+    if n.op == Op.LogAnd
+        gen_and(u, n)
+        return
+    if n.op == Op.LogOr
+        gen_or(u, n)
+        return
+    if n.op == Op.Assign or is_asg(n.op)
+        gen_assign(u, n)
+        return
+    if n.op == Op.Eq or n.op == Op.Ne or n.op == Op.Lt or n.op == Op.Gt or n.op == Op.Le or n.op == Op.Ge
+        gen_cmp(u, n)
+        return
+    let lt: i64 = value_ty(u, n.a)
+    let rt: i64 = value_ty(u, n.b)
+    let lp: bool = ty_at(u, lt).k == Tk.Pointer
+    let rp: bool = ty_at(u, rt).k == Tk.Pointer
+    if n.op == Op.Add and (lp or rp)
+        gen_ptr_add(u, n, lp)
+        return
+    if n.op == Op.Sub and lp and rp
+        gen_ptr_diff(u, n)
+        return
+    if n.op == Op.Sub and lp
+        gen_ptr_add(u, n, true)
+        return
+    gen_scalar(u, n)
+
+fn is_asg(op: Op) -> bool
+    op == Op.AddAsg or op == Op.SubAsg or op == Op.MulAsg or op == Op.DivAsg or op == Op.ModAsg or op == Op.AndAsg or op == Op.OrAsg or op == Op.XorAsg or op == Op.ShlAsg or op == Op.ShrAsg
+
+fn gen_and(u: @&Unit, n: Node)
+    let no: i64 = new_label(u)
+    let end: i64 = new_label(u)
+    gen_expr(u, n.a)
+    force_bool(u, n.a)
+    t(u, "\ttestq %rax, %rax\n\tjz .L")
+    ti(u, no)
+    t(u, "\n")
+    gen_expr(u, n.b)
+    force_bool(u, n.b)
+    t(u, "\ttestq %rax, %rax\n\tjz .L")
+    ti(u, no)
+    t(u, "\n\tmovl $1, %eax\n")
+    jmp(u, end)
+    lab(u, no)
+    t(u, "\txorl %eax, %eax\n")
+    lab(u, end)
+
+fn gen_or(u: @&Unit, n: Node)
+    let yes: i64 = new_label(u)
+    let end: i64 = new_label(u)
+    gen_expr(u, n.a)
+    force_bool(u, n.a)
+    t(u, "\ttestq %rax, %rax\n\tjnz .L")
+    ti(u, yes)
+    t(u, "\n")
+    gen_expr(u, n.b)
+    force_bool(u, n.b)
+    t(u, "\ttestq %rax, %rax\n\tjnz .L")
+    ti(u, yes)
+    t(u, "\n\txorl %eax, %eax\n")
+    jmp(u, end)
+    lab(u, yes)
+    t(u, "\tmovl $1, %eax\n")
+    lab(u, end)
+
+fn gen_cmp(u: @&Unit, n: Node)
+    if is_complex(ty_at(u, value_ty(u, n.a)).k) or is_complex(ty_at(u, value_ty(u, n.b)).k)
+        unit_fail(u, n.line, "complex compare")
+        return
+    if is_real(ty_at(u, value_ty(u, n.a)).k)
+        gen_fp_cmp(u, n)
+        return
+    let saved: i64 = u.spill
+    gen_expr(u, n.a)
+    let off: i64 = spill_rax(u)
+    gen_expr(u, n.b)
+    t(u, "\tmovq %rax, %rcx\n\tmovq ")
+    ti(u, off)
+    t(u, "(%rbp), %rax\n\tcmpq %rcx, %rax\n\t")
+    t(u, setcc(n.op, cmp_signed(u, n.a, n.b)))
+    t(u, " %al\n\tmovzbl %al, %eax\n")
+    u.spill = saved
+
+fn gen_fp_cmp(u: @&Unit, n: Node)
+    let saved: i64 = u.spill
+    let ty: i64 = value_ty(u, n.a)
+    let k: Tk = ty_at(u, ty).k
+    gen_expr(u, n.a)
+    let off: i64 = spill_result(u, ty)
+    gen_expr(u, n.b)
+    if k == Tk.Float
+        t(u, "\tmovss ")
+        ti(u, off)
+        t(u, "(%rbp), %xmm1\n\tucomiss %xmm0, %xmm1\n\t")
+    else
+        t(u, "\tmovsd ")
+        ti(u, off)
+        t(u, "(%rbp), %xmm1\n\tucomisd %xmm0, %xmm1\n\t")
+    t(u, setcc(n.op, false))
+    t(u, " %al\n\tmovzbl %al, %eax\n")
+    u.spill = saved
+
+fn cmp_signed(u: @&Unit, a: i64, b: i64) -> bool
+    let lt: i64 = value_ty(u, a)
+    let rt: i64 = value_ty(u, b)
+    if ty_at(u, lt).k == Tk.Pointer or ty_at(u, rt).k == Tk.Pointer
+        return false
+    is_signed(ty_at(u, usual(u, lt, rt)).k)
+
+fn setcc(op: Op, signed: bool) -> StrView
+    if op == Op.Eq
+        return "sete"
+    if op == Op.Ne
+        return "setne"
+    if op == Op.Lt
+        if signed
+            return "setl"
+        return "setb"
+    if op == Op.Gt
+        if signed
+            return "setg"
+        return "seta"
+    if op == Op.Le
+        if signed
+            return "setle"
+        return "setbe"
+    if signed
+        return "setge"
+    "setae"
+
+fn gen_ptr_add(u: @&Unit, n: Node, left_ptr: bool)
+    var ptr_n: i64 = n.a
+    var int_n: i64 = n.b
+    if not left_ptr
+        ptr_n = n.b
+        int_n = n.a
+    let elem: i64 = elem_size(u, value_ty(u, ptr_n))
+    let saved: i64 = u.spill
+    gen_expr(u, ptr_n)
+    let off: i64 = spill_rax(u)
+    gen_expr(u, int_n)
+    scale_rax(u, elem)
+    t(u, "\tmovq %rax, %rcx\n\tmovq ")
+    ti(u, off)
+    t(u, "(%rbp), %rax\n")
+    if n.op == Op.Sub
+        t(u, "\tsubq %rcx, %rax\n")
+    else
+        t(u, "\taddq %rcx, %rax\n")
+    u.spill = saved
+
+fn gen_ptr_diff(u: @&Unit, n: Node)
+    let elem: i64 = elem_size(u, value_ty(u, n.a))
+    let saved: i64 = u.spill
+    gen_expr(u, n.a)
+    let off: i64 = spill_rax(u)
+    gen_expr(u, n.b)
+    t(u, "\tmovq %rax, %rcx\n\tmovq ")
+    ti(u, off)
+    t(u, "(%rbp), %rax\n\tsubq %rcx, %rax\n")
+    if elem > 1
+        t(u, "\tmovq $")
+        ti(u, elem)
+        t(u, ", %rcx\n\tcqto\n\tidivq %rcx\n")
+    u.spill = saved
+
+fn elem_size(u: @&Unit, ptr_ty: i64) -> i64
+    let sz: i64 = ty_at(u, ty_at(u, ptr_ty).base).size
+    if sz > 0
+        return sz
+    1
+
+fn scale_rax(u: @&Unit, elem: i64)
+    if elem <= 1
+        return
+    if elem == 2
+        t(u, "\tshlq $1, %rax\n")
+        return
+    if elem == 4
+        t(u, "\tshlq $2, %rax\n")
+        return
+    if elem == 8
+        t(u, "\tshlq $3, %rax\n")
+        return
+    t(u, "\timulq $")
+    ti(u, elem)
+    t(u, ", %rax\n")
+
+fn gen_scalar(u: @&Unit, n: Node)
+    let arith: bool = n.op == Op.Add or n.op == Op.Sub or n.op == Op.Mul or n.op == Op.Div
+    if arith and is_real(ty_at(u, n.ty).k)
+        gen_fp_arith(u, n)
+        return
+    let saved: i64 = u.spill
+    gen_expr(u, n.a)
+    let off: i64 = spill_rax(u)
+    gen_expr(u, n.b)
+    t(u, "\tmovq %rax, %rcx\n\tmovq ")
+    ti(u, off)
+    t(u, "(%rbp), %rax\n")
+    emit_op(u, n.op, n.ty)
+    finish_width(u, n.ty)
+    u.spill = saved
+
+fn gen_fp_arith(u: @&Unit, n: Node)
+    let saved: i64 = u.spill
+    gen_expr(u, n.a)
+    let off: i64 = spill_result(u, n.ty)
+    gen_expr(u, n.b)
+    let k: Tk = ty_at(u, n.ty).k
+    if k == Tk.Float
+        t(u, "\tmovss ")
+    else
+        t(u, "\tmovsd ")
+    ti(u, off)
+    t(u, "(%rbp), %xmm1\n\t")
+    if n.op == Op.Sub
+        t(u, "sub")
+    else if n.op == Op.Mul
+        t(u, "mul")
+    else if n.op == Op.Div
+        t(u, "div")
+    else
+        t(u, "add")
+    if k == Tk.Float
+        t(u, "ss %xmm0, %xmm1\n\tmovss %xmm1, %xmm0\n")
+    else
+        t(u, "sd %xmm0, %xmm1\n\tmovsd %xmm1, %xmm0\n")
+    u.spill = saved
+
+fn emit_op(u: @&Unit, op: Op, ty: i64)
+    let wide: bool = ty_at(u, ty).size >= 8 or ty_at(u, ty).k == Tk.Pointer
+    let sg: bool = is_signed(ty_at(u, ty).k) or ty_at(u, ty).k == Tk.Pointer
+    if op == Op.Add
+        if wide
+            t(u, "\taddq %rcx, %rax\n")
+        else
+            t(u, "\taddl %ecx, %eax\n")
+        return
+    if op == Op.Sub
+        if wide
+            t(u, "\tsubq %rcx, %rax\n")
+        else
+            t(u, "\tsubl %ecx, %eax\n")
+        return
+    if op == Op.Mul
+        if wide
+            t(u, "\timulq %rcx, %rax\n")
+        else
+            t(u, "\timull %ecx, %eax\n")
+        return
+    if op == Op.BitAnd
+        if wide
+            t(u, "\tandq %rcx, %rax\n")
+        else
+            t(u, "\tandl %ecx, %eax\n")
+        return
+    if op == Op.BitOr
+        if wide
+            t(u, "\torq %rcx, %rax\n")
+        else
+            t(u, "\torl %ecx, %eax\n")
+        return
+    if op == Op.BitXor
+        if wide
+            t(u, "\txorq %rcx, %rax\n")
+        else
+            t(u, "\txorl %ecx, %eax\n")
+        return
+    if op == Op.Shl
+        if wide
+            t(u, "\tshlq %cl, %rax\n")
+        else
+            t(u, "\tshll %cl, %eax\n")
+        return
+    if op == Op.Shr
+        if wide
+            if sg
+                t(u, "\tsarq %cl, %rax\n")
+            else
+                t(u, "\tshrq %cl, %rax\n")
+        else
+            if sg
+                t(u, "\tsarl %cl, %eax\n")
+            else
+                t(u, "\tshrl %cl, %eax\n")
+        return
+    if op == Op.Div or op == Op.Mod
+        if wide
+            if sg
+                t(u, "\tcqto\n\tidivq %rcx\n")
+            else
+                t(u, "\txorq %rdx, %rdx\n\tdivq %rcx\n")
+        else
+            if sg
+                t(u, "\tcltd\n\tidivl %ecx\n")
+            else
+                t(u, "\txorl %edx, %edx\n\tdivl %ecx\n")
+        if op == Op.Mod
+            if wide
+                t(u, "\tmovq %rdx, %rax\n")
+            else
+                t(u, "\tmovl %edx, %eax\n")
+        return
+
+fn gen_assign(u: @&Unit, n: Node)
+    if n.op != Op.Assign
+        gen_compound(u, n)
+        return
+    let saved: i64 = u.spill
+    let ty: i64 = node_ty(u, n.a)
+    let kind: Tk = ty_at(u, ty).k
+    if kind == Tk.Struct or kind == Tk.Union
+        gen_expr(u, n.b)
+        let src: i64 = spill_rax(u)
+        gen_addr(u, n.a)
+        t(u, "\tmovq %rax, %rdi\n\tmovq ")
+        ti(u, src)
+        t(u, "(%rbp), %rsi\n\tmovq $")
+        ti(u, ty_at(u, ty).size)
+        t(u, ", %rcx\n\trep movsb\n\tmovq %rdi, %rax\n")
+        u.spill = saved
+        return
+    gen_expr(u, n.b)
+    let vslot: i64 = spill_result(u, ty)
+    gen_addr(u, n.a)
+    reload_store(u, ty, vslot)
+    gen_store(u, ty)
+    if not is_real(kind)
+        t(u, "\tmovq %rcx, %rax\n")
+    u.spill = saved
+
+fn gen_compound(u: @&Unit, n: Node)
+    let ty: i64 = node_ty(u, n.a)
+    let rty: i64 = value_ty(u, n.b)
+    if is_real(ty_at(u, ty).k) or is_real(ty_at(u, rty).k)
+        gen_compound_real(u, n, ty, rty)
+        return
+    let saved: i64 = u.spill
+    gen_addr(u, n.a)
+    let aslot: i64 = spill_rax(u)
+    t(u, "\tmovq ")
+    ti(u, aslot)
+    t(u, "(%rbp), %rax\n")
+    gen_load(u, ty)
+    let vslot: i64 = spill_rax(u)
+    gen_expr(u, n.b)
+    if ty_at(u, ty).k == Tk.Pointer and (n.op == Op.AddAsg or n.op == Op.SubAsg)
+        scale_rax(u, elem_size(u, ty))
+    t(u, "\tmovq %rax, %rcx\n\tmovq ")
+    ti(u, vslot)
+    t(u, "(%rbp), %rax\n")
+    emit_op(u, asg_op(n.op), ty)
+    t(u, "\tmovq %rax, %rcx\n\tmovq ")
+    ti(u, aslot)
+    t(u, "(%rbp), %rax\n")
+    gen_store(u, ty)
+    t(u, "\tmovq %rcx, %rax\n")
+    u.spill = saved
+
+fn gen_compound_real(u: @&Unit, n: Node, ty: i64, rty: i64)
+    let saved: i64 = u.spill
+    let ut: i64 = usual(u, ty, rty)
+    let uk: Tk = ty_at(u, ut).k
+    gen_addr(u, n.a)
+    let aslot: i64 = spill_rax(u)
+    t(u, "\tmovq ")
+    ti(u, aslot)
+    t(u, "(%rbp), %rax\n")
+    gen_load(u, ty)
+    gen_convert(u, ty, ut)
+    let vslot: i64 = spill_result(u, ut)
+    gen_expr(u, n.b)
+    gen_convert(u, rty, ut)
+    if uk == Tk.Float
+        t(u, "\tmovss ")
+    else
+        t(u, "\tmovsd ")
+    ti(u, vslot)
+    t(u, "(%rbp), %xmm1\n\t")
+    let op: Op = asg_op(n.op)
+    if op == Op.Sub
+        t(u, "sub")
+    else if op == Op.Mul
+        t(u, "mul")
+    else if op == Op.Div
+        t(u, "div")
+    else
+        t(u, "add")
+    if uk == Tk.Float
+        t(u, "ss %xmm0, %xmm1\n\tmovss %xmm1, %xmm0\n")
+    else
+        t(u, "sd %xmm0, %xmm1\n\tmovsd %xmm1, %xmm0\n")
+    gen_convert(u, ut, ty)
+    t(u, "\tmovq ")
+    ti(u, aslot)
+    t(u, "(%rbp), %rax\n")
+    gen_store(u, ty)
+    u.spill = saved
+
+fn asg_op(op: Op) -> Op
+    if op == Op.AddAsg
+        return Op.Add
+    if op == Op.SubAsg
+        return Op.Sub
+    if op == Op.MulAsg
+        return Op.Mul
+    if op == Op.DivAsg
+        return Op.Div
+    if op == Op.ModAsg
+        return Op.Mod
+    if op == Op.AndAsg
+        return Op.BitAnd
+    if op == Op.OrAsg
+        return Op.BitOr
+    if op == Op.XorAsg
+        return Op.BitXor
+    if op == Op.ShlAsg
+        return Op.Shl
+    if op == Op.ShrAsg
+        return Op.Shr
+    Op.Add
+
+fn gen_cond(u: @&Unit, n: Node)
+    let no: i64 = new_label(u)
+    let end: i64 = new_label(u)
+    gen_expr(u, n.a)
+    force_bool(u, n.a)
+    t(u, "\ttestq %rax, %rax\n\tjz .L")
+    ti(u, no)
+    t(u, "\n")
+    gen_expr(u, n.b)
+    jmp(u, end)
+    lab(u, no)
+    gen_expr(u, n.c)
+    lab(u, end)
+
+# A spill slot of `n` bytes, aligned, below the slots already taken.
+fn take_spill(u: @&Unit, n: i64, align: i64) -> i64
+    var need: i64 = n
+    if need < 1
+        need = 1
+    var al: i64 = align
+    if al < 1
+        al = 1
+    var end: i64 = align_to(u.spill + need, al)
+    if end > SPILL_BYTES
+        unit_fail(u, u.line, "expression too complex")
+    u.spill = end
+    -end
+
+fn gen_call(u: @&Unit, n: Node)
+    let saved: i64 = u.spill
+    let retk: Tk = ty_at(u, n.ty).k
+    var ret_slot: i64 = 0
+    var kept: i64 = saved
+    if is_aggr(retk)
+        var rsz: i64 = ty_at(u, n.ty).size
+        var ral: i64 = ty_at(u, n.ty).align
+        if rsz < 1
+            rsz = 1
+        if ral < 1
+            ral = 1
+        ret_slot = take_spill(u, rsz, ral)
+        kept = u.spill
+    var slots: Vec<i64> = vec_new<i64>()
+    var tys: Vec<i64> = vec_new<i64>()
+    var arg: i64 = n.b
+    while arg >= 0
+        gen_expr(u, arg)
+        let at: i64 = node_ty(u, arg)
+        let off: i64 = spill_result(u, at)
+        let wrote: bool = slots.push(off)
+        let wrote_ty: bool = tys.push(at)
+        if not wrote or not wrote_ty
+            u.oom = true
+        arg = u.nodes.get(arg).next
+    let direct: i64 = direct_func(u, n.a)
+    if direct >= 0 and (u.syms.get(direct).flags & SF_DEFINED) == 0
+        if complex_builtin(u, direct, @slots, @tys, saved)
+            return
+    if is_complex(retk)
+        unit_fail(u, n.line, "complex return")
+        return
+    if direct >= 0 and u.syms.get(direct).name.eq("__va_base")
+        t(u, "\tleaq ")
+        ti(u, u.va_off)
+        t(u, "(%rbp), %rax\n")
+        u.spill = saved
+        return
+    if direct >= 0 and u.syms.get(direct).name.eq("__va_arg")
+        let vfix: i64 = move_args(u, @slots, @tys, -1)
+        t(u, "\tmovq (%rdi), %rax\n")
+        t(u, "\tmovq %rsi, %rcx\n")
+        t(u, "\taddq $15, %rcx\n")
+        t(u, "\tandq $-16, %rcx\n")
+        t(u, "\taddq %rax, %rcx\n")
+        t(u, "\tmovq %rcx, (%rdi)\n")
+        if vfix != 0
+            t(u, "\taddq $")
+            ti(u, vfix)
+            t(u, ", %rsp\n")
+        u.spill = saved
+        return
+    var blob_from: i64 = -1
+    if direct >= 0
+        let fs: Sym = u.syms.get(direct)
+        if (fs.flags & SF_DEFINED) != 0 and (ty_at(u, fs.ty).flags & TF_VARIADIC) != 0
+            blob_from = ty_at(u, fs.ty).count
+    var stack_fix: i64 = 0
+    var coff: i64 = 0
+    if direct < 0
+        gen_expr(u, n.a)
+        coff = spill_rax(u)
+    stack_fix = move_args(u, @slots, @tys, blob_from)
+    if direct < 0
+        t(u, "\tmovq ")
+        ti(u, coff)
+        t(u, "(%rbp), %r11\n")
+    if is_aggr(retk)
+        t(u, "\tleaq ")
+        ti(u, ret_slot)
+        t(u, "(%rbp), %r10\n")
+    if direct >= 0 and (u.syms.get(direct).flags & SF_DEFINED) == 0
+        if atomic_builtin(u, direct)
+            if stack_fix != 0
+                t(u, "\taddq $")
+                ti(u, stack_fix)
+                t(u, ", %rsp\n")
+            if not is_real(retk)
+                finish_width(u, n.ty)
+            u.spill = saved
+            return
+    if direct < 0
+        t(u, "\tcall *%r11\n")
+    else
+        t(u, "\tcall ")
+        emit_sym(u, DEST_TEXT, direct)
+        if (u.syms.get(direct).flags & SF_DEFINED) == 0
+            t(u, "@PLT")
+        t(u, "\n")
+    if stack_fix != 0
+        t(u, "\taddq $")
+        ti(u, stack_fix)
+        t(u, ", %rsp\n")
+    if is_aggr(retk)
+        t(u, "\tleaq ")
+        ti(u, ret_slot)
+        t(u, "(%rbp), %rax\n")
+        u.spill = kept
+        return
+    if not is_real(retk)
+        finish_width(u, n.ty)
+    u.spill = saved
+
+fn direct_func(u: @&Unit, id: i64) -> i64
+    if id < 0
+        return -1
+    let n: Node = u.nodes.get(id)
+    if n.k != Nk.Name or n.ival < 0
+        return -1
+    if u.syms.get(n.ival).sk == Sk.Func
+        return n.ival
+    -1
+
+# A locked read-modify-write. Arguments are already in the integer registers.
+fn atomic_builtin(u: @&Unit, direct: i64) -> bool
+    let name: StrView = u.syms.get(direct).name
+    if name.starts_with("__atomic_fetch_add_")
+        emit_locked_add(u, name.ends_with("8"))
+        return true
+    if name.starts_with("__atomic_xchg_")
+        emit_locked_xchg(u, name.ends_with("8"))
+        return true
+    if name.starts_with("__atomic_cas_")
+        emit_locked_cas(u, name.ends_with("8"))
+        return true
+    if name.eq("__atomic_flag_tas")
+        t(u, "\tmovl $1, %eax\n\tlock xchgl %eax, (%rdi)\n")
+        return true
+    if name.eq("__atomic_flag_clr")
+        t(u, "\tmovl $0, (%rdi)\n\tmfence\n")
+        return true
+    if name.eq("__atomic_fence")
+        t(u, "\tmfence\n")
+        return true
+    false
+
+fn emit_locked_add(u: @&Unit, wide: bool)
+    if wide
+        t(u, "\tmovq %rsi, %rax\n\tlock xaddq %rax, (%rdi)\n")
+        return
+    t(u, "\tmovl %esi, %eax\n\tlock xaddl %eax, (%rdi)\n")
+
+fn emit_locked_xchg(u: @&Unit, wide: bool)
+    if wide
+        t(u, "\tmovq %rsi, %rax\n\tlock xchgq %rax, (%rdi)\n")
+        return
+    t(u, "\tmovl %esi, %eax\n\tlock xchgl %eax, (%rdi)\n")
+
+fn emit_locked_cas(u: @&Unit, wide: bool)
+    if wide
+        t(u, "\tmovq (%rsi), %rax\n\tmovq %rdx, %rcx\n")
+        t(u, "\tlock cmpxchgq %rcx, (%rdi)\n\tmovq %rax, (%rsi)\n")
+    else
+        t(u, "\tmovl (%rsi), %eax\n\tmovl %edx, %ecx\n")
+        t(u, "\tlock cmpxchgl %ecx, (%rdi)\n\tmovl %eax, (%rsi)\n")
+    t(u, "\tsete %al\n\tmovzbl %al, %eax\n")
+
+# The imaginary unit leaves its address in %rax and keeps the spill slot.
+# A float or double part accessor leaves that part in %xmm0 and frees the slot.
+# A long double part accessor leaves the address of its 16-byte image.
+fn complex_builtin(u: @&Unit, direct: i64, slots: @Vec<i64>, tys: @Vec<i64>, saved: i64) -> bool
+    let name: StrView = u.syms.get(direct).name
+    if name.eq("__builtin_complex_i")
+        emit_imaginary_unit(u)
+        return true
+    var imag: bool = false
+    var part: i64 = u.ty_double
+    if name.eq("creal")
+        pass
+    else if name.eq("cimag")
+        imag = true
+    else if name.eq("crealf")
+        part = u.ty_float
+    else if name.eq("cimagf")
+        imag = true
+        part = u.ty_float
+    else if name.eq("creall")
+        part = u.ty_ldouble
+    else if name.eq("cimagl")
+        imag = true
+        part = u.ty_ldouble
+    else
+        return false
+    if slots.len < 1 or tys.len < 1
+        unit_fail(u, u.line, "complex part")
+        return true
+    var off: i64 = 0
+    if imag
+        off = half_of(u, tys.get(0))
+    if ty_at(u, part).k == Tk.LDouble
+        let tmp: i64 = take_spill(u, 16, 16)
+        copy_ld_from(u, tmp, slots.get(0), off)
+        lea_temp(u, tmp)
+        return true
+    load_part_at(u, slots.get(0), off, part)
+    u.spill = saved
+    true
+
+fn emit_imaginary_unit(u: @&Unit)
+    let tmp: i64 = take_spill(u, 8, 4)
+    t(u, "\tleaq ")
+    ti(u, tmp)
+    t(u, "(%rbp), %rax\n\tmovl $0, (%rax)\n\tmovl $")
+    ti(u, FLOAT_ONE_BITS)
+    t(u, ", 4(%rax)\n")
+
+# An argument's register or stack class. `which` is the register, or the bytes to copy.
+struct Place
+    cls: i64
+    which: i64
+
+# gen_expr left an address in %rax for these. Scalars left the value.
+fn address_result(k: Tk) -> bool
+    is_aggr(k) or k == Tk.Array or k == Tk.Func or k == Tk.LDouble
+
+fn stack_foot(cls: i64, n: i64) -> i64
+    if cls == CLS_LD or cls == CLS_BLOB or cls == CLS_BVAL
+        return align_to(n, 16)
+    8
+
+fn emit_stack_arg(u: @&Unit, cls: i64, slot: i64, n: i64)
+    if cls == CLS_STK
+        t(u, "\tpushq ")
+        ti(u, slot)
+        t(u, "(%rbp)\n")
+        return
+    if cls == CLS_LD
+        t(u, "\tmovq ")
+        ti(u, slot)
+        t(u, "(%rbp), %rax\n\tpushq 8(%rax)\n\tpushq (%rax)\n")
+        return
+    let pad: i64 = align_to(n, 16)
+    t(u, "\tsubq $")
+    ti(u, pad)
+    t(u, ", %rsp\n")
+    if cls == CLS_BLOB
+        t(u, "\tmovq ")
+    else
+        t(u, "\tleaq ")
+    ti(u, slot)
+    t(u, "(%rbp), %rsi\n\tmovq %rsp, %rdi\n\tmovq $")
+    ti(u, n)
+    t(u, ", %rcx\n\trep movsb\n")
+
+# Integer arguments use %rdi..%r9. Scalar floats use %xmm0..%xmm7 on their own.
+# long double is a 16-byte stack image and is not counted in %eax.
+# A defined variadic callee takes each trailing argument as a 16-byte blob.
+fn move_args(u: @&Unit, slots: @Vec<i64>, tys: @Vec<i64>, blob_from: i64) -> i64
+    var places: Vec<Place> = vec_new<Place>()
+    var gpr: i64 = 0
+    var xmm: i64 = 0
+    var total: i64 = 0
+    var i: i64 = 0
+    while i < slots.len and i < tys.len
+        let row: Ty = ty_at(u, tys.get(i))
+        var place: Place = Place { cls: CLS_STK, which: 8 }
+        if blob_from >= 0 and i >= blob_from
+            var nb: i64 = row.size
+            if nb < 1
+                nb = 1
+            if address_result(row.k)
+                place = Place { cls: CLS_BLOB, which: nb }
+            else
+                place = Place { cls: CLS_BVAL, which: nb }
+            total += stack_foot(place.cls, nb)
+        else if row.k == Tk.LDouble
+            place = Place { cls: CLS_LD, which: 16 }
+            total += 16
+        else if is_real(row.k)
+            if xmm < 8
+                if row.k == Tk.Float
+                    place = Place { cls: CLS_F32, which: xmm }
+                else
+                    place = Place { cls: CLS_F64, which: xmm }
+                xmm += 1
+            else
+                total += 8
+        else if gpr < 6
+            place = Place { cls: CLS_GPR, which: gpr }
+            gpr += 1
+        else
+            total += 8
+        let wrote: bool = places.push(place)
+        if not wrote
+            u.oom = true
+        i += 1
+    var pad: i64 = 0
+    if total % 16 != 0
+        pad = 8
+        t(u, "\tsubq $8, %rsp\n")
+    var j: i64 = places.len - 1
+    while j >= 0
+        let back: Place = places.get(j)
+        if back.cls == CLS_STK or back.cls == CLS_LD or back.cls == CLS_BLOB or back.cls == CLS_BVAL
+            emit_stack_arg(u, back.cls, slots.get(j), back.which)
+        j -= 1
+    var xn: i64 = 0
+    var k: i64 = 0
+    while k < places.len and k < slots.len
+        let at: Place = places.get(k)
+        if at.cls == CLS_GPR
+            t(u, "\tmovq ")
+            ti(u, slots.get(k))
+            t(u, "(%rbp), ")
+            t(u, arg_reg(at.which))
+            t(u, "\n")
+        else if at.cls == CLS_F32 or at.cls == CLS_F64
+            if at.cls == CLS_F32
+                t(u, "\tmovss ")
+            else
+                t(u, "\tmovsd ")
+            ti(u, slots.get(k))
+            t(u, "(%rbp), ")
+            t(u, xmm_reg(at.which))
+            t(u, "\n")
+            xn += 1
+        k += 1
+    t(u, "\tmovl $")
+    ti(u, xn)
+    t(u, ", %eax\n")
+    total + pad
+
+fn gen_vla(u: @&Unit, s: Sym)
+    let expr: i64 = ty_at(u, s.ty).extra
+    var elem: i64 = ty_at(u, ty_at(u, s.ty).base).size
+    if elem < 1
+        elem = 1
+    if expr >= 0
+        gen_expr(u, expr)
+    else
+        t(u, "\tmovq $0, %rax\n")
+    if elem != 1
+        t(u, "\timulq $")
+        ti(u, elem)
+        t(u, ", %rax\n")
+    t(u, "\taddq $15, %rax\n\tandq $-16, %rax\n\tsubq %rax, %rsp\n\tmovq %rsp, ")
+    ti(u, s.off)
+    t(u, "(%rbp)\n")
+
+fn designated(u: @&Unit, init: i64) -> bool
+    if init < 0 or u.nodes.get(init).k != Nk.InitList
+        return false
+    var it: i64 = u.nodes.get(init).a
+    while it >= 0
+        let item: Node = u.nodes.get(it)
+        if item.c == 1 or item.name.len > 0
+            return true
+        it = item.next
+    false
+
+struct InitCur
+    it: i64
+
+fn next_is_brace(u: @&Unit, it: i64) -> bool
+    if it < 0
+        return false
+    let expr: i64 = u.nodes.get(it).a
+    expr >= 0 and u.nodes.get(expr).k == Nk.InitList
+
+# Bytes of a string literal in the section, including the terminating NUL.
+fn string_bytes(u: @&Unit, id: i64) -> i64
+    let bytes: StrView = str_bytes(u, id)
+    let form: i64 = u.strs.get(id).form
+    if form == 0
+        return bytes.len + 1
+    (code_units(bytes, form) + 1) * str_width(form)
+
+# Brace elision: a scalar initializer fills the next scalar of an aggregate.
+# A brace around a subobject is that subobject's initializer, not the parent's.
+fn fill_object(u: @&Unit, ty: i64, cur: @&InitCur)
+    let row: Ty = ty_at(u, ty)
+    # `char x[4] = { "ab" }` copies the characters. It is not a pointer scalar.
+    if row.k == Tk.Array and cur.it >= 0
+        let expr: i64 = u.nodes.get(cur.it).a
+        if expr >= 0 and u.nodes.get(expr).k == Nk.Str
+            let elem: Tk = ty_at(u, row.base).k
+            let sid: i64 = u.nodes.get(expr).ival
+            var narrow: bool = true
+            if sid >= 0 and sid < u.strs.len
+                narrow = u.strs.get(sid).form == 0
+            if narrow and (elem == Tk.Char or elem == Tk.UChar)
+                let item: Node = u.nodes.get(cur.it)
+                cur.it = item.next
+                emit_str_data(u, sid, row.size)
+                return
+    if (row.k == Tk.Array or row.k == Tk.Struct or row.k == Tk.Union) and next_is_brace(u, cur.it)
+        let item: Node = u.nodes.get(cur.it)
+        cur.it = item.next
+        emit_init(u, item.a, ty)
+        return
+    fill_members(u, ty, cur)
+
+fn fill_members(u: @&Unit, ty: i64, cur: @&InitCur)
+    let row: Ty = ty_at(u, ty)
+    if row.k == Tk.Array
+        var j: i64 = 0
+        var n: i64 = row.count
+        if n < 0
+            n = 0
+        while j < n
+            fill_object(u, row.base, cur)
+            j += 1
+        return
+    if row.k == Tk.Struct
+        var cursor: i64 = 0
+        var f: i64 = row.extra
+        while f >= 0
+            let field: Field = u.fields.get(f)
+            if field.off > cursor
+                d(u, ".zero ")
+                di(u, field.off - cursor)
+                d(u, "\n")
+            fill_object(u, field.ty, cur)
+            cursor = field.off + ty_at(u, field.ty).size
+            f = u.fields.get(f).next
+        if row.size > cursor
+            d(u, ".zero ")
+            di(u, row.size - cursor)
+            d(u, "\n")
+        return
+    if row.k == Tk.Union
+        let first: i64 = row.extra
+        var used: i64 = 0
+        if first >= 0
+            let uf: Field = u.fields.get(first)
+            fill_object(u, uf.ty, cur)
+            used = ty_at(u, uf.ty).size
+        if row.size > used
+            d(u, ".zero ")
+            di(u, row.size - used)
+            d(u, "\n")
+        return
+    if cur.it < 0
+        d(u, ".zero ")
+        di(u, row.size)
+        d(u, "\n")
+        return
+    let scalar: Node = u.nodes.get(cur.it)
+    cur.it = scalar.next
+    var expr: i64 = scalar.a
+    if expr >= 0 and u.nodes.get(expr).k == Nk.InitList
+        let inner: i64 = u.nodes.get(expr).a
+        if inner >= 0
+            expr = u.nodes.get(inner).a
+    emit_init(u, expr, ty)
+
+fn emit_init(u: @&Unit, init: i64, ty: i64)
+    let row: Ty = ty_at(u, ty)
+    if init >= 0 and row.k == Tk.Array and u.nodes.get(init).k == Nk.Str
+        emit_str_data(u, u.nodes.get(init).ival, row.size)
+        return
+    if row.k == Tk.Array
+        if init >= 0 and u.nodes.get(init).k == Nk.InitList and not designated(u, init)
+            var cur: InitCur = InitCur { it: u.nodes.get(init).a }
+            fill_members(u, ty, @&cur)
+            return
+        emit_arr_data(u, init, ty)
+        return
+    if row.k == Tk.Struct
+        if init >= 0 and u.nodes.get(init).k == Nk.InitList and not designated(u, init)
+            var cur2: InitCur = InitCur { it: u.nodes.get(init).a }
+            fill_members(u, ty, @&cur2)
+            return
+        emit_struct_data(u, init, ty)
+        return
+    if row.k == Tk.Union
+        emit_union_data(u, init, ty)
+        return
+    let cv: CV = eval_cv(u, init)
+    if not cv.ok
+        unit_fail(u, u.line, "initializer is not constant")
+        d(u, ".zero ")
+        di(u, row.size)
+        d(u, "\n")
+        return
+    emit_cv(u, cv, row)
+
+fn emit_str_data(u: @&Unit, id: i64, size: i64)
+    let bytes: StrView = str_bytes(u, id)
+    if u.strs.get(id).form != 0
+        emit_wide_bytes(u, DEST_DATA, bytes, u.strs.get(id).form)
+        return
+    var i: i64 = 0
+    var used: i64 = 0
+    while i < bytes.len and used < size
+        d(u, ".byte ")
+        di(u, bytes.get(i) as i64)
+        d(u, "\n")
+        i += 1
+        used += 1
+    if used < size
+        d(u, ".byte 0\n")
+        used += 1
+    if size > used
+        d(u, ".zero ")
+        di(u, size - used)
+        d(u, "\n")
+
+fn emit_arr_data(u: @&Unit, init: i64, ty: i64)
+    let row: Ty = ty_at(u, ty)
+    let es: i64 = ty_at(u, row.base).size
+    var count: i64 = row.count
+    if count < 0
+        count = 0
+    var items: Vec<i64> = vec_new<i64>()
+    var i: i64 = 0
+    while i < count
+        let wrote: bool = items.push(-1)
+        if not wrote
+            u.oom = true
+        i += 1
+    if init >= 0 and u.nodes.get(init).k == Nk.InitList
+        var pos: i64 = 0
+        var it: i64 = u.nodes.get(init).a
+        while it >= 0
+            let item: Node = u.nodes.get(it)
+            var slot: i64 = pos
+            if item.c == 1
+                slot = item.ival
+                pos = item.ival + 1
+            else
+                pos += 1
+            if slot >= 0 and slot < items.len
+                items.set(slot, item.a)
+            it = item.next
+    var j: i64 = 0
+    while j < items.len
+        let ini: i64 = items.get(j)
+        if ini >= 0
+            emit_init(u, ini, row.base)
+        else
+            d(u, ".zero ")
+            di(u, es)
+            d(u, "\n")
+        j += 1
+
+fn emit_struct_data(u: @&Unit, init: i64, ty: i64)
+    let row: Ty = ty_at(u, ty)
+    var fins: Vec<i64> = vec_new<i64>()
+    var fids: Vec<i64> = vec_new<i64>()
+    var f: i64 = row.extra
+    while f >= 0
+        let w1: bool = fids.push(f)
+        let w2: bool = fins.push(-1)
+        if not w1 or not w2
+            u.oom = true
+        f = u.fields.get(f).next
+    if init >= 0 and u.nodes.get(init).k == Nk.InitList
+        var pos: i64 = 0
+        var it: i64 = u.nodes.get(init).a
+        while it >= 0
+            let item: Node = u.nodes.get(it)
+            var slot: i64 = pos
+            if item.name.len > 0
+                slot = field_index(u, ty, item.name)
+                pos = slot + 1
+            else
+                pos += 1
+            if slot >= 0 and slot < fins.len
+                fins.set(slot, item.a)
+            it = item.next
+    var cursor: i64 = 0
+    var i: i64 = 0
+    while i < fids.len
+        let field: Field = u.fields.get(fids.get(i))
+        if field.off > cursor
+            d(u, ".zero ")
+            di(u, field.off - cursor)
+            d(u, "\n")
+            cursor = field.off
+        let ini: i64 = fins.get(i)
+        let fsz: i64 = ty_at(u, field.ty).size
+        if ini >= 0
+            emit_init(u, ini, field.ty)
+        else
+            d(u, ".zero ")
+            di(u, fsz)
+            d(u, "\n")
+        cursor += fsz
+        i += 1
+    if row.size > cursor
+        d(u, ".zero ")
+        di(u, row.size - cursor)
+        d(u, "\n")
+
+fn emit_union_data(u: @&Unit, init: i64, ty: i64)
+    let row: Ty = ty_at(u, ty)
+    let first: i64 = row.extra
+    if first < 0
+        d(u, ".zero ")
+        di(u, row.size)
+        d(u, "\n")
+        return
+    let field: Field = u.fields.get(first)
+    var use: i64 = init
+    if init >= 0 and u.nodes.get(init).k == Nk.InitList
+        let item: i64 = u.nodes.get(init).a
+        if item >= 0
+            use = u.nodes.get(item).a
+    var used: i64 = 0
+    if use >= 0
+        emit_init(u, use, field.ty)
+        used = ty_at(u, field.ty).size
+    if row.size > used
+        d(u, ".zero ")
+        di(u, row.size - used)
+        d(u, "\n")
+
+fn emit_one_unit(u: @&Unit, dest: i64, width: i64, n: i64)
+    if width == 2
+        put(u, dest, ".short ")
+    else
+        put(u, dest, ".long ")
+    put_i(u, dest, n)
+    put(u, dest, "\n")
+
+fn emit_wide_bytes(u: @&Unit, dest: i64, bytes: StrView, form: i64)
+    let width: i64 = str_width(form)
+    var i: i64 = 0
+    while i < bytes.len
+        let cp: Code = next_code(bytes, i)
+        if cp.next <= i
+            i += 1
+        else
+            i = cp.next
+        let units: Units = encode_unit(cp.value, form)
+        emit_one_unit(u, dest, width, units.first)
+        if units.count == 2
+            emit_one_unit(u, dest, width, units.second)
+    emit_one_unit(u, dest, width, 0)
+
+# `.tfloat` is the 80-bit image. float and double keep the directives gas already used.
+fn emit_fp_dir(u: @&Unit, row: Ty)
+    if row.k == Tk.LDouble
+        d(u, ".tfloat ")
+        return
+    if row.k == Tk.Float or row.size <= 4
+        d(u, ".float ")
+        return
+    d(u, ".double ")
+
+fn emit_cv(u: @&Unit, cv: CV, row: Ty)
+    let size: i64 = row.size
+    if cv.kind == 2
+        d(u, ".quad ")
+        emit_sym(u, DEST_DATA, cv.sym)
+        if cv.n > 0
+            d(u, "+")
+            di(u, cv.n)
+        else if cv.n < 0
+            di(u, cv.n)
+        d(u, "\n")
+        return
+    if cv.kind == 4
+        let bytes: StrView = str_bytes(u, cv.str_i)
+        let spell: StrView = bytes.take(fp_spell_len(bytes))
+        emit_fp_dir(u, row)
+        if cv.n != 0
+            d(u, "-")
+        d(u, spell)
+        d(u, "\n")
+        if row.k == Tk.LDouble
+            d(u, ".zero 6\n")
+        return
+    if cv.kind == 3
+        d(u, ".quad .Ls")
+        di(u, cv.str_i)
+        if cv.n > 0
+            d(u, "+")
+            di(u, cv.n)
+        else if cv.n < 0
+            di(u, cv.n)
+        d(u, "\n")
+        return
+    # The bits of the integer 100 are not the IEEE value 100.0. gas converts.
+    # `.tfloat` is 10 bytes; the x87 image occupies 16.
+    if cv.kind == 1 and (row.k == Tk.Float or row.k == Tk.Double or row.k == Tk.LDouble)
+        emit_fp_dir(u, row)
+        di(u, cv.n)
+        d(u, "\n")
+        if row.k == Tk.LDouble
+            d(u, ".zero 6\n")
+        return
+    if size <= 1
+        d(u, ".byte ")
+    else if size == 2
+        d(u, ".word ")
+    else if size == 4
+        d(u, ".long ")
+    else
+        d(u, ".quad ")
+    di(u, cv.n)
+    d(u, "\n")
+
+fn eval_cv(u: @&Unit, id: i64) -> CV
+    if id < 0
+        return CV { ok: false, kind: 0, n: 0, sym: -1, str_i: -1 }
+    let n: Node = u.nodes.get(id)
+    if n.k == Nk.Int
+        return CV { ok: true, kind: 1, n: n.ival, sym: -1, str_i: -1 }
+    if n.k == Nk.Float
+        return CV { ok: true, kind: 4, n: 0, sym: -1, str_i: n.ival }
+    if n.k == Nk.Str
+        return CV { ok: true, kind: 3, n: 0, sym: -1, str_i: n.ival }
+    if n.k == Nk.Name and n.ival >= 0
+        let s: Sym = u.syms.get(n.ival)
+        if s.sk == Sk.EnumConst
+            return CV { ok: true, kind: 1, n: s.val, sym: -1, str_i: -1 }
+        if s.sk == Sk.Func or s.sk == Sk.Var
+            return CV { ok: true, kind: 2, n: 0, sym: n.ival, str_i: -1 }
+    if n.k == Nk.Un and n.op == Op.Addr
+        return eval_addr(u, n.a)
+    if n.k == Nk.Un and n.op == Op.Neg
+        var inner: CV = eval_cv(u, n.a)
+        if inner.kind == 4
+            if inner.n == 0
+                inner.n = 1
+            else
+                inner.n = 0
+            return inner
+        inner.n = 0 -% inner.n
+        return inner
+    if n.k == Nk.Un and n.op == Op.BitNot
+        var inner2: CV = eval_cv(u, n.a)
+        inner2.n = 0 -% (inner2.n +% 1)
+        return inner2
+    if n.k == Nk.Cast
+        return eval_cv(u, n.a)
+    if n.k == Nk.Bin and (n.op == Op.Add or n.op == Op.Sub)
+        return eval_add(u, n)
+    CV { ok: false, kind: 0, n: 0, sym: -1, str_i: -1 }
+
+fn eval_addr(u: @&Unit, id: i64) -> CV
+    if id < 0
+        return CV { ok: false, kind: 0, n: 0, sym: -1, str_i: -1 }
+    let n: Node = u.nodes.get(id)
+    if n.k == Nk.Name
+        return CV { ok: true, kind: 2, n: 0, sym: n.ival, str_i: -1 }
+    if n.k == Nk.Un and n.op == Op.Deref
+        return eval_cv(u, n.a)
+    if n.k == Nk.Member
+        var base: CV = eval_addr(u, n.a)
+        base.n = base.n +% n.ival
+        return base
+    if n.k == Nk.Str
+        return CV { ok: true, kind: 3, n: 0, sym: -1, str_i: n.ival }
+    CV { ok: false, kind: 0, n: 0, sym: -1, str_i: -1 }
+
+fn eval_add(u: @&Unit, n: Node) -> CV
+    let l: CV = eval_cv(u, n.a)
+    let r: CV = eval_cv(u, n.b)
+    if not l.ok or not r.ok
+        return CV { ok: false, kind: 0, n: 0, sym: -1, str_i: -1 }
+    if l.kind == 1 and r.kind == 1
+        var nval: i64 = l.n +% r.n
+        if n.op == Op.Sub
+            nval = l.n -% r.n
+        return CV { ok: true, kind: 1, n: nval, sym: -1, str_i: -1 }
+    if l.kind != 1 and r.kind == 1
+        let scale: i64 = elem_size(u, value_ty(u, n.a))
+        var add: i64 = r.n *% scale
+        if n.op == Op.Sub
+            add = 0 -% add
+        return CV { ok: true, kind: l.kind, n: l.n +% add, sym: l.sym, str_i: l.str_i }
+    if r.kind != 1 and l.kind == 1 and n.op == Op.Add
+        let scale2: i64 = elem_size(u, value_ty(u, n.b))
+        return CV { ok: true, kind: r.kind, n: r.n +% (l.n *% scale2), sym: r.sym, str_i: r.str_i }
+    CV { ok: false, kind: 0, n: 0, sym: -1, str_i: -1 }

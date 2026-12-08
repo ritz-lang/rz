@@ -1,0 +1,195 @@
+# harland: assemble one translation unit with razm and link it with rld.
+#
+# Both calls stay in this process. The result is a freestanding Harland
+# PIE: entry `_start`, load-time relocation, no Linux interpreter.
+import razm.assemble { AsmError, assemble, object_error_message }
+import razm.object { Object, ObjectError }
+import razm.parse { ParseError, Program, parse }
+import ritzlib.errno { Errno }
+import ritzlib.fs { path_exists, unlink }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import rld.dynamic { Output }
+import rld.input { LinkError, Linker, linker_new }
+import rld.scripted { link_script }
+
+# Harland sys_exit. The Ritz runtime uses the same number.
+const HARLAND_EXIT: i64 = 20
+
+# Why razm and rld did not produce the executable.
+pub enum HarlandFail
+    Io(Errno)
+    Diag(String)
+
+# Assemble `data`, `rodata` and `text` and link a Harland PIE at `out_path`.
+# The three views are the compiler's assembly, still in the gas spelling.
+pub fn link_harland(data: StrView, rodata: StrView, text: StrView, out_path: StrView) -> Result<(), HarlandFail>
+    var listing: String = string_new()
+    let data_head: bool = listing.push_str(".data\n")
+    let data_body: bool = append_razm(data, @&listing)
+    let ro_head: bool = listing.push_str(".section .rodata\n")
+    let ro_body: bool = append_razm(rodata, @&listing)
+    let started: bool = emit_start(@&listing)
+    let text_body: bool = append_razm(text, @&listing)
+    if not data_head or not data_body or not ro_head or not ro_body or not started or not text_body
+        return Err(HarlandFail.Diag(string_from("out of memory\n")))
+    var prog: Program = match parse(listing.as_view())
+        Ok(p) => p
+        Err(e) => return Err(HarlandFail.Diag(parse_message(e)))
+    let obj: Object = match assemble(@&prog)
+        Ok(o) => o
+        Err(e) => return Err(HarlandFail.Diag(asm_message(e)))
+    var obj_path: String = string_from(out_path)
+    if not obj_path.push_str(".o")
+        return Err(HarlandFail.Diag(string_from("out of memory\n")))
+    match obj.write(obj_path.as_view())
+        Ok(_) => pass
+        Err(e) => return Err(object_fail(e))
+    let script: String = match find_script()
+        Some(p) => p
+        None =>
+            drop_file(obj_path.as_view())
+            return Err(HarlandFail.Diag(string_from("harland linker script was not found\n")))
+    var paths: [1]StrView
+    paths[0] = obj_path.as_view()
+    let inputs: Span<StrView> = span_from_ptr<StrView>(@paths[0], 1)
+    let script_path: StrView = script.as_view()
+    let pie: Output = Output.Pie
+    var linker: Linker = linker_new()
+    let linked: Result<(), LinkError> = link_script(@&linker, inputs, script_path, out_path, pie)
+    match linked
+        Ok(_) => pass
+        Err(e) =>
+            let msg: String = link_message(e)
+            drop_file(obj_path.as_view())
+            return Err(HarlandFail.Diag(msg))
+    drop_file(obj_path.as_view())
+    Ok(())
+
+fn emit_start(out: @&String) -> bool
+    let a: bool = out.push_str(".text\n.global _start\n_start:\n\tcall main\n")
+    let b: bool = out.push_str("\tmovl %eax, %edi\n\tmovq $")
+    let c: bool = out.push_i64(HARLAND_EXIT)
+    let d: bool = out.push_str(", %rax\n\tsyscall\n")
+    a and b and c and d
+
+fn append_razm(src: StrView, out: @&String) -> bool
+    var i: i64 = 0
+    while i < src.len
+        let rest: StrView = src.skip(i)
+        let nl: i64 = rest.find_byte('\n')
+        if not append_line(rest.take(nl), out)
+            return false
+        if nl >= rest.len
+            return true
+        i += nl + 1
+    true
+
+fn append_line(line: StrView, out: @&String) -> bool
+    let body: StrView = line.trim()
+    if body.len >= 13 and body.starts_with("movslq ") and body.ends_with(", %rax")
+        return append_movslq(body, out)
+    if body.starts_with(".section .note.GNU-stack")
+        return true
+    if body.eq(".section .data")
+        return out.push_str(".data\n")
+    if body.eq(".section .text")
+        return out.push_str(".text\n")
+    if body.eq(".section .rodata")
+        return out.push_str(".section .rodata\n")
+    let rewritten: String = rewrite_directive(line)
+    let pushed: bool = out.push_str(rewritten.as_view())
+    let nl: bool = out.push('\n')
+    pushed and nl
+
+# `movslq src, %rax` as a sign-extending shift. razm's text dialect has
+# `shlq` and `sarq`, and its encoder-only set is what spells `movslq`.
+fn append_movslq(body: StrView, out: @&String) -> bool
+    let src: StrView = body.skip(7).take(body.len - 13)
+    let a: bool = out.push_str("\tmovl ")
+    let b: bool = out.push_str(src)
+    let c: bool = out.push_str(", %eax\n\tshlq $32, %rax\n\tsarq $32, %rax\n")
+    a and b and c
+
+# `.globl`, `.zero` and `.balign` spelled as razm accepts them.
+fn rewrite_directive(line: StrView) -> String
+    var i: i64 = 0
+    while i < line.len and (line.get(i) == ' ' or line.get(i) == '\t')
+        i += 1
+    let rest: StrView = line.skip(i)
+    let word: StrView = first_word(rest)
+    let repl: StrView = replacement(word)
+    var out: String = string_new()
+    if repl.len == 0
+        let kept: bool = out.push_str(line)
+        if not kept
+            pass
+        return out
+    let lead: bool = out.push_str(line.take(i))
+    let mid: bool = out.push_str(repl)
+    let tail: bool = out.push_str(rest.skip(word.len))
+    if not lead or not mid or not tail
+        pass
+    out
+
+fn first_word(s: StrView) -> StrView
+    var n: i64 = 0
+    while n < s.len and s.get(n) != ' ' and s.get(n) != '\t'
+        n += 1
+    s.take(n)
+
+fn replacement(word: StrView) -> StrView
+    match word
+        ".globl" => ".global"
+        ".zero" => ".space"
+        ".balign" => ".align"
+        _ => ""
+
+fn find_script() -> Option<String>
+    if path_exists("../ritz/runtime/harland/linker_pie.ld")
+        return Some(string_from("../ritz/runtime/harland/linker_pie.ld"))
+    if path_exists("projects/ritz/runtime/harland/linker_pie.ld")
+        return Some(string_from("projects/ritz/runtime/harland/linker_pie.ld"))
+    None
+
+fn drop_file(path: StrView)
+    match unlink(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+fn parse_message(e: ParseError) -> String
+    var msg: String = string_new()
+    format_into(@&msg, "razm:{e.line}: {e.what.as_view()}\n")
+    msg
+
+fn asm_message(e: AsmError) -> String
+    var msg: String = string_new()
+    format_into(@&msg, "razm:{e.line}: {e.what.as_view()}\n")
+    msg
+
+fn object_fail(e: ObjectError) -> HarlandFail
+    match e
+        Io(err) => HarlandFail.Io(err)
+        _ => HarlandFail.Diag(object_error_message(e))
+
+fn link_message(e: LinkError) -> String
+    var m: String = string_new()
+    match e
+        Unreadable(path) => format_into(@&m, "cannot read {path}\n")
+        Malformed(path, what) => format_into(@&m, "{path}: {what}\n")
+        UnsupportedReloc(path, rtype) => format_into(@&m, "{path}: relocation {rtype}\n")
+        Common(name) => format_into(@&m, "common symbol {name}\n")
+        Duplicate(name) => format_into(@&m, "duplicate symbol {name}\n")
+        Undefined(name) => format_into(@&m, "undefined symbol {name}\n")
+        NoEntry(name) => format_into(@&m, "missing entry {name}\n")
+        Overflow(name, rtype) => format_into(@&m, "relocation {rtype} against {name} overflowed\n")
+        NotPic(name, rtype) =>
+            format_into(@&m, "relocation {rtype} against {name} ")
+            format_into(@&m, "is not position-independent\n")
+        Unwritable(path) => format_into(@&m, "cannot write {path}\n")
+        Script(path, line, what, token) => format_into(@&m, "{path}:{line}: {what} ({token})\n")
+        Discarded(name) => format_into(@&m, "discarded symbol {name}\n")
+    m

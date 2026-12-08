@@ -1,0 +1,185 @@
+# A Harland compile of the shipped driver: razm and rld, in-process.
+import ritzlib.fs { mkdir_all, path_exists, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { exec_capture, sandbox_path }
+
+const ET_DYN: i64 = 3
+const EM_X86_64: i64 = 62
+const PT_INTERP: i64 = 3
+const SHT_SYMTAB: i64 = 2
+const ELF_PHDR: i64 = 56
+const ELF_SHDR: i64 = 64
+const ELF_SYM: i64 = 24
+
+# `int main` returns 20 + 22. The Indium boot reads that status.
+const SRC: StrView = "int main(){ unsigned int a; unsigned int b; a = 20; b = 22; return a + b; }\n"
+
+fn compiler() -> StrView
+    if path_exists("ritzc")
+        return "./ritzc"
+    "build/debug/ritzc"
+
+fn drop_dir(dir: StrView)
+    match remove_dir_all(dir)
+        Ok(_) => pass
+        Err(_) => pass
+
+fn le(file: StrView, at: i64, n: i64) -> i64
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < n
+        v = v + ((file.get(at + i) as i64) << (i * 8))
+        i += 1
+    v
+
+fn fits(file: StrView, at: i64, n: i64) -> bool
+    at >= 0 and n >= 0 and n <= file.len and at <= file.len - n
+
+fn header_ok(file: StrView) -> bool
+    if file.len < ELF_SHDR
+        return false
+    if file.get(0) != 0x7f or file.get(1) != 'E' or file.get(2) != 'L' or file.get(3) != 'F'
+        return false
+    if file.get(4) != 2 or file.get(5) != 1
+        return false
+    le(file, 16, 2) == ET_DYN and le(file, 18, 2) == EM_X86_64
+
+fn no_interp(file: StrView) -> bool
+    if file.contains("/lib64/ld-linux-x86-64.so.2")
+        return false
+    if not fits(file, 32, 8) or not fits(file, 54, 4)
+        return false
+    let off: i64 = le(file, 32, 8)
+    let entsize: i64 = le(file, 54, 2)
+    let count: i64 = le(file, 56, 2)
+    if entsize != ELF_PHDR or count < 1
+        return false
+    if not fits(file, off, count * entsize)
+        return false
+    var i: i64 = 0
+    while i < count
+        if le(file, off + i * entsize, 4) == PT_INTERP
+            return false
+        i += 1
+    true
+
+fn name_is(file: StrView, at: i64, want: StrView) -> bool
+    if not fits(file, at, want.len + 1)
+        return false
+    var i: i64 = 0
+    while i < want.len
+        if file.get(at + i) != want.get(i)
+            return false
+        i += 1
+    file.get(at + want.len) == 0
+
+# True when a symbol `_start` is the ELF entry.
+fn entry_is_start(file: StrView) -> bool
+    if not fits(file, 24, 8) or not fits(file, 40, 8) or not fits(file, 58, 6)
+        return false
+    let entry: i64 = le(file, 24, 8)
+    let shoff: i64 = le(file, 40, 8)
+    let shentsize: i64 = le(file, 58, 2)
+    let shnum: i64 = le(file, 60, 2)
+    if shentsize != ELF_SHDR or shnum < 1
+        return false
+    if not fits(file, shoff, shnum * shentsize)
+        return false
+    var s: i64 = 0
+    while s < shnum
+        let base: i64 = shoff + s * shentsize
+        if le(file, base + 4, 4) == SHT_SYMTAB
+            if symtab_has_start(file, base, entry)
+                return true
+        s += 1
+    false
+
+fn symtab_has_start(file: StrView, shdr: i64, entry: i64) -> bool
+    let link: i64 = le(file, shdr + 40, 4)
+    let sym_off: i64 = le(file, shdr + 24, 8)
+    let sym_size: i64 = le(file, shdr + 32, 8)
+    let entsize: i64 = le(file, shdr + 56, 8)
+    if entsize != ELF_SYM or sym_size < entsize
+        return false
+    if not fits(file, sym_off, sym_size)
+        return false
+    let str_off: i64 = section_offset(file, link)
+    if str_off < 0
+        return false
+    let count: i64 = sym_size / entsize
+    var i: i64 = 0
+    while i < count
+        let sym: i64 = sym_off + i * entsize
+        let name: i64 = str_off + le(file, sym, 4)
+        if name_is(file, name, "_start") and le(file, sym + 8, 8) == entry
+            return true
+        i += 1
+    false
+
+# The file offset of section `index`, or -1 when the header does not hold it.
+fn section_offset(file: StrView, index: i64) -> i64
+    if not fits(file, 40, 8) or not fits(file, 58, 4)
+        return -1
+    let shoff: i64 = le(file, 40, 8)
+    let shentsize: i64 = le(file, 58, 2)
+    let shnum: i64 = le(file, 60, 2)
+    if index < 0 or index >= shnum or shentsize != ELF_SHDR
+        return -1
+    let base: i64 = shoff + index * shentsize
+    if not fits(file, base, ELF_SHDR)
+        return -1
+    le(file, base + 24, 8)
+
+[[test]]
+fn test_harland_compile_needs_no_host_toolchain() -> i32
+    let dir: String = sandbox_path("ritzc", "harland-pie")
+    drop_dir(dir.as_view())
+    match mkdir_all(dir.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "sandbox"
+            return 1
+    let file: String = path_join(dir.as_view(), "t.c")
+    let bin: String = path_join(dir.as_view(), "t.bin")
+    match write_file(file.as_view(), SRC)
+        Ok(_) => pass
+        Err(_) =>
+            drop_dir(dir.as_view())
+            assert false, "write the source"
+            return 1
+    var env_line: String = string_from("PATH=")
+    let pushed: bool = env_line.push_str(dir.as_view())
+    if not pushed
+        drop_dir(dir.as_view())
+        assert false, "path env"
+        return 1
+    let args: [5]StrView = ["--std=c17", "--target=harland", "-o", bin.as_view(), file.as_view()]
+    let env: [1]StrView = [env_line.as_view()]
+    var status: i32 = -1
+    var diag: String = string_new()
+    match exec_capture(compiler(), @args, @env, "")
+        Ok(c) =>
+            status = c.status.exit_code
+            diag = string_from(c.output().as_strview())
+        Err(_) =>
+            drop_dir(dir.as_view())
+            assert false, "the driver starts"
+            return 1
+    if status != 0
+        drop_dir(dir.as_view())
+        assert status == 0, "harland compile"
+        return 1
+    let image: String = match read_file(bin.as_view())
+        Ok(b) => b
+        Err(_) =>
+            drop_dir(dir.as_view())
+            assert false, "the executable was written"
+            return 1
+    let bytes: StrView = image.as_view()
+    assert header_ok(bytes), "ELF64 ET_DYN x86-64"
+    assert no_interp(bytes), "no PT_INTERP and no Linux loader"
+    assert not bytes.contains("libm"), "no libm"
+    assert entry_is_start(bytes), "entry is _start"
+    drop_dir(dir.as_view())
+    0

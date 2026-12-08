@@ -1,0 +1,2459 @@
+# parse: a translation unit into the index AST.
+#
+# Declarators follow the usual two-pass rule: suffixes outside a grouped
+# declarator wrap the inner one (`int (*a)[3]` is a pointer to an array).
+# An empty parameter list is not a prototype before C23. C23 reads `()` as
+# `(void)` and rejects an identifier-list definition.
+import ritzc.unit
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView, strview_empty }
+
+struct Spec
+    storage: i64
+    saw: bool
+    void_n: i64
+    char_n: i64
+    int_n: i64
+    short_n: i64
+    long_n: i64
+    signed_n: i64
+    unsigned_n: i64
+    bool_n: i64
+    float_n: i64
+    double_n: i64
+    base: i64
+    ty: i64
+    qual: i64
+    constexp: bool
+    bit_w: i64
+    deduce: bool
+    align: i64
+    thread: bool
+    complex_n: i64
+    fn_inline: bool
+    fn_noreturn: bool
+
+struct Decl
+    name: StrView
+    ty: i64
+    line: i64
+
+struct Lst
+    first: i64
+    last: i64
+
+# Parse `u.toks` into `u.root`. On a problem, `u.failed` is set and `u.err`
+# holds the diagnostic.
+pub fn parse_unit(u: @&Unit)
+    var list: Lst = Lst { first: -1, last: -1 }
+    while not u.failed and peek_k(u) != TokK.Eof
+        let before: i64 = u.ti
+        let n: i64 = parse_external(u)
+        list_add(u, @&list, n)
+        if u.ti == before and not u.failed
+            let skipped: Tok = bump(u)
+            unit_fail(u, skipped.line, "expected a declaration")
+    u.root = list.first
+    if u.oom and not u.failed
+        unit_fail(u, 1, "out of memory")
+
+fn list_add(u: @&Unit, list: @&Lst, id: i64)
+    if id < 0
+        return
+    if list.first < 0
+        list.first = id
+    else
+        node_set_next(u, list.last, id)
+    var end: i64 = id
+    loop
+        let nxt: i64 = u.nodes.get(end).next
+        if nxt < 0
+            break
+        end = nxt
+    list.last = end
+
+fn peek(u: @&Unit) -> Tok
+    if u.ti < 0 or u.ti >= u.toks.len
+        return tok_eof(u.line)
+    u.toks.get(u.ti)
+
+fn peek_k(u: @&Unit) -> TokK
+    peek(u).k
+
+fn next_k(u: @&Unit) -> TokK
+    if u.ti + 1 >= u.toks.len
+        return TokK.Eof
+    u.toks.get(u.ti + 1).k
+
+fn bump(u: @&Unit) -> Tok
+    let t: Tok = peek(u)
+    if u.ti < u.toks.len
+        u.ti += 1
+    u.line = t.line
+    t
+
+fn eat(u: @&Unit, k: TokK) -> bool
+    if peek_k(u) != k
+        return false
+    let skipped: Tok = bump(u)
+    u.line = skipped.line
+    true
+
+fn want(u: @&Unit, k: TokK, msg: StrView) -> bool
+    if eat(u, k)
+        return true
+    unit_fail(u, peek(u).line, msg)
+    false
+
+fn mk(u: @&Unit, k: Nk, op: Op, ty: i64, a: i64, b: i64, c: i64, d: i64, ival: i64, line: i64, name: StrView) -> i64
+    add_node(u, make_node(k, op, ty, a, b, c, d, ival, line, name))
+
+fn int_node(u: @&Unit, ty: i64, ival: i64, line: i64) -> i64
+    mk(u, Nk.Int, Op.None, ty, -1, -1, -1, -1, ival, line, strview_empty())
+
+fn is_qual(k: TokK) -> bool
+    k == TokK.KwConst or k == TokK.KwVolatile or k == TokK.KwRestrict
+
+fn is_storage(k: TokK) -> bool
+    k == TokK.KwStatic or k == TokK.KwExtern or k == TokK.KwTypedef or k == TokK.KwRegister or k == TokK.KwAuto
+
+fn is_type_kw(k: TokK) -> bool
+    k == TokK.KwVoid or k == TokK.KwChar or k == TokK.KwInt or k == TokK.KwShort or k == TokK.KwLong or k == TokK.KwSigned or k == TokK.KwUnsigned or k == TokK.KwBool or k == TokK.KwFloat or k == TokK.KwDouble or k == TokK.KwStruct or k == TokK.KwUnion or k == TokK.KwEnum
+
+fn typeof_name(u: @&Unit, tok: Tok) -> bool
+    if not u.mode.at_least_c23() or tok.k != TokK.Ident
+        return false
+    tok.text.eq("typeof") or tok.text.eq("typeof_unqual")
+
+fn constexpr_name(u: @&Unit, tok: Tok) -> bool
+    u.mode.at_least_c23() and tok.k == TokK.Ident and tok.text.eq("constexpr")
+
+fn bitint_name(u: @&Unit, tok: Tok) -> bool
+    u.mode.at_least_c23() and tok.k == TokK.Ident and tok.text.eq("_BitInt")
+
+fn alignof_name(u: @&Unit, tok: Tok) -> bool
+    if tok.k != TokK.Ident or not u.mode.at_least_c11()
+        return false
+    if tok.text.eq("_Alignof")
+        return true
+    u.mode.at_least_c23() and tok.text.eq("alignof")
+
+fn alignas_name(u: @&Unit, tok: Tok) -> bool
+    if tok.k != TokK.Ident or not u.mode.at_least_c11()
+        return false
+    if tok.text.eq("_Alignas")
+        return true
+    u.mode.at_least_c23() and tok.text.eq("alignas")
+
+fn static_assert_name(u: @&Unit, tok: Tok) -> bool
+    if tok.k != TokK.Ident or not u.mode.at_least_c11()
+        return false
+    if tok.text.eq("_Static_assert")
+        return true
+    u.mode.at_least_c23() and tok.text.eq("static_assert")
+
+# `_Noreturn` is a function specifier from C11. It does not change the type.
+fn noreturn_name(u: @&Unit, tok: Tok) -> bool
+    u.mode.at_least_c11() and tok.k == TokK.Ident and tok.text.eq("_Noreturn")
+
+# `_Complex` is a C99 type specifier. It pairs with float, double, or long double.
+fn complex_name(u: @&Unit, tok: Tok) -> bool
+    u.mode.at_least_c99() and tok.k == TokK.Ident and tok.text.eq("_Complex")
+
+# `_Atomic` is a type qualifier from C11. The parenthesized form names a type.
+fn atomic_name(u: @&Unit, tok: Tok) -> bool
+    u.mode.at_least_c11() and tok.k == TokK.Ident and tok.text.eq("_Atomic")
+
+# `_Thread_local` is a storage class from C11. C23 also spells it `thread_local`.
+fn thread_name(u: @&Unit, tok: Tok) -> bool
+    if tok.k != TokK.Ident or not u.mode.at_least_c11()
+        return false
+    if tok.text.eq("_Thread_local")
+        return true
+    u.mode.at_least_c23() and tok.text.eq("thread_local")
+
+fn starts_decl(u: @&Unit) -> bool
+    let k: TokK = peek_k(u)
+    if is_type_kw(k) or is_storage(k) or is_qual(k) or k == TokK.KwInline
+        return true
+    if k == TokK.Ident
+        let tok: Tok = peek(u)
+        if typeof_name(u, tok) or constexpr_name(u, tok) or bitint_name(u, tok)
+            return true
+        if alignas_name(u, tok) or noreturn_name(u, tok)
+            return true
+        if atomic_name(u, tok) or thread_name(u, tok) or complex_name(u, tok)
+            return true
+        return lookup_typedef(u, tok.text) >= 0
+    false
+
+fn typed(s: @Spec) -> bool
+    if s.base >= 0 or s.bit_w > 0 or s.complex_n > 0
+        return true
+    let specs: i64 = s.void_n + s.char_n + s.int_n + s.short_n + s.long_n
+    let more: i64 = s.signed_n + s.unsigned_n + s.bool_n + s.float_n + s.double_n
+    specs + more > 0
+
+fn parse_specs(u: @&Unit) -> Spec
+    var s: Spec = Spec { ty: u.ty_int, base: -1 }
+    loop
+        if u.failed
+            break
+        let k: TokK = peek_k(u)
+        if is_storage(k)
+            let st: Tok = bump(u)
+            s.saw = true
+            if st.k == TokK.KwStatic
+                s.storage = ST_STATIC
+            else if st.k == TokK.KwExtern
+                s.storage = ST_EXTERN
+            else if st.k == TokK.KwTypedef
+                s.storage = ST_TYPEDEF
+            else if st.k == TokK.KwAuto and u.mode.at_least_c23()
+                s.deduce = true
+        else if is_qual(k) or k == TokK.KwInline
+            let q: Tok = bump(u)
+            u.line = q.line
+            s.saw = true
+            if q.k == TokK.KwConst
+                s.qual = s.qual | TF_CONST
+            else if q.k == TokK.KwRestrict
+                s.qual = s.qual | TF_RESTRICT
+            else if q.k == TokK.KwInline
+                s.fn_inline = true
+        else if k == TokK.Ident and noreturn_name(u, peek(u))
+            let nr: Tok = bump(u)
+            u.line = nr.line
+            s.saw = true
+            s.fn_noreturn = true
+        else if k == TokK.KwStruct
+            s.base = parse_struct(u, false)
+            s.saw = true
+        else if k == TokK.KwUnion
+            s.base = parse_struct(u, true)
+            s.saw = true
+        else if k == TokK.KwEnum
+            s.base = parse_enum(u)
+            s.saw = true
+        else if k == TokK.KwVoid
+            let t: Tok = bump(u)
+            u.line = t.line
+            s.void_n += 1
+            s.saw = true
+        else if k == TokK.KwChar
+            let t2: Tok = bump(u)
+            u.line = t2.line
+            s.char_n += 1
+            s.saw = true
+        else if k == TokK.KwInt
+            let t3: Tok = bump(u)
+            u.line = t3.line
+            s.int_n += 1
+            s.saw = true
+        else if k == TokK.KwShort
+            let t4: Tok = bump(u)
+            u.line = t4.line
+            s.short_n += 1
+            s.saw = true
+        else if k == TokK.KwLong
+            let t5: Tok = bump(u)
+            u.line = t5.line
+            s.long_n += 1
+            s.saw = true
+        else if k == TokK.KwSigned
+            let t6: Tok = bump(u)
+            u.line = t6.line
+            s.signed_n += 1
+            s.saw = true
+        else if k == TokK.KwUnsigned
+            let t7: Tok = bump(u)
+            u.line = t7.line
+            s.unsigned_n += 1
+            s.saw = true
+        else if k == TokK.KwBool
+            let t8: Tok = bump(u)
+            u.line = t8.line
+            s.bool_n += 1
+            s.saw = true
+        else if k == TokK.KwFloat
+            let t9: Tok = bump(u)
+            u.line = t9.line
+            s.float_n += 1
+            s.saw = true
+        else if k == TokK.KwDouble
+            let t10: Tok = bump(u)
+            u.line = t10.line
+            s.double_n += 1
+            s.saw = true
+        else if k == TokK.Ident and typeof_name(u, peek(u))
+            s.base = parse_typeof(u)
+            s.saw = true
+        else if k == TokK.Ident and constexpr_name(u, peek(u))
+            let cx: Tok = bump(u)
+            u.line = cx.line
+            s.constexp = true
+            s.saw = true
+            s.qual = s.qual | TF_CONST
+        else if k == TokK.Ident and bitint_name(u, peek(u))
+            s.bit_w = parse_bitint(u)
+            s.saw = true
+        else if k == TokK.Ident and alignas_name(u, peek(u))
+            let req: i64 = parse_alignas(u)
+            s.saw = true
+            if req > s.align
+                s.align = req
+        else if k == TokK.Ident and c11_spec(u, @&s)
+            s.saw = true
+        else if k == TokK.Ident and complex_name(u, peek(u))
+            let cx: Tok = bump(u)
+            u.line = cx.line
+            s.complex_n += 1
+            s.saw = true
+        else if k == TokK.Ident and s.base < 0 and not typed(@s)
+            let td: i64 = lookup_typedef(u, peek(u).text)
+            if td < 0
+                break
+            s.base = u.syms.get(td).ty
+            s.saw = true
+            let name: Tok = bump(u)
+            u.line = name.line
+        else
+            break
+    if s.deduce and typed(@s)
+        unit_fail(u, u.line, "auto")
+    if not typed(@s)
+        if not u.mode.allows_implicit_int() and not s.saw
+            unit_fail(u, peek(u).line, "expected a type")
+        s.ty = u.ty_int
+        s.ty = apply_qual(u, s.ty, s.qual)
+        return s
+    s.ty = apply_qual(u, resolve_spec(u, @s), s.qual)
+    s
+
+# A copy of `id` with `flag` set. The original row is left alone.
+fn ty_with_flag(u: @&Unit, id: i64, flag: i64) -> i64
+    let src: Ty = ty_at(u, id)
+    if (src.flags & flag) != 0
+        return id
+    let flags: i64 = src.flags | flag
+    for i in 0..u.types.len
+        let row: Ty = u.types.get(i)
+        if row.k == src.k and row.base == src.base and row.size == src.size and
+            row.count == src.count and row.extra == src.extra and row.flags == flags
+            return i
+    let nid: i64 = u.types.len
+    let copy: Ty = Ty {
+        k: src.k,
+        base: src.base,
+        size: src.size,
+        align: src.align,
+        count: src.count,
+        extra: src.extra,
+        flags: flags
+    }
+    let wrote: bool = u.types.push(copy)
+    if not wrote
+        u.oom = true
+    nid
+
+fn apply_qual(u: @&Unit, ty: i64, qual: i64) -> i64
+    var out: i64 = ty
+    if (qual & TF_RESTRICT) != 0
+        if ty_at(u, out).k != Tk.Pointer
+            unit_fail(u, u.line, "restrict")
+        else
+            out = ty_with_flag(u, out, TF_RESTRICT)
+    if (qual & TF_CONST) != 0
+        return ty_with_const(u, out)
+    out
+
+# The type `typeof` or `typeof_unqual` names. An expression operand keeps
+# its type; a type operand is read as a declaration.
+fn parse_typeof(u: @&Unit) -> i64
+    let name: Tok = bump(u)
+    let unqual: bool = name.text.eq("typeof_unqual")
+    if not want(u, TokK.LParen, "expected (")
+        return u.ty_int
+    var ty: i64 = u.ty_int
+    if type_operand(u)
+        let spec: Spec = parse_specs(u)
+        let d: Decl = parse_declarator(u, spec.ty)
+        ty = d.ty
+    else
+        let expr: i64 = parse_expr(u)
+        ty = value_ty(u, expr)
+    want(u, TokK.RParen, "expected )")
+    if unqual
+        return unqualified(u, ty)
+    ty
+
+fn type_operand(u: @&Unit) -> bool
+    let k: TokK = peek_k(u)
+    if is_type_kw(k) or is_qual(k) or is_storage(k)
+        return true
+    if k == TokK.Ident
+        let tok: Tok = peek(u)
+        if typeof_name(u, tok) or bitint_name(u, tok) or atomic_name(u, tok)
+            return true
+        if complex_name(u, tok)
+            return true
+        return lookup_typedef(u, tok.text) >= 0
+    false
+
+# `_Atomic` and `_Thread_local`. The qualifier does not change the type.
+# `_Atomic(type)` names that type. A bare `_Atomic` qualifies the specifiers.
+fn c11_spec(u: @&Unit, s: @&Spec) -> bool
+    let tok: Tok = peek(u)
+    if atomic_name(u, tok)
+        parse_atomic(u, s)
+        return true
+    if thread_name(u, tok)
+        let tl: Tok = bump(u)
+        u.line = tl.line
+        s.thread = true
+        return true
+    false
+
+fn parse_atomic(u: @&Unit, s: @&Spec)
+    let name: Tok = bump(u)
+    u.line = name.line
+    if not eat(u, TokK.LParen)
+        return
+    if not type_operand(u)
+        unit_fail(u, name.line, "expected a type")
+        return
+    let inner: Spec = parse_specs(u)
+    let d: Decl = parse_declarator(u, inner.ty)
+    want(u, TokK.RParen, "expected )")
+    s.base = d.ty
+
+# The alignment `_Alignas` or `alignas` names. Zero leaves the type's alignment.
+fn parse_alignas(u: @&Unit) -> i64
+    let name: Tok = bump(u)
+    if not want(u, TokK.LParen, "expected (")
+        return 0
+    var req: i64 = 0
+    if type_operand(u)
+        let spec: Spec = parse_specs(u)
+        let d: Decl = parse_declarator(u, spec.ty)
+        req = ty_at(u, d.ty).align
+    else
+        let expr: i64 = parse_cond(u)
+        req = eval_int(u, expr)
+    want(u, TokK.RParen, "expected )")
+    if u.failed or req == 0
+        return 0
+    if req < 1 or (req & (req - 1)) != 0
+        unit_fail(u, name.line, "alignment")
+        return 0
+    req
+
+# The width in `_BitInt(width)`. Zero means the width was rejected.
+fn parse_bitint(u: @&Unit) -> i64
+    let name: Tok = bump(u)
+    if not want(u, TokK.LParen, "expected (")
+        return 1
+    let expr: i64 = parse_assign(u)
+    want(u, TokK.RParen, "expected )")
+    let width: i64 = eval_int(u, expr)
+    if u.failed
+        return 1
+    if width < 1 or width > 64
+        unit_fail(u, name.line, "bit width")
+        return 1
+    width
+
+fn resolve_spec(u: @&Unit, s: @Spec) -> i64
+    if s.bit_w > 0
+        return ty_bitint(u, s.bit_w, s.unsigned_n > 0)
+    if s.base >= 0
+        return s.base
+    if s.complex_n > 0 and s.float_n == 0 and s.double_n == 0
+        unit_fail(u, u.line, "complex")
+        return u.ty_cdouble
+    if s.double_n > 0
+        if s.long_n > 0
+            if not u.mode.at_least_c89()
+                unit_fail(u, u.line, "long double")
+                return u.ty_double
+            if s.complex_n > 0
+                return u.ty_cldouble
+            return u.ty_ldouble
+        if s.complex_n > 0
+            return u.ty_cdouble
+        return u.ty_double
+    if s.float_n > 0
+        if s.complex_n > 0
+            return u.ty_cfloat
+        # K&R spells double as `long float`.
+        if s.long_n > 0 and not u.mode.at_least_c89()
+            return u.ty_double
+        return u.ty_float
+    if s.bool_n > 0
+        return u.ty_bool
+    if s.void_n > 0
+        return u.ty_void
+    if s.char_n > 0
+        if s.unsigned_n > 0
+            return u.ty_uchar
+        return u.ty_char
+    if s.short_n > 0
+        if s.unsigned_n > 0
+            return u.ty_ushort
+        return u.ty_short
+    if s.long_n >= 2
+        if s.unsigned_n > 0
+            return u.ty_ullong
+        return u.ty_llong
+    if s.long_n == 1
+        if s.unsigned_n > 0
+            return u.ty_ulong
+        return u.ty_long
+    if s.unsigned_n > 0
+        return u.ty_uint
+    u.ty_int
+
+# `int a[]` as a member: incomplete, and not a variable-length array.
+fn is_flex_array(u: @&Unit, ty: i64) -> bool
+    let row: Ty = ty_at(u, ty)
+    row.k == Tk.Array and row.count < 0 and row.extra < 0
+
+# True when `ty` is, or contains, a structure with a flexible array member.
+fn contains_fam(u: @&Unit, ty: i64) -> bool
+    let row: Ty = ty_at(u, ty)
+    if row.k == Tk.Array
+        return contains_fam(u, row.base)
+    if row.k != Tk.Struct and row.k != Tk.Union
+        return false
+    var f: i64 = row.extra
+    while f >= 0
+        let field: Field = u.fields.get(f)
+        if is_flex_array(u, field.ty) or contains_fam(u, field.ty)
+            return true
+        f = field.next
+    false
+
+# A flexible array is the last named member of a C99 structure, and that
+# structure is not itself a member or an array element.
+fn note_flexible(u: @&Unit, ty: i64, line: i64)
+    let row: Ty = ty_at(u, ty)
+    var named: i64 = 0
+    var flex_at: i64 = -1
+    var f: i64 = row.extra
+    while f >= 0
+        let field: Field = u.fields.get(f)
+        if field.name.len > 0
+            named += 1
+        if is_flex_array(u, field.ty)
+            if row.k != Tk.Struct or flex_at >= 0 or field.next >= 0
+                unit_fail(u, line, "flexible array")
+                return
+            flex_at = f
+        else if row.k == Tk.Struct and contains_fam(u, field.ty)
+            unit_fail(u, line, "flexible array")
+            return
+        f = field.next
+    if flex_at < 0
+        return
+    if not u.mode.at_least_c99() or named < 2
+        unit_fail(u, line, "flexible array")
+
+fn parse_struct(u: @&Unit, is_union: bool) -> i64
+    let kw: Tok = bump(u)
+    var tag: StrView = strview_empty()
+    if peek_k(u) == TokK.Ident
+        let id: Tok = bump(u)
+        tag = id.text
+    var ty: i64 = -1
+    if tag.len > 0
+        let existing: i64 = lookup(u, tag, true)
+        if existing >= 0 and peek_k(u) != TokK.LBrace
+            return u.syms.get(existing).ty
+        if existing >= 0
+            ty = u.syms.get(existing).ty
+        else
+            let kind: Tk = if is_union then Tk.Union else Tk.Struct
+            ty = ty_aggr(u, kind)
+            let sid: i64 = add_sym(u, tag, Sk.Tag, ty, 0)
+            if sid < 0
+                u.oom = true
+    else
+        let kind2: Tk = if is_union then Tk.Union else Tk.Struct
+        ty = ty_aggr(u, kind2)
+    if peek_k(u) != TokK.LBrace
+        if tag.len == 0
+            unit_fail(u, kw.line, "expected a struct body")
+        return ty
+    let brace: Tok = bump(u)
+    u.line = brace.line
+    while peek_k(u) != TokK.RBrace and peek_k(u) != TokK.Eof and not u.failed
+        parse_members(u, ty)
+    want(u, TokK.RBrace, "expected }")
+    note_flexible(u, ty, kw.line)
+    layout_aggr(u, ty)
+    ty
+
+fn parse_members(u: @&Unit, owner: i64)
+    let spec: Spec = parse_specs(u)
+    if peek_k(u) == TokK.Semi
+        let sk: Tk = ty_at(u, spec.ty).k
+        if sk == Tk.Struct or sk == Tk.Union
+            let anon: i64 = add_field(u, owner, strview_empty(), spec.ty)
+            if anon < 0
+                u.oom = true
+        let semi: Tok = bump(u)
+        u.line = semi.line
+        return
+    loop
+        if u.failed
+            break
+        if peek_k(u) == TokK.Colon
+            let colon: Tok = bump(u)
+            let width: i64 = parse_assign(u)
+            let bits: i64 = eval_int(u, width)
+            if bits < 0
+                unit_fail(u, colon.line, "negative bit-field")
+        else
+            let d: Decl = parse_declarator(u, spec.ty)
+            if peek_k(u) == TokK.Colon
+                let colon2: Tok = bump(u)
+                u.line = colon2.line
+                let width2: i64 = parse_assign(u)
+                let bits2: i64 = eval_int(u, width2)
+                if bits2 < 0
+                    unit_fail(u, d.line, "negative bit-field")
+            if spec.fn_noreturn
+                unit_fail(u, d.line, "noreturn")
+            else if spec.fn_inline
+                unit_fail(u, d.line, "inline")
+            let fid: i64 = add_field(u, owner, d.name, d.ty)
+            if fid < 0
+                u.oom = true
+            else
+                note_field_align(u, spec, d.ty, d.line, fid)
+        if not eat(u, TokK.Comma)
+            break
+    want(u, TokK.Semi, "expected ;")
+
+fn parse_enum(u: @&Unit) -> i64
+    let kw: Tok = bump(u)
+    u.line = kw.line
+    var tag: StrView = strview_empty()
+    if peek_k(u) == TokK.Ident
+        let id: Tok = bump(u)
+        tag = id.text
+    var ty: i64 = -1
+    if tag.len > 0
+        let existing: i64 = lookup(u, tag, true)
+        if existing >= 0 and peek_k(u) != TokK.LBrace
+            return u.syms.get(existing).ty
+        if existing >= 0
+            ty = u.syms.get(existing).ty
+        else
+            ty = ty_aggr(u, Tk.Enum)
+            let sid: i64 = add_sym(u, tag, Sk.Tag, ty, 0)
+            if sid < 0
+                u.oom = true
+    else
+        ty = ty_aggr(u, Tk.Enum)
+    if peek_k(u) != TokK.LBrace
+        return ty
+    let brace: Tok = bump(u)
+    u.line = brace.line
+    var nxt: i64 = 0
+    while peek_k(u) != TokK.RBrace and peek_k(u) != TokK.Eof and not u.failed
+        if peek_k(u) != TokK.Ident
+            unit_fail(u, peek(u).line, "expected an enumerator")
+            break
+        let name: Tok = bump(u)
+        var val: i64 = nxt
+        if eat(u, TokK.Eq)
+            let ex: i64 = parse_cond(u)
+            val = eval_int(u, ex)
+        let eid: i64 = add_sym(u, name.text, Sk.EnumConst, u.ty_int, 0)
+        if eid >= 0
+            var row: Sym = u.syms.get(eid)
+            row.val = val
+            sym_set(u, eid, row)
+        nxt = val +% 1
+        if not eat(u, TokK.Comma)
+            break
+    want(u, TokK.RBrace, "expected }")
+    var erow: Ty = ty_at(u, ty)
+    erow.size = 4
+    erow.align = 4
+    erow.flags = 0
+    u.types.set(ty, erow)
+    ty
+
+# A C23 attribute specifier `[[...]]` is accepted and ignored. Earlier modes
+# reject it. A single `[` is an array bound, not an attribute.
+fn skip_attributes(u: @&Unit)
+    while peek_k(u) == TokK.LBrack and next_k(u) == TokK.LBrack
+        if not u.mode.at_least_c23()
+            unit_fail(u, peek(u).line, "attribute")
+            return
+        let open: Tok = bump(u)
+        u.line = open.line
+        let second: Tok = bump(u)
+        u.line = second.line
+        var depth: i64 = 2
+        while depth > 0 and peek_k(u) != TokK.Eof and not u.failed
+            let tok: Tok = bump(u)
+            u.line = tok.line
+            if tok.k == TokK.LBrack
+                depth += 1
+            else if tok.k == TokK.RBrack
+                depth -= 1
+        if depth > 0
+            unit_fail(u, u.line, "attribute")
+
+fn parse_static_assert(u: @&Unit)
+    let kw: Tok = bump(u)
+    u.line = kw.line
+    want(u, TokK.LParen, "expected (")
+    let ex: i64 = parse_cond(u)
+    var message: bool = false
+    if eat(u, TokK.Comma)
+        message = true
+        if peek_k(u) != TokK.StrLit
+            unit_fail(u, u.line, "static assertion")
+        else
+            let msg: Tok = bump(u)
+            u.line = msg.line
+    want(u, TokK.RParen, "expected )")
+    want(u, TokK.Semi, "expected ;")
+    if not message and not u.mode.at_least_c23()
+        unit_fail(u, kw.line, "static assertion")
+        return
+    if u.failed
+        return
+    let val: i64 = eval_int(u, ex)
+    if u.failed
+        return
+    if val == 0
+        unit_fail(u, kw.line, "static assertion")
+
+fn parse_external(u: @&Unit) -> i64
+    skip_attributes(u)
+    if peek_k(u) == TokK.Ident and static_assert_name(u, peek(u))
+        parse_static_assert(u)
+        return -1
+    var spec: Spec = Spec { ty: u.ty_int, base: -1 }
+    if starts_decl(u)
+        spec = parse_specs(u)
+    else if u.mode.allows_implicit_int() and (peek_k(u) == TokK.Ident or peek_k(u) == TokK.Star or peek_k(u) == TokK.LParen)
+        spec.ty = u.ty_int
+        spec.saw = true
+    else
+        let bad: Tok = bump(u)
+        unit_fail(u, bad.line, "expected a declaration")
+        return -1
+    if peek_k(u) == TokK.Semi
+        let semi: Tok = bump(u)
+        u.line = semi.line
+        return -1
+    let d: Decl = parse_declarator(u, spec.ty)
+    if is_func_def(u, d.ty)
+        return parse_function(u, spec, d)
+    parse_vars_from(u, spec, d, true)
+
+fn is_func_def(u: @&Unit, ty: i64) -> bool
+    if ty_at(u, ty).k != Tk.Func
+        return false
+    if peek_k(u) == TokK.LBrace
+        return true
+    let flags: i64 = ty_at(u, ty).flags
+    (flags & TF_PROTO) == 0 and starts_decl(u)
+
+fn parse_function(u: @&Unit, spec: Spec, d: Decl) -> i64
+    let ft: Ty = ty_at(u, d.ty)
+    if u.mode.rejects_old_style() and (ft.flags & TF_PROTO) == 0 and ft.count > 0
+        unit_fail(u, d.line, "old-style function definition")
+    var sid: i64 = lookup(u, d.name, false)
+    if sid >= 0 and u.syms.get(sid).scope == u.scope and u.syms.get(sid).sk == Sk.Func
+        var prev: Sym = u.syms.get(sid)
+        if (prev.flags & SF_DEFINED) != 0
+            unit_fail(u, d.line, "redefinition")
+        prev.ty = d.ty
+        prev.flags = prev.flags | SF_DEFINED | fn_spec_flags(spec)
+        sym_set(u, sid, prev)
+    else
+        var fl: i64 = SF_GLOBAL | SF_DEFINED | fn_spec_flags(spec)
+        if spec.storage == ST_STATIC
+            fl = fl | SF_STATIC
+        sid = add_sym(u, d.name, Sk.Func, d.ty, fl)
+    u.cur_func = sid
+    u.local_end = LOCAL_BASE
+    let pscope: i64 = push_scope(u)
+    u.fn_scope = pscope
+    let proto: bool = (ty_at(u, d.ty).flags & TF_PROTO) != 0
+    declare_params(u, d.ty)
+    if not proto
+        while starts_decl(u) and peek_k(u) != TokK.LBrace and not u.failed
+            parse_old_params(u)
+    # Offsets follow the declarations. An old-style float arrives as a double.
+    layout_params(u, pscope, proto)
+    # Aggregate returns arrive through %r10. The slot keeps that pointer.
+    var ret_at: i64 = -1
+    if is_aggr(ty_at(u, ft.base).k)
+        ret_at = alloc_local(u, 8, 8)
+    let body: i64 = parse_compound(u)
+    check_labels(u, pscope)
+    let frame: i64 = frame_size(u)
+    if sid >= 0
+        var srow: Sym = u.syms.get(sid)
+        srow.val = frame
+        srow.off = pscope
+        sym_set(u, sid, srow)
+    u.local_end = LOCAL_BASE
+    pop_scope(u)
+    u.fn_scope = 0
+    u.cur_func = -1
+    mk(u, Nk.Func, Op.None, d.ty, body, ret_at, pscope, -1, sid, d.line, d.name)
+
+fn declare_params(u: @&Unit, fty: i64)
+    var p: i64 = ty_at(u, fty).extra
+    var i: i64 = 0
+    while p >= 0
+        let param: Param = u.params.get(p)
+        let sid: i64 = add_sym(u, param.name, Sk.Var, param.ty, SF_PARAM)
+        if sid >= 0
+            var row: Sym = u.syms.get(sid)
+            row.val = i + 1
+            sym_set(u, sid, row)
+        i += 1
+        p = param.next
+
+# Register and stack cursors while parameters are placed.
+struct ParamRegs
+    gpr: i64
+    xmm: i64
+    stack: i64
+
+fn layout_params(u: @&Unit, scope: i64, proto: bool)
+    var regs: ParamRegs = ParamRegs { gpr: 0, xmm: 0, stack: 0 }
+    for i in 0..u.syms.len
+        let s: Sym = u.syms.get(i)
+        if (s.flags & SF_PARAM) != 0 and s.scope == scope
+            place_param(u, i, proto, @&regs)
+
+fn place_param(u: @&Unit, sid: i64, proto: bool, regs: @&ParamRegs)
+    var row: Sym = u.syms.get(sid)
+    let pk: Tk = ty_at(u, row.ty).k
+    let widened: bool = (not proto) and pk == Tk.Float
+    if is_aggr(pk)
+        var asz: i64 = ty_at(u, row.ty).size
+        var aal: i64 = ty_at(u, row.ty).align
+        if asz < 1
+            asz = 1
+        if aal < 1
+            aal = 1
+        row.off = alloc_local(u, asz, aal)
+        if regs.gpr < 6
+            regs.gpr += 1
+        else
+            regs.stack += 1
+    else if pk == Tk.LDouble
+        # The 16-byte image stays on the stack. libc reads it there.
+        row.off = 16 + regs.stack * 8
+        regs.stack += 2
+    else if widened
+        # The object is a float. The caller passed a double.
+        row.off = alloc_local(u, 4, 4)
+        if regs.xmm < 8
+            regs.xmm += 1
+        else
+            regs.stack += 1
+    else
+        var in_reg: bool = false
+        if is_real(pk)
+            if regs.xmm < 8
+                in_reg = true
+                regs.xmm += 1
+        else
+            if regs.gpr < 6
+                in_reg = true
+                regs.gpr += 1
+        if in_reg
+            var sz: i64 = ty_at(u, row.ty).size
+            var al: i64 = ty_at(u, row.ty).align
+            if sz < 8
+                sz = 8
+            if al < 8
+                al = 8
+            row.off = alloc_local(u, sz, al)
+        else
+            row.off = 16 + regs.stack * 8
+            regs.stack += 1
+    sym_set(u, sid, row)
+
+fn parse_old_params(u: @&Unit)
+    let spec: Spec = parse_specs(u)
+    loop
+        if u.failed
+            break
+        let d: Decl = parse_declarator(u, spec.ty)
+        let id: i64 = lookup(u, d.name, false)
+        if id >= 0
+            var row: Sym = u.syms.get(id)
+            row.ty = decay_param(u, d.ty)
+            sym_set(u, id, row)
+        if not eat(u, TokK.Comma)
+            break
+    want(u, TokK.Semi, "expected ;")
+
+fn check_labels(u: @&Unit, scope: i64)
+    var i: i64 = 0
+    while i < u.syms.len
+        let s: Sym = u.syms.get(i)
+        if s.sk == Sk.Label and s.scope == scope and (s.flags & SF_DEFINED) == 0
+            unit_fail(u, u.line, "undefined label")
+        i += 1
+
+fn parse_vars_from(u: @&Unit, spec: Spec, first: Decl, is_global: bool) -> i64
+    if spec.storage == ST_TYPEDEF
+        var d: Decl = first
+        loop
+            var stored: i64 = d.ty
+            if u.mode.at_least_c23() and d.name.eq("nullptr_t") and
+                ty_at(u, d.ty).k == Tk.Pointer
+                stored = u.ty_nullptr
+            let sid: i64 = add_sym(u, d.name, Sk.Typedef, stored, 0)
+            if sid < 0
+                u.oom = true
+            if not eat(u, TokK.Comma)
+                break
+            d = parse_declarator(u, spec.ty)
+        want(u, TokK.Semi, "expected ;")
+        return -1
+    var list: Lst = Lst { first: -1, last: -1 }
+    var cur: Decl = first
+    loop
+        let n: i64 = make_var(u, spec, cur, is_global)
+        list_add(u, @&list, n)
+        if not eat(u, TokK.Comma)
+            break
+        cur = parse_declarator(u, spec.ty)
+    want(u, TokK.Semi, "expected ;")
+    list.first
+
+fn make_var(u: @&Unit, spec: Spec, d: Decl, is_global: bool) -> i64
+    var init: i64 = -1
+    if eat(u, TokK.Eq)
+        init = parse_initializer(u)
+    var ty: i64 = d.ty
+    if spec.deduce
+        ty = deduced_type(u, spec, d, init)
+    else
+        ty = complete_array(u, d.ty, init)
+        if init >= 0
+            let ik: Tk = ty_at(u, ty).k
+            if ik != Tk.Array and ik != Tk.Struct and ik != Tk.Union and ik != Tk.Func
+                init = cast_to(u, init, ty)
+    let declared: Ty = ty_at(u, ty)
+    if reject_fn_spec(u, spec, ty, d.line)
+        return -1
+    if declared.k == Tk.Array and contains_fam(u, declared.base)
+        unit_fail(u, d.line, "flexible array")
+    if is_global or spec.storage == ST_EXTERN
+        return make_global(u, spec, d.name, ty, init, d.line)
+    make_local(u, spec, d.name, ty, init, d.line)
+
+# The type of `auto x = init`. A pointer or array declarator is not deduced.
+fn deduced_type(u: @&Unit, spec: Spec, d: Decl, init: i64) -> i64
+    if init < 0
+        unit_fail(u, d.line, "auto needs an initializer")
+        return u.ty_int
+    if d.ty != spec.ty
+        unit_fail(u, d.line, "auto")
+        return u.ty_int
+    value_ty(u, init)
+
+fn fn_spec_flags(spec: Spec) -> i64
+    var fl: i64 = 0
+    if spec.fn_noreturn
+        fl = fl | SF_NORETURN
+    if spec.fn_inline
+        fl = fl | SF_INLINE
+    fl
+
+# `inline` and `_Noreturn` belong on a function. An object is rejected.
+fn reject_fn_spec(u: @&Unit, spec: Spec, ty: i64, line: i64) -> bool
+    if ty_at(u, ty).k == Tk.Func
+        return false
+    if spec.fn_noreturn
+        unit_fail(u, line, "noreturn")
+        return true
+    if spec.fn_inline
+        unit_fail(u, line, "inline")
+        return true
+    false
+
+fn declare_func(u: @&Unit, spec: Spec, name: StrView, ty: i64) -> i64
+    let existing: i64 = lookup(u, name, false)
+    if existing >= 0 and u.syms.get(existing).scope == 0 and u.syms.get(existing).sk == Sk.Func
+        var prev: Sym = u.syms.get(existing)
+        prev.flags = prev.flags | fn_spec_flags(spec)
+        sym_set(u, existing, prev)
+        return -1
+    var flags: i64 = SF_GLOBAL | fn_spec_flags(spec)
+    if spec.storage == ST_STATIC
+        flags = flags | SF_STATIC
+    if spec.storage == ST_EXTERN
+        flags = flags | SF_EXTERN
+    let sid: i64 = add_sym(u, name, Sk.Func, ty, flags)
+    if sid < 0
+        u.oom = true
+    -1
+
+# A `_Alignas` stricter than the type. Zero keeps the type's alignment.
+fn raised_align(u: @&Unit, spec: Spec, ty: i64, line: i64) -> i64
+    var natural: i64 = ty_at(u, ty).align
+    if natural < 1
+        natural = 1
+    if spec.align > natural
+        return spec.align
+    if spec.align > 0 and spec.align < natural
+        unit_fail(u, line, "alignment")
+    0
+
+fn note_sym_align(u: @&Unit, spec: Spec, ty: i64, line: i64, sid: i64)
+    if sid < 0
+        return
+    let raised: i64 = raised_align(u, spec, ty, line)
+    if raised <= 0
+        return
+    var slot: Sym = u.syms.get(sid)
+    slot.align = raised
+    sym_set(u, sid, slot)
+
+fn note_field_align(u: @&Unit, spec: Spec, ty: i64, line: i64, fid: i64)
+    let raised: i64 = raised_align(u, spec, ty, line)
+    if raised <= 0
+        return
+    var slot: Field = u.fields.get(fid)
+    slot.align = raised
+    u.fields.set(fid, slot)
+
+fn make_global(u: @&Unit, spec: Spec, name: StrView, ty: i64, init: i64, line: i64) -> i64
+    if ty_at(u, ty).k == Tk.Func
+        return declare_func(u, spec, name, ty)
+    let existing: i64 = lookup(u, name, false)
+    if existing >= 0 and u.syms.get(existing).scope == 0 and u.syms.get(existing).sk == Sk.Var
+        var row: Sym = u.syms.get(existing)
+        if init >= 0
+            if (row.flags & SF_DEFINED) != 0
+                unit_fail(u, line, "redefinition")
+                return -1
+            row.flags = row.flags | SF_DEFINED
+            if (row.flags & SF_EXTERN) != 0
+                row.flags = row.flags - SF_EXTERN
+            row.ty = ty
+            sym_set(u, existing, row)
+            note_constexpr(u, spec, existing, init, line)
+            let nid: i64 = find_var_node(u, existing)
+            if nid >= 0
+                var nd: Node = u.nodes.get(nid)
+                nd.a = init
+                u.nodes.set(nid, nd)
+                return -1
+            return mk(u, Nk.Var, Op.None, ty, init, -1, -1, -1, existing, line, name)
+        if spec.storage != ST_EXTERN and (row.flags & SF_EXTERN) != 0
+            row.flags = row.flags - SF_EXTERN
+            row.ty = ty
+            sym_set(u, existing, row)
+            if find_var_node(u, existing) < 0
+                return mk(u, Nk.Var, Op.None, ty, -1, -1, -1, -1, existing, line, name)
+        return -1
+    var flags: i64 = SF_GLOBAL
+    if spec.storage == ST_STATIC
+        flags = flags | SF_STATIC
+    if spec.storage == ST_EXTERN
+        flags = flags | SF_EXTERN
+    if init >= 0
+        flags = flags | SF_DEFINED
+    let sid: i64 = add_sym(u, name, Sk.Var, ty, flags)
+    note_constexpr(u, spec, sid, init, line)
+    note_sym_align(u, spec, ty, line, sid)
+    if spec.storage == ST_EXTERN and init < 0
+        return -1
+    mk(u, Nk.Var, Op.None, ty, init, -1, -1, -1, sid, line, name)
+
+fn make_local(u: @&Unit, spec: Spec, name: StrView, ty: i64, init: i64, line: i64) -> i64
+    if ty_at(u, ty).k == Tk.Func
+        let known: i64 = lookup(u, name, false)
+        if known >= 0 and u.syms.get(known).sk == Sk.Func
+            return -1
+        var fflags: i64 = SF_GLOBAL | fn_spec_flags(spec)
+        if spec.storage == ST_EXTERN
+            fflags = fflags | SF_EXTERN
+        if spec.storage == ST_STATIC
+            fflags = fflags | SF_STATIC
+        let sidf: i64 = add_sym(u, name, Sk.Func, ty, fflags)
+        if sidf < 0
+            u.oom = true
+        return -1
+    if spec.storage == ST_EXTERN
+        let sid: i64 = add_sym(u, name, Sk.Var, ty, SF_EXTERN | SF_GLOBAL)
+        return mk(u, Nk.Var, Op.None, ty, -1, -1, -1, -1, sid, line, name)
+    if spec.storage == ST_STATIC
+        let sid2: i64 = add_sym(u, name, Sk.Var, ty, SF_STATIC)
+        note_constexpr(u, spec, sid2, init, line)
+        note_sym_align(u, spec, ty, line, sid2)
+        return mk(u, Nk.Var, Op.None, ty, init, -1, -1, -1, sid2, line, name)
+    # A block-scope thread-local needs static or extern. File scope is a global.
+    if spec.thread
+        unit_fail(u, line, "thread storage")
+        return -1
+    let sid3: i64 = add_sym(u, name, Sk.Var, ty, 0)
+    if sid3 >= 0
+        var row: Sym = u.syms.get(sid3)
+        let declared: Ty = ty_at(u, ty)
+        if declared.k == Tk.Array and declared.count < 0 and declared.extra >= 0
+            row.flags = row.flags | SF_VLA
+            row.off = alloc_local(u, 8, 8)
+        else
+            var sz: i64 = declared.size
+            var al: i64 = declared.align
+            if sz < 1
+                sz = 1
+            if al < 1
+                al = 1
+            # The specifier applies to this object. The shared type keeps its own alignment.
+            let raised: i64 = raised_align(u, spec, ty, line)
+            if raised > al
+                al = raised
+            row.off = alloc_local(u, sz, al)
+        sym_set(u, sid3, row)
+    note_constexpr(u, spec, sid3, init, line)
+    mk(u, Nk.Var, Op.None, ty, init, -1, -1, -1, sid3, line, name)
+
+# Remember an integer constant so a later constant expression can name it.
+fn note_constexpr(u: @&Unit, spec: Spec, sid: i64, init: i64, line: i64)
+    if not spec.constexp or sid < 0
+        return
+    if init < 0
+        unit_fail(u, line, "expected a constant")
+        return
+    let folded: i64 = eval_int(u, init)
+    if u.failed
+        return
+    var row: Sym = u.syms.get(sid)
+    row.val = folded
+    row.flags = row.flags | SF_CONSTEXP
+    sym_set(u, sid, row)
+
+fn find_var_node(u: @&Unit, sym: i64) -> i64
+    var i: i64 = 0
+    while i < u.nodes.len
+        let n: Node = u.nodes.get(i)
+        if n.k == Nk.Var and n.ival == sym
+            return i
+        i += 1
+    -1
+
+struct Walk
+    it: i64
+
+fn list_designated(u: @&Unit, init: i64) -> bool
+    var it: i64 = u.nodes.get(init).a
+    while it >= 0
+        let item: Node = u.nodes.get(it)
+        if item.c == 1 or item.name.len > 0
+            return true
+        it = item.next
+    false
+
+fn walk_brace(u: @&Unit, it: i64) -> bool
+    if it < 0
+        return false
+    let expr: i64 = u.nodes.get(it).a
+    expr >= 0 and u.nodes.get(expr).k == Nk.InitList
+
+# How many array elements a flat initializer occupies.
+fn elided_len(u: @&Unit, elem: i64, init: i64) -> i64
+    var w: Walk = Walk { it: u.nodes.get(init).a }
+    var n: i64 = 0
+    while w.it >= 0
+        let before: i64 = w.it
+        skip_object(u, elem, @&w)
+        n += 1
+        if w.it == before
+            w.it = u.nodes.get(before).next
+    n
+
+fn skip_object(u: @&Unit, ty: i64, w: @&Walk)
+    let row: Ty = ty_at(u, ty)
+    if (row.k == Tk.Array or row.k == Tk.Struct or row.k == Tk.Union) and walk_brace(u, w.it)
+        w.it = u.nodes.get(w.it).next
+        return
+    if row.k == Tk.Array
+        var j: i64 = 0
+        var count: i64 = row.count
+        if count < 0
+            count = 0
+        while j < count
+            skip_object(u, row.base, w)
+            j += 1
+        return
+    if row.k == Tk.Struct
+        var f: i64 = row.extra
+        while f >= 0
+            skip_object(u, u.fields.get(f).ty, w)
+            f = u.fields.get(f).next
+        return
+    if row.k == Tk.Union
+        if row.extra >= 0
+            skip_object(u, u.fields.get(row.extra).ty, w)
+        return
+    if w.it >= 0
+        w.it = u.nodes.get(w.it).next
+
+fn complete_array(u: @&Unit, ty: i64, init: i64) -> i64
+    let row: Ty = ty_at(u, ty)
+    if row.k != Tk.Array or row.count >= 0 or init < 0
+        return ty
+    let n: Node = u.nodes.get(init)
+    if n.k == Nk.Str
+        var chars: i64 = u.strs.get(n.ival).len + 1
+        let form: i64 = u.strs.get(n.ival).form
+        if form != 0
+            chars = code_units(str_bytes(u, n.ival), form) + 1
+        return ty_array(u, row.base, chars)
+    if n.k != Nk.InitList
+        return ty
+    let elem: Ty = ty_at(u, row.base)
+    if (elem.k == Tk.Struct or elem.k == Tk.Union or elem.k == Tk.Array) and not list_designated(u, init)
+        return ty_array(u, row.base, elided_len(u, row.base, init))
+    var pos: i64 = 0
+    var max_i: i64 = -1
+    var it: i64 = n.a
+    while it >= 0
+        let item: Node = u.nodes.get(it)
+        var slot: i64 = pos
+        if item.c == 1
+            slot = item.ival
+        if slot > max_i
+            max_i = slot
+        pos = slot + 1
+        it = item.next
+    ty_array(u, row.base, max_i + 1)
+
+fn parse_declarator(u: @&Unit, base: i64) -> Decl
+    var ty: i64 = base
+    while peek_k(u) == TokK.Star
+        let star: Tok = bump(u)
+        u.line = star.line
+        var pqual: i64 = 0
+        while is_qual(peek_k(u))
+            let q: Tok = bump(u)
+            u.line = q.line
+            if q.k == TokK.KwConst
+                pqual = pqual | TF_CONST
+            else if q.k == TokK.KwRestrict
+                pqual = pqual | TF_RESTRICT
+        ty = ty_ptr(u, ty)
+        ty = apply_qual(u, ty, pqual)
+    if peek_k(u) == TokK.LParen and is_grouping(u)
+        let start: i64 = u.ti
+        let open: Tok = bump(u)
+        let skipped: Decl = parse_declarator(u, u.ty_int)
+        if skipped.line < 0
+            u.oom = true
+        if not want(u, TokK.RParen, "expected )")
+            return Decl { name: strview_empty(), ty: ty, line: open.line }
+        ty = apply_suffixes(u, ty)
+        let end_ti: i64 = u.ti
+        u.ti = start + 1
+        let inner: Decl = parse_declarator(u, ty)
+        u.ti = end_ti
+        return inner
+    var name: StrView = strview_empty()
+    var line: i64 = peek(u).line
+    if peek_k(u) == TokK.Ident
+        let id: Tok = bump(u)
+        name = id.text
+        line = id.line
+    ty = apply_suffixes(u, ty)
+    Decl { name: name, ty: ty, line: line }
+
+fn is_grouping(u: @&Unit) -> bool
+    let n: TokK = next_k(u)
+    if n == TokK.Star or n == TokK.LParen or n == TokK.LBrack
+        return true
+    if n != TokK.Ident
+        return false
+    lookup_typedef(u, u.toks.get(u.ti + 1).text) < 0
+
+struct ArrSize
+    len: i64
+    expr: i64
+    vla: bool
+
+# The bracket nearest the name is the outer array: `int a[2][4]` is
+# array[2] of array[4] of int. Recursing first applies the inner suffix.
+fn apply_suffixes(u: @&Unit, base: i64) -> i64
+    if u.failed
+        return base
+    if peek_k(u) == TokK.LBrack
+        let sz: ArrSize = read_array(u)
+        let inner: i64 = apply_suffixes(u, base)
+        if sz.vla
+            return ty_vla(u, inner, sz.expr)
+        return ty_array(u, inner, sz.len)
+    if peek_k(u) == TokK.LParen
+        let fn_ty: i64 = func_suffix(u, base)
+        return apply_suffixes(u, fn_ty)
+    base
+
+fn read_array(u: @&Unit) -> ArrSize
+    let br: Tok = bump(u)
+    u.line = br.line
+    while peek_k(u) == TokK.KwStatic or is_qual(peek_k(u))
+        let skipped: Tok = bump(u)
+        u.line = skipped.line
+    if peek_k(u) == TokK.Star
+        let star: Tok = bump(u)
+        u.line = star.line
+        want(u, TokK.RBrack, "expected ]")
+        return ArrSize { len: -1, expr: -1, vla: true }
+    if peek_k(u) == TokK.RBrack
+        let rb: Tok = bump(u)
+        u.line = rb.line
+        return ArrSize { len: -1, expr: -1, vla: false }
+    let expr: i64 = parse_assign(u)
+    want(u, TokK.RBrack, "expected ]")
+    if u.failed
+        return ArrSize { len: -1, expr: expr, vla: true }
+    let was: bool = u.failed
+    let n: i64 = eval_int(u, expr)
+    if not was and u.failed
+        u.failed = false
+        u.err.clear()
+        return ArrSize { len: -1, expr: expr, vla: true }
+    ArrSize { len: n, expr: -1, vla: false }
+
+fn func_suffix(u: @&Unit, ret: i64) -> i64
+    let open: Tok = bump(u)
+    if eat(u, TokK.RParen)
+        var flags: i64 = 0
+        if u.mode.rejects_old_style()
+            flags = TF_PROTO
+        return ty_func(u, ret, -1, 0, flags)
+    if peek_k(u) == TokK.KwVoid and next_k(u) == TokK.RParen
+        let v: Tok = bump(u)
+        u.line = v.line
+        let rp: Tok = bump(u)
+        u.line = rp.line
+        return ty_func(u, ret, -1, 0, TF_PROTO)
+    if looks_like_ident_list(u)
+        if u.mode.rejects_old_style()
+            unit_fail(u, open.line, "old-style function definition")
+        var first: i64 = -1
+        var prev: i64 = -1
+        var count: i64 = 0
+        loop
+            if peek_k(u) != TokK.Ident
+                break
+            let id: Tok = bump(u)
+            let pid: i64 = add_param(u, id.text, u.ty_int)
+            if first < 0
+                first = pid
+            else
+                link_param(prev, pid, u)
+            prev = pid
+            count += 1
+            if not eat(u, TokK.Comma)
+                break
+        want(u, TokK.RParen, "expected )")
+        return ty_func(u, ret, first, count, 0)
+    var first2: i64 = -1
+    var prev2: i64 = -1
+    var count2: i64 = 0
+    var flags2: i64 = TF_PROTO
+    loop
+        if u.failed
+            break
+        if peek_k(u) == TokK.Ellipsis
+            let dots: Tok = bump(u)
+            u.line = dots.line
+            flags2 = flags2 | TF_VARIADIC
+            break
+        let p: Decl = parse_param(u)
+        let pid2: i64 = add_param(u, p.name, p.ty)
+        if first2 < 0
+            first2 = pid2
+        else
+            link_param(prev2, pid2, u)
+        prev2 = pid2
+        count2 += 1
+        if not eat(u, TokK.Comma)
+            break
+    want(u, TokK.RParen, "expected )")
+    if not u.mode.at_least_c89()
+        unit_fail(u, open.line, "prototype")
+    ty_func(u, ret, first2, count2, flags2)
+
+fn looks_like_ident_list(u: @&Unit) -> bool
+    if peek_k(u) != TokK.Ident
+        return false
+    if lookup_typedef(u, peek(u).text) >= 0
+        return false
+    let save: i64 = u.ti
+    var ok: bool = true
+    loop
+        if peek_k(u) != TokK.Ident
+            ok = false
+            break
+        let id: Tok = bump(u)
+        u.line = id.line
+        if eat(u, TokK.Comma)
+            continue
+        if peek_k(u) != TokK.RParen
+            ok = false
+        break
+    u.ti = save
+    ok
+
+fn parse_param(u: @&Unit) -> Decl
+    let spec: Spec = parse_specs(u)
+    if peek_k(u) == TokK.RParen or peek_k(u) == TokK.Comma or peek_k(u) == TokK.Ellipsis
+        return Decl { name: strview_empty(), ty: decay_param(u, spec.ty), line: peek(u).line }
+    var d: Decl = parse_declarator(u, spec.ty)
+    d.ty = decay_param(u, d.ty)
+    d
+
+fn decay_param(u: @&Unit, ty: i64) -> i64
+    let row: Ty = ty_at(u, ty)
+    if row.k == Tk.Array
+        return ty_ptr(u, row.base)
+    if row.k == Tk.Func
+        return ty_ptr(u, ty)
+    ty
+
+fn parse_compound(u: @&Unit) -> i64
+    let brace: Tok = peek(u)
+    if not want(u, TokK.LBrace, "expected {")
+        return -1
+    let sc: i64 = push_scope(u)
+    var list: Lst = Lst { first: -1, last: -1 }
+    while peek_k(u) != TokK.RBrace and peek_k(u) != TokK.Eof and not u.failed
+        let st: i64 = parse_stmt(u)
+        list_add(u, @&list, st)
+        if sc < 0
+            u.oom = true
+    want(u, TokK.RBrace, "expected }")
+    pop_scope(u)
+    mk(u, Nk.Block, Op.None, u.ty_void, list.first, -1, -1, -1, 0, brace.line, strview_empty())
+
+fn parse_stmt(u: @&Unit) -> i64
+    if u.failed
+        return -1
+    skip_attributes(u)
+    if u.failed
+        return -1
+    if peek_k(u) == TokK.Ident and next_k(u) == TokK.Colon
+        return parse_label(u)
+    let k: TokK = peek_k(u)
+    if k == TokK.LBrace
+        return parse_compound(u)
+    if k == TokK.KwIf
+        return parse_if(u)
+    if k == TokK.KwWhile
+        return parse_while(u)
+    if k == TokK.KwDo
+        return parse_do(u)
+    if k == TokK.KwFor
+        return parse_for(u)
+    if k == TokK.KwSwitch
+        return parse_switch(u)
+    if k == TokK.KwCase
+        return parse_case(u)
+    if k == TokK.KwDefault
+        return parse_default(u)
+    if k == TokK.KwBreak
+        let br: Tok = bump(u)
+        want(u, TokK.Semi, "expected ;")
+        return mk(u, Nk.Break, Op.None, u.ty_void, -1, -1, -1, -1, 0, br.line, strview_empty())
+    if k == TokK.KwContinue
+        let cn: Tok = bump(u)
+        want(u, TokK.Semi, "expected ;")
+        return mk(u, Nk.Continue, Op.None, u.ty_void, -1, -1, -1, -1, 0, cn.line, strview_empty())
+    if k == TokK.KwGoto
+        return parse_goto(u)
+    if k == TokK.KwReturn
+        return parse_return(u)
+    if k == TokK.Ident and static_assert_name(u, peek(u))
+        parse_static_assert(u)
+        return -1
+    if starts_decl(u)
+        return parse_local_decl(u)
+    if eat(u, TokK.Semi)
+        return -1
+    let line: i64 = peek(u).line
+    let e: i64 = parse_expr(u)
+    want(u, TokK.Semi, "expected ;")
+    mk(u, Nk.ExprStmt, Op.None, u.ty_void, e, -1, -1, -1, 0, line, strview_empty())
+
+fn parse_local_decl(u: @&Unit) -> i64
+    let spec: Spec = parse_specs(u)
+    if peek_k(u) == TokK.Semi
+        let semi: Tok = bump(u)
+        u.line = semi.line
+        return -1
+    let d: Decl = parse_declarator(u, spec.ty)
+    if is_func_def(u, d.ty)
+        unit_fail(u, d.line, "nested function")
+        return -1
+    parse_vars_from(u, spec, d, false)
+
+fn parse_label(u: @&Unit) -> i64
+    let name: Tok = bump(u)
+    let colon: Tok = bump(u)
+    u.line = colon.line
+    let sid: i64 = label_sym(u, name.text)
+    if sid >= 0
+        var row: Sym = u.syms.get(sid)
+        row.flags = row.flags | SF_DEFINED
+        if row.val == 0
+            row.val = new_label(u)
+        sym_set(u, sid, row)
+    let st: i64 = parse_stmt(u)
+    mk(u, Nk.Label, Op.None, u.ty_void, st, -1, -1, -1, sid, name.line, name.text)
+
+fn label_sym(u: @&Unit, name: StrView) -> i64
+    var i: i64 = u.syms.len - 1
+    while i >= 0
+        let s: Sym = u.syms.get(i)
+        if s.sk == Sk.Label and s.scope == u.fn_scope and s.name.eq(name)
+            return i
+        i -= 1
+    let saved: i64 = u.scope
+    u.scope = u.fn_scope
+    let id: i64 = add_sym(u, name, Sk.Label, u.ty_void, 0)
+    u.scope = saved
+    id
+
+fn parse_goto(u: @&Unit) -> i64
+    let kw: Tok = bump(u)
+    if peek_k(u) != TokK.Ident
+        unit_fail(u, kw.line, "expected a label")
+        return -1
+    let name: Tok = bump(u)
+    want(u, TokK.Semi, "expected ;")
+    let sid: i64 = label_sym(u, name.text)
+    if sid >= 0
+        var row: Sym = u.syms.get(sid)
+        if row.val == 0
+            row.val = new_label(u)
+            sym_set(u, sid, row)
+    mk(u, Nk.Goto, Op.None, u.ty_void, -1, -1, -1, -1, sid, kw.line, name.text)
+
+fn parse_return(u: @&Unit) -> i64
+    let kw: Tok = bump(u)
+    var e: i64 = -1
+    if peek_k(u) != TokK.Semi
+        e = parse_expr(u)
+        if u.cur_func >= 0
+            let ret: i64 = ty_at(u, u.syms.get(u.cur_func).ty).base
+            if ty_at(u, ret).k != Tk.Void
+                e = cast_to(u, e, ret)
+    want(u, TokK.Semi, "expected ;")
+    mk(u, Nk.Return, Op.None, u.ty_void, e, -1, -1, -1, 0, kw.line, strview_empty())
+
+fn parse_if(u: @&Unit) -> i64
+    let kw: Tok = bump(u)
+    want(u, TokK.LParen, "expected (")
+    let cond: i64 = parse_expr(u)
+    want(u, TokK.RParen, "expected )")
+    let th: i64 = parse_stmt(u)
+    var el: i64 = -1
+    if eat(u, TokK.KwElse)
+        el = parse_stmt(u)
+    mk(u, Nk.If, Op.None, u.ty_void, cond, th, el, -1, 0, kw.line, strview_empty())
+
+fn parse_while(u: @&Unit) -> i64
+    let kw: Tok = bump(u)
+    want(u, TokK.LParen, "expected (")
+    let cond: i64 = parse_expr(u)
+    want(u, TokK.RParen, "expected )")
+    let body: i64 = parse_stmt(u)
+    mk(u, Nk.While, Op.None, u.ty_void, cond, body, -1, -1, 0, kw.line, strview_empty())
+
+fn parse_do(u: @&Unit) -> i64
+    let kw: Tok = bump(u)
+    let body: i64 = parse_stmt(u)
+    want(u, TokK.KwWhile, "expected while")
+    want(u, TokK.LParen, "expected (")
+    let cond: i64 = parse_expr(u)
+    want(u, TokK.RParen, "expected )")
+    want(u, TokK.Semi, "expected ;")
+    mk(u, Nk.Do, Op.None, u.ty_void, body, cond, -1, -1, 0, kw.line, strview_empty())
+
+fn parse_for(u: @&Unit) -> i64
+    let kw: Tok = bump(u)
+    want(u, TokK.LParen, "expected (")
+    let sc: i64 = push_scope(u)
+    var init: i64 = -1
+    if peek_k(u) != TokK.Semi
+        if starts_decl(u)
+            if not u.mode.at_least_c99()
+                unit_fail(u, peek(u).line, "declaration in for")
+            init = parse_local_decl(u)
+        else
+            init = parse_expr(u)
+            want(u, TokK.Semi, "expected ;")
+    else
+        let semi: Tok = bump(u)
+        u.line = semi.line
+    var test: i64 = -1
+    if peek_k(u) != TokK.Semi
+        test = parse_expr(u)
+    want(u, TokK.Semi, "expected ;")
+    var step: i64 = -1
+    if peek_k(u) != TokK.RParen
+        step = parse_expr(u)
+    want(u, TokK.RParen, "expected )")
+    let body: i64 = parse_stmt(u)
+    pop_scope(u)
+    if sc < 0
+        u.oom = true
+    mk(u, Nk.For, Op.None, u.ty_void, init, test, step, body, 0, kw.line, strview_empty())
+
+fn parse_switch(u: @&Unit) -> i64
+    let kw: Tok = bump(u)
+    want(u, TokK.LParen, "expected (")
+    let e: i64 = parse_expr(u)
+    want(u, TokK.RParen, "expected )")
+    let body: i64 = parse_stmt(u)
+    mk(u, Nk.Switch, Op.None, u.ty_void, e, body, -1, -1, 0, kw.line, strview_empty())
+
+fn parse_case(u: @&Unit) -> i64
+    let kw: Tok = bump(u)
+    let e: i64 = parse_cond(u)
+    let v: i64 = eval_int(u, e)
+    want(u, TokK.Colon, "expected :")
+    let st: i64 = parse_stmt(u)
+    mk(u, Nk.Case, Op.None, u.ty_void, st, -1, 0, -1, v, kw.line, strview_empty())
+
+fn parse_default(u: @&Unit) -> i64
+    let kw: Tok = bump(u)
+    want(u, TokK.Colon, "expected :")
+    let st: i64 = parse_stmt(u)
+    mk(u, Nk.Default, Op.None, u.ty_void, st, -1, 0, -1, 0, kw.line, strview_empty())
+
+fn parse_initializer(u: @&Unit) -> i64
+    if peek_k(u) != TokK.LBrace
+        return parse_assign(u)
+    let br: Tok = bump(u)
+    var first: i64 = -1
+    var prev: i64 = -1
+    while peek_k(u) != TokK.RBrace and peek_k(u) != TokK.Eof and not u.failed
+        var name: StrView = strview_empty()
+        var index: i64 = 0
+        var indexed: i64 = 0
+        if eat(u, TokK.Dot)
+            if peek_k(u) != TokK.Ident
+                unit_fail(u, br.line, "expected a field name")
+                break
+            let id: Tok = bump(u)
+            name = id.text
+            want(u, TokK.Eq, "expected =")
+        else if eat(u, TokK.LBrack)
+            let ex: i64 = parse_cond(u)
+            index = eval_int(u, ex)
+            indexed = 1
+            want(u, TokK.RBrack, "expected ]")
+            want(u, TokK.Eq, "expected =")
+        let expr: i64 = parse_initializer(u)
+        let item: i64 = mk(u, Nk.Item, Op.None, u.ty_void, expr, -1, indexed, -1, index, br.line, name)
+        if first < 0
+            first = item
+        else
+            node_set_next(u, prev, item)
+        prev = item
+        if not eat(u, TokK.Comma)
+            break
+    want(u, TokK.RBrace, "expected }")
+    mk(u, Nk.InitList, Op.None, u.ty_void, first, -1, -1, -1, 0, br.line, strview_empty())
+
+fn parse_expr(u: @&Unit) -> i64
+    var left: i64 = parse_assign(u)
+    while eat(u, TokK.Comma)
+        let right: i64 = parse_assign(u)
+        let ty: i64 = value_ty(u, right)
+        left = mk(u, Nk.Comma, Op.None, ty, left, right, -1, -1, 0, u.line, strview_empty())
+    left
+
+fn parse_assign(u: @&Unit) -> i64
+    let left: i64 = parse_cond(u)
+    let op: Op = assign_op(peek_k(u))
+    if op == Op.None
+        return left
+    let tok: Tok = bump(u)
+    let right: i64 = parse_assign(u)
+    finish_assign(u, left, op, right, tok.line)
+
+fn parse_cond(u: @&Unit) -> i64
+    let cond: i64 = parse_level(u, 1)
+    if not eat(u, TokK.Quest)
+        return cond
+    let mid: i64 = parse_expr(u)
+    want(u, TokK.Colon, "expected :")
+    let els: i64 = parse_cond(u)
+    finish_cond(u, cond, mid, els)
+
+fn parse_level(u: @&Unit, min: i64) -> i64
+    var left: i64 = parse_unary(u)
+    loop
+        let prec: i64 = bin_prec(peek_k(u))
+        if prec < min
+            break
+        let tok: Tok = bump(u)
+        let right: i64 = parse_level(u, prec + 1)
+        left = finish_bin(u, left, bin_op(tok.k), right, tok.line)
+    left
+
+fn parse_alignof(u: @&Unit) -> i64
+    let kw: Tok = bump(u)
+    want(u, TokK.LParen, "expected (")
+    let spec: Spec = parse_specs(u)
+    let d: Decl = parse_declarator(u, spec.ty)
+    want(u, TokK.RParen, "expected )")
+    int_node(u, u.ty_ulong, ty_at(u, d.ty).align, kw.line)
+
+fn parse_unary(u: @&Unit) -> i64
+    let k: TokK = peek_k(u)
+    if k == TokK.KwSizeof
+        return parse_sizeof(u)
+    if k == TokK.Ident and alignof_name(u, peek(u))
+        return parse_alignof(u)
+    if k == TokK.PlusPlus or k == TokK.MinusMinus or k == TokK.Amp or k == TokK.Star or k == TokK.Plus or k == TokK.Minus or k == TokK.Bang or k == TokK.Tilde
+        let tok: Tok = bump(u)
+        let expr: i64 = parse_unary(u)
+        return finish_unary(u, tok, expr)
+    if k == TokK.LParen and type_after_paren(u)
+        let tok2: Tok = bump(u)
+        let spec: Spec = parse_specs(u)
+        let d: Decl = parse_declarator(u, spec.ty)
+        want(u, TokK.RParen, "expected )")
+        if peek_k(u) == TokK.LBrace
+            let init: i64 = parse_initializer(u)
+            return compound_literal(u, d.ty, init, tok2.line)
+        let expr2: i64 = parse_unary(u)
+        return mk(u, Nk.Cast, Op.None, d.ty, expr2, -1, -1, -1, 0, tok2.line, strview_empty())
+    parse_postfix(u)
+
+fn type_after_paren(u: @&Unit) -> bool
+    if peek_k(u) != TokK.LParen
+        return false
+    let n: TokK = next_k(u)
+    if is_type_kw(n) or is_qual(n) or is_storage(n)
+        return true
+    if n == TokK.Ident
+        let id: Tok = u.toks.get(u.ti + 1)
+        if typeof_name(u, id) or bitint_name(u, id) or atomic_name(u, id)
+            return true
+        if complex_name(u, id)
+            return true
+        return lookup_typedef(u, id.text) >= 0
+    false
+
+fn parse_sizeof(u: @&Unit) -> i64
+    let kw: Tok = bump(u)
+    if peek_k(u) == TokK.LParen and type_after_paren(u)
+        let open: Tok = bump(u)
+        u.line = open.line
+        let spec: Spec = parse_specs(u)
+        let d: Decl = parse_declarator(u, spec.ty)
+        want(u, TokK.RParen, "expected )")
+        return int_node(u, u.ty_ulong, ty_at(u, d.ty).size, kw.line)
+    let expr: i64 = parse_unary(u)
+    int_node(u, u.ty_ulong, ty_at(u, node_ty(u, expr)).size, kw.line)
+
+fn finish_unary(u: @&Unit, tok: Tok, expr: i64) -> i64
+    if tok.k == TokK.Plus
+        if not u.mode.at_least_c89()
+            unit_fail(u, tok.line, "unary +")
+        return mk(u, Nk.Cast, Op.None, promote(u, value_ty(u, expr)), expr, -1, -1, -1, 0, tok.line, strview_empty())
+    if tok.k == TokK.Minus
+        var neg: i64 = promote(u, value_ty(u, expr))
+        if not u.mode.at_least_c89() and ty_at(u, neg).k == Tk.Float
+            neg = u.ty_double
+        return mk(u, Nk.Un, Op.Neg, neg, expr, -1, -1, -1, 0, tok.line, strview_empty())
+    if tok.k == TokK.Bang
+        return mk(u, Nk.Un, Op.Not, u.ty_int, expr, -1, -1, -1, 0, tok.line, strview_empty())
+    if tok.k == TokK.Tilde
+        let ty: i64 = promote(u, value_ty(u, expr))
+        return mk(u, Nk.Un, Op.BitNot, ty, expr, -1, -1, -1, 0, tok.line, strview_empty())
+    if tok.k == TokK.Amp
+        let ty2: i64 = ty_ptr(u, node_ty(u, expr))
+        return mk(u, Nk.Un, Op.Addr, ty2, expr, -1, -1, -1, 0, tok.line, strview_empty())
+    if tok.k == TokK.Star
+        let vt: i64 = value_ty(u, expr)
+        let base: i64 = ty_at(u, vt).base
+        return mk(u, Nk.Un, Op.Deref, base, expr, -1, -1, -1, 0, tok.line, strview_empty())
+    if tok.k == TokK.PlusPlus
+        return mk(u, Nk.Un, Op.PreInc, node_ty(u, expr), expr, -1, -1, -1, 0, tok.line, strview_empty())
+    mk(u, Nk.Un, Op.PreDec, node_ty(u, expr), expr, -1, -1, -1, 0, tok.line, strview_empty())
+
+fn parse_postfix(u: @&Unit) -> i64
+    var n: i64 = parse_primary(u)
+    loop
+        if u.failed
+            break
+        if eat(u, TokK.LBrack)
+            let idx: i64 = parse_expr(u)
+            want(u, TokK.RBrack, "expected ]")
+            let sum: i64 = finish_bin(u, n, Op.Add, idx, u.line)
+            let base: i64 = ty_at(u, value_ty(u, sum)).base
+            n = mk(u, Nk.Un, Op.Deref, base, sum, -1, -1, -1, 0, u.line, strview_empty())
+        else if peek_k(u) == TokK.LParen
+            n = parse_call(u, n)
+        else if eat(u, TokK.Dot)
+            n = parse_member(u, n, false)
+        else if eat(u, TokK.Arrow)
+            n = parse_member(u, n, true)
+        else if eat(u, TokK.PlusPlus)
+            n = mk(u, Nk.Un, Op.PostInc, node_ty(u, n), n, -1, -1, -1, 0, u.line, strview_empty())
+        else if eat(u, TokK.MinusMinus)
+            n = mk(u, Nk.Un, Op.PostDec, node_ty(u, n), n, -1, -1, -1, 0, u.line, strview_empty())
+        else
+            break
+    n
+
+fn parse_member(u: @&Unit, base: i64, arrow: bool) -> i64
+    if peek_k(u) != TokK.Ident
+        unit_fail(u, u.line, "expected a field name")
+        return base
+    let name: Tok = bump(u)
+    var obj: i64 = base
+    var oty: i64 = node_ty(u, base)
+    if arrow
+        let vt: i64 = value_ty(u, base)
+        oty = ty_at(u, vt).base
+        obj = mk(u, Nk.Un, Op.Deref, oty, base, -1, -1, -1, 0, name.line, strview_empty())
+    let hit: FieldHit = find_field(u, oty, name.text)
+    if not hit.found
+        unit_fail(u, name.line, "no such field")
+        return obj
+    mk(u, Nk.Member, Op.None, hit.ty, obj, -1, -1, -1, hit.off, name.line, name.text)
+
+# The function type a call expression names, or -1 when it is not a function.
+fn func_ty_of(u: @&Unit, callee: i64) -> i64
+    let vt: i64 = value_ty(u, callee)
+    let vk: Tk = ty_at(u, vt).k
+    if vk == Tk.Pointer
+        let inner: i64 = ty_at(u, vt).base
+        if ty_at(u, inner).k == Tk.Func
+            return inner
+        return -1
+    if vk == Tk.Func
+        return vt
+    -1
+
+# Default argument promotions: float becomes double, integers promote.
+fn promote_arg(u: @&Unit, arg: i64) -> i64
+    let at: i64 = value_ty(u, arg)
+    if ty_at(u, at).k == Tk.Float
+        return cast_to(u, arg, u.ty_double)
+    cast_to(u, arg, promote(u, at))
+
+fn parse_call(u: @&Unit, callee: i64) -> i64
+    let open: Tok = bump(u)
+    let fty: i64 = func_ty_of(u, callee)
+    var proto: bool = false
+    var variadic: bool = false
+    var param: i64 = -1
+    var nfixed: i64 = 0
+    if fty >= 0
+        let ft: Ty = ty_at(u, fty)
+        proto = (ft.flags & TF_PROTO) != 0
+        variadic = (ft.flags & TF_VARIADIC) != 0
+        param = ft.extra
+        nfixed = ft.count
+    var first: i64 = -1
+    var prev: i64 = -1
+    var seen: i64 = 0
+    if peek_k(u) != TokK.RParen
+        loop
+            var arg: i64 = parse_assign(u)
+            if proto and seen < nfixed and param >= 0
+                arg = cast_to(u, arg, u.params.get(param).ty)
+                param = u.params.get(param).next
+            else if not proto or variadic
+                arg = promote_arg(u, arg)
+            if first < 0
+                first = arg
+            else
+                node_set_next(u, prev, arg)
+            prev = arg
+            seen += 1
+            if not eat(u, TokK.Comma)
+                break
+    want(u, TokK.RParen, "expected )")
+    var ret: i64 = u.ty_int
+    if fty >= 0
+        ret = ty_at(u, fty).base
+    mk(u, Nk.Call, Op.None, ret, callee, first, -1, -1, 0, open.line, strview_empty())
+
+# The type of a GNU statement expression is its last expression statement.
+fn stmt_expr_ty(u: @&Unit, block: i64) -> i64
+    if block < 0
+        return u.ty_void
+    var last: i64 = -1
+    var s: i64 = u.nodes.get(block).a
+    while s >= 0
+        last = s
+        s = u.nodes.get(s).next
+    if last < 0
+        return u.ty_void
+    let n: Node = u.nodes.get(last)
+    if n.k == Nk.ExprStmt
+        return value_ty(u, n.a)
+    u.ty_void
+
+fn parse_stmt_expr(u: @&Unit, line: i64) -> i64
+    let body: i64 = parse_compound(u)
+    want(u, TokK.RParen, "expected )")
+    let ty: i64 = stmt_expr_ty(u, body)
+    mk(u, Nk.StmtExpr, Op.None, ty, body, -1, -1, -1, 0, line, strview_empty())
+
+# Two types are compatible for `_Generic`: structure and qualifiers, not ids.
+fn same_type(u: @&Unit, a: i64, b: i64) -> bool
+    if a == b
+        return true
+    if a < 0 or b < 0
+        return false
+    let ta: Ty = ty_at(u, a)
+    let tb: Ty = ty_at(u, b)
+    if ta.k != tb.k or ta.flags != tb.flags
+        return false
+    if ta.k == Tk.Pointer
+        return same_type(u, ta.base, tb.base)
+    if ta.k == Tk.Array
+        return ta.count == tb.count and same_type(u, ta.base, tb.base)
+    if ta.k == Tk.Func
+        if ta.count != tb.count or not same_type(u, ta.base, tb.base)
+            return false
+        return same_params(u, ta.extra, tb.extra)
+    if ta.k == Tk.Struct or ta.k == Tk.Union or ta.k == Tk.Enum
+        return false
+    true
+
+fn same_params(u: @&Unit, a: i64, b: i64) -> bool
+    var pa: i64 = a
+    var pb: i64 = b
+    while pa >= 0 and pb >= 0
+        if not same_type(u, u.params.get(pa).ty, u.params.get(pb).ty)
+            return false
+        pa = u.params.get(pa).next
+        pb = u.params.get(pb).next
+    pa < 0 and pb < 0
+
+# `_Generic` in every mode. The controlling expression is not evaluated.
+# Its type drops only a top-level const; association types keep theirs.
+fn parse_generic(u: @&Unit, line: i64) -> i64
+    want(u, TokK.LParen, "expected (")
+    let ctrl: i64 = parse_assign(u)
+    want(u, TokK.Comma, "expected ,")
+    let ctrl_ty: i64 = unqualified(u, value_ty(u, ctrl))
+    var chosen: i64 = -1
+    var fallback: i64 = -1
+    var saw_default: bool = false
+    while not u.failed and peek_k(u) != TokK.RParen and peek_k(u) != TokK.Eof
+        if peek_k(u) == TokK.KwDefault
+            let kw: Tok = bump(u)
+            if saw_default
+                unit_fail(u, kw.line, "duplicate default association")
+            saw_default = true
+            want(u, TokK.Colon, "expected :")
+            fallback = parse_assign(u)
+        else
+            let spec: Spec = parse_specs(u)
+            if not spec.saw and spec.base < 0
+                unit_fail(u, peek(u).line, "expected a type")
+                break
+            let d: Decl = parse_declarator(u, spec.ty)
+            want(u, TokK.Colon, "expected :")
+            let assoc: i64 = parse_assign(u)
+            if chosen < 0 and same_type(u, ctrl_ty, d.ty)
+                chosen = assoc
+        if not eat(u, TokK.Comma)
+            break
+    want(u, TokK.RParen, "expected )")
+    if chosen >= 0
+        return chosen
+    if fallback >= 0
+        return fallback
+    unit_fail(u, line, "no matching generic association")
+    int_node(u, u.ty_int, 0, line)
+
+fn parse_primary(u: @&Unit) -> i64
+    let t: Tok = peek(u)
+    if t.k == TokK.IntLit
+        let n: Tok = bump(u)
+        return int_node(u, lit_type(u, n.ival, n.suffix), n.ival, n.line)
+    if t.k == TokK.CharLit
+        let c: Tok = bump(u)
+        return int_node(u, char_lit_type(u, c.suffix), c.ival, c.line)
+    if t.k == TokK.FloatLit
+        let f: Tok = bump(u)
+        var fty: i64 = u.ty_double
+        if (f.suffix & SUF_L) != 0
+            fty = u.ty_ldouble
+        else if f.text.len > 0
+            let last: u8 = f.text.get(f.text.len - 1)
+            if last == 'f' or last == 'F'
+                fty = u.ty_float
+        let spell: i64 = intern_str(u, f.text, 0)
+        return mk(u, Nk.Float, Op.None, fty, -1, -1, -1, -1, spell, f.line, strview_empty())
+    if t.k == TokK.StrLit
+        return parse_string(u)
+    if t.k == TokK.Ident
+        let id: Tok = bump(u)
+        if id.text.eq("_Generic")
+            return parse_generic(u, id.line)
+        return parse_ident(u, id)
+    if t.k == TokK.KwTrue
+        let k: Tok = bump(u)
+        return int_node(u, u.ty_int, 1, k.line)
+    if t.k == TokK.KwFalse
+        let k2: Tok = bump(u)
+        return int_node(u, u.ty_int, 0, k2.line)
+    if t.k == TokK.KwNullptr
+        let k3: Tok = bump(u)
+        return int_node(u, u.ty_nullptr, 0, k3.line)
+    if t.k == TokK.LParen
+        let open: Tok = bump(u)
+        if peek_k(u) == TokK.LBrace
+            return parse_stmt_expr(u, open.line)
+        let e: i64 = parse_expr(u)
+        want(u, TokK.RParen, "expected )")
+        if e < 0
+            return int_node(u, u.ty_int, 0, open.line)
+        return e
+    unit_fail(u, t.line, "expected an expression")
+    let bad: Tok = bump(u)
+    int_node(u, u.ty_int, 0, bad.line)
+
+# C99 `__func__` is the name of the function being defined.
+fn func_name(u: @&Unit, line: i64) -> i64
+    let name: StrView = u.syms.get(u.cur_func).name
+    let id: i64 = intern_str(u, name, 0)
+    let ty: i64 = ty_array(u, u.ty_char, name.len + 1)
+    mk(u, Nk.Str, Op.None, ty, -1, -1, -1, -1, id, line, strview_empty())
+
+fn parse_ident(u: @&Unit, tok: Tok) -> i64
+    if tok.text.eq("__func__") and u.mode.at_least_c99() and u.cur_func >= 0
+        return func_name(u, tok.line)
+    let sid: i64 = lookup(u, tok.text, false)
+    if sid < 0
+        if u.mode.allows_implicit_int() and peek_k(u) == TokK.LParen
+            let fty: i64 = ty_func(u, u.ty_int, -1, 0, TF_VARIADIC)
+            let id: i64 = add_sym(u, tok.text, Sk.Func, fty, SF_EXTERN)
+            return mk(u, Nk.Name, Op.None, fty, -1, -1, -1, -1, id, tok.line, tok.text)
+        unit_fail(u, tok.line, "undeclared identifier")
+        return mk(u, Nk.Name, Op.None, u.ty_int, -1, -1, -1, -1, -1, tok.line, tok.text)
+    let s: Sym = u.syms.get(sid)
+    if s.sk == Sk.EnumConst
+        return int_node(u, u.ty_int, s.val, tok.line)
+    if (s.flags & SF_CONSTEXP) != 0
+        return int_node(u, unqualified(u, s.ty), s.val, tok.line)
+    if s.sk == Sk.Typedef
+        unit_fail(u, tok.line, "typedef name used as a value")
+        return int_node(u, u.ty_int, 0, tok.line)
+    mk(u, Nk.Name, Op.None, s.ty, -1, -1, -1, -1, sid, tok.line, tok.text)
+
+fn char_lit_type(u: @&Unit, form: i64) -> i64
+    if form == SUF_UTF16
+        return u.ty_ushort
+    if form == SUF_UTF32
+        return u.ty_uint
+    u.ty_int
+
+fn str_elem_type(u: @&Unit, form: i64) -> i64
+    if form == 0
+        return u.ty_char
+    if form == SUF_WCHAR
+        return u.ty_int
+    char_lit_type(u, form)
+
+fn parse_string(u: @&Unit) -> i64
+    var buf: String = string_new()
+    let line: i64 = peek(u).line
+    var form: i64 = 0
+    var parts: i64 = 0
+    while peek_k(u) == TokK.StrLit
+        if parts > 0 and not u.mode.at_least_c89()
+            unit_fail(u, peek(u).line, "adjacent string literals")
+            break
+        parts += 1
+        let t: Tok = bump(u)
+        if t.suffix != 0
+            if form != 0 and form != t.suffix
+                unit_fail(u, t.line, "mixed string prefix")
+            form = t.suffix
+        let wrote: bool = buf.push_str(str_bytes(u, t.str_i))
+        if not wrote
+            u.oom = true
+    let id: i64 = intern_str(u, buf.as_view(), form)
+    var chars: i64 = buf.len() + 1
+    if form != 0
+        chars = code_units(buf.as_view(), form) + 1
+    let ty: i64 = ty_array(u, str_elem_type(u, form), chars)
+    mk(u, Nk.Str, Op.None, ty, -1, -1, -1, -1, id, line, strview_empty())
+
+fn compound_literal(u: @&Unit, ty: i64, init: i64, line: i64) -> i64
+    let sid: i64 = add_sym(u, strview_empty(), Sk.Var, ty, SF_STATIC | SF_GLOBAL | SF_DEFINED)
+    let hidden: i64 = mk(u, Nk.Var, Op.None, ty, init, -1, -1, 1, sid, line, strview_empty())
+    if hidden < 0
+        u.oom = true
+    mk(u, Nk.Name, Op.None, ty, -1, -1, -1, -1, sid, line, strview_empty())
+
+fn fits_i32(n: i64) -> bool
+    n >= 0 and n <= 2147483647
+
+fn fits_u32(n: i64) -> bool
+    n >= 0 and n <= 4294967295
+
+fn fits_i64(n: i64) -> bool
+    n >= 0
+
+# The type of an integer constant. Hex and octal climb the unsigned ladder.
+fn lit_type(u: @&Unit, n: i64, suffix: i64) -> i64
+    let uns: bool = (suffix & SUF_U) != 0
+    let ll: bool = (suffix & SUF_LL) != 0
+    let ell: bool = (suffix & SUF_L) != 0
+    let hex: bool = (suffix & SUF_HEX) != 0
+    if ll and uns
+        return u.ty_ullong
+    if ll
+        if hex and not fits_i64(n)
+            return u.ty_ullong
+        return u.ty_llong
+    if ell and uns
+        return u.ty_ulong
+    if ell
+        if fits_i64(n)
+            return u.ty_long
+        if hex
+            return u.ty_ulong
+        return u.ty_llong
+    if uns
+        if fits_u32(n)
+            return u.ty_uint
+        if fits_i64(n)
+            return u.ty_ulong
+        return u.ty_ullong
+    if hex
+        if fits_i32(n)
+            return u.ty_int
+        if fits_u32(n)
+            return u.ty_uint
+        if fits_i64(n)
+            return u.ty_long
+        return u.ty_ulong
+    if fits_i32(n)
+        return u.ty_int
+    if fits_i64(n)
+        return u.ty_long
+    u.ty_llong
+
+fn assign_op(k: TokK) -> Op
+    if k == TokK.Eq
+        return Op.Assign
+    if k == TokK.PlusEq
+        return Op.AddAsg
+    if k == TokK.MinusEq
+        return Op.SubAsg
+    if k == TokK.StarEq
+        return Op.MulAsg
+    if k == TokK.SlashEq
+        return Op.DivAsg
+    if k == TokK.PctEq
+        return Op.ModAsg
+    if k == TokK.AmpEq
+        return Op.AndAsg
+    if k == TokK.PipeEq
+        return Op.OrAsg
+    if k == TokK.CaretEq
+        return Op.XorAsg
+    if k == TokK.ShlEq
+        return Op.ShlAsg
+    if k == TokK.ShrEq
+        return Op.ShrAsg
+    Op.None
+
+fn bin_prec(k: TokK) -> i64
+    if k == TokK.PipePipe
+        return 1
+    if k == TokK.AmpAmp
+        return 2
+    if k == TokK.Pipe
+        return 3
+    if k == TokK.Caret
+        return 4
+    if k == TokK.Amp
+        return 5
+    if k == TokK.EqEq or k == TokK.NotEq
+        return 6
+    if k == TokK.Lt or k == TokK.Gt or k == TokK.Le or k == TokK.Ge
+        return 7
+    if k == TokK.Shl or k == TokK.Shr
+        return 8
+    if k == TokK.Plus or k == TokK.Minus
+        return 9
+    if k == TokK.Star or k == TokK.Slash or k == TokK.Percent
+        return 10
+    0
+
+fn bin_op(k: TokK) -> Op
+    if k == TokK.Plus
+        return Op.Add
+    if k == TokK.Minus
+        return Op.Sub
+    if k == TokK.Star
+        return Op.Mul
+    if k == TokK.Slash
+        return Op.Div
+    if k == TokK.Percent
+        return Op.Mod
+    if k == TokK.Amp
+        return Op.BitAnd
+    if k == TokK.Pipe
+        return Op.BitOr
+    if k == TokK.Caret
+        return Op.BitXor
+    if k == TokK.Shl
+        return Op.Shl
+    if k == TokK.Shr
+        return Op.Shr
+    if k == TokK.EqEq
+        return Op.Eq
+    if k == TokK.NotEq
+        return Op.Ne
+    if k == TokK.Lt
+        return Op.Lt
+    if k == TokK.Gt
+        return Op.Gt
+    if k == TokK.Le
+        return Op.Le
+    if k == TokK.Ge
+        return Op.Ge
+    if k == TokK.AmpAmp
+        return Op.LogAnd
+    if k == TokK.PipePipe
+        return Op.LogOr
+    Op.None
+
+fn finish_bin(u: @&Unit, left: i64, op: Op, right: i64, line: i64) -> i64
+    let lt: i64 = value_ty(u, left)
+    let rt: i64 = value_ty(u, right)
+    let lk: Tk = ty_at(u, lt).k
+    let rk: Tk = ty_at(u, rt).k
+    var ty: i64 = u.ty_int
+    var l2: i64 = left
+    var r2: i64 = right
+    if op == Op.Add and (lk == Tk.Pointer or rk == Tk.Pointer)
+        if lk == Tk.Pointer
+            ty = lt
+        else
+            ty = rt
+    else if op == Op.Sub and lk == Tk.Pointer and rk == Tk.Pointer
+        ty = u.ty_long
+    else if op == Op.Sub and lk == Tk.Pointer
+        ty = lt
+    else if op == Op.Shl or op == Op.Shr
+        ty = promote(u, lt)
+        l2 = cast_to(u, left, ty)
+    else if op == Op.LogAnd or op == Op.LogOr
+        ty = u.ty_int
+    else if is_cmp(op)
+        ty = u.ty_int
+        if lk != Tk.Pointer and rk != Tk.Pointer
+            let cmp_ty: i64 = usual(u, lt, rt)
+            l2 = cast_to(u, left, cmp_ty)
+            r2 = cast_to(u, right, cmp_ty)
+    else
+        ty = usual(u, lt, rt)
+        l2 = cast_to(u, left, ty)
+        r2 = cast_to(u, right, ty)
+    mk(u, Nk.Bin, op, ty, l2, r2, -1, -1, 0, line, strview_empty())
+
+fn is_cmp(op: Op) -> bool
+    op == Op.Eq or op == Op.Ne or op == Op.Lt or op == Op.Gt or op == Op.Le or op == Op.Ge
+
+fn finish_assign(u: @&Unit, left: i64, op: Op, right: i64, line: i64) -> i64
+    let ty: i64 = node_ty(u, left)
+    var rhs: i64 = right
+    if op == Op.Assign
+        rhs = cast_to(u, right, ty)
+    mk(u, Nk.Bin, op, ty, left, rhs, -1, -1, 0, line, strview_empty())
+
+fn finish_cond(u: @&Unit, cond: i64, mid: i64, els: i64) -> i64
+    let mt: i64 = value_ty(u, mid)
+    let et: i64 = value_ty(u, els)
+    var ty: i64 = u.ty_int
+    let mknd: Tk = ty_at(u, mt).k
+    let ek: Tk = ty_at(u, et).k
+    if mknd == Tk.Pointer
+        ty = mt
+    else if ek == Tk.Pointer
+        ty = et
+    else
+        ty = usual(u, mt, et)
+    let m2: i64 = cast_to(u, mid, ty)
+    let e2: i64 = cast_to(u, els, ty)
+    mk(u, Nk.Cond, Op.None, ty, cond, m2, e2, -1, 0, u.line, strview_empty())
+
+fn cast_to(u: @&Unit, expr: i64, ty: i64) -> i64
+    if expr < 0
+        return expr
+    if value_ty(u, expr) == ty
+        return expr
+    let line: i64 = u.nodes.get(expr).line
+    mk(u, Nk.Cast, Op.None, ty, expr, -1, -1, -1, 0, line, strview_empty())
+
+fn eval_int(u: @&Unit, id: i64) -> i64
+    if id < 0
+        return 0
+    let n: Node = u.nodes.get(id)
+    if n.k == Nk.Int
+        return n.ival
+    if n.k == Nk.Name
+        if n.ival >= 0
+            let sym: Sym = u.syms.get(n.ival)
+            if sym.sk == Sk.EnumConst or (sym.flags & SF_CONSTEXP) != 0
+                return sym.val
+        unit_fail(u, n.line, "expected a constant")
+        return 0
+    if n.k == Nk.Un and n.op == Op.Neg
+        return 0 -% eval_int(u, n.a)
+    if n.k == Nk.Un and n.op == Op.BitNot
+        return bitnot(eval_int(u, n.a))
+    if n.k == Nk.Un and n.op == Op.Not
+        if eval_int(u, n.a) == 0
+            return 1
+        return 0
+    if n.k == Nk.Cast
+        return eval_int(u, n.a)
+    if n.k == Nk.Bin and n.op == Op.LogAnd
+        if eval_int(u, n.a) != 0 and eval_int(u, n.b) != 0
+            return 1
+        return 0
+    if n.k == Nk.Bin and n.op == Op.LogOr
+        if eval_int(u, n.a) != 0 or eval_int(u, n.b) != 0
+            return 1
+        return 0
+    if n.k == Nk.Cond
+        if eval_int(u, n.a) != 0
+            return eval_int(u, n.b)
+        return eval_int(u, n.c)
+    if n.k == Nk.Bin
+        return eval_bin(n.op, eval_int(u, n.a), eval_int(u, n.b))
+    unit_fail(u, n.line, "expected a constant")
+    0
+
+fn bitnot(n: i64) -> i64
+    0 -% (n +% 1)
+
+fn eval_bin(op: Op, l: i64, r: i64) -> i64
+    if op == Op.Add
+        return l +% r
+    if op == Op.Sub
+        return l -% r
+    if op == Op.Mul
+        return l *% r
+    if op == Op.Div
+        return cdiv(l, r)
+    if op == Op.Mod
+        return cmod(l, r)
+    if op == Op.BitAnd
+        return l & r
+    if op == Op.BitOr
+        return l | r
+    if op == Op.BitXor
+        return l ^ r
+    if op == Op.Shl
+        return wshl(l, r)
+    if op == Op.Shr
+        return wshr(l, r)
+    if op == Op.Eq
+        if l == r
+            return 1
+        return 0
+    if op == Op.Ne
+        if l != r
+            return 1
+        return 0
+    if op == Op.Lt
+        if l < r
+            return 1
+        return 0
+    if op == Op.Gt
+        if l > r
+            return 1
+        return 0
+    if op == Op.Le
+        if l <= r
+            return 1
+        return 0
+    if op == Op.Ge
+        if l >= r
+            return 1
+        return 0
+    if op == Op.LogAnd
+        if l != 0 and r != 0
+            return 1
+        return 0
+    if op == Op.LogOr
+        if l != 0 or r != 0
+            return 1
+        return 0
+    0
+
+fn cdiv(a: i64, b: i64) -> i64
+    if b == 0
+        return 0
+    if b == -1 and a < 0
+        let neg: i64 = 0 -% a
+        if neg < 0
+            return a
+        return neg
+    a / b
+
+fn cmod(a: i64, b: i64) -> i64
+    if b == 0
+        return 0
+    if b == -1 and a < 0
+        let neg: i64 = 0 -% a
+        if neg < 0
+            return 0
+    a - (cdiv(a, b) * b)
+
+fn wshl(a: i64, b: i64) -> i64
+    if b < 0 or b >= 63
+        return 0
+    var r: i64 = a
+    var i: i64 = 0
+    while i < b
+        r = r *% 2
+        i += 1
+    r
+
+fn wshr(a: i64, b: i64) -> i64
+    if b < 0 or b >= 63
+        if a < 0
+            return -1
+        return 0
+    var r: i64 = a
+    var i: i64 = 0
+    while i < b
+        if r < 0
+            r = (r - 1) / 2
+        else
+            r = r / 2
+        i += 1
+    r
