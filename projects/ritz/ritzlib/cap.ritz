@@ -18,10 +18,13 @@
 # the channel closes when no handle names an endpoint.
 #
 # Linux has no capability table; there the wrappers answer Err(NoSys).
+# resolver_narrow and sysfs_register still reject, on either target, an
+# argument the kernel would reject as Inval.
 
 import ritzlib.sys
 import ritzlib.option { Option }
 import ritzlib.result
+import ritzlib.strview { StrView }
 # Errno is part of this API (every Err), so importers of cap get it too.
 pub import ritzlib.errno
 
@@ -33,6 +36,21 @@ pub const CAP_RIGHT_RECV: u32 = 64     # may receive on the endpoint
 # The framebuffer-mapping capability. The kernel's other types are not
 # queried from userland; a caller asks is_type for this one.
 pub const CAP_TYPE_DISPLAY: u8 = 12
+
+# The largest profile id a resolver capability carries.
+const RESOLVER_PROFILE_MAX: u32 = 0xFFFF
+
+# The kernel argument that drops every resolver capability.
+const RESOLVER_NARROW_DROP: u64 = 0xFFFFFFFF
+
+# A /sys service prefix is this directory, and no longer than the kernel stores.
+const SYSFS_ROOT: StrView = "/sys"
+const SYSFS_PREFIX_MAX: i64 = 64
+
+# A return at or above this is an errno in [-4095, -1]. A packed handle
+# stays below it: its high half is a generation and its low half a table
+# index, so a generation with the top bit set is still a handle.
+const ERRNO_FLOOR: u64 = (0 as u64) -% (4095 as u64)
 
 # A capability handle: an index into the process's table plus the generation
 # that tells a live entry from a stale handle for a reused slot.
@@ -158,4 +176,71 @@ fn cap_sys_channel_create() -> Result<ChannelPair, Errno>
 
 [[target_os = "linux"]]
 fn cap_sys_channel_create() -> Result<ChannelPair, Errno>
+    Err(Errno.NoSys)
+
+# Replace every resolver capability this process holds with one READ-only
+# capability for `profile`, or drop them all when `profile` is None.
+# Err(Inval) above 0xFFFF. Err(Perm) without a resolver capability, or when
+# one already narrowed is asked for a different profile. Err(NoMem) when
+# the table is full. On Linux a profile above 0xFFFF is Inval; every other
+# call is Err(NoSys).
+pub fn resolver_narrow(profile: Option<u32>) -> Result<(), Errno>
+    let arg: u64 = match profile
+        None => RESOLVER_NARROW_DROP
+        Some(id) =>
+            if id > RESOLVER_PROFILE_MAX
+                return Err(Errno.Inval)
+            id as u64
+    cap_sys_resolver_narrow(arg)
+
+# Register `prefix` as a /sys tree this process serves, and return the
+# service handle. The kernel forwards open, stat and list under it until
+# this process exits or the handle is revoked. Err(Inval) when the prefix
+# is empty, longer than 64 bytes, not under /sys, "/sys" itself, or ends
+# in '/'. Err(Exist) when the kernel owns that name or another service
+# registered it. Err(Perm) without a capability table, Err(NoMem) with no
+# mount slot or no table room. On Linux a prefix the kernel would refuse
+# as Inval is Inval; any other prefix is Err(NoSys).
+pub fn sysfs_register(prefix: StrView) -> Result<CapHandle, Errno>
+    sysfs_prefix_ok(prefix)?
+    cap_sys_sysfs_register(prefix)
+
+# Inval for a prefix the kernel's sysfs_register refuses before it looks
+# for a mount slot. A reserved name is the kernel's Exist, not Inval.
+fn sysfs_prefix_ok(prefix: StrView) -> Result<(), Errno>
+    if prefix.len <= 0 or prefix.len > SYSFS_PREFIX_MAX
+        return Err(Errno.Inval)
+    if not prefix.starts_with(SYSFS_ROOT) or prefix.len == SYSFS_ROOT.len
+        return Err(Errno.Inval)
+    if prefix.get(SYSFS_ROOT.len) != '/'
+        return Err(Errno.Inval)
+    if prefix.get(prefix.len - 1) == '/'
+        return Err(Errno.Inval)
+    Ok(())
+
+# A packed handle, or the errno a small negative return names.
+fn handle_from_rc(rc: i64) -> Result<CapHandle, Errno>
+    let raw: u64 = rc as u64
+    if raw >= ERRNO_FLOOR
+        return Err(errno_from_raw(rc as i32))
+    Ok(CapHandle.from_packed(raw))
+
+[[target_os = "harland"]]
+fn cap_sys_resolver_narrow(arg: u64) -> Result<(), Errno>
+    let rc: i64 = syscall1(SYS_RESOLVER_NARROW, arg as i64)
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(())
+
+[[target_os = "linux"]]
+fn cap_sys_resolver_narrow(arg: u64) -> Result<(), Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+fn cap_sys_sysfs_register(prefix: StrView) -> Result<CapHandle, Errno>
+    let rc: i64 = syscall2(SYS_SYSFS_REGISTER, prefix.ptr as i64, prefix.len)
+    handle_from_rc(rc)
+
+[[target_os = "linux"]]
+fn cap_sys_sysfs_register(prefix: StrView) -> Result<CapHandle, Errno>
     Err(Errno.NoSys)

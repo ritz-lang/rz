@@ -2897,8 +2897,10 @@ needs `CAP_RIGHT_SEND` on the entry, receiving `CAP_RIGHT_RECV`, and copying
 the handle to another process `CAP_RIGHT_GRANT`; revoking a copy withdraws
 only that copy. The channel closes when no handle names either endpoint.
 
-**Targets**: Linux has no capability table, so `channel_create`, `grant` and
-`revoke` are `Err(NoSys)` there.
+**Targets**: Linux has no capability table, so `channel_create`, `grant`,
+`revoke`, `resolver_narrow` and `sysfs_register` are `Err(NoSys)` there.
+`resolver_narrow` of a profile above `0xFFFF`, and `sysfs_register` of a
+prefix the kernel would refuse as `Inval`, are `Err(Inval)` on either target.
 
 ```ritz
 pub struct CapHandle
@@ -2913,6 +2915,8 @@ pub struct ChannelPair
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `channel_create` | `fn() -> Result<ChannelPair, Errno>` | A new channel pair, both endpoints in the caller's table with SEND, RECV and GRANT. `Err(Perm)` without a channel capability, `Err(NoMem)` when the table is full |
+| `resolver_narrow` | `fn(Option<u32>) -> Result<(), Errno>` | Replace every resolver capability with one READ-only capability for the profile, or drop them all for `None`. `Err(Inval)` above `0xFFFF`, `Err(Perm)` without one or when a narrowed one is asked for another profile, `Err(NoMem)` when the table is full |
+| `sysfs_register` | `fn(StrView) -> Result<CapHandle, Errno>` | Register a `/sys` prefix this process serves and return the service handle. `Err(Inval)` when it is empty, longer than 64 bytes, not under `/sys`, `/sys` itself, or ends in `/`; `Err(Exist)` when the kernel or another service owns it; `Err(Perm)` without a table; `Err(NoMem)` with no slot |
 
 The rights a channel endpoint handle can carry are the `u32` constants
 `CAP_RIGHT_GRANT` (8), `CAP_RIGHT_SEND` (32) and `CAP_RIGHT_RECV` (64).
