@@ -235,6 +235,16 @@ has "$(bash "$SP" plan)" "^entry:buddhafinger	make -C projects/buddhafinger test
 change projects/builder/Dockerfile >/dev/null
 eq "$(targets)" "smoke tools-ratchets builder" "an excluded projects/builder is still builder, never entry:builder"
 git reset -q --hard "$mark"
+# rythoz is on hold (Aaron, 2026-12-08): an excluded package whose reason
+# starts "on hold" plans no entry:, pkg: or ritz1-bootstrap of its own.
+mark="$(git rev-parse HEAD)"
+printf '"projects/rythoz" = "on hold (Aaron, 2026-12-08): suspended"\n' >> rz.toml
+change projects/rythoz/ritz.toml >/dev/null
+change projects/rythoz/lib/l.ritz >/dev/null
+eq "$(targets)" "smoke tools-ratchets" "an on-hold package plans no smoke of its own"
+change projects/rythoz/lib/l.ritz projects/editor/src/e.ritz >/dev/null
+eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap entry:editor" "an on-hold package beside another: only the other's targets"
+git reset -q --hard "$mark"
 
 # AGAST #4752: a CI boot script's pin.  Train e0f78f1e went red on
 # test_ci_msix_boot.py after a car changed test_msix_boot.sh, which only

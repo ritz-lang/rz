@@ -10,8 +10,8 @@ the gate's side of that job: the `make builder-matrix-suites` step, and its
 package list, to `builder_matrix.gate_packages()`.
 
 The list is the matrix's *gating* packages, not all of MATRIX_PACKAGES. The
-skeleton epics (deckard, rythoz, z8) are deliberately non-gating (AGAST
-#5194): on bf0424a7 the first two do not even build under ritz1,
+skeleton epics (deckard, z8) are deliberately non-gating (AGAST #5194):
+on bf0424a7 deckard did not even build under ritz1,
 and gating them would block every train on another epic's work in progress.
 What makes a gating package eligible is its own Makefile pinning
 ritz1 (`COMPILER := ...` / `--compiler ...`), which keeps it out

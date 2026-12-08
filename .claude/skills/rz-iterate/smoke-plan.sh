@@ -84,6 +84,9 @@
 #     [workspace.exclude] names          -C projects/<pkg> test`, its
 #                                        dedicated entry: buddhafinger is
 #                                        ritz1 only, #4813)
+#     one whose exclusion reason starts  nothing: the package is suspended
+#     "on hold" (rythoz, Aaron,          and no smoke builds or tests it
+#     2026-12-08)
 #   a projects/**/ritz.toml added        pkg:rz, as well as the package
 #     or removed (a workspace             rule above: `./rz test rz` holds
 #     member change)                      the deps-env corpus for every
@@ -305,7 +308,9 @@ targets_of() {
         projects/ritz/scripts/*)  echo harness-selftest ;;
         projects/ritz/*)          echo unit; echo tools-unit ;;
         projects/builder/*)       echo builder ;;
-        projects/*/*)             rest="${p#projects/}"; echo ritz1-bootstrap
+        projects/*/*)             rest="${p#projects/}"
+                                  ! grep -qxF -- "projects/${rest%%/*}" <<<"$ON_HOLD" || return 0
+                                  echo ritz1-bootstrap
                                   # ritz0's test_harland_*.py compile and
                                   # read harland's trees (#4898).
                                   [[ "$p" != projects/harland/* ]] || echo unit
@@ -372,10 +377,12 @@ plan_targets() {
     esac
     # Read by pkg_of and pins_of (bash's dynamic scope reaches targets_of's
     # subshells).
-    local MANIFESTS EXCLUDED ADDED_DELETED TIP="$tip"
+    local MANIFESTS EXCLUDED ON_HOLD ADDED_DELETED TIP="$tip"
     MANIFESTS="$(git -C "$ROOT" ls-tree -r --name-only "$tip" -- projects 2>/dev/null | sed -n 's#/ritz\.toml$##p')"
     EXCLUDED="$(git -C "$ROOT" show "$tip:rz.toml" 2>/dev/null \
         | sed -n '/^\[workspace\.exclude\]/,/^\[[a-z]/s/^"\([^"]*\)" *=.*/\1/p')"
+    ON_HOLD="$(git -C "$ROOT" show "$tip:rz.toml" 2>/dev/null \
+        | sed -n '/^\[workspace\.exclude\]/,/^\[[a-z]/s/^"\([^"]*\)" *= *"on hold.*/\1/p')"
     # The paths the diff adds or removes (a rename is both ends): a
     # projects/**/ritz.toml among them is a workspace member change, which
     # needs pkg:rz (is_added_or_deleted, targets_of).

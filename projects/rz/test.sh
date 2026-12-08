@@ -940,11 +940,11 @@ why_differ() {
     failed_verdicts "$TMP/nm-$1.out"
     tail -n 10 "$TMP/nm-$1.out"
 }
-# Both packages gate under ritz0 (their Makefiles' COMPILER) until they are
-# ritz1-clean. Two runs that fail alike still agree, so the reference run must
-# also pass: a package that no longer builds must not hide behind a matching
-# exit code.
-for p in deckard rythoz; do
+# deckard gates under ritz0 (its Makefile's COMPILER) until it is
+# ritz1-clean; rythoz is on hold (Aaron, 2026-12-08) and is not run. Two
+# runs that fail alike still agree, so the reference run must also pass: a
+# package that no longer builds must not hide behind a matching exit code.
+for p in deckard; do
     if [ "$PARITY_COMPILER" != ritz0 ]; then
         skip_parity "test-real-$p"
         continue

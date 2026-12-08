@@ -1,9 +1,12 @@
-"""deckard, rythoz and z8 as non-blocking builder-matrix packages (AGAST #5194).
+"""deckard and z8 as non-blocking builder-matrix packages (AGAST #5194).
 
 Each lives in the monorepo but outside the workspace sweep (rz.toml
 [workspace.exclude]) until its epic fills it in. Their gate is the builder
 matrix after merge: a failure does not gate a merge or turn main red, and it
 prints a ready-to-file AGAST summary tagged with the package's epic.
+
+rythoz (epic #5182) was the third such package. It is on hold (Aaron,
+2026-12-08): no gate, smoke or builder-matrix run builds or tests it.
 """
 
 from __future__ import annotations
@@ -28,13 +31,13 @@ RZ_TOML = REPO_ROOT / "rz.toml"
 MAIN_YML = REPO_ROOT / ".github" / "workflows" / "main.yml"
 REPORT_SCRIPT = REPO_ROOT / ".github" / "scripts" / "report_builder_failure.py"
 
-#: The three packages and the epic each one's failures are tagged with.
-PACKAGE_EPICS = {"deckard": 5181, "rythoz": 5182, "z8": 5183}
+#: The packages and the epic each one's failures are tagged with.
+PACKAGE_EPICS = {"deckard": 5181, "z8": 5183}
 
 #: Packages still on the K0/Y0/Z0 skeleton: an ArgSpec wiring -h/--help and
 #: -V/--version. deckard outgrew it at DM1 (AGAST #5202): its entry point
 #: parses git subcommands itself, with no ArgSpec.
-SKELETON_PACKAGES = ("rythoz", "z8")
+SKELETON_PACKAGES = ("z8",)
 
 
 def _load(path: Path, name: str):
@@ -88,7 +91,7 @@ def test_each_skeleton_package_wires_the_help_and_version_switches(name):
     if 'switch(\'h\', "help"' in main:
         assert 'switch(\'V\', "version"' in main
         return
-    # A package that has grown its own CLI module (z8 #5312, rythoz #5319)
+    # A package that has grown its own CLI module (z8 #5312)
     # keeps the switches there and delegates from main; check that module.
     cli = pkg / "lib" / "cli.ritz"
     assert cli.is_file(), (
@@ -112,9 +115,8 @@ def test_the_workspace_excludes_it_with_its_gate_and_epic(name, epic):
 
 
 @pytest.mark.unit
-def test_the_matrix_runs_buddhafinger_and_the_three_new_packages():
-    assert builder_matrix.MATRIX_PACKAGES == (
-        "buddhafinger", "deckard", "rythoz", "z8")
+def test_the_matrix_runs_buddhafinger_and_the_skeleton_packages():
+    assert builder_matrix.MATRIX_PACKAGES == ("buddhafinger", "deckard", "z8")
     entries = builder_matrix.matrix_entries()
     assert [e["package"] for e in entries] == list(builder_matrix.MATRIX_PACKAGES)
     for entry in entries:
@@ -127,7 +129,25 @@ def test_the_woodpecker_pipeline_is_regenerated_with_the_new_steps():
     pipeline = (REPO_ROOT / ".woodpecker" / "builder.yml").read_text()
     assert pipeline == wanted
     names = [s["name"] for s in yaml.safe_load(pipeline)["steps"]]
-    assert names == ["wait-for-image", "buddhafinger", "deckard", "rythoz", "z8"]
+    assert names == ["wait-for-image", "buddhafinger", "deckard", "z8"]
+
+
+@pytest.mark.unit
+def test_rythoz_is_on_hold_and_nothing_builds_or_tests_it():
+    """Aaron, 2026-12-08: rythoz is suspended. It stays in the tree, out of
+    the workspace sweep, and out of every run: the builder matrix (whose
+    opt-in marker its exclusion reason no longer carries) and rz's parity
+    run alike."""
+    exclude = tomllib.loads(RZ_TOML.read_text())["workspace"]["exclude"]
+    reason = exclude["projects/rythoz"]
+    assert reason.startswith("on hold (Aaron, 2026-12-08)"), reason
+    assert builder_matrix.OPT_IN_MARKER not in reason, reason
+    assert "rythoz" not in builder_matrix.load_rz().discover_projects()
+    assert "rythoz" not in builder_matrix.MATRIX_PACKAGES
+    assert "rythoz" not in builder_matrix.MATRIX_EPICS
+    assert "rythoz" not in builder_matrix.eligible_packages()
+    test_sh = (REPO_ROOT / "projects" / "rz" / "test.sh").read_text()
+    assert "for p in deckard; do" in test_sh
 
 
 @pytest.mark.unit
@@ -177,11 +197,11 @@ def test_the_failure_report_names_the_package_epic_and_dedup_key(tmp_path):
 def test_a_missing_summary_still_prints_a_ready_to_file_report(tmp_path):
     r = subprocess.run(
         [sys.executable, str(REPORT_SCRIPT), str(tmp_path / "missing.json"),
-         "projects/rythoz"],
+         "projects/z8"],
         capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "builder matrix: rythoz:" in r.stdout, r.stdout
-    assert "AGAST #5182" in r.stdout, r.stdout
+    assert "builder matrix: z8:" in r.stdout, r.stdout
+    assert "AGAST #5183" in r.stdout, r.stdout
     assert "not filed" in r.stdout, "a run with no token says so"
 
 
@@ -263,10 +283,10 @@ def test_file_updates_the_existing_task_found_by_dedup_key():
 def test_file_reopens_a_completed_task_whose_failure_came_back():
     reporter = _load(REPORT_SCRIPT, "report_builder_failure_5235_reopen")
     existing = {"id": 12, "completed": True,
-                "description": "Dedup: builder-matrix:rythoz:build"}
+                "description": "Dedup: builder-matrix:z8:build"}
     http, calls = _stub_http((200, {"results": [existing]}), (200, {"id": 12}))
-    task = reporter.report({"package": "rythoz", "build": {"exit": 1},
-                            "test": {"skipped": True}}, "projects/rythoz")
+    task = reporter.report({"package": "z8", "build": {"exit": 1},
+                            "test": {"skipped": True}}, "projects/z8")
     reporter.file_task(task, token="tok", base_url="https://agast.example",
                        http=http)
 
@@ -324,8 +344,8 @@ def test_file_mode_without_a_token_exits_0_and_says_not_filed(tmp_path):
     env.pop("AGAST_TOKEN", None)
     r = subprocess.run(
         [sys.executable, str(REPORT_SCRIPT), str(tmp_path / "missing.json"),
-         "projects/rythoz", "--file"],
+         "projects/z8", "--file"],
         capture_output=True, text=True, timeout=30, env=env)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "AGAST #5182" in r.stdout, r.stdout
+    assert "AGAST #5183" in r.stdout, r.stdout
     assert "not filed" in r.stdout, r.stdout

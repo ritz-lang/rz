@@ -4,7 +4,7 @@
     report_builder_failure.py <summary.json> <package-path>
                              [<exit-code> [<run-log>]] [--file]
 
-deckard, rythoz and z8 are built and tested by the builder matrix after each
+deckard and z8 are built and tested by the builder matrix after each
 merge, non-blocking: a broken skeleton package must not gate a merge or turn
 main red while its epic is filling it in. Instead a failure is filed as an
 AGAST task tagged with the package's epic (builder_matrix.MATRIX_EPICS).
