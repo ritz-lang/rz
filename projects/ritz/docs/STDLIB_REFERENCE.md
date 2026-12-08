@@ -4867,6 +4867,7 @@ cover). To run a program and read its output, use `spawn`.
 | `kill` | `fn(pid: i32, sig: i32) -> Result<(), Errno>` | Send `sig` (0 checks the pid exists); `Err(Srch)` if there's no such process |
 | `cpu_time` | `fn(pid: i32) -> Result<Duration, Errno>` | User plus system CPU time `pid` has used (its process CPU clock); time blocked or waiting for a CPU doesn't count. Readable until the process is reaped; `Err(Inval)` if `pid` names no process. Linux |
 | `signal_ignore` | `fn(signum: i32) -> Result<(), Errno>` | Ignore `signum` (SIG_IGN), e.g. SIGPIPE in a server; `Err(Inval)` for SIGKILL / SIGSTOP. Linux |
+| `set_parent_death_signal` | `fn(sig: i32) -> Result<(), Errno>` | Deliver `sig` when this process's parent dies; `0` clears it. `Err(Inval)` when `sig` is not a signal number. Linux |
 | `signalfd_create_for_shutdown` | `fn() -> Result<Fd, Errno>` | Block SIGTERM and SIGINT and return a nonblocking signalfd that reads them, for a poll loop's graceful shutdown; the caller owns the Fd. Linux |
 | `signalfd_read` | `fn(fd: @Fd) -> Result<Option<i32>, Errno>` | The next signal from a signalfd: `Ok(Some(signo))`, `Ok(None)` when a nonblocking one has none pending. Linux |
 | `process_id` | `fn() -> i32` | getpid(2) |

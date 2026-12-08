@@ -51,7 +51,6 @@ ALLOWLIST = (
     "projects/mausoleum/test/test_integration.ritz",
     "projects/mausoleum/test/test_multi_collection.ritz",
     "projects/mausoleum/test/test_server_async.ritz",
-    "projects/nexus/test/support/live_db.ritz",
     "projects/panic-panda/src/harland.ritz",
     "projects/prism/src/backend/harland_fb.ritz",
     "projects/prism/src/demo.ritz",
