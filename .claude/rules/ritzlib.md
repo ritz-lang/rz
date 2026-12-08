@@ -53,6 +53,28 @@ make tools-ratchets                              # the pins: they only go down
 A new import from a core module into a hosted one is a reject, however
 convenient.
 
+## The three tiers
+
+Core, bare and hosted say what a module may import. The three tiers
+are a different cut: who may call what on a hosted target
+(Linux today, Harland for a native program). POSIX_PERSONALITY.md §5.2 is
+the same table.
+
+- **Portable API**: `ritzlib.fs`, `io`, `process`, `time`, `net`, `random`,
+  `path`, and the other modules whose signatures match on every target.
+  Applications import these.
+- **Platform backend**: `ritzlib.sys` and the `[[target_os]]` code behind
+  the portable API. Linux numbers on Linux, the Harland ABI on Harland.
+  Ritzlib only.
+- **Platform-only extras**: `ritzlib.harland.*` and `ritzlib.linux.*`, each
+  gated by `[[target_os]]`. Programs that are deliberately not portable.
+
+Application code does not call `syscall0`..`syscall6` or
+`__syscall0`..`__syscall6`, and it does not name a raw `SYS_*` constant
+from `ritzlib/sys.ritz`. `tools/test_raw_syscall.py` (collected by
+`make tools-unit`) fails when a file outside ritzlib newly does either,
+and the allowlist only shrinks.
+
 ## The raw boundary
 
 `sys.ritz`, `net.ritz` and `uring.ritz` hold the raw `sys_*` calls: they take

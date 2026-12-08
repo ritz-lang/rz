@@ -863,6 +863,73 @@ Each syscall should have:
 
 ---
 
+## Native ABI plan
+
+This is the A1 plan (#6045). It is the same contract as
+[`POSIX_PERSONALITY.md`](POSIX_PERSONALITY.md) §5.1, which holds the
+per-call table. It is not the live interface. The syscall numbers in the
+rest of this document, and the header **Version 1.0.0-draft** above, stay
+until A2 (#6046). That draft is today's unversioned, Linux-like numbering.
+A2 is the flag day that replaces it. A binary with no `.note.harland` note
+is not ABI version 1.
+
+- **One module** owns `enum Syscall`, `Errno` and every struct that crosses
+  the boundary. The proposed home is `ritzlib.harland.abi` (PX-D6, #6059,
+  still open). Until that card is decided, A2 does not land the module.
+  The kernel, ritzlib's Harland backend and lxk's hypercall layer import
+  it. A2 deletes `syscall/numbers.ritz` as a private table, the Harland
+  `const SYS_*` copy in `ritzlib/sys.ritz`, and
+  `ritz0/tests/test_harland_syscall_dispatch.py`, which diffs the two.
+- **Numbered by subsystem.** A variant's value is `group << 8 | index`,
+  with `index` starting at 1, so a value below 256 is not a native
+  syscall. Groups: File 1, Process 2, Ipc 3, Cap 4, Time 5, Tty 6,
+  Display 7, Driver 8, Net 9, Shm 10, System 11, Vm 12 (empty, reserved
+  for V1), Debug 15. The 97 variants and their values are the table in
+  POSIX_PERSONALITY.md §5.1, in this group order and with these indexes.
+  A2 replaces every number in one change. A new value can equal some
+  other call's old number. The two tables are never both live. The free
+  numbers in today's enum (32, 60, 61) are not carried forward.
+- **Dispatch matches the value.** `match Syscall.from(rax)`, and `None`
+  is `Errno.NoSys`. A jump table is a valid lowering when the key is the
+  `Syscall` value. ritzlib returns `Result<T, Errno>` one layer up.
+- **`Stat` is Harland's own.** `FileKind` (`None = 0`, `File = 1`,
+  `Dir = 2`, `Console = 3`, `Pipe = 4`, `Pty = 5`), `size: u64`,
+  `dataset: u64`, `ino: u64`, and one `modified: Timespec`. No `uid`, no
+  `gid`, no `mode` (USERS.md U-D6). `Timespec` stays `tv_sec: i64`,
+  `tv_nsec: i64`. The kernel keeps one file clock and reports it once.
+  `dataset` and `ino` are 0 when the namespace has none (a console, a
+  pipe and a pty have none). Linux's `struct stat` lives only in lxk and
+  in ritzlib's Linux backend.
+- **The other boundary records keep today's layout** and move into the
+  module at A2: `Timespec`, `Winsize` (four `u16`), `TtyAttrs`, `Statfs`
+  (fifteen `i64`s), `SpawnStdio`, `SpawnCaps` (`SPAWN_CAP_MAX` is 8),
+  `SpawnIo`, `PipeFds`, `PtyFds`, `NetInfo`, `NetAddr`, `DmaAlloc`,
+  `FbInfo`, `CapInfo`, `MsgHeader`, `Dirent`. `Getdents64` keeps Linux's
+  `linux_dirent64` until the Readdir/Getdents64 follow-up.
+- **`Errno` keeps its discriminants**, the negated Linux numbers in the
+  table above (`Perm = -1` through `NotEmpty = -39`). A2 does not
+  renumber them. A3 specifies `NotNative = -256` for an ELF with no
+  `.note.harland` note, or a note of another version. That variant is
+  not in `errno.ritz` yet and is not returned until A3. `-256` is not a
+  Linux errno, so A3 updates `ritz0/test_harland_errno.py` in the same
+  change.
+- **The ELF note** is a `.note.harland` note: `namesz` 8, name
+  `Harland\0`, `descsz` 4, `type` 1, descriptor a little-endian `u32`.
+  ABI version 1 is this plan together with POSIX_PERSONALITY.md §5.1.
+  `VersionInfo.major` tracks that number. A3 (#6047) makes the linker
+  emit the note and makes spawn refuse an ELF without it
+  (`Errno.NotNative`). The session's launcher sends that binary to the
+  lx island. A3 is specified here and is not implemented.
+- **Duplicates stay two calls through the flag day.** Later cards, not
+  part of A2: `Open`/`Openat`, `Mkdir`/`Mkdirat`, `Readdir`/`Getdents64`,
+  and the five spawn calls `Spawn`, `SpawnArgs`, `SpawnBg`, `SpawnIo`,
+  `SpawnTraced`.
+- **`Smp`, `SmpUser` and `SmpUserLocal`** are kernel self-tests in the
+  Debug group, so the dispatcher has one numbering. A user program does
+  not call them.
+- **PX-D5 (#6058), PX-D6 (#6059), PX-D7 (#6060) and PX-D8 (#6061) stay
+  open.** This plan raises no new question.
+
 ## See Also
 
 - Filesystem architecture: not yet written (this link pointed at a file that has never existed)

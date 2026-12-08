@@ -48,6 +48,21 @@ import only each other, so they reach no allocator: a target with no heap at
 all, such as harland's UEFI loader, imports them (AGAST #4601). The same check
 fails when a bare module imports one that is not bare.
 
+### Three tiers of a hosted program
+
+Core, bare and hosted say what a module may import. The three tiers
+below are a different cut: who may call what once a program
+is hosted on Linux or native on Harland
+([`POSIX_PERSONALITY.md`](../../harland/docs/POSIX_PERSONALITY.md) §5.2).
+
+| Tier | Modules | Who imports it |
+|---|---|---|
+| Portable API | `ritzlib.fs`, `io`, `process`, `time`, `net`, `random`, `path`, and the other modules with the same signatures on every target | applications |
+| Platform backend | `ritzlib.sys` and the `[[target_os]]` code behind the portable API. Linux numbers on Linux, the Harland ABI on Harland | ritzlib only |
+| Platform-only extras | `ritzlib.harland.*` (capabilities, channels, jobs, shared memory, VM) and `ritzlib.linux.*` (epoll, io_uring), each gated by `[[target_os]]` | programs that are deliberately not portable |
+
+Application code does not call `syscall0`..`syscall6` or `__syscall0`..`__syscall6`, and it does not name a raw `SYS_*` constant from `ritzlib/sys.ritz`. The check is `tools/test_raw_syscall.py`, collected by `make tools-unit`. A new caller fails by path. The allowlist only shrinks.
+
 The core reaches the platform only through four hooks it declares
 `extern fn`:
 
@@ -2706,7 +2721,12 @@ explicit release. To read a whole file descriptor, use `vec_read_all_fd`
 
 **Module**: `ritzlib.sys`
 
-Low-level syscall wrappers for Linux x86-64.
+The platform backend: low-level syscall wrappers. On Linux the numbers are
+Linux's; on Harland they are Harland's. This module is ritzlib's to call.
+Application code does not call `syscallN` and does not name a raw `SYS_*`
+constant. The portable API is `fs`, `io`, `process`, `time`, `net` and the
+other modules in the tier table under [Three tiers of a hosted program](#three-tiers-of-a-hosted-program).
+`tools/test_raw_syscall.py` rejects a new raw call outside ritzlib.
 
 #### Raw Syscall Interface
 
