@@ -1,0 +1,256 @@
+# Guest physical map and the nested page tables behind it.
+#
+# A span is a run of the owner's user memory, placed at a guest physical
+# address. The nested tables are host physical pages the caller owns; this
+# module only writes them. One 4 KiB guest page needs four table pages
+# (PML4, PDPT, PD, PT) the first time it is mapped.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+const U64_MAX: u64 = 18446744073709551615
+
+# One host page. Lengths and addresses in a span are multiples of this.
+pub const VM_PAGE: u64 = 4096
+
+# Spans one VM records. A larger map is a later card.
+pub const VM_SPAN_MAX: i64 = 8
+
+# 4 KiB NPT leaf: present, writable, user, accessed, dirty. No PS bit.
+pub const NPT_LEAF: u64 = 0x67
+
+# Non-leaf NPT entry: present, writable, user, accessed. No PS bit.
+pub const NPT_TABLE: u64 = 0x27
+
+# Bits of a page address in a nested entry.
+pub const NPT_ADDR: u64 = 0x000FFFFFFFFFF000
+
+const NPT_PRESENT: u64 = 1
+const NPT_HUGE: u64 = 128
+const NPT_WORDS: i64 = 512
+
+# Why a span does not go into the map.
+pub enum VmMapError
+    Empty
+    Align
+    Overflow
+    Overlap
+    Full
+
+# One contiguous run. `host` is the host physical address of `gpa`, and
+# the run is contiguous there too: the caller checked that.
+pub struct VmSpan
+    gpa: u64
+    user: u64
+    host: u64
+    bytes: u64
+
+# The spans of one VM. `count` of them are live.
+pub struct VmMap
+    spans: [8]VmSpan
+    count: i64
+
+# Why a nested entry was not written.
+pub enum NptError
+    Align
+    Full
+    Missing
+
+# The caller's table pages. `virt[i]` is the kernel address of page i and
+# `phys[i]` its host physical address. Page 0 is the PML4. The arrays
+# outlive every walk: the VM owns them.
+pub struct NptPages
+    virt: *u64
+    phys: *u64
+    count: i64
+
+struct NptStep
+    page: i64
+    next: i64
+
+fn range_end(start: u64, bytes: u64) -> Option<u64>
+    if bytes > U64_MAX - start
+        return None
+    Some(start + bytes)
+
+fn page_aligned(n: u64) -> bool
+    (n & (VM_PAGE - 1)) == 0
+
+fn ranges_overlap(a: u64, a_end: u64, b: u64, b_end: u64) -> bool
+    a < b_end and b < a_end
+
+impl VmMap
+    pub fn new() -> VmMap
+        VmMap { count: 0 }
+
+    # Record one span. The addresses and the length are page aligned, the
+    # length is not zero, and the run does not wrap or meet another span.
+    pub fn add(self: @&VmMap, gpa: u64, user: u64, host: u64, bytes: u64) -> Result<(), VmMapError>
+        if bytes == 0
+            return Err(VmMapError.Empty)
+        if not page_aligned(gpa) or not page_aligned(user) or not page_aligned(host) or not page_aligned(bytes)
+            return Err(VmMapError.Align)
+        let gpa_end: u64 = match range_end(gpa, bytes)
+            Some(n) => n
+            None => return Err(VmMapError.Overflow)
+        match range_end(user, bytes)
+            Some(_) => pass
+            None => return Err(VmMapError.Overflow)
+        match range_end(host, bytes)
+            Some(_) => pass
+            None => return Err(VmMapError.Overflow)
+        if self.count >= VM_SPAN_MAX
+            return Err(VmMapError.Full)
+        var i: i64 = 0
+        while i < self.count
+            let old: VmSpan = self.spans[i]
+            let old_end: u64 = match range_end(old.gpa, old.bytes)
+                Some(n) => n
+                None => return Err(VmMapError.Overflow)
+            if ranges_overlap(gpa, gpa_end, old.gpa, old_end)
+                return Err(VmMapError.Overlap)
+            i += 1
+        self.spans[self.count] = VmSpan { gpa: gpa, user: user, host: host, bytes: bytes }
+        self.count += 1
+        Ok(())
+
+    # The user address of guest byte `gpa`, when that byte and the next
+    # `len` bytes lie in one span. None when they do not.
+    pub fn translate(self: @VmMap, gpa: u64, len: u64) -> Option<u64>
+        if len == 0
+            return None
+        let need: u64 = match range_end(gpa, len)
+            Some(n) => n
+            None => return None
+        var i: i64 = 0
+        while i < self.count
+            let span: VmSpan = self.spans[i]
+            let span_end: u64 = match range_end(span.gpa, span.bytes)
+                Some(n) => n
+                None => return None
+            if gpa >= span.gpa and need <= span_end
+                return Some(span.user + (gpa - span.gpa))
+            i += 1
+        None
+
+    # Guest physical base of the first span, for a vCPU that has not been
+    # pointed at an entry yet.
+    pub fn first_gpa(self: @VmMap) -> Option<u64>
+        if self.count < 1
+            return None
+        Some(self.spans[0].gpa)
+
+impl NptPages
+    pub fn new(virt: *u64, phys: *u64, count: i64) -> NptPages
+        NptPages { virt: virt, phys: phys, count: count }
+
+    fn addr_at(self: @NptPages, page: i64) -> u64
+        if page < 0 or page >= self.count
+            return 0
+        *(self.virt + page)
+
+    fn phys_at(self: @NptPages, page: i64) -> u64
+        if page < 0 or page >= self.count
+            return 0
+        *(self.phys + page)
+
+    fn find(self: @NptPages, pa: u64) -> i64
+        var i: i64 = 0
+        while i < self.count
+            if (*(self.phys + i) & NPT_ADDR) == pa
+                return i
+            i += 1
+        -1
+
+    fn word(base: u64, slot: i64) -> u64
+        if slot < 0 or slot >= NPT_WORDS
+            return 0
+        *((base as *u64) + slot)
+
+    fn set_word(base: u64, slot: i64, value: u64)
+        if slot < 0 or slot >= NPT_WORDS
+            return
+        *((base as *u64) + slot) = value
+
+    fn zero_page(base: u64)
+        var i: i64 = 0
+        while i < NPT_WORDS
+            NptPages.set_word(base, i, 0)
+            i += 1
+
+    # The table page `parent[slot]` already names, or a fresh zero page
+    # taken from `next`. `page` is -1 when the walk cannot continue.
+    fn ensure(self: @NptPages, parent: i64, slot: i64, next: i64) -> NptStep
+        let base: u64 = self.addr_at(parent)
+        if base == 0
+            return NptStep { page: -1, next: -1 }
+        let entry: u64 = NptPages.word(base, slot)
+        if (entry & NPT_PRESENT) != 0
+            if (entry & NPT_HUGE) != 0
+                return NptStep { page: -1, next: -1 }
+            let found: i64 = self.find(entry & NPT_ADDR)
+            if found < 0
+                return NptStep { page: -1, next: -1 }
+            return NptStep { page: found, next: next }
+        if next < 1 or next >= self.count
+            return NptStep { page: -1, next: -1 }
+        let child_phys: u64 = self.phys_at(next)
+        if child_phys == 0 or (child_phys & NPT_ADDR) != child_phys
+            return NptStep { page: -1, next: -1 }
+        let child: u64 = self.addr_at(next)
+        if child == 0
+            return NptStep { page: -1, next: -1 }
+        NptPages.zero_page(child)
+        NptPages.set_word(base, slot, child_phys | NPT_TABLE)
+        NptStep { page: next, next: next + 1 }
+
+    # Map one guest page at `gpa` to host page `hpa`. `next` is the first
+    # free table page (page 0 is the PML4). The new `next`, or an error
+    # when the address is not a page or the tables cannot be built.
+    pub fn map_4k(self: @NptPages, next: i64, gpa: u64, hpa: u64) -> Result<i64, NptError>
+        if not page_aligned(gpa) or (hpa & NPT_ADDR) != hpa
+            return Err(NptError.Align)
+        if self.count < 1 or next < 1
+            return Err(NptError.Full)
+        let shifts: [3]i64 = [39, 30, 21]
+        var page: i64 = 0
+        var n: i64 = next
+        for shift in shifts
+            let slot: i64 = ((gpa >> (shift as u64)) & 511) as i64
+            let step: NptStep = self.ensure(page, slot, n)
+            if step.page < 0
+                if n >= self.count
+                    return Err(NptError.Full)
+                return Err(NptError.Missing)
+            page = step.page
+            n = step.next
+        let leaf: u64 = self.addr_at(page)
+        if leaf == 0
+            return Err(NptError.Missing)
+        let slot: i64 = ((gpa >> 12) & 511) as i64
+        NptPages.set_word(leaf, slot, hpa | NPT_LEAF)
+        Ok(n)
+
+    # The leaf entry for `gpa`, or 0 when a level is absent.
+    pub fn leaf(self: @NptPages, gpa: u64) -> u64
+        if self.count < 1
+            return 0
+        let shifts: [3]i64 = [39, 30, 21]
+        var page: i64 = 0
+        for shift in shifts
+            let base: u64 = self.addr_at(page)
+            if base == 0
+                return 0
+            let slot: i64 = ((gpa >> (shift as u64)) & 511) as i64
+            let entry: u64 = NptPages.word(base, slot)
+            if (entry & NPT_PRESENT) == 0 or (entry & NPT_HUGE) != 0
+                return 0
+            let found: i64 = self.find(entry & NPT_ADDR)
+            if found < 0
+                return 0
+            page = found
+        let leaf: u64 = self.addr_at(page)
+        if leaf == 0
+            return 0
+        let slot: i64 = ((gpa >> 12) & 511) as i64
+        NptPages.word(leaf, slot)

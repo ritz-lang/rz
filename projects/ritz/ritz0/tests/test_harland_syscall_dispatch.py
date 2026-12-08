@@ -186,6 +186,10 @@ ABI = {
     # walk, which keeps an untrusted name under its directory
     # (ritzlib.confined, #5234). The path is NUL-terminated, a syscall path.
     "Openat": 257, "Mkdirat": 258,
+    # VM and VCPU (V1, #6043). 0xC01 does not fit the 512-slot table, so
+    # these keep today's numbers. A2 renumbers them to 0xC01..0xC08.
+    "VmCreate": 262, "VcpuCreate": 263, "VmMap": 264, "VmDestroy": 265,
+    "VcpuRun": 266, "VcpuRegs": 267, "VcpuInject": 268, "VmTimer": 269,
     # SysfsRegister (233): one process owns a /sys prefix and serves reads
     # under it over IPC (#5097, fs/sysservice.ritz).
     "SysfsRegister": 233,
@@ -240,6 +244,8 @@ DISPATCHED = {
     "PcmPlay", "ShmCreate", "ResolverServe", "ResolverAttach", "ResolverNarrow",
     "BlockKeyInstall", "BlockKeyWipe", "ProfStart", "ProfStop", "ProfDrain",
     "Reboot", "JobCreate", "JobKill", "JobList",
+    "VmCreate", "VcpuCreate", "VmMap", "VmDestroy",
+    "VcpuRun", "VcpuRegs", "VcpuInject", "VmTimer",
 }
 
 

@@ -312,14 +312,39 @@ System (group 11), 12 calls:
 | ProfStop | 243 | 11 | 0xB0B |
 | ProfDrain | 244 | 12 | 0xB0C |
 
-Vm (group 12) has no calls. V1 adds VM and VCPU operations here.
+Vm (group 12). V1 adds eight calls. Their group values are
+`0xC01`..`0xC08`, which do not fit the kernel's 512-slot dispatch table
+(`0xC01` is 3073), so until A2 the live numbers are the current scheme.
+A2 renumbers them with every other call, in this order:
+
+| Call | Live, until A2 | Value at A2 |
+|---|---:|---:|
+| VmCreate | 262 | 0xC01 |
+| VcpuCreate | 263 | 0xC02 |
+| VmMap | 264 | 0xC03 |
+| VmDestroy | 265 | 0xC04 |
+| VcpuRun | 266 | 0xC05 |
+| VcpuRegs | 267 | 0xC06 |
+| VcpuInject | 268 | 0xC07 |
+| VmTimer | 269 | 0xC08 |
+
+`VmCreate` returns a VM handle. `VcpuCreate(vm)` needs CREATE on that VM
+and returns a VCPU handle. `VmMap(vm, gpa, user, len)` needs WRITE.
+`VmDestroy(vm)` needs DELETE. `VcpuRun(vcpu)` needs EXECUTE and returns 0
+when the guest halts, or an errno when the VM has ended. `VcpuRegs(vcpu,
+op, value)` needs READ: op 0 reads the guest rax, op 1 sets rip from
+value. `VcpuInject(vcpu, vector)` needs SEND. `VmTimer(vector, cycles)`
+succeeds only while a hypercall of that vCPU is being dispatched.
 
 Debug (group 15): `DebugPrint` 255 → `0xF01`, `Smp` 254 → `0xF02`,
 `SmpUser` 253 → `0xF03`, `SmpUserLocal` 252 → `0xF04`. `Smp`, `SmpUser`
 and `SmpUserLocal` are kernel self-tests. They share this numbering so
 the dispatcher has one table. A user program does not call them.
 
-That is 24 + 14 + 4 + 5 + 3 + 7 + 4 + 8 + 8 + 4 + 12 + 4 = 97.
+That is 24 + 14 + 4 + 5 + 3 + 7 + 4 + 8 + 8 + 4 + 12 + 4 = 97, plus the
+eight Vm calls above: 105 live numbers. The 97 are the A1 inventory.
+A2's group table is those 97 with the eight Vm values substituted for
+their live numbers, still one module, still one flag day.
 
 **Dispatch matches the value.** The kernel does
 `match Syscall.from(rax)`, and `None` is `Errno.NoSys`. A jump table is a

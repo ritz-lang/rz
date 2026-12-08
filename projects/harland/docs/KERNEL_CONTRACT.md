@@ -738,6 +738,8 @@ The ELF loader's failures are not errnos: `loader/elf.ritz` returns an
 | 12 | CAP_DISPLAY | Framebuffer mapping (AGAST #1888) |
 | 13 | CAP_CLOCK | Set the wall clock |
 | 14 | CAP_RESOLVER | Ask resolvd (READ), its admin right (WRITE), serve as resolvd (GRANT); object id = profile |
+| 17 | CAP_VM | A virtual machine (V1). CREATE makes a vCPU, WRITE maps the owner's memory, DELETE ends it. The VmCreate syscall inserts it; it is not seeded into init |
+| 18 | CAP_VCPU | One virtual CPU. EXECUTE runs it, READ reads and sets registers, SEND injects an interrupt |
 
 ### Capability Gate Policy
 
@@ -763,6 +765,14 @@ refused with `-EPERM`; the operation never reaches the subsystem.
 | SYS_READDIR | CAP_NAMESPACE | LIST |
 | SYS_MKDIR | CAP_NAMESPACE | CREATE |
 | SYS_SYNC | CAP_NAMESPACE | WRITE |
+| VmCreate | (none; the call inserts CAP_VM) | CREATE, WRITE and DELETE on the new handle |
+| VcpuCreate | CAP_VM | CREATE |
+| VmMap | CAP_VM | WRITE |
+| VmDestroy | CAP_VM | DELETE |
+| VcpuRun | CAP_VCPU | EXECUTE |
+| VcpuRegs | CAP_VCPU | READ |
+| VcpuInject | CAP_VCPU | SEND |
+| VmTimer | the running vCPU, and only during its hypercall | (the handler rejects any other caller) |
 
 Console fds 0-2 stay ungated: a process denied the filesystem must still be
 able to report why.
@@ -883,9 +893,12 @@ is not ABI version 1.
 - **Numbered by subsystem.** A variant's value is `group << 8 | index`,
   with `index` starting at 1, so a value below 256 is not a native
   syscall. Groups: File 1, Process 2, Ipc 3, Cap 4, Time 5, Tty 6,
-  Display 7, Driver 8, Net 9, Shm 10, System 11, Vm 12 (empty, reserved
-  for V1), Debug 15. The 97 variants and their values are the table in
-  POSIX_PERSONALITY.md §5.1, in this group order and with these indexes.
+  Display 7, Driver 8, Net 9, Shm 10, System 11, Vm 12, Debug 15. The
+  97 variants of the A1 inventory, and V1's eight Vm calls, are the table
+  in POSIX_PERSONALITY.md §5.1. Vm's group values are `0xC01`..`0xC08`.
+  Those do not fit the 512-slot dispatch table, so until A2 the live
+  numbers are 262..269 in that same order. A2 renumbers them with the
+  rest; the two tables are never both the values `Syscall.from` accepts.
   A2 replaces every number in one change. A new value can equal some
   other call's old number. The two tables are never both live. The free
   numbers in today's enum (32, 60, 61) are not carried forward.
