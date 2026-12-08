@@ -11,7 +11,6 @@
 #   - Zero-downtime restarts via SIGHUP
 #   - Minimal overhead in steady state
 
-import ritzlib.sys
 import ritzlib.fd { Fd, Pipe, fd_adopt, pipe }
 import ritzlib.fs { unlink }
 import ritzlib.span
@@ -19,11 +18,12 @@ import ritzlib.strview
 import ritzlib.gvec
 import ritzlib.result
 import ritzlib.errno
+import ritzlib.net { unix_listen }
+import ritzlib.time { now_unix_ns }
 import zeus.shm
 import zeus.control
 import zeus.ring
 import zeus.arena
-import zeus.sockaddr
 
 # ============================================================================
 # Constants
@@ -54,11 +54,6 @@ pub const MAX_WORKERS: i32 = 64
 const SIGTERM: i32 = 15
 const SIGHUP: i32 = 1
 const SIGCHLD: i32 = 17
-
-# fcntl commands
-const F_GETFL: i32 = 3
-const F_SETFL: i32 = 4
-const O_NONBLOCK: i32 = 2048
 
 # ============================================================================
 # Configuration
@@ -155,16 +150,15 @@ pub fn daemon_init(ctx: *DaemonContext, cfg: *DaemonConfig) -> i32
             ctx.workers.deinit()
             return -1
 
-    # Set pipe to non-blocking
-    set_nonblocking(ctx.signal_read_fd.raw())
-    set_nonblocking(ctx.signal_write_fd.raw())
+    # A refused flag leaves the pipe blocking. The loop still runs.
+    match ctx.signal_read_fd.set_nonblocking(true)
+        Ok(_) => pass
+        Err(_) => pass
+    match ctx.signal_write_fd.set_nonblocking(true)
+        Ok(_) => pass
+        Err(_) => pass
 
     return 0
-
-# Set fd to non-blocking
-fn set_nonblocking(fd: i32)
-    let flags: i32 = syscall3(SYS_FCNTL, fd as i64, F_GETFL as i64, 0) as i32
-    syscall3(SYS_FCNTL, fd as i64, F_SETFL as i64, (flags | O_NONBLOCK) as i64)
 
 # Destroy daemon context
 pub fn daemon_destroy(ctx: *DaemonContext)
@@ -297,7 +291,7 @@ pub fn daemon_mark_worker_running(ctx: *DaemonContext, slot_idx: i32, pid: i32)
     let slot: *WorkerSlot = ctx.workers.get_ptr(slot_idx as i64)
     slot.state = WORKER_SLOT_RUNNING
     slot.pid = pid
-    slot.start_time = get_time_ns_daemon()
+    slot.start_time = now_unix_ns()
 
 # Request worker to stop
 pub fn daemon_request_worker_stop(ctx: *DaemonContext, slot_idx: i32)
@@ -338,12 +332,6 @@ pub fn daemon_get_running_worker_count(ctx: *DaemonContext) -> i32
         i = i + 1
     return count
 
-# Time helper
-fn get_time_ns_daemon() -> i64
-    var tv: [2]i64
-    syscall2(SYS_GETTIMEOFDAY, @tv[0] as i64, 0)
-    return (tv[0] * 1000000000) + (tv[1] * 1000)
-
 # ============================================================================
 # Socket Management
 # ============================================================================
@@ -351,31 +339,11 @@ fn get_time_ns_daemon() -> i64
 # Create the unix socket Valet connects to, listening at `path` (an old
 # socket file there is removed first)
 pub fn daemon_create_socket(ctx: *DaemonContext, path: StrView) -> Result<(), Errno>
-    # Create socket: socket(AF_UNIX=1, SOCK_STREAM=1, 0)
-    let fd: i32 = syscall3(SYS_SOCKET, 1, 1, 0) as i32
-    if fd < 0
-        return Err(errno_from_raw(fd))
-    var sock: Fd = fd_adopt(fd)
-
-    # Unlink existing socket file
-    unlink(path)
-
-    # Bind to path
-    var addr: [110]u8  # sockaddr_un size
-    let addrlen: i64 = sockaddr_un_fill(@addr, path)
-
-    # bind(fd, addr, addrlen)
-    let bind_result: i32 = syscall3(SYS_BIND, fd as i64, @addr[0] as i64, addrlen) as i32
-    if bind_result < 0
-        sock.close()
-        return Err(errno_from_raw(bind_result))
-
-    # listen(fd, backlog)
-    let listen_result: i32 = syscall2(SYS_LISTEN, fd as i64, 16) as i32
-    if listen_result < 0
-        sock.close()
-        return Err(errno_from_raw(listen_result))
-
+    # The name may already be absent. Bind is what reports a path we cannot take.
+    match unlink(path)
+        Ok(_) => pass
+        Err(_) => pass
+    let sock: Fd = unix_listen(path)?
     ctx.listen_fd = sock
     Ok(())
 
