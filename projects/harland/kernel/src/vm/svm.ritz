@@ -14,7 +14,7 @@ import io {
     interrupts_enabled, compiler_barrier,
 }
 import klog { klog, klog_hex, klog_serial_drain }
-import mm.pmm { pmm_alloc_page, pmm_free_page }
+import mm.pmm { pmm_alloc_page, pmm_alloc_contig, pmm_free_page }
 import mm.uptr { uptr_check_read }
 import mm.vmm { PTE_PRESENT, PTE_ADDR_MASK, vmm_pml4_phys, vmm_pte_in, phys_to_virt }
 import syscall.dispatch { syscall_dispatch }
@@ -26,7 +26,10 @@ import vm.map { VmMap, VmMapError, NptPages, NptError, VM_PAGE }
 const VM_MAX: i64 = 4
 const VCPU_MAX: i64 = 4
 const NPT_PER_VM: i64 = 16
-const MAP_PAGES_MAX: u64 = 16
+# One lx window: 16 MiB of the owner's anonymous pages, each its own
+# host frame. The nested pool holds the tables for that run.
+const MAP_PAGES_MAX: u64 = 4096
+const MSRPM_PAGES: u64 = 2
 const HYPER_BYTES_MAX: u64 = 65536
 const EXIT_CAP: i64 = 64
 const TIMER_CAP: u64 = 10000000
@@ -56,6 +59,7 @@ const VMCB_EXITINFO1: i64 = 0x78
 const VMCB_EXITINFO2: i64 = 0x80
 const VMCB_NESTED: i64 = 0x90
 const VMCB_EVENT: i64 = 0xA8
+const VMCB_MSRPM: i64 = 0x48
 const VMCB_NCR3: i64 = 0xB0
 const VMCB_CLEAN: i64 = 0xC0
 const VMCB_NRIP: i64 = 0xC8
@@ -115,6 +119,7 @@ struct VmObj
     npt_next: i64
     nested_cr3: u64
     guest_base: u64
+    msrpm: u64
     map: VmMap
 
 struct VcpuObj
@@ -307,6 +312,7 @@ fn fill_vmcb(vi: i64)
     let vm: i64 = vm_index(g_vcpu[vi].vm)
     if vm >= 0
         st64(base, VMCB_NCR3, g_vm[vm].nested_cr3)
+        st64(base, VMCB_MSRPM, g_vm[vm].msrpm)
     program_vcpu(vi)
 
 # The id of a new VM, or None when the table or the PML4 page is full.
@@ -319,10 +325,20 @@ pub fn vm_alloc() -> Option<i64>
             g_vm[i].has_guest = false
             g_vm[i].map = VmMap.new()
             g_vm[i].guest_base = 0
+            g_vm[i].msrpm = 0
             g_vm[i].npt_count = 0
             g_vm[i].npt_next = 0
             g_vm[i].nested_cr3 = 0
+            let msrpm: u64 = pmm_alloc_contig(MSRPM_PAGES)
+            if msrpm == 0
+                g_vm[i].used = false
+                return None
+            memzero(phys_to_virt(msrpm) as *u8, (MSRPM_PAGES * VM_PAGE) as i64)
+            g_vm[i].msrpm = msrpm
             if not alloc_npt(i)
+                pmm_free_page(msrpm)
+                pmm_free_page(msrpm + VM_PAGE)
+                g_vm[i].msrpm = 0
                 g_vm[i].used = false
                 return None
             g_vm[i].npt_next = 1
@@ -344,6 +360,10 @@ pub fn vm_free(id: i64)
             g_vcpu[c].vmcb_phys = 0
         c += 1
     free_npt(vm)
+    if g_vm[vm].msrpm != 0
+        pmm_free_page(g_vm[vm].msrpm)
+        pmm_free_page(g_vm[vm].msrpm + VM_PAGE)
+        g_vm[vm].msrpm = 0
     g_vm[vm].used = false
     g_vm[vm].dead = true
 
@@ -364,8 +384,9 @@ fn host_page(user: u64, page: u64) -> Option<u64>
         return None
     Some(pte & PTE_ADDR_MASK)
 
-# Map `len` bytes of the owner's user memory at `gpa`. The run has to be
-# one contiguous host-physical span, and the user range has to be readable.
+# Map `len` bytes of the owner's user memory at `gpa`. Each page keeps
+# its own host frame: anonymous memory is not one physical run. The user
+# range has to be readable.
 pub fn vm_map_user(id: i64, gpa: u64, user: u64, len: u64) -> Result<(), Errno>
     let vm: i64 = vm_index(id)
     if vm < 0 or g_vm[vm].dead
@@ -380,17 +401,12 @@ pub fn vm_map_user(id: i64, gpa: u64, user: u64, len: u64) -> Result<(), Errno>
     let host0: u64 = match host_page(user, 0)
         Some(h) => h
         None => return Err(Errno.Fault)
-    var p: u64 = 1
+    var p: u64 = 0
     while p < pages
         let hpa: u64 = match host_page(user, p)
             Some(h) => h
             None => return Err(Errno.Fault)
-        if hpa != host0 + p * VM_PAGE
-            return Err(Errno.Inval)
-        p += 1
-    p = 0
-    while p < pages
-        let mapped: Result<(), Errno> = map_one(vm, gpa + p * VM_PAGE, host0 + p * VM_PAGE)
+        let mapped: Result<(), Errno> = map_one(vm, gpa + p * VM_PAGE, hpa)
         match mapped
             Ok(_) => pass
             Err(e) => return Err(e)
