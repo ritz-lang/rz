@@ -180,7 +180,7 @@ cleanup() {
         # whatever exists, and let a real cp error show.
         for b in no-serial ps2 serial virtio-gpu vkcube doom m1 home-write home-read; do
             mkdir -p "$KEEP_WORK/$b"
-            for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt; do
+            for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
             done
         done
@@ -369,10 +369,14 @@ boot() {
 # it back. Both boot the same HOME_QCOW2, built fresh by
 # run_home_persist_stage before the write boot and left alone for the read
 # boot, so the read boot proves a reboot of the same disk, not a reformat.
+# The M1.5 and prismd stages rewrite the shared ESP's cmdline, so this boot
+# writes `make prism`'s own before it starts: under `-- mode=prismd` init
+# powers off after one client, before the login.
 boot_home() {
     local name="$1" home_persist="$2"
     local dir="$WORK/$name"
     mkdir -p "$dir"
+    printf '%s\n' "$PRISM_CMDLINE" > "$WORK/esp/harland/cmdline"
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
         --shots "$dir" --timeout "$TIMEOUT" --home-persist "$home_persist" -- \
         qemu-system-x86_64 -audio none ${accel[@]+"${accel[@]}"} "${qemu_home[@]}" -serial none -display none
@@ -468,7 +472,7 @@ resolution() { printf '%s\n' "$1" | awk '/^RESOLUTION /{print $2; exit}'; }
 # One boot of `-- mode=prismd`: no screen reader, because init's exit powers
 # the machine off and the serial log carries what prismd and its client
 # printed. It needs no NIC: init starts no network service in this mode. The
-# cmdline is rewritten in the shared ESP; this boot runs last.
+# cmdline is rewritten in the shared ESP; a later boot writes its own.
 boot_prismd() {
     local dir="$WORK/prismd"
     local serial="$dir/serial.log"
