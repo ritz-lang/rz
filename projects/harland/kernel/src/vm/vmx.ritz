@@ -1,0 +1,504 @@
+# VMX runner for one vCPU. SVM remains the backend this host executes.
+#
+# The guest is the same 32-bit, paging-off guest as SVM. EPT is a 4-level
+# table because the host is in long mode, and the exit controls ask for a
+# 64-bit host. The probe did not: it ran in protected mode. VMLAUNCH has
+# not been executed here, so this file records no cycle count.
+
+import ritzlib.memory { memzero }
+import ritzlib.option { Option }
+
+import io { cpuid, rdmsr, wrmsr, read_cr4, write_cr4 }
+import mm.pmm { pmm_alloc_page, pmm_free_page }
+import mm.vmm { phys_to_virt }
+import vm.map { VM_PAGE }
+import vm.vmx_ctl {
+    VmxFeature, vmx_feature, vmx_adjust, vmx_basic_revision, vmx_guest_cr0,
+    vmx_guest_cr4, vmx_entry_intr, vmx_tss_base,
+    VMX_FEATURE_ARM, VMX_CR4_VMXE, VMX_RFLAGS_1, VMX_CPUID_ECX,
+    VMX_MSR_FEATURE, VMX_MSR_BASIC, VMX_MSR_PIN, VMX_MSR_PROC, VMX_MSR_EXIT,
+    VMX_MSR_ENTRY, VMX_MSR_PROC2, VMX_MSR_CR0_FIXED0, VMX_MSR_CR0_FIXED1,
+    VMX_MSR_CR4_FIXED0, VMX_MSR_CR4_FIXED1, VMX_MSR_EFER, VMX_MSR_FS_BASE,
+    VMX_MSR_GS_BASE, VMX_MSR_SYSENTER_CS, VMX_MSR_SYSENTER_ESP,
+    VMX_MSR_SYSENTER_EIP, VMX_WANT_PROC, VMX_WANT_PROC2, VMX_WANT_EXIT,
+    VMX_WANT_ENTRY, VMX_F_PIN, VMX_F_PROC, VMX_F_PROC2, VMX_F_EXIT, VMX_F_ENTRY,
+    VMX_F_EXC, VMX_F_PF_MASK, VMX_F_PF_MATCH, VMX_F_EPTP, VMX_F_LINK,
+    VMX_F_ENTRY_INTR, VMX_LINK_NONE, VMX_F_GUEST_RIP, VMX_F_GUEST_RSP,
+    VMX_F_GUEST_RFLAGS, VMX_F_GUEST_CR0, VMX_F_GUEST_CR3, VMX_F_GUEST_CR4,
+    VMX_F_GUEST_EFER, VMX_F_CR0_MASK, VMX_F_CR4_MASK, VMX_F_CR0_READ,
+    VMX_F_CR4_READ, VMX_F_GUEST_ACTIVITY, VMX_F_GUEST_INTR,
+    VMX_F_GUEST_ES, VMX_F_GUEST_CS, VMX_F_GUEST_SS, VMX_F_GUEST_DS,
+    VMX_F_GUEST_FS, VMX_F_GUEST_GS, VMX_F_GUEST_LDTR, VMX_F_GUEST_TR,
+    VMX_F_GUEST_ES_LIM, VMX_F_GUEST_CS_LIM, VMX_F_GUEST_SS_LIM, VMX_F_GUEST_DS_LIM,
+    VMX_F_GUEST_FS_LIM, VMX_F_GUEST_GS_LIM, VMX_F_GUEST_LDTR_LIM, VMX_F_GUEST_TR_LIM,
+    VMX_F_GUEST_ES_AR, VMX_F_GUEST_CS_AR, VMX_F_GUEST_SS_AR, VMX_F_GUEST_DS_AR,
+    VMX_F_GUEST_FS_AR, VMX_F_GUEST_GS_AR, VMX_F_GUEST_LDTR_AR, VMX_F_GUEST_TR_AR,
+    VMX_F_GUEST_ES_BASE, VMX_F_GUEST_CS_BASE, VMX_F_GUEST_SS_BASE,
+    VMX_F_GUEST_DS_BASE, VMX_F_GUEST_FS_BASE, VMX_F_GUEST_GS_BASE,
+    VMX_F_GUEST_GDTR, VMX_F_GUEST_IDTR, VMX_F_GUEST_GDTR_LIM, VMX_F_GUEST_IDTR_LIM,
+    VMX_F_GUEST_TR_BASE, VMX_AR_CODE, VMX_AR_DATA, VMX_AR_UNUSABLE, VMX_SEG_LIMIT,
+    VMX_GUEST_CODE, VMX_GUEST_DATA, VMX_F_HOST_CS, VMX_F_HOST_SS, VMX_F_HOST_DS,
+    VMX_F_HOST_ES, VMX_F_HOST_FS, VMX_F_HOST_GS, VMX_F_HOST_TR, VMX_F_HOST_CR0,
+    VMX_F_HOST_CR3, VMX_F_HOST_CR4, VMX_F_HOST_FS_BASE, VMX_F_HOST_GS_BASE,
+    VMX_F_HOST_TR_BASE, VMX_F_HOST_GDTR, VMX_F_HOST_IDTR, VMX_F_HOST_EFER,
+    VMX_F_HOST_SYS_CS, VMX_F_HOST_SYS_ESP, VMX_F_HOST_SYS_EIP, VMX_F_HOST_RSP,
+    VMX_F_HOST_RIP, VMX_F_EXIT_REASON, VMX_F_EXIT_LEN,
+}
+
+const U64_MAX: u64 = 18446744073709551615
+const OP_VMXON: u64 = 0
+const OP_VMCLEAR: u64 = 1
+const OP_VMPTRLD: u64 = 2
+
+# One exit, or a VM-entry that never happened.
+pub struct VmxStep
+    reason: u32
+    length: u32
+    entered: bool
+
+# Guest tables and stack. RIP is written on its own so a pinned RIP stays.
+pub struct VmxGuest
+    rsp: u64
+    gdt_base: u64
+    gdt_limit: u16
+    idt_base: u64
+    idt_limit: u16
+
+[[packed]]
+struct Dtr
+    limit: u16
+    base: u64
+
+# The asm below stores these at a 2-byte stride. Packed keeps that layout.
+[[packed]]
+struct HostSeg
+    cs: u16
+    ss: u16
+    ds: u16
+    es: u16
+    fs: u16
+    gs: u16
+    tr: u16
+
+struct LaunchIo
+    regs: *u64
+    reason: *u32
+    length: *u32
+    entered: *u32
+
+var g_on: bool = false
+var g_revision: u32 = 0
+var g_vmxon: u64 = 0
+
+# True when CPUID reports VMX and the secondary controls include EPT, and
+# IA32_FEATURE_CONTROL is not locked with VMX disabled. This does not
+# execute VMXON. TCG can report the CPUID bit without implementing it.
+pub fn vm_vmx_present() -> bool
+    if (cpuid(1).ecx & VMX_CPUID_ECX) == 0
+        return false
+    let proc: u64 = rdmsr(VMX_MSR_PROC)
+    if ((proc >> 32) & 0x80000000) == 0
+        return false
+    let proc2: u64 = rdmsr(VMX_MSR_PROC2)
+    if ((proc2 >> 32) & 2) == 0
+        return false
+    match vmx_feature(rdmsr(VMX_MSR_FEATURE))
+        LockedOff => false
+        Unlocked | LockedOn => true
+
+fn vmwrite(field: u64, value: u64) -> bool
+    var ok: u32 = 0
+    var ok_ptr: *u32 = @ok
+    asm x86_64 (in field: rax, in value: rdx, in ok_ptr: rcx):
+        vmwrite %rdx, %rax
+        jc 1f
+        movl $1, (%rcx)
+        1:
+    ok == 1
+
+fn vmread(field: u64) -> u64
+    var out: u64 = 0
+    var out_ptr: *u64 = @out
+    asm x86_64 (in field: rax, in out_ptr: rcx, clobber rdx):
+        vmread %rax, %rdx
+        jc 1f
+        movq %rdx, (%rcx)
+        1:
+    out
+
+fn wr(field: u32, value: u64) -> bool
+    vmwrite(field as u64, value)
+
+fn vmx_mem(pa: u64, op: u64) -> bool
+    var slot: u64 = pa
+    var ok: u32 = 0
+    var slot_ptr: *u64 = @slot
+    var ok_ptr: *u32 = @ok
+    asm x86_64 (in slot_ptr: rax, in op: rdx, in ok_ptr: rcx):
+        cmpq $0, %rdx
+        je 1f
+        cmpq $1, %rdx
+        je 2f
+        vmptrld (%rax)
+        jmp 3f
+        1:
+        vmxon (%rax)
+        jmp 3f
+        2:
+        vmclear (%rax)
+        3:
+        jc 4f
+        movl $1, (%rcx)
+        4:
+    ok == 1
+
+fn read_cr0() -> u64
+    var v: u64 = 0
+    var p: *u64 = @v
+    asm x86_64 (in p: rax, clobber rdx):
+        movq %cr0, %rdx
+        movq %rdx, (%rax)
+    v
+
+fn read_cr3() -> u64
+    var v: u64 = 0
+    var p: *u64 = @v
+    asm x86_64 (in p: rax, clobber rdx):
+        movq %cr3, %rdx
+        movq %rdx, (%rax)
+    v
+
+fn read_dtr(kind: u64) -> Dtr
+    var d: Dtr = Dtr { limit: 0, base: 0 }
+    var p: *Dtr = @d
+    asm x86_64 (in p: rax, in kind: rdx):
+        cmpq $0, %rdx
+        je 1f
+        sidt (%rax)
+        jmp 2f
+        1:
+        sgdt (%rax)
+        2:
+    d
+
+fn read_segs() -> HostSeg
+    var s: HostSeg = HostSeg { cs: 0, ss: 0, ds: 0, es: 0, fs: 0, gs: 0, tr: 0 }
+    var p: *HostSeg = @s
+    asm x86_64 (in p: rax):
+        movw %cs, %dx
+        movw %dx, (%rax)
+        movw %ss, %dx
+        movw %dx, 2(%rax)
+        movw %ds, %dx
+        movw %dx, 4(%rax)
+        movw %es, %dx
+        movw %dx, 6(%rax)
+        movw %fs, %dx
+        movw %dx, 8(%rax)
+        movw %gs, %dx
+        movw %dx, 10(%rax)
+        str %dx
+        movw %dx, 12(%rax)
+    s
+
+fn stamp(virt: u64, revision: u32)
+    memzero(virt as *u8, VM_PAGE as i64)
+    *(virt as *u32) = revision
+
+fn tss_base_of(gdt: u64, limit: u16, sel: u16) -> u64
+    let off: u64 = (sel & 0xFFF8) as u64
+    let last: u64 = limit as u64
+    # A 64-bit TSS descriptor is 16 bytes. `limit` is the last valid byte.
+    if off > last or last - off < 15
+        return 0
+    if gdt > U64_MAX - off
+        return 0
+    let p: *u8 = (gdt + off) as *u8
+    var bytes: [16]u8 = [0; 16]
+    for i in 0..16
+        bytes[i] = *(p + i)
+    vmx_tss_base(@bytes)
+
+# Enable VMX outside SMX and execute VMXON once. False when the CPU cannot,
+# or when the instruction reports failure in the carry flag. TCG's Haswell
+# reports the CPUID bit and faults on VMXON, so a boot self-test must not
+# call this. Only a vCPU on the VMX backend does.
+pub fn vmx_host_on() -> bool
+    if g_on
+        return true
+    if not vm_vmx_present()
+        return false
+    match vmx_feature(rdmsr(VMX_MSR_FEATURE))
+        LockedOff => return false
+        Unlocked => wrmsr(VMX_MSR_FEATURE, VMX_FEATURE_ARM)
+        LockedOn => pass
+    let cr4: u64 = read_cr4()
+    write_cr4(cr4 | VMX_CR4_VMXE)
+    g_revision = vmx_basic_revision(rdmsr(VMX_MSR_BASIC))
+    let page: u64 = pmm_alloc_page()
+    if page == 0
+        return false
+    stamp(phys_to_virt(page), g_revision)
+    if not vmx_mem(page, OP_VMXON)
+        pmm_free_page(page)
+        return false
+    g_vmxon = page
+    g_on = true
+    true
+
+# Revision, VMCLEAR, VMPTRLD. The page stays the vCPU's VMCS.
+pub fn vmx_prepare(phys: u64, virt: u64) -> bool
+    if not g_on
+        return false
+    stamp(virt, g_revision)
+    if not vmx_mem(phys, OP_VMCLEAR)
+        return false
+    vmx_mem(phys, OP_VMPTRLD)
+
+# Make `phys` the current VMCS. Later vmwrites land there.
+pub fn vmx_current(phys: u64) -> bool
+    vmx_mem(phys, OP_VMPTRLD)
+
+fn control(msr: u32, field: u32, want: u32) -> bool
+    wr(field, vmx_adjust(want, rdmsr(msr)) as u64)
+
+# Pin, primary, secondary, exit and entry controls, plus the EPT pointer.
+pub fn vmx_controls(eptp: u64) -> bool
+    if not control(VMX_MSR_PIN, VMX_F_PIN, 0)
+        return false
+    if not control(VMX_MSR_PROC, VMX_F_PROC, VMX_WANT_PROC)
+        return false
+    if not control(VMX_MSR_PROC2, VMX_F_PROC2, VMX_WANT_PROC2)
+        return false
+    if not control(VMX_MSR_EXIT, VMX_F_EXIT, VMX_WANT_EXIT)
+        return false
+    if not control(VMX_MSR_ENTRY, VMX_F_ENTRY, VMX_WANT_ENTRY)
+        return false
+    if not wr(VMX_F_EXC, 0) or not wr(VMX_F_PF_MASK, 0) or not wr(VMX_F_PF_MATCH, 0)
+        return false
+    if not wr(VMX_F_LINK, VMX_LINK_NONE)
+        return false
+    wr(VMX_F_EPTP, eptp)
+
+fn guest_seg(
+    sel_f: u32, lim_f: u32, ar_f: u32, base_f: u32,
+    sel: u64, lim: u64, ar: u64, base: u64
+) -> bool
+    if not wr(sel_f, sel)
+        return false
+    if not wr(lim_f, lim)
+        return false
+    if not wr(ar_f, ar)
+        return false
+    wr(base_f, base)
+
+impl VmxGuest
+    # Segments, control registers and tables. RIP is left for the caller.
+    pub fn write(self: @VmxGuest) -> bool
+        let cr0: u64 = vmx_guest_cr0(rdmsr(VMX_MSR_CR0_FIXED0), rdmsr(VMX_MSR_CR0_FIXED1))
+        let cr4: u64 = vmx_guest_cr4(rdmsr(VMX_MSR_CR4_FIXED0), rdmsr(VMX_MSR_CR4_FIXED1))
+        if not wr(VMX_F_GUEST_CR0, cr0) or not wr(VMX_F_GUEST_CR3, 0)
+            return false
+        if not wr(VMX_F_GUEST_CR4, cr4) or not wr(VMX_F_GUEST_RFLAGS, VMX_RFLAGS_1)
+            return false
+        if not wr(VMX_F_GUEST_EFER, 0) or not wr(VMX_F_CR0_MASK, 0)
+            return false
+        if not wr(VMX_F_CR4_MASK, 0) or not wr(VMX_F_CR0_READ, cr0)
+            return false
+        if not wr(VMX_F_CR4_READ, cr4)
+            return false
+        if not wr(VMX_F_GUEST_ACTIVITY, 0) or not wr(VMX_F_GUEST_INTR, 0)
+            return false
+        let data: u64 = VMX_GUEST_DATA as u64
+        let lim: u64 = VMX_SEG_LIMIT as u64
+        let code_ar: u64 = VMX_AR_CODE as u64
+        let data_ar: u64 = VMX_AR_DATA as u64
+        if not guest_seg(
+            VMX_F_GUEST_CS, VMX_F_GUEST_CS_LIM, VMX_F_GUEST_CS_AR, VMX_F_GUEST_CS_BASE,
+            VMX_GUEST_CODE as u64, lim, code_ar, 0
+        )
+            return false
+        if not guest_seg(
+            VMX_F_GUEST_ES, VMX_F_GUEST_ES_LIM, VMX_F_GUEST_ES_AR, VMX_F_GUEST_ES_BASE,
+            data, lim, data_ar, 0
+        )
+            return false
+        if not guest_seg(
+            VMX_F_GUEST_SS, VMX_F_GUEST_SS_LIM, VMX_F_GUEST_SS_AR, VMX_F_GUEST_SS_BASE,
+            data, lim, data_ar, 0
+        )
+            return false
+        if not guest_seg(
+            VMX_F_GUEST_DS, VMX_F_GUEST_DS_LIM, VMX_F_GUEST_DS_AR, VMX_F_GUEST_DS_BASE,
+            data, lim, data_ar, 0
+        )
+            return false
+        if not guest_seg(
+            VMX_F_GUEST_FS, VMX_F_GUEST_FS_LIM, VMX_F_GUEST_FS_AR, VMX_F_GUEST_FS_BASE,
+            data, lim, data_ar, 0
+        )
+            return false
+        if not guest_seg(
+            VMX_F_GUEST_GS, VMX_F_GUEST_GS_LIM, VMX_F_GUEST_GS_AR, VMX_F_GUEST_GS_BASE,
+            data, lim, data_ar, 0
+        )
+            return false
+        # LDTR is unusable. The guest GDT has no LDT, so it has no base.
+        let unused: u64 = VMX_AR_UNUSABLE as u64
+        if not wr(VMX_F_GUEST_LDTR, 0) or not wr(VMX_F_GUEST_LDTR_LIM, 0)
+            return false
+        if not wr(VMX_F_GUEST_LDTR_AR, unused)
+            return false
+        if not guest_seg(
+            VMX_F_GUEST_TR, VMX_F_GUEST_TR_LIM, VMX_F_GUEST_TR_AR, VMX_F_GUEST_TR_BASE,
+            0, 0, unused, 0
+        )
+            return false
+        if not wr(VMX_F_GUEST_GDTR_LIM, self.gdt_limit as u64)
+            return false
+        if not wr(VMX_F_GUEST_GDTR, self.gdt_base)
+            return false
+        if not wr(VMX_F_GUEST_IDTR_LIM, self.idt_limit as u64)
+            return false
+        if not wr(VMX_F_GUEST_IDTR, self.idt_base)
+            return false
+        wr(VMX_F_GUEST_RSP, self.rsp)
+
+fn vmx_host_state() -> bool
+    let seg: HostSeg = read_segs()
+    let gdt: Dtr = read_dtr(0)
+    let idt: Dtr = read_dtr(1)
+    if not wr(VMX_F_HOST_CR0, read_cr0()) or not wr(VMX_F_HOST_CR3, read_cr3())
+        return false
+    if not wr(VMX_F_HOST_CR4, read_cr4())
+        return false
+    if not wr(VMX_F_HOST_CS, seg.cs as u64) or not wr(VMX_F_HOST_SS, seg.ss as u64)
+        return false
+    if not wr(VMX_F_HOST_DS, seg.ds as u64) or not wr(VMX_F_HOST_ES, seg.es as u64)
+        return false
+    if not wr(VMX_F_HOST_FS, seg.fs as u64) or not wr(VMX_F_HOST_GS, seg.gs as u64)
+        return false
+    if not wr(VMX_F_HOST_TR, seg.tr as u64)
+        return false
+    if not wr(VMX_F_HOST_TR_BASE, tss_base_of(gdt.base, gdt.limit, seg.tr))
+        return false
+    if not wr(VMX_F_HOST_GDTR, gdt.base) or not wr(VMX_F_HOST_IDTR, idt.base)
+        return false
+    if not wr(VMX_F_HOST_FS_BASE, rdmsr(VMX_MSR_FS_BASE))
+        return false
+    if not wr(VMX_F_HOST_GS_BASE, rdmsr(VMX_MSR_GS_BASE))
+        return false
+    if not wr(VMX_F_HOST_EFER, rdmsr(VMX_MSR_EFER))
+        return false
+    if not wr(VMX_F_HOST_SYS_CS, rdmsr(VMX_MSR_SYSENTER_CS))
+        return false
+    if not wr(VMX_F_HOST_SYS_ESP, rdmsr(VMX_MSR_SYSENTER_ESP))
+        return false
+    wr(VMX_F_HOST_SYS_EIP, rdmsr(VMX_MSR_SYSENTER_EIP))
+
+# The guest keeps every register. Callee-saved registers are pushed, and
+# HOST_RSP is that stack: VM-exit reloads RSP and RIP and nothing else.
+# `io` is a pointer because this block stores the step through it.
+fn vmx_enter(io: *LaunchIo)
+    asm x86_64 (
+        in io: r12,
+        clobber rax, clobber rcx, clobber rdx, clobber rsi, clobber rdi,
+        clobber r8, clobber r9, clobber r10, clobber r11
+    ):
+        pushq %rbx
+        pushq %rbp
+        pushq %r13
+        pushq %r14
+        pushq %r15
+        pushq %r12
+        movq %rsp, %rbx
+        movq $0x6C14, %rcx
+        vmwrite %rbx, %rcx
+        jc 2f
+        leaq 1f(%rip), %rbx
+        movq $0x6C16, %rcx
+        vmwrite %rbx, %rcx
+        jc 2f
+        movq (%r12), %r11
+        movq (%r11), %rax
+        movq 8(%r11), %rdi
+        movq 16(%r11), %rsi
+        movq 24(%r11), %rdx
+        movq 32(%r11), %r10
+        vmlaunch
+        2:
+        popq %r12
+        movq 24(%r12), %r11
+        movl $0, (%r11)
+        jmp 3f
+        1:
+        popq %r12
+        movq (%r12), %r11
+        movq %rax, (%r11)
+        movq %rdi, 8(%r11)
+        movq %rsi, 16(%r11)
+        movq %rdx, 24(%r11)
+        movq %r10, 32(%r11)
+        movq $0x4402, %rcx
+        vmread %rcx, %rax
+        movq 8(%r12), %r11
+        movl %eax, (%r11)
+        movq $0x440C, %rcx
+        vmread %rcx, %rax
+        movq 16(%r12), %r11
+        movl %eax, (%r11)
+        movq 24(%r12), %r11
+        movl $1, (%r11)
+        3:
+        popq %r15
+        popq %r14
+        popq %r13
+        popq %rbp
+        popq %rbx
+
+# One VMLAUNCH. `regs` points at rax, rdi, rsi, rdx and r10: the launch
+# loads those itself, and the VMCS does not hold them. `entered` is false
+# when the instruction itself fails; `reason` is then the VM-instruction error.
+pub fn vmx_launch(regs: *u64) -> VmxStep
+    var step: VmxStep = VmxStep { reason: 0, length: 0, entered: false }
+    if not vmx_host_state()
+        return step
+    var reason: u32 = 0
+    var length: u32 = 0
+    var entered: u32 = 0
+    var io: LaunchIo = LaunchIo {
+        regs: regs,
+        reason: @reason,
+        length: @length,
+        entered: @entered,
+    }
+    var io_ptr: *LaunchIo = @io
+    vmx_enter(io_ptr)
+    if entered == 0
+        step.reason = vmread(VMX_F_INSTR_ERROR as u64) as u32
+        return step
+    step.reason = reason
+    step.length = length
+    step.entered = true
+    step
+
+pub fn vmx_set_rip(rip: u64) -> bool
+    wr(VMX_F_GUEST_RIP, rip)
+
+# A zero info clears the field. Any other value is a vector, and the valid
+# bit is added here. Leaving the valid bit set on a clear would re-inject
+# vector 0 on the next entry.
+pub fn vmx_set_intr(info: u32) -> bool
+    if info == 0
+        return wr(VMX_F_ENTRY_INTR, 0)
+    wr(VMX_F_ENTRY_INTR, vmx_entry_intr(info) as u64)
+
+# Move RIP past the exiting instruction. A zero length is not a real skip.
+pub fn vmx_skip(len: u32) -> bool
+    if len == 0 or len > 15
+        return false
+    let add: u64 = len as u64
+    let rip: u64 = vmread(VMX_F_GUEST_RIP as u64)
+    if rip > U64_MAX - add
+        return false
+    wr(VMX_F_GUEST_RIP, rip + add)

@@ -1,0 +1,114 @@
+# VMX controls, EPT encodings and the VMCALL guest image.
+# The expected numbers are the probe's fields and the SDM adjust rule.
+# No launch cost: this host has not executed VMLAUNCH.
+
+import ritzlib.span { span_empty }
+
+import vm.guest { guest_write_page, guest_write_vmcall_page, GUEST_IRQ_AT }
+import vm.vmx_ctl {
+    VmxFeature, vmx_adjust, vmx_feature, vmx_basic_revision, vmx_guest_cr0,
+    vmx_guest_cr4, vmx_eptp, vmx_ept_leaf, vmx_ept_table, vmx_entry_intr,
+    vmx_tss_base, VMX_WANT_EXIT, VMX_WANT_ENTRY, VMX_WANT_PROC2, VMX_F_GUEST_RIP,
+    VMX_F_EXIT_REASON, VMX_F_INSTR_ERROR, VMX_F_EPTP, VMX_F_LINK, VMX_F_HOST_RIP,
+    VMX_F_EXIT_LEN, VMX_EXIT_VMCALL, VMX_AR_CODE,
+}
+
+const GUEST_GPA: u64 = 0x100000
+
+[[test]]
+fn test_vmx_adjust_keeps_must_bits_and_drops_the_rest() -> i32
+    # Low half 0x16 is must-be-1. High half 0x80000016 is may-be-1.
+    let allow: u64 = 0x8000001600000016
+    assert vmx_adjust(0x80000000, allow) == 0x80000016, "secondary and the must bits"
+    assert vmx_adjust(0x80000001, allow) == 0x80000016, "a bit the CPU forbids is dropped"
+    # Exit: want host long mode (bit 9) and load-EFER (bit 21).
+    # Low half forces bits 0..2. High half allows those plus bits 9 and 21.
+    let exit_allow: u64 = 0x0020020700000007
+    assert vmx_adjust(0x200200, exit_allow) == 0x200207, "exit keeps the host bits"
+    # Entry loads EFER and does not ask for an IA-32e guest.
+    let entry_allow: u64 = 0x0000800100000001
+    let entry: u32 = vmx_adjust(0x8000, entry_allow)
+    assert entry == 0x8001, "entry is load-EFER plus the must bit"
+    assert (entry & 0x200) == 0, "the guest stays out of IA-32e mode"
+    assert (VMX_WANT_EXIT & 0x200) == 0x200, "the host exit word asks for long mode"
+    assert (VMX_WANT_ENTRY & 0x200) == 0, "the entry word does not"
+    assert VMX_WANT_PROC2 == 0x82, "EPT and unrestricted guest"
+    0
+
+[[test]]
+fn test_vmx_feature_control_and_revision() -> i32
+    match vmx_feature(0)
+        VmxFeature.Unlocked => pass
+        VmxFeature.LockedOff | VmxFeature.LockedOn =>
+            assert false, "an unlocked MSR can be armed"
+    match vmx_feature(4)
+        VmxFeature.Unlocked => pass
+        VmxFeature.LockedOff | VmxFeature.LockedOn =>
+            assert false, "bit 2 without the lock is still unlocked"
+    match vmx_feature(1)
+        VmxFeature.LockedOff => pass
+        VmxFeature.Unlocked | VmxFeature.LockedOn =>
+            assert false, "locked with VMX disabled"
+    match vmx_feature(5)
+        VmxFeature.LockedOn => pass
+        VmxFeature.Unlocked | VmxFeature.LockedOff =>
+            assert false, "locked with outside-SMX"
+    match vmx_feature(7)
+        VmxFeature.LockedOn => pass
+        VmxFeature.Unlocked | VmxFeature.LockedOff =>
+            assert false, "the SMX bit does not turn VMX off"
+    assert vmx_basic_revision(0x1A) == 0x1A, "the revision"
+    assert vmx_basic_revision(0x80000001) == 1, "bit 31 is not the revision"
+    0
+
+[[test]]
+fn test_vmx_guest_cr_and_ept_encodings() -> i32
+    # fixed-0 says paging must be on. The guest still runs with it off.
+    assert vmx_guest_cr0(0x80000021, 0xFFFFFFFF) == 0x31, "PE and NE, paging clear"
+    assert vmx_guest_cr4(0, 0xFFFFFFFF) == 0, "no forced CR4 bit"
+    assert vmx_guest_cr4(0x2000, 0xFFFFFFFF) == 0x2000, "a fixed CR4 bit stays"
+    assert vmx_ept_leaf(0xABC000) == 0xABC037, "4KB EPT leaf is WB and executable"
+    assert vmx_ept_leaf(0xABCFFF) == 0xABC037, "the leaf address is a page"
+    assert vmx_ept_table(0x2000) == 0x2007, "a table entry is read write execute"
+    assert vmx_eptp(0x3000) == 0x301E, "WB and a 4-level walk"
+    assert vmx_eptp(0x30FF) == 0x301E, "low flag bits do not stay in the address"
+    assert vmx_entry_intr(32) == 0x80000020, "vector 32, external, valid"
+    assert VMX_F_GUEST_RIP == 0x681E, "guest rip field"
+    assert VMX_F_EXIT_REASON == 0x4402, "exit reason field"
+    assert VMX_F_INSTR_ERROR == 0x4400, "instruction error field"
+    assert VMX_F_EPTP == 0x201A, "EPT pointer field"
+    assert VMX_F_LINK == 0x2800, "VMCS link field"
+    assert VMX_F_HOST_RIP == 0x6C16, "host rip field"
+    assert VMX_F_EXIT_LEN == 0x440C, "instruction length field"
+    assert VMX_EXIT_VMCALL == 18, "VMCALL is basic reason 18"
+    assert VMX_AR_CODE == 0xC09B, "32-bit code access rights"
+    0
+
+[[test]]
+fn test_vmx_tss_base_reads_a_64_bit_descriptor() -> i32
+    var desc: [16]u8 = [0; 16]
+    desc[2] = 0xDD
+    desc[3] = 0xCC
+    desc[4] = 0xBB
+    desc[7] = 0xAA
+    desc[8] = 0x01
+    assert vmx_tss_base(@desc) == 0x00000001AABBCCDD, "the split base"
+    var short: [4]u8 = [0; 4]
+    assert vmx_tss_base(@short) == 0, "a short descriptor"
+    assert vmx_tss_base(span_empty<u8>()) == 0, "an empty descriptor"
+    0
+
+[[test]]
+fn test_vmcall_image_keeps_the_halt_and_changes_the_opcode() -> i32
+    var amd: [4096]u8 = [0; 4096]
+    var intel: [4096]u8 = [0; 4096]
+    assert guest_write_page(@amd, GUEST_GPA), "the VMMCALL image"
+    assert guest_write_vmcall_page(@intel, GUEST_GPA), "the VMCALL image"
+    assert amd[22] == 0xD9 and amd[40] == 0xD9, "VMMCALL"
+    assert intel[22] == 0xC1 and intel[40] == 0xC1, "VMCALL"
+    assert amd[41] == 0xF4 and intel[41] == 0xF4, "the halt stays at the same offset"
+    assert amd[20] == 0x0F and intel[20] == 0x0F, "the opcode prefix"
+    let irq: i64 = GUEST_IRQ_AT + 22
+    assert amd[irq] == 0xD9 and intel[irq] == 0xC1, "the timer stub's hypercall"
+    assert amd[0] == intel[0], "both images start with the same mov"
+    0
