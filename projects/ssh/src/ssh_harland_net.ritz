@@ -15,6 +15,7 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_of_bytes }
 import ritzlib.time { sleep_ms }
+import ritzlib.timedread { wait_readable }
 import ritzlib.timer { now_millis }
 
 import libnet.client { NetExchange }
@@ -24,7 +25,7 @@ import libnet.ring { app_req_ring, app_ev_ring }
 import libnet.session { Session }
 import libnet.tcp { TcpStream }
 
-import ssh.socket { SocketStream }
+import ssh.socket { SocketStream, Wake }
 
 # The exchange is over 1 MiB, so it lives here rather than on the stack.
 var g_exchange: NetExchange
@@ -33,6 +34,8 @@ var g_exchange: NetExchange
 const IO_TIMEOUT_MS: i64 = 15000
 # One park lasts at most this long; every service event ends it sooner.
 const PARK_MS: i64 = 1000
+# The process's standard input: the terminal a shell session types on.
+const STDIN: i32 = 0
 # The bytes one read call copies at once, as the driver's RECV_BYTES.
 const READ_CHUNK: i64 = 16384
 
@@ -89,6 +92,22 @@ fn wait_for_event(session: @Session, deadline: i64) -> bool
             true
         None => false
 
+# Park until netd answers, a read of stdin would not block, or `deadline`
+# passes.
+fn wait_for_event_or_stdin(session: @Session, deadline: i64) -> bool
+    match park_slice(deadline)
+        Some(ms) =>
+            session.park_or_stdin(ms)
+            true
+        None => false
+
+# Whether typed input waits on stdin; a stdin that cannot be polled has
+# none.
+fn stdin_waiting() -> bool
+    match wait_readable(STDIN, 0)
+        Ok(ready) => ready
+        Err(_) => false
+
 # Park until the request ring drains or `deadline` passes.
 fn wait_for_writer(session: @Session, deadline: i64) -> bool
     match park_slice(deadline)
@@ -140,9 +159,10 @@ pub struct HarlandSocket
 
 impl HarlandSocket
     # Read what the stream has, parking until `deadline` (a millisecond
-    # clock) for the first byte: Errno.Again once it has passed.
+    # clock) for the first byte: Errno.Again once it has passed, or, under
+    # Wake.SocketOrKeyboard, once typed input waits on stdin.
     fn recv_until(self: @&HarlandSocket, buf: @&Vec<u8>, max: i64,
-                  deadline: i64) -> Result<i64, Errno>
+                  deadline: i64, watch: Wake) -> Result<i64, Errno>
         if max <= 0
             return Ok(0)
         let want: i64 = if max < READ_CHUNK then max else READ_CHUNK
@@ -157,16 +177,21 @@ impl HarlandSocket
                 StreamRead.Pending => pass
                 StreamRead.Failed(error) => return Err(error)
             wake(@self.session)
-            if not wait_for_event(@self.session, deadline)
-                return Err(Errno.Again)
+            match watch
+                Wake.SocketOnly =>
+                    if not wait_for_event(@self.session, deadline)
+                        return Err(Errno.Again)
+                Wake.SocketOrKeyboard =>
+                    if not wait_for_event_or_stdin(@self.session, deadline) or stdin_waiting()
+                        return Err(Errno.Again)
 
 impl SocketStream for HarlandSocket
     fn recv_into(self: @&HarlandSocket, buf: @&Vec<u8>, max: i64) -> Result<i64, Errno>
-        self.recv_until(buf, max, now_millis() + IO_TIMEOUT_MS)
+        self.recv_until(buf, max, now_millis() + IO_TIMEOUT_MS, Wake.SocketOnly)
 
     fn recv_within(self: @&HarlandSocket, buf: @&Vec<u8>, max: i64,
-                   wait_ms: i32) -> Result<i64, Errno>
-        self.recv_until(buf, max, now_millis() + wait_ms as i64)
+                   wait_ms: i32, watch: Wake) -> Result<i64, Errno>
+        self.recv_until(buf, max, now_millis() + wait_ms as i64, watch)
 
     fn send_all(self: @&HarlandSocket, data: Span<u8>) -> Result<i64, Errno>
         var sent: i64 = 0

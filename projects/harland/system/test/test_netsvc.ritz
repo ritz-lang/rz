@@ -3323,6 +3323,10 @@ fn resolve_peer(svc: @&NetSvc<LoopNic>) -> bool
     drv_arp(2, our_mac(), PEER_IP, peer_mac(), OUR_IP)
     true
 
+# The least an idle open stream lets netd park: no timer of its own is due
+# within a second.
+const IDLE_STREAM_PARK_MS: u64 = 1000
+
 # A connected stream, as establish() returns it.
 struct TcpTestStream
     local_port: u16
@@ -3391,17 +3395,42 @@ fn test_tcp_connect_sends_a_syn_with_its_options_and_reports_connected() -> i32
         return 10
     0
 
-# A finished handshake has no retransmission armed, only a keepalive hours
-# away. Parking until that fires misses the peer's next window: the virtio
-# interrupt is a hint, and the idle backstop is what turns the window.
+# An open stream with nothing in flight waits on its timers like any other
+# quiet service: an interactive session that sends nothing must not keep
+# netd awake. Its next segment wakes netd through the re-armed interrupt.
 [[test]]
-fn test_an_open_stream_is_polled_not_parked() -> i32
+fn test_an_idle_open_stream_parks() -> i32
     let svc = bound(10)
     app_attach(svc)
     match establish(svc, 80)
         Some(_) => pass
         None => return 1
-    assert svc.deadline(20) == 0, "an open stream keeps the service polling"
+    assert svc.deadline(20) >= IDLE_STREAM_PARK_MS, "an idle stream lets the service park"
+    0
+
+# While bytes are in flight the service polls: the peer's ACK is what opens
+# the next window, and it is not left to the interrupt's hint.
+[[test]]
+fn test_a_stream_with_bytes_in_flight_is_polled() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None => return 1
+    let body: [u8] = "hello"
+    if not app_write(2, st.handle, body)
+        return 2
+    svc.service(20)
+    if got_tcp(drv_take()).is_none()
+        return 3
+    assert svc.deadline(21) == 0, "unacknowledged bytes keep the service polling"
+    if not drv_tcp(
+        80, st.local_port, seq_add(st.peer_iss, 1), seq_add(st.our_iss, 6),
+        TCP_ACK, 4096, ""
+    )
+        return 4
+    svc.service(22)
+    assert svc.deadline(23) >= IDLE_STREAM_PARK_MS, "acknowledged: the service parks again"
     0
 
 [[test]]
