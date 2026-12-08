@@ -38,8 +38,11 @@ import ritzlib.argspec
 import ritzlib.str
 import ritzlib.strview
 import ritzlib.os.env
-import ritzlib.fd { Fd, fd_adopt, SEEK_SET, SEEK_END }
-import ritzlib.process { fork, kill, wait_pid, try_wait_any, Reaped, ProcessResult, SigSet, sigset_empty, sigset_of }
+import ritzlib.fd { Fd, fd_adopt, SEEK_SET, SEEK_END, memfd_create }
+import ritzlib.process {
+    fork, kill, wait_pid, try_wait_any, Reaped, ProcessResult, SigSet,
+    sigset_empty, sigset_of, set_dumpable, RlimitKind,
+}
 import ritzlib.timer { now_micros, now_millis }
 import ritzunit.wait_status
 import ritzunit.snapshot { snapshot_begin, snapshot_set_context }
@@ -61,10 +64,7 @@ struct RitzTest
 # Constants
 # ============================================================================
 
-const MFD_CLOEXEC: i64 = 1
-
-const PR_SET_DUMPABLE: i64 = 4
-const RLIMIT_CORE: i64 = 4
+const MFD_CLOEXEC: i32 = 1
 
 # Output kept per failing test: the last CAPTURE_KEEP bytes. A diagnostic is
 # at the end of a test's output, and a runaway test must not exhaust memory.
@@ -171,11 +171,9 @@ pub fn test_exit_status(ret: i32) -> i32
 # pool slot, emptied before each test. -1 if it could not be created (output
 # then goes to the runner's own stdout/stderr).
 fn capture_open() -> Fd
-    # memfd_create(2) has no typed wrapper: raw, then owned as an Fd.
-    let fd: i64 = syscall2(SYS_MEMFD_CREATE, c"ritzunit-capture" as i64, MFD_CLOEXEC)
-    if fd < 0
-        return fd_adopt(-1)
-    return fd_adopt(fd as i32)
+    match memfd_create("ritzunit-capture", MFD_CLOEXEC)
+        Ok(f) => f
+        Err(_) => fd_adopt(-1)
 
 fn capture_reset(f: @Fd)
     if not f.valid()
@@ -208,14 +206,16 @@ fn capture_take(f: @Fd, into: @&Vec<u8>)
 # then turns the crash into a timeout. Not dumpable: no handler runs at all.
 # RLIMIT_CORE 0 also stops a plain-file pattern should something make the
 # process dumpable again (an exec, a setuid). --core keeps both as they were.
+# A refusal leaves the inherited limit, so the child still runs.
 fn child_disable_core(opts: @RunOptions)
     if opts.core != 0
         return
-    syscall2(SYS_PRCTL, PR_SET_DUMPABLE, 0)
-    var zero: [2]i64
-    zero[0] = 0
-    zero[1] = 0
-    syscall2(SYS_SETRLIMIT, RLIMIT_CORE, @zero[0] as i64)
+    match set_dumpable(false)
+        Ok(_) => pass
+        Err(_) => pass
+    match RlimitKind.Core.set_both(0)
+        Ok(_) => pass
+        Err(_) => pass
 
 # Run a test directly in the current process (no isolation).
 fn run_test_direct(test: *RitzTest) -> i32
@@ -364,14 +364,17 @@ fn pool_wait(slots: @&Vec<PoolSlot>, outcomes: @&Outcomes)
                     earliest = slot.deadline_ms
         # SIGCHLD is blocked, so a child that exited since pool_reap is a
         # pending signal and this returns at once.
+        # The number is unused: pool_reap collects the child. A refused
+        # wait is another turn of that loop.
         if earliest < 0
-            syscall4(SYS_RT_SIGTIMEDWAIT, @mask.bits as i64, 0, 0, 8)
+            match mask.timed_wait(None)
+                Ok(_) => pass
+                Err(_) => pass
         else
-            var ts: [2]i64
             let wait_ms: i64 = earliest - now
-            ts[0] = wait_ms / 1000
-            ts[1] = (wait_ms % 1000) * 1000000
-            syscall4(SYS_RT_SIGTIMEDWAIT, @mask.bits as i64, 0, @ts[0] as i64, 8)
+            match mask.timed_wait(Some(wait_ms))
+                Ok(_) => pass
+                Err(_) => pass
 
 # Kill and reap every live child (--fail-fast stopped the run).
 fn pool_abandon(slots: @&Vec<PoolSlot>)
