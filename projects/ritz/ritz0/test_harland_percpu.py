@@ -42,7 +42,7 @@ SCHED = SRC / "proc" / "sched.ritz"
 APIC = SRC / "arch" / "x86_64" / "apic.ritz"
 STACK = SRC / "syscall" / "stack.ritz"
 MAIN = SRC / "main.ritz"
-NUMBERS = SRC / "syscall" / "numbers.ritz"
+NUMBERS = RITZ0_DIR.parent / "ritzlib" / "harland" / "abi.ritz"
 ENTRY = SRC / "syscall" / "runtime" / "entry.ritz"
 TIER1 = HARLAND / "tools" / "test_tier1_boot.sh"
 
@@ -147,7 +147,10 @@ def test_each_cpu_brings_up_its_own_state_before_use():
 def test_stub_syscalls_and_the_handler_barriers():
     smp = CPU_SMP.read_text()
     stub = _body(smp, "stub_syscall") + _body(smp, "smp_write_stub")
-    assert "Syscall.Smp as u8" in stub and "0x0F" in stub and "0x05" in stub
+    assert "Syscall.Smp as u64" in stub
+    assert "((nr >> 8) & 0xFF) as u8" in stub and "((nr >> 24) & 0xFF) as u8" in stub
+    assert "Syscall.Smp as u8" not in stub
+    assert "0x0F" in stub and "0x05" in stub
     handler = _body(smp, "sys_smp_test_handler")
     assert handler.index("smp_seen_top[cpu] = cpu_kstack_top()") < \
         handler.index("atomic_fetch_add(@smp_in_syscall as *u32, 1)")
@@ -213,5 +216,5 @@ def test_the_verdict_is_wired_into_the_boot_suites():
 
 
 def test_smp_is_a_registered_syscall():
-    assert re.search(r"^\s+Smp\s*=\s*254\b", NUMBERS.read_text(), re.M)
+    assert re.search(r"^\s+Smp\s*=\s*0xF02\b", NUMBERS.read_text(), re.M)
     assert "syscall_register(Syscall.Smp, sys_smp_test_handler)" in ENTRY.read_text()

@@ -1,20 +1,18 @@
-"""Harland's stat/fstat record is ritzlib's Stat (AGAST #4832).
+"""Harland's stat record is ritzlib.harland.abi Stat.
 
-Harland's stat (4) and fstat (5) fill Linux's x86-64 `struct stat`, so
-ritzlib.fs `stat` and `Fd.stat` return one `Stat` type on both targets and a
-program's "did the file change" check needs no per-target code. The kernel
-can't import ritzlib.sys (its syscall tables are per target), so
-kernel/src/fs/stat.ritz mirrors the struct field for field. These tests diff
-the two declarations: a field renamed, retyped, reordered, added or dropped
-on either side breaks the ABI silently otherwise, since the kernel writes
-the record through a user pointer.
+Linux keeps the 144-byte `struct stat` in ritzlib/sys.ritz. Harland's record
+is kind, size, dataset, ino and one modified time, declared in
+ritzlib/harland/abi.ritz and repeated in sys.ritz so `import ritzlib.sys`
+still names Stat. The kernel imports the abi record and does not declare a
+second Stat. These tests lock the fields: a rename, a retype or a reorder
+on either side breaks the ABI, because the kernel writes the record through
+a user pointer.
 
-The behaviour (mode, size and mtime through a real boot) is indium's
+The behaviour (kind, size and mtime through a real boot) is tier1's
 stat_test, which tools/test_tier1_boot.sh requires on /tmp and /var.
 
-statfs's record is the same story: kernel/src/fs/syscall.ritz `Statfs` is
-Linux x86-64's fifteen i64s and ritzlib.fs reads them by index, so a field
-reordered or retyped breaks df silently.
+statfs's record stays Linux's fifteen i64s: kernel/src/fs/syscall.ritz
+`Statfs`, which ritzlib.fs reads by index.
 """
 
 import re
@@ -22,10 +20,19 @@ from pathlib import Path
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 SYS = RITZ_ROOT / "ritzlib" / "sys.ritz"
+ABI_STAT = RITZ_ROOT / "ritzlib" / "harland" / "stat.ritz"
 FD = RITZ_ROOT / "ritzlib" / "fd.ritz"
 FS = RITZ_ROOT / "ritzlib" / "fs.ritz"
 KERNEL_STAT = RITZ_ROOT.parent / "harland" / "kernel" / "src" / "fs" / "stat.ritz"
 KERNEL_SYSCALL = RITZ_ROOT.parent / "harland" / "kernel" / "src" / "fs" / "syscall.ritz"
+
+HARLAND_STAT = [
+    ("kind", "FileKind"),
+    ("size", "u64"),
+    ("dataset", "u64"),
+    ("ino", "u64"),
+    ("modified", "Timespec"),
+]
 
 STATFS_FIELDS = [
     "fs_type", "block_size", "blocks", "free", "available", "files",
@@ -36,19 +43,31 @@ STATFS_FIELDS = [
 SIZES = {"i64": 8, "i32": 4}
 
 
-def struct_fields(path: Path, name: str = "Stat") -> list[tuple[str, str]]:
-    """`(field, type)` of `struct <name>` in `path`, in declaration order."""
+def struct_fields(path: Path, name: str = "Stat", target: str | None = None) -> list[tuple[str, str]]:
+    """`(field, type)` of `struct <name>` in `path`, in declaration order.
+
+    `target` selects the struct whose preceding attribute is
+    `[[target_os = "<target>"]]`.
+    """
     lines = path.read_text().splitlines()
     for i, line in enumerate(lines):
-        if re.match(rf"(pub )?struct {name}\s*$", line):
-            fields = []
-            for body in lines[i + 1:]:
-                m = re.match(r"    (\w+): (\w+)", body)
-                if not m:
-                    break
-                fields.append((m.group(1), m.group(2)))
-            return fields
-    raise AssertionError(f"no struct {name} in {path}")
+        if not re.match(rf"(pub )?struct {name}\s*$", line):
+            continue
+        if target is not None:
+            j = i - 1
+            while j >= 0 and (not lines[j].strip() or lines[j].lstrip().startswith("#")):
+                j -= 1
+            attr = lines[j] if j >= 0 else ""
+            if f'target_os = "{target}"' not in attr:
+                continue
+        fields = []
+        for body in lines[i + 1:]:
+            m = re.match(r"    (\w+): (\w+)", body)
+            if not m:
+                break
+            fields.append((m.group(1), m.group(2)))
+        return fields
+    raise AssertionError(f"no struct {name} target={target} in {path}")
 
 
 def preceding_attr(path: Path, decl: str) -> str:
@@ -60,33 +79,41 @@ def preceding_attr(path: Path, decl: str) -> str:
     raise AssertionError(f"no `{decl}` in {path}")
 
 
-def test_kernel_stat_mirrors_ritzlib_stat():
-    ritzlib = struct_fields(SYS)
-    kernel = struct_fields(KERNEL_STAT)
-    assert kernel == ritzlib
-
-
-def test_stat_is_linux_struct_stat_size():
-    """144 bytes with no implicit padding: Linux x86-64's struct stat."""
-    fields = struct_fields(SYS)
+def test_linux_stat_is_144_bytes():
+    """Linux keeps x86-64's struct stat, 144 bytes, and only on Linux."""
+    fields = struct_fields(SYS, target="linux")
+    assert [name for name, _ in fields][:4] == ["st_dev", "st_ino", "st_nlink", "st_mode"]
     offset = 0
     for name, ty in fields:
         size = SIZES[ty]
         assert offset % size == 0, f"{name} at {offset} is misaligned"
         offset += size
     assert offset == 144
+    assert 'target_os = "linux"' in preceding_attr(SYS, "struct Stat")
+
+
+def test_harland_stat_matches_abi():
+    """sys.ritz's Harland Stat and ritzlib.harland.stat are the same fields."""
+    assert struct_fields(SYS, target="harland") == HARLAND_STAT
+    assert struct_fields(ABI_STAT) == HARLAND_STAT
+
+
+def test_kernel_does_not_declare_stat():
+    """The kernel imports the record. It does not keep a second Stat."""
+    text = KERNEL_STAT.read_text()
+    assert not re.search(r"^(?:pub )?struct Stat\s*$", text, re.M)
+    assert "pub import ritzlib.harland.stat { Stat }" in text
 
 
 def test_mirror_diff_sees_a_drifted_field(tmp_path):
-    """The diff is not vacuous: a retyped kernel field shows."""
+    """The diff is not vacuous: a retyped field no longer matches sys."""
     drifted = tmp_path / "stat.ritz"
-    drifted.write_text(KERNEL_STAT.read_text().replace("st_size: i64", "st_size: i32"))
-    assert struct_fields(drifted) != struct_fields(SYS)
+    drifted.write_text(ABI_STAT.read_text().replace("    size: u64", "    size: u32", 1))
+    assert struct_fields(drifted) != struct_fields(SYS, target="harland")
 
 
 def test_stat_and_fd_stat_are_portable():
-    """Stat, fs `stat` and `Fd.stat`'s fstat have a Harland path."""
-    assert "target_os" not in preceding_attr(SYS, "struct Stat")
+    """fs `stat` and `Fd.stat`'s fstat still have a Harland path."""
     assert "target_os" not in preceding_attr(FS, "pub fn stat(")
     assert re.search(r'\[\[target_os = "harland"\]\]\nfn fd_fstat\(', FD.read_text())
     assert re.search(r'\[\[target_os = "harland"\]\]\nfn fs_stat_impl\(', FS.read_text())

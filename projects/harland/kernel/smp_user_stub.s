@@ -23,11 +23,11 @@
 # syscall_entry.s restores the callee-saved registers, so rbx, rbp and
 # r12-r15 survive every syscall.
 
-.equ SYS_EXIT,            20
-.equ SYS_SHM_WAIT,        229
-.equ SYS_SHM_NOTIFY,      230
-.equ SYS_SMP_USER,        253
-.equ SYS_SMP_USER_LOCAL,  252
+.equ SYS_EXIT,            0x201
+.equ SYS_SHM_WAIT,        0xA02
+.equ SYS_SHM_NOTIFY,      0xA03
+.equ SYS_SMP_USER,        0xF03
+.equ SYS_SMP_USER_LOCAL,  0xF04
 .equ OP_ARRIVE,           1
 .equ OP_GO,               2
 .equ OP_BUMP,             3

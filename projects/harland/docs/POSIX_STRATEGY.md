@@ -78,16 +78,14 @@ bounded by that process's capabilities.
 
 ## 3. The native ABI stops copying Linux
 
-Today Harland's syscall numbers are partly Linux's (`Read = 0`,
-`Openat = 257`) and its `Stat` is Linux's `struct stat`. That was a
-bootstrap convenience, and it is the first thing to go (PX-D3).
+Harland's native numbers are `ritzlib.harland.abi` (PX-D6, decided).
+`Read` is `0x101`. The file record has no uid, gid or mode (PX-D3).
 
-- One module, `ritzlib.harland.abi` (PX-D6, proposed), owns the native
-  ABI: the `Syscall` enum numbered by subsystem, `Errno`, Harland's `Stat`
-  (with no uid, gid or mode) and every struct that crosses the boundary.
-  The kernel, ritzlib's Harland backend and lxk's hypercall layer all
-  import it. A1 designs it, A2 renumbers everything in one flag day, and A3
-  adds the ELF note.
+- `ritzlib.harland.abi` owns `enum Syscall`, `enum SyscallGroup`,
+  `enum FileKind` and `Timespec`. `Errno` stays in `ritzlib.errno`.
+  The kernel file record is `ritzlib.harland.stat` `Stat`. The kernel,
+  ritzlib's Harland backend and, later, lxk's hypercall layer import
+  the numbers. A3 adds the ELF note.
 - Linux numbers and structs live in exactly two places: inside lxk, and in
   ritzlib's Linux backend for hosted Ritz.
 - V0 measured SVM as the first hypervisor backend: QEMU TCG with SVM and
@@ -171,7 +169,7 @@ hypervisor.
 | PX-D3 | Harland's native ABI stops copying Linux | Decided |
 | PX-D4 | Hosted Ritz keeps working through ritzlib's portable tier | Decided |
 | PX-D5 (#6058) | One lx island per session, or one per launch? | Open. Proposed: per session |
-| PX-D6 (#6059) | The native ABI module lives in ritzlib as `ritzlib.harland.abi` | Open. Proposed |
+| PX-D6 (#6059) | The native ABI module lives in ritzlib as `ritzlib.harland.abi` | Decided |
 | PX-D7 (#6060) | Names: `lx` for the subsystem and host program, `lxk` for the guest kernel | Open. Proposed |
 | PX-D8 (#6061) | Linux binaries come from Alpine packages unpacked at image build; a package manager after L6 | Open. Proposed |
 | PX-D9 | lx is binary compatible and fully POSIX compliant, measured by the Open POSIX Test Suite (L9) | Decided |

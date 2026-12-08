@@ -176,33 +176,39 @@ itself is not optional: L9 runs the Open POSIX Test Suite in full.
 
 ### 5.1 One source for the native ABI
 
-This is the A1 contract (#6045). A2 (#6046) is the flag day that lands it.
-Nothing in `kernel/src/syscall/numbers.ritz` or `ritzlib/sys.ritz` changes
-until then. The same text is the plan section of
-[`KERNEL_CONTRACT.md`](KERNEL_CONTRACT.md).
+This is the native contract, and it is the live numbering. The same text
+is the plan section of [`KERNEL_CONTRACT.md`](KERNEL_CONTRACT.md). ABI
+version 1 is this section. A binary with no `.note.harland` note is not
+version 1.
 
-Today the kernel's `enum Syscall: u64` (`kernel/src/syscall/numbers.ritz`,
-97 variants) and the Harland half of ritzlib's `const SYS_*` table
-(`ritzlib/sys.ritz`, under `[[target_os = "harland"]]`) are two copies of
-one numbering. `ritz0/tests/test_harland_syscall_dispatch.py` diffs them.
-Many of those numbers are Linux's (`Read = 0`, `Mmap = 9`, `Openat = 257`),
-and `Stat` is Linux's 144-byte `struct stat` (`kernel/src/fs/stat.ritz`,
-mirrored in `ritzlib/sys.ritz`). The numbers 32, 60 and 61 are free in the
-current enum and are not carried forward.
+**The module is `ritzlib.harland.abi`.** PX-D6 is decided: the kernel
+already imports ritzlib, and ritzlib must not import harland, so the
+native numbers live in ritzlib. `enum Syscall`, `enum SyscallGroup`,
+`enum FileKind` and `Timespec` are that module. It imports nothing.
+`Errno` stays in `ritzlib.errno`, shared by both targets, and is not
+renumbered.
 
-**One module owns the ABI.** The kernel, ritzlib's Harland backend and
-lxk's hypercall layer import `enum Syscall`, `Errno` and every struct that
-crosses the boundary. The proposed home is `ritzlib.harland.abi` (PX-D6,
-#6059, still open): the kernel already imports ritzlib, and ritzlib must
-not import harland. Until PX-D6 is decided, A2 does not land the module.
-When it does, both copies and the diff test are deleted.
+`syscall/numbers.ritz` re-exports `Syscall`. It is not a second enum.
+ritzlib's Harland `const SYS_*` are those discriminants written as
+integers, because a const initializer cannot name an enum variant.
+`ritz0/tests/test_harland_syscall_dispatch.py` checks each integer
+against the enum, and checks that every discriminant is at least `0x100`.
+Linux's `const SYS_*` stay the x86_64 numbers.
+
+The kernel's file record is `ritzlib.harland.stat` `Stat`. `ritzlib.sys`
+does not import it, so Linux's `struct stat` can stay in that file beside
+a field-identical Harland struct. The methods shared code calls live on
+the Harland struct. A console, a pipe, a pty and a directory report
+`size` 0. There is no owner and no permission mode.
+
+Dispatch stores `group * 32 + index` in a 512-entry table. Group 0, an
+index of 0, a group of 16 or more, and an index of 32 or more are
+`Errno.NoSys`. The handler is selected by the `Syscall` value.
 
 **Numbered by subsystem.** A variant's value is `group << 8 | index`, and
 `index` starts at 1, so a value below 256 is not a native syscall. A
 leftover Linux number then fails the dispatch instead of calling some
-other operation. A2 replaces every number in one change. A new value can
-equal some other call's old number (`Read` becomes `0x101`, which is
-today's `Openat`). The two tables are never both live.
+other operation. `Read` is `0x101`. The Linux-like table is not live.
 
 ```ritz
 pub enum SyscallGroup: u64
@@ -217,16 +223,16 @@ pub enum SyscallGroup: u64
     Net = 9
     Shm = 10
     System = 11
-    Vm = 12          # empty; reserved for the VM and VCPU calls of V1
+    Vm = 12
     Debug = 15
 ```
 
-`Now` is the discriminant in `numbers.ritz` today. `Value` is the ABI
+`Was` is the discriminant this value replaced. `Value` is the live
 number, `(group << 8) | index`.
 
 File (group 1), 24 calls:
 
-| Call | Now | Index | Value |
+| Call | Was | Index | Value |
 |---|---:|---:|---:|
 | Read | 0 | 1 | 0x101 |
 | Write | 1 | 2 | 0x102 |
@@ -255,7 +261,7 @@ File (group 1), 24 calls:
 
 Process (group 2), 14 calls:
 
-| Call | Now | Index | Value |
+| Call | Was | Index | Value |
 |---|---:|---:|---:|
 | Exit | 20 | 1 | 0x201 |
 | Spawn | 21 | 2 | 0x202 |
@@ -304,7 +310,7 @@ Shm (group 10): `ShmMap` 227 → `0xA01`, `ShmWait` 229 → `0xA02`,
 
 System (group 11), 12 calls:
 
-| Call | Now | Index | Value |
+| Call | Was | Index | Value |
 |---|---:|---:|---:|
 | Mmap | 9 | 1 | 0xB01 |
 | Munmap | 11 | 2 | 0xB02 |
@@ -319,12 +325,10 @@ System (group 11), 12 calls:
 | ProfStop | 243 | 11 | 0xB0B |
 | ProfDrain | 244 | 12 | 0xB0C |
 
-Vm (group 12). V1 adds eight calls. Their group values are
-`0xC01`..`0xC08`, which do not fit the kernel's 512-slot dispatch table
-(`0xC01` is 3073), so until A2 the live numbers are the current scheme.
-A2 renumbers them with every other call, in this order:
+Vm (group 12), eight calls. Dispatch stores `group * 32 + index`, so
+`0xC01` is slot 385 of the 512-entry table.
 
-| Call | Live, until A2 | Value at A2 |
+| Call | Was | Value |
 |---|---:|---:|
 | VmCreate | 262 | 0xC01 |
 | VcpuCreate | 263 | 0xC02 |
@@ -350,19 +354,17 @@ the dispatcher has one table. A user program does not call them.
 
 That is 24 + 14 + 4 + 5 + 3 + 7 + 4 + 8 + 8 + 4 + 12 + 4 = 97, plus the
 eight Vm calls above: 105 live numbers. The 97 are the A1 inventory.
-A2's group table is those 97 with the eight Vm values substituted for
-their live numbers, still one module, still one flag day.
 
-**Dispatch matches the value.** The kernel does
-`match Syscall.from(rax)`, and `None` is `Errno.NoSys`. A jump table is a
-valid lowering when the key is the `Syscall` value. ritzlib returns
-`Result<T, Errno>` one layer up, as it already must (STANDARD.md
-S-RESULT-1).
+**Dispatch matches the value.** `syscall_dispatch` turns `rax` into the
+slot `group * 32 + index` and calls the handler registered for that
+`Syscall`. A number with no slot, or a slot with no handler, is
+`Errno.NoSys`. ritzlib returns `Result<T, Errno>` one layer up, as it
+already must (STANDARD.md S-RESULT-1).
 
 **Harland's `Stat`.** The native record replaces Linux's `struct stat`.
 It has no `uid`, no `gid` and no `mode` (USERS.md U-D6). The kernel keeps
-one file clock (`kfs_clock`) and reports that one time; today's Linux
-`Stat` copies it into atime, mtime and ctime.
+one file clock (`kfs_clock`) and reports that one time. The methods on
+ritzlib's Harland `Stat` repeat it as atime, mtime and ctime.
 
 ```ritz
 pub enum FileKind: u8
@@ -391,8 +393,8 @@ only inside lxk and in ritzlib's Linux backend. lxk expands the one
 `modified` time into Linux atime, mtime and ctime, and invents the uid,
 gid and mode it shows its guests.
 
-**The other boundary records stay, and move into the module at A2.** Their
-layout does not change in the flag day: `Timespec`, `Winsize` (four `u16`,
+**The other boundary records keep their layout.** `Timespec` lives in
+`ritzlib.harland.abi`. These stay where they are: `Winsize` (four `u16`,
 `ritzlib/sys.ritz`), `TtyAttrs`, `Statfs` (the fifteen `i64` counts
 `ritzlib.fs` reads), `SpawnStdio`, `SpawnCaps` (`SPAWN_CAP_MAX` is 8),
 `SpawnIo`, `PipeFds`, `PtyFds`, `NetInfo`, `NetAddr` (`driver_abi`
@@ -417,11 +419,10 @@ so A3 adds the variant and updates that test in the same change.
 **The ELF note.** A native ELF carries a `.note.harland` note. `namesz` is
 8 and the name is `Harland\0`. `descsz` is 4. `type` is 1. The descriptor
 is a little-endian `u32`, the ABI version. Version 1 is this section.
-`VersionInfo.major` tracks the same number. The header of
-KERNEL_CONTRACT.md stays **1.0.0-draft**: that draft is the unversioned
-Linux-like numbering in force today, and a binary with no note is not
-version 1. A2 replaces the draft. A3 (#6047) makes the linker emit the
-note and makes spawn refuse an ELF without it, returning `Errno.NotNative`.
+`VersionInfo.major` tracks the same number. KERNEL_CONTRACT.md's header
+is ABI version 1. A binary with no note is not version 1. A3 (#6047)
+makes the linker emit the note and makes spawn refuse an ELF without it,
+returning `Errno.NotNative`.
 The session's launcher then sends that binary to the lx island. A3 is
 specified here and is not implemented.
 
@@ -432,8 +433,9 @@ twice and are later cards, not part of A2: `Open`/`Openat`,
 `Mkdir`/`Mkdirat`, `Readdir`/`Getdents64`, and the five spawn calls
 `Spawn`, `SpawnArgs`, `SpawnBg`, `SpawnIo`, `SpawnTraced`.
 
-PX-D5 (#6058), PX-D6 (#6059), PX-D7 (#6060) and PX-D8 (#6061) stay open.
-This design raises no new question.
+PX-D6 is decided: the module is `ritzlib.harland.abi`. PX-D5 (#6058),
+PX-D7 (#6060) and PX-D8 (#6061) stay open. This design raises no new
+question.
 
 ### 5.2 Hosted Ritz: three tiers in ritzlib
 
@@ -495,9 +497,10 @@ V0 can also start now.
 
 ## 7. Open questions
 
+PX-D6 is decided: the native ABI module is `ritzlib.harland.abi`.
+
 | # | Question | Proposed |
 |---|---|---|
 | PX-D5 | One lx island per session, or one per launch? | Per session: Linux processes share pipes, `/tmp` and job control. A separate island stays possible for a sandboxed launch. |
-| PX-D6 | Where does the native ABI module live? | `ritzlib.harland.abi`: the kernel already imports ritzlib, and ritzlib must not import harland. |
 | PX-D7 | Names | `lx` for the personality and the host program, `lxk` for the guest kernel |
 | PX-D8 | Where do Linux binaries come from? | Alpine packages unpacked into a dataset at image build time to start. A package manager (`apk` under lx, or a Ritz one) comes after L6. |

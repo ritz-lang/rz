@@ -144,9 +144,21 @@ def test_ritz1_says_and_generates_what_ritz0_does():
     """The messages and the runtime text are one spec in two compilers;
     the run/refuse rows above check behaviour, this checks the bytes."""
     ritz1 = _ritz_strings(RITZ1_MAIN_ABI.read_text())
-    for text in (main_abi.MSG_SHAPE, main_abi.MSG_C, main_abi.MSG_RET, main_abi.MSG_PUB, main_abi.MSG_CALL,
-                 main_abi.RUNTIME_SOURCE):
+    for text in (main_abi.MSG_SHAPE, main_abi.MSG_C, main_abi.MSG_RET, main_abi.MSG_PUB, main_abi.MSG_CALL):
         assert text in ritz1, f"ritz1/src/main_abi.ritz lacks:\n{text}"
+    # The mmap number is the only line that differs, and both numbers are
+    # literals, so joining every literal is neither target's full text.
+    # The shared head and tail, and both number lines, still have to match.
+    linux = main_abi.runtime_source("linux")
+    harland = main_abi.runtime_source("harland")
+    assert linux == main_abi.RUNTIME_SOURCE
+    number = "    var r: i64 = 9\n"
+    head, mid, tail = linux.partition(number)
+    assert mid == number, "the Linux mmap line moved"
+    assert harland == head + "    var r: i64 = 0xB01\n" + tail
+    assert head in ritz1 and tail in ritz1
+    assert number in ritz1
+    assert "    var r: i64 = 0xB01\n" in ritz1
 
 
 @pytest.mark.unit

@@ -120,6 +120,8 @@ itself.
    - [ct](#ct) - Constant-time comparison of secrets
    - [buf](#buf) - Buffer and parsing utilities
 5. [System Interface](#system-interface)
+   - [harland.abi](#harlandabi) - Native syscall numbers and the records that cross the boundary
+   - [harland.stat](#harlandstat) - The Harland file record
    - [sys](#sys) - Raw syscall wrappers
    - [cap](#cap) - Capability handles and channel endpoints (Harland)
    - [shm](#shm) - Anonymous shared memory as a grantable capability (Harland)
@@ -2717,6 +2719,70 @@ explicit release. To read a whole file descriptor, use `vec_read_all_fd`
 
 ## System Interface
 
+### harland.abi
+
+**Module**: `ritzlib.harland.abi`
+
+Native syscall numbers, the group byte, a file's kind, and `Timespec`.
+The module imports nothing. A number is `group << 8 | index`, and `index`
+starts at 1, so a value below 256 is not a native syscall. `Errno` stays
+in `ritzlib.errno`. The kernel re-exports `Syscall` from
+`syscall/numbers.ritz`. ritzlib's Harland `SYS_*` constants are these
+discriminants written as integers.
+
+```ritz
+import ritzlib.harland.abi { FileKind, Syscall, Timespec }
+
+fn native_read() -> u64
+    Syscall.Read as u64
+
+fn a_file() -> FileKind
+    FileKind.File
+
+fn epoch() -> Timespec
+    Timespec { tv_sec: 0, tv_nsec: 0 }
+```
+
+| Item | Shape |
+|------|-------|
+| `SyscallGroup` | `enum : u64`. File 1 through Vm 12, Debug 15. Groups 13 and 14 are empty |
+| `Syscall` | `enum : u64`. 105 variants. `Read` is `0x101`, `Exit` is `0x201`, `VmCreate` is `0xC01` |
+| `FileKind` | `enum : u8`. `None` 0, `File` 1, `Dir` 2, `Console` 3, `Pipe` 4, `Pty` 5 |
+| `Timespec` | `tv_sec: i64`, `tv_nsec: i64` |
+
+### harland.stat
+
+**Module**: `ritzlib.harland.stat`
+
+The file record the kernel writes through the caller's pointer. No owner
+and no permission mode. `size` is 0 for a directory, a console, a pipe and
+a pty. `dataset` and `ino` are 0 until the namespace reports them.
+`modified` is the one file clock. `ritzlib.sys` declares the same fields
+for a Harland program and holds the methods shared code calls. This module
+is the kernel's record, so `sys` does not import it.
+
+```ritz
+import ritzlib.harland.abi { FileKind, Timespec }
+import ritzlib.harland.stat { Stat }
+
+fn empty_file() -> Stat
+    Stat {
+        kind: FileKind.File,
+        size: 0,
+        dataset: 0,
+        ino: 0,
+        modified: Timespec { tv_sec: 0, tv_nsec: 0 },
+    }
+```
+
+| Field | Type |
+|-------|------|
+| `kind` | `FileKind` |
+| `size` | `u64` |
+| `dataset` | `u64` |
+| `ino` | `u64` |
+| `modified` | `Timespec` |
+
 ### sys
 
 **Module**: `ritzlib.sys`
@@ -2745,6 +2811,11 @@ an `[[inline]]` `asm` fn (LANGUAGE_SPEC §18.6); no compiler knows the names.
 | `syscall6` | `fn(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64` |
 
 #### Stat Structure
+
+On Linux, `Stat` is the 144-byte record below. On Harland the fields are
+[`harland.stat`](#harlandstat), and shared code reads them through methods
+(`type_mode`, `byte_size`, `mtime_sec`, `mtime_nsec`, and the same for
+atime and ctime).
 
 ```ritz
 struct Stat

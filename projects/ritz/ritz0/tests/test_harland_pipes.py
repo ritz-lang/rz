@@ -226,7 +226,7 @@ import ritzlib.result
 import ritzlib.span { Span, Bytes, span_from_strview }
 import ritzlib.strview { StrView }
 import fs.pipe { pipe_count }
-import fs.vfs { S_IFIFO }
+import fs.stat { FileKind }
 
 var g_out: [64]u8
 
@@ -258,7 +258,7 @@ fn open_pipe() -> PipeFds
 
 fn is_fifo(fd: i32) -> bool
     match sys_fstat(fd)
-        Some(st) => (st.st_mode as u32 & 61440) == S_IFIFO
+        Some(st) => st.kind == FileKind.Pipe
         None => false
 
 """
@@ -431,20 +431,20 @@ POLL = RUNTIME / "poll.ritz"
 PIPE_RT = RUNTIME / "pipe.ritz"
 PROCESS = RUNTIME / "process.ritz"
 ENTRY = RUNTIME / "entry.ritz"
-NUMBERS = KERNEL_SRC / "syscall" / "numbers.ritz"
+NUMBERS = RITZLIB / "harland" / "abi.ritz"
 
 
-def test_pipe_is_syscall_29_and_spawn_io_is_registered():
+def test_pipe_and_spawn_io_match_the_native_numbers():
     nums = NUMBERS.read_text()
-    assert re.search(r"^\s*Pipe = 29\b", nums, re.M)
-    m = re.search(r"^\s*SpawnIo = (\d+)\b", nums, re.M)
+    assert re.search(r"^\s*Pipe = 0x116\b", nums, re.M)
+    m = re.search(r"^\s*SpawnIo = (0x[0-9A-Fa-f]+)\b", nums, re.M)
     assert m, "no SpawnIo in enum Syscall"
     entry = ENTRY.read_text()
     assert re.search(r"Syscall\.Pipe\b.*sys_pipe_handler", entry)
     assert re.search(r"Syscall\.SpawnIo\b.*sys_spawn_io_handler", entry)
     # ritzlib's copy of the numbers (test_harland_syscall_dispatch diffs all of them)
     sys = (RITZLIB / "sys.ritz").read_text()
-    assert re.search(r"const SYS_PIPE: i64 = 29\b", sys)
+    assert re.search(r"const SYS_PIPE: i64 = 0x116\b", sys)
     assert re.search(rf"const SYS_SPAWN_IO: i64 = {m.group(1)}\b", sys)
 
 

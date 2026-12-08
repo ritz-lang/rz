@@ -53,11 +53,11 @@ MSG_CALL = "`main` is the program's entry point and cannot be called"
 
 # The runtime half of the entry path, in Ritz: one `mmap` for the views,
 # then a `strlen` per string. Added only for a main with params, so
-# `main()` pays nothing. SYS_mmap is 9, PROT_READ|PROT_WRITE is 3,
-# MAP_PRIVATE|MAP_ANONYMOUS is 0x22. The mmap is Linux's, and serves
-# Harland too: its mmap is also 9, has the same flag values and reads the
-# first four arguments (indium's span_args boots it in init's Tier-1 suite,
-# AGAST #4019).
+# `main()` pays nothing. PROT_READ|PROT_WRITE is 3,
+# MAP_PRIVATE|MAP_ANONYMOUS is 0x22. Linux x86_64's mmap is 9. Harland's
+# Mmap is 0xB01. Both take these six arguments; Harland reads the first
+# four (indium's span_args boots it in init's Tier-1 suite, AGAST #4019).
+# RUNTIME_SOURCE is the Linux text. runtime_source() is what a compile emits.
 RUNTIME_SOURCE = """\
 fn __ritz_views(n: i64, p: **u8) -> Span<StrView>
     var r: i64 = 9
@@ -98,6 +98,17 @@ fn __ritz_env(envp: **u8) -> Span<StrView>
             n = n + 1
     __ritz_views(n, envp)
 """
+
+_MMAP_LINUX = "    var r: i64 = 9\n"
+_MMAP_HARLAND = "    var r: i64 = 0xB01\n"
+
+
+def runtime_source(target_os: str) -> str:
+    """The span runtime for `target_os`. Linux keeps mmap 9. Harland uses
+    Mmap, 0xB01. Every other line is RUNTIME_SOURCE."""
+    if target_os == "harland":
+        return RUNTIME_SOURCE.replace(_MMAP_LINUX, _MMAP_HARLAND, 1)
+    return RUNTIME_SOURCE
 
 
 def _is_named(ty: rast.Type, name: str) -> bool:
@@ -176,7 +187,8 @@ def adapter_source(fn: rast.FnDef) -> str:
     return "pub fn main(argc: i32, argv: **u8, envp: **u8) -> i32\n" + body
 
 
-def lower_main(module: rast.Module, source_path: str) -> List[str]:
+def lower_main(module: rast.Module, source_path: str,
+               target_os: str = "linux") -> List[str]:
     """Check this file's `main`. If it needs the adapter, rename it and add
     the adapter (plus the span runtime for a Span main) to `module`. Returns
     the errors; the module is unchanged when there are any.
@@ -192,7 +204,7 @@ def lower_main(module: rast.Module, source_path: str) -> List[str]:
     from module_interface import parse_source_tokens
     text = adapter_source(fn)
     if fn.params:
-        text += "\n" + RUNTIME_SOURCE
+        text += "\n" + runtime_source(target_os)
     _, generated = parse_source_tokens(text, source_path)
     fn.name = ADAPTED_NAME
     module.items.extend(generated.items)

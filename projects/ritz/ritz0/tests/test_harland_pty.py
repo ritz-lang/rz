@@ -327,7 +327,7 @@ RUNTIME = KERNEL_SRC / "syscall" / "runtime"
 FILE = RUNTIME / "file.ritz"
 POLL = RUNTIME / "poll.ritz"
 ENTRY = RUNTIME / "entry.ritz"
-NUMBERS = KERNEL_SRC / "syscall" / "numbers.ritz"
+NUMBERS = RITZ_ROOT / "ritzlib" / "harland" / "abi.ritz"
 PROC = RUNTIME / "process.ritz"
 FS_SYSCALL = KERNEL_SRC / "fs" / "syscall.ritz"
 SYS = RITZ_ROOT / "ritzlib" / "sys.ritz"
@@ -345,17 +345,17 @@ def _fn(path, name):
 
 def test_pty_syscalls_numbered_and_registered():
     nums = NUMBERS.read_text()
-    assert re.search(r"^\s*PtyOpen = 96\b", nums, re.M)
-    assert re.search(r"^\s*TtyGetwinsize = 97\b", nums, re.M)
-    assert re.search(r"^\s*TtySetwinsize = 98\b", nums, re.M)
+    assert re.search(r"^\s*PtyOpen = 0x604\b", nums, re.M)
+    assert re.search(r"^\s*TtyGetwinsize = 0x605\b", nums, re.M)
+    assert re.search(r"^\s*TtySetwinsize = 0x606\b", nums, re.M)
     entry = ENTRY.read_text()
     assert re.search(r"Syscall\.PtyOpen,\s*sys_pty_open_handler", entry)
     assert re.search(r"Syscall\.TtyGetwinsize,\s*sys_tty_getwinsize_handler", entry)
     assert re.search(r"Syscall\.TtySetwinsize,\s*sys_tty_setwinsize_handler", entry)
     sys = SYS.read_text()
-    assert re.search(r"const SYS_PTY_OPEN: i64 = 96\b", sys)
-    assert re.search(r"const SYS_TTY_GETWINSIZE: i64 = 97\b", sys)
-    assert re.search(r"const SYS_TTY_SETWINSIZE: i64 = 98\b", sys)
+    assert re.search(r"const SYS_PTY_OPEN: i64 = 0x604\b", sys)
+    assert re.search(r"const SYS_TTY_GETWINSIZE: i64 = 0x605\b", sys)
+    assert re.search(r"const SYS_TTY_SETWINSIZE: i64 = 0x606\b", sys)
 
 
 def test_pty_syscalls_run_on_the_bsp():
