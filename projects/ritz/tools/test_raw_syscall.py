@@ -6,9 +6,12 @@ a `const SYS_*` declared in ritzlib/sys.ritz. Comments and string literals
 do not count. Kernel names that ritzlib does not declare (SYS_LOCAL,
 SYS_PAGE_BYTES, and the rest) are not raw syscall numbers.
 
-The allowlist is today's offenders, as repo-relative paths. A new file
-fails by that path. An allowlist entry whose file no longer offends fails
-too, so the list only shrinks, by deleting the site and the name together.
+The allowlist is what H2 leaves on purpose, as repo-relative paths. The
+ten Harland tier-1 children invoke a raw number and check the integer the
+kernel returns. The three ritz0 level tests call the syscall intrinsic at
+that compiler level. ritz1 is not on the list. A new file fails by that
+path. An allowlist entry whose file no longer offends fails too, so the
+list only shrinks, by deleting the site and the name together.
 """
 
 import re
@@ -26,7 +29,10 @@ ARCHIVE = REPO / "projects" / "ritz" / "docs" / "archive"
 CONST_SYS = re.compile(r"^(?:pub\s+)?const\s+(SYS_[A-Za-z0-9_]+)\s*:")
 CALL = re.compile(r"\b(?:__)?syscall[0-6]\b")
 
-# Today's offenders. Adding a path fails the check. Removing one, once the
+# What H2 leaves on purpose. The ten tier-1 children invoke a raw number
+# and check the integer the kernel returns, so a wrapper would test the
+# wrapper. The three ritz0 tests call the syscall intrinsic at that
+# compiler level. Adding a path fails the check. Removing one, once the
 # file no longer offends, is how the list shrinks.
 ALLOWLIST = (
     "projects/harland/tier1/src/cap_child.ritz",
