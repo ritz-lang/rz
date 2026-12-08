@@ -2,8 +2,8 @@
 
 A complete systems programming ecosystem built from scratch in the **Ritz language**, which compiles to LLVM IR with no libc (direct Linux syscalls only).
 
-`./rz0 list` is the authoritative project list — it reads `rz.toml`'s
-members; `./rz list` prints the native top-level summary.
+`./rz list` is the authoritative project list — it reads `rz.toml`'s
+members.
 `projects/ritzlib` (a symlink into `projects/ritz/ritzlib`) and
 `projects/larb` (documentation only) are deliberately excluded.
 
@@ -18,7 +18,7 @@ stale, the command to regenerate it is given instead.
 | **ritzlib** | Standard library, inside `projects/ritz/ritzlib` (sys, io, memory, async, collections, …) |
 | **ritzunit** | Unit testing framework with ELF symbol auto-discovery and fork-based isolation |
 | **ritz-lsp** | Language Server Protocol implementation with Vim/coc.nvim integration |
-| **rz** | The Ritz-native workspace CLI (`projects/rz`) — see [docs/STACK_MATRIX.md](docs/STACK_MATRIX.md) |
+| **rz** | The workspace CLI (`projects/rz`), run as `./rz` — see [docs/STACK_MATRIX.md](docs/STACK_MATRIX.md) |
 | **larb** | Language Architecture Review Board — specs, design decisions, RFCs (docs only, not a build target) |
 
 ## Core Libraries
@@ -75,9 +75,12 @@ stale, the command to regenerate it is given instead.
 
 ## Workspace Tooling
 
-- **`rz`** — POSIX-sh dispatcher at the workspace root: per command it runs
-  the Ritz `rz` (native) or the Python `rz0`, from `tools/rz-routes`
-- **`rz0`** — Python CLI for building, testing, running, and managing projects
+- **`rz`** — the workspace CLI, written in Ritz (`projects/rz`): build, test,
+  run, list, clean and new. `./rz` runs it.
+- **`rz0`** — the Python bootstrap of `rz`: it builds `rz` on a fresh clone
+  and serves the commands `rz` does not implement yet (those
+  `tools/rz-routes` does not list; today cache, pack, install and
+  uninstall). That list shrinks to nothing, and `rz0` goes with it.
 - **`rz.toml`** — Workspace manifest: member projects and build settings
 - **`known-failures/`** — every failure any gate excuses, one `<agast>.toml`
   per ticket, read by `projects/ritz/tools/known_failures.py` (AGAST #1834)

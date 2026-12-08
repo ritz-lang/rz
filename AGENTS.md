@@ -115,8 +115,10 @@ workspace or a directory that is not a Ritz package.
 
 ## Monorepo structure
 
-`./rz0 list` is the authoritative project list (every `rz.toml` member);
-`./rz list` runs the Ritz CLI's native top-level summary. Each project keeps
+`./rz list` is the authoritative project list (every `rz.toml` member).
+`./rz` runs `rz`, the workspace CLI (`projects/rz`, written in Ritz); a
+command it does not implement yet falls to `rz0`, its Python bootstrap
+(`tools/rz-routes`), until that list is empty. Each project keeps
 library code in `lib/` and binary entry points in `src/`; `ritz.toml` declares
 `[[bin]]`/`[[lib]]` targets. Using `./rz`, you do not need to set
 `RITZ_PATH` — the workspace CLI sets it. Module resolution lets any project

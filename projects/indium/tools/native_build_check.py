@@ -167,7 +167,7 @@ def report(found: list[tuple[str, Exec]]) -> int:
 
 
 def bootstrap(root: Path, env: dict) -> bool:
-    """ritz1_bootstrap, the native rz and the three producers: what the
+    """ritz1_bootstrap, rz and the three producers: what the
     traced build may then only run."""
     steps = [
         ["make", "-C", str(root / "projects" / "ritz"), "ritz1_bootstrap"],

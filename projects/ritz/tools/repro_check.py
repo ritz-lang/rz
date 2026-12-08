@@ -181,7 +181,7 @@ def build_checkout(root: Path, rev: str, variant: int, jobs: int,
     """Extract, build and collect one checkout's artifacts."""
     extract(DEFAULT_REPO, rev, root)
     env = build_env(root, variant, jobs)
-    env["RZ_IMPL"] = "rz0"      # never build the native rz in a throwaway tree
+    env["RZ_IMPL"] = "rz0"      # never build rz in a throwaway tree
     # Both halves need the self-hosted compiler (the freestanding artifacts
     # are built with it), so it is built for every --only mode; the mode
     # chooses what is compared.

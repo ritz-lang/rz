@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Emit the dependency/namespace/child-env reference for the Ritz rz (AGAST #5104).
+"""Emit the dependency/namespace/child-env reference for rz (AGAST #5104).
 
-The Ritz `rz` (projects/rz) has to resolve a package's `[dependencies]` into
+`rz` (projects/rz) has to resolve a package's `[dependencies]` into
 the same import namespaces and the same child-build environment that the
 Python does today.  The Python reference is `projects/ritz/resolve.py` (the
 one resolver `build.py` and `rz0` share) and `rz0.child_env`:
@@ -50,7 +50,7 @@ def _load(path: Path, name: str):
 
 
 def _rz0():
-    """The Python `rz` itself, for its workspace discovery and child_env."""
+    """rz0, the Python bootstrap of rz, for its workspace discovery and child_env."""
     return _load(REPO / "rz0", "rz0_deps_env_corpus")
 
 

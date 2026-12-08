@@ -106,10 +106,10 @@
 #                                        test_ci_msix_boot.py after a car
 #                                        changed test_msix_boot.sh, which
 #                                        planned pkg:harland alone)
-#   rz                                   build-all, pkg:rz (the dispatcher,
-#                                        and the tests that pin it)
-#   rz0                                  tools-unit, build-all (the Python
-#                                        CLI tools/ tests load as a module)
+#   rz                                   build-all, pkg:rz (the `./rz` entry
+#                                        point, and the tests that pin it)
+#   rz0                                  tools-unit, build-all (rz's Python
+#                                        bootstrap; tools/ tests load it)
 #   tools/rz-routes                      pkg:rz (the routing table)
 #   rz.toml                              build-all
 #   anything else (.github, known-failures)  nothing of its own; the
@@ -393,9 +393,9 @@ plan_targets() {
         [[ -n "$f" ]] || continue
         while IFS= read -r t; do [[ -n "$t" ]] && want[$t]=1; done < <(targets_of "$f")
     done <<<"$files"
-    # A deleted package (a rename: projects/rzrz -> projects/rz, AGAST #5101)
-    # still appears in the diff as `projects/rzrz/...`, and targets_of maps
-    # it to pkg:rzrz, which has no directory at the tip and would fail. Drop
+    # A deleted package (a rename, as projects/rzrz -> projects/rz in #5101)
+    # still appears in the diff under its old path, and targets_of maps it to
+    # a pkg: target with no directory at the tip, which would fail. Drop
     # a pkg:/entry: target whose package directory the tip's tree lacks; the
     # added path's target (pkg:rz) is planned on its own. (Directory, not
     # ritz.toml: the planner's own tests use packages with no manifest.)

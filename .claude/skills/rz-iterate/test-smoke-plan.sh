@@ -13,7 +13,7 @@ has() { grep -qE "$2" <<<"$1" && ok "$3" || { bad "$3"; echo "$1" | sed 's/^/   
 
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 R="$T/repo"; git init -q -b main "$R"; cd "$R" || exit 1
-# The dispatcher package, which every real tree has; the planner drops a
+# The rz package, which every real tree has; the planner drops a
 # pkg: whose directory the tip lacks (#5101), pkg:rz included.
 mkdir -p projects/rz; echo x > projects/rz/.keep
 echo x > README.md; git add .; git commit -qm init
