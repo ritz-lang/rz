@@ -1,0 +1,72 @@
+# ritzlib/futex.ritz - blocking on a shared futex word
+
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sys
+
+# What a shared FUTEX_WAIT returned. Changed means the word was no longer
+# `expect` (EAGAIN). TimedOut means the deadline passed with no wake.
+pub enum FutexWait
+    Woken
+    Changed
+    TimedOut
+
+# FUTEX_WAIT and FUTEX_WAKE without FUTEX_PRIVATE_FLAG. The word is shared
+# between processes; the private flag would not reach a waiter in another one.
+const FUTEX_WAIT: i64 = 0
+const FUTEX_WAKE: i64 = 1
+
+# Block while `*word` is `expect`. `Some(ms)` waits that many milliseconds
+# (0 polls); `None` waits with no deadline. Err(Inval) for a negative
+# timeout. Err(NoSys) on Harland. `word` must stay mapped for the call.
+pub fn futex_wait_shared(word: @i32, expect: i32, timeout_ms: Option<i64>) -> Result<FutexWait, Errno>
+    match timeout_ms
+        Some(ms) =>
+            if ms < 0
+                return Err(Errno.Inval)
+        None => pass
+    wait_shared(word, expect, timeout_ms)
+
+# Wake up to `count` processes blocked in futex_wait_shared on `word`.
+# Ok is how many were woken. Err(NoSys) on Harland.
+pub fn futex_wake_shared(word: @i32, count: i32) -> Result<i32, Errno>
+    wake_shared(word, count)
+
+[[target_os = "linux"]]
+fn futex_raw(word: @i32, op: i64, val: i64, timeout: i64) -> i64
+    let addr: *i32 = word as *i32
+    syscall4(SYS_FUTEX, addr as i64, op, val, timeout)
+
+[[target_os = "linux"]]
+fn wait_shared(word: @i32, expect: i32, timeout_ms: Option<i64>) -> Result<FutexWait, Errno>
+    let rc: i64 = match timeout_ms
+        Some(ms) =>
+            # tv_sec, then tv_nsec. ms is not negative: the caller refused that.
+            var ts: [2]i64
+            ts[0] = ms / 1000
+            ts[1] = (ms % 1000) * 1000000
+            futex_raw(word, FUTEX_WAIT, expect as i64, @ts[0] as i64)
+        None => futex_raw(word, FUTEX_WAIT, expect as i64, 0)
+    if rc < 0
+        let err: Errno = errno_from_raw(rc as i32)
+        match err
+            Again => return Ok(FutexWait.Changed)
+            TimedOut => return Ok(FutexWait.TimedOut)
+            _ => return Err(err)
+    Ok(FutexWait.Woken)
+
+[[target_os = "linux"]]
+fn wake_shared(word: @i32, count: i32) -> Result<i32, Errno>
+    let rc: i64 = futex_raw(word, FUTEX_WAKE, count as i64, 0)
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(rc as i32)
+
+[[target_os = "harland"]]
+fn wait_shared(word: @i32, expect: i32, timeout_ms: Option<i64>) -> Result<FutexWait, Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+fn wake_shared(word: @i32, count: i32) -> Result<i32, Errno>
+    Err(Errno.NoSys)

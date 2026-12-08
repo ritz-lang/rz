@@ -5057,6 +5057,31 @@ fn run_true_into(out: @Fd) -> i32
 
 ---
 
+### futex
+
+**Module**: `ritzlib.futex`
+
+A shared futex word. `futex_wait_shared` blocks while the word is the
+expected value. `futex_wake_shared` wakes waiters in any process. Neither
+sets the private flag: a private wake would not reach another process.
+
+**Targets**: Linux. Harland is `Err(NoSys)`.
+
+```ritz
+import ritzlib.futex
+
+fn poke() -> i32
+    var word: i32 = 0
+    match futex_wake_shared(@word, 1)
+        Ok(n) => n
+        Err(_) => -1
+```
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `futex_wait_shared` | `fn(word: @i32, expect: i32, timeout_ms: Option<i64>) -> Result<FutexWait, Errno>` | Block while `*word` is `expect`. `Some(ms)` waits that many milliseconds (0 polls); `None` has no deadline. `Ok(Woken)`, `Ok(Changed)` when the word differs, `Ok(TimedOut)` on the deadline. `Err(Inval)` for a negative ms. `Err(NoSys)` on Harland |
+| `futex_wake_shared` | `fn(word: @i32, count: i32) -> Result<i32, Errno>` | Wake up to `count` waiters on `word`. `Ok` is how many woke. `Err(NoSys)` on Harland |
+
 ### sched
 
 **Module**: `ritzlib.sched`
