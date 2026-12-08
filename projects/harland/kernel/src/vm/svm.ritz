@@ -1,9 +1,11 @@
-# SVM runner for one VM. V0 measured this exit path; VMX is V2.
+# SVM runner for one VM, and the VMX launch beside it.
 #
-# The guest is 32-bit with paging off. Nested paging is a 4-level table
-# because the host is already in long mode. A hypercall is the owner's
-# syscall: guest-physical buffer addresses are translated through the VM
-# map, then the ordinary handler runs.
+# SVM is the backend this host executes. VMX is selected only when SVM is
+# absent and CPUID reports VMX and EPT. VMLAUNCH has not run here, so no
+# exit cost is recorded. The guest is 32-bit with paging off. Nested
+# paging is a 4-level table because the host is already in long mode. A
+# hypercall is the owner's syscall: guest-physical buffer addresses are
+# translated through the VM map, then the ordinary handler runs.
 
 import ritzlib.memory { memzero }
 import ritzlib.option { Option }
@@ -22,6 +24,14 @@ import syscall.errno { Errno }
 import syscall.numbers { Syscall }
 import vm.guest { GUEST_GDT_AT, GUEST_GDT_LIMIT, GUEST_IDT_AT, GUEST_IDT_LIMIT, GUEST_STACK_AT }
 import vm.map { VmMap, VmMapError, NptPages, NptError, VM_PAGE }
+import vm.vmx {
+    VmxGuest, VmxStep, vm_vmx_present, vmx_host_on, vmx_prepare, vmx_current,
+    vmx_controls, vmx_launch, vmx_set_rip, vmx_set_intr, vmx_skip,
+}
+import vm.vmx_ctl {
+    vmx_eptp, VMX_EPT_LEAF, VMX_EPT_TABLE, VMX_EXIT_HLT, VMX_EXIT_VMCALL,
+    VMX_EXIT_EPT, VMX_EXIT_BASIC, VMX_EXIT_ENTRY_FAIL,
+}
 
 const VM_MAX: i64 = 4
 const VCPU_MAX: i64 = 4
@@ -144,6 +154,34 @@ var g_in_guest: bool = false
 var g_run_vcpu: i64 = 0
 var g_write_bytes: i64 = 0
 
+# SVM wins when it is present, so the measured path never reads a VMX MSR.
+enum Backend
+    Unset
+    Svm
+    Vmx
+    Absent
+
+var g_backend: Backend = Backend.Unset
+
+fn backend() -> Backend
+    match g_backend
+        Backend.Svm => Backend.Svm
+        Backend.Vmx => Backend.Vmx
+        Backend.Absent => Backend.Absent
+        Backend.Unset =>
+            if vm_svm_present()
+                g_backend = Backend.Svm
+            else if vm_vmx_present()
+                g_backend = Backend.Vmx
+            else
+                g_backend = Backend.Absent
+            g_backend
+
+fn on_vmx() -> bool
+    match backend()
+        Backend.Vmx => true
+        Backend.Unset | Backend.Svm | Backend.Absent => false
+
 # True when this CPU can run an SVM guest with nested paging. Silent when
 # it cannot: a boot without SVM logs neither PASS nor FAIL.
 pub fn vm_svm_present() -> bool
@@ -258,6 +296,12 @@ fn pages_of(vm: i64) -> NptPages
     let base: i64 = npt_at(vm)
     NptPages.new(@g_npt_virt[base], @g_npt_phys[base], g_vm[vm].npt_count)
 
+# One guest page. SVM stores nested-page bits. VMX stores EPT bits.
+fn nested_map(pages: @NptPages, next: i64, gpa: u64, hpa: u64) -> Result<i64, NptError>
+    if on_vmx()
+        return pages.map_4k_bits(next, gpa, hpa, VMX_EPT_LEAF, VMX_EPT_TABLE)
+    pages.map_4k(next, gpa, hpa)
+
 # One guest page. Full means the caller should add a table page and retry.
 fn map_one(vm: i64, gpa: u64, hpa: u64) -> Result<(), Errno>
     var tries: i64 = 0
@@ -265,7 +309,7 @@ fn map_one(vm: i64, gpa: u64, hpa: u64) -> Result<(), Errno>
         tries += 1
         let pages: NptPages = pages_of(vm)
         let next: i64 = g_vm[vm].npt_next
-        match pages.map_4k(next, gpa, hpa)
+        match nested_map(@pages, next, gpa, hpa)
             Ok(n) =>
                 g_vm[vm].npt_next = n
                 return Ok(())
@@ -278,7 +322,35 @@ fn map_one(vm: i64, gpa: u64, hpa: u64) -> Result<(), Errno>
                     Missing => return Err(Errno.Fault)
     Err(Errno.NoMem)
 
+fn program_vmx(vi: i64) -> bool
+    if not vmx_current(g_vcpu[vi].vmcb_phys)
+        return false
+    let vm: i64 = vm_index(g_vcpu[vi].vm)
+    if vm < 0 or not g_vm[vm].has_guest
+        return true
+    let gpa: u64 = g_vm[vm].guest_base
+    if gpa > U64_MAX - GUEST_STACK_AT
+        return false
+    var guest: VmxGuest = VmxGuest {
+        rsp: gpa + GUEST_STACK_AT,
+        gdt_base: gpa + (GUEST_GDT_AT as u64),
+        gdt_limit: GUEST_GDT_LIMIT,
+        idt_base: gpa + (GUEST_IDT_AT as u64),
+        idt_limit: GUEST_IDT_LIMIT,
+    }
+    if not guest.write()
+        return false
+    if g_vcpu[vi].rip_pinned
+        return true
+    vmx_set_rip(gpa)
+
 fn program_vcpu(vi: i64)
+    if on_vmx()
+        if not program_vmx(vi)
+            let vm: i64 = vm_index(g_vcpu[vi].vm)
+            if vm >= 0
+                g_vm[vm].dead = true
+        return
     let vm: i64 = vm_index(g_vcpu[vi].vm)
     if vm < 0 or not g_vm[vm].has_guest
         return
@@ -342,7 +414,11 @@ pub fn vm_alloc() -> Option<i64>
                 g_vm[i].used = false
                 return None
             g_vm[i].npt_next = 1
-            g_vm[i].nested_cr3 = g_npt_phys[npt_at(i)]
+            let pml4: u64 = g_npt_phys[npt_at(i)]
+            if on_vmx()
+                g_vm[i].nested_cr3 = vmx_eptp(pml4)
+            else
+                g_vm[i].nested_cr3 = pml4
             return Some(i + 1)
         i += 1
     None
@@ -424,11 +500,26 @@ pub fn vm_map_user(id: i64, gpa: u64, user: u64, len: u64) -> Result<(), Errno>
             c += 1
     Ok(())
 
+# VMXON, then the VMCS: revision, controls, and the EPT pointer. The guest
+# state is written once a map exists.
+fn arm_vmx_vcpu(vi: i64) -> bool
+    if not vmx_prepare(g_vcpu[vi].vmcb_phys, g_vcpu[vi].vmcb_virt)
+        return false
+    let vm: i64 = vm_index(g_vcpu[vi].vm)
+    if vm < 0
+        return false
+    if not vmx_controls(g_vm[vm].nested_cr3)
+        return false
+    program_vmx(vi)
+
 # The id of a new vCPU of `vm_id`, or None when the VMCB page is unavailable.
 pub fn vcpu_alloc(vm_id: i64) -> Option<i64>
     if vm_index(vm_id) < 0
         return None
-    if not svm_host_on()
+    if on_vmx()
+        if not vmx_host_on()
+            return None
+    else if not svm_host_on()
         return None
     var i: i64 = 0
     while i < VCPU_MAX
@@ -450,7 +541,14 @@ pub fn vcpu_alloc(vm_id: i64) -> Option<i64>
             while g < GPR_COUNT
                 g_vcpu[i].gpr[g] = 0
                 g += 1
-            fill_vmcb(i)
+            if on_vmx()
+                if not arm_vmx_vcpu(i)
+                    pmm_free_page(g_vcpu[i].vmcb_phys)
+                    g_vcpu[i].used = false
+                    g_vcpu[i].vmcb_phys = 0
+                    return None
+            else
+                fill_vmcb(i)
             return Some(i + 1)
         i += 1
     None
@@ -473,7 +571,13 @@ pub fn vcpu_set_rip(id: i64, rip: u64) -> bool
     let vm: i64 = vm_index(g_vcpu[vi].vm)
     if vm < 0 or g_vm[vm].dead
         return false
-    st64(g_vcpu[vi].vmcb_virt, VMCB_RIP, rip)
+    if on_vmx()
+        if not vmx_current(g_vcpu[vi].vmcb_phys)
+            return false
+        if not vmx_set_rip(rip)
+            return false
+    else
+        st64(g_vcpu[vi].vmcb_virt, VMCB_RIP, rip)
     g_vcpu[vi].rip_pinned = true
     true
 
@@ -675,6 +779,58 @@ fn run_loop(vi: i64) -> i64
             return end_vm(vm, code, base)
     end_vm(vm, SVM_EXIT_INVALID, g_vcpu[vi].vmcb_virt)
 
+fn remember_rax(vi: i64, value: i64)
+    g_vcpu[vi].gpr[GPR_RAX] = value as u64
+
+fn vmx_end(vm: i64, reason: u32, fault: bool) -> i64
+    g_vm[vm].dead = true
+    klog("[vm] vmx exit ")
+    klog_hex(reason as u64)
+    klog("\n")
+    if fault
+        return Errno.Fault as i64
+    Errno.Io as i64
+
+# VMCALL and HLT advance by the VMCS instruction length. The VMCS does not
+# hold rax, so a hypercall result is written back only into that register.
+fn vmx_run_loop(vi: i64) -> i64
+    let vm: i64 = vm_index(g_vcpu[vi].vm)
+    if vm < 0
+        return Errno.Fault as i64
+    if not g_vm[vm].has_guest
+        return Errno.Inval as i64
+    if not vmx_current(g_vcpu[vi].vmcb_phys)
+        return vmx_end(vm, 0, false)
+    for _ in 0..EXIT_CAP
+        var info: u32 = 0
+        if g_vcpu[vi].inject
+            info = g_vcpu[vi].inject_vector
+            g_vcpu[vi].inject = false
+        if not vmx_set_intr(info)
+            return vmx_end(vm, 0, false)
+        let step: VmxStep = vmx_launch(@g_vcpu[vi].gpr[0])
+        compiler_barrier()
+        let failed: bool = (step.reason & VMX_EXIT_ENTRY_FAIL) != 0
+        if not step.entered or failed
+            return vmx_end(vm, step.reason, false)
+        let basic: u32 = step.reason & VMX_EXIT_BASIC
+        if basic == VMX_EXIT_VMCALL
+            if not vmx_skip(step.length)
+                return vmx_end(vm, step.reason, false)
+            remember_rax(vi, hypercall(vi))
+        else if basic == VMX_EXIT_HLT
+            if not vmx_skip(step.length)
+                return vmx_end(vm, step.reason, false)
+            if g_vcpu[vi].timer_armed
+                wait_timer(vi)
+            else
+                return 0
+        else if basic == VMX_EXIT_EPT
+            return vmx_end(vm, step.reason, true)
+        else
+            return vmx_end(vm, step.reason, false)
+    vmx_end(vm, 0, false)
+
 # Run until the guest halts with no timer armed. 0 on that halt. Fault
 # when the guest touches memory the map does not name, or when the VM
 # has already ended. Io on any other exit.
@@ -685,11 +841,18 @@ pub fn vcpu_run(id: i64) -> i64
     let vm: i64 = vm_index(g_vcpu[vi].vm)
     if vm < 0 or g_vm[vm].dead
         return Errno.Fault as i64
-    if not svm_host_on()
+    if on_vmx()
+        if not vmx_host_on()
+            return Errno.NoDev as i64
+    else if not svm_host_on()
         return Errno.NoDev as i64
     let were: bool = interrupts_enabled()
     disable_interrupts()
-    let result: i64 = run_loop(vi)
+    var result: i64 = 0
+    if on_vmx()
+        result = vmx_run_loop(vi)
+    else
+        result = run_loop(vi)
     if were
         enable_interrupts()
     result

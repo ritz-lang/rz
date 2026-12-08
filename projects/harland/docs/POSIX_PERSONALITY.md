@@ -125,6 +125,13 @@ not implement VMX: the same boots report `vmx=0` and `ept=0`. The probe
 contains a VMX/EPT sequence, and these boots never entered it, so that
 sequence has no cost to record.
 
+V2 adds the VMX controls and a 4KB EPT walk beside that SVM path. The
+control words and the page-table encodings are pure and checked on the
+host. The launch path is selected when SVM is absent and CPUID reports
+VMX and EPT. The exit controls ask for a 64-bit host and a host EFER
+load: the probe left both clear because it ran in protected mode. This
+host still has no VMLAUNCH, so no exit cost is recorded.
+
 **The first backend is SVM.** V0 ran it: TCG with SVM and nested paging,
 a `VMMCALL` exit, and a measured `rdtsc` cost. VMX stays the second
 backend (V2) until a host that exposes VT-x and EPT records its own cost.
