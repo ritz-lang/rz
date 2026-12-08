@@ -5,17 +5,15 @@
 # caller then lays its NetExchange over the region with libnet.ring's
 # app_req_ring / app_ev_ring. libnet's calls never make a syscall, so the
 # app wakes the service after it publishes (Session.wake) and parks on the
-# exchange when a call answers Pending (Session.park). Harland only: the
-# syscall numbers are Harland's.
+# exchange when a call answers Pending (Session.park). Harland only.
 
-import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.errno { Errno }
+import ritzlib.net_record { net_exchange }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.shm { shm_map_handle, shm_notify, shm_wait }
+import ritzlib.span { span_of_bytes }
 import ritzlib.strview { StrView }
-import ritzlib.sys {
-    syscall0, syscall1, syscall2,
-    SYS_NET_ATTACH, SYS_SHM_MAP, SYS_SHM_NOTIFY, SYS_SHM_WAIT
-}
 
 import driver_abi.wait {
     EVENT_ATTACH, EVENT_DATA, EVENT_SPACE, EVENT_SYS, WAIT_STDIN, WaitSource, WaitEvent,
@@ -52,20 +50,22 @@ pub struct Session
 impl Session
     # NetAttach then ShmMap. Nothing is published either way.
     pub fn attach() -> Result<Session, SessionError>
-        let handle: i64 = syscall0(SYS_NET_ATTACH)
-        if handle < 0
-            return Err(SessionError.NetAttach(errno_from_raw(handle as i32)))
-        let region: i64 = syscall1(SYS_SHM_MAP, handle)
-        if region < 0
-            return Err(SessionError.ShmMap(errno_from_raw(region as i32)))
-        Ok(Session { handle: handle as u64, region: region as u64 })
+        let handle: u64 = match net_exchange()
+            Ok(cap) => cap.packed()
+            Err(e) => return Err(SessionError.NetAttach(e))
+        let region: u64 = match shm_map_handle(handle)
+            Ok(addr) => addr
+            Err(e) => return Err(SessionError.ShmMap(e))
+        Ok(Session { handle: handle, region: region })
 
     # Post DATA for `published` new requests (NetExchange.take_published);
     # nothing when there are none. A refused notify needs no handling: the
     # next libnet call sees the service's close.
     pub fn wake(self: @Session, published: u32)
         if published > 0
-            syscall2(SYS_SHM_NOTIFY, self.handle as i64, EVENT_DATA as i64)
+            match shm_notify(self.handle, EVENT_DATA)
+                Ok(_) => pass
+                Err(_) => pass
 
     # Sleep until the service posts DATA or `deadline_ms` passes. A post
     # that came before the call is latched, so an event that arrived after
@@ -101,9 +101,11 @@ impl Session
             sources: @source, source_count: 1, out_cap: 1, out: @event,
             deadline: deadline_ms, out_count: 0, flags: flags
         }
-        # Sound: the kernel reads `source` and writes `event`, both outliving the call.
-        let r: i64 = syscall1(SYS_SHM_WAIT, @&req as i64)
-        inbox_record(r, req.out_count, event)
+        # The kernel reads `source` and writes `event` and out_count, all of
+        # which outlive the call. An errno is None, as a negative code is.
+        match shm_wait(span_of_bytes<WaitRequest>(@&req))
+            Ok(n) => inbox_record(n, req.out_count, event)
+            Err(_) => None
 
 # The inbox record a one-slot ShmWait copied out: `event` when the wait
 # answered `r` = WAIT_COLLECTED with `out_count` 1 and the record is an

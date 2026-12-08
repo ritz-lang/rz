@@ -29,9 +29,6 @@ CALL = re.compile(r"\b(?:__)?syscall[0-6]\b")
 # Today's offenders. Adding a path fails the check. Removing one, once the
 # file no longer offends, is how the list shrinks.
 ALLOWLIST = (
-    "projects/harland/libnet/src/records.ritz",
-    "projects/harland/libnet/src/resolver_channel.ritz",
-    "projects/harland/libnet/src/session.ritz",
     "projects/harland/system/src/netd.ritz",
     "projects/harland/tier1/src/cap_child.ritz",
     "projects/harland/tier1/src/cap_display_child.ritz",

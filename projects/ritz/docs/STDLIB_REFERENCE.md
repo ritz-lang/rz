@@ -2898,9 +2898,11 @@ the handle to another process `CAP_RIGHT_GRANT`; revoking a copy withdraws
 only that copy. The channel closes when no handle names either endpoint.
 
 **Targets**: Linux has no capability table, so `channel_create`, `grant`,
-`revoke`, `resolver_narrow` and `sysfs_register` are `Err(NoSys)` there.
-`resolver_narrow` of a profile above `0xFFFF`, and `sysfs_register` of a
-prefix the kernel would refuse as `Inval`, are `Err(Inval)` on either target.
+`revoke`, `resolver_narrow`, `sysfs_register`, `serve_resolver` and
+`ResolverAttach.exchange` are `Err(NoSys)` there. `resolver_narrow` of a
+profile above `0xFFFF`, and `sysfs_register` of a prefix the kernel would
+refuse as `Inval`, are `Err(Inval)` on either target. `serve_resolver` and
+`exchange` take no argument the kernel would reject first.
 
 ```ritz
 pub struct CapHandle
@@ -2917,6 +2919,7 @@ pub struct ChannelPair
 | `channel_create` | `fn() -> Result<ChannelPair, Errno>` | A new channel pair, both endpoints in the caller's table with SEND, RECV and GRANT. `Err(Perm)` without a channel capability, `Err(NoMem)` when the table is full |
 | `resolver_narrow` | `fn(Option<u32>) -> Result<(), Errno>` | Replace every resolver capability with one READ-only capability for the profile, or drop them all for `None`. `Err(Inval)` above `0xFFFF`, `Err(Perm)` without one or when a narrowed one is asked for another profile, `Err(NoMem)` when the table is full |
 | `sysfs_register` | `fn(StrView) -> Result<CapHandle, Errno>` | Register a `/sys` prefix this process serves and return the service handle. `Err(Inval)` when it is empty, longer than 64 bytes, not under `/sys`, `/sys` itself, or ends in `/`; `Err(Exist)` when the kernel or another service owns it; `Err(Perm)` without a table; `Err(NoMem)` with no slot |
+| `serve_resolver` | `fn() -> Result<(), Errno>` | Take the resolver service. `Err(Perm)` without GRANT on a resolver capability, `Err(Exist)` while another live process serves |
 
 The rights a channel endpoint handle can carry are the `u32` constants
 `CAP_RIGHT_GRANT` (8), `CAP_RIGHT_SEND` (32) and `CAP_RIGHT_RECV` (64).
@@ -2930,6 +2933,7 @@ The rights a channel endpoint handle can carry are the `u32` constants
 | `h.revoke()` | `fn() -> Result<(), Errno>` | Drop this handle; other processes' copies stay. `Err(Perm)` when the caller no longer holds it |
 | `h.is_type(cap_type)` | `fn(u8) -> bool` | True when the caller holds this handle and it is of that type |
 | `h.object_id()` | `fn() -> Option<u64>` | The kernel object the handle names (a job's id); `None` when the caller does not hold it, and on Linux |
+| `end.exchange()` | `fn() -> Result<CapHandle, Errno>` | The caller's exchange of this `ResolverAttach` end. `Err(Perm)` without the capability, `Err(Again)` when the inbox is full, `Other(19)` for the kernel's ENODEV |
 
 ```ritz
 import ritzlib.cap
@@ -3015,6 +3019,12 @@ page-aligned object and holds its packed `CAP_TYPE_SHM` handle;
 | `Shm.map` | `fn() -> Result<Span<u8>, Errno>` | Map it into the caller and return its bytes; writable with the WRITE right; `Err(Perm)` without a handle, `Err(NoDev)` for a retired object |
 | `Shm.grant_to` | `fn(pid: i32, rights: i64) -> Result<i64, Errno>` | Give `pid` a handle with `rights` and return that process's packed handle to send it; needs GRANT |
 | `Shm.revoke` | `fn() -> Result<(), Errno>` | Drop the caller's handle; the last one unmaps the object and frees its pages |
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `shm_map_handle` | `fn(u64) -> Result<u64, Errno>` | Map the packed handle and return its user address. A generation with the high bit set is still a handle. `Err(Perm)` when this process does not hold it, `Err(NoMem)` when the window is full |
+| `shm_notify` | `fn(u64, u32) -> Result<(), Errno>` | Post DATA (1) and/or SPACE (2) to the other holders. `Err(Inval)` for zero or any other bit, `Err(Perm)` when the handle is not held, `Other(19)` when there is no peer |
+| `shm_wait` | `fn([u8]) -> Result<i64, Errno>` | One wait. The buffer is a 40-byte WaitRequest; shorter is `Err(Inval)`. Ok is 2 when records were copied and 1 at the deadline, and the kernel writes out_count into the buffer |
 
 `SHM_RIGHT_READ`, `SHM_RIGHT_WRITE` and `SHM_RIGHT_GRANT` are the rights
 bits, and `SHM_PAGE_SIZE` is 4096. There is no ambient inheritance: a
@@ -4076,6 +4086,36 @@ Every append returns `Result<i32, IovecError>`, written `R` below;
 ---
 
 ## Networking
+
+### net_record
+
+**Module**: `ritzlib.net_record`
+
+Harland's published network records (docs/RING2_NET.md). `net_info_into`
+copies one 12-byte NetInfo and `net_addr_into` one 392-byte NetAddr, the
+sizes `driver_abi/test/test_layout.ritz` pins. A shorter buffer is
+`Err(Inval)` before the kernel writes. `net_exchange` returns the app's
+exchange. No published record is the kernel's ENODEV, as `Other(19)`.
+
+**Targets**: Linux has no snapshot and no exchange. A buffer long enough
+for the record, and `net_exchange`, are `Err(NoSys)`. A short buffer is
+`Err(Inval)` on either target.
+
+```ritz
+import ritzlib.net_record
+
+fn read_link() -> i32
+    var info: [12]u8 = [0; 12]
+    match net_info_into(@info)
+        Ok(_) => 0
+        Err(_) => 1
+```
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `net_info_into` | `fn([u8]) -> Result<(), Errno>` | Copy the link record into the buffer. `Err(Inval)` under 12 bytes, `Other(19)` while nothing is published, `Other(14)` when the buffer is not writable |
+| `net_addr_into` | `fn([u8]) -> Result<(), Errno>` | Copy the address record into the buffer. `Err(Inval)` under 392 bytes, `Other(19)` with no lease, `Other(14)` when the buffer is not writable |
+| `net_exchange` | `fn() -> Result<CapHandle, Errno>` | The app's exchange with the network service. `Other(19)` while no service is published. The generation may set the high bit |
 
 ### net_addr
 

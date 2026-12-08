@@ -8,13 +8,12 @@
 # DATA and PEER_CLOSE records. The layout and the slot protocol are
 # harland driver_abi resolver.ritz.
 
-import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.cap { CapHandle, ResolverAttach, serve_resolver }
+import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.result { Result }
-import ritzlib.sys {
-    syscall0, syscall1, syscall2, SYS_CAP_REVOKE, SYS_RESOLVER_ATTACH,
-    SYS_RESOLVER_SERVE, SYS_SHM_MAP, SYS_SHM_NOTIFY, SYS_SHM_WAIT,
-}
+import ritzlib.shm { shm_map_handle, shm_notify, shm_wait }
+import ritzlib.span { span_of_bytes }
 import ritzlib.timer { now_millis }
 
 import libnet.error { ERRNO_NODEV }
@@ -46,12 +45,6 @@ impl ChannelError
             TooLong => "the message is too long"
             Sys(e) => e.message()
 
-# A syscall's return: its non-negative value, or the errno.
-fn sys_result(r: i64) -> Result<u64, Errno>
-    if r < 0
-        return Err(errno_from_raw(r as i32))
-    Ok(r as u64)
-
 # The ChannelError an attach's errno means.
 fn attach_error(e: Errno) -> ChannelError
     match e
@@ -65,16 +58,22 @@ fn attach_error(e: Errno) -> ChannelError
 
 # The user address of shared object `handle`, mapped.
 pub fn shm_map(handle: u64) -> Result<u64, Errno>
-    sys_result(syscall1(SYS_SHM_MAP, handle as i64))
+    shm_map_handle(handle)
 
 # Post DATA to the other holder of `handle`. A refused post means the peer
 # is gone, which the next wait reports as PEER_CLOSE.
 pub fn notify_data(handle: u64)
-    syscall2(SYS_SHM_NOTIFY, handle as i64, EVENT_DATA as i64)
+    match shm_notify(handle, EVENT_DATA)
+        Ok(_) => pass
+        Err(_) => pass
 
-# Drop `handle` and this process's mapping of it.
+# Drop `handle` and this process's mapping of it. A failed revoke leaves
+# the entry until this process exits, which drops it.
 pub fn release(handle: u64)
-    syscall1(SYS_CAP_REVOKE, handle as i64)
+    let cap: CapHandle = CapHandle.from_packed(handle)
+    match cap.revoke()
+        Ok(_) => pass
+        Err(_) => pass
 
 # One ShmWait over `sources` for at most `deadline_ms`: the number of
 # records written to `out` (0 at the deadline). Inbox records (ATTACH) come
@@ -85,14 +84,14 @@ pub fn wait_events(sources: [WaitSource], out: [WaitEvent], deadline_ms: u64) ->
         out_cap: out.len as u32, out: out.ptr,
         deadline: deadline_ms, out_count: 0, flags: 0
     }
-    let r: u64 = sys_result(syscall1(SYS_SHM_WAIT, @&req as i64))?
+    let r: i64 = shm_wait(span_of_bytes<WaitRequest>(@&req))?
     if r == 1
         return Ok(0)
     Ok(req.out_count as i64)
 
 # Take the resolver service for this process (resolvd).
 pub fn resolver_serve() -> Result<(), ChannelError>
-    match sys_result(syscall0(SYS_RESOLVER_SERVE))
+    match serve_resolver()
         Ok(_) => Ok(())
         Err(e) =>
             match e
@@ -120,9 +119,9 @@ pub struct ResolverExchange
 
 # Attach to resolvd: a resolver channel, or with `admin` an admin channel.
 pub fn resolver_attach(admin: bool) -> Result<ResolverExchange, ChannelError>
-    let want: i64 = if admin then 1 else 0
-    let handle: u64 = match sys_result(syscall1(SYS_RESOLVER_ATTACH, want))
-        Ok(h) => h
+    let end: ResolverAttach = if admin then ResolverAttach.Admin else ResolverAttach.Query
+    let handle: u64 = match end.exchange()
+        Ok(cap) => cap.packed()
         Err(e) => return Err(attach_error(e))
     match shm_map(handle)
         Ok(base) => Ok(ResolverExchange { handle: handle, base: base, seq: 0 })
