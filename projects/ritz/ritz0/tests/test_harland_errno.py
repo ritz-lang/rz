@@ -36,6 +36,8 @@ LINUX = {
     "Exist": 17, "Xdev": 18, "NoDev": 19, "NotDir": 20, "IsDir": 21, "Inval": 22,
     "NFile": 23, "NotTy": 25, "NoSpc": 28, "Pipe": 32, "Range": 34, "NameTooLong": 36,
     "NoSys": 38, "NotEmpty": 39,
+    # Not a Linux errno. An ELF with no Harland ABI note, or another version.
+    "NotNative": 256,
 }
 
 # Variant -> ritzlib/sys.ritz constant name, for the ones ritzlib declares.

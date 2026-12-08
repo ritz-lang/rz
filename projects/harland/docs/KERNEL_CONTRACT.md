@@ -721,9 +721,10 @@ this table lists exactly its variants (checked by
 | -36 | ENAMETOOLONG | NameTooLong | Name too long |
 | -38 | ENOSYS | NoSys | Syscall not implemented |
 | -39 | ENOTEMPTY | NotEmpty | Directory not empty |
+| -256 | ENOTNATIVE | NotNative | ELF has no Harland ABI note, or a note of another version |
 
-The ELF loader's failures are not errnos: `loader/elf.ritz` returns an
-`ElfStatus`, which a failed spawn reports as ENOMEM or ENOEXEC.
+The ELF loader's failures are not errnos: `loader/image.ritz` returns an
+`ElfStatus`, which a failed spawn reports as ENOMEM, ENOEXEC, or ENOTNATIVE.
 
 ---
 
@@ -928,19 +929,18 @@ A binary with no `.note.harland` note is not ABI version 1.
   `Getdents64` keeps Linux's `linux_dirent64` until the
   Readdir/Getdents64 follow-up.
 - **`Errno` keeps its discriminants**, the negated Linux numbers in the
-  table above (`Perm = -1` through `NotEmpty = -39`). A3 specifies
+  table above (`Perm = -1` through `NotEmpty = -39`), and
   `NotNative = -256` for an ELF with no `.note.harland` note, or a note
-  of another version. That variant is not in `errno.ritz` yet and is
-  not returned until A3. `-256` is not a Linux errno, so A3 updates
-  `ritz0/test_harland_errno.py` in the same change.
+  of another version. `-256` is not a Linux errno.
+  `ritz0/test_harland_errno.py` checks it with the others.
 - **The ELF note** is a `.note.harland` note: `namesz` 8, name
   `Harland\0`, `descsz` 4, `type` 1, descriptor a little-endian `u32`.
   ABI version 1 is this plan together with POSIX_PERSONALITY.md §5.1.
   `VersionInfo` in the versioning section above is the shape of a
   proposed `sys_version`. It is not a live syscall. A binary with no
-  note is not version 1. A3 makes the linker emit the note and makes
-  spawn refuse an ELF without it (`Errno.NotNative`). The session's
-  launcher sends that binary to the lx island. A3 is not implemented.
+  note is not version 1. A scripted freestanding link emits the note.
+  Spawn refuses an ELF without a version-1 note (`Errno.NotNative`).
+  The session's launcher sends that binary to the lx island.
 - **Duplicates stay two calls.** Later cards: `Open`/`Openat`,
   `Mkdir`/`Mkdirat`, `Readdir`/`Getdents64`, and the five spawn calls
   `Spawn`, `SpawnArgs`, `SpawnBg`, `SpawnIo`, `SpawnTraced`.
