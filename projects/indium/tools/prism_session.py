@@ -32,8 +32,9 @@ stopped by one Ctrl-C once its first probe line shows (a program parked on
 the network service, not in a sleep, still dies), then /test/numbered
 printing `line 1` to `line 200`, then Shift+PgUp, typed as the tty's escape
 sequence, showing an earlier line and not the last. Then `exit` logs out:
-the same login must come back clean, deny a wrong password again (its keys
-timed as `KEYLAG relogin`) and open a fresh terminal for harland.
+the same login must come back and stay clean for the settle the first login
+has, deny a wrong password again (its keys timed as `KEYLAG relogin`) and
+open a fresh terminal for harland.
 The splash's screendump also has to be at least 1400x900 (AGAST #5459):
 below that the frame is the firmware's small default mode, which the loader
 did not raise. The terminal's caret is checked on the screendump too: the
@@ -41,7 +42,10 @@ cursor is a solid ink block one cell past the prompt, so a screen without it
 fails rather than passing on text alone. Prints `FRAME <seconds>` when the
 splash is first seen, `RESOLUTION WxH` with it, `CARET (row, col)` when
 checked, `LOGOUT` and `RELOGIN` for the second login, and `PASS` when the
-terminal is back after it. Exit 0
+terminal is back after it. Every boot ends with a `TIMELINE` line, its
+slowest phases and what its screendumps cost, and keeps every phase's
+seconds as timeline.txt among its frames; `prism_session.py boot-times LOG`
+prints a serial log's firmware-and-loader and kernel seconds. Exit 0
 pass; 1 a phase failed; 3 QEMU could not be started.
 
 `--vkcube` runs the guest-surface scenario instead. Its login takes the
@@ -89,6 +93,7 @@ lookup, which proves the session's shell hands grab its resolver capability.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import re
 import subprocess
 import sys
@@ -818,8 +823,9 @@ def decode(
         cols = grid_cols if cols is None else cols
         rows = grid_rows if rows is None else rows
     ox, oy = tile_origin(width, height) if origin is None else origin
-    area = font_w * font_h
-    full = (1 << area) - 1
+    known = _cell_cache(glyphs)
+    stride = width * 3
+    span = font_w * 3
 
     def luma_at(x: int, y: int) -> int:
         if x < 0 or y < 0 or x >= width or y >= height:
@@ -829,30 +835,67 @@ def decode(
     lines = []
     for row in range(rows):
         chars = []
+        y0 = oy + row * font_h
         for col in range(cols):
-            x0, y0 = ox + col * font_w, oy + row * font_h
-            samples = [
-                luma_at(x0 + gx, y0 + gy)
-                for gy in range(font_h)
-                for gx in range(font_w)
-            ]
-            lo, hi = min(samples), max(samples)
-            mask = 0
-            if hi - lo > 6:
-                mid = (lo + hi) / 2
-                lit = 0
-                for p, s in enumerate(samples):
-                    if s > mid:
-                        mask |= 1 << p
-                        lit += 1
-                # A reverse-video cell (a status line, the editor's mode bar)
-                # fills the cell with the light colour and draws the glyph in
-                # the dark one: its glyph is the dark pixels, not the light.
-                if lit * 2 > area:
-                    mask ^= full
-            chars.append(glyphs.get(mask, "?"))
+            x0 = ox + col * font_w
+            if x0 < 0 or y0 < 0 or x0 + font_w > width or y0 + font_h > height:
+                # Off the frame's edge: the slow path reads the missing
+                # pixels as black.
+                chars.append(cell_glyph(
+                    [luma_at(x0 + gx, y0 + gy) for gy in range(font_h) for gx in range(font_w)],
+                    font_w * font_h, glyphs))
+                continue
+            at = y0 * stride + x0 * 3
+            cell = b"".join(rgb[at + gy * stride : at + gy * stride + span] for gy in range(font_h))
+            char = known.get(cell)
+            if char is None:
+                samples = [(299 * cell[i] + 587 * cell[i + 1] + 114 * cell[i + 2]) // 1000
+                           for i in range(0, len(cell), 3)]
+                char = cell_glyph(samples, font_w * font_h, glyphs)
+                if len(known) < CELL_CACHE_MAX:
+                    known[cell] = char
+            chars.append(char)
         lines.append("".join(chars).rstrip())
     return lines
+
+
+# Each face's cells already read, keyed by the cell's RGB bytes: a glyph is a
+# function of its cell's pixels alone, and most of a frame's cells (the blank
+# background above all) repeat within a frame and from frame to frame. Without
+# it a 1920x1080 frame takes a second of Python to read, every poll.
+CELL_CACHE_MAX = 1 << 16
+_CELL_CACHES: dict[int, tuple[dict[int, str], dict[bytes, str]]] = {}
+
+
+def _cell_cache(glyphs: dict[int, str]) -> dict[bytes, str]:
+    """The cell cache for the face whose glyph table is `glyphs`."""
+    entry = _CELL_CACHES.get(id(glyphs))
+    if entry is None or entry[0] is not glyphs:
+        entry = (glyphs, {})
+        _CELL_CACHES[id(glyphs)] = entry
+    return entry[1]
+
+
+def cell_glyph(samples: list[int], area: int, glyphs: dict[int, str]) -> str:
+    """The glyph of one cell from its pixels' luma, row-major.
+
+    A cell's own light and dark extremes set the threshold, so anti-aliased
+    edges and reverse video both read cleanly."""
+    lo, hi = min(samples), max(samples)
+    mask = 0
+    if hi - lo > 6:
+        mid = (lo + hi) / 2
+        lit = 0
+        for p, s in enumerate(samples):
+            if s > mid:
+                mask |= 1 << p
+                lit += 1
+        # A reverse-video cell (a status line, the editor's mode bar)
+        # fills the cell with the light colour and draws the glyph in
+        # the dark one: its glyph is the dark pixels, not the light.
+        if lit * 2 > area:
+            mask ^= (1 << area) - 1
+    return glyphs.get(mask, "?")
 
 
 def decode_pane(
@@ -1230,6 +1273,68 @@ def save(shots: Path, name: str, shot: Path, text: str) -> None:
     (shots / f"{name}.txt").write_text(text + "\n")
 
 
+class Timeline:
+    """Where one boot's time goes: the seconds from QEMU's start spent in each
+    phase, in the order they ran, and how many of them QEMU spent writing
+    screendumps. `report` keeps the breakdown as timeline.txt beside the
+    boot's frames and returns its one-line `TIMELINE` summary."""
+
+    def __init__(self, start: float):
+        self.start = start
+        self.phases: list[tuple[str, float]] = []
+        self.dumps = 0
+        self.dump_s = 0.0
+
+    def enter(self, phase: str) -> None:
+        """Mark `phase` as running from now, unless it already is."""
+        if not self.phases or self.phases[-1][0] != phase:
+            self.phases.append((phase, time.monotonic()))
+
+    @contextlib.contextmanager
+    def dump(self):
+        """Time one screendump."""
+        began = time.monotonic()
+        try:
+            yield
+        finally:
+            self.dumps += 1
+            self.dump_s += time.monotonic() - began
+
+    def spans(self, end: float) -> list[tuple[str, float]]:
+        """Each phase run and its seconds, in order."""
+        ends = [began for _, began in self.phases[1:]] + [end]
+        return [(name, stop - began) for (name, began), stop in zip(self.phases, ends)]
+
+    def report(self, shots: Path) -> str:
+        end = time.monotonic()
+        spans = self.spans(end)
+        (shots / "timeline.txt").write_text(
+            "".join(f"{secs:8.2f}  {name}\n" for name, secs in spans))
+        slowest = sorted(spans, key=lambda span: -span[1])[:TIMELINE_TOP]
+        return (f"TIMELINE {end - self.start:.1f}s, slowest phases "
+                + ", ".join(f"{name} {secs:.1f}s" for name, secs in slowest)
+                + f"; {self.dumps} screendumps took {self.dump_s:.1f}s")
+
+
+# How many of a boot's slowest phases its TIMELINE line names.
+TIMELINE_TOP = 6
+
+# A kernel log line's timestamp: seconds since the CPU's reset, so the first
+# one is what the firmware and the loader took.
+KERNEL_STAMP = re.compile(r"^\[\s*(\d+\.\d+)\]", re.MULTILINE)
+KERNEL_UP = re.compile(r"^\[\s*(\d+\.\d+)\] Kernel initialized successfully", re.MULTILINE)
+
+
+def boot_times(serial: str) -> tuple[float, float] | None:
+    """(seconds to the kernel's first line, seconds the kernel then took to
+    initialize) from a boot's serial log; None when it has neither."""
+    first = KERNEL_STAMP.search(serial)
+    up = KERNEL_UP.search(serial)
+    if first is None or up is None:
+        return None
+    return float(first.group(1)), float(up.group(1)) - float(first.group(1))
+
+
 def screendump(qmp: fbcon_screen.Qmp, path: Path) -> tuple[int, int, bytes] | None:
     """The screen as (width, height, RGB bytes), or None when QEMU gave none."""
     path.unlink(missing_ok=True)
@@ -1313,6 +1418,8 @@ def watch(args: argparse.Namespace) -> int:
     key_budget = key_budget_ms(args.qemu, args.key_budget_ms)
     argv = args.qemu + ["-qmp", f"unix:{args.qmp},server=on,wait=off"]
     start = time.monotonic()
+    timeline = Timeline(start)
+    last_rgb = b""
     try:
         with open(shots / "qemu.out", "wb") as qemu_out:
             qemu = subprocess.Popen(
@@ -1351,16 +1458,24 @@ def watch(args: argparse.Namespace) -> int:
     try:
         qmp = fbcon_screen.Qmp(args.qmp, deadline)
         while time.monotonic() < deadline:
+            timeline.enter(phase)
             if qemu.poll() is not None:
                 why = f"QEMU exited ({qemu.returncode})"
                 break
             shot = shots / "shot.ppm"
             shot.unlink(missing_ok=True)
-            reply = qmp.call("screendump", filename=str(shot))
+            with timeline.dump():
+                reply = qmp.call("screendump", filename=str(shot))
             if "error" in reply or not shot.exists():
                 time.sleep(0.2)
                 continue
             width, height, rgb = fbcon_screen.read_ppm(shot.read_bytes())
+            # A frame the same as the last one has stopped changing. The
+            # session paints, and a virtio-gpu flushes, a frame in bands, so
+            # a screendump can catch the new screen above the old; a check
+            # that fails on a picture judges only a settled one.
+            settled = rgb == last_rgb
+            last_rgb = rgb
             note = sample_text(width, height, rgb)
             face = faces["LARGE" if width > large_at else "SMALL"]
             if phase == "splash":
@@ -1631,7 +1746,7 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             if phase == "terminal":
-                if terminal_ready(lines) and not has_line(lines, "hi"):
+                if terminal_ready(lines) and not has_line(lines, "hi") and settled:
                     caret = caret_cells(width, height, rgb, face)
                     problem = caret_problem(lines, caret)
                     if problem is not None:
@@ -2068,7 +2183,7 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             if phase == "echo":
-                if echo_done(lines):
+                if echo_done(lines) and settled:
                     problem = caret_problem(lines, caret_cells(width, height, rgb, face))
                     if problem is not None:
                         why = f"the caret left the prompt: {problem}"
@@ -2265,18 +2380,27 @@ def watch(args: argparse.Namespace) -> int:
                     phase = "logout"
                 time.sleep(0.1)
                 continue
-            if phase in ("logout", "relogin-denied"):
+            if phase in ("logout", "relogin-settle", "relogin-denied"):
                 # The greeter comes back as the art with its one field.
                 field = art.field_line(width, height, rgb, face)
                 on_login = art.login_frame(width, height, rgb, face)
                 if phase == "logout" and on_login and field == art.k.placeholder:
                     save(shots, "logout", shot, field)
                     print("LOGOUT the login came back")
-                    late = type_timed(qmp, shots, art, face, WRONG, "relogin", key_budget, deadline)
-                    if late is not None:
-                        why = late
+                    login_settle_at = time.monotonic() + LOGIN_SETTLE_S
+                    phase = "relogin-settle"
+                elif phase == "relogin-settle":
+                    # The same settle as the first login's, before its keys
+                    # are timed: the field must stay clean.
+                    if field != art.k.placeholder:
+                        why = "the login did not stay clean after the logout"
                         break
-                    phase = "relogin-denied"
+                    if time.monotonic() >= login_settle_at:
+                        late = type_timed(qmp, shots, art, face, WRONG, "relogin", key_budget, deadline)
+                        if late is not None:
+                            why = late
+                            break
+                        phase = "relogin-denied"
                 elif phase == "relogin-denied" and on_login and field == art.k.denied:
                     save(shots, "relogin-denied", shot, field)
                     print("RELOGIN denied a wrong password")
@@ -2301,11 +2425,13 @@ def watch(args: argparse.Namespace) -> int:
     except (OSError, ConnectionError, ValueError) as e:
         why = f"{type(e).__name__}: {e}"
     finally:
+        timeline.enter("stop")
         qemu.kill()
         try:
             qemu.wait(timeout=5)
         except subprocess.TimeoutExpired:
             qemu.kill()
+        print(timeline.report(shots))
 
     if rc != 0:
         print(f"FAIL: {why} (phase {phase})")
@@ -2373,7 +2499,17 @@ def main(argv: list[str]) -> int:
              "disk sees the first boot's write",
     )
     w.add_argument("qemu", nargs=argparse.REMAINDER)
+    b = sub.add_parser("boot-times", help="print a serial log's BOOT line: "
+                       "the firmware and loader's seconds, then the kernel's")
+    b.add_argument("serial")
     args = ap.parse_args(argv)
+    if args.cmd == "boot-times":
+        times = boot_times(read_serial(args.serial))
+        if times is None:
+            print(f"BOOT no kernel timestamps in {args.serial}")
+        else:
+            print(f"BOOT firmware and loader {times[0]:.1f}s, kernel {times[1]:.1f}s")
+        return 0
     if args.ping is not None and args.serial is None:
         ap.error("--ping needs --serial LOG")
     if args.qemu and args.qemu[0] == "--":

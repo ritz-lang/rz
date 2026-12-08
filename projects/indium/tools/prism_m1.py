@@ -43,6 +43,9 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
           "stopped" line.
   RELOGIN the right password opens a new terminal with a shell prompt.
 
+The boot ends with prism_session.py's `TIMELINE` line: each wait is a
+phase, named as its failure would name it.
+
 `prism_m1.py selftest` exercises the ready-line parser, the PPM
 readback/decoder, the text and colour assertions, the second-client verdict
 and the key encoder without a guest; test_prism_boot.sh runs it before the
@@ -472,11 +475,13 @@ class Watch:
     deadline: float
     key_budget_ms: float = KEY_BUDGET_TCG_MS
     qemu: subprocess.Popen = field(init=False)
+    timeline: prism_session.Timeline = field(init=False)
 
     def shot(self, qmp: fbcon_screen.Qmp) -> Frame | None:
         path = self.shots / "m1.ppm"
         path.unlink(missing_ok=True)
-        reply = qmp.call("screendump", filename=str(path))
+        with self.timeline.dump():
+            reply = qmp.call("screendump", filename=str(path))
         if "error" in reply or not path.exists():
             return None
         return Frame.read(path)
@@ -486,6 +491,7 @@ class Watch:
 
     def wait(self, qmp: fbcon_screen.Qmp, what: str, check):
         """Poll `check` until it returns something truthy, or fail."""
+        self.timeline.enter(what)
         while time.monotonic() < self.deadline:
             if self.qemu.poll() is not None:
                 print(f"FAIL: QEMU exited ({self.qemu.returncode}) while waiting for {what}")
@@ -597,6 +603,7 @@ def _start(args: argparse.Namespace) -> Watch | None:
         "-qmp", f"unix:{args.qmp},server=on,wait=off",
         "-serial", f"file:{serial}",
     ]
+    start = time.monotonic()
     try:
         with (shots / "qemu.out").open("wb") as qemu_out:
             qemu = subprocess.Popen(
@@ -606,9 +613,10 @@ def _start(args: argparse.Namespace) -> Watch | None:
     except OSError as e:
         print(f"SETUP ERROR: QEMU could not be started: {e}", file=sys.stderr)
         return None
-    state = Watch(Path(args.qmp), serial, shots, time.monotonic() + args.timeout,
+    state = Watch(Path(args.qmp), serial, shots, start + args.timeout,
                   key_budget_ms(args.qemu, args.key_budget_ms))
     state.qemu = qemu
+    state.timeline = prism_session.Timeline(start)
     return state
 
 
@@ -702,8 +710,10 @@ def watch(args: argparse.Namespace) -> int:
         print(f"FAIL: QMP: {e}")
         return EXIT_FAIL
     finally:
+        state.timeline.enter("stop")
         qemu.kill()
         qemu.wait()
+        print(state.timeline.report(state.shots))
 
 
 def _live_args(p: argparse.ArgumentParser) -> None:

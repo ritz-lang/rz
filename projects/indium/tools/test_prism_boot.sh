@@ -99,16 +99,22 @@
 #        OVMF_CODE=F     OVMF firmware to use (default: search the usual paths)
 #        GOP_WIDTH=W GOP_HEIGHT=H  the VGA EDID mode (default 1600x900)
 #        PRISMD_BOOTS=N  boot `-- mode=prismd` N times, each checked (default 1)
-#        PRISMD_ONLY=1   run only the mode=prismd boots: the stress run
-#        M1_ONLY=1       run only the `-- mode=prism-v2` stage
-#        DOOM_ONLY=1     run only the DOOM boot
-#        HOME_PERSIST_ONLY=1  run only the /home-persistence boots (AGAST
-#                        #6083): a fresh disk, a write, a reboot of the
-#                        same disk, a read-back
-#        HOME_REBUILD_ONLY=1  run only tools/test_prism_home_rebuild.sh:
-#                        rebuilding prism-image must not touch PRISM_STORAGE
+#        PRISM_STAGES=S  run only these stages, in this order (default all):
+#                        session (no serial port), serial (COM1 on a file),
+#                        ps2, virtio-gpu, vkcube, doom, split (`-- mode=
+#                        prism-v2`), prismd (`-- mode=prismd`, the stress
+#                        run with PRISMD_BOOTS), home (a write and a
+#                        read-back across a reboot of one /home disk, AGAST
+#                        #6083) and home-rebuild (rebuilding prism-image
+#                        must not touch PRISM_STORAGE).
 #        PRISM_ACCEL=kvm boot on KVM, where a login key's budget is 50 ms
 #                        (default tcg, 250 ms)
+#
+# Each session boot prints a TIMELINE line, its slowest phases and the
+# screendumps' cost (the whole breakdown is timeline.txt among its frames);
+# each boot with a serial log prints a BOOT line, the firmware and loader's
+# seconds and then the kernel's, from the kernel's timestamps; and the run
+# ends with a TIME line, the seconds of each stage.
 #
 # Exit: 0 = the session passed; 1 = a phase failed, an unexpected exit, or
 #       a build failed; 3 = a required tool is missing: a SETUP ERROR, as
@@ -137,6 +143,20 @@ GOP_MIN_HEIGHT=900
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
+
+# Each stage boots its own machine and shares nothing with another but the
+# image and this run's ESP, so PRISM_STAGES can run any of them alone. The
+# gate runs every stage, in this order, one boot at a time: two TCG Prism
+# guests at once slow DOOM under its pace and login keys toward their budget.
+ALL_STAGES="session serial ps2 virtio-gpu vkcube doom split prismd home home-rebuild"
+stages="${PRISM_STAGES:-$ALL_STAGES}"
+for stage in $stages; do
+    case " $ALL_STAGES " in
+        *" $stage "*) ;;
+        *) echo "FAIL: PRISM_STAGES names an unknown stage '$stage' (stages: $ALL_STAGES)" >&2
+           exit 1 ;;
+    esac
+done
 
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
 . "$PROJECTS_DIR/harland/tools/qemu_epoll.sh"
@@ -359,6 +379,8 @@ boot() {
     [ "$scenario" = "ps2" ] && machine=("${qemu_ps2[@]}")
     [ "$scenario" = "virtio-gpu" ] && machine=("${qemu_vgpu[@]}")
     [ "$scenario" = "doom" ] && vk=(--doom)
+    # The M1.5 and prismd stages rewrite the ESP's cmdline.
+    printf '%s\n' "$PRISM_CMDLINE" > "$WORK/esp/harland/cmdline"
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
         --shots "$dir" --timeout "$TIMEOUT" ${vk[@]+"${vk[@]}"} -- \
         qemu-system-x86_64 -audio none ${accel[@]+"${accel[@]}"} "${machine[@]}" -serial "$serial" -display none
@@ -579,208 +601,219 @@ run_doom_boot() {
     return "$doom_rc"
 }
 
-if [ -n "${PRISMD_ONLY:-}" ]; then
-    run_prismd_boots
-    exit $?
-fi
-if [ -n "${M1_ONLY:-}" ]; then
-    run_split_stage
-    exit $?
-fi
-if [ -n "${DOOM_ONLY:-}" ]; then
-    run_doom_boot
-    exit $?
-fi
-if [ -n "${HOME_PERSIST_ONLY:-}" ]; then
-    run_home_persist_stage
-    exit $?
-fi
-if [ -n "${HOME_REBUILD_ONLY:-}" ]; then
-    run_home_rebuild_check
-    exit $?
-fi
+# The size check (AGAST #5459): a session boot's first frame is the GOP
+# mode, and one under 1400x900 is the firmware's default mode, not the one
+# this boot asked for. $1 names the boot, $2 is its output.
+frame_large_enough() {
+    local size w h
+    size="$(resolution "$2")"
+    w="${size%x*}"
+    h="${size#*x}"
+    if [ -z "$size" ] || [ "$w" -lt "$GOP_MIN_WIDTH" ] || [ "$h" -lt "$GOP_MIN_HEIGHT" ]; then
+        echo "FAIL: the $1 boot's frame is '${size}', under ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT}" >&2
+        return 1
+    fi
+}
 
-rc=0
-out_none="$(boot no-serial none)" || rc=1
-printf '%s\n' "$out_none"
-t_none="$(frame_time "$out_none")"
+# The firmware, loader and kernel's share of a boot, from the kernel's own
+# timestamps in its serial log.
+boot_times() {
+    printf '%s: ' "$1"
+    python3 "$SCRIPT_DIR/prism_session.py" boot-times "$2"
+}
 
-# Always the serial-file boot: COM1 is where a program init ran at boot would
-# write, so its transcript proves init runs none.
-out_file="$(boot serial "file:$WORK/serial.log")" || rc=1
-printf '%s\n' "$out_file"
-t_file="$(frame_time "$out_file")"
+# The session with no serial port: the login, the shell on its pty, the
+# tools, the WM chords and the logout, all read off the screen.
+stage_session() {
+    local rc=0 out marker
+    out="$(boot no-serial none)" || rc=1
+    printf '%s\n' "$out"
+    if [ "$rc" -eq 0 ]; then
+        for marker in "TILE one terminal tile inside the margin" \
+                      "ECHO before Enter" "MIDLINE insert at the caret" "CLEAR" \
+                      "TOOL /bin/deckard --help" "TOOL /bin/grab --help" "TOOL /bin/ssh-keygen -h" \
+                      "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen" \
+                      "${CHORD_MARKERS[@]}" \
+                      "KEYLAG login" "KEYLAG relogin" \
+                      "DENIED" "LOGOUT the login came back" "RELOGIN denied a wrong password" "RELOGIN terminal"; do
+            if ! printf '%s\n' "$out" | grep -qF "$marker"; then
+                echo "FAIL: the Prism terminal did not report '$marker' (AGAST #5474)" >&2
+                rc=1
+            fi
+        done
+        frame_large_enough "no serial" "$out" || rc=1
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "PASS: make prism boots the Indium session, no serial console"
+    echo "PASS: the splash is the Indium art with a translucent bar, the login one field under it"
+    echo "PASS: the terminal sits on the Indium wallpaper"
+    echo "PASS: each key of both wrong passwords reached the login field within the key budget"
+    echo "PASS: the shell echoed keys before Enter, the editor inserted at the caret, and clear left only a prompt"
+    echo "PASS: one Ctrl-C stopped a running ping and returned the prompt"
+    echo "PASS: Alt+Enter tiles terminals, Alt+Space cycles the layout, Alt+1..Alt+0 switch among ten desktops, exit retiles, and Alt+\` launches into a tile"
+    echo "PASS: deckard --help, grab --help and ssh-keygen -h ran from the shell"
+    echo "PASS: Indium renders at $(resolution "$out") (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
+    echo "Indium first frame, no serial: $(frame_time "$out")s"
+}
 
-# The shell on the pty must echo a key before Enter, the line editor must
-# insert at the caret, `clear` must leave only a prompt, and one Ctrl-C must
-# stop a running ping: prism_session.py reports each phase on its stdout.
-if [ "$rc" -eq 0 ]; then
-    for marker in "TILE one terminal tile inside the margin" \
-                  "ECHO before Enter" "MIDLINE insert at the caret" "CLEAR" \
-                  "TOOL /bin/deckard --help" "TOOL /bin/grab --help" "TOOL /bin/ssh-keygen -h" \
-                  "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen" \
-                  "${CHORD_MARKERS[@]}" \
-                  "KEYLAG login" "KEYLAG relogin" \
-                  "DENIED" "LOGOUT the login came back" "RELOGIN denied a wrong password" "RELOGIN terminal"; do
-        if ! printf '%s\n' "$out_none" | grep -qF "$marker"; then
-            echo "FAIL: the Prism terminal did not report '$marker' (AGAST #5474)" >&2
+# The same session with COM1 on a file: COM1 is where a program init ran at
+# boot would write, so its transcript proves init runs none, and it carries
+# what the session logs about the logout and the focus changes.
+stage_serial() {
+    local rc=0 out log="$WORK/serial.log" pids rims px screen_px
+    out="$(boot serial "file:$WORK/serial.log")" || rc=1
+    printf '%s\n' "$out"
+    boot_times serial "$log"
+    if [ "$rc" -eq 0 ]; then
+        # A logout returns to the login in the same session process: both
+        # logins announce the same pid on COM1, with the logout between them.
+        pids="$(login_pids "$log")"
+        if ! same_session_pid "$pids" || ! grep -aqF 'prism: logged out' "$log"; then
+            echo "FAIL: logout did not return to the login in the same session process (pids: ${pids:-none})" >&2
             rc=1
         fi
-    done
-fi
+        # Alt+Tab recolours the two panes' rims and nothing else: the
+        # session's two Alt+Tabs each log a rims-only frame, `prism: frame
+        # rims <n>px`, a sliver of the screen, never a whole repaint.
+        rims="$(grep -aoE 'prism: frame rims [0-9]+px' "$log" | grep -oE '[0-9]+')"
+        screen_px=$((GOP_WIDTH * GOP_HEIGHT))
+        if [ "$(printf '%s\n' "$rims" | grep -c .)" -lt 2 ]; then
+            echo "FAIL: two Alt+Tabs logged fewer than two rims-only frames (AGAST #5743)" >&2
+            rc=1
+        fi
+        for px in $rims; do
+            if [ "$px" -ge $((screen_px / 10)) ]; then
+                echo "FAIL: a focus change repainted ${px}px of ${screen_px}px, not the rims (AGAST #5743)" >&2
+                rc=1
+            fi
+        done
+        frame_large_enough "serial file" "$out" || rc=1
+    fi
+    # init starts the session and nothing else: no tool's version or usage
+    # line, and no line of init's about running one, is on COM1.
+    if [ ! -f "$log" ]; then
+        echo "FAIL: the serial-file boot wrote no serial log" >&2
+        rc=1
+    elif grep -aqE 'rz 0\.1\.0|[Uu]sage: (ssh|ssh-keygen|deckard|grab)\b|\[init_prism\] /bin/(rz|ssh|ssh-keygen|deckard|grab) ' "$log"; then
+        echo "FAIL: init ran a program besides the session at boot:" >&2
+        grep -aE 'rz 0\.1\.0|[Uu]sage: (ssh|ssh-keygen|deckard|grab)\b|\[init_prism\] /bin/(rz|ssh|ssh-keygen|deckard|grab) ' "$log" \
+            | sed 's/^/  serial: /' >&2
+        rc=1
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "PASS: a wrong password was denied, harland logged in, exit logged out, and the login came back in the same process (pid $(login_pids "$log" | head -1))"
+    echo "PASS: Alt+Tab repaints only the two rims"
+    echo "PASS: rz, ssh, ssh-keygen, deckard and grab are in the initramfs; init ran none at boot"
+    echo "Indium first frame, serial file: $(frame_time "$out")s"
+}
 
 # The PS/2 boot: the same session with no virtio keyboard. The login, the
 # shell and both chords are typed on the i8042 keyboard alone (AGAST #5653).
-out_ps2="$(boot ps2 none ps2)" || rc=1
-printf '%s\n' "$out_ps2"
-if [ "$rc" -eq 0 ]; then
-    for marker in "TILE one terminal tile inside the margin" \
-                  "KEYLAG login" "ECHO before Enter" "CLEAR" "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen" \
-                  "${CHORD_MARKERS[@]}"; do
-        if ! printf '%s\n' "$out_ps2" | grep -qF "$marker"; then
-            echo "FAIL: the PS/2-only boot did not report '$marker' (AGAST #5653)" >&2
-            rc=1
-        fi
-    done
-fi
+stage_ps2() {
+    local rc=0 out marker
+    out="$(boot ps2 none ps2)" || rc=1
+    printf '%s\n' "$out"
+    if [ "$rc" -eq 0 ]; then
+        for marker in "TILE one terminal tile inside the margin" \
+                      "KEYLAG login" "ECHO before Enter" "CLEAR" "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen" \
+                      "${CHORD_MARKERS[@]}"; do
+            if ! printf '%s\n' "$out" | grep -qF "$marker"; then
+                echo "FAIL: the PS/2-only boot did not report '$marker' (AGAST #5653)" >&2
+                rc=1
+            fi
+        done
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "PASS: over PS/2 alone, with no virtio keyboard, the login, the shell and Super+Space / Alt+Tab work"
+}
 
 # The virtio-gpu boot: the same session on a machine whose only display is
 # a virtio-gpu, read back from the device's scanout (AGAST #5821). The
 # kernel must have brought the device up at the requested mode and found
 # its host-visible memory, and the whole session (login, shell, chords,
 # tools, logout) must reach the screen through its transfers and flushes.
-vgpu_serial="$WORK/virtio-gpu-serial.log"
-out_vgpu="$(boot virtio-gpu "file:$vgpu_serial" virtio-gpu)" || rc=1
-printf '%s\n' "$out_vgpu"
-if [ "$rc" -eq 0 ]; then
-    for marker in "TILE one terminal tile inside the margin" \
-                  "KEYLAG login" "ECHO before Enter" "CLEAR"; do
-        if ! printf '%s\n' "$out_vgpu" | grep -qF "$marker"; then
-            echo "FAIL: the virtio-gpu boot did not report '$marker' (AGAST #5821)" >&2
+stage_virtio_gpu() {
+    local rc=0 out marker log="$WORK/virtio-gpu-serial.log"
+    out="$(boot virtio-gpu "file:$log" virtio-gpu)" || rc=1
+    printf '%s\n' "$out"
+    boot_times virtio-gpu "$log"
+    if [ "$rc" -eq 0 ]; then
+        for marker in "TILE one terminal tile inside the margin" \
+                      "KEYLAG login" "ECHO before Enter" "CLEAR"; do
+            if ! printf '%s\n' "$out" | grep -qF "$marker"; then
+                echo "FAIL: the virtio-gpu boot did not report '$marker' (AGAST #5821)" >&2
+                rc=1
+            fi
+        done
+        if [ "$(resolution "$out")" != "${VGPU_WIDTH}x${VGPU_HEIGHT}" ]; then
+            echo "FAIL: the virtio-gpu session's frame is $(resolution "$out"), not ${VGPU_WIDTH}x${VGPU_HEIGHT} (AGAST #5821)" >&2
             rc=1
         fi
-    done
-    if [ "$(resolution "$out_vgpu")" != "${VGPU_WIDTH}x${VGPU_HEIGHT}" ]; then
-        echo "FAIL: the virtio-gpu session's frame is $(resolution "$out_vgpu"), not ${VGPU_WIDTH}x${VGPU_HEIGHT} (AGAST #5821)" >&2
-        rc=1
+        if ! grep -aqF "[OK] VirtIO GPU" "$log" \
+                || ! grep -aqF "Scanout 0: ${VGPU_WIDTH}x${VGPU_HEIGHT}" "$log" \
+                || ! grep -aqE "Host-visible memory: 0x[0-9A-Fa-f]+, ${VGPU_HOSTMEM_MIB} MiB" "$log"; then
+            echo "FAIL: the kernel did not bring the virtio-gpu up at ${VGPU_WIDTH}x${VGPU_HEIGHT} (AGAST #5821):" >&2
+            grep -aE "VirtIO GPU|Scanout 0|Features:|Host-visible" "$log" | sed 's/^/  serial: /' >&2
+            rc=1
+        fi
     fi
-    if ! grep -aqF "[OK] VirtIO GPU" "$vgpu_serial" \
-            || ! grep -aqF "Scanout 0: ${VGPU_WIDTH}x${VGPU_HEIGHT}" "$vgpu_serial" \
-            || ! grep -aqE "Host-visible memory: 0x[0-9A-Fa-f]+, ${VGPU_HOSTMEM_MIB} MiB" "$vgpu_serial"; then
-        echo "FAIL: the kernel did not bring the virtio-gpu up at ${VGPU_WIDTH}x${VGPU_HEIGHT} (AGAST #5821):" >&2
-        grep -aE "VirtIO GPU|Scanout 0|Features:|Host-visible" "$vgpu_serial" | sed 's/^/  serial: /' >&2
-        rc=1
-    fi
-fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "PASS: on a virtio-gpu alone, the session reaches the screen at ${VGPU_WIDTH}x${VGPU_HEIGHT}"
+}
 
 # The guest-surface boot: `vkcube` splits the screen into the terminal and
 # the spinning cube, the resize key swaps the split and resizes the cube,
 # and the cube keeps turning. The screendump is read back through the same
 # QMP path, so this is a picture of the session, not a claim about it.
-out_vk="$(boot vkcube none vkcube)" || rc=1
-printf '%s\n' "$out_vk"
-if [ "$rc" -eq 0 ]; then
-    for marker in "VK SPLIT" "VK RESIZED" "VK SPIN turned"; do
-        if ! printf '%s\n' "$out_vk" | grep -qF "$marker"; then
-            echo "FAIL: the guest-surface boot did not report '$marker' (AGAST #5465)" >&2
-            rc=1
-        fi
-    done
-fi
-
-# A logout returns to the login in the same session process: both logins
-# announce the same pid on COM1, with the logout between them.
-if [ "$rc" -eq 0 ]; then
-    login_pids="$(login_pids "$WORK/serial.log")"
-    if ! same_session_pid "$login_pids" || ! grep -aqF 'prism: logged out' "$WORK/serial.log"; then
-        echo "FAIL: logout did not return to the login in the same session process (pids: ${login_pids:-none})" >&2
-        rc=1
+stage_vkcube() {
+    local rc=0 out marker
+    out="$(boot vkcube none vkcube)" || rc=1
+    printf '%s\n' "$out"
+    if [ "$rc" -eq 0 ]; then
+        for marker in "VK SPLIT" "VK RESIZED" "VK SPIN turned"; do
+            if ! printf '%s\n' "$out" | grep -qF "$marker"; then
+                echo "FAIL: the guest-surface boot did not report '$marker' (AGAST #5465)" >&2
+                rc=1
+            fi
+        done
     fi
-fi
-
-# Alt+Tab recolours the two panes' rims and nothing else: the
-# session's two Alt+Tabs each log a rims-only frame, `prism: frame rims
-# <n>px`, a sliver of the screen, never a whole repaint.
-if [ "$rc" -eq 0 ]; then
-    rims="$(grep -aoE 'prism: frame rims [0-9]+px' "$WORK/serial.log" | grep -oE '[0-9]+')"
-    screen_px=$((GOP_WIDTH * GOP_HEIGHT))
-    if [ "$(printf '%s\n' "$rims" | grep -c .)" -lt 2 ]; then
-        echo "FAIL: two Alt+Tabs logged fewer than two rims-only frames (AGAST #5743)" >&2
-        rc=1
-    fi
-    for px in $rims; do
-        if [ "$px" -ge $((screen_px / 10)) ]; then
-            echo "FAIL: a focus change repainted ${px}px of ${screen_px}px, not the rims (AGAST #5743)" >&2
-            rc=1
-        fi
-    done
-fi
-
-run_doom_boot || rc=1
-
-# init starts the session and nothing else: no tool's version or usage
-# line, and no line of init's about running one, is on COM1.
-if [ ! -f "$WORK/serial.log" ]; then
-    echo "FAIL: the serial-file boot wrote no serial log" >&2
-    rc=1
-elif grep -aqE 'rz 0\.1\.0|[Uu]sage: (ssh|ssh-keygen|deckard|grab)\b|\[init_prism\] /bin/(rz|ssh|ssh-keygen|deckard|grab) ' "$WORK/serial.log"; then
-    echo "FAIL: init ran a program besides the session at boot:" >&2
-    grep -aE 'rz 0\.1\.0|[Uu]sage: (ssh|ssh-keygen|deckard|grab)\b|\[init_prism\] /bin/(rz|ssh|ssh-keygen|deckard|grab) ' "$WORK/serial.log" \
-        | sed 's/^/  serial: /' >&2
-    rc=1
-fi
-
-run_split_stage || rc=1
-
-# The screendump's size is the GOP mode (AGAST #5459): a frame under
-# 1400x900 is the firmware's default mode, not the one this boot asked for.
-size_none="$(resolution "$out_none")"
-size_file="$(resolution "$out_file")"
-if [ "$rc" -eq 0 ]; then
-    for entry in "no serial:$size_none" "serial file:$size_file"; do
-        label="${entry%%:*}"
-        size="${entry#*:}"
-        w="${size%x*}"
-        h="${size#*x}"
-        if [ -z "$size" ] || [ "$w" -lt "$GOP_MIN_WIDTH" ] || [ "$h" -lt "$GOP_MIN_HEIGHT" ]; then
-            echo "FAIL: the ${label} boot's frame is '${size}', under ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT}" >&2
-            rc=1
-        fi
-    done
-fi
-
-# The display-server boot: one client creates a surface on a buffer prismd
-# grants, prismd composites it and logs a frame time, then both stop and the
-# machine powers off (AGAST #5555).
-run_prismd_boots || rc=1
-
-# The /home-persistence gate (AGAST #6083): a boot writes a token under
-# /home/harland on a fresh disk, a second boot of the same disk reads it
-# back.
-run_home_persist_stage || rc=1
-
-# The Makefile side of the same ticket: rebuilding prism-image must never
-# touch PRISM_STORAGE.
-run_home_rebuild_check || rc=1
-
-if [ "$rc" -eq 0 ]; then
-    echo "PASS: make prism boots the Indium session, no serial console"
-    echo "PASS: the splash is the Indium art with a translucent bar, the login one field under it"
-    echo "PASS: the terminal sits on the Indium wallpaper"
-    echo "PASS: each key of both wrong passwords reached the login field within the key budget"
-    echo "PASS: a wrong password was denied, harland logged in, exit logged out, and the login came back in the same process (pid $(login_pids "$WORK/serial.log" | head -1))"
-    echo "PASS: the shell echoed keys before Enter, the editor inserted at the caret, and clear left only a prompt"
-    echo "PASS: one Ctrl-C stopped a running ping and returned the prompt"
-    echo "PASS: over PS/2 alone, with no virtio keyboard, the login, the shell and Super+Space / Alt+Tab work"
-    echo "PASS: Alt+Tab repaints only the two rims"
-    echo "PASS: Alt+Enter tiles terminals, Alt+Space cycles the layout, Alt+1..Alt+0 switch among ten desktops, exit retiles, and Alt+\` launches into a tile"
+    [ "$rc" -eq 0 ] || return 1
     echo "PASS: vkcube splits the screen, resizes with the layout, and spins"
-    echo "PASS: rz, ssh, ssh-keygen, deckard and grab are in the initramfs; init ran none at boot"
-    echo "PASS: deckard --help, grab --help and ssh-keygen -h ran from the shell"
+}
+
+stage_doom() {
+    run_doom_boot || return 1
+    echo "PASS: doom runs from the terminal, walks at 35 tics a second, and Ctrl-C returns a clean prompt"
+}
+
+stage_split() {
+    run_split_stage || return 1
+    boot_times m1 "$WORK/m1-serial.log"
     echo "PASS: -- mode=prism-v2 runs the greeter then prismterm on prismd: tab, echo, clear and colour in the readback, exit back to the greeter under the same prismd, no v1 fallback"
-    echo "PASS: /home persists across a reboot of the same disk (AGAST #6083)"
+}
+
+stage_prismd() {
+    run_prismd_boots || return 1
+    boot_times prismd "$WORK/prismd/serial.log"
+}
+
+stage_home() {
+    run_home_persist_stage
+}
+
+stage_home_rebuild() {
+    run_home_rebuild_check || return 1
     echo "PASS: rebuilding prism-image left PRISM_STORAGE untouched (AGAST #6083)"
-    echo "PASS: Indium renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
-    echo "Indium first frame: no serial ${t_none}s; serial file ${t_file}s"
-fi
+}
+
+rc=0
+times=()
+for stage in $stages; do
+    began=$SECONDS
+    "stage_${stage//-/_}" || { rc=1; echo "FAIL: the $stage stage" >&2; }
+    times+=("$stage $((SECONDS - began))s")
+done
+# Where the step's time went, stage by stage, beside each boot's TIMELINE.
+echo "TIME $(IFS=,; echo "${times[*]}" | sed 's/,/, /g'); total ${SECONDS}s"
+[ "$rc" -eq 0 ] && echo "PASS: Prism stages: $stages"
 exit "$rc"

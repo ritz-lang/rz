@@ -53,6 +53,7 @@ Run with:
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -571,6 +572,10 @@ def test_the_first_terminal_is_a_tile_on_the_wallpaper_not_fullscreen():
     assert "art.wallpaper_shown(width, height, rgb)" in phase, phase
     assert 'tiles_problem(width, height, rgb, "columns", tiled_rects("columns", 1, width, height), 0)' in phase, phase
     assert 'print("TILE one terminal tile inside the margin")' in phase, phase
+    # It judges a settled frame, the same as the screendump before it: a
+    # screendump can catch a frame half painted or half flushed (AGAST #6106).
+    assert "and settled:" in phase, phase
+    assert "settled = rgb == last_rgb" in reader, reader
     text = BOOT_SCRIPT.read_text()
     assert '"TILE one terminal tile inside the margin"' in text, text
 
@@ -586,7 +591,8 @@ def test_prism_boot_script_boots_the_split_session_to_prismterm_on_prismd():
     stage = stage[:stage.index('return "$m1_rc"')]
     assert 'out_m1="$(boot_split)"' in stage, stage
     assert "SKIP:" not in text, "the split-session stage always runs"
-    assert "\nrun_split_stage || rc=1\n" in text, "the full gate runs the stage"
+    assert "split" in _all_stages(), "the full run and the gate run the stage"
+    assert "stage_split() {\n    run_split_stage || return 1\n" in text, text
     for phase in ('"SPLASH "', '"GREETER "', '"DENIED greeter"', '"TERM "', '"TAB "',
                   '"ECHO "', '"CLEAR "', '"COLOUR "', '"SECOND "', '"LOGOUT "',
                   '"DENIED logout"', '"SAMEPID "', '"RELOGIN "'):
@@ -677,22 +683,97 @@ def _indices(steps: list[dict], script: str) -> list[int]:
 
 def test_gate_boots_prism_after_the_os_build_before_the_upload():
     steps = _steps()
-    [prism] = _indices(steps, BOOT_SCRIPT_PATH)
+    prism = _indices(steps, BOOT_SCRIPT_PATH)
     os_build = _indices(steps, "projects/indium/tools/build_os.sh")
-    assert os_build and prism > max(os_build), "the boot must consume the built image"
+    assert prism and os_build and min(prism) > max(os_build), "the boots must consume the built image"
     uploads = [i for i, s in enumerate(steps) if "upload-artifact" in str(s.get("uses", ""))]
-    assert uploads and min(uploads) > prism, "the screenshot must be uploaded"
+    assert uploads and min(uploads) > max(prism), "the screenshots must be uploaded"
 
 
-def test_gate_prism_step_is_a_real_gate_with_a_timeout():
+@pytest.mark.integration
+def test_gate_prism_steps_are_real_gates_that_run_every_stage_once():
+    """Each Prism step is a real gate with a timeout. Together the steps run
+    every stage of test_prism_boot.sh exactly once (AGAST #6106), so no
+    assertion is dropped and no boot doubled, and a misspelt stage fails
+    before any image work rather than passing having run nothing."""
     steps = _steps()
-    [step] = [steps[i] for i in _indices(steps, BOOT_SCRIPT_PATH)]
-    assert "continue-on-error" not in step
-    assert "|| true" not in step["run"]
-    assert step.get("timeout-minutes")
-    assert "SKIP_BUILD=1" in step["run"], step["run"]
+    prism = [steps[i] for i in _indices(steps, BOOT_SCRIPT_PATH)]
+    for step in prism:
+        assert "continue-on-error" not in step
+        assert "|| true" not in step["run"]
+        assert step.get("timeout-minutes")
+        assert "SKIP_BUILD=1" in step["run"], step["run"]
     parsed = [s for s in ci_local.load_steps() if BOOT_SCRIPT_PATH in s.run]
-    assert len(parsed) == 1 and not parsed[0].is_setup
+    assert len(parsed) == len(prism) and not any(s.is_setup for s in parsed)
+    # The boot pool overlaps only `Boot ...` steps (AGAST #5063).
+    assert all(ci_local.is_boot_step(s.name) for s in parsed), [s.name for s in parsed]
+
+    ran = [stage for step in prism for stage in _step_stages(step["run"])]
+    assert sorted(ran) == sorted(_all_stages()), ran
+    text = BOOT_SCRIPT.read_text()
+    for stage in _all_stages():
+        assert f"stage_{stage.replace('-', '_')}() {{" in text, stage
+
+    r = subprocess.run(["bash", str(BOOT_SCRIPT)], capture_output=True, text=True, check=False,
+                       env={**os.environ, "PRISM_STAGES": "session sesion"}, timeout=60)
+    assert r.returncode == 1, (r.returncode, r.stdout, r.stderr)
+    assert "unknown stage 'sesion'" in r.stderr, r.stderr
+
+
+def _all_stages() -> list[str]:
+    """test_prism_boot.sh's stages, in the order a full run takes them."""
+    m = re.search(r'^ALL_STAGES="([^"]+)"$', BOOT_SCRIPT.read_text(), re.MULTILINE)
+    assert m, "test_prism_boot.sh names no ALL_STAGES"
+    return m.group(1).split()
+
+
+def _step_stages(run: str) -> list[str]:
+    """The stages a step's `run:` line asks test_prism_boot.sh for: every
+    stage when it names none."""
+    m = re.search(r'PRISM_STAGES=(?:"([^"]+)"|(\S+))', run)
+    return (m.group(1) or m.group(2)).split() if m else _all_stages()
+
+
+@pytest.mark.unit
+def test_prism_boot_script_reports_where_the_time_went(tmp_path, monkeypatch):
+    """AGAST #6106: each session boot prints its TIMELINE, each serial boot
+    its BOOT split from the kernel's timestamps, and the run a TIME line."""
+    text = BOOT_SCRIPT.read_text()
+    assert 'echo "TIME ' in text, text
+    for boot in ("serial", "virtio-gpu", "m1", "prismd"):
+        assert f"    boot_times {boot} " in text, boot
+    for tool in ("prism_session.py", "prism_m1.py"):
+        source = (INDIUM / "tools" / tool).read_text()
+        assert ".report(" in source and "Timeline(" in source, tool
+
+    # TIMELINE names the slowest phases and what the screendumps cost;
+    # timeline.txt keeps every phase in order.
+    ps = _prism_session()
+    now = [100.0]
+    monkeypatch.setattr(ps.time, "monotonic", lambda: now[0])
+    t = ps.Timeline(100.0)
+    for phase, secs in (("splash", 17.0), ("login", 2.0), ("login", 1.0), ("chords", 30.0)):
+        t.enter(phase)
+        with t.dump():
+            now[0] += 0.5
+        now[0] += secs - 0.5
+    t.enter("stop")
+    line = t.report(tmp_path)
+    assert line.startswith("TIMELINE 50.0s, slowest phases chords 30.0s, splash 17.0s, login 3.0s, stop 0.0s"), line
+    assert line.endswith("; 4 screendumps took 2.0s"), line
+    assert (tmp_path / "timeline.txt").read_text().split() == [
+        "17.00", "splash", "3.00", "login", "30.00", "chords", "0.00", "stop"]
+
+    # BOOT: the kernel's first timestamp is the firmware and the loader's
+    # time; its `Kernel initialized` stamp ends the kernel's.
+    log = ("harland loader: kernel.elf and initramfs read\n"
+           "[    5.406104] [tsc] 2794.701 MHz\n"
+           "[    7.130100]     Initializing Local APIC...\n"
+           "[    8.656545] Kernel initialized successfully.\n"
+           "prism: login up, pid 5\n")
+    first, kernel = ps.boot_times(log)
+    assert first == pytest.approx(5.406104) and kernel == pytest.approx(3.250441)
+    assert ps.boot_times("harland loader: no kernel yet\n") is None
 
 
 # --------------------------------------------------------------------------
@@ -1098,6 +1179,12 @@ def test_v1_login_times_each_key_of_both_wrong_passwords():
     for tag in ("login", "relogin"):
         call = f'type_timed(qmp, shots, art, face, WRONG, "{tag}", key_budget, deadline)'
         assert source.count(call) == 1, tag
+        # Each login's keys are timed after the same settle (AGAST #6106):
+        # the relogin's first key right after the logout is not the login's.
+        settle = source[:source.index(call)]
+        settle = settle[settle.rindex('if phase == "logout"' if tag == "relogin" else 'if phase == "login":'):]
+        assert "login_settle_at = time.monotonic() + LOGIN_SETTLE_S" in settle, tag
+        assert "time.monotonic() >= login_settle_at" in settle, tag
     assert "fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(WRONG))" not in source
     text = BOOT_SCRIPT.read_text()
     assert '"KEYLAG login" "KEYLAG relogin"' in text, text
@@ -1106,3 +1193,73 @@ def test_v1_login_times_each_key_of_both_wrong_passwords():
     m1 = (INDIUM / "tools" / "prism_m1.py").read_text()
     for name in ("def uses_kvm", "def key_budget_ms", "def key_tokens", "KEY_BUDGET_TCG_MS = "):
         assert name not in m1, f"prism_m1.py duplicates {name}"
+
+
+def _decode_by_pixel(width, height, rgb, face, origin, cols, rows):
+    """The session decoder as it reads one pixel at a time: the reference
+    the cached decoder must agree with."""
+    ps = _prism_session()
+    font_w, font_h, glyphs = face
+    area = font_w * font_h
+    ox, oy = origin
+    lines = []
+    for row in range(rows):
+        chars = []
+        for col in range(cols):
+            x0, y0 = ox + col * font_w, oy + row * font_h
+            samples = [ps.luma(rgb, width, x0 + gx, y0 + gy)
+                       if 0 <= x0 + gx < width and 0 <= y0 + gy < height else 0
+                       for gy in range(font_h) for gx in range(font_w)]
+            lo, hi = min(samples), max(samples)
+            mask = 0
+            if hi - lo > 6:
+                mid = (lo + hi) / 2
+                lit = sum(1 for s in samples if s > mid)
+                for p, s in enumerate(samples):
+                    if s > mid:
+                        mask |= 1 << p
+                if lit * 2 > area:
+                    mask ^= (1 << area) - 1
+            chars.append(glyphs.get(mask, "?"))
+        lines.append("".join(chars).rstrip())
+    return lines
+
+
+@pytest.mark.unit
+def test_decoder_cache_reads_what_the_pixels_say():
+    """AGAST #6106: the decoder reads each distinct cell once, keyed on its
+    pixels. A frame of real glyphs, reverse video, noise and repeats, read
+    twice (cold, then from the cache) and over the frame's edge, must read
+    exactly as the pixel-by-pixel decoder does."""
+    import random
+
+    ps = _prism_session()
+    _, faces = ps.load_faces()
+    font_w, font_h, glyphs = faces["SMALL"]
+    face = (font_w, font_h, glyphs)
+    masks = sorted(glyphs)[:40]
+    cols, rows = 9, 4
+    width, height = cols * font_w + 5, rows * font_h + 3
+    rng = random.Random(6106)
+    frame = bytearray(rng.randrange(256) for _ in range(width * height * 3))
+    for row in range(rows):
+        for col in range(cols):
+            kind = (row * cols + col) % 4
+            if kind == 3:
+                continue  # noise
+            mask = masks[(row * 7 + col) % len(masks)] if kind else masks[0]
+            for p in range(font_w * font_h):
+                ink = bool(mask >> p & 1) != (row == 2)  # row 2: reverse video
+                i = ((row * font_h + p // font_w) * width + col * font_w + p % font_w) * 3
+                frame[i:i + 3] = b"\xe0\xe0\xe0" if ink else b"\x10\x10\x10"
+    rgb = bytes(frame)
+    for origin in ((0, 0), (0, 0), (-3, -5), (width - 2 * font_w, height - font_h // 2)):
+        want = _decode_by_pixel(width, height, rgb, face, origin, cols, rows)
+        got = ps.decode(width, height, rgb, face, origin=origin, cols=cols, rows=rows)
+        assert got == want, origin
+    read = ps.decode(width, height, rgb, face, origin=(0, 0), cols=cols, rows=rows)
+    assert sum(ch not in " ?" for line in read for ch in line) >= cols, read
+    # Another face with the same metrics reads through its own glyphs.
+    other = (font_w, font_h, {m: "#" for m in glyphs})
+    assert ps.decode(width, height, rgb, other, origin=(0, 0), cols=cols, rows=rows) \
+        == _decode_by_pixel(width, height, rgb, other, (0, 0), cols, rows)
