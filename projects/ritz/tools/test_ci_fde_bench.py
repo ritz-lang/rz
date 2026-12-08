@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""The FDE crypt layer's performance floor must hold on a loaded runner.
+"""The FDE crypt layer's performance floor must hold on a loaded runner,
+and on whichever CPU the runner has.
 
 projects/harland/tools/check_fde_bench.py checks that the crypt layer moves
-at least 300 MB/s sequentially and adds at most 20 us to a 4 KiB random I/O.
+at least 300 MB/s sequentially and adds at most 20 us to a 4 KiB random I/O
+on the laptop CPU, translated to the host by a one-copy cpu_calibrate.py
+reading, less a tolerance for how loosely that reading tracks a cipher.
 Timed on the monotonic clock, it measured 380-396 MB/s alone and 189-276 MB/s
 next to a smoke run at load 40: every scheduler slice another process took
 in the middle of a 64 MiB call was counted against the cipher. It times the
@@ -15,9 +18,12 @@ These tests pin:
   * the wiring: the CI step runs the check, and the check asks `rz bench`
     for the CPU clock on both its runs;
   * the verdicts: a figure under the floor still fails, one over it passes,
-    and a bench that reports nothing is MISSING.
+    and a bench that reports nothing is MISSING;
+  * the host scale: calibrated on one copy, a slower runner's floor falls
+    and a faster one's rises, and the runners measured for #6100 pass.
 
-`rz bench` is stubbed, so no compiler or harland build is needed.
+`rz bench` and the calibration are stubbed, so no compiler or harland build
+is needed.
 
 Run with:
     python3 -m pytest projects/ritz/tools/test_ci_fde_bench.py -q
@@ -78,14 +84,36 @@ class _FakeRz:
                                  "stderr": ""})
 
 
+class _FakeCalibration:
+    """Stands in for cpu_calibrate.measure: records each call, returns cpu_s."""
+
+    def __init__(self, cpu_s: float):
+        self.cpu_s = cpu_s
+        self.calls = []
+
+    def __call__(self, jobs, rounds, scratch=None):
+        self.calls.append(jobs)
+        return {"cpu_s": self.cpu_s, "jobs": jobs, "rounds": rounds,
+                "samples": [self.cpu_s] * rounds}
+
+
 @pytest.fixture
 def fake_rz(monkeypatch):
-    def install(stdout: str) -> _FakeRz:
+    """Install a stub `rz bench` on a host as fast as the reference laptop;
+    `cpu_s=` sets the host's calibration reading instead."""
+    def install(stdout: str, cpu_s: float = check.REFERENCE_CPU_S) -> _FakeRz:
         fake = _FakeRz(stdout)
         monkeypatch.setattr(check.subprocess, "run", fake)
+        monkeypatch.setattr(check.cpu_calibrate, "measure",
+                            _FakeCalibration(cpu_s))
         monkeypatch.setattr("sys.argv", ["check_fde_bench.py"])
         return fake
     return install
+
+
+def _ns_for(mbps: float) -> int:
+    """The median ns/op of one 64 MiB sequential call at `mbps`."""
+    return round(check.SEQ_BYTES * 1000.0 / mbps)
 
 
 def test_ci_runs_the_check():
@@ -93,13 +121,17 @@ def test_ci_runs_the_check():
         WORKFLOW.read_text())
 
 
-def test_both_runs_time_on_the_cpu_clock(fake_rz):
+def test_both_runs_time_on_the_cpu_clock_against_one_copy(fake_rz):
     fake = fake_rz(_report(PASSING_SEQ_NS))
     assert check.main() == 0
     assert [argv[3] for argv in fake.argvs] == ["seq", "rand"]
     for argv in fake.argvs:
         assert argv[:3] == ["./rz", "bench", "harland"]
         assert argv[argv.index("--clock") + 1] == "cpu", argv
+    # The bench runs on one thread, so the calibration must too: four copies
+    # on a 2-core SMT runner measure hyperthread contention the bench never
+    # sees.
+    assert check.cpu_calibrate.measure.calls == [1]
 
 
 def test_a_figure_under_the_floor_still_fails(fake_rz, capsys):
@@ -113,3 +145,39 @@ def test_a_bench_that_reports_nothing_is_missing(fake_rz, capsys):
     fake_rz(_report(0))
     assert check.main() == 1
     assert "MISSING" in capsys.readouterr().out
+
+
+def test_the_measured_runners_pass(fake_rz, capsys):
+    # An EPYC 7763 runner: 274.8 MB/s at a one-copy calibration of 0.65
+    # CPU-s, against the laptop's 345 MB/s at 0.57.
+    fake_rz(_report(_ns_for(274.8)), cpu_s=0.65)
+    assert check.main() == 0
+    # An EPYC 9V45 runner: 485.7 MB/s at 0.34 CPU-s, the lowest MB/s x CPU-s
+    # of any host measured. Without the tolerance its floor would be 503.
+    # Given on the command line, the reading is not measured again.
+    fake = fake_rz(_report(_ns_for(485.7)), cpu_s=99.0)
+    check.sys.argv = ["check_fde_bench.py", "--cpu-s", "0.34"]
+    assert check.main() == 0
+    assert check.cpu_calibrate.measure.calls == []
+    assert len(fake.argvs) == 2
+    assert "FAIL" not in capsys.readouterr().out
+
+
+def test_a_faster_host_raises_both_budgets(fake_rz, capsys):
+    # The 7763's 274.8 MB/s on a host calibrated twice as fast is a slower
+    # crypt path, not a slower CPU.
+    fake_rz(_report(_ns_for(274.8)), cpu_s=0.325)
+    assert check.main() == 1
+    assert "FAIL" in capsys.readouterr().out
+    # 22 us added per random I/O: inside the laptop's budget translated to a
+    # host half as fast, outside it on a host twice as fast.
+    medians = {}
+    for op in ("read", "write"):
+        for s in check.SECTORS:
+            medians[f"fde/rand_{op}_{s}_plain"] = PLAIN_RAND_NS
+            medians[f"fde/rand_{op}_{s}_crypt"] = PLAIN_RAND_NS + 22_000
+            medians[f"fde/seq_{op}_{s}_crypt"] = PASSING_SEQ_NS
+    slow = check.HostScale.from_cpu_s(check.REFERENCE_CPU_S * 2)
+    fast = check.HostScale.from_cpu_s(check.REFERENCE_CPU_S / 2)
+    assert check.report(medians, slow) is True
+    assert check.report(medians, fast) is False

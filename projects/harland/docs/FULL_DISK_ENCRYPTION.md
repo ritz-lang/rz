@@ -293,7 +293,10 @@ context, with no allocation and a 16 KiB stack.
 - The Goliath 1 whole-image save re-encrypts the whole image on every
   sync. That is a cost of Goliath 1, not of encryption.
 - Bench it (`./rz bench cryptosec`), and put the numbers in CI so a slower
-  cipher path is caught. Measure both 512-byte and 4 KiB sectors. On the
+  cipher path is caught. Measure both 512-byte and 4 KiB sectors. A CI
+  runner is rarely the laptop, so `tools/check_fde_bench.py` translates
+  both targets to the runner's CPU by a one-copy calibration, less 20%
+  for how loosely that tracks a cipher. On the
   reference x86-64 host AES-256-XTS encrypts a 512-byte sector in about
   0.9 µs against ChaCha20's 2.1 µs (the bench reports both medians), which
   is the second reason it is the default where AES-NI exists.
