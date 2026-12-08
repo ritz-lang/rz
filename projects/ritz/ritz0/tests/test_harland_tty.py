@@ -553,6 +553,7 @@ def test_tty_syscalls_numbered_and_registered():
 
 FG = KERNEL_SRC / "tty" / "fg.ritz"
 PROC_TABLE = KERNEL_SRC / "proc" / "table.ritz"
+RUNCLOCK = KERNEL_SRC / "proc" / "runclock.ritz"
 ERRNO = KERNEL_SRC / "syscall" / "errno.ritz"
 
 FG_PROGRAM = """\
@@ -665,8 +666,8 @@ FG_CLAIMS = {1: "nothing running: no foreground", 2: "init alone: no foreground"
 @pytest.mark.integration
 def test_foreground_group(tmp_path):
     tree = tmp_path / "tree"
-    for src, rel in [(ERRNO, "syscall/errno.ritz"), (PROC_TABLE, "proc/table.ritz"),
-                     (LDISC, "tty/ldisc.ritz"), (FG, "tty/fg.ritz")]:
+    for src, rel in [(ERRNO, "syscall/errno.ritz"), (RUNCLOCK, "proc/runclock.ritz"),
+                     (PROC_TABLE, "proc/table.ritz"), (LDISC, "tty/ldisc.ritz"), (FG, "tty/fg.ritz")]:
         (tree / rel).parent.mkdir(parents=True, exist_ok=True)
         (tree / rel).write_text(src.read_text())
     (tmp_path / "t.ritz").write_text(FG_PROGRAM + CPU_HOOKS)
@@ -674,6 +675,7 @@ def test_foreground_group(tmp_path):
     objs = []
     for src, name, extra in [(tmp_path / "t.ritz", "t", ()),
                              (tree / "syscall/errno.ritz", "errno", ("--no-runtime",)),
+                             (tree / "proc/runclock.ritz", "runclock", ("--no-runtime",)),
                              (tree / "proc/table.ritz", "table", ("--no-runtime",)),
                              (tree / "tty/ldisc.ritz", "ldisc", ("--no-runtime",)),
                              (tree / "tty/fg.ritz", "fg", ("--no-runtime",))]:
@@ -909,7 +911,8 @@ RESTORE_CLAIMS = {1: "a write saves the value it replaced",
 
 @pytest.mark.integration
 def test_console_restored_when_its_setter_dies(tmp_path):
-    files = [(ERRNO, "syscall/errno.ritz"), (PROC_TABLE, "proc/table.ritz"), (LDISC, "tty/ldisc.ritz"),
+    files = [(ERRNO, "syscall/errno.ritz"), (RUNCLOCK, "proc/runclock.ritz"),
+             (PROC_TABLE, "proc/table.ritz"), (LDISC, "tty/ldisc.ritz"),
              (FG, "tty/fg.ritz"), (RESTORE, "tty/restore.ritz")]
     tree = tmp_path / "tree"
     for src, rel in files:

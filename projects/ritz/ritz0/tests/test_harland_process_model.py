@@ -19,7 +19,8 @@ task was ever created, the timer IRQ only EOIs, SYS_YIELD returns 0) is
 deleted rather than wired: preemption needs the calibrated timer of #1883 /
 #1852 and a scheduler of user processes, not kernel threads.
 
-proc/table.ritz is pure Ritz (only syscall/errno.ritz), so the behaviour test
+proc/table.ritz is pure Ritz (only syscall/errno.ritz and proc/runclock.ritz),
+so the behaviour test
 compiles it into a host program and walks init -> rzsh -> script -> command.
 The boot-level check is init's "nested spawn" Tier-1 test (indium/user/
 init.ritz), run by projects/harland/tools/test_tier1_boot.sh.
@@ -62,7 +63,7 @@ HARLAND = PROJECTS / "harland"
 KERNEL_SRC = HARLAND / "kernel" / "src"
 INIT = PROJECTS / "indium" / "user" / "init.ritz"
 
-MODULES = ["syscall/errno.ritz", "proc/table.ritz"]
+MODULES = ["syscall/errno.ritz", "proc/runclock.ritz", "proc/table.ritz"]
 
 
 def _compile(tmp_path, path, name, extra=()):
