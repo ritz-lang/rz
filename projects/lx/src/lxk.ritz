@@ -1,24 +1,46 @@
-# lxk: long mode, a static Linux image, ring 3, write and exit_group.
+# lxk: long mode, a static Linux image, ring 3, and the file/memory calls.
 #
 # The stub enters at lxk_entry. A Linux `syscall` lands at syscall_entry
 # without leaving the guest; vmmcall is the hypercall. The save-area and
 # stack immediates in those two blocks are layout.SAVE_GPA and
-# layout.KSTACK_RSP - 8.
+# layout.KSTACK_RSP - 8. brk and anonymous mmap stay in the guest page
+# tables. A file call is a hypercall on a host descriptor.
 
+import ritzlib.harland.abi { FileKind }
+import ritzlib.harland.stat { Stat }
 import ritzlib.option { Option }
-import ritzlib.span { Span }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.strview { StrView }
 
+import lib.args { read_arg, read_arg_count }
+import lib.fd { ClosePlan, FdKind, FdTable }
 import lib.layout {
-    ARCH_GET_FS, ARCH_SET_FS, EBADF, EFAULT, EINVAL, ELF_FILE_MAX, ENOSYS,
-    LINUX_ARCH_PRCTL, LINUX_EXIT, LINUX_EXIT_GROUP, LINUX_SET_TID, LINUX_WRITE,
-    LOG_GPA, MAIL_GPA, MAIL_LEN, MSR_FS_BASE, MSR_LSTAR, MSR_SFMASK, MSR_STAR,
-    NATIVE_EXIT, NATIVE_WRITE, PAGE, PT_GPA, PT_PAGES, SAVE_GPA, SAVE_NR,
-    SAVE_RDI, SAVE_RDX, SAVE_RSI, SFMASK, STACK_HI, STACK_LO, STAR, USER_HI,
-    USER_LO,
+    ANON_LO, ARCH_GET_FS, ARCH_SET_FS, ARG_BYTES, ARG_GPA, AT_EMPTY_PATH,
+    AT_FDCWD, EBADF, EFAULT, EINVAL, EISDIR, ELF_FILE_MAX, EMFILE,
+    ENAMETOOLONG, ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTDIR, ENOTTY, EXIT_GPA,
+    EXIT_MAGIC, F_GETFD, F_GETFL, F_SETFD, LINUX_ARCH_PRCTL, LINUX_BRK,
+    LINUX_CLOSE, LINUX_EXIT, LINUX_EXIT_GROUP, LINUX_FCNTL, LINUX_FSTAT,
+    LINUX_GETDENTS, LINUX_GETEGID, LINUX_GETEUID, LINUX_GETGID, LINUX_GETPID,
+    LINUX_GETPPID, LINUX_GETUID, LINUX_IOCTL, LINUX_LSTAT, LINUX_MMAP,
+    LINUX_MPROTECT, LINUX_MUNMAP, LINUX_NEWFSTATAT, LINUX_OPEN, LINUX_OPENAT,
+    LINUX_READ, LINUX_RT_SIGACTION, LINUX_RT_SIGPROCMASK, LINUX_SET_TID,
+    LINUX_STAT, LINUX_UNAME, LINUX_WRITE, LINUX_WRITEV, LOG_GPA, MAIL_GPA,
+    MAIL_LEN, MAP_ANONYMOUS, MAP_FIXED, MSR_FS_BASE, MSR_LSTAR, MSR_SFMASK,
+    MSR_STAR, NATIVE_CLOSE, NATIVE_EXIT, NATIVE_FSTAT, NATIVE_GETDENTS,
+    NATIVE_OPEN, NATIVE_READ, NATIVE_STAT, NATIVE_WRITE, PAGE, PT_GPA,
+    PT_PAGES, SAVE_GPA, SAVE_NR, SAVE_R10, SAVE_R8, SAVE_R9, SAVE_RDI,
+    SAVE_RDX, SAVE_RSI, SFMASK, STACK_HI, STACK_LO, STAR, TIOCGWINSZ, U64_MAX,
+    USER_HI, USER_LO,
+}
+import lib.linux {
+    LINUX_STAT_BYTES, PROC_ROOT, PROC_SELF, UNAME_BYTES, ProcHit, StatClass,
+    bytes_view, join_path, proc_dirents, proc_file, proc_lookup,
+    write_linux_stat, write_uname,
 }
 import lib.load { plan_image, Image }
 import lib.pt { tables_at, Tables }
-import lib.stack { write_linux_stack }
+import lib.space { AnonPlace, anon_bytes, AnonSpace, GuestBreak }
+import lib.stack { write_linux_argv, write_linux_stack }
 import lib.stub { mail_read }
 
 extern var __bss_start: u8
@@ -26,6 +48,17 @@ extern var __bss_end: u8
 
 var g_tables: Tables
 var g_handler: u64
+var g_fds: FdTable
+var g_break: GuestBreak
+var g_anon: AnonSpace
+var g_stat: Stat
+var g_path: [128]u8
+var g_argc: i64
+
+const FD_SLOTS: u64 = 16
+const IOV_CAP: u64 = 16
+const SIGSET_BYTES: u64 = 8
+const OLD_ACTION: i64 = 32
 
 fn clear_bss()
     let bss_start: u64 = @__bss_start as u64
@@ -116,6 +149,111 @@ fn put_byte(addr: u64, b: u8)
     let p: *u8 = addr as *u8
     *p = b
 
+fn load_byte(addr: u64) -> u8
+    let p: *u8 = addr as *u8
+    *p
+
+# A guest descriptor in range, or -1.
+fn fd_slot(fd: u64) -> i64
+    if fd >= FD_SLOTS
+        return -1
+    fd as i64
+
+fn fits_i64(v: u64) -> Option<i64>
+    if v > 9223372036854775807
+        return None
+    Some(v as i64)
+
+fn as_count(n: u64) -> i64
+    if n > 2147483647
+        return 2147483647
+    n as i64
+
+fn u64_at(buf: [u8], at: i64) -> u64
+    var v: u64 = 0
+    var i: i64 = 0
+    while i < 8
+        v = v | ((buf[at + i] as u64) << ((i as u64) * 8))
+        i += 1
+    v
+
+fn u16_at(buf: [u8], at: i64) -> i64
+    (buf[at] as i64) | ((buf[at + 1] as i64) << 8)
+
+# Copy `n` user bytes at `va` into `dest`. 0, or an errno.
+fn copy_from_user(va: u64, dest: [u8], n: i64) -> i64
+    if n < 0 or n > dest.len
+        return EFAULT
+    var done: i64 = 0
+    while done < n
+        let off: u64 = done as u64
+        if off > U64_MAX - va
+            return EFAULT
+        let va_now: u64 = va + off
+        let left: u64 = (n - done) as u64
+        let chunk: u64 = cap_len(va_now, left)
+        if chunk == 0 or chunk > left
+            return EFAULT
+        match g_tables.translate_user(va_now, chunk)
+            None => return EFAULT
+            Some(gpa) =>
+                var i: u64 = 0
+                while i < chunk
+                    let at: i64 = done + (i as i64)
+                    if at < 0 or at >= dest.len
+                        return EFAULT
+                    dest[at] = load_byte(gpa + i)
+                    i += 1
+                done += chunk as i64
+    0
+
+# Copy `n` bytes of `src` at `off` to user `va`. 0, or an errno.
+fn copy_to_user_at(va: u64, src: [u8], off: i64, n: i64) -> i64
+    if va == 0 or n < 0 or off < 0 or off > src.len or n > src.len - off
+        return EFAULT
+    var done: i64 = 0
+    while done < n
+        let step: u64 = done as u64
+        if step > U64_MAX - va
+            return EFAULT
+        let va_now: u64 = va + step
+        let left: u64 = (n - done) as u64
+        let chunk: u64 = cap_len(va_now, left)
+        if chunk == 0 or chunk > left
+            return EFAULT
+        match g_tables.translate_user(va_now, chunk)
+            None => return EFAULT
+            Some(gpa) =>
+                var i: u64 = 0
+                while i < chunk
+                    let at: i64 = off + done + (i as i64)
+                    if at < 0 or at >= src.len
+                        return EFAULT
+                    put_byte(gpa + i, src[at])
+                    i += 1
+                done += chunk as i64
+    0
+
+# Bytes before the NUL. The NUL is not stored. ENAMETOOLONG when it does
+# not fit. EFAULT when a byte is not in the user mapping.
+fn copy_user_cstr(va: u64, dest: [u8]) -> i64
+    if va == 0
+        return EFAULT
+    var i: i64 = 0
+    while i < dest.len
+        let off: u64 = i as u64
+        if off > U64_MAX - va
+            return EFAULT
+        match g_tables.translate_user(va + off, 1)
+            None => return EFAULT
+            Some(gpa) =>
+                let b: u8 = load_byte(gpa)
+                if b == 0
+                    return i
+                dest[i] = b
+                i += 1
+    ENAMETOOLONG
+
 fn store_u64(addr: u64, value: u64)
     var n: u64 = value
     var i: u64 = 0
@@ -162,14 +300,394 @@ fn log_enosys(nr: u64) -> i64
     hypercall(NATIVE_WRITE, 2, LOG_GPA as i64, 8 + nd, 0)
 
 fn linux_write(fd: u64, va: u64, count: u64) -> i64
-    if (fd != 1) and (fd != 2)
+    let host: i64 = g_fds.host_of(fd_slot(fd))
+    if host < 0
         return EBADF
     if count == 0
         return 0
     let n: u64 = cap_len(va, count)
     match g_tables.translate_user(va, n)
-        Some(gpa) => hypercall(NATIVE_WRITE, fd as i64, gpa as i64, n as i64, 0)
+        Some(gpa) => hypercall(NATIVE_WRITE, host, gpa as i64, n as i64, 0)
         None => EFAULT
+
+fn linux_read_host(fd: i64, va: u64, count: u64) -> i64
+    let host: i64 = g_fds.host_of(fd)
+    if host < 0
+        return EBADF
+    if count == 0
+        return 0
+    let n: u64 = cap_len(va, count)
+    match g_tables.translate_user(va, n)
+        Some(gpa) => hypercall(NATIVE_READ, host, gpa as i64, n as i64, 0)
+        None => EFAULT
+
+fn linux_read_proc(fd: i64, va: u64, count: u64) -> i64
+    if count == 0
+        return 0
+    var raw: [128]u8 = [0; 128]
+    let total: i64 = match proc_file(g_fds.proc_of(fd), @raw)
+        Ok(n) => n
+        Err(_) => return EFAULT
+    let pos: i64 = g_fds.pos_of(fd)
+    if pos >= total
+        return 0
+    var want: i64 = as_count(count)
+    if want > total - pos
+        want = total - pos
+    let copied: i64 = copy_to_user_at(va, @raw, pos, want)
+    if copied < 0
+        return copied
+    g_fds.set_pos(fd, pos + want)
+    want
+
+fn linux_read(fd: u64, va: u64, count: u64) -> i64
+    let slot: i64 = fd_slot(fd)
+    match g_fds.kind_of(slot)
+        FdKind.Empty => EBADF
+        FdKind.ProcDir => EISDIR
+        FdKind.ProcFile => linux_read_proc(slot, va, count)
+        FdKind.Stdio | FdKind.Host => linux_read_host(slot, va, count)
+
+fn class_of(kind: FileKind) -> StatClass
+    match kind
+        FileKind.File => StatClass.File
+        FileKind.Dir => StatClass.Dir
+        FileKind.Console | FileKind.Pty => StatClass.Chr
+        FileKind.Pipe => StatClass.Fifo
+        FileKind.None => StatClass.Empty
+
+fn stat_to_user(statbuf: u64) -> i64
+    let kind: FileKind = g_stat.kind
+    let size: u64 = g_stat.size
+    let ino: u64 = g_stat.ino
+    let sec: i64 = g_stat.modified.tv_sec
+    let nsec: i64 = g_stat.modified.tv_nsec
+    var raw: [144]u8 = [0; 144]
+    if not write_linux_stat(@raw, class_of(kind), ino, size, sec, nsec)
+        return EFAULT
+    copy_to_user_at(statbuf, @raw, 0, LINUX_STAT_BYTES)
+
+fn synth_stat(id: i64, statbuf: u64) -> i64
+    let dir: bool = id == PROC_ROOT or id == PROC_SELF
+    let class: StatClass = if dir then StatClass.Dir else StatClass.File
+    var body: [128]u8 = [0; 128]
+    var size: u64 = 0
+    if not dir
+        match proc_file(id, @body)
+            Ok(n) => size = n as u64
+            Err(_) => return EFAULT
+    var raw: [144]u8 = [0; 144]
+    let ino: u64 = (id + 1) as u64
+    if not write_linux_stat(@raw, class, ino, size, 0, 0)
+        return EFAULT
+    copy_to_user_at(statbuf, @raw, 0, LINUX_STAT_BYTES)
+
+fn host_stat(n: i64, statbuf: u64) -> i64
+    let got: i64 = hypercall(NATIVE_STAT, @g_path[0] as i64, n, @g_stat as i64, 0)
+    if got < 0
+        return got
+    stat_to_user(statbuf)
+
+fn host_fstat(host: i64, statbuf: u64) -> i64
+    let got: i64 = hypercall(NATIVE_FSTAT, host, @g_stat as i64, 0, 0)
+    if got < 0
+        return got
+    stat_to_user(statbuf)
+
+fn fstat_fd(fd: u64, statbuf: u64) -> i64
+    let slot: i64 = fd_slot(fd)
+    match g_fds.kind_of(slot)
+        FdKind.Empty => EBADF
+        FdKind.ProcFile | FdKind.ProcDir => synth_stat(g_fds.proc_of(slot), statbuf)
+        FdKind.Stdio | FdKind.Host => host_fstat(g_fds.host_of(slot), statbuf)
+
+fn stat_copied(n: i64, statbuf: u64) -> i64
+    match proc_lookup(bytes_view(@g_path, n))
+        ProcHit.Missing => ENOENT
+        ProcHit.NotProc => host_stat(n, statbuf)
+        ProcHit.File(id) => synth_stat(id, statbuf)
+        ProcHit.Dir(id) => synth_stat(id, statbuf)
+
+fn stat_user(va: u64, statbuf: u64) -> i64
+    let n: i64 = copy_user_cstr(va, @g_path)
+    if n < 0
+        return n
+    if n == 0
+        return ENOENT
+    stat_copied(n, statbuf)
+
+# The path of an openat or newfstatat, copied into g_path. A negative
+# result is an errno. Zero is an empty path.
+fn resolve_user(dirfd: u64, va: u64) -> i64
+    var local: [128]u8 = [0; 128]
+    let n: i64 = copy_user_cstr(va, @local)
+    if n < 0
+        return n
+    let at_cwd: bool = (dirfd as i64) == AT_FDCWD
+    if n == 0 or at_cwd or (n > 0 and local[0] == '/')
+        var i: i64 = 0
+        while i < n
+            g_path[i] = local[i]
+            i += 1
+        return n
+    let slot: i64 = fd_slot(dirfd)
+    match g_fds.kind_of(slot)
+        FdKind.Empty => EBADF
+        FdKind.ProcFile | FdKind.Stdio => ENOTDIR
+        FdKind.ProcDir | FdKind.Host =>
+            var dirbuf: [128]u8 = [0; 128]
+            let dn: i64 = match g_fds.copy_path(slot, @dirbuf)
+                Ok(k) => k
+                Err(_) => return EFAULT
+            match join_path(bytes_view(@dirbuf, dn), bytes_view(@local, n), @g_path)
+                Ok(k) => k
+                Err(_) => ENAMETOOLONG
+
+fn install_named(id: i64, dir: bool, n: i64) -> i64
+    match g_fds.install_proc(id, dir, bytes_view(@g_path, n))
+        Ok(fd) => fd
+        Err(_) => EMFILE
+
+fn host_open(n: i64, flags: u64, mode: u64) -> i64
+    let flag_n: i64 = match fits_i64(flags)
+        Some(v) => v
+        None => return EINVAL
+    let mode_n: i64 = match fits_i64(mode)
+        Some(v) => v
+        None => return EINVAL
+    let got: i64 = hypercall(NATIVE_OPEN, @g_path[0] as i64, n, flag_n, mode_n)
+    if got < 0
+        return got
+    match g_fds.install_host(got, bytes_view(@g_path, n))
+        Ok(fd) => fd
+        Err(_) =>
+            let closed: i64 = hypercall(NATIVE_CLOSE, got, 0, 0, 0)
+            if closed < 0
+                return closed
+            EMFILE
+
+fn open_copied(n: i64, flags: u64, mode: u64) -> i64
+    if n <= 0
+        return ENOENT
+    match proc_lookup(bytes_view(@g_path, n))
+        ProcHit.Missing => ENOENT
+        ProcHit.NotProc => host_open(n, flags, mode)
+        ProcHit.File(id) => install_named(id, false, n)
+        ProcHit.Dir(id) => install_named(id, true, n)
+
+fn open_user(va: u64, flags: u64, mode: u64) -> i64
+    let n: i64 = copy_user_cstr(va, @g_path)
+    if n < 0
+        return n
+    open_copied(n, flags, mode)
+
+fn open_at(dirfd: u64, va: u64, flags: u64, mode: u64) -> i64
+    let n: i64 = resolve_user(dirfd, va)
+    if n < 0
+        return n
+    open_copied(n, flags, mode)
+
+fn stat_at(dirfd: u64, va: u64, statbuf: u64, flags: u64) -> i64
+    let n: i64 = resolve_user(dirfd, va)
+    if n < 0
+        return n
+    if n == 0
+        if (flags & AT_EMPTY_PATH) != 0
+            return fstat_fd(dirfd, statbuf)
+        return ENOENT
+    stat_copied(n, statbuf)
+
+fn linux_close(fd: u64) -> i64
+    match g_fds.close(fd_slot(fd))
+        Ok(plan) =>
+            match plan
+                ClosePlan.Local => 0
+                ClosePlan.Host(host) => hypercall(NATIVE_CLOSE, host, 0, 0, 0)
+        Err(_) => EBADF
+
+fn dents_proc(fd: i64, va: u64, count: u64) -> i64
+    if count == 0
+        return 0
+    var raw: [256]u8 = [0; 256]
+    let total: i64 = match proc_dirents(g_fds.proc_of(fd), @raw)
+        Ok(n) => n
+        Err(_) => return EINVAL
+    let pos: i64 = g_fds.pos_of(fd)
+    if pos < 0 or pos >= total
+        return 0
+    let want: i64 = as_count(count)
+    var at: i64 = pos
+    var outn: i64 = 0
+    if total < 18
+        return EINVAL
+    while at < total
+        if at > total - 18
+            return EINVAL
+        let reclen: i64 = u16_at(@raw, at + 16)
+        if reclen < 24 or reclen > total - at
+            return EINVAL
+        if reclen > want - outn
+            if outn == 0
+                return EINVAL
+            break
+        at += reclen
+        outn += reclen
+    let copied: i64 = copy_to_user_at(va, @raw, pos, outn)
+    if copied < 0
+        return copied
+    g_fds.set_pos(fd, pos + outn)
+    outn
+
+fn dents_host(fd: i64, va: u64, count: u64) -> i64
+    let host: i64 = g_fds.host_of(fd)
+    if host < 0
+        return EBADF
+    if count == 0
+        return 0
+    let n: u64 = cap_len(va, count)
+    match g_tables.translate_user(va, n)
+        Some(gpa) => hypercall(NATIVE_GETDENTS, host, gpa as i64, n as i64, 0)
+        None => EFAULT
+
+fn linux_getdents(fd: u64, va: u64, count: u64) -> i64
+    let slot: i64 = fd_slot(fd)
+    match g_fds.kind_of(slot)
+        FdKind.Empty => EBADF
+        FdKind.ProcFile | FdKind.Stdio => ENOTDIR
+        FdKind.ProcDir => dents_proc(slot, va, count)
+        FdKind.Host => dents_host(slot, va, count)
+
+fn linux_brk(request: u64) -> i64
+    let old: u64 = g_break.current
+    let new_brk: u64 = g_break.set(request)
+    if new_brk > old
+        match g_tables.map_span(old, new_brk - old, true)
+            Ok(_) => pass
+            Err(_) =>
+                g_break.rewind(old)
+                return old as i64
+    new_brk as i64
+
+fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64
+    let _prot: u64 = prot
+    let _fd: u64 = fd
+    let _off: u64 = off
+    if _prot == U64_MAX and _fd == U64_MAX and _off == U64_MAX and len == 0
+        return EINVAL
+    if (flags & MAP_ANONYMOUS) == 0
+        return ENODEV
+    let bytes: u64 = match anon_bytes(len)
+        Some(n) => n
+        None => return EINVAL
+    let fixed: bool = (flags & MAP_FIXED) != 0
+    match g_anon.place(addr, len, fixed, g_break.floor, g_break.current)
+        Err(_) =>
+            if fixed
+                return EINVAL
+            ENOMEM
+        Ok(spot) =>
+            match spot
+                AnonPlace.Kept(got) => got as i64
+                AnonPlace.Fresh(got) =>
+                    match g_tables.map_span(got, bytes, true)
+                        Ok(_) => got as i64
+                        Err(_) =>
+                            match g_anon.release(got, bytes)
+                                Ok(_) => pass
+                                Err(_) => pass
+                            ENOMEM
+
+fn linux_munmap(addr: u64, len: u64) -> i64
+    match g_anon.release(addr, len)
+        Ok(_) => 0
+        Err(_) => EINVAL
+
+fn linux_mprotect(addr: u64, len: u64, prot: u64) -> i64
+    let _prot: u64 = prot
+    if _prot == U64_MAX and len == 0
+        return 0
+    if len == 0
+        return 0
+    if addr >= USER_LO and addr < g_break.current and len <= g_break.current - addr
+        return 0
+    if addr >= STACK_LO and addr < STACK_HI and len <= STACK_HI - addr
+        return 0
+    if g_anon.contains(addr, len)
+        return 0
+    EINVAL
+
+fn linux_uname(va: u64) -> i64
+    var raw: [390]u8 = [0; 390]
+    if not write_uname(@raw)
+        return EFAULT
+    copy_to_user_at(va, @raw, 0, UNAME_BYTES)
+
+fn linux_ioctl(fd: u64, request: u64) -> i64
+    match g_fds.kind_of(fd_slot(fd))
+        FdKind.Empty => EBADF
+        FdKind.ProcFile | FdKind.ProcDir | FdKind.Stdio | FdKind.Host =>
+            if request == TIOCGWINSZ
+                return ENOTTY
+            EINVAL
+
+fn linux_fcntl(fd: u64, cmd: u64) -> i64
+    match g_fds.kind_of(fd_slot(fd))
+        FdKind.Empty => EBADF
+        FdKind.ProcFile | FdKind.ProcDir | FdKind.Stdio | FdKind.Host =>
+            if cmd == F_GETFD or cmd == F_SETFD or cmd == F_GETFL
+                return 0
+            EINVAL
+
+fn zero_user(va: u64, n: i64) -> i64
+    if va == 0
+        return 0
+    var raw: [32]u8 = [0; 32]
+    if n < 0 or n > raw.len
+        return EINVAL
+    copy_to_user_at(va, @raw, 0, n)
+
+fn linux_sigaction(old: u64, setsize: u64) -> i64
+    if setsize != SIGSET_BYTES
+        return EINVAL
+    zero_user(old, OLD_ACTION)
+
+fn linux_sigmask(old: u64, setsize: u64) -> i64
+    if setsize != SIGSET_BYTES
+        return EINVAL
+    zero_user(old, SIGSET_BYTES as i64)
+
+fn linux_writev(fd: u64, iov: u64, count: u64) -> i64
+    var nvec: u64 = count
+    if nvec > IOV_CAP
+        nvec = IOV_CAP
+    var total: i64 = 0
+    var i: u64 = 0
+    while i < nvec
+        if i > (U64_MAX / 16)
+            return EFAULT
+        var ent: [16]u8 = [0; 16]
+        let got: i64 = copy_from_user(iov + (i * 16), @ent, 16)
+        if got < 0
+            if total > 0
+                return total
+            return got
+        let wrote: i64 = linux_write(fd, u64_at(@ent, 0), u64_at(@ent, 8))
+        if wrote < 0
+            if total > 0
+                return total
+            return wrote
+        total += wrote
+        if (wrote as u64) < u64_at(@ent, 8)
+            return total
+        i += 1
+    total
+
+fn linux_exit(code: u64) -> i64
+    if g_argc == 0
+        return hypercall(NATIVE_EXIT, code as i64, 0, 0, 0)
+    store_u64(EXIT_GPA, EXIT_MAGIC)
+    store_u64(EXIT_GPA + 8, code)
+    stop()
 
 fn linux_arch(code: u64, addr: u64) -> i64
     if code == ARCH_SET_FS
@@ -185,15 +703,57 @@ fn linux_arch(code: u64, addr: u64) -> i64
     else
         EINVAL
 
-fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64) -> i64
+fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64
+    if nr == LINUX_READ
+        return linux_read(a1, a2, a3)
     if nr == LINUX_WRITE
         return linux_write(a1, a2, a3)
-    if (nr == LINUX_EXIT) or (nr == LINUX_EXIT_GROUP)
-        return hypercall(NATIVE_EXIT, a1 as i64, 0, 0, 0)
+    if nr == LINUX_OPEN
+        return open_user(a1, a2, a3)
+    if nr == LINUX_CLOSE
+        return linux_close(a1)
+    if nr == LINUX_STAT or nr == LINUX_LSTAT
+        return stat_user(a1, a2)
+    if nr == LINUX_FSTAT
+        return fstat_fd(a1, a2)
+    if nr == LINUX_MMAP
+        return linux_mmap(a1, a2, a3, a4, a5, a6)
+    if nr == LINUX_MPROTECT
+        return linux_mprotect(a1, a2, a3)
+    if nr == LINUX_MUNMAP
+        return linux_munmap(a1, a2)
+    if nr == LINUX_BRK
+        return linux_brk(a1)
+    if nr == LINUX_EXIT or nr == LINUX_EXIT_GROUP
+        return linux_exit(a1)
+    if nr == LINUX_UNAME
+        return linux_uname(a1)
+    if nr == LINUX_IOCTL
+        return linux_ioctl(a1, a2)
+    if nr == LINUX_WRITEV
+        return linux_writev(a1, a2, a3)
+    if nr == LINUX_GETPID
+        return 1
+    if nr == LINUX_GETPPID
+        return 0
+    if nr == LINUX_GETUID or nr == LINUX_GETEUID or nr == LINUX_GETGID or nr == LINUX_GETEGID
+        return 0
+    if nr == LINUX_FCNTL
+        return linux_fcntl(a1, a2)
+    if nr == LINUX_GETDENTS
+        return linux_getdents(a1, a2, a3)
+    if nr == LINUX_OPENAT
+        return open_at(a1, a2, a3, a4)
+    if nr == LINUX_NEWFSTATAT
+        return stat_at(a1, a2, a3, a4)
     if nr == LINUX_ARCH_PRCTL
         return linux_arch(a1, a2)
     if nr == LINUX_SET_TID
         return 1
+    if nr == LINUX_RT_SIGACTION
+        return linux_sigaction(a3, a4)
+    if nr == LINUX_RT_SIGPROCMASK
+        return linux_sigmask(a3, a4)
     let wrote: i64 = log_enosys(nr)
     if wrote < 0
         return ENOSYS
@@ -204,10 +764,33 @@ pub fn lxk_on_syscall() -> i64
     let a1: u64 = load_u64(SAVE_GPA + SAVE_RDI)
     let a2: u64 = load_u64(SAVE_GPA + SAVE_RSI)
     let a3: u64 = load_u64(SAVE_GPA + SAVE_RDX)
-    linux_syscall(nr, a1, a2, a3)
+    let a4: u64 = load_u64(SAVE_GPA + SAVE_R10)
+    let a5: u64 = load_u64(SAVE_GPA + SAVE_R8)
+    let a6: u64 = load_u64(SAVE_GPA + SAVE_R9)
+    linux_syscall(nr, a1, a2, a3, a4, a5, a6)
 
 fn user_gpa(va: u64, len: u64) -> Option<u64>
     g_tables.translate_user(va, len)
+
+fn build_stack(page: Span<u8>, entry: u64, phdr: u64, phent: u64, phnum: u64) -> Option<u64>
+    if g_argc == 0
+        match write_linux_stack(page, STACK_HI, entry, phdr, phent, phnum)
+            Ok(sp) => return Some(sp)
+            Err(_) => return None
+    if g_argc > 8
+        return None
+    var views: [8]StrView
+    let args_page: Span<u8> = span_at(ARG_GPA, ARG_BYTES)
+    var i: i64 = 0
+    while i < g_argc
+        match read_arg(args_page, i)
+            Ok(text) => views[i] = text
+            Err(_) => return None
+        i += 1
+    let args: Span<StrView> = span_from_ptr<StrView>(@views[0] as *StrView, g_argc)
+    match write_linux_argv(page, STACK_HI, entry, phdr, phent, phnum, args)
+        Ok(sp) => Some(sp)
+        Err(_) => None
 
 fn boot_guest() -> i64
     let mail = match mail_read(span_at(MAIL_GPA, MAIL_LEN))
@@ -225,6 +808,11 @@ fn boot_guest() -> i64
         Err(_) => return stop()
     if image.phdr == 0
         return stop()
+    let brk_floor: u64 = match image.program_break()
+        Some(b) => b
+        None => return stop()
+    if brk_floor > USER_HI
+        return stop()
     let dest: Span<u8> = span_at(USER_LO, (USER_HI - USER_LO) as i64)
     var i: i64 = 0
     while i < image.loads
@@ -241,10 +829,16 @@ fn boot_guest() -> i64
     match tables.map_span(STACK_LO, STACK_HI - STACK_LO, true)
         Ok(_) => pass
         Err(_) => return stop()
-    let page: Span<u8> = span_at(STACK_HI - PAGE, PAGE as i64)
-    let rsp: u64 = match write_linux_stack(page, STACK_HI, image.entry, image.phdr, image.phent, image.phnum)
-        Ok(sp) => sp
+    g_break = GuestBreak.start(brk_floor, USER_HI)
+    g_anon = AnonSpace.start(ANON_LO, STACK_LO)
+    g_fds = FdTable.with_stdio()
+    g_argc = match read_arg_count(span_at(ARG_GPA, ARG_BYTES))
+        Ok(n) => n
         Err(_) => return stop()
+    let page: Span<u8> = span_at(STACK_HI - PAGE, PAGE as i64)
+    let rsp: u64 = match build_stack(page, image.entry, image.phdr, image.phent, image.phnum)
+        Some(sp) => sp
+        None => return stop()
     g_tables = tables
     let kept: Option<u64> = user_gpa(image.entry, 1)
     match kept

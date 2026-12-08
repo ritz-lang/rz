@@ -1,20 +1,23 @@
 # lx: build a guest window, load lxk and a static Linux ELF, run vCPU 0.
 #
-# The guest's exit is the only code-0 path. A setup failure returns 1,
-# and so does a run that comes back.
+# Hello has no arguments: its exit hypercall is the only code-0 path, and
+# a run that comes back is a failure. A busybox guest halts with an exit
+# word. Each command is its own window and its own VM.
 
 import ritzlib.errno
-import ritzlib.fs { read_file }
+import ritzlib.fs { chdir, read_file }
 import ritzlib.strview { StrView }
 import ritzlib.mapping { mmap_anon }
-import ritzlib.span { Span, span_from_strview }
+import ritzlib.span { Span, span_from_ptr, span_from_strview }
 import ritzlib.string { String }
 import ritzlib.vm { vm_create, vcpu_create, vm_map, vcpu_set_rip, vcpu_run }
 
+import lib.args { write_arg_block, write_no_args }
 import lib.layout {
-    ELF_FILE_GPA, ELF_FILE_MAX, GDT_GPA, GDT_LEN, GDTR_GPA,
-    KSTACK_GPA, LXK_GPA, LXK_LIMIT, MAIL_GPA, MAIL_LEN, PAGE, PT_GPA,
-    PT_PAGES, STUB_GPA, STUB_LEN, USER_LO, WINDOW_BYTES, WINDOW_GPA,
+    ARG_BYTES, ARG_GPA, ELF_FILE_GPA, ELF_FILE_MAX, EXIT_GPA, EXIT_MAGIC,
+    GDT_GPA, GDT_LEN, GDTR_GPA, KSTACK_GPA, LXK_GPA, LXK_LIMIT, MAIL_GPA,
+    MAIL_LEN, PAGE, PT_GPA, PT_PAGES, STUB_GPA, STUB_LEN, USER_LO,
+    WINDOW_BYTES, WINDOW_GPA,
 }
 import lib.load { plan_image, copy_bytes, Image }
 import lib.pt { tables_new, Tables }
@@ -49,9 +52,29 @@ fn place_loads(tables: @&Tables, window: Span<u8>, image: @Image, file: Span<u8>
         i += 1
     0
 
-fn run(lxk_text: String, elf_text: String) -> i32
-    let lxk_bytes: Span<u8> = span_from_strview(lxk_text.as_view())
-    let elf_bytes: Span<u8> = span_from_strview(elf_text.as_view())
+fn u64_at(window: Span<u8>, gpa: u64) -> u64
+    let off: i64 = (gpa - WINDOW_GPA) as i64
+    if off < 0 or off > window.len - 8
+        return 0
+    var v: u64 = 0
+    var i: i64 = 0
+    while i < 8
+        v = v | ((window[off + i] as u64) << ((i as u64) * 8))
+        i += 1
+    v
+
+fn put_u64_at(window: Span<u8>, gpa: u64, value: u64)
+    let off: i64 = (gpa - WINDOW_GPA) as i64
+    if off < 0 or off > window.len - 8
+        return
+    var n: u64 = value
+    var i: i64 = 0
+    while i < 8
+        window[off + i] = (n & 0xFF) as u8
+        n = n >> 8
+        i += 1
+
+fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView]) -> i32
     if (elf_bytes.len as u64) > ELF_FILE_MAX
         return die("elf is too large")
     let lxk: Image = match plan_image(lxk_bytes, 0)
@@ -101,6 +124,17 @@ fn run(lxk_text: String, elf_text: String) -> i32
     match mail_write(mail, ELF_FILE_GPA, elf_bytes.len as u64, tables.pages_used() as u64)
         Ok(_) => pass
         Err(_) => return die("mail does not fit")
+    let arg_page: Span<u8> = at_gpa(mapped, ARG_GPA, ARG_BYTES)
+    if args.len == 0
+        match write_no_args(arg_page)
+            Ok(_) => pass
+            Err(_) => return die("args do not fit")
+    else
+        match write_arg_block(arg_page, args)
+            Ok(_) => pass
+            Err(_) => return die("args do not fit")
+    put_u64_at(mapped, EXIT_GPA, 0)
+    put_u64_at(mapped, EXIT_GPA + 8, 0)
     let vm: i64 = match vm_create()
         Ok(id) => id
         Err(e) =>
@@ -123,26 +157,74 @@ fn run(lxk_text: String, elf_text: String) -> i32
             return 1
     print("lx: guest\n")
     match vcpu_run(vcpu)
-        Ok(_) => die("guest halted")
+        Ok(_) =>
+            if args.len == 0
+                return die("guest halted")
+            let magic: u64 = u64_at(mapped, EXIT_GPA)
+            let code: u64 = u64_at(mapped, EXIT_GPA + 8)
+            if magic != EXIT_MAGIC or code > 255
+                return die("guest halted")
+            code as i32
         Err(e) =>
             print("lx: run failed: {e.message()}\n")
             1
 
-fn boot() -> i32
-    let lxk_text: String = match read_file("/bin/lxk.elf")
-        Ok(text) => text
-        Err(e) =>
-            print("lx: no lxk: {e.message()}\n")
-            return 1
+fn expect_code(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], expect: i32) -> i32
+    let code: i32 = run(lxk_bytes, elf_bytes, args)
+    if code != expect
+        print("lx: exit {code}\n")
+        return 1
+    0
+
+fn run_busybox(lxk_text: String, busy: String) -> i32
+    let lxk_bytes: Span<u8> = span_from_strview(lxk_text.as_view())
+    let elf_bytes: Span<u8> = span_from_strview(busy.as_view())
+    let ls: [2]StrView = ["ls", "/test"]
+    if expect_code(lxk_bytes, elf_bytes, @ls, 0) != 0
+        return 1
+    let cat_msg: [2]StrView = ["cat", "/test/msg"]
+    if expect_code(lxk_bytes, elf_bytes, @cat_msg, 0) != 0
+        return 1
+    let wc: [2]StrView = ["wc", "/test/msg"]
+    if expect_code(lxk_bytes, elf_bytes, @wc, 0) != 0
+        return 1
+    let sh: [3]StrView = ["sh", "-c", "echo a; echo b"]
+    if expect_code(lxk_bytes, elf_bytes, @sh, 0) != 0
+        return 1
+    let missing: [2]StrView = ["cat", "/no/such/outside"]
+    if expect_code(lxk_bytes, elf_bytes, @missing, 1) != 0
+        return 1
+    let status: [2]StrView = ["cat", "/proc/self/status"]
+    if expect_code(lxk_bytes, elf_bytes, @status, 0) != 0
+        return 1
+    print("lx: done\n")
+    0
+
+fn run_hello(lxk_text: String) -> i32
+    let lxk_bytes: Span<u8> = span_from_strview(lxk_text.as_view())
     let elf_text: String = match read_file("/test/hello-musl")
         Ok(text) => text
         Err(e) =>
             print("lx: no elf: {e.message()}\n")
             return 1
-    run(lxk_text, elf_text)
+    let elf_bytes: Span<u8> = span_from_strview(elf_text.as_view())
+    var scratch: [1]StrView
+    run(lxk_bytes, elf_bytes, span_from_ptr<StrView>(@scratch[0] as *StrView, 0))
+
+fn boot() -> i32
+    match chdir("/")
+        Ok(_) => pass
+        Err(e) =>
+            print("lx: chdir failed: {e.message()}\n")
+            return 1
+    let lxk_text: String = match read_file("/bin/lxk.elf")
+        Ok(text) => text
+        Err(e) =>
+            print("lx: no lxk: {e.message()}\n")
+            return 1
+    match read_file("/test/busybox")
+        Ok(busy) => run_busybox(lxk_text, busy)
+        Err(_) => run_hello(lxk_text)
 
 pub fn main() -> i32
-    let status: i32 = boot()
-    if status != 0
-        return status
-    1
+    boot()

@@ -1,0 +1,180 @@
+# The guest break and the anonymous mappings above the staged ELF.
+#
+# The break grows toward the top of the user window. rewind puts it back
+# when the pages of a growth could not be mapped.
+# A fixed map inside the break is the guard page musl plants: it is already
+# resident, so it takes no slot. Anonymous maps bump through the pool and
+# do not reuse an address that was released. Sixteen slots cover the maps
+# one static busybox issues.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.layout { PAGE, U64_MAX }
+
+const SLOT_CAP: i64 = 16
+
+# Why a map or an unmap was refused.
+pub enum AnonError
+    Inval
+    NoMem
+
+# A new range the caller must map, or an address that is already resident.
+pub enum AnonPlace
+    Fresh(u64)
+    Kept(u64)
+
+struct MapSlot
+    used: bool
+    start: u64
+    end: u64
+
+# `floor` is the page after the image. `current` is the break. `top` is
+# the first address the break may not pass.
+pub struct GuestBreak
+    floor: u64
+    current: u64
+    top: u64
+
+# The bump pool. `next` is the first address not yet handed out.
+pub struct AnonSpace
+    lo: u64
+    hi: u64
+    next: u64
+    slots: [16]MapSlot
+
+# `len` rounded up to a page. None when `len` is 0 or the round wraps.
+pub fn anon_bytes(len: u64) -> Option<u64>
+    page_up(len)
+
+fn page_up(len: u64) -> Option<u64>
+    if len == 0
+        return None
+    let rem: u64 = len & (PAGE - 1)
+    if rem == 0
+        return Some(len)
+    let add: u64 = PAGE - rem
+    if len > U64_MAX - add
+        return None
+    Some(len + add)
+
+impl GuestBreak
+    # A break parked at `floor`. `top` is exclusive.
+    pub fn start(floor: u64, top: u64) -> GuestBreak
+        GuestBreak { floor: floor, current: floor, top: top }
+
+    # The break after `request`. Zero asks for the current break. A request
+    # below the floor, or one whose page-rounded value would pass `top`,
+    # leaves the break where it is. The caller maps `[old, new)`.
+    pub fn set(self: @&GuestBreak, request: u64) -> u64
+        if request == 0 or request < self.floor
+            return self.current
+        let aligned: u64 = match page_up(request)
+            Some(v) => v
+            None => return self.current
+        if aligned > self.top
+            return self.current
+        self.current = aligned
+        self.current
+
+    # Put the break back after a map of the new range failed.
+    pub fn rewind(self: @&GuestBreak, value: u64)
+        if value >= self.floor and value <= self.top
+            self.current = value
+
+impl AnonSpace
+    # An empty pool covering `[lo, hi)`.
+    pub fn start(lo: u64, hi: u64) -> AnonSpace
+        AnonSpace { lo: lo, hi: hi, next: lo }
+
+    fn free_slot(self: @AnonSpace) -> i64
+        var i: i64 = 0
+        while i < SLOT_CAP
+            if not self.slots[i].used
+                return i
+            i += 1
+        -1
+
+    # `len` bytes. A fixed range that sits inside `[brk_floor, brk_current)`
+    # is Kept and takes no slot. Any other fixed range is Inval. A fresh
+    # range bumps `next` and does not consult `hint`.
+    pub fn place(self: @&AnonSpace, hint: u64, len: u64, fixed: bool, brk_floor: u64, brk_current: u64) -> Result<AnonPlace, AnonError>
+        let bytes: u64 = match page_up(len)
+            Some(v) => v
+            None => return Err(AnonError.Inval)
+        if fixed
+            if (hint & (PAGE - 1)) != 0
+                return Err(AnonError.Inval)
+            if hint < brk_floor or hint > brk_current
+                return Err(AnonError.Inval)
+            if brk_current - hint < bytes
+                return Err(AnonError.Inval)
+            return Ok(AnonPlace.Kept(hint))
+        if self.free_slot() < 0
+            return Err(AnonError.NoMem)
+        if self.next > self.hi or self.hi - self.next < bytes
+            return Err(AnonError.NoMem)
+        let slot: i64 = self.free_slot()
+        if slot < 0
+            return Err(AnonError.NoMem)
+        let addr: u64 = self.next
+        self.slots[slot].used = true
+        self.slots[slot].start = addr
+        self.slots[slot].end = addr + bytes
+        self.next = addr + bytes
+        Ok(AnonPlace.Fresh(addr))
+
+    fn cut(self: @&AnonSpace, index: i64, addr: u64, end: u64) -> bool
+        let start: u64 = self.slots[index].start
+        let stop: u64 = self.slots[index].end
+        if addr <= start and end >= stop
+            self.slots[index].used = false
+            return true
+        if addr <= start and end < stop
+            self.slots[index].start = end
+            return true
+        if addr > start and end >= stop
+            self.slots[index].end = addr
+            return true
+        let free: i64 = self.free_slot()
+        if free < 0
+            return false
+        self.slots[index].end = addr
+        self.slots[free].used = true
+        self.slots[free].start = end
+        self.slots[free].end = stop
+        true
+
+    # Drop `[addr, addr + len)`. A hole is success. A length of zero is
+    # success. An unaligned address or length is Inval. Splitting a slot
+    # in the middle needs a free slot.
+    pub fn release(self: @&AnonSpace, addr: u64, len: u64) -> Result<(), AnonError>
+        if len == 0
+            return Ok(())
+        if (addr & (PAGE - 1)) != 0 or (len & (PAGE - 1)) != 0
+            return Err(AnonError.Inval)
+        if len > U64_MAX - addr
+            return Err(AnonError.Inval)
+        let end: u64 = addr + len
+        var i: i64 = 0
+        while i < SLOT_CAP
+            if self.slots[i].used
+                let start: u64 = self.slots[i].start
+                let stop: u64 = self.slots[i].end
+                if addr < stop and end > start
+                    if not self.cut(i, addr, end)
+                        return Err(AnonError.Inval)
+            i += 1
+        Ok(())
+
+    # True when some slot covers `[addr, addr + len)` entirely.
+    pub fn contains(self: @AnonSpace, addr: u64, len: u64) -> bool
+        if len == 0 or len > U64_MAX - addr
+            return false
+        let end: u64 = addr + len
+        var i: i64 = 0
+        while i < SLOT_CAP
+            if self.slots[i].used and addr >= self.slots[i].start and end <= self.slots[i].end
+                return true
+            i += 1
+        false
