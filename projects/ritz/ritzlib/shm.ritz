@@ -20,7 +20,8 @@
 # that names it are Harland's.
 
 import ritzlib.sys {
-    syscall1, syscall3, SYS_SHM_CREATE, SYS_SHM_MAP, SYS_CAP_GRANT, SYS_CAP_REVOKE,
+    syscall1, syscall2, syscall3, SYS_CAP_GRANT, SYS_CAP_REVOKE, SYS_SHM_CREATE,
+    SYS_SHM_MAP, SYS_SHM_NOTIFY, SYS_SHM_WAIT,
 }
 import ritzlib.errno { Errno, errno_from_raw }
 import ritzlib.result { Result }
@@ -41,6 +42,13 @@ pub const SHM_RIGHT_WRITE: i64 = 2
 
 # Its grant right: grant_to needs it on the caller's handle.
 pub const SHM_RIGHT_GRANT: i64 = 8
+
+# A WaitRequest is 40 bytes (driver_abi/test/test_layout.ritz).
+const SHM_WAIT_BYTES: i64 = 40
+
+# DATA and SPACE, the only bits a user notify may post (driver_abi
+# EVENT_USER_MASK). Zero and any other bit are Inval.
+const SHM_NOTIFY_USER: u32 = 3
 
 # A capability handle to an anonymous shared object, and its size.
 pub struct Shm
@@ -106,6 +114,37 @@ impl Shm
         platform_revoke(handle)?
         Ok(())
 
+# The user address where packed `handle` is mapped. A generation with the
+# high bit set is still a handle: this does not treat a negative i64 as
+# revoked, which Shm.from_handle does. Err(Perm) when this process does
+# not hold it. Err(NoMem) when the mapping or the window is full.
+# Err(NoSys) on Linux. The address is in the user half, so a negative
+# return is an errno.
+pub fn shm_map_handle(handle: u64) -> Result<u64, Errno>
+    let addr: i64 = platform_map(handle as i64)?
+    Ok(addr as u64)
+
+# Post `bits` to the other holders of `handle`. Only DATA (1) and SPACE
+# (2) may be posted, and not zero: any other bit is Err(Inval) before the
+# syscall. Err(Perm) when the caller does not hold the handle. No peer is
+# the kernel's ENODEV, returned as Other(19). Err(NoSys) on Linux for a
+# bit set the kernel would accept.
+pub fn shm_notify(handle: u64, bits: u32) -> Result<(), Errno>
+    if bits == 0 or (bits & SHM_NOTIFY_USER) != bits
+        return Err(Errno.Inval)
+    platform_shm_notify(handle, bits)
+
+# One wait. `request` is a WaitRequest: 40 bytes, the size
+# driver_abi/test/test_layout.ritz pins. Err(Inval) when it is shorter,
+# before the syscall, so a short buffer is not a kernel write. Ok is the
+# kernel's non-negative code: 2 when it copied records, 1 at the deadline.
+# It writes the request's out_count on those returns. Err(NoSys) on Linux
+# once `request` is long enough.
+pub fn shm_wait(request: [u8]) -> Result<i64, Errno>
+    if request.len < SHM_WAIT_BYTES
+        return Err(Errno.Inval)
+    platform_shm_wait(request)
+
 # `size` rounded up to whole pages, or 0 for a non-positive request or one
 # past SHM_MAX_REQUEST (where the multiplication could overflow).
 fn align_up(size: i64) -> i64
@@ -140,6 +179,15 @@ fn platform_grant(handle: i64, pid: i32, rights: i64) -> Result<i64, Errno>
 fn platform_revoke(handle: i64) -> Result<i64, Errno>
     checked(syscall1(SYS_CAP_REVOKE, handle))
 
+[[target_os = "harland"]]
+fn platform_shm_notify(handle: u64, bits: u32) -> Result<(), Errno>
+    checked(syscall2(SYS_SHM_NOTIFY, handle as i64, bits as i64))?
+    Ok(())
+
+[[target_os = "harland"]]
+fn platform_shm_wait(request: [u8]) -> Result<i64, Errno>
+    checked(syscall1(SYS_SHM_WAIT, request.get_ptr(0) as i64))
+
 # ============================================================================
 # Linux: no shared objects and no capability that names one
 # ============================================================================
@@ -158,4 +206,12 @@ fn platform_grant(handle: i64, pid: i32, rights: i64) -> Result<i64, Errno>
 
 [[target_os = "linux"]]
 fn platform_revoke(handle: i64) -> Result<i64, Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "linux"]]
+fn platform_shm_notify(handle: u64, bits: u32) -> Result<(), Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "linux"]]
+fn platform_shm_wait(request: [u8]) -> Result<i64, Errno>
     Err(Errno.NoSys)
