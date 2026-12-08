@@ -5005,6 +5005,8 @@ cover). To run a program and read its output, use `spawn`.
 | `cpu_time` | `fn(pid: i32) -> Result<Duration, Errno>` | User plus system CPU time `pid` has used (its process CPU clock); time blocked or waiting for a CPU doesn't count. Readable until the process is reaped; `Err(Inval)` if `pid` names no process. Linux |
 | `signal_ignore` | `fn(signum: i32) -> Result<(), Errno>` | Ignore `signum` (SIG_IGN), e.g. SIGPIPE in a server; `Err(Inval)` for SIGKILL / SIGSTOP. Linux |
 | `set_parent_death_signal` | `fn(sig: i32) -> Result<(), Errno>` | Deliver `sig` when this process's parent dies; `0` clears it. `Err(Inval)` when `sig` is not a signal number. Linux |
+| `dumpable_state` | `fn() -> Result<Dumpable, Errno>` | The dumpable mode: `Off` (0), `User` (1) or `Root` (2). Linux |
+| `set_dumpable` | `fn(enabled: bool) -> Result<(), Errno>` | `false` stops the core handler. Err is prctl(2)'s. Linux |
 | `signalfd_create_for_shutdown` | `fn() -> Result<Fd, Errno>` | Block SIGTERM and SIGINT and return a nonblocking signalfd that reads them, for a poll loop's graceful shutdown; the caller owns the Fd. Linux |
 | `signalfd_read` | `fn(fd: @Fd) -> Result<Option<i32>, Errno>` | The next signal from a signalfd: `Ok(Some(signo))`, `Ok(None)` when a nonblocking one has none pending. Linux |
 | `process_id` | `fn() -> i32` | getpid(2) |
@@ -5014,9 +5016,20 @@ cover). To run a program and read its output, use `spawn`.
 **SigSet** (AGAST #4691): signals 1..64 as the kernel's mask. `sigset_empty()`,
 `sigset_of(sig)`; `s.add(sig)` (outside 1..64 is ignored), `s.contains(sig)`.
 `s.block() -> Result<SigSet, Errno>` adds `s` to the blocked mask and
-`s.set_mask()` replaces it, each `Ok` with the mask before;
-`s.signalfd(flags) -> Result<Fd, Errno>` (`SIGNALFD_NONBLOCK`,
+`s.set_mask()` replaces it, each `Ok` with the mask before.
+`s.timed_wait(timeout_ms) -> Result<Option<i32>, Errno>` waits until one of
+those signals is pending: `Some(ms)` waits that many milliseconds (`0`
+polls), `None` has no deadline, `Ok(Some(signal))` when one is pending,
+`Ok(None)` on timeout, `Err(Inval)` for a negative `ms`. Block the set
+first. `s.signalfd(flags) -> Result<Fd, Errno>` (`SIGNALFD_NONBLOCK`,
 `SIGNALFD_CLOEXEC`) reads the blocked signals as an Fd. Linux.
+
+**RlimitKind** is one resource: `Cpu` (seconds), `Core` and `AddressSpace`
+(bytes).
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `k.set_both(value)` | `fn(value: i64) -> Result<(), Errno>` | Set that resource's soft and hard limit to `value`. `Err(Perm)` when the hard limit would rise. `Err(NoSys)` on Harland |
 
 ```ritz
 import ritzlib.process

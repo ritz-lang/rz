@@ -253,6 +253,31 @@ pub enum Rlimit
     Inherit
     At(i64)
 
+# A resource setrlimit(2) caps. Cpu is seconds; Core and AddressSpace are
+# bytes. The soft and hard limits are set to the same value.
+pub enum RlimitKind
+    Cpu
+    Core
+    AddressSpace
+
+impl RlimitKind
+    # Set this resource's soft and hard limit to `value`. Err(Perm) when
+    # the hard limit would rise. Err(NoSys) on Harland.
+    pub fn set_both(self: RlimitKind, value: i64) -> Result<(), Errno>
+        apply_rlimit(self, value)
+
+[[target_os = "linux"]]
+fn apply_rlimit(kind: RlimitKind, value: i64) -> Result<(), Errno>
+    let resource: i64 = match kind
+        Cpu => RLIMIT_RESOURCE_CPU
+        Core => RLIMIT_RESOURCE_CORE
+        AddressSpace => RLIMIT_RESOURCE_AS
+    errno_check(sys_setrlimit(resource, value))
+
+[[target_os = "harland"]]
+fn apply_rlimit(kind: RlimitKind, value: i64) -> Result<(), Errno>
+    Err(Errno.NoSys)
+
 # What spawn_env_files caps the child to. ChildLimits.none() inherits all.
 pub struct ChildLimits
     address_space: Rlimit    # RLIMIT_AS, in bytes
@@ -1035,6 +1060,40 @@ pub fn set_parent_death_signal(sig: i32) -> Result<(), Errno>
         return Err(errno_from_raw(rc))
     Ok(())
 
+# prctl(2) PR_GET_DUMPABLE and PR_SET_DUMPABLE.
+[[target_os = "linux"]]
+const PR_GET_DUMPABLE: i64 = 3
+[[target_os = "linux"]]
+const PR_SET_DUMPABLE: i64 = 4
+
+# Whether a crash of this process may write a core file. Off is 0, User is
+# 1, Root is 2 (the kernel's SUID_DUMP_* values).
+pub enum Dumpable
+    Off
+    User
+    Root
+
+# The process's dumpable mode. Err is prctl(2)'s. Linux.
+[[target_os = "linux"]]
+pub fn dumpable_state() -> Result<Dumpable, Errno>
+    let rc: i64 = syscall2(SYS_PRCTL, PR_GET_DUMPABLE, 0)
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    match rc
+        0 => Ok(Dumpable.Off)
+        1 => Ok(Dumpable.User)
+        2 => Ok(Dumpable.Root)
+        _ => Err(Errno.Other(rc as i32))
+
+# `enabled` false means a crash runs no core dump. Err is prctl(2)'s. Linux.
+[[target_os = "linux"]]
+pub fn set_dumpable(enabled: bool) -> Result<(), Errno>
+    let arg: i64 = if enabled then 1 else 0
+    let rc: i32 = syscall2(SYS_PRCTL, PR_SET_DUMPABLE, arg) as i32
+    if rc < 0
+        return Err(errno_from_raw(rc))
+    Ok(())
+
 # ============================================================================
 # Process ids (AGAST #4691): infallible, so plain values
 # ============================================================================
@@ -1116,6 +1175,20 @@ impl SigSet
     pub fn set_mask(self: @SigSet) -> Result<SigSet, Errno>
         sigmask_change(PROC_SIG_SETMASK, self.bits)
 
+    # Wait until one of these signals is pending. `Some(ms)` polls when ms
+    # is 0 and waits that many milliseconds otherwise; `None` waits with no
+    # deadline. Ok(Some(signal)) when one is pending, Ok(None) when the
+    # wait times out. Err(Inval) for a negative timeout. Err(NoSys) on
+    # Harland. The signals should already be blocked, or the kernel may
+    # deliver them instead of returning them here.
+    pub fn timed_wait(self: @SigSet, timeout_ms: Option<i64>) -> Result<Option<i32>, Errno>
+        match timeout_ms
+            Some(ms) =>
+                if ms < 0
+                    return Err(Errno.Inval)
+            None => pass
+        sig_timed_wait(self.bits, timeout_ms)
+
     # A new signalfd(2) that reads these signals (block() them first, or they
     # are delivered as usual instead), owned by the caller. `flags`:
     # SIGNALFD_NONBLOCK, SIGNALFD_CLOEXEC; anything else is Err(Inval).
@@ -1153,6 +1226,29 @@ pub fn signalfd_create_for_shutdown() -> Result<Fd, Errno>
     match set.block()
         Ok(_) => set.signalfd(SIGNALFD_NONBLOCK | SIGNALFD_CLOEXEC)
         Err(e) => Err(e)
+
+# `timeout` is the address of a two-word timespec, or 0 to wait without one.
+[[target_os = "linux"]]
+fn dequeue_signal(bits: u64, timeout: i64) -> Result<Option<i32>, Errno>
+    var mask: i64 = bits as i64
+    let rc: i64 = syscall4(SYS_RT_SIGTIMEDWAIT, @mask as i64, 0, timeout, PROC_SIGSET_BYTES)
+    if rc < 0
+        let err: Errno = errno_from_raw(rc as i32)
+        match err
+            Again => return Ok(None)
+            _ => return Err(err)
+    Ok(Some(rc as i32))
+
+[[target_os = "linux"]]
+fn sig_timed_wait(bits: u64, timeout_ms: Option<i64>) -> Result<Option<i32>, Errno>
+    match timeout_ms
+        Some(ms) =>
+            # tv_sec, then tv_nsec. ms is not negative: timed_wait refused that.
+            var ts: [2]i64
+            ts[0] = ms / 1000
+            ts[1] = (ms % 1000) * 1000000
+            dequeue_signal(bits, @ts[0] as i64)
+        None => dequeue_signal(bits, 0)
 
 # ============================================================================
 # Harland stand-ins
@@ -1239,6 +1335,19 @@ pub fn signal_ignore(signum: i32) -> Result<(), Errno>
 # Harland has no parent-death signal.
 [[target_os = "harland"]]
 pub fn set_parent_death_signal(sig: i32) -> Result<(), Errno>
+    Err(Errno.NoSys)
+
+# Harland has no dumpable flag.
+[[target_os = "harland"]]
+pub fn dumpable_state() -> Result<Dumpable, Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+pub fn set_dumpable(enabled: bool) -> Result<(), Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+fn sig_timed_wait(bits: u64, timeout_ms: Option<i64>) -> Result<Option<i32>, Errno>
     Err(Errno.NoSys)
 
 [[target_os = "harland"]]
