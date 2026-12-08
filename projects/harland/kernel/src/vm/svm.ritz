@@ -19,6 +19,7 @@ import klog { klog, klog_hex, klog_serial_drain }
 import mm.pmm { pmm_alloc_page, pmm_alloc_contig, pmm_free_page }
 import mm.uptr { uptr_check_read }
 import mm.vmm { PTE_PRESENT, PTE_ADDR_MASK, vmm_pml4_phys, vmm_pte_in, phys_to_virt }
+import fs.stat { Stat, Timespec }
 import syscall.dispatch { syscall_dispatch }
 import syscall.errno { Errno }
 import syscall.numbers { Syscall }
@@ -33,15 +34,18 @@ import vm.vmx_ctl {
     VMX_EXIT_EPT, VMX_EXIT_BASIC, VMX_EXIT_ENTRY_FAIL,
 }
 
-const VM_MAX: i64 = 4
-const VCPU_MAX: i64 = 4
+# lx runs each command in its own VM and does not destroy it.
+const VM_MAX: i64 = 8
+const VCPU_MAX: i64 = 8
 const NPT_PER_VM: i64 = 16
 # One lx window: 16 MiB of the owner's anonymous pages, each its own
 # host frame. The nested pool holds the tables for that run.
 const MAP_PAGES_MAX: u64 = 4096
 const MSRPM_PAGES: u64 = 2
 const HYPER_BYTES_MAX: u64 = 65536
-const EXIT_CAP: i64 = 64
+# One guest syscall is one vmexit. A static busybox issues more than a
+# handful, so the cap is a runaway bound.
+const EXIT_CAP: i64 = 100000
 const TIMER_CAP: u64 = 10000000
 const SPIN_CAP: i64 = 10000000
 const U64_MAX: u64 = 18446744073709551615
@@ -145,11 +149,14 @@ struct VcpuObj
     inject: bool
     inject_vector: u32
 
-var g_vm: [4]VmObj
-var g_vcpu: [4]VcpuObj
-var g_npt_virt: [64]u64
-var g_npt_phys: [64]u64
+var g_vm: [8]VmObj
+var g_vcpu: [8]VcpuObj
+var g_npt_virt: [128]u64
+var g_npt_phys: [128]u64
 var g_host_ready: bool = false
+# Physical page VMLOAD/VMSAVE use to hold the host's syscall MSRs and
+# FS/GS/TR/LDTR while a guest runs. VMRUN does not switch those.
+var g_vmload_host: u64 = 0
 var g_in_guest: bool = false
 var g_run_vcpu: i64 = 0
 var g_write_bytes: i64 = 0
@@ -264,6 +271,11 @@ fn svm_host_on() -> bool
         return false
     memzero(phys_to_virt(page) as *u8, VM_PAGE as i64)
     wrmsr(MSR_VM_HSAVE, page)
+    let vmload: u64 = pmm_alloc_page()
+    if vmload == 0
+        return false
+    memzero(phys_to_virt(vmload) as *u8, VM_PAGE as i64)
+    g_vmload_host = vmload
     g_host_ready = true
     true
 
@@ -626,14 +638,24 @@ pub fn vm_timer_arm(vector: u64, cycles: u64) -> i64
 # and leaves every other register holding the guest's value, so the
 # callee-saved registers are saved here and the guest's argument
 # registers are written back through `regs`.
-fn vmrun_guest(vmcb: u64, regs: *u64)
-    asm x86_64 (in vmcb: rax, in regs: r12, clobber rbx, clobber rcx, clobber rdx, clobber rsi, clobber rdi, clobber r8, clobber r9, clobber r10, clobber r11, clobber r13, clobber r14, clobber r15):
+# STAR, LSTAR, CSTAR, SFMASK, KERNEL_GS_BASE, SYSENTER and FS/GS/TR/LDTR
+# stay as the guest left them: VMRUN does not switch them. A guest wrmsr
+# of LSTAR would otherwise become the host's syscall entry. VMLOAD and
+# VMSAVE swap that state with the page `host_save`.
+fn vmrun_guest(vmcb: u64, regs: *u64, host_save: u64)
+    asm x86_64 (in vmcb: rax, in regs: r12, in host_save: rdx, clobber rbx, clobber rcx, clobber rdx, clobber rsi, clobber rdi, clobber r8, clobber r9, clobber r10, clobber r11, clobber r13, clobber r14, clobber r15):
+        pushq %rdx
         pushq %rbx
         pushq %rbp
         pushq %r13
         pushq %r14
         pushq %r15
         pushq %r12
+        movq %rax, %r14
+        movq 48(%rsp), %rax
+        vmsave
+        movq %r14, %rax
+        vmload
         movq 8(%r12), %rdi
         movq 16(%r12), %rsi
         movq 24(%r12), %rdx
@@ -644,6 +666,11 @@ fn vmrun_guest(vmcb: u64, regs: *u64)
         movq %rsi, 16(%r12)
         movq %rdx, 24(%r12)
         movq %r10, 32(%r12)
+        vmsave
+        movq %rax, %r14
+        movq 40(%rsp), %rax
+        vmload
+        movq %r14, %rax
         movq %rax, %rcx
         addq $0x5F8, %rcx
         movq (%rcx), %rcx
@@ -653,6 +680,7 @@ fn vmrun_guest(vmcb: u64, regs: *u64)
         popq %r13
         popq %rbp
         popq %rbx
+        popq %rdx
 
 fn pause_once()
     asm x86_64:
@@ -674,22 +702,48 @@ fn store_rax(vi: i64, value: i64)
     g_vcpu[vi].gpr[GPR_RAX] = bits
     st64(g_vcpu[vi].vmcb_virt, VMCB_RAX, bits)
 
+# Guest-physical `gpa` for `len` bytes, as the owner's user address.
+# A length of zero is not a buffer. Longer than the cap, or a range that
+# is not one mapped span, is None.
+fn user_buf(vm: i64, gpa: u64, len: u64) -> Option<u64>
+    if len == 0
+        return Some(gpa)
+    if len > HYPER_BYTES_MAX
+        return None
+    g_vm[vm].map.translate(gpa, len)
+
 fn hypercall(vi: i64) -> i64
     let nr: u64 = g_vcpu[vi].gpr[GPR_RAX]
     var a1: u64 = g_vcpu[vi].gpr[GPR_RDI]
     var a2: u64 = g_vcpu[vi].gpr[GPR_RSI]
-    let a3: u64 = g_vcpu[vi].gpr[GPR_RDX]
+    var a3: u64 = g_vcpu[vi].gpr[GPR_RDX]
     let a4: u64 = g_vcpu[vi].gpr[GPR_R10]
     let vm: i64 = vm_index(g_vcpu[vi].vm)
     if vm < 0
         return Errno.Fault as i64
-    if nr == (Syscall.Write as u64) or nr == (Syscall.DebugPrint as u64)
-        if a3 > 0
-            if a3 > HYPER_BYTES_MAX
-                return Errno.Fault as i64
-            match g_vm[vm].map.translate(a2, a3)
-                Some(user) => a2 = user
-                None => return Errno.Fault as i64
+    if nr == (Syscall.Read as u64) or nr == (Syscall.Write as u64) or nr == (Syscall.DebugPrint as u64) or nr == (Syscall.Getdents64 as u64)
+        match user_buf(vm, a2, a3)
+            Some(user) => a2 = user
+            None => return Errno.Fault as i64
+    else if nr == (Syscall.Open as u64) or nr == (Syscall.Getcwd as u64)
+        match user_buf(vm, a1, a2)
+            Some(user) => a1 = user
+            None => return Errno.Fault as i64
+    else if nr == (Syscall.Stat as u64)
+        match user_buf(vm, a1, a2)
+            Some(user) => a1 = user
+            None => return Errno.Fault as i64
+        match user_buf(vm, a3, sizeof(Stat) as u64)
+            Some(user) => a3 = user
+            None => return Errno.Fault as i64
+    else if nr == (Syscall.Fstat as u64)
+        match user_buf(vm, a2, sizeof(Stat) as u64)
+            Some(user) => a2 = user
+            None => return Errno.Fault as i64
+    else if nr == (Syscall.ClockGettime as u64)
+        match user_buf(vm, a2, sizeof(Timespec) as u64)
+            Some(user) => a2 = user
+            None => return Errno.Fault as i64
     g_in_guest = true
     g_run_vcpu = vi
     let result: i64 = syscall_dispatch(nr, a1, a2, a3, a4)
@@ -756,7 +810,7 @@ fn run_loop(vi: i64) -> i64
     while exits < EXIT_CAP
         exits += 1
         arm_inject(vi)
-        vmrun_guest(g_vcpu[vi].vmcb_phys, @g_vcpu[vi].gpr[0])
+        vmrun_guest(g_vcpu[vi].vmcb_phys, @g_vcpu[vi].gpr[0], g_vmload_host)
         compiler_barrier()
         let base: u64 = g_vcpu[vi].vmcb_virt
         let code: u32 = ld32(base, VMCB_EXIT)

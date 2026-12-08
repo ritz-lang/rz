@@ -1,0 +1,253 @@
+# Linux records the guest builds from a path or a Harland Stat.
+#
+# struct stat is the x86_64 144-byte record. uname is six 65-byte fields.
+# /proc/self is synthesized: the host never sees those paths. A directory
+# entry is Linux's linux_dirent64.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView, strview_from_ptr }
+
+pub const LINUX_STAT_BYTES: i64 = 144
+pub const UNAME_BYTES: i64 = 390
+pub const UNAME_FIELD: i64 = 65
+pub const DIRENT_NAME: i64 = 19
+pub const DT_DIR: u8 = 4
+pub const DT_REG: u8 = 8
+
+pub const PROC_STATUS: i64 = 1
+pub const PROC_STAT: i64 = 2
+pub const PROC_EXE: i64 = 3
+pub const PROC_ROOT: i64 = 4
+pub const PROC_SELF: i64 = 5
+
+const MODE_FILE: u32 = 33188
+const MODE_DIR: u32 = 16877
+const MODE_CHR: u32 = 8630
+const MODE_FIFO: u32 = 4534
+const BLKSIZE: i64 = 4096
+const I64_MAX_U: u64 = 9223372036854775807
+
+# The file class a Linux mode word describes.
+pub enum StatClass
+    File
+    Dir
+    Chr
+    Fifo
+    Empty
+
+# Where a path sits relative to the synthesized /proc tree.
+pub enum ProcHit
+    NotProc
+    Missing
+    File(i64)
+    Dir(i64)
+
+# Why a joined path or a directory record did not fit.
+pub enum FitError
+    Long
+    Tight
+
+fn put_bytes(out: [u8], at: i64, v: u64, n: i64)
+    var i: i64 = 0
+    var x: u64 = v
+    while i < n
+        out[at + i] = (x & 0xFF) as u8
+        x = x >> 8
+        i += 1
+
+fn copy_text(text: StrView, out: [u8]) -> Result<i64, FitError>
+    if text.len > out.len
+        return Err(FitError.Long)
+    var i: i64 = 0
+    while i < text.len
+        out[i] = text.get(i)
+        i += 1
+    Ok(text.len)
+
+# `dir` joined with `rel` into `out`. An absolute `rel` is copied alone.
+# The result is the byte count. Err(Long) when `out` cannot hold it.
+pub fn join_path(dir: StrView, rel: StrView, out: [u8]) -> Result<i64, FitError>
+    if rel.len > 0 and rel.get(0) == '/'
+        return copy_text(rel, out)
+    if dir.len == 0
+        return copy_text(rel, out)
+    let slash: bool = not dir.ends_with("/")
+    if dir.len > out.len
+        return Err(FitError.Long)
+    var room: i64 = out.len - dir.len
+    if slash
+        if room < 1
+            return Err(FitError.Long)
+        room -= 1
+    if rel.len > room
+        return Err(FitError.Long)
+    var i: i64 = 0
+    while i < dir.len
+        out[i] = dir.get(i)
+        i += 1
+    var at: i64 = dir.len
+    if slash
+        out[at] = '/'
+        at += 1
+    var j: i64 = 0
+    while j < rel.len
+        out[at + j] = rel.get(j)
+        j += 1
+    Ok(at + rel.len)
+
+# What `path` is in the synthesized tree. `/procX` is NotProc. A path
+# under `/proc` that this tree does not name is Missing.
+pub fn proc_lookup(path: StrView) -> ProcHit
+    if path.eq("/proc") or path.eq("/proc/")
+        return ProcHit.Dir(PROC_ROOT)
+    if path.eq("/proc/self") or path.eq("/proc/self/")
+        return ProcHit.Dir(PROC_SELF)
+    if path.eq("/proc/self/status")
+        return ProcHit.File(PROC_STATUS)
+    if path.eq("/proc/self/stat")
+        return ProcHit.File(PROC_STAT)
+    if path.eq("/proc/self/exe")
+        return ProcHit.File(PROC_EXE)
+    if path.eq("/proc") or path.starts_with("/proc/")
+        return ProcHit.Missing
+    ProcHit.NotProc
+
+fn class_mode(kind: StatClass) -> u32
+    match kind
+        File => MODE_FILE
+        Dir => MODE_DIR
+        Chr => MODE_CHR
+        Fifo => MODE_FIFO
+        Empty => 0
+
+fn class_nlink(kind: StatClass) -> u64
+    match kind
+        Dir => 2
+        File | Chr | Fifo | Empty => 1
+
+# Linux `struct stat` for `kind`. False when `out` is shorter than 144
+# bytes or `size` does not fit a signed length. The three clocks are the
+# one modified time. Permission bits are the fixed mode for `kind`.
+pub fn write_linux_stat(out: [u8], kind: StatClass, ino: u64, size: u64, sec: i64, nsec: i64) -> bool
+    if out.len < LINUX_STAT_BYTES
+        return false
+    if size > I64_MAX_U
+        return false
+    var i: i64 = 0
+    while i < LINUX_STAT_BYTES
+        out[i] = 0
+        i += 1
+    let dev: u64 = match kind
+        Empty => 0
+        File | Dir | Chr | Fifo => 1
+    put_bytes(out, 0, dev, 8)
+    put_bytes(out, 8, ino, 8)
+    put_bytes(out, 16, class_nlink(kind), 8)
+    put_bytes(out, 24, class_mode(kind) as u64, 4)
+    put_bytes(out, 48, size, 8)
+    put_bytes(out, 56, BLKSIZE as u64, 8)
+    put_bytes(out, 64, (size + 511) / 512, 8)
+    put_bytes(out, 72, sec as u64, 8)
+    put_bytes(out, 80, nsec as u64, 8)
+    put_bytes(out, 88, sec as u64, 8)
+    put_bytes(out, 96, nsec as u64, 8)
+    put_bytes(out, 104, sec as u64, 8)
+    put_bytes(out, 112, nsec as u64, 8)
+    true
+
+fn plant(out: [u8], at: i64, text: StrView) -> bool
+    if at < 0 or text.len > out.len - at
+        return false
+    var i: i64 = 0
+    while i < text.len
+        out[at + i] = text.get(i)
+        i += 1
+    true
+
+# Six fields: Linux, harland, 6.1.0, lx, x86_64, (none). False when `out`
+# is shorter than 390 bytes.
+pub fn write_uname(out: [u8]) -> bool
+    if out.len < UNAME_BYTES
+        return false
+    var i: i64 = 0
+    while i < UNAME_BYTES
+        out[i] = 0
+        i += 1
+    if not plant(out, 0, "Linux")
+        return false
+    if not plant(out, UNAME_FIELD, "harland")
+        return false
+    if not plant(out, UNAME_FIELD * 2, "6.1.0")
+        return false
+    if not plant(out, UNAME_FIELD * 3, "lx")
+        return false
+    if not plant(out, UNAME_FIELD * 4, "x86_64")
+        return false
+    plant(out, UNAME_FIELD * 5, "(none)")
+
+fn file_text(id: i64) -> StrView
+    if id == PROC_STATUS
+        return "Name:\tsh\nPid:\t1\nPPid:\t0\n"
+    if id == PROC_STAT
+        return "1 (sh) R 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
+    if id == PROC_EXE
+        return "/bin/sh"
+    ""
+
+# The bytes of a synthesized file. Err(Tight) when `out` cannot hold them.
+# An id that is not a file yields an empty Ok.
+pub fn proc_file(id: i64, out: [u8]) -> Result<i64, FitError>
+    let text: StrView = file_text(id)
+    if text.len == 0
+        return Ok(0)
+    copy_text(text, out)
+
+# One linux_dirent64 at `at`. Some(reclen) or None when it does not fit.
+# `next` is the index the next call resumes at.
+pub fn write_dirent(out: [u8], at: i64, ino: u64, next: i64, typ: u8, name: StrView) -> Option<i64>
+    if at < 0 or name.len < 0 or name.len > 255
+        return None
+    let reclen: i64 = (DIRENT_NAME + name.len + 1 + 7) / 8 * 8
+    if at > out.len or reclen > out.len - at
+        return None
+    var i: i64 = 0
+    while i < reclen
+        out[at + i] = 0
+        i += 1
+    put_bytes(out, at, ino, 8)
+    put_bytes(out, at + 8, next as u64, 8)
+    put_bytes(out, at + 16, reclen as u64, 2)
+    out[at + 18] = typ
+    var j: i64 = 0
+    while j < name.len
+        out[at + DIRENT_NAME + j] = name.get(j)
+        j += 1
+    Some(reclen)
+
+fn fill_named(out: [u8], at: i64, ino: u64, next: i64, typ: u8, name: StrView) -> Result<i64, FitError>
+    match write_dirent(out, at, ino, next, typ, name)
+        Some(n) => Ok(at + n)
+        None => Err(FitError.Tight)
+
+# Directory records for a synthesized directory. Err(Tight) when the first
+# record does not fit; a later record that does not fit stops the fill.
+# Any other id yields an empty Ok.
+pub fn proc_dirents(id: i64, out: [u8]) -> Result<i64, FitError>
+    if id == PROC_ROOT
+        return fill_named(out, 0, (PROC_SELF + 1) as u64, 1, DT_DIR, "self")
+    if id != PROC_SELF
+        return Ok(0)
+    var at: i64 = match fill_named(out, 0, (PROC_STATUS + 1) as u64, 1, DT_REG, "status")
+        Ok(n) => n
+        Err(e) => return Err(e)
+    match fill_named(out, at, (PROC_STAT + 1) as u64, 2, DT_REG, "stat")
+        Ok(n) => at = n
+        Err(_) => return Ok(at)
+    match fill_named(out, at, (PROC_EXE + 1) as u64, 3, DT_REG, "exe")
+        Ok(n) => Ok(n)
+        Err(_) => Ok(at)
+
+# A view of `bytes[0..len]` while `bytes` lives.
+pub fn bytes_view(bytes: [u8], len: i64) -> StrView
+    strview_from_ptr(bytes.ptr, len)

@@ -1,6 +1,14 @@
 #!/bin/sh
 # Static musl hello: one unknown syscall, a write, then exit.
 # musl-gcc -static -no-pie -O2 -s -o hello-musl hello.c
+#
+# busybox-musl is BusyBox 1.36.1, statically linked with musl-gcc and
+# -no-pie (the loader refuses a dynamic interpreter and a zero load
+# address). The config is allnoconfig plus STATIC, STATIC_LIBGCC, ASH,
+# SH_IS_ASH, ASH_OPTIMIZE_FOR_SIZE, ASH_INTERNAL_GLOB, ASH_ECHO,
+# FEATURE_SH_NOFORK, ECHO, LS, CAT, WC and UNAME. ASH_JOB_CONTROL and
+# FEATURE_SH_STANDALONE stay off: the shell must not fork and must not
+# re-exec /proc/self/exe. `make -j8 CC='musl-gcc' HOSTCC='gcc'`.
 set -eu
 cd "$(dirname "$0")"
 musl-gcc -static -no-pie -O2 -s -o hello-musl hello.c

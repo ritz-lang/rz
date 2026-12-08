@@ -1,0 +1,527 @@
+# Linux records, the guest fd table, the break and the argument block.
+import ritzlib.fs { read_file }
+import ritzlib.harland.abi { Syscall }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.strview { StrView }
+
+import lib.args { read_arg, read_arg_count, write_arg_block, write_no_args }
+import lib.fd { FdTable }
+import lib.layout {
+    ANON_LO, ELF_FILE_MAX, NATIVE_CLOSE, NATIVE_EXIT, NATIVE_FSTAT, NATIVE_GETDENTS,
+    NATIVE_OPEN, NATIVE_READ, NATIVE_STAT, NATIVE_WRITE, STACK_LO, USER_HI, USER_LO,
+}
+import lib.linux {
+    DT_DIR, DT_REG, LINUX_STAT_BYTES, PROC_EXE, PROC_ROOT, PROC_SELF, PROC_STATUS,
+    bytes_view,
+    UNAME_BYTES, UNAME_FIELD, proc_dirents, proc_file, proc_lookup, join_path,
+    write_dirent, write_linux_stat, write_uname,
+}
+import lib.load { plan_image, Image }
+import lib.space { anon_bytes, AnonSpace, GuestBreak }
+import lib.stack { write_linux_argv }
+
+fn word_at(buf: [u8], at: i64) -> u64
+    var v: u64 = 0
+    var i: i64 = 0
+    while i < 8
+        v = v | ((buf[at + i] as u64) << ((i as u64) * 8))
+        i += 1
+    v
+
+fn u32_at(buf: [u8], at: i64) -> u64
+    var v: u64 = 0
+    var i: i64 = 0
+    while i < 4
+        v = v | ((buf[at + i] as u64) << ((i as u64) * 8))
+        i += 1
+    v
+
+[[test_helper]]
+fn same_at(buf: [u8], at: i64, expect: StrView) -> bool
+    if at < 0 or at > buf.len or expect.len > buf.len - at
+        return false
+    var i: i64 = 0
+    while i < expect.len
+        if buf[at + i] != expect.get(i)
+            return false
+        i += 1
+    true
+
+[[test_helper]]
+fn same_text(buf: [u8], n: i64, expect: StrView) -> bool
+    n == expect.len and same_at(buf, 0, expect)
+
+[[test]]
+fn test_native_numbers_match_the_abi() -> i32
+    assert NATIVE_READ == (Syscall.Read as i64), "read"
+    assert NATIVE_WRITE == (Syscall.Write as i64), "write"
+    assert NATIVE_OPEN == (Syscall.Open as i64), "open"
+    assert NATIVE_CLOSE == (Syscall.Close as i64), "close"
+    assert NATIVE_STAT == (Syscall.Stat as i64), "stat"
+    assert NATIVE_FSTAT == (Syscall.Fstat as i64), "fstat"
+    assert NATIVE_GETDENTS == (Syscall.Getdents64 as i64), "getdents"
+    assert NATIVE_EXIT == (Syscall.Exit as i64), "exit"
+    0
+
+[[test]]
+fn test_program_break_rounds_the_loaded_image() -> i32
+    let empty: Image = Image { loads: 0, entry: 0, phdr: 0, phent: 0, phnum: 0 }
+    assert empty.program_break().is_none(), "no loads"
+    match read_file("guest/hello-musl")
+        Err(_) =>
+            assert false, "guest/hello-musl is in the package"
+        Ok(text) =>
+            let bytes: Span<u8> = span_from_strview(text.as_view())
+            match plan_image(bytes, 0)
+                Err(_) =>
+                    assert false, "the musl hello plans"
+                Ok(image) =>
+                    match image.program_break()
+                        Some(brk) =>
+                            assert brk == (0x405000 as u64), "hello break"
+                        None =>
+                            assert false, "hello has a break"
+    match read_file("guest/busybox-musl")
+        Err(_) =>
+            assert false, "guest/busybox-musl is in the package"
+        Ok(text) =>
+            let bytes: Span<u8> = span_from_strview(text.as_view())
+            assert (bytes.len as u64) < ELF_FILE_MAX, "the file fits the window"
+            match plan_image(bytes, 0)
+                Err(_) =>
+                    assert false, "busybox plans"
+                Ok(image) =>
+                    assert image.entry == (0x4105ab as u64), "entry"
+                    assert image.loads == 4, "four loads"
+                    match image.within(USER_LO, USER_HI)
+                        Ok(_) => pass
+                        Err(_) =>
+                            assert false, "busybox sits in the user window"
+                    match image.program_break()
+                        Some(brk) =>
+                            assert brk == (0x426000 as u64), "busybox break"
+                        None =>
+                            assert false, "busybox has a break"
+    0
+
+[[test]]
+fn test_linux_stat_lays_out_the_x86_64_record() -> i32
+    var buf: [144]u8 = [0; 144]
+    assert write_linux_stat(@buf, StatClass.File, 7, 6, 9, 3), "a file fits"
+    assert word_at(@buf, 0) == (1 as u64), "dev"
+    assert word_at(@buf, 8) == (7 as u64), "ino"
+    assert word_at(@buf, 16) == (1 as u64), "nlink"
+    assert u32_at(@buf, 24) == (33188 as u64), "mode"
+    assert u32_at(@buf, 28) == 0, "uid"
+    assert word_at(@buf, 48) == (6 as u64), "size"
+    assert word_at(@buf, 56) == (4096 as u64), "blksize"
+    assert word_at(@buf, 64) == (1 as u64), "blocks"
+    assert word_at(@buf, 72) == (9 as u64), "atime"
+    assert word_at(@buf, 88) == (9 as u64), "mtime"
+    assert word_at(@buf, 104) == (9 as u64), "ctime"
+    assert word_at(@buf, 80) == (3 as u64), "nsec"
+    assert write_linux_stat(@buf, StatClass.Dir, 4, 0, 1, 0), "a directory"
+    assert word_at(@buf, 16) == (2 as u64), "directory nlink"
+    assert u32_at(@buf, 24) == (16877 as u64), "directory mode"
+    assert write_linux_stat(@buf, StatClass.Chr, 1, 0, 0, 0), "a console"
+    assert u32_at(@buf, 24) == (8630 as u64), "char mode"
+    assert write_linux_stat(@buf, StatClass.Fifo, 1, 0, 0, 0), "a pipe"
+    assert u32_at(@buf, 24) == (4534 as u64), "fifo mode"
+    var short: [8]u8 = [0; 8]
+    assert not write_linux_stat(@short, StatClass.File, 0, 0, 0, 0), "a short buffer"
+    assert LINUX_STAT_BYTES == 144, "the record is 144 bytes"
+    0
+
+[[test]]
+fn test_uname_fills_six_fields() -> i32
+    var buf: [390]u8 = [0; 390]
+    assert write_uname(@buf), "uname fits"
+    assert same_at(@buf, 0, "Linux"), "sysname"
+    assert buf[5] == 0, "sysname nul"
+    assert same_at(@buf, UNAME_FIELD, "harland"), "nodename"
+    assert same_at(@buf, UNAME_FIELD * 2, "6.1.0"), "release"
+    assert same_at(@buf, UNAME_FIELD * 3, "lx"), "version"
+    assert same_at(@buf, UNAME_FIELD * 4, "x86_64"), "machine"
+    assert same_at(@buf, UNAME_FIELD * 5, "(none)"), "domain"
+    assert UNAME_BYTES == 390, "six fields"
+    var short: [8]u8 = [0; 8]
+    assert not write_uname(@short), "a short buffer"
+    0
+
+[[test]]
+fn test_proc_lookup_names_the_tree() -> i32
+    match proc_lookup("/proc")
+        Dir(id) =>
+            assert id == PROC_ROOT, "root"
+        NotProc | Missing | File =>
+            assert false, "/proc is a directory"
+    match proc_lookup("/proc/")
+        Dir(id) =>
+            assert id == PROC_ROOT, "root slash"
+        NotProc | Missing | File =>
+            assert false, "/proc/ is a directory"
+    match proc_lookup("/proc/self")
+        Dir(id) =>
+            assert id == PROC_SELF, "self"
+        NotProc | Missing | File =>
+            assert false, "/proc/self is a directory"
+    match proc_lookup("/proc/self/status")
+        File(id) =>
+            assert id == PROC_STATUS, "status"
+        NotProc | Missing | Dir =>
+            assert false, "status is a file"
+    match proc_lookup("/proc/self/exe")
+        File(id) =>
+            assert id == PROC_EXE, "exe"
+        NotProc | Missing | Dir =>
+            assert false, "exe is a file"
+    match proc_lookup("/proc/cpuinfo")
+        Missing => pass
+        NotProc | File | Dir =>
+            assert false, "an unknown proc path is missing"
+    match proc_lookup("/procX")
+        NotProc => pass
+        Missing | File | Dir =>
+            assert false, "/procX is a host path"
+    match proc_lookup("/test/msg")
+        NotProc => pass
+        Missing | File | Dir =>
+            assert false, "a host path stays a host path"
+    0
+
+[[test]]
+fn test_proc_file_and_dirents() -> i32
+    var text: [64]u8 = [0; 64]
+    match proc_file(PROC_STATUS, @text)
+        Ok(n) =>
+            assert same_text(@text, n, "Name:\tsh\nPid:\t1\nPPid:\t0\n"), "status"
+        Err(_) =>
+            assert false, "status fits"
+    match proc_file(PROC_EXE, @text)
+        Ok(n) =>
+            assert same_text(@text, n, "/bin/sh"), "exe"
+        Err(_) =>
+            assert false, "exe fits"
+    var ents: [128]u8 = [0; 128]
+    match write_dirent(@ents, 0, 6, 1, DT_DIR, "self")
+        Some(n) =>
+            assert n == 24, "self is one aligned record"
+            assert word_at(@ents, 0) == (6 as u64), "ino"
+            assert ents[18] == DT_DIR, "directory type"
+            assert ents[19] == 's' and ents[20] == 'e' and ents[23] == 0, "name"
+        None =>
+            assert false, "self fits"
+    match proc_dirents(PROC_ROOT, @ents)
+        Ok(n) =>
+            assert n == 24, "root lists self"
+            assert ents[18] == DT_DIR, "self is a directory"
+        Err(_) =>
+            assert false, "root fits"
+    match proc_dirents(PROC_SELF, @ents)
+        Ok(n) =>
+            assert n > 24, "self lists its files"
+            assert ents[18] == DT_REG, "status is a file"
+        Err(_) =>
+            assert false, "self fits"
+    var tiny: [8]u8 = [0; 8]
+    match proc_dirents(PROC_ROOT, @tiny)
+        Err(_) => pass
+        Ok(_) =>
+            assert false, "a short buffer does not hold a record"
+    0
+
+[[test]]
+fn test_join_path_absolute_and_relative() -> i32
+    var buf: [64]u8 = [0; 64]
+    match join_path("/proc/self", "status", @buf)
+        Ok(n) =>
+            assert same_text(@buf, n, "/proc/self/status"), "joined"
+        Err(_) =>
+            assert false, "the join fits"
+    match join_path("/proc/self/", "status", @buf)
+        Ok(n) =>
+            assert same_text(@buf, n, "/proc/self/status"), "one slash"
+        Err(_) =>
+            assert false, "the join fits"
+    match join_path("/tmp", "/abs", @buf)
+        Ok(n) =>
+            assert same_text(@buf, n, "/abs"), "absolute wins"
+        Err(_) =>
+            assert false, "the absolute path fits"
+    match join_path("", "rel", @buf)
+        Ok(n) =>
+            assert same_text(@buf, n, "rel"), "an empty directory"
+        Err(_) =>
+            assert false, "the relative path fits"
+    var raw: [4]u8 = ['a', 'b', 'c', 'd']
+    assert bytes_view(@raw, 2).eq("ab"), "a view of the first bytes"
+    var tiny: [4]u8 = [0; 4]
+    match join_path("/proc", "self", @tiny)
+        Err(_) => pass
+        Ok(_) =>
+            assert false, "a short buffer is long"
+    0
+
+[[test]]
+fn test_fd_table_reuses_the_lowest_slot() -> i32
+    var table: FdTable = FdTable.with_stdio()
+    assert table.host_of(1) == 1, "stdout is the host's"
+    match table.install_host(7, "/test/msg")
+        Ok(fd) =>
+            assert fd == 3, "the first free slot"
+            assert table.host_of(fd) == 7, "the host number"
+            var path: [32]u8 = [0; 32]
+            match table.copy_path(fd, @path)
+                Ok(n) =>
+                    assert same_text(@path, n, "/test/msg"), "stored path"
+                Err(_) =>
+                    assert false, "the path fits"
+            match table.close(fd)
+                Ok(plan) =>
+                    match plan
+                        Host(host) =>
+                            assert host == 7, "close the host descriptor"
+                        Local =>
+                            assert false, "a host file names its descriptor"
+                Err(_) =>
+                    assert false, "the slot is live"
+        Err(_) =>
+            assert false, "a free slot"
+    match table.install_proc(PROC_STATUS, false, "/proc/self/status")
+        Ok(fd) =>
+            assert fd == 3, "the slot is free again"
+            match table.kind_of(fd)
+                ProcFile => pass
+                Empty | Stdio | Host | ProcDir =>
+                    assert false, "a synthesized file"
+            assert table.host_of(fd) == -1, "no host descriptor"
+            match table.close(fd)
+                Ok(plan) =>
+                    match plan
+                        Local => pass
+                        Host(_) =>
+                            assert false, "a synthesized file stays local"
+                Err(_) =>
+                    assert false, "the slot closes"
+        Err(_) =>
+            assert false, "a free slot"
+    match table.close(1)
+        Ok(plan) =>
+            match plan
+                Local => pass
+                Host(_) =>
+                    assert false, "stdio stays local"
+        Err(_) =>
+            assert false, "stdout is open"
+    match table.kind_of(1)
+        Empty => pass
+        Stdio | Host | ProcFile | ProcDir =>
+            assert false, "stdout is closed"
+    match table.close(1)
+        Err(_) => pass
+        Ok(_) =>
+            assert false, "closing twice is bad"
+    var full: FdTable = FdTable.with_stdio()
+    var n: i64 = 0
+    while n < 13
+        match full.install_host(10 + n, "/x")
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "the free slots fill"
+        n += 1
+    match full.install_host(99, "/y")
+        Err(_) => pass
+        Ok(_) =>
+            assert false, "a full table"
+    0
+
+[[test]]
+fn test_fd_table_tracks_proc_id_and_position() -> i32
+    var table: FdTable = FdTable.with_stdio()
+    assert table.proc_of(1) == 0, "stdio is not a proc file"
+    assert table.pos_of(1) == 0, "stdio starts at the beginning"
+    table.set_pos(1, 4)
+    assert table.pos_of(1) == 4, "the position is stored"
+    table.set_pos(-1, 9)
+    assert table.pos_of(1) == 4, "an outside descriptor is left alone"
+    match table.install_proc(PROC_STATUS, false, "/proc/self/status")
+        Ok(fd) =>
+            assert table.proc_of(fd) == PROC_STATUS, "the synthesized id"
+            assert table.pos_of(fd) == 0, "a new file starts at zero"
+            table.set_pos(fd, 12)
+            assert table.pos_of(fd) == 12, "the read position moves"
+            assert table.proc_of(99) == 0, "an outside descriptor is not proc"
+        Err(_) =>
+            assert false, "a free slot"
+    0
+
+[[test]]
+fn test_break_query_and_the_guard_page() -> i32
+    var brk: GuestBreak = GuestBreak.start(0x426000, USER_HI)
+    assert brk.set(0) == (0x426000 as u64), "a query"
+    assert brk.set(0x428000) == (0x428000 as u64), "two pages"
+    assert brk.set(0) == (0x428000 as u64), "the query follows"
+    assert brk.set(0x400000) == (0x428000 as u64), "below the floor"
+    assert brk.set(0x426100) == (0x427000 as u64), "rounded up"
+    assert brk.set(USER_HI + 1) == (0x427000 as u64), "above the top"
+    brk.rewind(0x426000)
+    assert brk.set(0) == (0x426000 as u64), "rewound"
+    match anon_bytes(0)
+        None => pass
+        Some(_) =>
+            assert false, "no bytes is not a map"
+    match anon_bytes(1)
+        Some(n) =>
+            assert n == (4096 as u64), "one byte rounds up"
+        None =>
+            assert false, "one byte is a page"
+    match anon_bytes(4096)
+        Some(n) =>
+            assert n == (4096 as u64), "a page stays a page"
+        None =>
+            assert false, "a page is a page"
+    var pool: AnonSpace = AnonSpace.start(ANON_LO, STACK_LO)
+    match pool.place(0x426000, 4096, true, 0x426000, 0x428000)
+        Ok(placed) =>
+            match placed
+                Kept(addr) =>
+                    assert addr == (0x426000 as u64), "the guard address"
+                Fresh(_) =>
+                    assert false, "a guard takes no slot"
+        Err(_) =>
+            assert false, "the guard sits in the break"
+    match pool.place(0, 4096, false, 0x426000, 0x428000)
+        Ok(placed) =>
+            match placed
+                Fresh(addr) =>
+                    assert addr == ANON_LO, "the pool starts after the file"
+                Kept(_) =>
+                    assert false, "a fresh page is new"
+        Err(_) =>
+            assert false, "one page fits"
+    0
+
+[[test]]
+fn test_anon_map_bumps_and_splits() -> i32
+    var pool: AnonSpace = AnonSpace.start(0x1000, 0x1000 + 17 * 4096)
+    match pool.place(0, 12288, false, 0, 0)
+        Ok(placed) =>
+            match placed
+                Fresh(addr) =>
+                    assert addr == (0x1000 as u64), "three pages"
+                Kept(_) =>
+                    assert false, "the range is fresh"
+        Err(_) =>
+            assert false, "three pages fit"
+    match pool.release(0x2000, 4096)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the middle page"
+    assert pool.contains(0x1000, 4096), "the prefix stays"
+    assert not pool.contains(0x2000, 4096), "the middle is gone"
+    assert pool.contains(0x3000, 4096), "the suffix stays"
+    match pool.release(0x8000, 4096)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a hole is success"
+    match pool.release(0x1001, 4096)
+        Err(_) => pass
+        Ok(_) =>
+            assert false, "an unaligned address"
+    match pool.release(0x1000, 0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an empty unmap"
+    match pool.place(0, 4096, false, 0, 0)
+        Ok(placed) =>
+            match placed
+                Fresh(addr) =>
+                    assert addr == (0x4000 as u64), "the bump does not reuse the hole"
+                Kept(_) =>
+                    assert false, "the page is fresh"
+        Err(_) =>
+            assert false, "the bump has room"
+    var wide: AnonSpace = AnonSpace.start(0x100000, 0x100000 + 20 * 4096)
+    var n: i64 = 0
+    while n < 16
+        match wide.place(0, 4096, false, 0, 0)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "sixteen slots fill"
+        n += 1
+    match wide.place(0, 4096, false, 0, 0)
+        Err(_) => pass
+        Ok(_) =>
+            assert false, "the slot table is full"
+    0
+
+[[test]]
+fn test_arg_block_round_trips() -> i32
+    var page: [256]u8 = [0; 256]
+    match write_no_args(@page)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an empty block"
+    match read_arg_count(@page)
+        Ok(n) =>
+            assert n == 0, "hello has no arguments"
+        Err(_) =>
+            assert false, "the count reads"
+    let args: [3]StrView = ["sh", "-c", "echo a; echo b"]
+    match write_arg_block(@page, @args)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "three arguments fit"
+    match read_arg_count(@page)
+        Ok(n) =>
+            assert n == 3, "count"
+        Err(_) =>
+            assert false, "the count reads"
+    match read_arg(@page, 0)
+        Ok(text) =>
+            assert text.eq("sh"), "argv0"
+        Err(_) =>
+            assert false, "the first argument"
+    match read_arg(@page, 2)
+        Ok(text) =>
+            assert text.eq("echo a; echo b"), "the command"
+        Err(_) =>
+            assert false, "the third argument"
+    match read_arg(@page, 3)
+        Err(_) => pass
+        Ok(_) =>
+            assert false, "past the end"
+    var nine: [9]StrView = ["a", "b", "c", "d", "e", "f", "g", "h", "i"]
+    match write_arg_block(@page, @nine)
+        Err(_) => pass
+        Ok(_) =>
+            assert false, "nine is above the cap"
+    0
+
+[[test]]
+fn test_linux_argv_points_at_the_arguments() -> i32
+    var page: [4096]u8 = [0; 4096]
+    let top: u64 = 0x1000000
+    let args: [2]StrView = ["ls", "/test"]
+    match write_linux_argv(@page, top, 0x4105ab, 0x400040, 56, 4, @args)
+        Err(_) =>
+            assert false, "two arguments fit"
+        Ok(rsp) =>
+            assert (rsp & 15) == 0, "aligned"
+            let base: u64 = top - (4096 as u64)
+            let at: i64 = (rsp - base) as i64
+            assert word_at(@page, at) == (2 as u64), "argc"
+            let first: u64 = word_at(@page, at + 8)
+            let second: u64 = word_at(@page, at + 16)
+            assert word_at(@page, at + 24) == 0, "argv ends"
+            assert word_at(@page, at + 32) == 0, "envp is empty"
+            assert word_at(@page, at + 40) == (3 as u64), "AT_PHDR"
+            let a0: i64 = (first - base) as i64
+            let a1: i64 = (second - base) as i64
+            assert page[a0] == 'l' and page[a0 + 1] == 's' and page[a0 + 2] == 0, "ls"
+            assert page[a1] == '/' and page[a1 + 4] == 't' and page[a1 + 5] == 0, "/test"
+    match write_linux_argv(@page, top + 1, 0, 0, 0, 0, @args)
+        Err(_) => pass
+        Ok(_) =>
+            assert false, "a misaligned top"
+    0
