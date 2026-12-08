@@ -13,7 +13,7 @@ Everything here is both a usable system and a test case for the language.
 
 The language works. The compiler has three stages: `ritz0` (Python, the
 bootstrap), `ritz1_bootstrap` (built by ritz0) and `ritz1` (self-hosted,
-built by ritz1_bootstrap). The native `rz` builds packages with **ritz1** by
+built by ritz1_bootstrap). `rz` builds packages with **ritz1** by
 default; `ritz0` is still required to produce the first stage.
 
 The rest of the stack is at mixed maturity. Do not read a project table as a
@@ -50,9 +50,11 @@ Run commands from the workspace root:
 ./rz new hello --lib       # scaffold a new package
 ```
 
-`./rz` is a dispatcher: commands in [`tools/rz-routes`](tools/rz-routes) run
-the native Ritz `rz`, the rest run the Python `rz0`. On a fresh clone the
-first native command builds `rz` with `rz0` and caches it.
+`./rz` runs `rz`, the workspace CLI, written in Ritz (`projects/rz`). A
+command `rz` does not implement yet falls to `rz0`, the Python bootstrap of
+the build tool: [`tools/rz-routes`](tools/rz-routes) lists the commands `rz`
+serves, and that list grows until `rz0` serves nothing. On a fresh clone the
+first `./rz` command builds `rz` with `rz0` and caches it.
 `--compiler {ritz0,ritz1_bootstrap,ritz1}` selects a compiler stage
 explicitly.
 

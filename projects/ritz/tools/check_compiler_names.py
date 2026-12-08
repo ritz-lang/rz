@@ -32,7 +32,7 @@ ALLOWED = frozenset(
         "projects/ritz/tools/test_check_compiler_names.py",
         "projects/ritz/tools/test_compiler_names.py",
         "known-failures/README.md",
-        # Native rz takes the same --compiler values; build_one parses them,
+        # rz takes the same --compiler values; build_one parses them,
         # cache_key names them and its test pins the alias.
         "projects/rz/src/build_one.ritz",
         "projects/rz/lib/cache_key.ritz",

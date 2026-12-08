@@ -105,8 +105,8 @@ def test_standard_pins_are_ratchets():
 # sources), needs no build, and runs in low seconds alone - the repo-wide
 # siblings of the leftover guard in test_project_root_hygiene.py (one shared
 # `git ls-files -s` walk), the convenience-link sibling of the [[bin]] guard,
-# and the manifest/syscall/stray-tests/repo-cleanup/account-name checks.
-# ~3.3 s of that is the liveness walk; all 19 together are well under 5 s on
+# and the manifest/syscall/stray-tests/repo-cleanup/account-name/rz-name
+# checks.  ~3.3 s of that is the liveness walk; all 20 together are well under 5 s on
 # one worker.
 TREE_GUARDS = [
     "tools/test_project_root_hygiene.py::test_no_merge_or_editor_leftovers_tracked",
@@ -128,6 +128,7 @@ TREE_GUARDS = [
     "tools/test_build_stray_tests_dir.py::test_no_package_in_the_repo_has_stray_tests",
     "tools/test_repo_cleanup.py::test_no_transcripts_or_generated_assets_are_tracked",
     "tools/test_room_account.py::test_repo_names_no_account_dirs",
+    "tools/test_rz_names.py::test_old_cli_name_only_in_rename_notes",
 ]
 
 

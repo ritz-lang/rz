@@ -7,7 +7,7 @@ itself, unless the command names another with `--compiler` (then `ritz0` or
 The tools/ suite runs in CI's compiler-free `tools-tests` job, so this file
 cannot prove the default by compiling a package: it pins the two seams that
 decide it. The reference CLI (`rz0`) is imported and its parser inspected,
-and the native `rz` source is read for the same defaults, so a revert in
+and `rz`'s source is read for the same defaults, so a revert in
 either implementation turns this file red.
 """
 
@@ -54,7 +54,7 @@ class TestReferenceCli:
 
 @pytest.mark.unit
 class TestNativeRz:
-    """The native rz is what `./rz` dispatches to, so its source defaults
+    """`./rz` runs rz, so its source defaults
     must match the reference's."""
 
     def test_single_build_defaults_to_self_hosted(self):

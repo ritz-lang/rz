@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reference interface hashes for rz's store lookup (AGAST #5282).
 
-The native rz cannot walk a parsed module the way ritz0's
+rz cannot walk a parsed module the way ritz0's
 ``module_interface.interface_hash`` does, so it reads the digest that a front
 end recorded in the shared store, beside the module's interface text. This
 tool runs rz0's own ``module_interface`` over one real module closure, which
