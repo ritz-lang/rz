@@ -58,6 +58,7 @@ CONSOLE = KERNEL_SRC / "tty" / "console.ritz"
 # event bits) is a leaf the kernel takes from the driver_abi package.
 MODULES = {
     "syscall/errno.ritz": KERNEL_SRC / "syscall" / "errno.ritz",
+    "proc/runclock.ritz": KERNEL_SRC / "proc" / "runclock.ritz",
     "proc/table.ritz": KERNEL_SRC / "proc" / "table.ritz",
     "driver_abi/wait.ritz": HARLAND / "driver_abi" / "src" / "wait.ritz",
     "proc/waitset.ritz": KERNEL_SRC / "proc" / "waitset.ritz",

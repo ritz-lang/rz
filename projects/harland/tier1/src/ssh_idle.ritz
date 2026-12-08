@@ -1,0 +1,383 @@
+# ssh_idle: an open ssh session costs no CPU while nothing happens
+#
+# Usage: ssh_idle PORT USER
+#
+# Runs the shipped /bin/ssh on a pty against the hermetic sshd that
+# projects/ssh/tools/test_ssh_boot.sh starts on the host (10.0.2.2), and
+# reads every process's /sys/proc/<pid>/cpu_ns across a stretch in which
+# nothing is typed and nothing arrives. Each process, ssh and the netd that
+# carries its connection among them, parks until it has work and so runs a
+# few ms of the stretch; one that polls or spins runs most of it.
+#
+#   1  cpu_ns tells the two apart: this process's own grows across a spin
+#      and stays flat across a sleep
+#   2  at the password prompt (no key, so the server asks), ssh runs under
+#      SSH_BUDGET_PERCENT of an IDLE_MS stretch and every other process
+#      under IDLE_BUDGET_PERCENT; Ctrl-C then ends ssh
+#   3  in an interactive shell (the key at /keys/id_ed25519), once a typed
+#      line has run remotely, the same budget holds; `exit` then ends ssh
+#
+# Prints a `[ssh_idle] <phase>: <name> ran N ms of M ms` line for each
+# process that ran in a stretch and `[ssh_idle] PASS` when every claim held.
+# The exit code is the failing claim's (Failed.code).
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.fs { DirEntry, DirIter, dir_open, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.os.pid { process_id }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_strview, span_from_vec, span_of_bytes }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.term { Pty, pty_open }
+import ritzlib.time { sleep_ms }
+import ritzlib.timedread { wait_readable }
+import ritzlib.timer { now_millis }
+
+const SSH: StrView = "/bin/ssh"
+const SSH_HOST: StrView = "10.0.2.2"
+const SSH_KEY: StrView = "/keys/id_ed25519"
+const NS_PER_MS: i64 = 1_000_000
+
+# The quiet stretch each phase measures, the share of it any one process
+# may run, and the share ssh may.
+const IDLE_MS: i64 = 5000
+const IDLE_BUDGET_PERCENT: i64 = 10
+const SSH_BUDGET_PERCENT: i64 = 1
+# The control: a spin this long must show at least a tenth of it in
+# cpu_ns, and a sleep this long at most a tenth. The floor is low because
+# the spin shares its CPU and, under TCG on a busy host, gets as little as
+# a quarter of it. The spin reads the clock once per SPIN_CHECK
+# iterations, so it runs in user mode rather than in clock_gettime.
+const SPIN_MS: i64 = 400
+const SLEEP_MS: i64 = 1000
+const SPIN_CHECK: i64 = 100_000
+# How long ssh may take to reach a prompt or run a line (TCG is slow), how
+# often an unanswered shell line is typed again (keys typed before ssh takes
+# the terminal raw are flushed), and how long it may take to exit.
+const REACH_MS: i64 = 180_000
+const RESEND_MS: i64 = 5000
+const EXIT_MS: i64 = 60_000
+const PUMP_MS: i32 = 100
+const READ_CHUNK: i64 = 512
+
+# A line only a remote shell that ran it shows: the typed text is
+# `$((6*7))`, never 42.
+const SHELL_PROBE: StrView = "echo READY$((6*7))\n"
+const SHELL_MARK: StrView = "READY42"
+const PASSWORD_PROMPT: StrView = "password:"
+const CTRL_C: StrView = "\x03"
+const EXIT_LINE: StrView = "exit\n"
+
+# Which claim failed.
+enum Failed
+    Usage
+    CpuNsUnreadable
+    SpinNotCounted
+    SleepCounted
+    NoPty
+    SpawnFailed(Errno)
+    NoPrompt
+    PromptSpins(ProcTime)     # a process and the ms it ran in the stretch
+    PromptDidNotEnd
+    NoShell
+    ShellSpins(ProcTime)
+    ShellDidNotEnd
+
+impl Failed
+    # The process exit code for this failure.
+    fn code(self: @Failed) -> i32
+        match *self
+            Usage => 2
+            CpuNsUnreadable => 10
+            SpinNotCounted => 11
+            SleepCounted => 12
+            NoPty => 20
+            SpawnFailed(_) => 21
+            NoPrompt => 22
+            PromptSpins(_) => 23
+            PromptDidNotEnd => 24
+            NoShell => 30
+            ShellSpins(_) => 31
+            ShellDidNotEnd => 32
+
+    # Print what failed.
+    fn report(self: @Failed)
+        match *self
+            Usage => print("[ssh_idle] usage: ssh_idle PORT USER\n")
+            CpuNsUnreadable => print("[ssh_idle] FAIL: /sys/proc/<pid>/cpu_ns is not a number\n")
+            SpinNotCounted => print("[ssh_idle] FAIL: cpu_ns did not count a spin\n")
+            SleepCounted => print("[ssh_idle] FAIL: cpu_ns counted a sleep\n")
+            NoPty => print("[ssh_idle] FAIL: pty_open\n")
+            SpawnFailed(e) => print("[ssh_idle] FAIL: spawn /bin/ssh: {e.code()}\n")
+            NoPrompt => print("[ssh_idle] FAIL: ssh never asked for a password\n")
+            PromptSpins(busy) =>
+                print("[ssh_idle] FAIL: pid {busy.pid} ran {busy.ms} ms of {IDLE_MS}")
+                print(" at the password prompt\n")
+            PromptDidNotEnd => print("[ssh_idle] FAIL: Ctrl-C at the prompt did not end ssh\n")
+            NoShell => print("[ssh_idle] FAIL: the remote shell never ran a typed line\n")
+            ShellSpins(busy) =>
+                print("[ssh_idle] FAIL: pid {busy.pid} ran {busy.ms} ms of {IDLE_MS}")
+                print(" in an idle shell\n")
+            ShellDidNotEnd => print("[ssh_idle] FAIL: exit in the remote shell did not end ssh\n")
+
+# The ms process `pid` has run on a CPU, from /sys/proc/<pid>/cpu_ns.
+fn cpu_ms(pid: i32) -> Result<i64, Failed>
+    var path: String = string_new()
+    format_into(@&path, "/sys/proc/{pid}/cpu_ns")
+    let text: String = match read_file(path.as_view())
+        Ok(value) => value
+        Err(_) => return Err(Failed.CpuNsUnreadable)
+    match text.as_view().trim().parse_i64()
+        Some(ns) => Ok(ns / NS_PER_MS)
+        None => Err(Failed.CpuNsUnreadable)
+
+# Count up, so the spin's loop has a side effect to keep.
+var g_spins: i64 = 0
+
+# Run in user mode until the clock reaches `end`, reading it once per
+# SPIN_CHECK iterations.
+fn spin_until(end: i64)
+    while now_millis() < end
+        for _ in 0..SPIN_CHECK
+            g_spins += 1
+
+# Claim 1: this process's cpu_ns grows across a spin and not across a sleep.
+fn check_cpu_ns() -> Result<(), Failed>
+    let me: i32 = process_id()
+    let before_spin: i64 = cpu_ms(me)?
+    spin_until(now_millis() + SPIN_MS)
+    let after_spin: i64 = cpu_ms(me)?
+    sleep_ms(SLEEP_MS as i32)
+    let after_sleep: i64 = cpu_ms(me)?
+    let spun: i64 = after_spin - before_spin
+    let slept: i64 = after_sleep - after_spin
+    print("[ssh_idle] control: a {SPIN_MS} ms spin ran {spun} ms,")
+    print(" a {SLEEP_MS} ms sleep {slept} ms\n")
+    if spun < SPIN_MS / 10
+        return Err(Failed.SpinNotCounted)
+    if slept > SLEEP_MS / 10
+        return Err(Failed.SleepCounted)
+    Ok(())
+
+# /bin/ssh with `args` (argv[0] included) on `pty`'s slave.
+fn spawn_ssh(pty: @Pty, args: Span<StrView>) -> Result<Child, Failed>
+    var cmd: Command = command(SSH, args)
+    cmd.stdin_from(pty.slave_fd())
+    cmd.stdout_to(pty.slave_fd())
+    cmd.stderr_to(pty.slave_fd())
+    match cmd.spawn()
+        Ok(child) => Ok(child)
+        Err(e) => Err(Failed.SpawnFailed(e))
+
+# The terminal's side of a pty: what ssh has written to it so far.
+struct Screen
+    master: Fd
+    seen: Vec<u8>
+
+impl Screen
+    # Wait up to `wait_ms` for output and keep what came.
+    fn pump(self: @&Screen, wait_ms: i32)
+        match wait_readable(self.master.raw(), wait_ms)
+            Ok(ready) =>
+                if not ready
+                    return
+            Err(_) => return
+        var chunk: [READ_CHUNK]u8
+        let span: [u8] = span_of_bytes<[READ_CHUNK]u8>(@&chunk)
+        match self.master.read(span)
+            Ok(n) =>
+                if n > 0
+                    self.seen.push_span(span[0..n])
+            Err(_) => pass
+
+    fn shows(self: @Screen, text: StrView) -> bool
+        span_from_vec<u8>(@self.seen).as_strview().contains(text)
+
+    # Type `text`, as a terminal would send it.
+    fn send(self: @Screen, text: StrView)
+        match self.master.write_all(span_from_strview(text))
+            Ok(_) => pass
+            Err(_) => pass
+
+    # Keep reading for `ms`, so ssh never waits on a full pty.
+    fn drain_for(self: @&Screen, ms: i64)
+        let end: i64 = now_millis() + ms
+        while now_millis() < end
+            self.pump(PUMP_MS)
+
+    # True once `text` shows, typing `resend` (when not empty) again every
+    # RESEND_MS until it does; false after REACH_MS.
+    fn await_text(self: @&Screen, text: StrView, resend: StrView) -> bool
+        let give_up: i64 = now_millis() + REACH_MS
+        var typed_at: i64 = 0
+        while now_millis() < give_up
+            if self.shows(text)
+                return true
+            if resend.len > 0 and now_millis() - typed_at >= RESEND_MS
+                self.send(resend)
+                typed_at = now_millis()
+            self.pump(PUMP_MS)
+        self.shows(text)
+
+# One process's CPU time: at a moment, or across a stretch.
+struct ProcTime
+    pid: i32
+    ms: i64
+
+# Every live process's CPU time now, but this one's.
+fn others_times() -> Vec<ProcTime>
+    var out: Vec<ProcTime> = vec_new<ProcTime>()
+    let me: i32 = process_id()
+    var it: DirIter = match dir_open("/sys/proc")
+        Ok(d) => d
+        Err(_) => return out
+    loop
+        let e: DirEntry = match it.next_entry()
+            Some(entry) => entry
+            None => break
+        let pid: i32 = match e.name.parse_i64()
+            Some(n) => n as i32
+            None => continue
+        if pid == me
+            continue
+        # A process that exited since the listing has no file to read.
+        match cpu_ms(pid)
+            Ok(ms) => out.push(ProcTime { pid: pid, ms: ms })
+            Err(_) => pass
+    out
+
+# The name /sys gives process `pid`, or "" once it has gone.
+fn proc_name(pid: i32) -> String
+    var path: String = string_new()
+    format_into(@&path, "/sys/proc/{pid}/name")
+    match read_file(path.as_view())
+        Ok(name) => string_from(name.as_view().trim())
+        Err(_) => string_new()
+
+# The share of an IDLE_MS stretch process `pid` may run: ssh's own is
+# smaller, since a client that waits on its socket and its keyboard at once
+# wakes only for its park slices.
+fn budget_percent(pid: i32, ssh: i32) -> i64
+    if pid == ssh
+        return SSH_BUDGET_PERCENT
+    IDLE_BUDGET_PERCENT
+
+# The first process that ran past its budget between `before` and `after`,
+# or None; every process that ran at all is reported under `phase`. A
+# process in only one of the two lists started or ended in the stretch and
+# is not counted.
+fn over_budget(phase: StrView, ssh: i32, before: @Vec<ProcTime>,
+               after: @Vec<ProcTime>) -> Option<ProcTime>
+    var over: Option<ProcTime> = None
+    for i in 0..after.len()
+        let now: ProcTime = after[i]
+        for j in 0..before.len()
+            let past: ProcTime = before[j]
+            if past.pid != now.pid
+                continue
+            let ran: i64 = now.ms - past.ms
+            if ran <= 0
+                continue
+            let name: String = proc_name(now.pid)
+            print("[ssh_idle] {phase}: {name.as_view()} (pid {now.pid})")
+            print(" ran {ran} ms of {IDLE_MS} ms\n")
+            if ran * 100 > IDLE_MS * budget_percent(now.pid, ssh) and over.is_none()
+                over = Some(ProcTime { pid: now.pid, ms: ran })
+    over
+
+# Across an IDLE_MS stretch in which nothing is typed, with the terminal
+# kept drained: the first process, ssh (`ssh`) or another, that ran past
+# its budget, or None.
+fn idle_cost(phase: StrView, ssh: @Child, screen: @&Screen) -> Option<ProcTime>
+    let before: Vec<ProcTime> = others_times()
+    screen.drain_for(IDLE_MS)
+    let after: Vec<ProcTime> = others_times()
+    over_budget(phase, ssh.pid(), @before, @after)
+
+# True once `child` has exited, keeping the terminal drained; false after
+# EXIT_MS.
+fn await_exit(child: @&Child, screen: @&Screen) -> bool
+    let give_up: i64 = now_millis() + EXIT_MS
+    while now_millis() < give_up
+        match child.try_wait()
+            Ok(state) =>
+                if state.is_some()
+                    return true
+            Err(_) => return true
+        screen.pump(PUMP_MS)
+    false
+
+# Stop `child` after a failed claim; the claim is what is reported.
+fn abandon(child: @&Child)
+    match child.kill()
+        Ok(_) => pass
+        Err(_) => pass
+    match child.wait()
+        Ok(_) => pass
+        Err(_) => pass
+
+# Claim 2: idle at the password prompt.
+fn check_prompt(port: StrView, user: StrView) -> Result<(), Failed>
+    var pty: Pty = match pty_open()
+        Ok(value) => value
+        Err(_) => return Err(Failed.NoPty)
+    let args: [6]StrView = ["ssh", "-p", port, "-l", user, SSH_HOST]
+    var child: Child = spawn_ssh(@pty, @args)?
+    var screen: Screen = Screen { master: *pty.master_fd(), seen: vec_new<u8>() }
+    if not screen.await_text(PASSWORD_PROMPT, "")
+        abandon(@&child)
+        return Err(Failed.NoPrompt)
+    let over: Option<ProcTime> = idle_cost("prompt", @child, @&screen)
+    screen.send(CTRL_C)
+    let ended: bool = await_exit(@&child, @&screen)
+    if not ended
+        abandon(@&child)
+    match over
+        Some(busy) => return Err(Failed.PromptSpins(busy))
+        None => pass
+    if not ended
+        return Err(Failed.PromptDidNotEnd)
+    Ok(())
+
+# Claim 3: idle in an interactive shell.
+fn check_shell(port: StrView, user: StrView) -> Result<(), Failed>
+    var pty: Pty = match pty_open()
+        Ok(value) => value
+        Err(_) => return Err(Failed.NoPty)
+    let args: [8]StrView = ["ssh", "-i", SSH_KEY, "-p", port, "-l", user, SSH_HOST]
+    var child: Child = spawn_ssh(@pty, @args)?
+    var screen: Screen = Screen { master: *pty.master_fd(), seen: vec_new<u8>() }
+    if not screen.await_text(SHELL_MARK, SHELL_PROBE)
+        abandon(@&child)
+        return Err(Failed.NoShell)
+    let over: Option<ProcTime> = idle_cost("shell", @child, @&screen)
+    screen.send(EXIT_LINE)
+    let ended: bool = await_exit(@&child, @&screen)
+    if not ended
+        abandon(@&child)
+    match over
+        Some(busy) => return Err(Failed.ShellSpins(busy))
+        None => pass
+    if not ended
+        return Err(Failed.ShellDidNotEnd)
+    Ok(())
+
+fn run(args: Span<StrView>) -> Result<(), Failed>
+    if args.len != 3
+        return Err(Failed.Usage)
+    check_cpu_ns()?
+    check_prompt(args[1], args[2])?
+    check_shell(args[1], args[2])
+
+pub fn main(args: Span<StrView>) -> i32
+    match run(args)
+        Ok(_) =>
+            print("[ssh_idle] PASS\n")
+            0
+        Err(failed) =>
+            failed.report()
+            failed.code()

@@ -68,10 +68,12 @@
 # peer has closed, until the messages are read. WaitRequest.flags WAIT_INPUT
 # adds the input device, {0, EVENT_INPUT} after the inbox records while it
 # has records to read, for a caller holding CAP_TYPE_INPUT with READ (else
-# Errno.Perm); any other flag
-# is Errno.Inval. A send, a close or a key wakes the wait, so a display
-# server parks on its clients and the keyboard instead of polling them on a
-# timer.
+# Errno.Perm). WAIT_STDIN adds the caller's fd 0, {0, EVENT_STDIN} last,
+# while a read of it would not block (poll.ritz stdin_readable); console
+# input and any pipe or pty change wake the wait to look again. Any other
+# flag is Errno.Inval. A send, a close or a key wakes the wait, so a display
+# server parks on its clients and the keyboard, and a terminal client on
+# its connection and its stdin, instead of polling them on a timer.
 #
 # ShmWait (229): shm_wait(*WaitRequest) is the same wait with no IRQ, for a
 # process with no IRQ capability (the ring-2 service). Its deadline is
@@ -113,8 +115,10 @@ import proc.waitset {
 }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import syscall.runtime.input { input_records_pending }
+import syscall.runtime.poll { stdin_readable }
 import driver_abi.wait {
-    WaitRequest, WaitSource, WaitEvent, EVENT_ATTACH, EVENT_INPUT, WAIT_FLAGS, WAIT_INPUT,
+    WaitRequest, WaitSource, WaitEvent, EVENT_ATTACH, EVENT_INPUT, EVENT_STDIN, WAIT_FLAGS,
+    WAIT_INPUT, WAIT_STDIN,
     WAIT_SOURCE_CAP, WAIT_OUT_CAP, WAIT_NOTIFY_CAP, DEVICE_WAIT_MS,
 }
 import mm.pmm { PAGE_SIZE }
@@ -227,6 +231,8 @@ fn copy_request(pid: u32, ureq: *WaitRequest, plan: WaitPlan) -> RequestCheck
         if not cap_process_has(pid, CAP_TYPE_INPUT, CAP_RIGHT_READ)
             return RequestCheck.Refused(Errno.Perm)
         checked.plan.add_input()
+    if (req.flags & WAIT_STDIN) != 0
+        checked.plan.add_stdin()
     if uptr_check_write(req.out as *u8, req.out_cap as u64 * sizeof(WaitEvent) as u64) != 0
         return RequestCheck.Refused(Errno.Fault)
     checked.out = req.out
@@ -277,6 +283,8 @@ fn wait_collect(pid: u32, ureq: *WaitRequest, checked: *CheckedRequest, deadline
         var got: Collected = waitset_collect(@checked.plan, pid as u64, checked.out_cap)
         if checked.plan.with_input and input_records_pending()
             let _ = got.add(0, EVENT_INPUT, checked.out_cap)
+        if checked.plan.with_stdin and stdin_readable()
+            let _ = got.add(0, EVENT_STDIN, checked.out_cap)
         if got.count > 0
             var i: u32 = 0
             while i < got.count
@@ -298,7 +306,8 @@ fn wait_collect(pid: u32, ureq: *WaitRequest, checked: *CheckedRequest, deadline
         # above keeps it running ("sleep.announce", "sleep.recheck").
         proc_block(BLOCK_WAIT, 0)
         let input: bool = checked.plan.with_input and input_records_pending()
-        if input or waitset_pending(@checked.plan, pid as u64)
+        let stdin: bool = checked.plan.with_stdin and stdin_readable()
+        if input or stdin or waitset_pending(@checked.plan, pid as u64)
             proc_unblock_current()
         sched_block()
     waitset_disarm(slot)
