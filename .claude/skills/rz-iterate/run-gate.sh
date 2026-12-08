@@ -341,11 +341,14 @@ fi
 # objects an earlier base left behind.  Reusing it is how #1497 got 30 bogus
 # failures from stale struct layouts (AGAST #1659).
 #
-# `make smoke` first (AGAST #1803): a fully broken commit fails in ~2 min, not
-# ~26.  main.yml's toolchain job also starts with "Smoke"; ci-local skips it
-# (`--skip Smoke`, AGAST #1897) rather than pay ~30 s to run it again.
-# build-all, test-all, tools-tests and the toolchain job then run
-# concurrently (--parallel, AGAST #5057), and the four jobs that need the
+# Smoke (AGAST #1803) is the toolchain job's first step, so a fully broken
+# commit fails in minutes: every job that compiles needs that job, and
+# tools-tests, the one beside it, is cancelled by --fail-fast.  It runs there,
+# not ahead of ci-local in this tree, because the toolchain job's checkout is
+# where its ritz1_bootstrap gets used (AGAST #6103): the toolchain job builds
+# ritz1_bootstrap, ritz1 and the native rz once and hands them to every job
+# that needs them.  tools-tests and the toolchain job run concurrently
+# (--parallel, AGAST #5057), and the jobs that need the
 # toolchain job's build start together once it passes (AGAST #5901): GitHub
 # runs the jobs in parallel on separate runners, so the gate's wall time is
 # its slowest chain of jobs, not their sum.  ci-local gives each running job
@@ -369,12 +372,13 @@ fi
 # RZ_GATE_BASE; a room gate uses its merge-base with origin/main.  A base
 # that doesn't resolve is dropped, and no base means the step runs.
 #
-# The bootstrap jobs (AGAST #5476, #5901): they carry the self-host rebuild and the
-# three-way differential, which a userland-only diff cannot change.  When
-# tools/compiler_scope.py says no change since the base can reach the
-# compiler, they are left out and the remaining jobs build against the
-# prebuilt/seed compiler (make's SEED=auto, #5073; a published exact
-# toolchain is still seeded first, #5072).  The classifier fails safe: any
+# The bootstrap jobs (AGAST #5476, #5901): the four that need the toolchain
+# job's build carry the compiler suites and the three-way differential, which
+# a userland-only diff cannot change.  When tools/compiler_scope.py says no
+# change since the base can reach the compiler, they are left out; the
+# toolchain job still builds the compiler (from make's SEED=auto, #5073, or a
+# published exact toolchain, #5072) and hands it to build-all and test-all
+# (AGAST #6103).  The classifier fails safe: any
 # doubt, no base, or an unknown path keeps the full bootstrap.  Set
 # RZ_GATE_ALWAYS_BOOTSTRAP=1 to force it (recovery, and the delta baseline).
 #
@@ -393,18 +397,21 @@ SHA="$(git -C "$WT" rev-parse HEAD)"
 # Fetch-vs-build (AGAST #5072): the compiler is named by its own source key
 # (`toolchain-<key>`), not the whole staged tree.  When a build for this
 # commit's toolchain key is already published (a cache hit, or
-# RZ_TOOLCHAIN_PUBLISH_DIR/URL/DESCRIPTOR), seed its compiled bytes into the
-# gate's checkout and skip the bootstrap jobs -- the fixed-point result was
+# RZ_TOOLCHAIN_PUBLISH_DIR/URL/DESCRIPTOR), the toolchain job seeds its
+# compiled bytes and the gate skips the other bootstrap jobs -- the
+# fixed-point result was
 # recorded when the build was published.  With nothing published the gate
 # builds it as before; a trusted run (the train) publishes it for the
 # commits after it (toolchain_gate.plan's bootstrap=False).  A stub tree, a
 # missing tool, or any error leaves the default, full command untouched.
 TOOLCHAIN_FETCH=0
-# The self-host rebuild and the differential live in the bootstrap jobs
-# (`toolchain` and the four that need it, AGAST #5901); the other three jobs
-# need a compiler but not this commit's bootstrap (AGAST #5476).
-COMPILER_JOBS="--job build-all --job test-all --job tools-tests"
-TOOLCHAIN_JOBS="$COMPILER_JOBS --job toolchain --job compiler-suites --job selfhosted-build --job selfhosted-test --job selfhosted-os"
+# The compiler suites and the self-hosted sweeps live in the four jobs that
+# need the toolchain job beside build-all and test-all (AGAST #5901); those
+# two and tools-tests need a compiler but not this commit's compiler suites
+# (AGAST #5476), and the toolchain job builds or fetches the compiler they
+# all take (AGAST #6103).
+COMPILER_JOBS="--job build-all --job test-all --job tools-tests --job toolchain"
+TOOLCHAIN_JOBS="$COMPILER_JOBS --job compiler-suites --job selfhosted-build --job selfhosted-test --job selfhosted-os"
 TOOLCHAIN_KEY=""
 TOOLCHAIN_CACHE=""
 # RZ_GATE_COMPILER=1 builds it here whatever is published: a forced compiler
@@ -458,8 +465,8 @@ if [[ -z "${RZ_GATE_CMD:-}" && "${RZ_GATE_COMPILER:-}" != 1 \
 fi
 # AGAST #5476: nothing published for this commit's key does not by itself
 # require a bootstrap -- a userland-only diff cannot change the compiler, so
-# the other jobs build against make's seed compiler (SEED=auto, #5073) and
-# the self-host rebuild + differential are left out.  The classifier fails
+# the toolchain job builds from make's seed compiler (SEED=auto, #5073) and
+# the compiler suites + differential are left out.  The classifier fails
 # safe: an unknown path, no base or any error keeps the full job.  A
 # published exact toolchain (above) already seeded the bytes and needs no
 # classifier.  RZ_GATE_ALWAYS_BOOTSTRAP=1 forces the baseline.
@@ -486,19 +493,10 @@ case "${RZ_GATE_COMPILER:-}" in
     1) COMPILER_GATE="--compiler-gate run" ;;
     0) COMPILER_GATE="--compiler-gate auto" ;;
 esac
-# The seed runs after the wipes below and before make: the checkout's
-# sources are its own, only the compiled bytes come from the artifact.
-SEED=""
-if [[ "$TOOLCHAIN_FETCH" = 1 ]]; then
-    SEED="python3 projects/ritz/tools/toolchain_gate.py seed $SHA --key $TOOLCHAIN_KEY${TOOLCHAIN_CACHE:+ --cache $TOOLCHAIN_CACHE} --checkout . && "
-fi
-# `--skip Smoke` names a step in the toolchain job only (AGAST #1897). A
-# userland-scoped gate drops that job, and ci-local refuses a --skip that
-# matches no selected step, so the flag goes with the job: a deckard/prism
-# train gated only userland jobs and the gate died before its first step.
-SKIP_SMOKE="--skip Smoke"
-[[ "$TOOLCHAIN_JOBS" == *"--job toolchain"* ]] || SKIP_SMOKE=""
-CMD="${RZ_GATE_CMD:-rm -rf projects/ritz/.regression projects/ritz/ritz1/build && ${SEED}make -C projects/ritz smoke && make -C projects/ritz ci-local ARGS=\"--fail-fast --parallel ${SKIP_SMOKE:+$SKIP_SMOKE }${BASE:+--diff-base $BASE }${COMPILER_GATE:+$COMPILER_GATE }${TOOLCHAIN_JOBS}\"}"
+# A fetched toolchain is seeded by the toolchain job's build step
+# (scripts/toolchain-build.sh asks the same plan), in the checkout it hands
+# off from; the unit's environment names the cache the plan unpacked into.
+CMD="${RZ_GATE_CMD:-rm -rf projects/ritz/.regression projects/ritz/ritz1/build && make -C projects/ritz ci-local ARGS=\"--fail-fast --parallel ${BASE:+--diff-base $BASE }${COMPILER_GATE:+$COMPILER_GATE }${TOOLCHAIN_JOBS}\"}"
 UNIT="ritz-gate-$NAME"
 TREE="$GATES/.trees/$UNIT"
 # The gate's own exec-able TMPDIR, beside its checkout (AGAST #3704).
@@ -838,6 +836,9 @@ if [[ -n "$TOOLCHAIN_PUBLISH_DIR" ]]; then
 fi
 if [[ -n "$TOOLCHAIN_URL" ]]; then
     TOOLCHAIN_ENV+=(--setenv=RZ_TOOLCHAIN_URL="$TOOLCHAIN_URL")
+fi
+if [[ -n "$TOOLCHAIN_CACHE" ]]; then
+    TOOLCHAIN_ENV+=(--setenv=RZ_TOOLCHAIN_CACHE="$TOOLCHAIN_CACHE")
 fi
 
 systemd-run --user --quiet --unit="$UNIT" --collect --working-directory="$WT" \

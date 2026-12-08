@@ -737,7 +737,7 @@ those four back. So:
 | `build-all` (`./rz build --all`) | yes (#2141) | yes |
 | `test-all` (`./rz test --all`) | yes (#3969, Aaron 2026-11-18) | yes |
 | `tools-tests` (the tools/ suite, own job) | yes (#5409: ~266 s leaves the bootstrap chain, so the gate's wall is the slowest job) | yes |
-| `toolchain` (smoke, then builds ritz1_bootstrap + ritz1 once and hands the build to the four jobs below, which `needs: toolchain` and run side by side) | yes (#5901: the old serial `bootstrap` job, split) | yes |
+| `toolchain` (smoke, then builds ritz1_bootstrap + ritz1 and the native rz once and hands them to `build-all`, `test-all` and the four jobs below, which `needs: toolchain` and run side by side; no other job builds a compiler, and ci-local fails a gate whose job log shows one built, #6103) | yes (#5901: the old serial `bootstrap` job, split) | yes |
 | `compiler-suites` (docs, examples, harness, ritz1-unit, ritz0, matrix-full, regression.sh) | yes | yes |
 | `selfhosted-build` (ritzlib tests, builder-matrix suites, every package built by the self-hosted compilers) | yes | yes |
 | `selfhosted-test` (every package's tests under ritz1_bootstrap) | yes | yes |

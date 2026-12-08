@@ -396,11 +396,13 @@ def test_gate_runner_runs_build_all_test_all_and_bootstrap():
     text = gate.read_text()
     cmd_line = next(line for line in text.splitlines() if line.startswith("CMD="))
     assert "${TOOLCHAIN_JOBS}" in cmd_line, cmd_line
-    # The three jobs that need a compiler but not this commit's bootstrap.
+    # The jobs that need a compiler but not this commit's compiler suites,
+    # with the toolchain job that builds it (AGAST #6103).
     compiler_line = next(line for line in text.splitlines()
                          if line.startswith("COMPILER_JOBS="))
     compiler_jobs = set(re.findall(r"--job ([A-Za-z0-9-]+)", compiler_line))
-    assert compiler_jobs == {"build-all", "test-all", "tools-tests"}, compiler_line
+    assert compiler_jobs == {"build-all", "test-all", "tools-tests",
+                             "toolchain"}, compiler_line
     # The default job list: all four, concurrently (AGAST #5057, #5409).
     jobs_line = next(line for line in text.splitlines()
                      if line.startswith("TOOLCHAIN_JOBS="))
@@ -1029,12 +1031,13 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
     the compiler sources, verified on the guest (#5233;
     tools/test_selfhost_boot.sh likewise), and ritz1 built on the guest
     and copied out (#5688; tools/test_selfbuild_boot.sh likewise). So does
-    building the ritz1 the boots stage Buddhafinger with (#4834, #5039:
-    `make -C projects/ritz ritz1_bootstrap`, which never exits 3), and ritz1's Harland
-    ELF (#4959: `./rz build ritz/ritz1`). A new step here must make the same
-    promise."""
+    seeding the toolchain job's build (#6103: the ritz1_bootstrap the boots
+    stage Buddhafinger with, #4834, #5039; toolchain-handoff.sh exits 1 or
+    2), and ritz1's Harland ELF (#4959: `./rz build ritz/ritz1`). A new step
+    here must make the same promise."""
     steps = [s for s in ci_local.load_steps() if s.job == "build-all" and not s.is_setup]
     assert [s.run.strip().splitlines()[-1] for s in steps] == [
+        "bash projects/ritz/scripts/toolchain-handoff.sh seed",
         BUILD_ALL,
         "bash projects/nexus/test/e2e_large_page.sh",
         "bash projects/valet/test/test_tls_socket.sh",
@@ -1045,7 +1048,6 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/valet/test/test_static_conn.sh",
         "bash projects/valet/test/test_cli.sh",
         "python3 projects/ritz/tools/smoke_stack",
-        "make -C projects/ritz ritz1_bootstrap",
         # ritz1's Harland ELF, the initramfs's /bin/ritz1_bootstrap (#4959).
         "./rz build ritz/ritz1",
         # The OS image, built once per compiler (#5062); every boot below
@@ -2294,6 +2296,17 @@ def test_the_handoff_script_refuses_what_it_cannot_hand_off(tmp_path):
         r = subprocess.run(["bash", str(script), *argv], cwd=repo, env={**base, **env},
                            capture_output=True, text=True)
         assert r.returncode == rc and says in r.stderr, (why, r.returncode, r.stderr)
+    # AGAST #6103: the native rz goes with the compilers, or every job that
+    # runs `./rz` builds it again.
+    build = repo / "projects/ritz/ritz1/build"
+    build.mkdir(parents=True)
+    for compiler in ("ritz1_bootstrap", "ritz1"):
+        (build / compiler).write_text("")
+        (build / compiler).chmod(0o755)
+    r = subprocess.run(["bash", str(script), "pack"], cwd=repo,
+                       env={**base, "RZ_TOOLCHAIN_HANDOFF": str(handoff)},
+                       capture_output=True, text=True)
+    assert r.returncode == 1 and "no projects/rz/build/debug/rz" in r.stderr, r.stderr
 
 
 @pytest.mark.integration
@@ -2355,6 +2368,42 @@ def test_a_job_whose_need_failed_never_starts(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert out.index("[Boot f] START") < out.index("[R] START")
     assert "[L] START" not in out and "[Boot o] START" not in out
+
+
+# AGAST #6103: the toolchain job builds ritz1_bootstrap, ritz1 and the native
+# rz once and hands them on.  A job's log that shows one built anywhere else,
+# or ritz1 linked twice, fails the gate: a hand-off that stopped working would
+# otherwise cost only time, and nobody reads the time.
+@pytest.mark.integration
+def test_a_job_that_builds_ritz1_itself_fails_the_gate(tmp_path, monkeypatch, capsys):
+    ritz1 = "=== Linking self-hosted ritz1 ===\n"
+    stage1 = "=== Linking ritz1_bootstrap ===\n"
+    native = "rz: building native rz (projects/rz) with rz0...\n"
+    for job, log, says in [
+            ("toolchain", stage1 + ritz1 + native, []),
+            ("toolchain", stage1 + stage1 + ritz1, []),
+            ("toolchain", "", []),
+            ("test-all", "PKG PASS rz\n", []),
+            ("toolchain", ritz1 + ritz1,
+             ["[toolchain] linked ritz1 2 times (the gate builds it once)"]),
+            ("test-all", native + stage1 + ritz1,
+             ["[test-all] built ritz1_bootstrap (the toolchain job hands it off)",
+              "[test-all] built ritz1 (the toolchain job hands it off)",
+              "[test-all] built the native rz (the toolchain job hands it off)"])]:
+        assert ci_local.compiler_builds(job, log) == says, (job, log)
+    # And the gate reads every job's log for them.
+    wf = tmp_path / "main.yml"
+    wf.write_text("jobs:\n"
+                  "  toolchain:\n    steps:\n      - name: Build\n"
+                  "        run: echo '=== Linking self-hosted ritz1 ==='\n"
+                  "  test-all:\n    needs: [toolchain]\n    steps:\n      - name: Test\n"
+                  "        run: echo '=== Linking self-hosted ritz1 ==='\n")
+    monkeypatch.setattr(ci_local, "WORKFLOW", wf)
+    monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
+    assert ci_local.main(["--parallel", "--job", "test-all"]) == 1
+    out = capsys.readouterr().out
+    assert "  - [test-all] built ritz1 (the toolchain job hands it off)" in out
+    assert "[toolchain] linked ritz1" not in out
 
 
 # AGAST #5903: the compiler steps run only when a change moves ritz1's build

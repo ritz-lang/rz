@@ -220,8 +220,9 @@ SETUP_STEP_MARKERS = ("install toolchain", "install ritz0 dependencies", "instal
 
 # AGAST #5901: the bootstrap chain, which was one serial `bootstrap` job.
 # `toolchain` builds ritz1_bootstrap + ritz1 and hands the build on; the
-# others `needs: toolchain` and run side by side.  The default selection, and
-# the set run-gate.sh drops when no change can reach the compiler.
+# others `needs: toolchain` and run side by side.  The default selection;
+# run-gate.sh drops all but `toolchain` when no change can reach the compiler
+# (build-all and test-all need it too, AGAST #6103).
 BOOTSTRAP_JOBS = ("toolchain", "compiler-suites", "selfhosted-build",
                   "selfhosted-test", "selfhosted-os")
 DEFAULT_JOBS = BOOTSTRAP_JOBS
@@ -232,6 +233,17 @@ DEFAULT_JOBS = BOOTSTRAP_JOBS
 # shared by every job's checkout, unless the caller names one.
 HANDOFF_ENV = "RZ_TOOLCHAIN_HANDOFF"
 HANDOFF_SEED_STEP = "Seed the toolchain job's build"
+
+# AGAST #6103: the job that builds ritz1_bootstrap, ritz1 and the native rz,
+# the gate's one build of each, and the line each build prints (ritz1's
+# Makefile, the `./rz` wrapper).  Any other job's log that prints one built
+# what the hand-off should have given it.
+TOOLCHAIN_JOB = "toolchain"
+COMPILER_BUILD_MARKERS = (
+    ("=== Linking ritz1_bootstrap ===", "ritz1_bootstrap"),
+    ("=== Linking self-hosted ritz1 ===", "ritz1"),
+    ("rz: building native rz ", "the native rz"),
+)
 
 # The names a gate's parallelism reaches each tool under (run-gate.sh, AGAST
 # #4971).  --parallel sets each to a running job's share (AGAST #5901).
@@ -1180,6 +1192,22 @@ def _report(failures: list[str], setup_errors: list[str], budgets: list[str],
     return 0
 
 
+def compiler_builds(job: str, log: str) -> list[str]:
+    """The compiler builds in `job`'s log that the gate should not have made
+    (AGAST #6103): any outside the toolchain job, and a second ritz1 link in
+    it.  The toolchain job may link ritz1_bootstrap twice: smoke builds it
+    with make's default seed, and a build seeded by a published toolchain's
+    key rebuilds it."""
+    found = []
+    for marker, what in COMPILER_BUILD_MARKERS:
+        n = sum(1 for line in log.splitlines() if line.startswith(marker))
+        if job != TOOLCHAIN_JOB and n:
+            found.append(f"[{job}] built {what} (the toolchain job hands it off)")
+        elif job == TOOLCHAIN_JOB and what == "ritz1" and n > 1:
+            found.append(f"[{job}] linked ritz1 {n} times (the gate builds it once)")
+    return found
+
+
 def _job_checkouts(selected: list[str]) -> tuple[dict[str, Path], Path | None]:
     """Give each job its own detached checkout, as GitHub's runners do.
 
@@ -1493,8 +1521,10 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
         print(f"[ci-local] job section: {job}", flush=True)
         print(f"{'=' * 70}", flush=True)
         if log_path.is_file():
-            sys.stdout.write(log_path.read_text())
+            log_text = log_path.read_text()
+            sys.stdout.write(log_text)
             sys.stdout.flush()
+            failures.extend(compiler_builds(job, log_text))
         if result is not None:
             failures.extend(result["failures"])
             setup_errors.extend(result["setup_errors"])

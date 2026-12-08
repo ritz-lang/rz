@@ -420,23 +420,22 @@ def test_smoke_is_first_gate_step_in_ci_toolchain_job():
 
 
 @pytest.mark.unit
-def test_run_gate_runs_smoke_before_ci_local():
+def test_run_gate_runs_smoke_as_the_toolchain_jobs_first_step():
+    """AGAST #1803: a broken commit fails in minutes.  AGAST #6103: smoke
+    runs as the toolchain job's first step, in that job's checkout, so the
+    ritz1_bootstrap it builds is the one the job hands off; run ahead of
+    ci-local, in the gate's own tree, it was a build no job used.  Every job
+    that compiles needs the toolchain job, so a red smoke still stops them
+    all before they start, and --fail-fast cancels the rest."""
     text = (REPO_ROOT / ".claude" / "skills" / "rz-iterate" / "run-gate.sh").read_text()
     m = re.search(r'^CMD="\$\{RZ_GATE_CMD:-(.*)\}"$', text, re.M)
     assert m, "default RZ_GATE_CMD not found"
     cmd = m.group(1).replace('\\"', '"')  # as bash expands the default
-    assert "make -C projects/ritz smoke &&" in cmd
-    assert cmd.index("smoke") < cmd.index("ci-local")
-    # Still a clean gate: the wipe comes before anything builds.
-    assert cmd.index("rm -rf") < cmd.index("smoke")
-    # AGAST #1897: ci-local must not run main.yml's Smoke step a second time.
-    # #5532: Smoke is a toolchain-job step (#5901), so the flag is
-    # conditional on that job.
-    assert re.search(r'^SKIP_SMOKE="--skip Smoke"$', text, re.M)
-    assert 'SKIP_SMOKE=""' in text, "a userland scope must drop the flag with the job"
-    assert '"--job toolchain"' in text
-    assert "${SKIP_SMOKE:+$SKIP_SMOKE }" in cmd, cmd
+    assert "smoke" not in cmd and "Smoke" not in cmd, cmd
     assert "--fail-fast" in cmd[cmd.index("ci-local"):]
+    compiler_line = next(line for line in text.splitlines()
+                         if line.startswith("COMPILER_JOBS="))
+    assert "--job toolchain" in compiler_line, compiler_line
 
 
 @pytest.mark.unit

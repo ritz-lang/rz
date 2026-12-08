@@ -216,6 +216,63 @@ def test_every_step_trap_that_removes_a_dir_makes_it_removable_first():
     assert not bad, bad
 
 
+#: A command that builds a host compiler: ritz1_bootstrap, ritz1, or the
+#: native rz (rz, rzrz and rz.harland, which `./rz` builds with ritz0 on its
+#: first native command).  `make smoke` builds ritz1_bootstrap.
+COMPILER_BUILD = re.compile(
+    r"\bmake smoke\b|toolchain-build\.sh|seed-cross-check\.sh|release-seed-check\.sh"
+    r"|\bmake\b[^\n]*\britz1[-_]bootstrap\b|\./rz --version\b")
+
+#: The toolchain job's steps that build one, pinned: each is the gate's one
+#: build of what it builds, and a new one is a decision, not a drift.
+TOOLCHAIN_BUILDS = [
+    "Smoke",
+    "Build ritz1_bootstrap + ritz1",
+    "Cross-check the ritz0-seeded and key-seeded bootstraps",
+    "Bootstrap from the tree's release seed (no ritz0)",
+    "Build the native rz (rz, rzrz, rz.harland)",
+]
+
+#: Gated jobs with the setup action that run no compiler: the tools/ suite
+#: builds no package and no compiler (test_tools_no_package_builds.py), so it
+#: starts at once rather than wait for the toolchain job.
+NO_COMPILER_JOBS = {"tools-tests"}
+
+
+@pytest.mark.unit
+def test_only_the_toolchain_job_builds_a_compiler():
+    """AGAST #6103: ritz1 was built by smoke, the toolchain job, test-all's own
+    checkout, the FDE step and read-set-audit, and every job that ran `./rz`
+    rebuilt rz, rzrz and rz.harland.  The toolchain job builds each once and
+    hands them on; every other job that compiles anything needs it and seeds
+    the hand-off before its first step that could build one."""
+    import ci_local
+
+    jobs = yaml.safe_load((WORKFLOWS / "main.yml").read_text())["jobs"]
+    builds = [(job, s.get("name")) for job, spec in jobs.items()
+              for s in spec.get("steps") or []
+              if COMPILER_BUILD.search(str(s.get("run", "")))]
+    assert builds == [("toolchain", name) for name in TOOLCHAIN_BUILDS], builds
+    toolchain = [s.get("name") for s in jobs["toolchain"]["steps"]]
+    pack = next(i for i, s in enumerate(jobs["toolchain"]["steps"])
+                if "toolchain-handoff.sh pack" in str(s.get("run", "")))
+    assert toolchain.index("Build the native rz (rz, rzrz, rz.harland)") < pack
+    consumers = [job for job, spec in jobs.items()
+                 if job != "toolchain" and job not in NO_COMPILER_JOBS
+                 and SETUP_ACTION in [s.get("uses") for s in spec.get("steps") or []]]
+    assert {"build-all", "test-all", "read-set-audit"} <= set(consumers), consumers
+    for job in consumers:
+        spec = jobs[job]
+        assert spec.get("needs") == ["toolchain"], job
+        steps = spec["steps"]
+        assert steps[2].get("uses") == "actions/download-artifact@v4", job
+        assert steps[3].get("name") == ci_local.HANDOFF_SEED_STEP, job
+    for job in NO_COMPILER_JOBS:
+        assert "needs" not in jobs[job], job
+        assert not [s for s in jobs[job]["steps"]
+                    if re.search(r"\./rz\b|\bmake\b", str(s.get("run", "")))], job
+
+
 @pytest.mark.unit
 def test_the_bootstrap_chain_is_a_toolchain_job_and_jobs_that_need_it():
     """AGAST #5901: the serial bootstrap job was the gate's critical path.
@@ -245,8 +302,7 @@ def test_the_bootstrap_chain_is_a_toolchain_job_and_jobs_that_need_it():
                   and s["with"]["name"] == "rz-toolchain-handoff")
     assert "rz-toolchain-handoff/" in upload["with"]["path"]
     dependents = [j for j, v in jobs.items() if v.get("needs") == ["toolchain"]]
-    assert len(dependents) >= 3, dependents
-    assert ["toolchain", *dependents] == list(ci_local.BOOTSTRAP_JOBS)
+    assert set(ci_local.BOOTSTRAP_JOBS) - {"toolchain"} <= set(dependents), dependents
     for job in dependents:
         steps = jobs[job]["steps"]
         assert steps[2].get("uses") == "actions/download-artifact@v4", job
