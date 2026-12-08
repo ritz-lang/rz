@@ -1,0 +1,146 @@
+# The one-page guest the V1 boot runs.
+#
+# 32-bit protected mode, paging off, so a guest linear address is the
+# guest physical address and only the nested tables translate. The kernel
+# is linked in the high half, so this is emitted as bytes rather than
+# compiled as a function. The immediates are the live syscall numbers:
+# Write is 1, ClockSettime is 95, VmTimer is 269. A2 renumbers VmTimer
+# with the rest; these constants move with it.
+
+import ritzlib.span
+
+const PAGE: i64 = 4096
+const U64_MAX: u64 = 18446744073709551615
+
+# Write. Matches Syscall.Write.
+pub const GUEST_SYS_WRITE: u32 = 1
+
+# clock_settime. Matches Syscall.ClockSettime. Pid 1 has no CAP_TYPE_CLOCK,
+# so this hypercall is the one that fails with Perm.
+pub const GUEST_SYS_CLOCK: u32 = 95
+
+# The one-shot timer. Matches Syscall.VmTimer.
+pub const GUEST_SYS_TIMER: u32 = 269
+
+# Vector the timer injects, and how many host TSC ticks the guest asks for.
+pub const GUEST_VECTOR: u32 = 32
+pub const GUEST_CYCLES: u32 = 200000
+
+pub const GUEST_IRQ_AT: i64 = 0x40
+pub const GUEST_PERM_AT: i64 = 0x60
+pub const GUEST_TEXT_AT: i64 = 0x80
+pub const GUEST_WOKE_AT: i64 = 0x90
+pub const GUEST_IDT_AT: i64 = 0x100
+pub const GUEST_GDT_AT: i64 = 0x220
+pub const GUEST_STACK_AT: u64 = 0xF00
+
+# 33 interrupt gates, the last of them the timer vector.
+pub const GUEST_IDT_LIMIT: u16 = 263
+
+# Null, code, data.
+pub const GUEST_GDT_LIMIT: u16 = 23
+
+pub const GUEST_TEXT_LEN: u64 = 9
+pub const GUEST_WOKE_LEN: u64 = 8
+
+const GUEST_TEXT: [9]u8 = [0x76, 0x6d, 0x2d, 0x67, 0x75, 0x65, 0x73, 0x74, 0x0a]
+const GUEST_WOKE: [8]u8 = [0x76, 0x6d, 0x2d, 0x77, 0x6f, 0x6b, 0x65, 0x0a]
+
+# eax=0 ecx=1 edx=2 ebx=3 esp=4 ebp=5 esi=6 edi=7. B8+reg, then imm32.
+const REG_EAX: u8 = 0
+const REG_EDX: u8 = 2
+const REG_ESI: u8 = 6
+const REG_EDI: u8 = 7
+
+fn fits(gpa: u64) -> bool
+    (gpa & 4095) == 0 and gpa <= U64_MAX - 4096
+
+fn put(page: [u8], at: i64, b: u8)
+    page[at] = b
+
+fn put_u16(page: [u8], at: i64, v: u16)
+    put(page, at, (v & 0xFF) as u8)
+    put(page, at + 1, ((v >> 8) & 0xFF) as u8)
+
+fn put_u32(page: [u8], at: i64, v: u32)
+    put(page, at, (v & 0xFF) as u8)
+    put(page, at + 1, ((v >> 8) & 0xFF) as u8)
+    put(page, at + 2, ((v >> 16) & 0xFF) as u8)
+    put(page, at + 3, ((v >> 24) & 0xFF) as u8)
+
+# mov r32, imm32. Returns the next offset.
+fn put_mov(page: [u8], at: i64, reg: u8, imm: u32) -> i64
+    put(page, at, 0xB8 + reg)
+    put_u32(page, at + 1, imm)
+    at + 5
+
+fn put_vmmcall(page: [u8], at: i64) -> i64
+    put(page, at, 0x0F)
+    put(page, at + 1, 0x01)
+    put(page, at + 2, 0xD9)
+    at + 3
+
+fn put_hlt(page: [u8], at: i64) -> i64
+    put(page, at, 0xF4)
+    at + 1
+
+# A 32-bit interrupt gate: handler offset, kernel code selector, type 0x8E.
+fn put_gate(page: [u8], at: i64, handler: u32)
+    put_u16(page, at, (handler & 0xFFFF) as u16)
+    put_u16(page, at + 2, 0x08)
+    put(page, at + 4, 0)
+    put(page, at + 5, 0x8E)
+    put_u16(page, at + 6, ((handler >> 16) & 0xFFFF) as u16)
+
+# Fill `page` with the guest. False when `page` is short of one page or
+# `gpa` is not a page address that can hold it. `gpa` is the guest
+# physical address the page is mapped at; the code's immediates use it.
+pub fn guest_write_page(page: [u8], gpa: u64) -> bool
+    if page.len < PAGE or not fits(gpa)
+        return false
+    page.zero()
+    let text: u32 = (gpa + (GUEST_TEXT_AT as u64)) as u32
+    let woke: u32 = (gpa + (GUEST_WOKE_AT as u64)) as u32
+    var at: i64 = 0
+    at = put_mov(page, at, REG_EAX, GUEST_SYS_WRITE)
+    at = put_mov(page, at, REG_EDI, 1)
+    at = put_mov(page, at, REG_ESI, text)
+    at = put_mov(page, at, REG_EDX, GUEST_TEXT_LEN as u32)
+    at = put_vmmcall(page, at)
+    at = put_mov(page, at, REG_EAX, GUEST_SYS_TIMER)
+    at = put_mov(page, at, REG_EDI, GUEST_VECTOR)
+    at = put_mov(page, at, REG_ESI, GUEST_CYCLES)
+    at = put_vmmcall(page, at)
+    at = put_hlt(page, at)
+    var irq: i64 = GUEST_IRQ_AT
+    irq = put_mov(page, irq, REG_EAX, GUEST_SYS_WRITE)
+    irq = put_mov(page, irq, REG_EDI, 1)
+    irq = put_mov(page, irq, REG_ESI, woke)
+    irq = put_mov(page, irq, REG_EDX, GUEST_WOKE_LEN as u32)
+    irq = put_vmmcall(page, irq)
+    irq = put_hlt(page, irq)
+    var perm: i64 = GUEST_PERM_AT
+    perm = put_mov(page, perm, REG_EAX, GUEST_SYS_CLOCK)
+    put(page, perm, 0x31)
+    put(page, perm + 1, 0xFF)
+    perm = put_vmmcall(page, perm + 2)
+    perm = put_hlt(page, perm)
+    var b: i64 = 0
+    while b < GUEST_TEXT.len
+        put(page, GUEST_TEXT_AT + b, GUEST_TEXT[b])
+        b += 1
+    b = 0
+    while b < GUEST_WOKE.len
+        put(page, GUEST_WOKE_AT + b, GUEST_WOKE[b])
+        b += 1
+    put_gate(page, GUEST_IDT_AT + (GUEST_VECTOR as i64) * 8, (gpa + (GUEST_IRQ_AT as u64)) as u32)
+    let gdt: i64 = GUEST_GDT_AT
+    put(page, gdt + 8, 0xFF)
+    put(page, gdt + 9, 0xFF)
+    put(page, gdt + 13, 0x9B)
+    put(page, gdt + 14, 0xCF)
+    put(page, gdt + 16, 0xFF)
+    put(page, gdt + 17, 0xFF)
+    put(page, gdt + 21, 0x93)
+    put(page, gdt + 22, 0xCF)
+    at == 42 and irq == GUEST_IRQ_AT + 24 and perm == GUEST_PERM_AT + 11

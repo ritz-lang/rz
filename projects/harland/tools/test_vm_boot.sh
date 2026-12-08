@@ -1,0 +1,155 @@
+#!/bin/bash
+# V1 guest under TCG with SVM and nested paging (POSIX_PERSONALITY.md §3).
+#
+# The kernel's boot-test mode runs a one-page guest: it prints through a
+# Write hypercall, sleeps on the one-shot timer, halts, tries a hypercall
+# the owner may not make, then touches an unmapped guest address. The
+# owner is still alive after that last run ends the VM. A CPU without SVM
+# logs no vm line; this boot forces TCG's qemu64 with svm and npt, because
+# KVM on this host is the host CPU and that CPU has no SVM.
+#
+# The tier-1 list does not name vm. Haswell, which that boot uses, would
+# fail a required vm line.
+#
+# Usage: tools/test_vm_boot.sh
+#        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image
+#        BOOT_TIMEOUT=N seconds the boot may take (default 600; TCG: x4)
+#        KEEP_WORK=DIR  copy the serial log there
+#        OVMF_CODE=F    OVMF firmware (default: search the usual paths)
+#
+# Exit: 0 pass; 1 a check or a build failed; 3 a required tool is missing.
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
+PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
+ROOT_DIR="$(dirname "$PROJECTS_DIR")"
+
+EXIT_SETUP=3
+setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
+
+command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
+command -v qemu-img >/dev/null || setup_error "qemu-img not found (qemu-utils)"
+command -v python3 >/dev/null || setup_error "python3 not found"
+if [ -n "${OVMF_CODE:-}" ]; then
+    [ -f "$OVMF_CODE" ] || setup_error "OVMF firmware not found: $OVMF_CODE"
+else
+    for p in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd; do
+        if [ -f "$p" ]; then OVMF_CODE="$p"; break; fi
+    done
+    [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
+fi
+
+. "$SCRIPT_DIR/accel.sh"
+# KVM would pass -cpu host. This machine has no SVM, so the guest would
+# never run and the boot would log nothing about it.
+accel_tcg "svm" "qemu64,+svm,+npt"
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
+
+. "$HARLAND_DIR/tools/os_out.sh"
+os_out_build
+
+for f in "$KERNEL_ELF" "$LOADER_EFI"; do
+    [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
+done
+
+WORK="$(mktemp -d)"
+LOG="$WORK/vm_boot.log"
+cleanup() {
+    if [ -n "${qpid:-}" ] && kill -0 "$qpid" 2>/dev/null; then
+        kill "$qpid" 2>/dev/null || true
+        wait "$qpid" 2>/dev/null || true
+    fi
+    if [ -n "${KEEP_WORK:-}" ]; then
+        mkdir -p "$KEEP_WORK"
+        cp "$LOG" "$KEEP_WORK/vm_boot.log" 2>/dev/null || true
+    fi
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
+    --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
+
+ESP="$WORK/esp"
+mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
+cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
+cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
+: > "$ESP/harland/boot-test"
+
+VARS=()
+for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
+    if [ -f "$p" ]; then
+        cp "$p" "$WORK/vars.fd"
+        VARS=(-drive "if=pflash,format=raw,file=$WORK/vars.fd")
+        break
+    fi
+done
+
+echo "--- boot: vm guest (timeout ${TIMEOUT}s, ${ACCEL_ARGS[*]})"
+qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 1 -m 2G \
+    -display none -no-reboot -monitor none -serial "file:$LOG" \
+    -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
+    -drive "format=raw,file=fat:rw:$ESP" \
+    -device virtio-blk-pci,drive=initramfs \
+    -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs" &
+qpid=$!
+
+i=0
+while [ "$i" -lt "$TIMEOUT" ]; do
+    if ! kill -0 "$qpid" 2>/dev/null; then
+        break
+    fi
+    if [ -f "$LOG" ] && grep -aqF "[boot-test] PASS vm" "$LOG" \
+        && grep -aqF "vm-guest" "$LOG" \
+        && grep -aqF "vm-woke" "$LOG" \
+        && grep -aqF "[vm] owner survived" "$LOG"; then
+        kill "$qpid" 2>/dev/null || true
+        wait "$qpid" 2>/dev/null || true
+        qpid=
+        break
+    fi
+    if [ -f "$LOG" ] && { grep -aqF "[boot-test] FAIL vm" "$LOG" || grep -aqF "KERNEL PANIC" "$LOG"; }; then
+        # Let the panic line finish, then stop. The VM result is already in the log.
+        sleep 1
+        kill "$qpid" 2>/dev/null || true
+        wait "$qpid" 2>/dev/null || true
+        qpid=
+        break
+    fi
+    sleep 1
+    i=$((i + 1))
+done
+if [ -n "${qpid:-}" ] && kill -0 "$qpid" 2>/dev/null; then
+    kill "$qpid" 2>/dev/null || true
+    wait "$qpid" 2>/dev/null || true
+    qpid=
+    echo "FAIL: the vm guest did not finish within ${TIMEOUT}s"
+    exit 1
+fi
+
+rc=0
+fail() { echo "FAIL: $*"; rc=1; }
+if ! grep -aqF "[boot-test] PASS vm" "$LOG"; then
+    fail "no [boot-test] PASS vm"
+fi
+if ! grep -aqF "vm-guest" "$LOG"; then
+    fail "the guest's Write hypercall did not reach the console"
+fi
+if ! grep -aqF "vm-woke" "$LOG"; then
+    fail "the timer did not wake the guest"
+fi
+if ! grep -aqF "[vm] owner survived" "$LOG"; then
+    fail "the owner did not survive the unmapped guest access"
+fi
+if grep -aqF "[boot-test] FAIL vm" "$LOG"; then
+    fail "the vm boot test failed"
+fi
+if grep -aqF "KERNEL PANIC" "$LOG"; then
+    fail "kernel panic on the serial console"
+fi
+if [ "$rc" -eq 0 ]; then
+    echo "PASS: vm guest printed, woke, and the owner survived"
+fi
+exit "$rc"

@@ -1,0 +1,181 @@
+# The guest map, the nested page tables, and the bytes of the V1 guest.
+# The boot runs those bytes; this checks them against the syscall enum
+# and against a 4-level walk the kernel's mapper uses.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import syscall.numbers { Syscall }
+import vm.guest {
+    guest_write_page, GUEST_SYS_WRITE, GUEST_SYS_CLOCK, GUEST_SYS_TIMER,
+    GUEST_TEXT_AT, GUEST_WOKE_AT, GUEST_IRQ_AT, GUEST_PERM_AT, GUEST_IDT_AT,
+    GUEST_VECTOR, GUEST_TEXT_LEN, GUEST_WOKE_LEN,
+}
+import vm.map { VmMap, NptPages, NPT_LEAF, VM_PAGE }
+
+const GUEST_GPA: u64 = 0x100000
+const USER_VA: u64 = 0x800000000
+const HOST_PA: u64 = 0x200000
+
+[[test_helper]]
+fn added(map: @&VmMap, gpa: u64, user: u64, host: u64, bytes: u64)
+    match map.add(gpa, user, host, bytes)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the span fits the map"
+
+[[test]]
+fn test_vm_map_translates_bytes_inside_one_span() -> i32
+    var map: VmMap = VmMap.new()
+    added(@&map, GUEST_GPA, USER_VA, HOST_PA, VM_PAGE)
+    match map.translate(GUEST_GPA, 1)
+        Some(u) =>
+            assert u == USER_VA, "the first guest byte"
+        None =>
+            assert false, "the first guest byte is mapped"
+    match map.translate(GUEST_GPA + VM_PAGE - 1, 1)
+        Some(u) =>
+            assert u == USER_VA + VM_PAGE - 1, "the last guest byte"
+        None =>
+            assert false, "the last guest byte is mapped"
+    assert map.translate(GUEST_GPA + VM_PAGE - 1, 2).is_none(), "one byte past the span"
+    assert map.translate(GUEST_GPA + VM_PAGE, 1).is_none(), "the next page"
+    assert map.translate(0, 1).is_none(), "an unmapped guest address"
+    assert map.translate(GUEST_GPA, 0).is_none(), "an empty range"
+    0
+
+[[test]]
+fn test_vm_map_rejects_a_bad_span() -> i32
+    var map: VmMap = VmMap.new()
+    match map.add(GUEST_GPA, USER_VA, HOST_PA, 0)
+        Err(e) =>
+            match e
+                Empty => pass
+                Align | Overflow | Overlap | Full =>
+                    assert false, "a zero length is empty"
+        Ok(_) =>
+            assert false, "a zero length is refused"
+    match map.add(GUEST_GPA + 1, USER_VA, HOST_PA, VM_PAGE)
+        Err(e) =>
+            match e
+                Align => pass
+                Empty | Overflow | Overlap | Full =>
+                    assert false, "a misaligned guest address is align"
+        Ok(_) =>
+            assert false, "a misaligned guest address is refused"
+    match map.add(GUEST_GPA, USER_VA, HOST_PA, 1)
+        Err(e) =>
+            match e
+                Align => pass
+                Empty | Overflow | Overlap | Full =>
+                    assert false, "a short length is align"
+        Ok(_) =>
+            assert false, "a short length is refused"
+    match map.add(0xFFFFFFFFFFFFF000, USER_VA, HOST_PA, VM_PAGE * 2)
+        Err(e) =>
+            match e
+                Overflow => pass
+                Empty | Align | Overlap | Full =>
+                    assert false, "a wrapping run is overflow"
+        Ok(_) =>
+            assert false, "a wrapping run is refused"
+    added(@&map, GUEST_GPA, USER_VA, HOST_PA, VM_PAGE)
+    match map.add(GUEST_GPA, USER_VA + VM_PAGE, HOST_PA + VM_PAGE, VM_PAGE)
+        Err(e) =>
+            match e
+                Overlap => pass
+                Empty | Align | Overflow | Full =>
+                    assert false, "an overlapping run is overlap"
+        Ok(_) =>
+            assert false, "an overlapping run is refused"
+    var n: i64 = 1
+    while n < 8
+        added(@&map, GUEST_GPA + (n as u64) * VM_PAGE, USER_VA + (n as u64) * VM_PAGE, HOST_PA + (n as u64) * VM_PAGE, VM_PAGE)
+        n += 1
+    match map.add(GUEST_GPA + 8 * VM_PAGE, USER_VA + 8 * VM_PAGE, HOST_PA + 8 * VM_PAGE, VM_PAGE)
+        Err(e) =>
+            match e
+                Full => pass
+                Empty | Align | Overflow | Overlap =>
+                    assert false, "a ninth span is full"
+        Ok(_) =>
+            assert false, "a ninth span is refused"
+    0
+
+# Four table pages, not physically contiguous: the writer takes the
+# addresses in a pair of arrays, which is how the kernel's page allocator
+# hands them out.
+var g_words: [2048]u64
+var g_virt: [4]u64
+var g_phys: [4]u64
+
+fn reset_tables()
+    var i: i64 = 0
+    while i < 2048
+        g_words[i] = 0
+        i += 1
+    g_phys[0] = 0x1000
+    g_phys[1] = 0x2000
+    g_phys[2] = 0x3000
+    g_phys[3] = 0x4000
+    g_virt[0] = @g_words[0] as u64
+    g_virt[1] = @g_words[512] as u64
+    g_virt[2] = @g_words[1024] as u64
+    g_virt[3] = @g_words[1536] as u64
+
+[[test]]
+fn test_npt_leaf_is_the_host_page() -> i32
+    reset_tables()
+    let tables: NptPages = NptPages.new(@g_virt[0], @g_phys[0], 4)
+    let host: u64 = 0xABC000
+    match tables.map_4k(1, GUEST_GPA, host)
+        Ok(next) =>
+            assert next == 4, "three fresh tables after the PML4"
+        Err(_) =>
+            assert false, "one guest page fits four table pages"
+    assert tables.leaf(GUEST_GPA) == (host | NPT_LEAF), "the leaf names the host page"
+    match tables.map_4k(4, GUEST_GPA, host)
+        Ok(again) =>
+            assert again == 4, "a second map reuses the tables"
+        Err(_) =>
+            assert false, "the tables are already there"
+    match tables.map_4k(1, GUEST_GPA + 1, host)
+        Err(e) =>
+            match e
+                Align => pass
+                Full | Missing =>
+                    assert false, "a misaligned guest page is align"
+        Ok(_) =>
+            assert false, "a misaligned guest page is refused"
+    let short: NptPages = NptPages.new(@g_virt[0], @g_phys[0], 1)
+    match short.map_4k(1, 0x200000, host)
+        Err(e) =>
+            match e
+                Full => pass
+                Align | Missing =>
+                    assert false, "a PML4 alone is full"
+        Ok(_) =>
+            assert false, "a PML4 alone cannot map a page"
+    0
+
+fn u32_at(page: [u8], at: i64) -> u32
+    (page[at] as u32) | ((page[at + 1] as u32) << 8) | ((page[at + 2] as u32) << 16) | ((page[at + 3] as u32) << 24)
+
+[[test]]
+fn test_guest_image_matches_the_syscall_numbers() -> i32
+    assert GUEST_SYS_WRITE == (Syscall.Write as u32), "Write"
+    assert GUEST_SYS_CLOCK == (Syscall.ClockSettime as u32), "ClockSettime"
+    assert (GUEST_SYS_TIMER as u64) == (Syscall.VmTimer as u64), "VmTimer"
+    var page: [4096]u8 = [0; 4096]
+    assert guest_write_page(@page, GUEST_GPA), "the image fits one page"
+    assert page[0] == 0xB8, "the entry starts with mov eax"
+    assert u32_at(@page, 11) == ((GUEST_GPA + (GUEST_TEXT_AT as u64)) as u32), "the write buffer"
+    assert page[41] == 0xF4, "the entry halts"
+    assert page[GUEST_IRQ_AT] == 0xB8, "the timer stub"
+    assert u32_at(@page, GUEST_PERM_AT + 1) == GUEST_SYS_CLOCK, "the perm hypercall"
+    assert page[GUEST_TEXT_AT] == 0x76 and page[GUEST_TEXT_AT + 8] == 0x0a, "vm-guest"
+    assert page[GUEST_WOKE_AT] == 0x76 and page[GUEST_WOKE_AT + 7] == 0x0a, "vm-woke"
+    let gate: i64 = GUEST_IDT_AT + (GUEST_VECTOR as i64) * 8
+    assert page[gate + 2] == 0x08 and page[gate + 5] == 0x8E, "vector 32 is an interrupt gate"
+    assert (GUEST_TEXT_LEN as i64) == 9 and (GUEST_WOKE_LEN as i64) == 8, "the two writes"
+    0

@@ -1,0 +1,679 @@
+# SVM runner for one VM. V0 measured this exit path; VMX is V2.
+#
+# The guest is 32-bit with paging off. Nested paging is a 4-level table
+# because the host is already in long mode. A hypercall is the owner's
+# syscall: guest-physical buffer addresses are translated through the VM
+# map, then the ordinary handler runs.
+
+import ritzlib.memory { memzero }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import io {
+    cpuid, rdmsr, wrmsr, rdtsc, disable_interrupts, enable_interrupts,
+    interrupts_enabled, compiler_barrier,
+}
+import klog { klog, klog_hex, klog_serial_drain }
+import mm.pmm { pmm_alloc_page, pmm_free_page }
+import mm.uptr { uptr_check_read }
+import mm.vmm { PTE_PRESENT, PTE_ADDR_MASK, vmm_pml4_phys, vmm_pte_in, phys_to_virt }
+import syscall.dispatch { syscall_dispatch }
+import syscall.errno { Errno }
+import syscall.numbers { Syscall }
+import vm.guest { GUEST_GDT_AT, GUEST_GDT_LIMIT, GUEST_IDT_AT, GUEST_IDT_LIMIT, GUEST_STACK_AT }
+import vm.map { VmMap, VmMapError, NptPages, NptError, VM_PAGE }
+
+const VM_MAX: i64 = 4
+const VCPU_MAX: i64 = 4
+const NPT_PER_VM: i64 = 16
+const MAP_PAGES_MAX: u64 = 16
+const HYPER_BYTES_MAX: u64 = 65536
+const EXIT_CAP: i64 = 64
+const TIMER_CAP: u64 = 10000000
+const SPIN_CAP: i64 = 10000000
+const U64_MAX: u64 = 18446744073709551615
+
+const CPUID_EXT_MAX: u32 = 0x80000000
+const CPUID_EXT_FEAT: u32 = 0x80000001
+const CPUID_SVM_REV: u32 = 0x8000000A
+const CPUID_ECX_SVM: u32 = 4
+const CPUID_EDX_NPT: u32 = 1
+
+const MSR_EFER: u32 = 0xC0000080
+const EFER_SVME: u64 = 0x1000
+const MSR_VM_CR: u32 = 0xC0010114
+const VM_CR_SVMDIS: u64 = 16
+const MSR_VM_HSAVE: u32 = 0xC0010117
+
+# VMCB control area. Offsets are AMD's.
+const VMCB_MISC1: i64 = 0x0C
+const VMCB_MISC2: i64 = 0x10
+const VMCB_ASID: i64 = 0x58
+const VMCB_SHADOW: i64 = 0x68
+const VMCB_EXIT: i64 = 0x70
+const VMCB_EXIT_HI: i64 = 0x74
+const VMCB_EXITINFO1: i64 = 0x78
+const VMCB_EXITINFO2: i64 = 0x80
+const VMCB_NESTED: i64 = 0x90
+const VMCB_EVENT: i64 = 0xA8
+const VMCB_NCR3: i64 = 0xB0
+const VMCB_CLEAN: i64 = 0xC0
+const VMCB_NRIP: i64 = 0xC8
+
+# HLT (bit 24) and SHUTDOWN (bit 31). VMRUN and VMMCALL are the low two
+# bits of the second intercept word.
+const SVM_INTERCEPT_HALT: u32 = 0x81000000
+const SVM_INTERCEPT_HV: u32 = 3
+
+const SVM_EXIT_HLT: u32 = 0x78
+const SVM_EXIT_SHUTDOWN: u32 = 0x7F
+const SVM_EXIT_VMMCALL: u32 = 0x81
+const SVM_EXIT_NPF: u32 = 0x400
+const SVM_EXIT_INVALID: u32 = 0xFFFFFFFF
+const SVM_EVENT_VALID: u32 = 0x80000000
+
+# VMCB state save area.
+const VMCB_ES: i64 = 0x400
+const VMCB_CS: i64 = 0x410
+const VMCB_SS: i64 = 0x420
+const VMCB_DS: i64 = 0x430
+const VMCB_GDTR_LIM: i64 = 0x464
+const VMCB_GDTR_BASE: i64 = 0x468
+const VMCB_IDTR_LIM: i64 = 0x484
+const VMCB_IDTR_BASE: i64 = 0x488
+const VMCB_CPL: i64 = 0x4CB
+const VMCB_EFER: i64 = 0x4D0
+const VMCB_CR4: i64 = 0x548
+const VMCB_CR0: i64 = 0x558
+const VMCB_RFLAGS: i64 = 0x570
+const VMCB_RIP: i64 = 0x578
+const VMCB_RSP: i64 = 0x5D8
+const VMCB_RAX: i64 = 0x5F8
+
+const SEG_CODE: u16 = 0x08
+const SEG_DATA: u16 = 0x10
+# AMD stores the descriptor's G/D/L/AVL nibble in bits 11:8, not 15:12.
+# Bit 10 is D/B: clear, and `B8 01 00 00 00` is the 16-bit `mov ax, 1`.
+const SEG_CODE_ATTR: u16 = 0x0C9B
+const SEG_DATA_ATTR: u16 = 0x0C93
+const SEG_LIMIT: u32 = 0xFFFFFFFF
+
+# Guest rax, rdi, rsi, rdx, r10. The other guest registers are not kept:
+# the guest reloads the ones it uses, and vmrun clobbers the rest.
+const GPR_RAX: i64 = 0
+const GPR_RDI: i64 = 1
+const GPR_RSI: i64 = 2
+const GPR_RDX: i64 = 3
+const GPR_R10: i64 = 4
+const GPR_COUNT: i64 = 5
+
+struct VmObj
+    used: bool
+    dead: bool
+    has_guest: bool
+    npt_count: i64
+    npt_next: i64
+    nested_cr3: u64
+    guest_base: u64
+    map: VmMap
+
+struct VcpuObj
+    used: bool
+    vm: i64
+    vmcb_phys: u64
+    vmcb_virt: u64
+    gpr: [5]u64
+    rip_pinned: bool
+    timer_armed: bool
+    timer_vector: u32
+    timer_deadline: u64
+    inject: bool
+    inject_vector: u32
+
+var g_vm: [4]VmObj
+var g_vcpu: [4]VcpuObj
+var g_npt_virt: [64]u64
+var g_npt_phys: [64]u64
+var g_host_ready: bool = false
+var g_in_guest: bool = false
+var g_run_vcpu: i64 = 0
+var g_write_bytes: i64 = 0
+
+# True when this CPU can run an SVM guest with nested paging. Silent when
+# it cannot: a boot without SVM logs neither PASS nor FAIL.
+pub fn vm_svm_present() -> bool
+    let max_leaf: u32 = cpuid(CPUID_EXT_MAX).eax
+    if max_leaf < CPUID_EXT_FEAT
+        return false
+    if (cpuid(CPUID_EXT_FEAT).ecx & CPUID_ECX_SVM) == 0
+        return false
+    let max_again: u32 = cpuid(CPUID_EXT_MAX).eax
+    if max_again < CPUID_SVM_REV
+        return false
+    if (cpuid(CPUID_SVM_REV).edx & CPUID_EDX_NPT) == 0
+        return false
+    (rdmsr(MSR_VM_CR) & VM_CR_SVMDIS) == 0
+
+# True while a guest hypercall is inside the owner's syscall.
+pub fn vm_in_guest() -> bool
+    g_in_guest
+
+# Bytes returned by the guest's Write hypercalls since the last reset.
+pub fn vm_guest_writes() -> i64
+    g_write_bytes
+
+# Zero the count `vm_guest_writes` reports.
+pub fn vm_writes_reset()
+    g_write_bytes = 0
+
+fn vm_index(id: i64) -> i64
+    if id < 1 or id > VM_MAX
+        return -1
+    let i: i64 = id - 1
+    if not g_vm[i].used
+        return -1
+    i
+
+fn vcpu_index(id: i64) -> i64
+    if id < 1 or id > VCPU_MAX
+        return -1
+    let i: i64 = id - 1
+    if not g_vcpu[i].used
+        return -1
+    i
+
+fn npt_at(vm: i64) -> i64
+    vm * NPT_PER_VM
+
+fn st8(base: u64, off: i64, v: u8)
+    *((base + (off as u64)) as *u8) = v
+
+fn st16(base: u64, off: i64, v: u16)
+    *((base + (off as u64)) as *u16) = v
+
+fn st32(base: u64, off: i64, v: u32)
+    *((base + (off as u64)) as *u32) = v
+
+fn st64(base: u64, off: i64, v: u64)
+    *((base + (off as u64)) as *u64) = v
+
+fn ld32(base: u64, off: i64) -> u32
+    *((base + (off as u64)) as *u32)
+
+fn ld64(base: u64, off: i64) -> u64
+    *((base + (off as u64)) as *u64)
+
+fn set_seg(base: u64, off: i64, sel: u16, attr: u16)
+    st16(base, off, sel)
+    st16(base, off + 2, attr)
+    st32(base, off + 4, SEG_LIMIT)
+    st64(base, off + 8, 0)
+
+fn svm_host_on() -> bool
+    if g_host_ready
+        return true
+    if not vm_svm_present()
+        return false
+    let efer: u64 = rdmsr(MSR_EFER)
+    wrmsr(MSR_EFER, efer | EFER_SVME)
+    let page: u64 = pmm_alloc_page()
+    if page == 0
+        return false
+    memzero(phys_to_virt(page) as *u8, VM_PAGE as i64)
+    wrmsr(MSR_VM_HSAVE, page)
+    g_host_ready = true
+    true
+
+fn alloc_npt(vm: i64) -> bool
+    if g_vm[vm].npt_count >= NPT_PER_VM
+        return false
+    let phys: u64 = pmm_alloc_page()
+    if phys == 0
+        return false
+    let virt: u64 = phys_to_virt(phys)
+    memzero(virt as *u8, VM_PAGE as i64)
+    let slot: i64 = npt_at(vm) + g_vm[vm].npt_count
+    g_npt_phys[slot] = phys
+    g_npt_virt[slot] = virt
+    g_vm[vm].npt_count += 1
+    true
+
+fn free_npt(vm: i64)
+    var p: i64 = 0
+    while p < g_vm[vm].npt_count
+        let slot: i64 = npt_at(vm) + p
+        pmm_free_page(g_npt_phys[slot])
+        g_npt_phys[slot] = 0
+        g_npt_virt[slot] = 0
+        p += 1
+    g_vm[vm].npt_count = 0
+    g_vm[vm].npt_next = 0
+
+fn pages_of(vm: i64) -> NptPages
+    let base: i64 = npt_at(vm)
+    NptPages.new(@g_npt_virt[base], @g_npt_phys[base], g_vm[vm].npt_count)
+
+# One guest page. Full means the caller should add a table page and retry.
+fn map_one(vm: i64, gpa: u64, hpa: u64) -> Result<(), Errno>
+    var tries: i64 = 0
+    while tries < 4
+        tries += 1
+        let pages: NptPages = pages_of(vm)
+        let next: i64 = g_vm[vm].npt_next
+        match pages.map_4k(next, gpa, hpa)
+            Ok(n) =>
+                g_vm[vm].npt_next = n
+                return Ok(())
+            Err(e) =>
+                match e
+                    Full =>
+                        if not alloc_npt(vm)
+                            return Err(Errno.NoMem)
+                    Align => return Err(Errno.Inval)
+                    Missing => return Err(Errno.Fault)
+    Err(Errno.NoMem)
+
+fn program_vcpu(vi: i64)
+    let vm: i64 = vm_index(g_vcpu[vi].vm)
+    if vm < 0 or not g_vm[vm].has_guest
+        return
+    let base: u64 = g_vcpu[vi].vmcb_virt
+    let gpa: u64 = g_vm[vm].guest_base
+    st16(base, VMCB_GDTR_LIM, GUEST_GDT_LIMIT)
+    st64(base, VMCB_GDTR_BASE, gpa + (GUEST_GDT_AT as u64))
+    st16(base, VMCB_IDTR_LIM, GUEST_IDT_LIMIT)
+    st64(base, VMCB_IDTR_BASE, gpa + (GUEST_IDT_AT as u64))
+    st64(base, VMCB_RSP, gpa + GUEST_STACK_AT)
+    st64(base, VMCB_NCR3, g_vm[vm].nested_cr3)
+    if not g_vcpu[vi].rip_pinned
+        st64(base, VMCB_RIP, gpa)
+
+fn fill_vmcb(vi: i64)
+    let base: u64 = g_vcpu[vi].vmcb_virt
+    memzero(base as *u8, VM_PAGE as i64)
+    st32(base, VMCB_MISC1, SVM_INTERCEPT_HALT)
+    st32(base, VMCB_MISC2, SVM_INTERCEPT_HV)
+    st32(base, VMCB_ASID, 1)
+    st64(base, VMCB_NESTED, 1)
+    set_seg(base, VMCB_ES, SEG_DATA, SEG_DATA_ATTR)
+    set_seg(base, VMCB_CS, SEG_CODE, SEG_CODE_ATTR)
+    set_seg(base, VMCB_SS, SEG_DATA, SEG_DATA_ATTR)
+    set_seg(base, VMCB_DS, SEG_DATA, SEG_DATA_ATTR)
+    st8(base, VMCB_CPL, 0)
+    st64(base, VMCB_EFER, EFER_SVME)
+    st64(base, VMCB_CR0, 0x31)
+    st64(base, VMCB_CR4, 0)
+    st64(base, VMCB_RFLAGS, 2)
+    let vm: i64 = vm_index(g_vcpu[vi].vm)
+    if vm >= 0
+        st64(base, VMCB_NCR3, g_vm[vm].nested_cr3)
+    program_vcpu(vi)
+
+# The id of a new VM, or None when the table or the PML4 page is full.
+pub fn vm_alloc() -> Option<i64>
+    var i: i64 = 0
+    while i < VM_MAX
+        if not g_vm[i].used
+            g_vm[i].used = true
+            g_vm[i].dead = false
+            g_vm[i].has_guest = false
+            g_vm[i].map = VmMap.new()
+            g_vm[i].guest_base = 0
+            g_vm[i].npt_count = 0
+            g_vm[i].npt_next = 0
+            g_vm[i].nested_cr3 = 0
+            if not alloc_npt(i)
+                g_vm[i].used = false
+                return None
+            g_vm[i].npt_next = 1
+            g_vm[i].nested_cr3 = g_npt_phys[npt_at(i)]
+            return Some(i + 1)
+        i += 1
+    None
+
+# Release `id`, its vCPUs and their VMCB pages, and its nested-page pool.
+pub fn vm_free(id: i64)
+    let vm: i64 = vm_index(id)
+    if vm < 0
+        return
+    var c: i64 = 0
+    while c < VCPU_MAX
+        if g_vcpu[c].used and g_vcpu[c].vm == id
+            pmm_free_page(g_vcpu[c].vmcb_phys)
+            g_vcpu[c].used = false
+            g_vcpu[c].vmcb_phys = 0
+        c += 1
+    free_npt(vm)
+    g_vm[vm].used = false
+    g_vm[vm].dead = true
+
+fn map_errno(e: VmMapError) -> Errno
+    match e
+        Empty | Align | Overflow | Overlap => Errno.Inval
+        Full => Errno.NoMem
+
+fn aligned_page(n: u64) -> bool
+    (n & (VM_PAGE - 1)) == 0
+
+fn host_page(user: u64, page: u64) -> Option<u64>
+    if page > 0 and user > U64_MAX - page * VM_PAGE
+        return None
+    let va: u64 = user + page * VM_PAGE
+    let pte: u64 = vmm_pte_in(vmm_pml4_phys(), va)
+    if (pte & PTE_PRESENT) == 0
+        return None
+    Some(pte & PTE_ADDR_MASK)
+
+# Map `len` bytes of the owner's user memory at `gpa`. The run has to be
+# one contiguous host-physical span, and the user range has to be readable.
+pub fn vm_map_user(id: i64, gpa: u64, user: u64, len: u64) -> Result<(), Errno>
+    let vm: i64 = vm_index(id)
+    if vm < 0 or g_vm[vm].dead
+        return Err(Errno.Fault)
+    if len == 0 or not aligned_page(gpa) or not aligned_page(user) or not aligned_page(len)
+        return Err(Errno.Inval)
+    if len / VM_PAGE > MAP_PAGES_MAX
+        return Err(Errno.Inval)
+    if uptr_check_read(user as *u8, len) != 0
+        return Err(Errno.Fault)
+    let pages: u64 = len / VM_PAGE
+    let host0: u64 = match host_page(user, 0)
+        Some(h) => h
+        None => return Err(Errno.Fault)
+    var p: u64 = 1
+    while p < pages
+        let hpa: u64 = match host_page(user, p)
+            Some(h) => h
+            None => return Err(Errno.Fault)
+        if hpa != host0 + p * VM_PAGE
+            return Err(Errno.Inval)
+        p += 1
+    p = 0
+    while p < pages
+        let mapped: Result<(), Errno> = map_one(vm, gpa + p * VM_PAGE, host0 + p * VM_PAGE)
+        match mapped
+            Ok(_) => pass
+            Err(e) => return Err(e)
+        p += 1
+    match g_vm[vm].map.add(gpa, user, host0, len)
+        Ok(_) => pass
+        Err(e) => return Err(map_errno(e))
+    if not g_vm[vm].has_guest
+        g_vm[vm].has_guest = true
+        g_vm[vm].guest_base = gpa
+        var c: i64 = 0
+        while c < VCPU_MAX
+            if g_vcpu[c].used and g_vcpu[c].vm == id
+                program_vcpu(c)
+            c += 1
+    Ok(())
+
+# The id of a new vCPU of `vm_id`, or None when the VMCB page is unavailable.
+pub fn vcpu_alloc(vm_id: i64) -> Option<i64>
+    if vm_index(vm_id) < 0
+        return None
+    if not svm_host_on()
+        return None
+    var i: i64 = 0
+    while i < VCPU_MAX
+        if not g_vcpu[i].used
+            let page: u64 = pmm_alloc_page()
+            if page == 0
+                return None
+            g_vcpu[i].used = true
+            g_vcpu[i].vm = vm_id
+            g_vcpu[i].vmcb_phys = page
+            g_vcpu[i].vmcb_virt = phys_to_virt(page)
+            g_vcpu[i].rip_pinned = false
+            g_vcpu[i].timer_armed = false
+            g_vcpu[i].inject = false
+            g_vcpu[i].timer_vector = 0
+            g_vcpu[i].inject_vector = 0
+            g_vcpu[i].timer_deadline = 0
+            var g: i64 = 0
+            while g < GPR_COUNT
+                g_vcpu[i].gpr[g] = 0
+                g += 1
+            fill_vmcb(i)
+            return Some(i + 1)
+        i += 1
+    None
+
+# Release one vCPU and its VMCB page. The VM stays.
+pub fn vcpu_drop(id: i64)
+    let vi: i64 = vcpu_index(id)
+    if vi < 0
+        return
+    pmm_free_page(g_vcpu[vi].vmcb_phys)
+    g_vcpu[vi].used = false
+    g_vcpu[vi].vmcb_phys = 0
+
+# Point the guest at `rip` and keep later maps from moving it. False when
+# the vCPU or its VM is already gone.
+pub fn vcpu_set_rip(id: i64, rip: u64) -> bool
+    let vi: i64 = vcpu_index(id)
+    if vi < 0
+        return false
+    let vm: i64 = vm_index(g_vcpu[vi].vm)
+    if vm < 0 or g_vm[vm].dead
+        return false
+    st64(g_vcpu[vi].vmcb_virt, VMCB_RIP, rip)
+    g_vcpu[vi].rip_pinned = true
+    true
+
+# Guest rax from the last exit, or None when `id` is not a live vCPU.
+pub fn vcpu_rax(id: i64) -> Option<i64>
+    let vi: i64 = vcpu_index(id)
+    if vi < 0
+        return None
+    Some(g_vcpu[vi].gpr[GPR_RAX] as i64)
+
+# Inject `vector` on the next vmrun. False when the vector or the vCPU is not usable.
+pub fn vcpu_inject(id: i64, vector: u64) -> bool
+    let vi: i64 = vcpu_index(id)
+    if vi < 0
+        return false
+    if vector < 1 or vector > 255
+        return false
+    let vm: i64 = vm_index(g_vcpu[vi].vm)
+    if vm < 0 or g_vm[vm].dead
+        return false
+    g_vcpu[vi].inject = true
+    g_vcpu[vi].inject_vector = vector as u32
+    true
+
+# Arm the running vCPU's one-shot timer. Inval from a normal process:
+# only a hypercall, with g_in_guest set, may arm it.
+pub fn vm_timer_arm(vector: u64, cycles: u64) -> i64
+    if not g_in_guest
+        return Errno.Inval as i64
+    if vector < 1 or vector > 255 or cycles == 0
+        return Errno.Inval as i64
+    let vi: i64 = g_run_vcpu
+    if vi < 0 or vi >= VCPU_MAX or not g_vcpu[vi].used
+        return Errno.Inval as i64
+    var wait: u64 = cycles
+    if wait > TIMER_CAP
+        wait = TIMER_CAP
+    let now: u64 = rdtsc()
+    g_vcpu[vi].timer_armed = true
+    g_vcpu[vi].timer_vector = vector as u32
+    # `wait` is capped. Wrapping means the deadline already passed.
+    g_vcpu[vi].timer_deadline = now +% wait
+    0
+
+# vmrun. Hardware reloads host rax, rsp and rip from the host save area
+# and leaves every other register holding the guest's value, so the
+# callee-saved registers are saved here and the guest's argument
+# registers are written back through `regs`.
+fn vmrun_guest(vmcb: u64, regs: *u64)
+    asm x86_64 (in vmcb: rax, in regs: r12, clobber rbx, clobber rcx, clobber rdx, clobber rsi, clobber rdi, clobber r8, clobber r9, clobber r10, clobber r11, clobber r13, clobber r14, clobber r15):
+        pushq %rbx
+        pushq %rbp
+        pushq %r13
+        pushq %r14
+        pushq %r15
+        pushq %r12
+        movq 8(%r12), %rdi
+        movq 16(%r12), %rsi
+        movq 24(%r12), %rdx
+        movq 32(%r12), %r10
+        vmrun
+        popq %r12
+        movq %rdi, 8(%r12)
+        movq %rsi, 16(%r12)
+        movq %rdx, 24(%r12)
+        movq %r10, 32(%r12)
+        movq %rax, %rcx
+        addq $0x5F8, %rcx
+        movq (%rcx), %rcx
+        movq %rcx, (%r12)
+        popq %r15
+        popq %r14
+        popq %r13
+        popq %rbp
+        popq %rbx
+
+fn pause_once()
+    asm x86_64:
+        pause
+
+fn advance_rip(base: u64) -> bool
+    let rip: u64 = ld64(base, VMCB_RIP)
+    let nrip: u64 = ld64(base, VMCB_NRIP)
+    if nrip > rip
+        st64(base, VMCB_RIP, nrip)
+        return true
+    if rip > U64_MAX - 3
+        return false
+    st64(base, VMCB_RIP, rip + 3)
+    true
+
+fn store_rax(vi: i64, value: i64)
+    let bits: u64 = value as u64
+    g_vcpu[vi].gpr[GPR_RAX] = bits
+    st64(g_vcpu[vi].vmcb_virt, VMCB_RAX, bits)
+
+fn hypercall(vi: i64) -> i64
+    let nr: u64 = g_vcpu[vi].gpr[GPR_RAX]
+    var a1: u64 = g_vcpu[vi].gpr[GPR_RDI]
+    var a2: u64 = g_vcpu[vi].gpr[GPR_RSI]
+    let a3: u64 = g_vcpu[vi].gpr[GPR_RDX]
+    let a4: u64 = g_vcpu[vi].gpr[GPR_R10]
+    let vm: i64 = vm_index(g_vcpu[vi].vm)
+    if vm < 0
+        return Errno.Fault as i64
+    if nr == (Syscall.Write as u64) or nr == (Syscall.DebugPrint as u64)
+        if a3 > 0
+            if a3 > HYPER_BYTES_MAX
+                return Errno.Fault as i64
+            match g_vm[vm].map.translate(a2, a3)
+                Some(user) => a2 = user
+                None => return Errno.Fault as i64
+    g_in_guest = true
+    g_run_vcpu = vi
+    let result: i64 = syscall_dispatch(nr, a1, a2, a3, a4)
+    g_in_guest = false
+    # vcpu_run holds interrupts off, so COM1's transmit IRQ cannot empty the ring.
+    if nr == (Syscall.Write as u64) and result > 0
+        g_write_bytes += result
+        klog_serial_drain()
+    result
+
+fn end_vm(vm: i64, code: u32, base: u64) -> i64
+    g_vm[vm].dead = true
+    let rip: u64 = ld64(base, VMCB_RIP)
+    klog("[vm] exit ")
+    klog_hex(code as u64)
+    klog(" info ")
+    klog_hex(ld64(base, VMCB_EXITINFO1))
+    klog(" gpa ")
+    klog_hex(ld64(base, VMCB_EXITINFO2))
+    klog(" rip ")
+    klog_hex(rip)
+    klog(" ncr3 ")
+    klog_hex(g_vm[vm].nested_cr3)
+    klog(" pml4 ")
+    klog_hex(ld64(phys_to_virt(g_vm[vm].nested_cr3), 0))
+    let pages: NptPages = pages_of(vm)
+    klog(" leaf ")
+    klog_hex(pages.leaf(rip))
+    klog("\n")
+    if code == SVM_EXIT_NPF
+        return Errno.Fault as i64
+    Errno.Io as i64
+
+fn arm_inject(vi: i64)
+    let base: u64 = g_vcpu[vi].vmcb_virt
+    st32(base, VMCB_SHADOW, 0)
+    st32(base, VMCB_CLEAN, 0)
+    st32(base, VMCB_EVENT, 0)
+    if g_vcpu[vi].inject
+        let event: u32 = g_vcpu[vi].inject_vector | SVM_EVENT_VALID
+        st32(base, VMCB_EVENT, event)
+        g_vcpu[vi].inject = false
+    let vm: i64 = vm_index(g_vcpu[vi].vm)
+    if vm >= 0
+        st64(base, VMCB_NCR3, g_vm[vm].nested_cr3)
+
+fn wait_timer(vi: i64)
+    let deadline: u64 = g_vcpu[vi].timer_deadline
+    var spins: i64 = 0
+    while rdtsc() < deadline and spins < SPIN_CAP
+        pause_once()
+        spins += 1
+    g_vcpu[vi].inject = true
+    g_vcpu[vi].inject_vector = g_vcpu[vi].timer_vector
+    g_vcpu[vi].timer_armed = false
+
+fn run_loop(vi: i64) -> i64
+    let vm: i64 = vm_index(g_vcpu[vi].vm)
+    if vm < 0
+        return Errno.Fault as i64
+    if not g_vm[vm].has_guest
+        return Errno.Inval as i64
+    var exits: i64 = 0
+    while exits < EXIT_CAP
+        exits += 1
+        arm_inject(vi)
+        vmrun_guest(g_vcpu[vi].vmcb_phys, @g_vcpu[vi].gpr[0])
+        compiler_barrier()
+        let base: u64 = g_vcpu[vi].vmcb_virt
+        let code: u32 = ld32(base, VMCB_EXIT)
+        let code_hi: u32 = ld32(base, VMCB_EXIT_HI)
+        if code_hi != 0
+            return end_vm(vm, code, base)
+        if code == SVM_EXIT_VMMCALL
+            if not advance_rip(base)
+                return end_vm(vm, code, base)
+            let result: i64 = hypercall(vi)
+            store_rax(vi, result)
+        else if code == SVM_EXIT_HLT
+            if g_vcpu[vi].timer_armed
+                wait_timer(vi)
+            else
+                return 0
+        else if code == SVM_EXIT_NPF
+            return end_vm(vm, code, base)
+        else
+            return end_vm(vm, code, base)
+    end_vm(vm, SVM_EXIT_INVALID, g_vcpu[vi].vmcb_virt)
+
+# Run until the guest halts with no timer armed. 0 on that halt. Fault
+# when the guest touches memory the map does not name, or when the VM
+# has already ended. Io on any other exit.
+pub fn vcpu_run(id: i64) -> i64
+    let vi: i64 = vcpu_index(id)
+    if vi < 0
+        return Errno.Inval as i64
+    let vm: i64 = vm_index(g_vcpu[vi].vm)
+    if vm < 0 or g_vm[vm].dead
+        return Errno.Fault as i64
+    if not svm_host_on()
+        return Errno.NoDev as i64
+    let were: bool = interrupts_enabled()
+    disable_interrupts()
+    let result: i64 = run_loop(vi)
+    if were
+        enable_interrupts()
+    result

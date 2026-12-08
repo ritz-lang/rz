@@ -1,0 +1,203 @@
+# VM and VCPU syscalls. The capability is checked here; svm.ritz runs the
+# guest. A hypercall re-enters the syscall table as the owning process.
+
+import ritzlib.memory { memzero }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr }
+import ritzlib.strview { StrView }
+
+import cap.table { CapTable, cap_table_get, cap_table_lookup, cap_table_insert }
+import cap.types {
+    CapEntry, CapHandle, CAP_TYPE_VM, CAP_TYPE_VCPU,
+    CAP_RIGHT_CREATE, CAP_RIGHT_WRITE, CAP_RIGHT_DELETE,
+    CAP_RIGHT_EXECUTE, CAP_RIGHT_READ, CAP_RIGHT_SEND,
+    cap_handle_unpack, cap_handle_pack, cap_handle_is_valid, cap_has_right,
+}
+import klog { klog, klog_dec }
+import mm.pmm { pmm_alloc_page, pmm_free_page }
+import mm.vmm {
+    PTE_PRESENT, PTE_WRITABLE, PTE_USER, PTE_ACCESSED, PTE_DIRTY,
+    vmm_map_page, phys_to_virt,
+}
+import proc.table { proc_current_pid }
+import syscall.errno { Errno }
+import vm.guest { guest_write_page, GUEST_PERM_AT, GUEST_TEXT_LEN, GUEST_WOKE_LEN }
+import vm.svm {
+    vm_svm_present, vm_alloc, vm_free, vm_map_user, vcpu_alloc, vcpu_drop, vcpu_run,
+    vcpu_set_rip, vcpu_rax, vcpu_inject, vm_timer_arm, vm_guest_writes, vm_writes_reset,
+}
+
+# 32 GiB. The low 4 GiB is the boot identity map, so the guest page cannot
+# live there: mapping it would split a huge page the kernel still uses.
+const GUEST_USER: u64 = 0x800000000
+const GUEST_GPA: u64 = 0x100000
+const GUEST_LEN: u64 = 4096
+
+# CREATE makes a vCPU, WRITE maps, DELETE destroys.
+const VM_RIGHTS: u32 = CAP_RIGHT_CREATE | CAP_RIGHT_WRITE | CAP_RIGHT_DELETE
+
+# EXECUTE runs, READ reads and sets registers, SEND injects.
+const VCPU_RIGHTS: u32 = CAP_RIGHT_EXECUTE | CAP_RIGHT_READ | CAP_RIGHT_SEND
+
+fn cap_object(packed: u64, cap_type: u8, right: u32) -> Result<u64, Errno>
+    let table: *CapTable = cap_table_get(proc_current_pid() as u32)
+    if table == 0 as *CapTable
+        return Err(Errno.Perm)
+    let entry: *CapEntry = cap_table_lookup(table, cap_handle_unpack(packed))
+    if entry == 0 as *CapEntry
+        return Err(Errno.Inval)
+    if (*entry).cap_type != cap_type
+        return Err(Errno.Inval)
+    if not cap_has_right(entry, right)
+        return Err(Errno.Perm)
+    Ok((*entry).object_id)
+
+fn grant(cap_type: u8, rights: u32, object_id: u64) -> i64
+    let table: *CapTable = cap_table_get(proc_current_pid() as u32)
+    let handle: CapHandle = cap_table_insert(table, cap_type, rights, object_id)
+    if not cap_handle_is_valid(handle)
+        return Errno.NoMem as i64
+    let packed: u64 = cap_handle_pack(handle)
+    if packed > 9223372036854775807
+        return Errno.NoMem as i64
+    packed as i64
+
+pub fn sys_vm_create_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let id: i64 = match vm_alloc()
+        Some(n) => n
+        None => return Errno.NoMem as i64
+    let packed: i64 = grant(CAP_TYPE_VM, VM_RIGHTS, id as u64)
+    if packed < 0
+        vm_free(id)
+    packed
+
+pub fn sys_vcpu_create_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let vm_id: u64 = match cap_object(rdi, CAP_TYPE_VM, CAP_RIGHT_CREATE)
+        Ok(id) => id
+        Err(e) => return e as i64
+    let id: i64 = match vcpu_alloc(vm_id as i64)
+        Some(n) => n
+        None => return Errno.NoMem as i64
+    let packed: i64 = grant(CAP_TYPE_VCPU, VCPU_RIGHTS, id as u64)
+    if packed < 0
+        vcpu_drop(id)
+    packed
+
+pub fn sys_vm_map_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let vm_id: u64 = match cap_object(rdi, CAP_TYPE_VM, CAP_RIGHT_WRITE)
+        Ok(id) => id
+        Err(e) => return e as i64
+    match vm_map_user(vm_id as i64, rsi, rdx, r10)
+        Ok(_) => 0
+        Err(e) => e as i64
+
+pub fn sys_vm_destroy_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let vm_id: u64 = match cap_object(rdi, CAP_TYPE_VM, CAP_RIGHT_DELETE)
+        Ok(id) => id
+        Err(e) => return e as i64
+    vm_free(vm_id as i64)
+    0
+
+pub fn sys_vcpu_run_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let id: u64 = match cap_object(rdi, CAP_TYPE_VCPU, CAP_RIGHT_EXECUTE)
+        Ok(n) => n
+        Err(e) => return e as i64
+    vcpu_run(id as i64)
+
+pub fn sys_vcpu_regs_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let id: u64 = match cap_object(rdi, CAP_TYPE_VCPU, CAP_RIGHT_READ)
+        Ok(n) => n
+        Err(e) => return e as i64
+    if rsi == 0
+        match vcpu_rax(id as i64)
+            Some(rax) => rax
+            None => Errno.Inval as i64
+    else if rsi == 1
+        if vcpu_set_rip(id as i64, rdx)
+            0
+        else
+            Errno.Fault as i64
+    else
+        Errno.Inval as i64
+
+pub fn sys_vcpu_inject_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let id: u64 = match cap_object(rdi, CAP_TYPE_VCPU, CAP_RIGHT_SEND)
+        Ok(n) => n
+        Err(e) => return e as i64
+    if vcpu_inject(id as i64, rsi)
+        0
+    else
+        Errno.Inval as i64
+
+pub fn sys_vm_timer_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    vm_timer_arm(rdi, rsi)
+
+fn vm_fail(why: StrView, code: i64) -> bool
+    klog("[vm] ")
+    klog(why)
+    klog(" ")
+    klog_dec(code)
+    klog("\n")
+    false
+
+# The boot guest: a write, a timer, a halt, then a hypercall the owner may
+# not make, then a run at an unmapped guest address. The owner is still
+# here after that last run ends the VM.
+pub fn vm_boot_test() -> bool
+    if not vm_svm_present()
+        return false
+    let page: u64 = pmm_alloc_page()
+    if page == 0
+        return vm_fail("page", 0)
+    let virt: u64 = phys_to_virt(page)
+    memzero(virt as *u8, GUEST_LEN as i64)
+    if not guest_write_page(span_from_ptr<u8>(virt as *u8, GUEST_LEN as i64), GUEST_GPA)
+        pmm_free_page(page)
+        return vm_fail("image", 0)
+    let flags: u64 = PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_ACCESSED | PTE_DIRTY
+    if vmm_map_page(GUEST_USER, page, flags) != 0
+        pmm_free_page(page)
+        return vm_fail("user-map", 0)
+    let vm: i64 = sys_vm_create_handler(0, 0, 0, 0)
+    if vm <= 0
+        pmm_free_page(page)
+        return vm_fail("create", vm)
+    let vcpu: i64 = sys_vcpu_create_handler(vm as u64, 0, 0, 0)
+    if vcpu <= 0
+        pmm_free_page(page)
+        return vm_fail("vcpu", vcpu)
+    let mapped: i64 = sys_vm_map_handler(vm as u64, GUEST_GPA, GUEST_USER, GUEST_LEN)
+    if mapped != 0
+        pmm_free_page(page)
+        return vm_fail("map", mapped)
+    vm_writes_reset()
+    let ran: i64 = sys_vcpu_run_handler(vcpu as u64, 0, 0, 0)
+    let wrote: i64 = vm_guest_writes()
+    if ran != 0 or wrote != (GUEST_TEXT_LEN + GUEST_WOKE_LEN) as i64
+        pmm_free_page(page)
+        klog("[vm] run ")
+        klog_dec(ran)
+        klog(" writes ")
+        klog_dec(wrote)
+        klog("\n")
+        return false
+    if sys_vcpu_regs_handler(vcpu as u64, 1, GUEST_GPA + (GUEST_PERM_AT as u64), 0) != 0
+        pmm_free_page(page)
+        return vm_fail("rip", 0)
+    let perm_run: i64 = sys_vcpu_run_handler(vcpu as u64, 0, 0, 0)
+    if perm_run != 0
+        pmm_free_page(page)
+        return vm_fail("perm-run", perm_run)
+    let perm: i64 = sys_vcpu_regs_handler(vcpu as u64, 0, 0, 0)
+    if perm != (Errno.Perm as i64)
+        pmm_free_page(page)
+        return vm_fail("perm", perm)
+    if sys_vcpu_regs_handler(vcpu as u64, 1, 0, 0) != 0
+        pmm_free_page(page)
+        return vm_fail("rip0", 0)
+    let fault: i64 = sys_vcpu_run_handler(vcpu as u64, 0, 0, 0)
+    pmm_free_page(page)
+    if fault != (Errno.Fault as i64)
+        return vm_fail("unmapped", fault)
+    klog("[vm] owner survived\n")
+    true
