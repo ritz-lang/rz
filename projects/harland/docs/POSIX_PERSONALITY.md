@@ -450,9 +450,11 @@ that no longer does. The allowlist only shrinks. A kernel `SYS_LOCAL`,
 a `SYS_PAGE_BYTES`, or any other name that `ritzlib/sys.ritz` does not
 declare as `const SYS_*`, is not a raw syscall number and the check
 leaves it alone.
-H2 moves those files to the portable API, adding what it lacks. The
-compiler's own use of `ritzlib.sys` (ritz0, ritz1) moves too, since it is a
-hosted program like any other.
+H2 moved the application callers onto the portable API, adding what it
+lacked. The remainder stays. The ten Harland tier-1 children invoke a raw
+number and check the integer the kernel returns, and the three ritz0
+level tests exercise the syscall intrinsic at that compiler level. ritz1
+is not on the list.
 
 **A test oracle for free.** A Ritz program built for `x86_64-linux` is a
 Linux binary, so it runs under lx too. Once lx can run it, the hosted test
