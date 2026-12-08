@@ -55,7 +55,7 @@ stale, the command to regenerate it is given instead.
 | **indium** | Harland distribution — init, userspace utilities (incl. `cat`, formerly ritzutils), bootable ISO/UEFI images |
 | **prism** | Display server & compositor; currently ships two Harland-target demo binaries, not a server |
 | **angelo** | Font rendering library — TrueType/OpenType parsing and glyph rasterization |
-| **iris** | Rendering engine for layout, painting, and hit testing |
+| **iris** | The Ritz UI toolkit: layout, paint, damage and input for Prism apps |
 
 ## Browser Stack
 
