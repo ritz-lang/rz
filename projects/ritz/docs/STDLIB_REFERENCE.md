@@ -3188,10 +3188,12 @@ fn wait_one(irq: u64) -> i32
 
 The frame Harland gives a program. `fb_info` copies the firmware mode, 24
 bytes: the physical address, the size, the pitch and the pixel format. It
-does not map the frame. `ivshmem_map` maps PCI 1af4:1110 BAR 2, write-back,
-and returns the user address and the byte count.
+does not map the frame. `fb_map` maps it and returns the user address.
+`fb_epoch` packs the owner count above the map count. `ivshmem_map` maps
+PCI 1af4:1110 BAR 2, write-back, and returns the user address and the byte
+count.
 
-**Targets**: Linux has no display and no such device, so both are
+**Targets**: Linux has no display and no such device, so each of these is
 `Err(NoSys)`.
 
 ```ritz
@@ -3206,6 +3208,8 @@ fn mode_width() -> i32
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `fb_info` | `fn() -> Result<FbInfo, Errno>` | The firmware mode. `Other(19)` when nothing is published, `Other(14)` when the kernel cannot write the record. A mode of all zeroes is not an error of this call |
+| `fb_map` | `fn() -> Result<u64, Errno>` | The frame's user address. `Perm` without the display capability, `Other(19)` when no display is published, `NoMem` when a page cannot be mapped. The kernel console stops drawing until this process exits |
+| `fb_epoch` | `fn() -> Result<u64, Errno>` | Owners in the high 32 bits and maps in the low 32. The kernel answers that word, not an errno |
 | `ivshmem_map` | `fn() -> Result<IvshmemMap, Errno>` | The shared window. `Other(19)` when the device or BAR 2 is absent, `Inval` when the BAR is not page-aligned or shorter than a page, `NoMem` when a page table is full, `Other(14)` when the kernel cannot write the record. The syscall answers 0; the address is in the record |
 
 ### ipc
