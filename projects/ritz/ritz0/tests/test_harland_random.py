@@ -29,7 +29,7 @@ KERNEL_SRC = HARLAND / "kernel" / "src"
 CALC = KERNEL_SRC / "arch" / "x86_64" / "random_calc.ritz"
 RANDOM = KERNEL_SRC / "arch" / "x86_64" / "random.ritz"
 ENTRY = KERNEL_SRC / "syscall" / "runtime" / "entry.ritz"
-NUMBERS = KERNEL_SRC / "syscall" / "numbers.ritz"
+NUMBERS = RITZ_ROOT / "ritzlib" / "harland" / "abi.ritz"
 POSTINIT = KERNEL_SRC / "postinit.ritz"
 MAIN = KERNEL_SRC / "main.ritz"
 TIER1 = RITZ_ROOT.parent / "harland" / "tools" / "test_tier1_boot.sh"
@@ -367,9 +367,9 @@ def test_getrandom_syscall_is_registered_and_local():
     assert re.search(r"syscall_mark_local\(Syscall\.GetRandom\)", entry), \
         "each CPU's own CSPRNG state and the caller's own buffer: SYS_LOCAL"
     numbers = _code(NUMBERS)
-    m = re.search(r"^\s*GetRandom\s*=\s*(\d+)", numbers, re.M)
+    m = re.search(r"^\s*GetRandom\s*=\s*(0x[0-9A-Fa-f]+)", numbers, re.M)
     assert m, "enum Syscall needs GetRandom"
-    assert int(m.group(1)) < 256, "the dispatch table is 256 entries"
+    assert int(m.group(1), 16) == 0xB05, "GetRandom is the System group's call"
 
 
 @pytest.mark.unit

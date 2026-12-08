@@ -75,152 +75,9 @@ METRICS = RITZ_ROOT.parent / "larb" / "tools" / "ritz-metrics" / "ritz_metrics.p
 
 COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
-# The syscall ABI, as user programs (ritzlib/sys.ritz, indium) encode it.
-# Changing a number here is an ABI break, not a refactor.
-# SpawnEx (28), Pipe (29), IpcCall (32), NetInfo (60) and NetPing (61) were
-# declared but never dispatched, so every call got an error (AGAST #2122):
-# they are gone, and their numbers are free. Stat (4) was one of them; it
-# came back with a handler, beside Fstat (5): Linux's numbers and struct stat
-# (#4832).
-ABI = {
-    "Read": 0, "Write": 1, "Open": 2, "Close": 3, "Stat": 4, "Fstat": 5,
-    # Poll (7): Linux's poll(2); fd 0's POLLIN is the console's timed read
-    # (#4829, ritzlib.timedread).
-    "Poll": 7,
-    "Lseek": 8,
-    "Mmap": 9, "Munmap": 11, "TtySetfg": 16, "Readdir": 17, "TtyGetattr": 18, "TtySetattr": 19,
-    "Exit": 20, "Spawn": 21, "Wait": 22, "Getpid": 23, "Yield": 24,
-    "SpawnArgs": 25, "Getcwd": 26, "Chdir": 27, "SpawnBg": 28,
-    # Pipe (29, Linux's number for it on Harland since #4955) and SpawnIo
-    # (90): spawn_bg with the child's fds 0-2 taken from the caller's.
-    "Pipe": 29, "SpawnIo": 90,
-    # The clock, sleeping and stopping a child (#4959): ritz-lsp's bounded
-    # ritz1 check. 91-94, since Linux's 228 (clock_gettime) is NetAttach here.
-    "WaitNohang": 91, "Kill": 92, "Nanosleep": 93, "ClockGettime": 94,
-    # ClockSettime (95): rebase CLOCK_REALTIME, CAP_TYPE_CLOCK (#5288).
-    "ClockSettime": 95,
-    # PtyOpen (96), TtyGetwinsize (97), TtySetwinsize (98): a pty pair and its
-    # window (#5300).
-    "PtyOpen": 96, "TtyGetwinsize": 97, "TtySetwinsize": 98,
-    # SpawnTraced (99): spawn_io, the child stopped at its entry under the
-    # debug stub (harland kernel/src/debug/rdb.ritz).
-    "SpawnTraced": 99,
-    # TtyAttach (110, the first number above the channel block): a session
-    # claims the console's input, flushing what was typed before.
-    "TtyAttach": 110,
-    # Rename (82, Linux's number): ritz1's atomic cache writes (#4959).
-    "Rename": 82,
-    # Ftruncate (77, Linux's number): resize an open file (coreutils
-    # truncate). kfs keeps a whole file per commit, so the kernel rewrites it.
-    "Ftruncate": 77,
-    # Link (86, Linux's number): a second name for a file (coreutils
-    # ln). Both paths as bytes and length, as Rename's. There is no Symlink:
-    # Harland's namespace has no symbolic links.
-    "Link": 86,
-    # Utimensat (280, Linux's number and ABI): set a file's modified time
-    # (coreutils touch). A rewrite, since kfs stores mtime per entry.
-    "Utimensat": 280,
-    # Statfs (137, Linux's number): the namespace's space (coreutils
-    # df). Harland's ABI: path as bytes and length, then the record.
-    "Statfs": 137,
-    "IpcSend": 30, "IpcRecv": 31, "IpcClose": 33,
-    "CapGrant": 40, "CapRevoke": 41, "CapDerive": 42, "CapInfo": 43, "CapCheck": 44,
-    "InputPoll": 50, "InputRead": 51, "InputAxis": 52,
-    # Rmdir (84) and Unlink (87): Linux's numbers, the path as (bytes, len)
-    # like Mkdir's (AGAST #4957).
-    "Mkdir": 83, "Rmdir": 84, "Unlink": 87,
-    "ChannelCreate": 100,
-    "Sync": 162,
-    "AcpiPoweroff": 200,
-    # Reboot (201): POWER-gated like AcpiPoweroff; wipes the block keys,
-    # then resets the machine.
-    "Reboot": 201,
-    "FbInfo": 210, "FbMap": 211,
-    # FbEpoch (212): how many times a process has mapped the frame, for a
-    # session to tell that a client it ran took the frame (AGAST #5444).
-    "FbEpoch": 212,
-    # IvshmemMap (213): map PCI 1af4:1110 BAR 2, the ivshmem-plain window.
-    "IvshmemMap": 213,
-    # Getdents64 (217): Linux's number, ABI and linux_dirent64 records on an
-    # O_DIRECTORY fd, so ritzlib.fs's DirIter is one code path (#4947).
-    "Getdents64": 217,
-    # DrvIrqWait (220): park a driver on its own IRQ object's latch and the
-    # DEVICE_WAIT_MS deadline (#4719, RING1_DRIVER.md §4).
-    "DrvIrqWait": 220,
-    # DrvMmioMap (221) and DrvDmaAlloc (222): map a granted MMIO window
-    # uncached, and a zeroed contiguous DMA run write-back, into the driver
-    # (#4720, #4721, RING1_DRIVER.md §5).
-    "DrvMmioMap": 221,
-    "DrvDmaAlloc": 222,
-    # DrvDmaFree (223): give a run back once the IOTLB dropped it; its VA and
-    # IOVA go on the free list, or to dma_quarantine (#4725).
-    "DrvDmaFree": 223,
-    # NetInfo (224), NetAddr (225) and NetAttach (228): the link record, the
-    # address record and the app exchange (RING1_DRIVER.md §7, RING2_NET.md).
-    # Until a driver publishes and a service registers, each answers
-    # Errno.NoDev (AGAST #4751). NetInfo copies the kernel's link snapshot
-    # (#4730) and NetAttach creates the exchange (#4728).
-    "NetInfo": 224, "NetAddr": 225, "NetAttach": 228,
-    # NetPublish (226): the driver's seqlocked link record into the kernel's
-    # snapshot, with CAP_RIGHT_PUBLISH on the registered link object (#4730,
-    # RING1_DRIVER.md §7). 60 and 61 stay free.
-    "NetPublish": 226,
-    # NetPublishAsync (236): NetPublish's fire-and-forget twin, SYS_LOCAL,
-    # for after_pass's steady-state publish; the handoff's ready publish
-    # still calls NetPublish (AGAST #6076, docs/SMP_USER.md §2).
-    "NetPublishAsync": 236,
-    # ShmMap (227): map a CAP_TYPE_SHM handle into the caller (#4717,
-    # RING1_DRIVER.md §5).
-    "ShmMap": 227,
-    # ShmWait (229) and ShmNotify (230): the wait set's shm latches and inbox
-    # (#4727, RING1_DRIVER.md "Wait and notify").
-    "ShmWait": 229, "ShmNotify": 230,
-    # DrvNotifyWait (231): ShmNotify for each listed exchange, then
-    # DrvIrqWait, in one call, as seL4's ReplyRecv (#4876, RING1_DRIVER.md
-    # "Wait and notify").
-    "DrvNotifyWait": 231,
-    # GetRandom (232): the calling CPU's CSPRNG into the caller's buffer
-    # (#5121). Errno.Again when the CPU has neither RDSEED nor RDRAND.
-    "GetRandom": 232,
-    # Openat (257) and Mkdirat (258): Linux's numbers and parent-relative
-    # walk, which keeps an untrusted name under its directory
-    # (ritzlib.confined, #5234). The path is NUL-terminated, a syscall path.
-    "Openat": 257, "Mkdirat": 258,
-    # VM and VCPU (V1, #6043). 0xC01 does not fit the 512-slot table, so
-    # these keep today's numbers. A2 renumbers them to 0xC01..0xC08.
-    "VmCreate": 262, "VcpuCreate": 263, "VmMap": 264, "VmDestroy": 265,
-    "VcpuRun": 266, "VcpuRegs": 267, "VcpuInject": 268, "VmTimer": 269,
-    # SysfsRegister (233): one process owns a /sys prefix and serves reads
-    # under it over IPC (#5097, fs/sysservice.ritz).
-    "SysfsRegister": 233,
-    # PcmPlay (234): one 48 kHz 16-bit stereo buffer on the HD Audio output.
-    "PcmPlay": 234,
-    # ShmCreate (235): a page-aligned anonymous shared object and a
-    # grantable CAP_TYPE_SHM handle for it (#5549). 231 was taken by
-    # DrvNotifyWait, so the ticket's request lands on the first free number.
-    "ShmCreate": 235,
-    # ResolverServe (237) and ResolverAttach (238): resolvd takes the
-    # resolver service, and a client holding CAP_TYPE_RESOLVER gets an
-    # exchange with it (#5130, syscall/runtime/resolver.ritz).
-    "ResolverServe": 237, "ResolverAttach": 238,
-    # ResolverNarrow (239): narrow or drop the caller's resolver capability
-    # (#5131, syscall/runtime/resolver_narrow.ritz).
-    "ResolverNarrow": 239,
-    # BlockKeyInstall (240) and BlockKeyWipe (241): the 32- or 64-byte cipher key
-    # into the kernel's block-key store, and zeroing it. CAP_TYPE_BLOCK with
-    # WRITE; the key travels by syscall argument (FDE E1.3, #5600).
-    "BlockKeyInstall": 240, "BlockKeyWipe": 241,
-    # ProfStart (242), ProfStop (243) and ProfDrain (244): the profiler
-    # session and its wire records (prof/sampler.ritz, docs/PROFILING.md).
-    "ProfStart": 242, "ProfStop": 243, "ProfDrain": 244,
-    # JobCreate (245), JobKill (246) and JobList (247): the JOB capability's
-    # calls (syscall/runtime/job.ritz, docs/USERS.md part 2).
-    "JobCreate": 245, "JobKill": 246, "JobList": 247,
-    "Smp": 254,
-    # The smp-user boot test (AGAST #4881): one forwarded, one SYS_LOCAL.
-    "SmpUser": 253, "SmpUserLocal": 252,
-    "DebugPrint": 255,
-}
+# The syscall numbers live in ritzlib/harland/abi.ritz. This file parses
+# that enum; it does not keep a second table.
+
 
 # What the old `if rax ==` ladder dispatched (Write and DebugPrint shared an arm),
 # plus Lseek and Mkdir, whose fs/syscall.ritz implementations were never wired
@@ -300,7 +157,7 @@ def _run(compiler, tmp_path, src, modules):
 def _abi_program():
     checks = "\n".join(
         f"    if Syscall.{name} as u64 != {num}\n        return {i + 1}"
-        for i, (name, num) in enumerate(ABI.items()))
+        for i, (name, num) in enumerate(_abi().items()))
     return f"""\
 import ritzlib.option
 import syscall.numbers
@@ -315,19 +172,28 @@ fn main() -> i32
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_syscall_enum_discriminants_are_the_abi(compiler, tmp_path):
     rc = _run(compiler, tmp_path, _abi_program(), ["syscall.numbers"])
-    names = list(ABI)
-    assert rc == 0, f"{compiler}: Syscall.{names[rc - 1]} is not {ABI[names[rc - 1]]}" \
+    names = list(_abi())
+    assert rc == 0, f"{compiler}: Syscall.{names[rc - 1]} is not {_abi()[names[rc - 1]]}" \
         if 0 < rc <= len(names) else f"{compiler}: exit {rc}"
 
 
-def test_syscall_enum_declares_exactly_the_abi():
-    src = (KERNEL_SRC / "syscall" / "numbers.ritz").read_text()
-    m = re.search(r"^pub enum Syscall: u64\n((?:[ \t]+.*\n|[ \t]*\n|#.*\n)+)", src, re.M)
-    assert m, "syscall/numbers.ritz has no `pub enum Syscall: u64`"
-    declared = dict(re.findall(r"^\s+(\w+)\s*=\s*(\d+)", m.group(1), re.M))
-    assert {k: int(v) for k, v in declared.items()} == ABI
-    # One declaration of each number in this module: the loose consts are gone.
-    assert not re.search(r"^pub const SYS_", src, re.M), "SYS_* consts still beside the enum"
+# A native number is group << 8 | index, index from 1. These groups are the
+# ones the enum declares; 13 and 14 are empty on purpose.
+SYSCALL_GROUPS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15}
+
+
+def test_syscall_enum_is_native_grouped():
+    """Every discriminant is a native syscall, and numbers.ritz is not a second table."""
+    abi = _abi()
+    assert len(abi) == 105, len(abi)
+    for name, n in abi.items():
+        index = n & 0xFF
+        group = n >> 8
+        assert n >= 0x100 and 1 <= index < 32 and group in SYSCALL_GROUPS, (name, hex(n))
+        assert n == (group << 8) | index
+    numbers = (KERNEL_SRC / "syscall" / "numbers.ritz").read_text()
+    assert "pub enum Syscall" not in numbers
+    assert "pub import ritzlib.harland.abi { Syscall }" in numbers
 
 
 # --- the dispatch table ----------------------------------------------------------
@@ -352,18 +218,19 @@ fn main() -> i32
     if syscall_count() != 0
         return 11
     # Registered: the handler runs with the caller's four arguments.
-    if syscall_dispatch(1, 1, 2, 3, 4) != 4321
+    # Write is 0x102, DebugPrint 0xF01, Read 0x101.
+    if syscall_dispatch(0x102, 1, 2, 3, 4) != 4321
         return 1
-    if syscall_dispatch(255, 4, 3, 2, 1) != 1234
+    if syscall_dispatch(0xF01, 4, 3, 2, 1) != 1234
         return 2
-    if syscall_dispatch(0, 0, 0, 0, 0) != 7
+    if syscall_dispatch(0x101, 0, 0, 0, 0) != 7
         return 3
-    if not syscall_has_handler(1)
+    if not syscall_has_handler(0x102)
         return 4
-    # Declared (Open) but not registered by this program.
-    if syscall_has_handler(2) or syscall_dispatch(2, 0, 0, 0, 0) != Errno.NoSys as i64
+    # Declared (Open, 0x103) but not registered by this program.
+    if syscall_has_handler(0x103) or syscall_dispatch(0x103, 0, 0, 0, 0) != Errno.NoSys as i64
         return 5
-    # Not a syscall number at all, inside and beyond the table.
+    # Not a native syscall: group 0, a zero index, and a number past every group.
     if syscall_has_handler(5) or syscall_dispatch(5, 0, 0, 0, 0) != Errno.NoSys as i64
         return 6
     if syscall_has_handler(256) or syscall_dispatch(256, 0, 0, 0, 0) != Errno.NoSys as i64
@@ -374,17 +241,17 @@ fn main() -> i32
         return 9
     # Re-registering replaces the handler.
     syscall_register(Syscall.Read, h_sum)
-    if syscall_dispatch(0, 1, 0, 0, 0) != 1
+    if syscall_dispatch(0x101, 1, 0, 0, 0) != 1
         return 10
     # Every dispatch above counted, NoSys ones included: 3 + 4 + 1.
     if syscall_count() != 8
         return 12
-    # SYS_LOCAL (#4879): only what is marked; no syscall and an unregistered
-    # number are never local.
+    # Only what is marked is local. 0 and 256 are not native syscalls, and
+    # Write stays unmarked.
     if syscall_is_local(0)
         return 13
     syscall_mark_local(Syscall.Read)
-    if not syscall_is_local(0) or syscall_is_local(1) or syscall_is_local(256)
+    if not syscall_is_local(0x101) or syscall_is_local(0x102) or syscall_is_local(256)
         return 14
     0
 """
@@ -452,12 +319,25 @@ def test_syscall_init_fills_the_table(tmp_path):
 RITZLIB_SYS = RITZ_ROOT / "ritzlib" / "sys.ritz"
 
 
-def _kernel_enum():
-    """{variant: number} as syscall/numbers.ritz declares `enum Syscall: u64`."""
-    src = (KERNEL_SRC / "syscall" / "numbers.ritz").read_text()
+ABI_RITZ = RITZ_ROOT / "ritzlib" / "harland" / "abi.ritz"
+
+
+def _parse_syscall_enum(src):
+    """{variant: number} from `pub enum Syscall: u64` in `src`."""
     m = re.search(r"^pub enum Syscall: u64\n((?:[ \t]+.*\n|[ \t]*\n|#.*\n)+)", src, re.M)
-    assert m, "syscall/numbers.ritz has no `pub enum Syscall: u64`"
-    return {k: int(v) for k, v in re.findall(r"^\s+(\w+)\s*=\s*(\d+)", m.group(1), re.M)}
+    assert m, "no `pub enum Syscall: u64`"
+    found = re.findall(r"^\s+(\w+)\s*=\s*(0x[0-9A-Fa-f]+|\d+)\s*$", m.group(1), re.M)
+    return {k: int(v, 0) for k, v in found}
+
+
+def _abi():
+    """The native syscall numbers, from ritzlib.harland.abi."""
+    return _parse_syscall_enum(ABI_RITZ.read_text())
+
+
+def _kernel_enum():
+    """{variant: number}. The kernel re-exports ritzlib.harland.abi."""
+    return _abi()
 
 
 def _ritzlib_harland_numbers(src):
@@ -474,10 +354,11 @@ def _ritzlib_harland_numbers(src):
         # does not change which OS the following const is gated to.
         if line.strip().startswith("[[") and line.strip().endswith("]]"):
             continue
-        c = re.match(r"^(?:pub\s+)?const\s+(SYS_\w+)\s*:\s*\w+\s*=\s*(\d+)", line)
+        c = re.match(
+            r"^(?:pub\s+)?const\s+(SYS_\w+)\s*:\s*\w+\s*=\s*(0x[0-9A-Fa-f]+|\d+)", line)
         if c and attr in (None, "harland"):
             assert c.group(1) not in nums, f"ritzlib declares {c.group(1)} twice for harland"
-            nums[c.group(1)] = int(c.group(2))
+            nums[c.group(1)] = int(c.group(2), 0)
         if line.strip() and not line.startswith("#"):
             attr = None
     return nums
@@ -601,7 +482,7 @@ def test_indium_user_sys_numbers_match_kernel():
     # tool_io takes SYS_MKDIR and the sys_open wrapper (#1871) from
     # ritzlib.sys; minimal_syscall, freestanding, still carries its own.
     assert scanned["tool_io.ritz"] == {}, scanned
-    assert scanned["minimal_syscall.ritz"] == {"SYS_EXIT": 20}, scanned
+    assert scanned["minimal_syscall.ritz"] == {"SYS_EXIT": 513}, scanned
     drift = _indium_drift()
     assert not drift, "indium SYS_* (value, kernel Syscall value) disagree: " + repr(drift)
 

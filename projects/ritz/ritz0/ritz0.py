@@ -286,7 +286,7 @@ def _lower_main(ctx: _Compile) -> bool:
     if ctx.test_mode or ctx.fuzz_mode or ctx.bench_mode:
         return True
     before = main_abi.find_main(ctx.module)
-    if not _report(main_abi.lower_main(ctx.module, ctx.source_path)):
+    if not _report(main_abi.lower_main(ctx.module, ctx.source_path, ctx.target_os)):
         return False
     ctx.main_lowered = before is not None and before.name != "main"
     return True

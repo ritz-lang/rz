@@ -35,7 +35,8 @@ RITZLIB = RITZ_ROOT / "ritzlib"
 SYS = RITZLIB / "sys.ritz"
 
 CONST_SYS = re.compile(r"^\s*(?:pub\s+)?const\s+(SYS_\w+)\b")
-SYS_VALUE = re.compile(r"^\s*(?:pub\s+)?const\s+(SYS_\w+)\s*:\s*\w+\s*=\s*(\d+)")
+SYS_VALUE = re.compile(
+    r"^\s*(?:pub\s+)?const\s+(SYS_\w+)\s*:\s*\w+\s*=\s*(0x[0-9A-Fa-f]+|\d+)")
 ATTR = re.compile(r"^\[\[(.*)\]\]$")
 
 
@@ -58,7 +59,7 @@ def _sys_consts(src):
     for n, line in enumerate(src.splitlines(), 1):
         m = SYS_VALUE.match(line)
         if m:
-            out.append((m.group(1), attrs, int(m.group(2)), n))
+            out.append((m.group(1), attrs, int(m.group(2), 0), n))
             attrs = []
             continue
         m = CONST_SYS.match(line)
@@ -150,7 +151,8 @@ LINUX_ADDED = {
 # Harland numbers indium's libharland/cat and prism used to redeclare; the
 # kernel-enum diff in test_harland_syscall_dispatch.py checks their values.
 HARLAND_ADDED = {"SYS_OPEN", "SYS_CLOSE", "SYS_FB_INFO", "SYS_FB_MAP"}
-SYS_VALUE = re.compile(r"^\s*(?:pub\s+)?const\s+(SYS_\w+)\s*:\s*\w+\s*=\s*(\d+)")
+SYS_VALUE = re.compile(
+    r"^\s*(?:pub\s+)?const\s+(SYS_\w+)\s*:\s*\w+\s*=\s*(0x[0-9A-Fa-f]+|\d+)")
 
 
 def _gated_table(src, os_name):

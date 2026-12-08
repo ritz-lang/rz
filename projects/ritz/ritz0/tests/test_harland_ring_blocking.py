@@ -5,8 +5,8 @@ process parks in exactly one place, its own wait set. Under D9 (#4875,
 docs/RING2_NET.md "Drivers inside netd (D9)") the virtio-net driver is a
 library inside /bin/netd, which holds the NIC's IRQ capability: its one
 wait is the IRQ and the app exchanges together. Since #4876 that wait is
-DrvNotifyWait (231), DrvIrqWait with the pass's notifies posted first in the
-same call, so DrvIrqWait (220) and ShmWait (229) in netd are failures like
+DrvNotifyWait (0x805), DrvIrqWait with the pass's notifies posted first in the
+same call, so DrvIrqWait (0x801) and ShmWait (0xA02) in netd are failures like
 any other blocking call. That is
 what keeps PROC_REAP complete: a process parked in its wait set is woken by
 endpoint_fail / driver_quiesce, and a process blocked anywhere else (read,
@@ -48,7 +48,7 @@ RITZ_ROOT = RITZ0_DIR.parent
 RITZLIB = RITZ_ROOT / "ritzlib"
 HARLAND = RITZ_ROOT.parent / "harland"
 SYSTEM_SRC = HARLAND / "system" / "src"
-NUMBERS = HARLAND / "kernel" / "src" / "syscall" / "numbers.ritz"
+NUMBERS = RITZ_ROOT / "ritzlib" / "harland" / "abi.ritz"
 
 NIC_SRC = HARLAND / "nic" / "src"
 
@@ -61,8 +61,11 @@ BLOCKING = {"netd": "DrvNotifyWait"}
 
 # Syscalls that return without parking the caller: the ticket's set (Yield,
 # ShmNotify, map/alloc, NetPublish, Exit) plus NetInfo (a snapshot copy) and
-# CapRevoke (drops a handle) that netd uses on its exit and boot paths. Yield
-# is runnable-to-runnable, not a block. Yield, DrvMmioMap, DrvDmaAlloc and
+# CapRevoke (drops a handle) that netd uses on its exit and boot paths.
+# ShmCreate makes an object and returns its handle; CapGrant copies a
+# handle into another table. Both return an errno when they cannot, and
+# neither parks.
+# Yield is runnable-to-runnable, not a block. Yield, DrvMmioMap, DrvDmaAlloc and
 # DrvDmaFree are netd's since D9 (#4875): it brings the NIC up itself.
 # Write is netd's log lines: its fd 1 and 2 are the console (kernel spawns
 # take no stdio, #4795), whose write spins the bytes onto COM1's ring and
@@ -70,8 +73,8 @@ BLOCKING = {"netd": "DrvNotifyWait"}
 # that write, as compiler-emitted asm the scan doesn't read; since #5053
 # netd's lines go through ritzlib.fmt.line's LineBuf, a sys_write call.
 NON_BLOCKING = {
-    "Yield", "ShmNotify", "ShmMap", "DrvMmioMap", "DrvDmaAlloc", "DrvDmaFree",
-    "Mmap", "Munmap", "NetPublish", "NetInfo", "CapRevoke", "Exit", "Write",
+    "Yield", "ShmNotify", "ShmMap", "ShmCreate", "DrvMmioMap", "DrvDmaAlloc", "DrvDmaFree",
+    "Mmap", "Munmap", "NetPublish", "NetInfo", "CapRevoke", "CapGrant", "Exit", "Write",
     # NetPublishAsync (236, AGAST #6076): SYS_LOCAL and fire-and-forget — it
     # posts a mailbox message and returns without touching the BSP at all,
     # so it can't block netd's data plane the way the forwarded NetPublish
@@ -99,11 +102,12 @@ TARGET_OS = re.compile(r'^\[\[target_os\s*=\s*"(\w+)"\]\]')
 
 
 def kernel_syscalls() -> dict[int, str]:
-    """{number: variant} as syscall/numbers.ritz declares `enum Syscall: u64`."""
+    """{number: variant} as ritzlib.harland.abi declares `enum Syscall: u64`."""
     src = NUMBERS.read_text()
     m = re.search(r"^pub enum Syscall: u64\n((?:[ \t]+.*\n|[ \t]*\n|#.*\n)+)", src, re.M)
-    assert m, "syscall/numbers.ritz has no `pub enum Syscall: u64`"
-    return {int(v): k for k, v in re.findall(r"^\s+(\w+)\s*=\s*(\d+)", m.group(1), re.M)}
+    assert m, "ritzlib/harland/abi.ritz has no `pub enum Syscall: u64`"
+    found = re.findall(r"^\s+(\w+)\s*=\s*(0x[0-9A-Fa-f]+|\d+)\s*$", m.group(1), re.M)
+    return {int(v, 0): k for k, v in found}
 
 
 def _code(line: str) -> str:
@@ -331,27 +335,27 @@ def test_added_ritzlib_blocking_call_fails(binary, path, line, variant):
 def test_added_shm_wait_in_netd_fails():
     # D9 (#4875): netd's one wait is DrvIrqWait; a ShmWait beside it is a
     # second place to park, named like any other blocking call.
-    probe = _inject(ENTRIES["netd"], "lint_probe", "syscall1(229, 0)")
+    probe = _inject(ENTRIES["netd"], "lint_probe", "syscall1(0xA02, 0)")
     violations, _, _ = scan("netd", probe)
-    assert any("ShmWait (229) may block" in v and "system/src/netd.ritz:lint_probe" in v for v in violations), violations
+    assert any("ShmWait (2562) may block" in v and "system/src/netd.ritz:lint_probe" in v for v in violations), violations
 
 
 def test_added_drv_irq_wait_in_netd_fails():
     # #4876: netd's wait is DrvNotifyWait; a bare DrvIrqWait beside it would
     # be a second place to park (and a second syscall per pass).
-    probe = _inject(ENTRIES["netd"], "lint_probe", "syscall2(220, 0, 0)")
+    probe = _inject(ENTRIES["netd"], "lint_probe", "syscall2(0x801, 0, 0)")
     violations, _, _ = scan("netd", probe)
-    assert any("DrvIrqWait (220) may block" in v and "system/src/netd.ritz:lint_probe" in v for v in violations), violations
+    assert any("DrvIrqWait (2049) may block" in v and "system/src/netd.ritz:lint_probe" in v for v in violations), violations
 
 
 def test_added_raw_wait_two_imports_away_fails():
-    # netd -> system.netsvc -> netstack.*: a raw Wait (22) there is reached.
+    # netd -> system.netsvc -> netstack.*: a raw Wait (0x203) there is reached.
     _, _, mods = scan("netd")
     netstack = sorted(m for m in mods if m.startswith("netstack."))[0]
     path = resolve_module(netstack, SYSTEM_SRC / "netsvc.ritz")
-    probe = _inject(path, "lint_probe", "syscall1(22, 0)")
+    probe = _inject(path, "lint_probe", "syscall1(0x203, 0)")
     violations, _, _ = scan("netd", probe)
-    assert any("Wait (22) may block" in v and "netstack" in v for v in violations), violations
+    assert any("Wait (515) may block" in v and "netstack" in v for v in violations), violations
 
 
 def test_unresolved_syscall_number_fails():
@@ -366,12 +370,12 @@ def test_blocking_call_two_ritzlib_hops_away_fails():
     helper = _inject(RITZLIB / "str.ritz", "lint_helper", "sys_wait(1)")
     probe = _inject(ENTRIES["netd"], "lint_probe", "lint_helper()")
     violations, _, _ = scan("netd", {**helper, **probe})
-    assert any("Wait (22) may block" in v and "ritzlib/sys.ritz:sys_wait" in v for v in violations), violations
+    assert any("Wait (515) may block" in v and "ritzlib/sys.ritz:sys_wait" in v for v in violations), violations
 
 
 def test_scan_sees_only_harland_items_of_ritzlib():
     # [[target_os = "linux"]] items are not in a harland build: SYS_EXIT is
-    # harland's 20 (Linux's is 60), and sys_open is the harland one only.
+    # harland's 0x201 (Linux's is 60), and sys_open is the harland one only.
     mod = parse_module("ritzlib.sys", RITZLIB / "sys.ritz", (RITZLIB / "sys.ritz").read_text())
-    assert mod.consts["SYS_EXIT"] == "20"
+    assert mod.consts["SYS_EXIT"] == "0x201"
     assert len([f for f in mod.fns if f.name == "sys_open"]) == 1

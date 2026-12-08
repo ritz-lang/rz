@@ -9,9 +9,9 @@
 .section .text
 
 # Syscall numbers (must match kernel/src/syscall/numbers.ritz, enum Syscall)
-.equ SYS_WRITE,       1
-.equ SYS_EXIT,        20
-.equ SYS_DEBUG_PRINT, 255
+.equ SYS_WRITE,       0x102
+.equ SYS_EXIT,        0x201
+.equ SYS_DEBUG_PRINT, 0xF01
 
 # ============================================================================
 # User Program Entry Point
@@ -71,7 +71,7 @@ user_newline:
 .type user_program_minimal, @function
 user_program_minimal:
     # Just exit with code 0
-    movq $20, %rax                # SYS_EXIT
+    movq $SYS_EXIT, %rax          # Syscall.Exit
     xorq %rdi, %rdi               # code = 0
     syscall
     hlt

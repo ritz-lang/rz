@@ -55,7 +55,7 @@ CONSOLE = KERNEL_SRC / "tty" / "console.ritz"
 FILE_RT = KERNEL_SRC / "syscall" / "runtime" / "file.ritz"
 EXCEPTIONS = KERNEL_SRC / "arch" / "x86_64" / "exceptions.ritz"
 ENTRY = KERNEL_SRC / "syscall" / "runtime" / "entry.ritz"
-NUMBERS = KERNEL_SRC / "syscall" / "numbers.ritz"
+NUMBERS = RITZ_ROOT / "ritzlib" / "harland" / "abi.ritz"
 SYS = RITZ_ROOT / "ritzlib" / "sys.ritz"
 TERMSESSION = RITZ_ROOT / "ritzlib" / "termsession.ritz"
 
@@ -480,10 +480,10 @@ def test_console_input_is_attached_to_a_session():
     assert "attach" not in harland_raw.split("\n\n", 1)[0], \
         "resume() re-enters raw mode without flushing typed-ahead input"
     # The syscall exists in the one ABI and is dispatched.
-    assert re.search(r"TtyAttach = 110\b", _code(NUMBERS))
+    assert re.search(r"TtyAttach = 0x607\b", _code(NUMBERS))
     assert "syscall_register(Syscall.TtyAttach, sys_tty_attach_handler)" in _code(ENTRY)
     sys = _code(SYS)
-    assert re.search(r"SYS_TTY_ATTACH: i64 = 110\b", sys)
+    assert re.search(r"SYS_TTY_ATTACH: i64 = 0x607\b", sys)
     assert "SYS_TTY_ATTACH" in _body(sys, "sys_tty_attach")
     handler = _body(_code(FILE_RT), "sys_tty_attach_handler")
     assert "tty_console_attach(" in handler
@@ -515,12 +515,12 @@ def test_input_events_are_attached_with_the_console():
 
 def test_tty_syscalls_numbered_and_registered():
     nums = _code(NUMBERS)
-    assert re.search(r"TtyGetattr = 18\b", nums) and re.search(r"TtySetattr = 19\b", nums)
+    assert re.search(r"TtyGetattr = 0x602\b", nums) and re.search(r"TtySetattr = 0x603\b", nums)
     entry = _code(ENTRY)
     assert "syscall_register(Syscall.TtyGetattr, sys_tty_getattr_handler)" in entry
     assert "syscall_register(Syscall.TtySetattr, sys_tty_setattr_handler)" in entry
     sys = _code(SYS)
-    assert re.search(r"SYS_TTY_GETATTR: i64 = 18\b", sys) and re.search(r"SYS_TTY_SETATTR: i64 = 19\b", sys)
+    assert re.search(r"SYS_TTY_GETATTR: i64 = 0x602\b", sys) and re.search(r"SYS_TTY_SETATTR: i64 = 0x603\b", sys)
     get = _body(sys, "sys_tty_getattr")
     assert "SYS_TTY_GETATTR" in get, "no stub: a real syscall"
     assert "SYS_TTY_SETATTR" in _body(sys, "sys_tty_setattr")
@@ -700,12 +700,12 @@ def test_ctrl_c_goes_only_to_the_foreground():
 
 
 def test_tty_setfg_syscall():
-    assert re.search(r"TtySetfg = 16\b", _code(NUMBERS))
+    assert re.search(r"TtySetfg = 0x601\b", _code(NUMBERS))
     assert "syscall_register(Syscall.TtySetfg, sys_tty_setfg_handler)" in _code(ENTRY)
     handler = _body(_code(FILE_RT), "sys_tty_setfg_handler")
     assert "tty_fd_ok(" in handler and "tty_console_set_fg(" in handler
     sys = _code(SYS)
-    assert re.search(r"SYS_TTY_SETFG: i64 = 16\b", sys)
+    assert re.search(r"SYS_TTY_SETFG: i64 = 0x601\b", sys)
     assert "SYS_TTY_SETFG" in _body(sys, "sys_tty_setfg")
     for code in (sys, _code(LDISC)):
         for name, n in (("NONE", 0), ("CHILDREN", 1), ("PID", 2)):

@@ -21,7 +21,6 @@
 # syscall_count), through the cpu_index hook the kernel's
 # arch/x86_64/percpu.ritz supplies and a host test stubs.
 
-import ritzlib.option
 import syscall.numbers { Syscall }
 import syscall.errno { Errno }
 
@@ -32,9 +31,14 @@ extern fn cpu_index() -> i32
 # syscall ignores the arguments it doesn't use. (Spelled out rather than a
 # `type` alias: aliases are not resolved at use sites, LANGUAGE_SPEC §3.8.)
 
-# Syscall numbers are 0..511 (numbers.ritz), so a 512-entry table covers
-# them; utimensat keeps Linux's 280.
+# The native number is `group << 8 | index` (ritzlib.harland.abi). The
+# table is 16 groups of 32 indexes: slot = group * 32 + index. Group 0,
+# an index of 0, a group past Debug and an index past 31 are not slots.
 const SYSCALL_TABLE_SIZE: u64 = 512
+const SYSCALL_GROUP_SHIFT: u64 = 8
+const SYSCALL_INDEX_MASK: u64 = 0xFF
+const SYSCALL_GROUPS: u64 = 16
+const SYSCALL_INDEXES: u64 = 32
 
 var g_syscall_handlers: [512]fn(u64, u64, u64, u64) -> i64
 # 1 where g_syscall_handlers holds a registered handler (the table starts zeroed).
@@ -47,20 +51,28 @@ pub const SYS_LOCAL: u8 = 1
 
 # Install `handler` for `nr`, replacing any earlier one.
 pub fn syscall_register(nr: Syscall, handler: fn(u64, u64, u64, u64) -> i64)
-    let i: u64 = nr as u64
+    let i: u64 = syscall_slot(nr as u64)
+    if i >= SYSCALL_TABLE_SIZE
+        return
     g_syscall_handlers[i] = handler
     g_syscall_registered[i] = 1
 
 # `nr` touches only its caller's rows: it may run on an AP (SYS_LOCAL).
 pub fn syscall_mark_local(nr: Syscall)
-    let i: u64 = nr as u64
+    let i: u64 = syscall_slot(nr as u64)
+    if i >= SYSCALL_TABLE_SIZE
+        return
     g_syscall_flags[i] = g_syscall_flags[i] | SYS_LOCAL
 
-# Table slot for `rax`, or SYSCALL_TABLE_SIZE if it is no syscall.
+# Table slot for `rax`, or SYSCALL_TABLE_SIZE when `rax` is not a native
+# number the table can hold. A held number with no registered handler is
+# still a slot; the registered flag says whether a handler is there.
 fn syscall_slot(rax: u64) -> u64
-    match Syscall.from(rax)
-        Some(s) => s as u64
-        None => SYSCALL_TABLE_SIZE
+    let group: u64 = rax >> SYSCALL_GROUP_SHIFT
+    let index: u64 = rax & SYSCALL_INDEX_MASK
+    if group == 0 or group >= SYSCALL_GROUPS or index == 0 or index >= SYSCALL_INDEXES
+        return SYSCALL_TABLE_SIZE
+    group * SYSCALL_INDEXES + index
 
 # True if a handler is registered for syscall number `rax`.
 pub fn syscall_has_handler(rax: u64) -> bool
@@ -94,7 +106,10 @@ pub fn syscall_count() -> u64
 pub fn syscall_dispatch(rax: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64
     let cpu: i32 = cpu_index()
     g_syscall_count[cpu] = g_syscall_count[cpu] + 1
-    if not syscall_has_handler(rax)
+    let i: u64 = syscall_slot(rax)
+    if i >= SYSCALL_TABLE_SIZE
         return Errno.NoSys as i64
-    let handler: fn(u64, u64, u64, u64) -> i64 = g_syscall_handlers[rax]
+    if g_syscall_registered[i] == 0
+        return Errno.NoSys as i64
+    let handler: fn(u64, u64, u64, u64) -> i64 = g_syscall_handlers[i]
     return handler(a1, a2, a3, a4)

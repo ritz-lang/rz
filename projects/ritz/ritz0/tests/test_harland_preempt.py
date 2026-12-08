@@ -50,7 +50,7 @@ IDT = KERNEL_SRC / "arch" / "x86_64" / "idt.ritz"
 SCHED = KERNEL_SRC / "proc" / "sched.ritz"
 PROCESS = KERNEL_SRC / "syscall" / "runtime" / "process.ritz"
 ENTRY = KERNEL_SRC / "syscall" / "runtime" / "entry.ritz"
-NUMBERS = KERNEL_SRC / "syscall" / "numbers.ritz"
+NUMBERS = RITZ_ROOT / "ritzlib" / "harland" / "abi.ritz"
 CONSOLE = KERNEL_SRC / "tty" / "console.ritz"
 MAIN = KERNEL_SRC / "main.ritz"
 ENTRY_S = KERNEL / "syscall_entry.s"
@@ -263,7 +263,7 @@ def test_new_process_frame_matches_the_switch_and_irq_layouts():
 
 def test_spawn_bg_yield_and_wait_are_real():
     nums = _code(NUMBERS)
-    assert re.search(r"^\s+SpawnBg = 28\b", nums, re.M)
+    assert re.search(r"^\s+SpawnBg = 0x207\b", nums, re.M)
     entry = _code(ENTRY)
     assert "syscall_register(Syscall.SpawnBg, sys_spawn_bg_handler)" in entry
     process = _code(PROCESS)
@@ -277,7 +277,7 @@ def test_spawn_bg_yield_and_wait_are_real():
     wait = _body(process, "wait_for_child")
     assert "proc_block(BLOCK_CHILD, pid)" in wait and "sched_block()" in wait
     sys = SYS.read_text()
-    assert re.search(r"const SYS_SPAWN_BG: i64 = 28\b", sys)
+    assert re.search(r"const SYS_SPAWN_BG: i64 = 0x207\b", sys)
     assert "pub fn sys_spawn_bg(path: *u8, argv: **u8, argc: i32) -> i64" in sys
 
 

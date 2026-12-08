@@ -10,8 +10,8 @@
 ; This differs from Linux where argc/argv are on the stack.
 ; The kernel's jump_to_userspace_with_args passes them in registers.
 ;
-; Harland syscall numbers differ from Linux:
-;   SYS_EXIT = 20 (Linux uses 60)
+; Harland syscall numbers (ritzlib.harland.abi, group << 8 | index):
+;   SYS_EXIT = 513 (0x201)
 
 target triple = "x86_64-unknown-none"
 target datalayout = ""
@@ -34,7 +34,7 @@ entry:
     andq $$-16, %rsp
     call main
     movq %rax, %rdi
-    movq $$20, %rax
+    movq $$513, %rax
     syscall
   ", "~{rax},~{rdi},~{rsi},~{rdx},~{rsp},~{rcx},~{r11},~{memory}"()
   unreachable
@@ -43,12 +43,13 @@ entry:
 ; AGAST #4119: ritzlib's core (memory, hashmap) declares these platform hooks
 ; instead of importing ritzlib.sys, so it builds freestanding. ritzlib.sys
 ; defines them; these weak copies stand when a program imports no hosted
-; module and so never links sys. Same as sys's: anonymous mmap/munmap (9, 11,
-; PROT_READ|PROT_WRITE = 3, MAP_PRIVATE|MAP_ANONYMOUS = 0x22, the same on
-; Harland), GetRandom (232), and msg plus a newline on stderr, then exit(20).
+; module and so never links sys. Anonymous mmap is 2817 (0xB01) and munmap
+; is 2818 (0xB02). PROT_READ|PROT_WRITE is 3 and MAP_PRIVATE|MAP_ANONYMOUS
+; is 0x22. Write is 258 (0x102), GetRandom is 2821 (0xB05), and fatal
+; writes the message plus a newline on stderr, then exit (513).
 define weak i8* @ritz_platform_page_map(i64 %len) {
 entry:
-  %r = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},~{rcx},~{r11},~{memory}"(i64 9, i64 0, i64 %len, i64 3, i64 34, i64 -1, i64 0)
+  %r = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},~{rcx},~{r11},~{memory}"(i64 2817, i64 0, i64 %len, i64 3, i64 34, i64 -1, i64 0)
   %p = inttoptr i64 %r to i8*
   ret i8* %p
 }
@@ -56,7 +57,7 @@ entry:
 define weak i32 @ritz_platform_page_unmap(i8* %p, i64 %len) {
 entry:
   %a = ptrtoint i8* %p to i64
-  %r = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},~{rcx},~{r11},~{memory}"(i64 11, i64 %a, i64 %len)
+  %r = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},~{rcx},~{r11},~{memory}"(i64 2818, i64 %a, i64 %len)
   %t = trunc i64 %r to i32
   ret i32 %t
 }
@@ -70,20 +71,20 @@ entry:
 define weak void @ritz_platform_fatal(i8* %msg, i64 %len, i32 %status) {
 entry:
   %m = ptrtoint i8* %msg to i64
-  %w1 = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}"(i64 1, i64 2, i64 %m, i64 %len)
+  %w1 = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}"(i64 258, i64 2, i64 %m, i64 %len)
   %nl = alloca i8, align 1
   store i8 10, i8* %nl
   %nlp = ptrtoint i8* %nl to i64
-  %w2 = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}"(i64 1, i64 2, i64 %nlp, i64 1)
+  %w2 = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}"(i64 258, i64 2, i64 %nlp, i64 1)
   %s = sext i32 %status to i64
-  %x = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},~{rcx},~{r11},~{memory}"(i64 20, i64 %s)
+  %x = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},~{rcx},~{r11},~{memory}"(i64 513, i64 %s)
   unreachable
 }
 
-; Harland GetRandom (232): fill the buffer, return bytes written or -errno.
+; Harland GetRandom (2821, 0xB05): fill the buffer, return bytes written or -errno.
 define weak i64 @ritz_platform_random_key(i8* %dest, i64 %len) {
 entry:
   %d = ptrtoint i8* %dest to i64
-  %r = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}"(i64 232, i64 %d, i64 %len, i64 0)
+  %r = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}"(i64 2821, i64 %d, i64 %len, i64 0)
   ret i64 %r
 }

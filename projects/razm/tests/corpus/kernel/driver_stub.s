@@ -220,20 +220,20 @@
 .section .text
 
 # Syscall numbers (kernel/src/syscall/numbers.ritz, enum Syscall)
-.equ SYS_EXIT,   20
-.equ SYS_GETPID, 23
-.equ SYS_DRV_IRQ_WAIT, 220
-.equ SYS_SHM_WAIT, 229
-.equ SYS_SHM_NOTIFY, 230
-.equ SYS_NET_INFO, 224
-.equ SYS_NET_PUBLISH, 226
-.equ SYS_NET_ADDR, 225
-.equ SYS_SHM_MAP, 227
-.equ SYS_NET_ATTACH, 228
-.equ SYS_POLL,   7
-.equ SYS_DRV_MMIO_MAP,  221
-.equ SYS_DRV_DMA_ALLOC, 222
-.equ SYS_DRV_DMA_FREE,  223
+.equ SYS_EXIT,   0x201
+.equ SYS_GETPID, 0x204
+.equ SYS_DRV_IRQ_WAIT, 0x801
+.equ SYS_SHM_WAIT, 0xA02
+.equ SYS_SHM_NOTIFY, 0xA03
+.equ SYS_NET_INFO, 0x901
+.equ SYS_NET_PUBLISH, 0x903
+.equ SYS_NET_ADDR, 0x902
+.equ SYS_SHM_MAP, 0xA01
+.equ SYS_NET_ATTACH, 0x904
+.equ SYS_POLL,   0x108
+.equ SYS_DRV_MMIO_MAP,  0x802
+.equ SYS_DRV_DMA_ALLOC, 0x803
+.equ SYS_DRV_DMA_FREE,  0x804
 
 # Modes (postinit.ritz DRIVER_STUB_*)
 .equ DRIVER_STUB_FAULT, 1
@@ -330,7 +330,7 @@
 .equ LINK_MAC_WORD,   0x0101013047005452   # 52:54:00:47:30:01, link_up 1, type 1
 .equ LINK_MTU,        1500
 # Modes 10-14 (postinit.ritz RETIRE_*)
-.equ SYS_CAP_REVOKE,  41
+.equ SYS_CAP_REVOKE,  0x402
 .equ RETIRE_H,        0x100000000
 .equ RETIRE_MARKER,   0x5245544952450001
 .equ RETIRE_MARKER2,  0x5245504C41430002

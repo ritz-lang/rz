@@ -6,9 +6,9 @@ This document defines the stable interface that Harland provides to filesystem d
 
 ## Contract Version
 
-**Version**: 1.0.0-draft
-**Status**: Proposal
-**Last Updated**: 2024
+**Version**: 1
+**Status**: Native ABI. The live discriminants are `ritzlib.harland.abi`.
+**Last Updated**: 2026-12-08
 
 ---
 
@@ -28,6 +28,11 @@ isolate a driver from the kernel. This is decision D8 in
 [`RING1_DRIVER.md`](RING1_DRIVER.md); seL4, QNX, MINIX 3 and Fuchsia do the same.
 
 This contract specifies the syscall interface Goliath depends on.
+
+The live syscall numbers are ABI version 1 in `ritzlib.harland.abi`.
+[`POSIX_PERSONALITY.md`](POSIX_PERSONALITY.md) §5.1 lists every one.
+A parenthetical number in the sections below is the pre-flag-day draft.
+It is not the value a program puts in rax.
 
 ---
 
@@ -529,14 +534,15 @@ pub struct CapInfo
 > `SYS_MMIO_MAP` 63 and `SYS_IRQ_ACK` 64. None of 50–64 is allocated for a
 > driver ABI: 50, 51 and 52 are `InputPoll`, `InputRead` and `InputAxis`
 > (`syscall/numbers.ritz`), and 60 and 61 stay free for their Linux meanings.
-> Do not reintroduce these numbers. The live shared-memory calls are
-> `ShmCreate` (235) and `ShmMap` (227), below.
+> Do not reintroduce these numbers. Before the flag day the shared-memory
+> calls were `ShmCreate` (235) and `ShmMap` (227). The live values are
+> `0xA04` and `0xA01`.
 
 #### Shared memory: `CAP_TYPE_SHM`
 
 Shared memory is a `CAP_TYPE_SHM` capability (`cap/types.ritz`): created by
-`ShmCreate` (235), granted and revoked with `SYS_CAP_GRANT` (40) and
-`SYS_CAP_REVOKE` (41), and mapped with `ShmMap` (227).
+`ShmCreate` (`0xA04`), granted and revoked with `CapGrant` (`0x401`) and
+`CapRevoke` (`0x402`), and mapped with `ShmMap` (`0xA01`).
 
 #### SYS_SHM_CREATE (235)
 
@@ -561,9 +567,11 @@ shm_create(size) -> shm handle | -errno
 
 Drivers are the ring-1 tier and run at CPL 3, like every process. Device
 authority is a capability, not a privilege level or a privilege bit;
-a missing capability is `Errno.Perm`. The numbers below are reserved by
-[`RING1_DRIVER.md`](RING1_DRIVER.md), which defines their arguments and
-returns; each is in `syscall/numbers.ritz` with its handler.
+a missing capability is `Errno.Perm`. The arguments and returns are in
+[`RING1_DRIVER.md`](RING1_DRIVER.md). The numbers in the table are the
+pre-flag-day draft. The live values are `DrvIrqWait` `0x801`,
+`DrvMmioMap` `0x802`, `DrvDmaAlloc` `0x803`, `DrvDmaFree` `0x804` and
+`ShmMap` `0xA01`, each registered from `syscall/numbers.ritz`.
 
 | Number | Name | Capability | Purpose |
 |--------|------|------------|---------|
@@ -875,73 +883,72 @@ Each syscall should have:
 
 ## Native ABI plan
 
-This is the A1 plan (#6045). It is the same contract as
+This is ABI version 1, the same contract as
 [`POSIX_PERSONALITY.md`](POSIX_PERSONALITY.md) §5.1, which holds the
-per-call table. It is not the live interface. The syscall numbers in the
-rest of this document, and the header **Version 1.0.0-draft** above, stay
-until A2 (#6046). That draft is today's unversioned, Linux-like numbering.
-A2 is the flag day that replaces it. A binary with no `.note.harland` note
-is not ABI version 1.
+per-call table. Those values are what a program puts in rax. A
+parenthetical number in the sections above is the pre-flag-day draft.
+A binary with no `.note.harland` note is not ABI version 1.
 
-- **One module** owns `enum Syscall`, `Errno` and every struct that crosses
-  the boundary. The proposed home is `ritzlib.harland.abi` (PX-D6, #6059,
-  still open). Until that card is decided, A2 does not land the module.
-  The kernel, ritzlib's Harland backend and lxk's hypercall layer import
-  it. A2 deletes `syscall/numbers.ritz` as a private table, the Harland
-  `const SYS_*` copy in `ritzlib/sys.ritz`, and
-  `ritz0/tests/test_harland_syscall_dispatch.py`, which diffs the two.
+- **`ritzlib.harland.abi` owns the native numbers.** PX-D6 is decided:
+  the kernel already imports ritzlib, and ritzlib must not import
+  harland. The module holds `enum Syscall`, `enum SyscallGroup`,
+  `enum FileKind` and `Timespec`, and it imports nothing. `Errno` stays
+  in `ritzlib.errno`. `syscall/numbers.ritz` re-exports `Syscall`.
+  ritzlib's Harland `const SYS_*` are the same discriminants written as
+  integers, because a const initializer cannot name an enum variant.
+  The syscall test checks those integers against the enum. Linux's
+  numbers stay in `ritzlib/sys.ritz` under `[[target_os = "linux"]]`.
+- **The kernel file record is `ritzlib.harland.stat` `Stat`.**
+  `ritzlib.sys` does not import it, so Linux's `struct stat` stays
+  beside a field-identical Harland struct. The methods shared code
+  calls live on that Harland struct.
 - **Numbered by subsystem.** A variant's value is `group << 8 | index`,
   with `index` starting at 1, so a value below 256 is not a native
   syscall. Groups: File 1, Process 2, Ipc 3, Cap 4, Time 5, Tty 6,
-  Display 7, Driver 8, Net 9, Shm 10, System 11, Vm 12, Debug 15. The
-  97 variants of the A1 inventory, and V1's eight Vm calls, are the table
-  in POSIX_PERSONALITY.md §5.1. Vm's group values are `0xC01`..`0xC08`.
-  Those do not fit the 512-slot dispatch table, so until A2 the live
-  numbers are 262..269 in that same order. A2 renumbers them with the
-  rest; the two tables are never both the values `Syscall.from` accepts.
-  A2 replaces every number in one change. A new value can equal some
-  other call's old number. The two tables are never both live. The free
-  numbers in today's enum (32, 60, 61) are not carried forward.
-- **Dispatch matches the value.** `match Syscall.from(rax)`, and `None`
-  is `Errno.NoSys`. A jump table is a valid lowering when the key is the
-  `Syscall` value. ritzlib returns `Result<T, Errno>` one layer up.
+  Display 7, Driver 8, Net 9, Shm 10, System 11, Vm 12, Debug 15.
+  Groups 13 and 14 are empty. The 97 variants of the A1 inventory and
+  the eight Vm calls are the table in POSIX_PERSONALITY.md §5.1. Vm is
+  `0xC01`..`0xC08`. Dispatch stores `group * 32 + index` in a 512-entry
+  table, so those values have slots. A number the table cannot hold, or
+  a slot with no handler, is `Errno.NoSys`. ritzlib returns
+  `Result<T, Errno>` one layer up.
 - **`Stat` is Harland's own.** `FileKind` (`None = 0`, `File = 1`,
   `Dir = 2`, `Console = 3`, `Pipe = 4`, `Pty = 5`), `size: u64`,
   `dataset: u64`, `ino: u64`, and one `modified: Timespec`. No `uid`, no
-  `gid`, no `mode` (USERS.md U-D6). `Timespec` stays `tv_sec: i64`,
+  `gid`, no `mode` (USERS.md U-D6). `Timespec` is `tv_sec: i64`,
   `tv_nsec: i64`. The kernel keeps one file clock and reports it once.
   `dataset` and `ino` are 0 when the namespace has none (a console, a
-  pipe and a pty have none). Linux's `struct stat` lives only in lxk and
-  in ritzlib's Linux backend.
-- **The other boundary records keep today's layout** and move into the
-  module at A2: `Timespec`, `Winsize` (four `u16`), `TtyAttrs`, `Statfs`
-  (fifteen `i64`s), `SpawnStdio`, `SpawnCaps` (`SPAWN_CAP_MAX` is 8),
-  `SpawnIo`, `PipeFds`, `PtyFds`, `NetInfo`, `NetAddr`, `DmaAlloc`,
-  `FbInfo`, `CapInfo`, `MsgHeader`, `Dirent`. `Getdents64` keeps Linux's
-  `linux_dirent64` until the Readdir/Getdents64 follow-up.
+  pipe and a pty have none). Linux's `struct stat` lives in ritzlib's
+  Linux backend and, later, in lxk.
+- **The other boundary records keep their layout.** `Timespec` is in
+  the abi module. These stay where they are: `Winsize` (four `u16`),
+  `TtyAttrs`, `Statfs` (fifteen `i64`s), `SpawnStdio`, `SpawnCaps`
+  (`SPAWN_CAP_MAX` is 8), `SpawnIo`, `PipeFds`, `PtyFds`, `NetInfo`,
+  `NetAddr`, `DmaAlloc`, `FbInfo`, `CapInfo`, `MsgHeader`, `Dirent`.
+  `Getdents64` keeps Linux's `linux_dirent64` until the
+  Readdir/Getdents64 follow-up.
 - **`Errno` keeps its discriminants**, the negated Linux numbers in the
-  table above (`Perm = -1` through `NotEmpty = -39`). A2 does not
-  renumber them. A3 specifies `NotNative = -256` for an ELF with no
-  `.note.harland` note, or a note of another version. That variant is
-  not in `errno.ritz` yet and is not returned until A3. `-256` is not a
-  Linux errno, so A3 updates `ritz0/test_harland_errno.py` in the same
-  change.
+  table above (`Perm = -1` through `NotEmpty = -39`). A3 specifies
+  `NotNative = -256` for an ELF with no `.note.harland` note, or a note
+  of another version. That variant is not in `errno.ritz` yet and is
+  not returned until A3. `-256` is not a Linux errno, so A3 updates
+  `ritz0/test_harland_errno.py` in the same change.
 - **The ELF note** is a `.note.harland` note: `namesz` 8, name
   `Harland\0`, `descsz` 4, `type` 1, descriptor a little-endian `u32`.
   ABI version 1 is this plan together with POSIX_PERSONALITY.md §5.1.
-  `VersionInfo.major` tracks that number. A3 (#6047) makes the linker
-  emit the note and makes spawn refuse an ELF without it
-  (`Errno.NotNative`). The session's launcher sends that binary to the
-  lx island. A3 is specified here and is not implemented.
-- **Duplicates stay two calls through the flag day.** Later cards, not
-  part of A2: `Open`/`Openat`, `Mkdir`/`Mkdirat`, `Readdir`/`Getdents64`,
-  and the five spawn calls `Spawn`, `SpawnArgs`, `SpawnBg`, `SpawnIo`,
-  `SpawnTraced`.
+  `VersionInfo` in the versioning section above is the shape of a
+  proposed `sys_version`. It is not a live syscall. A binary with no
+  note is not version 1. A3 makes the linker emit the note and makes
+  spawn refuse an ELF without it (`Errno.NotNative`). The session's
+  launcher sends that binary to the lx island. A3 is not implemented.
+- **Duplicates stay two calls.** Later cards: `Open`/`Openat`,
+  `Mkdir`/`Mkdirat`, `Readdir`/`Getdents64`, and the five spawn calls
+  `Spawn`, `SpawnArgs`, `SpawnBg`, `SpawnIo`, `SpawnTraced`.
 - **`Smp`, `SmpUser` and `SmpUserLocal`** are kernel self-tests in the
   Debug group, so the dispatcher has one numbering. A user program does
   not call them.
-- **PX-D5 (#6058), PX-D6 (#6059), PX-D7 (#6060) and PX-D8 (#6061) stay
-  open.** This plan raises no new question.
+- **PX-D5 (#6058), PX-D7 (#6060) and PX-D8 (#6061) stay open.** PX-D6
+  is decided: `ritzlib.harland.abi`. This plan raises no new question.
 
 ## See Also
 

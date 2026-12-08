@@ -687,6 +687,6 @@ class ExprEmitter:
         asm_ir = ir.InlineAsm(asm_ty, "syscall",
                               "={rax},{rax},{rdi},~{rcx},~{r11},~{memory}",
                               side_effect=True)
-        self.builder.call(asm_ir, [ir.Constant(self.i64, 60),
+        self.builder.call(asm_ir, [ir.Constant(self.i64, self._hosted_exit_nr()),
                                    ir.Constant(self.i64, 1)])
         self.builder.unreachable()

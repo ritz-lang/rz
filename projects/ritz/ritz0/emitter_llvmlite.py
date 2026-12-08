@@ -620,11 +620,12 @@ class _SretAwareBuilder(ir.IRBuilder):
         return self.ret_void()
 
 
-# Linux x86_64 syscall numbers (used for ritzlib intrinsics)
-# Note: For _start exit, see _emit_start_function which handles OS-specific syscall numbers
-SYSCALL_WRITE = 1
+# Hosted syscall numbers. Linux keeps x86_64's. Harland's are the native
+# ABI, group << 8 | index. _start and the weak hooks use the same values.
+SYSCALL_WRITE_LINUX = 1
+SYSCALL_WRITE_HARLAND = 0x102
 SYSCALL_EXIT_LINUX = 60
-SYSCALL_EXIT_HARLAND = 20
+SYSCALL_EXIT_HARLAND = 0x201
 
 # A buffered print's line capacity (AGAST #5054): a line this long or
 # shorter reaches its fd in one write; a longer one in LINE_CAP-byte writes,
@@ -6827,9 +6828,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
     def _emit_start_function(self) -> None:
         """Emit the _start entry point for x86_64.
 
-        The syscall number for exit varies by target OS:
-        - Linux: syscall 60
-        - Harland: syscall 20
+        The syscall numbers vary by target OS. Linux keeps its own
+        (exit 60, mmap 9, munmap 11, write 1, getrandom 318). Harland uses
+        the native ABI, group << 8 | index: exit 0x201, mmap 0xB01,
+        munmap 0xB02, write 0x102, getrandom 0xB05.
         """
         # We need to emit this as raw IR text since llvmlite doesn't support naked functions
         # This will be appended after the module is stringified
@@ -6838,11 +6840,19 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # ignores the registers (SysV); every other main is reached through
         # the adapter main_abi.py adds.
 
-        # Exit syscall number depends on target OS
+        # Native Harland numbers are group << 8 | index. Linux keeps its own.
         if self.target_os == 'harland':
-            exit_syscall = 20  # Harland SYS_EXIT
+            exit_syscall = SYSCALL_EXIT_HARLAND
+            mmap_syscall = 0xB01
+            munmap_syscall = 0xB02
+            write_syscall = SYSCALL_WRITE_HARLAND
+            getrandom_syscall = 0xB05
         else:
-            exit_syscall = 60  # Linux SYS_EXIT (default)
+            exit_syscall = SYSCALL_EXIT_LINUX
+            mmap_syscall = 9
+            munmap_syscall = 11
+            write_syscall = SYSCALL_WRITE_LINUX
+            getrandom_syscall = 318
 
         # Create a void function
         start_type = ir.FunctionType(self.void, [])
@@ -6866,7 +6876,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # ritzlib.os.env reads first: /proc/self/environ is closed to a
         # process that isn't dumpable.  Same as the runtime/*.ll shims.
         self._define_ritz_envp()
-        self._define_platform_hooks(exit_syscall)
+        self._define_platform_hooks(exit_syscall, mmap_syscall, munmap_syscall,
+                                    write_syscall, getrandom_syscall)
         if self.target_os == 'harland':
             load_args = ""
         else:
@@ -6906,15 +6917,17 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         g.linkage = "weak"
         g.initializer = ir.Constant(g.value_type, None)
 
-    def _define_platform_hooks(self, exit_syscall: int) -> None:
+    def _define_platform_hooks(self, exit_syscall: int, mmap_syscall: int,
+                               munmap_syscall: int, write_syscall: int,
+                               getrandom_syscall: int) -> None:
         """Weak definitions of ritzlib's core platform hooks (AGAST #4119).
 
         ritzlib.memory and ritzlib.hashmap declare `extern fn
         ritz_platform_page_map / _page_unmap / _fatal / _random_key` rather
         than import ritzlib.sys, so the core builds freestanding.  ritzlib.sys
         defines them; these weak copies stand in a program that links no sys,
-        as the runtime/ritz_start*.ll shims' do.  mmap 9, munmap 11, write 1
-        and getrandom 318 are Linux's; only exit differs.  A hook this module
+        as the runtime/ritz_start*.ll shims' do.  The five numbers are the
+        caller's: Linux's, or Harland's native ABI.  A hook this module
         already defines (sys compiled in, or the program's own) is left alone.
         """
         def syscall(b, *args):
@@ -6938,26 +6951,26 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         fn, b = hook("ritz_platform_page_map", self.i8_ptr, [self.i64])
         if fn is not None:
-            r = syscall(b, i64(9), i64(0), fn.args[0], i64(3), i64(0x22), i64(-1), i64(0))
+            r = syscall(b, i64(mmap_syscall), i64(0), fn.args[0], i64(3), i64(0x22), i64(-1), i64(0))
             b.ret(b.inttoptr(r, self.i8_ptr))
 
         fn, b = hook("ritz_platform_page_unmap", self.i32, [self.i8_ptr, self.i64])
         if fn is not None:
-            r = syscall(b, i64(11), b.ptrtoint(fn.args[0], self.i64), fn.args[1])
+            r = syscall(b, i64(munmap_syscall), b.ptrtoint(fn.args[0], self.i64), fn.args[1])
             b.ret(b.trunc(r, self.i32))
 
         fn, b = hook("ritz_platform_fatal", self.void, [self.i8_ptr, self.i64, self.i32])
         if fn is not None:
-            syscall(b, i64(1), i64(2), b.ptrtoint(fn.args[0], self.i64), fn.args[1])
+            syscall(b, i64(write_syscall), i64(2), b.ptrtoint(fn.args[0], self.i64), fn.args[1])
             nl = b.alloca(self.i8)
             b.store(ir.Constant(self.i8, 10), nl, align=1)
-            syscall(b, i64(1), i64(2), b.ptrtoint(nl, self.i64), i64(1))
+            syscall(b, i64(write_syscall), i64(2), b.ptrtoint(nl, self.i64), i64(1))
             syscall(b, i64(exit_syscall), b.sext(fn.args[2], self.i64))
             b.unreachable()
 
         fn, b = hook("ritz_platform_random_key", self.i64, [self.i8_ptr, self.i64])
         if fn is not None:
-            r = syscall(b, i64(318), b.ptrtoint(fn.args[0], self.i64), fn.args[1], i64(0))
+            r = syscall(b, i64(getrandom_syscall), b.ptrtoint(fn.args[0], self.i64), fn.args[1], i64(0))
             b.ret(r)
 
     def _emit_memset_function(self) -> None:
@@ -9712,11 +9725,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if self.in_test_helper:
             self._assert_write_text(f"  in helper {fn_name} at {own_loc or '?'}\n")
 
-        # syscall 60 = exit on x86_64
+        # Hosted _exit(1): Linux 60, Harland 0x201.
         asm_ty = ir.FunctionType(self.i64, [self.i64, self.i64])
         asm_ir = ir.InlineAsm(asm_ty, "syscall", "={rax},{rax},{rdi},~{rcx},~{r11},~{memory}",
                               side_effect=True)
-        self.builder.call(asm_ir, [ir.Constant(self.i64, 60), ir.Constant(self.i64, 1)])
+        self.builder.call(asm_ir, [ir.Constant(self.i64, self._hosted_exit_nr()),
+                                   ir.Constant(self.i64, 1)])
         self.builder.unreachable()
 
         self.builder.position_at_end(pass_block)
@@ -9841,7 +9855,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         tg, fg = self._get_string_constant("true"), self._get_string_constant("false")
         tp = b.ptrtoint(b.gep(tg, [c(0), c(0)]), i64)
         fp = b.ptrtoint(b.gep(fg, [c(0), c(0)]), i64)
-        b.call(write, [c(1), c(2), b.select(t, tp, fp), b.select(t, c(4), c(5))])
+        b.call(write, [c(self._hosted_write_nr()), c(2), b.select(t, tp, fp),
+                       b.select(t, c(4), c(5))])
         b.ret_void()
 
         b.position_at_end(numbb)
@@ -9877,7 +9892,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         b.store(ir.Constant(i8, ord('-')), minus_at)
         p4 = b.select(neg, minus_at, p3)
         p4i = b.ptrtoint(p4, i64)
-        b.call(write, [c(1), c(2), p4i, b.sub(b.ptrtoint(end, i64), p4i)])
+        b.call(write, [c(self._hosted_write_nr()), c(2), p4i,
+                       b.sub(b.ptrtoint(end, i64), p4i)])
         b.ret_void()
         self._assert_val_fn = fn
         return fn
@@ -13700,6 +13716,18 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 receiver = self.builder.load(receiver)
         return receiver
 
+    def _hosted_write_nr(self) -> int:
+        """The write syscall a hosted print or trap uses."""
+        if self.target_os == "harland":
+            return SYSCALL_WRITE_HARLAND
+        return SYSCALL_WRITE_LINUX
+
+    def _hosted_exit_nr(self) -> int:
+        """The exit syscall a hosted assert or trap uses."""
+        if self.target_os == "harland":
+            return SYSCALL_EXIT_HARLAND
+        return SYSCALL_EXIT_LINUX
+
     def _emit_write_syscall(self, fd: ir.Value, buf: ir.Value, count: ir.Value) -> ir.Value:
         """Emit a write syscall (fd, buf, count) -> bytes written."""
         # Convert args to i64
@@ -13710,7 +13738,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         asm_str = "syscall"
         constraints = "=&{rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}"
         asm_func_ty = ir.FunctionType(self.i64, [self.i64, self.i64, self.i64, self.i64])
-        asm_args = [ir.Constant(self.i64, SYSCALL_WRITE), fd_64, buf_64, count_64]
+        asm_args = [ir.Constant(self.i64, self._hosted_write_nr()), fd_64, buf_64, count_64]
 
         asm_ir = ir.InlineAsm(asm_func_ty, asm_str, constraints, side_effect=True)
         return self.builder.call(asm_ir, asm_args)
