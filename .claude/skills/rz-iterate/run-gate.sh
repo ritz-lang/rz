@@ -21,6 +21,8 @@
 #   RZ_GATE_TRAIN_HOLD  seconds a .train-reserved holds room gates (default 600)
 #   RZ_GATE_STARVE seconds a room gate waits before it goes ahead of the
 #                  merge trains (default 2700; AGAST #3578)
+#   RZ_GATE_DSTATE_MAX seconds in D state that mark the host unhealthy
+#                  (default 600; 0 = no check; AGAST #6088)
 #
 # Why each piece exists (rz-iterate):
 #   * systemd-run: a Bash background job dies when the agent's next turn
@@ -184,6 +186,25 @@
 #     toolchain binary (harland's bootx64 without lld-link) is reported as
 #     SETUP ERROR (ci_local exit 3; make turns it into 2): not a pass, not a
 #     regression.  --wait prints the line; install the tool and re-gate.
+#   * straggler units (AGAST #6079): a test binary in uninterruptible sleep
+#     (D state) outlives its timeout's SIGKILL and the unit's stop, so the
+#     unit stays loaded with processes in its cgroup and systemd-run refuses
+#     its name: the next train gate on that host could not start.  A unit
+#     that is not active but still holds processes (TasksCurrent > 0, or
+#     deactivating) is never reused; the gate runs as ritz-gate-<name>--<k>,
+#     the first free k, with its own checkout, and the log's STRAGGLER line
+#     names the unit it stepped around.  An active unit of any of those
+#     names is a gate of this name still running, and refuses the start.
+#   * D-state host check (AGAST #6088): a process in D state for over
+#     RZ_GATE_DSTATE_MAX seconds is a kernel wait that is not coming back (a
+#     sync(2) queued behind a wedged WSL drvfs mount held every later sync
+#     for 21 h).  A gate there hangs behind it and leaves stragglers of its
+#     own, so the start is refused with exit 2 and the processes named.  A
+#     process counts only if it is still in D state a second later.  ps's
+#     etimes is the process's age, not its time in D state: a long-lived
+#     process that is briefly in D state on both looks is a false refusal,
+#     which is the safe side.  The check does not probe with `timeout 5
+#     sync`: that sync would itself queue behind the stuck one, unkillable.
 set -euo pipefail
 
 GATES="${RZ_GATE_DIR:-$HOME/dev/ritz-lang/gate-logs}"
@@ -498,9 +519,6 @@ esac
 # off from; the unit's environment names the cache the plan unpacked into.
 CMD="${RZ_GATE_CMD:-rm -rf projects/ritz/.regression projects/ritz/ritz1/build && make -C projects/ritz ci-local ARGS=\"--fail-fast --parallel ${BASE:+--diff-base $BASE }${COMPILER_GATE:+$COMPILER_GATE }${TOOLCHAIN_JOBS}\"}"
 UNIT="ritz-gate-$NAME"
-TREE="$GATES/.trees/$UNIT"
-# The gate's own exec-able TMPDIR, beside its checkout (AGAST #3704).
-GATE_TMP="$TREE.tmp"
 PROBE="${RZ_GATE_PROBE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)/projects/ritz/tools/exec_tmpdir.py}"
 
 # Uncommitted tracked changes would be tested but not merged.
@@ -508,9 +526,57 @@ if ! git -C "$WT" diff --quiet HEAD; then
     echo "error: $WT has uncommitted tracked changes; commit first" >&2
     exit 1
 fi
-if systemctl --user is-active -q "$UNIT"; then
-    echo "error: $UNIT is already running" >&2
-    exit 1
+# A unit name still held by a straggler (AGAST #6079; see the header): an
+# inactive or stopping unit whose cgroup still has processes.
+unit_occupied() {
+    local state tasks
+    state="$(systemctl --user show -p ActiveState --value "$1" 2>/dev/null)" || state=""
+    tasks="$(systemctl --user show -p TasksCurrent --value "$1" 2>/dev/null)" || tasks=""
+    [[ "$state" == deactivating ]] && return 0
+    [[ "$tasks" =~ ^[0-9]{1,9}$ ]] && (( tasks > 0 ))
+}
+STRAGGLER=""
+k=1
+while :; do
+    if systemctl --user is-active -q "$UNIT"; then
+        echo "error: $UNIT is already running" >&2
+        exit 1
+    fi
+    unit_occupied "$UNIT" || break
+    [[ -n "$STRAGGLER" ]] || STRAGGLER="$UNIT"
+    k=$((k + 1))
+    UNIT="ritz-gate-$NAME--$k"
+done
+# The unit's checkout, and its own exec-able TMPDIR beside it (AGAST #3704).
+TREE="$GATES/.trees/$UNIT"
+GATE_TMP="$TREE.tmp"
+
+# A process stuck in D state (AGAST #6088; see the header).  The first look
+# is the common, healthy path: one ps, no wait.  A candidate counts only if
+# it is still in D state a second later.
+DSTATE_MAX="${RZ_GATE_DSTATE_MAX:-600}"
+if [[ ! "$DSTATE_MAX" =~ ^[0-9]+$ ]]; then
+    echo "error: RZ_GATE_DSTATE_MAX must be a whole number of seconds (0 = off): '$DSTATE_MAX'" >&2
+    exit 2
+fi
+dstate_stuck() {
+    ps -eo pid=,stat=,etimes=,args= | awk -v max="$DSTATE_MAX" '$2 ~ /^D/ && $3 > max'
+}
+if [[ "$DSTATE_MAX" -gt 0 ]]; then
+    stuck="$(dstate_stuck)"
+    if [[ -n "$stuck" ]]; then
+        sleep 1
+        again="$(dstate_stuck)"
+        stuck="$(awk 'NR == FNR { seen[$1] = 1; next } seen[$1]' <(printf '%s\n' "$stuck") <(printf '%s\n' "$again"))"
+    fi
+    if [[ -n "$stuck" ]]; then
+        {
+            echo "HOST UNHEALTHY: processes in D state for over ${DSTATE_MAX}s; a gate here would hang behind them:"
+            printf '%s\n' "$stuck" | sed 's/^ */  /'
+            echo "Clear them (on WSL: wsl --shutdown) or gate on another host."
+        } >&2
+        exit 2
+    fi
 fi
 
 mkdir -p "$GATES"
@@ -528,6 +594,7 @@ while :; do
     fi
     n=$((n + 1))
 done
+[[ -z "$STRAGGLER" ]] || printf 'STRAGGLER %s still holds processes; this gate runs as %s\n' "$STRAGGLER" "$UNIT" >> "$LOG"
 printf 'UNIT=%s\nSHA=%s\nBASE=%s\nCMD=%s\nTMPDIR=%s\nWT=%s\nBUDGET_SCALE=%s\nCPU_FACTOR=%s\nGATE_JOBS=%s\nSLOTS=%s TRAIN_SLOTS=%s\n' \
     "$UNIT" "$SHA" "$BASE" "$CMD" "$GATE_TMP" "$WT" "$BUDGET_SCALE" "$CPU_FACTOR_HDR" "$GATE_JOBS_HDR" "$SLOTS" "$TSLOTS" >> "$LOG"
 # The compiler build decision (AGAST #5072): fetch a published

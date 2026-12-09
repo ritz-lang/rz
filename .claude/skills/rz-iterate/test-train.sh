@@ -169,7 +169,10 @@ fi
 [[ -n "${!#}" && -e "$RZ_TEST_ACTIVE/${!#}" ]] && exit 0
 exit 3
 STUB
-chmod +x "$T/bin/systemd-run" "$T/bin/systemctl"
+# No process of this host is stuck: run-gate.sh's D-state check (AGAST #6088)
+# reads ps, and a stuck process here must not fail the train's tests.
+printf '#!/bin/sh\nexit 0\n' > "$T/bin/ps"
+chmod +x "$T/bin/systemd-run" "$T/bin/systemctl" "$T/bin/ps"
 RG="$HERE/run-gate.sh"
 until_() { local i; for i in $(seq 1 100); do eval "$1" && return 0; sleep 0.1; done; return 1; }
 logof() { ls "$RZ_GATE_DIR"/"$1"-*.log 2>/dev/null | head -1; }

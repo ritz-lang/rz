@@ -128,12 +128,12 @@ def test_relative_import_inside_a_package(tmp_path):
     }) == []
 
 
-@pytest.mark.parametrize("importer", ["build.py", "tools/x.py", "scripts/y.py"])
-def test_production_importer_outside_ritz0_counts(tmp_path, importer):
-    assert orphans(tmp_path, {
-        importer: "import used_by_driver\n",
-        "ritz0/used_by_driver.py": "",
-    }) == []
+def test_production_importer_outside_ritz0_counts(tmp_path):
+    for i, importer in enumerate(["build.py", "tools/x.py", "scripts/y.py"]):
+        assert orphans(tmp_path / str(i), {
+            importer: "import used_by_driver\n",
+            "ritz0/used_by_driver.py": "",
+        }) == [], importer
 
 
 def test_test_importer_outside_ritz0_does_not_count(tmp_path):
@@ -346,11 +346,11 @@ def test_cli_goes_red_on_a_planted_untracked_orphan(tmp_path):
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
     tool = [sys.executable, check_liveness.__file__, "--root", str(root)]
 
-    clean = subprocess.run(tool, capture_output=True, text=True)
+    clean = subprocess.run(tool, check=False, capture_output=True, text=True)
     assert clean.returncode == 0, clean.stdout + clean.stderr
 
     (root / "ritz0/planted.py").write_text("")
-    planted = subprocess.run(tool, capture_output=True, text=True)
+    planted = subprocess.run(tool, check=False, capture_output=True, text=True)
     assert planted.returncode == 1
     assert "ritz0/planted.py" in planted.stdout
 
@@ -365,11 +365,11 @@ def test_cli_goes_red_on_a_planted_tracked_elf(tmp_path):
 
     (root / "ritz1").mkdir()
     (root / "ritz1/ritz1_new").write_bytes(b"\x7fELF\x02\x01\x01")
-    untracked = subprocess.run(tool, capture_output=True, text=True)
+    untracked = subprocess.run(tool, check=False, capture_output=True, text=True)
     assert untracked.returncode == 0, untracked.stdout + untracked.stderr
 
     subprocess.run(["git", "add", "ritz1/ritz1_new"], cwd=root, check=True)
-    tracked = subprocess.run(tool, capture_output=True, text=True)
+    tracked = subprocess.run(tool, check=False, capture_output=True, text=True)
     assert tracked.returncode == 1
     assert "ritz1/ritz1_new" in tracked.stdout
 

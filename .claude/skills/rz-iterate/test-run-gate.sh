@@ -32,12 +32,34 @@ touch "$RZ_TEST_ACTIVE/$unit"
 rm -f "$RZ_TEST_ACTIVE/$unit"
 exit $rc
 STUB
+# `show -p <prop> --value <unit>`: ActiveState is active while the unit's mark
+# is there, else <unit>.state's (default inactive); TasksCurrent is
+# <unit>.tasks's (default [not set]), a straggler's leftover processes.
 cat > "$T/bin/systemctl" <<'STUB'
 #!/usr/bin/env bash
-[[ -n "${!#}" && -e "$RZ_TEST_ACTIVE/${!#}" ]] && exit 0
+u="${!#}"
+if [[ "${2:-}" == show ]]; then
+    case "$4" in
+        ActiveState)
+            if [[ -e "$RZ_TEST_ACTIVE/$u" ]]; then echo active
+            else cat "$RZ_TEST_ACTIVE/$u.state" 2>/dev/null || echo inactive; fi ;;
+        TasksCurrent) cat "$RZ_TEST_ACTIVE/$u.tasks" 2>/dev/null || echo "[not set]" ;;
+    esac
+    exit 0
+fi
+[[ -n "$u" && -e "$RZ_TEST_ACTIVE/$u" ]] && exit 0
 exit 3
 STUB
-chmod +x "$T/bin/systemd-run" "$T/bin/systemctl"
+# ps prints $RZ_TEST_PS (none: no process), never this host's own, so a
+# stuck process here can't fail the suite.  $RZ_TEST_PS.then, if there,
+# replaces it after one read: a process that leaves D state between samples.
+cat > "$T/bin/ps" <<'STUB'
+#!/usr/bin/env bash
+[[ -n "${RZ_TEST_PS:-}" && -e "$RZ_TEST_PS" ]] || exit 0
+cat "$RZ_TEST_PS"
+[[ ! -e "$RZ_TEST_PS.then" ]] || mv -f "$RZ_TEST_PS.then" "$RZ_TEST_PS"
+STUB
+chmod +x "$T/bin/systemd-run" "$T/bin/systemctl" "$T/bin/ps"
 export PATH="$T/bin:$PATH"
 export RZ_GATE_DIR="$T/gates" RZ_HOST_ENV="$T/no-host.env" RZ_GATE_SLOTS=1
 # A gate's own -j knobs (AGAST #4971): the caller's RZ_GATE_JOBS overrides
@@ -821,6 +843,50 @@ check 'grep -qx EXIT=0 "$l24"' "host.env accepts RZ_TOOLCHAIN_URL with {key}"
 printf 'RZ_GATE_SLOTS=1\nRZ_TOOLCHAIN_URL=https://host/no-template.json\n' > "$T/tcurlbad.env"
 out="$(RZ_HOST_ENV="$T/tcurlbad.env" RZ_GATE_CMD='exit 0' gate "$W" t24 2>&1)"; rc=$?
 check '[[ $rc -eq 2 ]] && [[ "$out" == *RZ_TOOLCHAIN_URL* ]]' "a URL without {key} is refused"
+
+# AGAST #6079: a unit whose stop left a process behind (a test binary in D
+# state outlives SIGKILL) still holds its name; systemd-run would refuse it.
+# The gate runs under the next free name, <unit>--<k>, and the log says why.
+echo 3 > "$RZ_TEST_ACTIVE/ritz-gate-t25.tasks"
+l25="$(RZ_GATE_CMD='exit 0' gate "$W" t25)"
+check 'grep -qx EXIT=0 "$l25" && [[ "$(sed -n "s/^UNIT=//p" "$l25" | tail -1)" == ritz-gate-t25--2 ]]' \
+    "a unit with leftover tasks is not reused: the gate runs as <unit>--2"
+check 'grep -q "^STRAGGLER ritz-gate-t25 " "$l25"' "the log names the straggler unit"
+check '[[ "$(sed -n "s/^TMPDIR=//p" "$l25")" == */.trees/ritz-gate-t25--2.tmp ]]' \
+    "its checkout is its own, not the straggler's"
+echo deactivating > "$RZ_TEST_ACTIVE/ritz-gate-t26.state"
+echo 1 > "$RZ_TEST_ACTIVE/ritz-gate-t26--2.tasks"
+l26="$(RZ_GATE_CMD='exit 0' gate "$W" t26)"
+check '[[ "$(sed -n "s/^UNIT=//p" "$l26" | tail -1)" == ritz-gate-t26--3 ]]' \
+    "a deactivating unit and an occupied --2 are both skipped: --3"
+l26b="$(RZ_GATE_CMD='exit 0' gate "$W" t26b)"
+check '[[ "$(sed -n "s/^UNIT=//p" "$l26b" | tail -1)" == ritz-gate-t26b ]] && ! grep -q "^STRAGGLER" "$l26b"' \
+    "a free unit name is used as it is"
+echo 1 > "$RZ_TEST_ACTIVE/ritz-gate-t27.tasks"; touch "$RZ_TEST_ACTIVE/ritz-gate-t27--2"
+out="$(RZ_GATE_CMD='exit 0' gate "$W" t27 2>&1)"; rc=$?
+rm -f "$RZ_TEST_ACTIVE/ritz-gate-t27--2"
+check '[[ $rc -eq 1 && "$out" == *"ritz-gate-t27--2 is already running"* ]]' \
+    "a gate of the same name running under --2 still refuses a second start"
+
+# AGAST #6088: a process in D state for over RZ_GATE_DSTATE_MAX seconds (600)
+# is a stuck kernel wait (a sync(2) behind a wedged mount).  A gate there would
+# join it, so the host is refused with the process named.
+printf '  2221064 D    75600 sync\n      1 Ss   75600 /sbin/init\n' > "$T/ps-stuck"
+n28="$(ls "$RZ_GATE_DIR" | wc -l)"
+out="$(RZ_TEST_PS="$T/ps-stuck" RZ_GATE_CMD='exit 0' gate "$W" t28 2>&1)"; rc=$?
+check '[[ $rc -eq 2 && "$out" == *"HOST UNHEALTHY"* && "$out" == *"2221064"*"sync"* ]]' \
+    "a process stuck in D state refuses the gate (exit 2) and is named"
+check '[[ "$(ls "$RZ_GATE_DIR" | wc -l)" -eq $n28 ]]' "a refused host writes no log"
+printf '  4242 D    30 dd\n  4243 S    99999 sleep\n' > "$T/ps-young"
+l28="$(RZ_TEST_PS="$T/ps-young" RZ_GATE_CMD='exit 0' gate "$W" t28)"
+check 'grep -qx EXIT=0 "$l28"' "a short D state or a long sleep is healthy"
+cp "$T/ps-stuck" "$T/ps-left"; printf '  2221064 R    75601 sync\n' > "$T/ps-left.then"
+l28="$(RZ_TEST_PS="$T/ps-left" RZ_GATE_CMD='exit 0' gate "$W" t28)"
+check 'grep -qx EXIT=0 "$l28"' "a process that leaves D state on the second look is healthy"
+l28="$(RZ_GATE_DSTATE_MAX=0 RZ_TEST_PS="$T/ps-stuck" RZ_GATE_CMD='exit 0' gate "$W" t28)"
+check 'grep -qx EXIT=0 "$l28"' "RZ_GATE_DSTATE_MAX=0 turns the check off"
+out="$(RZ_GATE_DSTATE_MAX=ten RZ_GATE_CMD='exit 0' gate "$W" t28 2>&1)"; rc=$?
+check '[[ $rc -eq 2 && "$out" == *RZ_GATE_DSTATE_MAX* ]]' "a non-number RZ_GATE_DSTATE_MAX is refused"
 
 echo
 [[ $fails -eq 0 ]] && { echo "all passed"; exit 0; }
