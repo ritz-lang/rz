@@ -388,6 +388,11 @@ SKILL = REPO / ".claude" / "skills" / "rz-iterate" / "SKILL.md"
 # AGAST #4698: the standing room rules left the briefing for ROOM.md, which
 # every room has in its worktree; the briefing itself is a short template.
 ROOM = SKILL.parent / "ROOM.md"
+# The coordinator's mechanics live in pages beside SKILL.md.
+HOSTS = SKILL.parent / "hosts.md"
+SPAWN = SKILL.parent / "spawn.md"
+TRAINS = SKILL.parent / "trains.md"
+GATES = SKILL.parent / "gate-coverage.md"
 
 
 def _briefing_paragraph(head: str, path: Path = SKILL) -> str:
@@ -413,7 +418,7 @@ def test_briefing_says_spawn_does_not_create_tmpdir_dropin():
     """AGAST #4476: the `60-rz-room-tmpdir.conf` drop-in is a host step,
     not something `adele room spawn` creates; the host installs it before
     the unit starts."""
-    text = SKILL.read_text()
+    text = HOSTS.read_text()
     at = text.index("**Exec-capable TMPDIR (bangerang")
     end = text.index("`TEARDOWN ritz-task-<id>`", at)
     flat = " ".join(text[at:end].split()).lower()
@@ -435,7 +440,7 @@ def test_briefing_says_fleet_runs_default_harness_host_decides_config():
     account is named in the repo. The three
     places a stale DeepSeek pin hides are named so a room stuck on
     `unrecognized_model` can be cleared."""
-    para = _briefing_paragraph("**Fleet model")
+    para = _briefing_paragraph("**Fleet model", SPAWN)
     flat = " ".join(para.split()).lower()
     # Default harness/model: no flags, no drop-in, no model= on a SPAWN.
     assert "default harness and model" in flat
@@ -463,7 +468,7 @@ def test_briefing_says_fleet_runs_default_harness_host_decides_config():
 @pytest.mark.unit
 def test_briefing_says_budget_only_gate_verdict_is_terminal():
     """AGAST #4423: a budget-only verdict is final, not a reason to re-queue."""
-    text = SKILL.read_text()
+    text = GATES.read_text()
     # The room's rules (ROOM.md, AGAST #4698).
     # Normalise the prose: it is hard-wrapped, so phrases straddle lines.
     flat = " ".join(ROOM.read_text().split())
@@ -483,7 +488,7 @@ def test_briefing_says_budget_only_gate_verdict_is_terminal():
 def test_briefing_bans_machine_wide_kills_and_direct_ci_local():
     """AGAST #4468: the full suite runs only through run-gate.sh, and a room
     may stop only the PIDs it spawned -- never pkill -f or a negative PGID."""
-    text = SKILL.read_text()
+    text = HOSTS.read_text()
     # 1. The room's rules (ROOM.md, AGAST #4698), step 6, where the gate is
     # explained.  Normalise the hard-wrapped prose so phrases can straddle lines.
     flat = " ".join(ROOM.read_text().split())
@@ -494,10 +499,9 @@ def test_briefing_bans_machine_wide_kills_and_direct_ci_local():
     # No machine-wide kill may reach another room's pytest.
     assert "pkill -f" in flat
     assert "kill -- -PGID" in flat
-    # 2. The gate section (## Hosts) carries the rule and its evidence.
-    hosts_at = text.index("## Hosts")
-    hosts_end = text.index("\n## ", hosts_at + 1)
-    hosts = " ".join(text[hosts_at:hosts_end].split())
+    # 2. The coordinator's hosts page carries the rule and its evidence.
+    assert "## Hosts" in text
+    hosts = " ".join(text.split())
     assert "pkill -f" in hosts
     assert "ci_local.py" in hosts
     assert "run-gate.sh" in hosts
@@ -513,7 +517,7 @@ def test_briefing_bans_machine_wide_kills_and_direct_ci_local():
 def test_briefing_teardown_proves_land_by_the_commits_own_changes():
     """AGAST #4549: a rebase changes the SHA and can flip `git cherry` to `+`,
     so the land is proven by the commit's own changed lines and file set."""
-    text = SKILL.read_text()
+    text = TRAINS.read_text()
     # The **Remote room:** paragraph has no blank line before item 6, so the
     # _briefing_paragraph() helper would run into the next step and let these
     # assertions pass on the wrong text. Cut on the next item explicitly.
@@ -543,7 +547,7 @@ def test_briefing_says_write_ritz_not_c():
     The step sits between "Test first" (2) and "Subagents" (3); it is `2a`
     so the 40-odd "step N" references to the later steps stay true.
     """
-    text = SKILL.read_text()
+    text = TRAINS.read_text()
     briefing = ROOM.read_text()  # the room's rules (AGAST #4698)
     step2 = briefing.index("2. **Test first.**")
     step3 = briefing.index("3. **Subagents (Agent tool)")
@@ -569,7 +573,7 @@ def test_briefing_template_is_at_most_150_words_and_points_at_room_md():
     """AGAST #4698: the briefing sent to every room (and inside every host
     SPAWN) carries only what changes per ticket; the standing rules are in
     ROOM.md, which the room reads from its own worktree."""
-    text = SKILL.read_text()
+    text = SPAWN.read_text()
     at = text.index("### The briefing (send verbatim")
     start = text.index("```markdown\n", at) + len("```markdown\n")
     end = text.index("\n```\n", start)

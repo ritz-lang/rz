@@ -53,6 +53,15 @@ eq "$(targets)" "smoke tools-ratchets tools-unit skill:rz-iterate" "a skill runs
 # SKILL.md's text, so a .claude/ change (markdown included) runs tools-unit.
 change .claude/skills/rz-iterate/SKILL.md >/dev/null
 eq "$(targets)" "smoke tools-ratchets tools-unit skill:rz-iterate" "a skill's SKILL.md runs tools-unit and the skill's tests"
+# A skill of pages and no scripts (agast) still plans skill:<name>, and its
+# command passes: shellcheck over an unmatched *.sh glob fails on the
+# literal pattern, and a failing test script still fails the target.
+change .claude/skills/docsonly/SKILL.md >/dev/null
+skill_cmd() { bash "$SP" plan | grep "^skill:$1	" | cut -f2-; }
+( bash -c "$(skill_cmd docsonly)" ) >/dev/null 2>&1; eq "$?" 0 "a skill with no scripts passes its skill: target"
+printf 'exit 3\n' > .claude/skills/docsonly/test-fails.sh; git add -A; git commit -qm "failing skill test"
+( bash -c "$(skill_cmd docsonly)" ) >/dev/null 2>&1; eq "$?" 1 "a skill's failing test script still fails its skill: target"
+git rm -rq .claude/skills/docsonly; git commit -qm "drop docsonly"
 change .claude/settings.json >/dev/null;        eq "$(targets)" "smoke tools-ratchets tools-unit" "any other .claude/ file runs tools-unit"
 change .claude/host-env.sh >/dev/null;          eq "$(targets)" "smoke tools-ratchets tools-unit skill:rz-iterate" "host-env.sh runs tools-unit and rz-iterate's tests"
 toml="$(change rz.toml)";                       eq "$(targets)" "smoke tools-ratchets build-all" "the workspace manifest builds everything"

@@ -1,0 +1,87 @@
+# Gate coverage reference (rz-iterate)
+
+What the pre-merge gate runs, against what CI runs after the merge. Read it
+when a gate verdict, a CI red on `main` or a new main.yml job raises the
+question; the loop itself is in [`SKILL.md`](SKILL.md).
+
+### Gate coverage: what runs before a merge (AGAST #1838, #3969)
+
+`.github/workflows/main.yml` is the compiler workflow, and it runs on push to
+`main`, i.e. **after** the merge. Before the merge, the only check is the gate:
+`make -C projects/ritz ci-local` over main.yml's `build-all`, `test-all`,
+`tools-tests` and bootstrap jobs (`toolchain` and the four that need it;
+room gate and train gate, both through run-gate.sh's default command), at the `train` tier (AGAST #5061): it skips the
+release-only steps — ritz0's Tier-1 boot, the full ritz0 unit suite (its
+likely-first pre-pass still runs), the ritz0/key seed cross-check (#5073)
+and the bootstrap from the tree's release seed (#5074). A tag or release runs
+the `release` tier (`--tier release`, or main.yml's tag trigger), which adds
+those four back. So:
+
+| main.yml job | before merge | after merge (CI) |
+|---|---|---|
+| `build-all` (`./rz build --all`) | yes (#2141) | yes |
+| `test-all` (`./rz test --all`) | yes (#3969, Aaron 2026-11-18) | yes |
+| `tools-tests` (the tools/ suite, own job) | yes (#5409: ~266 s leaves the bootstrap chain, so the gate's wall is the slowest job) | yes |
+| `toolchain` (smoke, then builds ritz1_bootstrap + ritz1 and the native rz once and hands them to `build-all`, `test-all` and the four jobs below, which `needs: toolchain` and run side by side; no other job builds a compiler, and ci-local fails a gate whose log shows one built, #6103) | yes (#5901: the old serial `bootstrap` job, split) | yes |
+| `compiler-suites` (docs, examples, harness, ritz1-unit, ritz0, matrix-full, regression.sh) | yes | yes |
+| `selfhosted-build` (ritzlib tests, builder-matrix suites, every package built by the self-hosted compilers) | yes | yes |
+| `selfhosted-test` (every package's tests under ritz1_bootstrap) | yes | yes |
+| `selfhosted-os` (the OS built by each self-hosted compiler, and booted) | yes | yes |
+| `read-set-audit` (strace of the two scoped regression steps) | no (#4315: ~15 min traced; it checks the gate's own skip rule, not the change) | yes |
+| `gitea-push` (pushes main to `ritz-lang/rz` on git.fucken.ninja, whose webhook starts `.woodpecker/builder.yml`; secret `GITEA_PUSH_TOKEN`, a warning and no push without it) | no (#4846: a push to another forge, which only a push to main does) | yes, on a push to main |
+| `builder-fleet` (asks huburght's Woodpecker whether it can run the builder matrix, after a `gitea-push` that pushed; the hosted `builder-packages` / `builder-matrix` run only when it can't) | no (#4846: an HTTP probe of `ci.fucken.ninja`, which the room gate's sandbox has no network for) | yes |
+| `builder-watch` (when `builder-fleet` said Woodpecker, polls `ci.fucken.ninja` until this commit's pipeline starts; still pending 10 min after creation, the hosted `builder-packages` / `builder-matrix` run, their log saying why) | no (#4846: HTTP polling of `ci.fucken.ninja`, as `builder-fleet`) | yes |
+| `builder-packages` (computes the builder-matrix package list) | no (#4825: needs no toolchain, but is read by `builder-matrix`, which does need network) | yes |
+| `builder-image` (builds and tests the builder image of the commit, `projects/builder/test.sh`, for `builder-matrix`; for a push to main, publishes it as `ghcr.io/ritz-lang/rz-builder:<commit>`, the image of every `.woodpecker/builder.yml` step, #4846) | no (#4847: Docker and apt's network; smoke-plan.sh's `builder` target runs the same test.sh before a merge that touches `projects/builder`) | yes |
+| `release-seed` (on a `ritz1-v*` tag, attaches the commit's `toolchain-<key>` tarball to its GitHub release, so `SEED=<release>` can fetch it after the Actions cache evicts it; `projects/ritz/docs/RELEASE.md`) | no (#5074: a release upload, which only a tag does) | yes, on a `ritz1-v*` tag |
+| `builder-matrix` (one run per package in `builder-image`'s image, the checkout mounted as its workspace; buddhafinger is #4826's first opt-in; hosted only when `builder-fleet` finds Woodpecker down or `builder-watch` sees it not start the commit, else `.woodpecker/builder.yml` runs the same list on huburght, #4846) | no (#4825, #4826, #4847: runs Docker, which the room gate's sandbox doesn't give it) | yes, on a push to main |
+
+The matrix's **gating** packages are the exception to that last row (#5340):
+the selfhosted-build job's "Build and test builder-matrix packages under each compiler"
+step runs `rz build` (ritz0, ritz1_bootstrap, ritz1) + `rz test` (both
+self-hosted, #5814) for each of `builder_matrix.gate_packages()`
+(today buddhafinger) before the merge, so a suite that would turn main red
+cannot ride a green train. The skeleton epics are non-gating (#5194) and are
+not run there. The list is held to `builder_matrix` by
+`projects/ritz/tools/test_selfhosted_gate.py`.
+
+The one other workflow, `.github/workflows/builder.yml` (#4824), is where
+`ghcr.io/ritz-lang/rz-builder` comes from. Out of band from main.yml, it
+builds and tests the image (`projects/builder/test.sh`), then pushes
+`:<tag>`, `:ritz1-<sha12>` and `:<commit>` for any git tag, or `:main` and
+`:<commit>` for a push to main that changes the builder. It isn't in the gate
+or in this table. main.yml's `builder-image` adds `:<commit>` for every push
+to main (#4846), for huburght's Woodpecker. Before a merge that touches `projects/builder`,
+smoke-plan.sh's `builder` target runs the same test.sh.
+
+**A budget-only gate verdict is terminal, and `rz` accepts that REAP.** A gate
+can end `EXIT=2` with the only failing step `[compiler-suites] ritz0 unit tests`, the
+log printing a `test budget: … breach(es)` line, and pytest reporting `0
+failed`: correctness passed and only the CPU budget cap was exceeded. The room
+pushes and REAPs quoting `EXIT=2 budget-only: <raw> / factor <f> = <norm> vs
+cap`; it must not re-gate or wait for another gate slot, and `rz` lands the
+commit like any other. Distinguish `test budget: no calibration at <path>`:
+that is a host setup error (fix the machine and re-gate), not this verdict.
+Polling a gate in the foreground is a legitimate wait, not a wedged room.
+
+`read-set-audit` is the one job the gate does not run. It traces
+"Regression harness self-tests" and "Differential corpus regression" and
+fails on a read outside their read sets (`tools/ritz0_scope.py --trace`),
+so a scoped skip that should have run turns main red after the fact.
+
+`tools-tests` is main.yml's own job too (AGAST #5409): the tools/ suite
+depends on none of the bootstrap chain's compilers, and it was that chain's
+largest step (~266 s of ~875 s at p50). Running it beside the chain keeps the
+gate's wall the slowest job instead of the sum.
+
+`test-all` runs between build-all and bootstrap, in workflow order, on the
+CAS build-all just warmed. It's main.yml's own job, not a copy of its
+command, so the gate and CI can't drift. The sweep prints one verdict line
+per package, `PKG PASS|KNOWN|XPASS|SETUP|FAIL <id>`, with the failures last
+so `run-gate.sh --wait` (`grep '^PKG '`, `tail -20`) shows them.
+`build` entries in `known-failures/` stay advisory (`PKG KNOWN`); any other
+failure fails the gate. pr.yml (a pull_request workflow that never fired,
+since nothing lands by PR) and the advisory `lint-all` job were deleted.
+ritz-lint is a local pre-commit hook
+(`projects/ritz/tools/ritz-lint/install-hook.sh`).
+

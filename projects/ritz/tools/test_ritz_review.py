@@ -822,10 +822,13 @@ def check_every_page_the_triage_can_name_exists_and_every_page_is_named():
 
 
 def check_both_indexes_list_every_page():
-    for index in (RULES / "ritz.md", BOOK / "SKILL.md", REPO / "AGENTS.md"):
+    for index in (RULES / "ritz.md", BOOK / "SKILL.md"):
         text = index.read_text()
         for page in triage.PAGES.values():
             assert f"`{page}`" in text, (index.name, page)
+    # AGENTS.md is always loaded, so it points at the index instead of copying it.
+    agents = (REPO / "AGENTS.md").read_text()
+    assert ".claude/skills/ritz/SKILL.md" in agents and ".claude/rules/ritz.md" in agents
 
 
 def check_rules_that_load_by_path_say_which_paths():

@@ -46,7 +46,7 @@ Also: `git fetch origin && git rebase origin/main` to ensure we're on latest.
 ## Process
 
 1. **Fetch and claim the AGAST task** before creating anything, so a claim
-   conflict aborts the spawn (see `rz-iterate` "Who owns the ticket"). One
+   conflict aborts the spawn (see `/agast`, "Who owns a ticket"). One
    spawn is `claim_task(task_id=<id>, agent_name="ritz-task-<id>")`; a batch
    of spawns is **one** call, and every op's reply must say `executing`:
    ```
@@ -154,7 +154,7 @@ Also: `git fetch origin && git rebase origin/main` to ensure we're on latest.
 7. **The AGAST task is already claimed** (step 1). Don't claim it again.
 
 8. **Send the briefing**: the short template in
-   `.claude/skills/rz-iterate/SKILL.md` ("### The briefing"), at most 150
+   `.claude/skills/rz-iterate/spawn.md` ("### The briefing"), at most 150
    words. The standing rules (verification, REAP line, never self-merge)
    are in `.claude/skills/rz-iterate/ROOM.md`, which the room reads from
    its own worktree; don't paste them.

@@ -30,8 +30,12 @@ pytestmark = pytest.mark.unit
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CLAUDE = REPO_ROOT / ".claude"
+ITERATE = CLAUDE / "skills" / "rz-iterate"
 DOCS = {
-    "skill": CLAUDE / "skills" / "rz-iterate" / "SKILL.md",
+    # The coordinator skill is SKILL.md plus the pages it opens on an event,
+    # and the AGAST conventions it defers to.
+    "skill": [ITERATE / "SKILL.md", ITERATE / "trains.md", ITERATE / "spawn.md",
+              ITERATE / "hosts.md", CLAUDE / "skills" / "agast" / "SKILL.md"],
     "room": CLAUDE / "skills" / "rz-iterate" / "ROOM.md",
     "spawn": CLAUDE / "commands" / "spawn-ritz-room.md",
     "reap": CLAUDE / "commands" / "reap-ritz-room.md",
@@ -39,7 +43,8 @@ DOCS = {
 
 
 def doc(name: str) -> str:
-    return DOCS[name].read_text()
+    paths = DOCS[name] if isinstance(DOCS[name], list) else [DOCS[name]]
+    return "\n".join(p.read_text() for p in paths)
 
 
 def flat(text: str) -> str:
