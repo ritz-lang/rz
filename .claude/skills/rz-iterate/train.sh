@@ -116,8 +116,9 @@
 # steps by) makes its whole train pay for the compiler gate.  So `build`
 # boards the other cars first, in queue order, then the compiler cars, in
 # queue order, from a new train on their tail: its TRAIN line ends
-# ` compiler` and its state holds KIND=compiler.  RZ_GATE_COMPILER=1 makes
-# every car a compiler car.
+# ` compiler` and its state holds KIND=compiler.  A car rebased onto a
+# compiler car rides that compiler train, after it.  RZ_GATE_COMPILER=1
+# makes every car a compiler car.
 #
 # `build` prints one line per item, then a summary per train:
 #   APPLIED  <branch> <sha12> as <new12>   (cherry-picked; same patch.  Also
@@ -792,6 +793,28 @@ moves_closure() {
     ! python3 "$CLOSURE" --repo "$MAIN_WT" --tip "$1" "$1^" >/dev/null 2>&1
 }
 
+# patch_id_of <commit>: its `git patch-id --verbatim`, the key a car keeps
+# when a train cherry-picks it.
+patch_id_of() {
+    git -C "$MAIN_WT" show --no-color --format='commit %H' "$1" \
+        | git -C "$MAIN_WT" patch-id --verbatim | cut -d' ' -f1
+}
+
+# sits_on_any <commit> <patch id>...: one of <commit>'s commits over
+# origin/main, below it, has one of the patch ids.
+sits_on_any() {
+    local tip="$1" mb p _; shift
+    [[ $# -gt 0 ]] || return 1
+    local -A ids=(); for p; do ids[$p]=1; done
+    mb="$(git -C "$MAIN_WT" merge-base origin/main "$tip")" || return 1
+    [[ "$(git -C "$MAIN_WT" rev-list --count "$mb..$tip")" -gt 1 ]] || return 1
+    while read -r p _; do
+        [[ -z "$p" || -z "${ids[$p]:-}" ]] || return 0
+    done < <(git -C "$MAIN_WT" log -p --no-color --format='commit %H' "$mb..$tip^" \
+                | git -C "$MAIN_WT" patch-id --verbatim)
+    return 1
+}
+
 # finish_train: the summary.  A later train nothing boarded is dropped.
 # A compiler train (a car that moves the closure, AGAST #5903) says so last.
 finish_train() {
@@ -928,12 +951,23 @@ build_on() {
     # Compiler cars ride their own trains (AGAST #5903): one car that moves
     # ritz1's build closure makes its whole gate run the compiler steps, so
     # the cars that do not board first, in queue order, and the compiler
-    # cars after them, in queue order, from a new train.
-    local user=() comp=()
-    local -A compiler=()
+    # cars after them, in queue order, from a new train.  A car rebased onto
+    # a compiler car (its commits under it hold that car's patch) rides the
+    # compiler train too: boarded ahead of it, it would be BAD.
+    local user=() comp=() p
+    local -A compiler=() comp_pid=()
     for item in ${items[@]+"${items[@]}"}; do
         full="${item#*:}"; full="${full%%:*}"
-        if moves_closure "$full"; then compiler[$item]=1; comp+=("$item"); else user+=("$item"); fi
+        if moves_closure "$full"; then
+            compiler[$item]=1; p="$(patch_id_of "$full")"; [[ -z "$p" ]] || comp_pid[$p]=1
+        fi
+    done
+    for item in ${items[@]+"${items[@]}"}; do
+        full="${item#*:}"; full="${full%%:*}"
+        if [[ -z "${compiler[$item]:-}" ]] && sits_on_any "$full" "${!comp_pid[@]}"; then
+            compiler[$item]=1; p="$(patch_id_of "$full")"; [[ -z "$p" ]] || comp_pid[$p]=1
+        fi
+        if [[ -n "${compiler[$item]:-}" ]]; then comp+=("$item"); else user+=("$item"); fi
     done
     items=(${user[@]+"${user[@]}"} ${comp[@]+"${comp[@]}"})
     local old=() s base i
