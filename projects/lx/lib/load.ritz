@@ -1,7 +1,8 @@
-# Plan a static ELF64 image and copy one segment into guest memory.
+# Plan an ELF64 image and copy one segment into guest memory.
 #
-# The file is the caller's bytes. A dynamic interpreter is refused: the
-# personality loads one static image.
+# The file is the caller's bytes. A PT_INTERP with an empty path, or a
+# path longer than the name buffer, is refused. A real interpreter path
+# is recorded so the caller can load it beside the image.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -41,12 +42,16 @@ pub struct Segment
 
 # A planned image. `loads` of `segs` are live. `phdr` is the guest address
 # of the program-header table, or 0 when no load contains that table.
+# `interp_off` and `interp_len` name the interpreter path in the file,
+# including its trailing NUL. Both are 0 when the image has none.
 pub struct Image
     entry: u64
     phdr: u64
     phent: u64
     phnum: u64
     loads: i64
+    interp_off: u64
+    interp_len: u64
     segs: [8]Segment
 
 fn add_u64(a: u64, b: u64) -> Option<u64>
@@ -99,12 +104,14 @@ fn note_phdr(image: @Image, phoff: u64) -> Result<u64, ImageError>
         return Ok(0)
     Ok(addr)
 
-# The loads of `file`. `bias` is added to a dynamic image's addresses and
-# ignored for an executable. The program-header address is 0 when no load
-# contains that table. Err: Truncated (short file or a load past EOF),
-# BadMagic, NotElf64, NotLittle, NotExec, BadMachine, BadPhdr, Interp,
+# The loads of `file`. `file_len` is the real file, which may be longer
+# than the header buffer in `file`. `bias` is added to a dynamic image's
+# addresses and ignored for an executable. The program-header address is
+# 0 when no load contains that table. Err: Truncated (short header or a
+# load past `file_len`), BadMagic, NotElf64, NotLittle, NotExec,
+# BadMachine, BadPhdr, Interp (an empty or overlong interpreter path),
 # TooMany (more than eight loads), NoLoad, Outside (an address wraps).
-pub fn plan_image(file: [u8], bias: u64) -> Result<Image, ImageError>
+pub fn plan_with(file: [u8], file_len: u64, bias: u64) -> Result<Image, ImageError>
     if file.len < 64
         return Err(ImageError.Truncated)
     if file[0] != 0x7F or file[1] != 0x45 or file[2] != 0x4C or file[3] != 0x46
@@ -123,12 +130,12 @@ pub fn plan_image(file: [u8], bias: u64) -> Result<Image, ImageError>
     let phnum: i64 = read_u16(file, 56)
     if phnum > MAX_PHDRS
         return Err(ImageError.BadPhdr)
-    let len: u64 = file.len as u64
+    let buf_len: u64 = file.len as u64
     let phoff: u64 = read_u64(file, 32)
     let table: u64 = (phnum as u64) * (PHENT as u64)
-    if phoff > len
+    if phoff > buf_len or phoff > file_len
         return Err(ImageError.Truncated)
-    if table > len - phoff
+    if table > buf_len - phoff or table > file_len - phoff
         return Err(ImageError.Truncated)
     let slide: u64 = if kind == ET_DYN then bias else 0
     var image: Image = Image { loads: 0, entry: 0, phdr: 0, phent: PHENT as u64, phnum: phnum as u64 }
@@ -137,7 +144,15 @@ pub fn plan_image(file: [u8], bias: u64) -> Result<Image, ImageError>
         let at: i64 = (phoff as i64) + n * PHENT
         let p_type: i64 = read_u32(file, at)
         if p_type == PT_INTERP
-            return Err(ImageError.Interp)
+            let filesz: u64 = read_u64(file, at + 32)
+            let offset: u64 = read_u64(file, at + 8)
+            if filesz == 0 or filesz > 128
+                return Err(ImageError.Interp)
+            if not in_file(file_len, offset, filesz)
+                return Err(ImageError.Truncated)
+            if image.interp_len == 0
+                image.interp_off = offset
+                image.interp_len = filesz
         if p_type == PT_LOAD
             let filesz: u64 = read_u64(file, at + 32)
             let memsz: u64 = read_u64(file, at + 40)
@@ -146,7 +161,7 @@ pub fn plan_image(file: [u8], bias: u64) -> Result<Image, ImageError>
             if filesz > memsz
                 return Err(ImageError.BadPhdr)
             if memsz != 0
-                if not in_file(len, offset, filesz)
+                if not in_file(file_len, offset, filesz)
                     return Err(ImageError.Truncated)
                 let adjusted: u64 = match add_u64(vaddr, slide)
                     Some(v) => v
@@ -167,6 +182,41 @@ pub fn plan_image(file: [u8], bias: u64) -> Result<Image, ImageError>
         Some(v) => v
         None => return Err(ImageError.Outside)
     Ok(image)
+
+# The loads of `file`, which holds the whole image. `bias` is added to a
+# dynamic image and ignored for an executable.
+pub fn plan_image(file: [u8], bias: u64) -> Result<Image, ImageError>
+    plan_with(file, file.len as u64, bias)
+
+# The bias that places an image at `floor`. An executable is 0. A dynamic
+# image is `floor` minus the page that holds its lowest load. None when
+# the file does not plan, `floor` is not a page, or `floor` is below that
+# page.
+pub fn load_bias(file: [u8], file_len: u64, floor: u64) -> Option<u64>
+    if file.len < 64
+        return None
+    if file[0] != 0x7F or file[1] != 0x45 or file[2] != 0x4C or file[3] != 0x46
+        return None
+    let kind: i64 = read_u16(file, 16)
+    if kind == ET_EXEC
+        return Some(0)
+    if kind != ET_DYN
+        return None
+    if (floor & 4095) != 0
+        return None
+    let image: Image = match plan_with(file, file_len, 0)
+        Ok(parsed) => parsed
+        Err(_) => return None
+    if image.loads <= 0
+        return None
+    var lowest: u64 = image.segs[0].vaddr
+    for i in 1..image.loads
+        if image.segs[i].vaddr < lowest
+            lowest = image.segs[i].vaddr
+    let page_base: u64 = lowest & (U64_MAX ^ 4095)
+    if floor < page_base
+        return None
+    Some(floor - page_base)
 
 impl Image
     # Ok when the entry and every load lie in `[lo, hi)`.

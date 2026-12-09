@@ -1,19 +1,20 @@
 # The loader, the initial stack, the guest page tables and the long-mode stub.
 import ritzlib.fs { read_file }
 import ritzlib.span { Span, span_from_strview }
+import ritzlib.strview { StrView }
 
 import lib.layout {
     CALLEE_GPA, ELF_FILE_GPA, ELF_FILE_MAX, GDT_GPA, GDT_LEN, GDTR_GPA,
     GDTR_LIMIT, KERNEL_SS, KSTACK_GPA, KSTACK_RSP, LOG_GPA, LXK_GPA,
     LXK_LIMIT, MAIL_GPA, MAIL_LEN, PAGE, PT_GPA, PT_PAGES, SAVE_GPA, SAVE_NR, U64_MAX,
     SAVE_R10, SAVE_R11, SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX, SAVE_RDX, SAVE_RDI,
-    SAVE_RSI, SAVE_RSP, SFMASK, STACK_HI, STACK_LO, STAR, STUB_GPA, STUB_LEN,
+    SAVE_RSI, SAVE_RSP, SFMASK, STACK_HI, STACK_LO, EXEC_STACK_LO, STAR, STUB_GPA, STUB_LEN,
     USER_CS, USER_HI, USER_LO, USER_RFLAGS, USER_SS, VCPU_STUB_GPA, WINDOW_BYTES, WINDOW_GPA,
     ANON_LO, ARG_BYTES, ARG_GPA, EXIT_BYTES, EXIT_GPA,
     PT_ARENA, PT_ARENA_PAGES, COW_GPA, COW_PAGES, IDT_GPA, IDT_BYTES,
-    TSS_GPA, TSS_BYTES, IDTR_GPA, TSS_SEL, USER_SAVE, PF_ERR_GPA, PF_CR2_GPA,
+    TSS_GPA, TSS_BYTES, IDTR_GPA, TSS_SEL, USER_SAVE, PF_ERR_GPA, PF_CR2_GPA, PF_RIP_GPA,
 }
-import lib.load { plan_image, copy_bytes, Segment }
+import lib.load { plan_image, plan_with, load_bias, copy_bytes, Segment }
 import lib.pt { tables_new, tables_at, or_user, Tables }
 import lib.stack { write_linux_stack }
 import lib.stub { write_gdt, write_gdtr, write_stub, mail_write, mail_read }
@@ -131,7 +132,8 @@ fn test_layout_matches_the_machine_code() -> i32
     assert SAVE_GPA + SAVE_RAX + (8 as u64) <= EXIT_GPA, "save then exit"
     assert EXIT_GPA + EXIT_BYTES <= PF_ERR_GPA, "exit then the fault record"
     assert PF_ERR_GPA + (8 as u64) == PF_CR2_GPA, "cr2 follows the error"
-    assert PF_CR2_GPA + (8 as u64) <= MAIL_GPA, "mail follows the fault record"
+    assert PF_CR2_GPA + (8 as u64) == PF_RIP_GPA, "rip follows cr2"
+    assert PF_RIP_GPA + (8 as u64) <= MAIL_GPA, "mail follows the fault record"
     assert EXIT_GPA + EXIT_BYTES <= MAIL_GPA, "exit then mail"
     assert ARG_GPA == (0x101000 as u64), "argument page"
     assert ARG_GPA + ARG_BYTES == IDT_GPA, "the idt follows the arguments"
@@ -155,11 +157,14 @@ fn test_layout_matches_the_machine_code() -> i32
     assert USER_LO < USER_HI, "the user window"
     assert USER_HI == ELF_FILE_GPA, "the file follows the user window"
     assert ELF_FILE_GPA + ELF_FILE_MAX <= STACK_LO, "the stack follows the file"
-    assert STACK_HI == (0x1000000 as u64), "stack top"
+    assert STACK_LO == (0x3F00000 as u64), "the initial stack is one mebibyte"
+    assert STACK_HI - EXEC_STACK_LO == (0x10000 as u64), "exec copies the top 64 KiB"
+    assert EXEC_STACK_LO > STACK_LO, "the exec stack sits inside the initial one"
+    assert STACK_HI == (0x4000000 as u64), "stack top"
     assert COW_GPA == STACK_HI, "private copies start at the stack top"
     assert COW_GPA + (COW_PAGES as u64) * PAGE == WINDOW_GPA + WINDOW_BYTES, "copies fill the window"
     assert STACK_HI <= WINDOW_GPA + WINDOW_BYTES, "the stack is inside the window"
-    assert WINDOW_BYTES / PAGE == (4096 as u64), "the window is the map cap"
+    assert WINDOW_BYTES / PAGE == (16384 as u64), "the window is the map cap"
     assert WINDOW_GPA == STUB_GPA, "the stub is the window base"
     0
 
@@ -230,7 +235,8 @@ fn test_linux_stack_points_at_hello_and_the_aux_vector() -> i32
     let top: u64 = 0x1000000
     let entry: u64 = 0x401081
     let phdr: u64 = 0x400040
-    match write_linux_stack(@page, top, entry, phdr, 56, 6)
+    let interp: u64 = 0x400000
+    match write_linux_stack(@page, top, entry, phdr, 56, 6, interp)
         Err(_) =>
             assert false, "one page holds the vector"
         Ok(rsp) =>
@@ -256,19 +262,21 @@ fn test_linux_stack_points_at_hello_and_the_aux_vector() -> i32
             assert word_at(@page, at + 72) == (6 as u64), "phnum"
             assert word_at(@page, at + 80) == (6 as u64), "AT_PAGESZ"
             assert word_at(@page, at + 88) == (4096 as u64), "page"
-            assert word_at(@page, at + 96) == (9 as u64), "AT_ENTRY"
-            assert word_at(@page, at + 104) == entry, "entry"
-            assert word_at(@page, at + 208) == (25 as u64), "AT_RANDOM"
-            let random: u64 = word_at(@page, at + 216)
+            assert word_at(@page, at + 96) == (7 as u64), "AT_BASE"
+            assert word_at(@page, at + 104) == interp, "interpreter"
+            assert word_at(@page, at + 112) == (9 as u64), "AT_ENTRY"
+            assert word_at(@page, at + 120) == entry, "entry"
+            assert word_at(@page, at + 224) == (25 as u64), "AT_RANDOM"
+            let random: u64 = word_at(@page, at + 232)
             let random_at: i64 = (random - base) as i64
             var r: i64 = 0
             while r < 16
                 assert page[random_at + r] == (r as u8), "random byte"
                 r += 1
-            assert word_at(@page, at + 224) == 0, "AT_NULL"
-            assert word_at(@page, at + 232) == 0, "AT_NULL value"
+            assert word_at(@page, at + 240) == 0, "AT_NULL"
+            assert word_at(@page, at + 248) == 0, "AT_NULL value"
     var tiny: [16]u8 = [0; 16]
-    match write_linux_stack(@tiny, top, 0, 0, 0, 0)
+    match write_linux_stack(@tiny, top, 0, 0, 0, 0, 0)
         Err(e) =>
             match e
                 Short => pass
@@ -276,7 +284,7 @@ fn test_linux_stack_points_at_hello_and_the_aux_vector() -> i32
                     assert false, "a short page is short"
         Ok(_) =>
             assert false, "a short page is refused"
-    match write_linux_stack(@page, top + 1, 0, 0, 0, 0)
+    match write_linux_stack(@page, top + 1, 0, 0, 0, 0, 0)
         Err(e) =>
             match e
                 Align => pass
@@ -444,6 +452,8 @@ fn test_plan_image_refuses_a_file_that_is_not_a_static_image() -> i32
     write_hdr(@buf, 2, 62, 0, 64, 1, 56)
     write_phdr(@buf, 64, 3, 0, 0, 0, 0)
     assert image_error(@buf, 0) == 10, "an interpreter"
+    write_phdr(@buf, 64, 3, 0, 0, 129, 0)
+    assert image_error(@buf, 0) == 10, "an overlong interpreter"
     one_load(@buf, 2, 0, 0xFFFFFFFFFFFFFFFF, 0, 2)
     assert image_error(@buf, 0) == 11, "an address that wraps"
     var many: [568]u8 = [0; 568]
@@ -549,4 +559,79 @@ fn test_within_requires_the_user_window() -> i32
                             assert false, "a low load is outside"
                 Ok(_) =>
                     assert false, "a low load is refused"
+    0
+
+fn put_text(buf: [u8], at: i64, text: StrView)
+    var i: i64 = 0
+    while i < text.len
+        buf[at + i] = text.get(i)
+        i += 1
+    buf[at + text.len] = 0
+
+[[test]]
+fn test_plan_records_an_interpreter_path() -> i32
+    let path: StrView = "/lib/ld-musl-x86_64.so.1"
+    let path_n: u64 = (path.len + 1) as u64
+    var buf: [320]u8 = [0; 320]
+    write_hdr(@buf, 2, 62, 0x401000, 64, 3, 56)
+    write_phdr(@buf, 64, 3, 232, 0, path_n, 0)
+    write_phdr(@buf, 120, 1, 0, 0x400000, 64, 64)
+    write_phdr(@buf, 176, 3, 260, 0, 2, 0)
+    put_text(@buf, 232, path)
+    buf[260] = 'a'
+    buf[261] = 0
+    match plan_image(@buf, 0)
+        Err(_) =>
+            assert false, "a real interpreter plans"
+        Ok(image) =>
+            assert image.interp_off == (232 as u64), "the first path"
+            assert image.interp_len == path_n, "the path and its NUL"
+            assert image.loads == 1, "the load"
+    var hdr: [128]u8 = [0; 128]
+    one_load(@hdr, 3, 0, 0, 4096, 4096)
+    match plan_with(@hdr, 4096, 0)
+        Err(_) =>
+            assert false, "the file is longer than the header"
+        Ok(image) =>
+            assert image.loads == 1, "the load is in the file"
+            assert image.segs[0].filesz == (4096 as u64), "filesz is the file's"
+    match plan_image(@hdr, 0)
+        Err(e) =>
+            match e
+                Truncated => pass
+                BadMagic | NotElf64 | NotLittle | NotExec | BadMachine | NoLoad | BadPhdr | TooMany | Interp | Outside =>
+                    assert false, "the buffer does not hold the load"
+        Ok(_) =>
+            assert false, "the buffer does not hold the load"
+    0
+
+[[test]]
+fn test_load_bias_places_a_pie_at_the_floor() -> i32
+    var buf: [128]u8 = [0; 128]
+    one_load(@buf, 3, 0, 0, 128, 128)
+    match load_bias(@buf, 128, 0x400000)
+        Some(bias) =>
+            assert bias == (0x400000 as u64), "vaddr 0 slides to the floor"
+        None =>
+            assert false, "a pie has a bias"
+    match load_bias(@buf, 128, 0x400001)
+        None => pass
+        Some(_) =>
+            assert false, "the floor is a page"
+    one_load(@buf, 2, 0x401000, 0x400000, 128, 128)
+    match load_bias(@buf, 128, 0x400000)
+        Some(bias) =>
+            assert bias == 0, "an executable stays"
+        None =>
+            assert false, "an executable has a bias"
+    one_load(@buf, 3, 0x500000, 0x500000, 128, 128)
+    match load_bias(@buf, 128, 0x400000)
+        None => pass
+        Some(_) =>
+            assert false, "the floor is below the load"
+    var tiny: [32]u8 = [0; 32]
+    match load_bias(@tiny, 32, 0x400000)
+        None => pass
+        Some(_) =>
+            assert false, "a short file has no bias"
     0

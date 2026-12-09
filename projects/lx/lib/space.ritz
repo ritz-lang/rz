@@ -4,20 +4,23 @@
 # when the pages of a growth could not be mapped.
 # A fixed map inside the break is the guard page musl plants: it is already
 # resident, so it takes no slot. Anonymous maps bump through the pool and
-# do not reuse an address that was released. Sixteen slots cover the maps
-# one static busybox issues.
+# do not reuse an address that was released. The slot table has to hold a
+# dynamic loader's libraries and the allocator's groups. A hole between
+# `gap_lo` and `gap_hi` is skipped so a bump does not land in it.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
 import lib.layout { PAGE, U64_MAX }
 
-const SLOT_CAP: i64 = 16
+# One slot per anonymous or file mapping a process keeps.
+pub const SLOT_CAP: i64 = 256
 
 # Why a map or an unmap was refused.
 pub enum AnonError
     Inval
     NoMem
+    Full
 
 # A new range the caller must map, or an address that is already resident.
 pub enum AnonPlace
@@ -37,11 +40,14 @@ pub struct GuestBreak
     top: u64
 
 # The bump pool. `next` is the first address not yet handed out.
+# `[gap_lo, gap_hi)` is skipped when `gap_hi` is above `gap_lo`.
 pub struct AnonSpace
     lo: u64
     hi: u64
     next: u64
-    slots: [16]MapSlot
+    gap_lo: u64
+    gap_hi: u64
+    slots: [SLOT_CAP]MapSlot
 
 # `len` rounded up to a page. None when `len` is 0 or the round wraps.
 pub fn anon_bytes(len: u64) -> Option<u64>
@@ -83,9 +89,14 @@ impl GuestBreak
             self.current = value
 
 impl AnonSpace
-    # An empty pool covering `[lo, hi)`.
+    # An empty pool covering `[lo, hi)`, with no hole.
     pub fn start(lo: u64, hi: u64) -> AnonSpace
-        AnonSpace { lo: lo, hi: hi, next: lo }
+        AnonSpace.spanning(lo, hi, 0, 0)
+
+    # An empty pool covering `[lo, hi)`. A bump that would land in
+    # `[gap_lo, gap_hi)`, or cross `gap_lo`, continues at `gap_hi`.
+    pub fn spanning(lo: u64, hi: u64, gap_lo: u64, gap_hi: u64) -> AnonSpace
+        AnonSpace { lo: lo, hi: hi, next: lo, gap_lo: gap_lo, gap_hi: gap_hi }
 
     fn free_slot(self: @AnonSpace) -> i64
         var i: i64 = 0
@@ -95,9 +106,10 @@ impl AnonSpace
             i += 1
         -1
 
-    # `len` bytes. A fixed range that sits inside `[brk_floor, brk_current)`
-    # is Kept and takes no slot. Any other fixed range is Inval. A fresh
-    # range bumps `next` and does not consult `hint`.
+    # `len` bytes. A fixed range inside the break, or one a slot already
+    # covers, is Kept and takes no slot. Any other fixed range is Inval.
+    # A fresh range bumps `next`, skipping the hole, and does not consult
+    # `hint`. A full table is Full. A range past `hi` is NoMem. Neither bumps.
     pub fn place(self: @&AnonSpace, hint: u64, len: u64, fixed: bool, brk_floor: u64, brk_current: u64) -> Result<AnonPlace, AnonError>
         let bytes: u64 = match page_up(len)
             Some(v) => v
@@ -105,19 +117,28 @@ impl AnonSpace
         if fixed
             if (hint & (PAGE - 1)) != 0
                 return Err(AnonError.Inval)
-            if hint < brk_floor or hint > brk_current
-                return Err(AnonError.Inval)
-            if brk_current - hint < bytes
-                return Err(AnonError.Inval)
-            return Ok(AnonPlace.Kept(hint))
+            if hint >= brk_floor and hint < brk_current
+                if bytes > brk_current - hint
+                    return Err(AnonError.Inval)
+                return Ok(AnonPlace.Kept(hint))
+            if self.contains(hint, bytes)
+                return Ok(AnonPlace.Kept(hint))
+            return Err(AnonError.Inval)
         if self.free_slot() < 0
-            return Err(AnonError.NoMem)
-        if self.next > self.hi or self.hi - self.next < bytes
+            return Err(AnonError.Full)
+        var addr: u64 = self.next
+        if self.gap_hi > self.gap_lo
+            let inside: bool = addr >= self.gap_lo and addr < self.gap_hi
+            var crosses: bool = false
+            if addr < self.gap_lo and bytes > self.gap_lo - addr
+                crosses = true
+            if inside or crosses
+                addr = self.gap_hi
+        if addr > self.hi or self.hi - addr < bytes
             return Err(AnonError.NoMem)
         let slot: i64 = self.free_slot()
         if slot < 0
-            return Err(AnonError.NoMem)
-        let addr: u64 = self.next
+            return Err(AnonError.Full)
         self.slots[slot].used = true
         self.slots[slot].start = addr
         self.slots[slot].end = addr + bytes
