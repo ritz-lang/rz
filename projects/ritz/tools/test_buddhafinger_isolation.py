@@ -121,8 +121,10 @@ class TestSweepExcludesBuddhafinger:
         boot = [i for i, r in enumerate(runs) if f"bash {PKG_REL}/{script}" in r]
         qemu = [i for i, s in enumerate(steps) if "QEMU" in s.get("name", "")
                 and s.get("name", "").startswith("Install test tools")]
-        # ...and after ritz1, the editor's compiler in the image (AGAST #5039).
-        ritz1 = [i for i, r in enumerate(runs) if r.strip() == "make -C projects/ritz ritz1_bootstrap"]
+        # ...and after ritz1_bootstrap, the editor's compiler in the image
+        # (AGAST #5039), which the job seeds from the toolchain job (#6103).
+        ritz1 = [i for i, r in enumerate(runs)
+                 if r.strip() == "bash projects/ritz/scripts/toolchain-handoff.sh seed"]
         assert len(boot) == 1 and qemu and ritz1, (boot, qemu, ritz1)
         assert boot[0] > max(qemu[0], ritz1[0])
 

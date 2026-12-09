@@ -31,6 +31,7 @@ import re
 from pathlib import Path
 
 import pytest
+from case_table import assert_rows
 
 RITZ = Path(__file__).resolve().parent.parent
 SCRIPTS = RITZ / "scripts"
@@ -121,8 +122,8 @@ def scratch_owned_by_trap(text: str) -> bool:
 # --- the detectors are red-capable --------------------------------------------
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("src", [
+#: Shell each detector must flag.
+FLAGGED = [
     "echo hi > /tmp/ritz_test_cat.txt",          # fixed shared name
     "mkdir -p /tmp/ritz_ls_test",                  # fixed shared dir
     "\t@rm -f /tmp/*.ll /tmp/*.o",                 # glob of other runs' files
@@ -133,9 +134,15 @@ def scratch_owned_by_trap(text: str) -> bool:
     "SOCK_DIR=$(mktemp -d /tmp/s.XXXXXXXX); rm -f /tmp/x",  # exception covers one mktemp only
     'for base in "${TMPDIR:-}" /tmp/x; do',         # not sock_dir's exact candidate list
     'for base in "${TMPDIR:-}" "${XDG_RUNTIME_DIR:-}" /tmp; do rm -f /tmp/y; done',
-])
-def test_detector_flags(src):
-    assert tmp_violations(src) != []
+]
+
+
+@pytest.mark.unit
+def test_detector_flags():
+    def check(src):
+        assert tmp_violations(src) != [], src
+
+    assert_rows(check, [(src, (src,)) for src in FLAGGED])
 
 
 @pytest.mark.unit
