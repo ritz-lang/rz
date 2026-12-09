@@ -11,6 +11,9 @@
 # (tools/toolchain_tarball.py, the format a published toolchain uses);
 # `seed` installs it with fresh mtimes (tools/toolchain_gate.py seed), so the
 # job's `make ritz1-bootstrap` is a no-op instead of a second bootstrap.
+# The native rz goes with them (rz-<key>.tar: projects/rz/build, the
+# binaries `./rz` builds with ritz0 and the key it stamps them with), so a
+# job's first `./rz` runs it instead of building rz and rz.harland.
 #
 # The hand-off directory is $RZ_TOOLCHAIN_HANDOFF, else
 # $RUNNER_TEMP/rz-toolchain-handoff (CI, where actions/upload-artifact and
@@ -37,6 +40,7 @@ else
     exit 2
 fi
 BUILD=projects/ritz/ritz1/build
+NATIVE=projects/rz/build
 
 case "$1" in
 pack)
@@ -46,6 +50,10 @@ pack)
             exit 1
         fi
     done
+    if [[ ! -x "$NATIVE/debug/rz" || ! -f "$NATIVE/.native-key" ]]; then
+        echo "error: no $NATIVE/debug/rz to hand off; build it first (./rz --version)" >&2
+        exit 1
+    fi
     KEY="$(python3 projects/ritz/tools/builder_src_key.py --toolchain HEAD)"
     mkdir -p "$DIR"
     stage="$(mktemp -d "$DIR/.stage.XXXXXX")"
@@ -56,6 +64,7 @@ pack)
     cp -al "$BUILD" "$stage/rz/$BUILD" 2>/dev/null || cp -a "$BUILD" "$stage/rz/$BUILD"
     python3 projects/ritz/tools/toolchain_tarball.py pack \
         --rz "$stage/rz" --toolchain "$stage/toolchain" --key "$KEY" --out "$DIR" >/dev/null
+    tar -cf "$DIR/rz-$KEY.tar" "$NATIVE"
     echo "=== Handed off toolchain-$KEY to $DIR ==="
     ;;
 seed)
@@ -70,6 +79,11 @@ seed)
     KEY="${KEY#toolchain-}"
     python3 projects/ritz/tools/toolchain_gate.py seed HEAD --key "$KEY" \
         --publish-dir "$DIR" --cache "$DIR/.cache" --checkout "$ROOT" >/dev/null
+    if [[ ! -f "$DIR/rz-$KEY.tar" ]]; then
+        echo "error: no rz-$KEY.tar in $DIR; did the toolchain job build the native rz?" >&2
+        exit 1
+    fi
+    tar -xf "$DIR/rz-$KEY.tar"
     echo "=== Seeded the toolchain job's build (toolchain-$KEY) from $DIR ==="
     ;;
 *)
