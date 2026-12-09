@@ -147,7 +147,9 @@ def test_rythoz_is_on_hold_and_nothing_builds_or_tests_it():
     assert "rythoz" not in builder_matrix.MATRIX_EPICS
     assert "rythoz" not in builder_matrix.eligible_packages()
     test_sh = (REPO_ROOT / "projects" / "rz" / "test.sh").read_text()
-    assert "for p in deckard; do" in test_sh
+    # The real-package parity part runs one package, named on its own line.
+    assert "\np=deckard\n" in test_sh
+    assert "p=rythoz" not in test_sh
 
 
 @pytest.mark.unit
