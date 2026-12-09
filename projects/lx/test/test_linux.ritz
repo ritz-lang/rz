@@ -1,23 +1,23 @@
 # Linux records, the guest fd table, the break and the argument block.
 import ritzlib.fs { read_file }
 import ritzlib.harland.abi { Syscall }
-import ritzlib.span { Span, span_from_strview }
+import ritzlib.span { Span, span_from_ptr, span_from_strview }
 import ritzlib.strview { StrView }
 
-import lib.args { read_arg, read_arg_count, write_arg_block, write_no_args }
+import lib.args { read_arg, read_arg_count, read_launch_path, write_arg_block, write_launch_path, write_no_args }
 import lib.fd { ClosePlan, DupResult, FdTable }
 import lib.layout {
     ANON_LO, ELF_FILE_MAX, NATIVE_CLOSE, NATIVE_EXIT, NATIVE_FSTAT, NATIVE_GETDENTS,
-    NATIVE_OPEN, NATIVE_READ, NATIVE_STAT, NATIVE_WRITE, STACK_LO, USER_HI, USER_LO,
+    NATIVE_LSEEK, NATIVE_MKDIR, NATIVE_OPEN, NATIVE_READ, NATIVE_RENAME, NATIVE_STAT, NATIVE_UNLINK, NATIVE_WRITE, STACK_LO, USER_HI, USER_LO,
 }
 import lib.linux {
     DT_DIR, DT_REG, LINUX_STAT_BYTES, PROC_EXE, PROC_ROOT, PROC_SELF, PROC_STATUS,
-    bytes_view,
+    SYSINFO_BYTES, bytes_view, LinkError,
     UNAME_BYTES, UNAME_FIELD, proc_dirents, proc_file, proc_lookup, join_path,
-    write_dirent, write_linux_stat, write_uname,
+    readlink_bytes, write_dirent, write_linux_stat, write_sysinfo, write_uname,
 }
 import lib.load { plan_image, Image }
-import lib.space { anon_bytes, AnonSpace, GuestBreak }
+import lib.space { anon_bytes, AnonSpace, GuestBreak, SLOT_CAP }
 import lib.stack { write_linux_argv }
 
 fn word_at(buf: [u8], at: i64) -> u64
@@ -59,6 +59,10 @@ fn test_native_numbers_match_the_abi() -> i32
     assert NATIVE_CLOSE == (Syscall.Close as i64), "close"
     assert NATIVE_STAT == (Syscall.Stat as i64), "stat"
     assert NATIVE_FSTAT == (Syscall.Fstat as i64), "fstat"
+    assert NATIVE_LSEEK == (Syscall.Lseek as i64), "lseek"
+    assert NATIVE_MKDIR == (Syscall.Mkdir as i64), "mkdir"
+    assert NATIVE_RENAME == (Syscall.Rename as i64), "rename"
+    assert NATIVE_UNLINK == (Syscall.Unlink as i64), "unlink"
     assert NATIVE_GETDENTS == (Syscall.Getdents64 as i64), "getdents"
     assert NATIVE_EXIT == (Syscall.Exit as i64), "exit"
     0
@@ -504,18 +508,78 @@ fn test_anon_map_bumps_and_splits() -> i32
                     assert false, "the page is fresh"
         Err(_) =>
             assert false, "the bump has room"
-    var wide: AnonSpace = AnonSpace.start(0x100000, 0x100000 + 20 * 4096)
+    let pages: u64 = (SLOT_CAP as u64) + 1
+    var wide: AnonSpace = AnonSpace.start(0x100000, 0x100000 + pages * 4096)
     var n: i64 = 0
-    while n < 16
+    while n < SLOT_CAP
         match wide.place(0, 4096, false, 0, 0)
             Ok(_) => pass
             Err(_) =>
-                assert false, "sixteen slots fill"
+                assert false, "every slot fills"
         n += 1
     match wide.place(0, 4096, false, 0, 0)
         Err(_) => pass
         Ok(_) =>
             assert false, "the slot table is full"
+    0
+
+[[test]]
+fn test_anon_gap_skips_the_reserved_range() -> i32
+    var pool: AnonSpace = AnonSpace.spanning(0x1000, 0x8000, 0x3000, 0x5000)
+    match pool.place(0, 4096, false, 0, 0)
+        Ok(placed) =>
+            match placed
+                Fresh(addr) =>
+                    assert addr == (0x1000 as u64), "the first page"
+                Kept(_) =>
+                    assert false, "the first page is fresh"
+        Err(_) =>
+            assert false, "the first page fits"
+    match pool.place(0, 8192, false, 0, 0)
+        Ok(placed) =>
+            match placed
+                Fresh(addr) =>
+                    assert addr == (0x5000 as u64), "the hole is skipped"
+                Kept(_) =>
+                    assert false, "the jump is fresh"
+        Err(_) =>
+            assert false, "two pages fit past the hole"
+    0
+
+[[test]]
+fn test_fixed_map_of_a_fresh_page_stays_kept() -> i32
+    var pool: AnonSpace = AnonSpace.start(0x1000, 0x8000)
+    match pool.place(0, 8192, false, 0, 0)
+        Ok(placed) =>
+            match placed
+                Fresh(addr) =>
+                    assert addr == (0x1000 as u64), "two pages"
+                Kept(_) =>
+                    assert false, "the range is fresh"
+        Err(_) =>
+            assert false, "two pages fit"
+    match pool.place(0x1000, 4096, true, 0, 0)
+        Ok(placed) =>
+            match placed
+                Kept(addr) =>
+                    assert addr == (0x1000 as u64), "the page is already resident"
+                Fresh(_) =>
+                    assert false, "a fixed overlay takes no slot"
+        Err(_) =>
+            assert false, "the overlay is inside the first map"
+    match pool.place(0, 4096, false, 0, 0)
+        Ok(placed) =>
+            match placed
+                Fresh(addr) =>
+                    assert addr == (0x3000 as u64), "the bump is unchanged"
+                Kept(_) =>
+                    assert false, "the next page is fresh"
+        Err(_) =>
+            assert false, "the bump has room"
+    match pool.place(0x7000, 4096, true, 0, 0)
+        Err(_) => pass
+        Ok(_) =>
+            assert false, "a fixed hole is refused"
     0
 
 [[test]]
@@ -562,11 +626,136 @@ fn test_arg_block_round_trips() -> i32
     0
 
 [[test]]
+fn test_launch_path_follows_the_arguments() -> i32
+    var page: [256]u8 = [0; 256]
+    let args: [2]StrView = ["echo", "l5-busybox"]
+    match write_arg_block(@page, @args)
+        Ok(at) =>
+            match write_launch_path(@page, at, "/bin/busybox")
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "the path fits"
+            match read_launch_path(@page)
+                Ok(text) =>
+                    assert text.eq("/bin/busybox"), "the launched path"
+                Err(_) =>
+                    assert false, "the path reads"
+            match read_arg(@page, 0)
+                Ok(text) =>
+                    assert text.eq("echo"), "argv stays the command"
+                Err(_) =>
+                    assert false, "argv0"
+        Err(_) =>
+            assert false, "two arguments fit"
+    match write_no_args(@page)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an empty block"
+    match write_launch_path(@page, 8, "")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an empty path"
+    match read_launch_path(@page)
+        Ok(text) =>
+            assert text.len == 0, "no launched path"
+        Err(_) =>
+            assert false, "the empty path reads"
+    0
+
+[[test]]
+fn test_sysinfo_record_is_the_x86_64_layout() -> i32
+    var buf: [112]u8 = [0; 112]
+    let total: u64 = STACK_LO - ANON_LO
+    let free: u64 = total - 4096
+    assert write_sysinfo(@buf, total, free, 1), "the record fits"
+    assert SYSINFO_BYTES == 112, "x86_64 sizeof"
+    assert buf.len == SYSINFO_BYTES, "the buffer is the record"
+    assert word_at(@buf, 0) == 0, "uptime"
+    assert word_at(@buf, 8) == 0, "load"
+    assert word_at(@buf, 32) == total, "totalram"
+    assert word_at(@buf, 40) == free, "freeram"
+    assert word_at(@buf, 48) == 0, "shared"
+    assert word_at(@buf, 72) == 0, "freeswap"
+    assert buf[80] == 1 and buf[81] == 0, "one process"
+    assert word_at(@buf, 88) == 0, "totalhigh"
+    assert u32_at(@buf, 104) == 1, "mem_unit"
+    var short: [104]u8 = [0; 104]
+    assert not write_sysinfo(@short, total, total, 1), "a short buffer"
+    assert not write_sysinfo(@buf, total, total, 65536), "procs does not fit"
+    0
+
+[[test]]
+fn test_readlink_of_proc_exe_is_the_launched_path() -> i32
+    var out: [64]u8 = [0; 64]
+    match readlink_bytes("/proc/self/exe", "/usr/bin/python3.14", @out)
+        Ok(n) =>
+            assert same_text(@out, n, "/usr/bin/python3.14"), "the launched path"
+        Err(_) =>
+            assert false, "exe is a link"
+    var tiny: [4]u8 = [0; 4]
+    match readlink_bytes("/proc/self/exe", "/usr/bin/python3.14", @tiny)
+        Ok(n) =>
+            assert n == 4, "a short buffer truncates"
+            assert tiny[0] == '/' and tiny[1] == 'u' and tiny[2] == 's' and tiny[3] == 'r', "the prefix"
+        Err(_) =>
+            assert false, "truncation still returns"
+    match readlink_bytes("/proc/self/exe", "", @out)
+        Err(fail) =>
+            match fail
+                LinkError.Missing => pass
+                LinkError.NotLink | LinkError.Empty =>
+                    assert false, "no launched path"
+        Ok(_) =>
+            assert false, "no launched path"
+    match readlink_bytes("/proc/self/status", "/bin/busybox", @out)
+        Err(fail) =>
+            match fail
+                LinkError.NotLink => pass
+                LinkError.Missing | LinkError.Empty =>
+                    assert false, "status is not a link"
+        Ok(_) =>
+            assert false, "status is not a link"
+    match readlink_bytes("/proc/self", "/bin/busybox", @out)
+        Err(fail) =>
+            match fail
+                LinkError.NotLink => pass
+                LinkError.Missing | LinkError.Empty =>
+                    assert false, "a directory is not a link"
+        Ok(_) =>
+            assert false, "a directory is not a link"
+    match readlink_bytes("/proc/cpuinfo", "/bin/busybox", @out)
+        Err(fail) =>
+            match fail
+                LinkError.Missing => pass
+                LinkError.NotLink | LinkError.Empty =>
+                    assert false, "an unknown proc path"
+        Ok(_) =>
+            assert false, "an unknown proc path"
+    match readlink_bytes("/bin/busybox", "/bin/busybox", @out)
+        Err(fail) =>
+            match fail
+                LinkError.NotLink => pass
+                LinkError.Missing | LinkError.Empty =>
+                    assert false, "a host file is not a link"
+        Ok(_) =>
+            assert false, "a host file is not a link"
+    let empty: Span<u8> = span_from_ptr<u8>(@out[0] as *u8, 0)
+    match readlink_bytes("/proc/self/exe", "/bin/busybox", empty)
+        Err(fail) =>
+            match fail
+                LinkError.Empty => pass
+                LinkError.NotLink | LinkError.Missing =>
+                    assert false, "a zero buffer"
+        Ok(_) =>
+            assert false, "a zero buffer"
+    0
+
+[[test]]
 fn test_linux_argv_points_at_the_arguments() -> i32
     var page: [4096]u8 = [0; 4096]
     let top: u64 = 0x1000000
     let args: [2]StrView = ["ls", "/test"]
-    match write_linux_argv(@page, top, 0x4105ab, 0x400040, 56, 4, @args)
+    match write_linux_argv(@page, top, 0x4105ab, 0x400040, 56, 4, 0x400000, @args)
         Err(_) =>
             assert false, "two arguments fit"
         Ok(rsp) =>
@@ -579,11 +768,13 @@ fn test_linux_argv_points_at_the_arguments() -> i32
             assert word_at(@page, at + 24) == 0, "argv ends"
             assert word_at(@page, at + 32) == 0, "envp is empty"
             assert word_at(@page, at + 40) == (3 as u64), "AT_PHDR"
+            assert word_at(@page, at + 104) == (7 as u64), "AT_BASE"
+            assert word_at(@page, at + 112) == (0x400000 as u64), "interpreter"
             let a0: i64 = (first - base) as i64
             let a1: i64 = (second - base) as i64
             assert page[a0] == 'l' and page[a0 + 1] == 's' and page[a0 + 2] == 0, "ls"
             assert page[a1] == '/' and page[a1 + 4] == 't' and page[a1 + 5] == 0, "/test"
-    match write_linux_argv(@page, top + 1, 0, 0, 0, 0, @args)
+    match write_linux_argv(@page, top + 1, 0, 0, 0, 0, 0, @args)
         Err(_) => pass
         Ok(_) =>
             assert false, "a misaligned top"

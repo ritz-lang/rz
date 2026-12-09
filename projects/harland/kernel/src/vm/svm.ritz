@@ -37,10 +37,11 @@ import vm.vmx_ctl {
 # lx runs each command in its own VM and does not destroy it.
 const VM_MAX: i64 = 8
 const VCPU_MAX: i64 = 8
-const NPT_PER_VM: i64 = 16
-# One lx window: 16 MiB of the owner's anonymous pages, each its own
-# host frame. The nested pool holds the tables for that run.
-const MAP_PAGES_MAX: u64 = 4096
+const NPT_PER_VM: i64 = 48
+# One lx window: 64 MiB of the owner's anonymous pages, each its own
+# host frame. One such window of 4 KiB nested pages needs a table per
+# 2 MiB plus the upper levels; 48 leaves spare. 384 is VM_MAX times that.
+const MAP_PAGES_MAX: u64 = 16384
 const MSRPM_PAGES: u64 = 2
 const HYPER_BYTES_MAX: u64 = 65536
 # poll's record is fd, events, revents: eight bytes. Sixty-four is the
@@ -155,8 +156,8 @@ struct VcpuObj
 
 var g_vm: [8]VmObj
 var g_vcpu: [8]VcpuObj
-var g_npt_virt: [128]u64
-var g_npt_phys: [128]u64
+var g_npt_virt: [384]u64
+var g_npt_phys: [384]u64
 var g_host_ready: bool = false
 # Physical page VMLOAD/VMSAVE use to hold the host's syscall MSRs and
 # FS/GS/TR/LDTR while a guest runs. VMRUN does not switch those.
@@ -702,6 +703,12 @@ fn store_rax(vi: i64, value: i64)
     g_vcpu[vi].gpr[GPR_RAX] = bits
     st64(g_vcpu[vi].vmcb_virt, VMCB_RAX, bits)
 
+# Open, getcwd, mkdir and unlink take one path: a pointer and a length.
+fn one_path(nr: u64) -> bool
+    if nr == (Syscall.Open as u64) or nr == (Syscall.Getcwd as u64)
+        return true
+    nr == (Syscall.Mkdir as u64) or nr == (Syscall.Unlink as u64)
+
 # Guest-physical `gpa` for `len` bytes, as the owner's user address.
 # A length of zero is not a buffer. Longer than the cap, or a range that
 # is not one mapped span, is None.
@@ -725,9 +732,16 @@ fn hypercall(vi: i64) -> i64
         match user_buf(vm, a2, a3)
             Some(user) => a2 = user
             None => return Errno.Fault as i64
-    else if nr == (Syscall.Open as u64) or nr == (Syscall.Getcwd as u64)
+    else if one_path(nr)
         match user_buf(vm, a1, a2)
             Some(user) => a1 = user
+            None => return Errno.Fault as i64
+    else if nr == (Syscall.Rename as u64)
+        match user_buf(vm, a1, a2)
+            Some(user) => a1 = user
+            None => return Errno.Fault as i64
+        match user_buf(vm, a3, a4)
+            Some(user) => a3 = user
             None => return Errno.Fault as i64
     else if nr == (Syscall.Stat as u64)
         match user_buf(vm, a1, a2)
@@ -758,6 +772,11 @@ fn hypercall(vi: i64) -> i64
         if a2 != 0
             match user_buf(vm, a2, sizeof(Timespec) as u64)
                 Some(user) => a2 = user
+                None => return Errno.Fault as i64
+    else if nr == (Syscall.GetRandom as u64)
+        if a2 != 0
+            match user_buf(vm, a1, a2)
+                Some(user) => a1 = user
                 None => return Errno.Fault as i64
     g_in_guest = true
     g_run_vcpu = vi

@@ -1,4 +1,4 @@
-# lxk: long mode, a static Linux image, ring 3, and the file/memory calls.
+# lxk: long mode, a Linux image, ring 3, and the file/memory calls.
 #
 # The stub enters at lxk_entry. A Linux `syscall` lands at syscall_entry
 # without leaving the guest; vmmcall is the hypercall. The save-area and
@@ -14,13 +14,13 @@ import ritzlib.option { Option }
 import ritzlib.span { Span, span_from_ptr }
 import ritzlib.strview { StrView, strview_from_bytes }
 
-import lib.args { read_arg, read_arg_count }
+import lib.args { read_arg, read_arg_count, read_launch_path }
 import lib.fd { ClosePlan, DupResult, FdFail, FdKind, FdTable }
 import lib.layout {
     ANON_LO, ARCH_GET_FS, ARCH_SET_FS, ARG_BYTES, ARG_GPA, AT_EMPTY_PATH,
     AT_FDCWD, COW_GPA, COW_PAGES, EAGAIN, EBADF, ECHILD, EFAULT, EPERM,
     EPIPE, EINVAL, EISDIR, ELF_FILE_GPA, ELF_FILE_MAX, EMFILE, ENAMETOOLONG,
-    ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTDIR, ENOTTY, ESRCH, EXIT_GPA, EXIT_MAGIC,
+    ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTDIR, ENOTTY, ESPIPE, ESRCH, EXIT_GPA, EXIT_MAGIC,
     F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, FD_CLOEXEC, IDT_GPA,
     IDTR_GPA, KSTACK_RSP, LINUX_ARCH_PRCTL, LINUX_BRK, LINUX_CLOSE, LINUX_DUP,
     LINUX_DUP2, LINUX_EXECVE, LINUX_EXIT, LINUX_EXIT_GROUP, LINUX_FCNTL,
@@ -31,28 +31,31 @@ import lib.layout {
     LINUX_OPENAT, LINUX_PIPE, LINUX_PIPE2, LINUX_POLL, LINUX_READ, LINUX_RT_SIGACTION,
     LINUX_RT_SIGPROCMASK, LINUX_SCHED_SETSCHEDULER, LINUX_SCHED_YIELD, LINUX_SET_ROBUST,
     LINUX_SET_TID, LINUX_SETPGID, LINUX_SETSID, LINUX_STAT,
-    LINUX_UNAME, LINUX_WAIT4, LINUX_WRITE, LINUX_WRITEV, LINUX_CLONE, LOG_GPA, MAIL_GPA,
-    MAIL_LEN, MAP_ANONYMOUS, MAP_FIXED, MSR_FS_BASE, MSR_LSTAR, MSR_SFMASK,
-    MSR_STAR, NATIVE_CLOSE, NATIVE_EXIT, NATIVE_FSTAT, NATIVE_GETDENTS,
-    NATIVE_OPEN, NATIVE_POLL, NATIVE_READ, NATIVE_STAT, NATIVE_WRITE, O_CLOEXEC,
-    PAGE, CPU_GPA, GDT_GPA, PARK_GPA, PF_CR2_GPA, PF_ERR_GPA, PT_ARENA, PT_ARENA_PAGES, PT_GPA,
+    LINUX_UNAME, LINUX_WAIT4, LINUX_WRITE, LINUX_WRITEV, LINUX_CLONE, LINUX_MSYNC,
+    LINUX_GETCWD, LINUX_LSEEK, LINUX_MKDIR, LINUX_READLINK, LINUX_RENAME, LINUX_SYSINFO, LINUX_UNLINK, LINUX_CLOCK_GETTIME, LINUX_GETRANDOM, LOG_GPA, MAIL_GPA,
+    MAIL_LEN, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MSR_FS_BASE, MSR_LSTAR, MSR_SFMASK,
+    MSR_STAR, NATIVE_CLOSE, NATIVE_CLOCK, NATIVE_EXIT, NATIVE_FSTAT, NATIVE_GETCWD,
+    NATIVE_GETDENTS, NATIVE_GETRANDOM,
+    NATIVE_LSEEK, NATIVE_MKDIR, NATIVE_OPEN, NATIVE_POLL, NATIVE_READ, NATIVE_RENAME, NATIVE_STAT, NATIVE_UNLINK, NATIVE_WRITE, O_CLOEXEC,
+    PAGE, CPU_GPA, GDT_GPA, PARK_GPA, PF_CR2_GPA, PF_ERR_GPA, PF_RIP_GPA, PT_ARENA, PT_ARENA_PAGES, PT_GPA,
     PT_PAGES, RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE,
     SAVE_GPA, SAVE_NR, SAVE_R10, SAVE_R11, SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX,
     SAVE_RDI, SAVE_RDX, SAVE_RSI, SAVE_RSP, SESSION_UID, SFMASK, STACK_HI,
-    STACK_LO, STAR, TCGETS, TCSETS, TIOCGPGRP, TIOCSPGRP, TIOCGWINSZ, TSS_GPA,
+    EXEC_STACK_LO, STACK_LO, STAR, TCGETS, TCSETS, TIOCGPGRP, TIOCSPGRP, TIOCGWINSZ, TSS_GPA,
     U64_MAX, USER_HI, USER_LO, USER_RFLAGS, USER_SAVE, VCPU1_GPA, WNOHANG,
 }
 import lib.linux {
-    LINUX_STAT_BYTES, PROC_ROOT, PROC_SELF, UNAME_BYTES, ProcHit, StatClass,
-    bytes_view, join_path, proc_dirents, proc_file, proc_lookup,
-    write_linux_stat, write_uname,
+    LINUX_STAT_BYTES, PROC_ROOT, PROC_SELF, SYSINFO_BYTES, UNAME_BYTES, LinkError, ProcHit, StatClass,
+    bytes_view, join_path, proc_dirents, proc_file, proc_lookup, readlink_bytes,
+    write_linux_stat, write_sysinfo, write_uname,
 }
-import lib.load { plan_image, Image }
+import lib.load { plan_image, plan_with, load_bias, Image }
+import lib.fcache { FileCache, cache_key }
 import lib.pt { tables_at, Tables }
-import lib.space { AnonPlace, anon_bytes, AnonSpace, GuestBreak }
+import lib.space { AnonPlace, anon_bytes, AnonError, AnonSpace, GuestBreak }
 import lib.stack { write_linux_argv, write_linux_stack }
 import lib.pipebuf { PipeBuf, Xfer, PIPE_READ, PIPE_WRITE }
-import lib.cow { fault_plan, pte_private, pte_share, ref_index, FaultPlan, PTE_LEAF }
+import lib.cow { fault_plan, pte_private, pte_share, ref_index, FaultPlan, PTE_LEAF, REF_PAGES }
 import lib.cloneask { decode_clone }
 import lib.futex {
     decode_futex, park_waiter, plan_requeue, plan_wake, word_matches, FutexCmd,
@@ -129,6 +132,9 @@ var g_break: GuestBreak
 var g_anon: AnonSpace
 var g_stat: Stat
 var g_path: [128]u8
+var g_dest: [128]u8
+var g_exe: [128]u8
+var g_exe_len: i64
 var g_argc: i64
 var g_pipes: [4]PipeBuf
 var g_elf_len: u64
@@ -138,7 +144,9 @@ var g_yield: bool
 var g_sleep_ms: i64
 var g_fg: i64
 var g_arena_next: i64
-var g_refs: [4096]i64
+var g_refs: [REF_PAGES]i64
+var g_cache: FileCache
+var g_hdr: [8192]u8
 var g_cow_used: [256]u8
 var g_tasks: [8]Task
 var g_fwait: [8]Waiter
@@ -162,6 +170,9 @@ var g_passwd_len: i64
 var g_group_len: i64
 
 const FD_SLOTS: u64 = 16
+const SEEK_SET: i64 = 0
+const SEEK_END: i64 = 2
+const O_WRONLY: i64 = 1
 const PIPE_SLOTS: i64 = 4
 const TASK_CAP: i64 = 8
 const RING_BYTES: i64 = 224
@@ -219,8 +230,9 @@ pub fn ritz_platform_page_unmap(p: *u8, len: i64) -> i32
     -1
 
 pub fn ritz_platform_fatal(msg: *u8, len: i64, status: i32)
-    if msg == 0 as *u8 or len < 0 or status != 0
-        let _code: i64 = stop()
+    let _msg: *u8 = msg
+    let _len: i64 = len
+    log_dec('f', 't', status as u64)
     let _code: i64 = stop()
 
 pub fn ritz_platform_random_key(dest: *u8, len: i64) -> i64
@@ -438,6 +450,30 @@ fn log_enosys(nr: u64) -> i64
         i += 1
     put_byte(LOG_GPA + (7 as u64) + (nd as u64), 10)
     hypercall(NATIVE_WRITE, 2, LOG_GPA as i64, 8 + nd, 0)
+
+# Two tag bytes, a space, the decimal, and a newline. A mapping that the
+# pool cannot place shows up here: `fu` is a full slot table, `rm` is the
+# address range, `pt` is a page table that would not grow.
+fn log_dec(tag0: u8, tag1: u8, n: u64)
+    var tmp: [20]u8
+    var x: u64 = n
+    var nd: i64 = 0
+    if x == 0
+        tmp[0] = '0'
+        nd = 1
+    while x != 0
+        tmp[nd] = (((x % 10) + ('0' as u64)) as u8)
+        nd += 1
+        x = x / 10
+    put_byte(LOG_GPA, tag0)
+    put_byte(LOG_GPA + 1, tag1)
+    put_byte(LOG_GPA + 2, ' ')
+    var i: i64 = 0
+    while i < nd
+        put_byte(LOG_GPA + 3 + (i as u64), tmp[nd - 1 - i])
+        i += 1
+    put_byte(LOG_GPA + 3 + (nd as u64), '\n')
+    let _wrote: i64 = hypercall(NATIVE_WRITE, 2, LOG_GPA as i64, 4 + nd, 0)
 
 fn release_pipe(id: i64, end: i64)
     if id < 0 or id >= PIPE_SLOTS
@@ -878,23 +914,26 @@ fn linux_brk(request: u64) -> i64
             return old as i64
     new_brk as i64
 
-fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64
-    let _prot: u64 = prot
-    let _fd: u64 = fd
-    let _off: u64 = off
-    if _prot == U64_MAX and _fd == U64_MAX and _off == U64_MAX and len == 0
+fn release_fresh(addr: u64, bytes: u64)
+    match g_anon.release(addr, bytes)
+        Ok(_) => pass
+        Err(_) => pass
+
+fn mmap_refused(fail: AnonError, len: u64, fixed: bool) -> i64
+    if fixed
         return EINVAL
-    if (flags & MAP_ANONYMOUS) == 0
-        return ENODEV
-    let bytes: u64 = match anon_bytes(len)
-        Some(n) => n
-        None => return EINVAL
-    let fixed: bool = (flags & MAP_FIXED) != 0
-    match g_anon.place(addr, len, fixed, g_break.floor, g_break.current)
-        Err(_) =>
-            if fixed
-                return EINVAL
+    match fail
+        AnonError.Full =>
+            log_dec('f', 'u', len)
             ENOMEM
+        AnonError.NoMem =>
+            log_dec('r', 'm', len)
+            ENOMEM
+        AnonError.Inval => EINVAL
+
+fn mmap_anon(addr: u64, len: u64, bytes: u64, fixed: bool) -> i64
+    match g_anon.place(addr, len, fixed, g_break.floor, g_break.current)
+        Err(fail) => mmap_refused(fail, len, fixed)
         Ok(spot) =>
             match spot
                 AnonPlace.Kept(got) => got as i64
@@ -902,15 +941,348 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> 
                     if map_user_range(got, bytes)
                         got as i64
                     else
-                        match g_anon.release(got, bytes)
-                            Ok(_) => pass
-                            Err(_) => pass
+                        release_fresh(got, bytes)
+                        log_dec('p', 't', bytes)
                         ENOMEM
+
+# Fill `[dest, dest + bytes)` from the file at `off`. A cached private page
+# is copied. A cached shared page is aliased. A miss reads the file and
+# zeros a short tail. A full cache keeps the bytes and skips the line.
+fn refill_file(dest: u64, bytes: u64, off: u64, host: i64, path_n: i64, shared: bool) -> bool
+    if path_n < 0 or path_n > g_path.len
+        return false
+    var page_off: u64 = off
+    var va: u64 = dest
+    var left: u64 = bytes
+    while left > 0
+        g_cache.forget(va, PAGE)
+        let key: u64 = cache_key(@g_path, path_n, page_off)
+        match g_cache.find(key)
+            Some(line) =>
+                let src: u64 = g_cache.gpa_of(line)
+                if src == 0
+                    return false
+                if shared
+                    if not map_leaf(read_cr3(), va, src, true)
+                        return false
+                    if not g_cache.insert(key, src, va, page_off, true, @g_path, path_n)
+                        pass
+                else
+                    copy_page(va, src)
+            None =>
+                let off_i: i64 = match fits_i64(page_off)
+                    Some(v) => v
+                    None => return false
+                if hypercall(NATIVE_LSEEK, host, off_i, SEEK_SET, 0) < 0
+                    return false
+                let dest_i: i64 = match fits_i64(va)
+                    Some(v) => v
+                    None => return false
+                let got: i64 = hypercall(NATIVE_READ, host, dest_i, PAGE as i64, 0)
+                if got < 0
+                    return false
+                if (got as u64) < PAGE
+                    var z: u64 = got as u64
+                    while z < PAGE
+                        put_byte(va + z, 0)
+                        z += 1
+                if not g_cache.insert(key, va, va, page_off, shared, @g_path, path_n)
+                    pass
+        if left <= PAGE
+            return true
+        if va > U64_MAX - PAGE or page_off > U64_MAX - PAGE
+            return false
+        left -= PAGE
+        va += PAGE
+        page_off += PAGE
+    true
+
+fn mmap_file(addr: u64, len: u64, bytes: u64, flags: u64, fd: u64, off: u64, fixed: bool) -> i64
+    let is_private: bool = (flags & MAP_PRIVATE) != 0
+    let is_shared: bool = (flags & MAP_SHARED) != 0
+    if is_private == is_shared
+        return EINVAL
+    if (off & (PAGE - 1)) != 0
+        return EINVAL
+    let slot: i64 = fd_slot(fd)
+    if slot < 0
+        return EBADF
+    match g_fds.kind_of(slot)
+        FdKind.Empty => return EBADF
+        FdKind.Host => pass
+        FdKind.Stdio | FdKind.Pipe | FdKind.ProcFile | FdKind.ProcDir => return ENODEV
+    let host: i64 = g_fds.host_of(slot)
+    if host < 0
+        return ENODEV
+    let path_n: i64 = match g_fds.copy_path(slot, @g_path)
+        Ok(n) => n
+        Err(_) => return EBADF
+    if path_n <= 0
+        return EBADF
+    match g_anon.place(addr, len, fixed, g_break.floor, g_break.current)
+        Err(fail) => return mmap_refused(fail, len, fixed)
+        Ok(spot) =>
+            match spot
+                AnonPlace.Fresh(got) =>
+                    if not map_user_range(got, bytes)
+                        release_fresh(got, bytes)
+                        log_dec('p', 't', bytes)
+                        return ENOMEM
+                    if not refill_file(got, bytes, off, host, path_n, is_shared)
+                        release_fresh(got, bytes)
+                        return EFAULT
+                    got as i64
+                AnonPlace.Kept(got) =>
+                    if not refill_file(got, bytes, off, host, path_n, is_shared)
+                        return EFAULT
+                    got as i64
+
+fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64
+    let _prot: u64 = prot
+    if _prot == U64_MAX and fd == U64_MAX and off == U64_MAX and len == 0
+        return EINVAL
+    let bytes: u64 = match anon_bytes(len)
+        Some(n) => n
+        None => return EINVAL
+    let fixed: bool = (flags & MAP_FIXED) != 0
+    if (flags & MAP_ANONYMOUS) != 0
+        return mmap_anon(addr, len, bytes, fixed)
+    mmap_file(addr, len, bytes, flags, fd, off, fixed)
+
+fn resident(addr: u64) -> bool
+    if addr >= USER_LO and addr < g_break.current
+        return true
+    if addr >= STACK_LO and addr < STACK_HI
+        return true
+    g_anon.contains(addr, PAGE)
+
+fn close_native(fd: i64)
+    let _closed: i64 = hypercall(NATIVE_CLOSE, fd, 0, 0, 0)
+
+fn write_cache(line: i64) -> bool
+    var path: [128]u8 = [0; 128]
+    let n: i64 = match g_cache.path_of(line, @path)
+        Some(k) => k
+        None => return false
+    let gpa: u64 = g_cache.gpa_of(line)
+    let file_off: u64 = g_cache.off_of(line)
+    if gpa == 0
+        return false
+    let fd: i64 = hypercall(NATIVE_OPEN, @path[0] as i64, n, O_WRONLY, 0)
+    if fd < 0
+        return false
+    let off_i: i64 = match fits_i64(file_off)
+        Some(v) => v
+        None =>
+            close_native(fd)
+            return false
+    if hypercall(NATIVE_LSEEK, fd, off_i, SEEK_SET, 0) < 0
+        close_native(fd)
+        return false
+    let gpa_i: i64 = match fits_i64(gpa)
+        Some(v) => v
+        None =>
+            close_native(fd)
+            return false
+    let wrote: i64 = hypercall(NATIVE_WRITE, fd, gpa_i, PAGE as i64, 0)
+    let closed: i64 = hypercall(NATIVE_CLOSE, fd, 0, 0, 0)
+    wrote == (PAGE as i64) and closed >= 0
+
+# Write shared pages back. A private page, and a page with no cache line,
+# stays as it is. Both sync modes write. A length of zero is success.
+fn linux_msync(addr: u64, len: u64, flags: u64) -> i64
+    let _flags: u64 = flags
+    if len == 0
+        return 0
+    if (addr & (PAGE - 1)) != 0
+        return EINVAL
+    let bytes: u64 = match anon_bytes(len)
+        Some(n) => n
+        None => return EINVAL
+    if bytes > U64_MAX - addr
+        return EINVAL
+    var va: u64 = addr
+    let end: u64 = addr + bytes
+    while va < end
+        if not resident(va)
+            return ENOMEM
+        match g_cache.find_va(va)
+            None => pass
+            Some(line) =>
+                if g_cache.is_shared(line)
+                    if not write_cache(line)
+                        return EFAULT
+        if va > U64_MAX - PAGE
+            return EINVAL
+        va += PAGE
+    0
 
 fn linux_munmap(addr: u64, len: u64) -> i64
     match g_anon.release(addr, len)
-        Ok(_) => 0
+        Ok(_) =>
+            g_cache.forget(addr, len)
+            0
         Err(_) => EINVAL
+
+fn linux_clock(clock: u64, va: u64) -> i64
+    let id: i64 = match fits_i64(clock)
+        Some(v) => v
+        None => return EINVAL
+    match guest_translate(va, 16)
+        None => EFAULT
+        Some(gpa) => hypercall(NATIVE_CLOCK, id, gpa as i64, 0, 0)
+
+# Linux GRND_NONBLOCK, GRND_RANDOM and GRND_INSECURE.
+const GRND_KNOWN: u64 = 7
+
+# Fill `[va, va + len)` from the host CSPRNG. A zero length writes nothing.
+# A flag outside the three Linux ones is EINVAL. The translate covers one
+# page, so a longer buffer is filled a page at a time.
+fn linux_getrandom(va: u64, len: u64, flags: u64) -> i64
+    if (flags & (U64_MAX ^ GRND_KNOWN)) != 0
+        return EINVAL
+    if len == 0
+        return 0
+    match fits_i64(len)
+        Some(_) => pass
+        None => return EINVAL
+    var done: u64 = 0
+    var at: u64 = va
+    var left: u64 = len
+    while left > 0
+        let room: u64 = PAGE - (at & (PAGE - 1))
+        var chunk: u64 = left
+        if chunk > room
+            chunk = room
+        match guest_translate(at, chunk)
+            None =>
+                if done == 0
+                    return EFAULT
+                return done as i64
+            Some(gpa) =>
+                let n: i64 = hypercall(NATIVE_GETRANDOM, gpa as i64, chunk as i64, 0, 0)
+                if n < 0
+                    if done == 0
+                        return n
+                    return done as i64
+                if n == 0
+                    if done == 0
+                        return EAGAIN
+                    return done as i64
+                let wrote: u64 = n as u64
+                if wrote > chunk
+                    return EFAULT
+                done += wrote
+                left -= wrote
+                if left == 0
+                    return done as i64
+                if at > U64_MAX - wrote
+                    return done as i64
+                at += wrote
+    done as i64
+
+# `/proc/self/exe` is the path this process was launched as. Nothing else
+# in the namespace is a symlink. The target has no trailing NUL.
+fn linux_readlink(path_va: u64, buf_va: u64, bufsiz: u64) -> i64
+    if bufsiz == 0
+        return EINVAL
+    let n: i64 = copy_user_cstr(path_va, @g_path)
+    if n < 0
+        return n
+    if n == 0
+        return ENOENT
+    var raw: [128]u8 = [0; 128]
+    var cap: i64 = raw.len
+    if bufsiz < (raw.len as u64)
+        cap = bufsiz as i64
+    let path: StrView = bytes_view(@g_path, n)
+    let exe: StrView = bytes_view(@g_exe, g_exe_len)
+    let dest: Span<u8> = span_from_ptr<u8>(@raw[0] as *u8, cap)
+    match readlink_bytes(path, exe, dest)
+        Ok(wrote) =>
+            if wrote < 0 or wrote > raw.len
+                return EFAULT
+            let copied: i64 = copy_to_user_at(buf_va, @raw, 0, wrote)
+            if copied < 0
+                return copied
+            wrote
+        Err(fail) =>
+            match fail
+                LinkError.NotLink | LinkError.Empty => EINVAL
+                LinkError.Missing => ENOENT
+
+# The anonymous pool, reported as both total and free. mem_unit is one byte.
+fn linux_sysinfo(va: u64) -> i64
+    var raw: [112]u8 = [0; 112]
+    if raw.len != SYSINFO_BYTES
+        return EFAULT
+    let total: u64 = STACK_LO - ANON_LO
+    if not write_sysinfo(@raw, total, total, 1)
+        return EFAULT
+    let copied: i64 = copy_to_user_at(va, @raw, 0, SYSINFO_BYTES)
+    if copied < 0
+        return copied
+    0
+
+# The new file offset, or an errno. A pipe, a terminal and a synthesized
+# file have no offset. The host descriptor's position is the one reads use.
+fn linux_lseek(fd: u64, offset: u64, whence: u64) -> i64
+    let slot: i64 = fd_slot(fd)
+    match g_fds.kind_of(slot)
+        FdKind.Empty => EBADF
+        FdKind.Stdio | FdKind.Pipe | FdKind.ProcFile | FdKind.ProcDir => ESPIPE
+        FdKind.Host =>
+            if whence > 2
+                return EINVAL
+            let host: i64 = g_fds.host_of(slot)
+            if host < 0
+                return ENODEV
+            hypercall(NATIVE_LSEEK, host, offset as i64, whence as i64, 0)
+
+# The directory, not its mode. This tree records the name and ignores the
+# permission bits.
+fn linux_mkdir(path_va: u64, mode: u64) -> i64
+    let _mode: u64 = mode
+    let n: i64 = copy_user_cstr(path_va, @g_path)
+    if n < 0
+        return n
+    if n == 0
+        return ENOENT
+    hypercall(NATIVE_MKDIR, @g_path[0] as i64, n, 0, 0)
+
+# Remove the named file. An empty path is ENOENT.
+fn linux_unlink(path_va: u64) -> i64
+    let n: i64 = copy_user_cstr(path_va, @g_path)
+    if n < 0
+        return n
+    if n == 0
+        return ENOENT
+    hypercall(NATIVE_UNLINK, @g_path[0] as i64, n, 0, 0)
+
+# Move `from` onto `to`. Each path is a pointer and a length. g_dest holds
+# the second so the first stays in g_path for the call.
+fn linux_rename(from_va: u64, to_va: u64) -> i64
+    let from_n: i64 = copy_user_cstr(from_va, @g_path)
+    if from_n < 0
+        return from_n
+    if from_n == 0
+        return ENOENT
+    let to_n: i64 = copy_user_cstr(to_va, @g_dest)
+    if to_n < 0
+        return to_n
+    if to_n == 0
+        return ENOENT
+    hypercall(NATIVE_RENAME, @g_path[0] as i64, from_n, @g_dest[0] as i64, to_n)
+
+fn linux_getcwd(va: u64, size: u64) -> i64
+    if size == 0
+        return EINVAL
+    let n: u64 = cap_len(va, size)
+    if n == 0
+        return EINVAL
+    match guest_translate(va, n)
+        None => EFAULT
+        Some(gpa) => hypercall(NATIVE_GETCWD, gpa as i64, n as i64, 0, 0)
 
 fn linux_mprotect(addr: u64, len: u64, prot: u64) -> i64
     let _prot: u64 = prot
@@ -1336,7 +1708,7 @@ fn guest_translate(va: u64, len: u64) -> Option<u64>
 
 fn ref_slot(gpa: u64) -> i64
     let idx: i64 = ref_index(gpa)
-    if idx < 0 or idx >= 4096
+    if idx < 0 or idx >= REF_PAGES
         return -1
     idx
 
@@ -2368,6 +2740,15 @@ fn linux_wait4(which_u: u64, status_ptr: u64, options: u64) -> i64
             0
         WaitPick.NoChild => ECHILD
 
+fn remember_exe(n: i64)
+    if n < 0 or n > g_exe.len or n > g_path.len
+        return
+    var i: i64 = 0
+    while i < n
+        g_exe[i] = g_path[i]
+        i += 1
+    g_exe_len = n
+
 fn path_is(n: i64, text: StrView) -> bool
     if n != text.len
         return false
@@ -2419,8 +2800,10 @@ fn place_seg(cr3: u64, vaddr: u64, offset: u64, filesz: u64, memsz: u64) -> bool
             return false
         p += PAGE
 
+# The top 64 KiB only. A private address space copies each page, and the
+# copy pool cannot hold the initial image's whole mebibyte stack.
 fn map_stack_top(cr3: u64) -> u64
-    var p: u64 = STACK_LO
+    var p: u64 = EXEC_STACK_LO
     let last: u64 = STACK_HI - PAGE
     loop
         let page: u64 = alloc_cow()
@@ -2490,7 +2873,7 @@ fn write_exec_stack(page: u64, entry: u64, phdr: u64, phent: u64, phnum: u64, st
             i += 1
     let args: Span<StrView> = span_from_ptr<StrView>(@views[0] as *StrView, count)
     let page_bytes: Span<u8> = span_at(page, PAGE as i64)
-    match write_linux_argv(page_bytes, STACK_HI, entry, phdr, phent, phnum, args)
+    match write_linux_argv(page_bytes, STACK_HI, entry, phdr, phent, phnum, 0, args)
         Ok(sp) => sp
         Err(_) => 0
 
@@ -2604,9 +2987,14 @@ fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
         let staged: i64 = stage_elf(n)
         if staged < 0
             return staged
+        remember_exe(n)
     let image: Image = match plan_image(span_at(ELF_FILE_GPA, g_elf_len as i64), 0)
         Ok(parsed) => parsed
         Err(_) => return EINVAL
+    # The first process plants the interpreter. A later exec of a dynamic
+    # image is refused until one copy pool can hold both images.
+    if image.interp_len > 1
+        return EINVAL
     commit_image(image, @store, @lens, argc, n)
 
 fn read_accounts(dest: [u8]) -> i64
@@ -2724,12 +3112,16 @@ pub fn pf_handle()
     let write: bool = (err & 2) != 0
     if from_user and write and fix_fault(cr2)
         return
+    log_dec('p', 'f', cr2)
+    log_dec('r', 'i', load_u64(PF_RIP_GPA))
     let _dead: i64 = stop()
 
 pub fn gp_handle()
+    log_dec('g', 'p', load_u64(PF_RIP_GPA))
     let _dead: i64 = stop()
 
 pub fn ud_handle()
+    log_dec('u', 'd', load_u64(PF_RIP_GPA))
     let _dead: i64 = stop()
 
 fn write_gate(vector: i64, handler: u64)
@@ -3120,6 +3512,26 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_getpgrp()
     if nr == LINUX_SETSID
         return linux_setsid()
+    if nr == LINUX_MSYNC
+        return linux_msync(a1, a2, a3)
+    if nr == LINUX_GETCWD
+        return linux_getcwd(a1, a2)
+    if nr == LINUX_CLOCK_GETTIME
+        return linux_clock(a1, a2)
+    if nr == LINUX_GETRANDOM
+        return linux_getrandom(a1, a2, a3)
+    if nr == LINUX_READLINK
+        return linux_readlink(a1, a2, a3)
+    if nr == LINUX_SYSINFO
+        return linux_sysinfo(a1)
+    if nr == LINUX_LSEEK
+        return linux_lseek(a1, a2, a3)
+    if nr == LINUX_MKDIR
+        return linux_mkdir(a1, a2)
+    if nr == LINUX_UNLINK
+        return linux_unlink(a1)
+    if nr == LINUX_RENAME
+        return linux_rename(a1, a2)
     let wrote: i64 = log_enosys(nr)
     if wrote < 0
         return ENOSYS
@@ -3144,9 +3556,9 @@ pub fn lxk_on_syscall() -> i64
 fn user_gpa(va: u64, len: u64) -> Option<u64>
     guest_translate(va, len)
 
-fn build_stack(page: Span<u8>, entry: u64, phdr: u64, phent: u64, phnum: u64) -> Option<u64>
+fn build_stack(page: Span<u8>, entry: u64, phdr: u64, phent: u64, phnum: u64, base: u64) -> Option<u64>
     if g_argc == 0
-        match write_linux_stack(page, STACK_HI, entry, phdr, phent, phnum)
+        match write_linux_stack(page, STACK_HI, entry, phdr, phent, phnum, base)
             Ok(sp) => return Some(sp)
             Err(_) => return None
     if g_argc > 8
@@ -3160,9 +3572,161 @@ fn build_stack(page: Span<u8>, entry: u64, phdr: u64, phent: u64, phnum: u64) ->
             Err(_) => return None
         i += 1
     let args: Span<StrView> = span_from_ptr<StrView>(@views[0] as *StrView, g_argc)
-    match write_linux_argv(page, STACK_HI, entry, phdr, phent, phnum, args)
+    match write_linux_argv(page, STACK_HI, entry, phdr, phent, phnum, base, args)
         Ok(sp) => Some(sp)
         Err(_) => None
+
+fn map_user_span(tables: @&Tables, vaddr: u64, memsz: u64) -> bool
+    if memsz == 0
+        return true
+    if vaddr > U64_MAX - (memsz - 1)
+        return false
+    let start: u64 = vaddr - (vaddr & (PAGE - 1))
+    let end: u64 = vaddr + memsz
+    if end < start
+        return false
+    match tables.map_span(start, end - start, true)
+        Ok(_) => true
+        Err(_) => false
+
+fn read_exact(fd: i64, dest: u64, n: u64) -> bool
+    if n == 0
+        return true
+    let dest_i: i64 = match fits_i64(dest)
+        Some(v) => v
+        None => return false
+    let n_i: i64 = match fits_i64(n)
+        Some(v) => v
+        None => return false
+    hypercall(NATIVE_READ, fd, dest_i, n_i, 0) == n_i
+
+fn zero_span(start: u64, end: u64)
+    if start >= end
+        return
+    var p: u64 = start
+    while p < end and end - p >= 8
+        store_u64(p, 0)
+        p += 8
+    while p < end
+        put_byte(p, 0)
+        p += 1
+
+fn load_segment(fd: i64, vaddr: u64, offset: u64, filesz: u64, memsz: u64) -> bool
+    if filesz > memsz
+        return false
+    if filesz > 0
+        let off_i: i64 = match fits_i64(offset)
+            Some(v) => v
+            None => return false
+        if hypercall(NATIVE_LSEEK, fd, off_i, SEEK_SET, 0) < 0
+            return false
+        var left: u64 = filesz
+        var dest: u64 = vaddr
+        while left > 0
+            let room: u64 = PAGE - (dest & (PAGE - 1))
+            var chunk: u64 = left
+            if chunk > room
+                chunk = room
+            if not read_exact(fd, dest, chunk)
+                return false
+            left -= chunk
+            if left == 0
+                break
+            if dest > U64_MAX - chunk
+                return false
+            dest += chunk
+    if memsz > 0 and vaddr > U64_MAX - memsz
+        return false
+    zero_span(vaddr + filesz, vaddr + memsz)
+    true
+
+# The path, without its trailing NUL. None when it is empty, too long, or
+# not NUL-terminated inside the staged file.
+fn copy_interp_path(base: u64, off: u64, len: u64, elf_len: u64) -> Option<i64>
+    if len <= 1 or len > 128
+        return None
+    if off > elf_len or len > elf_len - off
+        return None
+    let n: i64 = (len - 1) as i64
+    if n < 0 or n > g_path.len
+        return None
+    if base > U64_MAX - off
+        return None
+    var i: i64 = 0
+    while i < n
+        g_path[i] = load_byte(base + off + (i as u64))
+        i += 1
+    if load_byte(base + off + (n as u64)) != 0
+        return None
+    Some(n)
+
+# Where the interpreter was planted. `base` is the address of its vaddr 0.
+struct Planted
+    entry: u64
+    base: u64
+    brk: u64
+
+# Load the interpreter named in the staged image, above `floor`. The file
+# stays on the host: only its header is copied into g_hdr.
+fn plant_interp(tables: @&Tables, elf_gpa: u64, off: u64, len: u64, floor: u64, elf_len: u64) -> Option<Planted>
+    let path_n: i64 = match copy_interp_path(elf_gpa, off, len, elf_len)
+        Some(n) => n
+        None => return None
+    let fd: i64 = hypercall(NATIVE_OPEN, @g_path[0] as i64, path_n, 0, 0)
+    if fd < 0
+        return None
+    let end: i64 = hypercall(NATIVE_LSEEK, fd, 0, SEEK_END, 0)
+    if end < 64
+        close_native(fd)
+        return None
+    if hypercall(NATIVE_LSEEK, fd, 0, SEEK_SET, 0) < 0
+        close_native(fd)
+        return None
+    var want: i64 = g_hdr.len
+    if end < want
+        want = end
+    let got: i64 = hypercall(NATIVE_READ, fd, @g_hdr[0] as i64, want, 0)
+    if got < 64 or got > g_hdr.len
+        close_native(fd)
+        return None
+    let hdr: Span<u8> = span_from_ptr<u8>(@g_hdr[0] as *u8, got)
+    let file_len: u64 = end as u64
+    let bias: u64 = match load_bias(hdr, file_len, floor)
+        Some(b) => b
+        None =>
+            close_native(fd)
+            return None
+    let interp: Image = match plan_with(hdr, file_len, bias)
+        Ok(image) => image
+        Err(_) =>
+            close_native(fd)
+            return None
+    match interp.within(USER_LO, USER_HI)
+        Ok(_) => pass
+        Err(_) =>
+            close_native(fd)
+            return None
+    let ibrk: u64 = match interp.program_break()
+        Some(b) => b
+        None =>
+            close_native(fd)
+            return None
+    var s: i64 = 0
+    while s < interp.loads
+        let vaddr: u64 = interp.segs[s].vaddr
+        let offset: u64 = interp.segs[s].offset
+        let filesz: u64 = interp.segs[s].filesz
+        let memsz: u64 = interp.segs[s].memsz
+        if not map_user_span(tables, vaddr, memsz)
+            close_native(fd)
+            return None
+        if not load_segment(fd, vaddr, offset, filesz, memsz)
+            close_native(fd)
+            return None
+        s += 1
+    close_native(fd)
+    let brk: u64 = if ibrk > floor then ibrk else floor
+    Some(Planted { entry: interp.entry, base: bias, brk: brk })
 
 fn boot_guest() -> i64
     let mail = match mail_read(span_at(MAIL_GPA, MAIL_LEN))
@@ -3172,7 +3736,10 @@ fn boot_guest() -> i64
         return stop()
     var tables: Tables = tables_at(PT_GPA, PT_GPA, PT_PAGES, mail.pt_next as i64)
     let file: Span<u8> = span_at(mail.elf_gpa, mail.elf_len as i64)
-    let image: Image = match plan_image(file, 0)
+    let bias: u64 = match load_bias(file, mail.elf_len, USER_LO)
+        Some(b) => b
+        None => return stop()
+    let image: Image = match plan_with(file, mail.elf_len, bias)
         Ok(parsed) => parsed
         Err(_) => return stop()
     match image.within(USER_LO, USER_HI)
@@ -3198,26 +3765,48 @@ fn boot_guest() -> i64
             Ok(_) => pass
             Err(_) => return stop()
         i += 1
+    var rip: u64 = image.entry
+    var at_base: u64 = 0
+    var pair_brk: u64 = brk_floor
+    if image.interp_len > 1
+        match plant_interp(@&tables, mail.elf_gpa, image.interp_off, image.interp_len, brk_floor, mail.elf_len)
+            Some(planted) =>
+                rip = planted.entry
+                at_base = planted.base
+                pair_brk = planted.brk
+            None => return stop()
+    if pair_brk > USER_HI
+        return stop()
     match tables.map_span(STACK_LO, STACK_HI - STACK_LO, true)
         Ok(_) => pass
         Err(_) => return stop()
-    g_break = GuestBreak.start(brk_floor, USER_HI)
+    g_break = GuestBreak.start(pair_brk, USER_HI)
     g_anon = AnonSpace.start(ANON_LO, STACK_LO)
     g_fds = FdTable.with_stdio()
     g_argc = match read_arg_count(span_at(ARG_GPA, ARG_BYTES))
         Ok(n) => n
         Err(_) => return stop()
+    match read_launch_path(span_at(ARG_GPA, ARG_BYTES))
+        Ok(text) =>
+            if text.len > g_exe.len
+                return stop()
+            var pi: i64 = 0
+            while pi < text.len
+                g_exe[pi] = text.get(pi)
+                pi += 1
+            g_exe_len = text.len
+        Err(_) => return stop()
     let page: Span<u8> = span_at(STACK_HI - PAGE, PAGE as i64)
-    let rsp: u64 = match build_stack(page, image.entry, image.phdr, image.phent, image.phnum)
+    let rsp: u64 = match build_stack(page, image.entry, image.phdr, image.phent, image.phnum, at_base)
         Some(sp) => sp
         None => return stop()
     g_tables = tables
-    let kept: Option<u64> = user_gpa(image.entry, 1)
+    let kept: Option<u64> = user_gpa(rip, 1)
     match kept
         Some(_) => pass
         None => return stop()
     boot_task(mail.elf_len)
-    enter_user(image.entry, rsp)
+    enter_user(rip, rsp)
     stop()
 
 pub fn lxk_main() -> i64
@@ -3341,6 +3930,9 @@ pub fn pf_entry()
         movq %cr2, %rax
         movabs $0x100698, %rdx
         movq %rax, (%rdx)
+        movq 80(%rsp), %rax
+        movabs $0x1006A0, %rdx
+        movq %rax, (%rdx)
         call pf_handle
         popq %r11
         popq %r10
@@ -3369,6 +3961,9 @@ pub fn gp_entry()
         pushq %r9
         pushq %r10
         pushq %r11
+        movq 80(%rsp), %rax
+        movabs $0x1006A0, %rdx
+        movq %rax, (%rdx)
         call gp_handle
         1:
         hlt
@@ -3389,6 +3984,9 @@ pub fn ud_entry()
         pushq %r9
         pushq %r10
         pushq %r11
+        movq 80(%rsp), %rax
+        movabs $0x1006A0, %rdx
+        movq %rax, (%rdx)
         call ud_handle
         1:
         hlt
