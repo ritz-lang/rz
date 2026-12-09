@@ -18,12 +18,12 @@ import lib.args { read_arg, read_arg_count, read_launch_path }
 import lib.fd { ClosePlan, DupResult, FdFail, FdKind, FdTable }
 import lib.layout {
     ANON_LO, ARCH_GET_FS, ARCH_SET_FS, ARG_BYTES, ARG_GPA, AT_EMPTY_PATH,
-    AT_FDCWD, COW_GPA, COW_PAGES, EAGAIN, EBADF, ECHILD, EFAULT, EPERM,
+    AT_FDCWD, AT_SYMLINK_NOFOLLOW, COW_GPA, COW_PAGES, EAGAIN, EBADF, ECHILD, EFAULT, EPERM,
     EPIPE, EINVAL, EISDIR, ELF_FILE_GPA, ELF_FILE_MAX, EMFILE, ENAMETOOLONG,
     ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTDIR, ENOTTY, ESPIPE, ESRCH, EXIT_GPA, EXIT_MAGIC,
     F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, FD_CLOEXEC, IDT_GPA,
     IDTR_GPA, KSTACK_RSP, LINUX_ARCH_PRCTL, LINUX_BRK, LINUX_CLOSE, LINUX_DUP,
-    LINUX_DUP2, LINUX_EXECVE, LINUX_EXIT, LINUX_EXIT_GROUP, LINUX_FCNTL,
+    LINUX_DUP2, LINUX_EXECVE, LINUX_EXIT, LINUX_EXIT_GROUP, LINUX_FCNTL, LINUX_FLOCK,
     LINUX_FORK, LINUX_FSTAT, LINUX_FUTEX, LINUX_GETDENTS, LINUX_GETEGID, LINUX_GETEUID,
     LINUX_GETGID, LINUX_GETPGID, LINUX_GETPGRP, LINUX_GETPID, LINUX_GETPPID,
     LINUX_GETTID, LINUX_GETUID, LINUX_IOCTL, LINUX_KILL, LINUX_LSTAT, LINUX_MMAP,
@@ -32,11 +32,11 @@ import lib.layout {
     LINUX_RT_SIGPROCMASK, LINUX_SCHED_SETSCHEDULER, LINUX_SCHED_YIELD, LINUX_SET_ROBUST,
     LINUX_SET_TID, LINUX_SETPGID, LINUX_SETSID, LINUX_STAT,
     LINUX_UNAME, LINUX_WAIT4, LINUX_WRITE, LINUX_WRITEV, LINUX_CLONE, LINUX_MSYNC,
-    LINUX_GETCWD, LINUX_LSEEK, LINUX_MKDIR, LINUX_READLINK, LINUX_RENAME, LINUX_SYSINFO, LINUX_UNLINK, LINUX_CLOCK_GETTIME, LINUX_GETRANDOM, LOG_GPA, MAIL_GPA,
+    LINUX_GETCWD, LINUX_LSEEK, LINUX_MKDIR, LINUX_MKDIRAT, LINUX_READLINK, LINUX_RENAME, LINUX_RENAMEAT, LINUX_SYSINFO, LINUX_UNLINK, LINUX_UNLINKAT, LINUX_CLOCK_GETTIME, LINUX_GETRANDOM, LINUX_ACCESS, LINUX_FACCESSAT, LINUX_FSTATFS, LINUX_LINKAT, LINUX_UMASK, LINUX_UTIMENSAT, LOG_GPA, MAIL_GPA,
     MAIL_LEN, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MSR_FS_BASE, MSR_LSTAR, MSR_SFMASK,
     MSR_STAR, NATIVE_CLOSE, NATIVE_CLOCK, NATIVE_EXIT, NATIVE_FSTAT, NATIVE_GETCWD,
     NATIVE_GETDENTS, NATIVE_GETRANDOM,
-    NATIVE_LSEEK, NATIVE_MKDIR, NATIVE_OPEN, NATIVE_POLL, NATIVE_READ, NATIVE_RENAME, NATIVE_STAT, NATIVE_UNLINK, NATIVE_WRITE, O_CLOEXEC,
+    NATIVE_LINK, NATIVE_LSEEK, NATIVE_MKDIR, NATIVE_OPEN, NATIVE_POLL, NATIVE_READ, NATIVE_RENAME, NATIVE_RMDIR, NATIVE_STAT, NATIVE_STATFS, NATIVE_UNLINK, NATIVE_UTIMENSAT, NATIVE_WRITE, O_CLOEXEC, STATFS_BYTES,
     PAGE, CPU_GPA, GDT_GPA, PARK_GPA, PF_CR2_GPA, PF_ERR_GPA, PF_RIP_GPA, PT_ARENA, PT_ARENA_PAGES, PT_GPA,
     PT_PAGES, RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE,
     SAVE_GPA, SAVE_NR, SAVE_R10, SAVE_R11, SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX,
@@ -46,7 +46,8 @@ import lib.layout {
 }
 import lib.linux {
     LINUX_STAT_BYTES, PROC_ROOT, PROC_SELF, SYSINFO_BYTES, UNAME_BYTES, LinkError, ProcHit, StatClass,
-    bytes_view, join_path, proc_dirents, proc_file, proc_lookup, readlink_bytes,
+    bytes_view, join_path, path_ino, proc_dirents, proc_file, proc_lookup, proc_self_fd, readlink_bytes,
+    FlockResult, FlockTable,
     write_linux_stat, write_sysinfo, write_uname,
 }
 import lib.load { plan_image, plan_with, load_bias, Image }
@@ -133,6 +134,9 @@ var g_anon: AnonSpace
 var g_stat: Stat
 var g_path: [128]u8
 var g_dest: [128]u8
+var g_space: [120]u8
+var g_times: [32]u8
+var g_tmp: i64
 var g_exe: [128]u8
 var g_exe_len: i64
 var g_argc: i64
@@ -170,6 +174,8 @@ var g_passwd_len: i64
 var g_group_len: i64
 
 const FD_SLOTS: u64 = 16
+
+var g_flock: FlockTable
 const SEEK_SET: i64 = 0
 const SEEK_END: i64 = 2
 const O_WRONLY: i64 = 1
@@ -726,12 +732,16 @@ fn host_stat(n: i64, statbuf: u64) -> i64
     let got: i64 = hypercall(NATIVE_STAT, @g_path[0] as i64, n, @g_stat as i64, 0)
     if got < 0
         return got
+    if g_stat.ino == 0
+        g_stat.ino = path_ino(@g_path, n)
     stat_to_user(statbuf)
 
-fn host_fstat(host: i64, statbuf: u64) -> i64
+fn host_fstat(host: i64, statbuf: u64, path: [u8], path_n: i64) -> i64
     let got: i64 = hypercall(NATIVE_FSTAT, host, @g_stat as i64, 0, 0)
     if got < 0
         return got
+    if g_stat.ino == 0 and path_n > 0
+        g_stat.ino = path_ino(path, path_n)
     stat_to_user(statbuf)
 
 fn fstat_fd(fd: u64, statbuf: u64) -> i64
@@ -744,7 +754,12 @@ fn fstat_fd(fd: u64, statbuf: u64) -> i64
                 return EFAULT
             copy_to_user_at(statbuf, @raw, 0, LINUX_STAT_BYTES)
         FdKind.ProcFile | FdKind.ProcDir => synth_stat(g_fds.proc_of(slot), statbuf)
-        FdKind.Stdio | FdKind.Host => host_fstat(g_fds.host_of(slot), statbuf)
+        FdKind.Stdio | FdKind.Host =>
+            var remembered: [128]u8
+            let remembered_n: i64 = match g_fds.copy_path(slot, @remembered)
+                Ok(k) => k
+                Err(_) => 0
+            host_fstat(g_fds.host_of(slot), statbuf, @remembered, remembered_n)
 
 fn stat_copied(n: i64, statbuf: u64) -> i64
     match proc_lookup(bytes_view(@g_path, n))
@@ -793,8 +808,97 @@ fn install_named(id: i64, dir: bool, n: i64) -> i64
         Ok(fd) => fd
         Err(_) => EMFILE
 
+# Linux __O_TMPFILE. The open names a directory; the file has no name
+# until a later link of /proc/self/fd/N.
+const O_TMPFILE: u64 = 0x400000
+const O_PATH: u64 = 0x200000
+const O_DIRECTORY: u64 = 65536
+const O_RDWR: u64 = 2
+const O_CREAT: u64 = 64
+const O_EXCL: u64 = 128
+# unlinkat removes a directory when this is set.
+const AT_REMOVEDIR: u64 = 0x200
+const TIMES_BYTES: i64 = 32
+# What umask(2) reports. The namespace keeps no permission bits.
+const UMASK_USUAL: i64 = 18
+
+# Drop the bits the kernel treats as a directory open or ignores as a path open.
+fn plain_flags(flags: u64) -> u64
+    let drop: u64 = O_DIRECTORY | O_PATH | O_TMPFILE
+    flags & (U64_MAX ^ drop)
+
+# Flags for the kernel open. None when `flags` ask to write a directory.
+# A directory is opened with O_DIRECTORY so later *at calls can use the fd.
+fn adjusted_flags(n: i64, flags: u64) -> Option<u64>
+    let got: i64 = hypercall(NATIVE_STAT, @g_path[0] as i64, n, @g_stat as i64, 0)
+    if got < 0
+        return Some(plain_flags(flags))
+    match g_stat.kind
+        FileKind.Dir =>
+            if (flags & (O_WRONLY as u64)) != 0 or (flags & O_RDWR) != 0
+                return None
+            var keep: u64 = O_DIRECTORY
+            if (flags & O_CLOEXEC) != 0
+                keep = keep | O_CLOEXEC
+            Some(keep)
+        FileKind.None | FileKind.File | FileKind.Console | FileKind.Pipe | FileKind.Pty =>
+            Some(plain_flags(flags))
+
+# `.lx<n>` into `dest`. -1 when it does not fit.
+fn tmp_leaf(dest: [u8], n: i64) -> i64
+    if n <= 0 or dest.len < 4
+        return -1
+    dest[0] = '.'
+    dest[1] = 'l'
+    dest[2] = 'x'
+    var digits: [12]u8
+    var v: i64 = n
+    var k: i64 = 0
+    while v > 0 and k < digits.len
+        let d: i64 = v % 10
+        digits[k] = (d as u8) + '0'
+        v = v / 10
+        k += 1
+    if v != 0 or k > dest.len - 3
+        return -1
+    var i: i64 = 0
+    while i < k
+        dest[3 + i] = digits[k - 1 - i]
+        i += 1
+    3 + k
+
+# An unnamed create: a new file inside the directory g_path names. The fd
+# remembers that path, which linkat of /proc/self/fd/N then links.
+fn open_unnamed(dir_n: i64, mode: u64) -> i64
+    if dir_n <= 0
+        return ENOENT
+    if g_tmp == 9223372036854775807
+        return ENOMEM
+    g_tmp += 1
+    var leaf: [16]u8
+    let leaf_n: i64 = tmp_leaf(@leaf, g_tmp)
+    if leaf_n < 0
+        return EINVAL
+    var built: [128]u8
+    let full: i64 = match join_path(bytes_view(@g_path, dir_n), bytes_view(@leaf, leaf_n), @built)
+        Ok(k) => k
+        Err(_) => return ENAMETOOLONG
+    if full <= 0 or full > g_path.len
+        return ENAMETOOLONG
+    var i: i64 = 0
+    while i < full
+        g_path[i] = built[i]
+        i += 1
+    let create: u64 = O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC
+    host_open(full, create, mode)
+
 fn host_open(n: i64, flags: u64, mode: u64) -> i64
-    let flag_n: i64 = match fits_i64(flags)
+    if (flags & O_TMPFILE) != 0
+        return open_unnamed(n, mode)
+    let use: u64 = match adjusted_flags(n, flags)
+        Some(f) => f
+        None => return EISDIR
+    let flag_n: i64 = match fits_i64(use)
         Some(v) => v
         None => return EINVAL
     let mode_n: i64 = match fits_i64(mode)
@@ -849,8 +953,11 @@ fn stat_at(dirfd: u64, va: u64, statbuf: u64, flags: u64) -> i64
     stat_copied(n, statbuf)
 
 fn linux_close(fd: u64) -> i64
-    match g_fds.close(fd_slot(fd))
-        Ok(plan) => apply_close(plan)
+    let slot: i64 = fd_slot(fd)
+    match g_fds.close(slot)
+        Ok(plan) =>
+            g_flock.clear(slot)
+            apply_close(plan)
         Err(_) => EBADF
 
 fn dents_proc(fd: i64, va: u64, count: u64) -> i64
@@ -936,7 +1043,13 @@ fn mmap_anon(addr: u64, len: u64, bytes: u64, fixed: bool) -> i64
         Err(fail) => mmap_refused(fail, len, fixed)
         Ok(spot) =>
             match spot
-                AnonPlace.Kept(got) => got as i64
+                AnonPlace.Kept(got) =>
+                    # The break already holds the image. An anonymous map
+                    # anywhere else replaces the previous bytes, so the
+                    # tail of a load past its file size reads as zeros.
+                    if got < g_break.floor or got >= g_break.current
+                        zero_span(got, got + bytes)
+                    got as i64
                 AnonPlace.Fresh(got) =>
                     if map_user_range(got, bytes)
                         got as i64
@@ -1239,40 +1352,190 @@ fn linux_lseek(fd: u64, offset: u64, whence: u64) -> i64
                 return ENODEV
             hypercall(NATIVE_LSEEK, host, offset as i64, whence as i64, 0)
 
+fn cwd_fd() -> u64
+    AT_FDCWD as u64
+
+# Copy `n` bytes of a path. The count, or EFAULT when it does not fit.
+fn take_bytes(src: [u8], n: i64, dest: [u8]) -> i64
+    if n < 0 or n > src.len or n > dest.len
+        return EFAULT
+    var i: i64 = 0
+    while i < n
+        dest[i] = src[i]
+        i += 1
+    n
+
+# `n` bytes from user `va`. False when a byte is not mapped.
+fn copy_user_bytes(va: u64, dest: [u8], n: i64) -> bool
+    if va == 0 or n < 0 or n > dest.len
+        return false
+    var i: i64 = 0
+    while i < n
+        let off: u64 = i as u64
+        if va > U64_MAX - off
+            return false
+        match guest_translate(va + off, 1)
+            None => return false
+            Some(gpa) => dest[i] = load_byte(gpa)
+        i += 1
+    true
+
+# The path stored for `fd`, or an errno.
+fn path_of_fd(fd: i64, dest: [u8]) -> i64
+    if fd < 0
+        return EBADF
+    let slot: i64 = fd_slot(fd as u64)
+    match g_fds.copy_path(slot, dest)
+        Ok(k) =>
+            if k <= 0
+                return ENOENT
+            k
+        Err(_) => EBADF
+
+# 0 when the path names something, else the stat errno. Permission bits
+# are not checked: this namespace has none.
+fn access_copied(n: i64) -> i64
+    if n <= 0
+        return ENOENT
+    match proc_lookup(bytes_view(@g_path, n))
+        ProcHit.Missing => ENOENT
+        ProcHit.File(_) => 0
+        ProcHit.Dir(_) => 0
+        ProcHit.NotProc =>
+            let got: i64 = hypercall(NATIVE_STAT, @g_path[0] as i64, n, @g_stat as i64, 0)
+            if got < 0
+                return got
+            0
+
+fn linux_faccessat(dirfd: u64, path_va: u64, mode: u64, flags: u64) -> i64
+    let _mode: u64 = mode
+    let n: i64 = resolve_user(dirfd, path_va)
+    if n < 0
+        return n
+    if n == 0
+        if (flags & AT_EMPTY_PATH) != 0
+            let slot: i64 = fd_slot(dirfd)
+            match g_fds.kind_of(slot)
+                FdKind.Empty => return EBADF
+                FdKind.Stdio | FdKind.Pipe | FdKind.ProcFile | FdKind.ProcDir | FdKind.Host => return 0
+        return ENOENT
+    access_copied(n)
+
+fn linux_access(path_va: u64, mode: u64) -> i64
+    linux_faccessat(cwd_fd(), path_va, mode, 0)
+
 # The directory, not its mode. This tree records the name and ignores the
 # permission bits.
-fn linux_mkdir(path_va: u64, mode: u64) -> i64
+fn linux_mkdirat(dirfd: u64, path_va: u64, mode: u64) -> i64
     let _mode: u64 = mode
-    let n: i64 = copy_user_cstr(path_va, @g_path)
+    let n: i64 = resolve_user(dirfd, path_va)
     if n < 0
         return n
     if n == 0
         return ENOENT
     hypercall(NATIVE_MKDIR, @g_path[0] as i64, n, 0, 0)
 
-# Remove the named file. An empty path is ENOENT.
-fn linux_unlink(path_va: u64) -> i64
-    let n: i64 = copy_user_cstr(path_va, @g_path)
+fn linux_mkdir(path_va: u64, mode: u64) -> i64
+    linux_mkdirat(cwd_fd(), path_va, mode)
+
+fn linux_unlinkat(dirfd: u64, path_va: u64, flags: u64) -> i64
+    if flags != 0 and flags != AT_REMOVEDIR
+        return EINVAL
+    let n: i64 = resolve_user(dirfd, path_va)
     if n < 0
         return n
     if n == 0
         return ENOENT
+    if flags == AT_REMOVEDIR
+        return hypercall(NATIVE_RMDIR, @g_path[0] as i64, n, 0, 0)
     hypercall(NATIVE_UNLINK, @g_path[0] as i64, n, 0, 0)
 
-# Move `from` onto `to`. Each path is a pointer and a length. g_dest holds
-# the second so the first stays in g_path for the call.
-fn linux_rename(from_va: u64, to_va: u64) -> i64
-    let from_n: i64 = copy_user_cstr(from_va, @g_path)
+fn linux_unlink(path_va: u64) -> i64
+    linux_unlinkat(cwd_fd(), path_va, 0)
+
+# The source path for a link or a rename. `/proc/self/fd/N` is the path
+# the fd remembers, which is how an unnamed create gets its name.
+fn from_path(dirfd: u64, path_va: u64, dest: [u8]) -> i64
+    let n: i64 = resolve_user(dirfd, path_va)
+    if n < 0
+        return n
+    if n == 0
+        return ENOENT
+    match proc_self_fd(bytes_view(@g_path, n))
+        Some(fd) => path_of_fd(fd, dest)
+        None => take_bytes(@g_path, n, dest)
+
+# `nr` is link or rename. The source is copied aside so resolving the
+# destination can reuse g_path.
+fn two_names(nr: i64, olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
+    var from: [128]u8
+    let from_n: i64 = from_path(olddir, old_va, @from)
     if from_n < 0
         return from_n
-    if from_n == 0
-        return ENOENT
-    let to_n: i64 = copy_user_cstr(to_va, @g_dest)
+    let to_n: i64 = resolve_user(newdir, new_va)
     if to_n < 0
         return to_n
     if to_n == 0
         return ENOENT
-    hypercall(NATIVE_RENAME, @g_path[0] as i64, from_n, @g_dest[0] as i64, to_n)
+    let kept: i64 = take_bytes(@from, from_n, @g_dest)
+    if kept < 0
+        return kept
+    hypercall(nr, @g_dest[0] as i64, kept, @g_path[0] as i64, to_n)
+
+fn linux_renameat(olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
+    two_names(NATIVE_RENAME, olddir, old_va, newdir, new_va)
+
+fn linux_rename(from_va: u64, to_va: u64) -> i64
+    linux_renameat(cwd_fd(), from_va, cwd_fd(), to_va)
+
+fn linux_linkat(olddir: u64, old_va: u64, newdir: u64, new_va: u64, flags: u64) -> i64
+    let _flags: u64 = flags
+    two_names(NATIVE_LINK, olddir, old_va, newdir, new_va)
+
+# The modification time. A null path is not a file here. The directory fd
+# is resolved first, and the kernel call is made against the cwd.
+fn linux_utimensat(dirfd: u64, path_va: u64, times_va: u64, flags: u64) -> i64
+    if flags != 0 and flags != AT_SYMLINK_NOFOLLOW
+        return EINVAL
+    if path_va == 0
+        return EINVAL
+    let n: i64 = resolve_user(dirfd, path_va)
+    if n < 0
+        return n
+    if n == 0 or n >= g_path.len
+        if n == 0
+            return ENOENT
+        return ENAMETOOLONG
+    g_path[n] = 0
+    var times_at: i64 = 0
+    if times_va != 0
+        if not copy_user_bytes(times_va, @g_times, TIMES_BYTES)
+            return EFAULT
+        times_at = @g_times[0] as i64
+    let flag_n: i64 = match fits_i64(flags)
+        Some(v) => v
+        None => return EINVAL
+    hypercall(NATIVE_UTIMENSAT, @g_path[0] as i64, n + 1, times_at, flag_n)
+
+fn linux_umask(mask: u64) -> i64
+    let _mask: u64 = mask
+    UMASK_USUAL
+
+# The space of the file system holding `fd`. The record is Linux's.
+fn linux_fstatfs(fd: u64, va: u64) -> i64
+    let slot: i64 = fd_slot(fd)
+    match g_fds.kind_of(slot)
+        FdKind.Empty => return EBADF
+        FdKind.Stdio | FdKind.Pipe | FdKind.ProcFile | FdKind.ProcDir | FdKind.Host => pass
+    let n: i64 = match g_fds.copy_path(slot, @g_path)
+        Ok(k) => k
+        Err(_) => return EFAULT
+    if n <= 0
+        return ENOENT
+    let got: i64 = hypercall(NATIVE_STATFS, @g_path[0] as i64, n, @g_space[0] as i64, 0)
+    if got < 0
+        return got
+    copy_to_user_at(va, @g_space, 0, STATFS_BYTES)
 
 fn linux_getcwd(va: u64, size: u64) -> i64
     if size == 0
@@ -1354,6 +1617,20 @@ fn linux_fcntl(fd: u64, cmd: u64, arg: u64) -> i64
             if cmd == F_DUPFD_CLOEXEC
                 return fcntl_dup(slot, arg, true)
             EINVAL
+
+fn linux_flock(fd: u64, bits: u64) -> i64
+    let slot: i64 = fd_slot(fd)
+    match g_fds.kind_of(slot)
+        FdKind.Empty => return EBADF
+        FdKind.ProcFile | FdKind.ProcDir | FdKind.Stdio | FdKind.Host | FdKind.Pipe => pass
+    var path: [128]u8 = [0; 128]
+    let path_n: i64 = match g_fds.copy_path(slot, @path)
+        Ok(n) => n
+        Err(_) => 0
+    match g_flock.apply(slot, @path, path_n, bits)
+        FlockResult.Granted => 0
+        FlockResult.Again => EAGAIN
+        FlockResult.BadOp => EINVAL
 
 fn zero_user(va: u64, n: i64) -> i64
     if va == 0
@@ -3460,6 +3737,8 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return SESSION_UID
     if nr == LINUX_FCNTL
         return linux_fcntl(a1, a2, a3)
+    if nr == LINUX_FLOCK
+        return linux_flock(a1, a2)
     if nr == LINUX_PIPE
         return linux_pipe(a1, 0)
     if nr == LINUX_PIPE2
@@ -3528,10 +3807,28 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_lseek(a1, a2, a3)
     if nr == LINUX_MKDIR
         return linux_mkdir(a1, a2)
+    if nr == LINUX_MKDIRAT
+        return linux_mkdirat(a1, a2, a3)
     if nr == LINUX_UNLINK
         return linux_unlink(a1)
+    if nr == LINUX_UNLINKAT
+        return linux_unlinkat(a1, a2, a3)
     if nr == LINUX_RENAME
         return linux_rename(a1, a2)
+    if nr == LINUX_RENAMEAT
+        return linux_renameat(a1, a2, a3, a4)
+    if nr == LINUX_LINKAT
+        return linux_linkat(a1, a2, a3, a4, a5)
+    if nr == LINUX_ACCESS
+        return linux_access(a1, a2)
+    if nr == LINUX_FACCESSAT
+        return linux_faccessat(a1, a2, a3, a4)
+    if nr == LINUX_UTIMENSAT
+        return linux_utimensat(a1, a2, a3, a4)
+    if nr == LINUX_UMASK
+        return linux_umask(a1)
+    if nr == LINUX_FSTATFS
+        return linux_fstatfs(a1, a2)
     let wrote: i64 = log_enosys(nr)
     if wrote < 0
         return ENOSYS

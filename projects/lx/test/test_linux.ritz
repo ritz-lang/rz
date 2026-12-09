@@ -7,13 +7,14 @@ import ritzlib.strview { StrView }
 import lib.args { read_arg, read_arg_count, read_launch_path, write_arg_block, write_launch_path, write_no_args }
 import lib.fd { ClosePlan, DupResult, FdTable }
 import lib.layout {
-    ANON_LO, ELF_FILE_MAX, NATIVE_CLOSE, NATIVE_EXIT, NATIVE_FSTAT, NATIVE_GETDENTS,
-    NATIVE_LSEEK, NATIVE_MKDIR, NATIVE_OPEN, NATIVE_READ, NATIVE_RENAME, NATIVE_STAT, NATIVE_UNLINK, NATIVE_WRITE, STACK_LO, USER_HI, USER_LO,
+    ANON_LO, ELF_FILE_MAX, LINUX_FLOCK, NATIVE_CLOSE, NATIVE_EXIT, NATIVE_FSTAT, NATIVE_GETDENTS,
+    NATIVE_LINK, NATIVE_LSEEK, NATIVE_MKDIR, NATIVE_OPEN, NATIVE_READ, NATIVE_RENAME, NATIVE_RMDIR, NATIVE_STAT, NATIVE_STATFS, NATIVE_UNLINK, NATIVE_UTIMENSAT, NATIVE_WRITE, STACK_LO, STATFS_BYTES, USER_HI, USER_LO,
 }
 import lib.linux {
     DT_DIR, DT_REG, LINUX_STAT_BYTES, PROC_EXE, PROC_ROOT, PROC_SELF, PROC_STATUS,
     SYSINFO_BYTES, bytes_view, LinkError,
-    UNAME_BYTES, UNAME_FIELD, proc_dirents, proc_file, proc_lookup, join_path,
+    UNAME_BYTES, UNAME_FIELD, proc_dirents, proc_file, proc_lookup, proc_self_fd, path_ino, join_path,
+    FlockOp, FlockResult, FlockTable, FLOCK_EX, FLOCK_NB, FLOCK_SH, FLOCK_UN, flock_op,
     readlink_bytes, write_dirent, write_linux_stat, write_sysinfo, write_uname,
 }
 import lib.load { plan_image, Image }
@@ -62,7 +63,12 @@ fn test_native_numbers_match_the_abi() -> i32
     assert NATIVE_LSEEK == (Syscall.Lseek as i64), "lseek"
     assert NATIVE_MKDIR == (Syscall.Mkdir as i64), "mkdir"
     assert NATIVE_RENAME == (Syscall.Rename as i64), "rename"
+    assert NATIVE_RMDIR == (Syscall.Rmdir as i64), "rmdir"
+    assert NATIVE_LINK == (Syscall.Link as i64), "link"
     assert NATIVE_UNLINK == (Syscall.Unlink as i64), "unlink"
+    assert NATIVE_STATFS == (Syscall.Statfs as i64), "statfs"
+    assert NATIVE_UTIMENSAT == (Syscall.Utimensat as i64), "utimensat"
+    assert STATFS_BYTES == 120, "statfs is fifteen i64 fields"
     assert NATIVE_GETDENTS == (Syscall.Getdents64 as i64), "getdents"
     assert NATIVE_EXIT == (Syscall.Exit as i64), "exit"
     0
@@ -191,6 +197,135 @@ fn test_proc_lookup_names_the_tree() -> i32
         NotProc => pass
         Missing | File | Dir =>
             assert false, "a host path stays a host path"
+    0
+
+[[test]]
+fn test_path_ino_keeps_two_names_apart() -> i32
+    var libz: [16]u8
+    var libssl: [16]u8
+    let zname: StrView = "libz.so.1"
+    let sname: StrView = "libssl.so.3"
+    for i in 0..zname.len
+        libz[i] = zname.get(i)
+    for i in 0..sname.len
+        libssl[i] = sname.get(i)
+    let z_ino: u64 = path_ino(@libz, zname.len)
+    let ssl_ino: u64 = path_ino(@libssl, sname.len)
+    assert z_ino != ssl_ino, "two libraries"
+    assert z_ino == path_ino(@libz, zname.len), "stable"
+    assert (z_ino & 0x8000000000000000) != 0, "tagged"
+    assert (ssl_ino & 0x8000000000000000) != 0, "tagged"
+    0
+
+[[test]]
+fn test_flock_accepts_one_mode() -> i32
+    assert LINUX_FLOCK == 73, "flock"
+    assert (FLOCK_EX | FLOCK_NB) == 6, "non-blocking exclusive"
+    match flock_op(FLOCK_EX | FLOCK_NB)
+        Some(op) =>
+            match op
+                FlockOp.Exclusive => pass
+                FlockOp.Shared | FlockOp.Unlock =>
+                    assert false, "exclusive"
+        None =>
+            assert false, "exclusive"
+    match flock_op(FLOCK_EX)
+        Some(op) =>
+            match op
+                FlockOp.Exclusive => pass
+                FlockOp.Shared | FlockOp.Unlock =>
+                    assert false, "blocking exclusive"
+        None =>
+            assert false, "blocking exclusive"
+    match flock_op(FLOCK_SH)
+        Some(op) =>
+            match op
+                FlockOp.Shared => pass
+                FlockOp.Exclusive | FlockOp.Unlock =>
+                    assert false, "shared"
+        None =>
+            assert false, "shared"
+    match flock_op(FLOCK_UN)
+        Some(op) =>
+            match op
+                FlockOp.Unlock => pass
+                FlockOp.Shared | FlockOp.Exclusive =>
+                    assert false, "unlock"
+        None =>
+            assert false, "unlock"
+    assert flock_op(FLOCK_NB).is_none(), "non-blocking alone"
+    assert flock_op(FLOCK_SH | FLOCK_EX).is_none(), "both modes"
+    assert flock_op(0).is_none(), "no mode"
+    assert flock_op(16).is_none(), "an unknown bit"
+    0
+
+[[test]]
+fn test_flock_exclusive_is_one_holder_per_path() -> i32
+    var locks: FlockTable = FlockTable.new()
+    var lockp: [16]u8
+    var other: [16]u8
+    let name: StrView = "lib/apk/db/lock"
+    let other_name: StrView = "lib/apk/db/other"
+    for i in 0..name.len
+        lockp[i] = name.get(i)
+    for i in 0..other_name.len
+        other[i] = other_name.get(i)
+    match locks.apply(3, @lockp, name.len, FLOCK_EX | FLOCK_NB)
+        FlockResult.Granted => pass
+        FlockResult.Again | FlockResult.BadOp =>
+            assert false, "the first exclusive lock"
+    match locks.apply(3, @lockp, name.len, FLOCK_EX)
+        FlockResult.Granted => pass
+        FlockResult.Again | FlockResult.BadOp =>
+            assert false, "the holder may lock again"
+    match locks.apply(4, @lockp, name.len, FLOCK_EX | FLOCK_NB)
+        FlockResult.Again => pass
+        FlockResult.Granted | FlockResult.BadOp =>
+            assert false, "a second holder is busy"
+    match locks.apply(5, @other, other_name.len, FLOCK_EX | FLOCK_NB)
+        FlockResult.Granted => pass
+        FlockResult.Again | FlockResult.BadOp =>
+            assert false, "another path"
+    match locks.apply(3, @lockp, name.len, FLOCK_UN)
+        FlockResult.Granted => pass
+        FlockResult.Again | FlockResult.BadOp =>
+            assert false, "unlock"
+    match locks.apply(4, @lockp, name.len, FLOCK_EX | FLOCK_NB)
+        FlockResult.Granted => pass
+        FlockResult.Again | FlockResult.BadOp =>
+            assert false, "the lock is free"
+    locks.clear(4)
+    match locks.apply(7, @lockp, name.len, FLOCK_SH)
+        FlockResult.Granted => pass
+        FlockResult.Again | FlockResult.BadOp =>
+            assert false, "a shared lock"
+    match locks.apply(8, @lockp, name.len, FLOCK_SH)
+        FlockResult.Granted => pass
+        FlockResult.Again | FlockResult.BadOp =>
+            assert false, "a second shared lock"
+    match locks.apply(9, @lockp, name.len, FLOCK_EX | FLOCK_NB)
+        FlockResult.Again => pass
+        FlockResult.Granted | FlockResult.BadOp =>
+            assert false, "exclusive waits for the shared holders"
+    0
+
+[[test]]
+fn test_proc_self_fd_reads_the_number() -> i32
+    match proc_self_fd("/proc/self/fd/13")
+        Some(n) =>
+            assert n == 13, "thirteen"
+        None =>
+            assert false, "a numbered fd"
+    match proc_self_fd("/proc/self/fd/0")
+        Some(n) =>
+            assert n == 0, "stdin"
+        None =>
+            assert false, "zero"
+    assert proc_self_fd("/proc/self/fd/").is_none(), "no number"
+    assert proc_self_fd("/proc/self/fd/13a").is_none(), "trailing text"
+    assert proc_self_fd("/proc/self/fd/-1").is_none(), "a negative fd"
+    assert proc_self_fd("/proc/self/exe").is_none(), "exe is not an fd"
+    assert proc_self_fd("/etc/apk/world").is_none(), "a file path"
     0
 
 [[test]]
