@@ -31,6 +31,16 @@ struct W<T>
     v: T
 """
 
+MOVE_ONLY = """\
+trait Drop
+    fn drop(self: @&Self)
+struct Res
+    h: i32
+impl Drop for Res
+    fn drop(self: @&Res)
+        self.h = 0
+"""
+
 # `far` calls a fn no object defines: emitted at any instance, the link fails.
 NOWHERE = "fn nowhere_3617() -> i32 = extern\n"
 
@@ -51,15 +61,7 @@ fn main() -> i32
 """, 2),
     # Vec<MoveOnly>'s `pop`: a method that moves T out of a reference is
     # refused only at an instance that calls it.
-    "unused_move_out_of_reference_is_not_checked": ("""\
-trait Drop
-    fn drop(self: @&Self)
-struct Res
-    h: i32
-impl Drop for Res
-    fn drop(self: @&Res)
-        self.h = 0
-""" + W + """\
+    "unused_move_out_of_reference_is_not_checked": (MOVE_ONLY + W + """\
 impl<T> W<T>
     fn take(self: @W<T>) -> T
         self.v
@@ -144,6 +146,57 @@ fn main() -> i32
     print("{w.get()}\\n")
     9
 """, 9),
+    # A generic method's concrete return type (goliath's Groups.get, AGAST
+    # #5996): its nested payload binding `w` is a W<u8>, so `w.take()` is
+    # W<u8>'s, not W<Res>'s, which would move a Res out of a reference.
+    "payload_of_a_concrete_nested_result": (MOVE_ONLY + W + """\
+impl<T> W<T>
+    fn take(self: @W<T>) -> T
+        self.v
+enum Miss
+    Gone
+struct Store<K>
+    k: K
+impl<K> Store<K>
+    fn find(self: @Store<K>) -> Result<Option<W<u8>>, Miss>
+        Ok(Some(W<u8> { v: 10 }))
+fn ten(s: @Store<i64>) -> i32
+    match s.find()
+        Ok(found) =>
+            match found
+                Some(w) => w.take() as i32
+                None => 0
+        Err(_) => 0
+fn main() -> i32
+    let held = W<Res> { v: Res { h: 1 } }
+    let s = Store<i64> { k: 0 }
+    ten(@s) + held.v.h - 1
+""", 10),
+    # The parameter below the first level: `-> Result<Option<K>, Miss>` at
+    # Store<W<u8>> binds `w` as a W<u8> too.
+    "payload_of_a_nested_parameter": (MOVE_ONLY + W + """\
+impl<T> W<T>
+    fn take(self: @W<T>) -> T
+        self.v
+enum Miss
+    Gone
+struct Store<K>
+    k: K
+impl<K> Store<K>
+    fn find(self: @Store<K>) -> Result<Option<K>, Miss>
+        Ok(Some(self.k))
+fn eleven(s: @Store<W<u8>>) -> i32
+    match s.find()
+        Ok(found) =>
+            match found
+                Some(w) => w.take() as i32
+                None => 0
+        Err(_) => 0
+fn main() -> i32
+    let held = W<Res> { v: Res { h: 1 } }
+    let s = Store<W<u8>> { k: W<u8> { v: 11 } }
+    eleven(@s) + held.v.h - 1
+""", 11),
 }
 
 
