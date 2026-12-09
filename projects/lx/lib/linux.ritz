@@ -129,6 +129,160 @@ pub fn proc_lookup(path: StrView) -> ProcHit
         return ProcHit.Missing
     ProcHit.NotProc
 
+# The fd number named by `/proc/self/fd/N`. None when `path` is not that
+# form, or the text after the prefix is not a whole decimal.
+pub fn proc_self_fd(path: StrView) -> Option<i64>
+    let prefix: StrView = "/proc/self/fd/"
+    if not path.starts_with(prefix)
+        return None
+    let rest: StrView = path.skip(prefix.len)
+    if rest.len == 0
+        return None
+    match rest.parse_i64()
+        Some(n) =>
+            if n < 0
+                return None
+            Some(n)
+        None => None
+
+# FNV-1a, then the high bit. The namespace reports inode 0 for every file.
+# Musl treats equal device and inode as one mapping, so a second library
+# would be the first and its symbols would not resolve. The high bit keeps
+# a path's number away from the small synthesized ones.
+const INO_OFFSET: u64 = 0xCBF29CE484222325
+const INO_PRIME: u64 = 0x100000001B3
+const INO_TAG: u64 = 0x8000000000000000
+
+# An inode for `n` bytes of `path`. The same bytes give the same number.
+pub fn path_ino(path: [u8], n: i64) -> u64
+    var h: u64 = INO_OFFSET
+    var stop: i64 = n
+    if stop > path.len
+        stop = path.len
+    if stop < 0
+        stop = 0
+    for i in 0..stop
+        h = (h ^ (path[i] as u64)) *% INO_PRIME
+    h | INO_TAG
+
+# Linux flock(2). FLOCK_NB may be combined with one of the other three.
+pub const FLOCK_SH: u64 = 1
+pub const FLOCK_EX: u64 = 2
+pub const FLOCK_NB: u64 = 4
+pub const FLOCK_UN: u64 = 8
+
+const FLOCK_MODE: u64 = FLOCK_SH | FLOCK_EX | FLOCK_UN
+const FLOCK_KNOWN: u64 = FLOCK_MODE | FLOCK_NB
+const FLOCK_CAP: i64 = 16
+const FLOCK_PATH: i64 = 128
+
+# One legal flock operation.
+pub enum FlockOp
+    Shared
+    Exclusive
+    Unlock
+
+# What applying a flock did.
+pub enum FlockResult
+    Granted
+    Again
+    BadOp
+
+struct FlockRow
+    held: bool
+    exclusive: bool
+    path_n: i64
+    path: [128]u8
+
+# Advisory locks, one row per guest descriptor. Two descriptors conflict
+# when they name the same path and one of them is exclusive. A conflict
+# does not sleep: the holder is another descriptor of this same guest, and
+# waiting for it would not run.
+pub struct FlockTable
+    rows: [16]FlockRow
+
+# The operation in `bits`, or None when it is not exactly one of shared,
+# exclusive, or unlock. The non-blocking bit may be set beside that one.
+pub fn flock_op(bits: u64) -> Option<FlockOp>
+    if (bits & FLOCK_KNOWN) != bits
+        return None
+    let mode: u64 = bits & FLOCK_MODE
+    if mode == FLOCK_SH
+        return Some(FlockOp.Shared)
+    if mode == FLOCK_EX
+        return Some(FlockOp.Exclusive)
+    if mode == FLOCK_UN
+        return Some(FlockOp.Unlock)
+    None
+
+fn flock_len(path: [u8], path_n: i64) -> i64
+    var n: i64 = path_n
+    if n > path.len
+        n = path.len
+    if n > FLOCK_PATH
+        n = FLOCK_PATH
+    if n < 0
+        n = 0
+    n
+
+fn flock_same(table: @FlockTable, index: i64, path: [u8], path_n: i64) -> bool
+    if table.rows[index].path_n <= 0 or path_n <= 0 or table.rows[index].path_n != path_n
+        return false
+    if path_n > path.len or path_n > FLOCK_PATH
+        return false
+    for i in 0..path_n
+        if table.rows[index].path[i] != path[i]
+            return false
+    true
+
+impl FlockTable
+    # A table with no locks held.
+    pub fn new() -> FlockTable
+        FlockTable {}
+
+    # Forget the lock on `slot`. A slot outside the table is ignored.
+    pub fn clear(self: @&FlockTable, slot: i64)
+        if slot < 0 or slot >= FLOCK_CAP
+            return
+        self.rows[slot].held = false
+        self.rows[slot].exclusive = false
+        self.rows[slot].path_n = 0
+
+    fn blocked(self: @FlockTable, slot: i64, path: [u8], path_n: i64, exclusive: bool) -> bool
+        var i: i64 = 0
+        while i < FLOCK_CAP
+            if i != slot and self.rows[i].held and (exclusive or self.rows[i].exclusive)
+                if flock_same(self, i, path, path_n)
+                    return true
+            i += 1
+        false
+
+    fn grant(self: @&FlockTable, slot: i64, path: [u8], path_n: i64, exclusive: bool) -> FlockResult
+        if self.blocked(slot, path, path_n, exclusive)
+            return FlockResult.Again
+        let n: i64 = flock_len(path, path_n)
+        self.rows[slot].held = true
+        self.rows[slot].exclusive = exclusive
+        self.rows[slot].path_n = n
+        for i in 0..n
+            self.rows[slot].path[i] = path[i]
+        FlockResult.Granted
+
+    # Apply `bits` for `slot` on `path`. `Again` is a conflict. `BadOp` is
+    # an operation Linux rejects, or a slot outside the table.
+    pub fn apply(self: @&FlockTable, slot: i64, path: [u8], path_n: i64, bits: u64) -> FlockResult
+        if slot < 0 or slot >= FLOCK_CAP
+            return FlockResult.BadOp
+        match flock_op(bits)
+            None => FlockResult.BadOp
+            Some(op) =>
+                match op
+                    FlockOp.Unlock =>
+                        self.clear(slot)
+                        FlockResult.Granted
+                    FlockOp.Shared => self.grant(slot, path, path_n, false)
+                    FlockOp.Exclusive => self.grant(slot, path, path_n, true)
+
 fn class_mode(kind: StatClass) -> u32
     match kind
         File => MODE_FILE
