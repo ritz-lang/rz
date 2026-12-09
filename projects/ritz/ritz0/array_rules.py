@@ -15,6 +15,13 @@ ELEMENT_MISMATCH = "an array only fits a slot of the same element type: write a 
 LENGTH_MISMATCH = "array length does not match the local array's length"
 
 
+def no_method(method: str) -> str:
+    """`xs.len()` on an `[N]T`, or through a pointer or reference to one: an
+    array has no methods, and its one member is the length. ritz1 prints the
+    same words, from emitter_expr_call.ritz."""
+    return f"no method `{method}` on an array: its only member is `.len`, its length"
+
+
 def literal_length(count: int, slot: str) -> str:
     """An array literal or fill of `count` elements landing in `slot`, an `[N]T`
     with N not `count` (LARB R42, AGAST #3315). Nothing is zero-filled, and a

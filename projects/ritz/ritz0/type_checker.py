@@ -969,8 +969,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                              and isinstance(expr.args[1], rast.InterpString))
             if (fn_name in ('print', 'eprint', 'format_into')
                     or interp_line or interp_writer):
-                for arg in expr.args:
-                    self._infer_type(arg)
+                self._infer_args(expr)
                 if fn_name == 'format_into':
                     return rast.NamedType(expr.span, 'void', [])
                 return self._print_value_type(expr.span)
@@ -978,8 +977,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             # Instructions the emitter lowers by name
             if fn_name in INT_OVERFLOW_PROBES:
                 # The overflow flag as an i64 0 or 1.
-                for arg in expr.args:
-                    self._infer_type(arg)
+                self._infer_args(expr)
                 return rast.NamedType(expr.span, 'i64', [])
 
             if fn_name in INT_WRAPPED_INTS:
@@ -993,8 +991,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                     'simd_load', 'simd_loadu', 'simd_store', 'simd_storeu',
                     'simd_shuffle', 'simd_extract', 'simd_insert', 'simd_sad',
                     'simd_clmul'):
-                for arg in expr.args:
-                    self._infer_type(arg)
+                self._infer_args(expr)
                 return rast.NamedType(expr.span, 'unknown', [])
 
             # A call through a local or global function pointer
@@ -1025,8 +1022,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             # Look up function
             fn_sig = self.functions.get(fn_name)
             if fn_sig is None and fn_name in BUILTIN_VARIANTS:
-                for arg in expr.args:
-                    self._infer_type(arg)
+                self._infer_args(expr)
                 return rast.NamedType(expr.span, 'unknown', [])
             if fn_sig is None:
                 self._error(f"undefined function: {fn_name}", expr.func.span)
@@ -1069,8 +1065,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             # reads a `(p as EfiFn2)(...)` cast's callconv off it (#3555),
             # and the args.
             self._quiet_type(expr.func)
-            for arg in expr.args:
-                self._infer_type(arg)
+            self._infer_args(expr)
             return rast.NamedType(expr.span, 'unknown', [])
 
     def _check_call_args(self, expr: rast.Call, fn_name: str, fn_sig) -> List[rast.Type]:
@@ -1133,8 +1128,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         """Type check method call."""
         # `token.next(x)`: a function reached through its module
         if self._is_module_ref(expr.expr):
-            for arg in expr.args:
-                self._infer_type(arg)
+            self._infer_args(expr)
             sig = self.functions.get(expr.method)
             if sig is not None:
                 return sig.ret_type or rast.NamedType(expr.span, 'void', [])
@@ -1160,20 +1154,20 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         # Primitive and built-in-generic receivers have emitter-provided
         # methods (`x.popcnt()`, `r.unwrap()`) that no source file declares.
         receiver = self._strip_indirection(receiver_type)
+        if isinstance(receiver, rast.ArrayType):
+            return self._refuse_array_method(expr)
         payload = self._instance_unwrap_ret(receiver, expr.method)
         if payload is not None:
             return payload
         bound_ret = self._bound_method_ret(receiver, expr.method)
         if bound_ret is not None:
-            for arg in expr.args:
-                self._infer_type(arg)
+            self._infer_args(expr)
             return bound_ret
         if self._is_opaque(receiver) or (isinstance(receiver, rast.NamedType) and (
                 receiver.name in self.NUMERIC_TYPES
                 or receiver.name in BUILTIN_GENERICS
                 or receiver.name in ('bool', 'StrView'))):
-            for arg in expr.args:
-                self._infer_type(arg)
+            self._infer_args(expr)
             if self._is_strview_without(receiver, expr.method):
                 self._slot_error(ref_rules.no_method(expr.method, 'StrView'),
                                  expr.name_span or expr.span)
@@ -1216,8 +1210,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             if fn_sig is None and receiver_sig is None:
                 callee = rast.Field(expr.span, expr.expr, expr.method, expr.name_span)
                 return self._check_call(rast.Call(expr.span, callee, expr.args))
-            for arg in expr.args:
-                self._infer_type(arg)
+            self._infer_args(expr)
             self._slot_error(ref_rules.method_and_field(
                 expr.method, type_name, self._field_call_text(expr)),
                 expr.name_span or expr.span)
@@ -1228,8 +1221,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
 
         if fn_sig is None and self._is_user_type_without(receiver, type_name, expr.method):
             # Method syntax reaches only impl methods (§9, AGAST #3244).
-            for arg in expr.args:
-                self._infer_type(arg)
+            self._infer_args(expr)
             self._slot_error(ref_rules.no_method(expr.method, type_name,
                                        self._free_call(expr, type_name)),
                              expr.name_span or expr.span)
@@ -1238,8 +1230,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         if fn_sig is None and self._is_generic_instance_without(receiver, expr.method):
             # `w.nope()` on a `W<i32>`: ritz1's words, at the method name
             # (AGAST #3649). The instance has no `impl W$i32` to hint at.
-            for arg in expr.args:
-                self._infer_type(arg)
+            self._infer_args(expr)
             # Named as ritz1 names it, not by its linked name (AGAST #4266).
             instance = (display_generic_name(receiver.name, receiver.args)
                         if receiver.args else instance_display_name(receiver.name))
@@ -1255,8 +1246,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         if fn_sig is None:
             dispatched = self._emitter_dispatched(receiver, expr)
             if dispatched is not None:
-                for arg in expr.args:
-                    self._infer_type(arg)
+                self._infer_args(expr)
                 return dispatched
 
         if fn_sig is None:

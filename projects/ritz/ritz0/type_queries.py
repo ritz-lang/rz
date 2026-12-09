@@ -36,6 +36,17 @@ class TypeQueriesMixin:
         return isinstance(ty, rast.NamedType) and (
             ty.name == 'Span' or ty.name.startswith('Span$'))
 
+    def _infer_args(self, expr: rast.Expr) -> None:
+        """Type each argument of a call or method call, for its own errors."""
+        for arg in expr.args:
+            self._infer_type(arg)
+
+    def _refuse_array_method(self, expr: rast.MethodCall) -> rast.Type:
+        """`xs.len()` on an `[N]T`: an array has no methods (LANGUAGE_SPEC §3.3)."""
+        self._infer_args(expr)
+        self._slot_error(array_rules.no_method(expr.method), expr.span)
+        return rast.NamedType(expr.span, 'unknown', [])
+
     def _check_array_slot(self, expr: rast.Expr, actual: Optional[rast.Type],
                           slot: Optional[rast.Type]) -> None:
         """A non-literal `[N]T1` fits `[N]T2` only if T1 is T2 (LARB R5). A
