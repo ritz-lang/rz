@@ -1,0 +1,209 @@
+# l8init: Alpine's musl tcc compiles one C file, then that program runs.
+#
+# Stdout is the pty, copied to the serial line. Stdin is a pipe with no
+# writer. tcc writes a static binary and prints nothing when that works.
+# The program prints one line, l8-hello.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.fd { Fd, Pipe, fd_borrow, pipe }
+import ritzlib.option { Option }
+import ritzlib.result
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.strview { StrView }
+import ritzlib.sys { TtyAttrs, sys_tty_setattr }
+import ritzlib.term { Pty, pty_open }
+import ritzlib.timedread { wait_readable }
+
+const SEEN_CAP: i64 = 16384
+const TCC_TRIES: i64 = 60000
+const HELLO_TRIES: i64 = 3000
+const POLL_MS: i64 = 20
+
+var g_seen: [16384]u8
+var g_seen_len: i64 = 0
+
+fn fail(what: StrView) -> i32
+    eprint("l8: {what}\n")
+    1
+
+fn emit(bytes: Span<u8>)
+    if bytes.len <= 0
+        return
+    let err: Fd = fd_borrow(2)
+    match err.write_all(bytes)
+        Ok(_) => pass
+        Err(_) => pass
+
+fn collect(fd: @Fd)
+    var buf: [256]u8
+    match fd.read(span_from_ptr<u8>(@buf[0], 256))
+        Ok(n) =>
+            if n > 0
+                emit(span_from_ptr<u8>(@buf[0], n))
+            var i: i64 = 0
+            while i < n and g_seen_len < SEEN_CAP
+                g_seen[g_seen_len] = buf[i]
+                g_seen_len += 1
+                i += 1
+        Err(_) => pass
+
+# True when one line of the pty transcript, apart from a trailing CR, is `want`.
+fn line_is(want: StrView) -> bool
+    var start: i64 = 0
+    var i: i64 = 0
+    while i < g_seen_len
+        if g_seen[i] == '\n'
+            var end: i64 = i
+            if end > start and g_seen[end - 1] == '\r'
+                end -= 1
+            if end - start == want.len
+                var same: bool = true
+                for j in 0..want.len
+                    if g_seen[start + j] != want.get(j)
+                        same = false
+                if same
+                    return true
+            start = i + 1
+        i += 1
+    false
+
+fn wait_line(fd: @Fd, want: StrView, limit: i64) -> bool
+    var tries: i64 = 0
+    while tries < limit and not line_is(want)
+        match wait_readable(fd.raw(), POLL_MS)
+            Ok(ready) =>
+                if ready
+                    collect(fd)
+            Err(_) => pass
+        tries += 1
+    line_is(want)
+
+fn drain(fd: @Fd)
+    var n: i64 = 0
+    while n < 20
+        match wait_readable(fd.raw(), POLL_MS)
+            Ok(ready) =>
+                if not ready
+                    return
+                collect(fd)
+            Err(_) => return
+        n += 1
+
+# The guest owns the line discipline. The host pty stays a raw byte pipe.
+fn host_raw(pty: @Pty) -> bool
+    var attrs: TtyAttrs = TtyAttrs { flags: 0, overruns: 0 }
+    let slave: @Fd = pty.slave_fd()
+    sys_tty_setattr(slave.raw(), @attrs) == 0
+
+fn run_guest(argv: Span<StrView>, want: StrView, limit: i64, step: StrView) -> i32
+    g_seen_len = 0
+    var pty: Pty = match pty_open()
+        Ok(p) => p
+        Err(_) => return fail("pty")
+    if not host_raw(@pty)
+        return fail("raw")
+    var ends: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) => return fail("pipe")
+    var cmd: Command = command("/bin/lx", argv)
+    cmd.stdin_from(@ends.read)
+    cmd.stdout_to(pty.slave_fd())
+    cmd.stderr_to(pty.slave_fd())
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(_) => return fail("spawn")
+    match ends.read.close()
+        Ok(_) => pass
+        Err(_) => return fail("pipe")
+    match ends.write.close()
+        Ok(_) => pass
+        Err(_) => return fail("pipe")
+    match pty.close_slave()
+        Ok(_) => pass
+        Err(_) => return fail("slave")
+    let master: @Fd = pty.master_fd()
+    if not wait_line(master, want, limit)
+        return fail(step)
+    match child.wait()
+        Ok(code) =>
+            if code != 0
+                return fail("status")
+        Err(_) => return fail("wait")
+    0
+
+# tcc's success is its exit status. Its messages, if it fails, are still copied.
+fn run_status(argv: Span<StrView>, limit: i64, step: StrView) -> i32
+    g_seen_len = 0
+    var pty: Pty = match pty_open()
+        Ok(p) => p
+        Err(_) => return fail("pty")
+    if not host_raw(@pty)
+        return fail("raw")
+    var ends: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) => return fail("pipe")
+    var cmd: Command = command("/bin/lx", argv)
+    cmd.stdin_from(@ends.read)
+    cmd.stdout_to(pty.slave_fd())
+    cmd.stderr_to(pty.slave_fd())
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(_) => return fail("spawn")
+    match ends.read.close()
+        Ok(_) => pass
+        Err(_) => return fail("pipe")
+    match ends.write.close()
+        Ok(_) => pass
+        Err(_) => return fail("pipe")
+    match pty.close_slave()
+        Ok(_) => pass
+        Err(_) => return fail("slave")
+    let master: @Fd = pty.master_fd()
+    var tries: i64 = 0
+    var code: i32 = 0
+    var done: bool = false
+    while tries < limit and not done
+        match wait_readable(master.raw(), POLL_MS)
+            Ok(ready) =>
+                if ready
+                    collect(master)
+            Err(_) => pass
+        match child.try_wait()
+            Ok(got) =>
+                match got
+                    Some(n) =>
+                        code = n
+                        done = true
+                    None => pass
+            Err(_) => return fail("wait")
+        tries += 1
+    if not done
+        return fail(step)
+    drain(master)
+    if code != 0
+        return fail(step)
+    0
+
+pub fn main() -> i32
+    eprint("l8: start\n")
+    var tcc: [7]StrView
+    tcc[0] = "/bin/lx"
+    tcc[1] = "/usr/bin/tcc"
+    tcc[2] = "/usr/bin/tcc"
+    tcc[3] = "-static"
+    tcc[4] = "-o"
+    tcc[5] = "/tmp/l8hello"
+    tcc[6] = "/src/hello.c"
+    let tcc_args: Span<StrView> = span_from_ptr<StrView>(@tcc[0] as *StrView, tcc.len)
+    if run_status(tcc_args, TCC_TRIES, "tcc") != 0
+        return 1
+    eprint("l8: tcc ok\n")
+    var hello: [3]StrView
+    hello[0] = "/bin/lx"
+    hello[1] = "/tmp/l8hello"
+    hello[2] = "/tmp/l8hello"
+    let hello_args: Span<StrView> = span_from_ptr<StrView>(@hello[0] as *StrView, hello.len)
+    if run_guest(hello_args, "l8-hello", HELLO_TRIES, "hello") != 0
+        return 1
+    eprint("l8: hello ok\n")
+    0
