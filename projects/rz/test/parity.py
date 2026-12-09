@@ -15,7 +15,7 @@ This is the gate a later slice uses to flip a command from the Python `rz`
 (soon `rz0`) to the Ritz `rz`: the Ritz implementation must behave like the
 reference on every case before its route changes.
 
-    parity.py IMPL_A IMPL_B [--cases FILE] [--fixtures DIR] [--filter RE]
+    parity.py IMPL_A IMPL_B [--cases FILE] [--fixtures DIR] [--filter RE] [-j N]
 
 IMPL_A / IMPL_B are command lines (split with shlex), e.g. `./rz` and
 `./projects/rz/build/debug/rz`. A relative executable is resolved from
@@ -80,8 +80,13 @@ implementation's own absolute path becomes `<IMPL>`, and a duration such as
 for byte. A difference in a path inside a message is therefore still a
 failure -- only the fixture's random temp-dir name is folded away.
 
-EXIT: 0 if every selected case passed, 1 if any differed, 2 on a usage or
-I/O error (a missing case file or fixture, or a case that will not parse).
+EXIT: 0 if every selected case passed, 1 if any differed or outlived
+--timeout, 2 on a usage or I/O error (a missing case file or fixture, or a
+case that will not parse).
+
+-j N runs N cases at once. Each case has its own temporary directories, so
+the cases do not share a workspace; each report prints whole, with the
+case's wall time, as the case finishes.
 """
 
 from __future__ import annotations
@@ -96,6 +101,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -141,6 +148,10 @@ PROJECT_COUNT_RE = re.compile(r"^\d+ projects? found$")
 
 class UsageError(Exception):
     """Bad arguments or case data: exit 2, not a parity failure."""
+
+
+class CaseTimeout(Exception):
+    """A run outlived --timeout: that case fails, the others still run."""
 
 
 @dataclass
@@ -336,7 +347,7 @@ def run_impl(cmd: list[str], root: Path, timeout: float,
     except FileNotFoundError as e:
         raise UsageError(f"cannot run {cmd[0]}: {e}") from e
     except subprocess.TimeoutExpired as e:
-        raise UsageError(f"{' '.join(cmd)} timed out after {timeout:g}s") from e
+        raise CaseTimeout(f"{' '.join(cmd)} timed out after {timeout:g}s") from e
     return cp.returncode, cp.stdout, cp.stderr
 
 
@@ -500,6 +511,65 @@ def run_build_case(cmd: list[str], argv: list[str], fixture_dir: Path,
                snapshot(root))
 
 
+def run_case(case: Case, cmd_a: list[str], cmd_b: list[str], fixtures: Path,
+             repo: Path, impls: list[Path],
+             timeout: float) -> tuple[Case, list[str], float]:
+    """Run one case through both implementations and compare them.
+
+    Returns the case, its failure report (empty when it passed) and its wall
+    time in seconds."""
+    t0 = time.monotonic()
+    try:
+        problems = compare_case(case, cmd_a, cmd_b, fixtures, repo, impls,
+                                timeout)
+    except CaseTimeout as e:
+        problems = [f"  {e}"]
+    return case, problems, time.monotonic() - t0
+
+
+def compare_case(case: Case, cmd_a: list[str], cmd_b: list[str],
+                 fixtures: Path, repo: Path, impls: list[Path],
+                 timeout: float) -> list[str]:
+    """The failure report of one case; empty when the runs agree."""
+    fixture_dir = fixtures / case.fixture
+    if case.mode in ("build", "rebuild"):
+        again = case.mode == "rebuild"
+        base = Path(tempfile.mkdtemp(prefix=f"parity-{case.name}-"))
+        try:
+            root = base / "ws"
+            run_a = run_build_case(cmd_a, case.argv, fixture_dir, root,
+                                   repo, timeout, again)
+            run_b = run_build_case(cmd_b, case.argv, fixture_dir, root,
+                                   repo, timeout, again)
+            problems = compare(case, run_a, run_b)
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+    else:
+        base_a = Path(tempfile.mkdtemp(prefix=f"parity-{case.name}-a-"))
+        base_b = Path(tempfile.mkdtemp(prefix=f"parity-{case.name}-b-"))
+        try:
+            root_a = copy_fixture(fixture_dir, base_a)
+            root_b = copy_fixture(fixture_dir, base_b)
+            summary = case.mode == "summary"
+            rc_a, out_a, err_a = run_impl(cmd_a + case.argv, root_a,
+                                          timeout, summary)
+            rc_b, out_b, err_b = run_impl(cmd_b + case.argv, root_b,
+                                          timeout, summary)
+            run_a = Run(rc_a,
+                        normalise(out_a, root_a, repo, impls),
+                        normalise(err_a, root_a, repo, impls),
+                        snapshot(root_a))
+            run_b = Run(rc_b,
+                        normalise(out_b, root_b, repo, impls),
+                        normalise(err_b, root_b, repo, impls),
+                        snapshot(root_b))
+            problems = compare(case, run_a, run_b)
+        finally:
+            shutil.rmtree(base_a, ignore_errors=True)
+            shutil.rmtree(base_b, ignore_errors=True)
+    return problems
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="run one rz command through two implementations and diff them")
@@ -517,6 +587,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="only run cases whose name contains this")
     ap.add_argument("--timeout", type=float, default=300.0,
                     help="seconds per run (default 300)")
+    ap.add_argument("-j", "--jobs", type=int, default=1,
+                    help="cases to run at once (default 1)")
     ap.add_argument("--list", action="store_true", help="list cases and exit")
     args = ap.parse_args(argv)
 
@@ -528,6 +600,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"parity: {e}", file=sys.stderr)
         return 2
 
+    if args.jobs < 1:
+        print("parity: -j must be at least 1", file=sys.stderr)
+        return 2
     if args.filter:
         cases = [c for c in cases if args.filter in c.name]
     if args.list:
@@ -541,60 +616,42 @@ def main(argv: list[str] | None = None) -> int:
     repo = args.cases.resolve().parents[3]
     impls = [Path(cmd_a[0]), Path(cmd_b[0])]
 
-    failures = 0
     for case in cases:
-        fixture_dir = args.fixtures / case.fixture
-        if not fixture_dir.is_dir():
-            print(f"parity: {case.name}: no fixture {fixture_dir}",
-                  file=sys.stderr)
+        if not (args.fixtures / case.fixture).is_dir():
+            print(f"parity: {case.name}: no fixture "
+                  f"{args.fixtures / case.fixture}", file=sys.stderr)
             return 2
-        if case.mode in ("build", "rebuild"):
-            again = case.mode == "rebuild"
-            base = Path(tempfile.mkdtemp(prefix=f"parity-{case.name}-"))
-            try:
-                root = base / "ws"
-                run_a = run_build_case(cmd_a, case.argv, fixture_dir, root,
-                                       repo, args.timeout, again)
-                run_b = run_build_case(cmd_b, case.argv, fixture_dir, root,
-                                       repo, args.timeout, again)
-                problems = compare(case, run_a, run_b)
-            finally:
-                shutil.rmtree(base, ignore_errors=True)
-        else:
-            base_a = Path(tempfile.mkdtemp(prefix=f"parity-{case.name}-a-"))
-            base_b = Path(tempfile.mkdtemp(prefix=f"parity-{case.name}-b-"))
-            try:
-                root_a = copy_fixture(fixture_dir, base_a)
-                root_b = copy_fixture(fixture_dir, base_b)
-                rc_a, out_a, err_a = run_impl(cmd_a + case.argv, root_a,
-                                              args.timeout,
-                                              case.mode == "summary")
-                rc_b, out_b, err_b = run_impl(cmd_b + case.argv, root_b,
-                                              args.timeout,
-                                              case.mode == "summary")
-                run_a = Run(rc_a,
-                            normalise(out_a, root_a, repo, impls),
-                            normalise(err_a, root_a, repo, impls),
-                            snapshot(root_a))
-                run_b = Run(rc_b,
-                            normalise(out_b, root_b, repo, impls),
-                            normalise(err_b, root_b, repo, impls),
-                            snapshot(root_b))
-                problems = compare(case, run_a, run_b)
-            finally:
-                shutil.rmtree(base_a, ignore_errors=True)
-                shutil.rmtree(base_b, ignore_errors=True)
 
-        if problems:
-            failures += 1
-            print(f"FAIL: {case.name} ({case.mode}) "
-                  f"{' '.join(case.argv)}")
-            for line in problems:
-                print(line)
-        else:
-            print(f"ok: {case.name} ({case.mode})")
+    # Every case runs in its own temporary directories, so cases can run at
+    # once. The slow ones (builds, real packages first) start first; each
+    # report prints whole, with its time, as its case finishes.
+    order = sorted(cases, key=lambda c: (c.mode not in ("build", "rebuild"),
+                                         c.fixture != "build-real"))
+    failures = 0
+    t0 = time.monotonic()
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        running = [pool.submit(run_case, case, cmd_a, cmd_b, args.fixtures,
+                               repo, impls, args.timeout) for case in order]
+        try:
+            for done in as_completed(running):
+                case, problems, secs = done.result()
+                if problems:
+                    failures += 1
+                    print(f"FAIL: {case.name} ({case.mode}) "
+                          f"{' '.join(case.argv)} [{secs:.1f}s]")
+                    for line in problems:
+                        print(line)
+                else:
+                    print(f"ok: {case.name} ({case.mode}) [{secs:.1f}s]")
+                sys.stdout.flush()
+        except UsageError as e:
+            for f in running:
+                f.cancel()
+            print(f"parity: {e}", file=sys.stderr)
+            return 2
 
-    print(f"parity: {len(cases) - failures}/{len(cases)} passed")
+    print(f"parity: {len(cases) - failures}/{len(cases)} passed in "
+          f"{time.monotonic() - t0:.1f}s, {args.jobs} at once")
     return 0 if failures == 0 else 1
 
 

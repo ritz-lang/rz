@@ -8,17 +8,38 @@
 # starts delegating again is caught without recursing into a real
 # `./rz test rz` (which runs this script).
 #
-# The last block exercises the root `./rz` dispatcher (AGAST #5101):
-# tools/rz-routes, the rz0 default, and no silent fallback.
+# The checks are split into independent parts (the part_* functions below),
+# each with its own scratch directories, and the parts run at once. Each
+# part's output is printed whole when it finishes, with its wall time, and a
+# timing table closes the run.
+#
+#     bash test.sh                 # every part, all at once
+#     bash test.sh parity real     # only these parts
+#     RZ_TEST_SH_JOBS=1 bash test.sh   # one part at a time
+#
+# The parity part fans its cases out too: RZ_PARITY_JOBS sets how many run at
+# once (test/parity.py -j).
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 ROOT=$(cd ../.. && pwd)
 BIN=$PWD/build/debug/rz
 [ -x "$BIN" ] || { echo "FAIL: $BIN not built"; exit 1; }
 TMP=$(mktemp -d)
-GEN_DIR=$TMP/new-none
+# The package part `new` scaffolds in the real tree, removed on any exit.
+GEN=zznew$$
+GEN_DIR=$ROOT/projects/$GEN
 trap 'rm -rf "$TMP" "$GEN_DIR"' EXIT
 fails=0
+
+# This run compares rz against rz0 under ritz0 (parts parity and real) only
+# when `rz test` names ritz0 (`./rz test rz --compiler ritz0`, the CI parity
+# step) or names none (bash test.sh by hand): the comparison is the same work
+# whatever compiler a sweep is for, so a sweep under another compiler skips it.
+PYRZ=$ROOT/rz0
+PARITY_COMPILER=${RZ_TEST_COMPILER:-ritz0}
+skip_parity() {
+    echo "skip: $1 (ritz0 parity; this run is for $PARITY_COMPILER: ./rz test rz --compiler ritz0 runs it)"
+}
 
 # The fake ./rz0: prints its argv, echoes stdin when FAKE_RZ_STDIN=1, writes
 # a line to stderr, and exits with $FAKE_RZ_EXIT (default 0).
@@ -55,6 +76,8 @@ expect() {
 # rz run inside the fake workspace.
 inws() { (cd "$WS" && exec "$BIN" "$@"); }
 
+# --- part cli: help, version, unknown commands and the error paths that spawn nothing
+part_cli() {
 expect help      0       'Usage'           -- "$BIN" --help
 expect version   0       'rz '             -- "$BIN" --version
 expect unknown   nonzero 'Unknown command' -- "$BIN" no-such-command-2460
@@ -77,13 +100,34 @@ fi
 # workspace with no such package reports that without touching the fake rz0.
 expect run-noproject 1 '^Error: Specify a project to run$' -- inws run
 expect run-unknown   1 "^Error: Project 'p' not found \\(no ritz.toml there\\)$" -- inws run p
-for sub in run; do
-    if inws "$sub" p 2>&1 </dev/null | grep -q '^ARGV:'; then
-        echo "FAIL: $sub-native: delegated to ./rz0"; fails=$((fails+1))
-    fi
-done
+if inws run p 2>&1 </dev/null | grep -q '^ARGV:'; then
+    echo "FAIL: run-native: delegated to ./rz0"; fails=$((fails+1))
+fi
 expect run-all nonzero 'Error: Specify a project' -- inws run --all
 
+# A command missing its project is an error, and spawns nothing.
+expect build-noproject nonzero 'Error: Specify a project' -- inws build
+if inws build 2>&1 </dev/null | grep -q '^ARGV:'; then
+    echo "FAIL: build-noproject: delegated anyway"; fails=$((fails+1))
+fi
+
+# No ./rz0 to delegate to: an error, not a silent success.
+mkdir -p "$TMP/empty"
+expect no-rz nonzero '' -- bash -c 'cd "$1" && exec "$2" run p' _ "$TMP/empty" "$BIN"
+
+# `build` is native (AGAST #5105): the error paths need no compiler, so they
+# run here; a real build is covered by the parity harness (`build *` cases)
+# and by ./rz test rz's own project build.
+expect build-noproject 1 'Error: Specify a project' -- inws build
+expect build-unknown-project 1 "Error: Project 'p' not found" -- inws build p
+expect build-unknown-compiler 1 'Unknown compiler' -- inws build p --compiler nope
+if inws build p 2>&1 </dev/null | grep -q '^ARGV:'; then
+    echo "FAIL: build-native: delegated to ./rz0"; fails=$((fails+1))
+fi
+}
+
+# --- part run: a real `rz run`: exit status, args after --, stdin, a 130 KiB child
+part_run() {
 # A real run builds then execs: the program's exit status is ours, the args
 # after `--` reach it, stdin is inherited, and 130 KiB from the child does not
 # deadlock (inherited stdio, not two pipes drained in turn). The fixture's
@@ -131,7 +175,10 @@ if [ $rc -eq 9 ]; then
 else
     echo "FAIL: run-passthru: exit $rc (want 9: 6 stdin bytes + 3 argv)"; fails=$((fails+1))
 fi
+}
 
+# --- part test-runner: `rz test`'s native runner: test.sh's compiler, snapshots, concurrent runs
+part_test_runner() {
 # `rz test` names the run's compiler to a package's test.sh in
 # RZ_TEST_COMPILER (AGAST #5905): a test-only fixture whose test.sh records it.
 SW=$TMP/testshws
@@ -153,87 +200,6 @@ for c in ritz0 ritz1; do
         fails=$((fails+1))
     fi
 done
-
-# A command missing its project is an error, and spawns nothing.
-for sub in build; do
-    expect "$sub-noproject" nonzero 'Error: Specify a project' -- inws "$sub"
-    if inws "$sub" 2>&1 </dev/null | grep -q '^ARGV:'; then
-        echo "FAIL: $sub-noproject: delegated anyway"; fails=$((fails+1))
-    fi
-done
-
-# --- native clean (AGAST #5102) --------------------------------------------
-# clean removes build/ itself and needs no ./rz. The fixture has two projects
-# with build/, one without, and one [workspace].exclude with build/ (must be
-# left alone). It has no ./rz, so any delegation would fail outright.
-CW=$TMP/cleanws
-mkdir -p "$CW/projects/alpha/build/debug" "$CW/projects/beta" \
-         "$CW/projects/nested/gamma/build" "$CW/projects/skip/build"
-printf '%s\n' \
-    '[workspace]' 'name = "fixture"' 'version = "0.1.0"' \
-    'members = [' '    "projects/**",' ']' '' \
-    '[workspace.exclude]' '"projects/skip" = "covered elsewhere"' >"$CW/rz.toml"
-for p in alpha beta nested/gamma skip; do
-    printf '[package]\nname = "%s"\nversion = "0.1.0"\n' "$p" >"$CW/projects/$p/ritz.toml"
-done
-incw() { (cd "$CW" && exec "$BIN" "$@"); }
-
-# whole workspace: sorted "Cleaning:" lines, excluded and buildless untouched
-out=$(incw clean --all 2>&1); rc=$?
-want=$(printf 'Cleaning: alpha\nCleaning: nested/gamma')
-if [ $rc -ne 0 ]; then
-    echo "FAIL: clean-all: exit $rc: $out"; fails=$((fails+1))
-elif [ "$out" != "$want" ]; then
-    echo "FAIL: clean-all: output '$out', want '$want'"; fails=$((fails+1))
-elif [ -d "$CW/projects/alpha/build" ] || [ -d "$CW/projects/nested/gamma/build" ]; then
-    echo "FAIL: clean-all: a build/ survived"; fails=$((fails+1))
-elif [ ! -d "$CW/projects/beta" ] || [ ! -d "$CW/projects/skip/build" ]; then
-    echo "FAIL: clean-all: removed a project dir or an excluded build/"; fails=$((fails+1))
-else
-    echo "ok: clean-all"
-fi
-
-# one project: only its build/ goes; a project id prints as the id
-mkdir -p "$CW/projects/alpha/build/debug" "$CW/projects/nested/gamma/build"
-out=$(incw clean alpha 2>&1); rc=$?
-if [ $rc -ne 0 ] || [ "$out" != 'Cleaning: alpha' ]; then
-    echo "FAIL: clean-one: exit $rc: $out"; fails=$((fails+1))
-elif [ -d "$CW/projects/alpha/build" ]; then
-    echo "FAIL: clean-one: alpha/build survived"; fails=$((fails+1))
-elif [ ! -d "$CW/projects/nested/gamma/build" ]; then
-    echo "FAIL: clean-one: cleaned another project"; fails=$((fails+1))
-else
-    echo "ok: clean-one"
-fi
-
-# a project given by path resolves to the same id and message
-mkdir -p "$CW/projects/nested/gamma/build"
-out=$(incw clean projects/nested/gamma 2>&1); rc=$?
-if [ $rc -ne 0 ] || [ "$out" != 'Cleaning: nested/gamma' ]; then
-    echo "FAIL: clean-path: exit $rc: $out"; fails=$((fails+1))
-elif [ -d "$CW/projects/nested/gamma/build" ]; then
-    echo "FAIL: clean-path: build survived"; fails=$((fails+1))
-else
-    echo "ok: clean-path"
-fi
-
-# unknown project: rz's message, exit 1, nothing printed with "Cleaning:"
-out=$(incw clean nope 2>&1); rc=$?
-if [ $rc -ne 1 ]; then
-    echo "FAIL: clean-unknown: exit $rc, want 1: $out"; fails=$((fails+1))
-elif [ "$out" != "Error: Project 'nope' not found (no ritz.toml there)" ]; then
-    echo "FAIL: clean-unknown: output '$out'"; fails=$((fails+1))
-else
-    echo "ok: clean-unknown"
-fi
-
-# no project: rz's message, exit 1
-out=$(incw clean 2>&1); rc=$?
-if [ $rc -ne 1 ] || [ "$out" != 'Error: Specify a project or use --all' ]; then
-    echo "FAIL: clean-noproject: exit $rc: $out"; fails=$((fails+1))
-else
-    echo "ok: clean-noproject"
-fi
 
 # --- native test (AGAST #5108) ---------------------------------------------
 # `test` no longer delegates: it resolves the project and runs the native
@@ -378,21 +344,86 @@ else
     echo "ok: test-concurrent-runs"
 fi
 unset RACE_RESULT_LOG RACE_FAIL_WRITTEN
+}
 
-# No ./rz0 to delegate to: an error, not a silent success.
-mkdir -p "$TMP/empty"
-expect no-rz nonzero '' -- bash -c 'cd "$1" && exec "$2" run p' _ "$TMP/empty" "$BIN"
+# --- part clean: native clean on a fixture workspace
+part_clean() {
+# --- native clean (AGAST #5102) --------------------------------------------
+# clean removes build/ itself and needs no ./rz. The fixture has two projects
+# with build/, one without, and one [workspace].exclude with build/ (must be
+# left alone). It has no ./rz, so any delegation would fail outright.
+CW=$TMP/cleanws
+mkdir -p "$CW/projects/alpha/build/debug" "$CW/projects/beta" \
+         "$CW/projects/nested/gamma/build" "$CW/projects/skip/build"
+printf '%s\n' \
+    '[workspace]' 'name = "fixture"' 'version = "0.1.0"' \
+    'members = [' '    "projects/**",' ']' '' \
+    '[workspace.exclude]' '"projects/skip" = "covered elsewhere"' >"$CW/rz.toml"
+for p in alpha beta nested/gamma skip; do
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\n' "$p" >"$CW/projects/$p/ritz.toml"
+done
+incw() { (cd "$CW" && exec "$BIN" "$@"); }
 
-# `build` is native (AGAST #5105): the error paths need no compiler, so they
-# run here; a real build is covered by the parity harness (`build *` cases)
-# and by ./rz test rz's own project build.
-expect build-noproject 1 'Error: Specify a project' -- inws build
-expect build-unknown-project 1 "Error: Project 'p' not found" -- inws build p
-expect build-unknown-compiler 1 'Unknown compiler' -- inws build p --compiler nope
-if inws build p 2>&1 </dev/null | grep -q '^ARGV:'; then
-    echo "FAIL: build-native: delegated to ./rz0"; fails=$((fails+1))
+# whole workspace: sorted "Cleaning:" lines, excluded and buildless untouched
+out=$(incw clean --all 2>&1); rc=$?
+want=$(printf 'Cleaning: alpha\nCleaning: nested/gamma')
+if [ $rc -ne 0 ]; then
+    echo "FAIL: clean-all: exit $rc: $out"; fails=$((fails+1))
+elif [ "$out" != "$want" ]; then
+    echo "FAIL: clean-all: output '$out', want '$want'"; fails=$((fails+1))
+elif [ -d "$CW/projects/alpha/build" ] || [ -d "$CW/projects/nested/gamma/build" ]; then
+    echo "FAIL: clean-all: a build/ survived"; fails=$((fails+1))
+elif [ ! -d "$CW/projects/beta" ] || [ ! -d "$CW/projects/skip/build" ]; then
+    echo "FAIL: clean-all: removed a project dir or an excluded build/"; fails=$((fails+1))
+else
+    echo "ok: clean-all"
 fi
 
+# one project: only its build/ goes; a project id prints as the id
+mkdir -p "$CW/projects/alpha/build/debug" "$CW/projects/nested/gamma/build"
+out=$(incw clean alpha 2>&1); rc=$?
+if [ $rc -ne 0 ] || [ "$out" != 'Cleaning: alpha' ]; then
+    echo "FAIL: clean-one: exit $rc: $out"; fails=$((fails+1))
+elif [ -d "$CW/projects/alpha/build" ]; then
+    echo "FAIL: clean-one: alpha/build survived"; fails=$((fails+1))
+elif [ ! -d "$CW/projects/nested/gamma/build" ]; then
+    echo "FAIL: clean-one: cleaned another project"; fails=$((fails+1))
+else
+    echo "ok: clean-one"
+fi
+
+# a project given by path resolves to the same id and message
+mkdir -p "$CW/projects/nested/gamma/build"
+out=$(incw clean projects/nested/gamma 2>&1); rc=$?
+if [ $rc -ne 0 ] || [ "$out" != 'Cleaning: nested/gamma' ]; then
+    echo "FAIL: clean-path: exit $rc: $out"; fails=$((fails+1))
+elif [ -d "$CW/projects/nested/gamma/build" ]; then
+    echo "FAIL: clean-path: build survived"; fails=$((fails+1))
+else
+    echo "ok: clean-path"
+fi
+
+# unknown project: rz's message, exit 1, nothing printed with "Cleaning:"
+out=$(incw clean nope 2>&1); rc=$?
+if [ $rc -ne 1 ]; then
+    echo "FAIL: clean-unknown: exit $rc, want 1: $out"; fails=$((fails+1))
+elif [ "$out" != "Error: Project 'nope' not found (no ritz.toml there)" ]; then
+    echo "FAIL: clean-unknown: output '$out'"; fails=$((fails+1))
+else
+    echo "ok: clean-unknown"
+fi
+
+# no project: rz's message, exit 1
+out=$(incw clean 2>&1); rc=$?
+if [ $rc -ne 1 ] || [ "$out" != 'Error: Specify a project or use --all' ]; then
+    echo "FAIL: clean-noproject: exit $rc: $out"; fails=$((fails+1))
+else
+    echo "ok: clean-noproject"
+fi
+}
+
+# --- part jobs: -j bounds the compiler processes; a current binary or archive is reused
+part_jobs() {
 # --- -j bounds concurrent compiler processes (AGAST #5437) ------------------
 # A single-package build runs one compiler process per module; `-j N` is the
 # ceiling on how many run at once. It used to be parsed and then ignored, so
@@ -569,6 +600,23 @@ lrun; lcheck archive-uptodate-import-edit-reused reused 0
 printf 'x' >>"$JW/projects/lp/build/debug/liblp.a"
 lrun; lcheck archive-uptodate-rewritten rebuilt
 lrun --no-cache; lcheck archive-uptodate-no-cache rebuilt
+}
+
+# --- part new: the deps-env reference, then native new (it adds a package to the real tree)
+part_new() {
+# --- dependency / namespace / child-env reference (AGAST #5104) ------------
+# test/test_deps_env_corpus.ritz holds the Ritz resolver to the checked-in
+# Python reference; this keeps the reference in step with the tree, so a
+# manifest change that moves a dependency, namespace or RITZ_PATH entry fails
+# here until it is regenerated.
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "FAIL: deps-env-reference: python3 not found"; fails=$((fails+1))
+elif python3 "$ROOT/projects/rz/tools/deps_env_corpus.py" --check; then
+    echo "ok: deps-env-reference"
+else
+    echo "FAIL: deps-env-reference: regenerate projects/rz/testdata/deps_env_corpus.json"
+    fails=$((fails+1))
+fi
 
 # --- native new (AGAST #5258) ----------------------------------------------
 # The scaffolded files and the refusals. The generated package is a member of
@@ -647,8 +695,6 @@ fi
 
 # The generated package builds, tests and lists under the default compiler
 # in the real tree, where the ritzlib dependency resolves.
-GEN=zznew$$
-GEN_DIR=$ROOT/projects/$GEN
 rm -rf "$GEN_DIR"
 out=$(cd "$ROOT" && "$BIN" new "$GEN" 2>&1); rc=$?
 out2=$(cd "$ROOT" && "$BIN" build "$GEN" 2>&1); rc2=$?
@@ -673,7 +719,10 @@ if [ -x "$ALIAS" ] && "$ALIAS" --version >/dev/null 2>&1; then
 else
     echo "FAIL: rzrz-alias: $ALIAS missing or not runnable"; fails=$((fails+1))
 fi
+}
 
+# --- part dispatch: the root ./rz dispatcher
+part_dispatch() {
 # ---------------------------------------------------------------------------
 # The root ./rz dispatcher (AGAST #5101): tools/rz-routes, the rz0 default,
 # the cached native build, and no silent fallback.
@@ -824,7 +873,10 @@ if [ $rc -eq 5 ] && ! grep -q '^RZ0 list' "$LOG"; then
 else
     echo "FAIL: dispatch-build-fail: rc=$rc: $out"; fails=$((fails+1))
 fi
+}
 
+# --- part parity: rz against rz0 on the fixture cases, and a broken rz caught
+part_parity() {
 # --- rz parity harness (AGAST #5100) ---------------------------------------
 # Run commands through the Python rz0 and the Ritz rz, each in its own fresh
 # copy of testdata/fixtures/workspace, and compare exit status, normalised
@@ -833,18 +885,9 @@ fi
 # `build-real-bin` builds the whole deckard package twice with `--no-cache`
 # (once per implementation), which is minutes of compilation, not seconds:
 # the 300 s per-run default reddened under a loaded gate and hid the real
-# error behind a timeout (AGAST #5540).  Give the build cases room.
-#
-# This stage and test-real-* below compare against rz0 under ritz0, which is
-# the same work whatever compiler the sweep is for, and most of this script's
-# time. They run when `rz test` names ritz0 (`./rz test rz --compiler
-# ritz0`, the CI parity step) or names none (bash test.sh by hand); a sweep
-# under another compiler skips them.
-PYRZ=$ROOT/rz0
-PARITY_COMPILER=${RZ_TEST_COMPILER:-ritz0}
-skip_parity() {
-    echo "skip: $1 (ritz0 parity; this run is for $PARITY_COMPILER: ./rz test rz --compiler ritz0 runs it)"
-}
+# error behind a timeout (AGAST #5540). rz0 compiles a single package one
+# module at a time, so its deckard build alone passes 1200 s on a loaded
+# host without KVM. Give the build cases room.
 if [ "$PARITY_COMPILER" != ritz0 ]; then
     skip_parity parity
 elif [ ! -x "$PYRZ" ]; then
@@ -853,7 +896,7 @@ elif ! command -v python3 >/dev/null 2>&1; then
     echo "FAIL: parity: python3 not found"; fails=$((fails+1))
 elif python3 "$PWD/test/parity.py" "$PYRZ" "$BIN" \
         --cases "$PWD/test/parity-cases.txt" --fixtures "$PWD/testdata/fixtures" \
-        --timeout 1200; then
+        --timeout 3600 -j "${RZ_PARITY_JOBS:-4}"; then
     echo "ok: parity"
 else
     echo "FAIL: parity: a case differs"; fails=$((fails+1))
@@ -885,7 +928,10 @@ elif ! grep -q '^FAIL: version' "$plog" \
 else
     echo "ok: parity-broken-diff"
 fi
+}
 
+# --- part plan: multi-project plan: stage order, the job cap, identical artifacts
+part_plan() {
 # --- multi-project plan: stage order, the job cap, identical artifacts -----
 if ! command -v python3 >/dev/null 2>&1; then
     echo "FAIL: plan: python3 not found"; fails=$((fails+1))
@@ -894,21 +940,10 @@ elif python3 "$PWD/test/test_plan.py" "$BIN"; then
 else
     echo "FAIL: plan"; fails=$((fails+1))
 fi
+}
 
-# --- dependency / namespace / child-env reference (AGAST #5104) ------------
-# test/test_deps_env_corpus.ritz holds the Ritz resolver to the checked-in
-# Python reference; this keeps the reference in step with the tree, so a
-# manifest change that moves a dependency, namespace or RITZ_PATH entry fails
-# here until it is regenerated.
-if ! command -v python3 >/dev/null 2>&1; then
-    echo "FAIL: deps-env-reference: python3 not found"; fails=$((fails+1))
-elif python3 "$ROOT/projects/rz/tools/deps_env_corpus.py" --check; then
-    echo "ok: deps-env-reference"
-else
-    echo "FAIL: deps-env-reference: regenerate projects/rz/testdata/deps_env_corpus.json"
-    fails=$((fails+1))
-fi
-
+# --- part real: `rz test` against rz0 on real packages
+part_real() {
 # --- test parity on real projects (AGAST #5108) ----------------------------
 # The fixture cases prove the four outcomes; these two prove the runner on
 # real packages. Both implementations run from the workspace root and only
@@ -944,27 +979,84 @@ why_differ() {
 # ritz1-clean; rythoz is on hold (Aaron, 2026-12-08) and is not run. Two
 # runs that fail alike still agree, so the reference run must also pass: a
 # package that no longer builds must not hide behind a matching exit code.
-for p in deckard; do
-    if [ "$PARITY_COMPILER" != ritz0 ]; then
-        skip_parity "test-real-$p"
-        continue
+p=deckard
+if [ "$PARITY_COMPILER" != ritz0 ]; then
+    skip_parity "test-real-$p"
+    return
+fi
+(cd "$ROOT" && "$PYRZ" test "$p" --compiler ritz0) >"$TMP/r0-$p.out" 2>&1; rc0=$?
+(cd "$ROOT" && "$BIN" test "$p" --compiler ritz0) >"$TMP/nm-$p.out" 2>&1; rcn=$?
+summ "$TMP/r0-$p.out" >"$TMP/r0-$p.sum"
+summ "$TMP/nm-$p.out" >"$TMP/nm-$p.sum"
+if [ $rc0 -ne 0 ]; then
+    echo "FAIL: test-real-$p: rz0 test exits $rc0, want 0"
+    fails=$((fails+1))
+    why_differ "$p"
+elif [ $rc0 -ne $rcn ]; then
+    echo "FAIL: test-real-$p: exit $rcn, want $rc0"; fails=$((fails+1))
+    why_differ "$p"
+elif ! diff -u "$TMP/r0-$p.sum" "$TMP/nm-$p.sum" >"$TMP/d-$p"; then
+    echo "FAIL: test-real-$p: verdict lines differ"; sed 's/^/    /' "$TMP/d-$p"; fails=$((fails+1))
+else
+    echo "ok: test-real-$p"
+fi
+}
+
+# --- the runner -------------------------------------------------------------
+# Longest first, so the parts that bound the wall time start at once.
+ALL_PARTS=(parity real jobs new plan test-runner run dispatch clean cli)
+
+usage() {
+    echo "usage: bash test.sh [PART...]   parts: ${ALL_PARTS[*]}" >&2
+    exit 2
+}
+if [ $# -gt 0 ]; then
+    parts=("$@")
+    for p in "${parts[@]}"; do
+        [[ " ${ALL_PARTS[*]} " == *" $p "* ]] || { echo "test.sh: no part '$p'" >&2; usage; }
+    done
+else
+    parts=("${ALL_PARTS[@]}")
+fi
+jobs=${RZ_TEST_SH_JOBS:-${#parts[@]}}
+[[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo "test.sh: RZ_TEST_SH_JOBS must be a positive integer" >&2; usage; }
+
+# One part in a subshell, so its variables, exports and `fails` stay its own.
+# It leaves its output, its failure count and its wall time under $TMP; a
+# part that dies before counting leaves no count, and that is a failure.
+run_part() {
+    local name=$1 t0=$SECONDS
+    ( fails=0; "part_${name//-/_}"; echo "$fails" >"$TMP/part-$name.fails" ) \
+        >"$TMP/part-$name.log" 2>&1 </dev/null
+    echo $((SECONDS - t0)) >"$TMP/part-$name.secs"
+    echo "… part $name finished in $(cat "$TMP/part-$name.secs")s"
+}
+
+t_all=$SECONDS
+echo "test.sh: ${#parts[@]} part(s), $jobs at once: ${parts[*]}"
+running=0
+for p in "${parts[@]}"; do
+    if [ "$running" -ge "$jobs" ]; then
+        wait -n; running=$((running - 1))
     fi
-    (cd "$ROOT" && "$PYRZ" test "$p" --compiler ritz0) >"$TMP/r0-$p.out" 2>&1; rc0=$?
-    (cd "$ROOT" && "$BIN" test "$p" --compiler ritz0) >"$TMP/nm-$p.out" 2>&1; rcn=$?
-    summ "$TMP/r0-$p.out" >"$TMP/r0-$p.sum"
-    summ "$TMP/nm-$p.out" >"$TMP/nm-$p.sum"
-    if [ $rc0 -ne 0 ]; then
-        echo "FAIL: test-real-$p: rz0 test exits $rc0, want 0"
-        fails=$((fails+1))
-        why_differ "$p"
-    elif [ $rc0 -ne $rcn ]; then
-        echo "FAIL: test-real-$p: exit $rcn, want $rc0"; fails=$((fails+1))
-        why_differ "$p"
-    elif ! diff -u "$TMP/r0-$p.sum" "$TMP/nm-$p.sum" >"$TMP/d-$p"; then
-        echo "FAIL: test-real-$p: verdict lines differ"; sed 's/^/    /' "$TMP/d-$p"; fails=$((fails+1))
+    run_part "$p" &
+    running=$((running + 1))
+done
+wait
+wall=$((SECONDS - t_all))
+
+for p in "${parts[@]}"; do
+    echo "=== part $p ($(cat "$TMP/part-$p.secs")s)"
+    cat "$TMP/part-$p.log"
+    if [ -s "$TMP/part-$p.fails" ]; then
+        fails=$((fails + $(cat "$TMP/part-$p.fails")))
     else
-        echo "ok: test-real-$p"
+        echo "FAIL: part $p: stopped before it finished"; fails=$((fails+1))
     fi
 done
+echo "=== part times (wall ${wall}s, $jobs at once)"
+for p in "${parts[@]}"; do
+    printf 'time: %-12s %5ss\n' "$p" "$(cat "$TMP/part-$p.secs")"
+done | sort -k3 -n -r
 
 [ $fails -eq 0 ] || { echo "$fails rz CLI check(s) failed"; exit 1; }

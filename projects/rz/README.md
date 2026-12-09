@@ -174,13 +174,21 @@ metadata table. `test` is compared in `summary` mode: exit status and the
 lines CI and the gate tools parse (the per-file ✓/✗ verdicts, Σ, the `PKG`
 known-failures lines and the final passed/failed line), not build chatter or
 timings. Its cases cover the four `test` outcomes (pass, fail, known failure,
-unexpected pass) and two real projects are compared in `test.sh`. From the
-repository root:
+unexpected pass) and a real project is compared in `test.sh`. Every case has
+its own temporary directories, so `-j N` runs N at once; each report carries
+the case's wall time. From the repository root:
 
 ```bash
 python3 projects/rz/test/parity.py ./rz0 projects/rz/build/debug/rz --list
-python3 projects/rz/test/parity.py ./rz0 projects/rz/build/debug/rz
+python3 projects/rz/test/parity.py ./rz0 projects/rz/build/debug/rz -j 4
 ```
+
+`test.sh` is split into independent parts (`cli`, `run`, `test-runner`,
+`clean`, `jobs`, `new`, `dispatch`, `parity`, `plan`, `real`) that run at
+once. Each part's output prints whole when it finishes, and a table of part
+times closes the run. `bash projects/rz/test.sh parity real` runs only those
+parts; `RZ_TEST_SH_JOBS=1` runs one part at a time; `RZ_PARITY_JOBS` sets the
+parity part's `-j` (default 4).
 
 ## Build
 
