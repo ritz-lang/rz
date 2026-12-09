@@ -147,8 +147,8 @@ def test_gate_coverage_is_documented_where_main_yml_points():
     every job, and every job runs before a merge (AGAST #3969: test-all
     too, run-gate.sh's --job list)."""
     main = (WORKFLOWS / "main.yml").read_text()
-    assert '"Gate coverage" in .claude/skills/rz-iterate/SKILL.md' in main
-    skill = (REPO_ROOT / ".claude" / "skills" / "rz-iterate" / "SKILL.md").read_text()
+    assert '"Gate coverage" in .claude/skills/rz-iterate/gate-coverage.md' in main
+    skill = (REPO_ROOT / ".claude" / "skills" / "rz-iterate" / "gate-coverage.md").read_text()
     head = "### Gate coverage"
     assert head in skill
     section = skill.split(head, 1)[1].split("\n### ", 1)[0]

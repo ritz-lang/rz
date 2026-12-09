@@ -17,7 +17,7 @@
 #                                       of ~24k tests and cost two trains),
 #                                       then print the REAP quote as the
 #                                       last line; exits 0 only if all pass
-#   smoke-plan.sh check <sha> <quote>   rz's REAP check (SKILL.md Reaping
+#   smoke-plan.sh check <sha> <quote>   rz's REAP check (trains.md
 #                                       step 2): 0 if <quote> covers <sha>
 #
 # <rev-range> defaults to HEAD^..HEAD: a room's one squashed commit.  A
@@ -227,7 +227,9 @@ cmd_of() {
                           # systemd-run directly (#1811, #3568).  TMPDIR goes
                           # with it: the units it starts don't share the
                           # room's private /tmp, so its mktemp must not use it.
-                          echo "shellcheck -S error -x $d/*.sh && rc=0 && for t in $d/test-*.sh; do [ -e \"\$t\" ] || continue; case \"\$t\" in *-systemd.sh) bash .claude/room-unit.sh --pipe \${TMPDIR:+--setenv=TMPDIR=\$TMPDIR} -- bash \"\$PWD/\$t\" || rc=1 ;; *) bash \"\$t\" || rc=1 ;; esac; done && exit \$rc" ;;
+                          # A skill of pages alone (agast) has no *.sh, and
+                          # the linter fails on the unmatched glob.
+                          echo "{ ! compgen -G '$d/*.sh' >/dev/null || shellcheck -S error -x $d/*.sh; } && rc=0 && for t in $d/test-*.sh; do [ -e \"\$t\" ] || continue; case \"\$t\" in *-systemd.sh) bash .claude/room-unit.sh --pipe \${TMPDIR:+--setenv=TMPDIR=\$TMPDIR} -- bash \"\$PWD/\$t\" || rc=1 ;; *) bash \"\$t\" || rc=1 ;; esac; done && exit \$rc" ;;
         *)                die "unknown target $1" ;;
     esac
 }

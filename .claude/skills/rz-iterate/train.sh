@@ -83,7 +83,7 @@
 #                                       refs/heads/rz-resolve/<room>-<sha12>
 #                                       and record it in RZ_HELD_RESOLVES the
 #                                       same way, for a conflict resolution
-#                                       boarded in a car's place (SKILL.md
+#                                       boarded in a car's place (trains.md
 #                                       step 7; AGAST #4753)
 #   train.sh prune-refs [--dry-run]     delete every rz-train/* or
 #                                       rz-resolve/* ref on origin that no
@@ -246,7 +246,7 @@
 # Tail refs (AGAST #4409; Aaron 2026-11-20): every train's tail is pushed to
 # origin refs/heads/rz-train/<tip12> when the train is built, not only when
 # `gate --next` starts a remote gate, so a new room can base on the deepest
-# tail (SKILL.md "Spawning a room"): the host creates the worktree off main,
+# tail (spawn.md "Before any spawn"): the host creates the worktree off main,
 # then the room runs `git fetch origin rz-train/<tip12> && git reset --hard
 # FETCH_HEAD`, and `build --next` boards its commit as KEPT instead of
 # cherry-picking it.  A tail ref is deleted when its train lands (a pass
@@ -255,7 +255,7 @@
 #
 # Held tails and resolves (AGAST #4753): `fail` deletes a red train's tail
 # (unpublish_tail), but rz re-publishes it by hand for a fix-forward room
-# (SKILL.md step 6.3: `hold-tail`), and a conflict resolution is pushed to
+# (trains.md step 6.3: `hold-tail`), and a conflict resolution is pushed to
 # its own rz-resolve/<room>-<sha12> ref (step 7: `hold-resolve`).  Neither is
 # named by any train's state once that happens, so nothing landing or
 # failing would otherwise delete them.  `hold-tail`/`hold-resolve` record
@@ -267,7 +267,7 @@
 # or rz-resolve/* ref no live train or held file names, deleted once it is
 # fully on main or RZ_PRUNE_DAYS days old (default 2).
 #
-# Dispatch (AGAST #4031, #4156; Aaron 2026-11-20; SKILL.md "Merge trains"):
+# Dispatch (AGAST #4031, #4156; Aaron 2026-11-20; trains.md):
 # `build` stamps each train it starts with BUILT=<epoch>, and each REAP is a
 # rebuild, so BUILT is the last car's arrival.  The first train (nothing
 # gating below it) gates at 8 cars or after RZ_TRAIN_DEBOUNCE seconds with no
@@ -285,7 +285,7 @@
 # gates only to bisect a red deeper gate: with train r the lowest red and
 # train g the highest green below it (0: none), gate train g + (r-g)/2, once
 # no train between them is still gating; when r = g+1 there is nothing to
-# bisect, and `pending` says FAIL (car-level bisect: `fail`, SKILL.md step
+# bisect, and `pending` says FAIL (car-level bisect: `fail`, trains.md step
 # 6).  A verdict is the train's gate log (GATED=, or SPEC's local log, which
 # a remote gate has once `wait` fetched it) whose SHA= is the train's tip.
 # `gate` gates the train to gate here: train 1 as GATED=, a later train as a
@@ -643,9 +643,9 @@ unpublish_tail() {
 
 # --- Held tails and resolves (AGAST #4753) ----------------------------------
 # `fail` unpublishes a red train's tail (unpublish_tail), but rz re-pushes it
-# by hand so the culprit's room can fix forward on it (SKILL.md step 6.3),
+# by hand so the culprit's room can fix forward on it (trains.md step 6.3),
 # and a conflict resolution is pushed to its own `rz-resolve/<room>-<sha12>`
-# ref (SKILL.md step 7).  Neither ref is named by any train's state once the
+# ref (trains.md step 7).  Neither ref is named by any train's state once the
 # train that unpublished it (or never published it, for a resolve) moves on,
 # so nothing ever deleted them: held_file/held_resolve_file track them in the
 # main worktree's git dir until the fix-forward or resolution lands.
@@ -1833,7 +1833,7 @@ cmd_land() {
 # sits on its tail, so their gates test a tree that holds the culprit: stop
 # them (DISCARDED lines) and restack their cars on train k-1's tail (main
 # for k = 1), as `build` would.  Train k's own cars come out, one HELD line
-# each: bisect them (SKILL.md step 6) with `build --next`, culprit-suspect
+# each: bisect them (trains.md step 6) with `build --next`, culprit-suspect
 # first out.  Trains 1..k-1 and their gates stay as they are.
 cmd_fail() {
     local log="${1:?usage: $0 fail <log>}" lsha q i k=0 items=() b room new s tip
@@ -1870,8 +1870,8 @@ cmd_fail() {
     done
 }
 
-# cmd_pending: the dispatch rule (AGAST #4031, #4156; SKILL.md "Merge
-# trains"), for the train to gate (pick_target: the deepest built train, or
+# cmd_pending: the dispatch rule (AGAST #4031, #4156; trains.md,
+# "The model"), for the train to gate (pick_target: the deepest built train, or
 # a prefix bisecting a red deeper gate), one line, or none:
 #   GATE train <k> n=<cars> (<why>): <command>   gate it now
 #   WAIT train <k> n=<cars> <s>s                 more cars may come
@@ -1927,7 +1927,7 @@ cmd_pending() {
 }
 
 # cmd_precheck [<k>]: the guards and ratchets on train k's tip, before it
-# spends a gate slot (AGAST #4672; SKILL.md Reaping step 3b).  <k> defaults
+# spends a gate slot (AGAST #4672; trains.md step 3b).  <k> defaults
 # to the train `pending` would gate (pick_target).  Each car's smoke ran the
 # ratchets on its own base; this catches pins that each car had right alone
 # but that disagree on the merged tree (two cars lowering one exact count,
