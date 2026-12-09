@@ -67,6 +67,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import ci_local  # noqa: E402
+from case_table import assert_rows  # noqa: E402
 
 REPO = ci_local.REPO_ROOT
 PROJECTS = REPO / "projects"
@@ -788,8 +789,7 @@ def _prism_session():
     return prism_session
 
 
-@pytest.mark.unit
-def test_boot_driver_waits_for_the_numbered_lines_then_reads_scrollback():
+def _waits_for_the_numbered_lines_then_reads_scrollback():
     """The last numbered line and the prompt end the output; an earlier line
     is read only once the screen has scrolled back."""
     ps = _prism_session()
@@ -804,8 +804,7 @@ def test_boot_driver_waits_for_the_numbered_lines_then_reads_scrollback():
     assert ps.scrolled_back(page_up + ["line 200"], lowest) is None
 
 
-@pytest.mark.unit
-def test_boot_driver_tells_a_client_frame_from_the_session_terminal():
+def _tells_a_client_frame_from_the_session_terminal():
     """The nested demo owns the frame: its grey covers the session's first
     text row. The driver fails if the session painted over it (#5444)."""
     ps = _prism_session()
@@ -1225,8 +1224,7 @@ def _decode_by_pixel(width, height, rgb, face, origin, cols, rows):
     return lines
 
 
-@pytest.mark.unit
-def test_decoder_cache_reads_what_the_pixels_say():
+def _decoder_cache_reads_what_the_pixels_say():
     """AGAST #6106: the decoder reads each distinct cell once, keyed on its
     pixels. A frame of real glyphs, reverse video, noise and repeats, read
     twice (cold, then from the cache) and over the frame's edge, must read
@@ -1263,3 +1261,15 @@ def test_decoder_cache_reads_what_the_pixels_say():
     other = (font_w, font_h, {m: "#" for m in glyphs})
     assert ps.decode(width, height, rgb, other, origin=(0, 0), cols=cols, rows=rows) \
         == _decode_by_pixel(width, height, rgb, other, (0, 0), cols, rows)
+
+
+@pytest.mark.unit
+def test_boot_driver_reads_the_screen():
+    """The boot driver's frame readers, one row each (docs/TESTING.md's
+    case-table pattern): scrollback, the client frame and the cached
+    decoder."""
+    assert_rows(lambda check: check(), [
+        ("numbered-lines-then-scrollback", (_waits_for_the_numbered_lines_then_reads_scrollback,)),
+        ("client-frame-vs-session-terminal", (_tells_a_client_frame_from_the_session_terminal,)),
+        ("decoder-cache-matches-pixels", (_decoder_cache_reads_what_the_pixels_say,)),
+    ])
