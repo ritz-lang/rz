@@ -5099,6 +5099,30 @@ still one enum. A carrier's constructor is the other exception: `Some` /
 however many user enums declare the name, and `Ok(())`, with a payload, is
 never a user enum's unit `Ok` (AGAST #4945).
 
+A variant may share its name with a type, as `Value(Value)` does. A bare
+**receiver** names the type: `Value.zero()` and `Value.Num` reach the type
+`Value`, however many enums declare a variant `Value`. As a receiver, the
+variant is reached only qualified, `Read.Value` (AGAST #3618, #6022):
+
+```ritz
+struct Value
+    n: i64
+
+impl Value
+    fn zero() -> Value
+        Value { n: 0 }
+
+enum Read
+    Value(Value)
+    Missing
+
+fn main() -> i32
+    let r: Read = Read.Value(Value.zero())   # `Value.zero()` is the struct's
+    match r
+        Value(v) => v.n as i32
+        Missing => 1
+```
+
 **A variant as a fn value.** A variant with a payload, named through its
 enum and not called, is a fn value: its constructor, of type
 `fn(<payload types>) -> E`, exactly as a named fn would be (§5.5). `Msg.Count`

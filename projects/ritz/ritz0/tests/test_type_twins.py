@@ -267,6 +267,73 @@ def a_hidden_enums_variant_leaves_a_bare_variant_unambiguous(compiler, tmp_path)
     assert _run(compiler, tmp_path, {"ta": ta, "ea": EA, "t": t}) == 172
 
 
+# `Value` and `Kind` are types and, in two enums, variants: z8's
+# `PropertyRead.Value(Value)` beside `NativeResult.Value(ValueHandle)`.
+VALS = """\
+pub struct Value
+    n: i32
+
+impl Value
+    pub fn from_bool(b: bool) -> Value
+        if b then Value { n: 1 } else Value { n: 0 }
+
+pub enum Kind
+    Num
+    Text
+"""
+
+PROPS = """\
+import vals { Value, Kind }
+
+pub enum PropertyRead
+    Value(Value)
+    Kind(Kind)
+"""
+
+NATIVES = """\
+import vals { Value, Kind }
+
+pub enum NativeResult
+    Value(Value)
+    Kind(Kind)
+
+pub fn native_kind() -> i32
+    match NativeResult.Kind(Kind.Num)
+        NativeResult.Kind(_) => 3
+        NativeResult.Value(_) => 0
+"""
+
+
+@_row
+def a_bare_receiver_names_the_type_beside_a_shared_variant(compiler, tmp_path):
+    """reader sees one `Value` variant (PropertyRead's) of the two t's
+    program holds, so its bare uses of the variant are written
+    `PropertyRead.Value` (#4609).  A bare receiver, `Value.from_bool()` or
+    `Kind.Text`, still names the type (#3618): ritz0 wrote it
+    `PropertyRead.Value.from_bool()` too, and the generic `same`'s argument,
+    never typed, failed to infer `T` (z8's lib/vm.ritz, #6022).  A bare arm
+    pattern resolves against its scrutinee."""
+    reader = ("import vals { Value, Kind }\n"
+              "import props { PropertyRead }\n\n"
+              "fn same<T>(a: T, b: T) -> bool\n    true\n\n"
+              "fn read(r: PropertyRead) -> i32\n"
+              "    match r\n"
+              "        Value(v) => v.n\n"
+              "        Kind(k) =>\n"
+              "            match k\n"
+              "                Kind.Num => 10\n"
+              "                Kind.Text => 20\n\n"
+              "pub fn read_both<T>(a: T, b: T) -> i32\n"
+              "    let v: Value = Value.from_bool(same(a, b))\n"
+              "    read(PropertyRead.Value(v)) + read(PropertyRead.Kind(Kind.Text))\n")
+    t = ("import reader { read_both }\n"
+         "import natives { native_kind }\n\n"
+         "fn main() -> i32\n"
+         "    read_both(4, 4) + native_kind()\n")
+    files = {"vals": VALS, "props": PROPS, "natives": NATIVES, "reader": reader, "t": t}
+    assert _run(compiler, tmp_path, files) == 24
+
+
 @_row
 def a_file_that_declares_one_and_imports_the_other_is_refused(compiler, tmp_path):
     t = T_OWN.replace("import ea { fa }", "import ea { fa }\nimport ta { Tag }")

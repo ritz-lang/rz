@@ -153,10 +153,14 @@ def _qualified(node, owner: Dict[str, str], unit: Set[str]):
     return None
 
 
-def _qualify_variants(node, owner: Dict[str, str], unit: Set[str], seen: Set[int]) -> None:
+def _qualify_variants(node, owner: Dict[str, str], unit: Set[str], types: Set[str],
+                      seen: Set[int]) -> None:
     """Write every bare variant under `node` that `owner` names an enum for
     qualified (import_resolver._qualify_seen_variants).  Patterns are not
-    entered: a bare arm resolves against its scrutinee."""
+    entered: a bare arm resolves against its scrutinee.  Nor is a bare
+    receiver that names one of `types`: `Value.from_bool()` and `Kind.Text`
+    name the type, a variant `Value` or `Kind` being reached as a receiver
+    only qualified (AGAST #3618)."""
     if id(node) in seen or isinstance(node, rast.Pattern):
         return
     seen.add(id(node))
@@ -165,11 +169,11 @@ def _qualify_variants(node, owner: Dict[str, str], unit: Set[str], seen: Set[int
             new = _qualified(child, owner, unit)
             if new is not None:
                 node[i] = child = new
-            _qualify_variants(child, owner, unit, seen)
+            _qualify_variants(child, owner, unit, types, seen)
         return
     if isinstance(node, tuple):
         for child in node:
-            _qualify_variants(child, owner, unit, seen)
+            _qualify_variants(child, owner, unit, types, seen)
         return
     if not hasattr(node, '__dataclass_fields__'):
         return
@@ -183,11 +187,14 @@ def _qualify_variants(node, owner: Dict[str, str], unit: Set[str], seen: Set[int
         child = getattr(node, attr, None)
         if child is None or isinstance(child, (str, int, float, bool)):
             continue
+        if (attr == 'expr' and isinstance(node, (rast.MethodCall, rast.Field))
+                and isinstance(child, rast.Ident) and child.name in types):
+            continue
         new = _qualified(child, owner, unit)
         if new is not None:
             setattr(node, attr, new)
             child = new
-        _qualify_variants(child, owner, unit, seen)
+        _qualify_variants(child, owner, unit, types, seen)
 
 
 def _calls(node, name: str) -> bool:
@@ -1682,6 +1689,7 @@ class ImportResolver:
         shared = {v: ds for v, ds in declarers.items() if len(ds) >= 2}
         if not shared:
             return
+        types = set(self.structs) | set(self.enums)
         by_file: Dict[str, List[rast.Item]] = {}
         for item in self._all_items():
             by_file.setdefault(getattr(item, 'source_file', None), []).append(item)
@@ -1694,7 +1702,7 @@ class ImportResolver:
                     owner[v] = next(iter(mine))
             if owner:
                 unit = {v for v, e in owner.items() if (e, v) in units}
-                _qualify_variants(by_file.get(path, []), owner, unit, set())
+                _qualify_variants(by_file.get(path, []), owner, unit, types, set())
 
     def _file_type(self, item: rast.Item) -> None:
         """Register a settled twin under the name it now has."""
