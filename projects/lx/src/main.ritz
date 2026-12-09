@@ -14,18 +14,24 @@ import ritzlib.vm { vm_create, vcpu_create, vm_map, vcpu_set_rip, vcpu_run }
 
 import lib.args { write_arg_block, write_no_args }
 import lib.layout {
-    ARG_BYTES, ARG_GPA, ELF_FILE_GPA, ELF_FILE_MAX, EXIT_GPA, EXIT_MAGIC,
-    GDT_GPA, GDT_LEN, GDTR_GPA, KSTACK_GPA, LXK_GPA, LXK_LIMIT, MAIL_GPA,
-    MAIL_LEN, PAGE, PT_GPA, PT_PAGES, STUB_GPA, STUB_LEN, USER_LO,
-    WINDOW_BYTES, WINDOW_GPA,
+    ARG_BYTES, ARG_GPA, COW_GPA, COW_PAGES, ELF_FILE_GPA, ELF_FILE_MAX, EXIT_GPA,
+    EXIT_MAGIC, GDT_GPA, GDT_LEN, GDTR_GPA, KSTACK_GPA, LXK_GPA, LXK_LIMIT,
+    MAIL_GPA, MAIL_LEN, PAGE, PT_ARENA, PT_ARENA_PAGES, PT_GPA, PT_PAGES,
+    STUB_GPA, STUB_LEN, USER_LO, WINDOW_BYTES, WINDOW_GPA,
 }
 import lib.load { plan_image, copy_bytes, Image }
 import lib.pt { tables_new, Tables }
 import lib.stub { write_gdt, write_gdtr, write_stub, mail_write }
 
 fn die(why: StrView) -> i32
-    print("lx: {why}\n")
+    eprint("lx: {why}\n")
     1
+
+# Talk prints the guest banner on stdout. Quiet keeps a pipe stage's stdout
+# for the guest alone.
+enum GuestReport
+    Talk
+    Quiet
 
 fn at_gpa(window: Span<u8>, gpa: u64, len: i64) -> Span<u8>
     let off: i64 = (gpa - WINDOW_GPA) as i64
@@ -74,7 +80,7 @@ fn put_u64_at(window: Span<u8>, gpa: u64, value: u64)
         n = n >> 8
         i += 1
 
-fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView]) -> i32
+fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], report: GuestReport) -> i32
     if (elf_bytes.len as u64) > ELF_FILE_MAX
         return die("elf is too large")
     let lxk: Image = match plan_image(lxk_bytes, 0)
@@ -86,7 +92,7 @@ fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView]) -> i32
     let mapped: Span<u8> = match mmap_anon(WINDOW_BYTES as i64)
         Ok(m) => m
         Err(e) =>
-            print("lx: no window: {e.message()}\n")
+            eprint("lx: no window: {e.message()}\n")
             return 1
     if mapped.ptr == 0 as *u8 or ((mapped.ptr as u64) & (PAGE - 1)) != 0
         return die("window is not a page")
@@ -99,6 +105,12 @@ fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView]) -> i32
     if place_loads(@&tables, mapped, @lxk, lxk_bytes, false) != 0
         return 1
     match tables.map_span(KSTACK_GPA, USER_LO - KSTACK_GPA, false)
+        Ok(_) => pass
+        Err(_) => return die("guest map failed")
+    match tables.map_span(PT_ARENA, (PT_ARENA_PAGES as u64) * PAGE, false)
+        Ok(_) => pass
+        Err(_) => return die("guest map failed")
+    match tables.map_span(COW_GPA, (COW_PAGES as u64) * PAGE, false)
         Ok(_) => pass
         Err(_) => return die("guest map failed")
     let elf_pages: u64 = (((elf_bytes.len as u64) + PAGE - 1) / PAGE) * PAGE
@@ -138,24 +150,26 @@ fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView]) -> i32
     let vm: i64 = match vm_create()
         Ok(id) => id
         Err(e) =>
-            print("lx: vm create failed: {e.message()}\n")
+            eprint("lx: vm create failed: {e.message()}\n")
             return 1
     let vcpu: i64 = match vcpu_create(vm)
         Ok(id) => id
         Err(e) =>
-            print("lx: vcpu create failed: {e.message()}\n")
+            eprint("lx: vcpu create failed: {e.message()}\n")
             return 1
     match vm_map(vm, WINDOW_GPA, mapped.ptr as u64, WINDOW_BYTES)
         Ok(_) => pass
         Err(e) =>
-            print("lx: vm map failed: {e.message()}\n")
+            eprint("lx: vm map failed: {e.message()}\n")
             return 1
     match vcpu_set_rip(vcpu, STUB_GPA)
         Ok(_) => pass
         Err(e) =>
-            print("lx: rip failed: {e.message()}\n")
+            eprint("lx: rip failed: {e.message()}\n")
             return 1
-    print("lx: guest\n")
+    match report
+        GuestReport.Talk => print("lx: guest\n")
+        GuestReport.Quiet => pass
     match vcpu_run(vcpu)
         Ok(_) =>
             if args.len == 0
@@ -166,11 +180,11 @@ fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView]) -> i32
                 return die("guest halted")
             code as i32
         Err(e) =>
-            print("lx: run failed: {e.message()}\n")
+            eprint("lx: run failed: {e.message()}\n")
             1
 
 fn expect_code(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], expect: i32) -> i32
-    let code: i32 = run(lxk_bytes, elf_bytes, args)
+    let code: i32 = run(lxk_bytes, elf_bytes, args, GuestReport.Talk)
     if code != expect
         print("lx: exit {code}\n")
         return 1
@@ -209,7 +223,7 @@ fn run_hello(lxk_text: String) -> i32
             return 1
     let elf_bytes: Span<u8> = span_from_strview(elf_text.as_view())
     var scratch: [1]StrView
-    run(lxk_bytes, elf_bytes, span_from_ptr<StrView>(@scratch[0] as *StrView, 0))
+    run(lxk_bytes, elf_bytes, span_from_ptr<StrView>(@scratch[0] as *StrView, 0), GuestReport.Talk)
 
 fn boot() -> i32
     match chdir("/")
@@ -226,5 +240,33 @@ fn boot() -> i32
         Ok(busy) => run_busybox(lxk_text, busy)
         Err(_) => run_hello(lxk_text)
 
-pub fn main() -> i32
+# One static ELF, named by an absolute path in args[1]. Later words are its
+# argv. With no words, the path itself is argv[0].
+fn run_file(args: Span<StrView>) -> i32
+    match chdir("/")
+        Ok(_) => pass
+        Err(e) =>
+            eprint("lx: chdir failed: {e.message()}\n")
+            return 1
+    let lxk_text: String = match read_file("/bin/lxk.elf")
+        Ok(text) => text
+        Err(e) =>
+            eprint("lx: no lxk: {e.message()}\n")
+            return 1
+    let elf_text: String = match read_file(args[1])
+        Ok(text) => text
+        Err(e) =>
+            eprint("lx: no elf: {e.message()}\n")
+            return 1
+    let lxk_bytes: Span<u8> = span_from_strview(lxk_text.as_view())
+    let elf_bytes: Span<u8> = span_from_strview(elf_text.as_view())
+    if args.len > 2
+        return run(lxk_bytes, elf_bytes, args.slice(2, args.len), GuestReport.Quiet)
+    var only: [1]StrView
+    only[0] = args[1]
+    run(lxk_bytes, elf_bytes, span_from_ptr<StrView>(@only[0] as *StrView, 1), GuestReport.Quiet)
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len >= 2 and args[1].len > 0 and args[1].get(0) == '/'
+        return run_file(args)
     boot()

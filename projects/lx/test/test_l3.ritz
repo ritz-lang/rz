@@ -1,0 +1,335 @@
+# Copy-on-write, pipes, wait, passwd and the line discipline.
+import ritzlib.strview { StrView }
+
+import lib.cow {
+    fault_plan, pte_gpa, pte_private, pte_share, ref_index, FaultPlan, PTE_COW,
+    PTE_P, PTE_U, PTE_W,
+}
+import lib.layout { WINDOW_GPA }
+import lib.ident { write_group, write_passwd }
+import lib.pipebuf { PipeBuf, Xfer }
+import lib.proc {
+    next_run, pick_wait, sig_fate, status_exited, status_signaled, NextRun,
+    RunKind, SigFate, WaitPick, WaitRow,
+}
+import lib.ttyline {
+    line_event, LFLAG_ECHO, LFLAG_ICANON, LFLAG_ISIG, LineEvent,
+}
+
+const STORE: StrView = "authd-accounts 1\nnext-id 1001\nada\t1000\t/home/ada\tbundle\thash\tAda\n"
+const BAD_STORE: StrView = "authd-accounts 1\nnext-id 1001\nbad\t1000\t/home/bad\tbundle\thash\tAda: Lovelace\nlow\t999\t/home/low\tbundle\thash\tLow\n"
+
+[[test_helper]]
+fn plan_code(plan: FaultPlan) -> i64
+    match plan
+        Absent => 0
+        Present => 1
+        Unprotect => 2
+        Copy => 3
+
+[[test_helper]]
+fn same_text(buf: [u8], n: i64, expect: StrView) -> bool
+    if n != expect.len
+        return false
+    var i: i64 = 0
+    while i < n
+        if buf[i] != expect.get(i)
+            return false
+        i += 1
+    true
+
+fn fill(buf: [u8], byte: u8)
+    var i: i64 = 0
+    while i < buf.len
+        buf[i] = byte
+        i += 1
+
+[[test]]
+fn test_fault_plan_copies_only_a_shared_user_write() -> i32
+    let gpa: u64 = 0x400000
+    let private: u64 = pte_private(gpa)
+    assert pte_gpa(private) == gpa, "the page"
+    assert (private & PTE_W) != 0, "a private leaf is writable"
+    let shared: u64 = pte_share(private)
+    assert pte_gpa(shared) == gpa, "sharing keeps the page"
+    assert (shared & PTE_W) == 0, "sharing drops write"
+    assert (shared & PTE_COW) != 0, "sharing marks the page"
+    assert (shared & PTE_P) != 0 and (shared & PTE_U) != 0, "the leaf stays present"
+    assert plan_code(fault_plan(shared, 2, true, true)) == 3, "two references copy"
+    assert plan_code(fault_plan(shared, 1, true, true)) == 2, "the last reference unprotects"
+    assert plan_code(fault_plan(private, 1, true, true)) == 1, "a private write is present"
+    assert plan_code(fault_plan(shared, 2, true, false)) == 1, "a read is present"
+    assert plan_code(fault_plan(shared, 2, false, true)) == 1, "a kernel write is present"
+    assert plan_code(fault_plan(0, 1, true, true)) == 0, "a hole is absent"
+    let readonly: u64 = (gpa & 0x000FFFFFFFFFF000) | PTE_P | PTE_U
+    assert plan_code(fault_plan(readonly, 1, true, true)) == 0, "a read-only leaf is absent"
+    0
+
+[[test]]
+fn test_ref_index_names_pages_inside_the_window() -> i32
+    assert ref_index(WINDOW_GPA) == 0, "the first page"
+    assert ref_index(WINDOW_GPA + 4096) == 1, "the next page"
+    assert ref_index(WINDOW_GPA + (4095 * 4096)) == 4095, "the last page"
+    assert ref_index(WINDOW_GPA + (4096 * 4096)) == -1, "one past the window"
+    assert ref_index(WINDOW_GPA + 1) == -1, "an unaligned page"
+    assert ref_index(0) == -1, "below the window"
+    0
+
+[[test]]
+fn test_pipe_moves_bytes_and_ends_when_the_writer_closes() -> i32
+    var pipe: PipeBuf = PipeBuf.fresh()
+    var src: [8]u8 = [0; 8]
+    fill(@src, 0x61)
+    match pipe.write_from(@src)
+        Moved(n) =>
+            assert n == 8, "eight bytes"
+        Block =>
+            assert false, "a fresh pipe accepts a write"
+        End =>
+            assert false, "a fresh pipe accepts a write"
+        Bad =>
+            assert false, "a fresh pipe accepts a write"
+    var dest: [4]u8 = [0; 4]
+    match pipe.read_into(@dest)
+        Moved(n) =>
+            assert n == 4, "the first half"
+            assert dest[0] == 0x61 and dest[3] == 0x61, "the bytes"
+        Block =>
+            assert false, "the pipe has bytes"
+        End =>
+            assert false, "the pipe has bytes"
+        Bad =>
+            assert false, "the pipe has bytes"
+    pipe.add_writer(-1)
+    match pipe.read_into(@dest)
+        Moved(n) =>
+            assert n == 4, "the rest, after the writer closes"
+        Block =>
+            assert false, "bytes remain"
+        End =>
+            assert false, "bytes remain"
+        Bad =>
+            assert false, "bytes remain"
+    match pipe.read_into(@dest)
+        End => pass
+        Moved(_) =>
+            assert false, "no writer and no bytes is the end"
+        Block =>
+            assert false, "no writer and no bytes is the end"
+        Bad =>
+            assert false, "no writer and no bytes is the end"
+    0
+
+[[test]]
+fn test_pipe_blocks_when_full_and_ends_without_a_reader() -> i32
+    var pipe: PipeBuf = PipeBuf.fresh()
+    var empty: [1]u8 = [0; 1]
+    match pipe.read_into(@empty)
+        Block => pass
+        Moved(_) =>
+            assert false, "an empty pipe waits"
+        End =>
+            assert false, "an empty pipe waits"
+        Bad =>
+            assert false, "an empty pipe waits"
+    var chunk: [4096]u8 = [0; 4096]
+    fill(@chunk, 0x62)
+    match pipe.write_from(@chunk)
+        Moved(n) =>
+            assert n == 4096, "the ring fills"
+        Block =>
+            assert false, "the ring was empty"
+        End =>
+            assert false, "the ring was empty"
+        Bad =>
+            assert false, "the ring was empty"
+    var one: [1]u8 = [0x63; 1]
+    match pipe.write_from(@one)
+        Block => pass
+        Moved(_) =>
+            assert false, "a full ring waits"
+        End =>
+            assert false, "a full ring waits"
+        Bad =>
+            assert false, "a full ring waits"
+    var got: [1]u8 = [0; 1]
+    match pipe.read_into(@got)
+        Moved(n) =>
+            assert n == 1 and got[0] == 0x62, "one byte makes room"
+        Block =>
+            assert false, "the ring has a byte"
+        End =>
+            assert false, "the ring has a byte"
+        Bad =>
+            assert false, "the ring has a byte"
+    match pipe.write_from(@one)
+        Moved(n) =>
+            assert n == 1, "the freed slot takes the byte"
+        Block =>
+            assert false, "one free slot"
+        End =>
+            assert false, "one free slot"
+        Bad =>
+            assert false, "one free slot"
+    pipe.add_reader(-1)
+    match pipe.write_from(@one)
+        End => pass
+        Moved(_) =>
+            assert false, "no reader breaks the write"
+        Block =>
+            assert false, "no reader breaks the write"
+        Bad =>
+            assert false, "no reader breaks the write"
+    pipe.live = false
+    match pipe.read_into(@got)
+        Bad => pass
+        Moved(_) =>
+            assert false, "a dead pipe is bad"
+        Block =>
+            assert false, "a dead pipe is bad"
+        End =>
+            assert false, "a dead pipe is bad"
+    0
+
+[[test]]
+fn test_next_run_stays_with_the_current_task() -> i32
+    var kinds: [4]RunKind = [RunKind.Running, RunKind.Ready, RunKind.Waiting, RunKind.Free]
+    match next_run(@kinds, 0)
+        Same => pass
+        Other(_) =>
+            assert false, "a running task stays"
+        Idle =>
+            assert false, "a running task stays"
+    kinds[0] = RunKind.Waiting
+    match next_run(@kinds, 0)
+        Other(i) =>
+            assert i == 1, "the ready task"
+        Same =>
+            assert false, "a ready task is waiting"
+        Idle =>
+            assert false, "a ready task is waiting"
+    kinds[1] = RunKind.Zombie
+    match next_run(@kinds, 0)
+        Idle => pass
+        Same =>
+            assert false, "nobody is ready"
+        Other(_) =>
+            assert false, "nobody is ready"
+    0
+
+[[test]]
+fn test_pick_wait_reaps_the_matching_zombie() -> i32
+    var rows: [3]WaitRow = [
+        WaitRow { pid: 2, ppid: 1, pgid: 2, zombie: false },
+        WaitRow { pid: 3, ppid: 1, pgid: 1, zombie: true },
+        WaitRow { pid: 4, ppid: 9, pgid: 1, zombie: true },
+    ]
+    match pick_wait(@rows, 1, 1, -1)
+        Ready(i) =>
+            assert i == 1, "any child"
+        Sleep =>
+            assert false, "a zombie child is waiting"
+        NoChild =>
+            assert false, "a zombie child is waiting"
+    match pick_wait(@rows, 1, 1, 2)
+        Sleep => pass
+        Ready(_) =>
+            assert false, "that child is still running"
+        NoChild =>
+            assert false, "that child is still running"
+    match pick_wait(@rows, 1, 1, 4)
+        NoChild => pass
+        Ready(_) =>
+            assert false, "pid 4 is not our child"
+        Sleep =>
+            assert false, "pid 4 is not our child"
+    match pick_wait(@rows, 1, 1, 0)
+        Ready(i) =>
+            assert i == 1, "the same process group"
+        Sleep =>
+            assert false, "a zombie shares the group"
+        NoChild =>
+            assert false, "a zombie shares the group"
+    match pick_wait(@rows, 1, 1, -2)
+        Sleep => pass
+        Ready(_) =>
+            assert false, "group 2 is still running"
+        NoChild =>
+            assert false, "group 2 is still running"
+    assert status_exited(1) == 256, "exit code 1"
+    assert status_exited(0) == 0, "exit code 0"
+    assert status_signaled(2) == 2, "sigint"
+    match sig_fate(2)
+        Kill => pass
+        Ignore | Stop | Cont | None =>
+            assert false, "sigint kills"
+    match sig_fate(17)
+        Ignore => pass
+        Kill | Stop | Cont | None =>
+            assert false, "sigchld is ignored"
+    match sig_fate(18)
+        Cont => pass
+        Kill | Ignore | Stop | None =>
+            assert false, "sigcont continues"
+    match sig_fate(19)
+        Stop => pass
+        Kill | Ignore | Cont | None =>
+            assert false, "sigstop stops"
+    match sig_fate(0)
+        None => pass
+        Kill | Ignore | Stop | Cont =>
+            assert false, "signal 0 does nothing"
+    match sig_fate(32)
+        None => pass
+        Kill | Ignore | Stop | Cont =>
+            assert false, "realtime signals stay"
+    0
+
+[[test]]
+fn test_passwd_reads_authd_or_the_session_user() -> i32
+    var out: [256]u8 = [0; 256]
+    let n: i64 = write_passwd(STORE, @out)
+    assert same_text(@out, n, "root:x:0:0:root:/root:/bin/sh\nada:x:1000:1000:Ada:/home/ada:/bin/sh\n"), "one account"
+    let missing: i64 = write_passwd("", @out)
+    assert same_text(@out, missing, "root:x:0:0:root:/root:/bin/sh\nuser:x:1000:1000:user:/home/user:/bin/sh\n"), "no store"
+    let bad: i64 = write_passwd(BAD_STORE, @out)
+    assert same_text(@out, bad, "root:x:0:0:root:/root:/bin/sh\nuser:x:1000:1000:user:/home/user:/bin/sh\n"), "a bad account is skipped"
+    var tiny: [8]u8 = [0; 8]
+    assert write_passwd(STORE, @tiny) == -1, "a short buffer"
+    let group: i64 = write_group(STORE, @out)
+    assert same_text(@out, group, "root:x:0:\nada:x:1000:\n"), "the group"
+    let bare: i64 = write_group("nope\n", @out)
+    assert same_text(@out, bare, "root:x:0:\nuser:x:1000:\n"), "no store group"
+    0
+
+[[test]]
+fn test_line_event_turns_vintr_into_sigint() -> i32
+    let modes: u32 = LFLAG_ISIG | LFLAG_ICANON | LFLAG_ECHO
+    match line_event(modes, 3)
+        Signal(sig) =>
+            assert sig == 2, "sigint"
+        Data(_) =>
+            assert false, "vintr is a signal"
+        End =>
+            assert false, "vintr is a signal"
+    match line_event(LFLAG_ICANON, 3)
+        Data(byte) =>
+            assert byte == 3, "without isig the byte is data"
+        Signal(_) =>
+            assert false, "isig is off"
+        End =>
+            assert false, "isig is off"
+    match line_event(modes, 4)
+        End => pass
+        Data(_) =>
+            assert false, "veof ends the read"
+        Signal(_) =>
+            assert false, "veof ends the read"
+    match line_event(modes, 10)
+        Data(byte) =>
+            assert byte == 10, "a newline is data"
+        Signal(_) =>
+            assert false, "a newline is not a signal"
+        End =>
+            assert false, "a newline is not a signal"
+    0
