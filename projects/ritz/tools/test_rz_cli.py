@@ -344,7 +344,7 @@ class TestBuildFlags:
         monkeypatch.setattr(rz, "_resolve_or_report", lambda arg: arg)
         monkeypatch.setattr(
             rz, "run_build_many",
-            lambda projects, extra: seen.update(projects=projects, extra=list(extra)) or 0)
+            lambda projects, extra, jobs=None: seen.update(projects=projects, extra=list(extra)) or 0)
         args = rz.build_parser().parse_args(
             ["build", "p", "-g", "--no-cache", "--target-os", "harland"])
         assert rz.cmd_build(args) == 0

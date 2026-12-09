@@ -878,9 +878,8 @@ part_parity() {
 # `build-real-bin` builds the whole deckard package twice with `--no-cache`
 # (once per implementation), which is minutes of compilation, not seconds:
 # the 300 s per-run default reddened under a loaded gate and hid the real
-# error behind a timeout (AGAST #5540). rz0 compiles a single package one
-# module at a time, so its deckard build alone passes 1200 s on a loaded
-# host without KVM. Give the build cases room.
+# error behind a timeout (AGAST #5540). Both implementations compile a
+# package's modules concurrently, which keeps the build cases inside 1200 s.
 if [ "$PARITY_COMPILER" != ritz0 ]; then
     skip_parity parity
 elif [ ! -x "$PYRZ" ]; then
@@ -889,7 +888,7 @@ elif ! command -v python3 >/dev/null 2>&1; then
     echo "FAIL: parity: python3 not found"; fails=$((fails+1))
 elif python3 "$PWD/test/parity.py" "$PYRZ" "$BIN" \
         --cases "$PWD/test/parity-cases.txt" --fixtures "$PWD/testdata/fixtures" \
-        --timeout 3600 -j "${RZ_PARITY_JOBS:-4}"; then
+        --timeout 1200 -j "${RZ_PARITY_JOBS:-4}"; then
     echo "ok: parity"
 else
     echo "FAIL: parity: a case differs"; fails=$((fails+1))

@@ -6,6 +6,7 @@ build <pkg>` is the entry point `rz`, the Makefile and the docs use.
 
 import argparse
 import hashlib
+import os
 import sys
 from pathlib import Path
 from typing import Optional
@@ -13,7 +14,7 @@ from typing import Optional
 import bounded_run
 import manifest
 from compiler_names import COMPILERS, normalize as normalize_compiler
-from build_pipeline import (EXIT_SETUP, RITZ0, ROOT, build_package, compile_binary,
+from build_pipeline import (BUILD_JOBS_ENV, EXIT_SETUP, RITZ0, ROOT, build_package, compile_binary,
                             get_build_cache, get_output_dir, invoked_package_path)
 from build_testrun import (run_test_sh, run_tests, test_run_dir, unit_bench,
                            unit_file, unit_fuzz, unit_plan)
@@ -428,6 +429,16 @@ def cmd_cache_clear(args):
     return 0
 
 
+def _positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {text!r}")
+    return value
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="🎭 Ritz Build System")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -458,6 +469,9 @@ def build_parser():
     build_parser.add_argument("--target-os", dest="target_os", metavar="OS",
                               help="Build only the [[bin]]s whose target_os is OS (linux, "
                                    "harland), and no [[lib]]s, as the native rz does.")
+    build_parser.add_argument("-j", "--jobs", type=_positive_int, metavar="N",
+                              help="Compile at most N of a package's modules at once "
+                                   f"(default: {BUILD_JOBS_ENV}, else the CPU count)")
 
     # test
     test_parser = subparsers.add_parser("test", help="Build and test packages")
@@ -518,6 +532,10 @@ def build_parser():
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    if getattr(args, "jobs", None):
+        # The environment, not an argument: compile_modules is reached from
+        # every build path, and a child build.py (a producer's) inherits it.
+        os.environ[BUILD_JOBS_ENV] = str(args.jobs)
 
     commands = {
         "list": cmd_list,

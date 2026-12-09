@@ -75,14 +75,12 @@ class TestResolveJobs:
         monkeypatch.setattr(rz.os, "cpu_count", lambda: 6)
         assert rz.resolve_jobs(None, {}) == 6
 
-    @pytest.mark.parametrize("bad", [0, -1, "8", True, 2.5])
-    def test_bad_max_jobs_is_an_error(self, rz, bad):
-        with pytest.raises(SystemExit):
-            rz.resolve_jobs(None, {"build": {"max_jobs": bad}})
-
-    def test_bad_cli_jobs_is_an_error(self, rz):
-        with pytest.raises(SystemExit):
-            rz.resolve_jobs(0, {})
+    def test_bad_jobs_are_an_error(self, rz):
+        for cli, bad in [(None, 0), (None, -1), (None, "8"), (None, True),
+                         (None, 2.5), (0, None)]:
+            cfg = {} if bad is None else {"build": {"max_jobs": bad}}
+            with pytest.raises(SystemExit):
+                rz.resolve_jobs(cli, cfg)
 
     def test_workspace_rz_toml_is_read(self, rz):
         # The real rz.toml's max_jobs is what a bare `rz test --all` uses —

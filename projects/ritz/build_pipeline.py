@@ -11,7 +11,10 @@ import sys
 import os
 import hashlib
 import json
+import concurrent.futures
+import contextlib
 import re
+import resource
 import subprocess
 import shutil
 import signal
@@ -122,8 +125,9 @@ def verify_ir(ll_path: Path, source: Path) -> Optional[str]:
         # bootstrap would bury the build output it is meant to draw attention
         # to.
         global _WARNED_NO_VERIFIER
-        if not _WARNED_NO_VERIFIER:
-            _WARNED_NO_VERIFIER = True
+        with _VERIFIER_WARNING_LOCK:
+            warn, _WARNED_NO_VERIFIER = not _WARNED_NO_VERIFIER, True
+        if warn:
             print("  ⚠ RITZ_VERIFY_IR set but neither `opt` nor `llvm-as` is on "
                   "PATH; IR not verified. See docs/TOOLCHAIN.md.", file=sys.stderr)
         return None
@@ -138,6 +142,7 @@ def verify_ir(ll_path: Path, source: Path) -> Optional[str]:
 
 
 _WARNED_NO_VERIFIER = False
+_VERIFIER_WARNING_LOCK = threading.Lock()
 
 # Ritz links freestanding: no libc, direct syscalls only. A hosted clang does
 # not know that. Its loop-idiom recognizer happily rewrites an ordinary byte
@@ -209,8 +214,16 @@ CLANG_OBJ_STDERR_TAIL = 20  # lines of clang stderr shown on failure
 
 # Count of failed object compiles in this process. Every failure fails the
 # build, so this exists for tests and post-mortems: it must be zero for any
-# build that reported success.
+# build that reported success. Modules compile on several threads, so it is
+# only bumped through _count_obj_failure.
 CLANG_OBJ_FAILURES = 0
+_OBJ_FAILURES_LOCK = threading.Lock()
+
+
+def _count_obj_failure() -> None:
+    global CLANG_OBJ_FAILURES
+    with _OBJ_FAILURES_LOCK:
+        CLANG_OBJ_FAILURES += 1
 
 
 def _env_int(name: str, default: int) -> int:
@@ -228,8 +241,9 @@ def _env_int(name: str, default: int) -> int:
 
 def _limit_address_space(limit_bytes: int):
     """Return a preexec_fn that caps the child's address space at `limit_bytes`."""
+    # `resource` is imported at the top: this runs between fork and exec, where
+    # an import could wait forever on a lock another thread held at the fork.
     def apply() -> None:
-        import resource
         resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, limit_bytes))
     return apply
 
@@ -325,7 +339,6 @@ def compile_ll_to_obj(ll_path: Path, obj_path: Path, src: Path,
     returns a message naming the program, the file, the exit status (or
     timeout) and its stderr tail. The caller must fail the build with it.
     """
-    global CLANG_OBJ_FAILURES
     timeout = _env_int(CLANG_OBJ_TIMEOUT_ENV, CLANG_OBJ_TIMEOUT_DEFAULT)
     mem_mb = _env_int(CLANG_OBJ_MEM_ENV, CLANG_OBJ_MEM_MB_DEFAULT)
     if flags is None:
@@ -333,8 +346,7 @@ def compile_ll_to_obj(ll_path: Path, obj_path: Path, src: Path,
     argv = [*flags, str(ll_path), "-o", str(obj_path)]
 
     def failed(tool: str, status: str, stderr: str) -> str:
-        global CLANG_OBJ_FAILURES
-        CLANG_OBJ_FAILURES += 1
+        _count_obj_failure()
         obj_path.unlink(missing_ok=True)  # never link a partial object
         return (
             f"{tool} -c failed on {ll_path} (from {src}): {status}\n"
@@ -348,7 +360,7 @@ def compile_ll_to_obj(ll_path: Path, obj_path: Path, src: Path,
         to_rllvm = producers.routes_to_rllvm(flags)
         rllvm = producers.tool("rllvm") if to_rllvm else None
     except producers.ProducerError as e:
-        CLANG_OBJ_FAILURES += 1
+        _count_obj_failure()
         obj_path.unlink(missing_ok=True)
         return f"no object producer for {ll_path} (from {src}): {e}"
     if rllvm is not None:
@@ -1502,6 +1514,72 @@ def module_stem(src: Path) -> str:
     return f"{resolved.stem}_{hashlib.md5(name_key.encode()).hexdigest()[:8]}"
 
 
+# How many modules compile_modules compiles at once: `build.py build -j N`
+# sets it; `rz` passes its own -j down to a one-package build and 1 to each
+# unit of an `--all` pool, which already fills the machine.
+BUILD_JOBS_ENV = "RITZ_BUILD_JOBS"
+
+
+def module_jobs() -> int:
+    """RITZ_BUILD_JOBS, else the CPU count."""
+    return _env_int(BUILD_JOBS_ENV, os.cpu_count() or 1)
+
+
+class _WorkerStderr:
+    """sys.stderr while modules compile on worker threads. A worker that has
+    called `capture()` has its lines kept for it, so the build prints each
+    module's lines in source order, as a serial build does; any other thread
+    writes straight through."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self._local = threading.local()
+
+    def capture(self) -> None:
+        self._local.lines = []
+
+    def release(self) -> str:
+        lines, self._local.lines = self._local.lines, None
+        return "".join(lines)
+
+    def write(self, text: str) -> int:
+        lines = getattr(self._local, "lines", None)
+        if lines is None:
+            return self.stream.write(text)
+        lines.append(text)
+        return len(text)
+
+    def flush(self) -> None:
+        if getattr(self._local, "lines", None) is None:
+            self.stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+_WORKER_STDERR_LOCK = threading.Lock()
+_WORKER_STDERR_USERS = 0
+
+
+@contextlib.contextmanager
+def _worker_stderr():
+    """Install one `_WorkerStderr` as sys.stderr for as long as any
+    compile_modules is running on workers, and yield it."""
+    global _WORKER_STDERR_USERS
+    with _WORKER_STDERR_LOCK:
+        if _WORKER_STDERR_USERS == 0:
+            sys.stderr = _WorkerStderr(sys.stderr)
+        _WORKER_STDERR_USERS += 1
+        proxy = sys.stderr
+    try:
+        yield proxy
+    finally:
+        with _WORKER_STDERR_LOCK:
+            _WORKER_STDERR_USERS -= 1
+            if _WORKER_STDERR_USERS == 0:
+                sys.stderr = proxy.stream
+
+
 def compile_modules(sources: list[Path], artifact_dir: Path, *, cache, store, use_cache: bool,
                     compiler: str, dependencies: dict[str, DependencySpec] = None,
                     source_roots: list[str] = None, pkg_dir: Path = None,
@@ -1515,21 +1593,100 @@ def compile_modules(sources: list[Path], artifact_dir: Path, *, cache, store, us
     it. `source_roots` and `pkg_dir` are passed to ritz0 as given (`pkg_dir`
     as --project-root; a freestanding build passes absolute roots and none).
 
+    Up to `module_jobs()` modules compile at once. Each module's compile is
+    its own process and reads no other module's output, so they are
+    independent; what a module prints is held until the modules before it
+    have printed, so the build's output is the serial build's.
+
     Returns the objects in source order, or None once the failures have been
     reported.
     """
+    # The keys first, on this thread: the import cache behind them is not
+    # thread-safe.
+    modules = [_ModuleJob.plan(src, artifact_dir, cache=cache, use_cache=use_cache,
+                               compiler=compiler, target=target)
+               for src in sources]
+
+    def compile_one(job):
+        return job.compile(store, compiler=compiler, dependencies=dependencies,
+                           source_roots=source_roots, pkg_dir=pkg_dir, target=target)
+
     link_files = []
     compile_failures: List[Tuple[Path, str]] = []
     obj_failures: List[str] = []  # AGAST #1731
-    for src in sources:
+
+    def take(job, failure) -> bool:
+        """File one module's outcome. False when the build cannot go on."""
+        if failure is None:
+            link_files.append(job.obj_path)
+            return True
+        kind, msg = failure
+        if kind == "no-compiler":
+            return False
+        if kind == "obj":
+            obj_failures.append(msg)
+        else:
+            # AGAST #1286: collect and keep going so every broken file is
+            # reported, not just whichever one happened to be compiled
+            # first. Checked after the loop, before linking.
+            compile_failures.append((job.src, msg))
+        return True
+
+    jobs = min(module_jobs(), len(modules))
+    if jobs <= 1:
+        for job in modules:
+            if not take(job, compile_one(job)):
+                return None
+    else:
+        with _worker_stderr() as stderr, \
+                concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            def captured(job):
+                stderr.capture()
+                try:
+                    return compile_one(job), None, stderr.release()
+                except Exception as e:  # re-raised on the calling thread
+                    return None, e, stderr.release()
+
+            futures = [pool.submit(captured, job) for job in modules]
+            for job, future in zip(modules, futures):
+                failure, error, printed = future.result()
+                stderr.write(printed)
+                if error is not None:
+                    pool.shutdown(cancel_futures=True)
+                    raise error
+                if not take(job, failure):
+                    pool.shutdown(cancel_futures=True)
+                    return None
+
+    # AGAST #1286: every source has now been attempted. If any failed,
+    # report them all and stop before linking — linking a partial set of
+    # objects would only produce confusing undefined-symbol errors on top
+    # of the real diagnostics.
+    if compile_failures or obj_failures:
+        report_compile_failures(compile_failures, compiler)
+        report_obj_failures(obj_failures)
+        return None
+    return link_files
+
+
+@dataclass
+class _ModuleJob:
+    """One module of a compile_modules call: where its IR and object go and
+    its store key (None when the store is not used)."""
+    src: Path
+    ll_path: Path
+    obj_path: Path
+    cas_key: str | None
+    cas_material: dict | None
+
+    @classmethod
+    def plan(cls, src: Path, artifact_dir: Path, *, cache, use_cache: bool,
+             compiler: str, target: Target) -> "_ModuleJob":
         # A stable name for this module's .ll/.o (module_stem): clang records
         # it in the object's STT_FILE symbol and `ar` the member name, so a
         # worktree, the builder image and an installed copy must name it
         # alike for their objects to be the same bytes (AGAST #4865, #5187).
         src_name = module_stem(src)
-        ll_path = artifact_dir / f"{src_name}.ll"
-        obj_path = artifact_dir / f"{src_name}.o"
-
         # AGAST #1808: the shared content-addressed store. A hit is an
         # object compiled from exactly this source and import closure, by
         # this compiler, with these flags: in this worktree or any other.
@@ -1541,90 +1698,75 @@ def compile_modules(sources: list[Path], artifact_dir: Path, *, cache, store, us
         # later miss of this module names why its key is new.
         cas_material = (cas_module_material(src, cache, compiler, target.key_flags)
                         if cas_key is not None else None)
+        return cls(src, artifact_dir / f"{src_name}.ll", artifact_dir / f"{src_name}.o",
+                   cas_key, cas_material)
 
-        def compile_src(src=src, ll_path=ll_path, obj_path=obj_path) -> Optional[tuple]:
-            """Emit, verify and `clang -c` one module into obj_path.
-            None on success, else ("compile" | "obj" | "no-compiler", msg)."""
-            compile_cmd = module_compile_cmd(
-                compiler, src, ll_path, target, dependencies=dependencies,
-                source_roots=source_roots, pkg_dir=pkg_dir)
-            if compile_cmd is None:
-                return ("no-compiler", "")
+    def compile(self, store, *, compiler: str, dependencies, source_roots,
+                pkg_dir, target: Target) -> tuple | None:
+        """Fetch or compile this module's object. None on success, else
+        ("compile" | "obj" | "no-compiler", msg). Safe on a worker thread."""
+        if self.cas_key is None:
+            return self._emit(compiler=compiler, dependencies=dependencies,
+                              source_roots=source_roots, pkg_dir=pkg_dir, target=target)
 
-            env = ritz1_env(dependencies) if compiler.startswith("ritz1") else os.environ.copy()
-            result = bounded_run.step(compile_cmd, capture_output=True, text=True, env=env)
-            if result.returncode != 0:
-                return ("compile", result.stderr)
-            relay_compiler_warnings(result.stderr)
-
-            # AGAST #1308: verify before clang, and before the .ll is cached.
-            # Caching invalid IR would make the bug survive a rebuild and then
-            # reappear on a machine whose clang is stricter, which is exactly
-            # the failure mode this is here to kill.
-            ir_error = verify_ir(ll_path, src)
-            if ir_error is not None:
-                return ("compile", ir_error)
-
-            # AGAST #192: Pre-compile freshly emitted .ll to .o.  Without
-            # this, the link step pays for full IR lowering on every file
-            # (cached or not).  Caching the .o means subsequent rebuilds —
-            # even ones that re-invoke ritz1 — skip clang's slow path.
-            #
-            # AGAST #1731: there is deliberately no .bc / .ll fallback here.
-            # One used to swallow a failed (or capped) -O2 compile and link the
-            # .ll instead, which hid #1730 for a whole gate.
-            obj_error = compile_ll_to_obj(ll_path, obj_path, src, target.obj_flags)
-            if obj_error is not None:
-                return ("obj", obj_error)
-            return None
-
-        if cas_key is None:
-            failure = compile_src()
-        else:
-            def build_fn(compile_src=compile_src, ll_path=ll_path, obj_path=obj_path):
-                failure = compile_src()
-                if failure is not None:
-                    raise cas.BuildFailed(failure)
-                return {"ll": ll_path, "o": obj_path}
-            # AGAST #1911: single-flight. A hit, or a key another
-            # process is compiling right now, is copied; only a caller
-            # that still misses under the key's lock compiles.
-            ident = cas.module_identity(src)
-            try:
-                # AGAST #2794: fetch, so a hit gc'd before the copy rebuilds.
-                meta = {"module": ident, "compiler": compiler}
-                if cas_material is not None:
-                    meta["material"] = cas_material
-                if target.freestanding:
-                    meta["freestanding"] = target.key_flags
-                store.fetch(cas_key, "o", build_fn, obj_path, identity=ident, meta=meta)
-                failure = None
-            except cas.BuildFailed as e:
-                failure = e.args[0]
-
-        if failure is not None:
-            kind, msg = failure
-            if kind == "no-compiler":
-                return None
-            if kind == "obj":
-                obj_failures.append(msg)
-            else:
-                # AGAST #1286: collect and keep going so every broken file is
-                # reported, not just whichever one happened to be compiled
-                # first. Checked after the loop, before linking.
-                compile_failures.append((src, msg))
-            continue
-        link_files.append(obj_path)
-
-    # AGAST #1286: every source has now been attempted. If any failed,
-    # report them all and stop before linking — linking a partial set of
-    # objects would only produce confusing undefined-symbol errors on top
-    # of the real diagnostics.
-    if compile_failures or obj_failures:
-        report_compile_failures(compile_failures, compiler)
-        report_obj_failures(obj_failures)
+        def build_fn():
+            failure = self._emit(compiler=compiler, dependencies=dependencies,
+                                 source_roots=source_roots, pkg_dir=pkg_dir, target=target)
+            if failure is not None:
+                raise cas.BuildFailed(failure)
+            return {"ll": self.ll_path, "o": self.obj_path}
+        # AGAST #1911: single-flight. A hit, or a key another process (or
+        # thread) is compiling right now, is copied; only a caller that
+        # still misses under the key's lock compiles.
+        ident = cas.module_identity(self.src)
+        meta = {"module": ident, "compiler": compiler}
+        if self.cas_material is not None:
+            meta["material"] = self.cas_material
+        if target.freestanding:
+            meta["freestanding"] = target.key_flags
+        try:
+            # AGAST #2794: fetch, so a hit gc'd before the copy rebuilds.
+            store.fetch(self.cas_key, "o", build_fn, self.obj_path, identity=ident, meta=meta)
+        except cas.BuildFailed as e:
+            return e.args[0]
         return None
-    return link_files
+
+    def _emit(self, *, compiler: str, dependencies, source_roots, pkg_dir,
+              target: Target) -> tuple | None:
+        """Emit, verify and `clang -c` this module into obj_path.
+        None on success, else ("compile" | "obj" | "no-compiler", msg)."""
+        compile_cmd = module_compile_cmd(
+            compiler, self.src, self.ll_path, target, dependencies=dependencies,
+            source_roots=source_roots, pkg_dir=pkg_dir)
+        if compile_cmd is None:
+            return ("no-compiler", "")
+
+        env = ritz1_env(dependencies) if compiler.startswith("ritz1") else os.environ.copy()
+        result = bounded_run.step(compile_cmd, capture_output=True, text=True, env=env)
+        if result.returncode != 0:
+            return ("compile", result.stderr)
+        relay_compiler_warnings(result.stderr)
+
+        # AGAST #1308: verify before clang, and before the .ll is cached.
+        # Caching invalid IR would make the bug survive a rebuild and then
+        # reappear on a machine whose clang is stricter, which is exactly
+        # the failure mode this is here to kill.
+        ir_error = verify_ir(self.ll_path, self.src)
+        if ir_error is not None:
+            return ("compile", ir_error)
+
+        # AGAST #192: Pre-compile freshly emitted .ll to .o.  Without
+        # this, the link step pays for full IR lowering on every file
+        # (cached or not).  Caching the .o means subsequent rebuilds —
+        # even ones that re-invoke ritz1 — skip clang's slow path.
+        #
+        # AGAST #1731: there is deliberately no .bc / .ll fallback here.
+        # One used to swallow a failed (or capped) -O2 compile and link the
+        # .ll instead, which hid #1730 for a whole gate.
+        obj_error = compile_ll_to_obj(self.ll_path, self.obj_path, self.src, target.obj_flags)
+        if obj_error is not None:
+            return ("obj", obj_error)
+        return None
 
 
 def rld_link(mode: list[str], out: Path, inputs: list[Path]) -> bool:
