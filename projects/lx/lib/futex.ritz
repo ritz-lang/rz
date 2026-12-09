@@ -1,0 +1,114 @@
+# futex: which waiters sleep, wake, or move to another word.
+#
+# The guest reads the user word and applies the plan. Private and
+# clock-realtime bits are ignored: one guest has one address space.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+pub const FUTEX_WAIT: i64 = 0
+pub const FUTEX_WAKE: i64 = 1
+pub const FUTEX_REQUEUE: i64 = 3
+pub const FUTEX_CMP_REQUEUE: i64 = 4
+pub const FUTEX_WAIT_BITSET: i64 = 9
+pub const FUTEX_WAKE_BITSET: i64 = 10
+pub const FUTEX_CMD_MASK: i64 = 127
+pub const FUTEX_BITSET_ANY: u64 = 0xFFFFFFFF
+
+# The operation after the private and clock bits are stripped.
+pub enum FutexCmd
+    Wait
+    Wake
+    Requeue
+    CmpRequeue
+    WaitBitset
+    WakeBitset
+
+# The command is not one this guest performs.
+pub enum FutexReject
+    Unknown
+
+# One parked task. `live` is cleared when it is woken.
+pub struct Waiter
+    live: bool
+    task: i64
+    addr: u64
+    bits: u64
+
+# How many waiters a requeue woke and how many it moved.
+pub struct MoveCount
+    woken: i64
+    moved: i64
+
+# The command in `op`. Bits above the command are ignored.
+pub fn decode_futex(op: i64) -> Result<FutexCmd, FutexReject>
+    let cmd: i64 = op & FUTEX_CMD_MASK
+    if cmd == FUTEX_WAIT
+        return Ok(FutexCmd.Wait)
+    if cmd == FUTEX_WAKE
+        return Ok(FutexCmd.Wake)
+    if cmd == FUTEX_REQUEUE
+        return Ok(FutexCmd.Requeue)
+    if cmd == FUTEX_CMP_REQUEUE
+        return Ok(FutexCmd.CmpRequeue)
+    if cmd == FUTEX_WAIT_BITSET
+        return Ok(FutexCmd.WaitBitset)
+    if cmd == FUTEX_WAKE_BITSET
+        return Ok(FutexCmd.WakeBitset)
+    Err(FutexReject.Unknown)
+
+# True when the word still holds the value the waiter expects.
+pub fn word_matches(word: u32, expect: u32) -> bool
+    word == expect
+
+# Park `task` on `addr`. None when every row is already live.
+pub fn park_waiter(rows: [Waiter], task: i64, addr: u64, bits: u64) -> Option<i64>
+    var i: i64 = 0
+    while i < rows.len
+        var row: Waiter = rows[i]
+        if not row.live
+            row.live = true
+            row.task = task
+            row.addr = addr
+            row.bits = bits
+            rows[i] = row
+            return Some(i)
+        i += 1
+    None
+
+# Wake up to `limit` waiters on `addr`. With `use_bits`, a waiter wakes
+# only when its bitset overlaps `bits`. Woken task ids are written to
+# `out`. The count stops at `out.len`.
+pub fn plan_wake(rows: [Waiter], addr: u64, limit: i64, bits: u64, use_bits: bool, out: [i64]) -> i64
+    if limit <= 0
+        return 0
+    var woken: i64 = 0
+    var i: i64 = 0
+    while i < rows.len and woken < limit and woken < out.len
+        var row: Waiter = rows[i]
+        if row.live and row.addr == addr
+            var hit: bool = true
+            if use_bits
+                hit = (row.bits & bits) != 0
+            if hit
+                row.live = false
+                rows[i] = row
+                out[woken] = row.task
+                woken += 1
+        i += 1
+    woken
+
+# Wake `wake_n` waiters on `from`, then point up to `move_n` more at `to`.
+# The woken task ids are written to `out`, as in plan_wake.
+pub fn plan_requeue(rows: [Waiter], from: u64, to: u64, wake_n: i64, move_n: i64, out: [i64]) -> MoveCount
+    let woken: i64 = plan_wake(rows, from, wake_n, 0, false, out)
+    var moved: i64 = 0
+    var i: i64 = 0
+    while i < rows.len and moved < move_n
+        var row: Waiter = rows[i]
+        if row.live and row.addr == from
+            row.addr = to
+            rows[i] = row
+            moved += 1
+        i += 1
+    MoveCount { woken: woken, moved: moved }

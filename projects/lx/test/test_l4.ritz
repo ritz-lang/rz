@@ -1,0 +1,253 @@
+# Thread clone, futex wake and requeue, and the hypercall ring.
+import lib.cloneask {
+    decode_clone, CLONE_CHILD_CLEARTID, CLONE_FILES, CLONE_PTHREAD, CLONE_SETTLS,
+    CLONE_THREAD, CLONE_VM, CloneReject,
+}
+import lib.futex {
+    decode_futex, park_waiter, plan_requeue, plan_wake, word_matches, FutexCmd,
+    FutexReject, MoveCount, Waiter, FUTEX_BITSET_ANY,
+}
+import lib.hyring {
+    ring_complete, ring_pending, ring_submit, ring_take_done, slot_load, slot_store,
+    HySlot, OP_READ, RING_SLOTS, SLOT_BYTES, STATE_DONE, STATE_EMPTY, STATE_SUBMITTED,
+}
+import lib.layout {
+    CPU_GPA, IDTR_GPA, PARK_GPA, PT_GPA, RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE,
+    TSS_BYTES, TSS_GPA, VCPU1_GPA,
+}
+import lib.proc { next_after, NextRun, RunKind }
+
+const WORD: u64 = 0x1000
+const OTHER: u64 = 0x2000
+
+fn reject_code(why: CloneReject) -> i64
+    match why
+        NotThread => 1
+        NoVm => 2
+        NoStack => 3
+
+fn cmd_code(cmd: FutexCmd) -> i64
+    match cmd
+        Wait => 0
+        Wake => 1
+        Requeue => 3
+        CmpRequeue => 4
+        WaitBitset => 9
+        WakeBitset => 10
+
+[[test]]
+fn test_decode_clone_accepts_the_pthread_mask() -> i32
+    match decode_clone(CLONE_PTHREAD, 0x8000, 0x100, 0x104, 0x200)
+        Ok(ask) =>
+            assert ask.stack == (0x8000 as u64), "child stack"
+            assert ask.parent_tid == (0x100 as u64), "parent tid word"
+            assert ask.child_tid == (0x104 as u64), "child tid word"
+            assert ask.tls == (0x200 as u64), "tls"
+            assert ask.settls, "CLONE_SETTLS"
+            assert ask.parent_settid, "CLONE_PARENT_SETTID"
+            assert ask.child_settid, "CLONE_CHILD_SETTID"
+            assert ask.child_cleartid, "CLONE_CHILD_CLEARTID"
+            assert ask.share_files, "CLONE_FILES"
+        Err(_) =>
+            assert false, "pthread clone is a thread"
+    let masked: u64 = CLONE_PTHREAD & (CLONE_VM | CLONE_THREAD | CLONE_FILES | CLONE_SETTLS | CLONE_CHILD_CLEARTID)
+    assert masked == (CLONE_VM | CLONE_THREAD | CLONE_FILES | CLONE_SETTLS | CLONE_CHILD_CLEARTID), "mask keeps the thread bits"
+    0
+
+[[test]]
+fn test_decode_clone_rejects_a_process_and_a_missing_stack() -> i32
+    match decode_clone(CLONE_VM, 0x1000, 0, 0, 0)
+        Ok(_) =>
+            assert false, "without CLONE_THREAD it is not a thread"
+        Err(why) =>
+            assert reject_code(why) == 1, "not a thread"
+    match decode_clone(CLONE_THREAD, 0x1000, 0, 0, 0)
+        Ok(_) =>
+            assert false, "a thread shares the address space"
+        Err(why) =>
+            assert reject_code(why) == 2, "no CLONE_VM"
+    match decode_clone(CLONE_THREAD | CLONE_VM, 0, 0, 0, 0)
+        Ok(_) =>
+            assert false, "a thread needs a stack"
+        Err(why) =>
+            assert reject_code(why) == 3, "no stack"
+    0
+
+[[test]]
+fn test_futex_wait_parks_only_when_the_word_matches() -> i32
+    match decode_futex(128)
+        Ok(cmd) =>
+            assert cmd_code(cmd) == 0, "private wait is wait"
+        Err(_) =>
+            assert false, "private wait decodes"
+    match decode_futex(2)
+        Ok(_) =>
+            assert false, "wake-op is not implemented"
+        Err(why) =>
+            match why
+                FutexReject.Unknown => pass
+    assert word_matches(1, 1), "same word"
+    assert not word_matches(1, 2), "different word"
+    var rows: [2]Waiter = [Waiter {}, Waiter {}]
+    match park_waiter(@rows, 3, WORD, FUTEX_BITSET_ANY)
+        Some(at) =>
+            assert at == 0, "first free row"
+            assert rows[0].live, "parked"
+            assert rows[0].task == 3, "task"
+        None =>
+            assert false, "an empty table can park"
+    0
+
+[[test]]
+fn test_futex_wake_wakes_one_and_leaves_the_rest() -> i32
+    var rows: [3]Waiter = [Waiter {}, Waiter {}, Waiter {}]
+    match park_waiter(@rows, 1, WORD, FUTEX_BITSET_ANY)
+        Some(_) => pass
+        None =>
+            assert false, "first parks"
+    match park_waiter(@rows, 2, WORD, FUTEX_BITSET_ANY)
+        Some(_) => pass
+        None =>
+            assert false, "second parks"
+    match park_waiter(@rows, 4, OTHER, FUTEX_BITSET_ANY)
+        Some(_) => pass
+        None =>
+            assert false, "other address parks"
+    var ids: [3]i64
+    let n: i64 = plan_wake(@rows, WORD, 1, 0, false, @ids)
+    assert n == 1, "one woken"
+    assert ids[0] == 1, "the first waiter"
+    assert not rows[0].live, "first is free"
+    assert rows[1].live, "second still waits"
+    assert rows[2].live, "other address stays"
+    0
+
+[[test]]
+fn test_futex_requeue_moves_the_surplus() -> i32
+    var rows: [3]Waiter = [Waiter {}, Waiter {}, Waiter {}]
+    match park_waiter(@rows, 1, WORD, FUTEX_BITSET_ANY)
+        Some(_) => pass
+        None =>
+            assert false, "first parks"
+    match park_waiter(@rows, 2, WORD, FUTEX_BITSET_ANY)
+        Some(_) => pass
+        None =>
+            assert false, "second parks"
+    match park_waiter(@rows, 3, WORD, FUTEX_BITSET_ANY)
+        Some(_) => pass
+        None =>
+            assert false, "third parks"
+    var ids: [3]i64
+    let moved: MoveCount = plan_requeue(@rows, WORD, OTHER, 1, 1, @ids)
+    assert moved.woken == 1, "one woken"
+    assert moved.moved == 1, "one moved"
+    assert ids[0] == 1, "woken task"
+    assert not rows[0].live, "woken row"
+    assert rows[1].live, "moved row still waits"
+    assert rows[1].addr == OTHER, "moved address"
+    assert rows[2].addr == WORD, "the rest stays"
+    0
+
+[[test]]
+fn test_futex_bitset_skips_other_bits() -> i32
+    match decode_futex(10)
+        Ok(cmd) =>
+            assert cmd_code(cmd) == 10, "wake bitset"
+        Err(_) =>
+            assert false, "wake bitset decodes"
+    var rows: [2]Waiter = [Waiter {}, Waiter {}]
+    match park_waiter(@rows, 1, WORD, 1)
+        Some(_) => pass
+        None =>
+            assert false, "bit 0 parks"
+    match park_waiter(@rows, 2, WORD, 2)
+        Some(_) => pass
+        None =>
+            assert false, "bit 1 parks"
+    var ids: [2]i64
+    let n: i64 = plan_wake(@rows, WORD, 2, 2, true, @ids)
+    assert n == 1, "only the overlapping bit"
+    assert ids[0] == 2, "bit 1's task"
+    assert rows[0].live, "bit 0 still waits"
+    assert not rows[1].live, "bit 1 woken"
+    0
+
+[[test]]
+fn test_ring_submit_complete_and_take() -> i32
+    var ring: [224]u8 = [0; 224]
+    assert not ring_pending(@ring, RING_SLOTS), "empty ring"
+    match ring_submit(@ring, RING_SLOTS, OP_READ, 4, 0x4000, 8, 1)
+        Some(at) =>
+            assert at == 0, "first slot"
+        None =>
+            assert false, "empty ring accepts a read"
+    assert ring_pending(@ring, RING_SLOTS), "submitted"
+    assert ring_complete(@ring, 0, -11), "complete the read"
+    assert not ring_pending(@ring, RING_SLOTS), "no longer submitted"
+    match ring_take_done(@ring, RING_SLOTS)
+        Some(slot) =>
+            assert slot.op == OP_READ, "read"
+            assert slot.fd == (4 as u64), "fd"
+            assert slot.gpa == (0x4000 as u64), "guest address"
+            assert slot.len == (8 as u64), "length"
+            assert slot.task == (1 as u64), "task"
+            assert slot.result == -11, "errno comes back"
+            assert slot.state == STATE_DONE, "done when taken"
+        None =>
+            assert false, "a completed slot is taken"
+    assert not ring_pending(@ring, RING_SLOTS), "taken slot is empty"
+    match ring_take_done(@ring, RING_SLOTS)
+        Some(_) =>
+            assert false, "nothing else is done"
+        None => pass
+    var one: [56]u8 = [0; 56]
+    let stored: bool = slot_store(@one, HySlot { state: STATE_SUBMITTED, op: OP_READ, fd: 1, gpa: 2, len: 3, task: 4, result: 0 })
+    assert stored, "a slot fits"
+    match slot_load(@one)
+        Some(back) =>
+            assert back.state == STATE_SUBMITTED, "state round trip"
+            assert back.len == (3 as u64), "len round trip"
+        None =>
+            assert false, "a stored slot loads"
+    assert STATE_EMPTY == (0 as u64), "empty is zero"
+    0
+
+[[test]]
+fn test_next_after_yields_to_the_other_ready_task() -> i32
+    var kinds: [3]RunKind
+    kinds[0] = RunKind.Ready
+    kinds[1] = RunKind.Ready
+    kinds[2] = RunKind.Waiting
+    match next_after(@kinds, 0)
+        NextRun.Other(n) =>
+            assert n == 1, "the other ready task"
+        NextRun.Same | NextRun.Idle =>
+            assert false, "yield leaves the current task"
+    match next_after(@kinds, 1)
+        NextRun.Other(n) =>
+            assert n == 0, "yield wraps to the earlier task"
+        NextRun.Same | NextRun.Idle =>
+            assert false, "another task is ready"
+    kinds[0] = RunKind.Waiting
+    match next_after(@kinds, 1)
+        NextRun.Same => pass
+        NextRun.Other(_) =>
+            assert false, "the only ready task stays"
+        NextRun.Idle =>
+            assert false, "the only ready task stays"
+    0
+
+[[test]]
+fn test_control_block_sits_after_the_idtr() -> i32
+    assert CPU_GPA > IDTR_GPA + (10 as u64), "cpu word follows the idtr"
+    assert CPU_GPA >= TSS_GPA + TSS_BYTES, "cpu word follows the tss"
+    assert RESUME_GPA == CPU_GPA + (8 as u64), "resume follows cpu"
+    assert PARK_GPA == RESUME_GPA + (8 as u64), "park follows resume"
+    assert VCPU1_GPA == PARK_GPA + (8 as u64), "vcpu flag follows park"
+    assert RING_GPA == VCPU1_GPA + (8 as u64), "ring follows the flag"
+    assert RING_STRIDE == (SLOT_BYTES as u64), "slot stride"
+    assert RING_COUNT == RING_SLOTS, "slot count"
+    let ring_end: u64 = RING_GPA + RING_STRIDE * (RING_COUNT as u64)
+    assert ring_end <= TSS_GPA + (4096 as u64), "ring stays in the tss page"
+    assert ring_end <= PT_GPA, "ring stays below the page tables"
+    0

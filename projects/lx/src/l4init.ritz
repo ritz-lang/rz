@@ -1,0 +1,132 @@
+# l4init: a static musl pthread program on a pty, with a pipe for stdin.
+#
+# The guest's stdout is the pty. Its stdin is a pipe, so a blocked read
+# does not go through the terminal. The payload is written only after the
+# other thread has printed, which is while that read is still blocked.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.fd { Fd, Pipe, fd_borrow, pipe }
+import ritzlib.result
+import ritzlib.span { Span, span_from_ptr, span_from_strview }
+import ritzlib.strview { StrView }
+import ritzlib.sys { TtyAttrs, sys_tty_setattr }
+import ritzlib.term { Pty, pty_open }
+import ritzlib.timedread { wait_readable }
+
+const SEEN_CAP: i64 = 8192
+
+var g_seen: [8192]u8
+var g_seen_len: i64 = 0
+
+fn fail(what: StrView) -> i32
+    eprint("l4: {what}\n")
+    1
+
+fn emit(bytes: Span<u8>)
+    if bytes.len <= 0
+        return
+    let err: Fd = fd_borrow(2)
+    match err.write_all(bytes)
+        Ok(_) => pass
+        Err(_) => pass
+
+fn collect(fd: @Fd)
+    var buf: [256]u8
+    match fd.read(span_from_ptr<u8>(@buf[0], 256))
+        Ok(n) =>
+            if n > 0
+                emit(span_from_ptr<u8>(@buf[0], n))
+            var i: i64 = 0
+            while i < n and g_seen_len < SEEN_CAP
+                g_seen[g_seen_len] = buf[i]
+                g_seen_len += 1
+                i += 1
+        Err(_) => pass
+
+fn count(needle: StrView) -> i64
+    var found: i64 = 0
+    var i: i64 = 0
+    while i + needle.len <= g_seen_len
+        var j: i64 = 0
+        var same: bool = true
+        while j < needle.len
+            if g_seen[i + j] != needle.get(j)
+                same = false
+            j += 1
+        if same
+            found += 1
+            i += needle.len
+        else
+            i += 1
+    found
+
+fn wait_for(fd: @Fd, needle: StrView, want: i64, limit: i64) -> bool
+    var tries: i64 = 0
+    while tries < limit and count(needle) < want
+        match wait_readable(fd.raw(), 20)
+            Ok(ready) =>
+                if ready
+                    collect(fd)
+            Err(_) => pass
+        tries += 1
+    count(needle) >= want
+
+# The guest owns the line discipline. The host pty stays a raw byte pipe.
+fn host_raw(pty: @Pty) -> bool
+    var attrs: TtyAttrs = TtyAttrs { flags: 0, overruns: 0 }
+    let slave: @Fd = pty.slave_fd()
+    sys_tty_setattr(slave.raw(), @attrs) == 0
+
+fn drive() -> i32
+    var pty: Pty = match pty_open()
+        Ok(p) => p
+        Err(_) => return fail("pty")
+    if not host_raw(@pty)
+        return fail("raw")
+    var ends: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) => return fail("pipe")
+    var argv: [2]StrView
+    argv[0] = "/bin/lx"
+    argv[1] = "/bin/l4test"
+    var cmd: Command = command("/bin/lx", span_from_ptr<StrView>(@argv[0] as *StrView, 2))
+    cmd.stdin_from(@ends.read)
+    cmd.stdout_to(pty.slave_fd())
+    cmd.stderr_to(pty.slave_fd())
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(_) => return fail("spawn")
+    match ends.read.close()
+        Ok(_) => pass
+        Err(_) => return fail("pipe")
+    match pty.close_slave()
+        Ok(_) => pass
+        Err(_) => return fail("slave")
+    let master: @Fd = pty.master_fd()
+    if not wait_for(master, "l4: sync ok\n", 1, 3000)
+        return fail("sync")
+    if not wait_for(master, "l4: futex 1000 ", 1, 6000)
+        return fail("futex")
+    if not wait_for(master, "l4: other\n", 1, 3000)
+        return fail("other")
+    var raw: [4]u8
+    raw[0] = 'a'
+    raw[1] = 'b'
+    raw[2] = 'c'
+    raw[3] = 'd'
+    match ends.write.write_all(span_from_ptr<u8>(@raw[0], 4))
+        Ok(_) => pass
+        Err(_) => return fail("payload")
+    if not wait_for(master, "l4: got abcd", 1, 3000)
+        return fail("read")
+    match child.wait()
+        Ok(code) =>
+            if code != 0
+                return fail("status")
+        Err(_) => return fail("wait")
+    eprint("l4: done\n")
+    0
+
+pub fn main(args: Span<StrView>) -> i32
+    let _args: Span<StrView> = args
+    drive()
