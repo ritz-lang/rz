@@ -256,12 +256,30 @@ def prepare_build_root(fixture_dir: Path, root: Path, repo: Path) -> None:
             src = repo / line
             if not src.is_dir():
                 raise UsageError(f"{listing}: no package directory {src}")
-            for dirpath, dirnames, filenames in os.walk(src):
-                dirnames[:] = [d for d in dirnames if d != "build"]
-                dest_dir = root / Path(dirpath).relative_to(repo)
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                for name in filenames:
-                    shutil.copy2(Path(dirpath) / name, dest_dir / name)
+            for rel in package_sources(repo, line):
+                dest = root / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(repo / rel, dest, follow_symlinks=False)
+
+
+def package_sources(repo: Path, package: str) -> list[str]:
+    """The repo-relative paths of the files git would track under `package`.
+
+    That is committed files plus untracked ones that are not ignored, so an
+    uncommitted new source is included. Build outputs are ignored files, so a
+    build that another test runs in the checkout at the same time (the
+    package's `build/` tree, its top-level binary link) never reaches the
+    copy. If it did, side A and side B could get different trees.
+    """
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(repo), "ls-files", "-z", "--cached", "--others",
+             "--exclude-standard", "--", package],
+            check=True, capture_output=True).stdout
+    except (OSError, subprocess.CalledProcessError) as e:
+        raise UsageError(f"cannot list the sources of {package}: {e}") from e
+    return [p for p in out.decode().split("\0")
+            if p and os.path.lexists(repo / p)]
 
 
 def copy_fixture(fixture_dir: Path, base: Path) -> Path:
