@@ -1,0 +1,220 @@
+# `/etc/passwd` and `/etc/group` for the session.
+#
+# An authd accounts file contributes one line per account, with that
+# account's id as the uid and the gid. Anything else is the fixed session
+# user, uid 1000. root is always there.
+
+import ritzlib.strview { StrView }
+
+const SHELL: StrView = "/bin/sh"
+const HEADER: StrView = "authd-accounts 1\n"
+
+fn plant(out: [u8], at: i64, text: StrView) -> i64
+    if at < 0 or text.len > out.len - at
+        return -1
+    var i: i64 = 0
+    while i < text.len
+        out[at + i] = text.get(i)
+        i += 1
+    at + text.len
+
+fn plant_bytes(out: [u8], at: i64, bytes: [u8], n: i64) -> i64
+    if at < 0 or n < 0 or n > bytes.len or n > out.len - at
+        return -1
+    var i: i64 = 0
+    while i < n
+        out[at + i] = bytes[i]
+        i += 1
+    at + n
+
+fn put_dec(buf: [u8], n: i64) -> i64
+    if n < 0
+        return -1
+    if n == 0
+        buf[0] = 0x30 as u8
+        return 1
+    var tmp: [16]u8 = [0; 16]
+    var v: i64 = n
+    var nd: i64 = 0
+    while v != 0 and nd < tmp.len
+        tmp[nd] = ((v % 10) + 48) as u8
+        nd += 1
+        v = v / 10
+    var i: i64 = 0
+    while i < nd
+        buf[i] = tmp[nd - 1 - i]
+        i += 1
+    nd
+
+fn line_end(text: StrView, at: i64) -> i64
+    var i: i64 = at
+    while i < text.len and text.get(i) != (0x0A as u8)
+        i += 1
+    i
+
+fn nth_field(line: StrView, n: i64) -> StrView
+    var rest: StrView = line
+    var i: i64 = 0
+    while i < n
+        match rest.split_once(0x09 as u8)
+            Some(pair) => rest = pair.after
+            None => return ""
+        i += 1
+    match rest.split_once(0x09 as u8)
+        Some(pair) => pair.before
+        None => rest
+
+fn bad_text(text: StrView) -> bool
+    var i: i64 = 0
+    while i < text.len
+        let b: u8 = text.get(i)
+        if b == (0x3A as u8) or b == (0x0A as u8) or b < (0x20 as u8)
+            return true
+        i += 1
+    false
+
+fn account_line(out: [u8], at: i64, name: StrView, id: i64, display: StrView, home: StrView) -> i64
+    var cursor: i64 = plant(out, at, name)
+    if cursor < 0
+        return -1
+    cursor = plant(out, cursor, ":x:")
+    if cursor < 0
+        return -1
+    var num: [16]u8 = [0; 16]
+    let nd: i64 = put_dec(@num, id)
+    if nd < 0
+        return -1
+    cursor = plant_bytes(out, cursor, @num, nd)
+    if cursor < 0
+        return -1
+    cursor = plant(out, cursor, ":")
+    if cursor < 0
+        return -1
+    cursor = plant_bytes(out, cursor, @num, nd)
+    if cursor < 0
+        return -1
+    cursor = plant(out, cursor, ":")
+    if cursor < 0
+        return -1
+    cursor = plant(out, cursor, display)
+    if cursor < 0
+        return -1
+    cursor = plant(out, cursor, ":")
+    if cursor < 0
+        return -1
+    cursor = plant(out, cursor, home)
+    if cursor < 0
+        return -1
+    cursor = plant(out, cursor, ":")
+    if cursor < 0
+        return -1
+    plant(out, cursor, SHELL)
+
+fn group_line(out: [u8], at: i64, name: StrView, id: i64) -> i64
+    var cursor: i64 = plant(out, at, name)
+    if cursor < 0
+        return -1
+    cursor = plant(out, cursor, ":x:")
+    if cursor < 0
+        return -1
+    var num: [16]u8 = [0; 16]
+    let nd: i64 = put_dec(@num, id)
+    if nd < 0
+        return -1
+    cursor = plant_bytes(out, cursor, @num, nd)
+    if cursor < 0
+        return -1
+    plant(out, cursor, ":\n")
+
+fn skip_header(text: StrView) -> i64
+    let first: i64 = line_end(text, 0)
+    if first >= text.len
+        return -1
+    let second: i64 = line_end(text, first + 1)
+    if second >= text.len
+        return text.len
+    second + 1
+
+# Passwd bytes from an authd accounts file. A file that does not start
+# with the accounts header is the fixed session user. -1 when `out` is
+# too short.
+pub fn write_passwd(store: StrView, out: [u8]) -> i64
+    var at: i64 = account_line(out, 0, "root", 0, "root", "/root")
+    if at < 0
+        return -1
+    at = plant(out, at, "\n")
+    if at < 0
+        return -1
+    if not store.starts_with(HEADER)
+        let fixed: i64 = account_line(out, at, "user", 1000, "user", "/home/user")
+        if fixed < 0
+            return -1
+        return plant(out, fixed, "\n")
+    var pos: i64 = skip_header(store)
+    if pos < 0
+        return -1
+    var accounts: i64 = 0
+    while pos < store.len
+        let end: i64 = line_end(store, pos)
+        let line: StrView = store.slice(pos, end)
+        pos = end + 1
+        if line.len == 0
+            continue
+        let name: StrView = nth_field(line, 0)
+        let id_text: StrView = nth_field(line, 1)
+        let home: StrView = nth_field(line, 2)
+        let display: StrView = nth_field(line, 5)
+        if name.len == 0 or bad_text(name) or bad_text(home) or bad_text(display)
+            continue
+        let id: i64 = match id_text.parse_i64()
+            Some(n) => n
+            None => continue
+        if id < 1000
+            continue
+        let wrote: i64 = account_line(out, at, name, id, display, home)
+        if wrote < 0
+            return -1
+        at = plant(out, wrote, "\n")
+        if at < 0
+            return -1
+        accounts += 1
+    if accounts == 0
+        let fixed: i64 = account_line(out, at, "user", 1000, "user", "/home/user")
+        if fixed < 0
+            return -1
+        return plant(out, fixed, "\n")
+    at
+
+# Group bytes for the same accounts. -1 when `out` is too short.
+pub fn write_group(store: StrView, out: [u8]) -> i64
+    var at: i64 = group_line(out, 0, "root", 0)
+    if at < 0
+        return -1
+    if not store.starts_with(HEADER)
+        return group_line(out, at, "user", 1000)
+    var pos: i64 = skip_header(store)
+    if pos < 0
+        return -1
+    var accounts: i64 = 0
+    while pos < store.len
+        let end: i64 = line_end(store, pos)
+        let line: StrView = store.slice(pos, end)
+        pos = end + 1
+        if line.len == 0
+            continue
+        let name: StrView = nth_field(line, 0)
+        let id_text: StrView = nth_field(line, 1)
+        if name.len == 0 or bad_text(name)
+            continue
+        let id: i64 = match id_text.parse_i64()
+            Some(n) => n
+            None => continue
+        if id < 1000
+            continue
+        at = group_line(out, at, name, id)
+        if at < 0
+            return -1
+        accounts += 1
+    if accounts == 0
+        return group_line(out, at, "user", 1000)
+    at

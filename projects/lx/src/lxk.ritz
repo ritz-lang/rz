@@ -10,27 +10,33 @@ import ritzlib.harland.abi { FileKind }
 import ritzlib.harland.stat { Stat }
 import ritzlib.option { Option }
 import ritzlib.span { Span, span_from_ptr }
-import ritzlib.strview { StrView }
+import ritzlib.strview { StrView, strview_from_bytes }
 
 import lib.args { read_arg, read_arg_count }
-import lib.fd { ClosePlan, FdKind, FdTable }
+import lib.fd { ClosePlan, DupResult, FdFail, FdKind, FdTable }
 import lib.layout {
     ANON_LO, ARCH_GET_FS, ARCH_SET_FS, ARG_BYTES, ARG_GPA, AT_EMPTY_PATH,
-    AT_FDCWD, EBADF, EFAULT, EINVAL, EISDIR, ELF_FILE_MAX, EMFILE,
-    ENAMETOOLONG, ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTDIR, ENOTTY, EXIT_GPA,
-    EXIT_MAGIC, F_GETFD, F_GETFL, F_SETFD, LINUX_ARCH_PRCTL, LINUX_BRK,
-    LINUX_CLOSE, LINUX_EXIT, LINUX_EXIT_GROUP, LINUX_FCNTL, LINUX_FSTAT,
-    LINUX_GETDENTS, LINUX_GETEGID, LINUX_GETEUID, LINUX_GETGID, LINUX_GETPID,
-    LINUX_GETPPID, LINUX_GETUID, LINUX_IOCTL, LINUX_LSTAT, LINUX_MMAP,
-    LINUX_MPROTECT, LINUX_MUNMAP, LINUX_NEWFSTATAT, LINUX_OPEN, LINUX_OPENAT,
-    LINUX_READ, LINUX_RT_SIGACTION, LINUX_RT_SIGPROCMASK, LINUX_SET_TID,
-    LINUX_STAT, LINUX_UNAME, LINUX_WRITE, LINUX_WRITEV, LOG_GPA, MAIL_GPA,
+    AT_FDCWD, COW_GPA, COW_PAGES, EAGAIN, EBADF, ECHILD, EFAULT, EPERM,
+    EPIPE, EINVAL, EISDIR, ELF_FILE_GPA, ELF_FILE_MAX, EMFILE, ENAMETOOLONG,
+    ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTDIR, ENOTTY, ESRCH, EXIT_GPA, EXIT_MAGIC,
+    F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, FD_CLOEXEC, IDT_GPA,
+    IDTR_GPA, KSTACK_RSP, LINUX_ARCH_PRCTL, LINUX_BRK, LINUX_CLOSE, LINUX_DUP,
+    LINUX_DUP2, LINUX_EXECVE, LINUX_EXIT, LINUX_EXIT_GROUP, LINUX_FCNTL,
+    LINUX_FORK, LINUX_FSTAT, LINUX_GETDENTS, LINUX_GETEGID, LINUX_GETEUID,
+    LINUX_GETGID, LINUX_GETPGID, LINUX_GETPGRP, LINUX_GETPID, LINUX_GETPPID,
+    LINUX_GETUID, LINUX_IOCTL, LINUX_KILL, LINUX_LSTAT, LINUX_MMAP,
+    LINUX_MPROTECT, LINUX_MUNMAP, LINUX_NANOSLEEP, LINUX_NEWFSTATAT, LINUX_OPEN,
+    LINUX_OPENAT, LINUX_PIPE, LINUX_PIPE2, LINUX_READ, LINUX_RT_SIGACTION,
+    LINUX_RT_SIGPROCMASK, LINUX_SET_TID, LINUX_SETPGID, LINUX_SETSID, LINUX_STAT,
+    LINUX_UNAME, LINUX_WAIT4, LINUX_WRITE, LINUX_WRITEV, LOG_GPA, MAIL_GPA,
     MAIL_LEN, MAP_ANONYMOUS, MAP_FIXED, MSR_FS_BASE, MSR_LSTAR, MSR_SFMASK,
     MSR_STAR, NATIVE_CLOSE, NATIVE_EXIT, NATIVE_FSTAT, NATIVE_GETDENTS,
-    NATIVE_OPEN, NATIVE_READ, NATIVE_STAT, NATIVE_WRITE, PAGE, PT_GPA,
-    PT_PAGES, SAVE_GPA, SAVE_NR, SAVE_R10, SAVE_R8, SAVE_R9, SAVE_RDI,
-    SAVE_RDX, SAVE_RSI, SFMASK, STACK_HI, STACK_LO, STAR, TIOCGWINSZ, U64_MAX,
-    USER_HI, USER_LO,
+    NATIVE_OPEN, NATIVE_POLL, NATIVE_READ, NATIVE_STAT, NATIVE_WRITE, O_CLOEXEC,
+    PAGE, PF_CR2_GPA, PF_ERR_GPA, PT_ARENA, PT_ARENA_PAGES, PT_GPA, PT_PAGES,
+    SAVE_GPA, SAVE_NR, SAVE_R10, SAVE_R11, SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX,
+    SAVE_RDI, SAVE_RDX, SAVE_RSI, SAVE_RSP, SESSION_UID, SFMASK, STACK_HI,
+    STACK_LO, STAR, TCGETS, TCSETS, TIOCGPGRP, TIOCSPGRP, TIOCGWINSZ, TSS_GPA,
+    U64_MAX, USER_HI, USER_LO, USER_RFLAGS, USER_SAVE, WNOHANG,
 }
 import lib.linux {
     LINUX_STAT_BYTES, PROC_ROOT, PROC_SELF, UNAME_BYTES, ProcHit, StatClass,
@@ -41,10 +47,64 @@ import lib.load { plan_image, Image }
 import lib.pt { tables_at, Tables }
 import lib.space { AnonPlace, anon_bytes, AnonSpace, GuestBreak }
 import lib.stack { write_linux_argv, write_linux_stack }
+import lib.pipebuf { PipeBuf, Xfer, PIPE_READ, PIPE_WRITE }
+import lib.cow { fault_plan, pte_private, pte_share, ref_index, FaultPlan, PTE_LEAF }
+import lib.proc {
+    next_run, pick_wait, sig_fate, status_exited, status_signaled, NextRun,
+    RunKind, SigFate, WaitPick, WaitRow,
+}
+import lib.ttyline { line_event, LFLAG_ECHO, LFLAG_ICANON, LineEvent }
+import lib.ident { write_group, write_passwd }
 import lib.stub { mail_read }
 
 extern var __bss_start: u8
 extern var __bss_end: u8
+
+# The user registers a syscall or a fork child resumes with.
+struct TaskRegs
+    rax: u64
+    rcx: u64
+    r11: u64
+    rsp: u64
+    rdi: u64
+    rsi: u64
+    rdx: u64
+    r10: u64
+    r8: u64
+    r9: u64
+    rbx: u64
+    rbp: u64
+    r12: u64
+    r13: u64
+    r14: u64
+    r15: u64
+
+# One guest. The page tables and the register file live with it. The
+# running task's file table is also in g_fds, and a switch copies it back.
+struct Task
+    kind: RunKind
+    pid: i64
+    ppid: i64
+    pgid: i64
+    sid: i64
+    status: i64
+    retry: bool
+    stopped: bool
+    sleep_left: i64
+    cr3: u64
+    fs_base: u64
+    fds: FdTable
+    brk: GuestBreak
+    anon: AnonSpace
+    regs: TaskRegs
+    handler: [32]u64
+    mask: u64
+
+# The leaf word of one user address: the table that holds it, and the word.
+struct LeafRef
+    table: u64
+    slot: i64
+    raw: u64
 
 var g_tables: Tables
 var g_handler: u64
@@ -54,8 +114,51 @@ var g_anon: AnonSpace
 var g_stat: Stat
 var g_path: [128]u8
 var g_argc: i64
+var g_pipes: [4]PipeBuf
+var g_elf_len: u64
+var g_cur: i64
+var g_next_pid: i64
+var g_yield: bool
+var g_sleep_ms: i64
+var g_fg: i64
+var g_arena_next: i64
+var g_refs: [4096]i64
+var g_cow_used: [256]u8
+var g_tasks: [4]Task
+var g_tty: [1024]u8
+var g_tty_head: i64
+var g_tty_len: i64
+var g_tty_eof: bool
+var g_termios: [64]u8
+var g_poll: [8]u8
+var g_inb: [1]u8
+var g_passwd: [1024]u8
+var g_group: [1024]u8
+var g_passwd_len: i64
+var g_group_len: i64
 
 const FD_SLOTS: u64 = 16
+const PIPE_SLOTS: i64 = 4
+const TASK_CAP: i64 = 4
+const SIG_CAP: i64 = 32
+const TTY_CAP: i64 = 1024
+const TERM_BYTES: i64 = 60
+const PTE_P: u64 = 1
+const PTE_U: u64 = 4
+const PTE_ADDR: u64 = 0x000FFFFFFFFFF000
+const TABLE_FLAGS: u64 = 0x27
+const LEAF_SUP: u64 = 0x63
+const POLLIN_BIT: u8 = 1
+const SLICE_MS: i64 = 50
+const NS_PER_MS: i64 = 1000000
+const SIGKILL_NUM: i64 = 9
+const SIGPIPE_NUM: i64 = 13
+const SIGINT_NUM: i64 = 2
+const SIGTTIN_NUM: i64 = 21
+const ARG_N: i64 = 8
+const ARG_EACH: i64 = 128
+const IDENT_PASSWD: i64 = 16
+const IDENT_GROUP: i64 = 17
 const IOV_CAP: u64 = 16
 const SIGSET_BYTES: u64 = 8
 const OLD_ACTION: i64 = 32
@@ -194,7 +297,7 @@ fn copy_from_user(va: u64, dest: [u8], n: i64) -> i64
         let chunk: u64 = cap_len(va_now, left)
         if chunk == 0 or chunk > left
             return EFAULT
-        match g_tables.translate_user(va_now, chunk)
+        match guest_translate(va_now, chunk)
             None => return EFAULT
             Some(gpa) =>
                 var i: u64 = 0
@@ -221,7 +324,9 @@ fn copy_to_user_at(va: u64, src: [u8], off: i64, n: i64) -> i64
         let chunk: u64 = cap_len(va_now, left)
         if chunk == 0 or chunk > left
             return EFAULT
-        match g_tables.translate_user(va_now, chunk)
+        if not break_cow(va_now)
+            return EFAULT
+        match guest_translate(va_now, chunk)
             None => return EFAULT
             Some(gpa) =>
                 var i: u64 = 0
@@ -244,7 +349,7 @@ fn copy_user_cstr(va: u64, dest: [u8]) -> i64
         let off: u64 = i as u64
         if off > U64_MAX - va
             return EFAULT
-        match g_tables.translate_user(va + off, 1)
+        match guest_translate(va + off, 1)
             None => return EFAULT
             Some(gpa) =>
                 let b: u8 = load_byte(gpa)
@@ -275,6 +380,10 @@ fn cap_len(va: u64, count: u64) -> u64
     n
 
 fn log_enosys(nr: u64) -> i64
+    # poll, getcwd and prctl are issued on every prompt. The shell lives
+    # without them, and logging each one buries the job-control text.
+    if nr == 7 or nr == 79 or nr == 157
+        return 0
     var tmp: [20]u8
     var n: u64 = nr
     var nd: i64 = 0
@@ -299,16 +408,105 @@ fn log_enosys(nr: u64) -> i64
     put_byte(LOG_GPA + (7 as u64) + (nd as u64), 10)
     hypercall(NATIVE_WRITE, 2, LOG_GPA as i64, 8 + nd, 0)
 
-fn linux_write(fd: u64, va: u64, count: u64) -> i64
-    let host: i64 = g_fds.host_of(fd_slot(fd))
-    if host < 0
+fn release_pipe(id: i64, end: i64)
+    if id < 0 or id >= PIPE_SLOTS
+        return
+    if end == PIPE_READ
+        g_pipes[id].add_reader(-1)
+    else if end == PIPE_WRITE
+        g_pipes[id].add_writer(-1)
+    if g_pipes[id].readers <= 0 and g_pipes[id].writers <= 0
+        g_pipes[id].live = false
+
+fn hold_pipe(id: i64, end: i64)
+    if id < 0 or id >= PIPE_SLOTS
+        return
+    if end == PIPE_READ
+        g_pipes[id].add_reader(1)
+    else if end == PIPE_WRITE
+        g_pipes[id].add_writer(1)
+
+fn apply_close(plan: ClosePlan) -> i64
+    match plan
+        ClosePlan.Local => 0
+        ClosePlan.Host(host) => hypercall(NATIVE_CLOSE, host, 0, 0, 0)
+        ClosePlan.Pipe(id, end) =>
+            release_pipe(id, end)
+            wake_retry()
+            0
+
+fn linux_write_pipe(slot: i64, va: u64, count: u64) -> i64
+    let id: i64 = g_fds.pipe_id(slot)
+    if g_fds.pipe_end(slot) != PIPE_WRITE or id < 0 or id >= PIPE_SLOTS
         return EBADF
     if count == 0
         return 0
     let n: u64 = cap_len(va, count)
-    match g_tables.translate_user(va, n)
-        Some(gpa) => hypercall(NATIVE_WRITE, host, gpa as i64, n as i64, 0)
+    match guest_translate(va, n)
         None => EFAULT
+        Some(gpa) =>
+            var tmp: [256]u8 = [0; 256]
+            var want: i64 = n as i64
+            if want > tmp.len
+                want = tmp.len
+            var i: i64 = 0
+            while i < want
+                tmp[i] = load_byte(gpa + (i as u64))
+                i += 1
+            let chunk: Span<u8> = span_from_ptr<u8>(@tmp[0] as *u8, want)
+            match g_pipes[id].write_from(chunk)
+                Xfer.Moved(wrote) =>
+                    wake_retry()
+                    wrote
+                Xfer.Block =>
+                    g_yield = true
+                    0
+                Xfer.End =>
+                    apply_sig(g_cur, SIGPIPE_NUM)
+                    EPIPE
+                Xfer.Bad => EBADF
+
+fn linux_read_pipe(slot: i64, va: u64, count: u64) -> i64
+    let id: i64 = g_fds.pipe_id(slot)
+    if g_fds.pipe_end(slot) != PIPE_READ or id < 0 or id >= PIPE_SLOTS
+        return EBADF
+    if count == 0
+        return 0
+    var tmp: [256]u8 = [0; 256]
+    var want: i64 = as_count(count)
+    if want > tmp.len
+        want = tmp.len
+    let chunk: Span<u8> = span_from_ptr<u8>(@tmp[0] as *u8, want)
+    match g_pipes[id].read_into(chunk)
+        Xfer.Moved(got) =>
+            if got < 0
+                return EFAULT
+            let copied: i64 = copy_to_user_at(va, @tmp, 0, got)
+            if copied < 0
+                return copied
+            wake_retry()
+            got
+        Xfer.Block =>
+            g_yield = true
+            0
+        Xfer.End => 0
+        Xfer.Bad => EBADF
+
+fn linux_write(fd: u64, va: u64, count: u64) -> i64
+    let slot: i64 = fd_slot(fd)
+    match g_fds.kind_of(slot)
+        FdKind.Empty | FdKind.ProcFile | FdKind.ProcDir => EBADF
+        FdKind.Pipe => linux_write_pipe(slot, va, count)
+        FdKind.Stdio | FdKind.Host =>
+            let host: i64 = g_fds.host_of(slot)
+            if host < 0
+                return EBADF
+            if count == 0
+                return 0
+            let n: u64 = cap_len(va, count)
+            match guest_translate(va, n)
+                Some(gpa) => hypercall(NATIVE_WRITE, host, gpa as i64, n as i64, 0)
+                None => EFAULT
 
 fn linux_read_host(fd: i64, va: u64, count: u64) -> i64
     let host: i64 = g_fds.host_of(fd)
@@ -317,11 +515,16 @@ fn linux_read_host(fd: i64, va: u64, count: u64) -> i64
     if count == 0
         return 0
     let n: u64 = cap_len(va, count)
-    match g_tables.translate_user(va, n)
+    match guest_translate(va, n)
         Some(gpa) => hypercall(NATIVE_READ, host, gpa as i64, n as i64, 0)
         None => EFAULT
 
 fn linux_read_proc(fd: i64, va: u64, count: u64) -> i64
+    let id: i64 = g_fds.proc_of(fd)
+    if id == IDENT_PASSWD
+        return read_stored(@g_passwd, g_passwd_len, fd, va, count)
+    if id == IDENT_GROUP
+        return read_stored(@g_group, g_group_len, fd, va, count)
     if count == 0
         return 0
     var raw: [128]u8 = [0; 128]
@@ -346,7 +549,13 @@ fn linux_read(fd: u64, va: u64, count: u64) -> i64
         FdKind.Empty => EBADF
         FdKind.ProcDir => EISDIR
         FdKind.ProcFile => linux_read_proc(slot, va, count)
-        FdKind.Stdio | FdKind.Host => linux_read_host(slot, va, count)
+        FdKind.Pipe => linux_read_pipe(slot, va, count)
+        FdKind.Stdio =>
+            if slot_is_tty(slot)
+                linux_read_tty(va, count)
+            else
+                linux_read_host(slot, va, count)
+        FdKind.Host => linux_read_host(slot, va, count)
 
 fn class_of(kind: FileKind) -> StatClass
     match kind
@@ -372,7 +581,11 @@ fn synth_stat(id: i64, statbuf: u64) -> i64
     let class: StatClass = if dir then StatClass.Dir else StatClass.File
     var body: [128]u8 = [0; 128]
     var size: u64 = 0
-    if not dir
+    if id == IDENT_PASSWD
+        size = g_passwd_len as u64
+    else if id == IDENT_GROUP
+        size = g_group_len as u64
+    else if not dir
         match proc_file(id, @body)
             Ok(n) => size = n as u64
             Err(_) => return EFAULT
@@ -398,6 +611,11 @@ fn fstat_fd(fd: u64, statbuf: u64) -> i64
     let slot: i64 = fd_slot(fd)
     match g_fds.kind_of(slot)
         FdKind.Empty => EBADF
+        FdKind.Pipe =>
+            var raw: [144]u8 = [0; 144]
+            if not write_linux_stat(@raw, StatClass.Fifo, 1, 0, 0, 0)
+                return EFAULT
+            copy_to_user_at(statbuf, @raw, 0, LINUX_STAT_BYTES)
         FdKind.ProcFile | FdKind.ProcDir => synth_stat(g_fds.proc_of(slot), statbuf)
         FdKind.Stdio | FdKind.Host => host_fstat(g_fds.host_of(slot), statbuf)
 
@@ -433,7 +651,7 @@ fn resolve_user(dirfd: u64, va: u64) -> i64
     let slot: i64 = fd_slot(dirfd)
     match g_fds.kind_of(slot)
         FdKind.Empty => EBADF
-        FdKind.ProcFile | FdKind.Stdio => ENOTDIR
+        FdKind.ProcFile | FdKind.Stdio | FdKind.Pipe => ENOTDIR
         FdKind.ProcDir | FdKind.Host =>
             var dirbuf: [128]u8 = [0; 128]
             let dn: i64 = match g_fds.copy_path(slot, @dirbuf)
@@ -469,6 +687,12 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
 fn open_copied(n: i64, flags: u64, mode: u64) -> i64
     if n <= 0
         return ENOENT
+    if path_is(n, "/etc/passwd")
+        return open_ident(true, n)
+    if path_is(n, "/etc/group")
+        return open_ident(false, n)
+    if path_is(n, "/dev/tty")
+        return ENOENT
     match proc_lookup(bytes_view(@g_path, n))
         ProcHit.Missing => ENOENT
         ProcHit.NotProc => host_open(n, flags, mode)
@@ -499,10 +723,7 @@ fn stat_at(dirfd: u64, va: u64, statbuf: u64, flags: u64) -> i64
 
 fn linux_close(fd: u64) -> i64
     match g_fds.close(fd_slot(fd))
-        Ok(plan) =>
-            match plan
-                ClosePlan.Local => 0
-                ClosePlan.Host(host) => hypercall(NATIVE_CLOSE, host, 0, 0, 0)
+        Ok(plan) => apply_close(plan)
         Err(_) => EBADF
 
 fn dents_proc(fd: i64, va: u64, count: u64) -> i64
@@ -545,7 +766,7 @@ fn dents_host(fd: i64, va: u64, count: u64) -> i64
     if count == 0
         return 0
     let n: u64 = cap_len(va, count)
-    match g_tables.translate_user(va, n)
+    match guest_translate(va, n)
         Some(gpa) => hypercall(NATIVE_GETDENTS, host, gpa as i64, n as i64, 0)
         None => EFAULT
 
@@ -553,7 +774,7 @@ fn linux_getdents(fd: u64, va: u64, count: u64) -> i64
     let slot: i64 = fd_slot(fd)
     match g_fds.kind_of(slot)
         FdKind.Empty => EBADF
-        FdKind.ProcFile | FdKind.Stdio => ENOTDIR
+        FdKind.ProcFile | FdKind.Stdio | FdKind.Pipe => ENOTDIR
         FdKind.ProcDir => dents_proc(slot, va, count)
         FdKind.Host => dents_host(slot, va, count)
 
@@ -561,11 +782,9 @@ fn linux_brk(request: u64) -> i64
     let old: u64 = g_break.current
     let new_brk: u64 = g_break.set(request)
     if new_brk > old
-        match g_tables.map_span(old, new_brk - old, true)
-            Ok(_) => pass
-            Err(_) =>
-                g_break.rewind(old)
-                return old as i64
+        if not map_user_range(old, new_brk - old)
+            g_break.rewind(old)
+            return old as i64
     new_brk as i64
 
 fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64
@@ -589,13 +808,13 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> 
             match spot
                 AnonPlace.Kept(got) => got as i64
                 AnonPlace.Fresh(got) =>
-                    match g_tables.map_span(got, bytes, true)
-                        Ok(_) => got as i64
-                        Err(_) =>
-                            match g_anon.release(got, bytes)
-                                Ok(_) => pass
-                                Err(_) => pass
-                            ENOMEM
+                    if map_user_range(got, bytes)
+                        got as i64
+                    else
+                        match g_anon.release(got, bytes)
+                            Ok(_) => pass
+                            Err(_) => pass
+                        ENOMEM
 
 fn linux_munmap(addr: u64, len: u64) -> i64
     match g_anon.release(addr, len)
@@ -622,20 +841,55 @@ fn linux_uname(va: u64) -> i64
         return EFAULT
     copy_to_user_at(va, @raw, 0, UNAME_BYTES)
 
-fn linux_ioctl(fd: u64, request: u64) -> i64
-    match g_fds.kind_of(fd_slot(fd))
+fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64
+    let slot: i64 = fd_slot(fd)
+    match g_fds.kind_of(slot)
         FdKind.Empty => EBADF
-        FdKind.ProcFile | FdKind.ProcDir | FdKind.Stdio | FdKind.Host =>
+        FdKind.Stdio =>
+            if slot_is_tty(slot)
+                return ioctl_tty(request, arg)
+            if request == TIOCGWINSZ
+                return ENOTTY
+            EINVAL
+        FdKind.ProcFile | FdKind.ProcDir | FdKind.Host | FdKind.Pipe =>
             if request == TIOCGWINSZ
                 return ENOTTY
             EINVAL
 
-fn linux_fcntl(fd: u64, cmd: u64) -> i64
-    match g_fds.kind_of(fd_slot(fd))
+fn fcntl_dup(slot: i64, min: u64, cloexec: bool) -> i64
+    if min > 9223372036854775807
+        return EINVAL
+    let id: i64 = g_fds.pipe_id(slot)
+    let end: i64 = g_fds.pipe_end(slot)
+    match g_fds.dup_from(slot, min as i64)
+        Ok(n) =>
+            g_fds.set_cloexec(n, cloexec)
+            if end >= 0
+                hold_pipe(id, end)
+            n
+        Err(fail) =>
+            match fail
+                FdFail.Full => EMFILE
+                FdFail.Bad | FdFail.Long => EBADF
+
+fn linux_fcntl(fd: u64, cmd: u64, arg: u64) -> i64
+    let slot: i64 = fd_slot(fd)
+    match g_fds.kind_of(slot)
         FdKind.Empty => EBADF
-        FdKind.ProcFile | FdKind.ProcDir | FdKind.Stdio | FdKind.Host =>
-            if cmd == F_GETFD or cmd == F_SETFD or cmd == F_GETFL
+        FdKind.ProcFile | FdKind.ProcDir | FdKind.Stdio | FdKind.Host | FdKind.Pipe =>
+            if cmd == F_GETFD
+                if g_fds.cloexec_of(slot)
+                    return FD_CLOEXEC as i64
                 return 0
+            if cmd == F_SETFD
+                g_fds.set_cloexec(slot, (arg & FD_CLOEXEC) != 0)
+                return 0
+            if cmd == F_GETFL
+                return 0
+            if cmd == F_DUPFD
+                return fcntl_dup(slot, arg, false)
+            if cmd == F_DUPFD_CLOEXEC
+                return fcntl_dup(slot, arg, true)
             EINVAL
 
 fn zero_user(va: u64, n: i64) -> i64
@@ -646,15 +900,58 @@ fn zero_user(va: u64, n: i64) -> i64
         return EINVAL
     copy_to_user_at(va, @raw, 0, n)
 
-fn linux_sigaction(old: u64, setsize: u64) -> i64
-    if setsize != SIGSET_BYTES
-        return EINVAL
-    zero_user(old, OLD_ACTION)
+fn put_u64_bytes(buf: [u8], v: u64)
+    var n: u64 = v
+    var i: i64 = 0
+    while i < 8
+        buf[i] = (n & 255) as u8
+        n = n >> 8
+        i += 1
 
-fn linux_sigmask(old: u64, setsize: u64) -> i64
+fn linux_sigaction(sig_u: u64, new_act: u64, old: u64, setsize: u64) -> i64
     if setsize != SIGSET_BYTES
         return EINVAL
-    zero_user(old, SIGSET_BYTES as i64)
+    let sig: i64 = sig_u as i64
+    if sig <= 0 or sig >= SIG_CAP or not task_ok(g_cur)
+        return EINVAL
+    if old != 0
+        let cleared: i64 = zero_user(old, OLD_ACTION)
+        if cleared < 0
+            return cleared
+    if new_act != 0
+        var ent: [8]u8 = [0; 8]
+        let got: i64 = copy_from_user(new_act, @ent, 8)
+        if got < 0
+            return got
+        g_tasks[g_cur].handler[sig] = u64_at(@ent, 0)
+    0
+
+fn linux_sigmask(how_u: u64, set_ptr: u64, old: u64, setsize: u64) -> i64
+    if setsize != SIGSET_BYTES or not task_ok(g_cur)
+        return EINVAL
+    if how_u > 2
+        return EINVAL
+    if old != 0
+        var prev: [8]u8 = [0; 8]
+        put_u64_bytes(@prev, g_tasks[g_cur].mask)
+        let copied: i64 = copy_to_user_at(old, @prev, 0, 8)
+        if copied < 0
+            return copied
+    if set_ptr != 0
+        var ent: [8]u8 = [0; 8]
+        let got: i64 = copy_from_user(set_ptr, @ent, 8)
+        if got < 0
+            return got
+        let bits: u64 = u64_at(@ent, 0)
+        if how_u == 0
+            g_tasks[g_cur].mask = g_tasks[g_cur].mask | bits
+        else if how_u == 1
+            g_tasks[g_cur].mask = g_tasks[g_cur].mask & (bits ^ U64_MAX)
+        else
+            g_tasks[g_cur].mask = bits
+    let kill_bit: u64 = (1 as u64) << 8
+    g_tasks[g_cur].mask = g_tasks[g_cur].mask & (kill_bit ^ U64_MAX)
+    0
 
 fn linux_writev(fd: u64, iov: u64, count: u64) -> i64
     var nvec: u64 = count
@@ -682,7 +979,26 @@ fn linux_writev(fd: u64, iov: u64, count: u64) -> i64
         i += 1
     total
 
+fn close_all()
+    var fd: i64 = 0
+    while fd < 16
+        match g_fds.kind_of(fd)
+            FdKind.Empty => pass
+            FdKind.Stdio | FdKind.Host | FdKind.ProcFile | FdKind.ProcDir | FdKind.Pipe =>
+                let closed: i64 = linux_close(fd as u64)
+                if closed < 0
+                    pass
+        fd += 1
+
 fn linux_exit(code: u64) -> i64
+    if other_live() and task_ok(g_cur)
+        close_all()
+        g_tasks[g_cur].status = status_exited((code as i64) & 255)
+        g_tasks[g_cur].kind = RunKind.Zombie
+        g_tasks[g_cur].retry = false
+        wake_parent(g_cur)
+        wake_retry()
+        return 0
     if g_argc == 0
         return hypercall(NATIVE_EXIT, code as i64, 0, 0, 0)
     store_u64(EXIT_GPA, EXIT_MAGIC)
@@ -691,17 +1007,1478 @@ fn linux_exit(code: u64) -> i64
 
 fn linux_arch(code: u64, addr: u64) -> i64
     if code == ARCH_SET_FS
+        if task_ok(g_cur)
+            g_tasks[g_cur].fs_base = addr
         wrmsr(MSR_FS_BASE, addr)
         return 0
     if code == ARCH_GET_FS
         let base: u64 = rdmsr(MSR_FS_BASE)
-        match g_tables.translate_user(addr, 8)
+        match guest_translate(addr, 8)
             Some(gpa) =>
                 store_u64(gpa, base)
                 0
             None => EFAULT
     else
         EINVAL
+
+fn alloc_pipe() -> i64
+    var i: i64 = 0
+    while i < PIPE_SLOTS
+        if not g_pipes[i].live
+            g_pipes[i] = PipeBuf.fresh()
+            return i
+        i += 1
+    -1
+
+fn put_i32(buf: [u8], at: i64, v: i64)
+    var n: i64 = v
+    var i: i64 = 0
+    while i < 4
+        buf[at + i] = (n & 255) as u8
+        n = n >> 8
+        i += 1
+
+fn linux_pipe(va: u64, flags: u64) -> i64
+    let id: i64 = alloc_pipe()
+    if id < 0
+        return EMFILE
+    match g_fds.install_pipe(id, PIPE_READ)
+        Err(_) =>
+            g_pipes[id].live = false
+            EMFILE
+        Ok(rd) =>
+            match g_fds.install_pipe(id, PIPE_WRITE)
+                Err(_) =>
+                    let _closed: i64 = linux_close(rd as u64)
+                    g_pipes[id].live = false
+                    EMFILE
+                Ok(wr) =>
+                    if (flags & O_CLOEXEC) != 0
+                        g_fds.set_cloexec(rd, true)
+                        g_fds.set_cloexec(wr, true)
+                    var raw: [8]u8 = [0; 8]
+                    put_i32(@raw, 0, rd)
+                    put_i32(@raw, 4, wr)
+                    let copied: i64 = copy_to_user_at(va, @raw, 0, 8)
+                    if copied < 0
+                        let _rd: i64 = linux_close(rd as u64)
+                        let _wr: i64 = linux_close(wr as u64)
+                        return copied
+                    0
+
+fn linux_dup(fd: u64) -> i64
+    let slot: i64 = fd_slot(fd)
+    let id: i64 = g_fds.pipe_id(slot)
+    let end: i64 = g_fds.pipe_end(slot)
+    match g_fds.dup(slot)
+        Err(_) => EBADF
+        Ok(n) =>
+            if end >= 0
+                hold_pipe(id, end)
+            n
+
+fn linux_dup2(from: u64, to: u64) -> i64
+    let src: i64 = fd_slot(from)
+    let dest: i64 = fd_slot(to)
+    let id: i64 = g_fds.pipe_id(src)
+    let end: i64 = g_fds.pipe_end(src)
+    match g_fds.dup2(src, dest)
+        Err(_) => EBADF
+        Ok(result) =>
+            match result
+                DupResult.Same => dest
+                DupResult.Replaced(plan) =>
+                    let closed: i64 = apply_close(plan)
+                    if closed < 0
+                        return closed
+                    if end >= 0
+                        hold_pipe(id, end)
+                    dest
+
+fn pte_load(table: u64, slot: i64) -> u64
+    if slot < 0 or slot >= 512
+        return 0
+    load_u64(table + (slot as u64) * 8)
+
+fn pte_store(table: u64, slot: i64, value: u64)
+    if slot < 0 or slot >= 512
+        return
+    store_u64(table + (slot as u64) * 8, value)
+
+fn va_slot(va: u64, shift: u64) -> i64
+    ((va >> shift) & 511) as i64
+
+fn read_cr3() -> u64
+    var cr3: u64 = 0
+    var p: *u64 = @cr3
+    asm x86_64:
+        movq %cr3, %rax
+        movq {p}, %rdx
+        movq %rax, (%rdx)
+    cr3
+
+fn write_cr3(value: u64)
+    asm x86_64:
+        movq {value}, %rax
+        movq %rax, %cr3
+
+fn invlpg(va: u64)
+    asm x86_64:
+        movq {va}, %rax
+        invlpg (%rax)
+
+fn zero_page(gpa: u64)
+    var i: u64 = 0
+    while i < PAGE
+        store_u64(gpa + i, 0)
+        i += 8
+
+fn copy_page(dst: u64, src: u64)
+    var i: u64 = 0
+    while i < PAGE
+        store_u64(dst + i, load_u64(src + i))
+        i += 8
+
+fn alloc_table() -> u64
+    if g_arena_next < 0 or g_arena_next >= PT_ARENA_PAGES
+        return 0
+    let gpa: u64 = PT_ARENA + (g_arena_next as u64) * PAGE
+    g_arena_next += 1
+    zero_page(gpa)
+    gpa
+
+fn alloc_cow() -> u64
+    var i: i64 = 0
+    while i < COW_PAGES
+        if g_cow_used[i] == 0
+            g_cow_used[i] = 1
+            let gpa: u64 = COW_GPA + (i as u64) * PAGE
+            zero_page(gpa)
+            return gpa
+        i += 1
+    0
+
+fn free_cow(gpa: u64)
+    if gpa < COW_GPA
+        return
+    let off: u64 = gpa - COW_GPA
+    if (off & (PAGE - 1)) != 0
+        return
+    let idx: u64 = off / PAGE
+    if idx >= (COW_PAGES as u64)
+        return
+    g_cow_used[idx as i64] = 0
+
+fn find_leaf(cr3: u64, va: u64) -> Option<LeafRef>
+    var table: u64 = cr3 & PTE_ADDR
+    let shifts: [3]u64 = [39, 30, 21]
+    var s: i64 = 0
+    while s < 3
+        let raw: u64 = pte_load(table, va_slot(va, shifts[s]))
+        if (raw & PTE_P) == 0
+            return None
+        table = raw & PTE_ADDR
+        s += 1
+    let slot: i64 = va_slot(va, 12)
+    Some(LeafRef { table: table, slot: slot, raw: pte_load(table, slot) })
+
+fn guest_translate(va: u64, len: u64) -> Option<u64>
+    if len == 0 or len > PAGE
+        return None
+    let off: u64 = va & (PAGE - 1)
+    if off > PAGE - len
+        return None
+    match find_leaf(read_cr3(), va)
+        None => None
+        Some(leaf) =>
+            if (leaf.raw & PTE_P) == 0 or (leaf.raw & PTE_U) == 0
+                return None
+            Some((leaf.raw & PTE_ADDR) | off)
+
+fn ref_slot(gpa: u64) -> i64
+    let idx: i64 = ref_index(gpa)
+    if idx < 0 or idx >= 4096
+        return -1
+    idx
+
+fn fix_fault(va: u64) -> bool
+    match find_leaf(read_cr3(), va)
+        None => false
+        Some(leaf) =>
+            let gpa: u64 = leaf.raw & PTE_ADDR
+            let idx: i64 = ref_slot(gpa)
+            var refs: i64 = 1
+            if idx >= 0
+                refs = g_refs[idx]
+            match fault_plan(leaf.raw, refs, true, true)
+                FaultPlan.Present => true
+                FaultPlan.Absent => false
+                FaultPlan.Unprotect =>
+                    pte_store(leaf.table, leaf.slot, pte_private(gpa))
+                    invlpg(va)
+                    true
+                FaultPlan.Copy =>
+                    let fresh: u64 = alloc_cow()
+                    if fresh == 0
+                        return false
+                    copy_page(fresh, gpa)
+                    if idx >= 0 and g_refs[idx] > 0
+                        g_refs[idx] -= 1
+                    let new_idx: i64 = ref_slot(fresh)
+                    if new_idx >= 0
+                        g_refs[new_idx] = 1
+                    pte_store(leaf.table, leaf.slot, pte_private(fresh))
+                    invlpg(va)
+                    true
+
+fn break_cow(va: u64) -> bool
+    fix_fault(va)
+
+fn ensure_table(parent: u64, slot: i64) -> u64
+    let raw: u64 = pte_load(parent, slot)
+    if (raw & PTE_P) != 0
+        return raw & PTE_ADDR
+    let child: u64 = alloc_table()
+    if child == 0
+        return 0
+    pte_store(parent, slot, child | TABLE_FLAGS)
+    child
+
+fn map_leaf(cr3: u64, va: u64, gpa: u64, user: bool) -> bool
+    if (va & (PAGE - 1)) != 0 or (gpa & (PAGE - 1)) != 0
+        return false
+    var table: u64 = cr3 & PTE_ADDR
+    let shifts: [3]u64 = [39, 30, 21]
+    var s: i64 = 0
+    while s < 3
+        table = ensure_table(table, va_slot(va, shifts[s]))
+        if table == 0
+            return false
+        s += 1
+    let flags: u64 = if user then PTE_LEAF else LEAF_SUP
+    pte_store(table, va_slot(va, 12), (gpa & PTE_ADDR) | flags)
+    if user
+        let idx: i64 = ref_slot(gpa)
+        if idx >= 0
+            g_refs[idx] = 1
+    true
+
+fn map_identity(start: u64, bytes: u64, first: u64, last: u64) -> bool
+    match g_tables.map_span(start, bytes, true)
+        Ok(_) => pass
+        Err(_) => return false
+    var p: u64 = first
+    loop
+        let idx: i64 = ref_slot(p)
+        if idx >= 0 and g_refs[idx] == 0
+            g_refs[idx] = 1
+        if p == last
+            return true
+        if p > U64_MAX - PAGE
+            return false
+        p += PAGE
+
+fn map_private(cr3: u64, first: u64, last: u64) -> bool
+    var p: u64 = first
+    loop
+        let page: u64 = alloc_cow()
+        if page == 0
+            return false
+        if not map_leaf(cr3, p, page, true)
+            return false
+        if p == last
+            return true
+        if p > U64_MAX - PAGE
+            return false
+        p += PAGE
+
+fn page_present(cr3: u64, va: u64) -> bool
+    match find_leaf(cr3, va)
+        None => false
+        Some(leaf) => (leaf.raw & PTE_P) != 0
+
+# Map the missing pages of `[start, start + bytes)`. A page that is already
+# present stays: brk grows from the middle of the last image page, and
+# replacing that leaf would zero the bytes the program already has.
+fn map_user_range(start: u64, bytes: u64) -> bool
+    if bytes == 0
+        return true
+    if start > U64_MAX - (bytes - 1)
+        return false
+    let last: u64 = (start + (bytes - 1)) & PTE_ADDR
+    let first: u64 = start & PTE_ADDR
+    let cr3: u64 = read_cr3()
+    var p: u64 = first
+    loop
+        if not page_present(cr3, p)
+            if cr3 == PT_GPA or cr3 == 0
+                if not map_identity(p, PAGE, p, p)
+                    return false
+            else if not map_private(cr3, p, p)
+                return false
+        if p == last
+            return true
+        if p > U64_MAX - PAGE
+            return false
+        p += PAGE
+
+fn note_span(lo: u64, hi: u64)
+    var va: u64 = lo
+    while va < hi
+        match find_leaf(read_cr3(), va)
+            None => pass
+            Some(leaf) =>
+                if (leaf.raw & PTE_P) != 0 and (leaf.raw & PTE_U) != 0
+                    let idx: i64 = ref_slot(leaf.raw & PTE_ADDR)
+                    if idx >= 0 and g_refs[idx] == 0
+                        g_refs[idx] = 1
+        if va > U64_MAX - PAGE
+            return
+        va += PAGE
+
+fn share_leaf(src: u64, dst: u64, slot: i64, raw: u64)
+    let gpa: u64 = raw & PTE_ADDR
+    if (raw & PTE_U) != 0
+        let shared: u64 = pte_share(raw)
+        pte_store(src, slot, shared)
+        pte_store(dst, slot, shared)
+        let idx: i64 = ref_slot(gpa)
+        if idx >= 0
+            g_refs[idx] += 1
+    else
+        pte_store(dst, slot, raw)
+
+fn clone_level(src: u64, depth: i64) -> u64
+    let dst: u64 = alloc_table()
+    if dst == 0
+        return 0
+    var slot: i64 = 0
+    while slot < 512
+        let raw: u64 = pte_load(src, slot)
+        if (raw & PTE_P) != 0
+            if depth < 3
+                let child: u64 = clone_level(raw & PTE_ADDR, depth + 1)
+                if child == 0
+                    return 0
+                pte_store(dst, slot, (child & PTE_ADDR) | TABLE_FLAGS)
+            else
+                share_leaf(src, dst, slot, raw)
+        slot += 1
+    dst
+
+fn map_raw(cr3: u64, va: u64, raw: u64) -> bool
+    if (va & (PAGE - 1)) != 0
+        return false
+    var table: u64 = cr3 & PTE_ADDR
+    let shifts: [3]u64 = [39, 30, 21]
+    var s: i64 = 0
+    while s < 3
+        table = ensure_table(table, va_slot(va, shifts[s]))
+        if table == 0
+            return false
+        s += 1
+    pte_store(table, va_slot(va, 12), raw)
+    true
+
+fn seat_gap(dst: u64, va: u64, raw: u64)
+    match find_leaf(dst, va)
+        Some(leaf) =>
+            if (leaf.raw & PTE_P) == 0
+                pte_store(leaf.table, leaf.slot, raw)
+        None =>
+            let _seated: bool = map_raw(dst, va, raw)
+
+# Copy supervisor leaves that `dst` is missing. A cloned or rebuilt task
+# still takes page faults through the one IDT and the one kernel stack.
+fn seat_level(src: u64, dst: u64, base: u64, depth: i64)
+    let shift: u64 = if depth == 0 then 39 else if depth == 1 then 30 else if depth == 2 then 21 else 12
+    var slot: i64 = 0
+    while slot < 512
+        let raw: u64 = pte_load(src, slot)
+        if (raw & PTE_P) != 0
+            let add: u64 = (slot as u64) << shift
+            if base <= U64_MAX - add
+                let va: u64 = base + add
+                if depth < 3
+                    seat_level(raw & PTE_ADDR, dst, va, depth + 1)
+                else if (raw & PTE_U) == 0
+                    seat_gap(dst, va, raw)
+        slot += 1
+
+fn seat_supervisor(src: u64, dst: u64)
+    if src == 0 or dst == 0 or (src & PTE_ADDR) == (dst & PTE_ADDR)
+        return
+    seat_level(src & PTE_ADDR, dst & PTE_ADDR, 0, 0)
+
+fn drop_level(table: u64, depth: i64)
+    var slot: i64 = 0
+    while slot < 512
+        let raw: u64 = pte_load(table, slot)
+        if (raw & PTE_P) != 0
+            if depth < 3
+                drop_level(raw & PTE_ADDR, depth + 1)
+            else if (raw & PTE_U) != 0
+                let gpa: u64 = raw & PTE_ADDR
+                let idx: i64 = ref_slot(gpa)
+                if idx >= 0 and g_refs[idx] > 0
+                    g_refs[idx] -= 1
+                    if g_refs[idx] == 0
+                        free_cow(gpa)
+                pte_store(table, slot, 0)
+        slot += 1
+
+fn task_ok(slot: i64) -> bool
+    slot >= 0 and slot < TASK_CAP
+
+fn self_pid() -> i64
+    if not task_ok(g_cur)
+        return 1
+    g_tasks[g_cur].pid
+
+fn find_pid(pid: i64) -> i64
+    var i: i64 = 0
+    while i < TASK_CAP
+        match g_tasks[i].kind
+            RunKind.Free => pass
+            RunKind.Ready | RunKind.Running | RunKind.Waiting | RunKind.Zombie =>
+                if g_tasks[i].pid == pid
+                    return i
+        i += 1
+    -1
+
+fn capture()
+    if not task_ok(g_cur)
+        return
+    var regs: TaskRegs = TaskRegs {}
+    regs.rax = load_u64(SAVE_GPA + SAVE_RAX)
+    regs.rcx = load_u64(SAVE_GPA + SAVE_RCX)
+    regs.r11 = load_u64(SAVE_GPA + SAVE_R11)
+    regs.rsp = load_u64(SAVE_GPA + SAVE_RSP)
+    regs.rdi = load_u64(SAVE_GPA + SAVE_RDI)
+    regs.rsi = load_u64(SAVE_GPA + SAVE_RSI)
+    regs.rdx = load_u64(SAVE_GPA + SAVE_RDX)
+    regs.r10 = load_u64(SAVE_GPA + SAVE_R10)
+    regs.r8 = load_u64(SAVE_GPA + SAVE_R8)
+    regs.r9 = load_u64(SAVE_GPA + SAVE_R9)
+    regs.rbx = load_u64(USER_SAVE)
+    regs.rbp = load_u64(USER_SAVE + 8)
+    regs.r12 = load_u64(USER_SAVE + 16)
+    regs.r13 = load_u64(USER_SAVE + 24)
+    regs.r14 = load_u64(USER_SAVE + 32)
+    regs.r15 = load_u64(USER_SAVE + 40)
+    g_tasks[g_cur].regs = regs
+
+fn plant(slot: i64)
+    if not task_ok(slot)
+        return
+    let regs: TaskRegs = g_tasks[slot].regs
+    var rcx: u64 = regs.rcx
+    if g_tasks[slot].retry and rcx >= 2
+        rcx = rcx - 2
+    store_u64(SAVE_GPA + SAVE_RAX, regs.rax)
+    store_u64(SAVE_GPA + SAVE_RCX, rcx)
+    store_u64(SAVE_GPA + SAVE_R11, regs.r11)
+    store_u64(SAVE_GPA + SAVE_RSP, regs.rsp)
+    store_u64(SAVE_GPA + SAVE_RDI, regs.rdi)
+    store_u64(SAVE_GPA + SAVE_RSI, regs.rsi)
+    store_u64(SAVE_GPA + SAVE_RDX, regs.rdx)
+    store_u64(SAVE_GPA + SAVE_R10, regs.r10)
+    store_u64(SAVE_GPA + SAVE_R8, regs.r8)
+    store_u64(SAVE_GPA + SAVE_R9, regs.r9)
+    store_u64(USER_SAVE, regs.rbx)
+    store_u64(USER_SAVE + 8, regs.rbp)
+    store_u64(USER_SAVE + 16, regs.r12)
+    store_u64(USER_SAVE + 24, regs.r13)
+    store_u64(USER_SAVE + 32, regs.r14)
+    store_u64(USER_SAVE + 40, regs.r15)
+    let cr3: u64 = g_tasks[slot].cr3
+    if cr3 != 0
+        write_cr3(cr3)
+    wrmsr(MSR_FS_BASE, g_tasks[slot].fs_base)
+
+fn snapshot()
+    if not task_ok(g_cur)
+        return
+    let fds: FdTable = g_fds
+    let brk: GuestBreak = g_break
+    let anon: AnonSpace = g_anon
+    g_tasks[g_cur].fds = fds
+    g_tasks[g_cur].brk = brk
+    g_tasks[g_cur].anon = anon
+
+fn park_current()
+    if not task_ok(g_cur)
+        return
+    match g_tasks[g_cur].kind
+        RunKind.Running => g_tasks[g_cur].kind = RunKind.Ready
+        RunKind.Free | RunKind.Ready | RunKind.Waiting | RunKind.Zombie => pass
+
+fn adopt(slot: i64)
+    if not task_ok(slot)
+        return
+    let fds: FdTable = g_tasks[slot].fds
+    let brk: GuestBreak = g_tasks[slot].brk
+    let anon: AnonSpace = g_tasks[slot].anon
+    g_fds = fds
+    g_break = brk
+    g_anon = anon
+    g_cur = slot
+    g_tasks[slot].kind = RunKind.Running
+    plant(slot)
+
+fn anyone_waiting() -> bool
+    var i: i64 = 0
+    while i < TASK_CAP
+        match g_tasks[i].kind
+            RunKind.Waiting => return true
+            RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
+        i += 1
+    false
+
+fn anyone_ready() -> bool
+    var i: i64 = 0
+    while i < TASK_CAP
+        match g_tasks[i].kind
+            RunKind.Ready => return true
+            RunKind.Free | RunKind.Running | RunKind.Waiting | RunKind.Zombie => pass
+        i += 1
+    false
+
+fn other_live() -> bool
+    var i: i64 = 0
+    while i < TASK_CAP
+        if i != g_cur
+            match g_tasks[i].kind
+                RunKind.Ready | RunKind.Running | RunKind.Waiting => return true
+                RunKind.Free | RunKind.Zombie => pass
+        i += 1
+    false
+
+fn wake_retry()
+    var i: i64 = 0
+    while i < TASK_CAP
+        match g_tasks[i].kind
+            RunKind.Waiting =>
+                if g_tasks[i].retry
+                    g_tasks[i].kind = RunKind.Ready
+            RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
+        i += 1
+
+fn wake_parent(slot: i64)
+    if not task_ok(slot)
+        return
+    let parent: i64 = find_pid(g_tasks[slot].ppid)
+    if not task_ok(parent)
+        return
+    match g_tasks[parent].kind
+        RunKind.Waiting =>
+            if g_tasks[parent].retry
+                g_tasks[parent].kind = RunKind.Ready
+        RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
+
+fn schedule()
+    loop
+        var kinds: [4]RunKind
+        var i: i64 = 0
+        while i < TASK_CAP
+            kinds[i] = g_tasks[i].kind
+            i += 1
+        match next_run(@kinds, g_cur)
+            NextRun.Same =>
+                plant(g_cur)
+                return
+            NextRun.Other(n) =>
+                snapshot()
+                park_current()
+                adopt(n)
+                return
+            NextRun.Idle =>
+                if not anyone_waiting()
+                    plant(g_cur)
+                    return
+                host_progress()
+
+fn finish(result: i64)
+    if not task_ok(g_cur)
+        return
+    match g_tasks[g_cur].kind
+        RunKind.Zombie => pass
+        RunKind.Waiting =>
+            if g_tasks[g_cur].stopped
+                pass
+            else if g_sleep_ms > 0
+                g_tasks[g_cur].sleep_left = g_sleep_ms
+                g_tasks[g_cur].retry = false
+                g_tasks[g_cur].regs.rax = 0
+            else if g_yield
+                g_tasks[g_cur].retry = true
+        RunKind.Free | RunKind.Ready | RunKind.Running =>
+            if g_sleep_ms > 0
+                g_tasks[g_cur].kind = RunKind.Waiting
+                g_tasks[g_cur].sleep_left = g_sleep_ms
+                g_tasks[g_cur].retry = false
+                g_tasks[g_cur].regs.rax = 0
+            else if g_yield
+                g_tasks[g_cur].kind = RunKind.Waiting
+                g_tasks[g_cur].retry = true
+            else
+                g_tasks[g_cur].regs.rax = result as u64
+                g_tasks[g_cur].retry = false
+                g_tasks[g_cur].kind = RunKind.Running
+    schedule()
+
+fn termios_init()
+    var i: i64 = 0
+    while i < 64
+        g_termios[i] = 0
+        i += 1
+    g_termios[12] = 11 as u8
+    g_termios[17] = 3 as u8
+    g_termios[21] = 4 as u8
+
+fn term_lflag() -> u32
+    let word: u64 = (g_termios[12] as u64) | ((g_termios[13] as u64) << 8) | ((g_termios[14] as u64) << 16) | ((g_termios[15] as u64) << 24)
+    word as u32
+
+fn tty_index(delta: i64) -> i64
+    var n: i64 = g_tty_head + delta
+    while n >= TTY_CAP
+        n -= TTY_CAP
+    if n < 0
+        return 0
+    n
+
+fn tty_push(b: u8)
+    if g_tty_len >= TTY_CAP
+        return
+    g_tty[tty_index(g_tty_len)] = b
+    g_tty_len += 1
+
+fn tty_pop() -> u8
+    let b: u8 = g_tty[g_tty_head]
+    g_tty_head += 1
+    if g_tty_head >= TTY_CAP
+        g_tty_head = 0
+    g_tty_len -= 1
+    b
+
+fn tty_line_len() -> i64
+    let canon: bool = (term_lflag() & LFLAG_ICANON) != 0
+    if not canon
+        if g_tty_len > 0
+            return g_tty_len
+        return -1
+    var i: i64 = 0
+    while i < g_tty_len
+        if g_tty[tty_index(i)] == '\n'
+            return i + 1
+        i += 1
+    if g_tty_eof and g_tty_len > 0
+        return g_tty_len
+    -1
+
+fn poll_stdin(wait_ms: i64) -> bool
+    var i: i64 = 0
+    while i < 8
+        g_poll[i] = 0
+        i += 1
+    g_poll[4] = POLLIN_BIT
+    let got: i64 = hypercall(NATIVE_POLL, @g_poll[0] as i64, 1, wait_ms, 0)
+    if got <= 0
+        return false
+    (g_poll[6] & POLLIN_BIT) != 0
+
+# One input byte. CR is a newline, the same as a cooked terminal's ICRNL.
+fn accept_byte(b: u8)
+    var byte: u8 = b
+    if byte == '\r'
+        byte = '\n'
+    match line_event(term_lflag(), byte)
+        LineEvent.Data(d) =>
+            tty_push(d)
+            if (term_lflag() & LFLAG_ECHO) != 0
+                g_inb[0] = d
+                let wr: i64 = hypercall(NATIVE_WRITE, 1, @g_inb[0] as i64, 1, 0)
+                if wr < 0
+                    pass
+        LineEvent.Signal(sig) => signal_pgrp(g_fg, sig)
+        LineEvent.End => g_tty_eof = true
+
+fn pump_tty()
+    var spins: i64 = 0
+    while spins < 32
+        if not poll_stdin(0)
+            return
+        g_inb[0] = 0
+        let got: i64 = hypercall(NATIVE_READ, 0, @g_inb[0] as i64, 1, 0)
+        if got < 0
+            return
+        if got == 0
+            g_tty_eof = true
+            return
+        accept_byte(g_inb[0])
+        spins += 1
+
+# Block until stdin has a byte. A poll timeout does not wake this vCPU,
+# and a byte already queued produces no second edge, so the wait is a read.
+fn read_one_blocking() -> bool
+    g_inb[0] = 0
+    let got: i64 = hypercall(NATIVE_READ, 0, @g_inb[0] as i64, 1, 0)
+    if got < 0
+        return false
+    if got == 0
+        g_tty_eof = true
+        return true
+    accept_byte(g_inb[0])
+    true
+
+fn note_line()
+    if tty_line_len() >= 0 or g_tty_eof
+        wake_retry()
+
+fn host_progress()
+    var i: i64 = 0
+    while i < TASK_CAP
+        match g_tasks[i].kind
+            RunKind.Waiting =>
+                if not g_tasks[i].stopped and not g_tasks[i].retry and g_tasks[i].sleep_left > 0
+                    var left: i64 = g_tasks[i].sleep_left - SLICE_MS
+                    if left < 0
+                        left = 0
+                    g_tasks[i].sleep_left = left
+                    if left == 0
+                        g_tasks[i].kind = RunKind.Ready
+                        g_tasks[i].retry = false
+                        g_tasks[i].regs.rax = 0
+            RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
+        i += 1
+    pump_tty()
+    note_line()
+    if anyone_ready()
+        return
+    if anyone_waiting()
+        if read_one_blocking()
+            pump_tty()
+        note_line()
+
+fn host_tty(host: i64) -> bool
+    if host < 0
+        return false
+    let got: i64 = hypercall(NATIVE_FSTAT, host, @g_stat as i64, 0, 0)
+    if got < 0
+        return false
+    match g_stat.kind
+        FileKind.Console | FileKind.Pty => true
+        FileKind.None | FileKind.File | FileKind.Dir | FileKind.Pipe => false
+
+fn slot_is_tty(slot: i64) -> bool
+    match g_fds.kind_of(slot)
+        FdKind.Stdio =>
+            let host: i64 = g_fds.host_of(slot)
+            host >= 0 and host_tty(host)
+        FdKind.Empty | FdKind.Host | FdKind.ProcFile | FdKind.ProcDir | FdKind.Pipe => false
+
+fn linux_read_tty(va: u64, count: u64) -> i64
+    if count == 0
+        return 0
+    if task_ok(g_cur) and g_tasks[g_cur].pgid != g_fg
+        apply_sig(g_cur, SIGTTIN_NUM)
+        return 0
+    let lined: i64 = tty_line_len()
+    if lined < 0
+        if g_tty_eof
+            return 0
+        g_yield = true
+        return 0
+    var want: i64 = as_count(count)
+    if want > lined
+        want = lined
+    if want > 256
+        want = 256
+    var tmp: [256]u8 = [0; 256]
+    var i: i64 = 0
+    while i < want
+        tmp[i] = tty_pop()
+        i += 1
+    let copied: i64 = copy_to_user_at(va, @tmp, 0, want)
+    if copied < 0
+        return copied
+    want
+
+fn masked_on(slot: i64, sig: i64) -> bool
+    if sig == SIGKILL_NUM or sig <= 0 or sig >= 64
+        return false
+    let bit: u64 = (1 as u64) << ((sig - 1) as u64)
+    (g_tasks[slot].mask & bit) != 0
+
+fn kill_task(slot: i64, sig: i64)
+    g_tasks[slot].status = status_signaled(sig)
+    g_tasks[slot].kind = RunKind.Zombie
+    g_tasks[slot].retry = false
+    g_tasks[slot].stopped = false
+    wake_parent(slot)
+
+fn stop_task(slot: i64)
+    g_tasks[slot].stopped = true
+    g_tasks[slot].kind = RunKind.Waiting
+    g_tasks[slot].retry = false
+    g_tasks[slot].sleep_left = 0
+
+fn cont_task(slot: i64)
+    if g_tasks[slot].stopped
+        g_tasks[slot].stopped = false
+        g_tasks[slot].kind = RunKind.Ready
+
+fn apply_sig(slot: i64, sig: i64)
+    if not task_ok(slot) or sig <= 0 or sig >= SIG_CAP
+        return
+    match g_tasks[slot].kind
+        RunKind.Free | RunKind.Zombie => return
+        RunKind.Ready | RunKind.Running | RunKind.Waiting => pass
+    if masked_on(slot, sig)
+        return
+    if g_tasks[slot].handler[sig] == 1
+        return
+    let caught: bool = g_tasks[slot].handler[sig] != 0
+    match sig_fate(sig)
+        SigFate.None | SigFate.Ignore => pass
+        SigFate.Kill =>
+            if not caught
+                kill_task(slot, sig)
+        SigFate.Stop => stop_task(slot)
+        SigFate.Cont => cont_task(slot)
+
+fn signal_pgrp(pgid: i64, sig: i64) -> i64
+    if pgid <= 0
+        return 0
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < TASK_CAP
+        match g_tasks[i].kind
+            RunKind.Free | RunKind.Zombie => pass
+            RunKind.Ready | RunKind.Running | RunKind.Waiting =>
+                if g_tasks[i].pgid == pgid
+                    if sig != 0
+                        apply_sig(i, sig)
+                    n += 1
+        i += 1
+    n
+
+fn linux_kill(pid_u: u64, sig_u: u64) -> i64
+    let pid: i64 = pid_u as i64
+    let sig: i64 = sig_u as i64
+    if sig < 0 or sig >= SIG_CAP
+        return EINVAL
+    if pid > 0
+        let slot: i64 = find_pid(pid)
+        if not task_ok(slot)
+            return ESRCH
+        if sig != 0
+            apply_sig(slot, sig)
+        return 0
+    if pid == 0
+        if not task_ok(g_cur)
+            return ESRCH
+        let n: i64 = signal_pgrp(g_tasks[g_cur].pgid, sig)
+        if n == 0
+            return ESRCH
+        return 0
+    if pid == -1
+        var n: i64 = 0
+        var i: i64 = 0
+        while i < TASK_CAP
+            if i != g_cur
+                match g_tasks[i].kind
+                    RunKind.Free | RunKind.Zombie => pass
+                    RunKind.Ready | RunKind.Running | RunKind.Waiting =>
+                        if sig != 0
+                            apply_sig(i, sig)
+                        n += 1
+            i += 1
+        if n == 0
+            return ESRCH
+        return 0
+    if pid == -9223372036854775808
+        return EINVAL
+    let group: i64 = -pid
+    let n: i64 = signal_pgrp(group, sig)
+    if n == 0
+        return ESRCH
+    0
+
+fn linux_setpgid(pid_u: u64, pgid_u: u64) -> i64
+    let pid: i64 = pid_u as i64
+    let pgid: i64 = pgid_u as i64
+    let which: i64 = if pid == 0 then self_pid() else pid
+    let slot: i64 = find_pid(which)
+    if not task_ok(slot)
+        return ESRCH
+    let use: i64 = if pgid == 0 then g_tasks[slot].pid else pgid
+    if use < 0
+        return EINVAL
+    g_tasks[slot].pgid = use
+    0
+
+fn linux_setsid() -> i64
+    if not task_ok(g_cur)
+        return EPERM
+    let pid: i64 = self_pid()
+    if g_tasks[g_cur].sid == pid
+        return EPERM
+    g_tasks[g_cur].sid = pid
+    g_tasks[g_cur].pgid = pid
+    pid
+
+fn linux_getpgrp() -> i64
+    if not task_ok(g_cur)
+        return 1
+    g_tasks[g_cur].pgid
+
+fn linux_getpgid(pid_u: u64) -> i64
+    let pid: i64 = pid_u as i64
+    let which: i64 = if pid == 0 then self_pid() else pid
+    let slot: i64 = find_pid(which)
+    if not task_ok(slot)
+        return ESRCH
+    g_tasks[slot].pgid
+
+fn i32_at(buf: [u8], at: i64) -> i64
+    var n: u64 = 0
+    var i: i64 = 0
+    while i < 4
+        n = n | ((buf[at + i] as u64) << ((i as u64) * 8))
+        i += 1
+    n as i64
+
+fn linux_nanosleep(req: u64, rem: u64) -> i64
+    if req == 0
+        return EINVAL
+    var raw: [16]u8 = [0; 16]
+    let got: i64 = copy_from_user(req, @raw, 16)
+    if got < 0
+        return got
+    let sec: i64 = u64_at(@raw, 0) as i64
+    let nsec: i64 = u64_at(@raw, 8) as i64
+    if sec < 0 or nsec < 0 or nsec >= 1000000000
+        return EINVAL
+    var sec_use: i64 = sec
+    if sec_use > 100000
+        sec_use = 100000
+    g_sleep_ms = sec_use * 1000 + nsec / NS_PER_MS
+    if rem != 0
+        let cleared: i64 = zero_user(rem, 16)
+        if cleared < 0
+            return cleared
+    0
+
+fn alloc_task() -> i64
+    var i: i64 = 0
+    while i < TASK_CAP
+        match g_tasks[i].kind
+            RunKind.Free => return i
+            RunKind.Ready | RunKind.Running | RunKind.Waiting | RunKind.Zombie => pass
+        i += 1
+    -1
+
+fn bump_pipes(table: @FdTable)
+    var fd: i64 = 0
+    while fd < 16
+        let end: i64 = table.pipe_end(fd)
+        if end >= 0
+            hold_pipe(table.pipe_id(fd), end)
+        fd += 1
+
+fn copy_handlers(dst: i64, src: i64)
+    var s: i64 = 0
+    while s < SIG_CAP
+        let word: u64 = g_tasks[src].handler[s]
+        g_tasks[dst].handler[s] = word
+        s += 1
+    let mask: u64 = g_tasks[src].mask
+    g_tasks[dst].mask = mask
+
+fn linux_fork() -> i64
+    if not task_ok(g_cur)
+        return ENOMEM
+    let child: i64 = alloc_task()
+    if child < 0
+        return ENOMEM
+    let old: u64 = read_cr3()
+    let fresh: u64 = clone_level(old & PTE_ADDR, 0)
+    write_cr3(old)
+    if fresh == 0
+        return ENOMEM
+    seat_supervisor(PT_GPA, fresh)
+    let pid: i64 = g_next_pid
+    g_next_pid += 1
+    var regs: TaskRegs = g_tasks[g_cur].regs
+    regs.rax = 0
+    let fds: FdTable = g_fds
+    bump_pipes(@fds)
+    let brk: GuestBreak = g_break
+    let anon: AnonSpace = g_anon
+    let parent: i64 = self_pid()
+    let pgid: i64 = g_tasks[g_cur].pgid
+    let sid: i64 = g_tasks[g_cur].sid
+    let fs: u64 = g_tasks[g_cur].fs_base
+    g_tasks[child].pid = pid
+    g_tasks[child].ppid = parent
+    g_tasks[child].pgid = pgid
+    g_tasks[child].sid = sid
+    g_tasks[child].retry = false
+    g_tasks[child].stopped = false
+    g_tasks[child].sleep_left = 0
+    g_tasks[child].cr3 = fresh
+    g_tasks[child].fs_base = fs
+    g_tasks[child].fds = fds
+    g_tasks[child].brk = brk
+    g_tasks[child].anon = anon
+    g_tasks[child].regs = regs
+    copy_handlers(child, g_cur)
+    g_tasks[child].kind = RunKind.Ready
+    pid
+
+fn reap(idx: i64, status_ptr: u64) -> i64
+    if not task_ok(idx)
+        return ECHILD
+    let pid: i64 = g_tasks[idx].pid
+    let status: i64 = g_tasks[idx].status
+    if status_ptr != 0
+        var raw: [4]u8 = [0; 4]
+        put_i32(@raw, 0, status)
+        let copied: i64 = copy_to_user_at(status_ptr, @raw, 0, 4)
+        if copied < 0
+            return copied
+    let gone: u64 = g_tasks[idx].cr3
+    if gone != 0 and (gone & PTE_ADDR) != PT_GPA
+        drop_level(gone & PTE_ADDR, 0)
+    g_tasks[idx].kind = RunKind.Free
+    g_tasks[idx].pid = 0
+    g_tasks[idx].ppid = 0
+    g_tasks[idx].pgid = 0
+    g_tasks[idx].status = 0
+    g_tasks[idx].stopped = false
+    g_tasks[idx].retry = false
+    g_tasks[idx].cr3 = 0
+    pid
+
+fn linux_wait4(which_u: u64, status_ptr: u64, options: u64) -> i64
+    let which: i64 = which_u as i64
+    var rows: [4]WaitRow
+    var i: i64 = 0
+    while i < TASK_CAP
+        var dead: bool = false
+        match g_tasks[i].kind
+            RunKind.Zombie => dead = true
+            RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Waiting => dead = false
+        rows[i] = WaitRow { pid: g_tasks[i].pid, ppid: g_tasks[i].ppid, pgid: g_tasks[i].pgid, zombie: dead }
+        i += 1
+    if not task_ok(g_cur)
+        return ECHILD
+    let pick: WaitPick = pick_wait(@rows, self_pid(), g_tasks[g_cur].pgid, which)
+    match pick
+        WaitPick.Ready(idx) => reap(idx, status_ptr)
+        WaitPick.Sleep =>
+            if (options & WNOHANG) != 0
+                return 0
+            g_yield = true
+            0
+        WaitPick.NoChild => ECHILD
+
+fn path_is(n: i64, text: StrView) -> bool
+    if n != text.len
+        return false
+    var i: i64 = 0
+    while i < n
+        if g_path[i] != text.get(i)
+            return false
+        i += 1
+    true
+
+fn fill_page(page: u64, page_va: u64, vaddr: u64, offset: u64, filesz: u64)
+    if filesz == 0 or vaddr > U64_MAX - filesz
+        return
+    let file_end: u64 = vaddr + filesz
+    var lo: u64 = page_va
+    if lo < vaddr
+        lo = vaddr
+    var hi: u64 = page_va + PAGE
+    if hi > file_end
+        hi = file_end
+    if lo >= hi
+        return
+    let dest: u64 = page + (lo - page_va)
+    let src: u64 = ELF_FILE_GPA + offset + (lo - vaddr)
+    var i: u64 = 0
+    let n: u64 = hi - lo
+    while i < n
+        put_byte(dest + i, load_byte(src + i))
+        i += 1
+
+fn place_seg(cr3: u64, vaddr: u64, offset: u64, filesz: u64, memsz: u64) -> bool
+    if memsz == 0
+        return true
+    if vaddr > U64_MAX - (memsz - 1)
+        return false
+    let first: u64 = vaddr & PTE_ADDR
+    let last: u64 = (vaddr + (memsz - 1)) & PTE_ADDR
+    var p: u64 = first
+    loop
+        let page: u64 = alloc_cow()
+        if page == 0
+            return false
+        fill_page(page, p, vaddr, offset, filesz)
+        if not map_leaf(cr3, p, page, true)
+            return false
+        if p == last
+            return true
+        if p > U64_MAX - PAGE
+            return false
+        p += PAGE
+
+fn map_stack_top(cr3: u64) -> u64
+    var p: u64 = STACK_LO
+    let last: u64 = STACK_HI - PAGE
+    loop
+        let page: u64 = alloc_cow()
+        if page == 0
+            return 0
+        if not map_leaf(cr3, p, page, true)
+            return 0
+        if p == last
+            return page
+        if p > U64_MAX - PAGE
+            return 0
+        p += PAGE
+
+fn close_cloexec()
+    var fd: i64 = 0
+    while fd < 16
+        if g_fds.cloexec_of(fd)
+            let closed: i64 = linux_close(fd as u64)
+            if closed < 0
+                pass
+        fd += 1
+
+fn clear_handlers()
+    if not task_ok(g_cur)
+        return
+    var s: i64 = 0
+    while s < SIG_CAP
+        g_tasks[g_cur].handler[s] = 0
+        s += 1
+
+fn arm_exec(entry: u64, sp: u64)
+    var regs: TaskRegs = TaskRegs {}
+    regs.rcx = entry
+    regs.rsp = sp
+    regs.r11 = USER_RFLAGS
+    g_tasks[g_cur].regs = regs
+    g_tasks[g_cur].retry = false
+    g_tasks[g_cur].fs_base = 0
+    wrmsr(MSR_FS_BASE, 0)
+
+fn fail_exec() -> i64
+    if task_ok(g_cur)
+        g_tasks[g_cur].status = status_exited(127)
+        g_tasks[g_cur].kind = RunKind.Zombie
+        g_tasks[g_cur].retry = false
+        wake_parent(g_cur)
+    0
+
+fn write_exec_stack(page: u64, entry: u64, phdr: u64, phent: u64, phnum: u64, store: [u8], lens: [i64], argc: i64, path_n: i64) -> u64
+    var views: [8]StrView
+    var count: i64 = argc
+    if count <= 0
+        if path_n < 0 or path_n > g_path.len
+            return 0
+        views[0] = strview_from_bytes(span_from_ptr<u8>(@g_path[0] as *u8, path_n))
+        count = 1
+    else
+        if count > ARG_N
+            return 0
+        var i: i64 = 0
+        while i < count
+            let at: i64 = i * ARG_EACH
+            let kn: i64 = lens[i]
+            if at < 0 or kn < 0 or at > store.len or kn > store.len - at
+                return 0
+            views[i] = strview_from_bytes(store.slice(at, at + kn))
+            i += 1
+    let args: Span<StrView> = span_from_ptr<StrView>(@views[0] as *StrView, count)
+    let page_bytes: Span<u8> = span_at(page, PAGE as i64)
+    match write_linux_argv(page_bytes, STACK_HI, entry, phdr, phent, phnum, args)
+        Ok(sp) => sp
+        Err(_) => 0
+
+fn stage_elf(n: i64) -> i64
+    let fd: i64 = hypercall(NATIVE_OPEN, @g_path[0] as i64, n, 0, 0)
+    if fd < 0
+        return fd
+    var off: u64 = 0
+    loop
+        if off >= ELF_FILE_MAX
+            let _full: i64 = hypercall(NATIVE_CLOSE, fd, 0, 0, 0)
+            return ENOMEM
+        let room: u64 = ELF_FILE_MAX - off
+        var chunk: u64 = PAGE
+        if room < chunk
+            chunk = room
+        let got: i64 = hypercall(NATIVE_READ, fd, (ELF_FILE_GPA + off) as i64, chunk as i64, 0)
+        if got < 0
+            let _bad: i64 = hypercall(NATIVE_CLOSE, fd, 0, 0, 0)
+            return got
+        if got == 0
+            break
+        off += got as u64
+    let closed: i64 = hypercall(NATIVE_CLOSE, fd, 0, 0, 0)
+    if closed < 0
+        return closed
+    if off == 0
+        return ENOENT
+    g_elf_len = off
+    0
+
+fn commit_image(image: Image, store: [u8], lens: [i64], argc: i64, path_n: i64) -> i64
+    match image.within(USER_LO, USER_HI)
+        Ok(_) => pass
+        Err(_) => return EINVAL
+    let brk_floor: u64 = match image.program_break()
+        Some(b) => b
+        None => return EINVAL
+    let cr3: u64 = read_cr3()
+    drop_level(cr3 & PTE_ADDR, 0)
+    seat_supervisor(PT_GPA, cr3)
+    var s: i64 = 0
+    while s < image.loads
+        let vaddr: u64 = image.segs[s].vaddr
+        let offset: u64 = image.segs[s].offset
+        let filesz: u64 = image.segs[s].filesz
+        let memsz: u64 = image.segs[s].memsz
+        if not place_seg(cr3, vaddr, offset, filesz, memsz)
+            return fail_exec()
+        s += 1
+    let page: u64 = map_stack_top(cr3)
+    if page == 0
+        return fail_exec()
+    let sp: u64 = write_exec_stack(page, image.entry, image.phdr, image.phent, image.phnum, store, lens, argc, path_n)
+    if sp == 0
+        return fail_exec()
+    close_cloexec()
+    g_break = GuestBreak.start(brk_floor, USER_HI)
+    g_anon = AnonSpace.start(ANON_LO, STACK_LO)
+    clear_handlers()
+    arm_exec(image.entry, sp)
+    0
+
+fn read_exec_args(argv_va: u64, store: [u8], lens: [i64]) -> i64
+    if argv_va == 0
+        return 0
+    var n: i64 = 0
+    while n < ARG_N
+        if argv_va > U64_MAX - ((n as u64) * 8)
+            return EFAULT
+        var ent: [8]u8 = [0; 8]
+        let got: i64 = copy_from_user(argv_va + ((n as u64) * 8), @ent, 8)
+        if got < 0
+            return got
+        let ptr: u64 = u64_at(@ent, 0)
+        if ptr == 0
+            return n
+        var tmp: [128]u8 = [0; 128]
+        let kn: i64 = copy_user_cstr(ptr, @tmp)
+        if kn < 0
+            return kn
+        let at: i64 = n * ARG_EACH
+        if at < 0 or at > store.len or kn > store.len - at
+            return EINVAL
+        var j: i64 = 0
+        while j < kn
+            store[at + j] = tmp[j]
+            j += 1
+        if n >= lens.len
+            return EINVAL
+        lens[n] = kn
+        n += 1
+    EINVAL
+
+fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
+    let _envp: u64 = envp_va
+    let n: i64 = copy_user_cstr(path_va, @g_path)
+    if n < 0
+        return n
+    if n == 0
+        return ENOENT
+    var store: [1024]u8 = [0; 1024]
+    var lens: [8]i64 = [0; 8]
+    let argc: i64 = read_exec_args(argv_va, @store, @lens)
+    if argc < 0
+        return argc
+    if path_is(n, "/proc/self/exe")
+        if g_elf_len == 0
+            return ENOENT
+    else
+        let staged: i64 = stage_elf(n)
+        if staged < 0
+            return staged
+    let image: Image = match plan_image(span_at(ELF_FILE_GPA, g_elf_len as i64), 0)
+        Ok(parsed) => parsed
+        Err(_) => return EINVAL
+    commit_image(image, @store, @lens, argc, n)
+
+fn read_accounts(dest: [u8]) -> i64
+    if dest.len <= 0
+        return 0
+    var path: [24]u8 = [0; 24]
+    let text: StrView = "/etc/authd/accounts"
+    if text.len > path.len
+        return 0
+    var i: i64 = 0
+    while i < text.len
+        path[i] = text.get(i)
+        i += 1
+    let fd: i64 = hypercall(NATIVE_OPEN, @path[0] as i64, text.len, 0, 0)
+    if fd < 0
+        return 0
+    let got: i64 = hypercall(NATIVE_READ, fd, @dest[0] as i64, dest.len, 0)
+    let closed: i64 = hypercall(NATIVE_CLOSE, fd, 0, 0, 0)
+    if closed < 0 or got < 0
+        return 0
+    if got > dest.len
+        return dest.len
+    got
+
+fn open_ident(passwd: bool, n: i64) -> i64
+    var store: [2048]u8 = [0; 2048]
+    let got: i64 = read_accounts(@store)
+    var view_n: i64 = got
+    if view_n < 0 or view_n > store.len
+        view_n = 0
+    let view: StrView = strview_from_bytes(span_from_ptr<u8>(@store[0] as *u8, view_n))
+    if passwd
+        let wrote: i64 = write_passwd(view, @g_passwd)
+        if wrote < 0
+            return EFAULT
+        g_passwd_len = wrote
+        return install_named(IDENT_PASSWD, false, n)
+    let wrote: i64 = write_group(view, @g_group)
+    if wrote < 0
+        return EFAULT
+    g_group_len = wrote
+    install_named(IDENT_GROUP, false, n)
+
+fn read_stored(src: [u8], total: i64, fd: i64, va: u64, count: u64) -> i64
+    if count == 0
+        return 0
+    if total < 0
+        return EFAULT
+    let pos: i64 = g_fds.pos_of(fd)
+    if pos >= total
+        return 0
+    var want: i64 = as_count(count)
+    if want > total - pos
+        want = total - pos
+    let copied: i64 = copy_to_user_at(va, src, pos, want)
+    if copied < 0
+        return copied
+    g_fds.set_pos(fd, pos + want)
+    want
+
+fn ioctl_tty(request: u64, arg: u64) -> i64
+    if request == TIOCGWINSZ
+        var raw: [8]u8 = [0; 8]
+        raw[0] = 24 as u8
+        raw[2] = 80 as u8
+        return copy_to_user_at(arg, @raw, 0, 8)
+    if request == TCGETS
+        return copy_to_user_at(arg, @g_termios, 0, TERM_BYTES)
+    if request == TCSETS
+        return copy_from_user(arg, @g_termios, TERM_BYTES)
+    if request == TIOCGPGRP
+        var pgrp: [4]u8 = [0; 4]
+        put_i32(@pgrp, 0, g_fg)
+        return copy_to_user_at(arg, @pgrp, 0, 4)
+    if request == TIOCSPGRP
+        var pgrp: [4]u8 = [0; 4]
+        let got: i64 = copy_from_user(arg, @pgrp, 4)
+        if got < 0
+            return got
+        g_fg = i32_at(@pgrp, 0)
+        return 0
+    EINVAL
+
+fn boot_task(elf_len: u64)
+    g_cur = 0
+    g_next_pid = 2
+    g_fg = 1
+    g_elf_len = elf_len
+    g_tasks[0].kind = RunKind.Running
+    g_tasks[0].pid = 1
+    g_tasks[0].ppid = 0
+    g_tasks[0].pgid = 1
+    g_tasks[0].sid = 1
+    g_tasks[0].cr3 = PT_GPA
+    let fds: FdTable = g_fds
+    g_tasks[0].fds = fds
+    let brk: GuestBreak = g_break
+    g_tasks[0].brk = brk
+    let anon: AnonSpace = g_anon
+    g_tasks[0].anon = anon
+    termios_init()
+    note_span(USER_LO, USER_HI)
+    note_span(STACK_LO, STACK_HI)
+
+pub fn pf_handle()
+    let err: u64 = load_u64(PF_ERR_GPA)
+    let cr2: u64 = load_u64(PF_CR2_GPA)
+    let from_user: bool = (err & 4) != 0
+    let write: bool = (err & 2) != 0
+    if from_user and write and fix_fault(cr2)
+        return
+    let _dead: i64 = stop()
+
+pub fn gp_handle()
+    let _dead: i64 = stop()
+
+pub fn ud_handle()
+    let _dead: i64 = stop()
+
+fn write_gate(vector: i64, handler: u64)
+    if vector < 0 or vector >= 256
+        return
+    let at: u64 = IDT_GPA + (vector as u64) * 16
+    put_byte(at, (handler & 0xFF) as u8)
+    put_byte(at + 1, ((handler >> 8) & 0xFF) as u8)
+    put_byte(at + 2, 0x10 as u8)
+    put_byte(at + 3, 0)
+    put_byte(at + 4, 0)
+    put_byte(at + 5, 0x8E as u8)
+    put_byte(at + 6, ((handler >> 16) & 0xFF) as u8)
+    put_byte(at + 7, ((handler >> 24) & 0xFF) as u8)
+    store_u64(at + 8, handler >> 32)
+
+fn install_idt()
+    let pf: u64 = pf_handle as u64
+    let gp: u64 = gp_handle as u64
+    let ud: u64 = ud_handle as u64
+    if pf == 0 or gp == 0 or ud == 0
+        return
+    zero_page(IDT_GPA)
+    zero_page(TSS_GPA)
+    write_gate(14, pf_entry as u64)
+    write_gate(13, gp_entry as u64)
+    write_gate(6, ud_entry as u64)
+    store_u64(TSS_GPA + 4, KSTACK_RSP)
+    put_byte(TSS_GPA + 102, 104 as u8)
+    put_byte(TSS_GPA + 103, 0)
+    put_byte(IDTR_GPA, 0xFF as u8)
+    put_byte(IDTR_GPA + 1, 0x0F as u8)
+    store_u64(IDTR_GPA + 2, IDT_GPA)
+    asm x86_64:
+        movabs $0x103100, %rax
+        lidt (%rax)
+        movw $0x38, %ax
+        ltr %ax
 
 fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64
     if nr == LINUX_READ
@@ -729,17 +2506,27 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
     if nr == LINUX_UNAME
         return linux_uname(a1)
     if nr == LINUX_IOCTL
-        return linux_ioctl(a1, a2)
+        return linux_ioctl(a1, a2, a3)
     if nr == LINUX_WRITEV
         return linux_writev(a1, a2, a3)
     if nr == LINUX_GETPID
-        return 1
+        return self_pid()
     if nr == LINUX_GETPPID
+        if task_ok(g_cur)
+            return g_tasks[g_cur].ppid
         return 0
     if nr == LINUX_GETUID or nr == LINUX_GETEUID or nr == LINUX_GETGID or nr == LINUX_GETEGID
-        return 0
+        return SESSION_UID
     if nr == LINUX_FCNTL
-        return linux_fcntl(a1, a2)
+        return linux_fcntl(a1, a2, a3)
+    if nr == LINUX_PIPE
+        return linux_pipe(a1, 0)
+    if nr == LINUX_PIPE2
+        return linux_pipe(a1, a2)
+    if nr == LINUX_DUP
+        return linux_dup(a1)
+    if nr == LINUX_DUP2
+        return linux_dup2(a1, a2)
     if nr == LINUX_GETDENTS
         return linux_getdents(a1, a2, a3)
     if nr == LINUX_OPENAT
@@ -749,17 +2536,38 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
     if nr == LINUX_ARCH_PRCTL
         return linux_arch(a1, a2)
     if nr == LINUX_SET_TID
-        return 1
+        return self_pid()
     if nr == LINUX_RT_SIGACTION
-        return linux_sigaction(a3, a4)
+        return linux_sigaction(a1, a2, a3, a4)
     if nr == LINUX_RT_SIGPROCMASK
-        return linux_sigmask(a3, a4)
+        return linux_sigmask(a1, a2, a3, a4)
+    if nr == LINUX_FORK
+        return linux_fork()
+    if nr == LINUX_EXECVE
+        return linux_exec(a1, a2, a3)
+    if nr == LINUX_WAIT4
+        return linux_wait4(a1, a2, a3)
+    if nr == LINUX_KILL
+        return linux_kill(a1, a2)
+    if nr == LINUX_NANOSLEEP
+        return linux_nanosleep(a1, a2)
+    if nr == LINUX_SETPGID
+        return linux_setpgid(a1, a2)
+    if nr == LINUX_GETPGID
+        return linux_getpgid(a1)
+    if nr == LINUX_GETPGRP
+        return linux_getpgrp()
+    if nr == LINUX_SETSID
+        return linux_setsid()
     let wrote: i64 = log_enosys(nr)
     if wrote < 0
         return ENOSYS
     ENOSYS
 
 pub fn lxk_on_syscall() -> i64
+    g_yield = false
+    g_sleep_ms = 0
+    capture()
     let nr: u64 = load_u64(SAVE_GPA + SAVE_NR)
     let a1: u64 = load_u64(SAVE_GPA + SAVE_RDI)
     let a2: u64 = load_u64(SAVE_GPA + SAVE_RSI)
@@ -767,10 +2575,12 @@ pub fn lxk_on_syscall() -> i64
     let a4: u64 = load_u64(SAVE_GPA + SAVE_R10)
     let a5: u64 = load_u64(SAVE_GPA + SAVE_R8)
     let a6: u64 = load_u64(SAVE_GPA + SAVE_R9)
-    linux_syscall(nr, a1, a2, a3, a4, a5, a6)
+    let result: i64 = linux_syscall(nr, a1, a2, a3, a4, a5, a6)
+    finish(result)
+    0
 
 fn user_gpa(va: u64, len: u64) -> Option<u64>
-    g_tables.translate_user(va, len)
+    guest_translate(va, len)
 
 fn build_stack(page: Span<u8>, entry: u64, phdr: u64, phent: u64, phnum: u64) -> Option<u64>
     if g_argc == 0
@@ -844,6 +2654,7 @@ fn boot_guest() -> i64
     match kept
         Some(_) => pass
         None => return stop()
+    boot_task(mail.elf_len)
     enter_user(image.entry, rsp)
     stop()
 
@@ -855,6 +2666,7 @@ pub fn lxk_main() -> i64
     wrmsr(MSR_STAR, STAR)
     wrmsr(MSR_LSTAR, syscall_entry as u64)
     wrmsr(MSR_SFMASK, SFMASK)
+    install_idt()
     boot_guest()
 
 # Drop to ring 3. The frame is rip, user code, flags, the user stack, user data.
@@ -888,6 +2700,7 @@ pub fn lxk_entry()
 pub fn syscall_entry()
     asm x86_64:
         movabs %rax, 0x100600
+        movabs %rax, 0x100650
         movq %rcx, %rax
         movabs %rax, 0x100608
         movq %r11, %rax
@@ -906,8 +2719,24 @@ pub fn syscall_entry()
         movabs %rax, 0x100640
         movq %r9, %rax
         movabs %rax, 0x100648
+        movabs $0x100840, %rax
+        movq %rbx, (%rax)
+        movq %rbp, 8(%rax)
+        movq %r12, 16(%rax)
+        movq %r13, 24(%rax)
+        movq %r14, 32(%rax)
+        movq %r15, 40(%rax)
         movabs $0x3FFFF0, %rsp
         call lxk_on_syscall
+        movabs $0x100840, %r11
+        movq (%r11), %rbx
+        movq 8(%r11), %rbp
+        movq 16(%r11), %r12
+        movq 24(%r11), %r13
+        movq 32(%r11), %r14
+        movq 40(%r11), %r15
+        movabs $0x100650, %r11
+        movq (%r11), %rax
         movabs $0x100620, %r11
         movq (%r11), %rdi
         movabs $0x100628, %r11
@@ -927,3 +2756,77 @@ pub fn syscall_entry()
         movabs $0x100610, %r11
         movq (%r11), %r11
         sysretq
+
+# A user write fault. The error code is still on the stack; nine pushes
+# leave the call 16-byte aligned. addq drops the error code before iretq.
+[[naked]]
+pub fn pf_entry()
+    asm x86_64:
+        cld
+        pushq %rax
+        pushq %rcx
+        pushq %rdx
+        pushq %rsi
+        pushq %rdi
+        pushq %r8
+        pushq %r9
+        pushq %r10
+        pushq %r11
+        movq 72(%rsp), %rax
+        movabs $0x100690, %rdx
+        movq %rax, (%rdx)
+        movq %cr2, %rax
+        movabs $0x100698, %rdx
+        movq %rax, (%rdx)
+        call pf_handle
+        popq %r11
+        popq %r10
+        popq %r9
+        popq %r8
+        popq %rdi
+        popq %rsi
+        popq %rdx
+        popq %rcx
+        popq %rax
+        addq $8, %rsp
+        iretq
+
+# General protection. The processor pushed an error code, so the frame
+# matches a page fault. Direction is cleared before the handler runs.
+[[naked]]
+pub fn gp_entry()
+    asm x86_64:
+        cld
+        pushq %rax
+        pushq %rcx
+        pushq %rdx
+        pushq %rsi
+        pushq %rdi
+        pushq %r8
+        pushq %r9
+        pushq %r10
+        pushq %r11
+        call gp_handle
+        1:
+        hlt
+        jmp 1b
+
+# Invalid opcode. No error code, so a zero keeps the call aligned.
+[[naked]]
+pub fn ud_entry()
+    asm x86_64:
+        cld
+        pushq $0
+        pushq %rax
+        pushq %rcx
+        pushq %rdx
+        pushq %rsi
+        pushq %rdi
+        pushq %r8
+        pushq %r9
+        pushq %r10
+        pushq %r11
+        call ud_handle
+        1:
+        hlt
+        jmp 1b

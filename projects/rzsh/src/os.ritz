@@ -25,7 +25,7 @@ import ritzlib.result
 import ritzlib.gvec
 import ritzlib.option
 import ritzlib.path { path_absolute }
-import ritzlib.span { Span }
+import ritzlib.span { Span, span_from_ptr }
 import ritzlib.os.env { env_iter }
 import ritzlib.string
 import ritzlib.strview { StrView }
@@ -273,16 +273,16 @@ pub fn os_spawn_io(
         return Err(SpawnError.NotFound)
     return Ok(pid)
 
-# The spawn_io call a resolved `path` makes, or -1.
+# Kernel ENOTNATIVE: the file is a Linux ELF, so /bin/lx runs it.
+const NOT_NATIVE: i32 = 256
+
+# The spawn_io call a resolved `path` makes, or the errno it failed with.
 [[target_os = "harland"]]
-fn spawn_io_path(
+fn spawn_configured(
     path: StrView, args: Span<StrView>, entries: [StrView],
     stdin_fd: i32, stdout_fd: i32, stderr_fd: i32
-) -> i32
-    var absolute: String = match path_absolute(path)
-        Ok(resolved) => resolved
-        Err(_) => return -1
-    var cmd: Command = command(absolute.as_view(), args)
+) -> Result<i32, Errno>
+    var cmd: Command = command(path, args)
     let fi: Fd = fd_borrow(stdin_fd)
     let fo: Fd = fd_borrow(stdout_fd)
     let fe: Fd = fd_borrow(stderr_fd)
@@ -296,10 +296,47 @@ fn spawn_io_path(
     if display.is_type(CAP_TYPE_DISPLAY)
         match cmd.seed_cap(@display)
             Ok(_) => pass
-            Err(_) => return -1
+            Err(e) => return Err(e)
     match cmd.spawn()
-        Ok(child) => child.pid()
+        Ok(child) => Ok(child.pid())
+        Err(e) => Err(e)
+
+# `/bin/lx` runs `path`, with the caller's argv after the path.
+[[target_os = "harland"]]
+fn launch_foreign(
+    path: StrView, args: Span<StrView>, entries: [StrView],
+    stdin_fd: i32, stdout_fd: i32, stderr_fd: i32
+) -> i32
+    let count: i64 = args.len
+    if count < 0 or count > 30
+        return -1
+    var argv: [32]StrView
+    argv[0] = "/bin/lx"
+    argv[1] = path
+    var i: i64 = 0
+    while i < count
+        argv[i + 2] = args[i]
+        i += 1
+    let launched: Span<StrView> = span_from_ptr<StrView>(@argv[0] as *StrView, count + 2)
+    match spawn_configured("/bin/lx", launched, entries, stdin_fd, stdout_fd, stderr_fd)
+        Ok(pid) => pid
         Err(_) => -1
+
+# The spawn_io call a resolved `path` makes, or -1.
+[[target_os = "harland"]]
+fn spawn_io_path(
+    path: StrView, args: Span<StrView>, entries: [StrView],
+    stdin_fd: i32, stdout_fd: i32, stderr_fd: i32
+) -> i32
+    var absolute: String = match path_absolute(path)
+        Ok(resolved) => resolved
+        Err(_) => return -1
+    match spawn_configured(absolute.as_view(), args, entries, stdin_fd, stdout_fd, stderr_fd)
+        Ok(pid) => pid
+        Err(e) =>
+            if e.code() != NOT_NATIVE
+                return -1
+            launch_foreign(absolute.as_view(), args, entries, stdin_fd, stdout_fd, stderr_fd)
 
 # ============================================================================
 # Process and file-descriptor control (pipes, redirection)
