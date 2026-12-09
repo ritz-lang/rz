@@ -212,6 +212,36 @@ pub fn f(p: *Big, s: *Holder) -> i32
     var x: Big = s.b
     return x.n
 """,
+    # A variant payload (a local, a deref, a struct literal; tagged and user
+    # enums) is a pointer copy into the variant's slot: a first-class one is
+    # split per byte by SROA, which stalls clang -O2's SLP vectorizer.
+    "variant_ok_local": """
+enum Why
+    Bad
+
+pub fn f(p: *Big) -> Result<Big, Why>
+    var x: Big = *p
+    Ok(x)
+""",
+    "variant_some_deref": """
+pub fn f(p: *Big) -> Option<Big>
+    Some(*p)
+""",
+    "variant_ok_literal": """
+enum Why
+    Bad
+
+pub fn f(n: i32) -> Result<Big, Why>
+    Ok(Big { buf: [0; 512], n: n })
+""",
+    "variant_user_enum": """
+enum Slot
+    Empty
+    Full(Big)
+
+pub fn f(p: *Big) -> Slot
+    Slot.Full(*p)
+""",
 }
 
 STORE_BIG = re.compile(r'^\s*store\s+%"?[\w.$]*Big"?\s+%')
