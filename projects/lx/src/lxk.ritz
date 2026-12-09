@@ -4,7 +4,9 @@
 # without leaving the guest; vmmcall is the hypercall. The save-area and
 # stack immediates in those two blocks are layout.SAVE_GPA and
 # layout.KSTACK_RSP - 8. brk and anonymous mmap stay in the guest page
-# tables. A file call is a hypercall on a host descriptor.
+# tables. A file call is a hypercall on a host descriptor. A read the host
+# cannot answer yet is posted at RING_GPA; the task waits and the vCPU
+# halts so the host can finish the read.
 
 import ritzlib.harland.abi { FileKind }
 import ritzlib.harland.stat { Stat }
@@ -22,21 +24,23 @@ import lib.layout {
     F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, FD_CLOEXEC, IDT_GPA,
     IDTR_GPA, KSTACK_RSP, LINUX_ARCH_PRCTL, LINUX_BRK, LINUX_CLOSE, LINUX_DUP,
     LINUX_DUP2, LINUX_EXECVE, LINUX_EXIT, LINUX_EXIT_GROUP, LINUX_FCNTL,
-    LINUX_FORK, LINUX_FSTAT, LINUX_GETDENTS, LINUX_GETEGID, LINUX_GETEUID,
+    LINUX_FORK, LINUX_FSTAT, LINUX_FUTEX, LINUX_GETDENTS, LINUX_GETEGID, LINUX_GETEUID,
     LINUX_GETGID, LINUX_GETPGID, LINUX_GETPGRP, LINUX_GETPID, LINUX_GETPPID,
-    LINUX_GETUID, LINUX_IOCTL, LINUX_KILL, LINUX_LSTAT, LINUX_MMAP,
+    LINUX_GETTID, LINUX_GETUID, LINUX_IOCTL, LINUX_KILL, LINUX_LSTAT, LINUX_MMAP,
     LINUX_MPROTECT, LINUX_MUNMAP, LINUX_NANOSLEEP, LINUX_NEWFSTATAT, LINUX_OPEN,
-    LINUX_OPENAT, LINUX_PIPE, LINUX_PIPE2, LINUX_READ, LINUX_RT_SIGACTION,
-    LINUX_RT_SIGPROCMASK, LINUX_SET_TID, LINUX_SETPGID, LINUX_SETSID, LINUX_STAT,
-    LINUX_UNAME, LINUX_WAIT4, LINUX_WRITE, LINUX_WRITEV, LOG_GPA, MAIL_GPA,
+    LINUX_OPENAT, LINUX_PIPE, LINUX_PIPE2, LINUX_POLL, LINUX_READ, LINUX_RT_SIGACTION,
+    LINUX_RT_SIGPROCMASK, LINUX_SCHED_SETSCHEDULER, LINUX_SCHED_YIELD, LINUX_SET_ROBUST,
+    LINUX_SET_TID, LINUX_SETPGID, LINUX_SETSID, LINUX_STAT,
+    LINUX_UNAME, LINUX_WAIT4, LINUX_WRITE, LINUX_WRITEV, LINUX_CLONE, LOG_GPA, MAIL_GPA,
     MAIL_LEN, MAP_ANONYMOUS, MAP_FIXED, MSR_FS_BASE, MSR_LSTAR, MSR_SFMASK,
     MSR_STAR, NATIVE_CLOSE, NATIVE_EXIT, NATIVE_FSTAT, NATIVE_GETDENTS,
     NATIVE_OPEN, NATIVE_POLL, NATIVE_READ, NATIVE_STAT, NATIVE_WRITE, O_CLOEXEC,
-    PAGE, PF_CR2_GPA, PF_ERR_GPA, PT_ARENA, PT_ARENA_PAGES, PT_GPA, PT_PAGES,
+    PAGE, CPU_GPA, GDT_GPA, PARK_GPA, PF_CR2_GPA, PF_ERR_GPA, PT_ARENA, PT_ARENA_PAGES, PT_GPA,
+    PT_PAGES, RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE,
     SAVE_GPA, SAVE_NR, SAVE_R10, SAVE_R11, SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX,
     SAVE_RDI, SAVE_RDX, SAVE_RSI, SAVE_RSP, SESSION_UID, SFMASK, STACK_HI,
     STACK_LO, STAR, TCGETS, TCSETS, TIOCGPGRP, TIOCSPGRP, TIOCGWINSZ, TSS_GPA,
-    U64_MAX, USER_HI, USER_LO, USER_RFLAGS, USER_SAVE, WNOHANG,
+    U64_MAX, USER_HI, USER_LO, USER_RFLAGS, USER_SAVE, VCPU1_GPA, WNOHANG,
 }
 import lib.linux {
     LINUX_STAT_BYTES, PROC_ROOT, PROC_SELF, UNAME_BYTES, ProcHit, StatClass,
@@ -49,9 +53,15 @@ import lib.space { AnonPlace, anon_bytes, AnonSpace, GuestBreak }
 import lib.stack { write_linux_argv, write_linux_stack }
 import lib.pipebuf { PipeBuf, Xfer, PIPE_READ, PIPE_WRITE }
 import lib.cow { fault_plan, pte_private, pte_share, ref_index, FaultPlan, PTE_LEAF }
+import lib.cloneask { decode_clone }
+import lib.futex {
+    decode_futex, park_waiter, plan_requeue, plan_wake, word_matches, FutexCmd,
+    MoveCount, Waiter, FUTEX_BITSET_ANY,
+}
+import lib.hyring { ring_pending, ring_submit, ring_take_done, OP_READ }
 import lib.proc {
-    next_run, pick_wait, sig_fate, status_exited, status_signaled, NextRun,
-    RunKind, SigFate, WaitPick, WaitRow,
+    next_after, next_run, pick_wait, sig_fate, status_exited, status_signaled,
+    NextRun, RunKind, SigFate, WaitPick, WaitRow,
 }
 import lib.ttyline { line_event, LFLAG_ECHO, LFLAG_ICANON, LineEvent }
 import lib.ident { write_group, write_passwd }
@@ -99,6 +109,12 @@ struct Task
     regs: TaskRegs
     handler: [32]u64
     mask: u64
+    thread: bool
+    tgid: i64
+    clear_tid: u64
+    files: i64
+    vcpu: i64
+    vm: i64
 
 # The leaf word of one user address: the table that holds it, and the word.
 struct LeafRef
@@ -124,7 +140,15 @@ var g_fg: i64
 var g_arena_next: i64
 var g_refs: [4096]i64
 var g_cow_used: [256]u8
-var g_tasks: [4]Task
+var g_tasks: [8]Task
+var g_fwait: [8]Waiter
+var g_wake_ids: [8]i64
+var g_cpu: i64
+var g_handed: bool
+var g_pfds: [128]u8
+var g_hostfds: [128]u8
+var g_poll_map: [16]i64
+var g_ring: [224]u8
 var g_tty: [1024]u8
 var g_tty_head: i64
 var g_tty_len: i64
@@ -139,7 +163,14 @@ var g_group_len: i64
 
 const FD_SLOTS: u64 = 16
 const PIPE_SLOTS: i64 = 4
-const TASK_CAP: i64 = 4
+const TASK_CAP: i64 = 8
+const RING_BYTES: i64 = 224
+const POLL_MAX: i64 = 16
+const POLL_FD: i64 = 8
+const POLL_NVAL: u8 = 0x20
+const HOST_READ_MAX: u64 = 256
+const FUTEX_VM_SHIFT: u64 = 48
+const FUTEX_ADDR_MASK: u64 = 0x0000FFFFFFFFFFFF
 const SIG_CAP: i64 = 32
 const TTY_CAP: i64 = 1024
 const TERM_BYTES: i64 = 60
@@ -508,6 +539,53 @@ fn linux_write(fd: u64, va: u64, count: u64) -> i64
                 Some(gpa) => hypercall(NATIVE_WRITE, host, gpa as i64, n as i64, 0)
                 None => EFAULT
 
+fn ring_pull()
+    var i: i64 = 0
+    while i < RING_BYTES
+        g_ring[i] = load_byte(RING_GPA + (i as u64))
+        i += 1
+
+fn ring_push()
+    var i: i64 = 0
+    while i < RING_BYTES
+        put_byte(RING_GPA + (i as u64), g_ring[i])
+        i += 1
+
+fn ring_is_pending() -> bool
+    ring_pull()
+    ring_pending(@g_ring, RING_COUNT)
+
+# One host fd. None when the host poll fails, so the caller posts the read
+# instead of blocking this vCPU inside the hypercall.
+fn poll_host(host: i64, wait_ms: i64) -> Option<bool>
+    var i: i64 = 0
+    while i < 8
+        g_poll[i] = 0
+        i += 1
+    put_i32(@g_poll, 0, host)
+    g_poll[4] = POLLIN_BIT
+    let got: i64 = hypercall(NATIVE_POLL, @g_poll[0] as i64, 1, wait_ms, 0)
+    if got < 0
+        return None
+    if got == 0
+        return Some(false)
+    Some((g_poll[6] & POLLIN_BIT) != 0)
+
+fn post_read(host: i64, gpa: u64, n: u64) -> bool
+    ring_pull()
+    match ring_submit(@g_ring, RING_COUNT, OP_READ, host as u64, gpa, n, g_cur as u64)
+        Some(_) =>
+            ring_push()
+            true
+        None => false
+
+fn park_for_read()
+    if not task_ok(g_cur)
+        return
+    g_tasks[g_cur].kind = RunKind.Waiting
+    g_tasks[g_cur].retry = false
+    g_tasks[g_cur].sleep_left = 0
+
 fn linux_read_host(fd: i64, va: u64, count: u64) -> i64
     let host: i64 = g_fds.host_of(fd)
     if host < 0
@@ -516,8 +594,21 @@ fn linux_read_host(fd: i64, va: u64, count: u64) -> i64
         return 0
     let n: u64 = cap_len(va, count)
     match guest_translate(va, n)
-        Some(gpa) => hypercall(NATIVE_READ, host, gpa as i64, n as i64, 0)
         None => EFAULT
+        Some(gpa) =>
+            var posted: bool = false
+            match poll_host(host, 0)
+                Some(ready) =>
+                    if not ready
+                        posted = true
+                None => posted = true
+            if not posted
+                return hypercall(NATIVE_READ, host, gpa as i64, n as i64, 0)
+            if post_read(host, gpa, n)
+                park_for_read()
+                return 0
+            g_yield = true
+            0
 
 fn linux_read_proc(fd: i64, va: u64, count: u64) -> i64
     let id: i64 = g_fds.proc_of(fd)
@@ -990,7 +1081,48 @@ fn close_all()
                     pass
         fd += 1
 
+fn store_user_i32(va: u64, value: i64) -> i64
+    if va == 0
+        return EFAULT
+    var raw: [4]u8 = [0; 4]
+    put_i32(@raw, 0, value)
+    copy_to_user_at(va, @raw, 0, 4)
+
+fn wake_listed(n: i64)
+    var i: i64 = 0
+    while i < n and i < g_wake_ids.len
+        let slot: i64 = g_wake_ids[i]
+        if task_ok(slot)
+            match g_tasks[slot].kind
+                RunKind.Waiting =>
+                    if g_tasks[slot].retry or g_tasks[slot].sleep_left != 0 or g_tasks[slot].stopped
+                        pass
+                    else
+                        g_tasks[slot].regs.rax = 0
+                        g_tasks[slot].retry = false
+                        g_tasks[slot].kind = RunKind.Ready
+                RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
+        i += 1
+
+fn thread_exit()
+    if not task_ok(g_cur)
+        return
+    let addr: u64 = g_tasks[g_cur].clear_tid
+    if addr != 0
+        let wrote: i64 = store_user_i32(addr, 0)
+        if wrote < 0
+            pass
+        let n: i64 = plan_wake(@g_fwait, futex_key(addr), 1, 0, false, @g_wake_ids)
+        wake_listed(n)
+    g_tasks[g_cur].status = 0
+    g_tasks[g_cur].kind = RunKind.Zombie
+    g_tasks[g_cur].thread = true
+    g_tasks[g_cur].retry = false
+
 fn linux_exit(code: u64) -> i64
+    if task_ok(g_cur) and (g_tasks[g_cur].thread or same_group_live())
+        thread_exit()
+        return 0
     if other_live() and task_ok(g_cur)
         close_all()
         g_tasks[g_cur].status = status_exited((code as i64) & 255)
@@ -999,6 +1131,13 @@ fn linux_exit(code: u64) -> i64
         wake_parent(g_cur)
         wake_retry()
         return 0
+    if g_argc == 0
+        return hypercall(NATIVE_EXIT, code as i64, 0, 0, 0)
+    store_u64(EXIT_GPA, EXIT_MAGIC)
+    store_u64(EXIT_GPA + 8, code)
+    stop()
+
+fn linux_exit_group(code: u64) -> i64
     if g_argc == 0
         return hypercall(NATIVE_EXIT, code as i64, 0, 0, 0)
     store_u64(EXIT_GPA, EXIT_MAGIC)
@@ -1435,6 +1574,85 @@ fn self_pid() -> i64
         return 1
     g_tasks[g_cur].pid
 
+fn self_tgid() -> i64
+    if not task_ok(g_cur)
+        return 1
+    let id: i64 = g_tasks[g_cur].tgid
+    if id == 0
+        return g_tasks[g_cur].pid
+    id
+
+fn files_owner(slot: i64) -> i64
+    if not task_ok(slot)
+        return slot
+    let owner: i64 = g_tasks[slot].files
+    if not task_ok(owner)
+        return slot
+    owner
+
+fn vm_owner(slot: i64) -> i64
+    if not task_ok(slot)
+        return slot
+    let owner: i64 = g_tasks[slot].vm
+    if not task_ok(owner)
+        return slot
+    owner
+
+# A free slot that another live task still uses as its file or address owner.
+fn slot_owned(slot: i64) -> bool
+    var i: i64 = 0
+    while i < TASK_CAP
+        if i != slot
+            match g_tasks[i].kind
+                RunKind.Ready | RunKind.Running | RunKind.Waiting =>
+                    if g_tasks[i].files == slot or g_tasks[i].vm == slot
+                        return true
+                RunKind.Free | RunKind.Zombie => pass
+        i += 1
+    false
+
+fn kind_on_cpu(slot: i64) -> RunKind
+    if g_tasks[slot].vcpu != g_cpu
+        return RunKind.Free
+    g_tasks[slot].kind
+
+fn host_waiter() -> bool
+    var i: i64 = 0
+    while i < TASK_CAP
+        if g_tasks[i].vcpu == g_cpu
+            match g_tasks[i].kind
+                RunKind.Waiting =>
+                    if g_tasks[i].retry or g_tasks[i].sleep_left > 0 or g_tasks[i].stopped
+                        return true
+                RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
+        i += 1
+    false
+
+fn other_cpu_ready() -> bool
+    var i: i64 = 0
+    while i < TASK_CAP
+        if g_tasks[i].vcpu != g_cpu
+            match g_tasks[i].kind
+                RunKind.Ready | RunKind.Running => return true
+                RunKind.Free | RunKind.Waiting | RunKind.Zombie => pass
+        i += 1
+    false
+
+fn same_group_live() -> bool
+    if not task_ok(g_cur)
+        return false
+    let group: i64 = g_tasks[g_cur].tgid
+    var i: i64 = 0
+    while i < TASK_CAP
+        if i != g_cur
+            match g_tasks[i].kind
+                RunKind.Ready | RunKind.Running | RunKind.Waiting =>
+                    if g_tasks[i].tgid == group
+                        return true
+                RunKind.Free | RunKind.Zombie => pass
+        i += 1
+    false
+
 fn find_pid(pid: i64) -> i64
     var i: i64 = 0
     while i < TASK_CAP
@@ -1499,12 +1717,17 @@ fn plant(slot: i64)
 fn snapshot()
     if not task_ok(g_cur)
         return
+    match g_tasks[g_cur].kind
+        RunKind.Free => return
+        RunKind.Ready | RunKind.Running | RunKind.Waiting | RunKind.Zombie => pass
+    let files: i64 = files_owner(g_cur)
+    let vm: i64 = vm_owner(g_cur)
     let fds: FdTable = g_fds
     let brk: GuestBreak = g_break
     let anon: AnonSpace = g_anon
-    g_tasks[g_cur].fds = fds
-    g_tasks[g_cur].brk = brk
-    g_tasks[g_cur].anon = anon
+    g_tasks[files].fds = fds
+    g_tasks[vm].brk = brk
+    g_tasks[vm].anon = anon
 
 fn park_current()
     if not task_ok(g_cur)
@@ -1516,9 +1739,11 @@ fn park_current()
 fn adopt(slot: i64)
     if not task_ok(slot)
         return
-    let fds: FdTable = g_tasks[slot].fds
-    let brk: GuestBreak = g_tasks[slot].brk
-    let anon: AnonSpace = g_tasks[slot].anon
+    let files: i64 = files_owner(slot)
+    let vm: i64 = vm_owner(slot)
+    let fds: FdTable = g_tasks[files].fds
+    let brk: GuestBreak = g_tasks[vm].brk
+    let anon: AnonSpace = g_tasks[vm].anon
     g_fds = fds
     g_break = brk
     g_anon = anon
@@ -1576,33 +1801,55 @@ fn wake_parent(slot: i64)
                 g_tasks[parent].kind = RunKind.Ready
         RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
 
+fn park_halt() -> i64
+    store_u64(PARK_GPA, 1)
+    while true
+        asm x86_64:
+            hlt
+
 fn schedule()
+    var yield_once: bool = g_handed
+    g_handed = false
     loop
-        var kinds: [4]RunKind
+        var kinds: [8]RunKind
         var i: i64 = 0
         while i < TASK_CAP
-            kinds[i] = g_tasks[i].kind
+            kinds[i] = kind_on_cpu(i)
             i += 1
-        match next_run(@kinds, g_cur)
+        let choice: NextRun = if yield_once then next_after(@kinds, g_cur) else next_run(@kinds, g_cur)
+        yield_once = false
+        match choice
             NextRun.Same =>
                 plant(g_cur)
                 return
             NextRun.Other(n) =>
+                if n == g_cur
+                    plant(g_cur)
+                    return
                 snapshot()
                 park_current()
                 adopt(n)
                 return
             NextRun.Idle =>
-                if not anyone_waiting()
+                if host_waiter() and not other_cpu_ready() and not ring_is_pending()
+                    host_progress()
+                else if not anyone_waiting() and not other_cpu_ready() and not ring_is_pending()
                     plant(g_cur)
                     return
-                host_progress()
+                else
+                    let _parked: i64 = park_halt()
 
 fn finish(result: i64)
     if not task_ok(g_cur)
         return
+    if g_handed
+        schedule()
+        return
     match g_tasks[g_cur].kind
-        RunKind.Zombie => pass
+        RunKind.Zombie =>
+            if g_tasks[g_cur].thread
+                snapshot()
+                free_thread(g_cur)
         RunKind.Waiting =>
             if g_tasks[g_cur].stopped
                 pass
@@ -1971,11 +2218,34 @@ fn linux_nanosleep(req: u64, rem: u64) -> i64
             return cleared
     0
 
+fn drop_waiter(task: i64)
+    var i: i64 = 0
+    while i < TASK_CAP
+        if g_fwait[i].live and g_fwait[i].task == task
+            g_fwait[i].live = false
+        i += 1
+
+fn free_thread(slot: i64)
+    if not task_ok(slot)
+        return
+    drop_waiter(slot)
+    g_tasks[slot].kind = RunKind.Free
+    g_tasks[slot].thread = false
+    g_tasks[slot].clear_tid = 0
+    g_tasks[slot].pid = 0
+    g_tasks[slot].status = 0
+    g_tasks[slot].retry = false
+    g_tasks[slot].stopped = false
+    g_tasks[slot].sleep_left = 0
+    g_tasks[slot].vcpu = 0
+
 fn alloc_task() -> i64
     var i: i64 = 0
     while i < TASK_CAP
         match g_tasks[i].kind
-            RunKind.Free => return i
+            RunKind.Free =>
+                if not slot_owned(i)
+                    return i
             RunKind.Ready | RunKind.Running | RunKind.Waiting | RunKind.Zombie => pass
         i += 1
     -1
@@ -2023,8 +2293,14 @@ fn linux_fork() -> i64
     let fs: u64 = g_tasks[g_cur].fs_base
     g_tasks[child].pid = pid
     g_tasks[child].ppid = parent
+    g_tasks[child].tgid = pid
     g_tasks[child].pgid = pgid
     g_tasks[child].sid = sid
+    g_tasks[child].thread = false
+    g_tasks[child].clear_tid = 0
+    g_tasks[child].files = child
+    g_tasks[child].vm = child
+    g_tasks[child].vcpu = g_tasks[g_cur].vcpu
     g_tasks[child].retry = false
     g_tasks[child].stopped = false
     g_tasks[child].sleep_left = 0
@@ -2050,21 +2326,28 @@ fn reap(idx: i64, status_ptr: u64) -> i64
         if copied < 0
             return copied
     let gone: u64 = g_tasks[idx].cr3
-    if gone != 0 and (gone & PTE_ADDR) != PT_GPA
+    let threaded: bool = g_tasks[idx].thread
+    if not threaded and gone != 0 and (gone & PTE_ADDR) != PT_GPA
         drop_level(gone & PTE_ADDR, 0)
     g_tasks[idx].kind = RunKind.Free
     g_tasks[idx].pid = 0
     g_tasks[idx].ppid = 0
+    g_tasks[idx].tgid = 0
     g_tasks[idx].pgid = 0
     g_tasks[idx].status = 0
     g_tasks[idx].stopped = false
     g_tasks[idx].retry = false
+    g_tasks[idx].thread = false
+    g_tasks[idx].clear_tid = 0
+    g_tasks[idx].files = 0
+    g_tasks[idx].vm = 0
+    g_tasks[idx].vcpu = 0
     g_tasks[idx].cr3 = 0
     pid
 
 fn linux_wait4(which_u: u64, status_ptr: u64, options: u64) -> i64
     let which: i64 = which_u as i64
-    var rows: [4]WaitRow
+    var rows: [8]WaitRow
     var i: i64 = 0
     while i < TASK_CAP
         var dead: bool = false
@@ -2414,9 +2697,15 @@ fn boot_task(elf_len: u64)
     g_elf_len = elf_len
     g_tasks[0].kind = RunKind.Running
     g_tasks[0].pid = 1
+    g_tasks[0].tgid = 1
     g_tasks[0].ppid = 0
     g_tasks[0].pgid = 1
     g_tasks[0].sid = 1
+    g_tasks[0].thread = false
+    g_tasks[0].clear_tid = 0
+    g_tasks[0].files = 0
+    g_tasks[0].vm = 0
+    g_tasks[0].vcpu = 0
     g_tasks[0].cr3 = PT_GPA
     let fds: FdTable = g_fds
     g_tasks[0].fds = fds
@@ -2480,6 +2769,262 @@ fn install_idt()
         movw $0x38, %ax
         ltr %ax
 
+# The futex word is per address space. The low 48 bits are the user
+# address; the vm index keeps a forked process from waking another.
+fn futex_key(addr: u64) -> u64
+    var vm: i64 = 0
+    if task_ok(g_cur)
+        vm = g_tasks[g_cur].vm
+    if vm < 0
+        vm = 0
+    ((vm as u64) << FUTEX_VM_SHIFT) | (addr & FUTEX_ADDR_MASK)
+
+fn user_u32(va: u64) -> Option<u32>
+    var raw: [4]u8 = [0; 4]
+    let got: i64 = copy_from_user(va, @raw, 4)
+    if got < 0
+        return None
+    let bits: i64 = i32_at(@raw, 0)
+    Some(bits as u32)
+
+fn park_futex(addr: u64, bits: u64) -> i64
+    match park_waiter(@g_fwait, g_cur, futex_key(addr), bits)
+        None => ENOMEM
+        Some(_) =>
+            park_for_read()
+            0
+
+fn futex_wait(uaddr: u64, val: u64, timeout: u64, bits: u64) -> i64
+    if timeout != 0
+        return ENOSYS
+    match user_u32(uaddr)
+        None => EFAULT
+        Some(word) =>
+            let expect: u32 = val as u32
+            if not word_matches(word, expect)
+                return EAGAIN
+            park_futex(uaddr, bits)
+
+fn futex_wake(uaddr: u64, val: u64, bits: u64, use_bits: bool) -> i64
+    let limit: i64 = (val as u32) as i64
+    let n: i64 = plan_wake(@g_fwait, futex_key(uaddr), limit, bits, use_bits, @g_wake_ids)
+    wake_listed(n)
+    n
+
+fn futex_requeue(cmd: FutexCmd, uaddr: u64, val: u64, move_n: u64, uaddr2: u64, expect: u64) -> i64
+    match cmd
+        FutexCmd.CmpRequeue =>
+            match user_u32(uaddr)
+                None => return EFAULT
+                Some(word) =>
+                    let want: u32 = expect as u32
+                    if not word_matches(word, want)
+                        return EAGAIN
+        FutexCmd.Wait | FutexCmd.Wake | FutexCmd.Requeue | FutexCmd.WaitBitset | FutexCmd.WakeBitset => pass
+    let wake_n: i64 = (val as u32) as i64
+    let moved_n: i64 = (move_n as u32) as i64
+    let moved: MoveCount = plan_requeue(@g_fwait, futex_key(uaddr), futex_key(uaddr2), wake_n, moved_n, @g_wake_ids)
+    wake_listed(moved.woken)
+    match cmd
+        FutexCmd.Requeue => moved.woken
+        FutexCmd.CmpRequeue => moved.woken + moved.moved
+        FutexCmd.Wait | FutexCmd.Wake | FutexCmd.WaitBitset | FutexCmd.WakeBitset => moved.woken
+
+fn linux_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64) -> i64
+    let op_i: i64 = op as i64
+    match decode_futex(op_i)
+        Err(_) => ENOSYS
+        Ok(cmd) =>
+            match cmd
+                FutexCmd.Wait => futex_wait(uaddr, val, timeout, FUTEX_BITSET_ANY)
+                FutexCmd.WaitBitset =>
+                    if val3 == 0
+                        return EINVAL
+                    futex_wait(uaddr, val, timeout, val3)
+                FutexCmd.Wake => futex_wake(uaddr, val, FUTEX_BITSET_ANY, false)
+                FutexCmd.WakeBitset => futex_wake(uaddr, val, val3, true)
+                FutexCmd.Requeue | FutexCmd.CmpRequeue => futex_requeue(cmd, uaddr, val, timeout, uaddr2, val3)
+
+# musl's clone puts the child tid in r10 and the tls pointer in r8.
+fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
+    match decode_clone(flags, stack, ptid, ctid, tls)
+        Err(_) => EINVAL
+        Ok(ask) =>
+            if not task_ok(g_cur)
+                return ENOMEM
+            let child: i64 = alloc_task()
+            if child < 0
+                return ENOMEM
+            let pid: i64 = g_next_pid
+            g_next_pid += 1
+            var regs: TaskRegs = g_tasks[g_cur].regs
+            regs.rax = 0
+            regs.rsp = ask.stack
+            var fs: u64 = g_tasks[g_cur].fs_base
+            if ask.settls
+                fs = ask.tls
+            var files: i64 = child
+            let fds: FdTable = g_fds
+            if ask.share_files
+                files = g_tasks[g_cur].files
+            else
+                bump_pipes(@fds)
+            let clear: u64 = if ask.child_cleartid then ask.child_tid else 0
+            g_tasks[child].pid = pid
+            g_tasks[child].ppid = g_tasks[g_cur].ppid
+            g_tasks[child].tgid = g_tasks[g_cur].tgid
+            g_tasks[child].pgid = g_tasks[g_cur].pgid
+            g_tasks[child].sid = g_tasks[g_cur].sid
+            g_tasks[child].thread = true
+            g_tasks[child].clear_tid = clear
+            g_tasks[child].files = files
+            g_tasks[child].vm = g_tasks[g_cur].vm
+            g_tasks[child].vcpu = 1
+            g_tasks[child].retry = false
+            g_tasks[child].stopped = false
+            g_tasks[child].sleep_left = 0
+            g_tasks[child].status = 0
+            g_tasks[child].cr3 = g_tasks[g_cur].cr3
+            g_tasks[child].fs_base = fs
+            g_tasks[child].fds = fds
+            g_tasks[child].brk = g_break
+            g_tasks[child].anon = g_anon
+            g_tasks[child].regs = regs
+            copy_handlers(child, g_cur)
+            if ask.parent_settid
+                let wrote: i64 = store_user_i32(ask.parent_tid, pid)
+                if wrote < 0
+                    g_tasks[child].kind = RunKind.Free
+                    return wrote
+            if ask.child_settid
+                let wrote_child: i64 = store_user_i32(ask.child_tid, pid)
+                if wrote_child < 0
+                    g_tasks[child].kind = RunKind.Free
+                    return wrote_child
+            g_tasks[child].kind = RunKind.Ready
+            store_u64(VCPU1_GPA, 1)
+            pid
+
+fn linux_yield() -> i64
+    if task_ok(g_cur)
+        g_tasks[g_cur].kind = RunKind.Ready
+        g_tasks[g_cur].regs.rax = 0
+        g_tasks[g_cur].retry = false
+    g_handed = true
+    0
+
+# Copy revents back. A negative host poll would make musl init halt, so a
+# host error is reported as no events.
+fn linux_poll(fds_va: u64, nfds_u: u64, timeout_u: u64) -> i64
+    if timeout_u != 0
+        pass
+    let nfds: i64 = nfds_u as i64
+    if nfds < 0 or nfds > POLL_MAX
+        return EINVAL
+    if nfds == 0
+        return 0
+    let bytes: i64 = nfds * POLL_FD
+    if bytes < 0 or bytes > g_pfds.len
+        return EINVAL
+    let copied: i64 = copy_from_user(fds_va, @g_pfds, bytes)
+    if copied < 0
+        return copied
+    var nvalid: i64 = 0
+    var i: i64 = 0
+    while i < nfds
+        let at: i64 = i * POLL_FD
+        let guest_fd: i64 = i32_at(@g_pfds, at)
+        let host: i64 = g_fds.host_of(guest_fd)
+        g_pfds[at + 6] = 0
+        g_pfds[at + 7] = 0
+        if host < 0
+            g_pfds[at + 6] = POLL_NVAL
+        else
+            let dst: i64 = nvalid * POLL_FD
+            put_i32(@g_hostfds, dst, host)
+            g_hostfds[dst + 4] = g_pfds[at + 4]
+            g_hostfds[dst + 5] = g_pfds[at + 5]
+            g_hostfds[dst + 6] = 0
+            g_hostfds[dst + 7] = 0
+            g_poll_map[nvalid] = i
+            nvalid += 1
+        i += 1
+    if nvalid > 0
+        let got: i64 = hypercall(NATIVE_POLL, @g_hostfds[0] as i64, nvalid, 0, 0)
+        if got >= 0
+            var j: i64 = 0
+            while j < nvalid
+                let src: i64 = g_poll_map[j]
+                let from: i64 = j * POLL_FD
+                let to: i64 = src * POLL_FD
+                g_pfds[to + 6] = g_hostfds[from + 6]
+                g_pfds[to + 7] = g_hostfds[from + 7]
+                j += 1
+    var ready: i64 = 0
+    var k: i64 = 0
+    while k < nfds
+        let at: i64 = k * POLL_FD
+        if g_pfds[at + 6] != 0 or g_pfds[at + 7] != 0
+            ready += 1
+        var pair: [2]u8 = [0; 2]
+        pair[0] = g_pfds[at + 6]
+        pair[1] = g_pfds[at + 7]
+        let at_u: u64 = at as u64
+        if fds_va > U64_MAX - at_u or fds_va + at_u > U64_MAX - 6
+            return EFAULT
+        let wrote: i64 = copy_to_user_at(fds_va + at_u + 6, @pair, 0, 2)
+        if wrote < 0
+            return wrote
+        k += 1
+    ready
+
+fn apply_ring()
+    ring_pull()
+    var took: bool = true
+    while took
+        match ring_take_done(@g_ring, RING_COUNT)
+            None => took = false
+            Some(slot) =>
+                let task: i64 = slot.task as i64
+                if task_ok(task)
+                    match g_tasks[task].kind
+                        RunKind.Waiting =>
+                            g_tasks[task].regs.rax = slot.result as u64
+                            g_tasks[task].retry = false
+                            g_tasks[task].kind = RunKind.Ready
+                        RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
+    ring_push()
+
+fn publish_resume()
+    let entry: u64 = lxk_vcpu_entry as u64
+    if entry != 0
+        store_u64(RESUME_GPA, entry)
+
+# Point this vCPU at the IDT, the TSS and the syscall MSRs. The boot vCPU
+# loads them once; a resumed vCPU has its own copies of those registers.
+# The single TSS descriptor stays marked busy after the first ltr, and the
+# other vCPU is halted, so the type byte is cleared before this one loads it.
+fn arm_cpu()
+    put_byte(GDT_GPA + 61, 0x89)
+    asm x86_64:
+        movabs $0x103100, %rax
+        lidt (%rax)
+        movw $0x38, %ax
+        ltr %ax
+    wrmsr(MSR_STAR, STAR)
+    wrmsr(MSR_LSTAR, syscall_entry as u64)
+    wrmsr(MSR_SFMASK, SFMASK)
+
+pub fn lxk_on_resume() -> i64
+    g_cpu = load_u64(CPU_GPA) as i64
+    g_yield = false
+    g_sleep_ms = 0
+    g_handed = false
+    arm_cpu()
+    apply_ring()
+    schedule()
+    0
+
 fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64
     if nr == LINUX_READ
         return linux_read(a1, a2, a3)
@@ -2501,8 +3046,10 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_munmap(a1, a2)
     if nr == LINUX_BRK
         return linux_brk(a1)
-    if nr == LINUX_EXIT or nr == LINUX_EXIT_GROUP
+    if nr == LINUX_EXIT
         return linux_exit(a1)
+    if nr == LINUX_EXIT_GROUP
+        return linux_exit_group(a1)
     if nr == LINUX_UNAME
         return linux_uname(a1)
     if nr == LINUX_IOCTL
@@ -2510,6 +3057,8 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
     if nr == LINUX_WRITEV
         return linux_writev(a1, a2, a3)
     if nr == LINUX_GETPID
+        return self_tgid()
+    if nr == LINUX_GETTID
         return self_pid()
     if nr == LINUX_GETPPID
         if task_ok(g_cur)
@@ -2536,7 +3085,19 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
     if nr == LINUX_ARCH_PRCTL
         return linux_arch(a1, a2)
     if nr == LINUX_SET_TID
+        if task_ok(g_cur)
+            g_tasks[g_cur].clear_tid = a1
         return self_pid()
+    if nr == LINUX_POLL
+        return linux_poll(a1, a2, a3)
+    if nr == LINUX_CLONE
+        return linux_clone(a1, a2, a3, a5, a4)
+    if nr == LINUX_FUTEX
+        return linux_futex(a1, a2, a3, a4, a5, a6)
+    if nr == LINUX_SCHED_YIELD
+        return linux_yield()
+    if nr == LINUX_SET_ROBUST or nr == LINUX_SCHED_SETSCHEDULER
+        return 0
     if nr == LINUX_RT_SIGACTION
         return linux_sigaction(a1, a2, a3, a4)
     if nr == LINUX_RT_SIGPROCMASK
@@ -2567,6 +3128,7 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
 pub fn lxk_on_syscall() -> i64
     g_yield = false
     g_sleep_ms = 0
+    g_handed = false
     capture()
     let nr: u64 = load_u64(SAVE_GPA + SAVE_NR)
     let a1: u64 = load_u64(SAVE_GPA + SAVE_RDI)
@@ -2667,6 +3229,7 @@ pub fn lxk_main() -> i64
     wrmsr(MSR_LSTAR, syscall_entry as u64)
     wrmsr(MSR_SFMASK, SFMASK)
     install_idt()
+    publish_resume()
     boot_guest()
 
 # Drop to ring 3. The frame is rip, user code, flags, the user stack, user data.
@@ -2830,3 +3393,42 @@ pub fn ud_entry()
         1:
         hlt
         jmp 1b
+
+# A parked vCPU starts here. The host sets the instruction pointer to this
+# entry, which reloads the kernel stack, applies finished reads, and
+# sysrets into whichever task schedule planted.
+[[naked]]
+pub fn lxk_vcpu_entry()
+    asm x86_64:
+        mov $0x18, %eax
+        mov %ax, %ss
+        movabs $0x3FFFF0, %rsp
+        call lxk_on_resume
+        movabs $0x100840, %r11
+        movq (%r11), %rbx
+        movq 8(%r11), %rbp
+        movq 16(%r11), %r12
+        movq 24(%r11), %r13
+        movq 32(%r11), %r14
+        movq 40(%r11), %r15
+        movabs $0x100650, %r11
+        movq (%r11), %rax
+        movabs $0x100620, %r11
+        movq (%r11), %rdi
+        movabs $0x100628, %r11
+        movq (%r11), %rsi
+        movabs $0x100630, %r11
+        movq (%r11), %rdx
+        movabs $0x100638, %r11
+        movq (%r11), %r10
+        movabs $0x100640, %r11
+        movq (%r11), %r8
+        movabs $0x100648, %r11
+        movq (%r11), %r9
+        movabs $0x100618, %r11
+        movq (%r11), %rsp
+        movabs $0x100608, %r11
+        movq (%r11), %rcx
+        movabs $0x100610, %r11
+        movq (%r11), %r11
+        sysretq

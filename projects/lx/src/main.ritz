@@ -5,6 +5,7 @@
 # word. Each command is its own window and its own VM.
 
 import ritzlib.errno
+import ritzlib.fd { fd_borrow }
 import ritzlib.fs { chdir, read_file }
 import ritzlib.strview { StrView }
 import ritzlib.mapping { mmap_anon }
@@ -13,11 +14,13 @@ import ritzlib.string { String }
 import ritzlib.vm { vm_create, vcpu_create, vm_map, vcpu_set_rip, vcpu_run }
 
 import lib.args { write_arg_block, write_no_args }
+import lib.hyring { OP_READ, STATE_DONE, STATE_SUBMITTED }
 import lib.layout {
-    ARG_BYTES, ARG_GPA, COW_GPA, COW_PAGES, ELF_FILE_GPA, ELF_FILE_MAX, EXIT_GPA,
-    EXIT_MAGIC, GDT_GPA, GDT_LEN, GDTR_GPA, KSTACK_GPA, LXK_GPA, LXK_LIMIT,
-    MAIL_GPA, MAIL_LEN, PAGE, PT_ARENA, PT_ARENA_PAGES, PT_GPA, PT_PAGES,
-    STUB_GPA, STUB_LEN, USER_LO, WINDOW_BYTES, WINDOW_GPA,
+    ARG_BYTES, ARG_GPA, COW_GPA, COW_PAGES, CPU_GPA, EFAULT, ELF_FILE_GPA,
+    ELF_FILE_MAX, EXIT_GPA, EXIT_MAGIC, GDT_GPA, GDT_LEN, GDTR_GPA, KSTACK_GPA,
+    LXK_GPA, LXK_LIMIT, MAIL_GPA, MAIL_LEN, PAGE, PARK_GPA, PT_ARENA,
+    PT_ARENA_PAGES, PT_GPA, PT_PAGES, RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE,
+    STUB_GPA, STUB_LEN, USER_LO, VCPU1_GPA, VCPU_STUB_GPA, WINDOW_BYTES, WINDOW_GPA,
 }
 import lib.load { plan_image, copy_bytes, Image }
 import lib.pt { tables_new, Tables }
@@ -69,6 +72,9 @@ fn u64_at(window: Span<u8>, gpa: u64) -> u64
         i += 1
     v
 
+const HOST_READ_MAX: i64 = 256
+const SPIN_CAP: i64 = 10000
+
 fn put_u64_at(window: Span<u8>, gpa: u64, value: u64)
     let off: i64 = (gpa - WINDOW_GPA) as i64
     if off < 0 or off > window.len - 8
@@ -79,6 +85,121 @@ fn put_u64_at(window: Span<u8>, gpa: u64, value: u64)
         window[off + i] = (n & 0xFF) as u8
         n = n >> 8
         i += 1
+
+fn write_user(window: Span<u8>, gpa: u64, src: [u8], n: i64) -> bool
+    if gpa < WINDOW_GPA or n < 0 or n > src.len
+        return false
+    let off_u: u64 = gpa - WINDOW_GPA
+    if off_u > 9223372036854775807
+        return false
+    let off: i64 = off_u as i64
+    if n > window.len or off > window.len - n
+        return false
+    var i: i64 = 0
+    while i < n
+        window[off + i] = src[i]
+        i += 1
+    true
+
+# The host read blocks, so the kernel can run the other end of the pipe.
+fn finish_read(window: Span<u8>, base: u64)
+    let fd_u: u64 = u64_at(window, base + 16)
+    let gpa: u64 = u64_at(window, base + 24)
+    let len_u: u64 = u64_at(window, base + 32)
+    var n: i64 = HOST_READ_MAX
+    if len_u < (HOST_READ_MAX as u64)
+        n = len_u as i64
+    if n < 0
+        n = 0
+    var buf: [256]u8 = [0; 256]
+    let borrowed = fd_borrow(fd_u as i32)
+    var result: i64 = EFAULT
+    if n == 0
+        result = 0
+    else
+        match borrowed.read(span_from_ptr<u8>(@buf[0], n))
+            Ok(got) =>
+                if got > 0
+                    if write_user(window, gpa, @buf, got)
+                        result = got
+                    else
+                        result = EFAULT
+                else
+                    result = got
+            Err(e) => result = -(e.code() as i64)
+    put_u64_at(window, base + 48, result as u64)
+    put_u64_at(window, base, STATE_DONE)
+
+fn service_ring(window: Span<u8>)
+    var i: i64 = 0
+    while i < RING_COUNT
+        let base: u64 = RING_GPA + (i as u64) * RING_STRIDE
+        let state: u64 = u64_at(window, base)
+        let op: u64 = u64_at(window, base + 8)
+        if state == STATE_SUBMITTED and op == OP_READ
+            finish_read(window, base)
+        i += 1
+
+fn guest_code(window: Span<u8>) -> i32
+    let magic: u64 = u64_at(window, EXIT_GPA)
+    let code: u64 = u64_at(window, EXIT_GPA + 8)
+    if magic == EXIT_MAGIC and code <= 255
+        return code as i32
+    -1
+
+fn resumed(window: Span<u8>, args: [StrView], vcpu: i64, vcpu1: i64) -> i32
+    var spins: i64 = 0
+    var vcpu1_long: bool = false
+    loop
+        let coded: i32 = guest_code(window)
+        if coded >= 0
+            return coded
+        if args.len == 0
+            return die("guest halted")
+        if u64_at(window, PARK_GPA) == 0
+            return die("guest halted")
+        put_u64_at(window, PARK_GPA, 0)
+        spins += 1
+        if spins > SPIN_CAP
+            return die("guest halted")
+        let resume: u64 = u64_at(window, RESUME_GPA)
+        if resume == 0
+            return die("guest halted")
+        if u64_at(window, VCPU1_GPA) != 0
+            put_u64_at(window, CPU_GPA, 1)
+            var entry: u64 = resume
+            if not vcpu1_long
+                let stub: Span<u8> = at_gpa(window, VCPU_STUB_GPA, STUB_LEN)
+                match write_stub(stub, GDTR_GPA, PT_GPA, resume)
+                    Ok(_) => pass
+                    Err(_) => return die("vcpu stub")
+                entry = VCPU_STUB_GPA
+            match vcpu_set_rip(vcpu1, entry)
+                Ok(_) => pass
+                Err(e) =>
+                    eprint("lx: rip failed: {e.message()}\n")
+                    return 1
+            match vcpu_run(vcpu1)
+                Ok(_) => vcpu1_long = true
+                Err(e) =>
+                    eprint("lx: run failed: {e.message()}\n")
+                    return 1
+            let coded_b: i32 = guest_code(window)
+            if coded_b >= 0
+                return coded_b
+            put_u64_at(window, PARK_GPA, 0)
+        service_ring(window)
+        put_u64_at(window, CPU_GPA, 0)
+        match vcpu_set_rip(vcpu, resume)
+            Ok(_) => pass
+            Err(e) =>
+                eprint("lx: rip failed: {e.message()}\n")
+                return 1
+        match vcpu_run(vcpu)
+            Ok(_) => pass
+            Err(e) =>
+                eprint("lx: run failed: {e.message()}\n")
+                return 1
 
 fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], report: GuestReport) -> i32
     if (elf_bytes.len as u64) > ELF_FILE_MAX
@@ -147,12 +268,21 @@ fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], report: GuestR
             Err(_) => return die("args do not fit")
     put_u64_at(mapped, EXIT_GPA, 0)
     put_u64_at(mapped, EXIT_GPA + 8, 0)
+    put_u64_at(mapped, PARK_GPA, 0)
+    put_u64_at(mapped, CPU_GPA, 0)
+    put_u64_at(mapped, VCPU1_GPA, 0)
+    put_u64_at(mapped, RESUME_GPA, 0)
     let vm: i64 = match vm_create()
         Ok(id) => id
         Err(e) =>
             eprint("lx: vm create failed: {e.message()}\n")
             return 1
     let vcpu: i64 = match vcpu_create(vm)
+        Ok(id) => id
+        Err(e) =>
+            eprint("lx: vcpu create failed: {e.message()}\n")
+            return 1
+    let vcpu1: i64 = match vcpu_create(vm)
         Ok(id) => id
         Err(e) =>
             eprint("lx: vcpu create failed: {e.message()}\n")
@@ -171,14 +301,7 @@ fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], report: GuestR
         GuestReport.Talk => print("lx: guest\n")
         GuestReport.Quiet => pass
     match vcpu_run(vcpu)
-        Ok(_) =>
-            if args.len == 0
-                return die("guest halted")
-            let magic: u64 = u64_at(mapped, EXIT_GPA)
-            let code: u64 = u64_at(mapped, EXIT_GPA + 8)
-            if magic != EXIT_MAGIC or code > 255
-                return die("guest halted")
-            code as i32
+        Ok(_) => resumed(mapped, args, vcpu, vcpu1)
         Err(e) =>
             eprint("lx: run failed: {e.message()}\n")
             1
