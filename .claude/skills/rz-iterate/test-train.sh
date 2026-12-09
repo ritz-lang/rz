@@ -2210,4 +2210,20 @@ out="$(bash "$TR" build "cu1:$u1" "cu2:$u2" 2>&1)"
 [[ "$(grep -c '^TRAIN' <<<"$out")" == 1 ]] && ok "no compiler car: one train, as before" \
     || bad "no compiler car: one train, as before"
 
+# 26. A car rebased onto a compiler car rides that compiler train: boarded in
+# the userland train, ahead of the compiler car, its commit's parent would
+# not be there yet and it would be BAD.  cu3 sits on train 2's tail, whose
+# commits are cu4's and ck3's picks (matched by patch, not by SHA).
+fetch; git -C "$M" checkout -q main
+u4="$(room cu4 s/cu4 X)"; k3="$(room ck3 projects/ritz/ritz0/y.py X)"
+fetch; git -C "$M" checkout -q main
+out="$(bash "$TR" build "cu4:$u4" "ck3:$k3" 2>&1)"
+t2="$(tipof 2 "$out")"
+u3="$(room cu3 s/cu3 X "$t2")"; fetch; git -C "$M" checkout -q main
+out="$(bash "$TR" build "cu4:$u4" "ck3:$k3" "cu3:$u3" 2>&1)"
+order="$(sed -nE 's/^(APPLIED|KEPT) +([a-z0-9]+) .*/\2/p' <<<"$out" | paste -sd' ')"
+eq "$order" "cu4 ck3 cu3" "a car on a compiler car boards after it"
+has "$out" "^TRAIN 2 .*n=2 gate=needed compiler$" "and rides its compiler train"
+[[ -z "$(grep '^BAD' <<<"$out")" ]] && ok "no car is BAD" || { bad "no car is BAD"; sed 's/^/     | /' <<<"$out"; }
+
 echo;[[ $fails -eq 0 ]] && echo "all passed" || { echo "$fails failed"; exit 1; }
