@@ -3,22 +3,26 @@
 # The rllvm, razm or rld binary to run: $RITZ_<NAME>, else this tree's
 # producer copy, else the one projects/<name> builds, else a fresh build
 # with build.py exactly as producers.py does. A cached copy is reused only
-# while its manifest proves it current. The producer-build line goes to
-# stderr, so this runs before the target's rebuild line.
+# while its manifest proves it current, and a producer is built at most once
+# per run. The producer-build line goes to stderr, so this runs before the
+# target's rebuild line.
 
-import ritzlib.fs { is_file, path_dirname, path_join, read_file }
+import ritzlib.fs { is_file, mkdir_all, path_dirname, path_join, read_file, write_file }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
 import ritzlib.json { Json, json_parse }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_get }
 import ritzlib.result { Result }
 import ritzlib.sha256 { sha256_hex }
 import ritzlib.span { Span, span_from_vec }
-import ritzlib.string { String, string_from, string_new }
+import ritzlib.string { String, string_from, string_from_i64, string_new }
 import ritzlib.strview { StrView }
+import lib.file_lock { FileLock, lock_file }
 import src.build_ctx { BuildContext }
 import src.build_fingerprint { compiler_hash, sha256_file }
 import src.build_proc { as_strings, run_merged }
+import src.clock { run_origin }
 
 # The compiler the producer build runs, and the one whose fingerprint a
 # cached copy's manifest must match.
@@ -123,12 +127,51 @@ pub fn producer_is_current(binary: StrView, root: StrView) -> bool
         Some(runtime) => pairs_unchanged(runtime)
         None => true
 
+# The directory holding this tree's producer copies, their locks and their
+# failure records: one per compiler root, producers.py's TOOLS_DIR.
+pub fn producer_dir(root: StrView) -> String
+    let root_sha: String = sha256_hex(root)
+    var dir: String = string_from(root)
+    dir.push_str("/build/producers/")
+    dir.push_str(root_sha.as_view().take(12))
+    dir
+
+# The first of `candidates` its manifest proves current, if any.
+fn current_copy(candidates: @Vec<String>, root: StrView) -> Option<String>
+    for i in 0..candidates.len
+        let path: StrView = candidates[i].as_view()
+        if is_file(path) and producer_is_current(path, root)
+            return Some(string_from(path))
+    None
+
+# True when `record` says the producer failed to build at or after `origin`:
+# during this run, in this process or one sharing its origin.
+fn failed_since(record: StrView, origin: Instant) -> bool
+    let text: String = match read_file(record)
+        Ok(t) => t
+        Err(_) => return false
+    match text.as_view().trim().parse_i64()
+        Some(nanos) => nanos >= origin.nanos
+        None => false
+
+# Note in `record` that the producer failed to build now. A record that
+# can't be written only costs a later target its own attempt.
+fn record_failure(record: StrView)
+    let now: String = string_from_i64(Instant.now().nanos)
+    match write_file(record, now.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+
 # The rllvm, razm or rld binary to run: $RITZ_<NAME>, else this tree's
 # producer copy, else the one projects/<name> builds, else build it with
 # build.py exactly as producers.py does. A cached copy is reused only while
-# its manifest proves it current; a stale one is rebuilt. The producer-build
-# line goes to stderr; a cold tree prints it once, whichever implementation
-# gets there first.
+# its manifest proves it current; a stale one is rebuilt.
+#
+# A producer is built at most once per run. The build holds the producer's
+# lock (the one producers.py takes), so a concurrent rz or build.py waits
+# and then reuses what it built. A failed build is recorded beside the lock,
+# and every later request in the run fails at once with a one-line
+# reference to it instead of building again.
 pub fn ensure_tool(ctx: @BuildContext, name: StrView, env: Span<StrView>) -> Result<String, String>
     let override_name: String = tool_env_name(name)
     match env_get(override_name.as_view())
@@ -140,27 +183,59 @@ pub fn ensure_tool(ctx: @BuildContext, name: StrView, env: Span<StrView>) -> Res
             return Err(message)
         None => pass
 
-    let root_sha: String = sha256_hex(ctx.root.as_view())
-    var tools_dir: String = string_from(ctx.root.as_view())
-    tools_dir.push_str("/build/producers/")
-    tools_dir.push_str(root_sha.as_view().take(12))
-    let dest: String = path_join(tools_dir.as_view(), name)
-    if is_file(dest.as_view()) and producer_is_current(dest.as_view(), ctx.root.as_view())
-        return Ok(dest)
-
-    let projects: StrView = path_dirname(ctx.root.as_view())
-    let pkg: String = path_join(projects, name)
+    let root: StrView = ctx.root.as_view()
+    let tools_dir: String = producer_dir(root)
+    let pkg: String = path_join(path_dirname(root), name)
     var built: String = string_from(pkg.as_view())
     built.push_str("/build/debug/")
     built.push_str(name)
-    if is_file(built.as_view()) and producer_is_current(built.as_view(), ctx.root.as_view())
-        return Ok(built)
+    var candidates: Vec<String> = vec_new<String>()
+    candidates.push(path_join(tools_dir.as_view(), name))
+    candidates.push(string_from(built.as_view()))
+    match current_copy(@candidates, root)
+        Some(path) => return Ok(path)
+        None => pass
 
-    eprint("  🔨 building {name} ({tool_role(name)}) from {pkg.as_view()}\n")
+    let origin: Instant = run_origin()
+    match mkdir_all(tools_dir.as_view())
+        Ok(_) => pass
+        Err(e) =>
+            var message: String = string_new()
+            format_into(@&message, "cannot create {tools_dir.as_view()}: {e.message()}")
+            return Err(message)
+    var lock_path: String = path_join(tools_dir.as_view(), name)
+    lock_path.push_str(".lock")
+    let held: FileLock = match lock_file(lock_path.as_view())
+        Ok(l) => l
+        Err(e) =>
+            var message: String = string_new()
+            format_into(@&message, "cannot lock {lock_path.as_view()}: {e.message()}")
+            return Err(message)
+    # While this process waited, another may have built the producer or
+    # failed to.
+    match current_copy(@candidates, root)
+        Some(path) => return Ok(path)
+        None => pass
+    var record: String = path_join(tools_dir.as_view(), name)
+    record.push_str(".failed")
+    if failed_since(record.as_view(), origin)
+        var message: String = string_new()
+        format_into(@&message, "{name} failed to build above; not retried in this run")
+        return Err(message)
+    let outcome: Result<String, String> = build_producer(ctx, name, pkg.as_view(), built.as_view())
+    if outcome.is_err()
+        record_failure(record.as_view())
+    outcome
+
+# Build projects/<name> at `pkg` with build.py, clang and as, as
+# producers.py does, and return `built`, where the build leaves the binary.
+fn build_producer(ctx: @BuildContext, name: StrView, pkg: StrView,
+                  built: StrView) -> Result<String, String>
+    eprint("  🔨 building {name} ({tool_role(name)}) from {pkg}\n")
     var args: Vec<StrView> = vec_new<StrView>()
     args.push(ctx.build_py.as_view())
     args.push("build")
-    args.push(pkg.as_view())
+    args.push(pkg)
     args.push("--compiler")
     args.push(TOOL_COMPILER)
     args.push("--bin")
@@ -184,10 +259,10 @@ pub fn ensure_tool(ctx: @BuildContext, name: StrView, env: Span<StrView>) -> Res
         format_into(@&message, "building {name} failed (exit {result.code}):\n")
         message.push_str(tail_lines(result.out.as_view(), 20).as_view())
         return Err(message)
-    if is_file(built.as_view())
-        return Ok(built)
+    if is_file(built)
+        return Ok(string_from(built))
     var message: String = string_new()
-    format_into(@&message, "building {name} produced no {built.as_view()}")
+    format_into(@&message, "building {name} produced no {built}")
     Err(message)
 
 # The last `lines` lines of `text`, as producers.py's failure tail.

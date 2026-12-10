@@ -1,0 +1,192 @@
+# Tests for src/build_tools.ritz's ensure_tool: a producer is built at most
+# once per rz run. A failed build is remembered and every later request for
+# the producer fails at once; concurrent processes share one build through
+# the producer's lock.
+#
+# Each test is a fake compiler tree in a sandbox whose build.py is
+# testdata/fake_producer/build.py: it counts its runs in `<dir>/runs` and
+# ends the way `<dir>/mode` says.
+
+import ritzlib.fs { mkdir_all, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.process { ForkResult, fork, wait_pid }
+import ritzlib.span { Span, span_empty }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.sys { sys_exit }
+import ritzlib.testlib { sandbox_path }
+import lib.manifest_types { Profile }
+import src.build_ctx { BuildContext, BuildSpec }
+import src.build_tools { ensure_tool, producer_dir }
+import src.deps { Dependencies, Dependency }
+
+const FAKE_BUILD_PY: StrView = "testdata/fake_producer/build.py"
+
+# Write `text` to `path`, or stop the test.
+[[test_helper]]
+fn put(path: StrView, text: StrView)
+    match write_file(path, text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write a fake tree file"
+
+# A fake tree under a fresh sandbox directory whose build ends as `mode`
+# says. Returns the sandbox directory; the compiler root is its `ritz`.
+[[test_helper]]
+fn fake_tree(name: StrView, mode: StrView) -> String
+    let dir: String = sandbox_path("build_tools", name)
+    match remove_dir_all(dir.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    let root: String = path_join(dir.as_view(), "ritz")
+    let pkg: String = path_join(dir.as_view(), "rllvm")
+    match mkdir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the fake compiler root"
+    match mkdir_all(pkg.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the fake producer package"
+    let script: String = match read_file(FAKE_BUILD_PY)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the fake build.py fixture"
+            string_from("")
+    let build_py: String = path_join(root.as_view(), "build.py")
+    put(build_py.as_view(), script.as_view())
+    let mode_path: String = path_join(dir.as_view(), "mode")
+    put(mode_path.as_view(), mode)
+    dir
+
+# How many times the tree's build.py ran.
+fn build_runs(dir: StrView) -> i64
+    let runs: String = path_join(dir, "runs")
+    match read_file(runs.as_view())
+        Ok(text) => text.len()
+        Err(_) => 0
+
+# The context `rz build` makes for a package, with `<dir>/ritz` as its
+# compiler root. A tree the context can't be made for stops the test.
+fn fake_context(dir: StrView) -> BuildContext
+    var sources: Vec<String> = vec_new<String>()
+    sources.push(string_from("src"))
+    let spec: BuildSpec = BuildSpec {
+        pkg_dir: string_from("."),
+        root: path_join(dir, "ritz"),
+        compiler_name: "ritz0",
+        compiler_binary: None,
+        profile: Profile { name: "debug", opt_level: 0, debug: true, lto: false },
+        namespaces: Dependencies { deps: vec_new<Dependency>(), warnings: vec_new<String>() },
+        sources: sources,
+        out_dir: string_from("build/debug"),
+        jobs: 1,
+        use_cache: false,
+    }
+    BuildContext.from_spec(spec).unwrap()
+
+fn no_env() -> Span<StrView>
+    span_empty<StrView>()
+
+# Request rllvm in a forked child, exiting 0 when it was provided. The child
+# runs while the caller makes its own request: testlib's capture waits for
+# its child, so it can't make two requests concurrent.
+fn request_in_child(ctx: @BuildContext) -> i32
+    match fork()
+        Ok(side) =>
+            match side
+                Child =>
+                    match ensure_tool(ctx, "rllvm", no_env())
+                        Ok(_) => sys_exit(0)
+                        Err(_) => sys_exit(1)
+                    -1
+                Parent(pid) => pid
+        Err(_) => -1
+
+# The exit code of child `pid`, or -1 when it can't be reaped.
+fn exit_code_of(pid: i32) -> i32
+    match wait_pid(pid)
+        Ok(result) => result.exit_code
+        Err(_) => -1
+
+fn cleanup(dir: StrView)
+    match remove_dir_all(dir)
+        Ok(_) => pass
+        Err(_) => pass
+
+[[test]]
+fn test_ensure_tool_builds_a_failing_producer_once_per_run() -> i32
+    let dir: String = fake_tree("fail_once", "fail")
+    let ctx: BuildContext = fake_context(dir.as_view())
+    match ensure_tool(@ctx, "rllvm", no_env())
+        Ok(_) =>
+            assert false, "the first request fails"
+        Err(message) =>
+            let tail_kept: bool = message.contains("rllvm does not compile")
+            assert tail_kept, "the first failure carries the build's tail"
+    for attempt in 0..3
+        match ensure_tool(@ctx, "rllvm", no_env())
+            Ok(_) =>
+                assert false, "a later request fails too"
+            Err(message) =>
+                let points_back: bool = message.contains("rllvm failed to build above")
+                assert points_back, "a later failure points at the first"
+                assert not message.contains("\n"), "a later failure is one line"
+    assert build_runs(dir.as_view()) == 1
+    cleanup(dir.as_view())
+    0
+
+[[test]]
+fn test_ensure_tool_retries_a_failure_from_before_this_run() -> i32
+    let dir: String = fake_tree("stale_failure", "fail")
+    let ctx: BuildContext = fake_context(dir.as_view())
+    let tools: String = producer_dir(ctx.root.as_view())
+    match mkdir_all(tools.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the producer directory"
+    let record: String = path_join(tools.as_view(), "rllvm.failed")
+    match write_file(record.as_view(), "1\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an old failure record"
+    match ensure_tool(@ctx, "rllvm", no_env())
+        Ok(_) =>
+            assert false, "the fake build fails"
+        Err(message) =>
+            assert message.contains("rllvm does not compile"), "it was built again"
+    assert build_runs(dir.as_view()) == 1
+    cleanup(dir.as_view())
+    0
+
+[[test]]
+fn test_ensure_tool_concurrent_requests_build_once() -> i32
+    let dir: String = fake_tree("concurrent", "succeed")
+    let ctx: BuildContext = fake_context(dir.as_view())
+    let child: i32 = request_in_child(@ctx)
+    assert child > 0, "fork"
+    var provided: bool = false
+    match ensure_tool(@ctx, "rllvm", no_env())
+        Ok(path) => provided = path.as_view().ends_with("/rllvm/build/debug/rllvm")
+        Err(_) => pass
+    assert provided, "this process is given the built rllvm"
+    assert exit_code_of(child) == 0
+    assert build_runs(dir.as_view()) == 1
+    cleanup(dir.as_view())
+    0
+
+[[test]]
+fn test_ensure_tool_a_waiter_takes_a_concurrent_failure() -> i32
+    let dir: String = fake_tree("concurrent_fail", "fail-slowly")
+    let ctx: BuildContext = fake_context(dir.as_view())
+    let child: i32 = request_in_child(@ctx)
+    assert child > 0, "fork"
+    var failed: bool = false
+    match ensure_tool(@ctx, "rllvm", no_env())
+        Ok(_) => pass
+        Err(_) => failed = true
+    assert failed, "this process fails"
+    assert exit_code_of(child) == 1
+    assert build_runs(dir.as_view()) == 1
+    cleanup(dir.as_view())
+    0
