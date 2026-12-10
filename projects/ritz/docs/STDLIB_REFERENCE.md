@@ -2754,8 +2754,9 @@ fn epoch() -> Timespec
 
 **Module**: `ritzlib.harland.stat`
 
-The file record the kernel writes through the caller's pointer. No owner
-and no permission mode. `size` is 0 for a directory, a console, a pipe and
+The file record the kernel writes through the caller's pointer. No owner;
+`perm` is the 07777 bits the entry was made with, which nothing enforces.
+`size` is 0 for a directory, a console, a pipe and
 a pty. `dataset` and `ino` are 0 until the namespace reports them.
 `modified` is the one file clock. `ritzlib.sys` declares the same fields
 for a Harland program and holds the methods shared code calls. This module
@@ -2768,6 +2769,7 @@ import ritzlib.harland.stat { Stat }
 fn empty_file() -> Stat
     Stat {
         kind: FileKind.File,
+        perm: 420,
         size: 0,
         dataset: 0,
         ino: 0,
@@ -2778,6 +2780,7 @@ fn empty_file() -> Stat
 | Field | Type |
 |-------|------|
 | `kind` | `FileKind` |
+| `perm` | `u32` |
 | `size` | `u64` |
 | `dataset` | `u64` |
 | `ino` | `u64` |
@@ -2816,6 +2819,9 @@ On Linux, `Stat` is the 144-byte record below. On Harland the fields are
 [`harland.stat`](#harlandstat), and shared code reads them through methods
 (`type_mode`, `byte_size`, `mtime_sec`, `mtime_nsec`, and the same for
 atime and ctime).
+On Harland, `type_mode` is `kind_perm_mode(kind, perm)`: the kind's Linux
+type bits (`kind_type_mode`) with the entry's 07777 permission bits, the
+shape of Linux's `st_mode`.
 
 ```ritz
 struct Stat

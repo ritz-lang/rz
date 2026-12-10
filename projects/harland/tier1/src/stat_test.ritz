@@ -1,9 +1,10 @@
 # stat_test: Harland's stat and fstat through ritzlib's portable stat and
 # Fd.stat.
 #
-# The record is a kind, a size and one modified time on the file clock
-# (kernel/src/fs/kfs.ritz kfs_clock: strictly increasing over every commit).
-# There is no permission mode. A write fd's bytes reach the file on close,
+# The record is a kind, the permission bits open(O_CREAT, mode) gave the
+# file, a size and one modified time on the file clock (kernel/src/fs/kfs.ritz
+# kfs_clock: strictly increasing over every commit). A write fd's bytes reach
+# the file on close,
 # so that is when stat sees a new size and a new mtime. Each step runs on a
 # RAM path (/tmp) and, when the boot has a storage disk, on /var, which goes
 # through the persistent subtree too. Each exit code names the step that
@@ -25,6 +26,9 @@ import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 
 const NS_PER_SEC: i64 = 1000000000
+const MODE_0750: i32 = 488
+const MODE_0644: i32 = 420
+const MODE_100750: i32 = 33256     # a regular file, 0750, as st_mode
 
 fn fail(step: i32, what: StrView) -> i32
     print("[stat_test] FAIL step {step}: {what}\n")
@@ -60,27 +64,31 @@ fn write_through(path: StrView, flags: i32, mode: i32, text: StrView) -> Option<
 fn run_steps(dir: StrView, path: StrView) -> i32
     # 1. Create and write: the fd's fstat is the new file, empty, before
     #    close commits the bytes.
-    let opened: Stat = match write_through(path, O_WRONLY | O_CREAT | O_TRUNC, 384, "hello")
+    let opened: Stat = match write_through(path, O_WRONLY | O_CREAT | O_TRUNC, MODE_0750, "hello")
         Some(st) => st
         None => return fail(1, "create and write failed")
     if opened.kind != FileKind.File
         return fail(1, "fstat of the created fd is not a regular file")
     if opened.size != 0 as u64
         return fail(1, "fstat of the created fd is not empty")
+    if opened.perm != MODE_0750 as u32
+        return fail(1, "fstat of the created fd is not 0750")
 
-    # 2. stat after close: the bytes and a time are in.
+    # 2. stat after close: the mode round-trips, the bytes and a time are in.
     let first: Stat = match stat(path)
         Ok(st) => st
         Err(_) => return fail(2, "stat after create failed")
     if first.kind != FileKind.File
         return fail(2, "stat does not report a regular file")
+    if first.type_mode() != MODE_100750
+        return fail(2, "stat's type_mode is not 0100750 for a 0750 file")
     if first.size != 5 as u64
         return fail(2, "stat size after writing 5 bytes is not 5")
     if mtime_of(@first) <= 0
         return fail(2, "stat mtime after a write is 0")
 
-    # 3. Rewrite and close: size and mtime move, the kind stays.
-    match write_through(path, O_WRONLY | O_TRUNC, 420, "hello, world")
+    # 3. Rewrite and close: size and mtime move, the kind and mode stay.
+    match write_through(path, O_WRONLY | O_TRUNC, MODE_0644, "hello, world")
         Some(_) => pass
         None => return fail(3, "rewrite failed")
     let second: Stat = match stat(path)
@@ -92,6 +100,8 @@ fn run_steps(dir: StrView, path: StrView) -> i32
         return fail(5, "mtime did not move forward after write+close")
     if second.kind != FileKind.File
         return fail(6, "the rewrite changed the kind")
+    if second.perm != MODE_0750 as u32
+        return fail(6, "the rewrite changed the mode")
 
     # 4. A read fd's fstat agrees with stat of the path.
     var r: Fd = match fd_open(path, O_RDONLY, 0)
@@ -103,7 +113,8 @@ fn run_steps(dir: StrView, path: StrView) -> i32
             r.close()
             return fail(7, "fstat of the read fd failed")
     r.close()
-    if held.size != 12 as u64 or mtime_of(@held) != mtime_of(@second) or held.kind != second.kind
+    let same_file: bool = held.kind == second.kind and held.perm == second.perm
+    if held.size != 12 as u64 or mtime_of(@held) != mtime_of(@second) or not same_file
         return fail(7, "fstat of the read fd differs from stat of the path")
 
     # 5. The directory is a directory; a missing path is NoEnt.

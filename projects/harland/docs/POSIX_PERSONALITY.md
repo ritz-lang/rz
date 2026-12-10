@@ -199,7 +199,8 @@ The kernel's file record is `ritzlib.harland.stat` `Stat`. `ritzlib.sys`
 does not import it, so Linux's `struct stat` can stay in that file beside
 a field-identical Harland struct. The methods shared code calls live on
 the Harland struct. A console, a pipe, a pty and a directory report
-`size` 0. There is no owner and no permission mode.
+`size` 0. There is no owner. `perm` holds the permission bits the entry
+was made with, and `type_mode()` returns the kind's type bits with them.
 
 Dispatch stores `group * 32 + index` in a 512-entry table. Group 0, an
 index of 0, a group of 16 or more, and an index of 32 or more are
