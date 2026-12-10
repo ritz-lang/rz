@@ -1,0 +1,84 @@
+# build_cache.ritz - the shared object cache a host build compiles through.
+#
+# lib.object_cache keys and keeps the objects; this names what a host build's
+# keys share (the compiler's and the object producer's identity, the target
+# and flags) and resolves each module's import closure for its key.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import lib.cache { ArtifactStore }
+import lib.cache_key { clang_line_of, target_id }
+import lib.object_cache { ObjectCache }
+import src.build_ctx { BuildContext }
+import src.build_fingerprint { compiler_hash, sha256_file }
+import src.closure_cache { ClosureQuery, ritz_path_of }
+import src.import_resolver { ImportQuery, find_closure }
+
+# The cache a build's compile of these flags goes through, or None when the
+# build reuses nothing (--no-cache) or the compiler or producer cannot be
+# identified: then every module compiles.
+pub fn object_cache_for(ctx: @BuildContext, obj_flags: @Vec<StrView>,
+                        compiler_args: @Vec<String>, rllvm: StrView) -> Option<ObjectCache>
+    if not ctx.use_cache
+        return None
+    let store: ArtifactStore = ArtifactStore.new()
+    let compiler_fp: String = compiler_identity(ctx)?
+    let target: String = target_id()
+    let producer: String = producer_identity(target.as_view(), rllvm)?
+    var flags: Vec<StrView> = vec_new<StrView>()
+    for i in 0..obj_flags.len
+        flags.push(obj_flags.get(i))
+    for i in 0..compiler_args.len
+        flags.push(compiler_args[i].as_view())
+    Some(ObjectCache.new(store, ctx.compiler_name, compiler_fp.as_view(), target.as_view(),
+                         producer.as_view(), span_from_vec<StrView>(@flags)))
+
+# ritz0's fingerprint (its sources and the build drivers), or a ritz1's: its
+# name and binary. None when the binary is missing.
+fn compiler_identity(ctx: @BuildContext) -> Option<String>
+    if ctx.compiler_name.eq("ritz0")
+        return Some(compiler_hash(ctx.root.as_view(), ctx.compiler_name, None))
+    let binary: StrView = match @ctx.compiler_binary
+        Some(path) => path.as_view()
+        None => return None
+    let digest: String = match sha256_file(binary)
+        Ok(d) => d
+        Err(_) => return None
+    var out: String = string_from(ctx.compiler_name)
+    out.push(':')
+    out.push_str(digest.as_view())
+    Some(out)
+
+# The program that writes the objects: clang at `target`'s version line, or
+# the rllvm binary at `rllvm` by its digest. None when rllvm cannot be read.
+fn producer_identity(target: StrView, rllvm: StrView) -> Option<String>
+    if rllvm.len == 0
+        var clang: String = string_from("clang:")
+        clang.push_str(clang_line_of(target))
+        return Some(clang)
+    match sha256_file(rllvm)
+        Ok(digest) =>
+            var out: String = string_from("rllvm:")
+            out.push_str(digest.as_view())
+            Some(out)
+        Err(_) => None
+
+# The import closure of module `src`, resolved as `base` resolves its
+# entry's, natively whatever the compiler (the resolvers agree; the key only
+# needs the files). None when an import does not resolve: the compile
+# reports it.
+pub fn module_closure(base: @ClosureQuery, src: StrView,
+                      env: Span<StrView>) -> Option<Vec<String>>
+    let query: ImportQuery = ImportQuery {
+        entry: src,
+        project_root: base.project_root,
+        deps_json: base.deps_json,
+        sources_json: base.sources_json,
+        ritz_path: ritz_path_of(env),
+    }
+    match find_closure(@query)
+        Ok(closure) => Some(closure.files)
+        Err(_) => None

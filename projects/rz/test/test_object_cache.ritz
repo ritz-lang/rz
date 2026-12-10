@@ -1,0 +1,134 @@
+# test_object_cache.ritz - module objects keyed and kept in the shared store.
+
+import ritzlib.fs { mkdir_all, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import lib.cache { ArtifactStore }
+import lib.object_cache { ObjectCache }
+
+const OBJECT_BYTES: StrView = "object bytes\n"
+
+fn drop_tree(path: StrView)
+    match remove_dir_all(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+# `dir/name` holding `text`, the directory created first.
+fn put(dir: StrView, name: StrView, text: StrView) -> String
+    match mkdir_all(dir)
+        Ok(_) => pass
+        Err(_) => pass
+    let path: String = path_join(dir, name)
+    match write_file(path.as_view(), text)
+        Ok(_) => pass
+        Err(_) => pass
+    path
+
+# A cache in `root/cas` for compiler fingerprint `fp`.
+fn cache_at(root: StrView, fp: StrView) -> ObjectCache
+    let store_root: String = path_join(root, "cas")
+    let flags: [2]StrView = ["-c", "-O2"]
+    ObjectCache.new(ArtifactStore.with_root(store_root.as_view()), "ritz1", fp,
+                    "Linux/x86_64/clang version 18", "clang:clang version 18", @flags)
+
+# The key of `src` importing `dep`. Fails the calling test when it can't.
+[[test_helper]]
+fn key_of(cache: @ObjectCache, src: StrView, dep: StrView) -> String
+    let closure: [2]StrView = [dep, src]
+    match cache.key(src, @closure)
+        Ok(k) => k
+        Err(_) =>
+            assert false, "the module is keyed"
+            string_from("")
+
+# A module importing one other, in a fresh sandbox.
+struct Fixture
+    root: String
+    src: String
+    dep: String
+
+fn fixture(suffix: StrView) -> Fixture
+    let root: String = sandbox_path("objcache", suffix)
+    drop_tree(root.as_view())
+    let lib: String = path_join(root.as_view(), "lib")
+    let src: String = put(lib.as_view(), "main.ritz", "import lib.dep { one }\n")
+    let dep: String = put(lib.as_view(), "dep.ritz", "pub fn one() -> i32\n    1\n")
+    Fixture { root: root, src: src, dep: dep }
+
+# Two packages compiling the same module with the same compiler ask for one
+# object: the second's key is the first's.
+[[test]]
+fn test_object_cache_key_is_shared_by_two_builds() -> i32
+    let f: Fixture = fixture("shared")
+    defer drop_tree(f.root.as_view())
+    let first: ObjectCache = cache_at(f.root.as_view(), "fp-a")
+    let second: ObjectCache = cache_at(f.root.as_view(), "fp-a")
+    let a: String = key_of(@first, f.src.as_view(), f.dep.as_view())
+    let b: String = key_of(@second, f.src.as_view(), f.dep.as_view())
+    assert a.len() == 64, "a sha256 key"
+    assert a.eq(b.as_view()), "the same key"
+    0
+
+# An edit to the module, or to anything it imports, is a new key: the old
+# object was compiled from other text.
+[[test]]
+fn test_object_cache_key_misses_a_changed_source() -> i32
+    let f: Fixture = fixture("edit")
+    defer drop_tree(f.root.as_view())
+    let cache: ObjectCache = cache_at(f.root.as_view(), "fp-a")
+    let before: String = key_of(@cache, f.src.as_view(), f.dep.as_view())
+    match write_file(f.dep.as_view(), "pub fn one() -> i32\n    2\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "edit the import"
+    let dep_edited: String = key_of(@cache, f.src.as_view(), f.dep.as_view())
+    match write_file(f.src.as_view(), "import lib.dep { one }\n\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "edit the module"
+    let src_edited: String = key_of(@cache, f.src.as_view(), f.dep.as_view())
+    assert not before.eq(dep_edited.as_view()), "an edited import misses"
+    assert not dep_edited.eq(src_edited.as_view()), "an edited module misses"
+    0
+
+# Another compiler binary is a new key: its code generation may differ.
+[[test]]
+fn test_object_cache_key_misses_a_changed_compiler() -> i32
+    let f: Fixture = fixture("compiler")
+    defer drop_tree(f.root.as_view())
+    let old: ObjectCache = cache_at(f.root.as_view(), "fp-a")
+    let new: ObjectCache = cache_at(f.root.as_view(), "fp-b")
+    let a: String = key_of(@old, f.src.as_view(), f.dep.as_view())
+    let b: String = key_of(@new, f.src.as_view(), f.dep.as_view())
+    assert not a.eq(b.as_view()), "another fingerprint misses"
+    0
+
+# A miss fetches nothing; an inserted object is fetched byte for byte, and
+# its material is recorded beside it.
+[[test]]
+fn test_object_cache_fetches_what_was_inserted() -> i32
+    let f: Fixture = fixture("fetch")
+    defer drop_tree(f.root.as_view())
+    let cache: ObjectCache = cache_at(f.root.as_view(), "fp-a")
+    let key: String = key_of(@cache, f.src.as_view(), f.dep.as_view())
+    let dest: String = path_join(f.root.as_view(), "main.o")
+    assert not cache.fetch(key.as_view(), dest.as_view()), "a miss before the insert"
+    let obj: String = put(f.root.as_view(), "built.o", OBJECT_BYTES)
+    match cache.insert(key.as_view(), obj.as_view(), "{\"schema\":\"test\"}")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the object is inserted"
+    assert cache.fetch(key.as_view(), dest.as_view()), "a hit after the insert"
+    match read_file(dest.as_view())
+        Ok(bytes) =>
+            assert bytes.eq(OBJECT_BYTES), "the stored bytes"
+        Err(_) =>
+            assert false, "the fetched object reads"
+    let meta: String = cache.store.meta_path(key.as_view())
+    match read_file(meta.as_view())
+        Ok(text) =>
+            assert text.eq("{\"schema\":\"test\"}"), "the material"
+        Err(_) =>
+            assert false, "the material is recorded"
+    0

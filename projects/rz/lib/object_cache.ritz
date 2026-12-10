@@ -1,0 +1,146 @@
+# lib/object_cache.ritz - module objects in the machine's shared artifact store.
+#
+# A module's object is stored under the sha256 of what compiled it: the
+# compiler's fingerprint, the target, the object flags and producer, the
+# module's identity and source digest, and the (identity, source digest) of
+# every module in its import closure (lib.cache_key). The store is
+# lib.cache's: one per machine, shared by every package, worktree and
+# worker, so a ritzlib module compiles once for all of them.
+#
+# The material differs from rz0's (`emit` names this producer and the imports
+# are digested by source, never by interface), so an entry here and one of
+# cas.py's never share a key: neither CLI can hand the other an object built
+# another way.
+
+import ritzlib.fs { read_file, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.path { path_absolute }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_hex }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import lib.cache { ArtifactStore, CacheError }
+import lib.cache_key { Flags, material_from_source, module_identity }
+import lib.file_lock { FileLock }
+
+# What the key's `emit` names: an object this native pipeline produced.
+const EMIT: StrView = "rz-native-object"
+# The store extension of a module object.
+const OBJECT_EXT: StrView = "o"
+# The identity prefix of a module outside the workspace and every package.
+const EXTERNAL_PREFIX: StrView = "ext/"
+
+# Where one build's module objects are kept, and what every key of the build
+# shares.
+pub struct ObjectCache
+    store: ArtifactStore
+    compiler_name: String
+    compiler_fp: String     # the compiler's identity: its binary, or ritz0's sources
+    target: String          # lib.cache_key.target_id: platform, machine, clang
+    producer: String        # the object producer: "clang", or rllvm's identity
+    flags: Vec<String>      # the object flags, then the compiler's target arguments
+
+impl ObjectCache
+    # A cache in `store` for objects compiled by `compiler_name` (fingerprint
+    # `compiler_fp`) for `target`, through `producer` with `flags`.
+    pub fn new(store: ArtifactStore, compiler_name: StrView, compiler_fp: StrView,
+               target: StrView, producer: StrView, flags: [StrView]) -> ObjectCache
+        var owned: Vec<String> = vec_new<String>()
+        for i in 0..flags.len
+            owned.push(string_from(flags[i]))
+        ObjectCache {
+            store: store,
+            compiler_name: string_from(compiler_name),
+            compiler_fp: string_from(compiler_fp),
+            target: string_from(target),
+            producer: string_from(producer),
+            flags: owned,
+        }
+
+    # The canonical material of `source` whose import closure is `closure`
+    # (the source itself may be in it). Identities are relative to the
+    # workspace holding the working directory.
+    pub fn material(self: @ObjectCache, source: StrView,
+                    closure: [StrView]) -> Result<String, CacheError>
+        var flags: Flags = self.key_flags()
+        let bound: Vec<String> = external_paths(source, closure)
+        for i in 0..bound.len
+            flags.add_symbol_path(bound[i].as_view())
+        material_from_source(self.compiler_fp.as_view(), self.target.as_view(), @flags,
+                             source, closure, None)
+
+    # The store key of `source` whose import closure is `closure`.
+    pub fn key(self: @ObjectCache, source: StrView,
+               closure: [StrView]) -> Result<String, CacheError>
+        let json: String = self.material(source, closure)?
+        Ok(sha256_hex(json.as_view()))
+
+    # Take `key`'s single-flight lock: whoever holds it is the only process
+    # compiling that object. The guard releases it when dropped.
+    pub fn lock(self: @ObjectCache, key: StrView) -> Result<FileLock, CacheError>
+        self.store.lock(key)
+
+    # Copy the object stored under `key` to `dest`; false on a miss. A
+    # `dest` already holding those bytes is left as it is, its time too, so
+    # what links it is not taken for stale.
+    pub fn fetch(self: @ObjectCache, key: StrView, dest: StrView) -> bool
+        let stored: String = match self.store.get(key, OBJECT_EXT)
+            Some(path) => path
+            None => return false
+        let bytes: String = match read_file(stored.as_view())
+            Ok(b) => b
+            Err(_) => return false
+        match read_file(dest)
+            Ok(present) =>
+                if present.eq(bytes.as_view())
+                    return true
+            Err(_) => pass
+        match write_file(dest, bytes.as_view())
+            Ok(_) => true
+            Err(_) => false
+
+    # Store the object at `obj` under `key`, and `material`, what the key was
+    # built from, beside it. A reader sees the whole object or none.
+    pub fn insert(self: @ObjectCache, key: StrView, obj: StrView,
+                  material: StrView) -> Result<(), CacheError>
+        self.store.put(key, OBJECT_EXT, obj)?
+        self.store.put_meta(key, material)
+
+    # The flags every key of this cache shares; a module adds its own
+    # symbol paths.
+    fn key_flags(self: @ObjectCache) -> Flags
+        var obj: Vec<StrView> = vec_new<StrView>()
+        for i in 0..self.flags.len
+            obj.push(self.flags[i].as_view())
+        Flags {
+            compiler: self.compiler_name.as_view(),
+            emit: EMIT,
+            obj: obj,
+            verify_ir: false,
+            producer_clang: self.producer.as_view(),
+            deps: None,
+            symbol_paths: vec_new<StrView>(),
+        }
+
+# The absolute paths of the modules among `source` and `closure` with an
+# `ext/` identity: a private fn's symbol there hashes the file's path, so two
+# directories' copies of one source are different objects.
+fn external_paths(source: StrView, closure: [StrView]) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    push_external(@&out, source)
+    for i in 0..closure.len
+        push_external(@&out, closure[i])
+    out
+
+fn push_external(out: @&Vec<String>, path: StrView)
+    let abs: String = match path_absolute(path)
+        Ok(p) => p
+        Err(_) => string_from(path)
+    let identity: String = module_identity(abs.as_view(), None)
+    if not identity.as_view().starts_with(EXTERNAL_PREFIX)
+        return
+    for i in 0..out.len
+        if out[i].eq(abs.as_view())
+            return
+    out.push(abs)

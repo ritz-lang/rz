@@ -1,0 +1,158 @@
+# test_build_cache.ritz - what a host build's object keys share, and each
+# module's import closure.
+
+import lib.manifest_types { Profile }
+import ritzlib.fs { mkdir_all, path_join, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_empty }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import lib.object_cache { ObjectCache }
+import src.build_cache { module_closure, object_cache_for }
+import src.build_ctx { BuildContext, BuildSpec }
+import src.closure_cache { ClosureQuery }
+import src.deps { Dependencies, Dependency }
+
+fn drop_tree(path: StrView)
+    match remove_dir_all(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+# `dir/name` holding `text`.
+fn put(dir: StrView, name: StrView, text: StrView) -> String
+    match mkdir_all(dir)
+        Ok(_) => pass
+        Err(_) => pass
+    let path: String = path_join(dir, name)
+    match write_file(path.as_view(), text)
+        Ok(_) => pass
+        Err(_) => pass
+    path
+
+# A ritz1 build context whose compiler is the file at `binary`.
+fn ritz1_context(binary: StrView, use_cache: bool) -> Option<BuildContext>
+    var sources: Vec<String> = vec_new<String>()
+    sources.push(string_from("src"))
+    let spec: BuildSpec = BuildSpec {
+        pkg_dir: string_from("."),
+        root: string_from("../ritz"),
+        compiler_name: "ritz1",
+        compiler_binary: Some(string_from(binary)),
+        profile: Profile { name: "debug", opt_level: 0, debug: true, lto: false },
+        namespaces: Dependencies { deps: vec_new<Dependency>(), warnings: vec_new<String>() },
+        sources: sources,
+        out_dir: string_from("build/debug"),
+        jobs: 1,
+        use_cache: use_cache,
+    }
+    match BuildContext.from_spec(spec)
+        Ok(ctx) => Some(ctx)
+        Err(_) => None
+
+# The key of `src`, importing nothing, under `cache`.
+[[test_helper]]
+fn key_of(cache: @ObjectCache, src: StrView) -> String
+    match cache.key(src, span_empty<StrView>())
+        Ok(k) => k
+        Err(_) =>
+            assert false, "the module is keyed"
+            string_from("")
+
+# A build that reuses nothing has no cache; one whose compiler binary is
+# missing has none either, since nothing could tell two compilers apart.
+[[test]]
+fn test_object_cache_for_is_none_without_a_cache_or_a_compiler() -> i32
+    let root: String = sandbox_path("build_cache", "none")
+    drop_tree(root.as_view())
+    defer drop_tree(root.as_view())
+    let binary: String = put(root.as_view(), "ritz1", "compiler one")
+    let missing: String = path_join(root.as_view(), "absent")
+    let no_cache: BuildContext = match ritz1_context(binary.as_view(), false)
+        Some(ctx) => ctx
+        None =>
+            assert false, "the context is made"
+            return 1
+    let no_binary: BuildContext = match ritz1_context(missing.as_view(), true)
+        Some(ctx) => ctx
+        None =>
+            assert false, "the context is made"
+            return 1
+    var flags: Vec<StrView> = vec_new<StrView>()
+    flags.push("-c")
+    var args: Vec<String> = vec_new<String>()
+    assert object_cache_for(@no_cache, @flags, @args, "").is_none(), "--no-cache"
+    assert object_cache_for(@no_binary, @flags, @args, "").is_none(), "no compiler binary"
+    0
+
+# Two compiler binaries, or two sets of flags, never share an object.
+[[test]]
+fn test_object_cache_for_keys_on_the_compiler_and_the_flags() -> i32
+    let root: String = sandbox_path("build_cache", "keys")
+    drop_tree(root.as_view())
+    defer drop_tree(root.as_view())
+    let one: String = put(root.as_view(), "ritz1-one", "compiler one")
+    let two: String = put(root.as_view(), "ritz1-two", "compiler two")
+    let src: String = put(root.as_view(), "m.ritz", "pub fn f() -> i32\n    1\n")
+    var flags: Vec<StrView> = vec_new<StrView>()
+    flags.push("-c")
+    var optimized: Vec<StrView> = vec_new<StrView>()
+    optimized.push("-c")
+    optimized.push("-O2")
+    var args: Vec<String> = vec_new<String>()
+    let first: BuildContext = match ritz1_context(one.as_view(), true)
+        Some(ctx) => ctx
+        None =>
+            assert false, "the context is made"
+            return 1
+    let second: BuildContext = match ritz1_context(two.as_view(), true)
+        Some(ctx) => ctx
+        None =>
+            assert false, "the context is made"
+            return 1
+    var keys: Vec<String> = vec_new<String>()
+    for setup in [0, 1, 2, 3]
+        let ctx: @BuildContext = if setup == 1 then @second else @first
+        let chosen: @Vec<StrView> = if setup == 2 then @optimized else @flags
+        match object_cache_for(ctx, chosen, @args, "")
+            Some(cache) => keys.push(key_of(@cache, src.as_view()))
+            None =>
+                assert false, "a cache for a present compiler"
+    assert keys.len == 4, "four keys"
+    assert keys[0].eq(keys[3].as_view()), "the same build keys alike"
+    assert not keys[0].eq(keys[1].as_view()), "another compiler binary misses"
+    assert not keys[0].eq(keys[2].as_view()), "other flags miss"
+    0
+
+# A module's closure is its imports, transitively, and the module; an import
+# that resolves nowhere leaves it unkeyed.
+[[test]]
+fn test_module_closure_holds_the_transitive_imports() -> i32
+    let root: String = sandbox_path("build_cache", "closure")
+    drop_tree(root.as_view())
+    defer drop_tree(root.as_view())
+    let src_dir: String = path_join(root.as_view(), "src")
+    let main: String = put(src_dir.as_view(), "main.ritz", "import src.mid { mid }\n")
+    put(src_dir.as_view(), "mid.ritz", "import src.leaf { leaf }\n")
+    put(src_dir.as_view(), "leaf.ritz", "pub fn leaf() -> i32\n    1\n")
+    let broken: String = put(src_dir.as_view(), "broken.ritz", "import src.nowhere { x }\n")
+    let base: ClosureQuery = ClosureQuery {
+        entry: "", project_root: root.as_view(), deps_json: "", sources_json: "",
+    }
+    let found: Option<Vec<String>> = module_closure(@base, main.as_view(), span_empty<StrView>())
+    let unresolved: Option<Vec<String>> = module_closure(@base, broken.as_view(),
+                                                         span_empty<StrView>())
+    match found
+        Some(files) =>
+            var names: Vec<StrView> = vec_new<StrView>()
+            for i in 0..files.len
+                let f: StrView = files[i].as_view()
+                if f.ends_with("/main.ritz") or f.ends_with("/mid.ritz") or f.ends_with("/leaf.ritz")
+                    names.push(f)
+            assert files.len == 3, "the module and its two imports"
+            assert names.len == 3, "main, mid and leaf"
+        None =>
+            assert false, "the closure resolves"
+    assert unresolved.is_none(), "an unresolved import"
+    0
