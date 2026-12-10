@@ -28,7 +28,8 @@ check() { if eval "$1"; then ok "$2"; else bad "$2"; fi; }
 # until_ <cond> [tenths]: poll up to 30 s by default.
 until_() { local i; for i in $(seq 1 "${2:-300}"); do eval "$1" && return 0; sleep 0.1; done; return 1; }
 
-export RZ_GATE_DIR="$T/gates" RZ_HOST_ENV="$T/no-host.env" RZ_GATE_SLOTS=1
+# A process stuck on this host is not what this tests (AGAST #6088).
+export RZ_GATE_DIR="$T/gates" RZ_HOST_ENV="$T/no-host.env" RZ_GATE_SLOTS=1 RZ_GATE_DSTATE_MAX=0
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 W="$T/wt"
 git init -q "$W"; echo a > "$W/a"; git -C "$W" add a; git -C "$W" commit -qm init

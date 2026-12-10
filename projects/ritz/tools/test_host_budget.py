@@ -51,7 +51,8 @@ HEADROOM = 4 * GIB
 
 
 def _fake_bin(tmp_path: Path) -> Path:
-    """systemctl / systemd-run fakes that append their argv to calls.log."""
+    """systemctl / systemd-run fakes that append their argv to calls.log, and
+    a ps that reports no process."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log = tmp_path / "calls.log"
@@ -67,6 +68,11 @@ def _fake_bin(tmp_path: Path) -> Path:
             f'#!/bin/sh\necho "{name} $*" >> "{log}"\n' + is_active + "exit 0\n"
         )
         script.chmod(0o755)
+    # A healthy process table: run-gate.sh's D-state check (AGAST #6088)
+    # reads ps, and a process stuck on the gate host must not fail these.
+    ps = bin_dir / "ps"
+    ps.write_text("#!/bin/sh\nexit 0\n")
+    ps.chmod(0o755)
     return bin_dir
 
 
@@ -901,6 +907,21 @@ def test_run_gate_without_gate_jobs_sets_no_jobs_knob(tmp_path):
     is the tool's own default, as before."""
     setenv = _gate_setenvs(tmp_path, _env(tmp_path))
     assert not set(JOB_KNOBS) & set(setenv), setenv
+
+
+def test_run_gate_tests_ignore_a_process_stuck_on_the_host(tmp_path):
+    """A gate host with a process in D state for an hour (its `ps`, behind the
+    fakes on PATH) still starts the fixture's gate: run-gate.sh's host-health
+    check (AGAST #6088) reads the fixture's `ps`, never the host's."""
+    env = _env(tmp_path)
+    host_bin = tmp_path / "host-bin"
+    host_bin.mkdir()
+    sick_ps = host_bin / "ps"
+    sick_ps.write_text("#!/bin/sh\necho '  4242 D     3600 /bin/sh -c stuck'\n")
+    sick_ps.chmod(0o755)
+    fakes, rest = env["PATH"].split(":", 1)
+    env["PATH"] = f"{fakes}:{host_bin}:{rest}"
+    _gate_setenvs(tmp_path, env)
 
 
 def test_run_gate_exports_gate_jobs_into_the_gate(tmp_path):

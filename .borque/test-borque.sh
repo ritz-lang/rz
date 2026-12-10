@@ -6,7 +6,7 @@
 #
 # Part 1 stubs run-gate.sh itself (RZ_GATE_SCRIPT) to pin the wrappers'
 # contract: argv, env, exit codes, the 124 retry.  Part 2 runs the real
-# run-gate.sh with systemd stubbed and RZ_GATE_CMD as the gate, the way
+# run-gate.sh with systemd and ps stubbed and RZ_GATE_CMD as the gate, the way
 # .claude/skills/rz-iterate/test-run-gate.sh does.  Part 3 parses the profile
 # with `hostd.profile.parse(text, "ritz")` from a borque checkout (BORQUE_DIR,
 # else ~/dev/nevelis/borque); without one it says SKIP and why.
@@ -17,7 +17,7 @@ T="$(mktemp -d)"; trap 'chmod -R u+w "$T"; rm -rf "$T"' EXIT
 fails=0
 ok()  { echo "ok   - $1"; }
 bad() { echo "FAIL - $1"; fails=$((fails + 1)); }
-check() { if eval "$1"; then ok "$2"; else bad "$2"; fi; }
+check() { if eval "$1"; then ok "$2"; else bad "$2"; return 1; fi; }
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 V="$HERE/verify.sh"
 TG="$HERE/train-gate.sh"
@@ -161,22 +161,35 @@ cat > "$T/bin/systemctl" <<'STUB'
 [[ -n "${!#}" && -e "$RZ_TEST_ACTIVE/${!#}" ]] && exit 0
 exit 3
 STUB
-chmod +x "$T/bin/systemd-run" "$T/bin/systemctl"
+# A healthy process table: run-gate.sh's D-state check (AGAST #6088) reads
+# ps.  The host's own ps sits behind it on PATH and reports a process stuck
+# for an hour, so a test that reads the host instead of the stub fails on
+# every host, not only on a sick one.
+printf '#!/bin/sh\nexit 0\n' > "$T/bin/ps"
+mkdir -p "$T/host-bin"
+printf '#!/bin/sh\necho "  4242 D     3600 /bin/sh -c stuck"\n' > "$T/host-bin/ps"
+chmod +x "$T/bin/systemd-run" "$T/bin/systemctl" "$T/bin/ps" "$T/host-bin/ps"
 (
-    export PATH="$T/bin:$PATH" RZ_GATE_DIR="$T/gates" RZ_HOST_ENV="$T/no-host.env" RZ_GATE_SLOTS=1
+    export PATH="$T/bin:$T/host-bin:$PATH" RZ_GATE_DIR="$T/gates" RZ_HOST_ENV="$T/no-host.env" RZ_GATE_SLOTS=1
     unset RZ_GATE_SCRIPT
+    # A failed check shows what the nested gate said and its log, if any.
+    why() {
+        printf '%s\n' "$out" | sed 's/^/    | /'
+        [[ ! -f "$1" ]] || sed 's/^/    log| /' "$1"
+    }
     S12="$(git -C "$W" rev-parse --short=12 HEAD)"
+    L="$RZ_GATE_DIR/3722-$S12-1.log"
     out="$(RZ_GATE_CMD='echo gated; exit 0' run "$V" "$W" ritz-task-3722 2>&1)"; rc=$?
-    check '[[ $rc -eq 0 ]]' "real gate: verify.sh exits 0 for a passing gate, got $rc"
-    check '[[ -f "$RZ_GATE_DIR/3722-$S12-1.log" ]] && grep -qx EXIT=0 "$RZ_GATE_DIR/3722-$S12-1.log"' "real gate: log 3722-<sha12>-1.log holds EXIT=0"
-    RZ_GATE_CMD='exit 2' run "$V" "$W" ritz-task-3722 >/dev/null 2>&1; rc=$?
-    check '[[ $rc -eq 2 ]]' "real gate: verify.sh exits 2 for a failing gate, got $rc"
+    check '[[ $rc -eq 0 ]]' "real gate: verify.sh exits 0 for a passing gate, got $rc" || why "$L"
+    check '[[ -f "$L" ]] && grep -qx EXIT=0 "$L"' "real gate: log 3722-<sha12>-1.log holds EXIT=0"
+    out="$(RZ_GATE_CMD='exit 2' run "$V" "$W" ritz-task-3722 2>&1)"; rc=$?
+    check '[[ $rc -eq 2 ]]' "real gate: verify.sh exits 2 for a failing gate, got $rc" || why "${L%-1.log}-2.log"
 
     # No package-test step after the gate command (AGAST #3970): a train
     # touching a package passes or fails on the gate command alone.
     T12="$(git -C "$TP" rev-parse --short=12 HEAD)"
-    RZ_PKG_TEST=false RZ_GATE_CMD='exit 0' run "$TG" "$TP" >/dev/null 2>&1; rc=$?
-    check '[[ $rc -eq 0 ]] && ! grep -q "Train package tests" "$RZ_GATE_DIR/train-$T12-1.log"' "real gate: train-gate.sh runs no package tests after the gate (rc=$rc)"
+    out="$(RZ_PKG_TEST=false RZ_GATE_CMD='exit 0' run "$TG" "$TP" 2>&1)"; rc=$?
+    check '[[ $rc -eq 0 ]] && ! grep -q "Train package tests" "$RZ_GATE_DIR/train-$T12-1.log"' "real gate: train-gate.sh runs no package tests after the gate (rc=$rc)" || why "$RZ_GATE_DIR/train-$T12-1.log"
     RZ_GATE_CMD='exit 2' run "$TG" "$TP" >/dev/null 2>&1; rc=$?
     check '[[ $rc -eq 2 ]]' "real gate: train-gate.sh exits 2 when the gate command fails, got $rc"
     exit "$fails"
