@@ -16,7 +16,7 @@ import lib.api {
     ApiError, Block, Reply, Role, StopKind, Turn, parse_reply, turn_text,
 }
 import lib.encode { encode_messages }
-import lib.skills { SkillBook, skill_book_new }
+import lib.skills { SkillBook, load_skill_tree, skill_book_new }
 import lib.tools { Registry, ToolOutcome, registry_new }
 import lib.transport { Transport }
 
@@ -80,9 +80,20 @@ impl Session
     pub fn add_ping(self: @&Session)
         self.tools.add_ping()
 
+    pub fn add_command(self: @&Session)
+        self.tools.add_command()
+
     # The directory read and write are confined to.
     pub fn set_root(self: @&Session, root: StrView)
         self.tools.set_root(root)
+
+    # Where read looks when the workspace has no such file.
+    pub fn set_config(self: @&Session, config: StrView)
+        self.tools.set_config(config)
+
+    # Parse every skill file under `dir`. `account.env` is skipped.
+    pub fn load_skills(self: @&Session, dir: StrView) -> i64
+        load_skill_tree(@&self.skills, dir)
 
     # Keep `text` when it is a skill file. False when it is not.
     pub fn add_skill(self: @&Session, text: StrView) -> bool
@@ -102,6 +113,20 @@ impl Session
             @self.tools,
         )
 
+# Told about each tool as it finishes, so a screen can show it before the
+# model speaks again. `failed` is the tool_result flag.
+pub trait TurnTrace
+    fn on_tool(self: @&Self, name: StrView, detail: StrView, failed: bool)
+
+# A trace that keeps a count and draws nothing.
+pub struct Silent
+    seen: i64
+
+impl TurnTrace for Silent
+    fn on_tool(self: @&Silent, name: StrView, detail: StrView, failed: bool)
+        if not name.is_empty() or not detail.is_empty() or failed
+            self.seen += 1
+
 # Append `user_text`, then call the model until it stops without asking for
 # tools, or until `max_iters` model replies have been used. A tool_use reply
 # runs every tool_use block, including an unknown name or a tool that fails,
@@ -109,6 +134,14 @@ impl Session
 # assistant text.
 pub fn run_user_turn<T: Transport>(
     session: @&Session, transport: @&T, user_text: StrView
+) -> Result<String, LoopError>
+    var quiet: Silent = Silent { seen: 0 }
+    run_user_turn_traced(session, transport, user_text, @&quiet)
+
+# `run_user_turn`, and `trace` hears each tool. The returned string is the
+# final assistant text.
+pub fn run_user_turn_traced<T: Transport, R: TurnTrace>(
+    session: @&Session, transport: @&T, user_text: StrView, trace: @&R
 ) -> Result<String, LoopError>
     let system: String = system_text(session, user_text)
     session.turns.push(turn_text(Role.User, user_text))
@@ -133,7 +166,7 @@ pub fn run_user_turn<T: Transport>(
         let stop: StopKind = reply.stop
         let text: String = reply.text()
         let results: Vec<Block> = match stop
-            StopKind.ToolUse => execute_tools(@session.tools, @reply.blocks)
+            StopKind.ToolUse => execute_tools(@session.tools, @reply.blocks, trace)
             _ => vec_new<Block>()
         let ran: bool = results.len() > 0
         session.turns.push(Turn { role: Role.Assistant, blocks: reply.blocks })
@@ -155,28 +188,73 @@ fn system_text(session: @Session, user_text: StrView) -> String
         None => pass
     out
 
-fn execute_tools(tools: @Registry, blocks: @Vec<Block>) -> Vec<Block>
+fn execute_tools<R: TurnTrace>(
+    tools: @Registry, blocks: @Vec<Block>, trace: @&R
+) -> Vec<Block>
     var out: Vec<Block> = vec_new<Block>()
     for i in 0..blocks.len()
-        match one_result(tools, @blocks[i])
+        match one_result(tools, @blocks[i], trace)
             Some(block) => out.push(block)
             None => pass
     out
 
 # The tool_result for `block`, or None when it is not a tool_use. Input that
 # does not parse still gets an error result, so every id is answered.
-fn one_result(tools: @Registry, block: @Block) -> Option<Block>
+fn one_result<R: TurnTrace>(tools: @Registry, block: @Block, trace: @&R) -> Option<Block>
     let name: StrView = match block.tool_name()
         Some(n) => n
         None => return None
     let outcome: ToolOutcome = match tool_input(block)
-        Some(input) => tools.run(name, @input)
-        None => ToolOutcome { text: string_from("the tool input is not JSON"), is_error: true }
+        Some(input) =>
+            let detail: String = input_detail(name, @input)
+            let ran: ToolOutcome = tools.run(name, @input)
+            trace.on_tool(name, detail.as_view(), ran.is_error)
+            ran
+        None =>
+            trace.on_tool(name, "", true)
+            ToolOutcome { text: string_from("the tool input is not JSON"), is_error: true }
     Some(Block.ToolResult {
         tool_use_id: string_from(block.tool_id().unwrap_or("")),
         output: outcome.text,
         is_error: outcome.is_error,
     })
+
+# A short label for the tool card: the path, or the program and its arguments.
+fn input_detail(name: StrView, input: @Json) -> String
+    if name.eq("command")
+        return argv_detail(input)
+    match input.get_field("path")
+        Some(value) =>
+            match value.get_string()
+                Some(text) => string_from(clip(text))
+                None => string_new()
+        None => string_new()
+
+fn argv_detail(input: @Json) -> String
+    let arr: @Json = match input.get_field("argv")
+        Some(value) => value
+        None => return string_new()
+    var out: String = string_new()
+    var i: i64 = 0
+    while i < arr.array_len()
+        match arr.get_index(i)
+            Some(item) =>
+                match item.get_string()
+                    Some(text) =>
+                        if not out.is_empty()
+                            out.push(' ')
+                        out.push_str(text)
+                    None => pass
+            None => pass
+        i += 1
+    string_from(clip(out.as_view()))
+
+const DETAIL_MAX: i64 = 160
+
+fn clip(text: StrView) -> StrView
+    if text.len() <= DETAIL_MAX
+        return text
+    text.take(DETAIL_MAX)
 
 fn tool_input(block: @Block) -> Option<Json>
     let rendered: String = match block.tool_input_text()
