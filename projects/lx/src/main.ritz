@@ -11,13 +11,14 @@ import ritzlib.strview { StrView }
 import ritzlib.mapping { mmap_anon }
 import ritzlib.span { Span, span_from_ptr, span_from_strview }
 import ritzlib.string { String }
+import ritzlib.timedread { wait_readable }
 import ritzlib.vm { vm_create, vcpu_create, vm_map, vcpu_set_rip, vcpu_run }
 
 import lib.args { write_arg_block, write_launch_path, write_no_args }
-import lib.hyring { OP_READ, STATE_DONE, STATE_SUBMITTED }
+import lib.hyring { OP_READ, OP_WAIT, STATE_DONE, STATE_SUBMITTED, WAIT_FOREVER }
 import lib.layout {
     ARG_BYTES, ARG_GPA, COW_GPA, COW_PAGES, CPU_GPA, EFAULT, ELF_FILE_GPA,
-    ELF_FILE_MAX, EXIT_GPA, EXIT_MAGIC, GDT_GPA, GDT_LEN, GDTR_GPA, KSTACK_GPA,
+    ELF_FILE_MAX, EXIT_GPA, EXIT_MAGIC, EXTRA_BYTES, EXTRA_GPA, GDT_GPA, GDT_LEN, GDTR_GPA, KSTACK_GPA,
     LXK_GPA, LXK_LIMIT, MAIL_GPA, MAIL_LEN, PAGE, PARK_GPA, PT_ARENA,
     PT_ARENA_PAGES, PT_GPA, PT_PAGES, RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE,
     STUB_GPA, STUB_LEN, USER_LO, VCPU1_GPA, VCPU_STUB_GPA, WINDOW_BYTES, WINDOW_GPA,
@@ -74,6 +75,9 @@ fn u64_at(window: Span<u8>, gpa: u64) -> u64
 
 const HOST_READ_MAX: i64 = 256
 const SPIN_CAP: i64 = 10000
+const INPUT_SLICE_MS: i32 = 50
+# The longest bounded wait served at once.
+const WAIT_SLICE_CAP_MS: i32 = 1000
 
 fn put_u64_at(window: Span<u8>, gpa: u64, value: u64)
     let off: i64 = (gpa - WINDOW_GPA) as i64
@@ -117,6 +121,7 @@ fn finish_read(window: Span<u8>, base: u64)
     if n == 0
         result = 0
     else
+        await_input(fd_u as i32)
         match borrowed.read(span_from_ptr<u8>(@buf[0], n))
             Ok(got) =>
                 if got > 0
@@ -130,6 +135,31 @@ fn finish_read(window: Span<u8>, base: u64)
     put_u64_at(window, base + 48, result as u64)
     put_u64_at(window, base, STATE_DONE)
 
+# Wait until `fd` has input, a slice at a time. A read that sleeps on a pty
+# was seen not to wake for a later write from the master, while a poll
+# does: so the read below runs only once there is something to read.
+fn await_input(fd: i32)
+    loop
+        match wait_readable(fd, INPUT_SLICE_MS)
+            Ok(ready) =>
+                if ready
+                    return
+            Err(_) => return            # not pollable: the read decides
+
+# Wait until the slot's fd has input, or its limit in milliseconds passes.
+fn finish_wait(window: Span<u8>, base: u64)
+    let fd: i32 = u64_at(window, base + 16) as i32
+    let limit: u64 = u64_at(window, base + 32)
+    if limit == WAIT_FOREVER
+        await_input(fd)
+    else
+        let ms: i32 = if limit > (WAIT_SLICE_CAP_MS as u64) then WAIT_SLICE_CAP_MS else limit as i32
+        match wait_readable(fd, ms)
+            Ok(_) => pass
+            Err(_) => pass              # the guest polls again on the next pass
+    put_u64_at(window, base + 48, 0)
+    put_u64_at(window, base, STATE_DONE)
+
 fn service_ring(window: Span<u8>)
     var i: i64 = 0
     while i < RING_COUNT
@@ -138,6 +168,8 @@ fn service_ring(window: Span<u8>)
         let op: u64 = u64_at(window, base + 8)
         if state == STATE_SUBMITTED and op == OP_READ
             finish_read(window, base)
+        else if state == STATE_SUBMITTED and op == OP_WAIT
+            finish_wait(window, base)
         i += 1
 
 fn guest_code(window: Span<u8>) -> i32
@@ -217,6 +249,13 @@ fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrView, 
             return 1
     if mapped.ptr == 0 as *u8 or ((mapped.ptr as u64) & (PAGE - 1)) != 0
         return die("window is not a page")
+    let extra: Span<u8> = match mmap_anon(EXTRA_BYTES as i64)
+        Ok(m) => m
+        Err(e) =>
+            eprint("lx: no second window: {e.message()}\n")
+            return 1
+    if extra.ptr == 0 as *u8 or ((extra.ptr as u64) & (PAGE - 1)) != 0
+        return die("second window is not a page")
     let pt_virt: u64 = (mapped.ptr as u64) + (PT_GPA - WINDOW_GPA)
     var tables: Tables = tables_new(pt_virt, PT_GPA, PT_PAGES)
     let low: u64 = (PT_GPA + (PT_PAGES as u64) * PAGE) - WINDOW_GPA
@@ -294,6 +333,11 @@ fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrView, 
             eprint("lx: vcpu create failed: {e.message()}\n")
             return 1
     match vm_map(vm, WINDOW_GPA, mapped.ptr as u64, WINDOW_BYTES)
+        Ok(_) => pass
+        Err(e) =>
+            eprint("lx: vm map failed: {e.message()}\n")
+            return 1
+    match vm_map(vm, EXTRA_GPA, extra.ptr as u64, EXTRA_BYTES)
         Ok(_) => pass
         Err(e) =>
             eprint("lx: vm map failed: {e.message()}\n")

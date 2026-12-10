@@ -1,0 +1,150 @@
+#!/bin/bash
+# L9: dynamic exec. Stock Alpine ash (dynamic busybox, ld-musl) is the first
+# process and runs three dynamic programs in a row, each a fork and an exec
+# that loads the image and ld-musl into the child's own address space.
+#
+# l9init is init. The guest's stdin is a pipe with no writer and its stdout
+# is a pty. The transcript is the serial line.
+#
+# KVM on this host is the host CPU and that CPU has no SVM, so this forces
+# TCG's qemu64 with svm and npt. The tier-1 list does not name this boot.
+#
+# Usage: tools/test_lx_l9_boot.sh
+#        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image
+#        BOOT_TIMEOUT=N seconds the boot may take (default 600; TCG: x4)
+#        KEEP_WORK=DIR  qemu writes the serial log there as it runs
+#        ALPINE_ROOT=D  unpacked Alpine root with busybox and ld-musl
+#        OVMF_CODE=F    OVMF firmware (default: search the usual paths)
+#
+# Exit: 0 pass; 1 a check or a build failed; 3 a required tool is missing.
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
+PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
+ROOT_DIR="$(dirname "$PROJECTS_DIR")"
+
+export RZ_IMPL="${RZ_IMPL:-rz0}"
+
+EXIT_SETUP=3
+setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
+
+command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
+command -v python3 >/dev/null || setup_error "python3 not found"
+command -v timeout >/dev/null || setup_error "timeout not found"
+if [ -n "${OVMF_CODE:-}" ]; then
+    [ -f "$OVMF_CODE" ] || setup_error "OVMF firmware not found: $OVMF_CODE"
+else
+    for p in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd; do
+        if [ -f "$p" ]; then OVMF_CODE="$p"; break; fi
+    done
+    [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
+fi
+
+. "$SCRIPT_DIR/accel.sh"
+# qemu64 has SSE2. lx is compiled for x86-64-v2, whose copy loops use
+# SSE4.1. Without these flags that instruction shuts the guest down.
+accel_tcg "the guest runs under SVM and this host CPU has none" "qemu64,+svm,+npt,+ssse3,+sse4.1,+sse4.2,+popcnt"
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
+
+. "$HARLAND_DIR/tools/os_out.sh"
+os_out_build
+
+( cd "$ROOT_DIR" && ./rz build lx --compiler "$OS_COMPILER" ) || { echo "FAIL: lx did not build"; exit 1; }
+
+LX_ELF="$ROOT_DIR/projects/lx/build/debug/lx.elf"
+LXK_ELF="$ROOT_DIR/projects/lx/build/debug/lxk.elf"
+L9_ELF="$ROOT_DIR/projects/lx/build/debug/l9init.elf"
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$LX_ELF" "$LXK_ELF" "$L9_ELF"; do
+    [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
+done
+
+WORK="$(mktemp -d)"
+LOG="$WORK/lx_l9_boot.log"
+if [ -n "${KEEP_WORK:-}" ]; then
+    mkdir -p "$KEEP_WORK"
+    LOG="$KEEP_WORK/lx_l9_boot.log"
+fi
+cleanup() {
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+if [ -n "${ALPINE_ROOT:-}" ] && [ -f "${ALPINE_ROOT}/bin/busybox" ] && [ -f "${ALPINE_ROOT}/lib/ld-musl-x86_64.so.1" ]; then
+    SRC="$ALPINE_ROOT"
+else
+    SRC="$(python3 "$SCRIPT_DIR/alpine_tree.py" packages "$WORK/alpine" busybox musl)" || { echo "FAIL: alpine fetch failed"; exit 1; }
+fi
+TREE="$(python3 "$SCRIPT_DIR/alpine_tree.py" flatten "$SRC" "$WORK/flat")" || { echo "FAIL: alpine tree not usable"; exit 1; }
+for f in bin/busybox lib/ld-musl-x86_64.so.1; do
+    [ -f "$TREE/$f" ] || { echo "FAIL: no $f in the Alpine tree"; exit 1; }
+done
+
+BINDIR="$WORK/bindir"
+mkdir -p "$BINDIR"
+cp "$L9_ELF" "$BINDIR/l9init.elf"
+cp "$LX_ELF" "$BINDIR/lx.elf"
+ESP="$WORK/esp"
+mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$BINDIR" --init l9init \
+    --file "$LXK_ELF:/bin/lxk.elf" \
+    --dir "$TREE:/" \
+    --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
+cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
+cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
+
+VARS=()
+for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
+    if [ -f "$p" ]; then
+        cp "$p" "$WORK/vars.fd"
+        VARS=(-drive "if=pflash,format=raw,file=$WORK/vars.fd")
+        break
+    fi
+done
+
+echo "--- boot: dynamic ash runs dynamic programs (timeout ${TIMEOUT}s, ${ACCEL_ARGS[*]})"
+timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 1 -m 2G \
+    -display none -no-reboot -monitor none -serial "file:$LOG" \
+    -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
+    -drive "format=raw,file=fat:rw:$ESP"
+rc=$?
+
+if [ "$rc" -eq 124 ]; then
+    echo "FAIL: timed out after ${TIMEOUT}s"
+    tail -n 80 "$LOG" 2>/dev/null || true
+    exit 1
+fi
+[ -f "$LOG" ] || { echo "FAIL: no serial log"; exit 1; }
+
+python3 - "$LOG" <<'PY'
+import sys
+log = open(sys.argv[1], "rb").read()
+fail = False
+for bad in (b"KERNEL PANIC", b"EXCEPTION", b"[vm] exit"):
+    if bad in log:
+        print("FAIL: found", bad.decode())
+        fail = True
+lines = [raw[:-1] if raw.endswith(b"\r") else raw for raw in log.split(b"\n")]
+pos = 0
+for mark in (b"l9: start", b"l9-one", b"l9-two", b"Linux", b"l9: done"):
+    found = next((i for i in range(pos, len(lines)) if lines[i] == mark), -1)
+    if found < 0:
+        print("FAIL: missing", mark.decode())
+        fail = True
+        break
+    pos = found + 1
+if not fail and log.find(b"[exit] init exited with code 0", log.find(b"l9: done")) < 0:
+    print("FAIL: missing [exit] init exited with code 0")
+    fail = True
+if fail:
+    sys.exit(1)
+print("PASS: dynamic ash ran three dynamic programs in a row")
+PY
+status=$?
+if [ "$status" -ne 0 ]; then
+    echo "----- serial -----"
+    tail -n 160 "$LOG" || true
+    exit 1
+fi
+exit 0

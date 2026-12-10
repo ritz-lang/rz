@@ -1,0 +1,113 @@
+# What a boot driver has read from a guest's pty, echoed to its stderr.
+#
+# The drivers are init, so their stderr is the serial line: the whole
+# terminal session lands in the boot log as well as in `seen`.
+
+import ritzlib.fd { Fd, fd_borrow }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.strview { StrView }
+import ritzlib.timedread { wait_readable }
+
+const POLL_MS: i32 = 20
+const READ_CHUNK: i64 = 256
+
+pub struct Transcript
+    seen: Vec<u8>
+
+impl Transcript
+    pub fn new() -> Transcript
+        Transcript { seen: vec_new<u8>() }
+
+    # Forget what was read; the next wait starts from an empty transcript.
+    pub fn clear(self: @&Transcript)
+        self.seen.clear()
+
+    # Append `bytes` as if they had been read.
+    pub fn record(self: @&Transcript, bytes: [u8])
+        for b in bytes
+            self.seen.push(b)
+
+    # One read of `fd`, recorded and echoed to stderr.
+    pub fn collect(self: @&Transcript, fd: @Fd)
+        var buf: [READ_CHUNK]u8
+        let all: [u8] = @buf
+        match fd.read(all)
+            Ok(n) =>
+                if n > 0
+                    let got: [u8] = all.slice(0, n)
+                    self.record(got)
+                    let err: Fd = fd_borrow(2)
+                    match err.write_all(got)
+                        Ok(_) => pass
+                        Err(_) => pass      # the serial copy is a convenience
+            Err(_) => pass                  # a hung-up pty: the wait times out
+
+    # True when one whole line, apart from a trailing CR, is `want`.
+    pub fn has_line(self: @Transcript, want: StrView) -> bool
+        let text: StrView = self.seen.as_view()
+        var rest: StrView = text
+        loop
+            let nl: i64 = rest.find_byte('\n')
+            if nl >= rest.len
+                return false
+            var line: StrView = rest.take(nl)
+            if line.ends_with("\r")
+                line = line.take(line.len - 1)
+            if line.eq(want)
+                return true
+            rest = rest.skip(nl + 1)
+
+    # True when `want` appears anywhere, a prompt with no newline after it
+    # among them.
+    pub fn has_text(self: @Transcript, want: StrView) -> bool
+        self.seen.as_view().contains(want)
+
+    # How many times `needle` appears, the overlaps not counted.
+    pub fn count(self: @Transcript, needle: StrView) -> i64
+        if needle.len == 0
+            return 0
+        var found: i64 = 0
+        var rest: StrView = self.seen.as_view()
+        loop
+            let at: i64 = rest.find(needle)
+            if at >= rest.len
+                return found
+            found += 1
+            rest = rest.skip(at + needle.len)
+
+    # Read `fd` until `needle` has appeared `want` times, at most `polls` polls.
+    pub fn wait_count(self: @&Transcript, fd: @Fd, needle: StrView, want: i64, polls: i64) -> bool
+        var tries: i64 = 0
+        while tries < polls and self.count(needle) < want
+            self.poll_once(fd)
+            tries += 1
+        self.count(needle) >= want
+
+    # Read whatever `fd` gives for `polls` polls: time for the guest to act
+    # on input that prints nothing.
+    pub fn drain(self: @&Transcript, fd: @Fd, polls: i64)
+        for _ in 0..polls
+            self.poll_once(fd)
+
+    # Read `fd` until a line is `want`, at most `polls` polls of 20 ms.
+    pub fn wait_line(self: @&Transcript, fd: @Fd, want: StrView, polls: i64) -> bool
+        var tries: i64 = 0
+        while tries < polls and not self.has_line(want)
+            self.poll_once(fd)
+            tries += 1
+        self.has_line(want)
+
+    # Read `fd` until `want` appears anywhere, at most `polls` polls.
+    pub fn wait_text(self: @&Transcript, fd: @Fd, want: StrView, polls: i64) -> bool
+        var tries: i64 = 0
+        while tries < polls and not self.has_text(want)
+            self.poll_once(fd)
+            tries += 1
+        self.has_text(want)
+
+    fn poll_once(self: @&Transcript, fd: @Fd)
+        match wait_readable(fd.raw(), POLL_MS)
+            Ok(ready) =>
+                if ready
+                    self.collect(fd)
+            Err(_) => pass                  # EINTR is retried inside; the next poll tries again

@@ -15,7 +15,7 @@ import ritzlib.span { Span, span_from_ptr }
 import ritzlib.strview { StrView, strview_from_bytes }
 
 import lib.args { read_arg, read_arg_count, read_launch_path }
-import lib.fd { ClosePlan, DupResult, FdFail, FdKind, FdTable }
+import lib.fd { ClosePlan, DupResult, FdFail, FdKind, FdTable, HostRefs }
 import lib.layout {
     ANON_LO, ARCH_GET_FS, ARCH_SET_FS, ARG_BYTES, ARG_GPA, AT_EMPTY_PATH,
     AT_FDCWD, AT_SYMLINK_NOFOLLOW, COW_GPA, COW_PAGES, EAGAIN, EBADF, ECHILD, EFAULT, EPERM,
@@ -24,11 +24,11 @@ import lib.layout {
     F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, FD_CLOEXEC, IDT_GPA,
     IDTR_GPA, KSTACK_RSP, LINUX_ARCH_PRCTL, LINUX_BRK, LINUX_CLOSE, LINUX_DUP,
     LINUX_DUP2, LINUX_EXECVE, LINUX_EXIT, LINUX_EXIT_GROUP, LINUX_FCNTL, LINUX_FLOCK,
-    LINUX_FORK, LINUX_FSTAT, LINUX_FUTEX, LINUX_GETDENTS, LINUX_GETEGID, LINUX_GETEUID,
+    LINUX_FORK, LINUX_TKILL, LINUX_TGKILL, LINUX_VFORK, LINUX_SETUID, LINUX_SETGID, LINUX_FSTAT, LINUX_FUTEX, LINUX_GETDENTS, LINUX_GETEGID, LINUX_GETEUID,
     LINUX_GETGID, LINUX_GETPGID, LINUX_GETPGRP, LINUX_GETPID, LINUX_GETPPID,
     LINUX_GETTID, LINUX_GETUID, LINUX_IOCTL, LINUX_KILL, LINUX_LSTAT, LINUX_MMAP,
     LINUX_MPROTECT, LINUX_MUNMAP, LINUX_NANOSLEEP, LINUX_NEWFSTATAT, LINUX_OPEN,
-    LINUX_OPENAT, LINUX_PIPE, LINUX_PIPE2, LINUX_POLL, LINUX_READ, LINUX_RT_SIGACTION,
+    LINUX_OPENAT, LINUX_PIPE, LINUX_PIPE2, LINUX_POLL, LINUX_PPOLL, LINUX_READ, LINUX_RT_SIGACTION,
     LINUX_RT_SIGPROCMASK, LINUX_SCHED_SETSCHEDULER, LINUX_SCHED_YIELD, LINUX_SET_ROBUST,
     LINUX_SET_TID, LINUX_SETPGID, LINUX_SETSID, LINUX_STAT,
     LINUX_UNAME, LINUX_WAIT4, LINUX_WRITE, LINUX_WRITEV, LINUX_CLONE, LINUX_MSYNC,
@@ -50,19 +50,19 @@ import lib.linux {
     FlockResult, FlockTable,
     write_linux_stat, write_sysinfo, write_uname,
 }
-import lib.load { plan_image, plan_with, load_bias, Image }
+import lib.load { plan_with, load_bias, Image }
 import lib.fcache { FileCache, cache_key }
 import lib.pt { tables_at, Tables }
 import lib.space { AnonPlace, anon_bytes, AnonError, AnonSpace, GuestBreak }
 import lib.stack { write_linux_argv, write_linux_stack }
 import lib.pipebuf { PipeBuf, Xfer, PIPE_READ, PIPE_WRITE }
-import lib.cow { fault_plan, pte_private, pte_share, ref_index, FaultPlan, PTE_LEAF, REF_PAGES }
+import lib.cow { fault_plan, pte_private, pte_share, ref_index, FaultPlan, PTE_COW, PTE_LEAF, REF_PAGES }
 import lib.cloneask { decode_clone }
 import lib.futex {
     decode_futex, park_waiter, plan_requeue, plan_wake, word_matches, FutexCmd,
     MoveCount, Waiter, FUTEX_BITSET_ANY,
 }
-import lib.hyring { ring_pending, ring_submit, ring_take_done, OP_READ }
+import lib.hyring { ring_pending, ring_submit, ring_take_done, OP_READ, OP_WAIT, WAIT_FOREVER }
 import lib.proc {
     next_after, next_run, pick_wait, sig_fate, status_exited, status_signaled,
     NextRun, RunKind, SigFate, WaitPick, WaitRow,
@@ -129,6 +129,7 @@ struct LeafRef
 var g_tables: Tables
 var g_handler: u64
 var g_fds: FdTable
+var g_host_refs: HostRefs
 var g_break: GuestBreak
 var g_anon: AnonSpace
 var g_stat: Stat
@@ -147,11 +148,12 @@ var g_next_pid: i64
 var g_yield: bool
 var g_sleep_ms: i64
 var g_fg: i64
-var g_arena_next: i64
+var g_arena_used: [PT_ARENA_PAGES]u8
 var g_refs: [REF_PAGES]i64
 var g_cache: FileCache
 var g_hdr: [8192]u8
-var g_cow_used: [256]u8
+var g_cow_used: [COW_PAGES]u8
+var g_cow_hint: i64
 var g_tasks: [8]Task
 var g_fwait: [8]Waiter
 var g_wake_ids: [8]i64
@@ -168,6 +170,8 @@ var g_tty_eof: bool
 var g_termios: [64]u8
 var g_poll: [8]u8
 var g_inb: [1]u8
+# Whether a terminal wait is posted on the ring.
+var g_tty_posted: bool
 var g_passwd: [1024]u8
 var g_group: [1024]u8
 var g_passwd_len: i64
@@ -197,6 +201,9 @@ const PTE_ADDR: u64 = 0x000FFFFFFFFFF000
 const TABLE_FLAGS: u64 = 0x27
 const LEAF_SUP: u64 = 0x63
 const POLLIN_BIT: u8 = 1
+const POLLOUT_BIT: u8 = 4
+# The longest poll timeout kept, as nanosleep caps its sleep.
+const POLL_SEC_CAP: i64 = 100000
 const SLICE_MS: i64 = 50
 const NS_PER_MS: i64 = 1000000
 const SIGKILL_NUM: i64 = 9
@@ -502,7 +509,10 @@ fn hold_pipe(id: i64, end: i64)
 fn apply_close(plan: ClosePlan) -> i64
     match plan
         ClosePlan.Local => 0
-        ClosePlan.Host(host) => hypercall(NATIVE_CLOSE, host, 0, 0, 0)
+        ClosePlan.Host(host) =>
+            if g_host_refs.release(host)
+                return hypercall(NATIVE_CLOSE, host, 0, 0, 0)
+            0
         ClosePlan.Pipe(id, end) =>
             release_pipe(id, end)
             wake_retry()
@@ -908,7 +918,9 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
     if got < 0
         return got
     match g_fds.install_host(got, bytes_view(@g_path, n))
-        Ok(fd) => fd
+        Ok(fd) =>
+            g_host_refs.hold(got)
+            fd
         Err(_) =>
             let closed: i64 = hypercall(NATIVE_CLOSE, got, 0, 0, 0)
             if closed < 0
@@ -1061,9 +1073,12 @@ fn mmap_anon(addr: u64, len: u64, bytes: u64, fixed: bool) -> i64
 # Fill `[dest, dest + bytes)` from the file at `off`. A cached private page
 # is copied. A cached shared page is aliased. A miss reads the file and
 # zeros a short tail. A full cache keeps the bytes and skips the line.
+# Only the boot address space caches a page it read: a private space's
+# pages go back to the pool when its task is reaped.
 fn refill_file(dest: u64, bytes: u64, off: u64, host: i64, path_n: i64, shared: bool) -> bool
     if path_n < 0 or path_n > g_path.len
         return false
+    let boot_space: bool = read_cr3() == PT_GPA
     var page_off: u64 = off
     var va: u64 = dest
     var left: u64 = bytes
@@ -1081,14 +1096,20 @@ fn refill_file(dest: u64, bytes: u64, off: u64, host: i64, path_n: i64, shared: 
                     if not g_cache.insert(key, src, va, page_off, true, @g_path, path_n)
                         pass
                 else
-                    copy_page(va, src)
+                    let gpa: u64 = match user_page(va)
+                        Some(g) => g
+                        None => return false
+                    copy_page(gpa, src)
             None =>
+                let gpa: u64 = match user_page(va)
+                    Some(g) => g
+                    None => return false
                 let off_i: i64 = match fits_i64(page_off)
                     Some(v) => v
                     None => return false
                 if hypercall(NATIVE_LSEEK, host, off_i, SEEK_SET, 0) < 0
                     return false
-                let dest_i: i64 = match fits_i64(va)
+                let dest_i: i64 = match fits_i64(gpa)
                     Some(v) => v
                     None => return false
                 let got: i64 = hypercall(NATIVE_READ, host, dest_i, PAGE as i64, 0)
@@ -1097,10 +1118,11 @@ fn refill_file(dest: u64, bytes: u64, off: u64, host: i64, path_n: i64, shared: 
                 if (got as u64) < PAGE
                     var z: u64 = got as u64
                     while z < PAGE
-                        put_byte(va + z, 0)
+                        put_byte(gpa + z, 0)
                         z += 1
-                if not g_cache.insert(key, va, va, page_off, shared, @g_path, path_n)
-                    pass
+                if boot_space
+                    if not g_cache.insert(key, gpa, va, page_off, shared, @g_path, path_n)
+                        pass
         if left <= PAGE
             return true
         if va > U64_MAX - PAGE or page_off > U64_MAX - PAGE
@@ -1109,6 +1131,19 @@ fn refill_file(dest: u64, bytes: u64, off: u64, host: i64, path_n: i64, shared: 
         va += PAGE
         page_off += PAGE
     true
+
+# The guest-physical page that backs user page `va`, made private first
+# when a fork still shares it, so the fill lands in this task alone.
+fn user_page(va: u64) -> Option<u64>
+    let leaf: LeafRef = find_leaf(read_cr3(), va)?
+    if (leaf.raw & PTE_P) == 0
+        return None
+    if (leaf.raw & PTE_COW) == 0
+        return Some(leaf.raw & PTE_ADDR)
+    if not break_cow(va)
+        return None
+    let fresh: LeafRef = find_leaf(read_cr3(), va)?
+    Some(fresh.raw & PTE_ADDR)
 
 fn mmap_file(addr: u64, len: u64, bytes: u64, flags: u64, fd: u64, off: u64, fixed: bool) -> i64
     let is_private: bool = (flags & MAP_PRIVATE) != 0
@@ -1592,6 +1627,7 @@ fn fcntl_dup(slot: i64, min: u64, cloexec: bool) -> i64
             g_fds.set_cloexec(n, cloexec)
             if end >= 0
                 hold_pipe(id, end)
+            hold_host_of(slot)
             n
         Err(fail) =>
             match fail
@@ -1772,7 +1808,20 @@ fn linux_exit(code: u64) -> i64
     if task_ok(g_cur) and (g_tasks[g_cur].thread or same_group_live())
         thread_exit()
         return 0
-    if other_live() and task_ok(g_cur)
+    exit_process(code)
+
+# exit_group: the caller's other threads end with it, then the process
+# exits. A forked child's exit is its own, not the guest's: musl's exit()
+# is an exit_group.
+fn linux_exit_group(code: u64) -> i64
+    end_other_threads()
+    exit_process(code)
+
+# The calling process is done. While another process lives it becomes a
+# zombie for its parent to reap. The first process (pid 1) ends the guest
+# with its code, whatever it leaves running, as a container's init does.
+fn exit_process(code: u64) -> i64
+    if other_live() and task_ok(g_cur) and self_pid() != 1
         close_all()
         g_tasks[g_cur].status = status_exited((code as i64) & 255)
         g_tasks[g_cur].kind = RunKind.Zombie
@@ -1786,12 +1835,20 @@ fn linux_exit(code: u64) -> i64
     store_u64(EXIT_GPA + 8, code)
     stop()
 
-fn linux_exit_group(code: u64) -> i64
-    if g_argc == 0
-        return hypercall(NATIVE_EXIT, code as i64, 0, 0, 0)
-    store_u64(EXIT_GPA, EXIT_MAGIC)
-    store_u64(EXIT_GPA + 8, code)
-    stop()
+# End every other thread of the caller's thread group. One running on the
+# other vCPU is left a zombie thread, freed when that vCPU next schedules.
+fn end_other_threads()
+    if not task_ok(g_cur)
+        return
+    let group: i64 = g_tasks[g_cur].tgid
+    for i in 0..TASK_CAP
+        if i != g_cur and g_tasks[i].thread and g_tasks[i].tgid == group
+            match g_tasks[i].kind
+                RunKind.Ready | RunKind.Waiting => free_thread(i)
+                RunKind.Running =>
+                    g_tasks[i].kind = RunKind.Zombie
+                    g_tasks[i].retry = false
+                RunKind.Free | RunKind.Zombie => pass
 
 fn linux_arch(code: u64, addr: u64) -> i64
     if code == ARCH_SET_FS
@@ -1863,6 +1920,7 @@ fn linux_dup(fd: u64) -> i64
         Ok(n) =>
             if end >= 0
                 hold_pipe(id, end)
+            hold_host_of(slot)
             n
 
 fn linux_dup2(from: u64, to: u64) -> i64
@@ -1876,6 +1934,7 @@ fn linux_dup2(from: u64, to: u64) -> i64
             match result
                 DupResult.Same => dest
                 DupResult.Replaced(plan) =>
+                    hold_host_of(src)
                     let closed: i64 = apply_close(plan)
                     if closed < 0
                         return closed
@@ -1928,22 +1987,49 @@ fn copy_page(dst: u64, src: u64)
         i += 8
 
 fn alloc_table() -> u64
-    if g_arena_next < 0 or g_arena_next >= PT_ARENA_PAGES
-        return 0
-    let gpa: u64 = PT_ARENA + (g_arena_next as u64) * PAGE
-    g_arena_next += 1
-    zero_page(gpa)
-    gpa
-
-fn alloc_cow() -> u64
     var i: i64 = 0
-    while i < COW_PAGES
+    while i < PT_ARENA_PAGES
+        if g_arena_used[i] == 0
+            g_arena_used[i] = 1
+            let gpa: u64 = PT_ARENA + (i as u64) * PAGE
+            zero_page(gpa)
+            return gpa
+        i += 1
+    0
+
+# The arena slot of a table page; None for a boot table.
+fn arena_slot(gpa: u64) -> Option<i64>
+    if gpa < PT_ARENA or (gpa & (PAGE - 1)) != 0
+        return None
+    let idx: u64 = (gpa - PT_ARENA) / PAGE
+    if idx >= (PT_ARENA_PAGES as u64)
+        return None
+    Some(idx as i64)
+
+fn in_arena(gpa: u64) -> bool
+    arena_slot(gpa).is_some()
+
+fn free_table(gpa: u64)
+    match arena_slot(gpa)
+        Some(idx) => g_arena_used[idx] = 0
+        None => pass
+
+# Next fit: an exec takes hundreds of pages in a row, and a scan from the
+# start would pass every page already taken each time.
+fn alloc_cow() -> u64
+    var n: i64 = 0
+    var i: i64 = g_cow_hint
+    while n < COW_PAGES
+        if i < 0 or i >= COW_PAGES
+            i = 0
         if g_cow_used[i] == 0
             g_cow_used[i] = 1
+            g_cow_hint = i + 1
             let gpa: u64 = COW_GPA + (i as u64) * PAGE
             zero_page(gpa)
             return gpa
         i += 1
+        n += 1
     0
 
 fn free_cow(gpa: u64)
@@ -2043,6 +2129,8 @@ fn map_leaf(cr3: u64, va: u64, gpa: u64, user: bool) -> bool
         if table == 0
             return false
         s += 1
+    if user and (cr3 & PTE_ADDR) != PT_GPA and not in_arena(table)
+        return false
     let flags: u64 = if user then PTE_LEAF else LEAF_SUP
     pte_store(table, va_slot(va, 12), (gpa & PTE_ADDR) | flags)
     if user
@@ -2136,6 +2224,20 @@ fn share_leaf(src: u64, dst: u64, slot: i64, raw: u64)
     else
         pte_store(dst, slot, raw)
 
+# True when the leaf table holds no user page. Such a table maps only
+# lxk's own memory, which every address space sees the same way.
+fn supervisor_only(table: u64) -> bool
+    var slot: i64 = 0
+    while slot < 512
+        let raw: u64 = pte_load(table, slot)
+        if (raw & PTE_P) != 0 and (raw & PTE_U) != 0
+            return false
+        slot += 1
+    true
+
+# A copy of the tree under `src`. A boot-pool leaf table that maps lxk's
+# memory and no user page is linked, not copied: map_leaf refuses a user
+# leaf in it. An empty one is copied, since a user page may land there.
 fn clone_level(src: u64, depth: i64) -> u64
     let dst: u64 = alloc_table()
     if dst == 0
@@ -2145,10 +2247,14 @@ fn clone_level(src: u64, depth: i64) -> u64
         let raw: u64 = pte_load(src, slot)
         if (raw & PTE_P) != 0
             if depth < 3
-                let child: u64 = clone_level(raw & PTE_ADDR, depth + 1)
-                if child == 0
-                    return 0
-                pte_store(dst, slot, (child & PTE_ADDR) | TABLE_FLAGS)
+                let below: u64 = raw & PTE_ADDR
+                if depth == 2 and not in_arena(below) and not table_empty(below) and supervisor_only(below)
+                    pte_store(dst, slot, raw)
+                else
+                    let child: u64 = clone_level(below, depth + 1)
+                    if child == 0
+                        return 0
+                    pte_store(dst, slot, (child & PTE_ADDR) | TABLE_FLAGS)
             else
                 share_leaf(src, dst, slot, raw)
         slot += 1
@@ -2198,13 +2304,28 @@ fn seat_supervisor(src: u64, dst: u64)
         return
     seat_level(src & PTE_ADDR, dst & PTE_ADDR, 0, 0)
 
+# True when no entry of `table` is present.
+fn table_empty(table: u64) -> bool
+    var slot: i64 = 0
+    while slot < 512
+        if (pte_load(table, slot) & PTE_P) != 0
+            return false
+        slot += 1
+    true
+
+# Release every user page under `table`. An arena table left empty goes
+# back to the arena and its entry is cleared; `table` itself stays.
 fn drop_level(table: u64, depth: i64)
     var slot: i64 = 0
     while slot < 512
         let raw: u64 = pte_load(table, slot)
         if (raw & PTE_P) != 0
             if depth < 3
-                drop_level(raw & PTE_ADDR, depth + 1)
+                let below: u64 = raw & PTE_ADDR
+                drop_level(below, depth + 1)
+                if in_arena(below) and table_empty(below)
+                    free_table(below)
+                    pte_store(table, slot, 0)
             else if (raw & PTE_U) != 0
                 let gpa: u64 = raw & PTE_ADDR
                 let idx: i64 = ref_slot(gpa)
@@ -2214,6 +2335,18 @@ fn drop_level(table: u64, depth: i64)
                         free_cow(gpa)
                 pte_store(table, slot, 0)
         slot += 1
+
+# Return the arena tables under `table`, and `table`, to the arena. Boot
+# tables linked into the tree stay. The user pages must already be dropped.
+fn free_tree(table: u64, depth: i64)
+    if depth < 3
+        var slot: i64 = 0
+        while slot < 512
+            let raw: u64 = pte_load(table, slot)
+            if (raw & PTE_P) != 0 and in_arena(raw & PTE_ADDR)
+                free_tree(raw & PTE_ADDR, depth + 1)
+            slot += 1
+    free_table(table)
 
 fn task_ok(slot: i64) -> bool
     slot >= 0 and slot < TASK_CAP
@@ -2615,18 +2748,39 @@ fn pump_tty()
         accept_byte(g_inb[0])
         spins += 1
 
-# Block until stdin has a byte. A poll timeout does not wake this vCPU,
-# and a byte already queued produces no second edge, so the wait is a read.
-fn read_one_blocking() -> bool
-    g_inb[0] = 0
-    let got: i64 = hypercall(NATIVE_READ, 0, @g_inb[0] as i64, 1, 0)
-    if got < 0
-        return false
-    if got == 0
-        g_tty_eof = true
-        return true
-    accept_byte(g_inb[0])
-    true
+# The ring's task for the idle loop's terminal wait, which no task owns.
+const TTY_RING_TASK: u64 = 0xFFFF
+
+# Wait for terminal input without blocking this vCPU inside a hypercall,
+# which a later byte would not wake: post the wait on the ring, and the
+# host waits outside the guest. A sleeping task bounds it to one slice so
+# its time passes; otherwise it lasts until input. At most one is posted.
+fn post_tty_wait()
+    if g_tty_posted
+        return
+    let limit: u64 = if anyone_sleeping() then SLICE_MS as u64 else WAIT_FOREVER
+    ring_pull()
+    match ring_submit(@g_ring, RING_COUNT, OP_WAIT, 0, 0, limit, TTY_RING_TASK)
+        Some(_) =>
+            ring_push()
+            g_tty_posted = true
+        None => pass                    # the ring is full: the next idle pass posts it
+
+# The posted terminal wait ended: input came, or the slice ran out.
+fn tty_wait_done()
+    g_tty_posted = false
+    pump_tty()
+    note_line()
+
+# True when a task waits out a sleep.
+fn anyone_sleeping() -> bool
+    for i in 0..TASK_CAP
+        match g_tasks[i].kind
+            RunKind.Waiting =>
+                if g_tasks[i].sleep_left > 0 and not g_tasks[i].retry
+                    return true
+            RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
+    false
 
 fn note_line()
     if tty_line_len() >= 0 or g_tty_eof
@@ -2653,9 +2807,7 @@ fn host_progress()
     if anyone_ready()
         return
     if anyone_waiting()
-        if read_one_blocking()
-            pump_tty()
-        note_line()
+        post_tty_wait()
 
 fn host_tty(host: i64) -> bool
     if host < 0
@@ -2802,6 +2954,19 @@ fn linux_kill(pid_u: u64, sig_u: u64) -> i64
         return ESRCH
     0
 
+# tkill and tgkill: a signal to one thread, named by its tid. tgkill also
+# names the thread group the tid must belong to; tkill passes 0, any group.
+fn linux_tkill(tgid: i64, tid_u: u64, sig_u: u64) -> i64
+    let tid: i64 = tid_u as i64
+    if tid <= 0 or tgid < 0
+        return EINVAL
+    let slot: i64 = find_pid(tid)
+    if not task_ok(slot)
+        return ESRCH
+    if tgid > 0 and g_tasks[slot].tgid != tgid
+        return ESRCH
+    linux_kill(tid_u, sig_u)
+
 fn linux_setpgid(pid_u: u64, pgid_u: u64) -> i64
     let pid: i64 = pid_u as i64
     let pgid: i64 = pgid_u as i64
@@ -2899,6 +3064,12 @@ fn alloc_task() -> i64
         i += 1
     -1
 
+# A slot was copied from `slot`: one more slot names its host file.
+fn hold_host_of(slot: i64)
+    match g_fds.kind_of(slot)
+        FdKind.Host => g_host_refs.hold(g_fds.host_of(slot))
+        FdKind.Empty | FdKind.Stdio | FdKind.ProcFile | FdKind.ProcDir | FdKind.Pipe => pass
+
 fn bump_pipes(table: @FdTable)
     var fd: i64 = 0
     while fd < 16
@@ -2934,6 +3105,7 @@ fn linux_fork() -> i64
     regs.rax = 0
     let fds: FdTable = g_fds
     bump_pipes(@fds)
+    g_host_refs.hold_table(@fds)
     let brk: GuestBreak = g_break
     let anon: AnonSpace = g_anon
     let parent: i64 = self_pid()
@@ -2978,6 +3150,7 @@ fn reap(idx: i64, status_ptr: u64) -> i64
     let threaded: bool = g_tasks[idx].thread
     if not threaded and gone != 0 and (gone & PTE_ADDR) != PT_GPA
         drop_level(gone & PTE_ADDR, 0)
+        free_tree(gone & PTE_ADDR, 0)
     g_tasks[idx].kind = RunKind.Free
     g_tasks[idx].pid = 0
     g_tasks[idx].ppid = 0
@@ -3065,12 +3238,58 @@ fn place_seg(cr3: u64, vaddr: u64, offset: u64, filesz: u64, memsz: u64) -> bool
     let last: u64 = (vaddr + (memsz - 1)) & PTE_ADDR
     var p: u64 = first
     loop
-        let page: u64 = alloc_cow()
+        let page: u64 = private_page(cr3, p)
         if page == 0
             return false
         fill_page(page, p, vaddr, offset, filesz)
-        if not map_leaf(cr3, p, page, true)
+        if p == last
+            return true
+        if p > U64_MAX - PAGE
             return false
+        p += PAGE
+
+# The private page that backs `va`: the one already mapped when an earlier
+# load shares this page, else a fresh zeroed one. 0 when the pool or the
+# arena is spent.
+fn private_page(cr3: u64, va: u64) -> u64
+    match find_leaf(cr3, va)
+        Some(leaf) =>
+            if (leaf.raw & PTE_P) != 0 and (leaf.raw & PTE_U) != 0
+                return leaf.raw & PTE_ADDR
+        None => pass
+    let page: u64 = alloc_cow()
+    if page == 0
+        return 0
+    if not map_leaf(cr3, va, page, true)
+        free_cow(page)
+        return 0
+    page
+
+# One load of the file open on host descriptor `fd`, read page by page
+# into private pages. The bytes past `filesz` stay zero.
+fn place_seg_fd(cr3: u64, fd: i64, vaddr: u64, offset: u64, filesz: u64, memsz: u64) -> bool
+    if memsz == 0
+        return true
+    if filesz > memsz or vaddr > U64_MAX - (memsz - 1) or offset > U64_MAX - filesz
+        return false
+    let file_end: u64 = vaddr + filesz
+    let first: u64 = vaddr & PTE_ADDR
+    let last: u64 = (vaddr + (memsz - 1)) & PTE_ADDR
+    var p: u64 = first
+    loop
+        let page: u64 = private_page(cr3, p)
+        if page == 0
+            return false
+        let lo: u64 = if p < vaddr then vaddr else p
+        let hi: u64 = if p + PAGE < file_end then p + PAGE else file_end
+        if lo < hi
+            let at: i64 = match fits_i64(offset + (lo - vaddr))
+                Some(v) => v
+                None => return false
+            if hypercall(NATIVE_LSEEK, fd, at, SEEK_SET, 0) < 0
+                return false
+            if not read_exact(fd, page + (lo - p), hi - lo)
+                return false
         if p == last
             return true
         if p > U64_MAX - PAGE
@@ -3129,7 +3348,7 @@ fn fail_exec() -> i64
         wake_parent(g_cur)
     0
 
-fn write_exec_stack(page: u64, entry: u64, phdr: u64, phent: u64, phnum: u64, store: [u8], lens: [i64], argc: i64, path_n: i64) -> u64
+fn write_exec_stack(page: u64, image: @Image, base: u64, store: [u8], lens: [i64], argc: i64, path_n: i64) -> u64
     var views: [8]StrView
     var count: i64 = argc
     if count <= 0
@@ -3150,7 +3369,7 @@ fn write_exec_stack(page: u64, entry: u64, phdr: u64, phent: u64, phnum: u64, st
             i += 1
     let args: Span<StrView> = span_from_ptr<StrView>(@views[0] as *StrView, count)
     let page_bytes: Span<u8> = span_at(page, PAGE as i64)
-    match write_linux_argv(page_bytes, STACK_HI, entry, phdr, phent, phnum, 0, args)
+    match write_linux_argv(page_bytes, STACK_HI, image.entry, image.phdr, image.phent, image.phnum, base, args)
         Ok(sp) => sp
         Err(_) => 0
 
@@ -3201,18 +3420,51 @@ fn commit_image(image: Image, store: [u8], lens: [i64], argc: i64, path_n: i64) 
         if not place_seg(cr3, vaddr, offset, filesz, memsz)
             return fail_exec()
         s += 1
+    var rip: u64 = image.entry
+    var at_base: u64 = 0
+    var pair_brk: u64 = brk_floor
+    if image.interp_len > 1
+        match place_interp(cr3, @image, brk_floor)
+            Some(planted) =>
+                rip = planted.entry
+                at_base = planted.base
+                pair_brk = planted.brk
+            None => return fail_exec()
     let page: u64 = map_stack_top(cr3)
     if page == 0
         return fail_exec()
-    let sp: u64 = write_exec_stack(page, image.entry, image.phdr, image.phent, image.phnum, store, lens, argc, path_n)
+    let sp: u64 = write_exec_stack(page, @image, at_base, store, lens, argc, path_n)
     if sp == 0
         return fail_exec()
     close_cloexec()
-    g_break = GuestBreak.start(brk_floor, USER_HI)
+    g_break = GuestBreak.start(pair_brk, USER_HI)
     g_anon = AnonSpace.start(ANON_LO, STACK_LO)
     clear_handlers()
-    arm_exec(image.entry, sp)
+    arm_exec(rip, sp)
     0
+
+# The interpreter `image` names, loaded from its file into private pages
+# above `floor`. None when the path, the file or its loads are unusable.
+fn place_interp(cr3: u64, image: @Image, floor: u64) -> Option<Planted>
+    let fd: i64 = open_interp(ELF_FILE_GPA, image.interp_off, image.interp_len, g_elf_len)?
+    let planted: Option<Planted> = place_interp_fd(cr3, fd, round_up_page(floor))
+    close_native(fd)
+    planted
+
+fn round_up_page(addr: u64) -> u64
+    if addr > U64_MAX - (PAGE - 1)
+        return addr & PTE_ADDR
+    (addr + (PAGE - 1)) & (U64_MAX ^ (PAGE - 1))
+
+fn place_interp_fd(cr3: u64, fd: i64, floor: u64) -> Option<Planted>
+    let plan: InterpPlan = interp_plan(fd, floor)?
+    var s: i64 = 0
+    while s < plan.image.loads
+        let seg = plan.image.segs[s]
+        if not place_seg_fd(cr3, fd, seg.vaddr, seg.offset, seg.filesz, seg.memsz)
+            return None
+        s += 1
+    Some(plan.planted())
 
 fn read_exec_args(argv_va: u64, store: [u8], lens: [i64]) -> i64
     if argv_va == 0
@@ -3265,13 +3517,13 @@ fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
         if staged < 0
             return staged
         remember_exe(n)
-    let image: Image = match plan_image(span_at(ELF_FILE_GPA, g_elf_len as i64), 0)
+    let file: Span<u8> = span_at(ELF_FILE_GPA, g_elf_len as i64)
+    let bias: u64 = match load_bias(file, g_elf_len, USER_LO)
+        Some(b) => b
+        None => return EINVAL
+    let image: Image = match plan_with(file, g_elf_len, bias)
         Ok(parsed) => parsed
         Err(_) => return EINVAL
-    # The first process plants the interpreter. A later exec of a dynamic
-    # image is refused until one copy pool can hold both images.
-    if image.interp_len > 1
-        return EINVAL
     commit_image(image, @store, @lens, argc, n)
 
 fn read_accounts(dest: [u8]) -> i64
@@ -3538,6 +3790,7 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
                 files = g_tasks[g_cur].files
             else
                 bump_pipes(@fds)
+                g_host_refs.hold_table(@fds)
             let clear: u64 = if ask.child_cleartid then ask.child_tid else 0
             g_tasks[child].pid = pid
             g_tasks[child].ppid = g_tasks[g_cur].ppid
@@ -3574,6 +3827,13 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
             store_u64(VCPU1_GPA, 1)
             pid
 
+# setuid and setgid. The session has one id, and dropping to it is all an
+# unprivileged process may do.
+fn linux_set_id(id: u64) -> i64
+    if id == (SESSION_UID as u64)
+        return 0
+    EPERM
+
 fn linux_yield() -> i64
     if task_ok(g_cur)
         g_tasks[g_cur].kind = RunKind.Ready
@@ -3584,13 +3844,49 @@ fn linux_yield() -> i64
 
 # Copy revents back. A negative host poll would make musl init halt, so a
 # host error is reported as no events.
-fn linux_poll(fds_va: u64, nfds_u: u64, timeout_u: u64) -> i64
-    if timeout_u != 0
-        pass
+# poll's timeout argument is a C int in the low 32 bits. Negative waits
+# for ever, -1 here.
+fn poll_timeout_ms(arg: u64) -> i64
+    let low: u64 = arg & 0xFFFFFFFF
+    if low >= 0x80000000
+        return -1
+    low as i64
+
+# ppoll: poll with a timespec, NULL for no limit. The signal mask is not
+# swapped: nothing is delivered while a task waits here.
+fn linux_ppoll(fds_va: u64, nfds_u: u64, tmo_va: u64) -> i64
+    if tmo_va == 0
+        return linux_poll(fds_va, nfds_u, -1)
+    var raw: [16]u8 = [0; 16]
+    let got: i64 = copy_from_user(tmo_va, @raw, 16)
+    if got < 0
+        return got
+    let sec: i64 = u64_at(@raw, 0) as i64
+    let nsec: i64 = u64_at(@raw, 8) as i64
+    if sec < 0 or nsec < 0 or nsec >= 1000000000
+        return EINVAL
+    let sec_use: i64 = if sec > POLL_SEC_CAP then POLL_SEC_CAP else sec
+    linux_poll(fds_va, nfds_u, sec_use * 1000 + (nsec + NS_PER_MS - 1) / NS_PER_MS)
+
+# Whether the guest's own terminal has input a read would return now: a
+# line, or any byte with ICANON off, or the end of input.
+fn tty_readable() -> bool
+    pump_tty()
+    tty_line_len() >= 0 or g_tty_eof
+
+# Ready descriptors, as Linux counts them. With none ready, a negative
+# `timeout_ms` retries the call until one is: terminal input or another
+# task wakes it. A finite one is answered at once, as if it had run out:
+# the idle loop waits on the terminal, so a timed sleep here would end only
+# as keys arrived. The guest terminal is read through lxk's line buffer,
+# never polled on the host, which may already be drained.
+fn linux_poll(fds_va: u64, nfds_u: u64, timeout_ms: i64) -> i64
     let nfds: i64 = nfds_u as i64
     if nfds < 0 or nfds > POLL_MAX
         return EINVAL
     if nfds == 0
+        if timeout_ms > 0
+            g_sleep_ms = timeout_ms
         return 0
     let bytes: i64 = nfds * POLL_FD
     if bytes < 0 or bytes > g_pfds.len
@@ -3608,6 +3904,11 @@ fn linux_poll(fds_va: u64, nfds_u: u64, timeout_u: u64) -> i64
         g_pfds[at + 7] = 0
         if host < 0
             g_pfds[at + 6] = POLL_NVAL
+        else if slot_is_tty(guest_fd)
+            var revents: u8 = g_pfds[at + 4] & POLLOUT_BIT
+            if (g_pfds[at + 4] & POLLIN_BIT) != 0 and tty_readable()
+                revents = revents | POLLIN_BIT
+            g_pfds[at + 6] = revents
         else
             let dst: i64 = nvalid * POLL_FD
             put_i32(@g_hostfds, dst, host)
@@ -3645,6 +3946,8 @@ fn linux_poll(fds_va: u64, nfds_u: u64, timeout_u: u64) -> i64
         if wrote < 0
             return wrote
         k += 1
+    if ready == 0 and timeout_ms < 0
+        g_yield = true
     ready
 
 fn apply_ring()
@@ -3654,6 +3957,9 @@ fn apply_ring()
         match ring_take_done(@g_ring, RING_COUNT)
             None => took = false
             Some(slot) =>
+                if slot.task == TTY_RING_TASK
+                    tty_wait_done()
+                    continue
                 let task: i64 = slot.task as i64
                 if task_ok(task)
                     match g_tasks[task].kind
@@ -3735,6 +4041,8 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return 0
     if nr == LINUX_GETUID or nr == LINUX_GETEUID or nr == LINUX_GETGID or nr == LINUX_GETEGID
         return SESSION_UID
+    if nr == LINUX_SETUID or nr == LINUX_SETGID
+        return linux_set_id(a1)
     if nr == LINUX_FCNTL
         return linux_fcntl(a1, a2, a3)
     if nr == LINUX_FLOCK
@@ -3760,7 +4068,9 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
             g_tasks[g_cur].clear_tid = a1
         return self_pid()
     if nr == LINUX_POLL
-        return linux_poll(a1, a2, a3)
+        return linux_poll(a1, a2, poll_timeout_ms(a3))
+    if nr == LINUX_PPOLL
+        return linux_ppoll(a1, a2, a3)
     if nr == LINUX_CLONE
         return linux_clone(a1, a2, a3, a5, a4)
     if nr == LINUX_FUTEX
@@ -3773,7 +4083,9 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_sigaction(a1, a2, a3, a4)
     if nr == LINUX_RT_SIGPROCMASK
         return linux_sigmask(a1, a2, a3, a4)
-    if nr == LINUX_FORK
+    # vfork is fork here: the parent's memory is copied on write rather
+    # than lent, which a vfork caller cannot tell from the outside.
+    if nr == LINUX_FORK or nr == LINUX_VFORK
         return linux_fork()
     if nr == LINUX_EXECVE
         return linux_exec(a1, a2, a3)
@@ -3783,6 +4095,10 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_kill(a1, a2)
     if nr == LINUX_NANOSLEEP
         return linux_nanosleep(a1, a2)
+    if nr == LINUX_TKILL
+        return linux_tkill(0, a1, a2)
+    if nr == LINUX_TGKILL
+        return linux_tkill(a1 as i64, a2, a3)
     if nr == LINUX_SETPGID
         return linux_setpgid(a1, a2)
     if nr == LINUX_GETPGID
@@ -3937,25 +4253,31 @@ fn load_segment(fd: i64, vaddr: u64, offset: u64, filesz: u64, memsz: u64) -> bo
     zero_span(vaddr + filesz, vaddr + memsz)
     true
 
-# The path, without its trailing NUL. None when it is empty, too long, or
+# The interpreter path an image names at `off` of the file staged at
+# `base`, without its NUL, in `dest`. None when it is empty, too long, or
 # not NUL-terminated inside the staged file.
-fn copy_interp_path(base: u64, off: u64, len: u64, elf_len: u64) -> Option<i64>
-    if len <= 1 or len > 128
+fn interp_path(base: u64, off: u64, len: u64, elf_len: u64, dest: [u8]) -> Option<i64>
+    if len <= 1 or len > (dest.len as u64)
         return None
     if off > elf_len or len > elf_len - off
         return None
-    let n: i64 = (len - 1) as i64
-    if n < 0 or n > g_path.len
-        return None
     if base > U64_MAX - off
         return None
-    var i: i64 = 0
-    while i < n
-        g_path[i] = load_byte(base + off + (i as u64))
-        i += 1
+    let n: i64 = (len - 1) as i64
+    for i in 0..n
+        dest[i] = load_byte(base + off + (i as u64))
     if load_byte(base + off + (n as u64)) != 0
         return None
     Some(n)
+
+# The interpreter an image names, open on the host: its descriptor.
+fn open_interp(base: u64, off: u64, len: u64, elf_len: u64) -> Option<i64>
+    var path: [128]u8 = [0; 128]
+    let n: i64 = interp_path(base, off, len, elf_len, @path)?
+    let fd: i64 = hypercall(NATIVE_OPEN, @path[0] as i64, n, 0, 0)
+    if fd < 0
+        return None
+    Some(fd)
 
 # Where the interpreter was planted. `base` is the address of its vaddr 0.
 struct Planted
@@ -3963,67 +4285,60 @@ struct Planted
     base: u64
     brk: u64
 
-# Load the interpreter named in the staged image, above `floor`. The file
-# stays on the host: only its header is copied into g_hdr.
-fn plant_interp(tables: @&Tables, elf_gpa: u64, off: u64, len: u64, floor: u64, elf_len: u64) -> Option<Planted>
-    let path_n: i64 = match copy_interp_path(elf_gpa, off, len, elf_len)
-        Some(n) => n
-        None => return None
-    let fd: i64 = hypercall(NATIVE_OPEN, @g_path[0] as i64, path_n, 0, 0)
-    if fd < 0
-        return None
+# The interpreter's loads, placed above `floor`, and where its break starts.
+struct InterpPlan
+    image: Image
+    base: u64
+    brk: u64
+
+impl InterpPlan
+    fn planted(self: @InterpPlan) -> Planted
+        Planted { entry: self.image.entry, base: self.base, brk: self.brk }
+
+# Plan the interpreter open on `fd` above `floor`. Only its header is read,
+# into g_hdr; the loads stay in the file.
+fn interp_plan(fd: i64, floor: u64) -> Option<InterpPlan>
     let end: i64 = hypercall(NATIVE_LSEEK, fd, 0, SEEK_END, 0)
     if end < 64
-        close_native(fd)
         return None
     if hypercall(NATIVE_LSEEK, fd, 0, SEEK_SET, 0) < 0
-        close_native(fd)
         return None
-    var want: i64 = g_hdr.len
-    if end < want
-        want = end
+    let want: i64 = if end < g_hdr.len then end else g_hdr.len
     let got: i64 = hypercall(NATIVE_READ, fd, @g_hdr[0] as i64, want, 0)
     if got < 64 or got > g_hdr.len
-        close_native(fd)
         return None
     let hdr: Span<u8> = span_from_ptr<u8>(@g_hdr[0] as *u8, got)
     let file_len: u64 = end as u64
-    let bias: u64 = match load_bias(hdr, file_len, floor)
-        Some(b) => b
-        None =>
-            close_native(fd)
-            return None
-    let interp: Image = match plan_with(hdr, file_len, bias)
-        Ok(image) => image
-        Err(_) =>
-            close_native(fd)
-            return None
-    match interp.within(USER_LO, USER_HI)
+    let bias: u64 = load_bias(hdr, file_len, floor)?
+    let image: Image = match plan_with(hdr, file_len, bias)
+        Ok(parsed) => parsed
+        Err(_) => return None
+    match image.within(USER_LO, USER_HI)
         Ok(_) => pass
-        Err(_) =>
-            close_native(fd)
-            return None
-    let ibrk: u64 = match interp.program_break()
-        Some(b) => b
-        None =>
-            close_native(fd)
-            return None
+        Err(_) => return None
+    let ibrk: u64 = image.program_break()?
+    let brk: u64 = if ibrk > floor then ibrk else floor
+    Some(InterpPlan { image: image, base: bias, brk: brk })
+
+# Load the interpreter named in the staged image, above `floor`, into the
+# boot tables.
+fn plant_interp(tables: @&Tables, elf_gpa: u64, off: u64, len: u64, floor: u64, elf_len: u64) -> Option<Planted>
+    let fd: i64 = open_interp(elf_gpa, off, len, elf_len)?
+    let planted: Option<Planted> = plant_interp_fd(tables, fd, floor)
+    close_native(fd)
+    planted
+
+fn plant_interp_fd(tables: @&Tables, fd: i64, floor: u64) -> Option<Planted>
+    let plan: InterpPlan = interp_plan(fd, floor)?
     var s: i64 = 0
-    while s < interp.loads
-        let vaddr: u64 = interp.segs[s].vaddr
-        let offset: u64 = interp.segs[s].offset
-        let filesz: u64 = interp.segs[s].filesz
-        let memsz: u64 = interp.segs[s].memsz
-        if not map_user_span(tables, vaddr, memsz)
-            close_native(fd)
+    while s < plan.image.loads
+        let seg = plan.image.segs[s]
+        if not map_user_span(tables, seg.vaddr, seg.memsz)
             return None
-        if not load_segment(fd, vaddr, offset, filesz, memsz)
-            close_native(fd)
+        if not load_segment(fd, seg.vaddr, seg.offset, seg.filesz, seg.memsz)
             return None
         s += 1
-    close_native(fd)
-    let brk: u64 = if ibrk > floor then ibrk else floor
-    Some(Planted { entry: interp.entry, base: bias, brk: brk })
+    Some(plan.planted())
 
 fn boot_guest() -> i64
     let mail = match mail_read(span_at(MAIL_GPA, MAIL_LEN))
