@@ -529,6 +529,10 @@ class ImportResolver:
         # roots are resolved once here, not per import: this sits on every
         # compile's import path.
         self._home_roots_cache: Dict[str, List[Path]] = {}
+        # _resolve_import_path's answers, keyed by the import's parts, the
+        # importing file's directory and the project root (all it reads).
+        # A hit has already recorded its misses and tomls.
+        self._import_path_cache: Dict[tuple, Optional[str]] = {}
         # Per dependency: the package root and its source roots.  The package
         # root is a resolution root too, for an import spelled with the
         # package's own directory (`import lib.wire` in dns, whose package
@@ -787,12 +791,16 @@ class ImportResolver:
     # Import Resolution
     # ============================================================================
 
-    def resolve(self, module: rast.Module, source_path: str) -> rast.Module:
+    def resolve(self, module: rast.Module, source_path: str,
+                closure_only: bool = False) -> rast.Module:
         """Resolve all imports in a module and return merged module.
 
         Args:
             module: The parsed module with potential Import nodes
             source_path: Path to the source file (for resolving relative imports)
+            closure_only: Only the closure (processed_files, missed_candidates,
+                config_files) is wanted: the passes that only rewrite the
+                merged items, and can refuse nothing, are skipped
 
         Returns:
             New module with all imported items merged in
@@ -817,8 +825,9 @@ class ImportResolver:
         for item in non_imports:
             self._register_item(item, source_path)
         self._settle_type_twins(source_path)
-        self._qualify_seen_variants()
-        self._keep_one_fn(source_path)
+        if not closure_only:
+            self._qualify_seen_variants()
+            self._keep_one_fn(source_path)
 
         # Build merged module
         merged_items = []
@@ -1086,7 +1095,19 @@ class ImportResolver:
         3. This package's source roots (e.g., ["src", "kernel/src"])
         4. From project root: ritzlib/sys.ritz
         5. From RITZ_PATH directories
+
+        Answered once per (import, importing directory): the closure passes
+        ask the same again for every file of the closure.
         """
+        key = (tuple(path_parts), os.path.dirname(from_file), self.project_root)
+        if key in self._import_path_cache:
+            return self._import_path_cache[key]
+        found = self._probe_import_path(path_parts, from_file)
+        self._import_path_cache[key] = found
+        return found
+
+    def _probe_import_path(self, path_parts: List[str], from_file: str) -> Optional[str]:
+        """_resolve_import_path's search, uncached: probes the filesystem."""
         base_dir = Path(from_file).parent
 
         if path_parts:
@@ -2260,7 +2281,7 @@ def collect_closure(
         module = module_interface.parse_source(Path(source_path).read_text(), source_path)
 
     # Resolve imports (this populates resolver.processed_files)
-    resolver.resolve(module, source_path)
+    resolver.resolve(module, source_path, closure_only=True)
 
     return {
         "files": order_source_files(resolver.processed_files, source_path),
