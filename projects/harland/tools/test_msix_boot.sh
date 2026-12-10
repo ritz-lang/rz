@@ -56,6 +56,9 @@
 #     data: D" has N > 0, W > 0 and D = same: with interrupts on, disk reads
 #     slept on the disk's vector and returned what polled reads did (H is
 #     only logged: QEMU often completes a request before its wait checks);
+#   - "[virtio-blk] Device 0 caches writes; flushes them on request" and
+#     "[virtio-blk] flush: ok": the disk's write-back cache is negotiated
+#     and a flush request completes (AGAST #6089);
 #   - on the pc run (the in-kernel owner), "[msix] virtio-net rx waits: W,
 #     halted: H" has W > 0 and H > 0: the DHCP window slept on the NIC's RX
 #     vector between polls instead of spinning a fixed delay (AGAST #3631);
@@ -1019,6 +1022,19 @@ check() {
         rc=1
     else
         echo "PASS: virtio-blk delivered $bk_count MSI-X interrupts, $bk_waited requests waited for theirs, same data as polled"
+    fi
+    # QEMU's default write-back disk offers VIRTIO_BLK_F_FLUSH: the driver
+    # takes it, and a VIRTIO_BLK_T_FLUSH request completes (AGAST #6089).
+    if ! grep -aq "\[virtio-blk\] Device 0 caches writes; flushes them on request" "$SERIAL"; then
+        grep -a "\[virtio-blk\]" "$SERIAL" | head -5
+        echo "FAIL: virtio-blk did not negotiate VIRTIO_BLK_F_FLUSH"
+        rc=1
+    elif ! grep -aq "\[virtio-blk\] flush: ok" "$SERIAL"; then
+        grep -a "\[virtio-blk\] flush" "$SERIAL" | head -3
+        echo "FAIL: virtio-blk's flush request did not complete ok"
+        rc=1
+    else
+        echo "PASS: virtio-blk negotiated VIRTIO_BLK_F_FLUSH and a flush request completed"
     fi
     if grep -aq "\[msix\] virtio-input: MSI-X on" "$SERIAL"; then
         echo "PASS: virtio-input is in MSI-X mode"

@@ -23,7 +23,13 @@ import goliath.error { ErrorCode }
 import syscall.errno { Errno }
 import fs.vfs { O_WRONLY, O_CREAT, O_TRUNC, O_EXCL, O_SYNC }
 import fs.open_plan { WriteMode, OpenPlan, open_plan }
-import fs.persist { Persist, SaveGate, FileCommit, RemoveKind, persist_new, persist_save, persist_flush_pending, persist_commit, persist_commit_durable, persist_mkdir, persist_mkdir_mode, persist_remove, remove_entry, persist_rename, rename_entry, link_entry, persist_link, set_modified_entry, persist_set_modified }
+import goliath.image { image_size }
+import fs.persist {
+    Persist, SaveGate, SaveStats, FileCommit, RemoveKind, persist_new, persist_save,
+    persist_flush_pending, persist_commit, persist_commit_durable, persist_mkdir,
+    persist_mkdir_mode, persist_remove, remove_entry, persist_rename, rename_entry, link_entry,
+    persist_link, set_modified_entry, persist_set_modified
+}
 import fs.route { Route, Tree, route, route_is_dir, route_is_var, route_is_sys, VAR_DIR, HOME_DIR, TMP_DIR, TMP_MODE }
 
 # ============================================================================
@@ -141,8 +147,16 @@ fn rig_wire(r: *Rig) -> *Rig
     g_disk = @(*r).disk
     r
 
+# A clock that moves CLOCK_STEP_NS each time it is read
+const CLOCK_STEP_NS: u64 = 1000
+var g_clock_ns: u64 = 0
+
+fn test_clock() -> u64
+    g_clock_ns = g_clock_ns + CLOCK_STEP_NS
+    g_clock_ns
+
 fn rig_persist(r: *Rig) -> Persist
-    persist_new(@(*r).ns, Some(@(*r).dev), test_gate())
+    persist_new(@(*r).ns, Some(@(*r).dev), test_gate(), test_clock)
 
 fn rig_end(r: *Rig)
     memory_store_free(@(*r).store)
@@ -355,13 +369,41 @@ fn test_persist_mkdir_mode_sets_the_directory_mode() -> i32
     rig_end(r)
     0
 
+# Each save that reaches the device is counted with how long it took by the
+# Persist's clock and the bytes of the image it wrote, whichever path saved
+# (a save, a durable commit); a failed save leaves the counts as they were.
+[[test]]
+fn test_saves_are_counted_and_timed() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert p.stats.saves == 0
+    assert plain(@p, "/f", "one").is_ok()
+    assert persist_save(@p).is_ok()
+    let first: SaveStats = p.stats
+    assert first.saves == 1
+    assert first.last_ns == CLOCK_STEP_NS
+    assert first.last_bytes == image_size(@r.ns)
+    assert durable(@p, "/g", "two, longer").is_ok()
+    let second: SaveStats = p.stats
+    assert second.saves == 2
+    assert second.last_bytes > first.last_bytes
+    r.disk.fail_write = true
+    assert plain(@p, "/f", "three").is_ok()
+    assert persist_save(@p).is_err()
+    let failed: SaveStats = p.stats
+    assert failed.saves == 2
+    assert failed.last_bytes == second.last_bytes
+    rig_end(r)
+    0
+
 # Without a storage device a save is NoDev, and a durable commit is a plain
 # one: there is nothing to make it durable on.
 [[test]]
 fn test_no_device_saves_are_nodev() -> i32
     var store: MemoryBlobStore = memory_store_new()
     var ns: Namespace = namespace_new(@store)
-    var p: Persist = persist_new(@ns, None, test_gate())
+    var p: Persist = persist_new(@ns, None, test_gate(), test_clock)
     assert errno_of(persist_save(@p)) == Errno.NoDev as i32
     assert durable(@p, "/f", "ram").is_ok()
     assert reads(@ns, "/f", "ram")

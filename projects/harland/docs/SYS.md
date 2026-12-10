@@ -59,6 +59,10 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/irq/<n>/count` | File | IrqVectorCount | interrupts delivered on that vector |
 | `/sys/boot` | Dir | Dir | what this boot was started with |
 | `/sys/boot/cmdline` | File | BootCmdline | the boot command line, empty when there was none |
+| `/sys/storage` | Dir | Dir | the saves of the persistent subtree to the storage device |
+| `/sys/storage/saves` | File | StorageSaves | saves that returned Ok since boot, the mount's own included |
+| `/sys/storage/last_save_ns` | File | StorageLastSaveNs | ns the last of them took, 0 before the first |
+| `/sys/storage/last_save_bytes` | File | StorageLastSaveBytes | bytes of the image the last of them wrote |
 
 `<pid>` is a decimal pid, `<n>` a decimal CPU index (or an IDT vector,
 0..255, under `/sys/irq`), and `<addr>` a PCI address as sysfs spells it
@@ -89,6 +93,15 @@ delivery of IDT vector `n` at dispatch, so it moves on the timer vector
 (`boot_options.ritz`'s `boot_cmdline`), verbatim, so a value of just `\n`
 means the boot had none. `/bin/init` reads its own arguments from it: the
 words after `--`.
+
+`/sys/storage` counts the saves of the persistent subtree (`/var`, or
+`/home` under the `home-mount` boot option) to the storage device: every
+save that returned Ok, whether a close's debounced save, an `O_SYNC`
+close's or the power-off one, timed on the kernel's monotonic clock around
+the whole image write and its flushes. A failed save leaves all three as
+they were. Without a storage device they stay 0. Reading `last_save_ns`
+right after a save to `/home` returns is how `test_prism_boot.sh` times a
+save without the noise of the shell around it.
 
 ## The driver a PCI device is bound to
 

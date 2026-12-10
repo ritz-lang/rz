@@ -25,8 +25,13 @@
 import klog { ring_copy, RING_BUFFER_SIZE }
 import boot_options { boot_cmdline }
 import serial { StrView }
-import fs.sys { SysPath, ProcField, CpuField, MemField, PciField, IrqField, sys_parse, state_name, fmt_u64_line, fmt_hex_prefixed_line, fmt_text_line, fmt_pci_addr, pci_addr_view }
+import fs.sys {
+    SysPath, ProcField, CpuField, MemField, PciField, IrqField, StorageField, sys_parse,
+    state_name, fmt_u64_line, fmt_hex_prefixed_line, fmt_text_line, fmt_pci_addr, pci_addr_view
+}
 import fs.stat { FileKind, Stat, stat_record }
+import fs.persist { SaveStats }
+import fs.kfs { kfs_save_stats }
 import fs.dirent { DirentFill, dirent_put, DT_REG, DT_DIR }
 import mm.heap { kalloc, kfree, heap_get_used }
 import mm.pmm { pmm_get_free_pages, pmm_get_total_pages }
@@ -220,6 +225,7 @@ pub fn sys_snapshot(reader: u64, path: StrView) -> Result<SysSnapshot, Errno>
         SysPath.IrqField(field) => snapshot_irq(field)
         SysPath.IrqVectorCount(n) => snapshot_u64(irq_vector_count(n as u64))
         SysPath.BootCmdline => snapshot_line(boot_cmdline())
+        SysPath.StorageField(field) => snapshot_storage(field)
         SysPath.Unknown =>
             if sysfs_has_mount(path)
                 let f: MountFile = sysfs_open(reader, path)?
@@ -237,6 +243,7 @@ pub fn sys_snapshot(reader: u64, path: StrView) -> Result<SysSnapshot, Errno>
         SysPath.IrqRoot => Err(Errno.IsDir)
         SysPath.IrqVector(_) => Err(Errno.IsDir)
         SysPath.BootRoot => Err(Errno.IsDir)
+        SysPath.StorageRoot => Err(Errno.IsDir)
 
 # `s` and its newline in a heap snapshot sized to fit, for text longer than
 # snapshot_text's stack buffer.
@@ -310,6 +317,13 @@ fn snapshot_mem(field: MemField) -> Result<SysSnapshot, Errno>
         MemField.FreeBytes => snapshot_u64(pmm_get_free_pages() * SECTOR_BYTES)
         MemField.HeapUsed => snapshot_u64(heap_get_used())
 
+fn snapshot_storage(field: StorageField) -> Result<SysSnapshot, Errno>
+    let stats: SaveStats = kfs_save_stats()
+    match field
+        StorageField.Saves => snapshot_u64(stats.saves)
+        StorageField.LastSaveNs => snapshot_u64(stats.last_ns)
+        StorageField.LastSaveBytes => snapshot_u64(stats.last_bytes)
+
 fn snapshot_pci(name: StrView, field: PciField) -> Result<SysSnapshot, Errno>
     let index: i32 = pci_index_of(name)
     if index < 0
@@ -370,6 +384,7 @@ pub fn sys_stat_of(reader: u64, path: StrView) -> Result<Stat, Errno>
         SysPath.IrqRoot => return Ok(stat_record(FileKind.Dir, 0, 0))
         SysPath.IrqVector(_) => return Ok(stat_record(FileKind.Dir, 0, 0))
         SysPath.BootRoot => return Ok(stat_record(FileKind.Dir, 0, 0))
+        SysPath.StorageRoot => return Ok(stat_record(FileKind.Dir, 0, 0))
         SysPath.Klog => pass
         SysPath.CpuCount => pass
         SysPath.ProcField(_, _) => pass
@@ -379,6 +394,7 @@ pub fn sys_stat_of(reader: u64, path: StrView) -> Result<Stat, Errno>
         SysPath.IrqField(_) => pass
         SysPath.IrqVectorCount(_) => pass
         SysPath.BootCmdline => pass
+        SysPath.StorageField(_) => pass
     match sys_snapshot(reader, path)
         Ok(snap) =>
             let size: u64 = snap.len
@@ -416,6 +432,7 @@ pub fn sys_is_dir(reader: u64, path: StrView) -> bool
         SysPath.IrqRoot => true
         SysPath.IrqVector(_) => true
         SysPath.BootRoot => true
+        SysPath.StorageRoot => true
         SysPath.Unknown => false
         SysPath.Klog => false
         SysPath.ProcField(_, _) => false
@@ -426,6 +443,7 @@ pub fn sys_is_dir(reader: u64, path: StrView) -> bool
         SysPath.IrqField(_) => false
         SysPath.IrqVectorCount(_) => false
         SysPath.BootCmdline => false
+        SysPath.StorageField(_) => false
 
 # Whether the `index`th child of the directory `path` is a directory.
 fn child_is_dir(path: StrView, index: i32) -> bool
@@ -451,6 +469,8 @@ fn child_is_dir(path: StrView, index: i32) -> bool
         SysPath.IrqVectorCount(_) => false
         SysPath.BootRoot => false
         SysPath.BootCmdline => false
+        SysPath.StorageRoot => false
+        SysPath.StorageField(_) => false
 
 # The child `index` of the directory `path`: its name written into `out`
 # (the caller keeps the buffer while the Child is used). None past the last
@@ -472,13 +492,14 @@ fn sys_child(reader: u64, path: StrView, index: i32, out: Span<u8>) -> Option<Ch
         SysPath.IrqRoot => irq_root_child(index, out)
         SysPath.IrqVector(_) => irq_vector_child(index, out)
         SysPath.BootRoot => boot_root_child(index, out)
+        SysPath.StorageRoot => storage_root_child(index, out)
         _ => 0
     if n <= 0
         return None
     Some(Child { name: out.slice(0, n).as_strview(), dir: child_is_dir(path, index) })
 
 # The kernel's own children of /sys, which a service's mounts follow.
-const ROOT_KERNEL_CHILDREN: i32 = 7
+const ROOT_KERNEL_CHILDREN: i32 = 8
 
 fn root_child(index: i32, out: Span<u8>) -> i64
     if index == 0
@@ -495,6 +516,8 @@ fn root_child(index: i32, out: Span<u8>) -> i64
         return copy_name(out, "irq")
     if index == 6
         return copy_name(out, "boot")
+    if index == 7
+        return copy_name(out, "storage")
     sysfs_mount_child("/sys", index - ROOT_KERNEL_CHILDREN, out)
 
 fn proc_root_child(reader: u64, index: i32, out: Span<u8>) -> i64
@@ -564,6 +587,15 @@ fn mem_root_child(index: i32, out: Span<u8>) -> i64
         return copy_name(out, "free_bytes")
     if index == 3
         return copy_name(out, "heap_used")
+    0
+
+fn storage_root_child(index: i32, out: Span<u8>) -> i64
+    if index == 0
+        return copy_name(out, "saves")
+    if index == 1
+        return copy_name(out, "last_save_ns")
+    if index == 2
+        return copy_name(out, "last_save_bytes")
     0
 
 fn pci_root_child(index: i32, out: Span<u8>) -> i64

@@ -184,7 +184,7 @@ def run(cmd):
     if argv == ["ls", "-1", "/sys"]:
         # The parent lists netd's prefix (AGAST #5439): every child that
         # opens, net included.
-        return ["boot", "cpu", "irq", "klog", "mem", "net", "pci", "proc"], 0
+        return ["boot", "cpu", "irq", "klog", "mem", "net", "pci", "proc", "storage"], 0
     if argv == ["ls", "-1", "/sys/net/eth0"]:
         return ["addr", "addr6", "dns6", "drops", "mac", "rx_bytes", "rx_packets",
                 "tx_bytes", "tx_packets"], 0
@@ -300,10 +300,18 @@ BLK_ON = r"[msix] virtio-blk: MSI-X on, vector 65\n"
 INPUT_ON = r"[msix] virtio-input: MSI-X on, vector 64\n"
 
 
-def blk_waits(n: int = 17, waited: int = 8, data: str = "same") -> str:
+# The disk's write-back cache negotiated, and the boot's flush request's
+# verdict (AGAST #6089); "" for a disk that did not negotiate it.
+BLK_CACHES = r"[virtio-blk] Device 0 caches writes; flushes them on request\n"
+
+
+def blk_waits(n: int = 17, waited: int = 8, data: str = "same",
+              caches: str = BLK_CACHES, flush: str = "ok") -> str:
     return (
         rf"[msix] virtio-blk interrupts: {n}, requests waited: {waited}, "
         rf"halted: 8, data: {data}\n"
+        + caches
+        + rf"[virtio-blk] flush: {flush}\n"
     )
 
 
@@ -1283,6 +1291,15 @@ def test_virtio_waits_pass(tree):
             BLK_MODERN + BLK_ON + blk_waits() + net_rx_waits(),
             "virtio-input did not come up in MSI-X mode",
         ),
+        # The flush feature refused, or its request failing
+        (
+            BLK_MODERN + BLK_ON + INPUT_ON + blk_waits(caches="") + net_rx_waits(),
+            "virtio-blk did not negotiate VIRTIO_BLK_F_FLUSH",
+        ),
+        (
+            BLK_MODERN + BLK_ON + INPUT_ON + blk_waits(flush="FAILED") + net_rx_waits(),
+            "flush request did not complete ok",
+        ),
         # The DHCP window back on a fixed delay
         (
             BLK_MODERN + BLK_ON + INPUT_ON + blk_waits() + net_rx_waits(0, 0),
@@ -1299,6 +1316,8 @@ def test_virtio_waits_pass(tree):
         "blk-polled",
         "blk-never-waited",
         "blk-wrong-data",
+        "blk-no-flush",
+        "blk-flush-failed",
         "input-polled",
         "net-no-rx-wait",
         "net-rx-spins",

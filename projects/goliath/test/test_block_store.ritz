@@ -13,7 +13,10 @@ import goliath.blob_store { MemoryBlobStore, memory_store_new_in, memory_store_f
 import goliath.hosted { memory_store_new, hosted_allocator }
 import ritzlib.result
 import goliath.namespace { Namespace, NsStat, namespace_new, namespace_read, namespace_write, namespace_write_mode, namespace_mkdir, namespace_delete, namespace_exists, namespace_resolve, namespace_stat }
-import goliath.block_store { BlockDevice, block_store_save, block_store_load, BLOCK_SECTOR_SIZE }
+import goliath.block_store {
+    BlockDevice, block_store_save, block_store_load, BLOCK_SECTOR_SIZE, BLOCK_WRITE_SECTORS
+}
+import goliath.image { image_size }
 import goliath.error { ErrorCode }
 
 # ---------------------------------------------------------------------------
@@ -35,6 +38,8 @@ struct RamDisk
     # (sectors 0 and 1), F per flush. fail_flush makes every flush fail.
     log: String
     fail_flush: bool
+    # The most sectors one write call asked for
+    largest_write: i64
 
 fn ram_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
     let d: *RamDisk = dev as *RamDisk
@@ -52,6 +57,8 @@ fn ram_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
     let d: *RamDisk = dev as *RamDisk
     if (*d).fail_io or lba + count as u64 > (*d).sectors
         return -5
+    if count as i64 > d.largest_write
+        d.largest_write = count as i64
     if lba < 2
         (*d).log.push('H')
     else
@@ -85,7 +92,17 @@ fn ram_flush(dev: *u8) -> i32
 
 # A zeroed (blank) disk of `sectors` sectors
 fn ram_new(sectors: u64) -> RamDisk
-    RamDisk { data: vec_zeroed<u8>((sectors * 512) as i64), sectors: sectors, fail_io: false, written: 0, write_budget: -1, torn: false, log: string_new(), fail_flush: false }
+    RamDisk {
+        data: vec_zeroed<u8>((sectors * 512) as i64),
+        sectors: sectors,
+        fail_io: false,
+        written: 0,
+        write_budget: -1,
+        torn: false,
+        log: string_new(),
+        fail_flush: false,
+        largest_write: 0
+    }
 
 fn ram_device(d: *RamDisk) -> BlockDevice
     BlockDevice { dev: d as *u8, sectors: (*d).sectors, read: ram_read, write: ram_write, flush: ram_flush }
@@ -392,6 +409,36 @@ fn test_block_store_save_flushes_image_then_header() -> i32
     var ns2: Namespace
     assert block_store_load(@dev, @store2, @ns2) == ErrorCode.Ok
     assert reads_back(@ns2, "/f", "second")
+    memory_store_free(@store2)
+    memory_store_free(@store)
+    ram_free(@disk)
+    0
+
+# A save moves its image in requests of up to BLOCK_WRITE_SECTORS sectors,
+# not one request per sector: each request to a write-through disk costs a
+# host sync, so an N-sector image costs ceil(N / BLOCK_WRITE_SECTORS) image
+# writes, then the flush, the header and the flush.
+[[test]]
+fn test_block_store_save_batches_image_writes() -> i32
+    var disk: RamDisk = ram_new(2048)
+    var dev: BlockDevice = ram_device(@disk)
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    let big: Vec<u8> = vec_zeroed<u8>(300000)
+    let big_span: Span<u8> = big[0..300000]
+    assert namespace_write(@ns, "/big", @big_span) == ErrorCode.Ok
+    let sectors: i64 = ((image_size(@ns) + 511) / 512) as i64
+    let writes: i64 = (sectors + BLOCK_WRITE_SECTORS as i64 - 1) / BLOCK_WRITE_SECTORS as i64
+    assert writes > 1, "the image takes more than one request"
+    assert block_store_save(@dev, @ns) == ErrorCode.Ok
+    assert disk.log.len() == writes + 3
+    assert durable_order(disk.log.as_view())
+    assert disk.largest_write == BLOCK_WRITE_SECTORS as i64
+    var store2: MemoryBlobStore = memory_store_new()
+    var ns2: Namespace
+    assert block_store_load(@dev, @store2, @ns2) == ErrorCode.Ok
+    let got: Span<u8> = namespace_read(@ns2, "/big")
+    assert got.len == 300000
     memory_store_free(@store2)
     memory_store_free(@store)
     ram_free(@disk)

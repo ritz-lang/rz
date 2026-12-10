@@ -51,7 +51,11 @@
 # reboot (AGAST #6083): on a fresh qcow2 disk attached as the home-mount
 # machine's second virtio-blk-pci drive, one boot logs in and redirects a
 # token into a file under /home/harland, then a second boot of the SAME
-# disk logs in and cats it back. Each session
+# disk logs in and cats it back. The write boot also times the /home saves
+# (AGAST #6089): copying 1 MiB into /home saves it within a second on the
+# kernel's clock (/sys/storage), and keys typed while a small copy into
+# /home saves in the background reach the screen within the key budget.
+# `PRISM_STAGES=home` runs these alone. Each session
 # boot also logs out: `exit` in the last pane must bring the login back, deny
 # a wrong password and open a new terminal, and the serial boot's COM1 must
 # show both logins announced by the same process id. Each key of both wrong
@@ -428,9 +432,15 @@ run_home_persist_stage() {
     out_write="$(boot_home home-write write)" || hp_rc=1
     printf '%s\n' "$out_write"
     if ! printf '%s\n' "$out_write" | grep -qF "PASS"; then
-        echo "FAIL: boot 1 (fresh /home disk) did not write the persist file (AGAST #6083)" >&2
+        echo "FAIL: boot 1 (fresh /home disk) did not write the persist file, or a /home save was slow or stalled the session (AGAST #6083, #6089)" >&2
         hp_rc=1
     fi
+    for marker in "HOME SAVE 1 MiB" "KEYLAG home-save"; do
+        if ! printf '%s\n' "$out_write" | grep -qF "$marker"; then
+            echo "FAIL: boot 1 did not report '$marker' (AGAST #6089)" >&2
+            hp_rc=1
+        fi
+    done
 
     if [ "$hp_rc" -eq 0 ]; then
         local out_read

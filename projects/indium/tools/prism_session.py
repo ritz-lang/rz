@@ -336,7 +336,7 @@ QCODES = {
     " ": "spc", "/": "slash", "-": "minus", ".": "dot",
     ";": "semicolon", "=": "equal", "$": "shift-4", "?": "shift-slash",
     "_": "shift-minus", "(": "shift-9", ")": "shift-0", "*": "shift-8",
-    ":": "shift-semicolon", ">": "shift-dot",
+    ":": "shift-semicolon", ">": "shift-dot", "&": "shift-7",
 }
 # The interactive session: a line whose output only a remote shell that ran
 # it can show (the typed text is `$((6*7))`, never 42, and a remote pty
@@ -391,6 +391,30 @@ HOME_WRITE_KEYS = typed_line(f"echo {HOME_PERSIST_TOKEN} > {HOME_PERSIST_FILE}")
 HOME_WRITE_TEXT = f"rzsh> echo {HOME_PERSIST_TOKEN} > {HOME_PERSIST_FILE}"
 HOME_READ_KEYS = typed_line(f"cat {HOME_PERSIST_FILE}").removesuffix("ret")
 HOME_READ_TEXT = f"rzsh> cat {HOME_PERSIST_FILE}"
+
+# The /home save checks (--home-persist write, after the token). Every close
+# of a written /home file saves the whole /home image, so a save must neither
+# take long nor stop the rest of the system while it runs. `seq` fills /tmp
+# with 1,050,895 bytes (just over 1 MiB, no disk involved), and copying it
+# into /home must save it: /sys/storage counts one more save, of an image
+# at least that big, which took at most HOME_SAVE_BUDGET_S on the kernel's
+# clock. (The copy itself takes seconds on a loaded TCG host, so the
+# shell's round trip can't time the save; it is printed beside the same
+# copy into /tmp.) Then keys are typed and timed twice: once with nothing
+# saving, and once just after a small file is copied into /home in the
+# background, which saves that 1 MiB image again. Each key of the second
+# run must show within the key budget of the first run's slowest (the
+# screendumps' own cost): the shell, the session and the kernel keep
+# running while the disk works.
+HOME_SAVE_BUDGET_S = 1.0
+HOME_BIG_BYTES = 1050895
+HOME_SAVE_STATS = "cat /sys/storage/saves /sys/storage/last_save_ns /sys/storage/last_save_bytes"
+HOME_BIG_FILL = "seq 1 166000 > /tmp/big"
+HOME_BIG_TMP = "cp /tmp/big /tmp/big2"
+HOME_BIG_SAVE = "cp /tmp/big /home/harland/big"
+HOME_SMALL_FILL = "echo stall-probe > /tmp/small"
+HOME_SMALL_SAVE = "cp /tmp/small /home/harland/small &"
+HOME_STALL_KEYS = "true"
 
 
 def uses_kvm(qemu_argv: list[str]) -> bool:
@@ -1470,6 +1494,152 @@ def type_timed(qmp: fbcon_screen.Qmp, shots: Path, art: Art, face, keys: str,
     return None
 
 
+def screen_lines(qmp: fbcon_screen.Qmp, path: Path, face) -> list[str] | None:
+    """The terminal's text lines now, or None when QEMU gave no screendump."""
+    frame = screendump(qmp, path)
+    if frame is None:
+        return None
+    return decode(frame[0], frame[1], frame[2], face)
+
+
+def type_command(qmp: fbcon_screen.Qmp, path: Path, face, command: str,
+                 deadline: float) -> list[str] | str:
+    """Type `command` at the prompt without Enter and wait until it is the
+    screen's last line: the screen's lines then, or why it never showed."""
+    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(command).removesuffix("ret")))
+    want = f"rzsh> {command}"
+    while time.monotonic() < deadline:
+        lines = screen_lines(qmp, path, face)
+        if lines is not None and last_line_is(lines, want):
+            return lines
+        time.sleep(0.05)
+    return f"`{command}` never showed on the prompt line"
+
+
+def run_timed(qmp: fbcon_screen.Qmp, path: Path, face, command: str,
+              deadline: float) -> float | str:
+    """Type `command`, press Enter, and time it to the next bare prompt:
+    seconds (an upper bound, one screendump late at most), or why not."""
+    typed = type_command(qmp, path, face, command, deadline)
+    if isinstance(typed, str):
+        return typed
+    base = bare_prompt_count(typed)
+    start = time.monotonic()
+    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys("ret"))
+    while time.monotonic() < deadline:
+        lines = screen_lines(qmp, path, face)
+        if lines is not None and bare_prompt_count(lines) > base and lines_end_at_prompt(lines):
+            return time.monotonic() - start
+    return f"`{command}` did not return to the prompt"
+
+
+def run_output(qmp: fbcon_screen.Qmp, path: Path, face, command: str,
+               deadline: float) -> list[str] | str:
+    """Run `command` and return the lines it printed (those between its
+    prompt line and the next prompt), or why it did not finish."""
+    took = run_timed(qmp, path, face, command, deadline)
+    if isinstance(took, str):
+        return took
+    lines = screen_lines(qmp, path, face)
+    if lines is None:
+        return f"no screendump after `{command}`"
+    shown = [line for line in lines if line]
+    want = f"rzsh> {command}"
+    at = max((i for i, line in enumerate(shown) if line == want), default=-1)
+    if at < 0:
+        return f"`{command}` scrolled off the screen"
+    return [line for line in shown[at + 1:] if not line.startswith("rzsh>")]
+
+
+def save_stats(qmp: fbcon_screen.Qmp, path: Path, face,
+               deadline: float) -> tuple[int, int, int] | str:
+    """/sys/storage's (saves, last_save_ns, last_save_bytes), or why not."""
+    out = run_output(qmp, path, face, HOME_SAVE_STATS, deadline)
+    if isinstance(out, str):
+        return out
+    if len(out) != 3 or not all(line.isdigit() for line in out):
+        return f"/sys/storage read back {out!r}, not three numbers"
+    return int(out[0]), int(out[1]), int(out[2])
+
+
+def stall_lags(qmp: fbcon_screen.Qmp, path: Path, face, keys: str,
+               deadline: float) -> list[float] | str:
+    """Type `keys` one at a time at the prompt, each timed from send-key to
+    the screendump showing it on the prompt line: milliseconds, or why not."""
+    lags: list[float] = []
+    for n in range(1, len(keys) + 1):
+        start = time.monotonic()
+        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(keys[n - 1]))
+        want = f"rzsh> {keys[:n]}"
+        give_up = min(deadline, start + KEY_SHOW_TIMEOUT_S)
+        shown = False
+        while not shown and time.monotonic() < give_up:
+            lines = screen_lines(qmp, path, face)
+            shown = lines is not None and has_line(lines, want)
+        if not shown:
+            return f"key {n} ({keys[n - 1]}) never reached the prompt line"
+        lags.append((time.monotonic() - start) * 1000)
+    return lags
+
+
+def home_save_checks(qmp: fbcon_screen.Qmp, shots: Path, face, key_budget: float,
+                     deadline: float) -> str | None:
+    """The /home save checks (HOME_SAVE_BUDGET_S above): prints the `HOME SAVE`
+    and `KEYLAG home-save` lines and returns None, or returns why not."""
+    path = shots / "home-save.ppm"
+    filled = run_timed(qmp, path, face, HOME_BIG_FILL, deadline)
+    if isinstance(filled, str):
+        return filled
+    before = save_stats(qmp, path, face, deadline)
+    if isinstance(before, str):
+        return before
+    to_tmp = run_timed(qmp, path, face, HOME_BIG_TMP, deadline)
+    if isinstance(to_tmp, str):
+        return to_tmp
+    to_home = run_timed(qmp, path, face, HOME_BIG_SAVE, deadline)
+    if isinstance(to_home, str):
+        return to_home
+    after = save_stats(qmp, path, face, deadline)
+    if isinstance(after, str):
+        return after
+    saves, save_ns, save_bytes = after
+    print(f"HOME SAVE 1 MiB: {save_ns / 1e6:.0f} ms for a {save_bytes}-byte image, budget "
+          f"{HOME_SAVE_BUDGET_S * 1000:.0f} ms (cp into /home {to_home * 1000:.0f} ms, "
+          f"into /tmp {to_tmp * 1000:.0f} ms)")
+    if saves <= before[0] or save_bytes < HOME_BIG_BYTES:
+        return (f"copying 1 MiB into /home did not save it: /sys/storage went from "
+                f"{before[0]} to {saves} saves, the last of {save_bytes} bytes")
+    if isinstance(run_timed(qmp, path, face, HOME_SMALL_FILL, deadline), str):
+        return f"`{HOME_SMALL_FILL}` did not return to the prompt"
+    idle = stall_lags(qmp, path, face, HOME_STALL_KEYS, deadline)
+    if isinstance(idle, str):
+        return f"with nothing saving, {idle}"
+    clear = "".join(" backspace" for _ in HOME_STALL_KEYS).strip()
+    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(clear))
+    typed = type_command(qmp, path, face, HOME_SMALL_SAVE, deadline)
+    if isinstance(typed, str):
+        return typed
+    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys("ret"))
+    lags = stall_lags(qmp, path, face, HOME_STALL_KEYS, deadline)
+    if isinstance(lags, str):
+        return f"while a /home save ran in the background, {lags}"
+    ok, line = keylag_verdict("home-save", lags, max(idle) + key_budget)
+    print(f"{line}; with nothing saving: {', '.join(f'{ms:.0f}' for ms in idle)} ms")
+    for _ in HOME_STALL_KEYS:
+        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys("backspace"))
+    last = save_stats(qmp, path, face, deadline)
+    if isinstance(last, str):
+        return last
+    if last[0] <= saves:
+        return "the background copy into /home did not save: the stall check timed nothing"
+    if save_ns > HOME_SAVE_BUDGET_S * 1e9:
+        return (f"saving 1 MiB into /home took {save_ns / 1e6:.0f} ms, over the "
+                f"{HOME_SAVE_BUDGET_S * 1000:.0f} ms budget")
+    if not ok:
+        return f"while a /home save ran in the background, {line}"
+    return None
+
+
 def watch(args: argparse.Namespace) -> int:
     shots = Path(args.shots)
     shots.mkdir(parents=True, exist_ok=True)
@@ -1818,6 +1988,10 @@ def watch(args: argparse.Namespace) -> int:
                     save(shots, "home-done", shot, text)
                     if args.home_persist == "write":
                         print(f"HOME WRITE wrote {HOME_PERSIST_FILE}")
+                        late = home_save_checks(qmp, shots, face, key_budget, deadline)
+                        if late is not None:
+                            why = late
+                            break
                         print("PASS")
                         rc = 0
                         why = "pass"
@@ -2676,9 +2850,11 @@ def main(argv: list[str]) -> int:
         choices=("write", "read"),
         default=None,
         help="the /home persistence scenario (AGAST #6083): `write` logs in "
-             "and redirects a token into a file under /home/harland; `read` "
-             "logs in and cats it back, proving a second boot of the same "
-             "disk sees the first boot's write",
+             "and redirects a token into a file under /home/harland, then "
+             "times a 1 MiB save into /home and the keys typed while a small "
+             "one saves in the background; `read` logs in and cats the token "
+             "back, proving a second boot of the same disk sees the first "
+             "boot's write",
     )
     w.add_argument("qemu", nargs=argparse.REMAINDER)
     b = sub.add_parser("boot-times", help="print a serial log's BOOT line: "

@@ -12,9 +12,10 @@ deadline. Now:
     on before blk reads its capacity;
   * a block request issued with IF=1 sleeps on that vector between checks of
     the used ring (drivers/irq_wait.ritz, NVMe's sleep made common); one
-    issued with IF=0 (boot) still polls and must not hlt. It sleeps in
-    sti;hlt and never parks the process, even where the wait queue could:
-    another process would reuse the disk's one DMA page mid-request.
+    issued with IF=0 (boot) still polls and must not hlt. Where the wait
+    queue can park the process it does, so other processes run while the
+    disk works (AGAST #6089: the device's lock keeps a second caller off its
+    DMA page); where it can't, it sleeps in sti;hlt.
 
 The test compiles the real blk.ritz / input.ritz, virtio/common.ritz,
 virtio/vmsix.ritz and irq_wait.ritz against the stand-ins of
@@ -45,8 +46,10 @@ BLK_CHECKS = {
     12: "the interrupt-driven read never slept in sti;hlt",
     13: "the interrupt-driven read was not counted as a vector wait",
     14: "the disk's vector delivered no interrupt",
-    15: "the wait parked the process: another one could reuse the disk's DMA "
-        "page mid-request",
+    15: "where it could not park, the wait parked anyway",
+    16: "where the wait queue could park the process, a read failed",
+    17: "where the wait queue could park the process, the wait did not: the "
+        "CPU stayed in sti;hlt and no other process ran while the disk worked",
     20: "with IF=0 the read slept in sti;hlt (boot code must poll)",
     21: "with IF=0 a read whose completion needs an interrupt did not time out",
     22: "after the IF=0 timeout, a read with IF=1 failed",
@@ -89,7 +92,6 @@ fn main() -> i32
     let buf: *u8 = @g_buf[0]
     fake_dev_irq_only(true)
     fake_cpu_set_if(true)
-    fake_waitq_allow(true)
     if virtio_blk_read(dev, 3, 1, buf) != 0
         return 10
     if not holds_sector(3)
@@ -102,10 +104,16 @@ fn main() -> i32
         return 14
     if fake_waitq_parks() != 0
         return 15
+    fake_waitq_allow(true)
+    let slept: u64 = fake_cpu_halts()
+    if virtio_blk_read(dev, 4, 1, buf) != 0
+        return 16
+    if fake_waitq_parks() == 0 or fake_cpu_halts() != slept
+        return 17
 
     fake_cpu_set_if(false)
     let halts: u64 = fake_cpu_halts()
-    let r: i32 = virtio_blk_read(dev, 4, 1, buf)
+    let r: i32 = virtio_blk_read(dev, 6, 1, buf)
     if fake_cpu_halts() != halts
         return 20
     if r != -3

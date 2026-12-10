@@ -12,11 +12,18 @@
 #
 # A disk with MSI-X (AGAST #3631) signals its request queue, and config
 # changes, on one vector (drivers/virtio/vmsix.ritz). A request issued with
-# IF=1 (a syscall) sleeps on that vector between checks of the used ring
-# (drivers/irq_wait.ritz) instead of spinning; one issued with IF=0 (boot)
-# still polls. It sleeps in sti;hlt without parking the process: a second
-# process would reuse the device's one DMA page mid-request. The used ring stays the ground truth either way, and the TSC
-# deadline still bounds the wait.
+# IF=1 (a syscall) parks its process on that vector between checks of the
+# used ring (drivers/irq_wait.ritz), so other processes run while the disk
+# works; without a vector it yields the CPU between polls. One issued with
+# IF=0 (boot) polls. The device's DMA window and descriptors belong to one
+# request at a time: its caller holds the device's lock (blk_lock) from the
+# copy in to the copy out, and a second caller waits for it. The used ring
+# stays the ground truth either way, and the TSC deadline still bounds the
+# wait.
+#
+# A device that offers VIRTIO_BLK_F_FLUSH gets it: QEMU then runs the disk
+# write-back, completing a write without a host sync, and virtio_blk_flush
+# sends VIRTIO_BLK_T_FLUSH where goliath needs the writes on the media.
 
 import klog { klog, klog_dec, klog_hex_width }
 import drivers.pci { PciDevice, pci_find_virtio_nth, VIRTIO_DEVICE_BLOCK }
@@ -31,9 +38,15 @@ import drivers.ahci.fis { AhciDir, AHCI_SECTOR_BYTES }
 import mm.heap { kalloc, kfree }
 import mm.vmm { phys_to_virt }
 import mm.pmm { pmm_alloc_page, pmm_alloc_contig, PAGE_SIZE }
-import io { rdtsc, interrupts_enabled }
+import io { rdtsc, interrupts_enabled, cpu_pause }
 import syscall.errno { Errno }
-import ritzlib.span { span_from_ptr }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_ptr }
+
+# The scheduler (proc/sched.ritz, proc/waitq.ritz). Declared, not imported:
+# proc/sched imports fs/syscall, which reaches this driver.
+extern fn waitq_can_park() -> bool
+extern fn sched_yield()
 
 # ============================================================================
 # VirtIO Block Feature Bits
@@ -141,6 +154,10 @@ const DMA_DATA_OFFSET: u64 = 32
 var blk_inflight: [4]bool
 var blk_inflight_head: [4]u16
 
+# Device n's lock (blk_lock): 1 while a request owns its DMA window and
+# descriptors, 0 when they are free.
+var blk_busy: [4]u32
+
 # MSI-X (AGAST #3631): device n's IDT vector (0 = none, polled) and table.
 # Each sleep of a request's wait lasts at most BLK_IRQ_WATCHDOG_TICKS of
 # LAPIC bus clock / 16 (~16 ms at QEMU's 1 GHz), then the wait re-checks
@@ -183,13 +200,10 @@ pub fn virtio_blk_init_nth(n: i32) -> *VirtioBlkDevice
     (*dev).ahci = 0 as *AhciDisk
     (*dev).block_size = 512  # Default
 
-    # Feature negotiation
+    # The one feature the driver takes is the flush command
     let host_features: u32 = vio_get_features(vdev)
-
-    # Accept basic features only
-    # We don't need fancy features for basic read/write
-    (*dev).features = 0
-    vio_set_features(vdev, (*dev).features as u64)
+    dev.features = host_features & VIRTIO_BLK_F_FLUSH
+    vio_set_features(vdev, dev.features as u64)
     # The modern transport needs FEATURES_OK before any queue is set up
     if vio_features_ok(vdev) != 0
         klog("[virtio-blk] Device refused the features\n")
@@ -231,9 +245,7 @@ pub fn virtio_blk_init_nth(n: i32) -> *VirtioBlkDevice
     let region_bytes: u64 = pages * PAGE_SIZE
     dma_capacity_sectors[n] = ((region_bytes - DMA_DATA_OFFSET) / 512) as u32
 
-    # Zero the DMA window
-    for i in 0..region_bytes
-        *(dma_buffer_virt[n] + i as i64) = 0
+    span_from_ptr<u8>(dma_buffer_virt[n], region_bytes as i64).zero()
 
     # Say the transfer window once: how many sectors one request moves.
     klog("[virtio-blk] window " as StrView)
@@ -260,6 +272,10 @@ pub fn virtio_blk_init_nth(n: i32) -> *VirtioBlkDevice
         klog(" MB, legacy, queue " as StrView)
     klog_dec((*(*dev).request_queue).num as i64)
     klog(")\n" as StrView)
+    if dev.flushes()
+        klog("[virtio-blk] Device " as StrView)
+        klog_dec(n as i64)
+        klog(" caches writes; flushes them on request\n" as StrView)
     return dev
 
 # Block device n when there are fewer than n+1 virtio disks: NVMe namespace
@@ -369,9 +385,28 @@ fn get_device_index(dev: *VirtioBlkDevice) -> i32
         i = i + 1
     return 0  # Fall back to device 0
 
+# Whether the caller may give its CPU to another process: IF=1 with a
+# process to park or switch away from.
+fn blk_may_yield() -> bool
+    interrupts_enabled() and waitq_can_park()
+
+# Take device dev_idx's lock, waiting for the request that holds it. A
+# caller that can yields its CPU meanwhile; boot, alone, never waits.
+fn blk_lock(dev_idx: i32)
+    while atomic_cmpxchg(@blk_busy[dev_idx], 0, 1) != 0
+        if blk_may_yield()
+            sched_yield()
+        else
+            cpu_pause()
+
+fn blk_unlock(dev_idx: i32)
+    atomic_store(@blk_busy[dev_idx], 0)
+
 # Wait until device dev_idx returns a used buffer on vq: true once it has,
-# false if REQUEST_TIMEOUT_TSC cycles pass first. With an MSI-X vector and
-# IF=1 it sleeps on the vector between checks; otherwise it polls.
+# false if REQUEST_TIMEOUT_TSC cycles pass first. The caller holds the
+# device's lock. With an MSI-X vector and IF=1 it parks on the vector
+# between checks; without one it yields between polls when it can, and
+# otherwise spins.
 fn wait_used(dev_idx: i32, vq: *Virtqueue) -> bool
     let start: u64 = rdtsc()
     let vec: u8 = blk_msix_vec[dev_idx]
@@ -389,7 +424,9 @@ fn wait_used(dev_idx: i32, vq: *Virtqueue) -> bool
         if rdtsc() - start > REQUEST_TIMEOUT_TSC
             return false
         if sleep
-            irq_wait_vector(vec, seen, BLK_IRQ_WATCHDOG_TICKS, 1, false, @blk_irq_halts)
+            irq_wait_vector(vec, seen, BLK_IRQ_WATCHDOG_TICKS, 1, true, @blk_irq_halts)
+        else if blk_may_yield()
+            sched_yield()
 
 # Wait (up to wait_used's TSC deadline) for device dev_idx's request whose
 # chain starts at `head`, then take its used entry and free the chain. Returns true once it has completed. On a
@@ -401,7 +438,8 @@ fn blk_complete(dev_idx: i32, vq: *Virtqueue, head: u16) -> bool
         blk_inflight_head[dev_idx] = head
         return false
 
-    # One request at a time per device, so this used entry is `head`'s.
+    # One request at a time per device (blk_lock), so this used entry is
+    # `head`'s.
     vq_get_used(vq)
 
     # Free the chain. vq_free_desc overwrites `next`, so read it first.
@@ -437,8 +475,9 @@ fn blk_ahci_rw(disk: *AhciDisk, sector: u64, count: u32, buf: *u8, write: bool) 
 
 # Read or write `count` sectors at `sector`. AHCI and NVMe split a long
 # transfer themselves; a virtio device moves at most its DMA data window per
-# request, so a longer transfer is split here, bouncing through the window.
-# Returns 0, or a negative error from the failing request.
+# request, so a longer transfer is split here, bouncing through the window,
+# under the device's lock throughout. Returns 0, or a negative error from the
+# failing request.
 pub fn virtio_blk_rw(dev: *VirtioBlkDevice, sector: u64, count: u32, buf: *u8, write: bool) -> i32
     if dev == 0 as *VirtioBlkDevice
         return -1
@@ -451,29 +490,84 @@ pub fn virtio_blk_rw(dev: *VirtioBlkDevice, sector: u64, count: u32, buf: *u8, w
     let dev_idx: i32 = get_device_index(dev)
     let max: u32 = dma_capacity_sectors[dev_idx]
     if max == 0
+        klog("[virtio-blk] No DMA buffer\n")
         return -1
+    let window: Span<u8> = blk_window(dev_idx)
+    let user: Span<u8> = span_from_ptr<u8>(buf, count as i64 * 512)
+    var op: BlkOp = BlkOp.Read
+    if write
+        op = BlkOp.Write
+    blk_lock(dev_idx)
+    var rc: i32 = 0
+    if not blk_window_claimed(dev, dev_idx, op)
+        rc = -3
     var done: u32 = 0
-    while done < count
+    while rc == 0 and done < count
         var n: u32 = count - done
         if n > max
             n = max
-        let rc: i32 = virtio_blk_rw_once(dev, sector + done as u64, n,
-                                         buf + (done as i64) * 512, write)
-        if rc != 0
-            return rc
+        let part: Span<u8> = user[done as i64 * 512..(done + n) as i64 * 512]
+        let data: Span<u8> = window[0..n as i64 * 512]
+        if write
+            data.copy_from(part)
+        rc = blk_request(dev, dev_idx, op, sector + done as u64, n * 512)
+        if rc == 0 and not write
+            part.copy_from(data)
         done = done + n
-    0
+    blk_unlock(dev_idx)
+    rc
 
-# One virtio request, at most the DMA data window, bouncing through it
-# to/from `buf`. Returns 0, or a negative error.
-fn virtio_blk_rw_once(dev: *VirtioBlkDevice, sector: u64, count: u32, buf: *u8, write: bool) -> i32
-    let dev_idx: i32 = get_device_index(dev)
+# Device dev_idx's DMA data window: the bytes after the request header and
+# status, dma_capacity_sectors sectors of them.
+fn blk_window(dev_idx: i32) -> Span<u8>
+    span_from_ptr<u8>(dma_buffer_virt[dev_idx] + DMA_DATA_OFFSET as i64,
+                      dma_capacity_sectors[dev_idx] as i64 * 512)
+
+# What one virtio-blk request asks the device to do
+enum BlkOp
+    Read        # fill the data window from the disk
+    Write       # write the data window to the disk
+    Flush       # make every completed write durable; no data
+
+fn blk_op_type(op: BlkOp) -> u32
+    match op
+        BlkOp.Read => VIRTIO_BLK_T_IN
+        BlkOp.Write => VIRTIO_BLK_T_OUT
+        BlkOp.Flush => VIRTIO_BLK_T_FLUSH
+
+# The data descriptor's flags for `op`, None when it has no data. The device
+# fills the window on a read (WRITE: device-writable) and reads it on a write.
+fn blk_data_flags(op: BlkOp) -> Option<u16>
+    match op
+        BlkOp.Read => Some(VRING_DESC_F_WRITE | VRING_DESC_F_NEXT)
+        BlkOp.Write => Some(VRING_DESC_F_NEXT)
+        BlkOp.Flush => None
+
+fn blk_op_name(op: BlkOp) -> StrView
+    match op
+        BlkOp.Read => "Read"
+        BlkOp.Write => "Write"
+        BlkOp.Flush => "Flush"
+
+# Whether device dev_idx's DMA window is free for `op`: an earlier,
+# timed-out request keeps it until the device completes it (blk_reclaim).
+# The caller holds the device's lock and calls this before it touches the
+# window; false is logged, and the caller's request fails with -3.
+fn blk_window_claimed(dev: *VirtioBlkDevice, dev_idx: i32, op: BlkOp) -> bool
+    if blk_reclaim(dev_idx, dev.request_queue)
+        return true
+    klog("[virtio-blk] ")
+    klog(blk_op_name(op))
+    klog(" timeout (previous request still in flight)\n")
+    false
+
+# One request to device dev_idx, whose lock the caller holds and whose window
+# it has claimed (blk_window_claimed): `op` at `sector`, on the first `bytes`
+# of the data window (0 for a flush). The caller fills the window before a
+# write and empties it after a read. Returns 0, or a negative error.
+fn blk_request(dev: *VirtioBlkDevice, dev_idx: i32, op: BlkOp, sector: u64, bytes: u32) -> i32
     let dev_dma_phys: u64 = dma_buffer_phys[dev_idx]
     let dev_dma_virt: *u8 = dma_buffer_virt[dev_idx]
-
-    if dev_dma_phys == 0
-        klog("[virtio-blk] No DMA buffer\n")
-        return -1
 
     # DMA buffer layout:
     # [0-15]         : VirtioBlkReqHdr (16 bytes)
@@ -483,43 +577,26 @@ fn virtio_blk_rw_once(dev: *VirtioBlkDevice, sector: u64, count: u32, buf: *u8, 
     let header_phys: u64 = dev_dma_phys
     let status_phys: u64 = dev_dma_phys + 16
     let data_phys: u64 = dev_dma_phys + DMA_DATA_OFFSET
-    let data_virt: *u8 = (dev_dma_virt + DMA_DATA_OFFSET as i64)
-    let bytes: u32 = count * 512
-    var op: StrView = "Read"
-    if write
-        op = "Write"
+    let data_flags: Option<u16> = blk_data_flags(op)
+    let has_data: bool = data_flags.is_some()
 
-    # The DMA buffer is the device's until an earlier, timed-out request is done
-    let vq: *Virtqueue = (*dev).request_queue
-    if not blk_reclaim(dev_idx, vq)
-        klog("[virtio-blk] ")
-        klog(op)
-        klog(" timeout (previous request still in flight)\n")
-        return -3
-
-    if write
-        var j: u32 = 0
-        while j < bytes
-            *(data_virt + j as i64) = *(buf + j as i64)
-            j = j + 1
-
-    # Set up request header in DMA buffer
+    let vq: *Virtqueue = dev.request_queue
     let header: *VirtioBlkReqHdr = dev_dma_virt as *VirtioBlkReqHdr
-    (*header).req_type = VIRTIO_BLK_T_IN
-    if write
-        (*header).req_type = VIRTIO_BLK_T_OUT
-    (*header).reserved = 0
-    (*header).sector = sector
+    header.req_type = blk_op_type(op)
+    header.reserved = 0
+    header.sector = sector
 
     # Initialize status to invalid
     *(dev_dma_virt + 16 as i64) = 0xFF
 
-    # Allocate 3 descriptors: header, data, status
+    # The chain: header, then data unless this is a flush, then status
     let desc0: i32 = vq_alloc_desc(vq)
-    let desc1: i32 = vq_alloc_desc(vq)
+    var desc1: i32 = -1
+    if has_data
+        desc1 = vq_alloc_desc(vq)
     let desc2: i32 = vq_alloc_desc(vq)
 
-    if desc0 < 0 or desc1 < 0 or desc2 < 0
+    if desc0 < 0 or (has_data and desc1 < 0) or desc2 < 0
         klog("[virtio-blk] No free descriptors\n")
         if desc0 >= 0
             vq_free_desc(vq, desc0 as u16)
@@ -531,56 +608,48 @@ fn virtio_blk_rw_once(dev: *VirtioBlkDevice, sector: u64, count: u32, buf: *u8, 
 
     # Descriptor 0: Request header (device-readable) - PHYSICAL ADDRESS
     let d0: *VringDesc = vq_get_desc(vq, desc0 as u16)
-    (*d0).addr = header_phys
-    (*d0).len = VIRTIO_BLK_REQ_HDR_SIZE as u32
-    (*d0).flags = VRING_DESC_F_NEXT
-    (*d0).next = desc1 as u16
+    d0.addr = header_phys
+    d0.len = VIRTIO_BLK_REQ_HDR_SIZE as u32
+    d0.flags = VRING_DESC_F_NEXT
+    d0.next = desc2 as u16
 
-    # Descriptor 1: Data buffer - PHYSICAL ADDRESS. The device writes it on a
-    # read and only reads it on a write (no WRITE flag = device-readable).
-    let d1: *VringDesc = vq_get_desc(vq, desc1 as u16)
-    (*d1).addr = data_phys
-    (*d1).len = bytes
-    (*d1).flags = VRING_DESC_F_WRITE | VRING_DESC_F_NEXT
-    if write
-        (*d1).flags = VRING_DESC_F_NEXT
-    (*d1).next = desc2 as u16
+    # Descriptor 1: Data buffer - PHYSICAL ADDRESS
+    match data_flags
+        Some(flags) =>
+            d0.next = desc1 as u16
+            let d1: *VringDesc = vq_get_desc(vq, desc1 as u16)
+            d1.addr = data_phys
+            d1.len = bytes
+            d1.flags = flags
+            d1.next = desc2 as u16
+        None => pass
 
     # Descriptor 2: Status byte (device-writable) - PHYSICAL ADDRESS
     let d2: *VringDesc = vq_get_desc(vq, desc2 as u16)
-    (*d2).addr = status_phys
-    (*d2).len = 1
-    (*d2).flags = VRING_DESC_F_WRITE
-    (*d2).next = 0
+    d2.addr = status_phys
+    d2.len = 1
+    d2.flags = VRING_DESC_F_WRITE
+    d2.next = 0
 
-    # Submit the request
     vq_submit(vq, desc0 as u16)
     vq_notify(vq)
 
-    # Poll for completion; on a timeout the request stays in flight
+    # Wait for completion; on a timeout the request stays in flight
     if not blk_complete(dev_idx, vq, desc0 as u16)
         klog("[virtio-blk] ")
-        klog(op)
+        klog(blk_op_name(op))
         klog(" timeout\n")
         return -3
 
-    # Check status
     let status: u8 = *(dev_dma_virt + 16 as i64)
     if status != VIRTIO_BLK_S_OK
         klog("[virtio-blk] ")
-        klog(op)
+        klog(blk_op_name(op))
         klog(" error: ")
         klog_dec(status as i64)
         klog("\n")
         return -5
-
-    if not write
-        var j: u32 = 0
-        while j < bytes
-            *(buf + j as i64) = *(data_virt + j as i64)
-            j = j + 1
-
-    return 0
+    0
 
 # Block device n's MSI-X vector, 0 if it polls (or isn't a virtio disk)
 pub fn virtio_blk_msix_vector(n: i32) -> u8
@@ -610,12 +679,18 @@ pub fn virtio_blk_read(dev: *VirtioBlkDevice, sector: u64, count: u32, buf: *u8)
 pub fn virtio_blk_write(dev: *VirtioBlkDevice, sector: u64, count: u32, buf: *u8) -> i32
     return virtio_blk_rw(dev, sector, count, buf, true)
 
+impl VirtioBlkDevice
+    # Whether the disk negotiated VIRTIO_BLK_F_FLUSH: it may complete a
+    # write before the write is on the media, until a flush.
+    pub fn flushes(self: @VirtioBlkDevice) -> bool
+        (self.features & VIRTIO_BLK_F_FLUSH) != 0
+
 # Make every write this device returned 0 for durable (goliath's
 # BlockDevice.flush, AGAST #4835): 0, or negative on error, the status
 # virtio_blk_read / virtio_blk_write return (that interface's i32).
-#   * virtio-blk: VIRTIO_BLK_F_FLUSH is never negotiated, and a device
-#     without it runs write-through (virtio 1.x §5.2.6.2), so a completed
-#     write is already on the media.
+#   * virtio-blk with VIRTIO_BLK_F_FLUSH: a VIRTIO_BLK_T_FLUSH request. A
+#     device without it runs write-through (virtio 1.x §5.2.6.2), so a
+#     completed write is already on the media.
 #   * AHCI: ahci_disk_rw follows every write with FLUSH CACHE EXT when
 #     IDENTIFY says the write cache is on (#4884), so the same holds.
 #   * NVMe: a volatile write cache acknowledges writes early; the Flush
@@ -625,7 +700,15 @@ pub fn virtio_blk_flush(dev: *VirtioBlkDevice) -> i32
         return -1
     if (*dev).nvme != 0 as *NvmeNamespace
         return nvme_ns_flush((*dev).nvme)
-    return 0
+    if dev.ahci != 0 as *AhciDisk or not dev.flushes()
+        return 0
+    let dev_idx: i32 = get_device_index(dev)
+    blk_lock(dev_idx)
+    var rc: i32 = -3
+    if blk_window_claimed(dev, dev_idx, BlkOp.Flush)
+        rc = blk_request(dev, dev_idx, BlkOp.Flush, 0, 0)
+    blk_unlock(dev_idx)
+    rc
 
 # ============================================================================
 # Utility Functions

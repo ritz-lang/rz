@@ -7,9 +7,10 @@ This file pins the rest, at source level:
 
 * virtio-blk: virtio_blk_read and virtio_blk_write were 100-line twins that
   differed in the request type, the data descriptor's WRITE flag and which way
-  the bounce copy goes. One virtio_blk_rw_once builds and submits a request;
-  virtio_blk_rw splits a longer transfer into its DMA window, and the two
-  public names are wrappers over it.
+  the bounce copy goes. One blk_request builds and submits a request (a read,
+  a write or a flush); virtio_blk_rw splits a longer transfer into its DMA
+  window, virtio_blk_flush sends the flush, and the two public names are
+  wrappers over virtio_blk_rw.
 * APIC: apic_init_with_mb and apic_init_from_bootinfo differed only in the
   ACPI call. The LAPIC/IOAPIC/PIC bring-up after it is one function.
 * User stack: alloc_user_stack's two unwind loops and free_user_stack were
@@ -58,10 +59,10 @@ def _callers(bodies, callee):
 def test_one_virtio_blk_request_path():
     b = _bodies(BLK)
     assert "virtio_blk_rw" in b, "blk.ritz has no virtio_blk_rw"
-    assert _callers(b, "vq_submit") == ["virtio_blk_rw_once"], \
+    assert _callers(b, "vq_submit") == ["blk_request"], \
         f"virtio-blk requests are built in more than one place: {_callers(b, 'vq_submit')}"
-    assert _callers(b, "virtio_blk_rw_once") == ["virtio_blk_rw"], \
-        f"virtio_blk_rw_once is reached from {_callers(b, 'virtio_blk_rw_once')}, not only virtio_blk_rw"
+    assert _callers(b, "blk_request") == ["virtio_blk_flush", "virtio_blk_rw"], \
+        f"blk_request is reached from {_callers(b, 'blk_request')}, not only virtio_blk_rw and virtio_blk_flush"
     for wrapper in ("virtio_blk_read", "virtio_blk_write"):
         body = [ln for ln in b[wrapper].splitlines() if ln.strip()]
         assert len(body) == 1 and "virtio_blk_rw(" in body[0], \

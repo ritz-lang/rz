@@ -285,7 +285,11 @@ pub fn phys_to_virt(paddr: u64) -> u64
 # whose interrupt wakes a hlt: a driver that spins instead never sees it.
 # The CPU's IF flag, sti_hlt and the LAPIC watchdog / wait queue that
 # drivers/irq_wait.ritz calls (extern) are stand-ins here too; the watchdog
-# expires on its WD_CHECKS-th check.
+# expires on its WD_CHECKS-th check. The device offers the features
+# fake_dev_offer set and records those the driver accepts; a flush request
+# (header -> status, no data) is counted, as is each write's sector count,
+# and each sched_yield the driver makes while it waits, which like a park
+# gives an irq-only device its turn.
 IO_STUB = """\
 const BASE: u16 = 0xC000
 const QNUM: u16 = 16
@@ -312,6 +316,11 @@ var g_last_avail: u16 = 0
 var g_writes: i32 = 0
 var g_write_sector: u64 = 0
 var g_write_byte: u8 = 0
+var g_write_sectors: u32 = 0
+var g_flushes: i32 = 0
+var g_host_features: u32 = 0
+var g_guest_features: u32 = 0
+var g_yields: u64 = 0
 
 fn ring() -> u64
     (g_pfn as u64) * 4096
@@ -325,11 +334,16 @@ fn used_ring() -> u64
 fn desc(i: u16) -> u64
     ring() + (i as u64) * 16
 
-# Carry out the chain at `head`: header -> data -> status.
+# Carry out the chain at `head`: header -> data -> status, or for a flush
+# (type 4) header -> status.
 fn serve(head: u16)
     let d0: u64 = desc(head)
     let hdr: u64 = *(d0 as *u64)
     let d1: u64 = desc(*((d0 + 14) as *u16))
+    if *(hdr as *u32) == 4
+        g_flushes = g_flushes + 1
+        *(*(d1 as *u64) as *u8) = 0
+        return
     let data: u64 = *(d1 as *u64)
     let len: u32 = *((d1 + 8) as *u32)
     let d2: u64 = desc(*((d1 + 14) as *u16))
@@ -345,6 +359,7 @@ fn serve(head: u16)
         g_writes = g_writes + 1
         g_write_sector = sector
         g_write_byte = *(data as *u8)
+        g_write_sectors = len / 512
     *(status as *u8) = 0
 
 # Interrupt for queue 0's completion: count its entry's vector, if any.
@@ -481,6 +496,30 @@ pub fn fake_dev_write_sector() -> u64
 pub fn fake_dev_write_byte() -> u8
     g_write_byte
 
+pub fn fake_dev_write_sectors() -> u32
+    g_write_sectors
+
+pub fn fake_dev_flushes() -> i32
+    g_flushes
+
+pub fn fake_dev_offer(features: u32) -> i32
+    g_host_features = features
+    0
+
+pub fn fake_dev_accepted() -> u32
+    g_guest_features
+
+pub fn cpu_pause() -> i32
+    0
+
+pub fn sched_yield()
+    g_yields = g_yields + 1
+    if g_irq_only and not g_hold
+        fake_dev_service()
+
+pub fn fake_sched_yields() -> u64
+    g_yields
+
 # blk.ritz waits on a TSC deadline (AGAST #4078). A held request must time out
 # at once, so this clock jumps 1e9 cycles per read: a deadline of N cycles
 # passes after about N / 1e9 polls, however fast the host runs.
@@ -521,11 +560,15 @@ pub fn inw(port: u16) -> u16
     0
 
 pub fn outl(port: u16, value: u32) -> i32
+    if port == BASE + 4
+        g_guest_features = value
     if port == BASE + 8
         g_pfn = value
     0
 
 pub fn inl(port: u16) -> u32
+    if port == BASE
+        return g_host_features
     if not g_msix_on and port == BASE + 20
         return CAPACITY
     if g_msix_on and port == BASE + 24
@@ -597,13 +640,26 @@ pub fn deadline_passed(deadline: u64) -> bool
     rdtsc() >= deadline
 """
 
-# ritzlib.str's memset, which Span.zero (drivers/ahci/fis.ritz) calls. The
-# tree links -nostdlib and no ritzlib objects, so the symbol comes from here.
+# ritzlib.str's memset and memmove, which Span.zero (drivers/ahci/fis.ritz,
+# blk.ritz) and Span.copy_from (blk.ritz's bounce copies) call. The tree
+# links -nostdlib and no ritzlib objects, so the symbols come from here.
 MEM_STUB = """\
 # standard-exempt: raw-ptr-param: LLVM/libc ABI symbol: memset(3)
 pub fn memset(dest: *u8, c: u8, n: i64) -> *u8
     for i in 0..n
         *(dest + i) = c
+    return dest
+
+# standard-exempt: raw-ptr-param: LLVM/libc ABI symbol: memmove(3)
+pub fn memmove(dest: *u8, src: *u8, n: i64) -> *u8
+    if dest < src
+        for i in 0..n
+            *(dest + i) = *(src + i)
+    else
+        var i: i64 = n
+        while i > 0
+            i = i - 1
+            *(dest + i) = *(src + i)
     return dest
 """
 
